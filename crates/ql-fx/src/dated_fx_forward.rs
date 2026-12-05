@@ -959,6 +959,44 @@ impl SingleCurveHelper for DatedFxSwapHelper {
                 .unwrap_or_else(|| Dual2::from_value(f64::NAN))
         }))
     }
+
+    fn residual_yts(&self, curve: &dyn YieldTermStructure<f64>) -> Option<f64> {
+        Some(self.residual(&curve).unwrap_or(f64::NAN))
+    }
+
+    fn residual_yts_dual(&self, curve: &dyn YieldTermStructure<Dual<1>>) -> Option<Dual<1>> {
+        Some(
+            self.residual(&curve)
+                .unwrap_or_else(|_| Dual::from_value(f64::NAN)),
+        )
+    }
+
+    fn residual_yts_jet2(
+        &self,
+        curve: &dyn YieldTermStructure<Dual2<2>>,
+        quote: Dual2<2>,
+    ) -> Option<Dual2<2>> {
+        let out = match self.implied_quote(&curve) {
+            Ok(imp) => {
+                let diff = imp - quote;
+                if diff.all_lanes_finite() {
+                    diff
+                } else {
+                    Dual2::from_value(f64::NAN)
+                }
+            }
+            Err(_) => Dual2::from_value(f64::NAN),
+        };
+        Some(out)
+    }
+
+    fn boxed_yts_jet2_evaluator(&self) -> Option<ql_curves::SingleCurveYtsJet2Evaluator> {
+        let this = self.clone();
+        Some(Arc::new(move |curve, quote| {
+            <Self as SingleCurveHelper>::residual_yts_jet2(&this, curve, quote)
+                .unwrap_or_else(|| Dual2::from_value(f64::NAN))
+        }))
+    }
 }
 
 /// Bootstrap a slice of [`DatedFxSwapHelper`]s via `ql_curves::bootstrap_piecewise_curve_helpers`.

@@ -63,28 +63,24 @@ impl<T: Real> HestonParams<T> {
     }
     pub fn char_func_unit_spot(&self, u: Complex<T>, rate: T, div: T, tau: T) -> Complex<T> {
         let i = Complex::i();
-        if self.sigma_v.val().abs() < 1e-12 {
-            let x = self.kappa * tau;
-            let [g1, h1, g2, h2, g11, h11] = cir_riccati_integrals(x);
-            let decay = crate::short_rate::decay_integral_ratio(x);
-            let integrated_variance = tau
-                * if x.val().abs() < 1.0 {
-                    self.v0 + (self.theta - self.v0) * x * (decay - g1)
-                } else {
-                    self.theta + (self.v0 - self.theta) * decay
-                };
-            let b0 = -(u * u + i * u) * T::from_f64(0.5);
-            let j = i * u * self.rho;
-            let first = b0 * j * (tau * tau * (self.v0 * g1 + x * self.theta * h1));
-            let second = (b0 * j * j * (self.v0 * g2 + x * self.theta * h2)
-                + b0 * b0 * (T::from_f64(0.5) * (self.v0 * g11 + x * self.theta * h11)))
-                * tau
-                * tau
-                * tau;
-            return (i * u * (rate - div) * tau
-                + b0 * integrated_variance
-                + (first + second * self.sigma_v) * self.sigma_v)
-                .exp();
+        let sig_abs = self.sigma_v.val().abs();
+        let u_norm = u.re.val().hypot(u.im.val());
+        if sig_abs == 0.0
+            || (sig_abs < 1e-11 && sig_abs * u_norm <= 1e-2)
+            || (!self.sigma_v.has_nonzero_derivative_lanes()
+                && sig_abs <= 1e-6
+                && sig_abs * u_norm <= 1e-2)
+        {
+            let (d, c) = crate::heston_small_sigma_step(
+                self.kappa,
+                self.theta,
+                self.sigma_v,
+                self.rho,
+                tau,
+                u,
+                Complex::zero(),
+            );
+            return (i * u * (rate - div) * tau + d * self.v0 + c).exp();
         }
         // Andersen--Lake cancellation-free form with the Little Heston Trap
         // logarithm.  Rationalising xi-d avoids catastrophic cancellation for

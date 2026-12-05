@@ -2,6 +2,7 @@
 //! Formulas follow the Goldman--Sosin--Gatto and Conze--Viswanathan
 //! implementations used by QuantLib's analytic lookback engines.
 
+use crate::digital_american::exp_power_times_norm_cdf;
 use ql_ad::Real;
 use ql_instruments::OptionType;
 use ql_math::norm_cdf;
@@ -49,7 +50,6 @@ pub fn price_floating_lookback_continuous<T: Real>(
     let et = T::from_f64(eta);
     let n1 = (et * d1).norm_cdf();
     let n2 = (et * (d1 - std)).norm_cdf();
-    let n3 = (et * (-d1 + lambda * std)).norm_cdf();
     let n4 = (-et * d1).norm_cdf();
     let dr = (-rate * expiry).exp();
     let dq = (-dividend * expiry).exp();
@@ -76,7 +76,7 @@ pub fn price_floating_lookback_continuous<T: Real>(
             - (lns * lns * lns + aa * aa * aa) * c0 / 6.0;
         r0 + lambda * r1 + lambda * lambda * r2
     } else {
-        (s.pow(-lambda) * n3 - dq / dr * n4) / lambda
+        (exp_power_times_norm_cdf(-lambda * lns, et * (-d1 + lambda * std)) - dq / dr * n4) / lambda
     };
     T::from_f64(eta) * (spot * dq * n1 - extremum * dr * n2 + spot * dr * ratio)
 }
@@ -109,7 +109,6 @@ pub fn price_fixed_lookback_continuous<T: Real>(
         let et = T::from_f64(eta);
         let n1 = (et * d1).norm_cdf();
         let n2 = (et * (d1 - std)).norm_cdf();
-        let n3 = (et * (d1 - lambda * std)).norm_cdf();
         let n4 = (et * d1).norm_cdf();
         let ratio = if lambda.val().abs() < 1e-7 {
             // First-order expansion of the quotient, retaining the exact
@@ -130,7 +129,8 @@ pub fn price_fixed_lookback_continuous<T: Real>(
                 - (lns * lns * lns + aa * aa * aa) * c0 / 6.0;
             r0 + lambda * r1 + lambda * lambda * r2
         } else {
-            (ss.pow(-lambda) * n3 - dq / dr * n4) / lambda
+            (exp_power_times_norm_cdf(-lambda * lns, et * (d1 - lambda * std)) - dq / dr * n4)
+                / lambda
         };
         T::from_f64(eta) * (spot * dq * n1 - m * dr * n2 - spot * dr * ratio)
     };

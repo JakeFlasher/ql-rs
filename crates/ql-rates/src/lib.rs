@@ -129,3 +129,18 @@ pub use dated_treasury_quality::*;
 
 pub mod dated_treasury_physical;
 pub use dated_treasury_physical::*;
+
+pub mod dated_markov_functional;
+pub use dated_markov_functional::*;
+
+pub mod gaussian1d_capfloor;
+pub use gaussian1d_capfloor::*;
+
+pub mod dated_callable_engines;
+pub use dated_callable_engines::*;
+
+pub mod fd_swaption_engines;
+pub use fd_swaption_engines::*;
+
+pub mod stripped_and_sticky_ratchet;
+pub use stripped_and_sticky_ratchet::*;

@@ -52,3 +52,6 @@ pub(crate) fn smooth_min<T: ql_ad::Real>(a: T, b: T, eps2: T) -> T {
 
 pub mod dated_cpi_swap;
 pub use dated_cpi_swap::*;
+
+pub mod dated_cpi_bond_helper;
+pub use dated_cpi_bond_helper::*;

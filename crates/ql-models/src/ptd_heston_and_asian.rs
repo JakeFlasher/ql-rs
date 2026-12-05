@@ -72,6 +72,25 @@ pub(super) fn ptd_riccati_step<T: Real>(
             d_prev * (l * piece.kappa * piece.theta) * ratio,
         );
     }
+    let sig_abs = piece.sigma_v.val().abs();
+    let z_norm = z.re.val().hypot(z.im.val());
+    let d_norm = d_prev.re.val().hypot(d_prev.im.val());
+    if sig_abs == 0.0
+        || (sig_abs < 1e-11 && sig_abs * (z_norm + d_norm.sqrt()) <= 1e-2)
+        || (!piece.sigma_v.has_nonzero_derivative_lanes()
+            && sig_abs <= 1e-6
+            && sig_abs * (z_norm + d_norm.sqrt()) <= 1e-2)
+    {
+        return crate::heston_small_sigma_step(
+            piece.kappa,
+            piece.theta,
+            piece.sigma_v,
+            piece.rho,
+            tau,
+            z,
+            d_prev,
+        );
+    }
     let psi_z = z * z + i * z;
     let xi = Complex::from_real(piece.kappa) - i * piece.rho * piece.sigma_v * z;
     ptd_riccati_forcing_step(piece, tau, psi_z, xi, d_prev)

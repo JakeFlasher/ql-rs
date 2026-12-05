@@ -4,7 +4,7 @@ use super::{
     DatedEnergySwap, EnergyError, EnergyFxQuery, EnergyFxUse, EnergyMarket, EnergySwapValue,
     StandardCommodityUnit, exchange_rate, market::label,
 };
-use ql_ad::{Real, ScaledJetCoeff as Wide, sum_products};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope, sum_products};
 use ql_curves::{CashflowDiscount, SwapValuationDates, YieldTermStructure};
 use ql_time::{Date, DayCounter};
 
@@ -117,113 +117,116 @@ impl<T: Real> DatedEnergySwap<T> {
     where
         T: 'a,
     {
-        let mut terms = Vec::new();
-        let swap = self.price_with_pv_terms::<true>(m, dates, &mut fx, |q, x, d, r, k| {
-            terms.push((k, [q, x, d, r]));
-        })?;
-        let first_fee = terms.len();
-        let mut reports = Vec::new();
-        for (fee_index, fee) in fees.iter().enumerate() {
-            if !label(&fee.label) || !label(&fee.quote_currency) {
-                return Err(EnergyError::InvalidTerms);
-            }
-            let invoice = fee
-                .invoice
-                .as_ref()
-                .map_or(fee.quote_currency.as_str(), |v| v.currency.as_str());
-            if let Some(conv) = &fee.invoice {
-                if !label(invoice) || invoice == fee.quote_currency {
-                    return Err(EnergyError::InvalidFx);
+        TapeScope::rollback_on_err(|| {
+            let mut terms = Vec::new();
+            let swap = self.price_with_pv_terms::<true>(m, dates, &mut fx, |q, x, d, r, k| {
+                terms.push((k, [q, x, d, r]));
+            })?;
+            let first_fee = terms.len();
+            let mut reports = Vec::new();
+            for (fee_index, fee) in fees.iter().enumerate() {
+                if !label(&fee.label) || !label(&fee.quote_currency) {
+                    return Err(EnergyError::InvalidTerms);
                 }
-                let date = match conv.fx {
-                    EnergyFeeFx::Fixing(date) => date,
-                    EnergyFeeFx::Booked { date, rate } => {
-                        if !rate.is_finite() || rate <= 0. {
-                            return Err(EnergyError::InvalidFx);
+                let invoice = fee
+                    .invoice
+                    .as_ref()
+                    .map_or(fee.quote_currency.as_str(), |v| v.currency.as_str());
+                if let Some(conv) = &fee.invoice {
+                    if !label(invoice) || invoice == fee.quote_currency {
+                        return Err(EnergyError::InvalidFx);
+                    }
+                    let date = match conv.fx {
+                        EnergyFeeFx::Fixing(date) => date,
+                        EnergyFeeFx::Booked { date, rate } => {
+                            if !rate.is_finite() || rate <= 0. {
+                                return Err(EnergyError::InvalidFx);
+                            }
+                            date
                         }
-                        date
+                    };
+                    if date > fee.payment_date {
+                        return Err(EnergyError::InvalidTerms);
+                    }
+                }
+                let (q, scale) = match fee.basis {
+                    EnergySwapFeeBasis::Flat(amount) => (amount, Wide::from_f64(1.)),
+                    EnergySwapFeeBasis::PerUnit { rate, unit, period } => {
+                        let periods = self.periods();
+                        let selected = match period {
+                            None => periods,
+                            Some(i) => std::slice::from_ref(
+                                periods.get(i).ok_or(EnergyError::InvalidTerms)?,
+                            ),
+                        };
+                        let mut sum = Sum::default();
+                        for p in selected {
+                            sum.add(
+                                Wide::from_f64(p.quantity)
+                                    * StandardCommodityUnit::from(p.unit).units_in(unit)?,
+                            );
+                        }
+                        (rate, sum.value())
                     }
                 };
-                if date > fee.payment_date {
+                if !q.all_lanes_finite() {
+                    return Err(EnergyError::InvalidValue);
+                }
+                if !dates.entitled(fee.payment_date) {
+                    continue;
+                }
+                if matches!(fee.invoice.as_ref().map(|c|c.fx),Some(EnergyFeeFx::Booked{date,..}) if date>m.as_of)
+                {
                     return Err(EnergyError::InvalidTerms);
                 }
-            }
-            let (q, scale) = match fee.basis {
-                EnergySwapFeeBasis::Flat(amount) => (amount, Wide::from_f64(1.)),
-                EnergySwapFeeBasis::PerUnit { rate, unit, period } => {
-                    let periods = self.periods();
-                    let selected = match period {
-                        None => periods,
-                        Some(i) => {
-                            std::slice::from_ref(periods.get(i).ok_or(EnergyError::InvalidTerms)?)
-                        }
-                    };
-                    let mut sum = Sum::default();
-                    for p in selected {
-                        sum.add(
-                            Wide::from_f64(p.quantity)
-                                * StandardCommodityUnit::from(p.unit).units_in(unit)?,
-                        );
+                let (mut x, mut df, mut report) = (T::one(), T::one(), T::one());
+                if q.val() != 0. || q.has_nonzero_derivative_lanes() {
+                    if let Some(conv) = &fee.invoice {
+                        x = match conv.fx {
+                            EnergyFeeFx::Booked { rate, .. } => T::from_f64(rate),
+                            EnergyFeeFx::Fixing(date) => exchange_rate(
+                                &mut fx,
+                                &fee.quote_currency,
+                                invoice,
+                                date,
+                                EnergyFxUse::Fixing,
+                            )?,
+                        };
                     }
-                    (rate, sum.value())
+                    let (curve, clock) = discount(invoice).ok_or(EnergyError::MissingMarket)?;
+                    if !dates.valid(m.as_of, curve.reference_date()) {
+                        return Err(EnergyError::InvalidTerms);
+                    }
+                    df =
+                        CashflowDiscount::new(curve, clock, dates.npv_date)?.at(fee.payment_date)?;
+                    report = exchange_rate(
+                        &mut fx,
+                        invoice,
+                        m.report_currency,
+                        dates.npv_date,
+                        EnergyFxUse::Reporting,
+                    )?;
                 }
-            };
-            if !q.all_lanes_finite() {
-                return Err(EnergyError::InvalidValue);
+                let row = (-scale, [q, x, df, report]);
+                reports.push(EnergyFeePayment {
+                    fee_index,
+                    label: fee.label.clone(),
+                    payment_date: fee.payment_date,
+                    quote_currency: fee.quote_currency.clone(),
+                    invoice_currency: invoice.to_owned(),
+                    quoted_cash: total(&[(-scale, [q])])?,
+                    invoice_cash: total(&[(-scale, [q, x])])?,
+                    local_pv: total(&[(-scale, [q, x, df])])?,
+                    reporting_pv: total(std::slice::from_ref(&row))?,
+                });
+                terms.push(row);
             }
-            if !dates.entitled(fee.payment_date) {
-                continue;
-            }
-            if matches!(fee.invoice.as_ref().map(|c|c.fx),Some(EnergyFeeFx::Booked{date,..}) if date>m.as_of)
-            {
-                return Err(EnergyError::InvalidTerms);
-            }
-            let (mut x, mut df, mut report) = (T::one(), T::one(), T::one());
-            if q.val() != 0. || q.has_nonzero_derivative_lanes() {
-                if let Some(conv) = &fee.invoice {
-                    x = match conv.fx {
-                        EnergyFeeFx::Booked { rate, .. } => T::from_f64(rate),
-                        EnergyFeeFx::Fixing(date) => exchange_rate(
-                            &mut fx,
-                            &fee.quote_currency,
-                            invoice,
-                            date,
-                            EnergyFxUse::Fixing,
-                        )?,
-                    };
-                }
-                let (curve, clock) = discount(invoice).ok_or(EnergyError::MissingMarket)?;
-                if !dates.valid(m.as_of, curve.reference_date()) {
-                    return Err(EnergyError::InvalidTerms);
-                }
-                df = CashflowDiscount::new(curve, clock, dates.npv_date)?.at(fee.payment_date)?;
-                report = exchange_rate(
-                    &mut fx,
-                    invoice,
-                    m.report_currency,
-                    dates.npv_date,
-                    EnergyFxUse::Reporting,
-                )?;
-            }
-            let row = (-scale, [q, x, df, report]);
-            reports.push(EnergyFeePayment {
-                fee_index,
-                label: fee.label.clone(),
-                payment_date: fee.payment_date,
-                quote_currency: fee.quote_currency.clone(),
-                invoice_currency: invoice.to_owned(),
-                quoted_cash: total(&[(-scale, [q])])?,
-                invoice_cash: total(&[(-scale, [q, x])])?,
-                local_pv: total(&[(-scale, [q, x, df])])?,
-                reporting_pv: total(std::slice::from_ref(&row))?,
-            });
-            terms.push(row);
-        }
-        Ok(CostedEnergySwapValue {
-            swap,
-            fees: reports,
-            fee_pv: total(&terms[first_fee..])?,
-            npv: total(&terms)?,
+            Ok(CostedEnergySwapValue {
+                swap,
+                fees: reports,
+                fee_pv: total(&terms[first_fee..])?,
+                npv: total(&terms)?,
+            })
         })
     }
 }

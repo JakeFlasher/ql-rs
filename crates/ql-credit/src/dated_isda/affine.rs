@@ -8,7 +8,7 @@ use crate::{
     },
     dated_affine_survival::weighted_cash,
 };
-use ql_ad::{Real, ScaledJetCoeff as Wide, sum_products};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope, sum_products};
 use ql_time::{Date, DayCounter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,94 +240,99 @@ pub fn price_dated_affine_cds<T: Real>(
     convention: AffineCdsConvention,
     include_settlement_flows: bool,
 ) -> Result<DatedCdsValue<T>> {
-    let eval = discount.reference_date();
-    if eval < cds.trade
-        || eval < law.reference_date()
-        || !discount.valid()
-        || law.day_counter() != &DayCounter::Act365Fixed
-        || matches!(condition,AffineCondition::State(x) if !x.all_lanes_finite() || x.val()<0.)
-        || !notional.is_finite()
-        || notional <= 0.
-        || !spread.all_lanes_finite()
-        || spread.val() < 0.
-        || !upfront.all_lanes_finite()
-        || !recovery.all_lanes_finite()
-        || !(0. ..=1.).contains(&recovery.val())
-    {
-        return Err(AffineCdsError::Input);
-    }
-    let anchor_days = days(law.reference_date(), eval);
-    let anchor = anchor_days / 365.;
-    // On a floating market knot preserve the supplied time itself.
-    let mut knots: Vec<_> = law
-        .knot_times()
-        .iter()
-        .map(|&k| (rebase(k, -anchor_days), k))
-        .chain(
-            discount
-                .knots()
-                .iter()
-                .map(|&k| (k, rebase(k, anchor_days))),
-        )
-        .filter(|p| p.0 > 0.)
-        .collect();
-    knots.sort_by(|a, b| a.0.total_cmp(&b.0));
-    knots.dedup_by(|a, b| a.0 == b.0);
-    let w = Wide::from_f64(1.);
-    let mark = |scale: Wide| -> Result<_> {
-        let cash = Cash {
-            discount,
-            law,
-            condition,
-            anchor,
-            anchor_days,
-            knots: &knots,
-            scale,
+    TapeScope::rollback_on_err(|| {
+        let eval = discount.reference_date();
+        if eval < cds.trade
+            || eval < law.reference_date()
+            || !discount.valid()
+            || law.day_counter() != &DayCounter::Act365Fixed
+            || matches!(condition,AffineCondition::State(x) if !x.all_lanes_finite() || x.val()<0.)
+            || !notional.is_finite()
+            || notional <= 0.
+            || !spread.all_lanes_finite()
+            || spread.val() < 0.
+            || !upfront.all_lanes_finite()
+            || !recovery.all_lanes_finite()
+            || !(0. ..=1.).contains(&recovery.val())
+        {
+            return Err(AffineCdsError::Input);
+        }
+        let anchor_days = days(law.reference_date(), eval);
+        let anchor = anchor_days / 365.;
+        // On a floating market knot preserve the supplied time itself.
+        let mut knots: Vec<_> = law
+            .knot_times()
+            .iter()
+            .map(|&k| (rebase(k, -anchor_days), k))
+            .chain(
+                discount
+                    .knots()
+                    .iter()
+                    .map(|&k| (k, rebase(k, anchor_days))),
+            )
+            .filter(|p| p.0 > 0.)
+            .collect();
+        knots.sort_by(|a, b| a.0.total_cmp(&b.0));
+        knots.dedup_by(|a, b| a.0 == b.0);
+        let w = Wide::from_f64(1.);
+        let mark = |scale: Wide| -> Result<_> {
+            TapeScope::rollback_on_err(|| {
+                let cash = Cash {
+                    discount,
+                    law,
+                    condition,
+                    anchor,
+                    anchor_days,
+                    knots: &knots,
+                    scale,
+                };
+                let legs = match convention {
+                    AffineCdsConvention::IsdaHalfDay => cds.isda_legs(
+                        eval,
+                        include_settlement_flows,
+                        include_settlement_flows,
+                        |p, l, f| cash.scheduled(p, l, f),
+                        |a, b, o| match o {
+                            Some(z) => cash.event(a, b, a - z, b - z, None),
+                            None => cash.event(a, b, 1., 1., None),
+                        },
+                        |t| cash.scheduled(t, 0., 1.),
+                    )?,
+                    AffineCdsConvention::Contract {
+                        premium_entitlement,
+                        default_premium,
+                        default_payment,
+                    } => cash.contract(
+                        cds,
+                        eval,
+                        include_settlement_flows,
+                        premium_entitlement,
+                        default_premium,
+                        default_payment,
+                    )?,
+                };
+                legs.settle(
+                    side,
+                    notional,
+                    spread,
+                    upfront,
+                    recovery,
+                    cds.rebate_fraction,
+                    w / scale,
+                )
+                .map_err(|_| AffineCdsError::Numerical)
+            })
         };
-        let legs = match convention {
-            AffineCdsConvention::IsdaHalfDay => cds.isda_legs(
-                eval,
-                include_settlement_flows,
-                include_settlement_flows,
-                |p, l, f| cash.scheduled(p, l, f),
-                |a, b, o| match o {
-                    Some(z) => cash.event(a, b, a - z, b - z, None),
-                    None => cash.event(a, b, 1., 1., None),
-                },
-                |t| cash.scheduled(t, 0., 1.),
-            )?,
-            AffineCdsConvention::Contract {
-                premium_entitlement,
-                default_premium,
-                default_payment,
-            } => cash.contract(
-                cds,
-                eval,
-                include_settlement_flows,
-                premium_entitlement,
-                default_premium,
-                default_payment,
-            )?,
-        };
-        legs.settle(
-            side,
-            notional,
-            spread,
-            upfront,
-            recovery,
-            cds.rebate_fraction,
-            w / scale,
-        )
-        .map_err(|_| AffineCdsError::Numerical)
-    };
-    // A unit probability can underflow even though the notional loss and its
-    // risk are representable. Work in a common cash scale before contracting
-    // the signed position; use unit scale if larger intermediate cash overflows.
-    let scale = w.scale_exp2((Wide::from_f64(notional).exp2 - 1).max(0));
-    match mark(scale) {
-        Err(
-            AffineCdsError::Numerical | AffineCdsError::Survival(AffineSurvivalError::Numerical),
-        ) if scale.exp2 != w.exp2 => mark(w),
-        value => value,
-    }
+        // A unit probability can underflow even though the notional loss and its
+        // risk are representable. Work in a common cash scale before contracting
+        // the signed position; use unit scale if larger intermediate cash overflows.
+        let scale = w.scale_exp2((Wide::from_f64(notional).exp2 - 1).max(0));
+        match mark(scale) {
+            Err(
+                AffineCdsError::Numerical
+                | AffineCdsError::Survival(AffineSurvivalError::Numerical),
+            ) if scale.exp2 != w.exp2 => mark(w),
+            value => value,
+        }
+    })
 }

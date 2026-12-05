@@ -98,6 +98,26 @@ impl<T: Real> DatedHwSwaption<T> {
             spread,
         })
     }
+
+    pub fn underlying_swap(&self) -> &DatedIborSwap {
+        &self.swap
+    }
+
+    pub fn exercise_rights(&self) -> &[HwExerciseRight] {
+        &self.rights
+    }
+
+    pub fn fixed_rate(&self) -> T {
+        self.fixed_rate
+    }
+
+    pub fn gearing(&self) -> T {
+        self.gearing
+    }
+
+    pub fn spread(&self) -> T {
+        self.spread
+    }
     /// PV at market.as_of. Past rights have lapsed; today's right is included.
     /// Unresolved path fixings before a later decision require stochastic
     /// memory, except for a fixing still in the future in a deterministic model.

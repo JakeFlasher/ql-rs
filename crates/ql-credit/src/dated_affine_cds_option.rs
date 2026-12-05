@@ -273,6 +273,9 @@ fn bounds(
         var += (f - prev).abs();
         prev = f;
     }
+    if matches!(convention, AffineCdsConvention::IsdaHalfDay) && !cds.coupon_basis().is_finite() {
+        return Err(AffineCdsOptionError::Input);
+    }
     let (mut count, mut fractions, mut earliest) = (0., 0., horizon);
     let (mut same_pay, mut max_frac) = (true, 0_f64);
     for (a, b, p, frac) in cds.option_coupons() {

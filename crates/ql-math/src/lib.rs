@@ -43,3 +43,6 @@ pub mod scaled_math;
 
 pub mod cir_affine;
 pub use cir_affine::*;
+
+pub mod convex_monotone;
+pub use convex_monotone::*;

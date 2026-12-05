@@ -619,3 +619,341 @@ fn adapter_composability_and_checked_input_validation() {
         YieldAdapterError::InvalidLastLiquidPoint
     );
 }
+
+#[test]
+fn spliced_shifted_and_composite_zero_curves_match_cpp_quantlib_and_dual2() {
+    use ql_ad::TapeScope;
+    use ql_curves::{CompositeZeroCurve, ShiftedYieldCurve, SplicedYieldCurve};
+
+    let ref_date = d(2024, 6, 9);
+    let curve1 = sample_zero_curve(ref_date, 0.0_f64);
+    let times2 = vec![90.0 / 365.0, 180.0 / 365.0, 1.0, 2.0, 5.0, 10.0, 20.0];
+    let rates2 = vec![0.010, 0.012, 0.014, 0.016, 0.019, 0.021, 0.022];
+    let curve2 = ZeroCurve::new(ref_date, times2.clone(), rates2.clone());
+
+    // 1. SplicedYieldCurve (same reference date, switch_time = 2.0) against C++ QuantLib 156c70ecb
+    let spliced = SplicedYieldCurve::try_new(&curve1, &curve2, 2.0).unwrap();
+    assert!((spliced.zero_rate(0.0) - curve1.zero_rate(0.0)).abs() < 1e-15);
+    for (t, exp_df, exp_zr) in [
+        (0.5, 0.9841073717307068, 0.032040540540540834),
+        (1.5, 0.946721798820598, 0.0365),
+        (2.0, 0.9268162065593822, 0.038),
+        (3.5, 0.9000994695884159, 0.030071428571428582),
+        (7.5, 0.8236579042685769, 0.025866666666666652),
+        (15.0, 0.6931561364825549, 0.024433333333333324),
+    ] {
+        assert!((spliced.discount_factor(t) - exp_df).abs() < 1e-14);
+        assert!((spliced.zero_rate(t) - exp_zr).abs() < 1e-14);
+    }
+    // Continuity right across switch_time = 2.0
+    assert!(
+        (spliced.discount_factor(2.0 - 1e-12) - spliced.discount_factor(2.0 + 1e-12)).abs() < 1e-13
+    );
+
+    // SplicedYieldCurve with offset reference date on curve2 (QuantLib testSpliced)
+    let flat1 = FlatForwardCurve::new(ref_date, 0.03);
+    let flat2 = FlatForwardCurve::new(ref_date.add_days(365), 0.05);
+    let spliced_off = SplicedYieldCurve::try_from_switch_date(
+        &flat1,
+        &flat2,
+        ref_date.add_days(730),
+        &DayCounter::Act365Fixed,
+    )
+    .unwrap();
+    for (t, exp_df, exp_zr) in [
+        (0.5, 0.9851119396030628, 0.03),
+        (2.0, 0.9417645335842487, 0.03),
+        (3.5, 0.8737159116880345, 0.038571428571428534),
+    ] {
+        assert!((spliced_off.discount_factor(t) - exp_df).abs() < 1e-14);
+        assert!((spliced_off.zero_rate(t) - exp_zr).abs() < 1e-14);
+    }
+    assert!((spliced_off.instantaneous_forward(1.5) - 0.03).abs() < 1e-15);
+    assert!((spliced_off.instantaneous_forward(2.5) - 0.05).abs() < 1e-15);
+
+    // 2. ShiftedYieldCurve against C++ QuantLib ShiftedYieldTermStructure (distinct from ImpliedYieldCurve)
+    let shifted_ref = ref_date.add_days(365);
+    let shifted = ShiftedYieldCurve::try_new(&curve1, shifted_ref).unwrap();
+    let implied =
+        ImpliedYieldCurve::try_new(&curve1, shifted_ref, DayCounter::Act365Fixed).unwrap();
+    assert_eq!(shifted.reference_date(), shifted_ref);
+    assert!((shifted.discount_factor(0.0) - 1.0).abs() < 1e-16);
+    assert!((shifted.zero_rate(0.0) - curve1.zero_rate(0.0)).abs() < 1e-15);
+    for (t, exp_df, exp_zr) in [
+        (0.5, 0.9841073717307068, 0.032040540540540834),
+        (2.5, 0.9082369284518238, 0.0385),
+        (8.0, 0.7134806230766728, 0.0422),
+    ] {
+        assert!((shifted.discount_factor(t) - exp_df).abs() < 1e-14);
+        assert!((shifted.zero_rate(t) - exp_zr).abs() < 1e-14);
+    }
+    // Distinct from ImpliedYieldCurve on non-flat curves
+    assert!((shifted.discount_factor(2.5) - implied.discount_factor(2.5)).abs() > 1e-3);
+
+    // 3. CompositeZeroCurve against C++ QuantLib CompositeZeroYieldStructure
+    let comp_add = CompositeZeroCurve::try_new(&curve1, &curve2, |z1, z2| z1 + z2).unwrap();
+    let comp_sub_semi = CompositeZeroCurve::try_with_compounding(
+        &curve1,
+        &curve2,
+        |r1, r2| r1 - r2,
+        Compounding::Compounded(Frequency::Semiannual),
+    )
+    .unwrap();
+    assert!((comp_add.discount_factor(0.0) - 1.0).abs() < 1e-16);
+    assert!(
+        (comp_add.zero_rate(0.0) - (curve1.zero_rate(0.0) + curve2.zero_rate(0.0))).abs() < 1e-15
+    );
+    assert!((comp_sub_semi.discount_factor(0.0) - 1.0).abs() < 1e-16);
+    for (t, df_add, zr_add, df_sub, zr_sub) in [
+        (
+            0.5,
+            0.9782071869528684,
+            0.044067567567567904,
+            0.9899836897065206,
+            0.020133622066270025,
+        ),
+        (
+            2.5,
+            0.8715343499971578,
+            0.055,
+            0.9460563836299188,
+            0.02218124382424182,
+        ),
+        (
+            7.5,
+            0.6281351051896409,
+            0.062,
+            0.8464965951052146,
+            0.02221987996508083,
+        ),
+    ] {
+        assert!((comp_add.discount_factor(t) - df_add).abs() < 1e-14);
+        assert!((comp_add.zero_rate(t) - zr_add).abs() < 1e-14);
+        assert!((comp_sub_semi.discount_factor(t) - df_sub).abs() < 1e-14);
+        assert!((comp_sub_semi.zero_rate(t) - zr_sub).abs() < 1e-14);
+    }
+
+    let dt = 1e-5;
+    for t in [0.35, 1.5, 2.5, 7.5] {
+        let num_f = -(comp_sub_semi.discount_factor(t + dt).ln()
+            - comp_sub_semi.discount_factor(t - dt).ln())
+            / (2.0 * dt);
+        assert!((comp_sub_semi.instantaneous_forward(t) - num_f).abs() < 1e-9);
+    }
+
+    // Dual2 joint Hessian across Spliced + CompositeZero + Shifted adapters
+    assert_fd_hessian(
+        [0.0, 0.0],
+        2e-5,
+        |[s1, s2]| {
+            let c1 = sample_zero_curve(ref_date, s1);
+            let c2 = ZeroCurve::new(
+                ref_date,
+                times2.clone(),
+                rates2.iter().map(|&r| r + s2).collect(),
+            );
+            let sp = SplicedYieldCurve::try_new(&c1, &c2, 2.0).unwrap();
+            let cz = CompositeZeroCurve::try_new(&c1, &c2, |a, b| a * 0.7 + b * 0.3).unwrap();
+            let sh = ShiftedYieldCurve::try_new(&sp, shifted_ref).unwrap();
+            sh.discount_factor(4.2) + cz.discount_factor(3.1)
+        },
+        |[s1, s2]| {
+            let c1 = sample_zero_curve(ref_date, s1);
+            let c2 = ZeroCurve::new(
+                ref_date,
+                times2.clone(),
+                rates2.iter().map(|&r| Dual2::from_f64(r) + s2).collect(),
+            );
+            let sp = SplicedYieldCurve::try_new(&c1, &c2, 2.0).unwrap();
+            let cz = CompositeZeroCurve::try_new(&c1, &c2, |a, b| a * 0.7 + b * 0.3).unwrap();
+            let sh = ShiftedYieldCurve::try_new(&sp, shifted_ref).unwrap();
+            sh.discount_factor(4.2) + cz.discount_factor(3.1)
+        },
+        5e-8,
+        1e-5,
+    );
+
+    // Tape rollback on validation error
+    let guard = TapeScope::guard();
+    let v = TapeScope::with_active(|t| t.input(0.03));
+    let f1 = FlatForwardCurve::new(ref_date, v);
+    let f2 = FlatForwardCurve::new(ref_date.add_days(1), v);
+    let len0 = TapeScope::with_active(|t| t.len());
+    assert!(SplicedYieldCurve::try_new(&f1, &f2, 1.0).is_err());
+    assert!(CompositeZeroCurve::try_new(&f1, &f2, |a, b| a + b).is_err());
+    assert_eq!(len0, TapeScope::with_active(|t| t.len()));
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}
+
+#[test]
+fn piecewise_spread_yield_curve_bootstrap_and_par_quote_sensitivities_match_rebuilds() {
+    use ql_curves::{
+        CalibrationHelper, DepositInstrument, OisSwapInstrument, PiecewiseSpreadYieldCurve,
+        SingleCurveHelper, bootstrap_piecewise_spread_curve,
+        bootstrap_piecewise_spread_curve_with_conventions,
+    };
+
+    let ref_date = d(2024, 6, 9);
+    // Rich 7-pillar base curve so intermediate coupon dates exercise base-curve shape between spread pillars!
+    let base = Arc::new(sample_zero_curve(ref_date, 0.0_f64));
+
+    let q_init = [0.0385, 0.0445, 0.0490, 0.0525];
+    let build_sys = |qs: [f64; 4]| {
+        let dep6m = DepositInstrument::new(
+            ref_date,
+            ref_date.add_days(180),
+            qs[0],
+            DayCounter::Act365Fixed,
+        );
+        let sw2y = OisSwapInstrument {
+            start: ref_date,
+            end: ref_date.add_days(730),
+            fixed_rate: qs[1],
+            frequency: Frequency::Annual,
+            day_counter: DayCounter::Act365Fixed,
+        };
+        let sw5y = OisSwapInstrument {
+            start: ref_date,
+            end: ref_date.add_days(1825),
+            fixed_rate: qs[2],
+            frequency: Frequency::Annual,
+            day_counter: DayCounter::Act365Fixed,
+        };
+        let sw10y = OisSwapInstrument {
+            start: ref_date,
+            end: ref_date.add_days(3650),
+            fixed_rate: qs[3],
+            frequency: Frequency::Annual,
+            day_counter: DayCounter::Act365Fixed,
+        };
+        let helpers: [&dyn SingleCurveHelper; 4] = [&dep6m, &sw2y, &sw5y, &sw10y];
+        let sys = bootstrap_piecewise_spread_curve(Arc::clone(&base), &helpers).unwrap();
+        // Exact repricing of every instrument on the calibrated PiecewiseSpreadYieldCurve!
+        assert!(dep6m.residual(&sys.curve).abs() < 1e-13);
+        assert!(sw2y.residual(&sys.curve).abs() < 1e-13);
+        assert!(sw5y.residual(&sys.curve).abs() < 1e-13);
+        assert!(sw10y.residual(&sys.curve).abs() < 1e-13);
+        sys
+    };
+
+    let sys = build_sys(q_init);
+    // Rebuilding from calibrated spread pillars reproduces discount factors identically
+    let rebuilt =
+        PiecewiseSpreadYieldCurve::try_continuous(&base, sys.times.clone(), sys.spreads.clone())
+            .unwrap();
+    for t in [0.25, 0.5, 1.3, 3.7, 7.5, 14.0] {
+        assert!((sys.discount_factor(t) - rebuilt.discount_factor(t)).abs() < 1e-15);
+    }
+
+    // Off-pillar portfolio holding valued on the calibrated spread curve: compare DV01 and Gamma
+    // against full recalibration finite differences!
+    let notional = 1_000_000.0;
+    let eval_holding_f64 = |qs: [f64; 4]| {
+        let s = build_sys(qs);
+        notional
+            * (s.discount_factor(1.25) - 0.6 * s.discount_factor(3.75)
+                + 0.4 * s.discount_factor(7.25))
+    };
+    let (val, dv01, gamma) = sys
+        .try_value_par_dv01_and_gamma(|sp_vars| {
+            let ad_sc = sys.to_ad_spread_curve(sp_vars);
+            (ad_sc.discount_factor(1.25) - ad_sc.discount_factor(3.75) * 0.6
+                + ad_sc.discount_factor(7.25) * 0.4)
+                * notional
+        })
+        .unwrap();
+    let f0 = eval_holding_f64(q_init);
+    assert!((val - f0).abs() < 1e-9);
+
+    let h = 2e-5;
+    for i in 0..4 {
+        let mut qp = q_init;
+        let mut qm = q_init;
+        qp[i] += h;
+        qm[i] -= h;
+        let fp = eval_holding_f64(qp);
+        let fm = eval_holding_f64(qm);
+        let fd_g = (fp - fm) / (2.0 * h);
+        let fd_hii = (fp - 2.0 * f0 + fm) / (h * h);
+        assert!(
+            (dv01[i] - fd_g).abs() < 1e-7 * dv01[i].abs().max(1.0),
+            "dv01[{i}] mismatch: ad={} fd={}",
+            dv01[i],
+            fd_g
+        );
+        assert!(
+            (gamma[(i, i)] - fd_hii).abs() < 1e-5 * gamma[(i, i)].abs().max(100.0),
+            "gamma[({i},{i})] mismatch: ad={} fd={}",
+            gamma[(i, i)],
+            fd_hii
+        );
+        for j in (i + 1)..4 {
+            let mut qpp = q_init;
+            let mut qpm = q_init;
+            let mut qmp = q_init;
+            let mut qmm = q_init;
+            qpp[i] += h;
+            qpp[j] += h;
+            qpm[i] += h;
+            qpm[j] -= h;
+            qmp[i] -= h;
+            qmp[j] += h;
+            qmm[i] -= h;
+            qmm[j] -= h;
+            let fd_hij = (eval_holding_f64(qpp) - eval_holding_f64(qpm) - eval_holding_f64(qmp)
+                + eval_holding_f64(qmm))
+                / (4.0 * h * h);
+            assert!(
+                (gamma[(i, j)] - fd_hij).abs() < 1e-5 * gamma[(i, j)].abs().max(100.0),
+                "gamma[({i},{j})] mismatch: ad={} fd={}",
+                gamma[(i, j)],
+                fd_hij
+            );
+        }
+    }
+
+    // Periodic & Linear extrapolation spread calibration also reprices to < 1e-13
+    let dep6m = DepositInstrument::new(
+        ref_date,
+        ref_date.add_days(180),
+        0.0385,
+        DayCounter::Act365Fixed,
+    );
+    let sw2y = OisSwapInstrument {
+        start: ref_date,
+        end: ref_date.add_days(730),
+        fixed_rate: 0.0445,
+        frequency: Frequency::Annual,
+        day_counter: DayCounter::Act365Fixed,
+    };
+    let sys_semi = bootstrap_piecewise_spread_curve_with_conventions(
+        &*base,
+        &[&dep6m, &sw2y],
+        Compounding::Compounded(Frequency::Semiannual),
+        SpreadExtrapolation::Linear,
+    )
+    .unwrap();
+    assert!(dep6m.residual(&sys_semi.curve).abs() < 1e-13);
+    assert!(sw2y.residual(&sys_semi.curve).abs() < 1e-13);
+
+    // YA-2: SplicedYieldCurve::zero_rate(0.0) when switch_time == 0.0 and offset < 0.0
+    // equals lim_{t -> 0^+} z(t) == curve2.instantaneous_forward(-offset)
+    let ref1 = Date::from_ymd(2025, 7, 2).unwrap();
+    let ref2 = Date::from_ymd(2025, 1, 2).unwrap();
+    let c1 = FlatForwardCurve::new(ref1, 0.03);
+    let c2 = ZeroCurve::new(ref2, vec![0.5, 1.5], vec![0.02, 0.06]);
+    let spliced = ql_curves::SplicedYieldCurve::try_from_switch_date(
+        &c1,
+        &c2,
+        ref1,
+        &DayCounter::Act365Fixed,
+    )
+    .unwrap();
+    let z0 = spliced.zero_rate(0.0);
+    let f0 = spliced.instantaneous_forward(0.0);
+    let z_eps = spliced.zero_rate(1e-7);
+    assert!((z0 - f0).abs() < 1e-13, "z0={z0} vs f0={f0}");
+    assert!((z0 - z_eps).abs() < 1e-5, "z0={z0} vs z_eps={z_eps}");
+}

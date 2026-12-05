@@ -1178,23 +1178,25 @@ impl<T: Real> GsrSwaptionHelper<T> {
     }
 
     pub fn with_volatility(&self, volatility: T) -> Result<Self, DatedGsrError> {
-        if !volatility.all_lanes_finite() || volatility.val() <= 0. {
-            return Err(DatedGsrError::InvalidHelper);
-        }
-        let market_value = self.quote_model.unit_price(
-            self.forward,
-            self.strike,
-            self.quote_time,
-            volatility,
-            self.payer,
-        )? * self.annuity;
-        if !market_value.all_lanes_finite() || market_value.val() <= 0. {
-            return Err(DatedGsrError::InvalidHelper);
-        }
-        let mut out = self.clone();
-        out.volatility = volatility;
-        out.market_value = market_value;
-        Ok(out)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !volatility.all_lanes_finite() || volatility.val() <= 0. {
+                return Err(DatedGsrError::InvalidHelper);
+            }
+            let market_value = self.quote_model.unit_price(
+                self.forward,
+                self.strike,
+                self.quote_time,
+                volatility,
+                self.payer,
+            )? * self.annuity;
+            if !market_value.all_lanes_finite() || market_value.val() <= 0. {
+                return Err(DatedGsrError::InvalidHelper);
+            }
+            let mut out = self.clone();
+            out.volatility = volatility;
+            out.market_value = market_value;
+            Ok(out)
+        })
     }
 
     /// Lift an `f64` helper into a generic `Real` type `U` (e.g. `Dual<N>` or `Dual2<N>`),
@@ -1206,49 +1208,55 @@ impl<T: Real> GsrSwaptionHelper<T> {
     where
         T: Copy,
     {
-        let quote_model = match self.quote_model {
-            OptionletModel::Normal => OptionletModel::Normal,
-            OptionletModel::ShiftedLognormal { shift } => OptionletModel::ShiftedLognormal {
-                shift: U::from_f64(shift.val()),
-            },
-        };
-        let forward = U::from_f64(self.forward.val());
-        let strike = U::from_f64(self.strike.val());
-        let notional = U::from_f64(self.notional.val());
-        let annuity = U::from_f64(self.annuity.val());
-        let market_value =
-            quote_model.unit_price(forward, strike, self.quote_time, vol_override, self.payer)?
-                * annuity;
-        Ok(GsrSwaptionHelper {
-            expiry: self.expiry,
-            start: self.start,
-            end: self.end,
-            model_expiry: self.model_expiry,
-            model_start: self.model_start,
-            quote_time: self.quote_time,
-            notional,
-            annuity,
-            forward,
-            strike,
-            payer: self.payer,
-            start_discount: U::from_f64(self.start_discount.val()),
-            bond_flows: self.bond_flows.as_ref().map(|v| {
-                v.iter()
-                    .map(|f| HwBondCashflow {
-                        payment_time: f.payment_time,
-                        discount: U::from_f64(f.discount.val()),
-                        amount: U::from_f64(f.amount.val()),
-                    })
-                    .collect()
-            }),
-            general_terms: self
-                .general_terms
-                .iter()
-                .map(|&(pv, pair, tp)| (U::from_f64(pv.val()), pair, tp))
-                .collect(),
-            quote_model,
-            volatility: vol_override,
-            market_value,
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let quote_model = match self.quote_model {
+                OptionletModel::Normal => OptionletModel::Normal,
+                OptionletModel::ShiftedLognormal { shift } => OptionletModel::ShiftedLognormal {
+                    shift: U::from_f64(shift.val()),
+                },
+            };
+            let forward = U::from_f64(self.forward.val());
+            let strike = U::from_f64(self.strike.val());
+            let notional = U::from_f64(self.notional.val());
+            let annuity = U::from_f64(self.annuity.val());
+            let market_value = quote_model.unit_price(
+                forward,
+                strike,
+                self.quote_time,
+                vol_override,
+                self.payer,
+            )? * annuity;
+            Ok(GsrSwaptionHelper {
+                expiry: self.expiry,
+                start: self.start,
+                end: self.end,
+                model_expiry: self.model_expiry,
+                model_start: self.model_start,
+                quote_time: self.quote_time,
+                notional,
+                annuity,
+                forward,
+                strike,
+                payer: self.payer,
+                start_discount: U::from_f64(self.start_discount.val()),
+                bond_flows: self.bond_flows.as_ref().map(|v| {
+                    v.iter()
+                        .map(|f| HwBondCashflow {
+                            payment_time: f.payment_time,
+                            discount: U::from_f64(f.discount.val()),
+                            amount: U::from_f64(f.amount.val()),
+                        })
+                        .collect()
+                }),
+                general_terms: self
+                    .general_terms
+                    .iter()
+                    .map(|&(pv, pair, tp)| (U::from_f64(pv.val()), pair, tp))
+                    .collect(),
+                quote_model,
+                volatility: vol_override,
+                market_value,
+            })
         })
     }
 
@@ -1256,18 +1264,20 @@ impl<T: Real> GsrSwaptionHelper<T> {
     /// single-curve telescoping holds, and exact expiry-measure exponential root/grid integration
     /// for multi-curve or non-telescoping swaps.
     pub fn model_value(&self, model: &DatedGsrModel<T>) -> Result<T, DatedGsrError> {
-        if let Some(flows) = &self.bond_flows {
-            let unit = model.forward_coupon_bond_option(
-                self.model_expiry,
-                self.model_start,
-                self.start_discount,
-                flows,
-                T::one(),
-                !self.payer,
-            )?;
-            return Ok(unit * self.notional);
-        }
-        self.model_value_general(model)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if let Some(flows) = &self.bond_flows {
+                let unit = model.forward_coupon_bond_option(
+                    self.model_expiry,
+                    self.model_start,
+                    self.start_discount,
+                    flows,
+                    T::one(),
+                    !self.payer,
+                )?;
+                return Ok(unit * self.notional);
+            }
+            self.model_value_general(model)
+        })
     }
 
     fn model_value_general(&self, model: &DatedGsrModel<T>) -> Result<T, DatedGsrError> {
@@ -1319,13 +1329,13 @@ impl<T: Real> GsrSwaptionHelper<T> {
         // Shift by g_0 = G(te, model_start) * sd so the leading start-date term is O(1) in z:
         // V(z) has the same zero set as U(z) = exp(+alpha_0 * z + 0.5 * alpha_0^2) * V(z).
         let alpha0 = model.g_factor(te, self.model_start) * sd;
-        let eval_u = |z: f64| -> (f64, f64) {
+        let eval_u_raw = |z: f64| -> (f64, f64) {
             let mut val = 0.0;
             let mut der = 0.0;
             for p in &pieces {
                 let da = p.alpha.val() - alpha0.val();
                 let arg = -da * z - 0.5 * (p.alpha.val().powi(2) - alpha0.val().powi(2));
-                let e = arg.clamp(-700.0, 700.0).exp();
+                let e = arg.exp();
                 let term = p.w.val() * e;
                 val += term;
                 der -= term * da;
@@ -1333,50 +1343,85 @@ impl<T: Real> GsrSwaptionHelper<T> {
             (val, der)
         };
 
-        // Sample coarse grid on [-12, 12] to verify single crossing or fall back to grid integration.
+        // Sample coarse grid on [-8, 8] to detect crossings (coalescing exact `v == 0.0` knots
+        // by tracking the last nonzero `(anchor_z, anchor_v)`), then adaptively widen
+        // non-overflowing wing bounds (#3072 parity) for deep ITM/OTM strikes.
         let mut crossings = Vec::new();
         let n_scan = 48;
-        let mut prev_z = -12.0;
-        let (mut prev_v, _) = eval_u(prev_z);
-        for k in 1..=n_scan {
-            let z = -12.0 + 24.0 * (k as f64) / (n_scan as f64);
-            let (v, _) = eval_u(z);
-            if ((prev_v <= 0.0 && v >= 0.0) || (prev_v >= 0.0 && v <= 0.0)) && prev_v != v {
-                crossings.push((prev_z, z, prev_v, v));
+        let mut anchor: Option<(f64, f64)> = None;
+        let mut pending_zero: Option<f64> = None;
+        for k in 0..=n_scan {
+            let z = -8.0 + 16.0 * (k as f64) / (n_scan as f64);
+            let (v, _) = eval_u_raw(z);
+            if !v.is_finite() {
+                anchor = None;
+                pending_zero = None;
+                continue;
             }
-            prev_z = z;
-            prev_v = v;
+            if v == 0.0 {
+                if pending_zero.is_none() {
+                    pending_zero = Some(z);
+                }
+                continue;
+            }
+            if let Some((az, av)) = anchor {
+                if (av < 0.0 && v > 0.0) || (av > 0.0 && v < 0.0) {
+                    crossings.push((az, z, av, v));
+                }
+            } else if let Some(z0) = pending_zero {
+                crossings.push((z0, z, 0.0, v));
+            }
+            anchor = Some((z, v));
+            pending_zero = None;
+        }
+        if let (Some((az, av)), Some(z0)) = (anchor, pending_zero) {
+            crossings.push((az, z0, av, 0.0));
+        }
+
+        if crossings.is_empty()
+            && let Ok((lo_w, hi_w)) =
+                crate::gaussian1d_capfloor::bracket_r_star(|z| eval_u_raw(z).0, -8.0, 8.0)
+        {
+            let (flo, _) = eval_u_raw(lo_w);
+            let (fhi, _) = eval_u_raw(hi_w);
+            if flo.is_finite() && fhi.is_finite() && flo * fhi <= 0.0 && flo != fhi {
+                crossings.push((lo_w, hi_w, flo, fhi));
+            }
         }
 
         if crossings.len() == 1 {
-            let (a, b, fa, _) = crossings[0];
-            // If fa < 0 && fb > 0, U(z) > 0 for z > root (integrate [root, +inf));
-            // if fa > 0 && fb < 0, U(z) > 0 for z < root (integrate (-inf, root]).
-            let upper_tail = fa < 0.0;
-            let root = brent_solve(|z| eval_u(z).0, a, b, 1e-14, 200)
+            let (a, b, fa, fb) = crossings[0];
+            // If fb > fa, U(z) > 0 for z > root (integrate [root, +inf));
+            // if fb < fa, U(z) > 0 for z < root (integrate (-inf, root]).
+            let upper_tail = fb > fa;
+            let root = brent_solve(|z| eval_u_raw(z).0, a, b, 1e-14, 400)
                 .map_err(|_| DatedGsrError::Numerical)?;
-            let mut slope = T::zero();
-            let mut curv = 0.0;
-            for p in &pieces {
-                let da = p.alpha - alpha0;
-                let arg = -da * root - (p.alpha * p.alpha - alpha0 * alpha0) * 0.5;
-                let term = p.w * arg.exp();
-                slope -= term * da;
-                curv += term.val() * da.val().powi(2);
-            }
-            let z_star = try_ift_lift_1d(
-                root,
-                |z| {
-                    pieces.iter().fold(T::zero(), |acc, p| {
-                        let da = p.alpha - alpha0;
-                        let arg = -da * z - (p.alpha * p.alpha - alpha0 * alpha0) * 0.5;
-                        acc + p.w * arg.exp()
-                    })
-                },
-                slope,
-                curv,
-            )
-            .map_err(|_| DatedGsrError::Numerical)?;
+            let z_star = if root.abs() > 38.0 {
+                T::from_f64(root)
+            } else {
+                let mut slope = T::zero();
+                let mut curv = 0.0;
+                for p in &pieces {
+                    let da = p.alpha - alpha0;
+                    let arg = -da * root - (p.alpha * p.alpha - alpha0 * alpha0) * 0.5;
+                    let term = p.w * arg.exp();
+                    slope -= term * da;
+                    curv += term.val() * da.val().powi(2);
+                }
+                try_ift_lift_1d(
+                    root,
+                    |z| {
+                        pieces.iter().fold(T::zero(), |acc, p| {
+                            let da = p.alpha - alpha0;
+                            let arg = -da * z - (p.alpha * p.alpha - alpha0 * alpha0) * 0.5;
+                            acc + p.w * arg.exp()
+                        })
+                    },
+                    slope,
+                    curv,
+                )
+                .map_err(|_| DatedGsrError::Numerical)?
+            };
 
             // Exact Gaussian expectation of \sum_p w_p exp(-alpha_p z - 0.5 alpha_p^2):
             // Over [z*, +inf): \sum_p w_p * \Phi(-z* - alpha_p)
@@ -1396,7 +1441,7 @@ impl<T: Real> GsrSwaptionHelper<T> {
         }
 
         if crossings.is_empty() {
-            let (v0, _) = eval_u(0.0);
+            let (v0, _) = eval_u_raw(0.0);
             return Ok(if v0 > 0.0 {
                 diff.max_val(T::zero())
             } else {
@@ -1426,27 +1471,29 @@ impl<T: Real> GsrSwaptionHelper<T> {
     }
 
     pub fn implied_volatility(&self, model_npv: T) -> Result<T, DatedGsrError> {
-        let unit = model_npv / self.annuity;
-        if !unit.all_lanes_finite() || unit.val() <= 0. {
-            return Err(DatedGsrError::Numerical);
-        }
-        let t = T::from_f64(self.quote_time);
-        let iv = match self.quote_model {
-            OptionletModel::Normal => {
-                implied_normal_vol(self.forward, self.strike, t, unit, self.payer)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let unit = model_npv / self.annuity;
+            if !unit.all_lanes_finite() || unit.val() <= 0. {
+                return Err(DatedGsrError::Numerical);
             }
-            OptionletModel::ShiftedLognormal { shift } => implied_black_vol(
-                self.forward + shift,
-                self.strike + shift,
-                t,
-                unit,
-                self.payer,
-            ),
-        }
-        .map_err(|_| DatedGsrError::Numerical)?;
-        (iv.all_lanes_finite() && iv.val() > 0.)
-            .then_some(iv)
-            .ok_or(DatedGsrError::Numerical)
+            let t = T::from_f64(self.quote_time);
+            let iv = match self.quote_model {
+                OptionletModel::Normal => {
+                    implied_normal_vol(self.forward, self.strike, t, unit, self.payer)
+                }
+                OptionletModel::ShiftedLognormal { shift } => implied_black_vol(
+                    self.forward + shift,
+                    self.strike + shift,
+                    t,
+                    unit,
+                    self.payer,
+                ),
+            }
+            .map_err(|_| DatedGsrError::Numerical)?;
+            (iv.all_lanes_finite() && iv.val() > 0.)
+                .then_some(iv)
+                .ok_or(DatedGsrError::Numerical)
+        })
     }
 
     pub fn residual(
@@ -1454,15 +1501,17 @@ impl<T: Real> GsrSwaptionHelper<T> {
         model: &DatedGsrModel<T>,
         objective: HwFitObjective,
     ) -> Result<T, DatedGsrError> {
-        let p = self.model_value(model)?;
-        let r = match objective {
-            HwFitObjective::AbsolutePrice => p - self.market_value,
-            HwFitObjective::RelativePrice => (p - self.market_value) / self.market_value,
-            HwFitObjective::ImpliedVolatility => self.implied_volatility(p)? - self.volatility,
-        };
-        r.all_lanes_finite()
-            .then_some(r)
-            .ok_or(DatedGsrError::Numerical)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let p = self.model_value(model)?;
+            let r = match objective {
+                HwFitObjective::AbsolutePrice => p - self.market_value,
+                HwFitObjective::RelativePrice => (p - self.market_value) / self.market_value,
+                HwFitObjective::ImpliedVolatility => self.implied_volatility(p)? - self.volatility,
+            };
+            r.all_lanes_finite()
+                .then_some(r)
+                .ok_or(DatedGsrError::Numerical)
+        })
     }
 
     fn to_primal(&self) -> GsrSwaptionHelper<f64> {

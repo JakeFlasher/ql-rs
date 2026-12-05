@@ -88,6 +88,17 @@ pub(crate) fn exp_power_times_norm_cdf<T: Real>(log_power: T, z: T) -> T {
     }
 }
 
+/// Evaluates $\exp(\text{log\_power}) \cdot (\Phi(a) - \Phi(b))$ in `T: Real` without
+/// intermediate `inf * 0 = NaN`, `inf - inf = NaN`, or right-tail `1 - 1` cancellation.
+#[inline]
+pub(crate) fn exp_power_times_norm_cdf_diff<T: Real>(log_power: T, a: T, b: T) -> T {
+    if a.val() > 0.0 && b.val() > 0.0 {
+        exp_power_times_norm_cdf(log_power, -b) - exp_power_times_norm_cdf(log_power, -a)
+    } else {
+        exp_power_times_norm_cdf(log_power, a) - exp_power_times_norm_cdf(log_power, b)
+    }
+}
+
 /// Prices an American digital (cash-or-nothing or asset-or-nothing) option using
 /// Reiner & Rubinstein (1991) / QuantLib `AnalyticDigitalAmericanEngine` and
 /// `AnalyticDigitalAmericanKOEngine`.

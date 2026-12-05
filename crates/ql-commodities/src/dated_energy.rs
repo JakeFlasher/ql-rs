@@ -2,11 +2,13 @@
 //! physical quantity independently on each leg; prices are per physical unit.
 mod future;
 mod market;
+mod options;
 mod secondary_cost;
 mod standard_unit;
 pub use future::*;
 pub use market::*;
-use ql_ad::{Real, ScaledJetCoeff as Wide};
+pub use options::*;
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_curves::{CashflowDiscount, DatedCashflowError, SwapValuationDates, YieldTermStructure};
 use ql_time::{BitsetCalendar, Date, DayCounter};
 pub use secondary_cost::*;
@@ -280,144 +282,150 @@ impl<T: Real> DatedEnergySwap<T> {
         mut fx: impl FnMut(EnergyFxQuery<'_>) -> Result<T, EnergyError>,
         mut emit: impl FnMut(T, T, T, T, Wide),
     ) -> Result<EnergySwapValue<T>, EnergyError> {
-        if dates.settlement < m.as_of || !market::label(m.report_currency) {
-            return Err(EnergyError::InvalidTerms);
-        }
-        let mut out = EnergySwapValue {
-            npv: T::zero(),
-            pay_leg_pv: T::zero(),
-            receive_leg_pv: T::zero(),
-            payments: Vec::new(),
-        };
-        let mut rate =
-            |from: &str, to: &str, date, purpose| exchange_rate(&mut fx, from, to, date, purpose);
-        for (i, p) in self.periods.iter().enumerate() {
-            for (side, leg, clause, market) in [
-                (EnergySide::Pay, &self.pay, &p.pay, &m.pay),
-                (EnergySide::Receive, &self.receive, &p.receive, &m.receive),
-            ] {
-                let date = clause.payment_date;
-                if !dates.entitled(date) {
-                    continue;
-                }
-                let market = market.as_ref().ok_or(EnergyError::MissingMarket)?;
-                if leg.payment_currency != market.discount_currency
-                    || !dates.valid(m.as_of, market.discount.reference_date())
-                {
-                    return Err(EnergyError::InvalidTerms);
-                }
-                let df =
-                    CashflowDiscount::new(market.discount, market.discount_clock, dates.npv_date)?
-                        .at(date)?;
-                let sign = if side == EnergySide::Pay { -1. } else { 1. };
-                let mut cash = T::zero();
-                let mut components = Vec::new();
-                let mut observations = Vec::with_capacity(clause.observations.len());
-                for o in &clause.observations {
-                    if o.weight == 0. {
+        TapeScope::rollback_on_err(|| {
+            if dates.settlement < m.as_of || !market::label(m.report_currency) {
+                return Err(EnergyError::InvalidTerms);
+            }
+            let mut out = EnergySwapValue {
+                npv: T::zero(),
+                pay_leg_pv: T::zero(),
+                receive_leg_pv: T::zero(),
+                payments: Vec::new(),
+            };
+            let mut rate = |from: &str, to: &str, date, purpose| {
+                exchange_rate(&mut fx, from, to, date, purpose)
+            };
+            for (i, p) in self.periods.iter().enumerate() {
+                for (side, leg, clause, market) in [
+                    (EnergySide::Pay, &self.pay, &p.pay, &m.pay),
+                    (EnergySide::Receive, &self.receive, &p.receive, &m.receive),
+                ] {
+                    let date = clause.payment_date;
+                    if !dates.entitled(date) {
                         continue;
                     }
-                    let (fx_date, kind) = match leg.price_fx {
-                        EnergyFxTiming::Valuation => (m.as_of, EnergyFxUse::Valuation),
-                        EnergyFxTiming::Fixing => (o.fixing_date, EnergyFxUse::Fixing),
-                        EnergyFxTiming::Payment => (date, EnergyFxUse::Payment),
-                    };
-                    let mut convert = |price: T, ccy: &str, unit| {
-                        let physical = p.unit.units_in(unit)?;
-                        let exchange = rate(ccy, &leg.payment_currency, fx_date, kind)?;
-                        if EMIT {
-                            components.push((
-                                price,
-                                exchange,
-                                Wide::from_f64(sign) * p.quantity * o.weight * physical,
-                            ));
+                    let market = market.as_ref().ok_or(EnergyError::MissingMarket)?;
+                    if leg.payment_currency != market.discount_currency
+                        || !dates.valid(m.as_of, market.discount.reference_date())
+                    {
+                        return Err(EnergyError::InvalidTerms);
+                    }
+                    let df = CashflowDiscount::new(
+                        market.discount,
+                        market.discount_clock,
+                        dates.npv_date,
+                    )?
+                    .at(date)?;
+                    let sign = if side == EnergySide::Pay { -1. } else { 1. };
+                    let mut cash = T::zero();
+                    let mut components = Vec::new();
+                    let mut observations = Vec::with_capacity(clause.observations.len());
+                    for o in &clause.observations {
+                        if o.weight == 0. {
+                            continue;
                         }
-                        Ok::<T, EnergyError>(convert_price(price, exchange, physical))
-                    };
-                    let (price, source, index_level) = match &leg.price {
-                        EnergyPrice::Fixed(x) => (
-                            convert(x.amount, &x.currency, x.unit)?,
-                            EnergyPriceSource::Fixed,
-                            None,
-                        ),
-                        EnergyPrice::Indexed { index, basis } => {
-                            let (v, src) = market
-                                .index
-                                .as_ref()
-                                .ok_or(EnergyError::MissingMarket)?
-                                .price(index, o.fixing_date, m.as_of)?;
-                            let raw = v;
-                            let mut v = convert(raw, index.currency(), index.unit())?;
-                            if let Some(z) = basis {
-                                v += convert(z.amount, &z.currency, z.unit)?;
+                        let (fx_date, kind) = match leg.price_fx {
+                            EnergyFxTiming::Valuation => (m.as_of, EnergyFxUse::Valuation),
+                            EnergyFxTiming::Fixing => (o.fixing_date, EnergyFxUse::Fixing),
+                            EnergyFxTiming::Payment => (date, EnergyFxUse::Payment),
+                        };
+                        let mut convert = |price: T, ccy: &str, unit| {
+                            let physical = p.unit.units_in(unit)?;
+                            let exchange = rate(ccy, &leg.payment_currency, fx_date, kind)?;
+                            if EMIT {
+                                components.push((
+                                    price,
+                                    exchange,
+                                    Wide::from_f64(sign) * p.quantity * o.weight * physical,
+                                ));
                             }
-                            (v, src, Some(raw))
+                            Ok::<T, EnergyError>(convert_price(price, exchange, physical))
+                        };
+                        let (price, source, index_level) = match &leg.price {
+                            EnergyPrice::Fixed(x) => (
+                                convert(x.amount, &x.currency, x.unit)?,
+                                EnergyPriceSource::Fixed,
+                                None,
+                            ),
+                            EnergyPrice::Indexed { index, basis } => {
+                                let (v, src) = market
+                                    .index
+                                    .as_ref()
+                                    .ok_or(EnergyError::MissingMarket)?
+                                    .price(index, o.fixing_date, m.as_of)?;
+                                let raw = v;
+                                let mut v = convert(raw, index.currency(), index.unit())?;
+                                if let Some(z) = basis {
+                                    v += convert(z.amount, &z.currency, z.unit)?;
+                                }
+                                (v, src, Some(raw))
+                            }
+                        };
+                        let quantity = p.quantity * o.weight;
+                        let part = price * (sign * quantity);
+                        if quantity == 0. || !price.all_lanes_finite() || !part.all_lanes_finite() {
+                            return Err(EnergyError::InvalidValue);
                         }
-                    };
-                    let quantity = p.quantity * o.weight;
-                    let part = price * (sign * quantity);
-                    if quantity == 0. || !price.all_lanes_finite() || !part.all_lanes_finite() {
+                        cash += part;
+                        observations.push(EnergyObservationValue {
+                            delivery_date: o.delivery_date,
+                            fixing_date: o.fixing_date,
+                            source,
+                            index_level,
+                            quantity,
+                            price,
+                            signed_cash: part,
+                        });
+                    }
+                    let local_pv = cash * df;
+                    let reporting_fx = rate(
+                        &leg.payment_currency,
+                        m.report_currency,
+                        dates.npv_date,
+                        EnergyFxUse::Reporting,
+                    )?;
+                    let reporting_pv = local_pv * reporting_fx;
+                    if EMIT {
+                        for (price, ex, units) in components {
+                            emit(price, ex, df, reporting_fx, units);
+                        }
+                    }
+                    if ![cash, local_pv, reporting_pv]
+                        .iter()
+                        .all(|x| x.all_lanes_finite())
+                    {
                         return Err(EnergyError::InvalidValue);
                     }
-                    cash += part;
-                    observations.push(EnergyObservationValue {
-                        delivery_date: o.delivery_date,
-                        fixing_date: o.fixing_date,
-                        source,
-                        index_level,
-                        quantity,
-                        price,
-                        signed_cash: part,
+                    match side {
+                        EnergySide::Pay => out.pay_leg_pv += reporting_pv,
+                        EnergySide::Receive => out.receive_leg_pv += reporting_pv,
+                    }
+                    out.payments.push(EnergyPayment {
+                        period: i,
+                        side,
+                        payment_date: date,
+                        currency: leg.payment_currency.clone(),
+                        unit: p.unit,
+                        observations,
+                        signed_cash: cash,
+                        local_pv,
+                        reporting_pv,
                     });
                 }
-                let local_pv = cash * df;
-                let reporting_fx = rate(
-                    &leg.payment_currency,
-                    m.report_currency,
-                    dates.npv_date,
-                    EnergyFxUse::Reporting,
-                )?;
-                let reporting_pv = local_pv * reporting_fx;
-                if EMIT {
-                    for (price, ex, units) in components {
-                        emit(price, ex, df, reporting_fx, units);
-                    }
-                }
-                if ![cash, local_pv, reporting_pv]
-                    .iter()
-                    .all(|x| x.all_lanes_finite())
-                {
-                    return Err(EnergyError::InvalidValue);
-                }
-                match side {
-                    EnergySide::Pay => out.pay_leg_pv += reporting_pv,
-                    EnergySide::Receive => out.receive_leg_pv += reporting_pv,
-                }
-                out.payments.push(EnergyPayment {
-                    period: i,
-                    side,
-                    payment_date: date,
-                    currency: leg.payment_currency.clone(),
-                    unit: p.unit,
-                    observations,
-                    signed_cash: cash,
-                    local_pv,
-                    reporting_pv,
-                });
             }
-        }
-        out.npv = out.pay_leg_pv + out.receive_leg_pv;
-        if !out.npv.all_lanes_finite()
-            || !out.pay_leg_pv.all_lanes_finite()
-            || !out.receive_leg_pv.all_lanes_finite()
-        {
-            return Err(EnergyError::InvalidValue);
-        }
-        Ok(out)
+            out.npv = out.pay_leg_pv + out.receive_leg_pv;
+            if !out.npv.all_lanes_finite()
+                || !out.pay_leg_pv.all_lanes_finite()
+                || !out.receive_leg_pv.all_lanes_finite()
+            {
+                return Err(EnergyError::InvalidValue);
+            }
+            Ok(out)
+        })
     }
 }
 
-fn exchange_rate<T: Real>(
+pub(super) fn exchange_rate<T: Real>(
     fx: &mut impl FnMut(EnergyFxQuery<'_>) -> Result<T, EnergyError>,
     from: &str,
     to: &str,
@@ -442,7 +450,7 @@ fn exchange_rate<T: Real>(
 
 // Convert a price per physical unit and its FX mark without overflowing the
 // intermediate quote before the opposing scale (including AD lanes).
-fn convert_price<T: Real>(price: T, fx: T, units: f64) -> T {
+pub(super) fn convert_price<T: Real>(price: T, fx: T, units: f64) -> T {
     let p = Wide::from_f64(price.val());
     let q = Wide::from_f64(fx.val());
     let u = Wide::from_f64(units);

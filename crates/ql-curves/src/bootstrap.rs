@@ -240,6 +240,8 @@ pub fn bootstrap_global_multicurve(
 }
 pub type SingleCurveJet2Evaluator =
     Arc<dyn Fn(&DiscountCurve<Dual2<2>>, Dual2<2>) -> Dual2<2> + Send + Sync>;
+pub type SingleCurveYtsJet2Evaluator =
+    Arc<dyn Fn(&dyn YieldTermStructure<Dual2<2>>, Dual2<2>) -> Dual2<2> + Send + Sync>;
 type MultiCurveJet2Fn = Arc<
     dyn Fn(&DiscountCurve<Dual2<2>>, &DiscountCurve<Dual2<2>>, Dual2<2>) -> Dual2<2> + Send + Sync,
 >;
@@ -1367,6 +1369,22 @@ pub trait SingleCurveHelper: Send + Sync + Any {
     ) -> Option<Arc<dyn Fn(&DiscountCurve<Dual2<2>>, Dual2<2>) -> Dual2<2> + Send + Sync>> {
         None
     }
+    fn residual_yts(&self, _curve: &dyn YieldTermStructure<f64>) -> Option<f64> {
+        None
+    }
+    fn residual_yts_dual(&self, _curve: &dyn YieldTermStructure<Dual<1>>) -> Option<Dual<1>> {
+        None
+    }
+    fn residual_yts_jet2(
+        &self,
+        _curve: &dyn YieldTermStructure<Dual2<2>>,
+        _quote: Dual2<2>,
+    ) -> Option<Dual2<2>> {
+        None
+    }
+    fn boxed_yts_jet2_evaluator(&self) -> Option<SingleCurveYtsJet2Evaluator> {
+        None
+    }
 }
 
 fn single_curve_helper_kind(h: &dyn SingleCurveHelper) -> Option<RateInstrumentKind> {
@@ -1418,6 +1436,29 @@ macro_rules! impl_single_curve_helper {
                 let this = self.clone();
                 Some(Arc::new(move |c, quote| {
                     let ($s, $c, $q) = (&this, c, quote);
+                    $res
+                }))
+            }
+            fn residual_yts(&self, c: &dyn YieldTermStructure<f64>) -> Option<f64> {
+                let ($s, $c, $q) = (self, &c, self.$quote_field);
+                Some(($res).val())
+            }
+            fn residual_yts_dual(&self, c: &dyn YieldTermStructure<Dual<1>>) -> Option<Dual<1>> {
+                let ($s, $c, $q) = (self, &c, Dual::from_value(self.$quote_field));
+                Some($res)
+            }
+            fn residual_yts_jet2(
+                &self,
+                c: &dyn YieldTermStructure<Dual2<2>>,
+                quote: Dual2<2>,
+            ) -> Option<Dual2<2>> {
+                let ($s, $c, $q) = (self, &c, quote);
+                Some($res)
+            }
+            fn boxed_yts_jet2_evaluator(&self) -> Option<SingleCurveYtsJet2Evaluator> {
+                let this = self.clone();
+                Some(Arc::new(move |c, quote| {
+                    let ($s, $c, $q) = (&this, &c, quote);
                     $res
                 }))
             }

@@ -192,6 +192,20 @@ impl<T: Real> DatedCmsCoupon<T> {
     pub fn payoff(&self) -> CmsPayoff<T> {
         self.payoff
     }
+    pub fn gearing(&self) -> T {
+        self.gearing
+    }
+    pub fn spread(&self) -> T {
+        self.spread
+    }
+    pub fn notional(&self) -> f64 {
+        self.notional
+    }
+    pub(crate) fn with_payoff(&self, payoff: CmsPayoff<T>) -> Self {
+        let mut out = self.clone();
+        out.payoff = payoff;
+        out
+    }
     pub fn tenor(&self) -> Period {
         self.index.tenor
     }

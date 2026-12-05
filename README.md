@@ -8,42 +8,62 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
 
 ## Scope
 
-- **Core pricing and calibration:** chained composite B-spline / meeting-step /
-  turn-window multi-curve, global IBOR/RFR/BMA index presets, composable spreaded /
-  implied / quanto / Smith–Wilson yield adapters, and FX swap / XCCY discounting
-  (`Dual2` IFT Cross-Gamma); 1D/2D interpolators, adaptive quadratures/ODEs, root
-  solvers with IFT, derivative-free/quasi-Newton/global optimizers, and copulas;
-  seeded random-feature ridge surrogates; settlement-aware fixed, floating-rate,
-  CMS-rate, callable/OAS, convertible, catastrophe (`BetaCatRisk`), CPI-linked, and
-  issuer-risky FRP bonds, nonlinear fitted bond curves (NSS/splines/polynomials with
-  `Dual2` optimality IFT), dated bond forwards, zero-coupon/multi-reset/arithmetic-OIS/BMA
-  swaps, equity total-return swaps, perpetual futures, and Z-spread analytics; dated
-  risky asset swaps, `CreditRisk+` / saddlepoint portfolio loss, dated ISDA CDS
-  spread/upfront calibration, and Nth-to-default baskets; 1F `DatedGsrModel`,
+- **Core pricing and calibration:** simultaneous/cyclic `MultiCurveSystem`
+  (`GlobalBootstrap`) and chained composite B-spline / meeting-step / turn-window
+  multi-curve calibration with `Dual2` quote Hessians, global IBOR/RFR/BMA index
+  presets, Hagan–West `ConvexMonotoneInterpolator`, composable spreaded / composite /
+  spliced / implied / quanto / Smith–Wilson yield adapters, and FX swap,
+  constant-notional fixed-vs-floating XCCY, and `FxReset` discounting (`Dual2` IFT
+  Cross-Gamma); 1D/2D interpolators, adaptive quadratures/ODEs, root solvers with IFT,
+  derivative-free/quasi-Newton/global optimizers, and copulas; seeded random-feature
+  ridge surrogates; settlement-aware fixed, floating-rate, CMS-rate, callable/OAS
+  (`TreeCallableFixedRateBondEngine`, `BlackCallableFixedRateBondEngine`), convertible,
+  catastrophe (`BetaCatRisk`), CPI-linked (`DatedCpiBondCurveHelper`), and issuer-risky
+  FRP bonds, nonlinear fitted bond curves (NSS/splines/polynomials with `Dual2`
+  optimality IFT), dated bond forwards, compounded-fixed OIS, domestic IBOR/OIS/funding
+  basis, zero-coupon/multi-reset/arithmetic-OIS/BMA swaps, bilateral `CvaSwap`
+  (`CounterpartyAdjSwapEngine`), equity total-return swaps, perpetual futures, and
+  Z-spread analytics; dated risky asset swaps, `CreditRisk+` / saddlepoint portfolio
+  loss, dated ISDA, `MidPoint` / `Integral` forward-starting CDS, multi-trait
+  `PiecewiseDefaultCurve` calibration, and Nth-to-default baskets; 1F `DatedGsrModel`
+  and `DatedMarkovFunctional`, `Gaussian1d` cap/floor and Jamshidian swaptions,
   nonstandard/float-float/Hagan irregular swaptions, European/SABR-cube and
-  HW1F-memory/G2++ Bermudan swaptions, discrete-tenor forward, constant-maturity and co-terminal
-  swap market models with changing numeraires, joint fine-caplet/coarse-swaption calibration,
-  portfolio pathwise risk, and callable-swap exercise with held-out regression and nested dual bounds,
-  tenor-basis optionlet/CMS strippers, and
-  digital/range-accrual/quanto/CMS-spread coupons; seasonal ZCIIS/YoY/CPI curves,
-  quarterly/monthly indices, and YoY optionlet strippers; Kahale, HKLW no-arbitrage
-  SABR, ABCD, SVI/eSSVI/SABR/ZABR, and diamond-forest volatility surfaces with
-  magic-strike swaps; ISO currency/rounding/`Money` ledger, FX sticky-delta surfaces,
-  and Vanna–Volga single/double barriers; physical energy swaps, Kluge/Geman–Roncoroni
-  spiky power models, and VPP/swing/storage FD/DP engines; Heston/PTD-Heston/Bates/Double-Heston
-  AES, Heston forward-start options, locally and globally clipped cliquets and discrete
-  fixed- and floating-strike geometric and arithmetic Asians with dated fixings, CEV/GJR-GARCH/CLV/CIR/Extended-CIR/Generalized-HW models, optimal-contour and
-  Junike-certified COS, 4-factor PDV joint SPX/VIX, Riesz B-spline Lévy
-  `PROJ`/`BPROJ`/`APROJ`/`CTMC-PROJ`, explicit Cheyette / randomized Hull–White / affine
-  RFR rates, heterogeneous factor-copula bespoke CDOs and arbitrage-free `ETL` surfaces,
-  Andersen–Lake `QD+`/`QD-FP` American, Hart–Ross soft and Heynen–Kat partial-time /
-  two-asset barriers, partial-time lookbacks, Piecewise-Uniform CTMC Parisian, dated
-  compound/chooser/extendible equity decisions, Choi adaptive arithmetic basket/Asian
-  quadrature, Večer Asian PDE, Fokker–Planck RND and Heston-SLV / Bates / SABR / 2D
-  TR-BDF2/ADI finite differences, Sobol/Halton/Faure/Burley/collocation/Ziggurat MC
-  and path-signature / out-of-sample LSMC optimal stopping, three-factor
-  Heston–Hull–White ADI with fixed dividends and exercise, Likelihood-Ratio /
-  Malliavin discontinuous DML, and structured fixed income including `CocoCat` bonds.
+  HW1F-memory/G2++ tree and 1D/2D FD (`FdHullWhiteSwaptionEngine`,
+  `FdG2SwaptionEngine`) Bermudan/American swaptions, adapted multi-notice physical
+  Treasury forward delivery, discrete-tenor forward, constant-maturity and co-terminal
+  swap market models with changing numeraires, joint fine-caplet/coarse-swaption
+  calibration, portfolio pathwise risk, and callable-swap exercise with held-out
+  regression and nested dual bounds, tenor-basis optionlet/CMS strippers, and
+  digital/range-accrual/quanto/CMS-spread/stripped/sticky-ratchet coupons; seasonal
+  ZCIIS/YoY/CPI curves, quarterly/monthly indices, forward-starting `DatedForwardCpiCapFloor`,
+  `DatedCpiLeg`, and YoY optionlet strippers; Andreasen–Huge local/implied volatility
+  calibration, Kahale, HKLW no-arbitrage SABR, ABCD, SVI/eSSVI/SABR/ZABR, and
+  diamond-forest volatility surfaces with magic-strike swaps; ISO
+  currency/rounding/`Money` ledger, FX sticky-delta surfaces, and Vanna–Volga
+  single/double barriers; physical energy swaps, Turnbull–Wakeman/Cardano APOs,
+  heat-rate/density spread strips, 3D Kluge–ExtOU spark-spread PIDE, Kluge/Geman–Roncoroni
+  spiky power models, and VPP/swing/storage FD/DP engines; small-$\sigma_v$ Heston,
+  PTD-Heston, `AnalyticH1HW` / `McHestonHullWhiteEngine`, `BatesDoubleExp` /
+  `BatesDetJump`, Double-Heston AES, `HestonSlvMcModel` particle SLV, 1-/2-unfinished
+  sampled Heston nonlinear variance options, Heston forward-start options, locally and
+  globally clipped cliquets and discrete fixed- and floating-strike geometric and
+  arithmetic Asians with dated fixings, CEV/GJR-GARCH/CLV/CIR/Extended-CIR/Generalized-HW
+  models, optimal-contour and Junike-certified COS, 4-factor PDV joint SPX/VIX, Riesz
+  B-spline Lévy `PROJ`/`BPROJ`/`APROJ`/`CTMC-PROJ`, explicit Cheyette / randomized
+  Hull–White / affine RFR rates, heterogeneous factor-copula bespoke CDOs and
+  arbitrage-free `ETL` surfaces, Andersen–Lake `QD+`/`QD-FP` American, Suo–Wang /
+  Ikeda–Kunitomo / Perturbative / Binary / Quanto / Hart–Ross soft / Heynen–Kat
+  partial-time / two-asset barriers, dated full and partial-time lookbacks,
+  Bjerksund–Stensland / Operator-Splitting / Pearson / Gaussian-Copula spread engines,
+  Piecewise-Uniform CTMC Parisian, dated compound/chooser/extendible equity decisions,
+  Choi adaptive arithmetic basket/Asian quadrature, 1D/2D `FdBlackScholesBarrierEngine`
+  (`FdmPointHistoryCondition` discrete-dividend knock-in) / `FdHestonBarrierEngine` /
+  `FdBlackScholesAsianEngine` / PCA `FdNdimBlackScholesVanillaEngine` / Večer Asian PDE,
+  Fokker–Planck RND and Heston-SLV / Bates / SABR / 2D TR-BDF2/ADI finite differences,
+  Sobol/Halton/Faure/Burley/collocation/Ziggurat MC and path-signature / out-of-sample
+  LSMC optimal stopping, three-factor Heston–Hull–White ADI with fixed dividends and
+  exercise, Likelihood-Ratio / Malliavin discontinuous DML, and structured fixed income
+  including `CocoCat` bonds.
 - **Chinese convertible and exchangeable bonds (`ccb`):** immutable SSE/SZSE contract and
   calendar resolution, Tsiveriotis–Fernandes / CRR trees, AFV PDE, LSMC, continuous-time
   jump/VWAP-reset/halt-queue/price-cage PIDE and panel IFT calibration, multi-venue

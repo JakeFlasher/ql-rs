@@ -26,3 +26,6 @@ pub use cashflow_discount::*;
 
 pub mod yield_adapters;
 pub use yield_adapters::*;
+
+pub mod multicurve_system;
+pub use multicurve_system::*;

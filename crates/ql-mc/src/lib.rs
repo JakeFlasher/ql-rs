@@ -43,3 +43,8 @@ pub use dated_gaussian_tilt::DatedGaussianTilt;
 pub mod dated_lognormal_path;
 mod dated_path_root;
 pub use dated_lognormal_path::*;
+
+pub mod heston_slv_mc;
+pub use heston_slv_mc::*;
+pub mod mc_heston_hull_white;
+pub use mc_heston_hull_white::*;

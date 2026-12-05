@@ -8,12 +8,12 @@ use crate::{
 };
 use ql_ad::{Real, try_ift_lift_1d};
 use ql_curves::{
-    CashflowDiscount, Compounding, FixedCouponPeriod, InterestRate, RateIndex, RateIndexError,
-    YieldTermStructure,
+    CashflowDiscount, Compounding, FixedCouponPeriod, FixingPolicy, FrozenDiscount, IndexFixings,
+    InterestRate, RateIndex, RateIndexError, YieldTermStructure,
 };
 use ql_time::{
     BusinessDayConvention, Date, DateGenerationRule, DayCounter, Frequency, Period, Schedule,
-    ScheduleBuilder,
+    ScheduleBuilder, TimeError,
 };
 use std::sync::Arc;
 
@@ -255,24 +255,25 @@ impl MultipleResetsCoupon {
         rate_spread: T,
         coupon_spread: T,
     ) -> Result<MultipleResetsCouponValue<T>, DatedSwapVariantError> {
-        if !notional.is_finite()
-            || notional < 0.0
-            || ![gearing, rate_spread, coupon_spread]
-                .iter()
-                .all(|v| v.all_lanes_finite())
-            || gearing.val() == 0.0
-        {
-            return Err(DatedSwapVariantError::InvalidTerms);
-        }
-        let fixings = self.base_fixings(market)?;
-        self.eval_from_fixings(
-            &fixings,
-            method,
-            notional,
-            gearing,
-            rate_spread,
-            coupon_spread,
-        )
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !notional.is_finite()
+                || notional < 0.0
+                || ![gearing, rate_spread, coupon_spread]
+                    .iter()
+                    .all(|v| v.all_lanes_finite())
+            {
+                return Err(DatedSwapVariantError::InvalidTerms);
+            }
+            let fixings = self.base_fixings(market)?;
+            self.eval_from_fixings(
+                &fixings,
+                method,
+                notional,
+                gearing,
+                rate_spread,
+                coupon_spread,
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -286,31 +287,33 @@ impl MultipleResetsCoupon {
         rate_spread: T,
         coupon_spread: T,
     ) -> Result<T, DatedSwapVariantError> {
-        let Some(fraction) = crate::dated_swap_helper::ex_coupon_accrual_fraction(
-            date,
-            self.start,
-            self.end,
-            self.payment,
-            self.ex_coupon,
-            &self.coupon_dc,
-            self.reference,
-        )
-        .map_err(|()| DatedSwapVariantError::InvalidTerms)?
-        else {
-            return Ok(T::zero());
-        };
-        let val = self.value(
-            market,
-            method,
-            notional,
-            gearing,
-            rate_spread,
-            coupon_spread,
-        )?;
-        let out = val.rate * fraction * notional;
-        out.all_lanes_finite()
-            .then_some(out)
-            .ok_or(DatedSwapVariantError::InvalidValue)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let Some(fraction) = crate::dated_swap_helper::ex_coupon_accrual_fraction(
+                date,
+                self.start,
+                self.end,
+                self.payment,
+                self.ex_coupon,
+                &self.coupon_dc,
+                self.reference,
+            )
+            .map_err(|()| DatedSwapVariantError::InvalidTerms)?
+            else {
+                return Ok(T::zero());
+            };
+            let val = self.value(
+                market,
+                method,
+                notional,
+                gearing,
+                rate_spread,
+                coupon_spread,
+            )?;
+            let out = val.rate * fraction * notional;
+            out.all_lanes_finite()
+                .then_some(out)
+                .ok_or(DatedSwapVariantError::InvalidValue)
+        })
     }
 }
 
@@ -457,6 +460,36 @@ impl DatedMultipleResetsSwap {
 
     #[allow(clippy::too_many_arguments)]
     pub fn price_full<
+        T: Real,
+        F: YieldTermStructure<T> + ?Sized,
+        D: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        market: &IndexMarket<'_, F>,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+        fixed_rate: T,
+        gearing: T,
+        rate_spread: T,
+        coupon_spread: T,
+    ) -> Result<DatedMultipleResetsValue<T>, DatedSwapVariantError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.price_full_inner(
+                market,
+                discount,
+                discount_clock,
+                dates,
+                fixed_rate,
+                gearing,
+                rate_spread,
+                coupon_spread,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn price_full_inner<
         T: Real,
         F: YieldTermStructure<T> + ?Sized,
         D: YieldTermStructure<T> + ?Sized,
@@ -661,6 +694,301 @@ impl DatedMultipleResetsSwap {
     }
 }
 
+/// Single-curve calibration helper wrapping [`DatedMultipleResetsSwap`]
+/// (`ql/termstructures/yield/multipleresetsswaphelper.cpp`).
+#[derive(Clone)]
+pub struct DatedMultipleResetsSwapRateHelper {
+    swap: DatedMultipleResetsSwap,
+    as_of: Date,
+    history: IndexFixings,
+    policy: FixingPolicy,
+    projection_clock: DayCounter,
+    rate_spread: f64,
+    coupon_spread: f64,
+    quote: f64,
+    discount: Option<(Arc<dyn YieldTermStructure<f64>>, DayCounter)>,
+}
+
+impl DatedMultipleResetsSwapRateHelper {
+    pub fn try_new(
+        swap: DatedMultipleResetsSwap,
+        as_of: Date,
+        history: IndexFixings,
+        policy: FixingPolicy,
+        projection_clock: DayCounter,
+        rate_spread: f64,
+        quote: f64,
+    ) -> Result<Self, DatedSwapVariantError> {
+        if !rate_spread.is_finite() || !quote.is_finite() {
+            return Err(DatedSwapVariantError::InvalidValue);
+        }
+        if swap.floating_leg().is_empty()
+            || swap.floating_leg()[0].index() != history.index()
+            || !swap.fixed.iter().any(|p| p.payment_date > as_of)
+        {
+            return Err(DatedSwapVariantError::InvalidTerms);
+        }
+        Ok(Self {
+            swap,
+            as_of,
+            history,
+            policy,
+            projection_clock,
+            rate_spread,
+            coupon_spread: 0.0,
+            quote,
+            discount: None,
+        })
+    }
+
+    /// Construct a spot-starting helper matching `QuantLib::MultipleResetsSwapRateHelper`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_tenor(
+        as_of: Date,
+        settlement_days: u32,
+        tenor: Period,
+        quote: f64,
+        index: Arc<RateIndex>,
+        resets_per_coupon: usize,
+        history: IndexFixings,
+        policy: FixingPolicy,
+        projection_clock: DayCounter,
+        method: SubPeriodMethod,
+        rate_spread: f64,
+        fixed_frequency: Option<Frequency>,
+        fixed_day_count: Option<DayCounter>,
+        fixed_convention: BusinessDayConvention,
+    ) -> Result<Self, DatedSwapVariantError> {
+        if index.is_overnight() || resets_per_coupon == 0 {
+            return Err(DatedSwapVariantError::InvalidTerms);
+        }
+        let cal = Arc::new(index.fixing_calendar().clone());
+        let lag =
+            i32::try_from(settlement_days).map_err(|_| DatedSwapVariantError::InvalidTerms)?;
+        let adjusted_ref = cal.try_adjust(as_of, BusinessDayConvention::Following)?;
+        let start_date = if lag == 0 {
+            adjusted_ref
+        } else {
+            cal.try_advance(
+                adjusted_ref,
+                Period::Days(lag),
+                BusinessDayConvention::Following,
+                false,
+            )?
+        };
+        let end_date = match tenor {
+            Period::Days(n) | Period::Frequency(n, Frequency::Daily) => start_date
+                .days()
+                .checked_add(n)
+                .map(Date::from_days)
+                .ok_or(TimeError::OutOfRange)?,
+            Period::Frequency(_, Frequency::Once | Frequency::NoFrequency) => {
+                return Err(DatedSwapVariantError::InvalidTerms);
+            }
+            _ => cal.try_advance(start_date, tenor, BusinessDayConvention::Unadjusted, false)?,
+        };
+        if end_date <= start_date {
+            return Err(DatedSwapVariantError::InvalidTerms);
+        }
+        let reset_tenor = index.tenor();
+        let fixed_tenor = match fixed_frequency {
+            Some(f) if !matches!(f, Frequency::NoFrequency) => Period::Frequency(1, f),
+            _ => {
+                let n = i32::try_from(resets_per_coupon)
+                    .map_err(|_| DatedSwapVariantError::InvalidTerms)?;
+                match reset_tenor {
+                    Period::Days(d) => Period::Days(
+                        d.checked_mul(n)
+                            .ok_or(DatedSwapVariantError::InvalidTerms)?,
+                    ),
+                    Period::Weeks(w) => Period::Weeks(
+                        w.checked_mul(n)
+                            .ok_or(DatedSwapVariantError::InvalidTerms)?,
+                    ),
+                    Period::Months(m) => Period::Months(
+                        m.checked_mul(n)
+                            .ok_or(DatedSwapVariantError::InvalidTerms)?,
+                    ),
+                    Period::Years(y) => Period::Years(
+                        y.checked_mul(n)
+                            .ok_or(DatedSwapVariantError::InvalidTerms)?,
+                    ),
+                    Period::Frequency(k, freq) => Period::Frequency(
+                        k.checked_mul(n)
+                            .ok_or(DatedSwapVariantError::InvalidTerms)?,
+                        freq,
+                    ),
+                }
+            }
+        };
+        let fixed_schedule = ScheduleBuilder::new(start_date, end_date, fixed_tenor, cal.clone())
+            .convention(fixed_convention)
+            .termination_convention(fixed_convention)
+            .rule(DateGenerationRule::Backward)
+            .end_of_month(false)
+            .try_build()?;
+        let float_bdc = index.business_day_convention();
+        let full_reset_schedule =
+            ScheduleBuilder::new(start_date, end_date, reset_tenor, cal.clone())
+                .convention(float_bdc)
+                .termination_convention(float_bdc)
+                .rule(DateGenerationRule::Backward)
+                .end_of_month(false)
+                .try_build()?;
+        let fixed_clock = fixed_day_count.unwrap_or_else(|| index.day_counter().clone());
+        let fixed_payment = SwapPayment {
+            calendar: &cal,
+            convention: fixed_convention,
+            lag_business_days: 0,
+        };
+        let float_payment = SwapPayment {
+            calendar: &cal,
+            convention: float_bdc,
+            lag_business_days: 0,
+        };
+        let swap = DatedMultipleResetsSwap::from_schedules(
+            &fixed_schedule,
+            &full_reset_schedule,
+            resets_per_coupon,
+            DatedMultipleResetsTerms {
+                side: SwapType::Payer,
+                notional: 100.0,
+                index,
+                fixed_tenor,
+                fixed_clock,
+                float_clock: None,
+                fixed_payment,
+                float_payment,
+                fixing_days: None,
+                method,
+            },
+        )?;
+        Self::try_new(
+            swap,
+            as_of,
+            history,
+            policy,
+            projection_clock,
+            rate_spread,
+            quote,
+        )
+    }
+
+    pub fn with_discount_curve(
+        mut self,
+        curve: Arc<dyn YieldTermStructure<f64>>,
+        clock: DayCounter,
+    ) -> Result<Self, DatedSwapVariantError> {
+        if !self
+            .swap
+            .fixed
+            .iter()
+            .any(|p| p.payment_date > curve.reference_date())
+        {
+            return Err(DatedSwapVariantError::InvalidTerms);
+        }
+        self.discount = Some((curve, clock));
+        Ok(self)
+    }
+
+    pub fn with_coupon_spread(mut self, coupon_spread: f64) -> Result<Self, DatedSwapVariantError> {
+        if !coupon_spread.is_finite() {
+            return Err(DatedSwapVariantError::InvalidValue);
+        }
+        self.coupon_spread = coupon_spread;
+        Ok(self)
+    }
+
+    pub fn with_quote(mut self, quote: f64) -> Result<Self, DatedSwapVariantError> {
+        if !quote.is_finite() {
+            return Err(DatedSwapVariantError::InvalidValue);
+        }
+        self.quote = quote;
+        Ok(self)
+    }
+
+    pub fn swap(&self) -> &DatedMultipleResetsSwap {
+        &self.swap
+    }
+
+    pub fn as_of(&self) -> Date {
+        self.as_of
+    }
+
+    pub fn quote(&self) -> f64 {
+        self.quote
+    }
+
+    pub fn latest_relevant_date(&self) -> Date {
+        self.swap.latest_relevant_date()
+    }
+
+    pub fn implied_quote<T: Real>(
+        &self,
+        trial: &impl YieldTermStructure<T>,
+    ) -> Result<T, DatedSwapVariantError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let market = IndexMarket {
+                as_of: self.as_of,
+                history: &self.history,
+                policy: self.policy,
+                forward: trial,
+                curve_clock: &self.projection_clock,
+            };
+            let external;
+            let (discount, dc): (&dyn YieldTermStructure<T>, &DayCounter) = match &self.discount {
+                Some((curve, clock)) => {
+                    external = FrozenDiscount(curve.as_ref());
+                    (&external, clock)
+                }
+                None => (trial, &self.projection_clock),
+            };
+            let settlement = self.as_of.max(discount.reference_date());
+            let npv_date = self
+                .swap
+                .fixed
+                .iter()
+                .map(|p| p.payment_date)
+                .find(|&pay| pay > settlement)
+                .ok_or(DatedSwapVariantError::InvalidTerms)?;
+            self.swap
+                .price_full(
+                    &market,
+                    discount,
+                    dc,
+                    SwapValuationDates {
+                        npv_date,
+                        ..SwapValuationDates::at(settlement)
+                    },
+                    T::zero(),
+                    T::one(),
+                    T::from_f64(self.rate_spread),
+                    T::from_f64(self.coupon_spread),
+                )?
+                .fair_fixed_rate
+                .ok_or(DatedSwapVariantError::InvalidTerms)
+        })
+    }
+
+    pub fn residual<T: Real>(
+        &self,
+        curve: &impl YieldTermStructure<T>,
+    ) -> Result<T, DatedSwapVariantError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let x = self.implied_quote(curve)? - self.quote;
+            x.all_lanes_finite()
+                .then_some(x)
+                .ok_or(DatedSwapVariantError::InvalidValue)
+        })
+    }
+}
+
+crate::dated_swap_helper::impl_single_curve_helper!(
+    DatedMultipleResetsSwapRateHelper,
+    clock: projection_clock,
+    pillar: |s| s.latest_relevant_date()
+);
+
 // ============================================================================
 // DatedZeroCouponSwap
 // ============================================================================
@@ -808,21 +1136,24 @@ impl DatedZeroCouponSwap {
         &self,
         fixed: &ZeroCouponFixedLeg<T>,
     ) -> Result<T, DatedSwapVariantError> {
-        let amt = match fixed {
-            ZeroCouponFixedLeg::FixedPayment(p) => *p,
-            ZeroCouponFixedLeg::CompoundedRate { rate, day_counter } => {
-                let ir = InterestRate::try_new(
-                    *rate,
-                    day_counter.clone(),
-                    Compounding::Compounded(Frequency::Annual),
-                )?;
-                let cf = ir.compound_factor_between(self.start_date, self.maturity_date, None)?;
-                (cf - 1.0) * self.base_nominal
-            }
-        };
-        amt.all_lanes_finite()
-            .then_some(amt)
-            .ok_or(DatedSwapVariantError::InvalidValue)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let amt = match fixed {
+                ZeroCouponFixedLeg::FixedPayment(p) => *p,
+                ZeroCouponFixedLeg::CompoundedRate { rate, day_counter } => {
+                    let ir = InterestRate::try_new(
+                        *rate,
+                        day_counter.clone(),
+                        Compounding::Compounded(Frequency::Annual),
+                    )?;
+                    let cf =
+                        ir.compound_factor_between(self.start_date, self.maturity_date, None)?;
+                    (cf - 1.0) * self.base_nominal
+                }
+            };
+            amt.all_lanes_finite()
+                .then_some(amt)
+                .ok_or(DatedSwapVariantError::InvalidValue)
+        })
     }
 
     /// Price the zero-coupon swap. If `fair_rate_day_counter` is omitted and `fixed` is
@@ -836,97 +1167,99 @@ impl DatedZeroCouponSwap {
         fixed: &ZeroCouponFixedLeg<T>,
         fair_rate_day_counter: Option<&DayCounter>,
     ) -> Result<DatedZeroCouponSwapValue<T>, DatedSwapVariantError> {
-        if !dates.valid(market.as_of, discount.reference_date()) {
-            return Err(DatedSwapVariantError::InvalidTerms);
-        }
-        let fixed_payment = self.fixed_payment_amount(fixed)?;
-        if !dates.entitled(self.payment_date) {
-            return Ok(DatedZeroCouponSwapValue {
-                npv: T::zero(),
-                fixed_leg_npv: T::zero(),
-                floating_leg_npv: T::zero(),
-                fixed_payment,
-                floating_payment: T::zero(),
-                fair_fixed_payment: None,
-                fair_fixed_rate: None,
-            });
-        }
-        let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-        let df = disc.at(self.payment_date)?;
-        let floating_payment = match &self.floating {
-            ZeroCouponFloatingLeg::Ibor(c) => {
-                c.value(
-                    market,
-                    SubPeriodMethod::Compounding,
-                    self.base_nominal,
-                    T::one(),
-                    T::zero(),
-                    T::zero(),
-                )?
-                .amount
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !dates.valid(market.as_of, discount.reference_date()) {
+                return Err(DatedSwapVariantError::InvalidTerms);
             }
-            ZeroCouponFloatingLeg::Overnight(c) => {
-                c.value(market, self.base_nominal, T::one(), T::zero())?
+            let fixed_payment = self.fixed_payment_amount(fixed)?;
+            if !dates.entitled(self.payment_date) {
+                return Ok(DatedZeroCouponSwapValue {
+                    npv: T::zero(),
+                    fixed_leg_npv: T::zero(),
+                    floating_leg_npv: T::zero(),
+                    fixed_payment,
+                    floating_payment: T::zero(),
+                    fair_fixed_payment: None,
+                    fair_fixed_rate: None,
+                });
+            }
+            let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
+            let df = disc.at(self.payment_date)?;
+            let floating_payment = match &self.floating {
+                ZeroCouponFloatingLeg::Ibor(c) => {
+                    c.value(
+                        market,
+                        SubPeriodMethod::Compounding,
+                        self.base_nominal,
+                        T::one(),
+                        T::zero(),
+                        T::zero(),
+                    )?
                     .amount
-            }
-        };
-        let sign = if self.side == SwapType::Payer {
-            1.0
-        } else {
-            -1.0
-        };
-        let fixed_leg_npv = fixed_payment * df * (-sign);
-        let floating_leg_npv = floating_payment * df * sign;
-        let npv = (floating_payment - fixed_payment) * df * sign;
-
-        let rate_dc = fair_rate_day_counter.or(match fixed {
-            ZeroCouponFixedLeg::CompoundedRate { day_counter, .. } => Some(day_counter),
-            ZeroCouponFixedLeg::FixedPayment(_) => None,
-        });
-        let fair_fixed_rate = match rate_dc {
-            Some(dc) => {
-                let compound = floating_payment / self.base_nominal + 1.0;
-                if compound.val() > 0.0 {
-                    Some(
-                        InterestRate::implied_rate_between(
-                            compound,
-                            dc.clone(),
-                            Compounding::Compounded(Frequency::Annual),
-                            self.start_date,
-                            self.maturity_date,
-                            None,
-                        )?
-                        .rate(),
-                    )
-                } else {
-                    None
                 }
+                ZeroCouponFloatingLeg::Overnight(c) => {
+                    c.value(market, self.base_nominal, T::one(), T::zero())?
+                        .amount
+                }
+            };
+            let sign = if self.side == SwapType::Payer {
+                1.0
+            } else {
+                -1.0
+            };
+            let fixed_leg_npv = fixed_payment * df * (-sign);
+            let floating_leg_npv = floating_payment * df * sign;
+            let npv = (floating_payment - fixed_payment) * df * sign;
+
+            let rate_dc = fair_rate_day_counter.or(match fixed {
+                ZeroCouponFixedLeg::CompoundedRate { day_counter, .. } => Some(day_counter),
+                ZeroCouponFixedLeg::FixedPayment(_) => None,
+            });
+            let fair_fixed_rate = match rate_dc {
+                Some(dc) => {
+                    let compound = floating_payment / self.base_nominal + 1.0;
+                    if compound.val() > 0.0 {
+                        Some(
+                            InterestRate::implied_rate_between(
+                                compound,
+                                dc.clone(),
+                                Compounding::Compounded(Frequency::Annual),
+                                self.start_date,
+                                self.maturity_date,
+                                None,
+                            )?
+                            .rate(),
+                        )
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+
+            if ![
+                npv,
+                fixed_leg_npv,
+                floating_leg_npv,
+                fixed_payment,
+                floating_payment,
+            ]
+            .iter()
+            .all(|v| v.all_lanes_finite())
+                || fair_fixed_rate.is_some_and(|v| !v.all_lanes_finite())
+            {
+                return Err(DatedSwapVariantError::InvalidValue);
             }
-            None => None,
-        };
 
-        if ![
-            npv,
-            fixed_leg_npv,
-            floating_leg_npv,
-            fixed_payment,
-            floating_payment,
-        ]
-        .iter()
-        .all(|v| v.all_lanes_finite())
-            || fair_fixed_rate.is_some_and(|v| !v.all_lanes_finite())
-        {
-            return Err(DatedSwapVariantError::InvalidValue);
-        }
-
-        Ok(DatedZeroCouponSwapValue {
-            npv,
-            fixed_leg_npv,
-            floating_leg_npv,
-            fixed_payment,
-            floating_payment,
-            fair_fixed_payment: Some(floating_payment),
-            fair_fixed_rate,
+            Ok(DatedZeroCouponSwapValue {
+                npv,
+                fixed_leg_npv,
+                floating_leg_npv,
+                fixed_payment,
+                floating_payment,
+                fair_fixed_payment: Some(floating_payment),
+                fair_fixed_rate,
+            })
         })
     }
 }

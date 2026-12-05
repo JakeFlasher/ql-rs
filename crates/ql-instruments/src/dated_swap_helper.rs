@@ -52,6 +52,44 @@ macro_rules! impl_single_curve_helper {
                         .unwrap_or_else(|| ql_ad::Dual2::from_value(f64::NAN))
                 }))
             }
+            fn residual_yts(&self, curve: &dyn ql_curves::YieldTermStructure<f64>) -> Option<f64> {
+                Some(self.residual(&curve).unwrap_or(f64::NAN))
+            }
+            fn residual_yts_dual(
+                &self,
+                curve: &dyn ql_curves::YieldTermStructure<ql_ad::Dual<1>>,
+            ) -> Option<ql_ad::Dual<1>> {
+                Some(
+                    self.residual(&curve)
+                        .unwrap_or_else(|_| ql_ad::Dual::from_value(f64::NAN)),
+                )
+            }
+            fn residual_yts_jet2(
+                &self,
+                curve: &dyn ql_curves::YieldTermStructure<ql_ad::Dual2<2>>,
+                quote: ql_ad::Dual2<2>,
+            ) -> Option<ql_ad::Dual2<2>> {
+                use ql_ad::Real;
+                let out = match self.implied_quote(&curve) {
+                    Ok(imp) => {
+                        let diff = imp - quote;
+                        if diff.all_lanes_finite() {
+                            diff
+                        } else {
+                            ql_ad::Dual2::from_value(f64::NAN)
+                        }
+                    }
+                    Err(_) => ql_ad::Dual2::from_value(f64::NAN),
+                };
+                Some(out)
+            }
+            fn boxed_yts_jet2_evaluator(&self) -> Option<ql_curves::SingleCurveYtsJet2Evaluator> {
+                let this = self.clone();
+                Some(std::sync::Arc::new(move |curve, quote| {
+                    <Self as ql_curves::SingleCurveHelper>::residual_yts_jet2(&this, curve, quote)
+                        .unwrap_or_else(|| ql_ad::Dual2::from_value(f64::NAN))
+                }))
+            }
         }
     };
 }
@@ -121,6 +159,22 @@ macro_rules! dated_swap_rate_helper {
             }
             pub fn latest_relevant_date(&self) -> ql_time::Date {
                 self.swap.latest_relevant_date()
+            }
+            pub fn swap(&self) -> &$swap {
+                &self.swap
+            }
+            pub fn as_of(&self) -> ql_time::Date {
+                self.as_of
+            }
+            pub fn quote(&self) -> f64 {
+                self.quote
+            }
+            pub fn with_quote(mut self, quote: f64) -> Result<Self, $err> {
+                if !quote.is_finite() {
+                    return Err($err::InvalidValue);
+                }
+                self.quote = quote;
+                Ok(self)
             }
 
             pub fn implied_quote<T: ql_ad::Real>(

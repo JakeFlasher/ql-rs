@@ -162,6 +162,26 @@ impl<T: Real> DatedEuropeanSwaption<T> {
             swap_length,
         })
     }
+
+    pub fn underlying_swap(&self) -> &DatedIborSwap {
+        &self.swap
+    }
+
+    pub fn exercise_date(&self) -> Date {
+        self.exercise
+    }
+
+    pub fn fixed_rate(&self) -> T {
+        self.fixed_rate
+    }
+
+    pub fn spread(&self) -> T {
+        self.spread
+    }
+
+    pub fn settlement(&self) -> DatedSwaptionSettlement {
+        self.settlement
+    }
     /// Expiry is an event on the market as-of date. Including a same-day
     /// exercise requests its intrinsic cash, not a smile. Underlying payments
     /// on collateral settlement are excluded. The flat cash annuity is a market

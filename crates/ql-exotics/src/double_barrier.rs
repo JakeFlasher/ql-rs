@@ -1,3 +1,4 @@
+use crate::digital_american::exp_power_times_norm_cdf_diff;
 use ql_ad::Real;
 use ql_instruments::OptionType;
 use ql_vol::black_scholes_price;
@@ -55,16 +56,9 @@ pub fn price_double_barrier_option<T: Real>(spec: &DoubleBarrierOptionSpec<T>) -
     let ln_l = spec.barrier_lo.ln();
     let ln_s = spec.spot.ln();
     let ln_l_minus_s = ln_l - ln_s;
-    let exp_mu1_l_s = (mu1 * ln_l_minus_s).exp();
-    let exp_mu2_l_s = (mu2 * ln_l_minus_s).exp();
     let ns = spec.series_terms.max(1);
     let mut acc1 = T::zero();
     let mut acc2 = T::zero();
-    let add = |acc: &mut T, w: T, p: T, sign: f64| {
-        if p.val().abs() > 0.0 {
-            *acc += T::from_f64(sign) * w * p;
-        }
-    };
     if spec.option_type.is_call() {
         if spec.strike.val() >= spec.barrier_hi.val() {
             acc1 = T::zero();
@@ -77,29 +71,20 @@ pub fn price_double_barrier_option<T: Real>(spec: &DoubleBarrierOptionSpec<T>) -
             let base_d4 = (spec.barrier_lo * spec.barrier_lo / (spec.barrier_hi * spec.spot)).ln();
             for n in -ns..=ns {
                 let nf = n as f64;
-                let shift = ln_ratio * (2.0 * nf);
+                let n_ratio = ln_ratio * nf;
+                let shift = n_ratio * 2.0;
                 let d1 = (base_d1 + shift) / std + bsig;
                 let d2 = (base_d2 + shift) / std + bsig;
                 let d3 = (base_d3 - shift) / std + bsig;
                 let d4 = (base_d4 - shift) / std + bsig;
-                let w1a = (mu1 * nf * ln_ratio).exp();
-                let w2a = (mu2 * nf * ln_ratio).exp();
-                let w1b = exp_mu1_l_s / w1a;
-                let w2b = exp_mu2_l_s / w2a;
-                add(&mut acc1, w1a, d1.norm_cdf() - d2.norm_cdf(), 1.0);
-                add(&mut acc1, w1b, d3.norm_cdf() - d4.norm_cdf(), -1.0);
-                add(
-                    &mut acc2,
-                    w2a,
-                    (d1 - std).norm_cdf() - (d2 - std).norm_cdf(),
-                    1.0,
-                );
-                add(
-                    &mut acc2,
-                    w2b,
-                    (d3 - std).norm_cdf() - (d4 - std).norm_cdf(),
-                    -1.0,
-                );
+                let log_w1a = mu1 * n_ratio;
+                let log_w2a = mu2 * n_ratio;
+                let log_w1b = mu1 * (ln_l_minus_s - n_ratio);
+                let log_w2b = mu2 * (ln_l_minus_s - n_ratio);
+                acc1 += exp_power_times_norm_cdf_diff(log_w1a, d1, d2)
+                    - exp_power_times_norm_cdf_diff(log_w1b, d3, d4);
+                acc2 += exp_power_times_norm_cdf_diff(log_w2a, d1 - std, d2 - std)
+                    - exp_power_times_norm_cdf_diff(log_w2b, d3 - std, d4 - std);
             }
         }
     } else if spec.strike.val() <= spec.barrier_lo.val() {
@@ -113,29 +98,20 @@ pub fn price_double_barrier_option<T: Real>(spec: &DoubleBarrierOptionSpec<T>) -
         let base_y4 = (spec.barrier_lo * spec.barrier_lo / (bound * spec.spot)).ln();
         for n in -ns..=ns {
             let nf = n as f64;
-            let shift = ln_ratio * (2.0 * nf);
+            let n_ratio = ln_ratio * nf;
+            let shift = n_ratio * 2.0;
             let y1 = (base_y1 + shift) / std + bsig;
             let y2 = (base_y2 + shift) / std + bsig;
             let y3 = (base_y3 - shift) / std + bsig;
             let y4 = (base_y4 - shift) / std + bsig;
-            let w1a = (mu1 * nf * ln_ratio).exp();
-            let w2a = (mu2 * nf * ln_ratio).exp();
-            let w1b = exp_mu1_l_s / w1a;
-            let w2b = exp_mu2_l_s / w2a;
-            add(
-                &mut acc1,
-                w2a,
-                (y1 - std).norm_cdf() - (y2 - std).norm_cdf(),
-                1.0,
-            );
-            add(
-                &mut acc1,
-                w2b,
-                (y3 - std).norm_cdf() - (y4 - std).norm_cdf(),
-                -1.0,
-            );
-            add(&mut acc2, w1a, y1.norm_cdf() - y2.norm_cdf(), 1.0);
-            add(&mut acc2, w1b, y3.norm_cdf() - y4.norm_cdf(), -1.0);
+            let log_w1a = mu1 * n_ratio;
+            let log_w2a = mu2 * n_ratio;
+            let log_w1b = mu1 * (ln_l_minus_s - n_ratio);
+            let log_w2b = mu2 * (ln_l_minus_s - n_ratio);
+            acc1 += exp_power_times_norm_cdf_diff(log_w2a, y1 - std, y2 - std)
+                - exp_power_times_norm_cdf_diff(log_w2b, y3 - std, y4 - std);
+            acc2 += exp_power_times_norm_cdf_diff(log_w1a, y1, y2)
+                - exp_power_times_norm_cdf_diff(log_w1b, y3, y4);
         }
     }
     let df_q = (-spec.div_yield * spec.expiry).exp();

@@ -6,13 +6,13 @@ use ql_instruments::{IborCoupon, IndexMarket, OvernightCoupon, OvernightCouponEr
 use ql_time::{Date, DayCounter};
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
-pub(super) enum Coupon {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Coupon {
     Ibor(IborCoupon),
     Overnight(OvernightCoupon),
 }
 impl Coupon {
-    pub(super) fn resolve(
+    pub(crate) fn resolve(
         index: Arc<RateIndex>,
         w: &[Date],
         payment: Date,
@@ -44,37 +44,49 @@ impl Coupon {
             }
         })
     }
-    pub(super) fn accrual_start(&self) -> Date {
+    pub(crate) fn index(&self) -> &RateIndex {
+        match self {
+            Self::Ibor(c) => c.index(),
+            Self::Overnight(c) => c.index(),
+        }
+    }
+    pub(crate) fn accrual_start(&self) -> Date {
         match self {
             Self::Ibor(c) => c.accrual_start(),
             Self::Overnight(c) => c.accrual_start(),
         }
     }
-    pub(super) fn end_projection(&self) -> Date {
+    pub(crate) fn accrual_end(&self) -> Date {
+        match self {
+            Self::Ibor(c) => c.accrual_end(),
+            Self::Overnight(c) => c.accrual_end(),
+        }
+    }
+    pub(crate) fn end_projection(&self) -> Date {
         match self {
             Self::Ibor(c) => c.fixing_end_date(),
             Self::Overnight(c) => c.latest_observation_maturity(),
         }
     }
-    pub(super) fn payment_date(&self) -> Date {
+    pub(crate) fn payment_date(&self) -> Date {
         match self {
             Self::Ibor(c) => c.payment_date(),
             Self::Overnight(c) => c.payment_date(),
         }
     }
-    pub(super) fn ex_coupon_date(&self) -> Option<Date> {
+    pub(crate) fn ex_coupon_date(&self) -> Option<Date> {
         match self {
             Self::Ibor(c) => c.ex_coupon_date(),
             Self::Overnight(c) => c.ex_coupon_date(),
         }
     }
-    pub(super) fn accrual_fraction(&self) -> f64 {
+    pub(crate) fn accrual_fraction(&self) -> f64 {
         match self {
             Self::Ibor(c) => c.accrual_fraction(),
             Self::Overnight(c) => c.accrual_fraction(),
         }
     }
-    pub(super) fn zero_spread<T: Real>(
+    pub(crate) fn zero_spread<T: Real>(
         &self,
         m: &IndexMarket<'_, dyn YieldTermStructure<T> + '_>,
         g: f64,
@@ -87,9 +99,67 @@ impl Coupon {
             Self::Overnight(c) => c.value(m, 1., T::from_f64(g), T::zero())?.amount,
         })
     }
+    pub(crate) fn unit_amount<T: Real>(
+        &self,
+        m: &IndexMarket<'_, dyn YieldTermStructure<T> + '_>,
+        gearing: T,
+        spread: T,
+    ) -> Result<T, DatedXccyError> {
+        if gearing.val() == 0.0 && !gearing.has_nonzero_derivative_lanes() {
+            let daily = matches!(self, Self::Overnight(on) if on.convention().daily_spread);
+            let amt = if daily {
+                T::zero()
+            } else {
+                spread * self.accrual_fraction()
+            };
+            return amt
+                .all_lanes_finite()
+                .then_some(amt)
+                .ok_or(DatedXccyError::InvalidValue);
+        }
+        Ok(match self {
+            Self::Ibor(c) => {
+                if gearing.val() == 0.0 {
+                    let adj = c.value(m, 1.0, T::one(), T::zero())?.adjusted_fixing;
+                    let out = gearing.mul_add(adj, spread) * c.accrual_fraction();
+                    if !out.all_lanes_finite() {
+                        return Err(DatedXccyError::InvalidValue);
+                    }
+                    out
+                } else {
+                    c.value(m, 1.0, gearing, spread)?.amount
+                }
+            }
+            Self::Overnight(c) => c.value(m, 1.0, gearing, spread)?.amount,
+        })
+    }
+    pub(crate) fn unit_accrued_amount<T: Real>(
+        &self,
+        date: Date,
+        m: &IndexMarket<'_, dyn YieldTermStructure<T> + '_>,
+        gearing: T,
+        spread: T,
+    ) -> Result<T, DatedXccyError> {
+        Ok(match self {
+            Self::Ibor(c) => {
+                if gearing.val() == 0.0 {
+                    let u0 = c.accrued_amount(date, m, 1.0, T::one(), T::zero())?;
+                    let u1 = c.accrued_amount(date, m, 1.0, T::one(), T::one())?;
+                    let out = gearing * u0 + spread * (u1 - u0);
+                    if !out.all_lanes_finite() {
+                        return Err(DatedXccyError::InvalidValue);
+                    }
+                    out
+                } else {
+                    c.accrued_amount(date, m, 1.0, gearing, spread)?
+                }
+            }
+            Self::Overnight(c) => c.accrued_amount(date, m, 1.0, gearing, spread)?,
+        })
+    }
 }
 
-pub(super) struct LegValue<'a, T: Real> {
+pub(crate) struct LegValue<'a, T: Real> {
     pub base: T,
     pub annuity: T,
     pub inner: Vec<(&'a OvernightCoupon, T)>,
@@ -111,7 +181,7 @@ impl<T: Real> LegValue<'_, T> {
         }
         Ok(v)
     }
-    pub(super) fn pv(
+    pub(crate) fn pv(
         &self,
         m: &IndexMarket<'_, dyn YieldTermStructure<T> + '_>,
         spread: T,
@@ -123,7 +193,7 @@ impl<T: Real> LegValue<'_, T> {
             Ok(affine + self.inner_value(m, spread, |x| x)?)
         }
     }
-    pub(super) fn fair(
+    pub(crate) fn fair(
         &self,
         m: &IndexMarket<'_, dyn YieldTermStructure<T> + '_>,
         spread: T,

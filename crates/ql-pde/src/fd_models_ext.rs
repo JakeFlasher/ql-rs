@@ -169,7 +169,7 @@ pub(crate) fn build_spot_cell_averaged_payoff(
     (payoff, intrinsic)
 }
 
-fn build_log_spot_cell_averaged_payoff(
+pub(crate) fn build_log_spot_cell_averaged_payoff(
     x_nodes: &[f64],
     spot_nodes: &[f64],
     strike: f64,
@@ -376,7 +376,7 @@ pub(crate) fn lagrange_1d_jet(nodes: &[f64], values: &[f64], x: f64) -> (f64, f6
     (val, dx, dxx)
 }
 
-fn lagrange_2d_x_jet(
+pub(crate) fn lagrange_2d_x_jet(
     x_nodes: &[f64],
     y_nodes: &[f64],
     u: &[f64],

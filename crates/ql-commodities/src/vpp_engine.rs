@@ -9,6 +9,7 @@
 //!   or Longstaff–Schwartz regression Monte Carlo.
 
 use nalgebra::{DMatrix, DVector};
+use ql_curves::YieldTermStructure;
 
 use crate::CommodityError;
 use crate::fd_ext_ou_jump::{
@@ -578,7 +579,7 @@ pub struct VppStochasticResult {
 }
 
 /// 3D spatial PIDE + cross-derivative operator on `(X, Y, G)` (`QuantLib::FdmKlugeExtOUOp`).
-struct KlugeExtOu3dOp {
+pub(crate) struct KlugeExtOu3dOp<'a> {
     nx: usize,
     ny: usize,
     ng: usize,
@@ -589,6 +590,7 @@ struct KlugeExtOu3dOp {
     ou_x: ExtendedOuParams,
     ou_g: ExtendedOuParams,
     discount_rate: f64,
+    yield_curve: Option<&'a dyn YieldTermStructure<f64>>,
     corr_coeff: f64,
     op_x: Tridiag1D,
     op_y: Tridiag1D,
@@ -597,13 +599,24 @@ struct KlugeExtOu3dOp {
     has_jumps: bool,
 }
 
-impl KlugeExtOu3dOp {
-    fn new(
+impl<'a> KlugeExtOu3dOp<'a> {
+    pub(crate) fn new(
         x_loc: Vec<f64>,
         y_loc: &[f64],
         g_loc: Vec<f64>,
         model: &KlugeExtOuParams,
         discount_rate: f64,
+    ) -> Self {
+        Self::with_curve(x_loc, y_loc, g_loc, model, discount_rate, None)
+    }
+
+    pub(crate) fn with_curve(
+        x_loc: Vec<f64>,
+        y_loc: &[f64],
+        g_loc: Vec<f64>,
+        model: &KlugeExtOuParams,
+        discount_rate: f64,
+        yield_curve: Option<&'a dyn YieldTermStructure<f64>>,
     ) -> Self {
         let nx = x_loc.len();
         let ny = y_loc.len();
@@ -633,6 +646,7 @@ impl KlugeExtOu3dOp {
             ou_x,
             ou_g,
             discount_rate,
+            yield_curve,
             corr_coeff,
             op_x,
             op_y,
@@ -689,20 +703,31 @@ impl KlugeExtOu3dOp {
     }
 }
 
-impl FdmSpatialOp for KlugeExtOu3dOp {
+impl FdmSpatialOp for KlugeExtOu3dOp<'_> {
     fn num_directions(&self) -> usize {
         3
     }
 
     fn set_time(&mut self, t1: f64, t2: f64) {
         let t_mid = 0.5 * (t1 + t2);
-        self.op_x = Tridiag1D::from_ou(
-            &self.x_loc,
-            &self.x_stencil,
-            &self.ou_x,
-            t_mid,
-            self.discount_rate,
-        );
+        let r = if let Some(crv) = self.yield_curve {
+            let lo = t1.min(t2).max(0.0);
+            let hi = t1.max(t2).max(lo);
+            if hi - lo > 1e-12 {
+                let df_lo = if lo == 0.0 {
+                    1.0
+                } else {
+                    crv.discount_factor(lo)
+                };
+                let df_hi = crv.discount_factor(hi);
+                (df_lo / df_hi).ln() / (hi - lo)
+            } else {
+                crv.instantaneous_forward(t_mid)
+            }
+        } else {
+            self.discount_rate
+        };
+        self.op_x = Tridiag1D::from_ou(&self.x_loc, &self.x_stencil, &self.ou_x, t_mid, r);
         self.op_g = Tridiag1D::from_ou(&self.g_loc, &self.g_stencil, &self.ou_g, t_mid, 0.0);
     }
 

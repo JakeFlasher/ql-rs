@@ -507,11 +507,11 @@ impl<T: Real> G2PlusPlus<T> {
             + self.eta * self.eta * Self::integrated_b_product(self.b, self.b, t)
             + self.rho * self.sigma * self.eta * 2.0 * Self::integrated_b_product(self.a, self.b, t)
     }
-    pub fn a_factor<C: YieldTermStructure<T>>(&self, curve: &C, t: f64, big_t: f64) -> T {
+    pub fn a_factor<C: YieldTermStructure<T> + ?Sized>(&self, curve: &C, t: f64, big_t: f64) -> T {
         quotient(curve.discount_factor(big_t), curve.discount_factor(t))
             * (T::from_f64(0.5) * (self.v_fn(big_t - t) - self.v_fn(big_t) + self.v_fn(t))).exp()
     }
-    pub fn discount_bond<C: YieldTermStructure<T>>(
+    pub fn discount_bond<C: YieldTermStructure<T> + ?Sized>(
         &self,
         curve: &C,
         t: f64,

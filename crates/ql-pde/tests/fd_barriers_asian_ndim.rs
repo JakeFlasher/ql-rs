@@ -1,0 +1,1519 @@
+use ql_instruments::{
+    BarrierType, DatedEquityMarket, EquityDiscountCurve, EquityVarianceCurve, OptionType,
+};
+use ql_models::{BatesParams, HestonParams};
+use ql_pde::{
+    AdiScheme, AsianAveragingSchedule, AsianStrikeType, Fd1dScheme, FdBlackScholesAsianEngine,
+    FdBlackScholesBarrierEngine, FdBlackScholesRebateEngine, FdBsDiscreteAsianSpec,
+    FdBsDoubleBarrierSpec, FdBsProcessSpec, FdBsSingleBarrierSpec, FdDoubleBarrierType,
+    FdExerciseStyle, FdHestonBarrierEngine, FdHestonDoubleBarrierEngine, FdHestonModelSpec,
+    FdHestonRebateEngine, FdHestonSingleBarrierSpec, FdNdimAssetProcess, FdNdimBlackScholesSpec,
+    FdNdimBlackScholesVanillaEngine, FdNdimPayoff, FdRebatePayoffMode, FdRebateTiming,
+    FdmPointHistoryCondition, PdeError, SinhGrid1D, VecerAsianSpec, analytic_2d_max_rainbow,
+    analytic_2d_min_rainbow, price_vecer_asian,
+};
+use ql_time::{Date, DayCounter};
+use std::sync::Arc;
+
+fn assert_close(actual: f64, expected: f64, tol: f64, ctx: &str) {
+    let diff = (actual - expected).abs();
+    assert!(
+        diff <= tol,
+        "{ctx}: actual={actual:.12}, expected={expected:.12}, diff={diff:.3e} > tol={tol:.3e}"
+    );
+}
+
+#[test]
+fn fdm_point_history_condition_interpolates_values_and_slices() {
+    let grid = SinhGrid1D::new(21, 0.0, 2.0, 1.0, 0.5);
+    let mut hist = FdmPointHistoryCondition::new(grid.nodes.clone(), 1.0, vec![0.5]).unwrap();
+    assert!(hist.value_at(0.5).is_err());
+
+    // Record backward in time (t = 1.0 -> 0.5 -> 0.0) with full solution slice retained at t = 0.5.
+    let s1: Vec<f64> = grid.nodes.iter().map(|&x| 10.0 + 2.0 * x).collect();
+    let s2: Vec<f64> = grid.nodes.iter().map(|&x| 5.0 + 2.0 * x).collect();
+    let s0: Vec<f64> = grid.nodes.iter().map(|&x| 2.0 * x).collect();
+
+    hist.apply_to(&s1, 1.0).unwrap();
+    hist.apply_to(&s2, 0.5).unwrap();
+    hist.apply_to(&s0, 0.0).unwrap();
+
+    assert_close(hist.value_at(0.0).unwrap(), 2.0, 1e-12, "value at t=0");
+    assert_close(
+        hist.value_at(0.25).unwrap(),
+        4.5,
+        1e-12,
+        "interpolated value at t=0.25",
+    );
+    assert_close(hist.value_at(0.5).unwrap(), 7.0, 1e-12, "value at t=0.5");
+    assert_close(
+        hist.value_at(0.75).unwrap(),
+        9.5,
+        1e-12,
+        "interpolated value at t=0.75",
+    );
+    assert_close(
+        hist.value_at(1.5).unwrap(),
+        12.0,
+        1e-12,
+        "clamped right endpoint",
+    );
+    assert_close(
+        hist.value_at(-0.2).unwrap(),
+        2.0,
+        1e-12,
+        "clamped left endpoint",
+    );
+
+    let slice = hist.solution_at(0.5).expect("recorded ex-div slice");
+    assert_eq!(slice.len(), grid.nodes.len());
+    assert!(hist.solution_at(0.25).is_err());
+}
+
+#[test]
+fn fd_black_scholes_barrier_and_rebate_match_quantlib_156c70ecb() {
+    let proc = FdBsProcessSpec::flat(0.05, 0.01, 0.25).unwrap();
+    let eng = FdBlackScholesBarrierEngine::new(
+        200,
+        400,
+        2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+    );
+    let reb_helper = FdBlackScholesRebateEngine::new(
+        200,
+        400,
+        2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+        FdRebatePayoffMode::QuantLibParityHelper,
+    );
+
+    // QuantLib 156c70ecb oracle (`BS_BAR_EUR` with S=100, K=100, rebate=3.0, r=0.05, q=0.01, vol=0.25, T=1.0):
+    let cases = [
+        (
+            BarrierType::DownOut,
+            85.0,
+            11.960_081_288_354,
+            2.898_216_950_532,
+        ),
+        (
+            BarrierType::DownIn,
+            85.0,
+            2.657_400_953_938,
+            2.898_216_950_532,
+        ),
+        (
+            BarrierType::UpOut,
+            125.0,
+            2.455_522_769_048,
+            2.882_149_872_901,
+        ),
+        (
+            BarrierType::UpIn,
+            125.0,
+            12.145_892_197_541,
+            2.882_149_872_901,
+        ),
+    ];
+
+    for (btype, h, ana_ref, ql_reb_ref) in cases {
+        let spec = FdBsSingleBarrierSpec {
+            spot: 100.0,
+            strike: 100.0,
+            barrier: h,
+            rebate: 3.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Call,
+            barrier_type: btype,
+            expiry: 1.0,
+            exercise: FdExerciseStyle::European,
+            american_exercise_start: 0.0,
+            cash_dividends: vec![],
+            process: proc.clone(),
+        };
+        let fd = eng.price_single(&spec).unwrap();
+        assert_close(
+            fd.price,
+            ana_ref,
+            4e-2,
+            &format!("BS European {btype:?} Call vs QuantLib Analytic"),
+        );
+
+        let rh = reb_helper.price_single(&spec).unwrap();
+        assert_close(
+            rh.price,
+            ql_reb_ref,
+            5e-3,
+            &format!("FdBlackScholesRebateEngine helper {btype:?}"),
+        );
+    }
+
+    // One-touch (`PayAtHit` with `RebateAtExpiry`) + No-touch (`PayAtExpiryIfNoHit`) == rebate * exp(-r*T):
+    let spec_do = FdBsSingleBarrierSpec {
+        spot: 100.0,
+        strike: 100.0,
+        barrier: 85.0,
+        rebate: 5.0,
+        rebate_timing: FdRebateTiming::RebateAtExpiry,
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::DownOut,
+        expiry: 1.0,
+        exercise: FdExerciseStyle::European,
+        american_exercise_start: 0.0,
+        cash_dividends: vec![],
+        process: proc.clone(),
+    };
+    let touch_exp = FdBlackScholesRebateEngine {
+        mode: FdRebatePayoffMode::PayAtHit,
+        ..reb_helper
+    }
+    .price_single(&spec_do)
+    .unwrap();
+    let no_touch = FdBlackScholesRebateEngine {
+        mode: FdRebatePayoffMode::PayAtExpiryIfNoHit,
+        ..reb_helper
+    }
+    .price_single(&spec_do)
+    .unwrap();
+    assert_close(
+        touch_exp.price + no_touch.price,
+        5.0 * (-0.05_f64).exp(),
+        1e-4,
+        "deferred hit rebate + no-touch rebate == discounted cash",
+    );
+
+    // American single-barrier QuantLib 156c70ecb holdouts:
+    // 1) Dai-Kwok American Down-and-In Put: S=100, K=100, H=90, r=0.08, q=0.04, vol=0.25, T=182/365 -> 5.893813843818
+    let dk = eng
+        .price_single(&FdBsSingleBarrierSpec {
+            spot: 100.0,
+            strike: 100.0,
+            barrier: 90.0,
+            rebate: 0.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Put,
+            barrier_type: BarrierType::DownIn,
+            expiry: 182.0 / 365.0,
+            exercise: FdExerciseStyle::American,
+            american_exercise_start: 0.0,
+            cash_dividends: vec![],
+            process: FdBsProcessSpec::flat(0.08, 0.04, 0.25).unwrap(),
+        })
+        .unwrap();
+    assert_close(
+        dk.price,
+        5.893_813_843_818,
+        2.5e-2,
+        "Dai-Kwok American DownIn Put",
+    );
+
+    // 2) Gao-Huang-Subrahmanyam American Up-and-Out Put: S=100, K=100, H=110, r=0.05, q=0.02, vol=0.20, T=1.0 -> 5.100150657141
+    let ghs = eng
+        .price_single(&FdBsSingleBarrierSpec {
+            spot: 100.0,
+            strike: 100.0,
+            barrier: 110.0,
+            rebate: 0.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Put,
+            barrier_type: BarrierType::UpOut,
+            expiry: 1.0,
+            exercise: FdExerciseStyle::American,
+            american_exercise_start: 0.0,
+            cash_dividends: vec![],
+            process: FdBsProcessSpec::flat(0.05, 0.02, 0.20).unwrap(),
+        })
+        .unwrap();
+    assert_close(ghs.price, 5.100_150_657_141, 2e-2, "GHS American UpOut Put");
+
+    // Double barrier KnockOut & KnockIn vs QuantLib 156c70ecb SuoWang (`1.988174035789`, `7.238831472365`):
+    let proc_dbl = FdBsProcessSpec::flat(0.05, 0.02, 0.20).unwrap();
+    let dbl_ko = eng
+        .price_double(&FdBsDoubleBarrierSpec {
+            spot: 100.0,
+            strike: 100.0,
+            barrier_lo: 80.0,
+            barrier_hi: 125.0,
+            rebate: 0.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Call,
+            barrier_type: FdDoubleBarrierType::KnockOut,
+            expiry: 1.0,
+            exercise: FdExerciseStyle::European,
+            american_exercise_start: 0.0,
+            cash_dividends: vec![],
+            process: proc_dbl.clone(),
+        })
+        .unwrap();
+    let dbl_ki = eng
+        .price_double(&FdBsDoubleBarrierSpec {
+            spot: 100.0,
+            strike: 100.0,
+            barrier_lo: 80.0,
+            barrier_hi: 125.0,
+            rebate: 0.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Call,
+            barrier_type: FdDoubleBarrierType::KnockIn,
+            expiry: 1.0,
+            exercise: FdExerciseStyle::European,
+            american_exercise_start: 0.0,
+            cash_dividends: vec![],
+            process: proc_dbl.clone(),
+        })
+        .unwrap();
+    let van_dbl = eng
+        .price_vanilla(
+            100.0,
+            100.0,
+            OptionType::Call,
+            1.0,
+            &FdExerciseStyle::European,
+            0.0,
+            &[],
+            &proc_dbl,
+        )
+        .unwrap();
+    assert_close(
+        dbl_ko.price,
+        1.988_174_035_789,
+        1.5e-2,
+        "FD BS DoubleBarrier KO Call",
+    );
+    assert_close(
+        dbl_ki.price,
+        7.238_831_472_365,
+        1.5e-2,
+        "FD BS DoubleBarrier KI Call",
+    );
+    assert_close(
+        dbl_ko.price + dbl_ki.price,
+        van_dbl.price,
+        2e-3,
+        "FD BS DoubleBarrier KO + KI == Vanilla",
+    );
+}
+
+#[test]
+fn fd_black_scholes_discrete_dividend_knock_in_parity_156c70ecb() {
+    // Explicitly tests QuantLib 156c70ecb's two-pass `FdmPointHistoryCondition` algorithm where
+    // discrete cash dividends [(91/365, 4.0), (274/365, 5.0)] shift S -> S - D across DownIn/DownOut H = 92.0!
+    let proc = FdBsProcessSpec::flat(0.05, 0.01, 0.25).unwrap();
+    let divs = vec![(91.0 / 365.0, 4.0), (274.0 / 365.0, 5.0)];
+    let eng = FdBlackScholesBarrierEngine::new(
+        200,
+        400,
+        2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+    );
+
+    // European Call & Put: C++ 156c70ecb oracle (`BS_DIV_PARITY`)
+    let eur_oracles = [
+        (
+            OptionType::Call,
+            7.455_901_137_553,
+            4.743_364_510_927,
+            2.712_580_667_606,
+            1.036_937_351_612,
+            6.419_007_826_921,
+        ),
+        (
+            OptionType::Put,
+            12.298_555_668_370,
+            0.036_677_629_330,
+            12.261_916_473_529,
+            11.856_295_014_720,
+            0.442_299_088_139,
+        ),
+    ];
+
+    for (otype, van_ref, do92_ref, di92_ref, uo125_ref, ui125_ref) in eur_oracles {
+        let van = eng
+            .price_vanilla(
+                100.0,
+                100.0,
+                otype,
+                1.0,
+                &FdExerciseStyle::European,
+                0.0,
+                &divs,
+                &proc,
+            )
+            .unwrap();
+        let do92 = eng
+            .price_single(&FdBsSingleBarrierSpec {
+                spot: 100.0,
+                strike: 100.0,
+                barrier: 92.0,
+                rebate: 0.0,
+                rebate_timing: FdRebateTiming::RebateAtHit,
+                option_type: otype,
+                barrier_type: BarrierType::DownOut,
+                expiry: 1.0,
+                exercise: FdExerciseStyle::European,
+                american_exercise_start: 0.0,
+                cash_dividends: divs.clone(),
+                process: proc.clone(),
+            })
+            .unwrap();
+        let di92 = eng
+            .price_single(&FdBsSingleBarrierSpec {
+                spot: 100.0,
+                strike: 100.0,
+                barrier: 92.0,
+                rebate: 0.0,
+                rebate_timing: FdRebateTiming::RebateAtHit,
+                option_type: otype,
+                barrier_type: BarrierType::DownIn,
+                expiry: 1.0,
+                exercise: FdExerciseStyle::European,
+                american_exercise_start: 0.0,
+                cash_dividends: divs.clone(),
+                process: proc.clone(),
+            })
+            .unwrap();
+        let uo125 = eng
+            .price_single(&FdBsSingleBarrierSpec {
+                spot: 100.0,
+                strike: 100.0,
+                barrier: 125.0,
+                rebate: 0.0,
+                rebate_timing: FdRebateTiming::RebateAtHit,
+                option_type: otype,
+                barrier_type: BarrierType::UpOut,
+                expiry: 1.0,
+                exercise: FdExerciseStyle::European,
+                american_exercise_start: 0.0,
+                cash_dividends: divs.clone(),
+                process: proc.clone(),
+            })
+            .unwrap();
+        let ui125 = eng
+            .price_single(&FdBsSingleBarrierSpec {
+                spot: 100.0,
+                strike: 100.0,
+                barrier: 125.0,
+                rebate: 0.0,
+                rebate_timing: FdRebateTiming::RebateAtHit,
+                option_type: otype,
+                barrier_type: BarrierType::UpIn,
+                expiry: 1.0,
+                exercise: FdExerciseStyle::European,
+                american_exercise_start: 0.0,
+                cash_dividends: divs.clone(),
+                process: proc.clone(),
+            })
+            .unwrap();
+
+        assert_close(van.price, van_ref, 2e-2, "BS div vanilla vs C++ 156c70ecb");
+        assert_close(
+            do92.price,
+            do92_ref,
+            2.5e-2,
+            "BS div DownOut(92) vs C++ 156c70ecb",
+        );
+        assert_close(
+            di92.price,
+            di92_ref,
+            2.5e-2,
+            "BS div DownIn(92) vs C++ 156c70ecb",
+        );
+        assert_close(
+            uo125.price,
+            uo125_ref,
+            3e-2,
+            "BS div UpOut(125) vs C++ 156c70ecb",
+        );
+        assert_close(
+            ui125.price,
+            ui125_ref,
+            3e-2,
+            "BS div UpIn(125) vs C++ 156c70ecb",
+        );
+
+        // Crucial 156c70ecb invariant: KnockIn + KnockOut == Vanilla across discrete cash dividends!
+        assert_close(
+            do92.price + di92.price,
+            van.price,
+            6e-3,
+            &format!("DownIn + DownOut == Vanilla across dividend jump ({otype:?})"),
+        );
+        assert_close(
+            uo125.price + ui125.price,
+            van.price,
+            6e-3,
+            &format!("UpIn + UpOut == Vanilla across dividend jump ({otype:?})"),
+        );
+    }
+
+    // American discrete-dividend DownIn (`BS_AMER_DIV` in C++ 156c70ecb):
+    // Call amDI92 = 3.027331615939, Put amDI92 = 12.674412395665
+    let am_di_call = eng
+        .price_single(&FdBsSingleBarrierSpec {
+            spot: 100.0,
+            strike: 100.0,
+            barrier: 92.0,
+            rebate: 0.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Call,
+            barrier_type: BarrierType::DownIn,
+            expiry: 1.0,
+            exercise: FdExerciseStyle::American,
+            american_exercise_start: 0.0,
+            cash_dividends: divs.clone(),
+            process: proc.clone(),
+        })
+        .unwrap();
+    let am_di_put = eng
+        .price_single(&FdBsSingleBarrierSpec {
+            spot: 100.0,
+            strike: 100.0,
+            barrier: 92.0,
+            rebate: 0.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Put,
+            barrier_type: BarrierType::DownIn,
+            expiry: 1.0,
+            exercise: FdExerciseStyle::American,
+            american_exercise_start: 0.0,
+            cash_dividends: divs,
+            process: proc,
+        })
+        .unwrap();
+    assert_close(
+        am_di_call.price,
+        3.027_331_615_939,
+        3e-2,
+        "American discrete-div DownIn Call vs C++ 156c70ecb",
+    );
+    assert_close(
+        am_di_put.price,
+        12.674_412_395_665,
+        3e-2,
+        "American discrete-div DownIn Put vs C++ 156c70ecb",
+    );
+}
+
+#[test]
+fn fd_black_scholes_dated_term_structure_and_dupire_local_vol() {
+    // Matches C++ 156c70ecb piecewise time-dependent UpOut Put (`PERT_TD_FD_REF = 8.710796079820`):
+    let d0 = Date::from_ymd(2025, 5, 15).unwrap();
+    let d_mid = d0.add_days(182);
+    let d_end = d0.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let t_mid = 182.0 / 365.0;
+    let t_rem = 183.0 / 365.0;
+
+    let rf = EquityDiscountCurve::from_log_discounts(
+        d0,
+        dc.clone(),
+        vec![
+            (d_mid, -0.04 * t_mid),
+            (d_end, -0.04 * t_mid - 0.06 * t_rem),
+        ],
+    )
+    .unwrap();
+    let q = EquityDiscountCurve::from_log_discounts(
+        d0,
+        dc.clone(),
+        vec![
+            (d_mid, -0.01 * t_mid),
+            (d_end, -0.01 * t_mid - 0.03 * t_rem),
+        ],
+    )
+    .unwrap();
+    let v_mid = 0.18 * 0.18 * t_mid;
+    let v_end = v_mid + 0.24 * 0.24 * t_rem;
+    let var = EquityVarianceCurve::new(d0, dc, vec![(d_mid, v_mid), (d_end, v_end)]).unwrap();
+    let market = DatedEquityMarket {
+        risk_free: rf,
+        carry: q,
+        variance: var,
+    };
+
+    let (proc_td, expiry) = FdBsProcessSpec::from_dated_market(&market, d0, d_end).unwrap();
+    assert_close(expiry, 1.0, 1e-12, "ACT/365F 1Y expiry");
+
+    let eng = FdBlackScholesBarrierEngine::new(
+        300,
+        600,
+        2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+    );
+    let td_put = eng
+        .price_single(&FdBsSingleBarrierSpec {
+            spot: 100.0,
+            strike: 105.0,
+            barrier: 120.0,
+            rebate: 0.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Put,
+            barrier_type: BarrierType::UpOut,
+            expiry,
+            exercise: FdExerciseStyle::European,
+            american_exercise_start: 0.0,
+            cash_dividends: vec![],
+            process: proc_td,
+        })
+        .unwrap();
+    assert_close(
+        td_put.price,
+        8.710_796_079_820,
+        1.5e-2,
+        "Dated term-structure FD barrier vs C++ 156c70ecb",
+    );
+
+    // Dupire local-volatility callback + illegal_local_vol_overwrite guard:
+    let proc_lv = FdBsProcessSpec::flat(0.05, 0.01, 0.25)
+        .unwrap()
+        .with_local_vol(
+            Arc::new(|_t, s| if s > 200.0 { f64::NAN } else { 0.25 }),
+            Some(0.25),
+        );
+    let lv_do = eng
+        .price_single(&FdBsSingleBarrierSpec {
+            spot: 100.0,
+            strike: 100.0,
+            barrier: 85.0,
+            rebate: 3.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Call,
+            barrier_type: BarrierType::DownOut,
+            expiry: 1.0,
+            exercise: FdExerciseStyle::European,
+            american_exercise_start: 0.0,
+            cash_dividends: vec![],
+            process: proc_lv,
+        })
+        .unwrap();
+    assert_close(
+        lv_do.price,
+        11.960_081_288_354,
+        2.5e-2,
+        "Local-vol overwrite matches constant BS",
+    );
+}
+
+#[test]
+fn fd_heston_barrier_double_barrier_and_rebate_match_quantlib_156c70ecb() {
+    let heston = HestonParams {
+        v0: 0.04,
+        kappa: 2.0,
+        theta: 0.04,
+        sigma_v: 0.30,
+        rho: -0.70,
+    };
+    let model = FdHestonModelSpec::new(heston, 0.05, 0.02);
+    let eng = FdHestonBarrierEngine::new(100, 200, 50, 2, AdiScheme::HundsdorferVerwer);
+    let dbl_eng = FdHestonDoubleBarrierEngine::new(100, 200, 50, 2, AdiScheme::HundsdorferVerwer);
+    let reb_eng = FdHestonRebateEngine {
+        nt: 100,
+        nx: 200,
+        nv: 50,
+        damping_steps: 2,
+        scheme: AdiScheme::HundsdorferVerwer,
+        mode: FdRebatePayoffMode::QuantLibParityHelper,
+    };
+
+    // QuantLib 156c70ecb `HESTON_BAR` holdouts:
+    let van = eng
+        .price_vanilla(100.0, 100.0, OptionType::Call, 1.0, &[], &model)
+        .unwrap();
+    assert_close(
+        van.price,
+        9.059_506_894_704,
+        2e-2,
+        "FdHestonBarrierEngine vanilla",
+    );
+
+    let spec_do = FdHestonSingleBarrierSpec {
+        spot: 100.0,
+        strike: 100.0,
+        barrier: 80.0,
+        rebate: 3.0,
+        rebate_timing: FdRebateTiming::RebateAtHit,
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::DownOut,
+        expiry: 1.0,
+        cash_dividends: vec![],
+        model: model.clone(),
+    };
+    let h_do = eng.price(&spec_do).unwrap();
+    assert_close(
+        h_do.price,
+        9.663_512_291_338,
+        3e-2,
+        "FdHestonBarrierEngine DownOut Call",
+    );
+
+    let h_reb = reb_eng.price(&spec_do).unwrap();
+    assert_close(
+        h_reb.price,
+        2.873_770_809_818,
+        1.5e-2,
+        "FdHestonRebateEngine helper",
+    );
+
+    let h_di = eng
+        .price(&FdHestonSingleBarrierSpec {
+            barrier_type: BarrierType::DownIn,
+            ..spec_do.clone()
+        })
+        .unwrap();
+    assert_close(
+        h_di.price,
+        2.270_247_558_092,
+        3e-2,
+        "FdHestonBarrierEngine DownIn Call",
+    );
+
+    // C++ 156c70ecb converged continuum UpOut Call (`tg=800 -> 5.4279`, Richardson limit `5.4202`):
+    let h_uo = eng
+        .price(&FdHestonSingleBarrierSpec {
+            barrier: 130.0,
+            rebate: 2.0,
+            barrier_type: BarrierType::UpOut,
+            ..spec_do.clone()
+        })
+        .unwrap();
+    assert_close(
+        h_uo.price,
+        5.420_194_564_6,
+        1.5e-2,
+        "FdHestonBarrierEngine UpOut Call vs converged C++ 156c70ecb",
+    );
+
+    let h_ui_put = eng
+        .price(&FdHestonSingleBarrierSpec {
+            barrier: 130.0,
+            rebate: 2.0,
+            option_type: OptionType::Put,
+            barrier_type: BarrierType::UpIn,
+            ..spec_do
+        })
+        .unwrap();
+    assert_close(
+        h_ui_put.price,
+        1.670_576_420_680,
+        3e-2,
+        "FdHestonBarrierEngine UpIn Put",
+    );
+
+    // Double barrier KO & KI:
+    let dbl_ko = dbl_eng
+        .price(&ql_pde::FdHestonDoubleBarrierSpec {
+            spot: 100.0,
+            strike: 100.0,
+            barrier_lo: 80.0,
+            barrier_hi: 130.0,
+            rebate: 0.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Call,
+            barrier_type: FdDoubleBarrierType::KnockOut,
+            expiry: 1.0,
+            cash_dividends: vec![],
+            model: model.clone(),
+        })
+        .unwrap();
+    let dbl_ki = dbl_eng
+        .price(&ql_pde::FdHestonDoubleBarrierSpec {
+            spot: 100.0,
+            strike: 100.0,
+            barrier_lo: 80.0,
+            barrier_hi: 130.0,
+            rebate: 0.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Call,
+            barrier_type: FdDoubleBarrierType::KnockIn,
+            expiry: 1.0,
+            cash_dividends: vec![],
+            model: model.clone(),
+        })
+        .unwrap();
+    // C++ 156c70ecb converged continuum DoubleBarrier KO & KI (`tg=800 -> 5.0092`, Richardson limit `5.0016` & `4.0579`):
+    assert_close(
+        dbl_ko.price,
+        5.001_589_694_5,
+        1.5e-2,
+        "FdHestonDoubleBarrier KO vs converged C++ 156c70ecb",
+    );
+    assert_close(
+        dbl_ki.price,
+        4.057_917_200_2,
+        1.5e-2,
+        "FdHestonDoubleBarrier KI vs converged C++ 156c70ecb",
+    );
+    assert_close(
+        dbl_ko.price + dbl_ki.price,
+        van.price,
+        1e-9,
+        "FdHestonDoubleBarrier exact KO + KI == Vanilla",
+    );
+
+    // Bates zero-jump acceptance vs non-zero jump rejection, plus constant leverage L(t, S) = 1.25 invariance:
+    let bates_zero = BatesParams {
+        heston,
+        lambda: 0.0,
+        mu_j: -0.05,
+        sigma_j: 0.10,
+    };
+    assert!(FdHestonModelSpec::from_bates_zero_jump(&bates_zero, 0.05, 0.02).is_ok());
+    let bates_nonzero = BatesParams {
+        lambda: 0.2,
+        ..bates_zero
+    };
+    assert!(matches!(
+        FdHestonModelSpec::from_bates_zero_jump(&bates_nonzero, 0.05, 0.02),
+        Err(PdeError::InvalidParameters(_))
+    ));
+
+    let c = 1.25_f64;
+    let model_lev =
+        FdHestonModelSpec::new(heston, 0.05, 0.02).with_leverage(Arc::new(move |_t, _s| c), 1.0);
+    let model_scaled = FdHestonModelSpec::new(
+        HestonParams {
+            v0: heston.v0 * c * c,
+            kappa: heston.kappa,
+            theta: heston.theta * c * c,
+            sigma_v: heston.sigma_v * c,
+            rho: heston.rho,
+        },
+        0.05,
+        0.02,
+    );
+    let p_lev = eng
+        .price(&FdHestonSingleBarrierSpec {
+            spot: 100.0,
+            strike: 100.0,
+            barrier: 80.0,
+            rebate: 0.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Call,
+            barrier_type: BarrierType::DownOut,
+            expiry: 1.0,
+            cash_dividends: vec![],
+            model: model_lev,
+        })
+        .unwrap();
+    let p_scaled = eng
+        .price(&FdHestonSingleBarrierSpec {
+            spot: 100.0,
+            strike: 100.0,
+            barrier: 80.0,
+            rebate: 0.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Call,
+            barrier_type: BarrierType::DownOut,
+            expiry: 1.0,
+            cash_dividends: vec![],
+            model: model_scaled,
+        })
+        .unwrap();
+    assert_close(
+        p_lev.price,
+        p_scaled.price,
+        1.5e-2,
+        "Heston constant leverage L=1.25 matches rescaled variance process",
+    );
+}
+
+#[test]
+fn fd_black_scholes_asian_matches_quantlib_156c70ecb_and_vecer() {
+    let proc = FdBsProcessSpec::flat(0.06, 0.02, 0.25).unwrap();
+    let mut fix_times: Vec<f64> = (1..=11).map(|k| (k * 30) as f64 / 365.0).collect();
+    fix_times.push(1.0);
+
+    let eng = FdBlackScholesAsianEngine::new(
+        120,
+        150,
+        80,
+        2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+    );
+
+    // QuantLib 156c70ecb `FD_ASIAN` holdouts:
+    // call = 6.884281121283, callDelta = 0.559360697430, put = 4.833742715904, seasonedCall = 6.263709190616
+    let call_spec = FdBsDiscreteAsianSpec {
+        spot: 100.0,
+        strike_type: AsianStrikeType::AveragePrice { strike: 100.0 },
+        option_type: OptionType::Call,
+        expiry: 1.0,
+        fixing_times: fix_times.clone(),
+        running_accumulator: 0.0,
+        past_fixings: 0,
+        cash_dividends: vec![],
+        exercise: FdExerciseStyle::European,
+        process: proc.clone(),
+    };
+    let call_res = eng.price(&call_spec).unwrap();
+    assert_close(
+        call_res.price,
+        6.884_281_121_283,
+        2e-2,
+        "FdBlackScholesAsianEngine Call",
+    );
+    assert_close(
+        call_res.delta,
+        0.559_360_697_430,
+        5e-3,
+        "FdBlackScholesAsianEngine Call delta",
+    );
+
+    // Cross-check against 1D Večer Asian PDE on identical discrete fixings:
+    let vecer = price_vecer_asian(&VecerAsianSpec {
+        spot: 100.0,
+        rate: 0.06,
+        div: 0.02,
+        sigma: 0.25,
+        expiry: 1.0,
+        is_call: true,
+        strike_type: AsianStrikeType::AveragePrice { strike: 100.0 },
+        averaging: AsianAveragingSchedule::Discrete {
+            fixing_times: fix_times.clone(),
+            running_accumulator: 0.0,
+            past_fixings: 0,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+        nz: 401,
+        nt: 200,
+    })
+    .unwrap();
+    assert_close(
+        call_res.price,
+        vecer.price,
+        2e-2,
+        "2D FdBlackScholesAsianEngine vs 1D Vecer",
+    );
+
+    let put_res = eng
+        .price(&FdBsDiscreteAsianSpec {
+            option_type: OptionType::Put,
+            ..call_spec.clone()
+        })
+        .unwrap();
+    assert_close(
+        put_res.price,
+        4.833_742_715_904,
+        2e-2,
+        "FdBlackScholesAsianEngine Put",
+    );
+
+    let seasoned = eng
+        .price(&FdBsDiscreteAsianSpec {
+            running_accumulator: 210.0,
+            past_fixings: 2,
+            ..call_spec.clone()
+        })
+        .unwrap();
+    assert_close(
+        seasoned.price,
+        6.263_709_190_616,
+        2e-2,
+        "FdBlackScholesAsianEngine seasoned Call",
+    );
+
+    // Discrete cash dividend lowers Call value and raises Put value; American Put >= European Put:
+    let div_call = eng
+        .price(&FdBsDiscreteAsianSpec {
+            cash_dividends: vec![(0.5, 3.0)],
+            ..call_spec.clone()
+        })
+        .unwrap();
+    let div_put = eng
+        .price(&FdBsDiscreteAsianSpec {
+            option_type: OptionType::Put,
+            cash_dividends: vec![(0.5, 3.0)],
+            ..call_spec.clone()
+        })
+        .unwrap();
+    assert!(div_call.price < call_res.price - 0.5);
+    assert!(div_put.price > put_res.price + 0.5);
+
+    let amer_put = eng
+        .price(&FdBsDiscreteAsianSpec {
+            option_type: OptionType::Put,
+            exercise: FdExerciseStyle::American,
+            ..call_spec.clone()
+        })
+        .unwrap();
+    assert!(amer_put.price > put_res.price);
+
+    // Average-strike discrete Asian option vs 1D Večer:
+    let avg_strike_2d = eng
+        .price(&FdBsDiscreteAsianSpec {
+            strike_type: AsianStrikeType::AverageStrike {
+                strike_gearing: 1.0,
+            },
+            ..call_spec
+        })
+        .unwrap();
+    let avg_strike_vecer = price_vecer_asian(&VecerAsianSpec {
+        spot: 100.0,
+        rate: 0.06,
+        div: 0.02,
+        sigma: 0.25,
+        expiry: 1.0,
+        is_call: true,
+        strike_type: AsianStrikeType::AverageStrike {
+            strike_gearing: 1.0,
+        },
+        averaging: AsianAveragingSchedule::Discrete {
+            fixing_times: fix_times,
+            running_accumulator: 0.0,
+            past_fixings: 0,
+        },
+        exercise: FdExerciseStyle::European,
+        scheme: Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+        nz: 401,
+        nt: 200,
+    })
+    .unwrap();
+    assert_close(
+        avg_strike_2d.price,
+        avg_strike_vecer.price,
+        2.5e-2,
+        "FdBlackScholesAsianEngine AverageStrike vs Vecer",
+    );
+}
+
+#[test]
+fn fd_ndim_black_scholes_vanilla_engine_matches_quantlib_156c70ecb_and_rainbows() {
+    // 1) 2D European & American Spread Call vs C++ 156c70ecb (`8.280444024711`, `8.357848450778`):
+    let eng_2d = FdNdimBlackScholesVanillaEngine::with_auto_grid(51, 60, 2, AdiScheme::Douglas);
+    let spec_2d_eur = FdNdimBlackScholesSpec {
+        processes: vec![
+            FdNdimAssetProcess {
+                spot: 100.0,
+                div_yield: 0.02,
+                vol: 0.20,
+            },
+            FdNdimAssetProcess {
+                spot: 95.0,
+                div_yield: 0.01,
+                vol: 0.25,
+            },
+        ],
+        correlation: vec![vec![1.0, 0.50], vec![0.50, 1.0]],
+        rate: 0.05,
+        expiry: 1.0,
+        payoff: FdNdimPayoff::Spread {
+            strike: 5.0,
+            option_type: OptionType::Call,
+        },
+        exercise: FdExerciseStyle::European,
+    };
+    let res_2d_eur = eng_2d.price(&spec_2d_eur).unwrap();
+    assert_close(
+        res_2d_eur.price,
+        8.280_444_024_711,
+        1.5e-2,
+        "FdNdim 2D European Spread Call vs C++ 156c70ecb",
+    );
+
+    // Check PCA spot deltas against central finite differences:
+    let h = 1e-2;
+    let mut sp_up = spec_2d_eur.clone();
+    sp_up.processes[0].spot += h;
+    let mut sp_dn = spec_2d_eur.clone();
+    sp_dn.processes[0].spot -= h;
+    let fd_d0 =
+        (eng_2d.price(&sp_up).unwrap().price - eng_2d.price(&sp_dn).unwrap().price) / (2.0 * h);
+    assert_close(
+        res_2d_eur.deltas[0],
+        fd_d0,
+        5e-3,
+        "FdNdim PCA delta_0 vs FD",
+    );
+
+    let res_2d_am = eng_2d
+        .price(&FdNdimBlackScholesSpec {
+            exercise: FdExerciseStyle::American,
+            ..spec_2d_eur.clone()
+        })
+        .unwrap();
+    assert_close(
+        res_2d_am.price,
+        8.357_848_450_778,
+        1.5e-2,
+        "FdNdim 2D American Spread Call vs C++ 156c70ecb",
+    );
+    assert!(res_2d_am.price > res_2d_eur.price);
+
+    // 2) 3D European & American Weighted Basket Put vs C++ 156c70ecb (`5.247368563267`, `5.582435170538`):
+    let eng_3d = FdNdimBlackScholesVanillaEngine::with_auto_grid(21, 40, 1, AdiScheme::Douglas);
+    let spec_3d_eur = FdNdimBlackScholesSpec {
+        processes: vec![
+            FdNdimAssetProcess {
+                spot: 100.0,
+                div_yield: 0.02,
+                vol: 0.20,
+            },
+            FdNdimAssetProcess {
+                spot: 95.0,
+                div_yield: 0.01,
+                vol: 0.25,
+            },
+            FdNdimAssetProcess {
+                spot: 105.0,
+                div_yield: 0.03,
+                vol: 0.18,
+            },
+        ],
+        correlation: vec![
+            vec![1.0, 0.50, 0.30],
+            vec![0.50, 1.0, 0.40],
+            vec![0.30, 0.40, 1.0],
+        ],
+        rate: 0.05,
+        expiry: 1.0,
+        payoff: FdNdimPayoff::WeightedBasket {
+            weights: vec![0.40, 0.35, 0.25],
+            strike: 100.0,
+            option_type: OptionType::Put,
+        },
+        exercise: FdExerciseStyle::European,
+    };
+    let res_3d_eur = eng_3d.price(&spec_3d_eur).unwrap();
+    assert_close(
+        res_3d_eur.price,
+        5.247_368_563_267,
+        1.5e-2,
+        "FdNdim 3D European Basket Put vs C++ 156c70ecb",
+    );
+
+    let res_3d_am = eng_3d
+        .price(&FdNdimBlackScholesSpec {
+            exercise: FdExerciseStyle::American,
+            ..spec_3d_eur
+        })
+        .unwrap();
+    assert_close(
+        res_3d_am.price,
+        5.582_435_170_538,
+        1.5e-2,
+        "FdNdim 3D American Basket Put vs C++ 156c70ecb",
+    );
+
+    // 3) 2D MinBasket & MaxBasket vs analytic Stulz rainbow formulas + Hundsdorfer-Verwer ADI:
+    let eng_hv = FdNdimBlackScholesVanillaEngine::with_grids(
+        vec![61, 51],
+        60,
+        2,
+        AdiScheme::HundsdorferVerwer,
+    );
+    let min_fd = eng_hv
+        .price(&FdNdimBlackScholesSpec {
+            payoff: FdNdimPayoff::MinBasket {
+                strike: 95.0,
+                option_type: OptionType::Call,
+            },
+            ..spec_2d_eur.clone()
+        })
+        .unwrap();
+    let min_ana = analytic_2d_min_rainbow(
+        100.0, 95.0, 95.0, 0.05, 0.02, 0.01, 0.20, 0.25, 0.50, 1.0, true,
+    )
+    .unwrap();
+    assert_close(
+        min_fd.price,
+        min_ana,
+        2.5e-2,
+        "FdNdim MinBasket vs Stulz analytic",
+    );
+
+    let max_fd = eng_hv
+        .price(&FdNdimBlackScholesSpec {
+            payoff: FdNdimPayoff::MaxBasket {
+                strike: 100.0,
+                option_type: OptionType::Call,
+            },
+            ..spec_2d_eur.clone()
+        })
+        .unwrap();
+    let max_ana = analytic_2d_max_rainbow(
+        100.0, 95.0, 100.0, 0.05, 0.02, 0.01, 0.20, 0.25, 0.50, 1.0, true,
+    )
+    .unwrap();
+    assert_close(
+        max_fd.price,
+        max_ana,
+        2.5e-2,
+        "FdNdim MaxBasket vs Stulz analytic",
+    );
+
+    // 4) Degenerate rank-1 correlation (rho = 1.0) collapses 2nd PCA factor to 1 node cleanly,
+    // while non-PSD 3x3 correlation is rejected with PdeError::NonPsdCorrelation:
+    let rank1 = eng_2d
+        .price(&FdNdimBlackScholesSpec {
+            correlation: vec![vec![1.0, 1.0], vec![1.0, 1.0]],
+            ..spec_2d_eur
+        })
+        .unwrap();
+    assert_eq!(rank1.grid_dims[1], 1);
+    assert!(rank1.price.is_finite() && rank1.price > 0.0);
+
+    let bad_3d = FdNdimBlackScholesSpec {
+        processes: vec![
+            FdNdimAssetProcess {
+                spot: 100.0,
+                div_yield: 0.0,
+                vol: 0.2,
+            };
+            3
+        ],
+        correlation: vec![
+            vec![1.0, 0.9, 0.9],
+            vec![0.9, 1.0, -0.9],
+            vec![0.9, -0.9, 1.0],
+        ],
+        rate: 0.05,
+        expiry: 1.0,
+        payoff: FdNdimPayoff::MinBasket {
+            strike: 100.0,
+            option_type: OptionType::Call,
+        },
+        exercise: FdExerciseStyle::European,
+    };
+    assert!(matches!(
+        eng_3d.price(&bad_3d),
+        Err(PdeError::NonPsdCorrelation)
+    ));
+}
+
+#[test]
+fn fd_barrier_american_ko_dividend_breach_and_trbdf2_ki_dividend_regressions() {
+    let proc = FdBsProcessSpec::flat(0.05, 0.01, 0.20).unwrap();
+    let eng_cn = FdBlackScholesBarrierEngine::new(
+        200,
+        400,
+        2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+    );
+    let eng_tr = FdBlackScholesBarrierEngine::new(200, 400, 2, Fd1dScheme::TrBdf2);
+
+    // 1a) European Down-and-Out Put knocked out by an immediate discrete dividend (`93 - 5 = 88 <= 90`):
+    // Boundary intrinsic `(100 - 90)^+ = 10` must NOT leak across `apply_dividend_1d`; value is pure rebate `2.0`!
+    let eur_div_breach = eng_cn
+        .price_single(&FdBsSingleBarrierSpec {
+            spot: 93.0,
+            strike: 100.0,
+            barrier: 90.0,
+            rebate: 2.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Put,
+            barrier_type: BarrierType::DownOut,
+            expiry: 1e-4,
+            exercise: FdExerciseStyle::European,
+            american_exercise_start: 0.0,
+            cash_dividends: vec![(5e-5, 5.0)],
+            process: proc.clone(),
+        })
+        .unwrap();
+    assert_close(
+        eur_div_breach.price,
+        2.0,
+        5e-3,
+        "European KO dividend breach settles to pure rebate",
+    );
+
+    // 1b) American Down-and-Out Put (`S=93, K=100, B=90, rebate=0`) across immediate dividend `D=5`:
+    // Holding across the dividend knocks out to `0.0` (NOT boundary intrinsic `10.0`), so optimal value
+    // is cum-dividend immediate exercise `100 - 93 = 7.0` at both tiny `T > 0` and `T == 0`!
+    for (exp_t, div_t) in [(1e-4, 5e-5), (1e-4, 1e-4), (0.0, 0.0)] {
+        let am_put_ko = eng_cn
+            .price_single(&FdBsSingleBarrierSpec {
+                spot: 93.0,
+                strike: 100.0,
+                barrier: 90.0,
+                rebate: 0.0,
+                rebate_timing: FdRebateTiming::RebateAtHit,
+                option_type: OptionType::Put,
+                barrier_type: BarrierType::DownOut,
+                expiry: exp_t,
+                exercise: FdExerciseStyle::American,
+                american_exercise_start: 0.0,
+                cash_dividends: vec![(div_t, 5.0)],
+                process: proc.clone(),
+            })
+            .unwrap();
+        assert_close(
+            am_put_ko.price,
+            7.0,
+            2e-2,
+            &format!(
+                "American KO Put cum-div exercise without boundary leak (T={exp_t}, td={div_t})"
+            ),
+        );
+    }
+
+    // 1c) American Down-and-Out Call (`S=95, K=80, B=90, rebate=0`) with maturity dividend `(T, 10)`:
+    // Exercising cum-dividend just before the maturity dividend drops spot to `85 <= 90` yields `>= 15.0`.
+    for exp_t in [0.5, 0.0] {
+        let am_call_ko = eng_cn
+            .price_single(&FdBsSingleBarrierSpec {
+                spot: 95.0,
+                strike: 80.0,
+                barrier: 90.0,
+                rebate: 0.0,
+                rebate_timing: FdRebateTiming::RebateAtHit,
+                option_type: OptionType::Call,
+                barrier_type: BarrierType::DownOut,
+                expiry: exp_t,
+                exercise: FdExerciseStyle::American,
+                american_exercise_start: 0.0,
+                cash_dividends: vec![(exp_t, 10.0)],
+                process: proc.clone(),
+            })
+            .unwrap();
+        assert!(
+            am_call_ko.price >= 15.0 - 1e-10,
+            "American KO Call cum-div exercise at maturity dividend (T={exp_t}): got {}",
+            am_call_ko.price
+        );
+    }
+
+    // 2) `TrBdf2` Knock-In + Knock-Out == Vanilla across discrete cash dividends (no Stage-1 jump interpolation):
+    let proc_25 = FdBsProcessSpec::flat(0.05, 0.01, 0.25).unwrap();
+    let divs = vec![(91.0 / 365.0, 4.0), (274.0 / 365.0, 5.0)];
+    for otype in [OptionType::Call, OptionType::Put] {
+        let van_tr = eng_tr
+            .price_vanilla(
+                100.0,
+                100.0,
+                otype,
+                1.0,
+                &FdExerciseStyle::European,
+                0.0,
+                &divs,
+                &proc_25,
+            )
+            .unwrap();
+        let do_tr = eng_tr
+            .price_single(&FdBsSingleBarrierSpec {
+                spot: 100.0,
+                strike: 100.0,
+                barrier: 92.0,
+                rebate: 0.0,
+                rebate_timing: FdRebateTiming::RebateAtHit,
+                option_type: otype,
+                barrier_type: BarrierType::DownOut,
+                expiry: 1.0,
+                exercise: FdExerciseStyle::European,
+                american_exercise_start: 0.0,
+                cash_dividends: divs.clone(),
+                process: proc_25.clone(),
+            })
+            .unwrap();
+        let di_tr = eng_tr
+            .price_single(&FdBsSingleBarrierSpec {
+                spot: 100.0,
+                strike: 100.0,
+                barrier: 92.0,
+                rebate: 0.0,
+                rebate_timing: FdRebateTiming::RebateAtHit,
+                option_type: otype,
+                barrier_type: BarrierType::DownIn,
+                expiry: 1.0,
+                exercise: FdExerciseStyle::European,
+                american_exercise_start: 0.0,
+                cash_dividends: divs.clone(),
+                process: proc_25.clone(),
+            })
+            .unwrap();
+        let di_cn = eng_cn
+            .price_single(&FdBsSingleBarrierSpec {
+                spot: 100.0,
+                strike: 100.0,
+                barrier: 92.0,
+                rebate: 0.0,
+                rebate_timing: FdRebateTiming::RebateAtHit,
+                option_type: otype,
+                barrier_type: BarrierType::DownIn,
+                expiry: 1.0,
+                exercise: FdExerciseStyle::European,
+                american_exercise_start: 0.0,
+                cash_dividends: divs.clone(),
+                process: proc_25.clone(),
+            })
+            .unwrap();
+        assert_close(
+            do_tr.price + di_tr.price,
+            van_tr.price,
+            6e-3,
+            &format!("TrBdf2 DownIn + DownOut == Vanilla across dividends ({otype:?})"),
+        );
+        assert_close(
+            di_tr.price,
+            di_cn.price,
+            5e-3,
+            &format!("TrBdf2 vs CN DownIn across dividends ({otype:?})"),
+        );
+    }
+}
+
+#[test]
+fn fd_ndim_rank_deficient_deltas_psd_and_asian_pre_jump_lv_regressions() {
+    // 1) Non-PSD correlation rejected even when an asset has `vol == 0.0` or `expiry == 0.0`:
+    let eng_3d = FdNdimBlackScholesVanillaEngine::with_auto_grid(15, 25, 1, AdiScheme::Douglas);
+    let non_psd_zero_vol = FdNdimBlackScholesSpec {
+        processes: vec![
+            FdNdimAssetProcess {
+                spot: 100.0,
+                div_yield: 0.0,
+                vol: 0.20,
+            },
+            FdNdimAssetProcess {
+                spot: 100.0,
+                div_yield: 0.0,
+                vol: 0.20,
+            },
+            FdNdimAssetProcess {
+                spot: 100.0,
+                div_yield: 0.0,
+                vol: 0.0,
+            },
+        ],
+        correlation: vec![
+            vec![1.0, 0.9, 0.9],
+            vec![0.9, 1.0, -0.9],
+            vec![0.9, -0.9, 1.0],
+        ],
+        rate: 0.05,
+        expiry: 1.0,
+        payoff: FdNdimPayoff::MinBasket {
+            strike: 95.0,
+            option_type: OptionType::Call,
+        },
+        exercise: FdExerciseStyle::European,
+    };
+    assert_eq!(
+        eng_3d.price(&non_psd_zero_vol),
+        Err(PdeError::NonPsdCorrelation)
+    );
+    assert_eq!(
+        eng_3d.price(&FdNdimBlackScholesSpec {
+            expiry: 0.0,
+            ..non_psd_zero_vol
+        }),
+        Err(PdeError::NonPsdCorrelation)
+    );
+
+    // 2) Rank-deficient PCA deltas (`grid_dims[1] == 1`) match spot finite differences for `rho = ±1` and `vol = 0`:
+    let eng_2d = FdNdimBlackScholesVanillaEngine::with_auto_grid(101, 60, 2, AdiScheme::Douglas);
+    for (rho, v1) in [(1.0, 0.20), (-1.0, 0.25), (0.60, 0.0)] {
+        let spec = FdNdimBlackScholesSpec {
+            processes: vec![
+                FdNdimAssetProcess {
+                    spot: 105.0,
+                    div_yield: 0.02,
+                    vol: 0.20,
+                },
+                FdNdimAssetProcess {
+                    spot: 95.0,
+                    div_yield: 0.01,
+                    vol: v1,
+                },
+            ],
+            correlation: vec![vec![1.0, rho], vec![rho, 1.0]],
+            rate: 0.05,
+            expiry: 1.0,
+            payoff: FdNdimPayoff::Spread {
+                strike: 5.0,
+                option_type: OptionType::Call,
+            },
+            exercise: FdExerciseStyle::American,
+        };
+        let res = eng_2d.price(&spec).unwrap();
+        assert_eq!(res.grid_dims[1], 1);
+        let h = 1e-2;
+        for m in 0..2 {
+            let mut up = spec.clone();
+            up.processes[m].spot += h;
+            let mut dn = spec.clone();
+            dn.processes[m].spot -= h;
+            let fd_delta =
+                (eng_2d.price(&up).unwrap().price - eng_2d.price(&dn).unwrap().price) / (2.0 * h);
+            assert_close(
+                res.deltas[m],
+                fd_delta,
+                5e-3,
+                &format!("Rank-deficient FdNdim delta[{m}] (rho={rho}, v1={v1})"),
+            );
+        }
+    }
+
+    // 3) `FdBlackScholesAsianEngine` honors `illegal_local_vol_overwrite` and pre-jump American exercise:
+    let asian_eng = FdBlackScholesAsianEngine::new(
+        100,
+        120,
+        61,
+        2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+    );
+    let fix_times = vec![0.25, 0.50, 0.75, 1.0];
+    let proc_flat = FdBsProcessSpec::flat(0.05, 0.01, 0.25).unwrap();
+    let proc_nan_no_ov = proc_flat.clone().with_local_vol(
+        Arc::new(|_t, s| if s > 180.0 { f64::NAN } else { 0.25 }),
+        None,
+    );
+    let proc_nan_ov = proc_flat.clone().with_local_vol(
+        Arc::new(|_t, s| if s > 180.0 { f64::NAN } else { 0.25 }),
+        Some(0.25),
+    );
+    let base_asian = FdBsDiscreteAsianSpec {
+        spot: 100.0,
+        strike_type: AsianStrikeType::AveragePrice { strike: 100.0 },
+        option_type: OptionType::Call,
+        expiry: 1.0,
+        fixing_times: fix_times,
+        running_accumulator: 0.0,
+        past_fixings: 0,
+        cash_dividends: vec![],
+        exercise: FdExerciseStyle::European,
+        process: proc_flat.clone(),
+    };
+    assert!(matches!(
+        asian_eng.price(&FdBsDiscreteAsianSpec {
+            process: proc_nan_no_ov,
+            ..base_asian.clone()
+        }),
+        Err(PdeError::InvalidParameters(_))
+    ));
+    let ref_asian = asian_eng.price(&base_asian).unwrap();
+    let ov_asian = asian_eng
+        .price(&FdBsDiscreteAsianSpec {
+            process: proc_nan_ov,
+            ..base_asian
+        })
+        .unwrap();
+    assert_close(
+        ov_asian.price,
+        ref_asian.price,
+        1e-10,
+        "FdBlackScholesAsianEngine illegal_local_vol_overwrite",
+    );
+
+    // Pre-jump American exercise on seasoned AveragePrice Call (`avg_init = 130`, `spot = 70`, `K = 100`):
+    // Exercising before fixing at `S = 70` dilutes the average yields `>= 130 - 100 = 30.0`!
+    for exp_t in [0.5, 1e-4, 0.0] {
+        let am_pre = asian_eng
+            .price(&FdBsDiscreteAsianSpec {
+                spot: 70.0,
+                strike_type: AsianStrikeType::AveragePrice { strike: 100.0 },
+                option_type: OptionType::Call,
+                expiry: exp_t,
+                fixing_times: vec![exp_t],
+                running_accumulator: 260.0,
+                past_fixings: 2,
+                cash_dividends: vec![],
+                exercise: FdExerciseStyle::American,
+                process: proc_flat.clone(),
+            })
+            .unwrap();
+        assert!(
+            am_pre.price >= 30.0 - 1e-6,
+            "Seasoned American Asian Call pre-fixing exercise (T={exp_t}): got {}",
+            am_pre.price
+        );
+    }
+}

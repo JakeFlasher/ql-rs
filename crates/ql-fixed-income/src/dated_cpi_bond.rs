@@ -159,6 +159,12 @@ impl DatedCpiBond {
             observations,
         })
     }
+    pub fn terms(&self) -> &DatedCpiBondTerms {
+        &self.terms
+    }
+    pub fn real_bond(&self) -> &DatedFixedBond {
+        &self.real
+    }
     pub fn real_cashflows(&self) -> &[YieldCashflow] {
         self.real.cashflows()
     }
@@ -395,6 +401,9 @@ pub struct ProjectedCpiBond<T: Real = f64> {
 impl<T: Real> ProjectedCpiBond<T> {
     pub fn cashflows(&self) -> &[YieldCashflow<T>] {
         &self.flows
+    }
+    pub fn accrued_per_100(&self) -> T {
+        self.accrued_per_100
     }
     pub fn price_at_nominal_yield(
         &self,

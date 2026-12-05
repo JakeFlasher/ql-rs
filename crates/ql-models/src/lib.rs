@@ -54,5 +54,14 @@ pub use variance_window_transform::*;
 pub mod cev_gjr_clv;
 pub use cev_gjr_clv::*;
 
+pub use ql_curves;
+
+pub mod andreasen_huge;
+pub use andreasen_huge::*;
+pub mod heston_small_sigma;
+pub use heston_small_sigma::*;
+pub mod dated_heston_hw_and_bates;
+pub use dated_heston_hw_and_bates::*;
+
 pub mod cir_and_ghw;
 pub use cir_and_ghw::*;

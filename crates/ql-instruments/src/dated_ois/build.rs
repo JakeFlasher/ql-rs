@@ -2,6 +2,7 @@
 //! payment calendars are independent conventions.
 
 use super::{DatedOisError, DatedOisSwap, DatedOisTerms};
+use ql_curves::Compounding;
 use ql_time::{
     BitsetCalendar, BusinessDayConvention as Bdc, Date, DateGenerationRule, Frequency, Period,
     Schedule, ScheduleBuilder, TimeError,
@@ -95,6 +96,8 @@ pub struct OisSwapBuilder {
     pub forward_start: Period,
     pub fixed: OisScheduleRules,
     pub overnight: OisScheduleRules,
+    /// Fixed-leg coupon compounding convention (defaults to [`Compounding::Simple`]).
+    pub fixed_compounding: Compounding,
     /// With no EOM overrides all three rolls infer EOM from effective date on the
     /// overnight calendar. Otherwise unspecified leg flags are false and the
     /// unspecified maturity flag follows the overnight leg.
@@ -129,8 +132,14 @@ impl OisSwapBuilder {
             forward_start: Period::Days(0),
             fixed: OisScheduleRules::new(calendar.clone()),
             overnight: OisScheduleRules::new(calendar),
+            fixed_compounding: Compounding::Simple,
             maturity_end_of_month: None,
         }
+    }
+
+    pub fn with_fixed_compounding(mut self, fixed_compounding: Compounding) -> Self {
+        self.fixed_compounding = fixed_compounding;
+        self
     }
 
     /// Build both accrual schedules and resolve the same trade used by
@@ -201,7 +210,12 @@ impl OisSwapBuilder {
         let overnight_schedule =
             self.overnight
                 .schedule(start, end, &mut terms.overnight_tenor, overnight_eom)?;
-        let swap = DatedOisSwap::from_schedules(&fixed_schedule, &overnight_schedule, terms)?;
+        let swap = DatedOisSwap::from_schedules_with_compounding(
+            &fixed_schedule,
+            &overnight_schedule,
+            terms,
+            self.fixed_compounding,
+        )?;
         Ok(BuiltOisSwap {
             effective_date: start,
             termination_date: end,

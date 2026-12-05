@@ -44,6 +44,14 @@ pub use cpi_premium_surface::*;
 pub mod dated_cpi_option;
 pub use dated_cpi_option::*;
 
+pub mod dated_forward_cpi_option;
+pub use dated_forward_cpi_option::*;
+
+pub mod dated_cpi_coupon;
+pub use dated_cpi_coupon::*;
+
+pub type ZeroInflationFixings = MonthlyCpiHistory;
+
 // A zero pricing residual is not evidence that every market quote identifies
 // a node. Roundoff can leave a nonzero LU pivot in a rank-deficient system.
 fn quote_lu(

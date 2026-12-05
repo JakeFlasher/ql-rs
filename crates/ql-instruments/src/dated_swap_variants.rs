@@ -1,5 +1,6 @@
 //! Dated swap variants: [`DatedZeroCouponSwap`], [`DatedMultipleResetsSwap`],
-//! [`DatedArithmeticAverageOis`], [`DatedBmaSwap`], [`DatedBmaSwapRateHelper`],
+//! [`DatedMultipleResetsSwapRateHelper`], [`DatedArithmeticAverageOis`],
+//! [`DatedArithmeticOisRateHelper`], [`DatedBmaSwap`], [`DatedBmaSwapRateHelper`],
 //! and [`DatedFrozenBmaCoupon`].
 
 mod arithmetic_ois_bma;

@@ -61,3 +61,10 @@ pub mod dated_variance_swap;
 pub use dated_variance_swap::*;
 pub mod dated_quanto;
 pub use dated_quanto::*;
+
+pub mod dated_barrier_ext;
+pub use dated_barrier_ext::*;
+pub mod dated_lookback;
+pub use dated_lookback::*;
+pub mod spread_engines;
+pub use spread_engines::*;

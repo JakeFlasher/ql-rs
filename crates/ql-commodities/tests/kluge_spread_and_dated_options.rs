@@ -1,0 +1,1552 @@
+#![allow(clippy::excessive_precision)]
+
+use ql_ad::{ArenaTape, Dual2, Real, TapeScope, TapeVar};
+use ql_commodities::{
+    CommodityMoneyQuote, CommodityPhysicalBridge, DatedCommodityPrices, DatedEnergyApoPeriod,
+    DatedEnergyApoValue, DatedEnergyAveragePriceOption, DatedEnergySpreadStripOption,
+    DatedEnergySwap, DatedSpreadLegSpec, DatedSpreadStripPeriod, EnergyApoModel,
+    EnergyDeliveryPeriod, EnergyError, EnergyExtrapolation, EnergyFixings, EnergyFxTiming,
+    EnergyIndex, EnergyIndexMarket, EnergyLeg, EnergyLegMarket, EnergyLegPeriod, EnergyMarket,
+    EnergyObservation, EnergyPrice, EnergyPriceDomain, EnergySpreadOptionModel, EnergyUnit,
+    EnergyUnitPrice, ExtOuWithJumpsParams, ExtendedOuDiscretization, ExtendedOuParams,
+    FdExerciseStyle, FdKlugeExtOuSpreadEngine, FdKlugeExtOuSpreadSpec, FdSchemeConfig,
+    KlugeExtOuParams, StandardCommodityUnit, bachelier_spread_option,
+    bjerksund_stensland_spread_option, kirk_spread_option_dated, price_fd_kluge_ext_ou_spread,
+};
+use ql_curves::{FlatForwardCurve, SwapValuationDates, TodayFixing, YieldTermStructure};
+use ql_instruments::OptionType;
+use ql_time::{Date, DayCounter, Period};
+
+fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
+    let diff = (actual - expected).abs();
+    assert!(
+        diff <= tol,
+        "{label}: got {actual:.16e}, want {expected:.16e}, diff {diff:.3e} > tol {tol:.3e}"
+    );
+}
+
+fn build_quantlib_vpp_kluge_process() -> KlugeExtOuParams {
+    // Matches `vpp.cpp` / `oracle_ref.cpp` section 5:
+    // ouP = ExtendedOrnsteinUhlenbeckProcess(1.0, 2.0, 3.0, b(t)=3.0)
+    // klugeP = ExtOUWithJumpsProcess(ouP, y0=0.0, beta=5.0, jumpIntensity=1.0, eta=2.0)
+    // gasP = ExtendedOrnsteinUhlenbeckProcess(1.0, sqrt(1.4), 3.0, b(t)=3.0, Trapezodial)
+    // klugeOU = KlugeExtOUProcess(0.5, klugeP, gasP)
+    let power = ExtOuWithJumpsParams::new(3.0, 0.0, 1.0, 2.0, 3.0, 5.0, 1.0, 2.0);
+    let mut gas = ExtendedOuParams::new(3.0, 1.0, 1.4_f64.sqrt(), 3.0);
+    gas.discretization = ExtendedOuDiscretization::Trapezoidal;
+    KlugeExtOuParams::new(power, gas, 0.5)
+}
+
+#[test]
+fn fd_kluge_ext_ou_spread_matches_quantlib_156c70ecb_and_monte_carlo() {
+    let process = build_quantlib_vpp_kluge_process();
+    let engine = FdKlugeExtOuSpreadEngine::new();
+    let dc = DayCounter::ActActIsda;
+    let settle = Date::from_ymd(2011, 12, 18).unwrap();
+    let maturity_date = settle.add_period(Period::Years(1), false);
+    let r_ts0 = FlatForwardCurve::with_day_counter(settle, 0.0, dc.clone());
+    let r_ts5 = FlatForwardCurve::with_day_counter(settle, 0.05, dc.clone());
+
+    // 1. Exact `test-suite/vpp.cpp` European spark-spread Call (`K = 0, r = 0, 5x200x50x20`):
+    let eur_call = engine
+        .price_dated(
+            &process,
+            OptionType::Call,
+            2.0,
+            0.0,
+            &[maturity_date],
+            false,
+            &r_ts0,
+            &dc,
+            None,
+            None,
+            5,
+            200,
+            50,
+            20,
+            FdSchemeConfig::hundsdorfer(),
+        )
+        .unwrap();
+    assert_close(
+        eur_call.npv,
+        26.466215075727629,
+        1e-7,
+        "KLUGE_SPREAD_VPP_TEST",
+    );
+    assert!(eur_call.d_dx0 > 0.0 && eur_call.d_dy0 > 0.0 && eur_call.d_du0 < 0.0);
+
+    // 2. European Put (`K = 5, r = 0.05, 20x80x20x25`):
+    let eur_put = engine
+        .price_dated(
+            &process,
+            OptionType::Put,
+            2.0,
+            5.0,
+            &[maturity_date],
+            false,
+            &r_ts5,
+            &dc,
+            None,
+            None,
+            20,
+            80,
+            20,
+            25,
+            FdSchemeConfig::hundsdorfer(),
+        )
+        .unwrap();
+    assert_close(
+        eur_put.npv,
+        27.741106262281502,
+        1e-7,
+        "KLUGE_SPREAD_EUR_PUT_K5",
+    );
+
+    // 3. Bermudan Call (`{3M, 6M, 9M, 12M}, K = 5, r = 0.05, 20x60x15x20`):
+    let berm_dates = [
+        settle.add_period(Period::Months(3), false),
+        settle.add_period(Period::Months(6), false),
+        settle.add_period(Period::Months(9), false),
+        maturity_date,
+    ];
+    let berm_call = engine
+        .price_dated(
+            &process,
+            OptionType::Call,
+            2.0,
+            5.0,
+            &berm_dates,
+            false,
+            &r_ts5,
+            &dc,
+            None,
+            None,
+            20,
+            60,
+            15,
+            20,
+            FdSchemeConfig::hundsdorfer(),
+        )
+        .unwrap();
+    assert_close(
+        berm_call.npv,
+        40.679663804279883,
+        1e-7,
+        "KLUGE_SPREAD_BERM_CALL_K5",
+    );
+
+    // 4. American Call (`[settle, maturity], K = 5, r = 0.05, 20x60x15x20`):
+    let amer_call = engine
+        .price_dated(
+            &process,
+            OptionType::Call,
+            2.0,
+            5.0,
+            &[settle, maturity_date],
+            true,
+            &r_ts5,
+            &dc,
+            None,
+            None,
+            20,
+            60,
+            15,
+            20,
+            FdSchemeConfig::hundsdorfer(),
+        )
+        .unwrap();
+    assert_close(
+        amer_call.npv,
+        50.940037290613262,
+        1e-7,
+        "KLUGE_SPREAD_AMER_CALL_K5",
+    );
+
+    // European <= Bermudan <= American on identical `(K = 5, r = 0.05, 20x60x15x20)` grid:
+    let eur_call_k5 = price_fd_kluge_ext_ou_spread(
+        &process,
+        &FdKlugeExtOuSpreadSpec::european(
+            OptionType::Call,
+            2.0,
+            5.0,
+            dc.year_fraction(settle, maturity_date, None, None),
+            0.05,
+        )
+        .with_grids(20, 60, 15, 20),
+    )
+    .unwrap();
+    assert!(eur_call_k5 < berm_call.npv && berm_call.npv < amer_call.npv);
+
+    // 5. Cross-check seasonal-shaped European Call & Put against exact unbiased Monte Carlo + Put-Call parity:
+    let mc_proc = KlugeExtOuParams::new(
+        ExtOuWithJumpsParams::new(3.0, 0.0, 2.0, 0.50, 3.0, 8.0, 1.5, 4.0),
+        ExtendedOuParams::new(3.0, 1.5, 0.40, 3.0),
+        0.55,
+    );
+    let mat = 0.5;
+    let r = 0.04;
+    let (p_sh, g_sh) = mc_proc.calibrate_shapes(&[mat], &[55.0], &[22.0]).unwrap();
+    let p_sched = vec![(mat, p_sh[0])];
+    let g_sched = vec![(mat, g_sh[0])];
+    let spec_c = FdKlugeExtOuSpreadSpec {
+        option_type: OptionType::Call,
+        power_weight: 1.0,
+        heat_rate: 2.0,
+        strike: 10.0,
+        exercise: FdExerciseStyle::European { maturity: mat },
+        discount_rate: r,
+        power_shape: Some(p_sched),
+        gas_shape: Some(g_sched),
+        t_grid: 25,
+        x_grid: 80,
+        y_grid: 45,
+        u_grid: 30,
+        scheme: FdSchemeConfig::hundsdorfer(),
+    };
+    let mut spec_p = spec_c.clone();
+    spec_p.option_type = OptionType::Put;
+    let fd_c = price_fd_kluge_ext_ou_spread(&mc_proc, &spec_c).unwrap();
+    let fd_p = price_fd_kluge_ext_ou_spread(&mc_proc, &spec_p).unwrap();
+
+    // Put-Call parity: C - P = exp(-r * T) * (F_power - H * F_gas - K) = exp(-0.02) * (55 - 44 - 10)
+    let parity_rhs = (-r * mat).exp() * (55.0 - 2.0 * 22.0 - 10.0);
+    assert_close(fd_c - fd_p, parity_rhs, 1e-1, "3D PIDE Put-Call parity");
+
+    // Unbiased exact transition Monte Carlo (`100_000` paths):
+    let n_mc = 100_000usize;
+    let sim = mc_proc
+        .simulate_paths(&[mat], &[p_sh[0]], &[g_sh[0]], n_mc, 20261205)
+        .unwrap();
+    let df = (-r * mat).exp();
+    let mut sum = 0.0;
+    let mut sum_sq = 0.0;
+    for path in &sim.spot_paths {
+        let [sp, sg] = path[0];
+        let pay = df * (sp - 2.0 * sg - 10.0).max(0.0);
+        sum += pay;
+        sum_sq += pay * pay;
+    }
+    let mc_mean = sum / (n_mc as f64);
+    let mc_var = (sum_sq / (n_mc as f64) - mc_mean * mc_mean).max(0.0);
+    let mc_se = (mc_var / (n_mc as f64)).sqrt();
+    assert!(
+        (fd_c - mc_mean).abs() <= 3.5 * mc_se + 0.15,
+        "FD {fd_c:.4} vs MC {mc_mean:.4} (se={mc_se:.4})"
+    );
+}
+
+#[test]
+fn kirk_and_bjerksund_stensland_and_dated_spread_strips_match_quantlib_156c70ecb() {
+    let dc = DayCounter::Act365Fixed;
+    let t = 180.0 / 365.0;
+    let df = (-0.04 * t).exp();
+
+    // Exact C++ QuantLib `156c70ecb` KirkEngine & BjerksundStenslandSpreadEngine oracle values:
+    // S1 = 95, S2 = 75, q = r = 0.04 (so F1 = 95, F2 = 75), vol1 = 0.32, vol2 = 0.28, rho = 0.78, K = 12
+    let kirk_c = kirk_spread_option_dated(
+        95.0,
+        75.0,
+        12.0,
+        0.32,
+        0.28,
+        0.78,
+        df,
+        t,
+        t,
+        OptionType::Call,
+    )
+    .unwrap();
+    let kirk_p = kirk_spread_option_dated(
+        95.0,
+        75.0,
+        12.0,
+        0.32,
+        0.28,
+        0.78,
+        df,
+        t,
+        t,
+        OptionType::Put,
+    )
+    .unwrap();
+    let bs_c = bjerksund_stensland_spread_option(
+        95.0,
+        75.0,
+        12.0,
+        0.32,
+        0.28,
+        0.78,
+        df,
+        t,
+        t,
+        OptionType::Call,
+    )
+    .unwrap();
+    let bs_p = bjerksund_stensland_spread_option(
+        95.0,
+        75.0,
+        12.0,
+        0.32,
+        0.28,
+        0.78,
+        df,
+        t,
+        t,
+        OptionType::Put,
+    )
+    .unwrap();
+
+    assert_close(kirk_c, 9.8722294400150581, 1e-13, "SPREAD_KIRK_CALL");
+    assert_close(kirk_p, 2.0284913785815788, 1e-13, "SPREAD_KIRK_PUT");
+    assert_close(bs_c, 9.8722918761246383, 1e-13, "SPREAD_BS_CALL");
+    assert_close(bs_p, 2.0285538146911684, 1e-13, "SPREAD_BS_PUT");
+
+    // Negative-strike exact symmetry (`K = -90` where `f2 + K = -15 < 0`):
+    let bs_neg_call = bjerksund_stensland_spread_option(
+        95.0,
+        75.0,
+        -90.0,
+        0.32,
+        0.28,
+        0.78,
+        df,
+        t,
+        t,
+        OptionType::Call,
+    )
+    .unwrap();
+    let bs_flip_put = bjerksund_stensland_spread_option(
+        75.0,
+        95.0,
+        90.0,
+        0.28,
+        0.32,
+        0.78,
+        df,
+        t,
+        t,
+        OptionType::Put,
+    )
+    .unwrap();
+    assert_close(
+        bs_neg_call,
+        bs_flip_put,
+        1e-14,
+        "Negative-strike swap symmetry",
+    );
+
+    // Dated Crack Spread Strip (Gasoil quoted in USD/MetricTonne at 7.45 bbl/MT vs Brent in USD/Barrel, reported in EUR):
+    let as_of = Date::from_ymd(2026, 5, 15).unwrap();
+    let fix1 = Date::from_ymd(2026, 8, 14).unwrap();
+    let pay1 = Date::from_ymd(2026, 8, 18).unwrap();
+    let fix2 = Date::from_ymd(2026, 11, 13).unwrap();
+    let pay2 = Date::from_ymd(2026, 11, 17).unwrap();
+
+    let gasoil_idx = EnergyIndex::new(
+        "ICE_GASOIL",
+        "USD",
+        EnergyUnit::MetricTonne,
+        EnergyPriceDomain::StrictlyPositive,
+    )
+    .unwrap();
+    let brent_idx = EnergyIndex::new(
+        "ICE_BRENT",
+        "USD",
+        EnergyUnit::Barrel,
+        EnergyPriceDomain::StrictlyPositive,
+    )
+    .unwrap();
+
+    // 745 USD/MT / 7.45 bbl/MT = 100 USD/bbl!
+    let gasoil_curve = DatedCommodityPrices::new(
+        gasoil_idx.clone(),
+        vec![as_of, fix1, fix2],
+        vec![730.1, 745.0, 759.9],
+        EnergyExtrapolation::Flat,
+    )
+    .unwrap();
+    let brent_curve = DatedCommodityPrices::new(
+        brent_idx.clone(),
+        vec![as_of, fix1, fix2],
+        vec![80.0, 82.0, 84.0],
+        EnergyExtrapolation::Flat,
+    )
+    .unwrap();
+
+    let density = CommodityPhysicalBridge::barrels_per_metric_tonne(7.45).unwrap();
+    let bbl = StandardCommodityUnit::Native(EnergyUnit::Barrel);
+    let crack_strip = DatedEnergySpreadStripOption::new(
+        vec![
+            DatedSpreadLegSpec {
+                index: gasoil_idx,
+                signed_weight: 1.0,
+                basis: None,
+                physical_bridge: density,
+                price_fx: EnergyFxTiming::Fixing,
+            },
+            DatedSpreadLegSpec {
+                index: brent_idx.clone(),
+                signed_weight: -1.0,
+                basis: None,
+                physical_bridge: CommodityPhysicalBridge::SameDimension,
+                price_fx: EnergyFxTiming::Fixing,
+            },
+        ],
+        "USD",
+        CommodityPhysicalBridge::SameDimension,
+        EnergyFxTiming::Valuation,
+        vec![
+            DatedSpreadStripPeriod {
+                delivery_date: fix1,
+                leg_fixing_dates: vec![fix1, fix1],
+                payment_date: pay1,
+                quantity: 10_000.0,
+                quantity_unit: bbl,
+                strike: CommodityMoneyQuote::new(15.0, "USD", bbl).unwrap(),
+                option_type: OptionType::Call,
+            },
+            DatedSpreadStripPeriod {
+                delivery_date: fix2,
+                leg_fixing_dates: vec![fix2, fix2],
+                payment_date: pay2,
+                quantity: 10_000.0,
+                quantity_unit: bbl,
+                strike: CommodityMoneyQuote::new(15.0, "USD", bbl).unwrap(),
+                option_type: OptionType::Call,
+            },
+        ],
+    )
+    .unwrap();
+
+    let usd_disc = FlatForwardCurve::new(as_of, 0.04);
+    let leg_mkts = [
+        EnergyIndexMarket {
+            history: None, // #2834: empty historical quotes!
+            forward: Some(&gasoil_curve),
+            today: TodayFixing::Forecast,
+        },
+        EnergyIndexMarket {
+            history: None,
+            forward: Some(&brent_curve),
+            today: TodayFixing::Forecast,
+        },
+    ];
+    let val_dates = SwapValuationDates {
+        settlement: as_of,
+        npv_date: as_of,
+        include_settlement_payments: false,
+    };
+
+    let crack_val = crack_strip
+        .price(
+            as_of,
+            "EUR",
+            &leg_mkts,
+            "USD",
+            &usd_disc,
+            &dc,
+            val_dates,
+            as_of,
+            &dc,
+            EnergySpreadOptionModel::BjerksundStensland,
+            |leg_i, _, _, _| Ok(if leg_i == 0 { 0.30 } else { 0.26 }),
+            |_, _, _, _| Ok(0.85),
+            |q| match (q.source, q.target) {
+                ("USD", "EUR") => Ok(0.92),
+                _ => Err(EnergyError::InvalidFx),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(crack_val.periods.len(), 2);
+    // Period 0: Gasoil = 745 / 7.45 = 100.0 USD/bbl, Brent = 82.0 USD/bbl -> expected spread = 18.0 USD/bbl
+    assert_close(
+        crack_val.periods[0].expected_spread,
+        18.0,
+        1e-12,
+        "Crack spread F1 - F2",
+    );
+    let t_f1 = dc.year_fraction(as_of, fix1, None, None);
+    let df_p1 = usd_disc.discount_factor(dc.year_fraction(as_of, pay1, None, None));
+    let ref_p0 = 10_000.0
+        * 0.92
+        * bjerksund_stensland_spread_option(
+            100.0,
+            82.0,
+            15.0,
+            0.30,
+            0.26,
+            0.85,
+            df_p1,
+            t_f1,
+            t_f1,
+            OptionType::Call,
+        )
+        .unwrap();
+    assert_close(
+        crack_val.periods[0].reporting_pv,
+        ref_p0,
+        1e-10,
+        "Crack period 0 reporting PV",
+    );
+
+    // 3:2:1 Crack Spread (`+2/3 RBOB (USD/gal) + 1/3 ULSD (USD/gal) - 1.0 WTI (USD/bbl)`):
+    let rbob_idx = EnergyIndex::new(
+        "NYMEX_RBOB",
+        "USD",
+        EnergyUnit::UsGallon,
+        EnergyPriceDomain::StrictlyPositive,
+    )
+    .unwrap();
+    let ulsd_idx = EnergyIndex::new(
+        "NYMEX_ULSD",
+        "USD",
+        EnergyUnit::UsGallon,
+        EnergyPriceDomain::StrictlyPositive,
+    )
+    .unwrap();
+    // 1 Barrel = 42 UsGallon exactly! So 2.50 USD/gal = 105 USD/bbl, 2.60 USD/gal = 109.2 USD/bbl!
+    let rbob_crv = DatedCommodityPrices::new(
+        rbob_idx.clone(),
+        vec![as_of, fix1],
+        vec![2.50, 2.50],
+        EnergyExtrapolation::Flat,
+    )
+    .unwrap();
+    let ulsd_crv = DatedCommodityPrices::new(
+        ulsd_idx.clone(),
+        vec![as_of, fix1],
+        vec![2.60, 2.60],
+        EnergyExtrapolation::Flat,
+    )
+    .unwrap();
+    let crack_321 = DatedEnergySpreadStripOption::new(
+        vec![
+            DatedSpreadLegSpec {
+                index: rbob_idx,
+                signed_weight: 2.0 / 3.0,
+                basis: None,
+                physical_bridge: CommodityPhysicalBridge::SameDimension,
+                price_fx: EnergyFxTiming::Valuation,
+            },
+            DatedSpreadLegSpec {
+                index: ulsd_idx,
+                signed_weight: 1.0 / 3.0,
+                basis: None,
+                physical_bridge: CommodityPhysicalBridge::SameDimension,
+                price_fx: EnergyFxTiming::Valuation,
+            },
+            DatedSpreadLegSpec {
+                index: brent_idx.clone(),
+                signed_weight: -1.0,
+                basis: None,
+                physical_bridge: CommodityPhysicalBridge::SameDimension,
+                price_fx: EnergyFxTiming::Valuation,
+            },
+        ],
+        "USD",
+        CommodityPhysicalBridge::SameDimension,
+        EnergyFxTiming::Valuation,
+        vec![DatedSpreadStripPeriod {
+            delivery_date: fix1,
+            leg_fixing_dates: vec![fix1, fix1, fix1],
+            payment_date: pay1,
+            quantity: 1_000.0,
+            quantity_unit: bbl,
+            strike: CommodityMoneyQuote::new(20.0, "USD", bbl).unwrap(),
+            option_type: OptionType::Call,
+        }],
+    )
+    .unwrap();
+    let mkts_321 = [
+        EnergyIndexMarket {
+            history: None,
+            forward: Some(&rbob_crv),
+            today: TodayFixing::Forecast,
+        },
+        EnergyIndexMarket {
+            history: None,
+            forward: Some(&ulsd_crv),
+            today: TodayFixing::Forecast,
+        },
+        EnergyIndexMarket {
+            history: None,
+            forward: Some(&brent_curve),
+            today: TodayFixing::Forecast,
+        },
+    ];
+    let val_321 = crack_321
+        .price(
+            as_of,
+            "USD",
+            &mkts_321,
+            "USD",
+            &usd_disc,
+            &dc,
+            val_dates,
+            as_of,
+            &dc,
+            EnergySpreadOptionModel::BjerksundStensland,
+            |_, _, _, _| Ok(0.28),
+            |i, j, _, _| Ok(if i == j { 1.0 } else { 0.80 }),
+            |_| Ok(1.0),
+        )
+        .unwrap();
+    // (2/3)*105 + (1/3)*109.2 - 82 = 70 + 36.4 - 82 = 24.4 USD/bbl!
+    assert_close(
+        val_321.periods[0].expected_spread,
+        24.4,
+        1e-12,
+        "3:2:1 Crack expected spread",
+    );
+    assert!(val_321.npv > 1_000.0 * df_p1 * (24.4 - 20.0));
+
+    // Seasoned Calendar Spread Option where prompt leg (`fix_past < as_of`) has fixed and deferred leg is live!
+    let fix_past = Date::from_ymd(2026, 5, 1).unwrap();
+    let brent_hist = EnergyFixings::new(brent_idx.clone(), vec![(fix_past, 85.0)]).unwrap();
+    let cal_spread = DatedEnergySpreadStripOption::new(
+        vec![
+            DatedSpreadLegSpec {
+                index: brent_idx.clone(),
+                signed_weight: 1.0,
+                basis: None,
+                physical_bridge: CommodityPhysicalBridge::SameDimension,
+                price_fx: EnergyFxTiming::Valuation,
+            },
+            DatedSpreadLegSpec {
+                index: brent_idx.clone(),
+                signed_weight: -1.0,
+                basis: None,
+                physical_bridge: CommodityPhysicalBridge::SameDimension,
+                price_fx: EnergyFxTiming::Valuation,
+            },
+        ],
+        "USD",
+        CommodityPhysicalBridge::SameDimension,
+        EnergyFxTiming::Valuation,
+        vec![DatedSpreadStripPeriod {
+            delivery_date: fix1,
+            leg_fixing_dates: vec![fix_past, fix1],
+            payment_date: pay1,
+            quantity: 100.0,
+            quantity_unit: bbl,
+            strike: CommodityMoneyQuote::new(2.0, "USD", bbl).unwrap(),
+            option_type: OptionType::Call,
+        }],
+    )
+    .unwrap();
+    let cal_mkts = [
+        EnergyIndexMarket {
+            history: Some(&brent_hist),
+            forward: Some(&brent_curve),
+            today: TodayFixing::Forecast,
+        },
+        EnergyIndexMarket {
+            history: Some(&brent_hist),
+            forward: Some(&brent_curve),
+            today: TodayFixing::Forecast,
+        },
+    ];
+    let cal_val = cal_spread
+        .price(
+            as_of,
+            "USD",
+            &cal_mkts,
+            "USD",
+            &usd_disc,
+            &dc,
+            val_dates,
+            as_of,
+            &dc,
+            EnergySpreadOptionModel::Kirk,
+            |_, _, _, _| Ok(0.25),
+            |_, _, _, _| Ok(0.90),
+            |_| Ok(1.0),
+        )
+        .unwrap();
+    // Prompt fixed at 85, strike = 2 -> max(85 - S_2 - 2, 0) == Put on S_2 struck at 83!
+    assert_eq!(cal_val.periods[0].live_legs, 1);
+    assert_close(
+        cal_val.periods[0].expected_spread,
+        85.0 - 82.0,
+        1e-12,
+        "Seasoned calendar spread",
+    );
+
+    // Bachelier spread option with negative power price:
+    let bach_neg = bachelier_spread_option(
+        -15.0,
+        20.0,
+        -40.0,
+        18.0,
+        10.0,
+        0.4,
+        0.98,
+        0.25,
+        0.25,
+        OptionType::Call,
+    )
+    .unwrap();
+    assert!(bach_neg > 0.98 * (-15.0 - 20.0 - (-40.0)));
+}
+
+#[test]
+fn dated_energy_apo_matches_quantlib_turnbull_wakeman_and_lifecycle_ad() {
+    let today = Date::from_ymd(2026, 5, 15).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let idx = EnergyIndex::new(
+        "WTI",
+        "USD",
+        EnergyUnit::Barrel,
+        EnergyPriceDomain::StrictlyPositive,
+    )
+    .unwrap();
+    let bbl = StandardCommodityUnit::Native(EnergyUnit::Barrel);
+
+    // Build exact forward levels `80 * exp((0.04 - 0.01) * t)` matching `scratch/tw_ref.cpp`:
+    let d_past1 = Date::from_ymd(2026, 3, 16).unwrap();
+    let d_past2 = Date::from_ymd(2026, 4, 15).unwrap();
+    let future_dates: Vec<Date> = [30, 60, 90, 120]
+        .iter()
+        .map(|&days| Date::from_days(today.days() + days))
+        .collect();
+    let pay_date = *future_dates.last().unwrap();
+
+    let mut crv_dates = vec![today];
+    let mut crv_levels = vec![80.0];
+    for &fd in &future_dates {
+        let t = dc.year_fraction(today, fd, None, None);
+        crv_dates.push(fd);
+        crv_levels.push(80.0 * (0.03 * t).exp());
+    }
+    let fwd_crv = DatedCommodityPrices::new(
+        idx.clone(),
+        crv_dates,
+        crv_levels,
+        EnergyExtrapolation::Flat,
+    )
+    .unwrap();
+    let hist = EnergyFixings::new(idx.clone(), vec![(d_past1, 84.0), (d_past2, 86.0)]).unwrap();
+    let disc = FlatForwardCurve::with_day_counter(today, 0.04, dc.clone());
+    let leg_mkt = EnergyLegMarket {
+        index: Some(EnergyIndexMarket {
+            history: Some(&hist),
+            forward: Some(&fwd_crv),
+            today: TodayFixing::Forecast,
+        }),
+        discount_currency: "USD",
+        discount: &disc,
+        discount_clock: &dc,
+    };
+    let val_dates = SwapValuationDates {
+        settlement: today,
+        npv_date: today,
+        include_settlement_payments: false,
+    };
+
+    // 1. Unseasoned Call (`K = 82.0`) vs C++ `TurnbullWakemanAsianEngine`: `3.0752100673688245`
+    let unseasoned_obs: Vec<EnergyObservation> = future_dates
+        .iter()
+        .map(|&d| EnergyObservation {
+            delivery_date: d,
+            fixing_date: d,
+            weight: 1.0,
+        })
+        .collect();
+    let apo_unseasoned = DatedEnergyAveragePriceOption::new(
+        idx.clone(),
+        None,
+        "USD",
+        EnergyFxTiming::Valuation,
+        CommodityPhysicalBridge::SameDimension,
+        CommodityPhysicalBridge::SameDimension,
+        vec![DatedEnergyApoPeriod {
+            start: future_dates[0],
+            end: pay_date,
+            payment_date: pay_date,
+            quantity: 1.0,
+            quantity_unit: bbl,
+            observations: unseasoned_obs.clone(),
+            strike: CommodityMoneyQuote::new(82.0, "USD", bbl).unwrap(),
+            option_type: OptionType::Call,
+        }],
+    )
+    .unwrap();
+    let tw_call = apo_unseasoned
+        .price(
+            today,
+            "USD",
+            &leg_mkt,
+            val_dates,
+            today,
+            &dc,
+            EnergyApoModel::turnbull_wakeman(),
+            |_, _, _| Ok(0.30),
+            |_| Ok(1.0),
+        )
+        .unwrap();
+    assert_close(tw_call.npv, 3.0752100673688245, 1e-12, "TW_UNSEASONED_CALL");
+
+    // Compare Vorst & Exact 3-Moment Shifted Lognormal on the same unseasoned APO:
+    let vorst_call = apo_unseasoned
+        .price(
+            today,
+            "USD",
+            &leg_mkt,
+            val_dates,
+            today,
+            &dc,
+            EnergyApoModel::vorst(),
+            |_, _, _| Ok(0.30),
+            |_| Ok(1.0),
+        )
+        .unwrap();
+    let m3_call = apo_unseasoned
+        .price(
+            today,
+            "USD",
+            &leg_mkt,
+            val_dates,
+            today,
+            &dc,
+            EnergyApoModel::exact_moment_matched_lognormal(),
+            |_, _, _| Ok(0.30),
+            |_| Ok(1.0),
+        )
+        .unwrap();
+    assert!((vorst_call.npv - tw_call.npv).abs() < 0.03);
+    assert!((m3_call.npv - tw_call.npv).abs() < 0.01);
+
+    // 2. Seasoned Put (2 past fixings summing to 170.0, 4 future fixings, K = 83.0) vs C++ `3.0403786100653161`:
+    let mut seasoned_obs = vec![
+        EnergyObservation {
+            delivery_date: d_past1,
+            fixing_date: d_past1,
+            weight: 1.0,
+        },
+        EnergyObservation {
+            delivery_date: d_past2,
+            fixing_date: d_past2,
+            weight: 1.0,
+        },
+    ];
+    seasoned_obs.extend(unseasoned_obs);
+    let apo_seasoned = DatedEnergyAveragePriceOption::new(
+        idx.clone(),
+        None,
+        "USD",
+        EnergyFxTiming::Valuation,
+        CommodityPhysicalBridge::SameDimension,
+        CommodityPhysicalBridge::SameDimension,
+        vec![DatedEnergyApoPeriod {
+            start: d_past1,
+            end: pay_date,
+            payment_date: pay_date,
+            quantity: 1.0,
+            quantity_unit: bbl,
+            observations: seasoned_obs.clone(),
+            strike: CommodityMoneyQuote::new(83.0, "USD", bbl).unwrap(),
+            option_type: OptionType::Put,
+        }],
+    )
+    .unwrap();
+    let tw_seasoned_put = apo_seasoned
+        .price(
+            today,
+            "USD",
+            &leg_mkt,
+            val_dates,
+            today,
+            &dc,
+            EnergyApoModel::turnbull_wakeman(),
+            |_, _, _| Ok(0.30),
+            |_| Ok(1.0),
+        )
+        .unwrap();
+    assert_eq!(tw_seasoned_put.periods[0].realized_count, 2);
+    assert_eq!(tw_seasoned_put.periods[0].future_count, 4);
+    assert_close(
+        tw_seasoned_put.periods[0].realized_prefix_average,
+        170.0 / 6.0,
+        1e-13,
+        "Seasoned prefix average",
+    );
+    assert_close(
+        tw_seasoned_put.npv,
+        3.0403786100653161,
+        1e-12,
+        "TW_SEASONED_PUT",
+    );
+
+    // 3. Guaranteed ITM / OTM when `effective_strike <= 0` (`K = 25.0 < 170/6 = 28.333...`):
+    let apo_deep = DatedEnergyAveragePriceOption::new(
+        idx.clone(),
+        None,
+        "USD",
+        EnergyFxTiming::Valuation,
+        CommodityPhysicalBridge::SameDimension,
+        CommodityPhysicalBridge::SameDimension,
+        vec![
+            DatedEnergyApoPeriod {
+                start: d_past1,
+                end: pay_date,
+                payment_date: pay_date,
+                quantity: 10.0,
+                quantity_unit: bbl,
+                observations: seasoned_obs.clone(),
+                strike: CommodityMoneyQuote::new(25.0, "USD", bbl).unwrap(),
+                option_type: OptionType::Call,
+            },
+            DatedEnergyApoPeriod {
+                start: d_past1,
+                end: pay_date,
+                payment_date: pay_date,
+                quantity: 10.0,
+                quantity_unit: bbl,
+                observations: seasoned_obs,
+                strike: CommodityMoneyQuote::new(25.0, "USD", bbl).unwrap(),
+                option_type: OptionType::Put,
+            },
+        ],
+    )
+    .unwrap();
+    let deep_res = apo_deep
+        .price(
+            today,
+            "USD",
+            &leg_mkt,
+            val_dates,
+            today,
+            &dc,
+            EnergyApoModel::exact_moment_matched_lognormal(),
+            |_, _, _| Ok(0.30),
+            |_| Ok(1.0),
+        )
+        .unwrap();
+    let df_pay = disc.discount_factor(dc.year_fraction(today, pay_date, None, None));
+    assert_close(
+        deep_res.periods[0].local_pv,
+        10.0 * df_pay * (deep_res.periods[0].total_expected_average - 25.0),
+        1e-12,
+        "Guaranteed ITM Call PV",
+    );
+    assert_eq!(deep_res.periods[1].local_pv, 0.0);
+
+    // 4. Dual2<4> and TapeVar sensitivities on Heat-Rate Spark Spread + Exact Moment-Matched APO!
+    // Variables: [gas_price_mmbtu = 3.20, strike_eur_mwh = 24.0, vol = 0.35, eur_per_usd = 0.92]
+    let gas_idx = EnergyIndex::new(
+        "HENRY_HUB",
+        "USD",
+        EnergyUnit::MegawattHour,
+        EnergyPriceDomain::StrictlyPositive,
+    )
+    .unwrap();
+    let mwh = StandardCommodityUnit::Native(EnergyUnit::MegawattHour);
+    let mmbtu = StandardCommodityUnit::MmbtuIt;
+    let heat_bridge = CommodityPhysicalBridge::heat_rate(mmbtu, mwh, 7.5).unwrap();
+    assert_close(
+        heat_bridge.price_factor_in(mmbtu, mwh).unwrap(),
+        7.5,
+        1e-15,
+        "HeatRate MMBtu -> MWh price factor",
+    );
+
+    let eval_apo_generic = |p: [Dual2<4>; 4]| -> DatedEnergyApoValue<Dual2<4>> {
+        let g_crv = DatedCommodityPrices::from_price_unit(
+            gas_idx.clone(),
+            mmbtu,
+            vec![today, future_dates[0], future_dates[1], pay_date],
+            vec![p[0], p[0] * 1.02, p[0] * 1.04, p[0] * 1.05],
+            EnergyExtrapolation::Flat,
+        )
+        .unwrap();
+        let eur_disc = FlatForwardCurve::with_day_counter(today, Dual2::from_f64(0.03), dc.clone());
+        let lm = EnergyLegMarket {
+            index: Some(EnergyIndexMarket {
+                history: None,
+                forward: Some(&g_crv),
+                today: TodayFixing::Forecast,
+            }),
+            discount_currency: "EUR",
+            discount: &eur_disc,
+            discount_clock: &dc,
+        };
+        let apo = DatedEnergyAveragePriceOption::new(
+            gas_idx.clone(),
+            None,
+            "EUR",
+            EnergyFxTiming::Fixing,
+            CommodityPhysicalBridge::SameDimension,
+            heat_bridge,
+            vec![DatedEnergyApoPeriod {
+                start: future_dates[0],
+                end: pay_date,
+                payment_date: pay_date,
+                quantity: 500.0,
+                quantity_unit: mwh,
+                observations: vec![
+                    EnergyObservation {
+                        delivery_date: future_dates[0],
+                        fixing_date: future_dates[0],
+                        weight: 1.0,
+                    },
+                    EnergyObservation {
+                        delivery_date: future_dates[1],
+                        fixing_date: future_dates[1],
+                        weight: 1.0,
+                    },
+                ],
+                // Strike quoted in EUR per MmbtuIt converted via 7.5 MmbtuIt / MWh!
+                strike: CommodityMoneyQuote::new(p[1] / 7.5, "EUR", mmbtu).unwrap(),
+                option_type: OptionType::Call,
+            }],
+        )
+        .unwrap();
+        apo.price(
+            today,
+            "EUR",
+            &lm,
+            val_dates,
+            today,
+            &dc,
+            EnergyApoModel::ExactMomentMatchedShiftedLognormal {
+                decorrelation_decay: Dual2::from_f64(0.15),
+            },
+            |_, _, _| Ok(p[2]),
+            |_| Ok(p[3]),
+        )
+        .unwrap()
+    };
+
+    let base_q = [3.20, 9.50, 0.35, 0.92];
+    let q_d2: [Dual2<4>; 4] = std::array::from_fn(|i| Dual2::variable(base_q[i], i));
+    let full_d2 = eval_apo_generic(q_d2);
+    assert_close(
+        full_d2.periods[0].converted_strike.val,
+        9.50,
+        1e-13,
+        "HeatRate converted_strike == 9.50",
+    );
+    let res_d2 = full_d2.npv;
+
+    // TapeVar evaluation on same setup:
+    let guard = TapeScope::guard_with_capacity(4096);
+    let q_tv: [TapeVar; 4] =
+        std::array::from_fn(|i| TapeScope::with_active(|t| t.input(base_q[i])));
+    let g_crv_tv = DatedCommodityPrices::from_price_unit(
+        gas_idx.clone(),
+        mmbtu,
+        vec![today, future_dates[0], future_dates[1], pay_date],
+        vec![q_tv[0], q_tv[0] * 1.02, q_tv[0] * 1.04, q_tv[0] * 1.05],
+        EnergyExtrapolation::Flat,
+    )
+    .unwrap();
+    let eur_disc_tv =
+        FlatForwardCurve::with_day_counter(today, TapeVar::from_f64(0.03), dc.clone());
+    let lm_tv = EnergyLegMarket {
+        index: Some(EnergyIndexMarket {
+            history: None,
+            forward: Some(&g_crv_tv),
+            today: TodayFixing::Forecast,
+        }),
+        discount_currency: "EUR",
+        discount: &eur_disc_tv,
+        discount_clock: &dc,
+    };
+    let apo_tv = DatedEnergyAveragePriceOption::new(
+        gas_idx.clone(),
+        None,
+        "EUR",
+        EnergyFxTiming::Fixing,
+        CommodityPhysicalBridge::SameDimension,
+        heat_bridge,
+        vec![DatedEnergyApoPeriod {
+            start: future_dates[0],
+            end: pay_date,
+            payment_date: pay_date,
+            quantity: 500.0,
+            quantity_unit: mwh,
+            observations: vec![
+                EnergyObservation {
+                    delivery_date: future_dates[0],
+                    fixing_date: future_dates[0],
+                    weight: 1.0,
+                },
+                EnergyObservation {
+                    delivery_date: future_dates[1],
+                    fixing_date: future_dates[1],
+                    weight: 1.0,
+                },
+            ],
+            strike: CommodityMoneyQuote::new(q_tv[1] / 7.5, "EUR", mmbtu).unwrap(),
+            option_type: OptionType::Call,
+        }],
+    )
+    .unwrap();
+    let npv_tv = apo_tv
+        .price(
+            today,
+            "EUR",
+            &lm_tv,
+            val_dates,
+            today,
+            &dc,
+            EnergyApoModel::ExactMomentMatchedShiftedLognormal {
+                decorrelation_decay: TapeVar::from_f64(0.15),
+            },
+            |_, _, _| Ok(q_tv[2]),
+            |_| Ok(q_tv[3]),
+        )
+        .unwrap()
+        .npv;
+    let adj = TapeScope::gradient_from(npv_tv);
+    let grad_tv: [f64; 4] = std::array::from_fn(|i| adj.gradient(q_tv[i]));
+    let mut stopped: ArenaTape<f64> = guard.stop().expect("tape");
+    stopped.clear();
+    drop(stopped);
+
+    assert_close(
+        npv_tv.val(),
+        res_d2.val,
+        1e-11,
+        "APO TapeVar vs Dual2 primal",
+    );
+    let h = 5e-4;
+    for i in 0..4 {
+        let mut up = base_q;
+        let mut dn = base_q;
+        up[i] += h;
+        dn[i] -= h;
+        let f_up = eval_apo_generic(up.map(Dual2::from_f64)).npv.val;
+        let f_dn = eval_apo_generic(dn.map(Dual2::from_f64)).npv.val;
+        let g_fd = (f_up - f_dn) / (2.0 * h);
+        let h_fd = (f_up - 2.0 * res_d2.val + f_dn) / (h * h);
+        assert_close(
+            res_d2.d1[i],
+            g_fd,
+            1e-5 * g_fd.abs().max(1.0),
+            "APO Dual2 grad vs FD",
+        );
+        assert_close(
+            grad_tv[i],
+            res_d2.d1[i],
+            1e-9 * g_fd.abs().max(1.0),
+            "APO TapeVar vs Dual2",
+        );
+        assert_close(
+            res_d2.d2[i][i],
+            h_fd,
+            1e-3 * h_fd.abs().max(1.0),
+            "APO Dual2 Hessian vs FD",
+        );
+    }
+
+    // Verify TapeScope::rollback_on_err on invalid correlation in spread option!
+    let guard = TapeScope::guard_with_capacity(256);
+    let v = TapeScope::with_active(|t| t.input(95.0));
+    let ops_before = TapeScope::with_active(|t| t.ops.len());
+    let bad = bjerksund_stensland_spread_option(
+        v,
+        TapeVar::from_f64(75.0),
+        TapeVar::from_f64(10.0),
+        TapeVar::from_f64(0.30),
+        TapeVar::from_f64(0.28),
+        TapeVar::from_f64(1.25), // invalid rho > 1
+        TapeVar::from_f64(0.98),
+        0.5,
+        0.5,
+        OptionType::Call,
+    );
+    assert_eq!(bad, Err(EnergyError::InvalidTerms));
+    assert_eq!(TapeScope::with_active(|t| t.ops.len()), ops_before);
+    let mut stopped = guard.stop().expect("tape");
+    stopped.clear();
+    drop(stopped);
+}
+
+#[test]
+fn red_team_heat_rate_subdims_small_vol_apo_hessian_psd_and_swap_rollback() {
+    let mwh = StandardCommodityUnit::Native(EnergyUnit::MegawattHour);
+    let kwh = StandardCommodityUnit::Native(EnergyUnit::KilowattHour);
+    let bbl = StandardCommodityUnit::Native(EnergyUnit::Barrel);
+    let mt = StandardCommodityUnit::Native(EnergyUnit::MetricTonne);
+    let mmbtu = StandardCommodityUnit::MmbtuIt;
+    let therm = StandardCommodityUnit::UsTherm;
+
+    // 1. HeatRate sub-dimensions: exact fuel_per_output across thermal <-> electrical and rejection of same-subdim!
+    assert_eq!(
+        CommodityPhysicalBridge::heat_rate(mmbtu, therm, 10.0),
+        Err(EnergyError::InvalidTerms)
+    );
+    assert_eq!(
+        CommodityPhysicalBridge::heat_rate(mwh, kwh, 1000.0),
+        Err(EnergyError::InvalidTerms)
+    );
+    assert_eq!(
+        (CommodityPhysicalBridge::HeatRate {
+            fuel_unit: mmbtu,
+            output_unit: therm,
+            fuel_per_output: 10.0,
+        })
+        .validate(),
+        Err(EnergyError::InvalidTerms)
+    );
+
+    let hb = CommodityPhysicalBridge::heat_rate(mmbtu, mwh, 7.5).unwrap();
+    assert_close(
+        hb.price_factor_in(mmbtu, mwh).unwrap(),
+        7.5,
+        1e-15,
+        "mmbtu->mwh",
+    );
+    assert_close(
+        hb.price_factor_in(mwh, mmbtu).unwrap(),
+        1.0 / 7.5,
+        1e-15,
+        "mwh->mmbtu",
+    );
+    assert_close(
+        hb.units_in(mmbtu, mwh).unwrap(),
+        1.0 / 7.5,
+        1e-15,
+        "units mmbtu->mwh",
+    );
+    assert_close(
+        hb.price_factor_in(therm, kwh).unwrap(),
+        7.5 * (mmbtu.units_in(therm).unwrap() / 1_000.0),
+        1e-15,
+        "therm->kwh",
+    );
+    assert_close(
+        hb.units_in(mwh, kwh).unwrap(),
+        1_000.0,
+        1e-15,
+        "same-subdim mwh->kwh",
+    );
+    assert_eq!(hb.units_in(bbl, mwh), Err(EnergyError::IncompatibleUnits));
+    let coal_hb = CommodityPhysicalBridge::heat_rate(mt, mwh, 0.4).unwrap();
+    assert_eq!(
+        coal_hb.units_in(mmbtu, mwh),
+        Err(EnergyError::IncompatibleUnits)
+    );
+
+    // 2. Small-vol / small-skew APO Dual2 gradient & Hessian + Call-Put parity (both <= 1e-4 and > 1e-4 skew)!
+    let today = Date::from_ymd(2026, 5, 15).unwrap();
+    let d1 = Date::from_days(today.days() + 30);
+    let d2 = Date::from_days(today.days() + 60);
+    let d3 = Date::from_days(today.days() + 90);
+    let dc = DayCounter::Act365Fixed;
+    let val_dates = SwapValuationDates::at(today);
+    let idx = EnergyIndex::new(
+        "WTI",
+        "USD",
+        EnergyUnit::Barrel,
+        EnergyPriceDomain::StrictlyPositive,
+    )
+    .unwrap();
+
+    for &vol0 in &[1.5e-4, 2.5e-3] {
+        for opt_type in [OptionType::Call, OptionType::Put] {
+            let eval_d2 = |p: [Dual2<3>; 3], model: EnergyApoModel<Dual2<3>>, ot: OptionType| {
+                let crv = DatedCommodityPrices::new(
+                    idx.clone(),
+                    vec![today, d1, d2, d3],
+                    vec![p[0], p[0] * 1.01, p[0] * 1.02, p[0] * 1.03],
+                    EnergyExtrapolation::Flat,
+                )
+                .unwrap();
+                let disc =
+                    FlatForwardCurve::with_day_counter(today, Dual2::from_f64(0.03), dc.clone());
+                let lm = EnergyLegMarket {
+                    index: Some(EnergyIndexMarket {
+                        history: None,
+                        forward: Some(&crv),
+                        today: TodayFixing::Forecast,
+                    }),
+                    discount_currency: "USD",
+                    discount: &disc,
+                    discount_clock: &dc,
+                };
+                let apo = DatedEnergyAveragePriceOption::new(
+                    idx.clone(),
+                    None,
+                    "USD",
+                    EnergyFxTiming::Valuation,
+                    CommodityPhysicalBridge::SameDimension,
+                    CommodityPhysicalBridge::SameDimension,
+                    vec![DatedEnergyApoPeriod {
+                        start: d1,
+                        end: d3,
+                        payment_date: d3,
+                        quantity: 100.0,
+                        quantity_unit: bbl,
+                        observations: vec![
+                            EnergyObservation {
+                                delivery_date: d1,
+                                fixing_date: d1,
+                                weight: 1.0,
+                            },
+                            EnergyObservation {
+                                delivery_date: d2,
+                                fixing_date: d2,
+                                weight: 2.0,
+                            },
+                            EnergyObservation {
+                                delivery_date: d3,
+                                fixing_date: d3,
+                                weight: 3.0,
+                            },
+                        ],
+                        strike: CommodityMoneyQuote::new(p[1], "USD", bbl).unwrap(),
+                        option_type: ot,
+                    }],
+                )
+                .unwrap();
+                apo.price(
+                    today,
+                    "USD",
+                    &lm,
+                    val_dates,
+                    today,
+                    &dc,
+                    model,
+                    |_, _, _| Ok(p[2]),
+                    |_| Ok(Dual2::one()),
+                )
+                .unwrap()
+            };
+
+            let base = [80.0, 81.866, vol0];
+            let p_var: [Dual2<3>; 3] = std::array::from_fn(|i| Dual2::variable(base[i], i));
+            let m_exact = EnergyApoModel::ExactMomentMatchedShiftedLognormal {
+                decorrelation_decay: Dual2::from_f64(0.10),
+            };
+            let v_opt = eval_d2(p_var, m_exact, opt_type);
+
+            if opt_type == OptionType::Call {
+                let v_put = eval_d2(p_var, m_exact, OptionType::Put);
+                let df = (-0.03 * dc.year_fraction(today, d3, None, None)).exp();
+                let parity_want = (v_opt.periods[0].total_expected_average
+                    - v_opt.periods[0].converted_strike)
+                    * (100.0 * df);
+                let diff = v_opt.npv - v_put.npv;
+                assert_close(diff.val, parity_want.val, 1e-11, "APO small-vol parity");
+                for k in 0..3 {
+                    assert_close(diff.d1[k], parity_want.d1[k], 1e-10, "APO parity d1");
+                    assert_close(diff.d2[k][k], parity_want.d2[k][k], 1e-8, "APO parity d2");
+                }
+            }
+
+            let steps = [1e-4, 1e-4, vol0 * 0.02];
+            for i in 0..3 {
+                let h = steps[i];
+                let mut up = base;
+                let mut dn = base;
+                up[i] += h;
+                dn[i] -= h;
+                let f_up = eval_d2(up.map(Dual2::from_f64), m_exact, opt_type).npv.val;
+                let f_dn = eval_d2(dn.map(Dual2::from_f64), m_exact, opt_type).npv.val;
+                let g_fd = (f_up - f_dn) / (2.0 * h);
+                let h_fd = (f_up - 2.0 * v_opt.npv.val + f_dn) / (h * h);
+                assert!(v_opt.npv.d1[i].is_finite() && v_opt.npv.d2[i][i].is_finite());
+                assert_close(
+                    v_opt.npv.d1[i],
+                    g_fd,
+                    5e-5 * g_fd.abs().max(1e-3),
+                    "Small-vol ExactM3 grad vs FD",
+                );
+                assert_close(
+                    v_opt.npv.d2[i][i],
+                    h_fd,
+                    2e-3 * h_fd.abs().max(1e-2),
+                    "Small-vol ExactM3 Hessian vs FD",
+                );
+            }
+
+            // TurnbullWakeman small-vol Dual2 check via exp_m1 + ln_1p:
+            let tw = eval_d2(
+                p_var,
+                EnergyApoModel::TurnbullWakeman {
+                    decorrelation_decay: Dual2::from_f64(0.10),
+                },
+                opt_type,
+            );
+            assert!(tw.npv.d1[2].is_finite() && tw.npv.d2[2][2].is_finite());
+        }
+    }
+
+    // 3. 3-leg DatedEnergySpreadStripOption rejects non-PSD correlation triple + rolls back tape!
+    let c1 = DatedCommodityPrices::new(
+        idx.clone(),
+        vec![today, d2],
+        vec![90.0, 92.0],
+        EnergyExtrapolation::Flat,
+    )
+    .unwrap();
+    let disc = FlatForwardCurve::new(today, 0.03);
+    let strip3 = DatedEnergySpreadStripOption::new(
+        vec![
+            DatedSpreadLegSpec {
+                index: idx.clone(),
+                signed_weight: 0.6,
+                basis: None,
+                physical_bridge: CommodityPhysicalBridge::SameDimension,
+                price_fx: EnergyFxTiming::Valuation,
+            },
+            DatedSpreadLegSpec {
+                index: idx.clone(),
+                signed_weight: 0.4,
+                basis: None,
+                physical_bridge: CommodityPhysicalBridge::SameDimension,
+                price_fx: EnergyFxTiming::Valuation,
+            },
+            DatedSpreadLegSpec {
+                index: idx.clone(),
+                signed_weight: -1.0,
+                basis: None,
+                physical_bridge: CommodityPhysicalBridge::SameDimension,
+                price_fx: EnergyFxTiming::Valuation,
+            },
+        ],
+        "USD",
+        CommodityPhysicalBridge::SameDimension,
+        EnergyFxTiming::Valuation,
+        vec![DatedSpreadStripPeriod {
+            delivery_date: d2,
+            leg_fixing_dates: vec![d2, d2, d2],
+            payment_date: d3,
+            quantity: 100.0,
+            quantity_unit: bbl,
+            strike: CommodityMoneyQuote::new(1.0, "USD", bbl).unwrap(),
+            option_type: OptionType::Call,
+        }],
+    )
+    .unwrap();
+    let mkts = [
+        EnergyIndexMarket {
+            history: None,
+            forward: Some(&c1),
+            today: TodayFixing::Forecast,
+        },
+        EnergyIndexMarket {
+            history: None,
+            forward: Some(&c1),
+            today: TodayFixing::Forecast,
+        },
+        EnergyIndexMarket {
+            history: None,
+            forward: Some(&c1),
+            today: TodayFixing::Forecast,
+        },
+    ];
+    for model in [
+        EnergySpreadOptionModel::BjerksundStensland,
+        EnergySpreadOptionModel::Kirk,
+        EnergySpreadOptionModel::Bachelier,
+    ] {
+        // det = 1 + 2*(0.9)*(0.9)*(-0.9) - 3*(0.81) = -2.888 < -1e-12
+        let res = strip3.price(
+            today,
+            "USD",
+            &mkts,
+            "USD",
+            &disc,
+            &dc,
+            val_dates,
+            today,
+            &dc,
+            model,
+            |_, _, _, _| Ok(0.25),
+            |i, j, _, _| {
+                Ok(match (i.min(j), i.max(j)) {
+                    (0, 1) | (0, 2) => 0.90,
+                    (1, 2) => -0.90,
+                    _ => 1.0,
+                })
+            },
+            |_| Ok(1.0),
+        );
+        assert_eq!(res, Err(EnergyError::InvalidTerms));
+    }
+
+    // 4. DatedEnergySwap::price rolls back ArenaTape on mid-evaluation error!
+    let guard = TapeScope::guard_with_capacity(512);
+    let px_tv = TapeScope::with_active(|t| t.input(80.0));
+    let crv_tv = DatedCommodityPrices::new(
+        idx.clone(),
+        vec![today, d1, d3],
+        vec![px_tv, px_tv * 1.02, px_tv * 1.04],
+        EnergyExtrapolation::Flat,
+    )
+    .unwrap();
+    let disc_tv = FlatForwardCurve::new(today, TapeVar::from_f64(0.03));
+    let swap_tv = DatedEnergySwap::new(
+        EnergyLeg {
+            price: EnergyPrice::Fixed(EnergyUnitPrice {
+                amount: px_tv,
+                currency: "USD".into(),
+                unit: EnergyUnit::Barrel,
+            }),
+            payment_currency: "USD".into(),
+            price_fx: EnergyFxTiming::Valuation,
+        },
+        EnergyLeg {
+            price: EnergyPrice::Indexed {
+                index: idx,
+                basis: None,
+            },
+            payment_currency: "EUR".into(),
+            price_fx: EnergyFxTiming::Valuation,
+        },
+        vec![EnergyDeliveryPeriod {
+            start: d1,
+            end: d3,
+            quantity: 100.0,
+            unit: EnergyUnit::Barrel,
+            pay: EnergyLegPeriod {
+                payment_date: d3,
+                observations: vec![EnergyObservation {
+                    delivery_date: d1,
+                    fixing_date: d1,
+                    weight: 1.0,
+                }],
+            },
+            receive: EnergyLegPeriod {
+                payment_date: d3,
+                observations: vec![EnergyObservation {
+                    delivery_date: d1,
+                    fixing_date: d1,
+                    weight: 1.0,
+                }],
+            },
+        }],
+    )
+    .unwrap();
+    let mkt_tv = EnergyMarket {
+        as_of: today,
+        report_currency: "USD",
+        pay: Some(EnergyLegMarket {
+            index: None,
+            discount_currency: "USD",
+            discount: &disc_tv,
+            discount_clock: &dc,
+        }),
+        receive: Some(EnergyLegMarket {
+            index: Some(EnergyIndexMarket {
+                history: None,
+                forward: Some(&crv_tv),
+                today: TodayFixing::Forecast,
+            }),
+            discount_currency: "EUR",
+            discount: &disc_tv,
+            discount_clock: &dc,
+        }),
+    };
+    let ops_before = TapeScope::with_active(|t| t.ops.len());
+    let swap_err = swap_tv.price(&mkt_tv, val_dates, |_| Ok(TapeVar::from_f64(-0.5)));
+    assert_eq!(swap_err.unwrap_err(), EnergyError::InvalidFx);
+    assert_eq!(TapeScope::with_active(|t| t.ops.len()), ops_before);
+    let mut stopped: ArenaTape<f64> = guard.stop().expect("tape");
+    stopped.clear();
+    drop(stopped);
+}

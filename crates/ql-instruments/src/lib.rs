@@ -46,6 +46,8 @@ pub mod dated_floating_bond;
 pub use dated_floating_bond::*;
 pub mod dated_swap_variants;
 pub use dated_swap_variants::*;
+pub mod dated_basis_swap;
+pub use dated_basis_swap::*;
 pub mod dated_equity_trs;
 pub use dated_equity_trs::*;
 

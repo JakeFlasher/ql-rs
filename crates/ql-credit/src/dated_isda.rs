@@ -7,31 +7,55 @@ mod bootstrap;
 pub use bootstrap::*;
 
 use crate::{CreditError, ProtectionSide, SurvivalProbabilityCurve, interval_terms_from_values};
-use ql_ad::{Real, ScaledJetCoeff as Coeff, sum_products};
+use ql_ad::{Real, ScaledJetCoeff as Coeff, TapeScope, sum_products};
 use ql_curves::{DiscountCurve, FlatForwardCurve, YieldTermStructure};
-use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Schedule};
+use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period, Schedule};
 
 fn days(a: Date, b: Date) -> f64 {
     (i64::from(b.days()) - i64::from(a.days())) as f64
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Coupon {
-    start: Date,
-    end: Date,
-    pay: Date,
-    fraction: f64,
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Coupon {
+    pub(crate) start: Date,
+    pub(crate) end: Date,
+    pub(crate) pay: Date,
+    pub(crate) ref_start: Date,
+    pub(crate) ref_end: Date,
+    pub(crate) fraction: f64,
+    pub(crate) day_counter: DayCounter,
+    pub(crate) extra_last_day_365: bool,
+}
+
+impl Coupon {
+    pub(crate) fn accrued_fraction(&self, d: Date) -> f64 {
+        if d <= self.start || d > self.pay {
+            0.0
+        } else {
+            let base = self.day_counter.year_fraction(
+                self.start,
+                d.min(self.end),
+                Some(self.ref_start),
+                Some(self.ref_end),
+            );
+            if self.extra_last_day_365 {
+                base + 1.0 / 365.0
+            } else {
+                base
+            }
+        }
+    }
 }
 
 /// Resolved contractual dates; cash settlement is explicit (not a rolled valuation date).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DatedCds {
-    trade: Date,
-    start: Date,
-    cash: Date,
-    periods: Vec<Coupon>,
-    rebate_fraction: f64,
-    basis: f64,
+    pub(crate) trade: Date,
+    pub(crate) start: Date,
+    pub(crate) cash: Date,
+    pub(crate) periods: Vec<Coupon>,
+    pub(crate) rebate_fraction: f64,
+    pub(crate) basis: f64,
 }
 
 impl DatedCds {
@@ -101,11 +125,20 @@ impl DatedCds {
             if pay <= w[0] || periods.last().is_some_and(|p: &Coupon| p.pay > pay) {
                 return Err(CreditError::InvalidInput);
             }
+            let (dc, extra_last_day_365) = match (coupon_clock.clone(), last) {
+                (DayCounter::Act360, true) => (DayCounter::Act360IncludeLast, false),
+                (DayCounter::Act365Fixed, true) => (DayCounter::Act365Fixed, true),
+                (other, _) => (other, false),
+            };
             periods.push(Coupon {
                 start: w[0],
                 end: w[1],
                 pay,
+                ref_start: w[0],
+                ref_end: w[1],
                 fraction: (days(w[0], w[1]) + f64::from(last)) / basis,
+                day_counter: dc,
+                extra_last_day_365,
             });
         }
         let mut rebate_fraction = 0.;
@@ -129,6 +162,125 @@ impl DatedCds {
                 }
             }
         }
+        Ok(Self {
+            trade: trade_date,
+            start: protection_start,
+            cash: cash_settlement,
+            periods,
+            rebate_fraction,
+            basis,
+        })
+    }
+
+    /// Resolve a dated CDS on arbitrary coupon and last-period day-counters
+    /// (e.g. `Thirty360`, `Act360`, `Act360IncludeLast`, `Act365Fixed`, `ActActIsda`),
+    /// compatible with [`crate::MidPointCdsEngine`] and [`crate::IntegralCdsEngine`]
+    /// (and ISDA when the day counters are ACT/360 or ACT/365F).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_with_day_counters(
+        schedule: &Schedule,
+        calendar: &BitsetCalendar,
+        payment_convention: BusinessDayConvention,
+        trade_date: Date,
+        protection_start: Date,
+        cash_settlement: Date,
+        rebates_accrual: bool,
+        day_counter: DayCounter,
+        last_period_day_counter: Option<DayCounter>,
+        coupon_tenor: Option<Period>,
+    ) -> Result<Self, CreditError> {
+        let dates = schedule.dates();
+        if dates.len() < 2
+            || dates.windows(2).any(|w| w[0] >= w[1])
+            || protection_start > dates[dates.len() - 1]
+            || trade_date > dates[dates.len() - 1]
+            || cash_settlement < protection_start
+            || cash_settlement < trade_date
+        {
+            return Err(CreditError::InvalidInput);
+        }
+        let refs = if let Some(tenor) = coupon_tenor {
+            Some(
+                schedule
+                    .coupon_reference_periods(tenor)
+                    .map_err(|_| CreditError::InvalidInput)?,
+            )
+        } else {
+            None
+        };
+        let n_coupons = dates.len() - 1;
+        let mut periods = Vec::with_capacity(n_coupons);
+        for (i, w) in dates.windows(2).enumerate() {
+            let pay = calendar
+                .try_adjust(w[1], payment_convention)
+                .map_err(|_| CreditError::InvalidInput)?;
+            if pay <= w[0] || periods.last().is_some_and(|p: &Coupon| p.pay > pay) {
+                return Err(CreditError::InvalidInput);
+            }
+            let (ref_start, ref_end) = refs.as_ref().map_or((w[0], w[1]), |r| r[i]);
+            let dc = if i + 1 == n_coupons
+                && n_coupons > 1
+                && let Some(last_dc) = &last_period_day_counter
+            {
+                last_dc.clone()
+            } else {
+                day_counter.clone()
+            };
+            let fraction = dc.year_fraction(w[0], w[1], Some(ref_start), Some(ref_end));
+            if !fraction.is_finite() || fraction < 0.0 {
+                return Err(CreditError::InvalidInput);
+            }
+            periods.push(Coupon {
+                start: w[0],
+                end: w[1],
+                pay,
+                ref_start,
+                ref_end,
+                fraction,
+                day_counter: dc,
+                extra_last_day_365: false,
+            });
+        }
+        let mut rebate_fraction = 0.0;
+        if rebates_accrual && trade_date >= dates[0] {
+            let ref_date = Date::from_days(
+                trade_date
+                    .days()
+                    .checked_add(1)
+                    .ok_or(CreditError::InvalidInput)?,
+            );
+            if let Some((i, p)) = periods.iter().enumerate().find(|(_, p)| p.pay >= ref_date) {
+                if p.pay == ref_date {
+                    if i + 1 == periods.len() {
+                        rebate_fraction = p.fraction;
+                    }
+                } else if ref_date > p.start {
+                    rebate_fraction = p.accrued_fraction(ref_date);
+                }
+            }
+        }
+        let last_ok = if n_coupons > 1
+            && let Some(dc) = &last_period_day_counter
+        {
+            matches!(
+                (&day_counter, dc),
+                (
+                    DayCounter::Act360 | DayCounter::Act360IncludeLast,
+                    DayCounter::Act360 | DayCounter::Act360IncludeLast
+                ) | (DayCounter::Act365Fixed, DayCounter::Act365Fixed)
+            )
+        } else {
+            true
+        };
+        let basis = if last_ok {
+            match day_counter {
+                DayCounter::Act360 | DayCounter::Act360IncludeLast => 360.0,
+                DayCounter::Act365Fixed => 365.0,
+                _ => f64::NAN,
+            }
+        } else {
+            f64::NAN
+        };
         Ok(Self {
             trade: trade_date,
             start: protection_start,
@@ -330,82 +482,85 @@ pub(super) fn price_dated_isda_cds_flags<T: Real>(
     include_step_premium: bool,
     include_today_cash: bool,
 ) -> Result<DatedCdsValue<T>, CreditError> {
-    if !discount.valid()
-        || !valid_times(&credit.pillar_times)
-        || credit.pillar_times.len() != credit.hazard_rates.len()
-        || credit
-            .hazard_rates
-            .iter()
-            .any(|h| !h.all_lanes_finite() || h.val() < 0.)
-        || credit.reference_date != discount.reference_date()
-        || !notional.is_finite()
-        || notional <= 0.
-        || !spread.all_lanes_finite()
-        || spread.val() < 0.
-        || !upfront.all_lanes_finite()
-        || !recovery.all_lanes_finite()
-        || !(0.0..=1.0).contains(&recovery.val())
-    {
-        return Err(CreditError::InvalidInput);
-    }
-    let df = |x| {
-        let p = discount.discount_factor(x);
-        if !p.all_lanes_finite() || p.val() <= 0. {
-            Err(CreditError::InvalidInput)
-        } else {
-            Ok(p)
+    TapeScope::rollback_on_err(|| {
+        if !discount.valid()
+            || !valid_times(&credit.pillar_times)
+            || credit.pillar_times.len() != credit.hazard_rates.len()
+            || credit
+                .hazard_rates
+                .iter()
+                .any(|h| !h.all_lanes_finite() || h.val() < 0.)
+            || credit.reference_date != discount.reference_date()
+            || !notional.is_finite()
+            || notional <= 0.
+            || !spread.all_lanes_finite()
+            || spread.val() < 0.
+            || !upfront.all_lanes_finite()
+            || !recovery.all_lanes_finite()
+            || !(0.0..=1.0).contains(&recovery.val())
+        {
+            return Err(CreditError::InvalidInput);
         }
-    };
-    let mut knots = Vec::with_capacity(discount.knots().len() + credit.pillar_times.len());
-    knots.extend_from_slice(discount.knots());
-    knots.extend_from_slice(&credit.pillar_times);
-    knots.sort_unstable_by(f64::total_cmp);
-    knots.dedup();
-    let integrate = |start: f64, end: f64, coupon_origin: f64| -> Result<(T, T), CreditError> {
-        let (mut mass, mut accrual) = (T::zero(), T::zero());
-        if end <= start {
-            return Ok((mass, accrual));
-        }
-        let interior =
-            &knots[knots.partition_point(|&x| x <= start)..knots.partition_point(|&x| x < end)];
-        let mut a = start;
-        let (mut p0, mut q0) = (df(a)?, credit.survival_probability(a));
-        for b in interior.iter().copied().chain(std::iter::once(end)) {
-            let (p1, q1) = (df(b)?, credit.survival_probability(b));
-            let hh = credit.hazard_rate(b) * (b - a);
-            let (h, aod) = interval_terms_from_values([p0, p1, q0, q1, hh], a, b, coupon_origin);
-            mass += h;
-            accrual += aod;
-            a = b;
-            p0 = p1;
-            q0 = q1;
-        }
-        if mass.all_lanes_finite() && accrual.all_lanes_finite() {
-            Ok((mass, accrual))
-        } else {
-            Err(CreditError::InvalidInput)
-        }
-    };
-    cds.isda_legs::<T, CreditError>(
-        credit.reference_date,
-        include_step_premium,
-        include_today_cash,
-        |pay, life, frac| Ok(df(pay)? * credit.survival_probability(life) * frac),
-        |a, b, o| {
-            let (m, t) = integrate(a, b, o.unwrap_or(0.))?;
-            Ok(if o.is_some() { t } else { m })
-        },
-        df,
-    )?
-    .settle(
-        side,
-        notional,
-        spread,
-        upfront,
-        recovery,
-        cds.rebate_fraction,
-        Coeff::from_f64(1.),
-    )
+        let df = |x| {
+            let p = discount.discount_factor(x);
+            if !p.all_lanes_finite() || p.val() <= 0. {
+                Err(CreditError::InvalidInput)
+            } else {
+                Ok(p)
+            }
+        };
+        let mut knots = Vec::with_capacity(discount.knots().len() + credit.pillar_times.len());
+        knots.extend_from_slice(discount.knots());
+        knots.extend_from_slice(&credit.pillar_times);
+        knots.sort_unstable_by(f64::total_cmp);
+        knots.dedup();
+        let integrate = |start: f64, end: f64, coupon_origin: f64| -> Result<(T, T), CreditError> {
+            let (mut mass, mut accrual) = (T::zero(), T::zero());
+            if end <= start {
+                return Ok((mass, accrual));
+            }
+            let interior =
+                &knots[knots.partition_point(|&x| x <= start)..knots.partition_point(|&x| x < end)];
+            let mut a = start;
+            let (mut p0, mut q0) = (df(a)?, credit.survival_probability(a));
+            for b in interior.iter().copied().chain(std::iter::once(end)) {
+                let (p1, q1) = (df(b)?, credit.survival_probability(b));
+                let hh = credit.hazard_rate(b) * (b - a);
+                let (h, aod) =
+                    interval_terms_from_values([p0, p1, q0, q1, hh], a, b, coupon_origin);
+                mass += h;
+                accrual += aod;
+                a = b;
+                p0 = p1;
+                q0 = q1;
+            }
+            if mass.all_lanes_finite() && accrual.all_lanes_finite() {
+                Ok((mass, accrual))
+            } else {
+                Err(CreditError::InvalidInput)
+            }
+        };
+        cds.isda_legs::<T, CreditError>(
+            credit.reference_date,
+            include_step_premium,
+            include_today_cash,
+            |pay, life, frac| Ok(df(pay)? * credit.survival_probability(life) * frac),
+            |a, b, o| {
+                let (m, t) = integrate(a, b, o.unwrap_or(0.))?;
+                Ok(if o.is_some() { t } else { m })
+            },
+            df,
+        )?
+        .settle(
+            side,
+            notional,
+            spread,
+            upfront,
+            recovery,
+            cds.rebate_fraction,
+            Coeff::from_f64(1.),
+        )
+    })
 }
 
 impl DatedCds {
@@ -421,6 +576,9 @@ impl DatedCds {
         mut integrate: impl FnMut(f64, f64, Option<f64>) -> Result<T, E>,
         mut cash: impl FnMut(f64) -> Result<T, E>,
     ) -> Result<CdsLegs<T>, E> {
+        if !self.basis.is_finite() {
+            return Err(CreditError::InvalidInput.into());
+        }
         let step = Date::from_days(
             eval.days()
                 .checked_add(1)

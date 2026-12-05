@@ -1,11 +1,11 @@
 //! Dated IBOR and overnight cross-currency basis swaps. FX is quote currency per unit of base;
 //! projected resets use collateral discount curves, not the coupon projection curves.
-mod coupon;
+pub(crate) mod coupon;
 use coupon::{Coupon, LegValue};
 use ql_ad::Real;
 use ql_curves::{
-    CashflowDiscount, DatedCashflowError, RateIndex, SwapPayment, SwapValuationDates, TodayFixing,
-    YieldTermStructure,
+    CashflowDiscount, DatedCashflowError, InterestRateError, RateIndex, SwapPayment,
+    SwapValuationDates, TodayFixing, YieldTermStructure,
 };
 use ql_instruments::{
     IborCouponConvention, IborCouponError, IndexMarket, OvernightConvention, OvernightCouponError,
@@ -59,7 +59,10 @@ impl FxFixings {
             values: fixings,
         })
     }
-    fn known(
+    pub fn pair(&self) -> &FxPair {
+        &self.pair
+    }
+    pub fn known(
         &self,
         date: Date,
         today: Date,
@@ -101,6 +104,17 @@ pub enum DatedXccyError {
     Overnight(#[from] OvernightCouponError),
     #[error("daily-compounded spread could not be fitted on its positive-growth domain")]
     FairSpread,
+}
+
+impl From<InterestRateError> for DatedXccyError {
+    fn from(error: InterestRateError) -> Self {
+        match error {
+            InterestRateError::InvalidFrequency
+            | InterestRateError::MixedCompounding
+            | InterestRateError::InvalidPeriod => Self::InvalidTerms,
+            InterestRateError::NonFinite | InterestRateError::InvalidFactor => Self::InvalidValue,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XccyLeg {
@@ -196,7 +210,7 @@ impl<T: Real> DatedXccyMarket<'_, T> {
         positive(self.spot * (b / q))
     }
 }
-fn positive<T: Real>(v: T) -> Result<T, DatedXccyError> {
+pub(crate) fn positive<T: Real>(v: T) -> Result<T, DatedXccyError> {
     if v.all_lanes_finite() && v.val() > 0. {
         Ok(v)
     } else {
@@ -397,9 +411,11 @@ impl DatedXccySwap {
         base_spread: T,
         quote_spread: T,
     ) -> Result<T, DatedXccyError> {
-        Ok(self
-            .evaluate(market, dates, base_spread, quote_spread, false)?
-            .npv)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            Ok(self
+                .evaluate(market, dates, base_spread, quote_spread, false)?
+                .npv)
+        })
     }
 
     pub fn price<T: Real>(
@@ -409,7 +425,9 @@ impl DatedXccySwap {
         base_spread: T,
         quote_spread: T,
     ) -> Result<DatedXccyValue<T>, DatedXccyError> {
-        self.evaluate(market, dates, base_spread, quote_spread, true)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.evaluate(market, dates, base_spread, quote_spread, true)
+        })
     }
 
     fn evaluate<T: Real>(

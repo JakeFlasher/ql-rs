@@ -92,13 +92,13 @@ fn finite<T: Real>(x: T) -> Result<T, DatedCallableBondError> {
         .then_some(x)
         .ok_or(DatedCallableBondError::Numerical)
 }
-fn contract_cash<T: Real>(p: DatedBondPrice<T>, face: f64, accrued: f64) -> T {
+pub(crate) fn contract_cash<T: Real>(p: DatedBondPrice<T>, face: f64, accrued: f64) -> T {
     match p {
         DatedBondPrice::Clean(k) => k * (face / 100.) + accrued,
         DatedBondPrice::Dirty(k) => k * (face / 100.),
     }
 }
-fn cancelled<T: Real>(f: &YieldCashflow, r: &BondCallPut<T>) -> bool {
+pub(crate) fn cancelled<T: Real>(f: &YieldCashflow, r: &BondCallPut<T>) -> bool {
     f.payment_date >= r.redemption
         && !f.coupon.is_some_and(|c| {
             c.ex_coupon_date.is_some_and(|e| e < r.redemption)

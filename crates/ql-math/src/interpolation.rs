@@ -20,6 +20,8 @@ pub enum InterpolationError {
     NonIncreasingNodes,
     #[error("log-interpolation y nodes must be strictly positive")]
     NonPositiveNode,
+    #[error("interpolation parameter out of valid range")]
+    InvalidParameter,
 }
 
 pub(crate) fn validate_nodes_min<T: Real>(

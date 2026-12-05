@@ -4,7 +4,7 @@ use super::{
     EnergyError, EnergyForwardCurve, EnergyFxQuery, EnergyFxUse, EnergyIndex, EnergyUnit,
     EnergyUnitPrice, convert_price, exchange_rate, market::label,
 };
-use ql_ad::{Real, ScaledJetCoeff as Wide};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_time::Date;
 
 type Result<T> = std::result::Result<T, EnergyError>;
@@ -141,20 +141,22 @@ impl ListedEnergyFuture {
         price: &EnergyUnitPrice<T>,
         mut fx: impl FnMut(EnergyFxQuery<'_>) -> Result<T>,
     ) -> Result<ListedEnergyPrice<'_, T>> {
-        self.validate_date(date, kind)?;
-        if !label(&price.currency) {
-            return Err(EnergyError::InvalidFx);
-        }
-        let amount = self.index.domain().check(price.amount)?;
-        let units = self.index.unit().units_in(price.unit)?;
-        let conversion = exchange_rate(
-            &mut fx,
-            &price.currency,
-            self.index.currency(),
-            date,
-            EnergyFxUse::Fixing,
-        )?;
-        self.quote(date, kind, convert_price(amount, conversion, units))
+        TapeScope::rollback_on_err(|| {
+            self.validate_date(date, kind)?;
+            if !label(&price.currency) {
+                return Err(EnergyError::InvalidFx);
+            }
+            let amount = self.index.domain().check(price.amount)?;
+            let units = self.index.unit().units_in(price.unit)?;
+            let conversion = exchange_rate(
+                &mut fx,
+                &price.currency,
+                self.index.currency(),
+                date,
+                EnergyFxUse::Fixing,
+            )?;
+            self.quote(date, kind, convert_price(amount, conversion, units))
+        })
     }
     /// Indicative mark from a delivery curve observed on the stated snapshot
     /// date. The curve is queried at delivery, never at the snapshot date.
@@ -184,109 +186,112 @@ impl ListedEnergyFuture {
         report_currency: &str,
         mut fx: impl FnMut(EnergyFxQuery<'_>) -> Result<T>,
     ) -> Result<ListedEnergyValue<T>> {
-        if self != reference.contract || self != mark.contract {
-            return Err(EnergyError::WrongIndex);
-        }
-        if reference.date > mark.date
-            || reference.kind == ListedEnergyPriceKind::Market
-            || mark.kind == ListedEnergyPriceKind::Trade
-        {
-            return Err(EnergyError::InvalidTerms);
-        }
-        if !label(report_currency) {
-            return Err(EnergyError::InvalidFx);
-        }
-        let hi = lots as f64;
-        let signed = Wide::from_f64(hi) + Wide::from_f64((i128::from(lots) - hi as i128) as f64);
-        let count = if lots < 0 { -signed } else { signed };
-        let native = signed * self.units_per_lot * self.lot_unit.units_in(self.index.unit())?;
-        let of = Wide::from_f64;
-        let gross_w = (of(mark.price.val()) - of(reference.price.val())) * native;
-        let mut args = vec![mark.price, reference.price];
-        let mut weights = vec![native, -native];
-        let gross = T::lift_jet2_fn(&args, gross_w.to_f64(), |i| weights[i], |_, _| Wide::ZERO);
-        let mut costs = Wide::ZERO;
-        let mut residual = Wide::ZERO;
-        for fee in fees {
-            let (amount, scale) = match *fee {
-                EnergyFutureFee::Fixed(x) => (x, of(1.)),
-                EnergyFutureFee::PerLot(x) => (x, count),
-                EnergyFutureFee::PerUnit { rate, unit } => (
-                    rate,
-                    count * self.units_per_lot * self.lot_unit.units_in(unit)?,
-                ),
+        TapeScope::rollback_on_err(|| {
+            if self != reference.contract || self != mark.contract {
+                return Err(EnergyError::WrongIndex);
+            }
+            if reference.date > mark.date
+                || reference.kind == ListedEnergyPriceKind::Market
+                || mark.kind == ListedEnergyPriceKind::Trade
+            {
+                return Err(EnergyError::InvalidTerms);
+            }
+            if !label(report_currency) {
+                return Err(EnergyError::InvalidFx);
+            }
+            let hi = lots as f64;
+            let signed =
+                Wide::from_f64(hi) + Wide::from_f64((i128::from(lots) - hi as i128) as f64);
+            let count = if lots < 0 { -signed } else { signed };
+            let native = signed * self.units_per_lot * self.lot_unit.units_in(self.index.unit())?;
+            let of = Wide::from_f64;
+            let gross_w = (of(mark.price.val()) - of(reference.price.val())) * native;
+            let mut args = vec![mark.price, reference.price];
+            let mut weights = vec![native, -native];
+            let gross = T::lift_jet2_fn(&args, gross_w.to_f64(), |i| weights[i], |_, _| Wide::ZERO);
+            let mut costs = Wide::ZERO;
+            let mut residual = Wide::ZERO;
+            for fee in fees {
+                let (amount, scale) = match *fee {
+                    EnergyFutureFee::Fixed(x) => (x, of(1.)),
+                    EnergyFutureFee::PerLot(x) => (x, count),
+                    EnergyFutureFee::PerUnit { rate, unit } => (
+                        rate,
+                        count * self.units_per_lot * self.lot_unit.units_in(unit)?,
+                    ),
+                };
+                if !amount.all_lanes_finite() {
+                    return Err(EnergyError::InvalidValue);
+                }
+                let f = of(amount.val()) * scale;
+                let h = costs + f;
+                residual = residual
+                    + if costs.exp2 >= f.exp2 {
+                        (costs - h) + f
+                    } else {
+                        (f - h) + costs
+                    };
+                costs = h;
+                args.push(amount);
+                weights.push(-scale);
+            }
+            let net_w = (gross_w - costs) - residual;
+            let fees = if fees.is_empty() {
+                T::zero()
+            } else {
+                T::lift_jet2_fn(
+                    &args[2..],
+                    (costs + residual).to_f64(),
+                    |i| -weights[i + 2],
+                    |_, _| Wide::ZERO,
+                )
             };
-            if !amount.all_lanes_finite() {
+            let net = T::lift_jet2_fn(&args, net_w.to_f64(), |i| weights[i], |_, _| Wide::ZERO);
+            // Multiply the *unrounded* settlement change by reporting FX. A
+            // small true net may vanish in each printed leg or in local currency
+            // yet still have a reportable value or exchange-rate sensitivity.
+            let reporting_value = if self.index.currency() == report_currency {
+                net
+            } else if net_w.is_zero()
+                && !args
+                    .iter()
+                    .zip(&weights)
+                    .any(|(x, w)| !w.is_zero() && x.has_nonzero_derivative_lanes())
+            {
+                T::zero()
+            } else {
+                let fx = exchange_rate(
+                    &mut fx,
+                    self.index.currency(),
+                    report_currency,
+                    mark.date,
+                    EnergyFxUse::Reporting,
+                )?;
+                let n = args.len();
+                args.push(fx);
+                T::lift_jet2_fn(
+                    &args,
+                    (net_w * fx.val()).to_f64(),
+                    |i| if i == n { net_w } else { weights[i] * fx.val() },
+                    |i, j| match (i == n, j == n) {
+                        (true, false) => weights[j],
+                        (false, true) => weights[i],
+                        _ => Wide::ZERO,
+                    },
+                )
+            };
+            if ![gross, fees, net, reporting_value]
+                .iter()
+                .all(Real::all_lanes_finite)
+            {
                 return Err(EnergyError::InvalidValue);
             }
-            let f = of(amount.val()) * scale;
-            let h = costs + f;
-            residual = residual
-                + if costs.exp2 >= f.exp2 {
-                    (costs - h) + f
-                } else {
-                    (f - h) + costs
-                };
-            costs = h;
-            args.push(amount);
-            weights.push(-scale);
-        }
-        let net_w = (gross_w - costs) - residual;
-        let fees = if fees.is_empty() {
-            T::zero()
-        } else {
-            T::lift_jet2_fn(
-                &args[2..],
-                (costs + residual).to_f64(),
-                |i| -weights[i + 2],
-                |_, _| Wide::ZERO,
-            )
-        };
-        let net = T::lift_jet2_fn(&args, net_w.to_f64(), |i| weights[i], |_, _| Wide::ZERO);
-        // Multiply the *unrounded* settlement change by reporting FX. A
-        // small true net may vanish in each printed leg or in local currency
-        // yet still have a reportable value or exchange-rate sensitivity.
-        let reporting_value = if self.index.currency() == report_currency {
-            net
-        } else if net_w.is_zero()
-            && !args
-                .iter()
-                .zip(&weights)
-                .any(|(x, w)| !w.is_zero() && x.has_nonzero_derivative_lanes())
-        {
-            T::zero()
-        } else {
-            let fx = exchange_rate(
-                &mut fx,
-                self.index.currency(),
-                report_currency,
-                mark.date,
-                EnergyFxUse::Reporting,
-            )?;
-            let n = args.len();
-            args.push(fx);
-            T::lift_jet2_fn(
-                &args,
-                (net_w * fx.val()).to_f64(),
-                |i| if i == n { net_w } else { weights[i] * fx.val() },
-                |i, j| match (i == n, j == n) {
-                    (true, false) => weights[j],
-                    (false, true) => weights[i],
-                    _ => Wide::ZERO,
-                },
-            )
-        };
-        if ![gross, fees, net, reporting_value]
-            .iter()
-            .all(Real::all_lanes_finite)
-        {
-            return Err(EnergyError::InvalidValue);
-        }
-        Ok(ListedEnergyValue {
-            gross,
-            fees,
-            net,
-            reporting_value,
+            Ok(ListedEnergyValue {
+                gross,
+                fees,
+                net,
+                reporting_value,
+            })
         })
     }
 }

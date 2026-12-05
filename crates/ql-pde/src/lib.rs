@@ -21,3 +21,9 @@ pub use fd_models_ext::*;
 
 pub mod fd_asian_vecer;
 pub use fd_asian_vecer::*;
+
+pub mod fd_barriers;
+pub use fd_barriers::*;
+
+pub mod fd_asian_ndim;
+pub use fd_asian_ndim::*;
