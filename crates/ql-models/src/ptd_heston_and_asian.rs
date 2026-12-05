@@ -383,6 +383,94 @@ impl<T: Real> PiecewiseTimeDependentHestonModel<T> {
         (i * u * log_fwd_ratio + self.ln_char_func_zero_rate(u, T::from_f64(expiry))).exp()
     }
 
+    /// Prepare a reusable conditional joint log-return characteristic function
+    /// evaluator for ordered, non-overlapping return windows `[start_j, end_j]`
+    /// observed from `t_obs` (`0 <= t_obs <= start_0 < end_0 <= ...`) given
+    /// `V_{t_obs} = v_obs` under the cash measure.
+    pub fn prepare_joint_log_returns(
+        &self,
+        t_obs: f64,
+        v_obs: T,
+        intervals: &[HestonLogReturnInterval<T>],
+    ) -> Result<HestonJointLogReturnCf<T>, &'static str> {
+        self.validate()?;
+        if !t_obs.is_finite() || t_obs < 0.0 || !v_obs.all_lanes_finite() || v_obs.val() < 0.0 {
+            return Err("joint Heston log-return CF requires finite nonnegative t_obs and v_obs");
+        }
+        let mut shifts = Vec::with_capacity(intervals.len());
+        let mut spans: Vec<(f64, f64, Option<usize>)> = Vec::with_capacity(2 * intervals.len() + 1);
+        let mut cursor = t_obs;
+        for (j, iv) in intervals.iter().enumerate() {
+            if !iv.start.is_finite() || !iv.end.is_finite() || !iv.log_shift.all_lanes_finite() {
+                return Err("non-finite Heston log-return interval or log_shift");
+            }
+            if iv.start < cursor || iv.end <= iv.start {
+                return Err(
+                    "Heston log-return intervals must be ordered, non-overlapping, and >= t_obs",
+                );
+            }
+            if iv.start > cursor {
+                spans.push((cursor, iv.start, None));
+            }
+            spans.push((iv.start, iv.end, Some(j)));
+            shifts.push(iv.log_shift);
+            cursor = iv.end;
+        }
+        let mut slabs = Vec::new();
+        for (a, b, slot) in spans {
+            let i0 = self.time_grid.partition_point(|&k| k <= a);
+            let i1 = self.time_grid.partition_point(|&k| k < b);
+            let mut left = a;
+            for &knot in self.time_grid[i0..i1].iter().chain(std::iter::once(&b)) {
+                let dt = knot - left;
+                if dt > 0.0 {
+                    slabs.push(JointReturnSlab {
+                        piece: self.piece_at(left),
+                        dt,
+                        slot,
+                    });
+                }
+                left = knot;
+            }
+        }
+        Ok(HestonJointLogReturnCf {
+            v_obs,
+            shifts,
+            slabs,
+        })
+    }
+
+    /// Conditional joint log-characteristic function
+    /// `ln E[exp(i * sum_j u_j Y_j) | V_{t_obs} = v_obs]` under the cash measure.
+    pub fn ln_joint_log_return_char_func(
+        &self,
+        t_obs: f64,
+        v_obs: T,
+        intervals: &[HestonLogReturnInterval<T>],
+        freqs: &[Complex<T>],
+    ) -> Result<Complex<T>, &'static str> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let cf = self.prepare_joint_log_returns(t_obs, v_obs, intervals)?;
+            cf.try_ln_char_func(freqs)
+        })
+    }
+
+    /// Conditional joint characteristic function
+    /// `E[exp(i * sum_j u_j Y_j) | V_{t_obs} = v_obs]` under the cash measure.
+    pub fn joint_log_return_char_func(
+        &self,
+        t_obs: f64,
+        v_obs: T,
+        intervals: &[HestonLogReturnInterval<T>],
+        freqs: &[Complex<T>],
+    ) -> Result<Complex<T>, &'static str> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            Ok(self
+                .ln_joint_log_return_char_func(t_obs, v_obs, intervals, freqs)?
+                .exp())
+        })
+    }
+
     /// Exact expected integrated variance `E[\int_0^T v_t dt]` across the piecewise grid.
     pub fn expected_integrated_variance(&self, expiry: T) -> T {
         if expiry.val() <= 0.0 {
@@ -1423,4 +1511,308 @@ pub fn price_heston_variance_option<T: Real>(
         rate,
         is_call,
     ) / expiry
+}
+
+// -----------------------------------------------------------------------------
+// Joint Conditional Log-Return Characteristic Function (Piecewise Heston)
+// -----------------------------------------------------------------------------
+
+/// One unfinished log-return interval `[start, end]` (`t_obs <= start < end`)
+/// with deterministic log-shift `log_shift = known_partial + ln(D_div / D_fin)`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct HestonLogReturnInterval<T: Real = f64> {
+    pub start: f64,
+    pub end: f64,
+    pub log_shift: T,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct JointReturnSlab<T: Real> {
+    piece: PtdHestonPiece<T>,
+    dt: f64,
+    slot: Option<usize>,
+}
+
+/// Reusable conditional joint log-return characteristic function evaluator
+/// for ordered, non-overlapping Heston return windows under the cash measure.
+#[derive(Clone, Debug)]
+pub struct HestonJointLogReturnCf<T: Real = f64> {
+    v_obs: T,
+    shifts: Vec<T>,
+    slabs: Vec<JointReturnSlab<T>>,
+}
+
+impl<T: Real> HestonJointLogReturnCf<T> {
+    pub fn dimension(&self) -> usize {
+        self.shifts.len()
+    }
+
+    pub fn shifts(&self) -> &[T] {
+        &self.shifts
+    }
+
+    pub fn try_ln_char_func(&self, freqs: &[Complex<T>]) -> Result<Complex<T>, &'static str> {
+        if freqs.len() != self.shifts.len() {
+            return Err("frequency vector length must match number of Heston return intervals");
+        }
+        if freqs
+            .iter()
+            .any(|z| !z.re.all_lanes_finite() || !z.im.all_lanes_finite())
+        {
+            return Err("non-finite frequency in joint Heston log-return CF");
+        }
+        Ok(self.ln_char_func(freqs))
+    }
+
+    /// Evaluate `ln E[exp(i * sum_j freqs[j] * Y_j) | V_{t_obs} = v_obs]`.
+    pub fn ln_char_func(&self, freqs: &[Complex<T>]) -> Complex<T> {
+        assert_eq!(
+            freqs.len(),
+            self.shifts.len(),
+            "frequency vector length must match number of Heston return intervals"
+        );
+        let mut d = Complex::zero();
+        let mut c = Complex::zero();
+        for slab in self.slabs.iter().rev() {
+            let z = match slab.slot {
+                Some(j) => freqs[j],
+                None => Complex::zero(),
+            };
+            let (d_new, c_inc) = ptd_riccati_step(&slab.piece, T::from_f64(slab.dt), z, d);
+            d = d_new;
+            c = c + c_inc;
+        }
+        let i = Complex::i();
+        let mut det = Complex::zero();
+        for (&u, &shift) in freqs.iter().zip(&self.shifts) {
+            det = det + i * u * shift;
+        }
+        c + d * self.v_obs + det
+    }
+
+    /// Evaluate `E[exp(i * sum_j freqs[j] * Y_j) | V_{t_obs} = v_obs]`.
+    pub fn char_func(&self, freqs: &[Complex<T>]) -> Complex<T> {
+        self.ln_char_func(freqs).exp()
+    }
+
+    /// Extract the 1D marginal characteristic function evaluator for `Y_slot`.
+    pub fn marginal(&self, slot: usize) -> Self {
+        assert!(slot < self.shifts.len(), "marginal slot out of bounds");
+        let end_slab = self
+            .slabs
+            .iter()
+            .rposition(|s| s.slot == Some(slot))
+            .map_or(0, |idx| idx + 1);
+        let slabs = self.slabs[..end_slab]
+            .iter()
+            .map(|s| JointReturnSlab {
+                piece: s.piece,
+                dt: s.dt,
+                slot: (s.slot == Some(slot)).then_some(0),
+            })
+            .collect();
+        Self {
+            v_obs: self.v_obs,
+            shifts: vec![self.shifts[slot]],
+            slabs,
+        }
+    }
+
+    /// Verify that `E[exp(real_exp * Y_slot) | V_{t_obs} = v_obs]` is finite
+    /// without crossing a Riccati blow-up pole on any active or pre-start slab.
+    pub fn has_real_moment(&self, slot: usize, real_exp: f64) -> bool {
+        if slot >= self.shifts.len() || !real_exp.is_finite() {
+            return false;
+        }
+        if real_exp == 0.0 {
+            return true;
+        }
+        let Some(last_idx) = self.slabs.iter().rposition(|s| s.slot == Some(slot)) else {
+            return true;
+        };
+        let mut d_cur = 0.0_f64;
+        for slab in self.slabs[..=last_idx].iter().rev() {
+            let b = if slab.slot == Some(slot) {
+                real_exp
+            } else {
+                0.0
+            };
+            let k = slab.piece.kappa.val();
+            let xi = slab.piece.sigma_v.val();
+            let rho = slab.piece.rho.val();
+            let h = slab.dt;
+            let q_force = 0.5 * b * (b - 1.0);
+            let xi_r = k - rho * xi * b;
+            if xi > 0.0 {
+                let disc = xi_r * xi_r - 2.0 * xi * xi * q_force;
+                let y0 = xi * xi * d_cur - xi_r;
+                let pole = if disc < 0.0 {
+                    let w = (-disc).sqrt();
+                    2.0 * w.atan2(y0) / w
+                } else {
+                    let sq = disc.sqrt();
+                    if y0 > sq {
+                        if sq == 0.0 {
+                            2.0 / y0
+                        } else {
+                            (2.0 * sq / (y0 - sq)).ln_1p() / sq
+                        }
+                    } else {
+                        f64::INFINITY
+                    }
+                };
+                if pole.is_nan() || pole <= h * 1.0005 {
+                    return false;
+                }
+            }
+            let p64 = PtdHestonPiece {
+                theta: slab.piece.theta.val(),
+                kappa: k,
+                sigma_v: xi,
+                rho,
+            };
+            let (d_next, c_inc) = ptd_riccati_step(
+                &p64,
+                h,
+                Complex::from_f64(0.0, -b),
+                Complex::from_f64(d_cur, 0.0),
+            );
+            if !d_next.re.is_finite()
+                || !c_inc.re.is_finite()
+                || d_next.im.abs() > 1e-8 * (1.0 + d_next.re.abs())
+            {
+                return false;
+            }
+            d_cur = d_next.re;
+        }
+        true
+    }
+
+    /// Exact point-mass probability `P(forall j, int_{a_j}^{b_j} V_t dt = 0)` at
+    /// `Y = shifts` when CIR immigration vanishes after the first return start.
+    pub fn joint_zero_variance_atom(&self) -> Option<T> {
+        let first_active = self.slabs.iter().position(|s| s.slot.is_some())?;
+        for s in &self.slabs[first_active..] {
+            let kt = s.piece.kappa * s.piece.theta;
+            if kt.val() > 0.0 {
+                return None;
+            }
+        }
+        enum AtomState<U> {
+            NegInf,
+            Finite { d: U, c: U },
+        }
+        let mut state = AtomState::NegInf;
+        for s in self.slabs[..first_active].iter().rev() {
+            match state {
+                AtomState::NegInf => {
+                    let kt = s.piece.kappa * s.piece.theta;
+                    if kt.val() > 0.0 {
+                        return None;
+                    }
+                    if s.piece.sigma_v.val() > 0.0 {
+                        let x = s.piece.kappa * s.dt;
+                        let l = decay_integral_ratio(x) * s.dt;
+                        let d = -((-x).exp() * 2.0) / (l * s.piece.sigma_v * s.piece.sigma_v);
+                        state = AtomState::Finite { d, c: T::zero() };
+                    }
+                }
+                AtomState::Finite { d, c } => {
+                    let (dn, cn) = ptd_riccati_step(
+                        &s.piece,
+                        T::from_f64(s.dt),
+                        Complex::zero(),
+                        Complex::from_real(d),
+                    );
+                    state = AtomState::Finite {
+                        d: dn.re,
+                        c: c + cn.re,
+                    };
+                }
+            }
+        }
+        match state {
+            AtomState::NegInf => {
+                if self.v_obs.val() == 0.0 {
+                    Some(T::one())
+                } else {
+                    None
+                }
+            }
+            AtomState::Finite { d, c } => {
+                let log_p = c + d * self.v_obs;
+                if log_p.val() < -745.0 && !log_p.has_nonzero_derivative_lanes() {
+                    None
+                } else {
+                    Some(log_p.exp())
+                }
+            }
+        }
+    }
+
+    /// Detect active AD derivative lanes on an absorbed zero-variance CIR boundary
+    /// (`v = 0` with `sigma_v > 0`, or positive absorbed atom mass with active immigration /
+    /// zero-vol derivatives) feeding an active return window.
+    pub fn active_absorbing_birth(&self) -> bool {
+        let Some(first_active) = self.slabs.iter().position(|s| s.slot.is_some()) else {
+            return false;
+        };
+        let Some(last_active) = self.slabs.iter().rposition(|s| s.slot.is_some()) else {
+            return false;
+        };
+        let mut m = self.v_obs;
+        for s in &self.slabs[..=last_active] {
+            if s.piece.sigma_v.val() > 0.0 {
+                if m.val() == 0.0 && m.has_nonzero_derivative_lanes() {
+                    return true;
+                }
+                if m.val() == 0.0
+                    && s.piece.theta.val() == 0.0
+                    && s.piece.theta.has_nonzero_derivative_lanes()
+                    && s.piece.kappa.val() > 0.0
+                {
+                    return true;
+                }
+            }
+            let x = s.piece.kappa * s.dt;
+            m = m * (-x).exp() + s.piece.theta * (-(-x).exp_m1());
+        }
+
+        if let Some(p0) = self.joint_zero_variance_atom()
+            && p0.val() > 0.0
+        {
+            for s in &self.slabs[first_active..=last_active] {
+                let kt = s.piece.kappa * s.piece.theta;
+                if kt.val() == 0.0 && kt.has_nonzero_derivative_lanes() {
+                    return true;
+                }
+                if s.piece.sigma_v.val() == 0.0 && s.piece.sigma_v.has_nonzero_derivative_lanes() {
+                    return true;
+                }
+            }
+            let mut seen_pos_sigma = false;
+            for s in self.slabs[..first_active].iter().rev() {
+                if !seen_pos_sigma {
+                    let kt = s.piece.kappa * s.piece.theta;
+                    if kt.val() == 0.0 && kt.has_nonzero_derivative_lanes() {
+                        return true;
+                    }
+                    if s.piece.sigma_v.val() > 0.0 {
+                        seen_pos_sigma = true;
+                    } else if s.piece.sigma_v.has_nonzero_derivative_lanes()
+                        && self.v_obs.val() > 0.0
+                    {
+                        return true;
+                    }
+                }
+            }
+            if !seen_pos_sigma
+                && self.v_obs.val() == 0.0
+                && self.v_obs.has_nonzero_derivative_lanes()
+            {
+                return true;
+            }
+        }
+        false
+    }
 }

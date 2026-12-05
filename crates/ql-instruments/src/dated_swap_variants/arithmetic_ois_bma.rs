@@ -9,10 +9,11 @@ use crate::{
 };
 use ql_ad::Real;
 use ql_curves::{
-    BmaIndex, CashflowDiscount, FixedCouponPeriod, IndexObservation, RateIndex, RateIndexError,
-    YieldTermStructure, forecast_log_growth,
+    BmaIndex, CashflowDiscount, FixedCouponPeriod, FixingPolicy, FlatForwardCurve, FrozenDiscount,
+    IndexFixings, IndexObservation, RateIndex, RateIndexError, YieldTermStructure,
+    forecast_log_growth,
 };
-use ql_time::{BusinessDayConvention, Date, DayCounter, Period, Schedule, TimeError};
+use ql_time::{BusinessDayConvention, Date, DayCounter, Period, Schedule, TimeError, Weekday};
 use std::sync::Arc;
 
 // ============================================================================
@@ -868,6 +869,39 @@ impl DatedBmaSwap {
         funding_gearing: T,
         funding_spread: T,
     ) -> Result<DatedBmaSwapValue<T>, DatedSwapVariantError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.price_full_inner(
+                bma_market,
+                funding_market,
+                discount,
+                discount_clock,
+                dates,
+                bma_gearing,
+                bma_spread,
+                funding_gearing,
+                funding_spread,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn price_full_inner<
+        T: Real,
+        FB: YieldTermStructure<T> + ?Sized,
+        FF: YieldTermStructure<T> + ?Sized,
+        D: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        bma_market: &IndexMarket<'_, FB>,
+        funding_market: &IndexMarket<'_, FF>,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+        bma_gearing: T,
+        bma_spread: T,
+        funding_gearing: T,
+        funding_spread: T,
+    ) -> Result<DatedBmaSwapValue<T>, DatedSwapVariantError> {
         if !dates.valid(bma_market.as_of, discount.reference_date())
             || !dates.valid(funding_market.as_of, discount.reference_date())
             || ![bma_gearing, bma_spread, funding_gearing, funding_spread]
@@ -976,3 +1010,343 @@ impl DatedBmaSwap {
         })
     }
 }
+
+/// Terminal pillar convention for calibrating a BMA/SIFMA projection curve from
+/// [`DatedBmaSwapRateHelper`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BmaPillarConvention {
+    /// Source-compatible `QuantLib::BMASwapRateHelper` pillar: value date of the first
+    /// Wednesday strictly after the adjusted swap maturity date.
+    #[default]
+    LatestRelevantDate,
+    /// Deposit maturity date of the last unfixed (forecast) weekly BMA observation on
+    /// an entitled coupon.
+    LastActiveObservationMaturity,
+}
+
+/// Single-curve calibration helper binding a resolved [`DatedBmaSwap`] to an observed
+/// funding-fraction quote `q` (`bma_gearing = 1, bma_spread = 0, funding_spread = 0`).
+///
+/// Unless overridden via [`Self::with_discount_curve`], discounting uses the funding
+/// projection curve and clock, matching `QuantLib::BMASwapRateHelper`.
+#[derive(Clone)]
+pub struct DatedBmaSwapRateHelper {
+    swap: DatedBmaSwap,
+    as_of: Date,
+    bma_history: IndexFixings,
+    bma_policy: FixingPolicy,
+    bma_projection_clock: DayCounter,
+    funding_history: IndexFixings,
+    funding_policy: FixingPolicy,
+    funding_forward: Arc<dyn YieldTermStructure<f64>>,
+    funding_clock: DayCounter,
+    discount: Option<(Arc<dyn YieldTermStructure<f64>>, DayCounter)>,
+    pillar_convention: BmaPillarConvention,
+    pillar_date: Date,
+    quote: f64,
+}
+
+impl DatedBmaSwapRateHelper {
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new(
+        swap: DatedBmaSwap,
+        as_of: Date,
+        bma_history: IndexFixings,
+        bma_policy: FixingPolicy,
+        bma_projection_clock: DayCounter,
+        funding_history: IndexFixings,
+        funding_policy: FixingPolicy,
+        funding_forward: Arc<dyn YieldTermStructure<f64>>,
+        funding_clock: DayCounter,
+        pillar_convention: BmaPillarConvention,
+        quote: f64,
+    ) -> Result<Self, DatedSwapVariantError> {
+        let mut helper = Self {
+            swap,
+            as_of,
+            bma_history,
+            bma_policy,
+            bma_projection_clock,
+            funding_history,
+            funding_policy,
+            funding_forward,
+            funding_clock,
+            discount: None,
+            pillar_convention,
+            pillar_date: as_of,
+            quote,
+        };
+        helper.validate_and_resolve_pillar()?;
+        Ok(helper)
+    }
+
+    /// Discount cashflows on an independent collateral/discount curve instead of the
+    /// funding projection curve.
+    pub fn with_discount_curve(
+        mut self,
+        curve: Arc<dyn YieldTermStructure<f64>>,
+        clock: DayCounter,
+    ) -> Result<Self, DatedSwapVariantError> {
+        self.discount = Some((curve, clock));
+        self.validate_and_resolve_pillar()?;
+        Ok(self)
+    }
+
+    /// Select an explicit [`BmaPillarConvention`] and recompute the pillar date.
+    pub fn with_pillar_convention(
+        mut self,
+        convention: BmaPillarConvention,
+    ) -> Result<Self, DatedSwapVariantError> {
+        self.pillar_convention = convention;
+        self.validate_and_resolve_pillar()?;
+        Ok(self)
+    }
+
+    /// Return a copy bound to a new finite funding-fraction `quote`.
+    pub fn with_quote(mut self, quote: f64) -> Result<Self, DatedSwapVariantError> {
+        if !quote.is_finite() {
+            return Err(DatedSwapVariantError::InvalidValue);
+        }
+        self.quote = quote;
+        Ok(self)
+    }
+
+    fn discount_curve_and_clock(&self) -> (&dyn YieldTermStructure<f64>, &DayCounter) {
+        match &self.discount {
+            Some((curve, clock)) => (curve.as_ref(), clock),
+            None => (self.funding_forward.as_ref(), &self.funding_clock),
+        }
+    }
+
+    fn validate_and_resolve_pillar(&mut self) -> Result<(), DatedSwapVariantError> {
+        if !self.quote.is_finite() {
+            return Err(DatedSwapVariantError::InvalidValue);
+        }
+        if self.swap.daily_funding_spread
+            || self.swap.bma_leg.is_empty()
+            || self.swap.funding_leg.is_empty()
+        {
+            return Err(DatedSwapVariantError::InvalidTerms);
+        }
+        let bma_index = self.swap.bma_leg[0].index();
+        if bma_index.as_rate_index() != self.bma_history.index() {
+            return Err(RateIndexError::WrongHistory.into());
+        }
+        let funding_index = match &self.swap.funding_leg[0] {
+            BmaFundingCoupon::Ibor(ic) => ic.index(),
+            BmaFundingCoupon::Overnight(oc) => oc.index(),
+        };
+        if funding_index != self.funding_history.index() {
+            return Err(RateIndexError::WrongHistory.into());
+        }
+
+        let (disc_curve, disc_clock) = self.discount_curve_and_clock();
+        let settlement = self.as_of.max(disc_curve.reference_date());
+        let dates = SwapValuationDates::at(settlement);
+
+        let mut min_active_value: Option<Date> = None;
+        let mut last_active_maturity: Option<Date> = None;
+        for coupon in &self.swap.bma_leg {
+            if dates.entitled(coupon.payment_date())
+                && coupon
+                    .ex_coupon_date()
+                    .is_none_or(|ex| ex > dates.settlement)
+            {
+                for r in coupon.resets() {
+                    if coupon
+                        .index()
+                        .historical_fixing(
+                            r.fixing_date,
+                            self.as_of,
+                            self.bma_policy,
+                            &self.bma_history,
+                        )?
+                        .is_none()
+                    {
+                        min_active_value =
+                            Some(min_active_value.map_or(r.observation.value_date, |prev| {
+                                prev.min(r.observation.value_date)
+                            }));
+                        last_active_maturity = Some(
+                            last_active_maturity.map_or(r.observation.maturity_date, |prev| {
+                                prev.max(r.observation.maturity_date)
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        let last_active = last_active_maturity.ok_or(DatedSwapVariantError::InvalidTerms)?;
+        let first_active_value = min_active_value.ok_or(DatedSwapVariantError::InvalidTerms)?;
+
+        // Verify that the funding leg and discounting produce a well-defined, non-zero
+        // funding denominator at settlement.
+        let probe_bma = FlatForwardCurve::with_day_counter(
+            first_active_value.min(self.as_of),
+            0.02,
+            self.bma_projection_clock.clone(),
+        );
+        let probe_bma_mkt = IndexMarket {
+            as_of: self.as_of,
+            history: &self.bma_history,
+            policy: self.bma_policy,
+            forward: &probe_bma,
+            curve_clock: &self.bma_projection_clock,
+        };
+        let funding_mkt = IndexMarket {
+            as_of: self.as_of,
+            history: &self.funding_history,
+            policy: self.funding_policy,
+            forward: self.funding_forward.as_ref(),
+            curve_clock: &self.funding_clock,
+        };
+        let probe_val = self.swap.price(
+            &probe_bma_mkt,
+            &funding_mkt,
+            disc_curve,
+            disc_clock,
+            dates,
+            1.0,
+            0.0,
+        )?;
+        if probe_val
+            .fair_funding_fraction
+            .is_none_or(|f| !f.is_finite())
+        {
+            return Err(DatedSwapVariantError::InvalidTerms);
+        }
+
+        let pillar_date = match self.pillar_convention {
+            BmaPillarConvention::LastActiveObservationMaturity => last_active,
+            BmaPillarConvention::LatestRelevantDate => {
+                let swap_maturity = self
+                    .swap
+                    .bma_leg
+                    .iter()
+                    .map(|c| c.payment_date())
+                    .chain(self.swap.funding_leg.iter().map(|c| c.payment_date()))
+                    .max()
+                    .ok_or(DatedSwapVariantError::InvalidTerms)?;
+                let cal = bma_index.fixing_calendar();
+                let d = cal.try_adjust(swap_maturity, BusinessDayConvention::Following)?;
+                let add_days = match d.weekday() {
+                    Weekday::Sunday => 3,
+                    Weekday::Monday => 2,
+                    Weekday::Tuesday => 1,
+                    Weekday::Wednesday => 7,
+                    Weekday::Thursday => 6,
+                    Weekday::Friday => 5,
+                    Weekday::Saturday => 4,
+                };
+                let next_wed = Date::from_days(
+                    d.days()
+                        .checked_add(add_days)
+                        .ok_or(TimeError::OutOfRange)?,
+                );
+                let next_fixing = cal.try_adjust(next_wed, BusinessDayConvention::Following)?;
+                bma_index.value_date(next_fixing)?.max(last_active)
+            }
+        };
+        if pillar_date <= self.as_of {
+            return Err(DatedSwapVariantError::InvalidTerms);
+        }
+        self.pillar_date = pillar_date;
+        Ok(())
+    }
+
+    pub fn swap(&self) -> &DatedBmaSwap {
+        &self.swap
+    }
+
+    pub fn as_of(&self) -> Date {
+        self.as_of
+    }
+
+    pub fn quote(&self) -> f64 {
+        self.quote
+    }
+
+    pub fn pillar_convention(&self) -> BmaPillarConvention {
+        self.pillar_convention
+    }
+
+    pub fn pillar_date(&self) -> Date {
+        self.pillar_date
+    }
+
+    pub fn latest_relevant_date(&self) -> Date {
+        self.pillar_date
+    }
+
+    /// Price the bound [`DatedBmaSwap`] on `bma_forward` under this helper's frozen
+    /// funding projection and collateral/discount curves.
+    pub fn price_swap<T: Real>(
+        &self,
+        bma_forward: &(impl YieldTermStructure<T> + ?Sized),
+        funding_gearing: T,
+        funding_spread: T,
+    ) -> Result<DatedBmaSwapValue<T>, DatedSwapVariantError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let (disc_ref_curve, disc_clock) = self.discount_curve_and_clock();
+            let settlement = self.as_of.max(disc_ref_curve.reference_date());
+            let frozen_funding = FrozenDiscount(self.funding_forward.as_ref());
+            let frozen_disc = FrozenDiscount(disc_ref_curve);
+            let bma_market = IndexMarket {
+                as_of: self.as_of,
+                history: &self.bma_history,
+                policy: self.bma_policy,
+                forward: bma_forward,
+                curve_clock: &self.bma_projection_clock,
+            };
+            let funding_market = IndexMarket {
+                as_of: self.as_of,
+                history: &self.funding_history,
+                policy: self.funding_policy,
+                forward: &frozen_funding,
+                curve_clock: &self.funding_clock,
+            };
+            self.swap.price(
+                &bma_market,
+                &funding_market,
+                &frozen_disc,
+                disc_clock,
+                SwapValuationDates::at(settlement),
+                funding_gearing,
+                funding_spread,
+            )
+        })
+    }
+
+    pub fn implied_quote<T: Real>(
+        &self,
+        trial: &impl YieldTermStructure<T>,
+    ) -> Result<T, DatedSwapVariantError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let val = self.price_swap(trial, T::one(), T::zero())?;
+            let fair = val
+                .fair_funding_fraction
+                .ok_or(DatedSwapVariantError::InvalidTerms)?;
+            fair.all_lanes_finite()
+                .then_some(fair)
+                .ok_or(DatedSwapVariantError::InvalidValue)
+        })
+    }
+
+    pub fn residual<T: Real>(
+        &self,
+        trial: &impl YieldTermStructure<T>,
+    ) -> Result<T, DatedSwapVariantError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let diff = self.implied_quote(trial)? - self.quote;
+            diff.all_lanes_finite()
+                .then_some(diff)
+                .ok_or(DatedSwapVariantError::InvalidValue)
+        })
+    }
+}
+
+crate::dated_swap_helper::impl_single_curve_helper!(
+    DatedBmaSwapRateHelper,
+    clock: bma_projection_clock,
+    pillar: |s| s.pillar_date
+);

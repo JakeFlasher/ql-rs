@@ -1,10 +1,13 @@
 //! Dated swap variants: [`DatedZeroCouponSwap`], [`DatedMultipleResetsSwap`],
-//! [`DatedArithmeticAverageOis`], and [`DatedBmaSwap`].
+//! [`DatedArithmeticAverageOis`], [`DatedBmaSwap`], [`DatedBmaSwapRateHelper`],
+//! and [`DatedFrozenBmaCoupon`].
 
 mod arithmetic_ois_bma;
+mod frozen_bma_coupon;
 mod multiple_resets;
 
 pub use arithmetic_ois_bma::*;
+pub use frozen_bma_coupon::*;
 pub use multiple_resets::*;
 
 use crate::{IborCouponError, OvernightCouponError};
@@ -20,6 +23,8 @@ pub enum DatedSwapVariantError {
     InvalidValue,
     #[error("no finite unique par spread in the positive-growth domain")]
     NoParSpread,
+    #[error("future nonlinear triggered coupon requires an explicit joint rate law")]
+    MissingJointLaw,
     #[error(transparent)]
     Calendar(#[from] TimeError),
     #[error(transparent)]

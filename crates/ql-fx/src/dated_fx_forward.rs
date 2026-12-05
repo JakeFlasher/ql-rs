@@ -3,11 +3,11 @@
 //! 2nd-order (`Dual` / `Dual2`) IFT sensitivities.
 
 use crate::{Currency, CurrencyError, Money, XccyLeg};
-use ql_ad::{Dual, Real, try_ift_lift_1d};
+use ql_ad::{Dual, Dual2, Real, try_ift_lift_1d};
 use ql_curves::{
     BootstrapError, CashflowDiscount, CurveError, DatedCashflowError, DiscountCurve,
-    DiscountCurveSlice, FrozenDiscount, SingleCurveHelper, SwapValuationDates, YieldTermStructure,
-    bootstrap_piecewise_curve_helpers,
+    DiscountCurveSlice, FrozenDiscount, SingleCurveHelper, SingleCurveJet2Evaluator,
+    SwapValuationDates, YieldTermStructure, bootstrap_piecewise_curve_helpers,
 };
 use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period, TimeError};
 use std::{any::Any, sync::Arc};
@@ -877,32 +877,36 @@ impl DatedFxSwapHelper {
         &self,
         trial: &impl YieldTermStructure<T>,
     ) -> Result<T, DatedFxForwardError> {
-        if trial.reference_date() > self.start_date {
-            return Err(DatedFxForwardError::InvalidMarket(
-                "trial curve reference_date exceeds helper start_date",
-            ));
-        }
-        let frozen_coll = FrozenDiscount(self.collateral_curve.as_ref());
-        let coll_inv: T =
-            CashflowDiscount::new(&frozen_coll, &self.collateral_clock, self.start_date)?
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if trial.reference_date() > self.start_date {
+                return Err(DatedFxForwardError::InvalidMarket(
+                    "trial curve reference_date exceeds helper start_date",
+                ));
+            }
+            let frozen_coll = FrozenDiscount(self.collateral_curve.as_ref());
+            let coll_inv: T =
+                CashflowDiscount::new(&frozen_coll, &self.collateral_clock, self.start_date)?
+                    .at(self.maturity_date)?;
+            let trial_inv: T = CashflowDiscount::new(trial, &self.trial_clock, self.start_date)?
                 .at(self.maturity_date)?;
-        let trial_inv: T = CashflowDiscount::new(trial, &self.trial_clock, self.start_date)?
-            .at(self.maturity_date)?;
-        // Note: coll_inv = D_coll(maturity) / D_coll(start) = 1 / collRatio,
-        //       trial_inv = D_trial(maturity) / D_trial(start) = 1 / ratio.
-        let ratio_over_coll = match self.collateral_leg {
-            XccyLeg::Base => coll_inv / trial_inv,
-            XccyLeg::Quote => trial_inv / coll_inv,
-        };
-        let implied: T = T::from_f64(self.spot_fx) * (ratio_over_coll - T::one());
-        ensure_finite(implied)
+            // Note: coll_inv = D_coll(maturity) / D_coll(start) = 1 / collRatio,
+            //       trial_inv = D_trial(maturity) / D_trial(start) = 1 / ratio.
+            let ratio_over_coll = match self.collateral_leg {
+                XccyLeg::Base => coll_inv / trial_inv,
+                XccyLeg::Quote => trial_inv / coll_inv,
+            };
+            let implied: T = T::from_f64(self.spot_fx) * (ratio_over_coll - T::one());
+            ensure_finite(implied)
+        })
     }
 
     pub fn residual<T: Real>(
         &self,
         trial: &impl YieldTermStructure<T>,
     ) -> Result<T, DatedFxForwardError> {
-        ensure_finite(self.implied_quote(trial)? - self.fwd_points)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            ensure_finite(self.implied_quote(trial)? - self.fwd_points)
+        })
     }
 }
 
@@ -927,6 +931,33 @@ impl SingleCurveHelper for DatedFxSwapHelper {
     fn residual_curve_dual(&self, curve: &DiscountCurve<Dual<1>>) -> Dual<1> {
         self.residual(curve)
             .unwrap_or_else(|_| Dual::from_value(f64::NAN))
+    }
+
+    fn residual_curve_jet2(
+        &self,
+        curve: &DiscountCurve<Dual2<2>>,
+        quote: Dual2<2>,
+    ) -> Option<Dual2<2>> {
+        let out = match self.implied_quote(curve) {
+            Ok(imp) => {
+                let diff = imp - quote;
+                if diff.all_lanes_finite() {
+                    diff
+                } else {
+                    Dual2::from_value(f64::NAN)
+                }
+            }
+            Err(_) => Dual2::from_value(f64::NAN),
+        };
+        Some(out)
+    }
+
+    fn boxed_jet2_evaluator(&self) -> Option<SingleCurveJet2Evaluator> {
+        let this = self.clone();
+        Some(Arc::new(move |curve, quote| {
+            <Self as SingleCurveHelper>::residual_curve_jet2(&this, curve, quote)
+                .unwrap_or_else(|| Dual2::from_value(f64::NAN))
+        }))
     }
 }
 

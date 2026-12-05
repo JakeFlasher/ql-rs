@@ -1,9 +1,9 @@
 //! Calibrate the discount curve of one currency under the other currency's collateral.
 use crate::{DatedXccyError, DatedXccyMarket, DatedXccySwap, FxFixings, XccyLeg};
-use ql_ad::{Dual, Real};
+use ql_ad::{Dual, Dual2, Real};
 use ql_curves::{
     DiscountCurve, FixingPolicy, FrozenDiscount, IndexFixings, SingleCurveHelper,
-    SwapValuationDates, TodayFixing, YieldTermStructure,
+    SingleCurveJet2Evaluator, SwapValuationDates, TodayFixing, YieldTermStructure,
 };
 use ql_instruments::IndexMarket;
 use ql_time::{
@@ -166,77 +166,81 @@ impl DatedXccyBasisHelper {
         &self,
         trial: &impl YieldTermStructure<T>,
     ) -> Result<T, XccyBasisError> {
-        let m = &self.market;
-        let settlement = m
-            .as_of
-            .max(m.collateral_curve.reference_date())
-            .max(trial.reference_date());
-        if trial.reference_date() > m.spot_date || self.swap.last_payment_date() < settlement {
-            return Err(XccyBasisError::InvalidMarket);
-        }
-        let base_fwd = FrozenDiscount(m.base.forward.as_ref());
-        let quote_fwd = FrozenDiscount(m.quote.forward.as_ref());
-        let collateral = FrozenDiscount(m.collateral_curve.as_ref());
-        let (base, quote, base_dc, quote_dc): (
-            &dyn YieldTermStructure<T>,
-            &dyn YieldTermStructure<T>,
-            _,
-            _,
-        ) = match m.collateral_leg {
-            XccyLeg::Base => (&collateral, trial, &m.collateral_clock, &m.trial_clock),
-            XccyLeg::Quote => (trial, &collateral, &m.trial_clock, &m.collateral_clock),
-        };
-        let market = DatedXccyMarket {
-            base_rates: IndexMarket {
-                as_of: m.as_of,
-                history: &m.base.history,
-                policy: m.base.policy,
-                forward: &base_fwd,
-                curve_clock: &m.base.clock,
-            },
-            quote_rates: IndexMarket {
-                as_of: m.as_of,
-                history: &m.quote.history,
-                policy: m.quote.policy,
-                forward: &quote_fwd,
-                curve_clock: &m.quote.clock,
-            },
-            base_discount: base,
-            base_discount_clock: base_dc,
-            quote_discount: quote,
-            quote_discount_clock: quote_dc,
-            spot: T::from_f64(m.spot),
-            spot_date: m.spot_date,
-            fx_history: &m.fx_history,
-            fx_today: m.fx_today,
-        };
-        let value = self.swap.price(
-            &market,
-            SwapValuationDates {
-                settlement,
-                // At the FX spot value date conversion is the observed spot, not
-                // a product of cancelling trial DFs. In particular, two known
-                // claims paid on that date cannot supply a discount-curve pillar.
-                npv_date: m.spot_date,
-                include_settlement_payments: true,
-            },
-            T::zero(),
-            T::zero(),
-        )?;
-        match self.basis_leg {
-            XccyLeg::Base => value.fair_base_spread,
-            XccyLeg::Quote => value.fair_quote_spread,
-        }
-        .ok_or(XccyBasisError::NoBasis)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let m = &self.market;
+            let settlement = m
+                .as_of
+                .max(m.collateral_curve.reference_date())
+                .max(trial.reference_date());
+            if trial.reference_date() > m.spot_date || self.swap.last_payment_date() < settlement {
+                return Err(XccyBasisError::InvalidMarket);
+            }
+            let base_fwd = FrozenDiscount(m.base.forward.as_ref());
+            let quote_fwd = FrozenDiscount(m.quote.forward.as_ref());
+            let collateral = FrozenDiscount(m.collateral_curve.as_ref());
+            let (base, quote, base_dc, quote_dc): (
+                &dyn YieldTermStructure<T>,
+                &dyn YieldTermStructure<T>,
+                _,
+                _,
+            ) = match m.collateral_leg {
+                XccyLeg::Base => (&collateral, trial, &m.collateral_clock, &m.trial_clock),
+                XccyLeg::Quote => (trial, &collateral, &m.trial_clock, &m.collateral_clock),
+            };
+            let market = DatedXccyMarket {
+                base_rates: IndexMarket {
+                    as_of: m.as_of,
+                    history: &m.base.history,
+                    policy: m.base.policy,
+                    forward: &base_fwd,
+                    curve_clock: &m.base.clock,
+                },
+                quote_rates: IndexMarket {
+                    as_of: m.as_of,
+                    history: &m.quote.history,
+                    policy: m.quote.policy,
+                    forward: &quote_fwd,
+                    curve_clock: &m.quote.clock,
+                },
+                base_discount: base,
+                base_discount_clock: base_dc,
+                quote_discount: quote,
+                quote_discount_clock: quote_dc,
+                spot: T::from_f64(m.spot),
+                spot_date: m.spot_date,
+                fx_history: &m.fx_history,
+                fx_today: m.fx_today,
+            };
+            let value = self.swap.price(
+                &market,
+                SwapValuationDates {
+                    settlement,
+                    // At the FX spot value date conversion is the observed spot, not
+                    // a product of cancelling trial DFs. In particular, two known
+                    // claims paid on that date cannot supply a discount-curve pillar.
+                    npv_date: m.spot_date,
+                    include_settlement_payments: true,
+                },
+                T::zero(),
+                T::zero(),
+            )?;
+            match self.basis_leg {
+                XccyLeg::Base => value.fair_base_spread,
+                XccyLeg::Quote => value.fair_quote_spread,
+            }
+            .ok_or(XccyBasisError::NoBasis)
+        })
     }
     pub fn residual<T: Real>(
         &self,
         trial: &impl YieldTermStructure<T>,
     ) -> Result<T, XccyBasisError> {
-        let diff = self.implied_quote(trial)? - self.quote;
-        diff.all_lanes_finite()
-            .then_some(diff)
-            .ok_or(XccyBasisError::InvalidMarket)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let diff = self.implied_quote(trial)? - self.quote;
+            diff.all_lanes_finite()
+                .then_some(diff)
+                .ok_or(XccyBasisError::InvalidMarket)
+        })
     }
 }
 impl SingleCurveHelper for DatedXccyBasisHelper {
@@ -260,5 +264,30 @@ impl SingleCurveHelper for DatedXccyBasisHelper {
     fn residual_curve_dual(&self, c: &DiscountCurve<Dual<1>>) -> Dual<1> {
         self.residual(c)
             .unwrap_or_else(|_| Dual::from_value(f64::NAN))
+    }
+    fn residual_curve_jet2(
+        &self,
+        c: &DiscountCurve<Dual2<2>>,
+        quote: Dual2<2>,
+    ) -> Option<Dual2<2>> {
+        let out = match self.implied_quote(c) {
+            Ok(imp) => {
+                let diff = imp - quote;
+                if diff.all_lanes_finite() {
+                    diff
+                } else {
+                    Dual2::from_value(f64::NAN)
+                }
+            }
+            Err(_) => Dual2::from_value(f64::NAN),
+        };
+        Some(out)
+    }
+    fn boxed_jet2_evaluator(&self) -> Option<SingleCurveJet2Evaluator> {
+        let this = self.clone();
+        Some(Arc::new(move |curve, quote| {
+            <Self as SingleCurveHelper>::residual_curve_jet2(&this, curve, quote)
+                .unwrap_or_else(|| Dual2::from_value(f64::NAN))
+        }))
     }
 }

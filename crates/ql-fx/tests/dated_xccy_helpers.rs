@@ -280,6 +280,127 @@ fn mixed_tenor_quote_risk_matches_three_full_book_recalibrations() {
 }
 
 #[test]
+fn fx_swap_and_xccy_basis_helpers_provide_exact_second_order_quote_hessians() {
+    use ql_curves::CalibratedCurveSystem;
+
+    // 1. DatedXccyBasisHelper 3-pillar book
+    let qs = [-0.0012, -0.0017, -0.0021];
+    let (_, hs) = basis_book(2, XccyLeg::Quote, XccyLeg::Base, qs);
+    let refs = hs
+        .iter()
+        .map(|h| h as &dyn SingleCurveHelper)
+        .collect::<Vec<_>>();
+    let sys = CalibratedCurveSystem::from_single_curve_helpers(today(), &refs).unwrap();
+    let times = sys.curves[0].times.clone();
+    let pricer = |nodes: &[ql_ad::TapeVar<f64>]| {
+        let c = DiscountCurve::new(today(), times.clone(), nodes.to_vec());
+        c.discount_factor(2.75) * 1_000_000.0
+    };
+    let (v0, dv01, gamma) = sys.try_value_par_dv01_and_gamma(pricer).unwrap();
+    let eval_xccy = |q: [f64; 3]| {
+        fit(&basis_book(2, XccyLeg::Quote, XccyLeg::Base, q).1).discount_factor(2.75) * 1_000_000.0
+    };
+    let h = 1e-4;
+    for i in 0..3 {
+        let mut qp = qs;
+        let mut qm = qs;
+        qp[i] += h;
+        qm[i] -= h;
+        near(dv01[i], (eval_xccy(qp) - eval_xccy(qm)) / (2.0 * h), 5e-2);
+        for j in i..3 {
+            let fd = if i == j {
+                (eval_xccy(qp) + eval_xccy(qm) - 2.0 * v0) / (h * h)
+            } else {
+                let (mut pp, mut pm, mut mp, mut mm) = (qs, qs, qs, qs);
+                pp[i] += h;
+                pp[j] += h;
+                pm[i] += h;
+                pm[j] -= h;
+                mp[i] -= h;
+                mp[j] += h;
+                mm[i] -= h;
+                mm[j] -= h;
+                (eval_xccy(pp) - eval_xccy(pm) - eval_xccy(mp) + eval_xccy(mm)) / (4.0 * h * h)
+            };
+            assert!(
+                (gamma[(i, j)] - fd).abs() < 2.0,
+                "xccy gamma[({i},{j})]: {} vs {fd}",
+                gamma[(i, j)]
+            );
+        }
+    }
+
+    // 2. DatedFxSwapHelper 2-pillar book
+    let ref_date = today();
+    let usd_coll: Arc<dyn YieldTermStructure<f64>> =
+        Arc::new(FlatForwardCurve::new(ref_date, 0.05));
+    let spot_fx = 1.08;
+    let fwd_pts = [0.0085, 0.0195];
+    let build_fx = |pts: [f64; 2]| {
+        let h0 = DatedFxSwapHelper::new(
+            ref_date.add_days(2),
+            ref_date.add_days(92),
+            pts[0],
+            spot_fx,
+            XccyLeg::Quote,
+            usd_coll.clone(),
+            Dc::Act365Fixed,
+            Dc::Act365Fixed,
+        )
+        .unwrap();
+        let h1 = DatedFxSwapHelper::new(
+            ref_date.add_days(2),
+            ref_date.add_days(184),
+            pts[1],
+            spot_fx,
+            XccyLeg::Quote,
+            usd_coll.clone(),
+            Dc::Act365Fixed,
+            Dc::Act365Fixed,
+        )
+        .unwrap();
+        CalibratedCurveSystem::from_single_curve_helpers(ref_date, &[&h0, &h1]).unwrap()
+    };
+    let fx_sys = build_fx(fwd_pts);
+    let fx_times = fx_sys.curves[0].times.clone();
+    let fx_pricer = |nodes: &[ql_ad::TapeVar<f64>]| {
+        let c = DiscountCurve::new(ref_date, fx_times.clone(), nodes.to_vec());
+        c.discount_factor(0.38) * 2_000_000.0
+    };
+    let (fx_v, fx_dv, fx_gamma) = fx_sys.try_value_par_dv01_and_gamma(fx_pricer).unwrap();
+    let eval_fx = |pts: [f64; 2]| build_fx(pts).curves[0].discount_factor(0.38) * 2_000_000.0;
+    let b = 1e-4;
+    for i in 0..2 {
+        let mut qp = fwd_pts;
+        let mut qm = fwd_pts;
+        qp[i] += b;
+        qm[i] -= b;
+        near(fx_dv[i], (eval_fx(qp) - eval_fx(qm)) / (2.0 * b), 2e-2);
+        for j in i..2 {
+            let fd = if i == j {
+                (eval_fx(qp) + eval_fx(qm) - 2.0 * fx_v) / (b * b)
+            } else {
+                let (mut pp, mut pm, mut mp, mut mm) = (fwd_pts, fwd_pts, fwd_pts, fwd_pts);
+                pp[i] += b;
+                pp[j] += b;
+                pm[i] += b;
+                pm[j] -= b;
+                mp[i] -= b;
+                mp[j] += b;
+                mm[i] -= b;
+                mm[j] -= b;
+                (eval_fx(pp) - eval_fx(pm) - eval_fx(mp) + eval_fx(mm)) / (4.0 * b * b)
+            };
+            assert!(
+                (fx_gamma[(i, j)] - fd).abs() < 5e-2,
+                "fx gamma[({i},{j})]: {} vs {fd}",
+                fx_gamma[(i, j)]
+            );
+        }
+    }
+}
+
+#[test]
 fn known_claims_paid_on_the_spot_value_date_do_not_identify_discount_factors() {
     let (m, h) = basis_book(0, XccyLeg::Quote, XccyLeg::Base, [0.; 3]);
     let swap = h[0].swap().clone();

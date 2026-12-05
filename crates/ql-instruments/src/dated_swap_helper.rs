@@ -26,6 +26,32 @@ macro_rules! impl_single_curve_helper {
                 self.residual(curve)
                     .unwrap_or_else(|_| ql_ad::Dual::from_value(f64::NAN))
             }
+            fn residual_curve_jet2(
+                &self,
+                curve: &ql_curves::DiscountCurve<ql_ad::Dual2<2>>,
+                quote: ql_ad::Dual2<2>,
+            ) -> Option<ql_ad::Dual2<2>> {
+                use ql_ad::Real;
+                let out = match self.implied_quote(curve) {
+                    Ok(imp) => {
+                        let diff = imp - quote;
+                        if diff.all_lanes_finite() {
+                            diff
+                        } else {
+                            ql_ad::Dual2::from_value(f64::NAN)
+                        }
+                    }
+                    Err(_) => ql_ad::Dual2::from_value(f64::NAN),
+                };
+                Some(out)
+            }
+            fn boxed_jet2_evaluator(&self) -> Option<ql_curves::SingleCurveJet2Evaluator> {
+                let this = self.clone();
+                Some(std::sync::Arc::new(move |curve, quote| {
+                    <Self as ql_curves::SingleCurveHelper>::residual_curve_jet2(&this, curve, quote)
+                        .unwrap_or_else(|| ql_ad::Dual2::from_value(f64::NAN))
+                }))
+            }
         }
     };
 }
@@ -101,60 +127,64 @@ macro_rules! dated_swap_rate_helper {
                 &self,
                 trial: &impl ql_curves::YieldTermStructure<T>,
             ) -> Result<T, $err> {
-                let market = crate::IndexMarket {
-                    as_of: self.as_of,
-                    history: &self.history,
-                    policy: self.policy,
-                    forward: trial,
-                    curve_clock: &self.projection_clock,
-                };
-                let external;
-                let (discount, dc): (
-                    &dyn ql_curves::YieldTermStructure<T>,
-                    &ql_time::DayCounter,
-                ) = match &self.discount {
-                    Some((curve, clock)) => {
-                        external = ql_curves::FrozenDiscount(curve.as_ref());
-                        (&external, clock)
-                    }
-                    None => (trial, &self.projection_clock),
-                };
-                // Spot curves can start after the fixing cut-off. The discount
-                // origin sets the first possible settlement, while the trial
-                // forward curve must cover only deposits actually forecast.
-                let settlement = self.as_of.max(discount.reference_date());
-                // The par quote is invariant to the NPV numeraire. In particular,
-                // when all remaining payments coincide their common DF must cancel
-                // exactly, not supply spurious information through rounding.
-                let npv_date = self
-                    .swap
-                    .fixed
-                    .iter()
-                    .map(|p| p.payment_date)
-                    .find(|&pay| pay > settlement)
-                    .ok_or($err::InvalidTerms)?;
-                self.swap
-                    .price(
-                        &market,
-                        discount,
-                        dc,
-                        crate::SwapValuationDates {
-                            npv_date,
-                            ..crate::SwapValuationDates::at(settlement)
-                        },
-                        T::zero(),
-                        T::one(),
-                        T::from_f64(self.spread),
-                    )?
-                    .fair_fixed_rate
-                    .ok_or($err::InvalidTerms)
+                ql_ad::TapeScope::rollback_on_err(|| {
+                    let market = crate::IndexMarket {
+                        as_of: self.as_of,
+                        history: &self.history,
+                        policy: self.policy,
+                        forward: trial,
+                        curve_clock: &self.projection_clock,
+                    };
+                    let external;
+                    let (discount, dc): (
+                        &dyn ql_curves::YieldTermStructure<T>,
+                        &ql_time::DayCounter,
+                    ) = match &self.discount {
+                        Some((curve, clock)) => {
+                            external = ql_curves::FrozenDiscount(curve.as_ref());
+                            (&external, clock)
+                        }
+                        None => (trial, &self.projection_clock),
+                    };
+                    // Spot curves can start after the fixing cut-off. The discount
+                    // origin sets the first possible settlement, while the trial
+                    // forward curve must cover only deposits actually forecast.
+                    let settlement = self.as_of.max(discount.reference_date());
+                    // The par quote is invariant to the NPV numeraire. In particular,
+                    // when all remaining payments coincide their common DF must cancel
+                    // exactly, not supply spurious information through rounding.
+                    let npv_date = self
+                        .swap
+                        .fixed
+                        .iter()
+                        .map(|p| p.payment_date)
+                        .find(|&pay| pay > settlement)
+                        .ok_or($err::InvalidTerms)?;
+                    self.swap
+                        .price(
+                            &market,
+                            discount,
+                            dc,
+                            crate::SwapValuationDates {
+                                npv_date,
+                                ..crate::SwapValuationDates::at(settlement)
+                            },
+                            T::zero(),
+                            T::one(),
+                            T::from_f64(self.spread),
+                        )?
+                        .fair_fixed_rate
+                        .ok_or($err::InvalidTerms)
+                })
             }
             pub fn residual<T: ql_ad::Real>(
                 &self,
                 curve: &impl ql_curves::YieldTermStructure<T>,
             ) -> Result<T, $err> {
-                let x = self.implied_quote(curve)? - self.quote;
-                x.all_lanes_finite().then_some(x).ok_or($err::InvalidValue)
+                ql_ad::TapeScope::rollback_on_err(|| {
+                    let x = self.implied_quote(curve)? - self.quote;
+                    x.all_lanes_finite().then_some(x).ok_or($err::InvalidValue)
+                })
             }
         }
         crate::dated_swap_helper::impl_single_curve_helper!(

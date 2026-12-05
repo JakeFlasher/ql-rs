@@ -114,6 +114,14 @@ struct Variations<T> {
     fixed: Vec<Term<T>>,
     projected: Vec<Term<T>>,
 }
+pub(super) struct UnfinishedReturn<T> {
+    pub from: Date,
+    pub to: Date,
+    pub log_shift: T,
+    pub mean: T,
+    pub mean_low: Wide,
+    pub variance: T,
+}
 fn w(x: f64) -> Wide {
     Wide::from_f64(x)
 }
@@ -316,14 +324,14 @@ impl<T: Real> DatedVarianceSwap<T> {
         market: &VarianceSwapMarket<'_, T>,
         scale: Wide,
     ) -> Result<Variations<T>> {
-        self.variations_observing(asof, market, scale, |_, _, _| {})
+        self.variations_observing(asof, market, scale, |_| {})
     }
     fn variations_observing(
         &self,
         asof: Date,
         market: &VarianceSwapMarket<'_, T>,
         scale: Wide,
-        mut on_moments: impl FnMut(T, Wide, T),
+        mut on_unfinished: impl FnMut(UnfinishedReturn<T>),
     ) -> Result<Variations<T>> {
         let zero = T::zero();
         let one = T::one();
@@ -420,6 +428,13 @@ impl<T: Real> DatedVarianceSwap<T> {
                             (r, q)
                         }
                     };
+                    let det_pieces = [
+                        (w(1.), [known]),
+                        (w(1.), [q]),
+                        (w(-1.), [r]),
+                        (extra, [one]),
+                    ];
+                    let log_shift = finite(sum_products(&det_pieces))?;
                     let pieces = [
                         (w(1.), [known]),
                         (w(1.), [q]),
@@ -440,7 +455,14 @@ impl<T: Real> DatedVarianceSwap<T> {
                     }
                     residual[5] = (-scale, [mu.val()]);
                     let low = w(sum_products(&residual)) / scale;
-                    on_moments(mu, low, var);
+                    on_unfinished(UnfinishedReturn {
+                        from,
+                        to: b,
+                        log_shift,
+                        mean: mu,
+                        mean_low: low,
+                        variance: var,
+                    });
                     projected.push((inv, [var, one]));
                     square(&mut projected, mu, low);
                 }

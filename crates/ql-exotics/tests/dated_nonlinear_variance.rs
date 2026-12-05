@@ -579,18 +579,56 @@ fn stochastic_sample_law_is_not_manufactured_from_hestons_two_moments() {
         0.01935765796153147,
         2e-15,
     );
+    // One unfinished stochastic Heston return uses the true Heston return law
+    // (0.02737962730221485, not the moment-matched Gaussian 0.02377729947874438).
+    close(
+        test(0.42, Cap { level: 0.04 }).unwrap().payment_amount,
+        0.02737962730221485,
+        3e-11,
+    );
+    // More than two unfinished stochastic returns remain declined for nonlinear claims,
+    // while the unbounded linear variance swap still prices exactly.
+    let c3 = DatedVarianceSwap::new(
+        index(),
+        VarianceObservations::Sampled([0, 120, 240, 365].map(d).to_vec()),
+        d(368),
+        VarianceAnnualization::Elapsed(t.clone()),
+        0.03,
+        1.,
+    )
+    .unwrap();
+    let test3 = |p| {
+        let h = cir(0.04, 0.7, 0.04, 0.42, -0.75);
+        let m = VarianceSwapMarket {
+            spot: Some(110.),
+            todays_close: VarianceTodayClose::SpotIfUnpublished,
+            dynamics: Some(VarianceDynamics::Heston {
+                model: &h,
+                origin: d(0),
+                clock: &t,
+                observed_variance: None,
+            }),
+            financing: Some(&r),
+            ..market()
+        };
+        c3.price_nonlinear(
+            d(0),
+            SwapValuationDates::at(d(0)),
+            &r,
+            &m,
+            p,
+            Default::default(),
+        )
+    };
     assert!(matches!(
-        test(0.42, Cap { level: 0.04 }),
+        test3(Cap { level: 0.04 }),
         Err(NonlinearVarianceError::UnsupportedDynamics)
     ));
     assert!(
-        test(
-            0.42,
-            CappedFlooredSwap {
-                floor: None,
-                cap: None
-            }
-        )
+        test3(CappedFlooredSwap {
+            floor: None,
+            cap: None
+        })
         .is_ok()
     );
 }

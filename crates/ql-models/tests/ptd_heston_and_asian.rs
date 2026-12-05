@@ -551,3 +551,147 @@ fn discrete_geom_asian_nonpositive_strike_with_positive_vol_of_vol_is_exact() {
         assert!((call - (ref_zero.price - df * k)).abs() < 1e-12);
     }
 }
+
+#[test]
+fn ptd_joint_log_return_cf_matches_moments_marginals_atoms_and_explosion_strip() {
+    // 1. Single spot interval matches char_func_unit_spot across piecewise regimes.
+    let grid = vec![0.0, 0.2, 0.65, 1.4];
+    let pieces = vec![
+        PtdHestonPiece {
+            theta: 0.04,
+            kappa: 1.3,
+            sigma_v: 0.45,
+            rho: -0.7,
+        },
+        PtdHestonPiece {
+            theta: 0.06,
+            kappa: 0.9,
+            sigma_v: 0.6,
+            rho: -0.5,
+        },
+        PtdHestonPiece {
+            theta: 0.035,
+            kappa: 1.6,
+            sigma_v: 0.35,
+            rho: -0.8,
+        },
+    ];
+    let model = PiecewiseTimeDependentHestonModel::new(0.045, grid.clone(), pieces.clone());
+    let shift1 = (0.035 - 0.01) * 1.1;
+    let iv_spot = [HestonLogReturnInterval {
+        start: 0.0,
+        end: 1.1,
+        log_shift: shift1,
+    }];
+    for &u in &[0.0, 0.35, 2.5, 17.0] {
+        let z = Complex::from_f64(u, 0.0);
+        let jcf = model
+            .joint_log_return_char_func(0.0, model.v0, &iv_spot, &[z])
+            .unwrap();
+        let ref_cf = model.char_func_unit_spot(z, 0.035, 0.01, 1.1);
+        assert!((jcf.re - ref_cf.re).abs() < 1e-14 && (jcf.im - ref_cf.im).abs() < 1e-14);
+    }
+
+    // 2. Two forward-starting gapped intervals from t_obs > 0 match HestonReturnProjector E[Y_j^2] via Dual2.
+    type D2 = Dual2<2>;
+    let pieces_d2: Vec<PtdHestonPiece<D2>> = pieces
+        .iter()
+        .map(|p| PtdHestonPiece {
+            theta: D2::from_value(p.theta),
+            kappa: D2::from_value(p.kappa),
+            sigma_v: D2::from_value(p.sigma_v),
+            rho: D2::from_value(p.rho),
+        })
+        .collect();
+    let model_d2 = PiecewiseTimeDependentHestonModel::new(D2::from_value(0.045), grid, pieces_d2);
+    let t_obs = 0.12;
+    let v_obs = 0.052;
+    let ivs = [
+        HestonLogReturnInterval {
+            start: 0.30,
+            end: 0.72,
+            log_shift: D2::from_value(0.018),
+        },
+        HestonLogReturnInterval {
+            start: 0.88,
+            end: 1.35,
+            log_shift: D2::from_value(-0.011),
+        },
+    ];
+    let cf_d2 = model_d2
+        .prepare_joint_log_returns(t_obs, D2::from_value(v_obs), &ivs)
+        .unwrap();
+    let phi0 = cf_d2.char_func(&[
+        Complex::from_real(D2::variable(0.0, 0)),
+        Complex::from_real(D2::variable(0.0, 1)),
+    ]);
+    assert!((phi0.re.val - 1.0).abs() < 1e-15 && phi0.im.val.abs() < 1e-15);
+
+    let mut proj = HestonReturnProjector::new(&model, t_obs, v_obs).unwrap();
+    proj.advance_to(0.30).unwrap();
+    let m1 = proj.next_return(0.72).unwrap();
+    let ey1_sq = m1.log_return_variance + (0.018 - 0.5 * m1.expected_quadratic_variation).powi(2);
+    proj.advance_to(0.88).unwrap();
+    let m2 = proj.next_return(1.35).unwrap();
+    let ey2_sq = m2.log_return_variance + (-0.011 - 0.5 * m2.expected_quadratic_variation).powi(2);
+    assert!((-phi0.re.d2[0][0] - ey1_sq).abs() < 1e-13);
+    assert!((-phi0.re.d2[1][1] - ey2_sq).abs() < 1e-13);
+
+    // Marginal extraction matches setting the other frequency to zero.
+    let cf_f64 = model
+        .prepare_joint_log_returns(
+            t_obs,
+            v_obs,
+            &[
+                HestonLogReturnInterval {
+                    start: 0.30,
+                    end: 0.72,
+                    log_shift: 0.018,
+                },
+                HestonLogReturnInterval {
+                    start: 0.88,
+                    end: 1.35,
+                    log_shift: -0.011,
+                },
+            ],
+        )
+        .unwrap();
+    let z_test = Complex::from_f64(3.7, -0.4);
+    let m0_val = cf_f64.marginal(0).ln_char_func(&[z_test]);
+    let j0_val = cf_f64.ln_char_func(&[z_test, Complex::zero()]);
+    let m1_val = cf_f64.marginal(1).ln_char_func(&[z_test]);
+    let j1_val = cf_f64.ln_char_func(&[Complex::zero(), z_test]);
+    assert!((m0_val.re - j0_val.re).abs() < 1e-15 && (m0_val.im - j0_val.im).abs() < 1e-15);
+    assert!((m1_val.re - j1_val.re).abs() < 1e-15 && (m1_val.im - j1_val.im).abs() < 1e-15);
+
+    // 3. Moment-explosion pole check and absorbing CIR atom probability.
+    assert!(cf_f64.has_real_moment(0, 0.5));
+    assert!(cf_f64.has_real_moment(0, 1.0));
+    assert!(!cf_f64.has_real_moment(0, 500.0));
+    assert!(!cf_f64.has_real_moment(0, -500.0));
+
+    let abs_model = PiecewiseTimeDependentHestonModel::new(
+        0.04,
+        vec![0.0, 2.0],
+        vec![PtdHestonPiece {
+            theta: 0.0,
+            kappa: 0.0,
+            sigma_v: 0.8,
+            rho: -0.5,
+        }],
+    );
+    let abs_cf = abs_model
+        .prepare_joint_log_returns(
+            0.0,
+            0.04,
+            &[HestonLogReturnInterval {
+                start: 0.75,
+                end: 1.0,
+                log_shift: 0.01,
+            }],
+        )
+        .unwrap();
+    let p_atom = abs_cf.joint_zero_variance_atom().unwrap();
+    let expected_atom = (-0.04 / (0.5 * 0.64 * 0.75_f64)).exp();
+    assert!((p_atom - expected_atom).abs() < 1e-15);
+}
