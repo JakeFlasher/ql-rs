@@ -65,3 +65,6 @@ pub use dated_heston_hw_and_bates::*;
 
 pub mod cir_and_ghw;
 pub use cir_and_ghw::*;
+
+pub mod cross_asset_model;
+pub use cross_asset_model::*;

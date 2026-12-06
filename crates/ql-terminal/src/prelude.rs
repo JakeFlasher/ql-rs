@@ -7,6 +7,7 @@
 pub use crate::TabId;
 pub use crate::basel_endgame_quote::*;
 pub use crate::capital_quote::*;
+pub use crate::cross_asset_xva_quote::*;
 pub use crate::curve_quote::*;
 pub use crate::frtb_ctp_ima_quote::*;
 pub use crate::frtb_drc_quote::*;
@@ -53,17 +54,27 @@ pub use ql_math::*;
 #[doc(no_inline)]
 pub use ql_mc::*;
 #[doc(no_inline)]
+pub use ql_models::cross_asset_model::calibration as cross_asset_calibration;
+#[doc(no_inline)]
 pub use ql_models::macro_asset_pricing::BroadieGlassermanKouDiscreteBarrierSpec;
 #[doc(no_inline)]
 pub use ql_models::qrh_lifted_riccati::*;
 #[doc(no_inline)]
+#[allow(ambiguous_glob_reexports)]
 pub use ql_models::{
+    andreasen_huge::*,
     bergomi::*,
     calibration::*,
+    cev_gjr_clv::*,
+    cir_and_ghw::*,
     contour_and_certified_cos::*,
     cos::*,
+    cross_asset_model::*,
+    dated_heston_hw_and_bates::*,
     equity_valuation::*,
     heston::*,
+    heston_return_moments::*,
+    heston_small_sigma::*,
     hull_white::*,
     hybrid::*,
     local_vol::{
@@ -73,9 +84,11 @@ pub use ql_models::{
     },
     macro_asset_pricing::*,
     pdv_four_factor::*,
+    ptd_heston_and_asian::*,
     rough::*,
     short_rate::*,
     slv::*,
+    variance_window_transform::*,
     vix::*,
 };
 #[doc(no_inline)]
@@ -84,6 +97,9 @@ pub use ql_pde::FdExerciseStyle as PdeFdExerciseStyle;
 #[allow(ambiguous_glob_reexports)]
 pub use ql_pde::*;
 #[doc(no_inline)]
+pub use ql_portfolio::XccyLegKind as PortfolioXccyLegKind;
+#[doc(no_inline)]
+#[allow(ambiguous_glob_reexports)]
 pub use ql_portfolio::*;
 #[doc(no_inline)]
 pub use ql_rates::*;
@@ -94,4 +110,7 @@ pub use ql_time::*;
 #[doc(no_inline)]
 pub use ql_vol::*;
 #[doc(no_inline)]
+pub use ql_xva::XccyLegKind as CamXccyLegKind;
+#[doc(no_inline)]
+#[allow(ambiguous_glob_reexports)]
 pub use ql_xva::*;

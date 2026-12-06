@@ -16,3 +16,4 @@ pub mod portfolio_dml_mc;
 pub mod qccp_clearing_frtb_bnb;
 pub mod regulatory_ecl;
 pub mod sa_cva_collateral_bnb;
+pub mod wave_r8_r10_parity;

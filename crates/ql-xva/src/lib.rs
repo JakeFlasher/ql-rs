@@ -106,6 +106,9 @@ pub use credit_risk_mitigation::*;
 pub mod large_exposures;
 pub use large_exposures::*;
 
+pub mod cam_amc_cube;
+pub use cam_amc_cube::*;
+
 #[inline]
 pub(crate) fn bachelier_pos_mean<T: ql_ad::Real>(mu: T, sigma: T) -> T {
     let z = mu / sigma;

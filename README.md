@@ -12,21 +12,25 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   (`GlobalBootstrap`) and chained composite B-spline / meeting-step / turn-window
   multi-curve calibration with `Dual2` quote Hessians, global IBOR/RFR/BMA index
   presets, Hagan–West `ConvexMonotoneInterpolator`, composable spreaded / composite /
-  spliced / implied / quanto / Smith–Wilson yield adapters, and FX swap,
-  constant-notional fixed-vs-floating XCCY, and `FxReset` discounting (`Dual2` IFT
-  Cross-Gamma); 1D/2D interpolators, adaptive quadratures/ODEs, root solvers with IFT,
-  derivative-free/quasi-Newton/global optimizers, and copulas; seeded random-feature
-  ridge surrogates; settlement-aware fixed, floating-rate, CMS-rate, callable/OAS
-  (`TreeCallableFixedRateBondEngine`, `BlackCallableFixedRateBondEngine`), convertible,
-  catastrophe (`BetaCatRisk`), CPI-linked (`DatedCpiBondCurveHelper`), and issuer-risky
-  FRP bonds, nonlinear fitted bond curves (NSS/splines/polynomials with `Dual2`
-  optimality IFT), dated bond forwards, compounded-fixed OIS, domestic IBOR/OIS/funding
-  basis, zero-coupon/multi-reset/arithmetic-OIS/BMA swaps, bilateral `CvaSwap`
-  (`CounterpartyAdjSwapEngine`), equity total-return swaps, perpetual futures, and
-  Z-spread analytics; dated risky asset swaps, `CreditRisk+` / saddlepoint portfolio
-  loss, dated ISDA, `MidPoint` / `Integral` forward-starting CDS, multi-trait
-  `PiecewiseDefaultCurve` calibration, and Nth-to-default baskets; 1F `DatedGsrModel`
-  and `DatedMarkovFunctional`, `Gaussian1d` cap/floor and Jamshidian swaptions,
+  spliced / implied / quanto / Smith–Wilson yield adapters, convexity-adjusted
+  `DatedOvernightFutureRateHelper` (CME 1M/3M SOFR), `TimeBasket` pillar bucketing,
+  and FX swap, constant-notional fixed-vs-floating XCCY, and `FxReset` discounting
+  (`Dual2` IFT Cross-Gamma); 1D/2D interpolators, adaptive quadratures/ODEs, root
+  solvers with IFT, derivative-free/quasi-Newton/global optimizers, and copulas;
+  seeded random-feature ridge surrogates; settlement-aware fixed, floating-rate,
+  CMS-rate, callable/OAS (`TreeCallableFixedRateBondEngine`,
+  `BlackCallableFixedRateBondEngine`), convertible, catastrophe (`BetaCatRisk`),
+  CPI-linked (`DatedCpiBondCurveHelper`), issuer-risky FRP, and European bond /
+  bond-future options (`DatedBondOption`, `DatedBondFutureOption`), nonlinear fitted
+  bond curves (NSS/splines/polynomials with `Dual2` optimality IFT), dated bond
+  forwards, compounded-fixed OIS, domestic IBOR/OIS/funding basis,
+  zero-coupon/multi-reset/sub-period/arithmetic-OIS/BMA swaps, `DatedFlexiSwap` and
+  `DatedBalanceGuaranteedSwap`, bilateral `CvaSwap` (`CounterpartyAdjSwapEngine`),
+  equity total-return swaps, perpetual futures, and Z-spread analytics; dated risky
+  asset swaps, `CreditRisk+` / saddlepoint portfolio loss, dated ISDA, `MidPoint` /
+  `Integral` forward-starting CDS, multi-trait `PiecewiseDefaultCurve` calibration,
+  and Nth-to-default baskets; 1F `DatedGsrModel`, `IrLgm1fParametrization`, and
+  `DatedMarkovFunctional`, `Gaussian1d` cap/floor and Jamshidian swaptions,
   nonstandard/float-float/Hagan irregular swaptions, European/SABR-cube and
   HW1F-memory/G2++ tree and 1D/2D FD (`FdHullWhiteSwaptionEngine`,
   `FdG2SwaptionEngine`) Bermudan/American swaptions, adapted multi-notice physical
@@ -35,10 +39,12 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   calibration, portfolio pathwise risk, and callable-swap exercise with held-out
   regression and nested dual bounds, tenor-basis optionlet/CMS strippers, and
   digital/range-accrual/quanto/CMS-spread/stripped/sticky-ratchet coupons; seasonal
-  ZCIIS/YoY/CPI curves, quarterly/monthly indices, forward-starting `DatedForwardCpiCapFloor`,
-  `DatedCpiLeg`, and YoY optionlet strippers; Andreasen–Huge local/implied volatility
-  calibration, Kahale, HKLW no-arbitrage SABR, ABCD, SVI/eSSVI/SABR/ZABR, and
-  diamond-forest volatility surfaces with magic-strike swaps; ISO
+  ZCIIS/YoY/CPI curves, quarterly/monthly indices, `CpiCapFloorTermVolSurface`, 1F
+  Dodgson–Kainth (`DodgsonKainthModel`), forward-starting `DatedForwardCpiCapFloor`,
+  `DatedCpiLeg`, and YoY optionlet strippers; multi-currency `CrossAssetModel`
+  (`CrossAssetStepPropagator` and `AnalyticCcLgmFxOptionEngine`); Andreasen–Huge
+  local/implied volatility calibration, Kahale, HKLW no-arbitrage SABR, ABCD,
+  SVI/eSSVI/SABR/ZABR, and diamond-forest volatility surfaces with magic-strike swaps; ISO
   currency/rounding/`Money` ledger, FX sticky-delta surfaces, and Vanna–Volga
   single/double barriers; physical energy swaps, Turnbull–Wakeman/Cardano APOs,
   heat-rate/density spread strips, 3D Kluge–ExtOU spark-spread PIDE, Kluge/Geman–Roncoroni
@@ -55,8 +61,9 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   Ikeda–Kunitomo / Perturbative / Binary / Quanto / Hart–Ross soft / Heynen–Kat
   partial-time / two-asset barriers, dated full and partial-time lookbacks,
   Bjerksund–Stensland / Operator-Splitting / Pearson / Gaussian-Copula spread engines,
-  Piecewise-Uniform CTMC Parisian, dated compound/chooser/extendible equity decisions,
-  Choi adaptive arithmetic basket/Asian quadrature, 1D/2D `FdBlackScholesBarrierEngine`
+  Piecewise-Uniform CTMC Parisian, dated compound/chooser/holder- and
+  writer-extensible equity decisions, forward-start and quanto-forward vanilla
+  options, Choi adaptive arithmetic basket/Asian quadrature, 1D/2D `FdBlackScholesBarrierEngine`
   (`FdmPointHistoryCondition` discrete-dividend knock-in) / `FdHestonBarrierEngine` /
   `FdBlackScholesAsianEngine` / PCA `FdNdimBlackScholesVanillaEngine` / Večer Asian PDE,
   Fokker–Planck RND and Heston-SLV / Bates / SABR / 2D TR-BDF2/ADI finite differences,
@@ -74,6 +81,9 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   Orders 180 and 219), and statutory restructuring / insolvency (EBL reorganization, EB
   trust margin, substantive consolidation, capital-reserve conversion, SPC 2022).
 - **Counterparty risk, regulatory capital, and portfolio optimization:** bilateral XVA,
+  multi-currency `CrossAssetAmcCubeEngine` (2-pass out-of-sample LSMC under the
+  domestic `LGM1F` numeraire across swaps, XCCY/`FxReset`, ZCIIS, Bermudans, FX
+  TARFs, and Savine DSL scripts with static outward-rounded fuzzy-domain passes),
   explicit backward Anticipated BSDE (`ABSDE`) coupled `CA + KVA` with twin-MC $L^2$
   error certificates, ISDA SIMM, dynamic pathwise 6-class SIMM `MVA`
   (`ZeroToParJacobian`), CRR Art. 105 `AVA`, `SA-CCR`, `BA-CVA`, `SA-CVA`,
@@ -81,7 +91,8 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   `SbM + DRC`, Basel `MAR30–33` `FRTB-IMA` (`IMCC`, `RFET`, `NMRF SES`, `PLAT`,
   single-pass DAG Clarke subdifferential attribution, stratified Shapley allocation,
   selective interval `ES`), and `CRE54` / NFRA `QCCP` capital, paired with
-  `PortfolioDag` caching, nonlinear spectral shrinkage (`QIS`/`LIS`/`GIS`/`ANS`),
+  `PortfolioDag` and multi-currency `MultiCurvePortfolioDag` (`Dual2` Cross-Gamma)
+  caching, nonlinear spectral shrinkage (`QIS`/`LIS`/`GIS`/`ANS`),
   Schur-complement `HMV` / Vecchia knot `NCO` / multi-period convex allocation,
   Volterra propagator / multi-asset Obizhaeva–Wang / spectral `GLFT` execution, and
   outward-rounded interval branch-and-bound (`BnB`) co-optimizing `SA-CCR`, `SA-CVA`,
@@ -90,10 +101,11 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   voluntary climate-disclosure financed-emissions and risk indicators, CRE20
   standardised credit-risk RWA with ratings and residential LTV bands, and CRE22
   simple/comprehensive collateral and guarantee substitution.
-- **Workstation and benchmarks:** `ql-terminal` renders a 148-tab Braille/ANSI risk
-  workstation and live regulatory quote-jet panels (`FrtbQccpWorkstation`,
-  `FrtbDrcWorkstation`, `FrtbCtpImaWorkstation`); `ql-benches` runs 210 statistical
-  timing and numerical-parity suites.
+- **Workstation and benchmarks:** `ql-terminal` renders a 150-tab Braille/ANSI risk
+  workstation and live regulatory and cross-asset quote-jet panels
+  (`FrtbQccpWorkstation`, `FrtbDrcWorkstation`, `FrtbCtpImaWorkstation`,
+  `CrossAssetXvaWorkstation`); `ql-benches` runs 210 canonical statistical timing and
+  numerical-parity suites plus extended cross-asset/multi-curve parity suites.
 
 ## Build, test and run
 

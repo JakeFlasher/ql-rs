@@ -55,3 +55,6 @@ pub use dated_cpi_swap::*;
 
 pub mod dated_cpi_bond_helper;
 pub use dated_cpi_bond_helper::*;
+
+pub mod dated_bond_option;
+pub use dated_bond_option::*;

@@ -1,6 +1,6 @@
-# C++ QuantLib architecture: contracts and trade-offs
+# C++ QuantLib and ORE architecture: contracts and trade-offs
 
-Design comparisons with [QuantLib at 2bcbddf3](https://github.com/lballabio/QuantLib/tree/2bcbddf312d9f783f26e7cad76c14dcd6f06f6e8).
+Design comparisons with [QuantLib at 156c70ecb](https://github.com/lballabio/QuantLib/tree/156c70ecb) and Open Source Risk Engine (`ORE/QuantExt`).
 
 ## Domain structure worth retaining
 

@@ -9,8 +9,10 @@ categories=["finance"]
 [dependencies]
 ql-ad.workspace = true
 ql-curves.workspace = true
+ql-instruments = { workspace = true }
 ql-models.workspace = true
 ql-mc.workspace = true
+ql-scripting = { workspace = true }
 ql-time.workspace = true
 ql-math.workspace = true
 thiserror.workspace = true

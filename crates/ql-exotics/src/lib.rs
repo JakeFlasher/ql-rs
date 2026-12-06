@@ -68,3 +68,9 @@ pub mod dated_lookback;
 pub use dated_lookback::*;
 pub mod spread_engines;
 pub use spread_engines::*;
+
+pub mod holder_extensible;
+pub use holder_extensible::*;
+
+pub mod dated_forward_quanto_vanilla;
+pub use dated_forward_quanto_vanilla::*;

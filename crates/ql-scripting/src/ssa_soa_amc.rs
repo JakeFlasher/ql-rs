@@ -547,7 +547,8 @@ fn smooth_barrier(x: f64, threshold: f64, half_width: f64) -> f64 {
     } else if u >= 1.0 {
         1.0
     } else {
-        0.5 + 15.0 * u / 16.0 - 5.0 * u * u * u / 8.0 + 3.0 * u * u * u * u * u / 16.0
+        (0.5 + 15.0 * u / 16.0 - 5.0 * u * u * u / 8.0 + 3.0 * u * u * u * u * u / 16.0)
+            .clamp(0.0, 1.0)
     }
 }
 

@@ -104,3 +104,5 @@ pub mod frtb_ctp_ima_quote;
 pub use frtb_ctp_ima_quote::*;
 pub mod frtb_drc_quote;
 pub use frtb_drc_quote::*;
+pub mod cross_asset_xva_quote;
+pub use cross_asset_xva_quote::*;

@@ -39,3 +39,6 @@ pub use climate_disclosure::*;
 
 pub mod cva_swap_engine;
 pub use cva_swap_engine::*;
+
+pub mod multicurve_dag;
+pub use multicurve_dag::*;

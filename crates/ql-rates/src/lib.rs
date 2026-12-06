@@ -144,3 +144,9 @@ pub use fd_swaption_engines::*;
 
 pub mod stripped_and_sticky_ratchet;
 pub use stripped_and_sticky_ratchet::*;
+
+pub mod sub_periods_coupon;
+pub use sub_periods_coupon::*;
+
+pub mod flexi_and_bgs;
+pub use flexi_and_bgs::*;

@@ -358,3 +358,666 @@ pub(super) fn ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_k
         + 0.10 * bns.bias_corrected_variance
         + 0.09 * merton.equity_premium
 }
+
+fn finite_clamp(value: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
+pub(super) fn multicurve_hessian_markov1f_ah_treasury_dk_live_metric(
+    m: &MarketSnapshot,
+    credit_bump: f64,
+) -> f64 {
+    use ql_curves::{
+        DiscountedIrsMultiHelper, FixingPolicy, FlatForwardCurve, GlobalBootstrapOptions,
+        IndexFixings, IrsSwapInstrument, MultiCurveHelper, MultiCurveSystem, OisSwapInstrument,
+        RateIndex, SingleCurveMultiAdapter,
+    };
+    use ql_fixed_income::{
+        BondOptionStrikeType, BondOptionVolQuote, DatedBondOption, DatedFixedBondSpec,
+    };
+    use ql_inflation::{DkNominalParam, DodgsonKainthModel, DodgsonKainthParams};
+    use ql_instruments::{
+        DatedFixedBond, DatedOvernightFuture, DatedOvernightFutureRateHelper, DatedPrincipal,
+        DatedTreasuryFuture, FixedRateBondSpec, IborCouponForecast, OvernightAveraging,
+        OvernightFutureConvexity, TreasuryDeliverable,
+    };
+    use ql_math::GaussianEnvelopeOptions;
+    use ql_models::{AndreasenHugeCalibration, AndreasenHugeConfig, AndreasenHugeQuote};
+    use ql_rates::{
+        DatedGsrModel, DatedMarkovFunctional, DatedSwapIndex, DatedSwapIndexTerms, MfModelSettings,
+        MfPayoffExtrapolation, MfSmilePretreatment, MfSmileSource, PreparedTreasuryQuality,
+        TreasuryQualityMeasure,
+    };
+    use ql_time::{BitsetCalendar, BusinessDayConvention, DayCounter, Frequency, Period};
+    use std::sync::Arc;
+
+    let as_of = m.ref_date;
+    let dc = DayCounter::Act365Fixed;
+    let r0 = finite_clamp(m.ois_quotes[0], 0.002, 0.20, 0.02);
+    let r1 = finite_clamp(m.ois_quotes[1], 0.002, 0.20, 0.021);
+    let f0 = finite_clamp(m.fwd_quotes[0], 0.002, 0.20, 0.025);
+    let f1 = finite_clamp(m.fwd_quotes[1], 0.002, 0.20, 0.026);
+    let spot = finite_clamp(m.eq_spot, 15.0, 10_000.0, 100.0);
+    let eq_vol = finite_clamp(m.eq_vol, 0.05, 0.80, 0.20);
+    let bump_abs = finite_clamp(credit_bump.abs(), 0.0, 0.25, 0.0);
+    let flat_ois = FlatForwardCurve::new(as_of, r0);
+
+    // 1. MultiCurveSystem + DatedOvernightFutureRateHelper + exact Dual2 quote Hessian
+    let sofr = Arc::new(RateIndex::sofr());
+    let fixings = Arc::new(IndexFixings::empty(&sofr));
+    let fut = DatedOvernightFuture::try_new(
+        Arc::clone(&sofr),
+        as_of.add_period(Period::Months(1), false),
+        as_of.add_period(Period::Months(4), false),
+        OvernightAveraging::Compounded,
+    )
+    .expect("valid overnight future");
+    let fut_helper = DatedOvernightFutureRateHelper::try_with_policy(
+        fut,
+        as_of,
+        fixings,
+        FixingPolicy::default(),
+        dc.clone(),
+        100.0 * (1.0 - r0),
+        OvernightFutureConvexity::HullWhite {
+            mean_reversion: 0.05,
+            sigma: 0.008,
+        },
+    )
+    .expect("valid overnight future rate helper");
+    let helpers: Vec<Arc<dyn MultiCurveHelper>> = vec![
+        Arc::new(fut_helper),
+        Arc::new(SingleCurveMultiAdapter::from_owned(
+            0,
+            OisSwapInstrument {
+                start: as_of,
+                end: as_of.add_period(Period::Years(1), false),
+                fixed_rate: r0,
+                frequency: Frequency::Annual,
+                day_counter: dc.clone(),
+            },
+        )),
+        Arc::new(SingleCurveMultiAdapter::from_owned(
+            0,
+            OisSwapInstrument {
+                start: as_of,
+                end: as_of.add_period(Period::Years(2), false),
+                fixed_rate: r1,
+                frequency: Frequency::Annual,
+                day_counter: dc.clone(),
+            },
+        )),
+        Arc::new(
+            DiscountedIrsMultiHelper::new(
+                1,
+                0,
+                IrsSwapInstrument {
+                    start: as_of,
+                    end: as_of.add_period(Period::Years(1), false),
+                    fixed_rate: f0,
+                    frequency: Frequency::Annual,
+                    day_counter: dc.clone(),
+                },
+            )
+            .with_pillar_curve(1)
+            .with_float_leg(Frequency::Quarterly, dc.clone())
+            .with_curve_day_counter(dc.clone()),
+        ),
+        Arc::new(
+            DiscountedIrsMultiHelper::new(
+                1,
+                0,
+                IrsSwapInstrument {
+                    start: as_of,
+                    end: as_of.add_period(Period::Years(2), false),
+                    fixed_rate: f1,
+                    frequency: Frequency::Annual,
+                    day_counter: dc.clone(),
+                },
+            )
+            .with_pillar_curve(1)
+            .with_float_leg(Frequency::Quarterly, dc.clone())
+            .with_curve_day_counter(dc.clone()),
+        ),
+    ];
+    let mc_sys = MultiCurveSystem::from_helpers_with_options(
+        as_of,
+        2,
+        &helpers,
+        &GlobalBootstrapOptions {
+            accuracy: 1e-12,
+            ..GlobalBootstrapOptions::default()
+        },
+    )
+    .expect("multi-curve system bootstrap");
+    let (mc_val, _, mc_gamma) = mc_sys
+        .try_value_par_dv01_and_gamma(|nodes| nodes[1] * nodes[4])
+        .expect("multi-curve global Hessian");
+    let mc_gamma_trace: f64 = (0..mc_gamma.nrows()).map(|i| mc_gamma[(i, i)]).sum();
+
+    // 2. 1-Factor Markov Functional (Hunt-Kennedy-Pelsser) smile calibration
+    let null_cal = Arc::new(BitsetCalendar::null_calendar());
+    let ibor_6m = Arc::new(
+        RateIndex::ibor(
+            "CleanIbor6M",
+            Period::Months(6),
+            Arc::clone(&null_cal),
+            0,
+            BusinessDayConvention::Unadjusted,
+            false,
+            dc.clone(),
+        )
+        .expect("valid IBOR index"),
+    );
+    let swap_idx = DatedSwapIndex::new(
+        DatedSwapIndexTerms {
+            family_name: "CleanSwap1Y".into(),
+            tenor: Period::Years(2),
+            fixing_days: 0,
+            fixing_calendar: Arc::clone(&null_cal),
+            fixed_leg_tenor: Period::Years(1),
+            fixed_leg_convention: BusinessDayConvention::Unadjusted,
+            fixed_leg_clock: dc.clone(),
+            ibor_index: ibor_6m,
+            forecast: IborCouponForecast::AtPar,
+        },
+        vec![],
+    )
+    .expect("valid swap index");
+    let mf_exp1 = as_of.add_period(Period::Years(1), false);
+    let mf_exp2 = as_of.add_period(Period::Years(2), false);
+    let mf_smile = MfSmileSource::flat_black((0.18 + 0.25 * eq_vol).clamp(0.05, 0.60));
+    let mf = DatedMarkovFunctional::from_swaption_smiles(
+        &flat_ois,
+        dc.clone(),
+        0.02,
+        vec![mf_exp1],
+        vec![0.010, 0.012],
+        &[
+            (mf_exp1, Period::Years(2), mf_smile.clone()),
+            (mf_exp2, Period::Years(1), mf_smile),
+        ],
+        &swap_idx,
+        MfModelSettings::default()
+            .with_y_grid_points(8)
+            .with_y_std_devs(6.0)
+            .with_gauss_hermite_points(12)
+            .with_smile_pretreatment(MfSmilePretreatment::None)
+            .with_payoff_extrapolation(MfPayoffExtrapolation::Cubic),
+    )
+    .expect("MarkovFunctional calibration");
+    let mf_zb = mf.zerobond(1.0, 2.0, 0.0).expect("MF zero bond");
+
+    // 3. Andreasen-Huge arbitrage-free forward-PDE local volatility calibration
+    let ah_quotes = [
+        AndreasenHugeQuote::from_timed_vol(0.5, spot * 0.90, eq_vol + 0.02),
+        AndreasenHugeQuote::from_timed_vol(0.5, spot, eq_vol),
+        AndreasenHugeQuote::from_timed_vol(0.5, spot * 1.10, eq_vol + 0.01),
+        AndreasenHugeQuote::from_timed_vol(1.0, spot * 0.90, eq_vol + 0.015),
+        AndreasenHugeQuote::from_timed_vol(1.0, spot, eq_vol + 0.005),
+        AndreasenHugeQuote::from_timed_vol(1.0, spot * 1.10, eq_vol + 0.012),
+    ];
+    let ah_cal = AndreasenHugeCalibration::calibrate(
+        &ah_quotes,
+        spot,
+        Arc::new(FlatForwardCurve::new(as_of, r0)),
+        Arc::new(FlatForwardCurve::new(as_of, 0.01)),
+        dc.clone(),
+        AndreasenHugeConfig {
+            n_grid_points: 32,
+            max_iterations: 40,
+            ..AndreasenHugeConfig::default()
+        },
+    )
+    .expect("Andreasen-Huge calibration");
+    let ah_call = ah_cal
+        .option_price(0.75, spot, true)
+        .expect("Andreasen-Huge option price");
+
+    // 4. Physically deliverable Treasury forward quality option
+    let deliv = as_of.add_days(180);
+    let bond1 = DatedFixedBond::try_new(
+        as_of,
+        vec![],
+        vec![DatedPrincipal {
+            payment_date: as_of.add_days(730),
+            face_repaid: 100.0,
+            amount: 100.0,
+        }],
+    )
+    .expect("valid deliverable bond 1");
+    let bond2 = DatedFixedBond::try_new(
+        as_of,
+        vec![],
+        vec![DatedPrincipal {
+            payment_date: as_of.add_days(1825),
+            face_repaid: 100.0,
+            amount: 100.0,
+        }],
+    )
+    .expect("valid deliverable bond 2");
+    let treas_fut = DatedTreasuryFuture::new(
+        as_of,
+        100_000.0,
+        vec![
+            TreasuryDeliverable {
+                bond_id: 1,
+                bond: bond1,
+                conversion_factor: 0.95,
+                delivery_dates: vec![deliv],
+            },
+            TreasuryDeliverable {
+                bond_id: 2,
+                bond: bond2,
+                conversion_factor: 0.80,
+                delivery_dates: vec![deliv],
+            },
+        ],
+    )
+    .expect("valid treasury future");
+    let gsr_treas =
+        DatedGsrModel::constant(as_of, dc.clone(), 0.08, 0.015, 10.0).expect("valid GSR model");
+    let prep_treas = PreparedTreasuryQuality::new(
+        &treas_fut,
+        &gsr_treas,
+        &flat_ois,
+        &dc,
+        deliv,
+        deliv,
+        TreasuryQualityMeasure::DeliveryForward,
+    )
+    .expect("prepared treasury quality");
+    let fair_treas = prep_treas
+        .fair_physical_forward(GaussianEnvelopeOptions {
+            abs_tolerance: 1e-6,
+            max_intervals: 256,
+        })
+        .expect("fair treasury forward")
+        .quote_100;
+
+    // 5. Dodgson-Kainth 1F LGM inflation model
+    let dk = DodgsonKainthModel::new(DodgsonKainthParams {
+        reference_date: as_of,
+        clock: dc.clone(),
+        nominal: DkNominalParam::hull_white_constant(0.01, 0.05),
+        step_dates: vec![],
+        alphas_i: vec![0.008 + 0.05 * bump_abs],
+        kappa_i: 0.06,
+        rho_nominal_inflation: 0.25,
+    })
+    .expect("valid Dodgson-Kainth model");
+    let dk_var = dk.cpi_variance(0.0, 2.0, 2.25).expect("DK CPI variance");
+    let dk_lag = dk
+        .cpi_payment_lag_log_adjustment(0.0, 2.0, 2.25)
+        .expect("DK lag adjustment");
+
+    // 6. Dated fixed-rate bond option
+    let bond_spec = DatedFixedBondSpec::from(FixedRateBondSpec::new(
+        as_of,
+        as_of.add_period(Period::Years(5), false),
+        0.045,
+        Frequency::Semiannual,
+        100.0,
+        Arc::new(BitsetCalendar::us_government_bond()),
+        BusinessDayConvention::Following,
+        DayCounter::ActActIsda,
+    ));
+    let bond_opt_expiry = as_of.add_period(Period::Months(6), false);
+    let bond_opt_settle = bond_opt_expiry.add_days(2);
+    let bond_opt_npv = DatedBondOption::try_from_spec(
+        &bond_spec,
+        bond_opt_expiry,
+        bond_opt_settle,
+        99.5,
+        BondOptionStrikeType::CleanPrice,
+        true,
+        100.0,
+    )
+    .expect("valid bond option")
+    .price(
+        &flat_ois,
+        &dc,
+        BondOptionVolQuote::ForwardPriceBlack {
+            vol: 0.065 + 0.1 * bump_abs,
+            shift: 0.0,
+        },
+        0.0015,
+    )
+    .expect("bond option price")
+    .npv;
+
+    mc_val
+        + 1e-3 * mc_gamma_trace
+        + mf_zb
+        + 0.1 * ah_call
+        + 0.01 * fair_treas
+        + 100.0 * (dk_var + dk_lag)
+        + bond_opt_npv
+}
+
+pub(super) fn cross_asset_cam_amc_xva_savine_dsl_dag_live_metric(
+    m: &MarketSnapshot,
+    credit_bump: f64,
+) -> f64 {
+    use ql_curves::{
+        FixingPolicy, FlatForwardCurve, GlobalBootstrapOptions, IndexFixings, RateIndex,
+        SwapValuationDates,
+    };
+    use ql_exotics::{AnalyticHolderExtensibleOptionEngine, HolderExtensibleOptionSpec};
+    use ql_instruments::SwapType;
+    use ql_models::{CrossAssetModel, FxBsComponent, IrLgm1fParametrization};
+    use ql_portfolio::{
+        MultiCurveGroupSpec, MultiCurveInstrument, MultiCurveMarketSnapshot,
+        MultiCurvePortfolioDag, MultiCurveTrade,
+    };
+    use ql_rates::{BgsPrepaymentModel, DatedBalanceGuaranteedSwap, DatedGsrModel, LgmBgsEngine};
+    use ql_scripting::{
+        HistoricalFixings, ScriptDomainEnv, compile_dsl_fuzzy, evaluate_compiled_dsl_path,
+        fold_constant_conditions, parse_script_dsl,
+    };
+    use ql_time::{
+        BitsetCalendar, BusinessDayConvention, DateGenerationRule, DayCounter, Frequency, Period,
+        ScheduleBuilder,
+    };
+    use ql_xva::{
+        BermudanSettlement, BilateralFundingSpec, CamAmcBasisKind, CamAmcBermudanSwaption,
+        CamAmcCubeConfig, CamFxForward, CamMarketData, CamNettingTrade, CamPathGenerator,
+        CamVanillaSwap, CrossAssetAmcCubeEngine, XvaCloseOutConvention, compute_cam_numeraire_xva,
+    };
+    use std::sync::Arc;
+
+    let as_of = m.ref_date;
+    let dc = DayCounter::Act365Fixed;
+    let r_usd = finite_clamp(m.ois_quotes[0], 0.002, 0.20, 0.02);
+    let r_usd_2y = finite_clamp(m.ois_quotes[1], 0.002, 0.20, 0.021);
+    let r_eur = (r_usd - 0.010).clamp(0.002, 0.20);
+    let r_eur_2y = (r_usd_2y - 0.010).clamp(0.002, 0.20);
+    let spot = finite_clamp(m.eq_spot, 15.0, 10_000.0, 100.0);
+    let eq_vol = finite_clamp(m.eq_vol, 0.05, 0.80, 0.20);
+    let fx_spot = (1.08 + 0.0005 * (spot - 100.0)).clamp(0.5, 2.5);
+    let fx_vol = (0.10 + 0.15 * eq_vol).clamp(0.03, 0.60);
+    let cpty_hazard = finite_clamp(0.02 + credit_bump, 0.001, 0.50, 0.02);
+
+    // 1. 2-currency CrossAssetModel + CrossAssetAmcCubeEngine (32 paths, 16 train paths)
+    let usd_curve = FlatForwardCurve::new(as_of, r_usd);
+    let eur_curve = FlatForwardCurve::new(as_of, r_eur);
+    let ir_usd = IrLgm1fParametrization::from_lgm_constant(0.03, 0.009).expect("USD LGM");
+    let ir_eur = IrLgm1fParametrization::from_lgm_constant(0.025, 0.008).expect("EUR LGM");
+    let fx_comp = FxBsComponent::constant(fx_spot, fx_vol).expect("FX BS");
+    let corr = vec![
+        vec![1.0, 0.30, -0.15],
+        vec![0.30, 1.0, 0.20],
+        vec![-0.15, 0.20, 1.0],
+    ];
+    let cam = CrossAssetModel::try_ir_fx(vec![ir_usd, ir_eur], vec![fx_comp], corr)
+        .expect("valid 2-ccy CAM");
+    let cam_mkt = CamMarketData::from_ir_curves(vec![&usd_curve, &eur_curve]);
+    let cam_trades = vec![
+        CamNettingTrade::VanillaSwap(CamVanillaSwap {
+            ccy_idx: 0,
+            notional: 100_000.0,
+            fixed_rate: r_usd + 0.002,
+            start_time: 0.0,
+            payment_times: vec![0.5, 1.0, 1.5],
+            accruals: vec![0.5, 0.5, 0.5],
+            is_payer: true,
+        }),
+        CamNettingTrade::FxForward(CamFxForward::from_strike(
+            1,
+            80_000.0,
+            fx_spot * 1.01,
+            1.5,
+            true,
+        )),
+        CamNettingTrade::AmcBermudanSwaption(CamAmcBermudanSwaption {
+            ccy_idx: 0,
+            notional: 50_000.0,
+            fixed_rate: r_usd,
+            exercise_times: vec![0.5, 1.0],
+            swap_start_times: None,
+            payment_times: vec![1.0, 1.5],
+            accruals: vec![0.5, 0.5],
+            is_payer: true,
+            settlement: BermudanSettlement::Physical,
+            exercise_half_width: 0.0,
+        }),
+    ];
+    let exp_grid = [0.5, 1.0, 1.5];
+    let amc_engine = CrossAssetAmcCubeEngine::new(
+        CamAmcCubeConfig::default()
+            .with_paths(32, 16)
+            .with_seeds(150, 151)
+            .with_path_generator(CamPathGenerator::PhiloxAntithetic)
+            .with_regression(CamAmcBasisKind::Chebyshev, 2, 1e-6),
+    );
+    let cube_out = amc_engine
+        .simulate_single_netting_set(&cam, &cam_mkt, &cam_trades, &exp_grid)
+        .expect("CAM AMC simulation");
+    let cpty_surv: Vec<f64> = exp_grid.iter().map(|&t| (-cpty_hazard * t).exp()).collect();
+    let own_surv: Vec<f64> = exp_grid.iter().map(|&t| (-0.01 * t).exp()).collect();
+    let xva_rep = compute_cam_numeraire_xva(
+        &cube_out,
+        None,
+        &cpty_surv,
+        &own_surv,
+        &BilateralFundingSpec {
+            lgd_counterparty: 0.60,
+            lgd_own: 0.60,
+            funding_borrow_spread: 0.008,
+            funding_lend_spread: 0.003,
+            collateral_pay_spread: 0.001,
+            collateral_rec_spread: 0.001,
+            close_out: XvaCloseOutConvention::RiskFree,
+        },
+    )
+    .expect("CAM numeraire XVA");
+
+    // 2. Savine DSL parse + constant-condition domain folding + smooth fuzzy path eval
+    let dsl_src = r#"
+        var cpn = 0.0;
+        event 1.0 {
+            if (spot(0) >= 10.0) {
+                cpn = 1.0 + 0.02 * max(spot(0) - 95.0, 0.0);
+            } else {
+                cpn = 0.0;
+            }
+            pay_ccy(cpn, 0, 1.0);
+            pay_ccy(0.5 * smooth_step(spot(0), 100.0, 8.0), 1, 1.0);
+        }
+    "#;
+    let parsed_dsl = parse_script_dsl(dsl_src).expect("valid Savine DSL");
+    let env = ScriptDomainEnv::single_asset(30.0, 250.0)
+        .expect("valid DSL domain")
+        .with_half_width(2.0);
+    let folded_dsl = fold_constant_conditions(&parsed_dsl, &env).expect("DSL folding");
+    let compiled_dsl = compile_dsl_fuzzy(&folded_dsl.program, 2.0, HistoricalFixings::default())
+        .expect("compiled folded DSL");
+    let dsl_val =
+        evaluate_compiled_dsl_path(&compiled_dsl, &[spot], &[r_usd, r_eur], &[1.0, fx_spot])
+            .expect("DSL path evaluation")
+            .domestic_total;
+
+    // 3. MultiCurvePortfolioDag compact 2-currency book
+    let opts = GlobalBootstrapOptions {
+        accuracy: 1e-12,
+        ..GlobalBootstrapOptions::default()
+    };
+    let usd_grp = MultiCurveGroupSpec::new("USD_OIS", 1)
+        .with_options(opts.clone())
+        .with_instrument(
+            MultiCurveInstrument::OisSwap {
+                curve_idx: 0,
+                start: as_of,
+                end: as_of.add_period(Period::Years(1), false),
+                frequency: Frequency::Annual,
+                day_counter: dc.clone(),
+            },
+            r_usd,
+        )
+        .with_instrument(
+            MultiCurveInstrument::OisSwap {
+                curve_idx: 0,
+                start: as_of,
+                end: as_of.add_period(Period::Years(2), false),
+                frequency: Frequency::Annual,
+                day_counter: dc.clone(),
+            },
+            r_usd_2y,
+        );
+    let eur_grp = MultiCurveGroupSpec::new("EUR_OIS", 1)
+        .with_options(opts)
+        .with_instrument(
+            MultiCurveInstrument::OisSwap {
+                curve_idx: 0,
+                start: as_of,
+                end: as_of.add_period(Period::Years(1), false),
+                frequency: Frequency::Annual,
+                day_counter: dc.clone(),
+            },
+            r_eur,
+        )
+        .with_instrument(
+            MultiCurveInstrument::OisSwap {
+                curve_idx: 0,
+                start: as_of,
+                end: as_of.add_period(Period::Years(2), false),
+                frequency: Frequency::Annual,
+                day_counter: dc.clone(),
+            },
+            r_eur_2y,
+        );
+    let mc_snap = MultiCurveMarketSnapshot {
+        ref_date: as_of,
+        curve_groups: vec![usd_grp, eur_grp],
+        fx_spots: vec![fx_spot],
+        ir_lgm_alphas: vec![0.009, 0.008],
+        ir_lgm_reversions: vec![0.03, 0.025],
+        fx_vols: vec![fx_vol],
+        correlations: vec![0.30, -0.15, 0.20],
+        eq_spots: vec![spot],
+        eq_vols: vec![eq_vol],
+    };
+    let dag_trades = vec![
+        MultiCurveTrade::domestic_ois_swap(
+            1,
+            10_000.0,
+            r_usd + 0.001,
+            as_of,
+            as_of.add_period(Period::Months(18), false),
+            Frequency::Semiannual,
+            dc.clone(),
+            SwapType::Payer,
+        ),
+        MultiCurveTrade::FxForward {
+            id: 2,
+            dom_curve_group: 0,
+            dom_disc_curve_idx: 0,
+            for_curve_group: 1,
+            for_disc_curve_idx: 0,
+            fx_index: 0,
+            foreign_notional: 10_000.0,
+            strike_rate: fx_spot * 1.005,
+            maturity_date: as_of.add_period(Period::Years(1), false),
+            curve_dc: dc.clone(),
+            long_foreign: true,
+        },
+    ];
+    let mut dag = MultiCurvePortfolioDag::new();
+    let dag_summary = dag
+        .evaluate_portfolio(&dag_trades, &mc_snap)
+        .expect("MultiCurvePortfolioDag evaluation");
+
+    // 4. Dated Balance-Guaranteed Swap (Flexi-BGS) with lightweight 2D LGM Bellman grid
+    let null_cal = Arc::new(BitsetCalendar::null_calendar());
+    let ibor_6m = Arc::new(
+        RateIndex::ibor(
+            "CleanIbor6M",
+            Period::Months(6),
+            Arc::clone(&null_cal),
+            0,
+            BusinessDayConvention::Unadjusted,
+            false,
+            dc.clone(),
+        )
+        .expect("valid IBOR index"),
+    );
+    let bgs_sched = ScheduleBuilder::new(
+        as_of,
+        as_of.add_period(Period::Years(2), false),
+        Period::Months(6),
+        Arc::clone(&null_cal),
+    )
+    .convention(BusinessDayConvention::Unadjusted)
+    .termination_convention(BusinessDayConvention::Unadjusted)
+    .rule(DateGenerationRule::Forward)
+    .try_build()
+    .expect("valid BGS schedule");
+    let n_per = bgs_sched.dates().len() - 1;
+    let fix_6m = IndexFixings::empty(&ibor_6m);
+    let idx_mkt = ql_instruments::IndexMarket {
+        as_of,
+        history: &fix_6m,
+        policy: FixingPolicy::default(),
+        forward: &usd_curve,
+        curve_clock: &dc,
+    };
+    let bgs_gsr =
+        DatedGsrModel::constant(as_of, dc.clone(), 0.03, 0.011, 5.0).expect("valid BGS GSR");
+    let bgs = DatedBalanceGuaranteedSwap::from_schedule(
+        &bgs_sched,
+        SwapType::Receiver,
+        ibor_6m,
+        r_usd + 0.012,
+        &dc,
+        1_000.0,
+        vec![0.04; n_per],
+        &vec![200.0; n_per],
+        &vec![1_000.0; n_per],
+        BgsPrepaymentModel::new(0.045, 0.04, 0.25, 35.0).expect("valid prepayment model"),
+    )
+    .expect("valid BGS");
+    let bgs_npv = bgs
+        .price(
+            &LgmBgsEngine {
+                state_points: 11,
+                std_devs: 5.5,
+                gh_order: 8,
+                balance_points: 9,
+                band_smoothing: 1e-4,
+            },
+            &bgs_gsr,
+            &idx_mkt,
+            &usd_curve,
+            &dc,
+            SwapValuationDates::at(as_of),
+        )
+        .expect("BGS valuation")
+        .npv;
+
+    // 5. Longstaff (1990) Holder-Extensible European Option
+    let ext_val =
+        AnalyticHolderExtensibleOptionEngine::price_details(&HolderExtensibleOptionSpec {
+            spot,
+            first_strike: 100.0,
+            second_strike: 105.0,
+            extension_fee: 1.5,
+            first_expiry: 0.5,
+            second_expiry: 1.5,
+            rate: r_usd,
+            div_yield: 0.01,
+            vol: eq_vol,
+            is_call: true,
+        })
+        .expect("holder-extensible valuation")
+        .npv;
+
+    1e-3 * xva_rep.bilateral.total_xva
+        + dsl_val
+        + 1e-3 * dag_summary.total_npv
+        + 1e-2 * bgs_npv
+        + ext_val
+}

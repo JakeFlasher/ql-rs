@@ -1,0 +1,1440 @@
+use ql_ad::{ArenaTape, Dual, Dual2, Real, TapeScope, TapeVar};
+use ql_scripting::*;
+
+fn assert_round_trip(src: &str) -> ScriptDslProgram {
+    let prog = parse_script_dsl(src).expect("DSL source should parse");
+    let formatted = format_script_dsl(&prog);
+    let reparsed = parse_script_dsl(&formatted).expect("formatted DSL should re-parse");
+    assert_eq!(reparsed, prog, "AST mismatch after format -> parse");
+    assert_eq!(
+        format_script_dsl(&reparsed),
+        formatted,
+        "formatter must be idempotent"
+    );
+    prog
+}
+
+#[test]
+fn round_trip_parser_and_formatter_across_exotic_families() {
+    // 1. Seasoned + live arithmetic Asian call option (with // and # comments)
+    let asian_src = r#"
+        // Seasoned Asian call with one historical observation and two live dates
+        var running_sum = 0.0;
+
+        event 0.5 {
+            # Add seasoned fixing t <= 0 and first live spot()
+            running_sum = hist(0, -0.25, 98.0) + spot();
+        }
+
+        event 1.0 {
+            running_sum = running_sum + spot(0);
+            pay(100.0 * max(running_sum / 3.0 - 100.0, 0.0), 1.0);
+        }
+    "#;
+    let asian_prog = assert_round_trip(asian_src);
+    assert_eq!(asian_prog.num_assets(), 1);
+    assert_eq!(asian_prog.num_currencies(), 1);
+
+    // Compare purely live 2-step Asian call against ScriptedProduct::asian_call
+    let live_asian_src = r#"
+        var acc = 0.0;
+        event 0.5 {
+            acc = spot();
+        }
+        event 1.0 {
+            acc = acc + spot(0);
+            pay(10.0 * max(acc / 2.0 - 100.0, 0.0), 1.0);
+        }
+    "#;
+    let live_asian = assert_round_trip(live_asian_src);
+    let ref_asian =
+        BytecodeProgram::compile(&ScriptedProduct::asian_call(vec![0.5, 1.0], 100.0, 10.0));
+    let mut vm_vars = vec![0.0; ref_asian.num_vars];
+    let mut vm_stack = Vec::new();
+    let spots = [104.0, 112.0];
+    let rate = 0.03;
+    let ref_pv = ref_asian.eval_path(&spots, rate, &mut vm_vars, &mut vm_stack);
+    let dsl_pv = evaluate_dsl_generic(&live_asian, 0.0, None, &spots, &[rate], &[])
+        .unwrap()
+        .domestic_total;
+    assert!(
+        (dsl_pv - ref_pv).abs() < 1e-12,
+        "dsl={dsl_pv}, ref={ref_pv}"
+    );
+
+    // 2. Two-asset Worst-of Phoenix Autocallable with memory coupon & knock-in put
+    let phoenix_src = r#"
+        var memory_cpn = 0.0;
+
+        event 0.5 {
+            if (min(spot(0), spot(1)) >= 80.0) {
+                pay(100.0 * (0.04 + memory_cpn), 0.5);
+                memory_cpn = 0.0;
+            } else {
+                memory_cpn = memory_cpn + 0.04;
+            }
+            autocall(min(spot(0), spot(1)), 105.0, 2.0, 100.0, 0.5);
+        }
+
+        event 1.0 {
+            if (spot(0) >= 80.0 && spot(1) >= 80.0) {
+                pay(100.0 * (0.04 + memory_cpn), 1.0);
+            } else {
+                if (not (min(spot(0), spot(1)) >= 65.0)) {
+                    pay(100.0 * (min(spot(0), spot(1)) / 100.0), 1.0);
+                } else {
+                    pay(100.0, 1.0);
+                }
+            }
+        }
+    "#;
+    let phoenix_prog = assert_round_trip(phoenix_src);
+    assert_eq!(phoenix_prog.num_assets(), 2);
+
+    // 3. Target Redemption Note (TARN) matching ScriptedProduct::tarn
+    let tarn_src = r#"
+        var accrued = 0.0;
+        var coupon = 0.0;
+
+        event 0.5 {
+            coupon = min(max(spot(0) - 100.0, 0.0), max(5.0 - accrued, 0.0));
+            pay(1.0 * coupon, 0.5);
+            accrued = accrued + coupon;
+            autocall(accrued + 0.5, 5.0, 0.5, 1.0, 0.5);
+        }
+
+        event 1.0 {
+            coupon = min(max(spot(0) - 100.0, 0.0), max(5.0 - accrued, 0.0));
+            pay(1.0 * coupon, 1.0);
+            accrued = accrued + coupon;
+            autocall(accrued + 0.5, 5.0, 0.5, 1.0, 1.0);
+        }
+
+        event 1.5 {
+            coupon = min(max(spot(0) - 100.0, 0.0), max(5.0 - accrued, 0.0));
+            pay(1.0 * coupon, 1.5);
+            accrued = accrued + coupon;
+            autocall(accrued + 0.5, 5.0, 0.5, 1.0, 1.5);
+        }
+    "#;
+    let tarn_prog = assert_round_trip(tarn_src);
+    let tarn_compiled =
+        lower_to_compiled_multi_asset(&tarn_prog, &ScriptLoweringConfig::new(0.5, 0.0)).unwrap();
+    let tarn_pv = tarn_compiled.eval_path(&[110.0, 110.0, 110.0]).unwrap();
+    assert!((tarn_pv - 6.0).abs() < 1e-12, "tarn_pv={tarn_pv}");
+
+    // 4. Snowball structured note with barrier(), smooth_step(), fixing(), and unary negation
+    let snowball_src = r#"
+        var cpn_rate = 0.03;
+        var floor_adj = -0.01;
+
+        event 0.5 {
+            if (spot(0) >= 85.0 and spot(0) <= 120.0) {
+                cpn_rate = cpn_rate + 0.015 * barrier(spot(0), 90.0, 2.5);
+            } else {
+                cpn_rate = max(0.0, -floor_adj * smooth_step(spot(0), fixing(0, 0) * 0.9, 2.0));
+            }
+            pay(1000.0 * cpn_rate, 0.5);
+        }
+
+        event 1.0 {
+            if (!(spot(0) < 85.0 || spot(0) > 125.0)) {
+                cpn_rate = cpn_rate + 0.02 * smooth_step(spot(0), fixing(0, 0), 3.0);
+            }
+            pay(1000.0 * (1.0 + cpn_rate), 1.0);
+        }
+    "#;
+    let _ = assert_round_trip(snowball_src);
+
+    // 5. Multi-currency range accrual (USD = 0, EUR = 1, GBP = 2)
+    let mccy_src = r#"
+        var usd_days = 0.0;
+        var eur_days = 0.0;
+
+        event 0.5 {
+            if (spot(0) > 95.0 and spot(0) < 110.0) {
+                usd_days = usd_days + 0.5;
+            }
+            if (spot(1) >= 90.0 and spot(1) <= 115.0) {
+                eur_days = eur_days + 0.5;
+            }
+            pay_ccy(50.0 * eur_days, 1, 0.5);
+        }
+
+        event 1.0 {
+            pay(100.0 * usd_days, 1.0);
+            pay_ccy(75.0 * eur_days, 1, 1.0);
+            pay_ccy(25.0 * barrier(spot(2), 100.0, 2.0), 2, 1.0);
+        }
+    "#;
+    let mccy_prog = assert_round_trip(mccy_src);
+    assert_eq!(mccy_prog.num_assets(), 3);
+    assert_eq!(mccy_prog.num_currencies(), 3);
+
+    // Programmatic AST associativity & unary negation round-trip preservation
+    let manual_prog = ScriptDslProgram {
+        vars: vec![ScriptVarDecl {
+            name: "x".into(),
+            initial_value: -0.0,
+        }],
+        events: vec![DslEvent {
+            time: 0.25,
+            statements: vec![
+                DslStmt::Assign {
+                    var: 0,
+                    expr: DslExpr::Sub(
+                        Box::new(DslExpr::Add(
+                            Box::new(DslExpr::Const(1.0)),
+                            Box::new(DslExpr::Add(
+                                Box::new(DslExpr::Const(2.0)),
+                                Box::new(DslExpr::Const(3.0)),
+                            )),
+                        )),
+                        Box::new(DslExpr::Neg(Box::new(DslExpr::Const(4.0)))),
+                    ),
+                },
+                DslStmt::If {
+                    cond: DslCond::And(
+                        Box::new(DslCond::Or(
+                            Box::new(DslCond::Compare {
+                                lhs: DslExpr::Spot(0),
+                                op: CmpOp::Gt,
+                                rhs: DslExpr::Const(90.0),
+                            }),
+                            Box::new(DslCond::Compare {
+                                lhs: DslExpr::Var(0),
+                                op: CmpOp::Le,
+                                rhs: DslExpr::Const(10.0),
+                            }),
+                        )),
+                        Box::new(DslCond::And(
+                            Box::new(DslCond::Compare {
+                                lhs: DslExpr::Spot(0),
+                                op: CmpOp::Ge,
+                                rhs: DslExpr::Const(80.0),
+                            }),
+                            Box::new(DslCond::Compare {
+                                lhs: DslExpr::Spot(0),
+                                op: CmpOp::Lt,
+                                rhs: DslExpr::Const(150.0),
+                            }),
+                        )),
+                    ),
+                    then_body: vec![DslStmt::Pay {
+                        amount: DslExpr::Div(
+                            Box::new(DslExpr::Var(0)),
+                            Box::new(DslExpr::Mul(
+                                Box::new(DslExpr::Const(2.0)),
+                                Box::new(DslExpr::Const(5.0)),
+                            )),
+                        ),
+                        currency_index: 0,
+                        discount_time: 0.25,
+                    }],
+                    else_body: vec![],
+                },
+            ],
+        }],
+    };
+    let manual_text = format_script_dsl(&manual_prog);
+    assert_eq!(parse_script_dsl(&manual_text), Ok(manual_prog));
+}
+
+#[test]
+fn structured_syntax_errors_report_variants_and_spans() {
+    // 1. DuplicateVariable
+    let err = parse_script_dsl("var acc = 0.0;\nvar acc = 1.0;\nevent 1.0 { pay(acc, 1.0); }")
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ScriptParseError::DuplicateVariable {
+            span: ScriptSpan { line: 2, column: 5 },
+            name: "acc".into(),
+        }
+    );
+    assert_eq!(err.span(), ScriptSpan { line: 2, column: 5 });
+
+    // 2. InvalidEventOrder (equal, decreasing, and negative times)
+    let err =
+        parse_script_dsl("event 0.5 { pay(1.0, 0.5); }\nevent 0.5 { pay(1.0, 0.5); }").unwrap_err();
+    assert!(matches!(
+        err,
+        ScriptParseError::InvalidEventOrder {
+            span: ScriptSpan { line: 2, column: 7 },
+            ..
+        }
+    ));
+
+    let err = parse_script_dsl("event 1.0 { pay(1.0, 1.0); }\nevent 0.75 { pay(1.0, 0.75); }")
+        .unwrap_err();
+    assert!(matches!(err, ScriptParseError::InvalidEventOrder { .. }));
+
+    let err = parse_script_dsl("event -0.25 { pay(1.0, 0.0); }").unwrap_err();
+    assert!(matches!(err, ScriptParseError::InvalidEventOrder { .. }));
+
+    // 3. UnknownIdentifier (variable in expr, assignment target, and unknown function)
+    let err = parse_script_dsl("event 1.0 {\n    pay(missing_var + 1.0, 1.0);\n}").unwrap_err();
+    assert_eq!(
+        err,
+        ScriptParseError::UnknownIdentifier {
+            span: ScriptSpan { line: 2, column: 9 },
+            name: "missing_var".into(),
+        }
+    );
+
+    let err = parse_script_dsl("event 1.0 {\n    ghost = 1.0;\n}").unwrap_err();
+    assert_eq!(
+        err,
+        ScriptParseError::UnknownIdentifier {
+            span: ScriptSpan { line: 2, column: 5 },
+            name: "ghost".into(),
+        }
+    );
+
+    let err = parse_script_dsl("event 1.0 {\n    pay(foo(1.0), 1.0);\n}").unwrap_err();
+    assert_eq!(
+        err,
+        ScriptParseError::UnknownIdentifier {
+            span: ScriptSpan { line: 2, column: 9 },
+            name: "foo".into(),
+        }
+    );
+
+    // 4. UnterminatedBlock (`{` and `(`)
+    let err = parse_script_dsl("event 1.0 {\n    pay(10.0, 1.0);\n").unwrap_err();
+    assert_eq!(
+        err,
+        ScriptParseError::UnterminatedBlock {
+            span: ScriptSpan {
+                line: 1,
+                column: 11
+            },
+            delimiter: '{',
+        }
+    );
+
+    let err = parse_script_dsl("event 1.0 {\n    pay(10.0, 1.0\n").unwrap_err();
+    assert_eq!(
+        err,
+        ScriptParseError::UnterminatedBlock {
+            span: ScriptSpan { line: 2, column: 8 },
+            delimiter: '(',
+        }
+    );
+
+    // 5. InvalidNumber (malformed float, bad exponent, fractional index, negative half_width)
+    let err = parse_script_dsl("event 1.0 { pay(12.34.56, 1.0); }").unwrap_err();
+    assert!(matches!(err, ScriptParseError::InvalidNumber { .. }));
+
+    let err = parse_script_dsl("event 1.0 { pay(1e+, 1.0); }").unwrap_err();
+    assert!(matches!(err, ScriptParseError::InvalidNumber { .. }));
+
+    let err = parse_script_dsl("event 1.0 { pay(spot(1.5), 1.0); }").unwrap_err();
+    assert!(matches!(err, ScriptParseError::InvalidNumber { .. }));
+
+    let err =
+        parse_script_dsl("event 1.0 { pay(barrier(spot(0), 100.0, -1.0), 1.0); }").unwrap_err();
+    assert!(matches!(err, ScriptParseError::InvalidNumber { .. }));
+
+    // 6. ArityMismatch
+    for (bad_src, expected_callee) in [
+        ("event 1.0 { pay(spot(0, 1), 1.0); }", "spot"),
+        ("event 1.0 { pay(min(1.0), 1.0); }", "min"),
+        ("event 1.0 { pay(max(1.0, 2.0, 3.0), 1.0); }", "max"),
+        ("event 1.0 { pay(10.0); }", "pay"),
+        ("event 1.0 { pay_ccy(10.0, 1); }", "pay_ccy"),
+        ("event 1.0 { autocall(spot(0), 100.0); }", "autocall"),
+    ] {
+        let err = parse_script_dsl(bad_src).unwrap_err();
+        match err {
+            ScriptParseError::ArityMismatch { callee, .. } => {
+                assert_eq!(callee, expected_callee);
+            }
+            other => panic!("expected ArityMismatch for `{bad_src}`, got {other:?}"),
+        }
+    }
+
+    // 7. UnexpectedToken (missing semicolon / missing comparator)
+    let err = parse_script_dsl("event 1.0 {\n    pay(10.0, 1.0)\n}").unwrap_err();
+    assert!(matches!(err, ScriptParseError::UnexpectedToken { .. }));
+
+    let err = parse_script_dsl("event 1.0 {\n    if (spot(0)) { pay(1.0, 1.0); }\n}").unwrap_err();
+    assert!(matches!(err, ScriptParseError::UnexpectedToken { .. }));
+}
+
+#[test]
+fn domain_analysis_interval_propagation_and_division_guards() {
+    // Unguarded division whose denominator straddles 0.0 must be rejected
+    let unguarded = parse_script_dsl(
+        r#"
+        event 1.0 {
+            pay(100.0 / (spot(0) - 100.0), 1.0);
+        }
+        "#,
+    )
+    .unwrap();
+    let env = ScriptDomainEnv::single_asset(80.0, 120.0).unwrap();
+    let err = analyze_script_domains(&unguarded, &env).unwrap_err();
+    assert_eq!(
+        err,
+        ScriptDomainError::DivisionByZeroInterval {
+            lo: -20.0,
+            hi: 20.0,
+        }
+    );
+
+    // Guarding via max(..., 0.5) keeps denominator in [0.5, 20.0] -> accepted
+    let max_guarded = parse_script_dsl(
+        r#"
+        event 1.0 {
+            pay(100.0 / max(spot(0) - 100.0, 0.5), 1.0);
+        }
+        "#,
+    )
+    .unwrap();
+    let rep_max = analyze_script_domains(&max_guarded, &env).unwrap();
+    assert!(rep_max.undiscounted_payoff_bounds[0].lo <= 5.0 + 1e-12);
+    assert!(rep_max.undiscounted_payoff_bounds[0].hi >= 200.0 - 1e-12);
+
+    // Guarding via conditional `if (spot(0) >= 110.0)` with half_width = 2.0:
+    // active fuzzy branch has spot(0) >= 108.0 -> spot(0) - 100.0 in [8.0, 20.0] -> accepted!
+    let branch_guarded = parse_script_dsl(
+        r#"
+        var ratio = 0.0;
+        event 1.0 {
+            if (spot(0) >= 110.0) {
+                ratio = 100.0 / (spot(0) - 100.0);
+            } else {
+                ratio = -5.0;
+            }
+            pay(ratio, 1.0);
+        }
+        "#,
+    )
+    .unwrap();
+    let env_hw2 = ScriptDomainEnv::single_asset(80.0, 120.0)
+        .unwrap()
+        .with_half_width(2.0);
+    let rep_branch = analyze_script_domains(&branch_guarded, &env_hw2).unwrap();
+    // Join of then=[5.0, 12.5] and else=[-5.0, -5.0] is [-5.0, 12.5]
+    assert!((rep_branch.final_var_bounds[0].lo - (-5.0)).abs() < 1e-12);
+    assert!((rep_branch.final_var_bounds[0].hi - 12.5).abs() < 1e-12);
+
+    // Even at spot = 100.0 (where unguarded denominator would be 0), both evaluators stay finite!
+    let compiled_ssa =
+        lower_to_compiled_multi_asset(&branch_guarded, &ScriptLoweringConfig::new(2.0, 0.0))
+            .unwrap();
+    assert!((compiled_ssa.eval_path(&[100.0]).unwrap() - (-5.0)).abs() < 1e-12);
+    let generic_at_100 =
+        evaluate_dsl_generic(&branch_guarded, 2.0, None, &[100.0], &[], &[]).unwrap();
+    assert!((generic_at_100.domestic_total - (-5.0)).abs() < 1e-12);
+
+    // If half_width = 15.0, the fuzzy band of `spot(0) >= 110.0` extends down to 95.0,
+    // so `spot(0) - 100.0` straddles 0.0 while w > 0 -> rejected!
+    let env_hw15 = ScriptDomainEnv::single_asset(80.0, 120.0)
+        .unwrap()
+        .with_half_width(15.0);
+    assert!(matches!(
+        analyze_script_domains(&branch_guarded, &env_hw15),
+        Err(ScriptDomainError::DivisionByZeroInterval { .. })
+    ));
+
+    // Lognormal k-sigma envelope soundness & MissingAssetDomain check
+    let spec = AssetDomainSpec::lognormal_envelope(100.0, 0.03, 0.01, 0.25, 2.0, 4.0).unwrap();
+    assert!(spec.bounds.lo > 0.0 && spec.bounds.lo < 100.0);
+    assert!(spec.bounds.hi > 100.0);
+
+    let two_asset_script = parse_script_dsl("event 1.0 { pay(spot(0) + spot(1), 1.0); }").unwrap();
+    let one_asset_env = ScriptDomainEnv::new(vec![spec]);
+    assert_eq!(
+        analyze_script_domains(&two_asset_script, &one_asset_env),
+        Err(ScriptDomainError::MissingAssetDomain {
+            asset: 1,
+            available: 1,
+        })
+    );
+}
+
+#[test]
+fn dead_branch_folding_eliminates_unreachable_branches_and_shrinks_ssa() {
+    let src = r#"
+        var bonus = 0.0;
+
+        event 0.5 {
+            if (spot(0) > 100.0) {
+                bonus = (spot(0) - 100.0) * 0.5;
+            } else {
+                bonus = (100.0 - spot(0)) * 2.0 + 999.0;
+            }
+
+            if (spot(0) <= 95.0) {
+                pay(500.0, 0.5);
+            } else {
+                pay(10.0, 0.5);
+            }
+        }
+
+        event 1.0 {
+            if (spot(0) >= 160.0) {
+                pay(bonus + 25.0, 1.0);
+            } else {
+                pay(bonus + 5.0, 1.0);
+            }
+        }
+    "#;
+    let prog = parse_script_dsl(src).unwrap();
+    let half_width = 2.0;
+    let env = ScriptDomainEnv::single_asset(120.0, 200.0)
+        .unwrap()
+        .with_half_width(half_width);
+
+    let report = analyze_script_domains(&prog, &env).unwrap();
+    assert_eq!(report.conditions.len(), 3);
+    assert_eq!(report.conditions[0].status, ConditionStatus::AlwaysTrue);
+    assert_eq!(report.conditions[1].status, ConditionStatus::AlwaysFalse);
+    assert_eq!(
+        report.conditions[2].status,
+        ConditionStatus::FuzzyBoundary {
+            margin_lo: -40.0,
+            margin_hi: 40.0,
+        }
+    );
+
+    let folded = fold_constant_conditions(&prog, &env).unwrap();
+    assert_eq!(folded.eliminated_branches, 2);
+    // Folded AST itself round-trips cleanly through formatter & parser
+    let _ = assert_round_trip(&format_script_dsl(&folded.program));
+
+    let cfg = ScriptLoweringConfig::new(half_width, 0.03);
+    let unpruned_ssa = lower_to_compiled_multi_asset(&prog, &cfg).unwrap();
+    let pruned_ssa = lower_to_compiled_multi_asset(&folded.program, &cfg).unwrap();
+    assert!(
+        pruned_ssa.instruction_count() < unpruned_ssa.instruction_count(),
+        "expected SSA instruction count to decrease: pruned={} vs unpruned={}",
+        pruned_ssa.instruction_count(),
+        unpruned_ssa.instruction_count()
+    );
+
+    let compiled_unpruned =
+        compile_dsl_fuzzy(&prog, half_width, HistoricalFixings::default()).unwrap();
+    let compiled_pruned =
+        compile_dsl_fuzzy(&folded.program, half_width, HistoricalFixings::default()).unwrap();
+
+    for path in [
+        [120.0, 125.0],
+        [135.0, 159.2],
+        [160.0, 160.5],
+        [185.0, 200.0],
+    ] {
+        let (pv_u, grad_u) = unpruned_ssa.eval_path_aad(&path).unwrap();
+        let (pv_p, grad_p) = pruned_ssa.eval_path_aad(&path).unwrap();
+        assert!((pv_u - pv_p).abs() < 1e-13, "pv_u={pv_u}, pv_p={pv_p}");
+        for j in 0..2 {
+            assert!(
+                (grad_u[j] - grad_p[j]).abs() < 1e-13,
+                "grad mismatch at {j}: {} vs {}",
+                grad_u[j],
+                grad_p[j]
+            );
+        }
+
+        let gen_u = evaluate_compiled_dsl_path(&compiled_unpruned, &path, &[0.03], &[])
+            .unwrap()
+            .domestic_total;
+        let gen_p = evaluate_compiled_dsl_path(&compiled_pruned, &path, &[0.03], &[])
+            .unwrap()
+            .domestic_total;
+        assert!((gen_u - pv_p).abs() < 1e-13);
+        assert!((gen_p - pv_p).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn fuzzy_if_conversion_converges_to_crisp_indicator_as_half_width_vanishes() {
+    let src = r#"
+        var mem = 0.0;
+
+        event 0.5 {
+            if (min(spot(0), spot(1)) >= 95.0) {
+                pay(5.0 + mem, 0.5);
+                mem = 0.0;
+            } else {
+                mem = mem + 5.0;
+            }
+            autocall(min(spot(0), spot(1)), 105.0, 0.0, 100.0, 0.5);
+        }
+
+        event 1.0 {
+            if (min(spot(0), spot(1)) >= 95.0) {
+                pay(105.0 + mem, 1.0);
+            } else {
+                pay(min(spot(0), spot(1)), 1.0);
+            }
+        }
+    "#;
+    let prog = parse_script_dsl(src).unwrap();
+    let rate = 0.02;
+
+    // Test paths strictly away from thresholds 95.0 and 105.0:
+    // Path A: step 0 worst-of = 96.2 (pays coupon 5, no autocall), step 1 worst-of = 94.1 (pays 94.1)
+    // Path B: step 0 worst-of = 93.8 (misses coupon, mem = 5), step 1 worst-of = 96.4 (pays 110)
+    // Path C: step 0 worst-of = 106.5 (pays coupon 5 + autocall 100 = 105, terminates)
+    let paths = [
+        (
+            [96.2, 102.0, 94.1, 99.0],
+            5.0 * (-0.02_f64 * 0.5).exp() + 94.1 * (-0.02_f64).exp(),
+        ),
+        ([93.8, 101.0, 96.4, 98.0], 110.0 * (-0.02_f64).exp()),
+        ([106.5, 110.0, 80.0, 80.0], 105.0 * (-0.02_f64 * 0.5).exp()),
+    ];
+
+    let widths = [8.0, 3.0, 1.0, 0.25, 1e-3, 0.0];
+    for (path, crisp_expected) in paths {
+        let mut prev_err = f64::INFINITY;
+        for hw in widths {
+            let ssa =
+                lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::new(hw, rate)).unwrap();
+            let ssa_pv = ssa.eval_path(&path).unwrap();
+            let gen_pv = evaluate_dsl_generic(&prog, hw, None, &path, &[rate], &[])
+                .unwrap()
+                .domestic_total;
+            assert!(
+                (ssa_pv - gen_pv).abs() < 1e-13,
+                "SSA vs generic mismatch at hw={hw}: {ssa_pv} vs {gen_pv}"
+            );
+            let err = (gen_pv - crisp_expected).abs();
+            assert!(
+                err <= prev_err + 1e-12,
+                "non-monotone convergence at hw={hw}: err={err}, prev_err={prev_err}"
+            );
+            prev_err = err;
+            if hw <= 1e-3 {
+                // Once half_width < min distance to barrier (0.9), C2 Hermite indicator is exact!
+                assert!(
+                    err < 1e-13,
+                    "expected exact convergence at hw={hw}, err={err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pathwise_greeks_dual_dual2_tapevar_match_central_fd_and_simd_aad() {
+    // Two-asset, two-event script exercising active fuzzy transitions, nested state muxing,
+    // boolean combinators (and / or / not), and smooth autocall survival weighting.
+    let src = r#"
+        var state_acc = 0.02;
+
+        event 0.5 {
+            if (spot(0) >= 100.0 and (spot(1) >= 98.0 or not (spot(0) < 103.0))) {
+                state_acc = state_acc + 0.002 * (spot(0) - 95.0) + 0.001 * spot(1);
+                pay(0.1 * spot(0) + state_acc, 0.5);
+            } else {
+                state_acc = state_acc + 0.0005 * spot(1);
+                pay(0.05 * spot(1), 0.5);
+            }
+            autocall(0.5 * (spot(0) + spot(1)), 102.0, 25.0, 1.5 + state_acc, 0.5);
+        }
+
+        event 1.0 {
+            if (spot(1) >= 101.0) {
+                pay(1.0 + state_acc + 0.01 * (spot(0) + spot(1)), 1.0);
+            } else {
+                pay(0.8 + 0.5 * state_acc + 0.008 * spot(0), 1.0);
+            }
+        }
+    "#;
+    let prog = parse_script_dsl(src).unwrap();
+    let half_width = 25.0;
+    let rate = 0.03;
+    let compiled_dsl = compile_dsl_fuzzy(&prog, half_width, HistoricalFixings::default()).unwrap();
+    let compiled_ssa =
+        lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::new(half_width, rate)).unwrap();
+
+    // Base point strictly inside all fuzzy transition bands so 1st and 2nd derivatives are non-trivial
+    let base: [f64; 4] = [101.5, 99.2, 103.4, 100.7];
+
+    // 1. Forward Dual<4>
+    let dual_spots: [Dual<4>; 4] = std::array::from_fn(|i| Dual::variable(base[i], i));
+    let dual_res =
+        evaluate_compiled_dsl_path(&compiled_dsl, &dual_spots, &[Dual::from_value(rate)], &[])
+            .unwrap()
+            .domestic_total;
+
+    // 2. Forward second-order Dual2<4>
+    let dual2_spots: [Dual2<4>; 4] = std::array::from_fn(|i| Dual2::variable(base[i], i));
+    let dual2_res =
+        evaluate_compiled_dsl_path(&compiled_dsl, &dual2_spots, &[Dual2::from_value(rate)], &[])
+            .unwrap()
+            .domestic_total;
+
+    // 3. Reverse TapeVar<f64> with Hessian enabled (and mandatory tape.clear()!)
+    let guard = TapeScope::guard_with_hessian();
+    let tape_spots: [TapeVar<f64>; 4] =
+        TapeScope::with_active(|t| std::array::from_fn(|i| t.input(base[i])));
+    let tape_out =
+        evaluate_compiled_dsl_path(&compiled_dsl, &tape_spots, &[TapeVar::from_f64(rate)], &[])
+            .unwrap()
+            .domestic_total;
+    let mut tape: ArenaTape<f64> = guard.stop().expect("active tape");
+    let (tape_val, tape_grad, tape_hess) = tape.value_grad_and_hessian(&tape_out, &tape_spots);
+    tape.clear();
+
+    // 4. CompiledMultiAssetScript zero-tape SSA reverse AAD
+    let (ssa_val, ssa_grad) = compiled_ssa.eval_path_aad(&base).unwrap();
+
+    assert!((dual_res.val - ssa_val).abs() < 1e-13);
+    assert!((dual2_res.val - ssa_val).abs() < 1e-13);
+    assert!((tape_val - ssa_val).abs() < 1e-13);
+
+    // 5. Central Finite Differences for 1st derivatives (h1 = 1e-4 at spot ~ 100 balances
+    // binary64 ULP rounding ~3e-11 and O(h^2) truncation ~2e-12) and 2nd derivatives (h2 = 2e-3)
+    let eval_f64 = |x: [f64; 4]| -> f64 {
+        evaluate_compiled_dsl_path(&compiled_dsl, &x, &[rate], &[])
+            .unwrap()
+            .domestic_total
+    };
+    let h1 = 1e-4;
+    for i in 0..4 {
+        let mut xp = base;
+        let mut xm = base;
+        xp[i] += h1;
+        xm[i] -= h1;
+        let fd_grad = (eval_f64(xp) - eval_f64(xm)) / (2.0 * h1);
+
+        assert!(
+            (dual_res.d[i] - fd_grad).abs() < 1e-10,
+            "Dual grad[{i}]={} vs FD={fd_grad}",
+            dual_res.d[i]
+        );
+        assert!(
+            (dual2_res.d1[i] - fd_grad).abs() < 1e-10,
+            "Dual2 grad[{i}]={} vs FD={fd_grad}",
+            dual2_res.d1[i]
+        );
+        assert!(
+            (tape_grad[i] - fd_grad).abs() < 1e-10,
+            "TapeVar grad[{i}]={} vs FD={fd_grad}",
+            tape_grad[i]
+        );
+        assert!(
+            (ssa_grad[i] - dual_res.d[i]).abs() < 1e-13,
+            "SSA reverse AAD grad[{i}]={} vs Dual={}",
+            ssa_grad[i],
+            dual_res.d[i]
+        );
+    }
+
+    // Second-derivative 4th-order central FD check (h2 = 1e-2 keeps both O(h^4) truncation
+    // and binary64 cancellation error < 1e-11 << 1e-10 across full 4x4 Hessian!)
+    let h2 = 1e-2;
+    let f0 = eval_f64(base);
+    for i in 0..4 {
+        for j in 0..4 {
+            let fd_hess = if i == j {
+                let mut xp1 = base;
+                let mut xm1 = base;
+                let mut xp2 = base;
+                let mut xm2 = base;
+                xp1[i] += h2;
+                xm1[i] -= h2;
+                xp2[i] += 2.0 * h2;
+                xm2[i] -= 2.0 * h2;
+                (-eval_f64(xp2) + 16.0 * eval_f64(xp1) - 30.0 * f0 + 16.0 * eval_f64(xm1)
+                    - eval_f64(xm2))
+                    / (12.0 * h2 * h2)
+            } else {
+                let step = |si: f64, sj: f64| {
+                    let mut x = base;
+                    x[i] += si * h2;
+                    x[j] += sj * h2;
+                    eval_f64(x)
+                };
+                let d1 = (step(1.0, 1.0) - step(1.0, -1.0) - step(-1.0, 1.0) + step(-1.0, -1.0))
+                    / (4.0 * h2 * h2);
+                let d2 = (step(2.0, 2.0) - step(2.0, -2.0) - step(-2.0, 2.0) + step(-2.0, -2.0))
+                    / (16.0 * h2 * h2);
+                (4.0 * d1 - d2) / 3.0
+            };
+            assert!(
+                (dual2_res.d2[i][j] - fd_hess).abs() < 1e-10,
+                "Dual2 hess[{i}][{j}]={} vs FD={fd_hess}",
+                dual2_res.d2[i][j]
+            );
+            assert!(
+                (tape_hess[i][j] - fd_hess).abs() < 1e-10,
+                "TapeVar hess[{i}][{j}]={} vs FD={fd_hess}",
+                tape_hess[i][j]
+            );
+            assert!(
+                (tape_hess[i][j] - dual2_res.d2[i][j]).abs() < 1e-13,
+                "TapeVar vs Dual2 hess[{i}][{j}]: {} vs {}",
+                tape_hess[i][j],
+                dual2_res.d2[i][j]
+            );
+        }
+    }
+
+    // 6. Batch SIMD F64x8 + SoA reverse AAD across 19 paths (2x8 SIMD lanes + 3 tail lanes)
+    let n_paths = 19usize;
+    let mut soa_data = vec![vec![0.0; n_paths]; 4];
+    for p in 0..n_paths {
+        let shift = (p as f64 - 9.0) * 2.3;
+        soa_data[0][p] = 100.0 + shift;
+        soa_data[1][p] = 99.0 - 0.7 * shift;
+        soa_data[2][p] = 102.0 + 1.1 * shift;
+        soa_data[3][p] = 101.0 + 0.5 * shift;
+    }
+    let soa_refs: Vec<&[f64]> = soa_data.iter().map(Vec::as_slice).collect();
+
+    let simd_pvs = compiled_ssa.eval_f64x8(&soa_refs).unwrap();
+    let ssa_soa_pvs = compiled_ssa.ssa.eval_f64x8(&soa_refs, &[], None).unwrap();
+    let (aad_pvs, aad_grads) = compiled_ssa.eval_soa_aad(&soa_refs).unwrap();
+
+    assert_eq!(simd_pvs.len(), n_paths);
+    for p in 0..n_paths {
+        let path_dual: [Dual<4>; 4] = std::array::from_fn(|s| Dual::variable(soa_data[s][p], s));
+        let ref_dual =
+            evaluate_compiled_dsl_path(&compiled_dsl, &path_dual, &[Dual::from_value(rate)], &[])
+                .unwrap()
+                .domestic_total;
+
+        assert!((simd_pvs[p] - ref_dual.val).abs() < 1e-13);
+        assert!((ssa_soa_pvs[0][p] - ref_dual.val).abs() < 1e-13);
+        assert!((aad_pvs[p] - ref_dual.val).abs() < 1e-13);
+        for s in 0..4 {
+            assert!(
+                (aad_grads[s][p] - ref_dual.d[s]).abs() < 1e-13,
+                "path {p} slot {s}: aad={} vs dual={}",
+                aad_grads[s][p],
+                ref_dual.d[s]
+            );
+        }
+    }
+
+    // 7. AMC LSMC continuation regression & fuzzy exercise blend on CompiledMultiAssetScript
+    let mut phi = Vec::with_capacity(n_paths * 3);
+    let mut intrinsic = Vec::with_capacity(n_paths);
+    for &spot0 in &soa_data[0] {
+        let s0 = spot0 / 100.0;
+        phi.extend_from_slice(&[1.0, s0, s0 * s0]);
+        intrinsic.push(1.8 + 0.01 * (spot0 - 100.0).max(0.0));
+    }
+    let amc_vals = compiled_ssa
+        .eval_amc_lsmc(&soa_refs, &intrinsic, &phi, 3, 1e-6)
+        .unwrap();
+    assert_eq!(amc_vals.len(), n_paths);
+    assert!(amc_vals.iter().all(|v| v.is_finite() && *v > 0.0));
+}
+
+#[test]
+fn multi_currency_path_eval_and_fx_rate_sensitivities() {
+    let src = r#"
+        event 0.5 {
+            if (spot(0) >= 100.0) {
+                pay(10.0 + 0.2 * (spot(0) - 100.0), 0.5);
+                pay_ccy(20.0 + 0.1 * spot(1), 1, 0.5);
+            } else {
+                pay_ccy(8.0, 1, 0.5);
+            }
+        }
+    "#;
+    let prog = parse_script_dsl(src).unwrap();
+    let hw = 20.0;
+    let compiled = compile_dsl_fuzzy(&prog, hw, HistoricalFixings::default()).unwrap();
+
+    // Differentiate wrt [spot(0), spot(1), r_usd, r_eur, fx_eur_usd]
+    let params = [102.5, 97.0, 0.03, 0.02, 1.12];
+
+    let d_params: [Dual<5>; 5] = std::array::from_fn(|i| Dual::variable(params[i], i));
+    let d_res = evaluate_compiled_dsl_path(
+        &compiled,
+        &[d_params[0], d_params[1]],
+        &[d_params[2], d_params[3]],
+        &[Dual::from_value(1.0), d_params[4]],
+    )
+    .unwrap();
+    assert_eq!(d_res.per_currency_pv.len(), 2);
+
+    let guard = TapeScope::guard();
+    let t_params: [TapeVar<f64>; 5] =
+        TapeScope::with_active(|t| std::array::from_fn(|i| t.input(params[i])));
+    let t_res = evaluate_compiled_dsl_path(
+        &compiled,
+        &[t_params[0], t_params[1]],
+        &[t_params[2], t_params[3]],
+        &[TapeVar::from_f64(1.0), t_params[4]],
+    )
+    .unwrap();
+    let adj = TapeScope::gradient_from(t_res.domestic_total);
+    let t_grads: [f64; 5] = std::array::from_fn(|i| adj.gradient(t_params[i]));
+    let mut tape = guard.stop().expect("active tape");
+    tape.clear();
+
+    let eval_primal = |p: [f64; 5]| -> f64 {
+        evaluate_compiled_dsl_path(&compiled, &[p[0], p[1]], &[p[2], p[3]], &[1.0, p[4]])
+            .unwrap()
+            .domestic_total
+    };
+    for i in 0..5 {
+        let h = if params[i].abs() > 10.0 { 1e-4 } else { 1e-5 };
+        let mut up = params;
+        let mut dn = params;
+        up[i] += h;
+        dn[i] -= h;
+        let fd = (eval_primal(up) - eval_primal(dn)) / (2.0 * h);
+        assert!(
+            (d_res.domestic_total.d[i] - fd).abs() < 1e-10,
+            "Dual mccy grad[{i}]={} vs FD={fd}",
+            d_res.domestic_total.d[i]
+        );
+        assert!(
+            (t_grads[i] - fd).abs() < 1e-10,
+            "TapeVar mccy grad[{i}]={} vs FD={fd}",
+            t_grads[i]
+        );
+    }
+
+    // Multi-currency scripts cannot be lowered to single-currency CompiledMultiAssetScript
+    assert_eq!(
+        lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::new(hw, 0.03)),
+        Err(ScriptDomainError::MultiCurrencyUnsupportedInSsa { currency_index: 1 })
+    );
+}
+
+#[test]
+fn tape_scope_rollback_on_err_restores_clean_arena_tape() {
+    let src = r#"
+        var tmp = 0.0;
+        event 0.5 {
+            // Records multiple operations onto the active ArenaTape before event 1 fails
+            tmp = spot(0) * spot(0) + 3.0 * spot(0);
+            pay(tmp, 0.5);
+        }
+        event 1.0 {
+            pay(100.0 / (spot(0) - 100.0), 1.0);
+        }
+    "#;
+    let prog = parse_script_dsl(src).unwrap();
+    let compiled = compile_dsl_fuzzy(&prog, 2.0, HistoricalFixings::default()).unwrap();
+
+    let guard = TapeScope::guard_with_hessian();
+    let inputs = TapeScope::with_active(|t| {
+        [
+            t.input(105.0),
+            t.input(100.0), // triggers division by zero in event 1!
+            t.input(110.0), // valid second-step spot
+            t.input(0.03),
+        ]
+    });
+    let snapshot_before = TapeScope::with_active(|t| (t.ops.len(), t.mark));
+
+    // 1. Mid-evaluation failure after event 0 has already recorded TapeVar ops
+    let err_div = evaluate_compiled_dsl_path(
+        &compiled,
+        &[inputs[0], inputs[1]],
+        &[inputs[3]],
+        &[TapeVar::from_f64(1.0)],
+    );
+    assert!(err_div.is_err());
+    assert_eq!(
+        TapeScope::with_active(|t| (t.ops.len(), t.mark)),
+        snapshot_before,
+        "active tape must roll back all ops recorded during failed mid-script evaluation"
+    );
+
+    // 2. Invalid FX spot failure on evaluate_dsl_generic
+    let err_fx = evaluate_dsl_generic(
+        &prog,
+        2.0,
+        None,
+        &[inputs[0], inputs[2]],
+        &[inputs[3]],
+        &[TapeVar::from_f64(-1.0)],
+    );
+    assert!(err_fx.is_err());
+    assert_eq!(
+        TapeScope::with_active(|t| (t.ops.len(), t.mark)),
+        snapshot_before,
+        "active tape must remain at exact snapshot after input validation error"
+    );
+
+    // 3. Subsequent valid evaluation on the same tape must produce exact derivatives
+    let ok_tv = evaluate_compiled_dsl_path(
+        &compiled,
+        &[inputs[0], inputs[2]],
+        &[inputs[3]],
+        &[TapeVar::from_f64(1.0)],
+    )
+    .unwrap()
+    .domestic_total;
+
+    let mut tape: ArenaTape<f64> = guard.stop().expect("active tape");
+    let (val, grad, hess) = tape.value_grad_and_hessian(&ok_tv, &[inputs[0], inputs[2], inputs[3]]);
+    tape.clear();
+    assert!(tape.ops.is_empty());
+
+    let d2 = [
+        Dual2::<3>::variable(105.0, 0),
+        Dual2::<3>::variable(110.0, 1),
+        Dual2::<3>::variable(0.03, 2),
+    ];
+    let expected = evaluate_compiled_dsl_path(
+        &compiled,
+        &[d2[0], d2[1]],
+        &[d2[2]],
+        &[Dual2::from_value(1.0)],
+    )
+    .unwrap()
+    .domestic_total;
+
+    assert!((val - expected.val).abs() < 1e-13);
+    for i in 0..3 {
+        assert!((grad[i] - expected.d1[i]).abs() < 1e-13);
+        for j in 0..3 {
+            assert!((hess[i][j] - expected.d2[i][j]).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
+fn smooth_step_bounds_and_barrier_clamping_near_unit_boundary() {
+    let zero = IntervalBounds::point(0.0).unwrap();
+
+    // 1. Regression cases near |u| = 1 that previously overshot [0, 1] or returned lo > hi:
+    let cases = [
+        (0.999999999999997_f64, 1.0_f64),
+        (-1.0_f64, -0.9999999999999984_f64),
+        (0.9999999999999991_f64, 1.0_f64),
+    ];
+
+    let barrier_prog =
+        parse_script_dsl("event 1.0 { pay(barrier(spot(0), 0.0, 1.0), 1.0); }").unwrap();
+    let ssa =
+        lower_to_compiled_multi_asset(&barrier_prog, &ScriptLoweringConfig::new(1.0, 0.0)).unwrap();
+    let generic = compile_dsl_fuzzy(&barrier_prog, 1.0, HistoricalFixings::default()).unwrap();
+    let raw_ssa = compile_multi_asset(&[MultiAssetExpr::spot().barrier(0.0, 1.0)]).unwrap();
+
+    for (lo_in, hi_in) in cases {
+        let iv = IntervalBounds::new(lo_in, hi_in).unwrap();
+        let b = iv.smooth_step_bounds(zero, 1.0).unwrap();
+        assert!(
+            b.lo >= 0.0 && b.lo <= b.hi && b.hi <= 1.0,
+            "invalid smooth_step_bounds for [{lo_in}, {hi_in}]: {b:?}"
+        );
+
+        // Sweep IEEE-754 representable floats across [lo_in, hi_in]
+        let mut samples = vec![lo_in, hi_in];
+        let mut u = lo_in;
+        for _ in 0..64 {
+            u = u.next_up();
+            if u < hi_in {
+                samples.push(u);
+            } else {
+                break;
+            }
+        }
+        // Pad to multiple of 8 for SIMD evaluation
+        while samples.len() % 8 != 0 {
+            samples.push(hi_in);
+        }
+        let simd_vals = ssa.eval_f64x8(&[samples.as_slice()]).unwrap();
+        let raw_vals = raw_ssa.eval_soa(&[samples.as_slice()], &[], None).unwrap();
+
+        for (idx, &x) in samples.iter().enumerate() {
+            let v_path = ssa.eval_path(&[x]).unwrap();
+            let v_simd = simd_vals[idx];
+            let v_raw = raw_vals[0][idx];
+            let v_gen = evaluate_compiled_dsl_path(&generic, &[x], &[], &[])
+                .unwrap()
+                .domestic_total;
+            let v_d2 =
+                evaluate_compiled_dsl_path(&generic, &[Dual2::<1>::variable(x, 0)], &[], &[])
+                    .unwrap()
+                    .domestic_total;
+
+            for v in [v_path, v_simd, v_raw, v_gen, v_d2.val] {
+                assert!(
+                    (0.0..=1.0).contains(&v),
+                    "barrier value out of [0, 1] at u={x:.17}: {v:.17}"
+                );
+                assert!(
+                    b.contains(v),
+                    "smooth_step_bounds {b:?} missed value {v:.17} at u={x:.17} in [{lo_in}, {hi_in}]"
+                );
+            }
+            assert!(v_d2.d1[0].is_finite() && v_d2.d2[0][0].is_finite());
+        }
+    }
+
+    // Explicitly check the interior point u = 0.9999999999999992 inside [0.9999999999999991, 1.0]:
+    let b_near_one = IntervalBounds::new(0.9999999999999991, 1.0)
+        .unwrap()
+        .smooth_step_bounds(zero, 1.0)
+        .unwrap();
+    let v_mid = ssa.eval_path(&[0.9999999999999992]).unwrap();
+    assert!(
+        b_near_one.contains(v_mid),
+        "b={b_near_one:?}, v={v_mid:.17}"
+    );
+
+    // 2. Autocall survival interval must always have survive.lo >= 0.0 (no negative alive bounds):
+    let ac_prog = parse_script_dsl(
+        r#"
+        event 0.5 {
+            autocall(spot(0), 0.0, 1.0, 0.0, 0.5);
+        }
+        event 1.0 {
+            pay(1.0, 1.0);
+        }
+        "#,
+    )
+    .unwrap();
+    let env_ac = ScriptDomainEnv::single_asset(0.999999999999997, 1.0).unwrap();
+    let rep_ac = analyze_script_domains(&ac_prog, &env_ac).unwrap();
+    assert!(
+        rep_ac.undiscounted_payoff_bounds[0].lo >= 0.0
+            && rep_ac.undiscounted_payoff_bounds[0].hi <= 1.0,
+        "autocall survival payoff bounds must stay in [0, 1], got {:?}",
+        rep_ac.undiscounted_payoff_bounds[0]
+    );
+}
+
+#[test]
+fn strict_comparisons_match_at_zero_half_width_across_ssa_generic_and_folding() {
+    let specs = [
+        (
+            "spot(0) > 100.0",
+            0.0,
+            0.0,
+            1.0,
+            ConditionStatus::AlwaysFalse,
+        ),
+        (
+            "spot(0) < 100.0",
+            1.0,
+            0.0,
+            0.0,
+            ConditionStatus::AlwaysFalse,
+        ),
+        (
+            "spot(0) >= 100.0",
+            0.0,
+            1.0,
+            1.0,
+            ConditionStatus::AlwaysTrue,
+        ),
+        (
+            "spot(0) <= 100.0",
+            1.0,
+            1.0,
+            0.0,
+            ConditionStatus::AlwaysTrue,
+        ),
+    ];
+
+    let singleton_100 = ScriptDomainEnv::single_asset(100.0, 100.0)
+        .unwrap()
+        .with_half_width(0.0);
+
+    for (cond_src, exp_99, exp_100, exp_101, expected_status_at_100) in specs {
+        let src = format!(
+            "event 1.0 {{ if ({cond_src}) {{ pay(1.0, 1.0); }} else {{ pay(0.0, 1.0); }} }}"
+        );
+        let prog = parse_script_dsl(&src).unwrap();
+
+        let folded = fold_constant_conditions(&prog, &singleton_100).unwrap();
+        assert_eq!(folded.report.conditions[0].status, expected_status_at_100);
+        assert_eq!(folded.eliminated_branches, 1);
+
+        let ssa =
+            lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::new(0.0, 0.0)).unwrap();
+        let ssa_folded =
+            lower_to_compiled_multi_asset(&folded.program, &ScriptLoweringConfig::new(0.0, 0.0))
+                .unwrap();
+        let generic = compile_dsl_fuzzy(&prog, 0.0, HistoricalFixings::default()).unwrap();
+
+        let test_spots = [99.0, 100.0, 101.0, 99.0, 100.0, 101.0, 100.0, 100.0];
+        let expected_vals = [
+            exp_99, exp_100, exp_101, exp_99, exp_100, exp_101, exp_100, exp_100,
+        ];
+        let simd_vals = ssa.eval_f64x8(&[&test_spots]).unwrap();
+
+        for (idx, (&s, &expected)) in test_spots.iter().zip(expected_vals.iter()).enumerate() {
+            let v_ssa = ssa.eval_path(&[s]).unwrap();
+            let (v_aad, g_aad) = ssa.eval_path_aad(&[s]).unwrap();
+            let v_gen = evaluate_compiled_dsl_path(&generic, &[s], &[], &[])
+                .unwrap()
+                .domestic_total;
+            assert_eq!(
+                v_ssa, expected,
+                "SSA eval_path mismatch for `{cond_src}` at {s}"
+            );
+            assert_eq!(
+                simd_vals[idx], expected,
+                "SIMD mismatch for `{cond_src}` at {s}"
+            );
+            assert_eq!(v_aad, expected, "AAD mismatch for `{cond_src}` at {s}");
+            assert_eq!(g_aad[0], 0.0);
+            assert_eq!(v_gen, expected, "generic mismatch for `{cond_src}` at {s}");
+        }
+        assert_eq!(ssa_folded.eval_path(&[100.0]).unwrap(), exp_100);
+    }
+}
+
+#[test]
+fn affine_shifted_and_fixing_branch_guarded_divisions_and_missing_asset_index() {
+    // 1. Exact Major 3 regression: affine-shifted condition guarding shifted divisor
+    let shifted_prog = parse_script_dsl(
+        r#"
+        event 1.0 {
+            if (spot(0) - 100.0 >= 10.0) {
+                pay(100.0 / (spot(0) - 100.0), 1.0);
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let env_hw2 = ScriptDomainEnv::single_asset(80.0, 120.0)
+        .unwrap()
+        .with_half_width(2.0);
+    let rep = analyze_script_domains(&shifted_prog, &env_hw2).unwrap();
+    assert!((rep.undiscounted_payoff_bounds[0].lo - 0.0).abs() < 1e-12);
+    assert!((rep.undiscounted_payoff_bounds[0].hi - 12.5).abs() < 1e-12);
+
+    let ssa =
+        lower_to_compiled_multi_asset(&shifted_prog, &ScriptLoweringConfig::new(2.0, 0.0)).unwrap();
+    let generic = compile_dsl_fuzzy(&shifted_prog, 2.0, HistoricalFixings::default()).unwrap();
+
+    // At spot(0) = 100.0 (unclamped divisor == 0.0), SSA, SIMD, AAD, and generic all return 0.0!
+    assert_eq!(ssa.eval_path(&[100.0]).unwrap(), 0.0);
+    assert_eq!(ssa.eval_path_aad(&[100.0]).unwrap(), (0.0, vec![0.0]));
+    assert_eq!(
+        evaluate_compiled_dsl_path(&generic, &[100.0], &[], &[])
+            .unwrap()
+            .domestic_total,
+        0.0
+    );
+
+    let grid = [85.0, 100.0, 107.5, 108.0, 109.0, 110.0, 111.5, 115.0, 120.0];
+    let simd = ssa.eval_f64x8(&[&grid]).unwrap();
+    for (i, &s) in grid.iter().enumerate() {
+        let p_ssa = ssa.eval_path(&[s]).unwrap();
+        let p_gen = evaluate_compiled_dsl_path(&generic, &[s], &[], &[])
+            .unwrap()
+            .domestic_total;
+        assert!(
+            (p_ssa - p_gen).abs() < 1e-12,
+            "spot={s}: ssa={p_ssa} vs gen={p_gen}"
+        );
+        assert!((simd[i] - p_gen).abs() < 1e-12);
+    }
+
+    // 2. Add, Neg, scaled affine, current-event Fixing, and else-branch negative divisor guards:
+    let rich_prog = parse_script_dsl(
+        r#"
+        var shifted = 0.0;
+        event 1.0 {
+            shifted = fixing(0, 0) + (-100.0);
+            if (-(100.0 - fixing(0, 0)) >= 10.0) {
+                pay(100.0 / (fixing(0, 0) - 100.0), 1.0);
+            } else {
+                pay(50.0 / (spot(0) - 115.0), 1.0);
+            }
+            if (2.0 * shifted >= 20.0) {
+                pay(10.0 / shifted, 1.0);
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let _rep_rich = analyze_script_domains(&rich_prog, &env_hw2).unwrap();
+    let ssa_rich =
+        lower_to_compiled_multi_asset(&rich_prog, &ScriptLoweringConfig::new(2.0, 0.0)).unwrap();
+    let gen_rich = compile_dsl_fuzzy(&rich_prog, 2.0, HistoricalFixings::default()).unwrap();
+    for s in [100.0, 109.2, 115.0, 119.0] {
+        let p_ssa = ssa_rich.eval_path(&[s]).unwrap();
+        let p_gen = evaluate_compiled_dsl_path(&gen_rich, &[s], &[], &[])
+            .unwrap()
+            .domestic_total;
+        assert!(
+            (p_ssa - p_gen).abs() < 1e-12,
+            "rich affine guard at spot={s}: ssa={p_ssa} vs gen={p_gen}"
+        );
+    }
+
+    // 3. Minor 1 regression: MissingAssetDomain reports actual first out-of-range asset index
+    let asset3_prog = parse_script_dsl("event 1.0 { pay(spot(3), 1.0); }").unwrap();
+    let err = analyze_script_domains(&asset3_prog, &env_hw2).unwrap_err();
+    assert_eq!(
+        err,
+        ScriptDomainError::MissingAssetDomain {
+            asset: 3,
+            available: 1,
+        }
+    );
+}
+
+#[test]
+fn lognormal_envelope_is_outward_sound_across_10k_randomized_inputs() {
+    // Double-double (106-bit) arithmetic helpers to evaluate the true log-shift accurately:
+    #[inline]
+    fn two_sum(a: f64, b: f64) -> (f64, f64) {
+        let s = a + b;
+        let v = s - a;
+        let e = (a - (s - v)) + (b - v);
+        (s, e)
+    }
+    #[inline]
+    fn two_prod(a: f64, b: f64) -> (f64, f64) {
+        let p = a * b;
+        let e = a.mul_add(b, -p);
+        (p, e)
+    }
+    #[inline]
+    fn dd_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+        let (s, e) = two_sum(a.0, b.0);
+        let (s, e) = two_sum(s, e + a.1 + b.1);
+        (s, e)
+    }
+    #[inline]
+    fn dd_sub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+        dd_add(a, (-b.0, -b.1))
+    }
+    #[inline]
+    fn dd_mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+        let (p, e) = two_prod(a.0, b.0);
+        two_sum(p, e + a.0 * b.1 + a.1 * b.0)
+    }
+    #[inline]
+    fn dd_div(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+        let q1 = a.0 / b.0;
+        let r = dd_sub(a, dd_mul((q1, 0.0), b));
+        let q2 = r.0 / b.0;
+        two_sum(q1, q2)
+    }
+    #[inline]
+    fn dd_sqrt(a: f64) -> (f64, f64) {
+        if a == 0.0 {
+            return (0.0, 0.0);
+        }
+        let x = a.sqrt();
+        let (p, e) = two_prod(x, x);
+        let rem = (a - p) - e;
+        two_sum(x, rem / (2.0 * x))
+    }
+    #[inline]
+    fn dd_to_exp_bounds(x: (f64, f64)) -> (f64, f64) {
+        // exp(x.0 + x.1) = exp(x.0) * (1 + expm1(x.1))
+        let base = x.0.exp();
+        let corr = x.1.exp_m1();
+        let val = base + base * corr;
+        // Pad 1 ULP for libm exp rounding when checking exact reference
+        (val.next_down().max(0.0), val.next_up())
+    }
+
+    // 1. Exact Major 4 counterexample checked against 80-digit Decimal ground truth:
+    let spec_ce = AssetDomainSpec::lognormal_envelope(
+        4321.123456789,
+        0.0525504,
+        0.1027256,
+        0.5106826,
+        20.003,
+        5.34059,
+    )
+    .unwrap();
+    // Exact 80-digit values: lo = 0.0005880369472552896227..., hi = 23143774.681882037496...
+    assert!(spec_ce.bounds.lo <= 0.0005880369472552896_f64);
+    assert!(spec_ce.bounds.hi >= 23143774.68188204_f64);
+
+    // 2. 12,000 deterministic randomized inputs covering interior critical points & near-zero mu:
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u01 = || -> f64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    };
+
+    for idx in 0..12_000 {
+        let spot = 10.0_f64.powf(-3.0 + 8.0 * next_u01());
+        let vol = if idx % 50 == 0 { 0.0 } else { 1.5 * next_u01() };
+        let div = -0.1 + 0.35 * next_u01();
+        let rate = if idx >= 10_000 {
+            // Near-zero mu regime where mu straddles 0.0
+            div + 0.5 * vol * vol + (next_u01() - 0.5) * 1e-12
+        } else {
+            -0.15 + 0.40 * next_u01()
+        };
+        let horizon = if idx % 100 == 0 {
+            0.0
+        } else {
+            30.0 * next_u01()
+        };
+        let k_sigma = 8.0 * next_u01();
+
+        let spec =
+            AssetDomainSpec::lognormal_envelope(spot, rate, div, vol, horizon, k_sigma).unwrap();
+
+        let mu = dd_sub(two_sum(rate, -div), dd_mul((0.5, 0.0), two_prod(vol, vol)));
+        let u_max = dd_sqrt(horizon);
+        let ks = two_prod(k_sigma, vol);
+
+        // Endpoint t = 0:
+        assert!(spec.bounds.contains(spot));
+
+        // Endpoint t = horizon:
+        let shift_lo_end = dd_sub(dd_mul(mu, (horizon, 0.0)), dd_mul(ks, u_max));
+        let shift_hi_end = dd_add(dd_mul(mu, (horizon, 0.0)), dd_mul(ks, u_max));
+
+        let mut min_shift = if shift_lo_end.0 < 0.0 {
+            shift_lo_end
+        } else {
+            (0.0, 0.0)
+        };
+        if mu.0 > 0.0 {
+            let u_star = dd_div(ks, dd_mul((2.0, 0.0), mu));
+            if u_star.0 > 0.0 && u_star.0 < u_max.0 {
+                let crit = dd_sub(dd_mul(mu, dd_mul(u_star, u_star)), dd_mul(ks, u_star));
+                if crit.0 < min_shift.0 {
+                    min_shift = crit;
+                }
+            }
+        }
+
+        let mut max_shift = if shift_hi_end.0 > 0.0 {
+            shift_hi_end
+        } else {
+            (0.0, 0.0)
+        };
+        if mu.0 < 0.0 {
+            let u_star = dd_div((-ks.0, -ks.1), dd_mul((2.0, 0.0), mu));
+            if u_star.0 > 0.0 && u_star.0 < u_max.0 {
+                let crit = dd_add(dd_mul(mu, dd_mul(u_star, u_star)), dd_mul(ks, u_star));
+                if crit.0 > max_shift.0 {
+                    max_shift = crit;
+                }
+            }
+        }
+
+        // Exact lower bound check (using upper-rounded reference so no false pass)
+        let (_, exp_lo_ref) = dd_to_exp_bounds(min_shift);
+        let ref_lo_hi = spot * exp_lo_ref;
+        assert!(
+            spec.bounds.lo <= ref_lo_hi,
+            "case {idx}: bounds.lo={} > ref_lo={ref_lo_hi} for spot={spot}, r={rate}, q={div}, vol={vol}, T={horizon}, k={k_sigma}",
+            spec.bounds.lo
+        );
+
+        let (exp_hi_ref, _) = dd_to_exp_bounds(max_shift);
+        let ref_hi_lo = spot * exp_hi_ref;
+        assert!(
+            spec.bounds.hi >= ref_hi_lo,
+            "case {idx}: bounds.hi={} < ref_hi={ref_hi_lo} for spot={spot}, r={rate}, q={div}, vol={vol}, T={horizon}, k={k_sigma}",
+            spec.bounds.hi
+        );
+    }
+}

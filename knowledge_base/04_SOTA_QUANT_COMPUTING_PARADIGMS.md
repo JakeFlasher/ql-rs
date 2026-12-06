@@ -168,11 +168,26 @@ simulation. Randomized-QMC error estimates require the stated randomization.
 ## Discontinuities, scripts and autocallables
 
 Flat payoff bytecode avoids repeated AST traversal and makes inputs explicit.
-A smooth indicator, such as a call-spread approximation of width 2 epsilon,
-changes a discontinuous payoff into a differentiable approximation. Compare
-widths, grids and independent estimators rather than treating a smooth Greek as
-an exact discontinuous-payoff Greek. Likelihood-ratio methods offer a different
-bias/variance trade-off when their transition-density assumptions hold.
+In the Savine-style DSL pipeline (`ql-scripting::parser`, `domain_passes`), outward-rounded
+IEEE-754 interval abstract interpretation (`analyze_script_domains`) propagates sound
+envelopes across arithmetic and conditional blocks to fold provably dead branches
+(`fold_constant_conditions`) before lowering live discontinuities into $C^2$ quintic
+Hermite indicators (`CompiledMultiAssetScript`). A smooth indicator of half-width
+\(\varepsilon\) changes a discontinuous payoff into a differentiable approximation: compare
+widths, grids and independent estimators rather than treating a smooth Greek as an exact
+discontinuous-payoff Greek. Likelihood-ratio methods offer a different bias/variance
+trade-off when their transition-density assumptions hold.
+
+In multi-currency cross-asset XVA simulation (`ql-models::cross_asset_model`,
+`ql-xva::cam_amc_cube`), evolving Linear Gaussian Markov (`LGM1F`) interest-rate states,
+log-FX spots, Dodgson–Kainth inflation, Gaussian credit, equity, and Schwartz commodity
+factors under the domestic numeraire \(N_0(t,z_0(t))\) admits an integration-by-parts
+exact Gaussian transition over arbitrary time steps for linear and log-linear factors.
+Two-pass out-of-sample American Monte Carlo (`CrossAssetAmcCubeEngine`) regresses
+numeraire-deflated cashflows \(V/N_0\) onto standardized polynomial bases so martingale
+orthogonality holds without discounting bias before scaling by \(N_0(t_m,z_0(t_m))\) into
+horizon mark-to-market cubes; finite basis degree, ridge regularization, and finite
+training paths leave controlled projection and statistical error.
 
 Worst-of autocallables combine a smooth minimum with coupon, call and knock-in
 gates. The current `price_worst_of_autocallable_aad` implementation uses chunked
