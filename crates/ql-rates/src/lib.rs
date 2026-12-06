@@ -150,3 +150,9 @@ pub use sub_periods_coupon::*;
 
 pub mod flexi_and_bgs;
 pub use flexi_and_bgs::*;
+
+pub mod dsf_cdi_and_cms_tsr;
+pub use dsf_cdi_and_cms_tsr::*;
+
+pub mod multileg_lgm_solvers;
+pub use multileg_lgm_solvers::*;

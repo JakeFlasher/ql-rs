@@ -74,3 +74,6 @@ pub use holder_extensible::*;
 
 pub mod dated_forward_quanto_vanilla;
 pub use dated_forward_quanto_vanilla::*;
+
+pub mod pairwise_var_and_outperformance;
+pub use pairwise_var_and_outperformance::*;

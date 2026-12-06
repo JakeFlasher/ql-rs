@@ -27,6 +27,8 @@ pub mod fx_first_exit;
 pub use fx_first_exit::*;
 pub mod lsv_tarf_cross;
 pub use lsv_tarf_cross::*;
+pub mod sabr_fx_smile;
+pub use sabr_fx_smile::*;
 pub mod vv_barrier;
 pub use vv_barrier::*;
 pub mod vv_double_barrier;

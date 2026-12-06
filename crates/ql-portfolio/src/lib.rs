@@ -42,3 +42,9 @@ pub use cva_swap_engine::*;
 
 pub mod multicurve_dag;
 pub use multicurve_dag::*;
+
+pub mod par_sensitivity_and_pnl;
+pub use par_sensitivity_and_pnl::*;
+
+pub mod market_risk_backtest;
+pub use market_risk_backtest::*;

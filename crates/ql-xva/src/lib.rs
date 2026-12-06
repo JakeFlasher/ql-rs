@@ -109,6 +109,15 @@ pub use large_exposures::*;
 pub mod cam_amc_cube;
 pub use cam_amc_cube::*;
 
+pub mod crif_simm;
+pub use crif_simm::*;
+
+pub mod collateral_and_allocation;
+pub use collateral_and_allocation::*;
+
+pub mod cg_xva_sensi;
+pub use cg_xva_sensi::*;
+
 #[inline]
 pub(crate) fn bachelier_pos_mean<T: ql_ad::Real>(mu: T, sigma: T) -> T {
     let z = mu / sigma;

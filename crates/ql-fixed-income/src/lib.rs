@@ -58,3 +58,6 @@ pub use dated_cpi_bond_helper::*;
 
 pub mod dated_bond_option;
 pub use dated_bond_option::*;
+
+pub mod dated_bond_trs_and_repo;
+pub use dated_bond_trs_and_repo::*;

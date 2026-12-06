@@ -34,3 +34,4 @@ pub use suites::qccp_clearing_frtb_bnb::*;
 pub use suites::regulatory_ecl::*;
 pub use suites::sa_cva_collateral_bnb::*;
 pub use suites::wave_r8_r10_parity::*;
+pub use suites::wave_r11_orea_and_structured_parity::*;

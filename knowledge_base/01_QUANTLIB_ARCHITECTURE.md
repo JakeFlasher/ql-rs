@@ -1,6 +1,6 @@
 # C++ QuantLib and ORE architecture: contracts and trade-offs
 
-Design comparisons with [QuantLib at 156c70ecb](https://github.com/lballabio/QuantLib/tree/156c70ecb) and Open Source Risk Engine (`ORE/QuantExt`).
+Design comparisons with [QuantLib at 156c70ecb](https://github.com/lballabio/QuantLib/tree/156c70ecb), Open Source Risk Engine (`ORE` / `QuantExt` / `OREAnalytics`), and OpenGamma `Strata`.
 
 ## Domain structure worth retaining
 
@@ -13,7 +13,14 @@ lookback, lockout and observation-shift rules.
 
 The numerical layers separate term structures and calibration helpers from
 models, stochastic processes and engines. Finite-difference pricing separates
-meshers, operators, boundary/step conditions and splitting schemes.
+meshers, operators, boundary/step conditions and splitting schemes. At the
+institutional risk layer, `OREAnalytics` cleanly separates portfolio analytics
+(CRIF-based ISDA SIMM and IM Schedule, CSA collateral accounts, netting-set XVA
+allocation, computation-graph AAD XVA, zero-to-par sensitivity conversion,
+Taylor P&L explain, and VaR/ES/SIMM backtesting) from product pricers, while
+`QuantExt` and `Strata` keep regional and structured conventions explicit
+(ANBIMA Business/252 CDI compounding, Deliverable Swap Future receiver-swap
+normalization, multi-leg notice periods, and bond TRS/repo settlement lags).
 
 ## State and dispatch
 
@@ -33,6 +40,12 @@ meshers, operators, boundary/step conditions and splitting schemes.
 - Polymorphic cashflow legs prioritize extensibility. Resolved contiguous arrays
   can reduce indirection in repeated pricing, at the cost of additional lowering
   logic and carefully maintained event/convention contracts.
+- Monolithic translation units slow incremental compilation and obscure domain
+  ownership. Keeping Rust source files modularized below 7,000 lines across
+  focused domain submodules (e.g., collateral/WWR, execution, econometrics,
+  macro asset pricing, and convertible analytics) preserves clear module
+  boundaries, while fallible `<T: Real>` kernels guard active AD tape state
+  with `TapeScope::rollback_on_err`.
 
 These trade-offs motivate ql-rs's explicit resolved contracts, immutable market
-inputs, generic numerical kernels and per-portfolio cache.
+inputs, generic numerical kernels, modular crate layout and per-portfolio cache.

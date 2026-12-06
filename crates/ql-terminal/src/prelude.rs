@@ -12,6 +12,7 @@ pub use crate::curve_quote::*;
 pub use crate::frtb_ctp_ima_quote::*;
 pub use crate::frtb_drc_quote::*;
 pub use crate::frtb_qccp_quote::*;
+pub use crate::institutional_orea_desk::*;
 #[doc(no_inline)]
 pub use crate::sa_cva_quote::*;
 pub use crate::workstation::{

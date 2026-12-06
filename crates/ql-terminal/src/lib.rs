@@ -106,3 +106,5 @@ pub mod frtb_drc_quote;
 pub use frtb_drc_quote::*;
 pub mod cross_asset_xva_quote;
 pub use cross_asset_xva_quote::*;
+pub mod institutional_orea_desk;
+pub use institutional_orea_desk::*;

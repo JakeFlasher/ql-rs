@@ -1021,3 +1021,646 @@ pub(super) fn cross_asset_cam_amc_xva_savine_dsl_dag_live_metric(
         + 1e-2 * bgs_npv
         + ext_val
 }
+
+pub(super) fn orea_simm_crif_cg_xva_pnl_backtest_structured_desk_live_metric(
+    m: &MarketSnapshot,
+    credit_bump: f64,
+) -> f64 {
+    use ql_credit::{
+        RiskParticipationAgreement, RpaEngineConfig, RpaModel, SurvivalProbabilityCurve,
+        try_price_rpa,
+    };
+    use ql_curves::{FlatForwardCurve, GlobalBootstrapOptions};
+    use ql_exotics::{
+        DatedPairwiseVarianceSwap, PairwiseForwardVolSource, PairwisePosition,
+        PairwiseVarianceSwapMarket,
+    };
+    use ql_fixed_income::{
+        BondRepoMarket, BondRepoRate, DatedBondRepo, DatedFixedBondSpec, RepoPurchaseCash,
+    };
+    use ql_instruments::{FixedRateBondSpec, SwapType};
+    use ql_mc::PhiloxRng;
+    use ql_models::{CrossAssetModel, FxBsComponent, IrLgm1fParametrization};
+    use ql_portfolio::{
+        BacktestBenchmarkKind, MarketRiskBacktester, MultiCurveGroupSpec, MultiCurveInstrument,
+        MultiCurveMarketSnapshot, MultiCurvePortfolioDag, MultiCurveTrade, ParCurveInstrument,
+        ParJacobianRegularization, PnlExplainEngine, ZeroToParConverter,
+    };
+    use ql_rates::DeliverableSwapFuture;
+    use ql_time::{BitsetCalendar, BusinessDayConvention, DayCounter, Frequency, Period};
+    use ql_xva::{
+        BilateralFundingSpec, CamAmcBasisKind, CamAmcCubeConfig, CamFxForward, CamMarketData,
+        CamNettingTrade, CamPathGenerator, CamVanillaSwap, CgXvaConfig, CgXvaEngine,
+        CgXvaHazardCurveSpec, CgXvaMarketInputs, CgXvaTradeSpec, CgXvaZeroCurveSpec,
+        CollateralAccountConfig, CrifRecord, CrifRiskType, CrossAssetAmcCubeEngine,
+        ImScheduleAssetClass, ImScheduleTrade, NpvCube, SimmProductClass, SimmVersion,
+        XvaAllocationMethod, XvaCloseOutConvention, compare_simm_and_schedule,
+        simulate_collateral_account_from_trade_cubes, try_allocate_netting_set_xva,
+        try_evaluate_crif_simm_portfolio, try_evaluate_im_schedule,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let as_of = m.ref_date;
+    let dc = DayCounter::Act365Fixed;
+    let r_ois_1y = finite_clamp(m.ois_quotes[0], 0.002, 0.20, 0.044);
+    let r_ois_2y = finite_clamp(m.ois_quotes[1], 0.002, 0.20, 0.043);
+    let r_fwd_1y = finite_clamp(m.fwd_quotes[0], 0.003, 0.22, r_ois_1y + 0.0025);
+    let r_fwd_2y = finite_clamp(m.fwd_quotes[1], 0.003, 0.22, r_ois_2y + 0.0025);
+    let r_eur = (r_ois_1y - 0.014).clamp(0.002, 0.20);
+    let spot = finite_clamp(m.eq_spot, 15.0, 10_000.0, 100.0);
+    let eq_vol = finite_clamp(m.eq_vol, 0.05, 0.90, 0.20);
+    let fx_spot = (1.085 + 0.0006 * (spot - 100.0)).clamp(0.5, 2.5);
+    let fx_vol = (0.10 + 0.12 * eq_vol).clamp(0.03, 0.60);
+    let cpty_hazard = finite_clamp(0.02 + credit_bump, 0.001, 0.50, 0.02);
+    let own_hazard = finite_clamp(0.012 + 0.5 * credit_bump.max(0.0), 0.001, 0.35, 0.012);
+
+    // 1. MultiCurvePortfolioDag + PnlExplainEngine::explain_clean + ZeroToParConverter
+    let opts = GlobalBootstrapOptions {
+        accuracy: 1e-12,
+        ..GlobalBootstrapOptions::default()
+    };
+    let build_snap = |o1: f64, o2: f64, f1: f64, f2: f64, fx: f64, eq: f64, vol: f64| {
+        let usd_grp = MultiCurveGroupSpec::new("USD_OIS_3M", 2)
+            .with_options(opts.clone())
+            .with_instrument(
+                MultiCurveInstrument::OisSwap {
+                    curve_idx: 0,
+                    start: as_of,
+                    end: as_of.add_period(Period::Years(1), false),
+                    frequency: Frequency::Annual,
+                    day_counter: dc.clone(),
+                },
+                o1,
+            )
+            .with_instrument(
+                MultiCurveInstrument::OisSwap {
+                    curve_idx: 0,
+                    start: as_of,
+                    end: as_of.add_period(Period::Years(2), false),
+                    frequency: Frequency::Annual,
+                    day_counter: dc.clone(),
+                },
+                o2,
+            )
+            .with_instrument(
+                MultiCurveInstrument::DiscountedIrs {
+                    proj_idx: 1,
+                    disc_idx: 0,
+                    pillar_curve_idx: 1,
+                    start: as_of,
+                    end: as_of.add_period(Period::Years(1), false),
+                    fixed_frequency: Frequency::Annual,
+                    fixed_day_counter: dc.clone(),
+                    float_frequency: Some(Frequency::Quarterly),
+                    float_day_counter: Some(dc.clone()),
+                    curve_day_counter: Some(dc.clone()),
+                },
+                f1,
+            )
+            .with_instrument(
+                MultiCurveInstrument::DiscountedIrs {
+                    proj_idx: 1,
+                    disc_idx: 0,
+                    pillar_curve_idx: 1,
+                    start: as_of,
+                    end: as_of.add_period(Period::Years(2), false),
+                    fixed_frequency: Frequency::Annual,
+                    fixed_day_counter: dc.clone(),
+                    float_frequency: Some(Frequency::Quarterly),
+                    float_day_counter: Some(dc.clone()),
+                    curve_day_counter: Some(dc.clone()),
+                },
+                f2,
+            );
+        let eur_grp = MultiCurveGroupSpec::new("EUR_OIS", 1)
+            .with_options(opts.clone())
+            .with_instrument(
+                MultiCurveInstrument::OisSwap {
+                    curve_idx: 0,
+                    start: as_of,
+                    end: as_of.add_period(Period::Years(1), false),
+                    frequency: Frequency::Annual,
+                    day_counter: dc.clone(),
+                },
+                r_eur,
+            );
+        MultiCurveMarketSnapshot {
+            ref_date: as_of,
+            curve_groups: vec![usd_grp, eur_grp],
+            fx_spots: vec![fx],
+            ir_lgm_alphas: vec![0.0085, 0.0075],
+            ir_lgm_reversions: vec![0.03, 0.025],
+            fx_vols: vec![fx_vol],
+            correlations: vec![0.30, -0.15, 0.20],
+            eq_spots: vec![eq],
+            eq_vols: vec![vol],
+        }
+    };
+    let snap_base = build_snap(
+        (r_ois_1y - 0.0002).max(0.001),
+        (r_ois_2y - 0.0002).max(0.001),
+        (r_fwd_1y - 0.0002).max(0.001),
+        (r_fwd_2y - 0.0002).max(0.001),
+        fx_spot * 0.998,
+        spot * 0.995,
+        eq_vol,
+    );
+    let snap_live = build_snap(
+        r_ois_1y, r_ois_2y, r_fwd_1y, r_fwd_2y, fx_spot, spot, eq_vol,
+    );
+    let dag_trades = vec![
+        MultiCurveTrade::MultiCurveIrsSwap {
+            id: 1,
+            curve_group: 0,
+            disc_curve_idx: 0,
+            proj_curve_idx: 1,
+            fx_index: None,
+            notional: 100_000.0,
+            fixed_rate: 0.0445,
+            start: as_of,
+            end: as_of.add_period(Period::Months(18), false),
+            fixed_frequency: Frequency::Annual,
+            float_frequency: Frequency::Quarterly,
+            fixed_dc: dc.clone(),
+            float_dc: dc.clone(),
+            curve_dc: dc.clone(),
+            swap_type: SwapType::Payer,
+        },
+        MultiCurveTrade::FxForward {
+            id: 2,
+            dom_curve_group: 0,
+            dom_disc_curve_idx: 0,
+            for_curve_group: 1,
+            for_disc_curve_idx: 0,
+            fx_index: 0,
+            foreign_notional: 80_000.0,
+            strike_rate: 1.09,
+            maturity_date: as_of.add_period(Period::Years(1), false),
+            curve_dc: dc.clone(),
+            long_foreign: true,
+        },
+    ];
+    let mut dag = MultiCurvePortfolioDag::new();
+    let pnl_rep = PnlExplainEngine::new()
+        .explain_clean(&mut dag, &dag_trades, &snap_base, &snap_live)
+        .ok();
+    let par_term = dag
+        .cached_curve_group(0)
+        .and_then(|grp| {
+            let par_insts = [
+                ParCurveInstrument::ois(
+                    0,
+                    as_of,
+                    as_of.add_period(Period::Years(1), false),
+                    Frequency::Annual,
+                    dc.clone(),
+                ),
+                ParCurveInstrument::ois(
+                    0,
+                    as_of,
+                    as_of.add_period(Period::Years(2), false),
+                    Frequency::Annual,
+                    dc.clone(),
+                ),
+                ParCurveInstrument::dual_curve_irs(
+                    1,
+                    0,
+                    as_of,
+                    as_of.add_period(Period::Years(1), false),
+                    Frequency::Annual,
+                    dc.clone(),
+                    Frequency::Quarterly,
+                    dc.clone(),
+                    dc.clone(),
+                ),
+                ParCurveInstrument::dual_curve_irs(
+                    1,
+                    0,
+                    as_of,
+                    as_of.add_period(Period::Years(2), false),
+                    Frequency::Annual,
+                    dc.clone(),
+                    Frequency::Quarterly,
+                    dc.clone(),
+                    dc.clone(),
+                ),
+            ];
+            let conv = ZeroToParConverter::from_multicurve_system(
+                &grp.system,
+                &par_insts,
+                ParJacobianRegularization::default(),
+            )
+            .ok()?;
+            let par_sens = conv.convert_zero_to_par(&[12.0, 24.0, -8.0, -18.0]).ok()?;
+            Some(par_sens.iter().sum::<f64>())
+        })
+        .unwrap_or(0.0);
+
+    // 2. ISDA CRIF SIMM v2.8 vs BCBS-IOSCO IM Schedule
+    let crif = vec![
+        CrifRecord::new(
+            "L1",
+            SimmProductClass::RatesFx,
+            CrifRiskType::IRCurve,
+            "USD",
+            "1",
+            "2y",
+            "OIS",
+            "USD",
+            180.0 + 1_500.0 * (r_ois_2y - 0.04),
+        ),
+        CrifRecord::new(
+            "L2",
+            SimmProductClass::RatesFx,
+            CrifRiskType::FX,
+            "EUR",
+            "",
+            "",
+            "",
+            "USD",
+            800.0 * fx_spot,
+        ),
+        CrifRecord::new(
+            "L3",
+            SimmProductClass::Credit,
+            CrifRiskType::CreditQ,
+            "CORP_IG",
+            "2",
+            "2y",
+            "",
+            "USD",
+            120.0 + 3_000.0 * cpty_hazard,
+        ),
+        CrifRecord::new(
+            "L4",
+            SimmProductClass::Equity,
+            CrifRiskType::EquityVol,
+            "SPX_EQ",
+            "11",
+            "1y",
+            "",
+            "USD",
+            400.0 * eq_vol,
+        ),
+    ];
+    let fx_map = BTreeMap::from([("USD".to_string(), 1.0), ("EUR".to_string(), fx_spot)]);
+    let simm_term = try_evaluate_crif_simm_portfolio(&crif, SimmVersion::V2_8, "USD", &fx_map)
+        .ok()
+        .and_then(|simm| {
+            let sched = try_evaluate_im_schedule(&[
+                ImScheduleTrade {
+                    trade_id: "L1".to_string(),
+                    asset_class: ImScheduleAssetClass::Rates,
+                    notional: 100_000.0,
+                    present_value: 250.0,
+                    maturity_years: 2.0,
+                },
+                ImScheduleTrade {
+                    trade_id: "L2".to_string(),
+                    asset_class: ImScheduleAssetClass::Fx,
+                    notional: 80_000.0 * fx_spot,
+                    present_value: -150.0,
+                    maturity_years: 1.0,
+                },
+            ])
+            .ok()?;
+            let cmp = compare_simm_and_schedule(&simm, &sched);
+            Some(1e-3 * (cmp.call_simm_im + 0.25 * cmp.call_schedule_im))
+        })
+        .unwrap_or(0.0);
+
+    // 3. CSA Collateral + Pykhtin-Rosen Euler XVA Allocation + CG-XVA AAD Greeks
+    let usd_curve = FlatForwardCurve::new(as_of, r_ois_1y);
+    let usd_proj = FlatForwardCurve::new(as_of, r_fwd_1y);
+    let eur_curve = FlatForwardCurve::new(as_of, r_eur);
+    let ir_usd = IrLgm1fParametrization::from_lgm_constant(0.03, 0.0085).ok();
+    let ir_eur = IrLgm1fParametrization::from_lgm_constant(0.025, 0.0075).ok();
+    let fx_comp = FxBsComponent::constant(fx_spot, fx_vol).ok();
+    let exp_grid = [0.5, 1.0, 1.5];
+    let swap_spec = CamVanillaSwap {
+        ccy_idx: 0,
+        notional: 100_000.0,
+        fixed_rate: 0.044,
+        start_time: 0.0,
+        payment_times: vec![0.5, 1.0, 1.5],
+        accruals: vec![0.5, 0.5, 0.5],
+        is_payer: true,
+    };
+    let fx_spec = CamFxForward::from_strike(1, 80_000.0, 1.09, 1.5, true);
+    let corr = vec![
+        vec![1.0, 0.30, -0.15],
+        vec![0.30, 1.0, 0.20],
+        vec![-0.15, 0.20, 1.0],
+    ];
+    let xva_alloc_term = match (&ir_usd, &ir_eur, &fx_comp) {
+        (Some(u), Some(e), Some(fx)) => {
+            CrossAssetModel::try_ir_fx(vec![u.clone(), e.clone()], vec![fx.clone()], corr.clone())
+                .ok()
+                .and_then(|cam| {
+                    let cam_mkt = CamMarketData::from_ir_curves(vec![&usd_curve, &eur_curve]);
+                    let sets = vec![
+                        vec![CamNettingTrade::VanillaSwap(swap_spec.clone())],
+                        vec![CamNettingTrade::FxForward(fx_spec.clone())],
+                    ];
+                    let out = CrossAssetAmcCubeEngine::new(
+                        CamAmcCubeConfig::default()
+                            .with_paths(16, 8)
+                            .with_seeds(1510, 1511)
+                            .with_path_generator(CamPathGenerator::PhiloxAntithetic)
+                            .with_regression(CamAmcBasisKind::Chebyshev, 2, 1e-6),
+                    )
+                    .simulate_cube(&cam, &cam_mkt, &sets, &exp_grid)
+                    .ok()?;
+                    let sl = exp_grid.len() * out.cube.n_paths;
+                    let cubes = vec![
+                        NpvCube {
+                            n_netting_sets: 1,
+                            times: out.cube.times.clone(),
+                            n_paths: out.cube.n_paths,
+                            data: out.cube.data[0..sl].to_vec(),
+                        },
+                        NpvCube {
+                            n_netting_sets: 1,
+                            times: out.cube.times.clone(),
+                            n_paths: out.cube.n_paths,
+                            data: out.cube.data[sl..2 * sl].to_vec(),
+                        },
+                    ];
+                    let col = simulate_collateral_account_from_trade_cubes(
+                        &cubes,
+                        &CollateralAccountConfig::zero_threshold(10.0 / 252.0)
+                            .with_thresholds(10_000.0, 10_000.0),
+                    )
+                    .ok()?;
+                    let dfs: Vec<f64> = exp_grid.iter().map(|&t| (-r_ois_1y * t).exp()).collect();
+                    let sc: Vec<f64> = exp_grid.iter().map(|&t| (-cpty_hazard * t).exp()).collect();
+                    let sb: Vec<f64> = exp_grid.iter().map(|&t| (-own_hazard * t).exp()).collect();
+                    let fspec = BilateralFundingSpec {
+                        lgd_counterparty: 0.60,
+                        lgd_own: 0.60,
+                        funding_borrow_spread: 0.008 + 0.5 * credit_bump.max(0.0),
+                        funding_lend_spread: 0.003,
+                        collateral_pay_spread: 0.001,
+                        collateral_rec_spread: 0.001,
+                        close_out: XvaCloseOutConvention::RiskFree,
+                    };
+                    let rep = try_allocate_netting_set_xva(
+                        &cubes,
+                        Some(&col.collateral_cube),
+                        &dfs,
+                        &sc,
+                        &sb,
+                        0.40,
+                        0.40,
+                        &fspec,
+                        XvaAllocationMethod::MarginalPykhtinRosen,
+                    )
+                    .ok()?;
+                    Some(1e-2 * rep.netting_set_xva.total_xva)
+                })
+                .unwrap_or(0.0)
+        }
+        _ => 0.0,
+    };
+
+    let cg_mkt = CgXvaMarketInputs {
+        reference_date: as_of,
+        zero_curves: vec![
+            CgXvaZeroCurveSpec {
+                ccy: "USD".to_string(),
+                pillar_times: vec![1.0, 2.0],
+                zero_rates: vec![r_ois_1y, r_ois_2y],
+            },
+            CgXvaZeroCurveSpec {
+                ccy: "EUR".to_string(),
+                pillar_times: vec![1.0, 2.0],
+                zero_rates: vec![r_eur, r_eur],
+            },
+        ],
+        ir_reversions: vec![0.03, 0.025],
+        ir_vols: vec![0.0085, 0.0075],
+        fx_spots: vec![fx_spot],
+        fx_vols: vec![fx_vol],
+        correlation: corr,
+        cpty_hazard: CgXvaHazardCurveSpec {
+            pillar_times: vec![1.0, 2.0],
+            hazard_rates: vec![cpty_hazard, cpty_hazard],
+        },
+        own_hazard: CgXvaHazardCurveSpec {
+            pillar_times: vec![1.0, 2.0],
+            hazard_rates: vec![own_hazard, own_hazard],
+        },
+        lgd_counterparty: 0.60,
+        lgd_own: 0.60,
+        funding_borrow_spread: 0.008 + 0.5 * credit_bump.max(0.0),
+        funding_lend_spread: 0.003,
+        im_funding_spread: 0.004,
+        csa_threshold: Some(10_000.0),
+    };
+    let cg_term = CgXvaEngine::new(CgXvaConfig::default().with_paths(16).with_seed(1512))
+        .try_compute_cg_xva_aad_greeks(
+            &cg_mkt,
+            &[
+                CgXvaTradeSpec::VanillaSwap(swap_spec),
+                CgXvaTradeSpec::FxForward(fx_spec),
+            ],
+            &exp_grid,
+        )
+        .ok()
+        .map_or(0.0, |r| {
+            1e-2 * r.valuation.total_xva
+                + 1e-2 * r.total_xva_gradients.cpty_cs01_1bp().iter().sum::<f64>()
+        });
+
+    // 4. MarketRiskBacktester (Basel traffic-light + Kupiec + Christoffersen + Acerbi-Szekely Z2)
+    let rng = PhiloxRng::new(151_250);
+    let sigma = (1.0 + 3.0 * eq_vol + 4.0 * credit_bump.abs()) * 100.0;
+    let pnls: Vec<f64> = (0..16)
+        .flat_map(|b| rng.normal4(b as u64, 0).map(|z| sigma * z))
+        .collect();
+    let bt_term = MarketRiskBacktester::new(0.99, 0.0)
+        .ok()
+        .and_then(|bt| {
+            let (var, es) = bt
+                .benchmark_var_and_es(&pnls, BacktestBenchmarkKind::ParametricNormal)
+                .ok()?;
+            let rep = bt
+                .backtest_var_and_es_scalar(&pnls, var, es, BacktestBenchmarkKind::ParametricNormal)
+                .ok()?;
+            Some(rep.basel.capital_multiplier + rep.acerbi_szekely.map_or(0.0, |a| a.z2))
+        })
+        .unwrap_or(0.0);
+
+    // 5. Live Structured Quotes: DSF, RPA, DatedBondRepo, DatedPairwiseVarianceSwap
+    let null_cal = BitsetCalendar::null_calendar();
+    let dsf_deliv = as_of.add_period(Period::Months(3), false);
+    let dsf_term = DeliverableSwapFuture::from_vanilla_terms(
+        dsf_deliv,
+        dsf_deliv.add_period(Period::Years(2), false),
+        None,
+        100_000.0,
+        100_000.0,
+        0.045,
+        Period::Months(6),
+        Period::Months(3),
+        &dc,
+        &dc,
+        &null_cal,
+        BusinessDayConvention::Unadjusted,
+        0.0,
+        true,
+    )
+    .ok()
+    .and_then(|dsf| {
+        let res = match &ir_usd {
+            Some(lgm) => dsf.price_with_lgm(as_of, &usd_curve, &usd_proj, &dc, lgm),
+            None => dsf.price_discounting(as_of, &usd_curve, &usd_proj, &dc),
+        }
+        .ok()?;
+        Some(0.01 * res.quoted_price)
+    })
+    .unwrap_or(0.0);
+
+    let rpa_fixed: Vec<_> = (0..=4)
+        .map(|k| as_of.add_period(Period::Months(6 * k), false))
+        .collect();
+    let rpa_float: Vec<_> = (0..=8)
+        .map(|k| as_of.add_period(Period::Months(3 * k), false))
+        .collect();
+    let rpa_term = RiskParticipationAgreement::vanilla_swap(
+        &rpa_fixed,
+        &rpa_float,
+        &rpa_float,
+        100_000.0,
+        0.045,
+        0.0,
+        true,
+        0.0025,
+        true,
+        0.50,
+        0.40,
+        as_of,
+        as_of.add_period(Period::Years(2), false),
+        true,
+        dc.clone(),
+    )
+    .ok()
+    .and_then(|rpa| {
+        let cred =
+            SurvivalProbabilityCurve::try_new(as_of, vec![1.0, 2.0], vec![cpty_hazard; 2]).ok()?;
+        let v = try_price_rpa(
+            &rpa,
+            &usd_curve,
+            &usd_proj,
+            &cred,
+            &RpaModel::HullWhite1F {
+                mean_reversion: 0.03,
+                volatility: 0.0085,
+            },
+            &RpaEngineConfig::default(),
+        )
+        .ok()?;
+        Some(1e-2 * v.npv)
+    })
+    .unwrap_or(0.0);
+
+    let bond_spec = DatedFixedBondSpec::from(FixedRateBondSpec::new(
+        as_of,
+        as_of.add_period(Period::Years(5), false),
+        0.045,
+        Frequency::Semiannual,
+        100.0,
+        Arc::new(null_cal),
+        BusinessDayConvention::Unadjusted,
+        dc.clone(),
+    ));
+    let repo_rate = (r_ois_1y - 0.0015).max(0.001);
+    let repo_curve = FlatForwardCurve::new(as_of, repo_rate);
+    let empty_fixings = BTreeMap::new();
+    let repo_term = DatedBondRepo::try_from_spec(
+        &bond_spec,
+        as_of,
+        as_of.add_period(Period::Months(3), false),
+        1_000.0,
+        RepoPurchaseCash::FromCollateralAndHaircut {
+            haircut: 0.0,
+            historical_start_dirty_price: None,
+        },
+        BondRepoRate::Fixed(repo_rate),
+        dc.clone(),
+        true,
+    )
+    .ok()
+    .and_then(|repo| {
+        let v = repo
+            .price_discounting(&BondRepoMarket {
+                bond_discount_curve: &usd_curve,
+                bond_curve_dc: &dc,
+                repo_discount_curve: &repo_curve,
+                repo_curve_dc: &dc,
+                ois_discount_curve: Some((&usd_curve, &dc)),
+                floating_projection_curve: None,
+                historical_rate_fixings: &empty_fixings,
+            })
+            .ok()?;
+        Some(10.0 * v.implied_repo_rate.unwrap_or(0.0))
+    })
+    .unwrap_or(0.0);
+
+    let val_sched: Vec<_> = (0..4)
+        .map(|k| as_of.add_period(Period::Months(k), false))
+        .collect();
+    let lag_sched: Vec<_> = (1..=4)
+        .map(|k| as_of.add_period(Period::Months(k), false))
+        .collect();
+    let pvar_term = DatedPairwiseVarianceSwap::new(
+        PairwisePosition::Long,
+        0.20,
+        0.22,
+        0.185,
+        5_000.0,
+        5_000.0,
+        10_000.0,
+        val_sched,
+        lag_sched.clone(),
+        lag_sched[3],
+    )
+    .ok()
+    .and_then(|sw| {
+        let v = sw
+            .price_details(
+                as_of,
+                &usd_curve,
+                &dc,
+                &PairwiseVarianceSwapMarket {
+                    forward_vol_1: PairwiseForwardVolSource::ConstantVol(eq_vol),
+                    forward_vol_2: PairwiseForwardVolSource::ConstantVol(
+                        (eq_vol * 1.10).clamp(0.05, 1.5),
+                    ),
+                    basket_forward_vol: None,
+                    correlation: 0.50,
+                    fixings_1: &[],
+                    fixings_2: &[],
+                    spot_1: Some(spot),
+                    spot_2: Some(spot * 1.02),
+                },
+            )
+            .ok()?;
+        Some(1e-2 * v.npv + 10.0 * v.fair_basket_strike)
+    })
+    .unwrap_or(0.0);
+
+    let pnl_term = pnl_rep.map_or(0.0, |r| 1e-2 * r.portfolio.full_reval_clean_pnl);
+
+    simm_term
+        + xva_alloc_term
+        + cg_term
+        + pnl_term
+        + 1e-2 * par_term
+        + bt_term
+        + dsf_term
+        + rpa_term
+        + repo_term
+        + pvar_term
+}

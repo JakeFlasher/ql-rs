@@ -16,9 +16,16 @@ lane count and is distinct from a two-direction hyper-dual representation.
 
 [The tape implementation](../crates/ql-ad/src/tape.rs) uses indexed arena data
 and a thread-local active recording scope with guards. Marks/rewinds support
-repeated path work. It is not a promise that every engine uses a SIMD tape or
-shares a pre-recorded prefix across threads. Seeds, draw order, tape lifetime
-and reduction order are part of reproducible sensitivity calculations.
+repeated path work, and `TapeScope::rollback_on_err` restores the active tape
+length whenever a fallible `<T: Real>` kernel returns `Err`, preventing leaked
+nodes across error paths. In `ql-xva::cg_xva_sensi`, `CgXvaEngine` isolates a
+single-backward-sweep `ArenaTape` computation graph via `TapeScope::guard` to
+differentiate bilateral CVA, DVA, FCA, FBA, and MVA proxies with respect to
+multi-currency zero curves, FX spots, hazard pillars, and funding spreads; pathwise
+adjoint accuracy still assumes fixed Monte Carlo draws and locally smooth payoffs.
+It is not a promise that every engine uses a SIMD tape or shares a pre-recorded
+prefix across threads. Seeds, draw order, tape lifetime and reduction order are
+part of reproducible sensitivity calculations.
 
 ## Implicit differentiation of calibration
 
@@ -67,6 +74,26 @@ This assumes fixed spline knots, meeting dates and turn windows, nonsingular sta
 blocks \(G^{(s)}_{\theta^{(s)}}\), and \(C^2\) residuals at the converged root;
 roughness-penalized overdetermined stages differentiate the penalized normal
 equations rather than exact pillar interpolation.
+
+Given zero-rate or hazard-rate pillars \(z\in\mathbb R^N\) and fair par rates or
+par CDS spreads \(c^{\mathrm{par}}(z)\in\mathbb R^N\) with Jacobian
+\(J_{rc}=\partial c_r^{\mathrm{par}}/\partial z_c\), `ZeroToParConverter`
+(`ql-portfolio::par_sensitivity_and_pnl`) maps zero sensitivities to par
+sensitivities via \(\delta_{\mathrm{par}}=J^{-T}\delta_{\mathrm{zero}}\) and
+par stress scenarios via \(\Delta z=J^{-1}\Delta c^{\mathrm{par}}\), preserving
+first-order P&L invariance \(\delta_{\mathrm{zero}}^T\Delta z=\delta_{\mathrm{par}}^T\Delta c^{\mathrm{par}}\);
+optional diagonal-floor or Tikhonov regularization trades controlled bias for
+invertibility when benchmark pillars are weakly conditioned. Analogously,
+`CcLgmFxOptionVegaParConverter` (`ql-models::cross_asset_model`)
+inverts the lower-triangular Jacobian
+\(J_{ij}=\partial\sigma_{\mathrm{imp}}(T_i)/\partial\sigma_{\mathrm{FX},j}\)
+(including cross-currency IR–FX correlation terms) by exact forward substitution.
+Using cached `MultiCurvePortfolioDag` `Dual2` factor jets, `PnlExplainEngine`
+decomposes clean full-revaluation P&L \(V(t_0,m_1)-V(t_0,m_0)\) into first-order
+delta \(\nabla_q V\cdot\Delta q\), second-order diagonal and cross gamma
+\(\tfrac{1}{2}\Delta q^T H_q V\,\Delta q\), and time-step theta/roll-down
+\(V(t_1,m_0)-V(t_0,m_0)+\mathrm{CF}_{t_0\to t_1}\), isolating higher-order
+unexplained residuals.
 
 ## Constrained allocation, spectral shrinkage and risk budgeting
 
@@ -147,7 +174,15 @@ A calibrated short-rate tree fits successive curve discounts by forward state
 prices before rollback. An additive short-rate shift can satisfy
 \(\alpha_m=\log(\sum_jQ_{m,j}e^{-x_j\Delta t}/P(0,t_{m+1}))/\Delta t\).
 Exercise order, accrued coupons and mapping irregular dates onto tree steps
-remain financial conventions, not storage details.
+remain financial conventions, not storage details. For 1F Linear Gaussian Markov
+multi-leg Bermudan options (`ql-rates::multileg_lgm_solvers`),
+`LgmConvolutionSolver` rolls numeraire-deflated values \(U(t)=V(t)/N(t,z)\)
+backward between exercise dates in single exact Gaussian steps via Hagan
+piecewise-linear or Gauss–Hermite quadrature on \([-s_x\sqrt{\zeta(t)},+s_x\sqrt{\zeta(t)}]\),
+whereas `LgmFdSolver` solves \(\partial_t U+\frac{1}{2}\alpha(t)^2\partial_{zz}U=0\)
+with Crank–Nicolson stepping and Rannacher implicit-Euler half-steps at exercise
+discontinuities; grid half-width \(s_x\), quadrature order, and interpolation rule
+determine numerical discretization error.
 
 Longstaff–Schwartz learns a continuation policy and evaluates it on separate
 paths. Pathwise differentiation with a frozen policy is not automatically an
@@ -233,6 +268,28 @@ sensitivity inputs; it does not bound model-specification error, and `Dual2` quo
 sensitivities at the winning node assume the discrete optimal regime remains
 locally invariant.
 
+CRIF-based ISDA SIMM (`v2.6`–`v2.8`) and BCBS-IOSCO IM Schedule engines
+(`ql-xva::crif_simm`) propagate `<T: Real>` derivatives through risk-weight,
+concentration-threshold, and curvature \(\lambda(\theta)\) formulas; local
+derivatives are piecewise smooth and exhibit kinks at concentration thresholds
+and zero-sensitivity boundaries. Pathwise CSA collateral accounts
+(`ql-xva::collateral_and_allocation`) enforce explicit MPoR lag conventions
+(`CollateralLagMode`), thresholds, and MTAs before Pykhtin–Rosen marginal Euler
+allocation decomposes netting-set CVA, DVA, FCA, and FBA additively across trades
+via conditional exposure contributions \(\mathbb E[V_i(t)\mathbf 1_{\{E(t)>0\}}]\)
+(alongside relative-fair-value and incremental-standalone methods).
+
+Regulatory market-risk and bilateral SIMM backtesting
+(`ql-portfolio::market_risk_backtest`) combines exact Binomial-CDF Basel
+traffic-light zones, Kupiec unconditional coverage \(LR_{\mathrm{uc}}\)
+(\(\chi^2_1\)), Christoffersen Markov conditional coverage
+\(LR_{\mathrm{cc}}=LR_{\mathrm{uc}}+LR_{\mathrm{ind}}\) (\(\chi^2_2\)), and
+Acerbi–Szekely Expected Shortfall tests
+\(Z_1=1-\frac{1}{N_{\mathrm{exc}}}\sum_{I_t=1}L_t/\mathrm{ES}_t\) and
+\(Z_2=1-\frac{1}{N(1-c)}\sum_{t=1}^N L_t I_t/\mathrm{ES}_t\). Small-sample
+exception counts limit statistical power and do not independently diagnose
+tail-shape misspecification beyond the tested confidence level.
+
 ## Additional model families
 
 - SLV particle calibration approximates
@@ -256,6 +313,23 @@ locally invariant.
   randomized Hull–White (`ql-rates::cheyette_smile_and_rfr::RandomizedHullWhite`)
   generates swaption skews/smiles via finite Gauss–Hermite mean-reversion mixtures;
   CMS, swaption and inflation convexity corrections remain model-specific.
+  Duration-adjusted CMS TSR replication (`ql-rates::dsf_cdi_and_cms_tsr`) imposes
+  \(\mathbb E^A[P(T,T_p)/A(T)]=P(0,T_p)/A(0)\) under linear or exponential
+  annuity mappings over Normal or Shifted-SABR smiles (handling the removable
+  singularity at \(S=0\) on \(1+S>0\)), while Deliverable Swap Futures apply
+  exact LGM1F daily-margining drift shift
+  \(\int_0^{T_d}(H(T_d)-H(u))\alpha(u)^2\,du\).
+- SABR FX delta smiles (`ql-fx::sabr_fx_smile`) inherit Hagan small-time
+  lognormal expansion limits, require branch selection on non-monotone
+  premium-adjusted call deltas, and distinguish sticky-strike from sticky-delta
+  spot sensitivities.
+- Structured credit (`ql-credit::rpa_and_cls`) prices Risk Participation
+  Agreements by Hull–White Jamshidian or Bachelier swaptionlet decomposition over
+  monitoring intervals and prices Collateralized Bond Obligations by deterministic
+  Philox 1-factor Gaussian-copula waterfall simulation; pairwise/dispersion
+  variance swaps and outperformance options (`ql-exotics::pairwise_var_and_outperformance`)
+  require no-arbitrage variance inputs, PSD 2- or 3-factor spot/FX correlations,
+  and explicit treatment of deterministic zero-vol kinks.
 - Monotone-convex forwards preserve pillar integrals; positivity depends on inputs
   and enforcement options. Meeting-date OIS curves encode scheduled jumps.
 - eSSVI butterfly and calendar constraints, model-free VIX strip replication and
