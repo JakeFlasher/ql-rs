@@ -1,0 +1,4131 @@
+use super::macros_and_helpers::{date, def_dual4_benchmark};
+use ql_ad::Real;
+use ql_credit::{
+    OKaneBespokeBaseCorrelationSpec, SurvivalProbabilityCurve,
+    price_okane_bespoke_tranche_and_student_t_basket,
+};
+use ql_curves::FlatForwardCurve;
+use ql_fixed_income::{
+    NelsonSiegelSvensson, TuckmanKeyRateDurationSpec,
+    analyze_tuckman_key_rate_durations_and_pca_hedge,
+};
+use ql_fx::{WystupFxStructuredProductSpec, evaluate_wystup_fx_accumulator_and_dcd};
+use ql_inflation::{
+    BrigoMercurioInflationMarketModelSpec, JarrowYildirimParams, ZeroInflationCurve,
+    price_brigo_mercurio_yoy_and_lpi_market_model,
+};
+use ql_models::HestonParams;
+
+pub fn tuckman_repo_bk_fva_decs_mbs_io_po_kyle_pin_gp_aim_gjr_dcc_lppl_spectral_brinson_carino_prelec_path_sig_workloads<
+    T: Real,
+>(
+    x: [T; 4],
+) -> [T; 12] {
+    let dx0 = x[0] * T::from_f64(0.01);
+    let dx1 = x[1] * T::from_f64(0.01);
+    let dx2 = x[2] * T::from_f64(0.01);
+    let dx3 = x[3] * T::from_f64(0.01);
+    let repo = ql_curves::evaluate_tuckman_repo_specialness_and_oftr_basis(
+        &ql_curves::TuckmanRepoSpecialnessBasisSpec {
+            otr_dirty_price: T::from_f64(100.0) + x[0],
+            otr_yield: T::from_f64(0.04) + dx1,
+            oftr_yield: T::from_f64(0.0415) + dx2,
+            modified_duration: T::from_f64(7.5),
+            gc_repo_rate: T::from_f64(0.05) + dx3,
+            special_repo_rate: T::from_f64(0.035),
+            specialness_horizon_years: T::from_f64(0.25),
+            repo_haircut_fraction: T::from_f64(0.02),
+            equity_funding_rate: T::from_f64(0.06),
+        },
+    );
+    let bk = ql_credit::evaluate_crepey_burgard_kjaer_bilateral_xva_and_fva(
+        &ql_credit::CrepeyBurgardKjaerBilateralFvaSpec {
+            time_grid: vec![T::from_f64(0.5), T::one(), T::from_f64(2.0)],
+            epe_profile: vec![
+                T::from_f64(10.0) + x[0],
+                T::from_f64(12.0) + x[1],
+                T::from_f64(8.0),
+            ],
+            ene_profile: vec![T::from_f64(6.0), T::from_f64(7.0), T::from_f64(5.0)],
+            cpty_hazard_rate: T::from_f64(0.02) + dx2,
+            bank_hazard_rate: T::from_f64(0.015) + dx3,
+            cpty_recovery_rate: T::from_f64(0.4),
+            bank_recovery_rate: T::from_f64(0.4),
+            risk_free_rate: T::from_f64(0.03),
+            liquidity_funding_spread: T::from_f64(0.008),
+            burgard_kjaer_alpha: T::from_f64(0.5),
+        },
+    );
+    let decs = ql_fixed_income::evaluate_despiegeleer_mandatory_convertible_decs_and_percs(
+        &ql_fixed_income::DeSpiegeleerMandatoryConvertibleDecsSpec {
+            spot_price: T::from_f64(100.0) + x[0],
+            par_amount: T::from_f64(100.0),
+            lower_strike_kl: T::from_f64(90.0),
+            upper_strike_ku: T::from_f64(120.0),
+            decs_coupon_rate: T::from_f64(0.06),
+            risk_free_rate: T::from_f64(0.03) + dx1,
+            dividend_yield: T::from_f64(0.02),
+            credit_spread: T::from_f64(0.015),
+            lower_strike_vol: T::from_f64(0.25) + dx2,
+            upper_strike_vol: T::from_f64(0.22) + dx3,
+            maturity_years: T::from_f64(3.0),
+        },
+    );
+    let mbs = ql_fixed_income::evaluate_davidson_levin_four_factor_prepayment_io_po(
+        &ql_fixed_income::DavidsonLevinFourFactorIoPoSpec {
+            initial_balance: T::from_f64(100.0),
+            gross_wac_rate: T::from_f64(0.06),
+            net_passthrough_coupon: T::from_f64(0.055),
+            current_mortgage_rate: T::from_f64(0.05) + dx0,
+            base_turnover_cpr: T::from_f64(0.06),
+            max_refi_cpr: T::from_f64(0.35) + dx1,
+            burnout_sensitivity_beta: T::from_f64(0.5),
+            seasonality_amplitude: T::from_f64(0.1),
+            oas_discount_rate: T::from_f64(0.045) + dx2,
+            num_periods: 12,
+        },
+    );
+    let kyle = ql_portfolio::evaluate_foucault_kyle_lambda_and_ekop_pin(
+        &ql_portfolio::FoucaultKyleEkopPinSpec {
+            prior_price_p0: T::from_f64(100.0),
+            insider_valuation_v: T::from_f64(105.0) + x[0],
+            fundamental_std_sigma_v: T::from_f64(2.0) + dx1,
+            noise_order_std_sigma_u: T::from_f64(10.0) + x[2],
+            event_prob_alpha: T::from_f64(0.3),
+            bad_news_prob_delta: T::from_f64(0.4),
+            informed_arrival_mu: T::from_f64(40.0) + x[3],
+            uninformed_buy_eps_b: T::from_f64(50.0),
+            uninformed_sell_eps_s: T::from_f64(50.0),
+            observed_buys_b: T::from_f64(75.0),
+            observed_sells_s: T::from_f64(48.0),
+        },
+    );
+    let gp = ql_portfolio::evaluate_garleanu_pedersen_dynamic_aim_portfolio(
+        &ql_portfolio::GarleanuPedersenDynamicAimSpec {
+            current_weights: [T::from_f64(0.2), T::from_f64(0.1)],
+            fast_alpha_signal: [T::from_f64(0.04) + dx0, T::from_f64(0.02) + dx1],
+            slow_alpha_signal: [T::from_f64(0.03), T::from_f64(0.025)],
+            fast_decay_phi: T::from_f64(0.5),
+            slow_decay_phi: T::from_f64(0.1),
+            covariance_2x2: [
+                [T::from_f64(0.04), T::from_f64(0.01)],
+                [T::from_f64(0.01), T::from_f64(0.05)],
+            ],
+            risk_aversion_gamma: T::from_f64(2.0) + dx2,
+            transaction_cost_lambda: T::from_f64(0.5) + dx3,
+            discount_rate_rho: T::from_f64(0.05),
+        },
+    );
+    let gjr = ql_portfolio::evaluate_tsay_gjr_and_dcc_garch_dynamic_correlation(
+        &ql_portfolio::TsayGjrDccGarchSpec {
+            bivariate_returns: vec![
+                [T::from_f64(-0.02) + dx0, T::from_f64(-0.015) + dx1],
+                [T::from_f64(0.012) + dx2, T::from_f64(-0.01) + dx3],
+                [T::from_f64(-0.018), T::from_f64(-0.022)],
+            ],
+            omega: [T::from_f64(0.00002), T::from_f64(0.00003)],
+            alpha: [T::from_f64(0.05), T::from_f64(0.06)],
+            gjr_gamma: [T::from_f64(0.08), T::from_f64(0.07)],
+            beta: [T::from_f64(0.85), T::from_f64(0.84)],
+            unconditional_corr: T::from_f64(0.5),
+            dcc_a: T::from_f64(0.05),
+            dcc_b: T::from_f64(0.90),
+        },
+    );
+    let lppl = ql_portfolio::evaluate_sornette_jls_lppl_crash_hazard(
+        &ql_portfolio::SornetteJlsLpplCrashHazardSpec {
+            current_time_t: T::from_f64(1.0),
+            critical_time_tc: T::from_f64(1.5) + dx0,
+            horizon_dt: T::from_f64(0.1),
+            peak_log_price_a: T::from_f64(5.0) + dx1,
+            power_law_slope_b: T::from_f64(-0.4) + dx2,
+            log_periodic_amp_c: T::from_f64(0.03),
+            critical_exponent_m: T::from_f64(0.5),
+            log_periodic_omega: T::from_f64(6.5),
+            phase_phi: T::from_f64(1.0),
+            crash_loss_kappa: T::from_f64(0.2) + dx3,
+        },
+    );
+    let spec = ql_portfolio::evaluate_follmer_schied_entropic_and_spectral_risk(
+        &ql_portfolio::FollmerSchiedEntropicSpectralRiskSpec {
+            ordered_losses: vec![
+                T::from_f64(0.5) + dx0,
+                T::from_f64(1.2) + dx1,
+                T::from_f64(2.5) + dx2,
+                T::from_f64(4.0) + dx3,
+            ],
+            entropic_theta: T::from_f64(0.5),
+            spectral_power_gamma: T::from_f64(2.5),
+        },
+    );
+    let brin = ql_portfolio::evaluate_bacon_brinson_fachler_and_carino_linking(
+        &ql_portfolio::BaconBrinsonFachlerCarinoSpec {
+            portfolio_sector_weights: vec![T::from_f64(0.6), T::from_f64(0.4)],
+            benchmark_sector_weights: vec![T::from_f64(0.5), T::from_f64(0.5)],
+            portfolio_sector_returns: vec![T::from_f64(0.08) + dx0, T::from_f64(0.03) + dx1],
+            benchmark_sector_returns: vec![T::from_f64(0.06), T::from_f64(0.02)],
+            multi_period_port_returns: vec![
+                T::from_f64(0.04) + dx0,
+                T::from_f64(0.03) + dx1,
+                T::from_f64(-0.01) + dx2,
+            ],
+            multi_period_bench_returns: vec![
+                T::from_f64(0.03),
+                T::from_f64(0.02),
+                T::from_f64(-0.015),
+            ],
+        },
+    );
+    let prel = ql_portfolio::evaluate_wakker_prelec_rdu_and_choquet_ambiguity(
+        &ql_portfolio::WakkerPrelecChoquetProspectSpec {
+            sorted_outcomes: [
+                T::from_f64(-10.0) + x[0],
+                T::from_f64(-2.0),
+                T::from_f64(8.0) + x[1],
+                T::from_f64(20.0) + x[2],
+            ],
+            state_probabilities: [
+                T::from_f64(0.1),
+                T::from_f64(0.3),
+                T::from_f64(0.4),
+                T::from_f64(0.2),
+            ],
+            reference_point: T::zero(),
+            prelec_curvature_alpha: T::from_f64(0.65),
+            prelec_elevation_beta: T::from_f64(1.0) + dx3,
+            tk_value_exponent: T::from_f64(0.88),
+            loss_aversion_lambda: T::from_f64(2.25),
+            ambiguity_aversion_delta: T::from_f64(0.15),
+        },
+    );
+    let sig = ql_dml::evaluate_bayer_path_signature_chen_and_levy_area(
+        &ql_dml::BayerPathSignatureChenLevyAreaSpec {
+            time_grid: vec![T::zero(), T::from_f64(0.5), T::one()],
+            spot_path: vec![
+                T::from_f64(100.0) + x[0],
+                T::from_f64(104.0) + x[1],
+                T::from_f64(102.0) + x[2],
+            ],
+            linear_functional_weights: [
+                T::from_f64(0.1),
+                T::from_f64(0.2),
+                T::from_f64(0.3),
+                T::from_f64(0.4),
+                T::from_f64(-0.2),
+                T::from_f64(0.1) + dx3,
+            ],
+        },
+    );
+    [
+        repo.haircut_funded_levered_roe,
+        bk.total_burgard_kjaer_xva_charge,
+        decs.decs_mandatory_fair_value,
+        mbs.passthrough_present_value,
+        kyle.expected_insider_profit + kyle.posterior_event_probability,
+        gp.expected_net_utility_gain,
+        gjr.terminal_equal_weight_portfolio_vol,
+        lppl.lppl_fitted_price,
+        spec.entropic_convex_risk_measure + spec.kusuoka_power_spectral_risk_measure,
+        brin.carino_smoothed_active_return,
+        prel.prospect_certainty_equivalent,
+        sig.signature_linear_payoff + sig.signed_levy_area,
+    ]
+}
+
+def_dual4_benchmark! { [12] benchmark_tuckman_repo_bk_fva_decs_mbs_io_po_kyle_pin_gp_aim_gjr_dcc_lppl_spectral_brinson_carino_prelec_path_sig => "46_tuckman_repo_bk_fva_decs_mbs_io_po_kyle_pin_gp_aim_gjr_dcc_lppl_spectral_brinson_carino_prelec_path_sig", "Tuckman-Repo / BK-FVA / DECS / MBS-IO-PO / Kyle-PIN / GP-Aim / GJR-DCC / LPPL / Spectral-Risk / Brinson-Carino / Prelec-CPT / Path-Sig AD", 1e-4, tuckman_repo_bk_fva_decs_mbs_io_po_kyle_pin_gp_aim_gjr_dcc_lppl_spectral_brinson_carino_prelec_path_sig_workloads }
+
+pub fn cochrane_ftpl_g2_twist_mingone_essvi_offshore_cb_acharya_coco_albanese_mpor_double_heston_curran_asian_warin_storage_roll_corwin_busseti_kelly_agrawal_kkt_workloads<
+    T: Real,
+>(
+    x: [T; 4],
+) -> [T; 12] {
+    let ftpl = ql_inflation::evaluate_cochrane_ftpl_and_maturity_inflation_smoothing(
+        &ql_inflation::CochraneFiscalTheoryPriceLevelSpec {
+            debt_maturities_years: vec![T::from_f64(1.0), T::from_f64(5.0), T::from_f64(10.0)],
+            nominal_debt_face_values: vec![
+                T::from_f64(30.0) + x[0],
+                T::from_f64(30.0),
+                T::from_f64(40.0),
+            ],
+            nominal_zero_yields: vec![
+                T::from_f64(0.03) + x[1] * T::from_f64(0.01),
+                T::from_f64(0.032),
+                T::from_f64(0.035),
+            ],
+            real_zero_yields: vec![T::from_f64(0.01), T::from_f64(0.012), T::from_f64(0.015)],
+            primary_real_surpluses: vec![T::from_f64(5.0), T::from_f64(5.2), T::from_f64(5.4)],
+            terminal_surplus_growth_rate: T::from_f64(0.02),
+            fiscal_surplus_shock_fraction: T::from_f64(-0.05),
+            expected_future_inflation_rise: T::from_f64(0.01) + x[2] * T::from_f64(0.01),
+            inflation_risk_beta: T::from_f64(0.4),
+            inflation_volatility: T::from_f64(0.1) + x[3] * T::from_f64(0.01),
+            tips_liquidity_spread: T::from_f64(0.002),
+        },
+    );
+    let g2 = ql_rates::price_brigo_mercurio_g2_twist_and_swaption(
+        &ql_rates::BrigoMercurioG2TwistSwaptionSpec {
+            a: T::from_f64(0.1),
+            sigma: T::from_f64(0.01),
+            b: T::from_f64(0.3),
+            eta: T::from_f64(0.015),
+            rho: T::from_f64(-0.4),
+            flat_zero_rate: T::from_f64(0.03) + x[0] * T::from_f64(0.001),
+            option_expiry: T::from_f64(1.0),
+            swap_payment_times: vec![T::from_f64(1.0), T::from_f64(2.0), T::from_f64(3.0)],
+            fixed_strike: T::from_f64(0.03),
+            notional: T::from_f64(1.0),
+        },
+    );
+    let ess = ql_vol::evaluate_mingone_global_arbitrage_free_essvi(
+        &ql_vol::MingoneGlobalArbitrageFreeEssviSpec {
+            expiries: vec![T::from_f64(1.0), T::from_f64(2.0)],
+            raw_theta_increments: vec![x[0], x[1]],
+            raw_rho_params: vec![T::from_f64(-0.2), T::from_f64(-0.1)],
+            raw_psi_fractions: vec![x[2], x[3]],
+            test_log_moneyness_grid: vec![T::from_f64(-1.0), T::from_f64(0.0), T::from_f64(1.0)],
+        },
+    );
+    let cb = ql_fx::price_cross_currency_convertible_and_warrant_bond(
+        &ql_fx::CrossCurrencyConvertibleWarrantSpec {
+            domestic_stock_spot: T::from_f64(100.0) + x[0],
+            domestic_conversion_strike: T::from_f64(100.0),
+            spot_fx_for_per_dom: T::from_f64(1.1),
+            fixed_contractual_fx_for_per_dom: T::from_f64(1.1),
+            foreign_bond_par: T::from_f64(100.0),
+            foreign_coupon_rate: T::from_f64(0.03),
+            r_domestic: T::from_f64(0.03),
+            r_foreign: T::from_f64(0.02),
+            stock_dividend_yield: T::from_f64(0.01),
+            credit_spread: T::from_f64(0.02),
+            stock_vol: T::from_f64(0.2),
+            fx_vol: T::from_f64(0.1),
+            corr_stock_fx: T::from_f64(0.2),
+            maturity: T::from_f64(5.0),
+        },
+    );
+    let bank = ql_fixed_income::analyze_acharya_feds_bank_run_and_optimal_coco(
+        &ql_fixed_income::AcharyaFedsBankRunAndCocoSpec {
+            initial_securities_assets: T::from_f64(100.0),
+            asset_effective_duration: T::from_f64(5.0),
+            insured_deposits: T::from_f64(40.0),
+            uninsured_deposits: T::from_f64(45.0),
+            deposit_rate_beta: T::from_f64(0.5),
+            deposit_operating_cost_rate: T::from_f64(0.005),
+            at1_coco_principal: T::from_f64(5.0),
+            initial_short_rate: T::from_f64(0.03),
+            parallel_rate_shock: x[1].abs() * T::from_f64(0.01),
+            run_sensitivity_steepness: T::from_f64(30.0),
+            fire_sale_liquidation_haircut: T::from_f64(0.1),
+            coco_write_down_efficiency: T::from_f64(0.9),
+        },
+    );
+    let xva = ql_xva::compute_albanese_crepey_mpor_and_balance_sheet_xva(
+        &ql_xva::AlbaneseCrepeyMporBalanceSheetSpec {
+            exposure_times: vec![T::from_f64(1.0), T::from_f64(2.0)],
+            clean_mtm_profile: vec![T::from_f64(1.0) + x[0], T::from_f64(2.0) + x[1]],
+            portfolio_vol_profile: vec![
+                T::from_f64(0.2) + x[2] * T::from_f64(0.01),
+                T::from_f64(0.2) + x[3] * T::from_f64(0.01),
+            ],
+            scheduled_cashflows_in_mpor: vec![
+                T::from_f64(0.01) + x[0] * T::from_f64(0.001),
+                T::from_f64(0.02) + x[1] * T::from_f64(0.001),
+            ],
+            mpor_years: T::from_f64(0.05) + x[2] * T::from_f64(0.001),
+            csa_threshold: T::from_f64(0.1) + x[3] * T::from_f64(0.01),
+            risk_free_rate: T::from_f64(0.03) + x[0] * T::from_f64(0.001),
+            cpty_hazard_rate: T::from_f64(0.02),
+            cpty_lgd: T::from_f64(0.6),
+            bank_hazard_rate: T::from_f64(0.01),
+            bank_lgd: T::from_f64(0.6),
+            economic_capital_profile: vec![T::from_f64(0.05), T::from_f64(0.05)],
+            hurdle_rate: T::from_f64(0.1),
+            initial_margin_profile: vec![T::from_f64(0.1), T::from_f64(0.1)],
+            im_funding_spread: T::from_f64(0.01),
+        },
+    );
+    let dh = ql_models::evaluate_double_heston_cumulants_and_kernel_slv(
+        &ql_models::DoubleHestonKernelSlvSpec {
+            spot: T::from_f64(100.0),
+            strike: T::from_f64(100.0),
+            maturity: T::from_f64(1.0),
+            risk_free_rate: T::from_f64(0.03),
+            dividend_yield: T::from_f64(0.0),
+            v1_0: T::from_f64(0.02),
+            kappa1: T::from_f64(2.0),
+            theta1: T::from_f64(0.02),
+            sigma1: T::from_f64(0.3),
+            rho1: T::from_f64(-0.6),
+            v2_0: T::from_f64(0.01),
+            kappa2: T::from_f64(0.5),
+            theta2: T::from_f64(0.01),
+            sigma2: T::from_f64(0.2),
+            rho2: T::from_f64(-0.3),
+            target_dupire_local_vol: T::from_f64(0.2) + x[0] * T::from_f64(0.01),
+        },
+    );
+    let asian = ql_exotics::price_curran_rogers_shi_arithmetic_asian(
+        &ql_exotics::CurranRogersShiArithmeticAsianSpec {
+            spot: T::from_f64(100.0),
+            strike: T::from_f64(100.0) + x[1],
+            risk_free_rate: T::from_f64(0.03),
+            dividend_yield: T::from_f64(0.0),
+            vol: T::from_f64(0.2),
+            fixing_times: vec![
+                T::from_f64(0.25),
+                T::from_f64(0.5),
+                T::from_f64(0.75),
+                T::from_f64(1.0),
+            ],
+        },
+    );
+    let storage = ql_commodities::evaluate_warin_baeuerle_storage_rolling_hedge(
+        &ql_commodities::WarinBaeuerleStorageRollingHedgeSpec {
+            forward_curve: vec![T::from_f64(3.0) + x[2], T::from_f64(3.1), T::from_f64(3.2)],
+            decision_times: vec![T::from_f64(0.5), T::from_f64(1.0), T::from_f64(1.5)],
+            max_capacity: T::from_f64(10.0),
+            initial_inventory: T::from_f64(2.0),
+            max_injection_step: T::from_f64(1.0),
+            max_withdrawal_step: T::from_f64(1.0),
+            injection_loss_fraction: T::from_f64(0.02),
+            spot_ou_volatility: T::from_f64(0.3),
+            spot_ou_mean_reversion: T::from_f64(1.0),
+            discount_rate: T::from_f64(0.03),
+        },
+    );
+    let micro = ql_portfolio::analyze_harris_roll_corwin_schultz_microstructure(
+        &ql_portfolio::HarrisRollCorwinSchultzMicrostructureSpec {
+            trade_prices: vec![
+                T::from_f64(100.0) + x[0],
+                T::from_f64(100.1) + x[1],
+                T::from_f64(99.9) + x[2],
+                T::from_f64(100.2) + x[3],
+            ],
+            daily_highs: vec![
+                T::from_f64(101.0) + x[0],
+                T::from_f64(102.0) + x[1],
+                T::from_f64(101.5) + x[2],
+            ],
+            daily_lows: vec![
+                T::from_f64(99.0) + x[3],
+                T::from_f64(98.0) + x[0],
+                T::from_f64(98.5) + x[1],
+            ],
+            daily_dollar_volumes: vec![
+                T::from_f64(1e6) * (T::one() + x[0] * T::from_f64(0.01)),
+                T::from_f64(1.1e6) * (T::one() + x[1] * T::from_f64(0.01)),
+                T::from_f64(0.9e6) * (T::one() + x[2] * T::from_f64(0.01)),
+            ],
+            decision_price: T::from_f64(100.0) + x[0],
+            arrival_price: T::from_f64(100.0) + x[1],
+            child_fill_quantities: vec![T::from_f64(10.0) + x[2], T::from_f64(5.0) + x[3]],
+            child_fill_prices: vec![T::from_f64(100.1) + x[0], T::from_f64(100.2) + x[1]],
+            total_order_quantity: T::from_f64(20.0) + x[2],
+            post_trade_benchmark_price: T::from_f64(100.3) + x[3],
+            explicit_commissions: T::from_f64(0.1) + x[0] * T::from_f64(0.001),
+        },
+    );
+    let kelly = ql_portfolio::solve_busseti_boyd_risk_constrained_kelly(
+        &ql_portfolio::BussetiBoydRiskConstrainedKellySpec {
+            excess_return_means: vec![
+                T::from_f64(0.05) + x[0] * T::from_f64(0.001),
+                T::from_f64(0.03),
+            ],
+            covariance: vec![
+                vec![T::from_f64(0.04), T::from_f64(0.01)],
+                vec![T::from_f64(0.01), T::from_f64(0.03)],
+            ],
+            risk_free_rate: T::from_f64(0.02),
+            drawdown_floor_alpha: T::from_f64(0.8),
+            max_drawdown_prob_beta: T::from_f64(0.5),
+            specialist_immediate_capital: T::from_f64(100.0),
+            slow_moving_external_capital: T::from_f64(100.0),
+            capital_arrival_rate: T::from_f64(0.1),
+            dislocation_horizon_years: T::one(),
+            forced_liquidation_notional: T::from_f64(10.0),
+        },
+    );
+    let qp = ql_dml::solve_agrawal_boyd_differentiable_qp_layer(
+        &ql_dml::AgrawalBoydDifferentiableQpSpec {
+            q_matrix: vec![
+                vec![T::from_f64(1.0), T::from_f64(0.0)],
+                vec![T::from_f64(0.0), T::from_f64(1.0)],
+            ],
+            q_linear: vec![T::from_f64(-1.0) - x[0], T::from_f64(-0.5)],
+            a_eq: vec![vec![T::from_f64(1.0), T::from_f64(1.0)]],
+            b_eq: vec![T::from_f64(1.0)],
+            g_ineq: vec![vec![T::from_f64(-1.0), T::from_f64(0.0)]],
+            h_ineq: vec![T::from_f64(0.0)],
+            barrier_tau: T::from_f64(1e-4),
+        },
+    );
+    [
+        ftpl.equilibrium_price_level_p0,
+        g2.payer_swaption_pv,
+        ess.min_durrleman_butterfly_g,
+        cb.embedded_cross_currency_cb_price,
+        bank.economic_equity_post_coco_conversion,
+        xva.sticky_mpor_cva,
+        dh.double_heston_atm_vol,
+        asian.curran_full_conditioned_price,
+        storage.stochastic_total_storage_value,
+        micro.perold_total_implementation_shortfall,
+        kelly.constrained_portfolio_volatility,
+        qp.optimal_objective_value,
+    ]
+}
+
+def_dual4_benchmark! { [12] benchmark_cochrane_ftpl_g2_twist_mingone_essvi_offshore_cb_acharya_coco_albanese_mpor_double_heston_curran_asian_warin_storage_roll_corwin_busseti_kelly_agrawal_kkt => "39_cochrane_ftpl_g2_twist_mingone_essvi_offshore_cb_acharya_coco_albanese_mpor_double_heston_curran_asian_warin_storage_roll_corwin_busseti_kelly_agrawal_kkt", "FTPL / G2++ / eSSVI / Offshore-CB / CoCo / MPOR / Double-Heston / Curran / Warin / Roll-Corwin / Busseti-Kelly / Diff-QP AD", 1e-4, [0.02_f64, -0.01, 0.03, -0.01], 1e-5, cochrane_ftpl_g2_twist_mingone_essvi_offshore_cb_acharya_coco_albanese_mpor_double_heston_curran_asian_warin_storage_roll_corwin_busseti_kelly_agrawal_kkt_workloads }
+
+/// Cross-pillar scalar and forward-mode AD parity workload.
+fn krd_lpi_coco_bergomi2f_cgmy_gueant_meucci_workloads<T: Real>(x: [T; 4]) -> [T; 4] {
+    let p = ql_models::Bergomi2FParams {
+        xi0: T::from_f64(0.04),
+        omega: T::from_f64(1.0) + x[0] * 0.01,
+        theta: T::from_f64(0.5),
+        k1: T::from_f64(1.0),
+        k2: T::from_f64(2.0),
+        rho12: T::from_f64(0.2),
+        rho_s1: T::from_f64(-0.5),
+        rho_s2: T::from_f64(-0.3),
+    };
+    let berg = ql_models::evaluate_bergomi_forward_start_and_var_strip(
+        &ql_models::BergomiForwardStartAndVarStripSpec {
+            params: p,
+            xi_long_run: T::from_f64(0.04),
+            xi_curve_decay: T::from_f64(1.0),
+            forward_start_t1: T::from_f64(0.25),
+            expiry_t2: T::from_f64(1.0),
+            log_moneyness_k: x[1] * T::from_f64(0.1),
+        },
+    );
+    let cg =
+        ql_levy::evaluate_cgmy_fractional_fft_and_pide(&ql_levy::CgmyFractionalFftAndPideSpec {
+            process: ql_levy::CgmyProcess {
+                sigma: T::from_f64(0.15) + x[0] * T::from_f64(0.001),
+                c: T::from_f64(0.5),
+                g: T::from_f64(5.0),
+                m: T::from_f64(5.0),
+                y: T::from_f64(0.7),
+            },
+            spot: T::from_f64(100.0),
+            strikes: vec![T::from_f64(100.0)],
+            risk_free_rate: T::from_f64(0.02) + x[2] * T::from_f64(0.001),
+            dividend_yield: T::from_f64(0.01),
+            expiry: T::from_f64(1.0),
+            damping_alpha: 1.0,
+            fourier_step_eta: 0.1,
+            log_strike_step_lambda: 0.1,
+            small_jump_cutoff_eps: T::from_f64(1e-4),
+        });
+    let cg0 = cg.frft_call_prices.first().copied().unwrap_or_else(T::zero);
+    let coco = ql_fixed_income::price_despiegeleer_coco_and_mandatory_convertible(
+        &ql_fixed_income::DeSpiegeleerCoCoMandatoryConvSpec {
+            notional: T::from_f64(100.0),
+            spot: T::from_f64(100.0) + x[0],
+            risk_free_rate: T::from_f64(0.02),
+            dividend_yield: T::from_f64(0.01),
+            credit_spread: T::from_f64(0.02) + x[1] * T::from_f64(0.001),
+            maturity: T::from_f64(2.0),
+            coupon_rate: T::from_f64(0.05),
+            coupon_freq: 2,
+            decs_lower_strike: T::from_f64(90.0),
+            decs_upper_strike: T::from_f64(110.0),
+            vol_lower_strike: T::from_f64(0.2),
+            vol_upper_strike: T::from_f64(0.2),
+            coco_cet1_trigger_spot: T::from_f64(70.0),
+            coco_ponv_trigger_spot: T::from_f64(50.0),
+            coco_conversion_floor_price: T::from_f64(60.0),
+            coco_equity_vol: T::from_f64(0.2),
+        },
+    );
+    let gue = ql_portfolio::solve_gueant_lehalle_bounded_market_making(
+        &ql_portfolio::GueantLehalleMarketMakingSpec {
+            max_inventory_q: 2,
+            current_inventory_q: 0,
+            horizon: T::from_f64(1.0),
+            num_time_steps: 4,
+            volatility: T::from_f64(0.2),
+            risk_aversion_gamma: T::from_f64(0.5),
+            intensity_decay_k: T::from_f64(1.5) + x[1] * T::from_f64(0.01),
+            base_intensity_a: T::from_f64(2.0),
+            terminal_inventory_penalty: T::from_f64(0.1),
+            adverse_selection_zeta: T::zero(),
+        },
+    );
+    let meu = ql_portfolio::solve_meucci_idzorek_black_litterman_and_plausibility(
+        &ql_portfolio::MeucciIdzorekBlackLittermanSpec {
+            covariance: vec![
+                vec![T::from_f64(0.04), T::from_f64(0.01)],
+                vec![T::from_f64(0.01), T::from_f64(0.09)],
+            ],
+            market_weights: vec![T::from_f64(0.6), T::from_f64(0.4)],
+            risk_aversion_lambda: T::from_f64(2.5),
+            tau: T::from_f64(0.05),
+            view_matrix_p: vec![vec![T::one(), -T::one()]],
+            view_returns_q: vec![T::from_f64(0.03) + x[2] * T::from_f64(0.001)],
+            view_confidences: vec![T::from_f64(0.65)],
+        },
+    );
+    let krd = analyze_tuckman_key_rate_durations_and_pca_hedge(&TuckmanKeyRateDurationSpec {
+        nss_curve: NelsonSiegelSvensson {
+            reference_date: date(2024, 1, 1),
+            beta0: T::from_f64(0.03) + x[0] * T::from_f64(0.001),
+            beta1: T::from_f64(-0.01),
+            beta2: T::from_f64(0.02),
+            beta3: T::from_f64(-0.005),
+            tau1: T::from_f64(1.5),
+            tau2: T::from_f64(4.0),
+        },
+        cashflow_times: vec![
+            T::from_f64(1.0),
+            T::from_f64(2.0),
+            T::from_f64(3.0),
+            T::from_f64(5.0),
+        ],
+        cashflow_amounts: vec![
+            T::from_f64(2.0),
+            T::from_f64(2.0),
+            T::from_f64(2.0),
+            T::from_f64(102.0),
+        ],
+        key_rate_tenors: vec![
+            T::from_f64(1.0),
+            T::from_f64(2.0),
+            T::from_f64(5.0),
+            T::from_f64(10.0),
+        ],
+        pca_decay_lambda: T::from_f64(0.25),
+        benchmark_hedge_tenors: [T::from_f64(2.0), T::from_f64(5.0), T::from_f64(10.0)],
+    });
+    let lpi =
+        price_brigo_mercurio_yoy_and_lpi_market_model(&BrigoMercurioInflationMarketModelSpec {
+            notional: T::from_f64(1_000_000.0),
+            base_cpi: T::from_f64(100.0),
+            payment_times: vec![T::from_f64(1.0), T::from_f64(2.0), T::from_f64(3.0)],
+            forward_cpis: vec![
+                T::from_f64(102.0) + x[1],
+                T::from_f64(104.0) + x[1],
+                T::from_f64(106.0) + x[1],
+            ],
+            nominal_forward_rates: vec![T::from_f64(0.03); 3],
+            nominal_discount_factors: vec![T::from_f64(0.97), T::from_f64(0.94), T::from_f64(0.91)],
+            forward_cpi_vols: vec![T::from_f64(0.01) + x[1] * T::from_f64(0.001); 3],
+            nominal_forward_vols: vec![T::from_f64(0.01); 3],
+            inter_maturity_cpi_corr: T::from_f64(0.5),
+            nominal_cpi_corr: T::from_f64(0.2),
+            lpi_floor: T::from_f64(-0.02),
+            lpi_cap: T::from_f64(0.03),
+            fixed_swap_rate: T::from_f64(0.02) + x[1] * T::from_f64(0.001),
+        });
+    let cdo = price_okane_bespoke_tranche_and_student_t_basket(&OKaneBespokeBaseCorrelationSpec {
+        index_detachments: vec![
+            T::from_f64(0.03),
+            T::from_f64(0.07),
+            T::from_f64(0.10),
+            T::from_f64(0.15),
+        ],
+        index_base_correlations: vec![
+            T::from_f64(0.35),
+            T::from_f64(0.40),
+            T::from_f64(0.45),
+            T::from_f64(0.50),
+        ],
+        index_expected_loss: T::from_f64(0.04) + x[2] * T::from_f64(0.001),
+        bespoke_hazard_rates: vec![T::from_f64(0.02); 5],
+        bespoke_recovery_rate: T::from_f64(0.4),
+        bespoke_attachment: T::from_f64(0.03),
+        bespoke_detachment: T::from_f64(0.10),
+        strike_mapping_exponent_gamma: T::from_f64(1.0),
+        student_t_dof_nu: T::from_f64(6.0) + x[2],
+        maturity: T::from_f64(5.0),
+        risk_free_rate: T::from_f64(0.02),
+    });
+    let fx = evaluate_wystup_fx_accumulator_and_dcd(&WystupFxStructuredProductSpec {
+        spot: T::from_f64(1.10) + x[3] * T::from_f64(0.01),
+        accumulator_strike: T::from_f64(1.05),
+        knockout_barrier: T::from_f64(1.20),
+        downside_gearing: T::from_f64(2.0),
+        domestic_rate: T::from_f64(0.02),
+        foreign_rate: T::from_f64(0.01),
+        volatility: T::from_f64(0.12) + x[3] * T::from_f64(0.001),
+        fixing_times: vec![
+            T::from_f64(0.25),
+            T::from_f64(0.5),
+            T::from_f64(0.75),
+            T::from_f64(1.0),
+        ],
+        guaranteed_fixings: 1,
+        dcd_conversion_strike: T::from_f64(1.10),
+        dcd_tenor: T::from_f64(1.0),
+    });
+    let pde = ql_pde::solve_rannacher_crank_nicolson_sinh_pde(&ql_pde::RannacherSinhPdeSpec {
+        spot: T::from_f64(100.0) + x[0],
+        strike: T::from_f64(100.0),
+        volatility: T::from_f64(0.2),
+        risk_free_rate: T::from_f64(0.02),
+        dividend_yield: T::from_f64(0.01),
+        expiry: T::from_f64(1.0),
+        is_call: true,
+        n_space: 31,
+        n_time: 8,
+        rannacher_steps: 2,
+        sinh_concentration: T::from_f64(0.15),
+    });
+    let mot =
+        ql_ad::solve_mot_super_replication_bounds_and_ift(&ql_ad::MotSuperReplicationIftSpec {
+            support_grid: vec![T::from_f64(0.8), T::one(), T::from_f64(1.2)],
+            marginal_t1_probs: vec![T::from_f64(0.2), T::from_f64(0.5), T::from_f64(0.3)],
+            marginal_t2_probs: vec![T::from_f64(0.25), T::from_f64(0.5), T::from_f64(0.25)],
+            forward_start_strike: T::from_f64(0.95) + x[3] * T::from_f64(0.001),
+            entropic_regularization_eps: T::from_f64(0.02),
+        });
+    let exotic =
+        ql_dml::evaluate_ift_calibrated_exotic_quote_hedge(&ql_dml::IftCalibratedExoticHedgeSpec {
+            spot: T::from_f64(100.0) + x[0],
+            risk_free_rate: T::from_f64(0.02),
+            expiry: T::from_f64(1.0),
+            calibration_strikes: [T::from_f64(90.0), T::from_f64(100.0), T::from_f64(110.0)],
+            market_implied_vols: [T::from_f64(0.22), T::from_f64(0.2), T::from_f64(0.21)],
+            exotic_strike: T::from_f64(105.0),
+            exotic_power_p: T::from_f64(1.2),
+        });
+    let revolve =
+        ql_ad::execute_savine_revolve_checkpointed_adjoint(&ql_ad::SavineRevolveCheckpointSpec {
+            num_time_steps: 8,
+            num_checkpoints: 2,
+            initial_spot: T::from_f64(100.0) + x[1],
+            drift_rate: T::from_f64(0.02),
+            volatility: T::from_f64(0.2) + x[3] * T::from_f64(0.001),
+            mean_reversion_kappa: T::from_f64(0.5),
+            dt: T::from_f64(0.125),
+            strike: T::from_f64(100.0),
+        });
+    // Cholesky/AAD pillar contributes a stable correlation normalization.
+    let chv = (T::one() + T::from_f64(0.2)).sqrt();
+    [
+        berg.spot_start_implied_vol
+            + krd.dirty_price * T::from_f64(1e-4)
+            + chv
+            + lpi.fimm_convexity_adjusted_lpi_swap_npv * T::from_f64(1e-6),
+        berg.forward_start_implied_vol
+            + cg0
+            + coco.dual_trigger_coco_value
+            + fx.total_accumulator_npv
+            + pde.pde_price,
+        berg.forward_variance_swap_fair_vol
+            + gue.current_optimal_bid_offset
+            + cdo.student_t_copula_senior_tranche_loss
+            + mot.entropic_mot_price,
+        berg.volatility_swap_fair_strike
+            + meu.mahalanobis_plausibility_squared
+            + exotic.exotic_option_price
+            + revolve.terminal_option_payoff_value
+            + x[3],
+    ]
+}
+
+def_dual4_benchmark! { [4] benchmark_krd_lpi_coco_bergomi2f_cgmy_gueant_meucci_aad => "34_krd_lpi_coco_bergomi2f_cgmy_gueant_meucci_aad", "KRD / LPI / CoCo / Bergomi / CGMY / Guéant / Meucci AD vs FD", 1e-4, krd_lpi_coco_bergomi2f_cgmy_gueant_meucci_workloads }
+
+fn mtmxccs_colva_zabr_pdv_weather_enb_workloads<T: Real>(x: [T; 4]) -> [T; 4] {
+    let d = date(2024, 1, 1);
+    let curve_dom = FlatForwardCurve::new(d, T::from_f64(0.03) + x[0] * 0.001);
+    let curve_for = FlatForwardCurve::new(d, T::from_f64(0.02) + x[1] * 0.001);
+    let curve_csa = FlatForwardCurve::new(d, T::from_f64(0.024) + x[2] * 0.001);
+
+    let mtm = ql_fx::price_mtm_resetting_xccs(
+        &ql_fx::MtmResettingXccs {
+            for_notional: T::from_f64(100.0),
+            spot_fx: T::from_f64(1.10) + x[1] * 0.01,
+            payment_times: vec![0.5, 1.0, 1.5, 2.0],
+            accrual_fractions: vec![0.5; 4],
+            for_basis_spread: T::from_f64(-0.0015) + x[2] * 0.0002,
+            dom_spread: T::zero(),
+            receive_foreign: true,
+        },
+        &curve_dom,
+        &curve_for,
+        &curve_csa,
+    )
+    .npv;
+    let ten = ql_rates::price_tenor_basis_swap(
+        &ql_rates::TenorBasisSwapSpec {
+            notional: T::from_f64(100.0),
+            short_leg_times: vec![0.5, 1.0],
+            long_leg_times: vec![1.0],
+            short_leg_basis_spread: T::from_f64(0.001) + x[3] * 0.0002,
+            pay_short_leg: true,
+        },
+        &curve_dom,
+        &curve_for,
+        &curve_csa,
+    )
+    .npv;
+    let oas =
+        ql_fixed_income::analyze_callable_bond_oas_ad(&ql_fixed_income::CallableBondOasSpec {
+            market_dirty_price: T::from_f64(100.0) + x[1] * 0.2,
+            face_amount: T::from_f64(100.0),
+            coupon_rate: T::from_f64(0.04) + x[2] * 0.0005,
+            payment_times: vec![1.0, 2.0, 3.0],
+            call_price: Some(T::from_f64(101.0)),
+            put_price: None,
+            short_rate: T::from_f64(0.03) + x[0] * 0.001,
+            short_rate_vol: T::from_f64(0.015) + x[3] * 0.0005,
+            tree_steps: 8,
+            smoothing_eps: 1e-3,
+        })
+        .oas;
+
+    let colva = ql_xva::compute_multicurrency_ctd_colva(&ql_xva::MultiCurrencyCsaSpec {
+        eligible_currency_spreads: vec![
+            T::from_f64(0.01) + x[0] * 0.0005,
+            T::from_f64(0.012) + x[1] * 0.0005,
+            T::from_f64(0.011) + x[2] * 0.0005,
+        ],
+        spread_vols: vec![
+            T::from_f64(0.008) + x[3] * 0.0002,
+            T::from_f64(0.010),
+            T::from_f64(0.009),
+        ],
+        cross_currency_corr: T::from_f64(0.25),
+        collateral_balance_profile: vec![T::from_f64(50.0), T::from_f64(40.0)],
+        payment_times: vec![0.5, 1.0],
+    })
+    .total_ctd_colva;
+    let wwr = ql_xva::compute_turlakov_wwr_cva_fva(&ql_xva::TurlakovWwrSpec {
+        times: vec![0.5, 1.0],
+        base_epe: vec![T::from_f64(10.0) + x[0] * 0.2, T::from_f64(14.0)],
+        stressed_epe: vec![T::from_f64(25.0) + x[1] * 0.5, T::from_f64(32.0)],
+        base_mtm: vec![T::from_f64(8.0), T::from_f64(10.0)],
+        stressed_mtm: vec![T::from_f64(20.0), T::from_f64(24.0)],
+        sovereign_hazard_rate: T::from_f64(0.025) + x[2] * 0.001,
+        counterparty_hazard_rate: T::from_f64(0.02) + x[3] * 0.001,
+        crisis_prob_threshold: T::from_f64(0.08),
+        coupling_lambda: T::from_f64(0.45),
+        lgd: T::from_f64(0.60),
+        base_funding_spread: T::from_f64(0.01),
+        stressed_funding_spread: T::from_f64(0.025),
+        discount_rate: T::from_f64(0.03) + x[0] * 0.001,
+    })
+    .wwr_cva;
+
+    let zabr = ql_models::evaluate_zabr_smile(
+        &ql_models::local_vol::ZabrParams {
+            alpha: T::from_f64(0.20) + x[1] * 0.002,
+            beta: T::from_f64(0.7),
+            nu: T::from_f64(0.40) + x[2] * 0.005,
+            rho: T::from_f64(-0.25),
+            gamma: T::from_f64(0.85) + x[3] * 0.01,
+        },
+        T::from_f64(100.0) + x[0] * 0.2,
+        T::from_f64(105.0),
+        T::one(),
+    )
+    .call_price;
+    let pdv = ql_models::pdv_implied_vol_expansion(
+        &ql_models::GuyonPdvParams {
+            beta0: T::from_f64(0.18) + x[1] * 0.002,
+            beta1: T::from_f64(-0.12) + x[2] * 0.002,
+            beta2: T::from_f64(0.25) + x[3] * 0.002,
+            theta1: T::from_f64(0.5),
+            theta2: T::from_f64(0.5),
+            r10: T::from_f64(-0.05),
+            r11: T::from_f64(-0.02),
+            r20: T::from_f64(0.04),
+            r21: T::from_f64(0.04),
+        },
+        T::from_f64(100.0) + x[0] * 0.2,
+        T::from_f64(95.0),
+        T::one(),
+    );
+    let kiko = ql_fx::price_fx_kiko_option(&ql_fx::FxKikoOptionSpec {
+        spot: T::from_f64(100.0) + x[0] * 0.2,
+        strike: T::from_f64(100.0),
+        lower_barrier: T::from_f64(82.0),
+        upper_barrier: T::from_f64(118.0),
+        vol: T::from_f64(0.20) + x[1] * 0.002,
+        expiry: T::one(),
+        r_dom: T::from_f64(0.03) + x[2] * 0.001,
+        r_for: T::from_f64(0.01),
+        is_call: true,
+        lower_is_ko_upper_is_ki: true,
+    });
+    let wb = ql_fx::price_fx_window_barrier_option(&ql_fx::FxWindowBarrierSpec {
+        spot: T::from_f64(100.0) + x[0] * 0.2,
+        strike: T::from_f64(100.0),
+        barrier: T::from_f64(125.0),
+        vol: T::from_f64(0.20) + x[1] * 0.002,
+        expiry: T::one(),
+        r_dom: T::from_f64(0.03),
+        r_for: T::from_f64(0.01),
+        window_start: T::from_f64(0.1),
+        window_end: T::from_f64(0.8) + x[3] * 0.01,
+        is_up_and_out: true,
+        is_call: true,
+    });
+    let timer = ql_exotics::price_capped_timer_option_quadrature(
+        &ql_exotics::FiniteCapTimerOptionSpec {
+            spot: T::from_f64(100.0) + x[0] * 0.2,
+            strike: T::from_f64(100.0),
+            rate: T::from_f64(0.03),
+            div_yield: T::from_f64(0.01),
+            variance_budget: T::from_f64(0.04) + x[1] * 0.0005,
+            t_max: T::from_f64(0.8) + x[2] * 0.01,
+            is_call: true,
+        },
+        &HestonParams {
+            v0: T::from_f64(0.04) + x[3] * 0.0005,
+            kappa: T::from_f64(1.5),
+            theta: T::from_f64(0.04),
+            sigma_v: T::from_f64(0.25),
+            rho: T::from_f64(-0.5),
+        },
+    )
+    .npv;
+
+    let weather =
+        ql_commodities::price_weather_hdd_cdd_option(&ql_commodities::WeatherDerivativeSpec {
+            kind: ql_commodities::DegreeDayKind::Hdd,
+            temperature_base: T::from_f64(18.0),
+            initial_temperature: T::from_f64(12.0) + x[0] * 0.1,
+            mean_level: T::from_f64(13.0),
+            seasonal_amplitude: T::from_f64(5.0),
+            seasonal_phase: T::from_f64(0.2),
+            mean_reversion: T::from_f64(0.25) + x[1] * 0.005,
+            daily_vol: T::from_f64(2.0) + x[2] * 0.02,
+            market_price_risk: T::from_f64(0.05) + x[3] * 0.002,
+            times: vec![1.0, 2.0, 3.0],
+            strike: T::from_f64(14.0),
+            notional: T::from_f64(10.0),
+            is_call: true,
+            cap: Some(T::from_f64(80.0)),
+        })
+        .npv;
+    let clean =
+        ql_commodities::price_clean_spark_dark_spread(&ql_commodities::CleanSparkDarkSpreadSpec {
+            power: T::from_f64(80.0) + x[0] * 0.5,
+            fuel: T::from_f64(3.0) + x[1] * 0.05,
+            carbon: T::from_f64(20.0) + x[2] * 0.2,
+            heat_rate: T::from_f64(7.0),
+            emission_factor: T::from_f64(0.5) + x[3] * 0.01,
+            strike: T::from_f64(10.0),
+            vol_power: T::from_f64(0.22),
+            vol_fuel: T::from_f64(0.30),
+            vol_carbon: T::from_f64(0.35),
+            rho_power_fuel: T::from_f64(0.45),
+            rho_power_carbon: T::from_f64(0.25),
+            rho_fuel_carbon: T::from_f64(0.20),
+            rate: T::from_f64(0.03),
+            expiry: T::one(),
+            option_type: ql_instruments::OptionType::Call,
+        });
+    let w0 = T::from_f64(0.6) + x[2] * 0.01;
+    let enb = ql_portfolio::effective_number_of_bets_minimum_torsion(
+        &[w0, T::one() - w0],
+        &[
+            vec![T::from_f64(0.04) + x[0] * 0.0005, T::from_f64(0.012)],
+            vec![T::from_f64(0.012), T::from_f64(0.09) + x[1] * 0.0005],
+        ],
+    )
+    .enb;
+    let ep = ql_portfolio::entropy_pooling_posterior(&ql_portfolio::EntropyPoolingSpec {
+        scenario_returns: vec![
+            vec![T::from_f64(0.08), T::from_f64(0.02)],
+            vec![T::from_f64(-0.04), T::from_f64(0.06)],
+            vec![T::from_f64(0.02), T::from_f64(-0.03)],
+        ],
+        prior_probs: vec![T::from_f64(1.0 / 3.0); 3],
+        view_matrix: vec![vec![
+            T::from_f64(0.08),
+            T::from_f64(-0.04),
+            T::from_f64(0.02),
+        ]],
+        view_targets: vec![T::from_f64(0.03) + x[3] * 0.001],
+        risk_aversion: T::from_f64(2.5),
+    })
+    .weights[0];
+
+    [
+        mtm + ten + oas * 100.0,
+        colva + wwr,
+        zabr + pdv + kiko + wb + timer,
+        weather + clean + enb + ep,
+    ]
+}
+def_dual4_benchmark! { [4] benchmark_mtmxccs_colva_zabr_pdv_weather_enb_aad => "30_mtmxccs_colva_zabr_pdv_weather_enb_aad", "MtM-XCCS/CTD-COLVA/ZABR-PDV/Weather/ENB single-pass AD", 1e-4, mtmxccs_colva_zabr_pdv_weather_enb_workloads }
+
+fn burnout_cmcds_quintic_afv_cs_schur_workloads<T: Real>(x: [T; 4]) -> [T; 4] {
+    let d = date(2024, 1, 1);
+    let curve = FlatForwardCurve::new(d, T::from_f64(0.035) + x[0] * 0.001);
+    let mbs = ql_fixed_income::analyze_mbs_burnout_oas_ad(
+        &ql_fixed_income::MbsBurnoutOasSpec {
+            market_price: T::from_f64(101.0) + x[0] * 0.2,
+            original_balance: T::from_f64(100.0),
+            wac: T::from_f64(0.06),
+            pass_through_rate: T::from_f64(0.055),
+            term_months: 24,
+            seasoning_months: 12,
+            turnover_cpr: T::from_f64(0.06),
+            max_refi_cpr: T::from_f64(0.30),
+            refi_slope: T::from_f64(60.0),
+            refi_incentive_threshold: T::from_f64(0.005),
+            burnout_beta: T::from_f64(10.0) + x[1] * 0.5,
+            primary_secondary_spread: T::from_f64(0.01),
+        },
+        &curve,
+    )
+    .oas;
+
+    let infl = ZeroInflationCurve::new(
+        d,
+        100.0,
+        vec![1.0, 3.0, 5.0],
+        vec![
+            T::from_f64(0.022) + x[1] * 0.001,
+            T::from_f64(0.024) + x[1] * 0.001,
+            T::from_f64(0.025) + x[1] * 0.001,
+        ],
+        None,
+    );
+    let zciis_cf = ql_inflation::price_zciis_capfloor_jarrow_yildirim(
+        &ql_inflation::ZciisCapFloorSpec {
+            notional: T::from_f64(100.0),
+            maturity_years: 5.0,
+            strike_annual_rate: T::from_f64(0.02) + x[2] * 0.001,
+            target_month: None,
+            is_cap: true,
+        },
+        &curve,
+        &infl,
+        &JarrowYildirimParams {
+            a_nom: T::from_f64(0.05),
+            sigma_nom: T::from_f64(0.008),
+            a_real: T::from_f64(0.04),
+            sigma_real: T::from_f64(0.006),
+            sigma_cpi: T::from_f64(0.012) + x[3] * 0.001,
+            rho_nom_real: T::from_f64(0.3),
+            rho_nom_cpi: T::from_f64(0.2),
+            rho_real_cpi: T::from_f64(-0.1),
+        },
+    )
+    .npv;
+
+    let credit = SurvivalProbabilityCurve::new(
+        d,
+        vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        vec![T::from_f64(0.02) + x[2] * 0.001; 5],
+    );
+    let cmcds = ql_credit::price_cmcds_market_model(
+        &ql_credit::CmCdsMarketModelSpec {
+            notional: T::from_f64(100.0),
+            grid_times: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+            start_idx: 0,
+            end_idx: 3,
+            cm_tenor_periods: 2,
+            participation_rate: T::from_f64(0.95),
+            lgd: T::from_f64(0.6),
+            forward_cds_vols: vec![T::from_f64(0.30) + x[3] * 0.01; 5],
+            forward_cds_corr: T::from_f64(0.8),
+        },
+        &curve,
+        &credit,
+    )
+    .seller_npv;
+
+    let fsimm = ql_xva::compute_dynamic_simm_mva_and_spike(&ql_xva::DynamicSimmMvaSpec {
+        times: vec![0.5, 1.0, 1.5],
+        bucket_sensitivities_t0: vec![T::from_f64(100.0) + x[0] * 5.0, T::from_f64(70.0)],
+        bucket_decay_rates: vec![T::from_f64(0.25), T::from_f64(0.30)],
+        risk_weights: vec![0.5, 0.6],
+        concentration_thresholds: vec![80.0, 80.0],
+        inter_bucket_corr: 0.35,
+        scheduled_cashflows: vec![T::from_f64(12.0), T::from_f64(15.0), T::from_f64(18.0)],
+        mpor_years: 10.0 / 252.0,
+        margin_funding_spread: T::from_f64(0.015) + x[1] * 0.001,
+        hazard_rate: T::from_f64(0.02),
+        lgd: T::from_f64(0.6),
+        discount_rate: T::from_f64(0.03),
+    })
+    .total_aps_cva;
+
+    let jlt = ql_credit::evaluate_jlt_rating_migration_credit(&ql_credit::JltRatingMigrationSpec {
+        generator_matrix: vec![
+            vec![T::from_f64(-0.06), T::from_f64(0.045), T::from_f64(0.015)],
+            vec![T::from_f64(0.02), T::from_f64(-0.07), T::from_f64(0.05)],
+            vec![T::zero(), T::zero(), T::zero()],
+        ],
+        risk_premium_multipliers: vec![T::from_f64(1.2) + x[2] * 0.05, T::from_f64(1.3), T::one()],
+        initial_rating_index: 0,
+        horizon_years: 2.0,
+        payment_times: vec![1.0, 2.0],
+        base_coupon_rate: T::from_f64(0.04),
+        downgrade_step_up_spreads: vec![T::zero(), T::from_f64(0.008), T::zero()],
+        recovery_rate: T::from_f64(0.4) + x[0] * T::from_f64(0.01),
+        risk_free_rate: T::from_f64(0.03) + x[0] * 0.001,
+    })
+    .step_up_bond_price;
+
+    let qou = ql_models::evaluate_quintic_ou_spx_vix(
+        &ql_models::QuinticOuParams {
+            xi0: T::from_f64(0.04) + x[3] * 0.002,
+            kappa: T::from_f64(2.5),
+            nu: T::from_f64(0.8),
+            rho: T::from_f64(-0.7),
+            alpha0: T::one(),
+            alpha1: T::from_f64(0.30),
+            alpha3: T::from_f64(0.10) + x[1] * 0.01,
+            alpha5: T::from_f64(0.02),
+        },
+        T::from_f64(0.5),
+        1.0 / 12.0,
+        T::from_f64(20.0),
+        T::from_f64(0.985),
+    )
+    .vix_call_price;
+
+    let fbs = ql_vol::evaluate_free_boundary_sabr(
+        &ql_vol::FreeBoundarySabrParams {
+            forward: T::from_f64(-0.003) + x[0] * 0.0005,
+            expiry: T::one(),
+            alpha: T::from_f64(0.008) + x[3] * 0.0005,
+            beta: T::from_f64(0.25),
+            rho: T::from_f64(-0.20),
+            nu: T::from_f64(0.40),
+        },
+        T::from_f64(-0.001),
+        T::from_f64(0.99),
+    )
+    .call_price;
+
+    let afv = ql_fixed_income::price_convertible_bond_afv_pde(
+        &ql_fixed_income::AfvConvertibleBondSpec {
+            spot: T::from_f64(100.0) + x[1] * 1.5,
+            conversion_ratio: T::one(),
+            face_value: T::from_f64(100.0),
+            coupon_rate: T::from_f64(0.03),
+            maturity: T::from_f64(1.5),
+            rate: T::from_f64(0.035) + x[0] * 0.001,
+            div_yield: T::from_f64(0.01),
+            vol: T::from_f64(0.25) + x[3] * 0.01,
+            base_hazard_rate: T::from_f64(0.02) + x[2] * 0.001,
+            hazard_equity_elasticity: T::from_f64(1.2),
+            equity_loss_on_default_eta: T::from_f64(0.5),
+            bond_recovery_rate: T::from_f64(0.4),
+            call_price: Some(T::from_f64(115.0)),
+            soft_call_trigger_spot: Some(T::from_f64(130.0)),
+            put_price: Some(T::from_f64(95.0)),
+        },
+        15,
+        8,
+    )
+    .total_price;
+
+    let gswap =
+        ql_exotics::price_gamma_swap_and_variance_option(&ql_exotics::GammaSwapAndVarOptionSpec {
+            spot: T::from_f64(100.0) + x[1] * 1.0,
+            rate: T::from_f64(0.03),
+            div_yield: T::from_f64(0.01),
+            expiry: T::one(),
+            cut_strike: T::from_f64(100.0),
+            variance_strike: T::from_f64(0.04),
+            quotes: vec![
+                ql_exotics::VarianceSwapStrikeQuote {
+                    strike: T::from_f64(85.0),
+                    implied_vol: T::from_f64(0.24) + x[3] * 0.01,
+                },
+                ql_exotics::VarianceSwapStrikeQuote {
+                    strike: T::from_f64(100.0),
+                    implied_vol: T::from_f64(0.20) + x[3] * 0.01,
+                },
+                ql_exotics::VarianceSwapStrikeQuote {
+                    strike: T::from_f64(115.0),
+                    implied_vol: T::from_f64(0.18) + x[3] * 0.01,
+                },
+            ],
+            heston: HestonParams {
+                v0: T::from_f64(0.04) + x[3] * 0.002,
+                kappa: T::from_f64(2.0),
+                theta: T::from_f64(0.04),
+                sigma_v: T::from_f64(0.35),
+                rho: T::from_f64(-0.7),
+            },
+            is_variance_call: true,
+        })
+        .variance_option_price;
+
+    let cs_swaption = ql_commodities::price_clewlow_strickland_strip_swaption(
+        &ql_commodities::ClewlowStricklandSwaptionSpec {
+            option_expiry: T::from_f64(0.5),
+            delivery_times: vec![0.75, 1.0, 1.25],
+            forward_prices: vec![
+                T::from_f64(75.0) + x[1] * 0.5,
+                T::from_f64(76.0) + x[1] * 0.5,
+                T::from_f64(74.0) + x[1] * 0.5,
+            ],
+            delivery_weights: vec![1.0 / 3.0; 3],
+            strike: T::from_f64(74.5),
+            rate: T::from_f64(0.03),
+            sigma_short: T::from_f64(0.32) + x[3] * 0.01,
+            alpha_short: T::from_f64(1.1),
+            sigma_long: T::from_f64(0.15),
+            rho_factors: T::from_f64(0.2),
+            seasonal_vol_amp: T::from_f64(0.05),
+            is_payer_call: true,
+        },
+    )
+    .npv;
+
+    let as_mm = ql_portfolio::solve_avellaneda_stoikov_market_making(
+        &ql_portfolio::AvellanedaStoikovMmSpec {
+            mid_price: T::from_f64(100.0) + x[1] * 0.5,
+            initial_inventory: T::from_f64(3.0) + x[2] * 0.2,
+            horizon: T::one(),
+            num_steps: 6,
+            volatility: T::from_f64(0.20) + x[3] * 0.01,
+            risk_aversion: T::from_f64(0.5),
+            order_book_kappa: T::from_f64(1.5),
+            base_arrival_intensity: T::from_f64(10.0),
+            alpha_drift: T::from_f64(0.01),
+        },
+    )
+    .expected_spread_capture_pnl;
+
+    let cdar_opt =
+        ql_portfolio::optimize_mean_cdar_portfolio(&ql_portfolio::MeanCdarPortfolioSpec {
+            path_asset_returns: vec![
+                vec![T::from_f64(0.03), T::from_f64(0.01)],
+                vec![T::from_f64(-0.06), T::from_f64(-0.01)],
+                vec![T::from_f64(-0.04), T::from_f64(-0.005)],
+                vec![T::from_f64(0.04), T::from_f64(0.012)],
+            ],
+            expected_returns: vec![T::from_f64(0.09) + x[0] * 0.005, T::from_f64(0.04)],
+            cdar_aversion: T::from_f64(4.0),
+            confidence: 0.80,
+            smoothing_eps: 1e-3,
+        })
+        .cdar;
+
+    let schur_w = ql_portfolio::schur_complementary_hrp(&ql_portfolio::SchurHrpSpec {
+        covariance: vec![
+            vec![T::from_f64(0.04) + x[3] * 0.002, T::from_f64(0.012)],
+            vec![T::from_f64(0.012), T::from_f64(0.09) + x[2] * 0.002],
+        ],
+        gamma: T::from_f64(0.6) + x[0] * 0.02,
+    })
+    .weights[0];
+
+    let oas_sh = ql_portfolio::oas_and_nonlinear_shrinkage_covariance(&[
+        vec![T::from_f64(0.02) + x[0] * 0.001, T::from_f64(-0.01)],
+        vec![T::from_f64(-0.015), T::from_f64(0.025) + x[1] * 0.001],
+        vec![T::from_f64(0.01), T::from_f64(0.005)],
+        vec![T::from_f64(-0.005), T::from_f64(-0.01)],
+    ])
+    .oas_shrinkage_intensity;
+
+    [
+        mbs * 100.0 + zciis_cf,
+        cmcds + fsimm + jlt,
+        qou + fbs * 100.0 + afv + gswap,
+        cs_swaption + as_mm + cdar_opt + schur_w + oas_sh,
+    ]
+}
+
+def_dual4_benchmark! { [4] benchmark_burnout_cmcds_quintic_afv_cs_schur_aad => "31_burnout_cmcds_quintic_afv_cs_schur_aad", "Burnout-MBS/CMCDS/Quintic-OU/AFV-CB/CS-Swaption/Schur-HRP AD", 1e-4, burnout_cmcds_quintic_afv_cs_schur_workloads }
+
+fn sinhou_mb_rbergomi_choi_afs_expectile_workloads<T: Real>(x: [T; 4]) -> [T; 4] {
+    let d = date(2024, 1, 1);
+    let curve = FlatForwardCurve::new(d, T::from_f64(0.03) + x[0] * 0.001);
+
+    let sinhou = ql_rates::price_sinh_ou_rfr_caplet(
+        &ql_rates::SinhOuRfrCapletSpec {
+            notional: T::from_f64(100.0),
+            start_time: 0.5,
+            end_time: 0.75,
+            strike: T::from_f64(0.03) + x[1] * 0.0005,
+            alpha_mean_reversion: T::from_f64(0.05),
+            sigma_short_rate: T::from_f64(0.01) + x[3] * 0.0002,
+            gamma_smile: T::from_f64(1.2) + x[2] * 0.05,
+            y_star_skew: T::from_f64(-0.15),
+            is_caplet: true,
+            is_backward_compounded: true,
+        },
+        &curve,
+    )
+    .npv;
+
+    let cir_fut = ql_rates::price_cirpp_sofr_futures(
+        &ql_rates::CirppSofrFuturesSpec {
+            start_time: 0.5,
+            end_time: 0.75,
+            x0: T::from_f64(0.03) + x[0] * 0.001,
+            b_drift: T::from_f64(0.006),
+            beta_mean_reversion: T::from_f64(0.20),
+            sigma: T::from_f64(0.06) + x[3] * 0.002,
+        },
+        &curve,
+    )
+    .futures_rate_3m_compounded;
+
+    let bk_oas = ql_fixed_income::analyze_black_karasinski_callable_frn_oas_ad(
+        &ql_fixed_income::BlackKarasinskiCallableFrnSpec {
+            face_amount: T::from_f64(100.0),
+            quoted_margin: T::from_f64(0.008),
+            cap_rate: T::from_f64(0.055),
+            floor_rate: T::from_f64(0.020),
+            maturity: 2.0,
+            coupon_steps: 6,
+            mean_reversion: T::from_f64(0.15),
+            log_rate_vol: T::from_f64(0.22) + x[3] * 0.005,
+            flat_zero_rate: T::from_f64(0.035) + x[0] * 0.001,
+            call_price: T::from_f64(100.2),
+            first_call_time: 1.0,
+            target_market_price: T::from_f64(99.8) + x[1] * 0.05,
+            smoothing_eps: 1e-3,
+        },
+    )
+    .oas_spread;
+
+    let surv = SurvivalProbabilityCurve::new(
+        d,
+        vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        vec![T::from_f64(0.025) + x[2] * 0.001; 5],
+    );
+    let mb_opt = ql_credit::price_morini_brigo_credit_index_option(
+        &ql_credit::MoriniBrigoIndexOptionSpec {
+            notional: T::from_f64(100.0),
+            strike_spread: T::from_f64(0.025),
+            option_expiry: 1.0,
+            payment_times: vec![2.0, 3.0, 4.0, 5.0],
+            recovery_rate: T::from_f64(0.40),
+            spread_vol: T::from_f64(0.45) + x[3] * 0.01,
+            num_constituents: 50,
+            systemic_copula_corr: T::from_f64(0.60) + x[2] * 0.01,
+            is_payer: true,
+        },
+        &curve,
+        &surv,
+    )
+    .npv;
+
+    let wwm_cva = ql_xva::compute_brigo_vrins_wwm_cva(&ql_xva::BrigoVrinsWwmCvaSpec {
+        times: vec![0.5, 1.0, 2.0],
+        discount_rate: T::from_f64(0.03) + x[0] * 0.001,
+        base_mtm_profile: vec![
+            T::from_f64(10.0) + x[1] * 0.2,
+            T::from_f64(12.0),
+            T::from_f64(11.0),
+        ],
+        exposure_vol_nu: T::from_f64(8.0),
+        is_brownian_bridge_swap: false,
+        y0: T::from_f64(0.02) + x[2] * 0.001,
+        cir_kappa: T::from_f64(0.35),
+        cir_theta: T::from_f64(0.025),
+        cir_vol: T::from_f64(0.08),
+        intensity_shift_psi: T::from_f64(0.005),
+        wwr_correlation: T::from_f64(0.60) + x[3] * 0.01,
+        lgd: T::from_f64(0.60),
+    })
+    .wwm_cva;
+
+    let bcs_band =
+        ql_xva::compute_bichuch_capponi_sturm_xva_band(&ql_xva::AsymmetricRateXvaBandSpec {
+            maturity: 1.0,
+            num_steps: 6,
+            clean_claim_value: T::from_f64(25.0) + x[1] * 0.5,
+            clean_delta_notional: T::from_f64(40.0),
+            asset_vol: T::from_f64(0.20) + x[3] * 0.005,
+            collateral_alpha: T::from_f64(0.50),
+            dividend_discount_rate: T::from_f64(0.02),
+            repo_lend_rate: T::from_f64(0.020),
+            repo_borrow_rate: T::from_f64(0.024),
+            funding_lend_rate: T::from_f64(0.022),
+            funding_borrow_rate: T::from_f64(0.036) + x[0] * 0.001,
+            collateral_lend_rate: T::from_f64(0.020),
+            collateral_borrow_rate: T::from_f64(0.022),
+            own_bond_yield_mu_i: T::from_f64(0.042),
+            cpty_bond_yield_mu_c: T::from_f64(0.048) + x[2] * 0.001,
+            own_lgd: T::from_f64(0.60),
+            cpty_lgd: T::from_f64(0.60),
+        })
+        .no_arbitrage_band_width;
+
+    let mrb_vix =
+        ql_models::evaluate_mixed_rough_bergomi_vix(&ql_models::MixedRoughBergomiVixSpec {
+            xi0: T::from_f64(0.04) + x[3] * 0.001,
+            hurst: T::from_f64(0.12),
+            mixing_weight_lambda: T::from_f64(0.55),
+            nu1: T::from_f64(0.9),
+            nu2: T::from_f64(2.1) + x[1] * 0.02,
+            expiry: T::from_f64(0.25),
+            vix_window: 1.0 / 12.0,
+            strike: T::from_f64(20.0),
+            discount_factor: T::from_f64(0.992),
+        })
+        .vix_call_price;
+
+    let speed_vol = ql_vol::evaluate_third_order_speed_vol_expansion(
+        &ql_vol::ThirdOrderSpeedVolExpansionSpec {
+            xi0: T::from_f64(0.04) + x[3] * 0.001,
+            omega_vol_of_vol: T::from_f64(1.8),
+            k_mean_reversion: T::from_f64(3.0),
+            expiry: T::from_f64(0.25),
+            window_delta: T::from_f64(1.0 / 12.0),
+            strike: T::from_f64(0.20),
+            discount_factor: T::from_f64(0.99),
+        },
+    )
+    .call_price;
+
+    let choi =
+        ql_exotics::price_choi_sum_of_bsm_basket_option(&ql_exotics::ChoiSumOfBsmBasketSpec {
+            spots: vec![T::from_f64(100.0) + x[1] * 0.5, T::from_f64(90.0)],
+            weights: vec![T::one(), -T::one()],
+            vols: vec![T::from_f64(0.25) + x[3] * 0.005, T::from_f64(0.20)],
+            div_yields: vec![T::from_f64(0.01), T::from_f64(0.02)],
+            correlation_matrix: vec![
+                vec![T::one(), T::from_f64(0.5)],
+                vec![T::from_f64(0.5), T::one()],
+            ],
+            strike: T::from_f64(5.0),
+            risk_free_rate: T::from_f64(0.03) + x[0] * 0.001,
+            expiry: T::one(),
+            is_call: true,
+        })
+        .price;
+
+    let ldz = ql_exotics::price_li_deng_zhou_multi_spread_option(
+        &ql_exotics::LiDengZhouMultiSpreadSpec {
+            long_spot: T::from_f64(100.0) + x[1] * 0.5,
+            long_div_yield: T::from_f64(0.01),
+            long_vol: T::from_f64(0.25) + x[3] * 0.005,
+            short_spots: vec![T::from_f64(90.0), T::from_f64(85.0)],
+            short_weights: vec![T::from_f64(0.5), T::from_f64(0.5)],
+            short_div_yields: vec![T::from_f64(0.015), T::from_f64(0.02)],
+            short_vols: vec![T::from_f64(0.20), T::from_f64(0.22)],
+            correlation_matrix: vec![
+                vec![T::one(), T::from_f64(0.5), T::from_f64(0.4)],
+                vec![T::from_f64(0.5), T::one(), T::from_f64(0.6)],
+                vec![T::from_f64(0.4), T::from_f64(0.6), T::one()],
+            ],
+            strike: T::from_f64(5.0),
+            risk_free_rate: T::from_f64(0.03) + x[0] * 0.001,
+            expiry: T::one(),
+            is_call: true,
+        },
+    )
+    .price;
+
+    let mrjd = ql_commodities::price_hikspoors_jaimungal_mrjd_commodity(
+        &ql_commodities::HikspoorsJaimungalMrjdSpec {
+            x0: T::from_f64(0.10) + x[1] * 0.01,
+            y0: T::from_f64(4.20),
+            j0_spike: T::from_f64(0.04),
+            seasonal_phi: T::zero(),
+            kappa_x: T::from_f64(1.5),
+            sigma_x: T::from_f64(0.35) + x[3] * 0.005,
+            mu_y_rn: T::from_f64(0.02),
+            sigma_y: T::from_f64(0.18),
+            rho_xy: T::from_f64(-0.2),
+            kappa_j_spike: T::from_f64(12.0),
+            jump_intensity: T::from_f64(2.5) + x[2] * 0.05,
+            mean_jump_size: T::from_f64(0.22),
+            option_expiry: T::from_f64(0.5),
+            futures_maturity: T::one(),
+            strike: T::from_f64(70.0),
+            risk_free_rate: T::from_f64(0.03),
+            is_call: true,
+        },
+    )
+    .futures_option_price;
+
+    let afs = ql_portfolio::solve_alfonsi_fruth_schied_lob_execution(
+        &ql_portfolio::AlfonsiFruthSchiedLobSpec {
+            total_order_size: T::from_f64(100.0),
+            horizon: T::one(),
+            num_intervals: 4,
+            lob_density_q: T::from_f64(50.0),
+            shape_exponent_alpha: T::from_f64(0.4) + x[2] * 0.01,
+            resilience_rho: T::from_f64(1.2) + x[0] * 0.02,
+        },
+    )
+    .volume_resilience_cost;
+
+    let exvar = ql_portfolio::evaluate_and_optimize_expectile_portfolio(
+        &ql_portfolio::ExpectileRiskAndPortfolioSpec {
+            scenario_returns: vec![
+                vec![T::from_f64(-0.07) + x[1] * 0.001, T::from_f64(-0.01)],
+                vec![T::from_f64(-0.04), T::from_f64(-0.005)],
+                vec![T::from_f64(0.02), T::from_f64(0.008)],
+                vec![T::from_f64(0.05), T::from_f64(0.012)],
+            ],
+            initial_weights: vec![T::from_f64(0.5), T::from_f64(0.5)],
+            tau_confidence: 0.85,
+            return_weight_lambda: T::from_f64(0.2),
+            smoothing_eps: 1e-3,
+        },
+    )
+    .optimal_expectile_exvar;
+
+    let pcrp = ql_portfolio::solve_principal_component_risk_parity(
+        &ql_portfolio::FactorEigenRiskParitySpec {
+            covariance: vec![
+                vec![T::from_f64(0.04) + x[3] * 0.0005, T::from_f64(0.02)],
+                vec![T::from_f64(0.02), T::from_f64(0.05) + x[2] * 0.0005],
+            ],
+            factor_risk_budgets: vec![T::from_f64(0.5) + x[0] * 0.01, T::from_f64(0.5)],
+        },
+    )
+    .weights[0];
+
+    [
+        sinhou + cir_fut * 100.0 + bk_oas * 100.0,
+        mb_opt + wwm_cva + bcs_band,
+        mrb_vix + speed_vol * 10.0 + choi + ldz,
+        mrjd + afs + exvar * 10.0 + pcrp,
+    ]
+}
+
+def_dual4_benchmark! { [4] benchmark_sinhou_mb_rbergomi_choi_afs_expectile_aad => "32_sinhou_mb_rbergomi_choi_afs_expectile_aad", "SinhOU/BK-FRN/MoriniBrigo/WWM/mrBergomi/Choi/AFS/EXVaR single-pass AD", 1e-4, sinhou_mb_rbergomi_choi_afs_expectile_workloads }
+
+fn monotone_convex_clark_saccr_rvol_cartea_paleologo_workloads<T: Real>(x: [T; 4]) -> [T; 4] {
+    let d = date(2024, 1, 1);
+    let r = T::from_f64(0.03) + x[0] * 0.001;
+    let curve = FlatForwardCurve::new(d, r);
+    let hw = ql_curves::bootstrap_hagan_west_monotone_convex_curve(
+        &ql_curves::HaganWestMonotoneConvexBootstrapSpec {
+            reference_date: d,
+            pillar_times: vec![1.0, 2.0, 5.0],
+            par_swap_quotes: vec![r, r + x[1] * 0.001, r + x[2] * 0.001],
+            payment_frequency_per_year: 2,
+            enforce_positivity: true,
+            ameliorate_slopes: true,
+            query_time: 2.0,
+        },
+    );
+    let swaption = ql_rates::price_piterbarg_quasi_gaussian_amortizing_swaption(
+        &ql_rates::PiterbargQuasiGaussianAmortizingSwaptionSpec {
+            option_expiry: 1.0,
+            second_exercise_time: Some(2.0),
+            swap_times: vec![1.0, 2.0, 3.0],
+            period_notionals: vec![T::one(), T::from_f64(0.9)],
+            strike: r,
+            mean_reversion: T::from_f64(0.05),
+            sigma0: T::from_f64(0.01) + x[0] * 0.001,
+            local_vol_skew_b: x[1] * 0.1,
+            cms_pay_delay: 0.0,
+            is_payer: true,
+        },
+        &curve,
+        &curve,
+    );
+    let fx = ql_fx::calibrate_clark_fx_delta_smile(&ql_fx::ClarkFxDeltaConventionSpec {
+        spot: T::from_f64(1.1),
+        r_dom: r,
+        r_for: T::from_f64(0.02),
+        expiry: T::one(),
+        atm_vol: T::from_f64(0.12),
+        rr_25d: T::from_f64(0.01) + x[2] * 0.001,
+        market_strangle_25d: T::from_f64(0.01) + x[3] * 0.001,
+        is_premium_included_delta: false,
+        is_forward_delta: true,
+        query_strike: T::from_f64(1.1),
+    });
+    let lsv =
+        ql_vol::evaluate_gatheral_gyongy_lsv_leverage(&ql_vol::GatheralLsvGyongyLeverageSpec {
+            forward: T::from_f64(100.0),
+            strike: T::from_f64(100.0) + x[0],
+            expiry: T::one(),
+            svi_a: T::from_f64(0.04),
+            svi_b: T::from_f64(0.2),
+            svi_rho: T::from_f64(-0.3),
+            svi_m: T::zero(),
+            svi_sigma: T::from_f64(0.2),
+            dw_dt_atm: T::from_f64(0.04),
+            heston_v0: T::from_f64(0.04),
+            heston_theta: T::from_f64(0.04),
+            heston_kappa: T::one(),
+            heston_eta: T::from_f64(0.5),
+            heston_rho: T::from_f64(-0.7),
+        });
+    let sac = ql_xva::compute_green_saccr_lifetime_kva_mva(&ql_xva::GreenSaCcrLifetimeKvaMvaSpec {
+        time_grid: vec![0.0, 1.0, 2.0],
+        trade_notional: T::from_f64(1e6),
+        trade_maturity: 3.0,
+        initial_mtm: x[0],
+        mtm_volatility: T::from_f64(0.1),
+        collateral_threshold: T::zero(),
+        initial_margin_ratio: T::from_f64(0.1),
+        counterparty_pd: T::from_f64(0.02),
+        counterparty_lgd: T::from_f64(0.6),
+        cva_risk_weight: T::from_f64(0.5),
+        capital_ratio_requirement: T::from_f64(0.08),
+        hurdle_rate_gamma_k: T::from_f64(0.1),
+        funding_spread_sf: T::from_f64(0.01),
+        mva_spread_sm: T::from_f64(0.01),
+        risk_free_rate: r,
+    });
+    let greg = ql_xva::allocate_gregory_netting_set_xva(&ql_xva::GregoryNettingSetAllocationSpec {
+        trade_weights: vec![T::one(), T::one()],
+        trade_expected_mtms: vec![T::one() + x[1], -T::one()],
+        trade_exposure_vols: vec![T::from_f64(0.2); 2],
+        correlation_matrix: vec![vec![T::one(), T::zero()], vec![T::zero(), T::one()]],
+        collateral_fraction: T::zero(),
+        horizon: 1.0,
+        num_steps: 4,
+        risk_free_rate: r,
+        cpty_hazard_rate: T::from_f64(0.02),
+        cpty_lgd: T::from_f64(0.6),
+        own_hazard_rate: T::from_f64(0.01),
+        own_lgd: T::from_f64(0.6),
+        funding_spread: T::from_f64(0.01),
+        colva_spread: T::from_f64(0.01),
+    });
+    let rough = ql_models::evaluate_bayer_friz_gatheral_markovian_rough(
+        &ql_models::BayerFrizGatheralMarkovianRoughSpec {
+            spot: T::from_f64(100.0),
+            strike: T::from_f64(100.0),
+            expiry: T::one(),
+            rate: r,
+            div_yield: T::zero(),
+            xi0: T::from_f64(0.04),
+            eta: T::one(),
+            rho: T::from_f64(-0.7),
+            hurst: T::from_f64(0.1) + x[2] * 0.01,
+            num_markov_factors: 4,
+            is_call: true,
+        },
+    );
+    let cliq = ql_exotics::price_bouzoubaa_reverse_and_global_cliquet(
+        &ql_exotics::BouzoubaaReverseAndGlobalCliquetSpec {
+            notional: T::one(),
+            rate: r,
+            div_yield: T::zero(),
+            reset_times: vec![0.5, 1.0],
+            forward_vols: vec![T::from_f64(0.2), T::from_f64(0.2)],
+            forward_skews: vec![x[3] * 0.1, x[3] * 0.1],
+            initial_coupon_cmax: T::zero(),
+            local_floor: T::from_f64(-0.1),
+            local_cap: T::from_f64(0.1),
+            global_floor: T::from_f64(-0.2),
+            global_cap: T::from_f64(0.2),
+            is_reverse_cliquet: false,
+        },
+    );
+    let plant = ql_commodities::price_burger_multifuel_tolling_power_plant(
+        &ql_commodities::BurgerMultiFuelTollingPlantSpec {
+            power_forwards: vec![T::from_f64(80.0); 2],
+            gas_forwards: vec![T::from_f64(20.0); 2],
+            coal_forwards: vec![T::from_f64(15.0); 2],
+            carbon_forwards: vec![T::from_f64(50.0); 2],
+            dispatch_times: vec![0.25, 0.75],
+            capacity_mw: T::from_f64(100.0),
+            period_hours: T::one(),
+            gas_heat_rate: T::from_f64(2.0),
+            gas_emission_factor: T::from_f64(0.4),
+            gas_vom_cost: T::from_f64(2.0),
+            coal_heat_rate: T::from_f64(2.5),
+            coal_emission_factor: T::from_f64(0.8),
+            coal_vom_cost: T::one(),
+            vol_power: T::from_f64(0.2),
+            vol_gas: T::from_f64(0.2),
+            vol_coal: T::from_f64(0.2),
+            vol_carbon: T::from_f64(0.2),
+            rho_power_gas: T::from_f64(0.2),
+            rho_power_coal: T::from_f64(0.2),
+            rho_power_carbon: T::from_f64(0.2),
+            rho_gas_coal: T::from_f64(0.2),
+            start_up_cost: T::from_f64(100.0),
+            min_load_fraction: T::from_f64(0.5),
+            part_load_heat_rate_penalty: T::from_f64(0.1),
+            risk_free_rate: r,
+        },
+    );
+    let execution = ql_portfolio::solve_cartea_jaimungal_alpha_execution(
+        &ql_portfolio::CarteaJaimungalAlphaExecutionSpec {
+            initial_inventory: T::one(),
+            horizon: T::one(),
+            num_steps: 8,
+            temporary_impact_k: T::one(),
+            permanent_impact_b: T::from_f64(0.1),
+            inventory_penalty_phi: T::from_f64(0.2),
+            terminal_penalty_a: x[0].max_val(T::zero()),
+            initial_alpha_signal: T::from_f64(0.1),
+            alpha_mean_reversion_kappa: T::one(),
+            alpha_volatility: T::from_f64(0.2),
+        },
+    );
+    let paleo = ql_portfolio::solve_paleologo_factor_neutral_portfolio(
+        &ql_portfolio::PaleologoFactorNeutralAlphaSpec {
+            raw_alphas: vec![T::one() + x[1], T::from_f64(2.0)],
+            factor_loadings_b: vec![vec![T::one()], vec![T::one()]],
+            factor_covariance_omega: vec![vec![T::one()]],
+            sample_idio_variances: vec![T::from_f64(0.1), T::from_f64(0.2)],
+            idio_shrinkage_xi: T::from_f64(0.5),
+            idio_risk_aversion: T::one(),
+            factor_risk_aversion: T::one(),
+            factor_crowding_scores: vec![x[2]],
+            crowding_penalty_lambda: T::from_f64(0.1),
+        },
+    );
+    let aad = ql_dml::evaluate_glasserman_malliavin_checkpointed_aad(
+        &ql_dml::GlassermanMalliavinCheckpointedMcSpec {
+            spot: T::from_f64(100.0),
+            strike: T::from_f64(100.0),
+            rate: r,
+            div_yield: T::zero(),
+            base_vol: T::from_f64(0.2),
+            local_vol_skew: x[3] * 0.1,
+            expiry: T::one(),
+            num_steps: 8,
+            num_checkpoints: 2,
+        },
+    );
+    [
+        hw.query_discount_factor
+            + swaption.european_amortizing_npv
+            + fx.query_call_price
+            + lsv.implied_vol,
+        sac.lifetime_kva + greg.netted_total_xva + rough.option_price,
+        cliq.npv + plant.tolling_plant_npv + execution.expected_execution_cost_net_of_alpha,
+        paleo.expected_active_return + aad.call_price,
+    ]
+}
+
+def_dual4_benchmark! { [4] benchmark_monotone_convex_clark_saccr_rvol_cartea_paleologo_aad => "33_monotone_convex_clark_saccr_rvol_cartea_paleologo_aad", "Monotone-Convex / Clark-FX / SA-CCR-KVA / rVol / Cartea / Paleologo AD", 1e-4, monotone_convex_clark_saccr_rvol_cartea_paleologo_workloads }
+
+/// Direct twelve-engine workload across RKHS, FMM, VV, LSV, JLT, CTD, QRH, Parisian, Aïd, propagator, NCO, and DML.
+pub fn rkhs_fmm_vv_lsv_jlt_ctd_qrh_parisian_aid_propagator_nco_dml_workloads<T: Real>(
+    x: [T; 4],
+) -> [T; 12] {
+    let rk = ql_curves::calibrate_filipovic_rkhs_smooth_yield_curve(
+        &ql_curves::FilipovicRkhsYieldCurveSpec {
+            cashflow_times: vec![T::one(), T::from_f64(2.0)],
+            instrument_cashflow_matrix: vec![vec![T::one(), T::zero()], vec![T::zero(), T::one()]],
+            instrument_dirty_prices: vec![T::from_f64(0.98) + x[0], T::from_f64(0.95) + x[1]],
+            decay_alpha: T::one(),
+            ridge_penalty_lambda: T::from_f64(1e-8),
+            query_times: vec![T::one()],
+        },
+    );
+    let fmm = ql_rates::price_lyashenko_mercurio_fmm_caplet_and_swaption(
+        &ql_rates::LyashenkoMercurioFmmSpec {
+            notional: T::one(),
+            exercise_time_t0: T::one(),
+            period_accruals: vec![T::from_f64(0.5), T::from_f64(0.5)],
+            forward_rates: vec![T::from_f64(0.03) + x[2], T::from_f64(0.03) + x[3]],
+            discount_factors: vec![T::from_f64(0.98), T::from_f64(0.96)],
+            fmm_volatilities: vec![T::from_f64(0.2), T::from_f64(0.2)],
+            displacement_shift: T::zero(),
+            inter_period_correlation_decay: T::one(),
+            strike: T::from_f64(0.03),
+            is_payer_or_caplet: true,
+        },
+    );
+    let vv = ql_fx::evaluate_castagna_full_vanna_volga_hedge_and_barrier(
+        &ql_fx::CastagnaFullVannaVolgaHedgeSpec {
+            spot: T::from_f64(100.0),
+            r_dom: T::from_f64(0.02),
+            r_for: T::from_f64(0.01),
+            expiry: T::one(),
+            atm_vol: T::from_f64(0.15),
+            rr_25d: x[0] * 0.01,
+            bf_25d: x[1] * 0.01,
+            target_strike: T::from_f64(100.0) + x[2],
+            knockout_barrier: T::from_f64(120.0),
+            unwind_attenuation_factor: T::from_f64(0.5),
+            is_up_and_out: true,
+            is_call: true,
+        },
+    );
+    let lsv = ql_vol::evaluate_guyon_markovian_projection_lsv_smile(
+        &ql_vol::GuyonMarkovianProjectionLsvSpec {
+            forward: T::from_f64(100.0),
+            strike: T::from_f64(100.0) + x[3],
+            expiry: T::one(),
+            forward_start_t1: T::from_f64(0.25),
+            atm_vol: T::from_f64(0.2),
+            market_atm_skew: T::from_f64(-0.1),
+            market_atm_curvature: T::from_f64(0.1),
+            sv_v0: T::from_f64(0.04),
+            sv_kappa: T::one(),
+            sv_eta: T::from_f64(0.3),
+            sv_rho: T::from_f64(-0.5),
+            sv_mixing_weight_eta: T::from_f64(0.5),
+        },
+    );
+    let jlt = ql_credit::evaluate_jlt_rating_migration_and_crcva(
+        &ql_credit::JarrowLandoTurnbullRatingMigrationSpec {
+            initial_rating_index: 0,
+            physical_generator_4x4: [
+                [
+                    -T::from_f64(0.1),
+                    T::from_f64(0.08),
+                    T::from_f64(0.01),
+                    T::from_f64(0.01),
+                ],
+                [
+                    T::from_f64(0.02),
+                    -T::from_f64(0.08),
+                    T::from_f64(0.04),
+                    T::from_f64(0.02),
+                ],
+                [
+                    T::zero(),
+                    T::from_f64(0.02),
+                    -T::from_f64(0.05),
+                    T::from_f64(0.03),
+                ],
+                [T::zero(); 4],
+            ],
+            risk_premium_multipliers: [T::one(); 3],
+            recovery_rate: T::from_f64(0.4) + x[0] * T::from_f64(0.01),
+            risk_free_rate: T::from_f64(0.02),
+            maturity: T::from_f64(5.0),
+            base_coupon_rate: T::from_f64(0.03),
+            hy_downgrade_stepup_spread: T::from_f64(0.01),
+            counterparty_epe_notional: T::one(),
+        },
+    );
+    let ctd = ql_xva::compute_brigo_pallavicini_ctd_collateral_and_closeout_xva(
+        &ql_xva::BrigoPallaviciniCtdCollateralXvaSpec {
+            notional_mtm: T::one(),
+            maturity: T::one(),
+            num_steps: 8,
+            base_ois_rate: T::from_f64(0.02),
+            csa_spread_ccy1: T::from_f64(0.001) + x[1] * T::from_f64(1e-4),
+            csa_spread_ccy2: T::from_f64(0.002),
+            csa_spread_ccy3: T::from_f64(0.003),
+            csa_mean_reversion: T::one(),
+            csa_vol_ccy1: T::from_f64(0.01),
+            csa_vol_ccy2: T::from_f64(0.01),
+            csa_vol_ccy3: T::from_f64(0.01),
+            csa_correlation: T::from_f64(0.2),
+            cpty_hazard_rate: T::from_f64(0.02),
+            cpty_lgd: T::from_f64(0.6),
+            own_hazard_rate: T::from_f64(0.01),
+            own_lgd: T::from_f64(0.6),
+            exposure_volatility: T::from_f64(0.1),
+        },
+    );
+    let qrh = ql_models::evaluate_gatheral_rosenbaum_joint_spx_vix_qrh(
+        &ql_models::GatheralRosenbaumJointSpxVixQrhSpec {
+            params: ql_models::QuadraticRoughHestonParams {
+                hurst: 0.1,
+                nu: T::from_f64(0.3),
+                lambda: T::one(),
+                a: T::one(),
+                b: T::zero(),
+                c: T::from_f64(0.04),
+                z0: x[0],
+            },
+            spot: T::from_f64(100.0),
+            spx_strike: T::from_f64(100.0),
+            vix_strike: T::from_f64(0.2),
+            expiry: T::one(),
+            rate: T::from_f64(0.02),
+        },
+    );
+    let par = ql_exotics::price_chesney_yor_cumulative_parisian_and_rainbow(
+        &ql_exotics::ChesneyYorCumulativeParisianRainbowSpec {
+            spot_1: T::from_f64(100.0),
+            spot_2: T::from_f64(102.0) + x[2],
+            strike: T::from_f64(100.0),
+            par_barrier: T::from_f64(120.0),
+            excursion_window_d: T::from_f64(0.1),
+            vol_1: T::from_f64(0.2),
+            vol_2: T::from_f64(0.2),
+            div_1: T::zero(),
+            div_2: T::zero(),
+            correlation: T::from_f64(0.5),
+            risk_free_rate: T::from_f64(0.02),
+            expiry: T::one(),
+            is_up_and_out: true,
+        },
+    );
+    let aid = ql_commodities::price_aid_carmona_structural_electricity_stack(
+        &ql_commodities::AidCarmonaStructuralElectricityStackSpec {
+            gas_forward: T::from_f64(30.0) + x[3],
+            gas_vol: T::from_f64(0.3),
+            base_heat_rate: T::from_f64(2.0),
+            total_capacity_mw: T::from_f64(100.0),
+            baseline_capacity_anchor_mw: T::from_f64(50.0),
+            expected_load_mw: T::from_f64(80.0),
+            expected_renewable_gen_mw: T::from_f64(20.0),
+            residual_load_vol_mw: T::from_f64(10.0),
+            stack_convexity_alpha: T::one(),
+            negative_price_floor_depth: T::from_f64(5.0),
+            curtailment_beta: T::one(),
+            load_gas_correlation: T::from_f64(0.2),
+            power_option_strike: T::from_f64(50.0),
+            spike_threshold_price: T::from_f64(100.0),
+            risk_free_rate: T::from_f64(0.02),
+            expiry: T::one(),
+        },
+    );
+    let imp = ql_portfolio::solve_bouchaud_webster_square_root_and_propagator_execution(
+        &ql_portfolio::BouchaudWebsterPropagatorImpactSpec {
+            metaorder_size_q: T::one() + x[0] * T::from_f64(0.1),
+            daily_volume_vd: T::from_f64(10.0),
+            daily_volatility_sigma: T::from_f64(0.2),
+            y_prefactor: T::one(),
+            propagator_exponent_beta: T::from_f64(0.5),
+            propagator_scale_g0: T::one(),
+            regularization_tau0: T::from_f64(0.01),
+            temporary_impact_eta: T::from_f64(0.1),
+            risk_aversion_lambda: T::from_f64(0.1),
+            horizon: T::one(),
+            num_slices: 8,
+        },
+    );
+    let nco = ql_portfolio::solve_lopez_de_prado_denoised_nco_allocation(
+        &ql_portfolio::LopezDePradoNcoDenoisedSpec {
+            covariance: vec![
+                vec![
+                    T::from_f64(0.04) + x[1] * T::from_f64(0.002),
+                    T::from_f64(0.01),
+                ],
+                vec![T::from_f64(0.01), T::from_f64(0.09)],
+            ],
+            expected_returns: vec![T::from_f64(0.05) + x[1], T::from_f64(0.06)],
+            sample_ratio_q: T::from_f64(2.0),
+            denoising_alpha: T::from_f64(0.5),
+            num_clusters: 2,
+        },
+    );
+    let dml = ql_dml::evaluate_glasserman_savine_hybrid_pw_lrm_and_dml(
+        &ql_dml::GlassermanSavineHybridPwLrmSpec {
+            spot: T::from_f64(100.0),
+            strike: T::from_f64(100.0) + x[1],
+            rate: T::from_f64(0.02),
+            div_yield: T::zero(),
+            volatility: T::from_f64(0.2),
+            expiry: T::one(),
+            digital_smoothing_eps: T::from_f64(0.5),
+            dml_differential_weight_gamma: T::one(),
+        },
+    );
+    [
+        rk.query_zero_rates[0],
+        fmm.backward_looking_rfr_caplet_npv,
+        vv.exact_vv_vanilla_price,
+        lsv.lsv_reconstructed_implied_vol,
+        jlt.rating_migration_adjusted_crcva,
+        ctd.ctd_collateral_switch_option_value,
+        qrh.vix_futures_fair_value,
+        par.rainbow_call_on_max,
+        aid.structural_power_forward,
+        imp.optimal_propagator_cost,
+        nco.nco_portfolio_volatility,
+        dml.hybrid_pw_lrm_digital_delta,
+    ]
+}
+def_dual4_benchmark! { [12] benchmark_rkhs_fmm_vv_lsv_jlt_ctd_qrh_parisian_aid_propagator_nco_dml => "35_rkhs_fmm_vv_lsv_jlt_ctd_qrh_parisian_aid_propagator_nco_dml", "RKHS / FMM / VV / LSV / JLT / CTD / QRH / Parisian / Aïd / Propagator / NCO / DML AD", 1e-4, rkhs_fmm_vv_lsv_jlt_ctd_qrh_parisian_aid_propagator_nco_dml_workloads }
+
+pub fn mbs_io_po_rmv_mo_xva_dilution_sig_garch_pot_rie_pin_gp_brinson_ierp_workloads<T: Real>(
+    x: [T; 4],
+) -> [T; 12] {
+    let m = ql_fixed_income::analyze_davidson_levin_mbs_io_po_strips(
+        &ql_fixed_income::DavidsonLevinIoPoStripMbsSpec {
+            notional: T::from_f64(100.0),
+            wac_annual: T::from_f64(0.065),
+            pass_through_coupon_annual: T::from_f64(0.06),
+            current_mortgage_rate: T::from_f64(0.055) + x[0],
+            discount_rate_annual: T::from_f64(0.04) + x[1],
+            remaining_months: 24,
+            loan_age_months: 12,
+            turnover_base_cpr: T::from_f64(0.04),
+            max_refi_cpr: T::from_f64(0.4),
+            refi_slope: T::from_f64(80.) + x[2],
+            refi_threshold_spread: T::from_f64(0.005),
+            burnout_exponent: T::from_f64(1.) + x[3],
+            rate_bump_bps: T::one(),
+        },
+    );
+    let c = ql_credit::analyze_duffie_singleton_rmv_rfv_and_cds_basis(
+        &ql_credit::DuffieSingletonRecoveryAndCdsBasisSpec {
+            face_value: T::from_f64(100.) + x[0],
+            coupon_rate_annual: T::from_f64(0.05) + x[1],
+            payment_freq_per_year: 2,
+            maturity_years: T::from_f64(3.),
+            risk_free_rate: T::from_f64(0.02) + x[2],
+            hazard_rate: T::from_f64(0.02) + x[3],
+            recovery_rate: T::from_f64(0.4),
+            market_bond_price: T::from_f64(98.),
+            repo_funding_spread: T::from_f64(0.005),
+        },
+    );
+    let mo = ql_xva::compute_crepey_bielecki_marshall_olkin_bilateral_xva(
+        &ql_xva::CrepeyBieleckiMarshallOlkinBilateralXvaSpec {
+            times: vec![T::from_f64(0.5), T::one()],
+            expected_positive_exposure: vec![T::one() + x[0], T::one() + x[1]],
+            expected_negative_exposure: vec![T::from_f64(0.5) + x[2], T::from_f64(0.5) + x[3]],
+            risk_free_rate: T::from_f64(0.02),
+            lambda_institution_idio: T::from_f64(0.01),
+            lambda_counterparty_idio: T::from_f64(0.02),
+            lambda_common_shock_12: T::from_f64(0.01) + x[0],
+            recovery_institution: T::from_f64(0.4),
+            recovery_counterparty: T::from_f64(0.4),
+            recovery_counterparty_simultaneous: T::from_f64(0.3),
+            gap_exposure_multiplier: T::from_f64(0.2),
+            funding_borrowing_spread: T::from_f64(0.01),
+            funding_lending_spread: T::from_f64(0.005),
+        },
+    );
+    let cb = ql_fixed_income::price_sirbu_shreve_dilution_and_makewhole_convertible(
+        &ql_fixed_income::SirbuShreveDilutionMakeWholeConvertibleSpec {
+            spot: T::from_f64(100.) + x[0] + x[1] + x[2] + x[3],
+            volatility: T::from_f64(0.2),
+            risk_free_rate: T::from_f64(0.03),
+            dividend_yield: T::zero(),
+            credit_spread: T::from_f64(0.02),
+            maturity_years: T::from_f64(2.),
+            par_value: T::from_f64(100.),
+            coupon_rate_annual: T::from_f64(0.03),
+            conversion_ratio: T::from_f64(0.8),
+            existing_shares_millions: T::from_f64(100.),
+            convertible_issue_count_millions: T::from_f64(10.),
+            debt_relief_retention_fraction: T::zero(),
+            call_price: T::from_f64(105.),
+            soft_call_trigger_spot: T::from_f64(110.),
+            make_whole_max_bonus_shares: T::from_f64(0.2),
+            make_whole_time_decay: T::from_f64(0.2),
+            make_whole_moneyness_decay: T::from_f64(0.3),
+            tree_steps: 8,
+        },
+    );
+    let sig = ql_models::evaluate_bayer_oberhauser_signature_option_pricing(
+        &ql_models::BayerHorvathOberhauserPathSignatureSpec {
+            time_grid: vec![T::zero(), T::from_f64(0.5), T::one()],
+            sample_paths: vec![
+                vec![
+                    T::from_f64(100.),
+                    T::from_f64(102.) + x[2],
+                    T::from_f64(101.) + x[3],
+                ],
+                vec![
+                    T::from_f64(100.),
+                    T::from_f64(101.) + x[0],
+                    T::from_f64(103.) + x[1],
+                ],
+                vec![
+                    T::from_f64(100.),
+                    T::from_f64(99.) + x[1],
+                    T::from_f64(102.) + x[2],
+                ],
+                vec![
+                    T::from_f64(100.),
+                    T::from_f64(103.) + x[3],
+                    T::from_f64(104.) + x[0],
+                ],
+                vec![
+                    T::from_f64(100.),
+                    T::from_f64(101.) + x[2],
+                    T::from_f64(102.) + x[3],
+                ],
+            ],
+            strike: T::from_f64(100.) + x[0],
+            discount_factor: T::from_f64(0.98) + x[1],
+            ridge_lambda: T::from_f64(1e-6),
+        },
+    );
+    let hn =
+        ql_vol::evaluate_heston_nandi_and_tsay_dcc_garch(&ql_vol::HestonNandiTsayDccGarchSpec {
+            spot: T::from_f64(100.) + x[0],
+            strike: T::from_f64(100.) + x[1],
+            daily_risk_free_rate: T::from_f64(0.0001),
+            days_to_maturity: 30,
+            initial_daily_variance: T::from_f64(0.0002),
+            omega: T::from_f64(0.00001),
+            alpha: T::from_f64(0.05),
+            beta: T::from_f64(0.9),
+            gamma_asymmetry: T::from_f64(0.2) + x[2],
+            asset1_returns: vec![T::from_f64(0.01) + x[3]],
+            asset2_returns: vec![T::from_f64(0.008)],
+            dcc_a: T::from_f64(0.02),
+            dcc_b: T::from_f64(0.95),
+        });
+    let pot = ql_portfolio::evaluate_mcneil_embrechts_pot_gpd_and_christoffersen_backtest(
+        &ql_portfolio::McNeilEmbrechtsPotGpdBacktestSpec {
+            historical_losses: vec![
+                T::from_f64(1.) + x[0],
+                T::from_f64(2.) + x[1],
+                T::from_f64(3.) + x[2],
+                T::from_f64(4.) + x[3],
+                T::from_f64(5.),
+            ],
+            threshold_u: T::from_f64(1.),
+            confidence_alpha: T::from_f64(0.95),
+            spectral_risk_aversion_k: T::from_f64(2.),
+            backtest_var_threshold: T::from_f64(3.),
+        },
+    );
+    let rie = ql_portfolio::solve_potters_bouchaud_rie_nonlinear_shrinkage(
+        &ql_portfolio::PottersBouchaudRieCovarianceSpec {
+            sample_covariance: vec![
+                vec![T::from_f64(0.04) + x[0], T::from_f64(0.01) + x[2]],
+                vec![T::from_f64(0.01) + x[2], T::from_f64(0.09) + x[1] + x[3]],
+            ],
+            num_observations_t: 100,
+        },
+    );
+    let pin = ql_portfolio::evaluate_ohara_ekop_kyle_microstructure_and_etf_band(
+        &ql_portfolio::OharaEkopKyleMicrostructureSpec {
+            fundamental_value_std: T::from_f64(1.) + x[0],
+            noise_trader_volume_std: T::from_f64(2.) + x[1],
+            alpha_info_event_prob: T::from_f64(0.2),
+            delta_bad_news_prob: T::from_f64(0.4),
+            mu_informed_arrival_rate: T::from_f64(1.) + x[2],
+            epsilon_uninformed_buy_rate: T::from_f64(2.),
+            epsilon_uninformed_sell_rate: T::from_f64(2.),
+            fundamental_low: T::from_f64(95.),
+            fundamental_high: T::from_f64(105.),
+            position_value: T::from_f64(100.),
+            return_vol_daily: T::from_f64(0.02),
+            z_score_alpha: T::from_f64(2.),
+            mean_relative_spread: T::from_f64(0.01),
+            std_relative_spread: T::from_f64(0.002),
+            etf_price: T::from_f64(101.) + x[3],
+            etf_inav: T::from_f64(100.),
+            ap_creation_fee_bps: T::from_f64(5.),
+            basket_spread_bps: T::from_f64(2.),
+            etf_spread_bps: T::from_f64(3.),
+        },
+    );
+    let gp = ql_portfolio::solve_garleanu_pedersen_dynamic_aim_portfolio(
+        &ql_portfolio::GarleanuPedersenDynamicAimPortfolioSpec {
+            covariance: vec![
+                vec![T::from_f64(0.04), T::from_f64(0.01)],
+                vec![T::from_f64(0.01), T::from_f64(0.09)],
+            ],
+            current_weights: vec![T::from_f64(0.5), T::from_f64(0.5)],
+            slow_alpha_vector: vec![T::from_f64(0.03) + x[0], T::from_f64(0.02)],
+            fast_alpha_vector: vec![T::from_f64(0.01), T::from_f64(0.02) + x[1]],
+            slow_mean_reversion_phi: T::from_f64(0.1),
+            fast_mean_reversion_phi: T::from_f64(0.5),
+            risk_aversion_gamma: T::from_f64(2.),
+            transaction_cost_kappa: T::from_f64(0.1) + x[2],
+            discount_rate_r: T::from_f64(0.02) + x[3],
+        },
+    );
+    let br = ql_portfolio::evaluate_bacon_carino_brinson_and_karnosky_singer_attribution(
+        &ql_portfolio::BaconCarinoMultiPeriodBrinsonSpec {
+            portfolio_weights_by_period: vec![vec![T::from_f64(0.5), T::from_f64(0.5)]],
+            benchmark_weights_by_period: vec![vec![T::from_f64(0.5), T::from_f64(0.5)]],
+            portfolio_returns_by_period: vec![vec![T::from_f64(0.1) + x[0], T::from_f64(0.02)]],
+            benchmark_returns_by_period: vec![vec![T::from_f64(0.08), T::from_f64(0.01) + x[1]]],
+            fx_spot_returns_by_sector: vec![T::from_f64(0.01) + x[2]],
+            foreign_cash_rates_by_sector: vec![T::from_f64(0.02)],
+            domestic_cash_rate: T::from_f64(0.03) + x[3],
+        },
+    );
+    let ie = ql_ad::solve_penman_damodaran_riv_aeg_and_implied_erp_ift(
+        &ql_ad::PenmanDamodaranResidualIncomeIerpSpec {
+            initial_book_value: T::from_f64(100.),
+            forecast_roe_schedule: vec![T::from_f64(0.12) + x[0], T::from_f64(0.11)],
+            payout_ratio_schedule: vec![T::from_f64(0.4), T::from_f64(0.4)],
+            terminal_roe: T::from_f64(0.1),
+            terminal_growth_rate: T::from_f64(0.03) + x[1],
+            risk_free_rate: T::from_f64(0.03) + x[2],
+            equity_beta: T::from_f64(1.1),
+            observed_market_price: T::from_f64(110.) + x[3],
+        },
+    );
+    [
+        m.io_strip_price,
+        c.rmv_bond_price,
+        mo.total_bilateral_xva,
+        cb.make_whole_enhanced_price,
+        sig.signature_linear_functional_price,
+        hn.heston_nandi_call_price,
+        pot.pot_gpd_expected_shortfall,
+        rie.rie_portfolio_variance,
+        pin.ekop_pin,
+        gp.next_period_optimal_weights[0],
+        br.carino_linked_selection_total,
+        ie.implied_erp,
+    ]
+}
+
+pub fn kalman_rts_vecm_hj_sdf_ifrs9_cpt_hasbrouck_fv_lando_lppl_cb_arb_causal_malliavin_workloads<
+    T: Real,
+>(
+    x: [T; 4],
+) -> [T; 12] {
+    let kal = ql_curves::evaluate_tsay_kalman_rts_state_space_curve(
+        &ql_curves::TsayKalmanRtsStateSpaceCurveSpec {
+            transition_f: [
+                [T::from_f64(0.9) + x[0] * 0.01, T::from_f64(0.1)],
+                [T::zero(), T::from_f64(0.95) + x[1] * 0.01],
+            ],
+            state_drift_c: [x[2], x[3]],
+            process_noise_q: [
+                [T::from_f64(0.01), T::zero()],
+                [T::zero(), T::from_f64(0.01)],
+            ],
+            measurement_h: [[T::one(), T::zero()], [T::zero(), T::one()]],
+            measurement_noise_r: [T::from_f64(0.02), T::from_f64(0.02)],
+            initial_state_mean: [T::zero(), T::zero()],
+            initial_state_cov: [[T::one(), T::zero()], [T::zero(), T::one()]],
+            observations: vec![
+                [T::one() + x[0], T::one() + x[1]],
+                [T::from_f64(1.1) + x[2], T::from_f64(0.9) + x[3]],
+            ],
+        },
+    );
+    let vecm = ql_portfolio::solve_johansen_tsay_vecm_cointegration_basket(
+        &ql_portfolio::JohansenTsayVecmCointegrationSpec {
+            price_series: vec![
+                [T::from_f64(100.) + x[0], T::from_f64(101.) + x[1]],
+                [T::from_f64(101.) + x[2], T::from_f64(102.) + x[3]],
+                [T::from_f64(102.) + x[0], T::from_f64(103.) + x[1]],
+                [T::from_f64(103.) + x[2], T::from_f64(104.) + x[3]],
+            ],
+        },
+    );
+    let hj = ql_portfolio::evaluate_cochrane_hansen_jagannathan_sdf_and_campbell_shiller(
+        &ql_portfolio::CochraneHansenJagannathanSdfSpec {
+            mean_excess_returns: [T::from_f64(0.04) + x[0], T::from_f64(0.05) + x[1]],
+            excess_return_cov: [
+                [T::from_f64(0.04), T::from_f64(0.01)],
+                [T::from_f64(0.01), T::from_f64(0.06)],
+            ],
+            risk_free_rate: T::from_f64(0.02),
+            candidate_sdf_pricing_errors: [x[2], x[3]],
+            steady_state_log_dp_ratio: T::from_f64(1.),
+            var1_companion_matrix: [[T::from_f64(0.9), T::zero()], [T::zero(), T::from_f64(0.8)]],
+            state_innovation_cov: [
+                [T::from_f64(0.02), T::zero()],
+                [T::zero(), T::from_f64(0.03)],
+            ],
+        },
+    );
+    let ecl = ql_credit::compute_ifrs9_cecl_multistage_expected_credit_loss(
+        &ql_credit::Ifrs9CeclMultiStageEclSpec {
+            annual_ttc_pds: [
+                T::from_f64(0.02) + x[0] * 0.001,
+                T::from_f64(0.03),
+                T::from_f64(0.1),
+            ],
+            annual_eads: [
+                T::from_f64(100.),
+                T::from_f64(100.) + x[1],
+                T::from_f64(100.) + x[2],
+            ],
+            base_lgd: T::from_f64(0.45),
+            lgd_macro_sensitivity: T::from_f64(0.05),
+            vasicek_asset_correlation: T::from_f64(0.2),
+            effective_interest_rate: T::from_f64(0.03),
+            scenario_weights: [T::from_f64(0.3), T::from_f64(0.5), T::from_f64(0.2)],
+            scenario_macro_shocks_z: [x[0], x[1], x[2] + x[3]],
+            origination_lifetime_pd: T::from_f64(0.04),
+            sicr_pd_multiplier_threshold: T::from_f64(1.5),
+        },
+    );
+    let cpt = ql_portfolio::evaluate_wakker_tversky_kahneman_cumulative_prospect_utility(
+        &ql_portfolio::WakkerTverskyKahnemanCptSpec {
+            scenario_returns: [
+                x[0],
+                x[1],
+                T::from_f64(-0.1) + x[2],
+                T::from_f64(0.2) + x[3],
+            ],
+            scenario_probabilities: [T::from_f64(0.25); 4],
+            reference_return: T::zero(),
+            alpha_gain: T::from_f64(0.88),
+            beta_loss: T::from_f64(0.88),
+            loss_aversion_lambda: T::from_f64(2.25),
+            prelec_gamma_gain: T::from_f64(0.7),
+            prelec_gamma_loss: T::from_f64(0.7),
+            prelec_delta: T::one(),
+        },
+    );
+    let hs = ql_portfolio::evaluate_hasbrouck_information_share_and_dssw_limits_to_arb(
+        &ql_portfolio::HasbrouckDsswPriceDiscoverySpec {
+            alpha_venue1: T::from_f64(0.2) + x[0],
+            alpha_venue2: T::from_f64(0.3) + x[1],
+            sigma_venue1: T::from_f64(0.1),
+            sigma_venue2: T::from_f64(0.12),
+            venue_innovation_corr: T::from_f64(0.2),
+            fundamental_dividend: T::from_f64(1.),
+            risk_free_rate: T::from_f64(0.02),
+            noise_trader_share_mu: T::from_f64(0.2),
+            noise_trader_sentiment_mean: x[2],
+            noise_trader_sentiment_var: T::from_f64(0.1) + x[3],
+            arbitrageur_risk_aversion_gamma: T::from_f64(2.),
+        },
+    );
+    let fv = ql_rates::price_fong_vasicek_stochastic_vol_bond(
+        &ql_rates::FongVasicekStochVolShortRateSpec {
+            initial_short_rate_r0: T::from_f64(0.03) + x[0],
+            initial_variance_v0: T::from_f64(0.04) + x[2] * T::from_f64(0.001),
+            rate_mean_reversion_alpha: T::from_f64(0.5),
+            long_run_rate_r_bar: T::from_f64(0.03),
+            vol_mean_reversion_gamma: T::from_f64(1.),
+            long_run_variance_v_bar: T::from_f64(0.04),
+            vol_of_vol_xi: T::from_f64(0.2) + x[2] * T::from_f64(0.01),
+            correlation_rho: T::from_f64(-0.3) + x[3] * T::from_f64(0.01),
+            maturity_tau: T::from_f64(2.) + x[1],
+        },
+    );
+    let la = ql_credit::evaluate_lando_cox_affine_default_and_liquidity_decomposition(
+        &ql_credit::LandoCoxAffineDefaultSpec {
+            risk_free_rate: T::from_f64(0.02) + x[0] * T::from_f64(0.01),
+            base_default_hazard: T::from_f64(0.01) + x[1] * T::from_f64(0.01),
+            initial_credit_intensity_y0: T::from_f64(0.02) + x[0] * T::from_f64(0.01),
+            credit_kappa: T::from_f64(0.5),
+            credit_theta: T::from_f64(0.02),
+            credit_sigma: T::from_f64(0.1),
+            initial_liquidity_intensity_z0: T::from_f64(0.01) + x[2],
+            liquidity_kappa: T::from_f64(0.4) + x[1] * T::from_f64(0.01),
+            liquidity_theta: T::from_f64(0.01),
+            liquidity_sigma: T::from_f64(0.1),
+            recovery_rate: T::from_f64(0.4),
+            maturity: T::from_f64(3.) + x[3],
+        },
+    );
+    let lp = ql_portfolio::calibrate_sornette_lppl_bubble_and_crash_hazard(
+        &ql_portfolio::SornetteLpplBubbleCrashSpec {
+            observation_times: vec![
+                T::from_f64(1.),
+                T::from_f64(2.),
+                T::from_f64(3.),
+                T::from_f64(4.),
+                T::from_f64(5.),
+            ],
+            log_prices: vec![
+                T::from_f64(4.) + x[0],
+                T::from_f64(4.1) + x[1],
+                T::from_f64(4.2) + x[2],
+                T::from_f64(4.3) + x[3],
+                T::from_f64(4.4) + x[0],
+            ],
+            critical_time_tc: T::from_f64(10.),
+            power_law_exponent_m: T::from_f64(0.5),
+            log_periodic_omega: T::from_f64(8.),
+            expected_crash_drop_kappa: T::from_f64(0.2),
+            ridge_penalty: T::from_f64(1e-6),
+        },
+    );
+    let cb = ql_fixed_income::analyze_thorp_kassouf_calamos_convertible_arbitrage(
+        &ql_fixed_income::ThorpKassoufCalamosConvertibleArbSpec {
+            stock_price: T::from_f64(100.) + x[0],
+            conversion_ratio: T::from_f64(0.8),
+            convertible_market_price: T::from_f64(95.),
+            face_value: T::from_f64(100.),
+            annual_coupon_rate: T::from_f64(0.03),
+            stock_dividend_yield: T::from_f64(0.01),
+            risk_free_rate: T::from_f64(0.02),
+            credit_spread: T::from_f64(0.03),
+            short_stock_rebate_rate: T::from_f64(0.01),
+            implied_volatility: T::from_f64(0.2) + x[1] * T::from_f64(0.01),
+            realized_volatility: T::from_f64(0.22) + x[2] * T::from_f64(0.01),
+            maturity: T::from_f64(3.) + x[3],
+        },
+    );
+    let ca = ql_portfolio::evaluate_lopez_de_prado_causal_backdoor_vs_collider_bias(
+        &ql_portfolio::LopezDePradoCausalFactorSpec {
+            true_causal_beta_xy: T::from_f64(0.5) + x[0] * T::from_f64(0.01),
+            confounder_to_factor_axz: T::from_f64(0.7) + x[1],
+            confounder_to_return_byz: T::from_f64(0.4),
+            factor_to_collider_ccx: T::from_f64(0.5),
+            return_to_collider_ccy: T::from_f64(0.5) + x[2] * T::from_f64(0.01),
+            confounder_var: T::one(),
+            factor_idiosyncratic_var: T::from_f64(0.5),
+            return_idiosyncratic_var: T::from_f64(0.7),
+            collider_idiosyncratic_var: T::from_f64(0.5) + x[3] * T::from_f64(0.01),
+        },
+    );
+    let ma = ql_dml::evaluate_fournie_lasry_lions_malliavin_bel_greeks(
+        &ql_dml::FournieLasryLionsMalliavinBelSpec {
+            spot: T::from_f64(100.) + x[3],
+            strike: T::from_f64(100.) + x[0],
+            rate: T::from_f64(0.02) + x[1] * T::from_f64(0.01),
+            div_yield: T::zero(),
+            vol: T::from_f64(0.2) + x[2] * T::from_f64(0.01),
+            expiry: T::one() + x[3] * T::from_f64(0.01),
+            localization_bandwidth: T::from_f64(0.5),
+        },
+    );
+    [
+        kal.innovation_log_likelihood,
+        vecm.ou_mean_reversion_kappa,
+        hj.hj_sdf_volatility_lower_bound,
+        ecl.blended_ifrs9_ecl_provision,
+        cpt.cumulative_prospect_utility,
+        hs.hasbrouck_is_midpoint_venue1,
+        fv.zero_coupon_bond_price,
+        la.risky_corporate_bond_price,
+        lp.terminal_crash_hazard_rate + lp.fitted_rmse,
+        cb.theoretical_convertible_value,
+        ca.kitchen_sink_collider_conditioned_beta,
+        ma.call_malliavin_delta,
+    ]
+}
+def_dual4_benchmark! { [12] benchmark_kalman_rts_vecm_hj_sdf_ifrs9_cpt_hasbrouck_fv_lando_lppl_cb_arb_causal_malliavin => "37_kalman_rts_vecm_hj_sdf_ifrs9_cpt_hasbrouck_fv_lando_lppl_cb_arb_causal_malliavin", "Kalman-RTS / VECM / HJ-SDF / IFRS9 / CPT / Hasbrouck / FV / Lando / LPPL / CB-Arb / Causal / Malliavin AD", 1e-4, [0.02, -0.01, 0.03, -0.01], 1e-5, kalman_rts_vecm_hj_sdf_ifrs9_cpt_hasbrouck_fv_lando_lppl_cb_arb_causal_malliavin_workloads }
+def_dual4_benchmark! { [12] benchmark_mbs_io_po_rmv_mo_xva_dilution_sig_garch_pot_rie_pin_gp_brinson_ierp => "36_mbs_io_po_rmv_mo_xva_dilution_sig_garch_pot_rie_pin_gp_brinson_ierp", "MBS-IO/PO / RMV-Basis / MO-XVA / Dilution-CB / Sig / HN-DCC-GARCH / POT-GPD / RIE / PIN / GP-Aim / Brinson-Carino / IFT-IERP AD", 1e-4, [0.02, -0.01, 0.03, -0.01], 1e-5, mbs_io_po_rmv_mo_xva_dilution_sig_garch_pot_rie_pin_gp_brinson_ierp_workloads }
+
+pub fn mf_rates_wildcard_ctd_pivot_tarf_bergomi_schonbucher_frtb_cva_lookback_vta_flam_acd_hlz_mlmc_workloads<
+    T: Real,
+>(
+    x: [T; 4],
+) -> [T; 12] {
+    let times = vec![
+        T::from_f64(0.25) + x[0] * 0.01,
+        T::from_f64(0.5) + x[1] * 0.01,
+        T::from_f64(0.75) + x[2] * 0.01,
+        T::one() + x[3] * 0.01,
+    ];
+    let mf = ql_rates::evaluate_hunt_kennedy_markov_functional_range_accrual(
+        &ql_rates::HuntKennedyMarkovFunctionalSpec {
+            fixing_times: times.clone(),
+            initial_forwards: vec![T::from_f64(0.03) + x[0] * 0.001; 4],
+            market_caplet_vols: vec![T::from_f64(0.2) + x[1] * 0.01; 4],
+            smile_curvature_eta: T::from_f64(0.1) + x[2] * 0.01,
+            mean_reversion: T::from_f64(0.03),
+            range_lower: T::from_f64(0.0),
+            range_upper: T::from_f64(0.06),
+            accrual_coupon_rate: T::from_f64(0.03) + x[3] * 0.001,
+            call_strike_spread: T::from_f64(0.005),
+        },
+    );
+    let wc = ql_fixed_income::evaluate_tuckman_burghardt_treasury_wildcard_and_ctd_switch(
+        &ql_fixed_income::TuckmanBurghardtTreasuryWildcardBasisSpec {
+            futures_settlement_price: T::from_f64(100.) + x[0],
+            delivery_horizon_years: T::from_f64(0.25),
+            general_collateral_repo_rate: T::from_f64(0.03) + x[1] * 0.001,
+            repo_specialness_spread: T::from_f64(0.002),
+            bond1_clean_price: T::from_f64(99.) + x[2],
+            bond1_conversion_factor: T::from_f64(0.85),
+            bond1_modified_duration: T::from_f64(6.),
+            bond1_yield_beta: T::from_f64(1.),
+            bond2_clean_price: T::from_f64(101.) + x[3],
+            bond2_conversion_factor: T::from_f64(0.9),
+            bond2_modified_duration: T::from_f64(7.),
+            bond2_yield_beta: T::from_f64(1.1),
+            afternoon_wildcard_vol_annual: T::from_f64(0.1),
+            eom_delivery_window_days: 5,
+        },
+    );
+    let tarf =
+        ql_fx::evaluate_wystup_pivot_tarf_and_corridor_strip(&ql_fx::WystupPivotTarfCorridorSpec {
+            spot: T::from_f64(1.1) + x[0] * 0.01,
+            strike_low: T::from_f64(1.0),
+            strike_pivot: T::from_f64(1.1) + x[1] * 0.01,
+            strike_high: T::from_f64(1.2),
+            downside_gearing: T::from_f64(1.2),
+            upside_gearing: T::from_f64(1.1),
+            target_redemption_cap: T::from_f64(0.1),
+            domestic_rate: T::from_f64(0.03) + x[2] * 0.001,
+            foreign_rate: T::from_f64(0.01),
+            volatility: T::from_f64(0.12) + x[3] * 0.01,
+            fixing_times: times.clone(),
+        });
+    let bg = ql_vol::evaluate_bergomi_forward_start_smile_and_napoleon_convexity(
+        &ql_vol::BergomiForwardStartNapoleonVolSpec {
+            initial_forward_variance: T::from_f64(0.04) + x[0] * 0.001,
+            vol_of_vol_omega: T::from_f64(0.3) + x[1] * 0.01,
+            kappa_short_k1: T::from_f64(3.),
+            kappa_long_k2: T::from_f64(0.5),
+            long_factor_weight_theta: T::from_f64(0.5),
+            factor_corr_rho12: T::from_f64(0.2),
+            spot_vol_corr_rho_s1: T::from_f64(-0.5),
+            spot_vol_corr_rho_s2: T::from_f64(-0.3),
+            forward_start_t1: T::from_f64(0.5),
+            forward_end_t2: T::one() + x[2] * 0.01,
+            forward_moneyness_k: T::one() + x[3] * 0.01,
+            napoleon_base_coupon: T::from_f64(0.01),
+            napoleon_global_floor: T::from_f64(0.0),
+            napoleon_subperiods_m: 4,
+        },
+    );
+    let sch = ql_credit::evaluate_schonbucher_defaultable_range_accrual_and_spread_cap(
+        &ql_credit::SchonbucherDefaultableRangeAccrualCapSpec {
+            notional: T::from_f64(100.),
+            payment_times: times.clone(),
+            risk_free_rate: T::from_f64(0.02) + x[0] * 0.001,
+            initial_hazard_rates: vec![T::from_f64(0.02) + x[1] * 0.001; 4],
+            base_recovery_rate: T::from_f64(0.4),
+            spread_volatilities: vec![T::from_f64(0.3) + x[2] * 0.01; 4],
+            spread_cap_strike: T::from_f64(0.03),
+            accrual_spread_lower: T::from_f64(0.),
+            accrual_spread_upper: T::from_f64(0.06),
+            range_accrual_coupon_rate: T::from_f64(0.02) + x[3] * 0.001,
+            recovery_spread_correlation: T::from_f64(-0.2),
+        },
+    );
+    let cv = ql_xva::evaluate_green_frtb_cva_hedge_relief_and_kva(
+        &ql_xva::GreenFrtbCvaHedgeCapitalSpec {
+            counterparty_sacr_eads: vec![T::from_f64(100.) + x[0], T::from_f64(80.) + x[1]],
+            counterparty_effective_maturities: vec![T::from_f64(3.), T::from_f64(5.)],
+            counterparty_risk_weights: vec![T::from_f64(0.02), T::from_f64(0.03)],
+            single_name_hedge_notionals: vec![T::from_f64(20.) + x[2]],
+            single_name_hedge_maturities: vec![T::from_f64(3.)],
+            hedge_reference_correlations_rhc: vec![T::from_f64(0.8)],
+            index_hedge_notional: T::from_f64(10.) + x[3],
+            index_hedge_maturity: T::from_f64(5.),
+            index_risk_weight: T::from_f64(0.02),
+            sa_cva_spread_deltas: vec![T::from_f64(1.)],
+            sa_cva_vega_sensitivities: vec![T::from_f64(0.5)],
+            hurdle_rate_gamma_k: T::from_f64(0.1),
+            hedge_margin_funding_spread: T::from_f64(0.01),
+            discount_rate: T::from_f64(0.03),
+        },
+    );
+    let lb = ql_exotics::evaluate_heynen_kat_partial_fractional_lookback_and_extreme_spread(
+        &ql_exotics::HeynenKatPartialFractionalLookbackSpec {
+            spot: T::from_f64(100.) + x[0],
+            running_min: T::from_f64(90.),
+            running_max: T::from_f64(110.) + x[1],
+            fractional_multiplier_lambda: T::from_f64(1.2),
+            monitoring_end_t1: T::from_f64(0.5),
+            maturity_t2: T::one(),
+            fixed_strike: T::from_f64(100.) + x[2],
+            rate: T::from_f64(0.02),
+            dividend_yield: T::from_f64(0.),
+            volatility: T::from_f64(0.2) + x[3] * 0.01,
+        },
+    );
+    let vta = ql_commodities::evaluate_eydeland_wolyniec_ramp_outage_virtual_tolling(
+        &ql_commodities::EydelandWolyniecRampOutageVtaSpec {
+            power_forwards: vec![T::from_f64(60.) + x[0], T::from_f64(62.)],
+            gas_forwards: vec![T::from_f64(30.), T::from_f64(31.) + x[1]],
+            spinning_reserve_prices: vec![T::from_f64(3.), T::from_f64(3.)],
+            dispatch_times: times[..2].to_vec(),
+            capacity_mw: T::from_f64(100.),
+            block_hours: T::one(),
+            full_load_heat_rate: T::from_f64(2.),
+            part_load_heat_rate: T::from_f64(2.2),
+            min_stable_load_fraction: T::from_f64(0.5),
+            vom_cost_per_mwh: T::one(),
+            startup_cost: T::from_f64(2.),
+            fast_ramp_penalty_cost: T::from_f64(1.),
+            outage_failure_rate_lambda: T::from_f64(0.05),
+            outage_repair_rate_mu: T::from_f64(0.95),
+            spread_volatility: T::from_f64(0.2) + x[3] * T::from_f64(0.01),
+            risk_free_rate: T::from_f64(0.02) + x[2] * 0.001,
+        },
+    );
+    let fl = ql_portfolio::evaluate_grinold_kahn_clarke_fundamental_law(
+        &ql_portfolio::GrinoldKahnClarkeFundamentalLawSpec {
+            standardized_scores_z: vec![
+                T::one() + x[0],
+                T::from_f64(-0.5) + x[1],
+                T::from_f64(0.7) + x[2],
+            ],
+            residual_volatilities: vec![T::from_f64(0.2), T::from_f64(0.25), T::from_f64(0.3)],
+            benchmark_weights: vec![T::from_f64(0.3), T::from_f64(0.4), T::from_f64(0.3)],
+            information_coefficient_ic: T::from_f64(0.1),
+            rebalances_per_year: 12,
+            signal_autocorrelation_rho: T::from_f64(0.0) + x[3] * 0.01,
+            target_tracking_error: T::from_f64(0.05),
+            max_active_weight_bound: T::from_f64(0.1),
+        },
+    );
+    let acd = ql_portfolio::evaluate_engle_russell_acd_trade_duration_and_hazard(
+        &ql_portfolio::EngleRussellAcdTradeDurationSpec {
+            inter_trade_durations: vec![
+                T::one() + x[0],
+                T::from_f64(1.2) + x[1],
+                T::from_f64(0.9) + x[2],
+            ],
+            omega: T::from_f64(0.2),
+            alpha: T::from_f64(0.2),
+            beta: T::from_f64(0.5),
+            weibull_shape_gamma: T::one(),
+            initial_expected_duration: T::one(),
+            elapsed_time_since_last_trade: T::from_f64(0.5) + x[3],
+            base_price_impact_bps: T::from_f64(2.),
+            duration_impact_elasticity: T::from_f64(0.5),
+        },
+    );
+    let hlz = ql_portfolio::evaluate_harvey_liu_zhu_multiple_testing_and_mintrl(
+        &ql_portfolio::HarveyLiuZhuMultipleTestingSharpeSpec {
+            focal_sharpe_ratio: T::from_f64(0.8) + x[0],
+            benchmark_sharpe_sr0: T::from_f64(0.),
+            sample_length_t: 252,
+            return_skewness: T::from_f64(-0.5) + x[1],
+            return_kurtosis_pearson: T::from_f64(4.),
+            num_independent_trials_m: 20,
+            cross_sectional_sharpe_std: T::from_f64(0.3),
+            confidence_z_alpha: T::from_f64(1.96),
+            candidate_t_stats: vec![T::from_f64(1.5) + x[2], T::from_f64(2.) + x[3]],
+        },
+    );
+    let ml = ql_dml::evaluate_giles_capriotti_multilevel_mc_aad(
+        &ql_dml::GilesCapriottiMultilevelMcAadSpec {
+            spot: T::from_f64(100.) + x[0],
+            strike: T::from_f64(100.),
+            rate: T::from_f64(0.02) + x[1] * 0.001,
+            volatility: T::from_f64(0.2) + x[2] * 0.01,
+            local_vol_skew: T::from_f64(-0.2),
+            maturity: T::one() + x[3] * 0.01,
+            base_steps_m0: 8,
+            target_rmse_epsilon: T::from_f64(0.01),
+        },
+    );
+    [
+        mf.non_callable_range_accrual_npv,
+        wc.theoretical_net_basis_ctd,
+        tarf.pivot_tarf_client_npv,
+        bg.bergomi_stoch_vol_napoleon_coupon,
+        sch.defaultable_range_accrual_note_npv,
+        cv.ba_cva_total_capital_charge,
+        lb.heynen_kat_partial_window_call,
+        vta.reliability_derated_vta_npv,
+        fl.constrained_information_ratio,
+        acd.duration_adjusted_price_impact_bps,
+        hlz.deflated_sharpe_ratio_dsr,
+        ml.mlmc_telescoping_price,
+    ]
+}
+
+def_dual4_benchmark! { [12] benchmark_mf_rates_wildcard_ctd_pivot_tarf_bergomi_schonbucher_frtb_cva_lookback_vta_flam_acd_hlz_mlmc => "38_mf_rates_wildcard_ctd_pivot_tarf_bergomi_schonbucher_frtb_cva_lookback_vta_flam_acd_hlz_mlmc", "MF-Rates / Wildcard / CTD / Pivot-TARF / Bergomi / Schönbucher / FRTB-CVA / Lookback / VTA / FLAM / ACD / HLZ / MLMC AD", 1e-4, [0.02_f64, -0.01, 0.03, -0.01], 1e-5, mf_rates_wildcard_ctd_pivot_tarf_bergomi_schonbucher_frtb_cva_lookback_vta_flam_acd_hlz_mlmc_workloads }
+
+pub fn bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_feds_ponv_zeron_simm_jacquier_rbergomi_choi_spread_bess_sdp_kratz_dark_follmer_diag_diff_pca_workloads<
+    T: Real,
+>(
+    x: [T; 4],
+) -> [T; 12] {
+    let irr = ql_curves::evaluate_bcbs_d368_six_scenario_irrbb(
+        &ql_curves::BcbsD368SixScenarioIrrbbSpec {
+            bucket_midpoints_years: vec![T::from_f64(0.5), T::from_f64(2.0), T::from_f64(5.0)],
+            asset_repricing_cashflows: vec![
+                T::from_f64(10.0) + x[0],
+                T::from_f64(8.0) + x[1],
+                T::from_f64(5.0) + x[2],
+            ],
+            liability_repricing_cashflows: vec![
+                T::from_f64(7.0),
+                T::from_f64(6.0) + x[3],
+                T::from_f64(4.0),
+            ],
+            baseline_zero_rates: vec![T::from_f64(0.02); 3],
+            parallel_shock_bps: T::from_f64(200.0),
+            short_shock_bps: T::from_f64(250.0),
+            long_shock_bps: T::from_f64(100.0),
+            decay_tau_years: T::from_f64(4.0),
+            tier1_capital: T::from_f64(100.0),
+            pass_through_deposit_beta: T::from_f64(0.5),
+        },
+    );
+    let rfr = ql_rates::evaluate_turfus_willems_rfr_in_arrears_caplet_smile(
+        &ql_rates::TurfusWillemsRfrInArrearsSmileSpec {
+            accrual_start_t1: T::from_f64(0.1) + x[0],
+            accrual_end_t2: T::from_f64(0.6),
+            forward_rfr_rate: T::from_f64(0.03) + x[1] * T::from_f64(0.001),
+            strike_rate: T::from_f64(0.025),
+            discount_factor_t2: T::from_f64(0.98),
+            sabr_alpha: T::from_f64(0.02),
+            sabr_beta: T::from_f64(0.5),
+            sabr_rho: T::from_f64(-0.2),
+            sabr_nu: T::from_f64(0.4),
+            hull_white_mean_reversion: T::from_f64(0.1),
+            notional: T::from_f64(1e6),
+        },
+    );
+    let xccy = ql_fx::evaluate_baran_bianchetti_mtm_xccy_basis_swap(
+        &ql_fx::BaranBianchettiMtmXccyBasisSpec {
+            spot_fx_dom_per_for: T::from_f64(1.1) + x[2],
+            foreign_notional: T::from_f64(100.0),
+            payment_times: vec![T::from_f64(0.5), T::one(), T::from_f64(1.5)],
+            dom_ois_discount_factors: vec![T::from_f64(0.99); 3],
+            for_xccy_discount_factors: vec![T::from_f64(0.98); 3],
+            dom_forward_rates: vec![T::from_f64(0.03) + x[3] * T::from_f64(0.001); 3],
+            for_forward_rates: vec![T::from_f64(0.02); 3],
+            quoted_dom_basis_spread: T::from_f64(0.001),
+            dom_rate_vol: T::from_f64(0.2),
+            fx_spot_vol: T::from_f64(0.1),
+            corr_dom_rate_fx: T::from_f64(-0.3),
+        },
+    );
+    let bg = ql_vol::evaluate_bourgey_gatheral_bergomi_guyon_expansion(
+        &ql_vol::BourgeyGatheralBergomiGuyonSmileSpec {
+            forward_price: T::from_f64(100.0) + x[0],
+            strike_price: T::from_f64(100.0) + x[1],
+            maturity: T::one(),
+            initial_instantaneous_vol: T::from_f64(0.2),
+            vol_of_vol_eta: T::from_f64(0.5),
+            spot_vol_corr_rho: T::from_f64(-0.7),
+            hurst_exponent: T::from_f64(0.1),
+            mean_reversion_lambda: T::one(),
+        },
+    );
+    let coco = ql_credit::evaluate_feds_despiegeleer_at1_coco_dual_trigger(
+        &ql_credit::FedsDeSpiegeleerAt1CocoDualTriggerSpec {
+            notional: T::from_f64(100.0),
+            coupon_rate: T::from_f64(0.08),
+            maturity: T::from_f64(5.0),
+            risk_free_rate: T::from_f64(0.03),
+            initial_cet1_ratio: T::from_f64(0.12) + x[2],
+            mechanical_cet1_trigger: T::from_f64(0.07),
+            ponv_cet1_trigger: T::from_f64(0.05),
+            supervisory_ponv_hazard_lambda: T::from_f64(0.03),
+            asset_volatility: T::from_f64(0.2),
+            cet1_asset_elasticity: T::one(),
+            initial_stock_price: T::from_f64(20.0),
+            conversion_price: T::from_f64(15.0),
+            floor_stock_price: T::from_f64(5.0),
+            existing_common_shares: T::from_f64(100.0),
+            write_down_fraction: T::from_f64(0.5),
+            is_equity_conversion: true,
+        },
+    );
+    let xv = ql_xva::evaluate_albanese_crepey_zeron_balance_sheet_xva(
+        &ql_xva::AlbaneseCrepeyZeronBalanceSheetXvaSpec {
+            maturity: T::from_f64(2.0),
+            num_time_steps: 8,
+            risk_free_rate: T::from_f64(0.03),
+            cpty_hazard_rate: T::from_f64(0.02),
+            cpty_recovery: T::from_f64(0.4),
+            bank_hazard_rate: T::from_f64(0.01),
+            bank_recovery: T::from_f64(0.4),
+            bank_liquidity_basis: T::from_f64(0.005),
+            im_funding_spread: T::from_f64(0.01),
+            shareholder_hurdle_rate: T::from_f64(0.1),
+            base_unmargined_epe: T::from_f64(10.0) + x[3],
+            base_ene: T::from_f64(4.0),
+            simm_delta_weight: T::from_f64(0.6),
+            simm_vega_weight: T::from_f64(0.4),
+            simm_delta_vega_corr: T::from_f64(0.25),
+            regulatory_capital_ratio: T::from_f64(0.08),
+        },
+    );
+    let rb = ql_models::evaluate_jacquier_chebyshev_rough_vol_surrogate(
+        &ql_models::JacquierDeepRoughVolSurrogateSpec {
+            forward: T::from_f64(100.0),
+            maturity: T::one(),
+            initial_var_xi0: T::from_f64(0.04),
+            hurst_h: T::from_f64(0.1),
+            vol_of_vol_eta: T::from_f64(0.5),
+            spot_vol_corr_rho: T::from_f64(-0.7),
+            target_market_vols_3_strikes: [T::from_f64(0.22), T::from_f64(0.20), T::from_f64(0.21)],
+            log_moneyness_strikes: [T::from_f64(-0.1) + x[1], T::zero(), T::from_f64(0.1) + x[2]],
+        },
+    );
+    let spread = ql_exotics::evaluate_choi_li_deng_multi_asset_spread_basket(
+        &ql_exotics::ChoiLiDengMultiAssetSpreadBasketSpec {
+            long_leg_forward: T::from_f64(100.0) + x[0],
+            long_leg_weight: T::one(),
+            long_leg_vol: T::from_f64(0.2),
+            short_leg_forwards: vec![T::from_f64(95.0) + x[1]],
+            short_leg_weights: vec![T::one()],
+            short_leg_vols: vec![T::from_f64(0.25)],
+            corr_long_short: vec![T::from_f64(0.4)],
+            corr_short_short_equicorr: T::zero(),
+            strike: T::from_f64(1.0) + x[3],
+            maturity: T::one(),
+            risk_free_rate: T::from_f64(0.03),
+        },
+    );
+    let bess = ql_commodities::evaluate_bess_analytical_sdp_degradation_storage(
+        &ql_commodities::BessAnalyticalSdpDegradationStorageSpec {
+            energy_capacity_mwh: T::from_f64(100.0) + x[0],
+            max_power_mw: T::from_f64(50.0),
+            initial_soc_fraction: T::from_f64(0.5),
+            min_soc_fraction: T::from_f64(0.1),
+            max_soc_fraction: T::from_f64(0.9),
+            charge_efficiency: T::from_f64(0.9),
+            discharge_efficiency: T::from_f64(0.9),
+            battery_capex_usd: T::from_f64(100000.0),
+            rated_cycle_life: T::from_f64(4000.0),
+            peak_mean_price_mwh: T::from_f64(100.0) + x[1],
+            offpeak_mean_price_mwh: T::from_f64(20.0),
+            price_volatility_mwh: T::from_f64(30.0),
+            horizon_days: 365,
+            discount_rate_annual: T::from_f64(0.08),
+        },
+    );
+    let dark = ql_portfolio::evaluate_mitchell_pedersen_slow_capital_and_kratz_dark_pool(
+        &ql_portfolio::MitchellPedersenKratzDarkPoolSpiralSpec {
+            initial_inventory_shares: T::from_f64(1000.0) + x[2],
+            reference_price: T::from_f64(100.0),
+            execution_horizon_days: T::from_f64(5.0),
+            daily_volatility: T::from_f64(0.02),
+            lit_temporary_impact_eta: T::from_f64(1e-4),
+            lit_permanent_impact_gamma: T::from_f64(2e-4),
+            risk_aversion_lambda: T::from_f64(0.1),
+            dark_pool_poisson_intensity: T::from_f64(0.3),
+            dark_pool_adverse_selection_bps: T::from_f64(5.0),
+            specialist_immediate_capital: T::from_f64(1e5),
+            slow_moving_external_capital: T::from_f64(2e5),
+            capital_arrival_speed_beta: T::from_f64(0.4),
+        },
+    );
+    let risk = ql_portfolio::evaluate_follmer_schied_convex_risk_and_diagnostic_expectations(
+        &ql_portfolio::FollmerSchiedGennaioliDiagnosticRiskSpec {
+            scenario_pnl: vec![T::one() + x[0], T::from_f64(-2.0), T::from_f64(-5.0)],
+            baseline_probabilities: vec![T::from_f64(0.5), T::from_f64(0.3), T::from_f64(0.2)],
+            entropic_ambiguity_theta: T::from_f64(2.0),
+            kl_divergence_budget_eta: T::from_f64(0.1),
+            diagnostic_overreaction_theta: T::from_f64(1.5),
+            boom_news_drift_shock: T::from_f64(0.2),
+            bust_news_drift_shock: T::from_f64(1.0) + x[3],
+        },
+    );
+    let pca = ql_dml::evaluate_huge_savine_differential_pca_and_twin_dml(
+        &ql_dml::HugeSavineDifferentialPcaSpec {
+            state_samples: vec![
+                vec![T::from_f64(0.2), T::from_f64(2.0)],
+                vec![T::from_f64(0.3), T::from_f64(-1.8)],
+                vec![T::from_f64(-0.25), T::from_f64(1.5)],
+            ],
+            payoff_samples: vec![T::from_f64(1.0), T::from_f64(0.8), T::from_f64(1.2)],
+            aad_gradient_samples: vec![
+                vec![T::from_f64(2.2) + x[1], T::from_f64(0.1)],
+                vec![T::from_f64(1.8), T::from_f64(-0.15)],
+                vec![T::from_f64(-2.0), T::from_f64(0.12)],
+            ],
+            twin_fd_gradient_samples: vec![
+                vec![T::from_f64(2.0), T::from_f64(0.12)],
+                vec![T::from_f64(1.7), T::from_f64(-0.1)],
+                vec![T::from_f64(-1.9), T::from_f64(0.1)],
+            ],
+            retained_rank: 1,
+            ridge_regularization: T::from_f64(1e-6),
+        },
+    );
+    [
+        irr.baseline_eve,
+        rfr.in_arrears_caplet_pv * T::from_f64(1e-4),
+        xccy.mtm_swap_npv_in_dom,
+        bg.strike_implied_vol,
+        coco.at1_coco_fair_value,
+        xv.ftd_cva,
+        rb.surrogate_smile_vols[0],
+        spread.choi_gauss_hermite_price,
+        bess.total_bess_npv_usd * T::from_f64(1e-5),
+        dark.kratz_schoneborn_dark_lit_cost * T::from_f64(1e-5),
+        risk.follmer_schied_entropic_risk_measure,
+        pca.truncation_gradient_mse_bound,
+    ]
+}
+
+def_dual4_benchmark! { [12] benchmark_bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_feds_ponv_zeron_simm_jacquier_rbergomi_choi_spread_bess_sdp_kratz_dark_follmer_diag_diff_pca => "40_bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_feds_ponv_zeron_simm_jacquier_rbergomi_choi_spread_bess_sdp_kratz_dark_follmer_diag_diff_pca", "BCBS-IRRBB / Turfus-RFR / Baran-MtM / Bourgey-BG / FEDS-PONV / Zeron-SIMM / Jacquier-rBergomi / Choi-Spread / BESS-SDP / Kratz-Dark / Föllmer / Diff-PCA AD", 1e-4, bcbs_irrbb_turfus_rfr_baran_mtm_bourgey_bg_feds_ponv_zeron_simm_jacquier_rbergomi_choi_spread_bess_sdp_kratz_dark_follmer_diag_diff_pca_workloads }
+
+pub fn veronesi_conv_lando_gen_gatheral_corridor_russian_stop_bates_svj_koziol_cb_mckean_mfg_bcbs_floor_cjp_lob_madhavan_etf_qian_ic_glasserman_is_workloads<
+    T: Real,
+>(
+    x: [T; 4],
+) -> T {
+    let a = ql_fixed_income::evaluate_veronesi_fabozzi_futures_convexity_and_prepayment(
+        &ql_fixed_income::VeronesiFabozziConvexityPrepaymentSpec {
+            forward_rate: T::from_f64(0.03) + x[0] * 0.01,
+            short_rate_vol: T::from_f64(0.2) + x[1] * 0.01,
+            mean_reversion_kappa: T::from_f64(0.1),
+            fixing_time_t1: T::one(),
+            maturity_time_t2: T::from_f64(2.0),
+            wac_coupon: T::from_f64(0.05),
+            current_mortgage_rate: T::from_f64(0.04) + x[2] * 0.01,
+            min_cpr_turnover: T::from_f64(0.02),
+            max_cpr_refi: T::from_f64(0.3),
+            refi_steepness_gamma: T::from_f64(8.0),
+            refi_incentive_threshold: T::zero(),
+            pool_age_months: T::from_f64(24.0) + x[3],
+            psa_ramp_months: T::from_f64(30.0),
+        },
+    );
+    let b = ql_credit::compute_lando_israel_generator_logarithm_and_migration(
+        &ql_credit::LandoIsraelGeneratorLogarithmSpec {
+            transition_matrix_3x3: [
+                [T::from_f64(0.9), T::from_f64(0.08), T::from_f64(0.02)],
+                [T::from_f64(0.03), T::from_f64(0.92), T::from_f64(0.05)],
+                [T::zero(), T::zero(), T::one()],
+            ],
+            series_order_k: 12,
+            fractional_horizon_years: T::from_f64(0.5) + x[0],
+            recovery_rate: T::from_f64(0.4),
+            risk_free_rate: T::from_f64(0.03) + x[1] * 0.01,
+        },
+    );
+    let c = ql_vol::evaluate_gatheral_demeterfi_corridor_variance_and_skew(
+        &ql_vol::GatheralDemeterfiCorridorVarianceSkewSpec {
+            forward: T::from_f64(100.0) + x[0],
+            maturity: T::one(),
+            atm_vol: T::from_f64(0.2) + x[1] * 0.01,
+            atm_skew: T::from_f64(-0.2),
+            smile_curvature: T::from_f64(0.1) + x[2] * 0.01,
+            corridor_lower_strike: T::from_f64(90.0),
+            corridor_upper_strike: T::from_f64(110.0),
+            sampling_steps_n: 12,
+            vol_of_vol_eta: T::from_f64(0.5),
+            lsv_mixing_weight: T::from_f64(0.3),
+        },
+    );
+    let d = ql_exotics::price_shepp_shiryaev_shreve_perpetual_russian_and_mckean(
+        &ql_exotics::SheppShiryaevShrevePerpetualRussianSpec {
+            spot: T::from_f64(100.0) + x[0],
+            running_max: T::from_f64(110.0),
+            fixed_put_strike: T::from_f64(100.0),
+            risk_free_rate: T::from_f64(0.03),
+            dividend_yield: T::from_f64(0.01) + x[1] * 0.01,
+            volatility: T::from_f64(0.2) + x[2] * 0.01,
+        },
+    );
+    let e = ql_levy::evaluate_cont_tankov_bates_svj_characteristic_and_pide(
+        &ql_levy::ContTankovBatesSvjPideSpec {
+            spot: T::from_f64(100.0) + x[0],
+            strike: T::from_f64(110.0),
+            maturity: T::one(),
+            risk_free_rate: T::from_f64(0.03),
+            dividend_yield: T::from_f64(0.01),
+            v0: T::from_f64(0.04) + x[1] * 0.01,
+            kappa: T::one(),
+            theta: T::from_f64(0.04),
+            sigma_v: T::from_f64(0.3),
+            rho: T::from_f64(-0.5),
+            jump_intensity_lambda: T::from_f64(0.2) + x[2] * 0.01,
+            jump_mean_mu_j: T::from_f64(-0.1),
+            jump_std_sigma_j: T::from_f64(0.2),
+        },
+    );
+    let f = ql_fixed_income::evaluate_koziol_asquith_fasb_strategic_convertible(
+        &ql_fixed_income::KoziolAsquithFasbStrategicConvertibleSpec {
+            firm_value: T::from_f64(10000.0),
+            debt_face_value: T::from_f64(8000.0),
+            existing_shares: T::from_f64(100.0),
+            new_shares_blockholder1: T::from_f64(10.0) + x[0],
+            new_shares_blockholder2: T::from_f64(8.0),
+            coupon_rate: T::from_f64(0.04),
+            corporate_tax_rate: T::from_f64(0.25),
+            dividend_yield: T::from_f64(0.01),
+            stock_price: T::from_f64(100.0) + x[1],
+            base_conversion_ratio: T::one(),
+            induced_sweetened_conversion_ratio: T::from_f64(1.1),
+            cash_sweetener_amount: T::one(),
+            call_price: T::from_f64(120.0),
+            firm_volatility: T::from_f64(0.2),
+            risk_free_rate: T::from_f64(0.03),
+            maturity: T::from_f64(5.0),
+        },
+    );
+    let g = ql_models::solve_carmona_delarue_mean_field_systemic_interbank_game(
+        &ql_models::CarmonaDelarueMeanFieldSystemicSpec {
+            initial_log_reserve_spread: x[0],
+            interbank_mean_reversion_a: T::from_f64(0.4),
+            control_quadratic_penalty_q: T::from_f64(0.2),
+            systemic_risk_preference_epsilon: T::from_f64(0.3) + x[1],
+            terminal_systemic_penalty_c: T::one(),
+            idiosyncratic_vol_sigma: T::from_f64(0.2),
+            common_noise_corr_rho0: T::from_f64(0.2),
+            distress_barrier_d: T::from_f64(-0.1),
+            horizon_t: T::one(),
+        },
+    );
+    let h = ql_xva::evaluate_bcbs_d424_output_floor_and_sma_op_risk(
+        &ql_xva::BcbsD424OutputFloorAndSmaOpRiskSpec {
+            irb_credit_rwa: T::from_f64(100.0) + x[0],
+            ima_market_rwa: T::from_f64(50.0),
+            standardized_credit_rwa: T::from_f64(120.0),
+            standardized_market_rwa: T::from_f64(60.0),
+            standardized_cva_rwa: T::from_f64(20.0),
+            output_floor_multiplier: T::from_f64(0.725),
+            interest_lease_dividend_component: T::from_f64(20.0),
+            services_component: T::from_f64(15.0),
+            financial_component: T::from_f64(30.0),
+            average_annual_operational_loss: T::from_f64(2.0) + x[1],
+            cet1_capital: T::from_f64(20.0),
+            at1_and_tier2_capital: T::from_f64(10.0),
+            eligible_tlac_senior_debt: T::from_f64(40.0),
+        },
+    );
+    let i = ql_portfolio::solve_cartea_jaimungal_penalva_lob_fill_hjb(
+        &ql_portfolio::CarteaJaimungalPenalvaLobFillHjbSpec {
+            initial_inventory: 10,
+            horizon_seconds: T::from_f64(60.0),
+            base_arrival_rate_lambda: T::from_f64(0.5) + x[2],
+            fill_decay_kappa: T::one(),
+            running_inventory_penalty_phi: T::from_f64(0.01),
+            terminal_liquidation_penalty_alpha: T::from_f64(0.1),
+            ofi_short_term_drift: T::from_f64(0.02),
+            adverse_selection_cost: T::from_f64(0.01),
+        },
+    );
+    let j = ql_portfolio::evaluate_madhavan_abner_hill_etf_ap_arbitrage_and_tax_alpha(
+        &ql_portfolio::MadhavanAbnerHillEtfApArbitrageSpec {
+            etf_market_price: T::from_f64(101.0) + x[0],
+            reported_inav: T::from_f64(100.0),
+            futures_beta_return: T::from_f64(0.01) + x[1],
+            stale_underlying_weight: T::from_f64(0.4),
+            ap_creation_fee_bps: T::from_f64(5.0),
+            basket_bid_ask_spread_bps: T::from_f64(8.0),
+            creation_unit_volatility_bps: T::from_f64(10.0),
+            ap_risk_aversion: T::from_f64(0.5),
+            embedded_unrealized_gain_fraction: T::from_f64(0.3),
+            annual_redemption_turnover: T::from_f64(0.2),
+            capital_gains_tax_rate: T::from_f64(0.25),
+        },
+    );
+    let k = ql_portfolio::evaluate_grinold_qian_christopherson_ic_decay_and_timing(
+        &ql_portfolio::GrinoldQianChristophersonAlphaDecaySpec {
+            fast_signal_ic0: T::from_f64(0.1) + x[0] * 0.01,
+            fast_signal_half_life_months: T::from_f64(3.0),
+            slow_signal_ic0: T::from_f64(0.08),
+            slow_signal_half_life_months: T::from_f64(12.0),
+            signal_correlation: T::from_f64(0.2),
+            rebalance_horizon_months: T::one(),
+            transaction_cost_penalty: T::from_f64(0.01),
+            factor_active_exposures: vec![T::from_f64(0.1), T::from_f64(-0.05)],
+            factor_benchmark_returns: vec![T::from_f64(0.02), T::from_f64(0.01)],
+            normal_factor_exposures: vec![T::from_f64(0.05), T::from_f64(-0.02)],
+        },
+    );
+    let l = ql_dml::evaluate_glasserman_saddlepoint_is_and_stratified_lhs_aad(
+        &ql_dml::GlassermanSaddlepointIsStratifiedLhsSpec {
+            spot: T::from_f64(100.0) + x[0],
+            deep_otm_strike: T::from_f64(130.0),
+            risk_free_rate: T::from_f64(0.03),
+            volatility: T::from_f64(0.2) + x[1] * 0.01,
+            maturity: T::one(),
+            num_strata: 16,
+        },
+    );
+    a.implied_futures_rate
+        + b.ig_to_default_fractional_pd
+        + c.full_variance_swap_fair_vol
+        + d.perpetual_russian_option_value
+        + e.bates_svj_call_price
+        + f.strategic_convertible_fair_value * 0.001
+        + g.mean_field_value_function_cost
+        + h.floored_cet1_ratio
+        + i.expected_terminal_inventory * 0.001
+        + j.net_ap_creation_redemption_profit_bps * 0.001
+        + k.total_factor_contribution
+        + k.turnover_adjusted_information_ratio
+        + l.importance_sampled_call_price
+}
+
+def_dual4_benchmark! { benchmark_veronesi_conv_lando_gen_gatheral_corridor_russian_stop_bates_svj_koziol_cb_mckean_mfg_bcbs_floor_cjp_lob_madhavan_etf_qian_ic_glasserman_is => "41_veronesi_conv_lando_gen_gatheral_corridor_russian_stop_bates_svj_koziol_cb_mckean_mfg_bcbs_floor_cjp_lob_madhavan_etf_qian_ic_glasserman_is", "Veronesi / Lando / Gatheral-Corridor / Russian / Bates-SVJ / Koziol-CB / MFG / BCBS-Floor / CJP-LOB / ETF / Qian-IC / Glasserman-IS AD", 1e-4, [0.2, -0.1, 0.3, -0.2], 1e-5, false, veronesi_conv_lando_gen_gatheral_corridor_russian_stop_bates_svj_koziol_cb_mckean_mfg_bcbs_floor_cjp_lob_madhavan_etf_qian_ic_glasserman_is_workloads }
+
+pub fn romer_taylor_damodaran_crp_christoffersen_var_foucault_lvar_barberis_pt_hart_regret_beneish_mscore_campisi_attr_heckman_gmm_elastic_net_reset_cb_fsb_bailin_workloads<
+    T: Real,
+>(
+    x: [T; 4],
+) -> T {
+    let r = T::from_f64(0.03) + x[0] * T::from_f64(0.001);
+    let vol = T::from_f64(0.2) + x[1] * T::from_f64(0.01);
+    let spot = T::from_f64(100.0) + x[2];
+    let inf = T::from_f64(0.02) + x[3] * T::from_f64(0.001);
+    let taylor = ql_curves::evaluate_romer_veronesi_taylor_rule_macro_yield_curve(
+        &ql_curves::RomerVeronesiTaylorRuleMacroCurveSpec {
+            natural_real_rate_r_star: r - inf,
+            inflation_target_pi_star: T::from_f64(0.02),
+            current_inflation: inf,
+            current_output_gap: x[0],
+            taylor_inflation_weight_phi_pi: T::from_f64(1.5),
+            taylor_output_weight_phi_y: T::from_f64(0.5),
+            inflation_mean_reversion: T::from_f64(0.4),
+            output_gap_mean_reversion: T::from_f64(0.3),
+            inflation_vol: vol,
+            output_gap_vol: vol * T::from_f64(0.5),
+            market_price_of_inflation_risk: T::from_f64(0.2),
+            zlb_floor_rate: T::zero(),
+            maturities: vec![T::one(), T::from_f64(5.0), T::from_f64(10.0)],
+        },
+    );
+    let dam = ql_credit::evaluate_damodaran_rsm_country_risk_and_debt_modification(
+        &ql_credit::DamodaranRsmCountryRiskAndDebtModSpec {
+            mature_market_erp: T::from_f64(0.05),
+            sovereign_cds_spread: T::from_f64(0.012) + x[0],
+            sovereign_default_drag_bps: T::from_f64(20.0),
+            emerging_equity_vol: vol * T::from_f64(1.4),
+            emerging_govt_bond_vol: T::from_f64(0.15),
+            firm_domestic_revenue_share: T::from_f64(0.6),
+            ebit_operating_income: T::from_f64(12.0) + x[1],
+            annual_interest_expense: T::from_f64(3.0),
+            original_debt_carrying_value: T::from_f64(100.0),
+            original_effective_interest_rate: r,
+            modified_cashflows: vec![
+                T::from_f64(4.0),
+                T::from_f64(4.0),
+                T::from_f64(104.0) + x[2],
+            ],
+            modified_payment_times: vec![T::one(), T::from_f64(2.0), T::from_f64(3.0)],
+            modification_fees_paid: T::one(),
+        },
+    );
+    let var = ql_portfolio::evaluate_christoffersen_bouchaud_var_backtest_and_cumulant_es(
+        &ql_portfolio::ChristoffersenBouchaudVarBacktestAndCumulantSpec {
+            total_days_t: 250,
+            count_n00: T::from_f64(220.0),
+            count_n01: T::from_f64(8.0),
+            count_n10: T::from_f64(8.0),
+            count_n11: T::from_f64(14.0),
+            var_tail_probability_p: T::from_f64(0.05),
+            portfolio_mean_loss: x[0],
+            portfolio_std_loss: T::one() + vol,
+            loss_skewness_gamma1: x[2] * T::from_f64(0.1),
+            loss_excess_kurtosis_gamma2: x[3],
+        },
+    );
+    let lvar = ql_portfolio::evaluate_foucault_vandermerwe_lob_schedule_and_lvar(
+        &ql_portfolio::FoucaultVanDerMerweLobLiquidityLvarSpec {
+            mid_price: spot,
+            fundamental_volatility: vol,
+            informed_trader_share_pi: T::from_f64(0.25),
+            exponential_order_size_rate_lambda: T::from_f64(0.8),
+            order_processing_fee_c: T::from_f64(0.0002),
+            position_notional: T::from_f64(1_000_000.0) + x[0] * T::from_f64(1000.0),
+            mean_relative_bid_ask_spread: T::from_f64(0.001),
+            std_relative_bid_ask_spread: T::from_f64(0.0004),
+            spread_tail_scaling_a: T::from_f64(1.5),
+            confidence_z_alpha: T::from_f64(2.33),
+            liquidation_horizon_days: T::from_f64(5.0),
+            market_adv_notional: T::from_f64(10_000_000.0),
+            permanent_impact_gamma: T::from_f64(0.02),
+        },
+    );
+    let pt = ql_portfolio::evaluate_barberis_jin_wang_prospect_overhang_and_skew_anomaly(
+        &ql_portfolio::BarberisJinWangProspectAnomalySpec {
+            current_price: spot,
+            reference_purchase_price: T::from_f64(95.0),
+            return_volatility: vol,
+            return_skewness: T::from_f64(0.8) + x[3],
+            prospect_loss_aversion_lambda: T::from_f64(2.25),
+            prospect_diminishing_sensitivity_alpha: T::from_f64(0.88),
+            prelec_probability_weighting_gamma: T::from_f64(0.7),
+            mental_accounting_integration_b0: T::from_f64(0.4),
+            capm_beta: T::from_f64(1.1),
+            equity_risk_premium: T::from_f64(0.05),
+        },
+    );
+    let regret = ql_portfolio::evaluate_hart_mascolell_regret_matching_allocation(
+        &ql_portfolio::HartMasColellRegretMatchingPortfolioSpec {
+            strategy_payoff_history: vec![
+                [
+                    T::from_f64(0.02) + x[0],
+                    T::from_f64(0.01),
+                    T::from_f64(0.03),
+                ],
+                [T::from_f64(0.01), T::from_f64(0.02) + x[1], T::zero()],
+                [
+                    T::from_f64(0.03),
+                    T::from_f64(0.01),
+                    T::from_f64(0.02) + x[2],
+                ],
+            ],
+            realized_action_weights_history: vec![
+                [T::from_f64(0.4), T::from_f64(0.3), T::from_f64(0.3)],
+                [T::from_f64(0.3), T::from_f64(0.4), T::from_f64(0.3)],
+                [T::from_f64(0.3), T::from_f64(0.3), T::from_f64(0.4)],
+            ],
+            regret_inertia_mu: T::one(),
+            exploration_epsilon: T::from_f64(0.01),
+        },
+    );
+    let forensic = ql_ad::evaluate_beneish_wahlen_forensic_mscore_and_hkas32_bifurcation(
+        &ql_ad::BeneishWahlenHkas32ForensicBifurcationSpec {
+            dsri: T::from_f64(1.1) + x[0],
+            gmi: T::from_f64(1.05),
+            aqi: T::from_f64(1.2),
+            sgi: T::from_f64(1.15),
+            depi: T::from_f64(1.03),
+            sgai: T::from_f64(1.02),
+            lvgi: T::from_f64(1.1),
+            tata: T::from_f64(0.03),
+            net_income: T::from_f64(10.0),
+            operating_cash_flow: T::from_f64(8.0),
+            average_total_assets: T::from_f64(200.0),
+            convertible_issue_proceeds: T::from_f64(100.0),
+            convertible_face_value: T::from_f64(100.0),
+            contractual_coupon_rate: T::from_f64(0.03),
+            comparable_straight_debt_yield: r,
+            direct_issuance_transaction_costs: T::one(),
+            maturity_years: 5,
+        },
+    );
+    let camp = ql_portfolio::evaluate_colin_bacon_campisi_fixed_income_attribution(
+        &ql_portfolio::ColinBaconCampisiFixedIncomeAttributionSpec {
+            portfolio_total_return: T::from_f64(0.042) + x[3],
+            benchmark_total_return: T::from_f64(0.035),
+            portfolio_coupon_yield: T::from_f64(0.04),
+            benchmark_coupon_yield: T::from_f64(0.035),
+            portfolio_eff_duration: T::from_f64(5.2),
+            benchmark_eff_duration: T::from_f64(5.0),
+            portfolio_spread_duration: T::from_f64(4.0),
+            benchmark_spread_duration: T::from_f64(4.2),
+            parallel_treasury_shift: T::from_f64(0.005) + x[0] * T::from_f64(0.001),
+            portfolio_key_rate_twist_shift: T::from_f64(0.001),
+            benchmark_key_rate_twist_shift: T::from_f64(0.001),
+            portfolio_credit_spread_change: T::from_f64(0.002),
+            benchmark_credit_spread_change: T::from_f64(0.002),
+            fx_spot_return: T::from_f64(0.01),
+            domestic_cash_rate: r,
+            foreign_cash_rate: T::from_f64(0.032),
+        },
+    );
+    let heck = ql_dml::evaluate_greene_wooldridge_heckman_survivorship_and_gmm(
+        &ql_dml::GreeneWooldridgeHeckmanSelectionGmmSpec {
+            selection_z_scores: vec![T::from_f64(-0.5), T::zero(), T::from_f64(0.5), T::one()],
+            factor_exposures_x: vec![
+                T::from_f64(0.5),
+                T::one(),
+                T::from_f64(1.5),
+                T::from_f64(2.0),
+            ],
+            observed_returns_y: vec![
+                T::from_f64(0.02) + x[0],
+                T::from_f64(0.04),
+                T::from_f64(0.06) + x[1],
+                T::from_f64(0.09),
+            ],
+            gmm_moment_conditions_bar_g: [
+                T::from_f64(0.01),
+                T::from_f64(-0.02),
+                T::from_f64(0.015),
+            ],
+            gmm_weighting_matrix_diag: [T::from_f64(2.0), T::from_f64(1.5), T::one()],
+            sample_size_n: T::from_f64(100.0),
+        },
+    );
+    let en = ql_dml::solve_hastie_tibshirani_elastic_net_and_gcv(
+        &ql_dml::HastieTibshiraniElasticNetGcvSpec {
+            design_matrix_x: vec![
+                [T::one(), T::from_f64(0.2), T::from_f64(0.1)],
+                [T::one(), T::from_f64(0.4), T::from_f64(0.5)],
+                [T::one(), T::from_f64(0.6), T::from_f64(0.2)],
+                [T::one(), T::from_f64(0.8), T::from_f64(0.9)],
+            ],
+            response_y: vec![
+                T::from_f64(0.1) + x[0],
+                T::from_f64(0.2),
+                T::from_f64(0.3) + x[1],
+                T::from_f64(0.4),
+            ],
+            l1_penalty_lambda1: T::from_f64(0.05),
+            l2_penalty_lambda2: T::from_f64(0.1) + x[2].abs(),
+            smoothing_eps: T::from_f64(0.01),
+        },
+    );
+    let cb = ql_fixed_income::evaluate_an_daoquan_clifford_chance_resettable_convertible(
+        &ql_fixed_income::AnDaoquanCliffordChanceResettableCbSpec {
+            spot_price: spot,
+            initial_conversion_price: T::from_f64(100.0),
+            book_value_per_share_bps: T::from_f64(80.0),
+            avg_20day_price: spot * T::from_f64(0.95),
+            face_value: T::from_f64(100.0),
+            coupon_rate: T::from_f64(0.02),
+            redemption_maturity_price: T::from_f64(105.0),
+            put_back_trigger_ratio: T::from_f64(0.7),
+            put_back_price: T::from_f64(103.0),
+            soft_call_trigger_ratio: T::from_f64(1.3),
+            soft_call_price: T::from_f64(105.0),
+            stock_volatility: vol,
+            risk_free_rate: r,
+            credit_spread: T::from_f64(0.01),
+            maturity: T::from_f64(3.0),
+        },
+    );
+    let bail = ql_credit::evaluate_fsb_finma_gsib_resolution_bail_in_waterfall(
+        &ql_credit::FsbFinmaGsibResolutionBailInWaterfallSpec {
+            total_rwa: T::from_f64(1000.0),
+            pre_resolution_cet1: T::from_f64(120.0),
+            at1_principal: T::from_f64(50.0),
+            tier2_principal: T::from_f64(60.0),
+            senior_tlac_principal: T::from_f64(100.0),
+            valuation_loss_shock: T::from_f64(0.08) + x[0] * T::from_f64(0.01),
+            target_post_resolution_cet1_ratio: T::from_f64(0.1),
+            liquidation_insolvency_haircut: T::from_f64(0.4),
+            existing_share_count: T::from_f64(100.0),
+            bail_in_conversion_discount: T::from_f64(0.2) + x[1] * T::from_f64(0.01),
+        },
+    );
+    taylor
+        .macro_affine_zero_yields
+        .iter()
+        .copied()
+        .fold(T::zero(), |a, b| a + b)
+        + dam.country_risk_premium_crp
+        + var.cornish_fisher_var
+        + lvar.total_liquidity_adjusted_var_lvar * T::from_f64(1e-6)
+        + pt.bjw_equilibrium_expected_excess_return
+        + regret.hannan_external_regret_per_period
+        + forensic.beneish_8var_m_score
+        + camp.total_active_local_return
+        + heck.heckman_corrected_alpha
+        + en.generalized_cross_validation_gcv
+        + cb.three_line_duplex_fair_value * T::from_f64(1e-3)
+        + bail.post_bail_in_creditor_ownership_share
+        + bail.ncwo_compensation_shortfall * T::from_f64(1e-3)
+        + dam.total_cost_of_equity_ke
+        + dam.extinguishment_gain_or_loss * T::from_f64(1e-3)
+        + forensic.manipulation_probit_probability
+        + forensic.year1_effective_interest_expense * T::from_f64(1e-2)
+        + camp.active_security_selection_residual
+        + camp.karnosky_singer_unhedged_currency_surprise
+}
+
+def_dual4_benchmark! { benchmark_romer_taylor_damodaran_crp_christoffersen_var_foucault_lvar_barberis_pt_hart_regret_beneish_mscore_campisi_attr_heckman_gmm_elastic_net_reset_cb_fsb_bailin => "42_romer_taylor_damodaran_crp_christoffersen_var_foucault_lvar_barberis_pt_hart_regret_beneish_mscore_campisi_attr_heckman_gmm_elastic_net_reset_cb_fsb_bailin", "Romer-Taylor / Damodaran-CRP / Cumulant-VaR / LOB-LVaR / Prospect / Regret / Beneish / Campisi / Heckman / Elastic-Net / Reset-CB / FSB-BailIn AD", 1e-4, [0.2, -0.1, 0.3, -0.2], 1e-5, false, romer_taylor_damodaran_crp_christoffersen_var_foucault_lvar_barberis_pt_hart_regret_beneish_mscore_campisi_attr_heckman_gmm_elastic_net_reset_cb_fsb_bailin_workloads }
+
+pub fn fabozzi_krd_cmo_pac_asquith_cb_asu2024_cpdi_rsm_asc470_gregory_colva_embrechts_hill_bouchaud_tlf_karnosky_singer_dgtw_timing_brock_hommes_penman_reoi_workloads<
+    T: Real,
+>(
+    x: [T; 4],
+) -> [T; 12] {
+    let r = T::from_f64(0.03) + x[0] * T::from_f64(0.001);
+    let v = T::from_f64(0.2) + x[1] * T::from_f64(0.01);
+    let spot = T::from_f64(100.0) + x[2];
+    let k = ql_curves::evaluate_fabozzi_tuckman_key_rate_and_lsc_immunization(
+        &ql_curves::FabozziKeyRateLscImmunizationSpec {
+            cashflow_tenors: vec![
+                T::one(),
+                T::from_f64(3.0),
+                T::from_f64(5.0),
+                T::from_f64(10.0),
+            ],
+            cashflows: vec![
+                T::from_f64(2.0),
+                T::from_f64(2.0),
+                T::from_f64(2.0),
+                T::from_f64(102.0) + x[2],
+            ],
+            zero_rates: vec![r, r + 0.002, r + 0.004, r + 0.006],
+            key_rate_tenors: vec![T::one(), T::from_f64(5.0), T::from_f64(10.0)],
+            ns_decay_lambda: T::from_f64(0.5) + x[3].abs(),
+            liability_horizon_years: T::from_f64(5.0),
+            barbell_short_tenor: T::one(),
+            barbell_long_tenor: T::from_f64(10.0),
+            twist_slope_shock_bps: T::from_f64(25.0),
+            butterfly_curvature_shock_bps: T::from_f64(15.0),
+        },
+    );
+    let cmo = ql_fixed_income::evaluate_davidson_levin_cmo_pac_companion_waterfall(
+        &ql_fixed_income::DavidsonLevinCmoPacCompanionSpec {
+            initial_pool_balance: T::from_f64(100.0),
+            gross_wac_rate: r + 0.03,
+            net_coupon_rate: r + 0.02,
+            num_periods: 24,
+            pac_lower_psa: T::from_f64(100.0),
+            pac_upper_psa: T::from_f64(300.0),
+            realized_psa: T::from_f64(180.0) + x[0] * 10.0,
+            discount_yield: r,
+        },
+    );
+    let cb = ql_fixed_income::evaluate_asquith_sirbu_shreve_cb_call_delay_and_dynkin_game(
+        &ql_fixed_income::AsquithSirbuShreveCbGameSpec {
+            firm_value: T::from_f64(130.0) + x[2],
+            stock_price: spot,
+            conversion_ratio: T::one(),
+            annual_coupon_amount: T::from_f64(3.0),
+            annual_dividend_per_share: T::one(),
+            corporate_tax_rate: T::from_f64(0.25),
+            effective_call_price: T::from_f64(105.0),
+            call_notice_period_years: T::from_f64(30.0 / 365.0),
+            firm_volatility: v,
+            risk_free_rate: r,
+            firm_payout_rate: T::from_f64(0.02),
+            dilution_gamma: T::from_f64(0.8),
+        },
+    );
+    let asu = ql_fixed_income::evaluate_fasb_asu2024_induced_conversion_and_cpdi_oid(
+        &ql_fixed_income::FasbAsu2024InducedConversionCpdiSpec {
+            net_income: T::from_f64(12.0) + x[0],
+            basic_shares: T::from_f64(100.0),
+            bond_par: T::from_f64(100.0),
+            stated_coupon_rate: T::from_f64(0.03),
+            comparable_noncontingent_yield: r + 0.01,
+            tax_rate: T::from_f64(0.25),
+            original_conversion_shares: T::one(),
+            induced_sweetener_extra_shares: T::from_f64(0.05),
+            induced_sweetener_cash: T::one(),
+            stock_price_at_acceptance: spot,
+            maturity_years: T::from_f64(5.0),
+        },
+    );
+    let rm = ql_credit::evaluate_rsm_asc470_debt_modification_and_restructuring(
+        &ql_credit::RsmAsc470DebtModificationSpec {
+            carrying_amount: T::from_f64(100.0) + x[1],
+            original_par: T::from_f64(100.0),
+            original_coupon_rate: T::from_f64(0.03),
+            original_effective_rate: r,
+            modified_par: T::from_f64(100.0),
+            modified_coupon_rate: T::from_f64(0.025),
+            remaining_years: T::from_f64(5.0),
+            lender_fee_paid: T::one(),
+            conversion_option_fv_change: T::from_f64(0.5),
+            market_exit_yield: r + 0.01,
+        },
+    );
+    let cv = ql_xva::evaluate_gregory_csa_threshold_mta_and_ctd_colva(
+        &ql_xva::GregoryCsaThresholdMtaCtdColvaSpec {
+            time_grid: vec![T::one(), T::from_f64(2.0), T::from_f64(3.0)],
+            expected_mtm_profile: vec![T::from_f64(5.0), T::from_f64(8.0), T::from_f64(10.0)],
+            exposure_vol: T::from_f64(3.0) + v,
+            mpor_years: T::from_f64(10.0 / 252.0),
+            csa_threshold: T::from_f64(2.0),
+            minimum_transfer_amount: T::one(),
+            independent_amount: T::from_f64(0.5),
+            hazard_rate: T::from_f64(0.02) + x[0].abs(),
+            lgd: T::from_f64(0.6),
+            risk_free_rate: r,
+            ccy1_collateral_spread: T::from_f64(0.01),
+            ccy2_collateral_spread: T::from_f64(0.008),
+            collateral_spread_vol: T::from_f64(0.01),
+        },
+    );
+    let eh = ql_portfolio::evaluate_embrechts_hill_pickands_and_subexponential_tail(
+        &ql_portfolio::EmbrechtsHillPickandsSubexponentialSpec {
+            loss_samples: vec![
+                T::from_f64(160.0) + spot * T::from_f64(0.1),
+                T::from_f64(110.0),
+                T::from_f64(82.0),
+                T::from_f64(66.0),
+                T::from_f64(56.0),
+                T::from_f64(50.0),
+                T::from_f64(46.0),
+                T::from_f64(43.0),
+                T::from_f64(40.0),
+                T::from_f64(38.0),
+                T::from_f64(36.0),
+                T::from_f64(35.0),
+            ],
+            tail_order_k: 2,
+            extreme_tail_prob: T::from_f64(0.01) + x[3].abs() * T::from_f64(0.001),
+            portfolio_positions_count: 8,
+        },
+    );
+    let bp = ql_portfolio::evaluate_bouchaud_potters_power_law_cumulant_and_smile_scaling(
+        &ql_portfolio::BouchaudPottersCumulantSmileSpec {
+            single_period_vol: v,
+            single_period_skewness: T::from_f64(-0.2),
+            single_period_excess_kurtosis: T::from_f64(3.0),
+            vol_of_vol_kurtosis_component: T::from_f64(2.0),
+            vol_decorrelation_steps: T::from_f64(10.0),
+            horizon_steps_n: T::from_f64(20.0),
+            log_moneyness: x[2] * T::from_f64(0.01),
+            confidence_z: T::from_f64(2.33),
+        },
+    );
+    let ks = ql_portfolio::evaluate_karnosky_singer_multicurrency_and_menchero_attribution(
+        &ql_portfolio::KarnoskySingerMencheroAttributionSpec {
+            portfolio_asset_weights: vec![T::from_f64(0.6), T::from_f64(0.4)],
+            benchmark_asset_weights: vec![T::from_f64(0.5), T::from_f64(0.5)],
+            portfolio_currency_weights: vec![T::from_f64(0.6), T::from_f64(0.4)],
+            benchmark_currency_weights: vec![T::from_f64(0.5), T::from_f64(0.5)],
+            local_portfolio_returns: vec![T::from_f64(0.08) + x[0], T::from_f64(0.03)],
+            local_benchmark_returns: vec![T::from_f64(0.06), T::from_f64(0.04)],
+            local_eurodollar_rates: vec![T::from_f64(0.02), T::from_f64(0.025)],
+            base_eurodollar_rate: r,
+            spot_fx_returns: vec![T::from_f64(0.01), T::from_f64(-0.005)],
+            multi_period_port_returns: vec![
+                T::from_f64(0.02) + x[0] * T::from_f64(0.01),
+                T::from_f64(0.03) + x[1] * T::from_f64(0.01),
+            ],
+            multi_period_bench_returns: vec![T::from_f64(0.018), T::from_f64(0.025)],
+        },
+    );
+    let tm = ql_portfolio::evaluate_dgtw_characteristic_and_treynor_mazuy_timing(
+        &ql_portfolio::DgtwTreynorMazuyTimingSpec {
+            current_weights: vec![T::from_f64(0.6), T::from_f64(0.4)],
+            lagged_weights: vec![T::from_f64(0.5), T::from_f64(0.5)],
+            stock_returns: vec![
+                T::from_f64(0.08) + x[0] * T::from_f64(0.01),
+                T::from_f64(0.03) + x[1] * T::from_f64(0.01),
+            ],
+            current_char_bench_returns: vec![T::from_f64(0.06), T::from_f64(0.04)],
+            lagged_char_bench_returns: vec![T::from_f64(0.05), T::from_f64(0.04)],
+            portfolio_excess_series: vec![
+                T::from_f64(0.01),
+                T::from_f64(0.02),
+                T::from_f64(0.04) + x[2] * T::from_f64(0.005),
+                T::from_f64(0.08) + x[3] * T::from_f64(0.005),
+            ],
+            market_excess_series: vec![
+                T::zero(),
+                T::from_f64(0.02),
+                T::from_f64(0.04),
+                T::from_f64(0.08),
+            ],
+        },
+    );
+    let bh = ql_portfolio::evaluate_brock_hommes_adaptive_belief_switching(
+        &ql_portfolio::BrockHommesAdaptiveBeliefSpec {
+            initial_price_deviation: T::from_f64(0.1) + x[0],
+            risk_free_rate: r,
+            fundamentalist_damping_v1: T::from_f64(0.8),
+            chartist_trend_extrapolation_g: T::from_f64(1.2),
+            fundamentalist_info_cost_c1: T::from_f64(0.1),
+            intensity_of_choice_beta: T::from_f64(8.0),
+            fitness_memory_eta: T::from_f64(0.8),
+            risk_aversion_sigma2: T::one(),
+            shock_innovations: vec![x[1], x[2] * T::from_f64(0.01), x[3] * T::from_f64(0.01)],
+        },
+    );
+    let pe = ql_models::evaluate_penman_reoi_and_ohlson_juettner_aeg_valuation(
+        &ql_models::PenmanReoiOhlsonJuettnerSpec {
+            net_operating_assets_0: T::from_f64(100.0),
+            net_financial_obligations_0: T::from_f64(30.0),
+            operating_income_after_tax_1: T::from_f64(12.0) + x[0],
+            operating_income_after_tax_2: T::from_f64(13.0),
+            net_financial_expense_after_tax_1: T::from_f64(2.0),
+            wacc: r + 0.02,
+            terminal_reoi_growth: T::from_f64(0.02),
+            current_share_price: spot,
+            forward_eps_1: T::from_f64(5.0),
+            forward_eps_2: T::from_f64(5.5),
+            forward_dps_1: T::from_f64(2.0),
+            perpetual_aeg_growth: T::from_f64(0.03),
+        },
+    );
+    [
+        k.bond_present_value,
+        cmo.pac_present_value,
+        cb.perpetual_dynkin_cb_fair_value
+            + cb.asquith_safety_call_trigger_stock_price * T::from_f64(1e-2)
+            + cb.conversion_value_to_call_ratio,
+        asu.basic_eps
+            + asu.asu2020_06_instrument_c_net_share_eps
+            + asu.asu2024_04_induced_conversion_expense * T::from_f64(1e-2)
+            + asu.cpdi_projected_contingent_terminal_payment * T::from_f64(1e-3),
+        rm.pv_modified_cashflows_at_orig_eir + rm.prospective_modified_eir,
+        cv.ctd_multi_currency_colva,
+        eh.weissman_extreme_var * T::from_f64(1e-3),
+        bp.bouchaud_potters_non_gaussian_var,
+        ks.cumulative_active_return
+            + ks.karnosky_singer_security_selection
+            + ks.karnosky_singer_currency_management
+            + ks.menchero_natural_scaling_multiplier * T::from_f64(1e-3),
+        tm.treynor_mazuy_timing_gamma + tm.dgtw_characteristic_selectivity_cs,
+        bh.terminal_price_deviation,
+        pe.reoi_intrinsic_equity_value * T::from_f64(1e-2)
+            + pe.ohlson_juettner_implied_cost_of_equity,
+    ]
+}
+
+def_dual4_benchmark! { [12] benchmark_fabozzi_krd_cmo_pac_asquith_cb_asu2024_cpdi_rsm_asc470_gregory_colva_embrechts_hill_bouchaud_tlf_karnosky_singer_dgtw_timing_brock_hommes_penman_reoi => "43_fabozzi_krd_cmo_pac_asquith_cb_asu2024_cpdi_rsm_asc470_gregory_colva_embrechts_hill_bouchaud_tlf_karnosky_singer_dgtw_timing_brock_hommes_penman_reoi", "KRD-LSC / CMO-PAC / Asquith-CB / ASU2024-CPDI / ASC470-Mod / ColVA-CTD / Hill-EVT / Bouchaud-TLF / Karnosky-FX / DGTW-Timing / Brock-Hommes / Penman-ReOI AD", 1e-4, fabozzi_krd_cmo_pac_asquith_cb_asu2024_cpdi_rsm_asc470_gregory_colva_embrechts_hill_bouchaud_tlf_karnosky_singer_dgtw_timing_brock_hommes_penman_reoi_workloads }
+
+pub fn cheyette_caplet_adb_ndirs_andreasen_zabr_qrh_zumbach_cmcds_morini_turlakov_wwr_hhw_adi_capped_call_mw_ahmadi_evar_schur_hrp_bekk_garch_schilit_sloan_workloads<
+    T: Real,
+>(
+    x: [T; 4],
+) -> [T; 12] {
+    let r = ql_models::evaluate_gairat_polala_cheyette_local_vol_caplet(
+        &ql_models::GairatPolalaCheyetteCapletSpec {
+            forward_rate: T::from_f64(0.03) + x[0],
+            strike_rate: T::from_f64(0.031) + x[1],
+            fixing_time_t1: T::one(),
+            payment_time_t2: T::from_f64(1.5),
+            mean_reversion_kappa: T::from_f64(0.1),
+            initial_sigma0: T::from_f64(0.2) + x[2],
+            initial_skew_b: T::from_f64(-0.2) + x[3],
+            target_atm_normal_vol: T::from_f64(0.01),
+            target_otm_normal_vol: T::from_f64(0.011),
+            discount_factor_t2: T::from_f64(0.98),
+        },
+    );
+    let q = ql_models::evaluate_gatheral_jusselin_quadratic_rough_heston(
+        &ql_models::GatheralJusselinQuadraticRoughHestonSpec {
+            forward: T::from_f64(100.0) + x[0],
+            strike: T::from_f64(101.0) + x[1],
+            expiry: T::one(),
+            hurst_h: T::from_f64(0.1),
+            weight_a: T::from_f64(0.2) + x[2],
+            asymmetry_center_b: T::from_f64(0.3),
+            floor_variance_c: T::from_f64(0.02),
+            initial_state_z0: T::from_f64(0.1),
+            kernel_eta: T::from_f64(0.5) + x[3],
+            mean_reversion_lambda: T::one(),
+        },
+    );
+    let z = ql_vol::evaluate_andreasen_huge_one_step_zabr_calibration(
+        &ql_vol::AndreasenHugeOneStepZabrSpec {
+            forward: T::from_f64(100.0) + x[0],
+            strike: T::from_f64(101.0) + x[1],
+            expiry: T::one(),
+            alpha: T::from_f64(0.2) + x[2],
+            beta: T::from_f64(0.5),
+            rho: T::from_f64(-0.2),
+            nu: T::from_f64(0.4) + x[3],
+            discount_factor: T::one(),
+        },
+    );
+    let n = ql_curves::evaluate_adb_rbi_ndirs_and_asset_swap_basis(
+        &ql_curves::AdbRbiNdirsAssetSwapSpec {
+            payment_tenors: vec![T::one(), T::from_f64(2.0)],
+            onshore_forward_rates: vec![T::from_f64(0.03) + x[0], T::from_f64(0.032) + x[1]],
+            usd_ois_discount_factors: vec![T::one(), T::from_f64(0.95)],
+            local_rate_vol: T::from_f64(0.1),
+            ndf_fx_vol: T::from_f64(0.2) + x[2],
+            rate_fx_corr: T::from_f64(0.2),
+            sovereign_bond_yield: T::from_f64(0.05),
+            usd_sofr_yield: T::from_f64(0.03),
+            ndf_ccs_basis_spread: T::from_f64(0.005) + x[3],
+            withholding_tax_rate: T::from_f64(0.1),
+        },
+    );
+    let cr = ql_credit::evaluate_brigo_morini_cmcds_and_credit_index_option(
+        &ql_credit::BrigoMoriniCmcdsCreditOptionSpec {
+            reset_times: vec![T::one(), T::from_f64(2.0)],
+            forward_cds_spreads: vec![T::from_f64(0.01) + x[0], T::from_f64(0.012) + x[1]],
+            spread_volatility: T::from_f64(0.3),
+            annuity_convexity_gamma: T::from_f64(0.5),
+            flat_par_cds_spread: T::from_f64(0.011),
+            option_expiry: T::one(),
+            option_strike_spread: T::from_f64(0.01),
+            risky_pv01_annuity: T::from_f64(4.0),
+            hazard_rate: T::from_f64(0.02) + x[2],
+            recovery_rate: T::from_f64(0.4),
+            risk_free_rate: T::from_f64(0.03),
+        },
+    );
+    let xv = ql_xva::evaluate_turlakov_green_kenyon_wwr_and_kva(
+        &ql_xva::TurlakovGreenKenyonWwrKvaSpec {
+            time_grid: vec![T::one(), T::from_f64(2.0)],
+            independent_epe_profile: vec![T::from_f64(1.0) + x[0], T::from_f64(1.2) + x[1]],
+            pfe_addon_profile: vec![T::from_f64(0.5), T::from_f64(0.6)],
+            base_cpty_hazard: T::from_f64(0.02) + x[2],
+            hazard_log_vol: T::from_f64(0.3),
+            exposure_vol: T::from_f64(0.2),
+            wwr_correlation_rho: T::from_f64(0.5) + x[3],
+            lgd: T::from_f64(0.6),
+            risk_free_rate: T::from_f64(0.03),
+            bank_hazard_rate: T::from_f64(0.01),
+            ccr_risk_weight: T::from_f64(0.08),
+            shareholder_cost_of_capital: T::from_f64(0.1),
+            capital_return_offset_beta: T::from_f64(0.5),
+        },
+    );
+    let pde = ql_pde::evaluate_haentjens_inthout_heston_hull_white_adi(
+        &ql_pde::HaentjensInthoutHhwAdiSpec {
+            spot: T::from_f64(100.0) + x[0],
+            strike: T::from_f64(100.0) + x[1],
+            expiry: T::one(),
+            initial_var_v0: T::from_f64(0.04),
+            mean_rev_kappa_v: T::one(),
+            long_var_theta_v: T::from_f64(0.04),
+            vol_of_vol_sigma_v: T::from_f64(0.3) + x[2],
+            initial_rate_r0: T::from_f64(0.03),
+            rate_mean_rev_kappa_r: T::from_f64(0.1),
+            rate_vol_sigma_r: T::from_f64(0.01),
+            corr_spot_vol: T::from_f64(0.2),
+            corr_spot_rate: T::from_f64(0.3) + x[3],
+        },
+    );
+    let fi = ql_fixed_income::evaluate_mayer_brown_ssga_capped_call_overlay_and_make_whole(
+        &ql_fixed_income::MayerBrownSsgaCappedCallMakeWholeSpec {
+            bond_par: T::from_f64(100.0),
+            spot_price: T::from_f64(100.0) + x[0],
+            base_conversion_price: T::from_f64(90.0),
+            cap_strike_price: T::from_f64(120.0) + x[1],
+            volatility: T::from_f64(0.2) + x[2],
+            risk_free_rate: T::from_f64(0.03),
+            maturity_years: T::from_f64(5.0),
+            acquisition_offer_price: T::from_f64(110.0),
+            remaining_years_at_acquisition: T::from_f64(2.0),
+            tax_rate_section_163j: T::from_f64(0.2) + x[3],
+        },
+    );
+    let ev = ql_portfolio::evaluate_ahmadi_javid_entropic_var_portfolio(
+        &ql_portfolio::AhmadiJavidEntropicVarPortfolioSpec {
+            scenario_returns: vec![
+                vec![T::from_f64(0.01) + x[0], T::from_f64(-0.02)],
+                vec![T::from_f64(-0.03) + x[1], T::from_f64(0.01) + x[2]],
+            ],
+            scenario_probabilities: vec![T::from_f64(0.5), T::from_f64(0.5)],
+            initial_weights: vec![T::from_f64(0.6), T::from_f64(0.4)],
+            tail_alpha: T::from_f64(0.05),
+            risk_aversion_lambda: T::from_f64(1.0) + x[3],
+        },
+    );
+    let hrp = ql_portfolio::evaluate_cotton_schur_hrp_and_rmt_nco(
+        &ql_portfolio::CottonSchurHrpRmtNcoSpec {
+            covariance_4x4: [
+                [
+                    T::from_f64(0.04) + x[0],
+                    T::from_f64(0.01),
+                    T::zero(),
+                    T::zero(),
+                ],
+                [
+                    T::from_f64(0.01),
+                    T::from_f64(0.05) + x[1],
+                    T::zero(),
+                    T::zero(),
+                ],
+                [
+                    T::zero(),
+                    T::zero(),
+                    T::from_f64(0.03) + x[2],
+                    T::from_f64(0.01),
+                ],
+                [
+                    T::zero(),
+                    T::zero(),
+                    T::from_f64(0.01),
+                    T::from_f64(0.06) + x[3],
+                ],
+            ],
+            schur_gamma: T::from_f64(0.5),
+            sample_aspect_ratio_q: T::from_f64(0.5),
+        },
+    );
+    let bekk = ql_portfolio::evaluate_tsay_bekk_garch_volatility_spillover(
+        &ql_portfolio::TsayBekkGarchSpilloverSpec {
+            chol_c: [
+                [T::from_f64(0.1), T::zero()],
+                [T::from_f64(0.02), T::from_f64(0.1)],
+            ],
+            arch_a: [
+                [T::from_f64(0.1), T::from_f64(0.02)],
+                [T::from_f64(0.01), T::from_f64(0.1)],
+            ],
+            garch_b: [[T::from_f64(0.8), T::zero()], [T::zero(), T::from_f64(0.7)]],
+            initial_cov: [
+                [T::from_f64(0.04), T::zero()],
+                [T::zero(), T::from_f64(0.04)],
+            ],
+            return_innovations: vec![
+                [T::from_f64(0.01) + x[0], T::from_f64(-0.02)],
+                [T::from_f64(0.02), T::from_f64(0.01) + x[1]],
+            ],
+        },
+    );
+    let qual = ql_models::evaluate_schilit_sloan_dechow_dichev_earnings_quality(
+        &ql_models::SchilitSloanDechowDichevQualitySpec {
+            revenue_0: T::from_f64(100.0),
+            revenue_1: T::from_f64(105.0) + x[0],
+            cogs_0: T::from_f64(60.0),
+            cogs_1: T::from_f64(63.0) + x[1],
+            accounts_receivable_0: T::from_f64(10.0),
+            accounts_receivable_1: T::from_f64(12.0) + x[2],
+            inventory_0: T::from_f64(8.0),
+            inventory_1: T::from_f64(9.0),
+            accounts_payable_0: T::from_f64(7.0),
+            accounts_payable_1: T::from_f64(8.0) + x[3],
+            net_operating_assets_0: T::from_f64(50.0),
+            net_operating_assets_1: T::from_f64(52.0),
+            net_income_1: T::from_f64(8.0),
+            cfo_prev: T::from_f64(7.0),
+            cfo_curr: T::from_f64(7.5),
+            cfo_next: T::from_f64(8.0),
+        },
+    );
+    [
+        r.deterministic_auxiliary_y_bar,
+        q.qrh_call_price,
+        z.one_step_fd_call_price,
+        n.usd_asset_swap_pickup_bps,
+        cr.morini_brigo_payer_swaption_pv,
+        xv.total_wwr_cva_plus_kva,
+        pde.hhw_adi_call_price,
+        fi.capped_call_overlay_gross_cost,
+        ev.exact_chernoff_evar,
+        hrp.schur_hrp_portfolio_variance,
+        bekk.terminal_var_asset1,
+        qual.schilit_shenanigan_composite_z,
+    ]
+}
+def_dual4_benchmark! { [12] benchmark_cheyette_caplet_adb_ndirs_andreasen_zabr_qrh_zumbach_cmcds_morini_turlakov_wwr_hhw_adi_capped_call_mw_ahmadi_evar_schur_hrp_bekk_garch_schilit_sloan => "44_cheyette_caplet_adb_ndirs_andreasen_zabr_qrh_zumbach_cmcds_morini_turlakov_wwr_hhw_adi_capped_call_mw_ahmadi_evar_schur_hrp_bekk_garch_schilit_sloan", "Cheyette-LV / ADB-NDIRS / Andreasen-ZABR / QRH-Zumbach / CMCDS-Morini / Turlakov-WWR / HHW-ADI / CappedCall-MW / Ahmadi-EVaR / Schur-HRP / BEKK-GARCH / Schilit-Sloan AD", 1e-4, cheyette_caplet_adb_ndirs_andreasen_zabr_qrh_zumbach_cmcds_morini_turlakov_wwr_hhw_adi_capped_call_mw_ahmadi_evar_schur_hrp_bekk_garch_schilit_sloan_workloads }
+
+pub fn rebonato_cms_leland_toft_calamos_ascot_spec_pool_roll_glosten_milgrom_potters_rie_egarch_hamilton_wooldridge_2sls_mcneil_euler_bacon_omega_damodaran_rd_mwg_arrow_debreu_workloads<
+    T: Real,
+>(
+    x: [T; 4],
+) -> [T; 12] {
+    let dx0 = x[0] * T::from_f64(0.01);
+    let dx1 = x[1] * T::from_f64(0.01);
+    let dx2 = x[2] * T::from_f64(0.01);
+    let dx3 = x[3] * T::from_f64(0.01);
+    let c = ql_curves::evaluate_brigo_mercurio_rebonato_swaption_and_cms(
+        &ql_curves::BrigoMercurioRebonatoCmsSpec {
+            fixing_tenors: vec![T::one(), T::from_f64(2.0)],
+            accrual_taus: vec![T::one(), T::one()],
+            forward_rates: vec![T::from_f64(0.03) + dx0, T::from_f64(0.035) + dx1],
+            discount_factors: vec![T::from_f64(0.98), T::from_f64(0.95)],
+            forward_vols: vec![T::from_f64(0.2), T::from_f64(0.21)],
+            corr_decay_beta: T::from_f64(0.1),
+            option_expiry: T::one(),
+            swaption_strike: T::from_f64(0.03) + dx2,
+        },
+    );
+    let l = ql_credit::evaluate_duffie_singleton_leland_toft_capital_structure(
+        &ql_credit::DuffieSingletonLelandToftSpec {
+            unlevered_asset_value: T::from_f64(100.0) + x[0],
+            annual_coupon_c: T::from_f64(5.0) + x[1],
+            debt_principal_p: T::from_f64(80.0),
+            rollover_maturity_t: T::from_f64(5.0),
+            corporate_tax_rate: T::from_f64(0.25),
+            bankruptcy_cost_alpha: T::from_f64(0.2),
+            asset_payout_rate: T::from_f64(0.02),
+            risk_free_rate: T::from_f64(0.03) + dx2,
+            asset_volatility: T::from_f64(0.2) + dx3,
+        },
+    );
+    let a = ql_fixed_income::evaluate_calamos_despiegeleer_ascot_and_gamma_scalp(
+        &ql_fixed_income::CalamosDeSpiegeleerAscotGammaSpec {
+            spot_price: T::from_f64(100.0) + x[0],
+            reference_spot: T::from_f64(100.0),
+            bond_par: T::from_f64(100.0),
+            coupon_rate: T::from_f64(0.04),
+            conversion_ratio: T::one(),
+            implied_vol: T::from_f64(0.25) + dx1,
+            realized_vol: T::from_f64(0.3),
+            risk_free_rate: T::from_f64(0.03),
+            dividend_yield: T::from_f64(0.01),
+            base_hazard_rate: T::from_f64(0.02),
+            equity_credit_power_p: T::from_f64(1.2),
+            recovery_rate: T::from_f64(0.4),
+            maturity_years: T::from_f64(3.0),
+            holding_period_years: T::one(),
+        },
+    );
+    let p = ql_fixed_income::evaluate_tuckman_specified_pool_payup_and_dollar_roll(
+        &ql_fixed_income::TuckmanSpecifiedPoolDollarRollSpec {
+            net_coupon_rate: T::from_f64(0.04) + dx1,
+            discount_yield: T::from_f64(0.025),
+            effective_maturity_years: T::from_f64(5.0),
+            ctd_tba_cpr: T::from_f64(0.08),
+            llb_pool_cpr_multiplier: T::from_f64(0.7),
+            tba_front_month_price: T::from_f64(100.0) + x[0],
+            tba_back_month_price: T::from_f64(99.8),
+            gc_repo_rate: T::from_f64(0.03),
+        },
+    );
+    let o = ql_portfolio::evaluate_ohara_glosten_milgrom_sequential_spread(
+        &ql_portfolio::OharaGlostenMilgromSequentialSpec {
+            low_value_vl: T::from_f64(90.0),
+            high_value_vh: T::from_f64(110.0),
+            initial_prior_p0: T::from_f64(0.5) + dx0,
+            informed_trader_fraction_mu: T::from_f64(0.3),
+            informed_signal_accuracy_theta: T::from_f64(0.8),
+            dealer_inventory_gamma: T::from_f64(0.01),
+            signed_order_flow: vec![T::from_f64(0.2) + dx1, T::from_f64(-0.1), T::from_f64(0.3)],
+        },
+    );
+    let r = ql_portfolio::evaluate_potters_bouchaud_stieltjes_rie_shrinkage(
+        &ql_portfolio::PottersBouchaudStieltjesRieSpec {
+            sample_eigenvalues: vec![
+                T::from_f64(0.5) + dx0,
+                T::one() + dx1,
+                T::from_f64(2.0) + dx2,
+            ],
+            aspect_ratio_q: T::from_f64(0.5),
+            stieltjes_bandwidth_eta: T::from_f64(0.1),
+        },
+    );
+    let e = ql_portfolio::evaluate_tsay_egarch_and_hamilton_markov_switching(
+        &ql_portfolio::TsayEgarchHamiltonRegimeSpec {
+            returns: vec![
+                T::from_f64(0.01) + dx0,
+                T::from_f64(-0.02) + dx1,
+                T::from_f64(0.015) + dx2,
+            ],
+            initial_variance: T::from_f64(0.04),
+            egarch_omega: T::from_f64(-0.1),
+            egarch_alpha: T::from_f64(0.1),
+            egarch_leverage_gamma: T::from_f64(-0.1),
+            egarch_beta: T::from_f64(0.9),
+            calm_mean: T::zero(),
+            calm_vol: T::from_f64(0.1),
+            crisis_mean: T::zero(),
+            crisis_vol: T::from_f64(0.3),
+            stay_calm_p00: T::from_f64(0.95),
+            stay_crisis_p11: T::from_f64(0.9),
+        },
+    );
+    let w =
+        ql_dml::evaluate_wooldridge_greene_2sls_iv_and_did(&ql_dml::WooldridgeGreene2slsDidSpec {
+            endogenous_x: vec![
+                T::one() + x[0],
+                T::from_f64(2.0) + x[1],
+                T::from_f64(3.0) + x[2],
+            ],
+            instrument_z: vec![T::one(), T::from_f64(2.1), T::from_f64(2.9) + x[3]],
+            outcome_y: vec![T::from_f64(1.2), T::from_f64(2.1), T::from_f64(3.2)],
+            treated_pre_mean: T::one(),
+            treated_post_mean: T::from_f64(1.2),
+            control_pre_mean: T::one(),
+            control_post_mean: T::from_f64(1.1),
+        });
+    let m = ql_portfolio::evaluate_mcneil_frey_copula_tail_and_euler_allocation(
+        &ql_portfolio::McneilFreyCopulaEulerAllocationSpec {
+            clayton_theta: T::from_f64(2.0),
+            gumbel_theta: T::from_f64(1.5),
+            student_t_df_nu: T::from_f64(5.0),
+            student_t_corr_rho: T::from_f64(0.3),
+            desk_weights: [T::from_f64(0.25) + x[0] * 0.001; 4],
+            desk_expected_losses: [T::from_f64(0.01); 4],
+            loss_covariance_4x4: [
+                [T::from_f64(0.04), T::from_f64(0.01), T::zero(), T::zero()],
+                [
+                    T::from_f64(0.01),
+                    T::from_f64(0.05),
+                    T::from_f64(0.01),
+                    T::zero(),
+                ],
+                [
+                    T::zero(),
+                    T::from_f64(0.01),
+                    T::from_f64(0.06),
+                    T::from_f64(0.01),
+                ],
+                [T::zero(), T::zero(), T::from_f64(0.01), T::from_f64(0.03)],
+            ],
+            es_tail_multiplier: T::from_f64(2.0),
+        },
+    );
+    let b = ql_portfolio::evaluate_bacon_omega_sortino_and_burke_drawdown(
+        &ql_portfolio::BaconOmegaSortinoBurkeDrawdownSpec {
+            period_returns: vec![
+                T::from_f64(0.01) + x[0] * 0.001,
+                T::from_f64(-0.005) + x[1] * 0.001,
+                T::from_f64(0.02) + x[2] * 0.001,
+            ],
+            mar_threshold: T::zero(),
+            risk_free_rate: T::from_f64(0.002),
+        },
+    );
+    let d = ql_models::evaluate_damodaran_rd_capitalization_and_patent_real_option(
+        &ql_models::DamodaranRdCapitalizationRealOptionSpec {
+            reported_ebit: T::from_f64(10.0),
+            reported_invested_capital: T::from_f64(100.0),
+            effective_tax_rate: T::from_f64(0.25),
+            current_rd_expense: T::from_f64(5.0) + x[0],
+            historical_rd_expenses: vec![T::from_f64(4.0), T::from_f64(3.0), T::from_f64(2.0)],
+            patent_project_pv: T::from_f64(20.0) + x[1],
+            patent_development_cost: T::from_f64(10.0),
+            patent_life_years: T::from_f64(5.0),
+            project_volatility: T::from_f64(0.3),
+            risk_free_rate: T::from_f64(0.03),
+            abandonment_salvage_value: T::from_f64(2.0),
+        },
+    );
+    let ad = ql_models::evaluate_mascolell_cochrane_arrow_debreu_sdf(
+        &ql_models::MasColellCochraneArrowDebreuSdfSpec {
+            state_probabilities: [T::from_f64(0.3), T::from_f64(0.4), T::from_f64(0.3)],
+            consumption_growth_ratios: [
+                T::from_f64(0.98),
+                T::from_f64(1.02) + dx2,
+                T::from_f64(1.05),
+            ],
+            equity_payoff_states: [T::from_f64(0.8), T::from_f64(1.1), T::from_f64(1.4) + x[3]],
+            subjective_discount_beta: T::from_f64(0.99),
+            crra_risk_aversion_gamma: T::from_f64(2.0),
+        },
+    );
+    [
+        c.convexity_adjusted_cms_rate,
+        l.risky_debt_fair_value,
+        a.convertible_bond_fair_value,
+        p.specified_pool_payup_32nds + p.dollar_roll_implied_repo_rate,
+        o.inventory_skewed_reservation_mid,
+        r.rie_condition_number,
+        e.terminal_egarch_volatility,
+        w.two_stage_ls_iv_beta,
+        m.total_portfolio_es,
+        b.keating_shadwick_omega_ratio,
+        d.total_strategic_expanded_npv,
+        ad.equilibrium_equity_price,
+    ]
+}
+
+def_dual4_benchmark! { [12] benchmark_rebonato_cms_lm_all_engines => "45_rebonato_cms_leland_toft_calamos_ascot_spec_pool_roll_glosten_milgrom_potters_rie_egarch_hamilton_wooldridge_2sls_mcneil_euler_bacon_omega_damodaran_rd_mwg_arrow_debreu", "Rebonato-CMS / Leland-Toft / Calamos-Ascot / SpecPool-Roll / Glosten-Milgrom / Potters-RIE / EGARCH-Hamilton / Wooldridge-2SLS / McNeil-Euler / Bacon-Omega / Damodaran-RD / Arrow-Debreu AD", 1e-4, rebonato_cms_leland_toft_calamos_ascot_spec_pool_roll_glosten_milgrom_potters_rie_egarch_hamilton_wooldridge_2sls_mcneil_euler_bacon_omega_damodaran_rd_mwg_arrow_debreu_workloads }
+
+pub fn hagan_west_mc_fabozzi_ctd_switch_afv_default_cb_lando_kth_default_gregory_sa_cva_gibson_schwartz_kirk_clark_fx_vv_bouzoubaa_napoleon_grinold_tc_flam_meucci_entropy_hastie_krr_loocv_koller_mckinsey_eva_workloads<
+    T: Real,
+>(
+    x: [T; 4],
+) -> [T; 12] {
+    let dx0 = x[0] * T::from_f64(0.005);
+    let dx1 = x[1] * T::from_f64(0.005);
+    let dx2 = x[2] * T::from_f64(0.005);
+    let dx3 = x[3] * T::from_f64(0.005);
+    let hw = ql_curves::evaluate_hagan_west_monotone_convex_forward_curve(
+        &ql_curves::HaganWestMonotoneConvexCurveSpec {
+            knot_tenors: [T::zero(), T::one(), T::from_f64(2.0), T::from_f64(3.0)],
+            discrete_forwards: [
+                T::from_f64(0.03) + dx0,
+                T::from_f64(0.04) + dx1,
+                T::from_f64(0.045) + dx2,
+            ],
+            eval_tenor: T::from_f64(1.4) + dx3,
+        },
+    );
+    let ctd = ql_fixed_income::evaluate_fabozzi_treasury_futures_ctd_and_switch_option(
+        &ql_fixed_income::FabozziTreasuryFuturesCtdSwitchSpec {
+            bond_coupons: [T::from_f64(0.06), T::from_f64(0.045)],
+            bond_maturities: [T::from_f64(7.0), T::from_f64(9.5)],
+            bond_clean_prices: [T::from_f64(101.0) + x[0], T::from_f64(94.5) + x[1]],
+            bond_modified_durations: [T::from_f64(5.8), T::from_f64(7.6)],
+            futures_price: T::from_f64(100.2) + x[2],
+            delivery_horizon_years: T::from_f64(0.25),
+            repo_rate: T::from_f64(0.04) + dx3,
+            yield_volatility: T::from_f64(0.01),
+        },
+    );
+    let afv = ql_fixed_income::evaluate_ayache_forsyth_vetzal_default_coupled_cb(
+        &ql_fixed_income::AyacheForsythVetzalConvertibleSpec {
+            spot_price: T::from_f64(100.0) + x[0],
+            bond_par: T::from_f64(100.0),
+            coupon_rate: T::from_f64(0.04),
+            conversion_ratio: T::one(),
+            maturity_years: T::from_f64(3.0),
+            risk_free_rate: T::from_f64(0.03) + dx1,
+            dividend_yield: T::from_f64(0.015),
+            equity_volatility: T::from_f64(0.25) + dx2,
+            hazard_rate: T::from_f64(0.025) + dx3,
+            bond_recovery_rate: T::from_f64(0.4),
+            equity_default_jump_loss_eta: T::from_f64(0.7),
+        },
+    );
+    let kth = ql_credit::evaluate_lando_schonbucher_kth_to_default_basket(
+        &ql_credit::LandoSchonbucherBasketDefaultSpec {
+            obligor_hazard_rates: [
+                T::from_f64(0.015) + dx0,
+                T::from_f64(0.02) + dx1,
+                T::from_f64(0.025) + dx2,
+                T::from_f64(0.03) + dx3,
+            ],
+            factor_loading_beta: T::from_f64(0.5),
+            recovery_rate: T::from_f64(0.4),
+            risk_free_rate: T::from_f64(0.03),
+            maturity_years: T::from_f64(5.0),
+        },
+    );
+    let sacva = ql_xva::evaluate_gregory_sa_cva_and_euler_netting_allocation(
+        &ql_xva::GregorySaCvaEulerNettingSpec {
+            cva_delta_sensitivities: [T::from_f64(10.0) + x[0], T::from_f64(8.0) + x[1]],
+            cva_hedge_sensitivities: [T::from_f64(6.0), T::from_f64(5.0)],
+            delta_risk_weights: [T::from_f64(0.05), T::from_f64(0.06)],
+            intra_bucket_corr_rho: T::from_f64(0.5),
+            cva_vega_sensitivity: T::from_f64(4.0) + x[2],
+            vega_risk_weight: T::from_f64(0.1),
+            subportfolio_exposures: [
+                T::from_f64(20.0) + x[3],
+                T::from_f64(15.0),
+                T::from_f64(10.0),
+            ],
+            exposure_corr_3x3: [
+                [T::one(), T::from_f64(0.3), T::from_f64(0.1)],
+                [T::from_f64(0.3), T::one(), T::from_f64(0.2)],
+                [T::from_f64(0.1), T::from_f64(0.2), T::one()],
+            ],
+            cpty_hazard_rate: T::from_f64(0.02),
+            cpty_lgd: T::from_f64(0.6),
+            horizon_years: T::from_f64(3.0),
+        },
+    );
+    let kirk = ql_commodities::evaluate_eydeland_gibson_schwartz_and_kirk_spread(
+        &ql_commodities::EydelandGibsonSchwartzKirkSpreadSpec {
+            spot_price: T::from_f64(55.0) + x[0],
+            initial_convenience_yield: T::from_f64(0.06) + dx1,
+            mean_reversion_kappa: T::from_f64(1.2),
+            long_run_convenience_yield: T::from_f64(0.05),
+            spot_volatility: T::from_f64(0.32) + dx2,
+            convenience_yield_vol: T::from_f64(0.20),
+            spot_cy_correlation: T::from_f64(0.4),
+            risk_free_rate: T::from_f64(0.03),
+            maturity_years: T::from_f64(1.0),
+            fuel_futures_price: T::from_f64(6.0) + dx3,
+            heat_rate_multiplier: T::from_f64(7.5),
+            fixed_strike_cost: T::from_f64(5.0),
+            fuel_volatility: T::from_f64(0.28),
+            power_fuel_correlation: T::from_f64(0.6),
+        },
+    );
+    let fx = ql_fx::evaluate_clark_wystup_fx_vanna_volga_smile(
+        &ql_fx::ClarkWystupFxVannaVolgaSmileSpec {
+            spot_fx: T::from_f64(1.10) + dx0,
+            domestic_rate: T::from_f64(0.03) + dx1,
+            foreign_rate: T::from_f64(0.015),
+            expiry_years: T::from_f64(1.0),
+            atm_vol: T::from_f64(0.10) + dx2,
+            risk_reversal_25d: T::from_f64(0.012) + dx3,
+            butterfly_25d: T::from_f64(0.004),
+            target_strike: T::from_f64(1.14),
+        },
+    );
+    let nap = ql_exotics::evaluate_bouzoubaa_napoleon_and_reverse_cliquet(
+        &ql_exotics::BouzoubaaNapoleonReverseCliquetSpec {
+            period_returns: vec![
+                T::from_f64(0.03) + dx0,
+                T::from_f64(-0.04) + dx1,
+                T::from_f64(0.02) + dx2,
+                T::from_f64(-0.025) + dx3,
+            ],
+            napoleon_fixed_coupon: T::from_f64(0.08),
+            global_floor: T::zero(),
+            local_cap: T::from_f64(0.04),
+            local_floor: T::from_f64(-0.04),
+            forward_volatility: T::from_f64(0.20),
+            forward_skew: T::from_f64(-0.15),
+            risk_free_rate: T::from_f64(0.03),
+            maturity_years: T::from_f64(2.0),
+        },
+    );
+    let tc = ql_portfolio::evaluate_grinold_qian_transfer_coefficient_and_flam(
+        &ql_portfolio::GrinoldQianTransferCoefficientFlAmSpec {
+            information_coefficient_ic: T::from_f64(0.06) + dx0,
+            breadth_br: T::from_f64(100.0),
+            target_active_risk: T::from_f64(0.04) + dx1,
+            residual_volatilities: [T::from_f64(0.15), T::from_f64(0.20), T::from_f64(0.18)],
+            alpha_forecasts: [
+                T::from_f64(0.03) + dx2,
+                T::from_f64(0.02),
+                T::from_f64(-0.025) + dx3,
+            ],
+            constrained_active_weights: [T::from_f64(0.12), T::from_f64(0.05), T::from_f64(-0.08)],
+        },
+    );
+    let ep = ql_portfolio::evaluate_meucci_relative_entropy_view_pooling(
+        &ql_portfolio::MeucciEntropyPoolingViewSpec {
+            prior_probabilities: [
+                T::from_f64(0.25),
+                T::from_f64(0.25),
+                T::from_f64(0.25),
+                T::from_f64(0.25),
+            ],
+            scenario_returns: [
+                T::from_f64(-0.04) + dx0,
+                T::from_f64(0.01) + dx1,
+                T::from_f64(0.03) + dx2,
+                T::from_f64(0.08),
+            ],
+            target_view_return: T::from_f64(0.035) + dx3,
+            view_confidence: T::from_f64(0.75),
+        },
+    );
+    let krr =
+        ql_dml::evaluate_hastie_kernel_ridge_and_exact_loocv(&ql_dml::HastieKernelRidgeLoocvSpec {
+            feature_x: [
+                T::from_f64(-1.0),
+                T::from_f64(-0.3),
+                T::from_f64(0.4),
+                T::from_f64(1.1),
+            ],
+            target_y: [
+                T::from_f64(0.8) + dx0,
+                T::from_f64(0.2) + dx1,
+                T::from_f64(0.5) + dx2,
+                T::from_f64(1.3) + dx3,
+            ],
+            rbf_bandwidth_ell: T::from_f64(0.8),
+            ridge_penalty_lambda: T::from_f64(0.15),
+        });
+    let eva = ql_models::evaluate_koller_mckinsey_kvd_dcf_and_eva_valuation(
+        &ql_models::KollerMckinseyKvdEvaValuationSpec {
+            invested_capital_0: T::from_f64(500.0) + x[0],
+            noplat_1: T::from_f64(75.0) + x[1],
+            ronic: T::from_f64(0.16) + dx2,
+            wacc: T::from_f64(0.09) + dx3,
+            perpetual_growth_g: T::from_f64(0.04),
+            net_debt: T::from_f64(150.0),
+            diluted_shares: T::from_f64(50.0),
+        },
+    );
+    [
+        hw.eval_discount_factor + hw.eval_instantaneous_forward,
+        ctd.switch_adjusted_theoretical_futures,
+        afv.afv_convertible_fair_value,
+        kth.first_to_default_spread_bps,
+        sacva.total_sa_cva_capital + sacva.netted_portfolio_cva,
+        kirk.kirk_spark_spread_call_pv,
+        fx.vanna_volga_call_price,
+        nap.napoleon_capital_protected_note_pv,
+        tc.expected_constrained_alpha,
+        ep.posterior_expected_return + ep.effective_number_of_scenarios,
+        krr.loocv_shortcut_mse + krr.gcv_score,
+        eva.intrinsic_share_price,
+    ]
+}
+
+def_dual4_benchmark! { [12] benchmark_hagan_west_ctd_afv_kth_sacva_gs_kirk_fx_vv_napoleon_tc_meucci_krr_eva => "47_hagan_west_mc_fabozzi_ctd_switch_afv_default_cb_lando_kth_default_gregory_sa_cva_gibson_schwartz_kirk_clark_fx_vv_bouzoubaa_napoleon_grinold_tc_flam_meucci_entropy_hastie_krr_loocv_koller_mckinsey_eva", "Hagan-West-MC / CTD-Switch / AFV-CB / Kth-Default / SA-CVA-Euler / GS-Kirk-Spread / FX-Vanna-Volga / Napoleon-Cliquet / Transfer-Coef / Meucci-Entropy / KRR-LOOCV / McKinsey-EVA AD", 1e-4, hagan_west_mc_fabozzi_ctd_switch_afv_default_cb_lando_kth_default_gregory_sa_cva_gibson_schwartz_kirk_clark_fx_vv_bouzoubaa_napoleon_grinold_tc_flam_meucci_entropy_hastie_krr_loocv_koller_mckinsey_eva_workloads }
