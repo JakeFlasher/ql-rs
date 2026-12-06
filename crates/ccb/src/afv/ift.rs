@@ -1439,3 +1439,136 @@ impl<const N: usize> AffineBoundary<N> {
         }
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AfvPdeIftGreeksReport {
+    pub pde_result: AfvPdeResult,
+    pub delta: f64,
+    pub gamma: f64,
+    pub vega: f64,
+    /// Spatial derivative of this report's vega lane in raw market.spot coordinates.
+    /// The public IFT entry point holds any active smile fixed.
+    #[serde(default)]
+    pub vanna: f64,
+    pub rho: f64,
+    pub omicron_credit: f64,
+    pub upsilon_recovery: f64,
+    pub bond_floor_delta: f64,
+    pub bond_floor_rho: f64,
+    pub bond_floor_omicron: f64,
+}
+
+/// Tangents to the discrete AFV equations. Rate and credit sensitivities are
+/// per unit parallel shift; delta and gamma are in market.spot coordinates.
+/// Vega differentiates the base flat volatility, holding smile parameters fixed.
+pub fn price_afv_pde_with_ift_greeks(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &AfvPdeConfig,
+    request: &DiagnosticsRequest,
+) -> Result<AfvPdeIftGreeksReport, CbPricingError> {
+    Ok(price_afv_pde_with_ift_seed(contract, market, config, request, false, None, None)?.0)
+}
+
+/// Conservative encountered-tie diagnostics, in delta/vega/rate/hazard/recovery order.
+/// These flags include off-root cells; false does not certify spatial grid convergence.
+pub fn price_afv_pde_with_ift_diagnostics(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &AfvPdeConfig,
+    request: &DiagnosticsRequest,
+) -> Result<(AfvPdeIftGreeksReport, [bool; 5]), CbPricingError> {
+    let mut ties = [false; 5];
+    let (report, _, _) = price_afv_pde_with_ift_seed(
+        contract,
+        market,
+        config,
+        request,
+        false,
+        None,
+        Some(&mut ties),
+    )?;
+    Ok((report, ties))
+}
+
+/// Desk/calibration vega shifts the active smile along with the flat backbone.
+pub(crate) fn price_afv_pde_with_ift_greeks_and_bond_vega(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &AfvPdeConfig,
+    request: &DiagnosticsRequest,
+) -> Result<(AfvPdeIftGreeksReport, f64, usize), CbPricingError> {
+    price_afv_pde_with_ift_seed(contract, market, config, request, true, None, None)
+}
+
+/// Calibration derivatives are seeded in the original market's shift coordinates.
+/// Callers keep hazard/backbone shifts in their unclipped admissible domain.
+pub(crate) fn price_afv_pde_with_ift_from_origin(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    origin: &ConvertibleMarketSnapshot,
+    config: &AfvPdeConfig,
+    request: &DiagnosticsRequest,
+) -> Result<(AfvPdeIftGreeksReport, f64, usize), CbPricingError> {
+    price_afv_pde_with_ift_seed(contract, market, config, request, true, Some(origin), None)
+}
+
+fn price_afv_pde_with_ift_seed(
+    contract: &ResolvedConvertibleBond,
+    market: &ConvertibleMarketSnapshot,
+    config: &AfvPdeConfig,
+    request: &DiagnosticsRequest,
+    parallel_smile_vega: bool,
+    vega_origin: Option<&ConvertibleMarketSnapshot>,
+    diagnostics: Option<&mut [bool; 5]>,
+) -> Result<(AfvPdeIftGreeksReport, f64, usize), CbPricingError> {
+    let mut solve_count = 0;
+    let mut output = IftOutput {
+        derivatives: ([0.0; 5], [0.0; 4], 0.0, 0.0),
+        encountered_tie_lanes: [false; 5],
+        parallel_smile_vega,
+        vega_origin,
+    };
+    let pde_result = price_afv_pde_core(
+        contract,
+        market,
+        config,
+        request,
+        None,
+        None,
+        Some(&mut output),
+        &mut solve_count,
+    )?;
+    if let Some(diagnostics) = diagnostics {
+        *diagnostics = output.encountered_tie_lanes;
+    }
+    let (mut v, mut b, mut gamma, vanna) = output.derivatives;
+    let spot_multiplier = market.effective_spot() / market.spot;
+    v[0] *= spot_multiplier;
+    b[0] *= spot_multiplier;
+    gamma *= spot_multiplier * spot_multiplier;
+    if v.iter()
+        .chain(b.iter())
+        .chain([&gamma, &vanna])
+        .any(|x| !x.is_finite())
+    {
+        return Err(CbPricingError::NonFiniteResult);
+    }
+    Ok((
+        AfvPdeIftGreeksReport {
+            pde_result,
+            delta: v[0],
+            gamma,
+            vega: v[1],
+            vanna,
+            rho: v[2],
+            omicron_credit: v[3],
+            upsilon_recovery: v[4],
+            bond_floor_delta: b[0],
+            bond_floor_rho: b[2],
+            bond_floor_omicron: b[3],
+        },
+        b[1],
+        solve_count,
+    ))
+}

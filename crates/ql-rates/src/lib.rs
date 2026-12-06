@@ -156,3 +156,6 @@ pub use dsf_cdi_and_cms_tsr::*;
 
 pub mod multileg_lgm_solvers;
 pub use multileg_lgm_solvers::*;
+
+pub mod average_ois_and_bma;
+pub use average_ois_and_bma::*;

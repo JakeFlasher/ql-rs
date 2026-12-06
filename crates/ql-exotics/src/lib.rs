@@ -77,3 +77,6 @@ pub use dated_forward_quanto_vanilla::*;
 
 pub mod pairwise_var_and_outperformance;
 pub use pairwise_var_and_outperformance::*;
+
+pub mod accumulator_and_tarf;
+pub use accumulator_and_tarf::*;

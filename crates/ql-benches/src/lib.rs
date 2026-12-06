@@ -27,6 +27,7 @@ pub use suites::curves_vol_models_rates::*;
 pub use suites::exotics_levy_credit_fi_ccb::*;
 pub use suites::frtb_drc_clearing_bnb::*;
 pub use suites::frtb_sec_ctp_ima_dag_bnb::*;
+pub use suites::jy_cirpp_dim_and_tarf_parity::*;
 pub use suites::math_pde_script_fx_infl::*;
 pub use suites::next_stage_regulatory::*;
 pub use suites::portfolio_dml_mc::*;

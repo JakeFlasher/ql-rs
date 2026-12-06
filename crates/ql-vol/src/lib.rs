@@ -39,3 +39,6 @@ pub use abcd_vol::*;
 
 pub mod piecewise_variance_surface;
 pub use piecewise_variance_surface::*;
+
+pub mod kls_sabr_pde_and_arbitrage;
+pub use kls_sabr_pde_and_arbitrage::*;

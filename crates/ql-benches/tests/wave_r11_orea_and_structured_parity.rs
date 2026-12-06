@@ -65,12 +65,12 @@ fn assert_valid_row(row: &ComparisonRow) {
 }
 
 #[test]
-fn r11_extended_registry_has_ten_suites_and_preserves_frozen_210_catalog() {
+fn r11_extended_registry_has_fifteen_suites_and_preserves_frozen_210_catalog() {
     assert_eq!(benchmark_suite_registry().len(), 210);
     let ext = extended_parity_suite_registry();
-    assert_eq!(ext.len(), 10);
+    assert_eq!(ext.len(), 15);
     let unique: BTreeSet<usize> = ext.iter().map(|f| *f as usize).collect();
-    assert_eq!(unique.len(), 10);
+    assert_eq!(unique.len(), 15);
 }
 
 #[test]
@@ -161,11 +161,11 @@ fn suite_r11_05_rpa_analytic_jamshidian_vs_hybrid_mc_parity() {
 }
 
 #[test]
-fn r11_zero_sample_override_returns_ten_unverified_rows() {
+fn r11_zero_sample_override_returns_fifteen_unverified_rows() {
     let rows = harness::with_config_override(0, 0, || run_extended_parity_suites(1));
-    assert_eq!(rows.len(), 10);
+    assert_eq!(rows.len(), 15);
     let ids: BTreeSet<&'static str> = rows.iter().map(|r| r.id).collect();
-    assert_eq!(ids.len(), 10);
+    assert_eq!(ids.len(), 15);
     for row in &rows {
         assert!(
             !row.parity_ok,

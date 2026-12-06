@@ -108,3 +108,5 @@ pub mod cross_asset_xva_quote;
 pub use cross_asset_xva_quote::*;
 pub mod institutional_orea_desk;
 pub use institutional_orea_desk::*;
+pub mod cross_asset_dim_tarf_desk;
+pub use cross_asset_dim_tarf_desk::*;

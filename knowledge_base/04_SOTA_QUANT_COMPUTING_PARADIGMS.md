@@ -95,6 +95,28 @@ delta \(\nabla_q V\cdot\Delta q\), second-order diagonal and cross gamma
 \(V(t_1,m_0)-V(t_0,m_0)+\mathrm{CF}_{t_0\to t_1}\), isolating higher-order
 unexplained residuals.
 
+For multi-step historical simulation and stress testing
+(`ql-portfolio::scenario_and_par_stress`), `HistoricalScenarioGenerator` applies
+holding-period (`mpor_steps` \(= m\)) returns of historical market factor \(q_t\)
+(`Absolute`: \(q_{t+m}-q_t\), `Relative`: \(q_{t+m}/q_t - 1\), or `Log`:
+\(\ln(q_{t+m}/q_t)\)) onto the base market, with optional Hull–White EWMA
+volatility scaling \(r_t^{\mathrm{scaled}} = r_t\,\hat\sigma_{\mathrm{cur}}/\hat\sigma_t\)
+from one-step returns \(r_t\) and current/historical volatilities
+\(\hat\sigma_{\mathrm{cur}}, \hat\sigma_t\) defined by
+\(\hat\sigma_{t+1}^2 = \lambda\hat\sigma_t^2 + (1-\lambda)r_t^2\)
+(\(\lambda\in(0,1)\); multi-step windows \(m>1\) scale by the RMS window
+volatility). `ParStressScenarioConverter` maps named par IR/CDS curve shocks
+\(\Delta c^{\mathrm{par}}\) both via first-order inverse-Jacobian projection
+\(\Delta z_{\mathrm{lin}} = J^{-1}\Delta c^{\mathrm{par}}\) and via exact
+nonlinear damped-Newton re-bootstrap solving
+\(c^{\mathrm{par}}(z_0 + \Delta z_{\mathrm{ex}}) = c^{\mathrm{par}}(z_0) + \Delta c^{\mathrm{par}}\)
+(propagating stressed IR discount curves into linked credit curves via
+`CreditDiscountLink::SnapshotCurve`), exposing the par-to-zero convexity residual
+between exact and linearized portfolio values \(V_{\mathrm{ex}} - V_{\mathrm{lin}}\).
+Relative and log returns require strictly positive levels, and exact re-bootstrap
+falls back to Tikhonov regularization only when intermediate Jacobians become
+ill-conditioned.
+
 ## Constrained allocation, spectral shrinkage and risk budgeting
 
 For box-constrained Markowitz allocation, a locally unchanged active set permits
@@ -184,6 +206,45 @@ with Crank–Nicolson stepping and Rannacher implicit-Euler half-steps at exerci
 discontinuities; grid half-width \(s_x\), quadrature order, and interpolation rule
 determine numerical discretization error.
 
+For shifted-SABR forward densities (`ql-vol::kls_sabr_pde_and_arbitrage`),
+`KlsSabrPdeDensity` takes initial forward \(F_0\), displacement \(s\) with
+\(F_0 + s > 0\), volatility scale \(\alpha > 0\), CEV exponent \(\beta\in[0,1]\),
+vol-of-vol \(\nu\ge 0\), and correlation \(\rho\in(-1,1)\), mapping shifted
+forwards \(F + s > 0\) through effective coordinates
+
+\[
+y(F)=\int_{F_0}^{F}\frac{du}{(u+s)^\beta},\qquad
+z(y)=\frac{1}{\nu}\ln\!\left(\frac{\sqrt{1+2\rho\zeta+\zeta^2}+\zeta+\rho}{1+\rho}\right),
+\qquad \zeta=\frac{\nu y}{\alpha},
+\]
+
+using smooth analytic series across \(\beta\to 1\) and \(\zeta\to 0\). It
+advances interior cell probability masses \(Q_j\) (at cell nodes \(F_j\)) and
+absorbing boundary masses \((P_L,P_R)\) on \([F_{\min},F_{\max}]\)
+(\(F_{\min}\ge -s\)) via four Rannacher implicit-Euler substeps followed by
+two-stage \(L\)-stable Lawson–Swayne DIRK steps (\(\theta=1-\sqrt{2}/2\),
+extrapolation weights \(c_2=\sqrt{2}+1\), \(c_1=-\sqrt{2}\)) with exponential
+drift factor \(\exp(\rho\nu\alpha\Gamma(F)t)\), where
+\(\Gamma(F)=[(F+s)^\beta-(F_0+s)^\beta]/(F-F_0)\) (smoothly extended to
+\(\beta(F_0+s)^{\beta-1}\) at \(F=F_0\)). The conservative flux scheme preserves
+unit mass \(\sum_j Q_j+P_L+P_R=1\) and the discrete martingale identity
+\(\sum_j F_j Q_j+F_{\min}P_L+F_{\max}P_R=F_0\), pairs moment-exact intra-cell
+linear densities with IFT-lifted implied volatilities, and depends on grid width
+and step counts for continuous-limit convergence.
+
+Alongside the PDE solver, `CarrMadanMarginalProbability` and `CarrMadanSurface`
+check undiscounted calls \(C_i=C(T,K_i)\) on strictly increasing strikes
+\(K_0<\dots<K_{M-1}\) with forward \(F\) and discrete slopes
+\(d_j=(C_j-C_{j-1})/(K_j-K_{j-1})\) (\(j=1,\dots,M-1\)) for intrinsic bounds
+\(C_i\ge (F-K_i)_+\), call-spread bounds \(-1\le d_j\le 0\), butterfly convexity
+\(d_j\ge d_{j-1}\) (giving discrete probabilities \(p_0=1+d_1\),
+\(p_j=d_{j+1}-d_j\) for \(1\le j\le M-2\), and \(p_{M-1}=-d_{M-1}\) summing to
+\(1\)), and across expiries \(T_k<T_{k+1}\) calendar-spread monotonicity of
+\(C(T_k,K(m))/(F(T_k)+s)\) along forward-moneyness rays
+\(m=(K+s)/(F(T)+s)\) (or \(C(T_k,F(T_k)+m)\) under Bachelier normal quotes).
+Discrete checks certify static arbitrage freedom on the tested grid up to
+tolerance, not arbitrary off-grid interpolations.
+
 Longstaff–Schwartz learns a continuation policy and evaluates it on separate
 paths. Pathwise differentiation with a frozen policy is not automatically an
 unbiased derivative of the optimal-stopping value. Primal/dual bounds require
@@ -215,14 +276,55 @@ trade-off when their transition-density assumptions hold.
 
 In multi-currency cross-asset XVA simulation (`ql-models::cross_asset_model`,
 `ql-xva::cam_amc_cube`), evolving Linear Gaussian Markov (`LGM1F`) interest-rate states,
-log-FX spots, Dodgson–Kainth inflation, Gaussian credit, equity, and Schwartz commodity
-factors under the domestic numeraire \(N_0(t,z_0(t))\) admits an integration-by-parts
-exact Gaussian transition over arbitrary time steps for linear and log-linear factors.
-Two-pass out-of-sample American Monte Carlo (`CrossAssetAmcCubeEngine`) regresses
-numeraire-deflated cashflows \(V/N_0\) onto standardized polynomial bases so martingale
-orthogonality holds without discounting bias before scaling by \(N_0(t_m,z_0(t_m))\) into
-horizon mark-to-market cubes; finite basis degree, ridge regularization, and finite
-training paths leave controlled projection and statistical error.
+log-FX spots, Dodgson–Kainth or Jarrow–Yildirim inflation, Gaussian or shifted CIR++
+credit, equity, and Schwartz commodity factors under the domestic numeraire
+\(N_0(t,z_0(t))\) admits exact Gaussian transitions over arbitrary time steps for
+linear and log-linear factors. In `ql-models::cross_asset_model::jy_and_cirpp`,
+`InfJyComponent` couples nominal and real LGM1F states \(z_n, z_r\) (with factor
+loadings and volatilities \((H_n,\alpha_n)\), \((H_r,\alpha_r)\)) and log-CPI
+\(y_I=\ln(I(t)/I_0)\) (spot volatility \(\sigma_I\)) under \(\mathbb{Q}^{N_0}\)
+with PSD \(3\times 3\) correlations \((\rho_{nr},\rho_{nI},\rho_{rI})\),
+deterministic real-rate drift
+\(\gamma_r(u)=-H_r(u)\alpha_r(u)^2+\rho_{nr}H_n(u)\alpha_n(u)\alpha_r(u)-\rho_{rI}\alpha_r(u)\sigma_I(u)\),
+piecewise 16-point Gauss–Legendre transition kernels
+\(X(t_1)=AX(t_0)+m+L\xi\) (state \(X=[z_n,z_r,y_I]^T\), transition \(A\), drift
+\(m\), Cholesky factor \(L\), \(\xi\sim\mathcal{N}(0,I_3)\)), and exact
+year-on-year convexity exponent
+
+\[
+C(t;S,T)=\bigl(H_r(S)-H_r(T)\bigr)\int_t^S\!\Bigl[(H_r(S)-H_r(u))\alpha_r(u)^2
+-\rho_{nr}(H_n(S)-H_n(u))\alpha_n(u)\alpha_r(u)
+-\rho_{rI}\alpha_r(u)\sigma_I(u)\Bigr]du,
+\]
+
+giving \(\mathbb{E}_t^{\mathbb{Q}^T}[I(T)/I(S)]=\frac{P_r(t,T)/P_n(t,T)}{P_r(t,S)/P_n(t,S)}e^{C(t;S,T)}\)
+for nominal and real zero bonds \(P_n, P_r\), while ZCIIS and YoY caplets/floorlets
+price analytically in Black-76 with sequential piecewise-constant \(\sigma_I\)
+calibration (quadratic strip root or coupled Brent + 1D IFT).
+
+For stochastic credit and dimensional reduction within the same framework,
+`CrCirppComponent` models hazard intensity \(\lambda(t)=y(t)+\psi(t)\) via
+\(dy_t=\kappa(\theta-y_t)\,dt+\sigma\sqrt{y_t}\,dW_t\) (mean reversion
+\(\kappa>0\), long-run level \(\theta>0\), volatility \(\sigma\ge 0\), initial
+state \(y_0>0\)) and deterministic shift \(\psi(t)\) whose integral
+\(\Psi(t_0,t_1)=\int_{t_0}^{t_1}\psi(u)\,du\) fits market survival pillars
+identically at \(t=0\), yielding affine conditional survival
+\(S(t,T\mid y_t)=e^{-\Psi(t,T)}A_{\mathrm{CIR}}(t,T)e^{-B_{\mathrm{CIR}}(t,T)y_t}\).
+Path stepping uses positivity-preserving Andersen QE (\(C^2\) quintic blending
+across variance-to-squared-mean ratio \(\psi_{\mathrm{QE}}\in[1.2,1.8]\) with a
+smooth softplus floor for AD continuity) or Brigo–Alfonsi (\(\kappa\Delta t<1.9\)),
+and European single-name CDS options decompose via Jamshidian's 1D-IFT-lifted
+critical state \(y^*\) into noncentral \(\chi^2\) terms plus optional
+non-knock-out front-end protection. `ProjectedCrossAssetModel` extracts a
+lower-dimensional `CrossAssetModel` retaining domestic currency `0`, requested
+components, their exact PSD correlation submatrix, and `state_embedding_map`,
+preserving marginal Gaussian step moments identically without simulating unused
+factors. Two-pass out-of-sample American Monte Carlo (`CrossAssetAmcCubeEngine`)
+regresses numeraire-deflated cashflows \(V/N_0\) onto standardized polynomial bases
+so martingale orthogonality holds without discounting bias before scaling by
+\(N_0(t_m,z_0(t_m))\) into horizon mark-to-market cubes; finite basis degree, ridge
+regularization, and finite training paths leave controlled projection and
+statistical error.
 
 Worst-of autocallables combine a smooth minimum with coupon, call and knock-in
 gates. The current `price_worst_of_autocallable_aad` implementation uses chunked
@@ -279,6 +381,55 @@ allocation decomposes netting-set CVA, DVA, FCA, and FBA additively across trade
 via conditional exposure contributions \(\mathbb E[V_i(t)\mathbf 1_{\{E(t)>0\}}]\)
 (alongside relative-fair-value and incremental-standalone methods).
 
+For forward Dynamic Initial Margin (`ql-xva::dim_and_dynamic_credit_xva`),
+`RegressionDimCalculator` runs two-stage polynomial ridge regression on simulated
+MPOR value changes \(\Delta V_k(\omega)\) over standardized state basis
+\(\phi(X_{t_k})\), estimating conditional drift \(\hat\mu_k(X_{t_k})\) and
+conditional squared-residual variance \(\hat v_k(X_{t_k})\). A smooth positive
+variance floor \(v_{\mathrm{pos}}=\tfrac{1}{2}(v+\sqrt{v^2+\epsilon^2})+\epsilon_{\min}\)
+(\(\epsilon,\epsilon_{\min}>0\)) preserves AD smoothness and yields pathwise
+\(\mathrm{DIM}(t_k,\omega)=z_\alpha\sqrt{v_{\mathrm{pos}}(t_k,\omega)}\,h_{\mathrm{scale}}\)
+at confidence \(\alpha\in(0.5,1)\) and horizon multiplier \(h_{\mathrm{scale}}\)
+(`NormalParametric` \(z_\alpha=\Phi^{-1}(\alpha)\) or `EmpiricalStandardized`
+residual quantiles), with optional \(t_0\) anchor scaling
+\(\mathrm{IM}_0/\overline{\mathrm{DIM}}(t_0)\), DIM-reduced positive exposure
+\((E-\mathrm{DIM})_+\), and time-integrated MVA
+\(\sum_k s_{\mathrm{IM}}(t_k)P(0,t_k^*)S(t_k^*)\overline{\mathrm{DIM}}(t_k)\Delta t_k\)
+(for IM funding spread \(s_{\mathrm{IM}}\), discount factor \(P\), survival
+weight \(S\), and step \(\Delta t_k\)). `DynamicDeltaVarDimCalculator` evaluates
+pathwise parametric Delta-Gamma-Normal VaR from factor sensitivities
+\((\delta,\Gamma)\) (symmetrized \(\tilde\Gamma=\tfrac{1}{2}(\Gamma+\Gamma^T)\))
+and PSD MPOR factor covariance \(\Sigma\) via \(A=\tilde\Gamma\Sigma\):
+\(\mu=\tfrac{1}{2}\operatorname{tr}(A)\),
+\(\sigma^2=\delta^T\Sigma\delta+\tfrac{1}{2}\operatorname{tr}(A^2)\),
+skewness \(\gamma_1=[\operatorname{tr}(A^3)+3\delta^T\Sigma\tilde\Gamma\Sigma\delta]/\sigma^3\),
+and excess kurtosis
+\(\gamma_2=[3\operatorname{tr}(A^4)+12(\tilde\Gamma\Sigma\delta)^T\Sigma(\tilde\Gamma\Sigma\delta)]/\sigma^4\)
+across `DeltaNormal`, `DeltaGammaNormal`, `DeltaGammaCornishFisherSkew`, and
+`DeltaGammaCornishFisherFull` (the Cornish–Fisher expansions are asymptotic and
+can lose monotonicity under extreme kurtosis).
+
+For stochastic-credit wrong-way risk and portfolio credit migration in the same
+module, `DynamicCreditXvaCalculator` aggregates exposures jointly against
+correlated pathwise counterparty and own survival cubes
+\(S_C(t_k,\omega)=\exp(-\int_0^{t_k}\lambda_C(u,\omega)\,du)\) and
+\(S_B(t_k,\omega)\) (from `CirPlusPlus`, `OrnsteinUhlenbeck`, or `Lognormal`
+hazard intensities \(\lambda_C,\lambda_B\)) using pathwise default increments
+\((S_C(t_{k-1},\omega)-S_C(t_k,\omega))_+\), separating unilateral/bilateral CVA,
+DVA, FCA, FBA, and MVA from the marginal-survival benchmark `independent_cva`
+(built from path-averaged \(\bar S_C(t_k)\)) to quantify wrong-way-risk uplift
+\(\mathrm{CVA}-\mathrm{CVA}_{\mathrm{ind}}\). `CreditMigrationCalculator` scales
+an \(R\times R\) stochastic rating transition matrix \(P\) (final row absorbing
+Default) to horizon \(T\) via discrete powers \(P^n\), matrix-logarithm generator
+\(\exp(QT)\) (Newton matrix square root with non-negative off-diagonal projection
+when \(P\) is not strictly embeddable), or explicit \(Q\), and maps Gaussian
+single- or multi-factor copula latent returns
+\(Z_i=w_i^T F+\sqrt{1-w_i^T\Sigma_F w_i}\,\varepsilon_i\) (for obligor loadings
+\(w_i\), factor correlation \(\Sigma_F\), systematic factors \(F\), and
+idiosyncratic shock \(\varepsilon_i\)) across ordered probit thresholds
+\(\Phi^{-1}(\sum_{j\ge r}P_{r_0,j}(T))\) from initial rating \(r_0\) to separate
+carry, mark-to-market migration P&L, default-only P&L, Credit VaR, and Credit ES.
+
 Regulatory market-risk and bilateral SIMM backtesting
 (`ql-portfolio::market_risk_backtest`) combines exact Binomial-CDF Basel
 traffic-light zones, Kupiec unconditional coverage \(LR_{\mathrm{uc}}\)
@@ -318,7 +469,64 @@ tail-shape misspecification beyond the tested confidence level.
   annuity mappings over Normal or Shifted-SABR smiles (handling the removable
   singularity at \(S=0\) on \(1+S>0\)), while Deliverable Swap Futures apply
   exact LGM1F daily-margining drift shift
-  \(\int_0^{T_d}(H(T_d)-H(u))\alpha(u)^2\,du\).
+  \(\int_0^{T_d}(H(T_d)-H(u))\alpha(u)^2\,du\). Arithmetic-average overnight swaps
+  (`ql-rates::average_ois_and_bma::DatedAverageOis`) apply `rate_cutoff` lock-out
+  and optional exact 1F HW/LGM1F payment-measure timing convexity on each unfixed
+  sub-period \([t_j,t_{j+1}]\) paid at \(T_p\ge t_{j+1}\) (with LGM1F factor
+  loading \(H\) and cumulative variance \(\zeta\)),
+  \(\mathbb{E}_0^{\mathbb{Q}^{T_p}}[P(t_j,t_{j+1})^{-1}]=\frac{P(0,t_j)}{P(0,t_{j+1})}\exp\!\bigl(-(H(t_{j+1})-H(t_j))(H(T_p)-H(t_{j+1}))\zeta(t_j)\bigr)\),
+  while `DatedFixedBmaSwap` partitions coupons into clipped Wednesday-fixed,
+  Thursday-to-Thursday weekly SIFMA/BMA intervals (`bma_weekly_resets`) to compute
+  calendar-day-weighted average rates and `implied_bma_ratio` against an optional
+  taxable curve.
+- Commodity APOs, spread options, and swaptions (`ql-commodities::apo_spread_and_swaption`):
+  `DatedCommodityApo` separates seasoned realized average \(A_{\mathrm{acc}}\)
+  (for gearing \(g\), spread \(s\), strike \(K\)) into effective strike
+  \(K_{\mathrm{eff}}=(K-s)/g-A_{\mathrm{acc}}\) and matches Turnbull–Wakeman
+  lognormal moments \((M_1,M_2)\) under `TermFuturesVol`, `TermFuturesVolMatrix`,
+  or curve-consistent Schwartz-1F log-futures covariance
+  \(\sigma^2 e^{-\kappa(T_i+T_j-2t_{\min})}t_{\min}\,\mathrm{decay\_ratio}(2\kappa t_{\min})\)
+  (where \(t_{\min}=\min(t_i,t_j)\) and \(\mathrm{decay\_ratio}(x)=(1-e^{-x})/x\),
+  extended smoothly to \(1\) at \(x=0\)); live discrete knock-out barriers require
+  CRN Philox Monte Carlo. `DatedCommoditySpreadOption` evaluates single-future or
+  Asian spreads \(\max(0,\eta[w_1 L_1-w_2 L_2-K])\) (option sign \(\eta\in\{\pm 1\}\),
+  leg weights \(w_1,w_2\), leg averages \(L_1,L_2\)) via 1D conditional
+  Gauss–Hermite (splitting at crossing roots for tight conditional volatility and
+  lifting \(|\rho|=1\) roots by 1D IFT) alongside Kirk's approximation.
+  `DatedCommoditySwaption` decomposes European swaptions with expiry \(T_e\),
+  futures maturities \(T_m\), discounted notional weights \(W_m\), forwards
+  \(F_m\), and fixed prices \(K_m\) under Schwartz-1F (\(\beta_m=e^{-\kappa(T_m-T_e)}\),
+  \(v_x=\sigma^2 T_e\,\mathrm{decay\_ratio}(2\kappa T_e)\)) via Jamshidian's
+  IFT-lifted critical state \(x^*\) solving
+  \(\sum_m W_m F_m e^{\beta_m x^*-\frac{1}{2}\beta_m^2 v_x}=\sum_m W_m K_m\) into
+  weighted Black futures options (cross-checked by `price_gauss_hermite`).
+- Accumulators/decumulators and target redemption forwards
+  (`ql-exotics::accumulator_and_tarf`): `DatedAccumulator` (with `guaranteed_fixings`,
+  discrete knock-out, and `PeriodEnd` or `ImmediateAtKnockOut` settlement) prices
+  via 1D Markov log-spot cubic-spline backward quadrature and CRN Monte Carlo
+  (optional \(C^2\) barrier smoothing); `DatedTarf` (with per-period
+  `DownsideKnockIn`/`Range` barriers and `ExactCap`/`FullFinalCoupon`/`KnockOutNoFinalPay`
+  rules) tracks normalized accrued positive gain \(u=(A-A_0)/(T_{\mathrm{cap}}-A_0)\in[0,1]\)
+  (current accrual \(A\), initial accrual \(A_0\), cap \(T_{\mathrm{cap}}\))
+  via 2D \((S,A)\) bicubic-spline backward quadrature and CRN Monte Carlo (using a
+  \(C^3\) smooth cap integral when target smoothing \(\varepsilon>0\)); grid density
+  and smoothing width govern discretization bias vs pathwise derivative variance.
+- Credit index swaps, FEP options, and constituent decomposition
+  (`ql-credit::index_cds_and_decomposition`): `DatedIndexCds` weights surviving
+  constituents (\(f_{\mathrm{surv}}=\sum_{i\notin\mathcal{D}} w_i\) outside the
+  settled-default set \(\mathcal{D}\)) and calibrates a homogeneous hazard
+  multiplier \(\beta>0\) (\(Q_i^{\mathrm{adj}}(0,t)=Q_i(0,t)^\beta\)) to market
+  NPV or spread to \(<10^{-12}\) via 1D IFT across `Dual`/`Dual2`/`TapeVar`.
+  `DatedIndexCdsOption` adds discounted Front-End Protection
+  \(\mathrm{FEP}=P(0,T_e)\bigl[\mathrm{FEP}_{\mathrm{real}}+\sum_{i\notin\mathcal{D}} w_i(1-R_i)(1-Q_i(0,T_e))\bigr]\)
+  (for expiry \(T_e\), realized unit FEP \(\mathrm{FEP}_{\mathrm{real}}\), and
+  constituent recoveries \(R_i\)) to unit forward protection \(V_{\mathrm{prot}}^{\mathrm{fwd}}\)
+  over forward risky annuity \(A_{\mathrm{fwd}}\) to form the FEP-adjusted forward
+  spread \((V_{\mathrm{prot}}^{\mathrm{fwd}}+\mathrm{FEP})/A_{\mathrm{fwd}}\)
+  under `BlackLognormal` or `BachelierNormal` (with IFT implied-vol inversion), and
+  `decompose_credit_index_sensitivities` computes single-name `JTD` and pillar `CS01`
+  by reverse-mode AAD (`ExactConstituentAd`) or weighted index projection with exact
+  `total_index_cs01` conservation.
 - SABR FX delta smiles (`ql-fx::sabr_fx_smile`) inherit Hagan small-time
   lognormal expansion limits, require branch selection on non-monotone
   premium-adjusted call deltas, and distinguish sticky-strike from sticky-delta

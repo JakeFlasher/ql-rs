@@ -9,8 +9,8 @@ use ql_terminal::{DeskWorkstation, ScenarioKind, TabId};
 
 #[test]
 fn prelude_and_tab_151_exports_and_tab_count() {
-    assert_eq!(TabId::TAB_COUNT, 151);
-    assert_eq!(TabId::ALL.len(), 151);
+    assert_eq!(TabId::TAB_COUNT, 152);
+    assert_eq!(TabId::ALL.len(), 152);
     assert_eq!(
         TabId::ALL[150],
         TabId::OreaSimmCrifCgXvaPnlBacktestStructuredDesk

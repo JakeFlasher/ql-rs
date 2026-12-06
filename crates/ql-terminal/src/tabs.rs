@@ -159,6 +159,7 @@ macro_rules! for_each_tab {
                 MultiCurveGlobalHessianMarkov1fAndreasenHugeTreasuryDk => "149 MultiCurve-Hessian / Markov-1F / Andreasen-Huge / Treasury-Delivery / DK-CPI / Bond-Opt" => multicurve_hessian_markov1f_ah_treasury_dk_metric => crate::live_metrics::multicurve_hessian_markov1f_ah_treasury_dk_live_metric,
                 CrossAssetCamAmcXvaSavineDslMultiCurveDag => "150 Cross-Asset-CAM / AMC-XVA / Savine-DSL / MultiCurve-DAG / Flexi-BGS / Extensible" => cross_asset_cam_amc_xva_savine_dsl_dag_metric => crate::live_metrics::cross_asset_cam_amc_xva_savine_dsl_dag_live_metric,
                 OreaSimmCrifCgXvaPnlBacktestStructuredDesk => "151 OREA-CRIF-SIMM / Euler-XVA-Alloc / CG-XVA-AAD / PnL-Explain / VaR-ES-Backtest / DSF-RPA" => orea_simm_crif_cg_xva_pnl_backtest_structured_desk_metric => crate::live_metrics::orea_simm_crif_cg_xva_pnl_backtest_structured_desk_live_metric,
+                CrossAssetJyCirppKlsDimTarfDesk => "152 JY-CIRpp-CAM / KLS-SABR-CM / Reg-DIM-WWR-XVA / Par-Stress / APO-TARF / Index-CDS-FEP" => cross_asset_jy_cirpp_kls_dim_tarf_desk_metric => crate::cross_asset_dim_tarf_desk::cross_asset_jy_cirpp_kls_dim_tarf_desk_live_metric,
             ]
         }
     };

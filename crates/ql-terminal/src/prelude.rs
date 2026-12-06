@@ -7,6 +7,7 @@
 pub use crate::TabId;
 pub use crate::basel_endgame_quote::*;
 pub use crate::capital_quote::*;
+pub use crate::cross_asset_dim_tarf_desk::*;
 pub use crate::cross_asset_xva_quote::*;
 pub use crate::curve_quote::*;
 pub use crate::frtb_ctp_ima_quote::*;
@@ -27,6 +28,7 @@ pub use ql_commodities::FdExerciseStyle as CommodityFdExerciseStyle;
 #[allow(ambiguous_glob_reexports)]
 pub use ql_commodities::*;
 #[doc(no_inline)]
+#[allow(ambiguous_glob_reexports)]
 pub use ql_credit::*;
 #[doc(no_inline)]
 pub use ql_curves::*;
@@ -54,6 +56,8 @@ pub use ql_levy::*;
 pub use ql_math::*;
 #[doc(no_inline)]
 pub use ql_mc::*;
+#[doc(no_inline)]
+pub use ql_models::cross_asset_model::CdsValuation as CirppCdsValuation;
 #[doc(no_inline)]
 pub use ql_models::cross_asset_model::calibration as cross_asset_calibration;
 #[doc(no_inline)]

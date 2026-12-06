@@ -1,0 +1,1533 @@
+mod common;
+
+use common::{assert_close, fd2_first, fd2_second_diag};
+use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+use ql_vol::{
+    CarrMadanError, CarrMadanMarginalProbability, CarrMadanSurface, CarrMadanVolQuoteKind,
+    KlsSabrError, KlsSabrGridConfig, KlsSabrParams, KlsSabrPdeDensity, bachelier_price,
+    black76_undiscounted, normal_sabr_vol,
+};
+
+// ============================================================================
+// 1. Coordinate Transforms & Smooth Singular Limits (beta in [0,1], F->F0, nu->0)
+// ============================================================================
+
+#[test]
+fn kls_coordinate_transforms_roundtrip_and_ad_smooth_at_singular_limits() {
+    let shift = 0.03;
+    let f0 = -0.005;
+    let alpha = 0.08;
+    let rho = -0.35;
+
+    // 1. Primal round-trips across beta = 0, interior, near-1, beta = 1, and nu = 0 / tiny / large.
+    for &beta in &[0.0, 0.25, 0.5, 0.9999, 1.0] {
+        for &nu in &[0.0, 1e-8, 0.45, 1.1] {
+            let pde = KlsSabrPdeDensity::try_new(
+                KlsSabrParams {
+                    forward: f0,
+                    expiry: 1.0,
+                    alpha,
+                    beta,
+                    rho,
+                    nu,
+                    shift,
+                },
+                KlsSabrGridConfig {
+                    z_steps: 42,
+                    t_steps: 10,
+                    n_std_dev: 4.5,
+                },
+            )
+            .unwrap();
+
+            for &k in &[-0.025, -0.01, f0, f0 + 1e-10, 0.0, 0.02, 0.08] {
+                let y = pde.y_of_f(k);
+                let f_rt = pde.f_of_y(y);
+                assert_close(
+                    f_rt,
+                    k,
+                    1e-12 * (1.0 + k.abs()),
+                    &format!("f_of_y(y_of_f) beta={beta} nu={nu} k={k}"),
+                );
+
+                let z = pde.z_of_y(y);
+                let y_rt = pde.y_of_z(z);
+                assert_close(
+                    y_rt,
+                    y,
+                    1e-12 * (1.0 + y.abs()),
+                    &format!("y_of_z(z_of_y) beta={beta} nu={nu} k={k}"),
+                );
+
+                let zf = pde.z_of_f(k);
+                let fz = pde.f_of_z(zf);
+                assert_close(
+                    fz,
+                    k,
+                    1e-12 * (1.0 + k.abs()),
+                    &format!("f_of_z(z_of_f) beta={beta} nu={nu} k={k}"),
+                );
+            }
+            assert_close(pde.z_of_f(f0), 0.0, 1e-15, "z(F0) == 0");
+            assert_close(pde.f_of_z(0.0), f0, 1e-15, "F(0) == F0");
+        }
+    }
+
+    // 2. Active Dual2 lanes right at singular limits: F = F0, nu = 0, beta = 0, and beta = 1.
+    for &(beta0, nu0, k0) in &[
+        (0.0, 0.0, f0),
+        (1.0, 0.0, f0),
+        (1.0, 0.0, 0.015),
+        (0.5, 0.0, f0),
+        (0.0, 0.5, f0),
+        (1.0, 0.5, f0),
+    ] {
+        // Variables: [k, nu, beta]
+        let k_d2 = Dual2::<3>::variable(k0, 0);
+        let nu_d2 = Dual2::<3>::variable(nu0, 1);
+        let beta_d2 = Dual2::<3>::variable(beta0, 2);
+
+        let pde_d2 = KlsSabrPdeDensity::try_new(
+            KlsSabrParams {
+                forward: Dual2::from_f64(f0),
+                expiry: Dual2::from_f64(1.0),
+                alpha: Dual2::from_f64(alpha),
+                beta: beta_d2,
+                rho: Dual2::from_f64(rho),
+                nu: nu_d2,
+                shift: Dual2::from_f64(shift),
+            },
+            KlsSabrGridConfig {
+                z_steps: 32,
+                t_steps: 8,
+                n_std_dev: 4.0,
+            },
+        )
+        .unwrap();
+
+        let z_jet = pde_d2.z_of_f(k_d2);
+        assert!(
+            z_jet.all_lanes_finite(),
+            "z_of_f Dual2 hit non-finite lane at beta={beta0}, nu={nu0}, k={k0}: {z_jet:?}"
+        );
+        // Exact analytical dz/dK at K = F0: (F0 + s)^(-beta) / alpha.
+        if (k0 - f0).abs() < 1e-15 {
+            let expected_dz_dk = (f0 + shift).powf(-beta0) / alpha;
+            assert_close(
+                z_jet.d1[0],
+                expected_dz_dk,
+                1e-13,
+                &format!("dz/dK at F0 (beta={beta0}, nu={nu0})"),
+            );
+        }
+
+        // Check nu right-derivative at nu = 0 and beta one-sided derivative at beta = 0 or 1.
+        let eval_z = |k: f64, nu: f64, beta: f64| -> f64 {
+            KlsSabrPdeDensity::try_new(
+                KlsSabrParams {
+                    forward: f0,
+                    expiry: 1.0,
+                    alpha,
+                    beta,
+                    rho,
+                    nu,
+                    shift,
+                },
+                KlsSabrGridConfig {
+                    z_steps: 24,
+                    t_steps: 4,
+                    n_std_dev: 4.0,
+                },
+            )
+            .unwrap()
+            .z_of_f(k)
+        };
+        let eps = 1e-6;
+        let dz_dk_fd = fd2_first(|k| eval_z(k, nu0, beta0), k0, eps);
+        assert_close(
+            z_jet.d1[0],
+            dz_dk_fd,
+            1e-6 * (1.0 + dz_dk_fd.abs()),
+            &format!("dz/dK vs FD (beta={beta0}, nu={nu0}, k={k0})"),
+        );
+        if nu0 == 0.0 {
+            let dz_dnu_fd = (-3.0 * eval_z(k0, 0.0, beta0) + 4.0 * eval_z(k0, eps, beta0)
+                - eval_z(k0, 2.0 * eps, beta0))
+                / (2.0 * eps);
+            assert_close(
+                z_jet.d1[1],
+                dz_dnu_fd,
+                1e-6 * (1.0 + dz_dnu_fd.abs()),
+                &format!("dz/dnu right-deriv at nu=0 (beta={beta0}, k={k0})"),
+            );
+        }
+        let dz_dbeta_fd = if beta0 == 0.0 {
+            (-3.0 * eval_z(k0, nu0, 0.0) + 4.0 * eval_z(k0, nu0, eps) - eval_z(k0, nu0, 2.0 * eps))
+                / (2.0 * eps)
+        } else if beta0 == 1.0 {
+            (3.0 * eval_z(k0, nu0, 1.0) - 4.0 * eval_z(k0, nu0, 1.0 - eps)
+                + eval_z(k0, nu0, 1.0 - 2.0 * eps))
+                / (2.0 * eps)
+        } else {
+            fd2_first(|b| eval_z(k0, nu0, b), beta0, eps)
+        };
+        assert_close(
+            z_jet.d1[2],
+            dz_dbeta_fd,
+            1e-6 * (1.0 + dz_dbeta_fd.abs()),
+            &format!("dz/dbeta vs FD (beta={beta0}, nu={nu0}, k={k0})"),
+        );
+    }
+}
+
+// ============================================================================
+// 2. Exact Analytical Limits (nu = 0: Shifted Black-76, Bachelier, CEV)
+// ============================================================================
+
+#[test]
+fn kls_matches_exact_black76_bachelier_and_cev_absorption_at_nu_zero() {
+    let cfg = KlsSabrGridConfig {
+        z_steps: 202,
+        t_steps: 60,
+        n_std_dev: 6.0,
+    };
+
+    // 2a. Shifted Black-76 (beta = 1, nu = 0, negative strikes allowed via shift = 0.02).
+    let f0_blk = 0.01;
+    let s_blk = 0.02;
+    let sigma_blk = 0.35;
+    let tau_blk = 1.5;
+    let disc = 0.94;
+    let pde_blk = KlsSabrPdeDensity::try_new(
+        KlsSabrParams {
+            forward: f0_blk,
+            expiry: tau_blk,
+            alpha: sigma_blk,
+            beta: 1.0,
+            rho: 0.0,
+            nu: 0.0,
+            shift: s_blk,
+        },
+        cfg,
+    )
+    .unwrap();
+    assert_close(pde_blk.total_probability(), 1.0, 1e-12, "Black total mass");
+    assert_close(
+        pde_blk.numerical_forward(),
+        f0_blk,
+        1e-12,
+        "Black martingale",
+    );
+    for &k in &[-0.01, -0.005, 0.0, 0.01, 0.02, 0.04, 0.06] {
+        let exact_call =
+            disc * black76_undiscounted(f0_blk + s_blk, k + s_blk, sigma_blk, tau_blk, true);
+        let kls_call = pde_blk.call_price(k, disc);
+        let kls_put = pde_blk.put_price(k, disc);
+        assert_close(
+            kls_call,
+            exact_call,
+            2.5e-5,
+            &format!("Shifted Black-76 call k={k}"),
+        );
+        assert_close(
+            kls_call - kls_put,
+            disc * (f0_blk - k),
+            1e-12,
+            "Shifted Black put-call parity",
+        );
+        let iv = pde_blk.implied_shifted_black_vol(k).unwrap();
+        assert_close(
+            iv,
+            sigma_blk,
+            2e-3,
+            &format!("Shifted Black implied vol flat at k={k}"),
+        );
+    }
+
+    // 2b. Bachelier normal model (beta = 0, nu = 0, large shift so boundary absorption is negligible).
+    let f0_norm = 0.02;
+    let s_norm = 0.12;
+    let sigma_n = 0.012;
+    let tau_norm = 1.0;
+    let pde_norm = KlsSabrPdeDensity::try_new(
+        KlsSabrParams {
+            forward: f0_norm,
+            expiry: tau_norm,
+            alpha: sigma_n,
+            beta: 0.0,
+            rho: 0.0,
+            nu: 0.0,
+            shift: s_norm,
+        },
+        cfg,
+    )
+    .unwrap();
+    assert_close(
+        pde_norm.total_probability(),
+        1.0,
+        1e-12,
+        "Bachelier total mass",
+    );
+    assert_close(
+        pde_norm.numerical_forward(),
+        f0_norm,
+        1e-12,
+        "Bachelier martingale",
+    );
+    for &k in &[-0.01, 0.0, 0.01, 0.02, 0.03, 0.05] {
+        let exact_call = bachelier_price(f0_norm, k, sigma_n, tau_norm, disc, true);
+        assert_close(
+            pde_norm.call_price(k, disc),
+            exact_call,
+            1e-5,
+            &format!("Bachelier call k={k}"),
+        );
+        let iv_n = pde_norm.implied_bachelier_vol(k).unwrap();
+        assert_close(
+            iv_n,
+            sigma_n,
+            5e-4,
+            &format!("Bachelier implied vol flat at k={k}"),
+        );
+    }
+
+    // 2c. Exact CEV zero-strike absorption probability (beta = 0.5, nu = 0): P_L = exp(-2*F0 / (alpha^2 * tau)).
+    let f_cev = 0.02;
+    let alpha_cev = 0.15;
+    let tau_cev = 2.0;
+    let pde_cev = KlsSabrPdeDensity::try_new(
+        KlsSabrParams {
+            forward: f_cev,
+            expiry: tau_cev,
+            alpha: alpha_cev,
+            beta: 0.5,
+            rho: 0.0,
+            nu: 0.0,
+            shift: 0.0,
+        },
+        cfg,
+    )
+    .unwrap();
+    let exact_abs = (-2.0 * f_cev / (alpha_cev * alpha_cev * tau_cev)).exp();
+    let (pl, pr) = pde_cev.boundary_probs();
+    assert_close(
+        pl,
+        exact_abs,
+        2e-3,
+        "CEV zero-strike absorption vs exact exp(-2F/(alpha^2*tau))",
+    );
+    assert!((0.0..1e-6).contains(&pr));
+    assert_close(pde_cev.total_probability(), 1.0, 1e-12, "CEV total mass");
+    assert_close(pde_cev.numerical_forward(), f_cev, 1e-12, "CEV martingale");
+}
+
+// ============================================================================
+// 3. Benign Short-Dated Agreement with Hagan SABR & Shifted Negative Strikes
+// ============================================================================
+
+#[test]
+fn kls_agrees_with_hagan_sabr_in_benign_short_dated_and_shifted_regimes() {
+    let cfg = KlsSabrGridConfig {
+        z_steps: 182,
+        t_steps: 50,
+        n_std_dev: 5.5,
+    };
+
+    // 3a. Classic benign Doust (2012) Fig. 3 / QuantLib benchmark.
+    let f0 = 0.0488;
+    let tau = 1.0;
+    let alpha = 0.026;
+    let beta = 0.5;
+    let nu = 0.4;
+    let rho = -0.1;
+    let pde = KlsSabrPdeDensity::try_new(
+        KlsSabrParams {
+            forward: f0,
+            expiry: tau,
+            alpha,
+            beta,
+            rho,
+            nu,
+            shift: 0.0,
+        },
+        cfg,
+    )
+    .unwrap();
+
+    assert_close(pde.total_probability(), 1.0, 1e-12, "Benign total mass");
+    assert_close(pde.numerical_forward(), f0, 1e-10, "Benign martingale");
+    assert!(pde.probability_masses().iter().all(|&q| q >= 0.0));
+    let (pl, pr) = pde.boundary_probs();
+    assert!(pl >= 0.0 && pr >= 0.0);
+
+    let mut strikes = Vec::new();
+    let mut kls_calls = Vec::new();
+    for i in 1..=60 {
+        let k = 0.01 + i as f64 * 0.002;
+        let hagan_nv = normal_sabr_vol(f0, k, tau, alpha, beta, rho, nu);
+        let hagan_call = bachelier_price(f0, k, hagan_nv, tau, 1.0, true);
+        let kls_call = pde.call_price(k, 1.0);
+        let kls_put = pde.put_price(k, 1.0);
+        assert!(
+            (kls_call - hagan_call).abs() < 3e-5,
+            "Benign KLS vs Hagan mismatch at k={k}: kls={kls_call}, hagan={hagan_call}"
+        );
+        assert_close(kls_call - kls_put, f0 - k, 1e-12, "Benign put-call parity");
+        strikes.push(k);
+        kls_calls.push(kls_call);
+    }
+    let cm = CarrMadanMarginalProbability::from_call_prices(
+        strikes,
+        f0,
+        tau,
+        kls_calls,
+        CarrMadanVolQuoteKind::lognormal(),
+    )
+    .unwrap();
+    assert!(
+        cm.arbitrage_free(),
+        "Benign KLS smile must be arbitrage-free"
+    );
+
+    // 3b. Shifted negative-rate benign SABR (F0 = -0.005, shift = 0.03, strikes down to -0.025).
+    let f_neg = -0.005;
+    let shift = 0.03;
+    let alpha_s = 0.06;
+    let beta_s = 0.5;
+    let nu_s = 0.35;
+    let rho_s = -0.25;
+    let disc = 0.985;
+    let pde_s = KlsSabrPdeDensity::try_new(
+        KlsSabrParams {
+            forward: f_neg,
+            expiry: 1.0,
+            alpha: alpha_s,
+            beta: beta_s,
+            rho: rho_s,
+            nu: nu_s,
+            shift,
+        },
+        cfg,
+    )
+    .unwrap();
+    assert!(pde_s.f_min() >= -shift - 1e-15);
+    assert_close(pde_s.total_probability(), 1.0, 1e-12, "Shifted total mass");
+    assert_close(
+        pde_s.numerical_forward(),
+        f_neg,
+        1e-10,
+        "Shifted martingale",
+    );
+
+    for &k in &[-0.024, -0.015, -0.005, 0.0, 0.005, 0.015, 0.03] {
+        let hagan_nv = normal_sabr_vol(f_neg + shift, k + shift, 1.0, alpha_s, beta_s, rho_s, nu_s);
+        let hagan_call = bachelier_price(f_neg, k, hagan_nv, 1.0, disc, true);
+        let kls_call = pde_s.call_price(k, disc);
+        let kls_put = pde_s.put_price(k, disc);
+        assert!(
+            (kls_call - hagan_call).abs() < 4e-5,
+            "Shifted benign KLS vs Hagan at k={k}: kls={kls_call}, hagan={hagan_call}"
+        );
+        assert_close(
+            kls_call - kls_put,
+            disc * (f_neg - k),
+            1e-12,
+            "Shifted negative-strike put-call parity",
+        );
+
+        let iv_blk = pde_s.implied_shifted_black_vol(k).unwrap();
+        let iv_bach = pde_s.implied_bachelier_vol(k).unwrap();
+        assert!(iv_blk > 0.0 && iv_blk.is_finite());
+        assert!(iv_bach > 0.0 && iv_bach.is_finite());
+        let repriced_blk = disc * black76_undiscounted(f_neg + shift, k + shift, iv_blk, 1.0, true);
+        let repriced_bach = bachelier_price(f_neg, k, iv_bach, 1.0, disc, true);
+        assert_close(repriced_blk, kls_call, 1e-11, "Shifted Black IV repricing");
+        assert_close(repriced_bach, kls_call, 1e-11, "Bachelier IV repricing");
+    }
+}
+
+// ============================================================================
+// 4. Stressed Long-Dated High-nu Regimes (Hagan Fails, KLS Arbitrage-Free!)
+// ============================================================================
+
+#[test]
+fn kls_guarantees_nonnegative_arbitrage_free_density_in_stressed_long_dated_high_nu_regimes() {
+    // Prompt stressed regime: beta = 0.2, nu = 1.1, rho = -0.75, tau = 10.0
+    // (both unshifted positive rate and shifted negative-strike rate, plus stressed beta = 1.0).
+    let stressed_cases = [
+        (0.03, 0.05, 0.2, 1.1, -0.75, 10.0, 0.0, 0.82),
+        (0.005, 0.05, 0.2, 1.1, -0.75, 10.0, 0.025, 0.85),
+        (0.03, 0.25, 1.0, 1.1, -0.75, 10.0, 0.0, 0.80),
+    ];
+
+    for &(f0, alpha, beta, nu, rho, tau, shift, disc) in &stressed_cases {
+        // Confirm Hagan asymptotic formula fails with negative butterfly density for the beta=0.2 cases.
+        let test_strikes: Vec<f64> = (1..=80).map(|i| -shift + (i as f64) * 0.0015).collect();
+        if beta < 0.5 {
+            let hagan_calls: Vec<f64> = test_strikes
+                .iter()
+                .map(|&k| {
+                    let nv = normal_sabr_vol(f0 + shift, k + shift, tau, alpha, beta, rho, nu);
+                    bachelier_price(f0, k, nv, tau, 1.0, true)
+                })
+                .collect();
+            let cm_hagan = CarrMadanMarginalProbability::from_call_prices(
+                test_strikes.clone(),
+                f0,
+                tau,
+                hagan_calls,
+                CarrMadanVolQuoteKind::ShiftedLognormal { shift },
+            )
+            .unwrap();
+            assert!(
+                !cm_hagan.arbitrage_free()
+                    && cm_hagan.butterfly_arbitrage().iter().any(|&flag| flag),
+                "Hagan formula must show butterfly arbitrage in stressed regime beta={beta}, nu={nu}, rho={rho}, tau={tau}"
+            );
+            assert!(
+                cm_hagan.density().iter().any(|&q| q < -1e-4),
+                "Hagan discrete density must go strictly negative in stressed regime"
+            );
+        }
+
+        // Now build KlsSabrPdeDensity and verify ALL four PDE conservation & arbitrage invariants.
+        let pde = KlsSabrPdeDensity::try_new(
+            KlsSabrParams {
+                forward: f0,
+                expiry: tau,
+                alpha,
+                beta,
+                rho,
+                nu,
+                shift,
+            },
+            KlsSabrGridConfig {
+                z_steps: 142,
+                t_steps: 50,
+                n_std_dev: 5.0,
+            },
+        )
+        .unwrap();
+
+        let (pl, pr) = pde.boundary_probs();
+        assert!(pl >= 0.0 && pr >= 0.0, "boundary probs must be >= 0");
+        assert!(
+            pde.f_min() >= -shift - 1e-15,
+            "f_min={} must be >= -shift={}",
+            pde.f_min(),
+            -shift
+        );
+        assert!(
+            pde.probability_masses()
+                .iter()
+                .all(|&q| q >= 0.0 && q.is_finite()),
+            "all interior probability masses must be non-negative and finite"
+        );
+        let mass_sum: f64 = pde.probability_masses().iter().sum::<f64>() + pl + pr;
+        assert_close(
+            mass_sum,
+            1.0,
+            1e-12,
+            &format!("total probability conservation beta={beta} shift={shift}"),
+        );
+        let fwd_sum: f64 = pde
+            .grid_strikes()
+            .iter()
+            .zip(pde.probability_masses())
+            .map(|(&fk, &qk)| fk * qk)
+            .sum::<f64>()
+            + pde.f_min() * pl
+            + pde.f_max() * pr;
+        assert_close(
+            fwd_sum,
+            f0,
+            1e-10,
+            &format!("discrete martingale forward conservation beta={beta} shift={shift}"),
+        );
+
+        // Verify put-call parity, monotone digital, non-negative density, and Carr-Madan arbitrage-freedom.
+        let mut kls_calls = Vec::with_capacity(test_strikes.len());
+        let mut prev_dig = 1.0 + 1e-12;
+        for &k in &test_strikes {
+            let c_undisc = pde.call_price(k, 1.0);
+            let c = pde.call_price(k, disc);
+            let p = pde.put_price(k, disc);
+            let dig = pde.digital_call_price(k, 1.0);
+            let dens = pde.density(k);
+
+            assert_close(
+                c - p,
+                disc * (f0 - k),
+                1e-12,
+                &format!("stressed put-call parity beta={beta} k={k}"),
+            );
+            assert!(
+                dig >= -1e-14 && dig <= prev_dig + 1e-12,
+                "digital call must be non-increasing: prev={prev_dig}, cur={dig} at k={k}"
+            );
+            assert!(
+                dens >= 0.0 && dens.is_finite(),
+                "continuous density must be non-negative at k={k}"
+            );
+            prev_dig = dig;
+            kls_calls.push(c_undisc);
+        }
+
+        let cm_kls = CarrMadanMarginalProbability::from_call_prices(
+            test_strikes,
+            f0,
+            tau,
+            kls_calls,
+            CarrMadanVolQuoteKind::ShiftedLognormal { shift },
+        )
+        .unwrap();
+        assert!(
+            cm_kls.arbitrage_free(),
+            "KLS PDE smile must be strictly Carr-Madan arbitrage-free: {}",
+            cm_kls.arbitrage_summary()
+        );
+        assert!(cm_kls.call_spread_arbitrage().iter().all(|&f| !f));
+        assert!(cm_kls.butterfly_arbitrage().iter().all(|&f| !f));
+        assert_close(
+            cm_kls.density().iter().sum::<f64>(),
+            1.0,
+            1e-12,
+            "Carr-Madan discrete probabilities sum to 1",
+        );
+
+        // Verify strict monotonicity and exact CDF inversion of inverse_cdf(prob).
+        let mut prev_q = pde.f_min() - 1.0;
+        for step in 0..=100 {
+            let prob = step as f64 / 100.0;
+            let q = pde.inverse_cdf(prob);
+            assert!(
+                q >= prev_q - 1e-14 && q >= pde.f_min() - 1e-14 && q <= pde.f_max() + 1e-14,
+                "inverse_cdf not monotone at p={prob}: prev={prev_q}, q={q}"
+            );
+            if prob > pl + 1e-3 && prob < 1.0 - pr - 1e-3 {
+                let cdf_roundtrip = 1.0 - pde.digital_call_price(q, 1.0);
+                assert_close(
+                    cdf_roundtrip,
+                    prob,
+                    1e-11,
+                    &format!("CDF(inverse_cdf(p)) == p at p={prob}"),
+                );
+            }
+            prev_q = q;
+        }
+    }
+}
+
+// ============================================================================
+// 5. AD Greeks (Dual, Dual2, ArenaTape/TapeVar) & Err Zero-Tape-Leak Checks
+// ============================================================================
+
+#[test]
+fn kls_ad_greeks_dual_dual2_and_tape_match_central_fd() {
+    let cfg = KlsSabrGridConfig {
+        z_steps: 52,
+        t_steps: 18,
+        n_std_dev: 4.5,
+    };
+    let f0 = 0.025;
+    let alpha0 = 0.055;
+    let rho0 = -0.35;
+    let nu0 = 0.45;
+    let beta0 = 0.5;
+    let tau0 = 2.0;
+    let shift0 = 0.02;
+    let disc0 = 0.93;
+
+    // Test both ATM (K == F0, verifying smooth linear cell density with zero ATM kink!) and OTM strikes.
+    for &strike in &[f0, 0.01, -0.005, 0.045] {
+        let eval_call = |p: [f64; 4]| -> f64 {
+            KlsSabrPdeDensity::try_new(
+                KlsSabrParams {
+                    forward: p[0],
+                    expiry: tau0,
+                    alpha: p[1],
+                    beta: beta0,
+                    rho: p[2],
+                    nu: p[3],
+                    shift: shift0,
+                },
+                cfg,
+            )
+            .unwrap()
+            .call_price(strike, disc0)
+        };
+        let base = [f0, alpha0, rho0, nu0];
+
+        // 5a. Forward Dual<4>
+        let p_d1 = [
+            Dual::<4>::variable(f0, 0),
+            Dual::<4>::variable(alpha0, 1),
+            Dual::<4>::variable(rho0, 2),
+            Dual::<4>::variable(nu0, 3),
+        ];
+        let pde_d1 = KlsSabrPdeDensity::try_new(
+            KlsSabrParams {
+                forward: p_d1[0],
+                expiry: Dual::from_f64(tau0),
+                alpha: p_d1[1],
+                beta: Dual::from_f64(beta0),
+                rho: p_d1[2],
+                nu: p_d1[3],
+                shift: Dual::from_f64(shift0),
+            },
+            cfg,
+        )
+        .unwrap();
+        let c_d1 = pde_d1.call_price(Dual::from_f64(strike), Dual::from_f64(disc0));
+
+        // 5b. Forward Dual2<4>
+        let p_d2 = [
+            Dual2::<4>::variable(f0, 0),
+            Dual2::<4>::variable(alpha0, 1),
+            Dual2::<4>::variable(rho0, 2),
+            Dual2::<4>::variable(nu0, 3),
+        ];
+        let pde_d2 = KlsSabrPdeDensity::try_new(
+            KlsSabrParams {
+                forward: p_d2[0],
+                expiry: Dual2::from_f64(tau0),
+                alpha: p_d2[1],
+                beta: Dual2::from_f64(beta0),
+                rho: p_d2[2],
+                nu: p_d2[3],
+                shift: Dual2::from_f64(shift0),
+            },
+            cfg,
+        )
+        .unwrap();
+        let c_d2 = pde_d2.call_price(Dual2::from_f64(strike), Dual2::from_f64(disc0));
+
+        // 5c. Reverse ArenaTape / TapeVar
+        let (tape_val, tape_grad) = {
+            let _guard = TapeScope::guard();
+            let vars = TapeScope::with_active(|t| {
+                [t.input(f0), t.input(alpha0), t.input(rho0), t.input(nu0)]
+            });
+            let pde_tv = KlsSabrPdeDensity::try_new(
+                KlsSabrParams {
+                    forward: vars[0],
+                    expiry: TapeVar::from_f64(tau0),
+                    alpha: vars[1],
+                    beta: TapeVar::from_f64(beta0),
+                    rho: vars[2],
+                    nu: vars[3],
+                    shift: TapeVar::from_f64(shift0),
+                },
+                cfg,
+            )
+            .unwrap();
+            let c_tv = pde_tv.call_price(TapeVar::from_f64(strike), TapeVar::from_f64(disc0));
+            let grad = TapeScope::gradient_from(c_tv);
+            let out = (
+                c_tv.val(),
+                [
+                    grad.gradient(vars[0]),
+                    grad.gradient(vars[1]),
+                    grad.gradient(vars[2]),
+                    grad.gradient(vars[3]),
+                ],
+            );
+            TapeScope::with_active(|t| t.clear());
+            out
+        };
+
+        let primal = eval_call(base);
+        assert_close(c_d1.val(), primal, 1e-14, "Dual primal");
+        assert_close(c_d2.val(), primal, 1e-14, "Dual2 primal");
+        assert_close(tape_val, primal, 1e-14, "TapeVar primal");
+
+        let fd_steps = [1e-6, 1e-6, 1e-5, 1e-5];
+        for i in 0..4 {
+            let h = fd_steps[i];
+            let g_fd = fd2_first(
+                |x| {
+                    let mut p = base;
+                    p[i] = x;
+                    eval_call(p)
+                },
+                base[i],
+                h,
+            );
+            let tol1 = 5e-6 * (1.0 + g_fd.abs());
+            assert_close(
+                c_d1.d[i],
+                g_fd,
+                tol1,
+                &format!("Dual dC/dp[{i}] vs FD at strike={strike}"),
+            );
+            assert_close(
+                c_d2.d1[i],
+                g_fd,
+                tol1,
+                &format!("Dual2 dC/dp[{i}] vs FD at strike={strike}"),
+            );
+            assert_close(
+                tape_grad[i],
+                g_fd,
+                tol1,
+                &format!("TapeVar dC/dp[{i}] vs FD at strike={strike}"),
+            );
+            assert_close(
+                tape_grad[i],
+                c_d1.d[i],
+                1e-11 * (1.0 + c_d1.d[i].abs()),
+                &format!("TapeVar == Dual exact parity for p[{i}] at strike={strike}"),
+            );
+
+            // Second diagonal derivatives via Dual2 vs central FD.
+            let h2 = 1e-4;
+            let d2_fd = fd2_second_diag(
+                |x| {
+                    let mut p = base;
+                    p[i] = x;
+                    eval_call(p)
+                },
+                base[i],
+                h2,
+            );
+            assert_close(
+                c_d2.d2[i][i],
+                d2_fd,
+                5e-4 * (1.0 + d2_fd.abs()),
+                &format!("Dual2 d2C/dp[{i}]^2 vs FD at strike={strike}"),
+            );
+        }
+
+        // Also check IFT-lifted implied shifted Black vol & Bachelier vol sensitivities via Dual<4>.
+        let iv_blk_d1 = pde_d1
+            .implied_shifted_black_vol(Dual::from_f64(strike))
+            .unwrap();
+        let iv_bach_d1 = pde_d1
+            .implied_bachelier_vol(Dual::from_f64(strike))
+            .unwrap();
+        let eval_iv_blk = |p: [f64; 4]| -> f64 {
+            KlsSabrPdeDensity::try_new(
+                KlsSabrParams {
+                    forward: p[0],
+                    expiry: tau0,
+                    alpha: p[1],
+                    beta: beta0,
+                    rho: p[2],
+                    nu: p[3],
+                    shift: shift0,
+                },
+                cfg,
+            )
+            .unwrap()
+            .implied_shifted_black_vol(strike)
+            .unwrap()
+        };
+        let eval_iv_bach = |p: [f64; 4]| -> f64 {
+            KlsSabrPdeDensity::try_new(
+                KlsSabrParams {
+                    forward: p[0],
+                    expiry: tau0,
+                    alpha: p[1],
+                    beta: beta0,
+                    rho: p[2],
+                    nu: p[3],
+                    shift: shift0,
+                },
+                cfg,
+            )
+            .unwrap()
+            .implied_bachelier_vol(strike)
+            .unwrap()
+        };
+        for i in 0..4 {
+            let h = fd_steps[i];
+            let g_blk_fd = fd2_first(
+                |x| {
+                    let mut p = base;
+                    p[i] = x;
+                    eval_iv_blk(p)
+                },
+                base[i],
+                h,
+            );
+            let g_bach_fd = fd2_first(
+                |x| {
+                    let mut p = base;
+                    p[i] = x;
+                    eval_iv_bach(p)
+                },
+                base[i],
+                h,
+            );
+            assert_close(
+                iv_blk_d1.d[i],
+                g_blk_fd,
+                5e-5 * (1.0 + g_blk_fd.abs()),
+                &format!("Dual d(iv_blk)/dp[{i}] at strike={strike}"),
+            );
+            assert_close(
+                iv_bach_d1.d[i],
+                g_bach_fd,
+                5e-5 * (1.0 + g_bach_fd.abs()),
+                &format!("Dual d(iv_bach)/dp[{i}] at strike={strike}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn kls_err_paths_preserve_zero_tape_leak_and_clear_cleanly() {
+    let _guard = TapeScope::guard();
+    let cfg = KlsSabrGridConfig {
+        z_steps: 32,
+        t_steps: 8,
+        n_std_dev: 4.0,
+    };
+
+    let (f, tau, alpha, beta, rho, nu, shift) = TapeScope::with_active(|t| {
+        (
+            t.input(0.03),
+            t.input(1.0),
+            t.input(0.05),
+            t.input(0.5),
+            t.input(-0.3),
+            t.input(0.4),
+            t.input(0.02),
+        )
+    });
+    let len_after_inputs = TapeScope::with_active(|t| t.len());
+
+    // 1. Parameter & grid validation errors must leave zero leaked ops on the active ArenaTape.
+    let bad_params_cases = [
+        KlsSabrParams {
+            forward: TapeVar::from_f64(-0.02),
+            expiry: tau,
+            alpha,
+            beta,
+            rho,
+            nu,
+            shift, // forward + shift == 0
+        },
+        KlsSabrParams {
+            forward: f,
+            expiry: TapeVar::from_f64(0.0),
+            alpha,
+            beta,
+            rho,
+            nu,
+            shift,
+        },
+        KlsSabrParams {
+            forward: f,
+            expiry: tau,
+            alpha: TapeVar::from_f64(-0.01),
+            beta,
+            rho,
+            nu,
+            shift,
+        },
+        KlsSabrParams {
+            forward: f,
+            expiry: tau,
+            alpha,
+            beta: TapeVar::from_f64(1.05),
+            rho,
+            nu,
+            shift,
+        },
+        KlsSabrParams {
+            forward: f,
+            expiry: tau,
+            alpha,
+            beta,
+            rho: TapeVar::from_f64(1.0),
+            nu,
+            shift,
+        },
+        KlsSabrParams {
+            forward: f,
+            expiry: tau,
+            alpha,
+            beta,
+            rho,
+            nu: TapeVar::from_f64(-0.1),
+            shift,
+        },
+        KlsSabrParams {
+            forward: TapeVar::from_f64(f64::NAN),
+            expiry: tau,
+            alpha,
+            beta,
+            rho,
+            nu,
+            shift,
+        },
+    ];
+    for params in bad_params_cases {
+        assert!(matches!(
+            KlsSabrPdeDensity::try_new(params, cfg),
+            Err(KlsSabrError::InvalidInput(_))
+        ));
+        assert_eq!(
+            TapeScope::with_active(|t| t.len()),
+            len_after_inputs,
+            "try_new Err leaked tape ops"
+        );
+    }
+
+    let valid_params = KlsSabrParams {
+        forward: f,
+        expiry: tau,
+        alpha,
+        beta,
+        rho,
+        nu,
+        shift,
+    };
+    for bad_cfg in [
+        KlsSabrGridConfig {
+            z_steps: 4,
+            t_steps: 10,
+            n_std_dev: 5.0,
+        },
+        KlsSabrGridConfig {
+            z_steps: 32,
+            t_steps: 0,
+            n_std_dev: 5.0,
+        },
+        KlsSabrGridConfig {
+            z_steps: 32,
+            t_steps: 10,
+            n_std_dev: -1.0,
+        },
+    ] {
+        assert!(matches!(
+            KlsSabrPdeDensity::try_new(valid_params, bad_cfg),
+            Err(KlsSabrError::InvalidInput(_))
+        ));
+        assert_eq!(
+            TapeScope::with_active(|t| t.len()),
+            len_after_inputs,
+            "try_new bad grid config leaked tape ops"
+        );
+    }
+
+    // 2. Build a valid PDE on the tape, then trigger Err inside implied_shifted_black_vol
+    //    AFTER intermediate TapeVar ops (f_shifted = fwd + shift, k_shifted = strike + shift).
+    let pde = KlsSabrPdeDensity::try_new(valid_params, cfg).unwrap();
+    let bad_strike = TapeScope::with_active(|t| t.input(-0.025)); // -0.025 + 0.02 = -0.005 <= 0!
+    let len_before_iv_err = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        pde.implied_shifted_black_vol(bad_strike),
+        Err(KlsSabrError::InvalidInput(_))
+    ));
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        len_before_iv_err,
+        "implied_shifted_black_vol Err must roll back intermediate tape ops"
+    );
+
+    assert!(matches!(
+        pde.implied_bachelier_vol(TapeVar::from_f64(f64::NAN)),
+        Err(KlsSabrError::InvalidInput(_))
+    ));
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        len_before_iv_err,
+        "implied_bachelier_vol Err must roll back intermediate tape ops"
+    );
+
+    // 3. Explicit tape.clear() leaves zero residual state.
+    TapeScope::with_active(|t| {
+        t.clear();
+        assert!(t.is_empty());
+        assert_eq!(t.len(), 0);
+    });
+}
+
+// ============================================================================
+// 6. Carr–Madan Marginal Probability & Surface Arbitrage Checkers
+// ============================================================================
+
+#[test]
+fn carr_madan_marginal_detects_call_spread_and_butterfly_violations_and_normal_quotes() {
+    let fwd = 0.04;
+    let expiry = 1.5;
+    let strikes = vec![0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.08];
+
+    // 6a. Clean shifted-lognormal vols -> arbitrage-free with probabilities summing to 1.
+    let clean_vols = vec![0.35; strikes.len()];
+    let cm_clean = CarrMadanMarginalProbability::from_implied_vols(
+        strikes.clone(),
+        fwd,
+        expiry,
+        &clean_vols,
+        CarrMadanVolQuoteKind::ShiftedLognormal { shift: 0.02 },
+    )
+    .unwrap();
+    assert!(cm_clean.arbitrage_free());
+    assert!(cm_clean.call_spread_arbitrage().iter().all(|&b| !b));
+    assert!(cm_clean.butterfly_arbitrage().iter().all(|&b| !b));
+    assert!(cm_clean.density().iter().all(|&q| q >= 0.0));
+    assert_close(
+        cm_clean.density().iter().sum::<f64>(),
+        1.0,
+        1e-14,
+        "density sum",
+    );
+    assert_eq!(cm_clean.arbitrage_summary(), ".......");
+
+    // 6b. Clean normal (Bachelier) smile with negative strikes -> arbitrage-free.
+    let neg_strikes = vec![-0.03, -0.015, 0.0, 0.015, 0.03, 0.05];
+    let normal_vols = vec![0.012; neg_strikes.len()];
+    let cm_norm = CarrMadanMarginalProbability::from_implied_vols(
+        neg_strikes,
+        0.005,
+        2.0,
+        &normal_vols,
+        CarrMadanVolQuoteKind::Normal,
+    )
+    .unwrap();
+    assert!(cm_norm.arbitrage_free());
+    assert!(cm_norm.density().iter().all(|&q| q >= 0.0));
+    assert_close(
+        cm_norm.density().iter().sum::<f64>(),
+        1.0,
+        1e-14,
+        "normal density sum",
+    );
+
+    // 6c. Synthetic butterfly violation (bump middle call above secant chord, keeping call-spread slopes in (-1, 0)).
+    let mut butterfly_calls = cm_clean.call_prices().to_vec();
+    butterfly_calls[3] += 0.0015;
+    let cm_bfly = CarrMadanMarginalProbability::from_call_prices(
+        strikes.clone(),
+        fwd,
+        expiry,
+        butterfly_calls,
+        CarrMadanVolQuoteKind::ShiftedLognormal { shift: 0.02 },
+    )
+    .unwrap();
+    assert!(!cm_bfly.arbitrage_free());
+    assert!(cm_bfly.butterfly_arbitrage()[3]);
+    assert!(cm_bfly.density().iter().any(|&q| q < 0.0));
+    assert_close(
+        cm_bfly.density().iter().sum::<f64>(),
+        1.0,
+        1e-14,
+        "even violated density telescopes identically to 1",
+    );
+
+    // 6d. Synthetic call-spread violation: non-decreasing call price (d_j > 0) and too-steep slope (d_j < -1).
+    let mut cs_up = cm_clean.call_prices().to_vec();
+    cs_up[5] = cs_up[4] + 0.002;
+    let cm_cs_up = CarrMadanMarginalProbability::from_call_prices(
+        strikes.clone(),
+        fwd,
+        expiry,
+        cs_up,
+        CarrMadanVolQuoteKind::ShiftedLognormal { shift: 0.02 },
+    )
+    .unwrap();
+    assert!(!cm_cs_up.arbitrage_free());
+    assert!(cm_cs_up.call_spread_arbitrage()[4] && cm_cs_up.call_spread_arbitrage()[5]);
+
+    let mut cs_steep = cm_clean.call_prices().to_vec();
+    cs_steep[0] = cs_steep[1] + 1.2 * (strikes[1] - strikes[0]);
+    let cm_cs_steep = CarrMadanMarginalProbability::from_call_prices(
+        strikes.clone(),
+        fwd,
+        expiry,
+        cs_steep,
+        CarrMadanVolQuoteKind::ShiftedLognormal { shift: 0.02 },
+    )
+    .unwrap();
+    assert!(!cm_cs_steep.arbitrage_free());
+    assert!(cm_cs_steep.call_spread_arbitrage()[0] && cm_cs_steep.call_spread_arbitrage()[1]);
+
+    // 6e. Validation guards.
+    assert!(matches!(
+        CarrMadanMarginalProbability::from_call_prices(
+            vec![0.02, 0.02],
+            fwd,
+            expiry,
+            vec![0.02, 0.02],
+            CarrMadanVolQuoteKind::lognormal(),
+        ),
+        Err(CarrMadanError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        CarrMadanMarginalProbability::from_implied_vols(
+            vec![0.01, 0.02],
+            fwd,
+            0.0,
+            &[0.2, 0.2],
+            CarrMadanVolQuoteKind::lognormal(),
+        ),
+        Err(CarrMadanError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn carr_madan_surface_validates_kls_surface_and_flags_butterfly_and_calendar_violations() {
+    let expiries = vec![0.5, 1.0, 2.0, 5.0];
+    let shift = 0.03;
+    // Varying forward curve across maturities (testing forward-moneyness rays m = (K + s)/(F(T) + s)!).
+    let forwards = vec![0.015, 0.020, 0.028, 0.035];
+    let moneyness = vec![0.5, 0.7, 0.85, 1.0, 1.15, 1.35, 1.6, 2.0];
+
+    // 1. Build a time-homogeneous shifted-lognormal KLS surface (beta = 1 ensures scale-invariant
+    //    normalized call prices C(T, K(m)) / (F(T) + s) are strictly increasing in T!).
+    let cfg = KlsSabrGridConfig {
+        z_steps: 102,
+        t_steps: 35,
+        n_std_dev: 5.0,
+    };
+    let mut call_matrix = Vec::with_capacity(expiries.len());
+    let mut vol_matrix = Vec::with_capacity(expiries.len());
+    for (&tau, &fwd) in expiries.iter().zip(&forwards) {
+        let pde = KlsSabrPdeDensity::try_new(
+            KlsSabrParams {
+                forward: fwd,
+                expiry: tau,
+                alpha: 0.30,
+                beta: 1.0,
+                rho: -0.45,
+                nu: 0.55,
+                shift,
+            },
+            cfg,
+        )
+        .unwrap();
+        let mut row_calls = Vec::with_capacity(moneyness.len());
+        let mut row_vols = Vec::with_capacity(moneyness.len());
+        for &m in &moneyness {
+            let k = m * (fwd + shift) - shift;
+            row_calls.push(pde.call_price(k, 1.0));
+            row_vols.push(pde.implied_shifted_black_vol(k).unwrap());
+        }
+        call_matrix.push(row_calls);
+        vol_matrix.push(row_vols);
+    }
+
+    let surf_calls = CarrMadanSurface::from_moneyness_call_prices(
+        expiries.clone(),
+        forwards.clone(),
+        moneyness.clone(),
+        call_matrix.clone(),
+        CarrMadanVolQuoteKind::ShiftedLognormal { shift },
+    )
+    .unwrap();
+    assert!(
+        surf_calls.surface_arbitrage_free(),
+        "KLS surface must be arbitrage-free:\n{}",
+        surf_calls.arbitrage_summary()
+    );
+    assert!(!surf_calls.has_calendar_arbitrage());
+    assert_eq!(surf_calls.slices().len(), expiries.len());
+    assert!(surf_calls.slices().iter().all(|s| s.arbitrage_free()));
+
+    let surf_vols = CarrMadanSurface::from_moneyness_implied_vols(
+        expiries.clone(),
+        forwards.clone(),
+        moneyness.clone(),
+        &vol_matrix,
+        CarrMadanVolQuoteKind::ShiftedLognormal { shift },
+    )
+    .unwrap();
+    assert!(
+        surf_vols.surface_arbitrage_free(),
+        "KLS implied-vol surface must be arbitrage-free:\n{}",
+        surf_vols.arbitrage_summary()
+    );
+
+    // 2. Also test common absolute strike grid with KLS constant forward (beta = 0.2 stressed!).
+    let common_strikes: Vec<f64> = (1..=14).map(|i| -0.02 + i as f64 * 0.007).collect();
+    let const_fwds = vec![0.02; expiries.len()];
+    let mut stressed_kls_calls = Vec::with_capacity(expiries.len());
+    for &tau in &expiries {
+        let pde = KlsSabrPdeDensity::try_new(
+            KlsSabrParams {
+                forward: 0.02,
+                expiry: tau,
+                alpha: 0.045,
+                beta: 0.2,
+                rho: -0.65,
+                nu: 0.95,
+                shift,
+            },
+            cfg,
+        )
+        .unwrap();
+        stressed_kls_calls.push(
+            common_strikes
+                .iter()
+                .map(|&k| pde.call_price(k, 1.0))
+                .collect(),
+        );
+    }
+    let surf_stressed_kls = CarrMadanSurface::from_call_prices(
+        expiries.clone(),
+        const_fwds,
+        common_strikes.clone(),
+        stressed_kls_calls,
+        CarrMadanVolQuoteKind::ShiftedLognormal { shift },
+    )
+    .unwrap();
+    assert!(
+        surf_stressed_kls.surface_arbitrage_free(),
+        "Stressed multi-maturity KLS surface must be completely arbitrage-free:\n{}",
+        surf_stressed_kls.arbitrage_summary()
+    );
+
+    // 3. Synthetic butterfly-violating surface (valid calendar, broken butterfly on maturity index 1).
+    let mut bfly_calls = call_matrix.clone();
+    bfly_calls[1][3] += 0.0025;
+    let surf_bfly = CarrMadanSurface::from_moneyness_call_prices(
+        expiries.clone(),
+        forwards.clone(),
+        moneyness.clone(),
+        bfly_calls,
+        CarrMadanVolQuoteKind::ShiftedLognormal { shift },
+    )
+    .unwrap();
+    assert!(!surf_bfly.surface_arbitrage_free());
+    assert!(!surf_bfly.slices()[1].arbitrage_free());
+    assert!(surf_bfly.butterfly_arbitrage_flags()[1][3]);
+    assert!(surf_bfly.slices()[0].arbitrage_free());
+
+    // 4. Synthetic calendar-violating surface: EVERY single maturity slice is strictly arbitrage-free
+    //    (flat shifted-Black smile per maturity), but T_2 has lower total variance than T_1!
+    let cal_vols = vec![
+        vec![0.32; moneyness.len()], // T = 0.5, total var = 0.0512
+        vec![0.40; moneyness.len()], // T = 1.0, total var = 0.1600
+        vec![0.24; moneyness.len()], // T = 2.0, total var = 0.1152 < 0.1600 -> calendar arb!
+        vec![0.30; moneyness.len()], // T = 5.0, total var = 0.4500
+    ];
+    let surf_cal = CarrMadanSurface::from_moneyness_implied_vols(
+        expiries.clone(),
+        forwards.clone(),
+        moneyness.clone(),
+        &cal_vols,
+        CarrMadanVolQuoteKind::ShiftedLognormal { shift },
+    )
+    .unwrap();
+    assert!(
+        surf_cal.slices().iter().all(|s| s.arbitrage_free()),
+        "each individual slice is arbitrage-free"
+    );
+    assert!(surf_cal.has_calendar_arbitrage());
+    assert!(!surf_cal.surface_arbitrage_free());
+    assert!(surf_cal.calendar_arbitrage_flags()[1].iter().all(|&f| f));
+    assert!(surf_cal.calendar_arbitrage_flags()[2].iter().all(|&f| f));
+    assert!(surf_cal.calendar_arbitrage_flags()[0].iter().all(|&f| !f));
+    assert!(surf_cal.calendar_arbitrage_flags()[3].iter().all(|&f| !f));
+    assert!(surf_cal.arbitrage_summary().contains('4'));
+
+    // 5. Normal (Bachelier) surface calendar violation along additive forward-moneyness rays K - F(T).
+    let norm_m = vec![-0.02, -0.01, 0.0, 0.01, 0.02];
+    let norm_vols_cal_bad = vec![
+        vec![0.015; norm_m.len()], // T = 0.5, total var = 1.125e-4
+        vec![0.008; norm_m.len()], // T = 1.0, total var = 6.4e-5 < 1.125e-4 -> calendar arb!
+    ];
+    let surf_norm_bad = CarrMadanSurface::from_moneyness_implied_vols(
+        vec![0.5, 1.0],
+        vec![0.01, 0.018],
+        norm_m,
+        &norm_vols_cal_bad,
+        CarrMadanVolQuoteKind::Normal,
+    )
+    .unwrap();
+    assert!(surf_norm_bad.slices().iter().all(|s| s.arbitrage_free()));
+    assert!(surf_norm_bad.has_calendar_arbitrage());
+    assert!(!surf_norm_bad.surface_arbitrage_free());
+
+    // 6. Common-strike surface with varying forwards still catches calendar arbitrage via ray interpolation.
+    let abs_strikes = vec![0.0, 0.01, 0.02, 0.03, 0.04, 0.05];
+    let surf_abs_bad = CarrMadanSurface::from_implied_vols(
+        vec![0.5, 1.0],
+        vec![0.02, 0.025],
+        abs_strikes,
+        &[vec![0.45; 6], vec![0.20; 6]],
+        CarrMadanVolQuoteKind::ShiftedLognormal { shift },
+    )
+    .unwrap();
+    assert!(surf_abs_bad.slices().iter().all(|s| s.arbitrage_free()));
+    assert!(surf_abs_bad.has_calendar_arbitrage());
+    assert!(!surf_abs_bad.surface_arbitrage_free());
+
+    // 7. Surface input validation errors (non-increasing expiries, mismatched rows).
+    assert!(matches!(
+        CarrMadanSurface::from_call_prices(
+            vec![1.0, 0.5],
+            vec![0.02, 0.02],
+            common_strikes,
+            vec![vec![0.01; 14], vec![0.01; 14]],
+            CarrMadanVolQuoteKind::ShiftedLognormal { shift },
+        ),
+        Err(CarrMadanError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn kls_grid_resolution_stress_and_boundary_beta_nu_ad_limits() {
+    // 1. Verify mass/martingale/positivity conservation across extreme (z_steps, t_steps) ratios,
+    //    including t_steps = 1 with fine z_steps = 202 and absorbing normal SABR (beta = 0, shift = 0).
+    let stress_params = [
+        KlsSabrParams {
+            forward: 0.03,
+            expiry: 10.0,
+            alpha: 0.05,
+            beta: 0.2,
+            rho: -0.75,
+            nu: 1.1,
+            shift: 0.0,
+        },
+        KlsSabrParams {
+            forward: 0.03,
+            expiry: 2.0,
+            alpha: 0.02,
+            beta: 0.0,
+            rho: -0.4,
+            nu: 0.6,
+            shift: 0.0,
+        },
+        KlsSabrParams {
+            forward: 0.001,
+            expiry: 5.0,
+            alpha: 0.05,
+            beta: 0.2,
+            rho: -0.75,
+            nu: 1.1,
+            shift: 0.0, // forward very close to absorbing boundary 0!
+        },
+    ];
+    for params in stress_params {
+        for &(z_steps, t_steps) in &[(22, 1), (102, 2), (202, 5), (202, 40)] {
+            let pde = KlsSabrPdeDensity::try_new(
+                params,
+                KlsSabrGridConfig {
+                    z_steps,
+                    t_steps,
+                    n_std_dev: 5.0,
+                },
+            )
+            .unwrap();
+            let (pl, pr) = pde.boundary_probs();
+            assert!(pl >= 0.0 && pr >= 0.0);
+            assert!(pde.probability_masses().iter().all(|&q| q >= 0.0));
+            assert_close(
+                pde.total_probability(),
+                1.0,
+                1e-12,
+                &format!(
+                    "mass conservation beta={} z={z_steps} t={t_steps}",
+                    params.beta
+                ),
+            );
+            assert_close(
+                pde.numerical_forward(),
+                params.forward,
+                1e-10,
+                &format!(
+                    "martingale conservation beta={} z={z_steps} t={t_steps}",
+                    params.beta
+                ),
+            );
+        }
+    }
+
+    // 2. Verify AD call_price sensitivities on the symmetric (-z_sym) branch AND right at nu = 0, beta = 1.
+    let cfg = KlsSabrGridConfig {
+        z_steps: 42,
+        t_steps: 14,
+        n_std_dev: 4.5,
+    };
+    let f0 = 0.04;
+    let alpha0 = 0.25;
+    let rho0 = -0.3;
+    let nu0 = 0.0;
+    let tau0 = 0.5;
+    let strike = 0.045;
+
+    let p_d1 = [
+        Dual::<4>::variable(f0, 0),
+        Dual::<4>::variable(alpha0, 1),
+        Dual::<4>::variable(rho0, 2),
+        Dual::<4>::variable(nu0, 3),
+    ];
+    let pde_d1 = KlsSabrPdeDensity::try_new(
+        KlsSabrParams {
+            forward: p_d1[0],
+            expiry: Dual::from_f64(tau0),
+            alpha: p_d1[1],
+            beta: Dual::from_f64(1.0),
+            rho: p_d1[2],
+            nu: p_d1[3],
+            shift: Dual::from_f64(0.0),
+        },
+        cfg,
+    )
+    .unwrap();
+    let c_d1 = pde_d1.call_price(Dual::from_f64(strike), Dual::from_f64(1.0));
+    assert!(
+        c_d1.all_lanes_finite(),
+        "nu=0, beta=1 AD lanes must be finite"
+    );
+
+    let eval_p = |f: f64, a: f64, r: f64, n: f64| -> f64 {
+        KlsSabrPdeDensity::try_new(
+            KlsSabrParams {
+                forward: f,
+                expiry: tau0,
+                alpha: a,
+                beta: 1.0,
+                rho: r,
+                nu: n,
+                shift: 0.0,
+            },
+            cfg,
+        )
+        .unwrap()
+        .call_price(strike, 1.0)
+    };
+    let eps = 1e-6;
+    assert_close(
+        c_d1.d[0],
+        fd2_first(|f| eval_p(f, alpha0, rho0, nu0), f0, eps),
+        5e-6,
+        "nu=0 beta=1 dC/dF",
+    );
+    assert_close(
+        c_d1.d[1],
+        fd2_first(|a| eval_p(f0, a, rho0, nu0), alpha0, eps),
+        5e-6,
+        "nu=0 beta=1 dC/dalpha",
+    );
+    // Right-sided 2nd-order FD for dC/dnu at nu = 0:
+    let dnu_fd = (-3.0 * eval_p(f0, alpha0, rho0, 0.0) + 4.0 * eval_p(f0, alpha0, rho0, eps)
+        - eval_p(f0, alpha0, rho0, 2.0 * eps))
+        / (2.0 * eps);
+    assert_close(
+        c_d1.d[3],
+        dnu_fd,
+        5e-6 * (1.0 + dnu_fd.abs()),
+        "nu=0 beta=1 right dC/dnu",
+    );
+
+    // Boundary F = -shift at beta = 1.0 (with Dual beta lane and nu = 0) produces -inf without NaN lanes.
+    let p_b1 = KlsSabrParams {
+        forward: Dual::<1>::from_f64(0.03),
+        expiry: Dual::<1>::one(),
+        alpha: Dual::<1>::from_f64(0.20),
+        beta: Dual::<1>::variable(1.0, 0),
+        rho: Dual::<1>::zero(),
+        nu: Dual::<1>::zero(),
+        shift: Dual::<1>::from_f64(0.02),
+    };
+    let pde_b1 = KlsSabrPdeDensity::try_new(p_b1, cfg).unwrap();
+    let y_bd = pde_b1.y_of_f(Dual::<1>::from_f64(-0.02));
+    let z_bd = pde_b1.z_of_f(Dual::<1>::from_f64(-0.02));
+    assert!(y_bd.val() == f64::NEG_INFINITY && !y_bd.d[0].is_nan());
+    assert!(z_bd.val() == f64::NEG_INFINITY && !z_bd.d[0].is_nan());
+}

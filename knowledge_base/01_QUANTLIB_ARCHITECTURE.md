@@ -16,11 +16,19 @@ models, stochastic processes and engines. Finite-difference pricing separates
 meshers, operators, boundary/step conditions and splitting schemes. At the
 institutional risk layer, `OREAnalytics` cleanly separates portfolio analytics
 (CRIF-based ISDA SIMM and IM Schedule, CSA collateral accounts, netting-set XVA
-allocation, computation-graph AAD XVA, zero-to-par sensitivity conversion,
-Taylor P&L explain, and VaR/ES/SIMM backtesting) from product pricers, while
-`QuantExt` and `Strata` keep regional and structured conventions explicit
-(ANBIMA Business/252 CDI compounding, Deliverable Swap Future receiver-swap
-normalization, multi-leg notice periods, and bond TRS/repo settlement lags).
+allocation, regression and Delta-Gamma VaR Dynamic Initial Margin, stochastic-credit
+wrong-way-risk XVA, multi-rating credit migration, computation-graph AAD XVA,
+zero-to-par sensitivity conversion, EWMA historical scenario generation, par-to-zero
+stress conversion, constituent credit-index CS01/JTD decomposition, Taylor P&L
+explain, and VaR/ES/SIMM backtesting) from product pricers, while `QuantExt` and
+`Strata` keep regional, cross-asset, and structured conventions explicit
+(Jarrow–Yildirim 2F inflation and shifted CIR++ credit with factor projection, KLS
+shifted-SABR PDE densities and Carr–Madan static-arbitrage checks, ANBIMA
+Business/252 CDI compounding, Deliverable Swap Future receiver-swap normalization,
+arithmetic-average OIS `rate_cutoff` lock-out, weekly Wednesday SIFMA/BMA resets,
+front-end-protected credit index options, seasoned commodity APO/spread/swaption
+schedules, path-dependent accumulator/TARF redemption caps, multi-leg notice
+periods, and bond TRS/repo settlement lags).
 
 ## State and dispatch
 
@@ -41,9 +49,10 @@ normalization, multi-leg notice periods, and bond TRS/repo settlement lags).
   can reduce indirection in repeated pricing, at the cost of additional lowering
   logic and carefully maintained event/convention contracts.
 - Monolithic translation units slow incremental compilation and obscure domain
-  ownership. Keeping Rust source files modularized below 7,000 lines across
-  focused domain submodules (e.g., collateral/WWR, execution, econometrics,
-  macro asset pricing, and convertible analytics) preserves clear module
+  ownership. Keeping Rust `src/` files modularized below 6,000 lines across
+  focused domain submodules (including `allocation/*`, `risk_measures/*`,
+  `afv/*`, `clause_redemption_reset/*`, and `relative_value/*`, alongside
+  collateral/WWR, execution, and econometrics modules) preserves clear module
   boundaries, while fallible `<T: Real>` kernels guard active AD tape state
   with `TapeScope::rollback_on_err`.
 

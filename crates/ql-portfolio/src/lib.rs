@@ -48,3 +48,6 @@ pub use par_sensitivity_and_pnl::*;
 
 pub mod market_risk_backtest;
 pub use market_risk_backtest::*;
+
+pub mod scenario_and_par_stress;
+pub use scenario_and_par_stress::*;

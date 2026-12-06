@@ -1754,3 +1754,6 @@ pub use dated_cds_engines::*;
 
 pub mod rpa_and_cls;
 pub use rpa_and_cls::*;
+
+pub mod index_cds_and_decomposition;
+pub use index_cds_and_decomposition::*;

@@ -6,12 +6,14 @@ pub mod calibration;
 pub mod fx_eq_com;
 mod fx_vega_par;
 pub mod inf_cr;
+pub mod jy_and_cirpp;
 pub mod lgm1f;
 
 pub use calibration::*;
 pub use fx_eq_com::*;
 pub use fx_vega_par::*;
 pub use inf_cr::*;
+pub use jy_and_cirpp::*;
 pub use lgm1f::*;
 
 use crate::HwBondOptionError;
