@@ -450,6 +450,1988 @@ mod portfolio_suite {
 mod risk_measures_suite {
     use ql_portfolio::*;
 
+    fn quadratic(
+        a: f64,
+        b: f64,
+        sigma: f64,
+        x: f64,
+        c: f64,
+    ) -> GlassermanImportanceSamplingVaRSpec<f64> {
+        GlassermanImportanceSamplingVaRSpec {
+            portfolio_linear_delta_exposure_a: a,
+            portfolio_quadratic_gamma_exposure_b: b,
+            idiosyncratic_noise_volatility_sigma_e: sigma,
+            tail_loss_threshold_x: x,
+            constant_loss_drift_c0: c,
+            confidence_level_alpha: 0.99,
+            effective_sample_paths_n: 1000.,
+        }
+    }
+
+    #[test]
+    fn quadratic_tilt_matches_normal_density_ratios_at_any_cash_scale() {
+        // At unit scale θ=1 gives Z ~ N(-4, 2), ε ~ N(1, 1) and E[L]=14.
+        for k in [1., 1e-200, 1e200] {
+            let t = quadratic(-2. * k, 0.25 * k, k, 14. * k, 0.5 * k)
+                .try_quadratic_tilt()
+                .unwrap();
+            assert!((t.theta() * k - 1.).abs() < 1e-14);
+            assert!((t.factor_mean() + 4.).abs() < 1e-14);
+            assert!((t.factor_std_dev() - 2_f64.sqrt()).abs() < 1e-14);
+            assert!((t.noise_mean() - 1.).abs() < 1e-14);
+            for (z, e) in [(-2., -1.), (0., 2.), (1., 1.), (0., 0.)] {
+                let factor = 2_f64.sqrt() * z - 4.;
+                let noise = e + 1.;
+                let loss = -2. * factor + 0.25 * factor * factor + noise + 0.5;
+                let draw = t.try_repricing_draw(z, e).unwrap();
+                let log_ratio =
+                    0.5 * (2_f64.ln() + z * z + e * e - factor * factor - noise * noise);
+                assert!((draw.factor - factor).abs() < 1e-14);
+                assert!((draw.noise - noise).abs() < 1e-14);
+                assert!((draw.log_likelihood_ratio - log_ratio).abs() < 2e-14);
+                let weight = t.try_contribution(z, e).unwrap();
+                assert!(weight <= t.log_weight_bound().exp());
+                if loss > 14. {
+                    assert!((weight.ln() - log_ratio).abs() < 2e-14);
+                } else {
+                    assert_eq!(weight, 0.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quadratic_repricing_keeps_unconditional_likelihood_at_extreme_scales() {
+        // The proxy misses at z=0, yet another loss can exceed its threshold.
+        // Here the proposal variance is 2^1024 and its SD is representable.
+        let pole = quadratic(0., 0.25, 0., 2_f64.powi(1022), 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        let draw = pole.try_repricing_draw(0., -2.).unwrap();
+        assert_eq!(pole.try_contribution(0., -2.), Ok(0.));
+        assert_eq!(draw.log_likelihood_ratio, 512. * std::f64::consts::LN_2);
+        assert!(draw.log_likelihood_ratio > pole.log_weight_bound());
+        assert_eq!(
+            pole.try_repricing_draw(1., 0.).unwrap().factor,
+            2_f64.powi(512)
+        );
+        assert_eq!(
+            pole.try_repricing_draw(2., 0.),
+            Err(QuadraticTiltError::NumericalFailure)
+        );
+        assert_eq!(
+            pole.try_repricing_draw(0., f64::NAN),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+
+        // The transformed coordinate rounds to the input. Its log ratio is nonzero.
+        for (a, sigma, z, e) in [
+            (1., 0., 2_f64.powi(1023), 0.),
+            (0., 1., 0., 2_f64.powi(1023)),
+        ] {
+            let t = quadratic(a, 0., sigma, f64::from_bits(1), 0.)
+                .try_quadratic_tilt()
+                .unwrap();
+            let draw = t.try_repricing_draw(z, e).unwrap();
+            assert_eq!(draw.log_likelihood_ratio, -2_f64.powi(-51));
+        }
+        let t = quadratic(0., 1., 0., 1., -2_f64.powi(-200))
+            .try_quadratic_tilt()
+            .unwrap();
+        assert_eq!(
+            t.try_repricing_draw(1., 0.).unwrap().log_likelihood_ratio,
+            -2_f64.powi(-402)
+        );
+        let t = quadratic(0., 1e-200, 1e128, 1e128, 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        assert!(
+            (t.try_repricing_draw(1e164, -0.5)
+                .unwrap()
+                .log_likelihood_ratio
+                + 1.)
+                .abs()
+                < 1e-14
+        );
+    }
+
+    #[test]
+    fn quadratic_tilt_linear_central_and_strict_threshold_limits() {
+        let t = quadratic(3., 0., 4., 25., 0.).try_quadratic_tilt().unwrap();
+        assert_eq!(
+            (t.theta(), t.factor_std_dev(), t.log_weight_bound()),
+            (1., 1., -12.5)
+        );
+        assert_eq!(t.try_log_contribution(4., -3.), Ok(f64::NEG_INFINITY));
+        assert_eq!(t.try_log_contribution(1., 0.), Ok(-15.5));
+        let tie = quadratic(3., 0., 1., 1., 0.).try_quadratic_tilt().unwrap();
+        assert_eq!(tie.try_contribution(-1., 3.), Ok(0.));
+        // The linear excess is ε, but separately rounded products tie.
+        let eps = f64::EPSILON;
+        assert!(tie.try_contribution(1. + 3. * eps, -3. - 8. * eps).unwrap() > 0.);
+        let spread = quadratic(1e300, 0., 1e-100, 1e300, 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        assert_eq!(spread.try_log_contribution(0., 1.), Ok(-0.5));
+        // b/σ underflows but b z² and σ ε have the same order of magnitude.
+        let disparate = quadratic(0., 1e-200, 1e128, 1e128, 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        assert!((disparate.try_log_contribution(1e164, -0.5).unwrap() + 1.).abs() < 1e-14);
+        let tiny = quadratic(1., 0., 0., f64::from_bits(1), 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        assert_eq!(tiny.try_contribution(0.25, 0.), Ok(1.));
+        let small = quadratic(0.75, 0., 0.75, f64::from_bits(1), 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        assert_eq!(
+            small.try_log_contribution(2_f64.powi(1023), 0.),
+            Ok(-2_f64.powi(-50) / 3.)
+        );
+        // Here L−x = 8z + 2(z²−1) + ε. The two large products round
+        // differently if computed independently in binary64.
+        let mixed = quadratic(1., 0.5, 1., 10.25, 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        let delta = 2_f64.powi(-25);
+        let e = -8. + 12. * delta - 2. * delta * delta;
+        assert_eq!(mixed.try_contribution(-5. + delta, e), Ok(0.));
+        assert!(mixed.try_contribution(-5. + delta, e.next_up()).unwrap() > 0.);
+        // A dyadic root has v=1.5². At z=−2 the two factor terms cancel.
+        let dyadic = quadratic(0.5, 0.5, 1.5, 2.8828125, 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        assert_eq!(dyadic.try_contribution(-2., 0.), Ok(0.));
+        assert!(dyadic.try_contribution(-2., f64::from_bits(1)).unwrap() > 0.);
+    }
+
+    #[test]
+    fn quadratic_tilt_near_the_mean_and_the_pole() {
+        let central = quadratic(0., 2., 0., 8., 0.).try_quadratic_tilt().unwrap();
+        assert_eq!(central.theta(), 0.1875);
+        assert_eq!(central.factor_std_dev(), 2.);
+        assert_eq!(central.try_contribution(-1., 1.), Ok(0.));
+        assert_eq!(
+            central.try_contribution(2., 0.),
+            central.try_contribution(-2., 0.)
+        );
+        let drift = quadratic(0., 1., 0., 1., -2_f64.powi(-200))
+            .try_quadratic_tilt()
+            .unwrap();
+        assert_eq!(drift.theta(), 2_f64.powi(-201));
+        let big = quadratic(0., 2_f64.powi(1022), 0., 2_f64.powi(1023), 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        assert_eq!(big.theta(), f64::MIN_POSITIVE / 4.);
+        assert!((big.log_weight_bound() - 0.5 * (2_f64.ln() - 1.)).abs() < 1e-15);
+        let near = quadratic(0., 1., 0., 1. + 2_f64.powi(-30), 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        assert!((near.log_weight_bound() / (-2_f64.powi(-62)) - 1.).abs() < 1e-9);
+        let pole = quadratic(0., 2_f64.powi(-150), 1., 2_f64.powi(149), 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        assert!((pole.factor_std_dev() / 2_f64.powf(74.75) - 1.).abs() < 1e-14);
+        let rare = quadratic(1., 0., 0., 40., 0.).try_quadratic_tilt().unwrap();
+        assert_eq!(rare.try_log_contribution(0.25, 0.), Ok(-810.));
+        assert_eq!(rare.try_contribution(0.25, 0.), Ok(0.));
+        assert!(rare.try_contribution(f64::NAN, 0.).is_err());
+        for s in [
+            quadratic(0., 0., 0., 1., 0.),
+            quadratic(1., -0.1, 0., 1., 0.),
+            quadratic(1., 0., -0.1, 1., 0.),
+            quadratic(1., 0.25, 1., 1., 0.75),
+            quadratic(1., 0., 0., f64::INFINITY, 0.),
+        ] {
+            assert!(s.try_quadratic_tilt().is_err());
+        }
+    }
+
+    #[test]
+    fn quadratic_tilt_small_t_contour_retains_full_relative_accuracy() {
+        // Exact t = 2^-32, z = 1 - 2^-33, eps = 0 sits right on log(dP/dQ) ~ 0,
+        // where -trace and -(t z^2 - t) cancel the leading t^2 term.
+        let t = 2_f64.powi(-32);
+        let tilt = quadratic(0., 1., 0., 1., -2. * t)
+            .try_quadratic_tilt()
+            .unwrap();
+        let draw = tilt.try_repricing_draw(1. - 0.5 * t, 0.).unwrap();
+        let exact = (13. / 12. - 2. * t + 3.2 * t * t) * t * t * t;
+        assert!(
+            ((draw.log_likelihood_ratio - exact) / exact).abs() < 1e-15,
+            "got {:e}, exact {:e}",
+            draw.log_likelihood_ratio,
+            exact
+        );
+        let mix =
+            GaussianQuadraticMixture::from_components(&[(0.5, None), (0.5, Some(tilt))]).unwrap();
+        let mix_draw = mix.try_component_draw(1, 1. - 0.5 * t, 0.).unwrap();
+        let expected_mix = 0.5 * exact;
+        assert!(
+            ((mix_draw.log_likelihood_ratio - expected_mix) / expected_mix).abs() < 1e-14,
+            "mix got {:e}, expected {:e}",
+            mix_draw.log_likelihood_ratio,
+            expected_mix
+        );
+    }
+
+    #[test]
+    fn quadratic_mixture_integrates_two_tail_and_smooth_payoff_in_2d() {
+        use ql_math::{norm_cdf, norm_pdf, quadrature::gauss_legendre};
+
+        let upside = quadratic(0.8, 0.25, 0.6, 3.2, 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        let downside = quadratic(-0.9, 0.2, 0.4, 2.8, 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        assert!(upside.factor_std_dev() > 1. && upside.factor_mean() > 0.);
+        assert!(downside.factor_std_dev() > 1. && downside.factor_mean() < 0.);
+
+        let weights = [0.2, 0.5, 0.3];
+        let mix = GaussianQuadraticMixture::from_components(&[
+            (weights[0], None),
+            (weights[1], Some(upside)),
+            (weights[2], Some(downside)),
+        ])
+        .unwrap();
+        assert_eq!(mix.len(), 3);
+        assert!(!mix.is_empty());
+
+        let (u_hi, u_lo) = (1.75, -1.35);
+        let payoff = |z: f64, e: f64| {
+            let mut y = 0.3 * (0.15 * z - 0.2 * e).exp() * (1. + 0.5 * z * e);
+            if z > u_hi {
+                y += 1.5 * (0.2 * z + 0.15 * e).exp();
+            }
+            if z < u_lo {
+                y += (2. - 0.4 * z) * (-0.25 * e).exp();
+            }
+            y
+        };
+        let exact = 1.5 * (0.5 * (0.2_f64.powi(2) + 0.15_f64.powi(2))).exp() * norm_cdf(0.2 - u_hi)
+            + (2. * norm_cdf(u_lo) + 0.4 * norm_pdf(u_lo)) * (0.5 * 0.25_f64.powi(2)).exp()
+            + 0.3 * (1. + 0.5 * 0.15 * -0.2) * (0.5 * (0.15_f64.powi(2) + 0.2_f64.powi(2))).exp();
+
+        let gl = gauss_legendre(32);
+        let panel_nodes = |splits: &[f64]| -> Vec<(f64, f64)> {
+            let mut pts = Vec::new();
+            for win in splits.windows(2) {
+                let (a, b) = (win[0], win[1]);
+                if b - a < 1e-12 {
+                    continue;
+                }
+                let mid = 0.5 * (a + b);
+                let half = 0.5 * (b - a);
+                for (&x, &w) in gl.nodes().iter().zip(gl.weights()) {
+                    let t = mid + half * x;
+                    pts.push((t, half * w * norm_pdf(t)));
+                }
+            }
+            pts
+        };
+        let eps_pts = panel_nodes(&[-10., -4., 0., 4., 10.]);
+        let component_params = [
+            (0., 1.),
+            (upside.factor_mean(), upside.factor_std_dev()),
+            (downside.factor_mean(), downside.factor_std_dev()),
+        ];
+
+        // 1. Weighted component draws match E_P[payoff].
+        let mut by_component = 0.;
+        let total_w: f64 = weights.iter().sum();
+        for (i, &(m, sd)) in component_params.iter().enumerate() {
+            let mut splits = vec![-10., -5., -2., 0., 2., 5., 10.];
+            for u in [u_lo, u_hi] {
+                let z_cut = (u - m) / sd;
+                if z_cut > -10. && z_cut < 10. {
+                    splits.push(z_cut);
+                }
+            }
+            splits.sort_by(f64::total_cmp);
+            let z_pts = panel_nodes(&splits);
+            let mut comp_int = 0.;
+            for &(z, wz) in &z_pts {
+                for &(e, we) in &eps_pts {
+                    let draw = mix.try_component_draw(i, z, e).unwrap();
+                    comp_int +=
+                        wz * we * draw.log_likelihood_ratio.exp() * payoff(draw.factor, draw.noise);
+                }
+            }
+            by_component += (weights[i] / total_w) * comp_int;
+        }
+        assert!(
+            (by_component - exact).abs() < 1e-13,
+            "component integral {by_component:.16} vs exact {exact:.16}"
+        );
+
+        // 2. Shared-shock try_evaluate matches E_P[payoff].
+        let mut all_splits = vec![-10., -5., -2., 0., 2., 5., 10.];
+        for &(m, sd) in &component_params {
+            for u in [u_lo, u_hi] {
+                let z_cut = (u - m) / sd;
+                if z_cut > -10. && z_cut < 10. {
+                    all_splits.push(z_cut);
+                }
+            }
+        }
+        all_splits.sort_by(f64::total_cmp);
+        let z_pts = panel_nodes(&all_splits);
+        let mut evaluated = 0.;
+        for &(z, wz) in &z_pts {
+            for &(e, we) in &eps_pts {
+                let val = mix
+                    .try_evaluate(z, e, |f, n| Ok::<f64, QuadraticTiltError>(payoff(f, n)))
+                    .unwrap();
+                evaluated += wz * we * val;
+            }
+        }
+        assert!(
+            (evaluated - exact).abs() < 1e-13,
+            "try_evaluate integral {evaluated:.16} vs exact {exact:.16}"
+        );
+    }
+
+    #[test]
+    fn quadratic_mixture_defensive_bound_and_multi_none_aggregation() {
+        let up = quadratic(1.5, 0.2, 0.5, 6., 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        let down = quadratic(-1.2, 0., 0.3, 4., 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+
+        let no_def =
+            GaussianQuadraticMixture::from_components(&[(0.6, Some(up)), (0.4, Some(down))])
+                .unwrap();
+        assert_eq!(no_def.defensive_log_weight_bound(), None);
+
+        // Multiple None components aggregate into a single original-law mass.
+        let def = GaussianQuadraticMixture::from_components(&[
+            (0.10, None),
+            (0.65, Some(up)),
+            (0.25, None),
+        ])
+        .unwrap();
+        let bound = def.defensive_log_weight_bound().unwrap();
+        assert!((bound - (1. / 0.35_f64).ln()).abs() < 1e-15);
+
+        for i in 0..def.len() {
+            for (z, e) in [
+                (-100., -50.),
+                (-10., 0.),
+                (0., 0.),
+                (5., -8.),
+                (50., 50.),
+                (-1e6, 1e6),
+            ] {
+                let draw = def.try_component_draw(i, z, e).unwrap();
+                assert!(
+                    draw.log_likelihood_ratio <= bound + 1e-15,
+                    "i={i} z={z} e={e}: {} > {bound}",
+                    draw.log_likelihood_ratio
+                );
+            }
+        }
+        // Deep in the opposite noise tail (unit variance, n > 0), q_up/p -> 0 so log(dP/dQ_mix) -> bound.
+        let deep = def.try_component_draw(0, 0., -100.).unwrap();
+        assert!((deep.log_likelihood_ratio - bound).abs() < 1e-15);
+    }
+
+    #[test]
+    fn quadratic_mixture_extreme_scales_poles_subnormals_and_errors() {
+        let tilt = quadratic(-2., 0.25, 1., 14., 0.5)
+            .try_quadratic_tilt()
+            .unwrap();
+        let unit_mix =
+            GaussianQuadraticMixture::from_components(&[(1., None), (1., Some(tilt))]).unwrap();
+        let huge_mix =
+            GaussianQuadraticMixture::from_components(&[(f64::MAX, None), (f64::MAX, Some(tilt))])
+                .unwrap();
+        assert_eq!(
+            huge_mix.defensive_log_weight_bound(),
+            Some(std::f64::consts::LN_2)
+        );
+        for i in 0..2 {
+            let d1 = unit_mix.try_component_draw(i, 0.75, -0.5).unwrap();
+            let d2 = huge_mix.try_component_draw(i, 0.75, -0.5).unwrap();
+            assert_eq!(d1.factor, d2.factor);
+            assert_eq!(d1.noise, d2.noise);
+            assert!((d1.log_likelihood_ratio - d2.log_likelihood_ratio).abs() < 1e-15);
+        }
+        let e1 = unit_mix
+            .try_evaluate(0.75, -0.5, |f, n| Ok::<f64, QuadraticTiltError>(f * f + n))
+            .unwrap();
+        let e2 = huge_mix
+            .try_evaluate(0.75, -0.5, |f, n| Ok::<f64, QuadraticTiltError>(f * f + n))
+            .unwrap();
+        assert!((e1 - e2).abs() < 1e-15);
+
+        // Near-pole variance 2^1024 (sd = 2^512) mixed with None, evaluated from both components.
+        let pole = quadratic(0., 0.25, 0., 2_f64.powi(1022), 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        let pole_mix =
+            GaussianQuadraticMixture::from_components(&[(0.5, None), (0.5, Some(pole))]).unwrap();
+        let d_none_0 = pole_mix.try_component_draw(0, 0., 0.).unwrap();
+        assert!((d_none_0.log_likelihood_ratio - std::f64::consts::LN_2).abs() < 1e-15);
+        let d_pole_0 = pole_mix.try_component_draw(1, 0., -2.).unwrap();
+        assert!((d_pole_0.log_likelihood_ratio - std::f64::consts::LN_2).abs() < 1e-15);
+        // Same physical point Z = 2^512 reached from component 0 (z = 2^512) and component 1 (z = 1).
+        let d_none_far = pole_mix.try_component_draw(0, 2_f64.powi(512), 0.).unwrap();
+        let d_pole_one = pole_mix.try_component_draw(1, 1., 0.).unwrap();
+        assert_eq!(d_none_far.factor, 2_f64.powi(512));
+        assert_eq!(d_pole_one.factor, 2_f64.powi(512));
+        assert_eq!(
+            d_none_far.log_likelihood_ratio,
+            d_pole_one.log_likelihood_ratio
+        );
+        assert_eq!(
+            pole_mix.try_component_draw(1, 2., 0.),
+            Err(QuadraticTiltError::NumericalFailure)
+        );
+        let pole_eval = pole_mix
+            .try_evaluate(1., 0., |_, _| Ok::<f64, QuadraticTiltError>(1.))
+            .unwrap();
+        assert!((pole_eval - 1.).abs() < 1e-15);
+
+        // Subnormal shift mixed with None at z = 2^1023 retains exact log ratio from both components.
+        for (a, sigma, z, e) in [
+            (1., 0., 2_f64.powi(1023), 0.),
+            (0., 1., 0., 2_f64.powi(1023)),
+        ] {
+            let sub = quadratic(a, 0., sigma, f64::from_bits(1), 0.)
+                .try_quadratic_tilt()
+                .unwrap();
+            let sub_mix =
+                GaussianQuadraticMixture::from_components(&[(0.5, None), (0.5, Some(sub))])
+                    .unwrap();
+            for i in 0..2 {
+                let d = sub_mix.try_component_draw(i, z, e).unwrap();
+                assert_eq!(d.log_likelihood_ratio, -2_f64.powi(-52));
+            }
+        }
+
+        // Callback ordering, zero short-circuit, custom error propagation, and input validation.
+        #[derive(Debug, PartialEq)]
+        enum CustomErr {
+            Tilt(QuadraticTiltError),
+            Boom(usize),
+        }
+        impl From<QuadraticTiltError> for CustomErr {
+            fn from(err: QuadraticTiltError) -> Self {
+                Self::Tilt(err)
+            }
+        }
+        let mut seen = Vec::new();
+        let val = unit_mix
+            .try_evaluate(1., 2., |f, n| {
+                seen.push((f, n));
+                Ok::<f64, CustomErr>(if seen.len() == 1 { 0. } else { 1. })
+            })
+            .unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], (1., 2.));
+        let d1 = unit_mix.try_component_draw(1, 1., 2.).unwrap();
+        assert_eq!(seen[1], (d1.factor, d1.noise));
+        assert!((val - 0.5 * d1.log_likelihood_ratio.exp()).abs() < 1e-15);
+
+        let mut calls = 0;
+        let err = unit_mix.try_evaluate(0., 0., |_, _| {
+            calls += 1;
+            if calls == 1 {
+                Err(CustomErr::Boom(calls))
+            } else {
+                Ok(1.)
+            }
+        });
+        assert_eq!(err, Err(CustomErr::Boom(1)));
+        assert_eq!(calls, 1);
+
+        assert_eq!(
+            unit_mix.try_evaluate(0., 0., |_, _| Ok::<f64, CustomErr>(f64::NAN)),
+            Err(CustomErr::Tilt(QuadraticTiltError::NumericalFailure))
+        );
+        assert_eq!(
+            unit_mix.try_evaluate(f64::NAN, 0., |_, _| {
+                panic!("invalid draw must not invoke payoff")
+            }),
+            Err(CustomErr::Tilt(QuadraticTiltError::InvalidDraw))
+        );
+
+        assert_eq!(
+            GaussianQuadraticMixture::from_components(&[]),
+            Err(QuadraticTiltError::InvalidLoss)
+        );
+        for bad_mass in [0., -0., -1., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                GaussianQuadraticMixture::from_components(&[(bad_mass, None)]),
+                Err(QuadraticTiltError::InvalidLoss)
+            );
+        }
+        assert_eq!(
+            unit_mix.try_component_draw(2, 0., 0.),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+        assert_eq!(
+            unit_mix.try_component_draw(0, f64::INFINITY, 0.),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+        assert_eq!(
+            unit_mix.try_component_draw(0, 0., f64::NAN),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+    }
+
+    fn assert_within_ulps(actual: f64, expected: f64, max_ulps: u64, label: &str) {
+        if actual == expected {
+            return;
+        }
+        assert!(
+            actual.is_finite()
+                && expected.is_finite()
+                && actual.is_sign_positive() == expected.is_sign_positive(),
+            "{label}: actual={actual:e} expected={expected:e}"
+        );
+        let ulps = actual.to_bits().abs_diff(expected.to_bits());
+        assert!(
+            ulps <= max_ulps,
+            "{label}: actual={actual:.17e} expected={expected:.17e} ulps={ulps} > {max_ulps}"
+        );
+    }
+
+    #[test]
+    fn multifactor_1d_parity_matches_scalar_tilt_and_mixture_within_one_ulp() {
+        // 1. Normal and extreme cash scales.
+        for k in [1., 1e-200, 1e200] {
+            let scalar = quadratic(-2. * k, 0.25 * k, k, 14. * k, 0.5 * k)
+                .try_quadratic_tilt()
+                .unwrap();
+            let multi = MultiFactorQuadraticLossSpec::from_diagonal(
+                0.5 * k,
+                vec![-2. * k],
+                vec![0.25 * k],
+                k,
+                14. * k,
+            )
+            .unwrap()
+            .try_quadratic_tilt()
+            .unwrap();
+            assert_eq!(multi.dimension(), 1);
+            assert_within_ulps(multi.theta(), scalar.theta(), 1, "theta");
+            assert_within_ulps(multi.eigen_means()[0], scalar.factor_mean(), 1, "mean");
+            assert_within_ulps(multi.eigen_std_devs()[0], scalar.factor_std_dev(), 1, "sd");
+            assert_within_ulps(multi.noise_mean(), scalar.noise_mean(), 1, "noise_mean");
+            assert_within_ulps(
+                multi.log_weight_bound(),
+                scalar.log_weight_bound(),
+                1,
+                "bound",
+            );
+
+            let s_mix =
+                GaussianQuadraticMixture::from_components(&[(0.3, None), (0.7, Some(scalar))])
+                    .unwrap();
+            let m_mix = MultiFactorQuadraticMixture::from_components(
+                1,
+                &[(0.3, None), (0.7, Some(multi.clone()))],
+            )
+            .unwrap();
+            assert_within_ulps(
+                m_mix.defensive_log_weight_bound().unwrap(),
+                s_mix.defensive_log_weight_bound().unwrap(),
+                1,
+                "defensive_bound",
+            );
+            for (z, e) in [(-2., -1.), (0., 2.), (1., 1.), (0., 0.)] {
+                assert_within_ulps(
+                    multi.try_log_contribution(&[z], e).unwrap(),
+                    scalar.try_log_contribution(z, e).unwrap(),
+                    1,
+                    "log_contrib",
+                );
+                assert_within_ulps(
+                    multi.try_contribution(&[z], e).unwrap(),
+                    scalar.try_contribution(z, e).unwrap(),
+                    1,
+                    "contrib",
+                );
+                let sd = scalar.try_repricing_draw(z, e).unwrap();
+                let md = multi.try_repricing_draw(&[z], e).unwrap();
+                assert_within_ulps(md.factors[0], sd.factor, 1, "repricing.factor");
+                assert_within_ulps(md.noise, sd.noise, 1, "repricing.noise");
+                assert_within_ulps(
+                    md.log_likelihood_ratio,
+                    sd.log_likelihood_ratio,
+                    1,
+                    "repricing.llr",
+                );
+                for idx in 0..2 {
+                    let smd = s_mix.try_component_draw(idx, z, e).unwrap();
+                    let mmd = m_mix.try_component_draw(idx, &[z], e).unwrap();
+                    assert_within_ulps(mmd.factors[0], smd.factor, 1, "mix.factor");
+                    assert_within_ulps(mmd.noise, smd.noise, 1, "mix.noise");
+                    assert_within_ulps(
+                        mmd.log_likelihood_ratio,
+                        smd.log_likelihood_ratio,
+                        1,
+                        "mix.llr",
+                    );
+                }
+                let se = s_mix
+                    .try_evaluate(z, e, |f, n| Ok::<f64, QuadraticTiltError>(f * f + n + 2.))
+                    .unwrap();
+                let me = m_mix
+                    .try_evaluate(&[z], e, |f, n| {
+                        Ok::<f64, QuadraticTiltError>(f[0] * f[0] + n + 2.)
+                    })
+                    .unwrap();
+                assert_within_ulps(me, se, 1, "mix.eval");
+            }
+        }
+
+        // 2. Small-t zero contour (t = 2^-32 < 2^-16).
+        let t = 2_f64.powi(-32);
+        let s_small = quadratic(0., 1., 0., 1., -2. * t)
+            .try_quadratic_tilt()
+            .unwrap();
+        let m_small =
+            MultiFactorQuadraticLossSpec::from_diagonal(-2. * t, vec![0.], vec![1.], 0., 1.)
+                .unwrap()
+                .try_quadratic_tilt()
+                .unwrap();
+        let z_c = 1. - 0.5 * t;
+        assert_within_ulps(
+            m_small
+                .try_repricing_draw(&[z_c], 0.)
+                .unwrap()
+                .log_likelihood_ratio,
+            s_small
+                .try_repricing_draw(z_c, 0.)
+                .unwrap()
+                .log_likelihood_ratio,
+            1,
+            "small_t_llr",
+        );
+        let s_smix =
+            GaussianQuadraticMixture::from_components(&[(0.5, None), (0.5, Some(s_small))])
+                .unwrap();
+        let m_smix =
+            MultiFactorQuadraticMixture::from_components(1, &[(0.5, None), (0.5, Some(m_small))])
+                .unwrap();
+        assert_within_ulps(
+            m_smix
+                .try_component_draw(1, &[z_c], 0.)
+                .unwrap()
+                .log_likelihood_ratio,
+            s_smix
+                .try_component_draw(1, z_c, 0.)
+                .unwrap()
+                .log_likelihood_ratio,
+            1,
+            "small_t_mix_llr",
+        );
+
+        // 3. Near-pole (v = 2^1024 and noise-asymptote pole).
+        let s_pole = quadratic(0., 0.25, 0., 2_f64.powi(1022), 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        let m_pole = MultiFactorQuadraticLossSpec::from_diagonal(
+            0.,
+            vec![0.],
+            vec![0.25],
+            0.,
+            2_f64.powi(1022),
+        )
+        .unwrap()
+        .try_quadratic_tilt()
+        .unwrap();
+        assert_within_ulps(m_pole.theta(), s_pole.theta(), 1, "pole.theta");
+        assert_within_ulps(
+            m_pole.eigen_std_devs()[0],
+            s_pole.factor_std_dev(),
+            1,
+            "pole.sd",
+        );
+        assert_within_ulps(
+            m_pole.log_weight_bound(),
+            s_pole.log_weight_bound(),
+            1,
+            "pole.bound",
+        );
+        assert_within_ulps(
+            m_pole
+                .try_repricing_draw(&[0.], -2.)
+                .unwrap()
+                .log_likelihood_ratio,
+            s_pole
+                .try_repricing_draw(0., -2.)
+                .unwrap()
+                .log_likelihood_ratio,
+            1,
+            "pole.llr0",
+        );
+        assert_eq!(
+            m_pole.try_repricing_draw(&[2.], 0.),
+            Err(QuadraticTiltError::NumericalFailure)
+        );
+        let s_pmix =
+            GaussianQuadraticMixture::from_components(&[(0.5, None), (0.5, Some(s_pole))]).unwrap();
+        let m_pmix =
+            MultiFactorQuadraticMixture::from_components(1, &[(0.5, None), (0.5, Some(m_pole))])
+                .unwrap();
+        for (idx, z) in [(0, 2_f64.powi(512)), (1, 1.), (1, 0.)] {
+            assert_within_ulps(
+                m_pmix
+                    .try_component_draw(idx, &[z], 0.)
+                    .unwrap()
+                    .log_likelihood_ratio,
+                s_pmix
+                    .try_component_draw(idx, z, 0.)
+                    .unwrap()
+                    .log_likelihood_ratio,
+                1,
+                "pole.mix_llr",
+            );
+        }
+        let s_asym = quadratic(0., 2_f64.powi(-150), 1., 2_f64.powi(149), 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        let m_asym = MultiFactorQuadraticLossSpec::from_diagonal(
+            0.,
+            vec![0.],
+            vec![2_f64.powi(-150)],
+            1.,
+            2_f64.powi(149),
+        )
+        .unwrap()
+        .try_quadratic_tilt()
+        .unwrap();
+        assert_within_ulps(
+            m_asym.eigen_std_devs()[0],
+            s_asym.factor_std_dev(),
+            1,
+            "asym.sd",
+        );
+        assert_within_ulps(m_asym.theta(), s_asym.theta(), 1, "asym.theta");
+
+        // 4. Subnormal shifts.
+        for (a, sigma, z, e) in [
+            (1., 0., 2_f64.powi(1023), 0.),
+            (0., 1., 0., 2_f64.powi(1023)),
+        ] {
+            let s_sub = quadratic(a, 0., sigma, f64::from_bits(1), 0.)
+                .try_quadratic_tilt()
+                .unwrap();
+            let m_sub = MultiFactorQuadraticLossSpec::from_diagonal(
+                0.,
+                vec![a],
+                vec![0.],
+                sigma,
+                f64::from_bits(1),
+            )
+            .unwrap()
+            .try_quadratic_tilt()
+            .unwrap();
+            assert_within_ulps(
+                m_sub
+                    .try_repricing_draw(&[z], e)
+                    .unwrap()
+                    .log_likelihood_ratio,
+                s_sub.try_repricing_draw(z, e).unwrap().log_likelihood_ratio,
+                1,
+                "sub.llr",
+            );
+            let s_submix =
+                GaussianQuadraticMixture::from_components(&[(0.5, None), (0.5, Some(s_sub))])
+                    .unwrap();
+            let m_submix =
+                MultiFactorQuadraticMixture::from_components(1, &[(0.5, None), (0.5, Some(m_sub))])
+                    .unwrap();
+            for idx in 0..2 {
+                assert_within_ulps(
+                    m_submix
+                        .try_component_draw(idx, &[z], e)
+                        .unwrap()
+                        .log_likelihood_ratio,
+                    s_submix
+                        .try_component_draw(idx, z, e)
+                        .unwrap()
+                        .log_likelihood_ratio,
+                    1,
+                    "sub.mix_llr",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multifactor_indefinite_and_pure_concave_spectra_obey_bounds_and_support() {
+        // Indefinite d = 2: lambda = [0.12, -0.09].
+        let a = vec![0.45, -0.35];
+        let lam = vec![0.12, -0.09];
+        let sigma = 0.25;
+        let c0 = -0.05;
+        let threshold = 1.6;
+        let indef = MultiFactorQuadraticLossSpec::from_diagonal(
+            c0,
+            a.clone(),
+            lam.clone(),
+            sigma,
+            threshold,
+        )
+        .unwrap()
+        .try_quadratic_tilt()
+        .unwrap();
+        let means = indef.eigen_means();
+        let sds = indef.eigen_std_devs();
+        assert!(sds[0] > 1.0 && sds[1] < 1.0, "sds={sds:?}");
+        // Verify saddlepoint mean E_Q[Q] == threshold.
+        let tilted_mean = c0
+            + (0..2)
+                .map(|k| a[k] * means[k] + lam[k] * (means[k] * means[k] + sds[k] * sds[k]))
+                .sum::<f64>()
+            + sigma * indef.noise_mean();
+        assert!(
+            (tilted_mean - threshold).abs() < 1e-13,
+            "tilted_mean={tilted_mean} vs {threshold}"
+        );
+        for (z, e) in [
+            ([0., 0.], 0.),
+            ([1.8, 0.2], 0.5),
+            ([-1.2, 2.5], -0.4),
+            ([0.4, -0.3], 1.7),
+        ] {
+            let draw = indef.try_repricing_draw(&z, e).unwrap();
+            let loss = c0
+                + (0..2)
+                    .map(|k| a[k] * draw.factors[k] + lam[k] * draw.factors[k] * draw.factors[k])
+                    .sum::<f64>()
+                + sigma * draw.noise;
+            let exact_llr = 0.5
+                * ((0..2)
+                    .map(|k| 2. * sds[k].ln() + z[k] * z[k] - draw.factors[k] * draw.factors[k])
+                    .sum::<f64>()
+                    + e * e
+                    - draw.noise * draw.noise);
+            assert!((draw.log_likelihood_ratio - exact_llr).abs() < 1e-13);
+            let contrib = indef.try_contribution(&z, e).unwrap();
+            assert!(contrib <= indef.log_weight_bound().exp() * (1. + 1e-15));
+            if loss > threshold {
+                assert!((contrib.ln() - exact_llr).abs() < 1e-13);
+            } else {
+                assert_eq!(contrib, 0.);
+            }
+        }
+
+        // Pure concave d = 2: lambda = [-0.25, -0.10], sigma = 0.
+        // Q_max = sum_k a_k^2 / (4 |lam_k|) = 0.36/1.0 + 0.16/0.4 = 0.76, E[Q] = -0.35.
+        let ac = vec![0.6, -0.4];
+        let lc = vec![-0.25, -0.10];
+        let q_max = 0.76;
+        for &x in &[0.50, q_max - 1e-12] {
+            let concave =
+                MultiFactorQuadraticLossSpec::from_diagonal(0., ac.clone(), lc.clone(), 0., x)
+                    .unwrap()
+                    .try_quadratic_tilt()
+                    .unwrap();
+            let csds = concave.eigen_std_devs();
+            let cmeans = concave.eigen_means();
+            assert!(csds[0] < 1.0 && csds[1] < 1.0, "csds={csds:?}");
+            let eq = (0..2)
+                .map(|k| ac[k] * cmeans[k] + lc[k] * (cmeans[k] * cmeans[k] + csds[k] * csds[k]))
+                .sum::<f64>();
+            assert!((eq - x).abs() < 1e-12, "eq={eq} vs x={x}");
+            for z in [[0., 0.], [0.3, -0.4], [2.0, -1.5]] {
+                let draw = concave.try_repricing_draw(&z, 0.).unwrap();
+                let loss: f64 = (0..2)
+                    .map(|k| ac[k] * draw.factors[k] + lc[k] * draw.factors[k] * draw.factors[k])
+                    .sum();
+                let contrib = concave.try_contribution(&z, 0.).unwrap();
+                assert!(contrib <= concave.log_weight_bound().exp() * (1. + 1e-15));
+                if loss > x {
+                    assert!((contrib.ln() - draw.log_likelihood_ratio).abs() < 1e-12);
+                } else {
+                    assert_eq!(contrib, 0.);
+                }
+            }
+        }
+        // Threshold at or above Q_max (or at/below exact E[Q]) -> InvalidLoss.
+        for &x_bad in &[q_max, q_max + 0.05, (-0.35_f64).next_down(), -0.50] {
+            let res =
+                MultiFactorQuadraticLossSpec::from_diagonal(0., ac.clone(), lc.clone(), 0., x_bad)
+                    .unwrap()
+                    .try_quadratic_tilt();
+            assert_eq!(res, Err(QuadraticTiltError::InvalidLoss), "x={x_bad}");
+        }
+        // Exact dyadic concave boundaries: E[Q] = -0.375, Q_max = 0.75.
+        for &x_tie in &[-0.375, 0.75] {
+            let res = MultiFactorQuadraticLossSpec::from_diagonal(
+                0.,
+                vec![0.5, -0.5],
+                vec![-0.25, -0.125],
+                0.,
+                x_tie,
+            )
+            .unwrap()
+            .try_quadratic_tilt();
+            assert_eq!(res, Err(QuadraticTiltError::InvalidLoss), "tie x={x_tie}");
+        }
+        assert!(
+            MultiFactorQuadraticLossSpec::from_diagonal(
+                0.,
+                vec![0.5, -0.5],
+                vec![-0.25, -0.125],
+                0.,
+                0.75_f64.next_down(),
+            )
+            .unwrap()
+            .try_quadratic_tilt()
+            .is_ok()
+        );
+        // Positive idiosyncratic noise removes the finite upper support bound.
+        let noisy_concave =
+            MultiFactorQuadraticLossSpec::from_diagonal(0., ac, lc, 0.2, q_max + 1.0)
+                .unwrap()
+                .try_quadratic_tilt()
+                .unwrap();
+        assert!(noisy_concave.theta() > 0. && noisy_concave.noise_mean() > 0.);
+
+        // Small negative-t branch (t ~ -2^-32) retains relative accuracy.
+        let eps_t = 2_f64.powi(-32);
+        let neg_small = MultiFactorQuadraticLossSpec::from_diagonal(
+            0.,
+            vec![0., 0.],
+            vec![0., -1.],
+            0.,
+            -1. + 2. * eps_t,
+        )
+        .unwrap()
+        .try_quadratic_tilt()
+        .unwrap();
+        let ns_draw = neg_small.try_repricing_draw(&[0., 1.], 0.).unwrap();
+        assert!(ns_draw.log_likelihood_ratio < 0. && ns_draw.log_likelihood_ratio.abs() > 1e-20);
+    }
+
+    #[test]
+    fn multifactor_orthogonal_rotation_invariance_in_3d() {
+        // Build an exact 3x3 orthogonal rotation R = G(0,1,0.7) * G(1,2,-0.5) * G(0,2,1.1).
+        let givens = |i: usize, j: usize, angle: f64| {
+            let mut m = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            let (s, c) = angle.sin_cos();
+            m[i][i] = c;
+            m[j][j] = c;
+            m[i][j] = -s;
+            m[j][i] = s;
+            m
+        };
+        let matmul = |x: [[f64; 3]; 3], y: [[f64; 3]; 3]| {
+            let mut out = [[0.0; 3]; 3];
+            for r in 0..3 {
+                for c in 0..3 {
+                    out[r][c] = (0..3).map(|k| x[r][k] * y[k][c]).sum();
+                }
+            }
+            out
+        };
+        let r_mat = matmul(
+            matmul(givens(0, 1, 0.7), givens(1, 2, -0.5)),
+            givens(0, 2, 1.1),
+        );
+
+        let lam = vec![0.35, 0.0, -0.22];
+        let a_tilde = vec![0.7, -0.5, 0.4];
+        let sigma = 0.3;
+        let c0 = -0.1;
+        let threshold = 2.5;
+
+        let diag = MultiFactorQuadraticLossSpec::from_diagonal(
+            c0,
+            a_tilde.clone(),
+            lam.clone(),
+            sigma,
+            threshold,
+        )
+        .unwrap()
+        .try_quadratic_tilt()
+        .unwrap();
+
+        let mut a_rot = vec![0.0; 3];
+        let mut b_rot = vec![vec![0.0; 3]; 3];
+        for i in 0..3 {
+            a_rot[i] = (0..3).map(|k| r_mat[i][k] * a_tilde[k]).sum();
+            for j in i..3 {
+                let val: f64 = (0..3).map(|k| r_mat[i][k] * lam[k] * r_mat[j][k]).sum();
+                b_rot[i][j] = val;
+                b_rot[j][i] = val;
+            }
+        }
+        let rot = MultiFactorQuadraticLossSpec {
+            constant_drift_c0: c0,
+            linear_delta: a_rot.clone(),
+            quadratic_gamma: b_rot.clone(),
+            noise_volatility: sigma,
+            threshold,
+        }
+        .try_quadratic_tilt()
+        .unwrap();
+
+        let diag_theta = diag.theta();
+        assert!((rot.theta() - diag_theta).abs() < 1e-13);
+        assert!((rot.log_weight_bound() - diag.log_weight_bound()).abs() < 1e-13);
+        assert!((rot.noise_mean() - diag.noise_mean()).abs() < 1e-13);
+        for (s_r, s_d) in rot.eigen_std_devs().iter().zip(diag.eigen_std_devs()) {
+            assert!((s_r - s_d).abs() < 1e-13, "sd {s_r} vs {s_d}");
+        }
+
+        // Physical density ratio invariance: pushforward of diagonal law under R equals rotated law.
+        let mix_diag =
+            MultiFactorQuadraticMixture::from_components(3, &[(0.5, None), (0.5, Some(diag))])
+                .unwrap();
+        let mix_rot =
+            MultiFactorQuadraticMixture::from_components(3, &[(0.5, None), (0.5, Some(rot))])
+                .unwrap();
+        for (z_phys, e) in [
+            ([0.4, -0.7, 1.1], 0.2),
+            ([-1.5, 0.9, -0.6], -0.8),
+            ([2.1, 0.3, -1.4], 1.0),
+        ] {
+            let mut z_rot = [0.0; 3];
+            for i in 0..3 {
+                z_rot[i] = (0..3).map(|k| r_mat[i][k] * z_phys[k]).sum();
+            }
+            let d_diag = mix_diag.try_component_draw(0, &z_phys, e).unwrap();
+            let d_rot = mix_rot.try_component_draw(0, &z_rot, e).unwrap();
+            assert!(
+                (d_diag.log_likelihood_ratio - d_rot.log_likelihood_ratio).abs() < 1e-13,
+                "diag={} rot={}",
+                d_diag.log_likelihood_ratio,
+                d_rot.log_likelihood_ratio
+            );
+        }
+
+        // Extreme cash scale invariance on rotated indefinite Hessian (Jacobi binary-exponent scaling).
+        for scale in [1e-150_f64, 1e150_f64] {
+            let scaled = MultiFactorQuadraticLossSpec {
+                constant_drift_c0: c0 * scale,
+                linear_delta: a_rot.iter().map(|&v| v * scale).collect(),
+                quadratic_gamma: b_rot
+                    .iter()
+                    .map(|row| row.iter().map(|&v| v * scale).collect())
+                    .collect(),
+                noise_volatility: sigma * scale,
+                threshold: threshold * scale,
+            }
+            .try_quadratic_tilt()
+            .unwrap();
+            assert!(
+                (scaled.theta() * scale - diag_theta).abs() < 1e-12,
+                "scale={scale:e}: got {} vs {diag_theta}",
+                scaled.theta() * scale
+            );
+        }
+    }
+
+    #[test]
+    fn multifactor_cross_basis_mixture_identities_quadrature_and_errors() {
+        use ql_math::{norm_pdf, quadrature::gauss_legendre};
+
+        // Two distinct rotated indefinite 2D tilts with different eigenbases.
+        let tilt_a = MultiFactorQuadraticLossSpec {
+            constant_drift_c0: 0.0,
+            linear_delta: vec![0.7, 0.3],
+            quadratic_gamma: vec![vec![0.18, 0.14], vec![0.14, -0.10]],
+            noise_volatility: 0.4,
+            threshold: 2.2,
+        }
+        .try_quadratic_tilt()
+        .unwrap();
+        let tilt_b = MultiFactorQuadraticLossSpec {
+            constant_drift_c0: 0.0,
+            linear_delta: vec![-0.8, 0.5],
+            quadratic_gamma: vec![vec![-0.12, -0.11], vec![-0.11, 0.08]],
+            noise_volatility: 0.3,
+            threshold: 2.0,
+        }
+        .try_quadratic_tilt()
+        .unwrap();
+
+        let no_def = MultiFactorQuadraticMixture::from_components(
+            2,
+            &[(0.55, Some(tilt_a.clone())), (0.45, Some(tilt_b.clone()))],
+        )
+        .unwrap();
+        assert_eq!(no_def.defensive_log_weight_bound(), None);
+
+        let mix = MultiFactorQuadraticMixture::from_components(
+            2,
+            &[
+                (0.20, None),
+                (0.45, Some(tilt_a.clone())),
+                (0.35, Some(tilt_b.clone())),
+            ],
+        )
+        .unwrap();
+        assert_eq!(mix.dimension(), 2);
+        assert_eq!(mix.len(), 3);
+        assert!(!mix.is_empty());
+        let bound = mix.defensive_log_weight_bound().unwrap();
+        assert!((bound - (1.0 / 0.20_f64).ln()).abs() < 1e-15);
+
+        // Defensive bound holds across extreme draws from every component.
+        for idx in 0..mix.len() {
+            for (z, e) in [
+                ([-20., 15.], -10.),
+                ([0., 0.], 0.),
+                ([12., -18.], 8.),
+                ([-50., -50.], 20.),
+            ] {
+                let d = mix.try_component_draw(idx, &z, e).unwrap();
+                assert!(d.log_likelihood_ratio <= bound + 1e-15);
+            }
+        }
+
+        // Reaching the exact same physical point via component 1 and component 0 yields identical llr.
+        let d_from_a = mix.try_component_draw(1, &[0.6, -0.8], 0.4).unwrap();
+        let d_from_none = mix
+            .try_component_draw(0, &d_from_a.factors, d_from_a.noise)
+            .unwrap();
+        assert!(
+            (d_from_a.log_likelihood_ratio - d_from_none.log_likelihood_ratio).abs() < 1e-13,
+            "from_a={} from_none={}",
+            d_from_a.log_likelihood_ratio,
+            d_from_none.log_likelihood_ratio
+        );
+
+        // Pointwise constant-1 identity on multi-None mixture.
+        let none_mix =
+            MultiFactorQuadraticMixture::from_components(2, &[(0.3, None), (0.7, None)]).unwrap();
+        for (z, e) in [([0., 0.], 0.), ([-1.5, 2.3], -0.7), ([4., -3.], 1.2)] {
+            let val = none_mix
+                .try_evaluate(&z, e, |_, _| Ok::<f64, QuadraticTiltError>(1.0))
+                .unwrap();
+            assert!((val - 1.0).abs() < 1e-15);
+        }
+
+        // Exact 3D Gauss-Legendre quadrature verifies E[try_evaluate(1)] == 1.0 and E[payoff].
+        let build_pts = |order: usize, splits: &[f64]| -> Vec<(f64, f64)> {
+            let gl = gauss_legendre(order);
+            let mut out = Vec::new();
+            for win in splits.windows(2) {
+                let mid = 0.5 * (win[0] + win[1]);
+                let half = 0.5 * (win[1] - win[0]);
+                for (&x, &w) in gl.nodes().iter().zip(gl.weights()) {
+                    let t = mid + half * x;
+                    out.push((t, half * w * norm_pdf(t)));
+                }
+            }
+            out
+        };
+        let z_pts = build_pts(18, &[-9.0, -3.0, 0.0, 3.0, 9.0]);
+        let e_pts = build_pts(14, &[-9.0, -3.0, 0.0, 3.0, 9.0]);
+        // Smooth payoff f(x0, x1, e) = exp(0.15*x0 - 0.1*x1 + 0.12*e) * (1 + 0.3*x0*x1).
+        // Exact E_P[f] = (1 + 0.3 * 0.15 * (-0.1)) * exp(0.5*(0.15^2 + 0.1^2 + 0.12^2)).
+        let exact_payoff = (1.0 + 0.3 * 0.15 * -0.1)
+            * (0.5 * (0.15_f64.powi(2) + 0.1_f64.powi(2) + 0.12_f64.powi(2))).exp();
+        let (mut int_one, mut int_payoff) = (0.0, 0.0);
+        for &(z0, w0) in &z_pts {
+            for &(z1, w1) in &z_pts {
+                for &(e, we) in &e_pts {
+                    let w = w0 * w1 * we;
+                    if w < 1e-18 {
+                        continue;
+                    }
+                    let v1 = mix
+                        .try_evaluate(&[z0, z1], e, |_, _| Ok::<f64, QuadraticTiltError>(1.0))
+                        .unwrap();
+                    let vp = mix
+                        .try_evaluate(&[z0, z1], e, |f, n| {
+                            Ok::<f64, QuadraticTiltError>(
+                                (0.15 * f[0] - 0.1 * f[1] + 0.12 * n).exp()
+                                    * (1.0 + 0.3 * f[0] * f[1]),
+                            )
+                        })
+                        .unwrap();
+                    int_one += w * v1;
+                    int_payoff += w * vp;
+                }
+            }
+        }
+        assert!((int_one - 1.0).abs() < 1e-11, "int_one={int_one:.15}");
+        assert!(
+            (int_payoff - exact_payoff).abs() < 1e-11,
+            "int_payoff={int_payoff:.15} vs {exact_payoff:.15}"
+        );
+
+        // Callback ordering, zero short-circuit, error propagation, and invalid inputs.
+        #[derive(Debug, PartialEq)]
+        enum CustomErr {
+            Tilt(QuadraticTiltError),
+            Payoff(usize),
+        }
+        impl From<QuadraticTiltError> for CustomErr {
+            fn from(err: QuadraticTiltError) -> Self {
+                Self::Tilt(err)
+            }
+        }
+        let mut calls = 0usize;
+        let err = mix.try_evaluate(&[0., 0.], 0., |_, _| {
+            calls += 1;
+            if calls == 2 {
+                Err(CustomErr::Payoff(calls))
+            } else {
+                Ok(0.0)
+            }
+        });
+        assert_eq!(err, Err(CustomErr::Payoff(2)));
+        assert_eq!(calls, 2);
+
+        assert_eq!(
+            mix.try_evaluate(&[0., 0.], 0., |_, _| Ok::<f64, CustomErr>(f64::INFINITY)),
+            Err(CustomErr::Tilt(QuadraticTiltError::NumericalFailure))
+        );
+        assert_eq!(
+            mix.try_evaluate(&[0.], 0., |_, _| panic!("wrong dim must not call payoff")),
+            Err(CustomErr::Tilt(QuadraticTiltError::InvalidDraw))
+        );
+        assert_eq!(
+            mix.try_component_draw(3, &[0., 0.], 0.),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+        assert_eq!(
+            mix.try_component_draw(0, &[0.], 0.),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+        assert_eq!(
+            mix.try_component_draw(0, &[f64::NAN, 0.], 0.),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+
+        // Invalid specs and mixture constructions.
+        assert_eq!(
+            MultiFactorQuadraticLossSpec::from_diagonal(0., vec![], vec![], 0., 1.),
+            Err(QuadraticTiltError::InvalidLoss)
+        );
+        assert_eq!(
+            MultiFactorQuadraticLossSpec::from_diagonal(0., vec![1.], vec![1., 2.], 0., 1.),
+            Err(QuadraticTiltError::InvalidLoss)
+        );
+        // Asymmetric Hessian rejected.
+        let asym_spec = MultiFactorQuadraticLossSpec {
+            constant_drift_c0: 0.,
+            linear_delta: vec![1., 0.],
+            quadratic_gamma: vec![vec![0.1, 0.2], vec![-0.2, 0.1]],
+            noise_volatility: 0.,
+            threshold: 2.,
+        };
+        assert_eq!(
+            asym_spec.try_quadratic_tilt(),
+            Err(QuadraticTiltError::InvalidLoss)
+        );
+        // Constant loss rejected.
+        assert_eq!(
+            MultiFactorQuadraticLossSpec::from_diagonal(0., vec![0., 0.], vec![0., 0.], 0., 1.)
+                .unwrap()
+                .try_quadratic_tilt(),
+            Err(QuadraticTiltError::InvalidLoss)
+        );
+        // Mixture dimension mismatch / empty / bad mass rejected.
+        assert_eq!(
+            MultiFactorQuadraticMixture::from_components(0, &[(1.0, None)]),
+            Err(QuadraticTiltError::InvalidLoss)
+        );
+        assert_eq!(
+            MultiFactorQuadraticMixture::from_components(2, &[]),
+            Err(QuadraticTiltError::InvalidLoss)
+        );
+        assert_eq!(
+            MultiFactorQuadraticMixture::from_components(3, &[(1.0, Some(tilt_a))]),
+            Err(QuadraticTiltError::InvalidLoss)
+        );
+        assert_eq!(
+            MultiFactorQuadraticMixture::from_components(2, &[(-0.5, None)]),
+            Err(QuadraticTiltError::InvalidLoss)
+        );
+    }
+
+    #[test]
+    fn lugannani_rice_tail_probability_accuracy_and_invariants() {
+        use ql_math::norm_cdf;
+
+        // 1. Scalar vs 1D MultiFactorQuadraticTilt parity across scales, regimes, and pole.
+        for k in [1., 1e-200, 1e200] {
+            for &(a, b, sigma, x, c) in &[
+                (-2., 0.25, 1., 14., 0.5),
+                (1., 0.1, 0.5, 1.2, 0.),
+                (0., 1., 0., 1. + 2_f64.powi(-30), 0.),
+                (1., 0.2, 0.3, 4.2, 0.),
+            ] {
+                let s = quadratic(a * k, b * k, sigma * k, x * k, c * k)
+                    .try_quadratic_tilt()
+                    .unwrap();
+                let m = MultiFactorQuadraticLossSpec::from_diagonal(
+                    c * k,
+                    vec![a * k],
+                    vec![b * k],
+                    sigma * k,
+                    x * k,
+                )
+                .unwrap()
+                .try_quadratic_tilt()
+                .unwrap();
+                assert_within_ulps(
+                    m.lugannani_rice_tail_probability().unwrap(),
+                    s.lugannani_rice_tail_probability().unwrap(),
+                    1,
+                    "lr_1d_parity",
+                );
+            }
+        }
+
+        // 2. Pure linear Gaussian Q = a Z reduces identically to Phi(-w) from w=1e-8 to subnormal w=38.
+        let exact_tail_refs: &[(f64, f64)] = &[
+            (1e-8, 4.999_999_960_105_772e-1),
+            (1e-4, 4.999_601_057_720_263e-1),
+            (0.5, 3.085_375_387_259_869e-1),
+            (2.0, 2.275_013_194_817_921e-2),
+            (3.999, 3.180_534_005_420_203e-5),
+            (4.0, 3.167_124_183_311_992_4e-5),
+            (4.001, 3.153_767_893_352_074e-5),
+            (6.0, 9.865_876_450_376_98e-10),
+            (8.0, 6.220_960_574_271_784e-16),
+            // Subnormal Phi(-38) ~= 2.885e-316.
+            (38.0, 2.885_428_35e-316),
+        ];
+        for &(w, exact) in exact_tail_refs {
+            let s = quadratic(1., 0., 0., w, 0.).try_quadratic_tilt().unwrap();
+            let m = MultiFactorQuadraticLossSpec::from_diagonal(0., vec![1.], vec![0.], 0., w)
+                .unwrap()
+                .try_quadratic_tilt()
+                .unwrap();
+            let ps = s.lugannani_rice_tail_probability().unwrap();
+            let pm = m.lugannani_rice_tail_probability().unwrap();
+            assert_within_ulps(pm, ps, 1, "linear_parity");
+            assert_within_ulps(ps, exact, 1, "linear_exact_phi");
+            if w <= 6.0 {
+                assert!((ps - norm_cdf(-w)).abs() <= 1e-14 * ps.max(1e-16));
+            }
+        }
+        // Extreme underflow and subnormal threshold guard.
+        let far = quadratic(1., 0., 0., 1000., 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        assert_eq!(far.lugannani_rice_tail_probability(), Ok(0.0));
+        let tiny = quadratic(1., 0., 0., f64::from_bits(1), 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        assert_eq!(tiny.lugannani_rice_tail_probability(), Ok(0.5));
+
+        // 3. Chi-square_2 / 2 ~ Exp(1) (exact P(Q > x) = exp(-x)) including tiny w near mean x = 1.
+        // Analytic LR has w = sqrt(2*(x - 1 - ln(x))), u = x - 1, approaching the Stirling ratio
+        // e / sqrt(2*pi) ~= 1.08444 in the far tail.
+        for &x in &[1.0 + 1e-8, 1.0 + 1e-4, 2.0, 5.0, 10.0, 25.0] {
+            let chi2 = MultiFactorQuadraticLossSpec::from_diagonal(
+                0.,
+                vec![0., 0.],
+                vec![0.5, 0.5],
+                0.,
+                x,
+            )
+            .unwrap()
+            .try_quadratic_tilt()
+            .unwrap();
+            let p_lr = chi2.lugannani_rice_tail_probability().unwrap();
+            let exact = (-x).exp();
+            let rel_err = (p_lr - exact).abs() / exact;
+            assert!(
+                rel_err < 0.09,
+                "chi2 x={x}: p_lr={p_lr:.12e} exact={exact:.12e} rel_err={rel_err:.4e}"
+            );
+            if (2.0..=10.0).contains(&x) {
+                let w = (2.0 * (x - 1.0 - x.ln())).sqrt();
+                let u = x - 1.0;
+                let ref_lr = norm_cdf(-w) + ql_math::norm_pdf(w) * (1.0 / u - 1.0 / w);
+                assert!(
+                    (p_lr - ref_lr).abs() <= 1e-12 * ref_lr,
+                    "chi2 x={x}: p_lr={p_lr:.15e} ref_lr={ref_lr:.15e}"
+                );
+            }
+        }
+        let chi2_far = MultiFactorQuadraticLossSpec::from_diagonal(
+            0.,
+            vec![0., 0.],
+            vec![0.5, 0.5],
+            0.,
+            200.0,
+        )
+        .unwrap()
+        .try_quadratic_tilt()
+        .unwrap();
+        let stirling = std::f64::consts::E / std::f64::consts::TAU.sqrt();
+        let w_far = (2.0 * (200.0 - 1.0 - 200.0_f64.ln())).sqrt();
+        let expected_far_ratio = stirling * (200.0 / 199.0) * (1.0 - 199.0 / w_far.powi(3));
+        let far_ratio = chi2_far.lugannani_rice_tail_probability().unwrap() / (-200.0_f64).exp();
+        assert!(
+            (far_ratio - expected_far_ratio).abs() < 1e-3,
+            "chi2 far_ratio={far_ratio:.6} vs expected={expected_far_ratio:.6}"
+        );
+        // Near-mean limit at x -> 1+ approaches 0.5 - 1 / (3 * sqrt(2*pi)) without 1/u - 1/w blowup.
+        let chi2_mean = MultiFactorQuadraticLossSpec::from_diagonal(
+            0.,
+            vec![0., 0.],
+            vec![0.5, 0.5],
+            0.,
+            1.0 + 1e-12,
+        )
+        .unwrap()
+        .try_quadratic_tilt()
+        .unwrap();
+        let edgeworth_limit = 0.5 - 1.0 / (3.0 * std::f64::consts::TAU.sqrt());
+        assert!(
+            (chi2_mean.lugannani_rice_tail_probability().unwrap() - edgeworth_limit).abs() < 1e-10
+        );
+
+        // 4. Chi-square_4 / 2 ~ Gamma(2, 1) (mean 2, exact P(Q > x) = (1 + x) * exp(-x)).
+        // Analytic LR has w = sqrt(2*(x - 2 - 2*ln(x/2))), u = (x - 2) / sqrt(2).
+        for &x in &[2.0 + 1e-8, 4.0, 8.0, 20.0] {
+            let chi4 =
+                MultiFactorQuadraticLossSpec::from_diagonal(0., vec![0.; 4], vec![0.5; 4], 0., x)
+                    .unwrap()
+                    .try_quadratic_tilt()
+                    .unwrap();
+            let p_lr = chi4.lugannani_rice_tail_probability().unwrap();
+            let exact = (1.0 + x) * (-x).exp();
+            let rel_err = (p_lr - exact).abs() / exact;
+            assert!(
+                rel_err < 0.045,
+                "chi4 x={x}: p_lr={p_lr:.12e} exact={exact:.12e} rel_err={rel_err:.4e}"
+            );
+            if (4.0..=8.0).contains(&x) {
+                let w = (2.0 * (x - 2.0 - 2.0 * (x * 0.5).ln())).sqrt();
+                let u = (x - 2.0) * std::f64::consts::FRAC_1_SQRT_2;
+                let ref_lr = norm_cdf(-w) + ql_math::norm_pdf(w) * (1.0 / u - 1.0 / w);
+                assert!(
+                    (p_lr - ref_lr).abs() <= 1e-12 * ref_lr,
+                    "chi4 x={x}: p_lr={p_lr:.15e} ref_lr={ref_lr:.15e}"
+                );
+            }
+        }
+
+        // 5. Indefinite 3D rotational invariance, scale invariance, and concave monotonicity.
+        let givens = |i: usize, j: usize, angle: f64| {
+            let mut m = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            let (s, c) = angle.sin_cos();
+            m[i][i] = c;
+            m[j][j] = c;
+            m[i][j] = -s;
+            m[j][i] = s;
+            m
+        };
+        let matmul = |x: [[f64; 3]; 3], y: [[f64; 3]; 3]| {
+            let mut out = [[0.0; 3]; 3];
+            for r in 0..3 {
+                for c in 0..3 {
+                    out[r][c] = (0..3).map(|k| x[r][k] * y[k][c]).sum();
+                }
+            }
+            out
+        };
+        let r_mat = matmul(
+            matmul(givens(0, 1, 0.7), givens(1, 2, -0.5)),
+            givens(0, 2, 1.1),
+        );
+        let lam = vec![0.35, 0.0, -0.22];
+        let a_tilde = vec![0.7, -0.5, 0.4];
+        let mut a_rot = vec![0.0; 3];
+        let mut b_rot = vec![vec![0.0; 3]; 3];
+        for i in 0..3 {
+            a_rot[i] = (0..3).map(|k| r_mat[i][k] * a_tilde[k]).sum();
+            for j in i..3 {
+                let val: f64 = (0..3).map(|k| r_mat[i][k] * lam[k] * r_mat[j][k]).sum();
+                b_rot[i][j] = val;
+                b_rot[j][i] = val;
+            }
+        }
+        for &threshold in &[0.03 + 1e-6, 2.5, 12.0] {
+            let diag = MultiFactorQuadraticLossSpec::from_diagonal(
+                -0.1,
+                a_tilde.clone(),
+                lam.clone(),
+                0.3,
+                threshold,
+            )
+            .unwrap()
+            .try_quadratic_tilt()
+            .unwrap();
+            let rot = MultiFactorQuadraticLossSpec {
+                constant_drift_c0: -0.1,
+                linear_delta: a_rot.clone(),
+                quadratic_gamma: b_rot.clone(),
+                noise_volatility: 0.3,
+                threshold,
+            }
+            .try_quadratic_tilt()
+            .unwrap();
+            let p_diag = diag.lugannani_rice_tail_probability().unwrap();
+            let p_rot = rot.lugannani_rice_tail_probability().unwrap();
+            assert!(
+                (p_rot - p_diag).abs() <= 1e-12 * p_diag,
+                "3d rot x={threshold}: p_rot={p_rot:e} p_diag={p_diag:e}"
+            );
+            // Extreme cash scaling invariance.
+            for scale in [1e-150_f64, 1e150_f64] {
+                let scaled = MultiFactorQuadraticLossSpec {
+                    constant_drift_c0: -0.1 * scale,
+                    linear_delta: a_rot.iter().map(|&v| v * scale).collect(),
+                    quadratic_gamma: b_rot
+                        .iter()
+                        .map(|row| row.iter().map(|&v| v * scale).collect())
+                        .collect(),
+                    noise_volatility: 0.3 * scale,
+                    threshold: threshold * scale,
+                }
+                .try_quadratic_tilt()
+                .unwrap();
+                let p_s = scaled.lugannani_rice_tail_probability().unwrap();
+                assert!(
+                    (p_s - p_diag).abs() <= 1e-11 * p_diag,
+                    "scale={scale:e}: p_s={p_s:e} p_diag={p_diag:e}"
+                );
+            }
+        }
+        // Pure concave 2D: monotone decreasing probability in (0, 1) across support.
+        let mut prev_p = 1.0;
+        for &x in &[-0.35 + 1e-6, 0.0, 0.4, 0.72, 0.759] {
+            let conc = MultiFactorQuadraticLossSpec::from_diagonal(
+                0.,
+                vec![0.6, -0.4],
+                vec![-0.25, -0.10],
+                0.,
+                x,
+            )
+            .unwrap()
+            .try_quadratic_tilt()
+            .unwrap();
+            let p = conc.lugannani_rice_tail_probability().unwrap();
+            assert!(p > 0.0 && p < prev_p, "x={x}: p={p} prev={prev_p}");
+            prev_p = p;
+        }
+    }
+
+    #[test]
+    fn importance_var_es_exact_quantiles_parity_convergence_and_errors() {
+        use ql_math::{PhiloxRng, norm_pdf};
+
+        // 1. Exact unweighted Rockafellar-Uryasev quantiles, ES, and replicate SEs on [10, 20, 30, 40].
+        let unit_1d = GaussianQuadraticMixture::from_components(&[(1.0, None)]).unwrap();
+        let shocks_4 = [(10., 0.), (20., 0.), (30., 0.), (40., 0.)];
+        let est75 = unit_1d
+            .try_estimate_shared_var_es(0.75, 1.96, &shocks_4, |f, _| {
+                Ok::<f64, QuadraticTiltError>(f)
+            })
+            .unwrap();
+        assert_eq!(est75.var, 30.0);
+        assert_eq!(est75.expected_shortfall, 40.0);
+        assert!((est75.es_standard_error - 10.0).abs() < 1e-14);
+        assert_eq!(est75.tail_probability_at_var, 0.25);
+        assert!((est75.tail_probability_standard_error - 0.25).abs() < 1e-14);
+
+        let est80 = unit_1d
+            .try_estimate_shared_var_es(0.80, 1.96, &shocks_4, |f, _| {
+                Ok::<f64, QuadraticTiltError>(f)
+            })
+            .unwrap();
+        assert_eq!(est80.var, 40.0);
+        assert_eq!(est80.expected_shortfall, 40.0);
+        assert_eq!(est80.es_standard_error, 0.0);
+        assert_eq!(est80.tail_probability_at_var, 0.0);
+
+        let est50 = unit_1d
+            .try_estimate_shared_var_es(0.50, 1.96, &shocks_4, |f, _| {
+                Ok::<f64, QuadraticTiltError>(f)
+            })
+            .unwrap();
+        assert_eq!(est50.var, 20.0);
+        assert_eq!(est50.expected_shortfall, 35.0);
+
+        // 2. Boundary-atom partial splitting, ties, zero/negative losses, and identical losses.
+        let est_split = unit_1d
+            .try_estimate_shared_var_es(0.25, 1.96, &[(10., 0.), (40., 0.)], |f, _| {
+                Ok::<f64, QuadraticTiltError>(f)
+            })
+            .unwrap();
+        assert_eq!(est_split.var, 10.0);
+        assert_eq!(est_split.expected_shortfall, 30.0);
+        assert!((est_split.es_standard_error - 20.0).abs() < 1e-14);
+
+        // Ties + negative/zero losses (-0.0 merged with +0.0, zero not short-circuited).
+        let est_zero = unit_1d
+            .try_estimate_shared_var_es(
+                0.50,
+                1.96,
+                &[(-2.0, 0.), (-0.0, 0.), (0.0, 0.), (3.0, 0.)],
+                |f, _| Ok::<f64, QuadraticTiltError>(f),
+            )
+            .unwrap();
+        assert_eq!(est_zero.var, 0.0);
+        assert_eq!(est_zero.expected_shortfall, 1.5);
+        assert!(est_zero.expected_shortfall >= est_zero.var);
+
+        let est_const = unit_1d
+            .try_estimate_shared_var_es(
+                0.75,
+                1.96,
+                &[(5., 0.), (5., 0.), (5., 0.), (5., 0.)],
+                |f, _| Ok::<f64, QuadraticTiltError>(f),
+            )
+            .unwrap();
+        assert_eq!(est_const.var, 5.0);
+        assert_eq!(est_const.expected_shortfall, 5.0);
+        assert_eq!(est_const.es_standard_error, 0.0);
+        assert_eq!(est_const.var_confidence_interval, Some((5.0, 5.0)));
+
+        // 3. 1D GaussianQuadraticMixture vs d = 1 MultiFactorQuadraticMixture ULP parity.
+        let s_tilt = quadratic(1.0, 0.15, 0.3, 3.0, 0.)
+            .try_quadratic_tilt()
+            .unwrap();
+        let m_tilt =
+            MultiFactorQuadraticLossSpec::from_diagonal(0., vec![1.0], vec![0.15], 0.3, 3.0)
+                .unwrap()
+                .try_quadratic_tilt()
+                .unwrap();
+        let s_mix =
+            GaussianQuadraticMixture::from_components(&[(0.7, Some(s_tilt)), (0.3, None)]).unwrap();
+        let m_mix =
+            MultiFactorQuadraticMixture::from_components(1, &[(0.7, Some(m_tilt)), (0.3, None)])
+                .unwrap();
+        let rng = PhiloxRng::new(41);
+        let shocks_1d: Vec<(f64, f64)> = (0..256)
+            .map(|i| {
+                let [z, e, _, _] = rng.normal4(0, i);
+                (z, e)
+            })
+            .collect();
+        let z_vecs: Vec<[f64; 1]> = shocks_1d.iter().map(|&(z, _)| [z]).collect();
+        let shocks_md: Vec<(&[f64], f64)> = z_vecs
+            .iter()
+            .zip(&shocks_1d)
+            .map(|(zv, &(_, e))| (zv.as_slice(), e))
+            .collect();
+        let draws_1d: Vec<(usize, f64, f64)> = shocks_1d
+            .iter()
+            .enumerate()
+            .map(|(i, &(z, e))| (i % 2, z, e))
+            .collect();
+        let draws_md: Vec<(usize, &[f64], f64)> = z_vecs
+            .iter()
+            .zip(&draws_1d)
+            .map(|(zv, &(idx, _, e))| (idx, zv.as_slice(), e))
+            .collect();
+
+        let s_shared = s_mix
+            .try_estimate_shared_var_es(0.95, 1.96, &shocks_1d, |f, n| {
+                Ok::<f64, QuadraticTiltError>(f + 0.15 * f * f + 0.3 * n)
+            })
+            .unwrap();
+        let m_shared = m_mix
+            .try_estimate_shared_var_es(0.95, 1.96, &shocks_md, |f, n| {
+                Ok::<f64, QuadraticTiltError>(f[0] + 0.15 * f[0] * f[0] + 0.3 * n)
+            })
+            .unwrap();
+        let s_comp = s_mix
+            .try_estimate_component_var_es(0.95, 1.96, &draws_1d, |f, n| {
+                Ok::<f64, QuadraticTiltError>(f + 0.15 * f * f + 0.3 * n)
+            })
+            .unwrap();
+        let m_comp = m_mix
+            .try_estimate_component_var_es(0.95, 1.96, &draws_md, |f, n| {
+                Ok::<f64, QuadraticTiltError>(f[0] + 0.15 * f[0] * f[0] + 0.3 * n)
+            })
+            .unwrap();
+        for (a, b, tag) in [
+            (m_shared, s_shared, "shared"),
+            (m_comp, s_comp, "component"),
+        ] {
+            assert_within_ulps(a.var, b.var, 1, tag);
+            assert_within_ulps(a.expected_shortfall, b.expected_shortfall, 1, tag);
+            assert_within_ulps(a.es_standard_error, b.es_standard_error, 1, tag);
+            assert_within_ulps(a.tail_probability_at_var, b.tail_probability_at_var, 1, tag);
+            assert_within_ulps(
+                a.tail_probability_standard_error,
+                b.tail_probability_standard_error,
+                1,
+                tag,
+            );
+            assert_eq!(
+                a.var_confidence_interval.is_some(),
+                b.var_confidence_interval.is_some()
+            );
+            if let (Some((al, ah)), Some((bl, bh))) =
+                (a.var_confidence_interval, b.var_confidence_interval)
+            {
+                assert_within_ulps(al, bl, 1, "ci_lo");
+                assert_within_ulps(ah, bh, 1, "ci_hi");
+            }
+        }
+
+        // 4. Exact Gaussian linear loss L = Z ~ N(0, 1) convergence at alpha = 0.999
+        // and Sun-Hong ES SE + Glasserman VaR CI calibration.
+        let alpha = 0.999;
+        let exact_var = 3.090_232_306_167_813;
+        let exact_es = norm_pdf(exact_var) / (1.0 - alpha);
+        let lin_tilt = quadratic(1.0, 0.0, 0.0, exact_var, 0.0)
+            .try_quadratic_tilt()
+            .unwrap();
+        let lin_mix =
+            GaussianQuadraticMixture::from_components(&[(0.85, Some(lin_tilt)), (0.15, None)])
+                .unwrap();
+
+        let n_main = 8192_u32;
+        let main_shocks: Vec<(f64, f64)> = (0..n_main)
+            .map(|i| {
+                let [z, e, _, _] = rng.normal4(1, i);
+                (z, e)
+            })
+            .collect();
+        let main_est = lin_mix
+            .try_estimate_shared_var_es(alpha, 2.575_829_303_548_900_4, &main_shocks, |f, _| {
+                Ok::<f64, QuadraticTiltError>(f)
+            })
+            .unwrap();
+        assert!(main_est.expected_shortfall >= main_est.var);
+        assert!(
+            main_est.es_standard_error < 0.015,
+            "es_se={}",
+            main_est.es_standard_error
+        );
+        assert!(
+            (main_est.expected_shortfall - exact_es).abs() < 3.5 * main_est.es_standard_error,
+            "es={} exact={} se={}",
+            main_est.expected_shortfall,
+            exact_es,
+            main_est.es_standard_error
+        );
+        let (ci_lo, ci_hi) = main_est.var_confidence_interval.unwrap();
+        assert!(ci_lo <= main_est.var && main_est.var <= ci_hi);
+        assert!(
+            ci_lo <= exact_var && exact_var <= ci_hi,
+            "exact_var={exact_var} not in [{ci_lo}, {ci_hi}]"
+        );
+        assert!(
+            (main_est.tail_probability_at_var - (1.0 - alpha)).abs()
+                < 3.5 * main_est.tail_probability_standard_error
+        );
+
+        // Component-draw estimator convergence on the same Gaussian linear loss.
+        let comp_draws: Vec<(usize, f64, f64)> = (0..n_main)
+            .map(|i| {
+                let [z, e, _, _] = rng.normal4(2, i);
+                let idx = if (i % 20) < 17 { 0 } else { 1 };
+                (idx, z, e)
+            })
+            .collect();
+        let comp_est = lin_mix
+            .try_estimate_component_var_es(alpha, 2.575_829_303_548_900_4, &comp_draws, |f, _| {
+                Ok::<f64, QuadraticTiltError>(f)
+            })
+            .unwrap();
+        assert!(comp_est.expected_shortfall >= comp_est.var);
+        assert!(
+            (comp_est.expected_shortfall - exact_es).abs() < 3.5 * comp_est.es_standard_error,
+            "comp es={} exact={} se={}",
+            comp_est.expected_shortfall,
+            exact_es,
+            comp_est.es_standard_error
+        );
+        let (c_lo, c_hi) = comp_est.var_confidence_interval.unwrap();
+        assert!(c_lo <= comp_est.var && comp_est.var <= c_hi);
+
+        // Empirical Sun-Hong SE calibration across 32 independent batches.
+        let mut batch_es = Vec::with_capacity(32);
+        let mut batch_se = Vec::with_capacity(32);
+        for b in 0..32_u32 {
+            let batch_shocks: Vec<(f64, f64)> = (0..1024_u32)
+                .map(|i| {
+                    let [z, e, _, _] = rng.normal4(10 + u64::from(b), i);
+                    (z, e)
+                })
+                .collect();
+            let est = lin_mix
+                .try_estimate_shared_var_es(alpha, 1.96, &batch_shocks, |f, _| {
+                    Ok::<f64, QuadraticTiltError>(f)
+                })
+                .unwrap();
+            batch_es.push(est.expected_shortfall);
+            batch_se.push(est.es_standard_error);
+        }
+        let mean_es = batch_es.iter().sum::<f64>() / batch_es.len() as f64;
+        let emp_std = (batch_es.iter().map(|&v| (v - mean_es).powi(2)).sum::<f64>()
+            / (batch_es.len() - 1) as f64)
+            .sqrt();
+        let mean_reported_se = batch_se.iter().sum::<f64>() / batch_se.len() as f64;
+        let ratio = emp_std / mean_reported_se;
+        assert!(
+            (0.60..=1.50).contains(&ratio),
+            "Sun-Hong SE calibration ratio={ratio:.3} (emp={emp_std:.5}, rep={mean_reported_se:.5})"
+        );
+
+        // 5. Error contracts.
+        for bad_alpha in [0.0, 1.0, -0.05, 1.05, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                unit_1d.try_estimate_shared_var_es(bad_alpha, 1.96, &shocks_4, |_, _| {
+                    panic!("invalid alpha must not call loss_fn")
+                }),
+                Err(QuadraticTiltError::InvalidLoss)
+            );
+            assert_eq!(
+                m_mix.try_estimate_shared_var_es(bad_alpha, 1.96, &shocks_md, |_, _| {
+                    panic!("invalid alpha must not call loss_fn")
+                }),
+                Err(QuadraticTiltError::InvalidLoss)
+            );
+        }
+        for bad_z in [0.0, -1.96, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                unit_1d.try_estimate_shared_var_es(0.95, bad_z, &shocks_4, |_, _| {
+                    panic!("invalid ci_z_score must not call loss_fn")
+                }),
+                Err(QuadraticTiltError::InvalidLoss)
+            );
+        }
+        assert_eq!(
+            unit_1d.try_estimate_shared_var_es(0.95, 1.96, &[(1.0, 0.0)], |_, _| {
+                panic!("< 2 replicates must not call loss_fn")
+            }),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+        assert_eq!(
+            unit_1d.try_estimate_component_var_es(0.95, 1.96, &[(0, 1.0, 0.0)], |_, _| {
+                panic!("< 2 replicates must not call loss_fn")
+            }),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+        assert_eq!(
+            unit_1d.try_estimate_component_var_es(
+                0.95,
+                1.96,
+                &[(1, 0.0, 0.0), (0, 1.0, 0.0)],
+                |f, _| Ok::<f64, QuadraticTiltError>(f)
+            ),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+        assert_eq!(
+            m_mix.try_estimate_shared_var_es(
+                0.95,
+                1.96,
+                &[(&[0.0, 1.0][..], 0.0), (&[0.0][..], 0.0)],
+                |f, _| Ok::<f64, QuadraticTiltError>(f[0])
+            ),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+        assert_eq!(
+            unit_1d.try_estimate_shared_var_es(0.95, 1.96, &shocks_4, |f, _| {
+                Ok::<f64, QuadraticTiltError>(if f > 25. { f64::NAN } else { f })
+            }),
+            Err(QuadraticTiltError::NumericalFailure)
+        );
+        // Total sampled importance weight <= (1 - alpha) * N -> NumericalFailure.
+        let deep_tilt = quadratic(1.0, 0.0, 0.0, 6.0, 0.0)
+            .try_quadratic_tilt()
+            .unwrap();
+        let single_deep =
+            GaussianQuadraticMixture::from_components(&[(1.0, Some(deep_tilt))]).unwrap();
+        assert_eq!(
+            single_deep.try_estimate_shared_var_es(
+                0.50,
+                1.96,
+                &[(0.0, 0.0), (0.5, 0.0)],
+                |f, _| Ok::<f64, QuadraticTiltError>(f)
+            ),
+            Err(QuadraticTiltError::NumericalFailure)
+        );
+    }
+
+    #[test]
+    fn nested_var_allocation_matches_the_constrained_error_minimum() {
+        let spec = GordyJunejaNestedRiskSpec {
+            total_compute_budget_k: 24.576,
+            inner_repricing_noise_std: 1.,
+            quantile_loss_density: 0.25,
+            tail_density_steepness: 1.,
+        };
+        // The stationary point is N=16 with 1024 outer draws, each costing 24.
+        // Changing the variance slope from 0 to 2 reverses only the bias.
+        for scale in [1., 1e-200, 1e200] {
+            let scaled = GordyJunejaNestedRiskSpec {
+                inner_repricing_noise_std: scale,
+                quantile_loss_density: 0.25 / scale,
+                tail_density_steepness: 1. / scale,
+                ..spec
+            };
+            for sign in [1., -1.] {
+                let r = scaled
+                    .try_var_allocation(0.75, 8., (1. - sign) * scale)
+                    .unwrap();
+                assert!((r.optimal_inner_sample_size / 16. - 1.).abs() < 1e-13);
+                assert!((r.optimal_outer_scenarios_k - 1.024).abs() < 1e-13);
+                assert!((r.asymptotic_nested_var_bias / scale - sign / 32.).abs() < 1e-14);
+                assert!((r.optimal_nested_rmse / scale - 1. / 16.).abs() < 1e-14);
+            }
+        }
+        let flat = spec.try_var_allocation(0.75, 0., 1.).unwrap();
+        assert_eq!(flat.optimal_inner_sample_size, 1.);
+        assert_eq!(flat.asymptotic_nested_var_bias, 0.);
+        // The residual in (1+d)² - (1+2d) vanishes if the square rounds first.
+        let d = 2_f64.powi(-27);
+        let near = GordyJunejaNestedRiskSpec {
+            inner_repricing_noise_std: 1. + d,
+            quantile_loss_density: 0.5 / (d * d),
+            ..spec
+        }
+        .try_var_allocation(0.75, 0., 1. + 2. * d)
+        .unwrap();
+        assert!(near.optimal_inner_sample_size > 1.);
+        assert_eq!(
+            near.asymptotic_nested_var_bias * near.optimal_inner_sample_size,
+            0.5 * d * d
+        );
+        let capped = spec.try_var_allocation(0.75, 24574., 0.).unwrap();
+        assert_eq!(capped.optimal_inner_sample_size, 2.);
+        assert_eq!(capped.optimal_outer_scenarios_k, 0.001);
+        for (c, overhead, slope) in [
+            (0.5, 0., 0.),
+            (1., 0., 0.),
+            (0.75, -1., 0.),
+            (0.75, 24576., 0.),
+            (0.75, 0., f64::NAN),
+        ] {
+            assert!(spec.try_var_allocation(c, overhead, slope).is_err());
+        }
+    }
+
+    #[test]
+    fn nested_var_risk_derivative_includes_the_variance_slope() {
+        use ql_ad::Dual;
+        let fixed = Dual::<1>::from_value;
+        let spec = GordyJunejaNestedRiskSpec {
+            total_compute_budget_k: fixed(24.576),
+            inner_repricing_noise_std: fixed(1.),
+            quantile_loss_density: fixed(0.25),
+            tail_density_steepness: fixed(1.),
+        };
+        let r = spec
+            .try_var_allocation(0.75, fixed(8.), Dual::variable(0., 0))
+            .unwrap();
+        assert!((r.optimal_inner_sample_size.d[0] + 32. / 3.).abs() < 1e-13);
+        assert!((r.optimal_nested_rmse.d[0] + 1. / 64.).abs() < 1e-15);
+        let invalid = Dual {
+            val: 8.,
+            d: [f64::NAN],
+        };
+        assert!(spec.try_var_allocation(0.75, invalid, fixed(0.)).is_err());
+    }
+
     #[test]
     fn acerbi_tasche_properties() {
         let x = vec![-5.0, -2.0, -1.0, 1.0, 2.0, 3.0];

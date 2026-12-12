@@ -24,3 +24,6 @@ pub use vpp_engine::*;
 
 pub mod apo_spread_and_swaption;
 pub use apo_spread_and_swaption::*;
+
+pub mod apo_surface_and_basis_curve;
+pub use apo_surface_and_basis_curve::*;

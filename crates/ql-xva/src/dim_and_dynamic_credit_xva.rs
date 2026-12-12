@@ -7,6 +7,9 @@ use ql_ad::{Real, TapeScope};
 use ql_math::{PhiloxRng, inv_norm_cdf_f64, try_inv_norm_cdf_f64};
 use thiserror::Error;
 
+mod causal;
+pub use causal::CausalCvaBounds;
+
 /// Errors returned by DIM, dynamic-credit XVA, and credit migration engines.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum DimDynamicCreditError {
@@ -1145,6 +1148,8 @@ impl<T: Real> Default for DynamicCreditXvaConfig<T> {
 #[derive(Clone, Copy, Debug)]
 pub struct DynamicCreditXvaInput<'a, T: Real = f64> {
     pub exposure_cube: &'a NpvCube<T>,
+    /// Selects the exposure set. Auxiliary survival, discount and margin
+    /// cubes use their first set, even when the exposure index is nonzero.
     pub netting_set_idx: usize,
     pub discount_factors: &'a [T],
     pub stochastic_discount_cube: Option<&'a NpvCube<T>>,
@@ -1154,6 +1159,32 @@ pub struct DynamicCreditXvaInput<'a, T: Real = f64> {
     pub funding_borrow_spreads: Option<&'a [T]>,
     pub funding_lend_spreads: Option<&'a [T]>,
     pub im_funding_spreads: Option<&'a [T]>,
+}
+
+impl<T: Real> DynamicCreditXvaInput<'_, T> {
+    fn check_exposure_and_discount(&self) -> Res<()> {
+        check_cube(self.exposure_cube, "exposure_cube")?;
+        req_inp(
+            self.netting_set_idx < self.exposure_cube.n_netting_sets,
+            "bad netting_set_idx",
+        )?;
+        let ts = &self.exposure_cube.times;
+        if let Some(df) = self.stochastic_discount_cube {
+            check_match(
+                df,
+                ts,
+                self.exposure_cube.n_paths,
+                Some(0.0),
+                "stochastic_discount_cube",
+            )
+        } else {
+            let df = self.discount_factors;
+            req_inp(
+                df.len() == ts.len() && df.iter().all(|x| x.all_lanes_finite() && x.val() >= 0.0),
+                "invalid discount_factors",
+            )
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1222,19 +1253,9 @@ impl<T: Real> DynamicCreditXvaCalculator<T> {
 
     pub fn calculate(&self, inp: &DynamicCreditXvaInput<'_, T>) -> Res<DynamicCreditXvaReport<T>> {
         TapeScope::rollback_on_err(|| {
-            check_cube(inp.exposure_cube, "exposure_cube")?;
+            inp.check_exposure_and_discount()?;
             let (c, ts) = (&self.config, &inp.exposure_cube.times);
             let (nt, np) = (ts.len(), inp.exposure_cube.n_paths);
-            let ok_ns = inp.netting_set_idx < inp.exposure_cube.n_netting_sets;
-            req_inp(ok_ns, "bad netting_set_idx")?;
-            if let Some(df_c) = inp.stochastic_discount_cube {
-                check_match(df_c, ts, np, Some(0.0), "stochastic_discount_cube")?;
-            } else {
-                let df = inp.discount_factors;
-                let ok =
-                    df.len() == nt && df.iter().all(|x| x.all_lanes_finite() && x.val() >= 0.0);
-                req_inp(ok, "invalid discount_factors")?;
-            }
             check_surv(inp.cpty_survival_cube, ts, np, "cpty_survival_cube")?;
             if let Some(own) = inp.own_survival_cube {
                 check_surv(own, ts, np, "own_survival_cube")?;
@@ -1345,6 +1366,425 @@ impl<T: Real> DynamicCreditXvaCalculator<T> {
                 average_cpty_survival: avg_sc,
                 average_own_survival: avg_sb,
             })
+        })
+    }
+}
+
+/// Unilateral CVA under all couplings of whole exposure paths and default buckets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CvaDependenceBounds {
+    /// Extremal CVAs and joint probabilities indexed by `[path][bucket]`.
+    pub bounds: ql_ad::TransportBounds,
+    /// CVA when default time is independent of the discounted exposure path.
+    pub independent_cva: f64,
+    /// CVA under the supplied path-conditional counterparty survival curves.
+    pub observed_cva: f64,
+    /// Unconditional probabilities of default by interval, then survival to the end.
+    pub default_time_mass: Vec<f64>,
+}
+
+/// Tempered dependence between full exposure paths and default intervals.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TemperedCvaReport {
+    /// Expected discounted loss under the fitted law, before any entropy penalty.
+    pub cva: f64,
+    pub independent_cva: f64,
+    /// Relative entropy of the coupling against the product law, in nats.
+    pub kl_to_independence: f64,
+    /// Joint probabilities by path and interval, with survival in the final column.
+    pub coupling: Vec<Vec<f64>>,
+    pub max_relative_marginal_error: f64,
+    pub iterations: usize,
+}
+
+/// Brackets for both unilateral CVA extrema on the original path grid.
+/// To numerical tolerance, the minimum is in `[lower_outer, lower_inner]`
+/// and the maximum is in `[upper_inner, upper_outer]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CvaDependenceEnclosure {
+    pub lower_outer: f64,
+    pub lower_inner: f64,
+    pub upper_inner: f64,
+    pub upper_outer: f64,
+    pub independent_cva: f64,
+    pub observed_cva: f64,
+    /// Absolute comparison tolerance in CVA units, separate from the bracket widths.
+    pub numerical_tolerance: f64,
+}
+
+struct CvaLossGrid {
+    loss: Vec<Vec<f64>>,
+    default_time_mass: Vec<f64>,
+    independent_cva: f64,
+    observed_cva: f64,
+    scale: f64,
+}
+
+impl CvaLossGrid {
+    fn midrange(values: impl Iterator<Item = f64> + Clone) -> f64 {
+        let lo = values.clone().fold(f64::INFINITY, f64::min);
+        lo.midpoint(values.fold(f64::NEG_INFINITY, f64::max))
+    }
+
+    fn log_normalizer(values: impl Iterator<Item = f64> + Clone, mass: f64) -> (f64, f64) {
+        let peak = values.clone().fold(f64::NEG_INFINITY, f64::max);
+        let sum = Self::sum(values.map(|v| (v - peak).exp()));
+        (peak, mass.ln() - sum.ln())
+    }
+
+    fn fit_tilt(
+        &self,
+        active: &[usize],
+        theta: f64,
+        max_iterations: usize,
+    ) -> Res<(Vec<Vec<f64>>, usize)> {
+        let q = &self.default_time_mass;
+        let p = 1. / self.loss.len() as f64;
+        let mut coupling = vec![vec![0.; q.len()]; self.loss.len()];
+        let mut independent = true;
+        // Row and column shifts leave the optimizer unchanged. Center columns
+        // first so a large constant loss at one date cannot mask another date.
+        for &j in active {
+            let values = self.loss.iter().map(|row| row[j]);
+            let mid = Self::midrange(values.clone());
+            for (row, value) in coupling.iter_mut().zip(values) {
+                row[j] = value - mid;
+            }
+        }
+        for row in &mut coupling {
+            let mid = Self::midrange(active.iter().map(|&j| row[j]));
+            for &j in active {
+                let tilt = theta * (row[j] - mid);
+                // Positive f64 probabilities have a finite log range.
+                req_num(
+                    tilt.abs() <= -f64::from_bits(1).ln(),
+                    "unrepresentable loss tilt",
+                )?;
+                independent &= tilt == 0.;
+                row[j] = tilt;
+            }
+        }
+        if independent {
+            for row in &mut coupling {
+                for &j in active {
+                    row[j] = p * q[j];
+                }
+            }
+            return Ok((coupling, 0));
+        }
+
+        for iteration in 1..=max_iterations {
+            for &j in active {
+                let (peak, shift) = Self::log_normalizer(coupling.iter().map(|r| r[j]), q[j]);
+                for row in &mut coupling {
+                    row[j] = (row[j] - peak) + shift;
+                }
+            }
+            for row in &mut coupling {
+                let (peak, shift) = Self::log_normalizer(active.iter().map(|&j| row[j]), p);
+                for &j in active {
+                    row[j] = (row[j] - peak) + shift;
+                }
+            }
+            if active.iter().all(|&j| {
+                let mass = Self::sum(coupling.iter().map(|r| r[j].exp()));
+                (mass / q[j] - 1.).abs() <= 1e-12
+            }) {
+                for row in &mut coupling {
+                    for &j in active {
+                        row[j] = row[j].exp();
+                    }
+                }
+                return Ok((coupling, iteration));
+            }
+        }
+        Err(E::NumericalFailure(
+            "CVA proportional fitting did not converge".into(),
+        ))
+    }
+
+    // Compensate path sums so repeated probabilities preserve unit total mass.
+    fn add(sum: &mut f64, correction: &mut f64, value: f64) {
+        let term = value - *correction;
+        let next = *sum + term;
+        *correction = (next - *sum) - term;
+        *sum = next;
+    }
+
+    fn sum(values: impl Iterator<Item = f64>) -> f64 {
+        let (mut sum, mut correction) = (0., 0.);
+        for value in values {
+            Self::add(&mut sum, &mut correction, value);
+        }
+        sum
+    }
+
+    fn solve(&self, weights: &[f64], costs: &[Vec<f64>]) -> Res<ql_ad::TransportBounds> {
+        ql_ad::try_transport_bounds(weights, &self.default_time_mass, costs, None)
+            .map_err(|e| E::NumericalFailure(e.to_string()))
+    }
+
+    // Reprice a dual potential on every original path. Center it on the most
+    // probable bucket to reduce cancellation for rare defaults.
+    fn outer(&self, potential: &[f64], sign: f64) -> Res<f64> {
+        if self.scale == 0.0 {
+            return Ok(0.0);
+        }
+        let q = &self.default_time_mass;
+        let anchor = (0..q.len()).max_by(|&i, &j| q[i].total_cmp(&q[j])).unwrap();
+        let center = potential[anchor] / self.scale;
+        let active: Vec<_> = (0..q.len())
+            .filter(|&j| q[j] > 0.0)
+            .map(|j| (j, potential[j] / self.scale - center))
+            .collect();
+        let dual = Self::sum(active.iter().map(|&(j, v)| q[j] * v));
+        let response = Self::sum(self.loss.iter().map(|row| {
+            active
+                .iter()
+                .map(|&(j, v)| sign * (row[j] / self.scale - v))
+                .fold(f64::NEG_INFINITY, f64::max)
+        })) / self.loss.len() as f64;
+        let value = dual + sign * response;
+        req_num(value.is_finite(), "non-finite CVA dual")?;
+        Ok(value.clamp(0.0, 1.0) * self.scale)
+    }
+}
+
+// Median splits along the bucket with the widest spread in discounted loss.
+fn group_losses(
+    rows: &mut [Vec<f64>],
+    groups: usize,
+    means: &mut Vec<Vec<f64>>,
+    counts: &mut Vec<f64>,
+) {
+    if groups > 1 {
+        let mut widest = 0.0;
+        let mut bucket = 0;
+        for j in 0..rows[0].len() {
+            let (mut lo, mut hi) = (f64::MAX, 0.0_f64);
+            for row in rows.iter() {
+                lo = lo.min(row[j]);
+                hi = hi.max(row[j]);
+            }
+            if hi - lo > widest {
+                widest = hi - lo;
+                bucket = j;
+            }
+        }
+        if widest > 0.0 {
+            let mid = rows.len() / 2;
+            rows.select_nth_unstable_by(mid, |a, b| a[bucket].total_cmp(&b[bucket]));
+            group_losses(&mut rows[..mid], groups / 2, means, counts);
+            group_losses(&mut rows[mid..], groups - groups / 2, means, counts);
+            return;
+        }
+    }
+    let mut mean = vec![0.0; rows[0].len()];
+    for (i, row) in rows.iter().enumerate() {
+        for (m, x) in mean.iter_mut().zip(row) {
+            *m += (x - *m) / (i + 1) as f64;
+        }
+    }
+    means.push(mean);
+    counts.push(rows.len() as f64);
+}
+
+impl DynamicCreditXvaCalculator<f64> {
+    /// Maximize `theta * CVA - KL(coupling || independence)` with the marginals
+    /// and loss convention of [Self::unilateral_cva_bounds] (Glasserman & Yang,
+    /// §3). Theta has inverse loss units. Positive values stress wrong-way risk,
+    /// negative values stress right-way risk and zero gives exact independence.
+    /// Log-domain proportional fitting requires both relative marginal errors
+    /// below 1e-12 and representable positive probabilities on the active grid.
+    pub fn tempered_unilateral_cva(
+        &self,
+        inp: &DynamicCreditXvaInput<'_>,
+        theta: f64,
+        max_iterations: usize,
+    ) -> Res<TemperedCvaReport> {
+        req_inp(
+            theta.is_finite() && max_iterations > 0,
+            "invalid tilt or iteration limit",
+        )?;
+        let grid = self.cva_loss_grid(inp)?;
+        let q = &grid.default_time_mass;
+        let p = 1. / grid.loss.len() as f64;
+        let active: Vec<_> = (0..q.len()).filter(|&j| q[j] > 0.).collect();
+        let (coupling, iterations) = grid.fit_tilt(&active, theta, max_iterations)?;
+        let mut error = 0.0_f64;
+        let (mut cva, mut kl, mut cva_err, mut kl_err) = (0., 0., 0., 0.);
+        for (row, loss) in coupling.iter().zip(&grid.loss) {
+            error = error.max((CvaLossGrid::sum(row.iter().copied()) / p - 1.).abs());
+            for &j in &active {
+                let (w, base) = (row[j], p * q[j]);
+                req_num(w > 0. && base > 0., "unrepresentable CVA probability")?;
+                CvaLossGrid::add(&mut cva, &mut cva_err, w * loss[j]);
+                // Sum w ln(w/base) - w + base to avoid cancellation near independence.
+                let ratio = w / base;
+                let divergence = ratio.mul_add(ratio.ln(), 1. - ratio).max(0.);
+                CvaLossGrid::add(&mut kl, &mut kl_err, base * divergence);
+            }
+        }
+        for &j in &active {
+            error = error.max((CvaLossGrid::sum(coupling.iter().map(|r| r[j])) / q[j] - 1.).abs());
+        }
+        req_num(
+            error <= 1e-12 && cva.is_finite() && kl.is_finite(),
+            "invalid tempered CVA",
+        )?;
+        Ok(TemperedCvaReport {
+            cva: if iterations == 0 {
+                grid.independent_cva
+            } else {
+                cva
+            },
+            independent_cva: grid.independent_cva,
+            kl_to_independence: kl,
+            coupling,
+            max_relative_marginal_error: error,
+            iterations,
+        })
+    }
+
+    /// Sharp finite-grid dependence stresses to LP tolerance. Each path has mass 1/N and incurs
+    /// LGD × DF × max(exposure − applicable DIM, 0) at the right endpoint of
+    /// the default interval, or zero on survival. Discounts and DIM stay on path.
+    ///
+    /// Survival starts at one at time zero and must be nonincreasing on each
+    /// path. Its decrements give the observed conditional law. Zero-probability
+    /// intervals carry zero cost in the transport problem. The extremes
+    /// preserve only its default-time marginal and may depend on future exposure.
+    /// Own default, first-to-default effects and funding are excluded even when
+    /// configured for bilateral XVA.
+    pub fn unilateral_cva_bounds(
+        &self,
+        inp: &DynamicCreditXvaInput<'_>,
+    ) -> Res<CvaDependenceBounds> {
+        let grid = self.cva_loss_grid(inp)?;
+        let n = grid.loss.len();
+        let bounds = grid.solve(&vec![1.0 / n as f64; n], &grid.loss)?;
+        let tol = 1e-9 * grid.scale;
+        req_num(
+            [grid.observed_cva, grid.independent_cva]
+                .into_iter()
+                .all(|v| bounds.lower.value - v <= tol && v - bounds.upper.value <= tol),
+            "CVA outside dependence bounds",
+        )?;
+        Ok(CvaDependenceBounds {
+            bounds,
+            independent_cva: grid.independent_cva,
+            observed_cva: grid.observed_cva,
+            default_time_mass: grid.default_time_mass,
+        })
+    }
+
+    /// Approximate [the same stresses](Self::unilateral_cva_bounds) using at
+    /// most `max_groups` LP rows. All paths contribute to the default law,
+    /// loss grid and dual evaluation. The group mean LP supplies attainable
+    /// values by assigning each member the same conditional default law.
+    /// The outer values use the LP's bucket potentials on individual paths.
+    pub fn unilateral_cva_enclosure(
+        &self,
+        inp: &DynamicCreditXvaInput<'_>,
+        max_groups: usize,
+    ) -> Res<CvaDependenceEnclosure> {
+        req_inp(max_groups > 0, "max_groups must be positive")?;
+        let mut grid = self.cva_loss_grid(inp)?;
+        let n = grid.loss.len();
+        let (mut means, mut weights) = (Vec::new(), Vec::new());
+        group_losses(&mut grid.loss, max_groups.min(n), &mut means, &mut weights);
+        for weight in &mut weights {
+            *weight /= n as f64;
+        }
+        let bounds = grid.solve(&weights, &means)?;
+        let lower_outer = grid.outer(&bounds.lower.target_potentials, -1.0)?;
+        let upper_outer = grid.outer(&bounds.upper.target_potentials, 1.0)?;
+        let (observed_cva, independent_cva) = (grid.observed_cva, grid.independent_cva);
+        let lower_inner = bounds.lower.value.min(observed_cva).min(independent_cva);
+        let upper_inner = bounds.upper.value.max(observed_cva).max(independent_cva);
+        let numerical_tolerance = 1e-9 * grid.scale;
+        req_num(
+            lower_outer - lower_inner <= numerical_tolerance
+                && upper_inner - upper_outer <= numerical_tolerance,
+            "inconsistent CVA enclosure",
+        )?;
+        Ok(CvaDependenceEnclosure {
+            lower_outer,
+            lower_inner,
+            upper_inner,
+            upper_outer,
+            independent_cva,
+            observed_cva,
+            numerical_tolerance,
+        })
+    }
+
+    fn cva_loss_grid(&self, inp: &DynamicCreditXvaInput<'_>) -> Res<CvaLossGrid> {
+        inp.check_exposure_and_discount()?;
+        let ts = &inp.exposure_cube.times;
+        let (nt, np) = (ts.len(), inp.exposure_cube.n_paths);
+        let surv = inp.cpty_survival_cube;
+        check_match(surv, ts, np, Some(0.0), "cpty_survival_cube")?;
+        let dim = inp.dim_cube.filter(|_| self.config.apply_dim_to_exposure);
+        if let Some(d) = dim {
+            check_match(d, ts, np, Some(0.0), "dim_cube")?;
+        }
+
+        let weight = 1.0 / np as f64;
+        let mut default_time_mass = vec![0.0; nt + 1];
+        let mut loss = vec![vec![0.0; nt + 1]; np];
+        let (mut observed_cva, mut independent_cva) = (0.0, 0.0);
+        let (mut obs_err, mut ind_err) = (0., 0.);
+        let mut scale = 0.0_f64;
+        for (k, &t) in ts.iter().enumerate() {
+            let s = surv.time_slice(0, k);
+            let prev = k.checked_sub(1).map(|j| surv.time_slice(0, j));
+            let decrement = |p: usize| prev.map_or(1.0, |v| v[p]) - s[p];
+            req_inp(
+                (0..np)
+                    .map(decrement)
+                    .all(|d| d >= 0.0 && (t > 0.0 || d == 0.0)),
+                "invalid conditional survival",
+            )?;
+            let mass = CvaLossGrid::sum((0..np).map(decrement));
+            default_time_mass[k] = weight * mass;
+            if mass == 0.0 || self.config.cpty_lgd == 0.0 {
+                continue;
+            }
+            let exp = inp.exposure_cube.time_slice(inp.netting_set_idx, k);
+            let margin = dim.map(|d| d.time_slice(0, k));
+            let dfs = inp.stochastic_discount_cube.map(|d| d.time_slice(0, k));
+            for (p, row) in loss.iter_mut().enumerate() {
+                let df = dfs.map_or_else(|| inp.discount_factors[k], |v| v[p]);
+                let ep = (exp[p] - margin.map_or(0.0, |v| v[p])).max(0.0);
+                let cost = self.config.cpty_lgd * df.max(ep) * df.min(ep);
+                req_fin(cost.is_finite(), "non-finite discounted credit loss")?;
+                scale = scale.max(cost);
+                row[k] = cost;
+                CvaLossGrid::add(
+                    &mut observed_cva,
+                    &mut obs_err,
+                    cost * decrement(p) * weight,
+                );
+                CvaLossGrid::add(
+                    &mut independent_cva,
+                    &mut ind_err,
+                    cost * default_time_mass[k] * weight,
+                );
+            }
+        }
+        default_time_mass[nt] =
+            weight * CvaLossGrid::sum(surv.time_slice(0, nt - 1).iter().copied());
+        req_fin(
+            observed_cva.is_finite() && independent_cva.is_finite(),
+            "non-finite CVA",
+        )?;
+        Ok(CvaLossGrid {
+            loss,
+            independent_cva,
+            observed_cva,
+            default_time_mass,
+            scale,
         })
     }
 }

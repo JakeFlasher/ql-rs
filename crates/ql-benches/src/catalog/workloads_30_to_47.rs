@@ -675,7 +675,7 @@ fn krd_lpi_coco_bergomi2f_cgmy_gueant_meucci_workloads<T: Real>(x: [T; 4]) -> [T
     let mot =
         ql_ad::solve_mot_super_replication_bounds_and_ift(&ql_ad::MotSuperReplicationIftSpec {
             support_grid: vec![T::from_f64(0.8), T::one(), T::from_f64(1.2)],
-            marginal_t1_probs: vec![T::from_f64(0.2), T::from_f64(0.5), T::from_f64(0.3)],
+            marginal_t1_probs: vec![T::from_f64(0.2), T::from_f64(0.6), T::from_f64(0.2)],
             marginal_t2_probs: vec![T::from_f64(0.25), T::from_f64(0.5), T::from_f64(0.25)],
             forward_start_strike: T::from_f64(0.95) + x[3] * T::from_f64(0.001),
             entropic_regularization_eps: T::from_f64(0.02),

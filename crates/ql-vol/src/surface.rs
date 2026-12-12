@@ -1,4 +1,7 @@
 use crate::black::VolError;
+use crate::{
+    EssviSlice, GlobalEssviMotError, GlobalEssviSpec, calibrate_global_essvi, evaluate_essvi_slice,
+};
 use nalgebra::{DMatrix, DVector};
 use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real};
 use ql_math::{MathError, levenberg_marquardt};
@@ -142,129 +145,158 @@ pub struct MingoneGlobalArbitrageFreeEssviReport<T: Real = f64> {
     pub atm_total_var_error: T,
 }
 
+/// Compatibility entry point. Invalid inputs return empty vectors and NaN diagnostics.
 pub fn evaluate_mingone_global_arbitrage_free_essvi<T: Real>(
     s: &MingoneGlobalArbitrageFreeEssviSpec<T>,
 ) -> MingoneGlobalArbitrageFreeEssviReport<T> {
-    let m = s.expiries.len();
-    let mut th: Vec<T> = Vec::with_capacity(m);
-    let mut rh: Vec<T> = Vec::with_capacity(m);
-    let mut ps: Vec<T> = Vec::with_capacity(m);
-    let mut prev_t = T::zero();
-    let mut prev_p = T::zero();
-    for i in 0..m {
-        let u = *s.raw_theta_increments.get(i).unwrap_or(&T::zero());
-        let inc = (T::one() + u.exp()).ln() + T::from_f64(1e-4);
-        let t = prev_t + inc;
-        let r = T::from_f64(0.95) * s.raw_rho_params.get(i).copied().unwrap_or(T::zero()).tanh();
-        let pmax1 = T::from_f64(3.95) / (T::one() + r.abs());
-        let pmax2 = (T::from_f64(3.95) * t / (T::one() + r.abs())).sqrt();
-        let pmax = pmax1.min_val(pmax2);
-        let pmin = if i == 0 {
+    try_evaluate_mingone_global_arbitrage_free_essvi(s).unwrap_or_else(|_| {
+        let missing = T::from_f64(f64::NAN);
+        MingoneGlobalArbitrageFreeEssviReport {
+            calibrated_thetas: Vec::new(),
+            calibrated_rhos: Vec::new(),
+            calibrated_psis: Vec::new(),
+            slice0_implied_vols: Vec::new(),
+            slice1_implied_vols: Vec::new(),
+            min_durrleman_butterfly_g: missing,
+            min_calendar_variance_spread: missing,
+            atm_skew_slice0: missing,
+            atm_total_var_error: missing,
+        }
+    })
+}
+
+/// Map latent coordinates to target levels, then enforce the global bounds.
+/// The reported Durrleman and calendar minima are evaluated on the supplied grid.
+pub fn try_evaluate_mingone_global_arbitrage_free_essvi<T: Real>(
+    s: &MingoneGlobalArbitrageFreeEssviSpec<T>,
+) -> Result<MingoneGlobalArbitrageFreeEssviReport<T>, GlobalEssviMotError> {
+    ql_ad::TapeScope::rollback_on_err(|| evaluate_latent_slices(s))
+}
+
+fn evaluate_latent_slices<T: Real>(
+    s: &MingoneGlobalArbitrageFreeEssviSpec<T>,
+) -> Result<MingoneGlobalArbitrageFreeEssviReport<T>, GlobalEssviMotError> {
+    use GlobalEssviMotError::{InvalidInput, NonFinite};
+    let n = s.expiries.len();
+    let grid = &s.test_log_moneyness_grid;
+    if n == 0
+        || grid.is_empty()
+        || s.raw_theta_increments.len() != n
+        || s.raw_psi_fractions.len() != n
+        || s.raw_rho_params.len() != n
+    {
+        return Err(InvalidInput(
+            "expected one latent triple per expiry and a nonempty grid",
+        ));
+    }
+    if !s
+        .raw_theta_increments
+        .iter()
+        .chain(&s.raw_rho_params)
+        .chain(&s.raw_psi_fractions)
+        .chain(grid)
+        .all(Real::all_lanes_finite)
+    {
+        return Err(NonFinite);
+    }
+    let mut spec = GlobalEssviSpec {
+        expiries: s.expiries.clone(),
+        theta: Vec::with_capacity(n),
+        rho: Vec::with_capacity(n),
+        psi: Vec::with_capacity(n),
+        smooth_order: 16.,
+    };
+    let mut theta = T::zero();
+    for i in 0..n {
+        let u = s.raw_theta_increments[i];
+        let inc = if u.val() > 0. {
+            u + (-u).exp().ln_1p()
+        } else {
+            u.exp().ln_1p()
+        };
+        theta += inc + 1e-4;
+        let rho = s.raw_rho_params[i].tanh() * 0.95;
+        let d = T::one() + rho.abs();
+        let cap = (T::from_f64(3.95) / d).min_val((theta / d * 3.95).sqrt());
+        let floor = if i == 0 {
             T::zero()
         } else {
-            prev_p * (T::one() + rh[i - 1].abs())
-                / (T::one() - r.abs() * T::from_f64(0.2)).max_val(T::from_f64(1e-4))
+            spec.psi[i - 1] * (T::one() + spec.rho[i - 1].abs()) / (T::one() - rho.abs() * 0.2)
         };
-        let upsi = s.raw_psi_fractions.get(i).copied().unwrap_or(T::zero());
-        let sig = T::one() / (T::one() + (-upsi).exp());
-        let p = pmin + sig * (pmax - pmin).max_val(T::from_f64(1e-4));
-        th.push(t);
-        rh.push(r);
-        ps.push(p);
-        prev_t = t;
-        prev_p = p;
-    }
-    let mut gmin = T::from_f64(1e9);
-    let mut cmin = T::from_f64(1e9);
-    let mut vols0 = Vec::with_capacity(s.test_log_moneyness_grid.len());
-    let mut vols1 = Vec::with_capacity(s.test_log_moneyness_grid.len());
-    let exp0 = s
-        .expiries
-        .first()
-        .copied()
-        .unwrap_or(T::one())
-        .max_val(T::from_f64(1e-8));
-    let exp1 = s
-        .expiries
-        .get(1)
-        .copied()
-        .unwrap_or(s.expiries.first().copied().unwrap_or(T::one()))
-        .max_val(T::from_f64(1e-8));
-    let phis: Vec<T> = (0..m)
-        .map(|i| ps[i] / th[i].max_val(T::from_f64(1e-12)))
-        .collect();
-    let one_m_rho2: Vec<T> = rh.iter().map(|rho| T::one() - *rho * *rho).collect();
-    let eval = |i: usize, k: T| -> T {
-        if i >= m {
-            return T::zero();
-        }
-        let theta = th[i];
-        let rho = rh[i];
-        let phi = phis[i];
-        let u = phi * k + rho;
-        let q = (u * u + one_m_rho2[i]).max_val(T::from_f64(1e-16)).sqrt();
-        theta * (T::one() + rho * phi * k + q) / T::from_f64(2.0)
-    };
-    for &k in &s.test_log_moneyness_grid {
-        let w0 = eval(0, k).max_val(T::from_f64(1e-12));
-        let w1 = if m > 1 {
-            eval(1, k).max_val(T::from_f64(1e-12))
+        let v = s.raw_psi_fractions[i];
+        let fraction = if v.val() >= 0. {
+            T::one() / (T::one() + (-v).exp())
         } else {
-            w0
+            let e = v.exp();
+            e / (T::one() + e)
         };
-        vols0.push((w0 / exp0).sqrt());
-        vols1.push((w1 / exp1).sqrt());
-        let mut prev_w = T::zero();
-        for i in 0..m {
-            let theta = th[i];
-            let rho = rh[i];
-            let phi = phis[i];
-            let u = phi * k + rho;
-            let q = (u * u + one_m_rho2[i]).max_val(T::from_f64(1e-16)).sqrt();
-            let w = if i == 0 {
-                w0
-            } else if i == 1 && m > 1 {
-                w1
-            } else {
-                theta * (T::one() + rho * phi * k + q) / T::from_f64(2.0)
-            };
-            let wp = ps[i] / T::from_f64(2.0) * (rho + u / q);
-            let wpp = ps[i] * phi * one_m_rho2[i] / (T::from_f64(2.0) * q * q * q);
-            let g = (T::one() - k * wp / (T::from_f64(2.0) * w.max_val(T::from_f64(1e-12))))
-                .powf(2.0)
-                - wp * wp / T::from_f64(4.0)
-                    * (T::one() / w.max_val(T::from_f64(1e-12)) + T::from_f64(0.25))
-                + wpp / T::from_f64(2.0);
-            gmin = gmin.min_val(g);
-            if i > 0 {
-                cmin = cmin.min_val(w - prev_w);
+        spec.theta.push(theta);
+        spec.rho.push(rho);
+        spec.psi.push(
+            (floor + fraction * (cap - floor).max_val(T::from_f64(1e-4)))
+                .max_val(T::from_f64(f64::MIN_POSITIVE)),
+        );
+    }
+    let slices = calibrate_global_essvi(&spec)?.slices;
+    let first = &slices[0];
+    let mut vols = [
+        Vec::with_capacity(grid.len()),
+        Vec::with_capacity(grid.len()),
+    ];
+    let mut gmin = T::from_f64(f64::MAX);
+    let mut cmin = if n > 1 { gmin } else { T::one() };
+    for &k in grid {
+        let mut previous = T::zero();
+        for (i, slice) in slices.iter().enumerate() {
+            let w = evaluate_essvi_slice(slice, k);
+            if !w.all_lanes_finite() || w.val() <= 0. {
+                return Err(NonFinite);
             }
-            prev_w = w;
+            if i < 2 {
+                let v = (w / slice.expiry).sqrt();
+                if !v.all_lanes_finite() {
+                    return Err(NonFinite);
+                }
+                vols[i].push(v);
+            }
+            if i > 0 {
+                cmin = cmin.min_val(w - previous);
+            }
+            previous = w;
+            let phi = slice.psi / slice.theta;
+            let u = phi * k + slice.rho;
+            let d = T::one() - slice.rho * slice.rho;
+            let q = (u * u + d).sqrt();
+            let wp = slice.psi * 0.5 * (slice.rho + u / q);
+            let wpp = slice.psi * phi * d / (q * q * q * 2.);
+            let g = (T::one() - k * wp / (w * 2.)).powf(2.)
+                - wp * wp * 0.25 * (T::one() / w + 0.25)
+                + wpp * 0.5;
+            if !g.all_lanes_finite() {
+                return Err(NonFinite);
+            }
+            gmin = gmin.min_val(g);
         }
     }
-
-    let cal = if m > 1 { cmin } else { T::one() };
-    let skew = if m > 0 {
-        T::from_f64(0.5) * rh[0] * ps[0] / (th[0] * s.expiries[0].max_val(T::from_f64(1e-8))).sqrt()
-    } else {
-        T::zero()
-    };
-    let atm_err = if m > 0 {
-        (eval(0, T::zero()) - th[0]).abs()
-    } else {
-        T::zero()
-    };
-    MingoneGlobalArbitrageFreeEssviReport {
-        calibrated_thetas: th,
-        calibrated_rhos: rh,
-        calibrated_psis: ps,
-        slice0_implied_vols: vols0,
-        slice1_implied_vols: vols1,
-        min_durrleman_butterfly_g: gmin,
-        min_calendar_variance_spread: cal,
-        atm_skew_slice0: skew,
-        atm_total_var_error: atm_err,
+    if n == 1 {
+        vols[1] = vols[0].clone();
     }
+    let [slice0_implied_vols, slice1_implied_vols] = vols;
+    let skew = first.rho * first.psi * 0.5 / first.theta.sqrt() / first.expiry.sqrt();
+    if !skew.all_lanes_finite() || !cmin.all_lanes_finite() {
+        return Err(NonFinite);
+    }
+    Ok(MingoneGlobalArbitrageFreeEssviReport {
+        calibrated_thetas: slices.iter().map(|s| s.theta).collect(),
+        calibrated_rhos: spec.rho,
+        calibrated_psis: slices.iter().map(|s| s.psi).collect(),
+        slice0_implied_vols,
+        slice1_implied_vols,
+        min_durrleman_butterfly_g: gmin,
+        min_calendar_variance_spread: cmin,
+        atm_skew_slice0: skew,
+        atm_total_var_error: (evaluate_essvi_slice(first, T::zero()) - first.theta).abs(),
+    })
 }
 
 pub use volsurf::smile::{SabrSmile, SviSmile};
@@ -1259,14 +1291,29 @@ pub struct AdEssviSlice<T: Real> {
 }
 impl<T: Real> AdEssviSlice<T> {
     pub fn total_variance(&self, strike: T) -> T {
-        let k = (strike / self.forward).ln();
-        let phi = self.psi / self.theta.max_val(T::from_f64(1e-12));
-        self.theta
-            * 0.5
-            * (T::one()
-                + self.rho * phi * k
-                + ((phi * k + self.rho) * (phi * k + self.rho) + T::one() - self.rho * self.rho)
-                    .sqrt())
+        if self.theta.val() == 0. {
+            return T::zero();
+        }
+        let slice = EssviSlice {
+            expiry: self.expiry,
+            theta: self.theta,
+            rho: self.rho,
+            psi: self.psi,
+        };
+        evaluate_essvi_slice(&slice, (strike / self.forward).ln())
+    }
+    // Mingone §5.1 interpolates θ, ψ and ρψ at the same time weight.
+    fn interpolate(&self, other: &Self, a: T, expiry: T) -> Self {
+        let lerp = |x: T, y: T| x * (T::one() - a) + y * a;
+        let psi = lerp(self.psi, other.psi);
+        let rp = lerp(self.rho * self.psi, other.rho * other.psi);
+        Self {
+            forward: lerp(self.forward, other.forward),
+            expiry,
+            theta: lerp(self.theta, other.theta),
+            rho: if psi.val() == 0. { T::zero() } else { rp / psi },
+            psi,
+        }
     }
     pub fn implied_vol(&self, strike: T) -> T {
         (self.total_variance(strike) / self.expiry.max_val(T::from_f64(1e-12)))
@@ -1319,20 +1366,9 @@ impl<T: Real> AdEssviSurface<T> {
         let a = ((T::from_f64(expiry) - self.slices[i - 1].expiry) / denom)
             .max_val(T::zero())
             .min_val(T::one());
-        let s0 = &self.slices[i - 1];
-        let s1 = &self.slices[i];
-        let theta = s0.theta * (T::one() - a) + s1.theta * a;
-        let psi = s0.psi * (T::one() - a) + s1.psi * a;
-        let rp = s0.rho * s0.psi * (T::one() - a) + s1.rho * s1.psi * a;
-        let rho = rp / psi.max_val(T::from_f64(1e-12));
-        AdEssviSlice {
-            forward: s0.forward * (T::one() - a) + s1.forward * a,
-            expiry: T::from_f64(expiry),
-            theta,
-            rho,
-            psi,
-        }
-        .total_variance(strike)
+        self.slices[i - 1]
+            .interpolate(&self.slices[i], a, T::from_f64(expiry))
+            .total_variance(strike)
     }
     pub fn implied_vol(&self, expiry: f64, strike: T) -> T {
         if expiry <= 0.0 || !expiry.is_finite() {
@@ -1342,38 +1378,58 @@ impl<T: Real> AdEssviSurface<T> {
             .max_val(T::zero())
             .sqrt()
     }
+    /// Conservative eSSVI test: Gatheral–Jacquier bounds, ordered wings and
+    /// nonincreasing ψ/θ, plus actual variance spreads at common log(K/F).
     pub fn is_arbitrage_free(&self, k_grid: &[f64]) -> bool {
-        if self.slices.is_empty()
-            || self.slices.iter().any(|s| {
-                !s.forward.val().is_finite()
-                    || s.forward.val() <= 0.0
-                    || !s.expiry.val().is_finite()
-                    || s.expiry.val() <= 0.0
-                    || !s.theta.val().is_finite()
-                    || s.theta.val() <= 0.0
-                    || !s.rho.val().is_finite()
-                    || s.rho.val().abs() >= 1.0
-                    || !s.psi.val().is_finite()
-                    || s.psi.val() < 0.0
-            })
-        {
+        if self.slices.is_empty() || k_grid.iter().any(|k| !k.is_finite()) {
             return false;
         }
-        self.slices.windows(2).all(|w| {
-            w[1].theta.val() >= w[0].theta.val()
-                && w[1].psi.val() >= w[0].psi.val()
-                && (w[1].rho.val() * w[1].psi.val() - w[0].rho.val() * w[0].psi.val()).abs()
-                    <= w[1].psi.val() - w[0].psi.val() + 1e-12
-        }) && self.slices.iter().all(|s| {
-            s.psi.val() * (1.0 + s.rho.val().abs()) <= 4.0 + 1e-12
-                && s.psi.val() * s.psi.val() / s.theta.val().max(1e-12) * (1.0 + s.rho.val().abs())
-                    <= 4.0 + 1e-12
-                && k_grid.iter().all(|&k| {
-                    let kk = s.forward * T::from_f64(k.exp());
-                    let w = s.total_variance(kk);
-                    w.val() > -1e-12
-                })
-        })
+        let mut previous: Option<EssviSlice> = None;
+        for s in &self.slices {
+            let b = EssviSlice {
+                expiry: s.expiry.val(),
+                theta: s.theta.val(),
+                rho: s.rho.val(),
+                psi: s.psi.val(),
+            };
+            let d = 1. + b.rho.abs();
+            if ![s.forward.val(), b.expiry, b.theta, b.psi, b.rho]
+                .iter()
+                .all(|x| x.is_finite())
+                || s.forward.val() <= 0.
+                || b.expiry <= 0.
+                || b.theta <= 0.
+                || b.psi < 0.
+                || b.rho.abs() >= 1.
+                || b.psi * d >= 4.
+                || b.psi * b.psi * d > 4. * b.theta
+            {
+                return false;
+            }
+            if let Some(a) = &previous
+                && (b.expiry <= a.expiry
+                    || b.theta < a.theta
+                    || b.psi / b.theta > a.psi / a.theta
+                    || [-1., 1.]
+                        .iter()
+                        .any(|sign| b.psi * (1. + sign * b.rho) < a.psi * (1. + sign * a.rho)))
+            {
+                return false;
+            }
+            for &k in k_grid {
+                let w = evaluate_essvi_slice(&b, k);
+                if !w.is_finite()
+                    || w <= 0.
+                    || previous
+                        .as_ref()
+                        .is_some_and(|a| w < evaluate_essvi_slice(a, k))
+                {
+                    return false;
+                }
+            }
+            previous = Some(b);
+        }
+        true
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -1382,131 +1438,176 @@ pub struct CalibratedEssviSurface {
     pub quotes: Vec<SmileStrikeQuote>,
     pub sensitivity: ql_ad::IftSystemSensitivity,
 }
+fn project_quote_levels<T: Real>(
+    slices: &[AdEssviSlice<f64>],
+    seed: impl Fn(usize, usize, f64) -> T,
+) -> Result<Vec<EssviSlice<T>>, MathError> {
+    let spec = GlobalEssviSpec {
+        expiries: slices.iter().map(|s| T::from_f64(s.expiry)).collect(),
+        theta: slices
+            .iter()
+            .enumerate()
+            .map(|(i, s)| seed(i, 0, s.theta))
+            .collect(),
+        rho: slices
+            .iter()
+            .enumerate()
+            .map(|(i, s)| seed(i, 1, s.rho))
+            .collect(),
+        psi: slices
+            .iter()
+            .enumerate()
+            .map(|(i, s)| seed(i, 2, s.psi))
+            .collect(),
+        smooth_order: 16.,
+    };
+    calibrate_global_essvi(&spec)
+        .map(|r| r.slices)
+        .map_err(|e| match e {
+            GlobalEssviMotError::NonFinite => MathError::NonFiniteEvaluation,
+            _ => MathError::MaxIterations,
+        })
+}
+
 impl CalibratedEssviSurface {
-    /// Calibrate each eSSVI slice to its quoted smile.  The three parameters
-    /// (theta, rho, psi) are solved in volatility space; the normal-equation
-    /// Hessian and quote Jacobian retained below provide implicit quote vegas.
-    pub fn calibrate(
-        slices: &[(f64, f64, Vec<SmileStrikeQuote>)],
-    ) -> Result<Self, ql_math::MathError> {
-        if slices.is_empty()
-            || slices.iter().any(|(t, f, qs)| {
-                !t.is_finite()
-                    || *t <= 0.0
-                    || !f.is_finite()
-                    || *f <= 0.0
-                    || !valid_smile_quotes(qs, 3)
-                    || qs.iter().filter(|q| q.weight > 0.0).count() < 3
-            })
-        {
-            return Err(ql_math::MathError::MaxIterations);
+    /// Fit independent smiles in volatility space, then project the fitted
+    /// levels. Inconsistent quotes can move materially under projection.
+    /// Quote vegas follow the selected projection branches at the fitted levels.
+    pub fn calibrate(slices: &[(f64, f64, Vec<SmileStrikeQuote>)]) -> Result<Self, MathError> {
+        if slices.is_empty() || slices.windows(2).any(|w| w[1].0 <= w[0].0) {
+            return Err(MathError::MaxIterations);
         }
-        if slices.windows(2).any(|w| w[1].0 <= w[0].0) {
-            return Err(ql_math::MathError::MaxIterations);
-        }
-        let mut calibrated = Vec::with_capacity(slices.len());
-        let mut quote_offsets = Vec::with_capacity(slices.len());
-        let mut qv = Vec::new();
-        for (t, f, qs) in slices {
-            let mut strikes: Vec<f64> = qs
+        let mut fitted = Vec::with_capacity(slices.len());
+        let n = 3 * slices.len();
+        let mut h = DMatrix::zeros(n, n);
+        let mut jq = DMatrix::zeros(n, slices.iter().map(|(_, _, qs)| qs.len()).sum());
+        let mut quotes = Vec::with_capacity(jq.ncols());
+        for (i, (t, f, qs)) in slices.iter().enumerate() {
+            if !t.is_finite()
+                || *t <= 0.
+                || !f.is_finite()
+                || *f <= 0.
+                || !valid_smile_quotes(qs, 3)
+            {
+                return Err(MathError::MaxIterations);
+            }
+            let mut strikes: Vec<_> = qs
                 .iter()
-                .filter(|q| q.weight > 0.0)
+                .filter(|q| q.weight > 0.)
                 .map(|q| q.strike)
                 .collect();
             strikes.sort_by(f64::total_cmp);
             strikes.dedup();
             if strikes.len() < 3 {
-                return Err(ql_math::MathError::Singular);
+                return Err(MathError::Singular);
             }
-            quote_offsets.push(qv.len());
-            qv.extend(qs.iter().copied());
-            let atm = qs
+            let quote_offset = quotes.len();
+            quotes.extend_from_slice(qs);
+            // Common weight scaling must not change the absolute LM stopping test.
+            let scale = qs.iter().map(|q| q.weight).fold(0., f64::max);
+            let scaled: Vec<_> = qs
                 .iter()
-                .map(|q| q.market_vol * q.weight.max(0.0))
-                .sum::<f64>()
-                / qs.iter().map(|q| q.weight.max(0.0)).sum::<f64>().max(1e-12);
-            let atm = if atm.is_finite() && atm > 1e-8 {
-                atm
-            } else {
-                0.2
-            };
+                .map(|&q| SmileStrikeQuote {
+                    weight: q.weight / scale,
+                    ..q
+                })
+                .collect();
+            let qs = scaled.as_slice();
+            let atm = qs.iter().map(|q| q.weight * q.market_vol).sum::<f64>()
+                / qs.iter().map(|q| q.weight).sum::<f64>();
             let x0 = DVector::from_vec(vec![
-                (atm * atm * *t).max(1e-8),
+                (atm * atm * t).max(1e-8),
                 -0.2,
                 (0.5 * atm * t.sqrt()).max(1e-8),
             ]);
             let residual = |x: &DVector<f64>| {
-                let theta = x[0].max(1e-10);
-                let rho = x[1].clamp(-0.999, 0.999);
-                let psi = x[2].max(1e-10);
                 let ad = AdEssviSlice {
                     forward: Dual::<3>::from_value(*f),
-                    expiry: Dual::<3>::from_value(*t),
-                    theta: Dual::<3>::variable(theta, 0),
-                    rho: Dual::<3>::variable(rho, 1),
-                    psi: Dual::<3>::variable(psi, 2),
+                    expiry: Dual::from_value(*t),
+                    theta: Dual::variable(x[0].max(1e-10), 0),
+                    rho: Dual::variable(x[1].clamp(-0.999, 0.999), 1),
+                    psi: Dual::variable(x[2].max(1e-10), 2),
                 };
                 let mut r = DVector::zeros(qs.len());
                 let mut j = DMatrix::zeros(qs.len(), 3);
                 fill_weighted_quote_residuals(&mut r, &mut j, qs, |k| ad.implied_vol(k));
                 (r, j)
             };
-            let sol = if qs.is_empty() {
-                x0
-            } else {
-                levenberg_marquardt(x0, residual, 1e-11, 200)?
-            };
-            let prev_theta = calibrated
-                .last()
-                .map_or(1e-10, |p: &AdEssviSlice<f64>| p.theta);
-            let prev_pos = calibrated
-                .last()
-                .map_or(0.0, |p: &AdEssviSlice<f64>| p.psi * (1.0 + p.rho));
-            let prev_neg = calibrated
-                .last()
-                .map_or(0.0, |p: &AdEssviSlice<f64>| p.psi * (1.0 - p.rho));
-            let theta = sol[0].max(prev_theta);
-            let rho = sol[1].clamp(-0.999, 0.999);
-            let psi_min = (prev_pos / (1.0 + rho).max(1e-6))
-                .max(prev_neg / (1.0 - rho).max(1e-6))
-                .max(1e-10);
-            let psi_max = (4.0 / (1.0 + rho.abs()))
-                .min((4.0 * theta / ((1.0 + rho.abs()) * (1.0 + rho.abs()))).sqrt())
-                * 0.999;
-            let psi = sol[2].max(psi_min).min(psi_max.max(psi_min));
-            calibrated.push(AdEssviSlice {
+            let x = levenberg_marquardt(x0, residual, 1e-11, 200)?;
+            // A fit on a numerical safeguard has no interior IFT derivative.
+            if x[0] <= 1e-10 || x[1].abs() >= 0.999 || x[2] <= 1e-10 {
+                return Err(MathError::Singular);
+            }
+            let s = AdEssviSlice {
                 forward: *f,
                 expiry: *t,
-                theta,
-                rho,
-                psi,
-            });
-        }
-
-        let n = calibrated.len() * 3;
-        let mut h = DMatrix::zeros(n, n);
-        let mut jq = DMatrix::zeros(n, qv.len());
-        for (slice_idx, ((t, f, qs), s)) in slices.iter().zip(calibrated.iter()).enumerate() {
+                theta: x[0],
+                rho: x[1],
+                psi: x[2],
+            };
             let ad = AdEssviSlice {
                 forward: Dual2::<3>::from_value(*f),
-                expiry: Dual2::<3>::from_value(*t),
-                theta: Dual2::<3>::variable(s.theta, 0),
-                rho: Dual2::<3>::variable(s.rho, 1),
-                psi: Dual2::<3>::variable(s.psi, 2),
+                expiry: Dual2::from_value(*t),
+                theta: Dual2::variable(s.theta, 0),
+                rho: Dual2::variable(s.rho, 1),
+                psi: Dual2::variable(s.psi, 2),
             };
-            let off = slice_idx * 3;
-            let qoff = quote_offsets[slice_idx];
-            accumulate_weighted_quote_ift(&mut h, &mut jq, off, qoff, qs, |k| ad.implied_vol(k));
-            // A tiny ridge makes an under-quoted slice well-conditioned while
-            // leaving quote vegas unchanged to machine precision.
-            for a in 0..3 {
-                h[(off + a, off + a)] += 1e-12;
+            let off = 3 * i;
+            accumulate_weighted_quote_ift(&mut h, &mut jq, off, quote_offset, qs, |k| {
+                ad.implied_vol(k)
+            });
+            let block = h.view((off, off), (3, 3));
+            if !block.iter().all(|v| v.is_finite()) {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            let ev = block.symmetric_eigenvalues();
+            if ev.min() <= 64. * f64::EPSILON * ev.max() {
+                return Err(MathError::Singular);
+            }
+            fitted.push(s);
+        }
+        if !jq.iter().all(|x| x.is_finite()) {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        let projected = project_quote_levels(&fitted, |_, _, x| x)?;
+        let mut sensitivity = IftSystemSensitivity::new(h, jq);
+        if fitted
+            .iter()
+            .zip(&projected)
+            .any(|(s, p)| s.theta != p.theta || s.psi != p.psi)
+        {
+            // Differentiate the projection one source smile at a time.
+            let mut dp = DMatrix::zeros(n, n);
+            for source in 0..fitted.len() {
+                let lifted = project_quote_levels(&fitted, |i, j, x| {
+                    if i == source {
+                        Dual::<3>::variable(x, j)
+                    } else {
+                        Dual::from_value(x)
+                    }
+                })?;
+                for (i, s) in lifted.iter().enumerate() {
+                    for (j, p) in [s.theta, s.rho, s.psi].iter().enumerate() {
+                        for k in 0..3 {
+                            dp[(3 * i + j, 3 * source + k)] = p.d[k];
+                        }
+                    }
+                }
+            }
+            let dv = dp * sensitivity.jacobian_dtheta_dq();
+            if !dv.iter().all(|x| x.is_finite()) {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            sensitivity = IftSystemSensitivity::new(DMatrix::identity(n, n), -dv);
+            for (s, p) in fitted.iter_mut().zip(projected) {
+                s.theta = p.theta;
+                s.psi = p.psi;
             }
         }
         Ok(Self {
-            surface: AdEssviSurface { slices: calibrated },
-            quotes: qv,
-            sensitivity: ql_ad::IftSystemSensitivity::new(h, jq),
+            surface: AdEssviSurface { slices: fitted },
+            quotes,
+            sensitivity,
         })
     }
     pub fn vol_and_quote_vega(&self, expiry: f64, strike: f64) -> (f64, Vec<f64>) {
@@ -1553,19 +1654,9 @@ impl CalibratedEssviSurface {
                 rho: Dual::<6>::variable(s1.rho, 4),
                 psi: Dual::<6>::variable(s1.psi, 5),
             };
-            let theta = ad0.theta * (1.0 - a) + ad1.theta * a;
-            let psi = ad0.psi * (1.0 - a) + ad1.psi * a;
-            let rp = ad0.rho * ad0.psi * (1.0 - a) + ad1.rho * ad1.psi * a;
-            let rho = rp / psi.max_val(Dual::<6>::from_value(1e-12));
-            let fwd = ad0.forward * (1.0 - a) + ad1.forward * a;
-            let y = AdEssviSlice {
-                forward: fwd,
-                expiry: Dual::<6>::from_value(expiry),
-                theta,
-                rho,
-                psi,
-            }
-            .implied_vol(Dual::<6>::from_value(strike));
+            let y = ad0
+                .interpolate(&ad1, Dual::from_value(a), ad0.expiry)
+                .implied_vol(Dual::<6>::from_value(strike));
             let off = (i - 1) * 3;
             g[off..off + 6].copy_from_slice(&y.d);
             y.val

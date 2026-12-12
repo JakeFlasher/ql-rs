@@ -42,3 +42,9 @@ pub use piecewise_variance_surface::*;
 
 pub mod kls_sabr_pde_and_arbitrage;
 pub use kls_sabr_pde_and_arbitrage::*;
+
+pub mod option_surface_stripper;
+pub use option_surface_stripper::*;
+
+pub mod call_quote_repair;
+pub use call_quote_repair::*;

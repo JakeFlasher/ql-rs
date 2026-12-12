@@ -27,6 +27,8 @@ pub mod fx_first_exit;
 pub use fx_first_exit::*;
 pub mod lsv_tarf_cross;
 pub use lsv_tarf_cross::*;
+pub mod mtm_reset_xccy_kiko_and_vol_weight;
+pub use mtm_reset_xccy_kiko_and_vol_weight::*;
 pub mod sabr_fx_smile;
 pub use sabr_fx_smile::*;
 pub mod vv_barrier;

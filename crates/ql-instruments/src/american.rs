@@ -19,7 +19,18 @@ fn baw_hk<T: Real>(rate: T, expiry: T, variance: T) -> T {
     T::from_f64(2.0) / (variance * expiry * ql_math::ou_moments::decay_ratio(rate * expiry))
 }
 
-fn critical_call(spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: f64) -> f64 {
+// Put-call parity avoids subtracting two spot-sized values in the
+// deep-in-the-money call boundary equation (Barone-Adesi & Whaley, Eq. 19).
+fn exercise_gap<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T, call: bool) -> T {
+    let put = european(s, k, r, q, v, t, false);
+    if call {
+        k * (-r * t).exp_m1() - s * (-q * t).exp_m1() - put
+    } else {
+        k - s - put
+    }
+}
+
+fn critical_call(strike: f64, rate: f64, div: f64, vol: f64, expiry: f64) -> f64 {
     if expiry <= 0.0 || vol <= 0.0 || div <= 0.0 {
         return strike;
     }
@@ -27,42 +38,22 @@ fn critical_call(spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: 
     let n = 2.0 * (rate - div) / sig2;
     let h_k = baw_hk(rate, expiry, sig2);
     let q2 = (-(n - 1.0) + ((n - 1.0).powi(2) + 4.0 * h_k).sqrt()) / 2.0;
-    let s_inf = strike * q2 / (q2 - 1.0).max(1e-12);
-    let h =
-        -((rate - div) * expiry + 2.0 * vol * expiry.sqrt()) * strike / (s_inf - strike).max(1e-12);
-    let seed = s_inf + (strike - s_inf) * h.exp();
     let vol_sqrt_t = vol * expiry.sqrt();
     let drift_t = (rate - div + 0.5 * sig2) * expiry;
     let df_div = (-div * expiry).exp();
+    let carry = -(-div * expiry).exp_m1();
     let residual = |x: f64| {
         let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
-        x - strike
-            - black_scholes_price(x, strike, vol, expiry, rate, div, true)
-            - x / q2 * (1.0 - df_div * d1.norm_cdf())
+        exercise_gap(x, strike, rate, div, vol, expiry, true)
+            - x / q2 * (carry + df_div * (-d1).norm_cdf())
     };
-    let lo = strike.max(1e-10);
-    let hi = (seed * 4.0).max(spot.max(strike) * 4.0).max(lo * 2.0);
-    if let Ok(root) = brent_solve(residual, lo, hi, 1e-12, 200) {
-        root
-    } else {
-        let mut x = seed.max(strike * (1.0 + 1e-8));
-        for _ in 0..64 {
-            let fx = residual(x);
-            let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
-            let dx = (1.0 - 1.0 / q2) * (1.0 - df_div * d1.norm_cdf())
-                + df_div * d1.norm_pdf() / (q2 * vol_sqrt_t);
-            if !fx.is_finite() || !dx.is_finite() || dx.abs() < 1e-14 {
-                break;
-            }
-            let xn = (x - fx / dx).clamp(lo, hi);
-            if (xn - x).abs() < 1e-12 {
-                x = xn;
-                break;
-            }
-            x = xn;
-        }
-        x
+    // For Q2 > 1 the residual is increasing. Small dividends can put the
+    // boundary many strikes away, regardless of the current spot.
+    let mut hi = strike * 2.;
+    while hi.is_finite() && hi > strike && residual(hi) < 0. {
+        hi *= 2.;
     }
+    brent_solve(residual, strike, hi, 1e-14 * strike, 200).unwrap_or(f64::NAN)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -78,27 +69,19 @@ fn lift_critical_spot<T: Real>(
     drift_t: T,
     df_div: T,
     is_call: bool,
-    clamp_call_slope: bool,
 ) -> T {
     let sign = if is_call { 1.0 } else { -1.0 };
+    let growth = |d1: T| -(-div * expiry).exp_m1() + df_div * (d1 * -sign).norm_cdf();
     let residual = |x: T| {
         let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
-        (x - strike) * sign
-            - european(x, strike, rate, div, vol, expiry, is_call)
-            - (x / q) * sign * (T::one() - df_div * (d1 * sign).norm_cdf())
+        exercise_gap(x, strike, rate, div, vol, expiry, is_call) - (x / q) * sign * growth(d1)
     };
     let x = T::from_f64(root);
     let d1 = ((x / strike).ln() + drift_t) / vol_sqrt_t;
-    let delta = df_div * (d1 * sign).norm_cdf();
-    let pdf = d1.norm_pdf();
-    let mut fx =
-        (T::one() - T::one() / q) * (T::one() - delta) * sign + df_div * pdf / (q * vol_sqrt_t);
-    if is_call && clamp_call_slope {
-        fx = fx.max_val(T::from_f64(1e-14));
-    }
-    let a = df_div * pdf / vol_sqrt_t;
-    let gamma_e = a / x;
-    let fxx = -gamma_e - ((-a / x + a * d1 / (x * vol_sqrt_t)) / q) * sign;
+    let a = df_div * d1.norm_pdf() / vol_sqrt_t;
+    let fx = (T::one() - T::one() / q) * growth(d1) * sign + a / q;
+    // The sign from differentiating the CDF cancels the exercise sign.
+    let fxx = a / x * ((T::one() - d1 / vol_sqrt_t) / q - T::one());
     ift_lift_1d(root, residual, fx, fxx.val())
 }
 
@@ -164,10 +147,10 @@ fn baw_price<T: Real>(spot: T, strike: T, rate: T, div: T, vol: T, expiry: T, is
     let drift_t = (rate - div + v2 * 0.5) * expiry;
     let df_div = (-div * expiry).exp();
     let star = lift_critical_spot(
-        root, strike, rate, div, vol, expiry, q, vol_sqrt_t, drift_t, df_div, is_call, true,
+        root, strike, rate, div, vol, expiry, q, vol_sqrt_t, drift_t, df_div, is_call,
     );
     let ds = ((star / strike).ln() + drift_t) / vol_sqrt_t;
-    let acoef = (star / q) * sign * (T::one() - df_div * (ds * sign).norm_cdf());
+    let acoef = (star / q) * sign * (-(-div * expiry).exp_m1() + df_div * (ds * -sign).norm_cdf());
     european(spot, strike, rate, div, vol, expiry, is_call) + acoef * (spot / star).pow(q)
 }
 
@@ -184,7 +167,7 @@ impl BaroneAdesiWhaleyEngine {
         is_call: bool,
     ) -> f64 {
         if is_call {
-            critical_call(spot, strike, rate, div, vol, expiry)
+            critical_call(strike, rate, div, vol, expiry)
         } else {
             critical_put(spot, strike, rate, div, vol, expiry)
         }
@@ -427,12 +410,10 @@ impl JuQuadraticEngine {
         };
         let star = lift_critical_spot(
             star0, strike, rate, div, vol, expiry, lambda, vol_sqrt_t, drift_t, df_q, is_call,
-            false,
         );
         let d1s = ((star / strike).ln() + drift_t) / vol_sqrt_t;
         let pdf_s = d1s.norm_pdf();
-        let euro_star = european(star, strike, rate, div, vol, expiry, is_call);
-        let h_a = (star - strike) * sign - euro_star;
+        let h_a = exercise_gap(star, strike, rate, div, vol, expiry, is_call);
         let d_ve_dt = (-div * star * df_q * (d1s * sign).norm_cdf()
             + rate * strike * df_r * ((d1s - vol_sqrt_t) * sign).norm_cdf())
             * sign

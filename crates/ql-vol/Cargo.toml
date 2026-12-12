@@ -7,6 +7,7 @@ description = "Black/Bachelier implied volatility, SVI/eSSVI/SABR surfaces, and 
 keywords = ["finance", "quantitative"]
 categories = ["finance", "mathematics"]
 [dependencies]
+microlp.workspace = true
 thiserror.workspace = true
 nalgebra.workspace = true
 ql-ad.workspace = true

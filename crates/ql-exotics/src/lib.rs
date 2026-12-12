@@ -80,3 +80,6 @@ pub use pairwise_var_and_outperformance::*;
 
 pub mod accumulator_and_tarf;
 pub use accumulator_and_tarf::*;
+
+pub mod worstof_resettable_fva_and_autohedge;
+pub use worstof_resettable_fva_and_autohedge::*;

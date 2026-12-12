@@ -109,6 +109,7 @@ impl DatedLognormalPath {
         self.run(plan.into(), true, |inc, z| {
             stats(
                 EquityPathScenario {
+                    residual: &[],
                     market: self,
                     inc,
                     z,
@@ -125,6 +126,7 @@ impl DatedLognormalPath {
     ) -> std::result::Result<EquityPathEstimate, E> {
         let [v] = self.run::<1, E>(plan.into(), false, |inc, z| {
             cash(EquityPathScenario {
+                residual: &[],
                 market: self,
                 inc,
                 z,
@@ -148,11 +150,23 @@ impl DatedLognormalPath {
                 .ok_or(EquityPathError::Shape)?
         ];
         let mut low = vec![0.; n];
+        self.run_normals(plan, observes_normals, |z| {
+            self.fill(z, &[], &mut out, &mut low)?;
+            stats(&out, z)
+        })
+    }
+
+    pub(crate) fn run_normals<const K: usize, E: From<EquityPathError>>(
+        &self,
+        plan: EquitySamplingPlan<'_>,
+        observes_normals: bool,
+        mut stats: impl FnMut(&[f64]) -> std::result::Result<[f64; K], E>,
+    ) -> std::result::Result<[EquityPathEstimate; K], E> {
+        let n = self.spots.len();
         let mut z = vec![0.; self.normal_count()];
         let mut result = [EquityPathEstimate::exact(0.)?; K];
         if self.is_deterministic() && (!observes_normals || z.is_empty()) {
-            self.fill(&z, &mut out, &mut low)?;
-            for (r, value) in result.iter_mut().zip(stats(&out, &z)?) {
+            for (r, value) in result.iter_mut().zip(stats(&z)?) {
                 *r = EquityPathEstimate::exact(value)?;
             }
             return Ok(result);
@@ -185,8 +199,7 @@ impl DatedLognormalPath {
             for i in 0..cfg.paths {
                 src.next_standard_normals(&mut z)
                     .map_err(EquityPathError::from)?;
-                self.fill(&z, &mut out, &mut low)?;
-                let v = stats(&out, &z)?;
+                let v = stats(&z)?;
                 if v.iter().any(|x| !x.is_finite()) {
                     return Err(EquityPathError::Numerical.into());
                 }

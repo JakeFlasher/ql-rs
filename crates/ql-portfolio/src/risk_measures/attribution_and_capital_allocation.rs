@@ -1310,40 +1310,109 @@ pub fn evaluate_tasche_euler_expected_shortfall_capital_allocation<S: Real>(
     }
 }
 
-/// Input specification for the Gordy & Juneja (2010) nested Monte Carlo simulation
-/// bias, variance, and optimal inner/outer budget allocation model (`evaluate_gordy_juneja_nested_simulation_portfolio_risk_allocation`).
-///
-/// Reference: Gordy, M. B., & Juneja, S. (2010), "Nested simulation in portfolio risk
-/// measurement," *Management Science* 56(10), 1833–1848.
+/// Local loss and repricing data for [Self::try_var_allocation].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GordyJunejaNestedRiskSpec<S: Real> {
-    /// Total computational simulation budget $C_{\text{budget}} = L \times N > 1000$ (in thousands of evaluations, e.g., `500.0`).
+    /// Budget in thousands of inner evaluations, including outer overhead.
     pub total_compute_budget_k: S,
-    /// Conditional repricing noise standard deviation $\sigma_{\varepsilon} > 0$ at the VaR quantile (e.g., `1.85`).
+    /// Square root of mean conditional repricing variance at the VaR quantile.
     pub inner_repricing_noise_std: S,
     /// Portfolio loss density value $f_L(q_\alpha) > 0$ at the target quantile (e.g., `0.042`).
     pub quantile_loss_density: S,
-    /// Portfolio loss tail steepness derivative $-f_L'(q_\alpha) / f_L(q_\alpha) > 0$ (e.g., `0.68`).
+    /// Negative log-density slope −f′(q)/f(q) at the loss quantile.
     pub tail_density_steepness: S,
 }
 
-/// Output metrics for [`evaluate_gordy_juneja_nested_simulation_portfolio_risk_allocation`].
+/// Continuous nested VaR allocation and leading error estimates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GordyJunejaNestedRiskMetrics<S: Real> {
-    /// Asymptotically MSE-optimal inner simulation sample size $N^* \propto C_{\text{budget}}^{1/3}$.
+    /// Inner evaluations N per outer scenario.
     pub optimal_inner_sample_size: S,
-    /// Asymptotically MSE-optimal outer scenario count $L^* = C_{\text{budget}} / N^* \propto C_{\text{budget}}^{2/3}$ (in thousands).
+    /// Outer scenarios in thousands, equal to budget in thousands / (N + outer cost).
     pub optimal_outer_scenarios_k: S,
-    /// Nested simulation upward VaR bias $\text{Bias}(N^*) = \frac{\sigma_\varepsilon^2}{2 N^*} \frac{-f_L'(q_\alpha)}{f_L(q_\alpha)}$.
+    /// Signed quantile bias from inner repricing noise.
     pub asymptotic_nested_var_bias: S,
-    /// Root mean squared error (RMSE) under optimal $C^{-1/3}$ scaling.
+    /// Leading root mean squared error of the nested VaR estimate.
     pub optimal_nested_rmse: S,
 }
 
-/// Evaluates the Gordy & Juneja (2010) asymptotic theory of nested portfolio risk simulation,
-/// proving that inner repricing noise induces an $O(1/N)$ upward bias in VaR/ES and deriving
-/// the MSE-optimal allocation $N^* \propto \Gamma^{1/3}$, $L^* \propto \Gamma^{2/3}$ that
-/// achieves the canonical $O(\Gamma^{-1/3})$ RMSE convergence rate.
+impl<S: Real> GordyJunejaNestedRiskSpec<S> {
+    /// Minimize leading squared VaR error with continuous inner and outer
+    /// counts of at least one. Assumes a smooth density and confidence in
+    /// (0.5, 1). The asymptotics require large counts on both levels.
+    ///
+    /// `outer_cost` is the overhead per scenario in inner evaluations.
+    /// `variance_slope` is the derivative of mean conditional inner variance
+    /// with respect to loss at the quantile, zero for constant noise.
+    /// [Gordy & Juneja, Eq. 3 and Prop. 2](https://www.federalreserve.gov/pubs/feds/2008/200821/200821pap.pdf#page=9).
+    pub fn try_var_allocation(
+        &self,
+        confidence: f64,
+        outer_cost: S,
+        variance_slope: S,
+    ) -> Result<GordyJunejaNestedRiskMetrics<S>, &'static str> {
+        TapeScope::rollback_on_err(|| {
+            let budget = self.total_compute_budget_k * 1000.;
+            let sigma = self.inner_repricing_noise_std;
+            let density = self.quantile_loss_density;
+            let steep = self.tail_density_steepness;
+            let cap = budget - outer_cost;
+            if !(confidence > 0.5 && confidence < 1.)
+                || ![budget, sigma, density, steep, outer_cost, variance_slope]
+                    .iter()
+                    .all(Real::all_lanes_finite)
+                || sigma.val() <= 0.
+                || density.val() <= 0.
+                || outer_cost.val() < 0.
+                || cap.val() < 1.
+            {
+                return Err("invalid nested VaR inputs or insufficient budget");
+            }
+            // MSE = b²/N² + p(N + outer_cost)/(budget f²). Compute the
+            // stationary point in logs to avoid squaring extreme monetary units.
+            let p = confidence * (1. - confidence);
+            // The density and noise slopes can nearly cancel.
+            let half = ql_ad::ScaledJetCoeff::from_f64(0.5);
+            let b = S::sum_products(&[
+                (half, [steep, sigma, sigma]),
+                (-half, [variance_slope, S::one(), S::one()]),
+            ]);
+            let inner = if b.val() == 0. {
+                S::one()
+            } else {
+                let log_n = (budget.ln() + (b.abs().ln() + density.ln()) * 2. + (2. / p).ln()) / 3.;
+                if log_n.val() <= 0. {
+                    S::one()
+                } else if log_n.val() >= cap.val().ln() {
+                    cap
+                } else {
+                    log_n.exp()
+                }
+            };
+            let outer = budget / (inner + outer_cost);
+            let bias = b / inner;
+            let se = S::from_f64(p.sqrt()) / outer.sqrt() / density;
+            if !bias.all_lanes_finite() || !se.all_lanes_finite() || se.val() <= 0. {
+                return Err("unrepresentable nested VaR error");
+            }
+            let scale = bias.val().abs().max(se.val());
+            let (x, y) = (bias / scale, se / scale);
+            let rmse = (x * x + y * y).sqrt() * scale;
+            if ![inner, outer, rmse].iter().all(Real::all_lanes_finite) {
+                return Err("unrepresentable nested VaR allocation");
+            }
+            Ok(GordyJunejaNestedRiskMetrics {
+                optimal_inner_sample_size: inner,
+                optimal_outer_scenarios_k: outer / 1000.,
+                asymptotic_nested_var_bias: bias,
+                optimal_nested_rmse: rmse,
+            })
+        })
+    }
+}
+
+/// Compatibility approximation used by the 99% VaR benchmark and terminal.
+/// For the leading MSE minimizer use [GordyJunejaNestedRiskSpec::try_var_allocation].
 #[inline]
 pub fn evaluate_gordy_juneja_nested_simulation_portfolio_risk_allocation<S: Real>(
     spec: &GordyJunejaNestedRiskSpec<S>,

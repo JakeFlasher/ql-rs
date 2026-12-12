@@ -7,6 +7,7 @@ description = "Exposure cubes and XVA"
 keywords=["finance","xva"]
 categories=["finance"]
 [dependencies]
+microlp.workspace = true
 ql-ad.workspace = true
 ql-curves.workspace = true
 ql-instruments = { workspace = true }

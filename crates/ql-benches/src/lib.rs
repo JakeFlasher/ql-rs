@@ -18,6 +18,7 @@ pub use suites::ccb_suite::{
 };
 
 pub use suites::basel_endgame_pillar1_bnb::*;
+pub use suites::cam_implied_simm_mtm_parity::*;
 pub use suites::capital_margin_bnb::*;
 pub use suites::ccb_curve_quote_upfront_bnb::*;
 pub use suites::ccb_port_dml_mc_endgame::*;

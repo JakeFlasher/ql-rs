@@ -1006,22 +1006,22 @@ pub fn evaluate_cherubini_contingent_cds_copula_cva_replication<T: Real>(
 pub struct RosenSaundersWrongWayCvaSpec<S> {
     /// Unconditional baseline expected positive exposure $\text{EPE}_0$ (as fraction of notional, e.g. 0.042).
     pub baseline_unconditional_epe: S,
-    /// Counterparty cumulative default probability $p_D \in (0, 1)$ (e.g. 0.065).
+    /// Counterparty cumulative default probability $p_D \in (0, 1]$ (e.g. 0.065).
     pub counterparty_default_probability: S,
-    /// Credit-exposure latent factor correlation $\rho_{CM} \in (-1, 1)$ (e.g. 0.48).
+    /// Credit-exposure latent factor correlation $\rho_{CM} \in [-1, 1]$ (e.g. 0.48).
     pub credit_market_factor_correlation: S,
-    /// Market exposure volatility $\sigma_E$ over horizon (e.g. 0.35).
+    /// Log exposure standard deviation $\sigma_E$ over horizon (e.g. 0.35).
     pub exposure_factor_volatility: S,
     /// Counterparty loss given default $\text{LGD}_C$ (e.g. 0.60).
     pub counterparty_lgd: S,
 }
 
-/// Output report for [`evaluate_rosen_saunders_copula_wrong_way_cva`].
+/// One-horizon wrong-way risk report for the exact model and legacy proxy.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RosenSaundersWrongWayCvaReport<S> {
     /// Independence CVA charge $\text{CVA}_{\perp}$ (in bps of notional).
     pub independence_cva_bps: S,
-    /// Conditional default-time expected positive exposure $\text{EPE}(\tau_C \le T)$.
+    /// Expected exposure conditional on default by the horizon $\text{EPE}(\tau_C \le T)$.
     pub conditional_wrong_way_epe: S,
     /// Wrong-way risk CVA multiplier $\text{CVA}_{\text{WWR}} / \text{CVA}_{\perp}$.
     pub wrong_way_cva_multiplier: S,
@@ -1029,7 +1029,273 @@ pub struct RosenSaundersWrongWayCvaReport<S> {
     pub copula_wrong_way_cva_bps: S,
 }
 
-/// Evaluates the Rosen & Saunders (2012) latent factor copula wrong-way-risk CVA model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RosenSaundersCvaError {
+    #[error("invalid lognormal CVA input: {0}")]
+    InvalidInput(&'static str),
+    #[error("unrepresentable lognormal CVA result")]
+    NumericalFailure,
+}
+
+impl<S: Real> RosenSaundersWrongWayCvaSpec<S> {
+    /// Exact one-horizon, undiscounted CVA for E = EPE₀ exp(σX − σ²/2)
+    /// and default Z ≥ −Φ⁻¹(p), with standard Gaussian X, Z of correlation ρ.
+    /// Weighting by E shifts Z's mean by ρσ, so positive ρ means wrong-way risk.
+    /// The multiplier Φ(Φ⁻¹(p) + ρσ)/p applies even at zero exposure or LGD.
+    /// At p = 1 the multiplier is fixed at one for AD. Each result is rounded
+    /// independently, so a multiplier rounding to zero can still give nonzero CVA.
+    pub fn try_lognormal_cva(
+        &self,
+    ) -> Result<RosenSaundersWrongWayCvaReport<S>, RosenSaundersCvaError> {
+        use RosenSaundersCvaError::*;
+        use ql_ad::{ScaledJetCoeff as W, sum_products};
+        let Self {
+            baseline_unconditional_epe: epe,
+            counterparty_default_probability: pd,
+            credit_market_factor_correlation: rho,
+            exposure_factor_volatility: sigma,
+            counterparty_lgd: lgd,
+        } = *self;
+        for (x, valid, field) in [
+            (epe, epe.val() >= 0., "EPE"),
+            (pd, pd.val() > 0. && pd.val() <= 1., "default probability"),
+            (rho, rho.val().abs() <= 1., "correlation"),
+            (sigma, sigma.val() >= 0., "log standard deviation"),
+            (lgd, (0.0..=1.0).contains(&lgd.val()), "LGD"),
+        ] {
+            if !valid || !x.all_lanes_finite() {
+                return Err(InvalidInput(field));
+            }
+        }
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let independent = sum_products(&[(W::from_f64(10_000.), [epe, lgd, pd])]);
+            let (mult, conditional, adjusted) = if pd.val() == 1. {
+                (S::one(), epe, independent)
+            } else {
+                tilted_default(pd, rho * sigma, epe, lgd)
+            };
+            if ![independent, adjusted, conditional, mult]
+                .iter()
+                .all(Real::all_lanes_finite)
+            {
+                return Err(NumericalFailure);
+            }
+            Ok(RosenSaundersWrongWayCvaReport {
+                independence_cva_bps: independent,
+                conditional_wrong_way_epe: conditional,
+                wrong_way_cva_multiplier: mult,
+                copula_wrong_way_cva_bps: adjusted,
+            })
+        })
+    }
+}
+
+// Return R = Φ(q+s)/p, conditional exposure and adjusted CVA.
+// Differentiate P = Φ(q+s) directly to avoid cancellation in (pR)'.
+fn tilted_default<S: Real>(pd: S, shift: S, epe: S, lgd: S) -> (S, S, S) {
+    use ql_ad::{Jet2Term, ScaledJetCoeff as W};
+    use ql_math::{inv_norm_cdf_f64, normal_log_cdf, normal_mills_ratio, scaled_normal_mills_drop};
+    let (p, s) = (pd.val(), shift.val());
+    let q = inv_norm_cdf_f64(p);
+    let z = q + s;
+    let m = normal_mills_ratio(-q); // p / φ(q)
+    let g = W::from_log_product(1., -s * (q + 0.5 * s)); // P_p = φ(z)/φ(q)
+    let (r, gap) = if q <= 0. && z <= 0. {
+        // Factor out the Gaussian density even when Φ(z) underflows.
+        let drop = if s > 0. {
+            -scaled_normal_mills_drop(-z, s)
+        } else {
+            scaled_normal_mills_drop(-q, -s)
+        };
+        (g * normal_mills_ratio(-z) / m, g * drop / m)
+    } else if s.abs() < 1e-6 {
+        // Integrate φ(q+t)/p locally to retain the small PD sensitivity.
+        let delta = s / m * (1. - 0.5 * q * s + (q * q - 1.) * s * s / 6.);
+        (
+            W::from_f64(1.) + W::from_f64(delta),
+            W::from_f64((-s * (q + 0.5 * s)).exp_m1() - delta),
+        )
+    } else {
+        let r = W::from_log_product(1., normal_log_cdf(z)) / p;
+        (r, g - r)
+    };
+    let rs = g / m;
+    let rp = gap / p;
+    let cross = (-g * z - rs) / p;
+    let pp = -g * s * m / p;
+    // Scale values and each partial before rounding. A subnormal ratio
+    // or density can still give a substantial cash value or sensitivity.
+    let product = |value: W, [dp, ds]: [W; 2], [dpp, dps, dss]: [W; 3], x: S, y: S, scale: f64| {
+        let dx = W::from_f64(y.val()) * scale;
+        let dy = W::from_f64(x.val()) * scale;
+        let amount = dx * x.val();
+        S::lift_jet2(
+            &[pd, shift, x, y],
+            (amount * value).to_f64(),
+            &Jet2Term {
+                grad: [amount * dp, amount * ds, dx * value, dy * value],
+                hess: [
+                    [amount * dpp, amount * dps, dx * dp, dy * dp],
+                    [amount * dps, amount * dss, dx * ds, dy * ds],
+                    [dx * dp, dx * ds, W::ZERO, value * scale],
+                    [dy * dp, dy * ds, value * scale, W::ZERO],
+                ],
+            },
+        )
+    };
+    let ratio = |x| {
+        product(
+            r,
+            [rp, rs],
+            [(pp - rp * 2.) / p, cross, -rs * z],
+            x,
+            S::one(),
+            1.,
+        )
+    };
+    let density = rs * p;
+    let adjusted = product(
+        r * p,
+        [g, density],
+        [pp, -g * z, -density * z],
+        epe,
+        lgd,
+        10_000.,
+    );
+    (ratio(S::one()), ratio(epe), adjusted)
+}
+
+/// Inputs at the right endpoint of one default interval.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LognormalCvaPoint {
+    pub survival: f64,
+    /// Unconditional expected positive exposure in cash, before discounting.
+    pub epe: f64,
+    /// Standard deviation of log exposure at this date.
+    pub log_std_dev: f64,
+    pub discount_factor: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LognormalCvaProfile {
+    /// Discounted unilateral CVA in cash per interval, in input order.
+    pub contributions: Vec<f64>,
+    pub total: f64,
+}
+
+/// Dated version of [`RosenSaundersWrongWayCvaSpec::try_lognormal_cva`].
+/// Supply dates in increasing order with nonincreasing survival, starting
+/// implicitly at one. Default in (tᵢ₋₁,tᵢ] means Sᵢ ≤ Φ(Z) < Sᵢ₋₁.
+/// Positive ρ links high exposure to earlier default. Both interval cuts
+/// use the current date's log standard deviation and deterministic discount.
+pub fn try_lognormal_cva_profile(
+    points: &[LognormalCvaPoint],
+    rho: f64,
+    lgd: f64,
+) -> Result<LognormalCvaProfile, RosenSaundersCvaError> {
+    use RosenSaundersCvaError::*;
+    if points.is_empty() {
+        return Err(InvalidInput("empty profile"));
+    }
+    if !(-1.0..=1.0).contains(&rho) || !(0.0..=1.0).contains(&lgd) {
+        return Err(InvalidInput("correlation or LGD"));
+    }
+    let mut previous = 1.;
+    let mut contributions = Vec::with_capacity(points.len());
+    let mut total = ql_ad::ScaledJetCoeff::ZERO;
+    // Merge adjacent identical exposure laws for the total. Their masses
+    // telescope exactly, even when summing rounded buckets would overflow.
+    for block in points.chunk_by(|a, b| {
+        a.epe == b.epe && a.log_std_dev == b.log_std_dev && a.discount_factor == b.discount_factor
+    }) {
+        let p = block[0];
+        if [p.epe, p.log_std_dev, p.discount_factor]
+            .iter()
+            .any(|&v| !v.is_finite() || v < 0.)
+        {
+            return Err(InvalidInput("exposure profile"));
+        }
+        let cash =
+            |lo, hi| tilted_mass(lo, hi, rho * p.log_std_dev) * p.epe * p.discount_factor * lgd;
+        let start = previous;
+        for point in block {
+            if !(0.0..=previous).contains(&point.survival) {
+                return Err(InvalidInput("survival"));
+            }
+            let charge = cash(point.survival, previous);
+            contributions.push(charge.to_f64());
+            if block.len() == 1 {
+                total = total + charge;
+            }
+            previous = point.survival;
+        }
+        if block.len() > 1 {
+            total = total + cash(previous, start);
+        }
+    }
+    let total = total.to_f64();
+    if !total.is_finite() || contributions.iter().any(|x| !x.is_finite()) {
+        return Err(NumericalFailure);
+    }
+    Ok(LognormalCvaProfile {
+        contributions,
+        total,
+    })
+}
+
+// Φ(Φ⁻¹(hi)−s) − Φ(Φ⁻¹(lo)−s), scaled until the final cash conversion.
+fn tilted_mass(lo: f64, hi: f64, s: f64) -> ql_ad::ScaledJetCoeff {
+    use ql_ad::ScaledJetCoeff as W;
+    use ql_math::{
+        inv_norm_cdf_f64, normal_log_cdf, normal_mills_ratio, quadrature::gauss_legendre,
+    };
+    let width = hi - lo;
+    if width == 0. || s == 0. {
+        return W::from_f64(width);
+    }
+    let tail = lo.min(1. - hi);
+    if tail > 0. && width / tail < 0.25 {
+        // Adjacent survival values can have identical rounded probits.
+        // Integrate exp(s Φ⁻¹(u) − s²/2) in probability space instead.
+        let (start, s) = if lo >= 0.5 { (1. - hi, -s) } else { (lo, s) };
+        let rule = gauss_legendre(16);
+        let mut sum = W::ZERO;
+        for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
+            let t = (1. + x) * 0.5;
+            let u = width.mul_add(t, start);
+            let mut q = inv_norm_cdf_f64(u);
+            if u.is_subnormal() {
+                // Refine from the unrounded relative position of this node.
+                let log_u = start.ln() + (t * (width / start)).ln_1p();
+                for _ in 0..2 {
+                    q += (log_u - normal_log_cdf(q)) * normal_mills_ratio(-q);
+                }
+            }
+            sum = sum + W::from_log_product(w * 0.5, s * (q - 0.5 * s));
+        }
+        return sum * width;
+    }
+    let a = if lo == 0. {
+        f64::NEG_INFINITY
+    } else {
+        inv_norm_cdf_f64(lo) - s
+    };
+    let b = if hi == 1. {
+        f64::INFINITY
+    } else {
+        inv_norm_cdf_f64(hi) - s
+    };
+    // Reflect right tails before subtracting on a common exponential scale.
+    let (a, b) = if a > 0. { (-b, -a) } else { (a, b) };
+    let log_b = normal_log_cdf(b);
+    if log_b == f64::NEG_INFINITY {
+        return W::ZERO;
+    }
+    W::from_log_product(-(normal_log_cdf(a) - log_b).exp_m1(), log_b)
+}
+
+/// Legacy clamped tail-score proxy. For a lognormal exposure and a Gaussian
+/// default threshold, see [`RosenSaundersWrongWayCvaSpec::try_lognormal_cva`].
 #[inline]
 pub fn evaluate_rosen_saunders_copula_wrong_way_cva<S: Real>(
     cfg: &RosenSaundersWrongWayCvaSpec<S>,

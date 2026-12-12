@@ -61,3 +61,6 @@ pub use dated_bond_option::*;
 
 pub mod dated_bond_trs_and_repo;
 pub use dated_bond_trs_and_repo::*;
+
+pub mod lgm_callable_and_bond_basket;
+pub use lgm_callable_and_bond_basket::*;

@@ -2945,3 +2945,232 @@ fn products_keep_overflow_underflow_and_rounding_residuals_until_cancellation() 
         -f64::EPSILON.powi(2)
     );
 }
+
+fn lognormal_spec<S: Real>(
+    [mean, pd, rho, sigma, lgd]: [S; 5],
+) -> ql_xva::RosenSaundersWrongWayCvaSpec<S> {
+    ql_xva::RosenSaundersWrongWayCvaSpec {
+        baseline_unconditional_epe: mean,
+        counterparty_default_probability: pd,
+        credit_market_factor_correlation: rho,
+        exposure_factor_volatility: sigma,
+        counterparty_lgd: lgd,
+    }
+}
+
+#[test]
+fn lognormal_cva_threshold_limits_and_rare_defaults() {
+    use common::assert_rel_close;
+    let price = |p, rho, sigma| {
+        lognormal_spec([0.01, p, rho, sigma, 0.5])
+            .try_lognormal_cva()
+            .unwrap()
+    };
+    // At perfect dependence and p=1/2, default truncates the lognormal
+    // above (or below) its median. The two charges sum to the full loss.
+    let high = price(0.5, 1., 1.);
+    let low = price(0.5, -1., 1.);
+    assert_rel_close(high.conditional_wrong_way_epe, 0.01682689492137086, 2e-15);
+    assert_rel_close(
+        high.copula_wrong_way_cva_bps + low.copula_wrong_way_cva_bps,
+        50.,
+        2e-15,
+    );
+    for r in [
+        price(1., -1., 2.),
+        price(0.065, 0., 1.),
+        price(1e-300, -1., 0.),
+    ] {
+        assert_eq!(r.wrong_way_cva_multiplier, 1.);
+        assert_eq!(r.copula_wrong_way_cva_bps, r.independence_cva_bps);
+    }
+    // The tilted probability alone rounds to zero. Both the ratio and
+    // the charge are representable after applying the exposure scale.
+    let tiny = lognormal_spec([1e100, 1e-300, -1., 2., 1.])
+        .try_lognormal_cva()
+        .unwrap();
+    assert_rel_close(tiny.wrong_way_cva_multiplier, 8.50959628022465e-34, 3e-13);
+    assert_rel_close(tiny.copula_wrong_way_cva_bps, 8.50959628022465e-230, 3e-13);
+    let extreme = lognormal_spec([1e260, 0.5, -1., 40., 0.6])
+        .try_lognormal_cva()
+        .unwrap();
+    assert_eq!(extreme.wrong_way_cva_multiplier, 0.);
+    assert_rel_close(
+        extreme.copula_wrong_way_cva_bps,
+        2.19353612454878e-86,
+        3e-13,
+    );
+}
+
+#[test]
+fn lognormal_cva_preserves_independence_greeks_and_saturated_pd_slope() {
+    use ql_ad::Dual2;
+    let c = Dual2::<2>::from_value;
+    let r = lognormal_spec([
+        c(0.01),
+        Dual2::variable(0.5, 0),
+        Dual2::variable(0., 1),
+        c(1.),
+        c(0.5),
+    ])
+    .try_lognormal_cva()
+    .unwrap();
+    let m = r.wrong_way_cva_multiplier;
+    let half_normal = (2. / std::f64::consts::PI).sqrt();
+    assert_eq!((m.d1[0], m.d2[0][0]), (0., 0.));
+    common::assert_rel_close(m.d1[1], half_normal, 2e-15);
+    common::assert_rel_close(m.d2[0][1], -2. * half_normal, 2e-15);
+    // At q=0 the derivative exp(−39²/2) is only representable after scaling.
+    let (_, g, _) = common::eval_tape_nd([1e260, 0.5, 1., 39., 0.6], |x| {
+        lognormal_spec(x)
+            .try_lognormal_cva()
+            .unwrap()
+            .copula_wrong_way_cva_bps
+    });
+    common::assert_rel_close(g[1], 3.14193910055437e-67, 2e-13);
+}
+
+#[test]
+fn lognormal_cva_rejects_bad_lanes_and_rolls_back() {
+    use ql_ad::{TapeScope, TapeVar};
+    let input = [0.01, 0.05, 0.3, 0.4, 0.6];
+    for (i, bad) in [-1., 0., 1.01, -0.1, 1.01].into_iter().enumerate() {
+        let mut row = input;
+        row[i] = bad;
+        assert!(lognormal_spec(row).try_lognormal_cva().is_err());
+        let mut row = input.map(Dual::<1>::from_value);
+        row[i].d[0] = f64::NAN;
+        assert!(lognormal_spec(row).try_lognormal_cva().is_err());
+    }
+    let guard = TapeScope::guard_with_hessian();
+    let mut row = input.map(TapeVar::from_f64);
+    row[0] = TapeScope::with_active(|t| t.input(f64::MAX));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(lognormal_spec(row).try_lognormal_cva().is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    guard.stop().unwrap().clear();
+}
+
+#[test]
+fn lognormal_cva_profile_matches_pathwise_cva_and_extremal_couplings() {
+    use ql_xva::{
+        DynamicCreditXvaCalculator, DynamicCreditXvaConfig, DynamicCreditXvaInput,
+        LognormalCvaPoint, try_lognormal_cva_profile,
+    };
+    let points =
+        [(0.75, 1.), (0.5, 0.75), (0.5, 0.625), (0.25, 0.5)].map(|(survival, discount_factor)| {
+            LognormalCvaPoint {
+                survival,
+                epe: 0.04,
+                log_std_dev: 0.5,
+                discount_factor,
+            }
+        });
+    let dfs = points.map(|p| p.discount_factor);
+    let calc = DynamicCreditXvaCalculator::new(DynamicCreditXvaConfig {
+        bilateral: false,
+        cpty_lgd: 0.6,
+        ..Default::default()
+    })
+    .unwrap();
+    // Exact conditional means of exp(0.5 X - 0.125) in ascending X quartiles.
+    // Discounted exposure falls over time, so opposite default orders attain both bounds.
+    let factors = [
+        0.4803978301267795,
+        0.753752324777168,
+        1.042888674368466,
+        1.7229611707275865,
+    ];
+    let mut exposure = NpvCube::try_new(1, vec![1., 2., 3., 4.], 4).unwrap();
+    let mut survival = exposure.clone();
+    for rho in [-1., 1.] {
+        for (i, p) in points.iter().enumerate() {
+            for (j, &factor) in factors.iter().enumerate() {
+                exposure.set(0, i, j, p.epe * factor);
+                let rank = if rho > 0. { j } else { 3 - j };
+                survival.set(0, i, j, f64::from((rank as f64 + 0.5) / 4. < p.survival));
+            }
+        }
+        let input = DynamicCreditXvaInput {
+            exposure_cube: &exposure,
+            netting_set_idx: 0,
+            discount_factors: &dfs,
+            cpty_survival_cube: &survival,
+            own_survival_cube: None,
+            stochastic_discount_cube: None,
+            dim_cube: None,
+            funding_borrow_spreads: None,
+            funding_lend_spreads: None,
+            im_funding_spreads: None,
+        };
+        let report = try_lognormal_cva_profile(&points, rho, 0.6).unwrap();
+        assert_eq!(report.contributions[2], 0.);
+        common::assert_rel_close(
+            report.total,
+            calc.calculate(&input).unwrap().unilateral_cva,
+            2e-14,
+        );
+        let b = calc.unilateral_cva_bounds(&input).unwrap().bounds;
+        let endpoint = if rho > 0. { b.upper } else { b.lower };
+        common::assert_rel_close(report.total, endpoint.value, 1e-10);
+    }
+    assert_eq!(
+        try_lognormal_cva_profile(&points, 0., 0.6).unwrap().total,
+        0.0135
+    );
+}
+
+#[test]
+fn lognormal_cva_profile_rare_intervals_and_validation() {
+    use ql_xva::{LognormalCvaPoint, try_lognormal_cva_profile as profile};
+    let point = |survival, epe| LognormalCvaPoint {
+        survival,
+        epe,
+        log_std_dev: 0.5,
+        discount_factor: 1.,
+    };
+    // Direct integration in survival probability, even where probits coincide.
+    for (lo, epe, expected) in [
+        (0.01_f64, 1., 4.78391465506882e-19),
+        (1e-300, 1e300, 1.3199971440633554e-24),
+        (f64::from_bits(5), 1e300, 1.97706728654189e-32),
+    ] {
+        let r = profile(&[point(lo.next_up(), 0.), point(lo, epe)], 1., 1.).unwrap();
+        common::assert_rel_close(r.total, expected, 3e-13);
+    }
+    // Current-date exposure is deterministic, even if the previous date's was not.
+    let mut second = point(0.5, 2.);
+    second.log_std_dev = 0.;
+    let dated = profile(&[point(0.75, 1.), second], 0.4, 1.).unwrap();
+    assert_eq!(dated.contributions[1], 0.5);
+    let full = [1., 0.9, 0.25, -0.].map(|s| point(s, 1.));
+    common::assert_rel_close(profile(&full, -0.8, 1.).unwrap().total, 1., 1e-14);
+    // Refining a flat exposure law cannot change its total charge.
+    let split = [0.75, 0.65, 0.].map(|s| LognormalCvaPoint {
+        log_std_dev: 0.65,
+        ..point(s, f64::MAX)
+    });
+    assert_eq!(profile(&split, 0.45, 1.).unwrap().total, f64::MAX);
+    assert!(profile(&[], 0., 1.).is_err());
+    assert!(profile(&[point(0.1, 1.), point(0.2, 1.)], 0., 1.).is_err());
+    assert!(profile(&full, 1.1, 1.).is_err());
+    assert!(profile(&full, 0., -0.1).is_err());
+    for bad in [
+        point(f64::NAN, 1.),
+        point(0., -1.),
+        LognormalCvaPoint {
+            log_std_dev: f64::INFINITY,
+            ..full[0]
+        },
+        LognormalCvaPoint {
+            discount_factor: -1.,
+            ..full[0]
+        },
+        LognormalCvaPoint {
+            discount_factor: 2.,
+            ..point(0., f64::MAX)
+        },
+    ] {
+        assert!(profile(&[bad], 1., 1.).is_err());
+    }
+}

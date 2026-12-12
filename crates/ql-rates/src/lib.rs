@@ -159,3 +159,6 @@ pub use multileg_lgm_solvers::*;
 
 pub mod average_ois_and_bma;
 pub use average_ois_and_bma::*;
+
+pub mod knockout_swap_and_rate_digital;
+pub use knockout_swap_and_rate_digital::*;

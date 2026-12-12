@@ -1,19 +1,228 @@
-use ql_portfolio::{WdroEvarSpec, solve_wdro_evar};
+use ql_ad::{Dual, Real, TapeScope};
+use ql_portfolio::{WdroEvarError, WdroEvarSpec, solve_evar_allocation, solve_wdro_evar};
+
+fn close(a: f64, b: f64, tol: f64) {
+    assert!((a - b).abs() <= tol, "{a} vs {b}")
+}
+
+fn bernoulli<T: Real>(alpha: T) -> WdroEvarSpec<T> {
+    WdroEvarSpec {
+        scenarios: vec![vec![-T::one()], vec![T::zero()], vec![T::from_f64(-99.)]],
+        probabilities: vec![T::from_f64(0.2), T::from_f64(0.8), T::zero()],
+        alpha,
+        radius: T::from_f64(0.1),
+        risk_aversion: T::from_f64(2.),
+        budget: T::one(),
+        lower_bounds: vec![],
+        upper_bounds: vec![],
+        max_iterations: 8,
+    }
+}
 
 #[test]
-fn wdro_weights_obey_budget_and_evar_is_finite() {
+fn binary_entropy_oracle_and_concentrated_tail() {
+    // At KL(Ber(0.6) || Ber(0.2)) the worst admissible loss probability is 0.6.
+    let alpha = 1. - (-(0.6 * 3_f64.ln() + 0.4 * 0.5_f64.ln())).exp();
+    let r = solve_wdro_evar(&bernoulli(alpha)).unwrap();
+    close(r.evar, 0.7, 1e-12);
+    close(r.robust_mean, -0.3, 1e-12);
+    close(r.robust_variance, 0.16, 1e-12);
+    close(r.gradient[0], 1.7, 1e-12);
+    close(r.duality_gap, 0., 1e-12);
+    let r = solve_evar_allocation(&bernoulli(0.95)).unwrap();
+    close(r.evar, 1.1, 1e-12);
+    let r = solve_wdro_evar(&bernoulli(1e-18)).unwrap();
+    close(r.evar, 0.3 + 0.4 * 2e-18_f64.sqrt(), 1e-14);
+}
+
+#[test]
+fn tilt_derivatives_and_failed_tape_rollback() {
+    let a = 0.36;
+    let f = |x| solve_wdro_evar(&bernoulli(x)).unwrap().evar;
+    let fd = (f(a + 1e-5) - f(a - 1e-5)) / 2e-5;
+    let r = solve_wdro_evar(&bernoulli(Dual::<1>::variable(a, 0))).unwrap();
+    close(r.evar.d[0], fd, 1e-8);
+    let _guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(a));
+    let mut s = bernoulli(x);
+    let r = solve_wdro_evar(&s).unwrap();
+    close(TapeScope::gradient_from(r.evar).gradient(x), fd, 1e-8);
+    s.probabilities[0] = x;
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(solve_wdro_evar(&s).is_err());
+    assert_eq!(before, TapeScope::with_active(|t| t.len()));
+}
+
+fn pair<T: Real>(radius: T) -> WdroEvarSpec<T> {
+    WdroEvarSpec {
+        scenarios: vec![vec![T::from_f64(0.4), T::zero()]],
+        probabilities: vec![T::one()],
+        alpha: T::from_f64(0.95),
+        radius,
+        risk_aversion: T::one(),
+        budget: T::one(),
+        lower_bounds: vec![T::zero(); 2],
+        upper_bounds: vec![T::one(); 2],
+        max_iterations: 128,
+    }
+}
+
+#[test]
+fn radius_sensitivity_through_projected_steps() {
+    fn weight<T: Real>(radius: T) -> T {
+        let mut s = pair(radius);
+        s.max_iterations = 6;
+        solve_wdro_evar(&s).unwrap().weights[0]
+    }
+    let h = 1e-6;
+    let fd = (weight(1. + h) - weight(1. - h)) / (2. * h);
+    assert!(fd.abs() > 1e-3);
+    close(weight(Dual::<1>::variable(1., 0)).d[0], fd, 1e-7);
+}
+
+#[test]
+fn deterministic_euclidean_shift_and_iteration_certificate() {
+    let mut s = pair(1.);
+    let x = 0.5 * (1. + 0.4 / (2_f64 - 0.16).sqrt());
+    let optimum = 2. * (x.hypot(1. - x) - 0.4 * x);
+    for cap in [1, 128] {
+        s.max_iterations = cap;
+        let r = solve_wdro_evar(&s).unwrap();
+        let obj = r.evar - r.robust_mean;
+        assert!(obj >= optimum - 1e-12 && obj - r.duality_gap <= optimum + 1e-12);
+        if cap == 1 {
+            close(r.duality_gap, 0.4, 1e-12);
+        } else {
+            close(r.weights[0], x, 1e-5);
+            assert!(r.duality_gap < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn conflicting_scenario_losses_and_box_constraints() {
+    let mut s = pair(1.);
+    s.scenarios = vec![vec![-1., 0.], vec![0., -2.]];
+    s.probabilities = vec![0.5, 0.5];
+    s.risk_aversion = 2.;
+    s.radius = 0.;
+    let r = solve_wdro_evar(&s).unwrap();
+    close(r.weights[0], 2. / 3., 1e-10);
+    close(r.evar, 2. / 3., 1e-10);
+    close(r.duality_gap, 0., 1e-10);
+    s.lower_bounds[1] = 0.45;
+    let r = solve_wdro_evar(&s).unwrap();
+    close(r.weights[0], 0.55, 1e-10);
+    close(r.weights[1], 0.45, 1e-10);
+    s.risk_aversion = 0.;
+    s.lower_bounds[1] = 0.;
+    let r = solve_wdro_evar(&s).unwrap();
+    close(r.weights[0], 1., 1e-10);
+}
+
+#[test]
+fn rejects_bad_inputs() {
+    for mutate in [
+        (|s: &mut WdroEvarSpec| s.scenarios[0].clear()) as fn(&mut WdroEvarSpec),
+        |s| s.scenarios[0][0] = f64::NAN,
+        |s| s.probabilities.clear(),
+        |s| s.probabilities[0] = 0.4,
+        |s| s.probabilities[0] = -1.,
+        |s| s.alpha = f64::NAN,
+        |s| s.radius = -1.,
+        |s| s.risk_aversion = f64::INFINITY,
+        |s| s.risk_aversion = -1.,
+        |s| s.max_iterations = 0,
+        |s| s.budget = 3.,
+        |s| s.lower_bounds[0] = 1.1,
+        |s| s.upper_bounds[1] = f64::NAN,
+        |s| s.lower_bounds.push(0.),
+    ] {
+        let mut s = pair(1.);
+        mutate(&mut s);
+        assert!(matches!(
+            solve_wdro_evar(&s),
+            Err(WdroEvarError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn fixed_and_tied_holdings_with_nonuniform_interior_tilt() {
     let s = WdroEvarSpec {
-        scenarios: vec![vec![0.02, -0.01], vec![-0.01, 0.03], vec![0.01, 0.01]],
-        probabilities: vec![1.0 / 3.0; 3],
-        alpha: 0.95,
-        radius: 0.01,
-        risk_aversion: 1.0,
-        budget: 1.0,
-        lower_bounds: vec![0.0, 0.0],
-        upper_bounds: vec![1.0, 1.0],
-        max_iterations: 8,
+        scenarios: vec![vec![-1., 0., 0.], vec![0., -1., 0.], vec![1., 1., 0.]],
+        probabilities: vec![0.1, 0.2, 0.7],
+        // The tied losses tilt from joint mass .3 to .6 at this KL budget.
+        alpha: 1. - (-(0.6 * 2_f64.ln() + 0.4 * (4_f64 / 7.).ln())).exp(),
+        radius: 0.,
+        risk_aversion: 1.,
+        budget: 1.,
+        lower_bounds: vec![0.45, 0., 0.1],
+        upper_bounds: vec![1., 1., 0.1],
+        max_iterations: 32,
     };
     let r = solve_wdro_evar(&s).unwrap();
-    assert!((r.weights.iter().copied().sum::<f64>() - 1.0).abs() < 1e-10);
-    assert!(r.evar.is_finite());
+    close(r.weights[2], 0.1, 1e-12);
+    assert!(r.weights[0] >= 0.45 && r.weights[1] >= 0.);
+    close(r.weights.iter().sum(), 1., 1e-12);
+    let value = r.evar - r.robust_mean;
+    let mut locked = s;
+    locked.lower_bounds = vec![0.45, 0.45, 0.1];
+    let fixed = solve_wdro_evar(&locked).unwrap();
+    assert!(value <= fixed.evar - fixed.robust_mean + 1e-12);
+    close(fixed.robust_mean, 0.495, 1e-12);
+    close(fixed.duality_gap, 0., 1e-12);
+    close(fixed.evar, -0.09, 1e-12);
+    close(fixed.gradient[0], -0.8, 1e-12);
+    close(fixed.gradient[1], -0.5, 1e-12);
+}
+
+#[test]
+fn rare_loss_and_tiny_entropy_budget_preserve_the_tilt() {
+    // For p=alpha -> 0, KL(Ber(c*p)||Ber(p))/p -> c ln(c) - c + 1.
+    // The target tends to 1, so c=e and the scaled loss tilt tends to one.
+    type D = Dual<1>;
+    let p = 1e-16;
+    for scale in [1., 1e16] {
+        let mut s = bernoulli(D::variable(p, 0));
+        s.scenarios = vec![vec![D::from_f64(-scale)], vec![D::zero()]];
+        s.probabilities = vec![D::from_f64(p), D::from_f64(1. - p)];
+        s.lower_bounds = vec![D::one()];
+        s.radius = D::zero();
+        s.risk_aversion = D::one();
+        let r = solve_wdro_evar(&s).unwrap();
+        close(r.evar.val() / (p * scale), std::f64::consts::E, 1e-12);
+        close(r.evar.d[0] / scale, 1., 1e-12);
+        assert!(r.evar.val() > -r.robust_mean.val());
+        close(r.duality_gap.val(), 0., 1e-12);
+    }
+}
+
+#[test]
+fn blocked_returns_cannot_dilute_feasible_descent() {
+    for (v, limit, first) in [
+        (0., 0., 0.),
+        (0.1, 0., 0.),
+        (1., 0., 0.),
+        (-0.1, 1., 0.),
+        (0.1, 0.1, 0.1),
+    ] {
+        let mut s = pair(0.);
+        s.scenarios = vec![vec![v, 0.01, 0.]];
+        s.lower_bounds = vec![0.; 3];
+        s.upper_bounds = vec![limit, 1., 1.];
+        for count in [1, 2] {
+            if count == 2 {
+                // Now the objective is piecewise linear, so the solver must
+                // find the optimum by descending along the active face.
+                s.scenarios.push(vec![v, 0.02, 0.]);
+                s.probabilities = vec![0.5; 2];
+            }
+            let r = solve_wdro_evar(&s).unwrap();
+            close(r.weights[0], first, 1e-12);
+            close(r.weights[1], 1. - first, 1e-12);
+            close(r.weights[2], 0., 1e-12);
+            close(r.duality_gap, 0., 1e-12);
+        }
+    }
 }

@@ -1,7 +1,7 @@
 //! Portfolio allocation, execution, XVA/collateral telemetry, tick evaluation, and dashboard rendering.
 
 use super::helpers::*;
-use crate::canvas::{BrailleCanvas, pad_visible};
+use crate::canvas::{BrailleCanvas, pad_visible, visible_width};
 use crate::live_metrics::{monotone_convex_clark_saccr_rvol_cartea_live_metric, range2, range3};
 use crate::prelude::*;
 use crate::workstation::{CONVERTIBLE_TRADE_ID, ChartCacheEntry, ScenarioFrameCacheEntry};
@@ -215,7 +215,7 @@ impl DeskWorkstation {
         let mot =
             ql_ad::solve_mot_super_replication_bounds_and_ift(&ql_ad::MotSuperReplicationIftSpec {
                 support_grid: vec![0.8, 1.0, 1.2],
-                marginal_t1_probs: vec![0.2, 0.5, 0.3],
+                marginal_t1_probs: vec![0.2, 0.6, 0.2],
                 marginal_t2_probs: vec![0.25, 0.5, 0.25],
                 forward_start_strike: 0.95 + 0.001 * credit_bump,
                 entropic_regularization_eps: 0.02,
@@ -4762,8 +4762,6 @@ impl DeskWorkstation {
     }
 
     pub fn render_dashboard(&self, frame: &WorkstationFrameData, ansi_color: bool) -> String {
-        const LEFT: usize = 57;
-        const RIGHT: usize = 58;
         let chart_lines = self.cached_chart(frame).render_lines(ansi_color);
         let mut left_top = Vec::with_capacity(10);
         left_top.push("1. BOOK SUMMARY, XVA & ISDA SIMM".to_string());
@@ -4852,59 +4850,82 @@ impl DeskWorkstation {
             ));
         }
 
-        // TabId::ALL is the single source of truth for the telemetry list.
-        // Keep labels and values together so every tab has telemetry.
-        let mut right_bottom = Vec::with_capacity(frame.blotter_rows.len() + TabId::TAB_COUNT);
-        right_bottom.extend(
-            frame
-                .blotter_rows
-                .iter()
-                .map(|(name, value, tag)| format!("{name:<20} {:>12.2} {tag:<10}", value)),
-        );
-        for tab in TabId::ALL {
-            let value = frame
-                .tab_live_metric(tab)
-                .map(|value| format!("{value:.4}"))
-                .unwrap_or_else(|| "n/a".to_string());
-            right_bottom.push(format!("{}: {value}", tab.label()));
-        }
+        let right_bottom: Vec<_> = frame
+            .blotter_rows
+            .iter()
+            .map(|(name, value, tag)| format!("{name:<20} {:>12.2} {tag:<10}", value))
+            .collect();
         let bottom_rows = left_bottom.len().max(right_bottom.len());
 
-        let mut out = String::with_capacity((14 + bottom_rows) * (LEFT + RIGHT + 16));
+        let column_width = |top: &[String], bottom: &[String], minimum| {
+            top.iter()
+                .chain(bottom)
+                .map(|row| visible_width(row))
+                .fold(minimum, usize::max)
+        };
+        let left_width = column_width(&left_top, &left_bottom, 57);
+        let right_width = column_width(&right_top, &right_bottom, 58);
+
+        let mut out = String::with_capacity(
+            (14 + bottom_rows + TabId::TAB_COUNT) * (left_width + right_width + 16),
+        );
         let top_left = pad_visible(
             &format!("─ ql-rs QUANT RISK WORKSTATION  Tick #{:04} ", frame.tick),
-            LEFT,
+            left_width,
         );
         let top_right = pad_visible(
             &format!("─ 2. BRAILLE CANVAS: {} ", frame.chart_mode.label()),
-            RIGHT,
+            right_width,
         );
         let _ = writeln!(out, "╭{}┬{}╮", top_left, top_right);
         for i in 0..10 {
             let l = left_top.get(i).map_or("", String::as_str);
             let r = right_top.get(i).map_or("", String::as_str);
-            write_boxed_row(&mut out, l, r, LEFT, RIGHT);
+            write_boxed_row(&mut out, l, r, left_width, right_width);
         }
         let _ = writeln!(
             out,
             "├{}┼{}┤",
-            pad_visible(" 3. IFT BUCKETED DV01 & CREDIT CS01 LADDERS", LEFT),
-            pad_visible(" 4. CROSS-ASSET LIVE BLOTTER & SOTA TELEMETRY", RIGHT)
+            pad_visible(" 3. IFT BUCKETED DV01 & CREDIT CS01 LADDERS", left_width),
+            pad_visible(" 4. CROSS-ASSET LIVE BLOTTER & SOTA TELEMETRY", right_width)
         );
         for i in 0..bottom_rows {
             write_boxed_row(
                 &mut out,
                 left_bottom.get(i).map_or("", String::as_str),
                 right_bottom.get(i).map_or("", String::as_str),
-                LEFT,
-                RIGHT,
+                left_width,
+                right_width,
             );
         }
-        out.push('╰');
-        out.extend(std::iter::repeat_n('─', LEFT));
-        out.push('┴');
-        out.extend(std::iter::repeat_n('─', RIGHT));
-        out.push_str("╯\n");
+        // Use the full row for multi-product labels without widening the chart.
+        let width = left_width + right_width + 1;
+        let _ = writeln!(
+            out,
+            "├{}┴{}┤",
+            "─".repeat(left_width),
+            "─".repeat(right_width)
+        );
+        for tab in TabId::ALL {
+            let value = frame
+                .tab_live_metric(tab)
+                .map(|value| format!("{value:.4}"))
+                .unwrap_or_else(|| "n/a".to_string());
+            let text = format!("{}: {value}", tab.label());
+            let mut line = String::new();
+            for word in text.split_whitespace() {
+                if !line.is_empty() && visible_width(&line) + 1 + visible_width(word) > width {
+                    let _ = writeln!(out, "│{}│", pad_visible(&line, width));
+                    line.clear();
+                    line.push_str("   ");
+                } else if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(word);
+            }
+            let _ = writeln!(out, "│{}│", pad_visible(&line, width));
+        }
+        let _ = writeln!(out, "╰{}╯", "─".repeat(width));
         out
     }
 }

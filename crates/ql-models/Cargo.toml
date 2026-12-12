@@ -17,5 +17,4 @@ ql-time.workspace = true
 ql-vol.workspace = true
 
 [lib]
-test = false
 doctest = false

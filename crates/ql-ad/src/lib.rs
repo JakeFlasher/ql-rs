@@ -3,10 +3,12 @@ pub mod dual;
 pub mod ift;
 pub mod scalar;
 pub mod tape;
+pub mod transport;
 pub use dual::*;
 pub use ift::*;
 pub use scalar::*;
 pub use tape::*;
+pub use transport::*;
 
 pub mod checkpointing;
 pub use checkpointing::*;

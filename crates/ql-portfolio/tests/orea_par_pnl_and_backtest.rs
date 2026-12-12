@@ -13,13 +13,14 @@ use ql_instruments::SwapType;
 use ql_math::{PhiloxRng, inv_norm_cdf, norm_pdf};
 use ql_portfolio::{
     BacktestBenchmarkKind, BaselTrafficLightZone, CreditZeroPillarKind, DslScenarioSpec,
-    MarketRiskBacktestError, MarketRiskBacktester, MultiCurveGroupSpec, MultiCurveInstrument,
-    MultiCurveMarketSnapshot, MultiCurvePortfolioDag, MultiCurveTrade, ParCdsInstrument,
-    ParCurveInstrument, ParJacobianRegularization, ParSensitivityError, PnlExplainEngine,
-    PnlExplainRequest, XccyLegKind, XccyLegSpec, ZeroToParConverter, acerbi_szekely_es_backtest,
-    apply_hazard_shifts_to_credit_curve, apply_zero_shifts_to_curves, basel_traffic_light,
-    basel_traffic_light_bounds, christoffersen_test, discount_to_zero_sensitivities,
-    kupiec_pof_test, snapshot_factor_vector, try_acerbi_szekely_z1_z2, try_taylor_pnl_components,
+    EsMurphyPoint, MarketRiskBacktestError, MarketRiskBacktester, MultiCurveGroupSpec,
+    MultiCurveInstrument, MultiCurveMarketSnapshot, MultiCurvePortfolioDag, MultiCurveTrade,
+    ParCdsInstrument, ParCurveInstrument, ParJacobianRegularization, ParSensitivityError,
+    PnlExplainEngine, PnlExplainRequest, XccyLegKind, XccyLegSpec, ZeroToParConverter,
+    acerbi_szekely_es_backtest, apply_hazard_shifts_to_credit_curve, apply_zero_shifts_to_curves,
+    basel_traffic_light, basel_traffic_light_bounds, christoffersen_test,
+    discount_to_zero_sensitivities, kupiec_pof_test, snapshot_factor_vector,
+    try_acerbi_szekely_z1_z2, try_es_murphy_diagram, try_fz0_score, try_taylor_pnl_components,
     zero_to_discount_sensitivities,
 };
 use ql_scripting::{HistoricalFixings, compile_dsl_fuzzy, parse_script_dsl};
@@ -1247,6 +1248,140 @@ fn christoffersen_edge_cases_and_clustered_vs_independent_exceptions() {
     assert!(cc_clust.lr_cc > cc_indep.lr_cc + 20.0);
     assert!((cc_clust.p_value_cc - (-0.5 * cc_clust.lr_cc).exp()).abs() < 1e-14);
     assert!((cc_indep.p_value_cc - (-0.5 * cc_indep.lr_cc).exp()).abs() < 1e-14);
+}
+
+#[test]
+fn fz0_joint_forecast_comparison_and_scale() {
+    for scale in [1., 100.] {
+        let mut pnls = [0.; 20];
+        pnls[..3].copy_from_slice(&[-4. * scale, -2. * scale, 4. * scale]);
+        let score = |v, e| try_fz0_score(&pnls, &[v * scale; 20], &[e * scale; 20], 0.95).unwrap();
+        let base = score(2., 4.);
+        assert!((base - (4. * scale).ln()).abs() < 1e-14);
+        assert!((score(1., 3.) - base - (2. / 3. + 0.75_f64.ln())).abs() < 1e-14);
+    }
+    // A single daily score can exceed f64::MAX while its mean is representable.
+    let pnl = [-1e308, 0., 0., 0.];
+    let score = try_fz0_score(&pnl, &[0.5; 4], &[0.5; 4], 0.5).unwrap();
+    assert_eq!(score, 1e308);
+    assert!(try_fz0_score(&pnl[..1], &[0.5], &[0.5], 0.5).is_err());
+}
+
+#[test]
+fn es_murphy_diagram_groups_ties_and_integrates_to_fz0() {
+    let pnl = [0., 0., 0., -4.];
+    let v = [1.; 4];
+    let points = try_es_murphy_diagram(&pnl, &v, &[3.; 4], &v, &[5.; 4], 0.75).unwrap();
+    assert_eq!(
+        points,
+        [
+            EsMurphyPoint {
+                threshold: 3.,
+                left_limit: 0.,
+                difference: 1.
+            },
+            EsMurphyPoint {
+                threshold: 5.,
+                left_limit: -1.,
+                difference: 0.
+            },
+        ]
+    );
+
+    // Direct signed P&L scores at each knot, including a VaR tie.
+    let pnl = [-2., 1., -7., -4.];
+    let (va, ea) = ([2., 1., 3., 1.], [3., 2., 5., 3.]);
+    let (vb, eb) = ([1., 2., 2., 3.], [2., 4., 3., 5.]);
+    let points = try_es_murphy_diagram(&pnl, &va, &ea, &vb, &eb, 0.75).unwrap();
+    assert_eq!(points.len(), 4);
+    for (p, x) in points.iter().zip([2., 3., 4., 5.]) {
+        assert_eq!(p.threshold, x);
+        for (ties, actual) in [(false, p.left_limit), (true, p.difference)] {
+            let score = |v: [f64; 4], e: [f64; 4]| {
+                (0..4)
+                    .filter(|&i| e[i] < x || (ties && e[i] == x))
+                    .map(|i| v[i] - x - (pnl[i] + v[i]).min(0.) / 0.25)
+                    .sum::<f64>()
+                    / 4.
+            };
+            assert_eq!(actual, score(va, ea) - score(vb, eb));
+        }
+    }
+    let last = points.last().unwrap();
+    assert_ne!(last.difference, 0.);
+    let mut integral = last.difference / last.threshold;
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0].threshold, pair[1].threshold);
+        let slope = (pair[1].left_limit - pair[0].difference) / (b - a);
+        integral += (pair[0].difference - slope * a) * (1. / a - 1. / b) + slope * (b / a).ln();
+    }
+    let fz = |v: &[f64], e: &[f64]| try_fz0_score(&pnl, v, e, 0.75).unwrap();
+    assert!((integral - (fz(&va, &ea) - fz(&vb, &eb))).abs() < 1e-14);
+}
+
+#[test]
+fn es_murphy_diagram_validates_both_forecasts_and_handles_large_losses() {
+    let diagram = |pnl: &[f64], va: &[f64], ea: &[f64], vb: &[f64], eb: &[f64]| {
+        try_es_murphy_diagram(pnl, va, ea, vb, eb, 0.75)
+    };
+    assert!(diagram(&[], &[], &[], &[], &[]).is_err());
+    assert!(diagram(&[0.], &[1.], &[1.], &[], &[2.]).is_err());
+    assert!(diagram(&[0.], &[0.], &[1.], &[1.], &[2.]).is_err());
+    assert!(diagram(&[0.], &[1.], &[1.], &[2.], &[1.]).is_err());
+    assert!(diagram(&[0.], &[1.], &[1.], &[1.], &[f64::NAN]).is_err());
+    assert!(diagram(&[-1e308], &[1.], &[1.], &[1.], &[2.]).is_err());
+    let joined = diagram(&[-1e308], &[1.], &[2.], &[2.], &[2.]).unwrap();
+    assert_eq!(joined[0].difference, 3.);
+    let separate = diagram(
+        &[-1e308, 0., 0., 0.],
+        &[1.; 4],
+        &[1.; 4],
+        &[1.; 4],
+        &[2.; 4],
+    )
+    .unwrap();
+    assert_eq!(separate[0].difference, 1e308);
+    assert_eq!(separate[1].difference, 0.);
+    let mixed = diagram(
+        &[-1e300, -1e150, -8.],
+        &[1.; 3],
+        &[1.; 3],
+        &[1.; 3],
+        &[2.; 3],
+    )
+    .unwrap();
+    assert_eq!(mixed[1].difference, 0.);
+    let endpoint = try_es_murphy_diagram(&[0.], &[1.], &[1.], &[1.], &[f64::MAX], 0.1).unwrap();
+    assert_eq!(endpoint[1].left_limit, -f64::MAX);
+    assert_eq!(endpoint[1].difference, 0.);
+}
+
+#[test]
+fn fz0_checks_forecasts_and_differentiates_selected_exceedances() {
+    assert!(try_fz0_score::<f64>(&[], &[], &[], 0.95).is_err());
+    assert!(try_fz0_score(&[0.], &[], &[2.], 0.95).is_err());
+    for (pnl, var, es, confidence) in [
+        (f64::NAN, 1., 2., 0.95),
+        (0., 0., 2., 0.95),
+        (0., 1., f64::INFINITY, 0.95),
+        (0., 1., 2., 1.),
+    ] {
+        assert!(try_fz0_score(&[pnl], &[var], &[es], confidence).is_err());
+    }
+
+    let _guard = TapeScope::guard();
+    let input = |v| TapeScope::with_active(|t| t.input(v));
+    let (pnl, tie, var, es) = (input(-6.), input(-2.), input(2.), input(4.));
+    let before = TapeScope::with_active(|t| t.ops.len());
+    assert!(try_fz0_score(&[pnl, tie], &[var, es], &[es, var], 0.5).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.ops.len()), before);
+
+    let score = try_fz0_score(&[pnl, tie], &[var; 2], &[es; 2], 0.5).unwrap();
+    let grad = TapeScope::gradient_from(score);
+    assert_eq!(grad.gradient(pnl), -0.25);
+    assert_eq!(grad.gradient(tie), 0.);
+    assert_eq!(grad.gradient(var), 0.);
+    assert_eq!(grad.gradient(es), -0.125);
 }
 
 #[test]

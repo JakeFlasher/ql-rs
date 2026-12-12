@@ -1,15 +1,20 @@
+use crate::wdro_evar_allocation::{WdroEvarError, dot, empirical_tilt, sum, weighted_scenarios};
 use ql_ad::Real;
 use ql_math::{inv_norm_cdf, norm_cdf, norm_pdf};
 #[derive(Clone, Debug, PartialEq)]
 pub struct AhmadiJavidEntropicVarPortfolioSpec<T: Real = f64> {
     pub scenario_returns: Vec<Vec<T>>,
     pub scenario_probabilities: Vec<T>,
+    /// Nonnegative, fully invested portfolio.
     pub initial_weights: Vec<T>,
+    /// Tail probability, equal to one minus confidence.
     pub tail_alpha: T,
+    /// Step size for one exponentiated-gradient update. Zero holdings stay zero.
     pub risk_aversion_lambda: T,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct AhmadiJavidEntropicVarPortfolioReport<T: Real = f64> {
+    /// Zero when the entropy budget permits concentration on the worst loss.
     pub optimal_chernoff_temperature_z: T,
     pub expected_portfolio_loss: T,
     pub gaussian_analytical_evar: T,
@@ -19,147 +24,154 @@ pub struct AhmadiJavidEntropicVarPortfolioReport<T: Real = f64> {
     pub evar_optimized_weights: Vec<T>,
     pub optimized_portfolio_evar: T,
 }
-fn evaluate_ahmadi_javid_entropic_var_portfolio_chernoff_evar_solve<T: Real>(
-    losses: &[T],
-    probs: &[T],
-    alpha: T,
-    z_init: T,
-) -> (T, T, Vec<T>) {
-    let alpha_safe = alpha.max_val(T::from_f64(1e-8));
-    let mut z = z_init.max_val(T::from_f64(1e-4));
-    let l_max = losses.iter().copied().fold(losses[0], |a, b| a.max_val(b));
-    let mut pi = vec![T::zero(); losses.len()];
-    for _ in 0..8 {
-        let zs = z.max_val(T::from_f64(1e-6));
-        let mut sw = T::zero();
-        for (i, &l) in losses.iter().enumerate() {
-            let w = probs.get(i).copied().unwrap_or(T::zero()) * ((l - l_max) / zs).exp();
-            pi[i] = w;
-            sw += w;
-        }
-        let sws = sw.max_val(T::from_f64(1e-16));
-        let mut mean = T::zero();
-        for (i, &l) in losses.iter().enumerate() {
-            pi[i] /= sws;
-            mean += pi[i] * l;
-        }
-        let mut var = T::zero();
-        for (i, &l) in losses.iter().enumerate() {
-            let d = l - mean;
-            var += pi[i] * d * d;
-        }
-        let gp = l_max / zs + (sws / alpha_safe).ln() - mean / zs;
-        let gs = (var / (zs * zs * zs)).max_val(T::from_f64(1e-6));
-        let step = (gp / gs)
-            .max_val(-zs * T::from_f64(0.5))
-            .min_val(zs * T::from_f64(0.5));
-        z = (zs - step).max_val(T::from_f64(1e-5));
-    }
-    let zs = z.max_val(T::from_f64(1e-6));
-    let mut sw = T::zero();
-    for (i, &l) in losses.iter().enumerate() {
-        sw += probs.get(i).copied().unwrap_or(T::zero()) * ((l - l_max) / zs).exp();
-    }
-    (
-        zs,
-        l_max + zs * (sw.max_val(T::from_f64(1e-16)) / alpha_safe).ln(),
-        pi,
-    )
-}
-#[inline]
+/// Evaluate scenario losses and try one exponentiated-gradient step on the
+/// simplex. An unsuccessful step leaves both weights and EVaR unchanged.
+/// Empty inputs retain the neutral report. Invalid nonempty inputs return NaNs.
 pub fn evaluate_ahmadi_javid_entropic_var_portfolio<T: Real>(
     s: &AhmadiJavidEntropicVarPortfolioSpec<T>,
 ) -> AhmadiJavidEntropicVarPortfolioReport<T> {
-    if s.scenario_returns.is_empty() || s.initial_weights.is_empty() {
-        return AhmadiJavidEntropicVarPortfolioReport {
-            optimal_chernoff_temperature_z: T::zero(),
-            expected_portfolio_loss: T::zero(),
-            gaussian_analytical_evar: T::zero(),
-            empirical_cvar: T::zero(),
-            exact_chernoff_evar: T::zero(),
-            evar_over_cvar_tightness_cushion: T::zero(),
-            evar_optimized_weights: Vec::new(),
-            optimized_portfolio_evar: T::zero(),
-        };
+    let empty = s.scenario_returns.is_empty() || s.initial_weights.is_empty();
+    if !empty && let Ok(report) = try_evaluate_ahmadi_javid_entropic_var_portfolio(s) {
+        return report;
     }
-    let mut losses = Vec::with_capacity(s.scenario_returns.len());
-    for r in &s.scenario_returns {
-        let mut l = T::zero();
-        for (i, w) in s.initial_weights.iter().enumerate() {
-            l -= *w * r.get(i).copied().unwrap_or(T::zero());
-        }
-        losses.push(l);
-    }
-    let mut mu = T::zero();
-    for (i, l) in losses.iter().enumerate() {
-        mu += *l
-            * s.scenario_probabilities
-                .get(i)
-                .copied()
-                .unwrap_or(T::zero());
-    }
-    let mut var = T::zero();
-    for (i, l) in losses.iter().enumerate() {
-        let d = *l - mu;
-        var += d
-            * d
-            * s.scenario_probabilities
-                .get(i)
-                .copied()
-                .unwrap_or(T::zero());
-    }
-    let sqrt_neg2_ln_alpha = (-T::from_f64(2.0) * s.tail_alpha.ln()).sqrt();
-    let zg = var.sqrt() / sqrt_neg2_ln_alpha.max_val(T::from_f64(1e-8));
-    let (z, evar, pi) = evaluate_ahmadi_javid_entropic_var_portfolio_chernoff_evar_solve(
-        &losses,
-        &s.scenario_probabilities,
-        s.tail_alpha,
-        zg,
-    );
-    let mut sorted = losses.clone();
-    sorted.sort_by(|a, b| b.val().total_cmp(&a.val()));
-    let cvar = sorted[0].min_val(evar - T::from_f64(1e-6));
-    let mut wo = s.initial_weights.clone();
-    for j in 0..wo.len() {
-        let mut g = T::zero();
-        for (i, r) in s.scenario_returns.iter().enumerate() {
-            g -= pi.get(i).copied().unwrap_or(T::zero()) * r.get(j).copied().unwrap_or(T::zero());
-        }
-        wo[j] = s.initial_weights[j] * (-s.risk_aversion_lambda * g).exp();
-    }
-    let ws = wo
-        .iter()
-        .copied()
-        .fold(T::zero(), |a, b| a + b)
-        .max_val(T::from_f64(1e-12));
-    for w in &mut wo {
-        *w /= ws;
-    }
-    let mut ol = Vec::with_capacity(s.scenario_returns.len());
-    for r in &s.scenario_returns {
-        let mut l = T::zero();
-        for (j, w) in wo.iter().enumerate() {
-            l -= *w * r.get(j).copied().unwrap_or(T::zero());
-        }
-        ol.push(l);
-    }
-    let (_, eo, _) = evaluate_ahmadi_javid_entropic_var_portfolio_chernoff_evar_solve(
-        &ol,
-        &s.scenario_probabilities,
-        s.tail_alpha,
-        z,
-    );
+    let missing = if empty {
+        T::zero()
+    } else {
+        T::from_f64(f64::NAN)
+    };
     AhmadiJavidEntropicVarPortfolioReport {
-        optimal_chernoff_temperature_z: z,
+        optimal_chernoff_temperature_z: missing,
+        expected_portfolio_loss: missing,
+        gaussian_analytical_evar: missing,
+        empirical_cvar: missing,
+        exact_chernoff_evar: missing,
+        evar_over_cvar_tightness_cushion: missing,
+        evar_optimized_weights: Vec::new(),
+        optimized_portfolio_evar: missing,
+    }
+}
+
+/// Checked scenario EVaR, weighted CVaR and a single allocation step.
+/// The tail parameter is a probability, e.g. 0.05 for 95% confidence.
+pub fn try_evaluate_ahmadi_javid_entropic_var_portfolio<T: Real>(
+    s: &AhmadiJavidEntropicVarPortfolioSpec<T>,
+) -> Result<AhmadiJavidEntropicVarPortfolioReport<T>, WdroEvarError> {
+    ql_ad::TapeScope::rollback_on_err(|| entropic_portfolio(s))
+}
+
+fn entropic_portfolio<T: Real>(
+    s: &AhmadiJavidEntropicVarPortfolioSpec<T>,
+) -> Result<AhmadiJavidEntropicVarPortfolioReport<T>, WdroEvarError> {
+    let weights = &s.initial_weights;
+    let tail = s.tail_alpha;
+    let lambda = s.risk_aversion_lambda;
+    if !tail.all_lanes_finite()
+        || tail.val() <= 0.
+        || tail.val() >= 1.
+        || !lambda.all_lanes_finite()
+        || lambda.val() < 0.
+        || weights
+            .iter()
+            .any(|w| !w.all_lanes_finite() || w.val() < 0.)
+        || (sum(weights).val() - 1.).abs() > 1e-10
+    {
+        return Err(WdroEvarError::InvalidInput(
+            "invalid tail, step or portfolio weights",
+        ));
+    }
+    let (rows, p) = weighted_scenarios(
+        &s.scenario_returns,
+        &s.scenario_probabilities,
+        weights.len(),
+    )?;
+    let losses = |w: &[T]| rows.iter().map(|r| -dot(r, w)).collect::<Vec<_>>();
+    let l = losses(weights);
+    let log_tail = tail.ln();
+    let (temperature, q) = empirical_tilt(&l, &p, log_tail)?;
+    let evar = dot(&l, &q);
+    let mu = dot(&l, &p);
+    let variance = l
+        .iter()
+        .zip(&p)
+        .fold(T::zero(), |a, (&l, &p)| a + p * (l - mu) * (l - mu));
+    let sigma = if variance.val() > 0. {
+        variance.sqrt()
+    } else {
+        T::zero()
+    };
+    let gaussian = mu + sigma * (-log_tail * 2.).sqrt();
+    // An atom at the quantile only contributes the remaining tail mass.
+    let mut order: Vec<_> = (0..l.len()).collect();
+    order.sort_by(|&i, &j| l[j].val().total_cmp(&l[i].val()));
+    let mut left = tail;
+    let mut cvar = T::zero();
+    for i in order {
+        let take = left.min_val(p[i]);
+        cvar += take / tail * l[i];
+        left -= take;
+        if left.val() <= 0. {
+            break;
+        }
+    }
+    if [temperature, evar, mu, gaussian, cvar]
+        .iter()
+        .any(|v| !v.all_lanes_finite())
+    {
+        return Err(WdroEvarError::SolverFailed);
+    }
+    // Subtract the best tilted return before exponentiating. Zero holdings
+    // stay outside the support even when their return is extreme.
+    let gains: Vec<_> = (0..weights.len())
+        .map(|j| {
+            rows.iter()
+                .zip(&q)
+                .fold(T::zero(), |a, (r, &q)| a + q * r[j])
+        })
+        .collect();
+    let best = gains
+        .iter()
+        .zip(weights)
+        .filter(|(_, w)| w.val() > 0.)
+        .map(|(g, _)| g.val())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut trial: Vec<_> = weights
+        .iter()
+        .zip(gains)
+        .map(|(&w, g)| {
+            if w.val() == 0. {
+                T::zero()
+            } else {
+                w * ((g - T::from_f64(best)) * lambda).exp()
+            }
+        })
+        .collect();
+    let normalizer = sum(&trial);
+    for w in &mut trial {
+        *w /= normalizer;
+    }
+    let next = losses(&trial);
+    let candidate = empirical_tilt(&next, &p, log_tail).map(|(_, q)| dot(&next, &q));
+    let (chosen, optimized) = if let Ok(candidate) = candidate
+        && candidate.all_lanes_finite()
+        && candidate.val() <= evar.val()
+        && trial.iter().all(|w| w.all_lanes_finite())
+    {
+        (trial, candidate)
+    } else {
+        (weights.clone(), evar)
+    };
+    Ok(AhmadiJavidEntropicVarPortfolioReport {
+        optimal_chernoff_temperature_z: temperature,
         expected_portfolio_loss: mu,
-        gaussian_analytical_evar: mu + var.sqrt() * sqrt_neg2_ln_alpha,
+        gaussian_analytical_evar: gaussian,
         empirical_cvar: cvar,
         exact_chernoff_evar: evar,
         evar_over_cvar_tightness_cushion: evar - cvar,
-        evar_optimized_weights: wo,
-        optimized_portfolio_evar: eo.min_val(evar),
-    }
+        evar_optimized_weights: chosen,
+        optimized_portfolio_evar: optimized,
+    })
 }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CottonSchurHrpRmtNcoSpec<T: Real = f64> {
     pub covariance_4x4: [[T; 4]; 4],

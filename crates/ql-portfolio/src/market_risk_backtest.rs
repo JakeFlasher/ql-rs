@@ -25,7 +25,7 @@
 //!   = 1 - \frac{1}{N(1 - c)} \sum_{t=1}^{N} \frac{L_t I_t}{\mathrm{ES}_t}.$$
 //!   Under the true data-generating law ($\mathbb{P}(L_t > \mathrm{VaR}_t) = 1 - c$ and
 //!   $\mathbb{E}[L_t \mid L_t > \mathrm{VaR}_t] = \mathrm{ES}_t$), both statistics satisfy
-//!   $\mathbb{E}[Z_1 \mid N_{\text{exc}} > 0] = 0$ and $\mathbb{E}[Z_2] = 0$; negative values
+//!   $\mathbb{E}[Z_1 \mid N_{\text{exc}} > 0] = 0$ and $\mathbb{E}(Z_2) = 0$; negative values
 //!   indicate Expected Shortfall underestimation.
 
 use ql_ad::{Real, TapeScope};
@@ -166,7 +166,7 @@ pub struct ChristoffersenResult {
 ///   (`None` when $N_{\text{exc}} = 0$).
 /// - $Z_2 = 1 - \frac{1}{N(1-c)} \sum_{t=1}^N I_t L_t / \mathrm{ES}_t$.
 ///
-/// Under the true law, $\mathbb{E}[Z_1 \mid N_{\text{exc}} > 0] = 0$ and $\mathbb{E}[Z_2] = 0$;
+/// Under the true law, $\mathbb{E}[Z_1 \mid N_{\text{exc}} > 0] = 0$ and $\mathbb{E}(Z_2) = 0$;
 /// negative values indicate ES underestimation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AcerbiSzekelyBacktestResult {
@@ -568,6 +568,197 @@ pub fn christoffersen_test(
     })
 }
 
+fn validate_tail_series<T>(
+    pnls: &[T],
+    vars: &[T],
+    expected_shortfalls: &[T],
+    confidence: f64,
+) -> Result<(), MarketRiskBacktestError> {
+    let n = pnls.len();
+    if n == 0 {
+        return Err(MarketRiskBacktestError::EmptySeries);
+    }
+    for actual in [vars.len(), expected_shortfalls.len()] {
+        if actual != n {
+            return Err(MarketRiskBacktestError::LengthMismatch {
+                expected: n,
+                actual,
+            });
+        }
+    }
+    validate_confidence(confidence)
+}
+
+fn validate_tail_row<T: Real>(
+    index: usize,
+    pnl: T,
+    var: T,
+    es: T,
+) -> Result<(), MarketRiskBacktestError> {
+    if !pnl.all_lanes_finite() {
+        return Err(MarketRiskBacktestError::NonFiniteValue("pnls"));
+    }
+    if !var.all_lanes_finite() {
+        return Err(MarketRiskBacktestError::NonFiniteValue("vars"));
+    }
+    if !es.all_lanes_finite() || es.val() <= 0. {
+        return Err(MarketRiskBacktestError::NonPositiveExpectedShortfall {
+            index,
+            value: es.val(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_joint_forecast<T: Real>(
+    score: &str,
+    index: usize,
+    pnl: T,
+    var: T,
+    es: T,
+) -> Result<(), MarketRiskBacktestError> {
+    validate_tail_row(index, pnl, var, es)?;
+    if var.val() <= 0. || var.val() > es.val() {
+        return Err(MarketRiskBacktestError::InvalidBenchmark(format!(
+            "{score} requires 0 < VaR <= ES at index {index}"
+        )));
+    }
+    Ok(())
+}
+
+/// Mean FZ0 loss for joint VaR and ES forecasts (Patton, Ziegel & Chen, 2019, Eq. 6).
+/// Lower is better on the same P&L series. Loss is negative P&L and forecasts
+/// satisfy `0 < VaR <= ES`. At equality of loss and VaR, AD follows the
+/// non-exceedance branch. The tail probability is `1 - confidence`.
+pub fn try_fz0_score<T: Real>(
+    pnls: &[T],
+    vars: &[T],
+    expected_shortfalls: &[T],
+    confidence: f64,
+) -> Result<T, MarketRiskBacktestError> {
+    TapeScope::rollback_on_err(|| {
+        validate_tail_series(pnls, vars, expected_shortfalls, confidence)?;
+        let n = pnls.len() as f64;
+        let tail = n * (1. - confidence);
+        let mut score = T::zero();
+        for i in 0..pnls.len() {
+            let (pnl, var, es) = (pnls[i], vars[i], expected_shortfalls[i]);
+            validate_joint_forecast("FZ0", i, pnl, var, es)?;
+            score += (es.ln() + (var - es) / es) / n;
+            if -pnl.val() > var.val() {
+                let excess = -pnl - var;
+                // Avoid overflow of the daily score or of ES times the tail count.
+                score += if tail > 1. && es.val() < 1. {
+                    excess / (es * tail)
+                } else {
+                    excess / es / tail
+                };
+            }
+        }
+        if !score.all_lanes_finite() {
+            return Err(MarketRiskBacktestError::NonFiniteValue("FZ0 score"));
+        }
+        Ok(score)
+    })
+}
+
+/// One distinct positive ES threshold and the mean score difference A minus B.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EsMurphyPoint {
+    pub threshold: f64,
+    /// Limit from smaller thresholds, excluding forecasts tied here.
+    pub left_limit: f64,
+    /// Value at this threshold, including all ties.
+    pub difference: f64,
+}
+
+/// Empirical ES elementary score differences (Ziegel et al., Prop. 2.1).
+/// Negative values favor A. With the conventions of [`try_fz0_score`], each
+/// forecast contributes `VaR + max(-PnL - VaR, 0)/(1-confidence) - x` when
+/// `x >= ES`, and zero otherwise. The common outcome term cancels.
+///
+/// The sorted knots describe the whole diagram in O(n log n) time. Start at
+/// zero, interpolate linearly from each value to the next left limit, and
+/// hold the last value constant (possibly nonzero for different VaRs).
+/// Integrating against `dx/x²` on positive thresholds gives the FZ0 difference.
+pub fn try_es_murphy_diagram(
+    pnls: &[f64],
+    vars_a: &[f64],
+    es_a: &[f64],
+    vars_b: &[f64],
+    es_b: &[f64],
+    confidence: f64,
+) -> Result<Vec<EsMurphyPoint>, MarketRiskBacktestError> {
+    use ql_ad::ScaledJetCoeff as Wide;
+    use std::collections::BTreeMap;
+
+    validate_tail_series(pnls, vars_a, es_a, confidence)?;
+    validate_tail_series(pnls, vars_b, es_b, confidence)?;
+    let n = pnls.len();
+    let mut events = Vec::with_capacity(2 * n);
+    for (i, &pnl) in pnls.iter().enumerate() {
+        for (var, es, sign) in [(vars_a[i], es_a[i], 1.), (vars_b[i], es_b[i], -1.)] {
+            validate_joint_forecast("ES Murphy diagram", i, pnl, var, es)?;
+            events.push((es, sign, var, -pnl));
+        }
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Sum tail * (VaR - x) and positive excesses before dividing. Separate
+    // exponent bands let large opposite entries cancel across different knots
+    // without absorbing small losses. Each band spans 16 binary exponents.
+    let tail = 1. - confidence;
+    // Rounding the reciprocal alone can push a finite endpoint past MAX.
+    let reciprocal = Wide::from_f64(1.) / tail / n as f64;
+    let high = reciprocal.to_f64();
+    let low = (reciprocal - Wide::from_f64(high)).to_f64();
+    let mut bands = BTreeMap::new();
+    let mut terms = Vec::new();
+    let mut count = 0.;
+    let mut points = Vec::new();
+    for group in events.chunk_by(|a, b| a.0 == b.0) {
+        let threshold = group[0].0;
+        let mut mean = |bands: &BTreeMap<i64, [Wide; 2]>, count: f64| {
+            terms.clear();
+            for scale in [high, low].into_iter().filter(|s| *s != 0.) {
+                terms.push((Wide::from_f64(threshold) * -count, [tail, scale]));
+                for &[var, excess] in bands.values() {
+                    terms.push((var, [tail, scale]));
+                    terms.push((excess, [1., scale]));
+                }
+            }
+            let value = ql_ad::sum_products(&terms);
+            if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(MarketRiskBacktestError::NonFiniteValue(
+                    "ES Murphy difference",
+                ))
+            }
+        };
+        let left_limit = mean(&bands, count)?;
+        let mut add = |value: f64, column: usize| {
+            let term = Wide::from_f64(value);
+            let sum = &mut bands.entry(term.exp2.div_euclid(16)).or_default()[column];
+            *sum = *sum + term;
+        };
+        for &(_, sign, var, loss) in group {
+            count += sign;
+            add(sign * var, 0);
+            if loss > var {
+                add(sign * loss, 1);
+                add(-sign * var, 1);
+            }
+        }
+        points.push(EsMurphyPoint {
+            threshold,
+            left_limit,
+            difference: mean(&bands, count)?,
+        });
+    }
+    Ok(points)
+}
+
 /// Generic `<T: Real>` differentiable Acerbi–Szekely (2014) $Z_1$ and $Z_2$ statistics
 /// wrapped in `TapeScope::rollback_on_err`.
 ///
@@ -582,40 +773,13 @@ pub fn try_acerbi_szekely_z1_z2<T: Real>(
     exception_threshold: f64,
 ) -> Result<(Option<T>, T, usize), MarketRiskBacktestError> {
     TapeScope::rollback_on_err(|| {
-        if pnls.is_empty() {
-            return Err(MarketRiskBacktestError::EmptySeries);
-        }
-        let n = pnls.len();
-        if vars.len() != n {
-            return Err(MarketRiskBacktestError::LengthMismatch {
-                expected: n,
-                actual: vars.len(),
-            });
-        }
-        if expected_shortfalls.len() != n {
-            return Err(MarketRiskBacktestError::LengthMismatch {
-                expected: n,
-                actual: expected_shortfalls.len(),
-            });
-        }
-        validate_confidence(confidence)?;
+        validate_tail_series(pnls, vars, expected_shortfalls, confidence)?;
         validate_threshold(exception_threshold)?;
-
+        let n = pnls.len();
         let mut ratio_sum = T::zero();
         let mut n_exc = 0usize;
         for i in 0..n {
-            if !pnls[i].all_lanes_finite() {
-                return Err(MarketRiskBacktestError::NonFiniteValue("pnls"));
-            }
-            if !vars[i].all_lanes_finite() {
-                return Err(MarketRiskBacktestError::NonFiniteValue("vars"));
-            }
-            if !expected_shortfalls[i].all_lanes_finite() || expected_shortfalls[i].val() <= 0.0 {
-                return Err(MarketRiskBacktestError::NonPositiveExpectedShortfall {
-                    index: i,
-                    value: expected_shortfalls[i].val(),
-                });
-            }
+            validate_tail_row(i, pnls[i], vars[i], expected_shortfalls[i])?;
             let loss = -pnls[i];
             if loss.val() > vars[i].val() + exception_threshold {
                 ratio_sum += loss / expected_shortfalls[i];

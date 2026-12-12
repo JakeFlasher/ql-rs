@@ -65,18 +65,17 @@ fn assert_valid_row(row: &ComparisonRow) {
 }
 
 #[test]
-fn r11_extended_registry_has_fifteen_suites_and_preserves_frozen_210_catalog() {
+fn r11_extended_registry_has_twenty_suites_and_preserves_frozen_210_catalog() {
     assert_eq!(benchmark_suite_registry().len(), 210);
     let ext = extended_parity_suite_registry();
-    assert_eq!(ext.len(), 15);
+    assert_eq!(ext.len(), 20);
     let unique: BTreeSet<usize> = ext.iter().map(|f| *f as usize).collect();
-    assert_eq!(unique.len(), 15);
+    assert_eq!(unique.len(), 20);
 }
 
 #[test]
 fn suite_r11_01_crif_simm_v28_portfolio_aggregation_parity() {
-    let row =
-        harness::with_config_override(0, 1, || benchmark_crif_simm_v28_portfolio_aggregation(1));
+    let row = benchmark_crif_simm_v28_portfolio_aggregation(1);
     assert_valid_row(&row);
     assert!(
         row.max_abs_diff < 1e-12,
@@ -92,8 +91,7 @@ fn suite_r11_01_crif_simm_v28_portfolio_aggregation_parity() {
 
 #[test]
 fn suite_r11_02_cg_xva_reverse_aad_netting_set_greeks_parity() {
-    let row =
-        harness::with_config_override(0, 1, || benchmark_cg_xva_reverse_aad_netting_set_greeks(1));
+    let row = benchmark_cg_xva_reverse_aad_netting_set_greeks(1);
     assert_valid_row(&row);
     assert!(
         row.max_abs_diff < 1e-4,
@@ -109,9 +107,7 @@ fn suite_r11_02_cg_xva_reverse_aad_netting_set_greeks_parity() {
 
 #[test]
 fn suite_r11_03_dag_dual2_pnl_explain_and_par_conversion_parity() {
-    let row = harness::with_config_override(0, 1, || {
-        benchmark_dag_dual2_pnl_explain_and_par_conversion(1)
-    });
+    let row = benchmark_dag_dual2_pnl_explain_and_par_conversion(1);
     assert_valid_row(&row);
     assert!(
         row.max_abs_diff < 5e-4,
@@ -127,9 +123,7 @@ fn suite_r11_03_dag_dual2_pnl_explain_and_par_conversion_parity() {
 
 #[test]
 fn suite_r11_04_multileg_bermudan_lgm_convolution_vs_fd_parity() {
-    let row = harness::with_config_override(0, 1, || {
-        benchmark_multileg_bermudan_lgm_convolution_vs_fd(1)
-    });
+    let row = benchmark_multileg_bermudan_lgm_convolution_vs_fd(1);
     assert_valid_row(&row);
     assert!(
         row.max_abs_diff < 5e-4,
@@ -145,8 +139,7 @@ fn suite_r11_04_multileg_bermudan_lgm_convolution_vs_fd_parity() {
 
 #[test]
 fn suite_r11_05_rpa_analytic_jamshidian_vs_hybrid_mc_parity() {
-    let row =
-        harness::with_config_override(0, 1, || benchmark_rpa_analytic_jamshidian_vs_hybrid_mc(1));
+    let row = benchmark_rpa_analytic_jamshidian_vs_hybrid_mc(1);
     assert_valid_row(&row);
     assert!(
         row.max_abs_diff < 5e-4,
@@ -161,11 +154,11 @@ fn suite_r11_05_rpa_analytic_jamshidian_vs_hybrid_mc_parity() {
 }
 
 #[test]
-fn r11_zero_sample_override_returns_fifteen_unverified_rows() {
+fn r11_zero_sample_override_returns_twenty_unverified_rows() {
     let rows = harness::with_config_override(0, 0, || run_extended_parity_suites(1));
-    assert_eq!(rows.len(), 15);
+    assert_eq!(rows.len(), 20);
     let ids: BTreeSet<&'static str> = rows.iter().map(|r| r.id).collect();
-    assert_eq!(ids.len(), 15);
+    assert_eq!(ids.len(), 20);
     for row in &rows {
         assert!(
             !row.parity_ok,

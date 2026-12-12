@@ -6,6 +6,7 @@
 
 pub use crate::TabId;
 pub use crate::basel_endgame_quote::*;
+pub use crate::cam_implied_simm_mtm_desk::*;
 pub use crate::capital_quote::*;
 pub use crate::cross_asset_dim_tarf_desk::*;
 pub use crate::cross_asset_xva_quote::*;
@@ -76,6 +77,7 @@ pub use ql_models::{
     cos::*,
     cross_asset_model::*,
     dated_heston_hw_and_bates::*,
+    dejd::*,
     equity_valuation::*,
     heston::*,
     heston_return_moments::*,

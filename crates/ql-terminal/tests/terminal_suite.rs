@@ -66,7 +66,7 @@ fn canvas_and_scalar_renderers_are_deterministic() {
 }
 
 fn assert_public_frame(frame: &ql_terminal::WorkstationFrameData, dashboard: &str) {
-    assert_eq!(TabId::ALL.len(), 152);
+    assert_eq!(TabId::ALL.len(), 153);
     for (index, tab) in TabId::ALL.iter().enumerate() {
         assert!(
             !TabId::ALL[..index].contains(tab),
@@ -151,6 +151,19 @@ fn dashboard_chart_modes_and_ansi_path_render() {
         workstation.set_chart_mode(mode);
         let frame = workstation.step_tick();
         let plain = workstation.render_dashboard(&frame, false);
+        let width = plain.lines().next().unwrap().chars().count();
+        assert_eq!(width, 118);
+        assert!(plain.lines().all(|line| line.chars().count() == width));
+        let telemetry = plain
+            .lines()
+            .filter(|line| line.starts_with('│') && line.matches('│').count() == 2)
+            .map(|line| line.trim_matches('│').trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for tab in TabId::ALL {
+            let label = tab.label().split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(telemetry.contains(&format!("{label}: ")), "missing {label}");
+        }
         assert!(plain.contains(mode.label()));
         assert!(plain.contains("IRS 5Y PayFix"));
         assert!(

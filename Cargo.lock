@@ -461,6 +461,7 @@ name = "ql-ad"
 version = "0.2.0"
 dependencies = [
  "libm",
+ "microlp",
  "nalgebra",
 ]
 
@@ -776,6 +777,7 @@ name = "ql-vol"
 version = "0.2.0"
 dependencies = [
  "implied-vol",
+ "microlp",
  "nalgebra",
  "ql-ad",
  "ql-math",
@@ -787,6 +789,7 @@ dependencies = [
 name = "ql-xva"
 version = "0.2.0"
 dependencies = [
+ "microlp",
  "ql-ad",
  "ql-curves",
  "ql-instruments",

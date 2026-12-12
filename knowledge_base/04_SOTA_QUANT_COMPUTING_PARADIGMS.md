@@ -204,7 +204,23 @@ piecewise-linear or Gauss–Hermite quadrature on \([-s_x\sqrt{\zeta(t)},+s_x\sq
 whereas `LgmFdSolver` solves \(\partial_t U+\frac{1}{2}\alpha(t)^2\partial_{zz}U=0\)
 with Crank–Nicolson stepping and Rannacher implicit-Euler half-steps at exercise
 discontinuities; grid half-width \(s_x\), quadrature order, and interpolation rule
-determine numerical discretization error.
+determine numerical discretization error. The same 1F LGM framework prices
+Bermudan/American callable and putable risky bonds
+(`ql-fixed-income::lgm_callable_and_bond_basket::NumericLgmCallableBondEngine`)
+via Gauss–Hermite convolution or Crank–Nicolson + Rannacher rollback under
+either stepwise survival plus midpoint default recovery (`StepSurvivalRecovery`)
+or ORE effective bond discounting
+\(P_{\mathrm{eff}}(0,t)=P_{\mathrm{ref}}(0,t)e^{-st}Q(0,t)^{1-R}\), with
+optional smooth exercise (`smooth_exercise_eps`), IFT-lifted
+`solve_implied_bond_spread` (`Dual`/`Dual2`/`ArenaTape`), and multi-issuer
+`DatedBondBasket` jump-to-default aggregation
+\(w_i\,\mathrm{FX}_i\,(V_{i,\mathrm{dirty}}-R_i N_i)\). For Bermudan knock-out
+interest rate swaps (`ql-rates::knockout_swap_and_rate_digital::DatedKnockOutSwap`),
+1F LGM backward Gaussian convolution locates each monotone barrier state root
+\(z_k^*\) (`RemainingSwapRate` or `IborFixing`) by primal Brent + Newton + 1D
+IFT lift and integrates survival and knock-out rebate domains separately via
+boundary-split Gauss–Legendre panels over natural cubic splines, avoiding
+step-function grid smearing while preserving exact Leibniz boundary derivatives.
 
 For shifted-SABR forward densities (`ql-vol::kls_sabr_pde_and_arbitrage`),
 `KlsSabrPdeDensity` takes initial forward \(F_0\), displacement \(s\) with
@@ -244,6 +260,30 @@ check undiscounted calls \(C_i=C(T,K_i)\) on strictly increasing strikes
 \(m=(K+s)/(F(T)+s)\) (or \(C(T_k,F(T_k)+m)\) under Bachelier normal quotes).
 Discrete checks certify static arbitrage freedom on the tested grid up to
 tolerance, not arbitrary off-grid interpolations.
+
+For equity-credit coupling (`ql-models::dejd::DefaultableEquityJumpDiffusion`),
+Andersen–Buffum defaultable equity jump-diffusion evolves
+
+\[
+\frac{\mathrm{d}S_t}{S_{t^-}}=\bigl(r(t)-q(t)+\eta h(t,S_{t^-})\bigr)\,\mathrm{d}t
++\sigma(t)\,\mathrm{d}W_t-\eta\,\mathrm{d}N_t,\qquad
+h(t,S)=h_0(t)\left(\frac{S_0}{S}\right)^p,
+\]
+
+with elasticity \(p\ge 0\) (smoothly \(C^\infty\) wing-capped at
+`max_hazard_rate`) and fractional jump-to-recovery loss \(\eta\in[0,1]\).
+Scharfetter–Gummel exponentially-fitted log-spot operators paired with Rannacher
+implicit-Euler and Crank–Nicolson stepping support both backward PDE valuation
+(injecting the post-default recovery source
+\(h(t,S)\,V_{\mathrm{BS}}((1-\eta)S,K,T-t)\), which reduces to \(0\) for calls
+and \(h(t,S)KP(t,T)\) for puts at \(\eta=1\)) and conservative forward
+Fokker–Planck density evolution preserving \(Q(0,T)+P_{\mathrm{def}}(0,T)=1\)
+(tracking post-default shifted masses when \(\eta<1\)). Sequential
+piecewise-constant \((h_0(t_k),\sigma(t_k))\) calibration uses an exact Merton
+analytic fast path at \((p=0,\eta=1)\) or `Alternating`/`Simultaneous`
+log-Newton Fokker–Planck solves lifted through \(2\times 2\) strip IFT
+Jacobians; grid resolution, wing cap, and time steps govern discretization error
+for \(p>0\).
 
 Longstaff–Schwartz learns a continuation policy and evaluates it on separate
 paths. Pathwise differentiation with a frozen policy is not automatically an
@@ -319,7 +359,26 @@ non-knock-out front-end protection. `ProjectedCrossAssetModel` extracts a
 lower-dimensional `CrossAssetModel` retaining domestic currency `0`, requested
 components, their exact PSD correlation submatrix, and `state_embedding_map`,
 preserving marginal Gaussian step moments identically without simulating unused
-factors. Two-pass out-of-sample American Monte Carlo (`CrossAssetAmcCubeEngine`)
+factors. Given a realized horizon state at \(t\ge 0\),
+`CrossAssetImpliedTermStructures`
+(`ql-models::cross_asset_model::implied_ts_and_lgm_eq`) exposes conditional
+LGM-1F yield curves (`CamImpliedYieldCurve`:
+\(P_i(t,T\mid z_i(t))=\frac{P_i(0,T)}{P_i(0,t)}\exp\bigl(-(H_i(T)-H_i(t))z_i(t)-\frac{1}{2}(H_i(T)^2-H_i(t)^2)\zeta_i(t)\bigr)\)),
+JY conditional real bonds, forward CPI, and YoY ratios, CIR++ conditional
+survival/hazard rates, conditional European swaption volatilities
+(`CamImpliedSwaptionVol` via Jamshidian decomposition on
+\(\Delta\zeta_i=\zeta_i(T_{\mathrm{exp}})-\zeta_i(t)\), falling back in the
+short-expiry, zero-variance, or deep-OTM \(|x^*(K)|/\sqrt{\Delta\zeta}>8\)
+regimes to an IFT-lifted zero-variance Jamshidian root \(x^*(K)\) with Varadhan
+asymptotics \(\frac{K-F}{x^*(K)}\bar\alpha\) or
+\(\frac{\ln((K+s)/(F+s))}{x^*(K)}\bar\alpha\)), and coupled FX/equity forward
+variances (`CamImpliedFxVol`, `CamImpliedEqVol` via knot-split 16-point
+Gauss–Legendre integration). Within the same model,
+`AnalyticCrossAssetLgmEqEngine` prices European equity options in closed form
+across `Native`, `Composite` (integrating equity, FX, and settlement-IR
+covariance), and `Quanto` (multiplying the equity forward by
+\(\exp(-\mathrm{Cov}_{t_0,T}(\ln S_T^{\mathrm{fwd}},\ln X_{i\to d,T}^{\mathrm{fwd}}))\))
+conventions. Two-pass out-of-sample American Monte Carlo (`CrossAssetAmcCubeEngine`)
 regresses numeraire-deflated cashflows \(V/N_0\) onto standardized polynomial bases
 so martingale orthogonality holds without discounting bias before scaling by
 \(N_0(t_m,z_0(t_m))\) into horizon mark-to-market cubes; finite basis degree, ridge
@@ -430,6 +489,41 @@ idiosyncratic shock \(\varepsilon_i\)) across ordered probit thresholds
 \(\Phi^{-1}(\sum_{j\ge r}P_{r_0,j}(T))\) from initial rating \(r_0\) to separate
 carry, mark-to-market migration P&L, default-only P&L, Credit VaR, and Credit ES.
 
+Complementing regression and Delta-VaR DIM proxies,
+`PathwiseDynamicSimmCalculator` (`ql-xva::dynamic_simm_and_smrc`) evaluates full
+ISDA SIMM (`v2.6`–`v2.8`) per `(time, path)` node from structured
+`PathwiseSensitivitySlice` or CRIF grids, applies optional smooth \(t_0\) anchor
+scaling (using a scale-normalized cubic blend that equals \(1\) with zero slope
+at vanishing model \(t_0\) IM and matches
+\(\mathrm{IM}_{0,\mathrm{actual}}/\mathrm{IM}_{0,\mathrm{model}}\) away from
+zero), tracks expected and empirical peak quantile DIM profiles, and integrates
+MVA \(\int s_f(t)P(0,t)Q_B(t)\overline{\mathrm{IM}}(t)\,dt\) via
+`Trapezoidal`, `LeftEndpoint`, or `RightEndpoint` quadrature. Alongside it,
+`SaCcrSaCvaCrifGenerator` normalizes ISO currencies (`CNH` \(\to\) `CNY`) and FX
+pairs to emit deterministic sorted `Call`/`Post`-signed CRIF tables and
+bank-perspective Basel MAR50 `SaCvaSpec` factor inputs (splitting cross-currency
+`FXVol` equally across both non-calculation currencies).
+
+For portfolio-level standardized capital and discrete credit-rating migration
+aggregation (`ql-portfolio::smrc_and_multistate_npv`), `SmrcCapitalCalculator`
+maps IR, FX (major/minor), equity, commodity, and IG/HY credit notionals into
+supervisory maturity-band risk weights \(w_b\), aggregates directional net and
+gross weighted charges via \(w_{\mathrm{net}}|\sum W_i|+w_{\mathrm{gross}}\sum|W_i|\)
+(default \(0.4\,\mathrm{Net}+0.6\,\mathrm{Gross}\), with optional smooth
+\(|\cdot|\) \(\sqrt{x^2+\epsilon^2}-\epsilon\)), and scales capital to RWA.
+`MultiStateNpvAggregator` aggregates trade valuations across \(K\ge 2\) discrete
+rating states (final state \(K-1\) absorbing default) over single snapshots or
+multi-horizon `MultiStatePortfolioCube` inputs: it nets pre-default close-out
+values \(E_{\mathrm{NS}}=\sum_i E_i\) across each netting set before applying
+exposure-weighted recovery \(\bar R\) and signed CSA collateral \(C_0\)
+(\(U_{\mathrm{NS}}=(E_{\mathrm{NS}}-C_0)_+\),
+\(V_{\mathrm{NS}}^{\mathrm{def}}=E_{\mathrm{NS}}-(1-\bar R)U_{\mathrm{NS}}\)),
+and computes migration P&L \(\Delta V_s=V_{\mathrm{net},s}-V_{\mathrm{net},s_0}\),
+expected migration adjustment, exact discrete migration VaR and Expected
+Shortfall (splitting VaR ties proportionally to state probabilities while
+conserving \(\sum_s w_s^{\mathrm{ES}}=1\) across AD lanes), and exact additive
+trade-level Euler attributions.
+
 Regulatory market-risk and bilateral SIMM backtesting
 (`ql-portfolio::market_risk_backtest`) combines exact Binomial-CDF Basel
 traffic-light zones, Kupiec unconditional coverage \(LR_{\mathrm{uc}}\)
@@ -500,6 +594,76 @@ tail-shape misspecification beyond the tested confidence level.
   IFT-lifted critical state \(x^*\) solving
   \(\sum_m W_m F_m e^{\beta_m x^*-\frac{1}{2}\beta_m^2 v_x}=\sum_m W_m K_m\) into
   weighted Black futures options (cross-checked by `price_gauss_hermite`).
+- Put–call-parity option surface stripping (`ql-vol::option_surface_stripper`):
+  `OptionSurfaceStripper` recovers per-expiry \((D(T_i), F(T_i))\) from paired
+  calls and puts via \(C(K_j)-P(K_j)=D(T_i)(F(T_i)-K_j)\) (known \(D\) with
+  AD-differentiable near-ATM Gaussian weighting, known \(F\) OLS through origin,
+  or joint OLS regression), enforces put–call parity and strict no-arbitrage
+  price bounds, selects OTM options with single-sided ORE fallback, and inverts
+  `ShiftedLognormal` or `Normal` implied volatilities by safeguarded
+  Halley/Newton polishing plus 1D IFT into a 2D `StrippedVolSurface`
+  (`LinearVariance` or `BilinearVol` time interpolation).
+- Commodity APO volatility surfaces and regional/grade basis forward curves
+  (`ql-commodities::apo_surface_and_basis_curve`): `CommodityApoSurface` derives
+  two-moment Turnbull–Wakeman shifted-lognormal APO smiles along shifted
+  moneyness \(m=(K+\delta)/(\bar F_m+\delta)\) from
+  \(\operatorname{Var}(A_m)=\sum_{j,k}w_jw_k(F_j+\delta)(F_k+\delta)(e^{\rho_{jk}\sigma_j\sigma_k\min(t_j,t_k)}-1)\)
+  with inter-contract correlation \(\rho(\tau_j,\tau_k)=e^{-\beta|\tau_j-\tau_k|}\),
+  bridging directly from a matching `ShiftedLognormal` `StrippedVolSurface`.
+  `CommodityBasisPriceCurve` combines base forwards with `PiecewiseConstant` or
+  `PiecewiseLinear` basis spreads (`Additive`, `Subtractive`, `Multiplicative`),
+  and `CommodityAverageBasisPriceCurve::bootstrap` solves basis pillars
+  sequentially to reprice arithmetic- or discount-weighted average-basis swaps
+  \(\sum_j w_{k,j}(F_{\mathrm{loc}}(t_{k,j})-F_{\mathrm{base}}(t_{k,j}))=\bar B_k\)
+  (sign-flipped for `Subtractive`) with exact `<T: Real>` differentiation.
+- MtM-reset XCCY swaps, FX KIKO/KOKI barriers, and FX vol time weighting
+  (`ql-fx::mtm_reset_xccy_kiko_and_vol_weight`): `DatedMtmResetXccyBasisSwap`
+  and `DatedMtmResetXccyFixFloatSwap` separate the constant-notional foreign leg,
+  FX-linked domestic coupons, and period-start/end notional resets
+  \(N_{d,i}=N_f X(t_{\mathrm{fix},i},t_{\mathrm{val},i})\) using historical
+  fixings or multi-curve forward FX
+  \(X_{\mathrm{spot}}P_{f,\mathrm{xccy}}(t_{\mathrm{spot}},d)/P_{d,\mathrm{disc}}(t_{\mathrm{spot}},d)\),
+  while `MtmResetXccyBasisHelper::bootstrap_foreign_xccy_curve` solves foreign
+  XCCY collateral pillars in primal `f64`/`Dual<1>` and lifts tangents/adjoints
+  by 1D IFT. `DatedFxKikoBarrierOption` values continuous-monitoring
+  `IndependentKiAndKo` (single-KO minus double-KO decomposition) and sequential
+  `SequentialKiThenKo`/`SequentialKoThenKi` barriers via 16-point composite
+  Gauss–Legendre strong-Markov first-hitting reflection-density quadrature
+  under constant-carry Black–Scholes dynamics. `FxVolTimeWeighting` accumulates
+  weekday weights, multi-center holiday fractions, and event variance jumps into
+  effective variance time \(w(t)\) and interpolates FX Black volatility linearly
+  in weighted total variance
+  \(\sigma(t)^2 t=\sigma_1^2 t_1+\frac{w(t)-w(t_1)}{w(t_2)-w(t_1)}(\sigma_2^2 t_2-\sigma_1^2 t_1)\).
+- Smile-adjusted rate digitals (`ql-rates::knockout_swap_and_rate_digital::RateDigitalCallSpreadEngine`):
+  prices cash- and asset-or-nothing Ibor optionlet and European swaption digitals
+  (`CashLumpSum`, `CashIrrAnnuity`, `PhysicalAnnuity`) across `Flat`,
+  `LinearSkew`, `QuadraticSmile`, `ShiftedSabr`, and `NormalSabr` smiles by
+  combining flat-vol valuation with analytical smile-slope replication
+  \(\mp w_K\mathrm{Vega}_{\mathrm{van}}(K)\partial_K\sigma(K)\) (\(w_K=1\)
+  cash-or-nothing, \(w_K=K\) asset-or-nothing; exact \(\partial_K\sigma\) via
+  generic `StrikeJet<T>` including ATM SABR series) alongside explicit symmetric
+  call-spread replication (`price_via_call_spread(eps)`). Under `CashIrrAnnuity`,
+  the cash annuity factor \(A_{\mathrm{IRR}}(F)\) scales the forward-rate digital
+  without an additional cash-annuity strike-derivative convexity term.
+- Worst-of basket swaps, strike-resettable options, FVAs, and auto-delta hedging
+  (`ql-exotics::worstof_resettable_fva_and_autohedge`): `DatedWorstOfBasketSwap`
+  uses asset-major Cholesky Sobol QMC (Philox fallback beyond
+  `MAX_SOBOL_DIMENSION`) with optional logistic/softplus/LSE-min smoothing for
+  pathwise AD across memory coupons, autocalls, and `European`/`Bermudan`
+  knock-in puts (smoothing trades bias for derivative variance).
+  `DatedStrikeResettableOption` combines exact Gray–Whaley bivariate-normal
+  valuation for a single future reset with 1D homogeneity-reduced not-a-knot
+  cubic-spline backward quadrature for multi-date ratchets.
+  `DatedForwardVolatilityAgreement` evaluates `ForwardStraddlePriceDiff`
+  (`Forward` or `Spot` strike basis) and `ForwardVolDiff` with optional
+  lognormal vol-of-vol convexity adjustment
+  \(\sigma_{\mathrm{fwd}}\exp(-\frac{1}{8}\xi^2 t_1)\).
+  `AnalyticAutoDeltaHedgedOptionEngine` computes exact discrete self-financing
+  delta-hedged European P&L with proportional transaction costs \(\kappa\),
+  gamma-theta-variance attribution
+  \(\frac{1}{2}\Gamma_{k-1}S_{k-1}^2\bigl((\Delta S_k/S_{k-1})^2-\sigma_h^2\Delta t_k\bigr)\)
+  compounded to maturity, and analytical \(\mathbb{Q}\)-expected P&L when
+  \(\kappa=0\).
 - Accumulators/decumulators and target redemption forwards
   (`ql-exotics::accumulator_and_tarf`): `DatedAccumulator` (with `guaranteed_fixings`,
   discrete knock-out, and `PeriodEnd` or `ImmediateAtKnockOut` settlement) prices
@@ -562,6 +726,24 @@ tail-shape misspecification beyond the tested confidence level.
   require symmetric positive-definite Fredholm/Nyström kernels to preclude
   round-trip price manipulation. Shrinkage and robust allocation address estimation
   error without eliminating model risk.
+- Dated Brownian-bridge barriers and saddlepoint importance-sampling mixtures:
+  `EquityPathScenario::{log_barrier_probabilities, double_log_barrier_probabilities}`
+  (`ql-mc::dated_lognormal_path`) assume intra-cell log-spot drift is affine in
+  each asset's integrated variance clock so pinned intra-cell bridges are
+  invariant to physical drift and Girsanov translations (`DatedGaussianTilt`,
+  `DatedGaussianMixture::estimate_stratified`); `double_log_barrier_probabilities`
+  switches at the Jacobi self-dual threshold \(H^2/\Delta v = \pi\) between
+  paired Kelvin reflections and the Dirichlet Fourier \(\sin\)-eigenfunction dual
+  for single-asset constant-level windows. In `ql-portfolio::risk_measures`,
+  single- and indefinite multi-factor quadratic saddlepoint tilts
+  (`GaussianQuadraticTilt`, `MultiFactorQuadraticTilt`) compress concave
+  eigen-modes (\(v_k < 1\)), so unmodeled full-repricing tails require an
+  original-law (`None`) defensive mixture component (`GaussianQuadraticMixture`,
+  `MultiFactorQuadraticMixture`) to cap \(\log(dP/dQ_{\mathrm{mix}})\le \ln(S/m_{\mathrm{orig}})\);
+  `lugannani_rice_tail_probability` approximates the quadratic proxy tail, while
+  `try_estimate_{component,shared}_var_es` rely on positive loss density at the
+  true \(\alpha\)-quantile and mixture coverage of active loss modes for
+  asymptotic Sun–Hong ES standard errors and Glasserman inverted-band VaR CIs.
 
 Independent identities and financial limits complement AD/FD comparisons. The
 [benchmark methodology](07_BENCHMARK_METHODOLOGY_AND_STUDY.md) explains why a

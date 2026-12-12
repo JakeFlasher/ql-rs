@@ -70,6 +70,20 @@ fn config(paths: usize) -> EquityPathSampling {
         qmc_skip: 0,
     }
 }
+fn scrambles() -> EquitySamplingPlan<'static> {
+    EquitySamplingPlan::Scrambles {
+        per_net: EquityPathSampling {
+            driver: MultiAssetPathDriver::BurleyBridge {
+                family: SobolFamily::Jaeckel,
+                ordering: BridgeOrdering::Diagonal,
+                direction_seed: 2,
+                scramble_seed: 0,
+            },
+            ..config(64)
+        },
+        seeds: &[7, 19, 37, 53],
+    }
+}
 fn near(v: f64, x: f64, tol: f64) {
     assert!((v - x).abs() <= tol, "{v:.17e} vs {x:.17e}, tol {tol:e}");
 }
@@ -191,21 +205,7 @@ fn independent_pair_and_scramble_accounting_is_not_a_pathwise_derivative() {
     let m = model(&[0.04], 0., 1, false);
     let tilt = DatedGaussianTilt::from_normal_shift(&m, &[2.]).unwrap();
     let cash = |r: &[f64]| Ok::<_, EquityPathError>(if r[0] > 0. { 1. } else { 0. });
-    for plan in [
-        EquitySamplingPlan::Single(config(256)),
-        EquitySamplingPlan::Scrambles {
-            per_net: EquityPathSampling {
-                driver: MultiAssetPathDriver::BurleyBridge {
-                    family: SobolFamily::Jaeckel,
-                    ordering: BridgeOrdering::Diagonal,
-                    direction_seed: 2,
-                    scramble_seed: 0,
-                },
-                ..config(64)
-            },
-            seeds: &[7, 19, 37, 53],
-        },
-    ] {
+    for plan in [EquitySamplingPlan::Single(config(256)), scrambles()] {
         let r = tilt.estimate(plan, 0.25, cash).unwrap();
         let same = m
             .estimate_with_normals(plan, |inc, z| {
@@ -297,4 +297,810 @@ fn unchanged_marginal_does_not_make_samples_pathwise_zero_or_destroy_a_live_thin
         near(val[1], phi / 0.2, 2e-13);
         near(val[2], -d2 * phi / 0.04, 2e-12);
     }
+}
+
+#[test]
+fn importance_sampling_prices_a_five_sigma_digital() {
+    use GaussianImportance::{Defensive, Shift};
+    let m = model(&[0.0625], 0., 1, false);
+    let tilt = DatedGaussianTilt::from_normal_shift(&m, &[5.]).unwrap();
+    let q = ql_math::quadrature::gauss_legendre(64);
+    let digital = |s: EquityPathScenario<'_>| {
+        Ok::<_, EquityPathError>(f64::from(s.increments()[0] > 1.25 - 0.03125))
+    };
+    for method in [Shift, Defensive] {
+        let mut price = 0.;
+        // The shifted, reflected and original indicators jump at 0 or 5.
+        for (lo, hi) in [(-12., 0.), (0., 5.), (5., 12.)] {
+            for (&x, &w) in q.nodes().iter().zip(q.weights()) {
+                let z = lo + (hi - lo) * (1. + x) / 2.;
+                let v = tilt.evaluate_importance(&[z], method, digital).unwrap();
+                price +=
+                    v * w * (hi - lo) / 2. * (-z * z / 2.).exp() / std::f64::consts::TAU.sqrt();
+            }
+        }
+        // Phi(-5), evaluated without subtracting nearly equal probabilities.
+        near(price, 2.866515718791939e-7, 2e-19);
+        let r = tilt
+            .estimate_importance(config(4096), method, digital)
+            .unwrap();
+        assert_eq!((r.paths, r.independent_samples), (4096, Some(2048)));
+        let se = r.standard_error.unwrap();
+        assert!(se > 0. && se < 0.1 * price);
+        near(r.mean, price, 6. * se);
+    }
+}
+
+#[test]
+fn reflected_importance_uses_the_same_shocks_and_keeps_null_shifts_exact() {
+    use GaussianImportance::{Defensive, Shift};
+    let m = model(&[0.0625], 0., 2, true);
+    let tilt = DatedGaussianTilt::from_normal_shift(&m, &[2., -1.]).unwrap();
+    let plan = scrambles();
+    let mut calls = 0;
+    let r = tilt
+        .estimate_importance(plan, Defensive, |s| {
+            calls += 1;
+            Ok::<_, EquityPathError>(s.increments()[1].tanh())
+        })
+        .unwrap();
+    let [reference] = m
+        .estimate_with_normals(plan, |rows, z| {
+            let w = 1. / (1. + (2. * z[0] - z[1] - 2.5).exp());
+            let reflected = 0.25 * (1. - z[0] - z[1]) - 0.0625;
+            Ok::<_, EquityPathError>([w * rows[1].tanh() + (1. - w) * reflected.tanh()])
+        })
+        .unwrap();
+    assert_eq!((calls, r.paths, r.independent_samples), (512, 256, Some(4)));
+    near(r.mean, reference.mean, 2e-15);
+    near(
+        r.standard_error.unwrap(),
+        reference.standard_error.unwrap(),
+        2e-15,
+    );
+    let null = DatedGaussianTilt::from_normal_shift(&m, &[1., -1.]).unwrap();
+    let direct = m
+        .estimate(plan, |r| Ok::<_, EquityPathError>(r[1]))
+        .unwrap();
+    for method in [Defensive, Shift] {
+        let same = null
+            .estimate_importance(plan, method, |s| {
+                Ok::<_, EquityPathError>(s.increments()[1])
+            })
+            .unwrap();
+        assert_eq!(direct, same);
+    }
+}
+
+#[test]
+fn importance_weights_survive_cancellation_and_extreme_likelihoods() {
+    use GaussianImportance::{Defensive, Shift};
+    let m = model(&[0.0625, 0.0625], 0., 1, false);
+    let h = 2f64.powi(700);
+    let t = DatedGaussianTilt::from_normal_shift(&m, &[h, 1.]).unwrap();
+    let one = |_: EquityPathScenario<'_>| Ok::<_, EquityPathError>(1.);
+    // The leading square and dot product overflow f64 but cancel exactly.
+    near(
+        t.evaluate_importance(&[-h / 2., 0.], Shift, one).unwrap(),
+        (-0.5f64).exp(),
+        2e-16,
+    );
+    let v = t
+        .evaluate_importance(&[h / 2., 0.], Defensive, |s| {
+            Ok::<_, EquityPathError>(f64::from(s.increments()[1] < 0.))
+        })
+        .unwrap();
+    near(v, 1. / (1. + (-0.5f64).exp()), 2e-16);
+    assert_eq!(
+        t.evaluate_importance(&[-h, 0.], Shift, |_| Ok::<_, EquityPathError>(0.))
+            .unwrap(),
+        0.
+    );
+    assert_eq!(
+        t.evaluate_importance(&[-h, 0.], Shift, one),
+        Err(EquityPathError::Numerical)
+    );
+    assert_eq!(
+        t.evaluate_importance(&[0.; 2], Defensive, |_| Ok::<_, EquityPathError>(f64::MAX))
+            .unwrap(),
+        f64::MAX
+    );
+}
+
+#[test]
+fn importance_weights_scale_cash_before_rounding_and_propagate_errors() {
+    use GaussianImportance::{Defensive, Shift};
+    let m = model(&[0.0625], 0., 1, false);
+    let t = DatedGaussianTilt::from_normal_shift(&m, &[40.]).unwrap();
+    for method in [Shift, Defensive] {
+        // exp(-800) alone rounds to zero. The weighted cash is representable.
+        let v = t
+            .evaluate_importance(&[0.], method, |s| {
+                Ok::<_, EquityPathError>(if s.increments()[0] > 0. {
+                    700f64.exp()
+                } else {
+                    0.
+                })
+            })
+            .unwrap();
+        near(v / (-100f64).exp(), 1., 2e-13);
+        assert!(
+            t.evaluate_importance(&[f64::NAN], method, |_| Ok::<_, EquityPathError>(0.))
+                .is_err()
+        );
+    }
+    let mut calls = 0;
+    let err = t.evaluate_importance(&[0.], Defensive, |_| {
+        calls += 1;
+        if calls == 1 {
+            Ok(1.)
+        } else {
+            Err(EquityPathError::Asset)
+        }
+    });
+    assert_eq!(err, Err(EquityPathError::Asset));
+}
+
+#[test]
+fn defensive_log_odds_retain_signed_cash_residuals() {
+    let m = model(&[0.0625], 0., 3, false);
+    let price = |h, z: [f64; 3], a, b| {
+        DatedGaussianTilt::from_normal_shift(&m, &[1., h, 0.])
+            .unwrap()
+            .evaluate_importance(&z, GaussianImportance::Defensive, |s| {
+                Ok::<_, EquityPathError>(if s.increments()[0] > 0. { a } else { b })
+            })
+            .unwrap()
+    };
+    // Log odds 2^-1075 give 2^1000 tanh(2^-1076), representable after scaling.
+    let a = 2f64.powi(1000);
+    assert_eq!(price(2f64.powi(-537), [0.5, 0., 1.], a, -a), 2f64.powi(-76));
+    // Log odds u - u²/4 differ from log(1+u) by u²/4 + O(u³).
+    let u = f64::EPSILON;
+    let a = 2f64.powi(106);
+    near(
+        price(u, [0.5 - u, 0.75 * u, 1.], a, -(1. + u) * a),
+        0.5,
+        1e-15,
+    );
+}
+
+#[test]
+fn small_importance_shifts_break_a_digital_tie_after_drift_cancellation() {
+    use GaussianImportance::{Defensive, Shift};
+    let m = model(&[1., 1.], 0., 1, false);
+    let h = 2f64.powi(-55);
+    let t = DatedGaussianTilt::from_normal_shift(&m, &[h, 0.]).unwrap();
+    // Rounding 0.5+h before subtracting the 0.5 drift would erase the move.
+    for (method, z, expected) in [(Shift, 0.5, 1.), (Defensive, -0.5, 0.5)] {
+        let v = t
+            .evaluate_importance(&[z, z], method, |s| {
+                let x = s.increments()[0];
+                assert_eq!(
+                    s.log_contrast(0..1, 0, 1)?.to_f64(),
+                    if x < 0. { 0. } else { h }
+                );
+                Ok::<_, EquityPathError>(f64::from(x > 0.))
+            })
+            .unwrap();
+        assert_eq!(v, expected);
+    }
+}
+
+#[test]
+fn gaussian_mixture_integrates_both_digital_tails() {
+    let m = model(&[1.], 0., 1, false);
+    let mix = DatedGaussianMixture::from_normal_shifts(
+        &m,
+        &[(0.25, &[-4.]), (1.25, &[0.]), (2.5, &[4.])],
+    )
+    .unwrap();
+    // Split at +/-4 minus each shift so no indicator jumps inside a panel.
+    let q = ql_math::quadrature::gauss_legendre(64);
+    let mut value = 0.;
+    for mid in [-10., -6., -2., 2., 6., 10.] {
+        for (&x, &w) in q.nodes().iter().zip(q.weights()) {
+            let z = mid + 2. * x;
+            let v = mix
+                .evaluate(&[z], |s| {
+                    Ok::<_, EquityPathError>(f64::from((s.increments()[0] + 0.5).abs() > 4.))
+                })
+                .unwrap();
+            value += 2. * w * v * (-z * z / 2.).exp() / std::f64::consts::TAU.sqrt();
+        }
+    }
+    near(value, 2. * ql_math::norm_cdf(-4.), 2e-17);
+}
+
+#[test]
+fn gaussian_mixture_weights_each_label_before_pair_or_net_averaging() {
+    let m = model(&[0.0625], 0., 2, false);
+    // The first shift cancels across hidden cells and must use the original density.
+    let mix =
+        DatedGaussianMixture::from_normal_shifts(&m, &[(3., &[1., -1.]), (2., &[0.5, -0.25])])
+            .unwrap();
+    let cash = |s: EquityPathScenario<'_>| Ok::<_, EquityPathError>(s.increments()[0].tanh());
+    let reference = |z: &[f64]| {
+        let u = 0.5 * z[0] - 0.25 * z[1];
+        let r = 0.25 * (z[0] + z[1]);
+        // Original density divided by the mixture density at z and z+h.
+        [
+            5. * (r - 0.0625).tanh() / (3. + 2. * (u - 0.15625).exp()),
+            5. * r.tanh() / (3. + 2. * (u + 0.15625).exp()),
+        ]
+    };
+    let z = [0.75, -0.25];
+    for (i, v) in reference(&z).into_iter().enumerate() {
+        near(mix.evaluate_component(i, &z, cash).unwrap(), v, 2e-16);
+    }
+    for (plan, n) in [
+        (EquitySamplingPlan::Single(config(256)), 128),
+        (scrambles(), 4),
+    ] {
+        let mut calls = 0;
+        let r = mix
+            .estimate(plan, |s| {
+                calls += 1;
+                cash(s)
+            })
+            .unwrap();
+        let [expected] = m
+            .estimate_with_normals(plan, |_, z| {
+                let [a, b] = reference(z);
+                Ok::<_, EquityPathError>([0.6 * a + 0.4 * b])
+            })
+            .unwrap();
+        assert_eq!((calls, r.paths, r.independent_samples), (512, 256, Some(n)));
+        near(r.mean, expected.mean, 2e-15);
+        near(
+            r.standard_error.unwrap(),
+            expected.standard_error.unwrap(),
+            2e-15,
+        );
+    }
+}
+
+#[test]
+fn gaussian_mixture_validates_inputs_and_preserves_callback_order() {
+    let m = model(&[1.], 0., 1, false);
+    assert!(DatedGaussianMixture::from_normal_shifts(&m, &[]).is_err());
+    for w in [0., -1., f64::NAN, f64::INFINITY] {
+        assert!(DatedGaussianMixture::from_normal_shifts(&m, &[(w, &[0.])]).is_err());
+    }
+    assert!(DatedGaussianMixture::from_normal_shifts(&m, &[(1., &[])]).is_err());
+    let mix = DatedGaussianMixture::from_normal_shifts(&m, &[(1., &[2.]), (1., &[-2.])]).unwrap();
+    let zero = |_: EquityPathScenario<'_>| Ok::<_, EquityPathError>(0.);
+    assert_eq!(
+        mix.evaluate_component(2, &[0.], zero),
+        Err(EquityPathError::Shape)
+    );
+    assert!(mix.evaluate(&[f64::NAN], zero).is_err());
+    let mut seen = Vec::new();
+    let r = mix.evaluate(&[0.], |s| {
+        seen.push(s.increments()[0]);
+        if seen.len() == 2 {
+            Err(EquityPathError::Asset)
+        } else {
+            Ok(0.)
+        }
+    });
+    assert_eq!(r, Err(EquityPathError::Asset));
+    assert_eq!(seen, [1.5, -2.5]);
+}
+
+#[test]
+fn mixture_density_keeps_tiny_masses_and_nearly_opposite_cash() {
+    let m = model(&[0.0625], 0., 1, false);
+    let tiny = f64::from_bits(1);
+    let mix = DatedGaussianMixture::from_normal_shifts(&m, &[(1., &[0.]), (tiny, &[41.])]).unwrap();
+    let x = mix
+        .evaluate(&[0.], |s| {
+            Ok::<_, EquityPathError>(if s.increments()[0] > 0. {
+                700f64.exp()
+            } else {
+                0.
+            })
+        })
+        .unwrap();
+    // The tiny component still dominates the mixture at the translated point.
+    near(x / (-140.5f64).exp(), 1., 2e-15);
+
+    let h = 2f64.powi(-300);
+    let mix = DatedGaussianMixture::from_normal_shifts(&m, &[(1., &[0.]), (1., &[h])]).unwrap();
+    let mut calls = 0;
+    let x = mix
+        .evaluate(&[0.125], |s| {
+            calls += 1;
+            let a = 2f64.powi(600);
+            Ok::<_, EquityPathError>(if s.increments()[0] > 0. { -a } else { a })
+        })
+        .unwrap();
+    // The two reciprocals differ by h²/4 to leading order.
+    assert_eq!((calls, x), (2, 0.25));
+}
+
+#[test]
+fn stratified_mixture_matches_stratum_component_aggregation_and_extreme_scales() {
+    let m = model(&[0.0625], 0., 2, false);
+    let h0 = [1., -1.]; // Hidden null shift (Bh = 0).
+    let h1 = [0.5, -0.25];
+    let cash = |s: EquityPathScenario<'_>| Ok::<_, EquityPathError>(s.increments()[0].tanh());
+
+    let philox_a = EquityPathSampling {
+        paths: 128,
+        driver: MultiAssetPathDriver::Philox { antithetic: true },
+        seed: 101,
+        qmc_skip: 0,
+    };
+    let philox_b = EquityPathSampling {
+        paths: 384,
+        driver: MultiAssetPathDriver::Philox { antithetic: true },
+        seed: 202,
+        qmc_skip: 0,
+    };
+    let burley = EquityPathSampling {
+        driver: MultiAssetPathDriver::BurleyBridge {
+            family: SobolFamily::Jaeckel,
+            ordering: BridgeOrdering::Diagonal,
+            direction_seed: 2,
+            scramble_seed: 0,
+        },
+        ..config(32)
+    };
+    let scrambles_a = EquitySamplingPlan::Scrambles {
+        per_net: burley,
+        seeds: &[7, 19, 37], // n0 = 96, indep = 3
+    };
+    let scrambles_b = EquitySamplingPlan::Scrambles {
+        per_net: EquityPathSampling {
+            paths: 64,
+            ..burley
+        },
+        seeds: &[53, 71, 89, 101], // n1 = 256, indep = 4
+    };
+
+    for (plan0, n0, plan1, n1) in [
+        (
+            EquitySamplingPlan::Single(philox_a),
+            128usize,
+            EquitySamplingPlan::Single(philox_b),
+            384usize,
+        ),
+        (scrambles_a, 96usize, scrambles_b, 256usize),
+    ] {
+        let mix =
+            DatedGaussianMixture::from_normal_shifts(&m, &[(n0 as f64, &h0), (n1 as f64, &h1)])
+                .unwrap();
+        let [e0] = m
+            .estimate_with_normals(plan0, |_, z| {
+                Ok::<_, EquityPathError>([mix.evaluate_component(0, z, cash)?])
+            })
+            .unwrap();
+        let [e1] = m
+            .estimate_with_normals(plan1, |_, z| {
+                Ok::<_, EquityPathError>([mix.evaluate_component(1, z, cash)?])
+            })
+            .unwrap();
+        let mut calls = 0;
+        let strat =
+            DatedGaussianMixture::estimate_stratified(&m, &[(plan0, &h0), (plan1, &h1)], |s| {
+                calls += 1;
+                cash(s)
+            })
+            .unwrap();
+        let total = n0 + n1;
+        let w0 = n0 as f64 / total as f64;
+        let w1 = n1 as f64 / total as f64;
+        let expected_mean = w0 * e0.mean + w1 * e1.mean;
+        let expected_se = (w0 * e0.standard_error.unwrap()).hypot(w1 * e1.standard_error.unwrap());
+        assert_eq!(calls, total);
+        assert_eq!(strat.paths, total);
+        assert_eq!(
+            strat.independent_samples,
+            Some(e0.independent_samples.unwrap() + e1.independent_samples.unwrap())
+        );
+        near(strat.mean, expected_mean, 2e-15);
+        near(strat.standard_error.unwrap(), expected_se, 2e-15);
+    }
+
+    // Unbiasedness on a two-tail 4-sigma digital with unequal stratum counts.
+    let m1 = model(&[1.], 0., 1, false);
+    let p0 = EquitySamplingPlan::Single(EquityPathSampling {
+        paths: 1024,
+        driver: MultiAssetPathDriver::Philox { antithetic: true },
+        seed: 11,
+        qmc_skip: 0,
+    });
+    let p1 = EquitySamplingPlan::Single(EquityPathSampling {
+        paths: 512,
+        driver: MultiAssetPathDriver::Philox { antithetic: true },
+        seed: 22,
+        qmc_skip: 0,
+    });
+    let p2 = EquitySamplingPlan::Single(EquityPathSampling {
+        paths: 1024,
+        driver: MultiAssetPathDriver::Philox { antithetic: true },
+        seed: 33,
+        qmc_skip: 0,
+    });
+    let tail_est = DatedGaussianMixture::estimate_stratified(
+        &m1,
+        &[(p0, &[-4.]), (p1, &[0.]), (p2, &[4.])],
+        |s| Ok::<_, EquityPathError>(f64::from((s.increments()[0] + 0.5).abs() > 4.)),
+    )
+    .unwrap();
+    let exact_tail = 2. * ql_math::norm_cdf(-4.);
+    let tail_se = tail_est.standard_error.unwrap();
+    assert_eq!(tail_est.paths, 2560);
+    assert_eq!(tail_est.independent_samples, Some(1280));
+    assert!(tail_se > 0. && tail_se < 0.05 * exact_tail);
+    near(tail_est.mean, exact_tail, 6. * tail_se);
+
+    // Extreme cash scales (2^900 and 2^-900) must not overflow/underflow se^2.
+    let strata = [
+        (EquitySamplingPlan::Single(philox_a), &h0[..]),
+        (EquitySamplingPlan::Single(philox_b), &h1[..]),
+    ];
+    let unit = DatedGaussianMixture::estimate_stratified(&m, &strata, cash).unwrap();
+    for shift_exp in [900_i32, -900_i32] {
+        let scale = 2f64.powi(shift_exp);
+        let scaled = DatedGaussianMixture::estimate_stratified(&m, &strata, |s| {
+            Ok::<_, EquityPathError>(cash(s)? * scale)
+        })
+        .unwrap();
+        assert!(scaled.mean.is_finite());
+        let se = scaled.standard_error.unwrap();
+        assert!(se.is_finite() && se > 0.);
+        near(scaled.mean / scale, unit.mean, 2e-15);
+        near(se / scale, unit.standard_error.unwrap(), 2e-15);
+    }
+
+    // Non-IID stratum (unrandomized Sobol) suppresses standard error and independent_samples.
+    let sobol = EquitySamplingPlan::Single(EquityPathSampling {
+        driver: MultiAssetPathDriver::SobolBridge {
+            family: SobolFamily::Jaeckel,
+            ordering: BridgeOrdering::Diagonal,
+            direction_seed: 2,
+        },
+        ..config(64)
+    });
+    let mixed = DatedGaussianMixture::estimate_stratified(
+        &m,
+        &[(EquitySamplingPlan::Single(philox_a), &h0), (sobol, &h1)],
+        cash,
+    )
+    .unwrap();
+    assert_eq!(mixed.paths, 192);
+    assert_eq!(mixed.standard_error, None);
+    assert_eq!(mixed.independent_samples, None);
+
+    // Callback error propagation across strata.
+    let mut seen = 0usize;
+    let err = DatedGaussianMixture::estimate_stratified(&m, &strata, |_| {
+        seen += 1;
+        if seen == 129 {
+            Err(EquityPathError::Asset)
+        } else {
+            Ok(1.)
+        }
+    });
+    assert_eq!(err, Err(EquityPathError::Asset));
+    assert_eq!(seen, 129);
+}
+
+#[test]
+fn stratified_mixture_validates_plans_independence_and_deterministic_paths() {
+    let m = model(&[1.], 0., 1, false);
+    let zero_cash = |_: EquityPathScenario<'_>| Ok::<_, EquityPathError>(0.);
+    let p_philox = |paths, seed, antithetic| {
+        EquitySamplingPlan::Single(EquityPathSampling {
+            paths,
+            driver: MultiAssetPathDriver::Philox { antithetic },
+            seed,
+            qmc_skip: 0,
+        })
+    };
+    let p_mt = |paths, seed, antithetic| {
+        EquitySamplingPlan::Single(EquityPathSampling {
+            paths,
+            driver: MultiAssetPathDriver::Mt19937 { antithetic },
+            seed,
+            qmc_skip: 0,
+        })
+    };
+    let burley_cfg = EquityPathSampling {
+        paths: 16,
+        driver: MultiAssetPathDriver::BurleyBridge {
+            family: SobolFamily::Jaeckel,
+            ordering: BridgeOrdering::Diagonal,
+            direction_seed: 2,
+            scramble_seed: 0,
+        },
+        seed: 0,
+        qmc_skip: 0,
+    };
+
+    // Empty strata.
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(&m, &[], zero_cash),
+        Err(EquityPathError::Sampling)
+    );
+    // Zero paths.
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(&m, &[(p_philox(0, 1, false), &[0.])], zero_cash),
+        Err(EquityPathError::Sampling)
+    );
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(
+            &m,
+            &[(
+                EquitySamplingPlan::Scrambles {
+                    per_net: EquityPathSampling {
+                        paths: 0,
+                        ..burley_cfg
+                    },
+                    seeds: &[7, 19],
+                },
+                &[0.],
+            )],
+            zero_cash,
+        ),
+        Err(EquityPathError::Sampling)
+    );
+    // Odd paths with antithetic sampling, nonzero qmc_skip for IID, bad Scrambles.
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(&m, &[(p_philox(3, 1, true), &[0.])], zero_cash),
+        Err(EquityPathError::Sampling)
+    );
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(
+            &m,
+            &[(
+                EquitySamplingPlan::Single(EquityPathSampling {
+                    qmc_skip: 1,
+                    ..config(4)
+                }),
+                &[0.],
+            )],
+            zero_cash,
+        ),
+        Err(EquityPathError::Sampling)
+    );
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(
+            &m,
+            &[(
+                EquitySamplingPlan::Scrambles {
+                    per_net: burley_cfg,
+                    seeds: &[7],
+                },
+                &[0.],
+            )],
+            zero_cash,
+        ),
+        Err(EquityPathError::Sampling)
+    );
+    // Total paths exceeding 2^53.
+    let over_half = (1usize << 52) + 1;
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(
+            &m,
+            &[
+                (p_philox(over_half, 1, false), &[0.]),
+                (p_philox(over_half, 2, false), &[1.]),
+            ],
+            zero_cash,
+        ),
+        Err(EquityPathError::Sampling)
+    );
+    // Duplicate Philox / Mt19937 / Burley scramble seeds across strata.
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(
+            &m,
+            &[
+                (p_philox(4, 42, true), &[0.]),
+                (p_philox(4, 42, false), &[1.]),
+            ],
+            zero_cash,
+        ),
+        Err(EquityPathError::Sampling)
+    );
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(
+            &m,
+            &[(p_mt(4, 42, true), &[0.]), (p_mt(4, 42, true), &[1.])],
+            zero_cash,
+        ),
+        Err(EquityPathError::Sampling)
+    );
+    // Scramble seed 0 aliases 1 via s.max(1).
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(
+            &m,
+            &[
+                (
+                    EquitySamplingPlan::Scrambles {
+                        per_net: burley_cfg,
+                        seeds: &[0, 19],
+                    },
+                    &[0.],
+                ),
+                (
+                    EquitySamplingPlan::Scrambles {
+                        per_net: burley_cfg,
+                        seeds: &[1, 37],
+                    },
+                    &[1.],
+                ),
+            ],
+            zero_cash,
+        ),
+        Err(EquityPathError::Sampling)
+    );
+    // Distinct PRNG families may share the same numeric seed.
+    assert!(
+        DatedGaussianMixture::estimate_stratified(
+            &m,
+            &[(p_philox(4, 42, true), &[0.]), (p_mt(4, 42, true), &[1.])],
+            zero_cash,
+        )
+        .is_ok()
+    );
+    // Bad shift dimension and non-finite shift.
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(&m, &[(p_philox(4, 1, true), &[])], zero_cash),
+        Err(EquityPathError::Shape)
+    );
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(
+            &m,
+            &[(p_philox(4, 1, true), &[f64::NAN])],
+            zero_cash,
+        ),
+        Err(EquityPathError::Numerical)
+    );
+
+    // Deterministic zero-vol path validates plans/shifts first, then short-circuits to 1 call.
+    let det = model(&[0.], 0., 1, false);
+    let mut det_calls = 0usize;
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(
+            &det,
+            &[(p_philox(4, 7, true), &[0.]), (p_philox(4, 7, true), &[1.])],
+            |_| {
+                det_calls += 1;
+                Ok::<_, EquityPathError>(7.25)
+            },
+        ),
+        Err(EquityPathError::Sampling)
+    );
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(&det, &[(p_philox(4, 7, true), &[])], |_| {
+            det_calls += 1;
+            Ok::<_, EquityPathError>(7.25)
+        }),
+        Err(EquityPathError::Shape)
+    );
+    assert_eq!(det_calls, 0);
+
+    let exact = DatedGaussianMixture::estimate_stratified(
+        &det,
+        &[
+            (p_philox(8, 7, true), &[10.]),
+            (p_philox(16, 8, true), &[-10.]),
+        ],
+        |_| {
+            det_calls += 1;
+            Ok::<_, EquityPathError>(7.25)
+        },
+    )
+    .unwrap();
+    assert_eq!(det_calls, 1);
+    assert_eq!(
+        exact,
+        EquityPathEstimate {
+            mean: 7.25,
+            standard_error: Some(0.),
+            paths: 0,
+            independent_samples: None,
+        }
+    );
+}
+
+#[test]
+fn mixture_refine_handles_twelve_components_at_110_sigma_and_extreme_ties() {
+    let m = model(&[1.], 0., 1, false);
+
+    // Exact symmetric opposite-signed cancellation at ±2^500 (tie_sym_500).
+    let sym = DatedGaussianMixture::from_normal_shifts(&m, &[(1., &[-1.]), (1., &[1.])]).unwrap();
+    let a500 = 2f64.powi(500);
+    let cancelled = sym
+        .evaluate(&[0.], |s| {
+            Ok::<_, EquityPathError>(if s.increments()[0] + 0.5 < 0. {
+                a500
+            } else {
+                -a500
+            })
+        })
+        .unwrap();
+    assert_eq!(cancelled, 0.);
+
+    // Asymmetric near-cancellation at ±2^500 (tie_500) and subnormal 2^-1074 survival.
+    let h = 2f64.powi(-250);
+    let m_tiny = model(&[0.0625], 0., 1, false);
+    let tie =
+        DatedGaussianMixture::from_normal_shifts(&m_tiny, &[(1., &[0.]), (1., &[h])]).unwrap();
+    let tie_val = tie
+        .evaluate(&[0.125], |s| {
+            Ok::<_, EquityPathError>(if s.increments()[0] > 0. { -a500 } else { a500 })
+        })
+        .unwrap();
+    assert_eq!(tie_val, 0.25);
+
+    let sub = f64::from_bits(1); // 2^-1074
+    let sub_mix =
+        DatedGaussianMixture::from_normal_shifts(&m, &[(1., &[-1.]), (1., &[1.]), (1., &[0.])])
+            .unwrap();
+    let sub_val = sub_mix
+        .evaluate(&[0.], |s| {
+            let x = s.increments()[0] + 0.5;
+            Ok::<_, EquityPathError>(if x < -0.5 {
+                a500
+            } else if x > 0.5 {
+                -a500
+            } else {
+                // Component 2 at x = 0 has d(0) = 1 + 2*exp(-0.5), so scale cash to land near 2^-1074.
+                3. * sub
+            })
+        })
+        .unwrap();
+    let expected_sub = 3. * sub / (1. + 2. * (-0.5f64).exp());
+    near(sub_val, expected_sub, sub);
+
+    // K = 12 components with 10 active 110-sigma..114.5-sigma negative-x densities:
+    // components 0 and 1 at (±1, 0) cancel symmetrically at ±2^800, component 2 at (1, 110)
+    // breaks symmetry via exp(-549.5) - exp(-551.5), and components 3..11 at (0, 110.5..114.5)
+    // are active negative-x terms in both denominators without altering symmetry.
+    let m2 = model(&[1., 1.], 0., 1, false);
+    let shifts: &[(f64, &[f64])] = &[
+        (1., &[-1., 0.]),
+        (1., &[1., 0.]),
+        (1., &[1., 110.]),
+        (1., &[0., 110.5]),
+        (1., &[0., 111.]),
+        (1., &[0., 111.5]),
+        (1., &[0., 112.]),
+        (1., &[0., 112.5]),
+        (1., &[0., 113.]),
+        (1., &[0., 113.5]),
+        (1., &[0., 114.]),
+        (1., &[0., 114.5]),
+    ];
+    let mix12 = DatedGaussianMixture::from_normal_shifts(&m2, shifts).unwrap();
+    let a800 = 2f64.powi(800);
+    let start = std::time::Instant::now();
+    let v = mix12
+        .evaluate(&[0., 50.], |s| {
+            let x0 = s.increments()[0] + 0.5;
+            let x1 = s.increments()[1] + 0.5;
+            Ok::<_, EquityPathError>(if (x1 - 50.).abs() < 0.5 {
+                if x0 < 0. { a800 } else { -a800 }
+            } else {
+                0.
+            })
+        })
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 0.2,
+        "12-component 110-sigma refine took {:.3}s (expected < 0.2s)",
+        elapsed.as_secs_f64()
+    );
+
+    // Analytic leading-order cancellation from component 2 (h = [1, 110]):
+    //   2^800 * (exp(-549.5) - exp(-551.5)) / (exp(0.5) + exp(-1.5))^2
+    let d_sym = 0.5f64.exp() + (-1.5f64).exp();
+    let expected =
+        (800. * std::f64::consts::LN_2 - 549.5).exp() * (1. - (-2f64).exp()) / (d_sym * d_sym);
+    near(v / expected, 1., 1e-13);
 }

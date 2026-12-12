@@ -19,7 +19,9 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   solvers with IFT, derivative-free/quasi-Newton/global optimizers, and copulas;
   seeded random-feature ridge surrogates; settlement-aware fixed, floating-rate,
   CMS-rate, callable/OAS (`TreeCallableFixedRateBondEngine`,
-  `BlackCallableFixedRateBondEngine`), convertible, catastrophe (`BetaCatRisk`),
+  `BlackCallableFixedRateBondEngine`, `NumericLgmCallableBondEngine` with IFT
+  `solve_implied_bond_spread`), multi-issuer bond baskets (`DatedBondBasket`),
+  convertible, catastrophe (`BetaCatRisk`),
   CPI-linked (`DatedCpiBondCurveHelper`), issuer-risky FRP, and European bond /
   bond-future options (`DatedBondOption`, `DatedBondFutureOption`), `DatedBondTrs`
   and `DatedBondRepo` (accrual & discounting), nonlinear fitted bond curves
@@ -38,7 +40,9 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   (`decompose_credit_index_sensitivities`), multi-trait `PiecewiseDefaultCurve`
   calibration, and Nth-to-default baskets; 1F `DatedGsrModel`, `IrLgm1fParametrization`, and
   `DatedMarkovFunctional`, `DatedMultiLegOption` (`LgmConvolutionSolver` &
-  `LgmFdSolver`), `Gaussian1d` cap/floor and Jamshidian swaptions,
+  `LgmFdSolver`), 1F LGM Bermudan knock-out swaps (`DatedKnockOutSwap`),
+  smile-adjusted Ibor/swaption rate digitals (`DatedRateDigitalOption`,
+  `RateDigitalCallSpreadEngine`), `Gaussian1d` cap/floor and Jamshidian swaptions,
   nonstandard/float-float/Hagan irregular swaptions, European/SABR-cube and
   HW1F-memory/G2++ tree and 1D/2D FD (`FdHullWhiteSwaptionEngine`,
   `FdG2SwaptionEngine`) Bermudan/American swaptions, adapted multi-notice physical
@@ -52,15 +56,30 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   forward-starting `DatedForwardCpiCapFloor`, `DatedCpiLeg`, and YoY optionlet
   strippers; multi-currency `CrossAssetModel` (`CrossAssetStepPropagator`,
   Jarrow–Yildirim 2F inflation `InfJyComponent`, shifted CIR++ credit
-  `CrCirppComponent`, `ProjectedCrossAssetModel`, `AnalyticCcLgmFxOptionEngine`,
-  and `CcLgmFxOptionVegaParConverter`); Andreasen–Huge local/implied volatility
+  `CrCirppComponent`, `ProjectedCrossAssetModel`, state-conditional implied term
+  structures `CrossAssetImpliedTermStructures` / `CamImpliedYieldCurve` /
+  `CamImpliedSwaptionVol` / `CamImpliedFxVol` / `CamImpliedEqVol`,
+  `AnalyticCcLgmFxOptionEngine`, `CcLgmFxOptionVegaParConverter`, and
+  native/composite/quanto `AnalyticCrossAssetLgmEqEngine`); Andersen–Buffum
+  `DefaultableEquityJumpDiffusion` (`DEJD`) backward PDE, forward Fokker–Planck,
+  and IFT calibration; Andreasen–Huge local/implied volatility
   calibration, Kahale, HKLW no-arbitrage SABR, KLS shifted-SABR PDE density
   (`KlsSabrPdeDensity`), Carr–Madan static-arbitrage slice/surface diagnostics
-  (`CarrMadanMarginalProbability`, `CarrMadanSurface`), ABCD, SVI/eSSVI/SABR/ZABR,
+  (`CarrMadanMarginalProbability`, `CarrMadanSurface`), put–call-parity
+  Call/Put option surface stripping (`OptionSurfaceStripper`,
+  `StrippedVolSurface`), bounded-support call quote repair and two-expiry
+  martingale price bounds with executable hedges, ABCD, SVI/eSSVI/SABR/ZABR,
   and diamond-forest volatility surfaces with magic-strike swaps; ISO
-  currency/rounding/`Money` ledger, FX sticky-delta and `SabrFxDeltaSmileSection`
-  surfaces, and Vanna–Volga single/double barriers; physical energy swaps,
-  seasoned Turnbull–Wakeman/MC/Cardano APOs (`DatedCommodityApo`), calendar and
+  currency/rounding/`Money` ledger, MtM FX-resetting cross-currency swaps and
+  AD-IFT foreign-curve bootstrapping (`DatedMtmResetXccyBasisSwap`,
+  `DatedMtmResetXccyFixFloatSwap`, `MtmResetXccyBasisHelper`), FX sticky-delta
+  and `SabrFxDeltaSmileSection` surfaces, calendar/event `FxVolTimeWeighting`,
+  simultaneous/sequential FX KIKO/KOKI barriers (`DatedFxKikoBarrierOption`),
+  and Vanna–Volga single/double barriers; physical energy swaps,
+  seasoned Turnbull–Wakeman/MC/Cardano APOs (`DatedCommodityApo`), APO
+  volatility surfaces (`CommodityApoSurface`), regional/grade basis and
+  sequential average-basis forward curves (`CommodityBasisPriceCurve`,
+  `CommodityAverageBasisPriceCurve`), calendar and
   cross-commodity spread options (`DatedCommoditySpreadOption`), Schwartz-1F
   Jamshidian swaptions (`DatedCommoditySwaption`), heat-rate/density spread strips,
   3D Kluge–ExtOU spark-spread PIDE, Kluge/Geman–Roncoroni spiky power models, and
@@ -79,6 +98,10 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   Bjerksund–Stensland / Operator-Splitting / Pearson / Gaussian-Copula spread engines,
   Piecewise-Uniform CTMC Parisian, dated accumulators/decumulators
   (`DatedAccumulator`) and 2D Markov/MC target redemption forwards (`DatedTarf`),
+  worst-of basket performance swaps (`DatedWorstOfBasketSwap`), single- and
+  multi-date strike-resettable options (`DatedStrikeResettableOption`), forward
+  volatility agreements (`DatedForwardVolatilityAgreement`), discrete
+  auto-delta-hedged European P&L attribution (`AnalyticAutoDeltaHedgedOptionEngine`),
   dated compound/chooser/holder- and writer-extensible equity decisions,
   forward-start and quanto-forward vanilla options, Choi adaptive arithmetic basket/Asian quadrature, 1D/2D `FdBlackScholesBarrierEngine`
   (`FdmPointHistoryCondition` discrete-dividend knock-in) / `FdHestonBarrierEngine` /
@@ -104,9 +127,17 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   reverse-mode AAD computation-graph XVA (`CgXvaEngine`), pathwise CSA collateral
   account simulation and Pykhtin–Rosen Euler netting-set XVA allocation, two-stage
   ridge regression and parametric Delta-Gamma-Normal VaR Dynamic Initial Margin
-  (`RegressionDimCalculator`, `DynamicDeltaVarDimCalculator`) with MVA integration,
-  stochastic-credit wrong-way-risk XVA (`DynamicCreditXvaCalculator`), multi-rating
+  (`RegressionDimCalculator`, `DynamicDeltaVarDimCalculator`) and pathwise
+  ISDA SIMM Dynamic Initial Margin with MVA (`PathwiseDynamicSimmCalculator`),
+  deterministic SA-CCR/SA-CVA CRIF generation (`SaCcrSaCvaCrifGenerator`),
+  lognormal wrong-way CVA for a single horizon or a dated exposure profile,
+  stochastic-credit XVA and unilateral CVA bounds with optional
+  scenario trees (`DynamicCreditXvaCalculator`), weighted entropic value-at-risk
+  allocation with per-scenario return shocks (`solve_wdro_evar`), multi-rating
   Gaussian-copula credit migration (`CreditMigrationCalculator`),
+  Standardized Market Risk Capital (`SmrcCapitalCalculator`), multi-state
+  credit-rating NPV and discrete migration risk aggregation
+  (`MultiStateNpvAggregator`, `MultiStatePortfolioCube`),
   explicit backward Anticipated BSDE (`ABSDE`) coupled `CA + KVA` with twin-MC $L^2$
   error certificates, CRIF ISDA SIMM `v2.6`–`v2.8` and BCBS-IOSCO IM Schedule
   (`try_evaluate_crif_simm_portfolio`, `try_evaluate_im_schedule`), dynamic pathwise
@@ -120,7 +151,9 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   `HistoricalScenarioGenerator`, linearized and exact nonlinear re-bootstrapped
   `ParStressScenarioConverter`, `Dual2` full-reval vs Taylor `PnlExplainEngine`,
   Basel traffic-light / Kupiec / Christoffersen / Acerbi–Szekely
-  `MarketRiskBacktester`, nonlinear spectral shrinkage (`QIS`/`LIS`/`GIS`/`ANS`),
+  `MarketRiskBacktester`, joint VaR/ES scoring (`try_fz0_score`), empirical
+  ES Murphy diagrams and nested VaR allocation,
+  nonlinear spectral shrinkage (`QIS`/`LIS`/`GIS`/`ANS`),
   Schur-complement `HMV` / Vecchia knot `NCO` / multi-period convex allocation,
   Volterra propagator / multi-asset Obizhaeva–Wang / spectral `GLFT` execution, and
   outward-rounded interval branch-and-bound (`BnB`) co-optimizing `SA-CCR`, `SA-CVA`,
@@ -129,13 +162,14 @@ portfolio optimization, a terminal desk workstation, and a 210-suite benchmark h
   voluntary climate-disclosure financed-emissions and risk indicators, CRE20
   standardised credit-risk RWA with ratings and residential LTV bands, and CRE22
   simple/comprehensive collateral and guarantee substitution.
-- **Workstation and benchmarks:** `ql-terminal` renders a 152-tab Braille/ANSI risk
+- **Workstation and benchmarks:** `ql-terminal` renders a 153-tab Braille/ANSI risk
   workstation and live regulatory, cross-asset, and institutional risk panels
   (`FrtbQccpWorkstation`, `FrtbDrcWorkstation`, `FrtbCtpImaWorkstation`,
-  `CrossAssetXvaWorkstation`, `InstitutionalOreaDesk` Tab `#151`, and
-  `CrossAssetDimTarfDesk` Tab `#152`); `ql-benches` runs 210 canonical statistical
-  timing and numerical-parity suites plus 15 extended parity suites
-  (`extended_parity_suite_registry`).
+  `CrossAssetXvaWorkstation`, `InstitutionalOreaDesk` Tab `#151`,
+  `CrossAssetDimTarfDesk` Tab `#152`, and
+  `TabId::CamImpliedDynamicSimmMtmXccyLgmCallableDesk` Tab `#153`);
+  `ql-benches` runs 210 canonical statistical timing and numerical-parity suites
+  plus 20 extended parity suites (`extended_parity_suite_registry`).
 
 ## Build, test and run
 
@@ -154,6 +188,47 @@ incomplete clones. Adjust those manually when needed. `books/`, `papers/` and
 other reference checkouts are optional research assets, not build inputs.
 
 For a focused development cycle, use `cargo test -p <crate> --locked`.
+The examples compare fitted and bid–ask bounds for a forward-start call,
+price Asian and digital calls with multilevel Monte Carlo, and use observed
+inner draw counts to plan nested simulations. The nested example covers both
+adaptive error targeting and fixed-level estimation with a separate pilot.
+It compares estimated work with a hard draw limit and reports a sampling
+error bound for bounded corrections. The five-sigma digital compares Gaussian
+shifts, reflected pairs and conditional pricing at equal payoff counts;
+dated paths also support Gaussian mixture proposals, including
+deterministic-count stratified mixture sampling, and intra-cell continuous
+Brownian-bridge one-sided and two-sided corridor barrier survival and hitting
+probabilities (`EquityPathScenario::log_barrier_probabilities`,
+`EquityPathScenario::double_log_barrier_probabilities`,
+`EquityBarrierDirection`, `BridgeBarrierProbabilities`) under
+`DatedGaussianTilt` and `DatedGaussianMixture` (`continuous_barrier_rare`,
+`double_barrier_corridor`). The straddle tail example
+uses a quadratic-tilt proposal for full portfolio repricing alongside the
+quadratic proxy, the collar tail example compares single, defensive and
+two-wing mixed-covariance quadratic-tilt mixtures, and the dispersion tail
+example extends saddlepoint tilts and defensive mixtures to indefinite
+multi-factor delta-gamma losses (`MultiFactorQuadraticLossSpec`,
+`MultiFactorQuadraticTilt`, `MultiFactorQuadraticMixture`), alongside
+cancellation-free Lugannani–Rice saddlepoint tail probabilities
+(`lugannani_rice_tail_probability`) and importance-weighted Value-at-Risk and
+Expected Shortfall (`ImportanceTailRiskEstimate`,
+`try_estimate_component_var_es`, `try_estimate_shared_var_es`,
+`importance_var_es`).
+
+```sh
+cargo run --release --locked -p ql-vol --example forward_start_bounds
+cargo run --release --locked -p ql-mc --example asian_mlmc
+cargo run --release --locked -p ql-mc --example digital_mlmc
+cargo run --release --locked -p ql-mc --example nested_mlmc
+cargo run --release --locked -p ql-mc --example rare_digital
+cargo run --release --locked -p ql-mc --example continuous_barrier_rare
+cargo run --release --locked -p ql-mc --example double_barrier_corridor
+cargo run --release --locked -p ql-portfolio --example straddle_tail
+cargo run --release --locked -p ql-portfolio --example collar_tail
+cargo run --release --locked -p ql-portfolio --example dispersion_tail
+cargo run --release --locked -p ql-portfolio --example importance_var_es
+```
+
 Numerical tests cover identities, boundary/error cases, convergence and
 AD/finite-difference comparisons. Restoration tests use temporary local repositories:
 

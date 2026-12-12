@@ -2698,6 +2698,13 @@ def_ordered_forwarders! {
     benchmark_multicurve_portfolio_dag_incremental_risk => benchmark_multicurve_portfolio_dag_incremental_risk_ordered,
 }
 
+use super::cam_implied_simm_mtm_parity::{
+    benchmark_cam_implied_ts_lgm_eq_and_dejd_parity,
+    benchmark_lgm_callable_ko_swap_digital_and_worstof_fva_parity,
+    benchmark_mtm_reset_xccy_kiko_and_vol_weight_parity,
+    benchmark_option_stripper_apo_surface_and_basis_curve_parity,
+    benchmark_pathwise_dynamic_simm_smrc_and_multistate_parity,
+};
 use super::jy_cirpp_dim_and_tarf_parity::{
     benchmark_cirpp_jamshidian_cds_option_vs_pathwise_mc,
     benchmark_commodity_apo_and_jamshidian_swaption_parity,
@@ -2711,7 +2718,7 @@ use super::wave_r11_orea_and_structured_parity::{
     benchmark_rpa_analytic_jamshidian_vs_hybrid_mc,
 };
 
-static EXTENDED_PARITY_SUITES: [fn(usize) -> ComparisonRow; 15] = [
+static EXTENDED_PARITY_SUITES: [fn(usize) -> ComparisonRow; 20] = [
     benchmark_multicurve_sofr_future_quote_hessian_ift,
     benchmark_markov_functional_andreasen_huge_dk_inflation,
     benchmark_cross_asset_cam_amc_exposure_cube,
@@ -2727,15 +2734,20 @@ static EXTENDED_PARITY_SUITES: [fn(usize) -> ComparisonRow; 15] = [
     benchmark_regression_dim_and_mva_vs_nested_var,
     benchmark_commodity_apo_and_jamshidian_swaption_parity,
     benchmark_tarf_2d_markov_grid_aad_vs_fd_mc,
+    benchmark_cam_implied_ts_lgm_eq_and_dejd_parity,
+    benchmark_pathwise_dynamic_simm_smrc_and_multistate_parity,
+    benchmark_option_stripper_apo_surface_and_basis_curve_parity,
+    benchmark_mtm_reset_xccy_kiko_and_vol_weight_parity,
+    benchmark_lgm_callable_ko_swap_digital_and_worstof_fva_parity,
 ];
 
-/// Extended R8–R12 statistical timing and hard numerical-parity benchmark registry.
+/// Extended R8–R13 statistical timing and hard numerical-parity benchmark registry.
 /// Intentionally separate from the frozen 210-suite [`crate::benchmark_suite_registry`].
 pub fn extended_parity_suite_registry() -> &'static [fn(usize) -> ComparisonRow] {
     &EXTENDED_PARITY_SUITES
 }
 
-/// Run all 15 extended R8–R12 timing & hard numerical-parity suites at `scale`.
+/// Run all 20 extended R8–R13 timing & hard numerical-parity suites at `scale`.
 pub fn run_extended_parity_suites(scale: usize) -> Vec<ComparisonRow> {
     EXTENDED_PARITY_SUITES.iter().map(|f| f(scale)).collect()
 }

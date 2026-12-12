@@ -26,25 +26,34 @@ pub fn benchmark_ccb_csdc_repo_mandate_pide_cross2_coopt(scale: usize) -> Compar
 }
 
 pub fn benchmark_wdro_evar_conic_kkt_ift(scale: usize) -> ComparisonRow {
-    row(
+    fn evar<T: Real>(alpha: T) -> T {
+        let c = T::from_f64;
+        ql_portfolio::solve_wdro_evar(&ql_portfolio::WdroEvarSpec {
+            scenarios: vec![
+                vec![c(0.01), c(-0.02)],
+                vec![c(-0.01), c(0.03)],
+                vec![c(0.02), c(0.01)],
+            ],
+            probabilities: vec![c(0.2), c(0.3), c(0.5)],
+            alpha,
+            radius: c(0.01),
+            risk_aversion: T::one(),
+            budget: T::one(),
+            lower_bounds: vec![T::zero(); 2],
+            upper_bounds: vec![T::one(); 2],
+            max_iterations: 4,
+        })
+        .unwrap()
+        .evar
+    }
+    let h = 1e-5;
+    crate::harness::run_single_sample_pair(
         "195_wdro_evar_conic_kkt_ift",
-        "Null-space reduced Wasserstein DRO and exponential-cone EVaR",
+        "Weighted Wasserstein EVaR confidence sensitivity via centered differences and AD",
         scale,
         1e-10,
-        || {
-            let s = ql_portfolio::WdroEvarSpec {
-                scenarios: vec![vec![0.01, -0.02], vec![-0.01, 0.03], vec![0.02, 0.01]],
-                probabilities: vec![1.0 / 3.0; 3],
-                alpha: 0.95,
-                radius: 0.01,
-                risk_aversion: 1.0,
-                budget: 1.0,
-                lower_bounds: vec![0.0, 0.0],
-                upper_bounds: vec![1.0, 1.0],
-                max_iterations: 4,
-            };
-            ql_portfolio::solve_wdro_evar(&s).unwrap().evar.val()
-        },
+        || (evar(0.4 + h) - evar(0.4 - h)) / (2. * h),
+        || evar(ql_ad::Dual::<1>::variable(0.4, 0)).d[0],
     )
 }
 
@@ -68,23 +77,62 @@ pub fn benchmark_chebyshev_tt_cross_differential_greeks(scale: usize) -> Compari
 }
 
 pub fn benchmark_adaptive_mlmc_rmlmc_antithetic_bridge(scale: usize) -> ComparisonRow {
-    row(
+    use ql_mc::{BrownianBridge, MlmcConfig, PhiloxRng, randomized_mlmc, unbiased_rmlmc};
+    let cfg = MlmcConfig {
+        max_level: 5,
+        min_samples: 128,
+        seed: 17,
+        ..Default::default()
+    };
+    let bridges: Vec<_> = (0..=cfg.max_level)
+        .map(|l| {
+            let n = 1_usize << l;
+            BrownianBridge::new((1..=n).map(|i| i as f64 / n as f64).collect())
+        })
+        .collect();
+    // Breadth-first bridge normals on a dyadic grid have the coarse path
+    // as a prefix in normal space. Its fixings are the even fine fixings.
+    let asian = |l: usize, seed, difference: bool| {
+        let rng = PhiloxRng::new(seed);
+        let n = 1_usize << l;
+        let mut z = [0.; 32];
+        for b in 0..n.div_ceil(4) {
+            z[4 * b..4 * b + 4].copy_from_slice(&rng.normal4(0, b as u32));
+        }
+        let mut dw = [0.; 32];
+        bridges[l].transform(&z, &mut dw);
+        let mut w = 0.;
+        let (mut fine, mut coarse) = ([0.; 2], [0.; 2]);
+        for (i, &increment) in dw[..n].iter().enumerate() {
+            w += increment;
+            for (j, z) in [w, -w].into_iter().enumerate() {
+                let s = (0.2 * z - 0.02 * (i + 1) as f64 / n as f64).exp();
+                fine[j] += s;
+                if difference && i % 2 == 1 {
+                    coarse[j] += s;
+                }
+            }
+        }
+        let call = |s: [f64; 2], weight: f64| {
+            let [a, b] = s.map(|x| (x * weight / n as f64 - 1_f64).max(0.));
+            0.5 * (a + b)
+        };
+        call(fine, 1.) - call(coarse, 2.)
+    };
+    crate::harness::run_single_sample_pair(
         "197_adaptive_mlmc_rmlmc_antithetic_bridge",
-        "Adaptive Giles MLMC and bounded Rhee-Glynn randomized levels",
+        "Randomized MLMC Asian call with recomputed and shared antithetic bridges",
         scale,
         1e-10,
         || {
-            let c = ql_mc::MlmcConfig {
-                tolerance: 0.1,
-                max_level: 3,
-                min_samples: 8,
-                seed: 17,
-            };
-            ql_mc::adaptive_mlmc(&c, |level, seed| {
-                (seed as f64 / u64::MAX as f64) + level as f64 * 0.01
-            })
-            .unwrap()
-            .estimate
+            unbiased_rmlmc(&cfg, |l, s| asian(l, s, false))
+                .unwrap()
+                .estimate
+        },
+        || {
+            randomized_mlmc(&cfg, |l, s| asian(l, s, true))
+                .unwrap()
+                .estimate
         },
     )
 }

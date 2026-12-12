@@ -213,7 +213,7 @@ pub fn render_diverging_bar(
     out
 }
 
-fn visible_width(s: &str) -> usize {
+pub(super) fn visible_width(s: &str) -> usize {
     let mut count = 0;
     let mut escape = false;
     for ch in s.chars() {

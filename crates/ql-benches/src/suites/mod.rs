@@ -1,4 +1,5 @@
 pub mod basel_endgame_pillar1_bnb;
+pub mod cam_implied_simm_mtm_parity;
 pub mod capital_margin_bnb;
 pub mod ccb_curve_quote_upfront_bnb;
 pub mod ccb_port_dml_mc_endgame;

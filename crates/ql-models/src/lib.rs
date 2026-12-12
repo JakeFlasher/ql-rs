@@ -68,3 +68,6 @@ pub use cir_and_ghw::*;
 
 pub mod cross_asset_model;
 pub use cross_asset_model::*;
+
+pub mod dejd;
+pub use dejd::*;

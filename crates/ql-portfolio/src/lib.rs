@@ -51,3 +51,6 @@ pub use market_risk_backtest::*;
 
 pub mod scenario_and_par_stress;
 pub use scenario_and_par_stress::*;
+
+pub mod smrc_and_multistate_npv;
+pub use smrc_and_multistate_npv::*;

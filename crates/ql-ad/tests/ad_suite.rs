@@ -3,6 +3,10 @@
 use core::simd::Simd;
 use ql_ad::*;
 
+// Hidden Vec moves rely on a bounded process-wide quarantine. Keep the
+// deliberate eviction loops out of those handoffs, including across tests.
+static TAPE_QUARANTINE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[test]
 fn arena_tape_four_field_literal_moves_and_borrowed_scalars() {
     let t = ArenaTape {
@@ -1591,6 +1595,7 @@ mod tape_metadata_regressions {
 
     #[test]
     fn public_reserve_foreign_reuse_preserves_hessians_and_wide_checkpoints() {
+        let _handoff = TAPE_QUARANTINE.write().unwrap();
         for hessian in [false, true] {
             for tiny_seed in [false, true] {
                 for pending in [false, true] {
@@ -1981,6 +1986,7 @@ mod tape_metadata_regressions {
 
     #[test]
     fn retained_jet_tapes_and_clones_survive_churn_and_320_live_branches() {
+        let _churn = TAPE_QUARANTINE.read().unwrap();
         let originals = [recorded(false), recorded(true)];
         let copies = originals.each_ref().map(|(tape, _, _)| tape.clone());
         let mut retained = (0..320)
@@ -2259,6 +2265,7 @@ mod tape_metadata_regressions {
 
     #[test]
     fn active_scopes_and_clones_survive_concurrent_detached_eviction() {
+        let _churn = TAPE_QUARANTINE.read().unwrap();
         let outer = TapeScope::guard_with_hessian();
         let x = TapeScope::with_active(|t| t.input(2.0));
         let out = TapeVar::lift_jet2_terms(&[x], 4.0, &cancelling_terms(4.0, 2.0));
@@ -2291,6 +2298,7 @@ mod tape_metadata_regressions {
 
     #[test]
     fn clearing_active_clone_or_active_original_preserves_other_owner() {
+        let _churn = TAPE_QUARANTINE.read().unwrap();
         for clear_active in [false, true] {
             let guard = TapeScope::guard_with_hessian();
             let x = TapeScope::with_active(|t| t.input(2.0));
@@ -2560,6 +2568,7 @@ mod unbounded_tape_regressions {
 
     #[test]
     fn same_tape_id_clone_quarantine_tickets_never_evict_recycled_checkpoints() {
+        let _handoff = TAPE_QUARANTINE.write().unwrap();
         const EXPECTED: f64 = 3.361_824_814_491_566_5e299;
 
         fn record(hessian: bool) -> (ArenaTape, TapeVar, TapeVar) {

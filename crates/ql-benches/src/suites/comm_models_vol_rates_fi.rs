@@ -43,24 +43,55 @@ pub fn benchmark_lifted_qrh_riccati_spx_vix(scale: usize) -> ComparisonRow {
 }
 
 pub fn benchmark_global_essvi_sinkhorn_mot_ift(scale: usize) -> ComparisonRow {
-    row(
+    // At each expiry, match the forward and one off-ATM call on three atoms.
+    fn price<T: Real>(psi: T) -> T {
+        let c = T::from_f64;
+        let s = ql_vol::calibrate_global_essvi(&ql_vol::GlobalEssviSpec {
+            expiries: vec![c(0.5), T::one()],
+            theta: vec![c(0.04), c(0.08)],
+            rho: vec![c(-0.4), c(-0.3)],
+            psi: vec![psi, c(0.25)],
+            smooth_order: 16.,
+        })
+        .unwrap();
+        let k = c(1.05);
+        let law = |i: usize, d: f64| {
+            let stddev = ql_vol::evaluate_essvi_slice(&s.slices[i], k.ln()).sqrt();
+            let d1 = stddev * 0.5 - k.ln() / stddev;
+            let call = d1.norm_cdf() - k * (d1 - stddev).norm_cdf();
+            let up = call / (T::one() + d - k);
+            let down = (k - 1. + call) / (k - (1. - d));
+            (
+                vec![c(1. - d), k, c(1. + d)],
+                vec![down, T::one() - down - up, up],
+            )
+        };
+        let (x, source) = law(0, 0.3);
+        let (y, target) = law(1, 0.5);
+        let r = ql_vol::solve_sinkhorn_mot(&ql_vol::SinkhornMotSpec {
+            x,
+            y,
+            source,
+            target,
+            epsilon: T::one(),
+            gauge_penalty: T::zero(),
+            iterations: 60,
+        })
+        .unwrap();
+        // Forward-start call (Y-X)+.
+        r.coupling[0][1] * 0.35
+            + r.coupling[0][2] * 0.8
+            + r.coupling[1][2] * 0.45
+            + r.coupling[2][2] * 0.2
+    }
+    let h = 1e-5;
+    crate::harness::run_single_sample_pair(
         "191_global_essvi_sinkhorn_mot_ift",
-        "Positive-min global eSSVI and gauge-regularized Sinkhorn MOT",
+        "eSSVI forward-start risk via centered differences and entropy transport IFT",
         scale,
         1e-10,
-        || {
-            let s = ql_vol::GlobalEssviSpec {
-                expiries: vec![0.5, 1.0],
-                theta: vec![0.04, 0.08],
-                rho: vec![-0.4, -0.3],
-                psi: vec![0.2, 0.25],
-                smooth_order: 16.0,
-            };
-            ql_vol::calibrate_global_essvi(&s)
-                .unwrap()
-                .min_butterfly
-                .val()
-        },
+        || (price(0.2 + h) - price(0.2 - h)) / (2. * h),
+        || price(ql_ad::Dual::<1>::variable(0.2, 0)).d[0],
     )
 }
 
