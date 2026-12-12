@@ -158,7 +158,7 @@ pub fn price_seasoned_cpi_from_pillar<T: Real, D: YieldTermStructure<T> + ?Sized
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CpiScaleOptions {
-    /// Search domain [0,max_scale]. Shape quotes are *total* month deviations.
+    /// Search domain `[0, max_scale]`. Shape quotes are *total* month deviations.
     pub max_scale: f64,
     /// Absolute tolerance on the original nominal PV, not a per-unit option rate.
     pub absolute_pv_tolerance: f64,

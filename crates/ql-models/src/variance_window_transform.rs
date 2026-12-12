@@ -279,7 +279,7 @@ impl<T: Real> CirVarianceWindow<T> {
     }
     /// log E[exp(−u(I−E I))]. In the near-deterministic regime direct
     /// subtraction loses the characteristic phase. Integrating the centered
-    /// Riccati identity ½∫E[V] (σD)² dt removes the linear term analytically.
+    /// Riccati identity `½∫E[V] (σD)² dt` removes the linear term analytically.
     pub fn centered_log_laplace(&self, u: Complex<T>) -> Result<Complex<T>> {
         self.validate_transform(u)?;
         let freq = u.re.val().hypot(u.im.val());

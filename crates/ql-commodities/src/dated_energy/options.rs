@@ -1058,7 +1058,7 @@ pub struct DatedEnergySpreadStripValue<T: Real = f64> {
 }
 
 /// Dated Calendar, Spark, and Crack (2-leg or 3-leg basket) Spread Option Strip over
-/// [`EnergyIndexMarket`], [`DatedCommodityPrices`], and [`StandardCommodityUnit`].
+/// `EnergyIndexMarket`, `DatedCommodityPrices`, and [`StandardCommodityUnit`].
 #[derive(Clone, Debug)]
 pub struct DatedEnergySpreadStripOption<T: Real = f64> {
     pub legs: Vec<DatedSpreadLegSpec<T>>,

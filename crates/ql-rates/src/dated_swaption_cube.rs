@@ -64,7 +64,7 @@ impl<T: Real> DatedSwaptionSmile<'_, T> {
 }
 
 impl<T: Real> DatedSwaptionSmileCube<T> {
-    /// Spread planes are indexed [strike offset][expiry][swap tenor].
+    /// Spread planes are indexed `[strike offset][expiry][swap tenor]`.
     /// Their axes need not coincide with those of the ATM matrix.
     pub fn new(
         atm: DatedSwaptionVolMatrix<T>,

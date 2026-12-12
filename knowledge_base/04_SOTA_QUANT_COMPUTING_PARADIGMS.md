@@ -727,19 +727,29 @@ tail-shape misspecification beyond the tested confidence level.
   round-trip price manipulation. Shrinkage and robust allocation address estimation
   error without eliminating model risk.
 - Dated Brownian-bridge barriers and saddlepoint importance-sampling mixtures:
-  `EquityPathScenario::{log_barrier_probabilities, double_log_barrier_probabilities}`
+  `EquityPathScenario::{log_barrier_probabilities, double_log_barrier_probabilities, curved_log_barrier_probabilities, curved_double_log_barrier_probabilities, two_asset_log_barrier_probabilities}`
   (`ql-mc::dated_lognormal_path`) assume intra-cell log-spot drift is affine in
   each asset's integrated variance clock so pinned intra-cell bridges are
   invariant to physical drift and Girsanov translations (`DatedGaussianTilt`,
   `DatedGaussianMixture::estimate_stratified`); `double_log_barrier_probabilities`
-  switches at the Jacobi self-dual threshold \(H^2/\Delta v = \pi\) between
-  paired Kelvin reflections and the Dirichlet Fourier \(\sin\)-eigenfunction dual
-  for single-asset constant-level windows. In `ql-portfolio::risk_measures`,
-  single- and indefinite multi-factor quadratic saddlepoint tilts
-  (`GaussianQuadraticTilt`, `MultiFactorQuadraticTilt`) compress concave
-  eigen-modes (\(v_k < 1\)), so unmodeled full-repricing tails require an
-  original-law (`None`) defensive mixture component (`GaussianQuadraticMixture`,
-  `MultiFactorQuadraticMixture`) to cap \(\log(dP/dQ_{\mathrm{mix}})\le \ln(S/m_{\mathrm{orig}})\);
+  and `curved_double_log_barrier_probabilities` (piecewise-linear log-barriers
+  interpolated linearly in integrated variance across internal knots) switch at
+  the Jacobi self-dual threshold \(H^2/\Delta v = \pi\) between paired Kelvin
+  reflections and the Dirichlet Fourier \(\sin\)-eigenfunction dual, while
+  `two_asset_log_barrier_probabilities` maps constant-correlation intra-cell
+  clearances to a planar wedge of angle \(\beta=\arccos(-\rho_{\mathrm{eff}})\)
+  and switches at radial product \(z=r_0 r_1=1.5\) between the Iyengar–Metzler
+  Fourier–Bessel series and the cancellation-free Carslaw–Sommerfeld reflection +
+  diffraction dual. In `ql-portfolio::risk_measures`, single- and indefinite
+  multi-factor quadratic saddlepoint tilts (`GaussianQuadraticTilt`,
+  `MultiFactorQuadraticTilt`, pitched either to a fixed threshold or automatically
+  to confidence \(\alpha\) via `try_lugannani_rice_quantile` /
+  `try_quadratic_tilt_for_confidence` when \(1-\alpha < \lim_{x\to\mu_Q^+} P_{\mathrm{LR}}(x)\))
+  compress concave eigen-modes (\(v_k < 1\)), so unmodeled full-repricing tails
+  require an original-law (`None`) defensive mixture component
+  (`GaussianQuadraticMixture`, `MultiFactorQuadraticMixture`, with optional
+  lower-bounded simplex second-moment minimization via `try_optimize_component_masses`)
+  to cap \(\log(dP/dQ_{\mathrm{mix}})\le \ln(S/m_{\mathrm{orig}})\);
   `lugannani_rice_tail_probability` approximates the quadratic proxy tail, while
   `try_estimate_{component,shared}_var_es` rely on positive loss density at the
   true \(\alpha\)-quantile and mixture coverage of active loss modes for

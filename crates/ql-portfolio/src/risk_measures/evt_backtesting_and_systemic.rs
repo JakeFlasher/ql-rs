@@ -513,19 +513,570 @@ fn lugannani_rice_from_wide(
     Ok(out)
 }
 
+fn solve_lugannani_rice_quantile(
+    confidence_alpha: f64,
+    mu_q: Wide,
+    kappa2: Wide,
+    kappa3: Wide,
+    max_excess: Option<Wide>,
+    mut eval_prob: impl FnMut(f64) -> Result<f64, QuadraticTiltError>,
+) -> Result<f64, QuadraticTiltError> {
+    if !confidence_alpha.is_finite() || confidence_alpha <= 0.0 || confidence_alpha >= 1.0 {
+        return Err(QuadraticTiltError::InvalidLoss);
+    }
+    let p_target = 1.0 - confidence_alpha;
+    if !p_target.is_finite()
+        || p_target <= 0.0
+        || p_target >= 1.0
+        || kappa2.is_zero()
+        || !kappa2.hi.is_finite()
+        || kappa2.hi <= 0.0
+    {
+        return Err(QuadraticTiltError::InvalidLoss);
+    }
+    let sigma_q_w = wide_sqrt(kappa2);
+    let skewness_gamma1 = (kappa3 / (kappa2 * sigma_q_w)).to_f64();
+    if !skewness_gamma1.is_finite() {
+        return Err(QuadraticTiltError::NumericalFailure);
+    }
+    let p_limit = 0.5 - skewness_gamma1 / (6.0 * std::f64::consts::TAU.sqrt());
+    if !p_limit.is_finite() || p_target >= p_limit {
+        return Err(QuadraticTiltError::InvalidLoss);
+    }
+
+    let mu_f64 = mu_q.to_f64();
+    if !mu_f64.is_finite() {
+        return Err(QuadraticTiltError::NumericalFailure);
+    }
+    let mut x_min = mu_f64;
+    if (Wide::from_f64(x_min) - mu_q).hi <= 0.0 {
+        x_min = x_min.next_up();
+    }
+    if !x_min.is_finite() || (Wide::from_f64(x_min) - mu_q).hi <= 0.0 {
+        return Err(QuadraticTiltError::NumericalFailure);
+    }
+    let x_sup_opt = if let Some(me) = max_excess {
+        let q_max = mu_q + me;
+        let mut x_sup = q_max.to_f64();
+        if !x_sup.is_finite() {
+            return Err(QuadraticTiltError::NumericalFailure);
+        }
+        if (q_max - Wide::from_f64(x_sup)).hi <= 0.0 {
+            x_sup = x_sup.next_down();
+        }
+        if !x_sup.is_finite() || x_min > x_sup || (q_max - Wide::from_f64(x_sup)).hi <= 0.0 {
+            return Err(QuadraticTiltError::NumericalFailure);
+        }
+        Some(x_sup)
+    } else {
+        None
+    };
+
+    let midpoint = |a: f64, b: f64| -> f64 {
+        if (a >= 0.0) == (b >= 0.0) {
+            a + 0.5 * (b - a)
+        } else {
+            0.5 * a + 0.5 * b
+        }
+    };
+
+    let z = -ql_math::inv_norm_cdf_f64(p_target);
+    let cf = z + skewness_gamma1 * (z * z - 1.0) / 6.0;
+    let scale = cf.max(0.25 * z.max(1e-3)).max(1e-6);
+    let mut delta_w = sigma_q_w * scale;
+    if let Some(me) = max_excess
+        && (delta_w - me * 0.5).hi > 0.0
+    {
+        delta_w = me * 0.5;
+    }
+    let raw_x0 = (mu_q + delta_w).to_f64();
+    let x0 = match x_sup_opt {
+        Some(xs) => (if raw_x0.is_finite() { raw_x0 } else { xs }).clamp(x_min, xs),
+        None => (if raw_x0.is_finite() { raw_x0 } else { f64::MAX }).max(x_min),
+    };
+    let p0 = eval_prob(x0)?;
+    if p0 == p_target {
+        return Ok(x0);
+    }
+
+    let (mut x_lo, mut p_lo, mut x_hi, mut p_hi);
+    if p0 > p_target {
+        x_lo = x0;
+        p_lo = p0;
+        x_hi = x0;
+        p_hi = p0;
+        let mut found = false;
+        if let Some(me) = max_excess {
+            let x_sup = x_sup_opt.unwrap();
+            let mut rem = me - (Wide::from_f64(x_lo) - mu_q);
+            if rem.hi <= 0.0 || x_lo >= x_sup {
+                return Err(QuadraticTiltError::NumericalFailure);
+            }
+            for _ in 0..1075 {
+                rem = rem * 0.25;
+                let mut x_cand = (mu_q + me - rem).to_f64();
+                if !x_cand.is_finite() || x_cand > x_sup {
+                    x_cand = x_sup;
+                }
+                if x_cand <= x_lo {
+                    x_cand = x_lo.next_up().min(x_sup);
+                }
+                let p_cand = eval_prob(x_cand)?;
+                if p_cand <= p_target {
+                    x_hi = x_cand;
+                    p_hi = p_cand;
+                    found = true;
+                    break;
+                }
+                x_lo = x_cand;
+                p_lo = p_cand;
+                if x_cand >= x_sup {
+                    break;
+                }
+            }
+        } else {
+            let mut dw = Wide::from_f64(x_lo) - mu_q;
+            for _ in 0..1075 {
+                dw = dw * 2.0;
+                let mut x_cand = (mu_q + dw).to_f64();
+                if !x_cand.is_finite() {
+                    x_cand = f64::MAX;
+                }
+                if x_cand <= x_lo {
+                    if x_lo == f64::MAX {
+                        break;
+                    }
+                    x_cand = x_lo.next_up();
+                    dw = Wide::from_f64(x_cand) - mu_q;
+                }
+                let p_cand = eval_prob(x_cand)?;
+                if p_cand <= p_target {
+                    x_hi = x_cand;
+                    p_hi = p_cand;
+                    found = true;
+                    break;
+                }
+                x_lo = x_cand;
+                p_lo = p_cand;
+                if x_cand == f64::MAX {
+                    break;
+                }
+            }
+        }
+        if !found {
+            return Err(QuadraticTiltError::NumericalFailure);
+        }
+    } else {
+        x_hi = x0;
+        p_hi = p0;
+        x_lo = x0;
+        p_lo = p0;
+        let mut found = false;
+        let mut dw = Wide::from_f64(x_hi) - mu_q;
+        for _ in 0..1075 {
+            if x_hi <= x_min {
+                break;
+            }
+            dw = dw * 0.5;
+            let mut x_cand = (mu_q + dw).to_f64();
+            if !x_cand.is_finite() || (Wide::from_f64(x_cand) - mu_q).hi <= 0.0 || x_cand < x_min {
+                x_cand = x_min;
+            }
+            if x_cand >= x_hi {
+                x_cand = x_hi.next_down().max(x_min);
+                dw = Wide::from_f64(x_cand) - mu_q;
+            }
+            let p_cand = eval_prob(x_cand)?;
+            if p_cand >= p_target {
+                x_lo = x_cand;
+                p_lo = p_cand;
+                found = true;
+                break;
+            }
+            x_hi = x_cand;
+            p_hi = p_cand;
+            if x_cand <= x_min {
+                break;
+            }
+        }
+        if !found {
+            let min_gap = ((Wide::from_f64(x_min) - mu_q) / sigma_q_w).to_f64();
+            return Err(if min_gap <= 1e-6 {
+                QuadraticTiltError::InvalidLoss
+            } else {
+                QuadraticTiltError::NumericalFailure
+            });
+        }
+    }
+
+    for _ in 0..80 {
+        if p_hi > 0.0 || x_hi <= x_lo.next_up() {
+            break;
+        }
+        let mid = midpoint(x_lo, x_hi);
+        if mid <= x_lo || mid >= x_hi {
+            break;
+        }
+        let p_mid = eval_prob(mid)?;
+        if p_mid == p_target {
+            return Ok(mid);
+        }
+        if p_mid > p_target {
+            x_lo = mid;
+            p_lo = p_mid;
+        } else {
+            x_hi = mid;
+            p_hi = p_mid;
+        }
+    }
+
+    if p_hi > 0.0 && x_hi > x_lo.next_up() {
+        let mut f_lo = (p_lo / p_target).ln();
+        let mut f_hi = (p_hi / p_target).ln();
+        let mut side: i8 = 0;
+        for iter in 0..64 {
+            if x_hi <= x_lo.next_up() || f_lo == 0.0 || f_hi == 0.0 {
+                break;
+            }
+            let span = x_hi - x_lo;
+            let x_next = if iter % 4 == 3 || !span.is_finite() || f_lo <= f_hi {
+                midpoint(x_lo, x_hi)
+            } else {
+                let sec = x_lo + span * (f_lo / (f_lo - f_hi));
+                let pad = 0.05 * span;
+                if sec > x_lo + pad && sec < x_hi - pad {
+                    sec
+                } else {
+                    midpoint(x_lo, x_hi)
+                }
+            };
+            if x_next <= x_lo || x_next >= x_hi {
+                break;
+            }
+            let p_next = eval_prob(x_next)?;
+            if p_next == p_target {
+                return Ok(x_next);
+            }
+            if p_next > p_target {
+                x_lo = x_next;
+                p_lo = p_next;
+                f_lo = (p_lo / p_target).ln();
+                if side == -1 {
+                    f_hi *= 0.5;
+                }
+                side = -1;
+            } else if p_next > 0.0 {
+                x_hi = x_next;
+                p_hi = p_next;
+                f_hi = (p_hi / p_target).ln();
+                if side == 1 {
+                    f_lo *= 0.5;
+                }
+                side = 1;
+            } else {
+                x_hi = x_next;
+                p_hi = 0.0;
+                break;
+            }
+        }
+    }
+
+    if p_lo == p_target {
+        Ok(x_lo)
+    } else if p_hi == p_target
+        || (p_hi > 0.0 && (p_lo / p_target).ln().abs() > (p_hi / p_target).ln().abs())
+        || (p_hi == 0.0 && (p_lo - p_target).abs() > p_target)
+    {
+        Ok(x_hi)
+    } else {
+        Ok(x_lo)
+    }
+}
+
+fn project_lower_bounded_simplex(v: &[f64], floor: f64) -> Vec<f64> {
+    let k = v.len();
+    if k == 0 {
+        return Vec::new();
+    }
+    let free_budget = 1.0 - (k as f64) * floor;
+    if free_budget <= 0.0 {
+        return vec![1.0 / (k as f64); k];
+    }
+    let mut shifted: Vec<f64> = v.iter().map(|&vj| vj - floor).collect();
+    shifted.sort_unstable_by(|a, b| b.total_cmp(a));
+    let mut cssv = 0.0_f64;
+    let mut rho = 0_usize;
+    let mut rho_sum = shifted[0];
+    for (j, &uj) in shifted.iter().enumerate() {
+        cssv += uj;
+        let t = (cssv - free_budget) / ((j + 1) as f64);
+        if uj > t {
+            rho = j;
+            rho_sum = cssv;
+        }
+    }
+    let tau = (rho_sum - free_budget) / ((rho + 1) as f64);
+    let mut out: Vec<f64> = v
+        .iter()
+        .map(|&vj| floor + (vj - floor - tau).max(0.0))
+        .collect();
+    let max_idx = (0..k)
+        .max_by(|&a, &b| out[a].total_cmp(&out[b]))
+        .unwrap_or(0);
+    let other_sum: f64 = out
+        .iter()
+        .enumerate()
+        .filter(|&(j, _)| j != max_idx)
+        .map(|(_, &mj)| mj)
+        .sum();
+    out[max_idx] = (1.0 - other_sum).max(floor);
+    out
+}
+
+fn solve_linear_system_in_place(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len();
+    for col in 0..n {
+        let mut pivot_row = col;
+        let mut max_abs = a[col][col].abs();
+        for (r, row) in a.iter().enumerate().skip(col + 1) {
+            let val = row[col].abs();
+            if val > max_abs {
+                max_abs = val;
+                pivot_row = r;
+            }
+        }
+        if !max_abs.is_finite() || max_abs <= 1e-30 {
+            return None;
+        }
+        if pivot_row != col {
+            a.swap(col, pivot_row);
+            b.swap(col, pivot_row);
+        }
+        let diag = a[col][col];
+        for r in (col + 1)..n {
+            let factor = a[r][col] / diag;
+            if factor == 0.0 {
+                continue;
+            }
+            for c in (col + 1)..n {
+                a[r][c] -= factor * a[col][c];
+            }
+            b[r] -= factor * b[col];
+        }
+    }
+    let mut x = vec![0.0_f64; n];
+    for i in (0..n).rev() {
+        let mut rhs = b[i];
+        for j in (i + 1)..n {
+            rhs -= a[i][j] * x[j];
+        }
+        let xi = rhs / a[i][i];
+        if !xi.is_finite() {
+            return None;
+        }
+        x[i] = xi;
+    }
+    Some(x)
+}
+
+fn optimize_pilot_mixture_masses(
+    k: usize,
+    min_component_mass: f64,
+    active_samples: &[(Wide, Vec<f64>)],
+) -> Result<Vec<f64>, QuadraticTiltError> {
+    if k == 0
+        || !min_component_mass.is_finite()
+        || min_component_mass <= 0.0
+        || (k as f64) * min_component_mass > 1.0 + 4.0 * f64::EPSILON
+    {
+        return Err(QuadraticTiltError::InvalidLoss);
+    }
+    let floor = min_component_mass.min(1.0 / (k as f64));
+    let uniform = project_lower_bounded_simplex(&vec![1.0 / (k as f64); k], floor);
+    if k == 1 || active_samples.is_empty() || 1.0 - (k as f64) * floor <= 2.0 * f64::EPSILON {
+        return Ok(uniform);
+    }
+
+    let max_exp2 = active_samples
+        .iter()
+        .map(|(w, _)| w.exp2)
+        .max()
+        .unwrap_or(0);
+    let mut samples = Vec::with_capacity(active_samples.len());
+    for (w, r) in active_samples {
+        let c = w.scale_exp2(-max_exp2).to_f64();
+        if !c.is_finite() || c < 0.0 {
+            return Err(QuadraticTiltError::NumericalFailure);
+        }
+        if c > 0.0 {
+            samples.push((c, r.as_slice()));
+        }
+    }
+    if samples.is_empty() {
+        return Ok(uniform);
+    }
+
+    let eval_f = |m: &[f64]| -> f64 {
+        samples
+            .iter()
+            .map(|&(c, r)| {
+                let d: f64 = m.iter().zip(r).map(|(&mj, &rj)| mj * rj).sum();
+                c / d
+            })
+            .sum()
+    };
+
+    let mut m = uniform;
+    for _ in 0..100 {
+        let mut f = 0.0_f64;
+        let mut g = vec![0.0_f64; k];
+        let mut h = vec![vec![0.0_f64; k]; k];
+        for &(c, r) in &samples {
+            let d: f64 = m.iter().zip(r).map(|(&mj, &rj)| mj * rj).sum();
+            let inv_d = 1.0 / d;
+            let c1 = c * inv_d;
+            let c2 = c1 * inv_d;
+            let c3 = 2.0 * c2 * inv_d;
+            f += c1;
+            for j in 0..k {
+                let rj = r[j];
+                if rj == 0.0 {
+                    continue;
+                }
+                g[j] -= c2 * rj;
+                let c3_rj = c3 * rj;
+                for l in j..k {
+                    h[j][l] += c3_rj * r[l];
+                }
+            }
+        }
+        if !f.is_finite() {
+            return Err(QuadraticTiltError::NumericalFailure);
+        }
+        for j in 0..k {
+            for l in 0..j {
+                h[j][l] = h[l][j];
+            }
+        }
+
+        let g_min = g.iter().copied().fold(f64::INFINITY, f64::min);
+        let gap: f64 = (0..k)
+            .map(|j| (m[j] - floor).max(0.0) * (g[j] - g_min).max(0.0))
+            .sum();
+        if gap <= 1e-13 * f.abs().max(1.0) {
+            break;
+        }
+
+        let g_tol = 1e-12 * g_min.abs().max(1.0);
+        let free: Vec<usize> = (0..k)
+            .filter(|&j| !(m[j] <= floor + 1e-14 && g[j] > g_min + g_tol))
+            .collect();
+
+        let newton_dir = if free.len() >= 2 {
+            let p = *free
+                .iter()
+                .max_by(|&&a, &&b| m[a].total_cmp(&m[b]))
+                .unwrap();
+            let vars: Vec<usize> = free.into_iter().filter(|&j| j != p).collect();
+            let r_dim = vars.len();
+            let mut rh_base = vec![vec![0.0_f64; r_dim]; r_dim];
+            let mut rg = vec![0.0_f64; r_dim];
+            let mut max_diag = 0.0_f64;
+            for (a_idx, &va) in vars.iter().enumerate() {
+                rg[a_idx] = -(g[va] - g[p]);
+                for (b_idx, &vb) in vars.iter().enumerate() {
+                    let val = h[va][vb] - h[va][p] - h[p][vb] + h[p][p];
+                    rh_base[a_idx][b_idx] = val;
+                    if a_idx == b_idx {
+                        max_diag = max_diag.max(val.abs());
+                    }
+                }
+            }
+            let mut reg = 1e-12 * max_diag.max(1.0);
+            let mut solved = None;
+            for _ in 0..8 {
+                let mut rh = rh_base.clone();
+                for (a_idx, row) in rh.iter_mut().enumerate() {
+                    row[a_idx] += reg;
+                }
+                if let Some(u) = solve_linear_system_in_place(rh, rg.clone()) {
+                    solved = Some(u);
+                    break;
+                }
+                reg *= 100.0;
+            }
+            solved.map(|u| {
+                let mut dm = vec![0.0_f64; k];
+                let mut sum_u = 0.0_f64;
+                for (&va, &ua) in vars.iter().zip(&u) {
+                    dm[va] = ua;
+                    sum_u += ua;
+                }
+                dm[p] = -sum_u;
+                dm
+            })
+        } else {
+            None
+        };
+
+        let mut accepted = false;
+        if let Some(dm) = newton_dir {
+            let mut alpha = 1.0_f64;
+            for _ in 0..45 {
+                let trial_in: Vec<f64> = (0..k).map(|j| m[j] + alpha * dm[j]).collect();
+                let m_cand = project_lower_bounded_simplex(&trial_in, floor);
+                let dir_deriv: f64 = (0..k).map(|j| g[j] * (m_cand[j] - m[j])).sum();
+                if dir_deriv < 0.0 {
+                    let f_cand = eval_f(&m_cand);
+                    if f_cand.is_finite() && f_cand <= f + 1e-4 * dir_deriv {
+                        let step = (0..k)
+                            .map(|j| (m_cand[j] - m[j]).abs())
+                            .fold(0.0_f64, f64::max);
+                        m = m_cand;
+                        accepted = step > 0.0;
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+        }
+        if !accepted {
+            let max_h = (0..k).map(|j| h[j][j]).fold(0.0_f64, f64::max).max(1.0);
+            let mut alpha = 1.0 / max_h;
+            let mut moved = false;
+            for _ in 0..50 {
+                let trial_in: Vec<f64> = (0..k).map(|j| m[j] - alpha * g[j]).collect();
+                let m_cand = project_lower_bounded_simplex(&trial_in, floor);
+                let dir_deriv: f64 = (0..k).map(|j| g[j] * (m_cand[j] - m[j])).sum();
+                if dir_deriv < 0.0 {
+                    let f_cand = eval_f(&m_cand);
+                    if f_cand.is_finite() && f_cand <= f + 1e-4 * dir_deriv {
+                        let step = (0..k)
+                            .map(|j| (m_cand[j] - m[j]).abs())
+                            .fold(0.0_f64, f64::max);
+                        m = m_cand;
+                        moved = step > 0.0;
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
+    Ok(project_lower_bounded_simplex(&m, floor))
+}
+
 impl GlassermanImportanceSamplingVaRSpec<f64> {
-    /// Prepare a proposal for `P(a Z + b Z² + σ ε + c > x)` with independent
-    /// standard normals. Requires b, σ ≥ 0 and x > c + b. The fixed threshold
-    /// ignores confidence and path count. Matching the tilted mean to x
-    /// minimizes the Chernoff bound, without guaranteeing minimum variance.
-    /// See [Glasserman, Heidelberger & Shahabuddin (2000)](https://doi.org/10.1287/mnsc.46.10.1349.12274).
-    pub fn try_quadratic_tilt(&self) -> Result<GaussianQuadraticTilt, QuadraticTiltError> {
+    fn tilt_at_threshold(&self, x: f64) -> Result<GaussianQuadraticTilt, QuadraticTiltError> {
         use QuadraticTiltError::*;
         let a = self.portfolio_linear_delta_exposure_a;
         let b = self.portfolio_quadratic_gamma_exposure_b;
         let sigma = self.idiosyncratic_noise_volatility_sigma_e;
         let c = self.constant_loss_drift_c0;
-        let x = self.tail_loss_threshold_x;
         if ![a, b, sigma, c, x].iter().all(|v| v.is_finite())
             || b < 0.
             || sigma < 0.
@@ -620,6 +1171,52 @@ impl GlassermanImportanceSamplingVaRSpec<f64> {
             psi_pp,
             w2_minus_u2,
         })
+    }
+
+    /// Prepare a proposal for `P(a Z + b Z² + σ ε + c > x)` with independent
+    /// standard normals. Requires b, σ ≥ 0 and x > c + b. The fixed threshold
+    /// ignores confidence and path count. Matching the tilted mean to x
+    /// minimizes the Chernoff bound, without guaranteeing minimum variance.
+    /// See [Glasserman, Heidelberger & Shahabuddin (2000)](https://doi.org/10.1287/mnsc.46.10.1349.12274).
+    pub fn try_quadratic_tilt(&self) -> Result<GaussianQuadraticTilt, QuadraticTiltError> {
+        self.tilt_at_threshold(self.tail_loss_threshold_x)
+    }
+
+    /// Invert `lugannani_rice_tail_probability() == 1 - confidence_alpha` on `(c + b, +∞)`
+    /// to obtain the automatic right-tail proxy quantile `x_α` without manual threshold tuning.
+    pub fn try_lugannani_rice_quantile(
+        &self,
+        confidence_alpha: f64,
+    ) -> Result<f64, QuadraticTiltError> {
+        use QuadraticTiltError::*;
+        let a = self.portfolio_linear_delta_exposure_a;
+        let b = self.portfolio_quadratic_gamma_exposure_b;
+        let sigma = self.idiosyncratic_noise_volatility_sigma_e;
+        let c = self.constant_loss_drift_c0;
+        if ![a, b, sigma, c].iter().all(|v| v.is_finite())
+            || b < 0.
+            || sigma < 0.
+            || (a == 0. && b == 0. && sigma == 0.)
+        {
+            return Err(InvalidLoss);
+        }
+        let [aw, bw, sw, cw] = [a, b, sigma, c].map(Wide::from_f64);
+        let mu_q = cw + bw;
+        let kappa2 = aw * aw + bw * bw * 2. + sw * sw;
+        let kappa3 = aw * aw * bw * 6. + bw * bw * bw * 8.;
+        solve_lugannani_rice_quantile(confidence_alpha, mu_q, kappa2, kappa3, None, |x| {
+            self.tilt_at_threshold(x)?.lugannani_rice_tail_probability()
+        })
+    }
+
+    /// Solve for the Lugannani–Rice proxy quantile `x_α` at `confidence_alpha` and return
+    /// the corresponding confidence-pitched saddlepoint tilt directly.
+    pub fn try_quadratic_tilt_for_confidence(
+        &self,
+        confidence_alpha: f64,
+    ) -> Result<GaussianQuadraticTilt, QuadraticTiltError> {
+        let x = self.try_lugannani_rice_quantile(confidence_alpha)?;
+        self.tilt_at_threshold(x)
     }
 }
 
@@ -989,6 +1586,109 @@ impl GaussianQuadraticMixture {
         }
         compute_importance_var_es(confidence_alpha, ci_z_score, shocks.len(), atoms)
             .map_err(E::from)
+    }
+
+    /// Minimize the globally convex random-component MIS second moment
+    /// `M_2(m) = E_P[y(X)^2 / sum_j m_j r_j(X)]` on `{m_j >= min_component_mass, sum_j m_j = 1}`
+    /// from pilot draws `(candidate_index, z, eps)` using active-set projected Newton + Armijo search.
+    /// Requires at least one original-law (`None`) defensive candidate.
+    pub fn try_optimize_component_masses<E: From<QuadraticTiltError>>(
+        candidates: &[Option<GaussianQuadraticTilt>],
+        min_component_mass: f64,
+        pilot_draws: &[(usize, f64, f64)],
+        mut payoff: impl FnMut(f64, f64) -> Result<f64, E>,
+    ) -> Result<(Self, Vec<f64>), E> {
+        let k = candidates.len();
+        if k == 0
+            || !candidates.iter().any(Option::is_none)
+            || !min_component_mass.is_finite()
+            || min_component_mass <= 0.0
+            || (k as f64) * min_component_mass > 1.0 + 4.0 * f64::EPSILON
+        {
+            return Err(QuadraticTiltError::InvalidLoss.into());
+        }
+        if pilot_draws.is_empty() {
+            return Err(QuadraticTiltError::InvalidDraw.into());
+        }
+        let uniform_specs: Vec<(f64, Option<GaussianQuadraticTilt>)> =
+            candidates.iter().map(|&c| (1.0, c)).collect();
+        let base_mix = Self::from_components(&uniform_specs).map_err(E::from)?;
+
+        let mut counts = vec![0_usize; k];
+        for &(index, z, eps) in pilot_draws {
+            if index >= k || !z.is_finite() || !eps.is_finite() {
+                return Err(QuadraticTiltError::InvalidDraw.into());
+            }
+            counts[index] += 1;
+        }
+        let inv_n = 1.0 / (pilot_draws.len() as f64);
+        let pi_w: Vec<Wide> = counts
+            .iter()
+            .map(|&c| Wide::from_f64((c as f64) * inv_n))
+            .collect();
+        let one = Wide::from_f64(1.0);
+
+        let mut active_samples = Vec::new();
+        for &(index, z, eps) in pilot_draws {
+            let (z_w, eps_w) = (Wide::from_f64(z), Wide::from_f64(eps));
+            let (factor_w, noise_w) = base_mix.component_coordinates(index, z_w, eps_w);
+            let factor = factor_w.to_f64();
+            let noise = noise_w.to_f64();
+            if !factor.is_finite() || !noise.is_finite() {
+                return Err(QuadraticTiltError::NumericalFailure.into());
+            }
+            let y = payoff(factor, noise)?;
+            if !y.is_finite() {
+                return Err(QuadraticTiltError::NumericalFailure.into());
+            }
+            if y == 0.0 {
+                continue;
+            }
+            let sample = base_mix
+                .with_log_densities(index, z_w, eps_w, |us, u_max| {
+                    let mut r_f64 = Vec::with_capacity(k);
+                    let mut pi_denom = Wide::ZERO;
+                    for (j, &u_j) in us.iter().enumerate() {
+                        let diff = u_j - u_max;
+                        let r_w = if diff.is_zero() {
+                            one
+                        } else {
+                            scaled_exp(diff)
+                        };
+                        let rf = r_w.to_f64();
+                        if !rf.is_finite() || rf < 0.0 {
+                            return Err(QuadraticTiltError::NumericalFailure);
+                        }
+                        r_f64.push(rf);
+                        if counts[j] > 0 {
+                            pi_denom = pi_denom + pi_w[j] * r_w;
+                        }
+                    }
+                    if pi_denom.is_zero() || !pi_denom.hi.is_finite() || pi_denom.hi <= 0.0 {
+                        return Err(QuadraticTiltError::NumericalFailure);
+                    }
+                    let y_w = Wide::from_f64(y);
+                    let w_c = ((y_w * y_w) / pi_denom) * scaled_exp(-u_max * 2.0);
+                    if !w_c.hi.is_finite() || w_c.hi < 0.0 {
+                        return Err(QuadraticTiltError::NumericalFailure);
+                    }
+                    Ok((w_c, r_f64))
+                })
+                .map_err(E::from)?;
+            if !sample.0.is_zero() {
+                active_samples.push(sample);
+            }
+        }
+
+        let masses = optimize_pilot_mixture_masses(k, min_component_mass, &active_samples)
+            .map_err(E::from)?;
+        let opt_specs: Vec<(f64, Option<GaussianQuadraticTilt>)> = masses
+            .iter()
+            .copied()
+            .zip(candidates.iter().copied())
+            .collect();
+        let opt_mix = Self::from_components(&opt_specs).map_err(E::from)?;
+        Ok((opt_mix, masses))
     }
 }
 
@@ -1466,114 +2166,31 @@ fn bisect_positive_root(
     }
 }
 
-impl MultiFactorQuadraticLossSpec {
-    /// Construct a diagonal multi-factor quadratic loss specification.
-    pub fn from_diagonal(
-        constant_drift_c0: f64,
-        linear_delta: Vec<f64>,
-        eigen_gamma: Vec<f64>,
-        noise_volatility: f64,
+struct PreparedMultiFactorSpec {
+    basis: Option<Vec<Vec<f64>>>,
+    eigenvalues: Vec<Wide>,
+    eigen_delta: Vec<Wide>,
+    sigma: Wide,
+    c0: Wide,
+}
+
+impl PreparedMultiFactorSpec {
+    fn tilt_at_threshold(
+        &self,
         threshold: f64,
-    ) -> Result<Self, QuadraticTiltError> {
-        let d = linear_delta.len();
-        if d == 0 || eigen_gamma.len() != d {
-            return Err(QuadraticTiltError::InvalidLoss);
-        }
-        let mut quadratic_gamma = vec![vec![0.0; d]; d];
-        for (i, &lam) in eigen_gamma.iter().enumerate() {
-            quadratic_gamma[i][i] = lam;
-        }
-        Ok(Self {
-            constant_drift_c0,
-            linear_delta,
-            quadratic_gamma,
-            noise_volatility,
-            threshold,
-        })
-    }
-
-    /// Solve the exact multi-factor saddlepoint equation for arbitrary symmetric
-    /// (including indefinite and purely concave) `quadratic_gamma`.
-    pub fn try_quadratic_tilt(&self) -> Result<MultiFactorQuadraticTilt, QuadraticTiltError> {
+    ) -> Result<MultiFactorQuadraticTilt, QuadraticTiltError> {
         use QuadraticTiltError::*;
-        let d = self.linear_delta.len();
-        if d == 0
-            || self.quadratic_gamma.len() != d
-            || self.quadratic_gamma.iter().any(|row| row.len() != d)
-            || ![
-                self.constant_drift_c0,
-                self.noise_volatility,
-                self.threshold,
-            ]
-            .iter()
-            .all(|v| v.is_finite())
-            || self.noise_volatility < 0.0
-            || self.linear_delta.iter().any(|v| !v.is_finite())
-            || self
-                .quadratic_gamma
-                .iter()
-                .flatten()
-                .any(|v| !v.is_finite())
-        {
+        if !threshold.is_finite() {
             return Err(InvalidLoss);
         }
-        let mut is_diagonal = true;
-        let mut has_nonzero_gamma = false;
-        for i in 0..d {
-            if self.quadratic_gamma[i][i] != 0.0 {
-                has_nonzero_gamma = true;
-            }
-            for j in (i + 1)..d {
-                let bij = self.quadratic_gamma[i][j];
-                if bij != self.quadratic_gamma[j][i] {
-                    return Err(InvalidLoss);
-                }
-                if bij != 0.0 {
-                    is_diagonal = false;
-                    has_nonzero_gamma = true;
-                }
-            }
-        }
-        if self.noise_volatility == 0.0
-            && !has_nonzero_gamma
-            && self.linear_delta.iter().all(|&v| v == 0.0)
-        {
-            return Err(InvalidLoss);
-        }
-
-        let (basis, eigenvalues, eigen_delta) = if is_diagonal {
-            let eigenvalues = (0..d)
-                .map(|i| Wide::from_f64(self.quadratic_gamma[i][i]))
-                .collect::<Vec<_>>();
-            let eigen_delta = self
-                .linear_delta
-                .iter()
-                .copied()
-                .map(Wide::from_f64)
-                .collect::<Vec<_>>();
-            (None, eigenvalues, eigen_delta)
-        } else {
-            let (eigenvalues, u) = jacobi_symmetric_eigen(&self.quadratic_gamma)?;
-            let mut proj = Vec::with_capacity(d);
-            let eigen_delta = (0..d)
-                .map(|k| {
-                    proj.clear();
-                    for (u_row, &a_r) in u.iter().zip(&self.linear_delta) {
-                        proj.push(Wide::from_f64(u_row[k]) * Wide::from_f64(a_r));
-                    }
-                    wide_sum(&mut proj)
-                })
-                .collect();
-            (Some(u), eigenvalues, eigen_delta)
-        };
-
-        let sigma = Wide::from_f64(self.noise_volatility);
-        let c0 = Wide::from_f64(self.constant_drift_c0);
-        let threshold = Wide::from_f64(self.threshold);
+        let d = self.eigenvalues.len();
+        let sigma = self.sigma;
+        let c0 = self.c0;
+        let threshold = Wide::from_f64(threshold);
         let mut target_terms = Vec::with_capacity(d + 2);
         target_terms.push(threshold);
         target_terms.push(-c0);
-        for &lam in &eigenvalues {
+        for &lam in &self.eigenvalues {
             target_terms.push(-lam);
         }
         let target = wide_sum(&mut target_terms);
@@ -1583,8 +2200,8 @@ impl MultiFactorQuadraticLossSpec {
 
         let one = Wide::from_f64(1.);
         let s2 = sigma * sigma;
-        let a_sq: Vec<Wide> = eigen_delta.iter().map(|&a| a * a).collect();
-        let two_lam_sq: Vec<Wide> = eigenvalues.iter().map(|&l| l * l * 2.).collect();
+        let a_sq: Vec<Wide> = self.eigen_delta.iter().map(|&a| a * a).collect();
+        let two_lam_sq: Vec<Wide> = self.eigenvalues.iter().map(|&l| l * l * 2.).collect();
         let mut slope0 = s2;
         for k in 0..d {
             slope0 = slope0 + a_sq[k] + two_lam_sq[k];
@@ -1593,15 +2210,16 @@ impl MultiFactorQuadraticLossSpec {
 
         let mut max_idx = 0;
         for k in 1..d {
-            if (eigenvalues[k] - eigenvalues[max_idx]).hi > 0. {
+            if (self.eigenvalues[k] - self.eigenvalues[max_idx]).hi > 0. {
                 max_idx = k;
             }
         }
-        let lambda_max = eigenvalues[max_idx];
+        let lambda_max = self.eigenvalues[max_idx];
 
         let (theta, u_vec, v_vec) = if lambda_max.hi > 0. {
             // Case A: right pole at theta_max = 1 / (2 * lambda_max).
-            let deltas: Vec<Wide> = eigenvalues
+            let deltas: Vec<Wide> = self
+                .eigenvalues
                 .iter()
                 .map(|&lam| {
                     if lam == lambda_max {
@@ -1642,18 +2260,19 @@ impl MultiFactorQuadraticLossSpec {
                 }
             }
             (theta, u_vec, v_vec)
-        } else if eigenvalues.iter().all(|l| l.is_zero()) {
+        } else if self.eigenvalues.iter().all(|l| l.is_zero()) {
             // Pure linear Gaussian fast-path.
             let theta = seed;
             (theta, vec![theta; d], vec![one; d])
         } else {
             // Case B: all eigenvalues <= 0, no right pole (theta in (0, +inf)).
-            let abs_lams: Vec<Wide> = eigenvalues
+            let abs_lams: Vec<Wide> = self
+                .eigenvalues
                 .iter()
                 .map(|&l| if l.is_zero() { Wide::ZERO } else { -l })
                 .collect();
-            let bounded_support =
-                s2.is_zero() && (0..d).all(|k| !abs_lams[k].is_zero() || eigen_delta[k].is_zero());
+            let bounded_support = s2.is_zero()
+                && (0..d).all(|k| !abs_lams[k].is_zero() || self.eigen_delta[k].is_zero());
             let headroom = if bounded_support {
                 let mut max_excess = Wide::ZERO;
                 for k in 0..d {
@@ -1730,9 +2349,9 @@ impl MultiFactorQuadraticLossSpec {
         for k in 0..d {
             let u_k = u_vec[k];
             let v_k = v_vec[k];
-            let mean_k = eigen_delta[k] * u_k;
+            let mean_k = self.eigen_delta[k] * u_k;
             let sd_k = wide_sqrt(v_k);
-            let t_k = eigenvalues[k] * u_k;
+            let t_k = self.eigenvalues[k] * u_k;
             let log_sd_k = if t_k.to_f64() > -0.25 {
                 scaled_ln_1p(t_k * 2.) * 0.5
             } else {
@@ -1752,8 +2371,8 @@ impl MultiFactorQuadraticLossSpec {
             eigen_std_devs.push(sd_k);
             log_eigen_std_devs.push(log_sd_k);
             t_vec.push(t_k);
-            excess_linear.push(eigen_delta[k] * v_k * sd_k);
-            excess_quad.push(eigenvalues[k] * v_k);
+            excess_linear.push(self.eigen_delta[k] * v_k * sd_k);
+            excess_quad.push(self.eigenvalues[k] * v_k);
         }
 
         let rate_i = mean_sq_sum * 0.5 + trace_sum;
@@ -1765,7 +2384,7 @@ impl MultiFactorQuadraticLossSpec {
         }
 
         Ok(MultiFactorQuadraticTilt {
-            basis,
+            basis: self.basis.clone(),
             theta,
             eigen_means,
             eigen_std_devs,
@@ -1780,6 +2399,197 @@ impl MultiFactorQuadraticLossSpec {
             psi_pp,
             w2_minus_u2,
         })
+    }
+
+    fn quantile(&self, confidence_alpha: f64) -> Result<f64, QuadraticTiltError> {
+        let d = self.eigenvalues.len();
+        let mut mu_terms = Vec::with_capacity(d + 1);
+        mu_terms.push(self.c0);
+        for &lam in &self.eigenvalues {
+            mu_terms.push(lam);
+        }
+        let mu_q = wide_sum(&mut mu_terms);
+
+        let s2 = self.sigma * self.sigma;
+        let mut k2_terms = Vec::with_capacity(2 * d + 1);
+        k2_terms.push(s2);
+        let mut k3_terms = Vec::with_capacity(2 * d);
+        let mut has_pos_lam = false;
+        let mut has_neg_lam = false;
+        for k in 0..d {
+            let a = self.eigen_delta[k];
+            let lam = self.eigenvalues[k];
+            let a2 = a * a;
+            let lam2 = lam * lam;
+            k2_terms.push(a2);
+            k2_terms.push(lam2 * 2.);
+            k3_terms.push(a2 * lam * 6.);
+            k3_terms.push(lam2 * lam * 8.);
+            if lam.hi > 0. {
+                has_pos_lam = true;
+            } else if lam.hi < 0. {
+                has_neg_lam = true;
+            }
+        }
+        let kappa2 = wide_sum(&mut k2_terms);
+        let kappa3 = wide_sum(&mut k3_terms);
+
+        let max_excess = if !has_pos_lam
+            && has_neg_lam
+            && s2.is_zero()
+            && (0..d).all(|k| !self.eigenvalues[k].is_zero() || self.eigen_delta[k].is_zero())
+        {
+            let mut me_terms = Vec::with_capacity(2 * d);
+            for k in 0..d {
+                let lam = self.eigenvalues[k];
+                if !lam.is_zero() {
+                    let al = -lam;
+                    let a2 = self.eigen_delta[k] * self.eigen_delta[k];
+                    me_terms.push(al);
+                    me_terms.push(a2 / (al * 4.));
+                }
+            }
+            Some(wide_sum(&mut me_terms))
+        } else {
+            None
+        };
+
+        solve_lugannani_rice_quantile(confidence_alpha, mu_q, kappa2, kappa3, max_excess, |x| {
+            self.tilt_at_threshold(x)?.lugannani_rice_tail_probability()
+        })
+    }
+}
+
+impl MultiFactorQuadraticLossSpec {
+    /// Construct a diagonal multi-factor quadratic loss specification.
+    pub fn from_diagonal(
+        constant_drift_c0: f64,
+        linear_delta: Vec<f64>,
+        eigen_gamma: Vec<f64>,
+        noise_volatility: f64,
+        threshold: f64,
+    ) -> Result<Self, QuadraticTiltError> {
+        let d = linear_delta.len();
+        if d == 0 || eigen_gamma.len() != d {
+            return Err(QuadraticTiltError::InvalidLoss);
+        }
+        let mut quadratic_gamma = vec![vec![0.0; d]; d];
+        for (i, &lam) in eigen_gamma.iter().enumerate() {
+            quadratic_gamma[i][i] = lam;
+        }
+        Ok(Self {
+            constant_drift_c0,
+            linear_delta,
+            quadratic_gamma,
+            noise_volatility,
+            threshold,
+        })
+    }
+
+    fn prepare(&self) -> Result<PreparedMultiFactorSpec, QuadraticTiltError> {
+        use QuadraticTiltError::*;
+        let d = self.linear_delta.len();
+        if d == 0
+            || self.quadratic_gamma.len() != d
+            || self.quadratic_gamma.iter().any(|row| row.len() != d)
+            || !self.constant_drift_c0.is_finite()
+            || !self.noise_volatility.is_finite()
+            || self.noise_volatility < 0.0
+            || self.linear_delta.iter().any(|v| !v.is_finite())
+            || self
+                .quadratic_gamma
+                .iter()
+                .flatten()
+                .any(|v| !v.is_finite())
+        {
+            return Err(InvalidLoss);
+        }
+        let mut is_diagonal = true;
+        let mut has_nonzero_gamma = false;
+        for i in 0..d {
+            if self.quadratic_gamma[i][i] != 0.0 {
+                has_nonzero_gamma = true;
+            }
+            for j in (i + 1)..d {
+                let bij = self.quadratic_gamma[i][j];
+                if bij != self.quadratic_gamma[j][i] {
+                    return Err(InvalidLoss);
+                }
+                if bij != 0.0 {
+                    is_diagonal = false;
+                    has_nonzero_gamma = true;
+                }
+            }
+        }
+        if self.noise_volatility == 0.0
+            && !has_nonzero_gamma
+            && self.linear_delta.iter().all(|&v| v == 0.0)
+        {
+            return Err(InvalidLoss);
+        }
+
+        let (basis, eigenvalues, eigen_delta) = if is_diagonal {
+            let eigenvalues = (0..d)
+                .map(|i| Wide::from_f64(self.quadratic_gamma[i][i]))
+                .collect::<Vec<_>>();
+            let eigen_delta = self
+                .linear_delta
+                .iter()
+                .copied()
+                .map(Wide::from_f64)
+                .collect::<Vec<_>>();
+            (None, eigenvalues, eigen_delta)
+        } else {
+            let (eigenvalues, u) = jacobi_symmetric_eigen(&self.quadratic_gamma)?;
+            let mut proj = Vec::with_capacity(d);
+            let eigen_delta = (0..d)
+                .map(|k| {
+                    proj.clear();
+                    for (u_row, &a_r) in u.iter().zip(&self.linear_delta) {
+                        proj.push(Wide::from_f64(u_row[k]) * Wide::from_f64(a_r));
+                    }
+                    wide_sum(&mut proj)
+                })
+                .collect();
+            (Some(u), eigenvalues, eigen_delta)
+        };
+
+        Ok(PreparedMultiFactorSpec {
+            basis,
+            eigenvalues,
+            eigen_delta,
+            sigma: Wide::from_f64(self.noise_volatility),
+            c0: Wide::from_f64(self.constant_drift_c0),
+        })
+    }
+
+    /// Solve the exact multi-factor saddlepoint equation for arbitrary symmetric
+    /// (including indefinite and purely concave) `quadratic_gamma`.
+    pub fn try_quadratic_tilt(&self) -> Result<MultiFactorQuadraticTilt, QuadraticTiltError> {
+        if !self.threshold.is_finite() {
+            return Err(QuadraticTiltError::InvalidLoss);
+        }
+        self.prepare()?.tilt_at_threshold(self.threshold)
+    }
+
+    /// Invert `lugannani_rice_tail_probability() == 1 - confidence_alpha` on `(c_0 + tr(B), Q_max)`
+    /// to obtain the automatic right-tail proxy quantile `x_α` without manual threshold tuning.
+    pub fn try_lugannani_rice_quantile(
+        &self,
+        confidence_alpha: f64,
+    ) -> Result<f64, QuadraticTiltError> {
+        self.prepare()?.quantile(confidence_alpha)
+    }
+
+    /// Solve for the Lugannani–Rice proxy quantile `x_α` at `confidence_alpha` and return
+    /// the corresponding confidence-pitched multi-factor saddlepoint tilt directly.
+    pub fn try_quadratic_tilt_for_confidence(
+        &self,
+        confidence_alpha: f64,
+    ) -> Result<MultiFactorQuadraticTilt, QuadraticTiltError> {
+        let prep = self.prepare()?;
+        let x = prep.quantile(confidence_alpha)?;
+        prep.tilt_at_threshold(x)
     }
 }
 
@@ -2214,6 +3024,116 @@ impl MultiFactorQuadraticMixture {
         }
         compute_importance_var_es(confidence_alpha, ci_z_score, shocks.len(), atoms)
             .map_err(E::from)
+    }
+
+    /// Minimize the globally convex random-component MIS second moment
+    /// `M_2(m) = E_P[y(X)^2 / sum_j m_j r_j(X)]` on `{m_j >= min_component_mass, sum_j m_j = 1}`
+    /// from multi-factor pilot draws `(candidate_index, z, eps)` using active-set projected
+    /// Newton + Armijo search. Requires at least one original-law (`None`) defensive candidate.
+    pub fn try_optimize_component_masses<E: From<QuadraticTiltError>>(
+        dimension: usize,
+        candidates: &[Option<MultiFactorQuadraticTilt>],
+        min_component_mass: f64,
+        pilot_draws: &[(usize, &[f64], f64)],
+        mut payoff: impl FnMut(&[f64], f64) -> Result<f64, E>,
+    ) -> Result<(Self, Vec<f64>), E> {
+        let k = candidates.len();
+        if dimension == 0
+            || k == 0
+            || !candidates.iter().any(Option::is_none)
+            || !min_component_mass.is_finite()
+            || min_component_mass <= 0.0
+            || (k as f64) * min_component_mass > 1.0 + 4.0 * f64::EPSILON
+        {
+            return Err(QuadraticTiltError::InvalidLoss.into());
+        }
+        let uniform_specs: Vec<(f64, Option<MultiFactorQuadraticTilt>)> =
+            candidates.iter().map(|c| (1.0, c.clone())).collect();
+        let base_mix = Self::from_components(dimension, &uniform_specs).map_err(E::from)?;
+        if pilot_draws.is_empty() {
+            return Err(QuadraticTiltError::InvalidDraw.into());
+        }
+
+        let mut counts = vec![0_usize; k];
+        for &(index, z, eps) in pilot_draws {
+            if index >= k
+                || z.len() != dimension
+                || !z.iter().all(|v| v.is_finite())
+                || !eps.is_finite()
+            {
+                return Err(QuadraticTiltError::InvalidDraw.into());
+            }
+            counts[index] += 1;
+        }
+        let inv_n = 1.0 / (pilot_draws.len() as f64);
+        let pi_w: Vec<Wide> = counts
+            .iter()
+            .map(|&c| Wide::from_f64((c as f64) * inv_n))
+            .collect();
+        let one = Wide::from_f64(1.0);
+
+        let mut active_samples = Vec::new();
+        for &(index, z, eps) in pilot_draws {
+            let z_w: Vec<Wide> = z.iter().copied().map(Wide::from_f64).collect();
+            let eps_w = Wide::from_f64(eps);
+            let (factors_w, noise_w) = base_mix.component_coordinates(index, &z_w, eps_w);
+            let factors: Vec<f64> = factors_w.iter().copied().map(Wide::to_f64).collect();
+            let noise = noise_w.to_f64();
+            if !factors.iter().all(|v| v.is_finite()) || !noise.is_finite() {
+                return Err(QuadraticTiltError::NumericalFailure.into());
+            }
+            let y = payoff(&factors, noise)?;
+            if !y.is_finite() {
+                return Err(QuadraticTiltError::NumericalFailure.into());
+            }
+            if y == 0.0 {
+                continue;
+            }
+            let sample = base_mix
+                .with_log_densities(index, &z_w, eps_w, &factors_w, |us, u_max| {
+                    let mut r_f64 = Vec::with_capacity(k);
+                    let mut pi_denom = Wide::ZERO;
+                    for (j, &u_j) in us.iter().enumerate() {
+                        let diff = u_j - u_max;
+                        let r_w = if diff.is_zero() {
+                            one
+                        } else {
+                            scaled_exp(diff)
+                        };
+                        let rf = r_w.to_f64();
+                        if !rf.is_finite() || rf < 0.0 {
+                            return Err(QuadraticTiltError::NumericalFailure);
+                        }
+                        r_f64.push(rf);
+                        if counts[j] > 0 {
+                            pi_denom = pi_denom + pi_w[j] * r_w;
+                        }
+                    }
+                    if pi_denom.is_zero() || !pi_denom.hi.is_finite() || pi_denom.hi <= 0.0 {
+                        return Err(QuadraticTiltError::NumericalFailure);
+                    }
+                    let y_w = Wide::from_f64(y);
+                    let w_c = ((y_w * y_w) / pi_denom) * scaled_exp(-u_max * 2.0);
+                    if !w_c.hi.is_finite() || w_c.hi < 0.0 {
+                        return Err(QuadraticTiltError::NumericalFailure);
+                    }
+                    Ok((w_c, r_f64))
+                })
+                .map_err(E::from)?;
+            if !sample.0.is_zero() {
+                active_samples.push(sample);
+            }
+        }
+
+        let masses = optimize_pilot_mixture_masses(k, min_component_mass, &active_samples)
+            .map_err(E::from)?;
+        let opt_specs: Vec<(f64, Option<MultiFactorQuadraticTilt>)> = masses
+            .iter()
+            .copied()
+            .zip(candidates.iter().cloned())
+            .collect();
+        let opt_mix = Self::from_components(dimension, &opt_specs).map_err(E::from)?;
+        Ok((opt_mix, masses))
     }
 }
 

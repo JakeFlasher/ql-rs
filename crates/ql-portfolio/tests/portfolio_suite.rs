@@ -2353,6 +2353,424 @@ mod risk_measures_suite {
     }
 
     #[test]
+    fn lugannani_rice_quantile_inversion_and_confidence_pitched_tilts() {
+        use ql_math::inv_norm_cdf_f64;
+
+        // 1. Scalar 1D vs MultiFactor d=1 ULP parity and exact round-trip across cash scales.
+        for scale in [1.0, 1e-150, 1e150] {
+            let s_spec = quadratic(1.2 * scale, 0.18 * scale, 0.35 * scale, 0.0, -0.4 * scale);
+            let m_spec = MultiFactorQuadraticLossSpec::from_diagonal(
+                -0.4 * scale,
+                vec![1.2 * scale],
+                vec![0.18 * scale],
+                0.35 * scale,
+                0.0,
+            )
+            .unwrap();
+            for alpha in [0.75, 0.95, 0.99, 0.999, 0.999_999, 1.0 - 1e-12] {
+                let p_target = 1.0 - alpha;
+                let xs = s_spec.try_lugannani_rice_quantile(alpha).unwrap();
+                let xm = m_spec.try_lugannani_rice_quantile(alpha).unwrap();
+                assert_within_ulps(xm, xs, 4, "quantile_1d_parity");
+
+                let ts = s_spec.try_quadratic_tilt_for_confidence(alpha).unwrap();
+                let tm = m_spec.try_quadratic_tilt_for_confidence(alpha).unwrap();
+                let ps = ts.lugannani_rice_tail_probability().unwrap();
+                let pm = tm.lugannani_rice_tail_probability().unwrap();
+                assert!(
+                    (ps - p_target).abs() / p_target < 1e-12,
+                    "scale={scale} alpha={alpha}: ps={ps:.16e} target={p_target:.16e}"
+                );
+                assert!((pm - p_target).abs() / p_target < 1e-12);
+            }
+        }
+
+        // 2. Pure linear Gaussian recovers exact c0 + sigma_Q * Phi^{-1}(alpha).
+        let lin_1d = quadratic(0.8, 0.0, 0.6, -999.0, 2.5); // sigma_Q = 1.0, threshold ignored
+        for alpha in [0.55, 0.90, 0.99, 0.9999, 1.0 - 1e-14] {
+            let x = lin_1d.try_lugannani_rice_quantile(alpha).unwrap();
+            let exact = 2.5 - inv_norm_cdf_f64(1.0 - alpha);
+            assert!(
+                (x - exact).abs() < 1e-9,
+                "alpha={alpha}: x={x:.15} exact={exact:.15}"
+            );
+            let t = lin_1d.try_quadratic_tilt_for_confidence(alpha).unwrap();
+            assert!(
+                (t.lugannani_rice_tail_probability().unwrap() / (1.0 - alpha) - 1.0).abs() < 1e-13
+            );
+        }
+
+        // 3. 3D rotated symmetric-indefinite multi-factor form and 2D purely-concave bounded form.
+        let rot_indef = MultiFactorQuadraticLossSpec {
+            constant_drift_c0: 0.25,
+            linear_delta: vec![0.9, -0.4, 0.3],
+            quadratic_gamma: vec![
+                vec![0.20, 0.08, -0.05],
+                vec![0.08, -0.14, 0.06],
+                vec![-0.05, 0.06, 0.05],
+            ],
+            noise_volatility: 0.25,
+            threshold: 0.0, // uncalibrated placeholder ignored by confidence solver
+        };
+        for alpha in [0.80, 0.99, 0.9999, 1.0 - 1e-11] {
+            let x = rot_indef.try_lugannani_rice_quantile(alpha).unwrap();
+            let tilt = rot_indef.try_quadratic_tilt_for_confidence(alpha).unwrap();
+            let p_lr = tilt.lugannani_rice_tail_probability().unwrap();
+            assert!(
+                (p_lr / (1.0 - alpha) - 1.0).abs() < 1e-12,
+                "rot_indef alpha={alpha}: x={x:.12} p_lr={p_lr:.16e}"
+            );
+        }
+
+        // Purely-concave bounded upper support: Q(Z) = 1.0 + 1.2*Z0 - 0.3*Z0^2 + 0.8*Z1 - 0.2*Z1^2.
+        // Mean mu_Q = 1.0 - 0.5 = 0.5; maximum Q_max = 1.0 + 1.44/1.2 + 0.64/0.8 = 3.0.
+        let bounded_concave = MultiFactorQuadraticLossSpec::from_diagonal(
+            1.0,
+            vec![1.2, 0.8],
+            vec![-0.3, -0.2],
+            0.0,
+            0.0,
+        )
+        .unwrap();
+        for alpha in [0.60, 0.95, 0.999, 0.999_999, 1.0 - 1e-12] {
+            let p_target = 1.0 - alpha;
+            let x = bounded_concave.try_lugannani_rice_quantile(alpha).unwrap();
+            assert!(x > 0.5 && x < 3.0, "bounded x={x} must lie in (0.5, 3.0)");
+            let tilt = bounded_concave
+                .try_quadratic_tilt_for_confidence(alpha)
+                .unwrap();
+            let p_lr = tilt.lugannani_rice_tail_probability().unwrap();
+            if alpha <= 0.999_999 {
+                assert!(
+                    (p_lr / p_target - 1.0).abs() < 1e-11,
+                    "bounded alpha={alpha}: x={x:.14} p_lr={p_lr:.16e}"
+                );
+            }
+            // Exact 1-ULP root bracketing in x (at 1 - 1e-12, 3.0 - x ~ 2.5e-11 leaves 18 bits).
+            let mut s_lo = bounded_concave.clone();
+            s_lo.threshold = x.next_down();
+            let p_lo = s_lo
+                .try_quadratic_tilt()
+                .unwrap()
+                .lugannani_rice_tail_probability()
+                .unwrap();
+            let mut s_hi = bounded_concave.clone();
+            s_hi.threshold = x.next_up();
+            let p_hi = s_hi
+                .try_quadratic_tilt()
+                .unwrap()
+                .lugannani_rice_tail_probability()
+                .unwrap();
+            assert!(
+                p_lo >= p_target && p_target >= p_hi,
+                "1-ULP bracket failed at alpha={alpha}: p_lo={p_lo:.16e} target={p_target:.16e} p_hi={p_hi:.16e}"
+            );
+        }
+
+        // 4. Error contracts: invalid alpha, quantile below mean (1 - alpha >= P_LR(mu_Q^+)), bad spec.
+        for bad_alpha in [0.0, 1.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                lin_1d.try_lugannani_rice_quantile(bad_alpha),
+                Err(QuadraticTiltError::InvalidLoss)
+            );
+            assert_eq!(
+                rot_indef.try_quadratic_tilt_for_confidence(bad_alpha),
+                Err(QuadraticTiltError::InvalidLoss)
+            );
+        }
+        // Pure chi^2_1 (a = 0, b = 1, sigma = 0) has skewness sqrt(8) -> P_LR(1^+) = 0.31194 < 0.40,
+        // so alpha = 0.60 (p_target = 0.40) lies below the mean and is rejected cleanly.
+        let pure_chi2 = quadratic(0.0, 1.0, 0.0, 0.0, 0.0);
+        assert_eq!(
+            pure_chi2.try_lugannani_rice_quantile(0.60),
+            Err(QuadraticTiltError::InvalidLoss)
+        );
+        assert!(pure_chi2.try_lugannani_rice_quantile(0.95).is_ok());
+    }
+
+    #[test]
+    fn pilot_mixture_mass_optimization_kkt_and_variance_reduction() {
+        use ql_math::PhiloxRng;
+        let rng = PhiloxRng::new(909);
+
+        // 1. 1D GaussianQuadraticMixture vs d=1 MultiFactorQuadraticMixture parity & KKT optimality.
+        let s_tilt_hi = quadratic(1.0, 0.15, 0.25, 0.0, 0.0)
+            .try_quadratic_tilt_for_confidence(0.999)
+            .unwrap();
+        let s_tilt_mid = quadratic(1.0, 0.15, 0.25, 0.0, 0.0)
+            .try_quadratic_tilt_for_confidence(0.97)
+            .unwrap();
+        let m_tilt_hi =
+            MultiFactorQuadraticLossSpec::from_diagonal(0.0, vec![1.0], vec![0.15], 0.25, 0.0)
+                .unwrap()
+                .try_quadratic_tilt_for_confidence(0.999)
+                .unwrap();
+        let m_tilt_mid =
+            MultiFactorQuadraticLossSpec::from_diagonal(0.0, vec![1.0], vec![0.15], 0.25, 0.0)
+                .unwrap()
+                .try_quadratic_tilt_for_confidence(0.97)
+                .unwrap();
+
+        let s_cands = [None, Some(s_tilt_mid), Some(s_tilt_hi)];
+        let m_cands = [None, Some(m_tilt_mid), Some(m_tilt_hi)];
+
+        let pilot_1d: Vec<(usize, f64, f64)> = (0..768_u32)
+            .map(|i| {
+                let [z, e, _, _] = rng.normal4(0, i);
+                ((i as usize) % 3, z, e)
+            })
+            .collect();
+        let z_1d: Vec<[f64; 1]> = pilot_1d.iter().map(|&(_, z, _)| [z]).collect();
+        let pilot_md: Vec<(usize, &[f64], f64)> = z_1d
+            .iter()
+            .zip(&pilot_1d)
+            .map(|(zv, &(idx, _, e))| (idx, zv.as_slice(), e))
+            .collect();
+
+        let x_tail = quadratic(1.0, 0.15, 0.25, 0.0, 0.0)
+            .try_lugannani_rice_quantile(0.999)
+            .unwrap();
+        let payoff_1d = |f: f64, n: f64| -> Result<f64, QuadraticTiltError> {
+            Ok((f + 0.15 * f * f + 0.25 * n - x_tail).max(0.0))
+        };
+
+        let floor = 0.05;
+        let (s_opt, s_masses) = GaussianQuadraticMixture::try_optimize_component_masses(
+            &s_cands, floor, &pilot_1d, payoff_1d,
+        )
+        .unwrap();
+        let (m_opt, m_masses) = MultiFactorQuadraticMixture::try_optimize_component_masses(
+            1,
+            &m_cands,
+            floor,
+            &pilot_md,
+            |f, n| payoff_1d(f[0], n),
+        )
+        .unwrap();
+
+        assert_eq!(s_masses.len(), 3);
+        assert!((s_masses.iter().sum::<f64>() - 1.0).abs() <= 4.0 * f64::EPSILON);
+        for j in 0..3 {
+            assert!(s_masses[j] >= floor - 1e-16);
+            assert!(
+                (s_masses[j] - m_masses[j]).abs() < 1e-11,
+                "j={j}: s={} vs m={}",
+                s_masses[j],
+                m_masses[j]
+            );
+        }
+        assert!(
+            (s_opt.defensive_log_weight_bound().unwrap() - (1.0 / s_masses[0]).ln()).abs() < 1e-14
+        );
+        assert!(
+            (m_opt.defensive_log_weight_bound().unwrap()
+                - s_opt.defensive_log_weight_bound().unwrap())
+            .abs()
+                < 1e-11
+        );
+        // Deep tail excess payoff puts dominant weight on the 99.9%-pitched proposal (index 2).
+        assert!(
+            s_masses[2] > 0.60,
+            "expected 99.9% tilt to dominate: {:?}",
+            s_masses
+        );
+
+        // Out-of-sample variance reduction vs uniform [1/3, 1/3, 1/3] mixture on 3,000 fresh draws.
+        let s_unif = GaussianQuadraticMixture::from_components(&[
+            (1.0 / 3.0, None),
+            (1.0 / 3.0, Some(s_tilt_mid)),
+            (1.0 / 3.0, Some(s_tilt_hi)),
+        ])
+        .unwrap();
+        let sample_m2 = |mix: &GaussianQuadraticMixture, masses: &[f64]| -> f64 {
+            let cdf = [masses[0], masses[0] + masses[1]];
+            let n_test = 3000_u32;
+            let mut sum_sq = 0.0;
+            for i in 0..n_test {
+                let u = ((i as f64) + 0.5) / (n_test as f64);
+                let idx = if u < cdf[0] {
+                    0
+                } else if u < cdf[1] {
+                    1
+                } else {
+                    2
+                };
+                let [z, e, _, _] = rng.normal4(77, i);
+                let d = mix.try_component_draw(idx, z, e).unwrap();
+                let y = payoff_1d(d.factor, d.noise).unwrap();
+                if y != 0.0 {
+                    let est = y * d.log_likelihood_ratio.exp();
+                    sum_sq += est * est;
+                }
+            }
+            sum_sq / (n_test as f64)
+        };
+        let m2_opt = sample_m2(&s_opt, &s_masses);
+        let m2_unif = sample_m2(&s_unif, &[1.0 / 3.0; 3]);
+        assert!(
+            m2_opt < 0.65 * m2_unif,
+            "expected out-of-sample M2 reduction: opt={m2_opt:.6e} vs unif={m2_unif:.6e}"
+        );
+
+        // 2. 2D multi-factor asymmetric two-wing dispersion payoff + exact KKT check.
+        let wing_a = MultiFactorQuadraticLossSpec {
+            constant_drift_c0: 0.0,
+            linear_delta: vec![1.1, 0.2],
+            quadratic_gamma: vec![vec![0.15, 0.05], vec![0.05, -0.05]],
+            noise_volatility: 0.2,
+            threshold: 0.0,
+        }
+        .try_quadratic_tilt_for_confidence(0.995)
+        .unwrap();
+        let wing_b = MultiFactorQuadraticLossSpec {
+            constant_drift_c0: 0.0,
+            linear_delta: vec![-0.2, -1.0],
+            quadratic_gamma: vec![vec![-0.04, 0.03], vec![0.03, 0.12]],
+            noise_volatility: 0.2,
+            threshold: 0.0,
+        }
+        .try_quadratic_tilt_for_confidence(0.995)
+        .unwrap();
+        let cands_2d = [None, Some(wing_a), Some(wing_b)];
+        let z_2d: Vec<[f64; 2]> = (0..600_u32)
+            .map(|i| {
+                let [z0, z1, _, _] = rng.normal4(5, i);
+                [z0, z1]
+            })
+            .collect();
+        let pilot_2d: Vec<(usize, &[f64], f64)> = z_2d
+            .iter()
+            .enumerate()
+            .map(|(i, zv)| {
+                let [e, _, _, _] = rng.normal4(6, i as u32);
+                (i % 3, zv.as_slice(), e)
+            })
+            .collect();
+        // Asymmetric payoff: wing A weighted 4x stronger than wing B.
+        let (_, masses_2d) = MultiFactorQuadraticMixture::try_optimize_component_masses(
+            2,
+            &cands_2d,
+            0.05,
+            &pilot_2d,
+            |f, n| {
+                let la = (1.1 * f[0] + 0.2 * f[1] + 0.15 * f[0] * f[0] + 0.2 * n - 3.2).max(0.0);
+                let lb = (-0.2 * f[0] - 1.0 * f[1] + 0.12 * f[1] * f[1] + 0.2 * n - 3.2).max(0.0);
+                Ok::<f64, QuadraticTiltError>(4.0 * la + lb)
+            },
+        )
+        .unwrap();
+        assert!((masses_2d.iter().sum::<f64>() - 1.0).abs() <= 4.0 * f64::EPSILON);
+        assert!(masses_2d.iter().all(|&m| m >= 0.05 - 1e-16));
+        assert!(
+            masses_2d[1] > masses_2d[2] && masses_2d[2] > 0.05,
+            "expected interior asymmetric allocation: {:?}",
+            masses_2d
+        );
+
+        // 3. Rare-event ~1e-220 underflow immunity (x = 32 -> u_max ~ 512, exp(-2*u_max) == 0 in f64):
+        // Wide rescaling still allocates mass to the deep tilt rather than collapsing to uniform!
+        let ultra_tilt = quadratic(1.0, 0.0, 0.0, 32.0, 0.0)
+            .try_quadratic_tilt()
+            .unwrap();
+        let ultra_pilot = [
+            (0_usize, 0.0, 0.0),
+            (1_usize, 0.5, 0.0),
+            (1_usize, 1.0, 0.0),
+        ];
+        let (_, ultra_masses) = GaussianQuadraticMixture::try_optimize_component_masses(
+            &[None, Some(ultra_tilt)],
+            0.05,
+            &ultra_pilot,
+            |f, _| Ok::<f64, QuadraticTiltError>(if f > 32.0 { 1.0 } else { 0.0 }),
+        )
+        .unwrap();
+        assert!(
+            (ultra_masses[1] - 0.95).abs() < 1e-12,
+            "Wide rescaling must prevent 1e-445 underflow to uniform: {:?}",
+            ultra_masses
+        );
+
+        // 4. All-zero payoff fallback, floor == 1/K boundary, and error contracts.
+        let (_, zero_masses) = GaussianQuadraticMixture::try_optimize_component_masses(
+            &s_cands,
+            0.05,
+            &pilot_1d[..6],
+            |_, _| Ok::<f64, QuadraticTiltError>(0.0),
+        )
+        .unwrap();
+        for m in zero_masses {
+            assert!((m - 1.0 / 3.0).abs() < 1e-15);
+        }
+        let (_, tight_floor_masses) = GaussianQuadraticMixture::try_optimize_component_masses(
+            &s_cands,
+            1.0 / 3.0,
+            &pilot_1d[..6],
+            payoff_1d,
+        )
+        .unwrap();
+        for m in tight_floor_masses {
+            assert!((m - 1.0 / 3.0).abs() < 1e-15);
+        }
+
+        // Missing None defensive candidate -> InvalidLoss.
+        assert_eq!(
+            GaussianQuadraticMixture::try_optimize_component_masses(
+                &[Some(s_tilt_hi)],
+                0.1,
+                &[(0, 0.0, 0.0)],
+                payoff_1d,
+            ),
+            Err(QuadraticTiltError::InvalidLoss)
+        );
+        // Bad min_component_mass -> InvalidLoss.
+        for bad_floor in [0.0, -0.1, 0.4, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                GaussianQuadraticMixture::try_optimize_component_masses(
+                    &s_cands,
+                    bad_floor,
+                    &pilot_1d[..3],
+                    payoff_1d,
+                ),
+                Err(QuadraticTiltError::InvalidLoss)
+            );
+        }
+        // Empty / invalid pilot draws -> InvalidDraw.
+        assert_eq!(
+            GaussianQuadraticMixture::try_optimize_component_masses(&s_cands, 0.1, &[], payoff_1d),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+        assert_eq!(
+            GaussianQuadraticMixture::try_optimize_component_masses(
+                &s_cands,
+                0.1,
+                &[(3, 0.0, 0.0)],
+                payoff_1d,
+            ),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+        assert_eq!(
+            MultiFactorQuadraticMixture::try_optimize_component_masses(
+                2,
+                &cands_2d,
+                0.1,
+                &[(0, &[0.0][..], 0.0)],
+                |_, _| Ok::<f64, QuadraticTiltError>(1.0),
+            ),
+            Err(QuadraticTiltError::InvalidDraw)
+        );
+        // Non-finite payoff -> NumericalFailure.
+        assert_eq!(
+            GaussianQuadraticMixture::try_optimize_component_masses(
+                &s_cands,
+                0.1,
+                &pilot_1d[..3],
+                |_, _| Ok::<f64, QuadraticTiltError>(f64::NAN),
+            ),
+            Err(QuadraticTiltError::NumericalFailure)
+        );
+    }
+
+    #[test]
     fn nested_var_allocation_matches_the_constrained_error_minimum() {
         let spec = GordyJunejaNestedRiskSpec {
             total_compute_budget_k: 24.576,

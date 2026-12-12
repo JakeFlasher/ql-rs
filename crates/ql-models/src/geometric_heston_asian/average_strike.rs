@@ -94,7 +94,7 @@ impl GeometricHestonAverageStrike<'_> {
         }
     }
 
-    /// Diffusion-only log(E[G] / G_forwards), with G_forwards the geometric
+    /// Diffusion-only `log(E[G] / G_forwards)`, with `G_forwards` the geometric
     /// average of the known levels and future fixing forwards. This evaluates
     /// one real affine moment; it does not invert option prices or subtract
     /// logs of nearly equal rounded averages.

@@ -36,7 +36,7 @@ pub enum HomogeneityPriority {
     Swaptions,
     Caplets,
     /// Interpolate the caplet-priority and swaption-priority nonnegative slab
-    /// magnitudes *within each row*, with weight w in [0,1] on swaption priority.
+    /// magnitudes *within each row*, with weight `w` in `[0, 1]` on swaption priority.
     SwaptionWeight(f64),
 }
 impl HomogeneityPriority {

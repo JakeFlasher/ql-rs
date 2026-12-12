@@ -37,7 +37,7 @@ pub enum MountainPayoff {
     /// Funded cash = notional × (minimum terminal gross return + guarantee).
     /// The guarantee is additive, not a principal floor or an option strike.
     Everest { notional: f64, guarantee: f64 },
-    /// Participation times [0,roof]-clipped sum of period returns, each
+    /// Participation times `[0, roof]`-clipped sum of period returns, each
     /// weighted by its initial price divided by the original name count.
     Pagoda { roof: f64, participation: f64 },
 }

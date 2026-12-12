@@ -753,16 +753,8 @@ impl<'a> EquityPathScenario<'a> {
             }
             let dv = c.variance[asset];
             if dv > 0. {
-                let exponent = -(d_prev * d_next * 2.) / Wide::from_f64(dv);
-                if !(exponent.hi < 0. && exponent.exp2 > 13) {
-                    if exponent.to_f64() >= -0.5 {
-                        let one_minus_p = -scaled_exp_m1(exponent);
-                        total_log_surv = total_log_surv + scaled_ln(one_minus_p);
-                    } else {
-                        let p_k = scaled_exp(exponent);
-                        total_log_surv = total_log_surv + scaled_ln_1p(-p_k);
-                    }
-                }
+                total_log_surv =
+                    total_log_surv + single_cell_log_survival(d_prev, d_next, Wide::from_f64(dv));
             }
             x_curr = x_next;
             d_prev = d_next;
@@ -847,6 +839,671 @@ impl<'a> EquityPathScenario<'a> {
         }
 
         Ok(bridge_probabilities_from_log_survival(total_log_surv))
+    }
+
+    /// Conditional continuous-monitoring survival and hitting probabilities against
+    /// a piecewise-linear (exponentially curved in spot, Kunitomo & Ikeda 1992)
+    /// log-barrier connecting `start_log_barrier` at the start of `rows` to
+    /// `row_log_barriers[offset]` at each observation row in `rows`, interpolated
+    /// linearly in the asset's integrated variance across internal knots.
+    pub fn curved_log_barrier_probabilities(
+        self,
+        rows: std::ops::Range<usize>,
+        asset: usize,
+        direction: EquityBarrierDirection,
+        start_log_barrier: f64,
+        row_log_barriers: &[f64],
+    ) -> Result<BridgeBarrierProbabilities> {
+        let (start_cell, end_cell, mut x_curr) = self.prepare_bridge_window(&rows, asset)?;
+        if row_log_barriers.len() != rows.len() {
+            return Err(EquityPathError::Shape);
+        }
+        if !start_log_barrier.is_finite() || !row_log_barriers.iter().all(|b| b.is_finite()) {
+            return Err(EquityPathError::Numerical);
+        }
+
+        let clearance = |x: Wide, b: Wide| match direction {
+            EquityBarrierDirection::Up => b - x,
+            EquityBarrierDirection::Down => x - b,
+        };
+        let mut b_curr = Wide::from_f64(start_log_barrier);
+        let mut d_prev = clearance(x_curr, b_curr);
+        if d_prev.hi <= 0. {
+            return Ok(BridgeBarrierProbabilities {
+                survival: 0.0,
+                hit: 1.0,
+            });
+        }
+
+        let cells = &self.market.cells;
+        let mut total_log_surv = Wide::ZERO;
+        let mut cell_idx = start_cell;
+        for (r_idx, &b_end_f) in row_log_barriers.iter().enumerate() {
+            let obs_row = rows.start + r_idx;
+            let row_end =
+                cell_idx + cells[cell_idx..end_cell].partition_point(|c| c.observation == obs_row);
+            let b_row_start = b_curr;
+            let b_row_end = Wide::from_f64(b_end_f);
+            let b_span = b_row_end - b_row_start;
+            let count = row_end - cell_idx;
+            let mut v_tot = Wide::ZERO;
+            if count > 1 {
+                for c in &cells[cell_idx..row_end] {
+                    v_tot = v_tot + Wide::from_f64(c.variance[asset]);
+                }
+            }
+            let mut v_acc = Wide::ZERO;
+            for (sub, c) in cells[cell_idx..row_end].iter().enumerate() {
+                let x_next = x_curr + self.cell_log_step(cell_idx + sub, c, asset);
+                let dv_f = c.variance[asset];
+                let b_next = if sub + 1 == count {
+                    b_row_end
+                } else if !v_tot.is_zero() {
+                    v_acc = v_acc + Wide::from_f64(dv_f);
+                    b_row_start + b_span * (v_acc / v_tot)
+                } else {
+                    b_row_start + b_span * ((sub + 1) as f64 / count as f64)
+                };
+                let d_next = clearance(x_next, b_next);
+                if d_next.hi <= 0. {
+                    return Ok(BridgeBarrierProbabilities {
+                        survival: 0.0,
+                        hit: 1.0,
+                    });
+                }
+                if dv_f > 0. {
+                    total_log_surv = total_log_surv
+                        + single_cell_log_survival(d_prev, d_next, Wide::from_f64(dv_f));
+                }
+                x_curr = x_next;
+                b_curr = b_next;
+                d_prev = d_next;
+            }
+            cell_idx = row_end;
+        }
+
+        Ok(bridge_probabilities_from_log_survival(total_log_surv))
+    }
+
+    /// Conditional continuous-monitoring survival and hitting probabilities inside a
+    /// parallel piecewise-linear (exponentially curved, Kunitomo & Ikeda 1992)
+    /// log-spot corridor `(lower(t), lower(t) + corridor_log_width)` across `rows`.
+    pub fn curved_double_log_barrier_probabilities(
+        self,
+        rows: std::ops::Range<usize>,
+        asset: usize,
+        start_lower_log_barrier: f64,
+        row_lower_log_barriers: &[f64],
+        corridor_log_width: f64,
+    ) -> Result<BridgeBarrierProbabilities> {
+        let (start_cell, end_cell, mut x_curr) = self.prepare_bridge_window(&rows, asset)?;
+        if row_lower_log_barriers.len() != rows.len() {
+            return Err(EquityPathError::Shape);
+        }
+        if !start_lower_log_barrier.is_finite()
+            || !row_lower_log_barriers.iter().all(|b| b.is_finite())
+            || !corridor_log_width.is_finite()
+            || corridor_log_width <= 0.
+        {
+            return Err(EquityPathError::Numerical);
+        }
+        let h_width = Wide::from_f64(corridor_log_width);
+        let mut b_low_curr = Wide::from_f64(start_lower_log_barrier);
+        let mut d_low_prev = x_curr - b_low_curr;
+        let mut d_up_prev = h_width - d_low_prev;
+        if d_low_prev.hi <= 0. || d_up_prev.hi <= 0. {
+            return Ok(BridgeBarrierProbabilities {
+                survival: 0.0,
+                hit: 1.0,
+            });
+        }
+
+        let cells = &self.market.cells;
+        let mut total_log_surv = Wide::ZERO;
+        let mut cell_idx = start_cell;
+        for (r_idx, &b_end_f) in row_lower_log_barriers.iter().enumerate() {
+            let obs_row = rows.start + r_idx;
+            let row_end =
+                cell_idx + cells[cell_idx..end_cell].partition_point(|c| c.observation == obs_row);
+            let b_row_start = b_low_curr;
+            let b_row_end = Wide::from_f64(b_end_f);
+            let b_span = b_row_end - b_row_start;
+            let count = row_end - cell_idx;
+            let mut v_tot = Wide::ZERO;
+            if count > 1 {
+                for c in &cells[cell_idx..row_end] {
+                    v_tot = v_tot + Wide::from_f64(c.variance[asset]);
+                }
+            }
+            let mut v_acc = Wide::ZERO;
+            for (sub, c) in cells[cell_idx..row_end].iter().enumerate() {
+                let dx = self.cell_log_step(cell_idx + sub, c, asset);
+                let x_next = x_curr + dx;
+                let dv_f = c.variance[asset];
+                let b_low_next = if sub + 1 == count {
+                    b_row_end
+                } else if !v_tot.is_zero() {
+                    v_acc = v_acc + Wide::from_f64(dv_f);
+                    b_row_start + b_span * (v_acc / v_tot)
+                } else {
+                    b_row_start + b_span * ((sub + 1) as f64 / count as f64)
+                };
+                let d_low_next = x_next - b_low_next;
+                let d_up_next = h_width - d_low_next;
+                if d_low_next.hi <= 0. || d_up_next.hi <= 0. {
+                    return Ok(BridgeBarrierProbabilities {
+                        survival: 0.0,
+                        hit: 1.0,
+                    });
+                }
+                if dv_f > 0. {
+                    let dy = d_low_next - d_low_prev;
+                    total_log_surv = total_log_surv
+                        + corridor_cell_log_survival(
+                            d_low_prev,
+                            d_up_prev,
+                            d_low_next,
+                            d_up_next,
+                            h_width,
+                            dy,
+                            Wide::from_f64(dv_f),
+                        );
+                }
+                x_curr = x_next;
+                b_low_curr = b_low_next;
+                d_low_prev = d_low_next;
+                d_up_prev = d_up_next;
+            }
+            cell_idx = row_end;
+        }
+
+        Ok(bridge_probabilities_from_log_survival(total_log_surv))
+    }
+
+    /// Conditional continuous-monitoring joint survival (neither asset breaches its
+    /// barrier throughout `rows`) and union hitting (at least one asset breaches or
+    /// ties its barrier) probabilities for a pair of correlated assets `assets`,
+    /// evaluated via the Iyengar (1985) / Metzler (2010) planar-wedge Fourier–Bessel
+    /// and Carslaw–Sommerfeld dual 2D Brownian-bridge laws.
+    ///
+    /// Assumes intra-cell log-spot drifts and instantaneous cross-covariance are
+    /// constant with respect to the cell variance clock (`c.loadings[a0] · c.loadings[a1]`).
+    pub fn two_asset_log_barrier_probabilities(
+        self,
+        rows: std::ops::Range<usize>,
+        assets: [usize; 2],
+        directions: [EquityBarrierDirection; 2],
+        log_barriers: [f64; 2],
+    ) -> Result<BridgeBarrierProbabilities> {
+        let p = self.market;
+        let n = p.spots.len();
+        if rows.start >= rows.end || rows.end > p.dates.len() || assets[0] >= n || assets[1] >= n {
+            return Err(EquityPathError::Shape);
+        }
+        if !log_barriers[0].is_finite() || !log_barriers[1].is_finite() {
+            return Err(EquityPathError::Numerical);
+        }
+        if assets[0] == assets[1] {
+            return match (directions[0], directions[1]) {
+                (EquityBarrierDirection::Up, EquityBarrierDirection::Up) => self
+                    .log_barrier_probabilities(
+                        rows,
+                        assets[0],
+                        EquityBarrierDirection::Up,
+                        log_barriers[0].min(log_barriers[1]),
+                    ),
+                (EquityBarrierDirection::Down, EquityBarrierDirection::Down) => self
+                    .log_barrier_probabilities(
+                        rows,
+                        assets[0],
+                        EquityBarrierDirection::Down,
+                        log_barriers[0].max(log_barriers[1]),
+                    ),
+                (EquityBarrierDirection::Down, EquityBarrierDirection::Up) => {
+                    if log_barriers[0] >= log_barriers[1] {
+                        Ok(BridgeBarrierProbabilities {
+                            survival: 0.0,
+                            hit: 1.0,
+                        })
+                    } else {
+                        self.double_log_barrier_probabilities(
+                            rows,
+                            assets[0],
+                            log_barriers[0],
+                            log_barriers[1],
+                        )
+                    }
+                }
+                (EquityBarrierDirection::Up, EquityBarrierDirection::Down) => {
+                    if log_barriers[1] >= log_barriers[0] {
+                        Ok(BridgeBarrierProbabilities {
+                            survival: 0.0,
+                            hit: 1.0,
+                        })
+                    } else {
+                        self.double_log_barrier_probabilities(
+                            rows,
+                            assets[0],
+                            log_barriers[1],
+                            log_barriers[0],
+                        )
+                    }
+                }
+            };
+        }
+
+        let (a0, a1) = (assets[0], assets[1]);
+        let start_cell = p.cells.partition_point(|c| c.observation < rows.start);
+        let end_cell = p.cells.partition_point(|c| c.observation < rows.end);
+        let mut x0_curr = Wide::ZERO;
+        let mut x1_curr = Wide::ZERO;
+        for (k, c) in p.cells[..start_cell].iter().enumerate() {
+            x0_curr = x0_curr + self.cell_log_step(k, c, a0);
+            x1_curr = x1_curr + self.cell_log_step(k, c, a1);
+        }
+
+        let (b0, b1) = (
+            Wide::from_f64(log_barriers[0]),
+            Wide::from_f64(log_barriers[1]),
+        );
+        let clr0 = |x: Wide| match directions[0] {
+            EquityBarrierDirection::Up => b0 - x,
+            EquityBarrierDirection::Down => x - b0,
+        };
+        let clr1 = |x: Wide| match directions[1] {
+            EquityBarrierDirection::Up => b1 - x,
+            EquityBarrierDirection::Down => x - b1,
+        };
+
+        let mut d0_prev = clr0(x0_curr);
+        let mut d1_prev = clr1(x1_curr);
+        if d0_prev.hi <= 0. || d1_prev.hi <= 0. {
+            return Ok(BridgeBarrierProbabilities {
+                survival: 0.0,
+                hit: 1.0,
+            });
+        }
+
+        let sign_corr = if directions[0] == directions[1] {
+            1.0
+        } else {
+            -1.0
+        };
+        let mut total_log_surv = Wide::ZERO;
+        for (offset, c) in p.cells[start_cell..end_cell].iter().enumerate() {
+            let x0_next = x0_curr + self.cell_log_step(start_cell + offset, c, a0);
+            let x1_next = x1_curr + self.cell_log_step(start_cell + offset, c, a1);
+            let d0_next = clr0(x0_next);
+            let d1_next = clr1(x1_next);
+            if d0_next.hi <= 0. || d1_next.hi <= 0. {
+                return Ok(BridgeBarrierProbabilities {
+                    survival: 0.0,
+                    hit: 1.0,
+                });
+            }
+
+            let dv0 = c.variance[a0];
+            let dv1 = c.variance[a1];
+            if dv0 > 0. && dv1 == 0. {
+                total_log_surv = total_log_surv
+                    + single_cell_log_survival(d0_prev, d0_next, Wide::from_f64(dv0));
+            } else if dv0 == 0. && dv1 > 0. {
+                total_log_surv = total_log_surv
+                    + single_cell_log_survival(d1_prev, d1_next, Wide::from_f64(dv1));
+            } else if dv0 > 0. && dv1 > 0. {
+                let cov: f64 = c.loadings[a0]
+                    .iter()
+                    .zip(&c.loadings[a1])
+                    .map(|(&l0, &l1)| l0 * l1)
+                    .sum();
+                let rho_eff = (sign_corr * cov / (dv0 * dv1).sqrt()).clamp(-1.0, 1.0);
+                total_log_surv = total_log_surv
+                    + wedge_2d_cell_log_survival(
+                        d0_prev,
+                        d0_next,
+                        Wide::from_f64(dv0),
+                        d1_prev,
+                        d1_next,
+                        Wide::from_f64(dv1),
+                        rho_eff,
+                    );
+            }
+
+            x0_curr = x0_next;
+            x1_curr = x1_next;
+            d0_prev = d0_next;
+            d1_prev = d1_next;
+        }
+
+        Ok(bridge_probabilities_from_log_survival(total_log_surv))
+    }
+}
+
+fn single_cell_log_survival(d_prev: Wide, d_next: Wide, dv: Wide) -> Wide {
+    let exponent = -(d_prev * d_next * 2.) / dv;
+    if exponent.hi < 0. && exponent.exp2 > 13 {
+        Wide::ZERO
+    } else if exponent.to_f64() >= -0.5 {
+        scaled_ln(-scaled_exp_m1(exponent))
+    } else {
+        scaled_ln_1p(-scaled_exp(exponent))
+    }
+}
+
+#[inline]
+fn wide_sqrt_mc(v: Wide) -> Wide {
+    if v.is_zero() {
+        return Wide::ZERO;
+    }
+    let e = v.exp2.div_euclid(2);
+    let root = Wide::from_f64(v.scale_exp2(-2 * e).to_f64().sqrt()).scale_exp2(e);
+    (root + v / root) * 0.5
+}
+
+const GL16_X: [f64; 16] = [
+    -9.894_009_349_916_499e-1,
+    -9.445_750_230_732_326e-1,
+    -8.656_312_023_878_318e-1,
+    -7.554_044_083_550_03e-1,
+    -6.178_762_444_026_438e-1,
+    -4.580_167_776_572_273_7e-1,
+    -2.816_035_507_792_589e-1,
+    -9.501_250_983_763_744e-2,
+    9.501_250_983_763_744e-2,
+    2.816_035_507_792_589e-1,
+    4.580_167_776_572_273_7e-1,
+    6.178_762_444_026_438e-1,
+    7.554_044_083_550_03e-1,
+    8.656_312_023_878_318e-1,
+    9.445_750_230_732_326e-1,
+    9.894_009_349_916_499e-1,
+];
+
+const GL16_W: [f64; 16] = [
+    2.715_245_941_175_417_6e-2,
+    6.225_352_393_864_745_6e-2,
+    9.515_851_168_249_26e-2,
+    1.246_289_712_555_340_7e-1,
+    1.495_959_888_165_767e-1,
+    1.691_565_193_950_026_5e-1,
+    1.826_034_150_449_236_4e-1,
+    1.894_506_104_550_686_4e-1,
+    1.894_506_104_550_686_4e-1,
+    1.826_034_150_449_236_4e-1,
+    1.691_565_193_950_026_5e-1,
+    1.495_959_888_165_767e-1,
+    1.246_289_712_555_340_7e-1,
+    9.515_851_168_249_26e-2,
+    6.225_352_393_864_745_6e-2,
+    2.715_245_941_175_417_6e-2,
+];
+
+#[inline]
+fn wrap_pi_f64(x: f64) -> f64 {
+    let two_pi = std::f64::consts::TAU;
+    let mut r = x % two_pi;
+    if r >= std::f64::consts::PI {
+        r -= two_pi;
+    } else if r < -std::f64::consts::PI {
+        r += two_pi;
+    }
+    r
+}
+
+fn wedge_2d_cell_log_survival(
+    d0_prev: Wide,
+    d0_next: Wide,
+    dv0: Wide,
+    d1_prev: Wide,
+    d1_next: Wide,
+    dv1: Wide,
+    rho_eff: f64,
+) -> Wide {
+    let sd0 = wide_sqrt_mc(dv0);
+    let sd1 = wide_sqrt_mc(dv1);
+    let h0_a = d0_prev / sd0;
+    let h0_b = d0_next / sd0;
+    let h1_a = d1_prev / sd1;
+    let h1_b = d1_next / sd1;
+
+    if rho_eff == 0.0 {
+        return single_cell_log_survival(d0_prev, d0_next, dv0)
+            + single_cell_log_survival(d1_prev, d1_next, dv1);
+    }
+    if rho_eff >= 1.0 - 1e-12 {
+        let min_a = if (h0_a - h1_a).hi <= 0. { h0_a } else { h1_a };
+        let min_b = if (h0_b - h1_b).hi <= 0. { h0_b } else { h1_b };
+        return single_cell_log_survival(min_a, min_b, Wide::from_f64(1.0));
+    }
+    if rho_eff <= -1.0 + 1e-12 {
+        let h_width = (h0_a + h1_a + h0_b + h1_b) * 0.5;
+        let dx = h0_b - h0_a;
+        return corridor_cell_log_survival(
+            h0_a,
+            h_width - h0_a,
+            h0_b,
+            h_width - h0_b,
+            h_width,
+            dx,
+            Wide::from_f64(1.0),
+        );
+    }
+
+    let sin_beta = (1.0 - rho_eff * rho_eff).sqrt();
+    let beta = (-rho_eff).acos();
+    let h0_af = h0_a.to_f64();
+    let h0_bf = h0_b.to_f64();
+    let h1_af = h1_a.to_f64();
+    let h1_bf = h1_b.to_f64();
+
+    // Scale out common power-of-two factor when clearances are subnormal/tiny so hypot/atan2 never underflow.
+    let min_exp = h0_a.exp2.min(h1_a.exp2).min(h0_b.exp2).min(h1_b.exp2);
+    let (r0, th0, r1, th1, z_wide) = if min_exp < -400 {
+        let s_a = -(h0_a.exp2.max(h1_a.exp2));
+        let s_b = -(h0_b.exp2.max(h1_b.exp2));
+        let a0s = h0_a.scale_exp2(s_a).to_f64();
+        let a1s = h1_a.scale_exp2(s_a).to_f64();
+        let b0s = h0_b.scale_exp2(s_b).to_f64();
+        let b1s = h1_b.scale_exp2(s_b).to_f64();
+        let ux0 = (a0s - rho_eff * a1s) / sin_beta;
+        let ux1 = (b0s - rho_eff * b1s) / sin_beta;
+        let r0s = ux0.hypot(a1s);
+        let r1s = ux1.hypot(b1s);
+        let t0 = a1s.atan2(ux0).clamp(0.0, beta);
+        let t1 = b1s.atan2(ux1).clamp(0.0, beta);
+        let zw = (Wide::from_f64(r0s) * Wide::from_f64(r1s)).scale_exp2(-(s_a + s_b));
+        (
+            Wide::from_f64(r0s).scale_exp2(-s_a).to_f64(),
+            t0,
+            Wide::from_f64(r1s).scale_exp2(-s_b).to_f64(),
+            t1,
+            zw,
+        )
+    } else {
+        let ux0 = (h0_af - rho_eff * h1_af) / sin_beta;
+        let ux1 = (h0_bf - rho_eff * h1_bf) / sin_beta;
+        let r0f = ux0.hypot(h1_af);
+        let r1f = ux1.hypot(h1_bf);
+        let t0 = h1_af.atan2(ux0).clamp(0.0, beta);
+        let t1 = h1_bf.atan2(ux1).clamp(0.0, beta);
+        (r0f, t0, r1f, t1, Wide::from_f64(r0f) * Wide::from_f64(r1f))
+    };
+    let _ = (r0, r1);
+    let z = z_wide.to_f64();
+
+    if z <= 1.5 {
+        // Fourier-Bessel log-survival expansion anchored at mode n = 1 so tiny z never underflows.
+        if z_wide.is_zero() {
+            return Wide::from_f64(-1.0e100);
+        }
+        let dth = (th0 - th1).abs();
+        let pi = std::f64::consts::PI;
+        let nu1 = pi / beta;
+        let half_z_w = z_wide * 0.5;
+        let log_half_z_w = scaled_ln(half_z_w);
+        let log_lead_1 =
+            log_half_z_w * nu1 - Wide::from_f64(ql_math::lgamma_f64(nu1 + 1.0) + z * dth.cos());
+
+        let z2_4 = 0.25 * z * z;
+        let bessel_series = |nu: f64| -> f64 {
+            if z2_4 == 0.0 {
+                return 1.0;
+            }
+            let mut term = 1.0;
+            let mut sum = 1.0;
+            for m in 1_u32..=64 {
+                let mf = f64::from(m);
+                term *= z2_4 / (mf * (nu + mf));
+                sum += term;
+                if term <= sum * 1e-17 {
+                    break;
+                }
+            }
+            sum
+        };
+
+        let mut rel_sum = bessel_series(nu1) * (nu1 * th0).sin() * (nu1 * th1).sin();
+        let log_half_z_f = log_half_z_w.to_f64();
+        let lgamma1 = ql_math::lgamma_f64(nu1 + 1.0);
+        for n in 2_u32..=64 {
+            let nf = f64::from(n);
+            let nu = nf * pi / beta;
+            let d_log = (nu - nu1) * log_half_z_f - (ql_math::lgamma_f64(nu + 1.0) - lgamma1);
+            if d_log < -80.0 {
+                break;
+            }
+            let radial = d_log.exp() * bessel_series(nu);
+            let contrib = radial * (nu * th0).sin() * (nu * th1).sin();
+            rel_sum += contrib;
+            if n >= 6 && nf * nf * radial <= rel_sum.abs() * 1e-17 {
+                break;
+            }
+        }
+        if rel_sum <= 0.0 {
+            return Wide::from_f64(-1.0e100);
+        }
+        Wide::from_f64((4.0 * pi / beta).ln()) + log_lead_1 + Wide::from_f64(rel_sum.ln())
+    } else {
+        // Carslaw-Sommerfeld reflection + Cauchy/geometric-Gaussian diffraction dual (computes P_hit directly).
+        let pi = std::f64::consts::PI;
+        let dth = (th0 - th1).abs();
+        let sth = th0 + th1;
+        let q = pi / beta;
+        let s_max = 2.0 * (45.0 / z).sqrt().asinh();
+        let sig = 1.0 / z.sqrt();
+
+        let g_minus_free = |psi: f64, skip_m0: bool| -> f64 {
+            let m_max = ((pi + psi.abs()) / (2.0 * beta)).ceil() as i32 + 1;
+            let mut acc = 0.0;
+            for m in -m_max..=m_max {
+                if skip_m0 && m == 0 {
+                    continue;
+                }
+                let ang = psi + 2.0 * f64::from(m) * beta;
+                let aa = ang.abs();
+                if (aa - pi).abs() <= 1e-15 {
+                    let c = (0.5 * dth).cos();
+                    let ex = -2.0 * z * c * c;
+                    if ex > -750.0 {
+                        acc += 0.5 * ex.exp();
+                    }
+                } else if aa < pi {
+                    let ex = -2.0 * z * (0.5 * (aa + dth)).sin() * (0.5 * (aa - dth)).sin();
+                    if ex > -750.0 {
+                        acc += ex.exp();
+                    }
+                }
+            }
+
+            let cos_half_dth = (0.5 * dth).cos();
+            let base_exp = -2.0 * z * cos_half_dth * cos_half_dth;
+            if base_exp > -750.0 {
+                let pref = base_exp.exp();
+                for b_raw in [q * (pi + psi), q * (pi - psi)] {
+                    let delta = wrap_pi_f64(b_raw);
+                    let a = (0.5 * delta).sin().abs();
+                    if a <= 1e-15 {
+                        continue;
+                    }
+                    let s_c = s_max.min((2.0 / q) * a.asinh());
+                    let u_hi = (0.5 * q * s_c).sinh().atan2(a);
+                    let u_half = 0.5 * u_hi;
+                    let mut core_int = 0.0;
+                    for (&xi, &wi) in GL16_X.iter().zip(&GL16_W) {
+                        let u = u_half * (xi + 1.0);
+                        let sh1 = a * u.tan();
+                        let ch1 = (1.0 + sh1 * sh1).sqrt();
+                        let s1 = (2.0 / q) * sh1.asinh();
+                        let sh_s1 = (0.5 * s1).sinh();
+                        let ex = -2.0 * z * sh_s1 * sh_s1;
+                        if ex > -750.0 {
+                            core_int += u_half * wi * ex.exp() / ch1;
+                        }
+                    }
+                    let mut val = ((0.5 * delta).cos() / q) * core_int;
+
+                    if s_c < s_max {
+                        let mut knots = [0.0; 48];
+                        let mut nk = 1_usize;
+                        knots[0] = s_c;
+                        let mut cur = s_c;
+                        let lim = sig.min(s_max);
+                        while cur * 4.0 < lim && nk + 6 < knots.len() {
+                            cur *= 4.0;
+                            knots[nk] = cur;
+                            nk += 1;
+                        }
+                        for kp in [0.5 * sig, sig, 2.5 * sig, s_max] {
+                            if kp > knots[nk - 1] && kp <= s_max {
+                                knots[nk] = kp;
+                                nk += 1;
+                            }
+                        }
+                        if knots[nk - 1] < s_max {
+                            knots[nk] = s_max;
+                            nk += 1;
+                        }
+                        let mut tail_v = 0.0;
+                        'panels: for p_idx in 0..(nk - 1) {
+                            let s_lo = knots[p_idx];
+                            let s_hi = knots[p_idx + 1];
+                            let half = 0.5 * (s_hi - s_lo);
+                            let mid = 0.5 * (s_hi + s_lo);
+                            let mut any_valid = false;
+                            for (&xi, &wi) in GL16_X.iter().zip(&GL16_W) {
+                                let sn = mid + half * xi;
+                                let qsn = 0.5 * q * sn;
+                                if qsn >= 350.0 {
+                                    continue;
+                                }
+                                any_valid = true;
+                                let sh_s = (0.5 * sn).sinh();
+                                let ex = -2.0 * z * sh_s * sh_s;
+                                if ex > -750.0 {
+                                    let sh_q = qsn.sinh();
+                                    tail_v += half * wi * ex.exp() / (sh_q * sh_q + a * a);
+                                }
+                            }
+                            if !any_valid {
+                                break 'panels;
+                            }
+                        }
+                        val += 0.25 * delta.sin().abs() * tail_v;
+                    }
+                    acc -= (q / pi).copysign(delta) * pref * val;
+                }
+            }
+            acc
+        };
+
+        let p_hit = (g_minus_free(sth, false) - g_minus_free(dth, true)).clamp(0.0, 1.0);
+        if p_hit <= 0.5 {
+            scaled_ln_1p(-Wide::from_f64(p_hit))
+        } else if p_hit >= 1.0 {
+            Wide::from_f64(-1.0e100)
+        } else {
+            scaled_ln(Wide::from_f64(1.0 - p_hit))
+        }
     }
 }
 

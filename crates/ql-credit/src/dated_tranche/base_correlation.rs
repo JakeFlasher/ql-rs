@@ -147,7 +147,7 @@ impl<T: Real> DatedBaseCorrelation<T> {
         &ks[..self.strikes]
     }
     /// Rejects requests outside the quoted rectangle. Also rejects a cubic
-    /// overshoot outside [0,1] rather than passing it to a loss model.
+    /// overshoot outside `[0, 1]` rather than passing it to a loss model.
     pub fn correlation(&self, date: Date, detachment: f64) -> Result<T, TrancheError> {
         self.quote(date, detachment, false)
     }

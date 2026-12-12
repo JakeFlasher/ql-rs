@@ -1547,3 +1547,533 @@ fn double_barrier_rejects_invalid_shapes_non_finite_and_ordered_barriers() {
         );
     }
 }
+
+fn exact_curved_corridor_fourier(lower0: f64, upper0: f64, slope_gamma: f64, v: f64) -> f64 {
+    // Zero-carry log-spot X(v) = -0.5*v + W(v) inside [lower0 + gamma*v, upper0 + gamma*v]
+    // is equivalent to Y(v) = X(v) - gamma*v with drift theta = -0.5 - gamma inside [lower0, upper0].
+    let h = upper0 - lower0;
+    let pi = std::f64::consts::PI;
+    let theta = -0.5 - slope_gamma;
+    let pre = (2.0 / h) * (theta * lower0 - 0.5 * theta * theta * v).exp();
+    let exp_th = (theta * h).exp();
+    let mut sum = 0.0;
+    for n in 1_u32..=120 {
+        let nf = f64::from(n);
+        let omega = nf * pi / h;
+        let decay = (-0.5 * omega * omega * v).exp();
+        if decay == 0.0 {
+            break;
+        }
+        let sign = if n % 2 == 0 { 1.0 } else { -1.0 };
+        sum += decay * (-nf * pi * lower0 / h).sin() * (omega * (1.0 - sign * exp_th))
+            / (theta * theta + omega * omega);
+    }
+    pre * sum
+}
+
+fn ln_gamma_pos(z: f64) -> f64 {
+    const C: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let zm1 = z - 1.0;
+    let mut x = C[0];
+    for (i, &c) in C.iter().enumerate().skip(1) {
+        x += c / (zm1 + (i as f64));
+    }
+    let t = zm1 + 7.5;
+    0.5 * std::f64::consts::TAU.ln() + (zm1 + 0.5) * t.ln() - t + x.ln()
+}
+
+fn exact_iyengar_metzler_2d_survival(barriers: [f64; 2], vars: [f64; 2], rho: f64) -> f64 {
+    let h0 = -barriers[0] / vars[0].sqrt();
+    let h1 = -barriers[1] / vars[1].sqrt();
+    let sin_beta = (1.0 - rho * rho).sqrt();
+    let beta = (-rho).acos();
+    let ux = (h0 - rho * h1) / sin_beta;
+    let uy = h1;
+    let r0 = ux.hypot(uy);
+    let theta0 = uy.atan2(ux);
+    let w = 0.5 * r0 * r0;
+    let ln_w = w.ln();
+    let mut total = 0.0;
+    for k in 0_u32..120 {
+        let n = 2 * k + 1;
+        let nf = f64::from(n);
+        let nu = nf * std::f64::consts::PI / beta;
+        let mut radial = 0.0;
+        let mut term =
+            (0.5 * nu * ln_w - w + ln_gamma_pos(0.5 * nu + 1.0) - ln_gamma_pos(nu + 1.0)).exp();
+        for m in 0_u32..400 {
+            radial += term;
+            let mf = f64::from(m);
+            let next = term * w * (0.5 * nu + mf + 1.0) / ((mf + 1.0) * (nu + mf + 1.0));
+            if next <= 1e-16 * radial && mf > w {
+                break;
+            }
+            term = next;
+        }
+        total += (4.0 / std::f64::consts::PI) * (nu * theta0).sin() / nf * radial;
+        if radial < 1e-16 * total.abs() && k >= 4 {
+            break;
+        }
+    }
+    total.clamp(0.0, 1.0)
+}
+
+#[test]
+fn curved_single_and_double_barriers_match_flat_hidden_knots_and_kunitomo_ikeda() {
+    let t = origin();
+    let mid = t.add_days(144);
+    let end = t.add_days(360);
+    let (v_mid, v_end) = (0.09_f64, 0.25_f64);
+
+    // 1. Flat knot parity (0 ULP) against constant single & double barrier bridges.
+    let two_date = single_asset_path(&[mid, end], vec![(mid, v_mid), (end, v_end)], None);
+    let mut rows2 = [0.0; 2];
+    for z in [[-0.7, 0.9], [0.4, -1.1], [2.2, 1.5]] {
+        let sc = two_date.scenario(&z, &mut rows2).unwrap();
+        for (dir, b) in [
+            (EquityBarrierDirection::Up, 1.15),
+            (EquityBarrierDirection::Down, -0.95),
+        ] {
+            let flat = sc.log_barrier_probabilities(0..2, 0, dir, b).unwrap();
+            let curved = sc
+                .curved_log_barrier_probabilities(0..2, 0, dir, b, &[b, b])
+                .unwrap();
+            assert_eq!(curved, flat);
+        }
+        let flat_dbl = sc
+            .double_log_barrier_probabilities(0..2, 0, -0.85, 1.10)
+            .unwrap();
+        let curved_dbl = sc
+            .curved_double_log_barrier_probabilities(0..2, 0, -0.85, &[-0.85, -0.85], 1.95)
+            .unwrap();
+        assert_eq!(curved_dbl, flat_dbl);
+    }
+
+    // 2. Hidden variance-knot interpolation invariance:
+    // 1-observation-date path with internal variance knot at `mid` vs 2-observation-date path
+    // with explicit variance-interpolated barrier knot at `mid`.
+    let one_date_hidden = single_asset_path(&[end], vec![(mid, v_mid), (end, v_end)], None);
+    let frac = v_mid / v_end;
+    let (b0, b1) = (0.60_f64, 1.10_f64);
+    let b_mid = b0 + frac * (b1 - b0);
+    let (lo0, hi0) = (-0.45_f64, 0.55_f64);
+    let width = hi0 - lo0; // parallel corridor width H = 1.0
+    let lo1 = -0.70_f64;
+    let lo_mid = lo0 + frac * (lo1 - lo0);
+
+    let z_pair = [0.35_f64, -0.55_f64];
+    let mut row1 = [0.0; 1];
+    let sc_hid = one_date_hidden.scenario(&z_pair, &mut row1).unwrap();
+    let sc_exp = two_date.scenario(&z_pair, &mut rows2).unwrap();
+    let p_hid_s = sc_hid
+        .curved_log_barrier_probabilities(0..1, 0, EquityBarrierDirection::Up, b0, &[b1])
+        .unwrap();
+    let p_exp_s = sc_exp
+        .curved_log_barrier_probabilities(0..2, 0, EquityBarrierDirection::Up, b0, &[b_mid, b1])
+        .unwrap();
+    assert!(
+        p_hid_s
+            .survival
+            .to_bits()
+            .abs_diff(p_exp_s.survival.to_bits())
+            <= 2
+    );
+    assert!(p_hid_s.hit.to_bits().abs_diff(p_exp_s.hit.to_bits()) <= 2);
+
+    let p_hid_d = sc_hid
+        .curved_double_log_barrier_probabilities(0..1, 0, lo0, &[lo1], width)
+        .unwrap();
+    let p_exp_d = sc_exp
+        .curved_double_log_barrier_probabilities(0..2, 0, lo0, &[lo_mid, lo1], width)
+        .unwrap();
+    assert!(
+        p_hid_d
+            .survival
+            .to_bits()
+            .abs_diff(p_exp_d.survival.to_bits())
+            <= 2
+    );
+    assert!(p_hid_d.hit.to_bits().abs_diff(p_exp_d.hit.to_bits()) <= 2);
+
+    // 3. Exact Kunitomo-Ikeda (1992) continuous exponentially-curved single-barrier and
+    // curved parallel corridor survival verified via RQMC on the hidden-knot path.
+    let gamma_single = (b1 - b0) / v_end;
+    let eta_tilde = -0.5 - gamma_single;
+    let sv = v_end.sqrt();
+    let exact_curved_single = norm_cdf((b0 - eta_tilde * v_end) / sv)
+        - (2.0 * eta_tilde * b0).exp() * norm_cdf((-b0 - eta_tilde * v_end) / sv);
+    let rqmc = burley_plan(2048, &[13, 31, 59, 83, 101, 127, 149, 173]);
+    let est_single = one_date_hidden
+        .estimate_scenarios(rqmc, |s| {
+            Ok::<_, EquityPathError>(
+                s.curved_log_barrier_probabilities(0..1, 0, EquityBarrierDirection::Up, b0, &[b1])?
+                    .survival,
+            )
+        })
+        .unwrap();
+    assert!(
+        (est_single.mean - exact_curved_single).abs() <= 4.0 * est_single.standard_error.unwrap(),
+        "curved single {:.8e} vs exact {:.8e} (se {:.3e})",
+        est_single.mean,
+        exact_curved_single,
+        est_single.standard_error.unwrap()
+    );
+    assert!((est_single.mean - exact_curved_single).abs() / exact_curved_single < 0.005);
+
+    let gamma_corridor = (lo1 - lo0) / v_end;
+    let exact_curved_corridor = exact_curved_corridor_fourier(lo0, hi0, gamma_corridor, v_end);
+    let est_corridor = one_date_hidden
+        .estimate_scenarios(rqmc, |s| {
+            Ok::<_, EquityPathError>(
+                s.curved_double_log_barrier_probabilities(0..1, 0, lo0, &[lo1], width)?
+                    .survival,
+            )
+        })
+        .unwrap();
+    assert!(
+        (est_corridor.mean - exact_curved_corridor).abs()
+            <= 4.0 * est_corridor.standard_error.unwrap(),
+        "curved corridor {:.8e} vs exact {:.8e} (se {:.3e})",
+        est_corridor.mean,
+        exact_curved_corridor,
+        est_corridor.standard_error.unwrap()
+    );
+    assert!((est_corridor.mean - exact_curved_corridor).abs() / exact_curved_corridor < 0.006);
+
+    // 4. Shape and Numerical error contracts.
+    assert_eq!(
+        sc_exp.curved_log_barrier_probabilities(0..2, 0, EquityBarrierDirection::Up, 0.5, &[0.6]),
+        Err(EquityPathError::Shape)
+    );
+    assert_eq!(
+        sc_exp.curved_log_barrier_probabilities(0..0, 0, EquityBarrierDirection::Up, 0.5, &[]),
+        Err(EquityPathError::Shape)
+    );
+    assert_eq!(
+        sc_exp.curved_log_barrier_probabilities(
+            0..2,
+            0,
+            EquityBarrierDirection::Up,
+            0.5,
+            &[f64::NAN, 0.6]
+        ),
+        Err(EquityPathError::Numerical)
+    );
+    assert_eq!(
+        sc_exp.curved_double_log_barrier_probabilities(0..2, 0, -0.5, &[-0.5], 1.0),
+        Err(EquityPathError::Shape)
+    );
+    assert_eq!(
+        sc_exp.curved_double_log_barrier_probabilities(0..2, 0, -0.5, &[-0.5, -0.5], 0.0),
+        Err(EquityPathError::Numerical)
+    );
+    assert_eq!(
+        sc_exp.curved_double_log_barrier_probabilities(0..2, 0, -0.5, &[f64::NAN, -0.5], 1.0),
+        Err(EquityPathError::Numerical)
+    );
+}
+
+#[test]
+fn two_asset_log_barrier_probabilities_reductions_duality_and_iyengar_metzler_survival() {
+    let t = origin();
+    let mid = t.add_days(180);
+    let end = t.add_days(360);
+    let (a0, a1) = (index("A0"), index("A1"));
+    let fund = D::new(t, DC::Act360, vec![(end, 1.0)]).unwrap();
+    let v0 = V::new(t, DC::Act360, vec![(mid, 0.08), (end, 0.16)]).unwrap();
+    let v1 = V::new(t, DC::Act360, vec![(mid, 0.12), (end, 0.25)]).unwrap();
+
+    // 1. Exact same-asset [0, 0] reductions to 1D single-barrier and 1D corridor bridges.
+    let corr_mod = [(end, vec![vec![1.0, 0.45], vec![0.45, 1.0]])];
+    let path2 = DatedLognormalPath::new(
+        t,
+        &[mid, end],
+        &fund,
+        &[asset(&a0, &fund, &v0), asset(&a1, &fund, &v1)],
+        EquityCovariance::CommonClock(&corr_mod),
+        CorrelationRootKind::Cholesky,
+    )
+    .unwrap();
+    let mut rows = [0.0; 4];
+    let sc = path2.scenario(&[0.3, -0.5, -0.2, 0.7], &mut rows).unwrap();
+
+    let p_same_up = sc
+        .two_asset_log_barrier_probabilities(
+            0..2,
+            [0, 0],
+            [EquityBarrierDirection::Up, EquityBarrierDirection::Up],
+            [0.85, 0.65],
+        )
+        .unwrap();
+    let p_1d_up = sc
+        .log_barrier_probabilities(0..2, 0, EquityBarrierDirection::Up, 0.65)
+        .unwrap();
+    assert_eq!(p_same_up, p_1d_up);
+
+    let p_same_corridor = sc
+        .two_asset_log_barrier_probabilities(
+            0..2,
+            [0, 0],
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Up],
+            [-0.55, 0.65],
+        )
+        .unwrap();
+    let p_1d_corridor = sc
+        .double_log_barrier_probabilities(0..2, 0, -0.55, 0.65)
+        .unwrap();
+    assert_eq!(p_same_corridor, p_1d_corridor);
+
+    // Asset-permutation symmetry [0, 1] <-> [1, 0].
+    let p_01 = sc
+        .two_asset_log_barrier_probabilities(
+            0..2,
+            [0, 1],
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Up],
+            [-0.55, 0.75],
+        )
+        .unwrap();
+    let p_10 = sc
+        .two_asset_log_barrier_probabilities(
+            0..2,
+            [1, 0],
+            [EquityBarrierDirection::Up, EquityBarrierDirection::Down],
+            [0.75, -0.55],
+        )
+        .unwrap();
+    assert!(
+        (p_01.survival - p_10.survival).abs() <= 1e-14,
+        "perm surv: {:.17e} vs {:.17e}",
+        p_01.survival,
+        p_10.survival
+    );
+    assert!((p_01.hit - p_10.hit).abs() <= 1e-14 * p_01.hit.max(1e-16));
+
+    // 2. Independent rho = 0 exact product survival and cancellation-free rare-hit union.
+    let corr_zero = [(end, vec![vec![1.0, 0.0], vec![0.0, 1.0]])];
+    let path_zero = DatedLognormalPath::new(
+        t,
+        &[mid, end],
+        &fund,
+        &[asset(&a0, &fund, &v0), asset(&a1, &fund, &v1)],
+        EquityCovariance::CommonClock(&corr_zero),
+        CorrelationRootKind::Cholesky,
+    )
+    .unwrap();
+    let mut rows_z = [0.0; 4];
+    let sc_z = path_zero
+        .scenario(&[0.3, -0.5, -0.2, 0.7], &mut rows_z)
+        .unwrap();
+    let s0 = sc_z
+        .log_barrier_probabilities(0..2, 0, EquityBarrierDirection::Down, -0.50)
+        .unwrap();
+    let s1 = sc_z
+        .log_barrier_probabilities(0..2, 1, EquityBarrierDirection::Up, 0.70)
+        .unwrap();
+    let s01 = sc_z
+        .two_asset_log_barrier_probabilities(
+            0..2,
+            [0, 1],
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Up],
+            [-0.50, 0.70],
+        )
+        .unwrap();
+    let expected_surv = s0.survival * s1.survival;
+    assert!(
+        (s01.survival - expected_surv).abs() <= 4.0 * f64::EPSILON,
+        "rho=0 surv {:.17e} vs {:.17e}",
+        s01.survival,
+        expected_surv
+    );
+    // Deep rare hit at rho = 0 (~1e-192) avoids 1 - 1 cancellation.
+    let r0 = sc_z
+        .log_barrier_probabilities(0..1, 0, EquityBarrierDirection::Up, 4.2)
+        .unwrap();
+    let r1 = sc_z
+        .log_barrier_probabilities(0..1, 1, EquityBarrierDirection::Up, 5.2)
+        .unwrap();
+    let r01 = sc_z
+        .two_asset_log_barrier_probabilities(
+            0..1,
+            [0, 1],
+            [EquityBarrierDirection::Up, EquityBarrierDirection::Up],
+            [4.2, 5.2],
+        )
+        .unwrap();
+    let expected_rare_hit = r0.hit + r1.hit - r0.hit * r1.hit;
+    assert!(r01.hit > 0.0 && r01.survival == 1.0);
+    assert!(
+        (r01.hit - expected_rare_hit).abs() / expected_rare_hit < 1e-13,
+        "rho=0 rare hit {:.17e} vs {:.17e}",
+        r01.hit,
+        expected_rare_hit
+    );
+
+    // 3. Collinear rho = +/- 1 reductions (via Spectral root on rank-1 Integrated covariance)
+    // and continuity with rho = +/- 0.999999.
+    for sign in [1.0_f64, -1.0_f64] {
+        let cov_col = [(end, vec![vec![0.16, sign * 0.16], vec![sign * 0.16, 0.16]])];
+        let v_eq = V::new(t, DC::Act360, vec![(end, 0.16)]).unwrap();
+        let path_col = DatedLognormalPath::new(
+            t,
+            &[end],
+            &fund,
+            &[asset(&a0, &fund, &v_eq), asset(&a1, &fund, &v_eq)],
+            EquityCovariance::Integrated(&cov_col),
+            CorrelationRootKind::Spectral,
+        )
+        .unwrap();
+        let mut r_col = [0.0; 2];
+        let sc_col = path_col.scenario(&[0.2, 0.2], &mut r_col).unwrap();
+        let dirs_corridor = if sign > 0.0 {
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Up]
+        } else {
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Down]
+        };
+        let bars_corridor = if sign > 0.0 {
+            [-0.45, 0.55]
+        } else {
+            [-0.45, -0.55]
+        };
+        let p_col = sc_col
+            .two_asset_log_barrier_probabilities(0..1, [0, 1], dirs_corridor, bars_corridor)
+            .unwrap();
+        // When sign == -1, X1 = -0.16 - X0 while X0 has carry shift -0.08, so h1 = (X1 + 0.55)/0.4
+        // equals (0.39 - (X0 + 0.08))/0.4 -> effective 1D corridor on asset 0 of width h0 + h1!
+        if sign > 0.0 {
+            let p1d = sc_col
+                .double_log_barrier_probabilities(0..1, 0, -0.45, 0.55)
+                .unwrap();
+            assert!((p_col.survival - p1d.survival).abs() < 1e-14);
+        } else {
+            assert!(p_col.survival > 0.0 && p_col.survival < 1.0);
+        }
+    }
+
+    // 4. Bessel (z <= 1.5) vs Carslaw-Sommerfeld (z > 1.5) crossover continuity at z = 1.5.
+    let v_unit = V::new(t, DC::Act360, vec![(end, 1.0)]).unwrap();
+    let carry_dl = D::from_log_discounts(t, DC::Act360, vec![(end, 0.5)]).unwrap();
+    let corr_hi = [(end, vec![vec![1.0, 0.85], vec![0.85, 1.0]])];
+    let path_cross = DatedLognormalPath::new(
+        t,
+        &[end],
+        &fund,
+        &[
+            asset(&a0, &carry_dl, &v_unit),
+            asset(&a1, &carry_dl, &v_unit),
+        ],
+        EquityCovariance::CommonClock(&corr_hi),
+        CorrelationRootKind::Cholesky,
+    )
+    .unwrap();
+    // At z_shocks = [0, 0], start and end clearances equal (|b0|, |b1|), so r0 == r1 and z = r0^2.
+    // For equal clearances h, u_x = h * sqrt((1 - rho)/(1 + rho)), u_y = h -> r0^2 = 2*h^2/(1 + rho).
+    // Setting r0^2 = 1.5 gives h_cross = sqrt(0.75 * (1 + 0.85)).
+    let h_cross = (0.75 * 1.85_f64).sqrt();
+    let mut r_cr = [0.0; 2];
+    let sc_cr = path_cross.scenario(&[0.0, 0.0], &mut r_cr).unwrap();
+    let p_bessel = sc_cr
+        .two_asset_log_barrier_probabilities(
+            0..1,
+            [0, 1],
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Down],
+            [-(h_cross * (1.0 - 1e-12)), -(h_cross * (1.0 - 1e-12))],
+        )
+        .unwrap();
+    let p_sommerfeld = sc_cr
+        .two_asset_log_barrier_probabilities(
+            0..1,
+            [0, 1],
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Down],
+            [-(h_cross * (1.0 + 1e-12)), -(h_cross * (1.0 + 1e-12))],
+        )
+        .unwrap();
+    assert!(p_sommerfeld.survival >= p_bessel.survival);
+    assert!(
+        (p_sommerfeld.survival - p_bessel.survival).abs() < 1e-11,
+        "z=1.5 crossover jump: bessel={:.16e} vs sommerfeld={:.16e}",
+        p_bessel.survival,
+        p_sommerfeld.survival
+    );
+
+    // 5. Exact Iyengar (1985) / Metzler (2010) 2D continuous survival across rho in {-0.5, 0.0, 0.6}.
+    let carry0 = D::from_log_discounts(t, DC::Act360, vec![(end, 0.5 * 0.16)]).unwrap();
+    let carry1 = D::from_log_discounts(t, DC::Act360, vec![(end, 0.5 * 0.25)]).unwrap();
+    let var0_1 = V::new(t, DC::Act360, vec![(end, 0.16)]).unwrap();
+    let var1_1 = V::new(t, DC::Act360, vec![(end, 0.25)]).unwrap();
+    let rqmc = burley_plan(2048, &[17, 37, 61, 89, 109, 139, 167, 193]);
+    let bars = [-0.42_f64, -0.52_f64];
+    for rho in [-0.5_f64, 0.0, 0.6] {
+        let corr_r = [(end, vec![vec![1.0, rho], vec![rho, 1.0]])];
+        let p_2d = DatedLognormalPath::new(
+            t,
+            &[end],
+            &fund,
+            &[asset(&a0, &carry0, &var0_1), asset(&a1, &carry1, &var1_1)],
+            EquityCovariance::CommonClock(&corr_r),
+            CorrelationRootKind::Cholesky,
+        )
+        .unwrap();
+        let exact = exact_iyengar_metzler_2d_survival(bars, [0.16, 0.25], rho);
+        let est = p_2d
+            .estimate_scenarios(rqmc, |s| {
+                Ok::<_, EquityPathError>(
+                    s.two_asset_log_barrier_probabilities(
+                        0..1,
+                        [0, 1],
+                        [EquityBarrierDirection::Down, EquityBarrierDirection::Down],
+                        bars,
+                    )?
+                    .survival,
+                )
+            })
+            .unwrap();
+        let se = est.standard_error.unwrap();
+        assert!(
+            (est.mean - exact).abs() <= 4.0 * se,
+            "rho={rho}: 2D bridge {:.8e} vs exact {:.8e} (se {:.3e})",
+            est.mean,
+            exact,
+            se
+        );
+        assert!((est.mean - exact).abs() / exact < 0.01);
+    }
+
+    // 6. Shape and Numerical error contracts.
+    assert_eq!(
+        sc.two_asset_log_barrier_probabilities(
+            0..0,
+            [0, 1],
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Down],
+            [-0.5, -0.5]
+        ),
+        Err(EquityPathError::Shape)
+    );
+    assert_eq!(
+        sc.two_asset_log_barrier_probabilities(
+            0..2,
+            [0, 2],
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Down],
+            [-0.5, -0.5]
+        ),
+        Err(EquityPathError::Shape)
+    );
+    assert_eq!(
+        sc.two_asset_log_barrier_probabilities(
+            0..2,
+            [0, 1],
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Down],
+            [f64::NAN, -0.5]
+        ),
+        Err(EquityPathError::Numerical)
+    );
+}

@@ -78,7 +78,7 @@ pub struct DatedFxDeltaSurface<T: Real = f64> {
     atm: Option<usize>,
 }
 impl<T: Real> DatedFxDeltaSurface<T> {
-    /// Quotes are annual vols indexed [expiry][bucket]. Duplicate delta quotes
+    /// Quotes are annual vols indexed `[expiry][bucket]`. Duplicate delta quotes
     /// or coincident resolved strikes are not silently discarded.
     pub fn new(
         terms: FxSurfaceTerms,

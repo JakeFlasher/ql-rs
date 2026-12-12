@@ -72,7 +72,7 @@ pub enum TrancheMarketError {
 #[derive(Clone, Debug)]
 pub struct TrancheMarketFit<T: Real = f64> {
     pub surface: DatedEtlSurface<T>,
-    /// Original pool units, [maturity][layer], as repriced on the final law.
+    /// Original pool units, `[maturity][layer]`, as repriced on the final law.
     pub layer_losses: Vec<Vec<T>>,
     /// Final buyer fair upfront fraction less the supplied fraction, same layout.
     pub upfront_residuals: Vec<Vec<T>>,

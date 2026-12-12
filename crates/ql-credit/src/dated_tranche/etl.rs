@@ -4,7 +4,7 @@ use super::{TrancheError, TrancheLossLaw, checked_strikes, finite, plus};
 use ql_ad::Real;
 use ql_time::Date;
 
-/// One marginal in original pool units: base_losses[i] = E[min(L, K_i)].
+/// One marginal in original pool units: `base_losses[i] = E[min(L, K_i)]`.
 /// The anchors (0, 0) and (max_loss, index_loss) need not be repeated.
 #[derive(Clone, Debug)]
 pub struct EtlPillar<T: Real = f64> {

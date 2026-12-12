@@ -1854,7 +1854,7 @@ impl<T: Real> PiecewiseDefaultCurve<T> {
     }
 
     /// Convert `LogLinearSurvival` or `BackwardFlatHazard` into an exact [`SurvivalProbabilityCurve`]
-    /// (compatible with [`IsdaCdsEngine`] / [`price_dated_isda_cds`](crate::price_dated_isda_cds)).
+    /// (compatible with `IsdaCdsEngine` / [`price_dated_isda_cds`](crate::price_dated_isda_cds)).
     pub fn to_survival_probability_curve(
         &self,
     ) -> Result<SurvivalProbabilityCurve<T>, CreditError> {

@@ -87,7 +87,7 @@ pub struct VecerAsianResult {
     pub gamma: f64,
     /// Initial Večer wealth-to-spot state $Z_0 = X_0 / S_0$.
     pub vecer_z0: f64,
-    /// Risk-neutral expected terminal arithmetic average $\mathbb{E}^{\mathbb{Q}}[A_T]$.
+    /// Risk-neutral expected terminal arithmetic average $\mathbb{E}^{\mathbb{Q}}\[A_T\]$.
     pub expected_average: f64,
 }
 
