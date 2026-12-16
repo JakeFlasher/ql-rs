@@ -1408,7 +1408,7 @@ fn basis_cashflows_match_level_pv_and_reject_seasoned_amortizing_and_lagged_legs
     );
     assert!(matches!(amort_err, Err(TenorVolError::AmortizingNotional)));
 
-    // 2. Reject 10-business-day payment lag!
+    // 2. Reject mismatched payment lag (`pay0` vs 10B-lagged swap) and accept matching 10B lag!
     let pay10 = SwapPayment {
         calendar: &cal,
         convention: BusinessDayConvention::ModifiedFollowing,
@@ -1442,17 +1442,30 @@ fn basis_cashflows_match_level_pv_and_reject_seasoned_amortizing_and_lagged_legs
         ),
         Err(TenorVolError::UnsupportedPaymentLag)
     ));
-    assert!(matches!(
-        TenorSwapCashFlows::from_swap(
-            &swap_lag10,
-            pay10,
+    let lag10_pv = swap_lag10
+        .price(
             &mb,
             &disc,
             &ACT360,
-            TenorBasisSpreadMode::Continuous,
-        ),
-        Err(TenorVolError::UnsupportedPaymentLag)
-    ));
+            SwapValuationDates::at(today()),
+            0.,
+            1.,
+            0.,
+        )
+        .unwrap()
+        .floating_leg_npv;
+    for mode in [
+        TenorBasisSpreadMode::Continuous,
+        TenorBasisSpreadMode::SimpleAdditive,
+    ] {
+        let cfs_lag10 =
+            TenorSwapCashFlows::from_swap(&swap_lag10, pay10, &mb, &disc, &ACT360, mode).unwrap();
+        let eq_pv = cfs_lag10.ibor.equivalent_pv(&disc, &ACT360).unwrap();
+        assert!(
+            (eq_pv - lag10_pv).abs() < 1e-13,
+            "lag10 mode={mode:?}: {eq_pv} vs {lag10_pv}"
+        );
+    }
 
     // 3. Reject seasoned swap (`start = today - 1M < as_of`)!
     let start_past = today().add_months(-1, false);

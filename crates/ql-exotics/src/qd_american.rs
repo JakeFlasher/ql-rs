@@ -4,7 +4,10 @@
 //! Implements the Li (2009) QD+ exercise-boundary initializer and the Andersen,
 //! Lake & Offengenden (2015) / Andersen & Lake (2021) Chebyshev collocation
 //! fixed-point integral equation engines (`FP_A` and `FP_B`) across positive,
-//! zero, and single-boundary negative rates and dividend yields.
+//! zero, single-boundary negative, and coupled double-boundary negative rates
+//! and dividend yields.
+
+mod double_boundary;
 
 use ql_ad::{Real, ift_lift_1d};
 use ql_instruments::OptionType;
@@ -234,6 +237,13 @@ enum BoundaryRepresentation<T: Real> {
         weights: Vec<f64>,
         q_values: Vec<T>,
     },
+    /// Coupled double-boundary put `[B_l(tau), B_u(tau)]` for `q < r < 0`.
+    PutDoubleBoundary(double_boundary::DoubleBoundaryPutRepr<T>),
+    /// Coupled double-boundary call `[scale / B_u_dual(tau), scale / B_l_dual(tau)]` for `r < q < 0`.
+    CallDoubleBoundarySymmetry {
+        scale: T,
+        dual: double_boundary::DoubleBoundaryPutRepr<T>,
+    },
 }
 
 /// Interpolated American early-exercise boundary curve $B(\tau)$ parameterized by
@@ -286,7 +296,68 @@ impl<T: Real> QdExerciseBoundary<T> {
                     *scale / bp
                 }
             }
+            BoundaryRepresentation::PutDoubleBoundary(repr) => match repr.boundary_pair_at_tau(tau)
+            {
+                Some((_, bu)) => bu,
+                None => T::zero(),
+            },
+            BoundaryRepresentation::CallDoubleBoundarySymmetry { scale, dual } => {
+                match dual.boundary_pair_at_tau(tau) {
+                    Some((_, bu_dual)) if bu_dual.val() > 0.0 => *scale / bu_dual,
+                    _ => T::from_f64(f64::INFINITY),
+                }
+            }
         }
+    }
+
+    /// Returns `true` when this option lies in the negative-rate double-boundary regime
+    /// (`q < r < 0` for puts, `r < q < 0` for calls).
+    pub fn is_double_boundary(&self) -> bool {
+        matches!(
+            &self.repr,
+            BoundaryRepresentation::PutDoubleBoundary(_)
+                | BoundaryRepresentation::CallDoubleBoundarySymmetry { .. }
+        )
+    }
+
+    /// Returns the critical intersection horizon `tau*` at which the upper and lower
+    /// double boundaries meet (`B_l(tau*) = B_u(tau*)`), when `tau* <= expiry`.
+    pub fn critical_horizon(&self) -> Option<T> {
+        match &self.repr {
+            BoundaryRepresentation::PutDoubleBoundary(repr) => repr.critical_horizon,
+            BoundaryRepresentation::CallDoubleBoundarySymmetry { dual, .. } => {
+                dual.critical_horizon
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates the coupled exercise interval `(B_l(tau), B_u(tau))` at time-to-expiry `tau`
+    /// in the double-boundary regime (`B_l(tau) <= S <= B_u(tau)` is optimal for exercise).
+    /// Returns `None` outside the double-boundary regime or when `tau > tau*`.
+    pub fn boundary_pair_at_tau(&self, tau: T) -> Option<(T, T)> {
+        match &self.repr {
+            BoundaryRepresentation::PutDoubleBoundary(repr) => repr.boundary_pair_at_tau(tau),
+            BoundaryRepresentation::CallDoubleBoundarySymmetry { scale, dual } => {
+                let (bl_dual, bu_dual) = dual.boundary_pair_at_tau(tau)?;
+                if bl_dual.val() <= 0.0 || bu_dual.val() <= 0.0 {
+                    None
+                } else {
+                    Some((*scale / bu_dual, *scale / bl_dual))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates the lower exercise boundary `B_l(tau)` in the double-boundary regime.
+    pub fn lower_boundary_at_tau(&self, tau: T) -> Option<T> {
+        self.boundary_pair_at_tau(tau).map(|(bl, _)| bl)
+    }
+
+    /// Evaluates the upper exercise boundary `B_u(tau)` in the double-boundary regime.
+    pub fn upper_boundary_at_tau(&self, tau: T) -> Option<T> {
+        self.boundary_pair_at_tau(tau).map(|(_, bu)| bu)
     }
 }
 
@@ -334,10 +405,31 @@ pub fn qd_put_x_max<T: Real>(strike: T, rate: T, div_yield: T) -> Result<T, QdAm
     } else if r <= 0.0 && r <= q {
         Ok(T::zero())
     } else if r < 0.0 && q < r {
-        Err(QdAmericanError::UnsupportedDoubleBoundary)
+        Ok(strike)
     } else {
         Err(QdAmericanError::InvalidInput(
             "non-ordered rate or dividend yield",
+        ))
+    }
+}
+
+/// Terminal lower and upper put exercise limits `(B_l(0^+), B_u(0^+)) = ((r/q) K, K)`
+/// in the negative-rate double-boundary regime `q < r < 0`.
+pub fn qd_put_double_boundary_limits<T: Real>(
+    strike: T,
+    rate: T,
+    div_yield: T,
+) -> Result<(T, T), QdAmericanError> {
+    if ![strike, rate, div_yield].iter().all(Real::all_lanes_finite) || strike.val() < 0.0 {
+        return Err(QdAmericanError::InvalidInput(
+            "invalid inputs for double-boundary limits",
+        ));
+    }
+    if rate.val() < 0.0 && div_yield.val() < rate.val() {
+        Ok((strike * (rate / div_yield), strike))
+    } else {
+        Err(QdAmericanError::InvalidInput(
+            "double-boundary put limits require q < r < 0",
         ))
     }
 }
@@ -836,6 +928,11 @@ pub fn qd_plus_put_exercise_boundary_at_tau(
             ));
         }
         let x_max = qd_put_x_max(strike, rate, div_yield)?;
+        if rate < 0.0 && div_yield < rate {
+            return double_boundary::qd_plus_double_boundary_upper_at_tau(
+                strike, rate, div_yield, vol, tau, config.eps,
+            );
+        }
         if tau < f64::EPSILON || x_max == 0.0 || strike == 0.0 || vol == 0.0 {
             return Ok((0, x_max));
         }
@@ -1440,7 +1537,7 @@ fn deterministic_put_value_and_boundary<T: Real>(
     let mut best = npv0.max_val(npv_t);
     let r = rate.val();
     let q = div_yield.val();
-    if !close_enough_ql(r, q) && r * strike.val() > 0.0 && q * spot.val() > 0.0 {
+    if !close_enough_ql(r, q) && r * q > 0.0 && strike.val() > 0.0 && spot.val() > 0.0 {
         let ratio = (rate * strike) / (div_yield * spot);
         if ratio.val() > 0.0 {
             let extrem_t = ratio.ln() / (rate - div_yield);
@@ -1478,14 +1575,6 @@ fn validate_spec<T: Real>(spec: &QdAmericanSpec<T>) -> Result<(), QdAmericanErro
     }
     if spec.expiry.val() < 0.0 {
         return Err(QdAmericanError::InvalidInput("expiry must be non-negative"));
-    }
-    // Check double-boundary regime on non-degenerate contract.
-    if spec.option_type.is_call() {
-        if spec.div_yield.val() < 0.0 && spec.rate.val() < spec.div_yield.val() {
-            return Err(QdAmericanError::UnsupportedDoubleBoundary);
-        }
-    } else if spec.rate.val() < 0.0 && spec.div_yield.val() < spec.rate.val() {
-        return Err(QdAmericanError::UnsupportedDoubleBoundary);
     }
     Ok(())
 }
@@ -1588,6 +1677,12 @@ fn price_put_core<T: Real>(
             boundary_nodes: vec![xmax, xmax],
             xmax,
         });
+    }
+
+    if rate.val() < 0.0 && div_yield.val() < rate.val() {
+        return double_boundary::price_double_boundary_put_core(
+            spot, strike, rate, div_yield, vol, expiry, euro, intrinsic, core,
+        );
     }
 
     match *core {
@@ -2058,8 +2153,29 @@ fn dispatch_qd_american<T: Real>(
             let _ = dual_xmax;
             (term, bnodes, repr)
         }
-        BoundaryRepresentation::CallSymmetry { .. } => {
-            unreachable!("dual put never produces CallSymmetry")
+        BoundaryRepresentation::CallSymmetry { .. }
+        | BoundaryRepresentation::CallDoubleBoundarySymmetry { .. } => {
+            unreachable!("dual put never produces call symmetry")
+        }
+        BoundaryRepresentation::PutDoubleBoundary(dual) => {
+            let term = if dual.strike.val() <= 0.0 {
+                T::from_f64(f64::INFINITY)
+            } else {
+                scale / dual.strike
+            };
+            let bnodes = dual_bnodes
+                .into_iter()
+                .map(|bp| {
+                    if bp.val() <= 0.0 {
+                        T::from_f64(f64::INFINITY)
+                    } else {
+                        scale / bp
+                    }
+                })
+                .collect();
+            let repr = BoundaryRepresentation::CallDoubleBoundarySymmetry { scale, dual };
+            let _ = dual_xmax;
+            (term, bnodes, repr)
         }
     };
 

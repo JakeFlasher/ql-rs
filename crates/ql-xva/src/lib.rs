@@ -118,6 +118,9 @@ pub use collateral_and_allocation::*;
 pub mod cg_xva_sensi;
 pub use cg_xva_sensi::*;
 
+pub mod cg_xva_checkpoint;
+pub use cg_xva_checkpoint::*;
+
 pub mod dim_and_dynamic_credit_xva;
 pub use dim_and_dynamic_credit_xva::*;
 

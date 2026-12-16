@@ -620,10 +620,11 @@ fn stochastic_sample_law_is_not_manufactured_from_hestons_two_moments() {
             Default::default(),
         )
     };
-    assert!(matches!(
-        test3(Cap { level: 0.04 }),
-        Err(NonlinearVarianceError::UnsupportedDynamics)
-    ));
+    let cap3 = test3(Cap { level: 0.04 }).unwrap();
+    assert!(cap3.evaluations > 0);
+    let cap3_rate = cap3.cap_rate.unwrap();
+    let fv3 = cap3.fair_variance.unwrap();
+    assert!(cap3_rate.is_finite() && cap3_rate > 0.0 && cap3_rate < fv3);
     assert!(
         test3(CappedFlooredSwap {
             floor: None,

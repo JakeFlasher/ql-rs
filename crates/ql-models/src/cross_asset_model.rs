@@ -3,6 +3,7 @@
 //! step propagator (`CrossAssetStepPropagator`).
 
 pub mod calibration;
+pub mod com_implied_and_engine;
 pub mod fx_eq_com;
 mod fx_vega_par;
 pub mod implied_ts_and_lgm_eq;
@@ -11,6 +12,7 @@ pub mod jy_and_cirpp;
 pub mod lgm1f;
 
 pub use calibration::*;
+pub use com_implied_and_engine::*;
 pub use fx_eq_com::*;
 pub use fx_vega_par::*;
 pub use implied_ts_and_lgm_eq::*;
@@ -244,6 +246,68 @@ pub(crate) fn integrate_piecewise_1d<T: Real>(
     total
 }
 
+pub(crate) fn ir_rate_scale<T: Real>(ir: &IrLgm1fParametrization<T>) -> f64 {
+    ir.segments.iter().fold(1.0_f64, |m, s| {
+        m.max(s.kappa.val().abs() * 2.0)
+            .max(s.alpha_rate.val().abs() * 2.0)
+    })
+}
+
+/// Time-averaged 16-point Gauss-Legendre integral on `[t0, t1]` split at `knots`,
+/// clamping nodes strictly inside each panel `[start, end)`.
+pub(crate) fn integrate_avg_clamped_1d<T: Real>(
+    t0: f64,
+    t1: f64,
+    knots: &[f64],
+    rate_scale: f64,
+    mut f: impl FnMut(f64) -> T,
+) -> T {
+    let dt_tot = t1 - t0;
+    if dt_tot <= 0.0 {
+        return f(t0);
+    }
+    let (rule, rate) = (gauss_legendre(16), rate_scale.max(1.0));
+    let mut total = T::zero();
+    let mut start = t0;
+    let first = knots.partition_point(|&k| k <= t0);
+    for end in knots[first..]
+        .iter()
+        .copied()
+        .take_while(|&k| k < t1)
+        .chain([t1])
+    {
+        let span = end - start;
+        let n_sub = ((span * rate).ceil() as usize).clamp(1, 64);
+        let h = span / (n_sub as f64);
+        for s in 0..n_sub {
+            let sa = start + (s as f64) * h;
+            let sb = if s + 1 == n_sub { end } else { sa + h };
+            let (mid, half, mut sub) = (0.5 * (sa + sb), 0.5 * (sb - sa), T::zero());
+            for (&qx, &qw) in rule.nodes().iter().zip(rule.weights()) {
+                sub += f((mid + half * qx).clamp(start, end.next_down())) * qw;
+            }
+            total += sub * (half / dt_tot);
+        }
+        start = end;
+    }
+    total
+}
+
+/// Piecewise 16-point Gauss-Legendre integral on `[t0, t1]` with strict interior node clamping.
+pub(crate) fn integrate_clamped_1d<T: Real>(
+    t0: f64,
+    t1: f64,
+    knots: &[f64],
+    rate_scale: f64,
+    f: impl FnMut(f64) -> T,
+) -> T {
+    if t1 <= t0 {
+        T::zero()
+    } else {
+        integrate_avg_clamped_1d(t0, t1, knots, rate_scale, f) * (t1 - t0)
+    }
+}
+
 /// Provider of currency discount curves for [`CrossAssetStepPropagator`].
 pub trait CrossAssetCurveProvider<T: Real> {
     fn num_ir_curves(&self) -> usize;
@@ -330,6 +394,114 @@ impl<T: Real> CrossAssetCurveProvider<T> for CrossAssetCurves<'_, T> {
     #[inline]
     fn ir_discount_factor(&self, ccy_idx: usize, t: f64) -> T {
         self.ir_curves[ccy_idx].discount_factor(t)
+    }
+}
+
+/// Initial commodity forward/futures price term structure $F_{\mathrm{com}}(0, T) > 0$.
+pub trait CommodityForwardCurve<T: Real = f64> {
+    /// Forward/futures price $F_{\mathrm{com}}(0, T)$ for delivery maturity $T \ge 0$.
+    fn forward(&self, maturity: f64) -> T;
+}
+
+impl<T: Real, C: CommodityForwardCurve<T> + ?Sized> CommodityForwardCurve<T> for &C {
+    #[inline]
+    fn forward(&self, maturity: f64) -> T {
+        (**self).forward(maturity)
+    }
+}
+
+/// Flat initial commodity forward curve $F_{\mathrm{com}}(0, T) \equiv F_0 > 0$.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlatComForwardCurve<T: Real = f64> {
+    level: T,
+}
+
+impl<T: Real> FlatComForwardCurve<T> {
+    /// Constructs a validated flat commodity forward curve requiring finite `level > 0`.
+    pub fn try_new(level: T) -> Result<Self, CrossAssetError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !level.all_lanes_finite() || level.val() <= 0.0 {
+                return Err(CrossAssetError::NonFiniteInput("flat com forward > 0"));
+            }
+            Ok(Self { level })
+        })
+    }
+
+    #[inline]
+    pub fn level(&self) -> T {
+        self.level
+    }
+}
+
+impl<T: Real> CommodityForwardCurve<T> for FlatComForwardCurve<T> {
+    #[inline]
+    fn forward(&self, _maturity: f64) -> T {
+        self.level
+    }
+}
+
+/// Piecewise log-linear commodity forward curve with flat endpoint extrapolation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PiecewiseComForwardCurve<T: Real = f64> {
+    times: Vec<f64>,
+    forwards: Vec<T>,
+}
+
+impl<T: Real> PiecewiseComForwardCurve<T> {
+    /// Constructs a validated piecewise log-linear commodity forward curve on strictly increasing
+    /// pillar times `0 <= t_0 < t_1 < ... < t_m` with strictly positive forwards.
+    pub fn try_new(times: Vec<f64>, forwards: Vec<T>) -> Result<Self, CrossAssetError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if times.is_empty() || times.len() != forwards.len() {
+                return Err(CrossAssetError::ParameterLengthMismatch(
+                    "commodity forward curve length mismatch",
+                ));
+            }
+            if times.iter().any(|&t| !t.is_finite() || t < 0.0)
+                || times.windows(2).any(|w| w[1] <= w[0])
+            {
+                return Err(CrossAssetError::InvalidKnotTimes(
+                    "commodity forward pillar times must be >= 0 and strictly increasing",
+                ));
+            }
+            if forwards
+                .iter()
+                .any(|f| !f.all_lanes_finite() || f.val() <= 0.0)
+            {
+                return Err(CrossAssetError::NonFiniteInput("com forward pillar > 0"));
+            }
+            Ok(Self { times, forwards })
+        })
+    }
+
+    #[inline]
+    pub fn times(&self) -> &[f64] {
+        &self.times
+    }
+
+    #[inline]
+    pub fn forwards(&self) -> &[T] {
+        &self.forwards
+    }
+}
+
+impl<T: Real> CommodityForwardCurve<T> for PiecewiseComForwardCurve<T> {
+    fn forward(&self, maturity: f64) -> T {
+        if maturity.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
+        let n = self.times.len();
+        if n == 1 || maturity <= self.times[0] {
+            return self.forwards[0];
+        }
+        if maturity >= self.times[n - 1] {
+            return self.forwards[n - 1];
+        }
+        let hi = self.times.partition_point(|&t| t < maturity);
+        let lo = hi - 1;
+        let w = (maturity - self.times[lo]) / (self.times[hi] - self.times[lo]);
+        let (f_lo, f_hi) = (self.forwards[lo], self.forwards[hi]);
+        f_lo * ((f_hi / f_lo).ln() * w).exp()
     }
 }
 

@@ -1297,19 +1297,35 @@ fn vol_of_vol_gaussian_limit_seasoned_120_fixings_absorbing_atom_and_gt2_rejecti
         50_000.0,
     )
     .unwrap();
-    assert!(matches!(
-        tr_120_3.price_nonlinear(
+    let cap_3 = tr_120_3
+        .price_nonlinear(
             origin(),
             dates,
             &r,
             &m_120,
             Cap { level: k_mid },
-            Default::default()
-        ),
-        Err(NonlinearVarianceError::UnsupportedDynamics)
-    ));
-    assert!(matches!(
-        tr_120_3.price_nonlinear(
+            Default::default(),
+        )
+        .unwrap();
+    let flr_3 = tr_120_3
+        .price_nonlinear(
+            origin(),
+            dates,
+            &r,
+            &m_120,
+            Floor { level: k_mid },
+            Default::default(),
+        )
+        .unwrap();
+    assert!(cap_3.evaluations > 0 && flr_3.evaluations > 0);
+    close(
+        cap_3.cap_rate.unwrap() - flr_3.floor_rate.unwrap(),
+        cap_3.fair_variance.unwrap() - k_mid,
+        1e-12,
+        "3-return CTMC cap-floor parity",
+    );
+    let vol_3 = tr_120_3
+        .price_nonlinear(
             origin(),
             dates,
             &r,
@@ -1318,10 +1334,12 @@ fn vol_of_vol_gaussian_limit_seasoned_120_fixings_absorbing_atom_and_gt2_rejecti
                 strike_vol: 0.2,
                 signed_notional_per_decimal_vol: 5_000.0,
             },
-            Default::default()
-        ),
-        Err(NonlinearVarianceError::UnsupportedDynamics)
-    ));
+            Default::default(),
+        )
+        .unwrap();
+    assert!(vol_3.evaluations > 0);
+    let fvol_3 = vol_3.fair_volatility.unwrap();
+    assert!(fvol_3.is_finite() && fvol_3 > 0.0 && fvol_3 < vol_3.fair_variance.unwrap().sqrt());
     // Strike strictly below already-booked QV succeeds linearly with 0 CF evaluations!
     let below_booked = tr_120_3
         .price_nonlinear(

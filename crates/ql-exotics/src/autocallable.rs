@@ -1,4 +1,4 @@
-use ql_ad::{Real, TapeScope, smooth_min_slice};
+use ql_ad::{CONST_IDX, Real, TapeScope, TapeVar, smooth_min_slice};
 use thiserror::Error;
 
 /// Typed failures for the Monte Carlo autocallable service boundary.
@@ -38,6 +38,15 @@ pub struct AutocallableRiskReport {
     pub rate_rho: f64,
     pub corr_cega: Vec<Vec<f64>>,
     pub corr_cega_stderr: Vec<Vec<f64>>,
+}
+/// Diagnostics returned alongside the single-sweep reverse-AAD autocallable risk report.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutocallableReverseAadDiagnostics {
+    pub report: AutocallableRiskReport,
+    /// Number of tape operations recorded in the shared prefix (inputs, Cholesky, drifts, discounts).
+    pub prefix_tape_len: usize,
+    /// Peak tape length observed across all Monte Carlo paths (`O(prefix + single_path)`).
+    pub peak_tape_len: usize,
 }
 fn nrm(s: &mut u64) -> f64 {
     *s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -463,6 +472,323 @@ pub fn price_worst_of_autocallable_aad_typed(
     seed: u64,
 ) -> Result<AutocallableRiskReport, AutocallableError> {
     price_worst_of_autocallable_aad(s, np, bins, seed).map_err(AutocallableError::InvalidInput)
+}
+
+fn validate_finite_spec_f64(s: &WorstOfAutocallableSpec<f64>) -> Result<usize, AutocallableError> {
+    let n = validate_dimensions(s).map_err(AutocallableError::InvalidInput)?;
+    let scalars_ok = [
+        s.notional,
+        s.rate,
+        s.knock_in_barrier,
+        s.put_strike,
+        s.smoothing_half_width,
+        s.smooth_min_temp,
+    ]
+    .iter()
+    .all(|x| x.is_finite());
+    let vecs_ok = s.spots.iter().all(|x| x.is_finite())
+        && s.vols.iter().all(|x| x.is_finite())
+        && s.divs.iter().all(|x| x.is_finite())
+        && s.observation_times.iter().all(|x| x.is_finite())
+        && s.autocall_barriers.iter().all(|x| x.is_finite())
+        && s.redemption_bonuses.iter().all(|x| x.is_finite())
+        && s.coupon_barriers.iter().all(|x| x.is_finite())
+        && s.coupon_rates.iter().all(|x| x.is_finite())
+        && s.correlation
+            .iter()
+            .all(|row| row.iter().all(|x| x.is_finite()));
+    if !scalars_ok || !vecs_ok {
+        return Err(AutocallableError::InvalidInput(
+            "non-finite autocallable input".into(),
+        ));
+    }
+    Ok(n)
+}
+
+/// Prices a worst-of autocallable and computes all `N` spot deltas, `N` vegas,
+/// rate rho, and `N(N-1)/2` symmetric correlation sensitivities (through Cholesky)
+/// in ONE single Monte Carlo sweep using prefix-marked reverse-mode `ArenaTape`,
+/// returning both the risk report and tape-memory diagnostics.
+pub fn price_worst_of_autocallable_reverse_aad_with_diagnostics(
+    s: &WorstOfAutocallableSpec<f64>,
+    np: usize,
+    bins: usize,
+    seed: u64,
+) -> Result<AutocallableReverseAadDiagnostics, AutocallableError> {
+    type V = TapeVar<f64>;
+    let n = validate_finite_spec_f64(s)?;
+    let m = s.observation_times.len();
+    let n_paths = np.max(1);
+    let n_bins = bins.clamp(1, n_paths);
+    let t_last = *s.observation_times.last().unwrap();
+
+    let _guard = TapeScope::guard();
+
+    let mut spots = Vec::with_capacity(n);
+    let mut vols = Vec::with_capacity(n);
+    let mut corr = vec![V::from_f64(0.0); n * n];
+    let mut corr_vars = Vec::with_capacity(n * (n - 1) / 2);
+    let rate = TapeScope::with_active(|tape| {
+        for &v in &s.spots {
+            spots.push(tape.variable(v));
+        }
+        for &v in &s.vols {
+            vols.push(tape.variable(v));
+        }
+        let r = tape.variable(s.rate);
+        for i in 0..n {
+            corr[i * n + i] = V::from_f64(s.correlation[i][i]);
+            for j in 0..i {
+                let c_ij = tape.variable(s.correlation[i][j]);
+                corr[i * n + j] = c_ij;
+                corr[j * n + i] = c_ij;
+                corr_vars.push(c_ij);
+            }
+        }
+        r
+    });
+
+    let mut l = vec![V::from_f64(0.0); n * n];
+    chol_flat_into(&corr, n, &mut l).map_err(AutocallableError::InvalidInput)?;
+
+    let mut drift_dt = vec![V::from_f64(0.0); m * n];
+    let mut vol_sqrt_dt = vec![V::from_f64(0.0); m * n];
+    let mut dfs = vec![V::from_f64(0.0); m];
+    let mut prev = 0.0;
+    for (k, &time) in s.observation_times.iter().enumerate() {
+        let dt = (time - prev).max(1e-12);
+        for i in 0..n {
+            let div_i = V::from_f64(s.divs[i]);
+            drift_dt[k * n + i] = (rate - div_i - vols[i] * vols[i] * 0.5) * dt;
+            vol_sqrt_dt[k * n + i] = vols[i] * V::from_f64(dt.sqrt());
+        }
+        dfs[k] = (-rate * V::from_f64(time)).exp();
+        prev = time;
+    }
+
+    let mark = TapeScope::with_active(|tape| {
+        tape.set_mark();
+        tape.mark()
+    });
+
+    let inv_refs: Vec<V> = s
+        .spots
+        .iter()
+        .map(|&v| V::from_f64(1.0 / ref_spot(v)))
+        .collect();
+    let mut x = vec![V::from_f64(0.0); n];
+    let mut uniforms = vec![0.0; n];
+    let mut z = vec![V::from_f64(0.0); n];
+    let mut rel = vec![V::from_f64(0.0); n];
+
+    let mut total_pv = 0.0;
+    let mut sum_sq = 0.0;
+    let mut call_probs = vec![0.0; m];
+    let mut exp_life = 0.0;
+    let mut bin_counts = vec![0usize; n_bins];
+    let mut bin_mark_adj = vec![vec![0.0; mark]; n_bins];
+    let mut adj_scratch: Vec<f64> = Vec::new();
+    let mut peak_tape_len = mark;
+
+    for p in 0..n_paths {
+        x.clone_from_slice(&spots);
+        let mut alive = V::from_f64(1.0);
+        let mut mem = V::from_f64(0.0);
+        let mut pv = V::from_f64(0.0);
+        let mut ki = V::from_f64(0.0);
+        let mut rng = seed.wrapping_add(p as u64);
+        let mut worst = V::from_f64(0.0);
+        for (k, &time) in s.observation_times.iter().enumerate() {
+            for value in &mut uniforms {
+                *value = nrm(&mut rng);
+            }
+            z.fill(V::from_f64(0.0));
+            for i in 0..n {
+                for j in 0..=i {
+                    z[i] += l[i * n + j] * V::from_f64(uniforms[j]);
+                }
+            }
+            for i in 0..n {
+                x[i] *= (drift_dt[k * n + i] + vol_sqrt_dt[k * n + i] * z[i]).exp();
+            }
+            for (i, (slot, &xi)) in rel.iter_mut().zip(&x).enumerate() {
+                *slot = xi * inv_refs[i];
+            }
+            worst = smooth_min_slice(&rel, s.smooth_min_temp);
+            let w = worst;
+            let call = w.smooth_heaviside_c2(
+                V::from_f64(s.autocall_barriers[k.min(s.autocall_barriers.len() - 1)]),
+                s.smoothing_half_width,
+            );
+            let cp = w.smooth_heaviside_c2(
+                V::from_f64(s.coupon_barriers[k.min(s.coupon_barriers.len() - 1)]),
+                s.smoothing_half_width,
+            );
+            let cpn = V::from_f64(s.coupon_rates[k.min(s.coupon_rates.len() - 1)]) + mem;
+            let df = dfs[k];
+            pv += alive * df * cp * cpn;
+            if s.memory_coupon {
+                mem = (V::from_f64(1.0) - cp) * cpn;
+            } else {
+                mem = V::from_f64(0.0);
+            }
+            let trig = (alive * call).val();
+            call_probs[k] += trig;
+            exp_life += trig * time;
+            pv += alive
+                * df
+                * V::from_f64(1.0 + s.redemption_bonuses[k.min(s.redemption_bonuses.len() - 1)])
+                * call;
+            alive *= V::from_f64(1.0) - call;
+            let hit =
+                V::from_f64(s.knock_in_barrier).smooth_heaviside_c2(w, s.smoothing_half_width);
+            if s.observe_ki_all_dates {
+                ki = ki + (V::from_f64(1.0) - ki) * hit;
+            } else {
+                ki = hit;
+            }
+        }
+        exp_life += alive.val() * t_last;
+        pv += alive
+            * dfs[m - 1]
+            * (V::from_f64(1.0)
+                - ki * (V::from_f64(s.put_strike) - worst).max_val(V::from_f64(0.0)));
+        pv *= V::from_f64(s.notional);
+
+        let pv_val = pv.val();
+        total_pv += pv_val;
+        sum_sq += pv_val * pv_val;
+        let b = p * n_bins / n_paths;
+        bin_counts[b] += 1;
+
+        TapeScope::with_active(|tape| {
+            let cur_len = tape.len();
+            if cur_len > peak_tape_len {
+                peak_tape_len = cur_len;
+            }
+            if pv.idx != CONST_IDX && (pv.idx as usize) < cur_len {
+                if adj_scratch.len() < cur_len {
+                    adj_scratch.resize(cur_len, 0.0);
+                }
+                adj_scratch[..cur_len].fill(0.0);
+                adj_scratch[pv.idx as usize] = 1.0;
+                tape.propagate_to_mark(&mut adj_scratch[..cur_len]);
+                let acc = &mut bin_mark_adj[b];
+                for (dst, &src) in acc.iter_mut().zip(&adj_scratch[..mark]) {
+                    *dst += src;
+                }
+            }
+            tape.rewind_to_mark();
+        });
+    }
+
+    let mut total_adj = vec![0.0; mark];
+    let mut bin_cega = vec![0.0; n_bins * n * n];
+    TapeScope::with_active(|tape| {
+        for b in 0..n_bins {
+            if bin_counts[b] == 0 {
+                continue;
+            }
+            tape.propagate_mark_to_start(&mut bin_mark_adj[b]);
+            for (dst, &src) in total_adj.iter_mut().zip(&bin_mark_adj[b]) {
+                *dst += src;
+            }
+            let mut pair_idx = 0usize;
+            for i in 0..n {
+                for j in 0..i {
+                    let d_val = bin_mark_adj[b][corr_vars[pair_idx].idx as usize];
+                    bin_cega[(b * n + i) * n + j] = d_val;
+                    bin_cega[(b * n + j) * n + i] = d_val;
+                    pair_idx += 1;
+                }
+            }
+        }
+    });
+
+    let inv_n = 1.0 / n_paths as f64;
+    let price = total_pv * inv_n;
+    let var = (sum_sq * inv_n - price * price).max(0.0);
+    let stderr = (var / n_paths as f64).sqrt();
+    for prob in &mut call_probs {
+        *prob *= inv_n;
+    }
+    let expected_life = exp_life * inv_n;
+
+    let spot_deltas: Vec<f64> = spots
+        .iter()
+        .map(|v| total_adj[v.idx as usize] * inv_n)
+        .collect();
+    let vegas: Vec<f64> = vols
+        .iter()
+        .map(|v| total_adj[v.idx as usize] * inv_n)
+        .collect();
+    let rate_rho = total_adj[rate.idx as usize] * inv_n;
+
+    let mut c = vec![vec![0.0; n]; n];
+    let mut c_err = vec![vec![0.0; n]; n];
+    let mut pair_idx = 0usize;
+    for i in 0..n {
+        for j in 0..i {
+            let c_val = total_adj[corr_vars[pair_idx].idx as usize] * inv_n;
+            c[i][j] = c_val;
+            c[j][i] = c_val;
+            if n_bins > 1 {
+                let means: Vec<f64> = (0..n_bins)
+                    .filter(|&b| bin_counts[b] > 0)
+                    .map(|b| bin_cega[(b * n + i) * n + j] / bin_counts[b] as f64)
+                    .collect();
+                let bm = means.iter().sum::<f64>() / means.len() as f64;
+                let bv = means.iter().map(|&x| (x - bm) * (x - bm)).sum::<f64>()
+                    / (means.len() * (means.len() - 1).max(1)) as f64;
+                c_err[i][j] = bv.sqrt();
+                c_err[j][i] = c_err[i][j];
+            }
+            pair_idx += 1;
+        }
+    }
+
+    let all_finite = price.is_finite()
+        && stderr.is_finite()
+        && expected_life.is_finite()
+        && rate_rho.is_finite()
+        && call_probs.iter().all(|x| x.is_finite())
+        && spot_deltas.iter().all(|x| x.is_finite())
+        && vegas.iter().all(|x| x.is_finite())
+        && c.iter().all(|row| row.iter().all(|x| x.is_finite()))
+        && c_err.iter().all(|row| row.iter().all(|x| x.is_finite()));
+    if !all_finite {
+        return Err(AutocallableError::InvalidInput(
+            "non-finite autocallable reverse-AAD output".into(),
+        ));
+    }
+
+    Ok(AutocallableReverseAadDiagnostics {
+        report: AutocallableRiskReport {
+            price,
+            stderr,
+            autocall_probabilities: call_probs,
+            expected_life,
+            spot_deltas,
+            vegas,
+            rate_rho,
+            corr_cega: c,
+            corr_cega_stderr: c_err,
+        },
+        prefix_tape_len: mark,
+        peak_tape_len,
+    })
+}
+
+/// Prices a worst-of autocallable and computes all `N` spot deltas, `N` vegas,
+/// rate rho, and `N(N-1)/2` symmetric correlation sensitivities (through Cholesky)
+/// in ONE single Monte Carlo sweep using prefix-marked reverse-mode `ArenaTape`.
+pub fn price_worst_of_autocallable_reverse_aad_typed(
+    s: &WorstOfAutocallableSpec<f64>,
+    np: usize,
+    bins: usize,
+    seed: u64,
+) -> Result<AutocallableRiskReport, AutocallableError> {
+    price_worst_of_autocallable_reverse_aad_with_diagnostics(s, np, bins, seed).map(|d| d.report)
 }
 
 fn validate_checked_autocallable<T: Real>(

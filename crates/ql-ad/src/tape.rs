@@ -2,6 +2,7 @@ mod arena_core;
 mod checkpoint;
 mod jet_hessian;
 mod real_ops_and_revolve;
+mod simd_tape;
 #[cfg(test)]
 mod tests;
 
@@ -13,4 +14,8 @@ pub use arena_core::{
 pub use real_ops_and_revolve::{
     SavineRevolveCheckpointReport, SavineRevolveCheckpointSpec,
     execute_savine_revolve_checkpointed_adjoint,
+};
+pub use simd_tape::{
+    SimdAdjointAccumulator, SimdAdjointResult, SimdTapeGuard, SimdTapeScope, TapeVar8,
+    sum_simd_lanes,
 };

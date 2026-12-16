@@ -1,0 +1,1536 @@
+use ql_ad::{ArenaTape, Dual, Dual2, Real, TapeScope, TapeVar};
+use ql_scripting::*;
+
+/// 4th-order central finite difference:
+/// `(-f(x + 2h) + 8 f(x + h) - 8 f(x - h) + f(x - 2h)) / (12 h)`.
+fn central_fd4(f: impl Fn(f64) -> f64, x: f64, h: f64) -> f64 {
+    (-f(x + 2.0 * h) + 8.0 * f(x + h) - 8.0 * f(x - h) + f(x - 2.0 * h)) / (12.0 * h)
+}
+
+fn multi_ccy_test_program() -> ScriptDslProgram {
+    let src = r#"
+        var eur_acc = 0.02;
+        var gbp_bonus = 1.5;
+
+        event 0.5 {
+            if (spot(0) >= 98.0 and (spot(1) >= 95.0 or not (spot(2) < 100.0))) {
+                eur_acc = eur_acc + 0.002 * (spot(0) - 90.0) + 0.001 * spot(1);
+                pay(12.0 + 0.15 * spot(0), 0.5);
+                pay_ccy(18.0 + 0.10 * spot(1) + 10.0 * eur_acc, 1, 0.5);
+            } else {
+                eur_acc = eur_acc + 0.0005 * spot(1);
+                pay_ccy(7.5 + 0.04 * spot(2), 1, 0.5);
+            }
+            pay_ccy(4.0 + 2.0 * barrier(spot(2), 101.0, 12.0), 2, 0.5);
+            autocall(min(spot(0), spot(1)), 108.0, 20.0, 95.0 + 5.0 * eur_acc, 0.5);
+        }
+
+        event 1.0 {
+            if (spot(1) >= 99.0) {
+                pay(20.0 + 0.08 * (spot(0) + spot(1)), 1.0);
+                pay_ccy(15.0 + 0.12 * smooth_step(spot(2), fixing(2, 0), 15.0) * spot(2), 2, 1.0);
+            } else {
+                pay_ccy(11.0 + 0.06 * max(spot(0), spot(1)), 1, 1.0);
+                pay_ccy(gbp_bonus + 0.05 * spot(2), 2, 1.0);
+            }
+        }
+    "#;
+    parse_script_dsl(src).expect("multi-currency test script should parse")
+}
+
+#[test]
+fn multi_currency_ssa_parity_vs_evaluate_compiled_dsl_path_and_sensitivities() {
+    let prog = multi_ccy_test_program();
+    let hw = 20.0;
+    let rates = [0.045, 0.025, 0.038];
+    let fx_spots = [1.0, 1.12, 1.27];
+
+    // Existing single-currency API compatibility: lowering without MultiCurrencyLoweringEnv
+    // must continue to reject currency_index != 0 with MultiCurrencyUnsupportedInSsa.
+    assert_eq!(
+        lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::new(hw, rates[0])),
+        Err(ScriptDomainError::MultiCurrencyUnsupportedInSsa { currency_index: 1 })
+    );
+
+    let env_flat = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&rates, &fx_spots).unwrap();
+    let compiled_flat =
+        lower_to_compiled_multi_currency(&prog, &ScriptLoweringConfig::new(hw, 0.0), &env_flat)
+            .unwrap();
+    let layout = compiled_flat
+        .multi_currency
+        .as_ref()
+        .expect("multi-currency layout must be populated");
+    assert_eq!(layout.num_currencies, 3);
+    assert_eq!(layout.spot_slot_count, 6);
+    assert!(layout.df_slots.len() >= 5);
+    assert_eq!(layout.fx_slots.len(), 2);
+
+    // Distinct log-linear discount-factor pillar curves matching the flat rates at t = 0.5, 1.0.
+    let pillar_curves: Vec<CurrencyDiscountCurve> = rates
+        .iter()
+        .map(|&r| CurrencyDiscountCurve::LogLinearDfs {
+            times: vec![0.25, 0.75, 1.5],
+            dfs: vec![(-r * 0.25).exp(), (-r * 0.75).exp(), (-r * 1.5).exp()],
+        })
+        .collect();
+    let env_curves =
+        MultiCurrencyLoweringEnv::from_curves_and_static_fx(pillar_curves, &fx_spots).unwrap();
+    let compiled_curves = lower_to_compiled_multi_asset(
+        &prog,
+        &ScriptLoweringConfig::new(hw, 0.0).with_multi_currency(env_curves),
+    )
+    .unwrap();
+
+    let compiled_dsl = compile_dsl_fuzzy(&prog, hw, HistoricalFixings::default()).unwrap();
+
+    // Test paths both strictly inside fuzzy transition bands and away from thresholds.
+    let test_paths: [[f64; 6]; 4] = [
+        [101.5, 97.2, 102.4, 104.1, 100.3, 99.6],
+        [94.0, 92.5, 98.0, 96.2, 95.8, 105.0],
+        [114.0, 111.5, 106.0, 109.0, 107.0, 103.5],
+        [99.0, 99.0, 101.0, 101.0, 99.0, 101.0],
+    ];
+
+    for path in test_paths {
+        let ref_f64 = evaluate_compiled_dsl_path(&compiled_dsl, &path, &rates, &fx_spots)
+            .unwrap()
+            .domestic_total;
+        let ssa_flat_pv = compiled_flat.eval_multi_ccy_path(&path, None).unwrap();
+        let ssa_curve_pv = compiled_curves.eval_multi_ccy_path(&path, None).unwrap();
+
+        assert!(
+            (ssa_flat_pv - ref_f64).abs() < 1e-13,
+            "flat multi-ccy SSA mismatch: ssa={ssa_flat_pv} vs dsl={ref_f64}"
+        );
+        assert!(
+            (ssa_curve_pv - ref_f64).abs() < 1e-13,
+            "pillar-curve multi-ccy SSA mismatch: ssa={ssa_curve_pv} vs dsl={ref_f64}"
+        );
+
+        // Full 11-parameter Dual<11> reference wrt [6 spots, 3 discount rates, 2 foreign FX spots].
+        let d_spots: [Dual<11>; 6] = std::array::from_fn(|i| Dual::variable(path[i], i));
+        let d_rates: [Dual<11>; 3] = std::array::from_fn(|c| Dual::variable(rates[c], 6 + c));
+        let d_fx = [
+            Dual::from_value(1.0),
+            Dual::variable(fx_spots[1], 9),
+            Dual::variable(fx_spots[2], 10),
+        ];
+        let d_ref = evaluate_compiled_dsl_path(&compiled_dsl, &d_spots, &d_rates, &d_fx)
+            .unwrap()
+            .domestic_total;
+
+        let aad = compiled_flat.eval_multi_ccy_path_aad(&path, None).unwrap();
+        assert!((aad.pv - d_ref.val).abs() < 1e-13);
+        for i in 0..6 {
+            assert!(
+                (aad.spot_grads[i] - d_ref.d[i]).abs() < 1e-13,
+                "spot grad[{i}]: ssa={} vs dual={}",
+                aad.spot_grads[i],
+                d_ref.d[i]
+            );
+        }
+        for c in 0..3 {
+            assert!(
+                (aad.zero_rate_grads[c] - d_ref.d[6 + c]).abs() < 1e-13,
+                "zero_rate grad[{c}]: ssa={} vs dual={}",
+                aad.zero_rate_grads[c],
+                d_ref.d[6 + c]
+            );
+        }
+        for c in 1..3 {
+            assert!(
+                (aad.fx_currency_grads[c] - d_ref.d[8 + c]).abs() < 1e-13,
+                "fx grad[{c}]: ssa={} vs dual={}",
+                aad.fx_currency_grads[c],
+                d_ref.d[8 + c]
+            );
+        }
+
+        // Verify direct DF slot sensitivities against 4th-order central FD without re-lowering.
+        let base_inputs = compiled_flat.assemble_path_inputs(&path, None).unwrap();
+        for (idx, df_slot) in layout.df_slots.iter().enumerate() {
+            let fd = central_fd4(
+                |v| {
+                    let mut x = base_inputs.clone();
+                    x[df_slot.slot] = v;
+                    compiled_flat.eval_path(&x).unwrap()
+                },
+                base_inputs[df_slot.slot],
+                1e-2,
+            );
+            assert!(
+                (aad.df_grads[idx] - fd).abs() < 1e-11,
+                "df_slot[{idx}] grad={} vs fd4={fd}",
+                aad.df_grads[idx]
+            );
+        }
+    }
+
+    // Verify shifted curves/FX evaluation via assemble_path_inputs_with_env without re-lowering.
+    let shifted_rates = [0.052, 0.019, 0.041];
+    let shifted_fx = [1.0, 1.18, 1.31];
+    let shifted_env =
+        MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&shifted_rates, &shifted_fx).unwrap();
+    let shifted_inputs = compiled_flat
+        .assemble_path_inputs_with_env(&test_paths[0], &shifted_env, None)
+        .unwrap();
+    let shifted_ssa = compiled_flat.eval_path(&shifted_inputs).unwrap();
+    let shifted_ref =
+        evaluate_compiled_dsl_path(&compiled_dsl, &test_paths[0], &shifted_rates, &shifted_fx)
+            .unwrap()
+            .domestic_total;
+    assert!((shifted_ssa - shifted_ref).abs() < 1e-13);
+
+    // Verify pathwise FX with DomesticAtEventDate (both payment == event date and deferred payment).
+    let deferred_src = r#"
+        event 0.5 {
+            pay_ccy(100.0 + 0.5 * spot(0), 1, 0.5);
+            pay_ccy(50.0 + 0.25 * spot(0), 1, 1.0);
+        }
+        event 1.0 {
+            pay(25.0 + 0.1 * spot(0), 1.0);
+            pay_ccy(80.0 + 0.2 * spot(0), 1, 1.0);
+        }
+    "#;
+    let deferred_prog = parse_script_dsl(deferred_src).unwrap();
+    let pw_env = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0.04, 0.02], &[1.0, 1.10])
+        .unwrap()
+        .with_pathwise_fx(1)
+        .unwrap()
+        .with_pathwise_fx_discounting(PathwiseFxDiscounting::DomesticAtEventDate);
+    let pw_compiled = lower_to_compiled_multi_currency(
+        &deferred_prog,
+        &ScriptLoweringConfig::new(5.0, 0.0),
+        &pw_env,
+    )
+    .unwrap();
+
+    let s = [102.0, 106.0];
+    let fx_path = [1.14, 1.19]; // EUR/USD at t = 0.5 and t = 1.0
+    let pw_aad = pw_compiled
+        .eval_multi_ccy_path_aad(&s, Some(&fx_path))
+        .unwrap();
+    let df0_05 = (-0.04_f64 * 0.5).exp();
+    let df0_10 = (-0.04_f64 * 1.0).exp();
+    let df1_05 = (-0.02_f64 * 0.5).exp();
+    let df1_10 = (-0.02_f64 * 1.0).exp();
+    let expected_pw = (100.0 + 0.5 * s[0]) * fx_path[0] * df0_05
+        + (50.0 + 0.25 * s[0]) * fx_path[0] * df0_05 * (df1_10 / df1_05)
+        + (25.0 + 0.1 * s[1]) * df0_10
+        + (80.0 + 0.2 * s[1]) * fx_path[1] * df0_10;
+    assert!((pw_aad.pv - expected_pw).abs() < 1e-13);
+
+    // Check zero-rate sensitivity of deferred foreign leg against 4th-order central FD.
+    for ccy in 0..2 {
+        let fd_r = central_fd4(
+            |r_shift| {
+                let mut r_vec = [0.04, 0.02];
+                r_vec[ccy] = r_shift;
+                let e = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&r_vec, &[1.0, 1.10])
+                    .unwrap()
+                    .with_pathwise_fx(1)
+                    .unwrap();
+                let inp = pw_compiled
+                    .assemble_path_inputs_with_env(&s, &e, Some(&fx_path))
+                    .unwrap();
+                pw_compiled.eval_path(&inp).unwrap()
+            },
+            if ccy == 0 { 0.04 } else { 0.02 },
+            1e-3,
+        );
+        assert!(
+            (pw_aad.zero_rate_grads[ccy] - fd_r).abs() < 1e-10,
+            "pathwise deferred zero_rate_grad[{ccy}]={} vs fd4={fd_r}",
+            pw_aad.zero_rate_grads[ccy]
+        );
+    }
+
+    // Verify ForeignCurveDirect pathwise FX convention and eval_multi_ccy_soa_aad unpacking.
+    let fcd_env = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0.04, 0.02], &[1.0, 1.10])
+        .unwrap()
+        .with_pathwise_fx(1)
+        .unwrap()
+        .with_pathwise_fx_discounting(PathwiseFxDiscounting::ForeignCurveDirect);
+    let fcd_compiled = lower_to_compiled_multi_currency(
+        &deferred_prog,
+        &ScriptLoweringConfig::new(5.0, 0.0),
+        &fcd_env,
+    )
+    .unwrap();
+    let fcd_pv = fcd_compiled
+        .eval_multi_ccy_path(&s, Some(&fx_path))
+        .unwrap();
+    let expected_fcd = (100.0 + 0.5 * s[0]) * df1_05 * fx_path[0]
+        + (50.0 + 0.25 * s[0]) * df1_10 * fx_path[0]
+        + (25.0 + 0.1 * s[1]) * df0_10
+        + (80.0 + 0.2 * s[1]) * df1_10 * fx_path[1];
+    assert!((fcd_pv - expected_fcd).abs() < 1e-13);
+
+    // Verify eval_multi_ccy_soa_aad unpacks zero_rate_grads and fx_currency_grads identically to eval_multi_ccy_path_aad.
+    let soa_s0 = [101.5, 94.0, 114.0];
+    let soa_s1 = [97.2, 92.5, 111.5];
+    let soa_s2 = [102.4, 98.0, 106.0];
+    let soa_s3 = [104.1, 96.2, 109.0];
+    let soa_s4 = [100.3, 95.8, 107.0];
+    let soa_s5 = [99.6, 105.0, 103.5];
+    let soa_res = compiled_flat
+        .eval_multi_ccy_soa_aad(
+            &[&soa_s0, &soa_s1, &soa_s2, &soa_s3, &soa_s4, &soa_s5],
+            None,
+        )
+        .unwrap();
+    for (p, path) in test_paths[..3].iter().enumerate() {
+        let single = compiled_flat.eval_multi_ccy_path_aad(path, None).unwrap();
+        assert!((soa_res.pvs[p] - single.pv).abs() < 1e-13);
+        for c in 0..3 {
+            assert!((soa_res.zero_rate_grads[c][p] - single.zero_rate_grads[c]).abs() < 1e-13);
+            assert!((soa_res.fx_currency_grads[c][p] - single.fx_currency_grads[c]).abs() < 1e-13);
+        }
+    }
+
+    // Insufficient currency count in MultiCurrencyLoweringEnv must fail cleanly.
+    let short_env =
+        MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0.04, 0.02], &[1.0, 1.12]).unwrap();
+    assert!(matches!(
+        lower_to_compiled_multi_currency(&prog, &ScriptLoweringConfig::new(hw, 0.0), &short_env),
+        Err(ScriptDomainError::InvalidEvaluationInput(_))
+    ));
+}
+
+#[test]
+fn eval_f64x8_aad_matches_scalar_eval_soa_aad_across_all_tail_sizes() {
+    let prog = multi_ccy_test_program();
+    let hw = 20.0;
+    let rates = [0.045, 0.025, 0.038];
+    let fx_spots = [1.0, 1.12, 1.27];
+    let env = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&rates, &fx_spots)
+        .unwrap()
+        .with_pathwise_fx(2)
+        .unwrap();
+    let compiled =
+        lower_to_compiled_multi_currency(&prog, &ScriptLoweringConfig::new(hw, 0.0), &env).unwrap();
+    let layout = compiled.multi_currency.as_ref().unwrap();
+    assert_eq!(layout.fx_slots.len(), 3); // 1 static EUR + 2 pathwise GBP events
+
+    // Also include a single-currency guarded-division script to verify Div opcode SIMD AAD parity.
+    let div_prog = parse_script_dsl(
+        r#"
+        event 1.0 {
+            if (spot(0) >= 110.0) {
+                pay(100.0 / (spot(0) - 95.0), 1.0);
+            } else {
+                pay(max(spot(0) - 90.0, 0.0), 1.0);
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let div_compiled =
+        lower_to_compiled_multi_asset(&div_prog, &ScriptLoweringConfig::new(4.0, 0.03)).unwrap();
+
+    for n_paths in [1usize, 7, 8, 9, 17, 64] {
+        let mut spot_data = vec![vec![0.0; n_paths]; 6];
+        for p in 0..n_paths {
+            let t = p as f64;
+            // Include tie-breaking case (spot(0) == spot(1)) on p % 7 == 0 and varied fuzzy bands.
+            let s0 = 96.0 + 18.0 * ((t * 0.37).sin() * 0.5 + 0.5);
+            let s1 = if p % 7 == 0 {
+                s0
+            } else {
+                93.0 + 20.0 * ((t * 0.61 + 1.0).cos() * 0.5 + 0.5)
+            };
+            let s2 = 95.0 + 16.0 * ((t * 0.29 + 0.4).sin() * 0.5 + 0.5);
+            spot_data[0][p] = s0;
+            spot_data[1][p] = s1;
+            spot_data[2][p] = s2;
+            spot_data[3][p] = s0 * (0.94 + 0.14 * ((t * 0.43).cos() * 0.5 + 0.5));
+            spot_data[4][p] = s1 * (0.92 + 0.16 * ((t * 0.53).sin() * 0.5 + 0.5));
+            spot_data[5][p] = s2 * (0.95 + 0.12 * ((t * 0.71).cos() * 0.5 + 0.5));
+        }
+        let spot_refs: Vec<&[f64]> = spot_data.iter().map(Vec::as_slice).collect();
+
+        // Pathwise FX slices matching layout.fx_slots order (EUR static, GBP event 0, GBP event 1).
+        let fx_eur = vec![fx_spots[1]; n_paths];
+        let fx_gbp_0: Vec<f64> = (0..n_paths)
+            .map(|p| 1.22 + 0.12 * ((p as f64 * 0.31).sin() * 0.5 + 0.5))
+            .collect();
+        let fx_gbp_1: Vec<f64> = (0..n_paths)
+            .map(|p| 1.20 + 0.15 * ((p as f64 * 0.47).cos() * 0.5 + 0.5))
+            .collect();
+        let fx_refs = [fx_eur.as_slice(), fx_gbp_0.as_slice(), fx_gbp_1.as_slice()];
+
+        let full_inputs = compiled
+            .assemble_soa_inputs(&spot_refs, Some(&fx_refs))
+            .unwrap();
+        let full_refs: Vec<&[f64]> = full_inputs.iter().map(Vec::as_slice).collect();
+
+        let (scalar_pvs, scalar_grads) = compiled.eval_soa_aad(&full_refs).unwrap();
+        let (simd_pvs, simd_grads) = compiled.eval_f64x8_aad(&full_refs).unwrap();
+        let total_slots = compiled.num_slots();
+
+        assert_eq!(simd_pvs.len(), n_paths);
+        assert_eq!(simd_grads.len(), total_slots);
+        for p in 0..n_paths {
+            assert!(
+                (simd_pvs[p] - scalar_pvs[p]).abs() < 1e-13,
+                "n_paths={n_paths} path={p}: simd_pv={} vs scalar_pv={}",
+                simd_pvs[p],
+                scalar_pvs[p]
+            );
+            for s in 0..total_slots {
+                assert!(
+                    (simd_grads[s][p] - scalar_grads[s][p]).abs() < 1e-13,
+                    "n_paths={n_paths} path={p} slot={s}: simd_g={} vs scalar_g={}",
+                    simd_grads[s][p],
+                    scalar_grads[s][p]
+                );
+            }
+        }
+
+        // Verify deterministic row-major SIMD mean reduction parity and repeatability.
+        let summary_a = compiled.eval_f64x8_aad_mean(&full_refs).unwrap();
+        let summary_b = compiled.eval_f64x8_aad_mean(&full_refs).unwrap();
+        assert_eq!(summary_a, summary_b);
+        let ref_mean_pv = scalar_pvs.iter().sum::<f64>() / (n_paths as f64);
+        assert!((summary_a.mean_pv - ref_mean_pv).abs() < 1e-13);
+        for s in 0..total_slots {
+            let ref_mean_g = scalar_grads[s].iter().sum::<f64>() / (n_paths as f64);
+            assert!(
+                (summary_a.mean_slot_grads[s] - ref_mean_g).abs() < 1e-13,
+                "n_paths={n_paths} slot={s}: mean_g={} vs ref={ref_mean_g}",
+                summary_a.mean_slot_grads[s]
+            );
+        }
+
+        // Verify weighted upstream adjoint SIMD sweep parity.
+        let weights: Vec<f64> = (0..n_paths)
+            .map(|p| 0.5 + ((p as f64) + 1.0) / (n_paths as f64))
+            .collect();
+        let (w_pvs, w_grads) = compiled
+            .eval_f64x8_aad_with_adjoints(&full_refs, &weights)
+            .unwrap();
+        for p in 0..n_paths {
+            assert!((w_pvs[p] - scalar_pvs[p]).abs() < 1e-13);
+            for s in 0..total_slots {
+                let expected = weights[p] * scalar_grads[s][p];
+                assert!((w_grads[s][p] - expected).abs() < 1e-13);
+            }
+        }
+
+        // Verify guarded-division script SIMD AAD parity across all n_paths including tail lanes.
+        let div_spots: Vec<f64> = (0..n_paths)
+            .map(|p| 95.0 + 25.0 * (p as f64) / (n_paths.max(2) as f64))
+            .collect();
+        let (d_sc_pvs, d_sc_grads) = div_compiled.eval_soa_aad(&[&div_spots]).unwrap();
+        let (d_sm_pvs, d_sm_grads) = div_compiled.eval_f64x8_aad(&[&div_spots]).unwrap();
+        for p in 0..n_paths {
+            assert!((d_sm_pvs[p] - d_sc_pvs[p]).abs() < 1e-13);
+            assert!((d_sm_grads[0][p] - d_sc_grads[0][p]).abs() < 1e-13);
+        }
+    }
+}
+
+/// Deterministic Box-Muller normal variates for reproducible Bermudan MC paths.
+fn deterministic_normals(count: usize, seed: u64) -> Vec<f64> {
+    let mut state = seed;
+    let mut next_u01 = || -> f64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (((z >> 11) as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
+    };
+    let mut out = Vec::with_capacity(count);
+    while out.len() < count {
+        let u1 = next_u01().clamp(1e-12, 1.0 - 1e-12);
+        let u2 = next_u01();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = 2.0 * std::f64::consts::PI * u2;
+        out.push(r * theta.cos());
+        if out.len() < count {
+            out.push(r * theta.sin());
+        }
+    }
+    out
+}
+
+/// Centered quadratic 2-asset polynomial basis
+/// `phi(x0, x1) = [1, x0, x1, x0^2, x0*x1, x1^2]` with `x_a = (S_a - center) / scale`,
+/// returning `(phi, d_phi_d_s0, d_phi_d_s1)`.
+fn build_two_asset_quad_basis(
+    s0: &[f64],
+    s1: &[f64],
+    center: f64,
+    scale: f64,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = s0.len();
+    let k = 6usize;
+    let inv = 1.0 / scale;
+    let mut phi = Vec::with_capacity(n * k);
+    let mut dphi_ds0 = Vec::with_capacity(n * k);
+    let mut dphi_ds1 = Vec::with_capacity(n * k);
+    for i in 0..n {
+        let x0 = (s0[i] - center) * inv;
+        let x1 = (s1[i] - center) * inv;
+        phi.extend_from_slice(&[1.0, x0, x1, x0 * x0, x0 * x1, x1 * x1]);
+        dphi_ds0.extend_from_slice(&[0.0, inv, 0.0, 2.0 * x0 * inv, x1 * inv, 0.0]);
+        dphi_ds1.extend_from_slice(&[0.0, 0.0, inv, 0.0, x0 * inv, 2.0 * x1 * inv]);
+    }
+    (phi, dphi_ds0, dphi_ds1)
+}
+
+#[test]
+fn eval_amc_lsmc_aad_full_regression_vjp_and_frozen_danskin_vs_4th_order_fd_bermudan_worst_of() {
+    // Multi-currency 2-asset Bermudan worst-of put (EUR payoff converted to USD):
+    // - Exercise at t1 = 0.5: pay_ccy(max(100 - min(spot(0), spot(1)), 0), 1, 0.5)
+    // - Continuation at t2 = 1.0 (with path-dependent fixing(0, 0) from t1):
+    //   pay_ccy(max(100 - min(spot(0), spot(1)), 0) + 0.05 * max(spot(0) - fixing(0, 0), 0), 1, 1.0)
+    let ex_prog = parse_script_dsl(
+        r#"
+        event 0.5 {
+            pay_ccy(max(100.0 - min(spot(0), spot(1)), 0.0), 1, 0.5);
+        }
+        "#,
+    )
+    .unwrap();
+    let cont_prog = parse_script_dsl(
+        r#"
+        var dummy = 0.0;
+        event 0.5 {
+            dummy = spot(0) + spot(1);
+        }
+        event 1.0 {
+            pay_ccy(max(100.0 - min(spot(0), spot(1)), 0.0) + 0.05 * max(spot(0) - fixing(0, 0), 0.0), 1, 1.0);
+        }
+        "#,
+    )
+    .unwrap();
+
+    let hw = 4.5;
+    let ridge = 1e-4;
+    let rates = [0.04, 0.025];
+    let fx_spots = [1.0, 1.15];
+    let env = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&rates, &fx_spots).unwrap();
+
+    let ex_script =
+        lower_to_compiled_multi_currency(&ex_prog, &ScriptLoweringConfig::new(hw, 0.0), &env)
+            .unwrap();
+    let cont_script =
+        lower_to_compiled_multi_currency(&cont_prog, &ScriptLoweringConfig::new(hw, 0.0), &env)
+            .unwrap();
+
+    // Non-multiple-of-8 path count (37 = 4 * 8 + 5) to exercise SIMD tail lanes inside LSMC too.
+    let n_paths = 37usize;
+    let normals = deterministic_normals(n_paths * 4, 0x5EED_B3A7_CAFE_1234);
+    let rho = 0.45_f64;
+    let sqrt_1m_rho2 = (1.0 - rho * rho).sqrt();
+    let sig0 = 0.24_f64;
+    let sig1 = 0.28_f64;
+    let r_dom = rates[0];
+    let dt1 = 0.5_f64;
+    let dt2 = 0.5_f64;
+
+    // Precompute GBM multiplicative path factors g_a(t) = S_a(t) / S_a(0) so bumps to S_a(0)
+    // scale S_a(t1) and S_a(t2) smoothly without crossing kinks.
+    let mut g0_t1 = Vec::with_capacity(n_paths);
+    let mut g1_t1 = Vec::with_capacity(n_paths);
+    let mut g0_t2 = Vec::with_capacity(n_paths);
+    let mut g1_t2 = Vec::with_capacity(n_paths);
+    for p in 0..n_paths {
+        let z0_1 = normals[4 * p];
+        let z1_1 = rho * z0_1 + sqrt_1m_rho2 * normals[4 * p + 1];
+        let z0_2 = normals[4 * p + 2];
+        let z1_2 = rho * z0_2 + sqrt_1m_rho2 * normals[4 * p + 3];
+        let f0_1 = ((r_dom - 0.5 * sig0 * sig0) * dt1 + sig0 * dt1.sqrt() * z0_1).exp();
+        let f1_1 = ((r_dom - 0.5 * sig1 * sig1) * dt1 + sig1 * dt1.sqrt() * z1_1).exp();
+        let f0_2 = f0_1 * ((r_dom - 0.5 * sig0 * sig0) * dt2 + sig0 * dt2.sqrt() * z0_2).exp();
+        let f1_2 = f1_1 * ((r_dom - 0.5 * sig1 * sig1) * dt2 + sig1 * dt2.sqrt() * z1_2).exp();
+        g0_t1.push(f0_1);
+        g1_t1.push(f1_1);
+        g0_t2.push(f0_2);
+        g1_t2.push(f1_2);
+    }
+
+    let s0_init = 96.0_f64;
+    let s1_init = 98.5_f64;
+    let df_t1_init = (-rates[1] * 0.5).exp();
+    let df_t2_init = (-rates[1] * 1.0).exp();
+    let fx_init = fx_spots[1];
+
+    // Helper to build all slot buffers and basis matrix from market parameters
+    // (s0_0, s1_0, df_t1, df_t2, fx_eur).
+    let build_inputs = |s0_0: f64, s1_0: f64, df_t1: f64, df_t2: f64, fx: f64| {
+        let s0_1: Vec<f64> = g0_t1.iter().map(|&g| s0_0 * g).collect();
+        let s1_1: Vec<f64> = g1_t1.iter().map(|&g| s1_0 * g).collect();
+        let s0_2: Vec<f64> = g0_t2.iter().map(|&g| s0_0 * g).collect();
+        let s1_2: Vec<f64> = g1_t2.iter().map(|&g| s1_0 * g).collect();
+        let (phi, dphi_ds0, dphi_ds1) = build_two_asset_quad_basis(&s0_1, &s1_1, 100.0, 25.0);
+        // ex_script slots: [s0_t1, s1_t1, df(1, 0.5), fx(1)]
+        let ex_slots = vec![
+            s0_1.clone(),
+            s1_1.clone(),
+            vec![df_t1; n_paths],
+            vec![fx; n_paths],
+        ];
+        // cont_script slots: [s0_t1, s1_t1, s0_t2, s1_t2, df(1, 1.0), fx(1)]
+        let cont_slots = vec![
+            s0_1,
+            s1_1,
+            s0_2,
+            s1_2,
+            vec![df_t2; n_paths],
+            vec![fx; n_paths],
+        ];
+        (ex_slots, cont_slots, phi, dphi_ds0, dphi_ds1)
+    };
+
+    let (ex_slots, cont_slots, phi, dphi_ds0, dphi_ds1) =
+        build_inputs(s0_init, s1_init, df_t1_init, df_t2_init, fx_init);
+    let ex_refs: Vec<&[f64]> = ex_slots.iter().map(Vec::as_slice).collect();
+    let cont_refs: Vec<&[f64]> = cont_slots.iter().map(Vec::as_slice).collect();
+    let intrinsic = ex_script.eval_f64x8(&ex_refs).unwrap();
+
+    // 1. Run eval_amc_lsmc_aad in BOTH FullRegressionVjp and FrozenPolicyDanskin modes.
+    let res_full = cont_script
+        .eval_amc_lsmc_aad(
+            &cont_refs,
+            &intrinsic,
+            &phi,
+            6,
+            ridge,
+            AmcAadMode::FullRegressionVjp,
+        )
+        .unwrap();
+    let res_danskin = cont_script
+        .eval_amc_lsmc_aad(
+            &cont_refs,
+            &intrinsic,
+            &phi,
+            6,
+            ridge,
+            AmcAadMode::FrozenPolicyDanskin,
+        )
+        .unwrap();
+
+    assert!((res_full.mean_value - res_danskin.mean_value).abs() < 1e-15);
+    assert!(
+        res_full.d_basis_phi.iter().any(|&v| v.abs() > 1e-6),
+        "FullRegressionVjp must exercise active fuzzy-boundary regression VJP"
+    );
+    assert!(
+        res_danskin.d_basis_phi.iter().all(|&v| v == 0.0),
+        "FrozenPolicyDanskin must hold regression policy fixed (zero basis adjoint)"
+    );
+
+    // Combine exercise-leg, continuation-leg, and basis adjoints into total market sensitivities.
+    let total_market_grads = |res: &AmcLsmcAadResult| -> [f64; 5] {
+        let (_, ex_d_slots) = ex_script
+            .eval_f64x8_aad_with_adjoints(&ex_refs, &res.d_intrinsic)
+            .unwrap();
+        let mut d_s0 = 0.0;
+        let mut d_s1 = 0.0;
+        for p in 0..n_paths {
+            let mut basis_ds0 = 0.0;
+            let mut basis_ds1 = 0.0;
+            for j in 0..6 {
+                let bp = res.d_basis_phi[p * 6 + j];
+                basis_ds0 += bp * dphi_ds0[p * 6 + j];
+                basis_ds1 += bp * dphi_ds1[p * 6 + j];
+            }
+            d_s0 += (ex_d_slots[0][p] + res.d_slots[0][p] + basis_ds0) * g0_t1[p]
+                + res.d_slots[2][p] * g0_t2[p];
+            d_s1 += (ex_d_slots[1][p] + res.d_slots[1][p] + basis_ds1) * g1_t1[p]
+                + res.d_slots[3][p] * g1_t2[p];
+        }
+        let d_df1 = simd_sum_f64(&ex_d_slots[2]);
+        let d_df2 = res.d_slots_total[4];
+        let d_fx = simd_sum_f64(&ex_d_slots[3]) + res.d_slots_total[5];
+        [d_s0, d_s1, d_df1, d_df2, d_fx]
+    };
+
+    let aad_full = total_market_grads(&res_full);
+    let aad_danskin = total_market_grads(&res_danskin);
+
+    // Exact Dual<5> verification of FullRegressionVjp through generic SSA + generic LSMC step.
+    let gen_f64_vals = eval_amc_lsmc_step_generic(
+        &intrinsic,
+        &res_full.continuation_realized,
+        &phi,
+        6,
+        ridge,
+        hw,
+    )
+    .unwrap();
+    for p in 0..n_paths {
+        assert!(
+            (gen_f64_vals[p] - res_full.values[p]).abs() < 1e-13,
+            "path {p}: gen_f64={} vs res_full={} (diff={:e})",
+            gen_f64_vals[p],
+            res_full.values[p],
+            (gen_f64_vals[p] - res_full.values[p]).abs()
+        );
+    }
+    let d_params: [Dual<5>; 5] = [
+        Dual::variable(s0_init, 0),
+        Dual::variable(s1_init, 1),
+        Dual::variable(df_t1_init, 2),
+        Dual::variable(df_t2_init, 3),
+        Dual::variable(fx_init, 4),
+    ];
+    let mut d_h = Vec::with_capacity(n_paths);
+    let mut d_y = Vec::with_capacity(n_paths);
+    let mut d_phi = Vec::with_capacity(n_paths * 6);
+    for p in 0..n_paths {
+        let s0_1 = d_params[0] * g0_t1[p];
+        let s1_1 = d_params[1] * g1_t1[p];
+        let s0_2 = d_params[0] * g0_t2[p];
+        let s1_2 = d_params[1] * g1_t2[p];
+        d_h.push(
+            ex_script
+                .eval_path_generic(&[s0_1, s1_1, d_params[2], d_params[4]])
+                .unwrap(),
+        );
+        d_y.push(
+            cont_script
+                .eval_path_generic(&[s0_1, s1_1, s0_2, s1_2, d_params[3], d_params[4]])
+                .unwrap(),
+        );
+        let inv = 1.0 / 25.0;
+        let x0 = (s0_1 - 100.0) * inv;
+        let x1 = (s1_1 - 100.0) * inv;
+        d_phi.extend_from_slice(&[Dual::one(), x0, x1, x0 * x0, x0 * x1, x1 * x1]);
+    }
+    let d_vals = eval_amc_lsmc_step_generic(&d_h, &d_y, &d_phi, 6, ridge, hw).unwrap();
+    let d_mean = d_vals.into_iter().fold(Dual::zero(), |a, b| a + b) / (n_paths as f64);
+    assert!(
+        (d_mean.val - res_full.mean_value).abs() < 1e-13,
+        "d_mean={} vs res_full={}",
+        d_mean.val,
+        res_full.mean_value
+    );
+    for idx in 0..5 {
+        assert!(
+            (aad_full[idx] - d_mean.d[idx]).abs() < 1e-13,
+            "FullRegressionVjp vs Dual<5> param[{idx}]: aad={} vs dual={}",
+            aad_full[idx],
+            d_mean.d[idx]
+        );
+    }
+
+    // Primal evaluator for FullRegressionVjp (re-fits regression and exercise weights on every bump).
+    let eval_full_primal = |p: [f64; 5]| -> f64 {
+        let (ex_s, cont_s, phi_p, _, _) = build_inputs(p[0], p[1], p[2], p[3], p[4]);
+        let ex_r: Vec<&[f64]> = ex_s.iter().map(Vec::as_slice).collect();
+        let cont_r: Vec<&[f64]> = cont_s.iter().map(Vec::as_slice).collect();
+        let h_vec = ex_script.eval_f64x8(&ex_r).unwrap();
+        let y_vec = cont_script.eval_f64x8(&cont_r).unwrap();
+        let step = amc_lsmc_step_forward(&h_vec, &y_vec, &phi_p, 6, ridge, hw).unwrap();
+        simd_sum_f64(&step.values) / (n_paths as f64)
+    };
+
+    // Primal evaluator for FrozenPolicyDanskin (holds base exercise weights fixed across bumps).
+    let frozen_w = res_danskin.exercise_weights.clone();
+    let eval_frozen_primal = |p: [f64; 5]| -> f64 {
+        let (ex_s, cont_s, _, _, _) = build_inputs(p[0], p[1], p[2], p[3], p[4]);
+        let ex_r: Vec<&[f64]> = ex_s.iter().map(Vec::as_slice).collect();
+        let cont_r: Vec<&[f64]> = cont_s.iter().map(Vec::as_slice).collect();
+        let h_vec = ex_script.eval_f64x8(&ex_r).unwrap();
+        let y_vec = cont_script.eval_f64x8(&cont_r).unwrap();
+        let vals: Vec<f64> = (0..n_paths)
+            .map(|i| frozen_w[i] * h_vec[i] + (1.0 - frozen_w[i]) * y_vec[i])
+            .collect();
+        simd_sum_f64(&vals) / (n_paths as f64)
+    };
+
+    let base_params = [s0_init, s1_init, df_t1_init, df_t2_init, fx_init];
+    let steps = [1e-3, 1e-3, 1e-4, 1e-4, 1e-3];
+    for idx in 0..5 {
+        let fd_full = central_fd4(
+            |v| {
+                let mut p = base_params;
+                p[idx] = v;
+                eval_full_primal(p)
+            },
+            base_params[idx],
+            steps[idx],
+        );
+        let fd_frozen = central_fd4(
+            |v| {
+                let mut p = base_params;
+                p[idx] = v;
+                eval_frozen_primal(p)
+            },
+            base_params[idx],
+            steps[idx],
+        );
+        assert!(
+            (aad_full[idx] - fd_full).abs() < 1e-10,
+            "FullRegressionVjp param[{idx}]: aad={} vs fd4={fd_full}",
+            aad_full[idx]
+        );
+        assert!(
+            (aad_danskin[idx] - fd_frozen).abs() < 1e-10,
+            "FrozenPolicyDanskin param[{idx}]: aad={} vs fd4={fd_frozen}",
+            aad_danskin[idx]
+        );
+    }
+
+    // Verify per-path continuation spot sensitivity d_slots[2][p] in FullRegressionVjp against FD4
+    // (validating cross-path regression_vjp feedback on individual paths!).
+    for &probe_path in &[0usize, 7, 17, 36] {
+        let fd_path = central_fd4(
+            |v| {
+                let mut cs = cont_slots.clone();
+                cs[2][probe_path] = v;
+                let cr: Vec<&[f64]> = cs.iter().map(Vec::as_slice).collect();
+                let y = cont_script.eval_f64x8(&cr).unwrap();
+                let step = amc_lsmc_step_forward(&intrinsic, &y, &phi, 6, ridge, hw).unwrap();
+                simd_sum_f64(&step.values) / (n_paths as f64)
+            },
+            cont_slots[2][probe_path],
+            1e-3,
+        );
+        assert!(
+            (res_full.d_slots[2][probe_path] - fd_path).abs() < 1e-10,
+            "path {probe_path} d_slots[2]: aad={} vs fd4={fd_path}",
+            res_full.d_slots[2][probe_path]
+        );
+    }
+
+    // 2. Crisp Bermudan (half_width = 0.0): FrozenPolicyDanskin matches UN-FROZEN 4th-order FD!
+    let ex_crisp =
+        lower_to_compiled_multi_currency(&ex_prog, &ScriptLoweringConfig::new(0.0, 0.0), &env)
+            .unwrap();
+    let cont_crisp =
+        lower_to_compiled_multi_currency(&cont_prog, &ScriptLoweringConfig::new(0.0, 0.0), &env)
+            .unwrap();
+    let crisp_res = cont_crisp
+        .eval_amc_lsmc_aad(
+            &cont_refs,
+            &intrinsic,
+            &phi,
+            6,
+            ridge,
+            AmcAadMode::FrozenPolicyDanskin,
+        )
+        .unwrap();
+    let (_, crisp_ex_d) = ex_crisp
+        .eval_f64x8_aad_with_adjoints(&ex_refs, &crisp_res.d_intrinsic)
+        .unwrap();
+    let crisp_d_s0: f64 = (0..n_paths)
+        .map(|p| {
+            (crisp_ex_d[0][p] + crisp_res.d_slots[0][p]) * g0_t1[p]
+                + crisp_res.d_slots[2][p] * g0_t2[p]
+        })
+        .sum();
+    let crisp_d_df2 = crisp_res.d_slots_total[4];
+    let eval_crisp_unfrozen = |s0_val: f64, df2_val: f64| -> f64 {
+        let (ex_s, cont_s, phi_p, _, _) =
+            build_inputs(s0_val, s1_init, df_t1_init, df2_val, fx_init);
+        let ex_r: Vec<&[f64]> = ex_s.iter().map(Vec::as_slice).collect();
+        let cont_r: Vec<&[f64]> = cont_s.iter().map(Vec::as_slice).collect();
+        let h_v = ex_crisp.eval_f64x8(&ex_r).unwrap();
+        let y_v = cont_crisp.eval_f64x8(&cont_r).unwrap();
+        let step = amc_lsmc_step_forward(&h_v, &y_v, &phi_p, 6, ridge, 0.0).unwrap();
+        simd_sum_f64(&step.values) / (n_paths as f64)
+    };
+    let fd_crisp_s0 = central_fd4(|v| eval_crisp_unfrozen(v, df_t2_init), s0_init, 1e-3);
+    let fd_crisp_df2 = central_fd4(|v| eval_crisp_unfrozen(s0_init, v), df_t2_init, 1e-3);
+    assert!(
+        (crisp_d_s0 - fd_crisp_s0).abs() < 1e-10,
+        "crisp Danskin d_s0={crisp_d_s0} vs unfrozen fd4={fd_crisp_s0}"
+    );
+    assert!(
+        (crisp_d_df2 - fd_crisp_df2).abs() < 1e-10,
+        "crisp Danskin d_df2={crisp_d_df2} vs unfrozen fd4={fd_crisp_df2}"
+    );
+
+    // 3. Multi-date (3-date) Bermudan worst-of put via eval_bermudan_lsmc_aad vs 4th-order FD.
+    let berm3_scripts: Vec<CompiledMultiAssetScript> = [0.33_f64, 0.67, 1.0]
+        .iter()
+        .map(|&t| {
+            let p = parse_script_dsl(&format!(
+                "event {t} {{ pay(max(100.0 - min(spot(0), spot(1)), 0.0), {t}); }}"
+            ))
+            .unwrap();
+            let e = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0.03], &[1.0]).unwrap();
+            lower_to_compiled_multi_currency(&p, &ScriptLoweringConfig::new(hw, 0.0), &e).unwrap()
+        })
+        .collect();
+
+    let n3 = 25usize;
+    let z3 = deterministic_normals(n3 * 6, 0xABCD_1234_9876_5432);
+    let dt3 = 1.0 / 3.0;
+    let mut factors3 = vec![vec![vec![0.0; n3]; 2]; 3];
+    for p in 0..n3 {
+        let mut f0 = 1.0;
+        let mut f1 = 1.0;
+        for d in 0..3 {
+            let z0 = z3[6 * p + 2 * d];
+            let z1 = rho * z0 + sqrt_1m_rho2 * z3[6 * p + 2 * d + 1];
+            f0 *= ((0.03 - 0.5 * sig0 * sig0) * dt3 + sig0 * dt3.sqrt() * z0).exp();
+            f1 *= ((0.03 - 0.5 * sig1 * sig1) * dt3 + sig1 * dt3.sqrt() * z1).exp();
+            factors3[d][0][p] = f0;
+            factors3[d][1][p] = f1;
+        }
+    }
+    let dfs3 = [
+        (-0.03_f64 * 0.33).exp(),
+        (-0.03_f64 * 0.67).exp(),
+        (-0.03_f64 * 1.0).exp(),
+    ];
+
+    let run_berm3 = |s0_0: f64, s1_0: f64, dfs: [f64; 3], mode: AmcAadMode| {
+        let mut slot_vecs: Vec<Vec<Vec<f64>>> = Vec::with_capacity(3);
+        let mut phis = Vec::with_capacity(3);
+        let mut dphis_0 = Vec::with_capacity(2);
+        let mut dphis_1 = Vec::with_capacity(2);
+        for d in 0..3 {
+            let s0_d: Vec<f64> = factors3[d][0].iter().map(|&g| s0_0 * g).collect();
+            let s1_d: Vec<f64> = factors3[d][1].iter().map(|&g| s1_0 * g).collect();
+            if d < 2 {
+                let (phi_d, dp0, dp1) = build_two_asset_quad_basis(&s0_d, &s1_d, 100.0, 25.0);
+                phis.push(phi_d);
+                dphis_0.push(dp0);
+                dphis_1.push(dp1);
+            } else {
+                phis.push(Vec::new());
+            }
+            slot_vecs.push(vec![s0_d, s1_d, vec![dfs[d]; n3]]);
+        }
+        let slot_refs: Vec<Vec<&[f64]>> = slot_vecs
+            .iter()
+            .map(|v| v.iter().map(Vec::as_slice).collect())
+            .collect();
+        let slices: Vec<BermudanExerciseSlice<'_>> = (0..3)
+            .map(|d| BermudanExerciseSlice {
+                script: &berm3_scripts[d],
+                slot_slices: &slot_refs[d],
+                basis_phi: &phis[d],
+                n_basis: if d < 2 { 6 } else { 0 },
+            })
+            .collect();
+        let res = eval_bermudan_lsmc_aad(&slices, ridge, hw, mode).unwrap();
+        let mut d_s0 = 0.0;
+        let mut d_s1 = 0.0;
+        for d in 0..3 {
+            for p in 0..n3 {
+                let mut b0 = 0.0;
+                let mut b1 = 0.0;
+                if d < 2 {
+                    for j in 0..6 {
+                        let bp = res.d_basis_phi_by_date[d][p * 6 + j];
+                        b0 += bp * dphis_0[d][p * 6 + j];
+                        b1 += bp * dphis_1[d][p * 6 + j];
+                    }
+                }
+                d_s0 += (res.d_slots_by_date[d][0][p] + b0) * factors3[d][0][p];
+                d_s1 += (res.d_slots_by_date[d][1][p] + b1) * factors3[d][1][p];
+            }
+        }
+        (
+            res.mean_value,
+            d_s0,
+            d_s1,
+            [
+                res.d_slots_total_by_date[0][2],
+                res.d_slots_total_by_date[1][2],
+                res.d_slots_total_by_date[2][2],
+            ],
+        )
+    };
+
+    let (_, b3_ds0, b3_ds1, b3_ddfs) = run_berm3(95.0, 97.0, dfs3, AmcAadMode::FullRegressionVjp);
+    let fd_b3_s0 = central_fd4(
+        |v| run_berm3(v, 97.0, dfs3, AmcAadMode::FullRegressionVjp).0,
+        95.0,
+        1e-3,
+    );
+    let fd_b3_s1 = central_fd4(
+        |v| run_berm3(95.0, v, dfs3, AmcAadMode::FullRegressionVjp).0,
+        97.0,
+        1e-3,
+    );
+    assert!(
+        (b3_ds0 - fd_b3_s0).abs() < 1e-10,
+        "3-date Bermudan FullRegressionVjp d_s0={b3_ds0} vs fd4={fd_b3_s0}"
+    );
+    assert!(
+        (b3_ds1 - fd_b3_s1).abs() < 1e-10,
+        "3-date Bermudan FullRegressionVjp d_s1={b3_ds1} vs fd4={fd_b3_s1}"
+    );
+    for d in 0..3 {
+        let fd_df = central_fd4(
+            |v| {
+                let mut df_mod = dfs3;
+                df_mod[d] = v;
+                run_berm3(95.0, 97.0, df_mod, AmcAadMode::FullRegressionVjp).0
+            },
+            dfs3[d],
+            1e-4,
+        );
+        assert!(
+            (b3_ddfs[d] - fd_df).abs() < 1e-10,
+            "3-date Bermudan FullRegressionVjp d_df[{d}]={} vs fd4={fd_df}",
+            b3_ddfs[d]
+        );
+    }
+
+    // Also verify 3-date Bermudan FrozenPolicyDanskin vs 4th-order central FD (frozen weights).
+    let (b3_val_d, b3_d_s0, b3_d_s1, b3_d_dfs) =
+        run_berm3(95.0, 97.0, dfs3, AmcAadMode::FrozenPolicyDanskin);
+    assert!(
+        (b3_val_d - run_berm3(95.0, 97.0, dfs3, AmcAadMode::FullRegressionVjp).0).abs() < 1e-15
+    );
+
+    // Extract base exercise weights for the 3-date frozen-policy FD4 reference.
+    let mut base_w3: Vec<Vec<f64>> = Vec::with_capacity(2);
+    {
+        let mut slot_vecs: Vec<Vec<Vec<f64>>> = Vec::with_capacity(3);
+        let mut phis = Vec::with_capacity(3);
+        for d in 0..3 {
+            let s0_d: Vec<f64> = factors3[d][0].iter().map(|&g| 95.0 * g).collect();
+            let s1_d: Vec<f64> = factors3[d][1].iter().map(|&g| 97.0 * g).collect();
+            if d < 2 {
+                phis.push(build_two_asset_quad_basis(&s0_d, &s1_d, 100.0, 25.0).0);
+            } else {
+                phis.push(Vec::new());
+            }
+            slot_vecs.push(vec![s0_d, s1_d, vec![dfs3[d]; n3]]);
+        }
+        let slot_refs: Vec<Vec<&[f64]>> = slot_vecs
+            .iter()
+            .map(|v| v.iter().map(Vec::as_slice).collect())
+            .collect();
+        let slices: Vec<BermudanExerciseSlice<'_>> = (0..3)
+            .map(|d| BermudanExerciseSlice {
+                script: &berm3_scripts[d],
+                slot_slices: &slot_refs[d],
+                basis_phi: &phis[d],
+                n_basis: if d < 2 { 6 } else { 0 },
+            })
+            .collect();
+        let base_res =
+            eval_bermudan_lsmc_aad(&slices, ridge, hw, AmcAadMode::FrozenPolicyDanskin).unwrap();
+        for step in base_res.steps {
+            base_w3.push(step.exercise_weights);
+        }
+    }
+    let eval_berm3_frozen = |s0_0: f64, s1_0: f64, dfs: [f64; 3]| -> f64 {
+        let mut hs = Vec::with_capacity(3);
+        for d in 0..3 {
+            let s0_d: Vec<f64> = factors3[d][0].iter().map(|&g| s0_0 * g).collect();
+            let s1_d: Vec<f64> = factors3[d][1].iter().map(|&g| s1_0 * g).collect();
+            let df_d = vec![dfs[d]; n3];
+            hs.push(berm3_scripts[d].eval_f64x8(&[&s0_d, &s1_d, &df_d]).unwrap());
+        }
+        let mut v = hs[2].clone();
+        for d in (0..2).rev() {
+            for p in 0..n3 {
+                let w = base_w3[d][p];
+                v[p] = w * hs[d][p] + (1.0 - w) * v[p];
+            }
+        }
+        simd_sum_f64(&v) / (n3 as f64)
+    };
+    let fd_b3d_s0 = central_fd4(|v| eval_berm3_frozen(v, 97.0, dfs3), 95.0, 1e-3);
+    let fd_b3d_s1 = central_fd4(|v| eval_berm3_frozen(95.0, v, dfs3), 97.0, 1e-3);
+    assert!((b3_d_s0 - fd_b3d_s0).abs() < 1e-10);
+    assert!((b3_d_s1 - fd_b3d_s1).abs() < 1e-10);
+    for d in 0..3 {
+        let fd_df = central_fd4(
+            |v| {
+                let mut df_mod = dfs3;
+                df_mod[d] = v;
+                eval_berm3_frozen(95.0, 97.0, df_mod)
+            },
+            dfs3[d],
+            1e-3,
+        );
+        assert!((b3_d_dfs[d] - fd_df).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn generic_real_bridges_match_vjp_and_rollback_tape_on_err() {
+    // 1. Generic <T: Real> LSMC bridge matches FullRegressionVjp exactly and rolls back on singular matrix.
+    let n = 10usize;
+    let k = 3usize;
+    let hw = 3.0;
+    let ridge = 1e-3;
+    let h: Vec<f64> = (0..n).map(|i| 2.0 + 0.7 * (i as f64)).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| 5.5 - 0.3 * (i as f64) + 0.12 * ((i as f64) - 4.0).powi(2))
+        .collect();
+    let mut phi = Vec::with_capacity(n * k);
+    for i in 0..n {
+        let x = (i as f64) / 10.0;
+        phi.extend_from_slice(&[1.0, x, x * x]);
+    }
+
+    let step = amc_lsmc_step_forward(&h, &y, &phi, k, ridge, hw).unwrap();
+    let bar_v = vec![1.0 / (n as f64); n];
+    let vjp = amc_lsmc_step_vjp(
+        &h,
+        &y,
+        &phi,
+        k,
+        ridge,
+        hw,
+        &step,
+        &bar_v,
+        AmcAadMode::FullRegressionVjp,
+    )
+    .unwrap();
+
+    let guard = TapeScope::guard();
+    let (tv_h, tv_y, tv_phi) = TapeScope::with_active(|t| {
+        let th: Vec<TapeVar<f64>> = h.iter().map(|&v| t.input(v)).collect();
+        let ty: Vec<TapeVar<f64>> = y.iter().map(|&v| t.input(v)).collect();
+        let tp: Vec<TapeVar<f64>> = phi.iter().map(|&v| t.input(v)).collect();
+        (th, ty, tp)
+    });
+    let snap = TapeScope::with_active(|t| (t.ops.len(), t.mark));
+
+    // Singular basis matrix (duplicate columns + ridge = 0.0) must fail and roll back active tape!
+    let mut bad_phi = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        bad_phi.push(tv_phi[i * k]);
+        bad_phi.push(tv_phi[i * k]);
+    }
+    let err = eval_amc_lsmc_step_generic(&tv_h, &tv_y, &bad_phi, 2, 0.0, hw).unwrap_err();
+    assert!(matches!(
+        err,
+        ScriptDomainError::CompileError(ScriptingCompileError::SingularRegression)
+    ));
+    assert_eq!(
+        TapeScope::with_active(|t| (t.ops.len(), t.mark)),
+        snap,
+        "failed generic LSMC must roll back ArenaTape to pre-call snapshot"
+    );
+
+    // Valid call on the same tape must match FullRegressionVjp to < 1e-13.
+    let tv_vals = eval_amc_lsmc_step_generic(&tv_h, &tv_y, &tv_phi, k, ridge, hw).unwrap();
+    let mut mean_tv = TapeVar::zero();
+    for v in tv_vals {
+        mean_tv += v;
+    }
+    mean_tv = mean_tv / (n as f64);
+    let adj = TapeScope::gradient_from(mean_tv);
+    for i in 0..n {
+        assert!((adj.gradient(tv_h[i]) - vjp.bar_intrinsic[i]).abs() < 1e-13);
+        assert!((adj.gradient(tv_y[i]) - vjp.bar_continuation[i]).abs() < 1e-13);
+        for j in 0..k {
+            assert!((adj.gradient(tv_phi[i * k + j]) - vjp.bar_basis_phi[i * k + j]).abs() < 1e-13);
+        }
+    }
+    let mut tape: ArenaTape<f64> = guard.stop().expect("active tape");
+    tape.clear();
+
+    // 2. CompiledMultiAssetScript::eval_path_generic rolls back ArenaTape on div-by-zero
+    // and produces exact Dual2 second-order sensitivities on multi-currency scripts.
+    let div_prog =
+        parse_script_dsl("event 1.0 { pay_ccy(100.0 / (spot(0) - 100.0), 1, 1.0); }").unwrap();
+    let env =
+        MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0.03, 0.02], &[1.0, 1.15]).unwrap();
+    let compiled =
+        lower_to_compiled_multi_currency(&div_prog, &ScriptLoweringConfig::new(2.0, 0.0), &env)
+            .unwrap();
+
+    let guard2 = TapeScope::guard_with_hessian();
+    let (t_bad, t_ok, t_df, t_fx) = TapeScope::with_active(|t| {
+        (
+            t.input(100.0),
+            t.input(105.0),
+            t.input((-0.02_f64).exp()),
+            t.input(1.15),
+        )
+    });
+    let snap2 = TapeScope::with_active(|t| (t.ops.len(), t.mark));
+    assert!(compiled.eval_path_generic(&[t_bad, t_df, t_fx]).is_err());
+    assert_eq!(
+        TapeScope::with_active(|t| (t.ops.len(), t.mark)),
+        snap2,
+        "failed eval_path_generic must roll back ArenaTape"
+    );
+
+    let ok_out = compiled.eval_path_generic(&[t_ok, t_df, t_fx]).unwrap();
+    let mut tape2 = guard2.stop().expect("active tape");
+    let (val, grad, hess) = tape2.value_grad_and_hessian(&ok_out, &[t_ok, t_df, t_fx]);
+    tape2.clear();
+
+    let d2 = [
+        Dual2::<3>::variable(105.0, 0),
+        Dual2::<3>::variable((-0.02_f64).exp(), 1),
+        Dual2::<3>::variable(1.15, 2),
+    ];
+    let expected_d2 = compiled.eval_path_generic(&d2).unwrap();
+    assert!((val - expected_d2.val).abs() < 1e-13);
+    for i in 0..3 {
+        assert!((grad[i] - expected_d2.d1[i]).abs() < 1e-13);
+        for j in 0..3 {
+            assert!((hess[i][j] - expected_d2.d2[i][j]).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
+fn inactive_branch_divisions_match_dsl_reference_across_all_evaluators() {
+    let hw = 2.0;
+
+    // 1. Variable assigned inside a guarded branch (spot(0) = 0.0, -5.0, 10.0, 15.0).
+    let var_prog = parse_script_dsl(
+        r#"
+        var d = 1.0;
+        event 1.0 {
+            if (spot(0) >= 10.0) {
+                d = spot(0);
+                pay(100.0 / d, 1.0);
+            } else {
+                pay(5.0, 1.0);
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let var_dsl = compile_dsl_fuzzy(&var_prog, hw, HistoricalFixings::default()).unwrap();
+    let var_ssa =
+        lower_to_compiled_multi_asset(&var_prog, &ScriptLoweringConfig::new(hw, 0.0)).unwrap();
+
+    for &s0 in &[0.0_f64, -5.0, 8.0, 10.0, 15.0] {
+        let d_ref = evaluate_compiled_dsl_path(
+            &var_dsl,
+            &[Dual::<1>::variable(s0, 0)],
+            &[Dual::zero()],
+            &[Dual::one()],
+        )
+        .unwrap()
+        .domestic_total;
+        let (pv_sc, g_sc) = var_ssa.eval_path_aad(&[s0]).unwrap();
+        let pv_gen = var_ssa.eval_path_generic(&[s0]).unwrap();
+        let d_gen = var_ssa
+            .eval_path_generic(&[Dual::<1>::variable(s0, 0)])
+            .unwrap();
+        let d2_gen = var_ssa
+            .eval_path_generic(&[Dual2::<1>::variable(s0, 0)])
+            .unwrap();
+
+        assert!((pv_sc - d_ref.val).abs() < 1e-13);
+        assert!((g_sc[0] - d_ref.d[0]).abs() < 1e-13);
+        assert!((pv_gen - d_ref.val).abs() < 1e-13);
+        assert!((d_gen.val - d_ref.val).abs() < 1e-13);
+        assert!((d_gen.d[0] - d_ref.d[0]).abs() < 1e-13);
+        assert!((d2_gen.val - d_ref.val).abs() < 1e-13);
+        assert!((d2_gen.d1[0] - d_ref.d[0]).abs() < 1e-13);
+        assert!(d2_gen.d2[0][0].is_finite());
+    }
+    for n_paths in [1usize, 2, 7, 8, 9, 15, 16, 17] {
+        let spots: Vec<f64> = (0..n_paths)
+            .map(|p| match p % 4 {
+                0 => 15.0,
+                1 => 0.0,
+                2 => 10.0,
+                _ => -5.0,
+            })
+            .collect();
+        let (pvs, grads) = var_ssa.eval_f64x8_aad(&[&spots]).unwrap();
+        let fwd_pvs = var_ssa.eval_f64x8(&[&spots]).unwrap();
+        for (p, &s0) in spots.iter().enumerate() {
+            let (sc_pv, sc_g) = var_ssa.eval_path_aad(&[s0]).unwrap();
+            assert!((pvs[p] - sc_pv).abs() < 1e-13);
+            assert!((fwd_pvs[p] - sc_pv).abs() < 1e-13);
+            assert!((grads[0][p] - sc_g[0]).abs() < 1e-13);
+        }
+    }
+
+    // 2. Multi-asset `min` lower-bound guard and `max` upper-bound guard.
+    let min_prog = parse_script_dsl(
+        r#"
+        event 1.0 {
+            if (min(spot(0), spot(1)) >= 10.0) {
+                pay(100.0 / spot(0), 1.0);
+            } else {
+                pay(5.0, 1.0);
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let min_env = ScriptDomainEnv::new(vec![
+        AssetDomainSpec::from_range(-5.0, 50.0).unwrap(),
+        AssetDomainSpec::from_range(-5.0, 50.0).unwrap(),
+    ])
+    .with_half_width(hw);
+    analyze_script_domains(&min_prog, &min_env).unwrap();
+
+    let min_dsl = compile_dsl_fuzzy(&min_prog, hw, HistoricalFixings::default()).unwrap();
+    let min_ssa =
+        lower_to_compiled_multi_asset(&min_prog, &ScriptLoweringConfig::new(hw, 0.0)).unwrap();
+    let min_cases: [[f64; 2]; 5] = [
+        [0.0, 20.0],
+        [-5.0, 20.0],
+        [20.0, 0.0],
+        [10.0, 20.0],
+        [20.0, 25.0],
+    ];
+    for path in min_cases {
+        let d_ref = evaluate_compiled_dsl_path(
+            &min_dsl,
+            &[
+                Dual::<2>::variable(path[0], 0),
+                Dual::<2>::variable(path[1], 1),
+            ],
+            &[Dual::zero()],
+            &[Dual::one()],
+        )
+        .unwrap()
+        .domestic_total;
+        let (pv_sc, g_sc) = min_ssa.eval_path_aad(&path).unwrap();
+        let d_gen = min_ssa
+            .eval_path_generic(&[
+                Dual::<2>::variable(path[0], 0),
+                Dual::<2>::variable(path[1], 1),
+            ])
+            .unwrap();
+        assert!((pv_sc - d_ref.val).abs() < 1e-13);
+        assert!((d_gen.val - d_ref.val).abs() < 1e-13);
+        for a in 0..2 {
+            assert!((g_sc[a] - d_ref.d[a]).abs() < 1e-13);
+            assert!((d_gen.d[a] - d_ref.d[a]).abs() < 1e-13);
+        }
+    }
+    let min_s0: Vec<f64> = min_cases.iter().map(|p| p[0]).collect();
+    let min_s1: Vec<f64> = min_cases.iter().map(|p| p[1]).collect();
+    let (min_pvs, min_grads) = min_ssa.eval_f64x8_aad(&[&min_s0, &min_s1]).unwrap();
+    for (p, path) in min_cases.iter().enumerate() {
+        let (sc_pv, sc_g) = min_ssa.eval_path_aad(path).unwrap();
+        assert!((min_pvs[p] - sc_pv).abs() < 1e-13);
+        assert!((min_grads[0][p] - sc_g[0]).abs() < 1e-13);
+        assert!((min_grads[1][p] - sc_g[1]).abs() < 1e-13);
+    }
+
+    // Symmetric `max` upper-bound guard in negative domain (`max(spot(0), spot(1)) <= -10.0`).
+    let max_prog = parse_script_dsl(
+        r#"
+        event 1.0 {
+            if (max(spot(0), spot(1)) <= -10.0) {
+                pay(100.0 / spot(0), 1.0);
+            } else {
+                pay(5.0, 1.0);
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let max_env = ScriptDomainEnv::new(vec![
+        AssetDomainSpec::from_range(-50.0, 5.0).unwrap(),
+        AssetDomainSpec::from_range(-50.0, 5.0).unwrap(),
+    ])
+    .with_half_width(hw);
+    analyze_script_domains(&max_prog, &max_env).unwrap();
+    let max_ssa =
+        lower_to_compiled_multi_asset(&max_prog, &ScriptLoweringConfig::new(hw, 0.0)).unwrap();
+    let (max_pv, max_g) = max_ssa.eval_path_aad(&[0.0, -20.0]).unwrap();
+    assert!((max_pv - 5.0).abs() < 1e-13);
+    assert_eq!(max_g, vec![0.0, 0.0]);
+
+    // 3. Cross-asset guard (`spot(1) >= 10.0`) with `spot(0) = 0.0` in inactive branch.
+    let cross_prog = parse_script_dsl(
+        r#"
+        event 1.0 {
+            if (spot(1) >= 10.0) {
+                pay(100.0 / spot(0), 1.0);
+            } else {
+                pay(5.0, 1.0);
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let cross_dsl = compile_dsl_fuzzy(&cross_prog, hw, HistoricalFixings::default()).unwrap();
+    let cross_ssa =
+        lower_to_compiled_multi_asset(&cross_prog, &ScriptLoweringConfig::new(hw, 0.0)).unwrap();
+
+    let cross_cases: [[f64; 2]; 5] = [
+        [0.0, 0.0],
+        [0.0, 8.0],
+        [4.0, 10.0],
+        [20.0, 15.0],
+        [-2.0, 10.5],
+    ];
+    for path in cross_cases {
+        let d_ref = evaluate_compiled_dsl_path(
+            &cross_dsl,
+            &[
+                Dual::<2>::variable(path[0], 0),
+                Dual::<2>::variable(path[1], 1),
+            ],
+            &[Dual::zero()],
+            &[Dual::one()],
+        )
+        .unwrap()
+        .domestic_total;
+        let (pv_sc, g_sc) = cross_ssa.eval_path_aad(&path).unwrap();
+        let pv_gen = cross_ssa.eval_path_generic(&path).unwrap();
+        let d_gen = cross_ssa
+            .eval_path_generic(&[
+                Dual::<2>::variable(path[0], 0),
+                Dual::<2>::variable(path[1], 1),
+            ])
+            .unwrap();
+        let d2_gen = cross_ssa
+            .eval_path_generic(&[
+                Dual2::<2>::variable(path[0], 0),
+                Dual2::<2>::variable(path[1], 1),
+            ])
+            .unwrap();
+
+        assert!((pv_sc - d_ref.val).abs() < 1e-13);
+        assert!((pv_gen - d_ref.val).abs() < 1e-13);
+        assert!((d_gen.val - d_ref.val).abs() < 1e-13);
+        assert!((d2_gen.val - d_ref.val).abs() < 1e-13);
+        for a in 0..2 {
+            assert!((g_sc[a] - d_ref.d[a]).abs() < 1e-13);
+            assert!((d_gen.d[a] - d_ref.d[a]).abs() < 1e-13);
+            assert!((d2_gen.d1[a] - d_ref.d[a]).abs() < 1e-13);
+            for &h in &d2_gen.d2[a] {
+                assert!(h.is_finite());
+            }
+        }
+    }
+    for n_paths in [1usize, 7, 8, 9, 17] {
+        let s0: Vec<f64> = (0..n_paths)
+            .map(|p| cross_cases[p % cross_cases.len()][0])
+            .collect();
+        let s1: Vec<f64> = (0..n_paths)
+            .map(|p| cross_cases[p % cross_cases.len()][1])
+            .collect();
+        let (pvs, grads) = cross_ssa.eval_f64x8_aad(&[&s0, &s1]).unwrap();
+        let fwd_pvs = cross_ssa.eval_f64x8(&[&s0, &s1]).unwrap();
+        for p in 0..n_paths {
+            let (sc_pv, sc_g) = cross_ssa.eval_path_aad(&[s0[p], s1[p]]).unwrap();
+            assert!((pvs[p] - sc_pv).abs() < 1e-13);
+            assert!((fwd_pvs[p] - sc_pv).abs() < 1e-13);
+            assert!((grads[0][p] - sc_g[0]).abs() < 1e-13);
+            assert!((grads[1][p] - sc_g[1]).abs() < 1e-13);
+        }
+    }
+
+    // Active division by zero (both full-weight and inside fuzzy band) must still fail cleanly.
+    for bad_path in [[0.0_f64, 15.0], [0.0, 9.0]] {
+        assert!(cross_ssa.eval_path_aad(&bad_path).is_err());
+        assert!(
+            cross_ssa
+                .eval_f64x8_aad(&[&[bad_path[0]], &[bad_path[1]]])
+                .is_err()
+        );
+        assert!(cross_ssa.eval_path_generic(&bad_path).is_err());
+    }
+
+    // Also verify inactive `else` branch cross-asset division (one_minus_w == 0.0).
+    let else_prog = parse_script_dsl(
+        r#"
+        event 1.0 {
+            if (spot(1) >= 10.0) {
+                pay(5.0, 1.0);
+            } else {
+                pay(100.0 / spot(0), 1.0);
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let else_ssa =
+        lower_to_compiled_multi_asset(&else_prog, &ScriptLoweringConfig::new(hw, 0.0)).unwrap();
+    let (e_pv, e_g) = else_ssa.eval_path_aad(&[0.0, 15.0]).unwrap();
+    assert!((e_pv - 5.0).abs() < 1e-13);
+    assert_eq!(e_g, vec![0.0, 0.0]);
+    assert!((else_ssa.eval_path_generic(&[0.0, 15.0]).unwrap() - 5.0).abs() < 1e-13);
+    assert!(else_ssa.eval_path_aad(&[0.0, 0.0]).is_err());
+}
+
+#[test]
+fn reverse_sweep_masks_zero_adjoints_and_underflowing_divisors() {
+    let prog = parse_script_dsl(
+        r#"
+        event 1.0 {
+            pay(max(spot(0) - 100.0, 0.0) / spot(1), 1.0);
+        }
+        "#,
+    )
+    .unwrap();
+    let compiled =
+        lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::new(0.0, 0.0)).unwrap();
+
+    // 1. Zero numerator with underflowing denominator square (spot(1)^2 == 0.0).
+    let fwd = compiled.eval_f64x8(&[&[80.0], &[1e-200]]).unwrap();
+    assert_eq!(fwd, vec![0.0]);
+
+    let (sc_pv, sc_g) = compiled.eval_path_aad(&[80.0, 1e-200]).unwrap();
+    assert_eq!(sc_pv, 0.0);
+    assert_eq!(sc_g, vec![0.0, 0.0]);
+
+    let (sm_pvs, sm_grads) = compiled.eval_f64x8_aad(&[&[80.0], &[1e-200]]).unwrap();
+    assert_eq!(sm_pvs, vec![0.0]);
+    assert_eq!(sm_grads[0], vec![0.0]);
+    assert_eq!(sm_grads[1], vec![0.0]);
+
+    // Mixed 9-path SIMD batch (full 8-lane chunk + tail lane) combining active and zero-numerator paths.
+    let s0_mix = [120.0, 80.0, 110.0, 90.0, 105.0, 75.0, 130.0, 85.0, 80.0];
+    let s1_mix = [2.0, 1e-200, 5.0, 1e-200, 4.0, 1e-200, 10.0, 1e-200, 1e-200];
+    let (mix_pvs, mix_grads) = compiled.eval_f64x8_aad(&[&s0_mix, &s1_mix]).unwrap();
+    for p in 0..s0_mix.len() {
+        let (exp_pv, exp_g) = compiled.eval_path_aad(&[s0_mix[p], s1_mix[p]]).unwrap();
+        assert!((mix_pvs[p] - exp_pv).abs() < 1e-13);
+        assert!((mix_grads[0][p] - exp_g[0]).abs() < 1e-13);
+        assert!((mix_grads[1][p] - exp_g[1]).abs() < 1e-13);
+    }
+
+    // 2. Zero upstream adjoint lane paired with active finite lane and underflowing rb^2.
+    let (w_pvs, w_grads) = compiled
+        .eval_f64x8_aad_with_adjoints(&[&[120.0, 120.0], &[1.0, 1e-200]], &[1.0, 0.0])
+        .unwrap();
+    assert!((w_pvs[0] - 20.0).abs() < 1e-13);
+    assert!((w_pvs[1] - 2e201).abs() / 2e201 < 1e-13);
+    assert!((w_grads[0][0] - 1.0).abs() < 1e-13);
+    assert!((w_grads[1][0] + 20.0).abs() < 1e-13);
+    assert_eq!(w_grads[0][1], 0.0);
+    assert_eq!(w_grads[1][1], 0.0);
+
+    // 9-path weighted batch including zero-weight underflowing lanes in both main chunk and tail.
+    let s0_w = [120.0; 9];
+    let s1_w = [1.0, 1e-200, 2.0, 1e-200, 4.0, 1e-200, 5.0, 1e-200, 1e-200];
+    let weights = [1.0, 0.0, 0.5, 0.0, 2.0, 0.0, 0.25, 0.0, 0.0];
+    let (w9_pvs, w9_grads) = compiled
+        .eval_f64x8_aad_with_adjoints(&[&s0_w, &s1_w], &weights)
+        .unwrap();
+    for p in 0..9 {
+        assert!((w9_pvs[p] - 20.0 / s1_w[p]).abs() / (20.0 / s1_w[p]) < 1e-13);
+        if weights[p] == 0.0 {
+            assert_eq!(w9_grads[0][p], 0.0);
+            assert_eq!(w9_grads[1][p], 0.0);
+        } else {
+            let exp_g0 = weights[p] / s1_w[p];
+            let exp_g1 = -weights[p] * 20.0 / (s1_w[p] * s1_w[p]);
+            assert!((w9_grads[0][p] - exp_g0).abs() < 1e-13);
+            assert!((w9_grads[1][p] - exp_g1).abs() < 1e-13);
+        }
+    }
+
+    // 3. Finite-gradient underflowing and overflowing rb^2 in `spot(0) / spot(1)`.
+    let ratio_prog = parse_script_dsl("event 1.0 { pay(spot(0) / spot(1), 1.0); }").unwrap();
+    let ratio_ssa =
+        lower_to_compiled_multi_asset(&ratio_prog, &ScriptLoweringConfig::new(0.0, 0.0)).unwrap();
+    for scale in [1e-200_f64, 1e200_f64] {
+        let inv = 1.0 / scale;
+        let (pv_sc, g_sc) = ratio_ssa.eval_path_aad(&[scale, scale]).unwrap();
+        let (pvs_sm, g_sm) = ratio_ssa.eval_f64x8_aad(&[&[scale], &[scale]]).unwrap();
+        assert!((pv_sc - 1.0).abs() < 1e-13);
+        assert!((pvs_sm[0] - 1.0).abs() < 1e-13);
+        assert!((g_sc[0] - inv).abs() / inv < 1e-13);
+        assert!((g_sc[1] + inv).abs() / inv < 1e-13);
+        assert!((g_sm[0][0] - inv).abs() / inv < 1e-13);
+        assert!((g_sm[1][0] + inv).abs() / inv < 1e-13);
+    }
+}

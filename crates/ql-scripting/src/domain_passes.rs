@@ -1,3 +1,7 @@
+use crate::multi_ccy_ssa_aad::{
+    MultiCurrencyLoweringEnv, MultiCurrencySlotLayout, PathwiseFxDiscounting,
+    collect_multi_currency_layout,
+};
 use crate::parser::{CmpOp, DslCond, DslEvent, DslExpr, DslStmt, ScriptDslProgram};
 use crate::ssa_soa_amc::{
     HistoricalFixings, ScriptingCompileError, SsaOpcode, SsaProgram,
@@ -1479,6 +1483,14 @@ fn apply_target_refinement(
                 apply_target_refinement(a, next_c, next_is_lower, event_idx, env, state);
             }
         }
+        DslExpr::Min(a, b) if is_lower => {
+            apply_target_refinement(a, c, true, event_idx, env, state);
+            apply_target_refinement(b, c, true, event_idx, env, state);
+        }
+        DslExpr::Max(a, b) if !is_lower => {
+            apply_target_refinement(a, c, false, event_idx, env, state);
+            apply_target_refinement(b, c, false, event_idx, env, state);
+        }
         _ => {}
     }
 }
@@ -1530,7 +1542,12 @@ fn smooth_barrier_grad_f64(x: f64, threshold: f64, half_width: f64) -> f64 {
 }
 
 #[inline]
-fn smooth_step_c2_real<T: Real>(x: T, threshold: T, half_width: f64, strict_at_zero: bool) -> T {
+pub(crate) fn smooth_step_c2_real<T: Real>(
+    x: T,
+    threshold: T,
+    half_width: f64,
+    strict_at_zero: bool,
+) -> T {
     let diff = x - threshold;
     if half_width <= 0.0 {
         let cond = if strict_at_zero {
@@ -1553,7 +1570,7 @@ fn smooth_step_c2_real<T: Real>(x: T, threshold: T, half_width: f64, strict_at_z
     }
 }
 
-/// Configuration for lowering a single-currency [`ScriptDslProgram`] to a static
+/// Configuration for lowering a [`ScriptDslProgram`] to a static
 /// [`CompiledMultiAssetScript`] (`SsaProgram`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScriptLoweringConfig {
@@ -1561,6 +1578,7 @@ pub struct ScriptLoweringConfig {
     pub discount_rate: f64,
     pub historical: HistoricalFixings,
     pub max_registers: usize,
+    pub multi_currency: Option<MultiCurrencyLoweringEnv>,
 }
 
 impl Default for ScriptLoweringConfig {
@@ -1570,6 +1588,7 @@ impl Default for ScriptLoweringConfig {
             discount_rate: 0.0,
             historical: HistoricalFixings::default(),
             max_registers: u16::MAX as usize,
+            multi_currency: None,
         }
     }
 }
@@ -1592,6 +1611,13 @@ impl ScriptLoweringConfig {
         self.max_registers = max_registers;
         self
     }
+
+    /// Supply per-currency discount curves and FX bindings so multi-currency `Pay`
+    /// statements lower to explicit SSA discount-factor and FX-conversion slots.
+    pub fn with_multi_currency(mut self, env: MultiCurrencyLoweringEnv) -> Self {
+        self.multi_currency = Some(env);
+        self
+    }
 }
 
 /// Static SSA-lowered multi-asset script backed by [`SsaProgram`], supporting
@@ -1604,6 +1630,7 @@ pub struct CompiledMultiAssetScript {
     pub num_events: usize,
     pub half_width: f64,
     pub discount_rate: f64,
+    pub multi_currency: Option<MultiCurrencySlotLayout>,
 }
 
 impl CompiledMultiAssetScript {
@@ -1612,9 +1639,20 @@ impl CompiledMultiAssetScript {
         self.ssa.instructions.len()
     }
 
+    /// Number of underlying spot/fixing slots (`num_events * num_assets`).
+    #[inline]
+    pub fn num_spot_slots(&self) -> usize {
+        self.num_events * self.num_assets
+    }
+
+    /// Total SSA input slots (`spot_slots + bound DF slots + bound FX slots`).
     #[inline]
     pub fn num_slots(&self) -> usize {
-        self.num_events * self.num_assets
+        self.num_spot_slots()
+            + self
+                .multi_currency
+                .as_ref()
+                .map_or(0, MultiCurrencySlotLayout::extra_slot_count)
     }
 
     #[inline]
@@ -1931,27 +1969,55 @@ impl CompiledMultiAssetScript {
                 }
                 SsaOpcode::Add { dst, a, b } => {
                     let bar = bar_regs[dst as usize];
+                    if bar == 0.0 {
+                        continue;
+                    }
                     bar_regs[a as usize] += bar;
                     bar_regs[b as usize] += bar;
                 }
                 SsaOpcode::Sub { dst, a, b } => {
                     let bar = bar_regs[dst as usize];
+                    if bar == 0.0 {
+                        continue;
+                    }
                     bar_regs[a as usize] += bar;
                     bar_regs[b as usize] -= bar;
                 }
                 SsaOpcode::Mul { dst, a, b } => {
                     let bar = bar_regs[dst as usize];
+                    if bar == 0.0 {
+                        continue;
+                    }
                     bar_regs[a as usize] += bar * regs[b as usize];
                     bar_regs[b as usize] += bar * regs[a as usize];
                 }
                 SsaOpcode::Div { dst, a, b } => {
                     let bar = bar_regs[dst as usize];
+                    if bar == 0.0 {
+                        continue;
+                    }
+                    let ra = regs[a as usize];
                     let rb = regs[b as usize];
                     bar_regs[a as usize] += bar / rb;
-                    bar_regs[b as usize] -= bar * regs[a as usize] / (rb * rb);
+                    let wb = if ra == 0.0 && rb != 0.0 && rb.is_finite() {
+                        0.0
+                    } else {
+                        let rb2 = rb * rb;
+                        if rb2 != 0.0 && rb2.is_finite() {
+                            -ra / rb2
+                        } else {
+                            -(ra / rb) / rb
+                        }
+                    };
+                    if wb != 0.0 {
+                        bar_regs[b as usize] += bar * wb;
+                    }
                 }
                 SsaOpcode::Max { dst, a, b } => {
                     let bar = bar_regs[dst as usize];
+                    if bar == 0.0 {
+                        continue;
+                    }
                     if regs[a as usize] >= regs[b as usize] {
                         bar_regs[a as usize] += bar;
                     } else {
@@ -1960,6 +2026,9 @@ impl CompiledMultiAssetScript {
                 }
                 SsaOpcode::Min { dst, a, b } => {
                     let bar = bar_regs[dst as usize];
+                    if bar == 0.0 {
+                        continue;
+                    }
                     if regs[a as usize] <= regs[b as usize] {
                         bar_regs[a as usize] += bar;
                     } else {
@@ -1973,6 +2042,9 @@ impl CompiledMultiAssetScript {
                     half_width,
                 } => {
                     let bar = bar_regs[dst as usize];
+                    if bar == 0.0 {
+                        continue;
+                    }
                     let g = smooth_barrier_grad_f64(regs[x as usize], threshold, half_width);
                     bar_regs[x as usize] += bar * g;
                 }
@@ -1983,6 +2055,9 @@ impl CompiledMultiAssetScript {
                     half_width,
                 } => {
                     let bar = bar_regs[dst as usize];
+                    if bar == 0.0 {
+                        continue;
+                    }
                     let g = smooth_barrier_grad_f64(
                         regs[x as usize],
                         regs[threshold as usize],
@@ -1998,6 +2073,9 @@ impl CompiledMultiAssetScript {
                     half_width,
                 } => {
                     let bar = bar_regs[dst as usize];
+                    if bar == 0.0 {
+                        continue;
+                    }
                     let iv = regs[intrinsic as usize];
                     let cv = regs[continuation as usize];
                     let diff = iv - cv;
@@ -2087,7 +2165,7 @@ impl CompiledMultiAssetScript {
 }
 
 #[inline]
-fn simd_smooth_barrier(x: F64x8, threshold: F64x8, half_width: f64) -> F64x8 {
+pub(crate) fn simd_smooth_barrier(x: F64x8, threshold: F64x8, half_width: f64) -> F64x8 {
     let zero = F64x8::splat(0.0);
     let one = F64x8::splat(1.0);
     if half_width <= 0.0 {
@@ -2397,10 +2475,12 @@ struct SsaLoweringState {
     fixing_guards: Vec<GuardInterval>,
     var_guards: Vec<GuardInterval>,
     branch_depth: usize,
+    branch_weight: Option<u16>,
 }
 
-/// Lower a single-currency multi-asset [`ScriptDslProgram`] via fuzzy if-conversion
-/// into a static [`CompiledMultiAssetScript`].
+/// Lower a multi-asset [`ScriptDslProgram`] via fuzzy if-conversion into a static
+/// [`CompiledMultiAssetScript`]. Multi-currency `Pay` statements are supported when
+/// `cfg.multi_currency` supplies a [`MultiCurrencyLoweringEnv`].
 pub fn lower_to_compiled_multi_asset(
     prog: &ScriptDslProgram,
     cfg: &ScriptLoweringConfig,
@@ -2413,10 +2493,17 @@ pub fn lower_to_compiled_multi_asset(
             "discount_rate must be finite".into(),
         ));
     }
-    validate_program_structure(prog, &cfg.historical, true)?;
+    let single_currency_only = cfg.multi_currency.is_none();
+    validate_program_structure(prog, &cfg.historical, single_currency_only)?;
 
     let num_assets = prog.num_assets();
     let num_events = prog.events.len();
+    let spot_slots = num_events * num_assets;
+    let mc_layout = match &cfg.multi_currency {
+        Some(env) => Some(collect_multi_currency_layout(prog, env, spot_slots)?),
+        None => None,
+    };
+
     let mut builder = SsaBuilder::new(cfg.max_registers);
 
     let mut var_regs = Vec::with_capacity(prog.vars.len());
@@ -2430,9 +2517,10 @@ pub fn lower_to_compiled_multi_asset(
         vars: var_regs,
         alive,
         num_assets,
-        fixing_guards: vec![GuardInterval::default(); num_events * num_assets],
+        fixing_guards: vec![GuardInterval::default(); spot_slots],
         var_guards: vec![GuardInterval::default(); prog.vars.len()],
         branch_depth: 0,
+        branch_weight: None,
     };
 
     for (event_idx, ev) in prog.events.iter().enumerate() {
@@ -2440,20 +2528,26 @@ pub fn lower_to_compiled_multi_asset(
         let event_pv = lower_block_to_ssa(
             &ev.statements,
             event_idx,
+            ev.time,
             num_assets,
             cfg,
+            mc_layout.as_ref(),
             &mut builder,
             &mut state,
         )?;
         total_pv = builder.emit_add(total_pv, event_pv)?;
     }
 
+    let total_slots = spot_slots
+        + mc_layout
+            .as_ref()
+            .map_or(0, MultiCurrencySlotLayout::extra_slot_count);
     let registers = builder.instructions.len();
     let ssa = SsaProgram {
         instructions: builder.instructions,
         outputs: vec![total_pv],
         registers,
-        num_assets: num_events * num_assets,
+        num_assets: total_slots,
         num_vars: 0,
         fixing_count: 0,
     };
@@ -2466,14 +2560,102 @@ pub fn lower_to_compiled_multi_asset(
         num_events,
         half_width: cfg.half_width,
         discount_rate: cfg.discount_rate,
+        multi_currency: mc_layout,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_cashflow_discount_and_fx(
+    amt: u16,
+    event_idx: usize,
+    event_time: f64,
+    currency_index: usize,
+    discount_time: f64,
+    cfg: &ScriptLoweringConfig,
+    mc_layout: Option<&MultiCurrencySlotLayout>,
+    builder: &mut SsaBuilder,
+) -> Result<u16, ScriptDomainError> {
+    let Some(layout) = mc_layout else {
+        if currency_index != 0 {
+            return Err(ScriptDomainError::MultiCurrencyUnsupportedInSsa { currency_index });
+        }
+        let df = (-cfg.discount_rate * discount_time).exp();
+        let df_reg = builder.emit_const(df)?;
+        return Ok(builder.emit_mul(amt, df_reg)?);
+    };
+
+    let fx_slot_opt = layout.fx_slot_index(event_idx, currency_index);
+    let is_pathwise_foreign = currency_index != 0 && layout.is_pathwise_fx(currency_index);
+
+    if is_pathwise_foreign
+        && layout.pathwise_fx_discounting == PathwiseFxDiscounting::DomesticAtEventDate
+    {
+        let fx_slot = fx_slot_opt.ok_or_else(|| {
+            ScriptDomainError::InvalidEvaluationInput(format!(
+                "missing pathwise FX slot for event {event_idx}, currency {currency_index}"
+            ))
+        })?;
+        let fx_reg = builder.emit_asset(fx_slot)?;
+        let pay_t = normalize_zero(discount_time);
+        let ev_t = normalize_zero(event_time);
+        let eff_df = if pay_t.to_bits() == ev_t.to_bits() {
+            let df0 = layout.df_slot_index(0, pay_t).ok_or_else(|| {
+                ScriptDomainError::InvalidEvaluationInput(format!(
+                    "missing domestic DF slot at t={pay_t}"
+                ))
+            })?;
+            builder.emit_asset(df0)?
+        } else {
+            let df0_ev = layout.df_slot_index(0, ev_t).ok_or_else(|| {
+                ScriptDomainError::InvalidEvaluationInput(format!(
+                    "missing domestic DF slot at t={ev_t}"
+                ))
+            })?;
+            let dfc_pay = layout.df_slot_index(currency_index, pay_t).ok_or_else(|| {
+                ScriptDomainError::InvalidEvaluationInput(format!(
+                    "missing currency {currency_index} DF slot at t={pay_t}"
+                ))
+            })?;
+            let dfc_ev = layout.df_slot_index(currency_index, ev_t).ok_or_else(|| {
+                ScriptDomainError::InvalidEvaluationInput(format!(
+                    "missing currency {currency_index} DF slot at t={ev_t}"
+                ))
+            })?;
+            let r_df0_ev = builder.emit_asset(df0_ev)?;
+            let r_dfc_pay = builder.emit_asset(dfc_pay)?;
+            let r_dfc_ev = builder.emit_asset(dfc_ev)?;
+            let fwd_df = builder.emit_div(r_dfc_pay, r_dfc_ev)?;
+            builder.emit_mul(r_df0_ev, fwd_df)?
+        };
+        let converted = builder.emit_mul(amt, fx_reg)?;
+        return Ok(builder.emit_mul(converted, eff_df)?);
+    }
+
+    let df_slot = layout
+        .df_slot_index(currency_index, discount_time)
+        .ok_or_else(|| {
+            ScriptDomainError::InvalidEvaluationInput(format!(
+                "missing DF slot for currency {currency_index} at t={discount_time}"
+            ))
+        })?;
+    let df_reg = builder.emit_asset(df_slot)?;
+    let disc_amt = builder.emit_mul(amt, df_reg)?;
+    if let Some(fx_slot) = fx_slot_opt {
+        let fx_reg = builder.emit_asset(fx_slot)?;
+        Ok(builder.emit_mul(disc_amt, fx_reg)?)
+    } else {
+        Ok(disc_amt)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lower_block_to_ssa(
     stmts: &[DslStmt],
     event_idx: usize,
+    event_time: f64,
     num_assets: usize,
     cfg: &ScriptLoweringConfig,
+    mc_layout: Option<&MultiCurrencySlotLayout>,
     builder: &mut SsaBuilder,
     state: &mut SsaLoweringState,
 ) -> Result<u16, ScriptDomainError> {
@@ -2483,22 +2665,26 @@ fn lower_block_to_ssa(
             DslStmt::Assign { var, expr } => {
                 let val = lower_expr_to_ssa(expr, event_idx, num_assets, cfg, builder, state)?;
                 state.vars[*var] = val;
-                state.var_guards[*var] = GuardInterval::default();
+                state.var_guards[*var] =
+                    infer_guarded_divisor_bounds(expr, event_idx, &cfg.historical, state)
+                        .unwrap_or_default();
             }
             DslStmt::Pay {
                 amount,
                 currency_index,
                 discount_time,
             } => {
-                if *currency_index != 0 {
-                    return Err(ScriptDomainError::MultiCurrencyUnsupportedInSsa {
-                        currency_index: *currency_index,
-                    });
-                }
                 let amt = lower_expr_to_ssa(amount, event_idx, num_assets, cfg, builder, state)?;
-                let df = (-cfg.discount_rate * *discount_time).exp();
-                let df_reg = builder.emit_const(df)?;
-                let disc_amt = builder.emit_mul(amt, df_reg)?;
+                let disc_amt = emit_cashflow_discount_and_fx(
+                    amt,
+                    event_idx,
+                    event_time,
+                    *currency_index,
+                    *discount_time,
+                    cfg,
+                    mc_layout,
+                    builder,
+                )?;
                 let weighted = builder.emit_mul(state.alive, disc_amt)?;
                 block_pv = builder.emit_add(block_pv, weighted)?;
             }
@@ -2513,9 +2699,16 @@ fn lower_block_to_ssa(
                 let w_ac = builder.emit_smooth_barrier(x, *barrier, *half_width)?;
                 let red =
                     lower_expr_to_ssa(redemption, event_idx, num_assets, cfg, builder, state)?;
-                let df = (-cfg.discount_rate * *discount_time).exp();
-                let df_reg = builder.emit_const(df)?;
-                let red_df = builder.emit_mul(red, df_reg)?;
+                let red_df = emit_cashflow_discount_and_fx(
+                    red,
+                    event_idx,
+                    event_time,
+                    0,
+                    *discount_time,
+                    cfg,
+                    mc_layout,
+                    builder,
+                )?;
                 let trig_pay = builder.emit_mul(w_ac, red_df)?;
                 let weighted = builder.emit_mul(state.alive, trig_pay)?;
                 block_pv = builder.emit_add(block_pv, weighted)?;
@@ -2533,6 +2726,10 @@ fn lower_block_to_ssa(
 
                 let mut then_state = state.clone();
                 then_state.branch_depth += 1;
+                then_state.branch_weight = Some(match state.branch_weight {
+                    Some(pw) => builder.emit_mul(pw, w)?,
+                    None => w,
+                });
                 apply_ssa_branch_guard(
                     cond,
                     true,
@@ -2544,14 +2741,22 @@ fn lower_block_to_ssa(
                 let pv_then = lower_block_to_ssa(
                     then_body,
                     event_idx,
+                    event_time,
                     num_assets,
                     cfg,
+                    mc_layout,
                     builder,
                     &mut then_state,
                 )?;
 
+                let one = builder.emit_const(1.0)?;
+                let one_minus_w = builder.emit_sub(one, w)?;
                 let mut else_state = state.clone();
                 else_state.branch_depth += 1;
+                else_state.branch_weight = Some(match state.branch_weight {
+                    Some(pw) => builder.emit_mul(pw, one_minus_w)?,
+                    None => one_minus_w,
+                });
                 apply_ssa_branch_guard(
                     cond,
                     false,
@@ -2563,15 +2768,18 @@ fn lower_block_to_ssa(
                 let pv_else = lower_block_to_ssa(
                     else_body,
                     event_idx,
+                    event_time,
                     num_assets,
                     cfg,
+                    mc_layout,
                     builder,
                     &mut else_state,
                 )?;
 
                 for i in 0..state.vars.len() {
+                    let prev_var = state.vars[i];
                     state.vars[i] = builder.emit_mux(w, then_state.vars[i], else_state.vars[i])?;
-                    if then_state.vars[i] != else_state.vars[i] {
+                    if state.vars[i] != prev_var || then_state.vars[i] != else_state.vars[i] {
                         state.var_guards[i] = GuardInterval::default();
                     }
                 }
@@ -2800,6 +3008,14 @@ fn record_guard_slot(
                 );
             }
         }
+        DslExpr::Min(a, b) if is_lower => {
+            record_guard_slot(a, c, true, is_strict, event_idx, historical, state);
+            record_guard_slot(b, c, true, is_strict, event_idx, historical, state);
+        }
+        DslExpr::Max(a, b) if !is_lower => {
+            record_guard_slot(a, c, false, is_strict, event_idx, historical, state);
+            record_guard_slot(b, c, false, is_strict, event_idx, historical, state);
+        }
         _ => {}
     }
 }
@@ -2942,6 +3158,7 @@ fn lower_expr_to_ssa(
         DslExpr::Div(a, b) => {
             let ra = lower_expr_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
             let mut rb = lower_expr_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
+            let mut clamped_nonzero = false;
             if state.branch_depth > 0
                 && let Some(guard) =
                     infer_guarded_divisor_bounds(b, event_idx, &cfg.historical, state)
@@ -2966,6 +3183,7 @@ fn lower_expr_to_ssa(
                         let one = builder.emit_const(1.0)?;
                         rb = builder.emit_mux(mask_out, one, rb)?;
                     }
+                    clamped_nonzero = true;
                 } else if let Some((neg_hi, strict_hi)) = guard.hi
                     && (neg_hi < 0.0 || (neg_hi == 0.0 && strict_hi))
                 {
@@ -2986,7 +3204,15 @@ fn lower_expr_to_ssa(
                         let neg_one = builder.emit_const(-1.0)?;
                         rb = builder.emit_mux(mask_out, neg_one, rb)?;
                     }
+                    clamped_nonzero = true;
                 }
+            }
+            if !clamped_nonzero && let Some(bw) = state.branch_weight {
+                let zero = builder.emit_const(0.0)?;
+                let neg_bw = builder.emit_sub(zero, bw)?;
+                let inactive = builder.emit_smooth_barrier(neg_bw, 0.0, 0.0)?;
+                let one = builder.emit_const(1.0)?;
+                rb = builder.emit_mux(inactive, one, rb)?;
             }
             Ok(builder.emit_div(ra, rb)?)
         }

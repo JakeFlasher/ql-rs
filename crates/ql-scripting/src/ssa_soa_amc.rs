@@ -6,7 +6,8 @@
 //! use deterministic flat row-major buffers, which makes primal and reverse
 //! passes bit-for-bit reproducible.
 
-use ql_ad::F64x8;
+use crate::domain_passes::{CompiledMultiAssetScript, ScriptDomainError, smooth_step_c2_real};
+use ql_ad::{F64x8, Real, TapeScope};
 use std::collections::HashMap;
 use std::ops::{Add, Div, Mul, Sub};
 use thiserror::Error;
@@ -537,7 +538,7 @@ fn fold_constant(e: &MultiAssetExpr, cfg: &SsaCompiler) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-fn smooth_barrier(x: f64, threshold: f64, half_width: f64) -> f64 {
+pub(crate) fn smooth_barrier(x: f64, threshold: f64, half_width: f64) -> f64 {
     if half_width <= 0.0 {
         return if x >= threshold { 1.0 } else { 0.0 };
     }
@@ -549,6 +550,20 @@ fn smooth_barrier(x: f64, threshold: f64, half_width: f64) -> f64 {
     } else {
         (0.5 + 15.0 * u / 16.0 - 5.0 * u * u * u / 8.0 + 3.0 * u * u * u * u * u / 16.0)
             .clamp(0.0, 1.0)
+    }
+}
+
+#[inline]
+pub(crate) fn smooth_barrier_grad(x: f64, threshold: f64, half_width: f64) -> f64 {
+    if half_width <= 0.0 {
+        return 0.0;
+    }
+    let u = (x - threshold) / half_width;
+    if u <= -1.0 || u >= 1.0 {
+        0.0
+    } else {
+        let one_minus_u2 = 1.0 - u * u;
+        (15.0 / 16.0) * one_minus_u2 * one_minus_u2 / half_width
     }
 }
 
@@ -855,6 +870,9 @@ pub fn regression_vjp(
             "regression VJP dimensions".into(),
         ));
     }
+    if bar_fitted.iter().any(|v| !v.is_finite()) {
+        return Err(ScriptingCompileError::NonFinite("regression VJP adjoint"));
+    }
     let l = validate_and_factor_ridge(phi, y, n_rows, k, ridge)?;
     let beta = cholesky_solve_from_factor(&l, &phi_transpose_mul(phi, y, n_rows, k), k)?;
     let v = cholesky_solve_from_factor(&l, &phi_transpose_mul(phi, bar_fitted, n_rows, k), k)?;
@@ -867,6 +885,9 @@ pub fn regression_vjp(
         for j in 0..k {
             bar_phi[row * k + j] += (bar_fitted[row] - phiv) * beta[j] + (y[row] - fitted) * v[j];
         }
+    }
+    if bar_phi.iter().any(|g| !g.is_finite()) || bar_y.iter().any(|g| !g.is_finite()) {
+        return Err(ScriptingCompileError::NonFinite("regression VJP output"));
     }
     Ok((bar_phi, bar_y))
 }
@@ -961,4 +982,666 @@ pub fn continuation_exercise_decision(
             AmcDecision::Continue
         },
     )
+}
+
+/// Adjoint differentiation mode for Least-Squares Monte Carlo (LSMC) exercise steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmcAadMode {
+    /// Exact reverse-mode VJP through [`regression_vjp`] and the C2 exercise boundary.
+    FullRegressionVjp,
+    /// Envelope-theorem (Danskin) AAD holding the exercise policy weights fixed during
+    /// the reverse sweep (`bar_basis_phi = 0`, skipping `regression_vjp`).
+    FrozenPolicyDanskin,
+}
+
+/// Primal outputs of a single Longstaff-Schwartz ridge-regression exercise step:
+/// `values[i] = w_i * intrinsic[i] + (1 - w_i) * continuation_realized[i]` with
+/// `w_i = smooth_barrier(intrinsic[i] - fitted_continuation[i], 0, half_width)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AmcRegressionStep {
+    pub values: Vec<f64>,
+    pub fitted_continuation: Vec<f64>,
+    pub beta: Vec<f64>,
+    pub exercise_weights: Vec<f64>,
+    pub decisions: Vec<AmcDecision>,
+}
+
+/// Reverse-mode adjoints of a single LSMC exercise step with respect to
+/// `(exercise_intrinsic, continuation_realized, basis_phi)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AmcStepAdjoints {
+    pub bar_intrinsic: Vec<f64>,
+    pub bar_continuation: Vec<f64>,
+    pub bar_basis_phi: Vec<f64>,
+}
+
+/// Execute the forward pass of a single Longstaff-Schwartz exercise step using
+/// [`ridge_regression`] and a C2 smooth exercise indicator.
+pub fn amc_lsmc_step_forward(
+    exercise_intrinsic: &[f64],
+    continuation_realized: &[f64],
+    basis_phi: &[f64],
+    n_basis: usize,
+    ridge: f64,
+    half_width: f64,
+) -> Result<AmcRegressionStep, ScriptingCompileError> {
+    let n_paths = continuation_realized.len();
+    if exercise_intrinsic.len() != n_paths {
+        return Err(ScriptingCompileError::InvalidInput(
+            "AMC intrinsic vector length must match path count".into(),
+        ));
+    }
+    if !half_width.is_finite() || half_width < 0.0 || !ridge.is_finite() || ridge < 0.0 {
+        return Err(ScriptingCompileError::InvalidInput(
+            "AMC half_width and ridge must be finite and non-negative".into(),
+        ));
+    }
+    if exercise_intrinsic.iter().any(|v| !v.is_finite()) {
+        return Err(ScriptingCompileError::NonFinite("AMC intrinsic input"));
+    }
+    let beta = ridge_regression(basis_phi, continuation_realized, n_paths, n_basis, ridge)?;
+    let mut fitted_continuation = Vec::with_capacity(n_paths);
+    let mut exercise_weights = Vec::with_capacity(n_paths);
+    let mut values = Vec::with_capacity(n_paths);
+    let mut decisions = Vec::with_capacity(n_paths);
+    for row in 0..n_paths {
+        let fitted = (0..n_basis)
+            .map(|j| basis_phi[row * n_basis + j] * beta[j])
+            .sum::<f64>();
+        let w = smooth_barrier(exercise_intrinsic[row] - fitted, 0.0, half_width);
+        let val = w * exercise_intrinsic[row] + (1.0 - w) * continuation_realized[row];
+        if !fitted.is_finite() || !val.is_finite() {
+            return Err(ScriptingCompileError::NonFinite("AMC step value"));
+        }
+        fitted_continuation.push(fitted);
+        exercise_weights.push(w);
+        values.push(val);
+        decisions.push(if w >= 0.5 {
+            AmcDecision::Exercise
+        } else {
+            AmcDecision::Continue
+        });
+    }
+    Ok(AmcRegressionStep {
+        values,
+        fitted_continuation,
+        beta,
+        exercise_weights,
+        decisions,
+    })
+}
+
+/// Reverse-mode VJP for [`amc_lsmc_step_forward`] in either [`AmcAadMode::FullRegressionVjp`]
+/// (wired through [`regression_vjp`]) or [`AmcAadMode::FrozenPolicyDanskin`].
+#[allow(clippy::too_many_arguments)]
+pub fn amc_lsmc_step_vjp(
+    exercise_intrinsic: &[f64],
+    continuation_realized: &[f64],
+    basis_phi: &[f64],
+    n_basis: usize,
+    ridge: f64,
+    half_width: f64,
+    step: &AmcRegressionStep,
+    bar_values: &[f64],
+    mode: AmcAadMode,
+) -> Result<AmcStepAdjoints, ScriptingCompileError> {
+    let n_paths = continuation_realized.len();
+    if n_paths == 0
+        || n_basis == 0
+        || exercise_intrinsic.len() != n_paths
+        || basis_phi.len() != n_paths * n_basis
+        || bar_values.len() != n_paths
+        || step.fitted_continuation.len() != n_paths
+        || step.exercise_weights.len() != n_paths
+    {
+        return Err(ScriptingCompileError::InvalidInput(
+            "AMC VJP dimensions do not match step state".into(),
+        ));
+    }
+    if !half_width.is_finite() || half_width < 0.0 || !ridge.is_finite() || ridge < 0.0 {
+        return Err(ScriptingCompileError::InvalidInput(
+            "AMC half_width and ridge must be finite and non-negative".into(),
+        ));
+    }
+    if exercise_intrinsic.iter().any(|v| !v.is_finite())
+        || continuation_realized.iter().any(|v| !v.is_finite())
+        || bar_values.iter().any(|v| !v.is_finite())
+        || step.fitted_continuation.iter().any(|v| !v.is_finite())
+        || step.exercise_weights.iter().any(|v| !v.is_finite())
+    {
+        return Err(ScriptingCompileError::NonFinite("AMC VJP input"));
+    }
+
+    match mode {
+        AmcAadMode::FrozenPolicyDanskin => {
+            let mut bar_intrinsic = Vec::with_capacity(n_paths);
+            let mut bar_continuation = Vec::with_capacity(n_paths);
+            for row in 0..n_paths {
+                let w = step.exercise_weights[row];
+                let bv = bar_values[row];
+                bar_intrinsic.push(bv * w);
+                bar_continuation.push(bv * (1.0 - w));
+            }
+            if bar_intrinsic.iter().any(|v| !v.is_finite())
+                || bar_continuation.iter().any(|v| !v.is_finite())
+            {
+                return Err(ScriptingCompileError::NonFinite("AMC Danskin adjoint"));
+            }
+            Ok(AmcStepAdjoints {
+                bar_intrinsic,
+                bar_continuation,
+                bar_basis_phi: vec![0.0; n_paths * n_basis],
+            })
+        }
+        AmcAadMode::FullRegressionVjp => {
+            let mut bar_intrinsic = Vec::with_capacity(n_paths);
+            let mut bar_fitted = Vec::with_capacity(n_paths);
+            for row in 0..n_paths {
+                let h = exercise_intrinsic[row];
+                let y = continuation_realized[row];
+                let c_hat = step.fitted_continuation[row];
+                let w = step.exercise_weights[row];
+                let bv = bar_values[row];
+                let dw = smooth_barrier_grad(h - c_hat, 0.0, half_width);
+                let bar_w = bv * (h - y);
+                bar_intrinsic.push(bv * w + bar_w * dw);
+                bar_fitted.push(-bar_w * dw);
+            }
+            let (bar_basis_phi, bar_y_reg) = regression_vjp(
+                basis_phi,
+                continuation_realized,
+                &bar_fitted,
+                n_paths,
+                n_basis,
+                ridge,
+            )?;
+            let mut bar_continuation = Vec::with_capacity(n_paths);
+            for row in 0..n_paths {
+                let w = step.exercise_weights[row];
+                bar_continuation.push(bar_values[row] * (1.0 - w) + bar_y_reg[row]);
+            }
+            if bar_intrinsic.iter().any(|v| !v.is_finite())
+                || bar_continuation.iter().any(|v| !v.is_finite())
+                || bar_basis_phi.iter().any(|v| !v.is_finite())
+            {
+                return Err(ScriptingCompileError::NonFinite(
+                    "AMC regression VJP output",
+                ));
+            }
+            Ok(AmcStepAdjoints {
+                bar_intrinsic,
+                bar_continuation,
+                bar_basis_phi,
+            })
+        }
+    }
+}
+
+/// Deterministic row-major 8-lane SIMD summation across `xs`.
+#[inline]
+pub fn simd_sum_f64(xs: &[f64]) -> f64 {
+    let mut acc = F64x8::splat(0.0);
+    let chunks = xs.len() / 8;
+    for chunk in 0..chunks {
+        let base = chunk * 8;
+        acc += F64x8::from_slice(&xs[base..base + 8]);
+    }
+    let lanes = acc.to_array();
+    let mut total = 0.0;
+    for lane in lanes {
+        total += lane;
+    }
+    for &x in &xs[chunks * 8..] {
+        total += x;
+    }
+    total
+}
+
+/// Outputs and pathwise sensitivities from [`CompiledMultiAssetScript::eval_amc_lsmc_aad`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct AmcLsmcAadResult {
+    pub values: Vec<f64>,
+    pub mean_value: f64,
+    pub continuation_realized: Vec<f64>,
+    pub continuation_fitted: Vec<f64>,
+    pub regression_beta: Vec<f64>,
+    pub exercise_weights: Vec<f64>,
+    pub decisions: Vec<AmcDecision>,
+    pub d_intrinsic: Vec<f64>,
+    pub d_basis_phi: Vec<f64>,
+    pub d_continuation_y: Vec<f64>,
+    pub d_slots: Vec<Vec<f64>>,
+    pub d_slots_total: Vec<f64>,
+}
+
+/// One exercise date in a multi-date Bermudan LSMC schedule.
+pub struct BermudanExerciseSlice<'a> {
+    pub script: &'a CompiledMultiAssetScript,
+    pub slot_slices: &'a [&'a [f64]],
+    pub basis_phi: &'a [f64],
+    pub n_basis: usize,
+}
+
+/// Multi-date Bermudan LSMC primal values and pathwise/aggregate AAD sensitivities.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BermudanLsmcAadResult {
+    pub values: Vec<f64>,
+    pub mean_value: f64,
+    pub steps: Vec<AmcRegressionStep>,
+    pub d_slots_by_date: Vec<Vec<Vec<f64>>>,
+    pub d_slots_total_by_date: Vec<Vec<f64>>,
+    pub d_basis_phi_by_date: Vec<Vec<f64>>,
+    pub d_intrinsic_by_date: Vec<Vec<f64>>,
+}
+
+impl CompiledMultiAssetScript {
+    /// Differentiable LSMC early-exercise valuation and AAD sensitivities of the Monte Carlo
+    /// mean value (`upstream_adjoints = 1 / n_paths`) in either [`AmcAadMode::FullRegressionVjp`]
+    /// or [`AmcAadMode::FrozenPolicyDanskin`].
+    pub fn eval_amc_lsmc_aad(
+        &self,
+        asset_slices: &[&[f64]],
+        exercise_intrinsic: &[f64],
+        basis_phi: &[f64],
+        n_basis: usize,
+        ridge: f64,
+        mode: AmcAadMode,
+    ) -> Result<AmcLsmcAadResult, ScriptingCompileError> {
+        let n_paths = asset_slices.first().map_or(0, |s| s.len());
+        if n_paths == 0 {
+            return Err(ScriptingCompileError::InvalidPath(
+                "asset SoA slices must be non-empty".into(),
+            ));
+        }
+        let upstream = vec![1.0 / (n_paths as f64); n_paths];
+        self.eval_amc_lsmc_aad_with_adjoints(
+            asset_slices,
+            exercise_intrinsic,
+            basis_phi,
+            n_basis,
+            ridge,
+            &upstream,
+            mode,
+        )
+    }
+
+    /// Differentiable LSMC step with caller-supplied pathwise upstream adjoints.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_amc_lsmc_aad_with_adjoints(
+        &self,
+        asset_slices: &[&[f64]],
+        exercise_intrinsic: &[f64],
+        basis_phi: &[f64],
+        n_basis: usize,
+        ridge: f64,
+        upstream_adjoints: &[f64],
+        mode: AmcAadMode,
+    ) -> Result<AmcLsmcAadResult, ScriptingCompileError> {
+        let continuation_realized = self.eval_f64x8(asset_slices)?;
+        let n_paths = continuation_realized.len();
+        let step = amc_lsmc_step_forward(
+            exercise_intrinsic,
+            &continuation_realized,
+            basis_phi,
+            n_basis,
+            ridge,
+            self.half_width,
+        )?;
+        let adj = amc_lsmc_step_vjp(
+            exercise_intrinsic,
+            &continuation_realized,
+            basis_phi,
+            n_basis,
+            ridge,
+            self.half_width,
+            &step,
+            upstream_adjoints,
+            mode,
+        )?;
+        let (_y, d_slots) =
+            self.eval_f64x8_aad_with_adjoints(asset_slices, &adj.bar_continuation)?;
+        let d_slots_total = d_slots.iter().map(|g| simd_sum_f64(g)).collect();
+        let mean_value = simd_sum_f64(&step.values) / (n_paths as f64);
+
+        Ok(AmcLsmcAadResult {
+            values: step.values,
+            mean_value,
+            continuation_realized,
+            continuation_fitted: step.fitted_continuation,
+            regression_beta: step.beta,
+            exercise_weights: step.exercise_weights,
+            decisions: step.decisions,
+            d_intrinsic: adj.bar_intrinsic,
+            d_basis_phi: adj.bar_basis_phi,
+            d_continuation_y: adj.bar_continuation,
+            d_slots,
+            d_slots_total,
+        })
+    }
+}
+
+/// Evaluate a multi-date Bermudan LSMC schedule (backward induction on `dates[0..M-1]` against
+/// maturity `dates[M-1]`) and propagate reverse-mode AAD sensitivities to every date's SSA slots
+/// and regression basis matrices.
+pub fn eval_bermudan_lsmc_aad(
+    dates: &[BermudanExerciseSlice<'_>],
+    ridge: f64,
+    half_width: f64,
+    mode: AmcAadMode,
+) -> Result<BermudanLsmcAadResult, ScriptingCompileError> {
+    let m = dates.len();
+    if m < 2 {
+        return Err(ScriptingCompileError::InvalidInput(
+            "Bermudan LSMC requires at least two dates (one early exercise + maturity)".into(),
+        ));
+    }
+    if !half_width.is_finite() || half_width < 0.0 {
+        return Err(ScriptingCompileError::InvalidInput(
+            "Bermudan half_width must be finite and non-negative".into(),
+        ));
+    }
+
+    let mut intrinsics = Vec::with_capacity(m);
+    for d in dates {
+        intrinsics.push(d.script.eval_f64x8(d.slot_slices)?);
+    }
+    let n_paths = intrinsics[0].len();
+    if intrinsics.iter().any(|h| h.len() != n_paths) {
+        return Err(ScriptingCompileError::InvalidPath(
+            "all Bermudan exercise dates must share the same path count".into(),
+        ));
+    }
+
+    // Backward induction from maturity m - 1 down to 0.
+    let mut steps_rev: Vec<AmcRegressionStep> = Vec::with_capacity(m - 1);
+    let mut continuations_rev: Vec<Vec<f64>> = Vec::with_capacity(m - 1);
+    let mut next_vals = intrinsics[m - 1].clone();
+    for k in (0..m - 1).rev() {
+        let step = amc_lsmc_step_forward(
+            &intrinsics[k],
+            &next_vals,
+            dates[k].basis_phi,
+            dates[k].n_basis,
+            ridge,
+            half_width,
+        )?;
+        continuations_rev.push(next_vals);
+        next_vals = step.values.clone();
+        steps_rev.push(step);
+    }
+    steps_rev.reverse();
+    continuations_rev.reverse();
+
+    let values = steps_rev[0].values.clone();
+    let mean_value = simd_sum_f64(&values) / (n_paths as f64);
+
+    // Reverse sweep forward in time from date 0 to maturity m - 1.
+    let mut bar_v = vec![1.0 / (n_paths as f64); n_paths];
+    let mut d_slots_by_date = Vec::with_capacity(m);
+    let mut d_slots_total_by_date = Vec::with_capacity(m);
+    let mut d_basis_phi_by_date = Vec::with_capacity(m - 1);
+    let mut d_intrinsic_by_date = Vec::with_capacity(m);
+
+    for k in 0..m - 1 {
+        let adj = amc_lsmc_step_vjp(
+            &intrinsics[k],
+            &continuations_rev[k],
+            dates[k].basis_phi,
+            dates[k].n_basis,
+            ridge,
+            half_width,
+            &steps_rev[k],
+            &bar_v,
+            mode,
+        )?;
+        let (_h, d_slots) = dates[k]
+            .script
+            .eval_f64x8_aad_with_adjoints(dates[k].slot_slices, &adj.bar_intrinsic)?;
+        d_slots_total_by_date.push(d_slots.iter().map(|g| simd_sum_f64(g)).collect());
+        d_slots_by_date.push(d_slots);
+        d_basis_phi_by_date.push(adj.bar_basis_phi);
+        d_intrinsic_by_date.push(adj.bar_intrinsic);
+        bar_v = adj.bar_continuation;
+    }
+
+    let (_h_mat, d_slots_mat) = dates[m - 1]
+        .script
+        .eval_f64x8_aad_with_adjoints(dates[m - 1].slot_slices, &bar_v)?;
+    d_slots_total_by_date.push(d_slots_mat.iter().map(|g| simd_sum_f64(g)).collect());
+    d_slots_by_date.push(d_slots_mat);
+    d_intrinsic_by_date.push(bar_v);
+
+    Ok(BermudanLsmcAadResult {
+        values,
+        mean_value,
+        steps: steps_rev,
+        d_slots_by_date,
+        d_slots_total_by_date,
+        d_basis_phi_by_date,
+        d_intrinsic_by_date,
+    })
+}
+
+/// Generic `<T: Real>` bridge for a single Longstaff-Schwartz ridge-regression exercise step
+/// (`f64`, `Dual<N>`, `Dual2<N>`, `TapeVar<f64>`), guarded by [`TapeScope::rollback_on_err`].
+pub fn eval_amc_lsmc_step_generic<T: Real>(
+    exercise_intrinsic: &[T],
+    continuation_realized: &[T],
+    basis_phi: &[T],
+    n_basis: usize,
+    ridge: f64,
+    half_width: f64,
+) -> Result<Vec<T>, ScriptDomainError> {
+    TapeScope::rollback_on_err(|| {
+        let n_paths = continuation_realized.len();
+        if n_paths == 0
+            || n_basis == 0
+            || exercise_intrinsic.len() != n_paths
+            || basis_phi.len() != n_paths * n_basis
+            || !ridge.is_finite()
+            || ridge < 0.0
+            || !half_width.is_finite()
+            || half_width < 0.0
+        {
+            return Err(ScriptDomainError::CompileError(
+                ScriptingCompileError::InvalidInput("generic AMC LSMC dimensions".into()),
+            ));
+        }
+        if exercise_intrinsic.iter().any(|v| !v.all_lanes_finite())
+            || continuation_realized.iter().any(|v| !v.all_lanes_finite())
+            || basis_phi.iter().any(|v| !v.all_lanes_finite())
+        {
+            return Err(ScriptDomainError::CompileError(
+                ScriptingCompileError::NonFinite("generic AMC LSMC input"),
+            ));
+        }
+
+        let mut a = vec![T::zero(); n_basis * n_basis];
+        let mut b = vec![T::zero(); n_basis];
+        for r in 0..n_paths {
+            let y_r = continuation_realized[r];
+            for i in 0..n_basis {
+                let phi_ri = basis_phi[r * n_basis + i];
+                b[i] += phi_ri * y_r;
+                for j in 0..=i {
+                    a[i * n_basis + j] += phi_ri * basis_phi[r * n_basis + j];
+                }
+            }
+        }
+        for i in 0..n_basis {
+            a[i * n_basis + i] += T::from_f64(ridge);
+            for j in i + 1..n_basis {
+                a[i * n_basis + j] = a[j * n_basis + i];
+            }
+        }
+
+        let mut l = vec![T::zero(); n_basis * n_basis];
+        for i in 0..n_basis {
+            for j in 0..=i {
+                let mut s = a[i * n_basis + j];
+                for m in 0..j {
+                    s -= l[i * n_basis + m] * l[j * n_basis + m];
+                }
+                if i == j {
+                    if !s.all_lanes_finite() || s.val() <= 1e-14 {
+                        return Err(ScriptDomainError::CompileError(
+                            ScriptingCompileError::SingularRegression,
+                        ));
+                    }
+                    l[i * n_basis + j] = s.sqrt();
+                } else {
+                    l[i * n_basis + j] = s / l[j * n_basis + j];
+                }
+            }
+        }
+
+        let mut z = vec![T::zero(); n_basis];
+        for i in 0..n_basis {
+            let mut s = b[i];
+            for j in 0..i {
+                s -= l[i * n_basis + j] * z[j];
+            }
+            z[i] = s / l[i * n_basis + i];
+        }
+        let mut beta = vec![T::zero(); n_basis];
+        for ii in 0..n_basis {
+            let i = n_basis - 1 - ii;
+            let mut s = z[i];
+            for j in i + 1..n_basis {
+                s -= l[j * n_basis + i] * beta[j];
+            }
+            beta[i] = s / l[i * n_basis + i];
+            if !beta[i].all_lanes_finite() {
+                return Err(ScriptDomainError::CompileError(
+                    ScriptingCompileError::NonFinite("generic AMC regression solution"),
+                ));
+            }
+        }
+
+        let mut values = Vec::with_capacity(n_paths);
+        for row in 0..n_paths {
+            let mut fitted = T::zero();
+            for (j, &bj) in beta.iter().enumerate() {
+                fitted += basis_phi[row * n_basis + j] * bj;
+            }
+            let h = exercise_intrinsic[row];
+            let y = continuation_realized[row];
+            let w = smooth_step_c2_real(h - fitted, T::zero(), half_width, false);
+            let val = w * h + (T::one() - w) * y;
+            if !val.all_lanes_finite() {
+                return Err(ScriptDomainError::CompileError(
+                    ScriptingCompileError::NonFinite("generic AMC step value"),
+                ));
+            }
+            values.push(val);
+        }
+        Ok(values)
+    })
+}
+
+/// Evaluate an [`SsaProgram`] single-path generically over any AD scalar `<T: Real>`
+/// (`f64`, `Dual<N>`, `Dual2<N>`, `TapeVar<f64>`), guarded by [`TapeScope::rollback_on_err`].
+pub(crate) fn eval_ssa_program_generic<T: Real>(
+    ssa: &SsaProgram,
+    num_assets: usize,
+    spot_slots: usize,
+    total_slots: usize,
+    slot_inputs: &[T],
+) -> Result<T, ScriptDomainError> {
+    TapeScope::rollback_on_err(|| {
+        ssa.validate()?;
+        if slot_inputs.len() < total_slots
+            || slot_inputs[..total_slots]
+                .iter()
+                .any(|x| !x.all_lanes_finite())
+        {
+            return Err(ScriptDomainError::InvalidEvaluationInput(format!(
+                "slot_inputs must contain at least {total_slots} finite elements"
+            )));
+        }
+        let mut regs = vec![T::zero(); ssa.registers];
+        for (pc, op) in ssa.instructions.iter().enumerate() {
+            match *op {
+                SsaOpcode::Const(v) => regs[pc] = T::from_f64(v),
+                SsaOpcode::Asset(i) => regs[pc] = slot_inputs[i],
+                SsaOpcode::Fixing { asset, fixing } => {
+                    let slot = fixing * num_assets + asset;
+                    regs[pc] = if slot < spot_slots {
+                        slot_inputs[slot]
+                    } else {
+                        T::zero()
+                    };
+                }
+                SsaOpcode::Var(_) | SsaOpcode::Continuation { .. } => regs[pc] = T::zero(),
+                SsaOpcode::Add { dst, a, b } => {
+                    regs[dst as usize] = regs[a as usize] + regs[b as usize];
+                }
+                SsaOpcode::Sub { dst, a, b } => {
+                    regs[dst as usize] = regs[a as usize] - regs[b as usize];
+                }
+                SsaOpcode::Mul { dst, a, b } => {
+                    regs[dst as usize] = regs[a as usize] * regs[b as usize];
+                }
+                SsaOpcode::Div { dst, a, b } => {
+                    let den = regs[b as usize];
+                    if den.val() == 0.0 {
+                        return Err(ScriptDomainError::InvalidEvaluationInput(
+                            "division by zero during generic SSA evaluation".into(),
+                        ));
+                    }
+                    regs[dst as usize] = regs[a as usize] / den;
+                }
+                SsaOpcode::Max { dst, a, b } => {
+                    regs[dst as usize] = regs[a as usize].max_val(regs[b as usize]);
+                }
+                SsaOpcode::Min { dst, a, b } => {
+                    regs[dst as usize] = regs[a as usize].min_val(regs[b as usize]);
+                }
+                SsaOpcode::SmoothBarrier {
+                    dst,
+                    x,
+                    threshold,
+                    half_width,
+                } => {
+                    regs[dst as usize] = smooth_step_c2_real(
+                        regs[x as usize],
+                        T::from_f64(threshold),
+                        half_width,
+                        false,
+                    );
+                }
+                SsaOpcode::SmoothStep {
+                    dst,
+                    x,
+                    threshold,
+                    half_width,
+                } => {
+                    regs[dst as usize] = smooth_step_c2_real(
+                        regs[x as usize],
+                        regs[threshold as usize],
+                        half_width,
+                        false,
+                    );
+                }
+                SsaOpcode::Exercise {
+                    dst,
+                    intrinsic,
+                    continuation,
+                    half_width,
+                } => {
+                    let iv = regs[intrinsic as usize];
+                    let cv = regs[continuation as usize];
+                    let w = smooth_step_c2_real(iv - cv, T::zero(), half_width, false);
+                    regs[dst as usize] = w * iv + (T::one() - w) * cv;
+                }
+            }
+        }
+        let out = regs[ssa.outputs[0] as usize];
+        if !out.all_lanes_finite() {
+            return Err(ScriptDomainError::CompileError(
+                ScriptingCompileError::NonFinite("SSA generic output"),
+            ));
+        }
+        Ok(out)
+    })
 }

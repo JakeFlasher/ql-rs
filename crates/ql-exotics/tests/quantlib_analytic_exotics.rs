@@ -7,9 +7,9 @@ use ql_exotics::{
     AmericanMargrabeModel, AmericanMargrabeSpec, BarrierOptionSpec, BarrierType,
     ContinuousPartialFixedLookbackSpec, ContinuousPartialFloatingLookbackSpec, DigitalAmericanSpec,
     DigitalAmericanVariant, DigitalPayoffKind, MonitoringFrequency, OptionType,
-    PartialBarrierRange, PartialTimeBarrierSpec, QdAmericanError, QdAmericanSpec, QdFpEquation,
-    QdFpScheme, QdPlusConfig, QdSolverType, SoftBarrierSpec, TwoAssetBarrierSpec,
-    price_american_margrabe, price_american_margrabe_with_model, price_analytic_digital_american,
+    PartialBarrierRange, PartialTimeBarrierSpec, QdAmericanSpec, QdFpEquation, QdFpScheme,
+    QdPlusConfig, QdSolverType, SoftBarrierSpec, TwoAssetBarrierSpec, price_american_margrabe,
+    price_american_margrabe_with_model, price_analytic_digital_american,
     price_analytic_soft_barrier, price_barrier_option, price_continuous_partial_fixed_lookback,
     price_continuous_partial_floating_lookback, price_fixed_lookback_continuous,
     price_floating_lookback_continuous, price_partial_time_barrier, price_qd_fp_american,
@@ -538,7 +538,7 @@ fn qd_american_quantlib_oracle_edge_cases_and_boundary_properties() {
         );
     }
 
-    // Double-boundary rejection (`q < r < 0` for put, `r < q < 0` for call)
+    // Double-boundary negative-rate support (`q < r < 0` for put, `r < q < 0` for call)
     let db_put = QdAmericanSpec {
         option_type: OptionType::Put,
         spot: 100.0,
@@ -548,10 +548,11 @@ fn qd_american_quantlib_oracle_edge_cases_and_boundary_properties() {
         vol: 0.25,
         expiry: 1.0,
     };
-    assert_eq!(
-        price_qd_fp_american(&db_put, QdFpScheme::Accurate, QdFpEquation::Auto).unwrap_err(),
-        QdAmericanError::UnsupportedDoubleBoundary
-    );
+    let db_put_res =
+        price_qd_fp_american(&db_put, QdFpScheme::Accurate, QdFpEquation::Auto).unwrap();
+    assert!(db_put_res.boundary.is_double_boundary());
+    assert!(db_put_res.price > db_put_res.european_price);
+    assert!(db_put_res.early_exercise_premium > 0.1);
     let db_call = QdAmericanSpec {
         option_type: OptionType::Call,
         spot: 100.0,
@@ -561,10 +562,13 @@ fn qd_american_quantlib_oracle_edge_cases_and_boundary_properties() {
         vol: 0.25,
         expiry: 1.0,
     };
-    assert_eq!(
-        price_qd_plus_american(&db_call, QdPlusConfig::default()).unwrap_err(),
-        QdAmericanError::UnsupportedDoubleBoundary
-    );
+    let db_call_fp =
+        price_qd_fp_american(&db_call, QdFpScheme::Accurate, QdFpEquation::Auto).unwrap();
+    assert!(db_call_fp.boundary.is_double_boundary());
+    assert!((db_call_fp.price - db_put_res.price).abs() < 1e-12);
+    let db_call_qd = price_qd_plus_american(&db_call, QdPlusConfig::default()).unwrap();
+    assert!(db_call_qd.boundary.is_double_boundary());
+    assert!(db_call_qd.price > db_call_qd.european_price);
 }
 
 #[test]
@@ -2366,7 +2370,7 @@ fn qd_fp_low_vol_fpa_safeguards_tape_rollback_and_parisian_nonfinite_lanes() {
         strike: TapeVar::from_f64(100.0),
         rate: TapeVar::from_f64(-0.02),
         div_yield: TapeVar::from_f64(-0.05),
-        vol: TapeVar::from_f64(0.25),
+        vol: TapeVar::from_f64(-0.25),
         expiry: TapeVar::from_f64(1.0),
     };
     assert!(price_qd_plus_american(&bad_spec, QdPlusConfig::default()).is_err());
@@ -2379,7 +2383,7 @@ fn qd_fp_low_vol_fpa_safeguards_tape_rollback_and_parisian_nonfinite_lanes() {
             100.0,
             -0.02,
             -0.05,
-            0.25,
+            -0.25,
             1.0,
             0.5,
             QdPlusConfig::default()

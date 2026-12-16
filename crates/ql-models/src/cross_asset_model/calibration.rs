@@ -1,14 +1,17 @@
 //! Closed-form Coupled Cross-Currency LGM FX Option Engine (`AnalyticCcLgmFxOptionEngine`)
-//! and sequential `LGM1F` swaption & `FX` volatility strip calibration with exact `<T: Real>` AD.
+//! and sequential `LGM1F` swaption, `FX`, and `Commodity` volatility strip calibration
+//! with exact `<T: Real>` AD and 1D IFT lifts.
 
-use super::fx_eq_com::FxBsComponent;
+use super::fx_eq_com::{ComSchwartzComponent, FxBsComponent};
 use super::lgm1f::{IrLgm1fParametrization, merge_sorted_knots, price_swaption_with_sqrt_zeta};
 use super::{
-    CrossAssetError, CrossAssetModel, integrate_piecewise_1d, validate_correlation_matrix,
+    CrossAssetError, CrossAssetModel, integrate_clamped_1d, integrate_piecewise_1d, ir_rate_scale,
+    validate_correlation_matrix,
 };
-use ql_ad::{Dual2, Real, try_ift_lift_1d};
+use ql_ad::{Dual, Dual2, Real, try_ift_lift_1d};
 use ql_curves::YieldTermStructure;
-use ql_math::brent_solve;
+use ql_math::ou_moments::decay_ratio;
+use ql_math::{brent_solve, normal_mills_ratio};
 use ql_vol::{bachelier_price, black76_price, black76_undiscounted};
 
 fn collect_cc_lgm_fx_knots<T: Real>(
@@ -884,6 +887,804 @@ pub fn calibrate_cam_fx_vols_in_place<T: Real>(
             quotes,
         )?;
         cam.fx[fx_idx] = calibrated;
+        Ok(())
+    })
+}
+
+/// Market quote convention for [`ComOptionQuote`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ComOptionQuoteKind<T: Real = f64> {
+    /// Black76 implied volatility $\sigma_B > 0$ on $F_{\mathrm{com}}(0, T_f)$.
+    BlackVol(T),
+    /// Direct discounted present value in the commodity currency $i$.
+    Price(T),
+}
+
+/// Calibration European commodity forward/futures option quote for [`calibrate_cam_com_vols`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ComOptionQuote<T: Real = f64> {
+    /// Option expiry $T_e > 0$ (strictly increasing across quotes).
+    pub expiry: f64,
+    /// Underlying forward/futures delivery maturity $T_f \ge T_e$.
+    pub delivery: f64,
+    /// Initial commodity forward price $F_{\mathrm{com}}(0, T_f) > 0$.
+    pub forward: T,
+    /// Optional option strike $K > 0$; `None` denotes ATM ($K = F_{\mathrm{com}}(0, T_f)$).
+    pub strike: Option<T>,
+    /// `true` for a call option, `false` for a put option.
+    pub is_call: bool,
+    /// Market quote (Black76 implied volatility or discounted PV).
+    pub quote: ComOptionQuoteKind<T>,
+}
+
+impl<T: Real> ComOptionQuote<T> {
+    /// ATM call commodity forward/futures option quoted in Black76 volatility.
+    pub fn atm_black_vol(expiry: f64, delivery: f64, forward: T, black_vol: T) -> Self {
+        Self {
+            expiry,
+            delivery,
+            forward,
+            strike: None,
+            is_call: true,
+            quote: ComOptionQuoteKind::BlackVol(black_vol),
+        }
+    }
+
+    /// Explicit-strike commodity forward/futures option quoted in Black76 volatility.
+    pub fn black_vol(
+        expiry: f64,
+        delivery: f64,
+        forward: T,
+        strike: T,
+        is_call: bool,
+        black_vol: T,
+    ) -> Self {
+        Self {
+            expiry,
+            delivery,
+            forward,
+            strike: Some(strike),
+            is_call,
+            quote: ComOptionQuoteKind::BlackVol(black_vol),
+        }
+    }
+
+    /// Commodity forward/futures option quoted in discounted currency-$i$ present value.
+    pub fn price(
+        expiry: f64,
+        delivery: f64,
+        forward: T,
+        strike: Option<T>,
+        is_call: bool,
+        price: T,
+    ) -> Self {
+        Self {
+            expiry,
+            delivery,
+            forward,
+            strike,
+            is_call,
+            quote: ComOptionQuoteKind::Price(price),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn com_step_price_and_slope<S: Real>(
+    s: S,
+    forward: S,
+    strike: S,
+    is_call: bool,
+    expiry: f64,
+    v_prior: S,
+    a_k: S,
+    mu_prior: S,
+    b_k: S,
+) -> (S, S) {
+    let f_eff = forward * (mu_prior + b_k * s).exp();
+    let var_tot = v_prior + a_k * s * s;
+    let w = var_tot.sqrt();
+    let sigma_mod = w / expiry.sqrt();
+    let price = black76_undiscounted(f_eff, strike, sigma_mod, S::from_f64(expiry), is_call);
+    let d1 = (f_eff / strike).ln() / w + w * 0.5;
+    let delta = if is_call {
+        d1.norm_cdf()
+    } else {
+        -(-d1).norm_cdf()
+    };
+    let vega_w = f_eff * d1.norm_pdf();
+    let slope = delta * b_k * f_eff + vega_w * (a_k * s / w);
+    (price, slope)
+}
+
+#[inline]
+fn inv_normal_mills(x: f64) -> f64 {
+    normal_mills_ratio(-x).recip()
+}
+
+/// Evaluates `x + phi(x) / Phi(x) > 0` without catastrophic cancellation for large negative `x`.
+#[inline]
+fn x_plus_inv_mills(x: f64) -> f64 {
+    if x < -30.0 {
+        let inv_x = -1.0 / x;
+        let v = inv_x * inv_x;
+        inv_x * (1.0 - v * (2.0 - v * (10.0 - v * (74.0 - v * 706.0))))
+    } else {
+        x + inv_normal_mills(x)
+    }
+}
+
+/// Returns `Some((s_floor, s_max_opt))` describing the canonical positive-vega domain
+/// `(s_floor, s_max)` of the Branch-2 commodity option price as a function of strip vol `s >= 0`,
+/// or `None` when a negatively coupled call (`is_call && b0 < 0`) has `P'(s) <= 0` for all `s >= 0`.
+#[allow(clippy::too_many_arguments)]
+fn com_step_positive_vega_bounds(
+    f0: f64,
+    k0: f64,
+    is_call: bool,
+    vp0: f64,
+    a0: f64,
+    mu0: f64,
+    b0: f64,
+) -> Option<(f64, Option<f64>)> {
+    let omega = if is_call { 1.0_f64 } else { -1.0_f64 };
+    let log_mny = (f0 / k0).ln() + mu0;
+    let has_initial_dip = omega * b0 < 0.0 && (vp0 > 0.0 || omega * log_mny > 0.0);
+
+    if !has_initial_dip && !(is_call && b0 < 0.0) {
+        return Some((0.0, None));
+    }
+
+    let sqrt_a0 = a0.sqrt();
+    let b_over_sqrt_a = b0 / sqrt_a0;
+    let m = (-omega * b0) / sqrt_a0;
+
+    let d1_of_u = |u: f64| -> f64 {
+        if vp0 == 0.0 {
+            let mny_term = if log_mny == 0.0 { 0.0 } else { log_mny / u };
+            mny_term + b_over_sqrt_a + 0.5 * u
+        } else {
+            let w = (vp0 + u * u).sqrt();
+            (log_mny + b_over_sqrt_a * u) / w + 0.5 * w
+        }
+    };
+    let h_of_u = |u: f64| -> f64 {
+        if u <= 0.0 {
+            if has_initial_dip {
+                return -m;
+            }
+            return inv_normal_mills(omega * d1_of_u(0.0)) - m;
+        }
+        let frac = if vp0 == 0.0 {
+            1.0
+        } else {
+            u / (vp0 + u * u).sqrt()
+        };
+        inv_normal_mills(omega * d1_of_u(u)) * frac - m
+    };
+
+    let solve_call_upper_peak = |u_pos: f64| -> Option<f64> {
+        let mut u_hi = u_pos.max(1.0) * 2.0;
+        for _ in 0..200 {
+            if !u_hi.is_finite() {
+                return None;
+            }
+            if h_of_u(u_hi) <= 0.0 {
+                break;
+            }
+            u_hi *= 2.0;
+        }
+        if !u_hi.is_finite() || h_of_u(u_hi) > 0.0 {
+            return None;
+        }
+        brent_solve(
+            h_of_u,
+            u_pos,
+            u_hi,
+            (1e-14 * u_hi).max(f64::MIN_POSITIVE),
+            200,
+        )
+        .ok()
+    };
+
+    if !has_initial_dip {
+        // Call with b0 < 0, vp0 == 0, log_mny <= 0: strictly positive slope on (0, s_max).
+        let u_pos = if log_mny < 0.0 {
+            (-2.0 * log_mny).sqrt()
+        } else {
+            0.0
+        };
+        let h_pos = h_of_u(u_pos);
+        if !h_pos.is_finite() || h_pos <= 0.0 {
+            return Some((0.0, None));
+        }
+        let s_max_opt = solve_call_upper_peak(u_pos).map(|u_max| u_max / sqrt_a0);
+        return Some((0.0, s_max_opt));
+    }
+
+    if !is_call {
+        // Put with b0 > 0 and initial dip: h_of_u crosses 0 uniquely from -m to +inf.
+        let mut u_lo = 0.0;
+        let mut u_hi = (2.0 * m)
+            .max(vp0.sqrt())
+            .max((-2.0 * log_mny).max(0.0).sqrt())
+            .max(1e-6);
+        for _ in 0..200 {
+            if !u_hi.is_finite() {
+                return None;
+            }
+            if h_of_u(u_hi) > 0.0 {
+                break;
+            }
+            u_lo = u_hi;
+            u_hi *= 2.0;
+        }
+        if !u_hi.is_finite() || h_of_u(u_hi) <= 0.0 {
+            return None;
+        }
+        let u_min = brent_solve(
+            h_of_u,
+            u_lo,
+            u_hi,
+            (1e-14 * u_hi).max(f64::MIN_POSITIVE),
+            200,
+        )
+        .ok()?;
+        return Some((u_min / sqrt_a0, None));
+    }
+
+    // Call with b0 < 0 and initial dip:
+    // d1'(u) = q(u) / (vp0 + u^2)^(3/2), where q(u) = 0.5 u^3 + (0.5 vp0 - log_mny) u - m vp0.
+    let q_cubic = |u: f64| -> f64 { 0.5 * u * u * u + (0.5 * vp0 - log_mny) * u - m * vp0 };
+    let u_d1min = if vp0 == 0.0 {
+        (2.0 * log_mny).sqrt()
+    } else {
+        let mut q_hi = (2.0 * log_mny.max(0.0))
+            .sqrt()
+            .max((2.0 * m * vp0).cbrt())
+            .max(1e-6);
+        for _ in 0..200 {
+            if !q_hi.is_finite() {
+                return None;
+            }
+            if q_cubic(q_hi) >= 0.0 {
+                break;
+            }
+            q_hi *= 2.0;
+        }
+        if !q_hi.is_finite() || q_cubic(q_hi) < 0.0 {
+            return None;
+        }
+        brent_solve(
+            q_cubic,
+            0.0,
+            q_hi,
+            (1e-14 * q_hi).max(f64::MIN_POSITIVE),
+            200,
+        )
+        .ok()?
+    };
+
+    let (u_min_lo, u_mid) = if h_of_u(u_d1min) > 0.0 {
+        (0.0, u_d1min)
+    } else if vp0 > 0.0 && inv_normal_mills(d1_of_u(u_d1min)) > m {
+        // h_of_u attains its unique global maximum at u_peak > u_d1min solving psi(u) == vp0.
+        let psi = |u: f64| -> f64 {
+            let d1 = d1_of_u(u);
+            x_plus_inv_mills(d1) * (u / (vp0 + u * u).sqrt()) * q_cubic(u)
+        };
+        if psi(u_d1min) >= vp0 {
+            return None;
+        }
+        let mut p_hi = u_d1min.max(1e-6) * 2.0;
+        for _ in 0..200 {
+            if !p_hi.is_finite() {
+                return None;
+            }
+            if psi(p_hi) >= vp0 {
+                break;
+            }
+            p_hi *= 2.0;
+        }
+        if !p_hi.is_finite() || psi(p_hi) < vp0 {
+            return None;
+        }
+        let u_peak = brent_solve(
+            |u| psi(u) - vp0,
+            u_d1min,
+            p_hi,
+            (1e-14 * p_hi).max(f64::MIN_POSITIVE),
+            200,
+        )
+        .ok()?;
+        if h_of_u(u_peak) <= 0.0 {
+            return None;
+        }
+        (u_d1min, u_peak)
+    } else {
+        return None;
+    };
+
+    let u_min = brent_solve(
+        h_of_u,
+        u_min_lo,
+        u_mid,
+        (1e-14 * u_mid).max(f64::MIN_POSITIVE),
+        200,
+    )
+    .ok()?;
+    let u_max = solve_call_upper_peak(u_mid)?;
+    Some((u_min / sqrt_a0, Some(u_max / sqrt_a0)))
+}
+
+/// Sequential piecewise-constant volatility bootstrap of [`ComSchwartzComponent`]
+/// ($\sigma_{c, k} \ge 0$ on $[T_{e, k-1}, T_{e, k})$) to ATM or explicit-strike commodity
+/// forward/futures option quotes at strictly increasing expiries $0 < T_{e, 1} < \dots < T_{e, M}$.
+///
+/// Accounts for exact Schwartz mean-reversion decay and IR-COM payment-timing convexity when
+/// $T_{f, k} > T_{e, k}$, rejects calendar/variance-floor arbitrage with
+/// [`CrossAssetError::CalendarArbitrage`], and lifts every calibrated strip volatility via exact
+/// 1D IFT ([`try_ift_lift_1d`]) so `Dual`, `Dual2`, and `TapeVar` vega Jacobians match finite
+/// differences.
+pub fn calibrate_cam_com_vols<T: Real>(
+    currency_idx: usize,
+    kappa: T,
+    com_ccy_curve: &impl YieldTermStructure<T>,
+    ir_com_ccy: &IrLgm1fParametrization<T>,
+    rho_ir_com: T,
+    quotes: &[ComOptionQuote<T>],
+) -> Result<ComSchwartzComponent<T>, CrossAssetError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !kappa.all_lanes_finite() {
+            return Err(CrossAssetError::NonFiniteInput(
+                "commodity mean reversion kappa",
+            ));
+        }
+        let corr2 = vec![vec![T::one(), rho_ir_com], vec![rho_ir_com, T::one()]];
+        validate_correlation_matrix(&corr2, 2)?;
+        if quotes.is_empty() {
+            return Err(CrossAssetError::InvalidKnotTimes(
+                "commodity vol bootstrap requires at least one quote",
+            ));
+        }
+        for (k, q) in quotes.iter().enumerate() {
+            if !q.expiry.is_finite() || q.expiry <= 0.0 {
+                return Err(CrossAssetError::InvalidTimeWindow(
+                    "commodity option quote expiry must be finite and > 0",
+                ));
+            }
+            if k > 0 && q.expiry <= quotes[k - 1].expiry {
+                return Err(CrossAssetError::InvalidKnotTimes(
+                    "commodity option quote expiries must be strictly increasing",
+                ));
+            }
+            if !q.delivery.is_finite() || q.delivery < q.expiry {
+                return Err(CrossAssetError::InvalidTimeWindow(
+                    "commodity option quote delivery must be finite and >= expiry",
+                ));
+            }
+            if !q.forward.all_lanes_finite() || q.forward.val() <= 0.0 {
+                return Err(CrossAssetError::NonFiniteInput(
+                    "commodity option forward must be finite and > 0",
+                ));
+            }
+            if let Some(strike) = q.strike
+                && (!strike.all_lanes_finite() || strike.val() <= 0.0)
+            {
+                return Err(CrossAssetError::NonFiniteInput(
+                    "commodity option strike must be finite and > 0",
+                ));
+            }
+            match q.quote {
+                ComOptionQuoteKind::BlackVol(v) => {
+                    if !v.all_lanes_finite() || v.val() <= 0.0 {
+                        return Err(CrossAssetError::NegativeVolatility(
+                            "commodity Black vol quote must be finite and > 0",
+                        ));
+                    }
+                }
+                ComOptionQuoteKind::Price(p) => {
+                    if !p.all_lanes_finite() || p.val() <= 0.0 {
+                        return Err(CrossAssetError::NonFiniteInput(
+                            "commodity option price quote must be finite and > 0",
+                        ));
+                    }
+                }
+            }
+        }
+
+        let ir_knots = ir_com_ccy.knot_times();
+        let rate = ir_rate_scale(ir_com_ccy).max(kappa.val().abs() * 2.0);
+        let rho_active = rho_ir_com.val() != 0.0 || rho_ir_com.has_nonzero_derivative_lanes();
+        let mut calibrated_vols: Vec<T> = Vec::with_capacity(quotes.len());
+
+        for (k, q) in quotes.iter().enumerate() {
+            let te = q.expiry;
+            let tf = q.delivery;
+            let t_prev = if k == 0 { 0.0 } else { quotes[k - 1].expiry };
+            let dt = te - t_prev;
+            let df = com_ccy_curve.discount_factor(te);
+            if !df.all_lanes_finite() || df.val() <= 0.0 {
+                return Err(CrossAssetError::NonFiniteInput(
+                    "commodity option discount factor must be finite and > 0",
+                ));
+            }
+            let strike = q.strike.unwrap_or(q.forward);
+
+            let mut v_prior = T::zero();
+            for m in 0..k {
+                let a = if m == 0 { 0.0 } else { quotes[m - 1].expiry };
+                let b = quotes[m].expiry;
+                let seg_dt = b - a;
+                let s_m = calibrated_vols[m];
+                let w_m = (-kappa * (2.0 * (tf - b))).exp()
+                    * decay_ratio(kappa * (2.0 * seg_dt))
+                    * seg_dt;
+                v_prior += s_m * s_m * w_m;
+            }
+            let a_k = (-kappa * (2.0 * (tf - te))).exp() * decay_ratio(kappa * (2.0 * dt)) * dt;
+            if !a_k.all_lanes_finite() || a_k.val() <= 0.0 {
+                return Err(CrossAssetError::CalibrationFailed {
+                    step: k,
+                    reason: "non-positive commodity strip variance weight",
+                });
+            }
+
+            // Branch 1: expiry == delivery with BlackVol quote reduces identically to
+            // V_prior + A_k * s^2 = vol_mkt^2 * T_e with exact 1D IFT lift across all strikes.
+            if tf == te
+                && let ComOptionQuoteKind::BlackVol(v_mkt) = q.quote
+            {
+                let target_var = v_mkt * v_mkt * te;
+                let rem = target_var.val() - v_prior.val();
+                let arb_tol = 1e-14 * target_var.val().max(1.0);
+                if rem < -arb_tol {
+                    return Err(CrossAssetError::CalendarArbitrage {
+                        step: k,
+                        expiry: te,
+                    });
+                }
+                let s_k = if rem <= 0.0 {
+                    T::zero()
+                } else {
+                    let s_root = (rem / a_k.val()).sqrt();
+                    let f_x = a_k * (2.0 * s_root);
+                    let f_xx = 2.0 * a_k.val();
+                    let scale = f_x.val();
+                    try_ift_lift_1d(
+                        s_root,
+                        |s| (v_prior + a_k * s * s - target_var) / scale,
+                        f_x / scale,
+                        f_xx / scale,
+                    )
+                    .map_err(|_| CrossAssetError::CalibrationFailed {
+                        step: k,
+                        reason: "IFT lift failed in commodity volatility bootstrap",
+                    })?
+                };
+                if !s_k.all_lanes_finite() {
+                    return Err(CrossAssetError::NonFiniteInput(
+                        "non-finite calibrated commodity volatility",
+                    ));
+                }
+                calibrated_vols.push(s_k);
+                continue;
+            }
+
+            // Branch 2: general Black76 undiscounted price solve (handles delivery > expiry
+            // with IR-COM timing convexity and Price quotes) + exact 1D IFT lift.
+            let (mu_prior, b_k) = if tf > te && rho_active {
+                let coeff = rho_ir_com * (ir_com_ccy.h(tf) - ir_com_ccy.h(te));
+                let mut mu_acc = T::zero();
+                for m in 0..k {
+                    let a = if m == 0 { 0.0 } else { quotes[m - 1].expiry };
+                    let b = quotes[m].expiry;
+                    let int_m = integrate_clamped_1d(a, b, ir_knots, rate, |u| {
+                        ir_com_ccy.alpha(u) * (-kappa * (tf - u)).exp()
+                    });
+                    mu_acc += calibrated_vols[m] * int_m;
+                }
+                let int_k = integrate_clamped_1d(t_prev, te, ir_knots, rate, |u| {
+                    ir_com_ccy.alpha(u) * (-kappa * (tf - u)).exp()
+                });
+                (coeff * mu_acc, coeff * int_k)
+            } else {
+                (T::zero(), T::zero())
+            };
+
+            let target_undisc = match q.quote {
+                ComOptionQuoteKind::BlackVol(v_mkt) => {
+                    black76_undiscounted(q.forward, strike, v_mkt, T::from_f64(te), q.is_call)
+                }
+                ComOptionQuoteKind::Price(pv) => pv / df,
+            };
+
+            let (f0, k0, vp0, a0, mu0, b0, tgt0) = (
+                q.forward.val(),
+                strike.val(),
+                v_prior.val().max(0.0),
+                a_k.val(),
+                mu_prior.val(),
+                b_k.val(),
+                target_undisc.val(),
+            );
+            let primal_res = |s: f64| -> f64 {
+                let f_eff = f0 * (mu0 + b0 * s).exp();
+                let vol = ((vp0 + a0 * s * s).max(0.0) / te).sqrt();
+                black76_undiscounted(f_eff, k0, vol, te, q.is_call) - tgt0
+            };
+
+            let vol_scale = (te / a0).sqrt();
+            let arb_tol = 1e-14 * tgt0.abs().max(f0 * 1e-6).max(1e-12);
+            let omega = if q.is_call { 1.0_f64 } else { -1.0_f64 };
+            let log_mny = (f0 / k0).ln() + mu0;
+            let has_initial_dip = omega * b0 < 0.0 && (vp0 > 0.0 || omega * log_mny > 0.0);
+
+            let (s_floor, s_max_opt) = if !has_initial_dip {
+                let res0 = primal_res(0.0);
+                if !res0.is_finite() {
+                    return Err(CrossAssetError::CalibrationFailed {
+                        step: k,
+                        reason: "failed to bracket commodity volatility in bootstrap",
+                    });
+                }
+                if res0 > arb_tol {
+                    return Err(CrossAssetError::CalendarArbitrage {
+                        step: k,
+                        expiry: te,
+                    });
+                }
+                if res0.abs() <= arb_tol {
+                    calibrated_vols.push(T::zero());
+                    continue;
+                }
+                com_step_positive_vega_bounds(f0, k0, q.is_call, vp0, a0, mu0, b0)
+                    .unwrap_or((0.0, None))
+            } else {
+                let Some((s_min, s_max_opt)) =
+                    com_step_positive_vega_bounds(f0, k0, q.is_call, vp0, a0, mu0, b0)
+                else {
+                    return Err(CrossAssetError::CalibrationFailed {
+                        step: k,
+                        reason: "failed to bracket commodity volatility in bootstrap",
+                    });
+                };
+                let res_min = primal_res(s_min);
+                if !res_min.is_finite() {
+                    return Err(CrossAssetError::CalibrationFailed {
+                        step: k,
+                        reason: "failed to bracket commodity volatility in bootstrap",
+                    });
+                }
+                if res_min > arb_tol {
+                    return Err(CrossAssetError::CalendarArbitrage {
+                        step: k,
+                        expiry: te,
+                    });
+                }
+                if res_min.abs() <= arb_tol {
+                    return Err(CrossAssetError::CalibrationFailed {
+                        step: k,
+                        reason: "degenerate commodity option vega at calibrated root",
+                    });
+                }
+                (s_min, s_max_opt)
+            };
+
+            let base_guess = match q.quote {
+                ComOptionQuoteKind::BlackVol(v) => v.val().clamp(0.05, 100.0) * vol_scale,
+                ComOptionQuoteKind::Price(_) => 0.25 * vol_scale,
+            };
+            let raw_max_hi = match q.quote {
+                ComOptionQuoteKind::BlackVol(v) => v.val().max(1.0) * 100.0,
+                ComOptionQuoteKind::Price(_) => 100.0,
+            } * vol_scale;
+            let mut max_hi = if b0 > 0.0 {
+                raw_max_hi.min((650.0 - mu0).max(1.0) / b0)
+            } else {
+                raw_max_hi
+            };
+            if let Some(s_max) = s_max_opt {
+                max_hi = max_hi.min(s_max);
+            }
+            if !(max_hi.is_finite() && max_hi > s_floor) {
+                return Err(CrossAssetError::CalibrationFailed {
+                    step: k,
+                    reason: "failed to bracket commodity volatility in bootstrap",
+                });
+            }
+
+            let mut guess = base_guess.max(s_floor * 1.25 + 1e-6 * vol_scale);
+            if guess >= max_hi {
+                guess = 0.5 * (s_floor + max_hi);
+            }
+            let primal_slope = |s: f64| -> f64 {
+                com_step_price_and_slope(s, f0, k0, q.is_call, te, vp0, a0, mu0, b0).1
+            };
+            let guess_val = primal_res(guess);
+            let (lo, hi) = if guess_val.is_finite() && guess_val >= 0.0 {
+                (s_floor, guess)
+            } else {
+                let mut cur_lo = if guess_val.is_finite() {
+                    guess
+                } else {
+                    s_floor
+                };
+                let mut prev_val = if guess_val.is_finite() {
+                    guess_val
+                } else {
+                    primal_res(s_floor)
+                };
+                let mut cur_hi = cur_lo;
+                let mut bracketed = false;
+                while cur_lo < max_hi {
+                    let next_hi = if cur_lo > 0.0 {
+                        (cur_lo * 1.5).max(cur_lo + 1e-6 * vol_scale)
+                    } else {
+                        1e-6 * vol_scale
+                    }
+                    .min(max_hi);
+                    if next_hi <= cur_lo {
+                        break;
+                    }
+                    cur_hi = next_hi;
+                    let v = primal_res(cur_hi);
+                    if !v.is_finite() {
+                        break;
+                    }
+                    if v >= 0.0 {
+                        bracketed = true;
+                        break;
+                    }
+                    if q.is_call && b0 < 0.0 && v < prev_val && primal_slope(cur_hi) <= 0.0 {
+                        break;
+                    }
+                    if cur_hi >= max_hi {
+                        break;
+                    }
+                    cur_lo = cur_hi;
+                    prev_val = v;
+                }
+                if !bracketed {
+                    return Err(CrossAssetError::CalibrationFailed {
+                        step: k,
+                        reason: "failed to bracket commodity volatility in bootstrap",
+                    });
+                }
+                (cur_lo, cur_hi)
+            };
+
+            let s_tol = (1e-14 * vol_scale).max(f64::MIN_POSITIVE);
+            let vega_tol = 1e-15 * f0.max(1.0) / vol_scale;
+            let mut s_root = brent_solve(primal_res, lo, hi, s_tol, 200).map_err(|_| {
+                CrossAssetError::CalibrationFailed {
+                    step: k,
+                    reason: "commodity volatility root solve failed",
+                }
+            })?;
+            // Up to 2 damped primal Newton polish iterations to drive |res(s_root)| ~ 1e-16.
+            for _ in 0..2 {
+                if s_root <= s_floor {
+                    break;
+                }
+                let (p_val, fx_val) =
+                    com_step_price_and_slope(s_root, f0, k0, q.is_call, te, vp0, a0, mu0, b0);
+                let r_val = p_val - tgt0;
+                if !fx_val.is_finite() || fx_val <= vega_tol {
+                    break;
+                }
+                let step_s = r_val / fx_val;
+                let cand = s_root - step_s;
+                if cand > s_floor
+                    && s_max_opt.is_none_or(|s_max| cand < s_max)
+                    && primal_res(cand).abs() < r_val.abs()
+                {
+                    s_root = cand;
+                } else {
+                    break;
+                }
+            }
+
+            if s_root <= s_floor || !s_root.is_finite() {
+                return Err(CrossAssetError::CalibrationFailed {
+                    step: k,
+                    reason: if s_floor > 0.0 {
+                        "degenerate commodity option vega at calibrated root"
+                    } else {
+                        "non-positive commodity volatility root"
+                    },
+                });
+            }
+
+            let (_, f_x) = com_step_price_and_slope(
+                T::from_f64(s_root),
+                q.forward,
+                strike,
+                q.is_call,
+                te,
+                v_prior,
+                a_k,
+                mu_prior,
+                b_k,
+            );
+            if !f_x.all_lanes_finite() || f_x.val() <= vega_tol {
+                return Err(CrossAssetError::CalibrationFailed {
+                    step: k,
+                    reason: "degenerate commodity option vega at calibrated root",
+                });
+            }
+            let (_, f_x_d1) = com_step_price_and_slope(
+                Dual::<1>::variable(s_root, 0),
+                Dual::from_f64(f0),
+                Dual::from_f64(k0),
+                q.is_call,
+                te,
+                Dual::from_f64(vp0),
+                Dual::from_f64(a0),
+                Dual::from_f64(mu0),
+                Dual::from_f64(b0),
+            );
+            let f_xx = f_x_d1.d[0];
+            let scale = f_x.val();
+            let s_k = try_ift_lift_1d(
+                s_root,
+                |s| {
+                    let f_eff = q.forward * (mu_prior + b_k * s).exp();
+                    let vol = ((v_prior + a_k * s * s) / te).sqrt();
+                    (black76_undiscounted(f_eff, strike, vol, T::from_f64(te), q.is_call)
+                        - target_undisc)
+                        / scale
+                },
+                f_x / scale,
+                f_xx / scale,
+            )
+            .map_err(|_| CrossAssetError::CalibrationFailed {
+                step: k,
+                reason: "IFT lift failed in commodity volatility bootstrap",
+            })?;
+
+            if !s_k.all_lanes_finite() || s_k.val() < 0.0 {
+                return Err(CrossAssetError::NonFiniteInput(
+                    "non-finite or negative calibrated commodity volatility",
+                ));
+            }
+            calibrated_vols.push(s_k);
+        }
+
+        let com_knots: Vec<f64> = quotes[..quotes.len() - 1]
+            .iter()
+            .map(|q| q.expiry)
+            .collect();
+        ComSchwartzComponent::piecewise(currency_idx, kappa, com_knots, calibrated_vols)
+    })
+}
+
+/// Convenience wrapper updating `cam.com[com_idx]` in place using [`calibrate_cam_com_vols`].
+pub fn calibrate_cam_com_vols_in_place<T: Real>(
+    cam: &mut CrossAssetModel<T>,
+    com_idx: usize,
+    com_ccy_curve: &impl YieldTermStructure<T>,
+    quotes: &[ComOptionQuote<T>],
+) -> Result<(), CrossAssetError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        cam.validate()?;
+        if com_idx >= cam.com.len() {
+            return Err(CrossAssetError::InvalidComponentIndex {
+                index: com_idx,
+                count: cam.com.len(),
+            });
+        }
+        let ccy = cam.com[com_idx].currency_idx();
+        let rho_ir_com = cam.corr[cam.ir_factor_idx(ccy)][cam.com_factor_idx(com_idx)];
+        let calibrated = calibrate_cam_com_vols(
+            ccy,
+            cam.com[com_idx].kappa(),
+            com_ccy_curve,
+            &cam.ir[ccy],
+            rho_ir_com,
+            quotes,
+        )?;
+        cam.com[com_idx] = calibrated;
         Ok(())
     })
 }
