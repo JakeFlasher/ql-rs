@@ -72,7 +72,7 @@ impl BaselEndgameQuoteSnapshot {
             x.0 = name(i);
         }
         if let Some(w) = &r.winner {
-            c[0].1 = w.capital_requirement.val;
+            c[0].1 = w.capital_requirement.val / 0.08;
             c[4].1 = w.hqla.val;
             c[5].1 = w.lcr.val;
             c[6].1 = w.nsfr.val;
@@ -89,6 +89,55 @@ impl BaselEndgameQuoteSnapshot {
             candidate_index: r.winner.as_ref().map(|w| w.candidate_index),
         }
     }
+
+    /// Build a complete 26-channel snapshot using both the B&B winner report and
+    /// the originating Pillar-1 candidate specification.
+    pub fn from_report_and_spec<const Q: usize>(
+        r: &BaselEndgameBnbReport<Q>,
+        spec: &BaselEndgamePillar1Spec,
+    ) -> Self {
+        let mut snap = Self::from_report(r);
+        if let Some(w) = &r.winner
+            && let Some(candidate) = spec.candidates.get(w.candidate_index)
+            && let Ok(eval) = ql_xva::try_evaluate_basel_endgame(candidate)
+        {
+            let net_deriv = (candidate.derivative_liability - candidate.derivative_asset).max(0.0);
+            let tem = candidate.total_exposure + candidate.pfe + net_deriv;
+            let qccp_capital = if candidate.ccp_client_cleared {
+                0.02 * 0.08 * (candidate.pfe + net_deriv)
+            } else {
+                0.0
+            };
+            let c = &mut snap.channels;
+            c[0].1 = eval.rwa_floor;
+            c[1].1 = if eval.output_floor_binding { 1.0 } else { 0.0 };
+            c[2].1 = eval.leverage_ratio;
+            c[3].1 = eval.leverage_deficit;
+            c[4].1 = eval.hqla;
+            c[5].1 = eval.lcr;
+            c[6].1 = eval.nsfr;
+            c[7].1 = eval.nsfr_asset;
+            c[8].1 = eval.nsfr_liability;
+            c[9].1 = eval.capital_requirement;
+            c[10].1 = qccp_capital;
+            c[11].1 = candidate.rwa_standard * 0.08;
+            c[12].1 = candidate.rwa_model * 0.08;
+            c[13].1 = tem;
+            c[14].1 = candidate.hqla_level1;
+            c[15].1 = candidate.hqla_level2a;
+            c[16].1 = candidate.hqla_level2b;
+            c[17].1 = candidate.outflows;
+            c[18].1 = candidate.inflows;
+            c[19].1 = candidate.asf;
+            c[20].1 = candidate.rsf;
+            c[21].1 = candidate.pfe;
+            c[22].1 = candidate.derivative_asset;
+            c[23].1 = candidate.derivative_liability;
+            c[24].1 = candidate.collateral_vm;
+            c[25].1 = (candidate.tier1_capital - eval.capital_requirement).max(0.0);
+        }
+        snap
+    }
 }
 impl DeskWorkstation {
     pub fn with_basel_endgame_context<const Q: usize>(
@@ -98,7 +147,7 @@ impl DeskWorkstation {
         let r = solve_basel_endgame_pillar1_bnb::<Q>(spec).map_err(|e| e.to_string())?;
         Ok(BaselEndgameWorkstation {
             desk: self,
-            snapshot: Some(BaselEndgameQuoteSnapshot::from_report(&r)),
+            snapshot: Some(BaselEndgameQuoteSnapshot::from_report_and_spec(&r, spec)),
         })
     }
 }

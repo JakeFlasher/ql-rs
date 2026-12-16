@@ -68,3 +68,39 @@ fn distant_quasi_coupon_grid_is_bounded_in_both_directions() {
         3.0 / 366.0
     );
 }
+
+#[test]
+fn act_act_icma_splits_multi_coupon_intervals_without_reference_dates() {
+    use ql_time::Frequency;
+    let yf_semi = DayCounter::ActActIcma {
+        frequency: Frequency::Semiannual,
+    }
+    .year_fraction(d(20250101), d(20260101), None, None);
+    assert!((yf_semi - 1.0).abs() < 1e-15, "yf_semi={yf_semi}");
+
+    let yf_qtr = DayCounter::ActActIcma {
+        frequency: Frequency::Quarterly,
+    }
+    .year_fraction(d(20250101), d(20260101), None, None);
+    assert!((yf_qtr - 1.0).abs() < 1e-15, "yf_qtr={yf_qtr}");
+
+    let yf_mon = DayCounter::ActActIcma {
+        frequency: Frequency::Monthly,
+    }
+    .year_fraction(d(20250101), d(20250401), None, None);
+    assert!((yf_mon - 0.25).abs() < 1e-15, "yf_mon={yf_mon}");
+
+    // End-of-month and leap-day multi-coupon rolls anchor quasi-coupons at accrual start.
+    for (frequency, start, end, expected) in [
+        (Frequency::Semiannual, 20240831, 20250831, 1.0),
+        (Frequency::Quarterly, 20250131, 20260131, 1.0),
+        (Frequency::Monthly, 20250131, 20260131, 1.0),
+        (Frequency::Annual, 20240229, 20280229, 4.0),
+    ] {
+        let yf = DayCounter::ActActIcma { frequency }.year_fraction(d(start), d(end), None, None);
+        assert!(
+            (yf - expected).abs() < 1e-15,
+            "{frequency:?} ({start}, {end}) = {yf}, expected {expected}"
+        );
+    }
+}

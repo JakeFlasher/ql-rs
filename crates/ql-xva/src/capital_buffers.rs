@@ -114,6 +114,12 @@ fn finite<T: Real>(values: &[T]) -> bool {
 pub fn try_evaluate_capital_buffers<T: Real>(
     spec: &CapitalBufferSpec<T>,
 ) -> Result<CapitalBufferReport<T>, CapitalBufferError> {
+    ql_ad::TapeScope::rollback_on_err(|| try_evaluate_capital_buffers_inner(spec))
+}
+
+fn try_evaluate_capital_buffers_inner<T: Real>(
+    spec: &CapitalBufferSpec<T>,
+) -> Result<CapitalBufferReport<T>, CapitalBufferError> {
     for (value, name) in [
         (spec.cet1_capital, "cet1_capital"),
         (spec.tier1_capital, "tier1_capital"),

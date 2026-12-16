@@ -456,203 +456,228 @@ pub fn try_price_pdv_spx_vix_joint<T: Real>(
     vix_options: &[(T, bool)],
     config: &PdvPricingConfig,
 ) -> Result<PdvJointSpxVixReport<T>, ModelsError> {
-    if [
-        params.beta0,
-        params.beta1,
-        params.beta2,
-        params.beta12,
-        params.lambda10,
-        params.lambda11,
-        params.theta1,
-        params.lambda20,
-        params.lambda21,
-        params.theta2,
-        initial_state.r10,
-        initial_state.r11,
-        initial_state.r20,
-        initial_state.r21,
-        spot,
-        rate,
-        div,
-        expiry,
-    ]
-    .iter()
-    .any(|x| !x.val().is_finite())
-        || spot.val() <= 0.0
-        || expiry.val() <= 0.0
-        || params.lambda10.val() <= 0.0
-        || params.lambda11.val() <= 0.0
-        || params.lambda20.val() <= 0.0
-        || params.lambda21.val() <= 0.0
-        || config.n_steps == 0
-        || config.vix_steps == 0
-        || config.n_paths < 4
-        || !config.vix_window.is_finite()
-        || config.vix_window <= 0.0
-        || !config.mollifier_delta.is_finite()
-        || config.mollifier_delta <= 0.0
-    {
-        return Err(ModelsError::InvalidInput(
-            "valid 4FPDV parameters, positive spot/expiry/lambdas/mollifier_delta, and n_paths >= 4 required",
-        ));
-    }
-
-    let n_paths = config.n_paths;
-    let dt_main = expiry / config.n_steps as f64;
-    let dt_vix = T::from_f64(config.vix_window / config.vix_steps as f64);
-    let step_main = IntegratingFactorStep::new(params, dt_main);
-
-    let mut params_zero_b12 = *params;
-    params_zero_b12.beta12 = T::zero();
-    let step_vix = IntegratingFactorStep::new(params, dt_vix);
-
-    let rng = PhiloxRng::new(config.seed);
-    let carry_dt = (rate - div) * dt_main;
-    let log_s0 = spot.ln();
-
-    let mut term_spots = Vec::with_capacity(n_paths);
-    let mut states_t = Vec::with_capacity(n_paths);
-    let mut vix2_ode_vec = Vec::with_capacity(n_paths);
-    let mut delta_vix2_realized = Vec::with_capacity(n_paths);
-    let mut raw_spot_sum = T::zero();
-
-    let b12_all_zero = params.beta12.val() == 0.0
-        && (params.beta12 + T::one()) == T::one()
-        && !T::needs_second_order();
-
-    for p_idx in 0..n_paths {
-        let anti = if p_idx % 2 == 1 { -1.0 } else { 1.0 };
-        let pair_id = (p_idx / 2) as u64;
-        let mut log_s = log_s0;
-        let mut st = *initial_state;
-
-        for step_idx in 0..config.n_steps {
-            let draws = rng.normal4(pair_id, step_idx as u32);
-            let z = [draws[0] * anti, draws[1] * anti, draws[2] * anti];
-            let sig = st.instantaneous_vol(params, config.mollifier_delta);
-            let (st_next, dw) = step_main.advance_state(st, sig, z);
-            log_s += carry_dt - sig * sig * (dt_main * 0.5) + sig * dw;
-            st = st_next;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if [
+            params.beta0,
+            params.beta1,
+            params.beta2,
+            params.beta12,
+            params.lambda10,
+            params.lambda11,
+            params.theta1,
+            params.lambda20,
+            params.lambda21,
+            params.theta2,
+            initial_state.r10,
+            initial_state.r11,
+            initial_state.r20,
+            initial_state.r21,
+            spot,
+            rate,
+            div,
+            expiry,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
+            || spx_options
+                .iter()
+                .chain(vix_options.iter())
+                .any(|(k, _)| !k.all_lanes_finite())
+            || spot.val() <= 0.0
+            || expiry.val() <= 0.0
+            || params.lambda10.val() <= 0.0
+            || params.lambda11.val() <= 0.0
+            || params.lambda20.val() <= 0.0
+            || params.lambda21.val() <= 0.0
+            || config.n_steps == 0
+            || config.vix_steps == 0
+            || config.n_paths < 4
+            || !config.vix_window.is_finite()
+            || config.vix_window <= 0.0
+            || !config.mollifier_delta.is_finite()
+            || config.mollifier_delta <= 0.0
+        {
+            return Err(ModelsError::InvalidInput(
+                "valid 4FPDV parameters, positive spot/expiry/lambdas/mollifier_delta, and n_paths >= 4 required",
+            ));
         }
 
-        let s_t = log_s.exp();
-        raw_spot_sum += s_t;
-        term_spots.push(s_t);
-        let v_ode =
-            pdv_vix_var_analytical_ode_beta12_zero(&params_zero_b12, &st, config.vix_window);
-        vix2_ode_vec.push(v_ode);
+        let n_paths = config.n_paths;
+        let dt_main = expiry / config.n_steps as f64;
+        let dt_vix = T::from_f64(config.vix_window / config.vix_steps as f64);
+        let step_main = IntegratingFactorStep::new(params, dt_main);
 
-        if b12_all_zero {
-            delta_vix2_realized.push(T::zero());
-        } else {
-            let mut st_full = st;
-            let mut st_base = st;
-            let mut acc_diff = T::zero();
-            for v_step in 0..config.vix_steps {
-                let draws = rng.normal4(pair_id, (config.n_steps + v_step) as u32);
+        let mut params_zero_b12 = *params;
+        params_zero_b12.beta12 = T::zero();
+        let step_vix = IntegratingFactorStep::new(&params_zero_b12, dt_vix);
+
+        let rng = PhiloxRng::new(config.seed);
+        let carry_dt = (rate - div) * dt_main;
+        let log_s0 = spot.ln();
+
+        let mut term_spots = Vec::with_capacity(n_paths);
+        let mut states_t = Vec::with_capacity(n_paths);
+        let mut vix2_ode_vec = Vec::with_capacity(n_paths);
+        let mut delta_vix2_realized = Vec::with_capacity(n_paths);
+        let mut raw_spot_sum = T::zero();
+
+        let b12_all_zero =
+            params.beta12.val() == 0.0 && !params.beta12.has_nonzero_derivative_lanes();
+
+        for p_idx in 0..n_paths {
+            let anti = if p_idx % 2 == 1 { -1.0 } else { 1.0 };
+            let pair_id = (p_idx / 2) as u64;
+            let mut log_s = log_s0;
+            let mut st = *initial_state;
+
+            for step_idx in 0..config.n_steps {
+                let draws = rng.normal4(pair_id, step_idx as u32);
                 let z = [draws[0] * anti, draws[1] * anti, draws[2] * anti];
-                let sig_full = st_full.instantaneous_vol(params, config.mollifier_delta);
-                let sig_base = st_base.instantaneous_vol(&params_zero_b12, config.mollifier_delta);
-                acc_diff += sig_full * sig_full - sig_base * sig_base;
-                st_full = step_vix.advance_state(st_full, sig_full, z).0;
-                st_base = step_vix.advance_state(st_base, sig_base, z).0;
+                let sig = st.instantaneous_vol(params, config.mollifier_delta);
+                let (st_next, dw) = step_main.advance_state(st, sig, z);
+                log_s += carry_dt - sig * sig * (dt_main * 0.5) + sig * dw;
+                st = st_next;
             }
-            delta_vix2_realized.push(acc_diff / config.vix_steps as f64);
-        }
-        states_t.push(st);
-    }
 
-    // Non-nested polynomial L2 Markovian projection of (Y_full - Y_base) onto basis(R_T),
-    // added to the analytical beta12=0 ODE closure V_ode(R_T).
-    let vix2_projected: Vec<T> = if b12_all_zero {
-        vix2_ode_vec
-    } else {
-        let mut xtx = [[T::zero(); L2_BASIS_DIM]; L2_BASIS_DIM];
-        let mut xty = [T::zero(); L2_BASIS_DIM];
-        let mut basis_rows = Vec::with_capacity(n_paths);
-        let inv_n = 1.0 / n_paths as f64;
-        for m in 0..n_paths {
-            let phi = pdv_l2_basis(params, &states_t[m], config.mollifier_delta);
-            let y_m = delta_vix2_realized[m];
-            for i in 0..L2_BASIS_DIM {
-                xty[i] += phi[i] * y_m * inv_n;
-                for j in i..L2_BASIS_DIM {
-                    xtx[i][j] += phi[i] * phi[j] * inv_n;
-                }
-            }
-            basis_rows.push(phi);
-        }
-        for i in 0..L2_BASIS_DIM {
-            for j in (i + 1)..L2_BASIS_DIM {
-                xtx[j][i] = xtx[i][j];
-            }
-            if i > 0 {
-                xtx[i][i] += T::from_f64(config.l2_ridge);
+            let s_t = log_s.exp();
+            raw_spot_sum += s_t;
+            term_spots.push(s_t);
+            let v_ode =
+                pdv_vix_var_analytical_ode_beta12_zero(&params_zero_b12, &st, config.vix_window);
+            vix2_ode_vec.push(v_ode);
+
+            if b12_all_zero {
+                delta_vix2_realized.push(T::zero());
             } else {
-                xtx[i][i] += T::from_f64(1e-12);
+                let mut st_full = st;
+                let mut st_base = st;
+                let mut acc_diff = T::zero();
+                for v_step in 0..config.vix_steps {
+                    let draws = rng.normal4(pair_id, (config.n_steps + v_step) as u32);
+                    let z = [draws[0] * anti, draws[1] * anti, draws[2] * anti];
+                    let sig_full = st_full.instantaneous_vol(params, config.mollifier_delta);
+                    let sig_base =
+                        st_base.instantaneous_vol(&params_zero_b12, config.mollifier_delta);
+                    acc_diff += sig_full * sig_full - sig_base * sig_base;
+                    st_full = step_vix.advance_state(st_full, sig_full, z).0;
+                    st_base = step_vix.advance_state(st_base, sig_base, z).0;
+                }
+                delta_vix2_realized.push(acc_diff / config.vix_steps as f64);
+            }
+            states_t.push(st);
+        }
+
+        // Non-nested polynomial L2 Markovian projection of (Y_full - Y_base) onto basis(R_T),
+        // added to the analytical beta12=0 ODE closure V_ode(R_T).
+        let vix2_projected: Vec<T> = if b12_all_zero {
+            vix2_ode_vec
+        } else {
+            let mut xtx = [[T::zero(); L2_BASIS_DIM]; L2_BASIS_DIM];
+            let mut xty = [T::zero(); L2_BASIS_DIM];
+            let mut basis_rows = Vec::with_capacity(n_paths);
+            let inv_n = 1.0 / n_paths as f64;
+            for m in 0..n_paths {
+                let phi = pdv_l2_basis(params, &states_t[m], config.mollifier_delta);
+                let y_m = delta_vix2_realized[m];
+                for i in 0..L2_BASIS_DIM {
+                    xty[i] += phi[i] * y_m * inv_n;
+                    for j in i..L2_BASIS_DIM {
+                        xtx[i][j] += phi[i] * phi[j] * inv_n;
+                    }
+                }
+                basis_rows.push(phi);
+            }
+            for i in 0..L2_BASIS_DIM {
+                for j in (i + 1)..L2_BASIS_DIM {
+                    xtx[j][i] = xtx[i][j];
+                }
+                if i > 0 {
+                    xtx[i][i] += T::from_f64(config.l2_ridge);
+                } else {
+                    xtx[i][i] += T::from_f64(1e-12);
+                }
+            }
+            let coeffs = solve_spd_cholesky(xtx, xty);
+            (0..n_paths)
+                .map(|m| {
+                    let mut delta_hat = T::zero();
+                    for i in 0..L2_BASIS_DIM {
+                        delta_hat += coeffs[i] * basis_rows[m][i];
+                    }
+                    smooth_floor(vix2_ode_vec[m] + delta_hat, 1e-4, 5e-3)
+                })
+                .collect()
+        };
+
+        let spx_forward = spot * ((rate - div) * expiry).exp();
+        let spx_raw_spot_mean = raw_spot_sum / n_paths as f64;
+        let spot_scale = if config.martingale_control {
+            spx_forward / spx_raw_spot_mean.max_val(T::from_f64(1e-12))
+        } else {
+            T::one()
+        };
+        let df_r = (-rate * expiry).exp();
+
+        let mut spx_prices = vec![T::zero(); spx_options.len()];
+        let mut controlled_spot_sum = T::zero();
+        for &s_raw in &term_spots {
+            let s_t = s_raw * spot_scale;
+            controlled_spot_sum += s_t;
+            for (j, &(strike, is_call)) in spx_options.iter().enumerate() {
+                spx_prices[j] += smooth_option_payoff(s_t, strike, is_call, config.payoff_eps);
             }
         }
-        let coeffs = solve_spd_cholesky(xtx, xty);
-        (0..n_paths)
-            .map(|m| {
-                let mut delta_hat = T::zero();
-                for i in 0..L2_BASIS_DIM {
-                    delta_hat += coeffs[i] * basis_rows[m][i];
-                }
-                smooth_floor(vix2_ode_vec[m] + delta_hat, 1e-4, 5e-3)
-            })
-            .collect()
-    };
-
-    let spx_forward = spot * ((rate - div) * expiry).exp();
-    let spx_raw_spot_mean = raw_spot_sum / n_paths as f64;
-    let spot_scale = if config.martingale_control {
-        spx_forward / spx_raw_spot_mean.max_val(T::from_f64(1e-12))
-    } else {
-        T::one()
-    };
-    let df_r = (-rate * expiry).exp();
-
-    let mut spx_prices = vec![T::zero(); spx_options.len()];
-    let mut controlled_spot_sum = T::zero();
-    for &s_raw in &term_spots {
-        let s_t = s_raw * spot_scale;
-        controlled_spot_sum += s_t;
-        for (j, &(strike, is_call)) in spx_options.iter().enumerate() {
-            spx_prices[j] += smooth_option_payoff(s_t, strike, is_call, config.payoff_eps);
+        for p in &mut spx_prices {
+            *p = *p * df_r / n_paths as f64;
         }
-    }
-    for p in &mut spx_prices {
-        *p = *p * df_r / n_paths as f64;
-    }
 
-    let mut vix_fut_sum = T::zero();
-    let mut vix_var_sum = T::zero();
-    let mut vix_prices = vec![T::zero(); vix_options.len()];
-    for &v2 in &vix2_projected {
-        let vix_t = v2.sqrt();
-        vix_fut_sum += vix_t;
-        vix_var_sum += v2;
-        for (j, &(strike, is_call)) in vix_options.iter().enumerate() {
-            vix_prices[j] += smooth_option_payoff(vix_t, strike, is_call, config.payoff_eps);
+        let mut vix_fut_sum = T::zero();
+        let mut vix_var_sum = T::zero();
+        let mut vix_prices = vec![T::zero(); vix_options.len()];
+        for &v2 in &vix2_projected {
+            let vix_t = v2.sqrt();
+            vix_fut_sum += vix_t;
+            vix_var_sum += v2;
+            for (j, &(strike, is_call)) in vix_options.iter().enumerate() {
+                vix_prices[j] += smooth_option_payoff(vix_t, strike, is_call, config.payoff_eps);
+            }
         }
-    }
-    for p in &mut vix_prices {
-        *p = *p * df_r / n_paths as f64;
-    }
+        for p in &mut vix_prices {
+            *p = *p * df_r / n_paths as f64;
+        }
 
-    let vix_future = vix_fut_sum / n_paths as f64;
-    let vix_variance_swap_strike = (vix_var_sum / n_paths as f64).sqrt();
+        let vix_future = vix_fut_sum / n_paths as f64;
+        let vix_variance_swap_strike = (vix_var_sum / n_paths as f64).sqrt();
+        let spx_controlled_spot_mean = controlled_spot_sum / n_paths as f64;
+        let instantaneous_vol_t0 = initial_state.instantaneous_vol(params, config.mollifier_delta);
+        if ![
+            spx_forward,
+            spx_raw_spot_mean,
+            spx_controlled_spot_mean,
+            vix_future,
+            vix_variance_swap_strike,
+            instantaneous_vol_t0,
+        ]
+        .iter()
+        .all(Real::all_lanes_finite)
+            || !spx_prices.iter().all(Real::all_lanes_finite)
+            || !vix_prices.iter().all(Real::all_lanes_finite)
+        {
+            return Err(ModelsError::SolverFailed(
+                ql_math::MathError::NonFiniteEvaluation,
+            ));
+        }
 
-    Ok(PdvJointSpxVixReport {
-        spx_forward,
-        spx_raw_spot_mean,
-        spx_controlled_spot_mean: controlled_spot_sum / n_paths as f64,
-        spx_prices,
-        vix_future,
-        vix_variance_swap_strike,
-        vix_prices,
-        instantaneous_vol_t0: initial_state.instantaneous_vol(params, config.mollifier_delta),
+        Ok(PdvJointSpxVixReport {
+            spx_forward,
+            spx_raw_spot_mean,
+            spx_controlled_spot_mean,
+            spx_prices,
+            vix_future,
+            vix_variance_swap_strike,
+            vix_prices,
+            instantaneous_vol_t0,
+        })
     })
 }
 
@@ -1249,133 +1274,139 @@ pub fn try_mfou_cross_covariance_and_spillover<T: Real>(
     params: &MultivariateRoughOuParams<T>,
     lags: &[f64],
 ) -> Result<MfOuAnalytics<T>, ModelsError> {
-    let d = params.hurst.len();
-    if d == 0
-        || params.mean_reversion.len() != d
-        || params.vol_of_vol.len() != d
-        || params.long_run_mean.len() != d
-        || params.rho.len() != d
-        || params.eta.len() != d
-        || params.rho.iter().any(|r| r.len() != d)
-        || params.eta.iter().any(|r| r.len() != d)
-        || lags.iter().any(|tau| !tau.is_finite())
-    {
-        return Err(ModelsError::InvalidInput(
-            "dimension mismatch or non-finite lags in MultivariateRoughOuParams",
-        ));
-    }
-
-    for i in 0..d {
-        let h_i = params.hurst[i].val();
-        let a_i = params.mean_reversion[i].val();
-        let nu_i = params.vol_of_vol[i].val();
-        if !h_i.is_finite()
-            || !(0.01..0.95).contains(&h_i)
-            || !a_i.is_finite()
-            || a_i <= 0.0
-            || !nu_i.is_finite()
-            || nu_i <= 0.0
-            || !params.long_run_mean[i].val().is_finite()
-            || (params.rho[i][i].val() - 1.0).abs() > 1e-10
-            || params.eta[i][i].val().abs() > 1e-10
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let d = params.hurst.len();
+        if d == 0
+            || params.mean_reversion.len() != d
+            || params.vol_of_vol.len() != d
+            || params.long_run_mean.len() != d
+            || params.rho.len() != d
+            || params.eta.len() != d
+            || params.rho.iter().any(|r| r.len() != d)
+            || params.eta.iter().any(|r| r.len() != d)
+            || lags.iter().any(|tau| !tau.is_finite())
         {
             return Err(ModelsError::InvalidInput(
-                "mfOU requires H_i in (0.01, 0.95), alpha_i > 0, nu_i > 0, rho_{i,i} = 1, eta_{i,i} = 0",
+                "dimension mismatch or non-finite lags in MultivariateRoughOuParams",
             ));
         }
-        for j in (i + 1)..d {
-            let r_ij = params.rho[i][j].val();
-            let r_ji = params.rho[j][i].val();
-            let e_ij = params.eta[i][j].val();
-            let e_ji = params.eta[j][i].val();
-            if !r_ij.is_finite()
-                || !e_ij.is_finite()
-                || (r_ij - r_ji).abs() > 1e-10
-                || (e_ij + e_ji).abs() > 1e-10
-                || r_ij.abs() > 1.0
+
+        for i in 0..d {
+            let h_i = params.hurst[i].val();
+            let a_i = params.mean_reversion[i].val();
+            let nu_i = params.vol_of_vol[i].val();
+            if !params.hurst[i].all_lanes_finite()
+                || !(0.01..0.95).contains(&h_i)
+                || !params.mean_reversion[i].all_lanes_finite()
+                || a_i <= 0.0
+                || !params.vol_of_vol[i].all_lanes_finite()
+                || nu_i <= 0.0
+                || !params.long_run_mean[i].all_lanes_finite()
+                || !params.rho[i][i].all_lanes_finite()
+                || !params.eta[i][i].all_lanes_finite()
+                || (params.rho[i][i].val() - 1.0).abs() > 1e-10
+                || params.eta[i][i].val().abs() > 1e-10
             {
                 return Err(ModelsError::InvalidInput(
-                    "mfOU requires symmetric rho in [-1, 1] and antisymmetric eta (eta_{i,j} = -eta_{j,i})",
+                    "mfOU requires H_i in (0.01, 0.95), alpha_i > 0, nu_i > 0, rho_{i,i} = 1, eta_{i,i} = 0",
                 ));
             }
-        }
-    }
-
-    let stationary_covariance: Vec<Vec<T>> = (0..d)
-        .map(|i| {
-            (0..d)
-                .map(|j| mfou_pair_covariance_nonneg(params, i, j, 0.0))
-                .collect()
-        })
-        .collect();
-
-    let mut cross_covariances = Vec::with_capacity(lags.len());
-    for &tau in lags {
-        let mat: Vec<Vec<T>> = if tau == 0.0 {
-            stationary_covariance.clone()
-        } else if tau > 0.0 {
-            (0..d)
-                .map(|i| {
-                    (0..d)
-                        .map(|j| mfou_pair_covariance_nonneg(params, i, j, tau))
-                        .collect()
-                })
-                .collect()
-        } else {
-            // Exact stationarity identity: \gamma_{i,j}(\tau) == \gamma_{j,i}(-\tau).
-            let abs_tau = -tau;
-            (0..d)
-                .map(|i| {
-                    (0..d)
-                        .map(|j| mfou_pair_covariance_nonneg(params, j, i, abs_tau))
-                        .collect()
-                })
-                .collect()
-        };
-        cross_covariances.push(mat);
-    }
-
-    // Closed-form high-frequency Diebold-Yilmaz generalized forecast error variance shares:
-    // \psi_{i,j} = (\rho_{i,j}^2 + (\rho_{i,j} + \eta_{i,j})^2 * C(H_i + H_j)) / (1 + C(2 H_i)),
-    // row-normalized to \widetilde{\psi}_{i,j} = \psi_{i,j} / \sum_k \psi_{i,k}.
-    let mut directional_spillover = vec![vec![T::zero(); d]; d];
-    for i in 0..d {
-        let own_denom = T::one() + mfou_high_freq_lag_weight(params.hurst[i] * 2.0);
-        let mut row_raw = vec![T::zero(); d];
-        let mut row_sum = T::zero();
-        for j in 0..d {
-            let rho_ij = params.rho[i][j];
-            let lead_ij = rho_ij + params.eta[i][j];
-            let c_ij = mfou_high_freq_lag_weight(params.hurst[i] + params.hurst[j]);
-            let psi_ij = (rho_ij * rho_ij + lead_ij * lead_ij * c_ij) / own_denom;
-            row_raw[j] = psi_ij;
-            row_sum += psi_ij;
-        }
-        for j in 0..d {
-            directional_spillover[i][j] = row_raw[j] / row_sum;
-        }
-    }
-
-    let mut net_pairwise_spillover = vec![vec![T::zero(); d]; d];
-    let mut off_diag_sum = T::zero();
-    for i in 0..d {
-        for j in 0..d {
-            net_pairwise_spillover[i][j] =
-                directional_spillover[i][j] - directional_spillover[j][i];
-            if i != j {
-                off_diag_sum += directional_spillover[i][j];
+            for j in (i + 1)..d {
+                let r_ij = params.rho[i][j].val();
+                let r_ji = params.rho[j][i].val();
+                let e_ij = params.eta[i][j].val();
+                let e_ji = params.eta[j][i].val();
+                if !params.rho[i][j].all_lanes_finite()
+                    || !params.rho[j][i].all_lanes_finite()
+                    || !params.eta[i][j].all_lanes_finite()
+                    || !params.eta[j][i].all_lanes_finite()
+                    || (r_ij - r_ji).abs() > 1e-10
+                    || (e_ij + e_ji).abs() > 1e-10
+                    || r_ij.abs() > 1.0
+                {
+                    return Err(ModelsError::InvalidInput(
+                        "mfOU requires symmetric rho in [-1, 1] and antisymmetric eta (eta_{i,j} = -eta_{j,i})",
+                    ));
+                }
             }
         }
-    }
-    let total_spillover_index = off_diag_sum / (d as f64);
 
-    Ok(MfOuAnalytics {
-        lags: lags.to_vec(),
-        cross_covariances,
-        stationary_covariance,
-        directional_spillover,
-        net_pairwise_spillover,
-        total_spillover_index,
+        let stationary_covariance: Vec<Vec<T>> = (0..d)
+            .map(|i| {
+                (0..d)
+                    .map(|j| mfou_pair_covariance_nonneg(params, i, j, 0.0))
+                    .collect()
+            })
+            .collect();
+
+        let mut cross_covariances = Vec::with_capacity(lags.len());
+        for &tau in lags {
+            let mat: Vec<Vec<T>> = if tau == 0.0 {
+                stationary_covariance.clone()
+            } else if tau > 0.0 {
+                (0..d)
+                    .map(|i| {
+                        (0..d)
+                            .map(|j| mfou_pair_covariance_nonneg(params, i, j, tau))
+                            .collect()
+                    })
+                    .collect()
+            } else {
+                // Exact stationarity identity: \gamma_{i,j}(\tau) == \gamma_{j,i}(-\tau).
+                let abs_tau = -tau;
+                (0..d)
+                    .map(|i| {
+                        (0..d)
+                            .map(|j| mfou_pair_covariance_nonneg(params, j, i, abs_tau))
+                            .collect()
+                    })
+                    .collect()
+            };
+            cross_covariances.push(mat);
+        }
+
+        // Closed-form high-frequency Diebold-Yilmaz generalized forecast error variance shares:
+        // \psi_{i,j} = (\rho_{i,j}^2 + (\rho_{i,j} + \eta_{i,j})^2 * C(H_i + H_j)) / (1 + C(2 H_i)),
+        // row-normalized to \widetilde{\psi}_{i,j} = \psi_{i,j} / \sum_k \psi_{i,k}.
+        let mut directional_spillover = vec![vec![T::zero(); d]; d];
+        for i in 0..d {
+            let own_denom = T::one() + mfou_high_freq_lag_weight(params.hurst[i] * 2.0);
+            let mut row_raw = vec![T::zero(); d];
+            let mut row_sum = T::zero();
+            for j in 0..d {
+                let rho_ij = params.rho[i][j];
+                let lead_ij = rho_ij + params.eta[i][j];
+                let c_ij = mfou_high_freq_lag_weight(params.hurst[i] + params.hurst[j]);
+                let psi_ij = (rho_ij * rho_ij + lead_ij * lead_ij * c_ij) / own_denom;
+                row_raw[j] = psi_ij;
+                row_sum += psi_ij;
+            }
+            for j in 0..d {
+                directional_spillover[i][j] = row_raw[j] / row_sum;
+            }
+        }
+
+        let mut net_pairwise_spillover = vec![vec![T::zero(); d]; d];
+        let mut off_diag_sum = T::zero();
+        for i in 0..d {
+            for j in 0..d {
+                net_pairwise_spillover[i][j] =
+                    directional_spillover[i][j] - directional_spillover[j][i];
+                if i != j {
+                    off_diag_sum += directional_spillover[i][j];
+                }
+            }
+        }
+        let total_spillover_index = off_diag_sum / (d as f64);
+
+        Ok(MfOuAnalytics {
+            lags: lags.to_vec(),
+            cross_covariances,
+            stationary_covariance,
+            directional_spillover,
+            net_pairwise_spillover,
+            total_spillover_index,
+        })
     })
 }
 

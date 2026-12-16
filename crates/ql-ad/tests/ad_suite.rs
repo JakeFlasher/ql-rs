@@ -3997,3 +3997,247 @@ fn tape_scope_rollback_on_err_restores_len_mark_and_derivatives() {
     assert!((grad[0] - 7.0).abs() < 1e-12);
     assert!((hess[0][0] - 2.0).abs() < 1e-12);
 }
+
+#[test]
+fn ln_sqrt_atan_wide_contractions_avoid_intermediate_overflow_and_underflow() {
+    let s = Dual2::<1>::variable(1.0, 0);
+
+    // 1. Dual2::ln and Dual::ln on extreme exp(+-400 s) and exp(-715 s)
+    let ln_pos = (s * 400.0).exp().ln();
+    assert!((ln_pos.d1[0] - 400.0).abs() < 1e-12);
+    assert_eq!(ln_pos.d2[0][0], 0.0);
+
+    let ln_neg = (s * -400.0).exp().ln();
+    assert!((ln_neg.d1[0] + 400.0).abs() < 1e-12);
+    assert_eq!(ln_neg.d2[0][0], 0.0);
+
+    let d_ln_sub = (Dual::<1>::variable(1.0, 0) * -715.0).exp().ln();
+    assert!(
+        d_ln_sub.d[0].is_finite() && (d_ln_sub.d[0] - (-715.0)).abs() < 1e-9,
+        "Dual::ln subnormal d[0] = {}",
+        d_ln_sub.d[0]
+    );
+
+    // 2. Dual2::sqrt and TapeVar::sqrt on exp(480 s) and exp(-550 s)
+    for (a, exact_d2) in [
+        (480.0_f64, 240.0_f64.exp() * 240.0 * 240.0),
+        (-550.0_f64, (-275.0_f64).exp() * 275.0 * 275.0),
+    ] {
+        let sq_d2 = (s * a).exp().sqrt();
+        assert!(
+            ((sq_d2.d2[0][0] - exact_d2) / exact_d2).abs() < 1e-13,
+            "Dual2::sqrt a={a}: got {} vs {exact_d2}",
+            sq_d2.d2[0][0]
+        );
+        let guard = TapeScope::guard_with_hessian();
+        let st = TapeScope::with_active(|t| t.input(1.0));
+        let out = (st * a).exp().sqrt();
+        let tape = guard.stop().unwrap();
+        let (_, _, hess) = tape.value_grad_and_hessian(&out, &[st]);
+        assert!(
+            ((hess[0][0] - exact_d2) / exact_d2).abs() < 1e-13,
+            "TapeVar::sqrt a={a}: got {} vs {exact_d2}",
+            hess[0][0]
+        );
+    }
+
+    // 3. Dual2::atan and TapeVar::atan on exp(185 s) (exact negative curvature)
+    let exact_atan_d2 = -1.548_332_766_808_225_3e-76_f64;
+    let at_d2 = (s * 185.0).exp().atan();
+    assert!(
+        ((at_d2.d2[0][0] - exact_atan_d2) / exact_atan_d2).abs() < 1e-13,
+        "Dual2::atan 185: got {} vs {exact_atan_d2}",
+        at_d2.d2[0][0]
+    );
+    let guard = TapeScope::guard_with_hessian();
+    let st = TapeScope::with_active(|t| t.input(1.0));
+    let out = (st * 185.0).exp().atan();
+    let tape = guard.stop().unwrap();
+    let (_, _, hess) = tape.value_grad_and_hessian(&out, &[st]);
+    assert!(
+        ((hess[0][0] - exact_atan_d2) / exact_atan_d2).abs() < 1e-13,
+        "TapeVar::atan 185: got {} vs {exact_atan_d2}",
+        hess[0][0]
+    );
+
+    // Dual::atan on exp(400 s) where 1 + x^2 overflows f64
+    let at_d1 = (Dual::<1>::variable(1.0, 0) * 400.0).exp().atan();
+    let exact_at_d1 = 400.0 * (-400.0_f64).exp();
+    assert!(((at_d1.d[0] - exact_at_d1) / exact_at_d1).abs() < 1e-13);
+}
+
+#[test]
+fn pow_unifies_negative_base_and_zero_base_active_exponent_across_ad_types() {
+    // 1. Constant integer exponent on negative base matches across Dual, Dual2, TapeVar.
+    let d1_const = Dual::<1>::variable(-2.0, 0).pow(Dual::<1>::from_f64(2.0));
+    let d2_const = Dual2::<1>::variable(-2.0, 0).pow(Dual2::<1>::from_f64(2.0));
+    assert_eq!(d1_const.val, 4.0);
+    assert_eq!(d1_const.d[0], -4.0);
+    assert_eq!(d2_const.val, 4.0);
+    assert_eq!(d2_const.d1[0], -4.0);
+    assert_eq!(d2_const.d2[0][0], 2.0);
+    let d2_pure_const = Dual2::<1>::from_f64(-2.0).pow(Dual2::<1>::from_f64(2.0));
+    assert_eq!(d2_pure_const.val, 4.0);
+
+    // 2. Active exponent on negative base: consistent primal (4.0) and NaN derivative lanes.
+    let d1_act = Dual::<1>::from_f64(-2.0).pow(Dual::<1>::variable(2.0, 0));
+    let d2_act = Dual2::<1>::from_f64(-2.0).pow(Dual2::<1>::variable(2.0, 0));
+    assert_eq!(d1_act.val, 4.0);
+    assert!(d1_act.d[0].is_nan());
+    assert_eq!(d2_act.val, 4.0);
+    assert!(d2_act.d1[0].is_nan() && d2_act.d2[0][0].is_nan());
+    let guard = TapeScope::guard_with_hessian();
+    let p_tv = TapeScope::with_active(|t| t.input(2.0));
+    let out_tv = TapeVar::from_f64(-2.0).pow(p_tv);
+    let tape = guard.stop().unwrap();
+    let (v_tv, g_tv, h_tv) = tape.value_grad_and_hessian(&out_tv, &[p_tv]);
+    assert_eq!(v_tv, 4.0);
+    assert!(g_tv[0].is_nan() && h_tv[0][0].is_nan());
+
+    // 3. Base == 0 with active exponent p: mixed dx dp at p=1 is singular (-inf), not 0.0.
+    let z_d2 = Dual2::<2>::variable(0.0, 0).pow(Dual2::<2>::variable(1.0, 1));
+    assert_eq!(z_d2.val, 0.0);
+    assert_eq!(z_d2.d1[0], 1.0);
+    assert_eq!(z_d2.d1[1], 0.0);
+    assert!(z_d2.d2[0][1].is_infinite() && z_d2.d2[0][1].is_sign_negative());
+    assert!(z_d2.d2[1][0].is_infinite() && z_d2.d2[1][0].is_sign_negative());
+
+    let guard = TapeScope::guard_with_hessian();
+    let (x_tv, p_tv) = TapeScope::with_active(|t| (t.input(0.0), t.input(1.0)));
+    let out_tv = x_tv.pow(p_tv);
+    let tape = guard.stop().unwrap();
+    let (v_tv, g_tv, h_tv) = tape.value_grad_and_hessian(&out_tv, &[x_tv, p_tv]);
+    assert_eq!(v_tv, 0.0);
+    assert_eq!(g_tv, vec![1.0, 0.0]);
+    assert!(h_tv[0][1].is_infinite() && h_tv[0][1].is_sign_negative());
+    assert!(h_tv[1][0].is_infinite() && h_tv[1][0].is_sign_negative());
+
+    // At x = 0, p = 0 with active p, dp is singular (-inf), not 0.0.
+    let z0_d1 = Dual::<1>::from_f64(0.0).pow(Dual::<1>::variable(0.0, 0));
+    assert_eq!(z0_d1.val, 1.0);
+    assert!(z0_d1.d[0].is_infinite() && z0_d1.d[0].is_sign_negative());
+}
+
+#[test]
+fn rollback_preserves_outer_checkpoint_and_first_order_demand() {
+    // Publish optional state first via a Hessian tape so optional_state_published() is true.
+    {
+        let g = TapeScope::guard_with_hessian();
+        let x = TapeScope::with_active(|t| t.input(2.0));
+        let _ = x * x;
+        if let Some(mut t) = g.stop() {
+            t.clear();
+        }
+    }
+
+    // 1. On a 1st-order tape, rollback_on_err (both Ok and Err) must NOT set SECOND_ORDER_DEMAND.
+    let g1 = TapeScope::guard();
+    let x1 = TapeScope::with_active(|t| t.input(3.0));
+    assert!(!TapeVar::<f64>::needs_second_order());
+    let _ = TapeScope::rollback_on_err(|| -> Result<TapeVar<f64>, &str> {
+        assert!(!TapeVar::<f64>::needs_second_order());
+        let _tmp = x1 * x1;
+        Err("fail")
+    });
+    assert!(!TapeVar::<f64>::needs_second_order());
+    let _ = TapeScope::rollback_on_err(|| -> Result<TapeVar<f64>, &str> {
+        assert!(!TapeVar::<f64>::needs_second_order());
+        Ok(x1 + x1)
+    });
+    assert!(!TapeVar::<f64>::needs_second_order());
+    if let Some(mut t) = g1.stop() {
+        t.clear();
+    }
+
+    // 2. Outer wide Jet2 checkpoint strictly below ops_len survives inner set_mark() + Err rollback.
+    let g2 = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(1e-200));
+    let y = x * 1e-100; // y.val = 1e-300 (normal), dy/dx = 1e-100
+    TapeScope::set_mark();
+    let outer_mark = TapeScope::with_active(|t| t.mark());
+    // Wide Jet2 op after outer_mark: d(1/y)/dy = -1e600; with seed 1e-200, bar[y] = -1e400
+    // (rounds to -inf in f64, so only a surviving wide checkpoint can multiply by 1e-100 -> -1e300).
+    let z = TapeVar::from_f64(1.0) / y;
+    let mut adj = vec![0.0; TapeScope::with_active(|t| t.len())];
+    adj[z.idx as usize] = 1e-200;
+    TapeScope::with_active(|t| {
+        t.propagate_to_mark(&mut adj);
+        t.rewind_to_mark();
+    });
+    let _extra_outer = y + 1.0; // ops_len is now strictly above outer_mark!
+    let pre_len = TapeScope::with_active(|t| t.len());
+    assert!(pre_len > outer_mark);
+
+    let res: Result<(), &str> = TapeScope::rollback_on_err(|| {
+        let _inner = y * 2.0;
+        TapeScope::set_mark(); // Would wipe outer CheckpointTable entry without rollback preservation!
+        let _inner2 = y * 3.0;
+        Err("inner failure")
+    });
+    assert_eq!(res, Err("inner failure"));
+    assert_eq!(
+        TapeScope::with_active(|t| (t.len(), t.mark())),
+        (pre_len, outer_mark)
+    );
+
+    // Propagate from outer_mark to start: wide checkpoint saved before rollback must still be intact!
+    let mut final_adj = adj[..outer_mark].to_vec();
+    TapeScope::with_active(|t| t.propagate_mark_to_start(&mut final_adj));
+    // d/dx (1 / (1e-100 * x)) * 1e-200 = (-1e600 * 1e-200) * 1e-100 = -1e300.
+    assert!(
+        ((final_adj[x.idx as usize] - (-1e300)) / (-1e300)).abs() < 1e-12,
+        "recovered wide checkpoint grad = {}, expected -1e300",
+        final_adj[x.idx as usize]
+    );
+    if let Some(mut t) = g2.stop() {
+        t.clear();
+    }
+}
+
+#[test]
+fn ql_ad_fallible_kernels_rollback_active_tape_on_error_and_reject_bad_smoothing() {
+    let guard = TapeScope::guard_with_capacity(512);
+    let x0 = TapeScope::with_active(|t| t.input(100.0));
+    let x1 = TapeScope::with_active(|t| t.input(0.12));
+    let len_base = TapeScope::with_active(|t| t.len());
+
+    // 1. Penman-Damodaran RIV IFT: tiny equity_beta forces post-lift 1 / (beta * dv)
+    // overflow and must roll back all recorded ops on error.
+    let spec_overflow = PenmanDamodaranResidualIncomeIerpSpec {
+        initial_book_value: x0,
+        forecast_roe_schedule: vec![x1, x1],
+        payout_ratio_schedule: vec![TapeVar::from_f64(0.4), TapeVar::from_f64(0.4)],
+        terminal_roe: x1,
+        terminal_growth_rate: TapeVar::from_f64(0.02),
+        risk_free_rate: TapeVar::from_f64(0.03),
+        equity_beta: TapeVar::from_f64(1e-310),
+        observed_market_price: TapeVar::from_f64(150.0),
+    };
+    assert!(try_solve_penman_damodaran_riv_aeg_and_implied_erp_ift(&spec_overflow).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_base);
+
+    // 2. try_smooth_min_slice rejects NaN/+Inf/negative temperature without leaking tape ops.
+    for bad_temp in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1] {
+        assert!(try_smooth_min_slice(&[x0, x1], bad_temp).is_none());
+        assert_eq!(TapeScope::with_active(|t| t.len()), len_base);
+    }
+    // Zero temperature remains valid hard-min compatibility path.
+    let hard_min = try_smooth_min_slice(&[10.0_f64, 3.5_f64, 7.0_f64], 0.0).unwrap();
+    assert_eq!(hard_min, 3.5);
+
+    // 3. smooth_heaviside_c2 handles negative/zero half_width identically to smooth_heaviside.
+    for v in [-0.5_f64, 0.0, 0.5] {
+        assert_eq!(
+            v.smooth_heaviside_c2(0.0, -0.25),
+            v.smooth_heaviside(0.0, -0.25)
+        );
+        assert_eq!(
+            v.smooth_heaviside_c2(0.0, 0.0),
+            v.smooth_heaviside(0.0, 0.0)
+        );
+    }
+
+    if let Some(mut t) = guard.stop() {
+        t.clear();
+    }
+}

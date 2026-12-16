@@ -480,54 +480,58 @@ impl<T: Real> DatedVarianceSwap<T> {
         discount: &EquityDiscountCurve<T>,
         market: &VarianceSwapMarket<'_, T>,
     ) -> Result<DatedVarianceSwapValue<T>> {
-        let zero = T::zero();
-        let one = T::one();
-        if !dates.valid(asof, discount.reference_date()) {
-            return Err(ErrKind::Terms);
-        }
-        if !dates.entitled(self.payment) {
-            return Ok(DatedVarianceSwapValue {
-                fixed_variation: zero,
-                projected_variation: zero,
-                fair_variance: None,
-                payment_amount: zero,
-                npv: zero,
-            });
-        }
-        let (scale, df) = variance_discount_parts(discount, dates.npv_date, self.payment)?;
-        let e = scale * df.val();
-        // A displayed unit variance may round to zero while the held cash does
-        // not. Compute live moments in monetary units, reducing the common
-        // power of two only if intermediate risk would not fit in those units.
-        let face = self.quote.unit_scale() * self.annualizer;
-        let mut power = (face.exp2 - 1).max((face * e).exp2 - 1).max(0);
-        let Variations {
-            mut fixed,
-            projected,
-        } = loop {
-            match self.variations(asof, market, w(1.).scale_exp2(power)) {
-                Err(
-                    ErrKind::Numerical
-                    | ErrKind::EquityMarket(_)
-                    | ErrKind::Heston(HestonMomentError::Numerical),
-                ) if power > 0 => power /= 2,
-                v => break v?,
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let zero = T::zero();
+            let one = T::one();
+            if !dates.valid(asof, discount.reference_date()) {
+                return Err(ErrKind::Terms);
             }
-        };
-        let fixed_variation = finite(sum_products(&fixed))?;
-        let projected_variation = finite(sum_products(&projected))?;
-        fixed.extend(projected);
-        for (c, _) in &mut fixed {
-            *c = *c * self.annualizer;
-        }
-        let fair = finite(sum_products(&fixed))?;
-        let cash = self.quote.amount(&fixed, w(1.), one)?;
-        Ok(DatedVarianceSwapValue {
-            fixed_variation,
-            projected_variation,
-            fair_variance: Some(fair),
-            payment_amount: cash,
-            npv: self.quote.amount(&fixed, scale, df)?,
+            if !dates.entitled(self.payment) {
+                return Ok(DatedVarianceSwapValue {
+                    fixed_variation: zero,
+                    projected_variation: zero,
+                    fair_variance: None,
+                    payment_amount: zero,
+                    npv: zero,
+                });
+            }
+            let (scale, df) = variance_discount_parts(discount, dates.npv_date, self.payment)?;
+            let e = scale * df.val();
+            // A displayed unit variance may round to zero while the held cash does
+            // not. Compute live moments in monetary units, reducing the common
+            // power of two only if intermediate risk would not fit in those units.
+            let face = self.quote.unit_scale() * self.annualizer;
+            let mut power = (face.exp2 - 1).max((face * e).exp2 - 1).max(0);
+            let Variations {
+                mut fixed,
+                projected,
+            } = loop {
+                match ql_ad::TapeScope::rollback_on_err(|| {
+                    self.variations(asof, market, w(1.).scale_exp2(power))
+                }) {
+                    Err(
+                        ErrKind::Numerical
+                        | ErrKind::EquityMarket(_)
+                        | ErrKind::Heston(HestonMomentError::Numerical),
+                    ) if power > 0 => power /= 2,
+                    v => break v?,
+                }
+            };
+            let fixed_variation = finite(sum_products(&fixed))?;
+            let projected_variation = finite(sum_products(&projected))?;
+            fixed.extend(projected);
+            for (c, _) in &mut fixed {
+                *c = *c * self.annualizer;
+            }
+            let fair = finite(sum_products(&fixed))?;
+            let cash = self.quote.amount(&fixed, w(1.), one)?;
+            Ok(DatedVarianceSwapValue {
+                fixed_variation,
+                projected_variation,
+                fair_variance: Some(fair),
+                payment_amount: cash,
+                npv: self.quote.amount(&fixed, scale, df)?,
+            })
         })
     }
 }

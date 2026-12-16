@@ -283,7 +283,7 @@ pub fn evaluate_corsi_bollerslev_patton_quaedvlieg_harq_volatility<T: Real>(
     let b_dt = bd + bq * drq;
     let base_har = b0 + bw * rvw + bm * rvm;
     let har_rv = base_har + bd * rvd;
-    let harq_rv = base_har + b_dt * rvd;
+    let harq_rv = (base_har + b_dt * rvd).max_val(T::from_f64(1e-8));
     let ann_vol = (T::from_f64(252.0) * harq_rv).sqrt();
 
     CorsiBollerslevPattonQuaedvliegHarqAnalytics {
@@ -588,7 +588,9 @@ pub fn evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction<T: Real
     let beta_mz = cfg.mincer_zarnowitz_slope;
 
     let var_u = T::from_f64(2.0) * delta * iq;
-    let var_iv = var_rv - var_u;
+    let var_iv = (var_rv - var_u)
+        .max_val(var_rv * T::from_f64(0.05))
+        .max_val(T::from_f64(1e-10));
     let mult = var_rv / var_iv;
     let r2_corr = r2_raw * mult;
 

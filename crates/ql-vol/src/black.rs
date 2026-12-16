@@ -1,5 +1,5 @@
 use implied_vol::{DefaultSpecialFn, ImpliedBlackVolatility, ImpliedBlackVolatilityNormalised};
-use ql_ad::{Dual2, Real, ift_lift_1d, try_ift_lift_1d};
+use ql_ad::{Dual2, Real, TapeScope, try_ift_lift_1d};
 use ql_math::brent_solve;
 use thiserror::Error;
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -251,17 +251,23 @@ pub fn implied_black_vol<T: Real>(
     undiscounted_price: T,
     is_call: bool,
 ) -> Result<T, VolError> {
-    if expiry.val() <= 0.0 {
-        return Err(VolError::InvalidInput);
-    }
-    implied_black_with_difference(
-        forward,
-        strike,
-        forward - strike,
-        expiry,
-        undiscounted_price,
-        is_call,
-    )
+    TapeScope::rollback_on_err(|| {
+        if ![forward, strike, expiry, undiscounted_price]
+            .iter()
+            .all(|x| x.all_lanes_finite())
+            || expiry.val() <= 0.0
+        {
+            return Err(VolError::InvalidInput);
+        }
+        implied_black_with_difference(
+            forward,
+            strike,
+            forward - strike,
+            expiry,
+            undiscounted_price,
+            is_call,
+        )
+    })
 }
 
 pub(crate) fn implied_black_with_difference<T: Real>(
@@ -272,53 +278,72 @@ pub(crate) fn implied_black_with_difference<T: Real>(
     undiscounted_price: T,
     is_call: bool,
 ) -> Result<T, VolError> {
-    let tv = undiscounted_price.val() - (if is_call { d.val() } else { -d.val() }).max(0.);
-    let rel = d.val() / strike.val();
-    // Work with the log ratio and normalized *time value* directly: recreating
-    // these from rounded displaced rates would undo the small-spread pricing fix.
-    let small = forward.val() > 0.
-        && strike.val() > 0.
-        && expiry.val() > 0.
-        && d.val() != 0.
-        && rel.abs() <= 1e-4
-        && tv > 0.
-        && tv / strike.val() <= 1e-4;
-    let sigma = if small {
-        let log = rel.ln_1p();
-        ImpliedBlackVolatilityNormalised::builder()
-            .log_moneyness(log)
-            .normalised_price((tv / strike.val()) * (-0.5 * log).exp())
-            .build()
-            .and_then(|x| x.calculate::<DefaultSpecialFn>())
-            .map(|v| v / expiry.val().sqrt())
-    } else {
-        ImpliedBlackVolatility::builder()
-            .option_price(undiscounted_price.val())
-            .forward(forward.val())
-            .strike(strike.val())
-            .expiry(expiry.val())
-            .is_call(is_call)
-            .build()
-            .and_then(|x| x.calculate::<DefaultSpecialFn>())
-    }
-    .filter(|v| v.is_finite() && *v >= 0.)
-    .ok_or(VolError::SolverFailed)?;
-    if d.val() == 0. && undiscounted_price.val() == 0.0 {
-        let u = undiscounted_price * std::f64::consts::TAU.sqrt() / (forward * expiry.sqrt());
-        return Ok(u + expiry * u * u * u / 24.0);
-    }
-    let residual =
-        |v: T| black76_with_difference(forward, strike, d, v, expiry, is_call) - undiscounted_price;
-    let ss = T::from_f64(sigma);
-    let sq = expiry.sqrt();
-    let d1 = if small {
-        (d / strike).ln_1p() / (ss * sq) + (ss * sq) * 0.5
-    } else {
-        ((forward / strike).ln() + T::from_f64(0.5) * ss * ss * expiry) / (ss * sq)
-    };
-    let vega = forward * d1.norm_pdf() * sq;
-    let volga = vega * d1 * (d1 - ss * sq) / ss;
-    Ok(ift_lift_1d(sigma, residual, vega, volga.val()))
+    TapeScope::rollback_on_err(|| {
+        if ![forward, strike, d, expiry, undiscounted_price]
+            .iter()
+            .all(|x| x.all_lanes_finite())
+            || expiry.val() <= 0.0
+        {
+            return Err(VolError::InvalidInput);
+        }
+        let tv = undiscounted_price.val() - (if is_call { d.val() } else { -d.val() }).max(0.);
+        let rel = d.val() / strike.val();
+        // Work with the log ratio and normalized *time value* directly: recreating
+        // these from rounded displaced rates would undo the small-spread pricing fix.
+        let small = forward.val() > 0.
+            && strike.val() > 0.
+            && expiry.val() > 0.
+            && d.val() != 0.
+            && rel.abs() <= 1e-4
+            && tv > 0.
+            && tv / strike.val() <= 1e-4;
+        let sigma = if small {
+            let log = rel.ln_1p();
+            ImpliedBlackVolatilityNormalised::builder()
+                .log_moneyness(log)
+                .normalised_price((tv / strike.val()) * (-0.5 * log).exp())
+                .build()
+                .and_then(|x| x.calculate::<DefaultSpecialFn>())
+                .map(|v| v / expiry.val().sqrt())
+        } else {
+            ImpliedBlackVolatility::builder()
+                .option_price(undiscounted_price.val())
+                .forward(forward.val())
+                .strike(strike.val())
+                .expiry(expiry.val())
+                .is_call(is_call)
+                .build()
+                .and_then(|x| x.calculate::<DefaultSpecialFn>())
+        }
+        .filter(|v| v.is_finite() && *v >= 0.)
+        .ok_or(VolError::SolverFailed)?;
+        if d.val() == 0. && undiscounted_price.val() == 0.0 {
+            let u = undiscounted_price * std::f64::consts::TAU.sqrt() / (forward * expiry.sqrt());
+            let out = u + expiry * u * u * u / 24.0;
+            if !out.all_lanes_finite() {
+                return Err(VolError::SolverFailed);
+            }
+            return Ok(out);
+        }
+        let residual = |v: T| {
+            black76_with_difference(forward, strike, d, v, expiry, is_call) - undiscounted_price
+        };
+        let ss = T::from_f64(sigma);
+        let sq = expiry.sqrt();
+        let d1 = if small {
+            (d / strike).ln_1p() / (ss * sq) + (ss * sq) * 0.5
+        } else {
+            ((forward / strike).ln() + T::from_f64(0.5) * ss * ss * expiry) / (ss * sq)
+        };
+        let vega = forward * d1.norm_pdf() * sq;
+        let volga = vega * d1 * (d1 - ss * sq) / ss;
+        let out = try_ift_lift_1d(sigma, residual, vega, volga.val())
+            .map_err(|_| VolError::SolverFailed)?;
+        if !out.all_lanes_finite() {
+            return Err(VolError::SolverFailed);
+        }
+        Ok(out)
+    })
 }
 
 pub(crate) fn bracket_otm_vol_brent(

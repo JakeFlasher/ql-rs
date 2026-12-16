@@ -152,6 +152,37 @@ fn get_or_insert_cached<K: PartialEq, V: Clone>(
     value
 }
 
+const DEFAULT_OIS_QUOTES: [f64; 3] = [0.02, 0.021, 0.022];
+const DEFAULT_FWD_QUOTES: [f64; 3] = [0.025, 0.026, 0.027];
+
+#[inline]
+fn finite_clamp(v: f64, lo: f64, hi: f64, default: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+fn sanitize_market_snapshot(s: &mut MarketSnapshot) {
+    for (q, &def) in s.ois_quotes.iter_mut().zip(&DEFAULT_OIS_QUOTES) {
+        *q = finite_clamp(*q, -0.04, 0.50, def);
+    }
+    for (q, &def) in s.fwd_quotes.iter_mut().zip(&DEFAULT_FWD_QUOTES) {
+        *q = finite_clamp(*q, -0.04, 0.50, def);
+    }
+    for (_, z) in &mut s.inflation_quotes {
+        *z = finite_clamp(*z, -0.90, 5.0, 0.023);
+    }
+    s.eq_spot = finite_clamp(s.eq_spot, 1e-4, 1e6, 100.0);
+    s.eq_vol = finite_clamp(s.eq_vol, 1e-4, 5.0, 0.2);
+    s.heston_params.v0 = finite_clamp(s.heston_params.v0, 1e-6, 4.0, 0.04);
+    s.heston_params.kappa = finite_clamp(s.heston_params.kappa, 1e-4, 50.0, 1.5);
+    s.heston_params.theta = finite_clamp(s.heston_params.theta, 1e-6, 4.0, 0.04);
+    s.heston_params.sigma_v = finite_clamp(s.heston_params.sigma_v, 1e-4, 5.0, 0.3);
+    s.heston_params.rho = finite_clamp(s.heston_params.rho, -0.999, 0.999, -0.7);
+}
+
 fn scenario_inflation_quote_bump(market: &MarketSnapshot, scenario: ScenarioKind) -> f64 {
     let bump = if scenario == ScenarioKind::StagflationPlus150Bp {
         0.015
@@ -163,7 +194,7 @@ fn scenario_inflation_quote_bump(market: &MarketSnapshot, scenario: ScenarioKind
         .inflation_quotes
         .first()
         .map(|(_, q)| {
-            if q.to_bits() == expected_cpi.to_bits() {
+            if !q.is_finite() || q.to_bits() == expected_cpi.to_bits() {
                 0.0
             } else {
                 *q - expected_cpi
@@ -379,16 +410,26 @@ impl DeskWorkstation {
         market: &MarketSnapshot,
     ) -> PortfolioRiskSummary {
         let bump = self.scenario_credit_bump();
-        if bump == 0.0 {
-            return self.dag.evaluate_portfolio(market, &self.trades);
-        }
-        let mut trades = self.trades.clone();
-        for trade in &mut trades {
-            if let PortfolioTrade::ConvertibleBond { credit_spread, .. } = trade {
-                *credit_spread += bump;
+        let mut try_eval = |m: &MarketSnapshot| {
+            if bump == 0.0 {
+                self.dag.try_evaluate_portfolio(&self.trades, m)
+            } else {
+                let mut trades = self.trades.clone();
+                for trade in &mut trades {
+                    if let PortfolioTrade::ConvertibleBond { credit_spread, .. } = trade {
+                        *credit_spread += bump;
+                    }
+                }
+                self.dag.try_evaluate_portfolio(&trades, m)
             }
+        };
+        if let Ok(summary) = try_eval(market) {
+            return summary;
         }
-        self.dag.evaluate_portfolio(market, &trades)
+        let mut fallback = market.clone();
+        fallback.ois_quotes = DEFAULT_OIS_QUOTES;
+        fallback.fwd_quotes = DEFAULT_FWD_QUOTES;
+        try_eval(&fallback).unwrap_or_else(|_| self.last_summary.clone())
     }
 
     fn clear_derived_convertible_proposals(&mut self) {
@@ -883,6 +924,7 @@ impl DeskWorkstation {
             return entry.market.clone();
         }
         let mut s = self.base_market.clone();
+        sanitize_market_snapshot(&mut s);
         match self.scenario {
             ScenarioKind::Normal => s.eq_spot += self.tick as f64 * 0.0001,
             ScenarioKind::RatesPlus50Bp => {
@@ -901,6 +943,7 @@ impl DeskWorkstation {
                 }
             }
         }
+        sanitize_market_snapshot(&mut s);
         *self.market_cache.borrow_mut() = Some(MarketCacheEntry {
             scenario: self.scenario,
             tick_key,
@@ -980,16 +1023,27 @@ impl DeskWorkstation {
         let quote_bump = scenario_inflation_quote_bump(market, scenario);
         let quotes: Vec<_> = pillars
             .iter()
-            .map(|&(t, _, base)| (t, base + quote_bump))
+            .map(|&(t, _, base)| (t, finite_clamp(base + quote_bump, -1.0 + 1e-4, 5.0, base)))
             .collect();
+        let seasonality = Self::workstation_seasonality();
         let curve = CalibratedInflationCurve::bootstrap_with_seasonality(
             d,
             100.0,
             discount.clone(),
             &quotes,
-            Some(Self::workstation_seasonality()),
+            Some(seasonality),
         )
-        .expect("inflation calibration");
+        .or_else(|_| {
+            let fallback_quotes: Vec<_> = pillars.iter().map(|&(t, _, base)| (t, base)).collect();
+            CalibratedInflationCurve::bootstrap_with_seasonality(
+                d,
+                100.0,
+                discount.clone(),
+                &fallback_quotes,
+                Some(seasonality),
+            )
+        })
+        .expect("default workstation inflation pillars");
         (discount, curve)
     }
 
@@ -1065,7 +1119,12 @@ impl DeskWorkstation {
     ) -> Arc<ql_curves::CalibratedCurveSystem> {
         let key = CurveCacheKey::from_market(market);
         get_or_insert_cached(&self.curve_cache, key, || {
-            ql_portfolio::build_curve_system(market)
+            ql_portfolio::try_build_curve_system(market).unwrap_or_else(|_| {
+                let mut fallback = market.clone();
+                fallback.ois_quotes = DEFAULT_OIS_QUOTES;
+                fallback.fwd_quotes = DEFAULT_FWD_QUOTES;
+                ql_portfolio::build_curve_system(&fallback)
+            })
         })
     }
 

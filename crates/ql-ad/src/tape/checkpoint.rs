@@ -856,6 +856,66 @@ impl CheckpointTable {
         slot.rewound = false;
         slot.has_accum = accumulate;
     }
+
+    pub(super) fn snapshot_for_rollback(
+        &mut self,
+        tape_id: u32,
+        address: usize,
+        ops: &[OpRecord<f64>],
+        has_alloc: bool,
+        recover: bool,
+    ) -> Option<u32> {
+        let len = ops.len();
+        let owned = self.find_owned(tape_id, address, has_alloc);
+        let compatible = |id: u32| {
+            let slot = self.slots.get(id);
+            slot.boundary <= len && slot.last_key == prefix_last_key(&ops[..slot.boundary])
+        };
+        let source = owned.filter(|&id| compatible(id)).or_else(|| {
+            (has_alloc && recover)
+                .then(|| self.id_chain(tape_id).filter(|&id| compatible(id)).last())
+                .flatten()
+        })?;
+        let mut slot = *self.slots.get(source);
+        slot.address = 0;
+        slot.detach_gen = 0;
+        slot.addr_next = 0;
+        slot.id_next = 0;
+        slot.prefix_head = self.prefixes.copy_chain(slot.prefix_head).0;
+        let mut block = slot.prefix_head;
+        while block != 0 {
+            for entry in self.prefixes.get_mut(block) {
+                entry.last_wide = entry.last_wide.copy(&mut self.limbs);
+                entry.sum_wide = entry.sum_wide.copy(&mut self.limbs);
+            }
+            block = self.prefixes.next(block);
+        }
+        Some(self.slots.allocate(slot))
+    }
+
+    pub(super) fn discard_snapshot(&mut self, id: u32) {
+        self.release(id);
+    }
+
+    pub(super) fn restore_snapshot(
+        &mut self,
+        id: u32,
+        tape_id: u32,
+        address: usize,
+        has_alloc: bool,
+    ) {
+        self.clear(tape_id, address, has_alloc);
+        if has_alloc {
+            self.clear_address_for(tape_id, address);
+            self.slots.get_mut(id).tape_id = tape_id;
+            self.slots.get_mut(id).address = address;
+            self.slots.get_mut(id).detach_gen = 0;
+            self.index.insert_address(&mut self.slots, id);
+            self.index.insert_id(&mut self.slots, id);
+        } else {
+            self.release(id);
+        }
+    }
 }
 
 static CHECKPOINTS: Mutex<CheckpointTable> = Mutex::new(CheckpointTable::NEW);

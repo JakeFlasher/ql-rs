@@ -30,7 +30,7 @@ pub struct DccGarchReport<T: Real = f64> {
     pub means: Vec<T>,
     pub last_variances: Vec<T>,
     pub forecast_variances: Vec<T>,
-    /// Row-major conditional correlation matrix at the last observation.
+    /// Row-major one-step-ahead conditional correlation forecast $R_{T \mid T-1}$.
     pub correlations: Vec<T>,
     /// Row-major one-step-ahead covariance matrix.
     pub forecast_covariance: Vec<T>,
@@ -71,6 +71,12 @@ fn idx(n: usize, i: usize, j: usize) -> usize {
 /// Evaluates a two-stage DCC-GARCH(1,1) model and returns a one-step covariance
 /// forecast.  The residual mean is estimated by the sample mean of each asset.
 pub fn try_evaluate_dcc_garch<T: Real>(
+    spec: &DccGarchSpec<T>,
+) -> Result<DccGarchReport<T>, DccGarchError> {
+    ql_ad::TapeScope::rollback_on_err(|| try_evaluate_dcc_garch_inner(spec))
+}
+
+fn try_evaluate_dcc_garch_inner<T: Real>(
     spec: &DccGarchSpec<T>,
 ) -> Result<DccGarchReport<T>, DccGarchError> {
     let observations = spec.returns.len();
@@ -139,9 +145,11 @@ pub fn try_evaluate_dcc_garch<T: Real>(
     for t in 0..observations {
         for i in 0..assets {
             let e = spec.returns[t][i] - means[i];
-            variance[i] = spec.omega[i]
-                + spec.alpha[i] * previous_residual[i] * previous_residual[i]
-                + spec.beta[i] * variance[i];
+            if t > 0 {
+                variance[i] = spec.omega[i]
+                    + spec.alpha[i] * previous_residual[i] * previous_residual[i]
+                    + spec.beta[i] * variance[i];
+            }
             let v = variance[i].max_val(floor);
             standardized[idx(assets, t, i)] = e / v.sqrt();
             previous_residual[i] = e;

@@ -938,7 +938,7 @@ fn piecewise_spread_yield_curve_bootstrap_and_par_quote_sensitivities_match_rebu
     assert!(dep6m.residual(&sys_semi.curve).abs() < 1e-13);
     assert!(sw2y.residual(&sys_semi.curve).abs() < 1e-13);
 
-    // YA-2: SplicedYieldCurve::zero_rate(0.0) when switch_time == 0.0 and offset < 0.0
+    // SplicedYieldCurve::zero_rate(0.0) when switch_time == 0.0 and offset < 0.0
     // equals lim_{t -> 0^+} z(t) == curve2.instantaneous_forward(-offset)
     let ref1 = Date::from_ymd(2025, 7, 2).unwrap();
     let ref2 = Date::from_ymd(2025, 1, 2).unwrap();
@@ -956,4 +956,47 @@ fn piecewise_spread_yield_curve_bootstrap_and_par_quote_sensitivities_match_rebu
     let z_eps = spliced.zero_rate(1e-7);
     assert!((z0 - f0).abs() < 1e-13, "z0={z0} vs f0={f0}");
     assert!((z0 - z_eps).abs() < 1e-5, "z0={z0} vs z_eps={z_eps}");
+
+    // PiecewiseZeroSpreadedCurve rejects Linear left-wing compounding violation at t = 0
+    let flat_base = FlatForwardCurve::new(ref_date, 0.03);
+    assert_eq!(
+        PiecewiseZeroSpreadedCurve::try_new(
+            &flat_base,
+            vec![1.0, 2.0],
+            vec![-0.6, 0.6],
+            Compounding::Compounded(Frequency::Annual),
+            SpreadExtrapolation::Linear,
+        )
+        .unwrap_err(),
+        YieldAdapterError::NonPositiveCompoundingBase
+    );
+
+    // Fallible yield-adapter constructors roll back TapeScope nodes on Err
+    use ql_ad::{TapeScope, TapeVar};
+    let guard = TapeScope::guard();
+    let r_tv = TapeScope::with_active(|t| t.input(0.03));
+    let tv_base = FlatForwardCurve::new(ref_date, r_tv);
+    let bad_ufr = TapeScope::with_active(|t| t.input(f64::NAN));
+    let len_after_input = TapeScope::with_active(|t| t.len());
+    assert!(
+        UltimateForwardCurve::try_new(&tv_base, 20.0, TapeVar::from_f64(0.04), bad_ufr,).is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_after_input);
+    let s0 = TapeScope::with_active(|t| t.input(-0.6));
+    let s1 = TapeScope::with_active(|t| t.input(0.6));
+    let len_before_pzs = TapeScope::with_active(|t| t.len());
+    assert!(
+        PiecewiseZeroSpreadedCurve::try_new(
+            &tv_base,
+            vec![1.0, 2.0],
+            vec![s0, s1],
+            Compounding::Compounded(Frequency::Annual),
+            SpreadExtrapolation::Linear,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before_pzs);
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
 }

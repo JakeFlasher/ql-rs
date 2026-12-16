@@ -252,4 +252,15 @@ fn direct_operations_reject_both_mixed_conventions_and_bad_domains() {
         InterestRate::try_new(poisoned, Act360, Simple),
         Err(NonFinite)
     );
+    // Overflow failure rolls back ArenaTape nodes cleanly.
+    let guard = ql_ad::TapeScope::guard();
+    let r_tv = ql_ad::TapeScope::with_active(|t| t.input(0.05));
+    let t_tv = ql_ad::TapeScope::with_active(|t| t.input(1e308));
+    let ir_tv = InterestRate::try_new(r_tv, Act365Fixed, Continuous).unwrap();
+    let len_before = ql_ad::TapeScope::with_active(|t| t.len());
+    assert_eq!(ir_tv.compound_factor(t_tv), Err(NonFinite));
+    assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), len_before);
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
 }

@@ -67,6 +67,43 @@ pub trait Gaussian1dRateModel<T: Real> {
         z: T,
     ) -> Result<T, Gaussian1dCapFloorError>;
 
+    /// Zero-coupon bond value, 1st derivative in `T`, and 2nd derivative in `f64`
+    /// with respect to the standardized state `z` at scalar `z_val`.
+    fn zerobond_on_curve_jet_z<C: YieldTermStructure<T> + ?Sized>(
+        &self,
+        curve: &C,
+        curve_clock: &DayCounter,
+        obs_date: Date,
+        maturity_date: Date,
+        z_val: f64,
+    ) -> Result<(T, T, f64), Gaussian1dCapFloorError> {
+        let h = 1e-4;
+        let z0 = self.zerobond_on_curve(
+            curve,
+            curve_clock,
+            obs_date,
+            maturity_date,
+            T::from_f64(z_val),
+        )?;
+        let zp = self.zerobond_on_curve(
+            curve,
+            curve_clock,
+            obs_date,
+            maturity_date,
+            T::from_f64(z_val + h),
+        )?;
+        let zm = self.zerobond_on_curve(
+            curve,
+            curve_clock,
+            obs_date,
+            maturity_date,
+            T::from_f64(z_val - h),
+        )?;
+        let d1 = (zp - zm) / (2.0 * h);
+        let d2 = (zp.val() - 2.0 * z0.val() + zm.val()) / (h * h);
+        Ok((z0, d1, d2))
+    }
+
     /// $T^*$-forward numeraire $N(\text{obs}; z)$ adjusted to `curve`.
     fn numeraire_on_curve<C: YieldTermStructure<T> + ?Sized>(
         &self,
@@ -144,6 +181,19 @@ impl<T: Real> Gaussian1dRateModel<T> for DatedGsrModel<T> {
     ) -> Result<T, Gaussian1dCapFloorError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             Ok(self.zerobond_at_dates(curve, curve_clock, obs_date, maturity_date, z)?)
+        })
+    }
+
+    fn zerobond_on_curve_jet_z<C: YieldTermStructure<T> + ?Sized>(
+        &self,
+        curve: &C,
+        curve_clock: &DayCounter,
+        obs_date: Date,
+        maturity_date: Date,
+        z_val: f64,
+    ) -> Result<(T, T, f64), Gaussian1dCapFloorError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            Ok(self.zerobond_at_dates_jet_z(curve, curve_clock, obs_date, maturity_date, z_val)?)
         })
     }
 
@@ -255,6 +305,17 @@ impl<T: Real> Gaussian1dRateModel<T> for DatedMarkovFunctional<T> {
         z: T,
     ) -> Result<T, Gaussian1dCapFloorError> {
         Ok(self.zerobond_at_dates(curve, curve_clock, obs_date, maturity_date, z)?)
+    }
+
+    fn zerobond_on_curve_jet_z<C: YieldTermStructure<T> + ?Sized>(
+        &self,
+        curve: &C,
+        curve_clock: &DayCounter,
+        obs_date: Date,
+        maturity_date: Date,
+        z_val: f64,
+    ) -> Result<(T, T, f64), Gaussian1dCapFloorError> {
+        Ok(self.zerobond_at_dates_jet_z(curve, curve_clock, obs_date, maturity_date, z_val)?)
     }
 
     fn numeraire_on_curve<C: YieldTermStructure<T> + ?Sized>(
@@ -747,18 +808,36 @@ impl Gaussian1dJamshidianSwaptionEngine {
                 return Err(Gaussian1dCapFloorError::InvalidTerms);
             }
             let start_idx = fixed.partition_point(|f| f.accrual_start < exercise);
-            if start_idx >= fixed.len() {
+            let float_start_idx = floating.partition_point(|c| c.accrual_start() < exercise);
+            if start_idx >= fixed.len() && float_start_idx >= floating.len() {
                 return Ok(T::zero());
             }
-            let value_date = fixed[start_idx].accrual_start;
+            if start_idx >= fixed.len() || float_start_idx >= floating.len() {
+                return Err(Gaussian1dCapFloorError::InvalidTerms);
+            }
+            let active_fixed = &fixed[start_idx..];
+            let active_floating = &floating[float_start_idx..];
+            if active_floating
+                .windows(2)
+                .any(|w| w[0].accrual_end() != w[1].accrual_start())
+            {
+                return Err(Gaussian1dCapFloorError::InvalidTerms);
+            }
+            // Start the telescoping floating leg at its first active coupon on or after `exercise`
+            // so floating stubs starting in `[exercise, active_fixed[0].accrual_start)` are included.
+            let value_date = active_floating[0].accrual_start();
+            let float_accrual_end = active_floating.last().unwrap().accrual_end();
+            if active_fixed.last().unwrap().accrual_end != float_accrual_end
+                || active_fixed.iter().any(|f| f.payment_date < value_date)
+            {
+                return Err(Gaussian1dCapFloorError::InvalidTerms);
+            }
             let notional = swap.notional();
-            let mut amounts: Vec<T> = fixed[start_idx..]
+            let mut amounts: Vec<T> = active_fixed
                 .iter()
                 .map(|f| fixed_rate * (notional * f.fraction))
                 .collect();
-            let mut pay_dates: Vec<Date> =
-                fixed[start_idx..].iter().map(|f| f.payment_date).collect();
-            let float_accrual_end = floating.last().unwrap().accrual_end();
+            let mut pay_dates: Vec<Date> = active_fixed.iter().map(|f| f.payment_date).collect();
             amounts.push(T::from_f64(notional));
             pay_dates.push(float_accrual_end);
 
@@ -766,10 +845,7 @@ impl Gaussian1dJamshidianSwaptionEngine {
             let disc = CashflowDiscount::new(discount, discount_clock, origin)?;
             let df_val = disc.at(value_date)?;
             let mut par_nominal = T::from_f64(notional);
-            for c in floating {
-                if c.accrual_start() < value_date {
-                    continue;
-                }
+            for c in active_floating {
                 let acc_end = c.accrual_end();
                 let pay_d = c.payment_date();
                 if pay_d > acc_end {
@@ -801,33 +877,35 @@ impl Gaussian1dJamshidianSwaptionEngine {
             let (min_state, max_state) = bracket_r_star(scalar_finder, -8.0, 8.0)?;
             let root = brent_solve(scalar_finder, min_state, max_state, 1e-10, 1000)?;
 
-            // Lift r_star to `T: Real` via 1D IFT for exact sensitivities (clamping probes to `[min_state, max_state]`).
-            let h = 1e-5;
-            let zl = (root - h).max(min_state);
-            let zr = (root + h).min(max_state);
-            let r_star = if zr - zl > 1e-14 {
-                let rl = eval_residual(T::from_f64(zl))?;
-                let rr = eval_residual(T::from_f64(zr))?;
-                let r0 = eval_residual(T::from_f64(root))?;
-                let slope = (rr - rl) / (zr - zl);
-                let curv = if root - zl > 1e-12 && zr - root > 1e-12 {
-                    2.0 * ((rr.val() - r0.val()) / (zr - root)
-                        - (r0.val() - rl.val()) / (root - zl))
-                        / (zr - zl)
-                } else {
-                    0.0
-                };
-                if slope.val().abs() > 1e-14 && slope.all_lanes_finite() {
-                    try_ift_lift_1d(
-                        root,
-                        |y| eval_residual(y).unwrap_or_else(|_| T::zero()),
-                        slope,
-                        curv,
-                    )
-                    .unwrap_or_else(|_| T::from_f64(root))
-                } else {
-                    T::from_f64(root)
-                }
+            // Lift r_star to `T: Real` via exact 2nd-order 1D IFT (`fx` in `T`, `fxx` in `f64`).
+            let (zb_val, zb_val_y, zb_val_yy) = model.zerobond_on_curve_jet_z(
+                discount,
+                discount_clock,
+                exercise,
+                value_date,
+                root,
+            )?;
+            let mut fx = T::zero();
+            let mut fxx = 0.0;
+            let z0_v = zb_val.val();
+            let z0_y_v = zb_val_y.val();
+            for (&pd, &amt) in pay_dates.iter().zip(&amounts) {
+                let (zi, zi_y, zi_yy) =
+                    model.zerobond_on_curve_jet_z(discount, discount_clock, exercise, pd, root)?;
+                let qi = zi / zb_val;
+                let qi_y = (zi_y - qi * zb_val_y) / zb_val;
+                let qi_yy = (zi_yy - 2.0 * qi_y.val() * z0_y_v - qi.val() * zb_val_yy) / z0_v;
+                fx -= amt * qi_y;
+                fxx -= amt.val() * qi_yy;
+            }
+            let r_star = if fx.val().abs() > 1e-14 && fx.all_lanes_finite() && fxx.is_finite() {
+                try_ift_lift_1d(
+                    root,
+                    |y| eval_residual(y).unwrap_or_else(|_| T::zero()),
+                    fx,
+                    fxx,
+                )
+                .unwrap_or_else(|_| T::from_f64(root))
             } else {
                 T::from_f64(root)
             };

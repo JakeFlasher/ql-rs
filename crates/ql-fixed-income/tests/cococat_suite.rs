@@ -603,4 +603,30 @@ fn cococat_error_failure_contracts_reject_invalid_domains() {
         price_il_cococat_bond(&bad),
         Err(CocoCatError::InvalidNumericalConfig(_))
     ));
+
+    // ArenaTape rollback on NonPositiveGirsanovDrift after theta_star computation.
+    use ql_ad::{TapeScope, TapeVar};
+    let guard = TapeScope::guard();
+    let vars = TapeScope::with_active(|t| {
+        [
+            t.input(0.025),
+            t.input(10.0),
+            t.input(0.95),
+            t.input(0.05),
+            t.input(0.4),
+            t.input(0.5),
+            t.input(4.0),
+        ]
+    });
+    let before = TapeScope::with_active(|t| t.len());
+    let mut bad_tv = baseline_gamma_spec(vars);
+    bad_tv.theta_r = TapeVar::from_f64(0.001);
+    bad_tv.sigma_r = TapeVar::from_f64(0.5);
+    bad_tv.sigma_s = TapeVar::from_f64(0.8);
+    assert!(matches!(
+        price_il_cococat_bond(&bad_tv),
+        Err(CocoCatError::NonPositiveGirsanovDrift)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
 }

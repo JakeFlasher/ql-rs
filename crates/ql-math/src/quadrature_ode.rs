@@ -225,7 +225,7 @@ fn gauss_lobatto_step<T: Real, F: FnMut(f64) -> T>(
     max_evals: usize,
     evals: &mut usize,
 ) -> Result<T, MathError> {
-    if *evals >= max_evals {
+    if *evals + 5 > max_evals {
         return Err(MathError::MaxIterations);
     }
     let alpha = (2.0_f64 / 3.0).sqrt();
@@ -285,102 +285,124 @@ pub fn gauss_lobatto_integrate_with_options<T: Real, F: FnMut(f64) -> T>(
     use_convergence_estimate: bool,
     max_evals: usize,
 ) -> Result<T, MathError> {
-    if !a.is_finite() || !b.is_finite() || !abs_tol.is_finite() || abs_tol <= 0.0 {
-        return Err(MathError::NotBracketed);
-    }
-    if let Some(rt) = rel_tol
-        && (!rt.is_finite() || rt <= 0.0)
-    {
-        return Err(MathError::NotBracketed);
-    }
-    if max_evals < 15 {
-        return Err(MathError::MaxIterations);
-    }
-    if a == b {
-        return Ok(T::zero());
-    }
-    let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
-
-    let alpha = (2.0_f64 / 3.0).sqrt();
-    let beta = 1.0 / 5.0_f64.sqrt();
-    let x1 = 0.942_882_415_695_479_7;
-    let x2 = 0.641_853_342_345_781_3;
-    let x3 = 0.236_383_199_662_149_88;
-
-    let m = 0.5 * (lo + hi);
-    let h = 0.5 * (hi - lo);
-
-    let y1 = f(lo);
-    let y3 = f(m - alpha * h);
-    let y5 = f(m - beta * h);
-    let y7 = f(m);
-    let y9 = f(m + beta * h);
-    let y11 = f(m + alpha * h);
-    let y13 = f(hi);
-
-    let f1 = f(m - x1 * h);
-    let f2 = f(m + x1 * h);
-    let f3 = f(m - x2 * h);
-    let f4 = f(m + x2 * h);
-    let f5 = f(m - x3 * h);
-    let f6 = f(m + x3 * h);
-
-    for v in [
-        &y1, &y3, &y5, &y7, &y9, &y11, &y13, &f1, &f2, &f3, &f4, &f5, &f6,
-    ] {
-        if !v.all_lanes_finite() {
-            return Err(MathError::NonFiniteEvaluation);
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !a.is_finite() || !b.is_finite() || !abs_tol.is_finite() || abs_tol <= 0.0 {
+            return Err(MathError::NotBracketed);
         }
-    }
-
-    let acc_est = h
-        * (0.015_827_191_973_480_183 * (y1.val() + y13.val())
-            + 0.094_273_840_218_850_05 * (f1.val() + f2.val())
-            + 0.155_071_987_336_585_4 * (y3.val() + y11.val())
-            + 0.188_821_573_960_182_45 * (f3.val() + f4.val())
-            + 0.199_773_405_226_858_53 * (y5.val() + y9.val())
-            + 0.224_926_465_333_339_53 * (f5.val() + f6.val())
-            + 0.242_611_071_901_407_73 * y7.val());
-
-    let mut r = 1.0;
-    if use_convergence_estimate {
-        let i2 = (h / 6.0) * (y1.val() + y13.val() + 5.0 * (y5.val() + y9.val()));
-        let i1 = (h / 1470.0)
-            * (77.0 * (y1.val() + y13.val())
-                + 432.0 * (y3.val() + y11.val())
-                + 625.0 * (y5.val() + y9.val())
-                + 672.0 * y7.val());
-        let denom = (i2 - acc_est).abs();
-        if denom != 0.0 {
-            r = (i1 - acc_est).abs() / denom;
+        if let Some(rt) = rel_tol
+            && (!rt.is_finite() || rt <= 0.0)
+        {
+            return Err(MathError::NotBracketed);
         }
-        if r == 0.0 || r > 1.0 || !r.is_finite() {
-            r = 1.0;
+        if max_evals < 15 {
+            return Err(MathError::MaxIterations);
         }
-    }
+        if a == b {
+            return Ok(T::zero());
+        }
+        let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
 
-    let eff_tol = match rel_tol {
-        Some(rt) => {
-            if acc_est == 0.0
-                && (f1.val() != 0.0
-                    || f2.val() != 0.0
-                    || f3.val() != 0.0
-                    || f4.val() != 0.0
-                    || f5.val() != 0.0
-                    || f6.val() != 0.0)
-            {
-                return Err(MathError::Singular);
+        let alpha = (2.0_f64 / 3.0).sqrt();
+        let beta = 1.0 / 5.0_f64.sqrt();
+        let x1 = 0.942_882_415_695_479_7;
+        let x2 = 0.641_853_342_345_781_3;
+        let x3 = 0.236_383_199_662_149_88;
+
+        let m = 0.5 * (lo + hi);
+        let h = 0.5 * (hi - lo);
+
+        let y1 = f(lo);
+        let y3 = f(m - alpha * h);
+        let y5 = f(m - beta * h);
+        let y7 = f(m);
+        let y9 = f(m + beta * h);
+        let y11 = f(m + alpha * h);
+        let y13 = f(hi);
+
+        let f1 = f(m - x1 * h);
+        let f2 = f(m + x1 * h);
+        let f3 = f(m - x2 * h);
+        let f4 = f(m + x2 * h);
+        let f5 = f(m - x3 * h);
+        let f6 = f(m + x3 * h);
+
+        for v in [
+            &y1, &y3, &y5, &y7, &y9, &y11, &y13, &f1, &f2, &f3, &f4, &f5, &f6,
+        ] {
+            if !v.all_lanes_finite() {
+                return Err(MathError::NonFiniteEvaluation);
             }
-            let rt_eff = rt.max(f64::EPSILON);
-            abs_tol.min(acc_est.abs() * rt_eff) / (r * f64::EPSILON)
         }
-        None => abs_tol / (r * f64::EPSILON),
-    };
 
-    // Reuse y1 = f(lo) and y13 = f(hi) while accounting for QuantLib's 13+2 budget convention.
-    let mut evals = 15;
-    let integral = gauss_lobatto_step(&mut f, lo, hi, y1, y13, eff_tol, max_evals, &mut evals)?;
-    Ok(integral * sign)
+        let acc_est = h
+            * (0.015_827_191_973_480_183 * (y1.val() + y13.val())
+                + 0.094_273_840_218_850_05 * (f1.val() + f2.val())
+                + 0.155_071_987_336_585_4 * (y3.val() + y11.val())
+                + 0.188_821_573_960_182_45 * (f3.val() + f4.val())
+                + 0.199_773_405_226_858_53 * (y5.val() + y9.val())
+                + 0.224_926_465_333_339_53 * (f5.val() + f6.val())
+                + 0.242_611_071_901_407_73 * y7.val());
+
+        let integral2 = (y1 + y13 + (y5 + y9) * 5.0) * (h / 6.0);
+        let integral1 = ((y1 + y13) * 77.0 + (y3 + y11) * 432.0 + (y5 + y9) * 625.0 + y7 * 672.0)
+            * (h / 1470.0);
+
+        let mut r = 1.0;
+        if use_convergence_estimate {
+            let i2 = integral2.val();
+            let i1 = integral1.val();
+            let denom = (i2 - acc_est).abs();
+            if denom != 0.0 {
+                r = (i1 - acc_est).abs() / denom;
+            }
+            if r == 0.0 || r > 1.0 || !r.is_finite() {
+                r = 1.0;
+            }
+        }
+
+        let eff_tol = match rel_tol {
+            Some(rt) => {
+                if acc_est == 0.0
+                    && (f1.val() != 0.0
+                        || f2.val() != 0.0
+                        || f3.val() != 0.0
+                        || f4.val() != 0.0
+                        || f5.val() != 0.0
+                        || f6.val() != 0.0)
+                {
+                    return Err(MathError::Singular);
+                }
+                let rt_eff = rt.max(f64::EPSILON);
+                abs_tol.min(acc_est.abs() * rt_eff) / (r * f64::EPSILON)
+            }
+            None => abs_tol / (r * f64::EPSILON),
+        };
+
+        // Check root 7-point Lobatto convergence on the already-evaluated 13-point
+        // panel before spending further evaluations on child subdivisions.
+        let mll = m - alpha * h;
+        let ml = m - beta * h;
+        let mr = m + beta * h;
+        let mrr = m + alpha * h;
+        let diff = integral1.val() - integral2.val();
+        let dist = std::hint::black_box(eff_tol + diff);
+        let integral = if dist == eff_tol || mll <= lo || hi <= mrr {
+            if !(m > lo && hi > m) {
+                return Err(MathError::MaxIterations);
+            }
+            integral1
+        } else {
+            let mut evals = 13;
+            let s1 = gauss_lobatto_step(&mut f, lo, mll, y1, y3, eff_tol, max_evals, &mut evals)?;
+            let s2 = gauss_lobatto_step(&mut f, mll, ml, y3, y5, eff_tol, max_evals, &mut evals)?;
+            let s3 = gauss_lobatto_step(&mut f, ml, m, y5, y7, eff_tol, max_evals, &mut evals)?;
+            let s4 = gauss_lobatto_step(&mut f, m, mr, y7, y9, eff_tol, max_evals, &mut evals)?;
+            let s5 = gauss_lobatto_step(&mut f, mr, mrr, y9, y11, eff_tol, max_evals, &mut evals)?;
+            let s6 = gauss_lobatto_step(&mut f, mrr, hi, y11, y13, eff_tol, max_evals, &mut evals)?;
+            s1 + s2 + s3 + s4 + s5 + s6
+        };
+        Ok(integral * sign)
+    })
 }
 
 /// Adaptive 4-point Gauss–Lobatto quadrature on `[a, b]` (`QuantLib::GaussLobattoIntegral`).
@@ -403,142 +425,147 @@ pub fn tanh_sinh_integrate<T: Real, F: FnMut(f64) -> T>(
     rel_tol: f64,
     max_refinements: usize,
 ) -> Result<T, MathError> {
-    if !a.is_finite() || !b.is_finite() || !rel_tol.is_finite() || rel_tol <= 0.0 {
-        return Err(MathError::NotBracketed);
-    }
-    if max_refinements == 0 {
-        return Err(MathError::MaxIterations);
-    }
-    if a == b {
-        return Ok(T::zero());
-    }
-    let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
-    let half_len = 0.5 * (hi - lo);
-    let center = 0.5 * (lo + hi);
-    let tol = rel_tol.max(4.0 * f64::EPSILON);
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !a.is_finite() || !b.is_finite() || !rel_tol.is_finite() || rel_tol <= 0.0 {
+            return Err(MathError::NotBracketed);
+        }
+        if max_refinements == 0 {
+            return Err(MathError::MaxIterations);
+        }
+        if a == b {
+            return Ok(T::zero());
+        }
+        let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
+        let half_len = 0.5 * (hi - lo);
+        let center = 0.5 * (lo + hi);
+        let tol = rel_tol.max(4.0 * f64::EPSILON);
 
-    // At t = 0: u = 0, weight = pi / 2.
-    let f0 = f(center);
-    if !f0.all_lanes_finite() {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-    let w0 = std::f64::consts::FRAC_PI_2;
-    let mut sum = f0 * w0;
-    let mut l1 = f0.val().abs() * w0;
+        // At t = 0: u = 0, weight = pi / 2.
+        let f0 = f(center);
+        if !f0.all_lanes_finite() {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        let w0 = std::f64::consts::FRAC_PI_2;
+        let mut sum = f0 * w0;
+        let mut l1 = f0.val().abs() * w0;
 
-    // Helper evaluating symmetric pair at t > 0 using endpoint complement delta = 2 / (exp(2s) + 1)
-    // so lo + half_len * delta retains full mantissa precision near both endpoints.
-    let eval_pair = |f: &mut F, t: f64| -> Result<Option<(T, f64)>, MathError> {
-        let sh = t.sinh();
-        let s = std::f64::consts::FRAC_PI_2 * sh;
-        if s > 350.0 {
-            return Ok(None);
-        }
-        let ch_t = t.cosh();
-        let exp_neg_2s = (-2.0 * s).exp();
-        let one_plus = 1.0 + exp_neg_2s;
-        // 1 / cosh^2(s) = 4 * exp(-2s) / (1 + exp(-2s))^2
-        let sech2_s = 4.0 * exp_neg_2s / (one_plus * one_plus);
-        let weight = std::f64::consts::FRAC_PI_2 * ch_t * sech2_s;
-        if weight <= 4.0 * f64::MIN_POSITIVE {
-            return Ok(None);
-        }
-        // 1 - tanh(s) = 2 * exp(-2s) / (1 + exp(-2s))
-        let delta = 2.0 * exp_neg_2s / one_plus;
-        let offset = half_len * delta;
-        let xl = lo + offset;
-        let xr = hi - offset;
-        let has_left = xl > lo;
-        let has_right = xr < hi;
-        if !has_left && !has_right {
-            return Ok(None);
-        }
-        let mut pair = T::zero();
-        let mut abs_sum = 0.0_f64;
-        if has_left {
-            let fl = f(xl);
-            if !fl.all_lanes_finite() {
-                return Err(MathError::NonFiniteEvaluation);
+        // Helper evaluating symmetric pair at t > 0 using endpoint complement delta = 2 / (exp(2s) + 1)
+        // so lo + half_len * delta retains full mantissa precision near both endpoints.
+        let eval_pair = |f: &mut F, t: f64| -> Result<Option<(T, f64)>, MathError> {
+            let sh = t.sinh();
+            let s = std::f64::consts::FRAC_PI_2 * sh;
+            if s > 350.0 {
+                return Ok(None);
             }
-            pair += fl;
-            abs_sum += fl.val().abs();
-        }
-        if has_right {
-            let fr = f(xr);
-            if !fr.all_lanes_finite() {
-                return Err(MathError::NonFiniteEvaluation);
+            let ch_t = t.cosh();
+            let exp_neg_2s = (-2.0 * s).exp();
+            let one_plus = 1.0 + exp_neg_2s;
+            // 1 / cosh^2(s) = 4 * exp(-2s) / (1 + exp(-2s))^2
+            let sech2_s = 4.0 * exp_neg_2s / (one_plus * one_plus);
+            let weight = std::f64::consts::FRAC_PI_2 * ch_t * sech2_s;
+            if weight <= 4.0 * f64::MIN_POSITIVE {
+                return Ok(None);
             }
-            pair += fr;
-            abs_sum += fr.val().abs();
-        }
-        let pair_sum = pair * weight;
-        let pair_l1 = abs_sum * weight;
-        Ok(Some((pair_sum, pair_l1)))
-    };
-
-    // Level 0: h = 1.0, j = 1, 2, ...
-    let mut j = 1_usize;
-    while let Some((ps, pl1)) = eval_pair(&mut f, j as f64)? {
-        sum += ps;
-        l1 += pl1;
-        if ps.val().abs() <= f64::EPSILON * l1.max(1.0) && j >= 4 {
-            break;
-        }
-        j += 1;
-        if j > 64 {
-            break;
-        }
-    }
-
-    let mut prev_est = sum * half_len;
-    let mut prev_diff = f64::INFINITY;
-    let mut h = 1.0_f64;
-
-    for level in 1..=max_refinements {
-        h *= 0.5;
-        let mut odd_sum = T::zero();
-        let mut odd_l1 = 0.0_f64;
-        let mut k = 1_usize;
-        while let Some((ps, pl1)) = eval_pair(&mut f, k as f64 * h)? {
-            let t = k as f64 * h;
-            odd_sum += ps;
-            odd_l1 += pl1;
-            let scale_ref = ((l1 + odd_l1) * h).max(1.0);
-            if h * ps.val().abs() <= 0.1 * f64::EPSILON * scale_ref && t > 2.0 {
-                break;
+            // 1 - tanh(s) = 2 * exp(-2s) / (1 + exp(-2s))
+            let delta = 2.0 * exp_neg_2s / one_plus;
+            let offset = half_len * delta;
+            let xl = lo + offset;
+            let xr = hi - offset;
+            let has_left = xl > lo;
+            let has_right = xr < hi;
+            if !has_left && !has_right {
+                return Ok(None);
             }
-            k += 2;
-            if k > (1_usize << (level + 6)) {
-                break;
+            let mut pair = T::zero();
+            let mut abs_sum = 0.0_f64;
+            if has_left {
+                let fl = f(xl);
+                if !fl.all_lanes_finite() {
+                    return Err(MathError::NonFiniteEvaluation);
+                }
+                pair += fl;
+                abs_sum += fl.val().abs();
             }
-        }
-        sum += odd_sum;
-        l1 += odd_l1;
-        let est = sum * (half_len * h);
-        let est_l1 = l1 * (half_len * h);
-        let diff = (est.val() - prev_est.val()).abs();
-
-        // Double-exponential error estimate: quadratic decay once asymptotic regime is entered.
-        let err_est = if level >= 2 && prev_diff > 0.0 && diff < prev_diff {
-            (diff * diff / prev_diff).max(diff * f64::EPSILON.sqrt())
-        } else {
-            diff
+            if has_right {
+                let fr = f(xr);
+                if !fr.all_lanes_finite() {
+                    return Err(MathError::NonFiniteEvaluation);
+                }
+                pair += fr;
+                abs_sum += fr.val().abs();
+            }
+            let pair_sum = pair * weight;
+            let pair_l1 = abs_sum * weight;
+            Ok(Some((pair_sum, pair_l1)))
         };
-        if level >= 2
-            && (err_est <= tol * est_l1.max(est.val().abs()).max(f64::MIN_POSITIVE) || diff == 0.0)
-        {
-            return Ok(est * sign);
-        }
-        prev_diff = diff;
-        prev_est = est;
-    }
 
-    // Return converged finest level if residual change is within loose tolerance, else error.
-    if prev_diff <= 10.0 * tol * prev_est.val().abs().max(1.0) {
-        Ok(prev_est * sign)
-    } else {
-        Err(MathError::MaxIterations)
-    }
+        // Level 0: h = 1.0, j = 1, 2, ...
+        let mut j = 1_usize;
+        while let Some((ps, pl1)) = eval_pair(&mut f, j as f64)? {
+            sum += ps;
+            l1 += pl1;
+            if ps.val().abs() <= f64::EPSILON * l1.max(f64::MIN_POSITIVE) && j >= 4 {
+                break;
+            }
+            j += 1;
+            if j > 64 {
+                break;
+            }
+        }
+
+        let mut prev_est = sum * half_len;
+        let mut prev_l1 = l1 * half_len;
+        let mut prev_diff = f64::INFINITY;
+        let mut h = 1.0_f64;
+
+        for level in 1..=max_refinements {
+            h *= 0.5;
+            let mut odd_sum = T::zero();
+            let mut odd_l1 = 0.0_f64;
+            let mut k = 1_usize;
+            while let Some((ps, pl1)) = eval_pair(&mut f, k as f64 * h)? {
+                let t = k as f64 * h;
+                odd_sum += ps;
+                odd_l1 += pl1;
+                let scale_ref = ((l1 + odd_l1) * h).max(f64::MIN_POSITIVE);
+                if h * ps.val().abs() <= 0.1 * f64::EPSILON * scale_ref && t > 2.0 {
+                    break;
+                }
+                k += 2;
+                if k > (1_usize << (level + 6)) {
+                    break;
+                }
+            }
+            sum += odd_sum;
+            l1 += odd_l1;
+            let est = sum * (half_len * h);
+            let est_l1 = l1 * (half_len * h);
+            let diff = (est.val() - prev_est.val()).abs();
+
+            // Double-exponential error estimate: quadratic decay once asymptotic regime is entered.
+            let err_est = if level >= 2 && prev_diff > 0.0 && diff < prev_diff {
+                (diff * (diff / prev_diff)).max(diff * f64::EPSILON.sqrt())
+            } else {
+                diff
+            };
+            if level >= 2
+                && (err_est <= tol * est_l1.max(est.val().abs()).max(f64::MIN_POSITIVE)
+                    || diff == 0.0)
+            {
+                return Ok(est * sign);
+            }
+            prev_diff = diff;
+            prev_est = est;
+            prev_l1 = est_l1;
+        }
+
+        // Return converged finest level if residual change is within loose tolerance, else error.
+        if prev_diff <= 10.0 * tol * prev_l1.max(prev_est.val().abs()).max(f64::MIN_POSITIVE) {
+            Ok(prev_est * sign)
+        } else {
+            Err(MathError::MaxIterations)
+        }
+    })
 }
 
 /// Takahasi–Mori double-exponential `exp-sinh` quadrature on the half-infinite interval
@@ -549,118 +576,123 @@ pub fn exp_sinh_integrate<T: Real, F: FnMut(f64) -> T>(
     rel_tol: f64,
     max_refinements: usize,
 ) -> Result<T, MathError> {
-    if !a.is_finite() || !rel_tol.is_finite() || rel_tol <= 0.0 {
-        return Err(MathError::NotBracketed);
-    }
-    if max_refinements == 0 {
-        return Err(MathError::MaxIterations);
-    }
-    let tol = rel_tol.max(4.0 * f64::EPSILON);
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !a.is_finite() || !rel_tol.is_finite() || rel_tol <= 0.0 {
+            return Err(MathError::NotBracketed);
+        }
+        if max_refinements == 0 {
+            return Err(MathError::MaxIterations);
+        }
+        let tol = rel_tol.max(4.0 * f64::EPSILON);
 
-    let eval_point = |f: &mut F, t: f64| -> Result<Option<(T, f64)>, MathError> {
-        if t.abs() > 7.0 {
-            return Ok(None);
-        }
-        let s = std::f64::consts::FRAC_PI_2 * t.sinh();
-        if !(-700.0..=700.0).contains(&s) {
-            return Ok(None);
-        }
-        let u = s.exp();
-        let w = std::f64::consts::FRAC_PI_2 * t.cosh() * u;
-        if !u.is_finite() || !w.is_finite() || w <= 4.0 * f64::MIN_POSITIVE {
-            return Ok(None);
-        }
-        let x = a + u;
-        if !x.is_finite() || (s < -40.0 && x == a) {
-            return Ok(None);
-        }
-        let fx = f(x);
-        // Far out in the upper tail f(x) may underflow cleanly to 0; if x is huge and
-        // an expression overflows inside f(x) beyond integrable decay, stop the tail.
-        if !fx.all_lanes_finite() {
-            if t > 3.5 {
+        let eval_point = |f: &mut F, t: f64| -> Result<Option<(T, f64)>, MathError> {
+            if t.abs() > 7.0 {
                 return Ok(None);
             }
-            return Err(MathError::NonFiniteEvaluation);
-        }
-        let term = fx * w;
-        if !term.all_lanes_finite() {
-            if fx.val() == 0.0 {
+            let s = std::f64::consts::FRAC_PI_2 * t.sinh();
+            if !(-700.0..=700.0).contains(&s) {
                 return Ok(None);
             }
-            return Err(MathError::NonFiniteEvaluation);
-        }
-        Ok(Some((term, term.val().abs())))
-    };
-
-    // Level 0: h = 1.0, t = 0, +-1, +-2, ...
-    let (mut sum, mut l1) = match eval_point(&mut f, 0.0)? {
-        Some((v, a0)) => (v, a0),
-        None => (T::zero(), 0.0),
-    };
-    for sign in [-1.0_f64, 1.0_f64] {
-        let mut j = 1_usize;
-        while let Some((v, av)) = eval_point(&mut f, sign * j as f64)? {
-            sum += v;
-            l1 += av;
-            if av <= 0.1 * f64::EPSILON * l1.max(1.0) && j >= 3 {
-                break;
+            let u = s.exp();
+            let w = std::f64::consts::FRAC_PI_2 * t.cosh() * u;
+            if !u.is_finite() || !w.is_finite() || w <= 4.0 * f64::MIN_POSITIVE {
+                return Ok(None);
             }
-            j += 1;
-            if j > 16 {
-                break;
+            let x = a + u;
+            if !x.is_finite() || (s < -40.0 && x == a) {
+                return Ok(None);
             }
-        }
-    }
-
-    let mut prev_est = sum;
-    let mut prev_diff = f64::INFINITY;
-    let mut h = 1.0_f64;
-
-    for level in 1..=max_refinements {
-        h *= 0.5;
-        let mut odd_sum = T::zero();
-        let mut odd_l1 = 0.0_f64;
-        for sign in [-1.0_f64, 1.0_f64] {
-            let mut k = 1_usize;
-            while let Some((v, av)) = eval_point(&mut f, sign * (k as f64 * h))? {
-                let t = sign * (k as f64 * h);
-                odd_sum += v;
-                odd_l1 += av;
-                let ref_l1 = ((l1 + odd_l1) * h).max(1.0);
-                if h * av <= 0.1 * f64::EPSILON * ref_l1 && t.abs() > 2.0 {
-                    break;
+            let fx = f(x);
+            // Far out in the upper tail f(x) may underflow cleanly to 0; if x is huge and
+            // an expression overflows inside f(x) beyond integrable decay, stop the tail.
+            if !fx.all_lanes_finite() {
+                if t > 3.5 {
+                    return Ok(None);
                 }
-                k += 2;
-                if k > (1_usize << (level + 5)) {
-                    break;
-                }
+                return Err(MathError::NonFiniteEvaluation);
             }
-        }
-        sum += odd_sum;
-        l1 += odd_l1;
-        let est = sum * h;
-        let est_l1 = l1 * h;
-        let diff = (est.val() - prev_est.val()).abs();
-        let err_est = if level >= 2 && prev_diff > 0.0 && diff < prev_diff {
-            (diff * diff / prev_diff).max(diff * f64::EPSILON.sqrt())
-        } else {
-            diff
+            let term = fx * w;
+            if !term.all_lanes_finite() {
+                if fx.val() == 0.0 {
+                    return Ok(None);
+                }
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            Ok(Some((term, term.val().abs())))
         };
-        if level >= 2
-            && (err_est <= tol * est_l1.max(est.val().abs()).max(f64::MIN_POSITIVE) || diff == 0.0)
-        {
-            return Ok(est);
-        }
-        prev_diff = diff;
-        prev_est = est;
-    }
 
-    if prev_diff <= 10.0 * tol * prev_est.val().abs().max(1.0) {
-        Ok(prev_est)
-    } else {
-        Err(MathError::MaxIterations)
-    }
+        // Level 0: h = 1.0, t = 0, +-1, +-2, ...
+        let (mut sum, mut l1) = match eval_point(&mut f, 0.0)? {
+            Some((v, a0)) => (v, a0),
+            None => (T::zero(), 0.0),
+        };
+        for sign in [-1.0_f64, 1.0_f64] {
+            let mut j = 1_usize;
+            while let Some((v, av)) = eval_point(&mut f, sign * j as f64)? {
+                sum += v;
+                l1 += av;
+                if av <= 0.1 * f64::EPSILON * l1.max(f64::MIN_POSITIVE) && j >= 3 {
+                    break;
+                }
+                j += 1;
+                if j > 16 {
+                    break;
+                }
+            }
+        }
+
+        let mut prev_est = sum;
+        let mut prev_l1 = l1;
+        let mut prev_diff = f64::INFINITY;
+        let mut h = 1.0_f64;
+
+        for level in 1..=max_refinements {
+            h *= 0.5;
+            let mut odd_sum = T::zero();
+            let mut odd_l1 = 0.0_f64;
+            for sign in [-1.0_f64, 1.0_f64] {
+                let mut k = 1_usize;
+                while let Some((v, av)) = eval_point(&mut f, sign * (k as f64 * h))? {
+                    let t = sign * (k as f64 * h);
+                    odd_sum += v;
+                    odd_l1 += av;
+                    let ref_l1 = ((l1 + odd_l1) * h).max(f64::MIN_POSITIVE);
+                    if h * av <= 0.1 * f64::EPSILON * ref_l1 && t.abs() > 2.0 {
+                        break;
+                    }
+                    k += 2;
+                    if k > (1_usize << (level + 5)) {
+                        break;
+                    }
+                }
+            }
+            sum += odd_sum;
+            l1 += odd_l1;
+            let est = sum * h;
+            let est_l1 = l1 * h;
+            let diff = (est.val() - prev_est.val()).abs();
+            let err_est = if level >= 2 && prev_diff > 0.0 && diff < prev_diff {
+                (diff * (diff / prev_diff)).max(diff * f64::EPSILON.sqrt())
+            } else {
+                diff
+            };
+            if level >= 2
+                && (err_est <= tol * est_l1.max(est.val().abs()).max(f64::MIN_POSITIVE)
+                    || diff == 0.0)
+            {
+                return Ok(est);
+            }
+            prev_diff = diff;
+            prev_est = est;
+            prev_l1 = est_l1;
+        }
+
+        if prev_diff <= 10.0 * tol * prev_l1.max(prev_est.val().abs()).max(f64::MIN_POSITIVE) {
+            Ok(prev_est)
+        } else {
+            Err(MathError::MaxIterations)
+        }
+    })
 }
 
 /// Double-exponential integration over general `[a, b]` where `b` may be `f64::INFINITY`
@@ -673,21 +705,23 @@ pub fn exp_sinh_integrate_range<T: Real, F: FnMut(f64) -> T>(
     rel_tol: f64,
     max_refinements: usize,
 ) -> Result<T, MathError> {
-    if a.is_nan() || b.is_nan() {
-        return Err(MathError::NotBracketed);
-    }
-    let a_neg_inf = a == f64::NEG_INFINITY || a <= -0.5 * f64::MAX;
-    let b_pos_inf = b == f64::INFINITY || b >= 0.5 * f64::MAX;
-    match (a_neg_inf, b_pos_inf) {
-        (false, true) => exp_sinh_integrate(f, a, rel_tol, max_refinements),
-        (true, false) => exp_sinh_integrate(|u| f(b - u), 0.0, rel_tol, max_refinements),
-        (true, true) => {
-            let right = exp_sinh_integrate(&mut f, 0.0, rel_tol, max_refinements)?;
-            let left = exp_sinh_integrate(|u| f(-u), 0.0, rel_tol, max_refinements)?;
-            Ok(left + right)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if a.is_nan() || b.is_nan() {
+            return Err(MathError::NotBracketed);
         }
-        (false, false) => tanh_sinh_integrate(f, a, b, rel_tol, max_refinements),
-    }
+        let a_neg_inf = a == f64::NEG_INFINITY || a <= -0.5 * f64::MAX;
+        let b_pos_inf = b == f64::INFINITY || b >= 0.5 * f64::MAX;
+        match (a_neg_inf, b_pos_inf) {
+            (false, true) => exp_sinh_integrate(f, a, rel_tol, max_refinements),
+            (true, false) => exp_sinh_integrate(|u| f(b - u), 0.0, rel_tol, max_refinements),
+            (true, true) => {
+                let right = exp_sinh_integrate(&mut f, 0.0, rel_tol, max_refinements)?;
+                let left = exp_sinh_integrate(|u| f(-u), 0.0, rel_tol, max_refinements)?;
+                Ok(left + right)
+            }
+            (false, false) => tanh_sinh_integrate(f, a, b, rel_tol, max_refinements),
+        }
+    })
 }
 
 /// Orthogonal Gaussian quadrature nodes and weights.
@@ -1085,73 +1119,76 @@ pub fn filon_integrate<T: Real, F: FnMut(f64) -> T>(
     intervals: usize,
     kind: FilonTrigKind,
 ) -> Result<T, MathError> {
-    if !a.is_finite() || !b.is_finite() || !omega.is_finite() {
-        return Err(MathError::NotBracketed);
-    }
-    if intervals < 2 || intervals % 2 != 0 {
-        return Err(MathError::NotBracketed);
-    }
-    if a == b {
-        return Ok(T::zero());
-    }
-
-    let n = intervals / 2;
-    let h = (b - a) / (2 * n) as f64;
-    let theta = omega * h;
-    let theta2 = theta * theta;
-
-    let (alpha, beta, gamma) = if theta.abs() < 1e-2 {
-        // Abramowitz & Stegun 25.4.47 small-theta power series (avoids 0/0 as omega -> 0).
-        let t4 = theta2 * theta2;
-        let t6 = t4 * theta2;
-        let t8 = t4 * t4;
-        let alpha = theta
-            * theta2
-            * (2.0 / 45.0 - 2.0 * theta2 / 315.0 + 2.0 * t4 / 4725.0 - 8.0 * t6 / 467_775.0);
-        let beta = 2.0 / 3.0 + 2.0 * theta2 / 15.0 - 4.0 * t4 / 105.0 + 2.0 * t6 / 567.0
-            - 4.0 * t8 / 22_275.0;
-        let gamma = 4.0 / 3.0 - 2.0 * theta2 / 15.0 + t4 / 210.0 - t6 / 11_340.0 + t8 / 997_920.0;
-        (alpha, beta, gamma)
-    } else {
-        let theta3 = theta2 * theta;
-        let sin_t = theta.sin();
-        let cos_t = theta.cos();
-        let sin_2t = (2.0 * theta).sin();
-        let alpha = 1.0 / theta + sin_2t / (2.0 * theta2) - 2.0 * sin_t * sin_t / theta3;
-        let beta = 2.0 * ((1.0 + cos_t * cos_t) / theta2 - sin_2t / theta3);
-        let gamma = 4.0 * (sin_t / theta3 - cos_t / theta2);
-        (alpha, beta, gamma)
-    };
-
-    let mut v = Vec::with_capacity(2 * n + 1);
-    for idx in 0..=2 * n {
-        let x = a + idx as f64 * h;
-        let val = f(x);
-        if !val.all_lanes_finite() {
-            return Err(MathError::NonFiniteEvaluation);
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !a.is_finite() || !b.is_finite() || !omega.is_finite() {
+            return Err(MathError::NotBracketed);
         }
-        v.push(val);
-    }
+        if intervals < 2 || intervals % 2 != 0 {
+            return Err(MathError::NotBracketed);
+        }
+        if a == b {
+            return Ok(T::zero());
+        }
 
-    type ScalarFn = fn(f64) -> f64;
-    let (f1, f2, sign_alpha): (ScalarFn, ScalarFn, f64) = match kind {
-        FilonTrigKind::Cosine => (f64::sin, f64::cos, 1.0),
-        FilonTrigKind::Sine => (f64::cos, f64::sin, -1.0),
-    };
+        let n = intervals / 2;
+        let h = (b - a) / (2 * n) as f64;
+        let theta = omega * h;
+        let theta2 = theta * theta;
 
-    let x_end = a + (2 * n) as f64 * h;
-    let mut c_2n_1 = T::zero();
-    let mut c_2n = v[0] * (0.5 * f2(omega * a)) - v[2 * n] * (0.5 * f2(omega * x_end));
+        let (alpha, beta, gamma) = if theta.abs() < 1e-2 {
+            // Abramowitz & Stegun 25.4.47 small-theta power series (avoids 0/0 as omega -> 0).
+            let t4 = theta2 * theta2;
+            let t6 = t4 * theta2;
+            let t8 = t4 * t4;
+            let alpha = theta
+                * theta2
+                * (2.0 / 45.0 - 2.0 * theta2 / 315.0 + 2.0 * t4 / 4725.0 - 8.0 * t6 / 467_775.0);
+            let beta = 2.0 / 3.0 + 2.0 * theta2 / 15.0 - 4.0 * t4 / 105.0 + 2.0 * t6 / 567.0
+                - 4.0 * t8 / 22_275.0;
+            let gamma =
+                4.0 / 3.0 - 2.0 * theta2 / 15.0 + t4 / 210.0 - t6 / 11_340.0 + t8 / 997_920.0;
+            (alpha, beta, gamma)
+        } else {
+            let theta3 = theta2 * theta;
+            let sin_t = theta.sin();
+            let cos_t = theta.cos();
+            let sin_2t = (2.0 * theta).sin();
+            let alpha = 1.0 / theta + sin_2t / (2.0 * theta2) - 2.0 * sin_t * sin_t / theta3;
+            let beta = 2.0 * ((1.0 + cos_t * cos_t) / theta2 - sin_2t / theta3);
+            let gamma = 4.0 * (sin_t / theta3 - cos_t / theta2);
+            (alpha, beta, gamma)
+        };
 
-    for i in 1..=n {
-        let x_even = a + (2 * i) as f64 * h;
-        let x_odd = a + (2 * i - 1) as f64 * h;
-        c_2n += v[2 * i] * f2(omega * x_even);
-        c_2n_1 += v[2 * i - 1] * f2(omega * x_odd);
-    }
+        let mut v = Vec::with_capacity(2 * n + 1);
+        for idx in 0..=2 * n {
+            let x = a + idx as f64 * h;
+            let val = f(x);
+            if !val.all_lanes_finite() {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            v.push(val);
+        }
 
-    let boundary = (v[2 * n] * f1(omega * x_end) - v[0] * f1(omega * a)) * (alpha * sign_alpha);
-    Ok((boundary + c_2n * beta + c_2n_1 * gamma) * h)
+        type ScalarFn = fn(f64) -> f64;
+        let (f1, f2, sign_alpha): (ScalarFn, ScalarFn, f64) = match kind {
+            FilonTrigKind::Cosine => (f64::sin, f64::cos, 1.0),
+            FilonTrigKind::Sine => (f64::cos, f64::sin, -1.0),
+        };
+
+        let x_end = a + (2 * n) as f64 * h;
+        let mut c_2n_1 = T::zero();
+        let mut c_2n = v[0] * (0.5 * f2(omega * a)) - v[2 * n] * (0.5 * f2(omega * x_end));
+
+        for i in 1..=n {
+            let x_even = a + (2 * i) as f64 * h;
+            let x_odd = a + (2 * i - 1) as f64 * h;
+            c_2n += v[2 * i] * f2(omega * x_even);
+            c_2n_1 += v[2 * i - 1] * f2(omega * x_odd);
+        }
+
+        let boundary = (v[2 * n] * f1(omega * x_end) - v[0] * f1(omega * a)) * (alpha * sign_alpha);
+        Ok((boundary + c_2n * beta + c_2n_1 * gamma) * h)
+    })
 }
 
 /// 2D iterated integration $\int_{a_x}^{b_x} \int_{a_y}^{b_y} f(x, y)\,dy\,dx$ using
@@ -1169,12 +1206,14 @@ where
     Ix: FnMut(&mut dyn FnMut(f64) -> Result<T, MathError>, f64, f64) -> Result<T, MathError>,
     Iy: FnMut(&mut dyn FnMut(f64) -> T, f64, f64) -> Result<T, MathError>,
 {
-    let (ax, ay) = a;
-    let (bx, by) = b;
-    if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
-        return Err(MathError::NotBracketed);
-    }
-    integrate_x(&mut |x| integrate_y(&mut |y| f(x, y), ay, by), ax, bx)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let (ax, ay) = a;
+        let (bx, by) = b;
+        if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
+            return Err(MathError::NotBracketed);
+        }
+        integrate_x(&mut |x| integrate_y(&mut |y| f(x, y), ay, by), ax, bx)
+    })
 }
 
 /// 2D iterated adaptive Gauss–Kronrod integration $\int_{a_x}^{b_x} \int_{a_y}^{b_y} f(x, y)\,dy\,dx$
@@ -1186,42 +1225,44 @@ pub fn two_dimensional_integrate<T: Real, F: FnMut(f64, f64) -> T>(
     abs_tol: f64,
     max_evals_per_axis: usize,
 ) -> Result<T, MathError> {
-    let (ax, ay) = a;
-    let (bx, by) = b;
-    if !ax.is_finite()
-        || !ay.is_finite()
-        || !bx.is_finite()
-        || !by.is_finite()
-        || !abs_tol.is_finite()
-        || abs_tol <= 0.0
-    {
-        return Err(MathError::NotBracketed);
-    }
-    if ax == bx || ay == by {
-        return Ok(T::zero());
-    }
-    let x_span = (bx - ax).abs().max(1e-12);
-    let inner_tol = (0.25 * abs_tol / x_span).max(8.0 * f64::EPSILON);
-    let outer_tol = 0.75 * abs_tol;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let (ax, ay) = a;
+        let (bx, by) = b;
+        if !ax.is_finite()
+            || !ay.is_finite()
+            || !bx.is_finite()
+            || !by.is_finite()
+            || !abs_tol.is_finite()
+            || abs_tol <= 0.0
+        {
+            return Err(MathError::NotBracketed);
+        }
+        if ax == bx || ay == by {
+            return Ok(T::zero());
+        }
+        let x_span = (bx - ax).abs().max(1e-12);
+        let inner_tol = (0.25 * abs_tol / x_span).max(8.0 * f64::EPSILON);
+        let outer_tol = 0.75 * abs_tol;
 
-    let mut inner_err: Option<MathError> = None;
-    let res = gauss_kronrod_integrate(
-        |x| match gauss_kronrod_integrate(|y| f(x, y), ay, by, inner_tol, max_evals_per_axis) {
-            Ok(v) => v,
-            Err(e) => {
-                inner_err = Some(e);
-                T::from_f64(f64::NAN)
-            }
-        },
-        ax,
-        bx,
-        outer_tol,
-        max_evals_per_axis,
-    );
-    match inner_err {
-        Some(e) => Err(e),
-        None => res,
-    }
+        let mut inner_err: Option<MathError> = None;
+        let res = gauss_kronrod_integrate(
+            |x| match gauss_kronrod_integrate(|y| f(x, y), ay, by, inner_tol, max_evals_per_axis) {
+                Ok(v) => v,
+                Err(e) => {
+                    inner_err = Some(e);
+                    T::from_f64(f64::NAN)
+                }
+            },
+            ax,
+            bx,
+            outer_tol,
+            max_evals_per_axis,
+        );
+        match inner_err {
+            Some(e) => Err(e),
+            None => res,
+        }
+    })
 }
 
 /// Step-size control configuration for [`adaptive_runge_kutta`] (`QuantLib::AdaptiveRungeKutta`).
@@ -1349,95 +1390,97 @@ pub fn adaptive_runge_kutta<T: Real, F: FnMut(f64, &[T]) -> Vec<T>>(
     x2: f64,
     config: &AdaptiveRungeKuttaConfig,
 ) -> Result<Vec<T>, MathError> {
-    const TINY: f64 = 1.0e-30;
-    const SAFETY: f64 = 0.9;
-    const PGROW: f64 = -0.2;
-    const PSHRINK: f64 = -0.25;
-    const ERRCON: f64 = 1.89e-4;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        const TINY: f64 = 1.0e-30;
+        const SAFETY: f64 = 0.9;
+        const PGROW: f64 = -0.2;
+        const PSHRINK: f64 = -0.25;
+        const ERRCON: f64 = 1.89e-4;
 
-    if !x1.is_finite()
-        || !x2.is_finite()
-        || !config.eps.is_finite()
-        || config.eps <= 0.0
-        || !config.h1.is_finite()
-        || config.h1 <= 0.0
-        || !config.hmin.is_finite()
-        || config.hmin < 0.0
-        || config.max_steps == 0
-    {
-        return Err(MathError::NotBracketed);
-    }
-    if y1.iter().any(|v| !v.all_lanes_finite()) {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-    if y1.is_empty() || x1 == x2 {
-        return Ok(y1.to_vec());
-    }
-
-    let n = y1.len();
-    let mut y = y1.to_vec();
-    let mut y_scale = vec![0.0_f64; n];
-    let mut x = x1;
-    let mut h = config.h1.abs() * if x1 <= x2 { 1.0 } else { -1.0 };
-
-    for _ in 0..config.max_steps {
-        let dydx = ode(x, &y);
-        if dydx.len() != n || dydx.iter().any(|v| !v.all_lanes_finite()) {
+        if !x1.is_finite()
+            || !x2.is_finite()
+            || !config.eps.is_finite()
+            || config.eps <= 0.0
+            || !config.h1.is_finite()
+            || config.h1 <= 0.0
+            || !config.hmin.is_finite()
+            || config.hmin < 0.0
+            || config.max_steps == 0
+        {
+            return Err(MathError::NotBracketed);
+        }
+        if y1.iter().any(|v| !v.all_lanes_finite()) {
             return Err(MathError::NonFiniteEvaluation);
         }
-        for i in 0..n {
-            y_scale[i] = y[i].val().abs() + (dydx[i].val() * h).abs() + TINY;
-        }
-        if (x + h - x2) * (x + h - x1) > 0.0 {
-            h = x2 - x;
+        if y1.is_empty() || x1 == x2 {
+            return Ok(y1.to_vec());
         }
 
-        // Quality-controlled Cash-Karp step (rkqs).
-        let hnext;
-        loop {
-            let (ytemp, yerr) = rkck_step(&y, &dydx, x, h, &mut ode)?;
-            let mut errmax = 0.0_f64;
-            for i in 0..n {
-                errmax = errmax.max((yerr[i] / y_scale[i]).abs());
-            }
-            errmax /= config.eps;
-            if !errmax.is_finite() {
+        let n = y1.len();
+        let mut y = y1.to_vec();
+        let mut y_scale = vec![0.0_f64; n];
+        let mut x = x1;
+        let mut h = config.h1.abs() * if x1 <= x2 { 1.0 } else { -1.0 };
+
+        for _ in 0..config.max_steps {
+            let dydx = ode(x, &y);
+            if dydx.len() != n || dydx.iter().any(|v| !v.all_lanes_finite()) {
                 return Err(MathError::NonFiniteEvaluation);
             }
-            if errmax > 1.0 {
-                let htemp1 = SAFETY * h * errmax.powf(PSHRINK);
-                let htemp2 = 0.1 * h;
-                h = if h >= 0.0 {
-                    htemp1.max(htemp2)
-                } else {
-                    htemp1.min(htemp2)
-                };
-                let xnew = x + h;
-                if xnew == x {
-                    return Err(MathError::MaxIterations);
-                }
-            } else {
-                hnext = if errmax > ERRCON {
-                    SAFETY * h * errmax.powf(PGROW)
-                } else {
-                    5.0 * h
-                };
-                x += h;
-                y = ytemp;
-                break;
+            for i in 0..n {
+                y_scale[i] = y[i].val().abs() + (dydx[i].val() * h).abs() + TINY;
             }
+            if (x + h - x2) * (x + h - x1) > 0.0 {
+                h = x2 - x;
+            }
+
+            // Quality-controlled Cash-Karp step (rkqs).
+            let hnext;
+            loop {
+                let (ytemp, yerr) = rkck_step(&y, &dydx, x, h, &mut ode)?;
+                let mut errmax = 0.0_f64;
+                for i in 0..n {
+                    errmax = errmax.max((yerr[i] / y_scale[i]).abs());
+                }
+                errmax /= config.eps;
+                if !errmax.is_finite() {
+                    return Err(MathError::NonFiniteEvaluation);
+                }
+                if errmax > 1.0 {
+                    let htemp1 = SAFETY * h * errmax.powf(PSHRINK);
+                    let htemp2 = 0.1 * h;
+                    h = if h >= 0.0 {
+                        htemp1.max(htemp2)
+                    } else {
+                        htemp1.min(htemp2)
+                    };
+                    let xnew = x + h;
+                    if xnew == x {
+                        return Err(MathError::MaxIterations);
+                    }
+                } else {
+                    hnext = if errmax > ERRCON {
+                        SAFETY * h * errmax.powf(PGROW)
+                    } else {
+                        5.0 * h
+                    };
+                    x += h;
+                    y = ytemp;
+                    break;
+                }
+            }
+
+            if (x - x2) * (x2 - x1) >= 0.0 {
+                return Ok(y);
+            }
+            if hnext.abs() <= config.hmin {
+                return Err(MathError::MaxIterations);
+            }
+            h = hnext;
         }
 
-        if (x - x2) * (x2 - x1) >= 0.0 {
-            return Ok(y);
-        }
-        if hnext.abs() <= config.hmin {
-            return Err(MathError::MaxIterations);
-        }
-        h = hnext;
-    }
-
-    Err(MathError::MaxIterations)
+        Err(MathError::MaxIterations)
+    })
 }
 
 /// Scalar 1D convenience wrapper around [`adaptive_runge_kutta`].
@@ -1476,117 +1519,125 @@ pub fn fractional_adams_system<T: Real, F: FnMut(f64, &[T]) -> Vec<T>>(
     t_max: f64,
     steps: usize,
 ) -> Result<Vec<Vec<T>>, MathError> {
-    if !alpha.is_finite()
-        || alpha <= 0.0
-        || alpha > 1.0
-        || !t_max.is_finite()
-        || t_max <= 0.0
-        || steps == 0
-        || y0.is_empty()
-    {
-        return Err(MathError::NotBracketed);
-    }
-    if y0.iter().any(|v| !v.all_lanes_finite()) {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-
-    let dim = y0.len();
-    let dt = t_max / steps as f64;
-    let dt_alpha = dt.powf(alpha);
-    let scale_pred = dt_alpha / libm::tgamma(alpha + 1.0);
-    let scale_corr = dt_alpha / libm::tgamma(alpha + 2.0);
-
-    let mut alpha_powers = vec![0.0_f64; steps + 2];
-    let mut alpha_plus_one_powers = vec![0.0_f64; steps + 2];
-    for k in 0..=steps + 1 {
-        let kf = k as f64;
-        alpha_powers[k] = kf.powf(alpha);
-        alpha_plus_one_powers[k] = alpha_powers[k] * kf;
-    }
-
-    let mut predictor_weights = vec![0.0_f64; steps];
-    let mut corrector_weights = vec![0.0_f64; steps];
-    for k in 0..steps {
-        predictor_weights[k] = alpha_powers[k + 1] - alpha_powers[k];
-        corrector_weights[k] = alpha_plus_one_powers[k + 2] + alpha_plus_one_powers[k]
-            - 2.0 * alpha_plus_one_powers[k + 1];
-    }
-
-    let mut y = Vec::with_capacity(steps + 1);
-    let mut f_hist = Vec::with_capacity(steps + 1);
-    y.push(y0.to_vec());
-    let f0 = ode(0.0, y0);
-    if f0.len() != dim || f0.iter().any(|v| !v.all_lanes_finite()) {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-    f_hist.push(f0);
-
-    for n in 0..steps {
-        let t_next = (n + 1) as f64 * dt;
-        let a0 = alpha_plus_one_powers[n] - (n as f64 - alpha) * alpha_powers[n + 1];
-
-        let mut pred_sum = vec![T::zero(); dim];
-        let mut corr_sum = vec![T::zero(); dim];
-        for d in 0..dim {
-            pred_sum[d] = f_hist[0][d] * predictor_weights[n];
-            corr_sum[d] = f_hist[0][d] * a0;
-        }
-        for j in 1..=n {
-            let bw = predictor_weights[n - j];
-            let cw = corrector_weights[n - j];
-            for d in 0..dim {
-                let fjd = f_hist[j][d];
-                pred_sum[d] += fjd * bw;
-                corr_sum[d] += fjd * cw;
-            }
-        }
-
-        let y_p: Vec<T> = (0..dim).map(|d| y0[d] + pred_sum[d] * scale_pred).collect();
-        let f_pred = ode(t_next, &y_p);
-        if f_pred.len() != dim || f_pred.iter().any(|v| !v.all_lanes_finite()) {
-            return Err(MathError::NonFiniteEvaluation);
-        }
-
-        let mut y_next = Vec::with_capacity(dim);
-        for d in 0..dim {
-            corr_sum[d] += f_pred[d];
-            y_next.push(y0[d] + corr_sum[d] * scale_corr);
-        }
-        let f_next = ode(t_next, &y_next);
-        if y_next.iter().any(|v| !v.all_lanes_finite())
-            || f_next.len() != dim
-            || f_next.iter().any(|v| !v.all_lanes_finite())
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !alpha.is_finite()
+            || alpha <= 0.0
+            || alpha > 1.0
+            || !t_max.is_finite()
+            || t_max <= 0.0
+            || steps == 0
+            || y0.is_empty()
         {
+            return Err(MathError::NotBracketed);
+        }
+        if y0.iter().any(|v| !v.all_lanes_finite()) {
             return Err(MathError::NonFiniteEvaluation);
         }
-        y.push(y_next);
-        f_hist.push(f_next);
-    }
 
-    Ok(y)
+        let dim = y0.len();
+        let dt = t_max / steps as f64;
+        let dt_alpha = dt.powf(alpha);
+        let scale_pred = dt_alpha / libm::tgamma(alpha + 1.0);
+        let scale_corr = dt_alpha / libm::tgamma(alpha + 2.0);
+
+        let mut alpha_powers = vec![0.0_f64; steps + 2];
+        let mut alpha_plus_one_powers = vec![0.0_f64; steps + 2];
+        for k in 0..=steps + 1 {
+            let kf = k as f64;
+            alpha_powers[k] = kf.powf(alpha);
+            alpha_plus_one_powers[k] = alpha_powers[k] * kf;
+        }
+
+        let mut predictor_weights = vec![0.0_f64; steps];
+        let mut corrector_weights = vec![0.0_f64; steps];
+        for k in 0..steps {
+            predictor_weights[k] = alpha_powers[k + 1] - alpha_powers[k];
+            corrector_weights[k] = alpha_plus_one_powers[k + 2] + alpha_plus_one_powers[k]
+                - 2.0 * alpha_plus_one_powers[k + 1];
+        }
+
+        let mut y = Vec::with_capacity(steps + 1);
+        let mut f_hist = Vec::with_capacity(steps + 1);
+        y.push(y0.to_vec());
+        let f0 = ode(0.0, y0);
+        if f0.len() != dim || f0.iter().any(|v| !v.all_lanes_finite()) {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        f_hist.push(f0);
+
+        for n in 0..steps {
+            let t_next = (n + 1) as f64 * dt;
+            let a0 = alpha_plus_one_powers[n] - (n as f64 - alpha) * alpha_powers[n + 1];
+
+            let mut pred_sum = vec![T::zero(); dim];
+            let mut corr_sum = vec![T::zero(); dim];
+            for d in 0..dim {
+                pred_sum[d] = f_hist[0][d] * predictor_weights[n];
+                corr_sum[d] = f_hist[0][d] * a0;
+            }
+            for j in 1..=n {
+                let bw = predictor_weights[n - j];
+                let cw = corrector_weights[n - j];
+                for d in 0..dim {
+                    let fjd = f_hist[j][d];
+                    pred_sum[d] += fjd * bw;
+                    corr_sum[d] += fjd * cw;
+                }
+            }
+
+            let y_p: Vec<T> = (0..dim).map(|d| y0[d] + pred_sum[d] * scale_pred).collect();
+            let f_pred = ode(t_next, &y_p);
+            if f_pred.len() != dim || f_pred.iter().any(|v| !v.all_lanes_finite()) {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+
+            let mut y_next = Vec::with_capacity(dim);
+            for d in 0..dim {
+                corr_sum[d] += f_pred[d];
+                y_next.push(y0[d] + corr_sum[d] * scale_corr);
+            }
+            let f_next = ode(t_next, &y_next);
+            if y_next.iter().any(|v| !v.all_lanes_finite())
+                || f_next.len() != dim
+                || f_next.iter().any(|v| !v.all_lanes_finite())
+            {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            y.push(y_next);
+            f_hist.push(f_next);
+        }
+
+        Ok(y)
+    })
 }
 
 /// Product-trapezoidal Riemann–Liouville fractional integral $I^\alpha y(t_N)$ on a uniform
 /// grid of spacing `dt`, matching `QuantLib::riemannLiouvilleIntegral`.
 pub fn riemann_liouville_integral<T: Real>(y: &[T], alpha: f64, dt: f64) -> Result<T, MathError> {
-    if !alpha.is_finite() || alpha < 0.0 || !dt.is_finite() || dt <= 0.0 || y.len() < 2 {
-        return Err(MathError::NotBracketed);
-    }
-    if y.iter().any(|v| !v.all_lanes_finite()) {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-    let steps = y.len() - 1;
-    let gamma = libm::tgamma(alpha + 2.0);
-    let mut pow_a1 = vec![0.0_f64; steps + 2];
-    for (m, slot) in pow_a1.iter_mut().enumerate() {
-        *slot = (m as f64).powf(alpha + 1.0);
-    }
-    let w0 = pow_a1[steps - 1] - (steps as f64 - 1.0 - alpha) * (steps as f64).powf(alpha);
-    let mut sum = y[0] * w0 + y[steps];
-    for (j, &yj) in y.iter().enumerate().take(steps).skip(1) {
-        let k = steps - j;
-        let wj = pow_a1[k + 1] + pow_a1[k - 1] - 2.0 * pow_a1[k];
-        sum += yj * wj;
-    }
-    Ok(sum * (dt.powf(alpha) / gamma))
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !alpha.is_finite() || alpha < 0.0 || !dt.is_finite() || dt <= 0.0 || y.len() < 2 {
+            return Err(MathError::NotBracketed);
+        }
+        if y.iter().any(|v| !v.all_lanes_finite()) {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        let steps = y.len() - 1;
+        let gamma = libm::tgamma(alpha + 2.0);
+        let mut pow_a1 = vec![0.0_f64; steps + 2];
+        for (m, slot) in pow_a1.iter_mut().enumerate() {
+            *slot = (m as f64).powf(alpha + 1.0);
+        }
+        let w0 = pow_a1[steps - 1] - (steps as f64 - 1.0 - alpha) * (steps as f64).powf(alpha);
+        let mut sum = y[0] * w0 + y[steps];
+        for (j, &yj) in y.iter().enumerate().take(steps).skip(1) {
+            let k = steps - j;
+            let wj = pow_a1[k + 1] + pow_a1[k - 1] - 2.0 * pow_a1[k];
+            sum += yj * wj;
+        }
+        let out = sum * (dt.powf(alpha) / gamma);
+        if !out.all_lanes_finite() {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        Ok(out)
+    })
 }

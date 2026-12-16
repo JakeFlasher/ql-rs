@@ -71,3 +71,53 @@ fn loss_history_monotonically_increases_non_bucket_one_capital() {
     assert!(y.internal_loss_multiplier > x.internal_loss_multiplier);
     assert!(y.operational_risk_capital > x.operational_risk_capital);
 }
+
+#[test]
+fn bucket_two_zero_losses_ad_bi_smooth_and_active_loss_singular_rollback() {
+    use ql_ad::{Dual2, Real, TapeScope, TapeVar};
+
+    // Constant zero annual losses with active BI must stay finite and match OPE25.8 ln(e - 1).
+    let expected_ilm = (std::f64::consts::E - 1.0).ln();
+    let bi_active = Dual2::<1>::variable(2.0e9, 0);
+    let rep = try_evaluate_operational_risk_sma(&OperationalRiskSmaSpec {
+        interest_lease_dividend_component: bi_active,
+        services_component: Dual2::from_f64(0.0),
+        financial_component: Dual2::from_f64(0.0),
+        annual_operational_losses: vec![Dual2::from_f64(0.0); 5],
+    })
+    .unwrap();
+    assert_eq!(rep.business_indicator_bucket, 2);
+    assert!((rep.internal_loss_multiplier.val - expected_ilm).abs() < 1e-14);
+    assert_eq!(rep.internal_loss_multiplier.d1[0], 0.0);
+    assert!((rep.operational_risk_capital.d1[0] - 0.15 * expected_ilm).abs() < 1e-14);
+    assert_eq!(rep.operational_risk_capital.d2[0][0], 0.0);
+
+    // Active zero-loss tangent hits the genuine infinite-slope boundary of x^0.8 at 0.
+    let err = try_evaluate_operational_risk_sma(&OperationalRiskSmaSpec {
+        interest_lease_dividend_component: Dual2::<1>::from_f64(2.0e9),
+        services_component: Dual2::from_f64(0.0),
+        financial_component: Dual2::from_f64(0.0),
+        annual_operational_losses: vec![
+            Dual2::variable(0.0, 0),
+            Dual2::from_f64(0.0),
+            Dual2::from_f64(0.0),
+            Dual2::from_f64(0.0),
+            Dual2::from_f64(0.0),
+        ],
+    });
+    assert_eq!(err, Err(OperationalRiskSmaError::NonFiniteResult));
+
+    // TapeScope rollback on Err.
+    let _guard = TapeScope::guard();
+    let tv_bi = TapeScope::with_active(|t| t.input(2.0e9));
+    let tv_zero = TapeScope::with_active(|t| t.input(0.0));
+    let before = TapeScope::with_active(|t| t.len());
+    let res = try_evaluate_operational_risk_sma(&OperationalRiskSmaSpec {
+        interest_lease_dividend_component: tv_bi,
+        services_component: TapeVar::from_f64(0.0),
+        financial_component: TapeVar::from_f64(0.0),
+        annual_operational_losses: vec![tv_zero; 5],
+    });
+    assert_eq!(res, Err(OperationalRiskSmaError::NonFiniteResult));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}

@@ -866,9 +866,9 @@ pub fn bjerksund_stensland_spread_option<T: Real>(
             return Err(EnergyError::InvalidTerms);
         }
 
-        // Exact swap symmetry when `f2 + strike <= 0`:
-        // max(cp * (S1 - S2 - K), 0) == max((-cp) * (S2 - S1 - (-K)), 0), where f1 + (-K) > f1 > 0!
-        let (g1, g2, k, v1, v2, tau1, tau2, opt) = if (f2 + strike).val() <= 0.0 {
+        // Exact swap symmetry when `strike < 0`:
+        // max(cp * (S1 - S2 - K), 0) == max((-cp) * (S2 - S1 - (-K)), 0), keeping b = g2 / (g2 + k) in (0, 1].
+        let (g1, g2, k, v1, v2, tau1, tau2, opt) = if strike.val() < 0.0 {
             let flipped = match option_type {
                 OptionType::Call => OptionType::Put,
                 OptionType::Put => OptionType::Call,
@@ -935,7 +935,7 @@ pub fn kirk_spread_option_dated<T: Real>(
         {
             return Err(EnergyError::InvalidTerms);
         }
-        let (g1, g2, k, v1, v2, tau1, tau2, opt) = if (f2 + strike).val() <= 0.0 {
+        let (g1, g2, k, v1, v2, tau1, tau2, opt) = if strike.val() < 0.0 {
             let flipped = match option_type {
                 OptionType::Call => OptionType::Put,
                 OptionType::Put => OptionType::Call,

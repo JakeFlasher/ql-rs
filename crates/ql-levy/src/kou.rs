@@ -11,23 +11,25 @@ pub struct KouJumpDiffusion<T: Real> {
 impl<T: Real> KouJumpDiffusion<T> {
     /// Validate the jump parameters and the stock's finite first exponential moment.
     pub fn validate_martingale_domain(&self) -> Result<(), &'static str> {
-        if [self.sigma, self.lambda_j, self.p_up, self.eta1, self.eta2]
-            .iter()
-            .any(|x| !x.val().is_finite())
-        {
-            return Err("Kou parameters must be finite");
-        }
-        if self.sigma.val() < 0.0
-            || self.lambda_j.val() < 0.0
-            || !(0.0..=1.0).contains(&self.p_up.val())
-            || self.eta2.val() <= 0.0
-        {
-            return Err("Kou requires sigma >= 0, lambda >= 0, 0 <= p_up <= 1 and eta2 > 0");
-        }
-        if self.eta1.val() <= 1.0 {
-            return Err("Kou martingale requires eta1 > 1");
-        }
-        Ok(())
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if [self.sigma, self.lambda_j, self.p_up, self.eta1, self.eta2]
+                .iter()
+                .any(|x| !x.all_lanes_finite())
+            {
+                return Err("Kou parameters must be finite");
+            }
+            if self.sigma.val() < 0.0
+                || self.lambda_j.val() < 0.0
+                || !(0.0..=1.0).contains(&self.p_up.val())
+                || self.eta2.val() <= 0.0
+            {
+                return Err("Kou requires sigma >= 0, lambda >= 0, 0 <= p_up <= 1 and eta2 > 0");
+            }
+            if self.eta1.val() <= 1.0 {
+                return Err("Kou martingale requires eta1 > 1");
+            }
+            Ok(())
+        })
     }
 }
 impl<T: Real> LevyModel<T> for KouJumpDiffusion<T> {

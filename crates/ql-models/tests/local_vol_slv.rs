@@ -1224,3 +1224,144 @@ fn stochastic_zero_kappa_cos_strips_refine_with_corrected_window() {
         assert!((wider[i] - put - 100.0 + strikes[i]).abs() < 2e-6);
     }
 }
+
+#[test]
+fn models_reject_nonfinite_ad_derivative_lanes() {
+    use ql_ad::{Dual, Real};
+    use ql_models::{
+        BatesParams, CalibratedSlvModel, HestonParams, JacquierDeepRoughVolSurrogateSpec,
+        QrhLiftedRiccati, QrhLiftedRiccatiSpec, SlvLeverageSlice, ZabrParams,
+        dupire_local_vol_from_total_variance_derivatives,
+        evaluate_jacquier_chebyshev_rough_vol_surrogate, heston_bates_vix_future_and_option_price,
+        replicate_cboe_vix_index, try_evaluate_zabr_smile, try_price_slv_european_mc,
+    };
+
+    let nan_lane = |v: f64| Dual::<1> {
+        val: v,
+        d: [f64::NAN],
+    };
+
+    // local_vol.rs
+    assert!(
+        dupire_local_vol_from_total_variance_derivatives(
+            nan_lane(0.04),
+            Dual::from_value(0.04),
+            Dual::from_value(0.0),
+            Dual::from_value(0.0),
+            Dual::from_value(0.0),
+        )
+        .is_err()
+    );
+    assert!(
+        try_evaluate_zabr_smile(
+            &ZabrParams {
+                alpha: nan_lane(0.2),
+                beta: Dual::from_value(0.5),
+                nu: Dual::from_value(0.3),
+                rho: Dual::from_value(-0.2),
+                gamma: Dual::from_value(1.0),
+            },
+            Dual::from_value(100.0),
+            Dual::from_value(100.0),
+            Dual::from_value(1.0),
+        )
+        .is_err()
+    );
+
+    // slv.rs
+    let slv_bad = CalibratedSlvModel {
+        heston: HestonParams {
+            v0: nan_lane(0.04),
+            kappa: Dual::from_value(1.5),
+            theta: Dual::from_value(0.04),
+            sigma_v: Dual::from_value(0.3),
+            rho: Dual::from_value(-0.5),
+        },
+        mixing_fraction: Dual::from_value(0.5),
+        slices: vec![SlvLeverageSlice {
+            time: 0.0,
+            log_moneyness_grid: vec![-0.1, 0.0, 0.1],
+            leverage: vec![Dual::one(); 3],
+        }],
+    };
+    assert!(slv_bad.validate().is_err());
+    assert!(
+        try_price_slv_european_mc(
+            &slv_bad,
+            Dual::from_value(100.0),
+            Dual::from_value(100.0),
+            Dual::from_value(0.02),
+            Dual::from_value(0.0),
+            1.0,
+            16,
+            true,
+            7,
+        )
+        .is_err()
+    );
+
+    // vix.rs
+    let vix_rep = replicate_cboe_vix_index(
+        nan_lane(30.0 / 365.0),
+        Dual::from_value(0.02),
+        Dual::from_value(100.0),
+        &[
+            (Dual::from_value(95.0), Dual::from_value(1.0)),
+            (Dual::from_value(105.0), Dual::from_value(1.0)),
+        ],
+    );
+    assert!(vix_rep.all_lanes_finite() && vix_rep.val == 0.0);
+    let bates = BatesParams {
+        heston: HestonParams {
+            v0: Dual::<1>::from_value(0.04),
+            kappa: Dual::from_value(1.5),
+            theta: Dual::from_value(0.04),
+            sigma_v: Dual::from_value(0.3),
+            rho: Dual::from_value(-0.5),
+        },
+        lambda: Dual::from_value(0.1),
+        mu_j: Dual::from_value(-0.05),
+        sigma_j: Dual::from_value(0.1),
+    };
+    let hb_vix = heston_bates_vix_future_and_option_price(
+        &bates,
+        nan_lane(0.25),
+        30.0 / 365.0,
+        Dual::from_value(0.2),
+        Dual::from_value(0.99),
+    );
+    assert!(hb_vix.vix_future.all_lanes_finite() && hb_vix.vix_future.val == 0.0);
+
+    // qrh_lifted_riccati.rs
+    let qrh_bad = QrhLiftedRiccatiSpec {
+        spot: nan_lane(100.0),
+        ..QrhLiftedRiccatiSpec::<Dual<1>>::default()
+    };
+    assert!(QrhLiftedRiccati::new(&qrh_bad).is_err());
+
+    // rough.rs: singular Jacobian fallback must not bypass non-finite AD lanes
+    let rough_bad = JacquierDeepRoughVolSurrogateSpec {
+        forward: nan_lane(100.0),
+        maturity: Dual::from_value(0.5),
+        initial_var_xi0: Dual::from_value(0.04),
+        hurst_h: Dual::from_value(0.1),
+        vol_of_vol_eta: Dual::from_value(1.0),
+        spot_vol_corr_rho: Dual::from_value(-0.7),
+        target_market_vols_3_strikes: [
+            Dual::from_value(0.25),
+            Dual::from_value(0.20),
+            Dual::from_value(0.22),
+        ],
+        log_moneyness_strikes: [
+            Dual::from_value(-0.1),
+            Dual::from_value(0.0),
+            Dual::from_value(0.1),
+        ],
+    };
+    assert!(
+        std::panic::catch_unwind(|| {
+            evaluate_jacquier_chebyshev_rough_vol_surrogate(&rough_bad)
+        })
+        .is_err()
+    );
+}

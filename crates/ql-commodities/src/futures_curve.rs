@@ -57,27 +57,29 @@ impl<T: Real> CommodityFuturesCurve<T> {
     /// callers concise while `from_futures_pillars` remains available for
     /// calibrated seasonal curves.
     pub fn new(times: Vec<f64>, market_futures: Vec<T>) -> Result<Self, String> {
-        if times.is_empty()
-            || times.len() != market_futures.len()
-            || times.iter().any(|&t| !t.is_finite() || t < 0.0)
-            || times.windows(2).any(|w| w[1] <= w[0])
-            || market_futures
-                .iter()
-                .any(|f| !f.val().is_finite() || f.val() <= 0.0)
-        {
-            return Err("invalid futures curve pillars".to_string());
-        }
-        let times_t = times.into_iter().map(T::from_f64).collect::<Vec<_>>();
-        Ok(Self::from_futures_pillars(
-            times_t,
-            &market_futures,
-            SeasonalParams {
-                a1: T::zero(),
-                b1: T::zero(),
-                a2: T::zero(),
-                b2: T::zero(),
-            },
-        ))
+        TapeScope::rollback_on_err(|| {
+            if times.is_empty()
+                || times.len() != market_futures.len()
+                || times.iter().any(|&t| !t.is_finite() || t < 0.0)
+                || times.windows(2).any(|w| w[1] <= w[0])
+                || market_futures
+                    .iter()
+                    .any(|f| !f.all_lanes_finite() || f.val() <= 0.0)
+            {
+                return Err("invalid futures curve pillars".to_string());
+            }
+            let times_t = times.into_iter().map(T::from_f64).collect::<Vec<_>>();
+            Ok(Self::from_futures_pillars(
+                times_t,
+                &market_futures,
+                SeasonalParams {
+                    a1: T::zero(),
+                    b1: T::zero(),
+                    a2: T::zero(),
+                    b2: T::zero(),
+                },
+            ))
+        })
     }
 
     pub fn new_typed(times: Vec<f64>, market_futures: Vec<T>) -> Result<Self, CommodityError> {
@@ -109,8 +111,11 @@ impl<T: Real> CommodityFuturesCurve<T> {
         }
     }
     pub fn futures_price(&self, t: T) -> T {
+        if !t.all_lanes_finite() {
+            return T::from_f64(f64::NAN);
+        }
         let finite_or_nan = |x: T| {
-            if x.val().is_finite() {
+            if x.all_lanes_finite() {
                 x
             } else {
                 T::from_f64(f64::NAN)

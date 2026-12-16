@@ -245,3 +245,30 @@ fn absent_fair_rate_and_zero_growth_do_not_require_fabricated_fixings() {
         .is_err()
     );
 }
+
+#[test]
+fn dated_zciis_price_err_rolls_back_tape_scope() {
+    use ql_ad::{TapeScope, TapeVar};
+    let idx = MonthlyCpiIndex::us_cpi();
+    let h = MonthlyCpiHistory::empty(&idx);
+    let now = d(2024, 3, 15);
+    let sw = DatedZciis::resolve(idx, terms(true, ZciisSide::PayFixed, Flat, true)).unwrap();
+    let guard = TapeScope::guard();
+    let disc = FlatForwardCurve::new(now, TapeScope::with_active(|t| t.input(0.03)));
+    let bad_rate = TapeScope::with_active(|t| t.input(1e308));
+    let len_before = TapeScope::with_active(|t| t.len());
+    let err = sw.price(
+        now,
+        &h,
+        &disc,
+        &Dc::Act365Fixed,
+        SwapValuationDates::at(now),
+        bad_rate,
+        |_| Ok::<TapeVar, E>(TapeVar::from_f64(100.0)),
+    );
+    assert!(err.is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}

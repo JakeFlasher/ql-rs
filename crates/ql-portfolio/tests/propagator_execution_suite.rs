@@ -1078,3 +1078,200 @@ fn input_validation_guards_reject_nonfinite_and_invalid_domains() {
         PropagatorExecutionError::InvalidInput
     );
 }
+
+#[test]
+fn glft_long_horizon_normalized_cole_hopf_derivatives_match_fd() {
+    use ql_ad::{Dual2, TapeScope, TapeVar};
+
+    let make_f64 = |horizon: f64, gamma: f64, sigma: f64| {
+        solve_glft_spectral_market_making(&GlftSpectralSpec {
+            max_inventory_q: 5,
+            risk_aversion_gamma: gamma,
+            volatility_sigma: sigma,
+            arrival_baseline_a: 1.8,
+            fill_decay_k: 1.5,
+            horizon,
+        })
+        .unwrap()
+    };
+
+    // Horizon 600.0 & 2000.0 force normalized cole_hopf_v0 = exp(lam_0(theta)) * v_q(theta).
+    for horizon in [600.0_f64, 2000.0_f64] {
+        let rep = solve_glft_spectral_market_making(&GlftSpectralSpec {
+            max_inventory_q: 5,
+            risk_aversion_gamma: Dual2::<2>::variable(0.1, 1),
+            volatility_sigma: Dual2::from_f64(0.25),
+            arrival_baseline_a: Dual2::from_f64(1.8),
+            fill_decay_k: Dual2::from_f64(1.5),
+            horizon: Dual2::variable(horizon, 0),
+        })
+        .unwrap();
+
+        let h_t = 1e-3;
+        let tp = make_f64(horizon + h_t, 0.1, 0.25);
+        let tm = make_f64(horizon - h_t, 0.1, 0.25);
+        let t0 = make_f64(horizon, 0.1, 0.25);
+
+        let h_g = 1e-5;
+        let gp = make_f64(horizon, 0.1 + h_g, 0.25);
+        let gm = make_f64(horizon, 0.1 - h_g, 0.25);
+        let tpgp = make_f64(horizon + h_t, 0.1 + h_g, 0.25);
+        let tpgm = make_f64(horizon + h_t, 0.1 - h_g, 0.25);
+        let tmgp = make_f64(horizon - h_t, 0.1 + h_g, 0.25);
+        let tmgm = make_f64(horizon - h_t, 0.1 - h_g, 0.25);
+
+        for i in 0..rep.cole_hopf_v0.len() {
+            let fd_dt = (tp.cole_hopf_v0[i] - tm.cole_hopf_v0[i]) / (2.0 * h_t);
+            let fd_dg = (gp.cole_hopf_v0[i] - gm.cole_hopf_v0[i]) / (2.0 * h_g);
+            let fd_d2gg =
+                (gp.cole_hopf_v0[i] - 2.0 * t0.cole_hopf_v0[i] + gm.cole_hopf_v0[i]) / (h_g * h_g);
+            let fd_d2tg = (tpgp.cole_hopf_v0[i] - tpgm.cole_hopf_v0[i] - tmgp.cole_hopf_v0[i]
+                + tmgm.cole_hopf_v0[i])
+                / (4.0 * h_t * h_g);
+            assert!(
+                (rep.cole_hopf_v0[i].d1[0] - fd_dt).abs() < 1e-8 * (1.0 + fd_dt.abs()),
+                "horizon={horizon} idx={i}: d/dT ad={} fd={fd_dt}",
+                rep.cole_hopf_v0[i].d1[0]
+            );
+            assert!(
+                (rep.cole_hopf_v0[i].d1[1] - fd_dg).abs() < 1e-6 * (1.0 + fd_dg.abs()),
+                "horizon={horizon} idx={i}: d/dgamma ad={} fd={fd_dg}",
+                rep.cole_hopf_v0[i].d1[1]
+            );
+            assert!(
+                (rep.cole_hopf_v0[i].d2[1][1] - fd_d2gg).abs() < 1e-4 * (1.0 + fd_d2gg.abs()),
+                "horizon={horizon} idx={i}: d2/dgamma2 ad={} fd={fd_d2gg}",
+                rep.cole_hopf_v0[i].d2[1][1]
+            );
+            assert!(
+                (rep.cole_hopf_v0[i].d2[0][1] - fd_d2tg).abs() < 1e-5 * (1.0 + fd_d2tg.abs()),
+                "horizon={horizon} idx={i}: d2/dT dgamma ad={} fd={fd_d2tg}",
+                rep.cole_hopf_v0[i].d2[0][1]
+            );
+        }
+        // Center inventory q = 0 (index 5) must have near-zero d/dT, never frozen-shift +1.601.
+        assert!(rep.cole_hopf_v0[5].d1[0].abs() < 1e-9);
+    }
+
+    // Verify TapeVar 1st- and 2nd-order parity at horizon = 600.0.
+    let guard = TapeScope::guard_with_hessian();
+    let t_tv = TapeScope::with_active(|t| t.input(600.0));
+    let g_tv = TapeScope::with_active(|t| t.input(0.1));
+    let rep_tv = solve_glft_spectral_market_making(&GlftSpectralSpec {
+        max_inventory_q: 5,
+        risk_aversion_gamma: g_tv,
+        volatility_sigma: TapeVar::from_f64(0.25),
+        arrival_baseline_a: TapeVar::from_f64(1.8),
+        fill_decay_k: TapeVar::from_f64(1.5),
+        horizon: t_tv,
+    })
+    .unwrap();
+    let mut tape = guard.stop().unwrap();
+    let (_, grad, hess) = tape.value_grad_and_hessian(&rep_tv.cole_hopf_v0[5], &[t_tv, g_tv]);
+    tape.clear();
+    let rep_d2 = solve_glft_spectral_market_making(&GlftSpectralSpec {
+        max_inventory_q: 5,
+        risk_aversion_gamma: Dual2::<2>::variable(0.1, 1),
+        volatility_sigma: Dual2::from_f64(0.25),
+        arrival_baseline_a: Dual2::from_f64(1.8),
+        fill_decay_k: Dual2::from_f64(1.5),
+        horizon: Dual2::variable(600.0, 0),
+    })
+    .unwrap();
+    assert!((grad[0] - rep_d2.cole_hopf_v0[5].d1[0]).abs() < 1e-12);
+    assert!((grad[1] - rep_d2.cole_hopf_v0[5].d1[1]).abs() < 1e-12);
+    assert!((hess[1][1] - rep_d2.cole_hopf_v0[5].d2[1][1]).abs() < 1e-10);
+}
+
+#[test]
+fn glft_cole_hopf_primal_parity_near_overflow_boundary() {
+    use ql_ad::{Dual2, TapeScope, TapeVar};
+
+    let base_unit = solve_glft_spectral_market_making(&GlftSpectralSpec {
+        max_inventory_q: 5,
+        risk_aversion_gamma: 0.1_f64,
+        volatility_sigma: 0.25,
+        arrival_baseline_a: 1.8,
+        fill_decay_k: 1.5,
+        horizon: 1.0,
+    })
+    .unwrap();
+    let mu0 = base_unit.generator_eigenvalues[0];
+    assert!(mu0 < 0.0);
+
+    // At -lam_min = 699.9, exp(699.9) fits in f64 but 2nd derivatives would overflow f64;
+    // the pure-primal 500.0 headroom threshold guarantees f64, Dual2, and TapeVar stay on
+    // the exact same primal branch with finite matching gradients and Hessians.
+    for target_exp in [490.0_f64, 699.9_f64] {
+        let horizon = -target_exp / mu0;
+        let rep_f64 = solve_glft_spectral_market_making(&GlftSpectralSpec {
+            max_inventory_q: 5,
+            risk_aversion_gamma: 0.1_f64,
+            volatility_sigma: 0.25,
+            arrival_baseline_a: 1.8,
+            fill_decay_k: 1.5,
+            horizon,
+        })
+        .unwrap();
+        let rep_d2 = solve_glft_spectral_market_making(&GlftSpectralSpec {
+            max_inventory_q: 5,
+            risk_aversion_gamma: Dual2::<2>::variable(0.1, 1),
+            volatility_sigma: Dual2::from_f64(0.25),
+            arrival_baseline_a: Dual2::from_f64(1.8),
+            fill_decay_k: Dual2::from_f64(1.5),
+            horizon: Dual2::variable(horizon, 0),
+        })
+        .unwrap();
+
+        let guard = TapeScope::guard_with_hessian();
+        let t_tv = TapeScope::with_active(|t| t.input(horizon));
+        let g_tv = TapeScope::with_active(|t| t.input(0.1));
+        let rep_tv = solve_glft_spectral_market_making(&GlftSpectralSpec {
+            max_inventory_q: 5,
+            risk_aversion_gamma: g_tv,
+            volatility_sigma: TapeVar::from_f64(0.25),
+            arrival_baseline_a: TapeVar::from_f64(1.8),
+            fill_decay_k: TapeVar::from_f64(1.5),
+            horizon: t_tv,
+        })
+        .unwrap();
+        let mut tape = guard.stop().unwrap();
+        let (tv_val, tv_grad, tv_hess) =
+            tape.value_grad_and_hessian(&rep_tv.cole_hopf_v0[5], &[t_tv, g_tv]);
+        tape.clear();
+
+        for i in 0..rep_f64.cole_hopf_v0.len() {
+            let f_v = rep_f64.cole_hopf_v0[i];
+            let d_v = rep_d2.cole_hopf_v0[i];
+            let t_v = rep_tv.cole_hopf_v0[i].val();
+            assert!(d_v.all_lanes_finite());
+            assert!(
+                (d_v.val - f_v).abs() <= 1e-13 * f_v.abs().max(1.0),
+                "target_exp={target_exp} idx={i}: Dual2 primal {} != f64 {f_v}",
+                d_v.val
+            );
+            assert!(
+                (t_v - f_v).abs() <= 1e-13 * f_v.abs().max(1.0),
+                "target_exp={target_exp} idx={i}: TapeVar primal {t_v} != f64 {f_v}"
+            );
+        }
+        assert!(
+            (tv_val - rep_f64.cole_hopf_v0[5]).abs()
+                <= 1e-13 * rep_f64.cole_hopf_v0[5].abs().max(1.0)
+        );
+        for a in 0..2 {
+            assert!(tv_grad[a].is_finite());
+            assert!(
+                (tv_grad[a] - rep_d2.cole_hopf_v0[5].d1[a]).abs()
+                    <= 1e-11 * rep_d2.cole_hopf_v0[5].d1[a].abs().max(1.0)
+            );
+            for b in 0..2 {
+                assert!(tv_hess[a][b].is_finite());
+                assert!(
+                    (tv_hess[a][b] - rep_d2.cole_hopf_v0[5].d2[a][b]).abs()
+                        <= 1e-10 * rep_d2.cole_hopf_v0[5].d2[a][b].abs().max(1.0)
+                );
+            }
+        }
+    }
+}

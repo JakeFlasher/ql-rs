@@ -24,6 +24,8 @@ pub struct MotSuperReplicationIftReport<T: Real = f64> {
 
 mod forward_start;
 pub use forward_start::*;
+pub mod kkt_qp;
+pub use kkt_qp::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdError {
@@ -335,133 +337,136 @@ fn riv_val<T: Real>(s: &PenmanDamodaranResidualIncomeIerpSpec<T>, re: T) -> (T, 
 pub fn try_solve_penman_damodaran_riv_aeg_and_implied_erp_ift<T: Real>(
     s: &PenmanDamodaranResidualIncomeIerpSpec<T>,
 ) -> Result<PenmanDamodaranResidualIncomeIerpReport<T>, &'static str> {
-    let fields = [
-        s.initial_book_value,
-        s.terminal_roe,
-        s.terminal_growth_rate,
-        s.risk_free_rate,
-        s.equity_beta,
-        s.observed_market_price,
-    ];
-    if fields
+    crate::TapeScope::rollback_on_err(|| {
+        let fields = [
+            s.initial_book_value,
+            s.terminal_roe,
+            s.terminal_growth_rate,
+            s.risk_free_rate,
+            s.equity_beta,
+            s.observed_market_price,
+        ];
+        if fields
+            .iter()
+            .chain(&s.forecast_roe_schedule)
+            .chain(&s.payout_ratio_schedule)
+            .any(|x| !x.all_lanes_finite())
+            || s.equity_beta.val() == 0.0
+            || s.terminal_growth_rate.val() <= -1.0
+            || s.initial_book_value.val() <= 0.0
+            || s.observed_market_price.val() <= 0.0
+            || s.forecast_roe_schedule.len() != s.payout_ratio_schedule.len()
+        {
+            return Err("invalid or unidentifiable residual-income inputs");
+        }
+        let scalar = PenmanDamodaranResidualIncomeIerpSpec {
+            initial_book_value: s.initial_book_value.val(),
+            forecast_roe_schedule: s.forecast_roe_schedule.iter().map(|x| x.val()).collect(),
+            payout_ratio_schedule: s.payout_ratio_schedule.iter().map(|x| x.val()).collect(),
+            terminal_roe: s.terminal_roe.val(),
+            terminal_growth_rate: s.terminal_growth_rate.val(),
+            risk_free_rate: s.risk_free_rate.val(),
+            equity_beta: s.equity_beta.val(),
+            observed_market_price: s.observed_market_price.val(),
+        };
+        let residual = |r| riv_val(&scalar, r).0 - scalar.observed_market_price;
+        let mut lo = scalar.terminal_growth_rate.max(-1.0) + 1e-10;
+        let mut hi = (lo + 1.0).max(0.25);
+        let flo = residual(lo);
+        for _ in 0..64 {
+            if residual(hi).is_finite() && residual(hi).is_sign_positive() != flo.is_sign_positive()
+            {
+                break;
+            }
+            hi = 2.0 * hi + 1.0;
+        }
+        if !flo.is_finite()
+            || !residual(hi).is_finite()
+            || residual(hi).is_sign_positive() == flo.is_sign_positive()
+        {
+            return Err("residual-income root is not bracketed");
+        }
+        for _ in 0..100 {
+            let mid = lo + (hi - lo) * 0.5;
+            if mid == lo || mid == hi {
+                break;
+            }
+            let f = residual(mid);
+            if !f.is_finite() {
+                return Err("non-finite residual-income residual");
+            }
+            if f.is_sign_positive() == flo.is_sign_positive() {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let root = lo + (hi - lo) * 0.5;
+        let jet_spec = PenmanDamodaranResidualIncomeIerpSpec {
+            initial_book_value: crate::Dual2::<1>::from_value(scalar.initial_book_value),
+            forecast_roe_schedule: scalar
+                .forecast_roe_schedule
+                .iter()
+                .copied()
+                .map(crate::Dual2::from_value)
+                .collect(),
+            payout_ratio_schedule: scalar
+                .payout_ratio_schedule
+                .iter()
+                .copied()
+                .map(crate::Dual2::from_value)
+                .collect(),
+            terminal_roe: crate::Dual2::from_value(scalar.terminal_roe),
+            terminal_growth_rate: crate::Dual2::from_value(scalar.terminal_growth_rate),
+            risk_free_rate: crate::Dual2::from_value(scalar.risk_free_rate),
+            equity_beta: crate::Dual2::from_value(scalar.equity_beta),
+            observed_market_price: crate::Dual2::from_value(scalar.observed_market_price),
+        };
+        let curvature = riv_val(&jet_spec, crate::Dual2::variable(root, 0)).0.d2[0][0];
+        if residual(root).abs() > 1e-10 * scalar.observed_market_price.max(1.0) {
+            return Err("residual-income root residual exceeds tolerance");
+        }
+        let slope = riv_val(s, T::from_f64(root)).3;
+        let re = try_ift_lift_1d(
+            root,
+            |r| riv_val(s, r).0 - s.observed_market_price,
+            slope,
+            curvature,
+        )
+        .map_err(|_| "unidentifiable residual-income root")?;
+        let erp = (re - s.risk_free_rate) / s.equity_beta;
+        let (riv, ddm, aeg, dv, dg) = riv_val(s, re);
+        let den = s.equity_beta * dv;
+        let report = PenmanDamodaranResidualIncomeIerpReport {
+            implied_erp: erp,
+            implied_cost_of_equity: re,
+            riv_intrinsic_value: riv,
+            ddm_intrinsic_value: ddm,
+            riv_ddm_clean_surplus_error: (riv - ddm).abs(),
+            ohlson_juettner_aeg_value: aeg,
+            d_ierp_d_market_price: T::one() / den,
+            d_ierp_d_risk_free_rate: -T::one() / s.equity_beta,
+            d_ierp_d_terminal_growth: -dg / den,
+        };
+        if [
+            report.implied_erp,
+            report.implied_cost_of_equity,
+            report.riv_intrinsic_value,
+            report.ddm_intrinsic_value,
+            report.riv_ddm_clean_surplus_error,
+            report.ohlson_juettner_aeg_value,
+            report.d_ierp_d_market_price,
+            report.d_ierp_d_risk_free_rate,
+            report.d_ierp_d_terminal_growth,
+        ]
         .iter()
-        .chain(&s.forecast_roe_schedule)
-        .chain(&s.payout_ratio_schedule)
         .any(|x| !x.all_lanes_finite())
-        || s.equity_beta.val() == 0.0
-        || s.terminal_growth_rate.val() <= -1.0
-        || s.initial_book_value.val() <= 0.0
-        || s.observed_market_price.val() <= 0.0
-        || s.forecast_roe_schedule.len() != s.payout_ratio_schedule.len()
-    {
-        return Err("invalid or unidentifiable residual-income inputs");
-    }
-    let scalar = PenmanDamodaranResidualIncomeIerpSpec {
-        initial_book_value: s.initial_book_value.val(),
-        forecast_roe_schedule: s.forecast_roe_schedule.iter().map(|x| x.val()).collect(),
-        payout_ratio_schedule: s.payout_ratio_schedule.iter().map(|x| x.val()).collect(),
-        terminal_roe: s.terminal_roe.val(),
-        terminal_growth_rate: s.terminal_growth_rate.val(),
-        risk_free_rate: s.risk_free_rate.val(),
-        equity_beta: s.equity_beta.val(),
-        observed_market_price: s.observed_market_price.val(),
-    };
-    let residual = |r| riv_val(&scalar, r).0 - scalar.observed_market_price;
-    let mut lo = scalar.terminal_growth_rate.max(-1.0) + 1e-10;
-    let mut hi = (lo + 1.0).max(0.25);
-    let flo = residual(lo);
-    for _ in 0..64 {
-        if residual(hi).is_finite() && residual(hi).is_sign_positive() != flo.is_sign_positive() {
-            break;
-        }
-        hi = 2.0 * hi + 1.0;
-    }
-    if !flo.is_finite()
-        || !residual(hi).is_finite()
-        || residual(hi).is_sign_positive() == flo.is_sign_positive()
-    {
-        return Err("residual-income root is not bracketed");
-    }
-    for _ in 0..100 {
-        let mid = lo + (hi - lo) * 0.5;
-        if mid == lo || mid == hi {
-            break;
-        }
-        let f = residual(mid);
-        if !f.is_finite() {
-            return Err("non-finite residual-income residual");
-        }
-        if f.is_sign_positive() == flo.is_sign_positive() {
-            lo = mid;
+        {
+            Err("non-finite residual-income valuation")
         } else {
-            hi = mid;
+            Ok(report)
         }
-    }
-    let root = lo + (hi - lo) * 0.5;
-    let jet_spec = PenmanDamodaranResidualIncomeIerpSpec {
-        initial_book_value: crate::Dual2::<1>::from_value(scalar.initial_book_value),
-        forecast_roe_schedule: scalar
-            .forecast_roe_schedule
-            .iter()
-            .copied()
-            .map(crate::Dual2::from_value)
-            .collect(),
-        payout_ratio_schedule: scalar
-            .payout_ratio_schedule
-            .iter()
-            .copied()
-            .map(crate::Dual2::from_value)
-            .collect(),
-        terminal_roe: crate::Dual2::from_value(scalar.terminal_roe),
-        terminal_growth_rate: crate::Dual2::from_value(scalar.terminal_growth_rate),
-        risk_free_rate: crate::Dual2::from_value(scalar.risk_free_rate),
-        equity_beta: crate::Dual2::from_value(scalar.equity_beta),
-        observed_market_price: crate::Dual2::from_value(scalar.observed_market_price),
-    };
-    let curvature = riv_val(&jet_spec, crate::Dual2::variable(root, 0)).0.d2[0][0];
-    if residual(root).abs() > 1e-10 * scalar.observed_market_price.max(1.0) {
-        return Err("residual-income root residual exceeds tolerance");
-    }
-    let slope = riv_val(s, T::from_f64(root)).3;
-    let re = try_ift_lift_1d(
-        root,
-        |r| riv_val(s, r).0 - s.observed_market_price,
-        slope,
-        curvature,
-    )
-    .map_err(|_| "unidentifiable residual-income root")?;
-    let erp = (re - s.risk_free_rate) / s.equity_beta;
-    let (riv, ddm, aeg, dv, dg) = riv_val(s, re);
-    let den = s.equity_beta * dv;
-    let report = PenmanDamodaranResidualIncomeIerpReport {
-        implied_erp: erp,
-        implied_cost_of_equity: re,
-        riv_intrinsic_value: riv,
-        ddm_intrinsic_value: ddm,
-        riv_ddm_clean_surplus_error: (riv - ddm).abs(),
-        ohlson_juettner_aeg_value: aeg,
-        d_ierp_d_market_price: T::one() / den,
-        d_ierp_d_risk_free_rate: -T::one() / s.equity_beta,
-        d_ierp_d_terminal_growth: -dg / den,
-    };
-    if [
-        report.implied_erp,
-        report.implied_cost_of_equity,
-        report.riv_intrinsic_value,
-        report.ddm_intrinsic_value,
-        report.riv_ddm_clean_surplus_error,
-        report.ohlson_juettner_aeg_value,
-        report.d_ierp_d_market_price,
-        report.d_ierp_d_risk_free_rate,
-        report.d_ierp_d_terminal_growth,
-    ]
-    .iter()
-    .any(|x| !x.all_lanes_finite())
-    {
-        Err("non-finite residual-income valuation")
-    } else {
-        Ok(report)
-    }
+    })
 }
 
 pub fn solve_penman_damodaran_riv_aeg_and_implied_erp_ift<T: Real>(

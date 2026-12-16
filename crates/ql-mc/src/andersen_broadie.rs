@@ -48,23 +48,23 @@ impl AmcEngine {
         let e_drift = drift_dt.exp();
         let rng = crate::PhiloxRng::new(self.seed.wrapping_add(2_000_000));
         let inner = crate::PhiloxRng::new(self.seed ^ 0x9e37_79b9_7f4a_7c15);
+        let initial_ex = if is_call {
+            (spot - strike).max_val(T::zero())
+        } else {
+            (strike - spot).max_val(T::zero())
+        };
+        let exercise_at_zero =
+            initial_ex.val() > 0.0 && initial_ex.val() >= policy.in_sample_continuation;
         for p in 0..n {
             let mut s = spot;
-            let mut best = T::zero();
-            let mut exercised = false;
+            let mut best = if exercise_at_zero {
+                initial_ex
+            } else {
+                T::zero()
+            };
+            let mut exercised = exercise_at_zero;
             let mut pi = T::zero();
             let mut prev_s = spot;
-            // The pathwise supremum of discounted intrinsic values is a
-            // valid (albeit deliberately conservative) dual upper bound:
-            // every stopping rule is bounded by the supremum on each path.
-            // The previous implementation only updated this before an early
-            // exercise and could therefore report an identically zero upper
-            // bound for an in-the-money policy.
-            let initial_ex = if is_call {
-                (spot - strike).max_val(T::zero())
-            } else {
-                (strike - spot).max_val(T::zero())
-            };
             // The dual supremum includes the initial exercise opportunity.  It
             // is accumulated raw; the lower-bound clamp is applied only to the
             // reported estimate below.
@@ -87,34 +87,32 @@ impl AmcEngine {
                 };
                 let discounted = disc * ex;
                 // Exercise decisions are frozen to the supplied Longstaff--
-                // Schwartz policy.  Evaluate the full Chebyshev basis (not
-                // just the intercept) on primal values while retaining the
-                // AD value of the selected payoff.
-                let eval_cont = |sv: f64| -> f64 {
-                    policy.coeffs.get(k).map_or(f64::NEG_INFINITY, |c| {
-                        if c.is_empty() {
-                            f64::NEG_INFINITY
-                        } else if strike.val().abs() <= 1e-14 {
-                            c[0]
-                        } else {
-                            let x = sv / strike.val() - 1.0;
-                            let mut b0 = 1.0;
-                            let mut b1 = x;
-                            let mut value = c[0] * b0;
-                            if c.len() > 1 {
-                                value += c[1] * b1;
-                            }
-                            for coeff in c.iter().skip(2) {
-                                let b2 = 2.0 * x * b1 - b0;
-                                value += coeff * b2;
-                                b0 = b1;
-                                b1 = b2;
-                            }
-                            value
-                        }
-                    })
+                // Schwartz policy while propagating generic `T` through the
+                // continuation polynomial in both outer and nested terms.
+                let eval_cont_ad = |sv: T| -> Option<T> {
+                    let c = policy.coeffs.get(k)?;
+                    if c.is_empty() {
+                        return None;
+                    }
+                    if strike.val().abs() <= 1e-14 {
+                        return Some(T::from_f64(c[0]));
+                    }
+                    let x = sv / strike - T::one();
+                    let mut b0 = T::one();
+                    let mut b1 = x;
+                    let mut value = T::from_f64(c[0]);
+                    if c.len() > 1 {
+                        value += b1 * c[1];
+                    }
+                    for &coeff in c.iter().skip(2) {
+                        let b2 = x * b1 * 2.0 - b0;
+                        value += b2 * coeff;
+                        b0 = b1;
+                        b1 = b2;
+                    }
+                    Some(value)
                 };
-                let cont = eval_cont(s.val());
+                let cont_ad = eval_cont_ad(s);
                 let mut cond = T::zero();
                 for m in 0..half {
                     let zi = inner.normal4((p as u64) * 1024 + k as u64, m as u32)[0];
@@ -131,16 +129,26 @@ impl AmcEngine {
                         } else {
                             (strike - sn).max_val(T::zero())
                         };
-                        let cn = eval_cont(sn.val());
-                        cond += disc * en.max_val(T::from_f64(cn.max(0.0)));
+                        let vn = match eval_cont_ad(sn) {
+                            Some(cn) => en.max_val(cn.max_val(T::zero())),
+                            None => en,
+                        };
+                        cond += disc * vn;
                     }
                 }
                 cond *= inv_two_half;
-                let v_outer = disc * ex.max_val(T::from_f64(cont.max(0.0)));
+                let v_outer = disc
+                    * match cont_ad {
+                        Some(c) => ex.max_val(c.max_val(T::zero())),
+                        None => ex,
+                    };
                 pi += v_outer - cond;
                 maxv = maxv.max_val(discounted - pi);
                 prev_s = s;
-                if !exercised && (k == steps || (ex.val() > 0.0 && ex.val() >= cont)) {
+                if !exercised
+                    && (k == steps
+                        || (ex.val() > 0.0 && cont_ad.is_some_and(|c| ex.val() >= c.val())))
+                {
                     best = discounted;
                     exercised = true;
                 }

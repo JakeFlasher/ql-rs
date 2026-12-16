@@ -274,4 +274,45 @@ fn rejects_invalid_fixings_and_nonfinite_lanes() {
     let mut past = Dual::from_value(99.);
     past.d[0] = f64::NAN;
     assert!(price(&[past], &[], t, Dual::from_value(1.), Call).is_err());
+
+    // Out-of-order schedule error must leave active ArenaTape unmodified.
+    let guard = ql_ad::TapeScope::guard();
+    let (p0, f1, v1, f2, v2, ft, vt, df) = ql_ad::TapeScope::with_active(|tape| {
+        (
+            tape.input(98.0),
+            tape.input(101.0),
+            tape.input(0.02),
+            tape.input(102.0),
+            tape.input(0.03),
+            tape.input(103.0),
+            tape.input(0.04),
+            tape.input(0.97),
+        )
+    });
+    let before = ql_ad::TapeScope::with_active(|tape| tape.len());
+    let err = price(
+        &[p0],
+        &[
+            Point {
+                time: 0.7,
+                forward: f1,
+                total_variance: v1,
+            },
+            Point {
+                time: 0.5,
+                forward: f2,
+                total_variance: v2,
+            },
+        ],
+        Point {
+            time: 1.0,
+            forward: ft,
+            total_variance: vt,
+        },
+        df,
+        Call,
+    );
+    assert_eq!(err, Err(GeometricAsianError::InvalidSchedule));
+    assert_eq!(ql_ad::TapeScope::with_active(|tape| tape.len()), before);
+    drop(guard.stop());
 }

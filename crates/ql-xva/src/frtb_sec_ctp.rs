@@ -5,7 +5,7 @@
 //! IEEE-754 interval enclosures.
 
 use crate::frtb_sbm_qccp::exact_quotient;
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -377,6 +377,17 @@ pub fn compute_sec_tranche_supervisory_p_irba<T: Real>(
 /// Evaluates the statutory Basel III `CRE40–CRE44` banking-book risk weight (`[0.10, 12.5]`)
 /// and `MAR22.33` / `MAR22.43` DRC fractional risk weight (`[0.008, 1.0]`) for a tranche `[A, D]`.
 pub fn compute_sec_tranche_risk_weight<T: Real>(
+    attachment: T,
+    detachment: T,
+    maturity_years: T,
+    approach: &SecTrancheCapitalApproach<T>,
+) -> Result<SecTrancheRiskWeightReport<T>, FrtbSecCtpError> {
+    TapeScope::rollback_on_err(|| {
+        compute_sec_tranche_risk_weight_inner(attachment, detachment, maturity_years, approach)
+    })
+}
+
+fn compute_sec_tranche_risk_weight_inner<T: Real>(
     attachment: T,
     detachment: T,
     maturity_years: T,
@@ -943,13 +954,20 @@ pub struct FrtbSecNonCtpDrcReport<T: Real = f64> {
 pub fn try_compute_frtb_sec_non_ctp_drc<T: Real>(
     spec: &FrtbSecNonCtpDrcSpec<T>,
 ) -> Result<FrtbSecNonCtpDrcReport<T>, FrtbSecCtpError> {
+    TapeScope::rollback_on_err(|| try_compute_frtb_sec_non_ctp_drc_inner(spec))
+}
+
+fn try_compute_frtb_sec_non_ctp_drc_inner<T: Real>(
+    spec: &FrtbSecNonCtpDrcSpec<T>,
+) -> Result<FrtbSecNonCtpDrcReport<T>, FrtbSecCtpError> {
     let mut seen_ids = BTreeSet::new();
+    let mut pool_buckets: BTreeMap<&str, u8> = BTreeMap::new();
     let mut rw_reports = Vec::with_capacity(spec.positions.len());
     let mut w_mats = Vec::with_capacity(spec.positions.len());
     let mut eff_notionals = Vec::with_capacity(spec.positions.len());
     let mut gross_scaled_jtds = Vec::with_capacity(spec.positions.len());
 
-    // Pool bucket consistency check: positions on the same pool must share a bucket or pool ID.
+    // Pool bucket consistency check: positions sharing a pool_id must belong to the same MAR22.32 bucket.
     for pos in &spec.positions {
         if pos.position_id.trim().is_empty() || !seen_ids.insert(pos.position_id.as_str()) {
             return Err(FrtbSecCtpError::InvalidSupervisoryParameter(format!(
@@ -966,6 +984,14 @@ pub fn try_compute_frtb_sec_non_ctp_drc<T: Real>(
             return Err(FrtbSecCtpError::InvalidBucketId(format!(
                 "SecNonCtp bucket_id must lie in 1..=45, got {}",
                 pos.bucket_id
+            )));
+        }
+        if let Some(prev_bucket) = pool_buckets.insert(pos.pool_id.as_str(), pos.bucket_id)
+            && prev_bucket != pos.bucket_id
+        {
+            return Err(FrtbSecCtpError::InvalidBucketId(format!(
+                "conflicting bucket_id {} vs {} for pool_id '{}'",
+                prev_bucket, pos.bucket_id, pos.pool_id
             )));
         }
         if !pos.pool_notional.all_lanes_finite()
@@ -1236,6 +1262,12 @@ pub struct FrtbCtpDrcReport<T: Real = f64> {
 /// capital-structure index replication offsetting (`MAR22.40–41`), single portfolio-wide
 /// `HBR_CTP`, and the statutory `0.5` negative-bucket floor (`MAR22.44–45`).
 pub fn try_compute_frtb_ctp_drc<T: Real>(
+    spec: &FrtbCtpDrcSpec<T>,
+) -> Result<FrtbCtpDrcReport<T>, FrtbSecCtpError> {
+    TapeScope::rollback_on_err(|| try_compute_frtb_ctp_drc_inner(spec))
+}
+
+fn try_compute_frtb_ctp_drc_inner<T: Real>(
     spec: &FrtbCtpDrcSpec<T>,
 ) -> Result<FrtbCtpDrcReport<T>, FrtbSecCtpError> {
     let mut seen_ids = BTreeSet::new();
@@ -2336,6 +2368,12 @@ fn eval_sec_sbm_scenario<T: Real>(
 pub fn try_compute_frtb_sec_sbm<T: Real>(
     spec: &FrtbSecSbmSpec<T>,
 ) -> Result<FrtbSecSbmReport<T>, FrtbSecCtpError> {
+    TapeScope::rollback_on_err(|| try_compute_frtb_sec_sbm_inner(spec))
+}
+
+fn try_compute_frtb_sec_sbm_inner<T: Real>(
+    spec: &FrtbSecSbmSpec<T>,
+) -> Result<FrtbSecSbmReport<T>, FrtbSecCtpError> {
     let inter_mat = validate_sec_sbm_spec(spec)?;
     let low = eval_sec_sbm_scenario(spec, &inter_mat, 0.75);
     let medium = eval_sec_sbm_scenario(spec, &inter_mat, 1.0);
@@ -2443,6 +2481,17 @@ fn lift_approach<T: Real>(app: &SecTrancheCapitalApproach<f64>) -> SecTrancheCap
 /// (generic over `T: Real` so `f64` leaf evaluation and `Dual` / `Dual2` winner sensitivities
 /// share the identical mathematical model).
 pub fn evaluate_ctp_drc_and_sbm_at_lots<T: Real>(
+    base_drc: &FrtbCtpDrcSpec<T>,
+    base_sbm: &FrtbSecSbmSpec<T>,
+    hedge_specs: &[FrtbCtpHedgeLotSpec],
+    lots: &[T],
+) -> Result<(FrtbCtpDrcReport<T>, FrtbSecSbmReport<T>), FrtbSecCtpError> {
+    TapeScope::rollback_on_err(|| {
+        evaluate_ctp_drc_and_sbm_at_lots_inner(base_drc, base_sbm, hedge_specs, lots)
+    })
+}
+
+fn evaluate_ctp_drc_and_sbm_at_lots_inner<T: Real>(
     base_drc: &FrtbCtpDrcSpec<T>,
     base_sbm: &FrtbSecSbmSpec<T>,
     hedge_specs: &[FrtbCtpHedgeLotSpec],

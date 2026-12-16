@@ -39,4 +39,155 @@ fn invalid_mbs_terms_are_rejected() {
     let mut s = fixture();
     s.principal = -1.0;
     assert!(try_price_mbs_cmo_path_oas(&s).is_err());
+
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    let s_nan = MbsPathOasSpec {
+        principal: Dual::<1>::from_value(1_000_000.0),
+        coupon: Dual::from_value(0.04),
+        periods: 12,
+        dt: Dual::from_value(1.0 / 12.0),
+        base_rate: Dual::from_value(0.03),
+        volatility: Dual::from_value(0.01),
+        burnout: Dual::from_value(2.0),
+        tranche_targets: vec![Dual::from_value(500_000.0)],
+        classes: vec![CmoClass::Pac],
+        oas: Dual {
+            val: 0.001,
+            d: [f64::NAN],
+        },
+    };
+    assert!(try_price_mbs_cmo_path_oas(&s_nan).is_err());
+
+    let guard = TapeScope::guard();
+    let oas_tv = TapeScope::with_active(|t| t.input(-1000.0));
+    let before = TapeScope::with_active(|t| t.len());
+    let s_tv = MbsPathOasSpec {
+        principal: TapeVar::from_f64(1_000_000.0),
+        coupon: TapeVar::from_f64(0.04),
+        periods: 12,
+        dt: TapeVar::from_f64(1.0 / 12.0),
+        base_rate: TapeVar::from_f64(0.03),
+        volatility: TapeVar::from_f64(0.01),
+        burnout: TapeVar::from_f64(2.0),
+        tranche_targets: vec![TapeVar::from_f64(500_000.0)],
+        classes: vec![CmoClass::Pac],
+        oas: oas_tv,
+    };
+    assert!(try_price_mbs_cmo_path_oas(&s_tv).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
+}
+
+#[test]
+fn solve_mbs_cmo_oas_propagates_ift_derivatives_and_rejects_unsolvable_targets() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_fixed_income::MbsPathOasError;
+
+    let base = MbsPathOasSpec {
+        principal: 100.0,
+        coupon: 0.055,
+        periods: 8,
+        dt: 0.25,
+        base_rate: 0.03,
+        volatility: 0.01,
+        burnout: 1.5,
+        tranche_targets: vec![50.0, 50.0],
+        classes: vec![CmoClass::Pac, CmoClass::Support],
+        oas: 0.004,
+    };
+    let target = try_price_mbs_cmo_path_oas(&base).unwrap().price;
+
+    // 1. Dual<1> sensitivity wrt target_price: d(price)/d(target) == 1 and d(oas)/d(target) matches FD.
+    let spec_d1 = MbsPathOasSpec {
+        principal: Dual::<1>::from_value(base.principal),
+        coupon: Dual::from_value(base.coupon),
+        periods: base.periods,
+        dt: Dual::from_value(base.dt),
+        base_rate: Dual::from_value(base.base_rate),
+        volatility: Dual::from_value(base.volatility),
+        burnout: Dual::from_value(base.burnout),
+        tranche_targets: vec![Dual::from_value(50.0), Dual::from_value(50.0)],
+        classes: base.classes.clone(),
+        oas: Dual::from_value(0.0), // shifted initial guess
+    };
+    let rep_d1 = solve_mbs_cmo_oas(&spec_d1, Dual::variable(target, 0)).unwrap();
+    assert!((rep_d1.oas.val - 0.004).abs() < 1e-12);
+    assert!((rep_d1.price.d[0] - 1.0).abs() < 1e-12);
+    let eps = 1e-6;
+    let oas_up = solve_mbs_cmo_oas(&base, target + eps).unwrap().oas;
+    let oas_dn = solve_mbs_cmo_oas(&base, target - eps).unwrap().oas;
+    let fd = (oas_up - oas_dn) / (2.0 * eps);
+    assert!(
+        (rep_d1.oas.d[0] - fd).abs() < 1e-8,
+        "AD {} vs FD {fd}",
+        rep_d1.oas.d[0]
+    );
+
+    // 2. Dual2<2> wrt (target_price, coupon): exact 1st & 2nd derivatives including mixed partial.
+    let spec_d2 = MbsPathOasSpec {
+        principal: Dual2::<2>::from_value(base.principal),
+        coupon: Dual2::variable(base.coupon, 1),
+        periods: base.periods,
+        dt: Dual2::from_value(base.dt),
+        base_rate: Dual2::from_value(base.base_rate),
+        volatility: Dual2::from_value(base.volatility),
+        burnout: Dual2::from_value(base.burnout),
+        tranche_targets: vec![Dual2::from_value(50.0), Dual2::from_value(50.0)],
+        classes: base.classes.clone(),
+        oas: Dual2::from_value(0.0),
+    };
+    let rep_d2 = solve_mbs_cmo_oas(&spec_d2, Dual2::variable(target, 0)).unwrap();
+    assert!((rep_d2.price.d1[0] - 1.0).abs() < 1e-12);
+    assert!(rep_d2.price.d1[1].abs() < 1e-12);
+    assert!(rep_d2.price.d2[0][0].abs() < 1e-10);
+    assert!(rep_d2.price.d2[1][1].abs() < 1e-10);
+    let hc = 1e-4;
+    let mut b_up = base.clone();
+    b_up.coupon += hc;
+    let mut b_dn = base.clone();
+    b_dn.coupon -= hc;
+    let o_up = solve_mbs_cmo_oas(&b_up, target).unwrap().oas;
+    let o_dn = solve_mbs_cmo_oas(&b_dn, target).unwrap().oas;
+    let fd_c1 = (o_up - o_dn) / (2.0 * hc);
+    let fd_c2 = (o_up - 2.0 * base.oas + o_dn) / (hc * hc);
+    assert!((rep_d2.oas.d1[1] - fd_c1).abs() < 1e-6);
+    assert!((rep_d2.oas.d2[1][1] - fd_c2).abs() < 1e-4);
+
+    // 3. Invalid negative target and unsolvable zero-principal target return Err (never Ok).
+    assert!(solve_mbs_cmo_oas(&base, -10.0).is_err());
+    let mut zero_prin = base.clone();
+    zero_prin.principal = 0.0;
+    assert_eq!(
+        solve_mbs_cmo_oas(&zero_prin, 10.0),
+        Err(MbsPathOasError::SolverFailed)
+    );
+
+    // 4. TapeVar reverse sensitivity and rollback on error.
+    let guard = TapeScope::guard();
+    let tgt_tv = TapeScope::with_active(|t| t.input(target));
+    let spec_tv = MbsPathOasSpec {
+        principal: TapeVar::from_f64(base.principal),
+        coupon: TapeVar::from_f64(base.coupon),
+        periods: base.periods,
+        dt: TapeVar::from_f64(base.dt),
+        base_rate: TapeVar::from_f64(base.base_rate),
+        volatility: TapeVar::from_f64(base.volatility),
+        burnout: TapeVar::from_f64(base.burnout),
+        tranche_targets: vec![TapeVar::from_f64(50.0), TapeVar::from_f64(50.0)],
+        classes: base.classes.clone(),
+        oas: TapeVar::from_f64(0.0),
+    };
+    let rep_tv = solve_mbs_cmo_oas(&spec_tv, tgt_tv).unwrap();
+    let grad = TapeScope::gradient_from(rep_tv.oas).gradient(tgt_tv);
+    assert!((grad - fd).abs() < 1e-8);
+
+    let before = TapeScope::with_active(|t| t.len());
+    let mut bad_tv = spec_tv;
+    bad_tv.principal = TapeVar::from_f64(0.0);
+    assert_eq!(
+        solve_mbs_cmo_oas(&bad_tv, tgt_tv),
+        Err(MbsPathOasError::SolverFailed)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
 }

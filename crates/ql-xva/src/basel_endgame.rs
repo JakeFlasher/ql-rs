@@ -1,5 +1,5 @@
 //! Consolidated Basel III Endgame Pillar-1 ratios.
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use std::fmt;
 #[derive(Clone, Debug, PartialEq)]
 pub enum BaselEndgameError {
@@ -118,22 +118,54 @@ pub fn hqla_minimax<T: Real>(b: [T; 4]) -> (T, BaselEndgameBranch) {
 pub fn try_evaluate_basel_endgame<T: Real>(
     s: &BaselEndgameSpec<T>,
 ) -> Result<BaselEndgameReport<T>, BaselEndgameError> {
-    let v = [
+    TapeScope::rollback_on_err(|| try_evaluate_basel_endgame_inner(s))
+}
+
+fn try_evaluate_basel_endgame_inner<T: Real>(
+    s: &BaselEndgameSpec<T>,
+) -> Result<BaselEndgameReport<T>, BaselEndgameError> {
+    let all_inputs = [
         s.rwa_standard,
         s.rwa_model,
         s.tier1_capital,
         s.total_exposure,
+        s.hqla_level1,
+        s.hqla_level2a,
+        s.hqla_level2b,
         s.outflows,
         s.inflows,
         s.asf,
         s.rsf,
+        s.derivative_liability,
+        s.derivative_asset,
+        s.collateral_vm,
+        s.pfe,
         s.floor,
         s.leverage_min,
-        s.derivative_asset,
-        s.derivative_liability,
     ];
-    if v.iter().any(|x| !x.val().is_finite() || x.val() < 0.0) {
+    if all_inputs.iter().any(|x| !x.all_lanes_finite()) {
         return Err(BaselEndgameError::NonFinite);
+    }
+    let non_negative = [
+        s.rwa_standard,
+        s.rwa_model,
+        s.tier1_capital,
+        s.total_exposure,
+        s.hqla_level1,
+        s.hqla_level2a,
+        s.hqla_level2b,
+        s.outflows,
+        s.inflows,
+        s.asf,
+        s.rsf,
+        s.derivative_liability,
+        s.derivative_asset,
+        s.pfe,
+        s.floor,
+        s.leverage_min,
+    ];
+    if non_negative.iter().any(|x| x.val() < 0.0) {
+        return Err(BaselEndgameError::InvalidInput("negative balance or rate"));
     }
     let floor = s.floor.max_val(T::zero()).min_val(T::one());
     let rwa_floor = s.rwa_model.max_val(s.rwa_standard * floor);
@@ -163,6 +195,21 @@ pub fn try_evaluate_basel_endgame<T: Real>(
     } else {
         T::zero()
     };
+    let capital_requirement = rwa_floor * 0.08 + deficit;
+    let outputs = [
+        rwa_floor,
+        lev,
+        deficit,
+        hqla,
+        lcr,
+        nsfr,
+        nsfr_asset,
+        nsfr_liability,
+        capital_requirement,
+    ];
+    if outputs.iter().any(|x| !x.all_lanes_finite()) {
+        return Err(BaselEndgameError::NonFinite);
+    }
     Ok(BaselEndgameReport {
         rwa_floor,
         output_floor_binding: s.rwa_model < s.rwa_standard * floor,
@@ -173,7 +220,7 @@ pub fn try_evaluate_basel_endgame<T: Real>(
         nsfr,
         nsfr_asset,
         nsfr_liability,
-        capital_requirement: rwa_floor * 0.08 + deficit,
+        capital_requirement,
         branch,
     })
 }

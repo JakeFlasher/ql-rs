@@ -820,62 +820,64 @@ pub fn qd_plus_put_exercise_boundary_at_tau(
     tau: f64,
     config: QdPlusConfig,
 ) -> Result<(usize, f64), QdAmericanError> {
-    config.validate()?;
-    if ![spot, strike, rate, div_yield, vol, expiry, tau]
-        .iter()
-        .all(|x| x.is_finite())
-        || spot < 0.0
-        || strike < 0.0
-        || vol < 0.0
-        || expiry < 0.0
-        || tau < 0.0
-    {
-        return Err(QdAmericanError::InvalidInput(
-            "non-finite or negative parameters in qd_plus_put_exercise_boundary_at_tau",
-        ));
-    }
-    let x_max = qd_put_x_max(strike, rate, div_yield)?;
-    if tau < f64::EPSILON || x_max == 0.0 || strike == 0.0 || vol == 0.0 {
-        return Ok((0, x_max));
-    }
-    let eval = QdPlusEvalF64::new(spot, strike, rate, div_yield, vol, tau, x_max);
-    let max_iter = config.effective_max_iter();
-    let root = match config.solver_type {
-        QdSolverType::Brent => solve_brent_qd(&eval, config.eps, spot, max_iter, None)?,
-        QdSolverType::Newton => solve_newton_qd(&eval, config.eps, spot, max_iter, None)?,
-        QdSolverType::Ridder => solve_ridder_qd(&eval, config.eps, spot, max_iter, None)?,
-        QdSolverType::Halley | QdSolverType::SuperHalley => {
-            let mut x = eval.x_max;
-            let mut fx;
-            let mut converged;
-            loop {
-                let x_old = x;
-                fx = eval.value(x);
-                let f_prime = eval.derivative(x);
-                let lf = fx * eval.second_derivative(x) / (f_prime * f_prime);
-                let step = if config.solver_type == QdSolverType::Halley {
-                    1.0 / (1.0 - 0.5 * lf) * fx / f_prime
-                } else {
-                    (1.0 + 0.5 * lf / (1.0 - lf)) * fx / f_prime
-                };
-                if step.is_finite() {
-                    x = eval.x_min.max(x - step);
-                } else {
-                    converged = false;
-                    break;
-                }
-                converged = (x - x_old).abs() < 0.5 * config.eps;
-                if converged || eval.evaluations.get() >= max_iter {
-                    break;
-                }
-            }
-            if !converged && !close_ql(fx.abs(), 0.0) {
-                x = solve_brent_qd(&eval, config.eps, spot, 10 * max_iter, Some(x))?;
-            }
-            x
+    ql_ad::TapeScope::rollback_on_err(|| {
+        config.validate()?;
+        if ![spot, strike, rate, div_yield, vol, expiry, tau]
+            .iter()
+            .all(|x| x.is_finite())
+            || spot < 0.0
+            || strike < 0.0
+            || vol < 0.0
+            || expiry < 0.0
+            || tau < 0.0
+        {
+            return Err(QdAmericanError::InvalidInput(
+                "non-finite or negative parameters in qd_plus_put_exercise_boundary_at_tau",
+            ));
         }
-    };
-    Ok((eval.evaluations.get(), root))
+        let x_max = qd_put_x_max(strike, rate, div_yield)?;
+        if tau < f64::EPSILON || x_max == 0.0 || strike == 0.0 || vol == 0.0 {
+            return Ok((0, x_max));
+        }
+        let eval = QdPlusEvalF64::new(spot, strike, rate, div_yield, vol, tau, x_max);
+        let max_iter = config.effective_max_iter();
+        let root = match config.solver_type {
+            QdSolverType::Brent => solve_brent_qd(&eval, config.eps, spot, max_iter, None)?,
+            QdSolverType::Newton => solve_newton_qd(&eval, config.eps, spot, max_iter, None)?,
+            QdSolverType::Ridder => solve_ridder_qd(&eval, config.eps, spot, max_iter, None)?,
+            QdSolverType::Halley | QdSolverType::SuperHalley => {
+                let mut x = eval.x_max;
+                let mut fx;
+                let mut converged;
+                loop {
+                    let x_old = x;
+                    fx = eval.value(x);
+                    let f_prime = eval.derivative(x);
+                    let lf = fx * eval.second_derivative(x) / (f_prime * f_prime);
+                    let step = if config.solver_type == QdSolverType::Halley {
+                        1.0 / (1.0 - 0.5 * lf) * fx / f_prime
+                    } else {
+                        (1.0 + 0.5 * lf / (1.0 - lf)) * fx / f_prime
+                    };
+                    if step.is_finite() {
+                        x = eval.x_min.max(x - step);
+                    } else {
+                        converged = false;
+                        break;
+                    }
+                    converged = (x - x_old).abs() < 0.5 * config.eps;
+                    if converged || eval.evaluations.get() >= max_iter {
+                        break;
+                    }
+                }
+                if !converged && !close_ql(fx.abs(), 0.0) {
+                    x = solve_brent_qd(&eval, config.eps, spot, 10 * max_iter, Some(x))?;
+                }
+                x
+            }
+        };
+        Ok((eval.evaluations.get(), root))
+    })
 }
 
 /// Lifts a converged `f64` QD+ boundary root `root` at time-to-expiry `tau` into `T: Real`
@@ -944,19 +946,8 @@ fn lift_qd_plus_root<T: Real>(root: f64, strike: T, rate: T, div_yield: T, vol: 
 /// Double-exponential (tanh-sinh) quadrature over $u \in [0, 1]$ with endpoint-offset
 /// argument `(u, 1 - u)` so integrands with singularities at $u = 0$ or $u = 1$ suffer
 /// zero subtraction cancellation.
-fn tanh_sinh_unit_interval<T: Real>(
-    eps: f64,
-    f_f64: impl Fn(f64, f64) -> f64,
-    f_ad: impl Fn(f64, f64) -> T,
-) -> T {
+fn tanh_sinh_unit_interval<T: Real>(eps: f64, f_ad: impl Fn(f64, f64) -> T) -> T {
     let tol = eps.clamp(1e-15, 1e-3);
-    let has_ad = T::from_f64(0.0).val().is_nan(); // always false; check via helper below
-    let _ = has_ad;
-    // Record (u, one_minus_u, scaled_weight_unnormalized) at each refinement level so that
-    // once convergence is reached in f64, any active AD lanes evaluate on the exact same rule.
-    // When T = f64, f_ad is not needed if we accumulate directly!
-    // Even simpler: evaluate `f_ad` directly during dyadic refinement because `val()` is O(1)
-    // and T = f64 compiles to a single scalar!
     let half_pi = std::f64::consts::FRAC_PI_2;
     let quarter_pi = 0.25 * std::f64::consts::PI;
     let f_mid = f_ad(0.5, 0.5);
@@ -983,8 +974,6 @@ fn tanh_sinh_unit_interval<T: Real>(
         let pair_l1 = (v_left.val().abs() + v_right.val().abs()) * weight;
         Some((pair_sum, pair_l1))
     };
-
-    let _ = f_f64;
 
     // Level 0: h = 1.0
     let mut j = 1usize;
@@ -1177,26 +1166,22 @@ fn integrate_add_on<T: Real>(
             }
             acc
         }
-        QdQuadratureKind::TanhSinh(eps) => tanh_sinh_unit_interval(
-            eps,
-            |_, _| 0.0,
-            |u, one_minus_u| {
-                add_on_integrand(
-                    expiry,
-                    spot,
-                    strike,
-                    rate,
-                    div_yield,
-                    vol,
-                    xmax,
-                    nodes,
-                    weights,
-                    q_values,
-                    u,
-                    one_minus_u,
-                )
-            },
-        ),
+        QdQuadratureKind::TanhSinh(eps) => tanh_sinh_unit_interval(eps, |u, one_minus_u| {
+            add_on_integrand(
+                expiry,
+                spot,
+                strike,
+                rate,
+                div_yield,
+                vol,
+                xmax,
+                nodes,
+                weights,
+                q_values,
+                u,
+                one_minus_u,
+            )
+        }),
     };
     sqrt_t * integral_u
 }
@@ -1222,73 +1207,103 @@ fn fp_eq_a<T: Real>(
     quad: QdQuadratureKind,
     tau: T,
     b: T,
-) -> (T, T, T, T, T) {
+    compute_deriv: bool,
+) -> (T, T, T, T, T, T, T) {
     let b_at =
         |u_tau: T| eval_put_chebyshev_boundary(xmax, expiry, nodes, weights, q_values, u_tau);
     let sqrt_tau = tau.sqrt();
     let v = vol * sqrt_tau;
     let stv = sqrt_tau / vol;
+    let b_vol2 = b * vol * vol;
 
-    let (k12, k3) = match quad {
+    let (k12, k3, dk12_db, dk3_db) = match quad {
         QdQuadratureKind::Legendre(order) => {
             let rule = gauss_legendre(order);
             let mut acc12 = T::zero();
             let mut acc3 = T::zero();
+            let mut acc12_d = T::zero();
+            let mut acc3_d = T::zero();
             for (&yi, &wi) in rule.nodes().iter().zip(rule.weights().iter()).rev() {
                 let half_1py = 0.5 * (1.0 + yi);
                 let m = tau * (half_1py * half_1py);
                 let b_rem = b_at(tau - m);
                 let (dp, dm) = d_pair(vol, rate, div_yield, m, b / b_rem);
-                acc12 += (div_yield * (tau - m)).exp()
-                    * (tau * half_1py * dp.norm_cdf() + stv * dp.norm_pdf())
-                    * wi;
-                acc3 += stv * (rate * (tau - m)).exp() * dm.norm_pdf() * wi;
+                let df_q = (div_yield * (tau - m)).exp();
+                let df_r = (rate * (tau - m)).exp();
+                let pdf_dp = dp.norm_pdf();
+                let pdf_dm = dm.norm_pdf();
+                acc12 += df_q * (tau * half_1py * dp.norm_cdf() + stv * pdf_dp) * wi;
+                acc3 += stv * df_r * pdf_dm * wi;
+                if compute_deriv {
+                    let scale = wi / half_1py;
+                    acc12_d -= df_q * dm * pdf_dp / b_vol2 * scale;
+                    acc3_d -= df_r * dm * pdf_dm / b_vol2 * scale;
+                }
             }
-            (acc12, acc3)
+            (acc12, acc3, acc12_d, acc3_d)
         }
         QdQuadratureKind::TanhSinh(eps) => {
             // Change variable y = 2*u - 1 in [-1, 1], dy = 2*du, 0.5*(1+y) = u.
-            let k12_val = tanh_sinh_unit_interval(
-                eps,
-                |_, _| 0.0,
-                |u, _| {
-                    let m = tau * (u * u);
-                    let df = (div_yield * (tau - m)).exp();
-                    if u <= 2.5 * f64::EPSILON {
-                        let b_rem = b_at(tau - m);
-                        if close_enough_ql(b.val(), b_rem.val()) {
-                            df * stv * (2.0 * FRAC_1_SQRT_2PI)
-                        } else {
-                            T::zero()
-                        }
+            let k12_val = tanh_sinh_unit_interval(eps, |u, _| {
+                let m = tau * (u * u);
+                let df = (div_yield * (tau - m)).exp();
+                if u <= 2.5 * f64::EPSILON {
+                    let b_rem = b_at(tau - m);
+                    if close_enough_ql(b.val(), b_rem.val()) {
+                        df * stv * (2.0 * FRAC_1_SQRT_2PI)
                     } else {
-                        let b_rem = b_at(tau - m);
-                        let (dp, _) = d_pair(vol, rate, div_yield, m, b / b_rem);
-                        df * (tau * u * dp.norm_cdf() + stv * dp.norm_pdf()) * 2.0
+                        T::zero()
                     }
-                },
-            );
-            let k3_val = tanh_sinh_unit_interval(
-                eps,
-                |_, _| 0.0,
-                |u, _| {
-                    let m = tau * (u * u);
-                    let df = (rate * (tau - m)).exp();
-                    if u <= 2.5 * f64::EPSILON {
-                        let b_rem = b_at(tau - m);
-                        if close_enough_ql(b.val(), b_rem.val()) {
-                            df * stv * (2.0 * FRAC_1_SQRT_2PI)
-                        } else {
-                            T::zero()
-                        }
+                } else {
+                    let b_rem = b_at(tau - m);
+                    let (dp, _) = d_pair(vol, rate, div_yield, m, b / b_rem);
+                    df * (tau * u * dp.norm_cdf() + stv * dp.norm_pdf()) * 2.0
+                }
+            });
+            let k3_val = tanh_sinh_unit_interval(eps, |u, _| {
+                let m = tau * (u * u);
+                let df = (rate * (tau - m)).exp();
+                if u <= 2.5 * f64::EPSILON {
+                    let b_rem = b_at(tau - m);
+                    if close_enough_ql(b.val(), b_rem.val()) {
+                        df * stv * (2.0 * FRAC_1_SQRT_2PI)
                     } else {
+                        T::zero()
+                    }
+                } else {
+                    let b_rem = b_at(tau - m);
+                    let (_, dm) = d_pair(vol, rate, div_yield, m, b / b_rem);
+                    df * stv * dm.norm_pdf() * 2.0
+                }
+            });
+            let (dk12_val, dk3_val) = if compute_deriv {
+                let dk12 = tanh_sinh_unit_interval(eps, |u, _| {
+                    if u <= 2.5 * f64::EPSILON {
+                        T::zero()
+                    } else {
+                        let m = tau * (u * u);
+                        let df = (div_yield * (tau - m)).exp();
+                        let b_rem = b_at(tau - m);
+                        let (dp, dm) = d_pair(vol, rate, div_yield, m, b / b_rem);
+                        -df * dm * dp.norm_pdf() / b_vol2 * (2.0 / u)
+                    }
+                });
+                let dk3 = tanh_sinh_unit_interval(eps, |u, _| {
+                    if u <= 2.5 * f64::EPSILON {
+                        T::zero()
+                    } else {
+                        let m = tau * (u * u);
+                        let df = (rate * (tau - m)).exp();
                         let b_rem = b_at(tau - m);
                         let (_, dm) = d_pair(vol, rate, div_yield, m, b / b_rem);
-                        df * stv * dm.norm_pdf() * 2.0
+                        -df * dm * dm.norm_pdf() / b_vol2 * (2.0 / u)
                     }
-                },
-            );
-            (k12_val, k3_val)
+                });
+                (dk12, dk3)
+            } else {
+                (T::zero(), T::zero())
+            };
+            (k12_val, k3_val, dk12_val, dk3_val)
         }
     };
 
@@ -1298,10 +1313,28 @@ fn fp_eq_a<T: Real>(
     let alpha = strike * (-(rate - div_yield) * tau).exp();
     let fv = alpha * n_num / d_den;
 
-    let b_v2_tau = b * vol * vol * tau;
-    let d_deriv = -dp_k.norm_pdf() * dp_k / b_v2_tau + dp_k.norm_pdf() / (b * v);
-    let n_deriv = -dm_k.norm_pdf() * dm_k / b_v2_tau;
-    (n_num, d_den, fv, n_deriv, d_deriv)
+    let (n_deriv_alo, d_deriv_alo, n_deriv_full, d_deriv_full) = if compute_deriv {
+        let b_v2_tau = b_vol2 * tau;
+        let dd_alo = -dp_k.norm_pdf() * dp_k / b_v2_tau + dp_k.norm_pdf() / (b * v);
+        let nd_alo = -dm_k.norm_pdf() * dm_k / b_v2_tau;
+        (
+            nd_alo,
+            dd_alo,
+            nd_alo + rate * dk3_db,
+            dd_alo + div_yield * dk12_db,
+        )
+    } else {
+        (T::zero(), T::zero(), T::zero(), T::zero())
+    };
+    (
+        n_num,
+        d_den,
+        fv,
+        n_deriv_alo,
+        d_deriv_alo,
+        n_deriv_full,
+        d_deriv_full,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1339,52 +1372,44 @@ fn fp_eq_b<T: Real>(
         }
         QdQuadratureKind::TanhSinh(eps) => {
             // u = s * tau, tau - u = (1 - s) * tau.
-            let ni_unit = tanh_sinh_unit_interval(
-                eps,
-                |_, _| 0.0,
-                |s, one_minus_s| {
-                    let u = tau * s;
-                    let df = (rate * u).exp();
-                    if one_minus_s <= 5.0 * f64::EPSILON {
-                        let b_u = b_at(u);
-                        if close_enough_ql(b.val(), b_u.val()) {
-                            df * 0.5
-                        } else if b.val() < b_u.val() {
-                            T::zero()
-                        } else {
-                            df
-                        }
+            let ni_unit = tanh_sinh_unit_interval(eps, |s, one_minus_s| {
+                let u = tau * s;
+                let df = (rate * u).exp();
+                if one_minus_s <= 5.0 * f64::EPSILON {
+                    let b_u = b_at(u);
+                    if close_enough_ql(b.val(), b_u.val()) {
+                        df * 0.5
+                    } else if b.val() < b_u.val() {
+                        T::zero()
                     } else {
-                        let rem = tau * one_minus_s;
-                        let b_u = b_at(u);
-                        let (_, dm) = d_pair(vol, rate, div_yield, rem, b / b_u);
-                        df * dm.norm_cdf()
+                        df
                     }
-                },
-            );
-            let di_unit = tanh_sinh_unit_interval(
-                eps,
-                |_, _| 0.0,
-                |s, one_minus_s| {
-                    let u = tau * s;
-                    let df = (div_yield * u).exp();
-                    if one_minus_s <= 5.0 * f64::EPSILON {
-                        let b_u = b_at(u);
-                        if close_enough_ql(b.val(), b_u.val()) {
-                            df * 0.5
-                        } else if b.val() < b_u.val() {
-                            T::zero()
-                        } else {
-                            df
-                        }
+                } else {
+                    let rem = tau * one_minus_s;
+                    let b_u = b_at(u);
+                    let (_, dm) = d_pair(vol, rate, div_yield, rem, b / b_u);
+                    df * dm.norm_cdf()
+                }
+            });
+            let di_unit = tanh_sinh_unit_interval(eps, |s, one_minus_s| {
+                let u = tau * s;
+                let df = (div_yield * u).exp();
+                if one_minus_s <= 5.0 * f64::EPSILON {
+                    let b_u = b_at(u);
+                    if close_enough_ql(b.val(), b_u.val()) {
+                        df * 0.5
+                    } else if b.val() < b_u.val() {
+                        T::zero()
                     } else {
-                        let rem = tau * one_minus_s;
-                        let b_u = b_at(u);
-                        let (dp, _) = d_pair(vol, rate, div_yield, rem, b / b_u);
-                        df * dp.norm_cdf()
+                        df
                     }
-                },
-            );
+                } else {
+                    let rem = tau * one_minus_s;
+                    let b_u = b_at(u);
+                    let (dp, _) = d_pair(vol, rate, div_yield, rem, b / b_u);
+                    df * dp.norm_cdf()
+                }
+            });
             (ni_unit * tau, di_unit * tau)
         }
     };
@@ -1588,6 +1613,14 @@ fn price_put_core<T: Real>(
                 &q_values,
                 QdQuadratureKind::TanhSinh(cfg.eps),
             );
+            if !q_values.iter().all(Real::all_lanes_finite)
+                || !boundary_nodes.iter().all(Real::all_lanes_finite)
+                || !add_on.all_lanes_finite()
+            {
+                return Err(QdAmericanError::NumericalFailure(
+                    "non-finite QD+ exercise boundary or early-exercise add-on",
+                ));
+            }
             if add_on.val() <= -10.0 * cfg.eps {
                 return Err(QdAmericanError::NumericalFailure(
                     "negative QD+ early-exercise add-on value",
@@ -1599,6 +1632,11 @@ fn price_put_core<T: Real>(
                 T::zero()
             };
             let price = (euro + eep).max_val(intrinsic);
+            if !price.all_lanes_finite() {
+                return Err(QdAmericanError::NumericalFailure(
+                    "non-finite QD+ American option price",
+                ));
+            }
             let repr = BoundaryRepresentation::PutChebyshev {
                 xmax,
                 expiry,
@@ -1638,6 +1676,7 @@ fn price_put_core<T: Real>(
             };
 
             // 1 Jacobi-Newton iteration
+            let mut stiff_fpa = false;
             {
                 let mut next_q = q_values.clone();
                 next_q[0] = T::zero();
@@ -1648,57 +1687,91 @@ fn price_put_core<T: Real>(
                     }
                     let b =
                         eval_put_chebyshev_boundary(xmax, expiry, &nodes, &weights, &q_values, tau);
-                    let (n_num, d_den, fv, n_deriv, d_deriv) = if use_eq_a {
-                        fp_eq_a(
-                            strike,
-                            rate,
-                            div_yield,
-                            vol,
-                            xmax,
-                            expiry,
-                            &nodes,
-                            &weights,
-                            &q_values,
-                            scheme.fp_quad,
-                            tau,
-                            b,
-                        )
+                    let (n_num, d_den, fv, n_deriv, d_deriv, n_deriv_full, d_deriv_full) =
+                        if use_eq_a {
+                            fp_eq_a(
+                                strike,
+                                rate,
+                                div_yield,
+                                vol,
+                                xmax,
+                                expiry,
+                                &nodes,
+                                &weights,
+                                &q_values,
+                                scheme.fp_quad,
+                                tau,
+                                b,
+                                true,
+                            )
+                        } else {
+                            let (n_num, d_den, fv, nd, dd) = fp_eq_b(
+                                strike,
+                                rate,
+                                div_yield,
+                                vol,
+                                xmax,
+                                expiry,
+                                &nodes,
+                                &weights,
+                                &q_values,
+                                scheme.fp_quad,
+                                tau,
+                                b,
+                            );
+                            (n_num, d_den, fv, nd, dd, nd, dd)
+                        };
+                    if !fv.all_lanes_finite() || fv.val() <= 0.0 {
+                        return Err(QdAmericanError::NumericalFailure(
+                            "non-positive or non-finite QD-FP fixed-point iterate",
+                        ));
+                    }
+                    let fv_clamped = fv.min_val(xmax);
+                    let alpha = strike * (-(rate - div_yield) * tau).exp();
+                    let fd_alo = alpha * (n_deriv / d_den - d_deriv * n_num / (d_den * d_den));
+                    let fd_full =
+                        alpha * (n_deriv_full / d_den - d_deriv_full * n_num / (d_den * d_den));
+                    let use_full = use_eq_a
+                        && (!fd_alo.all_lanes_finite()
+                            || fd_alo.val() >= 0.5
+                            || (fd_full.all_lanes_finite() && fd_full.val() < -1.0));
+                    if use_full {
+                        stiff_fpa = true;
+                    }
+                    let fd = if use_full { fd_full } else { fd_alo };
+                    let b_updated = if fd.all_lanes_finite() && fd.val() < 0.5 {
+                        b - (fv - b) / (fd - 1.0)
                     } else {
-                        fp_eq_b(
-                            strike,
-                            rate,
-                            div_yield,
-                            vol,
-                            xmax,
-                            expiry,
-                            &nodes,
-                            &weights,
-                            &q_values,
-                            scheme.fp_quad,
-                            tau,
-                            b,
-                        )
+                        fv_clamped
                     };
-                    let fd = strike
-                        * (-(rate - div_yield) * tau).exp()
-                        * (n_deriv / d_den - d_deriv * n_num / (d_den * d_den));
-                    let b_updated = b - (fv - b) / (fd - 1.0);
-                    let ln_ratio = (b_updated / xmax).ln();
+                    let b_next = if b_updated.all_lanes_finite()
+                        && b_updated.val() > 0.0
+                        && b_updated.val() <= xmax.val()
+                    {
+                        b_updated
+                    } else {
+                        fv_clamped
+                    };
+                    let ln_ratio = (b_next / xmax).ln();
                     next_q[i] = ln_ratio * ln_ratio;
                 }
                 q_values = next_q;
             }
 
-            // m - 1 naive Richardson fixed-point iterations
+            // m - 1 fixed-point iterations (naive Richardson when contractive, damped Jacobi-Newton
+            // when FpA has |F'(b)| > 1 so low-vol nonzero-carry iterates cannot enter a limit cycle).
             for _ in 0..scheme.m.saturating_sub(1) {
                 let mut next_q = q_values.clone();
                 next_q[0] = T::zero();
                 for i in 1..nodes.len() {
                     let tau = tau_nodes[i];
+                    if tau.val() < f64::EPSILON {
+                        continue;
+                    }
                     let b =
                         eval_put_chebyshev_boundary(xmax, expiry, &nodes, &weights, &q_values, tau);
-                    let (_, _, fv, _, _) = if use_eq_a {
-                        fp_eq_a(
+                    let b_next = if use_eq_a && stiff_fpa {
+                        let (n_num, d_den, fv, _, _, n_deriv_full, d_deriv_full) = fp_eq_a(
                             strike,
                             rate,
                             div_yield,
@@ -1711,24 +1784,70 @@ fn price_put_core<T: Real>(
                             scheme.fp_quad,
                             tau,
                             b,
-                        )
+                            true,
+                        );
+                        if !fv.all_lanes_finite() || fv.val() <= 0.0 {
+                            return Err(QdAmericanError::NumericalFailure(
+                                "non-positive or non-finite QD-FP fixed-point iterate",
+                            ));
+                        }
+                        let fv_clamped = fv.min_val(xmax);
+                        let alpha = strike * (-(rate - div_yield) * tau).exp();
+                        let fd =
+                            alpha * (n_deriv_full / d_den - d_deriv_full * n_num / (d_den * d_den));
+                        let cand = if fd.all_lanes_finite() && fd.val() < 0.5 {
+                            b - (fv - b) / (fd - 1.0)
+                        } else {
+                            (b + fv_clamped) * 0.5
+                        };
+                        if cand.all_lanes_finite() && cand.val() > 0.0 && cand.val() <= xmax.val() {
+                            cand
+                        } else {
+                            fv_clamped
+                        }
                     } else {
-                        fp_eq_b(
-                            strike,
-                            rate,
-                            div_yield,
-                            vol,
-                            xmax,
-                            expiry,
-                            &nodes,
-                            &weights,
-                            &q_values,
-                            scheme.fp_quad,
-                            tau,
-                            b,
-                        )
+                        let fv = if use_eq_a {
+                            fp_eq_a(
+                                strike,
+                                rate,
+                                div_yield,
+                                vol,
+                                xmax,
+                                expiry,
+                                &nodes,
+                                &weights,
+                                &q_values,
+                                scheme.fp_quad,
+                                tau,
+                                b,
+                                false,
+                            )
+                            .2
+                        } else {
+                            fp_eq_b(
+                                strike,
+                                rate,
+                                div_yield,
+                                vol,
+                                xmax,
+                                expiry,
+                                &nodes,
+                                &weights,
+                                &q_values,
+                                scheme.fp_quad,
+                                tau,
+                                b,
+                            )
+                            .2
+                        };
+                        if !fv.all_lanes_finite() || fv.val() <= 0.0 {
+                            return Err(QdAmericanError::NumericalFailure(
+                                "non-positive or non-finite QD-FP fixed-point iterate",
+                            ));
+                        }
+                        fv.min_val(xmax)
                     };
-                    let ln_ratio = (fv / xmax).ln();
+                    let ln_ratio = (b_next / xmax).ln();
                     next_q[i] = ln_ratio * ln_ratio;
                 }
                 q_values = next_q;
@@ -1753,12 +1872,34 @@ fn price_put_core<T: Real>(
                 &q_values,
                 scheme.price_quad,
             );
+            let price_eps = match scheme.price_quad {
+                QdQuadratureKind::TanhSinh(eps) => eps,
+                QdQuadratureKind::Legendre(_) => 1e-6,
+            };
+            if !q_values.iter().all(Real::all_lanes_finite)
+                || !boundary_nodes.iter().all(Real::all_lanes_finite)
+                || !add_on.all_lanes_finite()
+            {
+                return Err(QdAmericanError::NumericalFailure(
+                    "non-finite QD-FP exercise boundary or early-exercise add-on",
+                ));
+            }
+            if add_on.val() < -10.0 * price_eps {
+                return Err(QdAmericanError::NumericalFailure(
+                    "negative QD-FP early-exercise add-on value",
+                ));
+            }
             let eep = if add_on.val() > 0.0 {
                 add_on
             } else {
                 T::zero()
             };
             let price = (euro + eep).max_val(intrinsic);
+            if !price.all_lanes_finite() {
+                return Err(QdAmericanError::NumericalFailure(
+                    "non-finite QD-FP American option price",
+                ));
+            }
             let repr = BoundaryRepresentation::PutChebyshev {
                 xmax,
                 expiry,
@@ -1850,6 +1991,11 @@ fn dispatch_qd_american<T: Real>(
     };
     let price = dual_price.max_val(call_intrinsic);
     let eep = (price - euro_call).max_val(T::zero());
+    if !price.all_lanes_finite() || !euro_call.all_lanes_finite() || !eep.all_lanes_finite() {
+        return Err(QdAmericanError::NumericalFailure(
+            "non-finite QD American call option price",
+        ));
+    }
 
     let scale = spec.strike * spec.spot;
     let (call_term, call_bnodes, call_repr) = match dual_repr {
@@ -1939,8 +2085,10 @@ pub fn price_qd_plus_american<T: Real>(
     spec: &QdAmericanSpec<T>,
     config: QdPlusConfig,
 ) -> Result<QdAmericanResult<T>, QdAmericanError> {
-    config.validate()?;
-    dispatch_qd_american(spec, &EngineCore::QdPlus(config))
+    ql_ad::TapeScope::rollback_on_err(|| {
+        config.validate()?;
+        dispatch_qd_american(spec, &EngineCore::QdPlus(config))
+    })
 }
 
 /// Prices a vanilla American call or put using Andersen--Lake (`QdFpAmericanEngine`)
@@ -1951,6 +2099,8 @@ pub fn price_qd_fp_american<T: Real>(
     scheme: QdFpScheme,
     fp_equation: QdFpEquation,
 ) -> Result<QdAmericanResult<T>, QdAmericanError> {
-    let resolved = scheme.resolve()?;
-    dispatch_qd_american(spec, &EngineCore::QdFp(resolved, fp_equation))
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let resolved = scheme.resolve()?;
+        dispatch_qd_american(spec, &EngineCore::QdFp(resolved, fp_equation))
+    })
 }

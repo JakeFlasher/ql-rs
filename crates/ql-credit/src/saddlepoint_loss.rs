@@ -199,7 +199,7 @@ fn cgf_jet_iter<T: Real>(
     let mut k4 = T::zero();
     for (p, w, m) in groups {
         let u = s * w;
-        let q = if u.val() <= 0.0 {
+        let q = if u.val() <= 1.0 {
             let em1 = u.exp_m1();
             k0 += (p * em1).ln_1p() * m;
             let pe = p * (em1 + T::one());
@@ -353,14 +353,16 @@ pub fn find_saddlepoint<T: Real>(
     lgd_weights: &[T],
     target_loss: T,
 ) -> Result<T, CreditError> {
-    if !target_loss.all_lanes_finite() {
-        return Err(CreditError::InvalidInput);
-    }
-    let pool = prepare_pool(cond_probs, lgd_weights)?;
-    let need_ad = T::needs_second_order()
-        || cond_probs.iter().any(|x| x.has_nonzero_derivative_lanes())
-        || lgd_weights.iter().any(|x| x.has_nonzero_derivative_lanes());
-    find_saddlepoint_prepared(&pool, target_loss, need_ad)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !target_loss.all_lanes_finite() {
+            return Err(CreditError::InvalidInput);
+        }
+        let pool = prepare_pool(cond_probs, lgd_weights)?;
+        let need_ad = T::needs_second_order()
+            || cond_probs.iter().any(|x| x.has_nonzero_derivative_lanes())
+            || lgd_weights.iter().any(|x| x.has_nonzero_derivative_lanes());
+        find_saddlepoint_prepared(&pool, target_loss, need_ad)
+    })
 }
 
 fn tail_prepared<T: Real>(
@@ -389,7 +391,7 @@ fn tail_prepared<T: Real>(
     let sigma = c0[1].sqrt();
     let t = s_hat * sigma;
 
-    if t.val().abs() < 1e-2 {
+    if t.val().abs() < 1e-3 {
         let s2 = c0[1];
         let s3 = s2 * sigma;
         let s4 = s2 * s2;
@@ -437,14 +439,16 @@ pub fn conditional_lugannani_rice_tail<T: Real>(
     lgd_weights: &[T],
     loss: T,
 ) -> Result<T, CreditError> {
-    if !loss.all_lanes_finite() {
-        return Err(CreditError::InvalidInput);
-    }
-    let pool = prepare_pool(cond_probs, lgd_weights)?;
-    let need_ad = T::needs_second_order()
-        || cond_probs.iter().any(|x| x.has_nonzero_derivative_lanes())
-        || lgd_weights.iter().any(|x| x.has_nonzero_derivative_lanes());
-    tail_prepared(&pool, loss, need_ad)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !loss.all_lanes_finite() {
+            return Err(CreditError::InvalidInput);
+        }
+        let pool = prepare_pool(cond_probs, lgd_weights)?;
+        let need_ad = T::needs_second_order()
+            || cond_probs.iter().any(|x| x.has_nonzero_derivative_lanes())
+            || lgd_weights.iter().any(|x| x.has_nonzero_derivative_lanes());
+        tail_prepared(&pool, loss, need_ad)
+    })
 }
 
 fn integrate_gl8<T: Real>(
@@ -559,14 +563,16 @@ pub fn conditional_stop_loss<T: Real>(
     lgd_weights: &[T],
     strike: T,
 ) -> Result<T, CreditError> {
-    if !strike.all_lanes_finite() {
-        return Err(CreditError::InvalidInput);
-    }
-    let pool = prepare_pool(cond_probs, lgd_weights)?;
-    let need_ad = T::needs_second_order()
-        || cond_probs.iter().any(|x| x.has_nonzero_derivative_lanes())
-        || lgd_weights.iter().any(|x| x.has_nonzero_derivative_lanes());
-    stop_loss_prepared(&pool, strike, need_ad)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !strike.all_lanes_finite() {
+            return Err(CreditError::InvalidInput);
+        }
+        let pool = prepare_pool(cond_probs, lgd_weights)?;
+        let need_ad = T::needs_second_order()
+            || cond_probs.iter().any(|x| x.has_nonzero_derivative_lanes())
+            || lgd_weights.iter().any(|x| x.has_nonzero_derivative_lanes());
+        stop_loss_prepared(&pool, strike, need_ad)
+    })
 }
 
 fn tranche_loss_prepared<T: Real>(
@@ -599,83 +605,85 @@ impl<T: Real> SaddlePointLossModel<T> {
         issuers: &[SaddlePointIssuer<T>],
         copula: &SaddlePointCopula<T>,
     ) -> Result<Self, CreditError> {
-        if issuers.is_empty() {
-            return Err(CreditError::InvalidInput);
-        }
-        let mut total_notional = T::zero();
-        for iss in issuers {
-            if !iss.notional_weight.all_lanes_finite()
-                || iss.notional_weight.val() <= 0.0
-                || !iss.recovery_rate.all_lanes_finite()
-                || !(0.0..1.0).contains(&iss.recovery_rate.val())
-                || !iss.default_prob.all_lanes_finite()
-                || !(0.0..1.0).contains(&iss.default_prob.val())
-            {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if issuers.is_empty() {
                 return Err(CreditError::InvalidInput);
             }
-            total_notional += iss.notional_weight;
-        }
-        if !total_notional.all_lanes_finite() || total_notional.val() <= 0.0 {
-            return Err(CreditError::InvalidInput);
-        }
-        let mut lgd_weights = Vec::with_capacity(issuers.len());
-        let mut default_probs = Vec::with_capacity(issuers.len());
-        for iss in issuers {
-            let w = (iss.notional_weight / total_notional) * (T::one() - iss.recovery_rate);
-            lgd_weights.push(w);
-            default_probs.push(iss.default_prob);
-        }
-
-        let raw_scenarios = match copula {
-            SaddlePointCopula::Independent => vec![ConditionalScenario {
-                weight: T::one(),
-                cond_probs: default_probs.clone(),
-            }],
-            SaddlePointCopula::Gaussian { loadings } => build_non_mo_scenarios(
-                &default_probs,
-                &FactorCopulaFamily::Gaussian {
-                    loadings: loadings.clone(),
-                },
-            )
-            .map_err(|_| CreditError::InvalidInput)?,
-            SaddlePointCopula::StudentT {
-                loadings,
-                df_market,
-            } => build_non_mo_scenarios(
-                &default_probs,
-                &FactorCopulaFamily::StudentT {
-                    loadings: loadings.clone(),
-                    df_market: *df_market,
-                },
-            )
-            .map_err(|_| CreditError::InvalidInput)?,
-        };
-
-        let mut has_ad_inputs =
-            T::needs_second_order() || lgd_weights.iter().any(|w| w.has_nonzero_derivative_lanes());
-        let mut scenarios = Vec::with_capacity(raw_scenarios.len());
-        for sc in raw_scenarios {
-            if sc.weight.val() < 1e-16 && !sc.weight.has_nonzero_derivative_lanes() {
-                continue;
+            let mut total_notional = T::zero();
+            for iss in issuers {
+                if !iss.notional_weight.all_lanes_finite()
+                    || iss.notional_weight.val() <= 0.0
+                    || !iss.recovery_rate.all_lanes_finite()
+                    || !(0.0..1.0).contains(&iss.recovery_rate.val())
+                    || !iss.default_prob.all_lanes_finite()
+                    || !(0.0..1.0).contains(&iss.default_prob.val())
+                {
+                    return Err(CreditError::InvalidInput);
+                }
+                total_notional += iss.notional_weight;
             }
-            if sc.weight.has_nonzero_derivative_lanes()
-                || sc
-                    .cond_probs
-                    .iter()
-                    .any(|p| p.has_nonzero_derivative_lanes())
-            {
-                has_ad_inputs = true;
+            if !total_notional.all_lanes_finite() || total_notional.val() <= 0.0 {
+                return Err(CreditError::InvalidInput);
             }
-            let prepared = prepare_pool(&sc.cond_probs, &lgd_weights)?;
-            scenarios.push((sc.weight, prepared));
-        }
+            let mut lgd_weights = Vec::with_capacity(issuers.len());
+            let mut default_probs = Vec::with_capacity(issuers.len());
+            for iss in issuers {
+                let w = (iss.notional_weight / total_notional) * (T::one() - iss.recovery_rate);
+                lgd_weights.push(w);
+                default_probs.push(iss.default_prob);
+            }
 
-        Ok(Self {
-            total_notional,
-            lgd_weights,
-            default_probs,
-            scenarios,
-            has_ad_inputs,
+            let raw_scenarios = match copula {
+                SaddlePointCopula::Independent => vec![ConditionalScenario {
+                    weight: T::one(),
+                    cond_probs: default_probs.clone(),
+                }],
+                SaddlePointCopula::Gaussian { loadings } => build_non_mo_scenarios(
+                    &default_probs,
+                    &FactorCopulaFamily::Gaussian {
+                        loadings: loadings.clone(),
+                    },
+                )
+                .map_err(|_| CreditError::InvalidInput)?,
+                SaddlePointCopula::StudentT {
+                    loadings,
+                    df_market,
+                } => build_non_mo_scenarios(
+                    &default_probs,
+                    &FactorCopulaFamily::StudentT {
+                        loadings: loadings.clone(),
+                        df_market: *df_market,
+                    },
+                )
+                .map_err(|_| CreditError::InvalidInput)?,
+            };
+
+            let mut has_ad_inputs = T::needs_second_order()
+                || lgd_weights.iter().any(|w| w.has_nonzero_derivative_lanes());
+            let mut scenarios = Vec::with_capacity(raw_scenarios.len());
+            for sc in raw_scenarios {
+                if sc.weight.val() < 1e-16 && !sc.weight.has_nonzero_derivative_lanes() {
+                    continue;
+                }
+                if sc.weight.has_nonzero_derivative_lanes()
+                    || sc
+                        .cond_probs
+                        .iter()
+                        .any(|p| p.has_nonzero_derivative_lanes())
+                {
+                    has_ad_inputs = true;
+                }
+                let prepared = prepare_pool(&sc.cond_probs, &lgd_weights)?;
+                scenarios.push((sc.weight, prepared));
+            }
+
+            Ok(Self {
+                total_notional,
+                lgd_weights,
+                default_probs,
+                scenarios,
+                has_ad_inputs,
+            })
         })
     }
 
@@ -685,26 +693,28 @@ impl<T: Real> SaddlePointLossModel<T> {
         copula: &FactorCopulaFamily<T>,
         horizon: f64,
     ) -> Result<Self, CreditError> {
-        if !horizon.is_finite() || horizon <= 0.0 {
-            return Err(CreditError::InvalidInput);
-        }
-        let sp_copula = SaddlePointCopula::from_factor_family(copula)?;
-        let mut sp_issuers = Vec::with_capacity(issuers.len());
-        for iss in issuers {
-            let q = if let Some(curve) = &iss.survival_curve {
-                T::one() - curve.survival_probability(horizon)
-            } else if let Some(&p) = iss.horizon_default_probs.first() {
-                p
-            } else {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !horizon.is_finite() || horizon <= 0.0 {
                 return Err(CreditError::InvalidInput);
-            };
-            sp_issuers.push(SaddlePointIssuer {
-                notional_weight: iss.notional_weight,
-                recovery_rate: iss.recovery_rate,
-                default_prob: q,
-            });
-        }
-        Self::try_new(&sp_issuers, &sp_copula)
+            }
+            let sp_copula = SaddlePointCopula::from_factor_family(copula)?;
+            let mut sp_issuers = Vec::with_capacity(issuers.len());
+            for iss in issuers {
+                let q = if let Some(curve) = &iss.survival_curve {
+                    T::one() - curve.survival_probability(horizon)
+                } else if let Some(&p) = iss.horizon_default_probs.first() {
+                    p
+                } else {
+                    return Err(CreditError::InvalidInput);
+                };
+                sp_issuers.push(SaddlePointIssuer {
+                    notional_weight: iss.notional_weight,
+                    recovery_rate: iss.recovery_rate,
+                    default_prob: q,
+                });
+            }
+            Self::try_new(&sp_issuers, &sp_copula)
+        })
     }
 
     pub fn total_notional(&self) -> T {
@@ -729,47 +739,51 @@ impl<T: Real> SaddlePointLossModel<T> {
 
     /// Unconditional portfolio exceedance probability `P(L > loss_fraction)`.
     pub fn tail_probability(&self, loss_fraction: T) -> Result<T, CreditError> {
-        if !loss_fraction.all_lanes_finite() {
-            return Err(CreditError::InvalidInput);
-        }
-        if loss_fraction.val() < 0.0 {
-            return Ok(T::one());
-        }
-        if loss_fraction.val() >= self.max_loss().val() {
-            return Ok(T::zero());
-        }
-        let need_ad = self.has_ad_inputs || loss_fraction.has_nonzero_derivative_lanes();
-        let mut acc = T::zero();
-        for (weight, pool) in &self.scenarios {
-            let p_cond = tail_prepared(pool, loss_fraction, need_ad)?;
-            acc += *weight * p_cond;
-        }
-        Ok(acc)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !loss_fraction.all_lanes_finite() {
+                return Err(CreditError::InvalidInput);
+            }
+            if loss_fraction.val() < 0.0 {
+                return Ok(T::one());
+            }
+            if loss_fraction.val() >= self.max_loss().val() {
+                return Ok(T::zero());
+            }
+            let need_ad = self.has_ad_inputs || loss_fraction.has_nonzero_derivative_lanes();
+            let mut acc = T::zero();
+            for (weight, pool) in &self.scenarios {
+                let p_cond = tail_prepared(pool, loss_fraction, need_ad)?;
+                acc += *weight * p_cond;
+            }
+            Ok(acc)
+        })
     }
 
     /// Expected tranche loss `E[\min(\max(L - attachment, 0), detachment - attachment)]`
     /// expressed as a fraction of total portfolio notional (`0 <= attachment <= detachment <= 1`).
     pub fn expected_tranche_loss(&self, attachment: T, detachment: T) -> Result<T, CreditError> {
-        if !attachment.all_lanes_finite()
-            || !detachment.all_lanes_finite()
-            || attachment.val() < 0.0
-            || detachment.val() < attachment.val()
-            || detachment.val() > 1.0
-        {
-            return Err(CreditError::InvalidInput);
-        }
-        if (detachment - attachment).val() == 0.0 {
-            return Ok(T::zero());
-        }
-        let need_ad = self.has_ad_inputs
-            || attachment.has_nonzero_derivative_lanes()
-            || detachment.has_nonzero_derivative_lanes();
-        let mut acc = T::zero();
-        for (weight, pool) in &self.scenarios {
-            let etl = tranche_loss_prepared(pool, attachment, detachment, need_ad)?;
-            acc += *weight * etl;
-        }
-        Ok(acc)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !attachment.all_lanes_finite()
+                || !detachment.all_lanes_finite()
+                || attachment.val() < 0.0
+                || detachment.val() < attachment.val()
+                || detachment.val() > 1.0
+            {
+                return Err(CreditError::InvalidInput);
+            }
+            if (detachment - attachment).val() == 0.0 {
+                return Ok(T::zero());
+            }
+            let need_ad = self.has_ad_inputs
+                || attachment.has_nonzero_derivative_lanes()
+                || detachment.has_nonzero_derivative_lanes();
+            let mut acc = T::zero();
+            for (weight, pool) in &self.scenarios {
+                let etl = tranche_loss_prepared(pool, attachment, detachment, need_ad)?;
+                acc += *weight * etl;
+            }
+            Ok(acc)
+        })
     }
 
     /// Expected tranche loss normalized by tranche thickness `(detachment - attachment)`.
@@ -778,11 +792,13 @@ impl<T: Real> SaddlePointLossModel<T> {
         attachment: T,
         detachment: T,
     ) -> Result<T, CreditError> {
-        let width = detachment - attachment;
-        if !width.all_lanes_finite() || width.val() <= 0.0 {
-            return Err(CreditError::InvalidInput);
-        }
-        Ok(self.expected_tranche_loss(attachment, detachment)? / width)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let width = detachment - attachment;
+            if !width.all_lanes_finite() || width.val() <= 0.0 {
+                return Err(CreditError::InvalidInput);
+            }
+            Ok(self.expected_tranche_loss(attachment, detachment)? / width)
+        })
     }
 }
 

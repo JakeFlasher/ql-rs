@@ -109,8 +109,62 @@ pub fn price_compound_option<T: Real>(spec: &CompoundOptionSpec<T>) -> T {
     if degenerate_std(spec.vol, tau12) {
         return terminal_compound_value(spec);
     }
+    if degenerate_std(spec.vol, spec.expiry_mother) {
+        let t1 = spec.expiry_mother.max_val(T::zero());
+        let tau_rem = (spec.expiry_daughter - t1).max_val(T::zero());
+        let spot_t1 = spec.spot * ((spec.rate - spec.div_yield) * t1).exp();
+        let d_val = black_scholes_price(
+            spot_t1,
+            spec.strike_daughter,
+            spec.vol,
+            tau_rem,
+            spec.rate,
+            spec.div_yield,
+            spec.daughter_type.is_call(),
+        );
+        let payoff = if spec.mother_type.is_call() {
+            (d_val - spec.strike_mother).max_val(T::zero())
+        } else {
+            (spec.strike_mother - d_val).max_val(T::zero())
+        };
+        return payoff * (-spec.rate * t1).exp();
+    }
     let k1 = spec.strike_mother;
     let k2 = spec.strike_daughter;
+    if k1.val() <= 0.0 {
+        return if spec.mother_type.is_call() {
+            black_scholes_price(
+                spec.spot,
+                k2,
+                spec.vol,
+                spec.expiry_daughter,
+                spec.rate,
+                spec.div_yield,
+                spec.daughter_type.is_call(),
+            ) - k1 * (-spec.rate * spec.expiry_mother).exp()
+        } else {
+            T::zero()
+        };
+    }
+    if !spec.daughter_type.is_call() {
+        let max_put = k2 * (-spec.rate * tau12).exp();
+        if k1.val() >= max_put.val() {
+            return if spec.mother_type.is_call() {
+                T::zero()
+            } else {
+                k1 * (-spec.rate * spec.expiry_mother).exp()
+                    - black_scholes_price(
+                        spec.spot,
+                        k2,
+                        spec.vol,
+                        spec.expiry_daughter,
+                        spec.rate,
+                        spec.div_yield,
+                        false,
+                    )
+            };
+        }
+    }
     let f = |s: f64| {
         black_scholes_price(
             s,
@@ -122,7 +176,8 @@ pub fn price_compound_option<T: Real>(spec: &CompoundOptionSpec<T>) -> T {
             spec.daughter_type.is_call(),
         ) - k1.val()
     };
-    let root = match brent_solve(f, 1e-10, 1e5_f64.max(k2.val() * 100.0), 1e-12, 200) {
+    let upper = 1e5_f64.max((k2.val() + k1.val()) * 100.0);
+    let root = match brent_solve(f, 1e-10, upper, 1e-12, 200) {
         Ok(x) => x,
         Err(_) => {
             let mut x = k2.val().max(1e-8);

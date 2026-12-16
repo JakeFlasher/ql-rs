@@ -543,13 +543,13 @@ impl<T: Real> AdSviSmile<T> {
         m: T,
         sigma: T,
     ) -> Result<Self, VolError> {
-        if !forward.val().is_finite()
-            || !expiry.val().is_finite()
-            || !a.val().is_finite()
-            || !b.val().is_finite()
-            || !rho.val().is_finite()
-            || !m.val().is_finite()
-            || !sigma.val().is_finite()
+        if !forward.all_lanes_finite()
+            || !expiry.all_lanes_finite()
+            || !a.all_lanes_finite()
+            || !b.all_lanes_finite()
+            || !rho.all_lanes_finite()
+            || !m.all_lanes_finite()
+            || !sigma.all_lanes_finite()
             || forward.val() <= 0.0
             || expiry.val() <= 0.0
             || b.val() < 0.0
@@ -615,12 +615,12 @@ impl<T: Real> AdSabrSmile<T> {
         rho: T,
         nu: T,
     ) -> Result<Self, VolError> {
-        if !forward.val().is_finite()
-            || !expiry.val().is_finite()
-            || !alpha.val().is_finite()
-            || !beta.val().is_finite()
-            || !rho.val().is_finite()
-            || !nu.val().is_finite()
+        if !forward.all_lanes_finite()
+            || !expiry.all_lanes_finite()
+            || !alpha.all_lanes_finite()
+            || !beta.all_lanes_finite()
+            || !rho.all_lanes_finite()
+            || !nu.all_lanes_finite()
             || forward.val() <= 0.0
             || expiry.val() <= 0.0
             || alpha.val() <= 0.0
@@ -693,7 +693,7 @@ pub fn svi_quote_sensitivities<T: Real>(smile: &AdSviSmile<T>, strike: T) -> [T;
         smile.b * smile.sigma / q,
     ]
 }
-pub fn sabr_quote_sensitivities<T: Real>(smile: &AdSabrSmile<T>, strike: T) -> [T; 4] {
+fn sabr_vol_and_sensitivities<T: Real>(smile: &AdSabrSmile<T>, strike: T) -> (T, [T; 4]) {
     // A small forward-mode jet keeps the quote sensitivities in the same AD
     // domain as the supplied smile.  Converting an inner `Dual<4>` to f64
     // would otherwise discard, e.g., mixed derivatives when `T` itself is a
@@ -840,17 +840,47 @@ pub fn sabr_quote_sensitivities<T: Real>(smile: &AdSabrSmile<T>, strike: T) -> [
     );
     let corr = add(one, mul(expiry, add(term1, add(term2, term3))));
     let vol = mul(div(alpha, denom), mul(ratio, corr));
-    vol.d
+    (vol.v, vol.d)
+}
+pub fn sabr_quote_sensitivities<T: Real>(smile: &AdSabrSmile<T>, strike: T) -> [T; 4] {
+    sabr_vol_and_sensitivities(smile, strike).1
+}
+
+struct SviDurrlemanTerms<T> {
+    g: T,
+    k: T,
+    d: T,
+    sig2: T,
+    q: T,
+    w: T,
+    wp: T,
+    u: T,
+}
+
+fn svi_durrleman_terms<T: Real>(smile: &AdSviSmile<T>, strike: T) -> SviDurrlemanTerms<T> {
+    let k = (strike / smile.forward).ln();
+    let d = k - smile.m;
+    let sig2 = smile.sigma * smile.sigma;
+    let q = (d * d + sig2).sqrt();
+    let w = smile.a + smile.b * (smile.rho * d + q);
+    let wp = smile.b * (smile.rho + d / q);
+    let wpp = smile.b * sig2 / (q * q * q);
+    let u = T::one() - k * wp / (w * 2.0);
+    let g = u * u - wp * wp * 0.25 * (T::one() / w + 0.25) + wpp * 0.5;
+    SviDurrlemanTerms {
+        g,
+        k,
+        d,
+        sig2,
+        q,
+        w,
+        wp,
+        u,
+    }
 }
 
 pub fn svi_durrleman_g<T: Real>(smile: &AdSviSmile<T>, strike: T) -> T {
-    let k = (strike / smile.forward).ln();
-    let d = k - smile.m;
-    let q = (d * d + smile.sigma * smile.sigma).sqrt();
-    let w = smile.a + smile.b * (smile.rho * d + q);
-    let wp = smile.b * (smile.rho + d / q);
-    let wpp = smile.b * smile.sigma * smile.sigma / (q * q * q);
-    (T::one() - k * wp / (w * 2.0)).powf(2.0) - wp * wp / 4.0 * (T::one() / w + 0.25) + wpp * 0.5
+    svi_durrleman_terms(smile, strike).g
 }
 
 pub fn svi_risk_neutral_density<T: Real>(smile: &AdSviSmile<T>, strike: T) -> T {
@@ -964,14 +994,174 @@ fn perturb_calibrated_params<const N: usize, T: Real>(
     calibrated_quotes: &[SmileStrikeQuote],
     quotes: &[T],
 ) -> [T; N] {
+    assert_eq!(
+        quotes.len(),
+        calibrated_quotes.len(),
+        "quote vector length ({}) must match calibrated quotes ({})",
+        quotes.len(),
+        calibrated_quotes.len()
+    );
     let j = sensitivity.jacobian_dtheta_dq();
     let mut p = base.map(T::from_f64);
     for a in 0..N {
-        for q in 0..calibrated_quotes.len().min(quotes.len()) {
+        for q in 0..calibrated_quotes.len() {
             p[a] += T::from_f64(j[(a, q)]) * (quotes[q] - calibrated_quotes[q].market_vol);
         }
     }
     p
+}
+
+fn solve_ift_hessian<const N: usize, T: Real>(
+    sensitivity: &IftSystemSensitivity,
+    grad: &[T; N],
+) -> [T; N] {
+    let eye = DMatrix::<f64>::identity(N, N);
+    let h_inv = sensitivity.lu.solve(&eye).unwrap_or_else(|| {
+        sensitivity
+            .j_theta
+            .clone()
+            .svd(true, true)
+            .solve(&eye, 1e-12)
+            .expect("SVD IFT Hessian solve failed")
+    });
+    std::array::from_fn(|a| {
+        let mut acc = T::zero();
+        for (b, &gb) in grad.iter().enumerate() {
+            acc += T::from_f64(h_inv[(a, b)]) * gb;
+        }
+        acc
+    })
+}
+
+fn sabr_stationarity_grad<T: Real>(
+    forward: f64,
+    expiry: f64,
+    beta: f64,
+    params: [T; 3],
+    calibrated_quotes: &[SmileStrikeQuote],
+    quotes: &[T],
+) -> [T; 3] {
+    let smile = AdSabrSmile::new(
+        T::from_f64(forward),
+        T::from_f64(expiry),
+        params[0],
+        T::from_f64(beta),
+        params[1],
+        params[2],
+    );
+    let mut grad = [T::zero(); 3];
+    for (q_spec, &q_val) in calibrated_quotes.iter().zip(quotes.iter()) {
+        let w = q_spec.weight.max(0.0);
+        if w == 0.0 {
+            continue;
+        }
+        let (v, dv) = sabr_vol_and_sensitivities(&smile, T::from_f64(q_spec.strike));
+        let resid = (v - q_val) * w;
+        grad[0] += resid * dv[0];
+        grad[1] += resid * dv[2];
+        grad[2] += resid * dv[3];
+    }
+    grad
+}
+
+fn svi_durrleman_g_and_grad<T: Real>(smile: &AdSviSmile<T>, strike: T) -> (T, [T; 5]) {
+    let t = svi_durrleman_terms(smile, strike);
+    let dw = svi_quote_sensitivities(smile, strike);
+    let q2 = t.q * t.q;
+    let q3 = q2 * t.q;
+    let q5 = q3 * q2;
+    let dwp = [
+        T::zero(),
+        smile.rho + t.d / t.q,
+        smile.b,
+        -smile.b * t.sig2 / q3,
+        -smile.b * t.d * smile.sigma / q3,
+    ];
+    let dwpp = [
+        T::zero(),
+        t.sig2 / q3,
+        T::zero(),
+        smile.b * t.d * t.sig2 * 3.0 / q5,
+        smile.b * smile.sigma * (q2 * 2.0 - t.sig2 * 3.0) / q5,
+    ];
+    let dg_dw = (t.u * t.k * t.wp + t.wp * t.wp * 0.25) / (t.w * t.w);
+    let dg_dwp = -t.u * t.k / t.w - t.wp * 0.5 * (T::one() / t.w + 0.25);
+    let dg = std::array::from_fn(|j| dg_dw * dw[j] + dg_dwp * dwp[j] + dwpp[j] * 0.5);
+    (t.g, dg)
+}
+
+fn svi_stationarity_grad<T: Real>(
+    forward: f64,
+    expiry: f64,
+    params: [T; 5],
+    calibrated_quotes: &[SmileStrikeQuote],
+    quotes: &[T],
+) -> [T; 5] {
+    let smile = AdSviSmile::new(
+        T::from_f64(forward),
+        T::from_f64(expiry),
+        params[0],
+        params[1],
+        params[2],
+        params[3],
+        params[4],
+    );
+    let mut grad = [T::zero(); 5];
+    for (q_spec, &q_val) in calibrated_quotes.iter().zip(quotes.iter()) {
+        let w = q_spec.weight.max(0.0);
+        if w == 0.0 {
+            continue;
+        }
+        let k_strike = T::from_f64(q_spec.strike);
+        let vol = smile.vol(k_strike);
+        let dw = svi_quote_sensitivities(&smile, k_strike);
+        let scale = (vol - q_val) * w / (vol * (2.0 * expiry));
+        for a in 0..5 {
+            grad[a] += scale * dw[a];
+        }
+    }
+    for i in 0..21 {
+        let grid_strike = forward * (-1.0 + 2.0 * i as f64 / 20.0).exp();
+        let (g, dg) = svi_durrleman_g_and_grad(&smile, T::from_f64(grid_strike));
+        if g.val() < 0.0 {
+            for a in 0..5 {
+                grad[a] += g * dg[a] * 100.0;
+            }
+        }
+    }
+    let s = (T::one() - smile.rho * smile.rho).sqrt();
+    let floor = smile.a + smile.b * smile.sigma * s;
+    if floor.val() < 0.0 {
+        let df = [
+            T::one(),
+            smile.sigma * s,
+            -smile.b * smile.sigma * smile.rho / s,
+            T::zero(),
+            smile.b * s,
+        ];
+        for a in 0..5 {
+            grad[a] += floor * df[a] * 100.0;
+        }
+    }
+    let wing = smile.b * (T::one() + smile.rho.abs()) - 2.0;
+    if wing.val() > 0.0 {
+        let rho_sgn = if smile.rho.val() >= 0.0 {
+            T::one()
+        } else {
+            -T::one()
+        };
+        let dw = [
+            T::zero(),
+            T::one() + smile.rho.abs(),
+            smile.b * rho_sgn,
+            T::zero(),
+            T::zero(),
+        ];
+        for a in 0..5 {
+            grad[a] += wing * dw[a] * 100.0;
+        }
+    }
+    grad
 }
 
 impl CalibratedSabrSmile {
@@ -1024,7 +1214,27 @@ impl CalibratedSabrSmile {
             fill_weighted_quote_residuals(&mut r, &mut j, quotes, |k| ad.vol(k));
             (r, j)
         };
-        let sol = levenberg_marquardt(x0, residual, 1e-11, 200)?;
+        let mut sol = levenberg_marquardt(x0, residual, 1e-13, 200)?;
+        for _ in 0..4 {
+            let (r, j) = residual(&sol);
+            let cost = r.norm_squared();
+            if cost <= 1e-30 {
+                break;
+            }
+            let Some(step) = j.svd(true, true).solve(&(-&r), 1e-14).ok() else {
+                break;
+            };
+            let cand = &sol + &step;
+            if !cand.iter().all(|v| v.is_finite()) {
+                break;
+            }
+            let (rc, _) = residual(&cand);
+            if rc.norm_squared() < cost {
+                sol = cand;
+            } else {
+                break;
+            }
+        }
         let smile = AdSabrSmile::try_new(
             forward,
             expiry,
@@ -1059,12 +1269,30 @@ impl CalibratedSabrSmile {
         (self.smile.vol(strike), self.sensitivity.vjp(&g))
     }
     pub fn implied_vol_ad<T: Real>(&self, strike: T, quotes: &[T]) -> T {
-        let p = perturb_calibrated_params(
-            &self.sensitivity,
-            [self.smile.alpha, self.smile.rho, self.smile.nu],
-            &self.quotes,
-            quotes,
-        );
+        let base = [self.smile.alpha, self.smile.rho, self.smile.nu];
+        let mut p = perturb_calibrated_params(&self.sensitivity, base, &self.quotes, quotes);
+        if T::needs_second_order() {
+            let g_p1 = sabr_stationarity_grad(
+                self.smile.forward,
+                self.smile.expiry,
+                self.smile.beta,
+                p,
+                &self.quotes,
+                quotes,
+            );
+            let q0: Vec<f64> = self.quotes.iter().map(|q| q.market_vol).collect();
+            let g0 = sabr_stationarity_grad(
+                self.smile.forward,
+                self.smile.expiry,
+                self.smile.beta,
+                base,
+                &self.quotes,
+                &q0,
+            );
+            let g_corr: [T; 3] = std::array::from_fn(|a| g_p1[a] - g0[a]);
+            let delta = solve_ift_hessian(&self.sensitivity, &g_corr);
+            p = std::array::from_fn(|a| p[a] - delta[a]);
+        }
         AdSabrSmile::new(
             T::from_f64(self.smile.forward),
             T::from_f64(self.smile.expiry),
@@ -1172,7 +1400,27 @@ impl CalibratedSviSmile {
             }
             (r, j)
         };
-        let sol = levenberg_marquardt(x0, residual, 1e-11, 200)?;
+        let mut sol = levenberg_marquardt(x0, residual, 1e-13, 200)?;
+        for _ in 0..4 {
+            let (r, j) = residual(&sol);
+            let cost = r.norm_squared();
+            if cost <= 1e-30 {
+                break;
+            }
+            let Some(step) = j.svd(true, true).solve(&(-&r), 1e-14).ok() else {
+                break;
+            };
+            let cand = &sol + &step;
+            if !cand.iter().all(|v| v.is_finite()) {
+                break;
+            }
+            let (rc, _) = residual(&cand);
+            if rc.norm_squared() < cost {
+                sol = cand;
+            } else {
+                break;
+            }
+        }
         let smile = AdSviSmile::try_new(
             forward,
             expiry,
@@ -1240,18 +1488,34 @@ impl CalibratedSviSmile {
         (y.val, self.sensitivity.vjp(&y.d))
     }
     pub fn implied_vol_ad<T: Real>(&self, strike: T, quotes: &[T]) -> T {
-        let p = perturb_calibrated_params(
-            &self.sensitivity,
-            [
-                self.smile.a,
-                self.smile.b,
-                self.smile.rho,
-                self.smile.m,
-                self.smile.sigma,
-            ],
-            &self.quotes,
-            quotes,
-        );
+        let base = [
+            self.smile.a,
+            self.smile.b,
+            self.smile.rho,
+            self.smile.m,
+            self.smile.sigma,
+        ];
+        let mut p = perturb_calibrated_params(&self.sensitivity, base, &self.quotes, quotes);
+        if T::needs_second_order() {
+            let g_p1 = svi_stationarity_grad(
+                self.smile.forward,
+                self.smile.expiry,
+                p,
+                &self.quotes,
+                quotes,
+            );
+            let q0: Vec<f64> = self.quotes.iter().map(|q| q.market_vol).collect();
+            let g0 = svi_stationarity_grad(
+                self.smile.forward,
+                self.smile.expiry,
+                base,
+                &self.quotes,
+                &q0,
+            );
+            let g_corr: [T; 5] = std::array::from_fn(|a| g_p1[a] - g0[a]);
+            let delta = solve_ift_hessian(&self.sensitivity, &g_corr);
+            p = std::array::from_fn(|a| p[a] - delta[a]);
+        }
         AdSviSmile::new(
             T::from_f64(self.smile.forward),
             T::from_f64(self.smile.expiry),
@@ -1329,15 +1593,15 @@ impl<T: Real> AdEssviSurface<T> {
     pub fn try_new(slices: Vec<AdEssviSlice<T>>) -> Result<Self, VolError> {
         if slices.is_empty()
             || slices.iter().any(|s| {
-                !s.forward.val().is_finite()
+                !s.forward.all_lanes_finite()
                     || s.forward.val() <= 0.0
-                    || !s.expiry.val().is_finite()
+                    || !s.expiry.all_lanes_finite()
                     || s.expiry.val() <= 0.0
-                    || !s.theta.val().is_finite()
+                    || !s.theta.all_lanes_finite()
                     || s.theta.val() < 0.0
-                    || !s.psi.val().is_finite()
+                    || !s.psi.all_lanes_finite()
                     || s.psi.val() < 0.0
-                    || !s.rho.val().is_finite()
+                    || !s.rho.all_lanes_finite()
                     || s.rho.val().abs() >= 1.0
             })
             || slices

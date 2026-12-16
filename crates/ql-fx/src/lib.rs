@@ -254,125 +254,129 @@ pub fn evaluate_castagna_full_vanna_volga_hedge_and_barrier<T: Real>(
 pub fn try_evaluate_castagna_full_vanna_volga_hedge_and_barrier<T: Real>(
     s: &CastagnaFullVannaVolgaHedgeSpec<T>,
 ) -> Result<CastagnaFullVannaVolgaHedgeReport<T>, &'static str> {
-    if [s.spot, s.target_strike, s.knockout_barrier]
-        .iter()
-        .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
-        || [
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if [s.spot, s.target_strike, s.knockout_barrier]
+            .iter()
+            .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
+            || [
+                s.r_dom,
+                s.r_for,
+                s.expiry,
+                s.atm_vol,
+                s.rr_25d,
+                s.bf_25d,
+                s.unwind_attenuation_factor,
+            ]
+            .iter()
+            .any(|x| !x.all_lanes_finite())
+        {
+            return Err("invalid FX vanna-volga inputs");
+        }
+        let t = s.expiry.max_val(T::from_f64(1e-12));
+        let st = t.sqrt();
+        let f = s.spot * ((s.r_dom - s.r_for) * t).exp();
+        let v1 = (s.atm_vol + s.bf_25d - T::from_f64(0.5) * s.rr_25d).max_val(T::from_f64(1e-8));
+        let v2 = s.atm_vol.max_val(T::from_f64(1e-8));
+        let v3 = (s.atm_vol + s.bf_25d + T::from_f64(0.5) * s.rr_25d).max_val(T::from_f64(1e-8));
+        let v2_st = v2 * st;
+        let half_v2_sq_t = T::from_f64(0.5) * v2 * v2 * t;
+        let df_for = (-s.r_for * t).exp();
+        let q25 = (T::from_f64(0.25) * (s.r_for * t).exp()).min_val(T::from_f64(0.499));
+        let alpha = -inv_norm_cdf(q25);
+        let k2 = f * half_v2_sq_t.exp();
+        let k1 = f * (-alpha * v1 * st + T::from_f64(0.5) * v1 * v1 * t).exp();
+        let k3 = f * (alpha * v3 * st + T::from_f64(0.5) * v3 * v3 * t).exp();
+        let greeks = |k: T| {
+            let d1 = ((f / k).ln() + half_v2_sq_t) / v2_st;
+            let d2 = d1 - v2_st;
+            let vg = s.spot * df_for * d1.norm_pdf() * st;
+            (vg, -vg * d2 / (s.spot * v2_st), vg * d1 * d2 / v2)
+        };
+        let g1 = greeks(k1);
+        let g2 = greeks(k2);
+        let g3 = greeks(k3);
+        let gt = greeks(s.target_strike);
+        let x = solve3_fx_checked([
+            [g1.0, g2.0, g3.0, gt.0],
+            [g1.1, g2.1, g3.1, gt.1],
+            [g1.2, g2.2, g3.2, gt.2],
+        ])
+        .ok_or("singular or ill-conditioned FX vanna-volga hedge")?;
+        let mut res = T::zero();
+        for (vals, target_g) in [
+            ([g1.0, g2.0, g3.0], gt.0),
+            ([g1.1, g2.1, g3.1], gt.1),
+            ([g1.2, g2.2, g3.2], gt.2),
+        ] {
+            let z = vals[0] * x[0] + vals[1] * x[1] + vals[2] * x[2] - target_g;
+            res = res.max_val(z.abs());
+        }
+        let cbase =
+            garman_kohlhagen_price(s.spot, s.target_strike, v2, t, s.r_dom, s.r_for, s.is_call);
+        let dc1 = garman_kohlhagen_price(s.spot, k1, v1, t, s.r_dom, s.r_for, s.is_call)
+            - garman_kohlhagen_price(s.spot, k1, v2, t, s.r_dom, s.r_for, s.is_call);
+        let dc3 = garman_kohlhagen_price(s.spot, k3, v3, t, s.r_dom, s.r_for, s.is_call)
+            - garman_kohlhagen_price(s.spot, k3, v2, t, s.r_dom, s.r_for, s.is_call);
+        let bf = T::from_f64(0.5) * (dc3 + dc1);
+        let rr = T::from_f64(0.5) * (dc3 - dc1);
+        let rr_cost = (x[2] - x[0]) * rr;
+        let bf_cost = (x[2] + x[0]) * bf;
+        let smile = FxVannaVolgaSmile::new(
+            s.spot,
             s.r_dom,
             s.r_for,
-            s.expiry,
-            s.atm_vol,
-            s.rr_25d,
-            s.bf_25d,
-            s.unwind_attenuation_factor,
+            t,
+            FxSmileQuote {
+                atm_vol: v2,
+                rr_25d: s.rr_25d,
+                bf_25d: s.bf_25d,
+            },
+        );
+        let base_ko = smile.flat_knock_out(
+            s.target_strike,
+            s.knockout_barrier,
+            v2,
+            s.is_up_and_out,
+            s.is_call,
+        );
+        let p_hit = smile.flat_one_touch(s.knockout_barrier, v2, s.is_up_and_out, false);
+        let surv = (T::one() - p_hit).max_val(T::zero()).min_val(T::one());
+        let abs_log_bk = (s.knockout_barrier / s.spot).ln().abs();
+        let hit = (abs_log_bk / (v2 * st + abs_log_bk))
+            .max_val(T::zero())
+            .min_val(T::one());
+        let ratio = T::one() / (T::one() + v2 * st / abs_log_bk.max_val(T::from_f64(1e-12)));
+        let att = hit + (T::one() - hit) * ratio * s.unwind_attenuation_factor;
+        let report = CastagnaFullVannaVolgaHedgeReport {
+            pillar_strikes: [k1, k2, k3],
+            exact_vv_hedge_weights: x,
+            greek_matching_max_residual: res,
+            vanilla_bs_base_price: cbase,
+            vanna_risk_reversal_cost: rr_cost,
+            volga_butterfly_cost: bf_cost,
+            exact_vv_vanilla_price: cbase + rr_cost + bf_cost,
+            barrier_survival_probability: surv,
+            expected_conditional_hit_time_ratio: ratio,
+            castagna_vv_knockout_price: (base_ko + att * (x[0] * dc1 + x[2] * dc3))
+                .max_val(T::zero()),
+        };
+        if [
+            report.greek_matching_max_residual,
+            report.vanilla_bs_base_price,
+            report.vanna_risk_reversal_cost,
+            report.volga_butterfly_cost,
+            report.exact_vv_vanilla_price,
+            report.barrier_survival_probability,
+            report.expected_conditional_hit_time_ratio,
+            report.castagna_vv_knockout_price,
         ]
         .iter()
         .any(|x| !x.all_lanes_finite())
-    {
-        return Err("invalid FX vanna-volga inputs");
-    }
-    let t = s.expiry.max_val(T::from_f64(1e-12));
-    let st = t.sqrt();
-    let f = s.spot * ((s.r_dom - s.r_for) * t).exp();
-    let v1 = (s.atm_vol + s.bf_25d - T::from_f64(0.5) * s.rr_25d).max_val(T::from_f64(1e-8));
-    let v2 = s.atm_vol.max_val(T::from_f64(1e-8));
-    let v3 = (s.atm_vol + s.bf_25d + T::from_f64(0.5) * s.rr_25d).max_val(T::from_f64(1e-8));
-    let v2_st = v2 * st;
-    let half_v2_sq_t = T::from_f64(0.5) * v2 * v2 * t;
-    let df_for = (-s.r_for * t).exp();
-    let q25 = (T::from_f64(0.25) * (s.r_for * t).exp()).min_val(T::from_f64(0.499));
-    let alpha = -inv_norm_cdf(q25);
-    let k2 = f * half_v2_sq_t.exp();
-    let k1 = f * (-alpha * v1 * st + T::from_f64(0.5) * v1 * v1 * t).exp();
-    let k3 = f * (alpha * v3 * st + T::from_f64(0.5) * v3 * v3 * t).exp();
-    let greeks = |k: T| {
-        let d1 = ((f / k).ln() + half_v2_sq_t) / v2_st;
-        let d2 = d1 - v2_st;
-        let vg = s.spot * df_for * d1.norm_pdf() * st;
-        (vg, -vg * d2 / (s.spot * v2_st), vg * d1 * d2 / v2)
-    };
-    let g1 = greeks(k1);
-    let g2 = greeks(k2);
-    let g3 = greeks(k3);
-    let gt = greeks(s.target_strike);
-    let x = solve3_fx_checked([
-        [g1.0, g2.0, g3.0, gt.0],
-        [g1.1, g2.1, g3.1, gt.1],
-        [g1.2, g2.2, g3.2, gt.2],
-    ])
-    .ok_or("singular or ill-conditioned FX vanna-volga hedge")?;
-    let mut res = T::zero();
-    for (vals, target_g) in [
-        ([g1.0, g2.0, g3.0], gt.0),
-        ([g1.1, g2.1, g3.1], gt.1),
-        ([g1.2, g2.2, g3.2], gt.2),
-    ] {
-        let z = vals[0] * x[0] + vals[1] * x[1] + vals[2] * x[2] - target_g;
-        res = res.max_val(z.abs());
-    }
-    let cbase = garman_kohlhagen_price(s.spot, s.target_strike, v2, t, s.r_dom, s.r_for, s.is_call);
-    let dc1 = garman_kohlhagen_price(s.spot, k1, v1, t, s.r_dom, s.r_for, s.is_call)
-        - garman_kohlhagen_price(s.spot, k1, v2, t, s.r_dom, s.r_for, s.is_call);
-    let dc3 = garman_kohlhagen_price(s.spot, k3, v3, t, s.r_dom, s.r_for, s.is_call)
-        - garman_kohlhagen_price(s.spot, k3, v2, t, s.r_dom, s.r_for, s.is_call);
-    let bf = T::from_f64(0.5) * (dc3 + dc1);
-    let rr = T::from_f64(0.5) * (dc3 - dc1);
-    let rr_cost = (x[2] - x[0]) * rr;
-    let bf_cost = (x[2] + x[0]) * bf;
-    let smile = FxVannaVolgaSmile::new(
-        s.spot,
-        s.r_dom,
-        s.r_for,
-        t,
-        FxSmileQuote {
-            atm_vol: v2,
-            rr_25d: s.rr_25d,
-            bf_25d: s.bf_25d,
-        },
-    );
-    let base_ko = smile.flat_knock_out(
-        s.target_strike,
-        s.knockout_barrier,
-        v2,
-        s.is_up_and_out,
-        s.is_call,
-    );
-    let p_hit = smile.flat_one_touch(s.knockout_barrier, v2, s.is_up_and_out, false);
-    let surv = (T::one() - p_hit).max_val(T::zero()).min_val(T::one());
-    let abs_log_bk = (s.knockout_barrier / s.spot).ln().abs();
-    let hit = (abs_log_bk / (v2 * st + abs_log_bk))
-        .max_val(T::zero())
-        .min_val(T::one());
-    let ratio = T::one() / (T::one() + v2 * st / abs_log_bk.max_val(T::from_f64(1e-12)));
-    let att = hit + (T::one() - hit) * ratio * s.unwind_attenuation_factor;
-    let report = CastagnaFullVannaVolgaHedgeReport {
-        pillar_strikes: [k1, k2, k3],
-        exact_vv_hedge_weights: x,
-        greek_matching_max_residual: res,
-        vanilla_bs_base_price: cbase,
-        vanna_risk_reversal_cost: rr_cost,
-        volga_butterfly_cost: bf_cost,
-        exact_vv_vanilla_price: cbase + rr_cost + bf_cost,
-        barrier_survival_probability: surv,
-        expected_conditional_hit_time_ratio: ratio,
-        castagna_vv_knockout_price: (base_ko + att * (x[0] * dc1 + x[2] * dc3)).max_val(T::zero()),
-    };
-    if [
-        report.greek_matching_max_residual,
-        report.vanilla_bs_base_price,
-        report.vanna_risk_reversal_cost,
-        report.volga_butterfly_cost,
-        report.exact_vv_vanilla_price,
-        report.barrier_survival_probability,
-        report.expected_conditional_hit_time_ratio,
-        report.castagna_vv_knockout_price,
-    ]
-    .iter()
-    .any(|x| !x.all_lanes_finite())
-    {
-        return Err("non-finite FX vanna-volga valuation");
-    }
-    Ok(report)
+        {
+            return Err("non-finite FX vanna-volga valuation");
+        }
+        Ok(report)
+    })
 }
 use ql_math::inv_norm_cdf;
 use thiserror::Error;
@@ -578,15 +582,30 @@ pub struct FxVannaVolgaSmile<T: Real> {
 }
 impl<T: Real> FxVannaVolgaSmile<T> {
     pub fn new(spot: T, r_dom: T, r_for: T, expiry: T, quote: FxSmileQuote<T>) -> Self {
-        let f = spot * ((r_dom - r_for) * expiry).exp();
-        let sqrt_t = expiry.sqrt();
-        let root = inv_norm_cdf_real(T::from_f64(0.25) * (r_for * expiry).exp());
+        let t = expiry.max_val(T::zero());
+        let f = spot * ((r_dom - r_for) * t).exp();
+        let sqrt_t = if expiry.val() <= 0.0 {
+            T::zero()
+        } else {
+            t.sqrt()
+        };
+        let rf_t = r_for * t;
+        let q25 = if rf_t.val() >= (0.49_f64 / 0.25_f64).ln() {
+            // Long-dated / high foreign-rate regime where 25D spot delta approaches
+            // or exceeds invertibility: fall back to forward-delta (0.25) convention.
+            T::from_f64(0.25)
+        } else if rf_t.val() < -4.0 {
+            T::from_f64(0.01)
+        } else {
+            (T::from_f64(0.25) * rf_t.exp()).max_val(T::from_f64(0.01))
+        };
+        let root = inv_norm_cdf_real(q25);
         let s1 = quote.vol_25d_put();
         let s2 = quote.atm_vol;
         let s3 = quote.vol_25d_call();
-        let k2 = f * (s2 * s2 * expiry * 0.5).exp();
-        let k1 = f * (s1 * sqrt_t * root + s1 * s1 * expiry * 0.5).exp();
-        let k3 = f * (-s3 * sqrt_t * root + s3 * s3 * expiry * 0.5).exp();
+        let k2 = f * (s2 * s2 * t * 0.5).exp();
+        let k1 = f * (s1 * sqrt_t * root + s1 * s1 * t * 0.5).exp();
+        let k3 = f * (-s3 * sqrt_t * root + s3 * s3 * t * 0.5).exp();
         Self {
             spot,
             r_dom,
@@ -601,7 +620,28 @@ impl<T: Real> FxVannaVolgaSmile<T> {
             sigma3: s3,
         }
     }
+    fn has_degenerate_pillars(&self) -> bool {
+        if self.expiry.val() <= 0.0
+            || self.sigma2.val() <= 0.0
+            || (self.sigma2.val() * self.expiry.val().sqrt()) <= 1e-15
+            || self.k1.val() <= 0.0
+            || self.k2.val() <= 0.0
+            || self.k3.val() <= 0.0
+            || !self.k1.val().is_finite()
+            || !self.k2.val().is_finite()
+            || !self.k3.val().is_finite()
+        {
+            return true;
+        }
+        let x1 = self.k1.val().ln();
+        let x2 = self.k2.val().ln();
+        let x3 = self.k3.val().ln();
+        (x2 - x1).abs() <= 1e-14 || (x3 - x2).abs() <= 1e-14 || (x3 - x1).abs() <= 1e-14
+    }
     fn weights(&self, k: T) -> (T, T, T) {
+        if self.has_degenerate_pillars() || k.val() <= 0.0 || !k.val().is_finite() {
+            return (T::zero(), T::one(), T::zero());
+        }
         let x1 = self.k1.ln();
         let x2 = self.k2.ln();
         let x3 = self.k3.ln();
@@ -616,6 +656,9 @@ impl<T: Real> FxVannaVolgaSmile<T> {
         a * self.sigma1 + b * self.sigma2 + c * self.sigma3
     }
     pub fn implied_vol(&self, k: T) -> T {
+        if self.has_degenerate_pillars() || k.val() <= 0.0 || !k.val().is_finite() {
+            return self.sigma2;
+        }
         let (l1, l2, l3) = self.weights(k);
         let first = l1 * self.sigma1 + l2 * self.sigma2 + l3 * self.sigma3;
         let forward = self.spot * ((self.r_dom - self.r_for) * self.expiry).exp();
@@ -655,6 +698,9 @@ impl<T: Real> FxVannaVolgaSmile<T> {
             self.r_for,
             is_call,
         );
+        if self.has_degenerate_pillars() || k.val() <= 0.0 || !k.val().is_finite() {
+            return base;
+        }
         let (a, _, c) = self.weights(k);
         let v = garman_kohlhagen_vega(
             self.spot,
@@ -680,6 +726,14 @@ impl<T: Real> FxVannaVolgaSmile<T> {
             self.r_dom,
             self.r_for,
         );
+        if !v.val().is_finite()
+            || !v1.val().is_finite()
+            || !v3.val().is_finite()
+            || v1.val() <= 1e-30
+            || v3.val() <= 1e-30
+        {
+            return base;
+        }
         base + v / v1
             * a
             * (garman_kohlhagen_price(
@@ -721,6 +775,9 @@ impl<T: Real> FxVannaVolgaSmile<T> {
     }
 
     pub fn implied_vol_and_strike_slope(&self, k: T) -> (T, T) {
+        if self.has_degenerate_pillars() || k.val() <= 0.0 || !k.val().is_finite() {
+            return (self.sigma2, T::zero());
+        }
         let h = T::from_f64(1e-5) * k.max_val(T::from_f64(1e-4));
         let x1 = self.k1.ln();
         let x2 = self.k2.ln();

@@ -16,7 +16,11 @@ pub enum MathError {
 /// Compatibility spelling used by solver-service callers.
 pub type SolverError = MathError;
 
-pub fn checked_small_solve<T: Real, const N: usize>(
+pub fn checked_small_solve<T: Real, const N: usize>(a: [[T; N]; N], b: [T; N]) -> Option<[T; N]> {
+    ql_ad::TapeScope::rollback_on_err(|| checked_small_solve_inner(a, b).ok_or(())).ok()
+}
+
+fn checked_small_solve_inner<T: Real, const N: usize>(
     mut a: [[T; N]; N],
     mut b: [T; N],
 ) -> Option<[T; N]> {
@@ -418,6 +422,12 @@ where
         return Err(MathError::NonFiniteEvaluation);
     }
     let mut lambda: f64 = 1e-3;
+    let cos_tol = tol.sqrt().clamp(64.0 * f64::EPSILON, 1e-4);
+    let at_roundoff_root = |rv: &DVector<f64>, th: &DVector<f64>, j_mat: &DMatrix<f64>| -> bool {
+        let x_scale = 1.0 + th.norm();
+        (0..rv.nrows())
+            .all(|i| rv[i].abs() <= tol.max(256.0 * f64::EPSILON * x_scale * j_mat.row(i).norm()))
+    };
     for _ in 0..max_iter {
         let (r, j) = residual(&theta);
         if r.ncols() != 1 || j.nrows() != r.nrows() || j.ncols() != theta.nrows() {
@@ -433,13 +443,38 @@ where
         if cost < tol * tol {
             return Ok(theta);
         }
+        let m = r.nrows();
+        let n = theta.nrows();
+        let r_norm = cost.sqrt();
+        let j_norm = j.norm();
+        if j_norm <= 1e-12 {
+            return Err(MathError::Singular);
+        }
         // Retry a rejected step with stronger damping at the same iterate
         // before advancing the Levenberg--Marquardt trust-region update.
         let jt = j.transpose();
         let rhs = -&jt * &r;
+        let grad_norm = rhs.norm();
+        let col_cos_max = (0..n).fold(0.0_f64, |acc, k| {
+            let col_norm = j.column(k).norm();
+            if col_norm > 0.0 {
+                acc.max(rhs[k].abs() / (col_norm * r_norm))
+            } else {
+                acc
+            }
+        });
+        if m > n
+            && (col_cos_max <= 64.0 * f64::EPSILON || (grad_norm <= tol && col_cos_max <= cos_tol))
+        {
+            return Ok(theta);
+        }
+        if m <= n && grad_norm == 0.0 {
+            return Err(MathError::Singular);
+        }
         let jtj = &jt * &j;
         let mut accepted = false;
-        for _ in 0..32 {
+        let mut first_pred = f64::INFINITY;
+        for inner in 0..32 {
             let damped = || {
                 let mut a = jtj.clone();
                 for i in 0..a.nrows() {
@@ -457,8 +492,12 @@ where
                     .solve(&rhs, 1e-12)
                     .map_err(|_| MathError::Singular)?,
             };
-            if d.norm() < tol {
-                return Ok(theta);
+            if inner == 0 {
+                let jd = &j * &d;
+                first_pred = (2.0 * rhs.dot(&d) - jd.norm_squared()).max(0.0);
+            }
+            if d.norm() == 0.0 {
+                break;
             }
             let trial = &theta + &d;
             let (rt, _) = residual(&trial);
@@ -472,14 +511,37 @@ where
                 return Err(MathError::NonFiniteEvaluation);
             }
             if trial_cost < cost {
+                let rel_step = d.norm() / (1.0 + theta.norm());
                 theta = trial;
                 lambda = (lambda * 0.3).max(1e-12);
                 accepted = true;
+                if trial_cost < tol * tol
+                    || (d.norm() <= 16.0 * f64::EPSILON * (1.0 + theta.norm())
+                        && at_roundoff_root(&rt, &theta, &j))
+                    || (m > n && rel_step < tol && col_cos_max <= cos_tol.max(1e-2))
+                {
+                    return Ok(theta);
+                }
                 break;
             }
             lambda = (lambda * 10.0).min(1e16);
         }
-        if !accepted && lambda >= 1e16 {
+        if !accepted {
+            // Accept only when stalled at floating-point roundoff around a true
+            // zero-residual root or at a genuine overdetermined stationary minimum.
+            if at_roundoff_root(&r, &theta, &j) {
+                return Ok(theta);
+            }
+            if m > n
+                && col_cos_max <= cos_tol.max(1e-2)
+                && (first_pred <= (1e-10 * cost).max(tol * tol)
+                    || grad_norm <= tol * (1.0 + j_norm * r_norm))
+            {
+                return Ok(theta);
+            }
+            if m <= n && grad_norm <= tol {
+                return Err(MathError::Singular);
+            }
             return Err(MathError::MaxIterations);
         }
     }

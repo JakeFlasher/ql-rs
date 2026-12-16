@@ -1,7 +1,7 @@
 //! Day-count-aware interest rates. Hybrid conventions are chosen at the cashflow
 //! level, not by comparing the elapsed time of a direct conversion to one coupon.
 
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_time::{Date, DayCounter, Frequency};
 use thiserror::Error;
 
@@ -149,17 +149,21 @@ impl<T: Real> InterestRate<T> {
     }
 
     pub fn compound_factor(&self, t: T) -> Result<T, InterestRateError> {
-        if self.compounding == Compounding::Simple {
-            return positive(self.rate.mul_add(time(t)?, T::one()));
-        }
-        positive((self.force(t)? * t).exp())
+        TapeScope::rollback_on_err(|| {
+            if self.compounding == Compounding::Simple {
+                return positive(self.rate.mul_add(time(t)?, T::one()));
+            }
+            positive((self.force(t)? * t).exp())
+        })
     }
 
     pub fn discount_factor(&self, t: T) -> Result<T, InterestRateError> {
-        if self.compounding == Compounding::Simple {
-            return positive(T::one() / self.compound_factor(t)?);
-        }
-        positive((-self.force(t)? * t).exp())
+        TapeScope::rollback_on_err(|| {
+            if self.compounding == Compounding::Simple {
+                return positive(T::one() / self.compound_factor(t)?);
+            }
+            positive((-self.force(t)? * t).exp())
+        })
     }
 
     pub fn compound_factor_between(
@@ -187,20 +191,22 @@ impl<T: Real> InterestRate<T> {
         compounding: Compounding,
         t: T,
     ) -> Result<Self, InterestRateError> {
-        positive(compound)?;
-        time(t)?;
-        if t.val() == 0.0 && compound.val() != 1.0 {
-            return Err(InterestRateError::InvalidPeriod);
-        }
-        if t.val() > 0.0 && compounding == Compounding::Simple {
-            return Self::quote_at((compound - 1.0) / t, day_counter, compounding, t);
-        }
-        let force = if t.val() == 0.0 {
-            T::zero()
-        } else {
-            compound.ln() / t
-        };
-        Self::from_force(force, day_counter, compounding, t)
+        TapeScope::rollback_on_err(|| {
+            positive(compound)?;
+            time(t)?;
+            if t.val() == 0.0 && compound.val() != 1.0 {
+                return Err(InterestRateError::InvalidPeriod);
+            }
+            if t.val() > 0.0 && compounding == Compounding::Simple {
+                return Self::quote_at((compound - 1.0) / t, day_counter, compounding, t);
+            }
+            let force = if t.val() == 0.0 {
+                T::zero()
+            } else {
+                compound.ln() / t
+            };
+            Self::from_force(force, day_counter, compounding, t)
+        })
     }
 
     fn from_force(
@@ -260,7 +266,9 @@ impl<T: Real> InterestRate<T> {
     }
 
     pub fn equivalent_rate(&self, comp: Compounding, t: T) -> Result<Self, InterestRateError> {
-        Self::from_force(self.force(t)?, self.day_counter.clone(), comp, t)
+        TapeScope::rollback_on_err(|| {
+            Self::from_force(self.force(t)?, self.day_counter.clone(), comp, t)
+        })
     }
 
     pub fn equivalent_rate_between(
@@ -271,17 +279,19 @@ impl<T: Real> InterestRate<T> {
         end: Date,
         reference: Option<(Date, Date)>,
     ) -> Result<Self, InterestRateError> {
-        let t_src = year_fraction(&self.day_counter, start, end, reference)?;
-        let t_dst: T = year_fraction(&dc, start, end, reference)?;
-        let force = self.force(t_src)?;
-        let force = if t_dst.val() == 0.0 {
-            if t_src.val() != 0.0 && force.val() != 0.0 {
-                return Err(InterestRateError::InvalidPeriod);
-            }
-            T::zero()
-        } else {
-            force * (t_src / t_dst)
-        };
-        Self::from_force(force, dc, comp, t_dst)
+        TapeScope::rollback_on_err(|| {
+            let t_src = year_fraction(&self.day_counter, start, end, reference)?;
+            let t_dst: T = year_fraction(&dc, start, end, reference)?;
+            let force = self.force(t_src)?;
+            let force = if t_dst.val() == 0.0 {
+                if t_src.val() != 0.0 && force.val() != 0.0 {
+                    return Err(InterestRateError::InvalidPeriod);
+                }
+                T::zero()
+            } else {
+                force * (t_src / t_dst)
+            };
+            Self::from_force(force, dc, comp, t_dst)
+        })
     }
 }

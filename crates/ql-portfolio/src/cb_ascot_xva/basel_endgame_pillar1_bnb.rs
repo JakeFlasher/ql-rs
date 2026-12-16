@@ -66,13 +66,19 @@ fn lift<const Q: usize>(x: f64) -> Dual2<Q> {
 pub fn solve_basel_endgame_pillar1_bnb<const Q: usize>(
     s: &BaselEndgamePillar1Spec,
 ) -> Result<BaselEndgameBnbReport<Q>, BaselEndgameBnbError> {
+    if !s.capital_cap.is_finite() || s.capital_cap < 0.0 {
+        return Err(BaselEndgameBnbError::InvalidInput("invalid capital_cap"));
+    }
     if s.candidates.is_empty() {
         return Err(BaselEndgameBnbError::NoFeasibleWinner);
     }
     let mut best: Option<Box<BaselEndgameWinner<Q>>> = None;
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
-    for (i, c) in s.candidates.iter().enumerate() {
+    let n = s.candidates.len();
+    for step in 0..n {
+        let i = if s.reversed { n - 1 - step } else { step };
+        let c = &s.candidates[i];
         let r = try_evaluate_basel_endgame(c)
             .map_err(|_| BaselEndgameBnbError::InvalidInput("invalid candidate"))?;
         let val = r.capital_requirement.val();

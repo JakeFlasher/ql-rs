@@ -347,25 +347,45 @@ pub struct FollmerSchiedEntropicSpectralRiskReport<T: Real = f64> {
 pub fn evaluate_follmer_schied_entropic_and_spectral_risk<T: Real>(
     s: &FollmerSchiedEntropicSpectralRiskSpec<T>,
 ) -> FollmerSchiedEntropicSpectralRiskReport<T> {
+    if s.ordered_losses.is_empty() {
+        return FollmerSchiedEntropicSpectralRiskReport {
+            expected_loss: T::zero(),
+            entropic_convex_risk_measure: T::zero(),
+            worst_case_esscher_expected_loss: T::zero(),
+            relative_entropy_kl_penalty: T::zero(),
+            fenchel_duality_conservation_error: T::zero(),
+            kusuoka_power_spectral_risk_measure: T::zero(),
+            spectral_weights_sum_error: T::zero(),
+            spectral_risk_loading_over_mean: T::zero(),
+        };
+    }
     let n = T::from_f64(s.ordered_losses.len() as f64);
     let mut e = T::zero();
+    let mut x_max = f64::NEG_INFINITY;
     for &x in &s.ordered_losses {
         e += x;
+        if x.val() > x_max {
+            x_max = x.val();
+        }
     }
     e /= n;
+    let shift = if x_max.is_finite() { x_max } else { 0.0 };
+    let theta = s.entropic_theta.max_val(T::from_f64(1e-12));
     let mut zsum = T::zero();
     for &x in &s.ordered_losses {
-        zsum += (s.entropic_theta * x).exp();
+        zsum += (theta * (x - shift)).exp();
     }
-    let rho = (zsum / n).ln() / s.entropic_theta.max_val(T::from_f64(1e-12));
+    let log_z_over_n = (zsum / n).ln();
+    let rho = T::from_f64(shift) + log_z_over_n / theta;
     let mut sp = T::zero();
     let mut w_sum = T::zero();
     let mut qmean = T::zero();
     let mut kl = T::zero();
     for &x in &s.ordered_losses {
-        let qi = (s.entropic_theta * x).exp() / zsum;
+        let d = x - shift;
+        let qi = (theta * d).exp() / zsum;
         qmean += qi * x;
-        kl += qi * (n * qi).max_val(T::from_f64(1e-12)).ln();
+        kl += qi * (theta * d - log_z_over_n);
     }
     let mut prev_pow = T::zero();
     for (i, &x) in s.ordered_losses.iter().enumerate() {
@@ -381,9 +401,7 @@ pub fn evaluate_follmer_schied_entropic_and_spectral_risk<T: Real>(
         entropic_convex_risk_measure: rho,
         worst_case_esscher_expected_loss: qmean,
         relative_entropy_kl_penalty: kl,
-        fenchel_duality_conservation_error: (rho
-            - (qmean - kl / s.entropic_theta.max_val(T::from_f64(1e-12))))
-        .abs(),
+        fenchel_duality_conservation_error: (rho - (qmean - kl / theta)).abs(),
         kusuoka_power_spectral_risk_measure: sp,
         spectral_weights_sum_error: ((w_sum - T::one()) * (w_sum - T::one()) + T::from_f64(1e-30))
             .sqrt(),

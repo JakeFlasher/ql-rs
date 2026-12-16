@@ -1707,3 +1707,115 @@ fn heston_and_double_heston_cos_price_c2_switch_points() {
         }
     }
 }
+
+#[test]
+fn hull_white_swaption_jamshidian_extreme_rstar_and_tape_rollback() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    use ql_curves::{FlatForwardCurve, YieldTermStructure};
+    use ql_models::{HullWhite1F, HwBondCashflow};
+    use ql_time::Date;
+
+    // High mean reversion & steep curve push r* < -0.5.
+    let curve = FlatForwardCurve::new(Date(0), 0.12);
+    let hw = HullWhite1F {
+        a: 1.5,
+        sigma: 0.01,
+    };
+    let pay_times = [2.0, 3.0, 4.0, 5.0, 6.0];
+    let accruals = [1.0; 5];
+    let got = hw
+        .swaption_jamshidian(&curve, 1.0, &pay_times, &accruals, 0.02, true)
+        .unwrap();
+    let pe = curve.discount_factor(1.0);
+    let cfs: Vec<HwBondCashflow<f64>> = pay_times
+        .iter()
+        .enumerate()
+        .map(|(i, &tm)| HwBondCashflow {
+            payment_time: tm,
+            discount: curve.discount_factor(tm),
+            amount: if i + 1 == pay_times.len() { 1.02 } else { 0.02 },
+        })
+        .collect();
+    let expected = hw
+        .forward_coupon_bond_option(1.0, 1.0, pe, &cfs, 1.0, false)
+        .unwrap();
+    assert!(
+        (got - expected).abs() < 1e-13,
+        "got={got} expected={expected}"
+    );
+    assert!((got - 0.337_395_15).abs() < 1e-7);
+
+    // Dual sensitivity w.r.t. mean reversion `a` matches central FD.
+    let ad = HullWhite1F {
+        a: Dual::<1>::variable(1.5, 0),
+        sigma: Dual::from_value(0.01),
+    }
+    .swaption_jamshidian(
+        &FlatForwardCurve::new(Date(0), Dual::from_value(0.12)),
+        1.0,
+        &pay_times,
+        &accruals,
+        Dual::from_value(0.02),
+        true,
+    )
+    .unwrap();
+    let h = 1e-6;
+    let fd = (HullWhite1F {
+        a: 1.5 + h,
+        sigma: 0.01,
+    }
+    .swaption_jamshidian(&curve, 1.0, &pay_times, &accruals, 0.02, true)
+    .unwrap()
+        - HullWhite1F {
+            a: 1.5 - h,
+            sigma: 0.01,
+        }
+        .swaption_jamshidian(&curve, 1.0, &pay_times, &accruals, 0.02, true)
+        .unwrap())
+        / (2.0 * h);
+    assert!((ad.d[0] - fd).abs() < 1e-7, "ad={} fd={fd}", ad.d[0]);
+
+    // TapeScope::rollback_on_err on both swaption_jamshidian and forward_coupon_bond_option.
+    let guard = TapeScope::guard();
+    let (a_tv, s_tv, r_tv) =
+        TapeScope::with_active(|t| (t.input(1.5), t.input(0.01), t.input(0.12)));
+    let before = TapeScope::with_active(|t| t.len());
+    let bad_curve = FlatForwardCurve::new(Date(0), r_tv);
+    assert!(
+        HullWhite1F {
+            a: a_tv,
+            sigma: s_tv
+        }
+        .swaption_jamshidian(
+            &bad_curve,
+            1.0,
+            &pay_times,
+            &accruals,
+            TapeVar::from_f64(f64::NAN),
+            true,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(
+        HullWhite1F {
+            a: a_tv,
+            sigma: s_tv
+        }
+        .forward_coupon_bond_option(
+            1.0,
+            1.0,
+            TapeVar::from_f64(0.9),
+            &[HwBondCashflow {
+                payment_time: 2.0,
+                discount: TapeVar::from_f64(0.85),
+                amount: TapeVar::from_f64(-1.0),
+            }],
+            TapeVar::one(),
+            false,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

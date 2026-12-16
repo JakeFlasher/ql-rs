@@ -185,3 +185,35 @@ fn stub_at_natural_or_opposite_endpoint() {
         );
     }
 }
+
+#[test]
+fn forward_regular_final_period_and_business_eom_backward_are_regular() {
+    // Forward with both first_date and next_to_last_date where [next_to_last, end] is exact 6M.
+    check(
+        builder(20240115, 20250415, 6, R::Forward)
+            .first_date(Some(d(20240415)))
+            .next_to_last_date(Some(d(20241015))),
+        &[20240115, 20240415, 20241015, 20250415],
+        &[false, true, true],
+    );
+    // 1-period Backward EOM where termination is last business day of month (2024-08-31 is Sat).
+    for rule in [R::Backward, R::Forward] {
+        check(
+            builder(20240531, 20240830, 3, rule)
+                .end_of_month(true)
+                .convention(B::ModifiedFollowing),
+            &[20240531, 20240830],
+            &[true],
+        );
+    }
+    // Both endpoints are business EOM (2024-08-30 Fri and 2024-11-29 Fri).
+    for rule in [R::Backward, R::Forward] {
+        check(
+            builder(20240830, 20241129, 3, rule)
+                .end_of_month(true)
+                .convention(B::ModifiedFollowing),
+            &[20240830, 20241129],
+            &[true],
+        );
+    }
+}

@@ -2,7 +2,7 @@
 use crate::{
     CpiInterpolation, DatedYoyError, InflationSwapSide, MonthlyCpiIndex, YoyHistory, YoyObservation,
 };
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, SwapPayment, SwapValuationDates, YieldTermStructure,
 };
@@ -145,66 +145,68 @@ impl DatedYoySwap {
         mut forecast_yoy: impl FnMut(Date) -> Result<T, E>,
         mut forecast_cpi: Option<&mut dyn FnMut(Date) -> Result<T, E>>,
     ) -> Result<DatedYoySwapValue<T>, E> {
-        if !dates.valid(as_of, discount.reference_date())
-            || !fixed_rate.all_lanes_finite()
-            || !spread.all_lanes_finite()
-        {
-            return Err(DatedYoySwapError::InvalidTerms.into());
-        }
-        let disc = CashflowDiscount::new(discount, clock, dates.npv_date)
-            .map_err(DatedYoySwapError::from)?;
-        let fa = disc
-            .fixed_annuity(&self.fixed, self.notional, dates)
-            .map_err(DatedYoySwapError::from)?;
-        let mut ya = T::zero();
-        let mut projected = T::zero();
-        for c in &self.yoy {
-            if !dates.entitled(c.payment_date) {
-                continue;
-            }
-            if !self.index.accepts(history) {
+        TapeScope::rollback_on_err(|| {
+            if !dates.valid(as_of, discount.reference_date())
+                || !fixed_rate.all_lanes_finite()
+                || !spread.all_lanes_finite()
+            {
                 return Err(DatedYoySwapError::InvalidTerms.into());
             }
-            let df = disc.at(c.payment_date).map_err(DatedYoySwapError::from)?;
-            let a = df * c.accrual_fraction * self.notional;
-            let r = match &mut forecast_cpi {
-                None => c.observation.rate(as_of, history, &mut forecast_yoy)?,
-                Some(f) => c.observation.rate_with_cpi_forecast(
-                    as_of,
-                    history,
-                    &mut forecast_yoy,
-                    &mut **f,
-                )?,
+            let disc = CashflowDiscount::new(discount, clock, dates.npv_date)
+                .map_err(DatedYoySwapError::from)?;
+            let fa = disc
+                .fixed_annuity(&self.fixed, self.notional, dates)
+                .map_err(DatedYoySwapError::from)?;
+            let mut ya = T::zero();
+            let mut projected = T::zero();
+            for c in &self.yoy {
+                if !dates.entitled(c.payment_date) {
+                    continue;
+                }
+                if !self.index.accepts(history) {
+                    return Err(DatedYoySwapError::InvalidTerms.into());
+                }
+                let df = disc.at(c.payment_date).map_err(DatedYoySwapError::from)?;
+                let a = df * c.accrual_fraction * self.notional;
+                let r = match &mut forecast_cpi {
+                    None => c.observation.rate(as_of, history, &mut forecast_yoy)?,
+                    Some(f) => c.observation.rate_with_cpi_forecast(
+                        as_of,
+                        history,
+                        &mut forecast_yoy,
+                        &mut **f,
+                    )?,
+                };
+                ya += a;
+                projected = r.mul_add(a, projected);
+            }
+            let fixed = fa * fixed_rate;
+            let yy = spread.mul_add(ya, projected);
+            let sign = if self.side == InflationSwapSide::PayFixed {
+                1.
+            } else {
+                -1.
             };
-            ya += a;
-            projected = r.mul_add(a, projected);
-        }
-        let fixed = fa * fixed_rate;
-        let yy = spread.mul_add(ya, projected);
-        let sign = if self.side == InflationSwapSide::PayFixed {
-            1.
-        } else {
-            -1.
-        };
-        let npv = (yy - fixed) * sign;
-        let fair_fixed_rate = (fa.val() > 0.).then(|| yy / fa);
-        let fair_spread = (ya.val() > 0.).then(|| (fixed - projected) / ya);
-        if ![fa, ya, fixed, yy, npv]
-            .iter()
-            .all(|v| v.all_lanes_finite())
-            || fair_fixed_rate.is_some_and(|v| !v.all_lanes_finite())
-            || fair_spread.is_some_and(|v| !v.all_lanes_finite())
-        {
-            return Err(DatedYoySwapError::InvalidValue.into());
-        }
-        Ok(DatedYoySwapValue {
-            npv,
-            fixed_leg_npv: fixed * (-sign),
-            yoy_leg_npv: yy * sign,
-            fixed_annuity: fa,
-            yoy_annuity: ya,
-            fair_fixed_rate,
-            fair_spread,
+            let npv = (yy - fixed) * sign;
+            let fair_fixed_rate = (fa.val() > 0.).then(|| yy / fa);
+            let fair_spread = (ya.val() > 0.).then(|| (fixed - projected) / ya);
+            if ![fa, ya, fixed, yy, npv]
+                .iter()
+                .all(|v| v.all_lanes_finite())
+                || fair_fixed_rate.is_some_and(|v| !v.all_lanes_finite())
+                || fair_spread.is_some_and(|v| !v.all_lanes_finite())
+            {
+                return Err(DatedYoySwapError::InvalidValue.into());
+            }
+            Ok(DatedYoySwapValue {
+                npv,
+                fixed_leg_npv: fixed * (-sign),
+                yoy_leg_npv: yy * sign,
+                fixed_annuity: fa,
+                yoy_annuity: ya,
+                fair_fixed_rate,
+                fair_spread,
+            })
         })
     }
 }

@@ -1488,8 +1488,90 @@ pub fn analyze_es_clarke_subdifferential(
     let q = tied_scenarios.len();
     let inv_mass = 1.0 / tail_mass;
 
+    let max_abs_loss = scenario_trade_losses
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|x| x.abs())
+        .fold(0.0_f64, f64::max);
+    let loss_scale = max_abs_loss.max(f64::MIN_POSITIVE);
+    let row_equiv_tol = 1e-13 * loss_scale;
+    let dedup_tol = 1e-12 * loss_scale;
+
+    let normalize_diff_rows = |raw_rows: Vec<Vec<f64>>| -> Vec<Vec<f64>> {
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for row in raw_rows {
+            let max_abs = row.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+            if max_abs <= row_equiv_tol {
+                continue;
+            }
+            let unit_norm = row
+                .iter()
+                .map(|&x| {
+                    let u = x / max_abs;
+                    u * u
+                })
+                .sum::<f64>()
+                .sqrt();
+            if unit_norm > 0.0 && unit_norm.is_finite() {
+                out.push(row.into_iter().map(|x| (x / max_abs) / unit_norm).collect());
+            }
+        }
+        out
+    };
+
+    // Partition tied scenarios into equivalence classes of identical trade-loss vectors
+    // (`||L_a - L_b||_inf <= 1e-13 * loss_scale`) so duplicate rows never inject zero
+    // constraints into the directional separation LP.
+    let mut class_of_pos = vec![0_usize; q];
+    let mut class_rep_rows: Vec<&[f64]> = Vec::new();
+    let mut class_sizes: Vec<usize> = Vec::new();
+    for (pos, &scen_idx) in tied_scenarios.iter().enumerate() {
+        let row = &scenario_trade_losses[scen_idx];
+        if let Some(cid) = class_rep_rows.iter().position(|rep| {
+            rep.iter()
+                .zip(row.iter())
+                .all(|(a, b)| (a - b).abs() <= row_equiv_tol)
+        }) {
+            class_of_pos[pos] = cid;
+            class_sizes[cid] += 1;
+        } else {
+            let cid = class_rep_rows.len();
+            class_rep_rows.push(row.as_slice());
+            class_sizes.push(1);
+            class_of_pos[pos] = cid;
+        }
+    }
+    let num_classes = class_rep_rows.len();
+
     let mut candidate_vertices = Vec::new();
+    let mut class_consistent = Vec::new();
     let tail_slots_from_tied: usize;
+
+    let build_candidate_vertex = |selected: Vec<usize>,
+                                  subgradient: Vec<f64>,
+                                  diff_rows: Option<Vec<Vec<f64>>>|
+     -> Result<ClarkeCandidateVertex, BaselFrtbImaError> {
+        let (margin, witness, pivots, is_realizable) = match diff_rows {
+            None => (0.0, vec![0.0; m_trades], 0, false),
+            Some(rows) => {
+                let norm_rows = normalize_diff_rows(rows);
+                if norm_rows.is_empty() {
+                    (1.0, vec![0.0; m_trades], 0, true)
+                } else {
+                    let (m, w, pv) = solve_directional_realizability_lp(m_trades, &norm_rows)?;
+                    (m, w, pv, m > 1e-9)
+                }
+            }
+        };
+        Ok(ClarkeCandidateVertex {
+            selected_tied_scenarios: selected,
+            subgradient,
+            realizability_margin: margin,
+            witness_direction: witness,
+            is_realizable,
+            simplex_pivots: pivots,
+        })
+    };
 
     if theta == 0.0 {
         let r = k_tail.saturating_sub(p);
@@ -1512,19 +1594,16 @@ pub fn analyze_es_clarke_subdifferential(
                 is_realizable: true,
                 simplex_pivots: 0,
             });
+            class_consistent.push(true);
         } else {
             let combos = generate_combinations(q, r, 4096)?;
             for combo in combos {
-                let mut in_sel = vec![false; q];
+                let mut sel_count = vec![0_usize; num_classes];
                 for &c_idx in &combo {
-                    in_sel[c_idx] = true;
+                    sel_count[class_of_pos[c_idx]] += 1;
                 }
                 let selected: Vec<usize> =
                     combo.iter().map(|&c_idx| tied_scenarios[c_idx]).collect();
-                let unselected: Vec<usize> = (0..q)
-                    .filter(|&c_idx| !in_sel[c_idx])
-                    .map(|c_idx| tied_scenarios[c_idx])
-                    .collect();
 
                 let mut g = base_grad.clone();
                 for &s_in in &selected {
@@ -1536,27 +1615,52 @@ pub fn analyze_es_clarke_subdifferential(
                     *gm *= inv_mass;
                 }
 
-                let mut diff_rows = Vec::with_capacity(selected.len() * unselected.len());
-                for &s_in in &selected {
-                    for &s_out in &unselected {
-                        let diff: Vec<f64> = (0..m_trades)
-                            .map(|m| {
-                                scenario_trade_losses[s_in][m] - scenario_trade_losses[s_out][m]
-                            })
-                            .collect();
-                        diff_rows.push(diff);
+                let mut full_classes = Vec::new();
+                let mut partial_classes = Vec::new();
+                let mut empty_classes = Vec::new();
+                for cid in 0..num_classes {
+                    if sel_count[cid] == class_sizes[cid] {
+                        full_classes.push(cid);
+                    } else if sel_count[cid] == 0 {
+                        empty_classes.push(cid);
+                    } else {
+                        partial_classes.push(cid);
                     }
                 }
-                let (margin, witness, pivots) =
-                    solve_directional_realizability_lp(m_trades, &diff_rows)?;
-                candidate_vertices.push(ClarkeCandidateVertex {
-                    selected_tied_scenarios: selected,
-                    subgradient: g,
-                    realizability_margin: margin,
-                    witness_direction: witness,
-                    is_realizable: margin > 1e-9,
-                    simplex_pivots: pivots,
+
+                let is_consistent = partial_classes.len() <= 1;
+                let diff_rows = is_consistent.then(|| {
+                    let mut rows = Vec::new();
+                    if let Some(&c_part) = partial_classes.first() {
+                        for &c_in in &full_classes {
+                            rows.push(
+                                (0..m_trades)
+                                    .map(|m| class_rep_rows[c_in][m] - class_rep_rows[c_part][m])
+                                    .collect::<Vec<f64>>(),
+                            );
+                        }
+                        for &c_out in &empty_classes {
+                            rows.push(
+                                (0..m_trades)
+                                    .map(|m| class_rep_rows[c_part][m] - class_rep_rows[c_out][m])
+                                    .collect::<Vec<f64>>(),
+                            );
+                        }
+                    } else {
+                        for &c_in in &full_classes {
+                            for &c_out in &empty_classes {
+                                rows.push(
+                                    (0..m_trades)
+                                        .map(|m| class_rep_rows[c_in][m] - class_rep_rows[c_out][m])
+                                        .collect::<Vec<f64>>(),
+                                );
+                            }
+                        }
+                    }
+                    rows
                 });
+                candidate_vertices.push(build_candidate_vertex(selected, g, diff_rows)?);
+                class_consistent.push(is_consistent);
             }
         }
     } else {
@@ -1580,12 +1684,15 @@ pub fn analyze_es_clarke_subdifferential(
                 is_realizable: true,
                 simplex_pivots: 0,
             });
+            class_consistent.push(true);
         } else {
             let full_combos = generate_combinations(q, r_full, 4096)?;
             for combo in full_combos {
                 let mut is_full = vec![false; q];
+                let mut full_count = vec![0_usize; num_classes];
                 for &idx in &combo {
                     is_full[idx] = true;
+                    full_count[class_of_pos[idx]] += 1;
                 }
                 let full_scens: Vec<usize> = combo.iter().map(|&idx| tied_scenarios[idx]).collect();
                 let rem_positions: Vec<usize> = (0..q).filter(|&idx| !is_full[idx]).collect();
@@ -1593,12 +1700,13 @@ pub fn analyze_es_clarke_subdifferential(
                 // When rem_positions.len() == 1, the unique remaining scenario gets theta automatically.
                 for &frac_pos in &rem_positions {
                     let s_frac = tied_scenarios[frac_pos];
-                    let zero_scens: Vec<usize> = rem_positions
-                        .iter()
-                        .copied()
-                        .filter(|&pos| pos != frac_pos)
-                        .map(|pos| tied_scenarios[pos])
-                        .collect();
+                    let c_frac = class_of_pos[frac_pos];
+                    let mut zero_count = vec![0_usize; num_classes];
+                    for &pos in &rem_positions {
+                        if pos != frac_pos {
+                            zero_count[class_of_pos[pos]] += 1;
+                        }
+                    }
 
                     let mut g = base_grad.clone();
                     for &s_in in &full_scens {
@@ -1613,56 +1721,67 @@ pub fn analyze_es_clarke_subdifferential(
                         *gm *= inv_mass;
                     }
 
-                    let mut diff_rows = Vec::with_capacity(full_scens.len() + zero_scens.len());
-                    for &s_in in &full_scens {
-                        let diff: Vec<f64> = (0..m_trades)
-                            .map(|m| {
-                                scenario_trade_losses[s_in][m] - scenario_trade_losses[s_frac][m]
-                            })
-                            .collect();
-                        diff_rows.push(diff);
-                    }
-                    for &s_zero in &zero_scens {
-                        let diff: Vec<f64> = (0..m_trades)
-                            .map(|m| {
-                                scenario_trade_losses[s_frac][m] - scenario_trade_losses[s_zero][m]
-                            })
-                            .collect();
-                        diff_rows.push(diff);
-                    }
-
-                    let (margin, witness, pivots) =
-                        solve_directional_realizability_lp(m_trades, &diff_rows)?;
+                    let split_other_class = (0..num_classes)
+                        .any(|cid| cid != c_frac && full_count[cid] > 0 && zero_count[cid] > 0);
+                    let is_consistent = !split_other_class;
+                    let diff_rows = is_consistent.then(|| {
+                        let mut rows = Vec::new();
+                        for cid in 0..num_classes {
+                            if cid == c_frac {
+                                continue;
+                            }
+                            if full_count[cid] > 0 {
+                                rows.push(
+                                    (0..m_trades)
+                                        .map(|m| class_rep_rows[cid][m] - class_rep_rows[c_frac][m])
+                                        .collect::<Vec<f64>>(),
+                                );
+                            } else if zero_count[cid] > 0 {
+                                rows.push(
+                                    (0..m_trades)
+                                        .map(|m| class_rep_rows[c_frac][m] - class_rep_rows[cid][m])
+                                        .collect::<Vec<f64>>(),
+                                );
+                            }
+                        }
+                        rows
+                    });
                     let mut selected = full_scens.clone();
                     selected.push(s_frac);
-                    candidate_vertices.push(ClarkeCandidateVertex {
-                        selected_tied_scenarios: selected,
-                        subgradient: g,
-                        realizability_margin: margin,
-                        witness_direction: witness,
-                        is_realizable: margin > 1e-9,
-                        simplex_pivots: pivots,
-                    });
+                    candidate_vertices.push(build_candidate_vertex(selected, g, diff_rows)?);
+                    class_consistent.push(is_consistent);
                 }
             }
         }
     }
 
-    // If all tied scenarios have identical loss rows (all pairwise diffs == 0), every candidate
-    // shares the exact same subgradient with mu* == 0: keep the unique shared subgradient!
+    // If no candidate passed strict positive margin, promote only the best class-consistent
+    // candidate (never a candidate disqualified by `split_other_class` or `partial_classes > 1`).
     if candidate_vertices.iter().all(|v| !v.is_realizable)
-        && let Some(first) = candidate_vertices.first_mut()
+        && let Some((best_idx, _)) = candidate_vertices
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| class_consistent[*idx])
+            .max_by(|(_, a), (_, b)| a.realizability_margin.total_cmp(&b.realizability_margin))
     {
-        first.is_realizable = true;
+        candidate_vertices[best_idx].is_realizable = true;
     }
 
     let total_algebraic_candidates = candidate_vertices.len();
-    let mut realizable_vertices = Vec::new();
-    let mut realizable_subsets = Vec::new();
+    let mut realizable_vertices: Vec<Vec<f64>> = Vec::new();
+    let mut realizable_subsets: Vec<Vec<usize>> = Vec::new();
     for v in &candidate_vertices {
         if v.is_realizable {
-            realizable_vertices.push(v.subgradient.clone());
-            realizable_subsets.push(v.selected_tied_scenarios.clone());
+            let is_dup = realizable_vertices.iter().any(|existing| {
+                existing
+                    .iter()
+                    .zip(v.subgradient.iter())
+                    .all(|(a, b)| (a - b).abs() <= dedup_tol)
+            });
+            if !is_dup {
+                realizable_vertices.push(v.subgradient.clone());
+                realizable_subsets.push(v.selected_tied_scenarios.clone());
+            }
         }
     }
 
@@ -1670,7 +1789,7 @@ pub fn analyze_es_clarke_subdifferential(
         || realizable_vertices.windows(2).all(|w| {
             w[0].iter()
                 .zip(w[1].iter())
-                .all(|(a, b)| (a - b).abs() <= 1e-12)
+                .all(|(a, b)| (a - b).abs() <= dedup_tol)
         });
 
     Ok(ClarkeSubdiffAnalysis {
@@ -1687,7 +1806,8 @@ pub fn analyze_es_clarke_subdifferential(
     })
 }
 
-/// Return only the strictly LP-realizable Clarke extreme vertices at `weights`.
+/// Return only the strictly LP-realizable Clarke extreme vertices at `weights`,
+/// deduplicated by subgradient within `1e-12 * max |L_{s,m}|`.
 pub fn filter_realizable_clarke_es_vertices(
     scenario_trade_losses: &[Vec<f64>],
     weights: &[f64],
@@ -1696,11 +1816,29 @@ pub fn filter_realizable_clarke_es_vertices(
 ) -> Result<Vec<ClarkeCandidateVertex>, BaselFrtbImaError> {
     let analysis =
         analyze_es_clarke_subdifferential(scenario_trade_losses, weights, alpha, tie_tol)?;
-    Ok(analysis
-        .candidate_vertices
-        .into_iter()
-        .filter(|v| v.is_realizable)
-        .collect())
+    let max_abs_loss = scenario_trade_losses
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|x| x.abs())
+        .fold(0.0_f64, f64::max);
+    let dedup_tol = 1e-12 * max_abs_loss.max(f64::MIN_POSITIVE);
+    let mut unique: Vec<ClarkeCandidateVertex> = Vec::new();
+    for v in analysis.candidate_vertices {
+        if !v.is_realizable {
+            continue;
+        }
+        let is_dup = unique.iter().any(|existing| {
+            existing
+                .subgradient
+                .iter()
+                .zip(v.subgradient.iter())
+                .all(|(a, b)| (a - b).abs() <= dedup_tol)
+        });
+        if !is_dup {
+            unique.push(v);
+        }
+    }
+    Ok(unique)
 }
 
 /// Desk-level slice of a multi-desk `FRTB-IMA` book for coalition Shapley capital allocation.

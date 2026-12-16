@@ -783,3 +783,77 @@ fn normalized_finite_wing_model_matches_direct_positive_density_not_an_unscaled_
         assert!(floor <= value.rate && value.rate <= cap);
     }
 }
+
+#[test]
+fn dated_cms_linear_tsr_and_hagan_roll_back_tape_on_err() {
+    use ql_ad::{TapeScope, TapeVar};
+
+    let guard = TapeScope::guard();
+    let (r_tv, mr_tv) = TapeScope::with_active(|t| (t.input(0.035), t.input(0.02)));
+    let (idx, ibor_idx) = index(true, vec![]);
+    let h = IndexFixings::empty(&ibor_idx);
+    let asof = d(2024, 5, 17);
+    let c = FlatForwardCurve::new(asof, r_tv);
+    let m = DatedSwapIndexMarket {
+        index: &idx,
+        ibor: IndexMarket {
+            as_of: asof,
+            history: &h,
+            policy: Default::default(),
+            forward: &c,
+            curve_clock: &Dc::Act365Fixed,
+        },
+        discount: &c,
+        discount_clock: &Dc::Act365Fixed,
+        today: TodayFixing::Forecast,
+    };
+    let coupon =
+        DatedCmsCoupon::<TapeVar>::new(&idx, terms(1.0, end(), false, CmsPayoff::Plain)).unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    let tsr_cfg = CmsLinearTsr {
+        vol_reference: asof,
+        vol_clock: &Dc::Act360,
+        mean_reversion: mr_tv,
+        smile_forward: None,
+        bounds: CmsRateBounds {
+            lower: 0.0001,
+            upper: 0.24,
+            outside: CmsWingPolicy::Reject,
+        },
+        quadrature_order: 16,
+    };
+    assert!(
+        coupon
+            .cash(&m, tsr_cfg, |_| Err(CmsError::InvalidSmile))
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let hagan_cfg = CmsHagan {
+        vol_reference: asof,
+        vol_clock: &Dc::Act360,
+        yield_curve: HaganYieldCurve::Standard,
+        replication: HaganReplication::Analytic,
+    };
+    assert!(
+        coupon
+            .cash_hagan(&m, hagan_cfg, |_| Err(CmsError::InvalidSmile))
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    assert!(
+        coupon
+            .price_hagan(
+                &m,
+                &c,
+                &Dc::Act365Fixed,
+                SwapValuationDates::at(asof),
+                hagan_cfg,
+                |_| Err(CmsError::InvalidSmile),
+            )
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

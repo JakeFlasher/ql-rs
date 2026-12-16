@@ -747,3 +747,155 @@ fn gsr_helper_zero_knot_root_extreme_ift_bracket_bisection_and_jamshidian_mf() {
     let mut tape: ArenaTape = guard.stop().unwrap();
     tape.clear();
 }
+
+#[test]
+fn jamshidian_swaption_handles_floating_stub_before_fixed_start_and_exact_dual2_hessian() {
+    use ql_curves::YieldTermStructure;
+    use ql_rates::Gaussian1dRateModel;
+    let ref_date = ymd(2024, 6, 14);
+    let dc = DayCounter::Act365Fixed;
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let ibor = clean_ibor_6m();
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: BusinessDayConvention::Unadjusted,
+        lag_business_days: 0,
+    };
+
+    // Floating starts at 2025-06-14 (exercise), while fixed starts at 2026-06-14 (mismatched front stub).
+    let exercise = ymd(2025, 6, 14);
+    let fixed_sched = ScheduleBuilder::new(
+        ymd(2026, 6, 14),
+        ymd(2028, 6, 14),
+        Period::Years(1),
+        cal.clone(),
+    )
+    .convention(BusinessDayConvention::Unadjusted)
+    .termination_convention(BusinessDayConvention::Unadjusted)
+    .rule(DateGenerationRule::Forward)
+    .build();
+    let float_sched =
+        ScheduleBuilder::new(exercise, ymd(2028, 6, 14), Period::Months(6), cal.clone())
+            .convention(BusinessDayConvention::Unadjusted)
+            .termination_convention(BusinessDayConvention::Unadjusted)
+            .rule(DateGenerationRule::Forward)
+            .build();
+    let stub_swap = DatedIborSwap::from_schedules(
+        &fixed_sched,
+        &float_sched,
+        DatedIborSwapTerms {
+            side: SwapType::Payer,
+            notional: 1000.0,
+            index: ibor.clone(),
+            fixed_tenor: Period::Years(1),
+            float_tenor: Period::Months(6),
+            fixed_clock: dc.clone(),
+            float_clock: dc.clone(),
+            fixed_payment: pay,
+            float_payment: pay,
+            coupon_convention: IborCouponConvention::default(),
+        },
+    )
+    .unwrap();
+
+    let curve = FlatForwardCurve::new(ref_date, 0.035);
+    let gsr =
+        DatedGsrModel::new(ref_date, dc.clone(), vec![], vec![0.012], vec![0.03], 10.0).unwrap();
+    let jam = Gaussian1dJamshidianSwaptionEngine::default();
+    let k_fix = 0.045;
+    let v_jam = jam
+        .price(&stub_swap, exercise, k_fix, &gsr, &curve, &dc)
+        .unwrap();
+
+    // Direct single-curve expectation E^{T*}[max(V_float(T_e, y) - V_fixed(T_e, y), 0) / N(T_e, y)] * P(0, T*)
+    // via dense midpoint quadrature on [-8, 8] so the payoff kink is resolved to < 1e-6.
+    let p0_t_star = curve.discount_factor(gsr.forward_measure_time());
+    let n_quad = 4000usize;
+    let y_lo = -8.0_f64;
+    let y_hi = 8.0_f64;
+    let dy = (y_hi - y_lo) / n_quad as f64;
+    let mut v_ref = 0.0;
+    for k in 0..n_quad {
+        let y = y_lo + (k as f64 + 0.5) * dy;
+        let phi = (-0.5 * y * y).exp() / (2.0 * std::f64::consts::PI).sqrt();
+        let p_start = gsr
+            .zerobond_at_dates(&curve, &dc, exercise, exercise, y)
+            .unwrap();
+        let p_end = gsr
+            .zerobond_at_dates(&curve, &dc, exercise, ymd(2028, 6, 14), y)
+            .unwrap();
+        let float_val = 1000.0 * (p_start - p_end);
+        let fixed_val: f64 = stub_swap
+            .fixed_leg()
+            .iter()
+            .map(|f| {
+                let p = gsr
+                    .zerobond_at_dates(&curve, &dc, exercise, f.payment_date, y)
+                    .unwrap();
+                k_fix * 1000.0 * f.fraction * p
+            })
+            .sum();
+        let num = Gaussian1dRateModel::numeraire_on_curve(&gsr, &curve, &dc, exercise, y).unwrap();
+        v_ref += phi * dy * (float_val - fixed_val).max(0.0) / num;
+    }
+    v_ref *= p0_t_star;
+    near(v_jam, v_ref, 1e-5);
+
+    // Exact 2nd-order IFT Dual2 Hessian on DatedGsrModel wrt (fixed_rate, flat_rate).
+    let aligned_fixed =
+        ScheduleBuilder::new(exercise, ymd(2028, 6, 14), Period::Years(1), cal.clone())
+            .convention(BusinessDayConvention::Unadjusted)
+            .termination_convention(BusinessDayConvention::Unadjusted)
+            .rule(DateGenerationRule::Forward)
+            .build();
+    let aligned_swap = DatedIborSwap::from_schedules(
+        &aligned_fixed,
+        &float_sched,
+        DatedIborSwapTerms {
+            side: SwapType::Payer,
+            notional: 1000.0,
+            index: ibor,
+            fixed_tenor: Period::Years(1),
+            float_tenor: Period::Months(6),
+            fixed_clock: dc.clone(),
+            float_clock: dc.clone(),
+            fixed_payment: pay,
+            float_payment: pay,
+            coupon_convention: IborCouponConvention::default(),
+        },
+    )
+    .unwrap();
+
+    let eval_d2 = |[k, r]: [Dual2<2>; 2]| {
+        let c = FlatForwardCurve::new(ref_date, r);
+        let m = DatedGsrModel::new(
+            ref_date,
+            dc.clone(),
+            vec![],
+            vec![Dual2::from_value(0.012)],
+            vec![Dual2::from_value(0.03)],
+            10.0,
+        )
+        .unwrap();
+        jam.price(&aligned_swap, exercise, k, &m, &c, &dc).unwrap()
+    };
+    let jet = eval_d2([Dual2::variable(0.035, 0), Dual2::variable(0.035, 1)]);
+    let h = 1e-4;
+    for idx in 0..2 {
+        let bump = |z: f64| {
+            if idx == 0 {
+                eval_d2([Dual2::from_value(0.035 + z), Dual2::from_value(0.035)]).val
+            } else {
+                eval_d2([Dual2::from_value(0.035), Dual2::from_value(0.035 + z)]).val
+            }
+        };
+        let fp1 = bump(h);
+        let fm1 = bump(-h);
+        let fp2 = bump(2.0 * h);
+        let fm2 = bump(-2.0 * h);
+        let fd1 = (-fp2 + 8.0 * fp1 - 8.0 * fm1 + fm2) / (12.0 * h);
+        let fd2 = (-fp2 + 16.0 * fp1 - 30.0 * jet.val + 16.0 * fm1 - fm2) / (12.0 * h * h);
+        near(jet.d1[idx], fd1, 1e-5);
+        near(jet.d2[idx][idx], fd2, 1e-6 * fd2.abs().max(1.0));
+    }
+}

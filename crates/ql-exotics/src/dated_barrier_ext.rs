@@ -1312,22 +1312,27 @@ impl SuoWangDoubleBarrierEngine {
                     let base_d2 = (s / f_end).ln();
                     let base_d3 = (l0 * l0 / (bound * s)).ln();
                     let base_d4 = (l0 * l0 / (f_end * s)).ln();
-                    for n in -self.series..=self.series {
-                        let nf = n as f64;
-                        let mu1 = (b - spec.delta1 - d_hi_minus_lo * nf) * 2.0 / sig2 + 1.0;
-                        let mu2 = d_hi_minus_lo * (2.0 * nf) / sig2;
-                        let mu3 = (b - spec.delta1 + d_hi_minus_lo * nf) * 2.0 / sig2 + 1.0;
+                    for m in -self.series..self.series {
+                        // Align unreflected image (nu = -m) and reflected image (nr = m - 1)
+                        // term-by-term with the upper-reflected flat Suo-Wang sum (-series..series),
+                        // guaranteeing Dual.val == f64 at delta1 = delta2 = 0 for every series >= 1.
+                        let nu = -(m as f64);
+                        let nr = (m - 1) as f64;
+                        let mu1 = (b - spec.delta1 - d_hi_minus_lo * nu) * 2.0 / sig2 + 1.0;
+                        let mu2 = d_hi_minus_lo * (2.0 * nu) / sig2;
+                        let mu3 = (b - spec.delta1 + d_hi_minus_lo * nr) * 2.0 / sig2 + 1.0;
 
-                        let shift = log_u_over_l * (2.0 * nf);
-                        let d1 = (base_d1 + shift) / std + bsig;
-                        let d2 = (base_d2 + shift) / std + bsig;
-                        let d3 = (base_d3 - shift) / std + bsig;
-                        let d4 = (base_d4 - shift) / std + bsig;
+                        let shift_u = log_u_over_l * (2.0 * nu);
+                        let shift_r = log_u_over_l * (2.0 * nr);
+                        let d1 = (base_d1 + shift_u) / std + bsig;
+                        let d2 = (base_d2 + shift_u) / std + bsig;
+                        let d3 = (base_d3 - shift_r) / std + bsig;
+                        let d4 = (base_d4 - shift_r) / std + bsig;
 
-                        let log_refl = log_l_over_s - log_u_over_l * nf;
-                        let log_w1a = mu1 * (log_u_over_l * nf) + mu2 * log_l_over_s;
+                        let log_refl = log_l_over_s - log_u_over_l * nr;
+                        let log_w1a = mu1 * (log_u_over_l * nu) + mu2 * log_l_over_s;
                         let log_w1b = mu3 * log_refl;
-                        let log_w2a = (mu1 - 2.0) * (log_u_over_l * nf) + mu2 * log_l_over_s;
+                        let log_w2a = (mu1 - 2.0) * (log_u_over_l * nu) + mu2 * log_l_over_s;
                         let log_w2b = (mu3 - 2.0) * log_refl;
 
                         acc1 += exp_power_times_norm_cdf_diff(log_w1a, d1, d2)
@@ -1344,22 +1349,24 @@ impl SuoWangDoubleBarrierEngine {
                     let base_y2 = (s / bound).ln();
                     let base_y3 = (l0 * l0 / (e_end * s)).ln();
                     let base_y4 = (l0 * l0 / (bound * s)).ln();
-                    for n in -self.series..=self.series {
-                        let nf = n as f64;
-                        let mu1 = (b - spec.delta1 - d_hi_minus_lo * nf) * 2.0 / sig2 + 1.0;
-                        let mu2 = d_hi_minus_lo * (2.0 * nf) / sig2;
-                        let mu3 = (b - spec.delta1 + d_hi_minus_lo * nf) * 2.0 / sig2 + 1.0;
+                    for m in -self.series..self.series {
+                        let nu = -(m as f64);
+                        let nr = (m - 1) as f64;
+                        let mu1 = (b - spec.delta1 - d_hi_minus_lo * nu) * 2.0 / sig2 + 1.0;
+                        let mu2 = d_hi_minus_lo * (2.0 * nu) / sig2;
+                        let mu3 = (b - spec.delta1 + d_hi_minus_lo * nr) * 2.0 / sig2 + 1.0;
 
-                        let shift = log_u_over_l * (2.0 * nf);
-                        let y1 = (base_y1 + shift) / std + bsig;
-                        let y2 = (base_y2 + shift) / std + bsig;
-                        let y3 = (base_y3 - shift) / std + bsig;
-                        let y4 = (base_y4 - shift) / std + bsig;
+                        let shift_u = log_u_over_l * (2.0 * nu);
+                        let shift_r = log_u_over_l * (2.0 * nr);
+                        let y1 = (base_y1 + shift_u) / std + bsig;
+                        let y2 = (base_y2 + shift_u) / std + bsig;
+                        let y3 = (base_y3 - shift_r) / std + bsig;
+                        let y4 = (base_y4 - shift_r) / std + bsig;
 
-                        let log_refl = log_l_over_s - log_u_over_l * nf;
-                        let log_w1a = (mu1 - 2.0) * (log_u_over_l * nf) + mu2 * log_l_over_s;
+                        let log_refl = log_l_over_s - log_u_over_l * nr;
+                        let log_w1a = (mu1 - 2.0) * (log_u_over_l * nu) + mu2 * log_l_over_s;
                         let log_w1b = (mu3 - 2.0) * log_refl;
-                        let log_w2a = mu1 * (log_u_over_l * nf) + mu2 * log_l_over_s;
+                        let log_w2a = mu1 * (log_u_over_l * nu) + mu2 * log_l_over_s;
                         let log_w2b = mu3 * log_refl;
 
                         acc1 += exp_power_times_norm_cdf_diff(log_w1a, y1 - std, y2 - std)

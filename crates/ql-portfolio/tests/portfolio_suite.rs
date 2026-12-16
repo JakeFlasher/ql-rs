@@ -3502,3 +3502,839 @@ mod dag_convertible_suite {
         }
     }
 }
+
+mod risk_and_execution_hardening_suite {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_portfolio::{
+        ClosedFormMultiAssetOwSpec, GlassermanImportanceSamplingVaRSpec, GlftSpectralSpec,
+        HierarchicalMinimumVarianceSpec, MultiAssetPropagatorSpec, MultiFactorQuadraticLossSpec,
+        MultiPeriodConvexAllocationSpec, PropagatorKernelSpec, QuadraticTiltError, ShrinkageMethod,
+        SpectralShrinkageSpec, TerminalExecutionTarget, VecchiaKnotNcoSpec,
+        shrink_covariance_matrix, shrink_sample_covariance, solve_closed_form_multi_asset_ow,
+        solve_glft_spectral_market_making, solve_hierarchical_minimum_variance,
+        solve_multi_asset_propagator_execution, solve_multi_period_convex_allocation,
+        solve_vecchia_knot_nco, verify_no_price_manipulation_spd,
+    };
+
+    #[test]
+    fn lugannani_rice_wide_probe_and_ordered_bit_bisection_counterexamples() {
+        // 1. Intermediate rate_i > f64::MAX must never abort bracketing on -1e160 * Z^2 + eps.
+        let spec_160 =
+            MultiFactorQuadraticLossSpec::from_diagonal(0.0, vec![0.0], vec![-1e160], 1.0, 0.0)
+                .unwrap();
+        let tilt_160 = spec_160.try_quadratic_tilt_for_confidence(0.99).expect(
+            "Wide probe should converge without aborting on intermediate rate_i > f64::MAX",
+        );
+        assert!(tilt_160.theta().is_finite() && tilt_160.theta() > 0.0);
+        assert!(tilt_160.log_weight_bound().is_finite());
+        let p_160 = tilt_160.lugannani_rice_tail_probability().unwrap();
+        assert!((p_160 - 0.01).abs() < 1e-10, "p_160={p_160}");
+
+        // 2. Ordered integer bit-space bisection converges to true quantile ~ +1.01 (NOT 3219.46).
+        let alpha_28 = 1.0 - 1e-15;
+        let p_target_28 = 1.0 - alpha_28;
+        let spec_28 =
+            MultiFactorQuadraticLossSpec::from_diagonal(0.0, vec![0.0], vec![-1e28], 1.0, 0.0)
+                .unwrap();
+        let q_28 = spec_28
+            .try_lugannani_rice_quantile(alpha_28)
+            .expect("ordered bit-space bisection should locate true quantile");
+        assert!(
+            q_28 > 0.9 && q_28 < 1.5,
+            "expected quantile near +1.01, got {q_28}"
+        );
+        let tilt_28 =
+            MultiFactorQuadraticLossSpec::from_diagonal(0.0, vec![0.0], vec![-1e28], 1.0, q_28)
+                .unwrap()
+                .try_quadratic_tilt()
+                .unwrap();
+        let p_28 = tilt_28.lugannani_rice_tail_probability().unwrap();
+        assert!(
+            ((p_28 - p_target_28) / p_target_28).abs() < 2e-4,
+            "q_28={q_28}, p_28={p_28}, p_target={p_target_28}"
+        );
+
+        let spec_10 =
+            MultiFactorQuadraticLossSpec::from_diagonal(0.0, vec![0.0], vec![-1e10], 1.0, 0.0)
+                .unwrap();
+        let q_10 = spec_10.try_lugannani_rice_quantile(alpha_28).unwrap();
+        let p_10 =
+            MultiFactorQuadraticLossSpec::from_diagonal(0.0, vec![0.0], vec![-1e10], 1.0, q_10)
+                .unwrap()
+                .try_quadratic_tilt()
+                .unwrap()
+                .lugannani_rice_tail_probability()
+                .unwrap();
+        assert!(
+            ((p_10 - p_target_28) / p_target_28).abs() < 1e-12,
+            "q_10={q_10}, p_10={p_10}, p_target={p_target_28}"
+        );
+
+        // 3. Q = -1 + Z^2 near p_limit returns InvalidLoss rather than NumericalFailure on subnormal theta.
+        let gamma1 = 8.0 / (2.0 * 2.0_f64.sqrt());
+        let p_limit = 0.5 - gamma1 / (6.0 * std::f64::consts::TAU.sqrt());
+        let spec_1d = GlassermanImportanceSamplingVaRSpec {
+            portfolio_linear_delta_exposure_a: 0.0,
+            portfolio_quadratic_gamma_exposure_b: 1.0,
+            idiosyncratic_noise_volatility_sigma_e: 0.0,
+            tail_loss_threshold_x: 1.0,
+            constant_loss_drift_c0: -1.0,
+            confidence_level_alpha: 0.99,
+            effective_sample_paths_n: 1000.0,
+        };
+        let spec_mf =
+            MultiFactorQuadraticLossSpec::from_diagonal(-1.0, vec![0.0], vec![1.0], 0.0, 1.0)
+                .unwrap();
+        assert_eq!(
+            spec_1d.try_lugannani_rice_quantile(1.0 - p_limit),
+            Err(QuadraticTiltError::InvalidLoss)
+        );
+        assert_eq!(
+            spec_mf.try_lugannani_rice_quantile(1.0 - p_limit),
+            Err(QuadraticTiltError::InvalidLoss)
+        );
+        let mut alpha_probe = 1.0 - p_limit;
+        for _ in 0..8 {
+            alpha_probe = alpha_probe.next_up();
+            for res in [
+                spec_1d.try_lugannani_rice_quantile(alpha_probe),
+                spec_mf.try_lugannani_rice_quantile(alpha_probe),
+            ] {
+                if let Err(err) = res {
+                    assert_eq!(
+                        err,
+                        QuadraticTiltError::InvalidLoss,
+                        "near p_limit must never fail with NumericalFailure on subnormal theta"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glft_spectral_10min_horizon_no_overflow_and_exact_ad() {
+        let spec = GlftSpectralSpec {
+            max_inventory_q: 10,
+            risk_aversion_gamma: 0.01_f64,
+            volatility_sigma: 0.3,
+            arrival_baseline_a: 5.0,
+            fill_decay_k: 1.5,
+            horizon: 600.0,
+        };
+        let rep = solve_glft_spectral_market_making(&spec)
+            .expect("10-minute GLFT horizon must not overflow Cole-Hopf exponentials");
+        assert!(rep.cole_hopf_v0.iter().all(|x| x.is_finite() && *x > 0.0));
+        assert!(rep.reservation_values.iter().all(|x| x.is_finite()));
+        assert!(
+            rep.ask_half_spreads
+                .iter()
+                .all(|x| x.is_finite() && *x > 0.0)
+        );
+        assert!(
+            rep.bid_half_spreads
+                .iter()
+                .all(|x| x.is_finite() && *x > 0.0)
+        );
+        for (a_fin, a_inf) in rep
+            .ask_half_spreads
+            .iter()
+            .zip(&rep.infinite_horizon_ask_half_spreads)
+        {
+            assert!(
+                (a_fin - a_inf).abs() < 1e-6,
+                "10-min horizon should be close to stationary ask: {a_fin} vs {a_inf}"
+            );
+        }
+
+        // First- and second-order AD (`Dual<1>`, `Dual2<1>`) on the same 10-minute horizon.
+        let spec_d1 = GlftSpectralSpec {
+            max_inventory_q: 10,
+            risk_aversion_gamma: Dual::<1>::variable(0.01, 0),
+            volatility_sigma: Dual::from_value(0.3),
+            arrival_baseline_a: Dual::from_value(5.0),
+            fill_decay_k: Dual::from_value(1.5),
+            horizon: Dual::from_value(600.0),
+        };
+        let rep_d1 = solve_glft_spectral_market_making(&spec_d1).unwrap();
+        assert!(rep_d1.ask_half_spreads.iter().all(|x| x.all_lanes_finite()));
+        assert!(rep_d1.cole_hopf_v0.iter().all(|x| x.all_lanes_finite()));
+        let eps = 1e-6;
+        let rep_up = solve_glft_spectral_market_making(&GlftSpectralSpec {
+            risk_aversion_gamma: 0.01 + eps,
+            ..spec
+        })
+        .unwrap();
+        let rep_dn = solve_glft_spectral_market_making(&GlftSpectralSpec {
+            risk_aversion_gamma: 0.01 - eps,
+            ..spec
+        })
+        .unwrap();
+        let fd = (rep_up.ask_half_spread_at(0).unwrap() - rep_dn.ask_half_spread_at(0).unwrap())
+            / (2.0 * eps);
+        assert!(
+            (rep_d1.ask_half_spread_at(0).unwrap().d[0] - fd).abs() < 1e-6,
+            "d(ask)/d(gamma): ad={} vs fd={fd}",
+            rep_d1.ask_half_spread_at(0).unwrap().d[0]
+        );
+
+        let spec_d2 = GlftSpectralSpec {
+            max_inventory_q: 10,
+            risk_aversion_gamma: Dual2::<1>::variable(0.01, 0),
+            volatility_sigma: Dual2::from_value(0.3),
+            arrival_baseline_a: Dual2::from_value(5.0),
+            fill_decay_k: Dual2::from_value(1.5),
+            horizon: Dual2::from_value(600.0),
+        };
+        let rep_d2 = solve_glft_spectral_market_making(&spec_d2).unwrap();
+        assert!(rep_d2.ask_half_spreads.iter().all(|x| x.all_lanes_finite()));
+        assert!(rep_d2.cole_hopf_v0.iter().all(|x| x.all_lanes_finite()));
+    }
+
+    #[test]
+    fn propagator_schur_and_shrinkage_tape_rollback_and_asymmetric_cov_ad() {
+        // 1. Multi-period convex allocation: asymmetric Dual seed on cov[0][1] matches 0.5x symmetric seed.
+        let base_cov = [[0.04_f64, 0.01], [0.01, 0.09]];
+        let make_mp_spec = |c01: Dual<1>, c10: Dual<1>| MultiPeriodConvexAllocationSpec {
+            expected_returns: vec![vec![Dual::from_value(0.08), Dual::from_value(0.05)]],
+            covariances: vec![vec![
+                vec![Dual::from_value(base_cov[0][0]), c01],
+                vec![c10, Dual::from_value(base_cov[1][1])],
+            ]],
+            initial_weights: vec![Dual::from_value(0.5), Dual::from_value(0.5)],
+            risk_aversion: Dual::from_value(4.0),
+            turnover_penalties: vec![Dual::from_value(0.2)],
+            transaction_cost_matrix: None,
+            smooth_tc_rates: None,
+            smooth_tc_eps: 1e-4,
+            lower_bounds: vec![Dual::from_value(0.0), Dual::from_value(0.0)],
+            upper_bounds: vec![Dual::from_value(1.0), Dual::from_value(1.0)],
+            factor_exposure_matrix: Vec::new(),
+        };
+        let rep_asym = solve_multi_period_convex_allocation(&make_mp_spec(
+            Dual::variable(0.01, 0),
+            Dual::from_value(0.01),
+        ))
+        .unwrap();
+        let rep_sym = solve_multi_period_convex_allocation(&make_mp_spec(
+            Dual::variable(0.01, 0),
+            Dual::variable(0.01, 0),
+        ))
+        .unwrap();
+        assert!(
+            (rep_asym.weights_trajectory[0][0].d[0] - 0.5 * rep_sym.weights_trajectory[0][0].d[0])
+                .abs()
+                < 1e-12
+        );
+
+        // 2. TapeScope::rollback_on_err invariance across propagator, GLFT, Schur, and shrinkage error paths.
+        let _guard = TapeScope::guard();
+        let tv_pos = TapeScope::with_active(|t| t.input(1.0));
+        let tv_neg = TapeScope::with_active(|t| t.input(-1.0));
+        let tv_zero = TapeScope::with_active(|t| t.input(0.0));
+
+        // verify_no_price_manipulation_spd & solve_multi_asset_propagator_execution error rollback
+        let bad_kernel = PropagatorKernelSpec::ExponentialMatrix {
+            cross_impact: vec![vec![tv_neg]],
+            resilience_rate: tv_pos,
+        };
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            verify_no_price_manipulation_spd(&bad_kernel, &[vec![tv_zero]], tv_pos, 4).is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let bad_exec = MultiAssetPropagatorSpec {
+            initial_inventory: vec![tv_pos],
+            horizon: tv_pos,
+            num_steps: 4,
+            kernel: bad_kernel,
+            temporary_impact: vec![vec![tv_zero]],
+            covariance: vec![vec![tv_pos]],
+            risk_aversion_phi: tv_zero,
+            terminal_target: TerminalExecutionTarget::ExactFullLiquidation,
+            alpha_signal: None,
+        };
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(solve_multi_asset_propagator_execution(&bad_exec).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // solve_closed_form_multi_asset_ow error rollback (non-dissipative)
+        let bad_ow = ClosedFormMultiAssetOwSpec {
+            initial_inventory: vec![tv_pos],
+            horizon: tv_pos,
+            cross_impact_gamma: vec![vec![tv_pos]],
+            resilience_theta: vec![vec![tv_neg]],
+        };
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(solve_closed_form_multi_asset_ow(&bad_ow).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // solve_glft_spectral_market_making error rollback
+        let bad_glft = GlftSpectralSpec {
+            max_inventory_q: 2,
+            risk_aversion_gamma: tv_pos,
+            volatility_sigma: tv_pos,
+            arrival_baseline_a: tv_neg,
+            fill_decay_k: tv_pos,
+            horizon: tv_pos,
+        };
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(solve_glft_spectral_market_making(&bad_glft).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // Schur allocation solvers rollback on error (infeasible zero-sum signal / bounds)
+        let cov_tv = vec![
+            vec![tv_pos, TapeVar::from_f64(0.0)],
+            vec![TapeVar::from_f64(0.0), tv_pos],
+        ];
+        let mut hmv_spec = HierarchicalMinimumVarianceSpec::min_variance(cov_tv.clone(), tv_pos);
+        hmv_spec.signal = Some(vec![tv_pos, tv_neg]);
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(solve_hierarchical_minimum_variance(&hmv_spec).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let mut nco_spec = VecchiaKnotNcoSpec::new(cov_tv.clone(), 2, 1);
+        nco_spec.expected_returns = Some(vec![tv_pos, tv_neg]);
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(solve_vecchia_knot_nco(&nco_spec).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let bad_mp = MultiPeriodConvexAllocationSpec {
+            expected_returns: vec![vec![tv_pos, tv_pos]],
+            covariances: vec![cov_tv.clone()],
+            initial_weights: vec![tv_pos, tv_zero],
+            risk_aversion: tv_pos,
+            turnover_penalties: vec![tv_zero],
+            transaction_cost_matrix: None,
+            smooth_tc_rates: None,
+            smooth_tc_eps: 1e-4,
+            lower_bounds: vec![tv_pos, tv_pos],
+            upper_bounds: vec![tv_pos, tv_pos],
+            factor_exposure_matrix: Vec::new(),
+        };
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(solve_multi_period_convex_allocation(&bad_mp).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // Spectral shrinkage rollback on error (singular / zero covariance built from TapeVar returns)
+        let zero_returns = vec![vec![tv_pos, tv_pos], vec![tv_pos, tv_pos]];
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            shrink_sample_covariance(
+                &zero_returns,
+                &SpectralShrinkageSpec::new(ShrinkageMethod::Qis)
+            )
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(shrink_covariance_matrix(&cov_tv, 1, ShrinkageMethod::Lis).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    }
+
+    #[test]
+    fn entropic_risk_risk_budgeting_entropy_pooling_and_tape_rollbacks() {
+        use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+        use ql_portfolio::{
+            AllocationError, BlackLittermanSpec, BoxConstrainedMarkowitzSpec, EntropyPoolingSpec,
+            FollmerSchiedEntropicSpectralRiskSpec, IdzorekBlackLittermanSpec, KellyAllocationSpec,
+            MeanCvarSpec, RobustMarkowitzSpec, evaluate_follmer_schied_entropic_and_spectral_risk,
+            solve_linear_generic, try_black_litterman_posterior,
+            try_box_constrained_markowitz_weights, try_entropic_value_at_risk_v16,
+            try_entropy_pooling_posterior, try_idzorek_black_litterman_posterior,
+            try_kelly_fractional_allocation, try_markowitz_minimum_variance_weights,
+            try_markowitz_tangency_weights, try_mean_cvar_weights, try_risk_budgeting_weights,
+            try_robust_markowitz_weights,
+        };
+
+        // 1. Follmer-Schied entropic/spectral risk: empty guard + log-sum-exp shift at 1000.0.
+        let empty = evaluate_follmer_schied_entropic_and_spectral_risk(
+            &FollmerSchiedEntropicSpectralRiskSpec {
+                ordered_losses: Vec::<f64>::new(),
+                entropic_theta: 1.0,
+                spectral_power_gamma: 2.0,
+            },
+        );
+        assert_eq!(empty.expected_loss, 0.0);
+        assert_eq!(empty.entropic_convex_risk_measure, 0.0);
+        let large = evaluate_follmer_schied_entropic_and_spectral_risk(
+            &FollmerSchiedEntropicSpectralRiskSpec {
+                ordered_losses: vec![0.0_f64, 1000.0],
+                entropic_theta: 1.0,
+                spectral_power_gamma: 2.0,
+            },
+        );
+        assert!(large.entropic_convex_risk_measure.is_finite());
+        assert!(large.worst_case_esscher_expected_loss.is_finite());
+        assert!((large.entropic_convex_risk_measure - (1000.0 - 2.0_f64.ln())).abs() < 1e-12);
+        assert!((large.worst_case_esscher_expected_loss - 1000.0).abs() < 1e-12);
+        assert!((large.relative_entropy_kl_penalty - 2.0_f64.ln()).abs() < 1e-12);
+        assert!(large.fenchel_duality_conservation_error < 1e-12);
+
+        // 2. Risk budgeting: exact Dual2 Hessian (+0.125), indefinite rejection, NaN tangent rejection.
+        let v0 = Dual2::<1>::variable(1.0, 0);
+        let w_erc = try_risk_budgeting_weights(
+            &[
+                vec![v0, Dual2::from_f64(0.0)],
+                vec![Dual2::from_f64(0.0), Dual2::from_f64(1.0)],
+            ],
+            &[Dual2::from_f64(0.5), Dual2::from_f64(0.5)],
+        )
+        .unwrap();
+        assert!((w_erc[0].val - 0.5).abs() < 1e-13);
+        assert!((w_erc[0].d1[0] - (-0.125)).abs() < 1e-12);
+        assert!(
+            (w_erc[0].d2[0][0] - 0.125).abs() < 1e-11,
+            "got d2={}",
+            w_erc[0].d2[0][0]
+        );
+        assert_eq!(
+            try_risk_budgeting_weights(&[vec![1.0, 2.0], vec![2.0, 1.0]], &[0.5, 0.5]),
+            Err(AllocationError::SingularCovariance)
+        );
+        // Dollar-covariance scale (1e26) and extreme scales (1e-300, 1e300) stay O(1) internally.
+        for scale in [1e-300_f64, 1e26_f64, 1e300_f64] {
+            let w_scaled =
+                try_risk_budgeting_weights(&[vec![scale, 0.0], vec![0.0, scale]], &[0.5, 0.5])
+                    .unwrap();
+            assert!((w_scaled[0] - 0.5).abs() < 1e-13 && (w_scaled[1] - 0.5).abs() < 1e-13);
+        }
+        let s26 = 1e26_f64;
+        let v0_s26 = Dual2::<1>::variable(s26, 0);
+        let w_s26_d2 = try_risk_budgeting_weights(
+            &[
+                vec![v0_s26, Dual2::from_f64(0.0)],
+                vec![Dual2::from_f64(0.0), Dual2::from_f64(s26)],
+            ],
+            &[Dual2::from_f64(0.5), Dual2::from_f64(0.5)],
+        )
+        .unwrap();
+        assert!((w_s26_d2[0].val - 0.5).abs() < 1e-13);
+        assert!((w_s26_d2[0].d1[0] * s26 - (-0.125)).abs() < 1e-12);
+        assert!((w_s26_d2[0].d2[0][0] * s26 * s26 - 0.125).abs() < 1e-11);
+        let bad_dual = Dual {
+            val: 1.0,
+            d: [f64::NAN],
+        };
+        assert_eq!(
+            try_risk_budgeting_weights(
+                &[
+                    vec![bad_dual, Dual::from_f64(0.0)],
+                    vec![Dual::from_f64(0.0), Dual::from_f64(1.0)],
+                ],
+                &[Dual::from_f64(0.5), Dual::from_f64(0.5)],
+            ),
+            Err(AllocationError::InvalidDimensions)
+        );
+
+        // 3. Entropy pooling: infeasible view error, sharp view accuracy, exact Dual2 Hessian.
+        let ep_infeasible = EntropyPoolingSpec {
+            scenario_returns: vec![vec![0.01], vec![0.05]],
+            prior_probs: vec![0.5, 0.5],
+            view_matrix: vec![vec![0.0, 1.0]],
+            view_targets: vec![2.0],
+            risk_aversion: 2.0,
+        };
+        assert_eq!(
+            try_entropy_pooling_posterior(&ep_infeasible),
+            Err(AllocationError::InfeasibleBounds)
+        );
+        let ep_sharp = EntropyPoolingSpec {
+            view_targets: vec![0.99999999],
+            ..ep_infeasible.clone()
+        };
+        let res_sharp = try_entropy_pooling_posterior(&ep_sharp).unwrap();
+        assert!(
+            (res_sharp.posterior_probs[1] - 0.99999999).abs() < 1e-12,
+            "p1={}",
+            res_sharp.posterior_probs[1]
+        );
+
+        let t_var = Dual2::<1>::variable(0.7, 0);
+        let ep_ad = EntropyPoolingSpec {
+            scenario_returns: vec![vec![Dual2::from_f64(0.01)], vec![Dual2::from_f64(0.05)]],
+            prior_probs: vec![Dual2::from_f64(0.5), Dual2::from_f64(0.5)],
+            view_matrix: vec![vec![Dual2::from_f64(0.0), Dual2::from_f64(1.0)]],
+            view_targets: vec![t_var],
+            risk_aversion: Dual2::from_f64(2.0),
+        };
+        let res_ad = try_entropy_pooling_posterior(&ep_ad).unwrap();
+        let t0 = 0.7_f64;
+        let kl_d1 = (t0 / (1.0 - t0)).ln();
+        let kl_d2 = 1.0 / (t0 * (1.0 - t0));
+        assert!((res_ad.posterior_probs[1].d1[0] - 1.0).abs() < 1e-11);
+        assert!(res_ad.posterior_probs[1].d2[0][0].abs() < 1e-10);
+        assert!((res_ad.kl_divergence.d1[0] - kl_d1).abs() < 1e-11);
+        assert!((res_ad.kl_divergence.d2[0][0] - kl_d2).abs() < 1e-10);
+
+        // 4. TapeScope rollback on Err across fallible portfolio/allocation/EVaR entry points.
+        let _guard = TapeScope::guard();
+        let tv1 = TapeScope::with_active(|t| t.input(1.0));
+        let tv_big = TapeScope::with_active(|t| t.input(f64::MAX));
+        let tv_neg_big = -tv_big;
+        let tv2 = tv1 * 2.0;
+        let tv_neg1 = -tv1;
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(try_entropic_value_at_risk_v16(&[tv_big, tv_neg_big], 0.95).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let sing_cov = vec![vec![tv1, tv1], vec![tv1, tv1]];
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(solve_linear_generic(&sing_cov, &[tv1, tv1]).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(try_markowitz_minimum_variance_weights(&sing_cov).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(try_markowitz_tangency_weights(&sing_cov, &[tv1, tv1]).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_box_constrained_markowitz_weights(&BoxConstrainedMarkowitzSpec {
+                covariance: sing_cov.clone(),
+                expected_returns: vec![tv1, tv1],
+                risk_aversion: tv1,
+                lower_bounds: vec![TapeVar::from_f64(0.0); 2],
+                upper_bounds: vec![TapeVar::from_f64(1.0); 2],
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_robust_markowitz_weights(&RobustMarkowitzSpec {
+                covariance: sing_cov.clone(),
+                return_uncertainty_cov: sing_cov.clone(),
+                expected_returns: vec![tv1, tv1],
+                risk_aversion: tv1,
+                uncertainty_radius: tv1,
+                lower_bounds: vec![TapeVar::from_f64(0.0); 2],
+                upper_bounds: vec![TapeVar::from_f64(1.0); 2],
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_risk_budgeting_weights(&[vec![tv1, tv2], vec![tv2, tv1]], &[tv1, tv1]).is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_mean_cvar_weights(&MeanCvarSpec {
+                scenario_returns: vec![vec![tv1, tv1]],
+                expected_returns: vec![tv1, tv1],
+                risk_aversion: tv1,
+                confidence: 0.9,
+                smoothing_eps: 1e-3,
+                lower_bounds: vec![TapeVar::from_f64(0.8); 2],
+                upper_bounds: vec![TapeVar::from_f64(1.0); 2],
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_kelly_fractional_allocation(&KellyAllocationSpec {
+                expected_returns: vec![tv1, tv1],
+                covariance: sing_cov.clone(),
+                risk_free_rate: TapeVar::from_f64(0.02),
+                max_kelly_fraction: tv1,
+                max_drawdown_limit: TapeVar::from_f64(0.2),
+                drawdown_tail_prob: TapeVar::from_f64(0.05),
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_black_litterman_posterior(&BlackLittermanSpec {
+                covariance: sing_cov.clone(),
+                market_weights: vec![TapeVar::from_f64(0.5); 2],
+                risk_aversion: tv1,
+                tau: TapeVar::from_f64(0.05),
+                view_matrix: vec![vec![tv1, tv_neg1]],
+                view_returns: vec![tv1],
+                omega: vec![vec![TapeVar::from_f64(0.0)]],
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_idzorek_black_litterman_posterior(&IdzorekBlackLittermanSpec {
+                covariance: sing_cov,
+                market_weights: vec![TapeVar::from_f64(0.5); 2],
+                risk_aversion: tv1,
+                tau: TapeVar::from_f64(0.05),
+                view_matrix: vec![vec![tv1, tv_neg1]],
+                view_returns: vec![tv1],
+                view_confidences: vec![tv1],
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_entropy_pooling_posterior(&EntropyPoolingSpec {
+                scenario_returns: vec![vec![tv1], vec![tv2]],
+                prior_probs: vec![TapeVar::from_f64(0.5), TapeVar::from_f64(0.5)],
+                view_matrix: vec![vec![TapeVar::from_f64(0.0), tv1]],
+                view_targets: vec![TapeVar::from_f64(2.0)],
+                risk_aversion: tv1,
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    }
+
+    #[test]
+    fn jacobi_diagonal_ad_and_rie_scale_equivariance() {
+        use ql_ad::{Dual, Dual2, Real, TapeScope};
+        use ql_portfolio::{
+            FactorEigenRiskParitySpec, PottersBouchaudRieCovarianceSpec,
+            marchenko_pastur_denoise_covariance, solve_potters_bouchaud_rie_nonlinear_shrinkage,
+            try_solve_principal_component_risk_parity,
+        };
+
+        // 1. Jacobi off-diagonal sensitivities on a diagonal covariance matrix (Dual, Dual2, TapeVar).
+        fn eval_pcrp<T: Real>(theta: T) -> (T, T) {
+            let spec = FactorEigenRiskParitySpec {
+                covariance: vec![
+                    vec![T::from_f64(0.09), theta],
+                    vec![theta, T::from_f64(0.01)],
+                ],
+                factor_risk_budgets: vec![T::from_f64(0.5), T::from_f64(0.5)],
+            };
+            let rep = try_solve_principal_component_risk_parity(&spec).unwrap();
+            (rep.weights[0], rep.eigenvalues[0])
+        }
+
+        let (w0_d2, lam0_d2) = eval_pcrp(Dual2::<1>::variable(0.0, 0));
+        assert!(
+            (w0_d2.d1[0] - (-7.8125)).abs() < 1e-10,
+            "got dw0/dtheta = {}",
+            w0_d2.d1[0]
+        );
+        assert!(
+            (lam0_d2.d2[0][0] - 25.0).abs() < 1e-10,
+            "got d2lam0/dtheta2 = {}",
+            lam0_d2.d2[0][0]
+        );
+        {
+            let _guard = TapeScope::guard();
+            let th = TapeScope::with_active(|t| t.input(0.0));
+            let (w0_tv, _) = eval_pcrp(th);
+            let g_tv = TapeScope::gradient_from(w0_tv).gradient(th);
+            assert!((g_tv - (-7.8125)).abs() < 1e-10, "got tape grad = {g_tv}");
+        }
+
+        // 2. Marchenko-Pastur denoising on block-diagonal covariance with off-diagonal perturbation.
+        fn eval_mp<T: Real>(theta: T) -> (T, T) {
+            let cov = vec![
+                vec![T::from_f64(0.09), T::from_f64(0.081), T::zero()],
+                vec![T::from_f64(0.081), T::from_f64(0.09), theta],
+                vec![T::zero(), theta, T::from_f64(0.01)],
+            ];
+            let out = marchenko_pastur_denoise_covariance(&cov, 50).unwrap();
+            (out[0][2], out[1][2])
+        }
+        let h = 1e-6;
+        let (p02, p12) = eval_mp(h);
+        let (m02, m12) = eval_mp(-h);
+        let fd02 = (p02 - m02) / (2.0 * h);
+        let fd12 = (p12 - m12) / (2.0 * h);
+        assert!(fd02 > 0.9 && fd12 > 0.9);
+        let (o02_d1, o12_d1) = eval_mp(Dual::<1>::variable(0.0, 0));
+        assert!(
+            (o02_d1.d[0] - fd02).abs() < 1e-7 && (o12_d1.d[0] - fd12).abs() < 1e-7,
+            "MP Dual mismatch: ({}, {}) vs FD ({fd02}, {fd12})",
+            o02_d1.d[0],
+            o12_d1.d[0]
+        );
+        let (o02_d2, o12_d2) = eval_mp(Dual2::<1>::variable(0.0, 0));
+        assert!((o02_d2.d1[0] - fd02).abs() < 1e-7 && (o12_d2.d1[0] - fd12).abs() < 1e-7);
+        {
+            let _guard = TapeScope::guard();
+            let th = TapeScope::with_active(|t| t.input(0.0));
+            let (o02_tv, _) = eval_mp(th);
+            assert!((TapeScope::gradient_from(o02_tv).gradient(th) - fd02).abs() < 1e-7);
+        }
+
+        // 3. Potters-Bouchaud RIE scale equivariance: RIE(c * S) == c * RIE(S) at c = 1e-10.
+        let s_base = vec![vec![0.04, 0.01], vec![0.01, 0.09]];
+        let c = 1e-10;
+        let s_scaled: Vec<Vec<f64>> = s_base
+            .iter()
+            .map(|r| r.iter().map(|&x| c * x).collect())
+            .collect();
+        let r_base =
+            solve_potters_bouchaud_rie_nonlinear_shrinkage(&PottersBouchaudRieCovarianceSpec {
+                sample_covariance: s_base,
+                num_observations_t: 4,
+            });
+        let r_scaled =
+            solve_potters_bouchaud_rie_nonlinear_shrinkage(&PottersBouchaudRieCovarianceSpec {
+                sample_covariance: s_scaled,
+                num_observations_t: 4,
+            });
+        for i in 0..2 {
+            let exp_ev = c * r_base.rie_cleaned_eigenvalues[i];
+            assert!(
+                (r_scaled.rie_cleaned_eigenvalues[i] - exp_ev).abs() / exp_ev.abs() < 1e-12,
+                "RIE eigenvalue {i} broke scale equivariance: {} vs {exp_ev}",
+                r_scaled.rie_cleaned_eigenvalues[i]
+            );
+            for j in 0..2 {
+                let exp_cov = c * r_base.cleaned_covariance[i][j];
+                assert!(
+                    (r_scaled.cleaned_covariance[i][j] - exp_cov).abs() / exp_cov.abs().max(1e-30)
+                        < 1e-12
+                );
+            }
+            assert!(
+                (r_scaled.rie_min_variance_weights[i] - r_base.rie_min_variance_weights[i]).abs()
+                    < 1e-12
+            );
+        }
+        assert!(
+            (r_scaled.rie_condition_number - r_base.rie_condition_number).abs()
+                / r_base.rie_condition_number
+                < 1e-12
+        );
+    }
+
+    #[test]
+    fn wdro_evar_three_free_asset_tied_max_loss_epigraph_ad_and_certification() {
+        use ql_ad::{Dual2, Real, TapeScope};
+        use ql_portfolio::{WdroEvarReport, WdroEvarSpec, solve_wdro_evar};
+
+        fn solve_case<T: Real>(alpha: f64, radius: f64, theta: T) -> WdroEvarReport<T> {
+            let spec = WdroEvarSpec {
+                scenarios: vec![
+                    vec![
+                        T::from_f64(-0.12) + theta,
+                        T::from_f64(0.03),
+                        T::from_f64(0.01),
+                    ],
+                    vec![T::from_f64(0.04), T::from_f64(-0.11), T::from_f64(0.02)],
+                    vec![T::from_f64(0.02), T::from_f64(0.03), T::from_f64(-0.10)],
+                    vec![T::from_f64(0.08), T::from_f64(0.06), T::from_f64(0.05)],
+                    vec![T::from_f64(0.11), T::from_f64(0.09), T::from_f64(0.07)],
+                ],
+                probabilities: vec![T::from_f64(0.2); 5],
+                alpha: T::from_f64(alpha),
+                radius: T::from_f64(radius),
+                risk_aversion: T::from_f64(2.0),
+                budget: T::one(),
+                lower_bounds: vec![T::zero(); 3],
+                upper_bounds: vec![T::one(); 3],
+                max_iterations: 256,
+            };
+            solve_wdro_evar(&spec).unwrap()
+        }
+
+        for (alpha, radius) in [(0.55_f64, 0.03_f64), (0.92_f64, 0.0_f64)] {
+            let rep_f64 = solve_case(alpha, radius, 0.0_f64);
+            assert!(
+                rep_f64.duality_gap <= 1e-11,
+                "alpha={alpha} radius={radius}: duality_gap={} > 1e-11",
+                rep_f64.duality_gap
+            );
+            assert!(
+                rep_f64.weights.iter().all(|&w| w > 0.05 && w < 0.95),
+                "expected 3 strictly interior free assets, got {:?}",
+                rep_f64.weights
+            );
+
+            let rep_d2 = solve_case(alpha, radius, Dual2::<1>::variable(0.0, 0));
+            assert!(rep_d2.duality_gap.val <= 1e-11);
+            for i in 0..3 {
+                assert!(
+                    (rep_d2.weights[i].val - rep_f64.weights[i]).abs() < 1e-13,
+                    "primal mismatch at asset {i}"
+                );
+            }
+
+            let h1 = 1e-6;
+            let rp1 = solve_case(alpha, radius, h1);
+            let rm1 = solve_case(alpha, radius, -h1);
+            let h2 = 1e-4;
+            let rp2 = solve_case(alpha, radius, h2);
+            let rm2 = solve_case(alpha, radius, -h2);
+
+            let obj = |r: &WdroEvarReport<f64>| 2.0 * r.evar - r.robust_mean;
+            let obj_d2 = rep_d2.evar * 2.0 - rep_d2.robust_mean;
+            let fd_w0_1 = (rp1.weights[0] - rm1.weights[0]) / (2.0 * h1);
+            let fd_w0_2 = (rp2.weights[0] - 2.0 * rep_f64.weights[0] + rm2.weights[0]) / (h2 * h2);
+            let fd_evar_1 = (rp1.evar - rm1.evar) / (2.0 * h1);
+            let fd_evar_2 = (rp2.evar - 2.0 * rep_f64.evar + rm2.evar) / (h2 * h2);
+            let fd_obj_1 = (obj(&rp1) - obj(&rm1)) / (2.0 * h1);
+            let fd_obj_2 = (obj(&rp2) - 2.0 * obj(&rep_f64) + obj(&rm2)) / (h2 * h2);
+
+            assert!(
+                (rep_d2.weights[0].d1[0] - fd_w0_1).abs() < 1e-6 * (1.0 + fd_w0_1.abs()),
+                "alpha={alpha} radius={radius}: dw0/dtheta d2={} vs fd={fd_w0_1}",
+                rep_d2.weights[0].d1[0]
+            );
+            assert!(
+                (rep_d2.weights[0].d2[0][0] - fd_w0_2).abs() < 1e-4 * (1.0 + fd_w0_2.abs()),
+                "alpha={alpha} radius={radius}: d2w0/dtheta2 d2={} vs fd={fd_w0_2}",
+                rep_d2.weights[0].d2[0][0]
+            );
+            assert!(
+                (rep_d2.evar.d1[0] - fd_evar_1).abs() < 1e-6 * (1.0 + fd_evar_1.abs()),
+                "alpha={alpha} radius={radius}: devar/dtheta d2={} vs fd={fd_evar_1}",
+                rep_d2.evar.d1[0]
+            );
+            assert!(
+                (rep_d2.evar.d2[0][0] - fd_evar_2).abs() < 1e-4 * (1.0 + fd_evar_2.abs()),
+                "alpha={alpha} radius={radius}: d2evar/dtheta2 d2={} vs fd={fd_evar_2}",
+                rep_d2.evar.d2[0][0]
+            );
+            assert!(
+                (obj_d2.d1[0] - fd_obj_1).abs() < 1e-6 * (1.0 + fd_obj_1.abs()),
+                "alpha={alpha} radius={radius}: dobj/dtheta d2={} vs fd={fd_obj_1}",
+                obj_d2.d1[0]
+            );
+            assert!(
+                (obj_d2.d2[0][0] - fd_obj_2).abs() < 1e-4 * (1.0 + fd_obj_2.abs()),
+                "alpha={alpha} radius={radius}: d2obj/dtheta2 d2={} vs fd={fd_obj_2}",
+                obj_d2.d2[0][0]
+            );
+            assert!(
+                (rep_d2.weights[0].d1[0] + rep_d2.weights[1].d1[0] + rep_d2.weights[2].d1[0]).abs()
+                    < 1e-12
+            );
+
+            let guard = TapeScope::guard_with_hessian();
+            let th = TapeScope::with_active(|t| t.input(0.0));
+            let rep_tv = solve_case(alpha, radius, th);
+            assert!(rep_tv.duality_gap.val() <= 1e-11);
+            let obj_tv = rep_tv.evar * 2.0 - rep_tv.robust_mean;
+            let mut tape = guard.stop().unwrap();
+            let (val_w0, grad_w0, hess_w0) = tape.value_grad_and_hessian(&rep_tv.weights[0], &[th]);
+            let (_, grad_evar, hess_evar) = tape.value_grad_and_hessian(&rep_tv.evar, &[th]);
+            let (_, grad_obj, hess_obj) = tape.value_grad_and_hessian(&obj_tv, &[th]);
+            tape.clear();
+            assert!((val_w0 - rep_f64.weights[0]).abs() < 1e-13);
+            assert!((grad_w0[0] - rep_d2.weights[0].d1[0]).abs() < 1e-11);
+            assert!((hess_w0[0][0] - rep_d2.weights[0].d2[0][0]).abs() < 1e-9);
+            assert!((grad_evar[0] - rep_d2.evar.d1[0]).abs() < 1e-11);
+            assert!((hess_evar[0][0] - rep_d2.evar.d2[0][0]).abs() < 1e-9);
+            assert!((grad_obj[0] - obj_d2.d1[0]).abs() < 1e-11);
+            assert!((hess_obj[0][0] - obj_d2.d2[0][0]).abs() < 1e-9);
+        }
+    }
+}

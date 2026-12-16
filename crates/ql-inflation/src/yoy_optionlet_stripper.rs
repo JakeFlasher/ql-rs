@@ -11,7 +11,7 @@ use crate::{
     MonthlyCpiIndex, YoyHistory, YoyObservation, YoySwapIndex, YoyVolModel,
     yoy_vol_observation_date,
 };
-use ql_ad::{Dual, Real};
+use ql_ad::{Dual, Real, TapeScope};
 use ql_curves::{CashflowDiscount, SwapPayment, SwapValuationDates, YieldTermStructure};
 use ql_math::{Interpolator1D, LinearInterpolator, NaturalCubicSpline, brent_solve};
 use ql_time::{Date, DayCounter, Period, Schedule};
@@ -427,52 +427,55 @@ impl<T: Real> YoyCapFloorTermPriceSurface<T> {
         interpolation: YoyPriceInterpolation,
         wings: YoyPriceWings,
     ) -> Result<Self, YoyTermPriceError> {
-        use YoyTermPriceError as E;
-        if slices.is_empty() {
-            return Err(E::InvalidInput);
-        }
-        slices.sort_by_key(|s| s.maturity);
-        let mut checked: Vec<CheckedYoySlice<T>> = Vec::with_capacity(slices.len());
-        let mut all_cap_ks = Vec::new();
-        let mut all_floor_ks = Vec::new();
-        for s in slices {
-            let obs = CpiObservation::resolve(s.maturity, basis.lag_months, basis.interpolation)?;
-            let years = basis
-                .clock
-                .year_fraction(basis.reference_date, s.maturity, None, None);
-            if s.maturity <= basis.reference_date
-                || obs.latest_month() > basis.index.availability_month(s.maturity)?
-                || !years.is_finite()
-                || years <= 0.0
-            {
+        TapeScope::rollback_on_err(|| {
+            use YoyTermPriceError as E;
+            if slices.is_empty() {
                 return Err(E::InvalidInput);
             }
-            if let Some(prev) = checked.last() {
-                if prev.maturity == s.maturity {
-                    return Err(E::Duplicate);
-                }
-                if prev.years >= years {
+            slices.sort_by_key(|s| s.maturity);
+            let mut checked: Vec<CheckedYoySlice<T>> = Vec::with_capacity(slices.len());
+            let mut all_cap_ks = Vec::new();
+            let mut all_floor_ks = Vec::new();
+            for s in slices {
+                let obs =
+                    CpiObservation::resolve(s.maturity, basis.lag_months, basis.interpolation)?;
+                let years = basis
+                    .clock
+                    .year_fraction(basis.reference_date, s.maturity, None, None);
+                if s.maturity <= basis.reference_date
+                    || obs.latest_month() > basis.index.availability_month(s.maturity)?
+                    || !years.is_finite()
+                    || years <= 0.0
+                {
                     return Err(E::InvalidInput);
                 }
+                if let Some(prev) = checked.last() {
+                    if prev.maturity == s.maturity {
+                        return Err(E::Duplicate);
+                    }
+                    if prev.years >= years {
+                        return Err(E::InvalidInput);
+                    }
+                }
+                let (cs, c_ks, f_ks) = CheckedYoySlice::build(s, years, wings)?;
+                all_cap_ks.extend(c_ks);
+                all_floor_ks.extend(f_ks);
+                checked.push(cs);
             }
-            let (cs, c_ks, f_ks) = CheckedYoySlice::build(s, years, wings)?;
-            all_cap_ks.extend(c_ks);
-            all_floor_ks.extend(f_ks);
-            checked.push(cs);
-        }
-        let cap_strikes = dedup_sorted(all_cap_ks);
-        let floor_strikes = dedup_sorted(all_floor_ks);
-        let mut union_ks = cap_strikes.clone();
-        union_ks.extend_from_slice(&floor_strikes);
-        let strikes = dedup_sorted(union_ks);
-        Ok(Self {
-            basis,
-            slices: checked,
-            strikes,
-            cap_strikes,
-            floor_strikes,
-            interpolation,
-            wings,
+            let cap_strikes = dedup_sorted(all_cap_ks);
+            let floor_strikes = dedup_sorted(all_floor_ks);
+            let mut union_ks = cap_strikes.clone();
+            union_ks.extend_from_slice(&floor_strikes);
+            let strikes = dedup_sorted(union_ks);
+            Ok(Self {
+                basis,
+                slices: checked,
+                strikes,
+                cap_strikes,
+                floor_strikes,
+                interpolation,
+                wings,
+            })
         })
     }
 
@@ -560,36 +563,40 @@ impl<T: Real> YoyCapFloorTermPriceSurface<T> {
     }
 
     pub fn atm_yoy_swap_rate(&self, maturity: Date) -> Result<T, YoyTermPriceError> {
-        use YoyTermPriceError as E;
-        if let Ok(i) = self.slices.binary_search_by_key(&maturity, |s| s.maturity) {
-            return Ok(self.slices[i].atm_swap_rate);
-        }
-        let y = self
-            .basis
-            .clock
-            .year_fraction(self.basis.reference_date, maturity, None, None);
-        if !y.is_finite()
-            || y < self.slices[0].years
-            || y > self.slices.last().unwrap().years
-            || self.slices.len() < 2
-        {
-            return Err(E::OutsideDomain);
-        }
-        let xs: Vec<f64> = self.slices.iter().map(|s| s.years).collect();
-        let ys: Vec<T> = self.slices.iter().map(|s| s.atm_swap_rate).collect();
-        match self.interpolation {
-            YoyPriceInterpolation::Bilinear | YoyPriceInterpolation::Spline if xs.len() == 2 => {
-                Ok(LinearInterpolator::try_new(xs, ys)
-                    .map_err(|_| E::InvalidInput)?
-                    .eval(T::from_f64(y)))
+        TapeScope::rollback_on_err(|| {
+            use YoyTermPriceError as E;
+            if let Ok(i) = self.slices.binary_search_by_key(&maturity, |s| s.maturity) {
+                return Ok(self.slices[i].atm_swap_rate);
             }
-            YoyPriceInterpolation::Bilinear => Ok(LinearInterpolator::try_new(xs, ys)
-                .map_err(|_| E::InvalidInput)?
-                .eval(T::from_f64(y))),
-            YoyPriceInterpolation::Spline => Ok(NaturalCubicSpline::try_new(xs, ys)
-                .map_err(|_| E::InvalidInput)?
-                .eval(T::from_f64(y))),
-        }
+            let y = self
+                .basis
+                .clock
+                .year_fraction(self.basis.reference_date, maturity, None, None);
+            if !y.is_finite()
+                || y < self.slices[0].years
+                || y > self.slices.last().unwrap().years
+                || self.slices.len() < 2
+            {
+                return Err(E::OutsideDomain);
+            }
+            let xs: Vec<f64> = self.slices.iter().map(|s| s.years).collect();
+            let ys: Vec<T> = self.slices.iter().map(|s| s.atm_swap_rate).collect();
+            match self.interpolation {
+                YoyPriceInterpolation::Bilinear | YoyPriceInterpolation::Spline
+                    if xs.len() == 2 =>
+                {
+                    Ok(LinearInterpolator::try_new(xs, ys)
+                        .map_err(|_| E::InvalidInput)?
+                        .eval(T::from_f64(y)))
+                }
+                YoyPriceInterpolation::Bilinear => Ok(LinearInterpolator::try_new(xs, ys)
+                    .map_err(|_| E::InvalidInput)?
+                    .eval(T::from_f64(y))),
+                YoyPriceInterpolation::Spline => Ok(NaturalCubicSpline::try_new(xs, ys)
+                    .map_err(|_| E::InvalidInput)?
+                    .eval(T::from_f64(y))),
+            }
+        })
     }
 
     pub fn unit_prices(
@@ -597,118 +604,124 @@ impl<T: Real> YoyCapFloorTermPriceSurface<T> {
         maturity: Date,
         annual_strike: T,
     ) -> Result<YoyUnitPrices<T>, YoyTermPriceError> {
-        use YoyTermPriceError as E;
-        if !annual_strike.all_lanes_finite() || annual_strike.val() <= -1.0 {
-            return Err(E::InvalidInput);
-        }
-        if let Ok(i) = self.slices.binary_search_by_key(&maturity, |s| s.maturity) {
-            let s = &self.slices[i];
-            let (cap, floor) = s.eval_at_strike(annual_strike, self.interpolation, self.wings)?;
-            return Ok(YoyUnitPrices {
-                cap,
-                floor,
-                annuity: s.annuity,
-                atm_swap_rate: s.atm_swap_rate,
-            });
-        }
-        let y = self
-            .basis
-            .clock
-            .year_fraction(self.basis.reference_date, maturity, None, None);
-        if !y.is_finite()
-            || self.slices.len() < 2
-            || y < self.slices[0].years
-            || y > self.slices.last().unwrap().years
-        {
-            return Err(E::OutsideDomain);
-        }
-        match self.interpolation {
-            YoyPriceInterpolation::Bilinear => {
-                let idx = self
-                    .slices
-                    .partition_point(|s| s.years <= y)
-                    .clamp(1, self.slices.len() - 1)
-                    - 1;
-                let (sa, sb) = (&self.slices[idx], &self.slices[idx + 1]);
-                let w = T::from_f64((y - sa.years) / (sb.years - sa.years));
-                let (ca, fa) = sa.eval_at_strike(annual_strike, self.interpolation, self.wings)?;
-                let (cb, fb) = sb.eval_at_strike(annual_strike, self.interpolation, self.wings)?;
-                let ann = lerp(sa.annuity, sb.annuity, w);
-                let float_pv = lerp(
-                    sa.annuity * sa.atm_swap_rate,
-                    sb.annuity * sb.atm_swap_rate,
-                    w,
-                );
-                let atm = float_pv / ann;
-                let swap_pv = float_pv - ann * annual_strike;
-                if annual_strike.val() < atm.val() {
-                    let floor = lerp(fa, fb, w).max_val((-swap_pv).max_val(T::zero()));
-                    Ok(YoyUnitPrices {
-                        cap: floor + swap_pv,
-                        floor,
-                        annuity: ann,
-                        atm_swap_rate: atm,
-                    })
-                } else {
-                    let cap = lerp(ca, cb, w).max_val(swap_pv.max_val(T::zero()));
-                    Ok(YoyUnitPrices {
-                        cap,
-                        floor: cap - swap_pv,
-                        annuity: ann,
-                        atm_swap_rate: atm,
-                    })
+        TapeScope::rollback_on_err(|| {
+            use YoyTermPriceError as E;
+            if !annual_strike.all_lanes_finite() || annual_strike.val() <= -1.0 {
+                return Err(E::InvalidInput);
+            }
+            if let Ok(i) = self.slices.binary_search_by_key(&maturity, |s| s.maturity) {
+                let s = &self.slices[i];
+                let (cap, floor) =
+                    s.eval_at_strike(annual_strike, self.interpolation, self.wings)?;
+                return Ok(YoyUnitPrices {
+                    cap,
+                    floor,
+                    annuity: s.annuity,
+                    atm_swap_rate: s.atm_swap_rate,
+                });
+            }
+            let y = self
+                .basis
+                .clock
+                .year_fraction(self.basis.reference_date, maturity, None, None);
+            if !y.is_finite()
+                || self.slices.len() < 2
+                || y < self.slices[0].years
+                || y > self.slices.last().unwrap().years
+            {
+                return Err(E::OutsideDomain);
+            }
+            match self.interpolation {
+                YoyPriceInterpolation::Bilinear => {
+                    let idx = self
+                        .slices
+                        .partition_point(|s| s.years <= y)
+                        .clamp(1, self.slices.len() - 1)
+                        - 1;
+                    let (sa, sb) = (&self.slices[idx], &self.slices[idx + 1]);
+                    let w = T::from_f64((y - sa.years) / (sb.years - sa.years));
+                    let (ca, fa) =
+                        sa.eval_at_strike(annual_strike, self.interpolation, self.wings)?;
+                    let (cb, fb) =
+                        sb.eval_at_strike(annual_strike, self.interpolation, self.wings)?;
+                    let ann = lerp(sa.annuity, sb.annuity, w);
+                    let float_pv = lerp(
+                        sa.annuity * sa.atm_swap_rate,
+                        sb.annuity * sb.atm_swap_rate,
+                        w,
+                    );
+                    let atm = float_pv / ann;
+                    let swap_pv = float_pv - ann * annual_strike;
+                    if annual_strike.val() < atm.val() {
+                        let floor = lerp(fa, fb, w).max_val((-swap_pv).max_val(T::zero()));
+                        Ok(YoyUnitPrices {
+                            cap: floor + swap_pv,
+                            floor,
+                            annuity: ann,
+                            atm_swap_rate: atm,
+                        })
+                    } else {
+                        let cap = lerp(ca, cb, w).max_val(swap_pv.max_val(T::zero()));
+                        Ok(YoyUnitPrices {
+                            cap,
+                            floor: cap - swap_pv,
+                            annuity: ann,
+                            atm_swap_rate: atm,
+                        })
+                    }
+                }
+                YoyPriceInterpolation::Spline => {
+                    let ts: Vec<f64> = self.slices.iter().map(|s| s.years).collect();
+                    let mut caps = Vec::with_capacity(self.slices.len());
+                    let mut floors = Vec::with_capacity(self.slices.len());
+                    let mut anns = Vec::with_capacity(self.slices.len());
+                    let mut floats = Vec::with_capacity(self.slices.len());
+                    for s in &self.slices {
+                        let (c, f) =
+                            s.eval_at_strike(annual_strike, self.interpolation, self.wings)?;
+                        caps.push(c);
+                        floors.push(f);
+                        anns.push(s.annuity);
+                        floats.push(s.annuity * s.atm_swap_rate);
+                    }
+                    let ty = T::from_f64(y);
+                    let ann = NaturalCubicSpline::try_new(ts.clone(), anns)
+                        .map_err(|_| E::InvalidInput)?
+                        .eval(ty);
+                    let float_pv = NaturalCubicSpline::try_new(ts.clone(), floats)
+                        .map_err(|_| E::InvalidInput)?
+                        .eval(ty);
+                    if ann.val() <= 0.0 || !ann.all_lanes_finite() {
+                        return Err(E::InvalidInput);
+                    }
+                    let atm = float_pv / ann;
+                    let swap_pv = float_pv - ann * annual_strike;
+                    if annual_strike.val() < atm.val() {
+                        let floor = NaturalCubicSpline::try_new(ts, floors)
+                            .map_err(|_| E::InvalidInput)?
+                            .eval(ty)
+                            .max_val((-swap_pv).max_val(T::zero()));
+                        Ok(YoyUnitPrices {
+                            cap: floor + swap_pv,
+                            floor,
+                            annuity: ann,
+                            atm_swap_rate: atm,
+                        })
+                    } else {
+                        let cap = NaturalCubicSpline::try_new(ts, caps)
+                            .map_err(|_| E::InvalidInput)?
+                            .eval(ty)
+                            .max_val(swap_pv.max_val(T::zero()));
+                        Ok(YoyUnitPrices {
+                            cap,
+                            floor: cap - swap_pv,
+                            annuity: ann,
+                            atm_swap_rate: atm,
+                        })
+                    }
                 }
             }
-            YoyPriceInterpolation::Spline => {
-                let ts: Vec<f64> = self.slices.iter().map(|s| s.years).collect();
-                let mut caps = Vec::with_capacity(self.slices.len());
-                let mut floors = Vec::with_capacity(self.slices.len());
-                let mut anns = Vec::with_capacity(self.slices.len());
-                let mut floats = Vec::with_capacity(self.slices.len());
-                for s in &self.slices {
-                    let (c, f) = s.eval_at_strike(annual_strike, self.interpolation, self.wings)?;
-                    caps.push(c);
-                    floors.push(f);
-                    anns.push(s.annuity);
-                    floats.push(s.annuity * s.atm_swap_rate);
-                }
-                let ty = T::from_f64(y);
-                let ann = NaturalCubicSpline::try_new(ts.clone(), anns)
-                    .map_err(|_| E::InvalidInput)?
-                    .eval(ty);
-                let float_pv = NaturalCubicSpline::try_new(ts.clone(), floats)
-                    .map_err(|_| E::InvalidInput)?
-                    .eval(ty);
-                if ann.val() <= 0.0 || !ann.all_lanes_finite() {
-                    return Err(E::InvalidInput);
-                }
-                let atm = float_pv / ann;
-                let swap_pv = float_pv - ann * annual_strike;
-                if annual_strike.val() < atm.val() {
-                    let floor = NaturalCubicSpline::try_new(ts, floors)
-                        .map_err(|_| E::InvalidInput)?
-                        .eval(ty)
-                        .max_val((-swap_pv).max_val(T::zero()));
-                    Ok(YoyUnitPrices {
-                        cap: floor + swap_pv,
-                        floor,
-                        annuity: ann,
-                        atm_swap_rate: atm,
-                    })
-                } else {
-                    let cap = NaturalCubicSpline::try_new(ts, caps)
-                        .map_err(|_| E::InvalidInput)?
-                        .eval(ty)
-                        .max_val(swap_pv.max_val(T::zero()));
-                    Ok(YoyUnitPrices {
-                        cap,
-                        floor: cap - swap_pv,
-                        annuity: ann,
-                        atm_swap_rate: atm,
-                    })
-                }
-            }
-        }
+        })
     }
 
     pub fn cap_price(&self, maturity: Date, annual_strike: T) -> Result<T, YoyTermPriceError> {
@@ -879,50 +892,52 @@ impl<T: Real> StrippedYoyOptionletSurface<T> {
     /// Evaluate annual YoY optionlet volatility at `(vol_observation_date, effective_strike)`.
     /// Directly compatible with [`DatedYoyCapFloor::price`] and [`crate::CappedFlooredYoyCoupon::price`].
     pub fn volatility(&self, observation_date: Date, strike: T) -> Result<T, OptionletError> {
-        if !strike.all_lanes_finite() {
-            return Err(OptionletError::InvalidInput);
-        }
-        if !self.config.flat_extrapolate_strike
-            && (strike.val() < self.min_strike() - 1e-12
-                || strike.val() > self.max_strike() + 1e-12)
-        {
-            return Err(OptionletError::InvalidInput);
-        }
-        let t = T::from_f64(self.checked_time(observation_date)?);
-        let ys: Vec<T> = self.strike_curves.iter().map(|c| c.eval(t)).collect();
-        let sigma = if self.strikes.len() == 1 {
-            ys[0]
-        } else {
-            let k_eval = if self.config.flat_extrapolate_strike {
-                strike
-                    .max_val(T::from_f64(self.min_strike()))
-                    .min_val(T::from_f64(self.max_strike()))
-            } else {
-                strike
-            };
-            match self.config.strike_interpolation {
-                YoyStrikeInterpolation::Linear => {
-                    LinearInterpolator::try_new(self.strikes.clone(), ys)
-                        .map_err(|_| OptionletError::InvalidInput)?
-                        .with_flat_extrapolation(self.config.flat_extrapolate_strike)
-                        .eval(k_eval)
-                }
-                YoyStrikeInterpolation::CubicSpline if self.strikes.len() == 2 => {
-                    LinearInterpolator::try_new(self.strikes.clone(), ys)
-                        .map_err(|_| OptionletError::InvalidInput)?
-                        .with_flat_extrapolation(self.config.flat_extrapolate_strike)
-                        .eval(k_eval)
-                }
-                YoyStrikeInterpolation::CubicSpline => {
-                    NaturalCubicSpline::try_new(self.strikes.clone(), ys)
-                        .map_err(|_| OptionletError::InvalidInput)?
-                        .eval(k_eval)
-                }
+        TapeScope::rollback_on_err(|| {
+            if !strike.all_lanes_finite() {
+                return Err(OptionletError::InvalidInput);
             }
-        };
-        (sigma.all_lanes_finite() && sigma.val() >= 0.0)
-            .then_some(sigma)
-            .ok_or(OptionletError::Numerical)
+            if !self.config.flat_extrapolate_strike
+                && (strike.val() < self.min_strike() - 1e-12
+                    || strike.val() > self.max_strike() + 1e-12)
+            {
+                return Err(OptionletError::InvalidInput);
+            }
+            let t = T::from_f64(self.checked_time(observation_date)?);
+            let ys: Vec<T> = self.strike_curves.iter().map(|c| c.eval(t)).collect();
+            let sigma = if self.strikes.len() == 1 {
+                ys[0]
+            } else {
+                let k_eval = if self.config.flat_extrapolate_strike {
+                    strike
+                        .max_val(T::from_f64(self.min_strike()))
+                        .min_val(T::from_f64(self.max_strike()))
+                } else {
+                    strike
+                };
+                match self.config.strike_interpolation {
+                    YoyStrikeInterpolation::Linear => {
+                        LinearInterpolator::try_new(self.strikes.clone(), ys)
+                            .map_err(|_| OptionletError::InvalidInput)?
+                            .with_flat_extrapolation(self.config.flat_extrapolate_strike)
+                            .eval(k_eval)
+                    }
+                    YoyStrikeInterpolation::CubicSpline if self.strikes.len() == 2 => {
+                        LinearInterpolator::try_new(self.strikes.clone(), ys)
+                            .map_err(|_| OptionletError::InvalidInput)?
+                            .with_flat_extrapolation(self.config.flat_extrapolate_strike)
+                            .eval(k_eval)
+                    }
+                    YoyStrikeInterpolation::CubicSpline => {
+                        NaturalCubicSpline::try_new(self.strikes.clone(), ys)
+                            .map_err(|_| OptionletError::InvalidInput)?
+                            .eval(k_eval)
+                    }
+                }
+            };
+            (sigma.all_lanes_finite() && sigma.val() >= 0.0)
+                .then_some(sigma)
+                .ok_or(OptionletError::Numerical)
+        })
     }
 }
 
@@ -975,40 +990,42 @@ impl YoyOptionletStripper {
         forecast_cpi: Option<&mut dyn FnMut(Date) -> Result<T, DatedYoyCapFloorError>>,
         config: YoyOptionletStripperConfig,
     ) -> Result<StrippedYoyOptionletSurface<T>, YoyOptionletStripError> {
-        let mats = surface.maturities();
-        if schedules.len() != mats.len() {
-            return Err(YoyOptionletStripError::InvalidConfig);
-        }
-        let mut strike_targets: Vec<(f64, Vec<(bool, T)>)> =
-            Vec::with_capacity(surface.strikes().len());
-        for &k in surface.strikes() {
-            let kt = T::from_f64(k);
-            let mut row = Vec::with_capacity(mats.len());
-            for &m in &mats {
-                let p = surface.unit_prices(m, kt)?;
-                let is_call = k >= p.atm_swap_rate.val();
-                let target = if is_call { p.cap } else { p.floor };
-                row.push((is_call, target));
+        TapeScope::rollback_on_err(|| {
+            let mats = surface.maturities();
+            if schedules.len() != mats.len() {
+                return Err(YoyOptionletStripError::InvalidConfig);
             }
-            strike_targets.push((k, row));
-        }
-        Self::strip_targets(
-            &mats,
-            schedules,
-            leg_spec,
-            &strike_targets,
-            as_of,
-            history,
-            discount,
-            discount_clock,
-            dates,
-            model,
-            vol_base_date,
-            vol_clock,
-            forecast_yoy,
-            forecast_cpi,
-            config,
-        )
+            let mut strike_targets: Vec<(f64, Vec<(bool, T)>)> =
+                Vec::with_capacity(surface.strikes().len());
+            for &k in surface.strikes() {
+                let kt = T::from_f64(k);
+                let mut row = Vec::with_capacity(mats.len());
+                for &m in &mats {
+                    let p = surface.unit_prices(m, kt)?;
+                    let is_call = k >= p.atm_swap_rate.val();
+                    let target = if is_call { p.cap } else { p.floor };
+                    row.push((is_call, target));
+                }
+                strike_targets.push((k, row));
+            }
+            Self::strip_targets(
+                &mats,
+                schedules,
+                leg_spec,
+                &strike_targets,
+                as_of,
+                history,
+                discount,
+                discount_clock,
+                dates,
+                model,
+                vol_base_date,
+                vol_clock,
+                forecast_yoy,
+                forecast_cpi,
+                config,
+            )
+        })
     }
 
     /// Strip directly from explicit term YoY cap/floor unit-price quotes at one or more strikes.
@@ -1031,33 +1048,35 @@ impl YoyOptionletStripper {
         forecast_cpi: Option<&mut dyn FnMut(Date) -> Result<T, DatedYoyCapFloorError>>,
         config: YoyOptionletStripperConfig,
     ) -> Result<StrippedYoyOptionletSurface<T>, YoyOptionletStripError> {
-        if maturities.is_empty()
-            || schedules.len() != maturities.len()
-            || strike_quotes.is_empty()
-            || strike_quotes.windows(2).any(|w| w[0].0 >= w[1].0)
-            || strike_quotes
-                .iter()
-                .any(|(k, qs)| !k.is_finite() || *k <= -1.0 || qs.len() != maturities.len())
-        {
-            return Err(YoyOptionletStripError::InvalidConfig);
-        }
-        Self::strip_targets(
-            maturities,
-            schedules,
-            leg_spec,
-            strike_quotes,
-            as_of,
-            history,
-            discount,
-            discount_clock,
-            dates,
-            model,
-            vol_base_date,
-            vol_clock,
-            forecast_yoy,
-            forecast_cpi,
-            config,
-        )
+        TapeScope::rollback_on_err(|| {
+            if maturities.is_empty()
+                || schedules.len() != maturities.len()
+                || strike_quotes.is_empty()
+                || strike_quotes.windows(2).any(|w| w[0].0 >= w[1].0)
+                || strike_quotes
+                    .iter()
+                    .any(|(k, qs)| !k.is_finite() || *k <= -1.0 || qs.len() != maturities.len())
+            {
+                return Err(YoyOptionletStripError::InvalidConfig);
+            }
+            Self::strip_targets(
+                maturities,
+                schedules,
+                leg_spec,
+                strike_quotes,
+                as_of,
+                history,
+                discount,
+                discount_clock,
+                dates,
+                model,
+                vol_base_date,
+                vol_clock,
+                forecast_yoy,
+                forecast_cpi,
+                config,
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

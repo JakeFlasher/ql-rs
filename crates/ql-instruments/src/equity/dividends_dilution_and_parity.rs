@@ -207,107 +207,112 @@ pub struct StockBorrowRecallReport<T: Real = f64> {
 pub fn evaluate_stock_borrow_and_recall_risk<T: Real>(
     spec: &StockBorrowRecallSpec<T>,
 ) -> Result<StockBorrowRecallReport<T>, String> {
-    if !spec.maturity_years.is_finite() || spec.maturity_years <= 0.0 {
-        return Err("maturity_years must be finite and positive".into());
-    }
-    if !spec.spot.val().is_finite() || spec.spot.val() <= 0.0 {
-        return Err("spot must be finite and positive".into());
-    }
-    if !spec.strike.val().is_finite() || spec.strike.val() <= 0.0 {
-        return Err("strike must be finite and positive".into());
-    }
-    if !spec.volatility.val().is_finite() || spec.volatility.val() < 0.0 {
-        return Err("volatility must be finite and non-negative".into());
-    }
-    if !spec.recall_intensity.val().is_finite() || spec.recall_intensity.val() < 0.0 {
-        return Err("recall_intensity must be finite and non-negative".into());
-    }
-    if !spec.recall_replacement_spread.val().is_finite()
-        || spec.recall_replacement_spread.val() < 0.0
-    {
-        return Err("recall_replacement_spread must be finite and non-negative".into());
-    }
-    for (name, value) in [
-        ("risk_free_rate", spec.risk_free_rate.val()),
-        ("dividend_yield", spec.dividend_yield.val()),
-        ("base_borrow_fee", spec.base_borrow_fee.val()),
-    ] {
-        if !value.is_finite() {
-            return Err(format!("{name} must be finite"));
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !spec.maturity_years.is_finite() || spec.maturity_years <= 0.0 {
+            return Err("maturity_years must be finite and positive".into());
         }
-    }
+        if !spec.spot.all_lanes_finite() || spec.spot.val() <= 0.0 {
+            return Err("spot must be finite and positive".into());
+        }
+        if !spec.strike.all_lanes_finite() || spec.strike.val() <= 0.0 {
+            return Err("strike must be finite and positive".into());
+        }
+        if !spec.volatility.all_lanes_finite() || spec.volatility.val() < 0.0 {
+            return Err("volatility must be finite and non-negative".into());
+        }
+        if !spec.recall_intensity.all_lanes_finite() || spec.recall_intensity.val() < 0.0 {
+            return Err("recall_intensity must be finite and non-negative".into());
+        }
+        if !spec.recall_replacement_spread.all_lanes_finite()
+            || spec.recall_replacement_spread.val() < 0.0
+        {
+            return Err("recall_replacement_spread must be finite and non-negative".into());
+        }
+        for (name, value) in [
+            ("risk_free_rate", spec.risk_free_rate),
+            ("dividend_yield", spec.dividend_yield),
+            ("base_borrow_fee", spec.base_borrow_fee),
+        ] {
+            if !value.all_lanes_finite() {
+                return Err(format!("{name} must be finite"));
+            }
+        }
 
-    let maturity = spec.maturity_years;
-    let lambda_t = spec.recall_intensity * maturity;
-    let survival_of_borrow_facility = (-lambda_t).exp();
-    let w_recall = if (lambda_t.val()).abs() < 1e-6 {
-        let x = lambda_t;
-        T::from_f64(0.5) * x - T::from_f64(1.0 / 6.0) * x * x + T::from_f64(1.0 / 24.0) * x * x * x
-    } else {
-        T::one() - (T::one() - (-lambda_t).exp()) / lambda_t
-    };
-    let effective_borrow_rate = spec.base_borrow_fee + spec.recall_replacement_spread * w_recall;
-    let expected_recall_surcharge_pv = spec.spot
-        * (effective_borrow_rate - spec.base_borrow_fee)
-        * maturity
-        * (-(spec.risk_free_rate * maturity)).exp();
-    let borrow_adjusted_forward = spec.spot
-        * ((spec.risk_free_rate - spec.dividend_yield - effective_borrow_rate) * maturity).exp();
-    let adjusted_dividend = spec.dividend_yield + effective_borrow_rate;
-    let base_dividend = spec.dividend_yield + spec.base_borrow_fee;
-    let expiry = T::from_f64(maturity);
-    let borrow_adjusted_call_price = ql_vol::black_scholes_price(
-        spec.spot,
-        spec.strike,
-        spec.volatility,
-        expiry,
-        spec.risk_free_rate,
-        adjusted_dividend,
-        true,
-    );
-    let borrow_adjusted_put_price = ql_vol::black_scholes_price(
-        spec.spot,
-        spec.strike,
-        spec.volatility,
-        expiry,
-        spec.risk_free_rate,
-        adjusted_dividend,
-        false,
-    );
-    let base_call = ql_vol::black_scholes_price(
-        spec.spot,
-        spec.strike,
-        spec.volatility,
-        expiry,
-        spec.risk_free_rate,
-        base_dividend,
-        true,
-    );
-    let short_squeeze_call_drag = base_call - borrow_adjusted_call_price;
-    let report = StockBorrowRecallReport {
-        effective_borrow_rate,
-        survival_of_borrow_facility,
-        expected_recall_surcharge_pv,
-        borrow_adjusted_forward,
-        borrow_adjusted_call_price,
-        borrow_adjusted_put_price,
-        short_squeeze_call_drag,
-    };
-    let finite = [
-        report.effective_borrow_rate.val(),
-        report.survival_of_borrow_facility.val(),
-        report.expected_recall_surcharge_pv.val(),
-        report.borrow_adjusted_forward.val(),
-        report.borrow_adjusted_call_price.val(),
-        report.borrow_adjusted_put_price.val(),
-        report.short_squeeze_call_drag.val(),
-    ]
-    .into_iter()
-    .all(f64::is_finite);
-    if !finite {
-        return Err("stock borrow/recall evaluation produced a non-finite result".into());
-    }
-    Ok(report)
+        let maturity = spec.maturity_years;
+        let lambda_t = spec.recall_intensity * maturity;
+        let survival_of_borrow_facility = (-lambda_t).exp();
+        let w_recall = if (lambda_t.val()).abs() < 1e-6 {
+            let x = lambda_t;
+            T::from_f64(0.5) * x - T::from_f64(1.0 / 6.0) * x * x
+                + T::from_f64(1.0 / 24.0) * x * x * x
+        } else {
+            T::one() - (T::one() - (-lambda_t).exp()) / lambda_t
+        };
+        let effective_borrow_rate =
+            spec.base_borrow_fee + spec.recall_replacement_spread * w_recall;
+        let expected_recall_surcharge_pv = spec.spot
+            * (effective_borrow_rate - spec.base_borrow_fee)
+            * maturity
+            * (-(spec.risk_free_rate * maturity)).exp();
+        let borrow_adjusted_forward = spec.spot
+            * ((spec.risk_free_rate - spec.dividend_yield - effective_borrow_rate) * maturity)
+                .exp();
+        let adjusted_dividend = spec.dividend_yield + effective_borrow_rate;
+        let base_dividend = spec.dividend_yield + spec.base_borrow_fee;
+        let expiry = T::from_f64(maturity);
+        let borrow_adjusted_call_price = ql_vol::black_scholes_price(
+            spec.spot,
+            spec.strike,
+            spec.volatility,
+            expiry,
+            spec.risk_free_rate,
+            adjusted_dividend,
+            true,
+        );
+        let borrow_adjusted_put_price = ql_vol::black_scholes_price(
+            spec.spot,
+            spec.strike,
+            spec.volatility,
+            expiry,
+            spec.risk_free_rate,
+            adjusted_dividend,
+            false,
+        );
+        let base_call = ql_vol::black_scholes_price(
+            spec.spot,
+            spec.strike,
+            spec.volatility,
+            expiry,
+            spec.risk_free_rate,
+            base_dividend,
+            true,
+        );
+        let short_squeeze_call_drag = base_call - borrow_adjusted_call_price;
+        let report = StockBorrowRecallReport {
+            effective_borrow_rate,
+            survival_of_borrow_facility,
+            expected_recall_surcharge_pv,
+            borrow_adjusted_forward,
+            borrow_adjusted_call_price,
+            borrow_adjusted_put_price,
+            short_squeeze_call_drag,
+        };
+        let finite = [
+            report.effective_borrow_rate,
+            report.survival_of_borrow_facility,
+            report.expected_recall_surcharge_pv,
+            report.borrow_adjusted_forward,
+            report.borrow_adjusted_call_price,
+            report.borrow_adjusted_put_price,
+            report.short_squeeze_call_drag,
+        ]
+        .iter()
+        .all(|v| v.all_lanes_finite());
+        if !finite {
+            return Err("stock borrow/recall evaluation produced a non-finite result".into());
+        }
+        Ok(report)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,110 +507,112 @@ pub fn bootstrap_equity_dividend_and_borrow_curve<T: Real>(
     discount_curve: &impl YieldTermStructure<T>,
     quotes: &[EquityForwardParityQuote<T>],
 ) -> Result<BootstrappedEquityCarryCurve<T>, String> {
-    if !spot.val().is_finite() || spot.val() <= 0.0 {
-        return Err("spot must be finite and positive".into());
-    }
-    if !continuous_dividend_yield.val().is_finite() {
-        return Err("continuous dividend yield must be finite".into());
-    }
-    if quotes.is_empty() {
-        return Err("at least one parity quote is required".into());
-    }
-    for (index, quote) in quotes.iter().enumerate() {
-        if !quote.expiry.is_finite() || quote.expiry <= 0.0 {
-            return Err(format!("quote {index} expiry must be finite and positive"));
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !spot.all_lanes_finite() || spot.val() <= 0.0 {
+            return Err("spot must be finite and positive".into());
         }
-        if index > 0 && quote.expiry <= quotes[index - 1].expiry {
-            return Err("quote expiries must be strictly increasing".into());
+        if !continuous_dividend_yield.all_lanes_finite() {
+            return Err("continuous dividend yield must be finite".into());
         }
-        if !quote.strike.val().is_finite() || quote.strike.val() <= 0.0 {
-            return Err(format!("quote {index} strike must be finite and positive"));
+        if quotes.is_empty() {
+            return Err("at least one parity quote is required".into());
         }
-        if !quote.call_price.val().is_finite() || quote.call_price.val() < 0.0 {
-            return Err(format!(
-                "quote {index} call price must be finite and non-negative"
-            ));
+        for (index, quote) in quotes.iter().enumerate() {
+            if !quote.expiry.is_finite() || quote.expiry <= 0.0 {
+                return Err(format!("quote {index} expiry must be finite and positive"));
+            }
+            if index > 0 && quote.expiry <= quotes[index - 1].expiry {
+                return Err("quote expiries must be strictly increasing".into());
+            }
+            if !quote.strike.all_lanes_finite() || quote.strike.val() <= 0.0 {
+                return Err(format!("quote {index} strike must be finite and positive"));
+            }
+            if !quote.call_price.all_lanes_finite() || quote.call_price.val() < 0.0 {
+                return Err(format!(
+                    "quote {index} call price must be finite and non-negative"
+                ));
+            }
+            if !quote.put_price.all_lanes_finite() || quote.put_price.val() < 0.0 {
+                return Err(format!(
+                    "quote {index} put price must be finite and non-negative"
+                ));
+            }
         }
-        if !quote.put_price.val().is_finite() || quote.put_price.val() < 0.0 {
-            return Err(format!(
-                "quote {index} put price must be finite and non-negative"
-            ));
-        }
-    }
 
-    let mut expiries = Vec::with_capacity(quotes.len());
-    let mut escrowed_dividend_pvs = Vec::with_capacity(quotes.len());
-    let mut prepaid_forward_spots = Vec::with_capacity(quotes.len());
-    let mut implied_forwards = Vec::with_capacity(quotes.len());
-    let mut zero_borrow_rates = Vec::with_capacity(quotes.len());
-    let mut forward_borrow_rates = Vec::with_capacity(quotes.len());
+        let mut expiries = Vec::with_capacity(quotes.len());
+        let mut escrowed_dividend_pvs = Vec::with_capacity(quotes.len());
+        let mut prepaid_forward_spots = Vec::with_capacity(quotes.len());
+        let mut implied_forwards = Vec::with_capacity(quotes.len());
+        let mut zero_borrow_rates = Vec::with_capacity(quotes.len());
+        let mut forward_borrow_rates = Vec::with_capacity(quotes.len());
 
-    for quote in quotes {
-        let expiry = quote.expiry;
-        let discount = discount_curve.discount_factor(expiry);
-        if !discount.val().is_finite() || discount.val() <= 0.0 {
-            return Err(format!(
-                "discount factor at expiry {expiry} must be finite and positive"
-            ));
+        for quote in quotes {
+            let expiry = quote.expiry;
+            let discount = discount_curve.discount_factor(expiry);
+            if !discount.all_lanes_finite() || discount.val() <= 0.0 {
+                return Err(format!(
+                    "discount factor at expiry {expiry} must be finite and positive"
+                ));
+            }
+            let escrowed_pv = dividends.escrowed_pv(0.0, expiry, discount_curve);
+            if !escrowed_pv.all_lanes_finite() {
+                return Err(format!(
+                    "escrowed dividend PV at expiry {expiry} is non-finite"
+                ));
+            }
+            let prepaid_spot = dividends.prepaid_forward_spot(spot, 0.0, expiry, discount_curve);
+            if !prepaid_spot.all_lanes_finite() || prepaid_spot.val() <= 0.0 {
+                return Err(format!(
+                    "prepaid forward spot at expiry {expiry} must be finite and positive"
+                ));
+            }
+            let implied_forward = quote.strike + (quote.call_price - quote.put_price) / discount;
+            if !implied_forward.all_lanes_finite() || implied_forward.val() <= 0.0 {
+                return Err(format!(
+                    "implied forward at expiry {expiry} must be finite and positive"
+                ));
+            }
+            let ratio = implied_forward * discount / prepaid_spot;
+            if !ratio.all_lanes_finite() || ratio.val() <= 0.0 {
+                return Err(format!(
+                    "forward/prepaid ratio at expiry {expiry} must be finite and positive"
+                ));
+            }
+            let zero_borrow = -(ratio.ln() / T::from_f64(expiry)) - continuous_dividend_yield;
+            if !zero_borrow.all_lanes_finite() {
+                return Err(format!(
+                    "implied zero borrow at expiry {expiry} is non-finite"
+                ));
+            }
+            expiries.push(expiry);
+            escrowed_dividend_pvs.push(escrowed_pv);
+            prepaid_forward_spots.push(prepaid_spot);
+            implied_forwards.push(implied_forward);
+            zero_borrow_rates.push(zero_borrow);
         }
-        let escrowed_pv = dividends.escrowed_pv(0.0, expiry, discount_curve);
-        if !escrowed_pv.val().is_finite() {
-            return Err(format!(
-                "escrowed dividend PV at expiry {expiry} is non-finite"
-            ));
-        }
-        let prepaid_spot = dividends.prepaid_forward_spot(spot, 0.0, expiry, discount_curve);
-        if !prepaid_spot.val().is_finite() || prepaid_spot.val() <= 0.0 {
-            return Err(format!(
-                "prepaid forward spot at expiry {expiry} must be finite and positive"
-            ));
-        }
-        let implied_forward = quote.strike + (quote.call_price - quote.put_price) / discount;
-        if !implied_forward.val().is_finite() || implied_forward.val() <= 0.0 {
-            return Err(format!(
-                "implied forward at expiry {expiry} must be finite and positive"
-            ));
-        }
-        let ratio = implied_forward * discount / prepaid_spot;
-        if !ratio.val().is_finite() || ratio.val() <= 0.0 {
-            return Err(format!(
-                "forward/prepaid ratio at expiry {expiry} must be finite and positive"
-            ));
-        }
-        let zero_borrow = -(ratio.ln() / T::from_f64(expiry)) - continuous_dividend_yield;
-        if !zero_borrow.val().is_finite() {
-            return Err(format!(
-                "implied zero borrow at expiry {expiry} is non-finite"
-            ));
-        }
-        expiries.push(expiry);
-        escrowed_dividend_pvs.push(escrowed_pv);
-        prepaid_forward_spots.push(prepaid_spot);
-        implied_forwards.push(implied_forward);
-        zero_borrow_rates.push(zero_borrow);
-    }
 
-    forward_borrow_rates.push(zero_borrow_rates[0]);
-    for index in 1..expiries.len() {
-        let delta_t = expiries[index] - expiries[index - 1];
-        let forward = (zero_borrow_rates[index] * expiries[index]
-            - zero_borrow_rates[index - 1] * expiries[index - 1])
-            / delta_t;
-        if !forward.val().is_finite() {
-            return Err(format!(
-                "forward borrow rate over pillar interval {index} is non-finite"
-            ));
+        forward_borrow_rates.push(zero_borrow_rates[0]);
+        for index in 1..expiries.len() {
+            let delta_t = expiries[index] - expiries[index - 1];
+            let forward = (zero_borrow_rates[index] * expiries[index]
+                - zero_borrow_rates[index - 1] * expiries[index - 1])
+                / delta_t;
+            if !forward.all_lanes_finite() {
+                return Err(format!(
+                    "forward borrow rate over pillar interval {index} is non-finite"
+                ));
+            }
+            forward_borrow_rates.push(forward);
         }
-        forward_borrow_rates.push(forward);
-    }
 
-    Ok(BootstrappedEquityCarryCurve {
-        expiries,
-        escrowed_dividend_pvs,
-        prepaid_forward_spots,
-        implied_forwards,
-        zero_borrow_rates,
-        forward_borrow_rates,
+        Ok(BootstrappedEquityCarryCurve {
+            expiries,
+            escrowed_dividend_pvs,
+            prepaid_forward_spots,
+            implied_forwards,
+            zero_borrow_rates,
+            forward_borrow_rates,
+        })
     })
 }
 
@@ -674,112 +681,111 @@ pub struct DilutiveWarrantValuationReport<T: Real> {
 pub fn price_dilutive_warrant_and_rights_issue<T: Real>(
     spec: &DilutiveWarrantSpec<T>,
 ) -> Result<DilutiveWarrantValuationReport<T>, EquityBootstrapError> {
-    let scalar_values = [
-        ("spot", spec.spot.to_f64()),
-        ("strike", spec.strike.to_f64()),
-        ("existing_shares", spec.existing_shares.to_f64()),
-        ("warrants_issued", spec.warrants_issued.to_f64()),
-        ("shares_per_warrant", spec.shares_per_warrant.to_f64()),
-        (
-            "rights_subscription_price",
-            spec.rights_subscription_price.to_f64(),
-        ),
-        (
-            "rights_ratio_per_share",
-            spec.rights_ratio_per_share.to_f64(),
-        ),
-        ("risk_free_rate", spec.risk_free_rate.to_f64()),
-        ("dividend_yield", spec.dividend_yield.to_f64()),
-        ("volatility", spec.volatility.to_f64()),
-    ];
-    if !spec.expiry.is_finite() || scalar_values.iter().any(|(_, value)| !value.is_finite()) {
-        return Err(EquityBootstrapError::InvalidInput(
-            "all dilutive-warrant inputs must be finite".into(),
-        ));
-    }
-    if spec.spot.to_f64() <= 0.0
-        || spec.strike.to_f64() <= 0.0
-        || spec.existing_shares.to_f64() <= 0.0
-        || spec.warrants_issued.to_f64() <= 0.0
-        || spec.shares_per_warrant.to_f64() <= 0.0
-        || spec.rights_subscription_price.to_f64() <= 0.0
-        || spec.rights_ratio_per_share.to_f64() <= 0.0
-        || spec.dividend_yield.to_f64() < 0.0
-        || spec.volatility.to_f64() <= 0.0
-        || spec.expiry <= 0.0
-    {
-        return Err(EquityBootstrapError::InvalidInput(
-            "dilutive-warrant inputs are outside their domain".into(),
-        ));
-    }
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let inputs = [
+            spec.spot,
+            spec.strike,
+            spec.existing_shares,
+            spec.warrants_issued,
+            spec.shares_per_warrant,
+            spec.rights_subscription_price,
+            spec.rights_ratio_per_share,
+            spec.risk_free_rate,
+            spec.dividend_yield,
+            spec.volatility,
+        ];
+        if !spec.expiry.is_finite() || inputs.iter().any(|value| !value.all_lanes_finite()) {
+            return Err(EquityBootstrapError::InvalidInput(
+                "all dilutive-warrant inputs must be finite".into(),
+            ));
+        }
+        if spec.spot.to_f64() <= 0.0
+            || spec.strike.to_f64() <= 0.0
+            || spec.existing_shares.to_f64() <= 0.0
+            || spec.warrants_issued.to_f64() <= 0.0
+            || spec.shares_per_warrant.to_f64() <= 0.0
+            || spec.rights_subscription_price.to_f64() <= 0.0
+            || spec.rights_ratio_per_share.to_f64() <= 0.0
+            || spec.dividend_yield.to_f64() < 0.0
+            || spec.volatility.to_f64() <= 0.0
+            || spec.expiry <= 0.0
+        {
+            return Err(EquityBootstrapError::InvalidInput(
+                "dilutive-warrant inputs are outside their domain".into(),
+            ));
+        }
 
-    let new_warrant_shares = spec.warrants_issued * spec.shares_per_warrant;
-    let share_count_after_warrants = spec.existing_shares + new_warrant_shares;
-    if !new_warrant_shares.to_f64().is_finite()
-        || !share_count_after_warrants.to_f64().is_finite()
-        || share_count_after_warrants.to_f64() <= 0.0
-    {
-        return Err(EquityBootstrapError::NonFiniteResult);
-    }
-    let share_dilution_factor = spec.existing_shares / share_count_after_warrants;
-    if !share_dilution_factor.to_f64().is_finite()
-        || share_dilution_factor.to_f64() <= 0.0
-        || share_dilution_factor.to_f64() >= 1.0
-    {
-        return Err(EquityBootstrapError::NonFiniteResult);
-    }
-    let call_warrant = ql_vol::black_scholes_price(
-        spec.spot,
-        spec.strike,
-        spec.volatility,
-        T::from_f64(spec.expiry),
-        spec.risk_free_rate,
-        spec.dividend_yield,
-        true,
-    );
-    let undiluted_warrant_value = spec.shares_per_warrant * call_warrant;
-    let diluted_warrant_value = share_dilution_factor * undiluted_warrant_value;
-    let dilution_value_drag_per_warrant = undiluted_warrant_value - diluted_warrant_value;
-    let total_warrant_issue_value = spec.warrants_issued * diluted_warrant_value;
-    let one = T::from_f64(1.0);
-    let theoretical_ex_rights_price = (spec.spot
-        + spec.rights_ratio_per_share * spec.rights_subscription_price)
-        / (one + spec.rights_ratio_per_share);
-    let intrinsic_right_value_per_share = spec.spot - theoretical_ex_rights_price;
-    let call_rights = ql_vol::black_scholes_price(
-        spec.spot,
-        spec.rights_subscription_price,
-        spec.volatility,
-        T::from_f64(spec.expiry),
-        spec.risk_free_rate,
-        spec.dividend_yield,
-        true,
-    );
-    let option_adjusted_right_value_per_share =
-        (spec.rights_ratio_per_share / (one + spec.rights_ratio_per_share)) * call_rights;
-    let report = DilutiveWarrantValuationReport {
-        share_dilution_factor,
-        undiluted_warrant_value,
-        diluted_warrant_value,
-        dilution_value_drag_per_warrant,
-        total_warrant_issue_value,
-        theoretical_ex_rights_price,
-        intrinsic_right_value_per_share,
-        option_adjusted_right_value_per_share,
-    };
-    if !crate::all_finite(&[
-        report.share_dilution_factor.to_f64(),
-        report.undiluted_warrant_value.to_f64(),
-        report.diluted_warrant_value.to_f64(),
-        report.dilution_value_drag_per_warrant.to_f64(),
-        report.total_warrant_issue_value.to_f64(),
-        report.theoretical_ex_rights_price.to_f64(),
-        report.intrinsic_right_value_per_share.to_f64(),
-        report.option_adjusted_right_value_per_share.to_f64(),
-    ]) {
-        return Err(EquityBootstrapError::NonFiniteResult);
-    }
-    Ok(report)
+        let new_warrant_shares = spec.warrants_issued * spec.shares_per_warrant;
+        let share_count_after_warrants = spec.existing_shares + new_warrant_shares;
+        if !new_warrant_shares.all_lanes_finite()
+            || !share_count_after_warrants.all_lanes_finite()
+            || share_count_after_warrants.to_f64() <= 0.0
+        {
+            return Err(EquityBootstrapError::NonFiniteResult);
+        }
+        let share_dilution_factor = spec.existing_shares / share_count_after_warrants;
+        if !share_dilution_factor.all_lanes_finite()
+            || share_dilution_factor.to_f64() <= 0.0
+            || share_dilution_factor.to_f64() >= 1.0
+        {
+            return Err(EquityBootstrapError::NonFiniteResult);
+        }
+        let call_warrant = ql_vol::black_scholes_price(
+            spec.spot,
+            spec.strike,
+            spec.volatility,
+            T::from_f64(spec.expiry),
+            spec.risk_free_rate,
+            spec.dividend_yield,
+            true,
+        );
+        let undiluted_warrant_value = spec.shares_per_warrant * call_warrant;
+        let diluted_warrant_value = share_dilution_factor * undiluted_warrant_value;
+        let dilution_value_drag_per_warrant = undiluted_warrant_value - diluted_warrant_value;
+        let total_warrant_issue_value = spec.warrants_issued * diluted_warrant_value;
+        let one = T::from_f64(1.0);
+        let theoretical_ex_rights_price = (spec.spot
+            + spec.rights_ratio_per_share * spec.rights_subscription_price)
+            / (one + spec.rights_ratio_per_share);
+        let intrinsic_right_value_per_share = spec.spot - theoretical_ex_rights_price;
+        let call_rights = ql_vol::black_scholes_price(
+            spec.spot,
+            spec.rights_subscription_price,
+            spec.volatility,
+            T::from_f64(spec.expiry),
+            spec.risk_free_rate,
+            spec.dividend_yield,
+            true,
+        );
+        let option_adjusted_right_value_per_share =
+            (spec.rights_ratio_per_share / (one + spec.rights_ratio_per_share)) * call_rights;
+        let report = DilutiveWarrantValuationReport {
+            share_dilution_factor,
+            undiluted_warrant_value,
+            diluted_warrant_value,
+            dilution_value_drag_per_warrant,
+            total_warrant_issue_value,
+            theoretical_ex_rights_price,
+            intrinsic_right_value_per_share,
+            option_adjusted_right_value_per_share,
+        };
+        if ![
+            report.share_dilution_factor,
+            report.undiluted_warrant_value,
+            report.diluted_warrant_value,
+            report.dilution_value_drag_per_warrant,
+            report.total_warrant_issue_value,
+            report.theoretical_ex_rights_price,
+            report.intrinsic_right_value_per_share,
+            report.option_adjusted_right_value_per_share,
+        ]
+        .iter()
+        .all(|v| v.all_lanes_finite())
+        {
+            return Err(EquityBootstrapError::NonFiniteResult);
+        }
+        Ok(report)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

@@ -1151,12 +1151,16 @@ impl<'a> EquityPathScenario<'a> {
                 total_log_surv = total_log_surv
                     + single_cell_log_survival(d1_prev, d1_next, Wide::from_f64(dv1));
             } else if dv0 > 0. && dv1 > 0. {
-                let cov: f64 = c.loadings[a0]
-                    .iter()
-                    .zip(&c.loadings[a1])
-                    .map(|(&l0, &l1)| l0 * l1)
-                    .sum();
-                let rho_eff = (sign_corr * cov / (dv0 * dv1).sqrt()).clamp(-1.0, 1.0);
+                let mut cov_w = Wide::ZERO;
+                for (&l0, &l1) in c.loadings[a0].iter().zip(&c.loadings[a1]) {
+                    cov_w = cov_w + Wide::from_f64(l0) * l1;
+                }
+                let denom_w = wide_sqrt_mc(Wide::from_f64(dv0)) * wide_sqrt_mc(Wide::from_f64(dv1));
+                let raw_rho = (cov_w * sign_corr / denom_w).to_f64();
+                if !raw_rho.is_finite() {
+                    return Err(EquityPathError::Numerical);
+                }
+                let rho_eff = raw_rho.clamp(-1.0, 1.0);
                 total_log_surv = total_log_surv
                     + wedge_2d_cell_log_survival(
                         d0_prev,
@@ -1239,15 +1243,1145 @@ const GL16_W: [f64; 16] = [
 ];
 
 #[inline]
-fn wrap_pi_f64(x: f64) -> f64 {
-    let two_pi = std::f64::consts::TAU;
-    let mut r = x % two_pi;
-    if r >= std::f64::consts::PI {
-        r -= two_pi;
-    } else if r < -std::f64::consts::PI {
-        r += two_pi;
+fn wide_abs(x: Wide) -> Wide {
+    if x.hi < 0.0 { -x } else { x }
+}
+
+#[inline]
+fn wide_neg_expm1(x: Wide) -> Wide {
+    if x.hi < 0.0 && x.exp2 > 13 {
+        Wide::from_f64(1.0)
+    } else {
+        -scaled_exp_m1(x)
+    }
+}
+
+/// Evaluates `atan(x)` for `x >= 0` in 106-bit `Wide`, preserving subnormal `x`.
+fn wide_atan_pos(x: Wide) -> Wide {
+    if x.is_zero() || x.hi <= 0.0 {
+        return Wide::ZERO;
+    }
+    if x.exp2 < -60 {
+        return x;
+    }
+    let one = Wide::from_f64(1.0);
+    if (x - one).hi > 0.0 {
+        return wide_pi() * 0.5 - wide_atan_pos(one / x);
+    }
+    let y1 = x / (one + wide_sqrt_mc(one + x * x));
+    let y = y1 / (one + wide_sqrt_mc(one + y1 * y1));
+    let y2 = y * y;
+    let mut sum = y;
+    let mut pw = y;
+    for k in 1_u32..=28 {
+        pw = -(pw * y2);
+        let term = pw / f64::from(2 * k + 1);
+        sum = sum + term;
+        if term.is_zero() || term.exp2 < sum.exp2.saturating_sub(115) {
+            break;
+        }
+    }
+    sum * 4.0
+}
+
+/// Evaluates `(sin(x), cos(x))` in 106-bit `Wide`, preserving tiny `|x|`.
+fn wide_sin_cos(x: Wide) -> (Wide, Wide) {
+    let one = Wide::from_f64(1.0);
+    if x.is_zero() || x.exp2 < -60 {
+        return (x, one);
+    }
+    let half_pi = wide_pi() * 0.5;
+    let q = (x / half_pi).to_f64().round() as i64;
+    let r = x - half_pi * (q as f64);
+    let r2 = r * r;
+
+    let mut s = r;
+    let mut ts = r;
+    for k in 1_u32..=16 {
+        ts = -(ts * r2) / (f64::from(2 * k) * f64::from(2 * k + 1));
+        s = s + ts;
+        if ts.is_zero() || ts.exp2 < s.exp2.saturating_sub(115) {
+            break;
+        }
+    }
+    let mut c = one;
+    let mut tc = one;
+    for k in 1_u32..=16 {
+        tc = -(tc * r2) / (f64::from(2 * k - 1) * f64::from(2 * k));
+        c = c + tc;
+        if tc.is_zero() || tc.exp2 < c.exp2.saturating_sub(115) {
+            break;
+        }
+    }
+    match q.rem_euclid(4) {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
+#[inline]
+fn wide_wrap_pi(x: Wide) -> Wide {
+    let pi = wide_pi();
+    let tau = pi * 2.0;
+    let k = (x / tau).to_f64().round();
+    let mut r = x - tau * k;
+    if (r - pi).hi >= 0.0 {
+        r = r - tau;
+    } else if (r + pi).hi < 0.0 {
+        r = r + tau;
     }
     r
+}
+
+/// Exact Olver uniform asymptotic polynomials `U_k(p) / p^k = sum_j c_j p^{2j}` (DLMF 10.41.10).
+const OLVER_U_COEFFS: [&[f64]; 8] = [
+    &[0.125, -0.208_333_333_333_333_34],
+    &[
+        0.070_312_5,
+        -0.401_041_666_666_666_7,
+        0.334_201_388_888_888_9,
+    ],
+    &[
+        0.073_242_187_5,
+        -0.891_210_937_5,
+        1.846_462_673_611_111_2,
+        -1.025_812_596_450_617_3,
+    ],
+    &[
+        0.112_152_099_609_375,
+        -2.364_086_914_062_5,
+        8.789_123_535_156_25,
+        -11.207_002_616_222_994,
+        4.669_584_423_426_247,
+    ],
+    &[
+        0.227_108_001_708_984_38,
+        -7.368_794_359_479_632,
+        42.534_998_745_388_46,
+        -91.818_241_543_240_02,
+        84.636_217_674_600_73,
+        -28.212_072_558_200_244,
+    ],
+    &[
+        0.572_501_420_974_731_4,
+        -26.491_430_486_951_554,
+        218.190_511_744_211_6,
+        -699.579_627_376_132_5,
+        1_059.990_452_527_999_9,
+        -765.252_468_141_181_7,
+        212.570_130_039_217_13,
+    ],
+    &[
+        1.727_727_502_584_457_4,
+        -108.090_919_788_394_66,
+        1_200.902_913_216_352_5,
+        -5_305.646_978_613_403,
+        11_655.393_336_864_534,
+        -13_586.550_006_434_138,
+        8_061.722_181_737_309,
+        -1_919.457_662_318_407,
+    ],
+    &[
+        6.074_042_001_273_483,
+        -493.915_304_773_088,
+        7_109.514_302_489_364,
+        -41_192.654_968_897_55,
+        122_200.464_983_017_46,
+        -203_400.177_280_415_55,
+        192_547.001_232_531_53,
+        -96_980.598_388_637_52,
+        20_204.291_330_966_15,
+    ],
+];
+
+#[inline]
+fn olver_bessel_series(nu: f64, z: f64) -> f64 {
+    let r = nu.hypot(z);
+    let p = nu / r;
+    let p2 = p * p;
+    let inv_r = 1.0 / r;
+    let mut pw = inv_r;
+    let mut sum = 1.0;
+    for coeffs in OLVER_U_COEFFS {
+        let mut val = 0.0;
+        for &c in coeffs.iter().rev() {
+            val = val * p2 + c;
+        }
+        sum += val * pw;
+        pw *= inv_r;
+    }
+    sum
+}
+
+/// Evaluates `z * (sqrt(1 + t^2) - 1 - t * asinh(t))` with `t = nu / z` in 106-bit `Wide`.
+fn wide_olvers_g(nu: Wide, z: Wide) -> Wide {
+    let one = Wide::from_f64(1.0);
+    let t = nu / z;
+    if (t - Wide::from_f64(0.25)).hi <= 0.0 {
+        let t2 = t * t;
+        let mut sum = Wide::ZERO;
+        let mut coeff = one;
+        let mut pw = t2;
+        for k in 0_u32..40 {
+            let kf = f64::from(k);
+            let term = (coeff * pw) / ((2.0 * kf + 1.0) * (2.0 * kf + 2.0));
+            sum = if k.is_multiple_of(2) {
+                sum - term
+            } else {
+                sum + term
+            };
+            if term.is_zero() || term.exp2 < sum.exp2.saturating_sub(115) {
+                break;
+            }
+            coeff = coeff * (2.0 * kf + 1.0) / (2.0 * kf + 2.0);
+            pw = pw * t2;
+        }
+        z * sum
+    } else {
+        let r = wide_sqrt_mc(nu * nu + z * z);
+        let asinh_t = scaled_ln(t + wide_sqrt_mc(one + t * t));
+        (nu * nu) / (r + z) - nu * asinh_t
+    }
+}
+
+fn push_boundary_layer_knots(cands: &mut [f64], len: &mut usize, lam: f64, center: f64, hi: f64) {
+    if !lam.is_finite() || lam <= 0.0 {
+        return;
+    }
+    let mut push = |v: f64| {
+        if *len < cands.len() && v.is_finite() && v > 0.0 && v < hi {
+            cands[*len] = v;
+            *len += 1;
+        }
+    };
+    if center > 0.0 {
+        push((1.0 / lam).min(0.5 * center));
+    }
+    for mult in [0.5, 2.0, 6.0, 18.0, 40.0] {
+        push(mult / lam);
+    }
+}
+
+fn build_sorted_knots(cands: &mut [f64], len: usize, out: &mut [f64]) -> usize {
+    cands[..len].sort_by(f64::total_cmp);
+    out[0] = 0.0;
+    let mut nk = 1_usize;
+    for &c in &cands[..len] {
+        if nk < out.len() && c.is_finite() && c > out[nk - 1] {
+            out[nk] = c;
+            nk += 1;
+        }
+    }
+    nk
+}
+
+/// Exact log-survival for a pinned standard Brownian bridge above the two-segment
+/// concave lower boundary `-min((1-t)*h0_a + t*h0_b, (1-t)*h1_a + t*h1_b)` when the
+/// two clearance lines cross at interior `t* in (0, 1)` (Wang & Pötzelberger 1997).
+fn crossing_collinear_log_survival(h0_a: Wide, h1_a: Wide, h0_b: Wide, h1_b: Wide) -> Wide {
+    let one = Wide::from_f64(1.0);
+    let da = h0_a - h1_a;
+    let db = h0_b - h1_b;
+    let abs_da = wide_abs(da);
+    let abs_db = wide_abs(db);
+    let denom = abs_da + abs_db;
+    let ts = abs_da / denom;
+    let one_m_ts = abs_db / denom;
+    let hs = one_m_ts * h0_a + ts * h0_b;
+    let sig_s = wide_sqrt_mc(ts * one_m_ts);
+    let ma = if da.hi <= 0. { h0_a } else { h1_a };
+    let mb = if db.hi <= 0. { h0_b } else { h1_b };
+    let al_sig = (ma * 2.0) * sig_s / ts;
+    let be_sig = (mb * 2.0) * sig_s / one_m_ts;
+    let z0_w = hs / sig_s;
+    let z0 = z0_w.to_f64();
+    let al_sig_f = al_sig.to_f64();
+    let be_sig_f = be_sig.to_f64();
+
+    let tau = wide_pi() * 2.0;
+    let inv_sqrt_2pi = one / wide_sqrt_mc(tau);
+
+    // Positive quadrature of P_surv = (1/sqrt(2*pi)) \int_0^\infty exp(-(w-z0)^2/2)
+    // * (-expm1(-al_sig*w)) * (-expm1(-be_sig*w)) dw around Gaussian peak z0 > 0.
+    let mut cands = [0.0_f64; 20];
+    let mut nc = 0_usize;
+    let hi_z0 = z0 + 9.0;
+    for v in [
+        (z0 - 9.0).max(0.0),
+        (z0 - 3.0).max(0.0),
+        z0,
+        z0 + 3.0,
+        hi_z0,
+    ] {
+        if v > 0.0 && v.is_finite() {
+            cands[nc] = v;
+            nc += 1;
+        }
+    }
+    push_boundary_layer_knots(&mut cands, &mut nc, al_sig_f, z0, hi_z0);
+    push_boundary_layer_knots(&mut cands, &mut nc, be_sig_f, z0, hi_z0);
+    let mut knots = [0.0_f64; 21];
+    let nk = build_sorted_knots(&mut cands, nc, &mut knots);
+
+    let mut p_surv = Wide::ZERO;
+    for p_idx in 0..(nk - 1) {
+        let lo = knots[p_idx];
+        let hi = knots[p_idx + 1];
+        let half = 0.5 * (hi - lo);
+        let mid = 0.5 * (hi + lo);
+        for (&xi, &wi) in GL16_X.iter().zip(&GL16_W) {
+            let wf = mid + half * xi;
+            let ww = Wide::from_f64(wf);
+            let dz = ww - z0_w;
+            let g = scaled_exp(-dz * dz * 0.5);
+            let f1 = -scaled_exp_m1(-al_sig * ww);
+            let f2 = -scaled_exp_m1(-be_sig * ww);
+            p_surv = p_surv + g * f1 * f2 * (half * wi);
+        }
+    }
+    p_surv = p_surv * inv_sqrt_2pi;
+
+    if (p_surv - Wide::from_f64(0.5)).hi <= 0. {
+        if p_surv.is_zero() || p_surv.hi <= 0. {
+            return Wide::from_f64(-1.0e100);
+        }
+        return scaled_ln(p_surv);
+    }
+
+    // Cancellation-free rare-hit dual: P_hit = Phi(-z0) + I(alpha) + (I(beta) - I(alpha + beta)),
+    // where I(lam) = exp(-lam*hs + 0.5*(lam*sig_s)^2) * Phi(z0 - lam*sig_s).
+    let exp_neg_half_z02 = scaled_exp(-z0_w * z0_w * 0.5);
+    let phi_neg_z0 =
+        inv_sqrt_2pi * exp_neg_half_z02 * Wide::from_f64(ql_math::normal_mills_ratio(z0));
+
+    let eval_i = |d_sig: Wide| -> Wide {
+        let z_shift = z0_w - d_sig;
+        let zf = z_shift.to_f64();
+        if zf <= 0.0 {
+            inv_sqrt_2pi * exp_neg_half_z02 * Wide::from_f64(ql_math::normal_mills_ratio(-zf))
+        } else {
+            let expo = scaled_exp(d_sig * (d_sig * 0.5 - z0_w));
+            let tail =
+                inv_sqrt_2pi * exp_neg_half_z02 * Wide::from_f64(ql_math::normal_mills_ratio(zf));
+            let diff = expo - tail;
+            if diff.hi > 0. { diff } else { Wide::ZERO }
+        }
+    };
+
+    let i_alpha = eval_i(al_sig);
+    let z_beta_w = z0_w - be_sig;
+    let z_beta_f = z_beta_w.to_f64();
+    let i_beta_drop = if z_beta_f <= 0.0 {
+        inv_sqrt_2pi * exp_neg_half_z02 * ql_math::scaled_normal_mills_drop(-z_beta_f, al_sig_f)
+    } else {
+        // Positive completed-square integral around peak w_peak = z0 - be_sig > 0,
+        // with boundary-layer knots resolving 1 - exp(-al_sig * w).
+        let pref = scaled_exp(be_sig * (be_sig * 0.5 - z0_w)) * inv_sqrt_2pi;
+        let wp = z_beta_f;
+        let hi_wp = wp + 9.0;
+        let mut p_cands = [0.0_f64; 14];
+        let mut npc = 0_usize;
+        for v in [
+            (wp - 9.0).max(0.0),
+            (wp - 3.0).max(0.0),
+            wp,
+            wp + 3.0,
+            hi_wp,
+        ] {
+            if v > 0.0 && v.is_finite() {
+                p_cands[npc] = v;
+                npc += 1;
+            }
+        }
+        push_boundary_layer_knots(&mut p_cands, &mut npc, al_sig_f, wp, hi_wp);
+        let mut pk = [0.0_f64; 15];
+        let npk = build_sorted_knots(&mut p_cands, npc, &mut pk);
+        let mut acc = Wide::ZERO;
+        for p_idx in 0..(npk - 1) {
+            let lo = pk[p_idx];
+            let hi = pk[p_idx + 1];
+            let half = 0.5 * (hi - lo);
+            let mid = 0.5 * (hi + lo);
+            for (&xi, &wi) in GL16_X.iter().zip(&GL16_W) {
+                let wf = mid + half * xi;
+                let ww = Wide::from_f64(wf);
+                let dz = ww - z_beta_w;
+                let g = scaled_exp(-dz * dz * 0.5);
+                let f1 = -scaled_exp_m1(-al_sig * ww);
+                acc = acc + g * f1 * (half * wi);
+            }
+        }
+        pref * acc
+    };
+
+    let p_hit = phi_neg_z0 + i_alpha + i_beta_drop;
+    if (p_hit - one).hi >= 0. {
+        Wide::from_f64(-1.0e100)
+    } else {
+        scaled_ln_1p(-p_hit)
+    }
+}
+
+/// Fourier–Bessel eigenfunction dual for the 2D planar wedge (`z <= 1.5` or `z * beta^2 <= pi`),
+/// using the positive power series for moderate `(nu, z)` and Olver's uniform asymptotic expansion
+/// in 106-bit `Wide` exponents for large `nu` / narrow-wedge (`rho_eff -> -1`) regimes.
+fn wedge_bessel_log_survival(
+    z_w: Wide,
+    beta_w: Wide,
+    th0_w: Wide,
+    phi0_w: Wide,
+    th1_w: Wide,
+    phi1_w: Wide,
+) -> Wide {
+    if z_w.is_zero() || z_w.hi <= 0.0 {
+        return Wide::from_f64(-1.0e100);
+    }
+    let pi_w = wide_pi();
+    let nu1_w = pi_w / beta_w;
+    let nu1_f = nu1_w.to_f64();
+    let z_f = z_w.to_f64();
+    let dth_w = wide_abs(th1_w - th0_w);
+
+    let s0_1 = wide_sin_pi_clearance(th0_w, phi0_w, beta_w, 1);
+    let s1_1 = wide_sin_pi_clearance(th1_w, phi1_w, beta_w, 1);
+    if s0_1.is_zero() || s1_1.is_zero() {
+        return Wide::from_f64(-1.0e100);
+    }
+
+    if nu1_f >= 28.0 || (nu1_f >= 18.0 && z_f >= 80.0) {
+        // Olver uniform asymptotic expansion for I_nu(z) with 106-bit Wide exponents.
+        let r1_nz = wide_sqrt_mc(nu1_w * nu1_w + z_w * z_w);
+        let zg1 = wide_olvers_g(nu1_w, z_w);
+        let (sin_half_dth, _) = wide_sin_cos(dth_w * 0.5);
+        let z_one_m_cos = z_w * sin_half_dth * sin_half_dth * 2.0;
+        let log_lead =
+            scaled_ln((pi_w * 8.0) / (beta_w * beta_w * r1_nz)) * 0.5 + zg1 + z_one_m_cos;
+
+        let s_olv1 = Wide::from_f64(olver_bessel_series(nu1_f, z_f));
+        let mut rel_sum = s0_1 * s1_1 * s_olv1;
+        for n in 2_u32..=48 {
+            let nf = f64::from(n);
+            let nun_w = nu1_w * nf;
+            let d_zg = wide_olvers_g(nun_w, z_w) - zg1;
+            if d_zg.hi < 0.0 && d_zg.to_f64() < -120.0 {
+                break;
+            }
+            let rn_nz = wide_sqrt_mc(nun_w * nun_w + z_w * z_w);
+            let ratio_r = wide_sqrt_mc(r1_nz / rn_nz);
+            let s_olvn = Wide::from_f64(olver_bessel_series(nun_w.to_f64(), z_f));
+            let radial = ratio_r * wide_exp_neg(-d_zg) * s_olvn;
+            let s0_n = wide_sin_pi_clearance(th0_w, phi0_w, beta_w, n);
+            let s1_n = wide_sin_pi_clearance(th1_w, phi1_w, beta_w, n);
+            rel_sum = rel_sum + radial * s0_n * s1_n;
+            let bound = radial * s0_1 * s1_1 * (nf * nf);
+            if n >= 6 && !rel_sum.is_zero() && bound.exp2 < rel_sum.exp2.saturating_sub(110) {
+                break;
+            }
+        }
+        if rel_sum.is_zero() || rel_sum.hi <= 0.0 {
+            return Wide::from_f64(-1.0e100);
+        }
+        return log_lead + scaled_ln(rel_sum);
+    }
+
+    // Positive power-series evaluator for moderate (nu, z).
+    let half_z_w = z_w * 0.5;
+    let log_half_z_w = scaled_ln(half_z_w);
+    let lgamma1 = ql_math::lgamma_f64(nu1_f + 1.0);
+    let (_, cos_dth_w) = wide_sin_cos(dth_w);
+    let log_lead_1 = log_half_z_w * nu1_w - Wide::from_f64(lgamma1) - z_w * cos_dth_w;
+
+    let z2_4 = 0.25 * z_f * z_f;
+    let bessel_series = |nu: f64| -> f64 {
+        if z2_4 == 0.0 {
+            return 1.0;
+        }
+        let mut term = 1.0;
+        let mut sum = 1.0;
+        for m in 1_u32..=220 {
+            let mf = f64::from(m);
+            term *= z2_4 / (mf * (nu + mf));
+            sum += term;
+            if term <= sum * 1e-17 {
+                break;
+            }
+        }
+        sum
+    };
+
+    let mut rel_sum = s0_1 * s1_1 * bessel_series(nu1_f);
+    let log_half_z_f = log_half_z_w.to_f64();
+    for n in 2_u32..=96 {
+        let nf = f64::from(n);
+        let nu = nf * nu1_f;
+        let d_log = (nu - nu1_f) * log_half_z_f - (ql_math::lgamma_f64(nu + 1.0) - lgamma1);
+        if d_log < -100.0 {
+            break;
+        }
+        let radial = Wide::from_f64(d_log.exp() * bessel_series(nu));
+        let s0_n = wide_sin_pi_clearance(th0_w, phi0_w, beta_w, n);
+        let s1_n = wide_sin_pi_clearance(th1_w, phi1_w, beta_w, n);
+        rel_sum = rel_sum + radial * s0_n * s1_n;
+        let bound = radial * s0_1 * s1_1 * (nf * nf);
+        if n >= 6 && !rel_sum.is_zero() && bound.exp2 < rel_sum.exp2.saturating_sub(62) {
+            break;
+        }
+    }
+    if rel_sum.is_zero() || rel_sum.hi <= 0.0 {
+        return Wide::from_f64(-1.0e100);
+    }
+    scaled_ln((pi_w * 4.0) / beta_w) + log_lead_1 + scaled_ln(rel_sum)
+}
+
+fn push_u_knee_knots(cands: &mut [f64], len: &mut usize, u_knee: f64, u_max: f64) {
+    if !u_knee.is_finite() || u_knee <= 0.0 || u_knee >= u_max {
+        return;
+    }
+    let cap = cands.len();
+    for v in [u_knee * 0.25, u_knee, u_knee * 4.0] {
+        if *len < cap && v.is_finite() && v > 0.0 && v < u_max {
+            cands[*len] = v;
+            *len += 1;
+        }
+    }
+    let mut cur = u_knee * 4.0;
+    while cur * 8.0 < 0.2 && *len + 8 < cap {
+        cur *= 8.0;
+        if cur.is_finite() && cur > 0.0 && cur < u_max {
+            cands[*len] = cur;
+            *len += 1;
+        }
+    }
+}
+
+/// Integrates a Sommerfeld diffraction kernel over sorted `u`-panels using 16-point
+/// Gauss–Legendre quadrature, passing `(half * wi * u * exp(-u^2), tanh(q * asinh(u / sqrt(2z))))`
+/// to `eval` in fixed panel/node order.
+#[inline]
+fn integrate_sommerfeld_gl16(
+    knots: &[f64],
+    q_f: f64,
+    inv_sqrt2z: f64,
+    mut eval: impl FnMut(f64, f64) -> f64,
+) -> f64 {
+    let mut acc = 0.0;
+    for w in knots.windows(2) {
+        let half = 0.5 * (w[1] - w[0]);
+        let mid = 0.5 * (w[1] + w[0]);
+        for (&xi, &wi) in GL16_X.iter().zip(&GL16_W) {
+            let u = mid + half * xi;
+            let th = (q_f * (u * inv_sqrt2z).asinh()).tanh();
+            acc += eval(half * wi * u * (-u * u).exp(), th);
+        }
+    }
+    acc
+}
+
+/// Evaluates the smooth integration-by-parts Sommerfeld diffraction integral
+/// `J(delta) = (2/pi) \int_0^\infty u exp(-u^2) atan(tan(delta/2) / tanh(q asinh(u/sqrt(2z)))) du`
+/// in `Wide`, preserving subnormal `delta` via its exact linear limit.
+fn wedge_ibp_j_wide(z_f: f64, q_f: f64, delta_w: Wide) -> Wide {
+    if delta_w.is_zero() {
+        return Wide::ZERO;
+    }
+    let pi_w = wide_pi();
+    let ad_w = wide_abs(delta_w);
+    let sgn = if delta_w.hi > 0.0 { 1.0 } else { -1.0 };
+    let sqrt2z = (2.0 * z_f).sqrt();
+    let inv_sqrt2z = 1.0 / sqrt2z;
+    let ad_f = ad_w.to_f64();
+
+    if ad_f * sqrt2z / q_f < 1e-12 {
+        let knots = [0.0_f64, 0.2, 0.7, 1.5, 3.0, 5.0, 7.0];
+        let acc = integrate_sommerfeld_gl16(&knots, q_f, inv_sqrt2z, |wu, th| wu / th);
+        return (ad_w * (sgn * acc)) / pi_w;
+    }
+
+    let u_max = 7.0_f64;
+    let t = (0.5 * ad_f).tan();
+    let mut cands = [0.0_f64; 32];
+    let mut nc = 0_usize;
+    for v in [0.2, 0.7, 1.5, 3.0, 5.0, u_max] {
+        cands[nc] = v;
+        nc += 1;
+    }
+    if t < 0.999_999 {
+        let u_knee = sqrt2z * (t.atanh() / q_f).sinh();
+        push_u_knee_knots(&mut cands, &mut nc, u_knee, u_max);
+    }
+    let mut knots = [0.0_f64; 33];
+    let nk = build_sorted_knots(&mut cands, nc, &mut knots);
+    let acc = integrate_sommerfeld_gl16(&knots[..nk], q_f, inv_sqrt2z, |wu, th| wu * t.atan2(th));
+    Wide::from_f64(sgn * 2.0 * acc) / pi_w
+}
+
+/// Evaluates `I_diff(q*(alpha0 + eta)) - I_diff(q*(alpha0 - eta))` smoothly for a single channel
+/// whose endpoints do not cross `delta = 0 (mod 2*pi)`, factoring out `sin(q * eta)` in `Wide`.
+fn wedge_ibp_single_channel_diff(
+    z_f: f64,
+    q_f: f64,
+    a_center: Wide,
+    b_half: Wide,
+    sin_2b_w: Wide,
+) -> Wide {
+    let (s_ap, c_ap) = wide_sin_cos(a_center + b_half);
+    let (s_am, c_am) = wide_sin_cos(a_center - b_half);
+    let d0 = (s_ap * s_am).to_f64();
+    let c0 = (c_ap * c_am).to_f64();
+    let sqrt2z = (2.0 * z_f).sqrt();
+    let inv_sqrt2z = 1.0 / sqrt2z;
+    let u_max = 7.0_f64;
+
+    let mut cands = [0.0_f64; 32];
+    let mut nc = 0_usize;
+    for v in [0.2, 0.7, 1.5, 3.0, 5.0, u_max] {
+        cands[nc] = v;
+        nc += 1;
+    }
+    if c0 > 1e-30 && d0 > 0.0 {
+        let tk = (d0 / c0).sqrt();
+        if tk > 0.0 && tk < 0.999_999 {
+            let uk = sqrt2z * (tk.atanh() / q_f).sinh();
+            push_u_knee_knots(&mut cands, &mut nc, uk, u_max);
+        }
+    }
+    let mut knots = [0.0_f64; 33];
+    let nk = build_sorted_knots(&mut cands, nc, &mut knots);
+
+    let sin_2b_f = sin_2b_w.to_f64();
+    let linear = sin_2b_f.abs() < 1e-10 * d0.abs();
+    let acc = integrate_sommerfeld_gl16(&knots[..nk], q_f, inv_sqrt2z, |wu, th| {
+        let den = th * th * c0 + d0;
+        let f = if linear {
+            th / den
+        } else {
+            (th * sin_2b_f).atan2(den)
+        };
+        wu * f
+    });
+    let factor = Wide::from_f64(-2.0) / wide_pi();
+    if linear {
+        factor * sin_2b_w * acc
+    } else {
+        factor * acc
+    }
+}
+
+/// Evaluates the combined 4-term Sommerfeld diffraction survival contribution
+/// `(I_diff(q*(pi+sth)) - I_diff(q*(pi+dth))) + (I_diff(q*(pi-sth)) - I_diff(q*(pi-dth)))`
+/// when neither channel straddles a shadow boundary, explicitly factoring `sin(q*th0)*sin(q*th1)`
+/// in `Wide` so simultaneously tiny endpoint clearances never cancel.
+#[allow(clippy::too_many_arguments)]
+fn wedge_ibp_combined_4term(
+    z_f: f64,
+    q_f: f64,
+    sin_qpi: f64,
+    sin_qth0_w: Wide,
+    prod_w: Wide,
+    d0_1: f64,
+    c0_1: f64,
+    d0_2: f64,
+    c0_2: f64,
+) -> Wide {
+    if sin_qpi == 0.0 || prod_w.is_zero() {
+        return Wide::ZERO;
+    }
+    let sqrt2z = (2.0 * z_f).sqrt();
+    let inv_sqrt2z = 1.0 / sqrt2z;
+    let u_max = 7.0_f64;
+
+    let mut cands = [0.0_f64; 40];
+    let mut nc = 0_usize;
+    for v in [0.2, 0.7, 1.5, 3.0, 5.0, u_max] {
+        cands[nc] = v;
+        nc += 1;
+    }
+    for (d0, c0) in [(d0_1, c0_1), (d0_2, c0_2)] {
+        if c0 > 1e-30 && d0 > 0.0 {
+            let tk = (d0 / c0).sqrt();
+            if tk > 0.0 && tk < 0.999_999 {
+                let uk = sqrt2z * (tk.atanh() / q_f).sinh();
+                push_u_knee_knots(&mut cands, &mut nc, uk, u_max);
+            }
+        }
+    }
+    let mut knots = [0.0_f64; 41];
+    let nk = build_sorted_knots(&mut cands, nc, &mut knots);
+
+    let prod_f = prod_w.to_f64();
+    let sin_2b_f = sin_qth0_w.to_f64();
+    let linear = (sin_qpi * prod_f).abs() < 1e-10 * d0_1.min(d0_2);
+    let acc = integrate_sommerfeld_gl16(&knots[..nk], q_f, inv_sqrt2z, |wu, th| {
+        let th2 = th * th;
+        let d1 = th2 * c0_1 + d0_1;
+        let d2 = th2 * c0_2 + d0_2;
+        let f = if linear {
+            th * (1.0 - th2) * sin_qpi / (d1 * d2)
+        } else {
+            let num = th * (1.0 - th2) * sin_qpi * prod_f;
+            let den = d1 * d2 + th2 * sin_2b_f * sin_2b_f;
+            num.atan2(den)
+        };
+        wu * f
+    });
+    let factor = Wide::from_f64(2.0) / wide_pi();
+    if linear {
+        factor * prod_w * acc
+    } else {
+        factor * acc
+    }
+}
+
+/// Carslaw–Sommerfeld reflection + integration-by-parts diffraction dual for the 2D planar wedge
+/// (`z > 1.5` and `z * beta^2 > pi`), evaluated in 106-bit `Wide` with cancellation-free pairing.
+#[allow(clippy::too_many_arguments)]
+fn wedge_carslaw_sommerfeld_log_survival(
+    mut h0_a: Wide,
+    mut h1_a: Wide,
+    mut h0_b: Wide,
+    mut h1_b: Wide,
+    mut r0_w: Wide,
+    mut r1_w: Wide,
+    z_w: Wide,
+    beta_w: Wide,
+    mut th0_w: Wide,
+    mut phi0_w: Wide,
+    mut th1_w: Wide,
+    mut phi1_w: Wide,
+) -> Wide {
+    // Canonicalize by wall-swap and time-reversal symmetries so:
+    //   0 < th0_w <= th1_w < beta_w, th0_w + th1_w <= beta_w,
+    //   sin(th0) = h1_a / r0, sin(th1) = h1_b / r1, sin(phi1) = h0_b / r1.
+    let min_th = if (th0_w - th1_w).hi <= 0.0 {
+        th0_w
+    } else {
+        th1_w
+    };
+    let min_phi = if (phi0_w - phi1_w).hi <= 0.0 {
+        phi0_w
+    } else {
+        phi1_w
+    };
+    if (min_phi - min_th).hi < 0.0 {
+        std::mem::swap(&mut th0_w, &mut phi0_w);
+        std::mem::swap(&mut th1_w, &mut phi1_w);
+        std::mem::swap(&mut h0_a, &mut h1_a);
+        std::mem::swap(&mut h0_b, &mut h1_b);
+    }
+    if (th1_w - th0_w).hi < 0.0 {
+        std::mem::swap(&mut th0_w, &mut th1_w);
+        std::mem::swap(&mut phi0_w, &mut phi1_w);
+        std::mem::swap(&mut h0_a, &mut h0_b);
+        std::mem::swap(&mut h1_a, &mut h1_b);
+        std::mem::swap(&mut r0_w, &mut r1_w);
+    }
+
+    let pi_w = wide_pi();
+    let one = Wide::from_f64(1.0);
+    let dth_w = th1_w - th0_w;
+    let sth_w = th1_w + th0_w;
+    let q_w = pi_w / beta_w;
+    let q_f = q_w.to_f64();
+    let z_f = z_w.to_f64();
+    let (_, cos_half_dth) = wide_sin_cos(dth_w * 0.5);
+    let pos_e_shadow = z_w * cos_half_dth * cos_half_dth * 2.0;
+    let has_diff = !(pos_e_shadow.hi > 0.0 && pos_e_shadow.exp2 > 13);
+    let pref_shadow = wide_exp_neg(pos_e_shadow);
+
+    let gamma1 = h1_a * h1_b * 2.0;
+    let gamma2 = h0_a * h0_b * 2.0;
+    let cut = Wide::from_f64(1.5);
+    if (gamma1 - cut).hi >= 0.0 && (gamma2 - cut).hi >= 0.0 {
+        // Rare-hit interior sub-regime: P_hit <= exp(-gamma1) + exp(-gamma2) < 0.45.
+        let min_gamma = if (gamma1 - gamma2).hi <= 0.0 {
+            gamma1
+        } else {
+            gamma2
+        };
+        let min_gamma_f = min_gamma.to_f64();
+        let g_minus_free_w = |psi_w: Wide, skip_m0: bool| -> Wide {
+            let mut acc = Wide::ZERO;
+            if !skip_m0 {
+                let aa = wide_abs(psi_w);
+                let diff_pi = pi_w - aa;
+                if diff_pi.is_zero() {
+                    acc = acc + pref_shadow * 0.5;
+                } else if diff_pi.hi > 0.0 {
+                    let (s_add, _) = wide_sin_cos((aa + dth_w) * 0.5);
+                    let (s_sub, _) = wide_sin_cos((aa - dth_w) * 0.5);
+                    acc = acc + wide_exp_neg(z_w * s_add * s_sub * 2.0);
+                }
+            }
+            for step in [1_i32, -1_i32] {
+                let mut m = step;
+                while m.abs() <= 64 {
+                    let aa = wide_abs(psi_w + beta_w * f64::from(2 * m));
+                    let diff_pi = pi_w - aa;
+                    if diff_pi.hi < 0.0 {
+                        break;
+                    }
+                    if diff_pi.is_zero() {
+                        acc = acc + pref_shadow * 0.5;
+                    } else {
+                        let (s_add, _) = wide_sin_cos((aa + dth_w) * 0.5);
+                        let (s_sub, _) = wide_sin_cos((aa - dth_w) * 0.5);
+                        let pos_ex = z_w * s_add * s_sub * 2.0;
+                        if m.abs() >= 2
+                            && (pos_ex.exp2 > 13 || pos_ex.to_f64() > min_gamma_f + 150.0)
+                        {
+                            break;
+                        }
+                        acc = acc + wide_exp_neg(pos_ex);
+                    }
+                    m += step;
+                }
+            }
+            if has_diff {
+                for b_raw in [q_w * (pi_w + psi_w), q_w * (pi_w - psi_w)] {
+                    let delta = wide_wrap_pi(b_raw);
+                    let sgn_half = if delta.is_zero() {
+                        Wide::ZERO
+                    } else if delta.hi > 0.0 {
+                        Wide::from_f64(0.5)
+                    } else {
+                        Wide::from_f64(-0.5)
+                    };
+                    acc = acc - pref_shadow * (sgn_half - wedge_ibp_j_wide(z_f, q_f, delta));
+                }
+            }
+            acc
+        };
+
+        let p_hit = g_minus_free_w(sth_w, false) - g_minus_free_w(dth_w, true);
+        if p_hit.hi <= 0.0 {
+            return Wide::ZERO;
+        }
+        if (p_hit - one).hi >= 0.0 {
+            return Wide::from_f64(-1.0e100);
+        }
+        return scaled_ln_1p(-p_hit);
+    }
+
+    // Near-barrier / moderate-survival sub-regime: evaluate P_surv directly in 106-bit Wide.
+    let same_side = (th1_w - phi1_w).hi <= 0.0;
+    let tiny_th0 = (q_w * th0_w).to_f64() < 1e-4;
+    let sin_th0 = h1_a / r0_w;
+    let (_, cos_th0) = wide_sin_cos(th0_w);
+    let mut p_surv = Wide::ZERO;
+    let mut straddle_half_steps: i32 = 0;
+
+    let handle_single_m = |m: i32, p_surv: &mut Wide, straddle_half_steps: &mut i32| -> f64 {
+        let two_m_beta = beta_w * f64::from(2 * m);
+        let am = two_m_beta + dth_w;
+        let ap = two_m_beta + sth_w;
+        let dm_pi = pi_w - wide_abs(am);
+        let dp_pi = pi_w - wide_abs(ap);
+        let in_m = dm_pi.hi > 0.0;
+        let eq_m = dm_pi.is_zero();
+        let in_p = dp_pi.hi > 0.0;
+        let eq_p = dp_pi.is_zero();
+        if !in_m && !eq_m && !in_p && !eq_p {
+            return f64::INFINITY;
+        }
+
+        if in_m && in_p {
+            let (s_mb, _) = wide_sin_cos(beta_w * f64::from(m));
+            let (s_mb_dth, _) = wide_sin_cos(beta_w * f64::from(m) + dth_w);
+            let pos_em = z_w * s_mb * s_mb_dth * 2.0;
+            let (s_2mb_th1, _) = wide_sin_cos(two_m_beta + th1_w);
+            let dem = -(z_w * s_2mb_th1 * sin_th0 * 2.0);
+            *p_surv = *p_surv + wide_exp_neg(pos_em) * wide_neg_expm1(dem);
+            if pos_em.exp2 > 13 {
+                f64::INFINITY
+            } else {
+                pos_em.to_f64()
+            }
+        } else if tiny_th0 {
+            if in_m {
+                let (_, c) = wide_sin_cos(am * 0.5);
+                let ex_excess = z_w * c * c * 2.0;
+                if has_diff {
+                    *p_surv = *p_surv + pref_shadow * scaled_exp_m1(ex_excess);
+                }
+                *straddle_half_steps += 2;
+            } else if eq_m {
+                *straddle_half_steps += 1;
+            }
+            if in_p {
+                let (_, c) = wide_sin_cos(ap * 0.5);
+                let ex_excess = z_w * c * c * 2.0;
+                if has_diff {
+                    *p_surv = *p_surv - pref_shadow * scaled_exp_m1(ex_excess);
+                }
+                *straddle_half_steps -= 2;
+            } else if eq_p {
+                *straddle_half_steps -= 1;
+            }
+            if has_diff {
+                pos_e_shadow.to_f64()
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            let mut best = f64::INFINITY;
+            if in_m {
+                let (s_mb, _) = wide_sin_cos(beta_w * f64::from(m));
+                let (s_mb_dth, _) = wide_sin_cos(beta_w * f64::from(m) + dth_w);
+                let pos_em = z_w * s_mb * s_mb_dth * 2.0;
+                *p_surv = *p_surv + wide_exp_neg(pos_em);
+                best = best.min(if pos_em.exp2 > 13 {
+                    f64::INFINITY
+                } else {
+                    pos_em.to_f64()
+                });
+            } else if eq_m {
+                *p_surv = *p_surv + pref_shadow * 0.5;
+            }
+            if in_p {
+                let aa = wide_abs(ap);
+                let (s_add, _) = wide_sin_cos((aa + dth_w) * 0.5);
+                let (s_sub, _) = wide_sin_cos((aa - dth_w) * 0.5);
+                let pos_ep = z_w * s_add * s_sub * 2.0;
+                *p_surv = *p_surv - wide_exp_neg(pos_ep);
+                best = best.min(if pos_ep.exp2 > 13 {
+                    f64::INFINITY
+                } else {
+                    pos_ep.to_f64()
+                });
+            } else if eq_p {
+                *p_surv = *p_surv - pref_shadow * 0.5;
+            }
+            best
+        }
+    };
+
+    if same_side {
+        // m = 0 exact survival term: -expm1(-2 * h1_a * h1_b).
+        p_surv = p_surv + wide_neg_expm1_neg(gamma1);
+        let sin_th1 = h1_b / r1_w;
+        let (_, cos_th1) = wide_sin_cos(th1_w);
+        for k in 1_i32..=32 {
+            let a_w = beta_w * f64::from(2 * k);
+            let a_pm = a_w + dth_w;
+            let a_pp = a_w + sth_w;
+            let a_mm = -a_w + dth_w;
+            let a_mp = -a_w + sth_w;
+            let all_out = (wide_abs(a_pm) - pi_w).hi > 0.0
+                && (wide_abs(a_pp) - pi_w).hi > 0.0
+                && (wide_abs(a_mm) - pi_w).hi > 0.0
+                && (wide_abs(a_mp) - pi_w).hi > 0.0;
+            if all_out {
+                break;
+            }
+            let all_in = (pi_w - wide_abs(a_pm)).hi > 0.0
+                && (pi_w - wide_abs(a_pp)).hi > 0.0
+                && (pi_w - wide_abs(a_mm)).hi > 0.0
+                && (pi_w - wide_abs(a_mp)).hi > 0.0;
+            let min_pos_e = if all_in {
+                let (s_a, c_a) = wide_sin_cos(a_w);
+                let p_w = z_w * c_a * sin_th1 * sin_th0;
+                let u_w = z_w * s_a * sin_th1 * cos_th0;
+                let v_w = z_w * s_a * cos_th1 * sin_th0;
+                let (s_half_a, _) = wide_sin_cos(a_w * 0.5);
+                let pos_b =
+                    z_w * (s_half_a * s_half_a * cos_th1 * cos_th0 * 2.0 + sin_th1 * sin_th0);
+                if u_w.exp2 <= 1 && v_w.exp2 <= 1 && p_w.exp2 <= 1 {
+                    let sh = |x: Wide| (scaled_exp_m1(x) - scaled_exp_m1(-x)) * 0.5;
+                    let ch = |x: Wide| one + (scaled_exp_m1(x) + scaled_exp_m1(-x)) * 0.5;
+                    let q_k = wide_exp_neg(pos_b)
+                        * (sh(p_w) * ch(u_w) * ch(v_w) - ch(p_w) * sh(u_w) * sh(v_w))
+                        * 4.0;
+                    p_surv = p_surv + q_k;
+                    if pos_b.exp2 > 13 {
+                        f64::INFINITY
+                    } else {
+                        pos_b.to_f64()
+                    }
+                } else {
+                    let e1 = handle_single_m(k, &mut p_surv, &mut straddle_half_steps);
+                    let e2 = handle_single_m(-k, &mut p_surv, &mut straddle_half_steps);
+                    e1.min(e2)
+                }
+            } else {
+                let e1 = handle_single_m(k, &mut p_surv, &mut straddle_half_steps);
+                let e2 = handle_single_m(-k, &mut p_surv, &mut straddle_half_steps);
+                e1.min(e2)
+            };
+            if k >= 2 && min_pos_e > 150.0 {
+                break;
+            }
+        }
+    } else {
+        // Opposite-side pairing: (m = k - 1, m = -k) for k >= 1.
+        let sin_phi1 = h0_b / r1_w;
+        let (_, cos_phi1) = wide_sin_cos(phi1_w);
+        for k in 1_i32..=32 {
+            let m1 = k - 1;
+            let m2 = -k;
+            let a1_m = beta_w * f64::from(2 * m1) + dth_w;
+            let a1_p = beta_w * f64::from(2 * m1) + sth_w;
+            let a2_m = beta_w * f64::from(2 * m2) + dth_w;
+            let a2_p = beta_w * f64::from(2 * m2) + sth_w;
+            let all_out = (wide_abs(a1_m) - pi_w).hi > 0.0
+                && (wide_abs(a1_p) - pi_w).hi > 0.0
+                && (wide_abs(a2_m) - pi_w).hi > 0.0
+                && (wide_abs(a2_p) - pi_w).hi > 0.0;
+            if all_out {
+                break;
+            }
+            let all_in = (pi_w - wide_abs(a1_m)).hi > 0.0
+                && (pi_w - wide_abs(a1_p)).hi > 0.0
+                && (pi_w - wide_abs(a2_m)).hi > 0.0
+                && (pi_w - wide_abs(a2_p)).hi > 0.0;
+            let min_pos_e = if all_in {
+                let c_w = beta_w * f64::from(2 * k - 1);
+                let (s_c, c_c) = wide_sin_cos(c_w);
+                let two_p = z_w * c_c * sin_phi1 * sin_th0 * 2.0;
+                let two_u = z_w * s_c * sin_phi1 * cos_th0 * 2.0;
+                let two_v = z_w * s_c * cos_phi1 * sin_th0 * 2.0;
+                let (s_m1b, _) = wide_sin_cos(beta_w * f64::from(m1));
+                let (s_m1b_dth, _) = wide_sin_cos(beta_w * f64::from(m1) + dth_w);
+                let pos_em = z_w * s_m1b * s_m1b_dth * 2.0;
+                if two_p.exp2 <= 1 && two_u.hi >= 0.0 && two_v.hi >= 0.0 {
+                    let q_k = wide_exp_neg(pos_em)
+                        * (wide_neg_expm1_neg(two_u) * wide_neg_expm1_neg(two_v)
+                            - scaled_exp_m1(two_p) * (wide_exp_neg(two_u) + wide_exp_neg(two_v)));
+                    p_surv = p_surv + q_k;
+                    if pos_em.exp2 > 13 {
+                        f64::INFINITY
+                    } else {
+                        pos_em.to_f64()
+                    }
+                } else {
+                    let e1 = handle_single_m(m1, &mut p_surv, &mut straddle_half_steps);
+                    let e2 = handle_single_m(m2, &mut p_surv, &mut straddle_half_steps);
+                    e1.min(e2)
+                }
+            } else {
+                let e1 = handle_single_m(m1, &mut p_surv, &mut straddle_half_steps);
+                let e2 = handle_single_m(m2, &mut p_surv, &mut straddle_half_steps);
+                e1.min(e2)
+            };
+            if k >= 2 && min_pos_e > 150.0 {
+                break;
+            }
+        }
+    }
+
+    if has_diff {
+        if !tiny_th0 {
+            let mut diff_val = Wide::ZERO;
+            for sign_s in [1.0_f64, -1.0_f64] {
+                let dp = wide_wrap_pi(q_w * (pi_w + sth_w * sign_s));
+                let dm = wide_wrap_pi(q_w * (pi_w + dth_w * sign_s));
+                let sp = if dp.is_zero() {
+                    Wide::ZERO
+                } else if dp.hi > 0.0 {
+                    Wide::from_f64(0.5)
+                } else {
+                    Wide::from_f64(-0.5)
+                };
+                let sm = if dm.is_zero() {
+                    Wide::ZERO
+                } else if dm.hi > 0.0 {
+                    Wide::from_f64(0.5)
+                } else {
+                    Wide::from_f64(-0.5)
+                };
+                diff_val = diff_val
+                    + ((sp - wedge_ibp_j_wide(z_f, q_f, dp))
+                        - (sm - wedge_ibp_j_wide(z_f, q_f, dm)));
+            }
+            p_surv = p_surv + pref_shadow * diff_val;
+        } else {
+            let a_pi = q_w * pi_w * 0.5;
+            let c_half = q_w * th1_w * 0.5;
+            let b_half = q_w * th0_w * 0.5;
+            let (s1p, c1p) = wide_sin_cos(a_pi + c_half + b_half);
+            let (s1m, c1m) = wide_sin_cos(a_pi + c_half - b_half);
+            let (s2p, c2p) = wide_sin_cos(a_pi - c_half + b_half);
+            let (s2m, c2m) = wide_sin_cos(a_pi - c_half - b_half);
+            let d0_1 = (s1p * s1m).to_f64();
+            let d0_2 = (s2p * s2m).to_f64();
+
+            if d0_1 > 0.0 && d0_2 > 0.0 && straddle_half_steps == 0 {
+                let (sin_qpi_w, _) = wide_sin_cos(q_w * pi_w);
+                let (sin_qth0_w, _) = wide_sin_cos(q_w * th0_w);
+                let sin_qth1_w = if same_side {
+                    wide_sin_cos(q_w * th1_w).0
+                } else {
+                    wide_sin_cos(q_w * phi1_w).0
+                };
+                let prod_w = sin_qth0_w * sin_qth1_w;
+                let comb = wedge_ibp_combined_4term(
+                    z_f,
+                    q_f,
+                    sin_qpi_w.to_f64(),
+                    sin_qth0_w,
+                    prod_w,
+                    d0_1,
+                    (c1p * c1m).to_f64(),
+                    d0_2,
+                    (c2p * c2m).to_f64(),
+                );
+                p_surv = p_surv + pref_shadow * comb;
+            } else {
+                // Use the exact same `2*m*beta` integer shift as `handle_single_m` so signs match bit-for-bit.
+                let beta_f = beta_w.to_f64();
+                for sign_s in [1.0_f64, -1.0_f64] {
+                    // Shadow boundary occurs where `2*m*beta + psi == -sign_s * pi`.
+                    let m_near = ((-sign_s * std::f64::consts::PI - dth_w.to_f64())
+                        / (2.0 * beta_f))
+                        .round() as i32;
+                    let two_m_beta = beta_w * f64::from(2 * m_near);
+                    let dp_raw = q_w * (pi_w + (two_m_beta + sth_w) * sign_s);
+                    let dm_raw = q_w * (pi_w + (two_m_beta + dth_w) * sign_s);
+                    let crossed_zero = (dp_raw.hi * dm_raw.hi <= 0.0)
+                        && (wide_abs(dp_raw).to_f64() + wide_abs(dm_raw).to_f64() < 0.1);
+                    if crossed_zero {
+                        let sp = if dp_raw.is_zero() {
+                            0
+                        } else if dp_raw.hi > 0.0 {
+                            1
+                        } else {
+                            -1
+                        };
+                        let sm = if dm_raw.is_zero() {
+                            0
+                        } else if dm_raw.hi > 0.0 {
+                            1
+                        } else {
+                            -1
+                        };
+                        straddle_half_steps += sp - sm;
+                        p_surv = p_surv
+                            - pref_shadow
+                                * (wedge_ibp_j_wide(z_f, q_f, dp_raw)
+                                    - wedge_ibp_j_wide(z_f, q_f, dm_raw));
+                    } else {
+                        let a_c = a_pi + c_half * sign_s;
+                        let b_c = b_half * sign_s;
+                        let (sin_2bc, _) = wide_sin_cos(q_w * th0_w * sign_s);
+                        let ch_diff = wedge_ibp_single_channel_diff(z_f, q_f, a_c, b_c, sin_2bc);
+                        p_surv = p_surv + pref_shadow * ch_diff;
+                    }
+                }
+                if straddle_half_steps != 0 {
+                    p_surv = p_surv + pref_shadow * (0.5 * f64::from(straddle_half_steps));
+                }
+            }
+        }
+    }
+
+    if p_surv.is_zero() || p_surv.hi <= 0.0 {
+        Wide::from_f64(-1.0e100)
+    } else if (p_surv - one).hi >= 0.0 {
+        Wide::ZERO
+    } else {
+        scaled_ln(p_surv)
+    }
 }
 
 fn wedge_2d_cell_log_survival(
@@ -1259,6 +2393,7 @@ fn wedge_2d_cell_log_survival(
     dv1: Wide,
     rho_eff: f64,
 ) -> Wide {
+    let one = Wide::from_f64(1.0);
     let sd0 = wide_sqrt_mc(dv0);
     let sd1 = wide_sqrt_mc(dv1);
     let h0_a = d0_prev / sd0;
@@ -1271,239 +2406,72 @@ fn wedge_2d_cell_log_survival(
             + single_cell_log_survival(d1_prev, d1_next, dv1);
     }
     if rho_eff >= 1.0 - 1e-12 {
-        let min_a = if (h0_a - h1_a).hi <= 0. { h0_a } else { h1_a };
-        let min_b = if (h0_b - h1_b).hi <= 0. { h0_b } else { h1_b };
-        return single_cell_log_survival(min_a, min_b, Wide::from_f64(1.0));
+        let da = h0_a - h1_a;
+        let db = h0_b - h1_b;
+        if (da.hi < 0.0 && db.hi > 0.0) || (da.hi > 0.0 && db.hi < 0.0) {
+            return crossing_collinear_log_survival(h0_a, h1_a, h0_b, h1_b);
+        }
+        let (min_a, min_b) = if da.hi < 0.0 || (da.is_zero() && db.hi <= 0.0) {
+            (h0_a, h0_b)
+        } else {
+            (h1_a, h1_b)
+        };
+        return single_cell_log_survival(min_a, min_b, one);
     }
     if rho_eff <= -1.0 + 1e-12 {
-        let h_width = (h0_a + h1_a + h0_b + h1_b) * 0.5;
-        let dx = h0_b - h0_a;
-        return corridor_cell_log_survival(
-            h0_a,
-            h_width - h0_a,
-            h0_b,
-            h_width - h0_b,
-            h_width,
-            dx,
-            Wide::from_f64(1.0),
-        );
+        // Doob / Anderson (1960) projective time change u(t) = t*H_b / ((1-t)*H_a + t*H_b)
+        // maps the linear trapezoid -(1-t)*h0_a - t*h0_b < B(t) < (1-t)*h1_a + t*h1_b
+        // onto a unit-width corridor with variance dv = 1 / (H_a * H_b).
+        let h_a = h0_a + h1_a;
+        let h_b = h0_b + h1_b;
+        let d0 = h0_a / h_a;
+        let u0 = h1_a / h_a;
+        let d1 = h0_b / h_b;
+        let u1 = h1_b / h_b;
+        return corridor_cell_log_survival(d0, u0, d1, u1, one, d1 - d0, one / (h_a * h_b));
     }
 
-    let sin_beta = (1.0 - rho_eff * rho_eff).sqrt();
-    let beta = (-rho_eff).acos();
-    let h0_af = h0_a.to_f64();
-    let h0_bf = h0_b.to_f64();
-    let h1_af = h1_a.to_f64();
-    let h1_bf = h1_b.to_f64();
+    let rho_w = Wide::from_f64(rho_eff);
+    let one_m_rho = one - rho_w;
+    let one_p_rho = one + rho_w;
+    let sin_beta_w = wide_sqrt_mc(one_m_rho * one_p_rho);
+    let beta_w = wide_atan_pos(wide_sqrt_mc(one_p_rho / one_m_rho)) * 2.0;
 
-    // Scale out common power-of-two factor when clearances are subnormal/tiny so hypot/atan2 never underflow.
-    let min_exp = h0_a.exp2.min(h1_a.exp2).min(h0_b.exp2).min(h1_b.exp2);
-    let (r0, th0, r1, th1, z_wide) = if min_exp < -400 {
-        let s_a = -(h0_a.exp2.max(h1_a.exp2));
-        let s_b = -(h0_b.exp2.max(h1_b.exp2));
-        let a0s = h0_a.scale_exp2(s_a).to_f64();
-        let a1s = h1_a.scale_exp2(s_a).to_f64();
-        let b0s = h0_b.scale_exp2(s_b).to_f64();
-        let b1s = h1_b.scale_exp2(s_b).to_f64();
-        let ux0 = (a0s - rho_eff * a1s) / sin_beta;
-        let ux1 = (b0s - rho_eff * b1s) / sin_beta;
-        let r0s = ux0.hypot(a1s);
-        let r1s = ux1.hypot(b1s);
-        let t0 = a1s.atan2(ux0).clamp(0.0, beta);
-        let t1 = b1s.atan2(ux1).clamp(0.0, beta);
-        let zw = (Wide::from_f64(r0s) * Wide::from_f64(r1s)).scale_exp2(-(s_a + s_b));
-        (
-            Wide::from_f64(r0s).scale_exp2(-s_a).to_f64(),
-            t0,
-            Wide::from_f64(r1s).scale_exp2(-s_b).to_f64(),
-            t1,
-            zw,
-        )
-    } else {
-        let ux0 = (h0_af - rho_eff * h1_af) / sin_beta;
-        let ux1 = (h0_bf - rho_eff * h1_bf) / sin_beta;
-        let r0f = ux0.hypot(h1_af);
-        let r1f = ux1.hypot(h1_bf);
-        let t0 = h1_af.atan2(ux0).clamp(0.0, beta);
-        let t1 = h1_bf.atan2(ux1).clamp(0.0, beta);
-        (r0f, t0, r1f, t1, Wide::from_f64(r0f) * Wide::from_f64(r1f))
-    };
-    let _ = (r0, r1);
-    let z = z_wide.to_f64();
-
-    if z <= 1.5 {
-        // Fourier-Bessel log-survival expansion anchored at mode n = 1 so tiny z never underflows.
-        if z_wide.is_zero() {
-            return Wide::from_f64(-1.0e100);
-        }
-        let dth = (th0 - th1).abs();
-        let pi = std::f64::consts::PI;
-        let nu1 = pi / beta;
-        let half_z_w = z_wide * 0.5;
-        let log_half_z_w = scaled_ln(half_z_w);
-        let log_lead_1 =
-            log_half_z_w * nu1 - Wide::from_f64(ql_math::lgamma_f64(nu1 + 1.0) + z * dth.cos());
-
-        let z2_4 = 0.25 * z * z;
-        let bessel_series = |nu: f64| -> f64 {
-            if z2_4 == 0.0 {
-                return 1.0;
-            }
-            let mut term = 1.0;
-            let mut sum = 1.0;
-            for m in 1_u32..=64 {
-                let mf = f64::from(m);
-                term *= z2_4 / (mf * (nu + mf));
-                sum += term;
-                if term <= sum * 1e-17 {
-                    break;
-                }
-            }
-            sum
-        };
-
-        let mut rel_sum = bessel_series(nu1) * (nu1 * th0).sin() * (nu1 * th1).sin();
-        let log_half_z_f = log_half_z_w.to_f64();
-        let lgamma1 = ql_math::lgamma_f64(nu1 + 1.0);
-        for n in 2_u32..=64 {
-            let nf = f64::from(n);
-            let nu = nf * pi / beta;
-            let d_log = (nu - nu1) * log_half_z_f - (ql_math::lgamma_f64(nu + 1.0) - lgamma1);
-            if d_log < -80.0 {
-                break;
-            }
-            let radial = d_log.exp() * bessel_series(nu);
-            let contrib = radial * (nu * th0).sin() * (nu * th1).sin();
-            rel_sum += contrib;
-            if n >= 6 && nf * nf * radial <= rel_sum.abs() * 1e-17 {
-                break;
-            }
-        }
-        if rel_sum <= 0.0 {
-            return Wide::from_f64(-1.0e100);
-        }
-        Wide::from_f64((4.0 * pi / beta).ln()) + log_lead_1 + Wide::from_f64(rel_sum.ln())
-    } else {
-        // Carslaw-Sommerfeld reflection + Cauchy/geometric-Gaussian diffraction dual (computes P_hit directly).
-        let pi = std::f64::consts::PI;
-        let dth = (th0 - th1).abs();
-        let sth = th0 + th1;
-        let q = pi / beta;
-        let s_max = 2.0 * (45.0 / z).sqrt().asinh();
-        let sig = 1.0 / z.sqrt();
-
-        let g_minus_free = |psi: f64, skip_m0: bool| -> f64 {
-            let m_max = ((pi + psi.abs()) / (2.0 * beta)).ceil() as i32 + 1;
-            let mut acc = 0.0;
-            for m in -m_max..=m_max {
-                if skip_m0 && m == 0 {
-                    continue;
-                }
-                let ang = psi + 2.0 * f64::from(m) * beta;
-                let aa = ang.abs();
-                if (aa - pi).abs() <= 1e-15 {
-                    let c = (0.5 * dth).cos();
-                    let ex = -2.0 * z * c * c;
-                    if ex > -750.0 {
-                        acc += 0.5 * ex.exp();
-                    }
-                } else if aa < pi {
-                    let ex = -2.0 * z * (0.5 * (aa + dth)).sin() * (0.5 * (aa - dth)).sin();
-                    if ex > -750.0 {
-                        acc += ex.exp();
-                    }
-                }
-            }
-
-            let cos_half_dth = (0.5 * dth).cos();
-            let base_exp = -2.0 * z * cos_half_dth * cos_half_dth;
-            if base_exp > -750.0 {
-                let pref = base_exp.exp();
-                for b_raw in [q * (pi + psi), q * (pi - psi)] {
-                    let delta = wrap_pi_f64(b_raw);
-                    let a = (0.5 * delta).sin().abs();
-                    if a <= 1e-15 {
-                        continue;
-                    }
-                    let s_c = s_max.min((2.0 / q) * a.asinh());
-                    let u_hi = (0.5 * q * s_c).sinh().atan2(a);
-                    let u_half = 0.5 * u_hi;
-                    let mut core_int = 0.0;
-                    for (&xi, &wi) in GL16_X.iter().zip(&GL16_W) {
-                        let u = u_half * (xi + 1.0);
-                        let sh1 = a * u.tan();
-                        let ch1 = (1.0 + sh1 * sh1).sqrt();
-                        let s1 = (2.0 / q) * sh1.asinh();
-                        let sh_s1 = (0.5 * s1).sinh();
-                        let ex = -2.0 * z * sh_s1 * sh_s1;
-                        if ex > -750.0 {
-                            core_int += u_half * wi * ex.exp() / ch1;
-                        }
-                    }
-                    let mut val = ((0.5 * delta).cos() / q) * core_int;
-
-                    if s_c < s_max {
-                        let mut knots = [0.0; 48];
-                        let mut nk = 1_usize;
-                        knots[0] = s_c;
-                        let mut cur = s_c;
-                        let lim = sig.min(s_max);
-                        while cur * 4.0 < lim && nk + 6 < knots.len() {
-                            cur *= 4.0;
-                            knots[nk] = cur;
-                            nk += 1;
-                        }
-                        for kp in [0.5 * sig, sig, 2.5 * sig, s_max] {
-                            if kp > knots[nk - 1] && kp <= s_max {
-                                knots[nk] = kp;
-                                nk += 1;
-                            }
-                        }
-                        if knots[nk - 1] < s_max {
-                            knots[nk] = s_max;
-                            nk += 1;
-                        }
-                        let mut tail_v = 0.0;
-                        'panels: for p_idx in 0..(nk - 1) {
-                            let s_lo = knots[p_idx];
-                            let s_hi = knots[p_idx + 1];
-                            let half = 0.5 * (s_hi - s_lo);
-                            let mid = 0.5 * (s_hi + s_lo);
-                            let mut any_valid = false;
-                            for (&xi, &wi) in GL16_X.iter().zip(&GL16_W) {
-                                let sn = mid + half * xi;
-                                let qsn = 0.5 * q * sn;
-                                if qsn >= 350.0 {
-                                    continue;
-                                }
-                                any_valid = true;
-                                let sh_s = (0.5 * sn).sinh();
-                                let ex = -2.0 * z * sh_s * sh_s;
-                                if ex > -750.0 {
-                                    let sh_q = qsn.sinh();
-                                    tail_v += half * wi * ex.exp() / (sh_q * sh_q + a * a);
-                                }
-                            }
-                            if !any_valid {
-                                break 'panels;
-                            }
-                        }
-                        val += 0.25 * delta.sin().abs() * tail_v;
-                    }
-                    acc -= (q / pi).copysign(delta) * pref * val;
-                }
-            }
-            acc
-        };
-
-        let p_hit = (g_minus_free(sth, false) - g_minus_free(dth, true)).clamp(0.0, 1.0);
-        if p_hit <= 0.5 {
-            scaled_ln_1p(-Wide::from_f64(p_hit))
-        } else if p_hit >= 1.0 {
-            Wide::from_f64(-1.0e100)
+    let ux_from_h = |h0: Wide, h1: Wide| -> Wide {
+        if rho_eff > 0.0 {
+            ((h0 - h1) + one_m_rho * h1) / sin_beta_w
         } else {
-            scaled_ln(Wide::from_f64(1.0 - p_hit))
+            (h0 + h1 * (-rho_eff)) / sin_beta_w
         }
+    };
+    let ux0_w = ux_from_h(h0_a, h1_a);
+    let ux1_w = ux_from_h(h0_b, h1_b);
+    let r0_w = wide_sqrt_mc(ux0_w * ux0_w + h1_a * h1_a);
+    let r1_w = wide_sqrt_mc(ux1_w * ux1_w + h1_b * h1_b);
+    let z_w = r0_w * r1_w;
+
+    // Exact 106-bit (theta, beta - theta) pair anchored at the nearer wall (`min(th, beta - th) <= beta/2 < pi/2`).
+    let angle_pair = |h0: Wide, h1: Wide| -> (Wide, Wide) {
+        if (h1 - h0).hi <= 0.0 {
+            let x_adj = ((h0 - h1) + one_m_rho * h1) / sin_beta_w;
+            let th = wide_atan_pos(h1 / x_adj);
+            (th, beta_w - th)
+        } else {
+            let x_adj = ((h1 - h0) + one_m_rho * h0) / sin_beta_w;
+            let phi = wide_atan_pos(h0 / x_adj);
+            (beta_w - phi, phi)
+        }
+    };
+    let (th0_w, phi0_w) = angle_pair(h0_a, h1_a);
+    let (th1_w, phi1_w) = angle_pair(h0_b, h1_b);
+
+    let z_beta2 = z_w * beta_w * beta_w;
+    if (z_w - Wide::from_f64(1.5)).hi <= 0.0 || (z_beta2 - wide_pi()).hi <= 0.0 {
+        wedge_bessel_log_survival(z_w, beta_w, th0_w, phi0_w, th1_w, phi1_w)
+    } else {
+        wedge_carslaw_sommerfeld_log_survival(
+            h0_a, h1_a, h0_b, h1_b, r0_w, r1_w, z_w, beta_w, th0_w, phi0_w, th1_w, phi1_w,
+        )
     }
 }
 

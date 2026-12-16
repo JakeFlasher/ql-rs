@@ -64,20 +64,53 @@ impl Fd1dBlackScholesEngine {
             terminal_rebate,
             exercise_steps,
         } = contract;
-        if !spot.val().is_finite()
-            || !strike.val().is_finite()
+        if ![spot, strike, expiry, vol, rate, dividend]
+            .iter()
+            .all(|x| x.all_lanes_finite())
             || spot.val() <= 0.0
             || strike.val() <= 0.0
-            || barrier.is_some_and(|(level, _, _)| !level.val().is_finite() || level.val() <= 0.0)
+            || expiry.val() < 0.0
+            || vol.val() < 0.0
+            || barrier.is_some_and(|(b, _, rb)| {
+                !b.all_lanes_finite() || !rb.all_lanes_finite() || b.val() <= 0.0
+            })
+            || grid_anchor.is_some_and(|(b, _)| !b.all_lanes_finite() || b.val() <= 0.0)
+            || terminal_rebate.is_some_and(|tr| !tr.all_lanes_finite())
         {
             return T::from_f64(f64::NAN);
+        }
+        if let Some((b, bt, rb)) = barrier {
+            let eps = 1e-12 * b.val().abs().max(1.0);
+            let spot_knocked = (matches!(bt, BarrierType::UpAndOut) && spot.val() >= b.val() - eps)
+                || (matches!(bt, BarrierType::DownAndOut) && spot.val() <= b.val() + eps);
+            if spot_knocked {
+                return rb;
+            }
+        }
+        if expiry.val() == 0.0 {
+            return if let Some(tr) = terminal_rebate {
+                tr
+            } else if kind.is_call() {
+                (spot - strike).max_val(T::zero())
+            } else {
+                (strike - spot).max_val(T::zero())
+            };
         }
         let n = self.grid_points.max(40);
         let m = self.time_steps.max(2);
         let s0 = spot.val().max(1e-8);
         let k = strike.val().max(1e-8);
-        let smin = (k * 0.01).min(s0 * 0.1).max(1e-6);
         let bounds_barrier = barrier.map(|(b, t, _)| (b, t)).or(grid_anchor);
+        let smin = (k * 0.01)
+            .min(s0 * 0.1)
+            .min(bounds_barrier.map_or(f64::INFINITY, |(b, t)| {
+                if matches!(t, BarrierType::DownAndOut | BarrierType::DownAndIn) {
+                    0.5 * b.val()
+                } else {
+                    0.25 * b.val()
+                }
+            }))
+            .max(1e-8);
         let smax = (4.0 * s0).max(4.0 * k).max(
             bounds_barrier
                 .map(|(b, t)| {
@@ -93,18 +126,28 @@ impl Fd1dBlackScholesEngine {
         let dx = (smax.ln() - xmin) / n as f64;
         // Translate the log grid so a monitored barrier is represented by an
         // exact node rather than an O(dx) quantized level.
-        let xmin_t = if let Some((barrier_level, _, _)) = barrier {
-            let j = ((barrier_level.val().ln() - xmin) / dx).round();
+        let xmin_t = if let Some((barrier_level, bt, _)) = barrier {
+            let mut j = ((barrier_level.val().ln() - xmin) / dx).round();
+            if matches!(bt, BarrierType::DownAndOut | BarrierType::DownAndIn) {
+                j = j.clamp(1.0, (n - 2) as f64);
+            } else {
+                j = j.clamp(2.0, (n - 1) as f64);
+            }
             xmin = barrier_level.val().ln() - j * dx;
             barrier_level.ln() - T::from_f64(j * dx)
-        } else if let Some((anchor, _)) = grid_anchor {
-            let j = ((anchor.val().ln() - xmin) / dx).round();
+        } else if let Some((anchor, bt)) = grid_anchor {
+            let mut j = ((anchor.val().ln() - xmin) / dx).round();
+            if matches!(bt, BarrierType::DownAndOut | BarrierType::DownAndIn) {
+                j = j.clamp(1.0, (n - 2) as f64);
+            } else {
+                j = j.clamp(2.0, (n - 1) as f64);
+            }
             xmin = anchor.val().ln() - j * dx;
             anchor.ln() - T::from_f64(j * dx)
         } else {
             let lower = (strike.max_val(T::from_f64(1e-8)) * 0.01)
                 .min_val(spot.max_val(T::from_f64(1e-8)) * 0.1)
-                .max_val(T::from_f64(1e-6));
+                .max_val(T::from_f64(1e-8));
             lower.ln()
         };
         let translation = (xmin_t - T::from_f64(xmin)).exp();
@@ -361,6 +404,17 @@ impl Fd1dBlackScholesEngine {
         rebate: T,
     ) -> T {
         let [spot, strike, expiry, vol, rate, dividend] = terms;
+        if ![spot, strike, expiry, vol, rate, dividend, barrier, rebate]
+            .iter()
+            .all(|x| x.all_lanes_finite())
+            || spot.val() <= 0.0
+            || strike.val() <= 0.0
+            || barrier.val() <= 0.0
+            || expiry.val() < 0.0
+            || vol.val() < 0.0
+        {
+            return T::from_f64(f64::NAN);
+        }
         let eps = 1e-12 * barrier.val().abs().max(1.0);
         let breached = match bt {
             BarrierType::UpAndOut | BarrierType::UpAndIn => spot.val() >= barrier.val() - eps,

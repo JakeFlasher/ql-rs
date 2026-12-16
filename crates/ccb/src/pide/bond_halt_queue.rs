@@ -948,43 +948,45 @@ pub fn w16_uniformized_value<T: Real>(
     envelope: f64,
     terms: usize,
 ) -> Result<Vec<W16K2Value<T>>, W16K2Error> {
-    generator.validate(envelope)?;
-    let n = generator.off_diagonal.len();
-    if terminal.len() != n {
-        return Err(invalid("terminal shape"));
-    }
-    for &v in terminal {
-        check_pair(v)?;
-    }
-    let w = weights(dt, envelope, terms)?;
-    let mut power = terminal.to_vec();
-    let mut next = vec![zero(); n];
-    let mut out = power
-        .iter()
-        .map(|&v| scale(v, T::from_f64(w[0])))
-        .collect::<Vec<_>>();
-    for &weight in &w[1..] {
-        for i in 0..n {
-            let mut exit = generator.hazard[i] + generator.discount_rate[i];
-            let mut v = zero();
-            for &(j, q) in &generator.off_diagonal[i] {
-                exit += q;
-                v = add(v, scale(power[j], q / envelope));
+    ql_ad::TapeScope::rollback_on_err(|| {
+        generator.validate(envelope)?;
+        let n = generator.off_diagonal.len();
+        if terminal.len() != n {
+            return Err(invalid("terminal shape"));
+        }
+        for &v in terminal {
+            check_pair(v)?;
+        }
+        let w = weights(dt, envelope, terms)?;
+        let mut power = terminal.to_vec();
+        let mut next = vec![zero(); n];
+        let mut out = power
+            .iter()
+            .map(|&v| scale(v, T::from_f64(w[0])))
+            .collect::<Vec<_>>();
+        for &weight in &w[1..] {
+            for i in 0..n {
+                let mut exit = generator.hazard[i] + generator.discount_rate[i];
+                let mut v = zero();
+                for &(j, q) in &generator.off_diagonal[i] {
+                    exit += q;
+                    v = add(v, scale(power[j], q / envelope));
+                }
+                next[i] = add(
+                    add(v, scale(power[i], T::one() - exit / envelope)),
+                    scale(generator.recovery[i], generator.hazard[i] / envelope),
+                );
             }
-            next[i] = add(
-                add(v, scale(power[i], T::one() - exit / envelope)),
-                scale(generator.recovery[i], generator.hazard[i] / envelope),
-            );
+            std::mem::swap(&mut next, &mut power);
+            for (value, &p) in out.iter_mut().zip(&power) {
+                *value = add(*value, scale(p, T::from_f64(weight)));
+            }
         }
-        std::mem::swap(&mut next, &mut power);
-        for (value, &p) in out.iter_mut().zip(&power) {
-            *value = add(*value, scale(p, T::from_f64(weight)));
+        for &v in &out {
+            check_pair(v)?;
         }
-    }
-    for &v in &out {
-        check_pair(v)?;
-    }
-    Ok(out)
+        Ok(out)
+    })
 }
 
 /// One probability slab. The final mass slot is absorbing default, not a discounted weight.
@@ -995,37 +997,39 @@ pub fn w16_uniformized_forward<T: Real>(
     envelope: f64,
     terms: usize,
 ) -> Result<Vec<T>, W16K2Error> {
-    generator.validate(envelope)?;
-    let n = generator.off_diagonal.len();
-    if mass.len() != n + 1 || mass.iter().any(|m| !m.all_lanes_finite() || m.val() < 0.0) {
-        return Err(invalid("probability shape/domain"));
-    }
-    let w = weights(dt, envelope, terms)?;
-    let mut power = mass.to_vec();
-    let mut next = vec![T::zero(); n + 1];
-    let mut out = power.iter().map(|&p| p * w[0]).collect::<Vec<_>>();
-    for &weight in &w[1..] {
-        next.fill(T::zero());
-        next[n] = power[n];
-        for i in 0..n {
-            let mut exit = generator.hazard[i] / envelope;
-            next[n] += power[i] * (generator.hazard[i] / envelope);
-            for &(j, q) in &generator.off_diagonal[i] {
-                let p = q / envelope;
-                exit += p;
-                next[j] += power[i] * p;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        generator.validate(envelope)?;
+        let n = generator.off_diagonal.len();
+        if mass.len() != n + 1 || mass.iter().any(|m| !m.all_lanes_finite() || m.val() < 0.0) {
+            return Err(invalid("probability shape/domain"));
+        }
+        let w = weights(dt, envelope, terms)?;
+        let mut power = mass.to_vec();
+        let mut next = vec![T::zero(); n + 1];
+        let mut out = power.iter().map(|&p| p * w[0]).collect::<Vec<_>>();
+        for &weight in &w[1..] {
+            next.fill(T::zero());
+            next[n] = power[n];
+            for i in 0..n {
+                let mut exit = generator.hazard[i] / envelope;
+                next[n] += power[i] * (generator.hazard[i] / envelope);
+                for &(j, q) in &generator.off_diagonal[i] {
+                    let p = q / envelope;
+                    exit += p;
+                    next[j] += power[i] * p;
+                }
+                next[i] += power[i] * (T::one() - exit);
             }
-            next[i] += power[i] * (T::one() - exit);
+            std::mem::swap(&mut power, &mut next);
+            for (v, &p) in out.iter_mut().zip(&power) {
+                *v += p * weight;
+            }
         }
-        std::mem::swap(&mut power, &mut next);
-        for (v, &p) in out.iter_mut().zip(&power) {
-            *v += p * weight;
+        if out.iter().any(|x| !x.all_lanes_finite() || x.val() < 0.0) {
+            return Err(W16K2Error::NonFinite);
         }
-    }
-    if out.iter().any(|x| !x.all_lanes_finite() || x.val() < 0.0) {
-        return Err(W16K2Error::NonFinite);
-    }
-    Ok(out)
+        Ok(out)
+    })
 }
 
 #[derive(Clone, PartialEq)]
@@ -2597,7 +2601,7 @@ pub fn evaluate_w16_k2<L: W16K2Law, T: Real>(
     x: &[T],
     work: &mut W16K2Work,
 ) -> Result<W16K2Evaluation<T>, W16K2Error> {
-    Ok(run(p, prepared, x, work)?.0)
+    ql_ad::TapeScope::rollback_on_err(|| Ok(run(p, prepared, x, work)?.0))
 }
 
 pub fn forward_w16_k2<L: W16K2Law, T: Real>(
@@ -2609,76 +2613,78 @@ pub fn forward_w16_k2<L: W16K2Law, T: Real>(
     slab: usize,
     work: &mut W16K2Work,
 ) -> Result<W16K2Distribution<T>, W16K2Error> {
-    let g = rebind(p, prepared, x, work)?;
-    let stage = g.stages.get(slab).ok_or_else(|| invalid("slab index"))?;
-    if distribution.state_indices.len() != distribution.masses.len() {
-        return Err(invalid("distribution shape"));
-    }
-    let n = g.layers[slab].len();
-    let mut mass = vec![T::zero(); n + 1];
-    // The final prepared state is the explicit absorbing default outcome.
-    for (&id, &m) in distribution.state_indices.iter().zip(&distribution.masses) {
-        if !m.all_lanes_finite() || m.val() < 0.0 {
-            return Err(invalid("invalid mass"));
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let g = rebind(p, prepared, x, work)?;
+        let stage = g.stages.get(slab).ok_or_else(|| invalid("slab index"))?;
+        if distribution.state_indices.len() != distribution.masses.len() {
+            return Err(invalid("distribution shape"));
         }
-        let i = if id == prepared.states.len() - 1 {
-            n
-        } else {
-            g.layers[slab]
-                .iter()
-                .position(|&i| i == id)
-                .ok_or_else(|| invalid("state is not in this slab"))?
-        };
-        mass[i] += m;
-    }
-    if let Some(pol) = policy
-        && (pol.selectors_by_slab.len() != g.stages.len()
-            || pol.selectors_by_slab.iter().zip(&g.stages).any(|(row, s)| {
-                row.len() != s.actions.len()
-                    || row.iter().zip(&s.actions).any(|(&a, b)| a >= b.len())
-            }))
-    {
-        return Err(invalid("policy shape/admissibility"));
-    }
-    work.started_slabs = work
-        .started_slabs
-        .checked_add(1)
-        .ok_or(W16K2Error::ResourceLimit)?;
-    let pieces = (stage.dt * prepared.numerics.uniformization_envelope)
-        .ceil()
-        .max(1.0) as usize;
-    for _ in 0..pieces {
-        charge(
-            work,
-            &prepared.numerics,
-            prepared
-                .numerics
-                .max_uniformization_terms
-                .checked_mul(n)
-                .ok_or(W16K2Error::ResourceLimit)?,
-        )?;
-        mass = w16_uniformized_forward(
-            &stage.generator,
-            &mass,
-            stage.dt / pieces as f64,
-            prepared.numerics.uniformization_envelope,
-            prepared.numerics.max_uniformization_terms,
-        )?;
-    }
-    let mut out = vec![T::zero(); g.layers[slab + 1].len() + 1];
-    let default = out.len() - 1;
-    out[default] = mass[n];
-    for (i, &m) in mass[..n].iter().enumerate() {
-        let action = policy.map_or(0, |p| p.selectors_by_slab[slab][i]);
-        for e in &stage.actions[i][action] {
-            out[e.target] += m * e.weight;
+        let n = g.layers[slab].len();
+        let mut mass = vec![T::zero(); n + 1];
+        // The final prepared state is the explicit absorbing default outcome.
+        for (&id, &m) in distribution.state_indices.iter().zip(&distribution.masses) {
+            if !m.all_lanes_finite() || m.val() < 0.0 {
+                return Err(invalid("invalid mass"));
+            }
+            let i = if id == prepared.states.len() - 1 {
+                n
+            } else {
+                g.layers[slab]
+                    .iter()
+                    .position(|&i| i == id)
+                    .ok_or_else(|| invalid("state is not in this slab"))?
+            };
+            mass[i] += m;
         }
-    }
-    let mut indices = g.layers[slab + 1].clone();
-    indices.push(prepared.states.len() - 1);
-    Ok(W16K2Distribution {
-        state_indices: indices,
-        masses: out,
+        if let Some(pol) = policy
+            && (pol.selectors_by_slab.len() != g.stages.len()
+                || pol.selectors_by_slab.iter().zip(&g.stages).any(|(row, s)| {
+                    row.len() != s.actions.len()
+                        || row.iter().zip(&s.actions).any(|(&a, b)| a >= b.len())
+                }))
+        {
+            return Err(invalid("policy shape/admissibility"));
+        }
+        work.started_slabs = work
+            .started_slabs
+            .checked_add(1)
+            .ok_or(W16K2Error::ResourceLimit)?;
+        let pieces = (stage.dt * prepared.numerics.uniformization_envelope)
+            .ceil()
+            .max(1.0) as usize;
+        for _ in 0..pieces {
+            charge(
+                work,
+                &prepared.numerics,
+                prepared
+                    .numerics
+                    .max_uniformization_terms
+                    .checked_mul(n)
+                    .ok_or(W16K2Error::ResourceLimit)?,
+            )?;
+            mass = w16_uniformized_forward(
+                &stage.generator,
+                &mass,
+                stage.dt / pieces as f64,
+                prepared.numerics.uniformization_envelope,
+                prepared.numerics.max_uniformization_terms,
+            )?;
+        }
+        let mut out = vec![T::zero(); g.layers[slab + 1].len() + 1];
+        let default = out.len() - 1;
+        out[default] = mass[n];
+        for (i, &m) in mass[..n].iter().enumerate() {
+            let action = policy.map_or(0, |p| p.selectors_by_slab[slab][i]);
+            for e in &stage.actions[i][action] {
+                out[e.target] += m * e.weight;
+            }
+        }
+        let mut indices = g.layers[slab + 1].clone();
+        indices.push(prepared.states.len() - 1);
+        Ok(W16K2Distribution {
+            state_indices: indices,
+            masses: out,
+        })
     })
 }
 
@@ -3235,18 +3241,20 @@ pub fn w16_k2_generator<L: W16K2Law, T: Real>(
     slab: usize,
     work: &mut W16K2Work,
 ) -> Result<(Vec<usize>, W16SparseGenerator<T>), W16K2Error> {
-    let graph = rebind(problem, prepared, x, work)?;
-    let ids = graph
-        .layers
-        .get(slab)
-        .ok_or_else(|| invalid("generator slab index"))?
-        .clone();
-    let stage = graph
-        .stages
-        .into_iter()
-        .nth(slab)
-        .ok_or_else(|| invalid("generator slab index"))?;
-    Ok((ids, stage.generator))
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let graph = rebind(problem, prepared, x, work)?;
+        let ids = graph
+            .layers
+            .get(slab)
+            .ok_or_else(|| invalid("generator slab index"))?
+            .clone();
+        let stage = graph
+            .stages
+            .into_iter()
+            .nth(slab)
+            .ok_or_else(|| invalid("generator slab index"))?;
+        Ok((ids, stage.generator))
+    })
 }
 
 /// Certify full second-order branch agreement, including mixed and cash jets.

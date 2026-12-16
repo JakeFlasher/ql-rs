@@ -1336,13 +1336,13 @@ pub fn evaluate_jacquier_chebyshev_rough_vol_surrogate<T: Real>(
     match try_evaluate_jacquier_chebyshev_rough_vol_surrogate(s) {
         Ok(report) => report,
         Err("singular rough calibration Jacobian")
-            if s.forward.val().is_finite()
-                && s.maturity.val().is_finite()
-                && s.initial_var_xi0.val().is_finite()
+            if s.forward.all_lanes_finite()
+                && s.maturity.all_lanes_finite()
+                && s.initial_var_xi0.all_lanes_finite()
                 && s.target_market_vols_3_strikes
                     .iter()
-                    .all(|x| x.val().is_finite())
-                && s.log_moneyness_strikes.iter().all(|x| x.val().is_finite()) =>
+                    .all(|x| x.all_lanes_finite())
+                && s.log_moneyness_strikes.iter().all(|x| x.all_lanes_finite()) =>
         {
             rough_surrogate_singular_fallback(s)
         }
@@ -1354,73 +1354,75 @@ pub fn evaluate_jacquier_chebyshev_rough_vol_surrogate<T: Real>(
 pub fn try_evaluate_jacquier_chebyshev_rough_vol_surrogate<T: Real>(
     s: &JacquierDeepRoughVolSurrogateSpec<T>,
 ) -> Result<JacquierDeepRoughVolSurrogateReport<T>, &'static str> {
-    if [
-        s.forward,
-        s.maturity,
-        s.initial_var_xi0,
-        s.hurst_h,
-        s.vol_of_vol_eta,
-        s.spot_vol_corr_rho,
-    ]
-    .iter()
-    .chain(&s.target_market_vols_3_strikes)
-    .chain(&s.log_moneyness_strikes)
-    .any(|x| !x.all_lanes_finite())
-        || s.forward.val() <= 0.0
-        || s.maturity.val() <= 0.0
-        || s.initial_var_xi0.val() <= 0.0
-        || s.target_market_vols_3_strikes
-            .iter()
-            .any(|x| x.val() <= 0.0)
-    {
-        return Err("invalid rough calibration inputs");
-    }
-    let t0 = s.maturity.val();
-    let xi0 = s.initial_var_xi0.val().sqrt();
-    let shift0 = (s.forward.val() / 100.0).ln() * 0.05;
-    let k0 = s.log_moneyness_strikes.map(|x| x.val() - shift0);
-    let target = s.target_market_vols_3_strikes.map(|x| x.val());
-    let mut root = [
-        s.hurst_h.val().clamp(0.02, 0.48),
-        s.vol_of_vol_eta.val().max(0.05),
-        s.spot_vol_corr_rho.val().clamp(-0.98, 0.98),
-    ];
-    let norm = |p| {
-        rough_surrogate_smile(p, t0, xi0, k0)
-            .into_iter()
-            .zip(target)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0, f64::max)
-    };
-    let tolerance = 1e-13 * target.iter().copied().fold(0.0, f64::max);
-    for _ in 0..64 {
-        let error = norm(root);
-        if error <= tolerance {
-            break;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if [
+            s.forward,
+            s.maturity,
+            s.initial_var_xi0,
+            s.hurst_h,
+            s.vol_of_vol_eta,
+            s.spot_vol_corr_rho,
+        ]
+        .iter()
+        .chain(&s.target_market_vols_3_strikes)
+        .chain(&s.log_moneyness_strikes)
+        .any(|x| !x.all_lanes_finite())
+            || s.forward.val() <= 0.0
+            || s.maturity.val() <= 0.0
+            || s.initial_var_xi0.val() <= 0.0
+            || s.target_market_vols_3_strikes
+                .iter()
+                .any(|x| x.val() <= 0.0)
+        {
+            return Err("invalid rough calibration inputs");
         }
-        let inv = rough_surrogate_inverse(rough_surrogate_jacobian(root, t0, xi0, k0))?;
-        let values = rough_surrogate_smile(root, t0, xi0, k0);
-        let step: [f64; 3] =
-            std::array::from_fn(|i| (0..3).map(|j| inv[i][j] * (target[j] - values[j])).sum());
-        let mut weight = 1.0;
-        let mut accepted = None;
+        let t0 = s.maturity.val();
+        let xi0 = s.initial_var_xi0.val().sqrt();
+        let shift0 = (s.forward.val() / 100.0).ln() * 0.05;
+        let k0 = s.log_moneyness_strikes.map(|x| x.val() - shift0);
+        let target = s.target_market_vols_3_strikes.map(|x| x.val());
+        let mut root = [
+            s.hurst_h.val().clamp(0.02, 0.48),
+            s.vol_of_vol_eta.val().max(0.05),
+            s.spot_vol_corr_rho.val().clamp(-0.98, 0.98),
+        ];
+        let norm = |p| {
+            rough_surrogate_smile(p, t0, xi0, k0)
+                .into_iter()
+                .zip(target)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f64::max)
+        };
+        let tolerance = 1e-13 * target.iter().copied().fold(0.0, f64::max);
         for _ in 0..64 {
-            let trial = std::array::from_fn(|i| root[i] + weight * step[i]);
-            if rough_surrogate_admissible(trial) && norm(trial) < error {
-                accepted = Some(trial);
+            let error = norm(root);
+            if error <= tolerance {
                 break;
             }
-            weight *= 0.5;
+            let inv = rough_surrogate_inverse(rough_surrogate_jacobian(root, t0, xi0, k0))?;
+            let values = rough_surrogate_smile(root, t0, xi0, k0);
+            let step: [f64; 3] =
+                std::array::from_fn(|i| (0..3).map(|j| inv[i][j] * (target[j] - values[j])).sum());
+            let mut weight = 1.0;
+            let mut accepted = None;
+            for _ in 0..64 {
+                let trial = std::array::from_fn(|i| root[i] + weight * step[i]);
+                if rough_surrogate_admissible(trial) && norm(trial) < error {
+                    accepted = Some(trial);
+                    break;
+                }
+                weight *= 0.5;
+            }
+            root = accepted.ok_or("rough calibration did not converge within constraints")?;
         }
-        root = accepted.ok_or("rough calibration did not converge within constraints")?;
-    }
-    if norm(root) > tolerance {
-        return Err("rough calibration residual exceeds tolerance");
-    }
-    let inverse = rough_surrogate_inverse(rough_surrogate_jacobian(root, t0, xi0, k0))?;
-    let (lifted, report) = rough_surrogate_lift_and_report(s, root, inverse);
-    if lifted.iter().any(|x| !x.all_lanes_finite()) {
-        return Err("non-finite rough calibration jet");
-    }
-    Ok(report)
+        if norm(root) > tolerance {
+            return Err("rough calibration residual exceeds tolerance");
+        }
+        let inverse = rough_surrogate_inverse(rough_surrogate_jacobian(root, t0, xi0, k0))?;
+        let (lifted, report) = rough_surrogate_lift_and_report(s, root, inverse);
+        if lifted.iter().any(|x| !x.all_lanes_finite()) {
+            return Err("non-finite rough calibration jet");
+        }
+        Ok(report)
+    })
 }

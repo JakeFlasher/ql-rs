@@ -1269,3 +1269,206 @@ fn heston_log_return_cumulants_forward_reverse_mixed_jets() {
         }
     }
 }
+
+#[test]
+fn calibrated_sabr_and_svi_second_order_quote_ift_matches_central_fd() {
+    use ql_ad::{Dual2, Real, TapeScope};
+    use ql_vol::{CalibratedSabrSmile, CalibratedSviSmile, SmileStrikeQuote};
+
+    // Exact 3-point SABR smile
+    let sabr_quotes = [
+        SmileStrikeQuote {
+            strike: 85.0,
+            market_vol: 0.27,
+            weight: 1.0,
+        },
+        SmileStrikeQuote {
+            strike: 100.0,
+            market_vol: 0.23,
+            weight: 1.0,
+        },
+        SmileStrikeQuote {
+            strike: 118.0,
+            market_vol: 0.22,
+            weight: 1.0,
+        },
+    ];
+    let sabr = CalibratedSabrSmile::calibrate(
+        100.0,
+        1.0,
+        0.7,
+        (0.23 * 100.0_f64.powf(0.3), -0.3, 0.5),
+        &sabr_quotes,
+    )
+    .unwrap();
+    assert!(sabr.rmse < 1e-11);
+
+    // Quote length mismatch must panic (no silent truncation).
+    assert!(std::panic::catch_unwind(|| { sabr.implied_vol_ad(92.0, &[0.27, 0.23]) }).is_err());
+
+    let q_d2: [Dual2<3>; 3] =
+        std::array::from_fn(|i| Dual2::<3>::variable(sabr_quotes[i].market_vol, i));
+    // Pillar K = 85: sigma(85; theta*(q)) == q_0 identically -> d1 = [1, 0, 0], d2 == 0.
+    let v_pillar = sabr.implied_vol_ad(Dual2::from_value(85.0), &q_d2);
+    assert!((v_pillar.val - 0.27).abs() < 1e-11);
+    assert!((v_pillar.d1[0] - 1.0).abs() < 1e-10);
+    assert!(v_pillar.d1[1].abs() < 1e-10 && v_pillar.d1[2].abs() < 1e-10);
+    for (i, row) in v_pillar.d2.iter().enumerate() {
+        for (j, &entry) in row.iter().enumerate() {
+            assert!(entry.abs() < 1e-11, "pillar d2[{i}][{j}] = {entry}");
+        }
+    }
+
+    // Off-pillar K = 92: Dual2 and 2nd-order TapeVar must match central FD (d2[1][1] ~ 2.507258).
+    let v_off = sabr.implied_vol_ad(Dual2::from_value(92.0), &q_d2);
+    let recal_sabr = |dq: [f64; 3]| -> f64 {
+        let mut qs = sabr_quotes;
+        for i in 0..3 {
+            qs[i].market_vol += dq[i];
+        }
+        CalibratedSabrSmile::calibrate(
+            100.0,
+            1.0,
+            0.7,
+            (sabr.smile.alpha, sabr.smile.rho, sabr.smile.nu),
+            &qs,
+        )
+        .unwrap()
+        .smile
+        .vol(92.0)
+    };
+    let h = 1e-4;
+    let f0 = recal_sabr([0.0; 3]);
+    for i in 0..3 {
+        let mut ep = [0.0; 3];
+        let mut em = [0.0; 3];
+        ep[i] = h;
+        em[i] = -h;
+        let fp = recal_sabr(ep);
+        let fm = recal_sabr(em);
+        let fd_d1 = (fp - fm) / (2.0 * h);
+        let fd_d2 = (fp - 2.0 * f0 + fm) / (h * h);
+        assert!(
+            (v_off.d1[i] - fd_d1).abs() < 1e-6,
+            "SABR d1[{i}]: ad={} fd={}",
+            v_off.d1[i],
+            fd_d1
+        );
+        assert!(
+            (v_off.d2[i][i] - fd_d2).abs() < 1e-4 * fd_d2.abs().max(1.0),
+            "SABR d2[{i}][{i}]: ad={} fd={}",
+            v_off.d2[i][i],
+            fd_d2
+        );
+    }
+    assert!((v_off.d2[1][1] - 2.507_258).abs() < 1e-3);
+
+    // 2nd-order TapeVar must match Dual2 full 3x3 Hessian to machine precision.
+    let guard = TapeScope::guard_with_hessian();
+    let q_tv = TapeScope::with_active(|t| {
+        [
+            t.input(sabr_quotes[0].market_vol),
+            t.input(sabr_quotes[1].market_vol),
+            t.input(sabr_quotes[2].market_vol),
+        ]
+    });
+    let out_tv = sabr.implied_vol_ad(ql_ad::TapeVar::from_f64(92.0), &q_tv);
+    let tape = guard.stop().unwrap();
+    let (val_tv, grad_tv, hess_tv) = tape.value_grad_and_hessian(&out_tv, &q_tv);
+    assert!((val_tv - v_off.val).abs() < 1e-14);
+    for i in 0..3 {
+        assert!((grad_tv[i] - v_off.d1[i]).abs() < 1e-12);
+        for j in 0..3 {
+            assert!(
+                (hess_tv[i][j] - v_off.d2[i][j]).abs() < 1e-10,
+                "SABR TapeVar hess[{i}][{j}]={} vs Dual2={}",
+                hess_tv[i][j],
+                v_off.d2[i][j]
+            );
+        }
+    }
+
+    // CalibratedSviSmile: 5-quote exact calibration, Dual2 + 2nd-order TapeVar vs central FD.
+    let svi_ref = ql_vol::AdSviSmile::new(100.0, 1.0, 0.02, 0.12, -0.35, 0.05, 0.25);
+    let svi_strikes = [70.0, 85.0, 100.0, 118.0, 140.0];
+    let svi_quotes: [SmileStrikeQuote; 5] = svi_strikes.map(|strike| SmileStrikeQuote {
+        strike,
+        market_vol: svi_ref.vol(strike),
+        weight: 1.0,
+    });
+    let svi =
+        CalibratedSviSmile::calibrate(100.0, 1.0, (0.025, 0.10, -0.25, 0.02, 0.20), &svi_quotes)
+            .unwrap();
+    assert!(svi.rmse < 1e-12);
+    let sq_d2: [Dual2<5>; 5] =
+        std::array::from_fn(|i| Dual2::<5>::variable(svi_quotes[i].market_vol, i));
+    let svi_pillar = svi.implied_vol_ad(Dual2::from_value(85.0), &sq_d2);
+    for (i, row) in svi_pillar.d2.iter().enumerate() {
+        for (j, &entry) in row.iter().enumerate() {
+            assert!(entry.abs() < 1e-8, "SVI pillar d2[{i}][{j}] = {entry}");
+        }
+    }
+    let svi_off = svi.implied_vol_ad(Dual2::from_value(92.0), &sq_d2);
+    let recal_svi = |dq: [f64; 5]| -> f64 {
+        let mut qs = svi_quotes;
+        for i in 0..5 {
+            qs[i].market_vol += dq[i];
+        }
+        CalibratedSviSmile::calibrate(
+            100.0,
+            1.0,
+            (
+                svi.smile.a,
+                svi.smile.b,
+                svi.smile.rho,
+                svi.smile.m,
+                svi.smile.sigma,
+            ),
+            &qs,
+        )
+        .unwrap()
+        .smile
+        .vol(92.0)
+    };
+    let hs = 1e-5;
+    let s0 = recal_svi([0.0; 5]);
+    for i in 0..5 {
+        let mut ep = [0.0; 5];
+        let mut em = [0.0; 5];
+        ep[i] = hs;
+        em[i] = -hs;
+        let fp = recal_svi(ep);
+        let fm = recal_svi(em);
+        let fd_d1 = (fp - fm) / (2.0 * hs);
+        let fd_d2 = (fp - 2.0 * s0 + fm) / (hs * hs);
+        assert!(
+            (svi_off.d1[i] - fd_d1).abs() < 1e-6,
+            "SVI d1[{i}]: ad={} fd={}",
+            svi_off.d1[i],
+            fd_d1
+        );
+        assert!(
+            (svi_off.d2[i][i] - fd_d2).abs() < 1e-3 * fd_d2.abs().max(1.0),
+            "SVI d2[{i}][{i}]: ad={} fd={}",
+            svi_off.d2[i][i],
+            fd_d2
+        );
+    }
+    let guard_svi = TapeScope::guard_with_hessian();
+    let sq_tv = TapeScope::with_active(|t| {
+        std::array::from_fn::<_, 5, _>(|i| t.input(svi_quotes[i].market_vol))
+    });
+    let svi_tv = svi.implied_vol_ad(ql_ad::TapeVar::from_f64(92.0), &sq_tv);
+    let tape_svi = guard_svi.stop().unwrap();
+    let (_, _, hess_svi) = tape_svi.value_grad_and_hessian(&svi_tv, &sq_tv);
+    for i in 0..5 {
+        for j in 0..5 {
+            assert!(
+                (hess_svi[i][j] - svi_off.d2[i][j]).abs() < 1e-7 * svi_off.d2[i][j].abs().max(1.0),
+                "SVI TapeVar hess[{i}][{j}]={} vs Dual2={}",
+                hess_svi[i][j],
+                svi_off.d2[i][j]
+            );
+        }
+    }
+}

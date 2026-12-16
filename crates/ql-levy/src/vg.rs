@@ -9,21 +9,22 @@ pub struct VarianceGamma<T: Real> {
 impl<T: Real> VarianceGamma<T> {
     /// Validate the VG parameters and the stock's finite first exponential moment.
     pub fn validate_martingale_domain(&self) -> Result<(), &'static str> {
-        if [self.sigma, self.nu, self.theta]
-            .iter()
-            .any(|x| !x.val().is_finite())
-        {
-            return Err("VG parameters must be finite");
-        }
-        if self.sigma.val() < 0.0 || self.nu.val() < 0.0 {
-            return Err("VG requires sigma >= 0 and nu >= 0");
-        }
-        let moment =
-            (T::one() - self.theta * self.nu - self.sigma * self.sigma * self.nu * 0.5).val();
-        if !moment.is_finite() || moment <= 0.0 {
-            return Err("VG martingale requires 1 - theta*nu - sigma^2*nu/2 > 0");
-        }
-        Ok(())
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if [self.sigma, self.nu, self.theta]
+                .iter()
+                .any(|x| !x.all_lanes_finite())
+            {
+                return Err("VG parameters must be finite");
+            }
+            if self.sigma.val() < 0.0 || self.nu.val() < 0.0 {
+                return Err("VG requires sigma >= 0 and nu >= 0");
+            }
+            let moment = T::one() - self.theta * self.nu - self.sigma * self.sigma * self.nu * 0.5;
+            if !moment.all_lanes_finite() || moment.val() <= 0.0 {
+                return Err("VG martingale requires 1 - theta*nu - sigma^2*nu/2 > 0");
+            }
+            Ok(())
+        })
     }
 }
 // -log(1 + nu*c)/nu. The dimensionless switch also covers shifted frequencies.

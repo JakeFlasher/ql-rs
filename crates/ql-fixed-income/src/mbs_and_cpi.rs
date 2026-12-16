@@ -82,6 +82,43 @@ fn cpi_bond_accrual<T: Real>(spec: &CpiBondSpec<T>, i: usize, t: f64) -> f64 {
     })
 }
 
+/// Expand a 1D bracket endpoint from `(start, f_start)` via `step` until `f(x)` crosses zero
+/// (non-negative if `want_nonneg`, else non-positive), bisecting 64 steps on non-finite overflow.
+fn expand_bracket_bound(
+    f: impl Fn(f64) -> f64,
+    (mut x, mut fx): (f64, f64),
+    max_iters: usize,
+    want_nonneg: bool,
+    mut step: impl FnMut(f64) -> Option<f64>,
+) -> (f64, f64) {
+    let ok = |y: f64| y.is_finite() && if want_nonneg { y >= 0.0 } else { y <= 0.0 };
+    for _ in 0..max_iters {
+        if ok(fx) {
+            return (x, fx);
+        }
+        let Some(mut bad) = step(x) else { break };
+        let fnx = f(bad);
+        if fnx.is_finite() {
+            (x, fx) = (bad, fnx);
+            continue;
+        }
+        for _ in 0..64 {
+            let mid = 0.5 * (x + bad);
+            let fm = f(mid);
+            if !fm.is_finite() {
+                bad = mid;
+            } else {
+                (x, fx) = (mid, fm);
+                if ok(fm) {
+                    return (x, fx);
+                }
+            }
+        }
+        break;
+    }
+    (x, fx)
+}
+
 pub fn price_cpi_bond<T: Real>(
     spec: &CpiBondSpec<T>,
     nominal_discount: &impl YieldTermStructure<T>,
@@ -123,43 +160,180 @@ pub fn breakeven_inflation_rate<T: Real>(
     nominal_price: T,
     nominal_discount: &impl YieldTermStructure<T>,
 ) -> T {
-    let t_last = *spec.payment_times.last().unwrap_or(&1.0);
+    if spec.payment_times.is_empty() {
+        return T::zero();
+    }
+    let t_last = *spec.payment_times.last().unwrap();
     if !t_last.is_finite() || t_last <= 0.0 || spec.face_amount.val().abs() <= 1e-14 {
         return T::zero();
     }
-    let target = nominal_price
-        / (spec.face_amount * nominal_discount.discount_factor(t_last)).max_val(T::from_f64(1e-12));
-    let mut pi = target.powf(1.0 / t_last) - T::one();
-    if spec.real_coupon_rate.val().abs() <= 1e-14 {
-        return pi;
+    if !nominal_price.all_lanes_finite()
+        || nominal_price.val() <= 0.0
+        || !spec.face_amount.all_lanes_finite()
+        || !spec.real_coupon_rate.all_lanes_finite()
+    {
+        return T::from_f64(f64::NAN);
     }
-    let discounted_cashflows: Vec<(f64, T)> = spec
-        .payment_times
-        .iter()
-        .enumerate()
-        .map(|(i, &t)| {
-            let acc = cpi_bond_accrual(spec, i, t);
-            let mut real_cf = spec.face_amount * spec.real_coupon_rate * acc;
-            if i + 1 == spec.payment_times.len() {
-                real_cf += spec.face_amount;
-            }
-            (t, real_cf * nominal_discount.discount_factor(t))
-        })
-        .collect();
-    for _ in 0..4 {
+
+    let n = spec.payment_times.len();
+    let mut disc_coupons: Vec<(f64, T)> = Vec::with_capacity(n);
+    let mut disc_principal = T::zero();
+    for (i, &t) in spec.payment_times.iter().enumerate() {
+        if !t.is_finite() || t < 0.0 {
+            return T::from_f64(f64::NAN);
+        }
+        let acc = cpi_bond_accrual(spec, i, t);
+        let df = nominal_discount.discount_factor(t);
+        if !df.all_lanes_finite() || df.val() <= 0.0 {
+            return T::from_f64(f64::NAN);
+        }
+        disc_coupons.push((t, spec.face_amount * spec.real_coupon_rate * acc * df));
+        if i + 1 == n {
+            disc_principal = spec.face_amount * df;
+        }
+    }
+
+    if spec.real_coupon_rate.val().abs() <= 1e-14
+        && !spec.real_coupon_rate.has_nonzero_derivative_lanes()
+    {
+        if spec.deflation_floor && nominal_price.val() < disc_principal.val() {
+            return T::from_f64(f64::NAN);
+        }
+        let target = nominal_price / disc_principal.max_val(T::from_f64(1e-12));
+        return target.powf(1.0 / t_last) - T::one();
+    }
+
+    let eval_pv_t = |pi: T| -> T {
         let one_p_pi = T::one() + pi;
         let mut pv = T::zero();
-        let mut dpv = T::zero();
-        for &(t, discounted_cf) in &discounted_cashflows {
-            let dgrowth = one_p_pi.powf(t - 1.0);
-            let growth = dgrowth * one_p_pi;
-            let dgrowth_t = dgrowth * t;
-            pv += discounted_cf * growth;
-            dpv += discounted_cf * dgrowth_t;
+        for &(t, c) in &disc_coupons {
+            pv += c * one_p_pi.powf(t);
         }
-        pi -= (pv - nominal_price) / dpv.max_val(T::from_f64(1e-12));
+        let p_growth = one_p_pi.powf(t_last);
+        let p_mult = if spec.deflation_floor {
+            p_growth.max_val(T::one())
+        } else {
+            p_growth
+        };
+        pv + disc_principal * p_mult
+    };
+
+    let target_val = nominal_price.val();
+    let eval_scalar = |pi: f64| -> (f64, f64) {
+        let one_p_pi = 1.0 + pi;
+        if one_p_pi <= 0.0 {
+            return (f64::NAN, f64::NAN);
+        }
+        let mut pv = 0.0;
+        let mut dpv = 0.0;
+        for &(t, c) in &disc_coupons {
+            let c0 = c.val();
+            pv += c0 * one_p_pi.powf(t);
+            if t > 0.0 {
+                dpv += c0 * t * one_p_pi.powf(t - 1.0);
+            }
+        }
+        let p0 = disc_principal.val();
+        if spec.deflation_floor && one_p_pi < 1.0 {
+            pv += p0;
+        } else {
+            pv += p0 * one_p_pi.powf(t_last);
+            dpv += p0 * t_last * one_p_pi.powf(t_last - 1.0);
+        }
+        (pv - target_val, dpv)
+    };
+
+    let pole = -1.0_f64;
+    let init_target = target_val / disc_principal.val().max(1e-12);
+    let mut x = if init_target > 0.0 {
+        (init_target.powf(1.0 / t_last) - 1.0).max(-0.5)
+    } else {
+        0.0
+    };
+    let tol = 1e-13 * target_val.max(1.0);
+    let mut root = None;
+    for _ in 0..64 {
+        let (f, df) = eval_scalar(x);
+        if !f.is_finite() || !df.is_finite() {
+            break;
+        }
+        if f.abs() <= tol {
+            root = Some(x);
+            break;
+        }
+        if df.abs() < 1e-15 {
+            break;
+        }
+        let mut xn = x - f / df;
+        if !xn.is_finite() {
+            break;
+        }
+        if xn <= pole {
+            xn = 0.5 * (x + pole);
+            if xn <= pole || xn == x {
+                break;
+            }
+        }
+        if (xn - x).abs() <= 1e-13 * (1.0 + xn.abs()) {
+            let (fc, _) = eval_scalar(xn);
+            if fc.is_finite() && fc.abs() <= 1e-10 * target_val.max(1.0) {
+                root = Some(xn);
+            }
+            break;
+        }
+        x = xn;
     }
-    pi
+
+    let pi_star = match root {
+        Some(r) => r,
+        None => {
+            let f = |pi: f64| eval_scalar(pi).0;
+            let f0 = f(0.0);
+            if !f0.is_finite() {
+                return T::from_f64(f64::NAN);
+            }
+            if f0.abs() <= tol {
+                0.0
+            } else {
+                let (lo, hi, ok) = if f0 > 0.0 {
+                    let (lo, f_lo) = expand_bracket_bound(f, (0.0, f0), 81, false, |x| {
+                        let next = (0.5 * (x + pole)).max(pole + 1e-12);
+                        (next < x).then_some(next)
+                    });
+                    (lo, 0.0, f_lo.is_finite() && f_lo <= 0.0)
+                } else {
+                    let mut step = 0.25_f64;
+                    let (hi, f_hi) = expand_bracket_bound(f, (0.0, f0), 81, true, |x| {
+                        step *= 2.0;
+                        Some(x + step)
+                    });
+                    (0.0, hi, f_hi.is_finite() && f_hi >= 0.0)
+                };
+                if !ok {
+                    return T::from_f64(f64::NAN);
+                }
+                match brent_solve(f, lo, hi, 1e-13, 200) {
+                    Ok(r) if r.is_finite() && r > pole => r,
+                    _ => return T::from_f64(f64::NAN),
+                }
+            }
+        }
+    };
+
+    let one_p_pi = 1.0 + pi_star;
+    let mut f_x = T::zero();
+    let mut f_xx = 0.0_f64;
+    for &(t, c) in &disc_coupons {
+        if t > 0.0 {
+            f_x += c * (t * one_p_pi.powf(t - 1.0));
+            f_xx += c.val() * t * (t - 1.0) * one_p_pi.powf(t - 2.0);
+        }
+    }
+    if !spec.deflation_floor || one_p_pi >= 1.0 {
+        f_x += disc_principal * (t_last * one_p_pi.powf(t_last - 1.0));
+        f_xx += disc_principal.val() * t_last * (t_last - 1.0) * one_p_pi.powf(t_last - 2.0);
+    }
+    ql_ad::ift_lift_1d(pi_star, |z| eval_pv_t(z) - nominal_price, f_x, f_xx)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -355,8 +529,29 @@ pub fn solve_mbs_oas(
     curve: &impl YieldTermStructure<f64>,
     market_price: f64,
 ) -> Result<f64, FixedIncomeError> {
+    if !market_price.is_finite()
+        || market_price <= 0.0
+        || !spec.original_balance.is_finite()
+        || spec.original_balance <= 1e-14
+        || spec.term_months == 0
+    {
+        return Err(FixedIncomeError::InvalidInput);
+    }
     let f = |x: f64| price_agency_mbs(spec, curve, x).0 - market_price;
-    brent_solve(f, -1.0, 1.0, 1e-13, 200).map_err(|_| FixedIncomeError::SolverFailed)
+    let (f_lo0, f_hi0) = (f(-0.5), f(0.5));
+    if !f_lo0.is_finite() || !f_hi0.is_finite() {
+        return Err(FixedIncomeError::SolverFailed);
+    }
+    let (lo, f_lo) = expand_bracket_bound(f, (-0.5, f_lo0), 16, true, |x| {
+        (x > -10.0).then(|| (x * 2.0).max(-10.0))
+    });
+    let (hi, f_hi) = expand_bracket_bound(f, (0.5, f_hi0), 16, false, |x| {
+        (x < 50.0).then(|| (x * 2.0).min(50.0))
+    });
+    if f_lo * f_hi > 0.0 {
+        return Err(FixedIncomeError::SolverFailed);
+    }
+    brent_solve(f, lo, hi, 1e-13, 200).map_err(|_| FixedIncomeError::SolverFailed)
 }
 
 #[derive(Clone, Debug, Copy, PartialEq)]

@@ -504,7 +504,7 @@ impl<T: Real> JumpDistributionSpec<T> {
                 mean_log_jump: mean,
                 std_log_jump: std,
             } => {
-                if !mean.val().is_finite() || !std.val().is_finite() || std.val() < 0.0 {
+                if !mean.all_lanes_finite() || !std.all_lanes_finite() || std.val() < 0.0 {
                     return Err(invalid);
                 }
                 ((mean + std * std * 0.5).exp(), mean * mean + std * std)
@@ -514,10 +514,11 @@ impl<T: Real> JumpDistributionSpec<T> {
                 eta_up: up,
                 eta_down: down,
             } => {
-                if !(0.0..=1.0).contains(&p.val())
-                    || !up.val().is_finite()
+                if !p.all_lanes_finite()
+                    || !(0.0..=1.0).contains(&p.val())
+                    || !up.all_lanes_finite()
                     || up.val() <= 1.0
-                    || !down.val().is_finite()
+                    || !down.all_lanes_finite()
                     || down.val() <= 0.0
                 {
                     return Err(invalid);
@@ -528,9 +529,9 @@ impl<T: Real> JumpDistributionSpec<T> {
                 )
             }
         };
-        if !mean_factor.val().is_finite()
+        if !mean_factor.all_lanes_finite()
             || mean_factor.val() <= 0.0
-            || !second_log_moment.val().is_finite()
+            || !second_log_moment.all_lanes_finite()
         {
             return Err(ConvertibleBondError::NonFiniteValue);
         }
@@ -597,7 +598,7 @@ impl<T: Real> JumpDistributionSpec<T> {
         let shift = (mean_factor / moment).ln();
         for (y, weight) in &mut nodes {
             *y += shift;
-            if !y.val().is_finite() || !weight.val().is_finite() || weight.val() < 0.0 {
+            if !y.all_lanes_finite() || !weight.all_lanes_finite() || weight.val() < 0.0 {
                 return Err(ConvertibleBondError::NonFiniteValue);
             }
         }
@@ -650,7 +651,7 @@ impl<T: Real> ConvertibleJumpOperator<T> {
                 let target = i as isize + offset;
                 let j = target.clamp(0, n as isize - 1) as usize;
                 let scale = (dx * (target - j as isize) as f64).exp();
-                if !scale.val().is_finite() {
+                if !scale.all_lanes_finite() {
                     return Err(ConvertibleBondError::NonFiniteValue);
                 }
                 row.push((j, weight, scale));
@@ -682,7 +683,7 @@ fn validate_jump_convertible<T: Real>(
     s: &JumpDiffusionConvertibleSpec<T>,
 ) -> Result<(), ConvertibleBondError> {
     let invalid = ConvertibleBondError::InvalidInput;
-    if !s.spot.val().is_finite() || s.spot.val() <= 0.0 {
+    if !s.spot.all_lanes_finite() || s.spot.val() <= 0.0 {
         return Err(invalid("spot must be positive and finite"));
     }
     if [
@@ -697,14 +698,15 @@ fn validate_jump_convertible<T: Real>(
     ]
     .into_iter()
     .chain([s.call_price, s.put_price].into_iter().flatten())
-    .any(|v| !v.val().is_finite() || v.val() < 0.0)
+    .any(|v| !v.all_lanes_finite() || v.val() < 0.0)
     {
         return Err(invalid(
             "nonnegative finite volatility, credit, coupon and payoff terms required",
         ));
     }
-    if !s.risk_free_rate.val().is_finite()
-        || !s.dividend_yield.val().is_finite()
+    if !s.risk_free_rate.all_lanes_finite()
+        || !s.dividend_yield.all_lanes_finite()
+        || !s.recovery_rate.all_lanes_finite()
         || !(0.0..=1.0).contains(&s.recovery_rate.val())
     {
         return Err(invalid("finite rates and recovery in [0, 1] required"));
@@ -738,154 +740,173 @@ fn validate_jump_convertible<T: Real>(
 pub fn price_jump_diffusion_convertible_pide<T: Real>(
     spec: &JumpDiffusionConvertibleSpec<T>,
 ) -> Result<JumpDiffusionConvertibleResult<T>, ConvertibleBondError> {
-    validate_jump_convertible(spec)?;
-    let (mean_factor, jump_second_moment) = spec.jump_distribution.moments()?;
-    if spec.maturity == 0.0 {
-        let [total_value, cash_bond_component] =
-            tf_redemption(spec.spot * spec.conversion_ratio, spec.par);
-        if !total_value.val().is_finite() {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        validate_jump_convertible(spec)?;
+        let (mean_factor, jump_second_moment) = spec.jump_distribution.moments()?;
+        if spec.maturity == 0.0 {
+            let [total_value, cash_bond_component] =
+                tf_redemption(spec.spot * spec.conversion_ratio, spec.par);
+            if !total_value.all_lanes_finite() || !cash_bond_component.all_lanes_finite() {
+                return Err(ConvertibleBondError::NonFiniteValue);
+            }
+            return Ok(JumpDiffusionConvertibleResult {
+                total_value,
+                cash_bond_component,
+                equity_component: total_value - cash_bond_component,
+                straight_bond_floor: spec.par,
+                jump_convexity_uplift: T::zero(),
+            });
+        }
+        let variance = spec.volatility * spec.volatility;
+        let carry = spec.risk_free_rate - spec.dividend_yield + spec.jump_to_default_intensity;
+        let drift = carry - variance * 0.5 - spec.jump_intensity * (mean_factor - 1.0);
+        let variance_time = (variance + spec.jump_intensity * jump_second_moment) * spec.maturity;
+        let diffusion_range = if variance_time.val() > 0.0 {
+            variance_time.sqrt() * 6.0
+        } else {
+            T::zero()
+        };
+        let mut xmax = (diffusion_range + drift.abs() * spec.maturity).max_val(T::from_f64(2.0));
+        if spec.par.val() > 0.0 && spec.conversion_ratio.val() > 0.0 {
+            xmax = xmax.max_val((spec.par / (spec.spot * spec.conversion_ratio)).ln().abs() + 1.0);
+        }
+        let n = spec.spot_nodes | 1;
+        // Resolve the hard-call cash/stock indifference point on the mesh when
+        // possible without narrowing the tails, avoiding a sub-grid cash boundary.
+        if let Some(call) = spec
+            .call_price
+            .filter(|c| c.val() > 0.0 && spec.conversion_ratio.val() > 0.0)
+        {
+            let distance = (call / (spec.spot * spec.conversion_ratio)).ln().abs();
+            let cells = (distance / (xmax * 2.0 / (n - 1) as f64)).val().floor();
+            if cells >= 1.0 && cells <= (n / 2) as f64 {
+                xmax = distance * ((n - 1) as f64 / (2.0 * cells));
+            }
+        }
+        let dx = xmax * 2.0 / (n - 1) as f64;
+        if !dx.all_lanes_finite() || dx.val() <= 0.0 || !(xmax * 2.0).exp().all_lanes_finite() {
             return Err(ConvertibleBondError::NonFiniteValue);
         }
-        return Ok(JumpDiffusionConvertibleResult {
-            total_value,
-            cash_bond_component,
-            equity_component: total_value - cash_bond_component,
-            straight_bond_floor: spec.par,
-            jump_convexity_uplift: T::zero(),
-        });
-    }
-    let variance = spec.volatility * spec.volatility;
-    let carry = spec.risk_free_rate - spec.dividend_yield + spec.jump_to_default_intensity;
-    let drift = carry - variance * 0.5 - spec.jump_intensity * (mean_factor - 1.0);
-    let variance_time = (variance + spec.jump_intensity * jump_second_moment) * spec.maturity;
-    let diffusion_range = if variance_time.val() > 0.0 {
-        variance_time.sqrt() * 6.0
-    } else {
-        T::zero()
-    };
-    let mut xmax = (diffusion_range + drift.abs() * spec.maturity).max_val(T::from_f64(2.0));
-    if spec.par.val() > 0.0 && spec.conversion_ratio.val() > 0.0 {
-        xmax = xmax.max_val((spec.par / (spec.spot * spec.conversion_ratio)).ln().abs() + 1.0);
-    }
-    let n = spec.spot_nodes | 1;
-    // Resolve the hard-call cash/stock indifference point on the mesh when
-    // possible without narrowing the tails, avoiding a sub-grid cash boundary.
-    if let Some(call) = spec
-        .call_price
-        .filter(|c| c.val() > 0.0 && spec.conversion_ratio.val() > 0.0)
-    {
-        let distance = (call / (spec.spot * spec.conversion_ratio)).ln().abs();
-        let cells = (distance / (xmax * 2.0 / (n - 1) as f64)).val().floor();
-        if cells >= 1.0 && cells <= (n / 2) as f64 {
-            xmax = distance * ((n - 1) as f64 / (2.0 * cells));
+        let local = [
+            jump_diffusion_stencil(variance, drift, dx),
+            jump_diffusion_stencil(variance, carry - variance * 0.5, dx),
+        ];
+        if local.iter().flatten().any(|a| !a.all_lanes_finite()) {
+            return Err(ConvertibleBondError::NonFiniteValue);
         }
-    }
-    let dx = xmax * 2.0 / (n - 1) as f64;
-    if !dx.val().is_finite() || dx.val() <= 0.0 || !(xmax * 2.0).exp().val().is_finite() {
-        return Err(ConvertibleBondError::NonFiniteValue);
-    }
-    let local = [
-        jump_diffusion_stencil(variance, drift, dx),
-        jump_diffusion_stencil(variance, carry - variance * 0.5, dx),
-    ];
-    if local.iter().flatten().any(|a| !a.val().is_finite()) {
-        return Err(ConvertibleBondError::NonFiniteValue);
-    }
-    // Bound the explicit CN/jump loss by 1/4 of nodal mass. Stability alone
-    // is insufficient for the cash discontinuities created by repeated calls.
-    let outgoing = (-local[0][1]).val().max((-local[1][1]).val()) * 0.5 + spec.jump_intensity.val();
-    let min_steps = (outgoing * spec.maturity * 4.0).ceil();
-    if !min_steps.is_finite() || min_steps >= usize::MAX as f64 {
-        return Err(ConvertibleBondError::NonFiniteValue);
-    }
-    let refinement = ((min_steps / spec.time_steps as f64).ceil() as usize).max(1);
-    let steps = spec
-        .time_steps
-        .checked_mul(refinement)
-        .filter(|&n| n < usize::MAX)
-        .ok_or(ConvertibleBondError::NonFiniteValue)?;
-    let dt = spec.maturity / steps as f64;
-    if dt == 0.0 {
-        return Err(ConvertibleBondError::NonFiniteValue);
-    }
-    let nodes = spec.jump_distribution.quadrature(mean_factor)?;
-    let jumps = ConvertibleJumpOperator::new(&nodes, dx, n)?;
-    let mut coupons = vec![T::zero(); steps + 1];
-    let mut coupon_schedule = Vec::new();
-    // Keep coupon rounding on the user's grid even if stability adds steps.
-    let requested_dt = spec.maturity / spec.time_steps as f64;
-    let mut previous = 0.0;
-    for k in 1..=(spec.maturity * spec.coupon_frequency as f64).ceil() as usize {
-        let time = (k as f64 / spec.coupon_frequency as f64).min(spec.maturity);
-        let step = ((time / requested_dt).round() as usize).clamp(1, spec.time_steps) * refinement;
-        let coupon = spec.par * spec.coupon_rate * (time - previous);
-        coupons[step] += coupon;
-        coupon_schedule.push((T::from_f64(dt * step as f64), coupon));
-        previous = time;
-    }
-    let spots: Vec<T> = (0..n)
-        .map(|i| spec.spot * (-xmax + dx * i as f64).exp())
-        .collect();
-    let hazards: Vec<T> = (0..n)
-        .map(|i| {
-            spec.base_hazard_rate * (spec.hazard_elasticity * (xmax - dx * i as f64)).exp()
-                + spec.jump_to_default_intensity
-        })
-        .collect();
-    if spots.iter().chain(&hazards).any(|x| !x.val().is_finite())
-        || hazards
-            .iter()
-            .any(|&h| !(spec.risk_free_rate + h).val().is_finite())
-    {
-        return Err(ConvertibleBondError::NonFiniteValue);
-    }
-    let solve = |intensity, operator, stencil| {
-        jump_convertible_solve(
-            spec,
-            JumpConvertibleGrid {
-                spots: &spots,
-                hazards: &hazards,
-                coupons: &coupons,
-                coupon_schedule: &coupon_schedule,
-            },
-            stencil,
-            (carry, dt, intensity),
-            operator,
-        )
-    };
-    let [equity_component, cash_bond_component, straight_bond_floor] =
-        solve(spec.jump_intensity, Some(&jumps), local[0])?;
-    // In the pure diffusion, flat-hazard case, evaluate the straight-bond
-    // floor directly from the risky cashflow annuity rather than running a
-    // second three-component PIDE sweep.
-    let no_jump =
-        spec.jump_intensity.val() == 0.0 && !spec.jump_intensity.has_nonzero_derivative_lanes();
-    let baseline = if no_jump {
-        let hazard = spec.base_hazard_rate + spec.jump_to_default_intensity;
-        let risky = spec.risk_free_rate + hazard;
-        let mut floor = spec.par * (-risky * spec.maturity).exp()
-            + hazard * spec.recovery_rate * spec.par * annuity(risky, T::from_f64(spec.maturity));
+        // Bound the explicit CN/jump loss by 1/4 of nodal mass. Stability alone
+        // is insufficient for the cash discontinuities created by repeated calls.
+        let outgoing =
+            (-local[0][1]).val().max((-local[1][1]).val()) * 0.5 + spec.jump_intensity.val();
+        let min_steps = (outgoing * spec.maturity * 4.0).ceil();
+        if !min_steps.is_finite() || min_steps >= usize::MAX as f64 {
+            return Err(ConvertibleBondError::NonFiniteValue);
+        }
+        let refinement = ((min_steps / spec.time_steps as f64).ceil() as usize).max(1);
+        let steps = spec
+            .time_steps
+            .checked_mul(refinement)
+            .filter(|&n| n < usize::MAX)
+            .ok_or(ConvertibleBondError::NonFiniteValue)?;
+        let dt = spec.maturity / steps as f64;
+        if dt == 0.0 {
+            return Err(ConvertibleBondError::NonFiniteValue);
+        }
+        let nodes = spec.jump_distribution.quadrature(mean_factor)?;
+        let jumps = ConvertibleJumpOperator::new(&nodes, dx, n)?;
+        let mut coupons = vec![T::zero(); steps + 1];
+        let mut coupon_schedule = Vec::new();
+        // Keep coupon rounding on the user's grid even if stability adds steps.
+        let requested_dt = spec.maturity / spec.time_steps as f64;
+        let mut previous = 0.0;
         for k in 1..=(spec.maturity * spec.coupon_frequency as f64).ceil() as usize {
             let time = (k as f64 / spec.coupon_frequency as f64).min(spec.maturity);
-            let previous = ((k - 1) as f64 / spec.coupon_frequency as f64).min(spec.maturity);
-            floor += spec.par * spec.coupon_rate * (time - previous) * (-risky * time).exp();
+            let step =
+                ((time / requested_dt).round() as usize).clamp(1, spec.time_steps) * refinement;
+            let coupon = spec.par * spec.coupon_rate * (time - previous);
+            coupons[step] += coupon;
+            coupon_schedule.push((T::from_f64(dt * step as f64), coupon));
+            previous = time;
         }
-        [T::zero(), floor, floor]
-    } else {
-        solve(T::zero(), None, local[1])?
-    };
-    let total_value = equity_component + cash_bond_component;
-    let jump_convexity_uplift = if no_jump {
-        T::zero()
-    } else {
-        total_value - (baseline[0] + baseline[1])
-    };
-    Ok(JumpDiffusionConvertibleResult {
-        total_value,
-        cash_bond_component,
-        equity_component,
-        straight_bond_floor,
-        jump_convexity_uplift,
+        let spots: Vec<T> = (0..n)
+            .map(|i| spec.spot * (-xmax + dx * i as f64).exp())
+            .collect();
+        let hazards: Vec<T> = (0..n)
+            .map(|i| {
+                spec.base_hazard_rate * (spec.hazard_elasticity * (xmax - dx * i as f64)).exp()
+                    + spec.jump_to_default_intensity
+            })
+            .collect();
+        if spots.iter().chain(&hazards).any(|x| !x.all_lanes_finite())
+            || hazards
+                .iter()
+                .any(|&h| !(spec.risk_free_rate + h).all_lanes_finite())
+        {
+            return Err(ConvertibleBondError::NonFiniteValue);
+        }
+        let solve = |intensity, operator, stencil| {
+            jump_convertible_solve(
+                spec,
+                JumpConvertibleGrid {
+                    spots: &spots,
+                    hazards: &hazards,
+                    coupons: &coupons,
+                    coupon_schedule: &coupon_schedule,
+                },
+                stencil,
+                (carry, dt, intensity),
+                operator,
+            )
+        };
+        let [equity_component, cash_bond_component, straight_bond_floor] =
+            solve(spec.jump_intensity, Some(&jumps), local[0])?;
+        // In the pure diffusion, flat-hazard case, evaluate the straight-bond
+        // floor directly from the risky cashflow annuity rather than running a
+        // second three-component PIDE sweep.
+        let no_jump =
+            spec.jump_intensity.val() == 0.0 && !spec.jump_intensity.has_nonzero_derivative_lanes();
+        let baseline = if no_jump {
+            let hazard = spec.base_hazard_rate + spec.jump_to_default_intensity;
+            let risky = spec.risk_free_rate + hazard;
+            let mut floor = spec.par * (-risky * spec.maturity).exp()
+                + hazard
+                    * spec.recovery_rate
+                    * spec.par
+                    * annuity(risky, T::from_f64(spec.maturity));
+            for k in 1..=(spec.maturity * spec.coupon_frequency as f64).ceil() as usize {
+                let time = (k as f64 / spec.coupon_frequency as f64).min(spec.maturity);
+                let previous = ((k - 1) as f64 / spec.coupon_frequency as f64).min(spec.maturity);
+                floor += spec.par * spec.coupon_rate * (time - previous) * (-risky * time).exp();
+            }
+            [T::zero(), floor, floor]
+        } else {
+            solve(T::zero(), None, local[1])?
+        };
+        let total_value = equity_component + cash_bond_component;
+        let jump_convexity_uplift = if no_jump {
+            T::zero()
+        } else {
+            total_value - (baseline[0] + baseline[1])
+        };
+        if ![
+            total_value,
+            cash_bond_component,
+            equity_component,
+            straight_bond_floor,
+            jump_convexity_uplift,
+        ]
+        .iter()
+        .all(|v| v.all_lanes_finite())
+        {
+            return Err(ConvertibleBondError::NonFiniteValue);
+        }
+        Ok(JumpDiffusionConvertibleResult {
+            total_value,
+            cash_bond_component,
+            equity_component,
+            straight_bond_floor,
+            jump_convexity_uplift,
+        })
     })
 }
 
@@ -918,7 +939,7 @@ fn jump_convertible_solve<T: Real>(
 
     let n = spots.len();
     let steps = coupons.len() - 1;
-    if stencil.iter().any(|&x| !(x * dt).val().is_finite()) {
+    if stencil.iter().any(|&x| !(x * dt).all_lanes_finite()) {
         return Err(ConvertibleBondError::NonFiniteValue);
     }
     let mut values: Vec<[T; 3]> = spots
@@ -1054,7 +1075,7 @@ fn jump_convertible_solve<T: Real>(
                     }
                 }
                 *value = [total - bond, bond, value[2]];
-                if value.iter().any(|v| !v.val().is_finite()) {
+                if value.iter().any(|v| !v.all_lanes_finite()) {
                     return Err(ConvertibleBondError::NonFiniteValue);
                 }
             }

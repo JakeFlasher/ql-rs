@@ -367,7 +367,7 @@ fn poisson_binomial_and_modified_bessel_match_quantlib_suites_and_ad() {
     }
 
     // Exact Wronskian identity: I_nu(x) K_{nu+1}(x) + I_{nu+1}(x) K_nu(x) = 1 / x, plus Dual2 ODE check!
-    for (nu, x0) in [(0.75, 2.4), (2.0, 5.5), (1.3, 15.0)] {
+    for (nu, x0) in [(0.75, 2.4), (2.0, 5.5), (1.3, 15.0), (2.0, 1.5), (0.3, 0.5)] {
         let wronskian = modified_bessel_i(nu, x0) * modified_bessel_k(nu + 1.0, x0)
             + modified_bessel_i(nu + 1.0, x0) * modified_bessel_k(nu, x0);
         assert_close(wronskian, 1.0 / x0, 1e-12, "Bessel Wronskian");
@@ -384,6 +384,63 @@ fn poisson_binomial_and_modified_bessel_match_quantlib_suites_and_ad() {
             );
         }
     }
+
+    // Large integer/non-integer orders and smoothness across integer orders for 0 < x < 2.
+    let k101 = modified_bessel_k(101.0, 1.5_f64);
+    let k101_ref = 1.929_048_822_664_494e170_f64;
+    assert!(
+        ((k101 - k101_ref) / k101_ref).abs() < 1e-12,
+        "K_101(1.5): got {k101:e}, expected {k101_ref:e}"
+    );
+    let k101_w = modified_bessel_k_exp_weighted(101.0, 1.5_f64);
+    assert!(((k101_w - k101_ref * (-1.5_f64).exp()) / (k101_ref * (-1.5_f64).exp())).abs() < 1e-12);
+
+    let k175 = modified_bessel_k(175.5, 1.5_f64);
+    assert!(
+        k175.is_infinite() && k175.is_sign_positive(),
+        "K_175.5(1.5) should overflow to +inf, got {k175}"
+    );
+
+    let k2 = modified_bessel_k(2.0, 1.5_f64);
+    let k2_a = modified_bessel_k(2.0 + 0.5e-8, 1.5_f64);
+    let k2_b = modified_bessel_k(2.0 + 2.0e-8, 1.5_f64);
+    let slope_a = (k2_a - k2) / 0.5e-8;
+    let slope_b = (k2_b - k2) / 2.0e-8;
+    assert!(
+        ((slope_a - slope_b) / slope_b).abs() < 1e-5,
+        "K_nu(1.5) must be smooth across nu = 2.0: slope_a={slope_a}, slope_b={slope_b}"
+    );
+
+    // Large-order, large-x Temme recurrence rescaling avoids intermediate overflow * underflow NaN.
+    for (nu, x, expected) in [
+        (1200.0_f64, 800.0_f64, 6.683_863_362_209_216e-6_f64),
+        (1500.0_f64, 800.0_f64, 1.871_598_682_931_527e163_f64),
+        (1100.0_f64, 720.0_f64, 4.557_221_329_072_375e5_f64),
+    ] {
+        let got = modified_bessel_k(nu, x);
+        assert!(
+            got.is_finite() && ((got - expected) / expected).abs() < 1e-11,
+            "K_{nu}({x}): got {got:e}, expected {expected:e}"
+        );
+    }
+    let kw_900 = modified_bessel_k_exp_weighted(900.0, 400.0_f64);
+    let kw_900_ref = 1.136_784_798_336_369_4e3_f64;
+    assert!(
+        kw_900.is_finite() && ((kw_900 - kw_900_ref) / kw_900_ref).abs() < 1e-11,
+        "exp(-400) K_900(400): got {kw_900:e}, expected {kw_900_ref:e}"
+    );
+
+    // Deep lower tail of binomial_cdf must not underflow to 0.0 via 1 - I_p(a, b).
+    let bin_tail = binomial_cdf(10, 100, ql_ad::Dual::<1>::variable(0.5, 0));
+    let expected_cdf: f64 = (0..=10).map(|j| binomial_pmf(j, 100, 0.5)).sum();
+    assert!(
+        ((bin_tail.val - expected_cdf) / expected_cdf).abs() < 1e-12,
+        "binomial_cdf(10, 100, 0.5) got {:e}, expected {:e}",
+        bin_tail.val,
+        expected_cdf
+    );
+    assert!((expected_cdf - 1.531_645_087_718_992_6e-17).abs() < 1e-30);
+    assert!(bin_tail.d[0] < -2.0e-15 && bin_tail.d[0].is_finite());
 }
 
 #[test]

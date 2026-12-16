@@ -158,23 +158,30 @@ fn black_std<T: Real>(opt: OptionType, f: T, k: T, sd: T) -> T {
     }
     black76_undiscounted(f, k, sd, T::one(), opt.is_call())
 }
-fn step_payoff<T: Real>(s: f64, cash: T) -> T {
+fn step_payoff<T: Real>(diff: T, opt: OptionType, cash: T, sd: Option<T>) -> Res<T> {
+    let s = diff.val() * opt_sign(opt);
     if s > 0.0 {
-        cash
+        Ok(cash)
     } else if s < 0.0 {
-        T::zero()
+        Ok(T::zero())
+    } else if diff.has_nonzero_derivative_lanes()
+        || sd.is_some_and(|v| v.has_nonzero_derivative_lanes())
+    {
+        Err(NumericalFailure(
+            "unidentified AD sensitivity at deterministic digital strike",
+        ))
     } else {
-        cash * 0.5
+        Ok(cash * 0.5)
     }
 }
-fn digital_std<T: Real>(opt: OptionType, f: T, k: T, sd: T, cash: T) -> T {
+fn digital_std<T: Real>(opt: OptionType, f: T, k: T, sd: T, cash: T) -> Res<T> {
     if k.val() <= 0.0 {
-        return if opt.is_call() { cash } else { T::zero() };
+        return Ok(if opt.is_call() { cash } else { T::zero() });
     }
     if sd.val() <= 1e-15 {
-        return step_payoff((f - k).val() * opt_sign(opt), cash);
+        return step_payoff(f - k, opt, cash, Some(sd));
     }
-    cash * (((f / k).ln() / sd - sd * 0.5) * opt_sign(opt)).norm_cdf()
+    Ok(cash * (((f / k).ln() / sd - sd * 0.5) * opt_sign(opt)).norm_cdf())
 }
 
 /// PSD lower-triangular Cholesky `L` (`L L^T = C`), zeroing rank-deficient pivots cleanly.
@@ -190,6 +197,11 @@ fn cholesky_psd<T: Real>(cov: &[T], m: usize) -> Res<Vec<T>> {
             return Err(InvalidMarket("covariance matrix is not PSD"));
         }
         if diag.val() <= zero_tol {
+            if diag.has_nonzero_derivative_lanes() {
+                return Err(NumericalFailure(
+                    "unidentified AD sensitivity at rank-deficient Cholesky pivot",
+                ));
+            }
             continue;
         }
         let ljj = diag.sqrt();
@@ -581,7 +593,7 @@ fn simulate_apo_mc<T: Real>(
     let drift: Vec<T> = (0..m).map(|i| -cov[i * m + i] * 0.5).collect();
     let rng = PhiloxRng::new(cfg.seed);
     let mut z_buf = vec![0.0_f64; m];
-    let eval = |zv: &[f64], sgn: f64| -> (T, bool) {
+    let eval = |zv: &[f64], sgn: f64| -> Res<(T, bool)> {
         let (mut avg_fut, mut ko) = (T::zero(), false);
         for i in 0..m {
             let shock = (0..=i).fold(drift[i], |s, p| s + chol[i * m + p] * (sgn * zv[p]));
@@ -590,9 +602,9 @@ fn simulate_apo_mc<T: Real>(
             avg_fut += px * sp.live[i].weight;
         }
         if ko {
-            (apo.barrier.map_or(T::zero(), |b| b.rebate), true)
+            Ok((apo.barrier.map_or(T::zero(), |b| b.rebate), true))
         } else {
-            (apo.unit_payoff(sp.accrued + avg_fut), false)
+            Ok((apo.unit_payoff(sp.accrued + avg_fut)?, false))
         }
     };
     let n_draws = if cfg.antithetic {
@@ -605,9 +617,9 @@ fn simulate_apo_mc<T: Real>(
         for (b, chunk) in z_buf.chunks_mut(4).enumerate() {
             chunk.copy_from_slice(&rng.normal4(draw as u64, b as u32)[..chunk.len()]);
         }
-        let (p1, k1) = eval(&z_buf, 1.0);
+        let (p1, k1) = eval(&z_buf, 1.0)?;
         let (sample, kh, pe) = if cfg.antithetic {
-            let (p2, k2) = eval(&z_buf, -1.0);
+            let (p2, k2) = eval(&z_buf, -1.0)?;
             ((p1 + p2) * 0.5, usize::from(k1) + usize::from(k2), 2)
         } else {
             (p1, usize::from(k1), 1)
@@ -687,27 +699,27 @@ impl<T: Real> DatedCommodityApo<T> {
         &self.fixings
     }
 
-    fn unit_payoff(&self, total_avg: T) -> T {
+    fn unit_payoff(&self, total_avg: T) -> Res<T> {
         let diff = self.gearing * total_avg + self.spread - self.strike;
         match self.payoff {
             CommodityApoPayoff::Vanilla { floor, cap } => {
                 let raw = intrinsic(self.option_type, diff);
                 let v = floor.map_or(raw, |fl| raw.max_val(fl));
-                cap.map_or(v, |cp| v.min_val(cp))
+                Ok(cap.map_or(v, |cp| v.min_val(cp)))
             }
             CommodityApoPayoff::CashOrNothing { cash_payout } => {
-                step_payoff(diff.val() * opt_sign(self.option_type), cash_payout)
+                step_payoff(diff, self.option_type, cash_payout, None)
             }
         }
     }
 
-    fn trivial_unit(&self, sp: &SeasonedSplit<T>) -> Option<T> {
+    fn trivial_unit(&self, sp: &SeasonedSplit<T>) -> Res<Option<T>> {
         if sp.knocked_out {
-            Some(self.barrier.map_or(T::zero(), |b| b.rebate))
+            Ok(Some(self.barrier.map_or(T::zero(), |b| b.rebate)))
         } else if sp.live.is_empty() {
-            Some(self.unit_payoff(sp.accrued))
+            Ok(Some(self.unit_payoff(sp.accrued)?))
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -749,7 +761,7 @@ impl<T: Real> DatedCommodityApo<T> {
             let k_eff = base_k - sp.accrued;
             let (unit, m1, m2, sd, eff_vol) = if self.payment_date < as_of {
                 (z, z, z, z, z)
-            } else if let Some(u) = self.trivial_unit(&sp) {
+            } else if let Some(u) = self.trivial_unit(&sp)? {
                 (u, m1_raw, m1_raw * m1_raw, z, z)
             } else {
                 if self.barrier.is_some() {
@@ -769,7 +781,7 @@ impl<T: Real> DatedCommodityApo<T> {
                         fl0 + g * black_std(opt, m1, k1, sd) - cap_sub
                     }
                     CommodityApoPayoff::CashOrNothing { cash_payout } => {
-                        digital_std(self.option_type, m1, k_eff, sd, cash_payout)
+                        digital_std(self.option_type, m1, k_eff, sd, cash_payout)?
                     }
                 };
                 (u, m1, m2, sd, ev)
@@ -808,7 +820,7 @@ impl<T: Real> DatedCommodityApo<T> {
             let (df, base_k, sp, m1) = self.prepare_apo(as_of, dc, disc, model)?;
             let (unit, se_u, ko_p, n_paths) = if self.payment_date < as_of {
                 (T::zero(), 0.0, 0.0, 0)
-            } else if let Some(u) = self.trivial_unit(&sp) {
+            } else if let Some(u) = self.trivial_unit(&sp)? {
                 (u, 0.0, f64::from(sp.knocked_out), 0)
             } else {
                 let cov = live_covariance(&sp.live, self.fixings.len(), model)?;

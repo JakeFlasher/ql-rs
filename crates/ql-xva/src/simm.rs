@@ -44,20 +44,39 @@ pub fn compute_isda_simm_6_risk_classes<T: Real>(class_margins: &[T; 6]) -> T {
             f64::INFINITY
         });
     }
+    let any_nonfinite_lanes = class_margins.iter().any(|x| !x.all_lanes_finite());
     let scale = class_margins
         .iter()
         .fold(0.0_f64, |s, x| s.max(x.val().abs()));
-    if scale == 0.0 {
+    if scale == 0.0
+        && !any_nonfinite_lanes
+        && !class_margins
+            .iter()
+            .any(|x| x.has_nonzero_derivative_lanes())
+    {
         return T::zero();
     }
-    let u = class_margins.map(|x| x / scale);
+    let u = if scale == 0.0 {
+        *class_margins
+    } else {
+        class_margins.map(|x| x / scale)
+    };
     let mut total = T::zero();
     for i in 0..6 {
         for j in 0..6 {
             total += T::from_f64(SIMM_PSI[i][j]) * u[i] * u[j];
         }
     }
-    total.max_val(T::zero()).sqrt() * scale
+    let out = if scale == 0.0 {
+        total.max_val(T::zero()).sqrt()
+    } else {
+        total.max_val(T::zero()).sqrt() * scale
+    };
+    if any_nonfinite_lanes && out.all_lanes_finite() {
+        T::from_f64(f64::NAN)
+    } else {
+        out
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimmBucket<T: Real> {
@@ -1150,6 +1169,15 @@ pub fn try_compute_isda_simm<T: Real>(
                 / ratios[i].max_val(ratios[j])
         })?;
         kink |= kink_b;
+        kink |= (0..n).any(|i| {
+            (i + 1..n).any(|j| {
+                b.intra_corr[i][j] != 0.0
+                    && weighted[i].val() != 0.0
+                    && weighted[j].val() != 0.0
+                    && ratios[i].val() > 1.0
+                    && ratios[i].val() == ratios[j].val()
+            })
+        });
         let sum = weighted.iter().copied().fold(T::zero(), |a, x| a + x);
         if !sum.all_lanes_finite() {
             return Err(E::Numerical("SIMM sum".into()));

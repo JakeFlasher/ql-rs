@@ -230,63 +230,65 @@ fn solve(m: &Market<Dual<1>>, rr: f64, mut mean: f64) -> Result<(f64, f64), Clar
 pub fn try_calibrate_clark_fx_delta_smile<T: Real>(
     s: &Input<T>,
 ) -> Result<Report<T>, ClarkSmileError> {
-    let market = Market::new(s)?;
-    let primal = market.primal();
-    let ms = s.atm_vol + s.market_strangle_25d;
-    let (mut mean, mut progress, mut step) = (ms.val(), 0.0_f64, 1.0_f64);
-    let mut result = None;
-    for _ in 0..64 {
-        let target = (progress + step).min(1.);
-        match solve(&primal, s.rr_25d.val() * target, mean) {
-            Ok((r, deriv)) => {
-                if target == 1. {
-                    result = Some((r, deriv));
-                    break;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let market = Market::new(s)?;
+        let primal = market.primal();
+        let ms = s.atm_vol + s.market_strangle_25d;
+        let (mut mean, mut progress, mut step) = (ms.val(), 0.0_f64, 1.0_f64);
+        let mut result = None;
+        for _ in 0..64 {
+            let target = (progress + step).min(1.);
+            match solve(&primal, s.rr_25d.val() * target, mean) {
+                Ok((r, deriv)) => {
+                    if target == 1. {
+                        result = Some((r, deriv));
+                        break;
+                    }
+                    mean = r;
+                    progress = target;
+                    step *= 2.;
                 }
-                mean = r;
-                progress = target;
-                step *= 2.;
-            }
-            Err(e) => {
-                step *= 0.5;
-                if progress + step == progress {
-                    return Err(e);
+                Err(e) => {
+                    step *= 0.5;
+                    if progress + step == progress {
+                        return Err(e);
+                    }
                 }
             }
         }
-    }
-    let (root, slope) = result.ok_or(ClarkSmileError::NoConvergence)?;
-    let mut fitted = T::from_f64(root);
-    // The fixed-slope Newton map has zero derivative in the iterate at the root.
-    // Two jet corrections recover implicit delta and Hessian, including moving knots.
-    for _ in 0..2 {
-        fitted -= market.residual(fitted, s.rr_25d)? / slope;
-    }
-    let w = market.wings(fitted, s.rr_25d)?;
-    if market.cost_error(&w)?.val().abs() > 5e-13 {
-        return Err(ClarkSmileError::NoConvergence);
-    }
-    let qvol = market.vol(&w, s.query_strike)?;
-    let price = black76_price(market.f, s.query_strike, qvol, s.expiry, market.dd, true);
-    let delta = market
-        .calc(qvol, FxOptionSide::Call)?
-        .delta_from_strike(s.query_strike)?;
-    let diff = ms - fitted;
-    let bf = s.market_strangle_25d - diff;
-    if ![price, bf, diff].into_iter().all(|x| x.all_lanes_finite()) || price.val() < 0. {
-        return Err(ClarkSmileError::InvalidSmile);
-    }
-    Ok(Report {
-        k_atm_dns: market.katm,
-        k_25d_put_ms: market.kp,
-        k_25d_call_ms: market.kc,
-        k_25d_put_smile: w.put,
-        k_25d_call_smile: w.call,
-        calibrated_smile_bf_25d: bf,
-        strangle_convexity_spread: diff,
-        query_implied_vol: qvol,
-        query_call_price: price,
-        query_premium_adjusted_delta: delta,
+        let (root, slope) = result.ok_or(ClarkSmileError::NoConvergence)?;
+        let mut fitted = T::from_f64(root);
+        // The fixed-slope Newton map has zero derivative in the iterate at the root.
+        // Two jet corrections recover implicit delta and Hessian, including moving knots.
+        for _ in 0..2 {
+            fitted -= market.residual(fitted, s.rr_25d)? / slope;
+        }
+        let w = market.wings(fitted, s.rr_25d)?;
+        if market.cost_error(&w)?.val().abs() > 5e-13 {
+            return Err(ClarkSmileError::NoConvergence);
+        }
+        let qvol = market.vol(&w, s.query_strike)?;
+        let price = black76_price(market.f, s.query_strike, qvol, s.expiry, market.dd, true);
+        let delta = market
+            .calc(qvol, FxOptionSide::Call)?
+            .delta_from_strike(s.query_strike)?;
+        let diff = ms - fitted;
+        let bf = s.market_strangle_25d - diff;
+        if ![price, bf, diff].into_iter().all(|x| x.all_lanes_finite()) || price.val() < 0. {
+            return Err(ClarkSmileError::InvalidSmile);
+        }
+        Ok(Report {
+            k_atm_dns: market.katm,
+            k_25d_put_ms: market.kp,
+            k_25d_call_ms: market.kc,
+            k_25d_put_smile: w.put,
+            k_25d_call_smile: w.call,
+            calibrated_smile_bf_25d: bf,
+            strangle_convexity_spread: diff,
+            query_implied_vol: qvol,
+            query_call_price: price,
+            query_premium_adjusted_delta: delta,
+        })
     })
 }
 pub(crate) fn invalid_report<T: Real>() -> Report<T> {

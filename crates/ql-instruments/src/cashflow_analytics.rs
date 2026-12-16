@@ -100,23 +100,25 @@ pub fn cashflows_npv_with_z_spread<T: Real, C: YieldTermStructure<T> + ?Sized>(
     compounding: Compounding,
     dates: SwapValuationDates,
 ) -> Result<T, CashflowAnalyticsError> {
-    let ref_date = base_curve.reference_date();
-    if !dates.valid(ref_date, ref_date) {
-        return Err(CashflowAnalyticsError::InvalidDates);
-    }
-    validate_flows(flows)?;
-    let spreaded = ZeroSpreadedCurve::try_new(base_curve, z_spread, compounding)?;
-    let disc = CashflowDiscount::new(&spreaded, curve_clock, dates.npv_date)?;
-    let mut total = T::zero();
-    for flow in flows {
-        if is_entitled(flow, dates) {
-            total += flow.amount * disc.at(flow.payment_date)?;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let ref_date = base_curve.reference_date();
+        if !dates.valid(ref_date, ref_date) {
+            return Err(CashflowAnalyticsError::InvalidDates);
         }
-    }
-    total
-        .all_lanes_finite()
-        .then_some(total)
-        .ok_or(CashflowAnalyticsError::NonFinite)
+        validate_flows(flows)?;
+        let spreaded = ZeroSpreadedCurve::try_new(base_curve, z_spread, compounding)?;
+        let disc = CashflowDiscount::new(&spreaded, curve_clock, dates.npv_date)?;
+        let mut total = T::zero();
+        for flow in flows {
+            if is_entitled(flow, dates) {
+                total += flow.amount * disc.at(flow.payment_date)?;
+            }
+        }
+        total
+            .all_lanes_finite()
+            .then_some(total)
+            .ok_or(CashflowAnalyticsError::NonFinite)
+    })
 }
 
 #[inline]
@@ -458,20 +460,22 @@ pub fn basis_point_value<T: Real>(
     npv_date: Date,
     include_settlement_flows: bool,
 ) -> Result<T, CashflowAnalyticsError> {
-    if flows.is_empty() {
-        return Ok(T::zero());
-    }
-    let (_, d1, d2) = yield_npv_and_derivs(
-        flows,
-        yield_rate,
-        settlement,
-        npv_date,
-        include_settlement_flows,
-    )?;
-    let bpv = d1 * 1e-4 + d2 * (0.5 * 1e-8);
-    bpv.all_lanes_finite()
-        .then_some(bpv)
-        .ok_or(CashflowAnalyticsError::NonFinite)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if flows.is_empty() {
+            return Ok(T::zero());
+        }
+        let (_, d1, d2) = yield_npv_and_derivs(
+            flows,
+            yield_rate,
+            settlement,
+            npv_date,
+            include_settlement_flows,
+        )?;
+        let bpv = d1 * 1e-4 + d2 * (0.5 * 1e-8);
+        bpv.all_lanes_finite()
+            .then_some(bpv)
+            .ok_or(CashflowAnalyticsError::NonFinite)
+    })
 }
 
 /// Yield change for a +0.01 currency NPV change (`0.01 / (dP/dy)`),
@@ -483,23 +487,25 @@ pub fn yield_value_basis_point<T: Real>(
     npv_date: Date,
     include_settlement_flows: bool,
 ) -> Result<T, CashflowAnalyticsError> {
-    if flows.is_empty() {
-        return Ok(T::zero());
-    }
-    let (_, d1, _) = yield_npv_and_derivs(
-        flows,
-        yield_rate,
-        settlement,
-        npv_date,
-        include_settlement_flows,
-    )?;
-    if d1.val() == 0.0 {
-        return Err(CashflowAnalyticsError::ZeroSlope);
-    }
-    let yvbp = T::from_f64(0.01) / d1;
-    yvbp.all_lanes_finite()
-        .then_some(yvbp)
-        .ok_or(CashflowAnalyticsError::NonFinite)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if flows.is_empty() {
+            return Ok(T::zero());
+        }
+        let (_, d1, _) = yield_npv_and_derivs(
+            flows,
+            yield_rate,
+            settlement,
+            npv_date,
+            include_settlement_flows,
+        )?;
+        if d1.val() == 0.0 {
+            return Err(CashflowAnalyticsError::ZeroSlope);
+        }
+        let yvbp = T::from_f64(0.01) / d1;
+        yvbp.all_lanes_finite()
+            .then_some(yvbp)
+            .ok_or(CashflowAnalyticsError::NonFinite)
+    })
 }
 
 impl DatedFixedBond {
@@ -527,21 +533,23 @@ impl DatedFixedBond {
         z_spread: T,
         compounding: Compounding,
     ) -> Result<T, CashflowAnalyticsError> {
-        let face = self.outstanding_face(settlement)?;
-        let flows = self.flows_as::<T>(settlement);
-        let pv = cashflows_npv_with_z_spread(
-            &flows,
-            discount,
-            discount_clock,
-            z_spread,
-            compounding,
-            SwapValuationDates::at(settlement),
-        )?;
-        let dirty = pv * (100.0 / face);
-        dirty
-            .all_lanes_finite()
-            .then_some(dirty)
-            .ok_or(CashflowAnalyticsError::NonFinite)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let face = self.outstanding_face(settlement)?;
+            let flows = self.flows_as::<T>(settlement);
+            let pv = cashflows_npv_with_z_spread(
+                &flows,
+                discount,
+                discount_clock,
+                z_spread,
+                compounding,
+                SwapValuationDates::at(settlement),
+            )?;
+            let dirty = pv * (100.0 / face);
+            dirty
+                .all_lanes_finite()
+                .then_some(dirty)
+                .ok_or(CashflowAnalyticsError::NonFinite)
+        })
     }
 
     /// Clean price per 100 remaining face on `settlement` under a zero-spreaded curve,
@@ -554,18 +562,20 @@ impl DatedFixedBond {
         z_spread: T,
         compounding: Compounding,
     ) -> Result<T, CashflowAnalyticsError> {
-        let dirty = self.dirty_price_with_z_spread(
-            settlement,
-            discount,
-            discount_clock,
-            z_spread,
-            compounding,
-        )?;
-        let clean = dirty - self.accrued_per_100(settlement)?;
-        clean
-            .all_lanes_finite()
-            .then_some(clean)
-            .ok_or(CashflowAnalyticsError::NonFinite)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let dirty = self.dirty_price_with_z_spread(
+                settlement,
+                discount,
+                discount_clock,
+                z_spread,
+                compounding,
+            )?;
+            let clean = dirty - self.accrued_per_100(settlement)?;
+            clean
+                .all_lanes_finite()
+                .then_some(clean)
+                .ok_or(CashflowAnalyticsError::NonFinite)
+        })
     }
 
     /// Constant zero spread `z` over `discount` reproducing the quoted clean or dirty price
@@ -578,27 +588,29 @@ impl DatedFixedBond {
         discount_clock: &DayCounter,
         compounding: Compounding,
     ) -> Result<T, CashflowAnalyticsError> {
-        let face = self.outstanding_face(settlement)?;
-        let dirty = match price {
-            DatedBondPrice::Clean(p) => p + self.accrued_per_100(settlement)?,
-            DatedBondPrice::Dirty(p) => p,
-        };
-        if !dirty.all_lanes_finite() {
-            return Err(CashflowAnalyticsError::NonFinite);
-        }
-        if dirty.val() <= 0.0 {
-            return Err(CashflowAnalyticsError::InvalidTarget);
-        }
-        let target_npv = dirty * (face / 100.0);
-        let flows = self.flows_as::<T>(settlement);
-        solve_z_spread(
-            &flows,
-            target_npv,
-            discount,
-            discount_clock,
-            compounding,
-            SwapValuationDates::at(settlement),
-        )
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let face = self.outstanding_face(settlement)?;
+            let dirty = match price {
+                DatedBondPrice::Clean(p) => p + self.accrued_per_100(settlement)?,
+                DatedBondPrice::Dirty(p) => p,
+            };
+            if !dirty.all_lanes_finite() {
+                return Err(CashflowAnalyticsError::NonFinite);
+            }
+            if dirty.val() <= 0.0 {
+                return Err(CashflowAnalyticsError::InvalidTarget);
+            }
+            let target_npv = dirty * (face / 100.0);
+            let flows = self.flows_as::<T>(settlement);
+            solve_z_spread(
+                &flows,
+                target_npv,
+                discount,
+                discount_clock,
+                compounding,
+                SwapValuationDates::at(settlement),
+            )
+        })
     }
 
     /// Currency basis-point value at `settlement` for a +1 bp yield shift,
@@ -608,9 +620,11 @@ impl DatedFixedBond {
         settlement: Date,
         rate: &InterestRate<T>,
     ) -> Result<T, CashflowAnalyticsError> {
-        let _ = self.outstanding_face(settlement)?;
-        let flows = self.flows_as::<T>(settlement);
-        basis_point_value(&flows, rate, settlement, settlement, false)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let _ = self.outstanding_face(settlement)?;
+            let flows = self.flows_as::<T>(settlement);
+            basis_point_value(&flows, rate, settlement, settlement, false)
+        })
     }
 
     /// Yield change per +0.01 currency NPV shift at `settlement`,
@@ -620,8 +634,10 @@ impl DatedFixedBond {
         settlement: Date,
         rate: &InterestRate<T>,
     ) -> Result<T, CashflowAnalyticsError> {
-        let _ = self.outstanding_face(settlement)?;
-        let flows = self.flows_as::<T>(settlement);
-        yield_value_basis_point(&flows, rate, settlement, settlement, false)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let _ = self.outstanding_face(settlement)?;
+            let flows = self.flows_as::<T>(settlement);
+            yield_value_basis_point(&flows, rate, settlement, settlement, false)
+        })
     }
 }

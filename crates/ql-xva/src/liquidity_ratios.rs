@@ -126,6 +126,10 @@ fn validate_cap<T: Real>(x: T, name: &'static str) -> Result<(), LiquidityRatioE
 
 /// Evaluate the checked Basel LCR.
 pub fn try_evaluate_lcr<T: Real>(s: &LcrSpec<T>) -> Result<LcrReport<T>, LiquidityRatioError> {
+    ql_ad::TapeScope::rollback_on_err(|| try_evaluate_lcr_inner(s))
+}
+
+fn try_evaluate_lcr_inner<T: Real>(s: &LcrSpec<T>) -> Result<LcrReport<T>, LiquidityRatioError> {
     for (value, name) in [
         (s.hqla.level1, "level1"),
         (s.hqla.level2a, "level2a"),
@@ -234,6 +238,10 @@ pub struct NsfrReport<T: Real = f64> {
 /// classification factors.  This keeps national implementation choices out of
 /// the engine while preserving the regulatory 100% floor by default in tests.
 pub fn try_evaluate_nsfr<T: Real>(s: &NsfrSpec<T>) -> Result<NsfrReport<T>, LiquidityRatioError> {
+    ql_ad::TapeScope::rollback_on_err(|| try_evaluate_nsfr_inner(s))
+}
+
+fn try_evaluate_nsfr_inner<T: Real>(s: &NsfrSpec<T>) -> Result<NsfrReport<T>, LiquidityRatioError> {
     if !s.floor.all_lanes_finite() || s.floor.val() < 0.0 {
         return Err(LiquidityRatioError::InvalidFloor);
     }

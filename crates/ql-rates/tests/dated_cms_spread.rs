@@ -472,3 +472,55 @@ fn fixed_coupon_or_detached_right_does_not_resolve_an_irrelevant_fixing() {
     assert_eq!(c.fixings, None);
     assert!(c.amount > 0.);
 }
+
+#[test]
+fn dated_cms_spread_cash_rolls_back_tape_on_err() {
+    use ql_ad::{TapeScope, TapeVar};
+
+    let guard = TapeScope::guard();
+    let (r_tv, rho_tv) = TapeScope::with_active(|t| (t.input(0.035), t.input(0.75)));
+    let ids = [index(true, None), index(false, None)];
+    let hist = [0, 1].map(|i| IndexFixings::empty(&ids[i].terms().ibor_index));
+    let asof = d(2024, 5, 17);
+    let c = FlatForwardCurve::new(asof, r_tv);
+    let markets = [0, 1].map(|i| DatedSwapIndexMarket {
+        index: &ids[i],
+        ibor: IndexMarket {
+            as_of: asof,
+            history: &hist[i],
+            forward: &c,
+            policy: Default::default(),
+            curve_clock: &Dc::Act365Fixed,
+        },
+        discount: &c,
+        discount_clock: &Dc::Act365Fixed,
+        today: TodayFixing::Forecast,
+    });
+    let mut t = terms::<TapeVar>(Pay::Rate(CmsPayoff::Plain), 1.0, false);
+    t.spread = TapeVar::from_f64(0.0);
+    let coupon = DatedCmsSpreadCoupon::new(
+        [&ids[0], &ids[1]],
+        [TapeVar::from_f64(1.0), TapeVar::from_f64(-1.0)],
+        t,
+    )
+    .unwrap();
+    let model = CmsMarginalPricer::Hagan(CmsHagan {
+        vol_reference: asof,
+        vol_clock: &Dc::Act365Fixed,
+        yield_curve: HaganYieldCurve::Standard,
+        replication: HaganReplication::Analytic,
+    });
+    let before = TapeScope::with_active(|t| t.len());
+    let res = coupon.cash(
+        [&markets[0], &markets[1]],
+        CmsSpreadPricing {
+            marginals: [model; 2],
+            correlation: rho_tv,
+            integration: Default::default(),
+        },
+        |_, _| Err(CmsError::InvalidSmile),
+    );
+    assert!(res.is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

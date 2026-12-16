@@ -72,3 +72,29 @@ fn rejects_invalid_shocks_beta_and_capital() {
         Err(IrrbbError::NonPositiveInput("tier1_capital"))
     );
 }
+
+#[test]
+fn irrbb_err_rolls_back_tape_scope() {
+    use ql_ad::{TapeScope, TapeVar};
+    let guard = TapeScope::guard();
+    let mk = |v: f64| TapeScope::with_active(|t| t.input(v));
+    let s = BcbsD368SixScenarioIrrbbSpec::<TapeVar> {
+        bucket_midpoints_years: vec![mk(0.5), mk(2.0), mk(5.0)],
+        asset_repricing_cashflows: vec![mk(1e305), mk(1e305), mk(1e305)],
+        liability_repricing_cashflows: vec![mk(12.0), mk(20.0), mk(25.0)],
+        baseline_zero_rates: vec![mk(-200.0), mk(-200.0), mk(-200.0)],
+        parallel_shock_bps: mk(200.0),
+        short_shock_bps: mk(300.0),
+        long_shock_bps: mk(225.0),
+        decay_tau_years: mk(4.0),
+        tier1_capital: mk(100.0),
+        pass_through_deposit_beta: mk(0.6),
+    };
+    let len_before = TapeScope::with_active(|t| t.len());
+    let err = try_evaluate_bcbs_d368_six_scenario_irrbb(&s);
+    assert_eq!(err, Err(IrrbbError::NonFiniteResult));
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}

@@ -1126,3 +1126,126 @@ fn multi_slab_continuous_auction_mm_and_etf_arbitrage_session() {
     assert!(rep_high.value > rep_low.value);
     assert!(rep_low.sensitivities[3].derivative.unwrap() > 0.0);
 }
+
+#[test]
+fn inhomogeneous_feynman_kac_exact_and_poisson_tail_tolerance_enforced() {
+    // Two-state chain with spatially varying r, h, R does not commute with L.
+    // Exact ODE solution for q_{01}=2, h=[0, 0.5], r=[0.01, 0.20], R=[0, 0.80], dt=1.0:
+    //   V1(tau) = V1(0)*e^{-0.7 tau} + (4/7)*(1 - e^{-0.7 tau})
+    //   V0(1)   = V0(0)*e^{-2.01} + 2 * int_0^1 e^{-2.01(1-tau)} V1(tau) dtau
+    let g = W17SparseGenerator {
+        off_diagonal: vec![vec![(1, 2.0_f64)], vec![]],
+        default_hazard: vec![0.0, 0.5],
+        discount_rate: vec![0.01, 0.20],
+        recovery: vec![0.0, 0.80],
+    };
+    let e0 = (-2.01_f64).exp();
+    let e1 = (-0.7_f64).exp();
+    let v1_zero = (4.0 / 7.0) * (1.0 - e1);
+    let v0_zero = (8.0 / 7.0) * ((1.0 - e0) / 2.01 - (e1 - e0) / 1.31);
+    let out_zero = w17_valuation_step(&g, &[0.0, 0.0], 1.0, 3.0, 32).unwrap();
+    assert!(
+        (out_zero[0] - v0_zero).abs() < 1e-12,
+        "{} != {v0_zero}",
+        out_zero[0]
+    );
+    assert!(
+        (out_zero[1] - v1_zero).abs() < 1e-12,
+        "{} != {v1_zero}",
+        out_zero[1]
+    );
+
+    let v1_one = e1 + v1_zero;
+    let v0_one = e0 + (8.0 / 7.0) * (1.0 - e0) / 2.01 + (6.0 / 7.0) * (e1 - e0) / 1.31;
+    let out_one = w17_valuation_step(&g, &[1.0, 1.0], 1.0, 3.0, 32).unwrap();
+    assert!(
+        (out_one[0] - v0_one).abs() < 1e-12,
+        "{} != {v0_one}",
+        out_one[0]
+    );
+    assert!(
+        (out_one[1] - v1_one).abs() < 1e-12,
+        "{} != {v1_one}",
+        out_one[1]
+    );
+
+    // Dual<1> sensitivity wrt state-1 recovery matches exact analytic derivative.
+    let g_ad = W17SparseGenerator {
+        off_diagonal: vec![vec![(1, Dual::<1>::from_value(2.0))], vec![]],
+        default_hazard: vec![Dual::from_value(0.0), Dual::from_value(0.5)],
+        discount_rate: vec![Dual::from_value(0.01), Dual::from_value(0.20)],
+        recovery: vec![Dual::from_value(0.0), Dual::variable(0.80, 0)],
+    };
+    let out_ad = w17_valuation_step(&g_ad, &[Dual::zero(), Dual::zero()], 1.0, 3.0, 32).unwrap();
+    assert!((out_ad[0].d[0] - v0_zero / 0.80).abs() < 1e-12);
+
+    // poisson_tail_tolerance >= 1.0 is rejected and tail_bound > tolerance fails.
+    let market = sample_market(100.0, 0.25, 0.03);
+    let initial = sample_initial();
+    let law = ParametricMicrostructureLaw::default();
+    let coords = vec![W17Coordinate {
+        name: "var_s".into(),
+        value: 25.0,
+        bounds: (0.0, 100.0),
+    }];
+    let bad_tol = W17Numerics {
+        poisson_tail_tolerance: 1.0,
+        ..sample_numerics()
+    };
+    assert!(matches!(
+        prepare_w17_k2(&W17K2Problem {
+            market: &market,
+            venue: W17Venue::Sse,
+            rule: W17PriceCageRule::default(),
+            initial: &initial,
+            coordinates: &coords,
+            numerics: &bad_tol,
+            law: &law,
+        }),
+        Err(CbPricingError::InvalidRequest(_))
+    ));
+
+    let tight_terms = W17Numerics {
+        max_uniformization_terms: 2,
+        poisson_tail_tolerance: 1e-6,
+        ..sample_numerics()
+    };
+    assert!(matches!(
+        prepare_w17_k2(&W17K2Problem {
+            market: &market,
+            venue: W17Venue::Sse,
+            rule: W17PriceCageRule::default(),
+            initial: &initial,
+            coordinates: &coords,
+            numerics: &tight_terms,
+            law: &law,
+        }),
+        Err(CbPricingError::Solver(_))
+    ));
+
+    // Verify exact poisson_tail_bound matches 1 - (1 + lambda) * exp(-lambda) for terms == 2.
+    let exact_terms_num = W17Numerics {
+        max_uniformization_terms: 2,
+        poisson_tail_tolerance: 0.2,
+        ..sample_numerics()
+    };
+    let exact_prob = W17K2Problem {
+        market: &market,
+        venue: W17Venue::Sse,
+        rule: W17PriceCageRule::default(),
+        initial: &initial,
+        coordinates: &coords,
+        numerics: &exact_terms_num,
+        law: &law,
+    };
+    let prep = prepare_w17_k2(&exact_prob).unwrap();
+    let mut work = W17Work::default();
+    let rep = price_w17_k2_with_tangents(&exact_prob, &prep, &[0], &mut work).unwrap();
+    let lambda = exact_terms_num.uniformization_envelope * (1.0 / 252.0);
+    let exact_tail = 1.0 - (1.0 + lambda) * (-lambda).exp();
+    assert!(
+        (rep.diagnostics.poisson_tail_bound - exact_tail).abs() < 1e-14,
+        "poisson_tail_bound {} != exact {exact_tail}",
+        rep.diagnostics.poisson_tail_bound
+    );
+}

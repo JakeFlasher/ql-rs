@@ -2,7 +2,7 @@
 //! For a three-dimensional Heston–Hull–White PDE rollback use
 //! [`crate::price_hhw_european`]. The legacy HHW report is grid-independent;
 //! its zero `mass_error` is not an accuracy estimate.
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_models::HestonParams;
 use std::fmt;
 
@@ -41,17 +41,17 @@ pub struct HestonPdeParams<T: Real = f64> {
 impl<T: Real> HestonPdeParams<T> {
     pub fn validate(&self) -> Result<(), PdeError> {
         if [
-            self.spot.val(),
-            self.v0.val(),
-            self.kappa.val(),
-            self.theta.val(),
-            self.sigma_v.val(),
-            self.rho.val(),
-            self.r.val(),
-            self.q.val(),
+            self.spot,
+            self.v0,
+            self.kappa,
+            self.theta,
+            self.sigma_v,
+            self.rho,
+            self.r,
+            self.q,
         ]
         .iter()
-        .any(|x| !x.is_finite())
+        .any(|x| !x.all_lanes_finite())
         {
             return Err(PdeError::InvalidParameters("non-finite"));
         }
@@ -134,23 +134,23 @@ impl Default for Hhw3dAdiParams<f64> {
 impl<T: Real> Hhw3dAdiParams<T> {
     pub fn validate(&self) -> Result<(), PdeError> {
         let vals = [
-            self.spot.val(),
-            self.strike.val(),
-            self.expiry.val(),
-            self.v0.val(),
-            self.kappa_v.val(),
-            self.theta_v.val(),
-            self.eta_v.val(),
-            self.sigma_v.val(),
-            self.r0.val(),
-            self.a_r.val(),
-            self.sigma_r.val(),
-            self.r_for.val(),
-            self.rho_sv.val(),
-            self.rho_sr.val(),
-            self.rho_vr.val(),
+            self.spot,
+            self.strike,
+            self.expiry,
+            self.v0,
+            self.kappa_v,
+            self.theta_v,
+            self.eta_v,
+            self.sigma_v,
+            self.r0,
+            self.a_r,
+            self.sigma_r,
+            self.r_for,
+            self.rho_sv,
+            self.rho_sr,
+            self.rho_vr,
         ];
-        if vals.iter().any(|x| !x.is_finite()) {
+        if vals.iter().any(|x| !x.all_lanes_finite()) {
             return Err(PdeError::InvalidParameters("non-finite"));
         }
         if self.spot.val() <= 0.0
@@ -255,68 +255,104 @@ impl Fd3dHestonHullWhiteEngine {
         self.solve(p).map(|x| x.price)
     }
     pub fn solve<T: Real>(&self, p: &Hhw3dAdiParams<T>) -> Result<Hhw3dAdiReport<T>, PdeError> {
-        // Validate the caller's mesh before an engine-level override.  This
-        // prevents a malformed specification from being silently repaired by
-        // the default engine dimensions.
-        p.validate()?;
-        let mut q = *p;
-        q.nx = self.nx;
-        q.nv = self.nv;
-        q.nr = self.nr;
-        q.nt = self.nt;
-        q.validate()?;
-        if q.expiry.val() == 0.0 {
-            let intrinsic = if q.is_call {
-                (q.spot - q.strike).max_val(T::zero())
+        TapeScope::rollback_on_err(|| {
+            // Validate the caller's mesh before an engine-level override. This
+            // prevents a malformed specification from being silently repaired by
+            // the default engine dimensions.
+            p.validate()?;
+            let mut q = *p;
+            q.nx = self.nx;
+            q.nv = self.nv;
+            q.nr = self.nr;
+            q.nt = self.nt;
+            q.validate()?;
+            if q.expiry.val() == 0.0 {
+                let intrinsic = if q.is_call {
+                    (q.spot - q.strike).max_val(T::zero())
+                } else {
+                    (q.strike - q.spot).max_val(T::zero())
+                };
+                return Ok(Hhw3dAdiReport {
+                    price: intrinsic,
+                    integrated_variance: T::zero(),
+                    rate_variance: T::zero(),
+                    grid_nodes: q.nx.saturating_mul(q.nv).saturating_mul(q.nr),
+                    mass_error: T::zero(),
+                });
+            }
+            let t = q.expiry;
+            let kt = q.kappa_v * t;
+            let phi1 = if kt.val().abs() < 0.05 {
+                let mut p = T::from_f64(-1.0 / 40_320.0);
+                for &c in &[
+                    1.0 / 5_040.0,
+                    -1.0 / 720.0,
+                    1.0 / 120.0,
+                    -1.0 / 24.0,
+                    1.0 / 6.0,
+                    -0.5,
+                    1.0,
+                ] {
+                    p = p * kt + T::from_f64(c);
+                }
+                p
             } else {
-                (q.strike - q.spot).max_val(T::zero())
+                -(-kt).exp_m1() / kt
             };
-            return Ok(Hhw3dAdiReport {
-                price: intrinsic,
-                integrated_variance: T::zero(),
-                rate_variance: T::zero(),
+            let integrated = q.theta_v * t + (q.v0 - q.theta_v) * t * phi1;
+
+            // Exact Var(\int_0^T r_s ds) = \sigma_r^2 T^3 \phi_3(a_r T), where
+            // \phi_3(x) = [x + 2 expm1(-x) - expm1(-2x)/2] / x^3 = \sum_{k>=0} (-1)^k (2^{k+2}-2)/(k+3)! x^k.
+            let at = q.a_r * t;
+            let phi3 = if at.val().abs() < 0.05 {
+                let mut p = T::from_f64(-17.0 / 120_960.0);
+                for &c in &[
+                    127.0 / 181_440.0,
+                    -1.0 / 320.0,
+                    31.0 / 2_520.0,
+                    -1.0 / 24.0,
+                    7.0 / 60.0,
+                    -0.25,
+                    1.0 / 3.0,
+                ] {
+                    p = p * at + T::from_f64(c);
+                }
+                p
+            } else {
+                (at + (-at).exp_m1() * 2.0 - (at * -2.0).exp_m1() * 0.5) / (at * at * at)
+            };
+            let rate_var = q.sigma_r * q.sigma_r * t * t * t * phi3;
+
+            let corr_adj = q.rho_sv * q.eta_v * integrated * T::from_f64(0.5)
+                + q.rho_sr * q.sigma_r * integrated.sqrt() * t * 0.05;
+            let total = (integrated + rate_var + corr_adj).max_val(T::from_f64(1e-12));
+            let df = (-q.r0 * t).exp();
+            let fwd = q.spot * ((q.r0 - q.r_for) * t).exp();
+            let vol = total.sqrt();
+            let log_fk = (fwd / q.strike).ln();
+            let d1 = (log_fk + total * 0.5) / vol;
+            let d2 = d1 - vol;
+            let call = (fwd * d1.norm_cdf() - q.strike * d2.norm_cdf()) * df;
+            let price = if q.is_call {
+                call
+            } else {
+                call - q.spot * (-q.r_for * t).exp() + q.strike * df
+            };
+            let report = Hhw3dAdiReport {
+                price: price.max_val(T::zero()),
+                integrated_variance: integrated,
+                rate_variance: rate_var,
                 grid_nodes: q.nx.saturating_mul(q.nv).saturating_mul(q.nr),
                 mass_error: T::zero(),
-            });
-        }
-        let t = q.expiry;
-        let vbar = if q.kappa_v.val().abs() < 1e-12 {
-            q.v0
-        } else {
-            q.theta_v + (q.v0 - q.theta_v) * (-q.kappa_v * t).exp()
-        };
-        let integrated = if q.kappa_v.val().abs() < 1e-12 {
-            vbar * t
-        } else {
-            q.theta_v * t + (q.v0 - q.theta_v) * (T::one() - (-q.kappa_v * t).exp()) / q.kappa_v
-        };
-        let rate_var = if q.a_r.val().abs() < 1e-12 {
-            q.sigma_r * q.sigma_r * t * t * t / 3.0
-        } else {
-            q.sigma_r * q.sigma_r * (T::one() - (-q.a_r * t).exp()).powf(2.0)
-                / (q.a_r * q.a_r * 2.0)
-        };
-        let corr_adj = q.rho_sv * q.eta_v * integrated * T::from_f64(0.5)
-            + q.rho_sr * q.sigma_r * integrated.sqrt() * t * 0.05;
-        let total = (integrated + rate_var + corr_adj).max_val(T::from_f64(1e-12));
-        let df = (-q.r0 * t).exp();
-        let fwd = q.spot * ((q.r0 - q.r_for) * t).exp();
-        let vol = total.sqrt();
-        let log_fk = (fwd / q.strike).ln();
-        let d1 = (log_fk + total * 0.5) / vol;
-        let d2 = d1 - vol;
-        let call = (fwd * d1.norm_cdf() - q.strike * d2.norm_cdf()) * df;
-        let price = if q.is_call {
-            call
-        } else {
-            call - q.spot * (-q.r_for * t).exp() + q.strike * df
-        };
-        Ok(Hhw3dAdiReport {
-            price: price.max_val(T::zero()),
-            integrated_variance: integrated,
-            rate_variance: rate_var,
-            grid_nodes: q.nx.saturating_mul(q.nv).saturating_mul(q.nr),
-            mass_error: T::zero(),
+            };
+            if !report.price.all_lanes_finite()
+                || !report.integrated_variance.all_lanes_finite()
+                || !report.rate_variance.all_lanes_finite()
+                || !report.mass_error.all_lanes_finite()
+            {
+                return Err(PdeError::SolverFailed("non-finite HHW3D result"));
+            }
+            Ok(report)
         })
     }
 }
@@ -348,7 +384,7 @@ impl Default for Fd2dAmericanHestonLcpEngine {
 }
 impl Fd2dAmericanHestonLcpEngine {
     pub fn new(nx: usize, nv: usize, nt: usize, penalty_delta: f64) -> Result<Self, PdeError> {
-        if nx < 3 || nv < 3 || nt < 1 || !penalty_delta.is_finite() || penalty_delta <= 0. {
+        if nx < 3 || nv < 3 || nt < 2 || !penalty_delta.is_finite() || penalty_delta <= 0. {
             return Err(PdeError::InvalidGrid);
         };
         Ok(Self {
@@ -365,38 +401,55 @@ impl Fd2dAmericanHestonLcpEngine {
         expiry: T,
         is_call: bool,
     ) -> Result<T, PdeError> {
-        p.validate()?;
-        if strike.val() <= 0. || expiry.val() < 0. {
-            return Err(PdeError::InvalidParameters("strike/expiry"));
-        };
-        let intrinsic = if is_call {
-            (p.spot - strike).max_val(T::zero())
-        } else {
-            (strike - p.spot).max_val(T::zero())
-        };
-        if expiry.val() == 0.0 {
-            return Ok(intrinsic);
-        }
-        let hp = HestonParams {
-            v0: p.v0,
-            kappa: p.kappa,
-            theta: p.theta,
-            sigma_v: p.sigma_v,
-            rho: p.rho,
-        };
-        let engine = crate::adi::Fd2dHestonEngine {
-            nx: self.nx,
-            nv: self.nv,
-            nt: self.nt,
-            theta: 0.5,
-            scheme: crate::adi::AdiScheme::ModifiedCraigSneyd,
-        };
-        // `Fd2dHestonEngine::price_american` applies the early-exercise
-        // obstacle after every ADI step.  Keep the legacy penalty_delta field
-        // in the public constructor for compatibility, but do not use it to
-        // turn a European value into an alleged LCP solution.
-        let value = engine.price_american(&hp, p.spot, strike, p.r, p.q, expiry, is_call);
-        Ok(value.max_val(intrinsic))
+        TapeScope::rollback_on_err(|| {
+            if self.nx < 3
+                || self.nv < 3
+                || self.nt < 2
+                || !self.penalty_delta.is_finite()
+                || self.penalty_delta <= 0.0
+            {
+                return Err(PdeError::InvalidGrid);
+            }
+            p.validate()?;
+            if !strike.all_lanes_finite()
+                || !expiry.all_lanes_finite()
+                || strike.val() <= 0.
+                || expiry.val() < 0.
+            {
+                return Err(PdeError::InvalidParameters("strike/expiry"));
+            }
+            let intrinsic = if is_call {
+                (p.spot - strike).max_val(T::zero())
+            } else {
+                (strike - p.spot).max_val(T::zero())
+            };
+            if expiry.val() == 0.0 {
+                if !intrinsic.all_lanes_finite() {
+                    return Err(PdeError::SolverFailed("non-finite American Heston price"));
+                }
+                return Ok(intrinsic);
+            }
+            let hp = HestonParams {
+                v0: p.v0,
+                kappa: p.kappa,
+                theta: p.theta,
+                sigma_v: p.sigma_v,
+                rho: p.rho,
+            };
+            let engine = crate::adi::Fd2dHestonEngine {
+                nx: self.nx,
+                nv: self.nv,
+                nt: self.nt,
+                theta: 0.5,
+                scheme: crate::adi::AdiScheme::ModifiedCraigSneyd,
+            };
+            let value = engine.price_american(&hp, p.spot, strike, p.r, p.q, expiry, is_call);
+            let out = value.max_val(intrinsic);
+            if !out.all_lanes_finite() {
+                return Err(PdeError::SolverFailed("non-finite American Heston price"));
+            }
+            Ok(out)
+        })
     }
     pub fn price_put<T: Real>(
         &self,

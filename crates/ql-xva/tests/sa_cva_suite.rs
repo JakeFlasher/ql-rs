@@ -1520,4 +1520,55 @@ mod unbounded_norm {
             }
         }
     }
+
+    #[test]
+    fn equal_concentration_ratio_kink_sets_non_differentiable_flag() {
+        let kink_bucket = SimmBucket {
+            sensitivities: vec![Dual2::<1>::variable(40.0, 0), Dual2::from_f64(40.0)],
+            risk_weights: vec![1.0, 1.0],
+            concentration_threshold: 10.0,
+            intra_corr: vec![vec![1.0, 0.5], vec![0.5, 1.0]],
+        };
+        let rep_kink = try_compute_isda_simm(&[kink_bucket], &[vec![1.0]]).unwrap();
+        assert!(
+            rep_kink.non_differentiable,
+            "CR_0 == CR_1 == 2.0 > 1.0 with nonzero corr must flag non_differentiable"
+        );
+
+        // Distinct concentration ratios above 1.0 remain smooth.
+        let smooth_bucket = SimmBucket {
+            sensitivities: vec![Dual2::<1>::variable(41.0, 0), Dual2::from_f64(40.0)],
+            risk_weights: vec![1.0, 1.0],
+            concentration_threshold: 10.0,
+            intra_corr: vec![vec![1.0, 0.5], vec![0.5, 1.0]],
+        };
+        let rep_smooth = try_compute_isda_simm(&[smooth_bucket], &[vec![1.0]]).unwrap();
+        assert!(!rep_smooth.non_differentiable);
+
+        // Equal unconcentrated sensitivities (CR_0 == CR_1 == 1.0) remain smooth.
+        let unconcentrated = SimmBucket {
+            sensitivities: vec![Dual2::<1>::variable(5.0, 0), Dual2::from_f64(5.0)],
+            risk_weights: vec![1.0, 1.0],
+            concentration_threshold: 10.0,
+            intra_corr: vec![vec![1.0, 0.5], vec![0.5, 1.0]],
+        };
+        assert!(
+            !try_compute_isda_simm(&[unconcentrated], &[vec![1.0]])
+                .unwrap()
+                .non_differentiable
+        );
+
+        // Zero intra-bucket correlation suppresses the f_ij cross-term kink.
+        let uncorr = SimmBucket {
+            sensitivities: vec![Dual2::<1>::variable(40.0, 0), Dual2::from_f64(40.0)],
+            risk_weights: vec![1.0, 1.0],
+            concentration_threshold: 10.0,
+            intra_corr: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+        };
+        assert!(
+            !try_compute_isda_simm(&[uncorr], &[vec![1.0]])
+                .unwrap()
+                .non_differentiable
+        );
+    }
 }

@@ -1054,7 +1054,10 @@ impl HaltonSequence {
         if starts.len() != dimension || shifts.len() != dimension {
             return Err(QmcError::BufferLength);
         }
-        if shifts.iter().any(|x| !x.is_finite() || *x < 0.0) {
+        if shifts
+            .iter()
+            .any(|x| !x.is_finite() || *x < 0.0 || *x >= 1.0)
+        {
             return Err(QmcError::InvalidState);
         }
         Ok(Self {
@@ -1096,8 +1099,10 @@ impl HaltonSequence {
         }
         for i in 0..self.dimension {
             let k = rank_1based.wrapping_add(self.starts[i]);
-            let mut val = radical_inverse(k, self.bases[i]) + self.shifts[i];
-            val -= (val as i64) as f64;
+            let mut val = (radical_inverse(k, self.bases[i]) + self.shifts[i]).rem_euclid(1.0);
+            if !(0.0..1.0).contains(&val) {
+                val = 0.0;
+            }
             out[i] = val;
         }
         Ok(())

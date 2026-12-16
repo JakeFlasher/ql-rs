@@ -251,3 +251,114 @@ fn invalid_bytecode_is_not_hidden_by_nan_parameters() {
     }
     .price_gbm(&program, f64::NAN, 0.2, 0.03, 0.0);
 }
+
+#[test]
+fn ql_scripting_vm_rolls_back_tape_on_runtime_div_by_zero_and_rejects_negative_widths() {
+    // 1. Negative SmoothStep and Autocall widths must be rejected by validate().
+    let bad_smooth = BytecodeProgram {
+        ops: vec![
+            OpCode::BeginStep { step_idx: 0 },
+            OpCode::LoadSpot,
+            OpCode::LoadConst(100.0),
+            OpCode::SmoothStep(-0.5),
+            OpCode::Pay { discount_time: 1.0 },
+        ],
+        times: vec![1.0],
+        num_vars: 0,
+    };
+    assert!(bad_smooth.validate().is_err());
+
+    let bad_autocall = BytecodeProgram {
+        ops: vec![
+            OpCode::BeginStep { step_idx: 0 },
+            OpCode::LoadSpot,
+            OpCode::LoadConst(100.0),
+            OpCode::Autocall {
+                barrier: 105.0,
+                half_width: -0.1,
+                discount_time: 1.0,
+            },
+        ],
+        times: vec![1.0],
+        num_vars: 0,
+    };
+    assert!(bad_autocall.validate().is_err());
+
+    // 2. Program that records ops then divides by zero -> try_eval_path & try_price_gbm roll back tape!
+    let div_zero = BytecodeProgram {
+        ops: vec![
+            OpCode::BeginStep { step_idx: 0 },
+            OpCode::LoadSpot,
+            OpCode::LoadConst(5.0),
+            OpCode::Add,
+            OpCode::LoadConst(0.0),
+            OpCode::Div,
+            OpCode::Pay { discount_time: 1.0 },
+        ],
+        times: vec![1.0],
+        num_vars: 0,
+    };
+    assert!(div_zero.validate().is_ok());
+
+    let guard = TapeScope::guard_with_capacity(512);
+    let spot = TapeScope::with_active(|t| t.input(100.0));
+    let rate = TapeScope::with_active(|t| t.input(0.03));
+    let vol = TapeScope::with_active(|t| t.input(0.20));
+    let div = TapeScope::with_active(|t| t.input(0.01));
+    let snap = TapeScope::with_active(|t| t.len());
+
+    let mut vars = [];
+    let mut stack = Vec::new();
+    assert!(
+        div_zero
+            .try_eval_path(&[spot], rate, &mut vars, &mut stack)
+            .is_err()
+    );
+    assert!(stack.is_empty());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+
+    // 3. Program that stores into vars[0] before dividing by zero must clear caller-owned
+    // stack and reset vars to TapeVar::zero() so no dangling TapeVar indices remain.
+    let store_then_div_zero = BytecodeProgram {
+        ops: vec![
+            OpCode::BeginStep { step_idx: 0 },
+            OpCode::LoadSpot,
+            OpCode::StoreVar(0),
+            OpCode::LoadVar(0),
+            OpCode::LoadConst(5.0),
+            OpCode::Add,
+            OpCode::StoreVar(0),
+            OpCode::LoadVar(0),
+            OpCode::LoadConst(0.0),
+            OpCode::Div,
+            OpCode::Pay { discount_time: 1.0 },
+        ],
+        times: vec![1.0],
+        num_vars: 1,
+    };
+    assert!(store_then_div_zero.validate().is_ok());
+
+    let mut stored_vars = [TapeVar::from_f64(42.0)];
+    let mut stored_stack = Vec::new();
+    assert!(
+        store_then_div_zero
+            .try_eval_path(&[spot], rate, &mut stored_vars, &mut stored_stack)
+            .is_err()
+    );
+    assert!(stored_stack.is_empty());
+    assert_eq!(stored_vars[0], TapeVar::zero());
+    assert_eq!(stored_vars[0].idx, TapeVar::zero().idx);
+    assert_eq!(stored_vars[0].tape_id, TapeVar::zero().tape_id);
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+
+    let mc = ScriptMcEngine {
+        n_paths: 8,
+        seed: 7,
+    };
+    assert!(mc.try_price_gbm(&div_zero, spot, vol, rate, div).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+
+    if let Some(mut t) = guard.stop() {
+        t.clear();
+    }
+}

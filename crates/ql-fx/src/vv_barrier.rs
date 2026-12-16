@@ -189,87 +189,89 @@ pub fn price_fx_vv_barrier<T: Real>(
     a: &FxVvAnchors<T>,
     o: FxVvBarrier<T>,
 ) -> Result<FxVvBarrierValue<T>, FxVvBarrierError> {
-    if !o.strike.all_lanes_finite()
-        || o.strike.val() <= 0.
-        || !o.barrier.all_lanes_finite()
-        || o.barrier.val() <= 0.
-        || !o.foreign_notional.is_finite()
-        || o.foreign_notional <= 0.
-    {
-        return Err(FxVvBarrierError::InvalidTerms);
-    }
-    let (s, dd, df, t) = (a.spot(), a.domestic_df(), a.foreign_df(), a.expiry());
-    let v = a.volatilities()[1];
-    let up = o.direction == FxBarrierDirection::Up;
-    let call = o.side == FxOptionSide::Call;
-    let flat = FlatOut {
-        dd,
-        df,
-        t,
-        k: o.strike,
-        h: o.barrier,
-        up,
-        call,
-    };
-    let (smile, target) = vv_parity_target(a, o.strike, o.side, o.external_vanilla)?;
-    let state = if flat.touched(s) {
-        FxBarrierState::AtOrBeyond
-    } else if o.already_touched {
-        FxBarrierState::PreviouslyHit
-    } else {
-        FxBarrierState::Live
-    };
-    let result = |out: T, survival, hedge| -> Result<_, FxVvBarrierError> {
-        Ok(FxVvBarrierValue {
-            state,
-            forward: a.forward(),
-            smile_vanilla: smile,
-            parity_target: target,
-            survival_probability: survival,
-            knock_out: finite(out * o.foreign_notional)?,
-            knock_in: finite((target - out) * o.foreign_notional)?,
-            hedge,
-        })
-    };
-    if state != FxBarrierState::Live {
-        return result(T::zero(), T::zero(), None);
-    }
-    let (base, surv) = flat.price_and_survival(s, v)?;
-    let bump = 1e-4;
-    let ds = s * bump;
-    let pr = |spot, sigma| flat.price_and_survival(spot, sigma).map(|(p, _)| p);
-    let up1 = pr(s, v + bump)?;
-    let gv = (up1 - base) / bump;
-    let gg = ((pr(s, v + 2. * bump)? - up1) / bump - gv) / bump;
-    let d0 = (pr(s + ds, v)? - pr(s - ds, v)?) / (ds * 2.);
-    let d1 = (pr(s + ds, v + bump)? - pr(s - ds, v + bump)?) / (ds * 2.);
-    let greeks = [gv, (d1 - d0) / bump, gg];
-    let unreachable = (up && call && o.strike.val() >= o.barrier.val())
-        || (!up && !call && o.strike.val() <= o.barrier.val());
-    let (weights, costs, adjust) = vv_pillar_hedge(a, greeks, unreachable)?;
-    let raw = finite(surv.mul_add(adjust + (target - smile), base))?;
-    let (out, bound) = if unreachable {
-        (T::zero(), FxBarrierBound::Unreachable)
-    } else if raw.val() < 0. {
-        (T::zero(), FxBarrierBound::Zero)
-    } else if raw.val() > target.val() {
-        (target, FxBarrierBound::Vanilla)
-    } else {
-        (raw, FxBarrierBound::None)
-    };
-    result(
-        out,
-        surv,
-        Some(FxBarrierHedge {
-            flat_out: base,
-            barrier_greeks: greeks,
-            weights,
-            pillar_costs: costs,
-            undamped_correction: adjust,
-            unbounded_out: raw,
-            bound,
-        }),
-    )
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !o.strike.all_lanes_finite()
+            || o.strike.val() <= 0.
+            || !o.barrier.all_lanes_finite()
+            || o.barrier.val() <= 0.
+            || !o.foreign_notional.is_finite()
+            || o.foreign_notional <= 0.
+        {
+            return Err(FxVvBarrierError::InvalidTerms);
+        }
+        let (s, dd, df, t) = (a.spot(), a.domestic_df(), a.foreign_df(), a.expiry());
+        let v = a.volatilities()[1];
+        let up = o.direction == FxBarrierDirection::Up;
+        let call = o.side == FxOptionSide::Call;
+        let flat = FlatOut {
+            dd,
+            df,
+            t,
+            k: o.strike,
+            h: o.barrier,
+            up,
+            call,
+        };
+        let (smile, target) = vv_parity_target(a, o.strike, o.side, o.external_vanilla)?;
+        let state = if flat.touched(s) {
+            FxBarrierState::AtOrBeyond
+        } else if o.already_touched {
+            FxBarrierState::PreviouslyHit
+        } else {
+            FxBarrierState::Live
+        };
+        let result = |out: T, survival, hedge| -> Result<_, FxVvBarrierError> {
+            Ok(FxVvBarrierValue {
+                state,
+                forward: a.forward(),
+                smile_vanilla: smile,
+                parity_target: target,
+                survival_probability: survival,
+                knock_out: finite(out * o.foreign_notional)?,
+                knock_in: finite((target - out) * o.foreign_notional)?,
+                hedge,
+            })
+        };
+        if state != FxBarrierState::Live {
+            return result(T::zero(), T::zero(), None);
+        }
+        let (base, surv) = flat.price_and_survival(s, v)?;
+        let bump = 1e-4;
+        let ds = s * bump;
+        let pr = |spot, sigma| flat.price_and_survival(spot, sigma).map(|(p, _)| p);
+        let up1 = pr(s, v + bump)?;
+        let gv = (up1 - base) / bump;
+        let gg = ((pr(s, v + 2. * bump)? - up1) / bump - gv) / bump;
+        let d0 = (pr(s + ds, v)? - pr(s - ds, v)?) / (ds * 2.);
+        let d1 = (pr(s + ds, v + bump)? - pr(s - ds, v + bump)?) / (ds * 2.);
+        let greeks = [gv, (d1 - d0) / bump, gg];
+        let unreachable = (up && call && o.strike.val() >= o.barrier.val())
+            || (!up && !call && o.strike.val() <= o.barrier.val());
+        let (weights, costs, adjust) = vv_pillar_hedge(a, greeks, unreachable)?;
+        let raw = finite(surv.mul_add(adjust + (target - smile), base))?;
+        let (out, bound) = if unreachable {
+            (T::zero(), FxBarrierBound::Unreachable)
+        } else if raw.val() < 0. {
+            (T::zero(), FxBarrierBound::Zero)
+        } else if raw.val() > target.val() {
+            (target, FxBarrierBound::Vanilla)
+        } else {
+            (raw, FxBarrierBound::None)
+        };
+        result(
+            out,
+            surv,
+            Some(FxBarrierHedge {
+                flat_out: base,
+                barrier_greeks: greeks,
+                weights,
+                pillar_costs: costs,
+                undamped_correction: adjust,
+                unbounded_out: raw,
+                bound,
+            }),
+        )
+    })
 }
 
 /// Frozen-strike VV positions, pillar premium costs and undamped hedge value.

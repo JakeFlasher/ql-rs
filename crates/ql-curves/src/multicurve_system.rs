@@ -10,6 +10,16 @@ use ql_time::{Date, DayCounter, Frequency, Period};
 use std::ops::Range;
 use std::sync::Arc;
 
+fn scale_period(period: Period, k: i32) -> Period {
+    match period {
+        Period::Days(n) => Period::Days(n.saturating_mul(k)),
+        Period::Weeks(n) => Period::Weeks(n.saturating_mul(k)),
+        Period::Months(n) => Period::Months(n.saturating_mul(k)),
+        Period::Years(n) => Period::Years(n.saturating_mul(k)),
+        Period::Frequency(n, f) => Period::Frequency(n.saturating_mul(k), f),
+    }
+}
+
 /// Retained exact second-order evaluator for one instrument row over `[DiscountCurve<Dual2<2>>]`
 /// and live market quote `Dual2<2>`.
 pub type MultiCurveJet2Evaluator =
@@ -364,19 +374,33 @@ impl DiscountedIrsMultiHelper {
         let mut fixed_ann = T::zero();
         let mut prev = self.swap.start;
         let fix_period = Period::from(self.swap.frequency);
+        let mut k = 1i32;
         while prev < self.swap.end {
-            let next = prev.add_period(fix_period, false).min(self.swap.end);
+            let next = self
+                .swap
+                .start
+                .add_period(scale_period(fix_period, k), false)
+                .min(self.swap.end);
             let tau = self.swap.day_counter.year_fraction(prev, next, None, None);
             let t_pay = curve_dc.year_fraction(disc.reference_date(), next, None, None);
             fixed_ann += disc.discount_factor(t_pay) * tau;
+            if next <= prev {
+                break;
+            }
             prev = next;
+            k = k.saturating_add(1);
         }
 
         let mut floating_pv = T::zero();
         let mut f_prev = self.swap.start;
         let flt_period = Period::from(float_freq);
+        let mut f_k = 1i32;
         while f_prev < self.swap.end {
-            let f_next = f_prev.add_period(flt_period, false).min(self.swap.end);
+            let f_next = self
+                .swap
+                .start
+                .add_period(scale_period(flt_period, f_k), false)
+                .min(self.swap.end);
             let t1 = curve_dc.year_fraction(proj.reference_date(), f_prev, None, None);
             let t2 = curve_dc.year_fraction(proj.reference_date(), f_next, None, None);
             let t_pay = curve_dc.year_fraction(disc.reference_date(), f_next, None, None);
@@ -392,7 +416,11 @@ impl DiscountedIrsMultiHelper {
                     * (tau_flt / tau_proj)
             };
             floating_pv += fwd_amount * p_disc;
+            if f_next <= f_prev {
+                break;
+            }
             f_prev = f_next;
+            f_k = f_k.saturating_add(1);
         }
 
         floating_pv / fixed_ann
@@ -519,8 +547,12 @@ impl TenorBasisMultiHelper {
         let mut pv_a = T::zero();
         let mut prev_a = self.start;
         let period_a = Period::from(self.freq_a);
+        let mut k_a = 1i32;
         while prev_a < self.end {
-            let next_a = prev_a.add_period(period_a, false).min(self.end);
+            let next_a = self
+                .start
+                .add_period(scale_period(period_a, k_a), false)
+                .min(self.end);
             let t1 = curve_dc.year_fraction(ca.reference_date(), prev_a, None, None);
             let t2 = curve_dc.year_fraction(ca.reference_date(), next_a, None, None);
             let t_pay = curve_dc.year_fraction(disc.reference_date(), next_a, None, None);
@@ -535,15 +567,23 @@ impl TenorBasisMultiHelper {
                 (ca.discount_factor(t1) / ca.discount_factor(t2) - T::one()) * (tau_leg / tau_curve)
             };
             pv_a += fwd_amt * p_disc;
+            if next_a <= prev_a {
+                break;
+            }
             prev_a = next_a;
+            k_a = k_a.saturating_add(1);
         }
 
         let mut pv_b0 = T::zero();
         let mut ann_b = T::zero();
         let mut prev_b = self.start;
         let period_b = Period::from(self.freq_b);
+        let mut k_b = 1i32;
         while prev_b < self.end {
-            let next_b = prev_b.add_period(period_b, false).min(self.end);
+            let next_b = self
+                .start
+                .add_period(scale_period(period_b, k_b), false)
+                .min(self.end);
             let t1 = curve_dc.year_fraction(cb.reference_date(), prev_b, None, None);
             let t2 = curve_dc.year_fraction(cb.reference_date(), next_b, None, None);
             let t_pay = curve_dc.year_fraction(disc.reference_date(), next_b, None, None);
@@ -559,7 +599,11 @@ impl TenorBasisMultiHelper {
             };
             pv_b0 += fwd_amt * p_disc;
             ann_b += p_disc * tau_b;
+            if next_b <= prev_b {
+                break;
+            }
             prev_b = next_b;
+            k_b = k_b.saturating_add(1);
         }
 
         (pv_a - pv_b0) / ann_b
@@ -1973,18 +2017,71 @@ impl MultiCurveSystem {
         let (j_theta, j_q) = if is_exact_square {
             (raw_jt, raw_jq)
         } else {
-            // Normal-equation Gauss-Newton sensitivity approximation when M != N or penalized:
-            // d/dtheta (1/2 ||W F||^2 + 1/2 ||R_pen ln theta||^2) = 0 -> (N x N, N x M)
+            // Exact normal-equation Hessian sensitivity when M != N or penalized:
+            // d/dD (1/2 ||W F||^2 + 1/2 ||R_pen ln D||^2) = 0 -> (N x N, N x M)
             let w_jt = DMatrix::from_fn(m, n, |i, j| weights[i] * raw_jt[(i, j)]);
             let w_jq = DMatrix::from_fn(m, m, |i, j| weights[i] * raw_jq[(i, j)]);
             let mut g_theta = w_jt.transpose() * &w_jt;
+            let mut g_q = w_jt.transpose() * w_jq;
             if r_pen.nrows() > 0 {
-                // Convert log-DF penalty R_pen^T R_pen to DF coordinates via diag(1 / D_p)
+                // Convert log-DF penalty R_pen^T R_pen to DF coordinates via diag(1 / D_p),
+                // including the chain-rule second derivative -diag((R_pen^T R_pen ln D)_p / D_p^2).
                 let pen_df =
                     DMatrix::from_fn(r_pen.nrows(), n, |i, p| r_pen[(i, p)] / parameters[p]);
                 g_theta += pen_df.transpose() * pen_df;
+                let x_vec = DVector::from_column_slice(&x);
+                let rtr_x = r_pen.transpose() * (&r_pen * &x_vec);
+                for p in 0..n {
+                    g_theta[(p, p)] -= rtr_x[p] / (parameters[p] * parameters[p]);
+                }
             }
-            let g_q = w_jt.transpose() * w_jq;
+            // Accumulate non-zero residual curvature sum_i w_i^2 F_i d^2 F_i / (dD dD)
+            // and cross-curvature sum_i w_i^2 F_i d^2 F_i / (dD dq_i).
+            for (i, h) in helpers.iter().enumerate() {
+                let w2_f = weights[i] * final_r[i];
+                if w2_f == 0.0 {
+                    continue;
+                }
+                let q_const = Dual2::from_value(quotes[i]);
+                let eval_jet2 = |c_d2: &[DiscountCurve<Dual2<2>>], q_val: Dual2<2>| {
+                    h.residual_curves_jet2(c_d2, q_val)
+                        .or_else(|| row_jets[i].as_ref().map(|rj| (rj.0)(c_d2, q_val)))
+                };
+                if eval_jet2(&curves_d2, q_const).is_none() {
+                    continue;
+                }
+                for p in 0..n {
+                    let (cp, kp) = param_map[p];
+                    curves_d2[cp].discounts[kp].d1[0] = 1.0;
+                    for q_col in p..n {
+                        if q_col == p {
+                            if let Some(res) = eval_jet2(&curves_d2, q_const)
+                                && res.d2[0][0].is_finite()
+                            {
+                                g_theta[(p, p)] += w2_f * res.d2[0][0];
+                            }
+                        } else {
+                            let (cq, kq) = param_map[q_col];
+                            curves_d2[cq].discounts[kq].d1[1] = 1.0;
+                            if let Some(res) = eval_jet2(&curves_d2, q_const)
+                                && res.d2[0][1].is_finite()
+                            {
+                                let term = w2_f * res.d2[0][1];
+                                g_theta[(p, q_col)] += term;
+                                g_theta[(q_col, p)] += term;
+                            }
+                            curves_d2[cq].discounts[kq].d1[1] = 0.0;
+                        }
+                    }
+                    let q_seed = Dual2::variable(quotes[i], 1);
+                    if let Some(res) = eval_jet2(&curves_d2, q_seed)
+                        && res.d2[0][1].is_finite()
+                    {
+                        g_q[(p, i)] += w2_f * res.d2[0][1];
+                    }
+                    curves_d2[cp].discounts[kp].d1[0] = 0.0;
+                }
+            }
             (g_theta, g_q)
         };
 

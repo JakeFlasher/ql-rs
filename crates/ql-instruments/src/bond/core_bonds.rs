@@ -3,7 +3,7 @@
 use super::brc_log_price_ratio;
 use ql_ad::{Dual, Dual2, Real, ift_lift_1d};
 use ql_curves::YieldTermStructure;
-use ql_math::{brent_solve, newton_solve, norm_cdf};
+use ql_math::{brent_solve, norm_cdf};
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Frequency, Period,
     ScheduleBuilder,
@@ -522,10 +522,23 @@ impl ResolvedFloatingRateBond {
     ) -> T {
         let start = self.accrual_start_times[period_index];
         let end = self.payment_times[period_index];
-        let start = if start < 0.0 && end > 0.0 { 0.0 } else { start };
+        let (start, accrual_yf) = if start < 0.0 && end > 0.0 {
+            let rem_yf = self
+                .day_counter
+                .year_fraction(
+                    self.settlement_date,
+                    self.accrual_end_dates[period_index],
+                    Some(self.accrual_start_dates[period_index]),
+                    Some(self.accrual_end_dates[period_index]),
+                )
+                .max(1e-12);
+            (0.0, rem_yf)
+        } else {
+            (start, self.year_fractions[period_index])
+        };
         let forward = (forward_curve.discount_factor(start) / forward_curve.discount_factor(end)
             - T::one())
-            / self.year_fractions[period_index];
+            / accrual_yf;
         let mut rate = forward * self.gearing + T::from_f64(self.spread);
         if let Some(floor) = self.floor {
             rate = rate.max_val(T::from_f64(floor));
@@ -947,40 +960,137 @@ macro_rules! impl_bond_analytics {
 fn solve_yield_newton_ift<T: Real>(
     target_dirty_price: T,
     guess: f64,
-    fallback_newton: bool,
+    pole: f64,
     price_d1: impl Fn(Dual<1>) -> Dual<1>,
     price_d2: impl Fn(Dual2<1>) -> Dual2<1>,
     price_t: impl Fn(T) -> T,
 ) -> T {
+    if !target_dirty_price.all_lanes_finite()
+        || target_dirty_price.val() <= 0.0
+        || !pole.is_finite()
+    {
+        return T::from_f64(f64::NAN);
+    }
     let target = target_dirty_price.val();
-    let root = match newton_solve(
-        |y| {
-            let flow = price_d1(Dual::<1>::variable(y, 0));
-            (flow.val - target, flow.d[0])
-        },
-        guess,
-        1e-13,
-        100,
-    ) {
-        Ok(x) => x,
-        Err(_) if fallback_newton => {
-            let mut x = guess;
-            for _ in 0..64 {
-                let flow = price_d1(Dual::<1>::variable(x, 0));
-                if flow.d[0].abs() < 1e-14 || !flow.d[0].is_finite() {
-                    break;
-                }
-                let xn = x - (flow.val - target) / flow.d[0];
-                if !xn.is_finite() || (xn - x).abs() < 1e-13 {
-                    break;
-                }
-                x = xn;
-            }
-            x
-        }
-        Err(_) => guess,
+    let tol = 1e-13 * target.max(1.0);
+    let mut x = if guess.is_finite() && guess > pole {
+        guess
+    } else {
+        0.0_f64.max(pole + 0.5)
     };
+    let mut newton_root = None;
+    for _ in 0..64 {
+        let flow = price_d1(Dual::<1>::variable(x, 0));
+        let resid = flow.val - target;
+        let deriv = flow.d[0];
+        if !resid.is_finite() || !deriv.is_finite() {
+            break;
+        }
+        if resid.abs() <= tol {
+            newton_root = Some(x);
+            break;
+        }
+        if deriv.abs() < 1e-15 {
+            break;
+        }
+        let mut xn = x - resid / deriv;
+        if !xn.is_finite() {
+            break;
+        }
+        if xn <= pole {
+            xn = 0.5 * (x + pole);
+            if xn <= pole || xn == x {
+                break;
+            }
+        }
+        if (xn - x).abs() <= 1e-13 * (1.0 + xn.abs()) {
+            let check = price_d1(Dual::<1>::variable(xn, 0)).val - target;
+            if check.is_finite() && check.abs() <= 1e-10 * target.max(1.0) {
+                newton_root = Some(xn);
+            }
+            break;
+        }
+        x = xn;
+    }
+
+    let root = match newton_root {
+        Some(r) => r,
+        None => {
+            let f = |y: f64| price_d1(Dual::<1>::variable(y, 0)).val - target;
+            let eps = 1e-12 * pole.abs().max(1.0);
+            let mut anchor = if x.is_finite() && x > pole {
+                x
+            } else {
+                0.0_f64.max(pole + 0.5)
+            };
+            if !f(anchor).is_finite() {
+                anchor = 0.0_f64.max(pole + 0.5);
+            }
+            let f_anchor = f(anchor);
+            if !f_anchor.is_finite() {
+                return T::from_f64(f64::NAN);
+            }
+            let mut lo = anchor;
+            let mut f_lo = f_anchor;
+            if f_lo < 0.0 {
+                let mut bad_lo = pole;
+                let mut good_hi = lo;
+                for _ in 0..80 {
+                    let mid = 0.5 * (bad_lo + good_hi);
+                    if mid <= pole + eps || mid == bad_lo || mid == good_hi {
+                        break;
+                    }
+                    let fm = f(mid);
+                    if !fm.is_finite() {
+                        bad_lo = mid;
+                    } else if fm >= 0.0 {
+                        lo = mid;
+                        f_lo = fm;
+                        break;
+                    } else {
+                        good_hi = mid;
+                        lo = mid;
+                        f_lo = fm;
+                    }
+                }
+            }
+            let mut hi = anchor;
+            let mut f_hi = f_anchor;
+            let mut step = 1.0_f64;
+            for _ in 0..80 {
+                if f_hi <= 0.0 {
+                    break;
+                }
+                let next_hi = hi + step;
+                if !next_hi.is_finite() {
+                    break;
+                }
+                let fm = f(next_hi);
+                if !fm.is_finite() {
+                    break;
+                }
+                hi = next_hi;
+                f_hi = fm;
+                step *= 2.0;
+            }
+            if !f_lo.is_finite() || !f_hi.is_finite() || f_lo * f_hi > 0.0 {
+                return T::from_f64(f64::NAN);
+            }
+            match brent_solve(f, lo, hi, 1e-13, 200) {
+                Ok(r) if r.is_finite() && r > pole => r,
+                _ => return T::from_f64(f64::NAN),
+            }
+        }
+    };
+
     let root_flow = price_d2(Dual2::<1>::variable(root, 0));
+    if !root_flow.val.is_finite()
+        || !root_flow.d1[0].is_finite()
+        || !root_flow.d2[0][0].is_finite()
+        || root_flow.d1[0].abs() <= 1e-30
+    {
+        return T::from_f64(f64::NAN);
+    }
     ift_lift_1d(
         root,
         |x: T| price_t(x) - target_dirty_price,
@@ -1295,7 +1405,7 @@ impl ResolvedFixedRateBond {
         solve_yield_newton_ift(
             dirty_price,
             self.coupon_rate.max(-0.99),
-            true,
+            -self.freq(),
             |y| self.flows(y),
             |y| self.flows(y),
             |y| self.flows(y),
@@ -1407,7 +1517,7 @@ impl ResolvedFixedRateBond {
         solve_yield_newton_ift(
             target_dirty_price,
             self.coupon_rate.max(-0.99),
-            false,
+            -self.freq(),
             |y| self.post_tax_dirty_price(y, tax_regime),
             |y| self.post_tax_dirty_price(y, tax_regime),
             |y| self.post_tax_dirty_price(y, tax_regime),
@@ -1644,6 +1754,19 @@ impl ResolvedStepUpBond {
         }
     }
 
+    // Preserve the public full schedule; price only payments after settlement.
+    fn entitled_payments(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.payment_times
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(i, t)| {
+                self.payment_dates
+                    .get(i)
+                    .map_or(t > 0.0, |&d| d > self.settlement_date)
+            })
+    }
+
     fn flows<T: Real>(&self, y: T, tax_regime: Option<BondTaxRegime>) -> T {
         let freq = self.freq();
         let base = T::one() + y / freq;
@@ -1651,25 +1774,22 @@ impl ResolvedStepUpBond {
         let n = self.payment_times.len();
         let c_last = self.coupon_at(n.saturating_sub(1));
         let total_maturity = self.total_maturity();
-        self.payment_times
-            .iter()
-            .enumerate()
-            .fold(T::zero(), |acc, (i, t)| {
-                let c = self.coupon_at(i);
-                let coupon_net = c * (1.0 - coupon_tax);
-                let cf = if i + 1 == n {
-                    let gain = (total_maturity - self.notional - c_last).max(0.0);
-                    if self.final_coupon_included_in_redemption {
-                        total_maturity - c * coupon_tax - gain * redemption_tax
-                    } else {
-                        coupon_net + self.notional * (self.maturity_redemption_pct / 100.0)
-                            - gain * redemption_tax
-                    }
+        self.entitled_payments().fold(T::zero(), |acc, (i, t)| {
+            let c = self.coupon_at(i);
+            let coupon_net = c * (1.0 - coupon_tax);
+            let cf = if i + 1 == n {
+                let gain = (total_maturity - self.notional - c_last).max(0.0);
+                if self.final_coupon_included_in_redemption {
+                    total_maturity - c * coupon_tax - gain * redemption_tax
                 } else {
-                    coupon_net
-                };
-                acc + T::from_f64(cf) / base.powf(*t * freq)
-            })
+                    coupon_net + self.notional * (self.maturity_redemption_pct / 100.0)
+                        - gain * redemption_tax
+                }
+            } else {
+                coupon_net
+            };
+            acc + T::from_f64(cf) / base.powf(t * freq)
+        })
     }
 
     pub fn accrued_interest(&self, settlement: Date) -> f64 {
@@ -1698,19 +1818,16 @@ impl ResolvedStepUpBond {
         &self,
         discount_curve: &impl YieldTermStructure<T>,
     ) -> T {
-        self.payment_times
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| **t > 0.0)
-            .fold(T::zero(), |acc, (i, &t)| {
-                acc + T::from_f64(self.cashflow_at(i)) * discount_curve.discount_factor(t)
-            })
+        self.entitled_payments().fold(T::zero(), |acc, (i, t)| {
+            acc + T::from_f64(self.cashflow_at(i)) * discount_curve.discount_factor(t)
+        })
     }
 
     fn tree_inputs(&self) -> BondTreeInputs<'_> {
-        let cashflows = (0..self.payment_times.len())
-            .map(|index| self.cashflow_at(index))
-            .collect();
+        let mut cashflows = vec![0.0; self.payment_times.len()];
+        for (index, _) in self.entitled_payments() {
+            cashflows[index] = self.cashflow_at(index);
+        }
         BondTreeInputs {
             payment_times: &self.payment_times,
             cashflows,
@@ -1732,11 +1849,8 @@ impl ResolvedStepUpBond {
     ) -> T {
         let mut value = T::zero();
         let mut prev = 0.0;
-        let n = self.payment_times.len();
-        for i in 0..n {
-            let t = self.payment_times[i];
+        for (i, t) in self.entitled_payments() {
             if t <= 0.0 {
-                prev = t;
                 continue;
             }
             let survival_i = (-credit_spread * t).exp();
@@ -1759,11 +1873,8 @@ impl ResolvedStepUpBond {
         target_dirty_price: T,
     ) -> T {
         let flows = self
-            .payment_times
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| **t > 0.0)
-            .map(|(i, &t)| {
+            .entitled_payments()
+            .map(|(i, t)| {
                 (
                     t,
                     T::from_f64(self.cashflow_at(i)) * discount_curve.discount_factor(t),
@@ -1774,10 +1885,13 @@ impl ResolvedStepUpBond {
     }
 
     pub fn yield_to_maturity<T: Real>(&self, target_dirty_price: T) -> T {
+        if !self.entitled_payments().any(|(_, t)| t > 0.0) {
+            return T::from_f64(f64::NAN);
+        }
         solve_yield_newton_ift(
             target_dirty_price,
             self.coupon_rate_at(0).max(-0.99),
-            false,
+            -self.freq(),
             |y| self.dirty_price(y),
             |y| self.dirty_price(y),
             |y| self.dirty_price(y),
@@ -1793,10 +1907,13 @@ impl ResolvedStepUpBond {
         target_dirty_price: T,
         tax_regime: BondTaxRegime,
     ) -> T {
+        if !self.entitled_payments().any(|(_, t)| t > 0.0) {
+            return T::from_f64(f64::NAN);
+        }
         solve_yield_newton_ift(
             target_dirty_price,
             self.coupon_rate_at(0).max(-0.99),
-            false,
+            -self.freq(),
             |y| self.post_tax_dirty_price(y, tax_regime),
             |y| self.post_tax_dirty_price(y, tax_regime),
             |y| self.post_tax_dirty_price(y, tax_regime),

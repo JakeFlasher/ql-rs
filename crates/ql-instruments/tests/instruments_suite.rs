@@ -32920,3 +32920,490 @@ fn fd_barrier_grid_translation_obeys_common_price_scaling() {
     assert!((out.d1[0] - value).abs() < 1e-11, "{} {value}", out.d1[0]);
     assert!(out.d2[0][0].abs() < 1e-10);
 }
+
+#[test]
+fn fd_low_down_and_out_barrier_domain_and_ad_lanes() {
+    use ql_ad::Dual;
+    use ql_instruments::{BarrierType, Fd1dBlackScholesEngine, OptionType};
+
+    // Low DownAndOut barrier (B = 0.95 < 0.1 * S0 = 1.0) must sit strictly inside the PDE grid.
+    let engine = Fd1dBlackScholesEngine::new(400, 400);
+    let dao = engine.price_barrier(
+        10.0,
+        1000.0,
+        0.95,
+        3.0,
+        1.20,
+        0.02,
+        OptionType::Put,
+        BarrierType::DownAndOut,
+    );
+    let dai = engine.price_barrier(
+        10.0,
+        1000.0,
+        0.95,
+        3.0,
+        1.20,
+        0.02,
+        OptionType::Put,
+        BarrierType::DownAndIn,
+    );
+    let vanilla = engine.price(10.0, 1000.0, 3.0, 1.20, 0.02, 0.0, OptionType::Put);
+    // Exact reflection-principle / Reiner-Rubinstein DownAndOut put is 358.739667; vanilla is 932.429214.
+    assert!(
+        (dao - 358.739_667).abs() < 0.05,
+        "low DownAndOut put missed barrier: dao={dao}, vanilla={vanilla}"
+    );
+    assert!(
+        (dao + dai - vanilla).abs() < 0.05,
+        "in-out parity violated: dao={dao}, dai={dai}, vanilla={vanilla}"
+    );
+
+    // Non-finite AD derivative lane must not silently produce a finite primal value.
+    let bad_spot = Dual {
+        val: 100.0,
+        d: [f64::NAN],
+    };
+    let leaked = engine.price(
+        bad_spot,
+        Dual::from_value(100.0),
+        Dual::from_value(1.0),
+        Dual::from_value(0.2),
+        Dual::from_value(0.03),
+        Dual::from_value(0.0),
+        OptionType::Call,
+    );
+    assert!(leaked.val.is_nan());
+
+    // Negative expiry and negative vol must be rejected; zero expiry returns intrinsic payoff.
+    assert!(
+        engine
+            .price(100.0, 100.0, -1.0, 0.2, 0.03, 0.0, OptionType::Call)
+            .is_nan()
+    );
+    assert!(
+        engine
+            .price(100.0, 100.0, 1.0, -0.2, 0.03, 0.0, OptionType::Call)
+            .is_nan()
+    );
+    assert_eq!(
+        engine.price(110.0, 100.0, 0.0, 0.2, 0.03, 0.0, OptionType::Call),
+        10.0
+    );
+    assert_eq!(
+        engine.price_barrier(
+            90.0,
+            100.0,
+            95.0,
+            1.0,
+            0.2,
+            0.03,
+            OptionType::Put,
+            BarrierType::DownAndOut,
+        ),
+        0.0
+    );
+}
+
+#[test]
+fn seasoned_floating_step_up_and_negative_yield_bonds() {
+    use ql_ad::Dual;
+    use ql_curves::FlatForwardCurve;
+    use ql_instruments::{
+        BondTaxRegime, CallableBondTreeConfig, FixedRateBondSpec, FloatingRateBondSpec,
+        StepUpBondSpec,
+    };
+    use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Frequency};
+    use std::sync::Arc;
+
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let dc = DayCounter::Act365Fixed;
+
+    // Seasoned mid-period FRN settled 1 day before coupon uses remaining accrual year fraction.
+    let settle_frn = Date::from_ymd(2024, 6, 30).unwrap();
+    let frn = FloatingRateBondSpec {
+        effective_date: Date::from_ymd(2024, 1, 1).unwrap(),
+        maturity_date: Date::from_ymd(2026, 1, 1).unwrap(),
+        gearing: 1.0,
+        spread: 0.0,
+        cap: None,
+        floor: None,
+        frequency: Frequency::Semiannual,
+        notional: 100.0,
+        calendar: Arc::clone(&cal),
+        bdc: BusinessDayConvention::Unadjusted,
+        day_counter: dc.clone(),
+    }
+    .resolve(settle_frn);
+    let curve_5 = FlatForwardCurve::new(settle_frn, 0.05);
+    let c0 = frn.coupon_rate(&curve_5, 0);
+    assert!(
+        (c0 - 0.05).abs() < 2e-3,
+        "stub FRN coupon_rate should be ~5%, got {c0}"
+    );
+    let accrued = frn.accrued_interest(settle_frn, &curve_5);
+    assert!(
+        (accrued - 2.48).abs() < 0.15,
+        "stub FRN accrued should be ~2.48, got {accrued}"
+    );
+    let dirty = frn.dirty_price_from_curves(&curve_5, &curve_5, 0.0);
+    assert!(
+        (dirty - 102.49).abs() < 0.25,
+        "stub FRN dirty price should be ~102.49, got {dirty}"
+    );
+
+    // Seasoned StepUpBond excludes already-paid historical coupons and past default survival.
+    let settle_step = Date::from_ymd(2025, 2, 1).unwrap();
+    let step_bond = StepUpBondSpec {
+        effective_date: Date::from_ymd(2023, 1, 1).unwrap(),
+        maturity_date: Date::from_ymd(2026, 1, 1).unwrap(),
+        coupon_rates: vec![0.04, 0.05, 0.06],
+        frequency: Frequency::Annual,
+        notional: 100.0,
+        maturity_redemption_pct: 100.0,
+        final_coupon_included_in_redemption: false,
+        calendar: Arc::clone(&cal),
+        bdc: BusinessDayConvention::Unadjusted,
+        day_counter: dc.clone(),
+    }
+    .resolve(settle_step);
+    let curve_step = FlatForwardCurve::new(settle_step, 0.05);
+    let curve_dirty = step_bond.dirty_price_from_curve(&curve_step);
+    let ytm_dirty = step_bond.dirty_price(0.05);
+    // Flat continuous 5% vs annual 5% differ only by compounding (~0.12%), not +9.35 past coupons.
+    assert!(
+        (ytm_dirty - curve_dirty).abs() < 0.3,
+        "step-up dirty_price(5%)={ytm_dirty} vs curve={curve_dirty}"
+    );
+    let ytm = step_bond.yield_to_maturity(curve_dirty);
+    assert!(
+        (ytm - (0.05_f64.exp() - 1.0)).abs() < 1e-10,
+        "step-up YTM mismatch: {ytm}"
+    );
+    assert!((step_bond.dirty_price(ytm) - curve_dirty).abs() < 1e-11);
+    let floor = step_bond.risky_bond_floor(&curve_step, 0.10, 1.0);
+    assert!(
+        floor <= curve_dirty + 1e-12,
+        "risky_bond_floor {floor} exceeded risk-free dirty price {curve_dirty}"
+    );
+
+    // Ex-coupon settlement (t == 0) excludes the payment on settlement date from tree_inputs.
+    let settle_ex = Date::from_ymd(2025, 1, 1).unwrap();
+    let step_ex = StepUpBondSpec {
+        effective_date: Date::from_ymd(2023, 1, 1).unwrap(),
+        maturity_date: Date::from_ymd(2026, 1, 1).unwrap(),
+        coupon_rates: vec![0.04, 0.05, 0.06],
+        frequency: Frequency::Annual,
+        notional: 100.0,
+        maturity_redemption_pct: 100.0,
+        final_coupon_included_in_redemption: false,
+        calendar: Arc::clone(&cal),
+        bdc: BusinessDayConvention::Unadjusted,
+        day_counter: dc.clone(),
+    }
+    .resolve(settle_ex);
+    let curve_ex = FlatForwardCurve::new(settle_ex, 0.05);
+    let straight_ex = step_ex.dirty_price_from_curve(&curve_ex);
+    let tree_ex = step_ex.price_with_embedded_options(
+        &curve_ex,
+        0.0,
+        &CallableBondTreeConfig {
+            rate_volatility: 0.0,
+            steps: 12,
+            exercises: vec![],
+        },
+    );
+    assert!(
+        (tree_ex - straight_ex).abs() < 1e-10,
+        "ex-coupon step-up tree price {tree_ex} leaked t==0 flow vs {straight_ex}"
+    );
+
+    // Deep negative yield near periodic compounding pole (-freq) converges with exact IFT AD.
+    let settle_neg = Date::from_ymd(2024, 1, 1).unwrap();
+    let fixed_bond = FixedRateBondSpec::new(
+        settle_neg,
+        Date::from_ymd(2026, 1, 1).unwrap(),
+        0.02,
+        Frequency::Semiannual,
+        100.0,
+        cal,
+        BusinessDayConvention::Unadjusted,
+        dc,
+    )
+    .resolve(settle_neg);
+    let true_y = -0.688;
+    let target_dirty = fixed_bond.dirty_price(true_y);
+    let ytm_ad = fixed_bond.yield_to_maturity(Dual::<1>::variable(target_dirty, 0));
+    assert!((ytm_ad.val - true_y).abs() < 1e-11, "got {}", ytm_ad.val);
+    let eps = 1e-6;
+    let fd = (fixed_bond.yield_to_maturity(target_dirty + eps)
+        - fixed_bond.yield_to_maturity(target_dirty - eps))
+        / (2.0 * eps);
+    assert!(
+        (ytm_ad.d[0] - fd).abs() < 1e-7 * (1.0 + fd.abs()),
+        "AD {} vs FD {fd}",
+        ytm_ad.d[0]
+    );
+    let target_post_tax =
+        fixed_bond.post_tax_dirty_price(true_y, BondTaxRegime::IndividualOrPublicFund20Pct);
+    let post_tax_ytm = fixed_bond
+        .post_tax_yield_to_maturity(target_post_tax, BondTaxRegime::IndividualOrPublicFund20Pct);
+    assert!((post_tax_ytm - true_y).abs() < 1e-11);
+    assert!(fixed_bond.yield_to_maturity(-5.0).is_nan());
+    assert!(
+        fixed_bond
+            .yield_to_maturity(Dual {
+                val: 100.0,
+                d: [f64::NAN],
+            })
+            .val
+            .is_nan()
+    );
+}
+
+#[test]
+fn equity_analytics_reject_nan_ad_lanes_and_rollback_tape_on_error() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    use ql_curves::FlatForwardCurve;
+    use ql_instruments::{
+        DilutiveWarrantSpec, DividendSchedule, EquityForwardParityQuote, StockBorrowRecallSpec,
+        VarianceSwapStrikeQuote, bootstrap_equity_dividend_and_borrow_curve,
+        evaluate_stock_borrow_and_recall_risk, price_dilutive_warrant_and_rights_issue,
+        replicate_variance_and_volatility_swap_strikes,
+    };
+    use ql_time::Date;
+
+    let nan_d = Dual {
+        val: 100.0,
+        d: [f64::NAN],
+    };
+    let borrow_bad = StockBorrowRecallSpec {
+        spot: nan_d,
+        strike: Dual::from_value(100.0),
+        maturity_years: 1.0,
+        risk_free_rate: Dual::from_value(0.03),
+        dividend_yield: Dual::from_value(0.01),
+        volatility: Dual::from_value(0.20),
+        base_borrow_fee: Dual::from_value(0.01),
+        recall_intensity: Dual::from_value(0.5),
+        recall_replacement_spread: Dual::from_value(0.02),
+    };
+    assert!(evaluate_stock_borrow_and_recall_risk(&borrow_bad).is_err());
+
+    let warrant_bad = DilutiveWarrantSpec {
+        spot: nan_d,
+        strike: Dual::from_value(100.0),
+        existing_shares: Dual::from_value(1_000_000.0),
+        warrants_issued: Dual::from_value(100_000.0),
+        shares_per_warrant: Dual::from_value(1.0),
+        rights_subscription_price: Dual::from_value(80.0),
+        rights_ratio_per_share: Dual::from_value(0.2),
+        risk_free_rate: Dual::from_value(0.03),
+        dividend_yield: Dual::from_value(0.01),
+        volatility: Dual::from_value(0.25),
+        expiry: 1.0,
+    };
+    assert!(price_dilutive_warrant_and_rights_issue(&warrant_bad).is_err());
+
+    let strip_bad = vec![
+        VarianceSwapStrikeQuote {
+            strike: Dual::from_value(90.0),
+            put_price: Dual::from_value(2.0),
+            call_price: Dual::from_value(14.0),
+        },
+        VarianceSwapStrikeQuote {
+            strike: Dual::from_value(100.0),
+            put_price: Dual {
+                val: 6.0,
+                d: [f64::NAN],
+            },
+            call_price: Dual::from_value(8.0),
+        },
+        VarianceSwapStrikeQuote {
+            strike: Dual::from_value(110.0),
+            put_price: Dual::from_value(13.0),
+            call_price: Dual::from_value(3.0),
+        },
+    ];
+    assert!(
+        replicate_variance_and_volatility_swap_strikes(
+            Dual::from_value(102.0),
+            Dual::from_value(0.03),
+            1.0,
+            Dual::from_value(0.01),
+            &strip_bad,
+        )
+        .is_err()
+    );
+
+    // TapeVar rollback on pillar-2 failure in bootstrap_equity_dividend_and_borrow_curve.
+    let guard = TapeScope::guard();
+    let spot_tv = TapeScope::with_active(|t| t.input(100.0));
+    let before = TapeScope::with_active(|t| t.len());
+    let ref_date = Date::from_ymd(2025, 1, 2).unwrap();
+    let disc = FlatForwardCurve::new(ref_date, TapeVar::from_f64(0.03));
+    let divs = DividendSchedule::default();
+    let quotes = [
+        EquityForwardParityQuote {
+            expiry: 0.5,
+            strike: TapeVar::from_f64(100.0),
+            call_price: TapeVar::from_f64(5.0),
+            put_price: TapeVar::from_f64(3.5),
+        },
+        // Put hugely exceeds strike + call so implied forward <= 0 on pillar 2.
+        EquityForwardParityQuote {
+            expiry: 1.0,
+            strike: TapeVar::from_f64(100.0),
+            call_price: TapeVar::from_f64(1.0),
+            put_price: TapeVar::from_f64(200.0),
+        },
+    ];
+    assert!(
+        bootstrap_equity_dividend_and_borrow_curve(
+            spot_tv,
+            TapeVar::from_f64(0.0),
+            &divs,
+            &disc,
+            &quotes,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
+}
+
+#[test]
+fn bjerksund_stensland_negative_carry_long_dated_bounds_and_dual2() {
+    use ql_ad::{Dual2, Real};
+    use ql_instruments::{BjerksundStensland1993Engine, BjerksundStensland2002Engine};
+    use ql_vol::black_scholes_price;
+
+    // Negative cost-of-carry b = r - q = -0.09 (call) and b_eff = q - r = -0.09 (put)
+    // have tau_peak = (sigma / b)^2 = (0.20 / 0.09)^2 ~= 4.9383 years.
+    let v = 0.20_f64;
+    let tau_peak = (v / 0.09_f64).powi(2);
+    let phi_inv = (5.0_f64.sqrt() - 1.0) * 0.5;
+    let tau_split = tau_peak / phi_inv;
+
+    for (is_call, r, q) in [(true, 0.01, 0.10), (false, 0.10, 0.01)] {
+        for &s in &[70.0_f64, 100.0, 130.0] {
+            let k = 100.0_f64;
+            let intr = if is_call {
+                (s - k).max(0.0)
+            } else {
+                (k - s).max(0.0)
+            };
+            for &t in &[1.0, 4.9, tau_peak, 5.0, 7.0, tau_split, 15.0, 30.0, 50.0] {
+                let euro = black_scholes_price(s, k, v, t, r, q, is_call);
+                let p93 = BjerksundStensland1993Engine::price(s, k, r, q, v, t, is_call);
+                let p02 = BjerksundStensland2002Engine::price(s, k, r, q, v, t, is_call);
+                for (label, p) in [("BS93", p93), ("BS2002", p02)] {
+                    assert!(
+                        p.is_finite() && p >= 0.0 && p >= euro - 1e-12 && p >= intr - 1e-12,
+                        "{label} is_call={is_call} s={s} t={t}: p={p} euro={euro} intr={intr}"
+                    );
+                }
+            }
+        }
+
+        // C^1 continuity across tau_peak in expiry for both BS93 and BS2002.
+        let eps_t = 1e-5;
+        for is_2002 in [false, true] {
+            let eval_t = |t: Dual2<1>| {
+                if is_2002 {
+                    BjerksundStensland2002Engine::price(
+                        Dual2::from_value(100.0),
+                        Dual2::from_value(100.0),
+                        Dual2::from_value(r),
+                        Dual2::from_value(q),
+                        Dual2::from_value(v),
+                        t,
+                        is_call,
+                    )
+                } else {
+                    BjerksundStensland1993Engine::price(
+                        Dual2::from_value(100.0),
+                        Dual2::from_value(100.0),
+                        Dual2::from_value(r),
+                        Dual2::from_value(q),
+                        Dual2::from_value(v),
+                        t,
+                        is_call,
+                    )
+                }
+            };
+            let lo = eval_t(Dual2::variable(tau_peak - eps_t, 0));
+            let hi = eval_t(Dual2::variable(tau_peak + eps_t, 0));
+            assert!(lo.all_lanes_finite() && hi.all_lanes_finite());
+            assert!(
+                (lo.val - hi.val).abs() < 1e-4,
+                "value jump across tau_peak (bs2002={is_2002}, call={is_call}): {} vs {}",
+                lo.val,
+                hi.val
+            );
+            assert!(
+                (lo.d1[0] - hi.d1[0]).abs() < 1e-4,
+                "d1/dt jump across tau_peak (bs2002={is_2002}, call={is_call}): {} vs {}",
+                lo.d1[0],
+                hi.d1[0]
+            );
+        }
+
+        // Smoothness across BS2002 -> BS93 plateau join at t1 = tau_peak.
+        let p_below =
+            BjerksundStensland2002Engine::price(100.0, 100.0, r, q, v, tau_split - 1e-5, is_call);
+        let p_above =
+            BjerksundStensland2002Engine::price(100.0, 100.0, r, q, v, tau_split + 1e-5, is_call);
+        assert!(
+            (p_below - p_above).abs() < 1e-4,
+            "BS2002 jump at t1=tau_peak (call={is_call}): {p_below} vs {p_above}"
+        );
+
+        // Long-dated (t = 30.0 >> tau_peak) Dual2 spot delta & gamma match central FD.
+        let t_long = 30.0;
+        let h_s = 1e-3;
+        for is_2002 in [false, true] {
+            let f_s = |sv: f64| {
+                if is_2002 {
+                    BjerksundStensland2002Engine::price(sv, 100.0, r, q, v, t_long, is_call)
+                } else {
+                    BjerksundStensland1993Engine::price(sv, 100.0, r, q, v, t_long, is_call)
+                }
+            };
+            let ad = if is_2002 {
+                BjerksundStensland2002Engine::price(
+                    Dual2::<1>::variable(100.0, 0),
+                    Dual2::from_value(100.0),
+                    Dual2::from_value(r),
+                    Dual2::from_value(q),
+                    Dual2::from_value(v),
+                    Dual2::from_value(t_long),
+                    is_call,
+                )
+            } else {
+                BjerksundStensland1993Engine::price(
+                    Dual2::<1>::variable(100.0, 0),
+                    Dual2::from_value(100.0),
+                    Dual2::from_value(r),
+                    Dual2::from_value(q),
+                    Dual2::from_value(v),
+                    Dual2::from_value(t_long),
+                    is_call,
+                )
+            };
+            let fd1 = (f_s(100.0 + h_s) - f_s(100.0 - h_s)) / (2.0 * h_s);
+            let fd2 = (f_s(100.0 + h_s) - 2.0 * f_s(100.0) + f_s(100.0 - h_s)) / (h_s * h_s);
+            assert!(ad.all_lanes_finite());
+            assert!(
+                (ad.d1[0] - fd1).abs() < 1e-6,
+                "long-dated d1 mismatch (bs2002={is_2002}, call={is_call}): {} vs {fd1}",
+                ad.d1[0]
+            );
+            assert!(
+                (ad.d2[0][0] - fd2).abs() < 1e-4,
+                "long-dated d2 mismatch (bs2002={is_2002}, call={is_call}): {} vs {fd2}",
+                ad.d2[0][0]
+            );
+        }
+    }
+}

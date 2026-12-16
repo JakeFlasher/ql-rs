@@ -204,9 +204,9 @@ pub fn step_signature(
 }
 
 #[inline]
-fn step_signature_unchecked(
-    sig: &mut [f64],
-    dx: &[f64],
+fn step_signature_unchecked<T: Real>(
+    sig: &mut [T],
+    dx: &[T],
     c: usize,
     level: usize,
     offsets: &[usize; MAX_SIGNATURE_LEVEL + 2],
@@ -218,13 +218,13 @@ fn step_signature_unchecked(
         let o3 = offsets[3];
         let o4 = offsets[4];
         for i1 in 0..c {
-            let t1 = sig[o1 + i1] + 0.25 * s0 * dx[i1];
+            let t1 = sig[o1 + i1] + s0 * dx[i1] * 0.25;
             for i2 in 0..c {
                 let idx2 = i1 * c + i2;
-                let t2 = sig[o2 + idx2] + (1.0 / 3.0) * t1 * dx[i2];
+                let t2 = sig[o2 + idx2] + t1 * dx[i2] * (1.0 / 3.0);
                 for i3 in 0..c {
                     let idx3 = idx2 * c + i3;
-                    let t3 = sig[o3 + idx3] + 0.5 * t2 * dx[i3];
+                    let t3 = sig[o3 + idx3] + t2 * dx[i3] * 0.5;
                     let base4 = o4 + idx3 * c;
                     for i4 in 0..c {
                         sig[base4 + i4] += t3 * dx[i4];
@@ -237,10 +237,10 @@ fn step_signature_unchecked(
         let o2 = offsets[2];
         let o3 = offsets[3];
         for i1 in 0..c {
-            let t1 = sig[o1 + i1] + (1.0 / 3.0) * s0 * dx[i1];
+            let t1 = sig[o1 + i1] + s0 * dx[i1] * (1.0 / 3.0);
             for i2 in 0..c {
                 let idx2 = i1 * c + i2;
-                let t2 = sig[o2 + idx2] + 0.5 * t1 * dx[i2];
+                let t2 = sig[o2 + idx2] + t1 * dx[i2] * 0.5;
                 let base3 = o3 + idx2 * c;
                 for i3 in 0..c {
                     sig[base3 + i3] += t2 * dx[i3];
@@ -251,7 +251,7 @@ fn step_signature_unchecked(
     if level >= 2 {
         let o2 = offsets[2];
         for i1 in 0..c {
-            let t1 = sig[o1 + i1] + 0.5 * s0 * dx[i1];
+            let t1 = sig[o1 + i1] + s0 * dx[i1] * 0.5;
             let base2 = o2 + i1 * c;
             for i2 in 0..c {
                 sig[base2 + i2] += t1 * dx[i2];
@@ -291,14 +291,14 @@ pub fn tensor_product_truncated(
 }
 
 #[inline]
-fn tensor_product_into(
-    a: &[f64],
-    b: &[f64],
+fn tensor_product_into<T: Real>(
+    a: &[T],
+    b: &[T],
     level: usize,
     offsets: &[usize; MAX_SIGNATURE_LEVEL + 2],
-    out: &mut [f64],
+    out: &mut [T],
 ) {
-    out.fill(0.0);
+    out.fill(T::zero());
     for m in 0..=level {
         let out_base = offsets[m];
         for p in 0..=m {
@@ -309,7 +309,7 @@ fn tensor_product_into(
             let b_base = offsets[q];
             for ru in 0..len_p {
                 let av = a[a_base + ru];
-                if av == 0.0 {
+                if av.val() == 0.0 && !av.has_nonzero_derivative_lanes() {
                     continue;
                 }
                 let dst = out_base + ru * len_q;
@@ -384,30 +384,30 @@ pub fn tensor_log_truncated(
 }
 
 #[inline]
-fn tensor_log_into(
-    sig: &[f64],
+fn tensor_log_into<T: Real>(
+    sig: &[T],
     level: usize,
     offsets: &[usize; MAX_SIGNATURE_LEVEL + 2],
-    x_scratch: &mut [f64],
-    prod_scratch: &mut [f64],
-    out: &mut [f64],
+    x_scratch: &mut [T],
+    prod_scratch: &mut [T],
+    out: &mut [T],
 ) {
     let dim = offsets[level + 1];
-    x_scratch[0] = 0.0;
+    x_scratch[0] = T::zero();
     x_scratch[1..dim].copy_from_slice(&sig[1..dim]);
     let sign_n = if level % 2 == 1 { 1.0 } else { -1.0 };
     let coeff_n = sign_n / (level as f64);
-    out[0] = 0.0;
+    out[0] = T::zero();
     for i in 1..dim {
-        out[i] = coeff_n * x_scratch[i];
+        out[i] = x_scratch[i] * coeff_n;
     }
     for k in (1..level).rev() {
         tensor_product_into(x_scratch, out, level, offsets, prod_scratch);
         let sign_k = if k % 2 == 1 { 1.0 } else { -1.0 };
         let coeff_k = sign_k / (k as f64);
-        out[0] = 0.0;
+        out[0] = T::zero();
         for i in 1..dim {
-            out[i] = coeff_k * x_scratch[i] + prod_scratch[i];
+            out[i] = x_scratch[i] * coeff_k + prod_scratch[i];
         }
     }
 }
@@ -645,13 +645,13 @@ impl LyndonBasis {
     }
 
     #[inline]
-    fn extract_into(
+    fn extract_into<T: Real>(
         &self,
-        sig: &[f64],
-        x_scratch: &mut [f64],
-        prod_scratch: &mut [f64],
-        log_scratch: &mut [f64],
-        out: &mut [f64],
+        sig: &[T],
+        x_scratch: &mut [T],
+        prod_scratch: &mut [T],
+        log_scratch: &mut [T],
+        out: &mut [T],
     ) {
         tensor_log_into(
             sig,
@@ -1423,15 +1423,15 @@ impl AugmentationScaler {
     }
 
     #[inline]
-    fn write_augmented_point(
+    fn write_augmented_point<T: Real>(
         &self,
         tau: f64,
-        state: &[f64],
-        intrinsic: f64,
+        state: &[T],
+        intrinsic: T,
         mode: StateAugmentationMode,
-        out: &mut [f64],
+        out: &mut [T],
     ) {
-        out[0] = tau;
+        out[0] = T::from_f64(tau);
         let d = state.len();
         for i in 0..d {
             out[1 + i] = (state[i] - self.state_center[i]) / self.state_scale[i];
@@ -1445,8 +1445,8 @@ impl AugmentationScaler {
                 let zp = intrinsic / self.payoff_scale;
                 let u = out[1];
                 out[1 + d] = zp;
-                out[2 + d] = 1.0 - u;
-                out[3 + d] = 1.0 - 2.0 * u + 0.5 * u * u;
+                out[2 + d] = T::one() - u;
+                out[3 + d] = T::one() - u * 2.0 + u * u * 0.5;
             }
         }
     }
@@ -1755,6 +1755,26 @@ pub fn solve_signature_primal_stopping<F>(
 where
     F: Fn(usize, f64, &[f64]) -> f64,
 {
+    solve_signature_primal_stopping_with_itm_filter(
+        train_paths,
+        eval_paths,
+        config,
+        intrinsic_payoff,
+        |_step, _t, _st, raw_payoff| raw_payoff > 0.0,
+    )
+}
+
+fn solve_signature_primal_stopping_with_itm_filter<F, G>(
+    train_paths: &NonMarkovianPathBatch,
+    eval_paths: &NonMarkovianPathBatch,
+    config: &SignaturePrimalConfig,
+    intrinsic_payoff: F,
+    is_itm: G,
+) -> Result<SignaturePrimalReport, SignatureStoppingError>
+where
+    F: Fn(usize, f64, &[f64]) -> f64,
+    G: Fn(usize, f64, &[f64], f64) -> bool,
+{
     let (n_train, n_steps, state_dim, _) = train_paths.validate()?;
     let (n_eval, eval_steps, eval_state_dim, _) = eval_paths.validate()?;
     if eval_steps != n_steps {
@@ -1825,8 +1845,9 @@ where
     for step in (1..n_steps).rev() {
         sample_idx.clear();
         if config.itm_only {
+            let tk = train_paths.times[step];
             for (p, r_row) in train_raw.iter().enumerate() {
-                if r_row[step] > 0.0 {
+                if is_itm(step, tk, &train_paths.states[p][step], r_row[step]) {
                     sample_idx.push(p);
                 }
             }
@@ -1878,7 +1899,14 @@ where
             if w.is_empty() {
                 continue;
             }
-            if config.itm_only && eval_raw[p][step] <= 0.0 {
+            if config.itm_only
+                && !is_itm(
+                    step,
+                    eval_paths.times[step],
+                    &eval_paths.states[p][step],
+                    eval_raw[p][step],
+                )
+            {
                 continue;
             }
             let cont = w
@@ -2610,7 +2638,11 @@ fn intrinsic_real<T: Real>(spot: T, strike: T, is_call: bool, smoothing_width: f
     if smoothing_width > 0.0 {
         let eps2 = T::from_f64(smoothing_width * smoothing_width);
         let root = (diff * diff + eps2).sqrt();
-        (diff + root) * 0.5
+        if diff.val() >= 0.0 {
+            (diff + root) * 0.5
+        } else {
+            eps2 / ((root - diff) * 2.0)
+        }
     } else {
         diff.max_val(T::zero())
     }
@@ -2622,6 +2654,36 @@ fn intrinsic_real<T: Real>(spot: T, strike: T, is_call: bool, smoothing_width: f
 pub fn price_signature_bermudan_option<T: Real>(
     spec: &SignatureBermudanSpec<T>,
 ) -> Result<SignatureBermudanResult<T>, SignatureStoppingError> {
+    ql_ad::TapeScope::rollback_on_err(|| price_signature_bermudan_option_inner(spec))
+}
+
+fn price_signature_bermudan_option_inner<T: Real>(
+    spec: &SignatureBermudanSpec<T>,
+) -> Result<SignatureBermudanResult<T>, SignatureStoppingError> {
+    if [
+        spec.spot,
+        spec.strike,
+        spec.rate,
+        spec.dividend,
+        spec.vol,
+        spec.maturity,
+    ]
+    .iter()
+    .any(|x| !x.all_lanes_finite())
+        || !spec.payoff_smoothing_width.is_finite()
+        || spec.payoff_smoothing_width < 0.0
+        || !spec.ridge_lambda.is_finite()
+        || spec.ridge_lambda < 0.0
+        || !spec.dual_lambda.is_finite()
+        || spec.dual_lambda < 0.0
+        || !spec.dual_smooth_tau.is_finite()
+        || (spec.compute_dual && spec.dual_smooth_tau <= 0.0)
+        || (!spec.compute_dual && spec.dual_smooth_tau < 0.0)
+    {
+        return Err(SignatureStoppingError::InvalidInput(
+            "invalid SignatureBermudanSpec parameters".into(),
+        ));
+    }
     let s0_f = spec.spot.val();
     let k_f = spec.strike.val();
     let r_f = spec.rate.val();
@@ -2629,15 +2691,9 @@ pub fn price_signature_bermudan_option<T: Real>(
     let vol_f = spec.vol.val();
     let mat_f = spec.maturity.val();
 
-    if !s0_f.is_finite()
-        || s0_f <= 0.0
-        || !k_f.is_finite()
+    if s0_f <= 0.0
         || k_f < 0.0
-        || !r_f.is_finite()
-        || !q_f.is_finite()
-        || !vol_f.is_finite()
         || vol_f < 0.0
-        || !mat_f.is_finite()
         || mat_f <= 0.0
         || spec.n_steps == 0
         || spec.n_train_paths < 4
@@ -2675,15 +2731,14 @@ pub fn price_signature_bermudan_option<T: Real>(
     let is_call = spec.is_call;
     let smooth_w = spec.payoff_smoothing_width;
     let payoff_fn = move |_step: usize, _t: f64, st: &[f64]| -> f64 {
-        let raw_diff = if is_call { st[0] - k_f } else { k_f - st[0] };
+        intrinsic_real(st[0], k_f, is_call, smooth_w)
+    };
+    let itm_filter = move |_step: usize, _t: f64, st: &[f64], raw_payoff: f64| -> bool {
         if smooth_w > 0.0 {
-            if raw_diff <= -2.0 * smooth_w {
-                0.0
-            } else {
-                intrinsic_real(st[0], k_f, is_call, smooth_w)
-            }
+            let raw_diff = if is_call { st[0] - k_f } else { k_f - st[0] };
+            raw_diff > -2.0 * smooth_w
         } else {
-            raw_diff.max(0.0)
+            raw_payoff > 0.0
         }
     };
 
@@ -2696,8 +2751,13 @@ pub fn price_signature_bermudan_option<T: Real>(
         discount_rate: r_f,
         ridge_lambda: spec.ridge_lambda.max(MIN_RIDGE_LAMBDA),
     };
-    let primal_rep =
-        solve_signature_primal_stopping(&train_batch, &eval_batch, &primal_cfg, payoff_fn)?;
+    let primal_rep = solve_signature_primal_stopping_with_itm_filter(
+        &train_batch,
+        &eval_batch,
+        &primal_cfg,
+        payoff_fn,
+        itm_filter,
+    )?;
 
     let dual_info = if spec.compute_dual {
         let dual_cfg = SignatureDualConfig {
@@ -2713,41 +2773,30 @@ pub fn price_signature_bermudan_option<T: Real>(
         let dual_rep =
             solve_signature_dual_stopping(&train_batch, &eval_batch, &dual_cfg, payoff_fn)?;
 
-        // Reconstruct frozen pathwise scalar martingale M^*_{p, n} on eval_batch.
+        // Prepare frozen scalar training scaler & basis metadata so M_{p,k}(\alpha^*, \widehat{X}(\theta))
+        // propagates generic T: Real through the pathwise signature features at fixed \alpha^*.
         let channels = spec.augmentation.augmented_channels(1);
+        let (offsets, sig_dim) = level_offsets(channels, spec.truncation_level)?;
         let lyndon_opt = match spec.basis_kind {
             SignatureBasisKind::TruncatedSignature => None,
             SignatureBasisKind::TruncatedLogSignature => {
                 Some(LyndonBasis::new(channels, spec.truncation_level)?)
             }
         };
-        let (train_raw, _) = evaluate_payoff_tables(&train_batch, r_f, &payoff_fn)?;
-        let (eval_raw, _) = evaluate_payoff_tables(&eval_batch, r_f, &payoff_fn)?;
-        let scaler = AugmentationScaler::fit(&train_batch.states, &train_raw);
-        let (eval_feats, feat_dim, _) = compute_batch_features(
-            &eval_batch,
-            &eval_raw,
-            &scaler,
-            spec.basis_kind,
-            spec.truncation_level,
-            spec.augmentation,
-            lyndon_opt.as_ref(),
-        )?;
-        let mut m_star = vec![vec![0.0; spec.n_steps + 1]; spec.n_eval_paths];
-        for p in 0..spec.n_eval_paths {
-            let mut acc = 0.0;
-            for u in 0..spec.n_steps {
-                let dw = eval_batch.brownian_increments[p][u][0];
-                let phi = &eval_feats[p][u];
-                let mut dm = 0.0;
-                for d in 0..feat_dim {
-                    dm += dual_rep.weights[d] * phi[d] * dw;
-                }
-                acc += dm;
-                m_star[p][u + 1] = acc;
+        let feat_dim = match spec.basis_kind {
+            SignatureBasisKind::TruncatedSignature => sig_dim,
+            SignatureBasisKind::TruncatedLogSignature => {
+                1 + lyndon_opt
+                    .as_ref()
+                    .expect("LyndonBasis required for TruncatedLogSignature")
+                    .dimension()
             }
-        }
-        Some((dual_rep, m_star))
+        };
+        let (train_raw, _) = evaluate_payoff_tables(&train_batch, r_f, &payoff_fn)?;
+        let scaler = AugmentationScaler::fit(&train_batch.states, &train_raw);
+        Some((
+            dual_rep, scaler, lyndon_opt, channels, offsets, sig_dim, feat_dim,
+        ))
     } else {
         None
     };
@@ -2768,16 +2817,59 @@ pub fn price_signature_bermudan_option<T: Real>(
     let rng = PhiloxRng::new(eval_seed);
     let mut primal_sum = T::zero();
     let mut dual_sum = T::zero();
-    let tau_smooth = T::from_f64(spec.dual_smooth_tau.max(1e-4));
+    let tau_floor = 1e-8 * s0_f.max(k_f).max(f64::MIN_POSITIVE);
+    let tau_smooth = T::from_f64(spec.dual_smooth_tau.max(tau_floor));
     let mut a_steps = Vec::with_capacity(n_steps + 1);
 
-    for p in 0..spec.n_eval_paths {
+    let (
+        mut prev_aug,
+        mut curr_aug,
+        mut dx,
+        mut sig,
+        mut phi,
+        mut x_scratch,
+        mut prod_scratch,
+        mut log_scratch,
+    ) = if let Some((_, _, _, channels, _, sig_dim, feat_dim)) = &dual_info {
+        let log_len = if spec.basis_kind == SignatureBasisKind::TruncatedLogSignature {
+            *sig_dim
+        } else {
+            0
+        };
+        (
+            vec![T::zero(); *channels],
+            vec![T::zero(); *channels],
+            vec![T::zero(); *channels],
+            vec![T::zero(); *sig_dim],
+            vec![T::zero(); *feat_dim],
+            vec![T::zero(); log_len],
+            vec![T::zero(); log_len],
+            vec![T::zero(); log_len],
+        )
+    } else {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+
+    for (p, &tau_idx) in primal_rep
+        .eval_stopping_steps
+        .iter()
+        .enumerate()
+        .take(spec.n_eval_paths)
+    {
         let (base_idx, sign) = if spec.antithetic {
             ((p / 2) as u64, if p % 2 == 0 { 1.0 } else { -1.0 })
         } else {
             (p as u64, 1.0)
         };
-        let tau_idx = primal_rep.eval_stopping_steps[p];
         let max_step_needed = if dual_info.is_some() {
             n_steps
         } else {
@@ -2785,24 +2877,77 @@ pub fn price_signature_bermudan_option<T: Real>(
         };
 
         let mut s = spec.spot;
-        let mut chosen_payoff = if tau_idx == 0 {
-            intrinsic_real(s, spec.strike, is_call, smooth_w)
-        } else {
-            T::zero()
-        };
+        let g0 = intrinsic_real(s, spec.strike, is_call, smooth_w);
+        let mut chosen_payoff = if tau_idx == 0 { g0 } else { T::zero() };
 
-        if let Some((_, ref m_star)) = dual_info {
+        if let Some((ref dual_rep, ref scaler, ref lyndon_opt, channels, offsets, _, feat_dim)) =
+            dual_info
+        {
             a_steps.clear();
-            let z0 = intrinsic_real(s, spec.strike, is_call, smooth_w);
-            a_steps.push(z0);
-            for k in 1..=max_step_needed {
+            a_steps.push(g0);
+            sig.fill(T::zero());
+            sig[0] = T::one();
+            phi.fill(T::zero());
+            phi[0] = T::one();
+            scaler.write_augmented_point(0.0, &[s], g0, spec.augmentation, &mut prev_aug);
+            let mut m_acc = T::zero();
+            let weights = &dual_rep.weights;
+
+            for (k, &df_k) in disc_factors
+                .iter()
+                .enumerate()
+                .take(max_step_needed + 1)
+                .skip(1)
+            {
                 let z_draw = rng.normal4(base_idx, (k - 1) as u32)[0] * sign;
+                let dw = sqrt_dt * z_draw;
+                let mut integrand = T::zero();
+                for d in 0..feat_dim {
+                    let w = weights[d];
+                    if w != 0.0 && (phi[d].val() != 0.0 || phi[d].has_nonzero_derivative_lanes()) {
+                        integrand += phi[d] * w;
+                    }
+                }
+                m_acc += integrand * dw;
+
                 s = s * exp_drift * (vol_sqrt_dt * z_draw).exp();
-                let zk = disc_factors[k] * intrinsic_real(s, spec.strike, is_call, smooth_w);
+                let gk = intrinsic_real(s, spec.strike, is_call, smooth_w);
+                let zk = df_k * gk;
                 if k == tau_idx {
                     chosen_payoff = zk;
                 }
-                a_steps.push(zk - T::from_f64(m_star[p][k]));
+                a_steps.push(zk - m_acc);
+
+                if k < max_step_needed {
+                    let tau_k = (k as f64) / (n_steps as f64);
+                    scaler.write_augmented_point(tau_k, &[s], gk, spec.augmentation, &mut curr_aug);
+                    for c_idx in 0..channels {
+                        dx[c_idx] = curr_aug[c_idx] - prev_aug[c_idx];
+                        prev_aug[c_idx] = curr_aug[c_idx];
+                    }
+                    step_signature_unchecked(
+                        &mut sig,
+                        &dx,
+                        channels,
+                        spec.truncation_level,
+                        &offsets,
+                    );
+                    match spec.basis_kind {
+                        SignatureBasisKind::TruncatedSignature => {
+                            phi.copy_from_slice(&sig);
+                        }
+                        SignatureBasisKind::TruncatedLogSignature => {
+                            phi[0] = T::one();
+                            lyndon_opt.as_ref().unwrap().extract_into(
+                                &sig,
+                                &mut x_scratch,
+                                &mut prod_scratch,
+                                &mut log_scratch,
+                                &mut phi[1..],
+                            );
+                        }
+                    }
+                }
             }
             let mut a_max_val = f64::NEG_INFINITY;
             let mut a_max_idx = 0usize;
@@ -2837,10 +2982,21 @@ pub fn price_signature_bermudan_option<T: Real>(
 
     let inv_eval = 1.0 / (spec.n_eval_paths as f64);
     let primal_value = primal_sum * inv_eval;
+    if !primal_value.all_lanes_finite() {
+        return Err(SignatureStoppingError::RegressionFailed(
+            "non-finite primal signature stopping value".into(),
+        ));
+    }
     let (dual_smooth_value, dual_exact_upper_bound, dual_se) =
-        if let Some((dual_rep, _)) = dual_info {
+        if let Some((dual_rep, _, _, _, _, _, _)) = dual_info {
+            let dv = dual_sum * inv_eval;
+            if !dv.all_lanes_finite() {
+                return Err(SignatureStoppingError::DualOptimizationFailed(
+                    "non-finite dual signature stopping value".into(),
+                ));
+            }
             (
-                Some(dual_sum * inv_eval),
+                Some(dv),
                 Some(dual_rep.upper_bound),
                 Some(dual_rep.upper_se),
             )

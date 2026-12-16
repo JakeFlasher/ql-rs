@@ -2118,3 +2118,136 @@ fn swaption_ad_dual_dual2_tape_ift_and_rollback() {
         "Margrabe rho=+1 exact d/drho",
     );
 }
+
+#[test]
+fn apo_rejects_active_ad_at_deterministic_digital_kink_and_rank_deficient_cholesky() {
+    let as_of = d(2025, 4, 1);
+    let dc = DayCounter::Act365Fixed;
+
+    // 1. Deterministic ATM CashOrNothing digital kink: f64 succeeds at 0.5*cash, active AD errors.
+    let disc_f64 = flat_curve(as_of, 0.0, &dc);
+    let apo_f64 = DatedCommodityApo::new(
+        vec![CommodityApoFixing::spot(
+            d(2025, 7, 1),
+            1.0,
+            80.0,
+            Some(0.0),
+        )],
+        1.0,
+        0.0,
+        80.0,
+        1.0,
+        ql_instruments::OptionType::Call,
+        d(2025, 7, 1),
+        CommodityApoPayoff::CashOrNothing { cash_payout: 10.0 },
+        None,
+    )
+    .unwrap();
+    let m_f64 = CommodityApoModel::TermFuturesVol {
+        decorrelation_beta: 0.0,
+    };
+    assert_close(
+        apo_f64
+            .price_turnbull_wakeman(as_of, &dc, &disc_f64, &m_f64)
+            .unwrap()
+            .npv,
+        5.0,
+        1e-12,
+        "f64 deterministic ATM digital",
+    );
+
+    let disc_d1 = flat_curve(as_of, Dual::<1>::from_f64(0.0), &dc);
+    let apo_d1 = DatedCommodityApo::new(
+        vec![CommodityApoFixing::spot(
+            d(2025, 7, 1),
+            1.0,
+            Dual::<1>::variable(80.0, 0),
+            Some(Dual::from_f64(0.0)),
+        )],
+        Dual::from_f64(1.0),
+        Dual::from_f64(0.0),
+        Dual::from_f64(80.0),
+        Dual::from_f64(1.0),
+        ql_instruments::OptionType::Call,
+        d(2025, 7, 1),
+        CommodityApoPayoff::CashOrNothing {
+            cash_payout: Dual::from_f64(10.0),
+        },
+        None,
+    )
+    .unwrap();
+    let m_d1 = CommodityApoModel::TermFuturesVol {
+        decorrelation_beta: Dual::from_f64(0.0),
+    };
+    assert!(matches!(
+        apo_d1.price_turnbull_wakeman(as_of, &dc, &disc_d1, &m_d1),
+        Err(CommodityOptionError::NumericalFailure(_))
+    ));
+
+    // Seasoned (all realized) ATM digital with active AD on realized average also rejects.
+    let apo_seasoned = DatedCommodityApo::new(
+        vec![
+            CommodityApoFixing::spot(d(2025, 3, 1), 1.0, Dual::<1>::from_f64(80.0), None)
+                .with_realized(Dual::<1>::variable(80.0, 0)),
+        ],
+        Dual::from_f64(1.0),
+        Dual::from_f64(0.0),
+        Dual::from_f64(80.0),
+        Dual::from_f64(1.0),
+        ql_instruments::OptionType::Call,
+        d(2025, 7, 1),
+        CommodityApoPayoff::CashOrNothing {
+            cash_payout: Dual::from_f64(10.0),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        apo_seasoned.price_turnbull_wakeman(as_of, &dc, &disc_d1, &m_d1),
+        Err(CommodityOptionError::NumericalFailure(_))
+    ));
+
+    // 2. Rank-deficient Cholesky pivot (same fixing date, corr = 1.0 with active AD tangent) must return Err, not drop d/drho.
+    let apo_mc_d1 = DatedCommodityApo::new(
+        vec![
+            CommodityApoFixing::spot(
+                d(2025, 6, 1),
+                0.5,
+                Dual::<1>::from_f64(80.0),
+                Some(Dual::from_f64(0.30)),
+            ),
+            CommodityApoFixing::spot(
+                d(2025, 6, 1),
+                0.5,
+                Dual::<1>::from_f64(82.0),
+                Some(Dual::from_f64(0.28)),
+            ),
+        ],
+        Dual::from_f64(1.0),
+        Dual::from_f64(0.0),
+        Dual::from_f64(80.0),
+        Dual::from_f64(10.0),
+        ql_instruments::OptionType::Call,
+        d(2025, 6, 5),
+        CommodityApoPayoff::Vanilla {
+            floor: None,
+            cap: None,
+        },
+        None,
+    )
+    .unwrap();
+    let one = Dual::<1>::from_f64(1.0);
+    let rho1 = Dual::<1>::variable(1.0, 0);
+    let rank_def_model = CommodityApoModel::TermFuturesVolMatrix {
+        correlations: vec![one, rho1, rho1, one],
+    };
+    let mc_cfg = CommodityApoMcConfig {
+        paths: 128,
+        seed: 7,
+        antithetic: true,
+    };
+    assert!(matches!(
+        apo_mc_d1.price_monte_carlo(as_of, &dc, &disc_d1, &rank_def_model, mc_cfg),
+        Err(CommodityOptionError::NumericalFailure(_))
+    ));
+}

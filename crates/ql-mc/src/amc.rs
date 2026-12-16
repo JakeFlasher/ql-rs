@@ -5,6 +5,8 @@ use ql_ad::Real;
 pub struct ExerciseBoundaryPolicy {
     pub coeffs: Vec<Vec<f64>>,
     pub spot_scale: f64,
+    pub in_sample_continuation: f64,
+    pub is_call: bool,
 }
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AmcEngine {
@@ -42,9 +44,12 @@ impl AmcEngine {
         is_call: bool,
     ) -> ExerciseBoundaryPolicy {
         if strike.abs() < 1e-12 {
+            let in_sample_continuation = if is_call { spot.max(0.0) } else { 0.0 };
             return ExerciseBoundaryPolicy {
                 coeffs: vec![Vec::new(); self.n_steps.max(1)],
                 spot_scale: spot.max(1.0),
+                in_sample_continuation,
+                is_call,
             };
         }
         self.calibrate_policy_with_div(strike, spot, vol, rate, 0.0, expiry, is_call)
@@ -64,6 +69,19 @@ impl AmcEngine {
         expiry: f64,
         is_call: bool,
     ) -> ExerciseBoundaryPolicy {
+        if strike.abs() < 1e-12 {
+            let in_sample_continuation = if is_call {
+                spot.max(0.0) * (-div * expiry).exp()
+            } else {
+                0.0
+            };
+            return ExerciseBoundaryPolicy {
+                coeffs: vec![Vec::new(); self.n_steps.max(1)],
+                spot_scale: spot.max(1.0),
+                in_sample_continuation,
+                is_call,
+            };
+        }
         let n = self.n_steps.max(1);
         let paths = self.n_calibration_paths.max(self.basis_degree + 2);
         let dt = expiry / n as f64;
@@ -109,7 +127,9 @@ impl AmcEngine {
                     }
                     y[r] = cf[p];
                 }
-                if let Ok(beta) = a.svd(true, true).solve(&y, 1e-10) {
+                if let Ok(beta) = a.svd(true, true).solve(&y, 1e-10)
+                    && beta.iter().all(|w| w.is_finite())
+                {
                     coeffs[j] = beta.iter().copied().collect();
                     for &(p, g) in &itm {
                         basis_into(
@@ -127,9 +147,12 @@ impl AmcEngine {
                 }
             }
         }
+        let in_sample_continuation = cf.iter().sum::<f64>() * df_step / (paths as f64);
         ExerciseBoundaryPolicy {
             coeffs,
             spot_scale: spot.max(strike),
+            in_sample_continuation,
+            is_call,
         }
     }
 
@@ -170,6 +193,10 @@ impl AmcEngine {
         expiry: f64,
         is_call: bool,
     ) -> (f64, f64) {
+        let immediate = intrinsic(spot, strike, is_call);
+        if immediate > 0.0 && immediate >= policy.in_sample_continuation {
+            return (immediate, 0.0);
+        }
         let n = self.n_steps.max(1);
         let dt = expiry / n as f64;
         let rng = PhiloxRng::new(self.seed + 1_000_000);
@@ -231,7 +258,16 @@ impl AmcEngine {
         vol: T,
         expiry: T,
     ) -> T {
-        self.price_with_policy_ad_and_div(policy, spot, strike, rate, div, vol, expiry, false)
+        self.price_with_policy_ad_and_div(
+            policy,
+            spot,
+            strike,
+            rate,
+            div,
+            vol,
+            expiry,
+            policy.is_call,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -246,6 +282,14 @@ impl AmcEngine {
         expiry: T,
         is_call: bool,
     ) -> T {
+        let immediate = if is_call {
+            (spot - strike).max_val(T::zero())
+        } else {
+            (strike - spot).max_val(T::zero())
+        };
+        if immediate.val() > 0.0 && immediate.val() >= policy.in_sample_continuation {
+            return immediate;
+        }
         let n = self.n_steps.max(1);
         let dt = expiry / T::from_f64(n as f64);
         let rng = PhiloxRng::new(self.seed + 1_000_000);
@@ -254,8 +298,9 @@ impl AmcEngine {
         let vol_sqrt_dt = vol * dt.sqrt();
         let mut dfs = vec![T::one(); n + 1];
         for (j, df) in dfs.iter_mut().enumerate().skip(1) {
-            *df = (-rate * dt * j as f64).exp();
+            *df = (-rate * (j as f64) * dt).exp();
         }
+        dfs[n] = (-rate * expiry).exp();
         let mut total = T::zero();
         for p in 0..self.n_valuation_paths.max(1) {
             let mut s = spot;
@@ -278,10 +323,10 @@ impl AmcEngine {
                         .map(|(a, b)| a * b)
                         .sum::<f64>()
                 } else {
-                    f64::NEG_INFINITY
+                    f64::INFINITY
                 };
                 let ex_val = exercise.val();
-                if j == n || (ex_val > cont && ex_val > 0.0) {
+                if j == n || (ex_val >= cont && ex_val > 0.0) {
                     payoff = exercise * df;
                     break;
                 }

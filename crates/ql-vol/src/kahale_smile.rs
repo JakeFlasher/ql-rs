@@ -1275,68 +1275,77 @@ impl KahaleSmileSection {
 
     /// Generic AD implied shifted-Black volatility wrt `strike`.
     pub fn implied_vol_ad<T: Real>(&self, strike: T) -> Result<T, VolError> {
-        let sigma = self.implied_vol(strike.val())?;
-        if sigma <= 0.0 {
-            return Ok(T::zero());
-        }
-        let ks = strike + self.shift;
-        let seg = self.segment_index(ks.val());
-        if let Some(piece) = &self.pieces[seg] {
-            let is_call = ks.val() >= self.f_shifted;
-            let otm = if is_call {
-                piece.eval_call_undiscounted_ad(ks)
-            } else {
-                piece.eval_put_undiscounted_ad(ks, self.f_shifted)
-            };
-            lift_black_otm_sigma(
-                sigma,
-                T::from_f64(self.f_shifted),
-                ks,
-                T::from_f64(self.expiry),
-                otm,
-                is_call,
-            )
-        } else if let Some(src) = &self.source {
-            if !strike.has_nonzero_derivative_lanes()
-                && ql_ad::TapeScope::try_with_active(|_| ()).is_none()
-            {
-                return Ok(T::from_f64(sigma));
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !strike.all_lanes_finite() {
+                return Err(VolError::InvalidInput);
             }
-            let k0 = strike.val();
-            let k_min = src.min_strike() + 1e-12;
-            let k_max = src.max_strike();
-            let h_nom = self.gap.max(1e-4 * k0.abs()).max(1e-6);
-            let step_l = (k0 - (k0 - h_nom).max(k_min)).max(0.0);
-            let step_r = ((k0 + h_nom).min(k_max) - k0).max(0.0);
-            let (dv, d2v) = if step_l > 1e-12 && step_r > 1e-12 {
-                let h = step_l.min(step_r);
-                let vm = src.volatility(k0 - h);
-                let vp = src.volatility(k0 + h);
-                ((vp - vm) / (2.0 * h), (vp - 2.0 * sigma + vm) / (h * h))
-            } else if step_r > 1e-12 {
-                let h = 0.5 * step_r;
-                let v1 = src.volatility(k0 + h);
-                let v2 = src.volatility(k0 + 2.0 * h);
-                (
-                    (-3.0 * sigma + 4.0 * v1 - v2) / (2.0 * h),
-                    (sigma - 2.0 * v1 + v2) / (h * h),
-                )
-            } else if step_l > 1e-12 {
-                let h = 0.5 * step_l;
-                let v1 = src.volatility(k0 - h);
-                let v2 = src.volatility(k0 - 2.0 * h);
-                (
-                    (3.0 * sigma - 4.0 * v1 + v2) / (2.0 * h),
-                    (sigma - 2.0 * v1 + v2) / (h * h),
-                )
+            let sigma = self.implied_vol(strike.val())?;
+            if sigma <= 0.0 {
+                return Ok(T::zero());
+            }
+            let ks = strike + self.shift;
+            let seg = self.segment_index(ks.val());
+            let out = if let Some(piece) = &self.pieces[seg] {
+                let is_call = ks.val() >= self.f_shifted;
+                let otm = if is_call {
+                    piece.eval_call_undiscounted_ad(ks)
+                } else {
+                    piece.eval_put_undiscounted_ad(ks, self.f_shifted)
+                };
+                lift_black_otm_sigma(
+                    sigma,
+                    T::from_f64(self.f_shifted),
+                    ks,
+                    T::from_f64(self.expiry),
+                    otm,
+                    is_call,
+                )?
+            } else if let Some(src) = &self.source {
+                if !strike.has_nonzero_derivative_lanes()
+                    && ql_ad::TapeScope::try_with_active(|_| ()).is_none()
+                {
+                    return Ok(T::from_f64(sigma));
+                }
+                let k0 = strike.val();
+                let k_min = src.min_strike() + 1e-12;
+                let k_max = src.max_strike();
+                let h_nom = self.gap.max(1e-4 * k0.abs()).max(1e-6);
+                let step_l = (k0 - (k0 - h_nom).max(k_min)).max(0.0);
+                let step_r = ((k0 + h_nom).min(k_max) - k0).max(0.0);
+                let (dv, d2v) = if step_l > 1e-12 && step_r > 1e-12 {
+                    let h = step_l.min(step_r);
+                    let vm = src.volatility(k0 - h);
+                    let vp = src.volatility(k0 + h);
+                    ((vp - vm) / (2.0 * h), (vp - 2.0 * sigma + vm) / (h * h))
+                } else if step_r > 1e-12 {
+                    let h = 0.5 * step_r;
+                    let v1 = src.volatility(k0 + h);
+                    let v2 = src.volatility(k0 + 2.0 * h);
+                    (
+                        (-3.0 * sigma + 4.0 * v1 - v2) / (2.0 * h),
+                        (sigma - 2.0 * v1 + v2) / (h * h),
+                    )
+                } else if step_l > 1e-12 {
+                    let h = 0.5 * step_l;
+                    let v1 = src.volatility(k0 - h);
+                    let v2 = src.volatility(k0 - 2.0 * h);
+                    (
+                        (3.0 * sigma - 4.0 * v1 + v2) / (2.0 * h),
+                        (sigma - 2.0 * v1 + v2) / (h * h),
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                let dk = strike - k0;
+                T::from_f64(sigma) + dk * dv + dk * dk * (0.5 * d2v)
             } else {
-                (0.0, 0.0)
+                T::from_f64(sigma)
             };
-            let dk = strike - k0;
-            Ok(T::from_f64(sigma) + dk * dv + dk * dk * (0.5 * d2v))
-        } else {
-            Ok(T::from_f64(sigma))
-        }
+            if !out.all_lanes_finite() {
+                return Err(VolError::SolverFailed);
+            }
+            Ok(out)
+        })
     }
 
     /// Discounted digital call price $-D \cdot c'(K)$ using the section's configured `discount`.

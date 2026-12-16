@@ -1,4 +1,4 @@
-use ql_ad::{Dual, Real, TapeScope};
+use ql_ad::{Dual, Dual2, Real, TapeScope};
 use ql_portfolio::{WdroEvarError, WdroEvarSpec, solve_evar_allocation, solve_wdro_evar};
 
 fn close(a: f64, b: f64, tol: f64) {
@@ -224,5 +224,112 @@ fn blocked_returns_cannot_dilute_feasible_descent() {
             close(r.weights[2], 0., 1e-12);
             close(r.duality_gap, 0., 1e-12);
         }
+    }
+}
+
+#[test]
+fn kkt_implicit_ad_case_a_tied_loss_and_case_b_interior_smooth() {
+    // Case A: symmetric initializer is immediately optimal on tied max-loss manifold.
+    fn case_a<T: Real>(theta: T) -> (T, T, T) {
+        let s = WdroEvarSpec {
+            scenarios: vec![
+                vec![T::from_f64(0.02) + theta, T::from_f64(0.01)],
+                vec![T::from_f64(0.01), T::from_f64(0.02) - theta],
+            ],
+            probabilities: vec![T::from_f64(0.5), T::from_f64(0.5)],
+            alpha: T::from_f64(0.8),
+            radius: T::from_f64(0.05),
+            risk_aversion: T::from_f64(2.0),
+            budget: T::one(),
+            lower_bounds: vec![T::zero(); 2],
+            upper_bounds: vec![T::one(); 2],
+            max_iterations: 256,
+        };
+        let r = solve_wdro_evar(&s).unwrap();
+        let obj = s.risk_aversion * r.evar - r.robust_mean;
+        (r.weights[0], r.weights[1], obj)
+    }
+
+    let (w0_a_d1, w1_a_d1, obj_a_d1) = case_a(Dual::<1>::variable(0.0, 0));
+    let (w0_a_d2, w1_a_d2, obj_a_d2) = case_a(Dual2::<1>::variable(0.0, 0));
+    let exact_d2_obj_a = 300.0 + 750.0 * 2.0_f64.sqrt();
+    close(w0_a_d1.val, 0.5, 1e-12);
+    close(w0_a_d1.d[0], -50.0, 1e-8);
+    close(w0_a_d1.d[0] + w1_a_d1.d[0], 0.0, 1e-10);
+    close(obj_a_d1.d[0], 0.0, 1e-8);
+    close(w0_a_d2.d1[0], -50.0, 1e-8);
+    close(w0_a_d2.d2[0][0], 0.0, 1e-6);
+    close(w0_a_d2.d1[0] + w1_a_d2.d1[0], 0.0, 1e-10);
+    close(obj_a_d2.d2[0][0], exact_d2_obj_a, 1e-6);
+
+    let h_a = 1e-5;
+    let (w0_ap, _, obj_ap) = case_a(h_a);
+    let (w0_am, _, obj_am) = case_a(-h_a);
+    let (_, _, obj_a0) = case_a(0.0);
+    let fd_w0_a = (w0_ap - w0_am) / (2.0 * h_a);
+    let fd_d2_obj_a = (obj_ap - 2.0 * obj_a0 + obj_am) / (h_a * h_a);
+    close(w0_a_d1.d[0], fd_w0_a, 1e-5);
+    close(obj_a_d2.d2[0][0], fd_d2_obj_a, 1e-2);
+
+    {
+        let _guard = TapeScope::guard();
+        let th = TapeScope::with_active(|t| t.input(0.0));
+        let (w0_tv, _, _) = case_a(th);
+        close(TapeScope::gradient_from(w0_tv).gradient(th), -50.0, 1e-8);
+    }
+
+    // Case B: smooth interior beta* > 0 optimum; Dual, Dual2, and TapeVar match central FD.
+    fn case_b<T: Real>(theta: T) -> (T, T, T) {
+        let s = WdroEvarSpec {
+            scenarios: vec![
+                vec![T::from_f64(0.08) + theta, T::from_f64(0.01)],
+                vec![T::from_f64(-0.08), T::from_f64(0.02)],
+                vec![T::from_f64(0.02), T::from_f64(-0.01)],
+            ],
+            probabilities: vec![T::from_f64(0.5), T::from_f64(0.25), T::from_f64(0.25)],
+            alpha: T::from_f64(0.50),
+            radius: T::from_f64(0.02),
+            risk_aversion: T::from_f64(2.0),
+            budget: T::one(),
+            lower_bounds: vec![T::zero(); 2],
+            upper_bounds: vec![T::one(); 2],
+            max_iterations: 256,
+        };
+        let r = solve_wdro_evar(&s).unwrap();
+        let obj = s.risk_aversion * r.evar - r.robust_mean;
+        (r.weights[0], r.weights[1], obj)
+    }
+
+    let (w0_b_d1, w1_b_d1, obj_b_d1) = case_b(Dual::<1>::variable(0.0, 0));
+    let (w0_b_d2, w1_b_d2, obj_b_d2) = case_b(Dual2::<1>::variable(0.0, 0));
+    let h_b1 = 1e-6;
+    let (w0_bp1, _, obj_bp1) = case_b(h_b1);
+    let (w0_bm1, _, obj_bm1) = case_b(-h_b1);
+    let fd_w0_b = (w0_bp1 - w0_bm1) / (2.0 * h_b1);
+    let fd_obj_b = (obj_bp1 - obj_bm1) / (2.0 * h_b1);
+
+    let h_b2 = 1e-4;
+    let (w0_bp2, _, obj_bp2) = case_b(h_b2);
+    let (w0_bm2, _, obj_bm2) = case_b(-h_b2);
+    let (w0_b0, _, obj_b0) = case_b(0.0);
+    let fd_d2_w0_b = (w0_bp2 - 2.0 * w0_b0 + w0_bm2) / (h_b2 * h_b2);
+    let fd_d2_obj_b = (obj_bp2 - 2.0 * obj_b0 + obj_bm2) / (h_b2 * h_b2);
+
+    close(w0_b_d1.val, 0.22563482108, 1e-9);
+    close(w0_b_d1.d[0], 0.22463167984, 1e-8);
+    close(w0_b_d1.d[0], fd_w0_b, 1e-7);
+    close(w0_b_d1.d[0] + w1_b_d1.d[0], 0.0, 1e-12);
+    close(obj_b_d1.d[0], fd_obj_b, 1e-7);
+    close(w0_b_d2.d1[0], fd_w0_b, 1e-7);
+    close(w0_b_d2.d1[0] + w1_b_d2.d1[0], 0.0, 1e-12);
+    close(w0_b_d2.d2[0][0], 0.48610996, 1e-6);
+    close(w0_b_d2.d2[0][0], fd_d2_w0_b, 1e-4);
+    close(obj_b_d2.d2[0][0], fd_d2_obj_b, 1e-4);
+
+    {
+        let _guard = TapeScope::guard();
+        let th = TapeScope::with_active(|t| t.input(0.0));
+        let (w0_tv, _, _) = case_b(th);
+        close(TapeScope::gradient_from(w0_tv).gradient(th), fd_w0_b, 1e-7);
     }
 }

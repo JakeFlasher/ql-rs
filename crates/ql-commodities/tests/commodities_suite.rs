@@ -333,3 +333,209 @@ fn mrjd_zero_reversion_compensator_keeps_second_jet() {
     assert!((got.futures_price.d1[0] - expected.d1[0]).abs() < 2e-13);
     assert!((got.futures_price.d2[0][0] - expected.d2[0][0]).abs() < 2e-12);
 }
+
+#[test]
+fn futures_curve_rejects_nonfinite_ad_lanes_without_panicking() {
+    use ql_ad::Dual;
+    use ql_commodities::CommodityFuturesCurve;
+
+    let bad_pillar = Dual::<1> {
+        val: 75.0,
+        d: [f64::NAN],
+    };
+    assert!(
+        CommodityFuturesCurve::new(vec![0.5, 1.0], vec![bad_pillar, Dual::from_value(76.0)])
+            .is_err()
+    );
+    assert!(
+        CommodityFuturesCurve::new_typed(
+            vec![0.5, 1.0],
+            vec![
+                Dual::<1> {
+                    val: 75.0,
+                    d: [f64::INFINITY]
+                },
+                Dual::from_value(76.0),
+            ],
+        )
+        .is_err()
+    );
+    let curve = CommodityFuturesCurve::new(
+        vec![0.5, 1.0],
+        vec![Dual::<1>::from_value(75.0), Dual::from_value(76.0)],
+    )
+    .unwrap();
+    let bad_t = Dual::<1> {
+        val: 0.75,
+        d: [f64::NAN],
+    };
+    assert!(curve.futures_price(bad_t).val.is_nan());
+}
+
+#[test]
+fn kirk_negative_strike_symmetry_continuity_and_three_leg_small_negative_weight() {
+    use ql_commodities::{
+        ThreeLegSpreadOptionSpec, kirk_spread_option, kirk_spread_option_dated,
+        price_three_leg_spread_option,
+    };
+    use ql_instruments::OptionType;
+
+    // Negative strike K < -F2 is finite, obeys swap symmetry and put-call parity.
+    let call_neg = kirk_spread_option(
+        50.0,
+        40.0,
+        -45.0,
+        0.30,
+        0.30,
+        0.5,
+        0.03,
+        1.0,
+        OptionType::Call,
+    );
+    let put_neg = kirk_spread_option(
+        50.0,
+        40.0,
+        -45.0,
+        0.30,
+        0.30,
+        0.5,
+        0.03,
+        1.0,
+        OptionType::Put,
+    );
+    let put_swapped = kirk_spread_option(
+        40.0,
+        50.0,
+        45.0,
+        0.30,
+        0.30,
+        0.5,
+        0.03,
+        1.0,
+        OptionType::Put,
+    );
+    assert!(call_neg.is_finite() && call_neg > 0.0);
+    assert!((call_neg - put_swapped).abs() < 1e-14);
+    let df = (-0.03_f64).exp();
+    assert!(((call_neg - put_neg) - df * (50.0 - 40.0 - (-45.0))).abs() < 1e-12);
+
+    // No pole or discontinuity across K = -F2 in either Kirk pricer, and continuous at K = 0.
+    let left_d = kirk_spread_option_dated(
+        50.0,
+        40.0,
+        -40.001,
+        0.30,
+        0.30,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        OptionType::Put,
+    )
+    .unwrap();
+    let right_d = kirk_spread_option_dated(
+        50.0,
+        40.0,
+        -39.999,
+        0.30,
+        0.30,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        OptionType::Put,
+    )
+    .unwrap();
+    assert!(
+        (right_d - left_d).abs() < 1e-4,
+        "pole across K=-F2: left={left_d}, right={right_d}"
+    );
+    let left_s = kirk_spread_option(
+        50.0,
+        40.0,
+        -40.001,
+        0.30,
+        0.30,
+        0.0,
+        0.0,
+        1.0,
+        OptionType::Put,
+    );
+    let right_s = kirk_spread_option(
+        50.0,
+        40.0,
+        -39.999,
+        0.30,
+        0.30,
+        0.0,
+        0.0,
+        1.0,
+        OptionType::Put,
+    );
+    assert!((left_s - left_d).abs() < 1e-14 && (right_s - right_d).abs() < 1e-14);
+
+    let k_neg0 = kirk_spread_option(
+        50.0,
+        40.0,
+        -1e-9,
+        0.30,
+        0.25,
+        0.4,
+        0.02,
+        1.0,
+        OptionType::Call,
+    );
+    let k_zero = kirk_spread_option(
+        50.0,
+        40.0,
+        0.0,
+        0.30,
+        0.25,
+        0.4,
+        0.02,
+        1.0,
+        OptionType::Call,
+    );
+    let k_pos0 = kirk_spread_option(
+        50.0,
+        40.0,
+        1e-9,
+        0.30,
+        0.25,
+        0.4,
+        0.02,
+        1.0,
+        OptionType::Call,
+    );
+    assert!((k_neg0 - k_zero).abs() < 1e-8 && (k_pos0 - k_zero).abs() < 1e-8);
+
+    // Three-leg spread classifies small negative leg 3 (-5e-5) into the short bucket cleanly.
+    let eval_3leg = |w3: f64| {
+        price_three_leg_spread_option(&ThreeLegSpreadOptionSpec {
+            forward1: 80.0,
+            forward2: 30.0,
+            forward3: 50.0,
+            weight1: 1.0,
+            weight2: -1.5,
+            weight3: w3,
+            strike: 20.0,
+            vol1: 0.30,
+            vol2: 0.25,
+            vol3: 0.40,
+            rho12: 0.5,
+            rho13: 0.2,
+            rho23: 0.3,
+            rate: 0.02,
+            expiry: 1.0,
+            option_type: OptionType::Call,
+        })
+    };
+    let p_above = eval_3leg(-5e-5);
+    let p_below = eval_3leg(-1.5e-4);
+    assert!(p_above.is_finite() && p_below.is_finite());
+    assert!(
+        (p_above - p_below).abs() < 0.01,
+        "discontinuity across w3=-1e-4: {p_above} vs {p_below}"
+    );
+    assert!(p_above > p_below);
+}

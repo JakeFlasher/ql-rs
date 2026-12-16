@@ -601,3 +601,58 @@ fn global_bootstrap_options_smoothness_weights_and_red_team_guards() {
     assert!(!sys_f.matches_snapshot());
     assert!(sys_f.try_value_and_par_dv01(|n| n[0]).is_err());
 }
+
+#[test]
+fn penalized_least_squares_jacobian_includes_penalty_and_residual_curvature() {
+    let today = Date::from_ymd(2024, 1, 2).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let quotes = [0.030, 0.045, 0.035, 0.050];
+    let build = |q: [f64; 4]| {
+        let d1a = DepositInstrument::new(today, today.add_days(365), q[0], dc.clone());
+        let d1b = DepositInstrument::new(today, today.add_days(365), q[1], dc.clone());
+        let s2 = OisSwapInstrument {
+            start: today,
+            end: today.add_days(730),
+            fixed_rate: q[2],
+            frequency: Frequency::Annual,
+            day_counter: dc.clone(),
+        };
+        let s3 = OisSwapInstrument {
+            start: today,
+            end: today.add_days(1095),
+            fixed_rate: q[3],
+            frequency: Frequency::Annual,
+            day_counter: dc.clone(),
+        };
+        let h0 = SingleCurveMultiAdapter::from_ref(0, &d1a);
+        let h1 = SingleCurveMultiAdapter::from_ref(0, &d1b);
+        let h2 = SingleCurveMultiAdapter::from_ref(0, &s2);
+        let h3 = SingleCurveMultiAdapter::from_ref(0, &s3);
+        let opts = GlobalBootstrapOptions {
+            allow_least_squares: true,
+            forward_smoothness_weight: 0.2,
+            ..GlobalBootstrapOptions::default()
+        };
+        MultiCurveSystem::from_helpers_with_options(today, 1, &[&h0, &h1, &h2, &h3], &opts).unwrap()
+    };
+
+    let sys = build(quotes);
+    let jac = sys.jacobian_dtheta_dq();
+    let h = 1e-5_f64;
+    for col in 0..4 {
+        let mut qp = quotes;
+        let mut qm = quotes;
+        qp[col] += h;
+        qm[col] -= h;
+        let sp = build(qp);
+        let sm = build(qm);
+        for row in 0..3 {
+            let fd = (sp.parameters[row] - sm.parameters[row]) / (2.0 * h);
+            assert!(
+                (jac[(row, col)] - fd).abs() < 1e-6,
+                "penalized IFT jac[({row},{col})]={} vs fd={fd}",
+                jac[(row, col)]
+            );
+        }
+    }
+}

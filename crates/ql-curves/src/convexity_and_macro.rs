@@ -126,9 +126,10 @@ pub fn evaluate_fabozzi_tuckman_key_rate_and_lsc_immunization<T: Real>(
         conv_num += tau * tau * pv_cf;
         let x = lambda * tau;
         let e = (-x).exp();
-        let l2 = (T::one() - e) / x.max_val(T::from_f64(1e-12));
+        let l2 = ql_math::ou_moments::decay_ratio(x);
+        let l3 = ns_curvature_loading(x, l2, e);
         lsc_slope += tau * l2 * pv_cf;
-        lsc_curv += tau * (l2 - e) * pv_cf;
+        lsc_curv += tau * l3 * pv_cf;
         for k in 0..s.key_rate_tenors.len() {
             let tk = s.key_rate_tenors[k];
             let w = if (k == 0 && tau <= tk) || (k + 1 == s.key_rate_tenors.len() && tau >= tk) {
@@ -290,6 +291,15 @@ pub struct BrigoTuckmanNssKeyRateDurationReport<T: Real = f64> {
     pub krd_sum_conservation_error: T,
 }
 
+#[inline]
+fn ns_curvature_loading<T: Real>(u: T, l1: T, e: T) -> T {
+    if u.val().abs() <= 0.5 {
+        u * (l1 - ql_math::ou_moments::decay_moment2(u))
+    } else {
+        l1 - e
+    }
+}
+
 fn evaluate_brigo_tuckman_nss_and_key_rate_durations_nss_zero_and_fwd<T: Real>(
     b0: T,
     b1: T,
@@ -303,10 +313,10 @@ fn evaluate_brigo_tuckman_nss_and_key_rate_durations_nss_zero_and_fwd<T: Real>(
     let u2 = m / tau2.max_val(T::from_f64(1e-8));
     let e1 = (-u1).exp();
     let e2 = (-u2).exp();
-    let l1_1 = (T::one() - e1) / u1.max_val(T::from_f64(1e-8));
-    let l2_1 = l1_1 - e1;
-    let l1_2 = (T::one() - e2) / u2.max_val(T::from_f64(1e-8));
-    let l2_2 = l1_2 - e2;
+    let l1_1 = ql_math::ou_moments::decay_ratio(u1);
+    let l2_1 = ns_curvature_loading(u1, l1_1, e1);
+    let l1_2 = ql_math::ou_moments::decay_ratio(u2);
+    let l2_2 = ns_curvature_loading(u2, l1_2, e2);
     let y = b0 + b1 * l1_1 + b2 * l2_1 + b3 * l2_2;
     let f = b0 + b1 * e1 + b2 * u1 * e1 + b3 * u2 * e2;
     (y, f)
@@ -572,9 +582,10 @@ fn evaluate_gurkaynak_sack_wright_svensson_treasury_forward_curve_svensson_zero_
     let x2 = t / tau2;
     let e1 = (-x1).exp();
     let e2 = (-x2).exp();
-    let l1 = (T::one() - e1) / x1;
-    let c1 = l1 - e1;
-    let c2 = (T::one() - e2) / x2 - e2;
+    let l1 = ql_math::ou_moments::decay_ratio(x1);
+    let c1 = ns_curvature_loading(x1, l1, e1);
+    let l2 = ql_math::ou_moments::decay_ratio(x2);
+    let c2 = ns_curvature_loading(x2, l2, e2);
     let y_zero = beta0 + beta1 * l1 + beta2 * c1 + beta3 * c2;
     let f_inst = beta0 + beta1 * e1 + beta2 * x1 * e1 + beta3 * x2 * e2;
     let hump2 = beta3 * c2;
@@ -1167,24 +1178,28 @@ pub fn evaluate_hagan_west_monotone_convex_forward_interpolation<T: Real>(
     let f_curr = spec.current_discrete_forward_f_curr;
     let f_next = spec.next_discrete_forward_f_next;
 
-    // Hagan & West (2006, Eq. 16) node instantaneous forwards
-    let f_left = w * f_prev + (T::one() - w) * f_curr;
-    let f_right = w * f_curr + (T::one() - w) * f_next;
+    // Hagan & West (2006) node instantaneous forwards with positivity clamping
+    // [0, 2 * min(f_left, f_right)] and exact 4-region monotone-convex spline.
+    let two = T::from_f64(2.0);
+    let f_left_raw = w * f_prev + (T::one() - w) * f_curr;
+    let f_right_raw = w * f_curr + (T::one() - w) * f_next;
+    let left_cap = (f_prev.min_val(f_curr) * two).max_val(T::zero());
+    let right_cap = (f_curr.min_val(f_next) * two).max_val(T::zero());
+    let f_left = f_left_raw.max_val(T::zero()).min_val(left_cap);
+    let f_right = f_right_raw.max_val(T::zero()).min_val(right_cap);
 
     let g0 = f_left - f_curr;
     let g1 = f_right - f_curr;
-    let x2 = x * x;
-    let x3 = x2 * x;
-
-    // Quadratic zero-integral basis g(x) = g0*(1 - 4x + 3x^2) + g1*(-2x + 3x^2)
-    let g_x = g0 * (T::one() - T::from_f64(4.0) * x + T::from_f64(3.0) * x2)
-        + g1 * (-T::from_f64(2.0) * x + T::from_f64(3.0) * x2);
+    let x_clamped = x.max_val(T::zero()).min_val(T::one());
+    let (g_x, g_int) = crate::hagan_west_4region_g_and_int(g0, g1, x_clamped);
     let f_inst = f_curr + g_x;
+    let int_f = f_curr * x_clamped + g_int;
 
-    // Exact integral int_0^x f(u) du = f_curr*x + g0*(x - 2x^2 + x^3) + g1*(-x^2 + x^3)
-    let int_f = f_curr * x + g0 * (x - T::from_f64(2.0) * x2 + x3) + g1 * (-x2 + x3);
-
-    let r_interp = (t0 * spec.start_zero_rate_r0 + dt * int_f) / t;
+    let r_interp = if t.val().abs() <= 1e-14 {
+        f_inst
+    } else {
+        (t0 * spec.start_zero_rate_r0 + dt * int_f) / t
+    };
 
     HaganWestMonotoneConvexAnalytics {
         left_node_instantaneous_forward: f_left,

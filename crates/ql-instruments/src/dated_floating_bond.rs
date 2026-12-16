@@ -116,24 +116,28 @@ impl DatedFloatingBondCoupon {
         &self,
         market: &IndexMarket<'_, F>,
     ) -> Result<T, DatedFloatingBondError> {
-        if self.coupon.index() != market.history.index() {
-            return Err(RateIndexError::WrongHistory.into());
-        }
-        let g = T::from_f64(self.gearing);
-        let s = T::from_f64(self.spread);
-        let cash = match &self.coupon {
-            FloatingBondCouponKind::Ibor(c) => {
-                if self.gearing == 0.0 {
-                    T::from_f64(self.spread * c.accrual_fraction() * self.notional)
-                } else {
-                    c.value(market, self.notional, g, s)?.amount
-                }
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if self.coupon.index() != market.history.index() {
+                return Err(RateIndexError::WrongHistory.into());
             }
-            FloatingBondCouponKind::Overnight(c) => c.cash_amount(market, self.notional, g, s)?,
-        };
-        cash.all_lanes_finite()
-            .then_some(cash)
-            .ok_or(DatedFloatingBondError::NonFinite)
+            let g = T::from_f64(self.gearing);
+            let s = T::from_f64(self.spread);
+            let cash = match &self.coupon {
+                FloatingBondCouponKind::Ibor(c) => {
+                    if self.gearing == 0.0 {
+                        T::from_f64(self.spread * c.accrual_fraction() * self.notional)
+                    } else {
+                        c.value(market, self.notional, g, s)?.amount
+                    }
+                }
+                FloatingBondCouponKind::Overnight(c) => {
+                    c.cash_amount(market, self.notional, g, s)?
+                }
+            };
+            cash.all_lanes_finite()
+                .then_some(cash)
+                .ok_or(DatedFloatingBondError::NonFinite)
+        })
     }
 
     pub fn accrued_amount<T: Real, F: YieldTermStructure<T> + ?Sized>(
@@ -141,27 +145,29 @@ impl DatedFloatingBondCoupon {
         date: Date,
         market: &IndexMarket<'_, F>,
     ) -> Result<T, DatedFloatingBondError> {
-        if self.coupon.index() != market.history.index() {
-            return Err(RateIndexError::WrongHistory.into());
-        }
-        let g = T::from_f64(self.gearing);
-        let s = T::from_f64(self.spread);
-        let acc = match &self.coupon {
-            FloatingBondCouponKind::Ibor(c) => {
-                if self.gearing == 0.0 {
-                    let fraction = c.signed_accrual_fraction(date)?.unwrap_or(0.);
-                    T::from_f64(self.spread * fraction * self.notional)
-                } else {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if self.coupon.index() != market.history.index() {
+                return Err(RateIndexError::WrongHistory.into());
+            }
+            let g = T::from_f64(self.gearing);
+            let s = T::from_f64(self.spread);
+            let acc = match &self.coupon {
+                FloatingBondCouponKind::Ibor(c) => {
+                    if self.gearing == 0.0 {
+                        let fraction = c.signed_accrual_fraction(date)?.unwrap_or(0.);
+                        T::from_f64(self.spread * fraction * self.notional)
+                    } else {
+                        c.accrued_amount(date, market, self.notional, g, s)?
+                    }
+                }
+                FloatingBondCouponKind::Overnight(c) => {
                     c.accrued_amount(date, market, self.notional, g, s)?
                 }
-            }
-            FloatingBondCouponKind::Overnight(c) => {
-                c.accrued_amount(date, market, self.notional, g, s)?
-            }
-        };
-        acc.all_lanes_finite()
-            .then_some(acc)
-            .ok_or(DatedFloatingBondError::NonFinite)
+            };
+            acc.all_lanes_finite()
+                .then_some(acc)
+                .ok_or(DatedFloatingBondError::NonFinite)
+        })
     }
 }
 
@@ -544,27 +550,29 @@ impl DatedFloatingRateBond {
         settlement: Date,
         market: &IndexMarket<'_, F>,
     ) -> Result<T, DatedFloatingBondError> {
-        let _ = self.outstanding_face(settlement)?;
-        let idx = self.all_payment_dates.partition_point(|&d| d <= settlement);
-        let Some(&next_pay) = self.all_payment_dates.get(idx) else {
-            return Ok(T::zero());
-        };
-        let first = self
-            .coupons
-            .partition_point(|c| c.payment_date() < next_pay);
-        let mut total = T::zero();
-        for c in self.coupons[first..]
-            .iter()
-            .take_while(|c| c.payment_date() == next_pay)
-        {
-            if settlement > c.accrual_start() {
-                total += c.accrued_amount(settlement, market)?;
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let _ = self.outstanding_face(settlement)?;
+            let idx = self.all_payment_dates.partition_point(|&d| d <= settlement);
+            let Some(&next_pay) = self.all_payment_dates.get(idx) else {
+                return Ok(T::zero());
+            };
+            let first = self
+                .coupons
+                .partition_point(|c| c.payment_date() < next_pay);
+            let mut total = T::zero();
+            for c in self.coupons[first..]
+                .iter()
+                .take_while(|c| c.payment_date() == next_pay)
+            {
+                if settlement > c.accrual_start() {
+                    total += c.accrued_amount(settlement, market)?;
+                }
             }
-        }
-        total
-            .all_lanes_finite()
-            .then_some(total)
-            .ok_or(DatedFloatingBondError::NonFinite)
+            total
+                .all_lanes_finite()
+                .then_some(total)
+                .ok_or(DatedFloatingBondError::NonFinite)
+        })
     }
 
     /// Accrued interest per 100 remaining face at `settlement` (`QuantLib::Bond::accruedAmount`).
@@ -573,13 +581,15 @@ impl DatedFloatingRateBond {
         settlement: Date,
         market: &IndexMarket<'_, F>,
     ) -> Result<T, DatedFloatingBondError> {
-        let face = self.outstanding_face(settlement)?;
-        let amt = self.accrued_amount(settlement, market)?;
-        let per_100 = amt * (100.0 / face);
-        per_100
-            .all_lanes_finite()
-            .then_some(per_100)
-            .ok_or(DatedFloatingBondError::NonFinite)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let face = self.outstanding_face(settlement)?;
+            let amt = self.accrued_amount(settlement, market)?;
+            let per_100 = amt * (100.0 / face);
+            per_100
+                .all_lanes_finite()
+                .then_some(per_100)
+                .ok_or(DatedFloatingBondError::NonFinite)
+        })
     }
 
     /// Materialize entitled coupon and principal cashflows in payment-date order
@@ -639,19 +649,21 @@ impl DatedFloatingRateBond {
         discount: &D,
         discount_clock: &DayCounter,
     ) -> Result<T, DatedFloatingBondError> {
-        if !dates.valid(market.as_of, discount.reference_date()) {
-            return Err(DatedFloatingBondError::InvalidDates);
-        }
-        let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-        let flows = self.entitled_yield_flows(dates, market)?;
-        let mut total = T::zero();
-        for flow in &flows {
-            total += flow.amount * disc.at(flow.payment_date)?;
-        }
-        total
-            .all_lanes_finite()
-            .then_some(total)
-            .ok_or(DatedFloatingBondError::NonFinite)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !dates.valid(market.as_of, discount.reference_date()) {
+                return Err(DatedFloatingBondError::InvalidDates);
+            }
+            let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
+            let flows = self.entitled_yield_flows(dates, market)?;
+            let mut total = T::zero();
+            for flow in &flows {
+                total += flow.amount * disc.at(flow.payment_date)?;
+            }
+            total
+                .all_lanes_finite()
+                .then_some(total)
+                .ok_or(DatedFloatingBondError::NonFinite)
+        })
     }
 
     /// Settlement value in currency units on `settlement` (`QuantLib::Bond::settlementValue`).
@@ -666,13 +678,15 @@ impl DatedFloatingRateBond {
         discount: &D,
         discount_clock: &DayCounter,
     ) -> Result<T, DatedFloatingBondError> {
-        let _ = self.outstanding_face(settlement)?;
-        self.npv(
-            SwapValuationDates::at(settlement),
-            market,
-            discount,
-            discount_clock,
-        )
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let _ = self.outstanding_face(settlement)?;
+            self.npv(
+                SwapValuationDates::at(settlement),
+                market,
+                discount,
+                discount_clock,
+            )
+        })
     }
 
     /// Dirty price per 100 remaining face on `settlement` (`QuantLib::Bond::dirtyPrice`).
@@ -687,13 +701,15 @@ impl DatedFloatingRateBond {
         discount: &D,
         discount_clock: &DayCounter,
     ) -> Result<T, DatedFloatingBondError> {
-        let face = self.outstanding_face(settlement)?;
-        let sv = self.settlement_value(settlement, market, discount, discount_clock)?;
-        let dirty = sv * (100.0 / face);
-        dirty
-            .all_lanes_finite()
-            .then_some(dirty)
-            .ok_or(DatedFloatingBondError::NonFinite)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let face = self.outstanding_face(settlement)?;
+            let sv = self.settlement_value(settlement, market, discount, discount_clock)?;
+            let dirty = sv * (100.0 / face);
+            dirty
+                .all_lanes_finite()
+                .then_some(dirty)
+                .ok_or(DatedFloatingBondError::NonFinite)
+        })
     }
 
     /// Clean price per 100 remaining face on `settlement` (`QuantLib::Bond::cleanPrice`).
@@ -708,13 +724,15 @@ impl DatedFloatingRateBond {
         discount: &D,
         discount_clock: &DayCounter,
     ) -> Result<T, DatedFloatingBondError> {
-        let dirty = self.dirty_price(settlement, market, discount, discount_clock)?;
-        let acc = self.accrued_per_100(settlement, market)?;
-        let clean = dirty - acc;
-        clean
-            .all_lanes_finite()
-            .then_some(clean)
-            .ok_or(DatedFloatingBondError::NonFinite)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let dirty = self.dirty_price(settlement, market, discount, discount_clock)?;
+            let acc = self.accrued_per_100(settlement, market)?;
+            let clean = dirty - acc;
+            clean
+                .all_lanes_finite()
+                .then_some(clean)
+                .ok_or(DatedFloatingBondError::NonFinite)
+        })
     }
 
     /// Full settlement valuation bundle (`currency_npv`, `settlement_value`, `accrued_amount`,
@@ -726,51 +744,53 @@ impl DatedFloatingRateBond {
         discount: &D,
         discount_clock: &DayCounter,
     ) -> Result<DatedFloatingBondValuation<T>, DatedFloatingBondError> {
-        let face = self.outstanding_face(settlement)?;
-        let settlement_dates = SwapValuationDates::at(settlement);
-        if !settlement_dates.valid(market.as_of, discount.reference_date()) {
-            return Err(DatedFloatingBondError::InvalidDates);
-        }
-        let settlement_value = self.npv(settlement_dates, market, discount, discount_clock)?;
-        let ref_date = discount.reference_date();
-        let currency_npv = if ref_date == settlement {
-            settlement_value
-        } else if ref_date >= market.as_of {
-            self.npv(
-                SwapValuationDates::at(ref_date),
-                market,
-                discount,
-                discount_clock,
-            )?
-        } else {
-            let ref_disc = CashflowDiscount::new(discount, discount_clock, ref_date)?;
-            let df_settle = ref_disc.at(settlement)?;
-            settlement_value * df_settle
-        };
-        let accrued_amount = self.accrued_amount(settlement, market)?;
-        let accrued_per_100 = accrued_amount * (100.0 / face);
-        let dirty_per_100 = settlement_value * (100.0 / face);
-        let clean_per_100 = dirty_per_100 - accrued_per_100;
-        if ![
-            currency_npv,
-            settlement_value,
-            accrued_amount,
-            accrued_per_100,
-            dirty_per_100,
-            clean_per_100,
-        ]
-        .iter()
-        .all(|v| v.all_lanes_finite())
-        {
-            return Err(DatedFloatingBondError::NonFinite);
-        }
-        Ok(DatedFloatingBondValuation {
-            currency_npv,
-            settlement_value,
-            accrued_amount,
-            accrued_per_100,
-            dirty_per_100,
-            clean_per_100,
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let face = self.outstanding_face(settlement)?;
+            let settlement_dates = SwapValuationDates::at(settlement);
+            if !settlement_dates.valid(market.as_of, discount.reference_date()) {
+                return Err(DatedFloatingBondError::InvalidDates);
+            }
+            let settlement_value = self.npv(settlement_dates, market, discount, discount_clock)?;
+            let ref_date = discount.reference_date();
+            let currency_npv = if ref_date == settlement {
+                settlement_value
+            } else if ref_date >= market.as_of {
+                self.npv(
+                    SwapValuationDates::at(ref_date),
+                    market,
+                    discount,
+                    discount_clock,
+                )?
+            } else {
+                let ref_disc = CashflowDiscount::new(discount, discount_clock, ref_date)?;
+                let df_settle = ref_disc.at(settlement)?;
+                settlement_value * df_settle
+            };
+            let accrued_amount = self.accrued_amount(settlement, market)?;
+            let accrued_per_100 = accrued_amount * (100.0 / face);
+            let dirty_per_100 = settlement_value * (100.0 / face);
+            let clean_per_100 = dirty_per_100 - accrued_per_100;
+            if ![
+                currency_npv,
+                settlement_value,
+                accrued_amount,
+                accrued_per_100,
+                dirty_per_100,
+                clean_per_100,
+            ]
+            .iter()
+            .all(|v| v.all_lanes_finite())
+            {
+                return Err(DatedFloatingBondError::NonFinite);
+            }
+            Ok(DatedFloatingBondValuation {
+                currency_npv,
+                settlement_value,
+                accrued_amount,
+                accrued_per_100,
+                dirty_per_100,
+                clean_per_100,
+            })
         })
     }
 
@@ -789,19 +809,27 @@ impl DatedFloatingRateBond {
         dm: T,
         compounding: Compounding,
     ) -> Result<T, DatedFloatingBondError> {
-        let face = self.outstanding_face(settlement)?;
-        let dates = SwapValuationDates::at(settlement);
-        if !dates.valid(market.as_of, discount.reference_date()) {
-            return Err(DatedFloatingBondError::InvalidDates);
-        }
-        let flows = self.entitled_yield_flows(dates, market)?;
-        let pv =
-            cashflows_npv_with_z_spread(&flows, discount, discount_clock, dm, compounding, dates)?;
-        let dirty = pv * (100.0 / face);
-        dirty
-            .all_lanes_finite()
-            .then_some(dirty)
-            .ok_or(DatedFloatingBondError::NonFinite)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let face = self.outstanding_face(settlement)?;
+            let dates = SwapValuationDates::at(settlement);
+            if !dates.valid(market.as_of, discount.reference_date()) {
+                return Err(DatedFloatingBondError::InvalidDates);
+            }
+            let flows = self.entitled_yield_flows(dates, market)?;
+            let pv = cashflows_npv_with_z_spread(
+                &flows,
+                discount,
+                discount_clock,
+                dm,
+                compounding,
+                dates,
+            )?;
+            let dirty = pv * (100.0 / face);
+            dirty
+                .all_lanes_finite()
+                .then_some(dirty)
+                .ok_or(DatedFloatingBondError::NonFinite)
+        })
     }
 
     /// Clean price per 100 remaining face on `settlement` with a constant discount margin `dm`
@@ -819,20 +847,22 @@ impl DatedFloatingRateBond {
         dm: T,
         compounding: Compounding,
     ) -> Result<T, DatedFloatingBondError> {
-        let dirty = self.dirty_price_with_discount_margin(
-            settlement,
-            market,
-            discount,
-            discount_clock,
-            dm,
-            compounding,
-        )?;
-        let acc = self.accrued_per_100(settlement, market)?;
-        let clean = dirty - acc;
-        clean
-            .all_lanes_finite()
-            .then_some(clean)
-            .ok_or(DatedFloatingBondError::NonFinite)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let dirty = self.dirty_price_with_discount_margin(
+                settlement,
+                market,
+                discount,
+                discount_clock,
+                dm,
+                compounding,
+            )?;
+            let acc = self.accrued_per_100(settlement, market)?;
+            let clean = dirty - acc;
+            clean
+                .all_lanes_finite()
+                .then_some(clean)
+                .ok_or(DatedFloatingBondError::NonFinite)
+        })
     }
 
     /// Solve for the constant additive spread (`discount_margin`) over `discount` (under
@@ -854,37 +884,41 @@ impl DatedFloatingRateBond {
         discount_clock: &DayCounter,
         compounding: Compounding,
     ) -> Result<T, DatedFloatingBondError> {
-        let face = self.outstanding_face(settlement)?;
-        let dates = SwapValuationDates::at(settlement);
-        if !dates.valid(market.as_of, discount.reference_date()) {
-            return Err(DatedFloatingBondError::InvalidDates);
-        }
-        let dirty = match price {
-            DatedBondPrice::Clean(p) => p + self.accrued_per_100(settlement, market)?,
-            DatedBondPrice::Dirty(p) => p,
-        };
-        if !dirty.all_lanes_finite() {
-            return Err(DatedFloatingBondError::NonFinite);
-        }
-        if dirty.val() <= 0.0 {
-            return Err(DatedFloatingBondError::InvalidMarginTarget);
-        }
-        let target_npv = dirty * (face / 100.0);
-        let flows = self.entitled_yield_flows(dates, market)?;
-        solve_z_spread(
-            &flows,
-            target_npv,
-            discount,
-            discount_clock,
-            compounding,
-            dates,
-        )
-        .map_err(|e| match e {
-            CashflowAnalyticsError::InvalidTarget => DatedFloatingBondError::InvalidMarginTarget,
-            CashflowAnalyticsError::NoZSpread => DatedFloatingBondError::NoDiscountMargin,
-            CashflowAnalyticsError::InvalidDates => DatedFloatingBondError::InvalidDates,
-            CashflowAnalyticsError::NonFinite => DatedFloatingBondError::NonFinite,
-            other => DatedFloatingBondError::Analytics(other),
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let face = self.outstanding_face(settlement)?;
+            let dates = SwapValuationDates::at(settlement);
+            if !dates.valid(market.as_of, discount.reference_date()) {
+                return Err(DatedFloatingBondError::InvalidDates);
+            }
+            let dirty = match price {
+                DatedBondPrice::Clean(p) => p + self.accrued_per_100(settlement, market)?,
+                DatedBondPrice::Dirty(p) => p,
+            };
+            if !dirty.all_lanes_finite() {
+                return Err(DatedFloatingBondError::NonFinite);
+            }
+            if dirty.val() <= 0.0 {
+                return Err(DatedFloatingBondError::InvalidMarginTarget);
+            }
+            let target_npv = dirty * (face / 100.0);
+            let flows = self.entitled_yield_flows(dates, market)?;
+            solve_z_spread(
+                &flows,
+                target_npv,
+                discount,
+                discount_clock,
+                compounding,
+                dates,
+            )
+            .map_err(|e| match e {
+                CashflowAnalyticsError::InvalidTarget => {
+                    DatedFloatingBondError::InvalidMarginTarget
+                }
+                CashflowAnalyticsError::NoZSpread => DatedFloatingBondError::NoDiscountMargin,
+                CashflowAnalyticsError::InvalidDates => DatedFloatingBondError::InvalidDates,
+                CashflowAnalyticsError::NonFinite => DatedFloatingBondError::NonFinite,
+                other => DatedFloatingBondError::Analytics(other),
+            })
         })
     }
 }

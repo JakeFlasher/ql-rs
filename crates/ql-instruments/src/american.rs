@@ -30,8 +30,160 @@ fn exercise_gap<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T, call: bool) -> T {
     }
 }
 
+#[inline]
+fn is_european_only(rate: f64, div: f64, is_call: bool) -> bool {
+    if is_call {
+        div <= 0.0 && div <= rate
+    } else {
+        rate <= 0.0 && rate <= div
+    }
+}
+
+#[inline]
+fn is_double_nonpositive_active(rate: f64, div: f64, is_call: bool) -> bool {
+    if is_call {
+        rate < 0.0 && div <= 0.0 && div > rate
+    } else {
+        rate <= 0.0 && div < rate
+    }
+}
+
+fn bbs_call_step<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T, steps: usize) -> (T, T) {
+    let n = steps.max(2);
+    let dt = t / (n as f64);
+    let sqrt_dt = dt.sqrt();
+    let sig_sqrt_dt = v * sqrt_dt;
+    let b = r - q;
+    let use_drift_centered =
+        (b.val() * dt.val()).abs() >= 0.9 * sig_sqrt_dt.val() || sig_sqrt_dt.val() >= 1.5;
+    let (u, d, p) = if !use_drift_centered {
+        let u = sig_sqrt_dt.exp();
+        let d = T::one() / u;
+        let p = ((b * dt).exp() - d) / (u - d);
+        (u, d, p)
+    } else {
+        let half_v2_dt = v * v * dt * 0.5;
+        let m = b * dt - half_v2_dt;
+        let u = (m + sig_sqrt_dt).exp();
+        let d = (m - sig_sqrt_dt).exp();
+        let p =
+            (half_v2_dt.exp() - (-sig_sqrt_dt).exp()) / (sig_sqrt_dt.exp() - (-sig_sqrt_dt).exp());
+        (u, d, p)
+    };
+    let one_m_p = T::one() - p;
+    let df = (-r * dt).exp();
+    let mut u_pow = Vec::with_capacity(n);
+    let mut d_pow = Vec::with_capacity(n);
+    u_pow.push(T::one());
+    d_pow.push(T::one());
+    for _ in 1..n {
+        u_pow.push(*u_pow.last().unwrap() * u);
+        d_pow.push(*d_pow.last().unwrap() * d);
+    }
+    let m = n - 1;
+    let mut vals = Vec::with_capacity(n);
+    for i in 0..=m {
+        let spot_node = s * u_pow[i] * d_pow[m - i];
+        let cont = european(spot_node, k, r, q, v, dt, true);
+        let intr = (spot_node - k).max_val(T::zero());
+        vals.push(cont.max_val(intr));
+    }
+    for j in (0..m).rev() {
+        for i in 0..=j {
+            let cont = df * (p * vals[i + 1] + one_m_p * vals[i]);
+            if j == 0 {
+                let intr = (s - k).max_val(T::zero());
+                return (cont.max_val(intr), cont);
+            }
+            let spot_node = s * u_pow[i] * d_pow[j - i];
+            vals[i] = cont.max_val(spot_node - k);
+        }
+    }
+    let intr = (s - k).max_val(T::zero());
+    (vals[0].max_val(intr), vals[0])
+}
+
+/// Broadie & Detemple (1996) Binomial Black-Scholes with Richardson extrapolation
+/// for double-nonpositive active early-exercise regimes (`r < q <= 0` call / `q < r <= 0` put),
+/// exact under McDonald-Schroeder `(S, K, r, q, call) <-> (K, S, q, r, !call)` duality.
+fn bbsr_call_and_cont<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T) -> (T, T) {
+    let n1 = ((0.5 * v.val() * v.val() * t.val()).ceil() as usize).clamp(64, 512);
+    let n2 = 2 * n1;
+    let (v1, c1) = bbs_call_step(s, k, r, q, v, t, n1);
+    let (v2, c2) = bbs_call_step(s, k, r, q, v, t, n2);
+    let raw_price = v2 * 2.0 - v1;
+    let raw_cont = c2 * 2.0 - c1;
+    let euro = european(s, k, r, q, v, t, true);
+    let intr = (s - k).max_val(T::zero());
+    (raw_price.max_val(euro).max_val(intr), raw_cont)
+}
+
+fn bbsr_price<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T, is_call: bool) -> T {
+    if is_call {
+        bbsr_call_and_cont(s, k, r, q, v, t).0
+    } else {
+        bbsr_call_and_cont(k, s, q, r, v, t).0
+    }
+}
+
+fn critical_double_neg_call(strike: f64, rate: f64, div: f64, vol: f64, expiry: f64) -> f64 {
+    let gap = |x: f64| bbsr_call_and_cont(x, strike, rate, div, vol, expiry).1 - (x - strike);
+    if div == 0.0 {
+        let mut lo = strike;
+        let mut hi = strike * 1.25;
+        for _ in 0..80 {
+            if !hi.is_finite() {
+                return f64::INFINITY;
+            }
+            if gap(hi) <= 0.0 {
+                return brent_solve(gap, lo, hi, 1e-12 * strike, 100)
+                    .unwrap_or(hi)
+                    .max(strike);
+            }
+            lo = hi;
+            hi *= 1.5;
+        }
+        return hi;
+    }
+    let ratio = ((-rate * expiry).exp_m1() / (-div * expiry).exp_m1()).max(rate / div);
+    let x_cap = strike * ratio;
+    if !x_cap.is_finite() || x_cap <= strike {
+        return strike;
+    }
+    let steps = 64usize;
+    let mut prev_x = strike;
+    for k in 1..=steps {
+        let frac = k as f64 / steps as f64;
+        let x = strike * (ratio.powf(frac));
+        if gap(x) <= 0.0 {
+            return brent_solve(gap, prev_x, x, 1e-12 * strike, 100)
+                .unwrap_or(x)
+                .max(strike);
+        }
+        prev_x = x;
+    }
+    x_cap
+}
+
 fn critical_call(strike: f64, rate: f64, div: f64, vol: f64, expiry: f64) -> f64 {
-    if expiry <= 0.0 || vol <= 0.0 || div <= 0.0 {
+    if expiry <= 0.0 || vol <= 0.0 || strike <= 0.0 {
+        return strike;
+    }
+    if rate < 0.0 {
+        if is_european_only(rate, div, true) {
+            return f64::INFINITY;
+        }
+        if div > 0.0 {
+            let p_star = critical_put(strike, strike, div, rate, vol, expiry);
+            return if p_star.is_finite() && p_star > 0.0 {
+                (strike * strike / p_star).max(strike)
+            } else {
+                f64::INFINITY
+            };
+        }
+        return critical_double_neg_call(strike, rate, div, vol, expiry);
+    }
+    if div <= 0.0 {
         return strike;
     }
     let sig2 = vol * vol;
@@ -86,8 +238,19 @@ fn lift_critical_spot<T: Real>(
 }
 
 fn critical_put(_spot: f64, strike: f64, rate: f64, div: f64, vol: f64, expiry: f64) -> f64 {
-    if expiry <= 0.0 || vol <= 0.0 {
+    if expiry <= 0.0 || vol <= 0.0 || strike <= 0.0 {
         return strike;
+    }
+    if is_european_only(rate, div, false) {
+        return 0.0;
+    }
+    if is_double_nonpositive_active(rate, div, false) {
+        let c_star = critical_double_neg_call(strike, div, rate, vol, expiry);
+        return if c_star.is_finite() && c_star >= strike {
+            (strike * strike / c_star).clamp(0.0, strike)
+        } else {
+            0.0
+        };
     }
     let v2 = vol * vol;
     let n = 2.0 * (rate - div) / v2;
@@ -123,8 +286,14 @@ fn baw_price<T: Real>(spot: T, strike: T, rate: T, div: T, vol: T, expiry: T, is
     if expiry.val() <= 0.0 || vol.val() <= 0.0 {
         return ((spot - strike) * sign).max_val(T::zero());
     }
-    if is_call && div.val() <= 0.0 {
-        return european(spot, strike, rate, div, vol, expiry, true);
+    if is_european_only(rate.val(), div.val(), is_call) {
+        return european(spot, strike, rate, div, vol, expiry, is_call);
+    }
+    if is_double_nonpositive_active(rate.val(), div.val(), is_call) {
+        return bbsr_price(spot, strike, rate, div, vol, expiry, is_call);
+    }
+    if is_call && rate.val() < 0.0 && div.val() > 0.0 {
+        return baw_price(strike, spot, div, rate, vol, expiry, false);
     }
     let root = BaroneAdesiWhaleyEngine::critical_spot(
         spot.val(),
@@ -199,11 +368,40 @@ fn bs_phi<T: Real>(s: T, t: T, gamma: T, h: T, i: T, market: [T; 3]) -> T {
         * (d1.norm_cdf()
             - (i / s).pow(T::from_f64(2.0) * b / v2 + gamma * 2.0 - 1.0) * d2.norm_cdf())
 }
+fn bs_time_growth<T: Real>(b: T, v: T, tau: T) -> T {
+    if b.val() < 0.0 {
+        let ratio = v.val() / (-b.val());
+        if tau.val() > ratio * ratio {
+            return v * v / (-b);
+        }
+    }
+    b * tau + T::from_f64(2.0) * v * tau.sqrt()
+}
+#[allow(clippy::too_many_arguments)]
+fn bs93_at_barrier<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T, beta: T, i: T) -> T {
+    let euro = european(s, k, r, q, v, t, true);
+    let intr = (s - k).max_val(T::zero());
+    if s.val() >= i.val() {
+        return (s - k).max_val(euro).max_val(intr);
+    }
+    let b = r - q;
+    let phi_b = bs_phi(s, t, beta, i, i, [r, b, v]);
+    let phi_1_i = bs_phi(s, t, T::one(), i, i, [r, b, v]);
+    let phi_1_k = bs_phi(s, t, T::one(), k, i, [r, b, v]);
+    let phi_0_i = bs_phi(s, t, T::zero(), i, i, [r, b, v]);
+    let phi_0_k = bs_phi(s, t, T::zero(), k, i, [r, b, v]);
+    let raw =
+        (i - k) * (s / i).pow(beta) * (T::one() - phi_b) + s * phi_1_i - s * phi_1_k - k * phi_0_i
+            + k * phi_0_k;
+    raw.max_val(euro).max_val(intr)
+}
 fn bs93_call<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T) -> T {
-    // Early exercise is unnecessary only when b=r-q >= r (q<=0).  In
-    // particular r=0 with q>0 still has an optimal finite exercise boundary.
-    if t.val() <= 0.0 || v.val() <= 0.0 || q.val() <= 0.0 {
+    // Immediate call exercise is suboptimal on all S > K iff q <= 0 and q <= r.
+    if t.val() <= 0.0 || v.val() <= 0.0 || is_european_only(r.val(), q.val(), true) {
         return european(s, k, r, q, v, t, true);
+    }
+    if is_double_nonpositive_active(r.val(), q.val(), true) {
+        return bbsr_price(s, k, r, q, v, t, true);
     }
     let v2 = v * v;
     let b_over_v2 = (r - q) / v2;
@@ -217,20 +415,9 @@ fn bs93_call<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T) -> T {
     } else {
         k.max_val(r / q.max_val(T::from_f64(1e-12)) * k)
     };
-    let h =
-        -(b * t + T::from_f64(2.0) * v * t.sqrt()) * b0 / (binf - b0).max_val(T::from_f64(1e-12));
+    let h = -bs_time_growth(b, v, t) * b0 / (binf - b0).max_val(T::from_f64(1e-12));
     let i = b0 + (binf - b0) * (T::one() - h.exp());
-    if s.val() >= i.val() {
-        s - k
-    } else {
-        let phi_b = bs_phi(s, t, beta, i, i, [r, b, v]);
-        let phi_1_i = bs_phi(s, t, T::one(), i, i, [r, b, v]);
-        let phi_1_k = bs_phi(s, t, T::one(), k, i, [r, b, v]);
-        let phi_0_i = bs_phi(s, t, T::zero(), i, i, [r, b, v]);
-        let phi_0_k = bs_phi(s, t, T::zero(), k, i, [r, b, v]);
-        (i - k) * (s / i).pow(beta) * (T::one() - phi_b) + s * phi_1_i - s * phi_1_k - k * phi_0_i
-            + k * phi_0_k
-    }
+    bs93_at_barrier(s, k, r, q, v, t, beta, i)
 }
 impl BjerksundStensland1993Engine {
     pub fn price<T: Real>(
@@ -284,8 +471,11 @@ fn bs_psi<T: Real>(s: T, t: T, gamma: T, h: T, boundaries: [T; 3], market: [T; 3
         * (p11 - (i2 / s).pow(kappa) * p12 - (i1 / s).pow(kappa) * p13 + (i1 / i2).pow(kappa) * p14)
 }
 fn bs2002_call<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T) -> T {
-    if t.val() <= 0.0 || v.val() <= 0.0 || q.val() <= 0.0 {
+    if t.val() <= 0.0 || v.val() <= 0.0 || is_european_only(r.val(), q.val(), true) {
         return european(s, k, r, q, v, t, true);
+    }
+    if is_double_nonpositive_active(r.val(), q.val(), true) {
+        return bbsr_price(s, k, r, q, v, t, true);
     }
     let t1 = (T::from_f64(5.0).sqrt() - T::one()) * t * 0.5;
     let v2 = v * v;
@@ -301,27 +491,31 @@ fn bs2002_call<T: Real>(s: T, k: T, r: T, q: T, v: T, t: T) -> T {
         k.max_val(r / q.max_val(T::from_f64(1e-12)) * k)
     };
     let denom = (binf - b0).max_val(T::from_f64(1e-12)) * b0;
-    let h1 = -(b * t1 + T::from_f64(2.0) * v * t1.sqrt()) * k * k / denom;
-    let h2 = -(b * t + T::from_f64(2.0) * v * t.sqrt()) * k * k / denom;
+    let h1 = -bs_time_growth(b, v, t1) * k * k / denom;
+    let h2 = -bs_time_growth(b, v, t) * k * k / denom;
     let i1 = b0 + (binf - b0) * (T::one() - h1.exp());
     let i2 = b0 + (binf - b0) * (T::one() - h2.exp());
+    if i2.val() <= i1.val() {
+        return bs93_at_barrier(s, k, r, q, v, t, beta, i2);
+    }
+    let euro = european(s, k, r, q, v, t, true);
+    let intr = (s - k).max_val(T::zero());
+    if s.val() >= i2.val() {
+        return (s - k).max_val(euro).max_val(intr);
+    }
     let a1 = (i1 - k) / i1.pow(beta);
     let a2 = (i2 - k) / i2.pow(beta);
-    if s.val() >= i2.val() {
-        return s - k;
-    }
     let phi = |gamma: T, h: T, i: T| bs_phi(s, t1, gamma, h, i, [r, b, v]);
     let sb = s.pow(beta);
     let raw = a2 * sb * (T::one() - phi(beta, i2, i2))
         + s * (phi(T::one(), i2, i2) - phi(T::one(), i1, i2))
         - k * (phi(T::zero(), i2, i2) - phi(T::zero(), i1, i2))
-        + a1 * sb * (phi(beta, i1, i2) - bs_psi(s, t, beta, i2, [i2, i1, t1], [r, b, v]))
-        + s * (bs_psi(s, t, T::one(), i2, [i2, i1, t1], [r, b, v])
+        + a1 * sb * (phi(beta, i1, i2) - bs_psi(s, t, beta, i1, [i2, i1, t1], [r, b, v]))
+        + s * (bs_psi(s, t, T::one(), i1, [i2, i1, t1], [r, b, v])
             - bs_psi(s, t, T::one(), k, [i2, i1, t1], [r, b, v]))
-        - k * (bs_psi(s, t, T::zero(), i2, [i2, i1, t1], [r, b, v])
+        - k * (bs_psi(s, t, T::zero(), i1, [i2, i1, t1], [r, b, v])
             - bs_psi(s, t, T::zero(), k, [i2, i1, t1], [r, b, v]));
-    raw.max_val(european(s, k, r, q, v, t, true))
-        .max_val((s - k).max_val(T::zero()))
+    raw.max_val(euro).max_val(intr)
 }
 impl BjerksundStensland2002Engine {
     pub fn price<T: Real>(
@@ -366,13 +560,17 @@ impl JuQuadraticEngine {
         // Direct sign-symmetric Ju construction keeps h = 1 - exp(-rT) tied to the
         // domestic rate for puts instead of swapping (r, q) via call duality.
         let sign = if is_call { 1.0 } else { -1.0 };
-        let european_only = if is_call {
-            div.val() <= 0.0
-        } else {
-            rate.val() <= 0.0 && rate.val() <= div.val()
-        };
-        if expiry.val() <= 0.0 || vol.val() <= 0.0 || european_only {
+        if expiry.val() <= 0.0
+            || vol.val() <= 0.0
+            || is_european_only(rate.val(), div.val(), is_call)
+        {
             return european(spot, strike, rate, div, vol, expiry, is_call);
+        }
+        if is_double_nonpositive_active(rate.val(), div.val(), is_call) {
+            return bbsr_price(spot, strike, rate, div, vol, expiry, is_call);
+        }
+        if is_call && rate.val() < 0.0 && div.val() > 0.0 {
+            return Self::price(strike, spot, div, rate, vol, expiry, false);
         }
         let root = BaroneAdesiWhaleyEngine::critical_spot(
             spot.val(),

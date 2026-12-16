@@ -62,6 +62,12 @@ pub struct GreenSaCcrLifetimeKvaMvaReport<T: Real = f64> {
 pub fn try_compute_green_saccr_lifetime_kva_mva<T: Real>(
     s: &GreenSaCcrLifetimeKvaMvaSpec<T>,
 ) -> Result<GreenSaCcrLifetimeKvaMvaReport<T>, GreenSaCcrLifetimeKvaMvaError> {
+    ql_ad::TapeScope::rollback_on_err(|| try_compute_green_saccr_lifetime_kva_mva_inner(s))
+}
+
+fn try_compute_green_saccr_lifetime_kva_mva_inner<T: Real>(
+    s: &GreenSaCcrLifetimeKvaMvaSpec<T>,
+) -> Result<GreenSaCcrLifetimeKvaMvaReport<T>, GreenSaCcrLifetimeKvaMvaError> {
     let scalar_inputs = [
         ("trade_notional", s.trade_notional),
         ("initial_mtm", s.initial_mtm),
@@ -393,44 +399,82 @@ fn validate_sa_ccr_trade<T: Real>(trade: &SaCcrTrade<T>) -> Result<(), SaCcrEadE
 pub fn try_compute_sa_ccr_ead<T: Real>(
     ns: &SaCcrNettingSet<T>,
 ) -> Result<SaCcrReport<T>, SaCcrEadError> {
-    for value in [ns.collateral, ns.threshold, ns.mta, ns.nica] {
-        if !value.all_lanes_finite() {
-            return Err(SaCcrEadError::NonFiniteInput("CSA value".into()));
+    ql_ad::TapeScope::rollback_on_err(|| {
+        for value in [ns.collateral, ns.threshold, ns.mta, ns.nica] {
+            if !value.all_lanes_finite() {
+                return Err(SaCcrEadError::NonFiniteInput("CSA value".into()));
+            }
         }
-    }
-    if ns.collateral.val().is_nan()
-        || ns.threshold.val() < 0.0
-        || ns.mta.val() < 0.0
-        || !ns.mpor_years.is_finite()
-        || ns.mpor_years < 0.0
-    {
-        return Err(SaCcrEadError::InvalidParameter("CSA terms".into()));
-    }
-    if ns.is_margined && ns.mpor_years < 10.0 / 250.0 {
-        return Err(SaCcrEadError::InvalidParameter("MPOR floor".into()));
-    }
-    for trade in &ns.trades {
-        validate_sa_ccr_trade(trade)?;
-    }
-    let report = compute_sa_ccr_ead(ns);
-    if ![
-        report.rc,
-        report.add_on_ir,
-        report.add_on_fx,
-        report.add_on_credit,
-        report.add_on_equity,
-        report.add_on_commodity,
-        report.add_on_aggregate,
-        report.multiplier,
-        report.pfe,
-        report.ead,
-    ]
-    .iter()
-    .all(|x| x.all_lanes_finite())
-    {
-        return Err(SaCcrEadError::NonFiniteInput("SA-CCR output".into()));
-    }
-    Ok(report)
+        if ns.collateral.val().is_nan()
+            || ns.threshold.val() < 0.0
+            || ns.mta.val() < 0.0
+            || !ns.mpor_years.is_finite()
+            || ns.mpor_years < 0.0
+        {
+            return Err(SaCcrEadError::InvalidParameter("CSA terms".into()));
+        }
+        if ns.is_margined && ns.mpor_years < 10.0 / 250.0 {
+            return Err(SaCcrEadError::InvalidParameter("MPOR floor".into()));
+        }
+        let mut credit_meta: Vec<(&str, bool, f64)> = Vec::new();
+        let mut equity_meta: Vec<(&str, bool)> = Vec::new();
+        for trade in &ns.trades {
+            validate_sa_ccr_trade(trade)?;
+            match &trade.asset_class {
+                SaCcrAssetClass::Credit {
+                    entity,
+                    is_index,
+                    supervisory_factor,
+                } => {
+                    if let Some((_, prev_is_index, prev_sf)) = credit_meta
+                        .iter()
+                        .find(|(key, _, _)| *key == entity.as_str())
+                    {
+                        if *prev_is_index != *is_index || *prev_sf != *supervisory_factor {
+                            return Err(SaCcrEadError::InvalidParameter(format!(
+                                "inconsistent Credit entity metadata for '{entity}'"
+                            )));
+                        }
+                    } else {
+                        credit_meta.push((entity.as_str(), *is_index, *supervisory_factor));
+                    }
+                }
+                SaCcrAssetClass::Equity { entity, is_index } => {
+                    if let Some((_, prev_is_index)) =
+                        equity_meta.iter().find(|(key, _)| *key == entity.as_str())
+                    {
+                        if *prev_is_index != *is_index {
+                            return Err(SaCcrEadError::InvalidParameter(format!(
+                                "inconsistent Equity entity metadata for '{entity}'"
+                            )));
+                        }
+                    } else {
+                        equity_meta.push((entity.as_str(), *is_index));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let report = compute_sa_ccr_ead(ns);
+        if ![
+            report.rc,
+            report.add_on_ir,
+            report.add_on_fx,
+            report.add_on_credit,
+            report.add_on_equity,
+            report.add_on_commodity,
+            report.add_on_aggregate,
+            report.multiplier,
+            report.pfe,
+            report.ead,
+        ]
+        .iter()
+        .all(|x| x.all_lanes_finite())
+        {
+            return Err(SaCcrEadError::NonFiniteInput("SA-CCR output".into()));
+        }
+        Ok(report)
+    })
 }
 
 fn sd(start: f64, end: f64) -> f64 {
@@ -1037,6 +1081,12 @@ pub struct BaCvaDiagnosticsV16<T: Real> {
 pub fn try_compute_ba_cva_capital<T: Real>(
     spec: &BaCvaPortfolioSpec<T>,
 ) -> Result<BaCvaDiagnosticsV16<T>, SaCcrEadError> {
+    ql_ad::TapeScope::rollback_on_err(|| try_compute_ba_cva_capital_inner(spec))
+}
+
+fn try_compute_ba_cva_capital_inner<T: Real>(
+    spec: &BaCvaPortfolioSpec<T>,
+) -> Result<BaCvaDiagnosticsV16<T>, SaCcrEadError> {
     let check = |x: T, nonnegative: bool| {
         if !x.all_lanes_finite() {
             Err(SaCcrEadError::NonFiniteInput("BA-CVA".into()))
@@ -1111,6 +1161,15 @@ pub struct GreenCvaDiagnosticsV16<T: Real> {
 /// labelled Euclidean proxies; use [`crate::sa_cva`] for MAR50. All horizons are years.
 #[inline]
 pub fn try_evaluate_green_frtb_cva_hedge_relief_and_kva<T: Real>(
+    s: &GreenFrtbCvaHedgeCapitalSpec<T>,
+    mapping: &[GreenCvaHedgeMappingV16<T>],
+) -> Result<GreenCvaDiagnosticsV16<T>, SaCcrEadError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        try_evaluate_green_frtb_cva_hedge_relief_and_kva_inner(s, mapping)
+    })
+}
+
+fn try_evaluate_green_frtb_cva_hedge_relief_and_kva_inner<T: Real>(
     s: &GreenFrtbCvaHedgeCapitalSpec<T>,
     mapping: &[GreenCvaHedgeMappingV16<T>],
 ) -> Result<GreenCvaDiagnosticsV16<T>, SaCcrEadError> {
@@ -1263,15 +1322,18 @@ pub struct SaCcrEadDiagnosticsV16<T: Real> {
 pub fn try_compute_sa_ccr_ead_v16<T: Real>(
     ns: &SaCcrNettingSet<T>,
 ) -> Result<SaCcrEadDiagnosticsV16<T>, SaCcrEadError> {
-    let report = try_compute_sa_ccr_ead(ns)?;
-    let non_differentiable = ns.trades.iter().any(|t| {
-        t.option_spec.is_some_and(|o| {
-            (o.expiry == 0.0 || o.supervisory_vol == 0.0)
-                && o.underlying_price.val() == o.strike.val()
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let report = try_compute_sa_ccr_ead(ns)?;
+        let non_differentiable = ns.trades.iter().any(|t| {
+            t.option_spec.is_some_and(|o| {
+                (o.expiry == 0.0 || o.supervisory_vol == 0.0)
+                    && o.underlying_price.val() == o.strike.val()
+            })
+        }) || (!ns.trades.is_empty()
+            && report.add_on_aggregate.val() == 0.0);
+        Ok(SaCcrEadDiagnosticsV16 {
+            report,
+            non_differentiable,
         })
-    }) || (!ns.trades.is_empty() && report.add_on_aggregate.val() == 0.0);
-    Ok(SaCcrEadDiagnosticsV16 {
-        report,
-        non_differentiable,
     })
 }

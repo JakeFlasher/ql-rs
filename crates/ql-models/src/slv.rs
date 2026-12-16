@@ -53,13 +53,13 @@ pub fn evaluate_double_heston_cumulants_and_kernel_slv<T: Real>(
             s.maturity, s.v1_0, s.kappa1, s.theta1, s.sigma1, s.v2_0, s.kappa2, s.theta2, s.sigma2
         ]
         .iter()
-        .all(|x| x.val().is_finite() && x.val() >= 0.0),
+        .all(|x| x.all_lanes_finite() && x.val() >= 0.0),
         "finite nonnegative Heston time and variance parameters required"
     );
     assert!(
         [s.rho1, s.rho2]
             .iter()
-            .all(|x| (-1.0..=1.0).contains(&x.val())),
+            .all(|x| x.all_lanes_finite() && (-1.0..=1.0).contains(&x.val())),
         "invalid Heston correlation"
     );
     let t = s.maturity;
@@ -212,8 +212,10 @@ impl<T: Real> CalibratedSlvModel<T> {
         let h = &self.heston;
         if [h.v0, h.kappa, h.theta, h.sigma_v]
             .iter()
-            .any(|v| !v.val().is_finite() || v.val() < 0.0)
+            .any(|v| !v.all_lanes_finite() || v.val() < 0.0)
+            || !h.rho.all_lanes_finite()
             || !(-1.0..=1.0).contains(&h.rho.val())
+            || !self.mixing_fraction.all_lanes_finite()
             || !(0.0..=1.0).contains(&self.mixing_fraction.val())
         {
             return Err("invalid SLV variance parameters");
@@ -232,7 +234,7 @@ impl<T: Real> CalibratedSlvModel<T> {
                 || slice
                     .leverage
                     .iter()
-                    .any(|l| !l.val().is_finite() || l.val() <= 0.0)
+                    .any(|l| !l.all_lanes_finite() || l.val() <= 0.0)
                 || slice.log_moneyness_grid.iter().any(|x| !x.is_finite())
                 || slice.log_moneyness_grid.windows(2).any(|x| x[0] >= x[1])
             {
@@ -266,7 +268,7 @@ impl<T: Real> CalibratedSlvModel<T> {
     /// Call `validate` once before repeated queries of a user-constructed model.
     pub fn leverage_at_time(&self, time: f64, log_moneyness: T) -> T {
         assert!(
-            time.is_finite() && time >= 0.0 && log_moneyness.val().is_finite(),
+            time.is_finite() && time >= 0.0 && log_moneyness.all_lanes_finite(),
             "invalid SLV leverage query"
         );
         let Some(first) = self.slices.first() else {
@@ -439,93 +441,99 @@ pub fn try_price_slv_european_mc<T: Real>(
     is_call: bool,
     seed: u64,
 ) -> Result<T, &'static str> {
-    model.validate()?;
-    if [spot, strike]
-        .iter()
-        .any(|x| !x.val().is_finite() || x.val() <= 0.0)
-        || [rate, div].iter().any(|x| !x.val().is_finite())
-        || !expiry.is_finite()
-        || expiry < 0.0
-    {
-        return Err("finite SLV inputs, positive spot/strike and nonnegative expiry required");
-    }
-    if expiry == 0.0 {
-        return Ok(if is_call {
-            (spot - strike).max_val(T::zero())
-        } else {
-            (strike - spot).max_val(T::zero())
-        });
-    }
-    if n_paths < 2 {
-        return Err("SLV pricing requires at least two paths");
-    }
-    let n = n_paths;
-    let max_dt = expiry / model.slices.len().max(1) as f64;
-    if max_dt <= 0.0 {
-        return Err("SLV time step underflow");
-    }
-    let mut grid = Vec::with_capacity(2 * model.slices.len().max(1));
-    let mut left = 0.0;
-    for right in model
-        .slices
-        .iter()
-        .map(|s| s.time)
-        .filter(|t| *t > 0.0 && *t < expiry)
-        .chain(std::iter::once(expiry))
-    {
-        let ratio = (right - left) / max_dt;
-        let pieces = (ratio - 8.0 * f64::EPSILON * ratio.max(1.0))
-            .ceil()
-            .max(1.0) as usize;
-        let dt = (right - left) / pieces as f64;
-        for i in 0..pieces {
-            grid.push((left + i as f64 * dt, dt, dt.sqrt()));
+    ql_ad::TapeScope::rollback_on_err(|| {
+        model.validate()?;
+        if [spot, strike]
+            .iter()
+            .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
+            || [rate, div].iter().any(|x| !x.all_lanes_finite())
+            || !expiry.is_finite()
+            || expiry < 0.0
+        {
+            return Err("finite SLV inputs, positive spot/strike and nonnegative expiry required");
         }
-        left = right;
-    }
-    if n.checked_mul(grid.len())
-        .is_none_or(|work| work > 100_000_000)
-    {
-        return Err("SLV simulation work limit exceeded");
-    }
-    let rc = (T::one() - model.heston.rho * model.heston.rho)
-        .max_val(T::zero())
-        .sqrt();
-    let drift_expiry = (rate - div) * T::from_f64(expiry);
-    let mut sum = T::zero();
-    for p in 0..n {
-        // Even paths share calibration addresses; odd paths are antithetic partners.
-        let sign = if p % 2 == 0 { 1. } else { -1. };
-        let mut x = T::zero();
-        let mut v = model.heston.v0;
-        for (m, &(time, dt, sqdt)) in grid.iter().enumerate() {
-            let z1 = slv_particle_shock(seed, m as u64, (p / 2) as u64, 0) * sign;
-            let z2 = slv_particle_shock(seed, m as u64, (p / 2) as u64, 1) * sign;
-            let zv = model.heston.rho * z1 + rc * z2;
-            let vv = v.max_val(T::zero());
-            let sqrt_vv = vv.sqrt();
-            let l = model.leverage_at_time(time, x);
-            x += -l * l * vv * (dt * 0.5) + l * sqrt_vv * T::from_f64(sqdt * z1);
-            v = (vv
-                + model.heston.kappa * (model.heston.theta - vv) * dt
-                + model.mixing_fraction * model.heston.sigma_v * sqrt_vv * T::from_f64(sqdt) * zv)
-                .max_val(T::zero());
-            if !x.val().is_finite() || !v.val().is_finite() {
-                return Err("non-finite SLV path");
+        if expiry == 0.0 {
+            return Ok(if is_call {
+                (spot - strike).max_val(T::zero())
+            } else {
+                (strike - spot).max_val(T::zero())
+            });
+        }
+        if n_paths < 2 {
+            return Err("SLV pricing requires at least two paths");
+        }
+        let n = n_paths;
+        let max_dt = expiry / model.slices.len().max(1) as f64;
+        if max_dt <= 0.0 {
+            return Err("SLV time step underflow");
+        }
+        let mut grid = Vec::with_capacity(2 * model.slices.len().max(1));
+        let mut left = 0.0;
+        for right in model
+            .slices
+            .iter()
+            .map(|s| s.time)
+            .filter(|t| *t > 0.0 && *t < expiry)
+            .chain(std::iter::once(expiry))
+        {
+            let ratio = (right - left) / max_dt;
+            let pieces = (ratio - 8.0 * f64::EPSILON * ratio.max(1.0))
+                .ceil()
+                .max(1.0) as usize;
+            let dt = (right - left) / pieces as f64;
+            for i in 0..pieces {
+                grid.push((left + i as f64 * dt, dt, dt.sqrt()));
             }
+            left = right;
         }
-        let st = spot * (drift_expiry + x).exp();
-        sum += if is_call {
-            (st - strike).max_val(T::zero())
-        } else {
-            (strike - st).max_val(T::zero())
-        };
-    }
-    let price = sum / n as f64 * (-rate * T::from_f64(expiry)).exp();
-    if !price.val().is_finite() {
-        return Err("non-finite SLV price");
-    }
-    Ok(price)
+        if n.checked_mul(grid.len())
+            .is_none_or(|work| work > 100_000_000)
+        {
+            return Err("SLV simulation work limit exceeded");
+        }
+        let rc = (T::one() - model.heston.rho * model.heston.rho)
+            .max_val(T::zero())
+            .sqrt();
+        let drift_expiry = (rate - div) * T::from_f64(expiry);
+        let mut sum = T::zero();
+        for p in 0..n {
+            // Even paths share calibration addresses; odd paths are antithetic partners.
+            let sign = if p % 2 == 0 { 1. } else { -1. };
+            let mut x = T::zero();
+            let mut v = model.heston.v0;
+            for (m, &(time, dt, sqdt)) in grid.iter().enumerate() {
+                let z1 = slv_particle_shock(seed, m as u64, (p / 2) as u64, 0) * sign;
+                let z2 = slv_particle_shock(seed, m as u64, (p / 2) as u64, 1) * sign;
+                let zv = model.heston.rho * z1 + rc * z2;
+                let vv = v.max_val(T::zero());
+                let sqrt_vv = vv.sqrt();
+                let l = model.leverage_at_time(time, x);
+                x += -l * l * vv * (dt * 0.5) + l * sqrt_vv * T::from_f64(sqdt * z1);
+                v = (vv
+                    + model.heston.kappa * (model.heston.theta - vv) * dt
+                    + model.mixing_fraction
+                        * model.heston.sigma_v
+                        * sqrt_vv
+                        * T::from_f64(sqdt)
+                        * zv)
+                    .max_val(T::zero());
+                if !x.all_lanes_finite() || !v.all_lanes_finite() {
+                    return Err("non-finite SLV path");
+                }
+            }
+            let st = spot * (drift_expiry + x).exp();
+            sum += if is_call {
+                (st - strike).max_val(T::zero())
+            } else {
+                (strike - st).max_val(T::zero())
+            };
+        }
+        let price = sum / n as f64 * (-rate * T::from_f64(expiry)).exp();
+        if !price.all_lanes_finite() {
+            return Err("non-finite SLV price");
+        }
+        Ok(price)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

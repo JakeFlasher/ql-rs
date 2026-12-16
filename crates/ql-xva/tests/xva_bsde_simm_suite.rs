@@ -666,3 +666,128 @@ fn error_variants_and_input_guards_are_enforced() {
         Err(AbsdeSimmXvaError::SingularParJacobian(_))
     ));
 }
+
+#[test]
+fn simm_mva_rejects_non_psd_corr_overflow_and_unconverged_bootstrap() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+
+    // 1. Symmetric unit-diagonal non-PSD intra_corr must be rejected instead of clamping IM to 0.
+    let non_psd_ir = SimmRiskClassConfig {
+        buckets: vec![SimmRiskClassBucketSpec {
+            risk_weights: vec![1.0, 1.0, 1.0],
+            concentration_threshold: 1e9,
+            intra_corr: vec![
+                vec![1.0, 0.9, 0.9],
+                vec![0.9, 1.0, -0.9],
+                vec![0.9, -0.9, 1.0],
+            ],
+        }],
+        inter_bucket_corr: vec![vec![1.0]],
+    };
+    let mut risk_classes: [SimmRiskClassConfig; 6] = std::array::from_fn(|_| Default::default());
+    risk_classes[0] = non_psd_ir;
+    let spec_non_psd = SimmMvaSensitivitySpec {
+        times: vec![1.0],
+        risk_free_rate: 0.02,
+        cpty_hazard_rate: 0.01,
+        bank_hazard_rate: 0.005,
+        im_funding_spread: 0.005,
+        risk_classes,
+        ir_zero_to_par_jacobians: None,
+        slice_sensitivities: vec![[
+            vec![100.0, -100.0, -100.0],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ]],
+    };
+    assert!(matches!(
+        compute_simm_mva_from_sensitivities(&spec_non_psd),
+        Err(AbsdeSimmXvaError::InvalidInput(_))
+    ));
+
+    // Asymmetric inter_bucket_corr must also be rejected.
+    let mut asym_classes: [SimmRiskClassConfig; 6] = std::array::from_fn(|_| Default::default());
+    asym_classes[0] = SimmRiskClassConfig {
+        buckets: vec![
+            SimmRiskClassBucketSpec {
+                risk_weights: vec![1.0],
+                concentration_threshold: 1e9,
+                intra_corr: vec![vec![1.0]],
+            },
+            SimmRiskClassBucketSpec {
+                risk_weights: vec![1.0],
+                concentration_threshold: 1e9,
+                intra_corr: vec![vec![1.0]],
+            },
+        ],
+        inter_bucket_corr: vec![vec![1.0, 0.5], vec![0.2, 1.0]],
+    };
+    let spec_asym = SimmMvaSensitivitySpec {
+        times: vec![1.0],
+        risk_free_rate: 0.02,
+        cpty_hazard_rate: 0.01,
+        bank_hazard_rate: 0.005,
+        im_funding_spread: 0.005,
+        risk_classes: asym_classes,
+        ir_zero_to_par_jacobians: None,
+        slice_sensitivities: vec![[vec![10.0, 20.0], vec![], vec![], vec![], vec![], vec![]]],
+    };
+    assert!(matches!(
+        compute_simm_mva_from_sensitivities(&spec_asym),
+        Err(AbsdeSimmXvaError::InvalidInput(_))
+    ));
+
+    // 2. Overflowing sensitivity (1e220) with 0 funding spread must return NonFiniteExposure, not Ok(inf/NaN).
+    let mut ovf_classes: [SimmRiskClassConfig; 6] = std::array::from_fn(|_| Default::default());
+    ovf_classes[0] = SimmRiskClassConfig {
+        buckets: vec![SimmRiskClassBucketSpec {
+            risk_weights: vec![1.0],
+            concentration_threshold: 1e9,
+            intra_corr: vec![vec![1.0]],
+        }],
+        inter_bucket_corr: vec![vec![1.0]],
+    };
+    let spec_ovf = SimmMvaSensitivitySpec {
+        times: vec![1.0],
+        risk_free_rate: 0.02,
+        cpty_hazard_rate: 0.01,
+        bank_hazard_rate: 0.005,
+        im_funding_spread: 0.0,
+        risk_classes: ovf_classes.clone(),
+        ir_zero_to_par_jacobians: None,
+        slice_sensitivities: vec![[vec![1e220], vec![], vec![], vec![], vec![], vec![]]],
+    };
+    assert!(matches!(
+        compute_simm_mva_from_sensitivities(&spec_ovf),
+        Err(AbsdeSimmXvaError::NonFiniteExposure(_))
+    ));
+
+    // Verify TapeScope rollback on overflow error.
+    let _guard = TapeScope::guard();
+    let tv_big = TapeScope::with_active(|t| t.input(1e220));
+    let tv_zero = TapeVar::from_f64(0.0);
+    let before = TapeScope::with_active(|t| t.len());
+    let spec_ovf_tv = SimmMvaSensitivitySpec {
+        times: vec![1.0],
+        risk_free_rate: TapeVar::from_f64(0.02),
+        cpty_hazard_rate: TapeVar::from_f64(0.01),
+        bank_hazard_rate: TapeVar::from_f64(0.005),
+        im_funding_spread: tv_zero,
+        risk_classes: ovf_classes,
+        ir_zero_to_par_jacobians: None,
+        slice_sensitivities: vec![[vec![tv_big], vec![], vec![], vec![], vec![], vec![]]],
+    };
+    assert!(matches!(
+        compute_simm_mva_from_sensitivities(&spec_ovf_tv),
+        Err(AbsdeSimmXvaError::NonFiniteExposure(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 3. Unconverged par-swap zero-rate bootstrap must return Err instead of silent unconverged Ok.
+    let bad_boot =
+        ZeroToParJacobian::bootstrap_zero_rates_from_par_swaps(&[1.0, 2.0], &[0.05, 50.0], 2);
+    assert!(bad_boot.is_err());
+}

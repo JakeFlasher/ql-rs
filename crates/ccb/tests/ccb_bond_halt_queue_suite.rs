@@ -854,3 +854,27 @@ fn zero_intensity_tangent_includes_noncommuting_background_and_second_order_prod
     }
     assert!((actual[0].dirty.d1[0] - 0.7 * (120.0 - 80.0)).abs() > 1.0);
 }
+
+#[test]
+fn w16_uniformized_value_rolls_back_tape_on_shape_error() {
+    use ql_ad::{TapeScope, TapeVar};
+    let guard = TapeScope::guard();
+    let q = TapeScope::with_active(|t| t.input(0.3));
+    let before = TapeScope::with_active(|t| t.len());
+    let generator = W16SparseGenerator {
+        off_diagonal: vec![vec![(1, q)], vec![(0, TapeVar::from_f64(0.2))]],
+        hazard: vec![TapeVar::from_f64(0.1), TapeVar::from_f64(0.1)],
+        discount_rate: vec![TapeVar::from_f64(0.02), TapeVar::from_f64(0.02)],
+        recovery: vec![
+            W16K2Value {
+                dirty: TapeVar::from_f64(40.0),
+                cash: TapeVar::from_f64(40.0),
+            };
+            2
+        ],
+    };
+    // Mismatched terminal length triggers error after generator.validate(envelope) creates TapeVars.
+    assert!(w16_uniformized_value(&generator, &[], 0.1, 1.0, 12).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
+}

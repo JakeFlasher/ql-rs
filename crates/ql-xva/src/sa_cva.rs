@@ -384,13 +384,15 @@ pub fn try_evaluate_sa_cva_v16<T: Real>(
     input: SaCvaInputV16<'_, T>,
     workspace: &mut SaCvaWorkspaceV16<T>,
 ) -> Result<SaCvaTotalsV16<T>, SaCvaErrorV16> {
-    // Clear diagnostics even on failure; a reused workspace must not expose stale success.
-    workspace.bucket_numbers.clear();
-    let result = evaluate_inner(prepared, input, workspace);
-    if result.is_err() {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        // Clear diagnostics even on failure; a reused workspace must not expose stale success.
         workspace.bucket_numbers.clear();
-    }
-    result
+        let result = evaluate_inner(prepared, input, workspace);
+        if result.is_err() {
+            workspace.bucket_numbers.clear();
+        }
+        result
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1262,13 +1264,15 @@ fn evaluate_inner<T: Real>(
 /// Analytic discounted annuity, including zero and negative rates.
 #[inline]
 pub fn try_discounted_annuity_v16<T: Real>(rate: T, maturity: T) -> Result<T, SaCvaErrorV16> {
-    if !rate.all_lanes_finite() || !maturity.all_lanes_finite() {
-        return Err(SaCvaErrorV16::NonFinite("annuity inputs".into()));
-    }
-    if maturity.val() < 0.0 {
-        return Err(SaCvaErrorV16::InvalidParameter("annuity maturity".into()));
-    }
-    finite(maturity * phi1_decay_v16(rate * maturity), "annuity")
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !rate.all_lanes_finite() || !maturity.all_lanes_finite() {
+            return Err(SaCvaErrorV16::NonFinite("annuity inputs".into()));
+        }
+        if maturity.val() < 0.0 {
+            return Err(SaCvaErrorV16::InvalidParameter("annuity maturity".into()));
+        }
+        finite(maturity * phi1_decay_v16(rate * maturity), "annuity")
+    })
 }
 
 // Degree 18 at |x|<=1/2: the value/first/second remainders are below 2e-20.

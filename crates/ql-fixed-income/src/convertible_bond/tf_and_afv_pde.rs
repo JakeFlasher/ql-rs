@@ -28,118 +28,126 @@ pub fn try_price_convertible_bond_tf<T: Real>(
     s: &ConvertibleBondSpec<T>,
     steps: usize,
 ) -> Result<(T, T), ConvertibleBondError> {
-    check_coupon_times(s.coupon_times.iter().map(|t| t.val()), s.maturity.val())?;
-    if !s.spot.val().is_finite()
-        || s.spot.val() <= 0.0
-        || [s.rate, s.div_yield].iter().any(|x| !x.val().is_finite())
-        || [
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !s.maturity.all_lanes_finite() || s.coupon_times.iter().any(|t| !t.all_lanes_finite()) {
+            return Err(ConvertibleBondError::InvalidInput(
+                "non-finite maturity or coupon times",
+            ));
+        }
+        check_coupon_times(s.coupon_times.iter().map(|t| t.val()), s.maturity.val())?;
+        if !s.spot.all_lanes_finite()
+            || s.spot.val() <= 0.0
+            || [s.rate, s.div_yield].iter().any(|x| !x.all_lanes_finite())
+            || [
+                s.face_value,
+                s.conversion_ratio,
+                s.coupon_rate,
+                s.credit_spread,
+                s.vol,
+            ]
+            .into_iter()
+            .chain(s.call_price)
+            .chain(s.put_price)
+            .any(|x| !x.all_lanes_finite() || x.val() < 0.0)
+            || (s.maturity.val() > 0.0 && !(1..=4096).contains(&steps))
+        {
+            return Err(ConvertibleBondError::InvalidInput(
+                "TF financial inputs or step count",
+            ));
+        }
+        if s.maturity.val() == 0.0 {
+            let [value, cash] = tf_redemption(s.conversion_ratio * s.spot, s.face_value);
+            if !value.all_lanes_finite() || !cash.all_lanes_finite() {
+                return Err(ConvertibleBondError::NonFiniteValue);
+            }
+            return Ok((value, cash));
+        }
+        let (n, u, d, p) = try_refined_crr_step(s.rate - s.div_yield, s.vol, s.maturity, steps)?;
+        let dt = s.maturity / n as f64;
+        let (df_rf, df_credit) = tf_step_discounts(s.rate, s.credit_spread, dt);
+        let mut u_pows = vec![T::one(); n + 1];
+        let mut d_pows = vec![T::one(); n + 1];
+        for m in 1..=n {
+            u_pows[m] = u_pows[m - 1] * u;
+            d_pows[m] = d_pows[m - 1] * d;
+        }
+        let mut v = vec![T::zero(); n + 1];
+        let mut b = v.clone();
+        let step_coupons = coupon_step_table(
+            s.coupon_times.iter().map(|&time| (time, s.coupon_rate)),
             s.face_value,
-            s.conversion_ratio,
-            s.coupon_rate,
-            s.credit_spread,
-            s.vol,
-        ]
-        .into_iter()
-        .chain(s.call_price)
-        .chain(s.put_price)
-        .any(|x| !x.val().is_finite() || x.val() < 0.0)
-        || (s.maturity.val() > 0.0 && !(1..=4096).contains(&steps))
-    {
-        return Err(ConvertibleBondError::InvalidInput(
-            "TF financial inputs or step count",
-        ));
-    }
-    if s.maturity.val() == 0.0 {
-        let [value, cash] = tf_redemption(s.conversion_ratio * s.spot, s.face_value);
-        if !value.val().is_finite() {
+            dt,
+            n,
+        );
+        let mut previous = T::zero();
+        let coupon_schedule: Vec<_> = s
+            .coupon_times
+            .iter()
+            .filter_map(|&time| {
+                if time.val() <= previous.val() {
+                    return None;
+                }
+                let coupon = s.face_value * s.coupon_rate * (time - previous);
+                previous = time;
+                let k = ((time / dt).val().round() as usize).clamp(1, n);
+                Some((dt * k as f64, coupon))
+            })
+            .collect();
+        let maturity_coupon = step_coupons[n];
+        let cash = s.face_value + maturity_coupon;
+        for i in 0..=n {
+            let spot = s.spot * u_pows[n - i] * d_pows[i];
+            let conv = s.conversion_ratio * spot;
+            v[i] = conv.max_val(cash);
+            b[i] = if conv.val() >= cash.val() {
+                T::zero()
+            } else {
+                cash
+            };
+        }
+        let one_minus_p = T::one() - p;
+        let conv_spot = s.conversion_ratio * s.spot;
+        for k in (0..n).rev() {
+            let accrued =
+                ex_coupon_accrued_interest(dt * k as f64, coupon_schedule.iter().copied());
+            let call_dirty = s.call_price.map(|c| c + accrued);
+            let put_dirty = s.put_price.map(|q| q + accrued);
+            let coupon = if k > 0 { step_coupons[k] } else { T::zero() };
+            for i in 0..=k {
+                let ev = p * v[i] + one_minus_p * v[i + 1];
+                let eb = p * b[i] + one_minus_p * b[i + 1];
+                let mut bb = df_credit * eb;
+                let mut val = df_rf * (ev - eb) + bb;
+                if let Some(c) = call_dirty
+                    && val.val() > c.val()
+                {
+                    val = c;
+                    bb = c;
+                }
+                if let Some(q) = put_dirty
+                    && val.val() < q.val()
+                {
+                    val = q;
+                    bb = q;
+                }
+                if k > 0 {
+                    val += coupon;
+                    bb += coupon;
+                }
+                let conv = conv_spot * (u_pows[k - i] * d_pows[i]);
+                if conv.val() > val.val() {
+                    val = conv;
+                    bb = T::zero();
+                }
+                v[i] = val;
+                b[i] = bb;
+            }
+        }
+        if !v[0].all_lanes_finite() || !b[0].all_lanes_finite() {
             return Err(ConvertibleBondError::NonFiniteValue);
         }
-        return Ok((value, cash));
-    }
-    let (n, u, d, p) = try_refined_crr_step(s.rate - s.div_yield, s.vol, s.maturity, steps)?;
-    let dt = s.maturity / n as f64;
-    let (df_rf, df_credit) = tf_step_discounts(s.rate, s.credit_spread, dt);
-    let mut u_pows = vec![T::one(); n + 1];
-    let mut d_pows = vec![T::one(); n + 1];
-    for m in 1..=n {
-        u_pows[m] = u_pows[m - 1] * u;
-        d_pows[m] = d_pows[m - 1] * d;
-    }
-    let mut v = vec![T::zero(); n + 1];
-    let mut b = v.clone();
-    let step_coupons = coupon_step_table(
-        s.coupon_times.iter().map(|&time| (time, s.coupon_rate)),
-        s.face_value,
-        dt,
-        n,
-    );
-    let mut previous = T::zero();
-    let coupon_schedule: Vec<_> = s
-        .coupon_times
-        .iter()
-        .filter_map(|&time| {
-            if time.val() <= previous.val() {
-                return None;
-            }
-            let coupon = s.face_value * s.coupon_rate * (time - previous);
-            previous = time;
-            let k = ((time / dt).val().round() as usize).clamp(1, n);
-            Some((dt * k as f64, coupon))
-        })
-        .collect();
-    let maturity_coupon = step_coupons[n];
-    let cash = s.face_value + maturity_coupon;
-    for i in 0..=n {
-        let spot = s.spot * u_pows[n - i] * d_pows[i];
-        let conv = s.conversion_ratio * spot;
-        v[i] = conv.max_val(cash);
-        b[i] = if conv.val() >= cash.val() {
-            T::zero()
-        } else {
-            cash
-        };
-    }
-    let one_minus_p = T::one() - p;
-    let conv_spot = s.conversion_ratio * s.spot;
-    for k in (0..n).rev() {
-        let accrued = ex_coupon_accrued_interest(dt * k as f64, coupon_schedule.iter().copied());
-        let call_dirty = s.call_price.map(|c| c + accrued);
-        let put_dirty = s.put_price.map(|q| q + accrued);
-        let coupon = if k > 0 { step_coupons[k] } else { T::zero() };
-        for i in 0..=k {
-            let ev = p * v[i] + one_minus_p * v[i + 1];
-            let eb = p * b[i] + one_minus_p * b[i + 1];
-            let mut bb = df_credit * eb;
-            let mut val = df_rf * (ev - eb) + bb;
-            if let Some(c) = call_dirty
-                && val.val() > c.val()
-            {
-                val = c;
-                bb = c;
-            }
-            if let Some(q) = put_dirty
-                && val.val() < q.val()
-            {
-                val = q;
-                bb = q;
-            }
-            if k > 0 {
-                val += coupon;
-                bb += coupon;
-            }
-            let conv = conv_spot * (u_pows[k - i] * d_pows[i]);
-            if conv.val() > val.val() {
-                val = conv;
-                bb = T::zero();
-            }
-            v[i] = val;
-            b[i] = bb;
-        }
-    }
-    if !v[0].val().is_finite() || !b[0].val().is_finite() {
-        return Err(ConvertibleBondError::NonFiniteValue);
-    }
-    Ok((v[0], b[0]))
+        Ok((v[0], b[0]))
+    })
 }
 pub fn convertible_bond_greeks_dual4(
     s: &ConvertibleBondSpec<f64>,
@@ -650,46 +658,51 @@ fn try_refined_crr_step<T: Real>(
     maturity: T,
     steps: usize,
 ) -> Result<(usize, T, T, T), ConvertibleBondError> {
-    if !carry.val().is_finite()
-        || !vol.val().is_finite()
-        || vol.val() < 0.0
-        || !maturity.val().is_finite()
-        || maturity.val() < 0.0
-        || steps > 4096
-    {
-        return Err(ConvertibleBondError::InvalidInput(
-            "CRR inputs or grid exceeds 4096 steps",
-        ));
-    }
-    let sigma = if vol.val().abs() < 1e-14 {
-        T::zero()
-    } else {
-        vol
-    };
-    let mut n = steps.max(1);
-    let admissible = |p: T| p.val().is_finite() && p.val() > 0.0 && p.val() < 1.0;
-    let mut step = crr_step(carry, sigma, maturity / n as f64);
-    if !admissible(step.2) {
-        let required = (maturity.val() * (carry.val() / sigma.val()).powi(2)).ceil();
-        if !required.is_finite() || required >= 4096.0 {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !carry.all_lanes_finite()
+            || !vol.all_lanes_finite()
+            || vol.val() < 0.0
+            || !maturity.all_lanes_finite()
+            || maturity.val() < 0.0
+            || steps > 4096
+        {
             return Err(ConvertibleBondError::InvalidInput(
-                "CRR refinement exceeds 4096 steps",
+                "CRR inputs or grid exceeds 4096 steps",
             ));
         }
-        n = n.max(required as usize + 1);
-        step = crr_step(carry, sigma, maturity / n as f64);
-        // Roundoff can put the sufficient mathematical bound on an endpoint.
-        while !admissible(step.2) && n < 4096 {
-            n += 1;
-            step = crr_step(carry, sigma, maturity / n as f64);
-        }
+        let sigma = if vol.val().abs() < 1e-14 {
+            T::zero()
+        } else {
+            vol
+        };
+        let mut n = steps.max(1);
+        let admissible = |p: T| p.all_lanes_finite() && p.val() > 0.0 && p.val() < 1.0;
+        let mut step = crr_step(carry, sigma, maturity / n as f64);
         if !admissible(step.2) {
-            return Err(ConvertibleBondError::InvalidInput(
-                "inadmissible CRR probability",
-            ));
+            let required = (maturity.val() * (carry.val() / sigma.val()).powi(2)).ceil();
+            if !required.is_finite() || required >= 4096.0 {
+                return Err(ConvertibleBondError::InvalidInput(
+                    "CRR refinement exceeds 4096 steps",
+                ));
+            }
+            n = n.max(required as usize + 1);
+            step = crr_step(carry, sigma, maturity / n as f64);
+            // Roundoff can put the sufficient mathematical bound on an endpoint.
+            while !admissible(step.2) && n < 4096 {
+                n += 1;
+                step = crr_step(carry, sigma, maturity / n as f64);
+            }
+            if !admissible(step.2) {
+                return Err(ConvertibleBondError::InvalidInput(
+                    "inadmissible CRR probability",
+                ));
+            }
         }
-    }
-    Ok((n, step.0, step.1, step.2))
+        if !step.0.all_lanes_finite() || !step.1.all_lanes_finite() || !step.2.all_lanes_finite() {
+            return Err(ConvertibleBondError::NonFiniteValue);
+        }
+        Ok((n, step.0, step.1, step.2))
+    })
 }
 
 pub(super) fn crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {

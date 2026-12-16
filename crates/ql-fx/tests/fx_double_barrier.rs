@@ -272,3 +272,28 @@ fn negative_carry_and_representation_switch_retain_vol_risk() {
     let e = 1e-6;
     near((f(s + e) - f(s - e)) / (2. * e), val.d[0], 1e-7);
 }
+
+#[test]
+fn fx_double_barrier_rolls_back_tape_on_err() {
+    use ql_ad::{TapeScope, TapeVar};
+
+    let guard = TapeScope::guard();
+    let (s, v) = TapeScope::with_active(|t| (t.input(1.10), t.input(0.0)));
+    let before = TapeScope::with_active(|t| t.len());
+    let res = FxDoubleBarrier {
+        side: Call,
+        spot: s,
+        strike: TapeVar::from_f64(1.10),
+        lower: TapeVar::from_f64(0.95),
+        upper: TapeVar::from_f64(1.25),
+        time: 1.0,
+        domestic_df: TapeVar::from_f64(0.97),
+        foreign_df: TapeVar::from_f64(0.99),
+        volatility: v,
+        previously_touched: false,
+    }
+    .price();
+    assert_eq!(res, Err(FxDoubleBarrierError::Numerical));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

@@ -160,89 +160,91 @@ pub fn try_entropic_value_at_risk_v16<T: Real>(
     returns: &[T],
     confidence: f64,
 ) -> Result<T, &'static str> {
-    if returns.is_empty()
-        || !(0.5..1.0).contains(&confidence)
-        || confidence == 0.5
-        || returns.iter().any(|r| !r.all_lanes_finite())
-    {
-        return Err("invalid EVaR input");
-    }
-    let losses: Vec<T> = returns.iter().map(|r| -*r).collect();
-    let high = *losses
-        .iter()
-        .max_by(|a, b| a.val().total_cmp(&b.val()))
-        .unwrap();
-    let low = losses.iter().map(|x| x.val()).fold(f64::INFINITY, f64::min);
-    let range = high.val() - low;
-    if !range.is_finite() {
-        return Err("unrepresentable loss range");
-    }
-    let alpha = 1.0 - confidence;
-    let max_mass =
-        losses.iter().filter(|x| x.val() == high.val()).count() as f64 / losses.len() as f64;
-    // Boundary/tied maxima select an attained loss jet, not a smooth Hessian claim.
-    if range == 0.0 {
-        return Ok(losses[0]);
-    }
-    if alpha <= max_mass {
-        return Ok(high);
-    }
-    let x: Vec<T> = losses.iter().map(|&l| (l - high) / range).collect();
-    let log_alpha = alpha.ln();
-    let n = x.len() as f64;
-    let moments = |z: T| {
-        let mut sums = [T::zero(); 4];
-        for &v in &x {
-            let e = (z * v).exp();
-            let mut term = e;
-            for sum in &mut sums {
-                *sum += term;
-                term *= v;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if returns.is_empty()
+            || !(0.5..1.0).contains(&confidence)
+            || confidence == 0.5
+            || returns.iter().any(|r| !r.all_lanes_finite())
+        {
+            return Err("invalid EVaR input");
+        }
+        let losses: Vec<T> = returns.iter().map(|r| -*r).collect();
+        let high = *losses
+            .iter()
+            .max_by(|a, b| a.val().total_cmp(&b.val()))
+            .unwrap();
+        let low = losses.iter().map(|x| x.val()).fold(f64::INFINITY, f64::min);
+        let range = high.val() - low;
+        if !range.is_finite() {
+            return Err("unrepresentable loss range");
+        }
+        let alpha = 1.0 - confidence;
+        let max_mass =
+            losses.iter().filter(|x| x.val() == high.val()).count() as f64 / losses.len() as f64;
+        // Boundary/tied maxima select an attained loss jet, not a smooth Hessian claim.
+        if range == 0.0 {
+            return Ok(losses[0]);
+        }
+        if alpha <= max_mass {
+            return Ok(high);
+        }
+        let x: Vec<T> = losses.iter().map(|&l| (l - high) / range).collect();
+        let log_alpha = alpha.ln();
+        let n = x.len() as f64;
+        let moments = |z: T| {
+            let mut sums = [T::zero(); 4];
+            for &v in &x {
+                let e = (z * v).exp();
+                let mut term = e;
+                for sum in &mut sums {
+                    *sum += term;
+                    term *= v;
+                }
+            }
+            let mean = sums[1] / sums[0];
+            let variance = sums[2] / sums[0] - mean * mean;
+            let third = sums[3] / sums[0] - T::from_f64(3.0) * mean * sums[2] / sums[0]
+                + T::from_f64(2.0) * mean * mean * mean;
+            ((sums[0] / n).ln(), mean, variance, third)
+        };
+        let residual = |z: T| {
+            let (log, mean, _, _) = moments(z);
+            z * mean - log + log_alpha
+        };
+        let mut lo = 0.0;
+        let mut hi = 1.0;
+        for _ in 0..64 {
+            if residual(T::from_f64(hi)).val() >= 0.0 {
+                break;
+            }
+            hi *= 2.0;
+        }
+        if residual(T::from_f64(hi)).val() < 0.0 {
+            return Err("EVaR root not bracketed");
+        }
+        for _ in 0..100 {
+            let mid = lo + (hi - lo) * 0.5;
+            if residual(T::from_f64(mid)).val() > 0.0 {
+                hi = mid;
+            } else {
+                lo = mid;
             }
         }
-        let mean = sums[1] / sums[0];
-        let variance = sums[2] / sums[0] - mean * mean;
-        let third = sums[3] / sums[0] - T::from_f64(3.0) * mean * sums[2] / sums[0]
-            + T::from_f64(2.0) * mean * mean * mean;
-        ((sums[0] / n).ln(), mean, variance, third)
-    };
-    let residual = |z: T| {
-        let (log, mean, _, _) = moments(z);
-        z * mean - log + log_alpha
-    };
-    let mut lo = 0.0;
-    let mut hi = 1.0;
-    for _ in 0..64 {
-        if residual(T::from_f64(hi)).val() >= 0.0 {
-            break;
+        let root = lo + (hi - lo) * 0.5;
+        let (_, _, variance, third) = moments(T::from_f64(root));
+        let fx = variance * root;
+        let fxx = (variance + third * root).val();
+        if residual(T::from_f64(root)).val().abs() > 1e-12 {
+            return Err("EVaR stationarity residual");
         }
-        hi *= 2.0;
-    }
-    if residual(T::from_f64(hi)).val() < 0.0 {
-        return Err("EVaR root not bracketed");
-    }
-    for _ in 0..100 {
-        let mid = lo + (hi - lo) * 0.5;
-        if residual(T::from_f64(mid)).val() > 0.0 {
-            hi = mid;
-        } else {
-            lo = mid;
+        let z = ql_ad::try_ift_lift_1d(root, residual, fx, fxx)
+            .map_err(|_| "EVaR implicit lift failed")?;
+        let value = high + (moments(z).0 - log_alpha) / z * range;
+        if !value.all_lanes_finite() {
+            return Err("non-finite EVaR output");
         }
-    }
-    let root = lo + (hi - lo) * 0.5;
-    let (_, _, variance, third) = moments(T::from_f64(root));
-    let fx = variance * root;
-    let fxx = (variance + third * root).val();
-    if residual(T::from_f64(root)).val().abs() > 1e-12 {
-        return Err("EVaR stationarity residual");
-    }
-    let z =
-        ql_ad::try_ift_lift_1d(root, residual, fx, fxx).map_err(|_| "EVaR implicit lift failed")?;
-    let value = high + (moments(z).0 - log_alpha) / z * range;
-    if !value.all_lanes_finite() {
-        return Err("non-finite EVaR output");
-    }
-    Ok(value)
+        Ok(value)
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -462,3 +462,84 @@ fn heston_slv_fdm_pure_heston_identity_and_market_smile_repricing() {
         calibrate_heston_slv_fdm(0.0, rate, div, expiry, &heston_pure, |_, _| 0.2, &cfg).is_err()
     );
 }
+
+#[test]
+fn slv_american_bc_and_trbdf2_2d_nan_guard_regressions() {
+    struct DummyOp2D {
+        produce_nan: bool,
+    }
+    impl AdiOperator2D for DummyOp2D {
+        fn len(&self) -> usize {
+            4
+        }
+        fn apply_parts(&self, _t: f64, u: &[f64], a0: &mut [f64], a1: &mut [f64], a2: &mut [f64]) {
+            a0.fill(0.0);
+            for k in 0..u.len() {
+                a1[k] = if self.produce_nan {
+                    f64::NAN
+                } else {
+                    -0.5 * u[k]
+                };
+                a2[k] = -0.5 * u[k];
+            }
+        }
+        fn solve_direction(&self, _dir: usize, _t: f64, c: f64, rhs: &[f64], out: &mut [f64]) {
+            for k in 0..rhs.len() {
+                out[k] = rhs[k] / (1.0 + 0.5 * c);
+            }
+        }
+    }
+
+    let stepper = TrBdf2Stepper::default();
+    let ok_op = DummyOp2D { produce_nan: false };
+    let mut u_nan = [1.0, f64::NAN, 1.0, 1.0];
+    assert!(stepper.step_2d_adi(&ok_op, &mut u_nan, 0.0, 0.1).is_err());
+
+    let mut u_ok = [1.0, 1.0, 1.0, 1.0];
+    assert!(
+        stepper
+            .step_2d_adi(&ok_op, &mut u_ok, f64::NAN, 0.1)
+            .is_err()
+    );
+    assert_eq!(u_ok, [1.0, 1.0, 1.0, 1.0]);
+
+    let bad_op = DummyOp2D { produce_nan: true };
+    assert!(stepper.step_2d_adi(&bad_op, &mut u_ok, 0.0, 0.1).is_err());
+    assert_eq!(u_ok, [1.0, 1.0, 1.0, 1.0]);
+
+    // SLV negative-rate American Put >= European Put & >= intrinsic:
+    let hp = HestonParams {
+        v0: 0.04,
+        kappa: 2.0,
+        theta: 0.04,
+        sigma_v: 0.2,
+        rho: -0.3,
+    };
+    let cfg = HestonSlvFdmConfig {
+        nx: 41,
+        nv: 15,
+        nt: 20,
+        mixing_factor: 0.5,
+        ..HestonSlvFdmConfig::default()
+    };
+    let cal_neg = calibrate_heston_slv_fdm(10.0, -0.05, 0.0, 2.0, &hp, |_, _| 0.2, &cfg).unwrap();
+    let slv_eu =
+        price_heston_slv_fdm_vanilla(&cal_neg, 100.0, 2.0, false, false, 61, 15, 40).unwrap();
+    let slv_am =
+        price_heston_slv_fdm_vanilla(&cal_neg, 100.0, 2.0, false, true, 61, 15, 40).unwrap();
+    assert!(
+        slv_am >= slv_eu - 1e-9 && slv_am >= 90.0 - 1e-9,
+        "SLV negative-rate Put: am={slv_am}, eu={slv_eu}"
+    );
+
+    // SLV dividend-paying American Call >= European Call and >= intrinsic:
+    let cal_div = calibrate_heston_slv_fdm(150.0, 0.02, 0.12, 2.0, &hp, |_, _| 0.3, &cfg).unwrap();
+    let call_eu =
+        price_heston_slv_fdm_vanilla(&cal_div, 100.0, 2.0, true, false, 61, 15, 40).unwrap();
+    let call_am =
+        price_heston_slv_fdm_vanilla(&cal_div, 100.0, 2.0, true, true, 61, 15, 40).unwrap();
+    assert!(
+        call_am >= call_eu - 1e-9 && call_am >= 50.0 - 1e-9,
+        "SLV dividend American Call: am={call_am}, eu={call_eu}"
+    );
+}

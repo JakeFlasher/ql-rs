@@ -9,12 +9,18 @@ pub(super) fn first_inflation_or(m: &MarketSnapshot, default: f64) -> f64 {
     m.inflation_quotes
         .first()
         .map(|(_, v)| *v)
+        .filter(|v| v.is_finite())
         .unwrap_or(default)
 }
 
 #[inline]
 pub(super) fn bumped_ois_or(m: &MarketSnapshot, credit_bump: f64, default: f64) -> f64 {
-    m.ois_quotes.first().copied().unwrap_or(default) + credit_bump
+    m.ois_quotes
+        .first()
+        .copied()
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+        + credit_bump
 }
 
 #[inline]
@@ -26,12 +32,21 @@ pub(super) fn inflation_adjusted_ois_rate(m: &MarketSnapshot, credit_bump: f64) 
 
 #[inline]
 pub(super) fn clamped_spot(m: &MarketSnapshot, floor: f64) -> f64 {
-    m.eq_spot.max(floor)
+    if m.eq_spot.is_finite() {
+        m.eq_spot.max(floor)
+    } else {
+        100.0_f64.max(floor)
+    }
 }
 
 #[inline]
 pub(super) fn credit_scaled_vol(m: &MarketSnapshot, credit_bump: f64, floor: f64) -> f64 {
-    m.eq_vol.max(floor) * (1.0 + credit_bump * 2.0)
+    let vol = if m.eq_vol.is_finite() {
+        m.eq_vol.max(floor)
+    } else {
+        0.2_f64.max(floor)
+    };
+    vol * (1.0 + credit_bump * 2.0)
 }
 
 pub(super) fn max_abs_bucket(buckets: &[(String, f64)]) -> f64 {

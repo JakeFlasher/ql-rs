@@ -102,7 +102,9 @@ pub fn benchmark_dcc_garch_forecast(scale: usize) -> ComparisonRow {
         for (t, row) in returns.iter().enumerate() {
             for i in 0..2 {
                 let e = row[i] - means[i];
-                h[i] = omega[i] + alpha[i] * previous[i] * previous[i] + beta[i] * h[i];
+                if t > 0 {
+                    h[i] = omega[i] + alpha[i] * previous[i] * previous[i] + beta[i] * h[i];
+                }
                 z[t][i] = e / h[i].sqrt();
                 previous[i] = e;
             }

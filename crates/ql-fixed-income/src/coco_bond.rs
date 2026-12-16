@@ -162,96 +162,99 @@ pub fn price_coco_bond_ds<T: Real>(s: &CocoBondSpec<T>) -> CocoBondValuation<T> 
 pub fn try_price_coco_bond_ds<T: Real>(
     s: &CocoBondSpec<T>,
 ) -> Result<CocoBondValuation<T>, ConvertibleBondError> {
-    check_coupon_times(s.coupon_times.iter().copied(), s.maturity)?;
-    if [s.spot, s.trigger_barrier]
-        .iter()
-        .any(|x| !x.val().is_finite() || x.val() <= 0.0)
-        || [s.face_value, s.coupon_rate, s.credit_spread, s.eq_vol]
+    ql_ad::TapeScope::rollback_on_err(|| {
+        check_coupon_times(s.coupon_times.iter().copied(), s.maturity)?;
+        if [s.spot, s.trigger_barrier]
             .iter()
-            .any(|x| !x.val().is_finite() || x.val() < 0.0)
-        || [s.rate, s.div_yield].iter().any(|x| !x.val().is_finite())
-    {
-        return Err(ConvertibleBondError::InvalidInput("CoCo financial inputs"));
-    }
-    match s.trigger_payoff {
-        CocoTriggerPayoff::WriteDown { recovery_fraction }
-            if !(0.0..=1.0).contains(&recovery_fraction.val()) =>
+            .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
+            || [s.face_value, s.coupon_rate, s.credit_spread, s.eq_vol]
+                .iter()
+                .any(|x| !x.all_lanes_finite() || x.val() < 0.0)
+            || [s.rate, s.div_yield].iter().any(|x| !x.all_lanes_finite())
         {
-            return Err(ConvertibleBondError::InvalidInput(
-                "CoCo recovery must lie in [0, 1]",
-            ));
+            return Err(ConvertibleBondError::InvalidInput("CoCo financial inputs"));
         }
-        CocoTriggerPayoff::EquityConversion { conversion_price }
-            if !conversion_price.val().is_finite() || conversion_price.val() <= 0.0 =>
+        match s.trigger_payoff {
+            CocoTriggerPayoff::WriteDown { recovery_fraction }
+                if !recovery_fraction.all_lanes_finite()
+                    || !(0.0..=1.0).contains(&recovery_fraction.val()) =>
+            {
+                return Err(ConvertibleBondError::InvalidInput(
+                    "CoCo recovery must lie in [0, 1]",
+                ));
+            }
+            CocoTriggerPayoff::EquityConversion { conversion_price }
+                if !conversion_price.all_lanes_finite() || conversion_price.val() <= 0.0 =>
+            {
+                return Err(ConvertibleBondError::InvalidInput(
+                    "positive CoCo conversion price required",
+                ));
+            }
+            _ => (),
+        }
+        let lambda = s.credit_spread;
+        let sig2 = s.eq_vol * s.eq_vol;
+        let drift = s.rate - s.div_yield - sig2 * T::from_f64(0.5);
+        let hit_params_valid =
+            s.trigger_barrier.val() > 0.0 && s.spot.val() > 0.0 && s.eq_vol.val() > 1e-14;
+        let ell = if hit_params_valid {
+            (s.trigger_barrier / s.spot).ln()
+        } else {
+            T::zero()
+        };
+        let exp_factor = if hit_params_valid {
+            (T::from_f64(2.0) * drift * ell / sig2).exp()
+        } else {
+            T::one()
+        };
+        let df_m = (-(s.rate + lambda) * s.maturity).exp();
+        let mut floor = s.face_value * df_m;
+        let mut coupon_loss = T::zero();
+        let mut dt_prev = 0.0;
+        for &t in &s.coupon_times {
+            let tau = (t - dt_prev).max(0.0);
+            let c = s.face_value * s.coupon_rate * tau;
+            let df = (-(s.rate + lambda) * t).exp();
+            floor += c * df;
+            coupon_loss += c * df * hit_probability(s, t, false, sig2, drift, ell, exp_factor);
+            dt_prev = t;
+        }
+        let ph = hit_probability(s, s.maturity, false, sig2, drift, ell, exp_factor);
+        let principal_loss = s.face_value * df_m * ph;
+        let conversion = match s.trigger_payoff {
+            CocoTriggerPayoff::WriteDown { recovery_fraction } => {
+                s.face_value * recovery_fraction * df_m * ph
+            }
+            CocoTriggerPayoff::EquityConversion { conversion_price } => {
+                s.face_value / conversion_price
+                    * s.spot
+                    * (-s.div_yield * s.maturity).exp()
+                    * hit_probability(s, s.maturity, true, sig2, drift, ell, exp_factor)
+            }
+        };
+        let result = CocoBondValuation {
+            dirty_price: floor - coupon_loss - principal_loss + conversion,
+            straight_bond_floor: floor,
+            coupon_loss_pv: coupon_loss,
+            principal_loss_pv: principal_loss,
+            conversion_or_recovery_pv: conversion,
+            trigger_probability: ph,
+        };
+        if [
+            result.dirty_price,
+            floor,
+            coupon_loss,
+            principal_loss,
+            conversion,
+            ph,
+        ]
+        .iter()
+        .any(|v| !v.all_lanes_finite())
         {
-            return Err(ConvertibleBondError::InvalidInput(
-                "positive CoCo conversion price required",
-            ));
+            return Err(ConvertibleBondError::NonFiniteValue);
         }
-        _ => (),
-    }
-    let lambda = s.credit_spread;
-    let sig2 = s.eq_vol * s.eq_vol;
-    let drift = s.rate - s.div_yield - sig2 * T::from_f64(0.5);
-    let hit_params_valid =
-        s.trigger_barrier.val() > 0.0 && s.spot.val() > 0.0 && s.eq_vol.val() > 1e-14;
-    let ell = if hit_params_valid {
-        (s.trigger_barrier / s.spot).ln()
-    } else {
-        T::zero()
-    };
-    let exp_factor = if hit_params_valid {
-        (T::from_f64(2.0) * drift * ell / sig2).exp()
-    } else {
-        T::one()
-    };
-    let df_m = (-(s.rate + lambda) * s.maturity).exp();
-    let mut floor = s.face_value * df_m;
-    let mut coupon_loss = T::zero();
-    let mut dt_prev = 0.0;
-    for &t in &s.coupon_times {
-        let tau = (t - dt_prev).max(0.0);
-        let c = s.face_value * s.coupon_rate * tau;
-        let df = (-(s.rate + lambda) * t).exp();
-        floor += c * df;
-        coupon_loss += c * df * hit_probability(s, t, false, sig2, drift, ell, exp_factor);
-        dt_prev = t;
-    }
-    let ph = hit_probability(s, s.maturity, false, sig2, drift, ell, exp_factor);
-    let principal_loss = s.face_value * df_m * ph;
-    let conversion = match s.trigger_payoff {
-        CocoTriggerPayoff::WriteDown { recovery_fraction } => {
-            s.face_value * recovery_fraction * df_m * ph
-        }
-        CocoTriggerPayoff::EquityConversion { conversion_price } => {
-            s.face_value / conversion_price
-                * s.spot
-                * (-s.div_yield * s.maturity).exp()
-                * hit_probability(s, s.maturity, true, sig2, drift, ell, exp_factor)
-        }
-    };
-    let result = CocoBondValuation {
-        dirty_price: floor - coupon_loss - principal_loss + conversion,
-        straight_bond_floor: floor,
-        coupon_loss_pv: coupon_loss,
-        principal_loss_pv: principal_loss,
-        conversion_or_recovery_pv: conversion,
-        trigger_probability: ph,
-    };
-    if [
-        result.dirty_price,
-        floor,
-        coupon_loss,
-        principal_loss,
-        conversion,
-        ph,
-    ]
-    .iter()
-    .any(|v| !v.val().is_finite())
-    {
-        return Err(ConvertibleBondError::NonFiniteValue);
-    }
-    Ok(result)
+        Ok(result)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -335,7 +338,7 @@ fn hit_with_precomputed<T: Real>(s: T, b: T, mu: T, sig: T, t: T, params: HitPre
     let st = sig * t.sqrt();
     let a = (params.l - mu * t) / st;
     let z = (params.l + mu * t) / st;
-    let reflected = if z.val() > -32.0 && params.exp_factor.val().is_finite() {
+    let reflected = if z.val() > -32.0 && params.exp_factor.all_lanes_finite() {
         params.exp_factor * z.norm_cdf()
     } else {
         // Combine before either the exponential or its tail derivatives lose

@@ -350,3 +350,50 @@ fn entitled_payments_require_observations_but_zero_time_never_requests_vol() {
         Err(DatedCapFloorError::Optionlet(_))
     ));
 }
+
+#[test]
+fn dated_capfloor_price_rolls_back_tape_on_err() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+
+    let guard = TapeScope::guard();
+    let idx = Arc::new(RateIndex::euribor(Period::Months(3)).unwrap());
+    let a = d(2025, 3, 17);
+    let b = d(2025, 9, 17);
+    let p = d(2025, 9, 17);
+    let c =
+        IborCoupon::resolve(idx.clone(), a, b, p, Dc::Act360, None, Default::default()).unwrap();
+    let (r_tv, k_tv) = TapeScope::with_active(|t| (t.input(0.03), t.input(0.02)));
+    let trade = DatedCapFloor::new(vec![DatedCapFloorlet {
+        coupon: c,
+        notional: 1e6,
+        gearing: TapeVar::from_f64(1.0),
+        spread: TapeVar::from_f64(0.0),
+        strikes: Strike::Cap(k_tv),
+        timing: None,
+    }])
+    .unwrap();
+    let asof = d(2024, 9, 17);
+    let h = IndexFixings::empty(&idx);
+    let yc = FlatForwardCurve::new(asof, r_tv);
+    let m = IndexMarket {
+        as_of: asof,
+        history: &h,
+        policy: FixingPolicy::default(),
+        forward: &yc,
+        curve_clock: &Dc::Act365Fixed,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    let res = trade.price(
+        &m,
+        &yc,
+        &Dc::Act365Fixed,
+        SwapValuationDates::at(asof),
+        OptionletModel::Normal,
+        asof,
+        &Dc::Act365Fixed,
+        |_, _| Err(OptionletError::InvalidInput),
+    );
+    assert!(matches!(res, Err(DatedCapFloorError::Optionlet(_))));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

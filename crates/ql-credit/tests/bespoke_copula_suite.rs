@@ -982,3 +982,535 @@ fn dual2_ift_sensitivities_match_bumped_recalibration_and_swaption_put_call_pari
         }
     }
 }
+
+#[test]
+fn isda_top_down_recovery_amortisation_conserves_surviving_pool_and_rolls_back_tape() {
+    use ql_ad::TapeVar;
+    use ql_credit::{BaseCorrelationTrancheQuote, try_bootstrap_base_correlation_curve};
+
+    let ref_date = Date::from_ymd(2025, 1, 15).unwrap();
+    let discount = sample_discount_curve(ref_date);
+    let n = 100usize;
+    let pd = 0.10;
+    let hazard = -(1.0 - pd).ln();
+    let issuers: Vec<InhomogeneousIssuerSpec<f64>> = (0..n)
+        .map(|_| {
+            let curve = SurvivalProbabilityCurve::new(ref_date, vec![1.0], vec![hazard]);
+            InhomogeneousIssuerSpec::from_survival_curve(1.0, 0.40, curve)
+        })
+        .collect();
+    let copula = FactorCopulaFamily::Gaussian {
+        loadings: vec![0.3; n],
+    };
+    let method = LossAggregationMethod::MeanPreservingBucketing { buckets: 400 };
+    let df1 = discount.discount_factor(1.0);
+
+    // Super-senior [0.30, 1.00] surviving notional = 0.660000 and full partition sums to 0.900000.
+    let partition_1 = [
+        (0.00, 0.03),
+        (0.03, 0.07),
+        (0.07, 0.15),
+        (0.15, 0.30),
+        (0.30, 1.00),
+    ];
+    let mut total_surviving = 0.0;
+    for &(a, d) in &partition_1 {
+        let spec = CopulaCdoTrancheSpec {
+            side: ProtectionSide::Buyer,
+            notional: d - a,
+            attachment: a,
+            detachment: d,
+            running_spread: 0.01,
+            upfront: 0.0,
+            payment_times: vec![1.0],
+            accrual_fractions: vec![1.0],
+            settles_accrual: false,
+        };
+        let v = price_copula_cdo_tranche(&spec, &issuers, &copula, method, &discount).unwrap();
+        let surv = v.risky_annuity / df1;
+        if (a - 0.30).abs() < 1e-12 && (d - 1.00).abs() < 1e-12 {
+            assert!((surv - 0.66).abs() < 1e-5, "super-senior surv={surv}");
+        }
+        total_surviving += surv;
+    }
+    assert!(
+        (total_surviving - 0.90).abs() < 1e-5,
+        "partition 1 surviving sum={total_surviving} != 0.90"
+    );
+
+    // High-recovery senior mezzanine [0.50, 0.80] + [0.80, 1.00] (m_max = 0.40 > 1 - D = 0.20)
+    // exercises the general 1D recovery convolution branch and preserves exact conservation.
+    let mut total_surviving_2 = 0.0;
+    for (a, d) in [(0.0, 0.50), (0.50, 0.80), (0.80, 1.00)] {
+        let spec = CopulaCdoTrancheSpec {
+            side: ProtectionSide::Buyer,
+            notional: d - a,
+            attachment: a,
+            detachment: d,
+            running_spread: 0.01,
+            upfront: 0.0,
+            payment_times: vec![1.0],
+            accrual_fractions: vec![1.0],
+            settles_accrual: false,
+        };
+        let v = price_copula_cdo_tranche(&spec, &issuers, &copula, method, &discount).unwrap();
+        total_surviving_2 += v.risky_annuity / df1;
+    }
+    assert!(
+        (total_surviving_2 - 0.90).abs() < 1e-5,
+        "partition 2 surviving sum={total_surviving_2} != 0.90"
+    );
+
+    // ArenaTape rollback on step-2 error in price_copula_cdo_tranche & try_bootstrap_base_correlation_curve.
+    let guard = TapeScope::guard();
+    let w_tv = TapeScope::with_active(|t| t.input(1.0));
+    let before = TapeScope::with_active(|t| t.len());
+    let disc_tv = sample_discount_curve_ad::<TapeVar>(ref_date);
+    let bad_issuers: Vec<InhomogeneousIssuerSpec<TapeVar>> = (0..5)
+        .map(|_| {
+            InhomogeneousIssuerSpec::from_horizon_probs(
+                w_tv,
+                TapeVar::from_f64(0.4),
+                vec![TapeVar::from_f64(0.05), TapeVar::from_f64(1.0)],
+            )
+        })
+        .collect();
+    let copula_tv = FactorCopulaFamily::Gaussian {
+        loadings: vec![TapeVar::from_f64(0.3); 5],
+    };
+    let spec_tv = CopulaCdoTrancheSpec {
+        side: ProtectionSide::Buyer,
+        notional: TapeVar::from_f64(1.0),
+        attachment: 0.0,
+        detachment: 0.10,
+        running_spread: TapeVar::from_f64(0.01),
+        upfront: TapeVar::from_f64(0.0),
+        payment_times: vec![1.0, 2.0],
+        accrual_fractions: vec![1.0, 1.0],
+        settles_accrual: false,
+    };
+    assert!(
+        price_copula_cdo_tranche(
+            &spec_tv,
+            &bad_issuers,
+            &copula_tv,
+            LossAggregationMethod::MeanPreservingBucketing { buckets: 50 },
+            &disc_tv,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let h_tv = TapeScope::with_active(|t| t.input(0.02));
+    let before2 = TapeScope::with_active(|t| t.len());
+    let bad_quotes = vec![
+        BaseCorrelationTrancheQuote {
+            attachment: 0.0,
+            detachment: 0.03,
+            upfront: TapeVar::from_f64(0.0),
+            running_spread: TapeVar::from_f64(0.05),
+        },
+        BaseCorrelationTrancheQuote {
+            attachment: 0.03,
+            detachment: 0.07,
+            upfront: TapeVar::from_f64(10.0),
+            running_spread: TapeVar::from_f64(0.01),
+        },
+    ];
+    assert!(
+        try_bootstrap_base_correlation_curve(
+            &bad_quotes,
+            h_tv,
+            TapeVar::from_f64(0.4),
+            TapeVar::from_f64(0.03),
+            &[1.0, 2.0, 3.0],
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before2);
+    let _ = guard.stop();
+}
+
+#[test]
+fn bespoke_cdo_top_down_recovery_conservation_and_tape_rollback() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    use ql_credit::{
+        CreditDefaultSwap, CreditError, IsdaCdsEngine, JarrowLandoTurnbullRatingMigrationSpec,
+        try_evaluate_jlt_rating_migration_and_crcva,
+    };
+
+    let ref_date = Date::from_ymd(2025, 1, 15).unwrap();
+    let discount = sample_discount_curve(ref_date);
+    let n = 50usize;
+    let pd = 0.10;
+    let hazard = -(1.0 - pd).ln();
+    let rho = 0.30;
+    let method = LossAggregationMethod::MeanPreservingBucketing { buckets: 400 };
+    let df1 = discount.discount_factor(1.0);
+
+    for (rec, quote_bounds, partition) in [
+        (
+            0.40_f64,
+            &[
+                (0.0, 0.03),
+                (0.03, 0.07),
+                (0.07, 0.15),
+                (0.15, 0.30),
+                (0.30, 0.60),
+            ][..],
+            &[
+                (0.00, 0.03),
+                (0.03, 0.07),
+                (0.07, 0.15),
+                (0.15, 0.30),
+                (0.30, 0.60),
+                (0.60, 0.80),
+                (0.80, 1.00),
+            ][..],
+        ),
+        (
+            0.85_f64,
+            &[(0.0, 0.015), (0.015, 0.03), (0.03, 0.07), (0.07, 0.15)][..],
+            &[
+                (0.00, 0.03),
+                (0.03, 0.07),
+                (0.07, 0.15),
+                (0.15, 0.50),
+                (0.50, 0.83),
+                (0.83, 1.00),
+            ][..],
+        ),
+    ] {
+        let issuers: Vec<InhomogeneousIssuerSpec<f64>> = (0..n)
+            .map(|_| {
+                let curve = SurvivalProbabilityCurve::new(ref_date, vec![1.0], vec![hazard]);
+                InhomogeneousIssuerSpec::from_survival_curve(1.0, rec, curve)
+            })
+            .collect();
+        let copula = FactorCopulaFamily::Gaussian {
+            loadings: vec![rho.sqrt(); n],
+        };
+        let quotes: Vec<BaseTrancheMarketQuote<f64>> = quote_bounds
+            .iter()
+            .map(|&(a, d)| {
+                let spec = CopulaCdoTrancheSpec {
+                    side: ProtectionSide::Buyer,
+                    notional: d - a,
+                    attachment: a,
+                    detachment: d,
+                    running_spread: 0.01,
+                    upfront: 0.0,
+                    payment_times: vec![1.0],
+                    accrual_fractions: vec![1.0],
+                    settles_accrual: false,
+                };
+                let val =
+                    price_copula_cdo_tranche(&spec, &issuers, &copula, method, &discount).unwrap();
+                BaseTrancheMarketQuote {
+                    attachment: a,
+                    detachment: d,
+                    running_spread: 0.01,
+                    upfront: val.fair_upfront,
+                }
+            })
+            .collect();
+        let surface = calibrate_arbitrage_free_etl_surface(
+            &quotes,
+            &issuers,
+            BaseCorrelationCopulaKind::Gaussian,
+            method,
+            &discount,
+            &[1.0],
+            &[1.0],
+            false,
+        )
+        .unwrap();
+
+        let mut total_surviving = 0.0;
+        for &(a, d) in partition {
+            let besp_spec = BespokeCdoTrancheSpec {
+                side: ProtectionSide::Buyer,
+                notional: d - a,
+                attachment: a,
+                detachment: d,
+                running_spread: 0.01,
+                upfront: 0.0,
+                el_ratio_exponent_gamma: 1.0,
+                payment_times: vec![1.0],
+                accrual_fractions: vec![1.0],
+                settles_accrual: false,
+            };
+            let besp_val =
+                price_bespoke_cdo_tranche(&besp_spec, &issuers, &surface, &discount).unwrap();
+            let surv = besp_val.risky_annuity / df1;
+            total_surviving += surv;
+
+            let cop_spec = CopulaCdoTrancheSpec {
+                side: ProtectionSide::Buyer,
+                notional: d - a,
+                attachment: a,
+                detachment: d,
+                running_spread: 0.01,
+                upfront: 0.0,
+                payment_times: vec![1.0],
+                accrual_fractions: vec![1.0],
+                settles_accrual: false,
+            };
+            let cop_val =
+                price_copula_cdo_tranche(&cop_spec, &issuers, &copula, method, &discount).unwrap();
+            assert!(
+                (besp_val.protection_leg_npv - cop_val.protection_leg_npv).abs() < 1e-4,
+                "R={rec} [{a}, {d}] prot mismatch: bespoke={} copula={}",
+                besp_val.protection_leg_npv,
+                cop_val.protection_leg_npv
+            );
+            assert!(
+                (besp_val.risky_annuity - cop_val.risky_annuity).abs() < 2e-3,
+                "R={rec} [{a}, {d}] annuity mismatch: bespoke={} copula={}",
+                besp_val.risky_annuity,
+                cop_val.risky_annuity
+            );
+        }
+        assert!(
+            (total_surviving - (1.0 - pd)).abs() < 1e-12,
+            "R={rec}: bespoke partition surviving sum={total_surviving} != {}",
+            1.0 - pd
+        );
+    }
+
+    let small_method = LossAggregationMethod::MeanPreservingBucketing { buckets: 40 };
+    let small_issuers_f64: Vec<InhomogeneousIssuerSpec<f64>> = (0..5)
+        .map(|_| {
+            InhomogeneousIssuerSpec::from_survival_curve(
+                1.0,
+                0.40,
+                SurvivalProbabilityCurve::new(ref_date, vec![1.0, 2.0], vec![0.05, 0.05]),
+            )
+        })
+        .collect();
+    let small_q0_val = price_copula_cdo_tranche(
+        &CopulaCdoTrancheSpec {
+            side: ProtectionSide::Buyer,
+            notional: 0.25,
+            attachment: 0.0,
+            detachment: 0.25,
+            running_spread: 0.01,
+            upfront: 0.0,
+            payment_times: vec![1.0],
+            accrual_fractions: vec![1.0],
+            settles_accrual: false,
+        },
+        &small_issuers_f64,
+        &FactorCopulaFamily::Gaussian {
+            loadings: vec![0.30_f64.sqrt(); 5],
+        },
+        small_method,
+        &discount,
+    )
+    .unwrap();
+
+    // TapeScope rollback on error across bespoke CDO, base/compound calibration,
+    // index swaption, JLT migration, and ISDA CDS pricing.
+    let guard = TapeScope::guard_with_capacity(65_536);
+    let disc_tv = sample_discount_curve_ad::<TapeVar>(ref_date);
+    let (h_tv, r_tv) = TapeScope::with_active(|t| (t.input(0.05), t.input(0.40)));
+    let small_issuers_tv: Vec<InhomogeneousIssuerSpec<TapeVar>> = (0..5)
+        .map(|_| {
+            InhomogeneousIssuerSpec::from_survival_curve(
+                TapeVar::one(),
+                r_tv,
+                SurvivalProbabilityCurve::new(ref_date, vec![1.0, 2.0], vec![h_tv, h_tv]),
+            )
+        })
+        .collect();
+    let valid_quote_tv = BaseTrancheMarketQuote {
+        attachment: 0.0,
+        detachment: 0.25,
+        running_spread: TapeVar::from_f64(0.01),
+        upfront: TapeVar::from_f64(small_q0_val.fair_upfront),
+    };
+    let surf_tv = calibrate_arbitrage_free_etl_surface(
+        &[valid_quote_tv],
+        &small_issuers_tv,
+        BaseCorrelationCopulaKind::Gaussian,
+        small_method,
+        &disc_tv,
+        &[1.0],
+        &[1.0],
+        false,
+    )
+    .unwrap();
+
+    // 1. price_bespoke_cdo_tranche rolls back after step-1 nodes when step-2 default prob is invalid.
+    let before = TapeScope::with_active(|t| t.len());
+    let bad_besp_issuers: Vec<InhomogeneousIssuerSpec<TapeVar>> = (0..5)
+        .map(|_| {
+            InhomogeneousIssuerSpec::from_horizon_probs(
+                TapeVar::one(),
+                r_tv,
+                vec![TapeVar::from_f64(0.05), TapeVar::from_f64(1.5)],
+            )
+        })
+        .collect();
+    let besp_err_spec = BespokeCdoTrancheSpec {
+        side: ProtectionSide::Buyer,
+        notional: TapeVar::one(),
+        attachment: 0.0,
+        detachment: 0.10,
+        running_spread: TapeVar::from_f64(0.01),
+        upfront: TapeVar::zero(),
+        el_ratio_exponent_gamma: TapeVar::one(),
+        payment_times: vec![1.0, 2.0],
+        accrual_fractions: vec![1.0, 1.0],
+        settles_accrual: false,
+    };
+    assert!(
+        price_bespoke_cdo_tranche(&besp_err_spec, &bad_besp_issuers, &surf_tv, &disc_tv).is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 2. calibrate_arbitrage_free_etl_surface rolls back when pillar 2 fails after pillar 1 succeeds.
+    let before = TapeScope::with_active(|t| t.len());
+    let bad_etl_quotes = [
+        valid_quote_tv,
+        BaseTrancheMarketQuote {
+            attachment: 0.25,
+            detachment: 0.50,
+            running_spread: TapeVar::from_f64(0.01),
+            upfront: TapeVar::from_f64(5.0),
+        },
+    ];
+    assert!(
+        calibrate_arbitrage_free_etl_surface(
+            &bad_etl_quotes,
+            &small_issuers_tv,
+            BaseCorrelationCopulaKind::Gaussian,
+            LossAggregationMethod::MeanPreservingBucketing { buckets: 40 },
+            &disc_tv,
+            &[1.0],
+            &[1.0],
+            false,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 3. calibrate_compound_correlation rolls back on unachievable quote.
+    let before = TapeScope::with_active(|t| t.len());
+    let bad_compound_quote = BaseTrancheMarketQuote {
+        attachment: 0.03,
+        detachment: 0.10,
+        running_spread: TapeVar::from_f64(0.01),
+        upfront: TapeVar::from_f64(5.0),
+    };
+    assert!(
+        calibrate_compound_correlation(
+            &bad_compound_quote,
+            &small_issuers_tv,
+            BaseCorrelationCopulaKind::Gaussian,
+            LossAggregationMethod::MeanPreservingBucketing { buckets: 40 },
+            &disc_tv,
+            &[1.0],
+            &[1.0],
+            false,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 4. price_credit_index_swaption rolls back when copula validation fails after curve loop.
+    let before = TapeScope::with_active(|t| t.len());
+    let swp_spec_tv = CreditIndexSwaptionSpec {
+        notional: TapeVar::from_f64(1_000_000.0),
+        index_coupon: TapeVar::from_f64(0.01),
+        strike_spread: TapeVar::from_f64(0.015),
+        option_expiry: 0.5,
+        maturity: 2.0,
+        payment_times: vec![1.0, 2.0],
+        spread_volatility: TapeVar::from_f64(0.40),
+        is_payer: true,
+        include_fep: true,
+    };
+    let bad_copula_tv = FactorCopulaFamily::Clayton {
+        theta: TapeVar::from_f64(-1.0),
+    };
+    assert!(
+        price_credit_index_swaption(&swp_spec_tv, &small_issuers_tv, &bad_copula_tv, &disc_tv)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 5. try_evaluate_jlt_rating_migration_and_crcva rolls back on non-finite valuation overflow.
+    let rate_overflow_tv = TapeScope::with_active(|t| t.input(-1000.0));
+    let before = TapeScope::with_active(|t| t.len());
+    let jlt_spec = JarrowLandoTurnbullRatingMigrationSpec {
+        initial_rating_index: 0,
+        physical_generator_4x4: [
+            [
+                TapeVar::from_f64(-0.05),
+                TapeVar::from_f64(0.04),
+                TapeVar::from_f64(0.008),
+                TapeVar::from_f64(0.002),
+            ],
+            [
+                TapeVar::from_f64(0.01),
+                TapeVar::from_f64(-0.08),
+                TapeVar::from_f64(0.06),
+                TapeVar::from_f64(0.01),
+            ],
+            [
+                TapeVar::zero(),
+                TapeVar::from_f64(0.02),
+                TapeVar::from_f64(-0.07),
+                TapeVar::from_f64(0.05),
+            ],
+            [TapeVar::zero(); 4],
+        ],
+        risk_premium_multipliers: [TapeVar::one(); 3],
+        recovery_rate: r_tv,
+        risk_free_rate: rate_overflow_tv,
+        maturity: TapeVar::from_f64(2.0),
+        base_coupon_rate: TapeVar::from_f64(0.05),
+        hy_downgrade_stepup_spread: TapeVar::from_f64(0.01),
+        counterparty_epe_notional: TapeVar::from_f64(100.0),
+    };
+    assert!(try_evaluate_jlt_rating_migration_and_crcva(&jlt_spec).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 6. IsdaCdsEngine::try_price rolls back on ZeroRiskyAnnuity and rejects non-finite AD annuity lanes.
+    let before = TapeScope::with_active(|t| t.len());
+    let zero_ann_cds = CreditDefaultSwap {
+        side: ProtectionSide::Buyer,
+        notional: 100.0,
+        running_spread: 0.01,
+        recovery_rate: 0.40,
+        payment_times: vec![1.0, 2.0],
+        accrual_fractions: vec![0.0, 0.0],
+    };
+    let surv_tv = SurvivalProbabilityCurve::new(ref_date, vec![1.0, 2.0], vec![h_tv, h_tv]);
+    assert_eq!(
+        IsdaCdsEngine::try_price(&zero_ann_cds, &disc_tv, &surv_tv),
+        Err(CreditError::ZeroRiskyAnnuity)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
+
+    let disc_d = sample_discount_curve_ad::<Dual<1>>(ref_date);
+    let huge_tan_h = Dual::<1> {
+        val: 0.02,
+        d: [3e307],
+    };
+    let surv_d = SurvivalProbabilityCurve::new(ref_date, vec![1.0], vec![huge_tan_h]);
+    let cds_d = CreditDefaultSwap {
+        side: ProtectionSide::Buyer,
+        notional: 100.0,
+        running_spread: 0.01,
+        recovery_rate: 0.40,
+        payment_times: vec![1.0],
+        accrual_fractions: vec![100.0],
+    };
+    assert_eq!(
+        IsdaCdsEngine::try_price(&cds_d, &disc_d, &surv_d),
+        Err(CreditError::ZeroRiskyAnnuity)
+    );
+}

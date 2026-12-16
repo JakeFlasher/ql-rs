@@ -84,7 +84,7 @@ pub fn price_parisian_option_lattice<T: Real>(
     n_steps: usize,
 ) -> T {
     let n = n_steps.max(16);
-    if !s.expiry.val().is_finite() || s.expiry.val() < 0.0 {
+    if !s.expiry.all_lanes_finite() || s.expiry.val() < 0.0 {
         return T::zero();
     }
     if s.expiry.val() <= 0.0 {
@@ -215,7 +215,7 @@ pub fn price_parisian_option_mc_ad<T: Real>(
     smoothing_eps: f64,
     seed: u64,
 ) -> T {
-    if !s.expiry.val().is_finite() || s.expiry.val() < 0.0 {
+    if !s.expiry.all_lanes_finite() || s.expiry.val() < 0.0 {
         return T::zero();
     }
     if s.expiry.val() <= 0.0 {

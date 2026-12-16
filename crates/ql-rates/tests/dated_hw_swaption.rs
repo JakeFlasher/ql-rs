@@ -733,3 +733,53 @@ fn zero_volatility_before_notice_fixings_match_the_best_actual_deterministic_swa
         ))
     ));
 }
+
+#[test]
+fn fd1d_hw_bermudan_engine_rejects_nonfinite_ad_lanes_and_returns_nan_not_zero() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    use ql_curves::FlatForwardCurve;
+    use ql_rates::{FdHwSwaptionError, SwaptionSettlement};
+
+    let engine = Fd1dHullWhiteBermudanEngine {
+        time_steps: 12,
+        state_points: 51,
+    };
+    let s = BermudanSwaption {
+        notional: 1000.0,
+        strike: 0.03,
+        exercise_times: vec![1.0, 2.0],
+        swap_times: vec![1.0, 2.0, 3.0],
+        is_payer: true,
+        settlement: SwaptionSettlement::Physical,
+    };
+    let curve_d = FlatForwardCurve::new(d(2025, 1, 2), Dual::<1>::from_value(0.03));
+    let hw_nan_lane = HullWhite1F {
+        a: Dual::from_value(0.05),
+        sigma: Dual {
+            val: 0.01,
+            d: [f64::NAN],
+        },
+    };
+    assert_eq!(
+        engine.try_price(&hw_nan_lane, &curve_d, &curve_d, &s),
+        Err(FdHwSwaptionError::NonFinite)
+    );
+    let unchecked = engine.price(&hw_nan_lane, &curve_d, &curve_d, &s);
+    assert!(unchecked.val.is_nan(), "expected NaN, got {unchecked:?}");
+
+    // PDE blowup / NaN curve rolls back ArenaTape cleanly.
+    let guard = TapeScope::guard();
+    let r_tv = TapeScope::with_active(|t| t.input(f64::NAN));
+    let before = TapeScope::with_active(|t| t.len());
+    let curve_tv = FlatForwardCurve::new(d(2025, 1, 2), r_tv);
+    let hw_tv = HullWhite1F {
+        a: TapeVar::from_f64(0.05),
+        sigma: TapeVar::from_f64(0.01),
+    };
+    assert_eq!(
+        engine.try_price(&hw_tv, &curve_tv, &curve_tv, &s),
+        Err(FdHwSwaptionError::NonFinite)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
+}

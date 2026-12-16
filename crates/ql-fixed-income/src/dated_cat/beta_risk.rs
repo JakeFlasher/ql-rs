@@ -459,236 +459,241 @@ pub fn solve_dated_cat_fair_spread<T: Real, D: YieldTermStructure<T> + ?Sized>(
     clock: &DayCounter,
     ibor: Option<&OvernightMarket<'_, dyn YieldTermStructure<T> + '_>>,
 ) -> Result<T, E> {
-    if bond.coupons.is_empty() {
-        return Err(E::Terms("par fair spread requires at least one coupon"));
-    }
-
-    let gross_face: f64 = bond
-        .bond
-        .principal_payments()
-        .iter()
-        .filter(|p| dates.entitled(p.payment_date))
-        .map(|p| p.face_repaid)
-        .sum();
-    if !gross_face.is_finite() || gross_face <= 0.0 {
-        return Err(E::Terms("no entitled principal remaining at settlement"));
-    }
-
-    let settle_df = CashflowDiscount::new(discount, clock, dates.npv_date)?.at(dates.settlement)?;
-    let target_npv = finite(settle_df * gross_face)?;
-
-    if matches!(bond.coupons[0].base, BaseCoupon::Ibor(_)) {
-        let zero_bond = bond.with_coupon_spread(0.0)?;
-        let val0 = zero_bond.value(book, dates, owner, discount, clock, ibor)?;
-        if !val0.ibor_spread_annuity.all_lanes_finite() || val0.ibor_spread_annuity.val() <= 0.0 {
-            return Err(E::Terms(
-                "entitled risky coupon annuity is zero; par spread is undefined",
-            ));
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if bond.coupons.is_empty() {
+            return Err(E::Terms("par fair spread requires at least one coupon"));
         }
-        return finite((target_npv - val0.discounted_expectation) / val0.ibor_spread_annuity);
-    }
 
-    // Fixed-coupon cat bond: exact closed-form when all coupons use Simple compounding;
-    // Brent + analytical IFT for periodic/continuous coupon compounding.
-    let all_simple = bond
-        .bond
-        .fixed_coupons()
-        .iter()
-        .all(|c| c.rate.compounding() == Compounding::Simple);
-    if all_simple {
+        let gross_face: f64 = bond
+            .bond
+            .principal_payments()
+            .iter()
+            .filter(|p| dates.entitled(p.payment_date))
+            .map(|p| p.face_repaid)
+            .sum();
+        if !gross_face.is_finite() || gross_face <= 0.0 {
+            return Err(E::Terms("no entitled principal remaining at settlement"));
+        }
+
+        let settle_df =
+            CashflowDiscount::new(discount, clock, dates.npv_date)?.at(dates.settlement)?;
+        let target_npv = finite(settle_df * gross_face)?;
+
+        if matches!(bond.coupons[0].base, BaseCoupon::Ibor(_)) {
+            let zero_bond = bond.with_coupon_spread(0.0)?;
+            let val0 = zero_bond.value(book, dates, owner, discount, clock, ibor)?;
+            if !val0.ibor_spread_annuity.all_lanes_finite() || val0.ibor_spread_annuity.val() <= 0.0
+            {
+                return Err(E::Terms(
+                    "entitled risky coupon annuity is zero; par spread is undefined",
+                ));
+            }
+            return finite((target_npv - val0.discounted_expectation) / val0.ibor_spread_annuity);
+        }
+
+        // Fixed-coupon cat bond: exact closed-form when all coupons use Simple compounding;
+        // Brent + analytical IFT for periodic/continuous coupon compounding.
+        let all_simple = bond
+            .bond
+            .fixed_coupons()
+            .iter()
+            .all(|c| c.rate.compounding() == Compounding::Simple);
+        if all_simple {
+            let val0 = bond
+                .with_coupon_spread(0.0)?
+                .value(book, dates, owner, discount, clock, None)?;
+            let val1 = bond
+                .with_coupon_spread(1.0)?
+                .value(book, dates, owner, discount, clock, None)?;
+            let annuity = val1.discounted_expectation - val0.discounted_expectation;
+            if !annuity.all_lanes_finite() || annuity.val() <= 0.0 {
+                return Err(E::Terms(
+                    "entitled risky coupon annuity is zero; par spread is undefined",
+                ));
+            }
+            return finite((target_npv - val0.discounted_expectation) / annuity);
+        }
+
         let val0 = bond
             .with_coupon_spread(0.0)?
             .value(book, dates, owner, discount, clock, None)?;
-        let val1 = bond
-            .with_coupon_spread(1.0)?
-            .value(book, dates, owner, discount, clock, None)?;
-        let annuity = val1.discounted_expectation - val0.discounted_expectation;
-        if !annuity.all_lanes_finite() || annuity.val() <= 0.0 {
+        let disc = CashflowDiscount::new(discount, clock, dates.npv_date)?;
+        let paths = book.paths(bond.cover);
+
+        struct EntitledFixedLeg<T: Real> {
+            tau: f64,
+            risky_notional: f64,
+            df: T,
+            compounding: Compounding,
+            day_counter: DayCounter,
+        }
+        let mut legs = Vec::with_capacity(bond.coupons.len());
+        let mut domain_floor = f64::NEG_INFINITY;
+        for (c, fc) in bond.coupons.iter().zip(bond.bond.fixed_coupons()) {
+            if !dates.entitled(c.pay)
+                || c.ex.is_some_and(|d| {
+                    d <= dates.settlement && !matches!(owner, CatEntitlement::HeldSince(h) if h < d)
+                })
+            {
+                continue;
+            }
+            let tau = fc.rate.day_counter().year_fraction(
+                fc.accrual_start,
+                fc.accrual_end,
+                Some(fc.reference_start),
+                Some(fc.reference_end),
+            );
+            if !tau.is_finite() || tau <= 0.0 {
+                continue;
+            }
+            let p = paths
+                .iter()
+                .map(|(w, lp)| {
+                    w * match bond.vesting {
+                        CatCouponVesting::AtPayment => lp.fraction(c.pay),
+                        CatCouponVesting::AtExOrPayment => lp.fraction(c.ex.unwrap_or(c.pay)),
+                        CatCouponVesting::CalendarDayAccrual => lp.accrual(c.start, c.end),
+                    }
+                })
+                .sum::<f64>()
+                .clamp(0.0, 1.0);
+            let risky_notional = fc.notional * p;
+            if risky_notional <= 0.0 {
+                continue;
+            }
+            match fc.rate.compounding() {
+                Compounding::Compounded(f)
+                | Compounding::SimpleThenCompounded(f)
+                | Compounding::CompoundedThenSimple(f) => {
+                    domain_floor = domain_floor.max(-(f.periods_per_year() as f64));
+                }
+                Compounding::Simple => {
+                    domain_floor = domain_floor.max(-1.0 / tau);
+                }
+                Compounding::Continuous => {}
+            }
+            legs.push(EntitledFixedLeg {
+                tau,
+                risky_notional,
+                df: disc.at(c.pay)?,
+                compounding: fc.rate.compounding(),
+                day_counter: fc.rate.day_counter().clone(),
+            });
+        }
+        if legs.is_empty() {
             return Err(E::Terms(
                 "entitled risky coupon annuity is zero; par spread is undefined",
             ));
         }
-        return finite((target_npv - val0.discounted_expectation) / annuity);
-    }
 
-    let val0 = bond
-        .with_coupon_spread(0.0)?
-        .value(book, dates, owner, discount, clock, None)?;
-    let disc = CashflowDiscount::new(discount, clock, dates.npv_date)?;
-    let paths = book.paths(bond.cover);
-
-    struct EntitledFixedLeg<T: Real> {
-        tau: f64,
-        risky_notional: f64,
-        df: T,
-        compounding: Compounding,
-        day_counter: DayCounter,
-    }
-    let mut legs = Vec::with_capacity(bond.coupons.len());
-    let mut domain_floor = f64::NEG_INFINITY;
-    for (c, fc) in bond.coupons.iter().zip(bond.bond.fixed_coupons()) {
-        if !dates.entitled(c.pay)
-            || c.ex.is_some_and(|d| {
-                d <= dates.settlement && !matches!(owner, CatEntitlement::HeldSince(h) if h < d)
-            })
-        {
-            continue;
-        }
-        let tau = fc.rate.day_counter().year_fraction(
-            fc.accrual_start,
-            fc.accrual_end,
-            Some(fc.reference_start),
-            Some(fc.reference_end),
-        );
-        if !tau.is_finite() || tau <= 0.0 {
-            continue;
-        }
-        let p = paths
-            .iter()
-            .map(|(w, lp)| {
-                w * match bond.vesting {
-                    CatCouponVesting::AtPayment => lp.fraction(c.pay),
-                    CatCouponVesting::AtExOrPayment => lp.fraction(c.ex.unwrap_or(c.pay)),
-                    CatCouponVesting::CalendarDayAccrual => lp.accrual(c.start, c.end),
-                }
-            })
-            .sum::<f64>()
-            .clamp(0.0, 1.0);
-        let risky_notional = fc.notional * p;
-        if risky_notional <= 0.0 {
-            continue;
-        }
-        match fc.rate.compounding() {
-            Compounding::Compounded(f)
-            | Compounding::SimpleThenCompounded(f)
-            | Compounding::CompoundedThenSimple(f) => {
-                domain_floor = domain_floor.max(-(f.periods_per_year() as f64));
-            }
-            Compounding::Simple => {
-                domain_floor = domain_floor.max(-1.0 / tau);
-            }
-            Compounding::Continuous => {}
-        }
-        legs.push(EntitledFixedLeg {
-            tau,
-            risky_notional,
-            df: disc.at(c.pay)?,
-            compounding: fc.rate.compounding(),
-            day_counter: fc.rate.day_counter().clone(),
-        });
-    }
-    if legs.is_empty() {
-        return Err(E::Terms(
-            "entitled risky coupon annuity is zero; par spread is undefined",
-        ));
-    }
-
-    let coupon_cash_scalar = |leg: &EntitledFixedLeg<T>, s: f64| -> Option<f64> {
-        let ir = InterestRate::try_new(s, leg.day_counter.clone(), leg.compounding).ok()?;
-        let simple = ir
-            .equivalent_rate(Compounding::Simple, leg.tau)
-            .ok()?
-            .rate();
-        let cash = leg.risky_notional * (simple * leg.tau);
-        cash.is_finite().then_some(cash)
-    };
-    let primal_target = (target_npv - val0.principal_pv).val();
-    let primal_res = |s: f64| -> Option<f64> {
-        let mut pv = 0.0;
-        for leg in &legs {
-            pv += coupon_cash_scalar(leg, s)? * leg.df.val();
-        }
-        let r = pv - primal_target;
-        r.is_finite().then_some(r)
-    };
-
-    let r0 = primal_res(0.0).ok_or(E::Value)?;
-    let root = if r0 == 0.0 {
-        0.0
-    } else if r0 > 0.0 {
-        let mut hi = 0.0_f64;
-        let mut lo = if domain_floor.is_finite() {
-            0.5 * domain_floor
-        } else {
-            -0.5
+        let coupon_cash_scalar = |leg: &EntitledFixedLeg<T>, s: f64| -> Option<f64> {
+            let ir = InterestRate::try_new(s, leg.day_counter.clone(), leg.compounding).ok()?;
+            let simple = ir
+                .equivalent_rate(Compounding::Simple, leg.tau)
+                .ok()?
+                .rate();
+            let cash = leg.risky_notional * (simple * leg.tau);
+            cash.is_finite().then_some(cash)
         };
-        let mut bracketed = false;
-        for _ in 0..64 {
-            if let Some(rl) = primal_res(lo) {
-                if rl <= 0.0 {
+        let primal_target = (target_npv - val0.principal_pv).val();
+        let primal_res = |s: f64| -> Option<f64> {
+            let mut pv = 0.0;
+            for leg in &legs {
+                pv += coupon_cash_scalar(leg, s)? * leg.df.val();
+            }
+            let r = pv - primal_target;
+            r.is_finite().then_some(r)
+        };
+
+        let r0 = primal_res(0.0).ok_or(E::Value)?;
+        let root = if r0 == 0.0 {
+            0.0
+        } else if r0 > 0.0 {
+            let mut hi = 0.0_f64;
+            let mut lo = if domain_floor.is_finite() {
+                0.5 * domain_floor
+            } else {
+                -0.5
+            };
+            let mut bracketed = false;
+            for _ in 0..64 {
+                if let Some(rl) = primal_res(lo) {
+                    if rl <= 0.0 {
+                        bracketed = true;
+                        break;
+                    }
+                    hi = lo;
+                    lo = if domain_floor.is_finite() {
+                        0.5 * (lo + domain_floor)
+                    } else {
+                        2.0 * lo
+                    };
+                } else {
+                    lo = 0.5 * (hi + lo);
+                }
+            }
+            if !bracketed {
+                return Err(E::Terms("failed to bracket negative fixed cat par spread"));
+            }
+            brent_solve(|s| primal_res(s).unwrap_or(f64::NAN), lo, hi, 1e-14, 128)
+                .map_err(|_| E::Terms("failed to solve fixed cat par spread"))?
+        } else {
+            let mut lo = 0.0_f64;
+            let mut hi = 0.25_f64;
+            let mut bracketed = false;
+            for _ in 0..64 {
+                if let Some(rh) = primal_res(hi)
+                    && rh >= 0.0
+                {
                     bracketed = true;
                     break;
                 }
-                hi = lo;
-                lo = if domain_floor.is_finite() {
-                    0.5 * (lo + domain_floor)
-                } else {
-                    2.0 * lo
-                };
-            } else {
-                lo = 0.5 * (hi + lo);
+                lo = hi;
+                hi *= 2.0;
             }
-        }
-        if !bracketed {
-            return Err(E::Terms("failed to bracket negative fixed cat par spread"));
-        }
-        brent_solve(|s| primal_res(s).unwrap_or(f64::NAN), lo, hi, 1e-14, 128)
-            .map_err(|_| E::Terms("failed to solve fixed cat par spread"))?
-    } else {
-        let mut lo = 0.0_f64;
-        let mut hi = 0.25_f64;
-        let mut bracketed = false;
-        for _ in 0..64 {
-            if let Some(rh) = primal_res(hi)
-                && rh >= 0.0
-            {
-                bracketed = true;
-                break;
+            if !bracketed {
+                return Err(E::Terms("failed to bracket positive fixed cat par spread"));
             }
-            lo = hi;
-            hi *= 2.0;
-        }
-        if !bracketed {
-            return Err(E::Terms("failed to bracket positive fixed cat par spread"));
-        }
-        brent_solve(|s| primal_res(s).unwrap_or(f64::NAN), lo, hi, 1e-14, 128)
-            .map_err(|_| E::Terms("failed to solve fixed cat par spread"))?
-    };
+            brent_solve(|s| primal_res(s).unwrap_or(f64::NAN), lo, hi, 1e-14, 128)
+                .map_err(|_| E::Terms("failed to solve fixed cat par spread"))?
+        };
 
-    let mut f_x = T::zero();
-    let mut f_xx = 0.0_f64;
-    let s_d2 = Dual2::<1>::variable(root, 0);
-    for leg in &legs {
-        let ir = InterestRate::try_new(s_d2, leg.day_counter.clone(), leg.compounding)
-            .map_err(ql_instruments::DatedFixedBondError::from)?;
-        let simple = ir
-            .equivalent_rate(Compounding::Simple, Dual2::from_value(leg.tau))
-            .map_err(ql_instruments::DatedFixedBondError::from)?
-            .rate();
-        let cash_d2 = simple * (leg.risky_notional * leg.tau);
-        f_x += leg.df * cash_d2.d1[0];
-        f_xx += leg.df.val() * cash_d2.d2[0][0];
-    }
+        let mut f_x = T::zero();
+        let mut f_xx = 0.0_f64;
+        let s_d2 = Dual2::<1>::variable(root, 0);
+        for leg in &legs {
+            let ir = InterestRate::try_new(s_d2, leg.day_counter.clone(), leg.compounding)
+                .map_err(ql_instruments::DatedFixedBondError::from)?;
+            let simple = ir
+                .equivalent_rate(Compounding::Simple, Dual2::from_value(leg.tau))
+                .map_err(ql_instruments::DatedFixedBondError::from)?
+                .rate();
+            let cash_d2 = simple * (leg.risky_notional * leg.tau);
+            f_x += leg.df * cash_d2.d1[0];
+            f_xx += leg.df.val() * cash_d2.d2[0][0];
+        }
 
-    try_ift_lift_1d(
-        root,
-        |s_cand: T| {
-            let mut pv = val0.principal_pv;
-            for leg in &legs {
-                let Ok(ir) =
-                    InterestRate::try_new(s_cand, leg.day_counter.clone(), leg.compounding)
-                else {
-                    return T::from_f64(f64::NAN);
-                };
-                let Ok(eq) = ir.equivalent_rate(Compounding::Simple, T::from_f64(leg.tau)) else {
-                    return T::from_f64(f64::NAN);
-                };
-                pv += leg.df * (eq.rate() * (leg.risky_notional * leg.tau));
-            }
-            pv - target_npv
-        },
-        f_x,
-        f_xx,
-    )
-    .map_err(|_| E::Value)
+        try_ift_lift_1d(
+            root,
+            |s_cand: T| {
+                let mut pv = val0.principal_pv;
+                for leg in &legs {
+                    let Ok(ir) =
+                        InterestRate::try_new(s_cand, leg.day_counter.clone(), leg.compounding)
+                    else {
+                        return T::from_f64(f64::NAN);
+                    };
+                    let Ok(eq) = ir.equivalent_rate(Compounding::Simple, T::from_f64(leg.tau))
+                    else {
+                        return T::from_f64(f64::NAN);
+                    };
+                    pv += leg.df * (eq.rate() * (leg.risky_notional * leg.tau));
+                }
+                pv - target_npv
+            },
+            f_x,
+            f_xx,
+        )
+        .map_err(|_| E::Value)
+    })
 }

@@ -1,4 +1,4 @@
-use ql_ad::{Real, smooth_min_slice};
+use ql_ad::{Real, TapeScope, smooth_min_slice};
 use thiserror::Error;
 
 /// Typed failures for the Monte Carlo autocallable service boundary.
@@ -87,11 +87,27 @@ fn chol_recurrence<T: Real>(
 }
 
 fn ref_spot(v: f64) -> f64 {
-    let c = (v * 1e4).round() / 1e4;
-    if (v - c).abs() < 5e-5 && c > 0.0 {
+    if !v.is_finite() || v <= 1e-12 {
+        return v.max(1e-12);
+    }
+    // Snap only tiny relative FD perturbations (<= 2e-7 * v) onto a 6-sig-digit
+    // scale-relative grid so +/-1e-5 FD bumps around clean spots hold S_ref fixed
+    // without quantizing small spots (e.g. 0.00014) or creating half-tick cliffs.
+    let exp = (v.log10().floor() as i32) - 5;
+    if !(-290..=290).contains(&exp) {
+        return v;
+    }
+    let c = if exp < 0 {
+        let inv_step = 10f64.powi(-exp);
+        (v * inv_step).round() / inv_step
+    } else {
+        let step = 10f64.powi(exp);
+        (v / step).round() * step
+    };
+    if c > 0.0 && c.is_finite() && (v - c).abs() <= 2e-7 * v {
         c
     } else {
-        v.max(1e-12)
+        v
     }
 }
 
@@ -120,95 +136,97 @@ pub fn price_worst_of_autocallable<T: Real>(
     np: usize,
     seed: u64,
 ) -> Result<T, String> {
-    let n = validate_dimensions(s)?;
-    let l = chol(&s.correlation)?;
-    let m = s.observation_times.len();
-    let mut drift_dt = vec![T::zero(); m * n];
-    let mut vol_sqrt_dt = vec![T::zero(); m * n];
-    let mut dfs = Vec::with_capacity(m);
-    let mut prev = 0.0;
-    for &time in &s.observation_times {
-        let dt = (time - prev).max(1e-12);
-        // Keep the per-asset drift and diffusion terms in the same operation
-        // order as the path loop while moving their invariant work outside it.
-        for i in 0..n {
-            drift_dt[dfs.len() * n + i] =
-                (s.rate - s.divs[i] - s.vols[i] * s.vols[i] * 0.5) * T::from_f64(dt);
-            vol_sqrt_dt[dfs.len() * n + i] = s.vols[i] * T::from_f64(dt.sqrt());
-        }
-        dfs.push((-s.rate * T::from_f64(time)).exp());
-        prev = time;
-    }
-    let mut total = T::zero();
-    let inv_refs: Vec<T> = s
-        .spots
-        .iter()
-        .map(|z| T::from_f64(1.0 / ref_spot(z.val())))
-        .collect();
-    let mut x = s.spots.clone();
-    let mut uniforms = vec![0.0; n];
-    let mut z = vec![T::zero(); n];
-    let mut rel = vec![T::zero(); n];
-    for p in 0..np.max(1) {
-        x.clone_from_slice(&s.spots);
-        let mut alive = T::one();
-        let mut mem = T::zero();
-        let mut pv = T::zero();
-        let mut ki = T::zero();
-        let mut rng = seed.wrapping_add(p as u64);
-        let mut worst = T::zero();
-        for (k, _) in s.observation_times.iter().enumerate() {
-            for value in &mut uniforms {
-                *value = nrm(&mut rng);
-            }
-            z.fill(T::zero());
+    TapeScope::rollback_on_err(|| {
+        let n = validate_dimensions(s)?;
+        let l = chol(&s.correlation)?;
+        let m = s.observation_times.len();
+        let mut drift_dt = vec![T::zero(); m * n];
+        let mut vol_sqrt_dt = vec![T::zero(); m * n];
+        let mut dfs = Vec::with_capacity(m);
+        let mut prev = 0.0;
+        for &time in &s.observation_times {
+            let dt = (time - prev).max(1e-12);
+            // Keep the per-asset drift and diffusion terms in the same operation
+            // order as the path loop while moving their invariant work outside it.
             for i in 0..n {
-                for j in 0..=i {
-                    z[i] += l[i * n + j] * T::from_f64(uniforms[j]);
+                drift_dt[dfs.len() * n + i] =
+                    (s.rate - s.divs[i] - s.vols[i] * s.vols[i] * 0.5) * T::from_f64(dt);
+                vol_sqrt_dt[dfs.len() * n + i] = s.vols[i] * T::from_f64(dt.sqrt());
+            }
+            dfs.push((-s.rate * T::from_f64(time)).exp());
+            prev = time;
+        }
+        let mut total = T::zero();
+        let inv_refs: Vec<T> = s
+            .spots
+            .iter()
+            .map(|z| T::from_f64(1.0 / ref_spot(z.val())))
+            .collect();
+        let mut x = s.spots.clone();
+        let mut uniforms = vec![0.0; n];
+        let mut z = vec![T::zero(); n];
+        let mut rel = vec![T::zero(); n];
+        for p in 0..np.max(1) {
+            x.clone_from_slice(&s.spots);
+            let mut alive = T::one();
+            let mut mem = T::zero();
+            let mut pv = T::zero();
+            let mut ki = T::zero();
+            let mut rng = seed.wrapping_add(p as u64);
+            let mut worst = T::zero();
+            for (k, _) in s.observation_times.iter().enumerate() {
+                for value in &mut uniforms {
+                    *value = nrm(&mut rng);
+                }
+                z.fill(T::zero());
+                for i in 0..n {
+                    for j in 0..=i {
+                        z[i] += l[i * n + j] * T::from_f64(uniforms[j]);
+                    }
+                }
+                for i in 0..n {
+                    x[i] *= (drift_dt[k * n + i] + vol_sqrt_dt[k * n + i] * z[i]).exp();
+                }
+                for (i, (slot, &xi)) in rel.iter_mut().zip(&x).enumerate() {
+                    *slot = xi * inv_refs[i];
+                }
+                worst = smooth_min_slice(&rel, s.smooth_min_temp);
+                let w = worst;
+                let call = w.smooth_heaviside_c2(
+                    s.autocall_barriers[k.min(s.autocall_barriers.len() - 1)],
+                    s.smoothing_half_width,
+                );
+                let cp = w.smooth_heaviside_c2(
+                    s.coupon_barriers[k.min(s.coupon_barriers.len() - 1)],
+                    s.smoothing_half_width,
+                );
+                let cpn = s.coupon_rates[k.min(s.coupon_rates.len() - 1)] + mem;
+                pv += alive * dfs[k] * cp * cpn;
+                if s.memory_coupon {
+                    mem = (T::one() - cp) * cpn;
+                } else {
+                    mem = T::zero();
+                }
+                pv += alive
+                    * dfs[k]
+                    * call
+                    * (T::one() + s.redemption_bonuses[k.min(s.redemption_bonuses.len() - 1)]);
+                alive *= T::one() - call;
+                let hit = s
+                    .knock_in_barrier
+                    .smooth_heaviside_c2(w, s.smoothing_half_width);
+                if s.observe_ki_all_dates {
+                    ki = ki + (T::one() - ki) * hit;
+                } else {
+                    ki = hit;
                 }
             }
-            for i in 0..n {
-                x[i] *= (drift_dt[k * n + i] + vol_sqrt_dt[k * n + i] * z[i]).exp();
-            }
-            for (i, (slot, &xi)) in rel.iter_mut().zip(&x).enumerate() {
-                *slot = xi * inv_refs[i];
-            }
-            worst = smooth_min_slice(&rel, s.smooth_min_temp);
-            let w = worst;
-            let call = w.smooth_heaviside_c2(
-                s.autocall_barriers[k.min(s.autocall_barriers.len() - 1)],
-                s.smoothing_half_width,
-            );
-            let cp = w.smooth_heaviside_c2(
-                s.coupon_barriers[k.min(s.coupon_barriers.len() - 1)],
-                s.smoothing_half_width,
-            );
-            let cpn = s.coupon_rates[k.min(s.coupon_rates.len() - 1)] + mem;
-            pv += alive * dfs[k] * cp * cpn;
-            if s.memory_coupon {
-                mem = (T::one() - cp) * cpn;
-            } else {
-                mem = T::zero();
-            }
-            pv += alive
-                * dfs[k]
-                * call
-                * (T::one() + s.redemption_bonuses[k.min(s.redemption_bonuses.len() - 1)]);
-            alive *= T::one() - call;
-            let hit = s
-                .knock_in_barrier
-                .smooth_heaviside_c2(w, s.smoothing_half_width);
-            if s.observe_ki_all_dates {
-                ki = ki + (T::one() - ki) * hit;
-            } else {
-                ki = hit;
-            }
+            pv += alive * dfs[m - 1] * (T::one() - ki * (s.put_strike - worst).max_val(T::zero()));
+            pv *= s.notional;
+            total += pv;
         }
-        pv += alive * dfs[m - 1] * (T::one() - ki * (s.put_strike - worst).max_val(T::zero()));
-        pv *= s.notional;
-        total += pv;
-    }
-    Ok(total / np.max(1) as f64)
+        Ok(total / np.max(1) as f64)
+    })
 }
 
 pub fn price_worst_of_autocallable_aad(
@@ -510,12 +528,14 @@ pub fn try_price_worst_of_autocallable<T: Real>(
     paths: usize,
     seed: u64,
 ) -> Result<T, String> {
-    validate_checked_autocallable(s, paths)?;
-    let price = price_worst_of_autocallable(s, paths, seed)?;
-    if !price.all_lanes_finite() {
-        return Err("non-finite autocallable price".into());
-    }
-    Ok(price)
+    TapeScope::rollback_on_err(|| {
+        validate_checked_autocallable(s, paths)?;
+        let price = price_worst_of_autocallable(s, paths, seed)?;
+        if !price.all_lanes_finite() {
+            return Err("non-finite autocallable price".into());
+        }
+        Ok(price)
+    })
 }
 
 /// Strict counterpart of the legacy symmetric-correlation AAD report.

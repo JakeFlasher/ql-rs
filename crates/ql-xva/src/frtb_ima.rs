@@ -660,8 +660,63 @@ pub struct NmrfSesReport<T = f64> {
 }
 
 #[inline]
-fn guarded_sqrt<T: Real>(q: T) -> T {
-    if q.val() <= 0.0 { T::zero() } else { q.sqrt() }
+fn ima_scalbn(mut x: f64, mut exp: i32) -> f64 {
+    if exp > 1023 {
+        x *= f64::from_bits(2046_u64 << 52);
+        exp -= 1023;
+    } else if exp < -1022 {
+        x *= f64::from_bits(54_u64 << 52);
+        exp += 969;
+    }
+    x * f64::from_bits(((exp + 1023) as u64) << 52)
+}
+
+/// Evaluate `sqrt(c * (sum v_i)^2 + (1 - c) * sum v_i^2)` for `c in [0, 1]` using
+/// exponent-separated primal scaling and `ScaledJetCoeff` partials so large values
+/// (e.g. `1e200`) never prematurely overflow `v * v` and tiny values never overflow AD lanes.
+fn equicorrelated_ses_norm<T: Real>(values: &[T], c: f64) -> T {
+    if values.is_empty() {
+        return T::zero();
+    }
+    let max_abs = values.iter().map(|v| v.val().abs()).fold(0.0_f64, f64::max);
+    if !max_abs.is_finite() {
+        return T::from_f64(max_abs);
+    }
+    if max_abs == 0.0 {
+        return T::zero();
+    }
+    let exp = ql_ad::ScaledJetCoeff::from_f64(max_abs).exp2 as i32;
+    let u: Vec<f64> = values.iter().map(|v| ima_scalbn(v.val(), -exp)).collect();
+    let sum_u: f64 = u.iter().copied().sum();
+    let sum_u2: f64 = u.iter().map(|&x| x * x).sum();
+    let one_minus_c = 1.0 - c;
+    let q_hat = c * sum_u * sum_u + one_minus_c * sum_u2;
+    if !q_hat.is_finite() {
+        return T::from_f64(q_hat);
+    }
+    if q_hat <= 0.0 {
+        return T::zero();
+    }
+    let r_hat = q_hat.sqrt();
+    let k0 = ima_scalbn(r_hat, exp);
+    if !k0.is_finite() || !values.iter().any(Real::has_nonzero_derivative_lanes) {
+        return T::from_f64(k0);
+    }
+    let k_hat: Vec<f64> = u
+        .iter()
+        .map(|&ui| (c * sum_u + one_minus_c * ui) / r_hat)
+        .collect();
+    let neg_exp = -i64::from(exp);
+    T::lift_jet2_fn(
+        values,
+        k0,
+        |i| ql_ad::ScaledJetCoeff::from_f64(k_hat[i]),
+        |i, j| {
+            let m_ij = if i == j { 1.0 } else { c };
+            ql_ad::ScaledJetCoeff::from_f64((m_ij - k_hat[i] * k_hat[j]) / r_hat)
+                .scale_exp2(neg_exp)
+        },
+    )
 }
 
 /// Compute `MAR33.17` `NMRF` Stressed Expected Shortfall (`SES`) generic over `T: Real`.
@@ -669,31 +724,22 @@ pub fn compute_nmrf_ses_report<T: Real>(
     buckets: &[NmrfStressBucket<T>],
     rho_ses: f64,
 ) -> NmrfSesReport<T> {
-    let mut csr_sq = T::zero();
-    let mut eq_sq = T::zero();
-    let mut non_id_sum = T::zero();
-    let mut non_id_sq = T::zero();
+    let mut csr_vals = Vec::new();
+    let mut eq_vals = Vec::new();
+    let mut non_id_vals = Vec::new();
 
     for bucket in buckets {
         match *bucket {
-            NmrfStressBucket::IdiosyncraticCsr(v) => {
-                csr_sq += v * v;
-            }
-            NmrfStressBucket::IdiosyncraticEquity(v) => {
-                eq_sq += v * v;
-            }
-            NmrfStressBucket::NonIdiosyncratic(v) => {
-                non_id_sum += v;
-                non_id_sq += v * v;
-            }
+            NmrfStressBucket::IdiosyncraticCsr(v) => csr_vals.push(v),
+            NmrfStressBucket::IdiosyncraticEquity(v) => eq_vals.push(v),
+            NmrfStressBucket::NonIdiosyncratic(v) => non_id_vals.push(v),
         }
     }
 
     let rho_sq = rho_ses * rho_ses;
-    let idiosyncratic_csr_ses = guarded_sqrt(csr_sq);
-    let idiosyncratic_equity_ses = guarded_sqrt(eq_sq);
-    let non_idiosyncratic_ses =
-        guarded_sqrt(non_id_sum * non_id_sum * rho_sq + non_id_sq * (1.0 - rho_sq));
+    let idiosyncratic_csr_ses = equicorrelated_ses_norm(&csr_vals, 0.0);
+    let idiosyncratic_equity_ses = equicorrelated_ses_norm(&eq_vals, 0.0);
+    let non_idiosyncratic_ses = equicorrelated_ses_norm(&non_id_vals, rho_sq);
     let total_ses = idiosyncratic_csr_ses + idiosyncratic_equity_ses + non_idiosyncratic_ses;
 
     NmrfSesReport {
@@ -715,23 +761,35 @@ pub fn try_compute_nmrf_ses<T: Real>(
     buckets: &[NmrfStressBucket<T>],
     rho_ses: f64,
 ) -> Result<NmrfSesReport<T>, BaselFrtbImaError> {
-    if !rho_ses.is_finite() || !(0.0..=1.0).contains(&rho_ses) {
-        return Err(BaselFrtbImaError::InvalidParameter(format!(
-            "rho_ses={rho_ses} must lie in [0, 1]"
-        )));
-    }
-    for b in buckets {
-        let v = b.value();
-        if !v.all_lanes_finite() {
-            return Err(BaselFrtbImaError::NonFiniteInput("NMRF bucket".to_owned()));
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !rho_ses.is_finite() || !(0.0..=1.0).contains(&rho_ses) {
+            return Err(BaselFrtbImaError::InvalidParameter(format!(
+                "rho_ses={rho_ses} must lie in [0, 1]"
+            )));
         }
-        if v.val() < 0.0 {
-            return Err(BaselFrtbImaError::InvalidParameter(
-                "NMRF stressed ES bucket cannot be negative".to_owned(),
+        for b in buckets {
+            let v = b.value();
+            if !v.all_lanes_finite() {
+                return Err(BaselFrtbImaError::NonFiniteInput("NMRF bucket".to_owned()));
+            }
+            if v.val() < 0.0 {
+                return Err(BaselFrtbImaError::InvalidParameter(
+                    "NMRF stressed ES bucket cannot be negative".to_owned(),
+                ));
+            }
+        }
+        let report = compute_nmrf_ses_report(buckets, rho_ses);
+        if !report.idiosyncratic_csr_ses.all_lanes_finite()
+            || !report.idiosyncratic_equity_ses.all_lanes_finite()
+            || !report.non_idiosyncratic_ses.all_lanes_finite()
+            || !report.total_ses.all_lanes_finite()
+        {
+            return Err(BaselFrtbImaError::NonFiniteInput(
+                "NMRF SES output overflow".to_owned(),
             ));
         }
-    }
-    Ok(compute_nmrf_ses_report(buckets, rho_ses))
+        Ok(report)
+    })
 }
 
 /// `MAR32` desk-level backtesting & P&L Attribution Test (`PLAT`) traffic-light classification.
@@ -1198,6 +1256,16 @@ pub fn try_compute_basel_frtb_ima(
     };
 
     let acr_total = c_a + amber_plat_surcharge_h + drc_ima + sa_fallback;
+    if !acr_total.is_finite()
+        || !c_a.is_finite()
+        || !amber_plat_surcharge_h.is_finite()
+        || !current_imcc_plus_ses.is_finite()
+        || !rolling_scaled_imcc_plus_ses.is_finite()
+    {
+        return Err(BaselFrtbImaError::NonFiniteInput(
+            "FRTB-IMA ACR output overflow".to_owned(),
+        ));
+    }
 
     Ok(BaselFrtbImaReport {
         imcc,

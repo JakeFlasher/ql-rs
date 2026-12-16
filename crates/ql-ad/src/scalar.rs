@@ -1475,8 +1475,15 @@ pub trait Real:
     }
     #[inline]
     fn smooth_heaviside_c2(self, threshold: Self, half_width: f64) -> Self {
-        let hw = half_width.abs().max(1e-12);
-        let u = (self - threshold) / hw;
+        let diff = self - threshold;
+        if half_width <= 0.0 {
+            return if diff.val() >= 0.0 {
+                Self::one()
+            } else {
+                Self::zero()
+            };
+        }
+        let u = diff / half_width;
         if u.val() <= -1.0 {
             Self::zero()
         } else if u.val() >= 1.0 {
@@ -1491,15 +1498,15 @@ pub trait Real:
 }
 
 pub fn smooth_min_slice<T: Real>(xs: &[T], temperature: f64) -> T {
-    try_smooth_min_slice(xs, temperature).expect("smooth_min_slice requires a non-empty slice")
-}
-
-/// Fallible service-boundary variant of [`smooth_min_slice`].
-pub fn try_smooth_min_slice<T: Real>(xs: &[T], temperature: f64) -> Option<T> {
-    let first = xs.first().copied()?;
+    let first = *xs
+        .first()
+        .expect("smooth_min_slice requires a non-empty slice");
+    if !temperature.is_finite() {
+        return T::from_f64(f64::NAN);
+    }
     let m = xs.iter().copied().skip(1).fold(first, |a, b| a.min_val(b));
     if temperature <= 1e-12 || xs.len() == 1 {
-        return Some(m);
+        return m;
     }
     let tau = T::from_f64(temperature);
     let sum = xs
@@ -1507,7 +1514,38 @@ pub fn try_smooth_min_slice<T: Real>(xs: &[T], temperature: f64) -> Option<T> {
         .copied()
         .map(|x| (-(x - m) / tau).exp())
         .fold(T::zero(), |a, x| a + x);
-    Some(m - tau * (sum / xs.len() as f64).ln())
+    m - tau * (sum / xs.len() as f64).ln()
+}
+
+/// Fallible service-boundary variant of [`smooth_min_slice`].
+pub fn try_smooth_min_slice<T: Real>(xs: &[T], temperature: f64) -> Option<T> {
+    crate::TapeScope::rollback_on_err(|| -> Result<T, ()> {
+        if xs.is_empty()
+            || !temperature.is_finite()
+            || temperature < 0.0
+            || xs.iter().any(|x| !x.all_lanes_finite())
+        {
+            return Err(());
+        }
+        let first = xs[0];
+        let m = xs.iter().copied().skip(1).fold(first, |a, b| a.min_val(b));
+        if temperature <= 1e-12 || xs.len() == 1 {
+            return Ok(m);
+        }
+        let tau = T::from_f64(temperature);
+        let sum = xs
+            .iter()
+            .copied()
+            .map(|x| (-(x - m) / tau).exp())
+            .fold(T::zero(), |a, x| a + x);
+        let out = m - tau * (sum / xs.len() as f64).ln();
+        if out.all_lanes_finite() {
+            Ok(out)
+        } else {
+            Err(())
+        }
+    })
+    .ok()
 }
 
 pub trait SimdReal: Copy + Clone + Send + Sync + Debug {

@@ -26,7 +26,7 @@ use ql_math::{
 use ql_time::{Date, DayCounter, Period, TimeError};
 use ql_vol::{
     AdSabrSmile, KahaleError, KahaleSmileConfig, KahaleSmileSection, OptionletError,
-    OptionletModel, SmileSectionSlice, bachelier_price, black76_undiscounted, sabr_z_over_chi,
+    OptionletModel, SmileSectionSlice, black76_undiscounted, sabr_z_over_chi,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -767,6 +767,26 @@ impl<T: Real> QlMonotonicCubicSpline<T> {
         self.eval(z)
     }
 
+    /// Evaluate `(S(z), dS/dz, d^2S/dz^2)` with flat clamping outside `[x[0], x[n-1]]`.
+    #[inline]
+    pub fn eval_flat_jet(&self, z: T) -> (T, T, f64) {
+        let n = self.x.len();
+        let zv = z.val();
+        if zv <= self.x[0] {
+            return (self.y[0], T::zero(), 0.0);
+        }
+        if zv >= self.x[n - 1] {
+            return (self.y[n - 1], T::zero(), 0.0);
+        }
+        let j = self.locate(zv);
+        let dz = z - T::from_f64(self.x[j]);
+        let dz_v = dz.val();
+        let v = self.y[j] + dz * (self.a[j] + dz * (self.b[j] + dz * self.c[j]));
+        let d1 = self.a[j] + dz * (self.b[j] * 2.0 + dz * (self.c[j] * 3.0));
+        let d2 = self.b[j].val() * 2.0 + dz_v * (self.c[j].val() * 6.0);
+        (v, d1, d2)
+    }
+
     /// Integrate $\int_{-\infty}^{+\infty} S(z)\,\phi(z)\,dz$ with the requested wing policy.
     /// For `Cubic`, `tail_call` selects `Some(true)` -> right-wing cubic only (Call),
     /// `Some(false)` -> left-wing cubic only (Put), or `None` -> both wings.
@@ -1021,26 +1041,6 @@ impl SmileSectionSlice for RawSmileSliceAdapter {
                 }
             }
         }
-    }
-
-    fn option_price(&self, strike: f64, is_call: bool, discount: f64) -> f64 {
-        if self.source.is_normal() {
-            let vol = self.volatility(strike).max(0.0);
-            return bachelier_price(self.forward, strike, vol, self.expiry, discount, is_call);
-        }
-        let shift = self.shift;
-        let f_s = self.forward + shift;
-        let k_s = strike + shift;
-        if k_s <= f64::EPSILON {
-            let intr = if is_call {
-                (f_s - k_s).max(0.0)
-            } else {
-                (k_s - f_s).max(0.0)
-            };
-            return discount * intr;
-        }
-        let vol = self.volatility(strike).max(0.0);
-        discount * black76_undiscounted(f_s, k_s, vol, self.expiry, is_call)
     }
 }
 
@@ -3102,6 +3102,93 @@ impl<T: Real> DatedMarkovFunctional<T> {
         inv_norm * dt / (T::from_f64(t - ta) / nb + T::from_f64(tb - t) / na)
     }
 
+    #[inline]
+    fn numeraire_model_curve_jet(&self, t: f64, y: T) -> (T, T, f64) {
+        let p0_t_star = *self.time_discounts.last().unwrap();
+        if t < MF_TIME_EPS {
+            return (p0_t_star, T::zero(), 0.0);
+        }
+        let inv_norm = p0_t_star / self.model_curve_discount(t);
+        if t >= self.numeraire_time {
+            return (inv_norm, T::zero(), 0.0);
+        }
+        let i = self
+            .times
+            .partition_point(|&tau| tau <= t)
+            .clamp(1, self.times.len() - 1);
+        let ta = self.times[i - 1];
+        let tb = self.times[i];
+        let dt = tb - ta;
+        let (na, na_y, na_yy) = self.numeraire_splines[i - 1].eval_flat_jet(y);
+        if (t - ta).abs() <= 1e-14 || dt <= 1e-15 {
+            return (inv_norm * na, inv_norm * na_y, inv_norm.val() * na_yy);
+        }
+        let (nb, nb_y, nb_yy) = self.numeraire_splines[i].eval_flat_jet(y);
+        let w_b = t - ta;
+        let w_a = tb - t;
+        let inv_recip = |w: f64, u: T, u_y: T, u_yy: f64| -> (T, T, f64) {
+            let wt = T::from_f64(w);
+            let r = wt / u;
+            let r_y = -(wt * u_y) / (u * u);
+            let uv = u.val();
+            let uyv = u_y.val();
+            let r_yy = w * (2.0 * uyv * uyv - uv * u_yy) / (uv * uv * uv);
+            (r, r_y, r_yy)
+        };
+        let (rb, rb_y, rb_yy) = inv_recip(w_b, nb, nb_y, nb_yy);
+        let (ra, ra_y, ra_yy) = inv_recip(w_a, na, na_y, na_yy);
+        let d = rb + ra;
+        let d_y = rb_y + ra_y;
+        let d_yy = rb_yy + ra_yy;
+        let c = inv_norm * dt;
+        let n = c / d;
+        let n_y = -(c * d_y) / (d * d);
+        let dv = d.val();
+        let dyv = d_y.val();
+        let n_yy = c.val() * (2.0 * dyv * dyv - dv * d_yy) / (dv * dv * dv);
+        (n, n_y, n_yy)
+    }
+
+    #[inline]
+    fn deflated_zerobond_jet(&self, t: f64, big_t: f64, y: T) -> (T, T, f64) {
+        if big_t <= t {
+            let (n, n_y, n_yy) = self.numeraire_model_curve_jet(t, y);
+            let inv = T::one() / n;
+            let inv_y = -n_y / (n * n);
+            let nv = n.val();
+            let nyv = n_y.val();
+            let inv_yy = (2.0 * nyv * nyv - nv * n_yy) / (nv * nv * nv);
+            return (inv, inv_y, inv_yy);
+        }
+        let sd_0_big_t = self.state_process.std_deviation(0.0, big_t);
+        if sd_0_big_t.val() <= 0.0 {
+            return (
+                T::one() / self.numeraire_model_curve_scalar(big_t, T::zero()),
+                T::zero(),
+                0.0,
+            );
+        }
+        let sd_0_t = self.state_process.std_deviation(0.0, t);
+        let sd_t_big_t = self.state_process.std_deviation(t, big_t - t);
+        let scale = sd_0_t / sd_0_big_t;
+        let scale_v2 = scale.val() * scale.val();
+        let base = y * sd_0_t;
+        let mut sum = T::zero();
+        let mut sum_y = T::zero();
+        let mut sum_yy = 0.0;
+        for (&xh, &wh) in self.gh_nodes.iter().zip(&self.gh_weights) {
+            let ya = (base + sd_t_big_t * xh) / sd_0_big_t;
+            let (num, num_y, num_yy) = self.numeraire_model_curve_jet(big_t, ya);
+            let wt = T::from_f64(wh);
+            sum += wt / num;
+            sum_y -= wt * num_y * scale / (num * num);
+            let nv = num.val();
+            let nyv = num_y.val();
+            sum_yy += wh * (2.0 * nyv * nyv - nv * num_yy) / (nv * nv * nv) * scale_v2;
+        }
+        (sum, sum_y, sum_yy)
+    }
+
     fn deflated_zerobond_grid(&self, t: f64, big_t: f64) -> Result<Vec<T>, MarkovFunctionalError> {
         let n_y = self.y_grid.len();
         let sd_0_t = self.state_process.std_deviation(0.0, t);
@@ -3344,6 +3431,54 @@ impl<T: Real> DatedMarkovFunctional<T> {
             (out.all_lanes_finite() && out.val() > 0.0)
                 .then_some(out)
                 .ok_or(MarkovFunctionalError::Numerical)
+        })
+    }
+
+    /// Exact `(P, dP/dy, d^2P/dy^2)` wrt standardized state `y` at scalar `y_val`.
+    pub(crate) fn zerobond_at_dates_jet_z<C: YieldTermStructure<T> + ?Sized>(
+        &self,
+        curve: &C,
+        curve_clock: &DayCounter,
+        obs_date: Date,
+        maturity_date: Date,
+        y_val: f64,
+    ) -> Result<(T, T, f64), MarkovFunctionalError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if maturity_date < obs_date || obs_date < self.reference_date {
+                return Err(MarkovFunctionalError::InvalidClock);
+            }
+            if maturity_date == obs_date {
+                return Ok((T::one(), T::zero(), 0.0));
+            }
+            let disc = CashflowDiscount::new(curve, curve_clock, self.reference_date)?;
+            if obs_date == self.reference_date {
+                return Ok((disc.at(maturity_date)?, T::zero(), 0.0));
+            }
+            let t = self.time_from_reference(obs_date)?;
+            let big_t = self.time_from_reference(maturity_date)?;
+            if (big_t - t).abs() <= 1e-15 {
+                let ratio_ext = disc.at(maturity_date)? / disc.at(obs_date)?;
+                let ratio_mod = self.model_curve_discount(big_t) / self.model_curve_discount(t);
+                return Ok((ratio_ext / ratio_mod, T::zero(), 0.0));
+            }
+            let y = T::from_f64(y_val);
+            let (def, def_y, def_yy) = self.deflated_zerobond_jet(t, big_t, y);
+            let (num, num_y, num_yy) = self.numeraire_model_curve_jet(t, y);
+            let zb_m = def * num;
+            let zb_m_y = def_y * num + def * num_y;
+            let zb_m_yy = def_yy * num.val() + 2.0 * def_y.val() * num_y.val() + def.val() * num_yy;
+            let ratio_ext = disc.at(maturity_date)? / disc.at(obs_date)?;
+            let ratio_mod = self.model_curve_discount(big_t) / self.model_curve_discount(t);
+            let adj = ratio_ext / ratio_mod;
+            let out = zb_m * adj;
+            let out_y = zb_m_y * adj;
+            let out_yy = zb_m_yy * adj.val();
+            (out.all_lanes_finite()
+                && out.val() > 0.0
+                && out_y.all_lanes_finite()
+                && out_yy.is_finite())
+            .then_some((out, out_y, out_yy))
+            .ok_or(MarkovFunctionalError::Numerical)
         })
     }
 

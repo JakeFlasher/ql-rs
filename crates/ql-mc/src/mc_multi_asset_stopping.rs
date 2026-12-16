@@ -513,6 +513,8 @@ pub struct AmericanBasketPolicy {
     pub coeffs: Vec<Vec<f64>>,
     /// Biased in-sample calibration value (diagnostic; out-of-sample valuation eliminates foresight bias).
     pub in_sample_price: f64,
+    /// Stage-1 in-sample continuation estimate at $t = 0$ prior to comparing with immediate exercise.
+    pub in_sample_continuation: f64,
 }
 
 impl AmericanBasketPolicy {
@@ -970,6 +972,7 @@ pub fn calibrate_mc_american_basket_policy(
         multi_indices,
         coeffs: vec![Vec::new(); n_steps],
         in_sample_price: 0.0,
+        in_sample_continuation: 0.0,
     };
 
     let n_basis = policy.basis_len();
@@ -1023,6 +1026,7 @@ pub fn calibrate_mc_american_basket_policy(
 
     let in_sample = cashflows.iter().sum::<f64>() * df_step / (n_cal as f64);
     let immediate = basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
+    policy.in_sample_continuation = in_sample;
     policy.in_sample_price = in_sample.max(immediate);
     Ok(policy)
 }
@@ -1110,6 +1114,26 @@ pub fn price_mc_american_basket_with_policy(
     let dt = spec.expiry / (n_steps as f64);
     let sqrt_dt = dt.sqrt();
     let corr_root = correlation_factor_matrix(&spec.correlation, spec.correlation_root)?;
+
+    let immediate = basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
+    if immediate > 0.0 && immediate >= policy.in_sample_continuation {
+        let (deltas, vegas, rho) = if spec.compute_greeks {
+            compute_dual_greeks_chunked(spec, policy)?
+        } else {
+            (Vec::new(), Vec::new(), 0.0)
+        };
+        return Ok(McAmericanBasketResult {
+            price: immediate,
+            std_error: 0.0,
+            in_sample_price: policy.in_sample_price,
+            early_exercise_probability: 1.0,
+            deltas,
+            vegas,
+            rho,
+            policy: policy.clone(),
+        });
+    }
+
     let times: Vec<f64> = (1..=n_steps)
         .map(|k| spec.expiry * (k as f64) / (n_steps as f64))
         .collect();
@@ -1131,7 +1155,6 @@ pub fn price_mc_american_basket_with_policy(
     let mut cur_s = vec![0.0; d];
     let mut basis_scratch = vec![0.0; policy.basis_len()];
 
-    let immediate = basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
     let mut acc = AntitheticAccumulator::new(antithetic);
     let mut exercised_count = 0usize;
 
@@ -1163,12 +1186,6 @@ pub fn price_mc_american_basket_with_policy(
                 path_pv = ex * dfs[n_steps];
                 exercised = ex > 0.0;
             }
-        }
-
-        if immediate > 0.0 && immediate > policy.in_sample_price && path_pv < immediate {
-            // Check t = 0 immediate exercise only when t = 0 intrinsic dominates continuation.
-            path_pv = immediate;
-            exercised = true;
         }
 
         acc.push(path_pv);
@@ -1205,146 +1222,160 @@ pub fn price_mc_american_basket_ad<T: Real>(
     spec: &McAmericanBasketAdSpec<T>,
     policy: &AmericanBasketPolicy,
 ) -> Result<T, MultiAssetMcError> {
-    let d = spec.spots.len();
-    if d == 0 {
-        return Err(MultiAssetMcError::InvalidInput(
-            "AD spots must be non-empty".into(),
-        ));
-    }
-    if spec.vols.len() != d {
-        return Err(MultiAssetMcError::DimensionMismatch {
-            expected: d,
-            actual: spec.vols.len(),
-            context: "AD vols",
-        });
-    }
-    if spec.divs.len() != d {
-        return Err(MultiAssetMcError::DimensionMismatch {
-            expected: d,
-            actual: spec.divs.len(),
-            context: "AD divs",
-        });
-    }
-    if policy.n_assets != d {
-        return Err(MultiAssetMcError::DimensionMismatch {
-            expected: d,
-            actual: policy.n_assets,
-            context: "AD policy n_assets",
-        });
-    }
-    if spec.n_steps == 0 {
-        return Err(MultiAssetMcError::InvalidInput(
-            "AD n_steps must be positive".into(),
-        ));
-    }
-    if policy.n_steps != spec.n_steps {
-        return Err(MultiAssetMcError::DimensionMismatch {
-            expected: spec.n_steps,
-            actual: policy.n_steps,
-            context: "AD policy n_steps",
-        });
-    }
-    if spec.correlation.len() != d {
-        return Err(MultiAssetMcError::DimensionMismatch {
-            expected: d,
-            actual: spec.correlation.len(),
-            context: "AD correlation",
-        });
-    }
-    if !spec.rate.all_lanes_finite()
-        || !spec.strike.all_lanes_finite()
-        || !spec.expiry.all_lanes_finite()
-        || spec
-            .spots
-            .iter()
-            .any(|s| !s.all_lanes_finite() || s.val() <= 0.0)
-        || spec
-            .vols
-            .iter()
-            .any(|v| !v.all_lanes_finite() || v.val() < 0.0)
-        || spec.divs.iter().any(|q| !q.all_lanes_finite())
-    {
-        return Err(MultiAssetMcError::InvalidInput(
-            "AD spots must be positive, vols non-negative, and all AD lanes finite".into(),
-        ));
-    }
-    validate_basket_payoff(&spec.payoff_kind, d)?;
-    let corr_root = correlation_factor_matrix(&spec.correlation, spec.correlation_root)?;
-    let n_steps = spec.n_steps;
-    let expiry_val = spec.expiry.val();
-    if expiry_val <= 0.0 || spec.n_valuation_paths == 0 {
-        return Err(MultiAssetMcError::InvalidInput(
-            "AD expiry and n_valuation_paths must be positive".into(),
-        ));
-    }
-
-    let times: Vec<f64> = (1..=n_steps)
-        .map(|k| expiry_val * (k as f64) / (n_steps as f64))
-        .collect();
-    let mut source = NormalPathSource::try_new(
-        spec.driver,
-        d,
-        times,
-        spec.valuation_seed,
-        spec.qmc_skip_paths,
-    )?;
-
-    let dt = spec.expiry / (n_steps as f64);
-    let sqrt_dt = dt.sqrt();
-    let drifts: Vec<T> = (0..d)
-        .map(|i| (spec.rate - spec.divs[i] - spec.vols[i] * spec.vols[i] * 0.5) * dt)
-        .collect();
-    let vol_sqrt_dts: Vec<T> = (0..d).map(|i| spec.vols[i] * sqrt_dt).collect();
-    let dfs: Vec<T> = (0..=n_steps)
-        .map(|j| (-spec.rate * dt * (j as f64)).exp())
-        .collect();
-
-    let immediate = basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
-    let immediate_dominates = immediate.val() > 0.0 && immediate.val() > policy.in_sample_price;
-
-    let mut z_buf = vec![0.0; n_steps * d];
-    let mut cur_s = vec![T::zero(); d];
-    let mut cur_primal = vec![0.0; d];
-    let mut basis_scratch = vec![0.0; policy.basis_len()];
-    let mut total = T::zero();
-
-    for _ in 0..spec.n_valuation_paths {
-        source.next_standard_normals(&mut z_buf)?;
-        cur_s.copy_from_slice(&spec.spots);
-        let mut path_pv = T::zero();
-
-        for j in 1..=n_steps {
-            let z_step = &z_buf[(j - 1) * d..j * d];
-            for i in 0..d {
-                let mut dz = 0.0;
-                for (col, &lij) in corr_root[i].iter().enumerate() {
-                    dz += lij * z_step[col];
-                }
-                cur_s[i] *= (drifts[i] + vol_sqrt_dts[i] * dz).exp();
-                cur_primal[i] = cur_s[i].val();
-            }
-            let ex_ad = basket_intrinsic_ad(&spec.payoff_kind, &cur_s, spec.strike, spec.is_call);
-            let ex_val = ex_ad.val();
-            if j < n_steps && ex_val > 0.0 {
-                if let Some(cont) =
-                    policy.continuation_value(j, &cur_primal, ex_val, &mut basis_scratch)
-                    && ex_val > cont
-                {
-                    path_pv = ex_ad * dfs[j];
-                    break;
-                }
-            } else if j == n_steps {
-                path_pv = ex_ad * dfs[n_steps];
-            }
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let d = spec.spots.len();
+        if d == 0 {
+            return Err(MultiAssetMcError::InvalidInput(
+                "AD spots must be non-empty".into(),
+            ));
+        }
+        if spec.vols.len() != d {
+            return Err(MultiAssetMcError::DimensionMismatch {
+                expected: d,
+                actual: spec.vols.len(),
+                context: "AD vols",
+            });
+        }
+        if spec.divs.len() != d {
+            return Err(MultiAssetMcError::DimensionMismatch {
+                expected: d,
+                actual: spec.divs.len(),
+                context: "AD divs",
+            });
+        }
+        if policy.n_assets != d {
+            return Err(MultiAssetMcError::DimensionMismatch {
+                expected: d,
+                actual: policy.n_assets,
+                context: "AD policy n_assets",
+            });
+        }
+        if spec.n_steps == 0 {
+            return Err(MultiAssetMcError::InvalidInput(
+                "AD n_steps must be positive".into(),
+            ));
+        }
+        if policy.n_steps != spec.n_steps {
+            return Err(MultiAssetMcError::DimensionMismatch {
+                expected: spec.n_steps,
+                actual: policy.n_steps,
+                context: "AD policy n_steps",
+            });
+        }
+        if spec.correlation.len() != d {
+            return Err(MultiAssetMcError::DimensionMismatch {
+                expected: d,
+                actual: spec.correlation.len(),
+                context: "AD correlation",
+            });
+        }
+        if !spec.rate.all_lanes_finite()
+            || !spec.strike.all_lanes_finite()
+            || !spec.expiry.all_lanes_finite()
+            || spec
+                .spots
+                .iter()
+                .any(|s| !s.all_lanes_finite() || s.val() <= 0.0)
+            || spec
+                .vols
+                .iter()
+                .any(|v| !v.all_lanes_finite() || v.val() < 0.0)
+            || spec.divs.iter().any(|q| !q.all_lanes_finite())
+        {
+            return Err(MultiAssetMcError::InvalidInput(
+                "AD spots must be positive, vols non-negative, and all AD lanes finite".into(),
+            ));
+        }
+        validate_basket_payoff(&spec.payoff_kind, d)?;
+        let corr_root = correlation_factor_matrix(&spec.correlation, spec.correlation_root)?;
+        let n_steps = spec.n_steps;
+        let expiry_val = spec.expiry.val();
+        if expiry_val <= 0.0 || spec.n_valuation_paths == 0 {
+            return Err(MultiAssetMcError::InvalidInput(
+                "AD expiry and n_valuation_paths must be positive".into(),
+            ));
         }
 
-        if immediate_dominates && path_pv.val() < immediate.val() {
-            path_pv = immediate;
+        let immediate =
+            basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
+        if immediate.val() > 0.0 && immediate.val() >= policy.in_sample_continuation {
+            if !immediate.all_lanes_finite() {
+                return Err(MultiAssetMcError::InvalidInput(
+                    "non-finite AD American basket valuation".into(),
+                ));
+            }
+            return Ok(immediate);
         }
-        total += path_pv;
-    }
 
-    Ok(total / (spec.n_valuation_paths as f64))
+        let times: Vec<f64> = (1..=n_steps)
+            .map(|k| expiry_val * (k as f64) / (n_steps as f64))
+            .collect();
+        let mut source = NormalPathSource::try_new(
+            spec.driver,
+            d,
+            times,
+            spec.valuation_seed,
+            spec.qmc_skip_paths,
+        )?;
+
+        let dt = spec.expiry / (n_steps as f64);
+        let sqrt_dt = dt.sqrt();
+        let drifts: Vec<T> = (0..d)
+            .map(|i| (spec.rate - spec.divs[i] - spec.vols[i] * spec.vols[i] * 0.5) * dt)
+            .collect();
+        let vol_sqrt_dts: Vec<T> = (0..d).map(|i| spec.vols[i] * sqrt_dt).collect();
+        let dfs: Vec<T> = (0..=n_steps)
+            .map(|j| (-spec.rate * dt * (j as f64)).exp())
+            .collect();
+
+        let mut z_buf = vec![0.0; n_steps * d];
+        let mut cur_s = vec![T::zero(); d];
+        let mut cur_primal = vec![0.0; d];
+        let mut basis_scratch = vec![0.0; policy.basis_len()];
+        let mut total = T::zero();
+
+        for _ in 0..spec.n_valuation_paths {
+            source.next_standard_normals(&mut z_buf)?;
+            cur_s.copy_from_slice(&spec.spots);
+            let mut path_pv = T::zero();
+
+            for j in 1..=n_steps {
+                let z_step = &z_buf[(j - 1) * d..j * d];
+                for i in 0..d {
+                    let mut dz = 0.0;
+                    for (col, &lij) in corr_root[i].iter().enumerate() {
+                        dz += lij * z_step[col];
+                    }
+                    cur_s[i] *= (drifts[i] + vol_sqrt_dts[i] * dz).exp();
+                    cur_primal[i] = cur_s[i].val();
+                }
+                let ex_ad =
+                    basket_intrinsic_ad(&spec.payoff_kind, &cur_s, spec.strike, spec.is_call);
+                let ex_val = ex_ad.val();
+                if j < n_steps && ex_val > 0.0 {
+                    if let Some(cont) =
+                        policy.continuation_value(j, &cur_primal, ex_val, &mut basis_scratch)
+                        && ex_val > cont
+                    {
+                        path_pv = ex_ad * dfs[j];
+                        break;
+                    }
+                } else if j == n_steps {
+                    path_pv = ex_ad * dfs[n_steps];
+                }
+            }
+
+            total += path_pv;
+        }
+
+        let out = total / (spec.n_valuation_paths as f64);
+        if !out.all_lanes_finite() {
+            return Err(MultiAssetMcError::InvalidInput(
+                "non-finite AD American basket valuation".into(),
+            ));
+        }
+        Ok(out)
+    })
 }
 
 fn compute_dual_greeks_chunked(

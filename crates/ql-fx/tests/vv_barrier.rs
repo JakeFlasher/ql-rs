@@ -313,3 +313,45 @@ fn small_vol_large_image_power_still_has_a_finite_limit() {
     near(v.survival_probability, 1., 1e-15);
     near(v.knock_out, v.parity_target, 3e-13);
 }
+
+#[test]
+fn vv_barrier_rolls_back_arena_tape_on_err() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+
+    let guard = TapeScope::guard();
+    let (s, k_lo, k_mid, k_hi, vol) = TapeScope::with_active(|t| {
+        let k = 1.1_f64;
+        (
+            t.input(1.1),
+            t.input(k.next_down()),
+            t.input(k),
+            t.input(k.next_up()),
+            t.input(0.15),
+        )
+    });
+    let tiny = FxVvAnchors::from_strikes(
+        s,
+        TapeVar::one(),
+        TapeVar::one(),
+        1.0,
+        [k_lo, k_mid, k_hi],
+        [vol; 3],
+    )
+    .unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    let res = price_fx_vv_barrier(
+        &tiny,
+        FxVvBarrier {
+            strike: k_mid,
+            barrier: TapeVar::from_f64(1.25),
+            direction: FxBarrierDirection::Up,
+            side: FxOptionSide::Call,
+            already_touched: false,
+            foreign_notional: 1.0,
+            external_vanilla: None,
+        },
+    );
+    assert!(matches!(res, Err(FxVvBarrierError::SingularHedge)));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

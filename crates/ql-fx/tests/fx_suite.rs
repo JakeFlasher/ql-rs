@@ -703,3 +703,97 @@ fn xccs_fractional_pillars_match_rebootstrap_and_unit_par_basis_dv01() {
         }
     }
 }
+
+#[test]
+fn vanna_volga_smile_degenerate_and_long_dated_em_regimes_are_finite() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_fx::{
+        CastagnaFullVannaVolgaHedgeSpec, FxSmileQuote, FxVannaVolgaSmile,
+        try_evaluate_castagna_full_vanna_volga_hedge_and_barrier,
+    };
+
+    // Zero ATM vol and zero expiry produce finite implied vol and option prices.
+    let zero_vol = FxVannaVolgaSmile::new(
+        1.10,
+        0.03,
+        0.02,
+        1.0,
+        FxSmileQuote {
+            atm_vol: 0.0,
+            rr_25d: 0.0,
+            bf_25d: 0.0,
+        },
+    );
+    assert_eq!(zero_vol.implied_vol(1.10), 0.0);
+    assert!(zero_vol.price_vanna_volga(1.10, true).is_finite());
+    assert!(zero_vol.implied_vol_and_strike_slope(1.10).0.is_finite());
+
+    let zero_exp = FxVannaVolgaSmile::new(
+        1.10,
+        0.03,
+        0.02,
+        0.0,
+        FxSmileQuote {
+            atm_vol: 0.12,
+            rr_25d: -0.01,
+            bf_25d: 0.005,
+        },
+    );
+    assert_eq!(zero_exp.implied_vol(1.10), 0.12);
+    assert!(zero_exp.price_vanna_volga(1.05, true).is_finite());
+
+    // r_for * T = ln(2) does not collapse pillars into 0/0 NaN.
+    let ln2_smile = FxVannaVolgaSmile::new(
+        1.10,
+        0.05,
+        2.0_f64.ln() / 5.0,
+        5.0,
+        FxSmileQuote {
+            atm_vol: 0.12,
+            rr_25d: 0.0,
+            bf_25d: 0.0,
+        },
+    );
+    assert!((ln2_smile.implied_vol(1.12) - 0.12).abs() < 1e-12);
+    assert!(ln2_smile.price_vanna_volga(1.12, true).is_finite());
+
+    // Long-dated high-rate EM FX (r_for * T >= ln(4)) stays finite and well-ordered.
+    let em_smile = FxVannaVolgaSmile::new(
+        1.10,
+        0.05,
+        0.15,
+        10.0,
+        FxSmileQuote {
+            atm_vol: 0.12,
+            rr_25d: -0.01,
+            bf_25d: 0.005,
+        },
+    );
+    assert!(em_smile.k1.is_finite() && em_smile.k1 > 0.0);
+    assert!(em_smile.k3.is_finite() && em_smile.k3 > em_smile.k2 && em_smile.k2 > em_smile.k1);
+    assert!(em_smile.implied_vol(1.10).is_finite());
+    assert!(em_smile.price_vanna_volga(1.10, true).is_finite());
+    assert!(em_smile.price_digital_cash_dom(1.10, true).is_finite());
+
+    // try_evaluate_castagna_full_vanna_volga_hedge_and_barrier rolls back tape on Err.
+    let guard = TapeScope::guard();
+    let spot = TapeScope::with_active(|t| t.input(1.10));
+    let before = TapeScope::with_active(|t| t.len());
+    let singular = CastagnaFullVannaVolgaHedgeSpec {
+        spot,
+        target_strike: TapeVar::from_f64(1.10),
+        knockout_barrier: TapeVar::from_f64(1.25),
+        r_dom: TapeVar::from_f64(0.03),
+        r_for: TapeVar::from_f64(100.0),
+        expiry: TapeVar::from_f64(10.0),
+        atm_vol: TapeVar::from_f64(0.15),
+        rr_25d: TapeVar::zero(),
+        bf_25d: TapeVar::zero(),
+        unwind_attenuation_factor: TapeVar::from_f64(0.5),
+        is_up_and_out: true,
+        is_call: true,
+    };
+    assert!(try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(&singular).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

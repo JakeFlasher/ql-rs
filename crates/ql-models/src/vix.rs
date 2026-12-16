@@ -5,18 +5,18 @@ pub fn replicate_cboe_vix_index<T: Real>(expiry: T, rate: T, forward: T, quotes:
     // grid.  Returning a zero quote for an unusable strip is preferable to
     // propagating NaNs through a larger calibration graph.
     if quotes.len() < 2
-        || !expiry.val().is_finite()
+        || !expiry.all_lanes_finite()
         || expiry.val() <= 0.0
-        || !forward.val().is_finite()
+        || !forward.all_lanes_finite()
         || forward.val() <= 0.0
-        || !rate.val().is_finite()
+        || !rate.all_lanes_finite()
     {
         return T::zero();
     }
     let mut q = quotes.to_vec();
     q.sort_by(|a, b| a.0.val().total_cmp(&b.0.val()));
     if q.iter()
-        .any(|(k, p)| !k.val().is_finite() || k.val() <= 0.0 || !p.val().is_finite())
+        .any(|(k, p)| !k.all_lanes_finite() || k.val() <= 0.0 || !p.all_lanes_finite())
     {
         return T::zero();
     }
@@ -107,14 +107,26 @@ pub fn heston_bates_vix_future_and_option_price<T: Real>(
     strike: T,
     discount_factor: T,
 ) -> VixOptionValuation<T> {
-    if !expiry.val().is_finite()
+    if !expiry.all_lanes_finite()
         || expiry.val() < 0.0
         || !vix_window.is_finite()
         || vix_window <= 0.0
-        || !strike.val().is_finite()
+        || !strike.all_lanes_finite()
         || strike.val() <= 0.0
-        || !discount_factor.val().is_finite()
+        || !discount_factor.all_lanes_finite()
         || discount_factor.val() < 0.0
+        || [
+            p.heston.v0,
+            p.heston.kappa,
+            p.heston.theta,
+            p.heston.sigma_v,
+            p.heston.rho,
+            p.lambda,
+            p.mu_j,
+            p.sigma_j,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
     {
         return VixOptionValuation {
             vix_future: T::zero(),

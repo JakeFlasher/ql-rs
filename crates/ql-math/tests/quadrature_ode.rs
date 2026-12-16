@@ -344,3 +344,67 @@ fn adaptive_runge_kutta_and_fractional_adams_match_analytical_and_quantlib() {
         "FractionalAdams system",
     );
 }
+
+#[test]
+fn double_exponential_scale_invariance_and_gauss_lobatto_min_budget() {
+    // tanh_sinh_integrate preserves linearity at 1e-25 scale with endpoint singularity.
+    let scale = 1e-25_f64;
+    let ts_small =
+        tanh_sinh_integrate(|x| scale * x.powf(-0.9), 0.0, 1.0, 1e-12, 8).unwrap() / scale;
+    assert_close(ts_small, 10.0, 1e-11, "tanh-sinh 1e-25 scale linearity");
+
+    // exp_sinh_integrate preserves full relative accuracy on small-magnitude tails.
+    let es_tail = exp_sinh_integrate(|x| (-x).exp(), 60.0, 1e-12, 8).unwrap();
+    let es_exact = (-60.0_f64).exp();
+    assert!(
+        ((es_tail - es_exact) / es_exact).abs() < 1e-11,
+        "exp-sinh tail at a=60: got {es_tail:e}, expected {es_exact:e}"
+    );
+
+    // Extreme-scale error estimates (1e-250 Dual2 and 1e+250 f64) must not underflow/overflow diff^2 / prev_diff.
+    let a_ad = Dual2::<1>::variable(2.0, 0);
+    let tiny_scale = 1e-250_f64;
+    let ts_tiny_ad =
+        tanh_sinh_integrate(|x| (a_ad * x).sqrt() * tiny_scale, 0.0, 1.0, 1e-12, 10).unwrap();
+    let expected_ts_val = (2.0 / 3.0) * 2.0_f64.sqrt() * tiny_scale;
+    let expected_ts_d1 = (1.0 / 3.0) * 2.0_f64.powf(-0.5) * tiny_scale;
+    let expected_ts_d2 = -(1.0 / 6.0) * 2.0_f64.powf(-1.5) * tiny_scale;
+    assert!(((ts_tiny_ad.val - expected_ts_val) / expected_ts_val).abs() < 1e-11);
+    assert!(((ts_tiny_ad.d1[0] - expected_ts_d1) / expected_ts_d1).abs() < 1e-11);
+    assert!(((ts_tiny_ad.d2[0][0] - expected_ts_d2) / expected_ts_d2).abs() < 1e-11);
+
+    let es_tiny_ad =
+        exp_sinh_integrate(|x| (-a_ad * x).exp() * tiny_scale, 0.0, 1e-12, 10).unwrap();
+    let expected_es_val = tiny_scale / 2.0;
+    let expected_es_d1 = -tiny_scale / 4.0;
+    let expected_es_d2 = tiny_scale / 4.0;
+    assert!(((es_tiny_ad.val - expected_es_val) / expected_es_val).abs() < 1e-11);
+    assert!(((es_tiny_ad.d1[0] - expected_es_d1) / expected_es_d1).abs() < 1e-11);
+    assert!(((es_tiny_ad.d2[0][0] - expected_es_d2) / expected_es_d2).abs() < 1e-11);
+
+    let huge_scale = 1e250_f64;
+    let ts_huge = tanh_sinh_integrate(|x| huge_scale * x.sqrt(), 0.0, 1.0, 1e-12, 10).unwrap();
+    let expected_ts_huge = (2.0 / 3.0) * huge_scale;
+    assert!(((ts_huge - expected_ts_huge) / expected_ts_huge).abs() < 1e-11);
+
+    let es_huge = exp_sinh_integrate(|x| huge_scale * (-x).exp(), 0.0, 1e-12, 10).unwrap();
+    assert!(((es_huge - huge_scale) / huge_scale).abs() < 1e-11);
+
+    // gauss_lobatto_integrate_with_options succeeds at max_evals = 15 when root panel converges.
+    let mut eval_count = 0usize;
+    let gl = ql_math::gauss_lobatto_integrate_with_options(
+        |x| {
+            eval_count += 1;
+            x * x
+        },
+        0.0,
+        1.0,
+        1e-12,
+        Some(1e-12),
+        true,
+        15,
+    )
+    .expect("root panel should converge within max_evals = 15");
+    assert_close(gl, 1.0 / 3.0, 1e-14, "gauss-lobatto max_evals=15");
+    assert!(eval_count <= 15, "used {eval_count} > 15 evaluations");
+}

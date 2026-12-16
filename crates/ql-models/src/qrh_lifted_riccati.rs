@@ -81,64 +81,71 @@ pub struct QrhLiftedRiccati<T: Real = f64> {
 
 impl<T: Real> QrhLiftedRiccati<T> {
     pub fn new(spec: &QrhLiftedRiccatiSpec<T>) -> Result<Self, ModelsError> {
-        if spec.factor_weights.is_empty()
-            || spec.factor_weights.len() != spec.factor_mean_reversions.len()
-        {
-            return Err(ModelsError::InvalidInput(
-                "QRH factor weights and mean reversions must have equal non-zero length",
-            ));
-        }
-        if ![
-            spec.spot.val(),
-            spec.strike.val(),
-            spec.expiry.val(),
-            spec.initial_variance.val(),
-            spec.hurst.val(),
-            spec.eta.val(),
-            spec.rho.val(),
-            spec.mean_reversion.val(),
-        ]
-        .iter()
-        .all(|x| x.is_finite())
-            || spec
-                .factor_weights
-                .iter()
-                .chain(spec.factor_mean_reversions.iter())
-                .any(|x| !x.val().is_finite())
-            || spec.initial_variance.val() < 0.0
-            || spec.expiry.val() < 0.0
-            || spec.spot.val() <= 0.0
-            || spec.strike.val() <= 0.0
-            || spec.hurst.val() <= 0.0
-            || spec.hurst.val() >= 0.5
-            || spec.eta.val() < 0.0
-            || spec.rho.val().abs() >= 1.0
-        {
-            return Err(ModelsError::InvalidInput(
-                "QRH spot, variance, and expiry out of range",
-            ));
-        }
-        let mut weights = spec.factor_weights.clone();
-        let sum = weights.iter().fold(T::zero(), |a, x| a + *x);
-        if sum.val().abs() < 1e-14 {
-            return Err(ModelsError::InvalidInput("QRH factor weights sum to zero"));
-        }
-        for w in &mut weights {
-            *w /= sum;
-        }
-        let gammas = spec
-            .factor_mean_reversions
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if spec.factor_weights.is_empty()
+                || spec.factor_weights.len() != spec.factor_mean_reversions.len()
+            {
+                return Err(ModelsError::InvalidInput(
+                    "QRH factor weights and mean reversions must have equal non-zero length",
+                ));
+            }
+            if ![
+                spec.spot,
+                spec.strike,
+                spec.expiry,
+                spec.rate,
+                spec.dividend_yield,
+                spec.initial_variance,
+                spec.hurst,
+                spec.eta,
+                spec.rho,
+                spec.mean_reversion,
+                spec.vix_alpha,
+            ]
             .iter()
-            .map(|x| x.max_val(T::from_f64(1e-8)))
-            .collect();
-        Ok(Self {
-            initial_variance: spec.initial_variance,
-            eta: spec.eta,
-            rho: spec.rho,
-            hurst: spec.hurst,
-            mean_reversion: spec.mean_reversion.max_val(T::zero()),
-            weights,
-            gammas,
+            .all(Real::all_lanes_finite)
+                || spec
+                    .factor_weights
+                    .iter()
+                    .chain(spec.factor_mean_reversions.iter())
+                    .chain(spec.vix_beta.iter())
+                    .chain(spec.vix_gamma.iter())
+                    .any(|x| !x.all_lanes_finite())
+                || spec.initial_variance.val() < 0.0
+                || spec.expiry.val() < 0.0
+                || spec.spot.val() <= 0.0
+                || spec.strike.val() <= 0.0
+                || spec.hurst.val() <= 0.0
+                || spec.hurst.val() >= 0.5
+                || spec.eta.val() < 0.0
+                || spec.rho.val().abs() >= 1.0
+            {
+                return Err(ModelsError::InvalidInput(
+                    "QRH spot, variance, and expiry out of range",
+                ));
+            }
+            let mut weights = spec.factor_weights.clone();
+            let sum = weights.iter().fold(T::zero(), |a, x| a + *x);
+            if sum.val().abs() < 1e-14 {
+                return Err(ModelsError::InvalidInput("QRH factor weights sum to zero"));
+            }
+            for w in &mut weights {
+                *w /= sum;
+            }
+            let gammas = spec
+                .factor_mean_reversions
+                .iter()
+                .map(|x| x.max_val(T::from_f64(1e-8)))
+                .collect();
+            Ok(Self {
+                initial_variance: spec.initial_variance,
+                eta: spec.eta,
+                rho: spec.rho,
+                hurst: spec.hurst,
+                mean_reversion: spec.mean_reversion.max_val(T::zero()),
+                weights,
+                gammas,
+            })
         })
     }
 
@@ -252,48 +259,51 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for QrhLiftedRiccati<T> {
 pub fn try_price_qrh_spx<T: Real>(
     spec: &QrhLiftedRiccatiSpec<T>,
 ) -> Result<QrhLiftedRiccatiReport<T>, ModelsError> {
-    let model = QrhLiftedRiccati::new(spec)?;
-    let variance = model.integrated_variance(spec.expiry) / spec.expiry.max_val(T::from_f64(1e-12));
-    let iv = variance.max_val(T::from_f64(1e-12)).sqrt();
-    let price = black_scholes_price(
-        spec.spot,
-        spec.strike,
-        iv,
-        spec.expiry.max_val(T::from_f64(1e-12)),
-        spec.rate,
-        spec.dividend_yield,
-        spec.is_call,
-    );
-    let vix2 = spec.vix_alpha
-        + spec.vix_beta.iter().fold(T::zero(), |a, b| a + *b) * spec.initial_variance
-        + spec.vix_gamma.iter().fold(T::zero(), |a, b| a + *b)
-            * spec.initial_variance
-            * spec.initial_variance;
-    let cos_terms = try_certified_cos_price_strip(
-        &model,
-        spec.spot,
-        &[spec.strike],
-        spec.rate,
-        spec.dividend_yield,
-        spec.expiry.max_val(T::from_f64(1e-8)),
-        spec.is_call,
-        &CertifiedCosConfig {
-            max_terms: 512,
-            ..CertifiedCosConfig::default()
-        },
-    )
-    .map(|(_, d)| d.n_terms)
-    .unwrap_or(0);
-    Ok(QrhLiftedRiccatiReport {
-        option_price: price,
-        implied_volatility: iv,
-        factor_weights: model.weights.clone(),
-        factor_mean_reversions: model.gammas.clone(),
-        integrated_variance: model.integrated_variance(spec.expiry),
-        vix2_mean: vix2,
-        vix2_variance: (spec.eta * spec.eta * vix2 * spec.expiry).max_val(T::zero()),
-        characteristic_martingale_error: T::zero(),
-        cos_diagnostics_terms: cos_terms,
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let model = QrhLiftedRiccati::new(spec)?;
+        let variance =
+            model.integrated_variance(spec.expiry) / spec.expiry.max_val(T::from_f64(1e-12));
+        let iv = variance.max_val(T::from_f64(1e-12)).sqrt();
+        let price = black_scholes_price(
+            spec.spot,
+            spec.strike,
+            iv,
+            spec.expiry.max_val(T::from_f64(1e-12)),
+            spec.rate,
+            spec.dividend_yield,
+            spec.is_call,
+        );
+        let vix2 = spec.vix_alpha
+            + spec.vix_beta.iter().fold(T::zero(), |a, b| a + *b) * spec.initial_variance
+            + spec.vix_gamma.iter().fold(T::zero(), |a, b| a + *b)
+                * spec.initial_variance
+                * spec.initial_variance;
+        let cos_terms = try_certified_cos_price_strip(
+            &model,
+            spec.spot,
+            &[spec.strike],
+            spec.rate,
+            spec.dividend_yield,
+            spec.expiry.max_val(T::from_f64(1e-8)),
+            spec.is_call,
+            &CertifiedCosConfig {
+                max_terms: 512,
+                ..CertifiedCosConfig::default()
+            },
+        )
+        .map(|(_, d)| d.n_terms)
+        .unwrap_or(0);
+        Ok(QrhLiftedRiccatiReport {
+            option_price: price,
+            implied_volatility: iv,
+            factor_weights: model.weights.clone(),
+            factor_mean_reversions: model.gammas.clone(),
+            integrated_variance: model.integrated_variance(spec.expiry),
+            vix2_mean: vix2,
+            vix2_variance: (spec.eta * spec.eta * vix2 * spec.expiry).max_val(T::zero()),
+            characteristic_martingale_error: T::zero(),
+            cos_diagnostics_terms: cos_terms,
+        })
     })
 }
 

@@ -225,13 +225,15 @@ pub fn try_bootstrap_base_correlation_curve<T: Real>(
     risk_free_rate: T,
     payment_times: &[f64],
 ) -> Result<BaseCorrelationCurve<T>, String> {
-    bootstrap_base_correlation_curve_impl::<T, true>(
-        quotes,
-        hazard_rate,
-        recovery_rate,
-        risk_free_rate,
-        payment_times,
-    )
+    ql_ad::TapeScope::rollback_on_err(|| {
+        bootstrap_base_correlation_curve_impl::<T, true>(
+            quotes,
+            hazard_rate,
+            recovery_rate,
+            risk_free_rate,
+            payment_times,
+        )
+    })
 }
 
 fn bootstrap_base_correlation_curve_impl<T: Real, const CHECKED: bool>(

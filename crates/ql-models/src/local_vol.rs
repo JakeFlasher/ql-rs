@@ -9,23 +9,29 @@ pub fn dupire_local_vol_from_total_variance_derivatives<T: Real>(
     w_y: T,
     w_yy: T,
 ) -> Result<T, &'static str> {
-    if [w, w_t, y, w_y, w_yy].iter().any(|x| !x.val().is_finite()) {
-        return Err("Dupire inputs must be finite");
-    }
-    if w.val() <= 0.0 || w_t.val() < 0.0 {
-        return Err("Dupire requires positive total variance and nonnegative time slope");
-    }
-    let denom = T::one() - y / w * w_y
-        + (T::from_f64(-0.25) - T::one() / w + y * y / (w * w)) * w_y * w_y * 0.25
-        + w_yy * 0.5;
-    if !denom.val().is_finite() || denom.val() <= 0.0 {
-        return Err("Dupire denominator must be finite and positive");
-    }
-    let variance = w_t / denom;
-    if !variance.val().is_finite() {
-        return Err("Dupire local variance must be finite");
-    }
-    Ok(variance.sqrt())
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if [w, w_t, y, w_y, w_yy].iter().any(|x| !x.all_lanes_finite()) {
+            return Err("Dupire inputs must be finite");
+        }
+        if w.val() <= 0.0 || w_t.val() < 0.0 {
+            return Err("Dupire requires positive total variance and nonnegative time slope");
+        }
+        let denom = T::one() - y / w * w_y
+            + (T::from_f64(-0.25) - T::one() / w + y * y / (w * w)) * w_y * w_y * 0.25
+            + w_yy * 0.5;
+        if !denom.all_lanes_finite() || denom.val() <= 0.0 {
+            return Err("Dupire denominator must be finite and positive");
+        }
+        let variance = w_t / denom;
+        if !variance.all_lanes_finite() {
+            return Err("Dupire local variance must be finite");
+        }
+        let lv = variance.sqrt();
+        if !lv.all_lanes_finite() {
+            return Err("Dupire local volatility must be finite");
+        }
+        Ok(lv)
+    })
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -97,7 +103,7 @@ pub fn solve_andreasen_huge_step<T: Real>(
 ) -> AndreasenHugeSliceResult<T> {
     let g = spec.n_grid.max(5);
     assert!(
-        spec.dt.val().is_finite() && spec.dt.val() >= 0.0,
+        spec.dt.all_lanes_finite() && spec.dt.val() >= 0.0,
         "Andreasen-Huge dt must be finite and nonnegative"
     );
     if let Some(prior) = prior_undiscounted_calls {
@@ -268,105 +274,113 @@ pub fn try_evaluate_zabr_smile<T: Real>(
     strike: T,
     expiry: T,
 ) -> Result<CheckedZabrSmileQuote<T>, &'static str> {
-    if [
-        forward, strike, expiry, p.alpha, p.beta, p.nu, p.rho, p.gamma,
-    ]
-    .iter()
-    .any(|x| !x.val().is_finite())
-        || forward.val() <= 0.0
-        || strike.val() <= 0.0
-        || expiry.val() < 0.0
-        || p.alpha.val() < 0.0
-        || p.nu.val() < 0.0
-        || p.rho.val().abs() >= 1.0
-    {
-        return Err("invalid ZABR inputs");
-    }
-    let (f, k, t, alpha) = (forward, strike, expiry, p.alpha);
-    let beta = p.beta;
-    let one_m_beta = T::one() - beta;
-    let f_mid = ((f.ln() + k.ln()) * 0.5).exp();
-    let log_fk = f.ln() - k.ln();
-    let f_mid_beta = (f_mid.ln() * beta).exp();
-    let f_mid_one_m_beta = f_mid / f_mid_beta;
-
-    // Exact CEV distance and divided difference, smooth at beta=1 and F=K.
-    let u = one_m_beta * log_fk * 0.5;
-    let sinh_over_u = sinhc(u);
-    let log_sinhc = sinhc(log_fk * 0.5);
-    let i_cev = f_mid_one_m_beta * log_fk * sinh_over_u;
-    let f_m_over_i = f_mid_beta * log_sinhc / sinh_over_u;
-    if alpha.val() == 0.0 {
-        if p.nu.val() != 0.0 {
-            return Err("ZABR zero-alpha stochastic-volatility expansion is singular");
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if [
+            forward, strike, expiry, p.alpha, p.beta, p.nu, p.rho, p.gamma,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
+            || forward.val() <= 0.0
+            || strike.val() <= 0.0
+            || expiry.val() < 0.0
+            || p.alpha.val() < 0.0
+            || p.nu.val() < 0.0
+            || p.rho.val().abs() >= 1.0
+        {
+            return Err("invalid ZABR inputs");
         }
-        // Right alpha derivative of the deterministic CEV limit, including
-        // mixed derivatives of its smooth divided-difference factor.
-        let normal_vol = alpha * f_m_over_i;
-        if !normal_vol.val().is_finite() {
+        let (f, k, t, alpha) = (forward, strike, expiry, p.alpha);
+        let beta = p.beta;
+        let one_m_beta = T::one() - beta;
+        let f_mid = ((f.ln() + k.ln()) * 0.5).exp();
+        let log_fk = f.ln() - k.ln();
+        let f_mid_beta = (f_mid.ln() * beta).exp();
+        let f_mid_one_m_beta = f_mid / f_mid_beta;
+
+        // Exact CEV distance and divided difference, smooth at beta=1 and F=K.
+        let u = one_m_beta * log_fk * 0.5;
+        let sinh_over_u = sinhc(u);
+        let log_sinhc = sinhc(log_fk * 0.5);
+        let i_cev = f_mid_one_m_beta * log_fk * sinh_over_u;
+        let f_m_over_i = f_mid_beta * log_sinhc / sinh_over_u;
+        if alpha.val() == 0.0 {
+            if p.nu.val() != 0.0 {
+                return Err("ZABR zero-alpha stochastic-volatility expansion is singular");
+            }
+            // Right alpha derivative of the deterministic CEV limit, including
+            // mixed derivatives of its smooth divided-difference factor.
+            let normal_vol = alpha * f_m_over_i;
+            if !normal_vol.all_lanes_finite() {
+                return Err("invalid ZABR normal-volatility expansion");
+            }
+            let call_price = ql_vol::bachelier_price(f, k, normal_vol, t, T::one(), true);
+            if !call_price.all_lanes_finite() {
+                return Err("non-finite ZABR normal call price");
+            }
+            return Ok(CheckedZabrSmileQuote {
+                normal_vol,
+                black_vol: None,
+                call_price,
+            });
+        }
+        let alpha_gm1 = (alpha.ln() * (p.gamma - T::one())).exp();
+        let alpha_gm2 = alpha_gm1 / alpha;
+
+        let y = alpha_gm2 * i_cev;
+        let nu_tilde = (T::from_f64(2.0) - p.gamma) * p.nu * alpha_gm1;
+        let z = nu_tilde * y;
+        let y_over_x = ql_vol::normal_sabr::sabr_z_over_chi(z, p.rho);
+        let sig_atm_n = alpha * f_mid_beta;
+        let time_corr = T::one()
+            + (beta * (beta - T::from_f64(2.0)) * sig_atm_n * sig_atm_n / (f_mid * f_mid * 24.0)
+                + p.rho * beta * alpha * nu_tilde / (f_mid_one_m_beta * 4.0)
+                + (T::from_f64(2.0) - p.rho * p.rho * 3.0) * nu_tilde * nu_tilde / 24.0)
+                * t;
+        let normal_vol = alpha * f_m_over_i * y_over_x * time_corr;
+        if !normal_vol.all_lanes_finite() || normal_vol.val() < 0.0 {
             return Err("invalid ZABR normal-volatility expansion");
         }
-        return Ok(CheckedZabrSmileQuote {
-            normal_vol,
-            black_vol: None,
-            call_price: ql_vol::bachelier_price(f, k, normal_vol, t, T::one(), true),
-        });
-    }
-    let alpha_gm1 = (alpha.ln() * (p.gamma - T::one())).exp();
-    let alpha_gm2 = alpha_gm1 / alpha;
-
-    let y = alpha_gm2 * i_cev;
-    let nu_tilde = (T::from_f64(2.0) - p.gamma) * p.nu * alpha_gm1;
-    let z = nu_tilde * y;
-    let y_over_x = ql_vol::normal_sabr::sabr_z_over_chi(z, p.rho);
-    let sig_atm_n = alpha * f_mid_beta;
-    let time_corr = T::one()
-        + (beta * (beta - T::from_f64(2.0)) * sig_atm_n * sig_atm_n / (f_mid * f_mid * 24.0)
-            + p.rho * beta * alpha * nu_tilde / (f_mid_one_m_beta * 4.0)
-            + (T::from_f64(2.0) - p.rho * p.rho * 3.0) * nu_tilde * nu_tilde / 24.0)
-            * t;
-    let normal_vol = alpha * f_m_over_i * y_over_x * time_corr;
-    if !normal_vol.val().is_finite() || normal_vol.val() < 0.0 {
-        return Err("invalid ZABR normal-volatility expansion");
-    }
-    let call_price = ql_vol::bachelier_price(forward, k, normal_vol, t, T::one(), true);
-    if !call_price.val().is_finite() {
-        return Err("non-finite ZABR normal call price");
-    }
-    let intrinsic = (f.val() - k.val()).max(0.0);
-    let black_vol = if t.val() > 0.0 && call_price.val() > intrinsic && call_price.val() < f.val() {
-        // Check the scalar inversion/vega before the generic IFT primitive,
-        // whose legacy singular-Jacobian behavior would drop parameter jets.
-        let sigma = ql_vol::implied_black_vol(f.val(), k.val(), t.val(), call_price.val(), true)
-            .map_err(|_| "ZABR equivalent Black IV inversion failed")?;
-        let st = sigma * t.val().sqrt();
-        let d1 = (log_fk.val() + 0.5 * st * st) / st;
-        let vega = f.val() * d1.norm_pdf() * t.val().sqrt();
-        if sigma.is_finite() && sigma > 0.0 && vega.is_finite() && vega > 1e-14 {
-            let iv0 = sigma;
-            let (_, _, _, vega_t, _, _, _, volga_t) =
-                ql_vol::black76_greeks(f, k, T::from_f64(iv0), t, T::one(), true);
-            let iv = ql_ad::ift_lift_1d(
-                iv0,
-                |v| ql_vol::black76_undiscounted(f, k, v, t, true) - call_price,
-                vega_t,
-                volga_t.val(),
-            );
-            if !iv.val().is_finite() || iv.val() <= 0.0 {
-                return Err("non-finite ZABR equivalent Black IV");
-            }
-            Some(iv)
-        } else {
-            None
+        let call_price = ql_vol::bachelier_price(forward, k, normal_vol, t, T::one(), true);
+        if !call_price.all_lanes_finite() {
+            return Err("non-finite ZABR normal call price");
         }
-    } else {
-        None
-    };
+        let intrinsic = (f.val() - k.val()).max(0.0);
+        let black_vol =
+            if t.val() > 0.0 && call_price.val() > intrinsic && call_price.val() < f.val() {
+                // Check the scalar inversion/vega before the generic IFT primitive,
+                // whose legacy singular-Jacobian behavior would drop parameter jets.
+                let sigma =
+                    ql_vol::implied_black_vol(f.val(), k.val(), t.val(), call_price.val(), true)
+                        .map_err(|_| "ZABR equivalent Black IV inversion failed")?;
+                let st = sigma * t.val().sqrt();
+                let d1 = (log_fk.val() + 0.5 * st * st) / st;
+                let vega = f.val() * d1.norm_pdf() * t.val().sqrt();
+                if sigma.is_finite() && sigma > 0.0 && vega.is_finite() && vega > 1e-14 {
+                    let iv0 = sigma;
+                    let (_, _, _, vega_t, _, _, _, volga_t) =
+                        ql_vol::black76_greeks(f, k, T::from_f64(iv0), t, T::one(), true);
+                    let iv = ql_ad::ift_lift_1d(
+                        iv0,
+                        |v| ql_vol::black76_undiscounted(f, k, v, t, true) - call_price,
+                        vega_t,
+                        volga_t.val(),
+                    );
+                    if !iv.all_lanes_finite() || iv.val() <= 0.0 {
+                        return Err("non-finite ZABR equivalent Black IV");
+                    }
+                    Some(iv)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
-    Ok(CheckedZabrSmileQuote {
-        normal_vol,
-        black_vol,
-        call_price,
+        Ok(CheckedZabrSmileQuote {
+            normal_vol,
+            black_vol,
+            call_price,
+        })
     })
 }
 

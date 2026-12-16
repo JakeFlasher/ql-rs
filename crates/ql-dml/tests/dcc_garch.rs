@@ -65,3 +65,23 @@ fn dcc_rejects_bad_contracts() {
         Err(DccGarchError::RaggedReturns)
     );
 }
+
+#[test]
+fn dcc_garch_preserves_unconditional_variance_at_t0() {
+    let s = DccGarchSpec {
+        returns: vec![vec![0.01, 0.02], vec![0.01, 0.02]],
+        omega: vec![1e-4, 1e-4],
+        alpha: vec![0.25, 0.25],
+        beta: vec![0.70, 0.70],
+        dcc_alpha: 0.04,
+        dcc_beta: 0.92,
+        portfolio_weights: vec![0.5, 0.5],
+    };
+    let r = try_evaluate_dcc_garch(&s).unwrap();
+    // h_bar = 1e-4 / 0.05 = 0.0020; e_0 = e_1 = 0 => h_1 = omega + beta * h_bar = 0.0015,
+    // h_2 = omega + beta * h_1 = 0.00115.
+    for i in 0..2 {
+        assert!((r.last_variances[i] - 0.0015).abs() < 1e-15);
+        assert!((r.forecast_variances[i] - 0.00115).abs() < 1e-15);
+    }
+}

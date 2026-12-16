@@ -559,6 +559,44 @@ impl<T: Real> DatedGsrModel<T> {
         Ok(self.zerobond_standardized(p0_t, p0_big_t, t, big_t, z))
     }
 
+    /// Exact `(P, dP/dz, d^2P/dz^2)` wrt standardized state `z` at scalar `z_val`
+    /// (`P` and `dP/dz` in `T` preserve exact mixed parameter derivatives for 2nd-order IFT).
+    pub(crate) fn zerobond_at_dates_jet_z<C: YieldTermStructure<T> + ?Sized>(
+        &self,
+        curve: &C,
+        curve_clock: &DayCounter,
+        obs_date: Date,
+        maturity_date: Date,
+        z_val: f64,
+    ) -> Result<(T, T, f64), DatedGsrError> {
+        if maturity_date < obs_date || obs_date < self.reference_date {
+            return Err(DatedGsrError::InvalidClock);
+        }
+        if maturity_date == obs_date {
+            return Ok((T::one(), T::zero(), 0.0));
+        }
+        let disc = CashflowDiscount::new(curve, curve_clock, self.reference_date)?;
+        let p0_t = disc.at(obs_date)?;
+        let p0_big_t = disc.at(maturity_date)?;
+        let t = self.time_from_reference(obs_date)?;
+        let big_t = self.time_from_reference(maturity_date)?;
+        if big_t < t {
+            return Err(DatedGsrError::InvalidClock);
+        }
+        let zb = self.zerobond_standardized(p0_t, p0_big_t, t, big_t, T::from_f64(z_val));
+        if big_t <= t || t <= 0.0 {
+            return Ok((zb, T::zero(), 0.0));
+        }
+        let y_t = self.state_variance(t);
+        if y_t.val() <= 0.0 {
+            return Ok((zb, T::zero(), 0.0));
+        }
+        let k = -self.g_factor(t, big_t) * y_t.sqrt();
+        let d1 = k * zb;
+        let d2 = k.val() * k.val() * zb.val();
+        Ok((zb, d1, d2))
+    }
+
     /// Conditional IBOR forward rate at `obs_date` for `fixing_date` and standardized state `z`,
     /// matching QuantLib `Gaussian1dModel::forwardRate`.
     pub fn ibor_forward_rate<F: YieldTermStructure<T> + ?Sized>(
@@ -1768,161 +1806,165 @@ pub fn calibrate_dated_gsr_volatilities_ad<T: Real>(
     forward_measure_time: Option<f64>,
     objective: HwFitObjective,
 ) -> Result<(DatedGsrModel<T>, Vec<GsrFitRow<T>>), DatedGsrError> {
-    let k_count = helpers.len();
-    if k_count == 0 {
-        return Err(DatedGsrError::InvalidHelper);
-    }
-    for w in helpers.windows(2) {
-        if w[0].expiry >= w[1].expiry || w[0].model_expiry >= w[1].model_expiry {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let k_count = helpers.len();
+        if k_count == 0 {
             return Err(DatedGsrError::InvalidHelper);
         }
-    }
-    let owned_steps: Vec<Date>;
-    let steps: &[Date] = match step_dates {
-        Some(s) => {
-            if s.len() + 1 != k_count {
+        for w in helpers.windows(2) {
+            if w[0].expiry >= w[1].expiry || w[0].model_expiry >= w[1].model_expiry {
+                return Err(DatedGsrError::InvalidHelper);
+            }
+        }
+        let owned_steps: Vec<Date>;
+        let steps: &[Date] = match step_dates {
+            Some(s) => {
+                if s.len() + 1 != k_count {
+                    return Err(DatedGsrError::InvalidParameters);
+                }
+                s
+            }
+            None => {
+                owned_steps = helpers[..k_count - 1].iter().map(|h| h.expiry).collect();
+                &owned_steps
+            }
+        };
+        if (reversions.len() != 1 && reversions.len() != k_count)
+            || reversions.iter().any(|r| !r.all_lanes_finite())
+        {
+            return Err(DatedGsrError::InvalidParameters);
+        }
+
+        // Validate that helper i's expiry lies strictly after step i-1 and on/before step i (for i < k-1).
+        let mut step_times = Vec::with_capacity(steps.len());
+        for (idx, &d) in steps.iter().enumerate() {
+            if d <= reference_date || (idx > 0 && d <= steps[idx - 1]) {
                 return Err(DatedGsrError::InvalidParameters);
             }
-            s
+            let tau = model_clock.year_fraction(reference_date, d, None, None);
+            if !tau.is_finite() || tau <= 0. || (idx > 0 && tau <= step_times[idx - 1]) {
+                return Err(DatedGsrError::InvalidParameters);
+            }
+            step_times.push(tau);
         }
-        None => {
-            owned_steps = helpers[..k_count - 1].iter().map(|h| h.expiry).collect();
-            &owned_steps
+        for i in 0..k_count {
+            let lo = if i == 0 { 0.0 } else { step_times[i - 1] };
+            let hi = step_times.get(i).copied().unwrap_or(f64::INFINITY);
+            if helpers[i].model_expiry <= lo || helpers[i].model_expiry > hi {
+                return Err(DatedGsrError::InvalidParameters);
+            }
         }
-    };
-    if (reversions.len() != 1 && reversions.len() != k_count)
-        || reversions.iter().any(|r| !r.all_lanes_finite())
-    {
-        return Err(DatedGsrError::InvalidParameters);
-    }
 
-    // Validate that helper i's expiry lies strictly after step i-1 and on/before step i (for i < k-1).
-    let mut step_times = Vec::with_capacity(steps.len());
-    for (idx, &d) in steps.iter().enumerate() {
-        if d <= reference_date || (idx > 0 && d <= steps[idx - 1]) {
+        let max_end_time = helpers
+            .iter()
+            .map(|h| model_clock.year_fraction(reference_date, h.end, None, None))
+            .fold(0.0_f64, f64::max);
+        let t_star = forward_measure_time.unwrap_or_else(|| (max_end_time + 1.0).max(60.0));
+        if !t_star.is_finite()
+            || t_star <= 0.0
+            || step_times.last().is_some_and(|&last| t_star < last)
+        {
             return Err(DatedGsrError::InvalidParameters);
         }
-        let tau = model_clock.year_fraction(reference_date, d, None, None);
-        if !tau.is_finite() || tau <= 0. || (idx > 0 && tau <= step_times[idx - 1]) {
-            return Err(DatedGsrError::InvalidParameters);
-        }
-        step_times.push(tau);
-    }
-    for i in 0..k_count {
-        let lo = if i == 0 { 0.0 } else { step_times[i - 1] };
-        let hi = step_times.get(i).copied().unwrap_or(f64::INFINITY);
-        if helpers[i].model_expiry <= lo || helpers[i].model_expiry > hi {
-            return Err(DatedGsrError::InvalidParameters);
-        }
-    }
 
-    let max_end_time = helpers
-        .iter()
-        .map(|h| model_clock.year_fraction(reference_date, h.end, None, None))
-        .fold(0.0_f64, f64::max);
-    let t_star = forward_measure_time.unwrap_or_else(|| (max_end_time + 1.0).max(60.0));
-    if !t_star.is_finite() || t_star <= 0.0 || step_times.last().is_some_and(|&last| t_star < last)
-    {
-        return Err(DatedGsrError::InvalidParameters);
-    }
+        let revs_f64: Vec<f64> = reversions.iter().map(|r| r.val()).collect();
+        let mut calibrated_vols: Vec<T> = Vec::with_capacity(k_count);
 
-    let revs_f64: Vec<f64> = reversions.iter().map(|r| r.val()).collect();
-    let mut calibrated_vols: Vec<T> = Vec::with_capacity(k_count);
-
-    for (i, h) in helpers.iter().enumerate() {
-        let h_f64 = h.to_primal();
-        let mut prior_f64: Vec<f64> = calibrated_vols.iter().map(|v| v.val()).collect();
-        let sigma_star = solve_step_sigma_primal(
-            i,
-            &h_f64,
-            reference_date,
-            &model_clock,
-            steps,
-            &revs_f64,
-            t_star,
-            &prior_f64,
-            objective,
-        )?;
-
-        // Compute scalar first and second derivatives wrt sigma_i using Dual2<1> for exact IFT lift.
-        prior_f64.resize(k_count, sigma_star);
-        let m_d2 = build_gsr_with_seeded_vol(
-            reference_date,
-            &model_clock,
-            steps,
-            &prior_f64,
-            &revs_f64,
-            t_star,
-            Some((i, Dual2::<1>::variable(sigma_star, 0))),
-        )?;
-        let h_d2 = h_f64.lift_with_vol(Dual2::<1>::from_value(h_f64.volatility))?;
-        let r_d2 = h_d2.residual(&m_d2, objective)?;
-        let f_xx = r_d2.d2[0][0];
-
-        let prior_snapshot = calibrated_vols.clone();
-        let eval_res = |s_cand: T| -> T {
-            let mut vols_t = Vec::with_capacity(k_count);
-            vols_t.extend_from_slice(&prior_snapshot[..i]);
-            vols_t.resize(k_count, s_cand);
-            let Ok(m_t) = DatedGsrModel::new(
+        for (i, h) in helpers.iter().enumerate() {
+            let h_f64 = h.to_primal();
+            let mut prior_f64: Vec<f64> = calibrated_vols.iter().map(|v| v.val()).collect();
+            let sigma_star = solve_step_sigma_primal(
+                i,
+                &h_f64,
                 reference_date,
-                model_clock.clone(),
-                steps.to_vec(),
-                vols_t,
-                reversions.to_vec(),
+                &model_clock,
+                steps,
+                &revs_f64,
                 t_star,
-            ) else {
-                return T::from_f64(f64::NAN);
+                &prior_f64,
+                objective,
+            )?;
+
+            // Compute scalar first and second derivatives wrt sigma_i using Dual2<1> for exact IFT lift.
+            prior_f64.resize(k_count, sigma_star);
+            let m_d2 = build_gsr_with_seeded_vol(
+                reference_date,
+                &model_clock,
+                steps,
+                &prior_f64,
+                &revs_f64,
+                t_star,
+                Some((i, Dual2::<1>::variable(sigma_star, 0))),
+            )?;
+            let h_d2 = h_f64.lift_with_vol(Dual2::<1>::from_value(h_f64.volatility))?;
+            let r_d2 = h_d2.residual(&m_d2, objective)?;
+            let f_xx = r_d2.d2[0][0];
+
+            let prior_snapshot = calibrated_vols.clone();
+            let eval_res = |s_cand: T| -> T {
+                let mut vols_t = Vec::with_capacity(k_count);
+                vols_t.extend_from_slice(&prior_snapshot[..i]);
+                vols_t.resize(k_count, s_cand);
+                let Ok(m_t) = DatedGsrModel::new(
+                    reference_date,
+                    model_clock.clone(),
+                    steps.to_vec(),
+                    vols_t,
+                    reversions.to_vec(),
+                    t_star,
+                ) else {
+                    return T::from_f64(f64::NAN);
+                };
+                h.residual(&m_t, objective)
+                    .unwrap_or_else(|_| T::from_f64(f64::NAN))
             };
-            h.residual(&m_t, objective)
-                .unwrap_or_else(|_| T::from_f64(f64::NAN))
-        };
-        let f_x = if T::needs_second_order() {
-            let fd_fx = if sigma_star > 1e-9 {
-                let h_fd = (1e-6 * sigma_star).min(0.25 * sigma_star);
-                (eval_res(T::from_f64(sigma_star + h_fd))
-                    - eval_res(T::from_f64(sigma_star - h_fd)))
-                    / (2.0 * h_fd)
+            let f_x = if T::needs_second_order() {
+                let fd_fx = if sigma_star > 1e-9 {
+                    let h_fd = (1e-6 * sigma_star).min(0.25 * sigma_star);
+                    (eval_res(T::from_f64(sigma_star + h_fd))
+                        - eval_res(T::from_f64(sigma_star - h_fd)))
+                        / (2.0 * h_fd)
+                } else {
+                    let h_fd = 1e-8;
+                    (eval_res(T::from_f64(sigma_star + h_fd)) - eval_res(T::from_f64(sigma_star)))
+                        / h_fd
+                };
+                T::from_f64(r_d2.d1[0]) + (fd_fx - T::from_f64(fd_fx.val()))
             } else {
-                let h_fd = 1e-8;
-                (eval_res(T::from_f64(sigma_star + h_fd)) - eval_res(T::from_f64(sigma_star)))
-                    / h_fd
+                T::from_f64(r_d2.d1[0])
             };
-            T::from_f64(r_d2.d1[0]) + (fd_fx - T::from_f64(fd_fx.val()))
-        } else {
-            T::from_f64(r_d2.d1[0])
-        };
-        let sigma_lifted = try_ift_lift_1d(sigma_star, eval_res, f_x, f_xx)
-            .map_err(|_| DatedGsrError::Numerical)?;
+            let sigma_lifted = try_ift_lift_1d(sigma_star, eval_res, f_x, f_xx)
+                .map_err(|_| DatedGsrError::Numerical)?;
 
-        calibrated_vols.push(sigma_lifted);
-    }
+            calibrated_vols.push(sigma_lifted);
+        }
 
-    let model = DatedGsrModel::new(
-        reference_date,
-        model_clock,
-        steps.to_vec(),
-        calibrated_vols.clone(),
-        reversions.to_vec(),
-        t_star,
-    )?;
+        let model = DatedGsrModel::new(
+            reference_date,
+            model_clock,
+            steps.to_vec(),
+            calibrated_vols.clone(),
+            reversions.to_vec(),
+            t_star,
+        )?;
 
-    let mut rows = Vec::with_capacity(k_count);
-    for (i, h) in helpers.iter().enumerate() {
-        let mv = h.model_value(&model)?;
-        let iv = h.implied_volatility(mv)?;
-        let res = h.residual(&model, objective)?;
-        rows.push(GsrFitRow {
-            expiry: h.expiry,
-            step_volatility: calibrated_vols[i],
-            market_value: h.market_value,
-            model_value: mv,
-            model_implied_vol: iv,
-            residual: res,
-        });
-    }
+        let mut rows = Vec::with_capacity(k_count);
+        for (i, h) in helpers.iter().enumerate() {
+            let mv = h.model_value(&model)?;
+            let iv = h.implied_volatility(mv)?;
+            let res = h.residual(&model, objective)?;
+            rows.push(GsrFitRow {
+                expiry: h.expiry,
+                step_volatility: calibrated_vols[i],
+                market_value: h.market_value,
+                model_value: mv,
+                model_implied_vol: iv,
+                residual: res,
+            });
+        }
 
-    Ok((model, rows))
+        Ok((model, rows))
+    })
 }
 
 /// Iterative step-volatility calibration of [`DatedGsrModel<f64>`] matching European swaptions

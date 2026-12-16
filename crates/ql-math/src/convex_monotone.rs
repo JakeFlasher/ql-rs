@@ -105,7 +105,7 @@ impl<T: Real> LeafSectionHelper<T> {
             let f_next = g_next + f_average;
             let reqd_shift = (eta4 * f_prev + (T::one() - eta4) * f_next) / 3.0 - f_average;
             let shifted_avg = f_average + reqd_shift;
-            if shifted_avg.val().abs() > 1e-15 {
+            if shifted_avg.val().abs() > 1e-15 * f_average.val().abs().max(f64::MIN_POSITIVE) {
                 let reqd_period = reqd_shift * x_scaling / shifted_avg;
                 let x_adjust = T::from_f64(x_scaling) - reqd_period;
                 let x_ratio = x_adjust / x_scaling;
@@ -195,7 +195,7 @@ impl<T: Real> LeafSectionHelper<T> {
                     prod.sqrt()
                 };
                 let av_root = (f_prev + f_next - sqrt_prod) / 3.0;
-                if av_root.val().abs() > 1e-15 {
+                if av_root.val().abs() > 1e-15 * f_average.val().abs().max(f64::MIN_POSITIVE) {
                     let x_ratio = f_average / av_root;
                     if x_ratio.val() > 0.0 {
                         x_scaling *= x_ratio;
@@ -802,6 +802,7 @@ impl<T: Real> ConvexMonotoneInterpolator<T> {
                 let g_next = f[i] - ys[i];
                 let gp = g_prev.val();
                 let gn = g_next.val();
+                let flat_tol = 1.0e-14 * ys[i].val().abs().max(f64::MIN_POSITIVE);
 
                 let section = if force_positive && ys[i].val() == 0.0 {
                     SectionHelper::Single(LeafSectionHelper::EverywhereConstant {
@@ -809,7 +810,7 @@ impl<T: Real> ConvexMonotoneInterpolator<T> {
                         prev_primitive: primitive,
                         x_prev: xs[i - 1],
                     })
-                } else if gp.abs() < 1.0e-14 && gn.abs() < 1.0e-14 {
+                } else if gp.abs() <= flat_tol && gn.abs() <= flat_tol {
                     if g_prev.has_nonzero_derivative_lanes()
                         || g_next.has_nonzero_derivative_lanes()
                     {

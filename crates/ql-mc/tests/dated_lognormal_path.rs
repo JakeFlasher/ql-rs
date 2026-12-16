@@ -2077,3 +2077,582 @@ fn two_asset_log_barrier_probabilities_reductions_duality_and_iyengar_metzler_su
         Err(EquityPathError::Numerical)
     );
 }
+
+#[test]
+fn wedge_degenerate_correlation_frechet_bounds_subnormal_corners_and_stratified_qmc_overlap() {
+    let t = origin();
+    let end = t.add_days(360);
+    let (a0, a1) = (index("W0"), index("W1"));
+    let fund = D::new(t, DC::Act360, vec![(end, 1.0)]).unwrap();
+    let v_unit = V::new(t, DC::Act360, vec![(end, 1.0)]).unwrap();
+
+    // Helper building a 1-step unit-variance market where at z_shocks = [0, 0] the endpoint
+    // Down-barrier clearances equal (h0_a, h1_a) at t = 0 and (h0_b, h1_b) at t = 1.
+    let eval_clearances = |h0_a: f64, h1_a: f64, h0_b: f64, h1_b: f64, rho: f64| {
+        let dx0 = h0_b - h0_a;
+        let dx1 = h1_b - h1_a;
+        let c0 = D::from_log_discounts(t, DC::Act360, vec![(end, 0.5 + dx0)]).unwrap();
+        let c1 = D::from_log_discounts(t, DC::Act360, vec![(end, 0.5 + dx1)]).unwrap();
+        let cov = [(end, vec![vec![1.0, rho], vec![rho, 1.0]])];
+        let p = DatedLognormalPath::new(
+            t,
+            &[end],
+            &fund,
+            &[asset(&a0, &c0, &v_unit), asset(&a1, &c1, &v_unit)],
+            EquityCovariance::Integrated(&cov),
+            CorrelationRootKind::Spectral,
+        )
+        .unwrap();
+        let mut r = [0.0; 2];
+        let sc = p.scenario(&[0.0, 0.0], &mut r).unwrap();
+        let s0 = sc
+            .log_barrier_probabilities(0..1, 0, EquityBarrierDirection::Down, -h0_a)
+            .unwrap();
+        let s1 = sc
+            .log_barrier_probabilities(0..1, 1, EquityBarrierDirection::Down, -h1_a)
+            .unwrap();
+        let joint = sc
+            .two_asset_log_barrier_probabilities(
+                0..1,
+                [0, 1],
+                [EquityBarrierDirection::Down, EquityBarrierDirection::Down],
+                [-h0_a, -h1_a],
+            )
+            .unwrap();
+        (s0, s1, joint)
+    };
+
+    // 1. Anti-correlated rho = -1 vs rho = -1 + 1e-9 continuity & Fréchet bounds on unequal widths.
+    for (h0_a, h1_a, h0_b, h1_b) in [
+        (3.0, 1.0, 0.5, 0.5),
+        (1.0, 1e-12, 1.5, 1.5),
+        (0.8, 1.2, 1.4, 0.6),
+    ] {
+        let (s0, s1, j_exact) = eval_clearances(h0_a, h1_a, h0_b, h1_b, -1.0);
+        let (_, _, j_near) = eval_clearances(h0_a, h1_a, h0_b, h1_b, -1.0 + 1e-9);
+        assert!(j_exact.survival.is_finite() && j_exact.hit.is_finite());
+        let frechet_lo = (s0.survival + s1.survival - 1.0).max(0.0);
+        let frechet_hi = s0.survival.min(s1.survival);
+        assert!(
+            j_exact.survival >= frechet_lo - 1e-14 && j_exact.survival <= frechet_hi + 1e-14,
+            "rho=-1 Fréchet violated: joint={:.15e} not in [{:.15e}, {:.15e}]",
+            j_exact.survival,
+            frechet_lo,
+            frechet_hi
+        );
+        if j_exact.survival > 1e-6 {
+            assert!(
+                (j_exact.survival - j_near.survival).abs() / j_exact.survival < 1e-6,
+                "rho=-1 continuity: exact={:.15e} vs near={:.15e}",
+                j_exact.survival,
+                j_near.survival
+            );
+        }
+    }
+
+    // Equal-width rho = -1 matches 1D corridor law identically.
+    let (_, _, j_eq_width) = eval_clearances(0.7, 0.9, 1.1, 0.5, -1.0);
+    let c_eq = D::from_log_discounts(t, DC::Act360, vec![(end, 0.5 + 0.4)]).unwrap();
+    let p_1d = DatedLognormalPath::new(
+        t,
+        &[end],
+        &fund,
+        &[asset(&a0, &c_eq, &v_unit)],
+        EquityCovariance::CommonClock(&[(end, vec![vec![1.0]])]),
+        CorrelationRootKind::Cholesky,
+    )
+    .unwrap();
+    let mut r1 = [0.0];
+    let sc1 = p_1d.scenario(&[0.0], &mut r1).unwrap();
+    let corr_1d = sc1
+        .double_log_barrier_probabilities(0..1, 0, -0.7, 0.9)
+        .unwrap();
+    assert!((j_eq_width.survival - corr_1d.survival).abs() < 1e-14);
+
+    // 2. Co-monotonic rho = +1 crossing-clearance lines satisfy positive association & continuity.
+    for (h0_a, h1_a, h0_b, h1_b) in [(0.1, 2.0, 2.0, 0.1), (0.4, 1.5, 1.3, 0.3)] {
+        let (s0, s1, j_pos) = eval_clearances(h0_a, h1_a, h0_b, h1_b, 1.0);
+        let (_, _, j_near) = eval_clearances(h0_a, h1_a, h0_b, h1_b, 1.0 - 1e-9);
+        assert!(
+            j_pos.survival >= s0.survival * s1.survival - 1e-14
+                && j_pos.survival <= s0.survival.min(s1.survival) + 1e-14,
+            "rho=+1 positive association violated: joint={:.15e}, prod={:.15e}",
+            j_pos.survival,
+            s0.survival * s1.survival
+        );
+        assert!(
+            (j_pos.survival - j_near.survival).abs() / j_pos.survival < 1e-6,
+            "rho=+1 continuity: exact={:.15e} vs near={:.15e}",
+            j_pos.survival,
+            j_near.survival
+        );
+    }
+
+    // 3. Asymmetric subnormal partner clearance retains strictly positive survival in both z<=1.5 and z>1.5.
+    let sub_h = 2.0_f64.powi(-500);
+    for main_h in [0.8_f64, 2.5_f64] {
+        let (_, _, j_sub) = eval_clearances(main_h, sub_h, main_h, main_h, 0.4);
+        assert!(
+            j_sub.survival > 0.0 && j_sub.hit == 1.0,
+            "main_h={main_h}: expected positive survival for subnormal clearance, got {:?}",
+            j_sub
+        );
+    }
+
+    // 4. DatedGaussianMixture::estimate_stratified rejects duplicate/overlapping Single QMC streams.
+    let sobol_a = EquitySamplingPlan::Single(EquityPathSampling {
+        paths: 64,
+        driver: MultiAssetPathDriver::SobolBridge {
+            family: SobolFamily::JoeKuoD6,
+            direction_seed: 0,
+            ordering: BridgeOrdering::Diagonal,
+        },
+        seed: 1,
+        qmc_skip: 0,
+    });
+    let sobol_overlap = EquitySamplingPlan::Single(EquityPathSampling {
+        paths: 64,
+        driver: MultiAssetPathDriver::SobolBridge {
+            family: SobolFamily::JoeKuoD6,
+            direction_seed: 99, // ignored on tabulated JoeKuoD6!
+            ordering: BridgeOrdering::Diagonal,
+        },
+        seed: 2,
+        qmc_skip: 32,
+    });
+    let sobol_disjoint = EquitySamplingPlan::Single(EquityPathSampling {
+        paths: 64,
+        driver: MultiAssetPathDriver::SobolBridge {
+            family: SobolFamily::JoeKuoD6,
+            direction_seed: 0,
+            ordering: BridgeOrdering::Diagonal,
+        },
+        seed: 2,
+        qmc_skip: 64,
+    });
+    assert_eq!(
+        DatedGaussianMixture::estimate_stratified(
+            &p_1d,
+            &[(sobol_a, &[0.0]), (sobol_overlap, &[1.0])],
+            |_| Ok::<_, EquityPathError>(1.0)
+        )
+        .unwrap_err(),
+        EquityPathError::Sampling
+    );
+    assert!(
+        DatedGaussianMixture::estimate_stratified(
+            &p_1d,
+            &[(sobol_a, &[0.0]), (sobol_disjoint, &[1.0])],
+            |_| Ok::<_, EquityPathError>(1.0)
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn wedge_high_z_tiny_clearance_narrow_wedge_underflow_and_crossing_collinear_regressions() {
+    let t = origin();
+    let end = t.add_days(360);
+    let (a0, a1) = (index("R0"), index("R1"));
+    let fund = D::new(t, DC::Act360, vec![(end, 1.0)]).unwrap();
+    let v_unit = V::new(t, DC::Act360, vec![(end, 1.0)]).unwrap();
+
+    let eval_clearances = |h0_a: f64, h1_a: f64, h0_b: f64, h1_b: f64, rho: f64| {
+        let dx0 = h0_b - h0_a;
+        let dx1 = h1_b - h1_a;
+        let c0 = D::from_log_discounts(t, DC::Act360, vec![(end, 0.5 + dx0)]).unwrap();
+        let c1 = D::from_log_discounts(t, DC::Act360, vec![(end, 0.5 + dx1)]).unwrap();
+        let cov = [(end, vec![vec![1.0, rho], vec![rho, 1.0]])];
+        let p = DatedLognormalPath::new(
+            t,
+            &[end],
+            &fund,
+            &[asset(&a0, &c0, &v_unit), asset(&a1, &c1, &v_unit)],
+            EquityCovariance::Integrated(&cov),
+            CorrelationRootKind::Spectral,
+        )
+        .unwrap();
+        let mut r = [0.0; 2];
+        let sc = p.scenario(&[0.0, 0.0], &mut r).unwrap();
+        sc.two_asset_log_barrier_probabilities(
+            0..1,
+            [0, 1],
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Down],
+            [-h0_a, -h1_a],
+        )
+        .unwrap()
+    };
+
+    // 1. dv0 * dv1 underflow guard (dv ~ 1e-170 previously yielded 0/0 = NaN in rho_eff).
+    let dv_tiny = 1e-170_f64;
+    let v_tiny = V::new(t, DC::Act360, vec![(end, dv_tiny)]).unwrap();
+    let cov_tiny = [(
+        end,
+        vec![vec![dv_tiny, 0.4 * dv_tiny], vec![0.4 * dv_tiny, dv_tiny]],
+    )];
+    let p_tiny = DatedLognormalPath::new(
+        t,
+        &[end],
+        &fund,
+        &[asset(&a0, &fund, &v_tiny), asset(&a1, &fund, &v_tiny)],
+        EquityCovariance::Integrated(&cov_tiny),
+        CorrelationRootKind::Cholesky,
+    )
+    .unwrap();
+    let mut r_tiny = [0.0; 2];
+    let sc_tiny = p_tiny.scenario(&[0.0, 0.0], &mut r_tiny).unwrap();
+    let b_tiny = sc_tiny
+        .two_asset_log_barrier_probabilities(
+            0..1,
+            [0, 1],
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Down],
+            [-1e-85, -1e-85],
+        )
+        .unwrap();
+    let b_unit = eval_clearances(1.0, 1.0, 1.0, 1.0, 0.4);
+    assert!(b_tiny.survival.is_finite() && b_tiny.hit.is_finite());
+    assert!(
+        (b_tiny.survival - b_unit.survival).abs() < 1e-13,
+        "dv=1e-170 surv {:.16e} vs unit {:.16e}",
+        b_tiny.survival,
+        b_unit.survival
+    );
+
+    // 2. High-z (z = 46.95 > 25) tiny & subnormal clearances.
+    let p_1e18 = eval_clearances(6.0, 1e-18, 6.0, 6.0, 0.4);
+    let expected_1e18 = (-3.896_162_502_410_481e+01_f64).exp(); // 1.2e-17
+    assert!(
+        p_1e18.survival > 0.0 && (p_1e18.survival - expected_1e18).abs() / expected_1e18 < 1e-13,
+        "h1_a=1e-18: got {:.16e}, expected {:.16e}",
+        p_1e18.survival,
+        expected_1e18
+    );
+
+    let sub_h = 2.0_f64.powi(-500);
+    let p_sub_hi_z = eval_clearances(6.0, sub_h, 6.0, 6.0, 0.4);
+    let expected_sub_hi_z = 12.0 * sub_h; // -expm1(-2 * 6 * 2^-500) to 16 digits
+    assert!(
+        p_sub_hi_z.survival > 0.0
+            && (p_sub_hi_z.survival - expected_sub_hi_z).abs() / expected_sub_hi_z < 1e-13,
+        "h1_a=2^-500, z=47: got {:.16e}, expected {:.16e}",
+        p_sub_hi_z.survival,
+        expected_sub_hi_z
+    );
+
+    // Simultaneously tiny clearances (same-wall and opposite-wall) at z > 1.5 retain 2^-1000 scale!
+    let p_both_same = eval_clearances(2.0, sub_h, 2.0, sub_h, 0.4);
+    let exp_both_same = (-6.924_540_408_141_168e+02_f64).exp();
+    assert!(
+        p_both_same.survival > 0.0
+            && (p_both_same.survival - exp_both_same).abs() / exp_both_same < 1e-12,
+        "both 2^-500 same-wall: got {:.16e}, expected {:.16e}",
+        p_both_same.survival,
+        exp_both_same
+    );
+    // For opposite-wall (h0_a=2, h1_a=2^-500, h0_b=2^-500, h1_b=2), inject the 2^-500 clearance
+    // via shocks (with Cholesky L = [[1, 0], [0.4, sqrt(0.84)]]) so carry doesn't round 2 - 2^-500 to 2.
+    let c0_opp = D::from_log_discounts(t, DC::Act360, vec![(end, 0.5 - 2.0)]).unwrap();
+    let c1_opp = D::from_log_discounts(t, DC::Act360, vec![(end, 0.5 + 2.0)]).unwrap();
+    let corr_opp = [(end, vec![vec![1.0, 0.4], vec![0.4, 1.0]])];
+    let p_opp_path = DatedLognormalPath::new(
+        t,
+        &[end],
+        &fund,
+        &[asset(&a0, &c0_opp, &v_unit), asset(&a1, &c1_opp, &v_unit)],
+        EquityCovariance::CommonClock(&corr_opp),
+        CorrelationRootKind::Cholesky,
+    )
+    .unwrap();
+    let mut r_opp = [0.0; 2];
+    // z0 = sub_h -> x0_1 = -2 + sub_h (clearance h0_b = sub_h); z1 = 0 -> x1_1 = 2 + 0.4*sub_h (h1_b = 2 + 1.4*sub_h).
+    let z_opp = [sub_h, 0.0];
+    let sc_opp = p_opp_path.scenario(&z_opp, &mut r_opp).unwrap();
+    let p_both_opp = sc_opp
+        .two_asset_log_barrier_probabilities(
+            0..1,
+            [0, 1],
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Down],
+            [-2.0, -sub_h],
+        )
+        .unwrap();
+    let exp_both_opp = (-6.902_795_968_187_103e+02_f64).exp();
+    assert!(
+        p_both_opp.survival > 0.0
+            && (p_both_opp.survival - exp_both_opp).abs() / exp_both_opp < 1e-12,
+        "both 2^-500 opp-wall: got {:.16e}, expected {:.16e}",
+        p_both_opp.survival,
+        exp_both_opp
+    );
+
+    // 3. Narrow-wedge rho_eff -> -1 across h = 0.05, 0.15, 0.18, 1.0.
+    let rhos = [
+        -1.0_f64,
+        -1.0 + 1e-11,
+        -1.0 + 1e-9,
+        -1.0 + 1e-7,
+        -1.0 + 1e-5,
+        -1.0 + 1e-3,
+    ];
+    for (h, expected_doob, expected_at_1e9) in [
+        (0.05_f64, 2.423_167_479_2e-213_f64, 2.442_795_957_8e-213_f64),
+        (0.15_f64, 2.571_218_973_8e-23_f64, 2.571_246_068_5e-23_f64),
+        (0.18_f64, 4.046_777_866_1e-16_f64, 4.046_791_801_2e-16_f64),
+        (
+            1.00_f64,
+            7.300_003_283_226_202e-01_f64,
+            7.300_003_283_226_202e-01_f64,
+        ),
+    ] {
+        let mut prev_surv = 0.0_f64;
+        for (idx, &rho) in rhos.iter().enumerate() {
+            let p = eval_clearances(h, h, h, h, rho);
+            assert!(
+                p.survival.is_finite() && p.survival > 0.0 && p.hit.is_finite(),
+                "h={h}, rho={rho}: invalid {:?}",
+                p
+            );
+            assert!(
+                p.survival >= prev_surv,
+                "h={h}: non-monotone at rho={rho}: {:.16e} < {:.16e}",
+                p.survival,
+                prev_surv
+            );
+            prev_surv = p.survival;
+            if idx == 0 {
+                assert!(
+                    (p.survival - expected_doob).abs() / expected_doob < 1e-9,
+                    "h={h}, rho=-1: got {:.12e}, expected {:.12e}",
+                    p.survival,
+                    expected_doob
+                );
+            } else if idx == 2 {
+                assert!(
+                    (p.survival - expected_at_1e9).abs() / expected_at_1e9 < 1e-9,
+                    "h={h}, rho=-1+1e-9: got {:.12e}, expected {:.12e}",
+                    p.survival,
+                    expected_at_1e9
+                );
+            }
+        }
+    }
+
+    // Continuity right across the z * beta^2 = pi crossover between Fourier-Bessel-Olver and Carslaw-Sommerfeld.
+    let rho_x = -1.0 + 1e-7;
+    let h_x = (std::f64::consts::PI / 4.0_f64).sqrt();
+    let p_below = eval_clearances(
+        h_x * (1.0 - 1e-9),
+        h_x * (1.0 - 1e-9),
+        h_x * (1.0 - 1e-9),
+        h_x * (1.0 - 1e-9),
+        rho_x,
+    );
+    let p_above = eval_clearances(
+        h_x * (1.0 + 1e-9),
+        h_x * (1.0 + 1e-9),
+        h_x * (1.0 + 1e-9),
+        h_x * (1.0 + 1e-9),
+        rho_x,
+    );
+    assert!(p_above.survival >= p_below.survival);
+    assert!(
+        (p_above.survival - p_below.survival).abs() / p_above.survival < 1e-7,
+        "z*beta^2=pi crossover jump: below={:.16e} vs above={:.16e}",
+        p_below.survival,
+        p_above.survival
+    );
+
+    // 4. crossing_collinear_log_survival large-z0 boundary layer (z0 = 20, alpha*sigma = 19.9).
+    let p_cross = eval_clearances(9.95, 10.05, 10.05, 9.95, 1.0);
+    let expected_cross_hit = 1.501_344_355_065_143e-87_f64;
+    assert!(
+        (p_cross.hit - expected_cross_hit).abs() / expected_cross_hit < 1e-13,
+        "crossing collinear z0=20: got hit={:.16e}, expected {:.16e}",
+        p_cross.hit,
+        expected_cross_hit
+    );
+
+    // 5. DatedGaussianMixture::estimate_stratified deterministic QMC validation & IID paths==1 accounting.
+    let det_dates: Vec<Date> = (1..=33).map(|k| t.add_days(k * 10)).collect();
+    let det_last = *det_dates.last().unwrap();
+    let det_path = single_asset_path(&det_dates, vec![(det_last, 0.0)], None);
+    assert!(det_path.is_deterministic() && det_path.normal_count() == 33);
+    let bad_qmc = EquitySamplingPlan::Single(EquityPathSampling {
+        paths: 8,
+        driver: MultiAssetPathDriver::SobolBridge {
+            family: SobolFamily::Jaeckel,
+            direction_seed: 0, // invalid for dim 33 > Jaeckel::max_tabulated_dimension() == 32
+            ordering: BridgeOrdering::Diagonal,
+        },
+        seed: 1,
+        qmc_skip: 0,
+    });
+    assert!(matches!(
+        DatedGaussianMixture::estimate_stratified(&det_path, &[(bad_qmc, &[0.0; 33])], |_| Ok::<
+            _,
+            EquityPathError,
+        >(
+            1.0
+        )),
+        Err(EquityPathError::Driver(_))
+    ));
+
+    // All-IID strata where one stratum has paths == 1 -> independent_samples = Some(total), standard_error = None.
+    let stoch_path = single_asset_path(&[end], vec![(end, 0.25)], None);
+    let iid_one = EquitySamplingPlan::Single(EquityPathSampling {
+        paths: 1,
+        driver: MultiAssetPathDriver::Philox { antithetic: false },
+        seed: 11,
+        qmc_skip: 0,
+    });
+    let iid_four = EquitySamplingPlan::Single(EquityPathSampling {
+        paths: 4,
+        driver: MultiAssetPathDriver::Mt19937 { antithetic: false },
+        seed: 12,
+        qmc_skip: 0,
+    });
+    let est_one = DatedGaussianMixture::estimate_stratified(
+        &stoch_path,
+        &[(iid_one, &[0.0]), (iid_four, &[0.5])],
+        |_| Ok::<_, EquityPathError>(2.0),
+    )
+    .unwrap();
+    assert_eq!(est_one.paths, 5);
+    assert_eq!(est_one.independent_samples, Some(5));
+    assert_eq!(est_one.standard_error, None);
+
+    // 6. price_mc_american_basket_ad rolls back active ArenaTape on error and rejects non-finite outputs.
+    let cal_spec = McAmericanBasketSpec {
+        spots: vec![100.0],
+        vols: vec![0.25],
+        divs: vec![0.0],
+        rate: 0.05,
+        correlation: vec![vec![1.0]],
+        strike: 100.0,
+        expiry: 1.0,
+        is_call: true,
+        payoff_kind: BasketPayoffKind::EqualWeight,
+        n_steps: 2,
+        n_calibration_paths: 16,
+        n_valuation_paths: 16,
+        basis_degree: 1,
+        polynomial_kind: LsmPolynomialKind::Monomial,
+        include_payoff_basis: false,
+        correlation_root: CorrelationRootKind::Cholesky,
+        driver: MultiAssetPathDriver::Philox { antithetic: false },
+        seed: 7,
+        compute_greeks: false,
+    };
+    let policy = calibrate_mc_american_basket_policy(&cal_spec).unwrap();
+    let guard = ql_ad::TapeScope::guard_with_capacity(256);
+    let s_tv = ql_ad::TapeScope::with_active(|tp| tp.input(100.0));
+    let r_huge_tv = ql_ad::TapeScope::with_active(|tp| tp.input(2000.0));
+    let len_base = ql_ad::TapeScope::with_active(|tp| tp.len());
+    use ql_ad::Real as _;
+    // 6a. Exponential overflow in drift/spot triggers !out.all_lanes_finite() and rolls back tape.
+    let overflow_spec = McAmericanBasketAdSpec {
+        spots: vec![s_tv],
+        vols: vec![ql_ad::TapeVar::from_f64(0.1)],
+        divs: vec![ql_ad::TapeVar::from_f64(-2000.0)],
+        rate: r_huge_tv,
+        strike: ql_ad::TapeVar::from_f64(100.0),
+        expiry: ql_ad::TapeVar::from_f64(1.0),
+        correlation: vec![vec![1.0]],
+        correlation_root: CorrelationRootKind::Cholesky,
+        is_call: true,
+        payoff_kind: BasketPayoffKind::EqualWeight,
+        n_steps: 2,
+        n_valuation_paths: 4,
+        driver: MultiAssetPathDriver::Philox { antithetic: false },
+        valuation_seed: 19,
+        qmc_skip_paths: 0,
+    };
+    assert!(price_mc_american_basket_ad(&overflow_spec, &policy).is_err());
+    assert_eq!(ql_ad::TapeScope::with_active(|tp| tp.len()), len_base);
+    // 6b. Mid-loop QMC sequence exhaustion after recording TapeVar paths also rolls back tape.
+    let seq_err_spec = McAmericanBasketAdSpec {
+        spots: vec![s_tv],
+        vols: vec![ql_ad::TapeVar::from_f64(0.25)],
+        divs: vec![ql_ad::TapeVar::from_f64(0.0)],
+        rate: ql_ad::TapeVar::from_f64(0.05),
+        strike: ql_ad::TapeVar::from_f64(100.0),
+        expiry: ql_ad::TapeVar::from_f64(1.0),
+        correlation: vec![vec![1.0]],
+        correlation_root: CorrelationRootKind::Cholesky,
+        is_call: true,
+        payoff_kind: BasketPayoffKind::EqualWeight,
+        n_steps: 2,
+        n_valuation_paths: 6,
+        driver: MultiAssetPathDriver::SobolBridge {
+            family: SobolFamily::JoeKuoD6,
+            direction_seed: 0,
+            ordering: BridgeOrdering::Steps,
+        },
+        valuation_seed: 0,
+        qmc_skip_paths: u32::MAX - 2,
+    };
+    assert!(matches!(
+        price_mc_american_basket_ad(&seq_err_spec, &policy),
+        Err(MultiAssetMcError::SequenceError(_))
+    ));
+    assert_eq!(ql_ad::TapeScope::with_active(|tp| tp.len()), len_base);
+    if let Some(mut tp) = guard.stop() {
+        tp.clear();
+    }
+}
+
+#[test]
+fn wedge_bessel_olver_branch_matches_kelvin_sum_at_q18_z100_crossover() {
+    let t = origin();
+    let end = t.add_days(360);
+    let fund = D::from_log_discounts(t, DC::Act360, vec![(end, 0.0)]).unwrap();
+    let v_unit = V::new(t, DC::Act360, vec![(end, 1.0)]).unwrap();
+    let (a0, a1) = (index("W0"), index("W1"));
+
+    let eval_at_nu1 = |nu1: f64| -> f64 {
+        let beta = std::f64::consts::PI / nu1;
+        let rho = -beta.cos();
+        let sin_b = beta.sin();
+        let r0_base = (1.8_f64 * 1.8 + 0.3 * 0.3 - 2.0 * rho * 1.8 * 0.3).sqrt() / sin_b;
+        let r1_base = (0.4_f64 * 0.4 + 1.6 * 1.6 - 2.0 * rho * 0.4 * 1.6).sqrt() / sin_b;
+        let s = (100.0 / (r0_base * r1_base)).sqrt();
+        let (h0_a, h1_a, h0_b, h1_b) = (1.8 * s, 0.3 * s, 0.4 * s, 1.6 * s);
+        let c0 = D::from_log_discounts(t, DC::Act360, vec![(end, 0.5 + (h0_b - h0_a))]).unwrap();
+        let c1 = D::from_log_discounts(t, DC::Act360, vec![(end, 0.5 + (h1_b - h1_a))]).unwrap();
+        let corr = [(end, vec![vec![1.0, rho], vec![rho, 1.0]])];
+        let path = DatedLognormalPath::new(
+            t,
+            &[end],
+            &fund,
+            &[asset(&a0, &c0, &v_unit), asset(&a1, &c1, &v_unit)],
+            EquityCovariance::CommonClock(&corr),
+            CorrelationRootKind::Cholesky,
+        )
+        .unwrap();
+        let mut r_buf = [0.0; 2];
+        let sc = path.scenario(&[0.0, 0.0], &mut r_buf).unwrap();
+        sc.two_asset_log_barrier_probabilities(
+            0..1,
+            [0, 1],
+            [EquityBarrierDirection::Down, EquityBarrierDirection::Down],
+            [-h0_a, -h1_a],
+        )
+        .unwrap()
+        .survival
+    };
+
+    let p_below = eval_at_nu1(18.0 * (1.0 - 1e-12));
+    let p_above = eval_at_nu1(18.0 * (1.0 + 1e-12));
+    let kelvin_exact = 0.271_528_255_815_865_04_f64;
+    assert!(
+        (p_below - kelvin_exact).abs() < 2e-12,
+        "power-series branch err: {p_below:.16} vs {kelvin_exact:.16}"
+    );
+    assert!(
+        (p_above - kelvin_exact).abs() < 2e-12,
+        "Olver branch err: {p_above:.16} vs {kelvin_exact:.16}"
+    );
+    assert!(
+        (0.5 * (p_below + p_above) - kelvin_exact).abs() < 1e-13,
+        "nu1=18 crossover midpoint err: below={p_below:.16} above={p_above:.16} exact={kelvin_exact:.16}"
+    );
+}

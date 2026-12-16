@@ -4563,4 +4563,403 @@ mod cat_bond_z_spread_tests {
             );
         }
     }
+
+    #[test]
+    fn high_intensity_exponential_cat_bond_and_adaptive_z_spread_and_ad_guards() {
+        use ql_fixed_income::{
+            BondCallability, CallableFixedRateBond, CocoBondSpec, CocoTriggerPayoff,
+            try_price_coco_bond_ds,
+        };
+
+        // High-intensity compound Poisson-exponential regime: lambda * t = 300 > 256.
+        let s1 = CatBondSpec::try_new(
+            100.0,
+            0.08,
+            vec![1.0, 2.0, 3.0],
+            vec![],
+            0.03,
+            NotionalRisk::Proportional {
+                attachment: 250.0,
+                exhaustion: 350.0,
+            },
+            CatPerilSpec::PoissonExponential {
+                lambda: 100.0,
+                mean_severity: 1.0,
+            },
+        )
+        .unwrap();
+        let v1 = s1.try_price_analytical().unwrap();
+        assert!((v1.price - 64.74487237825).abs() < 1e-8, "v1={v1:?}");
+        assert!(
+            (v1.attachment_prob - 0.98269337848).abs() < 1e-9,
+            "v1={v1:?}"
+        );
+        assert!(
+            (v1.exhaustion_prob - 0.02372526124).abs() < 1e-9,
+            "v1={v1:?}"
+        );
+
+        // Check Dual<1> AD wrt lambda at lambda = 100 (lt = 300 > 256) against central FD.
+        let h = 1e-4;
+        let eval_l = |lam: f64| {
+            CatBondSpec::try_new(
+                100.0,
+                0.08,
+                vec![1.0, 2.0, 3.0],
+                vec![],
+                0.03,
+                NotionalRisk::Proportional {
+                    attachment: 250.0,
+                    exhaustion: 350.0,
+                },
+                CatPerilSpec::PoissonExponential {
+                    lambda: lam,
+                    mean_severity: 1.0,
+                },
+            )
+            .unwrap()
+            .try_price_analytical()
+            .unwrap()
+            .price
+        };
+        let d_lam = CatBondSpec::try_new(
+            Dual::<1>::from_value(100.0),
+            Dual::from_value(0.08),
+            vec![1.0, 2.0, 3.0],
+            vec![],
+            Dual::from_value(0.03),
+            NotionalRisk::Proportional {
+                attachment: Dual::from_value(250.0),
+                exhaustion: Dual::from_value(350.0),
+            },
+            CatPerilSpec::PoissonExponential {
+                lambda: Dual::variable(100.0, 0),
+                mean_severity: Dual::from_value(1.0),
+            },
+        )
+        .unwrap()
+        .try_price_analytical()
+        .unwrap();
+        let fd_lam = (eval_l(100.0 + h) - eval_l(100.0 - h)) / (2.0 * h);
+        assert!(
+            (d_lam.price.d[0] - fd_lam).abs() < 1e-6,
+            "ad={} vs fd={fd_lam}",
+            d_lam.price.d[0]
+        );
+
+        // Very high-intensity compound Poisson-exponential regime: lambda * t = 900 > 500.
+        let s2 = CatBondSpec::try_new(
+            100.0,
+            0.08,
+            vec![1.0, 2.0, 3.0],
+            vec![],
+            0.03,
+            NotionalRisk::Proportional {
+                attachment: 25.0,
+                exhaustion: 40.0,
+            },
+            CatPerilSpec::PoissonExponential {
+                lambda: 300.0,
+                mean_severity: 0.1,
+            },
+        )
+        .unwrap();
+        let v2 = s2.try_price_analytical().unwrap();
+        assert!((v2.price - 5.16861261376).abs() < 1e-8, "v2={v2:?}");
+        assert!((v2.attachment_prob - 1.0).abs() < 1e-9, "v2={v2:?}");
+        assert!((v2.exhaustion_prob - 1.0).abs() < 1e-9, "v2={v2:?}");
+
+        // Distressed cat bond with z-spread > 1.0 and invalid spec rejection.
+        let distressed = CatBondSpec::try_new(
+            100.0,
+            0.05,
+            vec![0.5],
+            vec![0.5],
+            0.03,
+            NotionalRisk::Digital { threshold: 100.0 },
+            CatPerilSpec::PoissonExponential {
+                lambda: 0.05,
+                mean_severity: 5.0,
+            },
+        )
+        .unwrap();
+        let z = cat_bond_z_spread(&distressed, 40.0).unwrap();
+        assert!(z > 1.5 && z < 2.2, "z={z}");
+        let mut shifted = distressed.clone();
+        shifted.discount_rate += z;
+        assert!((shifted.try_price_analytical().unwrap().price - 40.0).abs() < 1e-9);
+        let mut invalid = distressed.clone();
+        invalid.face_amount = -10.0;
+        assert!(cat_bond_z_spread(&invalid, 40.0).is_err());
+
+        // Poisoned AD lanes rejected in CatBond, CallableFixedRateBond, and CocoBond.
+        let nan_dual = Dual::<1> {
+            val: 10.0,
+            d: [f64::NAN],
+        };
+        assert!(
+            CatBondSpec::try_new(
+                Dual::from_value(100.0),
+                Dual::from_value(0.05),
+                vec![1.0],
+                vec![1.0],
+                Dual::from_value(0.03),
+                NotionalRisk::Digital {
+                    threshold: nan_dual
+                },
+                CatPerilSpec::PoissonExponential {
+                    lambda: Dual::from_value(0.5),
+                    mean_severity: Dual::from_value(5.0),
+                },
+            )
+            .is_err()
+        );
+        // Active threshold AD lane on discontinuous digital MC is rejected.
+        let digital_mc_spec = CatBondSpec::try_new(
+            Dual::<1>::from_value(100.0),
+            Dual::from_value(0.05),
+            vec![1.0],
+            vec![1.0],
+            Dual::from_value(0.03),
+            NotionalRisk::Digital {
+                threshold: Dual::variable(10.0, 0),
+            },
+            CatPerilSpec::PoissonExponential {
+                lambda: Dual::from_value(0.5),
+                mean_severity: Dual::from_value(5.0),
+            },
+        )
+        .unwrap();
+        assert!(digital_mc_spec.try_price_mc(64, 7).is_err());
+
+        let cb_dual = CallableFixedRateBond {
+            face_amount: Dual::<1>::from_value(100.0),
+            coupon_rate: Dual::from_value(0.05),
+            coupon_times: vec![Dual::from_value(0.5), Dual::from_value(1.0)],
+            maturity: Dual::from_value(1.0),
+            schedule: vec![BondCallability {
+                exercise_time: Dual::from_value(0.5),
+                clean_strike: Dual::from_value(100.0),
+                is_call: true,
+            }],
+        };
+        assert!(
+            cb_dual
+                .try_tree_callable_bond_price(
+                    Dual::from_value(0.03),
+                    Dual::from_value(0.01),
+                    Dual {
+                        val: 0.01,
+                        d: [f64::NAN],
+                    },
+                    8,
+                )
+                .is_err()
+        );
+
+        let coco_bad = CocoBondSpec {
+            face_value: Dual::<1>::from_value(100.0),
+            coupon_rate: Dual::from_value(0.06),
+            coupon_times: vec![0.5, 1.0],
+            maturity: 1.0,
+            rate: Dual::from_value(0.03),
+            credit_spread: Dual::from_value(0.01),
+            spot: Dual::from_value(100.0),
+            trigger_barrier: Dual::from_value(60.0),
+            div_yield: Dual::from_value(0.01),
+            eq_vol: Dual::from_value(0.25),
+            trigger_payoff: CocoTriggerPayoff::WriteDown {
+                recovery_fraction: Dual {
+                    val: 0.4,
+                    d: [f64::NAN],
+                },
+            },
+        };
+        assert!(try_price_coco_bond_ds(&coco_bad).is_err());
+
+        // ArenaTape rollback on CallableFixedRateBond NonFiniteValue error.
+        let guard = TapeScope::guard();
+        let oas_tv = TapeScope::with_active(|t| t.input(-1000.0));
+        let before = TapeScope::with_active(|t| t.len());
+        let cb_tv = CallableFixedRateBond {
+            face_amount: TapeVar::from_f64(100.0),
+            coupon_rate: TapeVar::from_f64(0.05),
+            coupon_times: vec![TapeVar::from_f64(1.0), TapeVar::from_f64(2.0)],
+            maturity: TapeVar::from_f64(2.0),
+            schedule: vec![BondCallability {
+                exercise_time: TapeVar::from_f64(1.0),
+                clean_strike: TapeVar::from_f64(100.0),
+                is_call: true,
+            }],
+        };
+        assert!(
+            cb_tv
+                .try_tree_callable_bond_price(
+                    TapeVar::from_f64(0.03),
+                    TapeVar::from_f64(0.01),
+                    oas_tv,
+                    10,
+                )
+                .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+        let _ = guard.stop();
+    }
+
+    #[test]
+    fn breakeven_inflation_deflation_floor_and_wide_mbs_oas() {
+        use ql_ad::Dual;
+        use ql_curves::FlatForwardCurve;
+        use ql_fixed_income::{
+            AgencyMbsSpec, CpiBondSpec, FixedIncomeError, PrepaymentModel,
+            breakeven_inflation_rate, price_agency_mbs, price_cpi_bond, solve_mbs_oas,
+        };
+        use ql_inflation::ZeroInflationCurve;
+        use ql_time::Date;
+
+        let reference = Date::from_ymd(2025, 1, 2).unwrap();
+        let nominal = FlatForwardCurve::new(reference, 0.02);
+        let inflation = ZeroInflationCurve::new(reference, 100.0, vec![5.0], vec![-0.03], None);
+        let tips = CpiBondSpec {
+            face_amount: 100.0,
+            base_cpi: 100.0,
+            real_coupon_rate: 0.01,
+            payment_times: vec![1.0, 2.0, 3.0, 4.0, 5.0],
+            accrual_fractions: vec![1.0; 5],
+            deflation_floor: true,
+        };
+        let floored_p = price_cpi_bond(&tips, &nominal, &inflation);
+        let bei = breakeven_inflation_rate(&tips, floored_p, &nominal);
+        assert!(
+            (bei - (-0.03)).abs() < 1e-11,
+            "floored breakeven inflation should be -0.03, got {bei}"
+        );
+
+        // AD derivative wrt nominal_price in the floored deflation regime matches FD.
+        let tips_ad = CpiBondSpec {
+            face_amount: Dual::<1>::from_value(100.0),
+            base_cpi: Dual::from_value(100.0),
+            real_coupon_rate: Dual::from_value(0.01),
+            payment_times: tips.payment_times.clone(),
+            accrual_fractions: tips.accrual_fractions.clone(),
+            deflation_floor: true,
+        };
+        let nom_ad = FlatForwardCurve::new(reference, Dual::<1>::from_value(0.02));
+        let bei_ad = breakeven_inflation_rate(&tips_ad, Dual::variable(floored_p, 0), &nom_ad);
+        let eps = 1e-6;
+        let fd = (breakeven_inflation_rate(&tips, floored_p + eps, &nominal)
+            - breakeven_inflation_rate(&tips, floored_p - eps, &nominal))
+            / (2.0 * eps);
+        assert!((bei_ad.d[0] - fd).abs() < 1e-7);
+
+        // Empty payment_times returns 0.0 instead of 4e14.
+        let empty_tips = CpiBondSpec {
+            payment_times: vec![],
+            accrual_fractions: vec![],
+            ..tips
+        };
+        assert_eq!(breakeven_inflation_rate(&empty_tips, 100.0, &nominal), 0.0);
+
+        // solve_mbs_oas handles |oas| > 1.0 via bracket expansion and validates domain.
+        let mbs = AgencyMbsSpec {
+            original_balance: 1_000_000.0,
+            wac: 0.05,
+            pass_through_rate: 0.045,
+            term_months: 120,
+            seasoning_months: 0,
+            prepayment: PrepaymentModel::ConstantCpr(0.06),
+        };
+        for true_oas in [1.25_f64, -1.5_f64] {
+            let market = price_agency_mbs(&mbs, &nominal, true_oas).0;
+            let solved = solve_mbs_oas(&mbs, &nominal, market).unwrap();
+            assert!((solved - true_oas).abs() < 1e-10, "{solved} != {true_oas}");
+        }
+        assert_eq!(
+            solve_mbs_oas(&mbs, &nominal, -10.0),
+            Err(FixedIncomeError::InvalidInput)
+        );
+        assert_eq!(
+            solve_mbs_oas(&mbs, &nominal, f64::NAN),
+            Err(FixedIncomeError::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn convertible_tf_and_jump_pide_reject_nan_lanes_and_rollback_tape() {
+        use ql_ad::{Dual, Real, TapeScope, TapeVar};
+        use ql_fixed_income::{
+            ConvertibleBondSpec, JumpDiffusionConvertibleSpec, JumpDistributionSpec,
+            price_jump_diffusion_convertible_pide, try_price_convertible_bond_tf,
+        };
+
+        let tf_nan = ConvertibleBondSpec {
+            spot: Dual {
+                val: 100.0,
+                d: [f64::NAN],
+            },
+            conversion_ratio: Dual::from_value(1.0),
+            face_value: Dual::from_value(100.0),
+            coupon_rate: Dual::from_value(0.03),
+            coupon_times: vec![Dual::from_value(0.5), Dual::from_value(1.0)],
+            maturity: Dual::from_value(1.0),
+            rate: Dual::from_value(0.02),
+            div_yield: Dual::from_value(0.0),
+            credit_spread: Dual::from_value(0.01),
+            vol: Dual::from_value(0.25),
+            call_price: None,
+            put_price: None,
+        };
+        assert!(try_price_convertible_bond_tf(&tf_nan, 32).is_err());
+
+        let jd_nan = JumpDiffusionConvertibleSpec {
+            spot: Dual::from_value(100.0),
+            volatility: Dual {
+                val: 0.25,
+                d: [f64::NAN],
+            },
+            risk_free_rate: Dual::from_value(0.03),
+            dividend_yield: Dual::from_value(0.01),
+            base_hazard_rate: Dual::from_value(0.02),
+            hazard_elasticity: Dual::from_value(0.5),
+            jump_to_default_intensity: Dual::from_value(0.01),
+            recovery_rate: Dual::from_value(0.4),
+            jump_intensity: Dual::from_value(0.2),
+            jump_distribution: JumpDistributionSpec::MertonLognormal {
+                mean_log_jump: Dual::from_value(-0.1),
+                std_log_jump: Dual::from_value(0.2),
+            },
+            par: Dual::from_value(100.0),
+            coupon_rate: Dual::from_value(0.03),
+            coupon_frequency: 2,
+            maturity: 1.0,
+            conversion_ratio: Dual::from_value(1.0),
+            call_price: None,
+            put_price: None,
+            spot_nodes: 31,
+            time_steps: 8,
+        };
+        assert!(price_jump_diffusion_convertible_pide(&jd_nan).is_err());
+
+        let guard = TapeScope::guard();
+        let rate_tv = TapeScope::with_active(|t| t.input(5.0));
+        let before = TapeScope::with_active(|t| t.len());
+        // Extreme carry / small vol forces > 4096 CRR refinement steps -> Err with zero tape leak.
+        let tf_err = ConvertibleBondSpec {
+            spot: TapeVar::from_f64(100.0),
+            conversion_ratio: TapeVar::from_f64(1.0),
+            face_value: TapeVar::from_f64(100.0),
+            coupon_rate: TapeVar::from_f64(0.03),
+            coupon_times: vec![TapeVar::from_f64(1.0)],
+            maturity: TapeVar::from_f64(1.0),
+            rate: rate_tv,
+            div_yield: TapeVar::from_f64(0.0),
+            credit_spread: TapeVar::from_f64(0.01),
+            vol: TapeVar::from_f64(0.001),
+            call_price: None,
+            put_price: None,
+        };
+        assert!(try_price_convertible_bond_tf(&tf_err, 8).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+        let _ = guard.stop();
+    }
 }

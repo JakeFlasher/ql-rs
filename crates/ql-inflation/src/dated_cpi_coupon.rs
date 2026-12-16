@@ -591,6 +591,27 @@ impl<T: Real, V: Fn(Date, T) -> Result<T, OptionletError>> CpiCouponPricer<T>
     }
 }
 
+impl<T: Real, P: CpiCouponPricer<T> + ?Sized> CpiCouponPricer<T> for &P {
+    fn price_ratio_option(
+        &self,
+        regime: ForwardCpiLifecycleRegime,
+        raw_forward_ratio: T,
+        ratio_strike: T,
+        is_call: bool,
+        vol_start_date: Option<Date>,
+        vol_end_date: Date,
+    ) -> Result<(T, T, T), DatedCpiCouponError> {
+        (**self).price_ratio_option(
+            regime,
+            raw_forward_ratio,
+            ratio_strike,
+            is_call,
+            vol_start_date,
+            vol_end_date,
+        )
+    }
+}
+
 /// Bachelier (normal) CPI coupon pricer on $I(t_k)/I_{\text{base}}$.
 #[derive(Clone, Debug)]
 pub struct BachelierCpiCouponPricer<T: Real, V> {
@@ -1379,8 +1400,36 @@ impl<T: Real> DatedCpiLeg<T> {
         discount_clock: &DayCounter,
         dates: SwapValuationDates,
         pricer: &impl CpiCouponPricer<T>,
-        mut forecast_cpi: impl FnMut(Date) -> Result<T, DatedCpiCouponError>,
+        forecast_cpi: impl FnMut(Date) -> Result<T, DatedCpiCouponError>,
     ) -> Result<DatedCpiLegValue<T>, DatedCpiCouponError> {
+        self.price_each_with(
+            as_of,
+            history,
+            discount,
+            discount_clock,
+            dates,
+            |_| pricer,
+            forecast_cpi,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn price_each_with<D, P, M, F>(
+        &self,
+        as_of: Date,
+        history: &MonthlyCpiHistory,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+        mut pricer_for_coupon: M,
+        mut forecast_cpi: F,
+    ) -> Result<DatedCpiLegValue<T>, DatedCpiCouponError>
+    where
+        D: YieldTermStructure<T> + ?Sized,
+        P: CpiCouponPricer<T>,
+        M: FnMut(usize) -> P,
+        F: FnMut(Date) -> Result<T, DatedCpiCouponError>,
+    {
         TapeScope::rollback_on_err(|| {
             if !dates.valid(as_of, discount.reference_date()) {
                 return Err(DatedCpiCouponError::InvalidDates);
@@ -1388,7 +1437,8 @@ impl<T: Real> DatedCpiLeg<T> {
             let mut vanilla_coupon_npv = T::zero();
             let mut coupon_npv = T::zero();
             let mut out = Vec::with_capacity(self.coupons.len());
-            for c in &self.coupons {
+            for (idx, c) in self.coupons.iter().enumerate() {
+                let pricer = pricer_for_coupon(idx);
                 let v = c.price(
                     &self.index,
                     as_of,
@@ -1396,7 +1446,7 @@ impl<T: Real> DatedCpiLeg<T> {
                     discount,
                     discount_clock,
                     dates,
-                    pricer,
+                    &pricer,
                     &mut forecast_cpi,
                 )?;
                 vanilla_coupon_npv += v.vanilla_npv;
@@ -1505,8 +1555,36 @@ impl<T: Real> StrippedCappedFlooredCpiLeg<T> {
         discount_clock: &DayCounter,
         dates: SwapValuationDates,
         pricer: &impl CpiCouponPricer<T>,
-        mut forecast_cpi: impl FnMut(Date) -> Result<T, DatedCpiCouponError>,
+        forecast_cpi: impl FnMut(Date) -> Result<T, DatedCpiCouponError>,
     ) -> Result<StrippedCappedFlooredCpiLegValue<T>, DatedCpiCouponError> {
+        self.price_each_with(
+            as_of,
+            history,
+            discount,
+            discount_clock,
+            dates,
+            |_| pricer,
+            forecast_cpi,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn price_each_with<D, P, M, F>(
+        &self,
+        as_of: Date,
+        history: &MonthlyCpiHistory,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+        mut pricer_for_coupon: M,
+        mut forecast_cpi: F,
+    ) -> Result<StrippedCappedFlooredCpiLegValue<T>, DatedCpiCouponError>
+    where
+        D: YieldTermStructure<T> + ?Sized,
+        P: CpiCouponPricer<T>,
+        M: FnMut(usize) -> P,
+        F: FnMut(Date) -> Result<T, DatedCpiCouponError>,
+    {
         TapeScope::rollback_on_err(|| {
             if !dates.valid(as_of, discount.reference_date()) {
                 return Err(DatedCpiCouponError::InvalidDates);
@@ -1515,7 +1593,8 @@ impl<T: Real> StrippedCappedFlooredCpiLeg<T> {
             let mut total_caplet_npv = T::zero();
             let mut total_floorlet_npv = T::zero();
             let mut out = Vec::with_capacity(self.coupons.len());
-            for c in &self.coupons {
+            for (idx, c) in self.coupons.iter().enumerate() {
+                let pricer = pricer_for_coupon(idx);
                 let v = c.price(
                     &self.index,
                     as_of,
@@ -1523,7 +1602,7 @@ impl<T: Real> StrippedCappedFlooredCpiLeg<T> {
                     discount,
                     discount_clock,
                     dates,
-                    pricer,
+                    &pricer,
                     &mut forecast_cpi,
                 )?;
                 npv += v.npv;

@@ -271,3 +271,127 @@ fn quote_risk_rebuilds_vanna_volga_pillars_before_pricing() {
         close(pv.d[i], (val(1e-6) - val(-1e-6)) / 2e-6, 1e-8);
     }
 }
+
+#[test]
+fn fx_delta_calculator_rolls_back_arena_tape_on_err() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_fx::{FxDeltaCalculator, FxDeltaError};
+
+    let guard = TapeScope::guard();
+    let (s, dd, df, sd) =
+        TapeScope::with_active(|t| (t.input(1.10), t.input(0.96), t.input(0.98), t.input(0.15)));
+    let calc = FxDeltaCalculator::new(Side::Call, D::Spot, s, dd, df, sd).unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+
+    // Unattainable delta must not leak tape nodes.
+    assert_eq!(
+        calc.strike_from_delta(TapeVar::from_f64(0.99)),
+        Err(FxDeltaError::UnattainableDelta)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let pa_calc =
+        FxDeltaCalculator::new(Side::Call, D::PremiumAdjustedSpot, s, dd, df, sd).unwrap();
+    let before_pa = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        pa_calc.strike_from_delta(TapeVar::from_f64(0.95)),
+        Err(FxDeltaError::UnattainableDelta)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_pa);
+
+    assert_eq!(calc.atm_strike(A::PutCall50), Err(FxDeltaError::InvalidAtm));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_pa);
+
+    assert_eq!(
+        calc.delta_from_strike(TapeVar::from_f64(-1.0)),
+        Err(FxDeltaError::InvalidInput)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_pa);
+
+    let zero_sd_calc =
+        FxDeltaCalculator::new(Side::Call, D::Spot, s, dd, df, TapeVar::zero()).unwrap();
+    let before_zero = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        zero_sd_calc.delta_from_strike(zero_sd_calc.forward()),
+        Err(FxDeltaError::NotIdentified)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_zero);
+
+    assert!(matches!(
+        FxDeltaCalculator::new(
+            Side::Call,
+            D::Spot,
+            s,
+            TapeVar::from_f64(1e-300),
+            TapeVar::from_f64(1e300),
+            sd,
+        ),
+        Err(FxDeltaError::Numerical)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_zero);
+    drop(guard.stop());
+}
+
+#[test]
+fn fx_vv_anchors_roll_back_arena_tape_on_err() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_fx::FxDeltaError;
+
+    let guard = TapeScope::guard();
+    let (s, dd, df, v1, v2, v3) = TapeScope::with_active(|t| {
+        (
+            t.input(1.10),
+            t.input(0.96),
+            t.input(0.98),
+            t.input(0.12),
+            t.input(0.10),
+            t.input(0.13),
+        )
+    });
+    let before = TapeScope::with_active(|t| t.len());
+    // Fail in `FxVvAnchors::new` (PutCall50 invalid ATM after 25d put strike recorded ops).
+    assert_eq!(
+        FxVvAnchors::new(s, dd, df, 1.0, [v1, v2, v3], [D::Spot; 3], A::PutCall50).unwrap_err(),
+        FxDeltaError::InvalidAtm
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // Fail in `FxVvAnchors::from_strikes` (unsorted strikes after forward computed).
+    assert_eq!(
+        FxVvAnchors::from_strikes(
+            s,
+            dd,
+            df,
+            1.0,
+            [
+                TapeVar::from_f64(1.10),
+                TapeVar::from_f64(1.10),
+                TapeVar::from_f64(1.20)
+            ],
+            [v1, v2, v3]
+        )
+        .unwrap_err(),
+        FxDeltaError::SingularAnchors
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // Fail in `FxVvAnchors::vanilla_price` (steep negative call wing violates non-negativity bound).
+    let skewed_v3 = TapeScope::with_active(|t| t.input(0.03));
+    let valid = FxVvAnchors::new(
+        s,
+        dd,
+        df,
+        1.0,
+        [v1, v2, skewed_v3],
+        [D::Spot; 3],
+        A::DeltaNeutral,
+    )
+    .unwrap();
+    let before_px = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        valid.vanilla_price(TapeVar::from_f64(1.40), Side::Call),
+        Err(FxDeltaError::Numerical)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_px);
+    drop(guard.stop());
+}

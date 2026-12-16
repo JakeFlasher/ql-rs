@@ -690,17 +690,25 @@ impl Fd2dHestonEngine {
                 constant * df_r
             } else if is_call {
                 T::zero()
-            } else if american {
-                (strike - s_min).max_val(T::zero())
             } else {
-                (strike * df_r - s_min * df_q).max_val(T::zero())
+                let eur = (strike * df_r - s_min * df_q).max_val(T::zero());
+                if american {
+                    eur.max_val(intrinsic[0])
+                } else {
+                    eur
+                }
             };
             let bc_high = if upper_barrier.is_some() {
                 rebate
             } else if let Some(constant) = terminal_rebate {
                 constant * df_r
             } else if is_call {
-                (s_max * df_q - strike * df_r).max_val(T::zero())
+                let eur = (s_max * df_q - strike * df_r).max_val(T::zero());
+                if american {
+                    eur.max_val(intrinsic[nx - 1])
+                } else {
+                    eur
+                }
             } else {
                 T::zero()
             };
@@ -855,7 +863,10 @@ impl Fd2dHestonEngine {
             }
 
             if american {
-                for i in 1..nx - 1 {
+                for i in 0..nx {
+                    if knocked[i] {
+                        continue;
+                    }
                     let ex = intrinsic[i];
                     for j in 0..nv {
                         u[i * nv + j] = u[i * nv + j].max_val(ex);
@@ -894,7 +905,17 @@ impl Fd2dHestonEngine {
         let lv_m = (p.v0 - v0) * (p.v0 - vp) / ((vm - v0) * (vm - vp));
         let lv_0 = (p.v0 - vm) * (p.v0 - vp) / ((v0 - vm) * (v0 - vp));
         let lv_p = (p.v0 - vm) * (p.v0 - v0) / ((vp - vm) * (vp - v0));
-        lv_m * xv[0] + lv_0 * xv[1] + lv_p * xv[2]
+        let val = lv_m * xv[0] + lv_0 * xv[1] + lv_p * xv[2];
+        if american && lower_barrier.is_none() && upper_barrier.is_none() {
+            let spot_intrinsic = if is_call {
+                (spot - strike).max_val(T::zero())
+            } else {
+                (strike - spot).max_val(T::zero())
+            };
+            val.max_val(spot_intrinsic)
+        } else {
+            val
+        }
     }
 }
 
@@ -1450,45 +1471,47 @@ impl Fd2dHestonEngine {
         market: (T, T, T, T, T),
         is_call: bool,
     ) -> Result<T, &'static str> {
-        let (spot, strike, rate, div, expiry) = market;
-        if [
-            spot, strike, rate, div, expiry, p.v0, p.kappa, p.theta, p.sigma_v, p.rho,
-        ]
-        .iter()
-        .any(|x| !x.all_lanes_finite())
-            || spot.val() <= 0.0
-            || strike.val() <= 0.0
-            || expiry.val() < 0.0
-            || p.v0.val() < 0.0
-            || p.kappa.val() < 0.0
-            || p.theta.val() < 0.0
-            || p.sigma_v.val() < 0.0
-            || p.rho.val().abs() > 1.0
-            || self.nx < 3
-            || self.nv < 3
-            || self.nt < 2
-            || !self.theta.is_finite()
-            || self.theta <= 0.0
-            || self
-                .nx
-                .checked_mul(self.nv)
-                .and_then(|n| n.checked_mul(self.nt))
-                .is_none_or(|n| n > 100_000_000)
-        {
-            return Err("invalid Heston ADI inputs or work size");
-        }
-        if expiry.val() == 0.0 {
-            return Ok((if is_call {
-                spot - strike
-            } else {
-                strike - spot
-            })
-            .max_val(T::zero()));
-        }
-        let price = self.price_european(p, spot, strike, rate, div, expiry, is_call);
-        if !price.all_lanes_finite() {
-            return Err("non-finite Heston ADI result");
-        }
-        Ok(price)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let (spot, strike, rate, div, expiry) = market;
+            if [
+                spot, strike, rate, div, expiry, p.v0, p.kappa, p.theta, p.sigma_v, p.rho,
+            ]
+            .iter()
+            .any(|x| !x.all_lanes_finite())
+                || spot.val() <= 0.0
+                || strike.val() <= 0.0
+                || expiry.val() < 0.0
+                || p.v0.val() < 0.0
+                || p.kappa.val() < 0.0
+                || p.theta.val() < 0.0
+                || p.sigma_v.val() < 0.0
+                || p.rho.val().abs() > 1.0
+                || self.nx < 3
+                || self.nv < 3
+                || self.nt < 2
+                || !self.theta.is_finite()
+                || self.theta <= 0.0
+                || self
+                    .nx
+                    .checked_mul(self.nv)
+                    .and_then(|n| n.checked_mul(self.nt))
+                    .is_none_or(|n| n > 100_000_000)
+            {
+                return Err("invalid Heston ADI inputs or work size");
+            }
+            if expiry.val() == 0.0 {
+                return Ok((if is_call {
+                    spot - strike
+                } else {
+                    strike - spot
+                })
+                .max_val(T::zero()));
+            }
+            let price = self.price_european(p, spot, strike, rate, div, expiry, is_call);
+            if !price.all_lanes_finite() {
+                return Err("non-finite Heston ADI result");
+            }
+            Ok(price)
+        })
     }
 }

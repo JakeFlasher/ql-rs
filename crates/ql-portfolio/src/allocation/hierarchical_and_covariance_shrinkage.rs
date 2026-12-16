@@ -663,6 +663,71 @@ pub struct FactorEigenRiskParityReport<T: Real = f64> {
     pub portfolio_volatility: T,
 }
 
+#[inline]
+fn jacobi_rotate_pair<T: Real>(a: &mut [Vec<T>], v: &mut [Vec<T>], p: usize, q: usize) {
+    let n = a.len();
+    let apq = a[p][q];
+    let diff = a[q][q] - a[p][p];
+    let t = if diff.val().abs() > 1e-14 && 2.0 * apq.val().abs() <= diff.val().abs() {
+        let u = (apq * 2.0) / diff;
+        u / (T::one() + (T::one() + u * u).sqrt())
+    } else {
+        let tau = diff / (apq * 2.0);
+        if tau.val() >= 0.0 {
+            T::one() / (tau + (T::one() + tau * tau).sqrt())
+        } else {
+            -T::one() / (-tau + (T::one() + tau * tau).sqrt())
+        }
+    };
+    let c = T::one() / (T::one() + t * t).sqrt();
+    let s = t * c;
+
+    let app = a[p][p] - t * apq;
+    let aqq = a[q][q] + t * apq;
+    a[p][p] = app;
+    a[q][q] = aqq;
+    a[p][q] = T::zero();
+    a[q][p] = T::zero();
+
+    for k in 0..n {
+        if k != p && k != q {
+            let akp = a[k][p];
+            let akq = a[k][q];
+            a[k][p] = c * akp - s * akq;
+            a[p][k] = a[k][p];
+            a[k][q] = s * akp + c * akq;
+            a[q][k] = a[k][q];
+        }
+        let vkp = v[k][p];
+        let vkq = v[k][q];
+        v[k][p] = c * vkp - s * vkq;
+        v[k][q] = s * vkp + c * vkq;
+    }
+}
+
+fn jacobi_ad_polish<T: Real>(a: &mut [Vec<T>], v: &mut [Vec<T>]) {
+    let n = a.len();
+    let ad_sweeps = if T::needs_second_order() { 2 } else { 1 };
+    for _ in 0..ad_sweeps {
+        let mut rotated = false;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[p][q];
+                let diff_abs = (a[q][q].val() - a[p][p].val()).abs();
+                if apq.val().abs() >= 1e-15
+                    || (apq.has_nonzero_derivative_lanes() && diff_abs > 1e-14)
+                {
+                    jacobi_rotate_pair(a, v, p, q);
+                    rotated = true;
+                }
+            }
+        }
+        if !rotated {
+            break;
+        }
+    }
+}
+
 fn jacobi_eigen_spd<T: Real>(a_in: &[Vec<T>]) -> (Vec<T>, Vec<Vec<T>>) {
     let n = a_in.len();
     let mut a = a_in.to_vec();
@@ -683,44 +748,17 @@ fn jacobi_eigen_spd<T: Real>(a_in: &[Vec<T>]) -> (Vec<T>, Vec<Vec<T>>) {
         for p in 0..n {
             for q in (p + 1)..n {
                 let apq = a[p][q];
-                if apq.val().abs() < 1e-15 {
+                let diff_abs = (a[q][q].val() - a[p][p].val()).abs();
+                if apq.val().abs() < 1e-15
+                    && (!apq.has_nonzero_derivative_lanes() || diff_abs <= 1e-14)
+                {
                     continue;
                 }
-                let diff = a[q][q] - a[p][p];
-                let tau = diff / (apq * 2.0);
-                let sign_tau = if tau.val() >= 0.0 {
-                    T::one()
-                } else {
-                    -T::one()
-                };
-                let t = sign_tau / (tau.abs() + (T::one() + tau * tau).sqrt());
-                let c = T::one() / (T::one() + t * t).sqrt();
-                let s = t * c;
-
-                let app = a[p][p] - t * apq;
-                let aqq = a[q][q] + t * apq;
-                a[p][p] = app;
-                a[q][q] = aqq;
-                a[p][q] = T::zero();
-                a[q][p] = T::zero();
-
-                for k in 0..n {
-                    if k != p && k != q {
-                        let akp = a[k][p];
-                        let akq = a[k][q];
-                        a[k][p] = c * akp - s * akq;
-                        a[p][k] = a[k][p];
-                        a[k][q] = s * akp + c * akq;
-                        a[q][k] = a[k][q];
-                    }
-                    let vkp = v[k][p];
-                    let vkq = v[k][q];
-                    v[k][p] = c * vkp - s * vkq;
-                    v[k][q] = s * vkp + c * vkq;
-                }
+                jacobi_rotate_pair(&mut a, &mut v, p, q);
             }
         }
     }
+    jacobi_ad_polish(&mut a, &mut v);
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&i, &j| a[j][j].val().total_cmp(&a[i][i].val()));
     let mut evals = Vec::with_capacity(n);
@@ -1194,33 +1232,9 @@ pub fn marchenko_pastur_denoise_covariance<T: Real>(
             break;
         }
         let (i, j) = p;
-        let tau = (c[j][j] - c[i][i]) / (c[i][j] * 2.0);
-        let sgn = if tau.val() >= 0.0 { 1.0 } else { -1.0 };
-        let t = T::from_f64(sgn) / (tau.abs() + (T::one() + tau * tau).sqrt());
-        let co = T::one() / (T::one() + t * t).sqrt();
-        let si = t * co;
-        for row in c.iter_mut().take(n) {
-            let a = row[i];
-            let b = row[j];
-            row[i] = co * a - si * b;
-            row[j] = si * a + co * b;
-        }
-        let (rows_before_j, row_j_and_after) = c.split_at_mut(j);
-        let row_i = &mut rows_before_j[i];
-        let row_j = &mut row_j_and_after[0];
-        for (a, b) in row_i.iter_mut().zip(row_j.iter_mut()).take(n) {
-            let old_a = *a;
-            let old_b = *b;
-            *a = co * old_a - si * old_b;
-            *b = si * old_a + co * old_b;
-        }
-        for row in v.iter_mut().take(n) {
-            let a = row[i];
-            let b = row[j];
-            row[i] = co * a - si * b;
-            row[j] = si * a + co * b;
-        }
+        jacobi_rotate_pair(&mut c, &mut v, i, j);
     }
+    jacobi_ad_polish(&mut c, &mut v);
     let mut eig: Vec<T> = (0..n).map(|i| c[i][i]).collect();
     let lp = (1.0 + (n as f64 / num_observations as f64).sqrt()).powi(2);
     let mut ns = T::zero();
@@ -1313,8 +1327,23 @@ pub fn solve_potters_bouchaud_rie_nonlinear_shrinkage<T: Real>(
             rie_portfolio_variance: T::zero(),
         };
     }
-    let (desc_vals, desc_vecs) = jacobi_eigen_spd(&s.sample_covariance);
-    let lambda = desc_vals.into_iter().rev().collect::<Vec<_>>();
+    // Normalize by trace / N so eigendecomposition and Stieltjes regularization floors are
+    // strictly scale-equivariant: RIE(c * S) == c * RIE(S) across all variance scales.
+    let trace_in_val: f64 = (0..n).map(|i| s.sample_covariance[i][i].val()).sum();
+    let scale_f64 = if trace_in_val.is_finite() && trace_in_val > 0.0 {
+        trace_in_val / n as f64
+    } else {
+        1.0
+    };
+    let inv_scale_f64 = 1.0 / scale_f64;
+    let s_norm: Vec<Vec<T>> = s
+        .sample_covariance
+        .iter()
+        .map(|row| row.iter().map(|&x| x * inv_scale_f64).collect())
+        .collect();
+
+    let (desc_vals, desc_vecs) = jacobi_eigen_spd(&s_norm);
+    let lambda_norm = desc_vals.into_iter().rev().collect::<Vec<_>>();
     let mut u = vec![vec![T::zero(); n]; n];
     for col in 0..n {
         for row in 0..n {
@@ -1327,11 +1356,11 @@ pub fn solve_potters_bouchaud_rie_nonlinear_shrinkage<T: Real>(
     let inv_n = T::one() / T::from_f64(n as f64);
     let mut tilde = vec![T::zero(); n];
     for k in 0..n {
-        let eta = lambda[k] / sqrt_n;
+        let eta = lambda_norm[k] / sqrt_n;
         let mut gr = T::zero();
         let mut gi = T::zero();
         for j in 0..n {
-            let diff = lambda[k] - lambda[j];
+            let diff = lambda_norm[k] - lambda_norm[j];
             let den = diff * diff + eta * eta;
             gi += eta / den.max_val(T::from_f64(1e-18));
             if j != k {
@@ -1340,40 +1369,52 @@ pub fn solve_potters_bouchaud_rie_nonlinear_shrinkage<T: Real>(
         }
         gr *= inv_n;
         gi *= inv_n;
-        let re = -q_minus_1 + q * (lambda[k] * gr + eta * gi);
-        let im = q * (lambda[k] * gi - eta * gr);
-        tilde[k] = lambda[k] / (re * re + im * im).max_val(T::from_f64(1e-18));
+        let re = -q_minus_1 + q * (lambda_norm[k] * gr + eta * gi);
+        let im = q * (lambda_norm[k] * gi - eta * gr);
+        tilde[k] = lambda_norm[k] / (re * re + im * im).max_val(T::from_f64(1e-18));
     }
-    let trace = lambda.iter().copied().fold(T::zero(), |a, x| a + x);
+    let trace_norm = lambda_norm.iter().copied().fold(T::zero(), |a, x| a + x);
     let tsum = tilde
         .iter()
         .copied()
         .fold(T::zero(), |a, x| a + x)
         .max_val(T::from_f64(1e-18));
-    let clean = tilde
+    let clean_norm = tilde
         .iter()
-        .map(|x| (*x * trace / tsum).max_val(T::from_f64(1e-12)))
+        .map(|x| (*x * trace_norm / tsum).max_val(T::from_f64(1e-12)))
         .collect::<Vec<_>>();
-    let mut cov = vec![vec![T::zero(); n]; n];
+    let mut cov_norm = vec![vec![T::zero(); n]; n];
     for k in 0..n {
         for i in 0..n {
             for j in i..n {
-                cov[i][j] += clean[k] * u[i][k] * u[j][k];
-                cov[j][i] = cov[i][j];
+                cov_norm[i][j] += clean_norm[k] * u[i][k] * u[j][k];
+                cov_norm[j][i] = cov_norm[i][j];
             }
         }
     }
-    let raw_min = lambda
+    let raw_min_norm = lambda_norm
         .iter()
         .copied()
         .fold(T::from_f64(1e12), |a, x| a.min_val(x));
-    let raw_max = lambda.iter().copied().fold(T::zero(), |a, x| a.max_val(x));
-    let cmin = clean
+    let raw_max_norm = lambda_norm
+        .iter()
+        .copied()
+        .fold(T::zero(), |a, x| a.max_val(x));
+    let cmin_norm = clean_norm
         .iter()
         .copied()
         .fold(T::from_f64(1e12), |a, x| a.min_val(x));
-    let cmax = clean.iter().copied().fold(T::zero(), |a, x| a.max_val(x));
-    let w = mvw(&cov);
+    let cmax_norm = clean_norm
+        .iter()
+        .copied()
+        .fold(T::zero(), |a, x| a.max_val(x));
+    let w = mvw(&cov_norm);
+    let lambda: Vec<T> = lambda_norm.into_iter().map(|x| x * scale_f64).collect();
+    let clean: Vec<T> = clean_norm.into_iter().map(|x| x * scale_f64).collect();
+    let cov: Vec<Vec<T>> = cov_norm
+        .into_iter()
+        .map(|row| row.into_iter().map(|x| x * scale_f64).collect())
+        .collect();
     let mut pv = T::zero();
     for i in 0..n {
         for j in 0..n {
@@ -1384,11 +1425,11 @@ pub fn solve_potters_bouchaud_rie_nonlinear_shrinkage<T: Real>(
         aspect_ratio_q: q,
         raw_eigenvalues: lambda,
         rie_cleaned_eigenvalues: clean,
-        raw_condition_number: raw_max / raw_min.max_val(T::from_f64(1e-12)),
-        rie_condition_number: cmax / cmin.max_val(T::from_f64(1e-12)),
+        raw_condition_number: raw_max_norm / raw_min_norm.max_val(T::from_f64(1e-12)),
+        rie_condition_number: cmax_norm / cmin_norm.max_val(T::from_f64(1e-12)),
         cleaned_covariance: cov,
         rie_min_variance_weights: w,
-        raw_min_variance_weights: mvw(&s.sample_covariance),
+        raw_min_variance_weights: mvw(&s_norm),
         rie_portfolio_variance: pv,
     }
 }

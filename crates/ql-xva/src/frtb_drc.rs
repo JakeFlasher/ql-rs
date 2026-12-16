@@ -733,6 +733,12 @@ fn finalize_drc_bucket<T: Real>(
 pub fn try_compute_frtb_drc<T: Real>(
     spec: &FrtbDrcSpec<T>,
 ) -> Result<FrtbDrcReport<T>, FrtbDrcError> {
+    ql_ad::TapeScope::rollback_on_err(|| try_compute_frtb_drc_inner(spec))
+}
+
+fn try_compute_frtb_drc_inner<T: Real>(
+    spec: &FrtbDrcSpec<T>,
+) -> Result<FrtbDrcReport<T>, FrtbDrcError> {
     let mut seen_positions = BTreeSet::new();
     let mut kinks = Vec::new();
     let mut nondiff = false;
@@ -812,32 +818,34 @@ pub fn try_compute_frtb_sa_complete<T: Real>(
     drc: &FrtbDrcSpec<T>,
     qccp: Option<&QccpSpecV17<T>>,
 ) -> Result<FrtbSaCompleteReport<T>, FrtbSaCompleteError> {
-    let sbm_report = try_compute_frtb_sbm_v17(sbm)?;
-    let drc_report = try_compute_frtb_drc(drc)?;
-    let qccp_report = qccp.map(try_compute_qccp_v17).transpose()?;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let sbm_report = try_compute_frtb_sbm_v17(sbm)?;
+        let drc_report = try_compute_frtb_drc(drc)?;
+        let qccp_report = qccp.map(try_compute_qccp_v17).transpose()?;
 
-    let market_risk_capital = sbm_report.charge + sbm_report.rrao.total + drc_report.total_drc;
-    let qccp_k_cm = qccp_report
-        .as_ref()
-        .map_or_else(T::zero, |report| report.total_k_cm);
-    let total_capital = market_risk_capital + qccp_k_cm;
+        let market_risk_capital = sbm_report.charge + sbm_report.rrao.total + drc_report.total_drc;
+        let qccp_k_cm = qccp_report
+            .as_ref()
+            .map_or_else(T::zero, |report| report.total_k_cm);
+        let total_capital = market_risk_capital + qccp_k_cm;
 
-    if !market_risk_capital.all_lanes_finite() || !total_capital.all_lanes_finite() {
-        return Err(FrtbSaCompleteError::Numerical(
-            "non-finite unified FRTB-SA capital".into(),
-        ));
-    }
+        if !market_risk_capital.all_lanes_finite() || !total_capital.all_lanes_finite() {
+            return Err(FrtbSaCompleteError::Numerical(
+                "non-finite unified FRTB-SA capital".into(),
+            ));
+        }
 
-    let non_differentiable = sbm_report.non_differentiable
-        || drc_report.non_differentiable
-        || qccp_report.as_ref().is_some_and(|r| r.non_differentiable);
+        let non_differentiable = sbm_report.non_differentiable
+            || drc_report.non_differentiable
+            || qccp_report.as_ref().is_some_and(|r| r.non_differentiable);
 
-    Ok(FrtbSaCompleteReport {
-        sbm_report,
-        drc_report,
-        qccp_report,
-        market_risk_capital,
-        total_capital,
-        non_differentiable,
+        Ok(FrtbSaCompleteReport {
+            sbm_report,
+            drc_report,
+            qccp_report,
+            market_risk_capital,
+            total_capital,
+            non_differentiable,
+        })
     })
 }

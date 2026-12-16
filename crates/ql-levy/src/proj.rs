@@ -77,7 +77,7 @@ pub struct BlackScholesLevy<T: Real = f64> {
 impl<T: Real> BlackScholesLevy<T> {
     /// Validate finite non-negative volatility.
     pub fn validate_martingale_domain(&self) -> Result<(), &'static str> {
-        if !self.sigma.val().is_finite() || self.sigma.val() < 0.0 {
+        if !self.sigma.all_lanes_finite() || self.sigma.val() < 0.0 {
             return Err("Black-Scholes Levy requires finite sigma >= 0");
         }
         Ok(())
@@ -539,6 +539,11 @@ fn cplx_mat_exp<T: Real>(a: &[(T, T)], m: usize) -> Result<Vec<(T, T)>, LevyProj
         let mut col_sum = 0.0_f64;
         for i in 0..m {
             let entry = a[i * m + j];
+            if !entry.0.all_lanes_finite() || !entry.1.all_lanes_finite() {
+                return Err(LevyProjError::NumericalFailure(
+                    "non-finite entry in CTMC matrix exponential",
+                ));
+            }
             let mag = entry.0.val().hypot(entry.1.val());
             if !mag.is_finite() {
                 return Err(LevyProjError::NumericalFailure(
@@ -765,7 +770,8 @@ fn validate_levy_model<T: Real, M: LevyModel<T>>(model: &M) -> Result<T, LevyPro
 }
 
 fn cumulant_half_width<T: Real>(c1: T, c2: T, c4: T) -> Result<T, LevyProjError> {
-    if !c1.val().is_finite() || !c2.val().is_finite() || !c4.val().is_finite() || c2.val() < 0.0 {
+    if !c1.all_lanes_finite() || !c2.all_lanes_finite() || !c4.all_lanes_finite() || c2.val() < 0.0
+    {
         return Err(LevyProjError::InvalidModel("invalid Levy cumulants"));
     }
     let abs_c4 = if c4.val() >= 0.0 { c4 } else { -c4 };
@@ -826,7 +832,7 @@ fn project_from_cf_samples<T: Real>(
     let mut exp_sum = T::zero();
     for (j, &(re, _)) in fft_buf.iter().take(k_basis).enumerate() {
         let beta_j = re * c_prefactor;
-        if !beta_j.val().is_finite() {
+        if !beta_j.all_lanes_finite() {
             return Err(LevyProjError::NumericalFailure(
                 "non-finite dual B-spline coefficient",
             ));
@@ -863,50 +869,55 @@ pub fn project_levy_transition_density<T: Real, M: LevyModel<T>>(
     grid_power: usize,
     spline_order: ProjSplineOrder,
 ) -> Result<ProjectedLevyDensity<T>, LevyProjError> {
-    let k_basis = validate_grid_power(grid_power)?;
-    if !rate.val().is_finite()
-        || !div_yield.val().is_finite()
-        || !dt.val().is_finite()
-        || dt.val() <= 0.0
-    {
-        return Err(LevyProjError::InvalidInput(
-            "rate and div_yield must be finite and dt > 0",
-        ));
-    }
-    let comp = validate_levy_model(model)?;
-    let (c1, c2, c4) = model.cumulants(rate, div_yield, dt);
-    let alpha = cumulant_half_width_f64(c1.val(), c2.val(), c4.val())?;
-    if c2.val() <= 1e-18 {
-        return Err(LevyProjError::InvalidModel(
-            "transition density requires strictly positive variance over dt",
-        ));
-    }
-    let dx = T::from_f64((2.0 * alpha) / k_basis as f64);
-    let x_min = c1 - dx * (k_basis as f64 * 0.5);
-    let n_fft = 2 * k_basis;
-    let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
-    let drift = rate - div_yield + comp;
-    let mut cf_samples = Vec::with_capacity(n_fft);
-    for idx in 0..n_fft {
-        let omega = d_omega * idx as f64;
-        let (re_psi, im_psi) = model.char_exponent(omega);
-        let amp = (re_psi * dt).exp();
-        let ph = (im_psi + omega * drift) * dt;
-        if !amp.val().is_finite() || !ph.val().is_finite() {
-            return Err(LevyProjError::NumericalFailure(
-                "non-finite Levy characteristic function sample",
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let k_basis = validate_grid_power(grid_power)?;
+        if !rate.all_lanes_finite()
+            || !div_yield.all_lanes_finite()
+            || !dt.all_lanes_finite()
+            || dt.val() <= 0.0
+        {
+            return Err(LevyProjError::InvalidInput(
+                "rate and div_yield must be finite and dt > 0",
             ));
         }
-        cf_samples.push((amp * ph.cos(), amp * ph.sin()));
-    }
-    let expected_exp_x = ((rate - div_yield) * dt).exp();
-    let (dual_coeffs, diagnostics) =
-        project_from_cf_samples(&cf_samples, x_min, dx, spline_order, expected_exp_x)?;
-    Ok(ProjectedLevyDensity {
-        x_min,
-        grid_spacing: dx,
-        dual_coeffs,
-        diagnostics,
+        let comp = validate_levy_model(model)?;
+        let (c1, c2, c4) = model.cumulants(rate, div_yield, dt);
+        if !c1.all_lanes_finite() || !c2.all_lanes_finite() || !c4.all_lanes_finite() {
+            return Err(LevyProjError::InvalidModel("invalid Levy cumulants"));
+        }
+        let alpha = cumulant_half_width_f64(c1.val(), c2.val(), c4.val())?;
+        if c2.val() <= 1e-18 {
+            return Err(LevyProjError::InvalidModel(
+                "transition density requires strictly positive variance over dt",
+            ));
+        }
+        let dx = T::from_f64((2.0 * alpha) / k_basis as f64);
+        let x_min = c1 - dx * (k_basis as f64 * 0.5);
+        let n_fft = 2 * k_basis;
+        let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
+        let drift = rate - div_yield + comp;
+        let mut cf_samples = Vec::with_capacity(n_fft);
+        for idx in 0..n_fft {
+            let omega = d_omega * idx as f64;
+            let (re_psi, im_psi) = model.char_exponent(omega);
+            let amp = (re_psi * dt).exp();
+            let ph = (im_psi + omega * drift) * dt;
+            if !amp.all_lanes_finite() || !ph.all_lanes_finite() {
+                return Err(LevyProjError::NumericalFailure(
+                    "non-finite Levy characteristic function sample",
+                ));
+            }
+            cf_samples.push((amp * ph.cos(), amp * ph.sin()));
+        }
+        let expected_exp_x = ((rate - div_yield) * dt).exp();
+        let (dual_coeffs, diagnostics) =
+            project_from_cf_samples(&cf_samples, x_min, dx, spline_order, expected_exp_x)?;
+        Ok(ProjectedLevyDensity {
+            x_min,
+            grid_spacing: dx,
+            dual_coeffs,
+            diagnostics,
+        })
     })
 }
 
@@ -1183,323 +1194,393 @@ fn price_proj_occupation_impl<T: Real, M: LevyModel<T>>(
     spec: &ProjOccupationSpec<T>,
     use_direct_toeplitz: bool,
 ) -> Result<ProjOccupationReport<T>, LevyProjError> {
-    let k_basis = validate_grid_power(spec.grid_power)?;
-    if [
-        spec.spot,
-        spec.strike,
-        spec.barrier,
-        spec.rate,
-        spec.div_yield,
-        spec.expiry,
-    ]
-    .iter()
-    .any(|x| !x.val().is_finite())
-        || spec.spot.val() <= 0.0
-        || spec.strike.val() <= 0.0
-        || spec.barrier.val() <= 0.0
-        || spec.expiry.val() <= 0.0
-    {
-        return Err(LevyProjError::InvalidInput(
-            "spot, strike, barrier, and expiry must be finite and strictly positive",
-        ));
-    }
-    if spec.monitoring_dates == 0 || spec.monitoring_dates > 100_000 {
-        return Err(LevyProjError::InvalidInput(
-            "monitoring_dates must be in 1..=100000",
-        ));
-    }
-    match spec.contract_kind {
-        OccupationContractKind::ProportionalStep { step_rate } => {
-            if !step_rate.val().is_finite() || step_rate.val() < 0.0 {
-                return Err(LevyProjError::InvalidInput(
-                    "ProportionalStep step_rate must be finite and >= 0",
-                ));
-            }
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let k_basis = validate_grid_power(spec.grid_power)?;
+        if [
+            spec.spot,
+            spec.strike,
+            spec.barrier,
+            spec.rate,
+            spec.div_yield,
+            spec.expiry,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
+            || spec.spot.val() <= 0.0
+            || spec.strike.val() <= 0.0
+            || spec.barrier.val() <= 0.0
+            || spec.expiry.val() <= 0.0
+        {
+            return Err(LevyProjError::InvalidInput(
+                "spot, strike, barrier, and expiry must be finite and strictly positive",
+            ));
         }
-        OccupationContractKind::ResettingParisian { max_breach_steps }
-        | OccupationContractKind::CumulativeParasian { max_breach_steps } => {
-            if max_breach_steps == 0 {
-                return Err(LevyProjError::InvalidInput("max_breach_steps must be >= 1"));
-            }
+        if spec.monitoring_dates == 0 || spec.monitoring_dates > 100_000 {
+            return Err(LevyProjError::InvalidInput(
+                "monitoring_dates must be in 1..=100000",
+            ));
         }
-        OccupationContractKind::FadeIn | OccupationContractKind::FadeOut => {}
-    }
+        match spec.contract_kind {
+            OccupationContractKind::ProportionalStep { step_rate } => {
+                if !step_rate.all_lanes_finite() || step_rate.val() < 0.0 {
+                    return Err(LevyProjError::InvalidInput(
+                        "ProportionalStep step_rate must be finite and >= 0",
+                    ));
+                }
+            }
+            OccupationContractKind::ResettingParisian { max_breach_steps }
+            | OccupationContractKind::CumulativeParasian { max_breach_steps } => {
+                if max_breach_steps == 0 {
+                    return Err(LevyProjError::InvalidInput("max_breach_steps must be >= 1"));
+                }
+            }
+            OccupationContractKind::FadeIn | OccupationContractKind::FadeOut => {}
+        }
 
-    let comp = validate_levy_model(model)?;
-    let m_steps = spec.monitoring_dates;
-    let dt = spec.expiry / m_steps as f64;
-    let (c1_t, c2_t, c4_t) = model.cumulants(spec.rate, spec.div_yield, spec.expiry);
-    let (c1_dt, c2_dt, c4_dt) = model.cumulants(spec.rate, spec.div_yield, dt);
-    if c2_dt.val() <= 1e-18 {
-        return Err(LevyProjError::InvalidModel(
-            "BPROJ requires strictly positive variance per step",
-        ));
-    }
-    let width_t = cumulant_half_width_f64(c1_t.val(), c2_t.val(), c4_t.val())? + c1_t.val().abs();
-    let width_dt =
-        cumulant_half_width_f64(c1_dt.val(), c2_dt.val(), c4_dt.val())? + c1_dt.val().abs();
-    let h = (spec.barrier / spec.spot).ln();
-    let log_k = (spec.strike / spec.spot).ln();
-    let phys_alpha = width_t
-        .max(width_dt)
-        .max(2.2 * h.val().abs())
-        .max(2.2 * log_k.val().abs())
-        .max(0.6);
-    let req_alpha = 1.15 * phys_alpha;
-    let dx0 = (2.0 * req_alpha) / k_basis as f64;
+        let comp = validate_levy_model(model)?;
+        let m_steps = spec.monitoring_dates;
+        let dt = spec.expiry / m_steps as f64;
+        let (c1_t, c2_t, c4_t) = model.cumulants(spec.rate, spec.div_yield, spec.expiry);
+        let (c1_dt, c2_dt, c4_dt) = model.cumulants(spec.rate, spec.div_yield, dt);
+        if ![c1_t, c2_t, c4_t, c1_dt, c2_dt, c4_dt]
+            .iter()
+            .all(|x| x.all_lanes_finite())
+        {
+            return Err(LevyProjError::InvalidModel("invalid Levy cumulants"));
+        }
+        if c2_dt.val() <= 1e-18 {
+            return Err(LevyProjError::InvalidModel(
+                "BPROJ requires strictly positive variance per step",
+            ));
+        }
+        let width_t =
+            cumulant_half_width_f64(c1_t.val(), c2_t.val(), c4_t.val())? + c1_t.val().abs();
+        let width_dt =
+            cumulant_half_width_f64(c1_dt.val(), c2_dt.val(), c4_dt.val())? + c1_dt.val().abs();
+        let h = (spec.barrier / spec.spot).ln();
+        let log_k = (spec.strike / spec.spot).ln();
+        let phys_alpha = width_t
+            .max(width_dt)
+            .max(2.2 * h.val().abs())
+            .max(2.2 * log_k.val().abs())
+            .max(0.6);
+        let req_alpha = 1.15 * phys_alpha;
+        let dx0 = (2.0 * req_alpha) / k_basis as f64;
 
-    let n0 = k_basis / 2;
-    let abs_h_val = h.val().abs();
-    let (dx, n_h_opt): (T, Option<usize>) = if abs_h_val >= dx0
-        || (abs_h_val > 1e-12 && (n0 as f64) * abs_h_val >= 0.85 * phys_alpha)
-    {
-        let m_h = ((abs_h_val / dx0).floor() as usize).max(1).min(k_basis / 3);
-        let abs_h = if h.val() >= 0.0 { h } else { -h };
-        let n_h = if h.val() >= 0.0 { n0 + m_h } else { n0 - m_h };
-        (abs_h / m_h as f64, Some(n_h))
-    } else if abs_h_val <= 1e-14 {
-        (T::from_f64(dx0), Some(n0))
-    } else {
-        // Microscopic nonzero |h| where stretching to m_h=1 would collapse outer tails:
-        // keep dx0 and split terminal/continuation quadrature at exact sub-grid h.
-        (T::from_f64(dx0), None)
-    };
-
-    // Cap extreme outer-wing nodes beyond 75% of the half-grid using a pure grid-index radius
-    // so exp(x_j) never amplifies 1e-16 FFT roundoff and finite-difference bumps never flip a mask index.
-    let cap_radius = ((k_basis * 3) / 8).max(4).min(n0 - 1);
-
-    // Project single-step transition kernel on lag grid z_q = (q - K/2) * dx.
-    let z_min = -dx * (n0 as f64);
-    let n_fft = 2 * k_basis;
-    let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
-    let drift = spec.rate - spec.div_yield + comp;
-    let mut cf_samples = Vec::with_capacity(n_fft);
-    for idx in 0..n_fft {
-        let omega = d_omega * idx as f64;
-        let (re_psi, im_psi) = model.char_exponent(omega);
-        let amp = (re_psi * dt).exp();
-        let ph = (im_psi + omega * drift) * dt;
-        cf_samples.push((amp * ph.cos(), amp * ph.sin()));
-    }
-    let expected_exp_dt = ((spec.rate - spec.div_yield) * dt).exp();
-    let (betas, diagnostics) =
-        project_from_cf_samples(&cf_samples, z_min, dx, spec.spline_order, expected_exp_dt)?;
-
-    let df_dt = (-spec.rate * dt).exp();
-    let bar_beta: Vec<T> = betas.iter().map(|&b| b * (df_dt * dx)).collect();
-    let circulant_hat = if use_direct_toeplitz {
-        Vec::new()
-    } else {
-        build_proj_toeplitz_circulant_symbol(&bar_beta)
-    };
-    let propagate = |theta: &[T]| -> Vec<T> {
-        let mut raw = if use_direct_toeplitz {
-            apply_proj_toeplitz_direct(&bar_beta, theta)
+        let n0 = k_basis / 2;
+        let abs_h_val = h.val().abs();
+        let (dx, n_h_opt): (T, Option<usize>) = if abs_h_val >= dx0
+            || (abs_h_val > 1e-12 && (n0 as f64) * abs_h_val >= 0.85 * phys_alpha)
+        {
+            let m_h = ((abs_h_val / dx0).floor() as usize).max(1).min(k_basis / 3);
+            let abs_h = if h.val() >= 0.0 { h } else { -h };
+            let n_h = if h.val() >= 0.0 { n0 + m_h } else { n0 - m_h };
+            (abs_h / m_h as f64, Some(n_h))
         } else {
-            apply_proj_toeplitz_fft(&circulant_hat, theta)
+            // Small or zero |h| where stretching to m_h=1 would collapse outer tails:
+            // keep dx0 and split terminal/continuation quadrature at exact sub-grid h so
+            // AD barrier/spot sensitivities remain intact even when spot == barrier.
+            (T::from_f64(dx0), None)
         };
-        for (j, slot) in raw.iter_mut().enumerate() {
+
+        // Cap extreme outer-wing nodes beyond 75% of the half-grid using a pure grid-index radius
+        // so exp(x_j) never amplifies 1e-16 FFT roundoff and finite-difference bumps never flip a mask index.
+        let cap_radius = ((k_basis * 3) / 8).max(4).min(n0 - 1);
+
+        // Project single-step transition kernel on lag grid z_q = (q - K/2) * dx.
+        let z_min = -dx * (n0 as f64);
+        let n_fft = 2 * k_basis;
+        let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
+        let drift = spec.rate - spec.div_yield + comp;
+        let mut cf_samples = Vec::with_capacity(n_fft);
+        for idx in 0..n_fft {
+            let omega = d_omega * idx as f64;
+            let (re_psi, im_psi) = model.char_exponent(omega);
+            let amp = (re_psi * dt).exp();
+            let ph = (im_psi + omega * drift) * dt;
+            cf_samples.push((amp * ph.cos(), amp * ph.sin()));
+        }
+        let expected_exp_dt = ((spec.rate - spec.div_yield) * dt).exp();
+        let (betas, diagnostics) =
+            project_from_cf_samples(&cf_samples, z_min, dx, spec.spline_order, expected_exp_dt)?;
+
+        let df_dt = (-spec.rate * dt).exp();
+        let bar_beta: Vec<T> = betas.iter().map(|&b| b * (df_dt * dx)).collect();
+        let circulant_hat = if use_direct_toeplitz {
+            Vec::new()
+        } else {
+            build_proj_toeplitz_circulant_symbol(&bar_beta)
+        };
+        let propagate = |theta: &[T]| -> Vec<T> {
+            let mut raw = if use_direct_toeplitz {
+                apply_proj_toeplitz_direct(&bar_beta, theta)
+            } else {
+                apply_proj_toeplitz_fft(&circulant_hat, theta)
+            };
+            for (j, slot) in raw.iter_mut().enumerate() {
+                if j.abs_diff(n0) > cap_radius {
+                    *slot = T::zero();
+                }
+            }
+            raw
+        };
+
+        // Terminal split payoff inner products on (-inf, h] ("left") and [h, +inf) ("right").
+        let mut theta_left_m = vec![T::zero(); k_basis];
+        let mut theta_right_m = vec![T::zero(); k_basis];
+        let neg_big = T::from_f64(-8.0);
+        let pos_big = T::from_f64(8.0);
+        for j in 0..k_basis {
             if j.abs_diff(n0) > cap_radius {
-                *slot = T::zero();
+                continue;
             }
-        }
-        raw
-    };
-
-    // Terminal split payoff inner products on (-inf, h] ("left") and [h, +inf) ("right").
-    let mut theta_left_m = vec![T::zero(); k_basis];
-    let mut theta_right_m = vec![T::zero(); k_basis];
-    let neg_big = T::from_f64(-8.0);
-    let pos_big = T::from_f64(8.0);
-    for j in 0..k_basis {
-        if j.abs_diff(n0) > cap_radius {
-            continue;
-        }
-        let x_j = dx * ((j as isize - n0 as isize) as f64);
-        let u_h = if let Some(nh) = n_h_opt {
-            T::from_f64((nh as isize - j as isize) as f64)
-        } else {
-            (h - x_j) / dx
-        };
-        theta_left_m[j] = bspline_clipped_vanilla_inner_product(
-            spec.spot,
-            spec.strike,
-            x_j,
-            dx,
-            spec.option_type,
-            neg_big,
-            u_h,
-            spec.spline_order,
-        );
-        theta_right_m[j] = bspline_clipped_vanilla_inner_product(
-            spec.spot,
-            spec.strike,
-            x_j,
-            dx,
-            spec.option_type,
-            u_h,
-            pos_big,
-            spec.spline_order,
-        );
-    }
-
-    let n_split = n_h_opt.unwrap_or_else(|| {
-        ((n0 as f64 + (h / dx).val()).round() as isize).clamp(2, k_basis as isize - 3) as usize
-    });
-    let split_quadrature = |v_breach: &[T], v_safe: &[T]| -> Vec<T> {
-        let (v_left, v_right) = match spec.barrier_side {
-            ProjBarrierSide::Down => (&v_breach[..=n_split], &v_safe[n_split..]),
-            ProjBarrierSide::Up => (&v_safe[..=n_split], &v_breach[n_split..]),
-        };
-        let mut theta = vec![T::zero(); k_basis];
-        accumulate_onesided_continuation_quadrature(
-            v_left,
-            0,
-            k_basis,
-            spec.spline_order,
-            &mut theta,
-        );
-        accumulate_onesided_continuation_quadrature(
-            v_right,
-            n_split,
-            k_basis,
-            spec.spline_order,
-            &mut theta,
-        );
-        theta
-    };
-
-    let (theta_breach_m, theta_safe_m) = match spec.barrier_side {
-        ProjBarrierSide::Down => (&theta_left_m, &theta_right_m),
-        ProjBarrierSide::Up => (&theta_right_m, &theta_left_m),
-    };
-
-    let price = match spec.contract_kind {
-        OccupationContractKind::ProportionalStep { step_rate } => {
-            let gamma = (-step_rate * dt).exp();
-            let mut theta_m = vec![T::zero(); k_basis];
-            for j in 0..k_basis {
-                theta_m[j] = theta_breach_m[j] * gamma + theta_safe_m[j];
-            }
-            let mut v = propagate(&theta_m);
-            for _ in (1..m_steps).rev() {
-                let v_damped: Vec<T> = v.iter().map(|&val| val * gamma).collect();
-                let theta = split_quadrature(&v_damped, &v);
-                v = propagate(&theta);
-            }
-            v[n0]
-        }
-        OccupationContractKind::FadeIn | OccupationContractKind::FadeOut => {
-            let is_fade_in = matches!(spec.contract_kind, OccupationContractKind::FadeIn);
-            let inv_m = 1.0 / m_steps as f64;
-            let mut theta_van_m = vec![T::zero(); k_basis];
-            let mut theta_fader_m = vec![T::zero(); k_basis];
-            for j in 0..k_basis {
-                theta_van_m[j] = theta_breach_m[j] + theta_safe_m[j];
-                theta_fader_m[j] = if is_fade_in {
-                    theta_breach_m[j] * inv_m
-                } else {
-                    theta_safe_m[j] * inv_m
-                };
-            }
-            let mut v_van = propagate(&theta_van_m);
-            let mut v_fader = propagate(&theta_fader_m);
-            for step in (1..m_steps).rev() {
-                let mut u_active = Vec::with_capacity(k_basis);
-                for j in 0..k_basis {
-                    u_active.push(v_fader[j] + v_van[j] * inv_m);
-                }
-                let theta_f = if is_fade_in {
-                    split_quadrature(&u_active, &v_fader)
-                } else {
-                    split_quadrature(&v_fader, &u_active)
-                };
-                v_fader = propagate(&theta_f);
-                if step > 1 {
-                    let theta_v = split_quadrature(&v_van, &v_van);
-                    v_van = propagate(&theta_v);
-                }
-            }
-            v_fader[n0]
-        }
-        OccupationContractKind::ResettingParisian { max_breach_steps }
-        | OccupationContractKind::CumulativeParasian { max_breach_steps } => {
-            let is_resetting = matches!(
-                spec.contract_kind,
-                OccupationContractKind::ResettingParisian { .. }
+            let x_j = dx * ((j as isize - n0 as isize) as f64);
+            let u_h = if let Some(nh) = n_h_opt {
+                T::from_f64((nh as isize - j as isize) as f64)
+            } else {
+                (h - x_j) / dx
+            };
+            theta_left_m[j] = bspline_clipped_vanilla_inner_product(
+                spec.spot,
+                spec.strike,
+                x_j,
+                dx,
+                spec.option_type,
+                neg_big,
+                u_h,
+                spec.spline_order,
             );
-            let gamma_cap = max_breach_steps;
-            if gamma_cap > m_steps {
-                // Impossible to accumulate max_breach_steps breaches in m_steps dates.
-                if spec.knock_in {
-                    T::zero()
+            theta_right_m[j] = bspline_clipped_vanilla_inner_product(
+                spec.spot,
+                spec.strike,
+                x_j,
+                dx,
+                spec.option_type,
+                u_h,
+                pos_big,
+                spec.spline_order,
+            );
+        }
+
+        let n_split = n_h_opt.unwrap_or_else(|| {
+            ((n0 as f64 + (h / dx).val()).round() as isize).clamp(3, k_basis as isize - 4) as usize
+        });
+        let subgrid_delta_h = if n_h_opt.is_none() {
+            Some(h / dx - T::from_f64((n_split as isize - n0 as isize) as f64))
+        } else {
+            None
+        };
+        let split_quadrature = |v_breach: &[T], v_safe: &[T]| -> Vec<T> {
+            let (v_left, v_right) = match spec.barrier_side {
+                ProjBarrierSide::Down => (&v_breach[..=n_split], &v_safe[n_split..]),
+                ProjBarrierSide::Up => (&v_safe[..=n_split], &v_breach[n_split..]),
+            };
+            let mut theta = vec![T::zero(); k_basis];
+            accumulate_onesided_continuation_quadrature(
+                v_left,
+                0,
+                k_basis,
+                spec.spline_order,
+                &mut theta,
+            );
+            accumulate_onesided_continuation_quadrature(
+                v_right,
+                n_split,
+                k_basis,
+                spec.spline_order,
+                &mut theta,
+            );
+            if let Some(delta_h) = subgrid_delta_h {
+                let radius: usize = match spec.spline_order {
+                    ProjSplineOrder::Linear => 2,
+                    ProjSplineOrder::Cubic => 3,
+                };
+                let j_lo = n_split.saturating_sub(radius);
+                let j_hi = (n_split + radius).min(k_basis - 1);
+                let mut u_q = [T::zero(); 5];
+                let mut diff_w = [T::zero(); 5];
+                for q in 0..5 {
+                    let u = delta_h * GL5_UNIT_NODES[q];
+                    u_q[q] = u;
+                    let (vl, vr) = match spec.spline_order {
+                        ProjSplineOrder::Linear => {
+                            let l0 = v_left[n_split - 1];
+                            let l1 = v_left[n_split];
+                            let r0 = v_right[0];
+                            let r1 = v_right[1];
+                            (l1 + u * (l1 - l0), r0 + u * (r1 - r0))
+                        }
+                        ProjSplineOrder::Cubic => {
+                            let l0 = v_left[n_split - 3];
+                            let l1 = v_left[n_split - 2];
+                            let l2 = v_left[n_split - 1];
+                            let l3 = v_left[n_split];
+                            let u1 = u + T::one();
+                            let u2 = u + T::from_f64(2.0);
+                            let u3 = u + T::from_f64(3.0);
+                            let vl = l0 * (u * u1 * u2 * (-1.0 / 6.0))
+                                + l1 * (u * u1 * u3 * 0.5)
+                                + l2 * (u * u2 * u3 * (-0.5))
+                                + l3 * (u1 * u2 * u3 * (1.0 / 6.0));
+                            let r0 = v_right[0];
+                            let r1 = v_right[1];
+                            let r2 = v_right[2];
+                            let r3 = v_right[3];
+                            let m1 = u - T::one();
+                            let m2 = u - T::from_f64(2.0);
+                            let m3 = u - T::from_f64(3.0);
+                            let vr = r0 * (m1 * m2 * m3 * (-1.0 / 6.0))
+                                + r1 * (u * m2 * m3 * 0.5)
+                                + r2 * (u * m1 * m3 * (-0.5))
+                                + r3 * (u * m1 * m2 * (1.0 / 6.0));
+                            (vl, vr)
+                        }
+                    };
+                    diff_w[q] = (vl - vr) * (delta_h * GL5_UNIT_WEIGHTS[q]);
+                }
+                for (j, slot) in theta.iter_mut().enumerate().take(j_hi + 1).skip(j_lo) {
+                    let d = T::from_f64((j as isize - n_split as isize) as f64);
+                    let mut corr = T::zero();
+                    for q in 0..5 {
+                        corr += diff_w[q] * eval_primal_bspline(u_q[q] - d, spec.spline_order);
+                    }
+                    *slot += corr;
+                }
+            }
+            theta
+        };
+
+        let (theta_breach_m, theta_safe_m) = match spec.barrier_side {
+            ProjBarrierSide::Down => (&theta_left_m, &theta_right_m),
+            ProjBarrierSide::Up => (&theta_right_m, &theta_left_m),
+        };
+
+        let price = match spec.contract_kind {
+            OccupationContractKind::ProportionalStep { step_rate } => {
+                let gamma = (-step_rate * dt).exp();
+                let mut theta_m = vec![T::zero(); k_basis];
+                for j in 0..k_basis {
+                    theta_m[j] = theta_breach_m[j] * gamma + theta_safe_m[j];
+                }
+                let mut v = propagate(&theta_m);
+                for _ in (1..m_steps).rev() {
+                    let v_damped: Vec<T> = v.iter().map(|&val| val * gamma).collect();
+                    let theta = split_quadrature(&v_damped, &v);
+                    v = propagate(&theta);
+                }
+                v[n0]
+            }
+            OccupationContractKind::FadeIn | OccupationContractKind::FadeOut => {
+                let is_fade_in = matches!(spec.contract_kind, OccupationContractKind::FadeIn);
+                let inv_m = 1.0 / m_steps as f64;
+                let mut theta_van_m = vec![T::zero(); k_basis];
+                let mut theta_fader_m = vec![T::zero(); k_basis];
+                for j in 0..k_basis {
+                    theta_van_m[j] = theta_breach_m[j] + theta_safe_m[j];
+                    theta_fader_m[j] = if is_fade_in {
+                        theta_breach_m[j] * inv_m
+                    } else {
+                        theta_safe_m[j] * inv_m
+                    };
+                }
+                let mut v_van = propagate(&theta_van_m);
+                let mut v_fader = propagate(&theta_fader_m);
+                for step in (1..m_steps).rev() {
+                    let mut u_active = Vec::with_capacity(k_basis);
+                    for j in 0..k_basis {
+                        u_active.push(v_fader[j] + v_van[j] * inv_m);
+                    }
+                    let theta_f = if is_fade_in {
+                        split_quadrature(&u_active, &v_fader)
+                    } else {
+                        split_quadrature(&v_fader, &u_active)
+                    };
+                    v_fader = propagate(&theta_f);
+                    if step > 1 {
+                        let theta_v = split_quadrature(&v_van, &v_van);
+                        v_van = propagate(&theta_v);
+                    }
+                }
+                v_fader[n0]
+            }
+            OccupationContractKind::ResettingParisian { max_breach_steps }
+            | OccupationContractKind::CumulativeParasian { max_breach_steps } => {
+                let is_resetting = matches!(
+                    spec.contract_kind,
+                    OccupationContractKind::ResettingParisian { .. }
+                );
+                let gamma_cap = max_breach_steps;
+                if gamma_cap > m_steps {
+                    // Impossible to accumulate max_breach_steps breaches in m_steps dates.
+                    if spec.knock_in {
+                        T::zero()
+                    } else {
+                        let mut theta_van_m = vec![T::zero(); k_basis];
+                        for j in 0..k_basis {
+                            theta_van_m[j] = theta_breach_m[j] + theta_safe_m[j];
+                        }
+                        let mut v_van = propagate(&theta_van_m);
+                        for _ in (1..m_steps).rev() {
+                            let theta_v = split_quadrature(&v_van, &v_van);
+                            v_van = propagate(&theta_v);
+                        }
+                        v_van[n0]
+                    }
                 } else {
                     let mut theta_van_m = vec![T::zero(); k_basis];
                     for j in 0..k_basis {
                         theta_van_m[j] = theta_breach_m[j] + theta_safe_m[j];
                     }
                     let mut v_van = propagate(&theta_van_m);
-                    for _ in (1..m_steps).rev() {
-                        let theta_v = split_quadrature(&v_van, &v_van);
-                        v_van = propagate(&theta_v);
-                    }
-                    v_van[n0]
-                }
-            } else {
-                let mut theta_van_m = vec![T::zero(); k_basis];
-                for j in 0..k_basis {
-                    theta_van_m[j] = theta_breach_m[j] + theta_safe_m[j];
-                }
-                let mut v_van = propagate(&theta_van_m);
-                let v_boundary_m1 = if spec.knock_in {
-                    propagate(theta_breach_m)
-                } else {
-                    propagate(theta_safe_m)
-                };
-                let zero_vec = vec![T::zero(); k_basis];
-                let mut states: Vec<Vec<T>> = (0..gamma_cap)
-                    .map(|c| {
-                        if c + 1 == gamma_cap {
-                            v_boundary_m1.clone()
-                        } else if spec.knock_in {
-                            zero_vec.clone()
-                        } else {
-                            v_van.clone()
+                    let v_boundary_m1 = if spec.knock_in {
+                        propagate(theta_breach_m)
+                    } else {
+                        propagate(theta_safe_m)
+                    };
+                    let zero_vec = vec![T::zero(); k_basis];
+                    let mut states: Vec<Vec<T>> = (0..gamma_cap)
+                        .map(|c| {
+                            if c + 1 == gamma_cap {
+                                v_boundary_m1.clone()
+                            } else if spec.knock_in {
+                                zero_vec.clone()
+                            } else {
+                                v_van.clone()
+                            }
+                        })
+                        .collect();
+
+                    for step in (1..m_steps).rev() {
+                        let absorbed = if spec.knock_in { &v_van } else { &zero_vec };
+                        let mut next_states = Vec::with_capacity(gamma_cap);
+                        for c in 0..gamma_cap {
+                            let on_breach = if c + 1 == gamma_cap {
+                                absorbed
+                            } else {
+                                &states[c + 1]
+                            };
+                            let on_safe = if is_resetting { &states[0] } else { &states[c] };
+                            let theta_c = split_quadrature(on_breach, on_safe);
+                            next_states.push(propagate(&theta_c));
                         }
-                    })
-                    .collect();
-
-                for step in (1..m_steps).rev() {
-                    let absorbed = if spec.knock_in { &v_van } else { &zero_vec };
-                    let mut next_states = Vec::with_capacity(gamma_cap);
-                    for c in 0..gamma_cap {
-                        let on_breach = if c + 1 == gamma_cap {
-                            absorbed
-                        } else {
-                            &states[c + 1]
-                        };
-                        let on_safe = if is_resetting { &states[0] } else { &states[c] };
-                        let theta_c = split_quadrature(on_breach, on_safe);
-                        next_states.push(propagate(&theta_c));
+                        states = next_states;
+                        if spec.knock_in && step > 1 {
+                            let theta_v = split_quadrature(&v_van, &v_van);
+                            v_van = propagate(&theta_v);
+                        }
                     }
-                    states = next_states;
-                    if spec.knock_in && step > 1 {
-                        let theta_v = split_quadrature(&v_van, &v_van);
-                        v_van = propagate(&theta_v);
-                    }
+                    states[0][n0]
                 }
-                states[0][n0]
             }
-        }
-    };
+        };
 
-    if !price.val().is_finite() {
-        return Err(LevyProjError::NumericalFailure(
-            "non-finite BPROJ option price",
-        ));
-    }
-    Ok(ProjOccupationReport { price, diagnostics })
+        if !price.all_lanes_finite() {
+            return Err(LevyProjError::NumericalFailure(
+                "non-finite BPROJ option price",
+            ));
+        }
+        Ok(ProjOccupationReport { price, diagnostics })
+    })
 }
 
 // ============================================================================
@@ -1635,7 +1716,7 @@ fn validate_asian_spec<T: Real>(spec: &ProjAsianSpec<T>) -> Result<usize, LevyPr
         spec.expiry,
     ]
     .iter()
-    .any(|x| !x.val().is_finite())
+    .any(|x| !x.all_lanes_finite())
         || spec.spot.val() <= 0.0
         || spec.strike.val() <= 0.0
         || spec.expiry.val() <= 0.0
@@ -1730,90 +1811,93 @@ pub fn price_aproj_arithmetic_asian<T: Real, M: LevyModel<T>>(
     model: &M,
     spec: &ProjAsianSpec<T>,
 ) -> Result<ProjAsianReport<T>, LevyProjError> {
-    let k_basis = validate_asian_spec(spec)?;
-    let comp = validate_levy_model(model)?;
-    let m_dates = spec.monitoring_dates;
-    let dt = spec.expiry / m_dates as f64;
-    let (c1_t, c2_t, c4_t) = model.cumulants(spec.rate, spec.div_yield, spec.expiry);
-    let (c1_dt, c2_dt, c4_dt) = model.cumulants(spec.rate, spec.div_yield, dt);
-    if c2_dt.val() <= 1e-18 {
-        return Err(LevyProjError::InvalidModel(
-            "APROJ requires strictly positive variance per monitoring interval",
-        ));
-    }
-    let alpha_t = cumulant_half_width(c1_t, c2_t, c4_t)?;
-    let alpha_dt = cumulant_half_width(c1_dt, c2_dt, c4_dt)?;
-    let alpha_max = if alpha_t.val() >= alpha_dt.val() {
-        alpha_t
-    } else {
-        alpha_dt
-    };
-    let alpha = if alpha_max.val() >= 0.6 {
-        alpha_max
-    } else {
-        T::from_f64(0.6)
-    };
-    let dx = (alpha * 2.0) / k_basis as f64;
-    let half_span = dx * (k_basis as f64 * 0.5);
-
-    let n_fft = 2 * k_basis;
-    let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
-    let drift = spec.rate - spec.div_yield + comp;
-    let mut phi_dx = Vec::with_capacity(n_fft);
-    let mut zeta_weights = Vec::with_capacity(n_fft);
-    for ell in 0..n_fft {
-        let omega = d_omega * ell as f64;
-        let (re_psi, im_psi) = model.char_exponent(omega);
-        let amp = (re_psi * dt).exp();
-        let ph = (im_psi + omega * drift) * dt;
-        phi_dx.push((amp * ph.cos(), amp * ph.sin()));
-        let trap_w = if ell == 0 { 0.5 } else { 1.0 };
-        zeta_weights.push(dual_bspline_symbol(omega * dx, ProjSplineOrder::Cubic) * trap_w);
-    }
-
-    // Step m = 1: Z_1 = R_M centered at E[Delta X] = c1_dt.
-    let mut x_center = c1_dt;
-    let mut x_min = x_center - half_span;
-    let expected_sum_1 = ((spec.rate - spec.div_yield) * dt).exp();
-    let (mut betas, mut diagnostics) =
-        project_from_cf_samples(&phi_dx, x_min, dx, ProjSplineOrder::Cubic, expected_sum_1)?;
-
-    let c_prefactor = T::one() / (dx * k_basis as f64);
-    for _m in 2..=m_dates {
-        let next_center = c1_dt + softplus(x_center);
-        let next_x_min = next_center - half_span;
-        let state_slice = [betas];
-        let (z_pts, masses) =
-            build_gl5_spline_quadrature_nodes_and_masses(x_min, dx, &state_slice, k_basis);
-        // Evaluate exp(-i * omega * (next_x_min - 0)) * phi_{Y_{m-1}}(omega) directly without phase cancellation:
-        let phi_y_shifted = evaluate_shifted_logsum_cf(&z_pts, &masses, next_x_min, d_omega, n_fft);
-        let mut fft_buf = vec![(T::zero(), T::zero()); n_fft];
-        for ell in 0..n_fft {
-            let prod = c_mul(phi_dx[ell], phi_y_shifted[0][ell]);
-            // Note phi_y_shifted already includes exp(-i * omega * next_x_min).
-            fft_buf[ell] = c_scale(prod, zeta_weights[ell]);
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let k_basis = validate_asian_spec(spec)?;
+        let comp = validate_levy_model(model)?;
+        let m_dates = spec.monitoring_dates;
+        let dt = spec.expiry / m_dates as f64;
+        let (c1_t, c2_t, c4_t) = model.cumulants(spec.rate, spec.div_yield, spec.expiry);
+        let (c1_dt, c2_dt, c4_dt) = model.cumulants(spec.rate, spec.div_yield, dt);
+        if c2_dt.val() <= 1e-18 {
+            return Err(LevyProjError::InvalidModel(
+                "APROJ requires strictly positive variance per monitoring interval",
+            ));
         }
-        radix2_fft_in_place(&mut fft_buf, false);
-        betas = fft_buf
-            .iter()
-            .take(k_basis)
-            .map(|&(re, _)| re * c_prefactor)
-            .collect();
-        x_center = next_center;
-        x_min = next_x_min;
-    }
+        let alpha_t = cumulant_half_width(c1_t, c2_t, c4_t)?;
+        let alpha_dt = cumulant_half_width(c1_dt, c2_dt, c4_dt)?;
+        let alpha_max = if alpha_t.val() >= alpha_dt.val() {
+            alpha_t
+        } else {
+            alpha_dt
+        };
+        let alpha = if alpha_max.val() >= 0.6 {
+            alpha_max
+        } else {
+            T::from_f64(0.6)
+        };
+        let dx = (alpha * 2.0) / k_basis as f64;
+        let half_span = dx * (k_basis as f64 * 0.5);
 
-    if m_dates >= 2 {
-        diagnostics = compute_asian_conservation_diagnostics(&betas, x_min, dx, spec, dt);
-    }
+        let n_fft = 2 * k_basis;
+        let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
+        let drift = spec.rate - spec.div_yield + comp;
+        let mut phi_dx = Vec::with_capacity(n_fft);
+        let mut zeta_weights = Vec::with_capacity(n_fft);
+        for ell in 0..n_fft {
+            let omega = d_omega * ell as f64;
+            let (re_psi, im_psi) = model.char_exponent(omega);
+            let amp = (re_psi * dt).exp();
+            let ph = (im_psi + omega * drift) * dt;
+            phi_dx.push((amp * ph.cos(), amp * ph.sin()));
+            let trap_w = if ell == 0 { 0.5 } else { 1.0 };
+            zeta_weights.push(dual_bspline_symbol(omega * dx, ProjSplineOrder::Cubic) * trap_w);
+        }
 
-    let price = evaluate_terminal_asian_payoff(&betas, x_min, dx, spec);
-    if !price.val().is_finite() {
-        return Err(LevyProjError::NumericalFailure(
-            "non-finite APROJ Asian option price",
-        ));
-    }
-    Ok(ProjAsianReport { price, diagnostics })
+        // Step m = 1: Z_1 = R_M centered at E[Delta X] = c1_dt.
+        let mut x_center = c1_dt;
+        let mut x_min = x_center - half_span;
+        let expected_sum_1 = ((spec.rate - spec.div_yield) * dt).exp();
+        let (mut betas, mut diagnostics) =
+            project_from_cf_samples(&phi_dx, x_min, dx, ProjSplineOrder::Cubic, expected_sum_1)?;
+
+        let c_prefactor = T::one() / (dx * k_basis as f64);
+        for _m in 2..=m_dates {
+            let next_center = c1_dt + softplus(x_center);
+            let next_x_min = next_center - half_span;
+            let state_slice = [betas];
+            let (z_pts, masses) =
+                build_gl5_spline_quadrature_nodes_and_masses(x_min, dx, &state_slice, k_basis);
+            // Evaluate exp(-i * omega * (next_x_min - 0)) * phi_{Y_{m-1}}(omega) directly without phase cancellation:
+            let phi_y_shifted =
+                evaluate_shifted_logsum_cf(&z_pts, &masses, next_x_min, d_omega, n_fft);
+            let mut fft_buf = vec![(T::zero(), T::zero()); n_fft];
+            for ell in 0..n_fft {
+                let prod = c_mul(phi_dx[ell], phi_y_shifted[0][ell]);
+                // Note phi_y_shifted already includes exp(-i * omega * next_x_min).
+                fft_buf[ell] = c_scale(prod, zeta_weights[ell]);
+            }
+            radix2_fft_in_place(&mut fft_buf, false);
+            betas = fft_buf
+                .iter()
+                .take(k_basis)
+                .map(|&(re, _)| re * c_prefactor)
+                .collect();
+            x_center = next_center;
+            x_min = next_x_min;
+        }
+
+        if m_dates >= 2 {
+            diagnostics = compute_asian_conservation_diagnostics(&betas, x_min, dx, spec, dt);
+        }
+
+        let price = evaluate_terminal_asian_payoff(&betas, x_min, dx, spec);
+        if !price.all_lanes_finite() {
+            return Err(LevyProjError::NumericalFailure(
+                "non-finite APROJ Asian option price",
+            ));
+        }
+        Ok(ProjAsianReport { price, diagnostics })
+    })
 }
 
 fn compute_asian_conservation_diagnostics<T: Real>(
@@ -1851,91 +1935,99 @@ pub fn price_proj_geometric_asian<T: Real, M: LevyModel<T>>(
     model: &M,
     spec: &ProjAsianSpec<T>,
 ) -> Result<ProjAsianReport<T>, LevyProjError> {
-    let k_basis = validate_asian_spec(spec)?;
-    let comp = validate_levy_model(model)?;
-    let m_dates = spec.monitoring_dates;
-    let dt = spec.expiry / m_dates as f64;
-    let denom = if spec.include_spot_in_average {
-        (m_dates + 1) as f64
-    } else {
-        m_dates as f64
-    };
-    let (c1_dt, c2_dt, c4_dt) = model.cumulants(spec.rate, spec.div_yield, dt);
-    if c2_dt.val() <= 1e-18 {
-        return Err(LevyProjError::InvalidModel(
-            "geometric Asian PROJ requires positive variance",
-        ));
-    }
-    let mut w1_sum = 0.0_f64;
-    let mut w2_sum = 0.0_f64;
-    let mut w4_sum = 0.0_f64;
-    for m in 1..=m_dates {
-        let w = (m_dates + 1 - m) as f64 / denom;
-        w1_sum += w;
-        w2_sum += w * w;
-        w4_sum += w * w * w * w;
-    }
-    let c1_g = c1_dt * w1_sum;
-    let c2_g = c2_dt * w2_sum;
-    let c4_g = c4_dt * w4_sum;
-    let alpha = cumulant_half_width_f64(c1_g.val(), c2_g.val(), c4_g.val())?.max(0.4);
-    let dx = T::from_f64((2.0 * alpha) / k_basis as f64);
-    let x_min = c1_g - dx * (k_basis as f64 * 0.5);
-    let n_fft = 2 * k_basis;
-    let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
-    let drift = spec.rate - spec.div_yield + comp;
-
-    let mut cf_samples = Vec::with_capacity(n_fft);
-    for ell in 0..n_fft {
-        let omega = d_omega * ell as f64;
-        let mut sum_re = T::zero();
-        let mut sum_im = T::zero();
-        for m in 1..=m_dates {
-            let w_omega = omega * ((m_dates + 1 - m) as f64 / denom);
-            let (re_psi, im_psi) = model.char_exponent(w_omega);
-            sum_re += re_psi * dt;
-            sum_im += (im_psi + w_omega * drift) * dt;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let k_basis = validate_asian_spec(spec)?;
+        let comp = validate_levy_model(model)?;
+        let m_dates = spec.monitoring_dates;
+        let dt = spec.expiry / m_dates as f64;
+        let denom = if spec.include_spot_in_average {
+            (m_dates + 1) as f64
+        } else {
+            m_dates as f64
+        };
+        let (c1_dt, c2_dt, c4_dt) = model.cumulants(spec.rate, spec.div_yield, dt);
+        if !c1_dt.all_lanes_finite() || !c2_dt.all_lanes_finite() || !c4_dt.all_lanes_finite() {
+            return Err(LevyProjError::InvalidModel("invalid Levy cumulants"));
         }
-        let amp = sum_re.exp();
-        cf_samples.push((amp * sum_im.cos(), amp * sum_im.sin()));
-    }
-    // Exact E[exp(ln(G_T/S_0))] evaluated from characteristic exponent at u = -i:
-    let mut log_e_g = T::zero();
-    for m in 1..=m_dates {
-        let beta_m = T::from_f64((m_dates + 1 - m) as f64 / denom);
-        let (re_shift, _) = model.char_exponent_shifted(T::zero(), beta_m);
-        log_e_g += (drift * beta_m + re_shift) * dt;
-    }
-    let expected_exp_g = log_e_g.exp();
-    let (betas, diagnostics) = project_from_cf_samples(
-        &cf_samples,
-        x_min,
-        dx,
-        ProjSplineOrder::Cubic,
-        expected_exp_g,
-    )?;
+        if c2_dt.val() <= 1e-18 {
+            return Err(LevyProjError::InvalidModel(
+                "geometric Asian PROJ requires positive variance",
+            ));
+        }
+        let mut w1_sum = 0.0_f64;
+        let mut w2_sum = 0.0_f64;
+        let mut w4_sum = 0.0_f64;
+        for m in 1..=m_dates {
+            let w = (m_dates + 1 - m) as f64 / denom;
+            w1_sum += w;
+            w2_sum += w * w;
+            w4_sum += w * w * w * w;
+        }
+        let c1_g = c1_dt * w1_sum;
+        let c2_g = c2_dt * w2_sum;
+        let c4_g = c4_dt * w4_sum;
+        let alpha = cumulant_half_width_f64(c1_g.val(), c2_g.val(), c4_g.val())?.max(0.4);
+        let dx = T::from_f64((2.0 * alpha) / k_basis as f64);
+        let x_min = c1_g - dx * (k_basis as f64 * 0.5);
+        let n_fft = 2 * k_basis;
+        let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
+        let drift = spec.rate - spec.div_yield + comp;
 
-    let df_r = (-spec.rate * spec.expiry).exp();
-    let neg_big = T::from_f64(-8.0);
-    let pos_big = T::from_f64(8.0);
-    let mut sum = T::zero();
-    for (j, &b_j) in betas.iter().enumerate() {
-        let x_j = x_min + dx * j as f64;
-        sum += b_j
-            * bspline_clipped_vanilla_inner_product(
-                spec.spot,
-                spec.strike,
-                x_j,
-                dx,
-                spec.option_type,
-                neg_big,
-                pos_big,
-                ProjSplineOrder::Cubic,
-            );
-    }
-    Ok(ProjAsianReport {
-        price: df_r * dx * sum,
-        diagnostics,
+        let mut cf_samples = Vec::with_capacity(n_fft);
+        for ell in 0..n_fft {
+            let omega = d_omega * ell as f64;
+            let mut sum_re = T::zero();
+            let mut sum_im = T::zero();
+            for m in 1..=m_dates {
+                let w_omega = omega * ((m_dates + 1 - m) as f64 / denom);
+                let (re_psi, im_psi) = model.char_exponent(w_omega);
+                sum_re += re_psi * dt;
+                sum_im += (im_psi + w_omega * drift) * dt;
+            }
+            let amp = sum_re.exp();
+            cf_samples.push((amp * sum_im.cos(), amp * sum_im.sin()));
+        }
+        // Exact E[exp(ln(G_T/S_0))] evaluated from characteristic exponent at u = -i:
+        let mut log_e_g = T::zero();
+        for m in 1..=m_dates {
+            let beta_m = T::from_f64((m_dates + 1 - m) as f64 / denom);
+            let (re_shift, _) = model.char_exponent_shifted(T::zero(), beta_m);
+            log_e_g += (drift * beta_m + re_shift) * dt;
+        }
+        let expected_exp_g = log_e_g.exp();
+        let (betas, diagnostics) = project_from_cf_samples(
+            &cf_samples,
+            x_min,
+            dx,
+            ProjSplineOrder::Cubic,
+            expected_exp_g,
+        )?;
+
+        let df_r = (-spec.rate * spec.expiry).exp();
+        let neg_big = T::from_f64(-8.0);
+        let pos_big = T::from_f64(8.0);
+        let mut sum = T::zero();
+        for (j, &b_j) in betas.iter().enumerate() {
+            let x_j = x_min + dx * j as f64;
+            sum += b_j
+                * bspline_clipped_vanilla_inner_product(
+                    spec.spot,
+                    spec.strike,
+                    x_j,
+                    dx,
+                    spec.option_type,
+                    neg_big,
+                    pos_big,
+                    ProjSplineOrder::Cubic,
+                );
+        }
+        let price = df_r * dx * sum;
+        if !price.all_lanes_finite() {
+            return Err(LevyProjError::NumericalFailure(
+                "non-finite geometric Asian PROJ option price",
+            ));
+        }
+        Ok(ProjAsianReport { price, diagnostics })
     })
 }
 
@@ -1990,7 +2082,7 @@ fn validate_sv_params<T: Real>(
 ) -> Result<SvJumpLevy<T>, LevyProjError> {
     if [sv.v0, sv.kappa, sv.theta, sv.xi, sv.rho]
         .iter()
-        .any(|x| !x.val().is_finite())
+        .any(|x| !x.all_lanes_finite())
     {
         return Err(LevyProjError::InvalidModel(
             "CTMC-PROJ SV parameters must be finite",
@@ -2123,223 +2215,232 @@ pub fn price_ctmc_proj_sv_arithmetic_asian<T: Real>(
     sv: &CtmcSvHestonBatesParams<T>,
     spec: &ProjAsianSpec<T>,
 ) -> Result<ProjAsianReport<T>, LevyProjError> {
-    let k_basis = validate_asian_spec(spec)?;
-    let jump_levy = validate_sv_params(sv)?;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let k_basis = validate_asian_spec(spec)?;
+        let jump_levy = validate_sv_params(sv)?;
 
-    let m_dates = spec.monitoring_dates;
-    let dt = spec.expiry / m_dates as f64;
-    let (omega_j, c1_j, var_j, c4_j) = sv_jump_compensator_and_cumulants(&jump_levy);
+        let m_dates = spec.monitoring_dates;
+        let dt = spec.expiry / m_dates as f64;
+        let (omega_j, c1_j, var_j, c4_j) = sv_jump_compensator_and_cumulants(&jump_levy);
 
-    // Effective integrated variance over T and dt for truncation grid sizing:
-    let k_t = sv.kappa * spec.expiry;
-    let avg_v_t = sv.theta
-        + (sv.v0 - sv.theta)
-            * (if k_t.val().abs() < 1e-4 {
-                T::one() - k_t * 0.5
-            } else {
-                (T::one() - (-k_t).exp()) / k_t
-            });
-    let c1_dt = (spec.rate - spec.div_yield + c1_j - avg_v_t * 0.5) * dt;
-    let c2_t_raw = (avg_v_t + var_j) * spec.expiry;
-    let c2_t = if c2_t_raw.val() >= 1e-12 {
-        c2_t_raw
-    } else {
-        T::from_f64(1e-12)
-    };
-    let c4_t = (c4_j + sv.xi * sv.xi * avg_v_t * spec.expiry * 3.0) * spec.expiry;
-    let alpha_raw = cumulant_half_width(c1_dt * m_dates as f64, c2_t, c4_t)?;
-    let alpha = if alpha_raw.val() >= 0.6 {
-        alpha_raw
-    } else {
-        T::from_f64(0.6)
-    };
-    let dx = (alpha * 2.0) / k_basis as f64;
-    let half_span = dx * (k_basis as f64 * 0.5);
+        // Effective integrated variance over T and dt for truncation grid sizing:
+        let k_t = sv.kappa * spec.expiry;
+        let avg_v_t = sv.theta
+            + (sv.v0 - sv.theta)
+                * (if k_t.val().abs() < 1e-4 {
+                    T::one() - k_t * 0.5
+                } else {
+                    (T::one() - (-k_t).exp()) / k_t
+                });
+        let c1_dt = (spec.rate - spec.div_yield + c1_j - avg_v_t * 0.5) * dt;
+        let c2_t_raw = (avg_v_t + var_j) * spec.expiry;
+        let c2_t = if c2_t_raw.val() >= 1e-12 {
+            c2_t_raw
+        } else {
+            T::from_f64(1e-12)
+        };
+        let c4_t = (c4_j + sv.xi * sv.xi * avg_v_t * spec.expiry * 3.0) * spec.expiry;
+        let alpha_raw = cumulant_half_width(c1_dt * m_dates as f64, c2_t, c4_t)?;
+        let alpha = if alpha_raw.val() >= 0.6 {
+            alpha_raw
+        } else {
+            T::from_f64(0.6)
+        };
+        let dx = (alpha * 2.0) / k_basis as f64;
+        let half_span = dx * (k_basis as f64 * 0.5);
 
-    let (v_grid, s0, q_mat) = build_cir_sinh_ctmc_generator(sv, spec.expiry);
-    let m0 = sv.variance_states;
-    let one_minus_rho2 = T::one() - sv.rho * sv.rho;
+        let (v_grid, s0, q_mat) = build_cir_sinh_ctmc_generator(sv, spec.expiry);
+        let m0 = sv.variance_states;
+        let one_minus_rho2 = T::one() - sv.rho * sv.rho;
 
-    // Spot-Vol drift and orthogonal/correlated variance rates (v_1, v_2) + zero-row-sum
-    // non-uniform partial_v operator D_v for the cross-derivative i * omega * rho * xi * v * partial_v.
-    // Because Q * 1 = 0 and D_v * 1 = 0 identically, G(-i) * 1 = (r - q) * 1 to machine precision
-    // for all xi >= 0 (including xi -> 0 without 1/xi division singularities).
-    let mut v1 = Vec::with_capacity(m0);
-    let mut v2_total = Vec::with_capacity(m0);
-    for &v_s in &v_grid {
-        v1.push(spec.rate - spec.div_yield + omega_j - v_s * 0.5);
-        let v_orth = one_minus_rho2 * v_s;
-        let v_corr = (sv.rho * sv.rho) * v_s;
-        v2_total.push(v_orth + v_corr);
-    }
-
-    let mut corr_dv = vec![T::zero(); m0 * m0];
-    let rho_xi = sv.rho * sv.xi;
-    {
-        let h0 = v_grid[1] - v_grid[0];
-        let c0 = rho_xi * v_grid[0] / h0;
-        corr_dv[0] = -c0;
-        corr_dv[1] = c0;
-
-        let last = m0 - 1;
-        let h_last = v_grid[last] - v_grid[last - 1];
-        let c_last = rho_xi * v_grid[last] / h_last;
-        corr_dv[last * m0 + last - 1] = -c_last;
-        corr_dv[last * m0 + last] = c_last;
-
-        for s in 1..last {
-            let hm = v_grid[s] - v_grid[s - 1];
-            let hp = v_grid[s + 1] - v_grid[s];
-            let hsum = hm + hp;
-            let scale = rho_xi * v_grid[s];
-            let d_lo = -scale * hp / (hm * hsum);
-            let d_hi = scale * hm / (hp * hsum);
-            corr_dv[s * m0 + (s - 1)] = d_lo;
-            corr_dv[s * m0 + (s + 1)] = d_hi;
-            corr_dv[s * m0 + s] = -(d_lo + d_hi);
+        // Spot-Vol drift and orthogonal/correlated variance rates (v_1, v_2) + zero-row-sum
+        // non-uniform partial_v operator D_v for the cross-derivative i * omega * rho * xi * v * partial_v.
+        // Because Q * 1 = 0 and D_v * 1 = 0 identically, G(-i) * 1 = (r - q) * 1 to machine precision
+        // for all xi >= 0 (including xi -> 0 without 1/xi division singularities).
+        let mut v1 = Vec::with_capacity(m0);
+        let mut v2_total = Vec::with_capacity(m0);
+        for &v_s in &v_grid {
+            v1.push(spec.rate - spec.div_yield + omega_j - v_s * 0.5);
+            let v_orth = one_minus_rho2 * v_s;
+            let v_corr = (sv.rho * sv.rho) * v_s;
+            v2_total.push(v_orth + v_corr);
         }
-    }
 
-    // Precompute m0 x m0 complex transition characteristic matrices P(omega_ell) = exp(dt * G(omega_ell)).
-    let n_fft = 2 * k_basis;
-    let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
-    let mut p_mats = Vec::with_capacity(n_fft);
-    let mut zeta_weights = Vec::with_capacity(n_fft);
-    for ell in 0..n_fft {
-        let omega = d_omega * ell as f64;
-        let trap_w = if ell == 0 { 0.5 } else { 1.0 };
-        zeta_weights.push(dual_bspline_symbol(omega * dx, ProjSplineOrder::Cubic) * trap_w);
+        let mut corr_dv = vec![T::zero(); m0 * m0];
+        let rho_xi = sv.rho * sv.xi;
+        {
+            let h0 = v_grid[1] - v_grid[0];
+            let c0 = rho_xi * v_grid[0] / h0;
+            corr_dv[0] = -c0;
+            corr_dv[1] = c0;
 
-        let (re_j, im_j) = sv_jump_char_exponent(&jump_levy, omega);
-        let omega2 = omega * omega;
-        // Factor out the baseline state-0 scalar characteristic exponent mu_0 * I exactly so
-        // G_tilde remains strictly dissipative (v_grid[r] >= v_grid[0]) with damped high-omega roundoff.
-        let mu0_re = (-v2_total[0] * omega2 * 0.5 + re_j) * dt;
-        let mu0_im = (omega * v1[0] + im_j) * dt;
-        let exp_mu0_amp = mu0_re.exp();
-        let exp_mu0 = (exp_mu0_amp * mu0_im.cos(), exp_mu0_amp * mu0_im.sin());
-        let mut gen_dt = vec![(T::zero(), T::zero()); m0 * m0];
-        for r in 0..m0 {
-            for c in 0..m0 {
-                gen_dt[r * m0 + c].0 = q_mat[r * m0 + c] * dt;
-                gen_dt[r * m0 + c].1 = corr_dv[r * m0 + c] * (omega * dt);
+            let last = m0 - 1;
+            let h_last = v_grid[last] - v_grid[last - 1];
+            let c_last = rho_xi * v_grid[last] / h_last;
+            corr_dv[last * m0 + last - 1] = -c_last;
+            corr_dv[last * m0 + last] = c_last;
+
+            for s in 1..last {
+                let hm = v_grid[s] - v_grid[s - 1];
+                let hp = v_grid[s + 1] - v_grid[s];
+                let hsum = hm + hp;
+                let scale = rho_xi * v_grid[s];
+                let d_lo = -scale * hp / (hm * hsum);
+                let d_hi = scale * hm / (hp * hsum);
+                corr_dv[s * m0 + (s - 1)] = d_lo;
+                corr_dv[s * m0 + (s + 1)] = d_hi;
+                corr_dv[s * m0 + s] = -(d_lo + d_hi);
             }
-            let d_lam_re = -(v2_total[r] - v2_total[0]) * omega2 * 0.5;
-            let d_lam_im = omega * (v1[r] - v1[0]);
-            gen_dt[r * m0 + r].0 += d_lam_re * dt;
-            gen_dt[r * m0 + r].1 += d_lam_im * dt;
         }
-        let mut p_ell = cplx_mat_exp(&gen_dt, m0)?;
-        for entry in &mut p_ell {
-            *entry = c_mul(*entry, exp_mu0);
-        }
-        p_mats.push(p_ell);
-    }
 
-    // Step m = 1 (backward from t_M to t_{M-1}): phi_{W_{M-1} | s}(omega) = sum_{s'} P_{s, s'}(omega).
-    let mut x_center = c1_dt;
-    let mut x_min = x_center - half_span;
-    let c_prefactor = T::one() / (dx * k_basis as f64);
-    let mut state_betas = Vec::with_capacity(m0);
-
-    if m_dates == 1 {
-        // Only initial variance state s0 is needed!
-        let mut cf_s0 = Vec::with_capacity(n_fft);
-        for p_ell in &p_mats {
-            let mut row_sum = (T::zero(), T::zero());
-            for c in 0..m0 {
-                row_sum = c_add(row_sum, p_ell[s0 * m0 + c]);
-            }
-            cf_s0.push(row_sum);
-        }
-        let expected_sum_1 = ((spec.rate - spec.div_yield) * dt).exp();
-        let (betas_s0, diagnostics) =
-            project_from_cf_samples(&cf_s0, x_min, dx, ProjSplineOrder::Cubic, expected_sum_1)?;
-        let price = evaluate_terminal_asian_payoff(&betas_s0, x_min, dx, spec);
-        return Ok(ProjAsianReport { price, diagnostics });
-    }
-
-    for s in 0..m0 {
-        let mut fft_buf = vec![(T::zero(), T::zero()); n_fft];
+        // Precompute m0 x m0 complex transition characteristic matrices P(omega_ell) = exp(dt * G(omega_ell)).
+        let n_fft = 2 * k_basis;
+        let d_omega = T::from_f64(std::f64::consts::TAU / n_fft as f64) / dx;
+        let mut p_mats = Vec::with_capacity(n_fft);
+        let mut zeta_weights = Vec::with_capacity(n_fft);
         for ell in 0..n_fft {
-            let p_ell = &p_mats[ell];
-            let mut row_sum = (T::zero(), T::zero());
-            for c in 0..m0 {
-                row_sum = c_add(row_sum, p_ell[s * m0 + c]);
-            }
             let omega = d_omega * ell as f64;
-            let ph = -x_min * omega;
-            let shift = (ph.cos(), ph.sin());
-            fft_buf[ell] = c_scale(c_mul(row_sum, shift), zeta_weights[ell]);
+            let trap_w = if ell == 0 { 0.5 } else { 1.0 };
+            zeta_weights.push(dual_bspline_symbol(omega * dx, ProjSplineOrder::Cubic) * trap_w);
+
+            let (re_j, im_j) = sv_jump_char_exponent(&jump_levy, omega);
+            let omega2 = omega * omega;
+            // Factor out the baseline state-0 scalar characteristic exponent mu_0 * I exactly so
+            // G_tilde remains strictly dissipative (v_grid[r] >= v_grid[0]) with damped high-omega roundoff.
+            let mu0_re = (-v2_total[0] * omega2 * 0.5 + re_j) * dt;
+            let mu0_im = (omega * v1[0] + im_j) * dt;
+            let exp_mu0_amp = mu0_re.exp();
+            let exp_mu0 = (exp_mu0_amp * mu0_im.cos(), exp_mu0_amp * mu0_im.sin());
+            let mut gen_dt = vec![(T::zero(), T::zero()); m0 * m0];
+            for r in 0..m0 {
+                for c in 0..m0 {
+                    gen_dt[r * m0 + c].0 = q_mat[r * m0 + c] * dt;
+                    gen_dt[r * m0 + c].1 = corr_dv[r * m0 + c] * (omega * dt);
+                }
+                let d_lam_re = -(v2_total[r] - v2_total[0]) * omega2 * 0.5;
+                let d_lam_im = omega * (v1[r] - v1[0]);
+                gen_dt[r * m0 + r].0 += d_lam_re * dt;
+                gen_dt[r * m0 + r].1 += d_lam_im * dt;
+            }
+            let mut p_ell = cplx_mat_exp(&gen_dt, m0)?;
+            for entry in &mut p_ell {
+                *entry = c_mul(*entry, exp_mu0);
+            }
+            p_mats.push(p_ell);
         }
-        radix2_fft_in_place(&mut fft_buf, false);
-        state_betas.push(
-            fft_buf
-                .iter()
-                .take(k_basis)
-                .map(|&(re, _)| re * c_prefactor)
-                .collect::<Vec<T>>(),
-        );
-    }
 
-    let mut final_betas_s0 = Vec::new();
-    for m in 2..=m_dates {
-        let next_center = c1_dt + softplus(x_center);
-        let next_x_min = next_center - half_span;
-        let (z_pts, masses) =
-            build_gl5_spline_quadrature_nodes_and_masses(x_min, dx, &state_betas, k_basis);
-        let phi_y_shifted = evaluate_shifted_logsum_cf(&z_pts, &masses, next_x_min, d_omega, n_fft);
+        // Step m = 1 (backward from t_M to t_{M-1}): phi_{W_{M-1} | s}(omega) = sum_{s'} P_{s, s'}(omega).
+        let mut x_center = c1_dt;
+        let mut x_min = x_center - half_span;
+        let c_prefactor = T::one() / (dx * k_basis as f64);
+        let mut state_betas = Vec::with_capacity(m0);
 
-        if m == m_dates {
+        if m_dates == 1 {
+            // Only initial variance state s0 is needed!
+            let mut cf_s0 = Vec::with_capacity(n_fft);
+            for p_ell in &p_mats {
+                let mut row_sum = (T::zero(), T::zero());
+                for c in 0..m0 {
+                    row_sum = c_add(row_sum, p_ell[s0 * m0 + c]);
+                }
+                cf_s0.push(row_sum);
+            }
+            let expected_sum_1 = ((spec.rate - spec.div_yield) * dt).exp();
+            let (betas_s0, diagnostics) =
+                project_from_cf_samples(&cf_s0, x_min, dx, ProjSplineOrder::Cubic, expected_sum_1)?;
+            let price = evaluate_terminal_asian_payoff(&betas_s0, x_min, dx, spec);
+            if !price.all_lanes_finite() {
+                return Err(LevyProjError::NumericalFailure(
+                    "non-finite CTMC-PROJ Asian option price",
+                ));
+            }
+            return Ok(ProjAsianReport { price, diagnostics });
+        }
+
+        for s in 0..m0 {
             let mut fft_buf = vec![(T::zero(), T::zero()); n_fft];
             for ell in 0..n_fft {
                 let p_ell = &p_mats[ell];
-                let mut acc = (T::zero(), T::zero());
+                let mut row_sum = (T::zero(), T::zero());
                 for c in 0..m0 {
-                    acc = c_add(acc, c_mul(p_ell[s0 * m0 + c], phi_y_shifted[c][ell]));
+                    row_sum = c_add(row_sum, p_ell[s * m0 + c]);
                 }
-                fft_buf[ell] = c_scale(acc, zeta_weights[ell]);
+                let omega = d_omega * ell as f64;
+                let ph = -x_min * omega;
+                let shift = (ph.cos(), ph.sin());
+                fft_buf[ell] = c_scale(c_mul(row_sum, shift), zeta_weights[ell]);
             }
             radix2_fft_in_place(&mut fft_buf, false);
-            final_betas_s0 = fft_buf
-                .iter()
-                .take(k_basis)
-                .map(|&(re, _)| re * c_prefactor)
-                .collect();
-        } else {
-            let mut next_state_betas = Vec::with_capacity(m0);
-            for s in 0..m0 {
+            state_betas.push(
+                fft_buf
+                    .iter()
+                    .take(k_basis)
+                    .map(|&(re, _)| re * c_prefactor)
+                    .collect::<Vec<T>>(),
+            );
+        }
+
+        let mut final_betas_s0 = Vec::new();
+        for m in 2..=m_dates {
+            let next_center = c1_dt + softplus(x_center);
+            let next_x_min = next_center - half_span;
+            let (z_pts, masses) =
+                build_gl5_spline_quadrature_nodes_and_masses(x_min, dx, &state_betas, k_basis);
+            let phi_y_shifted =
+                evaluate_shifted_logsum_cf(&z_pts, &masses, next_x_min, d_omega, n_fft);
+
+            if m == m_dates {
                 let mut fft_buf = vec![(T::zero(), T::zero()); n_fft];
                 for ell in 0..n_fft {
                     let p_ell = &p_mats[ell];
                     let mut acc = (T::zero(), T::zero());
                     for c in 0..m0 {
-                        acc = c_add(acc, c_mul(p_ell[s * m0 + c], phi_y_shifted[c][ell]));
+                        acc = c_add(acc, c_mul(p_ell[s0 * m0 + c], phi_y_shifted[c][ell]));
                     }
                     fft_buf[ell] = c_scale(acc, zeta_weights[ell]);
                 }
                 radix2_fft_in_place(&mut fft_buf, false);
-                next_state_betas.push(
-                    fft_buf
-                        .iter()
-                        .take(k_basis)
-                        .map(|&(re, _)| re * c_prefactor)
-                        .collect::<Vec<T>>(),
-                );
+                final_betas_s0 = fft_buf
+                    .iter()
+                    .take(k_basis)
+                    .map(|&(re, _)| re * c_prefactor)
+                    .collect();
+            } else {
+                let mut next_state_betas = Vec::with_capacity(m0);
+                for s in 0..m0 {
+                    let mut fft_buf = vec![(T::zero(), T::zero()); n_fft];
+                    for ell in 0..n_fft {
+                        let p_ell = &p_mats[ell];
+                        let mut acc = (T::zero(), T::zero());
+                        for c in 0..m0 {
+                            acc = c_add(acc, c_mul(p_ell[s * m0 + c], phi_y_shifted[c][ell]));
+                        }
+                        fft_buf[ell] = c_scale(acc, zeta_weights[ell]);
+                    }
+                    radix2_fft_in_place(&mut fft_buf, false);
+                    next_state_betas.push(
+                        fft_buf
+                            .iter()
+                            .take(k_basis)
+                            .map(|&(re, _)| re * c_prefactor)
+                            .collect::<Vec<T>>(),
+                    );
+                }
+                state_betas = next_state_betas;
             }
-            state_betas = next_state_betas;
+            x_center = next_center;
+            x_min = next_x_min;
         }
-        x_center = next_center;
-        x_min = next_x_min;
-    }
 
-    let diagnostics = compute_asian_conservation_diagnostics(&final_betas_s0, x_min, dx, spec, dt);
+        let diagnostics =
+            compute_asian_conservation_diagnostics(&final_betas_s0, x_min, dx, spec, dt);
 
-    let price = evaluate_terminal_asian_payoff(&final_betas_s0, x_min, dx, spec);
-    if !price.val().is_finite() {
-        return Err(LevyProjError::NumericalFailure(
-            "non-finite CTMC-PROJ Asian option price",
-        ));
-    }
-    Ok(ProjAsianReport { price, diagnostics })
+        let price = evaluate_terminal_asian_payoff(&final_betas_s0, x_min, dx, spec);
+        if !price.all_lanes_finite() {
+            return Err(LevyProjError::NumericalFailure(
+                "non-finite CTMC-PROJ Asian option price",
+            ));
+        }
+        Ok(ProjAsianReport { price, diagnostics })
+    })
 }

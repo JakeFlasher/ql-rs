@@ -825,3 +825,422 @@ fn selective_outward_rounded_interval_es_enclosure_and_bulk_skip_repricing() {
     assert!(point_enc.es_lo <= exact_base_es && exact_base_es <= point_enc.es_hi);
     assert!((point_enc.es_hi - point_enc.es_lo) < 1e-12);
 }
+
+#[test]
+fn clarke_es_duplicate_tied_rows_equivalence_classes_and_deduplication() {
+    let w0 = [1.0_f64, 1.0_f64];
+    let eps = 1e-4_f64;
+
+    // Case 1: [[1,0],[1,0],[0,1],[0,0]] at alpha = 0.75 (theta = 0, duplicate class {0,1} vs singleton {2}).
+    let dup_1 = vec![
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        vec![0.0, 1.0],
+        vec![0.0, 0.0],
+    ];
+    let an_1 = analyze_es_clarke_subdifferential(&dup_1, &w0, 0.75, 1e-12).unwrap();
+    assert!(!an_1.is_differentiable);
+    assert_eq!(an_1.realizable_vertices.len(), 2);
+    assert_eq!(
+        filter_realizable_clarke_es_vertices(&dup_1, &w0, 0.75, 1e-12)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Case 2: [[1,0],[1,0],[0,1],[0,1],[0,0]] at alpha = 0.80 (theta = 0, two duplicate classes).
+    let dup_2 = vec![
+        vec![1.0, 0.0],
+        vec![1.0, 0.0],
+        vec![0.0, 1.0],
+        vec![0.0, 1.0],
+        vec![0.0, 0.0],
+    ];
+    let an_2 = analyze_es_clarke_subdifferential(&dup_2, &w0, 0.80, 1e-12).unwrap();
+    assert!(!an_2.is_differentiable);
+    assert_eq!(an_2.realizable_vertices.len(), 2);
+    assert_eq!(
+        filter_realizable_clarke_es_vertices(&dup_2, &w0, 0.80, 1e-12)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Case 3: Fractional theta > 0 with duplicate classes (alpha = 0.70 -> k=1, theta=0.5; alpha = 0.50 -> k=2, theta=0.5).
+    let an_3a = analyze_es_clarke_subdifferential(&dup_2, &w0, 0.70, 1e-12).unwrap();
+    assert!(!an_3a.is_differentiable);
+    assert_eq!(an_3a.realizable_vertices.len(), 2);
+
+    let an_3b = analyze_es_clarke_subdifferential(&dup_2, &w0, 0.50, 1e-12).unwrap();
+    assert!(!an_3b.is_differentiable);
+    assert_eq!(an_3b.realizable_vertices.len(), 2);
+
+    // Verify exact directional derivative D^+ ES(w_0; dw) across 16 unit directions for all cases.
+    for k in 0..16 {
+        let ang = 2.0 * std::f64::consts::PI * (k as f64) / 16.0;
+        let dw = [ang.cos(), ang.sin()];
+        let w_pert = [w0[0] + eps * dw[0], w0[1] + eps * dw[1]];
+
+        for (mat, alpha, analysis) in [
+            (&dup_1, 0.75, &an_1),
+            (&dup_2, 0.80, &an_2),
+            (&dup_2, 0.70, &an_3a),
+            (&dup_2, 0.50, &an_3b),
+        ] {
+            let mut pert: Vec<f64> = mat
+                .iter()
+                .map(|r| r[0] * w_pert[0] + r[1] * w_pert[1])
+                .collect();
+            pert.sort_by(|a, b| b.total_cmp(a));
+            let tail_mass = (mat.len() as f64) * (1.0 - alpha);
+            let k_tail = tail_mass.floor() as usize;
+            let theta = (tail_mass - k_tail as f64).max(0.0);
+            let mut sum_tail: f64 = pert.iter().take(k_tail).sum();
+            if theta > 1e-12 && k_tail < pert.len() {
+                sum_tail += theta * pert[k_tail];
+            }
+            let es_pert = sum_tail / tail_mass;
+            let fd_dir = (es_pert - analysis.es_value) / eps;
+            let clarke_dir = analysis.directional_derivative(&dw).unwrap();
+            assert!(
+                (clarke_dir - fd_dir).abs() < 1e-8,
+                "alpha={alpha} dir={k}: clarke={clarke_dir} vs fd={fd_dir}"
+            );
+        }
+    }
+}
+
+#[test]
+fn simm_6_risk_classes_propagates_nonfinite_ad_lanes_and_preserves_zero_scale_derivatives() {
+    use ql_ad::{Dual2, Real, TapeScope};
+    use ql_xva::compute_isda_simm_6_risk_classes;
+
+    let nan_at_zero = [
+        Dual::<1> {
+            val: 0.0,
+            d: [f64::NAN],
+        },
+        Dual::from_value(0.0),
+        Dual::from_value(0.0),
+        Dual::from_value(0.0),
+        Dual::from_value(0.0),
+        Dual::from_value(0.0),
+    ];
+    assert!(!compute_isda_simm_6_risk_classes(&nan_at_zero).all_lanes_finite());
+
+    let inf_at_zero = [
+        Dual::<1> {
+            val: 0.0,
+            d: [f64::INFINITY],
+        },
+        Dual::from_value(0.0),
+        Dual::from_value(0.0),
+        Dual::from_value(0.0),
+        Dual::from_value(0.0),
+        Dual::from_value(0.0),
+    ];
+    assert!(!compute_isda_simm_6_risk_classes(&inf_at_zero).all_lanes_finite());
+
+    let nan_d2_at_zero = [
+        Dual2::<1> {
+            val: 0.0,
+            d1: [0.0],
+            d2: [[f64::NAN]],
+        },
+        Dual2::from_value(0.0),
+        Dual2::from_value(0.0),
+        Dual2::from_value(0.0),
+        Dual2::from_value(0.0),
+        Dual2::from_value(0.0),
+    ];
+    assert!(!compute_isda_simm_6_risk_classes(&nan_d2_at_zero).all_lanes_finite());
+
+    let nan_at_pos = [
+        Dual::<1> {
+            val: 10.0,
+            d: [f64::NAN],
+        },
+        Dual::from_value(0.0),
+        Dual::from_value(0.0),
+        Dual::from_value(0.0),
+        Dual::from_value(0.0),
+        Dual::from_value(0.0),
+    ];
+    assert!(!compute_isda_simm_6_risk_classes(&nan_at_pos).all_lanes_finite());
+
+    // Zero primal with active TapeVar must not short-circuit to a detached constant.
+    let _guard = TapeScope::guard();
+    let z_tv = TapeScope::with_active(|t| t.input(0.0));
+    let before = TapeScope::with_active(|t| t.len());
+    let out_tv = compute_isda_simm_6_risk_classes(&[
+        z_tv,
+        ql_ad::TapeVar::from_f64(0.0),
+        ql_ad::TapeVar::from_f64(0.0),
+        ql_ad::TapeVar::from_f64(0.0),
+        ql_ad::TapeVar::from_f64(0.0),
+        ql_ad::TapeVar::from_f64(0.0),
+    ]);
+    assert!(out_tv.has_nonzero_derivative_lanes());
+    assert!(TapeScope::with_active(|t| t.len()) > before);
+}
+
+#[test]
+fn frtb_sec_ctp_and_simm_mva_tape_rollback_on_err() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_xva::{
+        FrtbCtpDrcSpec, FrtbCtpInstrumentKind, FrtbCtpPosition, FrtbSecNonCtpDrcSpec,
+        FrtbSecNonCtpPosition, FrtbSecSbmBucket, FrtbSecSbmRiskClass, FrtbSecSbmSpec,
+        SecErbaRating, SecIrbaPoolSegment, SecTrancheCapitalApproach, SimmMvaSensitivitySpec,
+        SimmRiskClassBucketSpec, SimmRiskClassConfig, compute_sec_tranche_risk_weight,
+        compute_simm_mva_from_sensitivities, evaluate_ctp_drc_and_sbm_at_lots,
+        try_compute_frtb_ctp_drc, try_compute_frtb_sec_non_ctp_drc, try_compute_frtb_sec_sbm,
+    };
+
+    let _guard = TapeScope::guard();
+    let tv_a = TapeScope::with_active(|t| t.input(0.05));
+    let tv_d = TapeScope::with_active(|t| t.input(0.15));
+    let tv_mat = TapeScope::with_active(|t| t.input(3.0));
+    let tv_bad = TapeScope::with_active(|t| t.input(-0.5));
+    let tv_notional = TapeScope::with_active(|t| t.input(1_000.0));
+
+    // 1. compute_sec_tranche_risk_weight: mid-computation error after clamping maturity & computing thickness.
+    let bad_irba = SecTrancheCapitalApproach::SecIrba {
+        pool_segment: SecIrbaPoolSegment::Wholesale,
+        k_irb: tv_bad,
+        pool_lgd: TapeVar::from_f64(0.45),
+        effective_pool_n: TapeVar::from_f64(50.0),
+        is_senior: true,
+        is_stc: false,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(compute_sec_tranche_risk_weight(tv_a, tv_d, tv_mat, &bad_irba).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 2. try_compute_frtb_sec_non_ctp_drc: valid first position pushes tape ops, second fails.
+    let good_erba = SecTrancheCapitalApproach::SecErba {
+        rating: SecErbaRating::A,
+        is_senior: true,
+        is_stc: false,
+    };
+    let non_ctp_spec = FrtbSecNonCtpDrcSpec {
+        positions: vec![
+            FrtbSecNonCtpPosition {
+                position_id: "p1".into(),
+                pool_id: "pool1".into(),
+                bucket_id: 1,
+                is_long: true,
+                attachment: tv_a,
+                detachment: tv_d,
+                pool_notional: tv_notional,
+                market_value: tv_notional,
+                maturity_years: 1.0,
+                approach: good_erba,
+            },
+            FrtbSecNonCtpPosition {
+                position_id: "p2".into(),
+                pool_id: "pool1".into(),
+                bucket_id: 99, // invalid bucket after p1 wrote tape ops
+                is_long: true,
+                attachment: tv_a,
+                detachment: tv_d,
+                pool_notional: tv_notional,
+                market_value: tv_notional,
+                maturity_years: 1.0,
+                approach: good_erba,
+            },
+        ],
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_frtb_sec_non_ctp_drc(&non_ctp_spec).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 3. try_compute_frtb_ctp_drc: valid first position writes tape ops, second fails.
+    let ctp_spec = FrtbCtpDrcSpec {
+        positions: vec![
+            FrtbCtpPosition {
+                position_id: "c1".into(),
+                bucket_id: 1,
+                pool_id: "cdx".into(),
+                maturity_years: 1.0,
+                instrument: FrtbCtpInstrumentKind::Tranche {
+                    is_long: true,
+                    attachment: tv_a,
+                    detachment: tv_d,
+                    pool_notional: tv_notional,
+                    market_value: tv_notional,
+                    approach: good_erba,
+                },
+            },
+            FrtbCtpPosition {
+                position_id: "c2".into(),
+                bucket_id: 0, // invalid bucket_id after c1 wrote tape ops
+                pool_id: "cdx".into(),
+                maturity_years: 1.0,
+                instrument: FrtbCtpInstrumentKind::Tranche {
+                    is_long: true,
+                    attachment: tv_a,
+                    detachment: tv_d,
+                    pool_notional: tv_notional,
+                    market_value: tv_notional,
+                    approach: good_erba,
+                },
+            },
+        ],
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_frtb_ctp_drc(&ctp_spec).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 4. try_compute_frtb_sec_sbm & evaluate_ctp_drc_and_sbm_at_lots rollback on error.
+    let bad_sbm = FrtbSecSbmSpec {
+        risk_class: FrtbSecSbmRiskClass::CsrSecCtp,
+        buckets: vec![FrtbSecSbmBucket {
+            bucket_id: 1,
+            delta_sensitivities: vec![TapeScope::with_active(|t| t.input(f64::MAX))],
+            delta_risk_weights: vec![1e10],
+            vega_sensitivities: Vec::new(),
+            vega_risk_weights: Vec::new(),
+            curvature_up_pnl: Vec::new(),
+            curvature_down_pnl: Vec::new(),
+            curvature_shock_weights: Vec::new(),
+            intra_bucket_corr: vec![vec![1.0]],
+            vega_intra_bucket_corr: None,
+        }],
+        custom_inter_bucket_corr: None,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_frtb_sec_sbm(&bad_sbm).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let ok_ctp = FrtbCtpDrcSpec {
+        positions: vec![ctp_spec.positions[0].clone()],
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(evaluate_ctp_drc_and_sbm_at_lots(&ok_ctp, &bad_sbm, &[], &[]).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 5. compute_simm_mva_from_sensitivities rollback on mid-computation error (slice 0 succeeds, slice 1 fails).
+    let one_factor_cfg = SimmRiskClassConfig {
+        buckets: vec![SimmRiskClassBucketSpec {
+            risk_weights: vec![1.0],
+            concentration_threshold: 1e9,
+            intra_corr: vec![vec![1.0]],
+        }],
+        inter_bucket_corr: vec![vec![1.0]],
+    };
+    let risk_classes = std::array::from_fn(|_| one_factor_cfg.clone());
+    let slice_ok: [Vec<TapeVar>; 6] = std::array::from_fn(|_| vec![tv_notional]);
+    let mut slice_bad: [Vec<TapeVar>; 6] = std::array::from_fn(|_| vec![tv_notional]);
+    slice_bad[5] = vec![]; // dimension mismatch on slice 1 after slice 0 wrote tape ops
+    let simm_spec = SimmMvaSensitivitySpec {
+        times: vec![0.5, 1.0],
+        risk_classes,
+        slice_sensitivities: vec![slice_ok, slice_bad],
+        ir_zero_to_par_jacobians: None,
+        risk_free_rate: tv_a,
+        cpty_hazard_rate: tv_a,
+        bank_hazard_rate: tv_a,
+        im_funding_spread: tv_a,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(compute_simm_mva_from_sensitivities(&simm_spec).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn clarke_es_subdifferential_split_class_and_scale_invariance() {
+    // (a) Never promote split_other_class candidate [0, 1]; recover both true extreme vertices.
+    let scenarios_a = vec![
+        vec![1.0, 0.0],
+        vec![1.0 + 2e-10, -2e-10],
+        vec![1.0, 0.0],
+        vec![-10.0, -10.0],
+    ];
+    let res_a = analyze_es_clarke_subdifferential(&scenarios_a, &[1.0, 1.0], 0.625, 0.0).unwrap();
+    assert_eq!(res_a.realizable_subsets.len(), 2);
+    assert!(!res_a.is_differentiable);
+    assert!(!res_a.realizable_subsets.contains(&vec![0, 1]));
+    assert!(res_a.realizable_subsets.contains(&vec![0, 2]));
+    assert!(res_a.realizable_subsets.contains(&vec![1, 0]));
+
+    // (b) $100M notional 1-ULP duplicate rows merge cleanly without discarding the [2e8, 0] vertex.
+    let scenarios_b = vec![
+        vec![2e8, 0.0],
+        vec![2e8 + 3e-8, -3e-8],
+        vec![0.0, 2e8],
+        vec![-5e8, -5e8],
+    ];
+    let res_b = analyze_es_clarke_subdifferential(&scenarios_b, &[1.0, 1.0], 0.625, 1e-6).unwrap();
+    assert_eq!(res_b.realizable_vertices.len(), 2);
+    assert!(!res_b.is_differentiable);
+    assert!(
+        res_b
+            .realizable_vertices
+            .iter()
+            .any(|g| (g[0] - 2e8).abs() < 1e-2 && g[1].abs() < 1e-2)
+    );
+
+    // (c) Scale invariance across 1e-14 .. 1e14 for both analyze and filter APIs.
+    let base = [[2.0, 0.0], [0.0, 2.0], [-5.0, -5.0]];
+    for scale in [1e-14_f64, 1e-10, 1.0, 1e10, 1e14] {
+        let scaled: Vec<Vec<f64>> = base
+            .iter()
+            .map(|r| r.iter().map(|&v| v * scale).collect())
+            .collect();
+        let res = analyze_es_clarke_subdifferential(&scaled, &[1.0, 1.0], 0.5, 0.0).unwrap();
+        assert_eq!(
+            res.realizable_vertices.len(),
+            2,
+            "scale={scale:e} collapsed vertices"
+        );
+        assert!(!res.is_differentiable);
+        let filtered =
+            filter_realizable_clarke_es_vertices(&scaled, &[1.0, 1.0], 0.5, 0.0).unwrap();
+        assert_eq!(filtered.len(), 2, "scale={scale:e} filtered len");
+    }
+}
+
+#[test]
+fn nmrf_ses_scaling_overflow_guard_and_tape_rollback() {
+    use ql_ad::{Dual2, Real, TapeScope};
+
+    // 1e200 inputs must not overflow v*v prematurely.
+    let rep_big = try_compute_nmrf_ses(
+        &[
+            NmrfStressBucket::NonIdiosyncratic(1e200_f64),
+            NmrfStressBucket::NonIdiosyncratic(1e200_f64),
+        ],
+        0.6,
+    )
+    .unwrap();
+    let expected = 2.72_f64.sqrt() * 1e200;
+    assert!(rep_big.total_ses.is_finite());
+    assert!(((rep_big.non_idiosyncratic_ses - expected) / expected).abs() < 1e-14);
+
+    // Dual2 exact gradient/Hessian at 1e200 and 1e-160.
+    let x = Dual2::<1>::variable(1e200, 0);
+    let rep_d2 = try_compute_nmrf_ses(
+        &[
+            NmrfStressBucket::NonIdiosyncratic(x),
+            NmrfStressBucket::NonIdiosyncratic(Dual2::from_f64(1e200)),
+        ],
+        0.6,
+    )
+    .unwrap();
+    assert!(rep_d2.total_ses.all_lanes_finite());
+    assert!((rep_d2.non_idiosyncratic_ses.d1[0] - (1.36 / 2.72_f64.sqrt())).abs() < 1e-12);
+
+    // Genuine overflow (> f64::MAX) must return Err and roll back the AD tape.
+    let _guard = TapeScope::guard();
+    let huge = TapeScope::with_active(|t| t.input(1.5e308));
+    let before = TapeScope::with_active(|t| t.len());
+    let err = try_compute_nmrf_ses(
+        &[
+            NmrfStressBucket::NonIdiosyncratic(huge),
+            NmrfStressBucket::NonIdiosyncratic(huge),
+        ],
+        0.6,
+    );
+    assert!(matches!(err, Err(BaselFrtbImaError::NonFiniteInput(_))));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}

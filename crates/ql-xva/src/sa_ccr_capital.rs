@@ -763,6 +763,12 @@ fn frtb_capital<T: Real>(
 pub fn try_evaluate_sa_ccr_capital_v15<T: Real>(
     spec: &SaCcrCapitalV15Spec<T>,
 ) -> Result<SaCcrCapitalV15Report<T>, SaCcrCapitalV15Error> {
+    ql_ad::TapeScope::rollback_on_err(|| try_evaluate_sa_ccr_capital_v15_inner(spec))
+}
+
+fn try_evaluate_sa_ccr_capital_v15_inner<T: Real>(
+    spec: &SaCcrCapitalV15Spec<T>,
+) -> Result<SaCcrCapitalV15Report<T>, SaCcrCapitalV15Error> {
     if spec.netting_sets.is_empty() && spec.frtb_positions.is_empty() {
         return Err(SaCcrCapitalV15Error::EmptyPortfolio);
     }

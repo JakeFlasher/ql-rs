@@ -2053,13 +2053,15 @@ pub fn solve_magic_strike_swap<T: Real, F: Fn(T) -> T>(
     order: usize,
     atm_guess: f64,
 ) -> Result<T, VolError> {
-    solve_magic_strike_swap_with_config(
-        tot_impvar,
-        kind,
-        order,
-        atm_guess,
-        &MagicSwapConfig::default(),
-    )
+    ql_ad::TapeScope::rollback_on_err(|| {
+        solve_magic_strike_swap_with_config(
+            tot_impvar,
+            kind,
+            order,
+            atm_guess,
+            &MagicSwapConfig::default(),
+        )
+    })
 }
 
 /// Configurable variant of [`solve_magic_strike_swap`].
@@ -2070,76 +2072,80 @@ pub fn solve_magic_strike_swap_with_config<T: Real, F: Fn(T) -> T>(
     atm_guess: f64,
     cfg: &MagicSwapConfig,
 ) -> Result<T, VolError> {
-    if !(1..=5).contains(&order)
-        || !atm_guess.is_finite()
-        || atm_guess <= 0.0
-        || !cfg.tol.is_finite()
-        || cfg.tol <= 0.0
-        || cfg.max_iter == 0
-    {
-        return Err(VolError::InvalidInput);
-    }
-    let p = extract_power_param(kind)?;
-    let p_val = p.val();
-    let f_val = |k: f64| tot_impvar(T::from_f64(k)).val();
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !(1..=5).contains(&order)
+            || !atm_guess.is_finite()
+            || atm_guess <= 0.0
+            || !cfg.tol.is_finite()
+            || cfg.tol <= 0.0
+            || cfg.max_iter == 0
+        {
+            return Err(VolError::InvalidInput);
+        }
+        let p = extract_power_param(kind)?;
+        let p_val = p.val();
+        let f_val = |k: f64| tot_impvar(T::from_f64(k)).val();
 
-    // Order continuation (1 -> ... -> order) stabilizes higher-order gamma/power fixed points.
-    let mut seed = atm_guess;
-    if p_val > 0.0 && order > 1 {
-        for sub_ord in 1..order {
-            if let Ok(x_sub) = solve_primal_magic_fixed_point(&f_val, p_val, sub_ord, seed, cfg) {
-                seed = x_sub;
+        // Order continuation (1 -> ... -> order) stabilizes higher-order gamma/power fixed points.
+        let mut seed = atm_guess;
+        if p_val > 0.0 && order > 1 {
+            for sub_ord in 1..order {
+                if let Ok(x_sub) = solve_primal_magic_fixed_point(&f_val, p_val, sub_ord, seed, cfg)
+                {
+                    seed = x_sub;
+                }
             }
         }
-    }
-    let x_star = solve_primal_magic_fixed_point(&f_val, p_val, order, seed, cfg)?;
+        let x_star = solve_primal_magic_fixed_point(&f_val, p_val, order, seed, cfg)?;
 
-    // Evaluate R_x (retaining full parameter AD tangents in `T` for exact mixed Hessian R_{x,theta})
-    // via 4-point O(h^4) central stencil and scalar curvature R_{xx} via 7-point O(h^6) central stencil.
-    let eval_res_t = |xv: T| -> Result<T, VolError> {
-        let phi =
-            magic_strike_fixed_point_map(xv, &tot_impvar, MagicSwapKind::PowerSwap(p), order)?;
-        Ok(xv - phi)
-    };
+        // Evaluate R_x (retaining full parameter AD tangents in `T` for exact mixed Hessian R_{x,theta})
+        // via 4-point O(h^4) central stencil and scalar curvature R_{xx} via 7-point O(h^6) central stencil.
+        let eval_res_t = |xv: T| -> Result<T, VolError> {
+            let phi =
+                magic_strike_fixed_point_map(xv, &tot_impvar, MagicSwapKind::PowerSwap(p), order)?;
+            Ok(xv - phi)
+        };
 
-    let hx = 2e-3 * x_star;
-    let r_p2 = eval_res_t(T::from_f64(x_star + 2.0 * hx))?;
-    let r_p1 = eval_res_t(T::from_f64(x_star + hx))?;
-    let r_m1 = eval_res_t(T::from_f64(x_star - hx))?;
-    let r_m2 = eval_res_t(T::from_f64(x_star - 2.0 * hx))?;
-    let f_x = (-r_p2 + r_p1 * 8.0 - r_m1 * 8.0 + r_m2) / (12.0 * hx);
+        let hx = 2e-3 * x_star;
+        let r_p2 = eval_res_t(T::from_f64(x_star + 2.0 * hx))?;
+        let r_p1 = eval_res_t(T::from_f64(x_star + hx))?;
+        let r_m1 = eval_res_t(T::from_f64(x_star - hx))?;
+        let r_m2 = eval_res_t(T::from_f64(x_star - 2.0 * hx))?;
+        let f_x = (-r_p2 + r_p1 * 8.0 - r_m1 * 8.0 + r_m2) / (12.0 * hx);
 
-    let hxx = 1e-2 * x_star;
-    let res_val = |xv: f64| -> Result<f64, VolError> {
-        let phi = magic_strike_fixed_point_map(xv, &f_val, MagicSwapKind::PowerSwap(p_val), order)?;
-        Ok(xv - phi)
-    };
-    let v0 = res_val(x_star)?;
-    let vp1 = res_val(x_star + hxx)?;
-    let vm1 = res_val(x_star - hxx)?;
-    let vp2 = res_val(x_star + 2.0 * hxx)?;
-    let vm2 = res_val(x_star - 2.0 * hxx)?;
-    let vp3 = res_val(x_star + 3.0 * hxx)?;
-    let vm3 = res_val(x_star - 3.0 * hxx)?;
-    let f_xx = (2.0 * (vp3 + vm3) - 27.0 * (vp2 + vm2) + 270.0 * (vp1 + vm1) - 490.0 * v0)
-        / (180.0 * hxx * hxx);
+        let hxx = 1e-2 * x_star;
+        let res_val = |xv: f64| -> Result<f64, VolError> {
+            let phi =
+                magic_strike_fixed_point_map(xv, &f_val, MagicSwapKind::PowerSwap(p_val), order)?;
+            Ok(xv - phi)
+        };
+        let v0 = res_val(x_star)?;
+        let vp1 = res_val(x_star + hxx)?;
+        let vm1 = res_val(x_star - hxx)?;
+        let vp2 = res_val(x_star + 2.0 * hxx)?;
+        let vm2 = res_val(x_star - 2.0 * hxx)?;
+        let vp3 = res_val(x_star + 3.0 * hxx)?;
+        let vm3 = res_val(x_star - 3.0 * hxx)?;
+        let f_xx = (2.0 * (vp3 + vm3) - 27.0 * (vp2 + vm2) + 270.0 * (vp1 + vm1) - 490.0 * v0)
+            / (180.0 * hxx * hxx);
 
-    let mut eval_err = None;
-    let lifted = try_ift_lift_1d(
-        x_star,
-        |x| match eval_res_t(x) {
-            Ok(r) => r,
-            Err(e) => {
-                eval_err = Some(e);
-                T::from_f64(f64::NAN)
-            }
-        },
-        f_x,
-        f_xx,
-    )
-    .map_err(|_| eval_err.unwrap_or(VolError::SolverFailed))?;
+        let mut eval_err = None;
+        let lifted = try_ift_lift_1d(
+            x_star,
+            |x| match eval_res_t(x) {
+                Ok(r) => r,
+                Err(e) => {
+                    eval_err = Some(e);
+                    T::from_f64(f64::NAN)
+                }
+            },
+            f_x,
+            f_xx,
+        )
+        .map_err(|_| eval_err.unwrap_or(VolError::SolverFailed))?;
 
-    Ok(lifted)
+        Ok(lifted)
+    })
 }
 
 // ============================================================================
@@ -2403,11 +2409,13 @@ pub fn zabr_effective_local_vol<T: Real>(
     forward: T,
     strikes: &[T],
 ) -> Result<Vec<T>, VolError> {
-    if strikes.is_empty() {
-        return Err(VolError::InvalidInput);
-    }
-    let (_, loc_vols, _) = solve_zabr_ode_strip(params, forward, strikes)?;
-    Ok(loc_vols)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if strikes.is_empty() {
+            return Err(VolError::InvalidInput);
+        }
+        let (_, loc_vols, _) = solve_zabr_ode_strip(params, forward, strikes)?;
+        Ok(loc_vols)
+    })
 }
 
 /// Solves the arbitrage-free ZABR smile via exact ZABR ODE local volatility and the implicit
@@ -2421,7 +2429,9 @@ pub fn solve_zabr_dupire_smile<T: Real>(
     strikes: &[T],
     grid_size: usize,
 ) -> Result<ZabrDupireResult<T>, VolError> {
-    solve_zabr_dupire_smile_steps(params, forward, expiry, strikes, grid_size, 1)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        solve_zabr_dupire_smile_steps(params, forward, expiry, strikes, grid_size, 1)
+    })
 }
 
 /// Multi-step implicit Dupire M-matrix generalization of [`solve_zabr_dupire_smile`]
@@ -2429,6 +2439,26 @@ pub fn solve_zabr_dupire_smile<T: Real>(
 /// larger `n_time_steps` converge in time to the exact CEV/ZABR Dupire PDE while preserving
 /// unconditional M-matrix butterfly convexity `Delta_K^2 C_i >= 0`).
 pub fn solve_zabr_dupire_smile_steps<T: Real>(
+    params: &ZabrFullParams<T>,
+    forward: T,
+    expiry: T,
+    strikes: &[T],
+    grid_size: usize,
+    n_time_steps: usize,
+) -> Result<ZabrDupireResult<T>, VolError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        solve_zabr_dupire_smile_steps_inner(
+            params,
+            forward,
+            expiry,
+            strikes,
+            grid_size,
+            n_time_steps,
+        )
+    })
+}
+
+fn solve_zabr_dupire_smile_steps_inner<T: Real>(
     params: &ZabrFullParams<T>,
     forward: T,
     expiry: T,

@@ -204,6 +204,20 @@ pub fn accrued_interest(
     valuation_date: Date,
     face_per_unit: f64,
 ) -> AccruedInterest {
+    accrued_interest_with_day_counter(
+        coupon,
+        valuation_date,
+        face_per_unit,
+        &DayCounter::Act365Fixed,
+    )
+}
+
+pub fn accrued_interest_with_day_counter(
+    coupon: &ResolvedCoupon,
+    valuation_date: Date,
+    face_per_unit: f64,
+    day_counter: &DayCounter,
+) -> AccruedInterest {
     if valuation_date <= coupon.accrual_start {
         return AccruedInterest {
             amount: 0.0,
@@ -229,14 +243,24 @@ pub fn accrued_interest(
         return AccruedInterest {
             amount,
             fraction: 1.0,
-            clean_price: -amount / face_per_unit * 100.0,
+            clean_price: 0.0,
             dirty_price: amount / face_per_unit * 100.0,
         };
     }
-    let total_days = f64::from(coupon.accrual_end - coupon.accrual_start);
-    let elapsed_days = f64::from(valuation_date - coupon.accrual_start);
-    let fraction = if total_days > 0.0 {
-        (elapsed_days / total_days).clamp(0.0, 1.0)
+    let full_yf = day_counter.year_fraction(
+        coupon.accrual_start,
+        coupon.accrual_end,
+        Some(coupon.accrual_start),
+        Some(coupon.accrual_end),
+    );
+    let elapsed_yf = day_counter.year_fraction(
+        coupon.accrual_start,
+        valuation_date,
+        Some(coupon.accrual_start),
+        Some(coupon.accrual_end),
+    );
+    let fraction = if full_yf > 0.0 {
+        (elapsed_yf / full_yf).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -244,7 +268,7 @@ pub fn accrued_interest(
     AccruedInterest {
         amount,
         fraction,
-        clean_price: -amount / face_per_unit * 100.0,
+        clean_price: 0.0,
         dirty_price: amount / face_per_unit * 100.0,
     }
 }

@@ -172,3 +172,21 @@ fn sinkhorn_matches_marginals_on_symmetric_fixture() {
 fn invalid_positive_min_is_rejected() {
     assert!(positive_smooth_min(0.0, 1.0, 16.0).is_err());
 }
+
+#[test]
+fn global_essvi_rejects_nonfinite_ad_derivative_lanes() {
+    use ql_ad::Dual;
+
+    let bad_rho = Dual::<1> {
+        val: -0.999_999_999_999_999,
+        d: [1e308],
+    };
+    let s = GlobalEssviSpec {
+        expiries: vec![Dual::from_value(0.5), Dual::from_value(1.0)],
+        theta: vec![Dual::from_value(0.08), Dual::from_value(0.04)],
+        rho: vec![Dual::from_value(0.5), bad_rho],
+        psi: vec![Dual::from_value(0.2), Dual::from_value(0.2)],
+        smooth_order: 16.0,
+    };
+    assert!(calibrate_global_essvi(&s).is_err());
+}

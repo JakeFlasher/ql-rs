@@ -95,22 +95,37 @@ impl BytecodeProgram {
         vars: &mut [T],
         stack: &mut Vec<T>,
     ) -> Result<T, String> {
-        self.validate_string()?;
-        if spots.len() < self.times.len() {
-            return Err(format!(
-                "path has {} points but program requires {}",
-                spots.len(),
-                self.times.len()
-            ));
+        let res = ql_ad::TapeScope::rollback_on_err(|| {
+            self.validate_string()?;
+            if spots.len() < self.times.len() {
+                return Err(format!(
+                    "path has {} points but program requires {}",
+                    spots.len(),
+                    self.times.len()
+                ));
+            }
+            if vars.len() < self.num_vars {
+                return Err(format!(
+                    "variable buffer has {} slots but program requires {}",
+                    vars.len(),
+                    self.num_vars
+                ));
+            }
+            if !rate.all_lanes_finite()
+                || spots
+                    .iter()
+                    .take(self.times.len())
+                    .any(|s| !s.all_lanes_finite())
+            {
+                return Err("non-finite spot path or rate".into());
+            }
+            self.eval_path_impl::<T, true>(spots, rate, vars, stack, &[])
+        });
+        if res.is_err() {
+            stack.clear();
+            vars.fill(T::zero());
         }
-        if vars.len() < self.num_vars {
-            return Err(format!(
-                "variable buffer has {} slots but program requires {}",
-                vars.len(),
-                self.num_vars
-            ));
-        }
-        self.eval_path_impl::<T, true>(spots, rate, vars, stack, &[])
+        res
     }
 
     fn validate_string(&self) -> Result<(), String> {
@@ -185,8 +200,10 @@ impl BytecodeProgram {
                     depth -= 1;
                 }
                 OpCode::SmoothStep(width) => {
-                    if !width.is_finite() {
-                        return Err(format!("SmoothStep at pc {pc} has a non-finite width"));
+                    if !width.is_finite() || width < 0.0 {
+                        return Err(format!(
+                            "SmoothStep at pc {pc} has a non-finite or negative width"
+                        ));
                     }
                     need(depth, 2, "SmoothStep")?;
                     depth -= 1;
@@ -205,10 +222,13 @@ impl BytecodeProgram {
                 } => {
                     if !barrier.is_finite()
                         || !half_width.is_finite()
+                        || half_width < 0.0
                         || !discount_time.is_finite()
                         || discount_time < 0.0
                     {
-                        return Err(format!("Autocall at pc {pc} has a non-finite parameter"));
+                        return Err(format!(
+                            "Autocall at pc {pc} has a non-finite or negative parameter"
+                        ));
                     }
                     need(depth, 2, "Autocall")?;
                     depth -= 2;
@@ -428,21 +448,23 @@ impl ScriptMcEngine {
         rate: T,
         div: T,
     ) -> Result<T, ScriptError> {
-        p.validate_typed()?;
-        if !spot.all_lanes_finite()
-            || !vol.all_lanes_finite()
-            || !rate.all_lanes_finite()
-            || !div.all_lanes_finite()
-            || spot.val() <= 0.0
-            || vol.val() < 0.0
-        {
-            return Err(ScriptError::InvalidProgram(
-                "GBM parameters must be finite with positive spot and non-negative volatility"
-                    .into(),
-            ));
-        }
-        self.run_gbm::<T, true>(p, spot, vol, rate, div)
-            .map_err(ScriptError::InvalidProgram)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            p.validate_typed()?;
+            if !spot.all_lanes_finite()
+                || !vol.all_lanes_finite()
+                || !rate.all_lanes_finite()
+                || !div.all_lanes_finite()
+                || spot.val() <= 0.0
+                || vol.val() < 0.0
+            {
+                return Err(ScriptError::InvalidProgram(
+                    "GBM parameters must be finite with positive spot and non-negative volatility"
+                        .into(),
+                ));
+            }
+            self.run_gbm::<T, true>(p, spot, vol, rate, div)
+                .map_err(ScriptError::InvalidProgram)
+        })
     }
 
     fn run_gbm<T: Real, const CHECKED: bool>(

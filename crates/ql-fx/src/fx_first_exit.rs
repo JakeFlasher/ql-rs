@@ -42,132 +42,134 @@ fn finite<T: Real>(x: T) -> Result<T, E> {
 }
 impl<T: Real> FxFirstExit<T> {
     pub fn price(&self) -> Result<FxFirstExitValue<T>, E> {
-        let (s, l, h, dd, df) = (
-            self.spot,
-            self.lower,
-            self.upper,
-            self.domestic_df,
-            self.foreign_df,
-        );
-        if ![s, l, h, dd, df]
-            .iter()
-            .all(|x| x.val() > 0. && x.all_lanes_finite())
-            || l.val() >= h.val()
-            || !self.time.is_finite()
-            || self.time < 0.
-            || !self.volatility.all_lanes_finite()
-            || self.volatility.val() < 0.
-            || self.time == 0. && (dd.val() != 1. || df.val() != 1.)
-        {
-            return Err(E::InvalidTerms);
-        }
-        let known = |side: Option<FxExitSide>, at_hit: T| {
-            let lane = |wall| {
-                if side == Some(wall) {
-                    FxExitCash {
-                        probability: T::one(),
-                        at_hit,
-                        at_expiry: dd,
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let (s, l, h, dd, df) = (
+                self.spot,
+                self.lower,
+                self.upper,
+                self.domestic_df,
+                self.foreign_df,
+            );
+            if ![s, l, h, dd, df]
+                .iter()
+                .all(|x| x.val() > 0. && x.all_lanes_finite())
+                || l.val() >= h.val()
+                || !self.time.is_finite()
+                || self.time < 0.
+                || !self.volatility.all_lanes_finite()
+                || self.volatility.val() < 0.
+                || self.time == 0. && (dd.val() != 1. || df.val() != 1.)
+            {
+                return Err(E::InvalidTerms);
+            }
+            let known = |side: Option<FxExitSide>, at_hit: T| {
+                let lane = |wall| {
+                    if side == Some(wall) {
+                        FxExitCash {
+                            probability: T::one(),
+                            at_hit,
+                            at_expiry: dd,
+                        }
+                    } else {
+                        FxExitCash {
+                            probability: T::zero(),
+                            at_hit: T::zero(),
+                            at_expiry: T::zero(),
+                        }
                     }
-                } else {
-                    FxExitCash {
-                        probability: T::zero(),
-                        at_hit: T::zero(),
-                        at_expiry: T::zero(),
-                    }
+                };
+                FxFirstExitValue {
+                    lower: lane(FxExitSide::Lower),
+                    upper: lane(FxExitSide::Upper),
+                    survival_probability: if side.is_none() { T::one() } else { T::zero() },
                 }
             };
-            FxFirstExitValue {
-                lower: lane(FxExitSide::Lower),
-                upper: lane(FxExitSide::Upper),
-                survival_probability: if side.is_none() { T::one() } else { T::zero() },
+            if let Some(wall) = self.previous_hit {
+                return Ok(known(Some(wall), T::zero()));
             }
-        };
-        if let Some(wall) = self.previous_hit {
-            return Ok(known(Some(wall), T::zero()));
-        }
-        for (wall, crossed, gap) in [
-            (FxExitSide::Lower, s.val() <= l.val(), s - l),
-            (FxExitSide::Upper, s.val() >= h.val(), h - s),
-        ] {
-            if crossed {
-                if gap.val() == 0. && gap.has_nonzero_derivative_lanes() {
+            for (wall, crossed, gap) in [
+                (FxExitSide::Lower, s.val() <= l.val(), s - l),
+                (FxExitSide::Upper, s.val() >= h.val(), h - s),
+            ] {
+                if crossed {
+                    if gap.val() == 0. && gap.has_nonzero_derivative_lanes() {
+                        return Err(E::Numerical);
+                    }
+                    return Ok(known(Some(wall), T::one()));
+                }
+            }
+            if self.time == 0. {
+                return Ok(known(None, T::zero()));
+            }
+            let carry = finite(log_ratio(df, dd))?;
+            let a = finite(log_ratio(s, l))?;
+            let b = finite(log_ratio(h, s))?;
+            if self.volatility.val() == 0. {
+                if self.volatility.has_nonzero_derivative_lanes() {
                     return Err(E::Numerical);
                 }
-                return Ok(known(Some(wall), T::one()));
+                let (wall, dist, v) = if carry.val() < 0. {
+                    (FxExitSide::Lower, a, -carry)
+                } else {
+                    (FxExitSide::Upper, b, carry)
+                };
+                if v.val() == dist.val() && (dist - v).has_nonzero_derivative_lanes() {
+                    return Err(E::Numerical);
+                }
+                return Ok(if v.val() >= dist.val() {
+                    known(Some(wall), finite((dd.ln() * (dist / v)).exp())?)
+                } else {
+                    known(None, T::zero())
+                });
             }
-        }
-        if self.time == 0. {
-            return Ok(known(None, T::zero()));
-        }
-        let carry = finite(log_ratio(df, dd))?;
-        let a = finite(log_ratio(s, l))?;
-        let b = finite(log_ratio(h, s))?;
-        if self.volatility.val() == 0. {
-            if self.volatility.has_nonzero_derivative_lanes() {
+            let sd = finite(self.volatility * self.time.sqrt())?;
+            if sd.val() <= 0. {
                 return Err(E::Numerical);
             }
-            let (wall, dist, v) = if carry.val() < 0. {
-                (FxExitSide::Lower, a, -carry)
-            } else {
-                (FxExitSide::Upper, b, carry)
-            };
-            if v.val() == dist.val() && (dist - v).has_nonzero_derivative_lanes() {
-                return Err(E::Numerical);
-            }
-            return Ok(if v.val() >= dist.val() {
-                known(Some(wall), finite((dd.ln() * (dist / v)).exp())?)
-            } else {
-                known(None, T::zero())
-            });
-        }
-        let sd = finite(self.volatility * self.time.sqrt())?;
-        if sd.val() <= 0. {
-            return Err(E::Numerical);
-        }
-        let drift = finite(carry - sd * sd * 0.5)?;
-        let mu = finite(drift / sd)?;
-        let end = [finite((a + drift) / sd)?, finite((b - drift) / sd)?];
-        let (a, b) = (finite(a / sd)?, finite(b / sd)?);
-        let [survival, total] = cash_probabilities(s, l, h, sd, carry)?;
-        let mut sides = [
-            flux(a, b, mu, dd.ln(), end[0])?,
-            flux(b, a, -mu, dd.ln(), end[1])?,
-        ];
-        let sum = sides[0][0] + sides[1][0];
-        if !sum.all_lanes_finite()
-            || (sum.val() - total.val()).abs() > 2e-8 * total.val() + f64::from_bits(128)
-        {
-            return Err(E::Numerical);
-        }
-        // Keep the tiny side and survival directly. The independent terminal
-        // bridge supplies total hit; use its complement for the larger side.
-        let large = usize::from(sides[1][0].val() > sides[0][0].val());
-        let new_prob = finite(total - sides[1 - large][0])?;
-        if dd.val() > 0.5 && dd.val() < 1.5 {
-            sides[large][1] = new_prob + (sides[large][1] - sides[large][0]);
-        }
-        sides[large][0] = new_prob;
-        let side = |[p, v]: [T; 2]| -> Result<_, E> {
-            let v = finite(v)?;
-            let end = finite(p * dd)?;
-            if p.val() < 0.
-                || v.val() < 0.
-                || v.val() < (1. - 2e-8) * p.val().min(end.val()) - f64::from_bits(128)
-                || v.val() > (1. + 2e-8) * p.val().max(end.val()) + f64::from_bits(128)
+            let drift = finite(carry - sd * sd * 0.5)?;
+            let mu = finite(drift / sd)?;
+            let end = [finite((a + drift) / sd)?, finite((b - drift) / sd)?];
+            let (a, b) = (finite(a / sd)?, finite(b / sd)?);
+            let [survival, total] = cash_probabilities(s, l, h, sd, carry)?;
+            let mut sides = [
+                flux(a, b, mu, dd.ln(), end[0])?,
+                flux(b, a, -mu, dd.ln(), end[1])?,
+            ];
+            let sum = sides[0][0] + sides[1][0];
+            if !sum.all_lanes_finite()
+                || (sum.val() - total.val()).abs() > 2e-8 * total.val() + f64::from_bits(128)
             {
                 return Err(E::Numerical);
             }
-            Ok(FxExitCash {
-                probability: p,
-                at_expiry: end,
-                at_hit: v,
+            // Keep the tiny side and survival directly. The independent terminal
+            // bridge supplies total hit; use its complement for the larger side.
+            let large = usize::from(sides[1][0].val() > sides[0][0].val());
+            let new_prob = finite(total - sides[1 - large][0])?;
+            if dd.val() > 0.5 && dd.val() < 1.5 {
+                sides[large][1] = new_prob + (sides[large][1] - sides[large][0]);
+            }
+            sides[large][0] = new_prob;
+            let side = |[p, v]: [T; 2]| -> Result<_, E> {
+                let v = finite(v)?;
+                let end = finite(p * dd)?;
+                if p.val() < 0.
+                    || v.val() < 0.
+                    || v.val() < (1. - 2e-8) * p.val().min(end.val()) - f64::from_bits(128)
+                    || v.val() > (1. + 2e-8) * p.val().max(end.val()) + f64::from_bits(128)
+                {
+                    return Err(E::Numerical);
+                }
+                Ok(FxExitCash {
+                    probability: p,
+                    at_expiry: end,
+                    at_hit: v,
+                })
+            };
+            Ok(FxFirstExitValue {
+                lower: side(sides[0])?,
+                upper: side(sides[1])?,
+                survival_probability: survival,
             })
-        };
-        Ok(FxFirstExitValue {
-            lower: side(sides[0])?,
-            upper: side(sides[1])?,
-            survival_probability: survival,
         })
     }
 }

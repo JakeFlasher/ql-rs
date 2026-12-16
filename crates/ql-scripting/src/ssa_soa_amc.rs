@@ -559,7 +559,8 @@ impl SsaProgram {
                 "empty SSA program".into(),
             ));
         }
-        if self.registers > u16::MAX as usize
+        if self.instructions.len() > self.registers
+            || self.registers > u16::MAX as usize
             || self.outputs.iter().any(|&r| r as usize >= self.registers)
         {
             return Err(ScriptingCompileError::InvalidInput(
@@ -567,6 +568,19 @@ impl SsaProgram {
             ));
         }
         for op in &self.instructions {
+            match *op {
+                SsaOpcode::Asset(i) if i >= self.num_assets => {
+                    return Err(ScriptingCompileError::InvalidInput(
+                        "asset index out of range".into(),
+                    ));
+                }
+                SsaOpcode::Var(i) if i >= self.num_vars => {
+                    return Err(ScriptingCompileError::InvalidInput(
+                        "variable index out of range".into(),
+                    ));
+                }
+                _ => {}
+            }
             let refs = match *op {
                 SsaOpcode::Add { dst, a, b }
                 | SsaOpcode::Sub { dst, a, b }
@@ -578,10 +592,13 @@ impl SsaProgram {
                 SsaOpcode::SmoothStep {
                     dst, x, threshold, ..
                 } => vec![dst, x, threshold],
-                SsaOpcode::Continuation { dst, continuation }
-                | SsaOpcode::Exercise {
-                    dst, continuation, ..
-                } => vec![dst, continuation],
+                SsaOpcode::Continuation { dst, .. } => vec![dst],
+                SsaOpcode::Exercise {
+                    dst,
+                    intrinsic,
+                    continuation,
+                    ..
+                } => vec![dst, intrinsic, continuation],
                 _ => vec![],
             };
             if refs.iter().any(|&r| r as usize >= self.registers) {
@@ -599,6 +616,16 @@ impl SsaProgram {
         &self,
         assets: &[&[f64]],
         vars: &[f64],
+        fixings: Option<&HistoricalFixings>,
+    ) -> Result<Vec<Vec<f64>>, ScriptingCompileError> {
+        self.eval_soa_inner(assets, vars, None, fixings)
+    }
+
+    fn eval_soa_inner(
+        &self,
+        assets: &[&[f64]],
+        vars: &[f64],
+        continuation_vals: Option<&[f64]>,
         fixings: Option<&HistoricalFixings>,
     ) -> Result<Vec<Vec<f64>>, ScriptingCompileError> {
         self.validate()?;
@@ -619,9 +646,14 @@ impl SsaProgram {
                 SsaOpcode::Const(v) => regs[pc].fill(v),
                 SsaOpcode::Asset(i) => regs[pc].copy_from_slice(assets[i]),
                 SsaOpcode::Fixing { asset, fixing } => {
-                    let value = fixings
-                        .and_then(|f| f.get(asset, fixing))
-                        .unwrap_or_else(|| assets[asset].get(fixing).copied().unwrap_or(0.0));
+                    let value = fixings.and_then(|f| f.get(asset, fixing)).ok_or_else(|| {
+                        ScriptingCompileError::InvalidInput(format!(
+                            "missing historical fixing for asset {asset}, fixing {fixing}"
+                        ))
+                    })?;
+                    if !value.is_finite() {
+                        return Err(ScriptingCompileError::NonFinite("historical fixing"));
+                    }
                     regs[pc].fill(value);
                 }
                 SsaOpcode::Var(i) => regs[pc].fill(vars[i]),
@@ -681,7 +713,9 @@ impl SsaProgram {
                     }
                 }
                 SsaOpcode::Continuation { dst, continuation } => {
-                    let c = vars.get(continuation as usize).copied().unwrap_or(0.0);
+                    let c = continuation_vals
+                        .and_then(|cv| cv.get(continuation as usize).copied())
+                        .unwrap_or(0.0);
                     regs[dst as usize].fill(c);
                 }
                 SsaOpcode::Exercise {
@@ -691,13 +725,12 @@ impl SsaProgram {
                     half_width,
                 } => {
                     for i in 0..n {
-                        let w = smooth_barrier(
-                            regs[intrinsic as usize][i] - regs[continuation as usize][i],
-                            0.0,
-                            half_width,
-                        );
-                        regs[dst as usize][i] = w * regs[intrinsic as usize][i]
-                            + (1.0 - w) * regs[continuation as usize][i];
+                        let iv = regs[intrinsic as usize][i];
+                        let cv = continuation_vals
+                            .and_then(|cont| cont.get(continuation as usize).copied())
+                            .unwrap_or(regs[continuation as usize][i]);
+                        let w = smooth_barrier(iv - cv, 0.0, half_width);
+                        regs[dst as usize][i] = w * iv + (1.0 - w) * cv;
                     }
                 }
             }
@@ -739,24 +772,7 @@ impl SsaProgram {
         continuation: &[f64],
         fixings: Option<&HistoricalFixings>,
     ) -> Result<Vec<Vec<f64>>, ScriptingCompileError> {
-        let mut merged = vars.to_vec();
-        let required = self
-            .instructions
-            .iter()
-            .filter_map(|op| match *op {
-                SsaOpcode::Continuation { continuation, .. }
-                | SsaOpcode::Exercise { continuation, .. } => Some(continuation as usize),
-                _ => None,
-            })
-            .max()
-            .map_or(0, |i| i + 1);
-        if merged.len() < required {
-            merged.resize(required, 0.0);
-        }
-        for (i, &v) in continuation.iter().enumerate().take(required) {
-            merged[i] = v;
-        }
-        self.eval_soa(assets, &merged, fixings)
+        self.eval_soa_inner(assets, vars, Some(continuation), fixings)
     }
 
     pub fn eval_path(
@@ -764,7 +780,13 @@ impl SsaProgram {
         assets: &[f64],
         vars: &[f64],
     ) -> Result<Vec<f64>, ScriptingCompileError> {
-        let refs = [assets];
+        if assets.is_empty() && self.num_assets == 0 {
+            let dummy = [0.0];
+            return self
+                .eval_soa(&[&dummy], vars, None)
+                .map(|mut x| x.drain(..).map(|v| v[0]).collect());
+        }
+        let refs: Vec<&[f64]> = assets.iter().map(std::slice::from_ref).collect();
         self.eval_soa(&refs, vars, None)
             .map(|mut x| x.drain(..).map(|v| v[0]).collect())
     }

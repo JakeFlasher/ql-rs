@@ -1726,4 +1726,61 @@ fn brl_cdi_and_cms_ad_sensitivities_plus_multileg_zero_vol_and_even_fd_grid() {
             .price_coupon(&cms_cpn, as_of, &curve, &curve, &dc, None)
             .is_err()
     );
+
+    // 5. Settled BRL CDI coupon/swap (payment_date <= as_of) short-circuits cleanly
+    // without requiring historical fixings or failing on negative gross spread factor.
+    let cal_br = BitsetCalendar::brazil_settlement();
+    let bus252 = DayCounter::Business252(Arc::new(cal_br.clone()));
+    let settled_start = d(2024, 1, 2);
+    let settled_end = d(2024, 7, 2);
+    let settled_as_of = d(2025, 1, 2);
+    let settled_curve = FlatForwardCurve::new(settled_as_of, 0.10);
+    let settled_cpn = BrlCdiOvernightCoupon::new(
+        settled_start,
+        settled_end,
+        settled_end,
+        1_000_000.0,
+        1.0,
+        0.0,
+        true,
+    )
+    .unwrap();
+    let cv = settled_cpn
+        .evaluate(
+            settled_as_of,
+            &cal_br,
+            &settled_curve,
+            &settled_curve,
+            &bus252,
+            |_| None,
+        )
+        .expect("settled BRL CDI coupon must not require historical fixings");
+    assert_eq!(cv.npv, 0.0);
+    assert_eq!(cv.payment_discount_factor, 0.0);
+    assert_eq!(cv.amount, 0.0);
+
+    let settled_swap = BrlCdiSwap::new(
+        SwapType::Payer,
+        1_000_000.0,
+        settled_start,
+        settled_end,
+        settled_end,
+        0.10,
+        -5.0,
+        true,
+    )
+    .unwrap();
+    let sv = settled_swap
+        .evaluate(
+            settled_as_of,
+            &cal_br,
+            &settled_curve,
+            &settled_curve,
+            &bus252,
+            |_| None,
+        )
+        .expect("settled BRL CDI swap must not fail on absent fixings or spread");
+    assert_eq!(sv.npv, 0.0);
+    assert_eq!(sv.payment_discount_factor, 0.0);
+    assert_eq!(sv.fair_fixed_rate, 0.0);
 }

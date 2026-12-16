@@ -14,7 +14,7 @@
 //! - Gatheral, J. (2010). *No-Dynamic-Arbitrage and Market Impact*.
 
 use nalgebra::{DMatrix, DVector, SymmetricEigen};
-use ql_ad::{Jet2Term, Real, ScaledJetCoeff};
+use ql_ad::{Jet2Term, Real, ScaledJetCoeff, TapeScope};
 use thiserror::Error;
 
 /// Errors returned by multi-asset propagator execution, closed-form Obizhaeva-Wang
@@ -842,31 +842,39 @@ pub fn verify_no_price_manipulation_spd<T: Real>(
     horizon: T,
     num_steps: usize,
 ) -> Result<f64, PropagatorExecutionError> {
-    let d = kernel_dimension_and_validate(kernel)?;
-    check_matrix_finite_and_square(temporary_impact, d)?;
-    let blocks = build_nystrom_propagator_blocks(kernel, horizon, num_steps)?;
-    let dt_val = horizon.val() / num_steps as f64;
-    let h_sym = assemble_symmetrized_impact_f64(&blocks, temporary_impact, dt_val);
-    let eig = SymmetricEigen::new(h_sym);
-    let min_eig = eig
-        .eigenvalues
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    if !min_eig.is_finite() {
-        return Err(PropagatorExecutionError::LinearSolveFailed);
-    }
-    if min_eig <= 0.0 {
-        return Err(PropagatorExecutionError::PriceManipulationAdmissible {
-            min_symmetric_eigenvalue: min_eig,
-        });
-    }
-    Ok(min_eig)
+    TapeScope::rollback_on_err(|| {
+        let d = kernel_dimension_and_validate(kernel)?;
+        check_matrix_finite_and_square(temporary_impact, d)?;
+        let blocks = build_nystrom_propagator_blocks(kernel, horizon, num_steps)?;
+        let dt_val = horizon.val() / num_steps as f64;
+        let h_sym = assemble_symmetrized_impact_f64(&blocks, temporary_impact, dt_val);
+        let eig = SymmetricEigen::new(h_sym);
+        let min_eig = eig
+            .eigenvalues
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        if !min_eig.is_finite() {
+            return Err(PropagatorExecutionError::LinearSolveFailed);
+        }
+        if min_eig <= 0.0 {
+            return Err(PropagatorExecutionError::PriceManipulationAdmissible {
+                min_symmetric_eigenvalue: min_eig,
+            });
+        }
+        Ok(min_eig)
+    })
 }
 
 /// Solves the multi-asset Volterra cross-impact optimal execution problem with optional
 /// Ornstein-Uhlenbeck stochastic drift projection and exact first-/second-order IFT AD.
 pub fn solve_multi_asset_propagator_execution<T: Real>(
+    spec: &MultiAssetPropagatorSpec<T>,
+) -> Result<MultiAssetPropagatorReport<T>, PropagatorExecutionError> {
+    TapeScope::rollback_on_err(|| solve_multi_asset_propagator_execution_inner(spec))
+}
+
+fn solve_multi_asset_propagator_execution_inner<T: Real>(
     spec: &MultiAssetPropagatorSpec<T>,
 ) -> Result<MultiAssetPropagatorReport<T>, PropagatorExecutionError> {
     if spec.initial_inventory.iter().any(|x| !x.all_lanes_finite())
@@ -1215,7 +1223,7 @@ pub fn solve_multi_asset_propagator_execution<T: Real>(
         expected_impact_cost + expected_risk_cost + expected_terminal_penalty_cost
             - expected_alpha_pnl;
 
-    Ok(MultiAssetPropagatorReport {
+    let report = MultiAssetPropagatorReport {
         times,
         trading_rates,
         position_velocities,
@@ -1231,7 +1239,57 @@ pub fn solve_multi_asset_propagator_execution<T: Real>(
         expected_alpha_pnl,
         total_objective_cost,
         min_symmetric_impact_eigenvalue: min_impact_eig,
-    })
+    };
+    let all_finite = report.times.iter().all(|x| x.all_lanes_finite())
+        && report
+            .trading_rates
+            .iter()
+            .flatten()
+            .all(|x| x.all_lanes_finite())
+        && report
+            .position_velocities
+            .iter()
+            .flatten()
+            .all(|x| x.all_lanes_finite())
+        && report
+            .trade_quantities
+            .iter()
+            .flatten()
+            .all(|x| x.all_lanes_finite())
+        && report
+            .inventory_trajectory
+            .iter()
+            .flatten()
+            .all(|x| x.all_lanes_finite())
+        && report
+            .baseline_deterministic_rates
+            .iter()
+            .flatten()
+            .all(|x| x.all_lanes_finite())
+        && report
+            .alpha_tilt_rates
+            .iter()
+            .flatten()
+            .all(|x| x.all_lanes_finite())
+        && report
+            .initial_alpha_velocity_gain
+            .iter()
+            .flatten()
+            .all(|x| x.all_lanes_finite())
+        && report
+            .terminal_lagrange_multiplier
+            .as_ref()
+            .is_none_or(|v| v.iter().all(|x| x.all_lanes_finite()))
+        && report.expected_impact_cost.all_lanes_finite()
+        && report.expected_risk_cost.all_lanes_finite()
+        && report.expected_terminal_penalty_cost.all_lanes_finite()
+        && report.expected_alpha_pnl.all_lanes_finite()
+        && report.total_objective_cost.all_lanes_finite();
+    if !all_finite {
+        return Err(PropagatorExecutionError::LinearSolveFailed);
+    }
+
+    Ok(report)
 }
 
 // ============================================================================
@@ -1243,6 +1301,12 @@ pub fn solve_multi_asset_propagator_execution<T: Real>(
 /// for symmetric SPD cross-impact `Gamma` and general (possibly non-diagonal, asymmetric)
 /// matrix resilience `Theta` satisfying `Gamma * Theta + Theta^T * Gamma >= 0`.
 pub fn solve_closed_form_multi_asset_ow<T: Real>(
+    spec: &ClosedFormMultiAssetOwSpec<T>,
+) -> Result<ClosedFormMultiAssetOwReport<T>, PropagatorExecutionError> {
+    TapeScope::rollback_on_err(|| solve_closed_form_multi_asset_ow_inner(spec))
+}
+
+fn solve_closed_form_multi_asset_ow_inner<T: Real>(
     spec: &ClosedFormMultiAssetOwSpec<T>,
 ) -> Result<ClosedFormMultiAssetOwReport<T>, PropagatorExecutionError> {
     if spec.initial_inventory.iter().any(|x| !x.all_lanes_finite())
@@ -1471,14 +1535,37 @@ pub fn solve_closed_form_multi_asset_ow<T: Real>(
     }
     optimal_expected_cost *= half;
 
-    Ok(ClosedFormMultiAssetOwReport {
+    let report = ClosedFormMultiAssetOwReport {
         initial_block_jump,
         interior_trading_rate,
         terminal_block_jump,
         effective_cost_matrix,
         optimal_expected_cost,
         min_dissipativity_eigenvalue: min_diss_eig,
-    })
+    };
+    let all_finite = report
+        .initial_block_jump
+        .iter()
+        .all(|x| x.all_lanes_finite())
+        && report
+            .interior_trading_rate
+            .iter()
+            .all(|x| x.all_lanes_finite())
+        && report
+            .terminal_block_jump
+            .iter()
+            .all(|x| x.all_lanes_finite())
+        && report
+            .effective_cost_matrix
+            .iter()
+            .flatten()
+            .all(|x| x.all_lanes_finite())
+        && report.optimal_expected_cost.all_lanes_finite();
+    if !all_finite {
+        return Err(PropagatorExecutionError::LinearSolveFailed);
+    }
+
+    Ok(report)
 }
 
 // ============================================================================
@@ -1640,6 +1727,12 @@ fn exp_neg_div_diff2(x: f64, y: f64, z: f64) -> f64 {
 pub fn solve_glft_spectral_market_making<T: Real>(
     spec: &GlftSpectralSpec<T>,
 ) -> Result<GlftSpectralReport<T>, PropagatorExecutionError> {
+    TapeScope::rollback_on_err(|| solve_glft_spectral_market_making_inner(spec))
+}
+
+fn solve_glft_spectral_market_making_inner<T: Real>(
+    spec: &GlftSpectralSpec<T>,
+) -> Result<GlftSpectralReport<T>, PropagatorExecutionError> {
     let params = [
         spec.risk_aversion_gamma,
         spec.volatility_sigma,
@@ -1674,6 +1767,15 @@ pub fn solve_glft_spectral_market_making<T: Real>(
     // so B(tilde_alpha, tilde_beta) = tilde_alpha * D_quad - tilde_beta * A_off.
     let tilde_alpha = horizon * alpha;
     let tilde_beta = horizon * beta;
+    if !alpha.all_lanes_finite()
+        || !beta.all_lanes_finite()
+        || !base_spread_term.all_lanes_finite()
+        || !tilde_alpha.all_lanes_finite()
+        || !tilde_beta.all_lanes_finite()
+        || beta.val() <= 0.0
+    {
+        return Err(PropagatorExecutionError::LinearSolveFailed);
+    }
 
     let m = 2 * q_max + 1;
     let q_i32 = q_max as i32;
@@ -1778,10 +1880,17 @@ pub fn solve_glft_spectral_market_making<T: Real>(
     }
 
     // Eigenvalues of B_0 = T_0 * H_GLFT are lambda_i = T_0 * mu_i, with identical V.
+    // Factor out lam_min = min_i(mu_i * T_0) so exp(-(lam_i - lam_min)) in (0, 1] never overflows
+    // even on long horizons (e.g., 10-minute horizons where -lam_min > 700).
     let lam: Vec<f64> = mu_eigs.iter().map(|&mu| mu * t0).collect();
-    let exp_neg_lam: Vec<f64> = lam.iter().map(|&l| (-l).exp()).collect();
+    if lam.iter().any(|x| !x.is_finite()) {
+        return Err(PropagatorExecutionError::LinearSolveFailed);
+    }
+    let lam_min = lam.iter().copied().fold(f64::INFINITY, f64::min);
+    let shifted_lam: Vec<f64> = lam.iter().map(|&l| l - lam_min).collect();
+    let exp_neg_shifted: Vec<f64> = shifted_lam.iter().map(|&l| (-l).exp()).collect();
 
-    // u = V^T * 1 and v0_f64 = V * diag(exp(-lam)) * u.
+    // u = V^T * 1 and s0_f64 = V * diag(exp(-(lam - lam_min))) * u = exp(lam_min) * v(0).
     let mut u_ones = vec![0.0_f64; m];
     for (col, u_c) in u_ones.iter_mut().enumerate() {
         let mut s = 0.0_f64;
@@ -1791,24 +1900,31 @@ pub fn solve_glft_spectral_market_making<T: Real>(
         *u_c = s;
     }
 
-    let mut v0_f64 = vec![0.0_f64; m];
+    let mut s0_f64 = vec![0.0_f64; m];
     for r in 0..m {
         let mut s = 0.0_f64;
         for i in 0..m {
-            s += v_mat[r][i] * exp_neg_lam[i] * u_ones[i];
+            s += v_mat[r][i] * exp_neg_shifted[i] * u_ones[i];
         }
         if !s.is_finite() || s <= 0.0 {
             return Err(PropagatorExecutionError::LinearSolveFailed);
         }
-        v0_f64[r] = s;
+        s0_f64[r] = s;
     }
+
+    const MAX_RAW_COLE_HOPF_EXP: f64 = 500.0;
+    let scale_exp = -lam_min;
+    let raw_scale_safe = scale_exp.abs() <= MAX_RAW_COLE_HOPF_EXP && {
+        let sf = scale_exp.exp();
+        sf.is_finite() && s0_f64.iter().all(|&s| (s * sf).is_finite() && s * sf > 0.0)
+    };
 
     let need_ad_v0 = T::needs_second_order()
         || tilde_alpha.has_nonzero_derivative_lanes()
         || tilde_beta.has_nonzero_derivative_lanes();
 
-    let cole_hopf_v0: Vec<T> = if !need_ad_v0 {
-        v0_f64.iter().map(|&v| T::from_f64(v)).collect()
+    let (scaled_v0, lam0_term_opt): (Vec<T>, Option<Jet2Term<2>>) = if !need_ad_v0 {
+        (s0_f64.iter().map(|&s| T::from_f64(s)).collect(), None)
     } else {
         // Transform basis directions X_1 = D_quad and X_2 = -A_off into eigenbasis:
         // tilde_X_a = V^T * X_a * V (a = 0, 1).
@@ -1832,12 +1948,12 @@ pub fn solve_glft_spectral_market_making<T: Real>(
             }
         }
 
-        // First-order Loewner matrix L^{(1)}_{ij} = g[lam_i, lam_j].
+        // First-order Loewner matrix for shifted exp: L^{(1)}_{ij} = g[shifted_lam_i, shifted_lam_j].
         let mut l1 = vec![vec![0.0_f64; m]; m];
         for i in 0..m {
-            l1[i][i] = -exp_neg_lam[i];
+            l1[i][i] = -exp_neg_shifted[i];
             for j in (i + 1)..m {
-                let v = exp_neg_div_diff1(lam[i], lam[j]);
+                let v = exp_neg_div_diff1(shifted_lam[i], shifted_lam[j]);
                 l1[i][j] = v;
                 l1[j][i] = v;
             }
@@ -1863,11 +1979,11 @@ pub fn solve_glft_spectral_market_making<T: Real>(
             out
         };
 
-        let dv_da = apply_d1(&x1_eig);
-        let dv_db = apply_d1(&x2_eig);
+        let ds_da = apply_d1(&x1_eig);
+        let ds_db = apply_d1(&x2_eig);
 
-        let (d2v_aa, d2v_ab, d2v_bb) = if T::needs_second_order() {
-            // Daletskii-Krein second-order divided differences g[lam_i, lam_k, lam_j].
+        let (d2s_aa, d2s_ab, d2s_bb) = if T::needs_second_order() {
+            // Daletskii-Krein second-order divided differences g[shifted_lam_i, shifted_lam_k, shifted_lam_j].
             let apply_d2 = |xa: &[Vec<f64>], xb: &[Vec<f64>]| -> Vec<f64> {
                 let mut w = vec![0.0_f64; m];
                 for i in 0..m {
@@ -1882,7 +1998,11 @@ pub fn solve_glft_spectral_market_making<T: Real>(
                             let sym_prod =
                                 xa[i][k_idx] * xb[k_idx][j] + xb[i][k_idx] * xa[k_idx][j];
                             if sym_prod != 0.0 {
-                                sum_k += exp_neg_div_diff2(lam[i], lam[k_idx], lam[j]) * sym_prod;
+                                sum_k += exp_neg_div_diff2(
+                                    shifted_lam[i],
+                                    shifted_lam[k_idx],
+                                    shifted_lam[j],
+                                ) * sym_prod;
                             }
                         }
                         s_i += sum_k * u_j;
@@ -1908,40 +2028,98 @@ pub fn solve_glft_spectral_market_making<T: Real>(
             (vec![0.0; m], vec![0.0; m], vec![0.0; m])
         };
 
+        // 1st- and 2nd-order Rayleigh-Schrödinger jet of ground-state eigenvalue
+        // lam_0(tilde_alpha, tilde_beta) so ground-state-normalized cole_hopf_v0
+        // differentiates exp(lam_0(theta)) * v_q(theta) rather than freezing lam_min.
+        let i0 = shifted_lam.iter().position(|&s| s == 0.0).unwrap_or(0);
+        let dlam0_da = x1_eig[i0][i0];
+        let dlam0_db = x2_eig[i0][i0];
+        let (d2lam0_aa, d2lam0_ab, d2lam0_bb) = if T::needs_second_order() {
+            let gap_tol = 1e-12 * (1.0 + lam_min.abs());
+            let mut haa = 0.0_f64;
+            let mut hab = 0.0_f64;
+            let mut hbb = 0.0_f64;
+            for j in 0..m {
+                if j == i0 || shifted_lam[j] <= gap_tol {
+                    continue;
+                }
+                let inv_neg_gap = -1.0 / shifted_lam[j];
+                let x1_0j = x1_eig[i0][j];
+                let x2_0j = x2_eig[i0][j];
+                haa += 2.0 * x1_0j * x1_0j * inv_neg_gap;
+                hab += 2.0 * x1_0j * x2_0j * inv_neg_gap;
+                hbb += 2.0 * x2_0j * x2_0j * inv_neg_gap;
+            }
+            (haa, hab, hbb)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let lam0_term = Jet2Term {
+            grad: [
+                ScaledJetCoeff::from_f64(dlam0_da),
+                ScaledJetCoeff::from_f64(dlam0_db),
+            ],
+            hess: [
+                [
+                    ScaledJetCoeff::from_f64(d2lam0_aa),
+                    ScaledJetCoeff::from_f64(d2lam0_ab),
+                ],
+                [
+                    ScaledJetCoeff::from_f64(d2lam0_ab),
+                    ScaledJetCoeff::from_f64(d2lam0_bb),
+                ],
+            ],
+        };
+
         let inputs_2 = [tilde_alpha, tilde_beta];
-        (0..m)
+        let lifted = (0..m)
             .map(|r| {
                 let term = Jet2Term {
                     grad: [
-                        ScaledJetCoeff::from_f64(dv_da[r]),
-                        ScaledJetCoeff::from_f64(dv_db[r]),
+                        ScaledJetCoeff::from_f64(ds_da[r]),
+                        ScaledJetCoeff::from_f64(ds_db[r]),
                     ],
                     hess: [
                         [
-                            ScaledJetCoeff::from_f64(d2v_aa[r]),
-                            ScaledJetCoeff::from_f64(d2v_ab[r]),
+                            ScaledJetCoeff::from_f64(d2s_aa[r]),
+                            ScaledJetCoeff::from_f64(d2s_ab[r]),
                         ],
                         [
-                            ScaledJetCoeff::from_f64(d2v_ab[r]),
-                            ScaledJetCoeff::from_f64(d2v_bb[r]),
+                            ScaledJetCoeff::from_f64(d2s_ab[r]),
+                            ScaledJetCoeff::from_f64(d2s_bb[r]),
                         ],
                     ],
                 };
-                T::lift_jet2(&inputs_2, v0_f64[r], &term)
+                T::lift_jet2(&inputs_2, s0_f64[r], &term)
             })
-            .collect()
+            .collect();
+        (lifted, Some(lam0_term))
     };
 
-    // Recover reservation values theta_q(0) = (gamma / k) ln v_q(0) and quotes.
+    // Recover exact log Cole-Hopf value ln v_q(0) = -lam_min + ln s_q(0) without overflow,
+    // plus unscaled cole_hopf_v0 on short/moderate horizons (falling back to ground-state
+    // normalized exp(lam_0(theta)) * v_q(0) using a pure primal predicate so f64 and AD
+    // types always share identical primal branches).
     let inv_k = T::one() / k;
     let gamma_over_k = gamma * inv_k;
+    let neg_lam_min = T::from_f64(-lam_min);
     let mut reservation_values = Vec::with_capacity(m);
     let mut indifference_price_offsets = Vec::with_capacity(m);
-    for &vq in &cole_hopf_v0 {
-        let ln_vq = vq.ln();
+    for &sq in &scaled_v0 {
+        let ln_vq = neg_lam_min + sq.ln();
         reservation_values.push(gamma_over_k * ln_vq);
         indifference_price_offsets.push(inv_k * ln_vq);
     }
+    let cole_hopf_v0: Vec<T> = if raw_scale_safe {
+        let scale_factor = (-lam_min).exp();
+        scaled_v0.into_iter().map(|sq| sq * scale_factor).collect()
+    } else if let Some(lam0_term) = lam0_term_opt {
+        let lam0_ad = T::lift_jet2(&[tilde_alpha, tilde_beta], lam_min, &lam0_term);
+        let norm_factor = (lam0_ad - T::from_f64(lam_min)).exp();
+        scaled_v0.into_iter().map(|sq| sq * norm_factor).collect()
+    } else {
+        scaled_v0
+    };
 
     let mut ask_half_spreads = Vec::with_capacity(2 * q_max);
     let mut bid_half_spreads = Vec::with_capacity(2 * q_max);
@@ -2066,7 +2244,7 @@ pub fn solve_glft_spectral_market_making<T: Real>(
             .push(base_spread_term + skew_unit * (1.0 + 2.0 * q as f64));
     }
 
-    Ok(GlftSpectralReport {
+    let report = GlftSpectralReport {
         inventories,
         cole_hopf_v0,
         reservation_values,
@@ -2078,5 +2256,37 @@ pub fn solve_glft_spectral_market_making<T: Real>(
         closed_form_asymptotic_ask_half_spreads,
         closed_form_asymptotic_bid_half_spreads,
         generator_eigenvalues: mu_eigs,
-    })
+    };
+    let all_finite = report.cole_hopf_v0.iter().all(|x| x.all_lanes_finite())
+        && report
+            .reservation_values
+            .iter()
+            .all(|x| x.all_lanes_finite())
+        && report
+            .indifference_price_offsets
+            .iter()
+            .all(|x| x.all_lanes_finite())
+        && report.ask_half_spreads.iter().all(|x| x.all_lanes_finite())
+        && report.bid_half_spreads.iter().all(|x| x.all_lanes_finite())
+        && report
+            .infinite_horizon_ask_half_spreads
+            .iter()
+            .all(|x| x.all_lanes_finite())
+        && report
+            .infinite_horizon_bid_half_spreads
+            .iter()
+            .all(|x| x.all_lanes_finite())
+        && report
+            .closed_form_asymptotic_ask_half_spreads
+            .iter()
+            .all(|x| x.all_lanes_finite())
+        && report
+            .closed_form_asymptotic_bid_half_spreads
+            .iter()
+            .all(|x| x.all_lanes_finite());
+    if !all_finite {
+        return Err(PropagatorExecutionError::LinearSolveFailed);
+    }
+
+    Ok(report)
 }

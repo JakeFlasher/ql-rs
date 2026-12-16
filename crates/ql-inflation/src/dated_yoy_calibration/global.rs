@@ -332,186 +332,188 @@ pub fn calibrate_global_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
     vol_clock: &DayCounter,
     options: GlobalYoyOptions,
 ) -> G<GlobalDatedYoyFit<T>> {
-    if market.is_empty()
-        || !dates.valid(as_of, discount.reference_date())
-        || !options.calibration.pv_tolerance.is_finite()
-        || options.calibration.pv_tolerance < 0.
-    {
-        return Err(E::InvalidInput.into());
-    }
-    if options.max_work == 0 {
-        return Err(GlobalYoyError::WorkLimit);
-    }
-    let mut w = Work {
-        limit: options.max_work,
-        spent: 0,
-        rounded: false,
-    };
-    for m in market {
-        w.take(m.quotes.len())?;
-    }
-    let mut ks: Vec<_> = market[0]
-        .quotes
-        .iter()
-        .map(|q| canonical(q.strike))
-        .collect();
-    ks.sort_by(f64::total_cmp);
-    ks.dedup();
-    if ks.is_empty() {
-        return Err(E::QuoteGrid.into());
-    }
-    let support = effective_support(options.calibration.support, model)?;
-    let book = Book {
-        date: as_of,
-        history,
-        d: discount,
-        dc: discount_clock,
-        dates,
-        model,
-        base: vol_base_date,
-        vc: vol_clock,
-    };
-    let mut ps = legs(
-        market,
-        &ks,
-        &book,
-        support,
-        options.calibration.pv_tolerance,
-    )?;
-    let mut front = vec![Interval::point(Rat::zero())];
-    for (j, p) in ps.iter().enumerate() {
-        let mut s = p.law.clone();
-        s.attach(&front[j], Form::var(0));
-        front.push(project(&s, &Form::var(1), &mut w)?);
-    }
-    let back = backwards(&ps, false, &mut w)?;
-    let mut singletons = vec![false; ps.len()];
-    let mut all = vec![];
-    let mut need_native = false;
-    for (j, p) in ps.iter().enumerate() {
-        if p.month.is_some() {
+    TapeScope::rollback_on_err(|| {
+        if market.is_empty()
+            || !dates.valid(as_of, discount.reference_date())
+            || !options.calibration.pv_tolerance.is_finite()
+            || options.calibration.pv_tolerance < 0.
+        {
+            return Err(E::InvalidInput.into());
+        }
+        if options.max_work == 0 {
+            return Err(GlobalYoyError::WorkLimit);
+        }
+        let mut w = Work {
+            limit: options.max_work,
+            spent: 0,
+            rounded: false,
+        };
+        for m in market {
+            w.take(m.quotes.len())?;
+        }
+        let mut ks: Vec<_> = market[0]
+            .quotes
+            .iter()
+            .map(|q| canonical(q.strike))
+            .collect();
+        ks.sort_by(f64::total_cmp);
+        ks.dedup();
+        if ks.is_empty() {
+            return Err(E::QuoteGrid.into());
+        }
+        let support = effective_support(options.calibration.support, model)?;
+        let book = Book {
+            date: as_of,
+            history,
+            d: discount,
+            dc: discount_clock,
+            dates,
+            model,
+            base: vol_base_date,
+            vc: vol_clock,
+        };
+        let mut ps = legs(
+            market,
+            &ks,
+            &book,
+            support,
+            options.calibration.pv_tolerance,
+        )?;
+        let mut front = vec![Interval::point(Rat::zero())];
+        for (j, p) in ps.iter().enumerate() {
             let mut s = p.law.clone();
             s.attach(&front[j], Form::var(0));
-            s.attach(&back[j + 1], Form::var(1));
-            let band = project(&s, &mean(), &mut w)?;
-            if band.lo.value.as_ref().is_none_or(|v| v <= &(-&p.weight)) {
-                need_native = true;
-            }
-            singletons[j] = band.singleton();
-            all.push(band);
+            front.push(project(&s, &Form::var(1), &mut w)?);
         }
-    }
-    let real = if need_native {
-        Some(backwards(&ps, true, &mut w).map_err(|e| {
-            if matches!(e, GlobalYoyError::Infeasible) {
-                GlobalYoyError::NoDatedWitness
-            } else {
-                e
-            }
-        })?)
-    } else {
-        None
-    };
-    let suffix = real.as_ref().unwrap_or(&back);
-    let mut chosen = vec![Rat::zero()];
-    let mut forwards = vec![];
-    let mut inputs = vec![];
-    let mut bands = all.into_iter();
-    for (j, (p, m)) in ps.iter().zip(market).enumerate() {
-        let x = &chosen[j];
-        let mut s = p.law.clone();
-        s.attach(&Interval::point(x.clone()), Form::var(0));
-        s.attach(&suffix[j + 1], Form::var(1));
-        if need_native && p.month.is_some() {
-            s.strict(mean().plus(&Form::n(p.weight.clone())));
-        }
-        let feasible = project(&s, &Form::var(1), &mut w).map_err(|e| {
-            if need_native && matches!(e, GlobalYoyError::Infeasible) {
-                GlobalYoyError::NoDatedWitness
-            } else {
-                e
-            }
-        })?;
-        let y = feasible.pick(x, &(&p.weight / rat(32.)));
-        let mut selected = m.selected_forward;
-        if let Some(month) = p.month {
-            let mut iv = bands.next().unwrap();
-            let tight = iv.singleton();
-            for cut in [&mut iv.lo, &mut iv.hi] {
-                if let Some(v) = &mut cut.value {
-                    *v /= &p.weight;
+        let back = backwards(&ps, false, &mut w)?;
+        let mut singletons = vec![false; ps.len()];
+        let mut all = vec![];
+        let mut need_native = false;
+        for (j, p) in ps.iter().enumerate() {
+            if p.month.is_some() {
+                let mut s = p.law.clone();
+                s.attach(&front[j], Form::var(0));
+                s.attach(&back[j + 1], Form::var(1));
+                let band = project(&s, &mean(), &mut w)?;
+                if band.lo.value.as_ref().is_none_or(|v| v <= &(-&p.weight)) {
+                    need_native = true;
                 }
+                singletons[j] = band.singleton();
+                all.push(band);
             }
-            let f = finite(&((&y - x) / &p.weight))?;
-            if f <= -1. {
-                return Err(GlobalYoyError::Numerical);
+        }
+        let real = if need_native {
+            Some(backwards(&ps, true, &mut w).map_err(|e| {
+                if matches!(e, GlobalYoyError::Infeasible) {
+                    GlobalYoyError::NoDatedWitness
+                } else {
+                    e
+                }
+            })?)
+        } else {
+            None
+        };
+        let suffix = real.as_ref().unwrap_or(&back);
+        let mut chosen = vec![Rat::zero()];
+        let mut forwards = vec![];
+        let mut inputs = vec![];
+        let mut bands = all.into_iter();
+        for (j, (p, m)) in ps.iter().zip(market).enumerate() {
+            let x = &chosen[j];
+            let mut s = p.law.clone();
+            s.attach(&Interval::point(x.clone()), Form::var(0));
+            s.attach(&suffix[j + 1], Form::var(1));
+            if need_native && p.month.is_some() {
+                s.strict(mean().plus(&Form::n(p.weight.clone())));
             }
-            let origin = if p.paired {
-                GlobalYoyOrigin::Parity
-            } else if selected.is_some() {
-                GlobalYoyOrigin::Selected
-            } else if tight {
-                GlobalYoyOrigin::ConstraintBoundary
-            } else {
-                GlobalYoyOrigin::Representative
-            };
-            if !p.paired && selected.is_none() {
-                selected = Some(T::from_f64(f));
+            let feasible = project(&s, &Form::var(1), &mut w).map_err(|e| {
+                if need_native && matches!(e, GlobalYoyError::Infeasible) {
+                    GlobalYoyError::NoDatedWitness
+                } else {
+                    e
+                }
+            })?;
+            let y = feasible.pick(x, &(&p.weight / rat(32.)));
+            let mut selected = m.selected_forward;
+            if let Some(month) = p.month {
+                let mut iv = bands.next().unwrap();
+                let tight = iv.singleton();
+                for cut in [&mut iv.lo, &mut iv.hi] {
+                    if let Some(v) = &mut cut.value {
+                        *v /= &p.weight;
+                    }
+                }
+                let f = finite(&((&y - x) / &p.weight))?;
+                if f <= -1. {
+                    return Err(GlobalYoyError::Numerical);
+                }
+                let origin = if p.paired {
+                    GlobalYoyOrigin::Parity
+                } else if selected.is_some() {
+                    GlobalYoyOrigin::Selected
+                } else if tight {
+                    GlobalYoyOrigin::ConstraintBoundary
+                } else {
+                    GlobalYoyOrigin::Representative
+                };
+                if !p.paired && selected.is_none() {
+                    selected = Some(T::from_f64(f));
+                }
+                forwards.push(GlobalYoyForward {
+                    row: j,
+                    month,
+                    band: iv.view()?,
+                    chosen: f,
+                    origin,
+                });
             }
-            forwards.push(GlobalYoyForward {
-                row: j,
-                month,
-                band: iv.view()?,
-                chosen: f,
-                origin,
+            chosen.push(y);
+            inputs.push(DatedYoyQuoteSlice {
+                trade: m.trade,
+                quotes: m.quotes,
+                selected_forward: selected,
             });
         }
-        chosen.push(y);
-        inputs.push(DatedYoyQuoteSlice {
-            trade: m.trade,
-            quotes: m.quotes,
-            selected_forward: selected,
+        for (p, single) in ps.iter_mut().zip(singletons) {
+            p.singleton = single;
+        }
+        let DatedYoyCalibration::Fitted(witness) = calibrate_dated_yoy(
+            &inputs,
+            as_of,
+            history,
+            discount,
+            discount_clock,
+            dates,
+            model,
+            vol_base_date,
+            vol_clock,
+            options.calibration,
+        )?
+        else {
+            return Err(GlobalYoyError::Numerical);
+        };
+        for (f, n) in forwards.iter_mut().zip(&witness.fixings) {
+            f.chosen = n.forward.val();
+        }
+        let conditional_witness_risk = forwards.iter().any(|f| {
+            matches!(
+                f.origin,
+                GlobalYoyOrigin::ConstraintBoundary | GlobalYoyOrigin::Representative
+            )
         });
-    }
-    for (p, single) in ps.iter_mut().zip(singletons) {
-        p.singleton = single;
-    }
-    let DatedYoyCalibration::Fitted(witness) = calibrate_dated_yoy(
-        &inputs,
-        as_of,
-        history,
-        discount,
-        discount_clock,
-        dates,
-        model,
-        vol_base_date,
-        vol_clock,
-        options.calibration,
-    )?
-    else {
-        return Err(GlobalYoyError::Numerical);
-    };
-    for (f, n) in forwards.iter_mut().zip(&witness.fixings) {
-        f.chosen = n.forward.val();
-    }
-    let conditional_witness_risk = forwards.iter().any(|f| {
-        matches!(
-            f.origin,
-            GlobalYoyOrigin::ConstraintBoundary | GlobalYoyOrigin::Representative
-        )
-    });
-    Ok(GlobalDatedYoyFit {
-        conditional_witness_risk,
-        forwards,
-        witness,
-        work: w.spent,
-        used_quote_roundoff: w.rounded,
-        grid: ks,
-        periods: ps,
-        front,
-        back,
-        chosen,
-        support,
+        Ok(GlobalDatedYoyFit {
+            conditional_witness_risk,
+            forwards,
+            witness,
+            work: w.spent,
+            used_quote_roundoff: w.rounded,
+            grid: ks,
+            periods: ps,
+            front,
+            back,
+            chosen,
+            support,
+        })
     })
 }
 

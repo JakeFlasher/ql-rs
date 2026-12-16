@@ -399,4 +399,18 @@ fn convex_monotone_validation_and_tape_rollback_on_error() {
         1e-7,
         "flat-curve AD primitive continuity",
     );
+
+    // Small-scale curves (1e-15) must scale the flatness threshold so primitive(x) is continuous.
+    let cm_tiny = ConvexMonotoneInterpolator::try_default(
+        vec![0.0, 1.0, 2.0, 3.0],
+        vec![0.0, 1e-15, 2e-15, 10e-15],
+    )
+    .unwrap();
+    let p_left = cm_tiny.primitive(2.0 - 1e-12);
+    let p_node = cm_tiny.primitive(2.0);
+    assert_close(p_node, 3.0e-15, 1e-28, "small-scale primitive at node 2");
+    assert!(
+        ((p_left - p_node) / p_node).abs() < 1e-10,
+        "small-scale primitive discontinuity: p(2-)={p_left:e} vs p(2)={p_node:e}"
+    );
 }

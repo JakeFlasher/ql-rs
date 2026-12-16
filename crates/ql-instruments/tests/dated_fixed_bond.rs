@@ -353,4 +353,20 @@ fn inverse_does_not_certify_a_flat_price_or_cross_compounding_poles() {
             1e-14,
         );
     }
+
+    use ql_ad::TapeScope;
+    let guard = TapeScope::guard();
+    let bad_clean = TapeScope::with_active(|t| t.input(-5.0));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        b.yield_from_price(
+            issue,
+            Clean(bad_clean),
+            DayCounter::Act365Fixed,
+            Compounding::Continuous
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
 }

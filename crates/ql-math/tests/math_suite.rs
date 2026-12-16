@@ -3075,4 +3075,415 @@ mod solvers_and_shared_exports_suite {
         close(lgamma_f64(5.0), 24.0_f64.ln());
         close(lgamma_f64(0.5), 0.5 * std::f64::consts::PI.ln());
     }
+
+    #[test]
+    fn levenberg_marquardt_rejects_non_roots_and_converges_overdetermined_ls() {
+        use nalgebra::{DMatrix, DVector};
+        use ql_math::{MathError, levenberg_marquardt};
+
+        // Near-saddle starting point: r(x) = [x^2 - 1] from x0 = 1e-10 must converge to root x = 1,
+        // never prematurely returning Ok([1e-10]) with residual -1.
+        let sol1 = levenberg_marquardt(
+            DVector::from_vec(vec![1e-10]),
+            |x| {
+                let r = DVector::from_vec(vec![x[0] * x[0] - 1.0]);
+                let j = DMatrix::from_vec(1, 1, vec![2.0 * x[0]]);
+                (r, j)
+            },
+            1e-6,
+            200,
+        )
+        .expect("should converge to x = 1.0");
+        assert!(
+            (sol1[0].abs() - 1.0).abs() < 1e-6,
+            "expected |x| = 1.0, got {}",
+            sol1[0]
+        );
+
+        // Exact zero-Jacobian saddle at non-root x0 = 0 must return Singular.
+        let flat = levenberg_marquardt(
+            DVector::from_vec(vec![0.0]),
+            |x| {
+                let r = DVector::from_vec(vec![x[0] * x[0] - 1.0]);
+                let j = DMatrix::from_vec(1, 1, vec![2.0 * x[0]]);
+                (r, j)
+            },
+            1e-6,
+            100,
+        );
+        assert_eq!(flat, Err(MathError::Singular));
+
+        // Non-root square system: r(x) = [1 - x + 1e8 * x^2] has no real root (r(x) >= 1 - 2.5e-9);
+        // rejected damping steps must never falsely report Ok([0.0]).
+        let no_root = levenberg_marquardt(
+            DVector::from_vec(vec![0.0]),
+            |x| {
+                let r = DVector::from_vec(vec![1.0 - x[0] + 1e8 * x[0] * x[0]]);
+                let j = DMatrix::from_vec(1, 1, vec![-1.0 + 2e8 * x[0]]);
+                (r, j)
+            },
+            1e-6,
+            50,
+        );
+        assert!(
+            no_root.is_err(),
+            "non-root square system must error, got {no_root:?}"
+        );
+
+        // Stiff multi-row non-root: row 0 has large Jacobian norm (1e7) while row 1 has no root
+        // (x[1]^2 + 1 >= 1). Row-wise roundoff tolerance must prevent false convergence.
+        for x0 in [vec![0.0, 1.0], vec![1.0, 1e-4], vec![0.0, 0.0]] {
+            let stiff_non_root = levenberg_marquardt(
+                DVector::from_vec(x0.clone()),
+                |x| {
+                    let r = DVector::from_vec(vec![1e7 * (x[0] - 1.0), x[1] * x[1] + 1.0]);
+                    let j = DMatrix::from_row_slice(2, 2, &[1e7, 0.0, 0.0, 2.0 * x[1]]);
+                    (r, j)
+                },
+                1e-6,
+                200,
+            );
+            assert_eq!(
+                stiff_non_root,
+                Err(MathError::Singular),
+                "stiff non-root from {x0:?} must return Singular, got {stiff_non_root:?}"
+            );
+        }
+
+        // Overdetermined positive-residual nonlinear least squares (m = 5 > n = 2)
+        // must converge cleanly to the true stationary minimum where J^T r == 0.
+        let ts = [0.0_f64, 0.25, 0.5, 0.75, 1.0];
+        let ys = [1.02, 1.26, 1.68, 2.09, 2.75];
+        let ls_fn = |p: &DVector<f64>| {
+            let mut r = DVector::zeros(ts.len());
+            let mut j = DMatrix::zeros(ts.len(), 2);
+            for (i, (&t, &y)) in ts.iter().zip(&ys).enumerate() {
+                let e = (p[1] * t).exp();
+                r[i] = p[0] * e - y;
+                j[(i, 0)] = e;
+                j[(i, 1)] = p[0] * t * e;
+            }
+            (r, j)
+        };
+        let ls_sol = levenberg_marquardt(DVector::from_vec(vec![0.8, 0.5]), ls_fn, 1e-11, 200)
+            .expect("overdetermined positive-residual LS should converge");
+        let (r_opt, j_opt) = ls_fn(&ls_sol);
+        assert!(r_opt.norm_squared() > 1e-4, "positive residual expected");
+        assert!(
+            (j_opt.transpose() * r_opt).norm() < 1e-10,
+            "normal equations must vanish at LS optimum"
+        );
+    }
+
+    #[test]
+    fn copula_tail_dependence_kendall_boundary_and_frank_small_u_accuracy() {
+        use ql_ad::{Dual, Dual2, Real};
+        use ql_math::{ClaytonCopula, FrankCopula, GaussianCopula};
+
+        // Clayton lower tail dependence is 0 for all theta <= 0.
+        assert_eq!(ClaytonCopula { theta: -0.5 }.lower_tail_dependence(), 0.0);
+        assert_eq!(ClaytonCopula { theta: -1.0 }.lower_tail_dependence(), 0.0);
+        assert_eq!(ClaytonCopula { theta: 0.0 }.lower_tail_dependence(), 0.0);
+        assert!((ClaytonCopula { theta: 1.0 }.lower_tail_dependence() - 0.5).abs() < 1e-15);
+
+        // GaussianCopula::kendall_tau at |rho| = 1 with constant Dual/Dual2 has zero derivatives (no NaN).
+        for rho in [-1.0_f64, 1.0_f64] {
+            let tau1 = GaussianCopula {
+                rho: Dual::<1>::from_f64(rho),
+            }
+            .kendall_tau();
+            assert_eq!(tau1.val, rho);
+            assert_eq!(tau1.d, [0.0]);
+
+            let tau2 = GaussianCopula {
+                rho: Dual2::<1>::from_f64(rho),
+            }
+            .kendall_tau();
+            assert_eq!(tau2.val, rho);
+            assert_eq!(tau2.d1, [0.0]);
+            assert_eq!(tau2.d2, [[0.0]]);
+        }
+
+        // FrankCopula::cdf small-u accuracy in f64 and Dual2 partials for both theta > 0 and theta < 0.
+        for theta in [5.0_f64, -5.0_f64] {
+            let u0 = 1e-13_f64;
+            let v0 = 0.5_f64;
+            let got = FrankCopula {
+                theta: Dual2::<1>::from_f64(theta),
+            }
+            .cdf(Dual2::from_f64(u0), Dual2::variable(v0, 0));
+
+            // Exact expansion via r = (e^{-theta u} - 1)(e^{-theta v} - 1) / (e^{-theta} - 1):
+            // C = -(1/theta) ln(1 + r), where at u = 1e-13 we compute exact reference in high precision:
+            let a = (-theta * u0).exp_m1();
+            let b = (-theta * v0).exp_m1();
+            let d = (-theta).exp_m1();
+            let b_v = -theta * (-theta * v0).exp();
+            let b_vv = theta * theta * (-theta * v0).exp();
+            let r = a * b / d;
+            let r_v = a * b_v / d;
+            let r_vv = a * b_vv / d;
+            let expected_val = -r.ln_1p() / theta;
+            let expected_d1 = -(r_v / (1.0 + r)) / theta;
+            let expected_d2 = -((r_vv * (1.0 + r) - r_v * r_v) / ((1.0 + r) * (1.0 + r))) / theta;
+
+            assert!(
+                ((got.val - expected_val) / expected_val).abs() < 1e-13,
+                "theta={theta}: val got={} expected={expected_val}",
+                got.val
+            );
+            assert!(
+                ((got.d1[0] - expected_d1) / expected_d1).abs() < 1e-13,
+                "theta={theta}: d1 got={} expected={expected_d1}",
+                got.d1[0]
+            );
+            assert!(
+                ((got.d2[0][0] - expected_d2) / expected_d2).abs() < 1e-13,
+                "theta={theta}: d2 got={} expected={expected_d2}",
+                got.d2[0][0]
+            );
+        }
+        let f_small = FrankCopula { theta: 5.0 }.cdf(1e-14, 0.5);
+        let expected_small =
+            -((-5.0 * 1e-14_f64).exp_m1() * (-2.5_f64).exp_m1() / (-5.0_f64).exp_m1()).ln_1p()
+                / 5.0;
+        assert!(((f_small - expected_small) / expected_small).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn ql_math_fallible_kernels_rollback_active_tape_on_error() {
+    use nalgebra::DMatrix;
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_math::{
+        AdaptiveRungeKuttaConfig, AliMikhailHaqCopula, ClaytonCopula, FilonTrigKind, MvnQmcConfig,
+        adaptive_runge_kutta, bivariate_student_t_cdf, checked_small_solve, exp_sinh_integrate,
+        exp_sinh_integrate_range, expm_real, filon_integrate, fractional_adams_system,
+        gauss_lobatto_integrate_with_options, mvn_rectangle_cdf, mvt_rectangle_cdf,
+        riemann_liouville_integral, student_t_cdf, tanh_sinh_integrate,
+        two_dimensional_integrate_with,
+    };
+
+    let guard = TapeScope::guard_with_capacity(4096);
+    let a = TapeScope::with_active(|t| t.input(2.0));
+    let b = TapeScope::with_active(|t| t.input(4.0));
+
+    // 1. checked_small_solve: rank-deficient 2x2 matrix fails at second pivot after row-0 scaling
+    // and elimination recorded TapeVar ops; tape length must roll back cleanly.
+    let singular = [[a, b], [a, b]];
+    let snap = TapeScope::with_active(|t| t.len());
+    assert!(checked_small_solve(singular, [a, b]).is_none());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+
+    // 2. ClaytonCopula & AliMikhailHaqCopula rollback on out-of-domain / non-finite outputs.
+    let theta = TapeScope::with_active(|t| t.input(1.5));
+    let u = TapeScope::with_active(|t| t.input(0.4));
+    let snap2 = TapeScope::with_active(|t| t.len());
+    let cop = ClaytonCopula { theta };
+    assert!(cop.try_cdf(u, TapeVar::from_f64(1.2)).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap2);
+    assert!(
+        cop.try_conditional_cdf_v_given_u(TapeVar::from_f64(0.0), u)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap2);
+    let amh = AliMikhailHaqCopula {
+        theta: TapeScope::with_active(|t| t.input(0.5)),
+    };
+    let snap_amh = TapeScope::with_active(|t| t.len());
+    assert!(amh.try_cdf(u, TapeVar::from_f64(1.5)).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_amh);
+
+    // 3. expm_real, student_t_cdf, bivariate_student_t_cdf, mvn/mvt_rectangle_cdf rollback on error.
+    let rect = DMatrix::from_row_slice(1, 2, &[a, b]);
+    let snap3 = TapeScope::with_active(|t| t.len());
+    assert!(expm_real(&rect).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap3);
+    assert!(student_t_cdf(a, -1.0).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap3);
+    assert!(bivariate_student_t_cdf(a, b, TapeVar::from_f64(1.0), 3.0).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap3);
+    let bad_corr = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            TapeVar::from_f64(1.0),
+            TapeVar::from_f64(1.2),
+            TapeVar::from_f64(1.2),
+            TapeVar::from_f64(1.0),
+        ],
+    );
+    let cfg = MvnQmcConfig::default();
+    assert!(mvn_rectangle_cdf(&[a, a], &[b, b], &bad_corr, &cfg).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap3);
+    assert!(mvt_rectangle_cdf(&[a, a], &[b, b], &bad_corr, 3.0, &cfg).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap3);
+
+    // 4. Quadrature & ODE routines roll back late failures after recording TapeVar ops.
+    let snap_q = TapeScope::with_active(|t| t.len());
+    let mut call_gl = 0usize;
+    assert!(
+        gauss_lobatto_integrate_with_options(
+            |x| {
+                call_gl += 1;
+                if call_gl > 5 {
+                    TapeVar::from_f64(f64::NAN)
+                } else {
+                    a * x + b
+                }
+            },
+            0.0,
+            1.0,
+            1e-8,
+            None,
+            true,
+            200,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_q);
+
+    let mut call_ts = 0usize;
+    assert!(
+        tanh_sinh_integrate(
+            |x| {
+                call_ts += 1;
+                if call_ts > 4 {
+                    TapeVar::from_f64(f64::NAN)
+                } else {
+                    a * x + b
+                }
+            },
+            0.0,
+            1.0,
+            1e-8,
+            5,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_q);
+
+    let mut call_es = 0usize;
+    assert!(
+        exp_sinh_integrate(
+            |x| {
+                call_es += 1;
+                if call_es > 3 {
+                    TapeVar::from_f64(f64::NAN)
+                } else {
+                    a * (-x).exp()
+                }
+            },
+            0.0,
+            1e-8,
+            5,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_q);
+
+    // exp_sinh_integrate_range over (-inf, +inf): right half succeeds, left half fails.
+    assert!(
+        exp_sinh_integrate_range(
+            |x| {
+                if x < -0.5 {
+                    TapeVar::from_f64(f64::NAN)
+                } else {
+                    a * (-x * x).exp()
+                }
+            },
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            1e-6,
+            6,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_q);
+
+    let mut call_filon = 0usize;
+    assert!(
+        filon_integrate(
+            |x| {
+                call_filon += 1;
+                if call_filon > 3 {
+                    TapeVar::from_f64(f64::NAN)
+                } else {
+                    a * x + b
+                }
+            },
+            0.0,
+            1.0,
+            3.0,
+            8,
+            FilonTrigKind::Cosine,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_q);
+
+    assert!(
+        two_dimensional_integrate_with(
+            |x, y| a * x + b * y,
+            (0.0, 0.0),
+            (1.0, 1.0),
+            |fx, x0, x1| {
+                let _ = fx(0.5 * (x0 + x1))?;
+                Err(ql_math::MathError::MaxIterations)
+            },
+            |fy, y0, y1| Ok(fy(0.5 * (y0 + y1))),
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_q);
+
+    let mut call_rk = 0usize;
+    assert!(
+        adaptive_runge_kutta(
+            |_t, y| {
+                call_rk += 1;
+                if call_rk > 2 {
+                    vec![TapeVar::from_f64(f64::NAN)]
+                } else {
+                    vec![y[0] * a]
+                }
+            },
+            &[b],
+            0.0,
+            1.0,
+            &AdaptiveRungeKuttaConfig::default(),
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_q);
+
+    let mut call_fa = 0usize;
+    assert!(
+        fractional_adams_system(
+            0.7,
+            |_t, y| {
+                call_fa += 1;
+                if call_fa > 2 {
+                    vec![TapeVar::from_f64(f64::NAN)]
+                } else {
+                    vec![y[0] * a]
+                }
+            },
+            &[b],
+            1.0,
+            4,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_q);
+
+    // riemann_liouville_integral overflow -> NonFiniteEvaluation + rollback.
+    let huge = TapeScope::with_active(|t| t.input(1e308));
+    let snap_rl = TapeScope::with_active(|t| t.len());
+    assert!(riemann_liouville_integral(&[huge, huge, huge], 1.0, 1e10).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_rl);
+
+    if let Some(mut t) = guard.stop() {
+        t.clear();
+    }
 }

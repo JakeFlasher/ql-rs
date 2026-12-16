@@ -422,3 +422,46 @@ fn dense_normal_wings_recalibrate_on_market_or_discounted_forward_changes() {
         ));
     });
 }
+
+#[test]
+fn dated_sabr_section_and_cube_quote_roll_back_tape_on_err() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+
+    let guard = TapeScope::guard();
+    let bad_k = TapeScope::with_active(|t| t.input(-0.05));
+    let before = TapeScope::with_active(|t| t.len());
+    let sec = DatedSabrSection {
+        expiry_time: 1.0,
+        forward: 0.03,
+        alpha: 0.2,
+        beta: 0.5,
+        nu: 0.4,
+        rho: -0.2,
+        model: OptionletModel::ShiftedLognormal { shift: 0.01 },
+    };
+    assert!(matches!(sec.quote(bad_k), Err(SabrCubeError::InvalidInput)));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    markets(0, |s, l| {
+        let q = dense_grid(false, 0);
+        let cfg = SabrCubeFit {
+            max_quote_error: 0.0006,
+            ..Default::default()
+        };
+        let cube =
+            DatedSabrSwaptionCube::fit_dense(&q, s, l, &cfg, SabrDenseFill::FittedSmiles).unwrap();
+        let before_cube = TapeScope::with_active(|t| t.len());
+        let query = SwaptionVolQuery {
+            exercise: expiries()[0],
+            forward: TapeVar::from_f64(0.03),
+            swap_length: 2.0,
+            strike: bad_k,
+        };
+        assert!(matches!(
+            cube.quote_for_swaption(query, false),
+            Err(SabrCubeError::InvalidInput)
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before_cube);
+    });
+    drop(guard.stop());
+}

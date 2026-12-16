@@ -163,7 +163,7 @@ impl DatedFra {
         &self,
         market: &IndexMarket<'_, C>,
     ) -> Result<T, DatedFraError> {
-        Ok(self.rate_and_growth(market)?.0)
+        ql_ad::TapeScope::rollback_on_err(|| Ok(self.rate_and_growth(market)?.0))
     }
 
     /// Hypothetical cash payment on the value date, before discounting.
@@ -174,24 +174,26 @@ impl DatedFra {
         strike: T,
         market: &IndexMarket<'_, C>,
     ) -> Result<T, DatedFraError> {
-        validate_trade(notional, strike)?;
-        let (forward, growth) = self.rate_and_growth(market)?;
-        if !growth.all_lanes_finite() || growth.val() <= 0. {
-            return Err(DatedFraError::InvalidValue);
-        }
-        let tau = T::from_f64(self.accrual);
-        let unit = if growth.val() < 0.5 {
-            T::one() - strike.mul_add(tau, T::one()) / growth
-        } else {
-            (forward - strike) * (tau / growth)
-        };
-        checked(
-            unit * (if side == FraSide::Long {
-                notional
+        ql_ad::TapeScope::rollback_on_err(|| {
+            validate_trade(notional, strike)?;
+            let (forward, growth) = self.rate_and_growth(market)?;
+            if !growth.all_lanes_finite() || growth.val() <= 0. {
+                return Err(DatedFraError::InvalidValue);
+            }
+            let tau = T::from_f64(self.accrual);
+            let unit = if growth.val() < 0.5 {
+                T::one() - strike.mul_add(tau, T::one()) / growth
             } else {
-                -notional
-            }),
-        )
+                (forward - strike) * (tau / growth)
+            };
+            checked(
+                unit * (if side == FraSide::Long {
+                    notional
+                } else {
+                    -notional
+                }),
+            )
+        })
     }
 
     /// Cash PV on the discount curve's reference date. The as-of date controls
@@ -207,19 +209,21 @@ impl DatedFra {
         discount_clock: &DayCounter,
         include_settlement: bool,
     ) -> Result<T, DatedFraError> {
-        validate_trade(notional, strike)?;
-        if self.value < market.as_of || (self.value == market.as_of && !include_settlement) {
-            return Ok(T::zero());
-        }
-        let t = discount_clock.year_fraction(discount.reference_date(), self.value, None, None);
-        if self.value < discount.reference_date() || !t.is_finite() || t < 0. {
-            return Err(DatedFraError::InvalidPeriod);
-        }
-        let df = checked(discount.discount_factor(t))?;
-        if df.val() <= 0. {
-            return Err(DatedFraError::InvalidValue);
-        }
-        checked(self.settlement_amount(side, notional, strike, market)? * df)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            validate_trade(notional, strike)?;
+            if self.value < market.as_of || (self.value == market.as_of && !include_settlement) {
+                return Ok(T::zero());
+            }
+            let t = discount_clock.year_fraction(discount.reference_date(), self.value, None, None);
+            if self.value < discount.reference_date() || !t.is_finite() || t < 0. {
+                return Err(DatedFraError::InvalidPeriod);
+            }
+            let df = checked(discount.discount_factor(t))?;
+            if df.val() <= 0. {
+                return Err(DatedFraError::InvalidValue);
+            }
+            checked(self.settlement_amount(side, notional, strike, market)? * df)
+        })
     }
 }
 
@@ -357,13 +361,13 @@ impl DatedFraRateHelper {
         &self,
         curve: &impl YieldTermStructure<T>,
     ) -> Result<T, DatedFraError> {
-        Ok(self.fra.projection(curve, &self.clock)?.0)
+        ql_ad::TapeScope::rollback_on_err(|| Ok(self.fra.projection(curve, &self.clock)?.0))
     }
     pub fn residual<T: Real>(
         &self,
         curve: &impl YieldTermStructure<T>,
     ) -> Result<T, DatedFraError> {
-        checked(self.implied_quote(curve)? - self.quote)
+        ql_ad::TapeScope::rollback_on_err(|| checked(self.implied_quote(curve)? - self.quote))
     }
 }
 crate::dated_swap_helper::impl_single_curve_helper!(

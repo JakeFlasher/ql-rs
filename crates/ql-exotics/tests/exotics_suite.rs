@@ -4471,3 +4471,594 @@ fn timer_option_analytic_extreme_jets() {
         assert!(try_price_timer_option_analytic(&spec, &heston).is_ok());
     }
 }
+
+#[test]
+fn quanto_domestic_measure_drift_matches_reiner_haug_exact_values() {
+    use ql_exotics::price_quanto_option;
+    use ql_vol::black_scholes_price;
+
+    // S=K=100, vol=0.2, T=1, r_d=0.05, r_f=0.01, fx_vol=0.1
+    // Effective dividend yield q_eff = r_d - r_f + rho * vol * fx_vol
+    // => drift r_d - q_eff = r_f - rho * vol * fx_vol.
+    let call_rho0 = price_quanto_option(100.0, 100.0, 0.2, 1.0, 0.05, 0.01, 0.1, 0.0, true);
+    let expected_rho0 = black_scholes_price(100.0, 100.0, 0.2, 1.0, 0.05, 0.04, true);
+    assert!(
+        (call_rho0 - expected_rho0).abs() < 1e-13,
+        "rho=0: got={call_rho0}, expected={expected_rho0}"
+    );
+    assert!(
+        (call_rho0 - 8.102_643_534_463_203).abs() < 1e-12,
+        "rho=0 exact value: {call_rho0}"
+    );
+
+    let call_rho_pos = price_quanto_option(100.0, 100.0, 0.2, 1.0, 0.05, 0.01, 0.1, 0.5, true);
+    let expected_rho_pos = black_scholes_price(100.0, 100.0, 0.2, 1.0, 0.05, 0.05, true);
+    assert!(
+        (call_rho_pos - expected_rho_pos).abs() < 1e-13,
+        "rho=0.5: got={call_rho_pos}, expected={expected_rho_pos}"
+    );
+    assert!(call_rho_pos < call_rho0);
+}
+
+#[test]
+fn double_barrier_zero_expiry_and_zero_vol_continuity() {
+    use ql_exotics::{DoubleBarrierOptionSpec, DoubleBarrierType, price_double_barrier_option};
+    use ql_instruments::OptionType;
+    use ql_vol::black_scholes_price;
+
+    // T = 0 strictly inside barriers: KO = intrinsic, KI = 0.
+    for (option_type, strike, expected_intrinsic) in [
+        (OptionType::Call, 95.0, 5.0),
+        (OptionType::Call, 105.0, 0.0),
+        (OptionType::Put, 105.0, 5.0),
+        (OptionType::Put, 95.0, 0.0),
+    ] {
+        let ko = price_double_barrier_option(&DoubleBarrierOptionSpec {
+            option_type,
+            barrier_type: DoubleBarrierType::KnockOut,
+            spot: 100.0,
+            strike,
+            barrier_lo: 80.0,
+            barrier_hi: 120.0,
+            rate: 0.05,
+            div_yield: 0.01,
+            vol: 0.2,
+            expiry: 0.0,
+            series_terms: 10,
+        });
+        let ki = price_double_barrier_option(&DoubleBarrierOptionSpec {
+            option_type,
+            barrier_type: DoubleBarrierType::KnockIn,
+            spot: 100.0,
+            strike,
+            barrier_lo: 80.0,
+            barrier_hi: 120.0,
+            rate: 0.05,
+            div_yield: 0.01,
+            vol: 0.2,
+            expiry: 0.0,
+            series_terms: 10,
+        });
+        assert!((ko - expected_intrinsic).abs() < 1e-14);
+        assert!(ki.abs() < 1e-14);
+    }
+
+    // vol = 0 with T > 0 matches vol = 1e-9 both when deterministic forward stays inside and breaches.
+    for (rate, div_yield, barrier_hi, stays_inside) in [
+        (0.05, 0.01, 120.0, true),  // fwd ~ 104.08 < 120
+        (0.25, 0.00, 120.0, false), // fwd ~ 128.40 > 120
+    ] {
+        for option_type in [OptionType::Call, OptionType::Put] {
+            let strike = if option_type.is_call() { 95.0 } else { 115.0 };
+            for barrier_type in [DoubleBarrierType::KnockOut, DoubleBarrierType::KnockIn] {
+                let p_zero = price_double_barrier_option(&DoubleBarrierOptionSpec {
+                    option_type,
+                    barrier_type,
+                    spot: 100.0,
+                    strike,
+                    barrier_lo: 80.0,
+                    barrier_hi,
+                    rate,
+                    div_yield,
+                    vol: 0.0,
+                    expiry: 1.0,
+                    series_terms: 10,
+                });
+                let p_tiny = price_double_barrier_option(&DoubleBarrierOptionSpec {
+                    option_type,
+                    barrier_type,
+                    spot: 100.0,
+                    strike,
+                    barrier_lo: 80.0,
+                    barrier_hi,
+                    rate,
+                    div_yield,
+                    vol: 1e-9,
+                    expiry: 1.0,
+                    series_terms: 10,
+                });
+                let vanilla = black_scholes_price(
+                    100.0,
+                    strike,
+                    0.0,
+                    1.0,
+                    rate,
+                    div_yield,
+                    option_type.is_call(),
+                );
+                let expected = match (barrier_type, stays_inside) {
+                    (DoubleBarrierType::KnockOut, true) | (DoubleBarrierType::KnockIn, false) => {
+                        vanilla
+                    }
+                    _ => 0.0,
+                };
+                assert!(
+                    (p_zero - expected).abs() < 1e-12,
+                    "vol=0 mismatch: got={p_zero}, expected={expected}"
+                );
+                assert!(
+                    (p_zero - p_tiny).abs() < 1e-7,
+                    "vol=0 vs 1e-9 discontinuity: zero={p_zero}, tiny={p_tiny}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn seasoned_turnbull_wakeman_empty_future_fixings_returns_discounted_intrinsic() {
+    use ql_exotics::price_turnbull_wakeman_arithmetic_asian;
+    use ql_instruments::OptionType;
+
+    let call = price_turnbull_wakeman_arithmetic_asian(
+        100.0,
+        90.0,
+        0.05,
+        0.01,
+        0.2,
+        &[],
+        0.5,
+        4,
+        105.0,
+        OptionType::Call,
+    );
+    let expected_call = 15.0 * (-0.05_f64 * 0.5).exp();
+    assert!((call - expected_call).abs() < 1e-14);
+
+    let put = price_turnbull_wakeman_arithmetic_asian(
+        100.0,
+        115.0,
+        0.05,
+        0.01,
+        0.2,
+        &[],
+        0.5,
+        4,
+        105.0,
+        OptionType::Put,
+    );
+    let expected_put = 10.0 * (-0.05_f64 * 0.5).exp();
+    assert!((put - expected_put).abs() < 1e-14);
+
+    let unseasoned = price_turnbull_wakeman_arithmetic_asian(
+        100.0,
+        90.0,
+        0.05,
+        0.01,
+        0.2,
+        &[],
+        0.5,
+        0,
+        105.0,
+        OptionType::Call,
+    );
+    assert_eq!(unseasoned, 0.0);
+}
+
+#[test]
+fn lookback_zero_vol_positive_expiry_matches_small_vol_limit() {
+    use ql_exotics::{
+        price_fixed_lookback_continuous, price_fixed_lookback_discrete,
+        price_floating_lookback_continuous, price_floating_lookback_discrete,
+    };
+    use ql_instruments::OptionType;
+
+    for (rate, div) in [(0.05, 0.01), (0.01, 0.05)] {
+        for option_type in [OptionType::Call, OptionType::Put] {
+            let ext_fl = if option_type.is_call() { 95.0 } else { 105.0 };
+            let ext_fx = if option_type.is_call() { 105.0 } else { 95.0 };
+            let strike = 98.0;
+
+            let fl_c0 =
+                price_floating_lookback_continuous(100.0, ext_fl, rate, div, 0.0, 1.0, option_type);
+            let fl_ct = price_floating_lookback_continuous(
+                100.0,
+                ext_fl,
+                rate,
+                div,
+                1e-7,
+                1.0,
+                option_type,
+            );
+            assert!(
+                (fl_c0 - fl_ct).abs() < 1e-4,
+                "floating cont r={rate} q={div} {option_type:?}: zero={fl_c0}, tiny={fl_ct}"
+            );
+
+            let fl_d0 = price_floating_lookback_discrete(
+                100.0,
+                ext_fl,
+                rate,
+                div,
+                0.0,
+                1.0,
+                option_type,
+                12,
+            );
+            let fl_dt = price_floating_lookback_discrete(
+                100.0,
+                ext_fl,
+                rate,
+                div,
+                1e-7,
+                1.0,
+                option_type,
+                12,
+            );
+            assert!(
+                (fl_d0 - fl_dt).abs() < 1e-4,
+                "floating disc r={rate} q={div} {option_type:?}: zero={fl_d0}, tiny={fl_dt}"
+            );
+
+            let fx_c0 = price_fixed_lookback_continuous(
+                100.0,
+                ext_fx,
+                strike,
+                rate,
+                div,
+                0.0,
+                1.0,
+                option_type,
+            );
+            let fx_ct = price_fixed_lookback_continuous(
+                100.0,
+                ext_fx,
+                strike,
+                rate,
+                div,
+                1e-7,
+                1.0,
+                option_type,
+            );
+            assert!(
+                (fx_c0 - fx_ct).abs() < 1e-4,
+                "fixed cont r={rate} q={div} {option_type:?}: zero={fx_c0}, tiny={fx_ct}"
+            );
+
+            let fx_d0 = price_fixed_lookback_discrete(
+                100.0,
+                ext_fx,
+                strike,
+                rate,
+                div,
+                0.0,
+                1.0,
+                option_type,
+                12,
+            );
+            let fx_dt = price_fixed_lookback_discrete(
+                100.0,
+                ext_fx,
+                strike,
+                rate,
+                div,
+                1e-7,
+                1.0,
+                option_type,
+                12,
+            );
+            assert!(
+                (fx_d0 - fx_dt).abs() < 1e-4,
+                "fixed disc r={rate} q={div} {option_type:?}: zero={fx_d0}, tiny={fx_dt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compound_put_daughter_unreachable_strike_and_zero_mother_expiry_ad() {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_exotics::{CompoundOptionSpec, price_compound_option};
+    use ql_instruments::OptionType;
+    use ql_vol::black_scholes_price;
+
+    // Put daughter when K1 >= K2 * exp(-r * tau12) must not produce NaN.
+    let base = CompoundOptionSpec {
+        mother_type: OptionType::Call,
+        daughter_type: OptionType::Put,
+        spot: 100.0,
+        strike_mother: 100.0,
+        strike_daughter: 100.0,
+        rate: 0.05,
+        div_yield: 0.0,
+        vol: 0.20,
+        expiry_mother: 0.5,
+        expiry_daughter: 1.0,
+    };
+    let call_on_put = price_compound_option(&base);
+    assert_eq!(call_on_put, 0.0);
+    let put_on_put = price_compound_option(&CompoundOptionSpec {
+        mother_type: OptionType::Put,
+        ..base
+    });
+    let expected_pop = 100.0 * (-0.05_f64 * 0.5).exp()
+        - black_scholes_price(100.0, 100.0, 0.20, 1.0, 0.05, 0.0, false);
+    assert!((put_on_put - expected_pop).abs() < 1e-12);
+
+    let pop_ad = price_compound_option(&CompoundOptionSpec {
+        mother_type: OptionType::Put,
+        daughter_type: OptionType::Put,
+        spot: Dual2::<1>::variable(100.0, 0),
+        strike_mother: Dual2::from_value(100.0),
+        strike_daughter: Dual2::from_value(100.0),
+        rate: Dual2::from_value(0.05),
+        div_yield: Dual2::from_value(0.0),
+        vol: Dual2::from_value(0.20),
+        expiry_mother: Dual2::from_value(0.5),
+        expiry_daughter: Dual2::from_value(1.0),
+    });
+    let bs_put_ad = black_scholes_price(
+        Dual2::<1>::variable(100.0, 0),
+        Dual2::from_value(100.0),
+        Dual2::from_value(0.20),
+        Dual2::from_value(1.0),
+        Dual2::from_value(0.05),
+        Dual2::from_value(0.0),
+        false,
+    );
+    assert!(pop_ad.all_lanes_finite());
+    assert!((pop_ad.d1[0] + bs_put_ad.d1[0]).abs() < 1e-12);
+    assert!((pop_ad.d2[0][0] + bs_put_ad.d2[0][0]).abs() < 1e-12);
+
+    // expiry_mother == 0.0 must preserve finite AD spot delta without 0/0 NaN.
+    let t0_ad = price_compound_option(&CompoundOptionSpec {
+        mother_type: OptionType::Call,
+        daughter_type: OptionType::Call,
+        spot: Dual::<1>::variable(100.0, 0),
+        strike_mother: Dual::from_value(5.0),
+        strike_daughter: Dual::from_value(100.0),
+        rate: Dual::from_value(0.05),
+        div_yield: Dual::from_value(0.0),
+        vol: Dual::from_value(0.20),
+        expiry_mother: Dual::from_value(0.0),
+        expiry_daughter: Dual::from_value(1.0),
+    });
+    let bs_call_ad = black_scholes_price(
+        Dual::<1>::variable(100.0, 0),
+        Dual::from_value(100.0),
+        Dual::from_value(0.20),
+        Dual::from_value(1.0),
+        Dual::from_value(0.05),
+        Dual::from_value(0.0),
+        true,
+    );
+    assert!(t0_ad.all_lanes_finite());
+    assert!((t0_ad.val - (bs_call_ad.val - 5.0)).abs() < 1e-12);
+    assert!((t0_ad.d[0] - bs_call_ad.d[0]).abs() < 1e-12);
+}
+
+#[test]
+fn shepp_shiryaev_perpetual_russian_normal_reflection_and_boundary() {
+    use ql_ad::Dual;
+    use ql_exotics::{
+        SheppShiryaevRussianSpec, SheppShiryaevShrevePerpetualRussianSpec,
+        evaluate_shepp_shiryaev_russian_perpetual_lookback,
+        price_shepp_shiryaev_shreve_perpetual_russian_and_mckean,
+    };
+
+    let rep = price_shepp_shiryaev_shreve_perpetual_russian_and_mckean(
+        &SheppShiryaevShrevePerpetualRussianSpec {
+            spot: 100.0,
+            running_max: 100.0,
+            fixed_put_strike: 100.0,
+            risk_free_rate: 0.05,
+            dividend_yield: 0.03,
+            volatility: 0.20,
+        },
+    );
+    let ref_rep = evaluate_shepp_shiryaev_russian_perpetual_lookback(&SheppShiryaevRussianSpec {
+        spot_price: 100.0,
+        running_maximum: 100.0,
+        discount_rate: 0.05,
+        dividend_yield: 0.03,
+        volatility: 0.20,
+    });
+    assert!(
+        (rep.russian_optimal_stopping_ratio_z_star - 1.0 / ref_rep.optimal_stopping_ratio_alpha)
+            .abs()
+            < 1e-12
+    );
+    assert!((rep.perpetual_russian_option_value - ref_rep.russian_option_value).abs() < 1e-11);
+    assert!((rep.russian_optimal_stopping_ratio_z_star - 0.624_069_445).abs() < 1e-6);
+    assert!((rep.perpetual_russian_option_value - 129.099_445).abs() < 1e-5);
+
+    // Normal reflection condition dV/dM|_{S=M} == 0 via AD.
+    let rep_ad = price_shepp_shiryaev_shreve_perpetual_russian_and_mckean(
+        &SheppShiryaevShrevePerpetualRussianSpec {
+            spot: Dual::<1>::from_value(100.0),
+            running_max: Dual::<1>::variable(100.0, 0),
+            fixed_put_strike: Dual::from_value(100.0),
+            risk_free_rate: Dual::from_value(0.05),
+            dividend_yield: Dual::from_value(0.03),
+            volatility: Dual::from_value(0.20),
+        },
+    );
+    assert!(
+        rep_ad.perpetual_russian_option_value.d[0].abs() < 1e-11,
+        "normal reflection violated: dV/dM = {}",
+        rep_ad.perpetual_russian_option_value.d[0]
+    );
+
+    // Zero dividend yield (g2 == 1) stays finite without 1 / (g2 - 1) division by zero.
+    let zero_q = price_shepp_shiryaev_shreve_perpetual_russian_and_mckean(
+        &SheppShiryaevShrevePerpetualRussianSpec {
+            spot: 100.0,
+            running_max: 100.0,
+            fixed_put_strike: 100.0,
+            risk_free_rate: 0.05,
+            dividend_yield: 0.0,
+            volatility: 0.20,
+        },
+    );
+    assert!(zero_q.russian_optimal_stopping_ratio_z_star.is_finite());
+    assert!(zero_q.perpetual_russian_option_value.is_finite());
+}
+
+#[test]
+fn lookback_carry_quotient_dual_and_dual2_smooth_across_lambda_crossover() {
+    use ql_ad::{Dual2, Real};
+    use ql_exotics::{price_fixed_lookback_continuous, price_floating_lookback_continuous};
+    use ql_instruments::OptionType;
+
+    let q = 0.03_f64;
+    let vol = 0.20_f64;
+    let t = 1.0_f64;
+    let h = 1e-5_f64;
+
+    // Small carry-ratio lambda = 1.05e-7 and crossover neighborhood around |lambda| = 5e-3.
+    for opt in [OptionType::Call, OptionType::Put] {
+        let ext_fl = if opt.is_call() { 95.0 } else { 105.0 };
+        let ext_fx = if opt.is_call() { 105.0 } else { 95.0 };
+        for &lam in &[0.0, 1.05e-7, -1.05e-7, 4.99e-3, 5.01e-3, -4.99e-3, -5.01e-3] {
+            let r = q + 0.5 * vol * vol * lam;
+            let fl_ad = price_floating_lookback_continuous(
+                Dual2::<1>::from_value(100.0),
+                Dual2::from_value(ext_fl),
+                Dual2::<1>::variable(r, 0),
+                Dual2::from_value(q),
+                Dual2::from_value(vol),
+                Dual2::from_value(t),
+                opt,
+            );
+            let fl_f =
+                |rv: f64| price_floating_lookback_continuous(100.0, ext_fl, rv, q, vol, t, opt);
+            let fl_d1_fd = (fl_f(r + h) - fl_f(r - h)) / (2.0 * h);
+            let fl_d2_fd = (fl_f(r + h) - 2.0 * fl_f(r) + fl_f(r - h)) / (h * h);
+            assert!(fl_ad.all_lanes_finite());
+            assert!(
+                (fl_ad.d1[0] - fl_d1_fd).abs() < 1e-5,
+                "floating {opt:?} lam={lam}: d1 {} vs fd {fl_d1_fd}",
+                fl_ad.d1[0]
+            );
+            assert!(
+                (fl_ad.d2[0][0] - fl_d2_fd).abs() < 1e-3 * fl_d2_fd.abs().max(1.0),
+                "floating {opt:?} lam={lam}: d2 {} vs fd {fl_d2_fd}",
+                fl_ad.d2[0][0]
+            );
+
+            let fx_ad = price_fixed_lookback_continuous(
+                Dual2::<1>::from_value(100.0),
+                Dual2::from_value(ext_fx),
+                Dual2::from_value(100.0),
+                Dual2::<1>::variable(r, 0),
+                Dual2::from_value(q),
+                Dual2::from_value(vol),
+                Dual2::from_value(t),
+                opt,
+            );
+            let fx_f =
+                |rv: f64| price_fixed_lookback_continuous(100.0, ext_fx, 100.0, rv, q, vol, t, opt);
+            let fx_d1_fd = (fx_f(r + h) - fx_f(r - h)) / (2.0 * h);
+            let fx_d2_fd = (fx_f(r + h) - 2.0 * fx_f(r) + fx_f(r - h)) / (h * h);
+            assert!(fx_ad.all_lanes_finite());
+            assert!(
+                (fx_ad.d1[0] - fx_d1_fd).abs() < 1e-5,
+                "fixed {opt:?} lam={lam}: d1 {} vs fd {fx_d1_fd}",
+                fx_ad.d1[0]
+            );
+            assert!(
+                (fx_ad.d2[0][0] - fx_d2_fd).abs() < 1e-3 * fx_d2_fd.abs().max(1.0),
+                "fixed {opt:?} lam={lam}: d2 {} vs fd {fx_d2_fd}",
+                fx_ad.d2[0][0]
+            );
+        }
+    }
+}
+
+#[test]
+fn autocallable_small_spot_scale_invariance_fd_no_cliff_and_tape_rollback() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_exotics::{
+        WorstOfAutocallableSpec, price_worst_of_autocallable, try_price_worst_of_autocallable,
+    };
+
+    // Small spots like 0.00014 must not quantize onto a fixed 1e-4 grid.
+    let mk_1d = |spot: f64, vol: f64| WorstOfAutocallableSpec {
+        notional: 100.0,
+        spots: vec![spot],
+        vols: vec![vol],
+        divs: vec![0.0],
+        rate: 0.0,
+        correlation: vec![vec![1.0]],
+        observation_times: vec![1.0],
+        autocall_barriers: vec![1.10],
+        redemption_bonuses: vec![0.25],
+        coupon_barriers: vec![0.80],
+        coupon_rates: vec![0.0],
+        memory_coupon: false,
+        knock_in_barrier: 0.50,
+        put_strike: 1.0,
+        observe_ki_all_dates: false,
+        smoothing_half_width: 0.01,
+        smooth_min_temp: 0.01,
+    };
+    for &spot in &[100.0, 0.00014, 0.00074, 1.08346, 100.00005] {
+        let p = price_worst_of_autocallable(&mk_1d(spot, 1e-8), 32, 7).unwrap();
+        assert!(
+            (p - 100.0).abs() < 1e-8,
+            "false autocall or moneyness distortion at spot={spot}: price={p}"
+        );
+    }
+
+    // Central FD around 100.00005 has no half-tick discontinuity cliff.
+    let h = 1e-5;
+    let p_up = price_worst_of_autocallable(&mk_1d(100.00005 + h, 0.20), 64, 7).unwrap();
+    let p_dn = price_worst_of_autocallable(&mk_1d(100.00005 - h, 0.20), 64, 7).unwrap();
+    let fd = (p_up - p_dn) / (2.0 * h);
+    assert!(
+        fd.abs() < 1e-6,
+        "unexpected half-tick FD cliff at 100.00005: fd={fd}"
+    );
+
+    // try_price_worst_of_autocallable rolls back ArenaTape on non-SPD correlation.
+    let guard = TapeScope::guard();
+    let (s0, s1, s2, r01) =
+        TapeScope::with_active(|t| (t.input(100.0), t.input(100.0), t.input(100.0), t.input(0.9)));
+    let before = TapeScope::with_active(|t| t.len());
+    let bad = WorstOfAutocallableSpec {
+        notional: TapeVar::from_f64(100.0),
+        spots: vec![s0, s1, s2],
+        vols: vec![TapeVar::from_f64(0.2); 3],
+        divs: vec![TapeVar::zero(); 3],
+        rate: TapeVar::from_f64(0.02),
+        correlation: vec![
+            vec![TapeVar::one(), r01, r01],
+            vec![r01, TapeVar::one(), TapeVar::from_f64(-0.9)],
+            vec![r01, TapeVar::from_f64(-0.9), TapeVar::one()],
+        ],
+        observation_times: vec![1.0],
+        autocall_barriers: vec![TapeVar::from_f64(1.05)],
+        redemption_bonuses: vec![TapeVar::zero()],
+        coupon_barriers: vec![TapeVar::from_f64(0.8)],
+        coupon_rates: vec![TapeVar::from_f64(0.02)],
+        memory_coupon: false,
+        knock_in_barrier: TapeVar::from_f64(0.6),
+        put_strike: TapeVar::one(),
+        observe_ki_all_dates: false,
+        smoothing_half_width: 0.02,
+        smooth_min_temp: 0.01,
+    };
+    assert!(try_price_worst_of_autocallable(&bad, 16, 7).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

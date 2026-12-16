@@ -8,7 +8,7 @@
 //!   "Multi-Period Trading via Convex Optimization." *Foundations and Trends in Optimization*, 3(1).
 
 use nalgebra::{Cholesky, DMatrix, DVector, SymmetricEigen};
-use ql_ad::{IftSystemSensitivity, Real};
+use ql_ad::{IftSystemSensitivity, Real, TapeScope};
 use thiserror::Error;
 
 /// Errors returned by Schur-complement, Vecchia knot NCO, and multi-period allocation solvers.
@@ -145,6 +145,12 @@ pub struct HierarchicalMinimumVarianceReport<T: Real = f64> {
 pub fn solve_hierarchical_minimum_variance<T: Real>(
     spec: &HierarchicalMinimumVarianceSpec<T>,
 ) -> Result<HierarchicalMinimumVarianceReport<T>, SchurAllocationError> {
+    TapeScope::rollback_on_err(|| solve_hierarchical_minimum_variance_inner(spec))
+}
+
+fn solve_hierarchical_minimum_variance_inner<T: Real>(
+    spec: &HierarchicalMinimumVarianceSpec<T>,
+) -> Result<HierarchicalMinimumVarianceReport<T>, SchurAllocationError> {
     let p = spec.covariance.len();
     if p == 0 || spec.covariance.iter().any(|r| r.len() != p) {
         return Err(SchurAllocationError::InvalidInput);
@@ -213,7 +219,7 @@ pub fn solve_hierarchical_minimum_variance<T: Real>(
         .iter()
         .copied()
         .fold(T::zero(), |a, b| a + b);
-    if !budget_denom.val().is_finite() || budget_denom.val().abs() <= 1e-14 {
+    if !budget_denom.all_lanes_finite() || budget_denom.val().abs() <= 1e-14 {
         return Err(SchurAllocationError::InfeasibleConstraints);
     }
 
@@ -223,6 +229,15 @@ pub fn solve_hierarchical_minimum_variance<T: Real>(
         .collect();
     let portfolio_variance = quad_form_t(&spec.covariance, &weights);
     let expected_signal_exposure = dot_t(&u_vec, &weights);
+    if !weights.iter().all(|x| x.all_lanes_finite())
+        || !unnormalized_root_vector
+            .iter()
+            .all(|x| x.all_lanes_finite())
+        || !portfolio_variance.all_lanes_finite()
+        || !expected_signal_exposure.all_lanes_finite()
+    {
+        return Err(SchurAllocationError::InfeasibleConstraints);
+    }
 
     Ok(HierarchicalMinimumVarianceReport {
         weights,
@@ -806,6 +821,12 @@ pub struct VecchiaKnotNcoReport<T: Real = f64> {
 pub fn solve_vecchia_knot_nco<T: Real>(
     spec: &VecchiaKnotNcoSpec<T>,
 ) -> Result<VecchiaKnotNcoReport<T>, SchurAllocationError> {
+    TapeScope::rollback_on_err(|| solve_vecchia_knot_nco_inner(spec))
+}
+
+fn solve_vecchia_knot_nco_inner<T: Real>(
+    spec: &VecchiaKnotNcoSpec<T>,
+) -> Result<VecchiaKnotNcoReport<T>, SchurAllocationError> {
     let p = spec.covariance.len();
     if p == 0
         || spec.covariance.iter().any(|r| r.len() != p)
@@ -1076,7 +1097,7 @@ pub fn solve_vecchia_knot_nco<T: Real>(
         }
     };
     let inter_sum = inter_raw.iter().copied().fold(T::zero(), |a, b| a + b);
-    if !inter_sum.val().is_finite() || inter_sum.val().abs() <= 1e-14 {
+    if !inter_sum.all_lanes_finite() || inter_sum.val().abs() <= 1e-14 {
         return Err(SchurAllocationError::InfeasibleConstraints);
     }
     let inter_cluster_weights: Vec<T> = inter_raw.into_iter().map(|v| v / inter_sum).collect();
@@ -1089,6 +1110,16 @@ pub fn solve_vecchia_knot_nco<T: Real>(
         }
     }
     let portfolio_variance = quad_form_t(&vecchia_cov, &weights);
+    if !weights.iter().all(|x| x.all_lanes_finite())
+        || !inter_cluster_weights.iter().all(|x| x.all_lanes_finite())
+        || !intra_cluster_weights
+            .iter()
+            .flatten()
+            .all(|x| x.all_lanes_finite())
+        || !portfolio_variance.all_lanes_finite()
+    {
+        return Err(SchurAllocationError::InfeasibleConstraints);
+    }
 
     Ok(VecchiaKnotNcoReport {
         weights,
@@ -1485,6 +1516,12 @@ pub struct MultiPeriodConvexAllocationReport<T: Real = f64> {
 pub fn solve_multi_period_convex_allocation<T: Real>(
     spec: &MultiPeriodConvexAllocationSpec<T>,
 ) -> Result<MultiPeriodConvexAllocationReport<T>, SchurAllocationError> {
+    TapeScope::rollback_on_err(|| solve_multi_period_convex_allocation_inner(spec))
+}
+
+fn solve_multi_period_convex_allocation_inner<T: Real>(
+    spec: &MultiPeriodConvexAllocationSpec<T>,
+) -> Result<MultiPeriodConvexAllocationReport<T>, SchurAllocationError> {
     let h_len = spec.expected_returns.len();
     if h_len == 0 || spec.covariances.len() != h_len || spec.turnover_penalties.len() != h_len {
         return Err(SchurAllocationError::InvalidInput);
@@ -1616,6 +1653,17 @@ pub fn solve_multi_period_convex_allocation<T: Real>(
     let lam_f64 = spec.risk_aversion.val();
     let kappa_f64: Vec<f64> = spec.turnover_penalties.iter().map(|x| x.val()).collect();
 
+    let lb_ad_active: Vec<bool> = spec
+        .lower_bounds
+        .iter()
+        .map(|x| x.has_nonzero_derivative_lanes())
+        .collect();
+    let ub_ad_active: Vec<bool> = spec
+        .upper_bounds
+        .iter()
+        .map(|x| x.has_nonzero_derivative_lanes())
+        .collect();
+
     let primal_sol = solve_multi_period_primal_f64(
         &mu_f64,
         &covs_f64,
@@ -1627,6 +1675,8 @@ pub fn solve_multi_period_convex_allocation<T: Real>(
         smooth_eps,
         &lb_f64,
         &ub_f64,
+        &lb_ad_active,
+        &ub_ad_active,
         &a_eq_rows,
         &b_eq_rows,
         &w_feas_1,
@@ -1713,7 +1763,7 @@ pub fn solve_multi_period_convex_allocation<T: Real>(
         period_turnovers.push(turn_h);
     }
 
-    Ok(MultiPeriodConvexAllocationReport {
+    let report = MultiPeriodConvexAllocationReport {
         weights_trajectory,
         total_net_utility,
         period_turnovers,
@@ -1722,7 +1772,20 @@ pub fn solve_multi_period_convex_allocation<T: Real>(
         max_budget_error,
         max_factor_exposure_abs,
         iterations: primal_sol.iterations,
-    })
+    };
+    if !report
+        .weights_trajectory
+        .iter()
+        .flatten()
+        .all(|x| x.all_lanes_finite())
+        || !report.total_net_utility.all_lanes_finite()
+        || !report.period_turnovers.iter().all(|x| x.all_lanes_finite())
+        || !report.total_turnover.all_lanes_finite()
+    {
+        return Err(SchurAllocationError::ConvergenceFailed);
+    }
+
+    Ok(report)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1730,6 +1793,129 @@ enum BoundState {
     Free,
     ActiveLower,
     ActiveUpper,
+}
+
+fn eq_row_rank(a_eq_1: &[Vec<f64>], free_cols: &[usize]) -> usize {
+    let m = a_eq_1.len();
+    let k = free_cols.len();
+    if m == 0 || k == 0 {
+        return 0;
+    }
+    let mut mat = vec![vec![0.0_f64; k]; m];
+    let mut max_abs = 0.0_f64;
+    for r in 0..m {
+        for (c, &col) in free_cols.iter().enumerate() {
+            let v = a_eq_1[r][col];
+            mat[r][c] = v;
+            max_abs = max_abs.max(v.abs());
+        }
+    }
+    if max_abs == 0.0 {
+        return 0;
+    }
+    let tol = 1e-10 * max_abs * (m.max(k) as f64);
+    let mut rank = 0usize;
+    for step in 0..m.min(k) {
+        let mut best_r = step;
+        let mut best_c = step;
+        let mut best_v = 0.0_f64;
+        for (r, row) in mat.iter().enumerate().skip(step) {
+            for (c, &val) in row.iter().enumerate().skip(step) {
+                let v = val.abs();
+                if v > best_v {
+                    best_v = v;
+                    best_r = r;
+                    best_c = c;
+                }
+            }
+        }
+        if best_v <= tol {
+            break;
+        }
+        mat.swap(step, best_r);
+        for row in &mut mat {
+            row.swap(step, best_c);
+        }
+        let piv = mat[step][step];
+        for r in (step + 1)..m {
+            let f = mat[r][step] / piv;
+            for c in (step + 1)..k {
+                mat[r][c] -= f * mat[step][c];
+            }
+            mat[r][step] = 0.0;
+        }
+        rank += 1;
+    }
+    rank
+}
+
+/// Ensures LICQ on every horizon `h`: while `a_eq_1` restricted to free columns in horizon `h`
+/// has row rank `< m_eq_1`, releases the non-fixed active bound that strictly increases the row
+/// rank, keeping AD-perturbed active bounds bound whenever an unperturbed redundant bound can
+/// restore full row rank, and otherwise picking the smallest dual multiplier magnitude.
+#[allow(clippy::too_many_arguments)]
+fn enforce_licq_per_horizon(
+    bound_states: &mut [BoundState],
+    fixed_mask: &[bool],
+    lb_ad_active: &[bool],
+    ub_ad_active: &[bool],
+    a_eq_1: &[Vec<f64>],
+    h_len: usize,
+    p: usize,
+    dual_weight: &[f64],
+) {
+    let m_eq_1 = a_eq_1.len();
+    if m_eq_1 == 0 {
+        return;
+    }
+    for h in 0..h_len {
+        let off = h * p;
+        loop {
+            let free_cols: Vec<usize> = (0..p)
+                .filter(|&i| bound_states[off + i] == BoundState::Free)
+                .collect();
+            let cur_rank = eq_row_rank(a_eq_1, &free_cols);
+            if cur_rank >= m_eq_1 {
+                break;
+            }
+            let mut best_candidate: Option<(usize, bool, f64)> = None;
+            for i in 0..p {
+                if fixed_mask[i] || bound_states[off + i] == BoundState::Free {
+                    continue;
+                }
+                let mut trial_cols = free_cols.clone();
+                trial_cols.push(i);
+                if eq_row_rank(a_eq_1, &trial_cols) > cur_rank {
+                    let is_ad_bound = match bound_states[off + i] {
+                        BoundState::ActiveLower => lb_ad_active[i],
+                        BoundState::ActiveUpper => ub_ad_active[i],
+                        BoundState::Free => false,
+                    };
+                    let w = dual_weight[off + i];
+                    let take = match best_candidate {
+                        None => true,
+                        Some((best_i, best_ad, best_w)) => {
+                            if is_ad_bound != best_ad {
+                                !is_ad_bound
+                            } else {
+                                let tie_tol = 1e-12 * (1.0 + best_w.abs());
+                                w < best_w - tie_tol
+                                    || ((w - best_w).abs() <= tie_tol && i < best_i)
+                            }
+                        }
+                    };
+                    if take {
+                        best_candidate = Some((i, is_ad_bound, w));
+                    }
+                }
+            }
+            if let Some((rel_i, _, _)) = best_candidate {
+                bound_states[off + rel_i] = BoundState::Free;
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 struct MultiPeriodPrimalSolution {
@@ -1754,6 +1940,8 @@ fn solve_multi_period_primal_f64(
     smooth_eps: f64,
     lb: &[f64],
     ub: &[f64],
+    lb_ad_active: &[bool],
+    ub_ad_active: &[bool],
     a_eq_1: &[Vec<f64>],
     b_eq_1: &[f64],
     w_feas_1: &[f64],
@@ -2033,6 +2221,25 @@ fn solve_multi_period_primal_f64(
         }
     }
 
+    // Enforce LICQ per horizon against a_eq_1: A_{eq, F_h} must have full row rank m_eq_1.
+    let barrier_duals: Vec<f64> = (0..n_tot)
+        .map(|j| match bound_states[j] {
+            BoundState::ActiveLower => z_l[j].abs(),
+            BoundState::ActiveUpper => z_u[j].abs(),
+            BoundState::Free => 0.0,
+        })
+        .collect();
+    enforce_licq_per_horizon(
+        &mut bound_states,
+        &fixed_mask,
+        lb_ad_active,
+        ub_ad_active,
+        a_eq_1,
+        h_len,
+        p,
+        &barrier_duals,
+    );
+
     // Active-set Newton polish loop (handles both smooth non-quadratic Huber costs and bound releases/activations).
     for _active_pass in 0..12 {
         for j in 0..n_tot {
@@ -2042,6 +2249,21 @@ fn solve_multi_period_primal_f64(
                 BoundState::Free => {}
             }
         }
+        let (grad_pre, _) = eval_grad_hess(&x);
+        let at_nu_pre = a_tot.transpose() * DVector::from_column_slice(&nu);
+        let dual_mags: Vec<f64> = (0..n_tot)
+            .map(|j| (grad_pre[j] + at_nu_pre[j]).abs())
+            .collect();
+        enforce_licq_per_horizon(
+            &mut bound_states,
+            &fixed_mask,
+            lb_ad_active,
+            ub_ad_active,
+            a_eq_1,
+            h_len,
+            p,
+            &dual_mags,
+        );
         let free_indices: Vec<usize> = (0..n_tot)
             .filter(|&j| bound_states[j] == BoundState::Free)
             .collect();
@@ -2090,13 +2312,13 @@ fn solve_multi_period_primal_f64(
             let mut blocking: Option<(usize, BoundState)> = None;
             for (fa, &ia) in free_indices.iter().enumerate() {
                 let d = step[fa];
-                if d < -1e-15 && x[ia] + d < l_vec[ia] {
+                if d < -1e-15 && x[ia] + d < l_vec[ia] - 1e-14 {
                     let a_cand = ((l_vec[ia] - x[ia]) / d).clamp(0.0, 1.0);
                     if a_cand < alpha {
                         alpha = a_cand;
                         blocking = Some((ia, BoundState::ActiveLower));
                     }
-                } else if d > 1e-15 && x[ia] + d > u_vec[ia] {
+                } else if d > 1e-15 && x[ia] + d > u_vec[ia] + 1e-14 {
                     let a_cand = ((u_vec[ia] - x[ia]) / d).clamp(0.0, 1.0);
                     if a_cand < alpha {
                         alpha = a_cand;
@@ -2277,7 +2499,8 @@ fn lift_multi_period_active_face_ift<T: Real>(
             for i in 0..p {
                 let mut sg = T::zero();
                 for j in 0..p {
-                    sg += spec.covariances[h][i][j] * wh[j];
+                    let cov_sym_ij = (spec.covariances[h][i][j] + spec.covariances[h][j][i]) * 0.5;
+                    sg += cov_sym_ij * wh[j];
                 }
                 grad[off + i] += -spec.expected_returns[h][i] + spec.risk_aversion * sg;
             }
@@ -2288,7 +2511,8 @@ fn lift_multi_period_active_face_ift<T: Real>(
                         Some(tc) => {
                             let mut s = T::zero();
                             for j in 0..p {
-                                s += tc[i][j] * (wh[j] - w_prev[j]);
+                                let tc_sym_ij = (tc[i][j] + tc[j][i]) * 0.5;
+                                s += tc_sym_ij * (wh[j] - w_prev[j]);
                             }
                             kap * s
                         }
@@ -2703,6 +2927,12 @@ fn validate_psd_symmetric_t<T: Real>(
             out[j][i] = sym;
         }
     }
+    if max_diag == 0.0 {
+        if out.iter().flatten().any(|&v| v != 0.0) {
+            return Err(SchurAllocationError::NonPositiveDefinite);
+        }
+        return Ok(out);
+    }
     let flat: Vec<f64> = out.iter().flatten().copied().collect();
     let eig = SymmetricEigen::new(DMatrix::from_row_slice(p, p, &flat));
     let min_ev = eig
@@ -2710,7 +2940,7 @@ fn validate_psd_symmetric_t<T: Real>(
         .iter()
         .copied()
         .fold(f64::INFINITY, f64::min);
-    if min_ev < -1e-8 * (1.0 + max_diag) {
+    if min_ev < -1e-8 * max_diag {
         return Err(SchurAllocationError::NonPositiveDefinite);
     }
     Ok(out)

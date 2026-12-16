@@ -2315,3 +2315,209 @@ fn american_margrabe_quantlib_suite_invariants_and_ad() {
         );
     }
 }
+
+#[test]
+fn qd_fp_low_vol_fpa_safeguards_tape_rollback_and_parisian_nonfinite_lanes() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    use ql_exotics::{
+        ExcursionClockKind, ParisianBarrierOptionSpec, price_parisian_option_lattice,
+        price_parisian_option_mc_ad,
+    };
+    use ql_instruments::BarrierType;
+
+    // Low-vol, nonzero-carry put under FpA (Accurate and HighPrecision).
+    let spec = QdAmericanSpec {
+        option_type: OptionType::Put,
+        spot: 100.0,
+        strike: 100.0,
+        rate: 0.05,
+        div_yield: 0.0,
+        vol: 0.02,
+        expiry: 1.0,
+    };
+    let ref_fpb =
+        price_qd_fp_american(&spec, QdFpScheme::HighPrecision, QdFpEquation::FpB).unwrap();
+    for scheme in [QdFpScheme::HighPrecision, QdFpScheme::Accurate] {
+        let res = price_qd_fp_american(&spec, scheme, QdFpEquation::FpA).unwrap();
+        assert!(
+            (res.price - ref_fpb.price).abs() < 5e-4,
+            "scheme={scheme:?}: fpa={} fpb={}",
+            res.price,
+            ref_fpb.price
+        );
+        assert!(res.early_exercise_premium > 0.10);
+        let b_half = res.boundary.boundary_at_tau(0.5);
+        assert!(b_half.is_finite() && b_half > 98.0 && b_half <= 100.0);
+        for &node in &res.boundary.boundary_nodes {
+            assert!(
+                node.is_finite() && node > 98.0 && node <= 100.0,
+                "scheme={scheme:?} bad boundary node {node}"
+            );
+        }
+    }
+
+    // TapeScope::rollback_on_err on qd_american entry points.
+    let guard = TapeScope::guard();
+    let spot = TapeScope::with_active(|t| t.input(100.0));
+    let before = TapeScope::with_active(|t| t.len());
+    let bad_spec = QdAmericanSpec {
+        option_type: OptionType::Put,
+        spot,
+        strike: TapeVar::from_f64(100.0),
+        rate: TapeVar::from_f64(-0.02),
+        div_yield: TapeVar::from_f64(-0.05),
+        vol: TapeVar::from_f64(0.25),
+        expiry: TapeVar::from_f64(1.0),
+    };
+    assert!(price_qd_plus_american(&bad_spec, QdPlusConfig::default()).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(price_qd_fp_american(&bad_spec, QdFpScheme::Fast, QdFpEquation::Auto).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(
+        qd_plus_put_exercise_boundary_at_tau(
+            100.0,
+            100.0,
+            -0.02,
+            -0.05,
+            0.25,
+            1.0,
+            0.5,
+            QdPlusConfig::default()
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+
+    // Parisian option rejects non-finite AD expiry lanes instead of propagating NaN.
+    let mut nan_expiry = Dual::<1>::from_value(1.0);
+    nan_expiry.d[0] = f64::NAN;
+    let p_spec = ParisianBarrierOptionSpec {
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::UpAndOut,
+        clock_kind: ExcursionClockKind::ParisianConsecutive,
+        spot: Dual::from_value(100.0),
+        strike: Dual::from_value(100.0),
+        barrier: Dual::from_value(120.0),
+        rebate: Dual::from_value(0.0),
+        window_duration: Dual::from_value(0.05),
+        rate: Dual::from_value(0.03),
+        div_yield: Dual::from_value(0.0),
+        vol: Dual::from_value(0.2),
+        expiry: nan_expiry,
+    };
+    let lat = price_parisian_option_lattice(&p_spec, 32);
+    let mc = price_parisian_option_mc_ad(&p_spec, 64, 16, 1e-2, 42);
+    assert!(lat.all_lanes_finite() && lat.val == 0.0);
+    assert!(mc.all_lanes_finite() && mc.val == 0.0);
+}
+
+#[test]
+fn digital_american_at_hit_rad_zero_dual2_negative_rate_and_tape_rollback() {
+    use ql_ad::{Dual2, Real, TapeScope, TapeVar};
+
+    // Dual2 near rad = mu^2 + 2r/sigma^2 -> 0+ has no spurious sqrt singularity.
+    let r0 = -0.005 + 1e-16;
+    let ad = price_analytic_digital_american(&DigitalAmericanSpec {
+        option_type: OptionType::Call,
+        payoff: DigitalPayoffKind::CashOrNothing(Dual2::<1>::from_value(1.0)),
+        variant: DigitalAmericanVariant::KnockInAtHit,
+        spot: Dual2::from_value(100.0),
+        strike: Dual2::from_value(110.0),
+        rate: Dual2::<1>::variable(r0, 0),
+        div_yield: Dual2::from_value(-0.005),
+        vol: Dual2::from_value(0.20),
+        expiry: Dual2::from_value(1.0),
+    })
+    .unwrap();
+    let f_r = |r: f64| {
+        price_analytic_digital_american(&DigitalAmericanSpec {
+            option_type: OptionType::Call,
+            payoff: DigitalPayoffKind::CashOrNothing(1.0),
+            variant: DigitalAmericanVariant::KnockInAtHit,
+            spot: 100.0,
+            strike: 110.0,
+            rate: r,
+            div_yield: -0.005,
+            vol: 0.20,
+            expiry: 1.0,
+        })
+        .unwrap()
+    };
+    let h = 1e-4;
+    let d1_fd = (f_r(r0 + h) - f_r(r0 - h)) / (2.0 * h);
+    let d2_fd = (f_r(r0 + h) - 2.0 * f_r(r0) + f_r(r0 - h)) / (h * h);
+    assert!(ad.all_lanes_finite());
+    assert!(
+        (ad.d1[0] - d1_fd).abs() < 1e-6,
+        "d1 {} vs {d1_fd}",
+        ad.d1[0]
+    );
+    assert!(
+        (ad.d2[0][0] - d2_fd).abs() < 1e-4,
+        "d2 {} vs {d2_fd}",
+        ad.d2[0][0]
+    );
+    assert!((ad.d2[0][0] - (-1.650_668)).abs() < 1e-4);
+
+    // Negative radicand (r = q = -0.01, rad = -0.25) prices smoothly with accurate Dual2.
+    let neg_ad = price_analytic_digital_american(&DigitalAmericanSpec {
+        option_type: OptionType::Call,
+        payoff: DigitalPayoffKind::CashOrNothing(Dual2::<1>::from_value(1.0)),
+        variant: DigitalAmericanVariant::KnockInAtHit,
+        spot: Dual2::from_value(100.0),
+        strike: Dual2::from_value(110.0),
+        rate: Dual2::<1>::variable(-0.01, 0),
+        div_yield: Dual2::from_value(-0.01),
+        vol: Dual2::from_value(0.20),
+        expiry: Dual2::from_value(1.0),
+    })
+    .unwrap();
+    let f_neg = |r: f64| {
+        price_analytic_digital_american(&DigitalAmericanSpec {
+            option_type: OptionType::Call,
+            payoff: DigitalPayoffKind::CashOrNothing(1.0),
+            variant: DigitalAmericanVariant::KnockInAtHit,
+            spot: 100.0,
+            strike: 110.0,
+            rate: r,
+            div_yield: -0.01,
+            vol: 0.20,
+            expiry: 1.0,
+        })
+        .unwrap()
+    };
+    let d1_neg = (f_neg(-0.01 + h) - f_neg(-0.01 - h)) / (2.0 * h);
+    let d2_neg = (f_neg(-0.01 + h) - 2.0 * f_neg(-0.01) + f_neg(-0.01 - h)) / (h * h);
+    assert!(neg_ad.all_lanes_finite() && neg_ad.val > 0.0 && neg_ad.val <= (0.01_f64).exp());
+    assert!((neg_ad.d1[0] - d1_neg).abs() < 1e-6);
+    assert!((neg_ad.d2[0][0] - d2_neg).abs() < 1e-4);
+
+    // Smooth continuity across the negative Taylor-ball boundary (|rad| * (l^2 + w) = 1e-3).
+    let l2_plus_w = (110.0_f64 / 100.0).ln().powi(2) + 0.04;
+    let rad_edge = -1e-3 / l2_plus_w;
+    let r_in = 0.02 * (rad_edge * 0.999 - 0.25);
+    let r_out = 0.02 * (rad_edge * 1.001 - 0.25);
+    assert!((f_r(r_in) - f_r(r_out)).abs() < 1e-5);
+
+    // TapeScope::rollback_on_err on invalid inputs leaves ArenaTape length unchanged.
+    let guard = TapeScope::guard();
+    let s_tv = TapeScope::with_active(|t| t.input(100.0));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        price_analytic_digital_american(&DigitalAmericanSpec {
+            option_type: OptionType::Call,
+            payoff: DigitalPayoffKind::CashOrNothing(TapeVar::from_f64(1.0)),
+            variant: DigitalAmericanVariant::KnockInAtHit,
+            spot: s_tv,
+            strike: TapeVar::from_f64(110.0),
+            rate: TapeVar::from_f64(0.05),
+            div_yield: TapeVar::from_f64(0.0),
+            vol: TapeVar::from_f64(-0.10),
+            expiry: TapeVar::from_f64(1.0),
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

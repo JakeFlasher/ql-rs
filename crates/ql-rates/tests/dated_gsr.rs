@@ -424,7 +424,7 @@ fn gsr_iterative_step_vol_calibration_matches_cpp_quantlib_and_ad_jacobian() {
     .unwrap();
     let bad = calibrate_dated_gsr_volatilities(
         ref_date,
-        dc,
+        dc.clone(),
         &[GsrSwaptionHelper::from(&h0), GsrSwaptionHelper::from(&h1)],
         None,
         &[0.01],
@@ -435,4 +435,27 @@ fn gsr_iterative_step_vol_calibration_matches_cpp_quantlib_and_ad_jacobian() {
         bad,
         Err(DatedGsrError::CalendarArbitrage { step: 1 })
     ));
+
+    // ArenaTape rollback when step-1 calibration fails after step-0 records nodes.
+    let guard = ql_ad::TapeScope::guard();
+    let (v0_tv, v1_tv, rev_tv) =
+        ql_ad::TapeScope::with_active(|t| (t.input(0.0200), t.input(0.0010), t.input(0.01)));
+    let g0_tv = GsrSwaptionHelper::from(&h0).lift_with_vol(v0_tv).unwrap();
+    let g1_tv = GsrSwaptionHelper::from(&h1).lift_with_vol(v1_tv).unwrap();
+    let before = ql_ad::TapeScope::with_active(|t| t.len());
+    let bad_ad = calibrate_dated_gsr_volatilities_ad(
+        ref_date,
+        dc,
+        &[g0_tv, g1_tv],
+        None,
+        &[rev_tv],
+        Some(30.0),
+        HwFitObjective::RelativePrice,
+    );
+    assert!(matches!(
+        bad_ad,
+        Err(DatedGsrError::CalendarArbitrage { step: 1 })
+    ));
+    assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
 }

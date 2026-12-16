@@ -220,63 +220,65 @@ impl DatedIborSwap {
         spread: T,
         mut timing: impl FnMut(&IborCoupon) -> Option<IborTiming<T>>,
     ) -> Result<DatedIborValue<T>, DatedIborError> {
-        if !dates.valid(market.as_of, discount.reference_date())
-            || ![fixed_rate, gearing, spread]
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !dates.valid(market.as_of, discount.reference_date())
+                || ![fixed_rate, gearing, spread]
+                    .iter()
+                    .all(|v| v.all_lanes_finite())
+            {
+                return Err(DatedIborError::InvalidTerms);
+            }
+            let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
+            let fixed_annuity = disc.fixed_annuity_on(
+                self.fixed.iter().map(|p| (p.payment_date, p.fraction)),
+                self.notional,
+                dates,
+            )?;
+            let mut floating_annuity = T::zero();
+            let mut float_base = T::zero();
+            for c in &self.floating {
+                if dates.entitled(c.payment_date())
+                    && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
+                {
+                    let factor = disc.at(c.payment_date())?;
+                    let pv01 = factor * c.accrual_fraction() * self.notional;
+                    // A zero-geared leg pays the spread even if the historical rate is missing.
+                    // A seeded zero still needs the index for its gearing sensitivity.
+                    if gearing.val() != 0. || gearing.has_nonzero_derivative_lanes() {
+                        let (_, adjusted) = c.fixings(market, || timing(c))?;
+                        float_base += (gearing * adjusted) * pv01;
+                    }
+                    floating_annuity += pv01;
+                }
+            }
+            let fixed_cash = fixed_annuity * fixed_rate;
+            let float_cash = float_base + floating_annuity * spread;
+            let sign = if self.side == SwapType::Payer {
+                1.
+            } else {
+                -1.
+            };
+            let npv = (float_cash - fixed_cash) * sign;
+            let fair_fixed_rate = (fixed_annuity.val() > 0.).then(|| float_cash / fixed_annuity);
+            let fair_spread =
+                (floating_annuity.val() > 0.).then(|| (fixed_cash - float_base) / floating_annuity);
+            if ![npv, float_cash, fixed_cash, fixed_annuity, floating_annuity]
                 .iter()
                 .all(|v| v.all_lanes_finite())
-        {
-            return Err(DatedIborError::InvalidTerms);
-        }
-        let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-        let fixed_annuity = disc.fixed_annuity_on(
-            self.fixed.iter().map(|p| (p.payment_date, p.fraction)),
-            self.notional,
-            dates,
-        )?;
-        let mut floating_annuity = T::zero();
-        let mut float_base = T::zero();
-        for c in &self.floating {
-            if dates.entitled(c.payment_date())
-                && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
+                || fair_fixed_rate.is_some_and(|v| !v.all_lanes_finite())
+                || fair_spread.is_some_and(|v| !v.all_lanes_finite())
             {
-                let factor = disc.at(c.payment_date())?;
-                let pv01 = factor * c.accrual_fraction() * self.notional;
-                // A zero-geared leg pays the spread even if the historical rate is missing.
-                // A seeded zero still needs the index for its gearing sensitivity.
-                if gearing.val() != 0. || gearing.has_nonzero_derivative_lanes() {
-                    let (_, adjusted) = c.fixings(market, || timing(c))?;
-                    float_base += (gearing * adjusted) * pv01;
-                }
-                floating_annuity += pv01;
+                return Err(DatedIborError::InvalidValue);
             }
-        }
-        let fixed_cash = fixed_annuity * fixed_rate;
-        let float_cash = float_base + floating_annuity * spread;
-        let sign = if self.side == SwapType::Payer {
-            1.
-        } else {
-            -1.
-        };
-        let npv = (float_cash - fixed_cash) * sign;
-        let fair_fixed_rate = (fixed_annuity.val() > 0.).then(|| float_cash / fixed_annuity);
-        let fair_spread =
-            (floating_annuity.val() > 0.).then(|| (fixed_cash - float_base) / floating_annuity);
-        if ![npv, float_cash, fixed_cash, fixed_annuity, floating_annuity]
-            .iter()
-            .all(|v| v.all_lanes_finite())
-            || fair_fixed_rate.is_some_and(|v| !v.all_lanes_finite())
-            || fair_spread.is_some_and(|v| !v.all_lanes_finite())
-        {
-            return Err(DatedIborError::InvalidValue);
-        }
-        Ok(DatedIborValue {
-            npv,
-            fixed_leg_npv: fixed_cash * (-sign),
-            floating_leg_npv: float_cash * sign,
-            fixed_annuity,
-            floating_annuity,
-            fair_fixed_rate,
-            fair_spread,
+            Ok(DatedIborValue {
+                npv,
+                fixed_leg_npv: fixed_cash * (-sign),
+                floating_leg_npv: float_cash * sign,
+                fixed_annuity,
+                floating_annuity,
+                fair_fixed_rate,
+                fair_spread,
+            })
         })
     }
 }

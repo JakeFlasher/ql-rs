@@ -1078,3 +1078,146 @@ fn vecer_1d_pde_asian_matches_vecer_choi_quantlib_to_sub_1e4() {
         .is_err()
     );
 }
+
+#[test]
+fn american_bc_and_shout_escrowed_dividend_theta_regressions() {
+    use ql_pde::{Fd2dAmericanHestonLcpEngine, Fd2dHestonEngine, HestonPdeParams};
+
+    // 1) Dividend-paying American Call in Fd2dHestonEngine & Fd2dAmericanHestonLcpEngine:
+    let hp = HestonParams {
+        v0: 0.16,
+        kappa: 2.0,
+        theta: 0.16,
+        sigma_v: 1e-4,
+        rho: 0.0,
+    };
+    let eng_2d = Fd2dHestonEngine {
+        nx: 181,
+        nv: 21,
+        nt: 160,
+        theta: 0.5,
+        scheme: AdiScheme::ModifiedCraigSneyd,
+    };
+    let am_150 = eng_2d.price_american(&hp, 150.0, 100.0, 0.02, 0.12, 3.0, true);
+    let bates_ref = price_fd_bates_vanilla(&FdBatesVanillaSpec {
+        spot: 150.0,
+        strike: 100.0,
+        rate: 0.02,
+        div: 0.12,
+        params: BatesParams {
+            heston: hp,
+            lambda: 0.0,
+            mu_j: 0.0,
+            sigma_j: 0.0,
+        },
+        expiry: 3.0,
+        is_call: true,
+        exercise: FdExerciseStyle::American,
+        nt: 160,
+        ..FdBatesVanillaSpec::default()
+    })
+    .unwrap()
+    .price;
+    assert!(
+        (am_150 - bates_ref).abs() < 3e-2,
+        "American dividend Call: heston={am_150}, bates={bates_ref}"
+    );
+    let am_500 = eng_2d.price_american(&hp, 500.0, 100.0, 0.02, 0.12, 3.0, true);
+    assert!(
+        am_500 >= 400.0 - 1e-9,
+        "Deep ITM American dividend Call fell below intrinsic: {am_500}"
+    );
+    let lcp = Fd2dAmericanHestonLcpEngine::new(101, 21, 80, 1e-6).unwrap();
+    let lcp_500 = lcp
+        .price_call(
+            &HestonPdeParams {
+                spot: 500.0,
+                r: 0.02,
+                q: 0.12,
+                v0: 0.16,
+                kappa: 2.0,
+                theta: 0.16,
+                sigma_v: 1e-4,
+                rho: 0.0,
+            },
+            100.0,
+            3.0,
+        )
+        .unwrap();
+    assert!(lcp_500 >= 400.0 - 1e-9);
+
+    // 2) Negative-rate American Put must never drop below European Put:
+    let eu_neg = eng_2d.price_european(&hp, 10.0, 100.0, -0.05, 0.0, 2.0, false);
+    let am_neg = eng_2d.price_american(&hp, 10.0, 100.0, -0.05, 0.0, 2.0, false);
+    assert!(
+        am_neg >= eu_neg - 1e-9 && am_neg >= 90.0 - 1e-9,
+        "Heston negative-rate Put: am={am_neg}, eu={eu_neg}"
+    );
+
+    let sabr_base = FdSabrVanillaSpec {
+        f0: 10.0,
+        strike: 100.0,
+        rate: -0.05,
+        alpha: 0.3,
+        beta: 0.8,
+        nu: 0.25,
+        rho: -0.3,
+        expiry: 2.0,
+        is_call: false,
+        exercise: FdExerciseStyle::European,
+        scheme: AdiScheme::HundsdorferVerwer,
+        nf: 81,
+        na: 21,
+        nt: 60,
+        ..FdSabrVanillaSpec::default()
+    };
+    let sabr_eu = price_fd_sabr_vanilla(&sabr_base).unwrap().price;
+    let sabr_am = price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+        exercise: FdExerciseStyle::American,
+        ..sabr_base
+    })
+    .unwrap()
+    .price;
+    assert!(
+        sabr_am >= sabr_eu - 1e-9 && sabr_am >= 90.0 - 1e-9,
+        "SABR negative-rate Put: am={sabr_am}, eu={sabr_eu}"
+    );
+
+    // 3) Shout option theta includes convective escrowed-dividend drift:
+    let shout_spec = FdShoutSpec {
+        spot: 100.0,
+        strike: 100.0,
+        rate: 0.08,
+        div: 0.0,
+        sigma: 0.25,
+        expiry: 1.0,
+        is_call: true,
+        exercise: FdExerciseStyle::American,
+        scheme: Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+        cash_dividends: vec![(0.5, 15.0)],
+        nx: 301,
+        nt: 400,
+    };
+    let res = price_fd_black_scholes_shout(&shout_spec).unwrap();
+    let dt = 1e-3;
+    let p_fwd = price_fd_black_scholes_shout(&FdShoutSpec {
+        expiry: 1.0 - dt,
+        cash_dividends: vec![(0.5 - dt, 15.0)],
+        ..shout_spec.clone()
+    })
+    .unwrap()
+    .price;
+    let p_bwd = price_fd_black_scholes_shout(&FdShoutSpec {
+        expiry: 1.0 + dt,
+        cash_dividends: vec![(0.5 + dt, 15.0)],
+        ..shout_spec
+    })
+    .unwrap()
+    .price;
+    let fd_theta = (p_fwd - p_bwd) / (2.0 * dt);
+    assert!(
+        (res.theta - fd_theta).abs() < 5e-2,
+        "Shout escrowed-dividend theta: got {}, calendar FD={fd_theta}",
+        res.theta
+    );
+}

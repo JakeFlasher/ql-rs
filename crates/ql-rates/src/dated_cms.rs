@@ -352,121 +352,123 @@ impl<T: Real> DatedCmsCoupon<T> {
         cfg: CmsLinearTsr<'_, T>,
         mut lookup: impl FnMut(SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
     ) -> Result<CmsCash<T>, CmsError> {
-        self.cash_with_projection(market, cfg.vol_reference, cfg.vol_clock, |p| {
-            let (t, f, exercise, tenor) = (p.time, p.forward, self.fixing, self.index.tenor);
-            let index_curve = market.discount;
-            let dref = index_curve.reference_date();
-            let disc = CashflowDiscount::new(index_curve, market.discount_clock, dref)?;
-            if !cfg.mean_reversion.all_lanes_finite() || cfg.mean_reversion.val() < 0. {
-                return Err(CmsError::InvalidValue);
-            }
-            let g_t = |d| {
-                let u = cfg.vol_clock.year_fraction(exercise, d, None, None);
-                decay_ratio(cfg.mean_reversion * u) * u
-            };
-            let mut gx = T::zero();
-            let mut last = None;
-            for c in p.swap.fixed_unit_leg() {
-                if c.payment_date <= dref {
-                    return Err(CmsError::InvalidDates);
-                }
-                let x = disc.at(c.payment_date)? * g_t(c.payment_date);
-                gx += x * c.amount;
-                last = Some(x);
-            }
-            let gy = p.annuity;
-            let dp = disc.at(self.payment)?;
-            let denom = f.mul_add(gx, last.ok_or(CmsError::InvalidValue)?);
-            if !denom.all_lanes_finite() || denom.val() == 0. {
-                return Err(CmsError::InvalidValue);
-            }
-            let a = dp * (gx / gy - g_t(self.payment)) / denom;
-            let b = dp / gy - a * f;
-            if ![a, b].iter().all(|x| x.all_lanes_finite()) {
-                return Err(CmsError::InvalidValue);
-            }
-            let query = |strike| SwaptionVolQuery {
-                exercise,
-                forward: f,
-                swap_length: f64::from(tenor.months()) / 12.,
-                strike,
-            };
-            let atm = lookup(query(f))?;
-            let pricing_forward = cfg.smile_forward.unwrap_or(f);
-            // The model and displacement belong to the whole section. Annual
-            // volatility, on the other hand, must be requested at every strike.
-            atm.model
-                .unit_price(pricing_forward, f, t, atm.volatility, true)?;
-            let shift = match atm.model {
-                OptionletModel::Normal => T::zero(),
-                OptionletModel::ShiftedLognormal { shift } => shift,
-            };
-            let lower = T::from_f64(cfg.bounds.lower) - shift;
-            let upper = T::from_f64(cfg.bounds.upper) - shift;
-            if !lower.all_lanes_finite()
-                || !upper.all_lanes_finite()
-                || f.val() <= lower.val()
-                || f.val() >= upper.val()
-                || matches!(atm.model, OptionletModel::ShiftedLognormal { .. })
-                    && cfg.bounds.lower < 0.
-                || !(2..=1024).contains(&cfg.quadrature_order)
-            {
-                return Err(CmsError::InvalidSmile);
-            }
-            let gl = gauss_legendre(cfg.quadrature_order);
-            let mut psi = |k: T, call| {
-                let q = lookup(query(k))?;
-                if q.model != atm.model {
-                    return Err(CmsError::InvalidSmile);
-                }
-                Ok(atm
-                    .model
-                    .unit_price(pricing_forward, k, t, q.volatility, call)?)
-            };
-            let mut option = |k: T, call: bool| -> Result<T, CmsError> {
-                if !k.all_lanes_finite() {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.cash_with_projection(market, cfg.vol_reference, cfg.vol_clock, |p| {
+                let (t, f, exercise, tenor) = (p.time, p.forward, self.fixing, self.index.tenor);
+                let index_curve = market.discount;
+                let dref = index_curve.reference_date();
+                let disc = CashflowDiscount::new(index_curve, market.discount_clock, dref)?;
+                if !cfg.mean_reversion.all_lanes_finite() || cfg.mean_reversion.val() < 0. {
                     return Err(CmsError::InvalidValue);
                 }
-                if cfg.bounds.outside == CmsWingPolicy::Reject
-                    && (k.val() <= lower.val() || k.val() >= upper.val())
+                let g_t = |d| {
+                    let u = cfg.vol_clock.year_fraction(exercise, d, None, None);
+                    decay_ratio(cfg.mean_reversion * u) * u
+                };
+                let mut gx = T::zero();
+                let mut last = None;
+                for c in p.swap.fixed_unit_leg() {
+                    if c.payment_date <= dref {
+                        return Err(CmsError::InvalidDates);
+                    }
+                    let x = disc.at(c.payment_date)? * g_t(c.payment_date);
+                    gx += x * c.amount;
+                    last = Some(x);
+                }
+                let gy = p.annuity;
+                let dp = disc.at(self.payment)?;
+                let denom = f.mul_add(gx, last.ok_or(CmsError::InvalidValue)?);
+                if !denom.all_lanes_finite() || denom.val() == 0. {
+                    return Err(CmsError::InvalidValue);
+                }
+                let a = dp * (gx / gy - g_t(self.payment)) / denom;
+                let b = dp / gy - a * f;
+                if ![a, b].iter().all(|x| x.all_lanes_finite()) {
+                    return Err(CmsError::InvalidValue);
+                }
+                let query = |strike| SwaptionVolQuery {
+                    exercise,
+                    forward: f,
+                    swap_length: f64::from(tenor.months()) / 12.,
+                    strike,
+                };
+                let atm = lookup(query(f))?;
+                let pricing_forward = cfg.smile_forward.unwrap_or(f);
+                // The model and displacement belong to the whole section. Annual
+                // volatility, on the other hand, must be requested at every strike.
+                atm.model
+                    .unit_price(pricing_forward, f, t, atm.volatility, true)?;
+                let shift = match atm.model {
+                    OptionletModel::Normal => T::zero(),
+                    OptionletModel::ShiftedLognormal { shift } => shift,
+                };
+                let lower = T::from_f64(cfg.bounds.lower) - shift;
+                let upper = T::from_f64(cfg.bounds.upper) - shift;
+                if !lower.all_lanes_finite()
+                    || !upper.all_lanes_finite()
+                    || f.val() <= lower.val()
+                    || f.val() >= upper.val()
+                    || matches!(atm.model, OptionletModel::ShiftedLognormal { .. })
+                        && cfg.bounds.lower < 0.
+                    || !(2..=1024).contains(&cfg.quadrature_order)
                 {
                     return Err(CmsError::InvalidSmile);
                 }
-                if (call && k.val() >= upper.val()) || (!call && k.val() <= lower.val()) {
-                    return Ok(T::zero());
-                }
-                let sign = if call { 1. } else { -1. };
-                let otm_call = k.val() >= f.val();
-                // Choose the intrinsic branch and the OTM quote consistently.
-                // At K=F a call is the quoted side, so its intrinsic term and
-                // that term's strike derivative are both zero.
-                let gap = if call == otm_call {
-                    T::zero()
-                } else {
-                    (f - k) * sign
+                let gl = gauss_legendre(cfg.quadrature_order);
+                let mut psi = |k: T, call| {
+                    let q = lookup(query(k))?;
+                    if q.model != atm.model {
+                        return Err(CmsError::InvalidSmile);
+                    }
+                    Ok(atm
+                        .model
+                        .unit_price(pricing_forward, k, t, q.volatility, call)?)
                 };
-                let boundary = gap * a.mul_add(f, b) + a.mul_add(k, b) * psi(k, otm_call)?;
-                let (x, y) = if call { (k, upper) } else { (lower, k) };
-                let mut sum = T::zero();
-                for (left, right, side) in [(x, y.min_val(f), false), (x.max_val(f), y, true)] {
-                    if right.val() <= left.val() {
-                        continue;
+                let mut option = |k: T, call: bool| -> Result<T, CmsError> {
+                    if !k.all_lanes_finite() {
+                        return Err(CmsError::InvalidValue);
                     }
-                    let half = (right - left) * 0.5;
-                    let mut value = T::zero();
-                    for (&z, &w) in gl.nodes().iter().zip(gl.weights()) {
-                        value += psi(half.mul_add(T::from_f64(z + 1.), left), side)? * w;
+                    if cfg.bounds.outside == CmsWingPolicy::Reject
+                        && (k.val() <= lower.val() || k.val() >= upper.val())
+                    {
+                        return Err(CmsError::InvalidSmile);
                     }
-                    sum += value * half;
-                }
-                let value = gy / dp * ((a * (sign * 2.)).mul_add(sum, boundary));
-                if !value.all_lanes_finite() || value.val() < 0. {
-                    return Err(CmsError::InvalidValue);
-                }
-                Ok(value)
-            };
-            let adjusted = f + (option(f, true)? - option(f, false)?);
-            self.cash_from_options(f, adjusted, option)
+                    if (call && k.val() >= upper.val()) || (!call && k.val() <= lower.val()) {
+                        return Ok(T::zero());
+                    }
+                    let sign = if call { 1. } else { -1. };
+                    let otm_call = k.val() >= f.val();
+                    // Choose the intrinsic branch and the OTM quote consistently.
+                    // At K=F a call is the quoted side, so its intrinsic term and
+                    // that term's strike derivative are both zero.
+                    let gap = if call == otm_call {
+                        T::zero()
+                    } else {
+                        (f - k) * sign
+                    };
+                    let boundary = gap * a.mul_add(f, b) + a.mul_add(k, b) * psi(k, otm_call)?;
+                    let (x, y) = if call { (k, upper) } else { (lower, k) };
+                    let mut sum = T::zero();
+                    for (left, right, side) in [(x, y.min_val(f), false), (x.max_val(f), y, true)] {
+                        if right.val() <= left.val() {
+                            continue;
+                        }
+                        let half = (right - left) * 0.5;
+                        let mut value = T::zero();
+                        for (&z, &w) in gl.nodes().iter().zip(gl.weights()) {
+                            value += psi(half.mul_add(T::from_f64(z + 1.), left), side)? * w;
+                        }
+                        sum += value * half;
+                    }
+                    let value = gy / dp * ((a * (sign * 2.)).mul_add(sum, boundary));
+                    if !value.all_lanes_finite() || value.val() < 0. {
+                        return Err(CmsError::InvalidValue);
+                    }
+                    Ok(value)
+                };
+                let adjusted = f + (option(f, true)? - option(f, false)?);
+                self.cash_from_options(f, adjusted, option)
+            })
         })
     }
     /// Investor PV on the nominal reporting date. Paid/ex-coupon rights are
@@ -492,24 +494,29 @@ impl<T: Real> DatedCmsCoupon<T> {
         dates: SwapValuationDates,
         cash: impl FnOnce() -> Result<CmsCash<T>, CmsError>,
     ) -> Result<CmsValue<T>, CmsError> {
-        if !dates.valid(as_of, discount.reference_date()) {
-            return Err(CmsError::InvalidDates);
-        }
-        if !dates.entitled(self.payment) || self.ex_coupon.is_some_and(|e| e <= dates.settlement) {
-            return Ok(CmsValue {
-                cash: None,
-                npv: T::zero(),
-            });
-        }
-        let cash = cash()?;
-        let npv = cash.amount
-            * CashflowDiscount::new(discount, discount_clock, dates.npv_date)?.at(self.payment)?;
-        if !npv.all_lanes_finite() {
-            return Err(CmsError::InvalidValue);
-        }
-        Ok(CmsValue {
-            cash: Some(cash),
-            npv,
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !dates.valid(as_of, discount.reference_date()) {
+                return Err(CmsError::InvalidDates);
+            }
+            if !dates.entitled(self.payment)
+                || self.ex_coupon.is_some_and(|e| e <= dates.settlement)
+            {
+                return Ok(CmsValue {
+                    cash: None,
+                    npv: T::zero(),
+                });
+            }
+            let cash = cash()?;
+            let npv = cash.amount
+                * CashflowDiscount::new(discount, discount_clock, dates.npv_date)?
+                    .at(self.payment)?;
+            if !npv.all_lanes_finite() {
+                return Err(CmsError::InvalidValue);
+            }
+            Ok(CmsValue {
+                cash: Some(cash),
+                npv,
+            })
         })
     }
 }

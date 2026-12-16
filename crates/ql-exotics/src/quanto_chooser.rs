@@ -45,7 +45,8 @@ pub fn price_simple_chooser<T: Real>(
 }
 
 /// Quanto European option.  Under the domestic measure the foreign asset's
-/// effective dividend yield is `r_for + rho*sigma_s*sigma_fx`.
+/// effective dividend yield is `r_dom - r_for + rho*sigma_s*sigma_fx`
+/// (giving drift `r_dom - effective_div = r_for - rho*sigma_s*sigma_fx`).
 #[allow(clippy::too_many_arguments)]
 pub fn price_quanto_option<T: Real>(
     spot: T,
@@ -58,7 +59,7 @@ pub fn price_quanto_option<T: Real>(
     correlation: T,
     is_call: bool,
 ) -> T {
-    let effective_div = foreign_rate + correlation * vol_asset * fx_vol;
+    let effective_div = domestic_rate - foreign_rate + correlation * vol_asset * fx_vol;
     black_scholes_price(
         spot,
         strike,

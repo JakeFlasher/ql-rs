@@ -348,98 +348,108 @@ pub fn calibrate_cheyette_coterminal_ad<T: Real, C: YieldTermStructure<T>>(
     swaptions: &[crate::EuropeanSwaption],
     market_normal_vols: &[T],
 ) -> Result<CalibratedCoterminalCascade<T>, String> {
-    if swaptions.len() != market_normal_vols.len() {
-        return Err("dimension mismatch".into());
-    }
-    if swaptions.windows(2).any(|w| w[1].expiry <= w[0].expiry)
-        || swaptions.iter().any(|s| {
-            !s.expiry.is_finite()
-                || s.expiry <= 0.0
-                || s.swap_times.len() < 2
-                || s.swap_times.windows(2).any(|w| w[1] <= w[0])
-        })
-        || market_normal_vols
-            .iter()
-            .any(|v| !v.val().is_finite() || v.val() < 0.0)
-    {
-        return Err("invalid coterminal inputs".into());
-    }
-    let m = swaptions.len();
-    let mu0 = mu.val();
-    let mut piecewise_sigmas = Vec::with_capacity(m);
-    let mut model_normal_vols = Vec::with_capacity(m);
-    let mut prior_vx = T::zero();
-    let mut prev_t = 0.0;
-    // Bond and swap-rate loading at x=0.  The quotient rule below is exact in
-    // the already-built discount/loading arrays and keeps curve AD lanes live;
-    // the former ±1e-5 schedule bump introduced a second, avoidable stencil.
-    let model = Cheyette1F { mu };
-    let swap_loading = |s: &crate::EuropeanSwaption| -> T {
-        let t = s.expiry;
-        let p_t = curve.discount_factor(t);
-        let mut df_ratios = vec![T::zero(); s.swap_times.len()];
-        let mut g_dates = vec![T::zero(); s.swap_times.len()];
-        for (i, &u) in s.swap_times.iter().enumerate() {
-            if u > t {
-                df_ratios[i] = curve.discount_factor(u) / p_t;
-                g_dates[i] = model.g_fn(t, u);
-            } else {
-                df_ratios[i] = T::one();
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if swaptions.len() != market_normal_vols.len() {
+            return Err("dimension mismatch".into());
+        }
+        if !mu.all_lanes_finite()
+            || swaptions.windows(2).any(|w| w[1].expiry <= w[0].expiry)
+            || swaptions.iter().any(|s| {
+                !s.expiry.is_finite()
+                    || s.expiry <= 0.0
+                    || s.swap_times.len() < 2
+                    || s.swap_times.windows(2).any(|w| w[1] <= w[0])
+            })
+            || market_normal_vols
+                .iter()
+                .any(|v| !v.all_lanes_finite() || v.val() < 0.0)
+        {
+            return Err("invalid coterminal inputs".into());
+        }
+        let m = swaptions.len();
+        let mu0 = mu.val();
+        let mut piecewise_sigmas = Vec::with_capacity(m);
+        let mut model_normal_vols = Vec::with_capacity(m);
+        let mut prior_vx = T::zero();
+        let mut prev_t = 0.0;
+        // Bond and swap-rate loading at x=0.  The quotient rule below is exact in
+        // the already-built discount/loading arrays and keeps curve AD lanes live;
+        // the former ±1e-5 schedule bump introduced a second, avoidable stencil.
+        let model = Cheyette1F { mu };
+        let swap_loading = |s: &crate::EuropeanSwaption| -> T {
+            let t = s.expiry;
+            let p_t = curve.discount_factor(t);
+            let mut df_ratios = vec![T::zero(); s.swap_times.len()];
+            let mut g_dates = vec![T::zero(); s.swap_times.len()];
+            for (i, &u) in s.swap_times.iter().enumerate() {
+                if u > t {
+                    df_ratios[i] = curve.discount_factor(u) / p_t;
+                    g_dates[i] = model.g_fn(t, u);
+                } else {
+                    df_ratios[i] = T::one();
+                }
             }
-        }
-        let taus: Vec<f64> = s.swap_times.windows(2).map(|w| w[1] - w[0]).collect();
-        let mut p0 = df_ratios[0];
-        let mut ann = T::zero();
-        let mut floating = T::zero();
-        let mut ann_prime = T::zero();
-        let mut floating_prime = T::zero();
-        for (i, &tau) in taus.iter().enumerate() {
-            let p1 = df_ratios[i + 1];
-            ann += p1 * tau;
-            ann_prime -= g_dates[i + 1] * p1 * tau;
-            floating += p0 - p1;
-            floating_prime += g_dates[i + 1] * p1 - g_dates[i] * p0;
-            p0 = p1;
-        }
-        if ann.val().abs() > 1e-14 {
-            (floating_prime * ann - floating * ann_prime) / (ann * ann)
-        } else {
-            T::zero()
-        }
-    };
-    for (s, market) in swaptions.iter().zip(market_normal_vols.iter()) {
-        let t = s.expiry;
-        let loading = swap_loading(s).abs();
-        if !loading.val().is_finite() || loading.val() <= 1e-12 {
-            return Err("singular swap-rate loading".into());
-        }
-        let target_vx = *market * *market * T::from_f64(t) / (loading * loading);
-        let dt_seg = t - prev_t;
-        let dt_ad = T::from_f64(dt_seg);
-        let decay = (-T::from_f64(2.0) * mu * dt_ad).exp();
-        let seg = if (mu0 * dt_seg).abs() < 1e-6 {
-            // (1-exp(-2 mu dt))/(2 mu) = dt-mu dt²+2/3 mu²dt³+...
-            dt_ad * (T::one() - mu * dt_ad)
-                + T::from_f64(2.0 / 3.0) * mu * mu * dt_ad * dt_ad * dt_ad
-        } else {
-            (T::one() - decay) / (T::from_f64(2.0) * mu)
+            let taus: Vec<f64> = s.swap_times.windows(2).map(|w| w[1] - w[0]).collect();
+            let mut p0 = df_ratios[0];
+            let mut ann = T::zero();
+            let mut floating = T::zero();
+            let mut ann_prime = T::zero();
+            let mut floating_prime = T::zero();
+            for (i, &tau) in taus.iter().enumerate() {
+                let p1 = df_ratios[i + 1];
+                ann += p1 * tau;
+                ann_prime -= g_dates[i + 1] * p1 * tau;
+                floating += p0 - p1;
+                floating_prime += g_dates[i + 1] * p1 - g_dates[i] * p0;
+                p0 = p1;
+            }
+            if ann.val().abs() > 1e-14 {
+                (floating_prime * ann - floating * ann_prime) / (ann * ann)
+            } else {
+                T::zero()
+            }
         };
-        if !seg.val().is_finite() || seg.val() <= 1e-14 {
-            return Err("invalid Cheyette variance interval".into());
+        for (s, market) in swaptions.iter().zip(market_normal_vols.iter()) {
+            let t = s.expiry;
+            let loading = swap_loading(s).abs();
+            if !loading.all_lanes_finite() || loading.val() <= 1e-12 {
+                return Err("singular swap-rate loading".into());
+            }
+            let target_vx = *market * *market * T::from_f64(t) / (loading * loading);
+            let dt_seg = t - prev_t;
+            let dt_ad = T::from_f64(dt_seg);
+            let decay = (-T::from_f64(2.0) * mu * dt_ad).exp();
+            let seg = if (mu0 * dt_seg).abs() < 1e-6 {
+                // (1-exp(-2 mu dt))/(2 mu) = dt-mu dt²+2/3 mu²dt³+...
+                dt_ad * (T::one() - mu * dt_ad)
+                    + T::from_f64(2.0 / 3.0) * mu * mu * dt_ad * dt_ad * dt_ad
+            } else {
+                (T::one() - decay) / (T::from_f64(2.0) * mu)
+            };
+            if !seg.all_lanes_finite() || seg.val() <= 1e-14 {
+                return Err("invalid Cheyette variance interval".into());
+            }
+            let decayed_prior = prior_vx * decay;
+            let sigma2 = ((target_vx - decayed_prior) / seg).max_val(T::zero());
+            let sigma = sigma2.sqrt();
+            piecewise_sigmas.push(sigma);
+            prior_vx = decayed_prior + sigma2 * seg;
+            model_normal_vols.push(loading * (prior_vx / T::from_f64(t)).max_val(T::zero()).sqrt());
+            prev_t = t;
         }
-        let decayed_prior = prior_vx * decay;
-        let sigma2 = ((target_vx - decayed_prior) / seg).max_val(T::zero());
-        let sigma = sigma2.sqrt();
-        piecewise_sigmas.push(sigma);
-        prior_vx = decayed_prior + sigma2 * seg;
-        model_normal_vols.push(loading * (prior_vx / T::from_f64(t)).max_val(T::zero()).sqrt());
-        prev_t = t;
-    }
-    Ok(CalibratedCoterminalCascade {
-        mu,
-        exercise_times: swaptions.iter().map(|s| s.expiry).collect(),
-        piecewise_sigmas,
-        model_normal_vols,
+        if piecewise_sigmas
+            .iter()
+            .chain(&model_normal_vols)
+            .any(|x| !x.all_lanes_finite())
+        {
+            return Err("non-finite Cheyette calibration output".into());
+        }
+        Ok(CalibratedCoterminalCascade {
+            mu,
+            exercise_times: swaptions.iter().map(|s| s.expiry).collect(),
+            piecewise_sigmas,
+            model_normal_vols,
+        })
     })
 }
 pub fn price_callable_range_accrual_hw1f<
@@ -513,8 +523,10 @@ pub fn calibrate_cheyette_coterminal_ad_typed<T: Real, C: YieldTermStructure<T>>
     swaptions: &[crate::EuropeanSwaption],
     market_normal_vols: &[T],
 ) -> Result<CalibratedCoterminalCascade<T>, CheyetteError> {
-    calibrate_cheyette_coterminal_ad(curve, mu, swaptions, market_normal_vols)
-        .map_err(CheyetteError::InvalidInput)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        calibrate_cheyette_coterminal_ad(curve, mu, swaptions, market_normal_vols)
+            .map_err(CheyetteError::InvalidInput)
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -294,221 +294,224 @@ pub fn evaluate_cgmy_fractional_fft_and_pide<T: Real>(
 pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
     s: &CgmyFractionalFftAndPideSpec<T>,
 ) -> Result<CgmyFractionalFftAndPideReport<T>, crate::QlError> {
-    s.process.validate_martingale_domain()?;
-    if !s.fourier_step_eta.is_finite()
-        || s.fourier_step_eta <= 0.0
-        || !s.log_strike_step_lambda.is_finite()
-        || s.log_strike_step_lambda <= 0.0
-        || !s.small_jump_cutoff_eps.val().is_finite()
-        || s.small_jump_cutoff_eps.val() <= 0.0
-        || s.small_jump_cutoff_eps.val() > 3.0
-    {
-        return Err(crate::QlError::InvalidArgument(
-            "invalid CGMY spacings or jump cutoff",
-        ));
-    }
-    let eta = s.fourier_step_eta;
-    let lambda = s.log_strike_step_lambda;
-    let target_n = (std::f64::consts::TAU / (eta * lambda)).max(256.0);
-    if !target_n.is_finite() || target_n > 8192.0 {
-        return Err(crate::QlError::InvalidArgument(
-            "CGMY fractional FFT exceeds 8192 nodes",
-        ));
-    }
-    let n = (target_n.ceil() as usize).next_power_of_two();
-    let frft = crate::fft::try_carr_madan_on_grid(
-        &s.process,
-        s.spot,
-        &s.strikes,
-        s.risk_free_rate,
-        s.dividend_yield,
-        s.expiry,
-        OptionType::Call,
-        n,
-        s.damping_alpha,
-        eta,
-        lambda,
-        true,
-    )?;
-    let p = &s.process;
-    let two_m_y = T::from_f64(2.0) - p.y;
-    let gy = CgmyProcess::<T>::gamma_lanczos(two_m_y);
-    // Unit-time cumulants are the stationary rates, without dividing by T.
-    let (kappa1, kappa2, kappa4) = p.cumulants(s.risk_free_rate, s.dividend_yield, T::one());
-    let (c1, c2, c4) = (kappa1 * s.expiry, kappa2 * s.expiry, kappa4 * s.expiry);
-    let kappa3 = p.c * two_m_y * gy * (p.m.pow(p.y - 3.0) - p.g.pow(p.y - 3.0));
-    let c3 = s.expiry * kappa3;
-    let cos = crate::try_cos_levy_price_strip(
-        p,
-        s.spot,
-        &s.strikes,
-        s.risk_free_rate,
-        s.dividend_yield,
-        s.expiry,
-        OptionType::Call,
-        256,
-    )?;
-    let max_err = frft
-        .iter()
-        .zip(cos.iter())
-        .map(|(a, b)| (*a - *b).abs())
-        .fold(T::zero(), |a, b| a.max_val(b));
-    let eps = s.small_jump_cutoff_eps;
-    let c_eps_factor = p.c * eps.pow(two_m_y) / two_m_y;
-    // A positive jump intensity has strictly positive small-jump variance.
-    // Finiteness alone does not detect loss of this quantity to underflow.
-    if !c_eps_factor.val().is_finite() || (p.c.val() > 0.0 && c_eps_factor.val() == 0.0) {
-        return Err(crate::QlError::InvalidArgument(
-            "unrepresentable CGMY small-jump variance",
-        ));
-    }
-    let sj = p.small_jump_integral(p.g, eps, c_eps_factor)?
-        + p.small_jump_integral(p.m, eps, c_eps_factor)?;
-    let atm = s.spot;
-    // Compensated two-sided non-local PIDE jump generator on a smooth
-    // Black--Scholes call profile.
-    let k0 = s.strikes.first().copied().unwrap_or(atm);
-    let sigma_eff = kappa2.max_val(T::from_f64(1e-10)).sqrt();
-    let x0 = atm.ln();
-    let profile = |x: T| {
-        black_scholes_price(
-            x.exp(),
-            k0,
-            sigma_eff,
-            s.expiry,
-            s.risk_free_rate,
-            s.dividend_yield,
-            true,
-        )
-    };
-    let v0 = profile(x0);
-    let std_dev = sigma_eff * s.expiry.sqrt();
-    let mut taylor = [T::zero(); 5];
-    let mut taylor_limit = 0.0;
-    let vx = if s.expiry.val() > 0.0 {
-        let d1 = ((atm / k0).ln()
-            + (s.risk_free_rate - s.dividend_yield + sigma_eff * sigma_eff * 0.5) * s.expiry)
-            / std_dev;
-        taylor_limit = (0.01 * std_dev.val() / (1.0 + d1.val().abs())).min(1e-3);
-        let discounted_spot = atm * (-s.dividend_yield * s.expiry).exp();
-        // H = v_xx-v_x. For the log-price profile, the coefficient of z^n
-        // is (v^(n)-v_x)/n!, not the nth spot derivative.
-        let h0 = discounted_spot * d1.norm_pdf() / std_dev;
-        let h = T::one() - d1 / std_dev;
-        let inv_var = T::one() / (std_dev * std_dev);
-        let derivatives = [
-            h0,
-            h0 * h,
-            h0 * (h * h - inv_var),
-            h0 * h * (h * h - inv_var * 3.0),
-            h0 * (h * h * h * h - h * h * inv_var * 6.0 + inv_var * inv_var * 3.0),
-        ];
-        let mut sum = T::zero();
-        for (i, factorial) in [2.0, 6.0, 24.0, 120.0, 720.0].into_iter().enumerate() {
-            sum += derivatives[i];
-            taylor[i] = sum / factorial;
-        }
-        discounted_spot * d1.norm_cdf()
-    } else {
-        atm * T::from_f64(if atm.val() > k0.val() {
-            1.0
-        } else if atm.val() < k0.val() {
-            0.0
-        } else {
-            0.5
-        })
-    };
-    let bracket_over_z2 = |z: T| {
-        if z.val().abs() < taylor_limit {
-            taylor.iter().rev().fold(T::zero(), |sum, &c| c + z * sum)
-        } else {
-            (profile(x0 + z) - v0 - (z.exp() - T::one()) * vx) / z / z
-        }
-    };
-    // Power-transform each log-spaced panel. Factoring out z² before applying
-    // the Levy density avoids both cancellation and z^(-1-Y) overflow.
-    // The bounded exponent and log panels also resolve the Y -> 2 log limit.
-    let power = two_m_y.max_val(T::from_f64(0.25));
-    let log_eps = eps.ln();
-    let log_span = T::from_f64(3.0_f64.ln()) - log_eps;
-    let integrate = |panels: usize| {
-        let step = log_span.val() / panels as f64;
-        let mut total = T::zero();
-        for panel in 0..panels {
-            // Fixed interior endpoints cancel between panels. Moving only the
-            // lower endpoint avoids cancelling O(1/eps) jets across the grid.
-            let log_lo = if panel == 0 {
-                log_eps
-            } else {
-                T::from_f64(log_eps.val() + step * panel as f64)
-            };
-            let log_hi = T::from_f64(if panel + 1 == panels {
-                3.0_f64.ln()
-            } else {
-                log_eps.val() + step * (panel + 1) as f64
-            });
-            let ps = power * (log_hi - log_lo);
-            let increment = (ps * 0.5).exp() * (ps * 0.5).sinh() * 2.0;
-            for (&node, &weight) in GL8_NODES.iter().zip(&GL8_WEIGHTS) {
-                let log_relative = (T::one() + increment * ((node + 1.0) * 0.5)).ln() / power;
-                let z = (log_lo + log_relative).exp();
-                let jacobian =
-                    (two_m_y * log_lo + (two_m_y - power) * log_relative).exp() * increment / power;
-                total += p.c
-                    * jacobian
-                    * (0.5 * weight)
-                    * ((-p.m * z).exp() * bracket_over_z2(z)
-                        + (-p.g * z).exp() * bracket_over_z2(-z));
-            }
-        }
-        total
-    };
-    let mut panels = (log_span.val() / std::f64::consts::LN_2).ceil().max(1.0) as usize;
-    let mut non = integrate(panels);
-    loop {
-        panels *= 2;
-        if panels > 4096 {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        s.process.validate_martingale_domain()?;
+        if !s.fourier_step_eta.is_finite()
+            || s.fourier_step_eta <= 0.0
+            || !s.log_strike_step_lambda.is_finite()
+            || s.log_strike_step_lambda <= 0.0
+            || !s.small_jump_cutoff_eps.val().is_finite()
+            || s.small_jump_cutoff_eps.val() <= 0.0
+            || s.small_jump_cutoff_eps.val() > 3.0
+        {
             return Err(crate::QlError::InvalidArgument(
-                "CGMY nonlocal quadrature did not converge",
+                "invalid CGMY spacings or jump cutoff",
             ));
         }
-        let refined = integrate(panels);
-        if (refined.val() - non.val()).abs() <= 1e-11 * (1.0 + refined.val().abs()) {
-            non = refined;
-            break;
+        let eta = s.fourier_step_eta;
+        let lambda = s.log_strike_step_lambda;
+        let target_n = (std::f64::consts::TAU / (eta * lambda)).max(256.0);
+        if !target_n.is_finite() || target_n > 8192.0 {
+            return Err(crate::QlError::InvalidArgument(
+                "CGMY fractional FFT exceeds 8192 nodes",
+            ));
         }
-        non = refined;
-    }
-    let (skewness, excess_kurtosis) = if kappa2.val() > 0.0 && s.expiry.val() > 0.0 {
-        (
-            (kappa3 / kappa2) / kappa2.sqrt() / s.expiry.sqrt(),
-            (kappa4 / kappa2) / kappa2 / s.expiry,
-        )
-    } else {
-        (T::zero(), T::zero())
-    };
-    let report = CgmyFractionalFftAndPideReport {
-        cumulant_c1: c1,
-        cumulant_c2: c2,
-        cumulant_c3: c3,
-        cumulant_c4: c4,
-        frft_call_prices: frft,
-        cos_reference_call_prices: cos,
-        max_frft_vs_cos_abs_error: max_err,
-        exact_variance_swap_rate: kappa2,
-        return_skewness: skewness,
-        return_excess_kurtosis: excess_kurtosis,
-        small_jump_diffusion_variance: sj,
-        pide_nonlocal_jump_generator_atm: non,
-    };
-    if report.outputs().any(|x| !x.val().is_finite())
-        || (p.c.val() > 0.0 && report.small_jump_diffusion_variance.val() == 0.0)
-    {
-        return Err(crate::QlError::InvalidArgument(
-            "unrepresentable CGMY report",
-        ));
-    }
-    Ok(report)
+        let n = (target_n.ceil() as usize).next_power_of_two();
+        let frft = crate::fft::try_carr_madan_on_grid(
+            &s.process,
+            s.spot,
+            &s.strikes,
+            s.risk_free_rate,
+            s.dividend_yield,
+            s.expiry,
+            OptionType::Call,
+            n,
+            s.damping_alpha,
+            eta,
+            lambda,
+            true,
+        )?;
+        let p = &s.process;
+        let two_m_y = T::from_f64(2.0) - p.y;
+        let gy = CgmyProcess::<T>::gamma_lanczos(two_m_y);
+        // Unit-time cumulants are the stationary rates, without dividing by T.
+        let (kappa1, kappa2, kappa4) = p.cumulants(s.risk_free_rate, s.dividend_yield, T::one());
+        let (c1, c2, c4) = (kappa1 * s.expiry, kappa2 * s.expiry, kappa4 * s.expiry);
+        let kappa3 = p.c * two_m_y * gy * (p.m.pow(p.y - 3.0) - p.g.pow(p.y - 3.0));
+        let c3 = s.expiry * kappa3;
+        let cos = crate::try_cos_levy_price_strip(
+            p,
+            s.spot,
+            &s.strikes,
+            s.risk_free_rate,
+            s.dividend_yield,
+            s.expiry,
+            OptionType::Call,
+            256,
+        )?;
+        let max_err = frft
+            .iter()
+            .zip(cos.iter())
+            .map(|(a, b)| (*a - *b).abs())
+            .fold(T::zero(), |a, b| a.max_val(b));
+        let eps = s.small_jump_cutoff_eps;
+        let c_eps_factor = p.c * eps.pow(two_m_y) / two_m_y;
+        // A positive jump intensity has strictly positive small-jump variance.
+        // Finiteness alone does not detect loss of this quantity to underflow.
+        if !c_eps_factor.val().is_finite() || (p.c.val() > 0.0 && c_eps_factor.val() == 0.0) {
+            return Err(crate::QlError::InvalidArgument(
+                "unrepresentable CGMY small-jump variance",
+            ));
+        }
+        let sj = p.small_jump_integral(p.g, eps, c_eps_factor)?
+            + p.small_jump_integral(p.m, eps, c_eps_factor)?;
+        let atm = s.spot;
+        // Compensated two-sided non-local PIDE jump generator on a smooth
+        // Black--Scholes call profile.
+        let k0 = s.strikes.first().copied().unwrap_or(atm);
+        let sigma_eff = kappa2.max_val(T::from_f64(1e-10)).sqrt();
+        let x0 = atm.ln();
+        let profile = |x: T| {
+            black_scholes_price(
+                x.exp(),
+                k0,
+                sigma_eff,
+                s.expiry,
+                s.risk_free_rate,
+                s.dividend_yield,
+                true,
+            )
+        };
+        let v0 = profile(x0);
+        let std_dev = sigma_eff * s.expiry.sqrt();
+        let mut taylor = [T::zero(); 5];
+        let mut taylor_limit = 0.0;
+        let vx = if s.expiry.val() > 0.0 {
+            let d1 = ((atm / k0).ln()
+                + (s.risk_free_rate - s.dividend_yield + sigma_eff * sigma_eff * 0.5) * s.expiry)
+                / std_dev;
+            taylor_limit = (0.01 * std_dev.val() / (1.0 + d1.val().abs())).min(1e-3);
+            let discounted_spot = atm * (-s.dividend_yield * s.expiry).exp();
+            // H = v_xx-v_x. For the log-price profile, the coefficient of z^n
+            // is (v^(n)-v_x)/n!, not the nth spot derivative.
+            let h0 = discounted_spot * d1.norm_pdf() / std_dev;
+            let h = T::one() - d1 / std_dev;
+            let inv_var = T::one() / (std_dev * std_dev);
+            let derivatives = [
+                h0,
+                h0 * h,
+                h0 * (h * h - inv_var),
+                h0 * h * (h * h - inv_var * 3.0),
+                h0 * (h * h * h * h - h * h * inv_var * 6.0 + inv_var * inv_var * 3.0),
+            ];
+            let mut sum = T::zero();
+            for (i, factorial) in [2.0, 6.0, 24.0, 120.0, 720.0].into_iter().enumerate() {
+                sum += derivatives[i];
+                taylor[i] = sum / factorial;
+            }
+            discounted_spot * d1.norm_cdf()
+        } else {
+            atm * T::from_f64(if atm.val() > k0.val() {
+                1.0
+            } else if atm.val() < k0.val() {
+                0.0
+            } else {
+                0.5
+            })
+        };
+        let bracket_over_z2 = |z: T| {
+            if z.val().abs() < taylor_limit {
+                taylor.iter().rev().fold(T::zero(), |sum, &c| c + z * sum)
+            } else {
+                (profile(x0 + z) - v0 - (z.exp() - T::one()) * vx) / z / z
+            }
+        };
+        // Power-transform each log-spaced panel. Factoring out z² before applying
+        // the Levy density avoids both cancellation and z^(-1-Y) overflow.
+        // The bounded exponent and log panels also resolve the Y -> 2 log limit.
+        let power = two_m_y.max_val(T::from_f64(0.25));
+        let log_eps = eps.ln();
+        let log_span = T::from_f64(3.0_f64.ln()) - log_eps;
+        let integrate = |panels: usize| {
+            let step = log_span.val() / panels as f64;
+            let mut total = T::zero();
+            for panel in 0..panels {
+                // Fixed interior endpoints cancel between panels. Moving only the
+                // lower endpoint avoids cancelling O(1/eps) jets across the grid.
+                let log_lo = if panel == 0 {
+                    log_eps
+                } else {
+                    T::from_f64(log_eps.val() + step * panel as f64)
+                };
+                let log_hi = T::from_f64(if panel + 1 == panels {
+                    3.0_f64.ln()
+                } else {
+                    log_eps.val() + step * (panel + 1) as f64
+                });
+                let ps = power * (log_hi - log_lo);
+                let increment = (ps * 0.5).exp() * (ps * 0.5).sinh() * 2.0;
+                for (&node, &weight) in GL8_NODES.iter().zip(&GL8_WEIGHTS) {
+                    let log_relative = (T::one() + increment * ((node + 1.0) * 0.5)).ln() / power;
+                    let z = (log_lo + log_relative).exp();
+                    let jacobian = (two_m_y * log_lo + (two_m_y - power) * log_relative).exp()
+                        * increment
+                        / power;
+                    total += p.c
+                        * jacobian
+                        * (0.5 * weight)
+                        * ((-p.m * z).exp() * bracket_over_z2(z)
+                            + (-p.g * z).exp() * bracket_over_z2(-z));
+                }
+            }
+            total
+        };
+        let mut panels = (log_span.val() / std::f64::consts::LN_2).ceil().max(1.0) as usize;
+        let mut non = integrate(panels);
+        loop {
+            panels *= 2;
+            if panels > 4096 {
+                return Err(crate::QlError::InvalidArgument(
+                    "CGMY nonlocal quadrature did not converge",
+                ));
+            }
+            let refined = integrate(panels);
+            if (refined.val() - non.val()).abs() <= 1e-11 * (1.0 + refined.val().abs()) {
+                non = refined;
+                break;
+            }
+            non = refined;
+        }
+        let (skewness, excess_kurtosis) = if kappa2.val() > 0.0 && s.expiry.val() > 0.0 {
+            (
+                (kappa3 / kappa2) / kappa2.sqrt() / s.expiry.sqrt(),
+                (kappa4 / kappa2) / kappa2 / s.expiry,
+            )
+        } else {
+            (T::zero(), T::zero())
+        };
+        let report = CgmyFractionalFftAndPideReport {
+            cumulant_c1: c1,
+            cumulant_c2: c2,
+            cumulant_c3: c3,
+            cumulant_c4: c4,
+            frft_call_prices: frft,
+            cos_reference_call_prices: cos,
+            max_frft_vs_cos_abs_error: max_err,
+            exact_variance_swap_rate: kappa2,
+            return_skewness: skewness,
+            return_excess_kurtosis: excess_kurtosis,
+            small_jump_diffusion_variance: sj,
+            pide_nonlocal_jump_generator_atm: non,
+        };
+        if report.outputs().any(|x| !x.val().is_finite())
+            || (p.c.val() > 0.0 && report.small_jump_diffusion_variance.val() == 0.0)
+        {
+            return Err(crate::QlError::InvalidArgument(
+                "unrepresentable CGMY report",
+            ));
+        }
+        Ok(report)
+    })
 }
 
 /// Scalars whose stored forward-AD coefficients can all be checked. `Real`
@@ -552,42 +555,55 @@ impl<const N: usize> CgmyCheckedScalar for ql_ad::Dual2<N> {
     }
 }
 
+impl CgmyCheckedScalar for ql_ad::TapeVar<f64> {
+    fn coefficients_are_finite(self) -> bool {
+        self.all_lanes_finite()
+    }
+    fn coefficients_are_zero(self) -> bool {
+        !self.has_nonzero_derivative_lanes() && self.val() == 0.0
+    }
+}
+
 /// Reject non-finite input/output derivative lanes, including cutoff curvature
 /// overflow even when the scalar variance remains representable.
 pub fn try_evaluate_cgmy_fractional_fft_and_pide_with_jets<T: CgmyCheckedScalar>(
     s: &CgmyFractionalFftAndPideSpec<T>,
 ) -> Result<CgmyFractionalFftAndPideReport<T>, crate::QlError> {
-    let p = &s.process;
-    if [
-        p.sigma,
-        p.c,
-        p.g,
-        p.m,
-        p.y,
-        s.spot,
-        s.risk_free_rate,
-        s.dividend_yield,
-        s.expiry,
-        s.small_jump_cutoff_eps,
-    ]
-    .into_iter()
-    .chain(s.strikes.iter().copied())
-    .any(|x| !x.coefficients_are_finite())
-    {
-        return Err(crate::QlError::InvalidArgument(
-            "non-finite CGMY input coefficients",
-        ));
-    }
-    let report = try_evaluate_cgmy_fractional_fft_and_pide(s)?;
-    if !p.c.coefficients_are_zero() && s.small_jump_cutoff_eps.val().powf(2.0 - p.y.val()) == 0.0 {
-        return Err(crate::QlError::InvalidArgument(
-            "underflowed CGMY small-jump coefficients",
-        ));
-    }
-    if report.outputs().any(|x| !x.coefficients_are_finite()) {
-        return Err(crate::QlError::InvalidArgument(
-            "non-finite CGMY output coefficients",
-        ));
-    }
-    Ok(report)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let p = &s.process;
+        if [
+            p.sigma,
+            p.c,
+            p.g,
+            p.m,
+            p.y,
+            s.spot,
+            s.risk_free_rate,
+            s.dividend_yield,
+            s.expiry,
+            s.small_jump_cutoff_eps,
+        ]
+        .into_iter()
+        .chain(s.strikes.iter().copied())
+        .any(|x| !x.coefficients_are_finite())
+        {
+            return Err(crate::QlError::InvalidArgument(
+                "non-finite CGMY input coefficients",
+            ));
+        }
+        let report = try_evaluate_cgmy_fractional_fft_and_pide(s)?;
+        if !p.c.coefficients_are_zero()
+            && s.small_jump_cutoff_eps.val().powf(2.0 - p.y.val()) == 0.0
+        {
+            return Err(crate::QlError::InvalidArgument(
+                "underflowed CGMY small-jump coefficients",
+            ));
+        }
+        if report.outputs().any(|x| !x.coefficients_are_finite()) {
+            return Err(crate::QlError::InvalidArgument(
+                "non-finite CGMY output coefficients",
+            ));
+        }
+        Ok(report)
+    })
 }

@@ -44,111 +44,117 @@ pub fn replicate_variance_and_volatility_swap_strikes<T: Real>(
     variance_of_variance: T,
     strip: &[VarianceSwapStrikeQuote<T>],
 ) -> Result<ReplicatedVarianceSwapReport<T>, EquityBootstrapError> {
-    if !expiry.is_finite() || expiry <= 0.0 {
-        return Err(EquityBootstrapError::InvalidInput(
-            "expiry must be finite and positive".into(),
-        ));
-    }
-    if !forward_price.to_f64().is_finite() || forward_price.to_f64() <= 0.0 {
-        return Err(EquityBootstrapError::InvalidInput(
-            "forward_price must be finite and positive".into(),
-        ));
-    }
-    if !risk_free_rate.to_f64().is_finite() {
-        return Err(EquityBootstrapError::InvalidInput(
-            "risk_free_rate must be finite".into(),
-        ));
-    }
-    if !variance_of_variance.to_f64().is_finite() || variance_of_variance.to_f64() < 0.0 {
-        return Err(EquityBootstrapError::InvalidInput(
-            "variance_of_variance must be finite and non-negative".into(),
-        ));
-    }
-    if strip.len() < 3 {
-        return Err(EquityBootstrapError::InvalidInput(
-            "variance strip requires at least three strikes".into(),
-        ));
-    }
-    for (index, quote) in strip.iter().enumerate() {
-        let strike = quote.strike.to_f64();
-        let put = quote.put_price.to_f64();
-        let call = quote.call_price.to_f64();
-        if !strike.is_finite()
-            || !put.is_finite()
-            || !call.is_finite()
-            || strike <= 0.0
-            || put < 0.0
-            || call < 0.0
-            || (index > 0 && strike <= strip[index - 1].strike.to_f64())
-        {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !expiry.is_finite() || expiry <= 0.0 {
             return Err(EquityBootstrapError::InvalidInput(
-                "variance strip strikes and option prices are outside their domain".into(),
+                "expiry must be finite and positive".into(),
             ));
         }
-    }
-
-    let forward = forward_price.to_f64();
-    let mut star_idx = 0usize;
-    for (index, quote) in strip.iter().enumerate() {
-        if quote.strike.to_f64() <= forward {
-            star_idx = index;
+        if !forward_price.all_lanes_finite() || forward_price.to_f64() <= 0.0 {
+            return Err(EquityBootstrapError::InvalidInput(
+                "forward_price must be finite and positive".into(),
+            ));
         }
-    }
-    let cutoff_strike = strip[star_idx].strike;
-    let mut strip_sum = T::zero();
-    for index in 0..strip.len() {
-        let d_k = if index == 0 {
-            strip[1].strike - strip[0].strike
-        } else if index == strip.len() - 1 {
-            strip[index].strike - strip[index - 1].strike
-        } else {
-            T::from_f64(0.5) * (strip[index + 1].strike - strip[index - 1].strike)
+        if !risk_free_rate.all_lanes_finite() {
+            return Err(EquityBootstrapError::InvalidInput(
+                "risk_free_rate must be finite".into(),
+            ));
+        }
+        if !variance_of_variance.all_lanes_finite() || variance_of_variance.to_f64() < 0.0 {
+            return Err(EquityBootstrapError::InvalidInput(
+                "variance_of_variance must be finite and non-negative".into(),
+            ));
+        }
+        if strip.len() < 3 {
+            return Err(EquityBootstrapError::InvalidInput(
+                "variance strip requires at least three strikes".into(),
+            ));
+        }
+        for (index, quote) in strip.iter().enumerate() {
+            let strike = quote.strike.to_f64();
+            let put = quote.put_price.to_f64();
+            let call = quote.call_price.to_f64();
+            if !quote.strike.all_lanes_finite()
+                || !quote.put_price.all_lanes_finite()
+                || !quote.call_price.all_lanes_finite()
+                || strike <= 0.0
+                || put < 0.0
+                || call < 0.0
+                || (index > 0 && strike <= strip[index - 1].strike.to_f64())
+            {
+                return Err(EquityBootstrapError::InvalidInput(
+                    "variance strip strikes and option prices are outside their domain".into(),
+                ));
+            }
+        }
+
+        let forward = forward_price.to_f64();
+        let mut star_idx = 0usize;
+        for (index, quote) in strip.iter().enumerate() {
+            if quote.strike.to_f64() <= forward {
+                star_idx = index;
+            }
+        }
+        let cutoff_strike = strip[star_idx].strike;
+        let mut strip_sum = T::zero();
+        for index in 0..strip.len() {
+            let d_k = if index == 0 {
+                strip[1].strike - strip[0].strike
+            } else if index == strip.len() - 1 {
+                strip[index].strike - strip[index - 1].strike
+            } else {
+                T::from_f64(0.5) * (strip[index + 1].strike - strip[index - 1].strike)
+            };
+            let q_i = if index < star_idx {
+                strip[index].put_price
+            } else if index > star_idx {
+                strip[index].call_price
+            } else {
+                T::from_f64(0.5) * (strip[index].put_price + strip[index].call_price)
+            };
+            strip_sum += (d_k / (strip[index].strike * strip[index].strike)) * q_i;
+        }
+        let expiry_t = T::from_f64(expiry);
+        let two_over_t = T::from_f64(2.0 / expiry);
+        let one = T::from_f64(1.0);
+        let ratio = forward_price / cutoff_strike;
+        let forward_boundary_adjustment = -(two_over_t * (ratio - one - ratio.ln()));
+        let option_strip_variance_contribution =
+            two_over_t * (risk_free_rate * expiry_t).exp() * strip_sum;
+        let fair_variance_strike = forward_boundary_adjustment + option_strip_variance_contribution;
+        if !fair_variance_strike.all_lanes_finite() || fair_variance_strike.to_f64() <= 0.0 {
+            return Err(EquityBootstrapError::NonFiniteResult);
+        }
+        let fair_variance_swap_vol = fair_variance_strike.sqrt();
+        let volatility_swap_convexity_adjustment = variance_of_variance
+            / (T::from_f64(8.0) * fair_variance_strike * fair_variance_swap_vol);
+        let fair_volatility_swap_strike =
+            fair_variance_swap_vol - volatility_swap_convexity_adjustment;
+        let report = ReplicatedVarianceSwapReport {
+            cutoff_strike,
+            forward_boundary_adjustment,
+            option_strip_variance_contribution,
+            fair_variance_strike,
+            fair_variance_swap_vol,
+            volatility_swap_convexity_adjustment,
+            fair_volatility_swap_strike,
         };
-        let q_i = if index < star_idx {
-            strip[index].put_price
-        } else if index > star_idx {
-            strip[index].call_price
-        } else {
-            T::from_f64(0.5) * (strip[index].put_price + strip[index].call_price)
-        };
-        strip_sum += (d_k / (strip[index].strike * strip[index].strike)) * q_i;
-    }
-    let expiry_t = T::from_f64(expiry);
-    let two_over_t = T::from_f64(2.0 / expiry);
-    let one = T::from_f64(1.0);
-    let ratio = forward_price / cutoff_strike;
-    let forward_boundary_adjustment = -(two_over_t * (ratio - one - ratio.ln()));
-    let option_strip_variance_contribution =
-        two_over_t * (risk_free_rate * expiry_t).exp() * strip_sum;
-    let fair_variance_strike = forward_boundary_adjustment + option_strip_variance_contribution;
-    if !fair_variance_strike.to_f64().is_finite() || fair_variance_strike.to_f64() <= 0.0 {
-        return Err(EquityBootstrapError::NonFiniteResult);
-    }
-    let fair_variance_swap_vol = fair_variance_strike.sqrt();
-    let volatility_swap_convexity_adjustment =
-        variance_of_variance / (T::from_f64(8.0) * fair_variance_strike * fair_variance_swap_vol);
-    let fair_volatility_swap_strike = fair_variance_swap_vol - volatility_swap_convexity_adjustment;
-    let report = ReplicatedVarianceSwapReport {
-        cutoff_strike,
-        forward_boundary_adjustment,
-        option_strip_variance_contribution,
-        fair_variance_strike,
-        fair_variance_swap_vol,
-        volatility_swap_convexity_adjustment,
-        fair_volatility_swap_strike,
-    };
-    if !crate::all_finite(&[
-        report.cutoff_strike.to_f64(),
-        report.forward_boundary_adjustment.to_f64(),
-        report.option_strip_variance_contribution.to_f64(),
-        report.fair_variance_strike.to_f64(),
-        report.fair_variance_swap_vol.to_f64(),
-        report.volatility_swap_convexity_adjustment.to_f64(),
-        report.fair_volatility_swap_strike.to_f64(),
-    ]) {
-        return Err(EquityBootstrapError::NonFiniteResult);
-    }
-    Ok(report)
+        if ![
+            report.cutoff_strike,
+            report.forward_boundary_adjustment,
+            report.option_strip_variance_contribution,
+            report.fair_variance_strike,
+            report.fair_variance_swap_vol,
+            report.volatility_swap_convexity_adjustment,
+            report.fair_volatility_swap_strike,
+        ]
+        .iter()
+        .all(|v| v.all_lanes_finite())
+        {
+            return Err(EquityBootstrapError::NonFiniteResult);
+        }
+        Ok(report)
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

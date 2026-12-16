@@ -746,6 +746,20 @@ impl<T: Real> BrlCdiOvernightCoupon<T> {
             let tau = (n as f64) / 252.0;
             let day_dt = 1.0 / 252.0;
 
+            if self.payment_date <= as_of {
+                return Ok(BrlCdiCouponValue {
+                    compound_factor: T::one(),
+                    swaplet_rate: T::zero(),
+                    amount: T::zero(),
+                    npv: T::zero(),
+                    payment_discount_factor: T::zero(),
+                    accrual_fraction: tau,
+                    business_days: n,
+                    known_fixings: 0,
+                    projected_days: 0,
+                });
+            }
+
             let mut compound_factor = T::one();
             let mut i = 0usize;
 
@@ -984,13 +998,17 @@ impl<T: Real> BrlCdiSwap<T> {
                 * self.notional
                 * ((T::one() + self.fixed_rate + T::from_f64(1.0e-4)).powf(tau) - fixed_base);
 
-            let fair_gross = cpn_val.compound_factor + self.spread * tau;
-            if !fair_gross.all_lanes_finite() || fair_gross.val() <= 0.0 {
-                return Err(DsfCdiCmsError::Numerical(
-                    "non-positive gross floating factor for BRL CDI fair_fixed_rate",
-                ));
-            }
-            let fair_fixed_rate = fair_gross.powf(1.0 / tau) - T::one();
+            let fair_fixed_rate = if self.payment_date <= as_of {
+                T::zero()
+            } else {
+                let fair_gross = cpn_val.compound_factor + self.spread * tau;
+                if !fair_gross.all_lanes_finite() || fair_gross.val() <= 0.0 {
+                    return Err(DsfCdiCmsError::Numerical(
+                        "non-positive gross floating factor for BRL CDI fair_fixed_rate",
+                    ));
+                }
+                fair_gross.powf(1.0 / tau) - T::one()
+            };
             if ![npv, fixed_leg_bps, fair_fixed_rate]
                 .iter()
                 .all(|v| v.all_lanes_finite())

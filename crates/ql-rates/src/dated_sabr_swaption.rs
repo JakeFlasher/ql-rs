@@ -106,51 +106,53 @@ impl DatedSabrSection {
     /// Reject strikes outside the displaced positive domain rather than pricing
     /// them at an artificial strike; positive strikes are not silently clamped.
     pub fn quote<T: Real>(&self, strike: T) -> Result<SwaptionVolQuote<T>, SabrCubeError> {
-        let (model, shift, normal) = match self.model {
-            OptionletModel::Normal => (OptionletModel::Normal, 0., true),
-            OptionletModel::ShiftedLognormal { shift } => (
-                OptionletModel::ShiftedLognormal {
-                    shift: T::from_f64(shift),
-                },
-                shift,
-                false,
-            ),
-        };
-        if !self.expiry_time.is_finite()
-            || self.expiry_time <= 0.
-            || !self.alpha.is_finite()
-            || self.alpha <= 0.
-            || !(0.0..=1.).contains(&self.beta)
-            || !self.nu.is_finite()
-            || self.nu < 0.
-            || self.rho.abs() >= 1.
-            || !self.rho.is_finite()
-            || !shift.is_finite()
-            || shift < 0.
-        {
-            return Err(SabrCubeError::InvalidInput);
-        }
-        let f = self.forward + shift;
-        let k = strike + shift;
-        if !(f.is_finite() && f > 0. && k.all_lanes_finite() && k.val() > 0.) {
-            return Err(SabrCubeError::InvalidInput);
-        }
-        let vol = annual(
-            normal,
-            T::from_f64(f),
-            k,
-            self.expiry_time,
-            T::from_f64(self.alpha),
-            self.beta,
-            T::from_f64(self.nu),
-            T::from_f64(self.rho),
-        );
-        if !vol.all_lanes_finite() || vol.val() <= 0. {
-            return Err(SabrCubeError::InvalidInput);
-        }
-        Ok(SwaptionVolQuote {
-            model,
-            volatility: vol,
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let (model, shift, normal) = match self.model {
+                OptionletModel::Normal => (OptionletModel::Normal, 0., true),
+                OptionletModel::ShiftedLognormal { shift } => (
+                    OptionletModel::ShiftedLognormal {
+                        shift: T::from_f64(shift),
+                    },
+                    shift,
+                    false,
+                ),
+            };
+            if !self.expiry_time.is_finite()
+                || self.expiry_time <= 0.
+                || !self.alpha.is_finite()
+                || self.alpha <= 0.
+                || !(0.0..=1.).contains(&self.beta)
+                || !self.nu.is_finite()
+                || self.nu < 0.
+                || self.rho.abs() >= 1.
+                || !self.rho.is_finite()
+                || !shift.is_finite()
+                || shift < 0.
+            {
+                return Err(SabrCubeError::InvalidInput);
+            }
+            let f = self.forward + shift;
+            let k = strike + shift;
+            if !(f.is_finite() && f > 0. && k.all_lanes_finite() && k.val() > 0.) {
+                return Err(SabrCubeError::InvalidInput);
+            }
+            let vol = annual(
+                normal,
+                T::from_f64(f),
+                k,
+                self.expiry_time,
+                T::from_f64(self.alpha),
+                self.beta,
+                T::from_f64(self.nu),
+                T::from_f64(self.rho),
+            );
+            if !vol.all_lanes_finite() || vol.val() <= 0. {
+                return Err(SabrCubeError::InvalidInput);
+            }
+            Ok(SwaptionVolQuote {
+                model,
+                volatility: vol,
+            })
         })
     }
 }
@@ -289,7 +291,9 @@ impl DatedSabrSwaptionCube {
         q: SwaptionVolQuery<T>,
         allow: bool,
     ) -> Result<SwaptionVolQuote<T>, SabrCubeError> {
-        let t = self.exercise_time(q.exercise, allow)?;
-        self.smile_at_time(t, q.swap_length, allow)?.quote(q.strike)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let t = self.exercise_time(q.exercise, allow)?;
+            self.smile_at_time(t, q.swap_length, allow)?.quote(q.strike)
+        })
     }
 }

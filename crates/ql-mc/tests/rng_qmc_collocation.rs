@@ -670,3 +670,26 @@ fn stochastic_collocation_invcdf_matches_cpp_quantlib_and_moments() {
         prev = cur;
     }
 }
+
+#[test]
+fn halton_try_with_shifts_enforces_unit_interval_invariant() {
+    assert_eq!(
+        HaltonSequence::try_with_shifts(1, vec![0], vec![1e20]),
+        Err(QmcError::InvalidState)
+    );
+    assert_eq!(
+        HaltonSequence::try_with_shifts(1, vec![0], vec![1.0]),
+        Err(QmcError::InvalidState)
+    );
+    assert_eq!(
+        HaltonSequence::try_with_shifts(1, vec![0], vec![-0.1]),
+        Err(QmcError::InvalidState)
+    );
+    let mut seq =
+        HaltonSequence::try_with_shifts(2, vec![0, 5], vec![0.0, 1.0 - f64::EPSILON]).unwrap();
+    let mut pt = [0.0; 2];
+    for _ in 0..64 {
+        seq.try_next_point(&mut pt).unwrap();
+        assert!(pt.iter().all(|&u| (0.0..1.0).contains(&u)), "pt = {pt:?}");
+    }
+}

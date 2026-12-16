@@ -78,7 +78,12 @@ pub fn evaluate_wooldridge_greene_2sls_iv_and_did<T: Real>(
     let pi = xz / zz.max_val(T::from_f64(1e-12));
     let mut rss = T::zero();
     let mut vu = T::zero();
-    let iv = zy / xz.max_val(T::from_f64(1e-12));
+    let xz_safe = if xz.val() >= 0.0 {
+        xz.max_val(T::from_f64(1e-12))
+    } else {
+        xz.min_val(T::from_f64(-1e-12))
+    };
+    let iv = zy / xz_safe;
     for i in 0..n {
         let x = s.endogenous_x[i] - mx;
         let vhat = x - pi * (s.instrument_z[i] - mz);

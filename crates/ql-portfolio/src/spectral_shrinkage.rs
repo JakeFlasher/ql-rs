@@ -8,7 +8,7 @@
 //!   *Journal of Financial Economics*, 143(1), 341–367.
 
 use nalgebra::{DMatrix, SymmetricEigen};
-use ql_ad::{Dual, Dual2, Real};
+use ql_ad::{Dual, Dual2, Real, TapeScope};
 use thiserror::Error;
 
 /// Errors returned by analytical nonlinear spectral covariance shrinkage routines.
@@ -113,6 +113,13 @@ pub fn shrink_sample_covariance<T: Real>(
     returns: &[Vec<T>],
     spec: &SpectralShrinkageSpec<T>,
 ) -> Result<SpectralShrinkageReport<T>, SpectralShrinkageError> {
+    TapeScope::rollback_on_err(|| shrink_sample_covariance_inner(returns, spec))
+}
+
+fn shrink_sample_covariance_inner<T: Real>(
+    returns: &[Vec<T>],
+    spec: &SpectralShrinkageSpec<T>,
+) -> Result<SpectralShrinkageReport<T>, SpectralShrinkageError> {
     let n_obs = returns.len();
     let min_obs = if spec.demean { 2 } else { 1 };
     if n_obs < min_obs {
@@ -196,8 +203,10 @@ pub fn shrink_covariance_matrix<T: Real>(
     n_eff: usize,
     method: ShrinkageMethod,
 ) -> Result<SpectralShrinkageReport<T>, SpectralShrinkageError> {
-    let spec = SpectralShrinkageSpec::new(method);
-    shrink_covariance_matrix_with_spec(sample_cov, n_eff, &spec)
+    TapeScope::rollback_on_err(|| {
+        let spec = SpectralShrinkageSpec::new(method);
+        shrink_covariance_matrix_with_spec(sample_cov, n_eff, &spec)
+    })
 }
 
 /// Apply analytical nonlinear spectral shrinkage directly to a `p x p` sample covariance matrix
@@ -207,7 +216,7 @@ pub fn shrink_covariance_matrix_with_spec<T: Real>(
     n_eff: usize,
     spec: &SpectralShrinkageSpec<T>,
 ) -> Result<SpectralShrinkageReport<T>, SpectralShrinkageError> {
-    shrink_covariance_matrix_impl(sample_cov, n_eff, n_eff, spec)
+    TapeScope::rollback_on_err(|| shrink_covariance_matrix_impl(sample_cov, n_eff, n_eff, spec))
 }
 
 /// Reverse-mode Loewner / Daleckii–Krein vector-Jacobian product `dL / dS` given primal sample
@@ -277,8 +286,15 @@ pub fn loewner_spectral_vjp_with_spec(
     let (lambda, u) = decompose_symmetric_sorted(sample_cov)?;
     let tau_null = null_threshold(&lambda, p);
     let is_pos: Vec<bool> = lambda.iter().map(|&l| l > tau_null).collect();
-    if !is_pos.iter().any(|&b| b) {
+    let numerical_rank = is_pos.iter().filter(|&&b| b).count();
+    if numerical_rank == 0 {
         return Err(SpectralShrinkageError::InvalidDimensions);
+    }
+    if matches!(spec.method, ShrinkageMethod::Lis | ShrinkageMethod::Gis) && numerical_rank < p {
+        return Err(SpectralShrinkageError::SingularRatioUnsupported {
+            assets: p,
+            observations: n_eff,
+        });
     }
     let (delta, jac_lambda, _) =
         evaluate_shrinkage_and_jacobian(&lambda, &is_pos, n_eff, h_f64, spec.method);
@@ -871,7 +887,6 @@ fn shrink_eigenvalues_on_mask<S: Real>(
 ) -> Vec<S> {
     let p = lambda.len();
     let r = is_pos.iter().filter(|&&b| b).count();
-    let c = (p as f64) / (n_eff as f64);
     let n_f = n_eff as f64;
     let p_f = p as f64;
 
@@ -934,13 +949,7 @@ fn shrink_eigenvalues_on_mask<S: Real>(
             }
 
             if r < p {
-                // Singular QIS null-space bulk eigenvalue (Ledoit & Wolf 2022, Section 4.5):
-                // \hat{m}_{\underline{F}}(0) = (1 / (1 + h^2)) * (1 / n_eff) * \sum_{j \in P} 1 / \lambda_j,
-                // \hat{d}_0 = 1 / ((c_eff - 1) \hat{m}_{\underline{F}}(0)).
-                let sum_inv_lam = x_pos.iter().copied().fold(S::zero(), |a, b| a + b);
-                let m_zero = sum_inv_lam / ((S::one() + h2) * n_f);
-                let c_minus_1 = (c - 1.0).max(((p - r) as f64 / n_f).max(1e-6));
-                let d0 = S::one() / (m_zero * c_minus_1);
+                let d0 = compute_null_raw_eigenvalue(lambda, &pos_indices, &raw, p, n_eff, h);
                 for j in 0..p {
                     if !is_pos[j] {
                         raw[j] = d0;
@@ -968,14 +977,7 @@ fn shrink_eigenvalues_on_mask<S: Real>(
             }
 
             if r < p {
-                // Singular null-space bulk (Ledoit & Wolf singular companion Stieltjes limit at 0^+):
-                let h2 = h * h;
-                let sum_inv_lam = pos_indices
-                    .iter()
-                    .fold(S::zero(), |acc, &j| acc + S::one() / lambda[j]);
-                let m_zero = sum_inv_lam / ((S::one() + h2) * n_f);
-                let c_minus_1 = (c - 1.0).max(((p - r) as f64 / n_f).max(1e-6));
-                let d0 = S::one() / (m_zero * c_minus_1);
+                let d0 = compute_null_raw_eigenvalue(lambda, &pos_indices, &raw, p, n_eff, h);
                 for j in 0..p {
                     if !is_pos[j] {
                         raw[j] = d0;
@@ -996,6 +998,80 @@ fn shrink_eigenvalues_on_mask<S: Real>(
         S::from_f64(1.0 / p_f)
     };
     raw.into_iter().map(|d| d * scale).collect()
+}
+
+/// Smooth, scale-equivariant, permutation-symmetric log-space soft-minimum (`tau = 0.015`,
+/// equivalent to `L_{-1/tau}`) of positive `active_raw` values, optionally capped against an
+/// additional candidate `d0_cap`. Strictly positive and strictly bounded above by
+/// `min_i active_raw[i]` (and `d0_cap`) with negligible bias away from ties.
+#[inline]
+fn smooth_reciprocal_min<S: Real>(active_raw: &[S], extra_cap: Option<S>) -> S {
+    const TAU: f64 = 0.015;
+    let mut ref_scale = active_raw
+        .iter()
+        .map(|x| x.val())
+        .fold(f64::INFINITY, f64::min);
+    if let Some(cap) = extra_cap {
+        ref_scale = ref_scale.min(cap.val());
+    }
+    let m = ref_scale.max(f64::MIN_POSITIVE);
+    let term = |x: S| {
+        let arg = -(x / m).ln() / TAU;
+        if arg.val() < -500.0 {
+            S::zero()
+        } else {
+            arg.exp()
+        }
+    };
+    let mut z = match extra_cap {
+        Some(cap) => term(cap),
+        None => S::zero(),
+    };
+    for &y in active_raw {
+        z += term(y);
+    }
+    S::from_f64(m) * (-z.ln() * TAU).exp()
+}
+
+/// Computes the shrunk raw eigenvalue assigned to null modes (`r < p`).
+///
+/// - When `p > n_eff` and `r == n_eff` (full sample rank, pure sample-size singularity),
+///   applies the exact Ledoit–Wolf (2022) companion Stieltjes null-bulk limit.
+/// - When `p > n_eff` and `r < n_eff` (sample-size singularity with structural collinearity),
+///   normalizes the companion Stieltjes limit by the active rank `r` and smoothly caps it
+///   below `min_{i in P} raw[i]` so null modes cannot invert the spectrum.
+/// - When `p <= n_eff` and `r < p` (structural collinearity only), assigns a smooth
+///   regularizing floor `1e-6 * smooth_min_{i in P} raw[i]` so correlation signs are preserved.
+#[inline]
+fn compute_null_raw_eigenvalue<S: Real>(
+    lambda: &[S],
+    pos_indices: &[usize],
+    raw: &[S],
+    p: usize,
+    n_eff: usize,
+    h: S,
+) -> S {
+    let r = pos_indices.len();
+    if p > n_eff {
+        let r_f = r as f64;
+        let sum_inv_lam = pos_indices
+            .iter()
+            .fold(S::zero(), |acc, &j| acc + S::one() / lambda[j]);
+        let h2 = h * h;
+        let m_zero = sum_inv_lam / ((S::one() + h2) * r_f);
+        let c_null = ((p - r) as f64) / r_f;
+        let d0_mp = S::one() / (m_zero * c_null);
+        if r < n_eff {
+            let active_raw: Vec<S> = pos_indices.iter().map(|&j| raw[j]).collect();
+            let active_cap = smooth_reciprocal_min(&active_raw, None) * 0.9;
+            smooth_reciprocal_min(&[active_cap], Some(d0_mp))
+        } else {
+            d0_mp
+        }
+    } else {
+        let active_raw: Vec<S> = pos_indices.iter().map(|&j| raw[j]).collect();
+        smooth_reciprocal_min(&active_raw, None) * 1e-6
+    }
 }
 
 #[inline]
@@ -1298,8 +1374,11 @@ fn decompose_symmetric_sorted(
         .copied()
         .map(f64::abs)
         .fold(0.0_f64, f64::max);
+    if max_abs == 0.0 {
+        return Err(SpectralShrinkageError::InvalidDimensions);
+    }
     let min_ev = eig.eigenvalues[order[0]];
-    if min_ev < -1e-7 * (1.0 + max_abs) {
+    if min_ev < -1e-7 * max_abs.max(f64::MIN_POSITIVE) {
         return Err(SpectralShrinkageError::InvalidDimensions);
     }
 
@@ -1415,7 +1494,7 @@ fn decompose_symmetric_sorted(
             err_sq += d * d;
         }
     }
-    if !err_sq.is_finite() || err_sq.sqrt() > 1e-7 * (1.0 + frob_sq.sqrt()) {
+    if !err_sq.is_finite() || err_sq.sqrt() > 1e-7 * frob_sq.sqrt().max(f64::MIN_POSITIVE) {
         return Err(SpectralShrinkageError::EigendecompositionFailed);
     }
 

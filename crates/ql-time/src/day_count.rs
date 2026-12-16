@@ -159,17 +159,26 @@ impl DayCounter {
                     Frequency::Daily => rs.add_days(1),
                     _ => rs.add_months(12 / frequency.periods_per_year(), false),
                 });
-                let numerator = (i64::from(b.days()) - i64::from(a.days())) as f64;
-                let denom = (i64::from(re.days()) - i64::from(rs.days())) as f64
-                    * frequency.periods_per_year() as f64;
-                if denom == 0.0 {
-                    if numerator == 0.0 {
-                        0.0
-                    } else {
-                        numerator / 365.0
-                    }
+                if ref_start.is_none()
+                    && ref_end.is_none()
+                    && b > re
+                    && !matches!(frequency, Frequency::Weekly | Frequency::Daily)
+                {
+                    let months = i64::from(12 / frequency.periods_per_year());
+                    isma::year_fraction_with_months(a, b, rs, re, months).unwrap_or(f64::NAN)
                 } else {
-                    numerator / denom
+                    let numerator = (i64::from(b.days()) - i64::from(a.days())) as f64;
+                    let denom = (i64::from(re.days()) - i64::from(rs.days())) as f64
+                        * frequency.periods_per_year() as f64;
+                    if denom == 0.0 {
+                        if numerator == 0.0 {
+                            0.0
+                        } else {
+                            numerator / 365.0
+                        }
+                    } else {
+                        numerator / denom
+                    }
                 }
             }
             Self::Thirty360Us => Thirty360Convention::Us.legacy_fraction(a, b),

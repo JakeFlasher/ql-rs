@@ -406,13 +406,13 @@ impl<T: Real> KlsSabrPdeDensity<T> {
                 f_int.push(f_of_y_raw(&params, yk));
             }
         }
-        if !f_min.val().is_finite()
-            || !f_max.val().is_finite()
+        if !f_min.all_lanes_finite()
+            || !f_max.all_lanes_finite()
             || f_int[0].val() <= f_min.val()
             || f_max.val() <= f_int[m - 1].val()
             || f_int
                 .iter()
-                .any(|x| !x.val().is_finite() || x.val() + params.shift.val() <= 0.0)
+                .any(|x| !x.all_lanes_finite() || x.val() + params.shift.val() <= 0.0)
             || f_int.windows(2).any(|w| w[1].val() <= w[0].val())
         {
             return Err(KlsSabrError::InvalidInput(
@@ -445,7 +445,7 @@ impl<T: Real> KlsSabrPdeDensity<T> {
             let width = (delta[k] + delta[k + 1]) * 0.5;
             let vol_sq = alpha2 + two_rho_alpha_nu * yk + nu2 * yk * yk;
             let a_k = (vol_sq * (f_int[k] + params.shift).pow(params.beta * 2.0)) / width;
-            if !a_k.val().is_finite() || a_k.val() <= 0.0 {
+            if !a_k.all_lanes_finite() || a_k.val() <= 0.0 {
                 return Err(KlsSabrError::InvalidInput(
                     "non-positive or non-finite diffusion",
                 ));
@@ -562,6 +562,16 @@ impl<T: Real> KlsSabrPdeDensity<T> {
             num_forward += f_int[k] * q[k];
         }
         let total_prob = cum + p_right;
+        if !p_left.all_lanes_finite()
+            || !p_right.all_lanes_finite()
+            || !total_prob.all_lanes_finite()
+            || !num_forward.all_lanes_finite()
+            || q.iter().any(|x| !x.all_lanes_finite())
+        {
+            return Err(KlsSabrError::InvalidInput(
+                "PDE density produced non-finite probability or forward lanes",
+            ));
+        }
 
         Ok(Self {
             params,

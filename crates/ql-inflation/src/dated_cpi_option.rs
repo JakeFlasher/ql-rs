@@ -1,7 +1,7 @@
 //! A single cumulative cap/floor on the contractual reference CPI, payable
 //! in nominal currency. Monthly forwards and optionality are in the payment measure.
 use crate::{CpiInterpolation, CpiObservation, DatedCpiError, MonthlyCpiHistory, MonthlyCpiIndex};
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::{CashflowDiscount, DatedCashflowError, SwapValuationDates, YieldTermStructure};
 use ql_time::{Date, DayCounter};
 use ql_vol::{TwoAssetError, TwoAssetIntegration, TwoAssetLaw, TwoAssetModel};
@@ -56,6 +56,7 @@ pub struct DatedCpiOption<T> {
     index: MonthlyCpiIndex,
     start: CpiObservation,
     end: CpiObservation,
+    maturity: Date,
     payment: Date,
     years: f64,
     base: CpiOptionBase<T>,
@@ -109,6 +110,7 @@ impl<T: Real> DatedCpiOption<T> {
             index,
             start,
             end,
+            maturity: t.maturity,
             payment: t.payment,
             years,
             base: t.base,
@@ -123,6 +125,7 @@ impl<T: Real> DatedCpiOption<T> {
             index: self.index.clone(),
             start: self.start,
             end: self.end,
+            maturity: self.maturity,
             payment: self.payment,
             years: self.years,
             base: match self.base {
@@ -142,6 +145,9 @@ impl<T: Real> DatedCpiOption<T> {
     }
     pub fn start_observation(&self) -> CpiObservation {
         self.start
+    }
+    pub fn maturity(&self) -> Date {
+        self.maturity
     }
     pub fn payment(&self) -> Date {
         self.payment
@@ -183,108 +189,112 @@ impl<T: Real> DatedCpiOption<T> {
         correlation: T,
         mut quote: impl FnMut(Date) -> Result<CpiMonthQuote<T>, DatedCpiOptionError>,
     ) -> Result<DatedCpiOptionValue<T>, DatedCpiOptionError> {
-        use DatedCpiOptionError as E;
-        if !dates.valid(as_of, discount.reference_date()) {
-            return Err(E::InvalidTerms);
-        }
-        if !dates.entitled(self.payment) {
-            return Ok(DatedCpiOptionValue {
-                projection: None,
-                npv: T::zero(),
-            });
-        }
-        let base = self.known_base(as_of, history)?;
-        let log_strike = self.annual_strike.ln_1p() * self.years;
-        let gross_strike = log_strike.exp();
-        if !gross_strike.all_lanes_finite() || gross_strike.val() <= 0. {
-            return Err(E::InvalidTerms);
-        }
-
-        let second = self.end.second_month();
-        let w = second.map_or(0., |x| x.1);
-        let mut levels = [T::zero(); 2];
-        let mut dev = [T::zero(); 2];
-        let mut regime = None;
-        let mut stochastic = 0;
-        for (i, month) in std::iter::once(self.end.first_month())
-            .chain(second.map(|x| x.0))
-            .enumerate()
-        {
-            if let Some(v) = self.index.historical_level(month, as_of, history)? {
-                levels[i] = T::from_f64(v);
-            } else {
-                let q = quote(month)?;
-                if !(q.forward.all_lanes_finite() && q.forward.val() > 0.) {
-                    return Err(E::InvalidTerms);
-                }
-                let (is_black, s) = match q.deviation {
-                    CpiMonthDeviation::Normal(x) => (false, x),
-                    CpiMonthDeviation::Black(x) => (true, x),
-                };
-                if !s.all_lanes_finite() || s.val() < 0. {
-                    return Err(E::InvalidTerms);
-                }
-                if s.val() != 0. || s.has_nonzero_derivative_lanes() {
-                    if regime.is_some_and(|b| b != is_black) {
-                        return Err(E::MixedVolatility);
-                    }
-                    regime = Some(is_black);
-                    stochastic += 1;
-                }
-                levels[i] = q.forward;
-                dev[i] = if is_black { s } else { s / base };
+        TapeScope::rollback_on_err(|| {
+            use DatedCpiOptionError as E;
+            if !dates.valid(as_of, discount.reference_date()) {
+                return Err(E::InvalidTerms);
             }
-        }
-        let weights = [T::from_f64(1. - w), T::from_f64(w)];
-        // Near unit gross growth, price net growth against expm1(log-strike)
-        // so a small but representable inflation payment is not rounded away.
-        let net = log_strike.val().abs() < 0.5
-            && (0..2).all(|i| {
-                weights[i].val() == 0. || (levels[i].val() - base.val()).abs() < 0.5 * base.val()
-            });
-        let law = TwoAssetLaw {
-            means: levels.map(|v| if net { (v - base) / base } else { v / base }),
-            annual_vols: dev,
-            weights,
-            spread: T::zero(),
-            expiry: 1.,
-            correlation: if stochastic == 2 {
-                correlation
-            } else {
-                T::zero()
-            },
-            model: if regime == Some(true) {
-                TwoAssetModel::ShiftedLognormal {
-                    shifts: [if net { T::one() } else { T::zero() }; 2],
+            if !dates.entitled(self.payment) {
+                return Ok(DatedCpiOptionValue {
+                    projection: None,
+                    npv: T::zero(),
+                });
+            }
+            let base = self.known_base(as_of, history)?;
+            let log_strike = self.annual_strike.ln_1p() * self.years;
+            let gross_strike = log_strike.exp();
+            if !gross_strike.all_lanes_finite() || gross_strike.val() <= 0. {
+                return Err(E::InvalidTerms);
+            }
+
+            let second = self.end.second_month();
+            let w = second.map_or(0., |x| x.1);
+            let mut levels = [T::zero(); 2];
+            let mut dev = [T::zero(); 2];
+            let mut regime = None;
+            let mut stochastic = 0;
+            for (i, month) in std::iter::once(self.end.first_month())
+                .chain(second.map(|x| x.0))
+                .enumerate()
+            {
+                if let Some(v) = self.index.historical_level(month, as_of, history)? {
+                    levels[i] = T::from_f64(v);
+                } else {
+                    let q = quote(month)?;
+                    if !(q.forward.all_lanes_finite() && q.forward.val() > 0.) {
+                        return Err(E::InvalidTerms);
+                    }
+                    let (is_black, s) = match q.deviation {
+                        CpiMonthDeviation::Normal(x) => (false, x),
+                        CpiMonthDeviation::Black(x) => (true, x),
+                    };
+                    if !s.all_lanes_finite() || s.val() < 0. {
+                        return Err(E::InvalidTerms);
+                    }
+                    if s.val() != 0. || s.has_nonzero_derivative_lanes() {
+                        if regime.is_some_and(|b| b != is_black) {
+                            return Err(E::MixedVolatility);
+                        }
+                        regime = Some(is_black);
+                        stochastic += 1;
+                    }
+                    levels[i] = q.forward;
+                    dev[i] = if is_black { s } else { s / base };
                 }
-            } else {
-                TwoAssetModel::Normal
-            },
-        };
-        let p = law.price(
-            if net {
-                log_strike.exp_m1()
-            } else {
-                gross_strike
-            },
-            self.is_cap,
-            false,
-            TwoAssetIntegration::default(),
-        )?;
-        let cash = self.notional * p.option_rate;
-        let npv = CashflowDiscount::new(discount, clock, dates.npv_date)?.at(self.payment)? * cash;
-        if !npv.all_lanes_finite() {
-            return Err(E::InvalidTerms);
-        }
-        Ok(DatedCpiOptionValue {
-            projection: Some(CpiOptionProjection {
-                base,
-                forward_cpi: levels[0] * weights[0] + levels[1] * weights[1],
-                gross_strike,
-                option_rate: p.option_rate,
-                cash,
-            }),
-            npv,
+            }
+            let weights = [T::from_f64(1. - w), T::from_f64(w)];
+            // Near unit gross growth, price net growth against expm1(log-strike)
+            // so a small but representable inflation payment is not rounded away.
+            let net = log_strike.val().abs() < 0.5
+                && (0..2).all(|i| {
+                    weights[i].val() == 0.
+                        || (levels[i].val() - base.val()).abs() < 0.5 * base.val()
+                });
+            let law = TwoAssetLaw {
+                means: levels.map(|v| if net { (v - base) / base } else { v / base }),
+                annual_vols: dev,
+                weights,
+                spread: T::zero(),
+                expiry: 1.,
+                correlation: if stochastic == 2 {
+                    correlation
+                } else {
+                    T::zero()
+                },
+                model: if regime == Some(true) {
+                    TwoAssetModel::ShiftedLognormal {
+                        shifts: [if net { T::one() } else { T::zero() }; 2],
+                    }
+                } else {
+                    TwoAssetModel::Normal
+                },
+            };
+            let p = law.price(
+                if net {
+                    log_strike.exp_m1()
+                } else {
+                    gross_strike
+                },
+                self.is_cap,
+                false,
+                TwoAssetIntegration::default(),
+            )?;
+            let cash = self.notional * p.option_rate;
+            let npv =
+                CashflowDiscount::new(discount, clock, dates.npv_date)?.at(self.payment)? * cash;
+            if !npv.all_lanes_finite() {
+                return Err(E::InvalidTerms);
+            }
+            Ok(DatedCpiOptionValue {
+                projection: Some(CpiOptionProjection {
+                    base,
+                    forward_cpi: levels[0] * weights[0] + levels[1] * weights[1],
+                    gross_strike,
+                    option_rate: p.option_rate,
+                    cash,
+                }),
+                npv,
+            })
         })
     }
 }

@@ -268,97 +268,99 @@ impl<T: Real> DatedCmsSpreadCoupon<T> {
         cfg: CmsSpreadPricing<'_, T>,
         mut lookup: impl FnMut(usize, SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
     ) -> Result<DatedCmsSpreadCash<T>, Error> {
-        if self.gearing.val() == 0. {
-            let r = self.payoff_with(self.spread, true, |_, _, _| Err(Error::Incompatible))?;
-            return self.report(None, Some(self.spread), r);
-        }
-        if let DatedCmsSpreadPayoff::Rate(CmsPayoff::Covered(Strike::Collar { cap, floor })) =
-            self.payoff
-            && cap.val() == floor.val()
-            && !cap.has_nonzero_derivative_lanes()
-            && !floor.has_nonzero_derivative_lanes()
-        {
-            return self.report(None, None, cap);
-        }
-        if markets[0].ibor.as_of != markets[1].ibor.as_of {
-            return Err(Error::Incompatible);
-        }
-        let fix = self.fixing_date();
-        let mut marginal = |i: usize| -> Result<CmsSpreadFixing<T>, Error> {
-            let mut atm = None;
-            let mut fetch = |q: SwaptionVolQuery<T>| {
-                let x = lookup(i, q)?;
-                if atm.is_none() && q.strike == q.forward {
-                    atm = Some(x)
-                }
-                Ok(x)
-            };
-            let (c, refd, dc) = match cfg.marginals[i] {
-                CmsMarginalPricer::LinearTsr(p) => (
-                    self.units[i].cash(markets[i], p, &mut fetch)?,
-                    p.vol_reference,
-                    p.vol_clock,
-                ),
-                CmsMarginalPricer::Hagan(p) => (
-                    self.units[i].cash_hagan(markets[i], p, &mut fetch)?,
-                    p.vol_reference,
-                    p.vol_clock,
-                ),
-            };
-            let total_deviation = atm.map_or(T::zero(), |q| {
-                q.volatility * dc.year_fraction(refd, fix, None, None).sqrt()
-            });
-            Ok(CmsSpreadFixing {
-                index_rate: c.index_fixing.ok_or(CmsError::InvalidValue)?,
-                payment_measure_mean: c.adjusted_fixing.ok_or(CmsError::InvalidValue)?,
-                atm,
-                total_deviation,
-            })
-        };
-        let components = [marginal(0)?, marginal(1)?];
-        let means = components.map(|x| x.payment_measure_mean);
-        let mean = self.gearing.mul_add(
-            self.weights[0] * means[0] + self.weights[1] * means[1],
-            self.spread,
-        );
-        let known = components.iter().all(|c| c.atm.is_none());
-        let rate = self.payoff_with(mean, known, |k, is_call, include_atm| {
-            let mut normal = None;
-            let mut shifts = [T::zero(); 2];
-            let weights = self.weights.map(|w| w * self.gearing);
-            for (i, c) in components.iter().enumerate() {
-                if let Some(q) = c.atm {
-                    let n = match q.model {
-                        OptionletModel::Normal => true,
-                        OptionletModel::ShiftedLognormal { shift } => {
-                            shifts[i] = shift;
-                            false
-                        }
-                    };
-                    if normal.is_some_and(|flag| flag != n) {
-                        return Err(Error::Incompatible);
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if self.gearing.val() == 0. {
+                let r = self.payoff_with(self.spread, true, |_, _, _| Err(Error::Incompatible))?;
+                return self.report(None, Some(self.spread), r);
+            }
+            if let DatedCmsSpreadPayoff::Rate(CmsPayoff::Covered(Strike::Collar { cap, floor })) =
+                self.payoff
+                && cap.val() == floor.val()
+                && !cap.has_nonzero_derivative_lanes()
+                && !floor.has_nonzero_derivative_lanes()
+            {
+                return self.report(None, None, cap);
+            }
+            if markets[0].ibor.as_of != markets[1].ibor.as_of {
+                return Err(Error::Incompatible);
+            }
+            let fix = self.fixing_date();
+            let mut marginal = |i: usize| -> Result<CmsSpreadFixing<T>, Error> {
+                let mut atm = None;
+                let mut fetch = |q: SwaptionVolQuery<T>| {
+                    let x = lookup(i, q)?;
+                    if atm.is_none() && q.strike == q.forward {
+                        atm = Some(x)
                     }
-                    normal = Some(n);
-                }
-            }
-            let model = if normal == Some(false) {
-                CmsSpreadModel::ShiftedLognormal { shifts }
-            } else {
-                CmsSpreadModel::Normal
+                    Ok(x)
+                };
+                let (c, refd, dc) = match cfg.marginals[i] {
+                    CmsMarginalPricer::LinearTsr(p) => (
+                        self.units[i].cash(markets[i], p, &mut fetch)?,
+                        p.vol_reference,
+                        p.vol_clock,
+                    ),
+                    CmsMarginalPricer::Hagan(p) => (
+                        self.units[i].cash_hagan(markets[i], p, &mut fetch)?,
+                        p.vol_reference,
+                        p.vol_clock,
+                    ),
+                };
+                let total_deviation = atm.map_or(T::zero(), |q| {
+                    q.volatility * dc.year_fraction(refd, fix, None, None).sqrt()
+                });
+                Ok(CmsSpreadFixing {
+                    index_rate: c.index_fixing.ok_or(CmsError::InvalidValue)?,
+                    payment_measure_mean: c.adjusted_fixing.ok_or(CmsError::InvalidValue)?,
+                    atm,
+                    total_deviation,
+                })
             };
-            let p = CmsSpreadLaw {
-                means,
-                annual_vols: components.map(|c| c.total_deviation),
-                weights,
-                spread: self.spread,
-                expiry: 1.,
-                correlation: cfg.correlation,
-                model,
-            }
-            .price(k, is_call, include_atm, cfg.integration)?;
-            Ok(p)
-        })?;
-        self.report(Some(components), Some(mean), rate)
+            let components = [marginal(0)?, marginal(1)?];
+            let means = components.map(|x| x.payment_measure_mean);
+            let mean = self.gearing.mul_add(
+                self.weights[0] * means[0] + self.weights[1] * means[1],
+                self.spread,
+            );
+            let known = components.iter().all(|c| c.atm.is_none());
+            let rate = self.payoff_with(mean, known, |k, is_call, include_atm| {
+                let mut normal = None;
+                let mut shifts = [T::zero(); 2];
+                let weights = self.weights.map(|w| w * self.gearing);
+                for (i, c) in components.iter().enumerate() {
+                    if let Some(q) = c.atm {
+                        let n = match q.model {
+                            OptionletModel::Normal => true,
+                            OptionletModel::ShiftedLognormal { shift } => {
+                                shifts[i] = shift;
+                                false
+                            }
+                        };
+                        if normal.is_some_and(|flag| flag != n) {
+                            return Err(Error::Incompatible);
+                        }
+                        normal = Some(n);
+                    }
+                }
+                let model = if normal == Some(false) {
+                    CmsSpreadModel::ShiftedLognormal { shifts }
+                } else {
+                    CmsSpreadModel::Normal
+                };
+                let p = CmsSpreadLaw {
+                    means,
+                    annual_vols: components.map(|c| c.total_deviation),
+                    weights,
+                    spread: self.spread,
+                    expiry: 1.,
+                    correlation: cfg.correlation,
+                    model,
+                }
+                .price(k, is_call, include_atm, cfg.integration)?;
+                Ok(p)
+            })?;
+            self.report(Some(components), Some(mean), rate)
+        })
     }
     pub fn price<D: YieldTermStructure<T> + ?Sized>(
         &self,
@@ -369,27 +371,29 @@ impl<T: Real> DatedCmsSpreadCoupon<T> {
         dates: SwapValuationDates,
         lookup: impl FnMut(usize, SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
     ) -> Result<DatedCmsSpreadValue<T>, Error> {
-        if !dates.valid(markets[0].ibor.as_of, discount.reference_date()) {
-            return Err(CmsError::InvalidDates.into());
-        }
-        let payment = self.payment_date();
-        if !dates.entitled(payment) || self.ex.is_some_and(|e| dates.settlement >= e) {
-            return Ok(DatedCmsSpreadValue {
-                cash: None,
-                npv: T::zero(),
-            });
-        }
-        let cash = self.cash(markets, cfg, lookup)?;
-        let df = CashflowDiscount::new(discount, clock, dates.npv_date)
-            .and_then(|d| d.at(payment))
-            .map_err(CmsError::from)?;
-        let npv = cash.amount * df;
-        if !npv.all_lanes_finite() {
-            return Err(CmsError::InvalidValue.into());
-        }
-        Ok(DatedCmsSpreadValue {
-            cash: Some(cash),
-            npv,
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !dates.valid(markets[0].ibor.as_of, discount.reference_date()) {
+                return Err(CmsError::InvalidDates.into());
+            }
+            let payment = self.payment_date();
+            if !dates.entitled(payment) || self.ex.is_some_and(|e| dates.settlement >= e) {
+                return Ok(DatedCmsSpreadValue {
+                    cash: None,
+                    npv: T::zero(),
+                });
+            }
+            let cash = self.cash(markets, cfg, lookup)?;
+            let df = CashflowDiscount::new(discount, clock, dates.npv_date)
+                .and_then(|d| d.at(payment))
+                .map_err(CmsError::from)?;
+            let npv = cash.amount * df;
+            if !npv.all_lanes_finite() {
+                return Err(CmsError::InvalidValue.into());
+            }
+            Ok(DatedCmsSpreadValue {
+                cash: Some(cash),
+                npv,
+            })
         })
     }
 }

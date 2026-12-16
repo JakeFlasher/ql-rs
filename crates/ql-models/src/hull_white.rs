@@ -93,56 +93,181 @@ impl<T: Real> HullWhite1F<T> {
         fixed: T,
         payer: bool,
     ) -> Result<T, MathError> {
-        if payment_times.is_empty() {
-            return Ok(T::zero());
-        }
-        let pe = curve.discount_factor(expiry);
-        let f_exp = curve.instantaneous_forward(expiry);
-        let var_r = self.short_rate_variance(expiry);
-        let sqrt_var_r = var_r.sqrt();
-        let affine: Vec<(T, T, T, T)> = payment_times
-            .iter()
-            .enumerate()
-            .map(|(i, &tm)| {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if payment_times.is_empty() {
+                return Ok(T::zero());
+            }
+            if !self.a.all_lanes_finite()
+                || !self.sigma.all_lanes_finite()
+                || !fixed.all_lanes_finite()
+                || !expiry.is_finite()
+            {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            let pe = curve.discount_factor(expiry);
+            if !pe.all_lanes_finite() {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            let mut cashflows = Vec::with_capacity(payment_times.len());
+            let mut all_nonneg_cf = true;
+            let mut all_valid_cf =
+                self.a.val() >= 0.0 && self.sigma.val() >= 0.0 && expiry >= 0.0 && pe.val() > 0.0;
+            for (i, &tm) in payment_times.iter().enumerate() {
+                if !tm.is_finite() {
+                    return Err(MathError::NonFiniteEvaluation);
+                }
                 let tau = accrual.get(i).copied().unwrap_or(1.0);
+                if !tau.is_finite() {
+                    return Err(MathError::NonFiniteEvaluation);
+                }
                 let ci = if i + 1 == payment_times.len() {
                     fixed * tau + T::one()
                 } else {
                     fixed * tau
                 };
-                let b = self.b_factor(expiry, tm);
                 let pm = curve.discount_factor(tm);
-                let a = (pm / pe)
-                    * (f_exp * b - T::from_f64(0.5) * self.sigma * self.sigma * b * b * var_r)
-                        .exp();
-                (ci, a, b, pm)
-            })
-            .collect();
-        let f = |r: T| {
-            let mut sum = T::zero();
-            for &(ci, a, b, _) in &affine {
-                sum += ci * a * (-b * r).exp();
+                if !ci.all_lanes_finite() || !pm.all_lanes_finite() {
+                    return Err(MathError::NonFiniteEvaluation);
+                }
+                if ci.val() < 0.0 {
+                    all_nonneg_cf = false;
+                }
+                if tm < expiry || pm.val() <= 0.0 {
+                    all_valid_cf = false;
+                }
+                cashflows.push(HwBondCashflow {
+                    payment_time: tm,
+                    discount: pm,
+                    amount: ci,
+                });
             }
-            sum - T::one()
-        };
-        let derivatives = |r: f64| {
-            let mut fx = T::zero();
-            let mut fxx = 0.0;
-            for &(ci, a, b, _) in &affine {
-                let discounted = ci * a * (-b * T::from_f64(r)).exp();
-                fx -= discounted * b;
-                fxx += discounted.val() * b.val() * b.val();
+            if all_valid_cf && all_nonneg_cf {
+                return self
+                    .forward_coupon_bond_option(expiry, expiry, pe, &cashflows, T::one(), !payer)
+                    .map_err(|e| match e {
+                        HwBondOptionError::UndefinedRisk => MathError::Singular,
+                        HwBondOptionError::InvalidTerms | HwBondOptionError::Numerical => {
+                            MathError::NonFiniteEvaluation
+                        }
+                    });
             }
-            (fx, fxx)
-        };
-        let rstar = ql_math::brent_solve_ad_analytic(f, derivatives, -0.5, 1.0, 1e-12, 200)?;
-        let mut total = T::zero();
-        for &(ci, a, b, pm) in &affine {
-            let ki = a * (-b * rstar).exp();
-            let sigma_p = self.sigma * b * sqrt_var_r;
-            let option = zcb_option_from_factors(pe, pm, ki, sigma_p, !payer);
-            total += ci * option;
-        }
-        Ok(total)
+            if expiry <= 0.0 || self.sigma.val() <= 0.0 {
+                let bond_pv = cashflows
+                    .iter()
+                    .fold(T::zero(), |acc, cf| acc + cf.amount * cf.discount);
+                let diff = if payer { pe - bond_pv } else { bond_pv - pe };
+                return Ok(diff.max_val(T::zero()));
+            }
+            let f_exp = curve.instantaneous_forward(expiry);
+            let var_r = self.short_rate_variance(expiry);
+            let sqrt_var_r = var_r.sqrt();
+            let affine: Vec<(T, T, T, T)> = cashflows
+                .iter()
+                .map(|cf| {
+                    let b = self.b_factor(expiry, cf.payment_time);
+                    let a = (cf.discount / pe)
+                        * (f_exp * b - T::from_f64(0.5) * self.sigma * self.sigma * b * b * var_r)
+                            .exp();
+                    (cf.amount, a, b, cf.discount)
+                })
+                .collect();
+            let f = |r: T| {
+                let mut sum = T::zero();
+                for &(ci, a, b, _) in &affine {
+                    sum += ci * a * (-b * r).exp();
+                }
+                sum - T::one()
+            };
+            let derivatives = |r: f64| {
+                let mut fx = T::zero();
+                let mut fxx = 0.0;
+                for &(ci, a, b, _) in &affine {
+                    let discounted = ci * a * (-b * T::from_f64(r)).exp();
+                    fx -= discounted * b;
+                    fxx += discounted.val() * b.val() * b.val();
+                }
+                (fx, fxx)
+            };
+            let f_val = |r: f64| -> f64 {
+                affine
+                    .iter()
+                    .map(|&(ci, a, b, _)| ci.val() * a.val() * (-b.val() * r).exp())
+                    .sum::<f64>()
+                    - 1.0
+            };
+            let r0 = if f_exp.val().is_finite() {
+                f_exp.val()
+            } else {
+                0.0
+            };
+            let sigma_r = (self.sigma.val().abs() * sqrt_var_r.val().abs()).max(1e-3);
+            let max_span = (56.0 * sigma_r).max(10.0);
+            let y0 = f_val(r0);
+            if !y0.is_finite() {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            let rstar = if y0 == 0.0 {
+                ql_math::brent_solve_ad_analytic(f, derivatives, r0, r0, 1e-12, 200)?
+            } else {
+                let mut step = sigma_r.max(0.05);
+                let mut bracket = None;
+                let mut lo_prev = r0;
+                let mut hi_prev = r0;
+                let mut y_lo_prev = y0;
+                let mut y_hi_prev = y0;
+                while step <= max_span {
+                    let hi = r0 + step;
+                    let y_hi = f_val(hi);
+                    if y_hi.is_finite() && y_hi * y_hi_prev <= 0.0 {
+                        bracket = Some((hi_prev, hi));
+                        break;
+                    }
+                    let lo = r0 - step;
+                    let y_lo = f_val(lo);
+                    if y_lo.is_finite() && y_lo * y_lo_prev <= 0.0 {
+                        bracket = Some((lo, lo_prev));
+                        break;
+                    }
+                    if y_hi.is_finite() {
+                        hi_prev = hi;
+                        y_hi_prev = y_hi;
+                    }
+                    if y_lo.is_finite() {
+                        lo_prev = lo;
+                        y_lo_prev = y_lo;
+                    }
+                    step *= 2.0;
+                }
+                let Some((lo, hi)) = bracket else {
+                    let bond_pv = cashflows
+                        .iter()
+                        .fold(T::zero(), |acc, cf| acc + cf.amount * cf.discount);
+                    if y0 > 0.0 && y_hi_prev > 0.0 && y_lo_prev > 0.0 {
+                        return Ok(if payer {
+                            T::zero()
+                        } else {
+                            (bond_pv - pe).max_val(T::zero())
+                        });
+                    }
+                    if y0 < 0.0 && y_hi_prev < 0.0 && y_lo_prev < 0.0 {
+                        return Ok(if payer {
+                            (pe - bond_pv).max_val(T::zero())
+                        } else {
+                            T::zero()
+                        });
+                    }
+                    return Err(MathError::NotBracketed);
+                };
+                ql_math::brent_solve_ad_analytic(f, derivatives, lo, hi, 1e-12, 200)?
+            };
+            let mut total = T::zero();
+            for &(ci, a, b, pm) in &affine {
+                let ki = a * (-b * rstar).exp();
+                let sigma_p = self.sigma * b * sqrt_var_r;
+                let option = zcb_option_from_factors(pe, pm, ki, sigma_p, !payer);
+                total += ci * option;
+            }
+            Ok(total)
+        })
     }
 }

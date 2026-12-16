@@ -424,26 +424,30 @@ pub fn kirk_spread_option<T: Real>(
     expiry: T,
     option_type: OptionType,
 ) -> T {
-    let den = f2 + strike;
-    let w = f2 / den;
-    let sig = (vol1 * vol1 + w * w * vol2 * vol2 - rho * w * vol1 * vol2 * 2.0)
+    let (g1, g2, k, v1, v2, opt) = if strike.val() < 0.0 {
+        let flipped = match option_type {
+            OptionType::Call => OptionType::Put,
+            OptionType::Put => OptionType::Call,
+        };
+        (f2, f1, -strike, vol2, vol1, flipped)
+    } else {
+        (f1, f2, strike, vol1, vol2, option_type)
+    };
+    let den = g2 + k;
+    let w = g2 / den;
+    let sig = (v1 * v1 + w * w * v2 * v2 - rho * w * v1 * v2 * 2.0)
         .max_val(T::zero())
         .sqrt();
     if sig.val() <= 1e-14 || expiry.val() <= 0.0 {
         return (-rate * expiry).exp()
-            * (if option_type.is_call() {
-                f1 - den
-            } else {
-                den - f1
-            })
-            .max_val(T::zero());
+            * (if opt.is_call() { g1 - den } else { den - g1 }).max_val(T::zero());
     }
     let st = sig * expiry.sqrt();
-    let d1 = (f1 / den).ln() / st + st * 0.5;
+    let d1 = (g1 / den).ln() / st + st * 0.5;
     let d2 = d1 - st;
-    let s = if option_type.is_call() { 1.0 } else { -1.0 };
+    let s = if opt.is_call() { 1.0 } else { -1.0 };
     let s_t = T::from_f64(s);
-    (-rate * expiry).exp() * s_t * (f1 * (s_t * d1).norm_cdf() - den * (s_t * d2).norm_cdf())
+    (-rate * expiry).exp() * s_t * (g1 * (s_t * d1).norm_cdf() - den * (s_t * d2).norm_cdf())
 }
 #[allow(clippy::too_many_arguments)]
 pub fn spark_spread_option<T: Real>(
@@ -510,7 +514,7 @@ pub fn price_three_leg_spread_option<T: Real>(s: &ThreeLegSpreadOptionSpec<T>) -
     let in_a = [
         legs[0].0.val() >= 0.0,
         legs[1].0.val() >= 0.0,
-        s.weight3.val() >= -1e-4,
+        legs[2].0.val() >= 0.0,
     ];
     let mut a = if s.strike.val() < 0.0 {
         -s.strike

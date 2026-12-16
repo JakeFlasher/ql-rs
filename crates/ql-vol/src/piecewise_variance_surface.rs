@@ -3,7 +3,7 @@
 //! Builds arbitrage-free per-expiry volatility smiles on dated or timed grids and interpolates
 //! total Black variance $w(T, y)$ linearly in expiry $T$ along forward log-moneyness
 //! $y = \ln(K / F(T))$, verifying static butterfly convexity and calendar variance monotonicity
-//! $\partial w / \partial T \ge 0$ while preserving `f64`, `Dual`, and `Dual2` sensitivities.
+//! $\partial w / \partial T \ge 0$ while preserving `f64`, `Dual`, `Dual2`, and `TapeVar` sensitivities.
 //!
 //! Reference: QuantLib `ql/termstructures/volatility/equityfx/piecewiseblackvariancesurface.{hpp,cpp}`
 //! and Jim Gatheral & Antoine Jacquier (2014), *"Arbitrage-Free SVI Volatility Surfaces"*.
@@ -940,6 +940,11 @@ impl<T: Real> PiecewiseBlackVarianceSurface<T> {
             return Ok(w0 / self.times[0]);
         }
         if t.val() >= self.times[m - 1].val() {
+            if !self.config.allow_extrapolation && t.val() > self.times[m - 1].val() + 1e-12 {
+                return Err(PiecewiseSurfaceError::InvalidInput(
+                    "query time exceeds max_time with extrapolation disabled",
+                ));
+            }
             let wn =
                 self.slices[m - 1].variance_at_log_moneyness(y, self.config.allow_extrapolation)?;
             return Ok(wn / self.times[m - 1]);

@@ -134,7 +134,7 @@ fn project_levels<T: Real>(
             factors[i] = factors[i] * (1.0 + PAD);
             let floor = slices[i - 1].theta * factors[i] * (1.0 + 2.0 * PAD);
             slices[i].theta = slices[i].theta.max_val(floor);
-            if !slices[i].theta.val().is_finite() {
+            if !slices[i].theta.all_lanes_finite() {
                 return Err(GlobalEssviMotError::NonFinite);
             }
         }

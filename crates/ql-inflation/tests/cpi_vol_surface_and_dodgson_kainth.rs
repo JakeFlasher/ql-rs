@@ -2106,3 +2106,766 @@ fn cpi_vol_surface_zero_vol_off_atm_and_dk_forward_starting_zero_vol_atm_vega() 
     let mut tape = guard.stop().unwrap();
     tape.clear();
 }
+
+#[test]
+fn surface_preserves_flat_maturity_and_distinct_same_vol_end_coupons_and_dk_straddling_linear() {
+    use ql_inflation::{CpiMonthDeviation, CpiMonthQuote};
+
+    // Flat maturity preserved on DatedCpiOption (no day-1 truncation or spurious OutsideDomain)
+    let as_of = d(2024, 6, 25);
+    let dc = DayCounter::Act365Fixed;
+    let idx = MonthlyCpiIndex::us_cpi();
+    let hist_obs: Vec<(Date, f64)> = (1..=5).map(|m| (d(2024, m, 1), 100.0)).collect();
+    let history = MonthlyCpiHistory::try_new(&idx, hist_obs).unwrap();
+    let discount = FlatForwardCurve::with_day_counter(as_of, 0.03, dc.clone());
+    let zc = MonthlyZeroInflationCurve::new(
+        MonthlyZeroTerms {
+            reference_date: as_of,
+            base_month: d(2024, 3, 1),
+            base_cpi: 100.0,
+            clock: dc.clone(),
+            seasonality: None,
+            extrapolation: MonthlyZeroExtrapolation::Flat,
+        },
+        vec![d(2024, 3, 1), d(2025, 3, 1), d(2027, 3, 1)],
+        vec![0.025, 0.025, 0.025],
+    )
+    .unwrap();
+    let basis = CpiVolBasis {
+        reference_date: as_of,
+        start_date: as_of,
+        index: idx.clone(),
+        lag_months: 3,
+        interpolation: CpiInterpolation::Flat,
+        clock: dc.clone(),
+    };
+    let quotes = vec![
+        QuotedCpiVolPoint {
+            maturity_date: d(2025, 6, 25),
+            payment_date: d(2025, 6, 25),
+            annual_strike: -0.05,
+            vol: 0.15,
+        },
+        QuotedCpiVolPoint {
+            maturity_date: d(2025, 6, 25),
+            payment_date: d(2025, 6, 25),
+            annual_strike: 0.10,
+            vol: 0.15,
+        },
+        QuotedCpiVolPoint {
+            maturity_date: d(2027, 6, 25),
+            payment_date: d(2027, 6, 25),
+            annual_strike: -0.05,
+            vol: 0.15,
+        },
+        QuotedCpiVolPoint {
+            maturity_date: d(2027, 6, 25),
+            payment_date: d(2027, 6, 25),
+            annual_strike: 0.10,
+            vol: 0.15,
+        },
+    ];
+    let config = CpiVolSurfaceConfig {
+        smile_interpolation: CpiVolSmileInterpolation::Linear,
+        flat_extrapolate_time: false,
+        flat_extrapolate_strike: true,
+    };
+    let surface = CpiCapFloorTermVolSurface::from_quoted_grid(
+        basis,
+        CpiVolType::black(),
+        config,
+        &quotes,
+        &history,
+        &zc,
+        None,
+    )
+    .unwrap();
+    let eng = SurfaceCpiCapFloorEngine::new(&surface);
+
+    // 1Y option with maturity = 2025-06-25, payment = 2025-06-27 (not exact slice payment)
+    let opt_1y = DatedCpiOption::new(
+        idx.clone(),
+        DatedCpiOptionTerms {
+            start: as_of,
+            maturity: d(2025, 6, 25),
+            payment: d(2025, 6, 27),
+            accrual_clock: dc.clone(),
+            lag_months: 3,
+            interpolation: CpiInterpolation::Flat,
+            base: CpiOptionBase::KnownStart,
+            annual_strike: 0.025,
+            notional: 1_000_000.0,
+            is_cap: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(opt_1y.maturity(), d(2025, 6, 25));
+    let v_1y = eng
+        .price_cpi_option(
+            &opt_1y,
+            as_of,
+            &history,
+            &zc,
+            None,
+            &discount,
+            &dc,
+            SwapValuationDates::at(as_of),
+        )
+        .unwrap();
+    assert!(v_1y.npv > 0.0 && v_1y.npv.is_finite());
+
+    // 2Y cap matches exact 2.0Y expiry (no day-1 truncation)
+    let opt_2y = DatedCpiOption::new(
+        idx.clone(),
+        DatedCpiOptionTerms {
+            start: as_of,
+            maturity: d(2026, 6, 25),
+            payment: d(2026, 6, 25),
+            accrual_clock: dc.clone(),
+            lag_months: 3,
+            interpolation: CpiInterpolation::Flat,
+            base: CpiOptionBase::KnownStart,
+            annual_strike: 0.025,
+            notional: 1_000_000.0,
+            is_cap: true,
+        },
+    )
+    .unwrap();
+    let v_2y = eng
+        .price_cpi_option(
+            &opt_2y,
+            as_of,
+            &history,
+            &zc,
+            None,
+            &discount,
+            &dc,
+            SwapValuationDates::at(as_of),
+        )
+        .unwrap();
+    let exp_2y = dc.year_fraction(as_of, d(2026, 6, 25), None, None);
+    let exact_2y = opt_2y
+        .price(
+            &history,
+            as_of,
+            SwapValuationDates::at(as_of),
+            &discount,
+            &dc,
+            0.0,
+            |m| {
+                let fwd = zc.monthly_level(m).unwrap();
+                Ok(CpiMonthQuote {
+                    forward: fwd,
+                    deviation: CpiMonthDeviation::Black(0.15 * exp_2y.sqrt()),
+                })
+            },
+        )
+        .unwrap();
+    near(v_2y.npv, exact_2y.npv, 1e-8);
+
+    // Two Flat coupons sharing the same vol_end_date keep their own (accrual_end, cpn_base)
+    let c0 = CappedFlooredCpiCoupon::new(
+        DatedCpiCoupon::new(
+            &idx,
+            DatedCpiCouponTerms {
+                payment_date: d(2026, 6, 2),
+                accrual_start: d(2025, 6, 2),
+                accrual_end: d(2026, 6, 2),
+                reference_start: None,
+                reference_end: None,
+                ex_coupon_date: None,
+                day_counter: dc.clone(),
+                lag_months: 3,
+                interpolation: CpiInterpolation::Flat,
+                base: CpiCouponBase::FixedBase(100.0),
+                notional: 1_000_000.0,
+                real_rate: 1.0,
+                gearing: 1.0,
+                spread: 0.0,
+            },
+        )
+        .unwrap(),
+        Some(1.05),
+        Some(0.95),
+        CpiCouponStrikeMode::IndexRatio,
+    )
+    .unwrap();
+    let c1 = CappedFlooredCpiCoupon::new(
+        DatedCpiCoupon::new(
+            &idx,
+            DatedCpiCouponTerms {
+                payment_date: d(2026, 6, 30),
+                accrual_start: d(2025, 6, 30),
+                accrual_end: d(2026, 6, 30),
+                reference_start: None,
+                reference_end: None,
+                ex_coupon_date: None,
+                day_counter: dc.clone(),
+                lag_months: 3,
+                interpolation: CpiInterpolation::Flat,
+                base: CpiCouponBase::FixedBase(120.0),
+                notional: 1_000_000.0,
+                real_rate: 1.0,
+                gearing: 1.0,
+                spread: 0.0,
+            },
+        )
+        .unwrap(),
+        Some(1.05),
+        Some(0.95),
+        CpiCouponStrikeMode::IndexRatio,
+    )
+    .unwrap();
+    let s0 = eng
+        .price_capped_floored_coupon(
+            &c0,
+            as_of,
+            &history,
+            &zc,
+            None,
+            &discount,
+            &dc,
+            SwapValuationDates::at(as_of),
+        )
+        .unwrap();
+    let s1 = eng
+        .price_capped_floored_coupon(
+            &c1,
+            as_of,
+            &history,
+            &zc,
+            None,
+            &discount,
+            &dc,
+            SwapValuationDates::at(as_of),
+        )
+        .unwrap();
+    let leg = DatedCpiLeg::from_coupons(idx.clone(), vec![c0, c1]).unwrap();
+    let leg_val = eng
+        .price_cpi_leg(
+            &leg,
+            as_of,
+            &history,
+            &zc,
+            None,
+            &discount,
+            &dc,
+            SwapValuationDates::at(as_of),
+        )
+        .unwrap();
+    near(leg_val.coupons[0].npv, s0.npv, 1e-10);
+    near(leg_val.coupons[1].npv, s1.npv, 1e-10);
+    let stripped = leg.stripped();
+    let stripped_val = eng
+        .price_stripped_cpi_leg(
+            &stripped,
+            as_of,
+            &history,
+            &zc,
+            None,
+            &discount,
+            &dc,
+            SwapValuationDates::at(as_of),
+        )
+        .unwrap();
+    near(stripped_val.coupons[0].npv, s0.npv - s0.vanilla_npv, 1e-10);
+    near(stripped_val.coupons[1].npv, s1.npv - s1.vanilla_npv, 1e-10);
+
+    // AnalyticDkCpiCapFloorEngine exact shifted-lognormal decomposition for straddling Linear
+    let as_of_h2 = d(2024, 6, 15);
+    let hist_h2 = MonthlyCpiHistory::try_new(
+        &idx,
+        vec![
+            (d(2024, 3, 1), 100.0),
+            (d(2024, 4, 1), 100.0),
+            (d(2024, 5, 1), 100.0),
+        ],
+    )
+    .unwrap();
+    let zc_h2 = MonthlyZeroInflationCurve::new(
+        MonthlyZeroTerms {
+            reference_date: as_of_h2,
+            base_month: d(2024, 3, 1),
+            base_cpi: 100.0,
+            clock: dc.clone(),
+            seasonality: None,
+            extrapolation: MonthlyZeroExtrapolation::Flat,
+        },
+        vec![d(2024, 3, 1), d(2025, 3, 1)],
+        vec![0.0, 0.0],
+    )
+    .unwrap();
+    let disc_h2 = FlatForwardCurve::with_day_counter(as_of_h2, 0.0, dc.clone());
+    let dk_h2 = DodgsonKainthModel::new(DodgsonKainthParams {
+        reference_date: as_of_h2,
+        clock: dc.clone(),
+        nominal: DkNominalParam::hull_white_constant(0.0, 0.01),
+        step_dates: Vec::new(),
+        alphas_i: vec![0.40],
+        kappa_i: 0.0,
+        rho_nominal_inflation: 0.0,
+    })
+    .unwrap();
+    let dk_eng = AnalyticDkCpiCapFloorEngine::new(&dk_h2);
+    let mat_h2 = d(2024, 8, 16);
+    let pay_h2 = d(2024, 9, 1);
+    let straddle_cap = DatedCpiOption::new(
+        idx.clone(),
+        DatedCpiOptionTerms {
+            start: as_of_h2,
+            maturity: mat_h2,
+            payment: pay_h2,
+            accrual_clock: dc.clone(),
+            lag_months: 3,
+            interpolation: CpiInterpolation::Linear,
+            base: CpiOptionBase::Explicit(100.0),
+            annual_strike: 0.0,
+            notional: 1_000_000.0,
+            is_cap: true,
+        },
+    )
+    .unwrap();
+    let dk_cap_val = dk_eng
+        .price_cpi_option(
+            &straddle_cap,
+            as_of_h2,
+            &hist_h2,
+            &zc_h2,
+            None,
+            &disc_h2,
+            &dc,
+            SwapValuationDates::at(as_of_h2),
+        )
+        .unwrap();
+    let t_pay_h2 = dc.year_fraction(as_of_h2, pay_h2, None, None);
+    let t2_h2 = dc
+        .year_fraction(as_of_h2, d(2024, 9, 1), None, None)
+        .min(t_pay_h2);
+    let std_m2 = dk_h2.cpi_variance(0.0, t2_h2, t_pay_h2).unwrap().sqrt();
+    let exact_straddle = straddle_cap
+        .price(
+            &hist_h2,
+            as_of_h2,
+            SwapValuationDates::at(as_of_h2),
+            &disc_h2,
+            &dc,
+            0.0,
+            |m| {
+                let fwd = zc_h2.monthly_level(m).unwrap();
+                Ok(CpiMonthQuote {
+                    forward: fwd,
+                    deviation: CpiMonthDeviation::Black(std_m2),
+                })
+            },
+        )
+        .unwrap();
+    near(dk_cap_val.npv, exact_straddle.npv, 1e-8);
+
+    // Floor struck below deterministic fixed_part = (1 - 15/31) * 100 / 100 = 16/31 ≈ 0.5161 must be exact 0.0
+    let low_floor = DatedForwardCpiCapFloor::new(
+        idx,
+        DatedForwardCpiCapFloorTerms {
+            start: as_of_h2,
+            maturity: mat_h2,
+            payment: pay_h2,
+            accrual_clock: dc.clone(),
+            lag_months: 3,
+            interpolation: CpiInterpolation::Linear,
+            base: CpiForwardBase::ExplicitBase(100.0),
+            strike: CpiRatioStrike::DirectRatio(0.45),
+            notional: 1_000_000.0,
+            is_cap: false,
+        },
+    )
+    .unwrap();
+    let floor_val = dk_eng
+        .price_forward_cpi_option(
+            &low_floor,
+            as_of_h2,
+            &hist_h2,
+            &zc_h2,
+            None,
+            &disc_h2,
+            &dc,
+            SwapValuationDates::at(as_of_h2),
+        )
+        .unwrap();
+    assert_eq!(floor_val.npv, 0.0);
+}
+
+#[test]
+fn dk_calibrates_straddling_and_fractional_day_linear_cpi_caps_in_f64_and_dual2() {
+    let as_of = d(2024, 6, 15);
+    let dc = DayCounter::Act365Fixed;
+    let idx = MonthlyCpiIndex::us_cpi();
+    let history = MonthlyCpiHistory::try_new(
+        &idx,
+        vec![
+            (d(2024, 3, 1), 100.0),
+            (d(2024, 4, 1), 100.0),
+            (d(2024, 5, 1), 100.0),
+        ],
+    )
+    .unwrap();
+    let discount_f64 = FlatForwardCurve::with_day_counter(as_of, 0.03, dc.clone());
+    let discount_d2 =
+        FlatForwardCurve::with_day_counter(as_of, Dual::<2>::from_value(0.03), dc.clone());
+    let val_dates = SwapValuationDates::at(as_of);
+
+    // 1. Straddling Linear pillar 0 (2024-05 historical, 2024-06 stochastic) + later Linear pillar 1.
+    let zc_strad_f64 = MonthlyZeroInflationCurve::new(
+        MonthlyZeroTerms {
+            reference_date: as_of,
+            base_month: d(2024, 3, 1),
+            base_cpi: 100.0,
+            clock: dc.clone(),
+            seasonality: None,
+            extrapolation: MonthlyZeroExtrapolation::Flat,
+        },
+        vec![d(2024, 3, 1), d(2025, 3, 1), d(2027, 3, 1)],
+        vec![0.02, 0.02, 0.02],
+    )
+    .unwrap();
+    let zc_strad_d2 = MonthlyZeroInflationCurve::new(
+        MonthlyZeroTerms {
+            reference_date: as_of,
+            base_month: d(2024, 3, 1),
+            base_cpi: 100.0,
+            clock: dc.clone(),
+            seasonality: None,
+            extrapolation: MonthlyZeroExtrapolation::Flat,
+        },
+        vec![d(2024, 3, 1), d(2025, 3, 1), d(2027, 3, 1)],
+        vec![Dual::<2>::from_value(0.02); 3],
+    )
+    .unwrap();
+
+    let true_strad = DodgsonKainthModel::new(DodgsonKainthParams {
+        reference_date: as_of,
+        clock: dc.clone(),
+        nominal: DkNominalParam::hull_white_constant(0.03, 0.01),
+        step_dates: vec![d(2024, 9, 1)],
+        alphas_i: vec![0.18, 0.24],
+        kappa_i: 0.05,
+        rho_nominal_inflation: -0.15,
+    })
+    .unwrap();
+    let true_eng = AnalyticDkCpiCapFloorEngine::new(&true_strad);
+
+    let make_opt = |mat: Date, pay: Date, strike: f64| {
+        DatedCpiOption::new(
+            idx.clone(),
+            DatedCpiOptionTerms {
+                start: as_of,
+                maturity: mat,
+                payment: pay,
+                accrual_clock: dc.clone(),
+                lag_months: 3,
+                interpolation: CpiInterpolation::Linear,
+                base: CpiOptionBase::Explicit(100.0),
+                annual_strike: strike,
+                notional: 1_000_000.0,
+                is_cap: true,
+            },
+        )
+        .unwrap()
+    };
+    let make_opt_d2 = |mat: Date, pay: Date, strike: f64| {
+        DatedCpiOption::new(
+            idx.clone(),
+            DatedCpiOptionTerms {
+                start: as_of,
+                maturity: mat,
+                payment: pay,
+                accrual_clock: dc.clone(),
+                lag_months: 3,
+                interpolation: CpiInterpolation::Linear,
+                base: CpiOptionBase::Explicit(Dual::<2>::from_value(100.0)),
+                annual_strike: Dual::<2>::from_value(strike),
+                notional: Dual::<2>::from_value(1_000_000.0),
+                is_cap: true,
+            },
+        )
+        .unwrap()
+    };
+    let s_opt0 = make_opt(d(2024, 8, 16), d(2024, 9, 1), 0.01);
+    let s_opt1 = make_opt(d(2025, 8, 16), d(2025, 9, 1), 0.02);
+    let sp0 = true_eng
+        .price_cpi_option(
+            &s_opt0,
+            as_of,
+            &history,
+            &zc_strad_f64,
+            None,
+            &discount_f64,
+            &dc,
+            val_dates,
+        )
+        .unwrap()
+        .npv;
+    let sp1 = true_eng
+        .price_cpi_option(
+            &s_opt1,
+            as_of,
+            &history,
+            &zc_strad_f64,
+            None,
+            &discount_f64,
+            &dc,
+            val_dates,
+        )
+        .unwrap()
+        .npv;
+
+    let cal_strad_f64 = |q0: f64, q1: f64| {
+        DodgsonKainthModel::calibrate_cpi_capfloors(
+            as_of,
+            dc.clone(),
+            DkNominalParam::hull_white_constant(0.03, 0.01),
+            0.05,
+            -0.15,
+            &[
+                DkCpiCalibrationInstrument {
+                    option: s_opt0.clone(),
+                    quote: DkCpiMarketQuote::Premium(q0),
+                },
+                DkCpiCalibrationInstrument {
+                    option: s_opt1.clone(),
+                    quote: DkCpiMarketQuote::Premium(q1),
+                },
+            ],
+            &history,
+            &zc_strad_f64,
+            None,
+            &discount_f64,
+            &dc,
+            val_dates,
+        )
+        .unwrap()
+    };
+    let m_strad = cal_strad_f64(sp0, sp1);
+    assert_eq!(m_strad.step_dates(), &[d(2024, 9, 1)]);
+    near(m_strad.alphas_i()[0], 0.18, 1e-10);
+    near(m_strad.alphas_i()[1], 0.24, 1e-10);
+
+    // TotalVariance quote on the straddling Linear pillar also recovers exact alphas.
+    let t_pay0 = dc.year_fraction(as_of, d(2024, 9, 1), None, None);
+    let t_pay1 = dc.year_fraction(as_of, d(2025, 9, 1), None, None);
+    let t_obs1 = dc.year_fraction(as_of, d(2025, 8, 16), None, None);
+    let v0 = true_strad.cpi_variance(0.0, t_pay0, t_pay0).unwrap();
+    let v1 = true_strad.cpi_variance(0.0, t_obs1, t_pay1).unwrap();
+    let m_strad_var = DodgsonKainthModel::calibrate_cpi_capfloors(
+        as_of,
+        dc.clone(),
+        DkNominalParam::hull_white_constant(0.03, 0.01),
+        0.05,
+        -0.15,
+        &[
+            DkCpiCalibrationInstrument {
+                option: s_opt0.clone(),
+                quote: DkCpiMarketQuote::TotalVariance(v0),
+            },
+            DkCpiCalibrationInstrument {
+                option: s_opt1.clone(),
+                quote: DkCpiMarketQuote::TotalVariance(v1),
+            },
+        ],
+        &history,
+        &zc_strad_f64,
+        None,
+        &discount_f64,
+        &dc,
+        val_dates,
+    )
+    .unwrap();
+    near(m_strad_var.alphas_i()[0], 0.18, 1e-10);
+    near(m_strad_var.alphas_i()[1], 0.24, 1e-10);
+
+    let m_strad_d2 = DodgsonKainthModel::calibrate_cpi_capfloors(
+        as_of,
+        dc.clone(),
+        DkNominalParam::hull_white_constant(
+            Dual::<2>::from_value(0.03),
+            Dual::<2>::from_value(0.01),
+        ),
+        Dual::<2>::from_value(0.05),
+        Dual::<2>::from_value(-0.15),
+        &[
+            DkCpiCalibrationInstrument {
+                option: make_opt_d2(d(2024, 8, 16), d(2024, 9, 1), 0.01),
+                quote: DkCpiMarketQuote::Premium(Dual::<2>::variable(sp0, 0)),
+            },
+            DkCpiCalibrationInstrument {
+                option: make_opt_d2(d(2025, 8, 16), d(2025, 9, 1), 0.02),
+                quote: DkCpiMarketQuote::Premium(Dual::<2>::variable(sp1, 1)),
+            },
+        ],
+        &history,
+        &zc_strad_d2,
+        None,
+        &discount_d2,
+        &dc,
+        val_dates,
+    )
+    .unwrap();
+    let hp = 1e-2;
+    let m_p0_up = cal_strad_f64(sp0 + hp, sp1);
+    let m_p0_dn = cal_strad_f64(sp0 - hp, sp1);
+    let m_p1_up = cal_strad_f64(sp0, sp1 + hp);
+    let m_p1_dn = cal_strad_f64(sp0, sp1 - hp);
+    for row in 0..2 {
+        let fd0 = (m_p0_up.alphas_i()[row] - m_p0_dn.alphas_i()[row]) / (2.0 * hp);
+        let fd1 = (m_p1_up.alphas_i()[row] - m_p1_dn.alphas_i()[row]) / (2.0 * hp);
+        near(m_strad_d2.alphas_i()[row].d[0], fd0, 1e-7);
+        near(m_strad_d2.alphas_i()[row].d[1], fd1, 1e-7);
+    }
+    assert!(m_strad_d2.alphas_i()[0].d[1].abs() < 1e-14);
+
+    // 2. Non-straddling fractional-day Linear (3M curve lag vs 2M option lag: w = 10/31 on 28-day Feb -> 9.032d).
+    let make_opt_2m = |mat: Date, pay: Date, strike: f64| {
+        DatedCpiOption::new(
+            idx.clone(),
+            DatedCpiOptionTerms {
+                start: as_of,
+                maturity: mat,
+                payment: pay,
+                accrual_clock: dc.clone(),
+                lag_months: 2,
+                interpolation: CpiInterpolation::Linear,
+                base: CpiOptionBase::Explicit(100.0),
+                annual_strike: strike,
+                notional: 1_000_000.0,
+                is_cap: true,
+            },
+        )
+        .unwrap()
+    };
+    let make_opt_2m_d2 = |mat: Date, pay: Date, strike: f64| {
+        DatedCpiOption::new(
+            idx.clone(),
+            DatedCpiOptionTerms {
+                start: as_of,
+                maturity: mat,
+                payment: pay,
+                accrual_clock: dc.clone(),
+                lag_months: 2,
+                interpolation: CpiInterpolation::Linear,
+                base: CpiOptionBase::Explicit(Dual::<2>::from_value(100.0)),
+                annual_strike: Dual::<2>::from_value(strike),
+                notional: Dual::<2>::from_value(1_000_000.0),
+                is_cap: true,
+            },
+        )
+        .unwrap()
+    };
+
+    let f_opt0 = make_opt_2m(d(2025, 1, 11), d(2025, 3, 1), 0.02);
+    let f_opt1 = make_opt_2m(d(2026, 1, 11), d(2026, 3, 1), 0.02);
+    let true_frac = DodgsonKainthModel::new(DodgsonKainthParams {
+        reference_date: as_of,
+        clock: dc.clone(),
+        nominal: DkNominalParam::hull_white_constant(0.03, 0.01),
+        step_dates: vec![d(2025, 2, 11)],
+        alphas_i: vec![0.15, 0.28],
+        kappa_i: 0.04,
+        rho_nominal_inflation: -0.10,
+    })
+    .unwrap();
+    let frac_eng = AnalyticDkCpiCapFloorEngine::new(&true_frac);
+    let fp0 = frac_eng
+        .price_cpi_option(
+            &f_opt0,
+            as_of,
+            &history,
+            &zc_strad_f64,
+            None,
+            &discount_f64,
+            &dc,
+            val_dates,
+        )
+        .unwrap()
+        .npv;
+    let fp1 = frac_eng
+        .price_cpi_option(
+            &f_opt1,
+            as_of,
+            &history,
+            &zc_strad_f64,
+            None,
+            &discount_f64,
+            &dc,
+            val_dates,
+        )
+        .unwrap()
+        .npv;
+
+    let cal_frac_f64 = |q0: f64, q1: f64| {
+        DodgsonKainthModel::calibrate_cpi_capfloors(
+            as_of,
+            dc.clone(),
+            DkNominalParam::hull_white_constant(0.03, 0.01),
+            0.04,
+            -0.10,
+            &[
+                DkCpiCalibrationInstrument {
+                    option: f_opt0.clone(),
+                    quote: DkCpiMarketQuote::Premium(q0),
+                },
+                DkCpiCalibrationInstrument {
+                    option: f_opt1.clone(),
+                    quote: DkCpiMarketQuote::Premium(q1),
+                },
+            ],
+            &history,
+            &zc_strad_f64,
+            None,
+            &discount_f64,
+            &dc,
+            val_dates,
+        )
+        .unwrap()
+    };
+    let m_frac = cal_frac_f64(fp0, fp1);
+    assert_eq!(m_frac.step_dates(), &[d(2025, 2, 11)]);
+    near(m_frac.alphas_i()[0], 0.15, 1e-10);
+    near(m_frac.alphas_i()[1], 0.28, 1e-10);
+
+    let m_frac_d2 = DodgsonKainthModel::calibrate_cpi_capfloors(
+        as_of,
+        dc.clone(),
+        DkNominalParam::hull_white_constant(
+            Dual::<2>::from_value(0.03),
+            Dual::<2>::from_value(0.01),
+        ),
+        Dual::<2>::from_value(0.04),
+        Dual::<2>::from_value(-0.10),
+        &[
+            DkCpiCalibrationInstrument {
+                option: make_opt_2m_d2(d(2025, 1, 11), d(2025, 3, 1), 0.02),
+                quote: DkCpiMarketQuote::Premium(Dual::<2>::variable(fp0, 0)),
+            },
+            DkCpiCalibrationInstrument {
+                option: make_opt_2m_d2(d(2026, 1, 11), d(2026, 3, 1), 0.02),
+                quote: DkCpiMarketQuote::Premium(Dual::<2>::variable(fp1, 1)),
+            },
+        ],
+        &history,
+        &zc_strad_d2,
+        None,
+        &discount_d2,
+        &dc,
+        val_dates,
+    )
+    .unwrap();
+    let mf_p0_up = cal_frac_f64(fp0 + hp, fp1);
+    let mf_p0_dn = cal_frac_f64(fp0 - hp, fp1);
+    let mf_p1_up = cal_frac_f64(fp0, fp1 + hp);
+    let mf_p1_dn = cal_frac_f64(fp0, fp1 - hp);
+    for row in 0..2 {
+        let fd0 = (mf_p0_up.alphas_i()[row] - mf_p0_dn.alphas_i()[row]) / (2.0 * hp);
+        let fd1 = (mf_p1_up.alphas_i()[row] - mf_p1_dn.alphas_i()[row]) / (2.0 * hp);
+        near(m_frac_d2.alphas_i()[row].d[0], fd0, 1e-7);
+        near(m_frac_d2.alphas_i()[row].d[1], fd1, 1e-7);
+    }
+    assert!(m_frac_d2.alphas_i()[0].d[1].abs() < 1e-14);
+}

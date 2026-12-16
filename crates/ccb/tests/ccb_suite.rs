@@ -6214,7 +6214,20 @@ fn accrued_interest_is_zero_at_period_end_and_scales_to_price_points() {
     let at_end = ccb::accrued_interest(&coupon, coupon.accrual_end, 500.0);
     assert_eq!(at_end.amount, 0.0);
     let mid = ccb::accrued_interest(&coupon, Date::from_ymd(2024, 4, 1).expect("date"), 500.0);
-    assert!((mid.dirty_price - mid.amount / 500.0 * 100.0).abs() < 1e-12);
+    assert_eq!(mid.clean_price, 0.0);
+    assert!((mid.dirty_price - mid.clean_price - mid.amount / 500.0 * 100.0).abs() < 1e-12);
+    let mid_30_360 = ccb::accrued_interest_with_day_counter(
+        &coupon,
+        Date::from_ymd(2024, 4, 1).expect("date"),
+        500.0,
+        &ql_time::DayCounter::Thirty360(ql_time::Thirty360Convention::European),
+    );
+    assert!((mid_30_360.fraction - 0.5).abs() < 1e-12);
+    assert_eq!(mid_30_360.clean_price, 0.0);
+    assert!(
+        (mid_30_360.dirty_price - mid_30_360.clean_price - mid_30_360.amount / 500.0 * 100.0).abs()
+            < 1e-12
+    );
 }
 
 #[test]

@@ -2506,3 +2506,51 @@ fn gaussian_copula_sabr_ift_dual2_and_butterfly_arbitrage_regressions() {
         );
     }
 }
+
+#[test]
+fn suo_wang_dual_primal_matches_f64_at_zero_curvature() {
+    use ql_ad::Dual;
+    let eng = SuoWangDoubleBarrierEngine::new(2);
+    for option_type in [OptionType::Call, OptionType::Put] {
+        let f64_rep = eng
+            .evaluate(&SuoWangDoubleBarrierSpec {
+                option_type,
+                barrier_type: DoubleBarrierType::KnockOut,
+                spot: 100.0,
+                strike: 100.0,
+                barrier_lo: 95.0,
+                barrier_hi: 105.0,
+                delta1: 0.0,
+                delta2: 0.0,
+                rebate: 0.0,
+                rate: 0.05,
+                div_yield: 0.02,
+                vol: 0.35,
+                expiry: 1.0,
+            })
+            .unwrap();
+        let dual_rep = eng
+            .evaluate(&SuoWangDoubleBarrierSpec {
+                option_type,
+                barrier_type: DoubleBarrierType::KnockOut,
+                spot: Dual::<1>::from_value(100.0),
+                strike: Dual::from_value(100.0),
+                barrier_lo: Dual::from_value(95.0),
+                barrier_hi: Dual::from_value(105.0),
+                delta1: Dual::<1>::variable(0.0, 0),
+                delta2: Dual::from_value(0.0),
+                rebate: Dual::from_value(0.0),
+                rate: Dual::from_value(0.05),
+                div_yield: Dual::from_value(0.02),
+                vol: Dual::from_value(0.35),
+                expiry: Dual::from_value(1.0),
+            })
+            .unwrap();
+        assert_close(
+            dual_rep.price.val,
+            f64_rep.price,
+            1e-13,
+            &format!("SuoWang Dual.val vs f64 at delta1=delta2=0 ({option_type:?})"),
+        );
+    }
+}

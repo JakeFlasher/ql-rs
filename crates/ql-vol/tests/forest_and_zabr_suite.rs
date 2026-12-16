@@ -1242,3 +1242,67 @@ fn mc_rough_bergomi_implied_vols(
         })
         .collect()
 }
+
+#[test]
+fn forest_magic_strike_and_zabr_rollback_arena_tape_on_err() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+
+    let guard = TapeScope::guard();
+    let (alpha, beta, nu, rho, gamma, shift, fwd, exp, k_ok, k_bad) = TapeScope::with_active(|t| {
+        (
+            t.input(0.20),
+            t.input(0.5),
+            t.input(0.4),
+            t.input(-0.3),
+            t.input(1.0),
+            t.input(0.0),
+            t.input(100.0),
+            t.input(1.0),
+            t.input(100.0),
+            t.input(-1.0),
+        )
+    });
+    let before = TapeScope::with_active(|t| t.len());
+
+    let params = ZabrFullParams {
+        alpha,
+        beta,
+        nu,
+        rho,
+        gamma,
+        shift,
+    };
+    assert!(zabr_effective_local_vol(&params, fwd, &[k_ok, k_bad]).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    assert!(solve_zabr_dupire_smile(&params, fwd, exp, &[k_ok, k_bad], 25).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    assert!(solve_zabr_dupire_smile_steps(&params, fwd, exp, &[k_ok, k_bad], 25, 2).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let bad_power = TapeVar::from_f64(f64::NAN);
+    assert!(
+        solve_magic_strike_swap(
+            |k| alpha * alpha + k * TapeVar::zero(),
+            MagicSwapKind::PowerSwap(bad_power),
+            2,
+            0.04,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    assert!(
+        solve_magic_strike_swap_with_config(
+            |k: TapeVar<f64>| alpha * alpha + k * TapeVar::zero(),
+            MagicSwapKind::VarianceSwap,
+            0,
+            0.04,
+            &MagicSwapConfig::default(),
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

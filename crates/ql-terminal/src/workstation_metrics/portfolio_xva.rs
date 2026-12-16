@@ -42,7 +42,7 @@ impl DeskWorkstation {
         .val();
         let levy = cos_levy_price(
             &VarianceGamma {
-                sigma: m.eq_vol.max(1e-4),
+                sigma: m.eq_vol.clamp(1e-4, 3.0),
                 nu: 0.2,
                 theta: -0.1,
             },
@@ -55,29 +55,29 @@ impl DeskWorkstation {
             128,
         )
         .val();
-        let cg = evaluate_cgmy_fractional_fft_and_pide(&ql_levy::CgmyFractionalFftAndPideSpec {
-            spot: m.eq_spot,
-            strikes: vec![m.eq_spot],
-            risk_free_rate: r,
-            dividend_yield: 0.01,
-            expiry: 1.0,
-            process: CgmyProcess {
-                sigma: m.eq_vol.max(1e-4),
-                c: 0.5,
-                g: 5.0,
-                m: 5.0,
-                y: 0.7,
-            },
-            damping_alpha: 1.0,
-            fourier_step_eta: 0.1,
-            log_strike_step_lambda: 0.1,
-            small_jump_cutoff_eps: 1e-4,
-        })
-        .frft_call_prices
-        .first()
-        .copied()
-        .unwrap_or(0.0)
-        .val();
+        let cg =
+            try_evaluate_cgmy_fractional_fft_and_pide(&ql_levy::CgmyFractionalFftAndPideSpec {
+                spot: m.eq_spot,
+                strikes: vec![m.eq_spot],
+                risk_free_rate: r,
+                dividend_yield: 0.01,
+                expiry: 1.0,
+                process: CgmyProcess {
+                    sigma: m.eq_vol.clamp(1e-4, 3.0),
+                    c: 0.5,
+                    g: 5.0,
+                    m: 5.0,
+                    y: 0.7,
+                },
+                damping_alpha: 1.0,
+                fourier_step_eta: 0.1,
+                log_strike_step_lambda: 0.1,
+                small_jump_cutoff_eps: 1e-4,
+            })
+            .ok()
+            .and_then(|res| res.frft_call_prices.first().copied())
+            .unwrap_or(0.0)
+            .val();
         let mm = ql_portfolio::solve_gueant_lehalle_bounded_market_making(
             &ql_portfolio::GueantLehalleMarketMakingSpec {
                 max_inventory_q: 2,
@@ -460,16 +460,17 @@ impl DeskWorkstation {
         m: &MarketSnapshot,
         credit_bump: f64,
     ) -> f64 {
-        let rk = ql_curves::calibrate_filipovic_rkhs_smooth_yield_curve(
+        let rk_zero_rate = ql_curves::try_calibrate_filipovic_rkhs_smooth_yield_curve(
             &ql_curves::FilipovicRkhsYieldCurveSpec {
                 cashflow_times: vec![1.0, 2.0],
                 instrument_cashflow_matrix: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
-                instrument_dirty_prices: vec![m.ois_quotes[0], m.ois_quotes[1]],
+                instrument_dirty_prices: vec![m.ois_quotes[0].max(1e-4), m.ois_quotes[1].max(1e-4)],
                 decay_alpha: 1.0,
                 ridge_penalty_lambda: 1e-8,
                 query_times: vec![1.0, 2.0],
             },
-        );
+        )
+        .map_or(0.0, |r| r.query_zero_rates[0].val());
         let fmm = ql_rates::price_lyashenko_mercurio_fmm_caplet_and_swaption(
             &ql_rates::LyashenkoMercurioFmmSpec {
                 notional: 1.0,
@@ -649,7 +650,7 @@ impl DeskWorkstation {
                 dml_differential_weight_gamma: 1.0,
             },
         );
-        rk.query_zero_rates[0].val()
+        rk_zero_rate
             + fmm.backward_looking_rfr_caplet_npv.val()
             + vv.exact_vv_vanilla_price.val()
             + lsv.lsv_reconstructed_implied_vol.val()
@@ -2332,8 +2333,8 @@ impl DeskWorkstation {
                 regulatory_capital_ratio: 0.08,
             },
         );
-        let rb =
-            evaluate_jacquier_chebyshev_rough_vol_surrogate(&JacquierDeepRoughVolSurrogateSpec {
+        let rb_vol = ql_models::try_evaluate_jacquier_chebyshev_rough_vol_surrogate(
+            &JacquierDeepRoughVolSurrogateSpec {
                 forward: spot,
                 maturity: 1.0,
                 initial_var_xi0: vol * vol,
@@ -2342,7 +2343,10 @@ impl DeskWorkstation {
                 spot_vol_corr_rho: -0.7,
                 target_market_vols_3_strikes: [vol * 1.1, vol, vol * 1.05],
                 log_moneyness_strikes: [-0.1, 0.0, 0.1],
-            });
+            },
+        )
+        .ok()
+        .map_or(vol, |rb| rb.surrogate_smile_vols[0]);
         let sp = evaluate_choi_li_deng_multi_asset_spread_basket(
             &ChoiLiDengMultiAssetSpreadBasketSpec {
                 long_leg_forward: spot,
@@ -2418,7 +2422,7 @@ impl DeskWorkstation {
             + bg.atm_implied_vol_second_order
             + coco.at1_coco_fair_value * 1e-3
             + xv.ftd_cva
-            + rb.surrogate_smile_vols[0]
+            + rb_vol
             + sp.choi_gauss_hermite_price * 1e-2
             + bs.total_bess_npv_usd * 1e-5
             + dk.kratz_schoneborn_dark_lit_cost * 1e-3
@@ -2768,7 +2772,7 @@ impl DeskWorkstation {
         )
         .futures_rate_3m_compounded
         .val();
-        let bk_metric = ql_fixed_income::analyze_black_karasinski_callable_frn_oas_ad(
+        let bk_metric = ql_fixed_income::try_analyze_black_karasinski_callable_frn_oas_ad(
             &ql_fixed_income::BlackKarasinskiCallableFrnSpec {
                 face_amount: 100.0,
                 quoted_margin: 0.008,
@@ -2778,15 +2782,14 @@ impl DeskWorkstation {
                 coupon_steps: 6,
                 mean_reversion: 0.15,
                 log_rate_vol: 0.22 + market.eq_vol * 0.005,
-                flat_zero_rate: market.ois_quotes[0],
+                flat_zero_rate: market.ois_quotes[0].clamp(1e-3, 0.08),
                 call_price: 100.2,
                 first_call_time: 1.0,
                 target_market_price: 99.8 + credit_bump * 100.0,
                 smoothing_eps: 1e-3,
             },
         )
-        .oas_spread
-        .val();
+        .map_or(0.0, |r| r.oas_spread.val());
         let surv = ql_credit::SurvivalProbabilityCurve::new(
             market.ref_date,
             vec![1.0, 2.0, 3.0, 4.0, 5.0],
@@ -3325,7 +3328,7 @@ impl DeskWorkstation {
             0.3,
             rate,
         );
-        let sabr_forward = market.eq_spot / 100.0;
+        let sabr_forward = (market.eq_spot / 100.0).max(1e-4);
         let sabr_quotes = (0..5)
             .map(|i| SmileStrikeQuote {
                 strike: sabr_forward * (0.96 + 0.02 * i as f64),
@@ -3333,11 +3336,24 @@ impl DeskWorkstation {
                 weight: 1.0,
             })
             .collect::<Vec<_>>();
-        let sabr_live =
+        let sabr_metric =
             CalibratedSabrSmile::calibrate(sabr_forward, 1.0, 0.5, (0.1, -0.2, 0.4), &sabr_quotes)
-                .expect("live SABR telemetry");
-        let (sabr_atm, sabr_vega) = sabr_live.vol_and_quote_vega(sabr_forward);
-        let sabr_metric = sabr_atm + sabr_vega.iter().sum::<f64>();
+                .or_else(|_| {
+                    let init_alpha = (0.20 * sabr_forward.powf(0.5)).max(1e-6);
+                    CalibratedSabrSmile::calibrate(
+                        sabr_forward,
+                        1.0,
+                        0.5,
+                        (init_alpha, -0.2, 0.4),
+                        &sabr_quotes,
+                    )
+                })
+                .ok()
+                .map(|sabr_live| {
+                    let (sabr_atm, sabr_vega) = sabr_live.vol_and_quote_vega(sabr_forward);
+                    sabr_atm + sabr_vega.iter().sum::<f64>()
+                })
+                .unwrap_or(0.20);
         let rough_metric = rbergomi_hybrid_mc_price(
             market.eq_spot,
             100.0,
@@ -4151,13 +4167,14 @@ impl DeskWorkstation {
                 vec![0.012, 0.09 + credit_bump * 0.5],
             ],
         );
-        let ep_post = entropy_pooling_posterior(&EntropyPoolingSpec {
+        let ep_post_w0 = try_entropy_pooling_posterior(&EntropyPoolingSpec {
             scenario_returns: vec![vec![0.08, 0.02], vec![-0.04, 0.06], vec![0.02, -0.03]],
             prior_probs: vec![1.0 / 3.0; 3],
             view_matrix: vec![vec![0.08, -0.04, 0.02]],
-            view_targets: vec![0.03 + rate * 0.2],
+            view_targets: vec![(0.03 + rate * 0.2).clamp(-0.035, 0.075)],
             risk_aversion: 2.5,
-        });
+        })
+        .map_or(0.0, |r| r.weights[0]);
         let mtmxccs_colva_zabr_weather_enb_metric = mtm_xccs.npv
             + tenor_basis.npv
             + callable_oas.oas * 100.0
@@ -4172,7 +4189,7 @@ impl DeskWorkstation {
             + weather_opt.npv
             + clean_spread
             + min_torsion_enb.enb
-            + ep_post.weights[0];
+            + ep_post_w0;
         // Institutional engines: evaluate each live path against the
         // current scenario market and aggregate into the workstation telemetry.
         let burnout_mbs = analyze_mbs_burnout_oas_ad(
@@ -4497,8 +4514,7 @@ impl DeskWorkstation {
                 "CONV-5Y-SHOUT".to_string(),
                 self.dag
                     .cached_trade_valuation(CONVERTIBLE_TRADE_ID)
-                    .expect("live convertible")
-                    .npv,
+                    .map_or(0.0, |v| v.npv),
                 "Dual<2> + curve IFT".to_string(),
             ),
         ];
@@ -4510,7 +4526,15 @@ impl DeskWorkstation {
             equal_risk_contribution_weights(&[vec![0.04, 0.01], vec![0.01, 0.09]]);
         let bl_risk_parity_metric =
             bl_risk_parity_weights.iter().sum::<f64>() / bl_risk_parity_weights.len().max(1) as f64;
-        let eval = |f: fn(&MarketSnapshot, f64) -> f64| f(&market, credit_bump);
+        let mut telemetry_market = market.clone();
+        for q in &mut telemetry_market.ois_quotes {
+            *q = q.clamp(1e-4, 0.20);
+        }
+        for q in &mut telemetry_market.fwd_quotes {
+            *q = q.clamp(1e-4, 0.20);
+        }
+        telemetry_market.eq_vol = telemetry_market.eq_vol.clamp(1e-4, 2.5);
+        let eval = |f: fn(&MarketSnapshot, f64) -> f64| f(&telemetry_market, credit_bump);
         macro_rules! build_workstation_frame {
             (
                 $eval:ident, { $($head:tt)* }, { $($tail:tt)* } ;

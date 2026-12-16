@@ -264,7 +264,6 @@ pub fn w17_market_maker_quote_band<T: Real>(
         || !params.fill_rate.is_finite()
         || params.fill_rate < 0.0
         || !inventory.all_lanes_finite()
-        || !inventory.val().is_finite()
         || inventory.val() < params.inventory_min - 1e-12
         || inventory.val() > params.inventory_max + 1e-12
     {
@@ -550,11 +549,11 @@ pub struct W17Report {
 }
 
 fn finite_nonnegative<T: Real>(x: T) -> bool {
-    x.val().is_finite() && x.val() >= 0.0 && x.all_lanes_finite()
+    x.all_lanes_finite() && x.val() >= 0.0
 }
 
 fn finite_scalar<T: Real>(x: T) -> bool {
-    x.val().is_finite() && x.all_lanes_finite()
+    x.all_lanes_finite()
 }
 
 fn validate_generator<T: Real>(
@@ -641,23 +640,45 @@ fn validate_envelope<T: Real>(
 }
 
 fn poisson_tail(lambda: f64, terms: usize) -> f64 {
-    if lambda <= 0.0 {
+    if !lambda.is_finite() || lambda < 0.0 || terms == 0 {
+        return 1.0;
+    }
+    if lambda == 0.0 {
         return 0.0;
     }
-    let mut log_term = -lambda;
-    for k in 1..terms {
-        log_term += (lambda / k as f64).ln();
-    }
-    let mut term = log_term.exp();
-    let mut tail = 0.0;
-    for k in terms..terms.saturating_add(96) {
-        tail += term;
-        term *= lambda / (k as f64 + 1.0);
-        if term <= f64::EPSILON * tail {
-            break;
+    if lambda >= terms as f64 {
+        let mut log_term = -lambda;
+        for j in 1..terms {
+            log_term += (lambda / j as f64).ln();
         }
+        let mut term = log_term.exp();
+        let mut lower = term;
+        for k in (1..terms).rev() {
+            term *= k as f64 / lambda;
+            lower += term;
+            if term <= f64::EPSILON * lower {
+                break;
+            }
+        }
+        (1.0 - lower).clamp(0.0, 1.0)
+    } else {
+        let mut log_term = -lambda;
+        for k in 1..=terms {
+            log_term += (lambda / k as f64).ln();
+        }
+        let mut term = log_term.exp();
+        let mut tail = 0.0;
+        let mut k = terms;
+        while term > 0.0 {
+            tail += term;
+            if term <= f64::EPSILON * tail {
+                break;
+            }
+            term *= lambda / (k as f64 + 1.0);
+            k += 1;
+        }
+        tail.clamp(0.0, 1.0)
     }
-    tail.min(1.0)
 }
 
 #[inline]
@@ -819,7 +840,7 @@ struct BuiltSlab<T> {
 }
 
 fn check_stencil_rate<T: Real>(rate: T) -> Result<T, CbPricingError> {
-    if !rate.all_lanes_finite() || !rate.val().is_finite() {
+    if !rate.all_lanes_finite() {
         return Err(CbPricingError::NonFiniteResult);
     }
     if rate.val() < -1e-12 {
@@ -1462,6 +1483,7 @@ pub fn prepare_w17_k2<L: W17K2Law>(
         || problem.numerics.uniformization_envelope <= 0.0
         || !problem.numerics.poisson_tail_tolerance.is_finite()
         || problem.numerics.poisson_tail_tolerance <= 0.0
+        || problem.numerics.poisson_tail_tolerance >= 1.0
         || !problem.numerics.moment_tolerance.is_finite()
         || problem.numerics.moment_tolerance <= 0.0
         || problem.numerics.max_uniformization_terms < 2
@@ -1545,6 +1567,14 @@ pub fn prepare_w17_k2<L: W17K2Law>(
             "sparse nonzero limit exceeded".into(),
         ));
     }
+    let lambda = problem.numerics.uniformization_envelope * slab_dt;
+    let tail_bound =
+        (slab_dates.len() as f64) * poisson_tail(lambda, problem.numerics.max_uniformization_terms);
+    if !tail_bound.is_finite() || tail_bound > problem.numerics.poisson_tail_tolerance {
+        return Err(CbPricingError::Solver(
+            "Poisson tail exceeds poisson_tail_tolerance".into(),
+        ));
+    }
 
     let mut hash = 0x9e37_79b9_7f4a_7c15_u64 ^ (states as u64);
     hash = hash.rotate_left(13) ^ (cage.lower_ticks as u64);
@@ -1621,76 +1651,200 @@ pub fn w17_probability_step<T: Real>(
     envelope: f64,
     terms: usize,
 ) -> Result<Vec<T>, CbPricingError> {
-    if mass.len() < 2 {
-        return Err(CbPricingError::InvalidRequest(
-            "forward vector requires live states plus absorbing default state".into(),
-        ));
-    }
-    if !envelope.is_finite() || envelope <= 0.0 {
-        return Err(CbPricingError::InvalidRequest(
-            "invalid uniformization envelope".into(),
-        ));
-    }
-    let live = mass.len() - 1;
-    validate_probability_generator(generator, live)?;
-    validate_envelope(generator, envelope)?;
-    let init_sum: T = mass.iter().copied().fold(T::zero(), |a, b| a + b);
-    if mass.iter().any(|m| !finite_nonnegative(*m)) || (init_sum.val() - 1.0).abs() > 1e-8 {
-        return Err(CbPricingError::InvalidInput(
-            "invalid probability mass".into(),
-        ));
-    }
-    let inv_env = 1.0 / envelope;
-    let mut scaled_rows: Vec<Vec<(usize, T)>> = Vec::with_capacity(live);
-    let mut stay = Vec::with_capacity(live);
-    let mut default_step = Vec::with_capacity(live);
-    for i in 0..live {
-        let mut q = generator.default_hazard[i];
-        let mut srow = Vec::with_capacity(generator.off_diagonal[i].len());
-        for &(j, rate) in &generator.off_diagonal[i] {
-            q += rate;
-            srow.push((j, rate * inv_env));
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if mass.len() < 2 {
+            return Err(CbPricingError::InvalidRequest(
+                "forward vector requires live states plus absorbing default state".into(),
+            ));
         }
-        scaled_rows.push(srow);
-        stay.push(T::one() - q * inv_env);
-        default_step.push(generator.default_hazard[i] * inv_env);
-    }
-    let out = poisson_apply(mass, dt, envelope, terms, |v, y| {
-        y[live] += v[live];
+        if !envelope.is_finite() || envelope <= 0.0 {
+            return Err(CbPricingError::InvalidRequest(
+                "invalid uniformization envelope".into(),
+            ));
+        }
+        let live = mass.len() - 1;
+        validate_probability_generator(generator, live)?;
+        validate_envelope(generator, envelope)?;
+        let init_sum: T = mass.iter().copied().fold(T::zero(), |a, b| a + b);
+        if mass.iter().any(|m| !finite_nonnegative(*m)) || (init_sum.val() - 1.0).abs() > 1e-8 {
+            return Err(CbPricingError::InvalidInput(
+                "invalid probability mass".into(),
+            ));
+        }
+        let inv_env = 1.0 / envelope;
+        let mut scaled_rows: Vec<Vec<(usize, T)>> = Vec::with_capacity(live);
+        let mut stay = Vec::with_capacity(live);
+        let mut default_step = Vec::with_capacity(live);
         for i in 0..live {
-            let vi = v[i];
-            for &(j, prob) in &scaled_rows[i] {
-                y[j] += vi * prob;
+            let mut q = generator.default_hazard[i];
+            let mut srow = Vec::with_capacity(generator.off_diagonal[i].len());
+            for &(j, rate) in &generator.off_diagonal[i] {
+                q += rate;
+                srow.push((j, rate * inv_env));
             }
-            y[i] += vi * stay[i];
-            y[live] += vi * default_step[i];
+            scaled_rows.push(srow);
+            stay.push(T::one() - q * inv_env);
+            default_step.push(generator.default_hazard[i] * inv_env);
         }
-    })?;
-    let sum: T = out.iter().copied().fold(T::zero(), |a, b| a + b);
-    if !sum.val().is_finite()
-        || out.iter().any(|m| !finite_nonnegative(*m))
-        || (sum.val() - 1.0).abs() > 1e-8
-    {
-        return Err(CbPricingError::Solver(
-            "probability mass failed conservation".into(),
-        ));
-    }
-    Ok(out)
+        let out = poisson_apply(mass, dt, envelope, terms, |v, y| {
+            y[live] += v[live];
+            for i in 0..live {
+                let vi = v[i];
+                for &(j, prob) in &scaled_rows[i] {
+                    y[j] += vi * prob;
+                }
+                y[i] += vi * stay[i];
+                y[live] += vi * default_step[i];
+            }
+        })?;
+        let sum: T = out.iter().copied().fold(T::zero(), |a, b| a + b);
+        if !sum.all_lanes_finite()
+            || out.iter().any(|m| !finite_nonnegative(*m))
+            || (sum.val() - 1.0).abs() > 1e-8
+        {
+            return Err(CbPricingError::Solver(
+                "probability mass failed conservation".into(),
+            ));
+        }
+        Ok(out)
+    })
 }
 
-fn continuous_annuity_integral<T: Real>(k: T, dt: f64) -> T {
-    let z = k * dt;
-    if z.val().abs() < 1e-3 {
-        T::from_f64(dt)
-            * (T::one()
-                - z * (T::from_f64(0.5)
-                    - z * (T::from_f64(1.0 / 6.0)
-                        - z * (T::from_f64(1.0 / 24.0)
-                            - z * (T::from_f64(1.0 / 120.0)
-                                - z * (T::from_f64(1.0 / 720.0) - z / 5040.0))))))
-    } else {
-        -(T::zero() - z).exp_m1() / k
-    }
+fn w17_valuation_step_with_source<T: Real>(
+    generator: &W17SparseGenerator<T>,
+    terminal: &[T],
+    running_source: Option<&[T]>,
+    dt: f64,
+    envelope: f64,
+    terms: usize,
+) -> Result<Vec<T>, CbPricingError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if terminal.is_empty() {
+            return Err(CbPricingError::InvalidRequest(
+                "empty valuation vector".into(),
+            ));
+        }
+        if !dt.is_finite() || dt < 0.0 || !envelope.is_finite() || envelope <= 0.0 || terms < 2 {
+            return Err(CbPricingError::InvalidRequest(
+                "invalid uniformization controls".into(),
+            ));
+        }
+        if terminal.iter().any(|v| !finite_scalar(*v)) {
+            return Err(CbPricingError::InvalidInput(
+                "nonfinite terminal valuation vector".into(),
+            ));
+        }
+        let live = terminal.len();
+        if let Some(src) = running_source {
+            if src.len() != live {
+                return Err(CbPricingError::InvalidRequest(
+                    "running source shape mismatch".into(),
+                ));
+            }
+            if src.iter().any(|v| !finite_scalar(*v)) {
+                return Err(CbPricingError::InvalidInput(
+                    "nonfinite running source vector".into(),
+                ));
+            }
+        }
+        validate_generator(generator, live)?;
+        validate_envelope(generator, envelope)?;
+        if dt == 0.0 {
+            return Ok(terminal.to_vec());
+        }
+
+        // Solve the augmented (live + 1) inhomogeneous Feynman-Kac linear ODE
+        //   d/dtau [V; 1] = [L - diag(h + r), h * R + f; 0, 0] [V; 1]
+        // via shifted uniformization B = (mu - lambda_eff) I + lambda_eff P,
+        // with scalar mu = max(0, max_i(-r_i)) so all diagonal entries stay
+        // nonnegative and AD remains C^inf smooth across r + h == 0.
+        let mut mu = 0.0_f64;
+        for r in generator.discount_rate.iter().take(live) {
+            mu = mu.max(-r.val());
+        }
+        let mut lambda_eff = envelope.max(mu);
+        for i in 0..live {
+            let mut d_i = generator.default_hazard[i].val() + generator.discount_rate[i].val() + mu;
+            for &(_, rate) in &generator.off_diagonal[i] {
+                d_i += rate.val();
+            }
+            if !d_i.is_finite() {
+                return Err(CbPricingError::NonFiniteResult);
+            }
+            lambda_eff = lambda_eff.max(d_i);
+        }
+        let total_lambda = lambda_eff * dt;
+        if !total_lambda.is_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        let substeps_f = if total_lambda > 0.5 {
+            (total_lambda / 0.5).ceil()
+        } else {
+            1.0
+        };
+        if !substeps_f.is_finite() || substeps_f > 1_000_000.0 {
+            return Err(CbPricingError::ResourceLimit(
+                "uniformization substep limit exceeded".into(),
+            ));
+        }
+        let substeps = substeps_f as usize;
+        let sub_dt = dt / substeps as f64;
+        let inv_lambda = 1.0 / lambda_eff;
+        let mu_stay = 1.0 - mu * inv_lambda;
+        let exp_shift = (mu * sub_dt).exp();
+        if !exp_shift.is_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+
+        let mut scaled_rows: Vec<Vec<(usize, T)>> = Vec::with_capacity(live);
+        let mut stay = Vec::with_capacity(live);
+        let mut source_scaled = Vec::with_capacity(live);
+        for i in 0..live {
+            let mut q = generator.default_hazard[i] + generator.discount_rate[i] + T::from_f64(mu);
+            let mut srow = Vec::with_capacity(generator.off_diagonal[i].len());
+            for &(j, rate) in &generator.off_diagonal[i] {
+                q += rate;
+                srow.push((j, rate * inv_lambda));
+            }
+            scaled_rows.push(srow);
+            stay.push(T::one() - q * inv_lambda);
+            let mut src_i = generator.default_hazard[i] * generator.recovery[i];
+            if let Some(src) = running_source {
+                src_i += src[i];
+            }
+            source_scaled.push(src_i * inv_lambda);
+        }
+
+        let mut aug = Vec::with_capacity(live + 1);
+        aug.extend_from_slice(terminal);
+        aug.push(T::one());
+        for _ in 0..substeps {
+            aug[live] = T::one();
+            let mut stepped = poisson_apply(&aug, sub_dt, lambda_eff, terms, |v, y| {
+                let alpha = v[live];
+                for i in 0..live {
+                    let mut acc = v[i] * stay[i] + alpha * source_scaled[i];
+                    for &(j, prob) in &scaled_rows[i] {
+                        acc += v[j] * prob;
+                    }
+                    y[i] = acc;
+                }
+                y[live] = alpha * mu_stay;
+            })?;
+            if mu > 0.0 {
+                let shift = T::from_f64(exp_shift);
+                for v in stepped.iter_mut().take(live) {
+                    *v *= shift;
+                }
+            }
+            aug = stepped;
+        }
+        aug.truncate(live);
+        if aug.iter().any(|v| !v.all_lanes_finite()) {
+            return Err(CbPricingError::NonFiniteResult);
+        }
+        Ok(aug)
+    })
 }
 
 pub fn w17_valuation_step<T: Real>(
@@ -1700,52 +1854,7 @@ pub fn w17_valuation_step<T: Real>(
     envelope: f64,
     terms: usize,
 ) -> Result<Vec<T>, CbPricingError> {
-    if terminal.is_empty() {
-        return Err(CbPricingError::InvalidRequest(
-            "empty valuation vector".into(),
-        ));
-    }
-    if terminal.iter().any(|v| !finite_scalar(*v)) {
-        return Err(CbPricingError::InvalidInput(
-            "nonfinite terminal valuation vector".into(),
-        ));
-    }
-    let live = terminal.len();
-    validate_generator(generator, live)?;
-    validate_envelope(generator, envelope)?;
-    let inv_env = 1.0 / envelope;
-    let mut scaled_rows: Vec<Vec<(usize, T)>> = Vec::with_capacity(live);
-    let mut stay = Vec::with_capacity(live);
-    for i in 0..live {
-        let mut q = generator.default_hazard[i];
-        let mut srow = Vec::with_capacity(generator.off_diagonal[i].len());
-        for &(j, rate) in &generator.off_diagonal[i] {
-            q += rate;
-            srow.push((j, rate * inv_env));
-        }
-        scaled_rows.push(srow);
-        stay.push(T::one() - q * inv_env);
-    }
-    let mut result = poisson_apply(terminal, dt, envelope, terms, |v, y| {
-        for i in 0..live {
-            let mut acc = v[i] * stay[i];
-            for &(j, prob) in &scaled_rows[i] {
-                acc += v[j] * prob;
-            }
-            y[i] = acc;
-        }
-    })?;
-    for i in 0..live {
-        let k = generator.discount_rate[i] + generator.default_hazard[i];
-        let recovery_integral = continuous_annuity_integral(k, dt);
-        let discount = (T::zero() - generator.discount_rate[i] * dt).exp();
-        result[i] = result[i] * discount
-            + generator.default_hazard[i] * generator.recovery[i] * recovery_integral;
-    }
-    if result.iter().any(|v| !v.all_lanes_finite()) {
-        return Err(CbPricingError::NonFiniteResult);
-    }
-    Ok(result)
+    w17_valuation_step_with_source(generator, terminal, None, dt, envelope, terms)
 }
 
 fn validate_prepared_match<L>(
@@ -1795,57 +1904,59 @@ pub fn w17_k2_generator<L: W17K2Law, T: Real>(
     slab: usize,
     work: &mut W17Work,
 ) -> Result<(Vec<usize>, W17SparseGenerator<T>), CbPricingError> {
-    validate_prepared_match(problem, prepared)?;
-    if x.len() != problem.coordinates.len() {
-        return Err(CbPricingError::InvalidRequest(
-            "coordinate vector length mismatch".into(),
-        ));
-    }
-    for (v, coord) in x.iter().zip(problem.coordinates.iter()) {
-        if !finite_scalar(*v)
-            || v.val() < coord.bounds.0 - 1e-12
-            || v.val() > coord.bounds.1 + 1e-12
-        {
-            return Err(CbPricingError::InvalidInput(
-                "coordinate value is outside bounds".into(),
+    ql_ad::TapeScope::rollback_on_err(|| {
+        validate_prepared_match(problem, prepared)?;
+        if x.len() != problem.coordinates.len() {
+            return Err(CbPricingError::InvalidRequest(
+                "coordinate vector length mismatch".into(),
             ));
         }
-    }
-    charge_work(work, 1, 0, prepared.state_count, problem.numerics.max_work)?;
+        for (v, coord) in x.iter().zip(problem.coordinates.iter()) {
+            if !finite_scalar(*v)
+                || v.val() < coord.bounds.0 - 1e-12
+                || v.val() > coord.bounds.1 + 1e-12
+            {
+                return Err(CbPricingError::InvalidInput(
+                    "coordinate value is outside bounds".into(),
+                ));
+            }
+        }
+        charge_work(work, 1, 0, prepared.state_count, problem.numerics.max_work)?;
 
-    let at = prepared
-        .slab_dates
-        .get(slab)
-        .copied()
-        .unwrap_or(problem.initial.at);
-    let built = build_slab_generator(
-        problem,
-        prepared.cage,
-        prepared.dims,
-        Some(&prepared.frozen_support),
-        x,
-        at,
-        prepared.slab_dt,
-    )?;
+        let at = prepared
+            .slab_dates
+            .get(slab)
+            .copied()
+            .unwrap_or(problem.initial.at);
+        let built = build_slab_generator(
+            problem,
+            prepared.cage,
+            prepared.dims,
+            Some(&prepared.frozen_support),
+            x,
+            at,
+            prepared.slab_dt,
+        )?;
 
-    let nonzeros: usize = built.generator.off_diagonal.iter().map(Vec::len).sum();
-    let step_products = (nonzeros.max(1)) as u64;
-    if nonzeros > problem.numerics.max_nonzeros {
-        let _ = charge_work(work, 0, step_products, prepared.state_count, u64::MAX);
-        return Err(CbPricingError::ResourceLimit(
-            "sparse nonzero limit exceeded".into(),
-        ));
-    }
-    charge_work(
-        work,
-        0,
-        step_products,
-        prepared.state_count,
-        problem.numerics.max_work,
-    )?;
+        let nonzeros: usize = built.generator.off_diagonal.iter().map(Vec::len).sum();
+        let step_products = (nonzeros.max(1)) as u64;
+        if nonzeros > problem.numerics.max_nonzeros {
+            let _ = charge_work(work, 0, step_products, prepared.state_count, u64::MAX);
+            return Err(CbPricingError::ResourceLimit(
+                "sparse nonzero limit exceeded".into(),
+            ));
+        }
+        charge_work(
+            work,
+            0,
+            step_products,
+            prepared.state_count,
+            problem.numerics.max_work,
+        )?;
 
-    let ids = (0..prepared.state_count).collect();
-    Ok((ids, built.generator))
+        let ids = (0..prepared.state_count).collect();
+        Ok((ids, built.generator))
+    })
 }
 
 fn initial_interpolation_weights<L>(
@@ -1906,141 +2017,162 @@ fn run_pide_rollback<L: W17K2Law, T: Real>(
     compute_forward_diag: bool,
     work: &mut W17Work,
 ) -> Result<RollbackResult<T>, CbPricingError> {
-    validate_prepared_match(problem, prepared)?;
-    let n = prepared.state_count;
-    let dims = prepared.dims;
-    let s_nodes = &problem.numerics.stock_nodes;
-    let e_nodes = &problem.numerics.etf_nodes;
-    let i_nodes = &problem.numerics.inventory_nodes;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        validate_prepared_match(problem, prepared)?;
+        let n = prepared.state_count;
+        let dims = prepared.dims;
+        let s_nodes = &problem.numerics.stock_nodes;
+        let e_nodes = &problem.numerics.etf_nodes;
+        let i_nodes = &problem.numerics.inventory_nodes;
 
-    let active_mm_book = problem.initial.etf_units > 0.0
-        || problem.initial.stock_units > 0.0
-        || problem.initial.maker_inventory != 0.0;
-    let mut values = Vec::with_capacity(n);
-    let mut cash_leg = Vec::with_capacity(n);
-    for idx in 0..n {
-        let (is, ie, ii, _) = state_coords(dims, idx);
-        let s = s_nodes[is];
-        let e = e_nodes[ie];
-        let inv = i_nodes[ii];
-        let inv_mtm = if active_mm_book {
-            (inv - problem.initial.maker_inventory) * (e - problem.initial.etf_nav)
-        } else {
-            0.0
-        };
-        let payoff = problem.initial.bond
-            + problem.initial.etf_units * e
-            + problem.initial.stock_units * s
-            + problem.initial.cash
-            + inv_mtm;
-        values.push(T::from_f64(payoff));
-        cash_leg.push(T::from_f64(problem.initial.cash));
-    }
-
-    let init_weights = initial_interpolation_weights(problem, dims);
-    let mut mass: Vec<T> = if compute_forward_diag {
-        let mut m = vec![T::zero(); n + 1];
-        for &(idx, w) in &init_weights {
-            m[idx] = T::from_f64(w);
+        let active_mm_book = problem.initial.etf_units > 0.0
+            || problem.initial.stock_units > 0.0
+            || problem.initial.maker_inventory != 0.0;
+        let mut values = Vec::with_capacity(n);
+        let mut cash_leg = Vec::with_capacity(n);
+        for idx in 0..n {
+            let (is, ie, ii, _) = state_coords(dims, idx);
+            let s = s_nodes[is];
+            let e = e_nodes[ie];
+            let inv = i_nodes[ii];
+            let inv_mtm = if active_mm_book {
+                (inv - problem.initial.maker_inventory) * (e - problem.initial.etf_nav)
+            } else {
+                0.0
+            };
+            let payoff = problem.initial.bond
+                + problem.initial.etf_units * e
+                + problem.initial.stock_units * s
+                + problem.initial.cash
+                + inv_mtm;
+            values.push(T::from_f64(payoff));
+            cash_leg.push(T::from_f64(problem.initial.cash));
         }
-        m
-    } else {
-        Vec::new()
-    };
 
-    let mut combined_diag = GeneratorDiagnostics::new();
-    let mut max_mass_err = 0.0_f64;
-    let num_slabs = prepared.slab_dates.len();
-    let terms = problem.numerics.max_uniformization_terms;
-    let env = problem.numerics.uniformization_envelope;
-    let dt = prepared.slab_dt;
+        let init_weights = initial_interpolation_weights(problem, dims);
+        let mut mass: Vec<T> = if compute_forward_diag {
+            let mut m = vec![T::zero(); n + 1];
+            for &(idx, w) in &init_weights {
+                m[idx] = T::from_f64(w);
+            }
+            m
+        } else {
+            Vec::new()
+        };
 
-    for slab in (0..num_slabs).rev() {
-        charge_work(work, 1, 0, n, problem.numerics.max_work)?;
-        let at = prepared.slab_dates[slab];
-        let built = build_slab_generator(
-            problem,
-            prepared.cage,
-            dims,
-            Some(&prepared.frozen_support),
-            x,
-            at,
-            dt,
-        )?;
-        let nonzeros: usize = built.generator.off_diagonal.iter().map(Vec::len).sum();
-        if nonzeros > problem.numerics.max_nonzeros {
-            return Err(CbPricingError::ResourceLimit(
-                "sparse nonzero limit exceeded".into(),
+        let mut combined_diag = GeneratorDiagnostics::new();
+        let mut max_mass_err = 0.0_f64;
+        let num_slabs = prepared.slab_dates.len();
+        let terms = problem.numerics.max_uniformization_terms;
+        let env = problem.numerics.uniformization_envelope;
+        let dt = prepared.slab_dt;
+        let tail_bound = (num_slabs as f64) * poisson_tail(env * dt, terms);
+        if !problem.numerics.poisson_tail_tolerance.is_finite()
+            || problem.numerics.poisson_tail_tolerance <= 0.0
+            || problem.numerics.poisson_tail_tolerance >= 1.0
+        {
+            return Err(CbPricingError::InvalidRequest(
+                "invalid numerical controls".into(),
             ));
         }
-        let products = ((terms.saturating_sub(1)).max(1) as u64)
-            .checked_mul((nonzeros.max(1)) as u64)
-            .ok_or_else(|| CbPricingError::ResourceLimit("sparse work overflow".into()))?;
-        charge_work(work, 0, products, n, problem.numerics.max_work)?;
-
-        values = w17_valuation_step(&built.generator, &values, dt, env, terms)?;
-        for i in 0..n {
-            let k = built.generator.discount_rate[i] + built.generator.default_hazard[i];
-            let annuity = continuous_annuity_integral(k, dt);
-            values[i] += built.running_source[i] * annuity;
-            let discount = (T::zero() - built.generator.discount_rate[i] * dt).exp();
-            cash_leg[i] *= discount;
+        if !tail_bound.is_finite() || tail_bound > problem.numerics.poisson_tail_tolerance {
+            return Err(CbPricingError::Solver(
+                "Poisson tail exceeds poisson_tail_tolerance".into(),
+            ));
         }
 
-        if compute_forward_diag {
-            mass = w17_probability_step(&built.generator, &mass, dt, env, terms)?;
-            let sum_mass: f64 = mass.iter().map(|m| m.val()).sum();
-            max_mass_err = max_mass_err.max((sum_mass - 1.0).abs());
-        }
-
-        combined_diag.tied_lanes |= built.diagnostics.tied_lanes;
-        for lane in 0..32 {
-            for &r in &built.diagnostics.lane_reasons[lane] {
-                push_unique_reason(&mut combined_diag.lane_reasons[lane], r);
+        for slab in (0..num_slabs).rev() {
+            charge_work(work, 1, 0, n, problem.numerics.max_work)?;
+            let at = prepared.slab_dates[slab];
+            let built = build_slab_generator(
+                problem,
+                prepared.cage,
+                dims,
+                Some(&prepared.frozen_support),
+                x,
+                at,
+                dt,
+            )?;
+            let nonzeros: usize = built.generator.off_diagonal.iter().map(Vec::len).sum();
+            if nonzeros > problem.numerics.max_nonzeros {
+                return Err(CbPricingError::ResourceLimit(
+                    "sparse nonzero limit exceeded".into(),
+                ));
             }
+            let products = ((terms.saturating_sub(1)).max(1) as u64)
+                .checked_mul((nonzeros.max(1)) as u64)
+                .ok_or_else(|| CbPricingError::ResourceLimit("sparse work overflow".into()))?;
+            charge_work(work, 0, products, n, problem.numerics.max_work)?;
+
+            values = w17_valuation_step_with_source(
+                &built.generator,
+                &values,
+                Some(&built.running_source),
+                dt,
+                env,
+                terms,
+            )?;
+            for i in 0..n {
+                let discount = (T::zero() - built.generator.discount_rate[i] * dt).exp();
+                cash_leg[i] *= discount;
+            }
+
+            if compute_forward_diag {
+                mass = w17_probability_step(&built.generator, &mass, dt, env, terms)?;
+                let sum_mass: f64 = mass.iter().map(|m| m.val()).sum();
+                max_mass_err = max_mass_err.max((sum_mass - 1.0).abs());
+            }
+
+            combined_diag.tied_lanes |= built.diagnostics.tied_lanes;
+            for lane in 0..32 {
+                for &r in &built.diagnostics.lane_reasons[lane] {
+                    push_unique_reason(&mut combined_diag.lane_reasons[lane], r);
+                }
+            }
+            for &r in &built.diagnostics.encountered_boundaries {
+                push_unique_reason(&mut combined_diag.encountered_boundaries, r);
+            }
+            combined_diag.cage_effect =
+                combined_diag.cage_effect.max(built.diagnostics.cage_effect);
+            combined_diag.max_stock_moment_error = combined_diag
+                .max_stock_moment_error
+                .max(built.diagnostics.max_stock_moment_error);
+            combined_diag.max_etf_moment_error = combined_diag
+                .max_etf_moment_error
+                .max(built.diagnostics.max_etf_moment_error);
+            combined_diag.max_cross_moment_error = combined_diag
+                .max_cross_moment_error
+                .max(built.diagnostics.max_cross_moment_error);
+            combined_diag.max_queue_mass_error = combined_diag
+                .max_queue_mass_error
+                .max(built.diagnostics.max_queue_mass_error);
         }
-        for &r in &built.diagnostics.encountered_boundaries {
-            push_unique_reason(&mut combined_diag.encountered_boundaries, r);
+
+        if combined_diag.max_stock_moment_error > problem.numerics.moment_tolerance
+            || combined_diag.max_etf_moment_error > problem.numerics.moment_tolerance
+            || combined_diag.max_cross_moment_error > problem.numerics.moment_tolerance
+        {
+            return Err(CbPricingError::Solver(
+                "moment residual exceeds moment_tolerance".into(),
+            ));
         }
-        combined_diag.cage_effect = combined_diag.cage_effect.max(built.diagnostics.cage_effect);
-        combined_diag.max_stock_moment_error = combined_diag
-            .max_stock_moment_error
-            .max(built.diagnostics.max_stock_moment_error);
-        combined_diag.max_etf_moment_error = combined_diag
-            .max_etf_moment_error
-            .max(built.diagnostics.max_etf_moment_error);
-        combined_diag.max_cross_moment_error = combined_diag
-            .max_cross_moment_error
-            .max(built.diagnostics.max_cross_moment_error);
-        combined_diag.max_queue_mass_error = combined_diag
-            .max_queue_mass_error
-            .max(built.diagnostics.max_queue_mass_error);
-    }
 
-    if combined_diag.max_stock_moment_error > problem.numerics.moment_tolerance
-        || combined_diag.max_etf_moment_error > problem.numerics.moment_tolerance
-        || combined_diag.max_cross_moment_error > problem.numerics.moment_tolerance
-    {
-        return Err(CbPricingError::Solver(
-            "moment residual exceeds moment_tolerance".into(),
-        ));
-    }
+        let mut total_value = T::zero();
+        let mut total_cash = T::zero();
+        for &(idx, w) in &init_weights {
+            total_value += values[idx] * w;
+            total_cash += cash_leg[idx] * w;
+        }
+        if !total_value.all_lanes_finite() || !total_cash.all_lanes_finite() {
+            return Err(CbPricingError::NonFiniteResult);
+        }
 
-    let mut total_value = T::zero();
-    let mut total_cash = T::zero();
-    for &(idx, w) in &init_weights {
-        total_value += values[idx] * w;
-        total_cash += cash_leg[idx] * w;
-    }
-    if !total_value.all_lanes_finite() || !total_cash.all_lanes_finite() {
-        return Err(CbPricingError::NonFiniteResult);
-    }
-
-    Ok(RollbackResult {
-        value: total_value,
-        cash_component: total_cash,
-        diagnostics: combined_diag,
-        max_probability_mass_error: max_mass_err,
+        Ok(RollbackResult {
+            value: total_value,
+            cash_component: total_cash,
+            diagnostics: combined_diag,
+            max_probability_mass_error: max_mass_err,
+        })
     })
 }
 

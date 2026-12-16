@@ -179,40 +179,42 @@ impl LinkerRealYield {
         &self,
         real_yield: T,
     ) -> Result<LinkerRealPrice<T>, LinkerRealYieldError> {
-        if !real_yield.all_lanes_finite() || real_yield.val() <= -2. {
-            return Err(LinkerRealYieldError::InvalidValue);
-        }
-        let half = real_yield * 0.5;
-        let v = T::one() / (T::one() + half);
-        let first_df = if self.simple_first {
-            T::one() / (T::one() + half * self.fraction_to_next)
-        } else {
-            (-half.ln_1p() * self.fraction_to_next).exp()
-        };
-        // Accumulate v^n and v+...+v^n without division by yield at par.
-        let (mut power, mut sum) = (T::one(), T::zero());
-        let (mut block, mut coupons) = (v, v);
-        let mut n = self.later_count;
-        while n > 0 {
-            if n & 1 != 0 {
-                sum += power * coupons;
-                power *= block;
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !real_yield.all_lanes_finite() || real_yield.val() <= -2. {
+                return Err(LinkerRealYieldError::InvalidValue);
             }
-            n >>= 1;
-            if n != 0 {
-                coupons *= T::one() + block;
-                block *= block;
+            let half = real_yield * 0.5;
+            let v = T::one() / (T::one() + half);
+            let first_df = if self.simple_first {
+                T::one() / (T::one() + half * self.fraction_to_next)
+            } else {
+                (-half.ln_1p() * self.fraction_to_next).exp()
+            };
+            // Accumulate v^n and v+...+v^n without division by yield at par.
+            let (mut power, mut sum) = (T::one(), T::zero());
+            let (mut block, mut coupons) = (v, v);
+            let mut n = self.later_count;
+            while n > 0 {
+                if n & 1 != 0 {
+                    sum += power * coupons;
+                    power *= block;
+                }
+                n >>= 1;
+                if n != 0 {
+                    coupons *= T::one() + block;
+                    block *= block;
+                }
             }
-        }
-        let dirty = (sum * self.regular_coupon + power * 100. + self.next_coupon) * first_df;
-        let clean = dirty - self.accrued;
-        if !dirty.all_lanes_finite() || dirty.val() <= 0. || !clean.all_lanes_finite() {
-            return Err(LinkerRealYieldError::InvalidValue);
-        }
-        Ok(LinkerRealPrice {
-            dirty_per_100: dirty,
-            clean_per_100: clean,
-            accrued_per_100: T::from_f64(self.accrued),
+            let dirty = (sum * self.regular_coupon + power * 100. + self.next_coupon) * first_df;
+            let clean = dirty - self.accrued;
+            if !dirty.all_lanes_finite() || dirty.val() <= 0. || !clean.all_lanes_finite() {
+                return Err(LinkerRealYieldError::InvalidValue);
+            }
+            Ok(LinkerRealPrice {
+                dirty_per_100: dirty,
+                clean_per_100: clean,
+                accrued_per_100: T::from_f64(self.accrued),
+            })
         })
     }
     /// Invert a real clean or dirty price per 100. Price sensitivities follow
@@ -222,50 +224,52 @@ impl LinkerRealYield {
         price: DatedBondPrice<T>,
         bracket: (f64, f64),
     ) -> Result<T, LinkerRealYieldError> {
-        use LinkerRealYieldError::NoYield;
-        let target = match price {
-            DatedBondPrice::Clean(x) => x + self.accrued,
-            DatedBondPrice::Dirty(x) => x,
-        };
-        let (a, b) = bracket;
-        if !target.all_lanes_finite()
-            || target.val() <= 0.
-            || !a.is_finite()
-            || !b.is_finite()
-            || a >= b
-            || a <= -2.
-        {
-            return Err(NoYield);
-        }
-        let fa = self.price(a)?.dirty_per_100;
-        let fb = self.price(b)?.dirty_per_100;
-        if fa <= fb || target.val() > fa || target.val() < fb {
-            return Err(NoYield);
-        }
-        let y = brent_solve(
-            |v| {
-                self.price(v)
-                    .map_or(f64::NAN, |p| p.dirty_per_100 - target.val())
-            },
-            a,
-            b,
-            1e-14,
-            160,
-        )
-        .map_err(|_| NoYield)?;
-        let jet = self.price(Dual2::<1>::variable(y, 0))?.dirty_per_100;
-        if jet.d1[0] >= 0. {
-            return Err(NoYield);
-        }
-        try_ift_lift_1d(
-            y,
-            |v: T| {
-                self.price(v)
-                    .map_or(T::from_f64(f64::NAN), |p| p.dirty_per_100 - target)
-            },
-            T::from_f64(jet.d1[0]),
-            jet.d2[0][0],
-        )
-        .map_err(|_| NoYield)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            use LinkerRealYieldError::NoYield;
+            let target = match price {
+                DatedBondPrice::Clean(x) => x + self.accrued,
+                DatedBondPrice::Dirty(x) => x,
+            };
+            let (a, b) = bracket;
+            if !target.all_lanes_finite()
+                || target.val() <= 0.
+                || !a.is_finite()
+                || !b.is_finite()
+                || a >= b
+                || a <= -2.
+            {
+                return Err(NoYield);
+            }
+            let fa = self.price(a)?.dirty_per_100;
+            let fb = self.price(b)?.dirty_per_100;
+            if fa <= fb || target.val() > fa || target.val() < fb {
+                return Err(NoYield);
+            }
+            let y = brent_solve(
+                |v| {
+                    self.price(v)
+                        .map_or(f64::NAN, |p| p.dirty_per_100 - target.val())
+                },
+                a,
+                b,
+                1e-14,
+                160,
+            )
+            .map_err(|_| NoYield)?;
+            let jet = self.price(Dual2::<1>::variable(y, 0))?.dirty_per_100;
+            if jet.d1[0] >= 0. {
+                return Err(NoYield);
+            }
+            try_ift_lift_1d(
+                y,
+                |v: T| {
+                    self.price(v)
+                        .map_or(T::from_f64(f64::NAN), |p| p.dirty_per_100 - target)
+                },
+                T::from_f64(jet.d1[0]),
+                jet.d2[0][0],
+            )
+            .map_err(|_| NoYield)
+        })
     }
 }

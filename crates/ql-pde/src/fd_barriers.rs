@@ -997,11 +997,26 @@ fn extract_1d_valuation(
     last_dt: f64,
     spot: f64,
 ) -> FdValuation {
+    extract_1d_valuation_with_floor(grid, u, prev_u, last_dt, spot, None)
+}
+
+fn extract_1d_valuation_with_floor(
+    grid: &SinhGrid1D,
+    u: &[f64],
+    prev_u: &[f64],
+    last_dt: f64,
+    spot: f64,
+    floor: Option<f64>,
+) -> FdValuation {
     let x0 = spot.ln();
     let spline = MonotoneCubicSpline::new(&grid.nodes, u);
-    let (price, dx, dxx) = spline.jet(x0);
+    let (mut price, dx, dxx) = spline.jet(x0);
     let prev_spline = MonotoneCubicSpline::new(&grid.nodes, prev_u);
-    let prev_price = prev_spline.eval(x0);
+    let mut prev_price = prev_spline.eval(x0);
+    if let Some(ex0) = floor {
+        price = price.max(ex0);
+        prev_price = prev_price.max(ex0);
+    }
     FdValuation {
         price,
         delta: dx / spot,
@@ -1183,11 +1198,24 @@ impl FdBlackScholesBarrierEngine {
             }
         }
 
-        let mut val = extract_1d_valuation(&grid, &u, &prev_u, last_dt, spot);
-        if is_exercise_active_at(exercise, american_exercise_start, 0.0, expiry) {
-            val.price = val.price.max(plain_intrinsic(spot, strike, option_type));
+        let ex_active_0 = is_exercise_active_at(exercise, american_exercise_start, 0.0, expiry);
+        if last_dt > 0.0 {
+            for &(td, amt) in &divs {
+                if td <= time_tol {
+                    apply_dividend_1d(&s_nodes, &mut prev_u, amt);
+                    if ex_active_0 {
+                        for i in 0..nx {
+                            prev_u[i] = prev_u[i].max(intrinsic[i]);
+                        }
+                    }
+                }
+            }
         }
-        Ok(val)
+
+        let floor = ex_active_0.then(|| plain_intrinsic(spot, strike, option_type));
+        Ok(extract_1d_valuation_with_floor(
+            &grid, &u, &prev_u, last_dt, spot, floor,
+        ))
     }
 
     /// Price a single-barrier (`UpIn`, `UpOut`, `DownIn`, `DownOut`) option, explicitly running
@@ -1514,8 +1542,8 @@ impl FdBlackScholesBarrierEngine {
         };
         let i_start = usize::from(barrier_lo.is_some());
         let i_end = nx - usize::from(barrier_hi.is_some());
-        let apply_ko_div_jump = |t_d: f64, amt: f64, state: &mut [f64]| {
-            let reb_t = pure_rebate_at(t_d);
+        let apply_ko_div_jump = |t_ex: f64, t_bc: f64, amt: f64, state: &mut [f64]| {
+            let reb_t = pure_rebate_at(t_bc);
             if barrier_lo.is_some() {
                 state[0] = reb_t;
             }
@@ -1531,16 +1559,16 @@ impl FdBlackScholesBarrierEngine {
                     state[k] = reb_t;
                 }
             }
-            if is_exercise_active_at(exercise, american_start, t_d, expiry) {
+            if is_exercise_active_at(exercise, american_start, t_ex, expiry) {
                 for i in i_start..i_end {
                     state[i] = state[i].max(intrinsic[i]);
                 }
             }
             if let Some(blo) = barrier_lo {
-                state[0] = ko_boundary_at(blo, t_d);
+                state[0] = ko_boundary_at(blo, t_bc);
             }
             if let Some(bhi) = barrier_hi {
-                state[nx - 1] = ko_boundary_at(bhi, t_d);
+                state[nx - 1] = ko_boundary_at(bhi, t_bc);
             }
         };
 
@@ -1571,7 +1599,7 @@ impl FdBlackScholesBarrierEngine {
 
         for &(td, amt) in divs {
             if (td - expiry).abs() <= time_tol {
-                apply_ko_div_jump(expiry, amt, &mut u);
+                apply_ko_div_jump(expiry, expiry, amt, &mut u);
             }
         }
 
@@ -1627,16 +1655,24 @@ impl FdBlackScholesBarrierEngine {
 
             for &(td, amt) in divs {
                 if (td - t_to).abs() <= time_tol {
-                    apply_ko_div_jump(t_to, amt, &mut u);
+                    apply_ko_div_jump(t_to, t_to, amt, &mut u);
                 }
             }
         }
 
-        let mut val = extract_1d_valuation(&grid, &u, &prev_u, last_dt, spot);
-        if is_exercise_active_at(exercise, american_start, 0.0, expiry) {
-            val.price = val.price.max(plain_intrinsic(spot, strike, option_type));
+        if last_dt > 0.0 {
+            for &(td, amt) in divs {
+                if td <= time_tol {
+                    apply_ko_div_jump(0.0, last_dt, amt, &mut prev_u);
+                }
+            }
         }
-        Ok(val)
+
+        let floor = is_exercise_active_at(exercise, american_start, 0.0, expiry)
+            .then(|| plain_intrinsic(spot, strike, option_type));
+        Ok(extract_1d_valuation_with_floor(
+            &grid, &u, &prev_u, last_dt, spot, floor,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1799,7 +1835,9 @@ impl FdBlackScholesBarrierEngine {
         let mut c_act = vec![0.0; nx_act];
         let trbdf2 = TrBdf2Stepper::default();
 
+        let mut prev_u_act = u_act.clone();
         for &(t_from, t_to, is_damp) in &steps {
+            prev_u_act.copy_from_slice(&u_act);
             step_1d_bs(
                 &mut u_act,
                 &active_grid,
@@ -1929,6 +1967,45 @@ impl FdBlackScholesBarrierEngine {
             apply_knock_in_condition(t_to, &mut u_in)?;
         }
 
+        if last_dt > 0.0 {
+            let ex_active_0 = is_exercise_active_at(exercise, american_start, 0.0, expiry);
+            if ex_active_0 && divs.iter().any(|&(td, _)| td <= time_tol) {
+                for i in 0..nx_act {
+                    prev_u_act[i] = prev_u_act[i].max(intrinsic_act[i]);
+                }
+            }
+            for &(td, amt) in divs {
+                if td <= time_tol {
+                    apply_dividend_1d(&inactive_spots, &mut prev_in, amt);
+                    if let Some(blo) = barrier_lo {
+                        for i in 0..nx_in {
+                            let ex_spot = inactive_spots[i] - amt;
+                            if ex_spot < blo {
+                                let target = ex_spot.max(active_spots[0]);
+                                prev_in[i] =
+                                    linear_interp_clamped(&active_spots, &prev_u_act, target);
+                            }
+                        }
+                    }
+                    let mut prev_u_act_cum = prev_u_act.clone();
+                    apply_dividend_1d(&active_spots, &mut prev_u_act_cum, amt);
+                    if ex_active_0 {
+                        for i in 0..nx_act {
+                            prev_u_act_cum[i] = prev_u_act_cum[i].max(intrinsic_act[i]);
+                        }
+                    }
+                    let spline_cum = MonotoneCubicSpline::new(&active_grid.nodes, &prev_u_act_cum);
+                    if let Some(blo) = barrier_lo {
+                        prev_in[0] = spline_cum.eval(blo.ln());
+                    }
+                    if let Some(bhi) = barrier_hi {
+                        prev_in[nx_in - 1] = spline_cum.eval(bhi.ln());
+                    }
+                    prev_u_act = prev_u_act_cum;
+                }
+            }
+        }
+
         Ok(extract_1d_valuation(
             &inactive_grid,
             &u_in,
@@ -2055,16 +2132,25 @@ impl FdBlackScholesRebateEngine {
                 theta: 0.0,
             });
         }
+        let divs = coalesce_dividends(cash_dividends, expiry)?;
         if expiry == 0.0 {
+            let ex_spot = divs
+                .iter()
+                .fold(spot, |acc, &(_, amt)| (acc - amt).max(0.0));
+            let ex_touched_lo = barrier_lo.is_some_and(|b| ex_spot <= b + 1e-12 * b.max(1.0));
+            let ex_touched_hi = barrier_hi.is_some_and(|b| ex_spot >= b - 1e-12 * b.max(1.0));
+            let price = if ex_touched_lo || ex_touched_hi {
+                hit_val_at(0.0)
+            } else {
+                survival_payoff
+            };
             return Ok(FdValuation {
-                price: survival_payoff,
+                price,
                 delta: 0.0,
                 gamma: 0.0,
                 theta: 0.0,
             });
         }
-
-        let divs = coalesce_dividends(cash_dividends, expiry)?;
         let grid = build_bs_mesher(
             self.nx,
             spot,
@@ -2156,6 +2242,20 @@ impl FdBlackScholesRebateEngine {
                     }
                     if barrier_hi.is_some() {
                         u[nx - 1] = hit_val_at(t_to);
+                    }
+                }
+            }
+        }
+
+        if last_dt > 0.0 {
+            for &(td, amt) in &divs {
+                if td <= time_tol {
+                    apply_dividend_1d(&s_nodes, &mut prev_u, amt);
+                    if barrier_lo.is_some() {
+                        prev_u[0] = hit_val_at(last_dt);
+                    }
+                    if barrier_hi.is_some() {
+                        prev_u[nx - 1] = hit_val_at(last_dt);
                     }
                 }
             }
@@ -2469,9 +2569,9 @@ fn solve_heston_2d_core(
     let steps = build_aligned_time_steps(expiry, nt, &mandatory, damping_steps);
     let time_tol = 1e-10 * expiry.max(1.0);
 
-    let apply_div_2d = |t: f64, state: &mut [f64]| {
+    let apply_div_2d = |t_div: f64, t_bc: f64, state: &mut [f64]| {
         for &(td, amt) in divs {
-            if (td - t).abs() <= time_tol {
+            if (td - t_div).abs() <= time_tol {
                 let mut col = vec![0.0; nx];
                 let mut out_col = vec![0.0; nx];
                 for j in 0..nv {
@@ -2487,16 +2587,16 @@ fn solve_heston_2d_core(
                     }
                 }
                 if let Some(blo) = bc_lo_fn {
-                    state[0..nv].fill(blo(t));
+                    state[0..nv].fill(blo(t_bc));
                 }
                 if let Some(bhi) = bc_hi_fn {
-                    state[(nx - 1) * nv..nx * nv].fill(bhi(t));
+                    state[(nx - 1) * nv..nx * nv].fill(bhi(t_bc));
                 }
             }
         }
     };
 
-    apply_div_2d(expiry, &mut u);
+    apply_div_2d(expiry, expiry, &mut u);
 
     // Precompute constant 1D variance operator (`direction == 1`).
     let half_r = 0.5 * model.rate;
@@ -2703,7 +2803,11 @@ fn solve_heston_2d_core(
             },
         );
 
-        apply_div_2d(t_to, &mut u);
+        apply_div_2d(t_to, t_to, &mut u);
+    }
+
+    if last_dt > 0.0 {
+        apply_div_2d(0.0, last_dt, &mut prev_u);
     }
 
     let x0 = spot.ln();
@@ -2853,10 +2957,24 @@ fn model_check_and_single_heston(
 
     let divs = coalesce_dividends(&spec.cash_dividends, spec.expiry)?;
     if spec.expiry == 0.0 {
+        let ex_spot = divs
+            .iter()
+            .fold(spec.spot, |acc, &(_, amt)| (acc - amt).max(0.0));
+        let hit_by_div = if is_down {
+            ex_spot <= spec.barrier + eps
+        } else {
+            ex_spot >= spec.barrier - eps
+        };
         let p = if is_knock_in {
+            if hit_by_div {
+                plain_intrinsic(ex_spot, spec.strike, spec.option_type)
+            } else {
+                spec.rebate
+            }
+        } else if hit_by_div {
             spec.rebate
         } else {
-            plain_intrinsic(spec.spot, spec.strike, spec.option_type)
+            plain_intrinsic(ex_spot, spec.strike, spec.option_type)
         };
         return Ok(FdValuation {
             price: p,
@@ -3037,11 +3155,17 @@ impl FdHestonDoubleBarrierEngine {
 
         let divs = coalesce_dividends(&spec.cash_dividends, spec.expiry)?;
         if spec.expiry == 0.0 {
-            let p = match spec.barrier_type {
-                FdDoubleBarrierType::KnockOut => {
-                    plain_intrinsic(spec.spot, spec.strike, spec.option_type)
+            let ex_spot = divs
+                .iter()
+                .fold(spec.spot, |acc, &(_, amt)| (acc - amt).max(0.0));
+            let hit = ex_spot <= spec.barrier_lo + eps_lo || ex_spot >= spec.barrier_hi - eps_hi;
+            let p = match (spec.barrier_type, hit) {
+                (FdDoubleBarrierType::KnockIn, true) | (FdDoubleBarrierType::KnockOut, false) => {
+                    plain_intrinsic(ex_spot, spec.strike, spec.option_type)
                 }
-                FdDoubleBarrierType::KnockIn => spec.rebate,
+                (FdDoubleBarrierType::KnockIn, false) | (FdDoubleBarrierType::KnockOut, true) => {
+                    spec.rebate
+                }
             };
             return Ok(FdValuation {
                 price: p,
@@ -3259,16 +3383,25 @@ impl FdHestonRebateEngine {
                 theta: 0.0,
             });
         }
+        let divs = coalesce_dividends(cash_dividends, expiry)?;
         if expiry == 0.0 {
+            let ex_spot = divs
+                .iter()
+                .fold(spot, |acc, &(_, amt)| (acc - amt).max(0.0));
+            let ex_touched_lo = barrier_lo.is_some_and(|b| ex_spot <= b + 1e-12 * b.max(1.0));
+            let ex_touched_hi = barrier_hi.is_some_and(|b| ex_spot >= b - 1e-12 * b.max(1.0));
+            let price = if ex_touched_lo || ex_touched_hi {
+                hit_val_at(0.0)
+            } else {
+                survival_payoff
+            };
             return Ok(FdValuation {
-                price: survival_payoff,
+                price,
                 delta: 0.0,
                 gamma: 0.0,
                 theta: 0.0,
             });
         }
-
-        let divs = coalesce_dividends(cash_dividends, expiry)?;
         let bc_lo: Option<&dyn Fn(f64) -> f64> =
             barrier_lo.map(|_| &hit_val_at as &dyn Fn(f64) -> f64);
         let bc_hi: Option<&dyn Fn(f64) -> f64> =

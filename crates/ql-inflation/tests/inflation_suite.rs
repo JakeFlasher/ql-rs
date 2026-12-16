@@ -426,8 +426,7 @@ fn jy_zero_reversion_moments_and_observation_domains() {
         * (dt * dt * t0 + dt.powi(3) / 3.0)
         + 0.03_f64.powi(2) * dt
         + (-0.1 * 0.01 * 0.03 - rc) * dt * dt;
-    let expected_conv =
-        dt * (0.02_f64.powi(2) * t0 * t0 / 2.0 - rc * t0 - nr * (dt * t0 + t0 * t0 / 2.0));
+    let expected_conv = dt * (-0.02_f64.powi(2) * t0 * t0 / 2.0 + rc * t0 + nr * t0 * t0 / 2.0);
     assert!((var - expected_var).abs() < 1e-17);
     assert!((conv - expected_conv).abs() < 1e-17);
     assert!(ZeroInflationCurve::try_interpolated_cpi(100.0, 101.0, 0, 30).is_err());
@@ -435,6 +434,62 @@ fn jy_zero_reversion_moments_and_observation_domains() {
     assert_eq!(
         ZeroInflationCurve::try_interpolated_cpi(100.0, 101.0, 16, 30).unwrap(),
         100.5
+    );
+
+    // Nonzero-reversion JY convexity matches direct Q_n^{T1} numerical quadrature
+    let p_full = JarrowYildirimParams {
+        a_nom: 0.08,
+        sigma_nom: 0.012,
+        a_real: 0.05,
+        sigma_real: 0.015,
+        sigma_cpi: 0.025,
+        rho_nom_real: 0.35,
+        rho_nom_cpi: -0.20,
+        rho_real_cpi: 0.40,
+    };
+    let (t0_q, t1_q) = (2.0_f64, 3.0_f64);
+    let dt_q = t1_q - t0_q;
+    let (conv_q, _) = jarrow_yildirim_yoy_moments(&p_full, t0_q, t1_q);
+    let b_fn = |a: f64, tau: f64| (1.0 - (-a * tau).exp()) / a;
+    let br_dt = b_fn(p_full.a_real, dt_q);
+    // Composite Simpson integration on [0, t0] of exact Q_n^{T1} convexity integrand
+    let n_steps = 2000usize;
+    let h = t0_q / n_steps as f64;
+    let integrand = |s: f64| {
+        (-p_full.a_real * s).exp()
+            * (-p_full.sigma_real * p_full.sigma_real * b_fn(p_full.a_real, s)
+                + p_full.rho_real_cpi * p_full.sigma_real * p_full.sigma_cpi
+                + p_full.rho_nom_real
+                    * p_full.sigma_nom
+                    * p_full.sigma_real
+                    * b_fn(p_full.a_nom, s))
+    };
+    let mut quad = integrand(0.0) + integrand(t0_q);
+    for k in 1..n_steps {
+        let w = if k % 2 == 0 { 2.0 } else { 4.0 };
+        quad += w * integrand(k as f64 * h);
+    }
+    let expected_quad = br_dt * quad * (h / 3.0);
+    assert!(
+        (conv_q - expected_quad).abs() < 1e-15,
+        "JY conv={conv_q} vs quad={expected_quad}"
+    );
+
+    // Pure real-rate vol produces strictly negative convexity adjustment
+    let p_real_only = JarrowYildirimParams {
+        a_nom: 0.0,
+        sigma_nom: 0.0,
+        a_real: 0.0,
+        sigma_real: 0.02,
+        sigma_cpi: 0.0,
+        rho_nom_real: 0.0,
+        rho_nom_cpi: 0.0,
+        rho_real_cpi: 0.0,
+    };
+    let (conv_r, _) = jarrow_yildirim_yoy_moments(&p_real_only, 0.7, 1.9);
+    assert!(
+        (conv_r - (-1.176e-4)).abs() < 1e-17,
+        "pure real vol conv={conv_r}"
     );
 }
 
@@ -609,5 +664,25 @@ mod checked_bootstrap_tests {
             ),
             Err(InflationError::InvalidCurve)
         ));
+        // Failed later pillar rolls back all ArenaTape nodes cleanly.
+        let guard = ql_ad::TapeScope::guard();
+        let disc_tv = FlatForwardCurve::new(base, ql_ad::TapeScope::with_active(|t| t.input(0.02)));
+        let q1 = ql_ad::TapeScope::with_active(|t| t.input(0.02));
+        let q2 = ql_ad::TapeScope::with_active(|t| t.input(5.0));
+        let len_before = ql_ad::TapeScope::with_active(|t| t.len());
+        assert!(matches!(
+            ZeroInflationCurve::bootstrap_with_seasonality(
+                base,
+                100.0,
+                &disc_tv,
+                &[(1.0, q1), (2.0, q2)],
+                None
+            ),
+            Err(InflationError::InvalidCurve)
+        ));
+        assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), len_before);
+        if let Some(mut tape) = guard.stop() {
+            tape.clear();
+        }
     }
 }

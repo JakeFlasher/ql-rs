@@ -1,7 +1,7 @@
 //! Per-unit cumulative CPI cap/floor premiums. Interpolate normalized European
 //! payoffs at constant gross strike/forward, not annual vols or YoY optionlets.
 use crate::{CpiInterpolation, CpiObservation, DatedCpiError, MonthlyCpiIndex};
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
 
@@ -266,32 +266,34 @@ impl<T: Real> CpiPremiumSurface<T> {
         mut slices: Vec<CpiPremiumSlice<T>>,
         wings: CpiPremiumWings,
     ) -> Result<Self, E> {
-        let start =
-            CpiObservation::resolve(basis.start_date, basis.lag_months, basis.interpolation)?;
-        if slices.is_empty()
-            || basis.start_date > basis.reference_date
-            || start.latest_month() > basis.index.availability_month(basis.reference_date)?
-        {
-            return Err(E::InvalidInput);
-        }
-        slices.sort_by_key(|s| s.term.maturity);
-        let mut smiles: Vec<Smile<T>> = Vec::with_capacity(slices.len());
-        for s in slices {
-            let y = basis.years(s.term)?;
-            if let Some(prev) = smiles.last() {
-                if prev.term.maturity == s.term.maturity {
-                    return Err(E::Duplicate);
-                }
-                if prev.years >= y {
-                    return Err(E::InvalidInput);
-                }
+        TapeScope::rollback_on_err(|| {
+            let start =
+                CpiObservation::resolve(basis.start_date, basis.lag_months, basis.interpolation)?;
+            if slices.is_empty()
+                || basis.start_date > basis.reference_date
+                || start.latest_month() > basis.index.availability_month(basis.reference_date)?
+            {
+                return Err(E::InvalidInput);
             }
-            smiles.push(Smile::new(s, y, wings)?);
-        }
-        Ok(Self {
-            basis,
-            slices: smiles,
-            wings,
+            slices.sort_by_key(|s| s.term.maturity);
+            let mut smiles: Vec<Smile<T>> = Vec::with_capacity(slices.len());
+            for s in slices {
+                let y = basis.years(s.term)?;
+                if let Some(prev) = smiles.last() {
+                    if prev.term.maturity == s.term.maturity {
+                        return Err(E::Duplicate);
+                    }
+                    if prev.years >= y {
+                        return Err(E::InvalidInput);
+                    }
+                }
+                smiles.push(Smile::new(s, y, wings)?);
+            }
+            Ok(Self {
+                basis,
+                slices: smiles,
+                wings,
+            })
         })
     }
 
@@ -316,43 +318,45 @@ impl<T: Real> CpiPremiumSurface<T> {
         term: CpiPremiumTerm<T>,
         annual_strike: T,
     ) -> Result<CpiUnitPremiums<T>, E> {
-        let y = self.basis.years(term)?;
-        let (x, delta) = strike(annual_strike, y, term.forward_ratio)?;
-        let prices = &self.slices;
-        let otm = match prices.binary_search_by_key(&term.maturity, |s| s.term.maturity) {
-            Ok(i) => {
-                if prices[i].term.payment != term.payment {
-                    return Err(E::InvalidInput);
+        TapeScope::rollback_on_err(|| {
+            let y = self.basis.years(term)?;
+            let (x, delta) = strike(annual_strike, y, term.forward_ratio)?;
+            let prices = &self.slices;
+            let otm = match prices.binary_search_by_key(&term.maturity, |s| s.term.maturity) {
+                Ok(i) => {
+                    if prices[i].term.payment != term.payment {
+                        return Err(E::InvalidInput);
+                    }
+                    prices[i].otm(x, delta, self.wings)?
                 }
-                prices[i].otm(x, delta, self.wings)?
-            }
-            Err(i) if i > 0 && i < prices.len() => {
-                let (a, b) = (&prices[i - 1], &prices[i]);
-                let w = (y - a.years) / (b.years - a.years);
-                if !(0.0..=1.0).contains(&w) {
-                    return Err(E::InvalidInput);
+                Err(i) if i > 0 && i < prices.len() => {
+                    let (a, b) = (&prices[i - 1], &prices[i]);
+                    let w = (y - a.years) / (b.years - a.years);
+                    if !(0.0..=1.0).contains(&w) {
+                        return Err(E::InvalidInput);
+                    }
+                    lerp(
+                        a.otm(x, delta, self.wings)?,
+                        b.otm(x, delta, self.wings)?,
+                        T::from_f64(w),
+                    )
                 }
-                lerp(
-                    a.otm(x, delta, self.wings)?,
-                    b.otm(x, delta, self.wings)?,
-                    T::from_f64(w),
-                )
+                Err(_) => return Err(E::OutsideDomain),
+            };
+            let scale = term.payment_discount * term.forward_ratio;
+            let (c, p) = if delta.val() < 0. {
+                (otm - delta, otm)
+            } else {
+                (otm, otm + delta)
+            };
+            let result = CpiUnitPremiums {
+                cap: c * scale,
+                floor: p * scale,
+            };
+            if !(result.cap.all_lanes_finite() && result.floor.all_lanes_finite()) {
+                return Err(E::InvalidInput);
             }
-            Err(_) => return Err(E::OutsideDomain),
-        };
-        let scale = term.payment_discount * term.forward_ratio;
-        let (c, p) = if delta.val() < 0. {
-            (otm - delta, otm)
-        } else {
-            (otm, otm + delta)
-        };
-        let result = CpiUnitPremiums {
-            cap: c * scale,
-            floor: p * scale,
-        };
-        if !(result.cap.all_lanes_finite() && result.floor.all_lanes_finite()) {
-            return Err(E::InvalidInput);
-        }
-        Ok(result)
+            Ok(result)
+        })
     }
 }

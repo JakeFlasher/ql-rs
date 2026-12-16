@@ -2351,88 +2351,98 @@ impl SecondOrderTwinNet {
         &self,
         x: &[T],
     ) -> Result<ValueDeltaGamma<T>, DiscontinuousDmlError> {
-        let d = self.input_dim;
-        if x.len() != d || x.iter().any(|v| !v.all_lanes_finite()) {
-            return Err(DiscontinuousDmlError::InvalidInput(
-                "input state dimension mismatch or non-finite AD lane".to_string(),
-            ));
-        }
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let d = self.input_dim;
+            if x.len() != d || x.iter().any(|v| !v.all_lanes_finite()) {
+                return Err(DiscontinuousDmlError::InvalidInput(
+                    "input state dimension mismatch or non-finite AD lane".to_string(),
+                ));
+            }
 
-        let mut a: Vec<T> = (0..d)
-            .map(|p| (x[p] - self.x_mean[p]) / self.x_std[p])
-            .collect();
-        let mut j_mat = vec![vec![T::zero(); d]; d];
-        for (p, row) in j_mat.iter_mut().enumerate() {
-            row[p] = T::one();
-        }
-        let mut k_ten = vec![vec![vec![T::zero(); d]; d]; d];
+            let mut a: Vec<T> = (0..d)
+                .map(|p| (x[p] - self.x_mean[p]) / self.x_std[p])
+                .collect();
+            let mut j_mat = vec![vec![T::zero(); d]; d];
+            for (p, row) in j_mat.iter_mut().enumerate() {
+                row[p] = T::one();
+            }
+            let mut k_ten = vec![vec![vec![T::zero(); d]; d]; d];
 
-        for (w_mat, b_vec) in self.weights.iter().zip(self.biases.iter()) {
-            let n_in = a.len();
-            let n_out = b_vec.len();
-            let mut a_next = vec![T::zero(); n_out];
-            let mut j_next = vec![vec![T::zero(); d]; n_out];
-            let mut k_next = vec![vec![vec![T::zero(); d]; d]; n_out];
+            for (w_mat, b_vec) in self.weights.iter().zip(self.biases.iter()) {
+                let n_in = a.len();
+                let n_out = b_vec.len();
+                let mut a_next = vec![T::zero(); n_out];
+                let mut j_next = vec![vec![T::zero(); d]; n_out];
+                let mut k_next = vec![vec![vec![T::zero(); d]; d]; n_out];
 
-            for v in 0..n_out {
-                let w_row = &w_mat[v];
-                let mut z = T::from_f64(b_vec[v]);
-                let mut dz = vec![T::zero(); d];
-                let mut ddz = vec![vec![T::zero(); d]; d];
-                for u in 0..n_in {
-                    let w_vu = w_row[u];
-                    z += a[u] * w_vu;
+                for v in 0..n_out {
+                    let w_row = &w_mat[v];
+                    let mut z = T::from_f64(b_vec[v]);
+                    let mut dz = vec![T::zero(); d];
+                    let mut ddz = vec![vec![T::zero(); d]; d];
+                    for u in 0..n_in {
+                        let w_vu = w_row[u];
+                        z += a[u] * w_vu;
+                        for p in 0..d {
+                            dz[p] += j_mat[u][p] * w_vu;
+                            for q in p..d {
+                                ddz[p][q] += k_ten[u][p][q] * w_vu;
+                            }
+                        }
+                    }
+                    let (sig0, sig1, sig2) = self.activation.eval_jet2_generic(z);
+                    a_next[v] = sig0;
                     for p in 0..d {
-                        dz[p] += j_mat[u][p] * w_vu;
+                        j_next[v][p] = sig1 * dz[p];
                         for q in p..d {
-                            ddz[p][q] += k_ten[u][p][q] * w_vu;
+                            let val = sig2 * dz[p] * dz[q] + sig1 * ddz[p][q];
+                            k_next[v][p][q] = val;
+                            k_next[v][q][p] = val;
                         }
                     }
                 }
-                let (sig0, sig1, sig2) = self.activation.eval_jet2_generic(z);
-                a_next[v] = sig0;
+                a = a_next;
+                j_mat = j_next;
+                k_ten = k_next;
+            }
+
+            let n_last = a.len();
+            let mut f_std = T::from_f64(self.out_bias);
+            let mut g_std = vec![T::zero(); d];
+            let mut h_std = vec![vec![T::zero(); d]; d];
+            for u in 0..n_last {
+                let wu = self.out_weights[u];
+                f_std += a[u] * wu;
                 for p in 0..d {
-                    j_next[v][p] = sig1 * dz[p];
+                    g_std[p] += j_mat[u][p] * wu;
                     for q in p..d {
-                        let val = sig2 * dz[p] * dz[q] + sig1 * ddz[p][q];
-                        k_next[v][p][q] = val;
-                        k_next[v][q][p] = val;
+                        h_std[p][q] += k_ten[u][p][q] * wu;
                     }
                 }
             }
-            a = a_next;
-            j_mat = j_next;
-            k_ten = k_next;
-        }
 
-        let n_last = a.len();
-        let mut f_std = T::from_f64(self.out_bias);
-        let mut g_std = vec![T::zero(); d];
-        let mut h_std = vec![vec![T::zero(); d]; d];
-        for u in 0..n_last {
-            let wu = self.out_weights[u];
-            f_std += a[u] * wu;
+            let val = f_std * self.y_std + self.y_mean;
+            let delta: Vec<T> = (0..d)
+                .map(|p| g_std[p] * (self.y_std / self.x_std[p]))
+                .collect();
+            let mut gamma = vec![vec![T::zero(); d]; d];
             for p in 0..d {
-                g_std[p] += j_mat[u][p] * wu;
                 for q in p..d {
-                    h_std[p][q] += k_ten[u][p][q] * wu;
+                    let g_pq = h_std[p][q] * (self.y_std / (self.x_std[p] * self.x_std[q]));
+                    gamma[p][q] = g_pq;
+                    gamma[q][p] = g_pq;
                 }
             }
-        }
-
-        let val = f_std * self.y_std + self.y_mean;
-        let delta: Vec<T> = (0..d)
-            .map(|p| g_std[p] * (self.y_std / self.x_std[p]))
-            .collect();
-        let mut gamma = vec![vec![T::zero(); d]; d];
-        for p in 0..d {
-            for q in p..d {
-                let g_pq = h_std[p][q] * (self.y_std / (self.x_std[p] * self.x_std[q]));
-                gamma[p][q] = g_pq;
-                gamma[q][p] = g_pq;
+            if !val.all_lanes_finite()
+                || delta.iter().any(|v| !v.all_lanes_finite())
+                || gamma.iter().flatten().any(|v| !v.all_lanes_finite())
+            {
+                return Err(DiscontinuousDmlError::InvalidInput(
+                    "non-finite prediction or AD derivative lane in SecondOrderTwinNet".to_string(),
+                ));
             }
-        }
-        Ok((val, delta, gamma))
+            Ok((val, delta, gamma))
+        })
     }
 
     /// Evaluates the exact tri-objective Differential ML loss
@@ -3312,32 +3322,43 @@ impl GammaDiffPolynomialRegressor {
         &self,
         x: &[T],
     ) -> Result<ValueDeltaGamma<T>, DiscontinuousDmlError> {
-        let (phi0, phi1, phi2) = self.evaluate_basis_jet2(x)?;
-        let d = self.input_dim;
-        let k_len = self.coefficients.len();
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let (phi0, phi1, phi2) = self.evaluate_basis_jet2(x)?;
+            let d = self.input_dim;
+            let k_len = self.coefficients.len();
 
-        let mut val = T::zero();
-        for k in 0..k_len {
-            val += phi0[k] * self.coefficients[k];
-        }
-        let mut delta = vec![T::zero(); d];
-        let mut gamma = vec![vec![T::zero(); d]; d];
-        for j in 0..d {
-            let mut dj = T::zero();
+            let mut val = T::zero();
             for k in 0..k_len {
-                dj += phi1[j][k] * self.coefficients[k];
+                val += phi0[k] * self.coefficients[k];
             }
-            delta[j] = dj;
-            for l in j..d {
-                let mut gjl = T::zero();
+            let mut delta = vec![T::zero(); d];
+            let mut gamma = vec![vec![T::zero(); d]; d];
+            for j in 0..d {
+                let mut dj = T::zero();
                 for k in 0..k_len {
-                    gjl += phi2[j][l][k] * self.coefficients[k];
+                    dj += phi1[j][k] * self.coefficients[k];
                 }
-                gamma[j][l] = gjl;
-                gamma[l][j] = gjl;
+                delta[j] = dj;
+                for l in j..d {
+                    let mut gjl = T::zero();
+                    for k in 0..k_len {
+                        gjl += phi2[j][l][k] * self.coefficients[k];
+                    }
+                    gamma[j][l] = gjl;
+                    gamma[l][j] = gjl;
+                }
             }
-        }
-        Ok((val, delta, gamma))
+            if !val.all_lanes_finite()
+                || delta.iter().any(|v| !v.all_lanes_finite())
+                || gamma.iter().flatten().any(|v| !v.all_lanes_finite())
+            {
+                return Err(DiscontinuousDmlError::InvalidInput(
+                    "non-finite prediction or AD derivative lane in GammaDiffPolynomialRegressor"
+                        .to_string(),
+                ));
+            }
+            Ok((val, delta, gamma))
+        })
     }
 }
 

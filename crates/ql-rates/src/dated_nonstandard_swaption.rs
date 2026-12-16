@@ -1507,12 +1507,21 @@ pub fn generate_calibrating_swaption_basket<
                     return Err(DatedNonstandardSwaptionError::BasketCalibrationFailed);
                 }
 
-                let sol_u = ql_math::levenberg_marquardt(
+                let best_point: std::cell::RefCell<(f64, DVector<f64>)> =
+                    std::cell::RefCell::new((f64::INFINITY, start.clone()));
+                let sol_u = match ql_math::levenberg_marquardt(
                     start,
                     |u| {
                         let Some((r_right, j_right)) = eval_rj(u, false) else {
                             return (DVector::from_element(3, f64::NAN), DMatrix::zeros(3, 3));
                         };
+                        let c = r_right.norm_squared();
+                        if c.is_finite() {
+                            let mut bp = best_point.borrow_mut();
+                            if c < bp.0 {
+                                *bp = (c, u.clone());
+                            }
+                        }
                         let total_m = (u[1].abs().min(max_maturity) * 12.0).max(1.0);
                         let m_lo = total_m.floor() as i32;
                         if m_lo > 1 && (total_m - m_lo as f64) <= 1e-7 {
@@ -1528,8 +1537,18 @@ pub fn generate_calibrating_swaption_basket<
                     },
                     1e-10,
                     300,
-                )
-                .map_err(|_| DatedNonstandardSwaptionError::BasketCalibrationFailed)?;
+                ) {
+                    Ok(sol) => sol,
+                    Err(ql_math::MathError::MaxIterations) => {
+                        let (best_cost, best_u) = best_point.into_inner();
+                        if best_cost.is_finite() && best_cost <= 1e-6 {
+                            best_u
+                        } else {
+                            return Err(DatedNonstandardSwaptionError::BasketCalibrationFailed);
+                        }
+                    }
+                    Err(_) => return Err(DatedNonstandardSwaptionError::BasketCalibrationFailed),
+                };
                 let sol = [sol_u[0] * nom_scale, sol_u[1], sol_u[2] * rate_scale];
 
                 let solved_side = if sol[0] < 0.0 {

@@ -1,7 +1,7 @@
 //! Dated interbank and overnight observations. Forecast time is measured by the
 //! forwarding curve's clock; the simple deposit accrues on the index's clock.
 use crate::YieldTermStructure;
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_time::{
     BitsetCalendar, BusinessDayConvention as Bdc, Date, DayCounter, Period, TimeError, Weekday,
 };
@@ -421,15 +421,17 @@ impl RateIndex {
         curve: &(impl YieldTermStructure<T> + ?Sized),
         curve_clock: &DayCounter,
     ) -> Result<T, RateIndexError> {
-        let o = self.resolve(fixing)?;
-        let growth = forecast_log_growth(o.value_date, o.maturity_date, curve, curve_clock)?;
-        let rate = match self.kind {
-            IndexKind::Standard | IndexKind::Bma => growth.exp_m1() / o.year_fraction,
-            IndexKind::ExponentialAnnual => (growth / o.year_fraction).exp_m1(),
-        };
-        rate.all_lanes_finite()
-            .then_some(rate)
-            .ok_or(RateIndexError::InvalidProjection)
+        TapeScope::rollback_on_err(|| {
+            let o = self.resolve(fixing)?;
+            let growth = forecast_log_growth(o.value_date, o.maturity_date, curve, curve_clock)?;
+            let rate = match self.kind {
+                IndexKind::Standard | IndexKind::Bma => growth.exp_m1() / o.year_fraction,
+                IndexKind::ExponentialAnnual => (growth / o.year_fraction).exp_m1(),
+            };
+            rate.all_lanes_finite()
+                .then_some(rate)
+                .ok_or(RateIndexError::InvalidProjection)
+        })
     }
 
     pub fn fixing<T: Real>(
@@ -441,12 +443,14 @@ impl RateIndex {
         curve: &(impl YieldTermStructure<T> + ?Sized),
         curve_clock: &DayCounter,
     ) -> Result<T, RateIndexError> {
-        if let Some(x) = self.historical_fixing(fixing, as_of, policy, history)? {
-            return Ok(T::from_f64(x));
-        }
-        // The forwarding curve may start at spot settlement. Its domain
-        // applies to the underlying deposit, not the history cut-off date.
-        self.forecast_fixing(fixing, curve, curve_clock)
+        TapeScope::rollback_on_err(|| {
+            if let Some(x) = self.historical_fixing(fixing, as_of, policy, history)? {
+                return Ok(T::from_f64(x));
+            }
+            // The forwarding curve may start at spot settlement. Its domain
+            // applies to the underlying deposit, not the history cut-off date.
+            self.forecast_fixing(fixing, curve, curve_clock)
+        })
     }
 }
 
@@ -458,26 +462,32 @@ pub fn forecast_log_growth<T: Real>(
     curve: &(impl YieldTermStructure<T> + ?Sized),
     curve_clock: &DayCounter,
 ) -> Result<T, RateIndexError> {
-    let origin = curve.reference_date();
-    let a = curve_clock.year_fraction(origin, start, None, None);
-    let b = curve_clock.year_fraction(origin, end, None, None);
-    if start < origin || end < start || !a.is_finite() || !b.is_finite() || !(0.0..=b).contains(&a)
-    {
-        return Err(RateIndexError::InvalidProjection);
-    }
-    let d0 = curve.discount_factor(a);
-    let d1 = curve.discount_factor(b);
-    if !d0.all_lanes_finite() || !d1.all_lanes_finite() || d0.val() <= 0. || d1.val() <= 0. {
-        return Err(RateIndexError::InvalidProjection);
-    }
-    let g = if (d0.val() - d1.val()).abs() <= 0.5 * d1.val() {
-        ((d0 - d1) / d1).ln_1p()
-    } else {
-        d0.ln() - d1.ln()
-    };
-    g.all_lanes_finite()
-        .then_some(g)
-        .ok_or(RateIndexError::InvalidProjection)
+    TapeScope::rollback_on_err(|| {
+        let origin = curve.reference_date();
+        let a = curve_clock.year_fraction(origin, start, None, None);
+        let b = curve_clock.year_fraction(origin, end, None, None);
+        if start < origin
+            || end < start
+            || !a.is_finite()
+            || !b.is_finite()
+            || !(0.0..=b).contains(&a)
+        {
+            return Err(RateIndexError::InvalidProjection);
+        }
+        let d0 = curve.discount_factor(a);
+        let d1 = curve.discount_factor(b);
+        if !d0.all_lanes_finite() || !d1.all_lanes_finite() || d0.val() <= 0. || d1.val() <= 0. {
+            return Err(RateIndexError::InvalidProjection);
+        }
+        let g = if (d0.val() - d1.val()).abs() <= 0.5 * d1.val() {
+            ((d0 - d1) / d1).ln_1p()
+        } else {
+            d0.ln() - d1.ln()
+        };
+        g.all_lanes_finite()
+            .then_some(g)
+            .ok_or(RateIndexError::InvalidProjection)
+    })
 }
 
 /// Immutable, validated fixing-date observations for a single index and tenor.

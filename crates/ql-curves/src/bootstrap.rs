@@ -84,6 +84,16 @@ impl<T: Real> CalibrationHelper<T> for FraInstrument {
         self.quote
     }
 }
+fn scale_period(period: Period, k: i32) -> Period {
+    match period {
+        Period::Days(n) => Period::Days(n.saturating_mul(k)),
+        Period::Weeks(n) => Period::Weeks(n.saturating_mul(k)),
+        Period::Months(n) => Period::Months(n.saturating_mul(k)),
+        Period::Years(n) => Period::Years(n.saturating_mul(k)),
+        Period::Frequency(n, f) => Period::Frequency(n.saturating_mul(k), f),
+    }
+}
+
 fn single_curve_swap_par_rate<T: Real>(
     start: Date,
     end: Date,
@@ -94,12 +104,17 @@ fn single_curve_swap_par_rate<T: Real>(
     let mut ann = T::zero();
     let mut prev = start;
     let period = Period::from(frequency);
+    let mut k = 1i32;
     while prev < end {
-        let next = prev.add_period(period, false).min(end);
+        let next = start.add_period(scale_period(period, k), false).min(end);
         let tau = day_counter.year_fraction(prev, next, None, None);
         let t = curve_time(day_counter, c.reference_date(), next);
         ann += c.discount_factor(t) * tau;
+        if next <= prev {
+            break;
+        }
         prev = next;
+        k = k.saturating_add(1);
     }
     let p0 = c.discount_factor(curve_time(day_counter, c.reference_date(), start));
     let pe = c.discount_factor(curve_time(day_counter, c.reference_date(), end));
@@ -1680,8 +1695,12 @@ impl IrsSwapInstrument {
         let mut floating = T::zero();
         let mut prev = self.start;
         let period = Period::from(self.frequency);
+        let mut k = 1i32;
         while prev < self.end {
-            let next = prev.add_period(period, false).min(self.end);
+            let next = self
+                .start
+                .add_period(scale_period(period, k), false)
+                .min(self.end);
             let tau = self.day_counter.year_fraction(prev, next, None, None);
             let t = self
                 .day_counter
@@ -1693,7 +1712,11 @@ impl IrsSwapInstrument {
                 .year_fraction(projection.reference_date(), prev, None, None);
             floating +=
                 (projection.discount_factor(a) / projection.discount_factor(t) - T::one()) * p;
+            if next <= prev {
+                break;
+            }
             prev = next;
+            k = k.saturating_add(1);
         }
         floating / fixed
     }

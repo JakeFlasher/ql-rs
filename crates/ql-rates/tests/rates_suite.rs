@@ -4526,3 +4526,31 @@ fn g2_extreme_seed_v_fn_and_twist_swaption_hessian_and_primal_parity() {
         assert_eq!(recorded.val.to_bits(), value.to_bits());
     }
 }
+
+#[test]
+fn g2_twist_swaption_rolls_back_tape_on_negative_strike_error() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_rates::{
+        BrigoMercurioG2TwistSwaptionSpec, try_price_brigo_mercurio_g2_twist_and_swaption,
+    };
+
+    let guard = TapeScope::guard();
+    let k_tv = TapeScope::with_active(|t| t.input(-0.01));
+    let before = TapeScope::with_active(|t| t.len());
+    let c = TapeVar::from_f64;
+    let res = try_price_brigo_mercurio_g2_twist_and_swaption(&BrigoMercurioG2TwistSwaptionSpec {
+        a: c(0.10),
+        sigma: c(0.01),
+        b: c(0.20),
+        eta: c(0.015),
+        rho: c(-0.5),
+        flat_zero_rate: c(0.03),
+        option_expiry: c(1.0),
+        swap_payment_times: vec![c(2.0), c(3.0), c(4.0)],
+        fixed_strike: k_tv,
+        notional: c(1.0),
+    });
+    assert!(res.is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

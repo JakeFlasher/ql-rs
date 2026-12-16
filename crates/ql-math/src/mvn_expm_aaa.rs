@@ -5,7 +5,7 @@
 //! this gives the same answer for `Dual`, `Dual2` and reverse-mode scalars while
 //! retaining local first and second derivatives.
 use nalgebra::DMatrix;
-use ql_ad::{Real, ScaledJetCoeff};
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
 use std::fmt;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,97 +187,278 @@ fn bvn_rect(a: f64, b: f64, c: f64, d: f64, rho: f64) -> f64 {
     let bvn = |x: f64, y: f64| crate::distributions::bivariate_normal_cdf(x, y, rho);
     (bvn(b, d) - bvn(a, d) - bvn(b, c) + bvn(a, c)).clamp(0.0, 1.0)
 }
-fn finite_lift<T: Real + 'static>(inputs: &[T], value: f64, f: impl Fn(&[f64]) -> f64) -> T {
+fn finite_lift_fallible<T: Real + 'static>(
+    inputs: &[T],
+    max_steps: &[f64],
+    value: f64,
+    f: impl Fn(&[f64]) -> Result<f64, MvnExpmAaaError>,
+) -> Result<T, MvnExpmAaaError> {
+    if !value.is_finite() {
+        return Err(MvnExpmAaaError::NonFiniteInput);
+    }
     if inputs.is_empty()
         || (!T::needs_second_order() && inputs.iter().all(|v| !v.has_nonzero_derivative_lanes()))
     {
-        return T::from_f64(value);
+        return Ok(T::from_f64(value));
     }
     let x: Vec<f64> = inputs.iter().map(|v| v.val()).collect();
     let n = x.len();
     let mut grad = vec![0.0; n];
     let mut hess = vec![vec![0.0; n]; n];
+    let mut steps = vec![0.0; n];
+    let mut plus = x.clone();
+    let mut minus = x.clone();
     for i in 0..n {
-        let ei = 1e-5 * (1.0 + x[i].abs());
-        let mut plus = x.clone();
-        let mut minus = x.clone();
-        plus[i] += ei;
-        minus[i] -= ei;
-        let fp = f(&plus);
-        let fm = f(&minus);
-        grad[i] = (fp - fm) / (2.0 * ei);
-        hess[i][i] = (fp - 2.0 * value + fm) / (ei * ei);
-        for j in 0..i {
-            let ej = 1e-5 * (1.0 + x[j].abs());
-            let mut pp = x.clone();
-            let mut pm = x.clone();
-            let mut mp = x.clone();
-            let mut mm = x.clone();
-            pp[i] += ei;
-            pp[j] += ej;
-            pm[i] += ei;
-            pm[j] -= ej;
-            mp[i] -= ei;
-            mp[j] += ej;
-            mm[i] -= ei;
-            mm[j] -= ej;
-            let v = (f(&pp) - f(&pm) - f(&mp) + f(&mm)) / (4.0 * ei * ej);
-            hess[i][j] = v;
-            hess[j][i] = v;
+        let mut ei = (1e-5 * (1.0 + x[i].abs())).min(max_steps[i]);
+        if !ei.is_finite() || ei <= 0.0 {
+            return Err(MvnExpmAaaError::ConvergenceFailed);
+        }
+        let mut ok_pair = None;
+        for _ in 0..16 {
+            plus[i] = x[i] + ei;
+            minus[i] = x[i] - ei;
+            if plus[i] == x[i] || minus[i] == x[i] {
+                break;
+            }
+            if let (Ok(fp), Ok(fm)) = (f(&plus), f(&minus))
+                && fp.is_finite()
+                && fm.is_finite()
+            {
+                ok_pair = Some((ei, fp, fm));
+                break;
+            }
+            ei *= 0.25;
+        }
+        plus[i] = x[i];
+        minus[i] = x[i];
+        let (ei_ok, fp, fm) = ok_pair.ok_or(MvnExpmAaaError::ConvergenceFailed)?;
+        steps[i] = ei_ok;
+        grad[i] = (fp - fm) / (2.0 * ei_ok);
+        hess[i][i] = (fp - 2.0 * value + fm) / (ei_ok * ei_ok);
+        if !grad[i].is_finite() || !hess[i][i].is_finite() {
+            return Err(MvnExpmAaaError::NonFiniteInput);
         }
     }
-    T::lift_jet2_fn(
+    if T::needs_second_order() {
+        let mut pp = x.clone();
+        let mut pm = x.clone();
+        let mut mp = x.clone();
+        let mut mm = x.clone();
+        for i in 0..n {
+            for j in 0..i {
+                let mut ei = steps[i];
+                let mut ej = steps[j];
+                let mut ok_quad = None;
+                for _ in 0..16 {
+                    pp[i] = x[i] + ei;
+                    pp[j] = x[j] + ej;
+                    pm[i] = x[i] + ei;
+                    pm[j] = x[j] - ej;
+                    mp[i] = x[i] - ei;
+                    mp[j] = x[j] + ej;
+                    mm[i] = x[i] - ei;
+                    mm[j] = x[j] - ej;
+                    if pp[i] == x[i] || pp[j] == x[j] {
+                        break;
+                    }
+                    if let (Ok(vpp), Ok(vpm), Ok(vmp), Ok(vmm)) = (f(&pp), f(&pm), f(&mp), f(&mm))
+                        && vpp.is_finite()
+                        && vpm.is_finite()
+                        && vmp.is_finite()
+                        && vmm.is_finite()
+                    {
+                        ok_quad = Some((ei, ej, vpp, vpm, vmp, vmm));
+                        break;
+                    }
+                    ei *= 0.25;
+                    ej *= 0.25;
+                }
+                pp[i] = x[i];
+                pp[j] = x[j];
+                pm[i] = x[i];
+                pm[j] = x[j];
+                mp[i] = x[i];
+                mp[j] = x[j];
+                mm[i] = x[i];
+                mm[j] = x[j];
+                let (ei_ok, ej_ok, vpp, vpm, vmp, vmm) =
+                    ok_quad.ok_or(MvnExpmAaaError::ConvergenceFailed)?;
+                let v = (vpp - vpm - vmp + vmm) / (4.0 * ei_ok * ej_ok);
+                if !v.is_finite() {
+                    return Err(MvnExpmAaaError::NonFiniteInput);
+                }
+                hess[i][j] = v;
+                hess[j][i] = v;
+            }
+        }
+    }
+    let out = T::lift_jet2_fn(
         inputs,
         value,
         |i| ScaledJetCoeff::from_f64(grad[i]),
         |i, j| ScaledJetCoeff::from_f64(hess[i][j]),
-    )
+    );
+    if !out.all_lanes_finite() {
+        return Err(MvnExpmAaaError::NonFiniteInput);
+    }
+    Ok(out)
+}
+
+fn student_t_log_norm_f64(nu: f64) -> f64 {
+    if nu >= 1e4 {
+        let inv = 1.0 / nu;
+        let inv2 = inv * inv;
+        -0.5 * std::f64::consts::TAU.ln()
+            + inv * (-0.25 + inv2 * (1.0 / 24.0 + inv2 * (-1.0 / 20.0 + inv2 * (17.0 / 112.0))))
+    } else {
+        libm::lgamma((nu + 1.0) * 0.5)
+            - libm::lgamma(nu * 0.5)
+            - 0.5 * (nu * std::f64::consts::PI).ln()
+    }
+}
+
+fn student_t_pdf_f64(x: f64, nu: f64) -> f64 {
+    let log_norm = student_t_log_norm_f64(nu);
+    let ax = x.abs();
+    let log_kernel = if nu >= 1e4 {
+        if ax > 1e150 {
+            -(nu + 1.0) * (ax.ln() - 0.5 * nu.ln())
+        } else if nu > 1e200 && ax < 1e50 {
+            -0.5 * x * x
+        } else {
+            -0.5 * (nu + 1.0) * (x * x / nu).ln_1p()
+        }
+    } else {
+        let ratio = ax / nu.sqrt();
+        if ratio > 1e150 {
+            -(nu + 1.0) * ratio.ln()
+        } else {
+            -0.5 * (nu + 1.0) * (ratio * ratio).ln_1p()
+        }
+    };
+    (log_norm + log_kernel).exp()
+}
+
+fn student_t_cdf_f64(x: f64, nu: f64) -> Result<f64, MvnExpmAaaError> {
+    if x.is_nan() || !nu.is_finite() || nu <= 0.0 {
+        return Err(MvnExpmAaaError::NonFiniteInput);
+    }
+    if x == 0.0 {
+        return Ok(0.5);
+    }
+    if x == f64::NEG_INFINITY {
+        return Ok(0.0);
+    }
+    if x == f64::INFINITY {
+        return Ok(1.0);
+    }
+    if nu >= 1e4 {
+        // Hill (1970) ACM Algorithm 395 asymptotic normal transformation:
+        // < 1e-14 error across all nu >= 1e4 with zero lgamma cancellation.
+        let ax = x.abs();
+        let z_corr = if nu > 1e100 {
+            ax
+        } else {
+            let a = nu - 0.5;
+            let b = 48.0 * a * a;
+            let u = if ax > 1e150 {
+                2.0 * ax.ln() - nu.ln()
+            } else {
+                (x * x / nu).ln_1p()
+            };
+            let z2 = a * u;
+            if z2 > 1600.0 {
+                return Ok(if x >= 0.0 { 1.0 } else { 0.0 });
+            }
+            let z = z2.sqrt();
+            z + z
+                * (((((-0.4 * z2 - 3.3) * z2 - 24.0) * z2 - 85.5) / (0.8 * z2 * z2 + 100.0 + b)
+                    + z2
+                    + 3.0)
+                    / b)
+        };
+        let tail = 0.5 * libm::erfc(z_corr * std::f64::consts::FRAC_1_SQRT_2);
+        return Ok(if x >= 0.0 {
+            (1.0 - tail).clamp(0.0, 1.0)
+        } else {
+            tail.clamp(0.0, 1.0)
+        });
+    }
+    let sqrt_nu = nu.sqrt();
+    let ax = x.abs();
+    if ax < 1.5 && ax < sqrt_nu {
+        let ratio = ax / sqrt_nu;
+        let r2 = ratio * ratio;
+        let s = r2 / (1.0 + r2);
+        let ib = crate::copulas_stats_ext::try_incomplete_beta_f64(0.5, 0.5 * nu, s)
+            .map_err(|_| MvnExpmAaaError::ConvergenceFailed)?;
+        let half_ib = 0.5 * ib;
+        Ok(if x >= 0.0 {
+            (0.5 + half_ib).clamp(0.0, 1.0)
+        } else {
+            (0.5 - half_ib).clamp(0.0, 1.0)
+        })
+    } else {
+        let r = sqrt_nu / ax;
+        let r2 = r * r;
+        let tail = if r2 > f64::MIN_POSITIVE {
+            let t = r2 / (1.0 + r2);
+            let ib = crate::copulas_stats_ext::try_incomplete_beta_f64(0.5 * nu, 0.5, t)
+                .map_err(|_| MvnExpmAaaError::ConvergenceFailed)?;
+            0.5 * ib
+        } else {
+            let log_tail = nu * r.ln() - (0.5 * nu).ln() + libm::lgamma(0.5 * (nu + 1.0))
+                - libm::lgamma(0.5 * nu)
+                - 0.5 * std::f64::consts::PI.ln()
+                - std::f64::consts::LN_2;
+            log_tail.exp()
+        };
+        Ok(if x >= 0.0 {
+            (1.0 - tail).clamp(0.0, 1.0)
+        } else {
+            tail.clamp(0.0, 1.0)
+        })
+    }
 }
 
 pub fn student_t_cdf<T: Real + 'static>(x: T, nu: f64) -> Result<T, MvnExpmAaaError> {
-    if !nu.is_finite() || nu <= 0.0 || !x.val().is_finite() {
-        return Err(MvnExpmAaaError::NonFiniteInput);
-    }
-    let v = nu;
-    let n = 2048usize;
-    let z = x.val();
-    let norm = (libm::lgamma((v + 1.0) * 0.5) - libm::lgamma(v * 0.5)).exp()
-        / (v * std::f64::consts::PI).sqrt();
-    let integrate = |upper: f64| -> f64 {
-        let upper = upper.abs().min(16.0);
-        if upper == 0.0 {
-            return 0.0;
+    TapeScope::rollback_on_err(|| {
+        if !nu.is_finite() || nu <= 0.0 || !x.all_lanes_finite() {
+            return Err(MvnExpmAaaError::NonFiniteInput);
         }
-        let step = upper / n as f64;
-        (0..=n)
-            .map(|i| {
-                let y = i as f64 * step;
-                let w = if i == 0 || i == n {
-                    1.0
-                } else if i % 2 == 1 {
-                    4.0
-                } else {
-                    2.0
-                };
-                w * norm * (1.0 + y * y / v).powf(-(v + 1.0) * 0.5)
-            })
-            .sum::<f64>()
-            * step
-            / 3.0
-    };
-    let val = if z >= 0.0 {
-        0.5 + integrate(z)
-    } else {
-        0.5 - integrate(z)
-    };
-    Ok(finite_lift(&[x], val, |xs| {
-        let y = xs[0];
-        if y >= 0.0 {
-            0.5 + integrate(y)
+        let z = x.val();
+        let val = student_t_cdf_f64(z, nu)?;
+        if !T::needs_second_order() && !x.has_nonzero_derivative_lanes() {
+            return Ok(T::from_f64(val));
+        }
+        let pdf = student_t_pdf_f64(z, nu);
+        let dpdf = if pdf == 0.0 {
+            0.0
+        } else if nu >= 1e4 {
+            if z.abs() > 1e150 {
+                -pdf * (nu + 1.0) / z
+            } else {
+                -pdf * (1.0 + 1.0 / nu) * z / (1.0 + z * z / nu)
+            }
         } else {
-            0.5 - integrate(y)
+            let ratio = z / nu.sqrt();
+            if ratio.abs() > 1e150 {
+                -pdf * (nu + 1.0) / z
+            } else {
+                -pdf * (nu + 1.0) * (z / nu) / (1.0 + ratio * ratio)
+            }
+        };
+        let out = T::lift_jet2_fn(
+            &[x],
+            val,
+            |_| ScaledJetCoeff::from_f64(pdf),
+            |_, _| ScaledJetCoeff::from_f64(dpdf),
+        );
+        if !out.all_lanes_finite() {
+            return Err(MvnExpmAaaError::NonFiniteInput);
         }
-    }))
+        Ok(out)
+    })
 }
 
 pub fn bivariate_student_t_cdf<T: Real + 'static>(
@@ -286,52 +467,63 @@ pub fn bivariate_student_t_cdf<T: Real + 'static>(
     rho: T,
     nu: f64,
 ) -> Result<T, MvnExpmAaaError> {
-    if !nu.is_finite()
-        || nu <= 0.0
-        || !h.val().is_finite()
-        || !k.val().is_finite()
-        || !rho.val().is_finite()
-        || rho.val().abs() >= 1.0
-    {
-        return Err(MvnExpmAaaError::NonFiniteInput);
-    }
-    // Every centred elliptical law has the same orthant probability.  This
-    // closed form avoids quadrature tail error and is particularly useful for
-    // correlation-jet calibration around the ATM point.
-    if h.val() == 0.0 && k.val() == 0.0 {
-        let angle = (rho / (T::one() - rho * rho).sqrt()).atan();
-        return Ok(T::from_f64(0.25) + angle / T::from_f64(2.0 * std::f64::consts::PI));
-    }
-    let val = bivariate_student_t_cdf_simpson_f64(h.val(), k.val(), rho.val(), nu, 2048);
-    Ok(finite_lift(&[h, k, rho], val.clamp(0.0, 1.0), |xs| {
-        bivariate_student_t_cdf_f64(xs[0], xs[1], xs[2], nu)
-    }))
-}
-fn student_t_cdf_f64(x: f64, nu: f64) -> f64 {
-    let n = 1024usize;
-    let lo = -16.0;
-    let hi = x.clamp(lo, 16.0);
-    if hi <= lo {
-        return 0.0;
-    }
-    let step = (hi - lo) / n as f64;
-    let c = (libm::lgamma((nu + 1.0) * 0.5) - libm::lgamma(nu * 0.5)).exp()
-        / (nu * std::f64::consts::PI).sqrt();
-    (0..=n)
-        .map(|i| {
-            let y = lo + i as f64 * step;
-            let w = if i == 0 || i == n {
-                1.0
-            } else if i % 2 == 1 {
-                4.0
-            } else {
-                2.0
-            };
-            w * c * (1.0 + y * y / nu).powf(-(nu + 1.0) * 0.5)
-        })
-        .sum::<f64>()
-        * step
-        / 3.0
+    TapeScope::rollback_on_err(|| {
+        if !nu.is_finite()
+            || nu <= 0.0
+            || !h.all_lanes_finite()
+            || !k.all_lanes_finite()
+            || !rho.all_lanes_finite()
+            || rho.val().abs() >= 1.0
+        {
+            return Err(MvnExpmAaaError::NonFiniteInput);
+        }
+        if h.val() == 0.0 && k.val() == 0.0 {
+            let r = rho.val();
+            let one_m_r2 = (1.0 - r) * (1.0 + r);
+            let s = one_m_r2.sqrt();
+            let val = 0.25 + r.asin() / std::f64::consts::TAU;
+            if !T::needs_second_order()
+                && !h.has_nonzero_derivative_lanes()
+                && !k.has_nonzero_derivative_lanes()
+                && !rho.has_nonzero_derivative_lanes()
+            {
+                return Ok(T::from_f64(val));
+            }
+            let d_hk = 0.5 * student_t_pdf_f64(0.0, nu);
+            let inv_2pi_s = 1.0 / (std::f64::consts::TAU * s);
+            let grad = [d_hk, d_hk, inv_2pi_s];
+            let d2_diag = -r * inv_2pi_s;
+            let d2_rhorho = r * inv_2pi_s / one_m_r2;
+            let hess = [
+                [d2_diag, inv_2pi_s, 0.0],
+                [inv_2pi_s, d2_diag, 0.0],
+                [0.0, 0.0, d2_rhorho],
+            ];
+            let out = T::lift_jet2_fn(
+                &[h, k, rho],
+                val,
+                |i| ScaledJetCoeff::from_f64(grad[i]),
+                |i, j| ScaledJetCoeff::from_f64(hess[i][j]),
+            );
+            if !out.all_lanes_finite() {
+                return Err(MvnExpmAaaError::NonFiniteInput);
+            }
+            return Ok(out);
+        }
+        let val = bivariate_student_t_cdf_f64(h.val(), k.val(), rho.val(), nu)?.clamp(0.0, 1.0);
+        let max_rho_step = 0.25 * (1.0 - rho.val().abs());
+        finite_lift_fallible(
+            &[h, k, rho],
+            &[f64::INFINITY, f64::INFINITY, max_rho_step],
+            val,
+            |xs| {
+                if xs[2].abs() >= 1.0 {
+                    return Err(MvnExpmAaaError::NonSpdCorrelation);
+                }
+                bivariate_student_t_cdf_f64(xs[0], xs[1], xs[2], nu)
+            },
+        )
+    })
 }
 
 fn lift_corr_rectangle_cdf<T, F>(
@@ -351,13 +543,59 @@ where
         .map(|i| (0..d).map(|j| corr[(i, j)].val()).collect())
         .collect();
     let f0 = eval_rect(&lo, &hi, &r)?;
-    let mut inputs = lower.iter().chain(upper).copied().collect::<Vec<_>>();
-    for i in 0..d {
-        for j in (i + 1)..d {
-            inputs.push(corr[(i, j)]);
+
+    // Keep infinite bounds fixed at +-inf so finite differences only perturb finite variables.
+    let mut base_z = Vec::with_capacity(2 * d + d * d.saturating_sub(1) / 2);
+    base_z.extend_from_slice(&lo);
+    base_z.extend_from_slice(&hi);
+    for (i, row) in r.iter().enumerate() {
+        for &val in row.iter().skip(i + 1) {
+            base_z.push(val);
         }
     }
-    let eval = |z: &[f64]| {
+
+    let mut active_inputs = Vec::new();
+    let mut active_indices = Vec::new();
+    let mut max_steps = Vec::new();
+    for i in 0..d {
+        let gap_step = if lo[i].is_finite() && hi[i].is_finite() {
+            0.2 * (hi[i] - lo[i])
+        } else {
+            f64::INFINITY
+        };
+        if lo[i].is_finite() {
+            active_inputs.push(lower[i]);
+            active_indices.push(i);
+            max_steps.push(gap_step);
+        }
+    }
+    for i in 0..d {
+        let gap_step = if lo[i].is_finite() && hi[i].is_finite() {
+            0.2 * (hi[i] - lo[i])
+        } else {
+            f64::INFINITY
+        };
+        if hi[i].is_finite() {
+            active_inputs.push(upper[i]);
+            active_indices.push(d + i);
+            max_steps.push(gap_step);
+        }
+    }
+    let mut k_idx = 2 * d;
+    for (i, row) in r.iter().enumerate() {
+        for (j, &rij) in row.iter().enumerate().skip(i + 1) {
+            active_inputs.push(corr[(i, j)]);
+            active_indices.push(k_idx);
+            max_steps.push(0.25 * (1.0 - rij.abs()));
+            k_idx += 1;
+        }
+    }
+
+    let eval = |active_vals: &[f64]| -> Result<f64, MvnExpmAaaError> {
+        let mut z = base_z.clone();
+        for (&idx, &v) in active_indices.iter().zip(active_vals) {
+            z[idx] = v;
+        }
         let mut rr = vec![vec![0.0; d]; d];
         for (i, row) in rr.iter_mut().enumerate() {
             row[i] = 1.0;
@@ -370,9 +608,51 @@ where
                 k += 1;
             }
         }
-        eval_rect(&z[..d], &z[d..2 * d], &rr).unwrap_or(f64::NAN)
+        eval_rect(&z[..d], &z[d..2 * d], &rr)
     };
-    Ok(finite_lift(&inputs, f0, eval))
+    finite_lift_fallible(&active_inputs, &max_steps, f0, eval)
+}
+
+fn validate_rectangle_inputs<T: Real>(
+    lower: &[T],
+    upper: &[T],
+    corr: &DMatrix<T>,
+) -> Result<(), MvnExpmAaaError> {
+    let d = lower.len();
+    if d == 0 || upper.len() != d || corr.nrows() != d || corr.ncols() != d {
+        return Err(MvnExpmAaaError::InvalidDimension);
+    }
+    for &b in lower {
+        let bv = b.val();
+        if bv.is_nan() || (bv.is_finite() && !b.all_lanes_finite()) || bv == f64::INFINITY {
+            return Err(MvnExpmAaaError::NonFiniteInput);
+        }
+    }
+    for &b in upper {
+        let bv = b.val();
+        if bv.is_nan() || (bv.is_finite() && !b.all_lanes_finite()) || bv == f64::NEG_INFINITY {
+            return Err(MvnExpmAaaError::NonFiniteInput);
+        }
+    }
+    if corr.iter().any(|c| !c.all_lanes_finite()) {
+        return Err(MvnExpmAaaError::NonFiniteInput);
+    }
+    if lower.iter().zip(upper).any(|(a, b)| a.val() >= b.val()) {
+        return Err(MvnExpmAaaError::InvalidBounds);
+    }
+    for i in 0..d {
+        if (corr[(i, i)].val() - 1.0).abs() > 1e-10 {
+            return Err(MvnExpmAaaError::NonSpdCorrelation);
+        }
+        for j in (i + 1)..d {
+            let rij = corr[(i, j)].val();
+            let rji = corr[(j, i)].val();
+            if (rij - rji).abs() > 1e-10 || rij.abs() >= 1.0 {
+                return Err(MvnExpmAaaError::NonSpdCorrelation);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn mvn_rectangle_cdf<T: Real + 'static>(
@@ -381,22 +661,51 @@ pub fn mvn_rectangle_cdf<T: Real + 'static>(
     corr: &DMatrix<T>,
     cfg: &MvnQmcConfig,
 ) -> Result<T, MvnExpmAaaError> {
-    let d = lower.len();
-    if upper.len() != d || corr.nrows() != d || corr.ncols() != d {
-        return Err(MvnExpmAaaError::InvalidDimension);
-    };
-    if d == 1 {
-        return Ok(upper[0].norm_cdf() - lower[0].norm_cdf());
-    }
-    if d == 2 {
-        let r = corr[(0, 1)];
-        let value = crate::distributions::bivariate_normal_cdf(upper[0], upper[1], r)
-            - crate::distributions::bivariate_normal_cdf(lower[0], upper[1], r)
-            - crate::distributions::bivariate_normal_cdf(upper[0], lower[1], r)
-            + crate::distributions::bivariate_normal_cdf(lower[0], lower[1], r);
-        return Ok(value.max_val(T::zero()).min_val(T::one()));
-    }
-    lift_corr_rectangle_cdf(lower, upper, corr, |lo, hi, r| mvn_rect_f64(lo, hi, r, cfg))
+    TapeScope::rollback_on_err(|| {
+        validate_rectangle_inputs(lower, upper, corr)?;
+        let d = lower.len();
+        if d == 1 {
+            let hi = if upper[0].val() == f64::INFINITY {
+                T::one()
+            } else {
+                upper[0].norm_cdf()
+            };
+            let lo = if lower[0].val() == f64::NEG_INFINITY {
+                T::zero()
+            } else {
+                lower[0].norm_cdf()
+            };
+            let out = hi - lo;
+            if !out.all_lanes_finite() {
+                return Err(MvnExpmAaaError::NonFiniteInput);
+            }
+            return Ok(out);
+        }
+        if d == 2 {
+            let r = corr[(0, 1)];
+            let bvn = |a: T, b: T| -> T {
+                if a.val() == f64::NEG_INFINITY || b.val() == f64::NEG_INFINITY {
+                    T::zero()
+                } else if a.val() == f64::INFINITY && b.val() == f64::INFINITY {
+                    T::one()
+                } else if a.val() == f64::INFINITY {
+                    b.norm_cdf()
+                } else if b.val() == f64::INFINITY {
+                    a.norm_cdf()
+                } else {
+                    crate::distributions::bivariate_normal_cdf(a, b, r)
+                }
+            };
+            let value = bvn(upper[0], upper[1]) - bvn(lower[0], upper[1]) - bvn(upper[0], lower[1])
+                + bvn(lower[0], lower[1]);
+            let out = value.max_val(T::zero()).min_val(T::one());
+            if !out.all_lanes_finite() {
+                return Err(MvnExpmAaaError::NonFiniteInput);
+            }
+            return Ok(out);
+        }
+        lift_corr_rectangle_cdf(lower, upper, corr, |lo, hi, r| mvn_rect_f64(lo, hi, r, cfg))
+    })
 }
 
 pub fn mvt_rectangle_cdf<T: Real + 'static>(
@@ -406,15 +715,14 @@ pub fn mvt_rectangle_cdf<T: Real + 'static>(
     nu: f64,
     cfg: &MvnQmcConfig,
 ) -> Result<T, MvnExpmAaaError> {
-    if !nu.is_finite() || nu <= 0. {
-        return Err(MvnExpmAaaError::NonFiniteInput);
-    };
-    let d = lower.len();
-    if d == 0 || upper.len() != d || corr.nrows() != d || corr.ncols() != d {
-        return Err(MvnExpmAaaError::InvalidDimension);
-    };
-    lift_corr_rectangle_cdf(lower, upper, corr, |lo, hi, r| {
-        mvt_rect_f64(lo, hi, r, nu, cfg)
+    TapeScope::rollback_on_err(|| {
+        if !nu.is_finite() || nu <= 0. {
+            return Err(MvnExpmAaaError::NonFiniteInput);
+        }
+        validate_rectangle_inputs(lower, upper, corr)?;
+        lift_corr_rectangle_cdf(lower, upper, corr, |lo, hi, r| {
+            mvt_rect_f64(lo, hi, r, nu, cfg)
+        })
     })
 }
 
@@ -427,7 +735,15 @@ fn mvt_rect_f64(
 ) -> Result<f64, MvnExpmAaaError> {
     let d = lower.len();
     if d == 1 {
-        return Ok(student_t_cdf_f64(upper[0], nu) - student_t_cdf_f64(lower[0], nu));
+        if (!lower[0].is_finite() && lower[0] != f64::NEG_INFINITY)
+            || (!upper[0].is_finite() && upper[0] != f64::INFINITY)
+            || lower[0] >= upper[0]
+        {
+            return Err(MvnExpmAaaError::InvalidBounds);
+        }
+        return Ok(
+            (student_t_cdf_f64(upper[0], nu)? - student_t_cdf_f64(lower[0], nu)?).clamp(0.0, 1.0),
+        );
     }
     if lower.iter().zip(upper).any(|(a, b)| {
         (!a.is_finite() && *a != f64::NEG_INFINITY)
@@ -438,9 +754,12 @@ fn mvt_rect_f64(
     }
     if d == 2 {
         let r = corr[0][1];
-        let f = |a: f64, b: f64| {
+        if !r.is_finite() || r.abs() >= 1.0 {
+            return Err(MvnExpmAaaError::NonSpdCorrelation);
+        }
+        let f = |a: f64, b: f64| -> Result<f64, MvnExpmAaaError> {
             if a == f64::NEG_INFINITY || b == f64::NEG_INFINITY {
-                0.0
+                Ok(0.0)
             } else if a == f64::INFINITY {
                 student_t_cdf_f64(b, nu)
             } else if b == f64::INFINITY {
@@ -450,8 +769,8 @@ fn mvt_rect_f64(
             }
         };
         return Ok(
-            (f(upper[0], upper[1]) - f(lower[0], upper[1]) - f(upper[0], lower[1])
-                + f(lower[0], lower[1]))
+            (f(upper[0], upper[1])? - f(lower[0], upper[1])? - f(upper[0], lower[1])?
+                + f(lower[0], lower[1])?)
             .clamp(0.0, 1.0),
         );
     }
@@ -490,38 +809,204 @@ fn mvt_rect_f64(
     Ok(accepted as f64 / n as f64)
 }
 
-fn bivariate_student_t_cdf_simpson_f64(h: f64, k: f64, r: f64, nu: f64, panels: usize) -> f64 {
-    let lo = -16.0;
-    let hi = h.clamp(lo, 16.0);
+fn bivariate_student_t_cdf_tanh_sinh_f64(
+    h_in: f64,
+    k_in: f64,
+    r: f64,
+    nu: f64,
+) -> Result<f64, MvnExpmAaaError> {
+    let (h, k) = if h_in <= k_in {
+        (h_in, k_in)
+    } else {
+        (k_in, h_in)
+    };
+    let sqrt_nu = nu.sqrt();
+    let one_m_r2 = ((1.0 - r) * (1.0 + r)).max(0.0);
+    let denom = ((nu / (nu + 1.0)) * one_m_r2).sqrt();
+    let log_c_sqrt_nu = student_t_log_norm_f64(nu) + 0.5 * nu.ln();
+
+    // Compact substitution x = sqrt(nu) * tan(theta), theta in (-pi/2, atan(h / sqrt(nu))).
+    // For large nu > 15, cos^{nu-1}(theta) < exp(-750) outside [-theta_cut, theta_cut].
+    let theta_cut = if nu > 15.0 {
+        let u = 750.0 / (nu - 1.0);
+        let sin_cut = (-(-2.0 * u).exp_m1()).clamp(0.0, 1.0).sqrt();
+        sin_cut.asin()
+    } else {
+        std::f64::consts::FRAC_PI_2
+    };
+    let lo = -theta_cut;
+    let hi_raw = (h / sqrt_nu).atan();
+    let hi = hi_raw.min(theta_cut);
     if hi <= lo {
-        return 0.0;
+        return Ok(0.0);
     }
-    let step = (hi - lo) / panels as f64;
-    let norm = (libm::lgamma((nu + 1.0) * 0.5) - libm::lgamma(nu * 0.5)).exp()
-        / (nu * std::f64::consts::PI).sqrt();
-    (0..=panels)
-        .map(|i| {
-            let x = lo + i as f64 * step;
-            let w = if i == 0 || i == panels {
-                1.0
-            } else if i % 2 == 1 {
-                4.0
-            } else {
-                2.0
+    let lo_dist_neg_pi2 = if nu > 15.0 {
+        std::f64::consts::FRAC_PI_2 - theta_cut
+    } else {
+        0.0
+    };
+    let hi_dist_pos_pi2 = if hi_raw < theta_cut {
+        if h > sqrt_nu {
+            (sqrt_nu / h).atan()
+        } else {
+            std::f64::consts::FRAC_PI_2 - hi_raw
+        }
+    } else {
+        std::f64::consts::FRAC_PI_2 - theta_cut
+    };
+
+    let integrate_subinterval = |sub_lo: f64,
+                                 sub_lo_dist_neg_pi2: f64,
+                                 sub_hi: f64,
+                                 sub_hi_dist_pos_pi2: f64|
+     -> Result<f64, MvnExpmAaaError> {
+        if sub_hi <= sub_lo {
+            return Ok(0.0);
+        }
+        let half = 0.5 * (sub_hi - sub_lo);
+        let mid = 0.5 * (sub_lo + sub_hi);
+
+        let eval_at =
+            |theta: f64, alpha: f64, beta: f64, weight: f64| -> Result<f64, MvnExpmAaaError> {
+                if alpha <= 0.0 || beta <= 0.0 || weight <= 0.0 {
+                    return Ok(0.0);
+                }
+                let (cos_t, sin_t, log_cos) = if alpha < 0.5 {
+                    let c = alpha.sin();
+                    if c <= 0.0 {
+                        return Ok(0.0);
+                    }
+                    (c, -alpha.cos(), c.ln())
+                } else if beta < 0.5 {
+                    let c = beta.sin();
+                    if c <= 0.0 {
+                        return Ok(0.0);
+                    }
+                    (c, beta.cos(), c.ln())
+                } else {
+                    let s_half = (0.5 * theta).sin();
+                    (theta.cos(), theta.sin(), (-2.0 * s_half * s_half).ln_1p())
+                };
+                let log_wd = (half * weight).ln() + log_c_sqrt_nu + (nu - 1.0) * log_cos;
+                if log_wd < -745.0 {
+                    return Ok(0.0);
+                }
+                let wd = log_wd.exp();
+                let arg = (k * cos_t - r * sqrt_nu * sin_t) / denom;
+                let cdf = student_t_cdf_f64(arg, nu + 1.0)?;
+                Ok(wd * cdf)
             };
-            let scale = ((nu + x * x) / (nu + 1.0) * (1.0 - r * r)).sqrt();
-            w * norm
-                * (1.0 + x * x / nu).powf(-(nu + 1.0) * 0.5)
-                * student_t_cdf_f64((k - r * x) / scale, nu + 1.0)
-        })
-        .sum::<f64>()
-        * step
-        / 3.0
+
+        let eval_pair = |t: f64| -> Result<Option<f64>, MvnExpmAaaError> {
+            let s = std::f64::consts::FRAC_PI_2 * t.sinh();
+            if s > 350.0 {
+                return Ok(None);
+            }
+            let exp_neg_2s = (-2.0 * s).exp();
+            let one_plus = 1.0 + exp_neg_2s;
+            let sech2_s = 4.0 * exp_neg_2s / (one_plus * one_plus);
+            let weight = std::f64::consts::FRAC_PI_2 * t.cosh() * sech2_s;
+            if weight <= 4.0 * f64::MIN_POSITIVE {
+                return Ok(None);
+            }
+            let delta = 2.0 * exp_neg_2s / one_plus;
+            let offset = half * delta;
+            if offset <= 0.0 {
+                return Ok(None);
+            }
+            let al = sub_lo_dist_neg_pi2 + offset;
+            let br = sub_hi_dist_pos_pi2 + offset;
+            let fl = eval_at(sub_lo + offset, al, std::f64::consts::PI - al, weight)?;
+            let fr = eval_at(sub_hi - offset, std::f64::consts::PI - br, br, weight)?;
+            Ok(Some(fl + fr))
+        };
+
+        let mut sum = eval_at(
+            mid,
+            sub_lo_dist_neg_pi2 + half,
+            sub_hi_dist_pos_pi2 + half,
+            std::f64::consts::FRAC_PI_2,
+        )?;
+        let mut j = 1_usize;
+        while let Some(pair) = eval_pair(j as f64)? {
+            sum += pair;
+            if pair <= 0.1 * f64::EPSILON * sum.max(1e-300) && j >= 4 {
+                break;
+            }
+            j += 1;
+            if j > 64 {
+                break;
+            }
+        }
+
+        let mut prev_est = sum;
+        let mut prev_diff = f64::INFINITY;
+        let mut step = 1.0_f64;
+        for level in 1..=10_usize {
+            step *= 0.5;
+            let mut odd_sum = 0.0_f64;
+            let mut k_node = 1_usize;
+            while let Some(pair) = eval_pair(k_node as f64 * step)? {
+                let t = k_node as f64 * step;
+                odd_sum += pair;
+                let scale_ref = ((sum + odd_sum) * step).max(1e-300);
+                if step * pair <= 0.1 * f64::EPSILON * scale_ref && t > 2.0 {
+                    break;
+                }
+                k_node += 2;
+                if k_node > (1_usize << (level + 6)) {
+                    break;
+                }
+            }
+            sum += odd_sum;
+            let est = sum * step;
+            let diff = (est - prev_est).abs();
+            let err_est = if level >= 2 && prev_diff > 0.0 && diff < prev_diff {
+                (diff * diff / prev_diff).max(diff * f64::EPSILON.sqrt())
+            } else {
+                diff
+            };
+            if level >= 2 && (err_est <= 1e-12 * est.abs().max(1e-15) || diff == 0.0) {
+                return Ok(est);
+            }
+            prev_diff = diff;
+            prev_est = est;
+        }
+        Ok(prev_est)
+    };
+
+    if r != 0.0 {
+        let abs_rs = r.abs() * sqrt_nu;
+        let k_signed = if r >= 0.0 { k } else { -k };
+        let theta_star = k_signed.atan2(abs_rs);
+        if theta_star > lo + 1e-12 && theta_star < hi - 1e-12 {
+            let (star_dist_neg_pi2, star_dist_pos_pi2) = if k_signed > abs_rs {
+                let d_pos = abs_rs.atan2(k_signed);
+                (std::f64::consts::PI - d_pos, d_pos)
+            } else if k_signed < -abs_rs {
+                let d_neg = abs_rs.atan2(-k_signed);
+                (d_neg, std::f64::consts::PI - d_neg)
+            } else {
+                (
+                    std::f64::consts::FRAC_PI_2 + theta_star,
+                    std::f64::consts::FRAC_PI_2 - theta_star,
+                )
+            };
+            let left = integrate_subinterval(lo, lo_dist_neg_pi2, theta_star, star_dist_pos_pi2)?;
+            let right = integrate_subinterval(theta_star, star_dist_neg_pi2, hi, hi_dist_pos_pi2)?;
+            return Ok((left + right).clamp(0.0, 1.0));
+        }
+    }
+    Ok(integrate_subinterval(lo, lo_dist_neg_pi2, hi, hi_dist_pos_pi2)?.clamp(0.0, 1.0))
 }
 
-fn bivariate_student_t_cdf_f64(h: f64, k: f64, r: f64, nu: f64) -> f64 {
+fn bivariate_student_t_cdf_f64(h: f64, k: f64, r: f64, nu: f64) -> Result<f64, MvnExpmAaaError> {
+    if h.is_nan() || k.is_nan() || !r.is_finite() || !nu.is_finite() || nu <= 0.0 || r.abs() >= 1.0
+    {
+        return Err(MvnExpmAaaError::NonFiniteInput);
+    }
     if h == f64::NEG_INFINITY || k == f64::NEG_INFINITY {
-        return 0.0;
+        return Ok(0.0);
     }
     if h == f64::INFINITY {
         return student_t_cdf_f64(k, nu);
@@ -529,7 +1014,10 @@ fn bivariate_student_t_cdf_f64(h: f64, k: f64, r: f64, nu: f64) -> f64 {
     if k == f64::INFINITY {
         return student_t_cdf_f64(h, nu);
     }
-    bivariate_student_t_cdf_simpson_f64(h, k, r, nu, 1024)
+    if h == 0.0 && k == 0.0 {
+        return Ok(0.25 + r.asin() / std::f64::consts::TAU);
+    }
+    bivariate_student_t_cdf_tanh_sinh_f64(h, k, r, nu)
 }
 
 fn mat_mul<T: Real + 'static>(a: &DMatrix<T>, b: &DMatrix<T>) -> DMatrix<T> {
@@ -597,48 +1085,47 @@ fn pade<T: Real + 'static>(a: &DMatrix<T>) -> (DMatrix<T>, DMatrix<T>) {
     (u, v)
 }
 fn expm_generic<T: Real + 'static>(a: &DMatrix<T>) -> Result<DMatrix<T>, MvnExpmAaaError> {
-    if a.nrows() != a.ncols() || a.nrows() == 0 {
-        return Err(MvnExpmAaaError::InvalidDimension);
-    }
-    if a.iter().any(|x| !x.all_lanes_finite()) {
-        return Err(MvnExpmAaaError::NonFiniteInput);
-    }
-    let norm = a.iter().map(|x| x.val().abs()).fold(0.0, f64::max);
-    let s = if norm > 4.25 {
-        ((norm / 4.25).log2().ceil() as i32).max(0)
-    } else {
-        0
-    };
-    let b = DMatrix::from_fn(a.nrows(), a.ncols(), |i, j| a[(i, j)] * 2f64.powi(-s));
-    let (u, v) = pade(&b);
-    let p = mat_add(&v, &u, 1.0);
-    let q = mat_add(&v, &u, -1.0);
-    let q0 = DMatrix::<f64>::from_fn(q.nrows(), q.ncols(), |i, j| q[(i, j)].val());
-    let inv = q0.try_inverse().ok_or(MvnExpmAaaError::ConvergenceFailed)?;
-    let mut x = DMatrix::from_fn(p.nrows(), p.ncols(), |i, j| {
-        (0..p.nrows()).fold(T::zero(), |z, k| z + T::from_f64(inv[(i, k)]) * p[(k, j)])
-    });
-    // Two fixed linearized Newton--IFT passes recover derivatives of the
-    // denominator without factoring a jet matrix (and retain f64 primal
-    // parity through the anchor operation).
-    let x_primal = DMatrix::from_fn(x.nrows(), x.ncols(), |i, j| x[(i, j)].val());
-    for _ in 0..2 {
-        let residual = mat_add(&p, &mat_mul(&q, &x), -1.0);
-        let correction = DMatrix::from_fn(residual.nrows(), residual.ncols(), |i, j| {
-            (0..residual.nrows()).fold(T::zero(), |z, k| {
-                z + T::from_f64(inv[(i, k)]) * residual[(k, j)]
-            })
+    TapeScope::rollback_on_err(|| {
+        if a.nrows() != a.ncols() || a.nrows() == 0 {
+            return Err(MvnExpmAaaError::InvalidDimension);
+        }
+        if a.iter().any(|x| !x.all_lanes_finite()) {
+            return Err(MvnExpmAaaError::NonFiniteInput);
+        }
+        let norm = a.iter().map(|x| x.val().abs()).fold(0.0, f64::max);
+        let s = if norm > 4.25 {
+            ((norm / 4.25).log2().ceil() as i32).max(0)
+        } else {
+            0
+        };
+        let b = DMatrix::from_fn(a.nrows(), a.ncols(), |i, j| a[(i, j)] * 2f64.powi(-s));
+        let (u, v) = pade(&b);
+        let p = mat_add(&v, &u, 1.0);
+        let q = mat_add(&v, &u, -1.0);
+        let q0 = DMatrix::<f64>::from_fn(q.nrows(), q.ncols(), |i, j| q[(i, j)].val());
+        let inv = q0.try_inverse().ok_or(MvnExpmAaaError::ConvergenceFailed)?;
+        let mut x = DMatrix::from_fn(p.nrows(), p.ncols(), |i, j| {
+            (0..p.nrows()).fold(T::zero(), |z, k| z + T::from_f64(inv[(i, k)]) * p[(k, j)])
         });
-        x = mat_anchor(mat_add(&x, &correction, 1.0), &x_primal);
-    }
-    for _ in 0..s {
-        let next = mat_mul(&x, &x);
-        let primal = DMatrix::from_fn(x.nrows(), x.ncols(), |i, j| {
-            (0..x.nrows()).fold(0.0, |z, k| z + x[(i, k)].val() * x[(k, j)].val())
-        });
-        x = mat_anchor(next, &primal);
-    }
-    Ok(x)
+        let x_primal = DMatrix::from_fn(x.nrows(), x.ncols(), |i, j| x[(i, j)].val());
+        for _ in 0..2 {
+            let residual = mat_add(&p, &mat_mul(&q, &x), -1.0);
+            let correction = DMatrix::from_fn(residual.nrows(), residual.ncols(), |i, j| {
+                (0..residual.nrows()).fold(T::zero(), |z, k| {
+                    z + T::from_f64(inv[(i, k)]) * residual[(k, j)]
+                })
+            });
+            x = mat_anchor(mat_add(&x, &correction, 1.0), &x_primal);
+        }
+        for _ in 0..s {
+            let next = mat_mul(&x, &x);
+            let primal = DMatrix::from_fn(x.nrows(), x.ncols(), |i, j| {
+                (0..x.nrows()).fold(0.0, |z, k| z + x[(i, k)].val() * x[(k, j)].val())
+            });
+            x = mat_anchor(next, &primal);
+        }
+        Ok(x)
+    })
 }
 pub fn expm_pade13(a: &DMatrix<f64>) -> Result<DMatrix<f64>, MvnExpmAaaError> {
     expm_generic(a)
@@ -713,6 +1200,37 @@ pub struct AaaRationalApproximant {
     pub weights: Vec<f64>,
 }
 impl AaaRationalApproximant {
+    pub fn try_new(
+        support_z: Vec<f64>,
+        support_f: Vec<f64>,
+        weights: Vec<f64>,
+    ) -> Result<Self, MvnExpmAaaError> {
+        if support_z.is_empty()
+            || support_z.len() != support_f.len()
+            || support_z.len() != weights.len()
+        {
+            return Err(MvnExpmAaaError::InvalidDimension);
+        }
+        if support_z
+            .iter()
+            .chain(&support_f)
+            .chain(&weights)
+            .any(|x| !x.is_finite())
+        {
+            return Err(MvnExpmAaaError::NonFiniteInput);
+        }
+        let mut sorted = support_z.clone();
+        sorted.sort_by(f64::total_cmp);
+        if sorted.windows(2).any(|w| w[0] == w[1]) {
+            return Err(MvnExpmAaaError::InvalidBounds);
+        }
+        Ok(Self {
+            support_z,
+            support_f,
+            weights,
+        })
+    }
+
     pub fn fit(
         z: &[f64],
         f: &[f64],
@@ -724,6 +1242,11 @@ impl AaaRationalApproximant {
         }
         if z.iter().chain(f).any(|x| !x.is_finite()) {
             return Err(MvnExpmAaaError::NonFiniteInput);
+        }
+        let mut sorted_z = z.to_vec();
+        sorted_z.sort_by(f64::total_cmp);
+        if sorted_z.windows(2).any(|w| w[0] == w[1]) {
+            return Err(MvnExpmAaaError::InvalidBounds);
         }
         let m = z.len().min(max_degree.max(1) + 1);
         let mut ids = vec![0usize];
@@ -746,16 +1269,29 @@ impl AaaRationalApproximant {
                 break;
             }
         }
-        let mut weights = vec![1.0; ids.len()];
-        for i in 0..ids.len() {
-            let mut den = 1.0;
-            for j in 0..ids.len() {
+        let k = ids.len();
+        let mut signs = vec![1.0_f64; k];
+        let mut log_w = vec![0.0_f64; k];
+        let mut max_log_w = f64::NEG_INFINITY;
+        for i in 0..k {
+            let mut sign = 1.0_f64;
+            let mut sum_log = 0.0_f64;
+            for j in 0..k {
                 if i != j {
-                    den *= z[ids[i]] - z[ids[j]];
+                    let diff = z[ids[i]] - z[ids[j]];
+                    if diff < 0.0 {
+                        sign = -sign;
+                    }
+                    sum_log += diff.abs().ln();
                 }
             }
-            weights[i] = if den.abs() > 1e-300 { 1.0 / den } else { 1.0 };
+            signs[i] = sign;
+            log_w[i] = -sum_log;
+            max_log_w = max_log_w.max(log_w[i]);
         }
+        let weights = (0..k)
+            .map(|i| signs[i] * (log_w[i] - max_log_w).exp())
+            .collect();
         Ok(Self {
             support_z: ids.iter().map(|&i| z[i]).collect(),
             support_f: ids.iter().map(|&i| f[i]).collect(),
@@ -766,13 +1302,53 @@ impl AaaRationalApproximant {
         Self::fit(z, f, 1e-12, z.len().saturating_sub(1))
     }
     pub fn evaluate<T: Real + 'static>(&self, x: T) -> T {
+        let n = self
+            .support_z
+            .len()
+            .min(self.support_f.len())
+            .min(self.weights.len());
+        if n == 0 {
+            return T::zero();
+        }
+        let xv = x.val();
+        let mut nearest_active: Option<(usize, f64)> = None;
+        let mut nearest_any = (0usize, (xv - self.support_z[0]).abs());
+        for i in 0..n {
+            let d = (xv - self.support_z[i]).abs();
+            if d < nearest_any.1 {
+                nearest_any = (i, d);
+            }
+            if self.weights[i] != 0.0 && nearest_active.is_none_or(|(_, best)| d < best) {
+                nearest_active = Some((i, d));
+            }
+        }
+        let Some((nearest_k, min_dist)) = nearest_active else {
+            return T::from_f64(self.support_f[nearest_any.0]);
+        };
+        let zk = self.support_z[nearest_k];
+        if min_dist == 0.0 || min_dist < 1e-7 * (1.0 + zk.abs()) {
+            let fk = self.support_f[nearest_k];
+            let wk = self.weights[nearest_k];
+            let dx_k = x - zk;
+            let mut num = T::zero();
+            let mut den_extra = T::zero();
+            for j in 0..n {
+                if j == nearest_k || self.weights[j] == 0.0 {
+                    continue;
+                }
+                let rj = (dx_k * (self.weights[j] / wk)) / (x - self.support_z[j]);
+                num += rj * (self.support_f[j] - fk);
+                den_extra += rj;
+            }
+            return T::from_f64(fk) + num / (T::one() + den_extra);
+        }
         let mut num = T::zero();
         let mut den = T::zero();
-        for i in 0..self.support_z.len() {
-            let dz = x - self.support_z[i];
-            if dz.val().abs() < 1e-13 {
-                return T::from_f64(self.support_f[i]);
+        for i in 0..n {
+            if self.weights[i] == 0.0 {
+                continue;
             }
+            let dz = x - self.support_z[i];
             let q = T::from_f64(self.weights[i]) / dz;
             num += q * self.support_f[i];
             den += q;

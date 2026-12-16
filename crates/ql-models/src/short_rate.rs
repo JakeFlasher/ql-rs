@@ -58,7 +58,7 @@ pub fn evaluate_gairat_polala_cheyette_local_vol_caplet<T: Real>(
             s.discount_factor_t2,
         ]
         .iter()
-        .all(|x| x.val().is_finite()),
+        .all(|x| x.all_lanes_finite()),
         "finite caplet inputs required"
     );
     assert!(

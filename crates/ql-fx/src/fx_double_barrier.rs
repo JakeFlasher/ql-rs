@@ -40,151 +40,154 @@ impl<T: Real> FxDoubleBarrier<T> {
     /// uses successively refined Gaussian panels split at the payoff and walls.
     /// No rebates at hit or continuously varying barriers are included.
     pub fn price(&self) -> Result<FxDoubleBarrierValue<T>, FxDoubleBarrierError> {
-        use FxDoubleBarrierError::{InvalidTerms, Numerical};
-        if ![
-            self.spot,
-            self.strike,
-            self.lower,
-            self.upper,
-            self.domestic_df,
-            self.foreign_df,
-        ]
-        .iter()
-        .all(|x| x.val() > 0. && x.all_lanes_finite())
-            || self.lower.val() >= self.upper.val()
-            || !self.volatility.all_lanes_finite()
-            || self.volatility.val() < 0.
-            || !self.time.is_finite()
-            || self.time < 0.
-            || self.time == 0. && (self.domestic_df.val() != 1. || self.foreign_df.val() != 1.)
-        {
-            return Err(InvalidTerms);
-        }
-        let dd = self.domestic_df;
-        let df = self.foreign_df;
-        let f = self.spot * (df / dd);
-        if !f.all_lanes_finite() || f.val() <= 0. {
-            return Err(Numerical);
-        }
-        let call = self.side == FxOptionSide::Call;
-        let vanilla = dd
-            * black76_undiscounted(
-                f,
+        ql_ad::TapeScope::rollback_on_err(|| {
+            use FxDoubleBarrierError::{InvalidTerms, Numerical};
+            if ![
+                self.spot,
                 self.strike,
-                self.volatility,
-                T::from_f64(self.time),
-                call,
-            );
-        if !vanilla.all_lanes_finite() || vanilla.val() < 0. {
-            return Err(Numerical);
-        }
-        let outside = |s: T| s.val() <= self.lower.val() || s.val() >= self.upper.val();
-        let deterministic = self.time == 0. || self.volatility.val() == 0.;
-        let touched = self.previously_touched || outside(self.spot);
-        if touched || deterministic {
-            if !touched && self.time > 0. && self.volatility.has_nonzero_derivative_lanes() {
-                return Err(Numerical); // stochastic zero-vol boundary risk is not the deterministic branch
+                self.lower,
+                self.upper,
+                self.domestic_df,
+                self.foreign_df,
+            ]
+            .iter()
+            .all(|x| x.val() > 0. && x.all_lanes_finite())
+                || self.lower.val() >= self.upper.val()
+                || !self.volatility.all_lanes_finite()
+                || self.volatility.val() < 0.
+                || !self.time.is_finite()
+                || self.time < 0.
+                || self.time == 0. && (self.domestic_df.val() != 1. || self.foreign_df.val() != 1.)
+            {
+                return Err(InvalidTerms);
             }
-            let hit = touched || outside(f);
-            let (knock_out, knock_in, survival_probability, no_touch_cash, touch_cash) = if hit {
-                (T::zero(), vanilla, T::zero(), T::zero(), dd)
+            let dd = self.domestic_df;
+            let df = self.foreign_df;
+            let f = self.spot * (df / dd);
+            if !f.all_lanes_finite() || f.val() <= 0. {
+                return Err(Numerical);
+            }
+            let call = self.side == FxOptionSide::Call;
+            let vanilla = dd
+                * black76_undiscounted(
+                    f,
+                    self.strike,
+                    self.volatility,
+                    T::from_f64(self.time),
+                    call,
+                );
+            if !vanilla.all_lanes_finite() || vanilla.val() < 0. {
+                return Err(Numerical);
+            }
+            let outside = |s: T| s.val() <= self.lower.val() || s.val() >= self.upper.val();
+            let deterministic = self.time == 0. || self.volatility.val() == 0.;
+            let touched = self.previously_touched || outside(self.spot);
+            if touched || deterministic {
+                if !touched && self.time > 0. && self.volatility.has_nonzero_derivative_lanes() {
+                    return Err(Numerical); // stochastic zero-vol boundary risk is not the deterministic branch
+                }
+                let hit = touched || outside(f);
+                let (knock_out, knock_in, survival_probability, no_touch_cash, touch_cash) = if hit
+                {
+                    (T::zero(), vanilla, T::zero(), T::zero(), dd)
+                } else {
+                    (vanilla, T::zero(), T::one(), dd, T::zero())
+                };
+                return Ok(FxDoubleBarrierValue {
+                    vanilla,
+                    knock_out,
+                    knock_in,
+                    survival_probability,
+                    no_touch_cash,
+                    touch_cash,
+                });
+            }
+            let sd = self.volatility * self.time.sqrt();
+            let var = sd * sd;
+            if !var.all_lanes_finite() || var.val() == 0. {
+                return Err(Numerical);
+            }
+            let l = log_ratio(self.lower, self.spot);
+            let h = log_ratio(self.upper, self.spot);
+            let k = log_ratio(self.strike, self.spot);
+            let carry = log_ratio(df, dd);
+            let bridge = Bridge::new(-l / sd, h / sd)?;
+            let [survival_probability, touch] = cash_on_bridge(&bridge, l, h, sd, carry)?;
+            let (knock_out, knock_in) = if (call && self.strike.val() >= self.upper.val())
+                || (!call && self.strike.val() <= self.lower.val())
+            {
+                (T::zero(), vanilla)
             } else {
-                (vanilla, T::zero(), T::one(), dd, T::zero())
+                // Normalize a call by the asset and integrate under its measure;
+                // normalize a put by strike under the domestic measure. Conditional
+                // bridge survival given both endpoints is unchanged by this tilt.
+                let m = if call {
+                    carry + var * 0.5
+                } else {
+                    carry - var * 0.5
+                };
+                let scale = if call {
+                    self.spot * df
+                } else {
+                    self.strike * dd
+                };
+                let low = if call {
+                    self.strike.max_val(self.lower)
+                } else {
+                    self.lower
+                };
+                let high = if call {
+                    self.upper
+                } else {
+                    self.strike.min_val(self.upper)
+                };
+                let span = log_ratio(high, low) / sd;
+                if span.val() < 0.125 {
+                    // Extremely narrow surviving payoff next to a wall: subtracting
+                    // two almost identical standardized strike/wall coordinates
+                    // can lose the entire integration interval. Integrate relative
+                    // to its actual local endpoints instead.
+                    let z0 = (log_ratio(low, self.spot) - m) / sd;
+                    let left = log_ratio(low, self.lower) / sd;
+                    let right = log_ratio(self.upper, high) / sd;
+                    let offset = if call {
+                        log_ratio(low, self.strike)
+                    } else {
+                        log_ratio(self.strike, high)
+                    };
+                    let f = |u: T| -> Result<[T; 2], FxDoubleBarrierError> {
+                        let back = T::one() - u;
+                        let p = bridge.probabilities(left + span * u, right + span * back)?[0];
+                        let distance = offset + sd * span * if call { u } else { back };
+                        Ok([
+                            p * (-(-distance).exp_m1()) * (z0 + span * u).norm_pdf() * span,
+                            T::zero(),
+                        ])
+                    };
+                    let whole = gauss(&f, T::zero(), T::one())?;
+                    let ko = scale * refine(&f, T::zero(), T::one(), whole, 0)?[0];
+                    (ko, vanilla - ko)
+                } else {
+                    let value = integrate(&bridge, l, h, m, sd, Some((k, call)))?;
+                    split([value[0] * scale, value[1] * scale], vanilla)?
+                }
             };
-            return Ok(FxDoubleBarrierValue {
+            let no_touch_cash = dd * survival_probability;
+            let touch_cash = dd * touch;
+            if ![no_touch_cash, touch_cash, knock_out, knock_in]
+                .iter()
+                .all(|v| v.all_lanes_finite() && v.val() >= 0.)
+            {
+                return Err(Numerical);
+            }
+            Ok(FxDoubleBarrierValue {
                 vanilla,
                 knock_out,
                 knock_in,
                 survival_probability,
                 no_touch_cash,
                 touch_cash,
-            });
-        }
-        let sd = self.volatility * self.time.sqrt();
-        let var = sd * sd;
-        if !var.all_lanes_finite() || var.val() == 0. {
-            return Err(Numerical);
-        }
-        let l = log_ratio(self.lower, self.spot);
-        let h = log_ratio(self.upper, self.spot);
-        let k = log_ratio(self.strike, self.spot);
-        let carry = log_ratio(df, dd);
-        let bridge = Bridge::new(-l / sd, h / sd)?;
-        let [survival_probability, touch] = cash_on_bridge(&bridge, l, h, sd, carry)?;
-        let (knock_out, knock_in) = if (call && self.strike.val() >= self.upper.val())
-            || (!call && self.strike.val() <= self.lower.val())
-        {
-            (T::zero(), vanilla)
-        } else {
-            // Normalize a call by the asset and integrate under its measure;
-            // normalize a put by strike under the domestic measure. Conditional
-            // bridge survival given both endpoints is unchanged by this tilt.
-            let m = if call {
-                carry + var * 0.5
-            } else {
-                carry - var * 0.5
-            };
-            let scale = if call {
-                self.spot * df
-            } else {
-                self.strike * dd
-            };
-            let low = if call {
-                self.strike.max_val(self.lower)
-            } else {
-                self.lower
-            };
-            let high = if call {
-                self.upper
-            } else {
-                self.strike.min_val(self.upper)
-            };
-            let span = log_ratio(high, low) / sd;
-            if span.val() < 0.125 {
-                // Extremely narrow surviving payoff next to a wall: subtracting
-                // two almost identical standardized strike/wall coordinates
-                // can lose the entire integration interval. Integrate relative
-                // to its actual local endpoints instead.
-                let z0 = (log_ratio(low, self.spot) - m) / sd;
-                let left = log_ratio(low, self.lower) / sd;
-                let right = log_ratio(self.upper, high) / sd;
-                let offset = if call {
-                    log_ratio(low, self.strike)
-                } else {
-                    log_ratio(self.strike, high)
-                };
-                let f = |u: T| -> Result<[T; 2], FxDoubleBarrierError> {
-                    let back = T::one() - u;
-                    let p = bridge.probabilities(left + span * u, right + span * back)?[0];
-                    let distance = offset + sd * span * if call { u } else { back };
-                    Ok([
-                        p * (-(-distance).exp_m1()) * (z0 + span * u).norm_pdf() * span,
-                        T::zero(),
-                    ])
-                };
-                let whole = gauss(&f, T::zero(), T::one())?;
-                let ko = scale * refine(&f, T::zero(), T::one(), whole, 0)?[0];
-                (ko, vanilla - ko)
-            } else {
-                let value = integrate(&bridge, l, h, m, sd, Some((k, call)))?;
-                split([value[0] * scale, value[1] * scale], vanilla)?
-            }
-        };
-        let no_touch_cash = dd * survival_probability;
-        let touch_cash = dd * touch;
-        if ![no_touch_cash, touch_cash, knock_out, knock_in]
-            .iter()
-            .all(|v| v.all_lanes_finite() && v.val() >= 0.)
-        {
-            return Err(Numerical);
-        }
-        Ok(FxDoubleBarrierValue {
-            vanilla,
-            knock_out,
-            knock_in,
-            survival_probability,
-            no_touch_cash,
-            touch_cash,
+            })
         })
     }
 }

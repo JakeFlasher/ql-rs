@@ -1,4 +1,5 @@
-//! Actual/Actual ISMA for reference dates supplied without a coupon schedule.
+//! Actual/Actual ISMA without a coupon schedule and multi-coupon `ActActIcma`
+//! intervals when reference dates are omitted.
 
 use crate::{Date, days_in_month};
 
@@ -70,6 +71,62 @@ pub(super) fn year_fraction(
     ref_end: Option<Date>,
 ) -> f64 {
     calculate(a, b, ref_start.unwrap_or(a), ref_end.unwrap_or(b)).unwrap_or(f64::NAN)
+}
+
+pub(super) fn year_fraction_with_months(
+    a: Date,
+    b: Date,
+    start: Date,
+    end: Date,
+    months: i64,
+) -> Option<f64> {
+    if a == b {
+        return Some(0.0);
+    }
+    if end <= start || end <= a || months <= 0 {
+        return None;
+    }
+    if b <= end {
+        if a >= start {
+            return Some(part(a, b, start, end, months));
+        }
+        let tail = if b > start {
+            part(start, b, start, end, months)
+        } else {
+            0.0
+        };
+        return Some(before(a, b.min(start), start, months)? + tail);
+    }
+    if start > a {
+        return None;
+    }
+    if start == a {
+        let mut periods = (month_index(b) - month_index(start)) / months;
+        let mut last = shifted(start, periods * months)?;
+        if last > b {
+            periods -= 1;
+            last = shifted(start, periods * months)?;
+        }
+        let full = (periods * months) as f64 / 12.0;
+        if last == b {
+            return Some(full);
+        }
+        let next = shifted(start, (periods + 1) * months)?;
+        return Some(full + part(last, b, last, next, months));
+    }
+    let front = part(a, end, start, end, months);
+    let mut periods = (month_index(b) - month_index(end)) / months;
+    let mut last = shifted(end, periods * months)?;
+    if last > b {
+        periods -= 1;
+        last = shifted(end, periods * months)?;
+    }
+    let full = front + (periods * months) as f64 / 12.0;
+    if last == b {
+        return Some(full);
+    }
+    let next = shifted(end, (periods + 1) * months)?;
+    Some(full + part(last, b, last, next, months))
 }
 
 fn calculate(a: Date, b: Date, mut start: Date, mut end: Date) -> Option<f64> {

@@ -1241,3 +1241,216 @@ fn mfou_cross_covariance_symmetry_asymmetry_classical_ou_limit_and_spillover_inv
     assert!((row0.val - 1.0).abs() < 1e-15);
     assert!(row0.d[0].abs() < 1e-14 && row0.d[1].abs() < 1e-14);
 }
+
+#[test]
+fn pdv_beta12_zero_ad_sensitivities_nonfinite_lanes_and_tape_rollback() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_models::{
+        FourFactorPdvParams, FourFactorPdvState, MultivariateRoughOuParams, PdvPricingConfig,
+        try_mfou_cross_covariance_and_spillover, try_price_pdv_spx_vix_joint,
+    };
+
+    let cfg = PdvPricingConfig {
+        n_steps: 12,
+        vix_steps: 6,
+        n_paths: 256,
+        ..PdvPricingConfig::default()
+    };
+    let eval_f64 = |b12: f64| {
+        let p = FourFactorPdvParams {
+            beta0: 0.04,
+            beta1: -0.08,
+            beta2: 0.65,
+            beta12: b12,
+            lambda10: 55.0,
+            lambda11: 10.0,
+            theta1: 0.25,
+            lambda20: 20.0,
+            lambda21: 1.5,
+            theta2: 0.30,
+        };
+        let st = FourFactorPdvState {
+            r10: -0.02,
+            r11: -0.01,
+            r20: 0.04,
+            r21: 0.04,
+        };
+        try_price_pdv_spx_vix_joint(&p, &st, 100.0, 0.03, 0.01, 0.25, &[], &[(0.20, true)], &cfg)
+            .unwrap()
+    };
+    let h = 1e-5;
+    let rp = eval_f64(h);
+    let rm = eval_f64(-h);
+    let fd_vix_fut = (rp.vix_future - rm.vix_future) / (2.0 * h);
+    let fd_vix_opt = (rp.vix_prices[0] - rm.vix_prices[0]) / (2.0 * h);
+
+    // Dual<1> at beta12 = 0.0 must match central FD (previously dropped 65%!).
+    let p_dual = FourFactorPdvParams {
+        beta0: Dual::<1>::from_value(0.04),
+        beta1: Dual::from_value(-0.08),
+        beta2: Dual::from_value(0.65),
+        beta12: Dual::variable(0.0, 0),
+        lambda10: Dual::from_value(55.0),
+        lambda11: Dual::from_value(10.0),
+        theta1: Dual::from_value(0.25),
+        lambda20: Dual::from_value(20.0),
+        lambda21: Dual::from_value(1.5),
+        theta2: Dual::from_value(0.30),
+    };
+    let st_dual = FourFactorPdvState {
+        r10: Dual::from_value(-0.02),
+        r11: Dual::from_value(-0.01),
+        r20: Dual::from_value(0.04),
+        r21: Dual::from_value(0.04),
+    };
+    let r_dual = try_price_pdv_spx_vix_joint(
+        &p_dual,
+        &st_dual,
+        Dual::from_value(100.0),
+        Dual::from_value(0.03),
+        Dual::from_value(0.01),
+        Dual::from_value(0.25),
+        &[],
+        &[(Dual::from_value(0.20), true)],
+        &cfg,
+    )
+    .unwrap();
+    assert!(
+        (r_dual.vix_future.d[0] - fd_vix_fut).abs() < 1e-7,
+        "Dual d(vix_future)/d(beta12)={} vs fd={}",
+        r_dual.vix_future.d[0],
+        fd_vix_fut
+    );
+    assert!(
+        (r_dual.vix_prices[0].d[0] - fd_vix_opt).abs() < 1e-7,
+        "Dual d(vix_opt)/d(beta12)={} vs fd={}",
+        r_dual.vix_prices[0].d[0],
+        fd_vix_opt
+    );
+
+    // Dual2<1> at beta12 = 0.0
+    let p_d2 = FourFactorPdvParams {
+        beta0: Dual2::<1>::from_value(0.04),
+        beta1: Dual2::from_value(-0.08),
+        beta2: Dual2::from_value(0.65),
+        beta12: Dual2::variable(0.0, 0),
+        lambda10: Dual2::from_value(55.0),
+        lambda11: Dual2::from_value(10.0),
+        theta1: Dual2::from_value(0.25),
+        lambda20: Dual2::from_value(20.0),
+        lambda21: Dual2::from_value(1.5),
+        theta2: Dual2::from_value(0.30),
+    };
+    let st_d2 = FourFactorPdvState {
+        r10: Dual2::from_value(-0.02),
+        r11: Dual2::from_value(-0.01),
+        r20: Dual2::from_value(0.04),
+        r21: Dual2::from_value(0.04),
+    };
+    let r_d2 = try_price_pdv_spx_vix_joint(
+        &p_d2,
+        &st_d2,
+        Dual2::from_value(100.0),
+        Dual2::from_value(0.03),
+        Dual2::from_value(0.01),
+        Dual2::from_value(0.25),
+        &[],
+        &[(Dual2::from_value(0.20), true)],
+        &cfg,
+    )
+    .unwrap();
+    assert!((r_d2.vix_future.d1[0] - fd_vix_fut).abs() < 1e-7);
+
+    // TapeVar at beta12 = 0.0
+    let guard = TapeScope::guard();
+    let b12_tv = TapeScope::with_active(|t| t.input(0.0));
+    let p_tv = FourFactorPdvParams {
+        beta0: TapeVar::from_f64(0.04),
+        beta1: TapeVar::from_f64(-0.08),
+        beta2: TapeVar::from_f64(0.65),
+        beta12: b12_tv,
+        lambda10: TapeVar::from_f64(55.0),
+        lambda11: TapeVar::from_f64(10.0),
+        theta1: TapeVar::from_f64(0.25),
+        lambda20: TapeVar::from_f64(20.0),
+        lambda21: TapeVar::from_f64(1.5),
+        theta2: TapeVar::from_f64(0.30),
+    };
+    let st_tv = FourFactorPdvState {
+        r10: TapeVar::from_f64(-0.02),
+        r11: TapeVar::from_f64(-0.01),
+        r20: TapeVar::from_f64(0.04),
+        r21: TapeVar::from_f64(0.04),
+    };
+    let r_tv = try_price_pdv_spx_vix_joint(
+        &p_tv,
+        &st_tv,
+        TapeVar::from_f64(100.0),
+        TapeVar::from_f64(0.03),
+        TapeVar::from_f64(0.01),
+        TapeVar::from_f64(0.25),
+        &[],
+        &[(TapeVar::from_f64(0.20), true)],
+        &cfg,
+    )
+    .unwrap();
+    let tape = guard.stop().unwrap();
+    let g_fut = tape.gradient_from(r_tv.vix_future).gradient(b12_tv);
+    let g_opt = tape.gradient_from(r_tv.vix_prices[0]).gradient(b12_tv);
+    assert!((g_fut - fd_vix_fut).abs() < 1e-7);
+    assert!((g_opt - fd_vix_opt).abs() < 1e-7);
+
+    // Non-finite AD derivative lanes must return Err in both 4FPDV and mfOU.
+    let mut bad_p = p_dual;
+    bad_p.beta0 = Dual {
+        val: 0.04,
+        d: [f64::NAN],
+    };
+    assert!(
+        try_price_pdv_spx_vix_joint(
+            &bad_p,
+            &st_dual,
+            Dual::from_value(100.0),
+            Dual::from_value(0.03),
+            Dual::from_value(0.01),
+            Dual::from_value(0.25),
+            &[(Dual::from_value(100.0), true)],
+            &[],
+            &cfg,
+        )
+        .is_err()
+    );
+    let bad_mfou = MultivariateRoughOuParams {
+        hurst: vec![Dual::<1> {
+            val: 0.15,
+            d: [f64::NAN],
+        }],
+        mean_reversion: vec![Dual::from_value(1.0)],
+        vol_of_vol: vec![Dual::from_value(0.3)],
+        long_run_mean: vec![Dual::zero()],
+        rho: vec![vec![Dual::one()]],
+        eta: vec![vec![Dual::zero()]],
+    };
+    assert!(try_mfou_cross_covariance_and_spillover(&bad_mfou, &[0.1]).is_err());
+
+    // Tape rollback on invalid 4FPDV call.
+    let guard_err = TapeScope::guard();
+    let s_in = TapeScope::with_active(|t| t.input(-1.0));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_price_pdv_spx_vix_joint(
+            &p_tv,
+            &st_tv,
+            s_in,
+            TapeVar::from_f64(0.03),
+            TapeVar::from_f64(0.01),
+            TapeVar::from_f64(0.25),
+            &[],
+            &[],
+            &cfg,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard_err.stop());
+}

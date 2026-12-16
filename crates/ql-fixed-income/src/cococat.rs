@@ -482,31 +482,33 @@ pub fn longstaff_dsr_zcb<T: Real>(
     theta_r: T,
     sigma_r: T,
 ) -> Result<T, CocoCatError> {
-    if !r0.all_lanes_finite() || r0.val() < 0.0 {
-        return Err(CocoCatError::InvalidRateParameter(
-            "initial short rate r0 must be finite and non-negative",
-        ));
-    }
-    if !tau.all_lanes_finite() || tau.val() < 0.0 {
-        return Err(CocoCatError::InvalidRateParameter(
-            "time to maturity tau must be finite and non-negative",
-        ));
-    }
-    if !theta_r.all_lanes_finite() || theta_r.val() <= 0.0 {
-        return Err(CocoCatError::InvalidRateParameter(
-            "DSR speed parameter theta_r must be finite and strictly positive",
-        ));
-    }
-    if !sigma_r.all_lanes_finite() || sigma_r.val() <= 0.0 {
-        return Err(CocoCatError::InvalidRateParameter(
-            "DSR volatility parameter sigma_r must be finite and strictly positive",
-        ));
-    }
-    let price = scaled_dsr_zcb(r0, T::one(), tau, theta_r, sigma_r);
-    if !price.all_lanes_finite() {
-        return Err(CocoCatError::NonFiniteOutput);
-    }
-    Ok(price)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !r0.all_lanes_finite() || r0.val() < 0.0 {
+            return Err(CocoCatError::InvalidRateParameter(
+                "initial short rate r0 must be finite and non-negative",
+            ));
+        }
+        if !tau.all_lanes_finite() || tau.val() < 0.0 {
+            return Err(CocoCatError::InvalidRateParameter(
+                "time to maturity tau must be finite and non-negative",
+            ));
+        }
+        if !theta_r.all_lanes_finite() || theta_r.val() <= 0.0 {
+            return Err(CocoCatError::InvalidRateParameter(
+                "DSR speed parameter theta_r must be finite and strictly positive",
+            ));
+        }
+        if !sigma_r.all_lanes_finite() || sigma_r.val() <= 0.0 {
+            return Err(CocoCatError::InvalidRateParameter(
+                "DSR volatility parameter sigma_r must be finite and strictly positive",
+            ));
+        }
+        let price = scaled_dsr_zcb(r0, T::one(), tau, theta_r, sigma_r);
+        if !price.all_lanes_finite() {
+            return Err(CocoCatError::NonFiniteOutput);
+        }
+        Ok(price)
+    })
 }
 
 /// Evaluates `E[exp(-nu * \int_0^s r_u du)] = P_DSR(nu * r0, s, sqrt(nu) * theta_star, sqrt(nu) * sigma_r)`
@@ -1204,91 +1206,93 @@ pub fn evaluate_tilted_severity_convolutions<T: Real>(
     max_n: usize,
     method: SeverityConvolutionMethod,
 ) -> Result<Vec<T>, CocoCatError> {
-    validate_severity_params(severity)?;
-    if !threshold_d.all_lanes_finite() || threshold_d.val() <= 0.0 {
-        return Err(CocoCatError::InvalidCatastropheParameter(
-            "trigger threshold D must be finite and strictly positive",
-        ));
-    }
-    let (laplace_u, _) = severity_laplace_and_deficit(severity, tilt_u)?;
-    let resolved = match method {
-        SeverityConvolutionMethod::Auto => match severity {
-            CatSeverityLaw::Gamma { .. } => SeverityConvolutionMethod::ClosedFormGamma,
-            CatSeverityLaw::BurrTypeXii { .. } | CatSeverityLaw::Pareto { .. } => {
-                SeverityConvolutionMethod::DampedFft { grid_power: 12 }
-            }
-        },
-        other => other,
-    };
-    match resolved {
-        SeverityConvolutionMethod::ClosedFormGamma => match *severity {
-            CatSeverityLaw::Gamma { shape, rate } => {
-                let z = (rate + tilt_u) * threshold_d;
-                let mut out = Vec::with_capacity(max_n + 1);
-                out.push(T::one());
-                for n in 1..=max_n {
-                    out.push(regularized_lower_incomplete_gamma(shape * (n as f64), z));
-                }
-                Ok(out)
-            }
-            _ => Err(CocoCatError::InvalidNumericalConfig(
-                "ClosedFormGamma convolution is only valid for CatSeverityLaw::Gamma",
-            )),
-        },
-        SeverityConvolutionMethod::DampedFft { grid_power } => {
-            if !(6..=16).contains(&grid_power) {
-                return Err(CocoCatError::InvalidNumericalConfig(
-                    "DampedFft grid_power must lie in 6..=16",
-                ));
-            }
-            let m_fine = 1_usize << grid_power;
-            let j_fine = 3 * (m_fine >> 3);
-            let h_fine = threshold_d * (1.0 / (j_fine as f64));
-            let cdf_fine =
-                tabulate_tilted_cdf(severity, tilt_u, false, laplace_u, h_fine, j_fine + 12);
-            let fine = DampedFftLevel::from_cdf_stride(&cdf_fine, 1, m_fine, j_fine);
-            let c_fine = fine.n_fold_convolutions(max_n);
-            if matches!(severity, CatSeverityLaw::Pareto { .. }) {
-                Ok(c_fine)
-            } else {
-                let coarse =
-                    DampedFftLevel::from_cdf_stride(&cdf_fine, 2, m_fine >> 1, j_fine >> 1);
-                let c_coarse = coarse.n_fold_convolutions(max_n);
-                if grid_power >= 8 {
-                    let coarsest =
-                        DampedFftLevel::from_cdf_stride(&cdf_fine, 4, m_fine >> 2, j_fine >> 2);
-                    let c_coarsest = coarsest.n_fold_convolutions(max_n);
-                    Ok(c_fine
-                        .into_iter()
-                        .zip(c_coarse)
-                        .zip(c_coarsest)
-                        .enumerate()
-                        .map(|(n, ((cf, cc), cc2))| {
-                            if n == 0 {
-                                T::one()
-                            } else {
-                                romberg3(cf, cc, cc2)
-                            }
-                        })
-                        .collect())
-                } else {
-                    Ok(c_fine
-                        .into_iter()
-                        .zip(c_coarse)
-                        .enumerate()
-                        .map(|(n, (cf, cc))| {
-                            if n == 0 {
-                                T::one()
-                            } else {
-                                (cf * 4.0 - cc) * (1.0 / 3.0)
-                            }
-                        })
-                        .collect())
-                }
-            }
+    ql_ad::TapeScope::rollback_on_err(|| {
+        validate_severity_params(severity)?;
+        if !threshold_d.all_lanes_finite() || threshold_d.val() <= 0.0 {
+            return Err(CocoCatError::InvalidCatastropheParameter(
+                "trigger threshold D must be finite and strictly positive",
+            ));
         }
-        SeverityConvolutionMethod::Auto => unreachable!(),
-    }
+        let (laplace_u, _) = severity_laplace_and_deficit(severity, tilt_u)?;
+        let resolved = match method {
+            SeverityConvolutionMethod::Auto => match severity {
+                CatSeverityLaw::Gamma { .. } => SeverityConvolutionMethod::ClosedFormGamma,
+                CatSeverityLaw::BurrTypeXii { .. } | CatSeverityLaw::Pareto { .. } => {
+                    SeverityConvolutionMethod::DampedFft { grid_power: 12 }
+                }
+            },
+            other => other,
+        };
+        match resolved {
+            SeverityConvolutionMethod::ClosedFormGamma => match *severity {
+                CatSeverityLaw::Gamma { shape, rate } => {
+                    let z = (rate + tilt_u) * threshold_d;
+                    let mut out = Vec::with_capacity(max_n + 1);
+                    out.push(T::one());
+                    for n in 1..=max_n {
+                        out.push(regularized_lower_incomplete_gamma(shape * (n as f64), z));
+                    }
+                    Ok(out)
+                }
+                _ => Err(CocoCatError::InvalidNumericalConfig(
+                    "ClosedFormGamma convolution is only valid for CatSeverityLaw::Gamma",
+                )),
+            },
+            SeverityConvolutionMethod::DampedFft { grid_power } => {
+                if !(6..=16).contains(&grid_power) {
+                    return Err(CocoCatError::InvalidNumericalConfig(
+                        "DampedFft grid_power must lie in 6..=16",
+                    ));
+                }
+                let m_fine = 1_usize << grid_power;
+                let j_fine = 3 * (m_fine >> 3);
+                let h_fine = threshold_d * (1.0 / (j_fine as f64));
+                let cdf_fine =
+                    tabulate_tilted_cdf(severity, tilt_u, false, laplace_u, h_fine, j_fine + 12);
+                let fine = DampedFftLevel::from_cdf_stride(&cdf_fine, 1, m_fine, j_fine);
+                let c_fine = fine.n_fold_convolutions(max_n);
+                if matches!(severity, CatSeverityLaw::Pareto { .. }) {
+                    Ok(c_fine)
+                } else {
+                    let coarse =
+                        DampedFftLevel::from_cdf_stride(&cdf_fine, 2, m_fine >> 1, j_fine >> 1);
+                    let c_coarse = coarse.n_fold_convolutions(max_n);
+                    if grid_power >= 8 {
+                        let coarsest =
+                            DampedFftLevel::from_cdf_stride(&cdf_fine, 4, m_fine >> 2, j_fine >> 2);
+                        let c_coarsest = coarsest.n_fold_convolutions(max_n);
+                        Ok(c_fine
+                            .into_iter()
+                            .zip(c_coarse)
+                            .zip(c_coarsest)
+                            .enumerate()
+                            .map(|(n, ((cf, cc), cc2))| {
+                                if n == 0 {
+                                    T::one()
+                                } else {
+                                    romberg3(cf, cc, cc2)
+                                }
+                            })
+                            .collect())
+                    } else {
+                        Ok(c_fine
+                            .into_iter()
+                            .zip(c_coarse)
+                            .enumerate()
+                            .map(|(n, (cf, cc))| {
+                                if n == 0 {
+                                    T::one()
+                                } else {
+                                    (cf * 4.0 - cc) * (1.0 / 3.0)
+                                }
+                            })
+                            .collect())
+                    }
+                }
+            }
+            SeverityConvolutionMethod::Auto => unreachable!(),
+        }
+    })
 }
 
 fn validate_severity_params<T: Real>(severity: &CatSeverityLaw<T>) -> Result<(), CocoCatError> {
@@ -1335,135 +1339,137 @@ fn validate_severity_params<T: Real>(severity: &CatSeverityLaw<T>) -> Result<(),
 impl<T: Real> IlCocoCatSpec<T> {
     /// Validate all contractual, rate, equity, catastrophe, and numerical domain constraints.
     pub fn validate(&self) -> Result<(f64, T), CocoCatError> {
-        if !self.face_value.all_lanes_finite() || self.face_value.val() <= 0.0 {
-            return Err(CocoCatError::InvalidContract(
-                "face_value must be finite and strictly positive",
-            ));
-        }
-        if !self.maturity.all_lanes_finite() || self.maturity.val() <= 0.0 {
-            return Err(CocoCatError::InvalidContract(
-                "maturity must be finite and strictly positive",
-            ));
-        }
-        if !self.r0.all_lanes_finite() || self.r0.val() < 0.0 {
-            return Err(CocoCatError::InvalidRateParameter(
-                "r0 must be finite and non-negative",
-            ));
-        }
-        if !self.theta_r.all_lanes_finite() || self.theta_r.val() <= 0.0 {
-            return Err(CocoCatError::InvalidRateParameter(
-                "theta_r must be finite and strictly positive",
-            ));
-        }
-        if !self.sigma_r.all_lanes_finite() || self.sigma_r.val() <= 0.0 {
-            return Err(CocoCatError::InvalidRateParameter(
-                "sigma_r must be finite and strictly positive",
-            ));
-        }
-        if !self.spot.all_lanes_finite() || self.spot.val() <= 0.0 {
-            return Err(CocoCatError::InvalidEquityParameter(
-                "spot must be finite and strictly positive",
-            ));
-        }
-        if !self.sigma_s.all_lanes_finite() || self.sigma_s.val() < 0.0 {
-            return Err(CocoCatError::InvalidEquityParameter(
-                "sigma_s must be finite and non-negative",
-            ));
-        }
-        if !self.rho.all_lanes_finite() || self.rho.val() <= -1.0 || self.rho.val() >= 1.0 {
-            return Err(CocoCatError::InvalidEquityParameter(
-                "rho must lie strictly inside (-1, 1)",
-            ));
-        }
-        if !self.alpha_dilution.all_lanes_finite() {
-            return Err(CocoCatError::InvalidEquityParameter(
-                "alpha_dilution must be finite",
-            ));
-        }
-        if !self.trigger_threshold.all_lanes_finite() || self.trigger_threshold.val() <= 0.0 {
-            return Err(CocoCatError::InvalidCatastropheParameter(
-                "trigger_threshold D must be finite and strictly positive",
-            ));
-        }
-        if !self.conversion_fraction.all_lanes_finite()
-            || !(0.0..=1.0).contains(&self.conversion_fraction.val())
-        {
-            return Err(CocoCatError::InvalidContract(
-                "conversion_fraction zeta must lie in [0, 1]",
-            ));
-        }
-        if !self.write_down_recovery.all_lanes_finite()
-            || !(0.0..=1.0).contains(&self.write_down_recovery.val())
-        {
-            return Err(CocoCatError::InvalidContract(
-                "write_down_recovery must lie in [0, 1]",
-            ));
-        }
-
-        let nu_eff = match self.conversion_rule {
-            ConversionPriceRule::FixedStrike(k) => {
-                if !k.all_lanes_finite() || k.val() <= 0.0 {
-                    return Err(CocoCatError::InvalidContract(
-                        "FixedStrike conversion price K must be finite and strictly positive",
-                    ));
-                }
-                T::zero()
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !self.face_value.all_lanes_finite() || self.face_value.val() <= 0.0 {
+                return Err(CocoCatError::InvalidContract(
+                    "face_value must be finite and strictly positive",
+                ));
             }
-            ConversionPriceRule::SpotPower { strike_coeff, nu } => {
-                if !strike_coeff.all_lanes_finite() || strike_coeff.val() <= 0.0 {
-                    return Err(CocoCatError::InvalidContract(
-                        "SpotPower strike_coeff must be finite and strictly positive",
-                    ));
-                }
-                if !nu.all_lanes_finite() || !(0.0..=1.0).contains(&nu.val()) {
-                    return Err(CocoCatError::InvalidContract(
-                        "SpotPower exponent nu must lie in [0, 1]",
-                    ));
-                }
-                nu
+            if !self.maturity.all_lanes_finite() || self.maturity.val() <= 0.0 {
+                return Err(CocoCatError::InvalidContract(
+                    "maturity must be finite and strictly positive",
+                ));
             }
-        };
+            if !self.r0.all_lanes_finite() || self.r0.val() < 0.0 {
+                return Err(CocoCatError::InvalidRateParameter(
+                    "r0 must be finite and non-negative",
+                ));
+            }
+            if !self.theta_r.all_lanes_finite() || self.theta_r.val() <= 0.0 {
+                return Err(CocoCatError::InvalidRateParameter(
+                    "theta_r must be finite and strictly positive",
+                ));
+            }
+            if !self.sigma_r.all_lanes_finite() || self.sigma_r.val() <= 0.0 {
+                return Err(CocoCatError::InvalidRateParameter(
+                    "sigma_r must be finite and strictly positive",
+                ));
+            }
+            if !self.spot.all_lanes_finite() || self.spot.val() <= 0.0 {
+                return Err(CocoCatError::InvalidEquityParameter(
+                    "spot must be finite and strictly positive",
+                ));
+            }
+            if !self.sigma_s.all_lanes_finite() || self.sigma_s.val() < 0.0 {
+                return Err(CocoCatError::InvalidEquityParameter(
+                    "sigma_s must be finite and non-negative",
+                ));
+            }
+            if !self.rho.all_lanes_finite() || self.rho.val() <= -1.0 || self.rho.val() >= 1.0 {
+                return Err(CocoCatError::InvalidEquityParameter(
+                    "rho must lie strictly inside (-1, 1)",
+                ));
+            }
+            if !self.alpha_dilution.all_lanes_finite() {
+                return Err(CocoCatError::InvalidEquityParameter(
+                    "alpha_dilution must be finite",
+                ));
+            }
+            if !self.trigger_threshold.all_lanes_finite() || self.trigger_threshold.val() <= 0.0 {
+                return Err(CocoCatError::InvalidCatastropheParameter(
+                    "trigger_threshold D must be finite and strictly positive",
+                ));
+            }
+            if !self.conversion_fraction.all_lanes_finite()
+                || !(0.0..=1.0).contains(&self.conversion_fraction.val())
+            {
+                return Err(CocoCatError::InvalidContract(
+                    "conversion_fraction zeta must lie in [0, 1]",
+                ));
+            }
+            if !self.write_down_recovery.all_lanes_finite()
+                || !(0.0..=1.0).contains(&self.write_down_recovery.val())
+            {
+                return Err(CocoCatError::InvalidContract(
+                    "write_down_recovery must lie in [0, 1]",
+                ));
+            }
 
-        let theta_star =
-            self.theta_r - self.sigma_r * self.rho * self.sigma_s * (T::one() - nu_eff);
-        if !theta_star.all_lanes_finite() || theta_star.val() <= 0.0 {
-            return Err(CocoCatError::NonPositiveGirsanovDrift);
-        }
+            let nu_eff = match self.conversion_rule {
+                ConversionPriceRule::FixedStrike(k) => {
+                    if !k.all_lanes_finite() || k.val() <= 0.0 {
+                        return Err(CocoCatError::InvalidContract(
+                            "FixedStrike conversion price K must be finite and strictly positive",
+                        ));
+                    }
+                    T::zero()
+                }
+                ConversionPriceRule::SpotPower { strike_coeff, nu } => {
+                    if !strike_coeff.all_lanes_finite() || strike_coeff.val() <= 0.0 {
+                        return Err(CocoCatError::InvalidContract(
+                            "SpotPower strike_coeff must be finite and strictly positive",
+                        ));
+                    }
+                    if !nu.all_lanes_finite() || !(0.0..=1.0).contains(&nu.val()) {
+                        return Err(CocoCatError::InvalidContract(
+                            "SpotPower exponent nu must lie in [0, 1]",
+                        ));
+                    }
+                    nu
+                }
+            };
 
-        validate_coupons(&self.coupons, self.maturity.val())?;
-        let max_lambda = self.intensity.validate_on_horizon(self.maturity)?;
-        validate_severity_params(&self.severity)?;
+            let theta_star =
+                self.theta_r - self.sigma_r * self.rho * self.sigma_s * (T::one() - nu_eff);
+            if !theta_star.all_lanes_finite() || theta_star.val() <= 0.0 {
+                return Err(CocoCatError::NonPositiveGirsanovDrift);
+            }
 
-        // Check both untilt equity compensator Lf_X(alpha) and tilted Lf_X(alpha * (1 - nu)).
-        let _ = severity_laplace_and_deficit(&self.severity, self.alpha_dilution)?;
-        let _ = severity_laplace_and_deficit(
-            &self.severity,
-            self.alpha_dilution * (T::one() - nu_eff),
-        )?;
+            validate_coupons(&self.coupons, self.maturity.val())?;
+            let max_lambda = self.intensity.validate_on_horizon(self.maturity)?;
+            validate_severity_params(&self.severity)?;
 
-        if self.time_quadrature_nodes == 0 {
-            return Err(CocoCatError::InvalidNumericalConfig(
-                "time_quadrature_nodes must be positive",
-            ));
-        }
-        if let SeverityConvolutionMethod::DampedFft { grid_power } = self.convolution_method
-            && !(6..=16).contains(&grid_power)
-        {
-            return Err(CocoCatError::InvalidNumericalConfig(
-                "DampedFft grid_power must lie in 6..=16",
-            ));
-        }
-        if matches!(
-            self.convolution_method,
-            SeverityConvolutionMethod::ClosedFormGamma
-        ) && !matches!(self.severity, CatSeverityLaw::Gamma { .. })
-        {
-            return Err(CocoCatError::InvalidNumericalConfig(
-                "ClosedFormGamma convolution is only valid for CatSeverityLaw::Gamma",
-            ));
-        }
+            // Check both untilt equity compensator Lf_X(alpha) and tilted Lf_X(alpha * (1 - nu)).
+            let _ = severity_laplace_and_deficit(&self.severity, self.alpha_dilution)?;
+            let _ = severity_laplace_and_deficit(
+                &self.severity,
+                self.alpha_dilution * (T::one() - nu_eff),
+            )?;
 
-        Ok((max_lambda, theta_star))
+            if self.time_quadrature_nodes == 0 {
+                return Err(CocoCatError::InvalidNumericalConfig(
+                    "time_quadrature_nodes must be positive",
+                ));
+            }
+            if let SeverityConvolutionMethod::DampedFft { grid_power } = self.convolution_method
+                && !(6..=16).contains(&grid_power)
+            {
+                return Err(CocoCatError::InvalidNumericalConfig(
+                    "DampedFft grid_power must lie in 6..=16",
+                ));
+            }
+            if matches!(
+                self.convolution_method,
+                SeverityConvolutionMethod::ClosedFormGamma
+            ) && !matches!(self.severity, CatSeverityLaw::Gamma { .. })
+            {
+                return Err(CocoCatError::InvalidNumericalConfig(
+                    "ClosedFormGamma convolution is only valid for CatSeverityLaw::Gamma",
+                ));
+            }
+
+            Ok((max_lambda, theta_star))
+        })
     }
 }
 
@@ -1544,154 +1550,156 @@ fn integrate_composite_gl16<T: Real>(
 pub fn price_il_cococat_bond<T: Real>(
     spec: &IlCocoCatSpec<T>,
 ) -> Result<IlCocoCatReport<T>, CocoCatError> {
-    let (_, theta_star) = spec.validate()?;
-    let lambda_mat = spec.intensity.integrated_rate(spec.maturity);
-    let rn_oracle = TiltedRenewalOracle::build(
-        &spec.severity,
-        T::zero(),
-        true,
-        T::one(),
-        spec.trigger_threshold,
-        lambda_mat.val(),
-        spec.convolution_method,
-    )?;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let (_, theta_star) = spec.validate()?;
+        let lambda_mat = spec.intensity.integrated_rate(spec.maturity);
+        let rn_oracle = TiltedRenewalOracle::build(
+            &spec.severity,
+            T::zero(),
+            true,
+            T::one(),
+            spec.trigger_threshold,
+            lambda_mat.val(),
+            spec.convolution_method,
+        )?;
 
-    let surv_mat = rn_oracle.survival(lambda_mat);
-    let rn_trig_prob = T::one() - surv_mat;
-    let zcb_mat = scaled_dsr_zcb(spec.r0, T::one(), spec.maturity, spec.theta_r, spec.sigma_r);
+        let surv_mat = rn_oracle.survival(lambda_mat);
+        let rn_trig_prob = T::one() - surv_mat;
+        let zcb_mat = scaled_dsr_zcb(spec.r0, T::one(), spec.maturity, spec.theta_r, spec.sigma_r);
 
-    let redemption_survival_pv = spec.face_value
-        * zcb_mat
-        * (surv_mat
-            + (T::one() - spec.conversion_fraction) * spec.write_down_recovery * rn_trig_prob);
+        let redemption_survival_pv = spec.face_value
+            * zcb_mat
+            * (surv_mat
+                + (T::one() - spec.conversion_fraction) * spec.write_down_recovery * rn_trig_prob);
 
-    let coupon_stream_pv = match &spec.coupons {
-        CocoCatCouponSchedule::ZeroCoupon => T::zero(),
-        CocoCatCouponSchedule::Continuous { coupon_rate } => {
-            spec.face_value
-                * *coupon_rate
-                * integrate_composite_gl16(spec.maturity, spec.time_quadrature_nodes, |s| {
-                    let lam_s = spec.intensity.integrated_rate(s);
-                    let surv_s = rn_oracle.survival(lam_s);
-                    let df_s = scaled_dsr_zcb(spec.r0, T::one(), s, spec.theta_r, spec.sigma_r);
-                    df_s * surv_s
-                })
-        }
-        CocoCatCouponSchedule::DiscreteFixed {
-            coupon_rate,
-            payment_times,
-        } => {
-            let mut pv = T::zero();
-            let mut prev_t = 0.0_f64;
-            for &ti in payment_times {
-                let dt = ti - prev_t;
-                let ti_t = T::from_f64(ti);
-                let surv_i = rn_oracle.survival(spec.intensity.integrated_rate(ti_t));
-                let df_i = scaled_dsr_zcb(spec.r0, T::one(), ti_t, spec.theta_r, spec.sigma_r);
-                pv += spec.face_value * *coupon_rate * dt * df_i * surv_i;
-                prev_t = ti;
+        let coupon_stream_pv = match &spec.coupons {
+            CocoCatCouponSchedule::ZeroCoupon => T::zero(),
+            CocoCatCouponSchedule::Continuous { coupon_rate } => {
+                spec.face_value
+                    * *coupon_rate
+                    * integrate_composite_gl16(spec.maturity, spec.time_quadrature_nodes, |s| {
+                        let lam_s = spec.intensity.integrated_rate(s);
+                        let surv_s = rn_oracle.survival(lam_s);
+                        let df_s = scaled_dsr_zcb(spec.r0, T::one(), s, spec.theta_r, spec.sigma_r);
+                        df_s * surv_s
+                    })
             }
-            pv
-        }
-        CocoCatCouponSchedule::DiscreteFloatingSpread {
-            spread,
-            payment_times,
-        } => {
-            let mut pv = T::zero();
-            let mut prev_t = 0.0_f64;
-            let mut df_prev = T::one();
-            for &ti in payment_times {
-                let dt = ti - prev_t;
-                let ti_t = T::from_f64(ti);
-                let surv_i = rn_oracle.survival(spec.intensity.integrated_rate(ti_t));
-                let df_i = scaled_dsr_zcb(spec.r0, T::one(), ti_t, spec.theta_r, spec.sigma_r);
-                pv += spec.face_value * surv_i * (df_prev - df_i + *spread * dt * df_i);
-                prev_t = ti;
-                df_prev = df_i;
+            CocoCatCouponSchedule::DiscreteFixed {
+                coupon_rate,
+                payment_times,
+            } => {
+                let mut pv = T::zero();
+                let mut prev_t = 0.0_f64;
+                for &ti in payment_times {
+                    let dt = ti - prev_t;
+                    let ti_t = T::from_f64(ti);
+                    let surv_i = rn_oracle.survival(spec.intensity.integrated_rate(ti_t));
+                    let df_i = scaled_dsr_zcb(spec.r0, T::one(), ti_t, spec.theta_r, spec.sigma_r);
+                    pv += spec.face_value * *coupon_rate * dt * df_i * surv_i;
+                    prev_t = ti;
+                }
+                pv
             }
-            pv
-        }
-    };
+            CocoCatCouponSchedule::DiscreteFloatingSpread {
+                spread,
+                payment_times,
+            } => {
+                let mut pv = T::zero();
+                let mut prev_t = 0.0_f64;
+                let mut df_prev = T::one();
+                for &ti in payment_times {
+                    let dt = ti - prev_t;
+                    let ti_t = T::from_f64(ti);
+                    let surv_i = rn_oracle.survival(spec.intensity.integrated_rate(ti_t));
+                    let df_i = scaled_dsr_zcb(spec.r0, T::one(), ti_t, spec.theta_r, spec.sigma_r);
+                    pv += spec.face_value * surv_i * (df_prev - df_i + *spread * dt * df_i);
+                    prev_t = ti;
+                    df_prev = df_i;
+                }
+                pv
+            }
+        };
 
-    let (_, deficit_alpha) = severity_laplace_and_deficit(&spec.severity, spec.alpha_dilution)?;
+        let (_, deficit_alpha) = severity_laplace_and_deficit(&spec.severity, spec.alpha_dilution)?;
 
-    let (conversion_equity_pv, tilted_trigger_prob) = match spec.conversion_rule {
-        ConversionPriceRule::FixedStrike(strike) => {
-            // Theorem 5: rate-independent exact reduction under u = alpha.
-            let (laplace_alpha, _) =
-                severity_laplace_and_deficit(&spec.severity, spec.alpha_dilution)?;
-            let lambda_mat_0 = laplace_alpha * lambda_mat;
-            let tilted_oracle = TiltedRenewalOracle::build(
-                &spec.severity,
-                spec.alpha_dilution,
-                false,
-                laplace_alpha,
-                spec.trigger_threshold,
-                lambda_mat_0.val(),
-                spec.convolution_method,
-            )?;
-            let p0_trig = T::one() - tilted_oracle.survival(lambda_mat_0);
-            let conv_pv =
-                spec.face_value * spec.conversion_fraction * (spec.spot / strike) * p0_trig;
-            (conv_pv, p0_trig)
-        }
-        ConversionPriceRule::SpotPower { strike_coeff, nu } => {
-            // Theorem 4: dual Palmowski-Rolski tilt u = alpha * (1 - nu) + correlated Girsanov DSR reduction.
-            let one_minus_nu = T::one() - nu;
-            let tilt_u = spec.alpha_dilution * one_minus_nu;
-            let (laplace_u, deficit_u) = severity_laplace_and_deficit(&spec.severity, tilt_u)?;
-            let lambda_mat_nu = laplace_u * lambda_mat;
-            let tilted_oracle = TiltedRenewalOracle::build(
-                &spec.severity,
-                tilt_u,
-                false,
-                laplace_u,
-                spec.trigger_threshold,
-                lambda_mat_nu.val(),
-                spec.convolution_method,
-            )?;
-            let p_nu_trig = T::one() - tilted_oracle.survival(lambda_mat_nu);
-            let spot_factor = spec.spot.pow(one_minus_nu) / strike_coeff;
-            let half_sig2_nu = spec.sigma_s * spec.sigma_s * nu * one_minus_nu * 0.5;
-            let phi_coeff = one_minus_nu * deficit_alpha - deficit_u;
-            let integral =
-                integrate_composite_gl16(spec.maturity, spec.time_quadrature_nodes, |s| {
-                    let lam_s = spec.intensity.integrated_rate(s);
-                    let rate_s = spec.intensity.rate_at(s);
-                    let g_s = (-half_sig2_nu * s + phi_coeff * lam_s).exp();
-                    let p_circ = scaled_dsr_zcb(spec.r0, nu, s, theta_star, spec.sigma_r);
-                    let f_tau =
-                        tilted_oracle.trigger_density(laplace_u * rate_s, laplace_u * lam_s);
-                    g_s * p_circ * f_tau
-                });
-            let conv_pv = spec.face_value * spec.conversion_fraction * spot_factor * integral;
-            (conv_pv, p_nu_trig)
-        }
-    };
+        let (conversion_equity_pv, tilted_trigger_prob) = match spec.conversion_rule {
+            ConversionPriceRule::FixedStrike(strike) => {
+                // Theorem 5: rate-independent exact reduction under u = alpha.
+                let (laplace_alpha, _) =
+                    severity_laplace_and_deficit(&spec.severity, spec.alpha_dilution)?;
+                let lambda_mat_0 = laplace_alpha * lambda_mat;
+                let tilted_oracle = TiltedRenewalOracle::build(
+                    &spec.severity,
+                    spec.alpha_dilution,
+                    false,
+                    laplace_alpha,
+                    spec.trigger_threshold,
+                    lambda_mat_0.val(),
+                    spec.convolution_method,
+                )?;
+                let p0_trig = T::one() - tilted_oracle.survival(lambda_mat_0);
+                let conv_pv =
+                    spec.face_value * spec.conversion_fraction * (spec.spot / strike) * p0_trig;
+                (conv_pv, p0_trig)
+            }
+            ConversionPriceRule::SpotPower { strike_coeff, nu } => {
+                // Theorem 4: dual Palmowski-Rolski tilt u = alpha * (1 - nu) + correlated Girsanov DSR reduction.
+                let one_minus_nu = T::one() - nu;
+                let tilt_u = spec.alpha_dilution * one_minus_nu;
+                let (laplace_u, deficit_u) = severity_laplace_and_deficit(&spec.severity, tilt_u)?;
+                let lambda_mat_nu = laplace_u * lambda_mat;
+                let tilted_oracle = TiltedRenewalOracle::build(
+                    &spec.severity,
+                    tilt_u,
+                    false,
+                    laplace_u,
+                    spec.trigger_threshold,
+                    lambda_mat_nu.val(),
+                    spec.convolution_method,
+                )?;
+                let p_nu_trig = T::one() - tilted_oracle.survival(lambda_mat_nu);
+                let spot_factor = spec.spot.pow(one_minus_nu) / strike_coeff;
+                let half_sig2_nu = spec.sigma_s * spec.sigma_s * nu * one_minus_nu * 0.5;
+                let phi_coeff = one_minus_nu * deficit_alpha - deficit_u;
+                let integral =
+                    integrate_composite_gl16(spec.maturity, spec.time_quadrature_nodes, |s| {
+                        let lam_s = spec.intensity.integrated_rate(s);
+                        let rate_s = spec.intensity.rate_at(s);
+                        let g_s = (-half_sig2_nu * s + phi_coeff * lam_s).exp();
+                        let p_circ = scaled_dsr_zcb(spec.r0, nu, s, theta_star, spec.sigma_r);
+                        let f_tau =
+                            tilted_oracle.trigger_density(laplace_u * rate_s, laplace_u * lam_s);
+                        g_s * p_circ * f_tau
+                    });
+                let conv_pv = spec.face_value * spec.conversion_fraction * spot_factor * integral;
+                (conv_pv, p_nu_trig)
+            }
+        };
 
-    let total_price = redemption_survival_pv + conversion_equity_pv + coupon_stream_pv;
-    let report = IlCocoCatReport {
-        total_price,
-        redemption_survival_pv,
-        conversion_equity_pv,
-        coupon_stream_pv,
-        risk_neutral_trigger_prob: rn_trig_prob,
-        tilted_trigger_prob,
-    };
-    if ![
-        report.total_price,
-        report.redemption_survival_pv,
-        report.conversion_equity_pv,
-        report.coupon_stream_pv,
-        report.risk_neutral_trigger_prob,
-        report.tilted_trigger_prob,
-    ]
-    .iter()
-    .all(|x| x.all_lanes_finite())
-    {
-        return Err(CocoCatError::NonFiniteOutput);
-    }
-    Ok(report)
+        let total_price = redemption_survival_pv + conversion_equity_pv + coupon_stream_pv;
+        let report = IlCocoCatReport {
+            total_price,
+            redemption_survival_pv,
+            conversion_equity_pv,
+            coupon_stream_pv,
+            risk_neutral_trigger_prob: rn_trig_prob,
+            tilted_trigger_prob,
+        };
+        if ![
+            report.total_price,
+            report.redemption_survival_pv,
+            report.conversion_equity_pv,
+            report.coupon_stream_pv,
+            report.risk_neutral_trigger_prob,
+            report.tilted_trigger_prob,
+        ]
+        .iter()
+        .all(|x| x.all_lanes_finite())
+        {
+            return Err(CocoCatError::NonFiniteOutput);
+        }
+        Ok(report)
+    })
 }
 
 pub(crate) struct PhiloxStream {

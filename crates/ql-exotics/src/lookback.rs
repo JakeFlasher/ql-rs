@@ -26,6 +26,104 @@ fn intrinsic_payoff<T: Real>(lhs: T, rhs: T, option_type: OptionType) -> T {
     }
 }
 
+#[inline]
+fn degenerate_floating_lookback<T: Real>(
+    spot: T,
+    extremum: T,
+    rate: T,
+    dividend: T,
+    expiry: T,
+    option_type: OptionType,
+) -> T {
+    if expiry.val() <= 0.0 {
+        return intrinsic_payoff(spot, extremum, option_type);
+    }
+    let fwd = spot * ((rate - dividend) * expiry).exp();
+    let dr = (-rate * expiry).exp();
+    if option_type.is_call() {
+        (fwd - extremum.min_val(spot).min_val(fwd)).max_val(T::zero()) * dr
+    } else {
+        (extremum.max_val(spot).max_val(fwd) - fwd).max_val(T::zero()) * dr
+    }
+}
+
+#[inline]
+fn degenerate_fixed_lookback<T: Real>(
+    spot: T,
+    extremum: T,
+    strike: T,
+    rate: T,
+    dividend: T,
+    expiry: T,
+    option_type: OptionType,
+) -> T {
+    if expiry.val() <= 0.0 {
+        return intrinsic_payoff(extremum, strike, option_type);
+    }
+    let fwd = spot * ((rate - dividend) * expiry).exp();
+    let dr = (-rate * expiry).exp();
+    if option_type.is_call() {
+        (extremum.max_val(spot).max_val(fwd) - strike).max_val(T::zero()) * dr
+    } else {
+        (strike - extremum.min_val(spot).min_val(fwd)).max_val(T::zero()) * dr
+    }
+}
+
+/// Taylor coefficients `[g_1, ..., g_6]` of `g(lambda) = exp(alpha * lambda) * Phi(y0 + c * lambda)`
+/// around `lambda = 0`, where `g(lambda) = Phi(y0) + sum_{m=1}^6 g_m * lambda^m + O(lambda^7)`.
+#[inline]
+fn exp_cdf_taylor_coeffs<T: Real>(alpha: T, y0: T, c: T) -> [T; 6] {
+    let c0 = y0.norm_cdf();
+    let n0 = y0.norm_pdf();
+    let y2 = y0 * y0;
+    let c2 = c * c;
+    let c3 = c2 * c;
+    let c4 = c2 * c2;
+    let c5 = c4 * c;
+    let c6 = c3 * c3;
+    let a = [
+        c0,
+        c * n0,
+        -y0 * c2 * n0 * 0.5,
+        (y2 - T::one()) * c3 * n0 / 6.0,
+        y0 * (T::from_f64(3.0) - y2) * c4 * n0 / 24.0,
+        (y2 * (y2 - T::from_f64(6.0)) + T::from_f64(3.0)) * c5 * n0 / 120.0,
+        -y0 * (y2 * (y2 - T::from_f64(10.0)) + T::from_f64(15.0)) * c6 * n0 / 720.0,
+    ];
+    let mut e = [T::one(); 7];
+    for j in 1..=6 {
+        e[j] = e[j - 1] * alpha / (j as f64);
+    }
+    let mut g = [T::zero(); 6];
+    for m in 1..=6 {
+        let mut sum = T::zero();
+        for k in 0..=m {
+            sum += e[m - k] * a[k];
+        }
+        g[m - 1] = sum;
+    }
+    g
+}
+
+/// Evaluates `(exp(-lns * lambda) * Phi(y0 + c1 * lambda) - exp(0.5 * std^2 * lambda) * Phi(y0 - c1 * lambda)) / lambda`
+/// via its analytic Hermite-exponential Taylor series around `lambda = 0`.
+#[inline]
+fn lookback_carry_quotient_taylor<T: Real>(lambda: T, lns: T, std: T, y0: T, c1: T) -> T {
+    let g1 = exp_cdf_taylor_coeffs(-lns, y0, c1);
+    let g2 = exp_cdf_taylor_coeffs(T::from_f64(0.5) * std * std, y0, -c1);
+    let mut acc = g1[5] - g2[5];
+    for m in (0..5).rev() {
+        acc = acc * lambda + (g1[m] - g2[m]);
+    }
+    acc
+}
+
+#[inline]
+fn use_lookback_taylor(lambda_abs: f64, lns_abs: f64, std_val: f64) -> bool {
+    let scale = lns_abs.max(0.5 * std_val * std_val).max(std_val).max(1.0);
+    lambda_abs < 5e-3 && lambda_abs * scale < 0.05
+}
+
 /// Floating-strike continuous lookback. `extremum` is the running minimum
 /// for a call and the running maximum for a put.
 #[allow(clippy::too_many_arguments)]
@@ -39,42 +137,25 @@ pub fn price_floating_lookback_continuous<T: Real>(
     option_type: OptionType,
 ) -> T {
     if degenerate_std(vol, expiry) {
-        return intrinsic_payoff(spot, extremum, option_type);
+        return degenerate_floating_lookback(spot, extremum, rate, dividend, expiry, option_type);
     }
     let eta = if option_type.is_call() { 1.0 } else { -1.0 };
     let std = vol * expiry.sqrt();
     let lambda = T::from_f64(2.0) * (rate - dividend) / (vol * vol);
     let s = spot / extremum;
     let lns = s.ln();
-    let d1 = lns / std + T::from_f64(0.5) * (lambda + 1.0) * std;
+    let d0 = lns / std + T::from_f64(0.5) * std;
+    let d1 = d0 + T::from_f64(0.5) * lambda * std;
     let et = T::from_f64(eta);
     let n1 = (et * d1).norm_cdf();
     let n2 = (et * (d1 - std)).norm_cdf();
     let n4 = (-et * d1).norm_cdf();
     let dr = (-rate * expiry).exp();
     let dq = (-dividend * expiry).exp();
-    let ratio = if lambda.val().abs() < 1e-7 {
-        // Expand the 0/0 quotient through first order in lambda.  Using only
-        // the value limit would drop the carry (rate/dividend) sensitivity
-        // when lambda is represented by a Dual at exactly zero.
-        let d0 = d1 - T::from_f64(0.5) * std * lambda;
-        let n0 = d0.norm_pdf();
-        let c0 = (-et * d0).norm_cdf();
-        let aa = T::from_f64(0.5) * std * std;
-        let r0 = et * std * n0 - (lns + aa) * c0;
-        let r1 = T::from_f64(0.5) * (lns * lns - aa * aa) * c0
-            + et * std * T::from_f64(0.5) * n0 * (aa - lns);
-        // Keep the second carry coefficient as well.  Along the removable
-        // lambda=2(r-q)/sigma² path, dq/dr=exp(lambda*sigma²*T/2), so the
-        // quotient's quadratic term is analytic (and keeps Dual2 carry
-        // curvature instead of silently truncating it).
+    let ratio = if use_lookback_taylor(lambda.val().abs(), lns.val().abs(), std.val()) {
         let y0 = -et * d0;
         let c1 = et * std * 0.5;
-        let a2 = -T::from_f64(0.5) * y0 * n0 * c1 * c1;
-        let a3 = (y0 * y0 - T::one()) * n0 * c1 * c1 * c1 / 6.0;
-        let r2 = T::from_f64(2.0) * a3 - (lns + aa) * a2 + (lns * lns + aa * aa) * (c1 * n0) * 0.5
-            - (lns * lns * lns + aa * aa * aa) * c0 / 6.0;
-        r0 + lambda * r1 + lambda * lambda * r2
+        lookback_carry_quotient_taylor(lambda, lns, std, y0, c1)
     } else {
         (exp_power_times_norm_cdf(-lambda * lns, et * (-d1 + lambda * std)) - dq / dr * n4) / lambda
     };
@@ -95,7 +176,15 @@ pub fn price_fixed_lookback_continuous<T: Real>(
     option_type: OptionType,
 ) -> T {
     if degenerate_std(vol, expiry) {
-        return intrinsic_payoff(extremum, strike, option_type);
+        return degenerate_fixed_lookback(
+            spot,
+            extremum,
+            strike,
+            rate,
+            dividend,
+            expiry,
+            option_type,
+        );
     }
     let eta = if option_type.is_call() { 1.0 } else { -1.0 };
     let std = vol * expiry.sqrt();
@@ -105,29 +194,16 @@ pub fn price_fixed_lookback_continuous<T: Real>(
     let a_term = |m: T| {
         let ss = spot / m;
         let lns = ss.ln();
-        let d1 = lns / std + T::from_f64(0.5) * (lambda + 1.0) * std;
+        let d0 = lns / std + T::from_f64(0.5) * std;
+        let d1 = d0 + T::from_f64(0.5) * lambda * std;
         let et = T::from_f64(eta);
         let n1 = (et * d1).norm_cdf();
         let n2 = (et * (d1 - std)).norm_cdf();
         let n4 = (et * d1).norm_cdf();
-        let ratio = if lambda.val().abs() < 1e-7 {
-            // First-order expansion of the quotient, retaining the exact
-            // lambda=0 value and its AD carry sensitivity.
-            let d0 = d1 - T::from_f64(0.5) * std * lambda;
-            let n0 = d0.norm_pdf();
-            let c0 = (et * d0).norm_cdf();
-            let aa = T::from_f64(0.5) * std * std;
-            let r0 = -(lns + aa) * c0 - et * std * n0;
-            let r1 = T::from_f64(0.5) * (lns * lns - aa * aa) * c0
-                + et * std * T::from_f64(0.5) * n0 * (lns - aa);
+        let ratio = if use_lookback_taylor(lambda.val().abs(), lns.val().abs(), std.val()) {
             let y0 = et * d0;
-            let c1 = et * std * 0.5;
-            let a1 = -c1 * n0;
-            let a2 = -T::from_f64(0.5) * y0 * n0 * c1 * c1;
-            let a3 = -(y0 * y0 - T::one()) * n0 * c1 * c1 * c1 / 6.0;
-            let r2 = T::from_f64(2.0) * a3 - (lns + aa) * a2 + (lns * lns + aa * aa) * a1 * 0.5
-                - (lns * lns * lns + aa * aa * aa) * c0 / 6.0;
-            r0 + lambda * r1 + lambda * lambda * r2
+            let c1 = -et * std * 0.5;
+            lookback_carry_quotient_taylor(lambda, lns, std, y0, c1)
         } else {
             (exp_power_times_norm_cdf(-lambda * lns, et * (d1 - lambda * std)) - dq / dr * n4)
                 / lambda
@@ -163,7 +239,7 @@ pub fn price_floating_lookback_discrete<T: Real>(
     // Apply the same non-positive/underflowing diffusion continuation before
     // evaluating the discrete BGK monitoring shift.
     if degenerate_std(vol, expiry) {
-        return intrinsic_payoff(spot, extremum, option_type);
+        return degenerate_floating_lookback(spot, extremum, rate, dividend, expiry, option_type);
     }
     let dt = expiry / observations.max(1) as f64;
     let shift = vol * dt.sqrt() * BGK_BETA;
@@ -218,7 +294,15 @@ pub fn price_fixed_lookback_discrete<T: Real>(
     observations: usize,
 ) -> T {
     if degenerate_std(vol, expiry) {
-        return intrinsic_payoff(extremum, strike, option_type);
+        return degenerate_fixed_lookback(
+            spot,
+            extremum,
+            strike,
+            rate,
+            dividend,
+            expiry,
+            option_type,
+        );
     }
     let dt = expiry / observations.max(1) as f64;
     let shift = vol * dt.sqrt() * BGK_BETA;
@@ -359,9 +443,10 @@ pub fn price_shepp_shiryaev_shreve_perpetual_russian_and_mckean<T: Real>(
         .sqrt();
     let g1 = (-b - disc) / sig2.max_val(T::from_f64(1e-10));
     let g2 = (-b + disc) / sig2.max_val(T::from_f64(1e-10));
-    let z = T::one()
-        / (((T::one() - T::one() / g1) / (g2 - T::one()) * g2 / g1).abs())
-            .pow(T::one() / (g2 - g1));
+    let g2_m1 = (g2 - T::one()).max_val(T::from_f64(1e-10));
+    let neg_g1 = (-g1).max_val(T::from_f64(1e-10));
+    let ratio_roots = (g2 * (T::one() - g1)) / (neg_g1 * g2_m1);
+    let z = ratio_roots.pow(-T::one() / (g2 - g1).max_val(T::from_f64(1e-10)));
     let ratio = (s.spot / s.running_max.max_val(T::from_f64(1e-10))).max_val(T::from_f64(1e-10));
     let russian = if ratio.val() <= z.val() {
         s.running_max

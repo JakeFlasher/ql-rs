@@ -1255,3 +1255,415 @@ fn levy_proj_error_validation_contracts() {
         .is_err()
     );
 }
+
+#[test]
+fn bproj_occupation_preserves_barrier_and_spot_ad_greeks_at_spot_eq_barrier() {
+    type D2 = ql_ad::Dual<2>;
+    let c = D2::from_value;
+    let merton_f64 = MertonJumpDiffusion {
+        sigma: 0.2,
+        lambda_j: 0.5,
+        mu_j: -0.05,
+        delta_j: 0.15,
+    };
+    let merton_d = MertonJumpDiffusion {
+        sigma: c(0.2),
+        lambda_j: c(0.5),
+        mu_j: c(-0.05),
+        delta_j: c(0.15),
+    };
+    let eval_f64 = |spot: f64, barrier: f64| {
+        price_proj_occupation(
+            &merton_f64,
+            &ProjOccupationSpec {
+                spot,
+                strike: 95.0,
+                barrier,
+                rate: 0.03,
+                div_yield: 0.01,
+                expiry: 1.0,
+                option_type: OptionType::Call,
+                barrier_side: ProjBarrierSide::Down,
+                contract_kind: OccupationContractKind::FadeIn,
+                knock_in: false,
+                monitoring_dates: 12,
+                grid_power: 10,
+                spline_order: ProjSplineOrder::Linear,
+            },
+        )
+        .unwrap()
+        .price
+    };
+    let ad = price_proj_occupation(
+        &merton_d,
+        &ProjOccupationSpec {
+            spot: D2::variable(100.0, 0),
+            strike: c(95.0),
+            barrier: D2::variable(100.0, 1),
+            rate: c(0.03),
+            div_yield: c(0.01),
+            expiry: c(1.0),
+            option_type: OptionType::Call,
+            barrier_side: ProjBarrierSide::Down,
+            contract_kind: OccupationContractKind::FadeIn,
+            knock_in: false,
+            monitoring_dates: 12,
+            grid_power: 10,
+            spline_order: ProjSplineOrder::Linear,
+        },
+    )
+    .unwrap()
+    .price;
+    let eps = 1e-6;
+    let fd_ds = (eval_f64(100.0 + eps, 100.0) - eval_f64(100.0 - eps, 100.0)) / (2.0 * eps);
+    let fd_dh = (eval_f64(100.0, 100.0 + eps) - eval_f64(100.0, 100.0 - eps)) / (2.0 * eps);
+    assert!(
+        ad.d[1].abs() > 1e-3,
+        "barrier sensitivity must not vanish at spot == barrier: {}",
+        ad.d[1]
+    );
+    assert!(
+        (ad.d[0] - fd_ds).abs() < 1e-6,
+        "dV/dS mismatch: ad={}, fd={fd_ds}",
+        ad.d[0]
+    );
+    assert!(
+        (ad.d[1] - fd_dh).abs() < 1e-6,
+        "dV/dH mismatch: ad={}, fd={fd_dh}",
+        ad.d[1]
+    );
+
+    // Exact 2-date BSM analytical oracles via fixed-limit 16-point composite Gauss-Legendre
+    // on y in [0, 10 * sigma * sqrt(dt)], supporting Dual<2> and Dual2<1> directly.
+    const GL16_X: [f64; 16] = [
+        -0.9894009349916499,
+        -0.9445750230732326,
+        -0.8656312023878318,
+        -0.755404408355003,
+        -0.6178762444026438,
+        -0.45801677765722737,
+        -0.2816035507792589,
+        -0.09501250983763744,
+        0.09501250983763744,
+        0.2816035507792589,
+        0.45801677765722737,
+        0.6178762444026438,
+        0.755404408355003,
+        0.8656312023878318,
+        0.9445750230732326,
+        0.9894009349916499,
+    ];
+    const GL16_W: [f64; 16] = [
+        0.027152459411754096,
+        0.062253523938647894,
+        0.09515851168249279,
+        0.12462897125553388,
+        0.14959598881657674,
+        0.16915651939500254,
+        0.18260341504492358,
+        0.1894506104550685,
+        0.1894506104550685,
+        0.18260341504492358,
+        0.16915651939500254,
+        0.14959598881657674,
+        0.12462897125553388,
+        0.09515851168249279,
+        0.062253523938647894,
+        0.027152459411754096,
+    ];
+    fn bs_call_real<T: Real>(s: T, k: T, r: f64, q: f64, sigma: f64, t: f64) -> T {
+        let srt = sigma * t.sqrt();
+        let d1 = ((s / k).ln() + T::from_f64((r - q + 0.5 * sigma * sigma) * t)) / srt;
+        let d2 = d1 - T::from_f64(srt);
+        s * (-q * t).exp() * d1.norm_cdf() - k * (-r * t).exp() * d2.norm_cdf()
+    }
+    fn bs_digital_call_real<T: Real>(s: T, k: T, r: f64, q: f64, sigma: f64, t: f64) -> T {
+        let srt = sigma * t.sqrt();
+        let d2 = ((s / k).ln() + T::from_f64((r - q - 0.5 * sigma * sigma) * t)) / srt;
+        d2.norm_cdf() * (-r * t).exp()
+    }
+    fn exact_bsm_2date_do_call<T: Real>(s: T, k: T, h: T, r: f64, q: f64, sigma: f64, t: f64) -> T {
+        let dt = 0.5 * t;
+        let srt = sigma * dt.sqrt();
+        let mu_dt = (r - q - 0.5 * sigma * sigma) * dt;
+        let inv_norm = 1.0 / (srt * std::f64::consts::TAU.sqrt());
+        let log_h_s = (h / s).ln();
+        let y_max = 10.0 * srt;
+        let n_panels = 8usize;
+        let half = 0.5 * y_max / n_panels as f64;
+        let mut acc = T::zero();
+        for p in 0..n_panels {
+            let mid = (p as f64 + 0.5) * (y_max / n_panels as f64);
+            for i in 0..16 {
+                let y = mid + half * GL16_X[i];
+                let s1 = h * y.exp();
+                let v1 = bs_call_real(s1, h, r, q, sigma, dt)
+                    + (h - k) * bs_digital_call_real(s1, h, r, q, sigma, dt);
+                let z = (log_h_s + T::from_f64(y - mu_dt)) / srt;
+                let pdf = (-z * z * 0.5).exp() * inv_norm;
+                acc += v1 * pdf * (half * GL16_W[i]);
+            }
+        }
+        acc * (-r * dt).exp()
+    }
+    fn exact_bsm_2date_fadein_down_call<T: Real>(
+        s: T,
+        k: T,
+        h: T,
+        r: f64,
+        q: f64,
+        sigma: f64,
+        t: f64,
+    ) -> T {
+        let dt = 0.5 * t;
+        let srt = sigma * dt.sqrt();
+        let mu_dt = (r - q - 0.5 * sigma * sigma) * dt;
+        let inv_norm = 1.0 / (srt * std::f64::consts::TAU.sqrt());
+        let log_h_s = (h / s).ln();
+        let y_max = 10.0 * srt;
+        let n_panels = 8usize;
+        let half = 0.5 * y_max / n_panels as f64;
+        let mut term1 = T::zero();
+        for p in 0..n_panels {
+            let mid = (p as f64 + 0.5) * (y_max / n_panels as f64);
+            for i in 0..16 {
+                let y = mid + half * GL16_X[i];
+                let s1 = h * (-y).exp();
+                let v1 = bs_call_real(s1, k, r, q, sigma, dt);
+                let z = (log_h_s - T::from_f64(y + mu_dt)) / srt;
+                let pdf = (-z * z * 0.5).exp() * inv_norm;
+                term1 += v1 * pdf * (half * GL16_W[i]);
+            }
+        }
+        let term1 = term1 * (0.5 * (-r * dt).exp());
+        let term2 = (bs_call_real(s, k, r, q, sigma, t)
+            - bs_call_real(s, h, r, q, sigma, t)
+            - (h - k) * bs_digital_call_real(s, h, r, q, sigma, t))
+            * 0.5;
+        term1 + term2
+    }
+
+    let sigma = 0.25;
+    let r = 0.04;
+    let q = 0.01;
+    let expiry = 1.0;
+    let strike = 95.0;
+    let bsm_d2 = BlackScholesLevy { sigma: c(sigma) };
+    let bsm_f64 = BlackScholesLevy { sigma };
+
+    // 1) Exact 2-date BSM Down-and-Out Call at S = H = 100 (Linear & Cubic):
+    let do_exact = exact_bsm_2date_do_call(
+        D2::variable(100.0, 0),
+        c(strike),
+        D2::variable(100.0, 1),
+        r,
+        q,
+        sigma,
+        expiry,
+    );
+    for (order, tol_val, tol_grad) in [
+        (ProjSplineOrder::Cubic, 1e-4, 2e-4),
+        (ProjSplineOrder::Linear, 5e-3, 5e-3),
+    ] {
+        let do_ad = price_proj_occupation(
+            &bsm_d2,
+            &ProjOccupationSpec {
+                spot: D2::variable(100.0, 0),
+                strike: c(strike),
+                barrier: D2::variable(100.0, 1),
+                rate: c(r),
+                div_yield: c(q),
+                expiry: c(expiry),
+                option_type: OptionType::Call,
+                barrier_side: ProjBarrierSide::Down,
+                contract_kind: OccupationContractKind::ResettingParisian {
+                    max_breach_steps: 1,
+                },
+                knock_in: false,
+                monitoring_dates: 2,
+                grid_power: 10,
+                spline_order: order,
+            },
+        )
+        .unwrap()
+        .price;
+        let eval_do = |spot: f64, barrier: f64| {
+            price_proj_occupation(
+                &bsm_f64,
+                &ProjOccupationSpec {
+                    spot,
+                    strike,
+                    barrier,
+                    rate: r,
+                    div_yield: q,
+                    expiry,
+                    option_type: OptionType::Call,
+                    barrier_side: ProjBarrierSide::Down,
+                    contract_kind: OccupationContractKind::ResettingParisian {
+                        max_breach_steps: 1,
+                    },
+                    knock_in: false,
+                    monitoring_dates: 2,
+                    grid_power: 10,
+                    spline_order: order,
+                },
+            )
+            .unwrap()
+            .price
+        };
+        let fd_s = (eval_do(100.0 + eps, 100.0) - eval_do(100.0 - eps, 100.0)) / (2.0 * eps);
+        let fd_h = (eval_do(100.0, 100.0 + eps) - eval_do(100.0, 100.0 - eps)) / (2.0 * eps);
+        assert!(
+            (do_ad.val - do_exact.val).abs() < tol_val,
+            "2-date BSM DO ({order:?}) price: proj={}, exact={}",
+            do_ad.val,
+            do_exact.val
+        );
+        assert!(
+            (do_ad.d[0] - do_exact.d[0]).abs() < tol_grad,
+            "2-date BSM DO ({order:?}) dV/dS: proj={}, exact={}",
+            do_ad.d[0],
+            do_exact.d[0]
+        );
+        assert!(
+            (do_ad.d[1] - do_exact.d[1]).abs() < tol_grad,
+            "2-date BSM DO ({order:?}) dV/dH: proj={}, exact={}",
+            do_ad.d[1],
+            do_exact.d[1]
+        );
+        assert!(
+            (do_ad.d[0] - fd_s).abs() < 1e-6,
+            "2-date BSM DO ({order:?}) AD vs FD dV/dS: ad={}, fd={fd_s}",
+            do_ad.d[0]
+        );
+        assert!(
+            (do_ad.d[1] - fd_h).abs() < 1e-6,
+            "2-date BSM DO ({order:?}) AD vs FD dV/dH: ad={}, fd={fd_h}",
+            do_ad.d[1]
+        );
+    }
+
+    // 2) Exact 2-date BSM FadeIn Down Call at S = H = 100 (dV/dS, dV/dH, and Dual2 d2V/dH2):
+    let fade_exact_d2 = exact_bsm_2date_fadein_down_call(
+        D2::variable(100.0, 0),
+        c(strike),
+        D2::variable(100.0, 1),
+        r,
+        q,
+        sigma,
+        expiry,
+    );
+    let fade_ad = price_proj_occupation(
+        &bsm_d2,
+        &ProjOccupationSpec {
+            spot: D2::variable(100.0, 0),
+            strike: c(strike),
+            barrier: D2::variable(100.0, 1),
+            rate: c(r),
+            div_yield: c(q),
+            expiry: c(expiry),
+            option_type: OptionType::Call,
+            barrier_side: ProjBarrierSide::Down,
+            contract_kind: OccupationContractKind::FadeIn,
+            knock_in: false,
+            monitoring_dates: 2,
+            grid_power: 10,
+            spline_order: ProjSplineOrder::Cubic,
+        },
+    )
+    .unwrap()
+    .price;
+    assert!(
+        (fade_ad.val - fade_exact_d2.val).abs() < 1e-4,
+        "2-date BSM FadeIn price: proj={}, exact={}",
+        fade_ad.val,
+        fade_exact_d2.val
+    );
+    assert!(
+        (fade_ad.d[0] - fade_exact_d2.d[0]).abs() < 2e-4,
+        "2-date BSM FadeIn dV/dS: proj={}, exact={}",
+        fade_ad.d[0],
+        fade_exact_d2.d[0]
+    );
+    assert!(
+        (fade_ad.d[1] - fade_exact_d2.d[1]).abs() < 2e-4,
+        "2-date BSM FadeIn dV/dH: proj={}, exact={}",
+        fade_ad.d[1],
+        fade_exact_d2.d[1]
+    );
+
+    type H1 = Dual2<1>;
+    let ch = H1::from_value;
+    let bsm_h1 = BlackScholesLevy { sigma: ch(sigma) };
+    let fade_exact_h = exact_bsm_2date_fadein_down_call(
+        ch(100.0),
+        ch(strike),
+        H1::variable(100.0, 0),
+        r,
+        q,
+        sigma,
+        expiry,
+    );
+    let fade_proj_h = price_proj_occupation(
+        &bsm_h1,
+        &ProjOccupationSpec {
+            spot: ch(100.0),
+            strike: ch(strike),
+            barrier: H1::variable(100.0, 0),
+            rate: ch(r),
+            div_yield: ch(q),
+            expiry: ch(expiry),
+            option_type: OptionType::Call,
+            barrier_side: ProjBarrierSide::Down,
+            contract_kind: OccupationContractKind::FadeIn,
+            knock_in: false,
+            monitoring_dates: 2,
+            grid_power: 10,
+            spline_order: ProjSplineOrder::Cubic,
+        },
+    )
+    .unwrap()
+    .price;
+    let eval_fade = |barrier: f64| {
+        price_proj_occupation(
+            &bsm_f64,
+            &ProjOccupationSpec {
+                spot: 100.0,
+                strike,
+                barrier,
+                rate: r,
+                div_yield: q,
+                expiry,
+                option_type: OptionType::Call,
+                barrier_side: ProjBarrierSide::Down,
+                contract_kind: OccupationContractKind::FadeIn,
+                knock_in: false,
+                monitoring_dates: 2,
+                grid_power: 10,
+                spline_order: ProjSplineOrder::Cubic,
+            },
+        )
+        .unwrap()
+        .price
+    };
+    let eps2 = 1e-3;
+    let fd_d2h = (eval_fade(100.0 + eps2) - 2.0 * eval_fade(100.0) + eval_fade(100.0 - eps2))
+        / (eps2 * eps2);
+    assert!(
+        (fade_proj_h.d1[0] - fade_exact_h.d1[0]).abs() < 2e-4,
+        "2-date BSM FadeIn Dual2 dV/dH: proj={}, exact={}",
+        fade_proj_h.d1[0],
+        fade_exact_h.d1[0]
+    );
+    assert!(
+        (fade_proj_h.d2[0][0] - fade_exact_h.d2[0][0]).abs() < 2e-3,
+        "2-date BSM FadeIn Dual2 d2V/dH2 vs exact: proj={}, exact={}",
+        fade_proj_h.d2[0][0],
+        fade_exact_h.d2[0][0]
+    );
+    assert!(
+        (fade_proj_h.d2[0][0] - fd_d2h).abs() < 1e-4,
+        "2-date BSM FadeIn Dual2 d2V/dH2 vs FD: ad={}, fd={fd_d2h}",
+        fade_proj_h.d2[0][0]
+    );
+}

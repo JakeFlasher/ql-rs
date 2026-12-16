@@ -414,6 +414,20 @@ where
             )
             .is_some_and(|id| metadata.slots.get(id).hessian_enabled)
     }
+    pub(super) fn hessian_enabled_readonly(&self) -> bool {
+        if !optional_state_published() || self.ops.capacity() == 0 || !scalar_is_f64::<T>() {
+            return false;
+        }
+        let meta = metadata();
+        let address = self.ops.as_ptr() as usize;
+        if let Some(id) = meta.find(address)
+            && meta.slots.get(id).tape_id == self.tape_id
+        {
+            return meta.slots.get(id).hessian_enabled;
+        }
+        meta.id_chain(self.tape_id)
+            .any(|id| meta.slots.get(id).hessian_enabled)
+    }
     pub fn variable(&mut self, v: T) -> TapeVar<T> {
         self.input(v)
     }
@@ -818,7 +832,7 @@ struct ActiveFastBoundary<'a>(&'a mut ArenaTape);
 
 impl Drop for ActiveFastBoundary<'_> {
     fn drop(&mut self) {
-        let mut demand = optional_state_published();
+        let mut demand = false;
         if let Some(mut state) = ActiveFastState::take_for(self.0) {
             if state.slot_id.is_some() {
                 state.flush(&mut metadata());
@@ -826,9 +840,23 @@ impl Drop for ActiveFastBoundary<'_> {
             if state.matches(self.0) {
                 demand = state.hessian_enabled;
                 ACTIVE_FAST.with(|fast| *fast.borrow_mut() = state);
+            } else if optional_state_published() && self.0.ops.capacity() > 0 {
+                demand = self.0.hessian_enabled_readonly();
             }
+        } else if optional_state_published() && self.0.ops.capacity() > 0 {
+            demand = self.0.hessian_enabled_readonly();
         }
         SECOND_ORDER_DEMAND.with(|d| d.set(demand));
+    }
+}
+
+struct CheckpointRollbackGuard(Option<u32>);
+
+impl Drop for CheckpointRollbackGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            checkpoints().discard_snapshot(id);
+        }
     }
 }
 
@@ -908,6 +936,7 @@ impl TapeScope {
             }
             *slot = Some(tape);
             active_address(&slot);
+            SECOND_ORDER_DEMAND.with(|d| d.set(false));
         });
     }
     pub fn stop_recording() -> Option<ArenaTape<f64>> {
@@ -943,12 +972,41 @@ impl TapeScope {
     /// Snapshot the active tape length and mark, run `f`, and roll the active
     /// tape back to the snapshot if `f` returns `Err`.
     pub fn rollback_on_err<R, E, F: FnOnce() -> Result<R, E>>(f: F) -> Result<R, E> {
-        let snapshot = Self::try_with_active(|t| (t.ops.len(), t.mark));
+        let mut cp_guard = CheckpointRollbackGuard(None);
+        let snapshot = ACTIVE.with(|a| {
+            let slot = a.borrow();
+            let t = slot.as_ref()?;
+            let len = t.ops.len();
+            let mark = t.mark;
+            if optional_state_published() && t.ops.capacity() > 0 {
+                let address = t.ops.as_ptr() as usize;
+                let recover = metadata().checkpoint_recovery(t.tape_id, address, &t.ops);
+                cp_guard.0 =
+                    checkpoints().snapshot_for_rollback(t.tape_id, address, &t.ops, true, recover);
+            }
+            Some((len, mark))
+        });
         let result = f();
         if result.is_err()
             && let Some((len, mark)) = snapshot
         {
-            let _ = Self::try_with_active(|t| t.truncate_to(len, mark));
+            let backup = cp_guard.0.take();
+            let _ = Self::try_with_active(|t| {
+                t.truncate_to(len, mark);
+                if let Some(cp_id) = backup {
+                    let has_alloc = t.ops.capacity() > 0;
+                    let address = t.ops.as_ptr() as usize;
+                    checkpoints().restore_snapshot(cp_id, t.tape_id, address, has_alloc);
+                    if has_alloc {
+                        let mut meta = metadata();
+                        if let Some(mid) = meta.find(address)
+                            && meta.slots.get(mid).tape_id == t.tape_id
+                        {
+                            meta.slots.get_mut(mid).checkpoint_absent = false;
+                        }
+                    }
+                }
+            });
         }
         result
     }

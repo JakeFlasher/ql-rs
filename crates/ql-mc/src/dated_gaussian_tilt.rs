@@ -9,7 +9,7 @@ use num_rational::BigRational as Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use ql_ad::ScaledJetCoeff as Wide;
 use ql_math::scaled_math::{scaled_exp, scaled_exp_m1};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 type Result<T> = std::result::Result<T, Error>;
 fn rational(x: f64) -> Q {
@@ -485,9 +485,35 @@ impl<'a> DatedGaussianMixture<'a> {
         }
         let mut counts = Vec::with_capacity(strata.len());
         let mut weighted_shifts = Vec::with_capacity(strata.len());
+        type QmcStreamKey = (u8, u8, u32, u8, u32);
         let mut philox_seeds = HashSet::new();
         let mut mt_seeds = HashSet::new();
-        let mut scramble_keys = HashSet::new();
+        let mut qmc_windows: HashMap<QmcStreamKey, Vec<(u64, u64)>> = HashMap::new();
+        let qmc_dim = path.normal_count();
+        let mut register_qmc_window = |kind: u8,
+                                       family: crate::SobolFamily,
+                                       direction_seed: u32,
+                                       ordering: crate::BridgeOrdering,
+                                       scramble_seed: u32,
+                                       qmc_skip: u32,
+                                       paths: usize|
+         -> bool {
+            let eff_dir = if qmc_dim <= family.max_tabulated_dimension() {
+                0
+            } else {
+                direction_seed
+            };
+            let start = u64::from(qmc_skip);
+            let end = start + (paths as u64);
+            let slots = qmc_windows
+                .entry((kind, family as u8, eff_dir, ordering as u8, scramble_seed))
+                .or_default();
+            if slots.iter().any(|&(s, e)| start < e && s < end) {
+                return false;
+            }
+            slots.push((start, end));
+            true
+        };
         let mut total_paths: usize = 0;
 
         for &(plan, h) in strata {
@@ -521,8 +547,41 @@ impl<'a> DatedGaussianMixture<'a> {
                                 return Err(Error::Sampling.into());
                             }
                         }
-                        MultiAssetPathDriver::SobolBridge { .. }
-                        | MultiAssetPathDriver::BurleyBridge { .. } => {}
+                        MultiAssetPathDriver::SobolBridge {
+                            family,
+                            direction_seed,
+                            ordering,
+                        } => {
+                            if !register_qmc_window(
+                                0,
+                                family,
+                                direction_seed,
+                                ordering,
+                                0,
+                                cfg.qmc_skip,
+                                cfg.paths,
+                            ) {
+                                return Err(Error::Sampling.into());
+                            }
+                        }
+                        MultiAssetPathDriver::BurleyBridge {
+                            family,
+                            direction_seed,
+                            scramble_seed,
+                            ordering,
+                        } => {
+                            if !register_qmc_window(
+                                1,
+                                family,
+                                direction_seed,
+                                ordering,
+                                scramble_seed.max(1),
+                                cfg.qmc_skip,
+                                cfg.paths,
+                            ) {
+                                return Err(Error::Sampling.into());
+                            }
+                        }
                     }
                     cfg.paths
                 }
@@ -551,12 +610,15 @@ impl<'a> DatedGaussianMixture<'a> {
                         return Err(Error::Sampling.into());
                     }
                     for &s in seeds {
-                        if !scramble_keys.insert((
-                            family as u8,
+                        if !register_qmc_window(
+                            1,
+                            family,
                             direction_seed,
-                            ordering as u8,
+                            ordering,
                             s.max(1),
-                        )) {
+                            per_net.qmc_skip,
+                            per_net.paths,
+                        ) {
                             return Err(Error::Sampling.into());
                         }
                     }
@@ -573,6 +635,54 @@ impl<'a> DatedGaussianMixture<'a> {
 
         let mix = Self::from_normal_shifts(path, &weighted_shifts)?;
         if path.is_deterministic() {
+            if !path.cells().is_empty() {
+                let n_assets = path.assets().len();
+                let times: Vec<_> = path
+                    .cells()
+                    .iter()
+                    .map(|c| {
+                        (i64::from(c.end().days()) - i64::from(path.as_of().days())) as f64 / 365.
+                    })
+                    .collect();
+                for &(plan, _) in strata {
+                    match plan {
+                        EquitySamplingPlan::Single(cfg) => {
+                            crate::mc_multi_asset_stopping::NormalPathSource::try_new(
+                                cfg.driver,
+                                n_assets,
+                                times.clone(),
+                                cfg.seed,
+                                cfg.qmc_skip,
+                            )
+                            .map_err(Error::from)?;
+                        }
+                        EquitySamplingPlan::Scrambles { per_net, seeds } => {
+                            if let MultiAssetPathDriver::BurleyBridge {
+                                family,
+                                direction_seed,
+                                ordering,
+                                ..
+                            } = per_net.driver
+                            {
+                                let driver = MultiAssetPathDriver::BurleyBridge {
+                                    family,
+                                    direction_seed,
+                                    scramble_seed: seeds[0],
+                                    ordering,
+                                };
+                                crate::mc_multi_asset_stopping::NormalPathSource::try_new(
+                                    driver,
+                                    n_assets,
+                                    times.clone(),
+                                    per_net.seed,
+                                    per_net.qmc_skip,
+                                )
+                                .map_err(Error::from)?;
+                            }
+                        }
+                    }
+                }
+            }
             return path.estimate_scenarios(strata[0].0, cash);
         }
 
@@ -581,25 +691,33 @@ impl<'a> DatedGaussianMixture<'a> {
         let mut var = Wide::ZERO;
         let mut total_indep: usize = 0;
         let mut all_iid = true;
+        let mut can_estimate_se = true;
 
         for (i, (&(plan, _), &n_i)) in strata.iter().zip(&counts).enumerate() {
             let mut sample = mix.payoff(Some(i), &mut cash);
             let [est_i] = path.run_normals(plan, false, |z| sample(z).map(|p| [p]))?;
             let w_i = Wide::from_f64(n_i as f64) / total_wide;
             mean = mean + w_i * Wide::from_f64(est_i.mean);
-            if let (Some(se_i), Some(indep_i)) = (est_i.standard_error, est_i.independent_samples) {
+            if let Some(indep_i) = est_i.independent_samples {
                 if all_iid {
-                    let ws = w_i * Wide::from_f64(se_i);
-                    var = var + ws * ws;
                     total_indep = total_indep.checked_add(indep_i).ok_or(Error::Sampling)?;
+                }
+                if let Some(se_i) = est_i.standard_error {
+                    if can_estimate_se {
+                        let ws = w_i * Wide::from_f64(se_i);
+                        var = var + ws * ws;
+                    }
+                } else {
+                    can_estimate_se = false;
                 }
             } else {
                 all_iid = false;
+                can_estimate_se = false;
             }
         }
 
         let mean = finite(mean.to_f64())?;
-        let (standard_error, independent_samples) = if all_iid {
+        let standard_error = if can_estimate_se {
             let se = if var.is_zero() {
                 0.
             } else {
@@ -607,10 +725,11 @@ impl<'a> DatedGaussianMixture<'a> {
                 let root = var.scale_exp2(-2 * e).to_f64().sqrt();
                 Wide::from_f64(root).scale_exp2(e).to_f64()
             };
-            (Some(finite(se)?), Some(total_indep))
+            Some(finite(se)?)
         } else {
-            (None, None)
+            None
         };
+        let independent_samples = all_iid.then_some(total_indep);
 
         Ok(EquityPathEstimate {
             mean,

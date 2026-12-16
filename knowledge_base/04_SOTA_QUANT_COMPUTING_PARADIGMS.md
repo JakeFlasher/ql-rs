@@ -128,7 +128,15 @@ a reduced KKT solve. With bound indices B and free indices F:
 =\begin{bmatrix}\mu_F-\gamma\Sigma_{FB}w_B\\1-1^Tw_B\end{bmatrix}.
 \]
 
-Bound sensitivities must be carried through \(w_B\). Multi-period constrained
+Bound sensitivities must be carried through \(w_B\). In general box- and
+equality-constrained strictly convex quadratic programs
+(`ql_ad::try_solve_box_equality_qp_ift`), given free indices \(F\) and active
+bound indices \(B\), provided \(E_F\) has full row rank, \(Z_F^T H_{FF} Z_F \succ 0\)
+on \(\ker(E_F)\), and strict complementarity holds on \(B\), one or two
+fixed-Jacobian Newton–IFT sweeps against the primal \(f64\) reduced KKT matrix
+recover exact first- and second-order (`Dual`, `Dual2`, `TapeVar`) sensitivities
+with respect to \((H, c, E, d, \ell, u)\) while rejecting active-set kinks
+(`DegenerateActiveSet`). Multi-period constrained
 convex allocation (`ql-portfolio::schur_allocation`) extends active-face KKT
 implicit differentiation to coupled horizon weights with box, leverage and \(L^1\)
 turnover penalties. Classical derivatives exist only in the interior of a fixed
@@ -738,8 +746,10 @@ tail-shape misspecification beyond the tested confidence level.
   reflections and the Dirichlet Fourier \(\sin\)-eigenfunction dual, while
   `two_asset_log_barrier_probabilities` maps constant-correlation intra-cell
   clearances to a planar wedge of angle \(\beta=\arccos(-\rho_{\mathrm{eff}})\)
-  and switches at radial product \(z=r_0 r_1=1.5\) between the Iyengar–Metzler
-  Fourier–Bessel series and the cancellation-free Carslaw–Sommerfeld reflection +
+  and switches on \(z=r_0 r_1 \le 1.5\) or \(z \beta^2 \le \pi\) between the
+  Iyengar–Metzler Fourier–Bessel series (using Olver's uniform asymptotic Bessel
+  expansion for narrow wedges \(\nu_1 = \pi/\beta \ge 28\), or \(\nu_1 \ge 18\)
+  at \(z \ge 80\)) and the cancellation-free Carslaw–Sommerfeld reflection +
   diffraction dual. In `ql-portfolio::risk_measures`, single- and indefinite
   multi-factor quadratic saddlepoint tilts (`GaussianQuadraticTilt`,
   `MultiFactorQuadraticTilt`, pitched either to a fixed threshold or automatically

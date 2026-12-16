@@ -1,4 +1,5 @@
-use ql_ad::Real;
+use nalgebra::{DMatrix, DVector};
+use ql_ad::{Dual, Real, TapeScope};
 use ql_math::{Interpolator1D, MonotoneCubicInterpolator};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
@@ -392,49 +393,51 @@ pub fn calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
 pub fn try_calibrate_filipovic_rkhs_smooth_yield_curve<T: Real>(
     s: &FilipovicRkhsYieldCurveSpec<T>,
 ) -> Result<FilipovicRkhsYieldCurveReport<T>, String> {
-    let n = s.cashflow_times.len();
-    let m = s.instrument_cashflow_matrix.len();
-    if n == 0 || m == 0 {
-        return Err("RKHS calibration requires non-empty cashflows and instruments".into());
-    }
-    if s.instrument_dirty_prices.len() != m
-        || s.instrument_cashflow_matrix
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let n = s.cashflow_times.len();
+        let m = s.instrument_cashflow_matrix.len();
+        if n == 0 || m == 0 {
+            return Err("RKHS calibration requires non-empty cashflows and instruments".into());
+        }
+        if s.instrument_dirty_prices.len() != m
+            || s.instrument_cashflow_matrix
+                .iter()
+                .any(|row| row.len() != n)
+        {
+            return Err("RKHS cashflow matrix dimensions do not match".into());
+        }
+        if !s.decay_alpha.all_lanes_finite()
+            || s.decay_alpha.val() <= 0.0
+            || !s.ridge_penalty_lambda.all_lanes_finite()
+            || s.ridge_penalty_lambda.val() < 0.0
+            || s.cashflow_times
+                .iter()
+                .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
+            || s.query_times
+                .iter()
+                .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
+            || s.instrument_dirty_prices
+                .iter()
+                .any(|x| !x.all_lanes_finite())
+            || s.instrument_cashflow_matrix
+                .iter()
+                .flatten()
+                .any(|x| !x.all_lanes_finite())
+        {
+            return Err("RKHS inputs must be finite with positive times and alpha".into());
+        }
+        let report = calibrate_rkhs(s)?;
+        if report
+            .query_discount_factors
             .iter()
-            .any(|row| row.len() != n)
-    {
-        return Err("RKHS cashflow matrix dimensions do not match".into());
-    }
-    if !s.decay_alpha.all_lanes_finite()
-        || s.decay_alpha.val() <= 0.0
-        || !s.ridge_penalty_lambda.all_lanes_finite()
-        || s.ridge_penalty_lambda.val() < 0.0
-        || s.cashflow_times
-            .iter()
-            .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
-        || s.query_times
-            .iter()
-            .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
-        || s.instrument_dirty_prices
-            .iter()
+            .chain(&report.query_zero_rates)
+            .chain(&report.query_instantaneous_forwards)
             .any(|x| !x.all_lanes_finite())
-        || s.instrument_cashflow_matrix
-            .iter()
-            .flatten()
-            .any(|x| !x.all_lanes_finite())
-    {
-        return Err("RKHS inputs must be finite with positive times and alpha".into());
-    }
-    let report = calibrate_rkhs(s)?;
-    if report
-        .query_discount_factors
-        .iter()
-        .chain(&report.query_zero_rates)
-        .chain(&report.query_instantaneous_forwards)
-        .any(|x| !x.all_lanes_finite())
-    {
-        return Err("RKHS calibration produced non-finite values".into());
-    }
-    Ok(report)
+        {
+            return Err("RKHS calibration produced non-finite values".into());
+        }
+        Ok(report)
+    })
 }
 
 pub trait YieldTermStructure<T: Real = f64>: Send + Sync {
@@ -831,21 +834,62 @@ pub struct HaganWestMonotoneConvexReport<T: Real = f64> {
     pub max_par_swap_residual: T,
 }
 
-fn pillar_residual_f64<T: Real>(
-    curve: &MonotoneConvexZeroCurve<f64>,
-    spec: &HaganWestMonotoneConvexBootstrapSpec<T>,
+fn pillar_residual_with_quotes<S: Real>(
+    curve: &MonotoneConvexZeroCurve<S>,
+    pillar_times: &[f64],
+    quotes_f64: &[f64],
     k: usize,
     freq: f64,
-) -> f64 {
-    let tk = spec.pillar_times[k];
+) -> S {
+    let tk = pillar_times[k];
     let pv = curve.discount_factor(tk);
     let mut u = 1.0 / freq;
-    let mut ann = 0.0_f64;
+    let mut ann = S::zero();
     while u <= tk + 1e-10 {
-        ann += (1.0 / freq) * curve.discount_factor(u);
+        ann += S::from_f64(1.0 / freq) * curve.discount_factor(u);
         u += 1.0 / freq;
     }
-    pv + spec.par_swap_quotes[k].val() * ann - 1.0
+    pv + ann * quotes_f64[k] - S::one()
+}
+
+fn eval_hagan_west_residuals_f64(
+    curve: &mut MonotoneConvexZeroCurve<f64>,
+    pillar_times: &[f64],
+    quotes_f64: &[f64],
+    rates: &[f64],
+    freq: f64,
+    out: &mut [f64],
+) {
+    curve.update_rates_in_place(rates);
+    for (k, slot) in out.iter_mut().enumerate() {
+        *slot = pillar_residual_with_quotes(curve, pillar_times, quotes_f64, k, freq);
+    }
+}
+
+fn eval_hagan_west_jacobian_f64(
+    dual_curve: &mut MonotoneConvexZeroCurve<Dual<1>>,
+    pillar_times: &[f64],
+    quotes_f64: &[f64],
+    rates: &[f64],
+    freq: f64,
+) -> (Vec<f64>, DMatrix<f64>) {
+    let n = rates.len();
+    let mut res = vec![0.0_f64; n];
+    let mut jac = DMatrix::<f64>::zeros(n, n);
+    let mut dual_rates: Vec<Dual<1>> = rates.iter().map(|&r| Dual::from_value(r)).collect();
+    for j in 0..n {
+        dual_rates[j] = Dual::variable(rates[j], 0);
+        dual_curve.update_rates_in_place(&dual_rates);
+        for i in 0..n {
+            let val = pillar_residual_with_quotes(dual_curve, pillar_times, quotes_f64, i, freq);
+            if j == 0 {
+                res[i] = val.val;
+            }
+            jac[(i, j)] = val.d[0];
+        }
+        dual_rates[j] = Dual::from_value(rates[j]);
+    }
+    (res, jac)
 }
 
 fn pillar_residual<T: Real>(
@@ -870,6 +914,9 @@ fn pillar_residual<T: Real>(
 /// `T`, so Dual tangents are retained on every smooth branch.
 pub fn hagan_west_4region_g_and_int<T: Real>(g0: T, g1: T, x: T) -> (T, T) {
     let x = x.max_val(T::zero()).min_val(T::one());
+    if g0.val().abs().max(g1.val().abs()) <= 1e-13 {
+        return (T::zero(), T::zero());
+    }
     let p = (g0 * g1).val();
     if p >= 0.0 {
         if (g0 + g1).val().abs() <= 1e-14 {
@@ -930,14 +977,14 @@ pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
     assert!(!spec.pillar_times.is_empty());
     let n = spec.pillar_times.len();
     let freq = spec.payment_frequency_per_year.max(1) as f64;
-    // Solve the primal calibration entirely in f64 first.  Keeping this
-    // fixed-point/Newton phase out of the AD domain avoids constructing and
-    // propagating Dual vectors during all twenty convergence sweeps.
+    let quotes_f64: Vec<f64> = spec.par_swap_quotes.iter().map(|q| q.val()).collect();
+    // Solve the coupled primal system entirely in f64 via damped Newton with
+    // exact Dual<1> Jacobian, then lift 1st- and 2nd-order AD lanes via full
+    // coupled Newton-IFT passes with J_0^{-1}.
     let mut r_f64 = vec![0.0_f64; n];
-    // Sequential piecewise-flat initialisation.
     for k in 0..n {
         let t = spec.pillar_times[k];
-        let s = spec.par_swap_quotes[k].val();
+        let s = quotes_f64[k];
         let mut ann = 0.0_f64;
         let mut j = 1usize;
         while (j as f64) / freq < t - 1e-12 {
@@ -946,9 +993,8 @@ pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
             j += 1;
         }
         let df = (1.0 - s * ann) / (1.0 + s / freq);
-        r_f64[k] = (-df.max(1e-12).ln() / t).max(-10.0);
+        r_f64[k] = (-df.max(1e-12).ln() / t).clamp(-10.0, 50.0);
     }
-    let mut primal_diag = vec![0.0_f64; n];
     let mut primal_curve = MonotoneConvexZeroCurve::with_options(
         spec.reference_date,
         spec.pillar_times.clone(),
@@ -956,50 +1002,135 @@ pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
         spec.enforce_positivity,
         spec.ameliorate_slopes,
     );
-    // Fourteen coupled Gauss--Seidel sweeps using the analytical diagonal
-    // slope.  Each pillar sees the rates updated by all earlier pillars in
-    // the same sweep.
-    for _ in 0..14 {
-        for k in 0..n {
-            primal_curve.update_rates_in_place(&r_f64);
-            let rs_k = pillar_residual_f64(&primal_curve, spec, k, freq);
-            let tk = spec.pillar_times[k];
-            let mut ann = 0.0_f64;
-            let mut u = 1.0 / freq;
-            while u <= tk + 1e-10 {
-                if u > spec
-                    .pillar_times
-                    .get(k.wrapping_sub(1))
-                    .copied()
-                    .unwrap_or(0.0)
-                    + 1e-12
-                {
-                    ann += (1.0 / freq) * u * primal_curve.discount_factor(u);
-                }
-                u += 1.0 / freq;
+    let mut dual_curve = MonotoneConvexZeroCurve::with_options(
+        spec.reference_date,
+        spec.pillar_times.clone(),
+        r_f64.iter().map(|&r| Dual::<1>::from_value(r)).collect(),
+        spec.enforce_positivity,
+        spec.ameliorate_slopes,
+    );
+    let mut res_cand = vec![0.0_f64; n];
+    let mut r_cand = vec![0.0_f64; n];
+    for _ in 0..60 {
+        let (res, jac) = eval_hagan_west_jacobian_f64(
+            &mut dual_curve,
+            &spec.pillar_times,
+            &quotes_f64,
+            &r_f64,
+            freq,
+        );
+        let max_res = res.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        let phi = 0.5 * res.iter().map(|v| v * v).sum::<f64>();
+        if !phi.is_finite() || max_res <= 1e-15 {
+            break;
+        }
+        let rhs = -DVector::from_column_slice(&res);
+        let mut step = jac
+            .clone()
+            .lu()
+            .solve(&rhs)
+            .filter(|d| d.iter().all(|v| v.is_finite()));
+        if step.is_none() {
+            let jt = jac.transpose();
+            let mut normal = &jt * &jac;
+            let grad = &jt * &rhs;
+            for i in 0..n {
+                normal[(i, i)] += 1e-10;
             }
-            let der = -(tk * primal_curve.discount_factor(tk)
-                + spec.par_swap_quotes[k].val() * ann)
-                .max(1e-10);
-            r_f64[k] -= rs_k / der;
+            step = normal
+                .lu()
+                .solve(&grad)
+                .filter(|d| d.iter().all(|v| v.is_finite()));
+        }
+        let Some(mut delta) = step else {
+            break;
+        };
+        let max_step = delta.amax();
+        if max_step > 1.0 {
+            delta *= 1.0 / max_step;
+        }
+        let mut accepted = false;
+        let mut alpha = 1.0_f64;
+        for _ in 0..20 {
+            for k in 0..n {
+                r_cand[k] = r_f64[k] + alpha * delta[k];
+            }
+            eval_hagan_west_residuals_f64(
+                &mut primal_curve,
+                &spec.pillar_times,
+                &quotes_f64,
+                &r_cand,
+                freq,
+                &mut res_cand,
+            );
+            let phi_cand = 0.5 * res_cand.iter().map(|v| v * v).sum::<f64>();
+            let max_cand = res_cand.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            if phi_cand.is_finite()
+                && (phi_cand < phi * (1.0 - 1e-12)
+                    || max_cand < max_res * (1.0 - 1e-12)
+                    || max_cand <= 1e-15)
+            {
+                r_f64.copy_from_slice(&r_cand);
+                accepted = true;
+                break;
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            // Try Levenberg-Marquardt damping around kinks before stopping.
+            let jt = jac.transpose();
+            let jtj = &jt * &jac;
+            let grad = &jt * &rhs;
+            for &lambda in &[1e-6_f64, 1e-3, 1e-1, 10.0] {
+                let mut normal = jtj.clone();
+                for i in 0..n {
+                    normal[(i, i)] += lambda;
+                }
+                let Some(mut lm_delta) = normal
+                    .lu()
+                    .solve(&grad)
+                    .filter(|d| d.iter().all(|v| v.is_finite()))
+                else {
+                    continue;
+                };
+                let lm_max = lm_delta.amax();
+                if lm_max > 1.0 {
+                    lm_delta *= 1.0 / lm_max;
+                }
+                for k in 0..n {
+                    r_cand[k] = r_f64[k] + lm_delta[k];
+                }
+                eval_hagan_west_residuals_f64(
+                    &mut primal_curve,
+                    &spec.pillar_times,
+                    &quotes_f64,
+                    &r_cand,
+                    freq,
+                    &mut res_cand,
+                );
+                let phi_cand = 0.5 * res_cand.iter().map(|v| v * v).sum::<f64>();
+                if phi_cand.is_finite() && phi_cand < phi * (1.0 - 1e-12) {
+                    r_f64.copy_from_slice(&r_cand);
+                    accepted = true;
+                    break;
+                }
+            }
+            if !accepted {
+                break;
+            }
         }
     }
-    // Six primal secant-Newton Gauss--Seidel polishing sweeps.  The secant
-    // bump is deliberately f64-only; no T/Dual temporary vectors are formed.
-    let mut bumped = r_f64.clone();
-    for _ in 0..6 {
-        for k in 0..n {
-            primal_curve.update_rates_in_place(&r_f64);
-            let rs_k = pillar_residual_f64(&primal_curve, spec, k, freq);
-            let h = 1e-6_f64;
-            bumped.copy_from_slice(&r_f64);
-            bumped[k] += h;
-            primal_curve.update_rates_in_place(&bumped);
-            let der = ((pillar_residual_f64(&primal_curve, spec, k, freq) - rs_k) / h).min(-1e-10);
-            primal_diag[k] = der;
-            r_f64[k] -= rs_k / der;
-        }
-    }
+    let (_, final_jac) = eval_hagan_west_jacobian_f64(
+        &mut dual_curve,
+        &spec.pillar_times,
+        &quotes_f64,
+        &r_f64,
+        freq,
+    );
+    let j_inv = final_jac
+        .lu()
+        .try_inverse()
+        .filter(|inv| inv.iter().all(|v| v.is_finite()));
     let mut rates: Vec<T> = r_f64.iter().map(|&r| T::from_f64(r)).collect();
     let mut ad_curve = MonotoneConvexZeroCurve::with_options(
         spec.reference_date,
@@ -1008,37 +1139,31 @@ pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
         spec.enforce_positivity,
         spec.ameliorate_slopes,
     );
-    // Two analytical T-domain Newton sweeps propagate Dual tangents through
-    // the converged primal solution without any finite-difference bump.
-    for _ in 0..2 {
-        for k in 0..n {
+    // Coupled multivariate IFT lift: one J_0^{-1} F pass recovers exact 1st-order
+    // sensitivities (Dual / TapeVar), and a second pass recovers exact 2nd-order
+    // curvature (Dual2) to O(||dq||^3).
+    if let Some(j_inv) = j_inv {
+        let passes = if T::needs_second_order() { 2 } else { 1 };
+        for _ in 0..passes {
             ad_curve.update_rates_in_place(&rates);
-            let rs_k = pillar_residual(&ad_curve, spec, k, freq);
-            let tk = spec.pillar_times[k];
-            let mut ann = T::zero();
-            let mut u = 1.0 / freq;
-            while u <= tk + 1e-10 {
-                if u > spec
-                    .pillar_times
-                    .get(k.wrapping_sub(1))
-                    .copied()
-                    .unwrap_or(0.0)
-                    + 1e-12
-                {
-                    ann += T::from_f64(1.0 / freq) * u * ad_curve.discount_factor(u);
-                }
-                u += 1.0 / freq;
+            let mut centered = Vec::with_capacity(n);
+            let mut active = false;
+            for k in 0..n {
+                let diff = pillar_residual(&ad_curve, spec, k, freq);
+                let delta = diff - T::from_f64(diff.val());
+                active |= delta.has_nonzero_derivative_lanes();
+                centered.push(delta);
             }
-            let analytic_der = -(T::from_f64(tk) * ad_curve.discount_factor(tk)
-                + spec.par_swap_quotes[k] * ann)
-                .max_val(T::from_f64(1e-10));
-            // The primal secant polish supplies a scalar correction for the
-            // interpolation/clamp branches.  Keep the Newton denominator
-            // scalar so its own derivative is not fed back into the update;
-            // all quote tangents continue to flow through the T residual.
-            let der =
-                T::from_f64(analytic_der.val() * (primal_diag[k] / analytic_der.val().min(-1e-10)));
-            rates[k] -= rs_k / der;
+            if !active {
+                break;
+            }
+            for row in 0..n {
+                let mut step = T::zero();
+                for col in 0..n {
+                    step = centered[col].mul_add(T::from_f64(j_inv[(row, col)]), step);
+                }
+                rates[row] -= step;
+            }
         }
     }
     ad_curve.update_rates_in_place(&rates);
@@ -1082,35 +1207,59 @@ pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
 pub fn try_bootstrap_hagan_west_monotone_convex_curve<T: Real>(
     spec: &HaganWestMonotoneConvexBootstrapSpec<T>,
 ) -> Result<HaganWestMonotoneConvexReport<T>, String> {
-    if spec.pillar_times.is_empty() {
-        return Err("Hagan-West bootstrap requires at least one pillar".into());
-    }
-    if spec.pillar_times.len() != spec.par_swap_quotes.len() {
-        return Err("pillar and par-quote lengths differ".into());
-    }
-    if spec.payment_frequency_per_year == 0 || spec.payment_frequency_per_year > 365 {
-        return Err("payment frequency must be positive".into());
-    }
-    if !spec.query_time.is_finite() {
-        return Err("query time must be finite".into());
-    }
-    if !spec.pillar_times.iter().all(|t| t.is_finite())
-        || spec.pillar_times[0] <= 0.0
-        || !spec.pillar_times.windows(2).all(|w| w[1] > w[0])
-    {
-        return Err("pillar times must be finite, positive, and increasing".into());
-    }
-    if *spec.pillar_times.last().unwrap() * spec.payment_frequency_per_year as f64 > 10_000.0 {
-        return Err("pillar grid is too large".into());
-    }
-    if !spec
-        .par_swap_quotes
-        .iter()
-        .all(|q| q.all_lanes_finite() && q.val() > -1.0)
-    {
-        return Err("par swap quotes must be finite and greater than -1".into());
-    }
-    Ok(bootstrap_hagan_west_monotone_convex_curve(spec))
+    TapeScope::rollback_on_err(|| {
+        if spec.pillar_times.is_empty() {
+            return Err("Hagan-West bootstrap requires at least one pillar".into());
+        }
+        if spec.pillar_times.len() != spec.par_swap_quotes.len() {
+            return Err("pillar and par-quote lengths differ".into());
+        }
+        if spec.payment_frequency_per_year == 0 || spec.payment_frequency_per_year > 365 {
+            return Err("payment frequency must be positive".into());
+        }
+        if !spec.query_time.is_finite() {
+            return Err("query time must be finite".into());
+        }
+        if !spec.pillar_times.iter().all(|t| t.is_finite())
+            || spec.pillar_times[0] <= 0.0
+            || !spec.pillar_times.windows(2).all(|w| w[1] > w[0])
+        {
+            return Err("pillar times must be finite, positive, and increasing".into());
+        }
+        if *spec.pillar_times.last().unwrap() * spec.payment_frequency_per_year as f64 > 10_000.0 {
+            return Err("pillar grid is too large".into());
+        }
+        if !spec
+            .par_swap_quotes
+            .iter()
+            .all(|q| q.all_lanes_finite() && q.val() > -1.0)
+        {
+            return Err("par swap quotes must be finite and greater than -1".into());
+        }
+        let report = bootstrap_hagan_west_monotone_convex_curve(spec);
+        if !report.max_par_swap_residual.all_lanes_finite()
+            || report.max_par_swap_residual.val() > 1e-10
+        {
+            return Err(format!(
+                "Hagan-West bootstrap failed to converge: max residual {:.3e}",
+                report.max_par_swap_residual.val()
+            ));
+        }
+        let outputs_finite = report
+            .calibrated_zero_rates
+            .iter()
+            .all(Real::all_lanes_finite)
+            && report.discrete_forwards.iter().all(Real::all_lanes_finite)
+            && report.nodal_forwards.iter().all(Real::all_lanes_finite)
+            && report.query_discount_factor.all_lanes_finite()
+            && report.query_instantaneous_forward.all_lanes_finite()
+            && report.min_instantaneous_forward.all_lanes_finite()
+            && report.forward_roughness_l2.all_lanes_finite();
+        if !outputs_finite {
+            return Err("Hagan-West bootstrap produced non-finite curve outputs".into());
+        }
+        Ok(report)
+    })
 }
 impl<T: Real> MonotoneConvexZeroCurve<T> {
     pub fn new(reference_date: Date, times: Vec<f64>, zero_rates: Vec<T>) -> Self {
@@ -1194,10 +1343,31 @@ impl<T: Real> MonotoneConvexZeroCurve<T> {
                 f[i] = f[i].max_val(T::zero()).min_val(cap);
             }
         }
+        let set_boundaries = |f: &mut [T], fd: &[T], enforce_positivity: bool| {
+            if fd.len() == 1 {
+                f[0] = fd[0];
+                f[1] = fd[0];
+            } else {
+                f[0] = fd[0] - (f[1] - fd[0]) * 0.5;
+                let n = fd.len();
+                f[n] = fd[n - 1] - (f[n - 1] - fd[n - 1]) * 0.5;
+            }
+            if enforce_positivity {
+                f[0] = f[0]
+                    .max_val(T::zero())
+                    .min_val((fd[0] * 2.0).max_val(T::zero()));
+                let n = fd.len();
+                f[n] = f[n]
+                    .max_val(T::zero())
+                    .min_val((fd[n - 1] * 2.0).max_val(T::zero()));
+            }
+        };
+        set_boundaries(f, fd, self.enforce_positivity);
         if self.ameliorate_slopes && fd.len() > 1 {
+            let prev = f.to_vec();
             for i in 1..fd.len() {
-                let midpoint = (f[i - 1] + f[i + 1]) * 0.5;
-                let target = midpoint + (f[i] - midpoint) * 0.85;
+                let midpoint = (prev[i - 1] + prev[i + 1]) * 0.5;
+                let target = midpoint + (prev[i] - midpoint) * 0.85;
                 if self.enforce_positivity {
                     let cap = (fd[i - 1].min_val(fd[i]) * 2.0).max_val(T::zero());
                     f[i] = target.max_val(T::zero()).min_val(cap);
@@ -1205,24 +1375,7 @@ impl<T: Real> MonotoneConvexZeroCurve<T> {
                     f[i] = target;
                 }
             }
-        }
-        // Compute boundary nodes only after interior values are clamped.
-        if fd.len() == 1 {
-            f[0] = fd[0];
-            f[1] = fd[0];
-        } else {
-            f[0] = fd[0] - (f[1] - fd[0]) * 0.5;
-            let n = fd.len();
-            f[n] = fd[n - 1] - (f[n - 1] - fd[n - 1]) * 0.5;
-        }
-        if self.enforce_positivity {
-            f[0] = f[0]
-                .max_val(T::zero())
-                .min_val((fd[0] * 2.0).max_val(T::zero()));
-            let n = fd.len();
-            f[n] = f[n]
-                .max_val(T::zero())
-                .min_val((fd[n - 1] * 2.0).max_val(T::zero()));
+            set_boundaries(f, fd, self.enforce_positivity);
         }
     }
     pub fn to_ad_curve<S: Real>(&self, zero_rates: &[S]) -> MonotoneConvexZeroCurve<S> {
@@ -1298,7 +1451,17 @@ impl<T: Real> YieldTermStructure<T> for MonotoneConvexZeroCurve<T> {
             return T::from_f64(f64::NAN);
         }
         if t.abs() < 1e-14 {
-            T::zero()
+            let n = self
+                .times
+                .len()
+                .min(self.zero_rates.len())
+                .min(self.discrete_forwards.len())
+                .min(self.nodal_forwards.len().saturating_sub(1));
+            if n == 0 {
+                T::zero()
+            } else {
+                self.nodal_forwards[0]
+            }
         } else {
             self.integrated(t) / t
         }
@@ -1398,7 +1561,7 @@ impl<T: Real> YieldTermStructure<T> for MeetingDateJumpOisCurve<T> {
             return T::from_f64(f64::NAN);
         }
         if t.abs() < 1e-14 {
-            T::zero()
+            self.initial_rate
         } else {
             self.integrated_rate(t) / t
         }
@@ -1605,18 +1768,6 @@ pub fn evaluate_tsay_kalman_rts_state_space_curve<T: Real>(
     }
 }
 
-#[inline]
-fn evaluate_hagan_west_monotone_convex_forward_curve_smin<T: Real>(a: T, b: T) -> T {
-    let d = a - b;
-    T::from_f64(0.5) * (a + b - (d * d + T::from_f64(1e-16)).sqrt())
-}
-
-#[inline]
-fn evaluate_hagan_west_monotone_convex_forward_curve_smax<T: Real>(a: T, b: T) -> T {
-    let d = a - b;
-    T::from_f64(0.5) * (a + b + (d * d + T::from_f64(1e-16)).sqrt())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HaganWestMonotoneConvexCurveSpec<T: Real = f64> {
     pub knot_tenors: [T; 4],
@@ -1648,52 +1799,33 @@ pub fn evaluate_hagan_west_monotone_convex_forward_curve<T: Real>(
     let f1_raw = (dt2 * f1d + dt1 * f2d) / (dt1 + dt2);
     let f2_raw = (dt3 * f2d + dt2 * f3d) / (dt2 + dt3);
     let two = T::from_f64(2.0);
-    let f1_mc = evaluate_hagan_west_monotone_convex_forward_curve_smax(
-        T::zero(),
-        evaluate_hagan_west_monotone_convex_forward_curve_smin(
-            two * f1d,
-            evaluate_hagan_west_monotone_convex_forward_curve_smin(two * f2d, f1_raw),
-        ),
-    );
-    let f2_mc = evaluate_hagan_west_monotone_convex_forward_curve_smax(
-        T::zero(),
-        evaluate_hagan_west_monotone_convex_forward_curve_smin(
-            two * f2d,
-            evaluate_hagan_west_monotone_convex_forward_curve_smin(two * f3d, f2_raw),
-        ),
-    );
+    let cap1 = (f1d.min_val(f2d) * two).max_val(T::zero());
+    let f1_mc = f1_raw.max_val(T::zero()).min_val(cap1);
+    let cap2 = (f2d.min_val(f3d) * two).max_val(T::zero());
+    let f2_mc = f2_raw.max_val(T::zero()).min_val(cap2);
     let x = ((spec.eval_tenor - spec.knot_tenors[1]) / dt2)
         .max_val(T::zero())
         .min_val(T::one());
     let g0 = f1_mc - f2d;
     let g1 = f2_mc - f2d;
-    let f_eval = f2d
-        + g0 * (T::one() - T::from_f64(4.0) * x + T::from_f64(3.0) * x * x)
-        + g1 * (-two * x + T::from_f64(3.0) * x * x);
-    let cell_int = f2d + g0 * (T::one() - two + T::one()) + g1 * (-T::one() + T::one());
-    let diff = cell_int - f2d;
-    let err = (diff * diff + T::from_f64(1e-30)).sqrt();
-    let partial_int = f2d * x + g0 * (x - two * x * x + x * x * x) + g1 * (-x * x + x * x * x);
-    let z = (f1d * dt1 + dt2 * partial_int) / spec.eval_tenor.max_val(T::from_f64(1e-8));
+    let (g_eval, g_int) = hagan_west_4region_g_and_int(g0, g1, x);
+    let f_eval = f2d + g_eval;
+    let (_, g_int_full) = hagan_west_4region_g_and_int(g0, g1, T::one());
+    let cell_int = f2d + g_int_full;
+    let err = (cell_int - f2d).abs();
+    let partial_int = f2d * x + g_int;
+    let z = if spec.eval_tenor.val().abs() <= 1e-14 {
+        f_eval
+    } else {
+        (f1d * dt1 + dt2 * partial_int) / spec.eval_tenor
+    };
     let df = (-spec.eval_tenor * z).exp();
-    let denom = T::from_f64(3.0) * (g0 + g1);
-    let x_star = evaluate_hagan_west_monotone_convex_forward_curve_smax(
-        T::zero(),
-        evaluate_hagan_west_monotone_convex_forward_curve_smin(
-            T::one(),
-            (two * g0 + g1) / (denom + T::from_f64(1e-12)),
-        ),
-    );
-    let f_star = f2d
-        + g0 * (T::one() - T::from_f64(4.0) * x_star + T::from_f64(3.0) * x_star * x_star)
-        + g1 * (-two * x_star + T::from_f64(3.0) * x_star * x_star);
-    let min_f = evaluate_hagan_west_monotone_convex_forward_curve_smax(
-        T::zero(),
-        evaluate_hagan_west_monotone_convex_forward_curve_smin(
-            f1_mc,
-            evaluate_hagan_west_monotone_convex_forward_curve_smin(f2_mc, f_star),
-        ),
-    );
+    let min_f = if (g0 * g1).val() >= 0.0 && (g0 + g1).val().abs() > 1e-14 {
+        let a = -(g0 * g1) / (g0 + g1);
+        f1_mc.min_val(f2_mc).min_val(f2d + a)
+    } else {
+        f1_mc.min_val(f2_mc)
+    };
     HaganWestMonotoneConvexCurveReport {
         knot_instantaneous_forward_1: f1_mc,
         knot_instantaneous_forward_2: f2_mc,

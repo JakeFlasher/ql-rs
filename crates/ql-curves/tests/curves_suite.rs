@@ -420,3 +420,458 @@ fn rkhs_scaled_live_solve_reuses_quote_rhs_without_frozen_pivots() {
         assert!(try_calibrate_filipovic_rkhs_smooth_yield_curve(&singular).is_err());
     }
 }
+
+#[test]
+fn hagan_west_coupled_ift_dual_dual2_tape_and_convergence_guard() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    let ref_date = Date::from_ymd(2024, 1, 2).unwrap();
+    let pillars = vec![1.0, 5.0, 10.0, 20.0, 30.0];
+    let quotes = [0.020, 0.045, 0.025, 0.055, 0.030];
+
+    for ameliorate in [false, true] {
+        let eval_f64 = |q: [f64; 5]| -> Vec<f64> {
+            try_bootstrap_hagan_west_monotone_convex_curve(&HaganWestMonotoneConvexBootstrapSpec {
+                reference_date: ref_date,
+                pillar_times: pillars.clone(),
+                par_swap_quotes: q.to_vec(),
+                payment_frequency_per_year: 4,
+                enforce_positivity: true,
+                ameliorate_slopes: ameliorate,
+                query_time: 7.5,
+            })
+            .unwrap()
+            .calibrated_zero_rates
+        };
+
+        let d1_quotes: Vec<Dual<5>> = (0..5).map(|i| Dual::variable(quotes[i], i)).collect();
+        let d1_rep =
+            try_bootstrap_hagan_west_monotone_convex_curve(&HaganWestMonotoneConvexBootstrapSpec {
+                reference_date: ref_date,
+                pillar_times: pillars.clone(),
+                par_swap_quotes: d1_quotes,
+                payment_frequency_per_year: 4,
+                enforce_positivity: true,
+                ameliorate_slopes: ameliorate,
+                query_time: 7.5,
+            })
+            .unwrap();
+        assert!(d1_rep.max_par_swap_residual.val() < 1e-12);
+
+        let d2_quotes: Vec<Dual2<5>> = (0..5).map(|i| Dual2::variable(quotes[i], i)).collect();
+        let d2_rep =
+            try_bootstrap_hagan_west_monotone_convex_curve(&HaganWestMonotoneConvexBootstrapSpec {
+                reference_date: ref_date,
+                pillar_times: pillars.clone(),
+                par_swap_quotes: d2_quotes,
+                payment_frequency_per_year: 4,
+                enforce_positivity: true,
+                ameliorate_slopes: ameliorate,
+                query_time: 7.5,
+            })
+            .unwrap();
+
+        let h = 1e-4_f64;
+        let base = eval_f64(quotes);
+        for j in 0..5 {
+            let mut qp = quotes;
+            let mut qm = quotes;
+            let mut qp2 = quotes;
+            let mut qm2 = quotes;
+            qp[j] += h;
+            qm[j] -= h;
+            qp2[j] += 2.0 * h;
+            qm2[j] -= 2.0 * h;
+            let rp = eval_f64(qp);
+            let rm = eval_f64(qm);
+            let rp2 = eval_f64(qp2);
+            let rm2 = eval_f64(qm2);
+            for i in 0..5 {
+                let fd1 = (-rp2[i] + 8.0 * rp[i] - 8.0 * rm[i] + rm2[i]) / (12.0 * h);
+                let fd2 = (-rp2[i] + 16.0 * rp[i] - 30.0 * base[i] + 16.0 * rm[i] - rm2[i])
+                    / (12.0 * h * h);
+                assert!(
+                    (d1_rep.calibrated_zero_rates[i].d[j] - fd1).abs() < 1e-7 * fd1.abs().max(1.0),
+                    "ameliorate={ameliorate} dr[{i}]/dq[{j}]: ad={} fd={fd1}",
+                    d1_rep.calibrated_zero_rates[i].d[j]
+                );
+                assert!(
+                    (d2_rep.calibrated_zero_rates[i].d2[j][j] - fd2).abs()
+                        < 1e-4 * fd2.abs().max(1e-2),
+                    "ameliorate={ameliorate} d2r[{i}]/dq[{j}]^2: ad={} fd={fd2}",
+                    d2_rep.calibrated_zero_rates[i].d2[j][j]
+                );
+            }
+        }
+        assert!(
+            d1_rep.calibrated_zero_rates[0].d[2].abs() > 1e-8,
+            "super-diagonal coupling dr[0]/dq[2] must be nonzero"
+        );
+
+        // Reverse-mode TapeVar gradient matches Dual<5> exactly
+        let guard = TapeScope::guard();
+        let tv_quotes: Vec<TapeVar> = quotes
+            .iter()
+            .map(|&q| TapeScope::with_active(|t| t.input(q)))
+            .collect();
+        let tv_rep =
+            try_bootstrap_hagan_west_monotone_convex_curve(&HaganWestMonotoneConvexBootstrapSpec {
+                reference_date: ref_date,
+                pillar_times: pillars.clone(),
+                par_swap_quotes: tv_quotes.clone(),
+                payment_frequency_per_year: 4,
+                enforce_positivity: true,
+                ameliorate_slopes: ameliorate,
+                query_time: 7.5,
+            })
+            .unwrap();
+        let adj = TapeScope::gradient_from(tv_rep.calibrated_zero_rates[0]);
+        for j in 0..5 {
+            assert!(
+                (adj.gradient(tv_quotes[j]) - d1_rep.calibrated_zero_rates[0].d[j]).abs() < 1e-11
+            );
+        }
+        if let Some(mut tape) = guard.stop() {
+            tape.clear();
+        }
+    }
+
+    // Diverged / infeasible quotes are rejected and roll back TapeScope nodes cleanly.
+    let guard = TapeScope::guard();
+    let bad_quotes: Vec<TapeVar> = [0.05, 5.0, 0.05]
+        .iter()
+        .map(|&q| TapeScope::with_active(|t| t.input(q)))
+        .collect();
+    let len_before = TapeScope::with_active(|t| t.len());
+    let err =
+        try_bootstrap_hagan_west_monotone_convex_curve(&HaganWestMonotoneConvexBootstrapSpec {
+            reference_date: ref_date,
+            pillar_times: vec![1.0, 2.0, 3.0],
+            par_swap_quotes: bad_quotes,
+            payment_frequency_per_year: 1,
+            enforce_positivity: true,
+            ameliorate_slopes: false,
+            query_time: 1.5,
+        });
+    assert!(err.is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}
+
+#[test]
+fn short_end_zero_rate_limits_hagan_west_4region_and_nss_small_u() {
+    use ql_ad::Dual;
+    let ref_date = Date::from_ymd(2024, 1, 2).unwrap();
+
+    // MonotoneConvexZeroCurve & MeetingDateJumpOisCurve t -> 0 limit with AD derivatives
+    let mc = MonotoneConvexZeroCurve::new(
+        ref_date,
+        vec![1.0, 2.0, 5.0],
+        vec![
+            Dual::<1>::variable(0.05, 0),
+            Dual::from_value(0.052),
+            Dual::from_value(0.055),
+        ],
+    );
+    let mc_z0 = mc.zero_rate(0.0);
+    let mc_zeps = mc.zero_rate(1e-11);
+    assert!((mc_z0.val - mc.nodal_forwards[0].val).abs() < 1e-15);
+    assert!((mc_z0.d[0] - mc.nodal_forwards[0].d[0]).abs() < 1e-15);
+    assert!((mc_z0.val - mc_zeps.val).abs() < 1e-9);
+    assert!((mc_z0.d[0] - mc_zeps.d[0]).abs() < 1e-9);
+
+    let ois = MeetingDateJumpOisCurve {
+        reference_date: ref_date,
+        meeting_times: vec![0.25, 0.5],
+        initial_rate: Dual::<1>::variable(0.045, 0),
+        meeting_jumps: vec![Dual::from_value(0.0025), Dual::from_value(-0.0025)],
+    };
+    let ois_z0 = ois.zero_rate(0.0);
+    assert!((ois_z0.val - 0.045).abs() < 1e-15);
+    assert!((ois_z0.d[0] - 1.0).abs() < 1e-15);
+
+    // Standalone Hagan-West 4-region monotonicity and positivity clamping + t=0 limit
+    let rep =
+        evaluate_hagan_west_monotone_convex_forward_curve(&HaganWestMonotoneConvexCurveSpec {
+            knot_tenors: [0.0, 1.0, 2.0, 3.0],
+            discrete_forwards: [0.01, 0.02, 0.10],
+            eval_tenor: 10.0 / 9.0,
+        });
+    assert!(
+        rep.eval_instantaneous_forward >= rep.knot_instantaneous_forward_1 - 1e-15,
+        "non-monotone dip: {} < {}",
+        rep.eval_instantaneous_forward,
+        rep.knot_instantaneous_forward_1
+    );
+    assert!(rep.cell_average_conservation_error < 1e-14);
+
+    let interp =
+        evaluate_hagan_west_monotone_convex_forward_interpolation(&HaganWestMonotoneConvexSpec {
+            interval_start_years_t0: 1.0,
+            interval_end_years_t1: 2.0,
+            target_maturity_years_t: 1.5,
+            start_zero_rate_r0: 0.04,
+            previous_discrete_forward_f_prev: 0.08,
+            current_discrete_forward_f_curr: 0.01,
+            next_discrete_forward_f_next: 0.08,
+            node_blending_weight_w: 0.5,
+        });
+    assert!(
+        interp.instantaneous_forward_rate >= 0.0,
+        "negative forward: {}",
+        interp.instantaneous_forward_rate
+    );
+    let interp_t0 =
+        evaluate_hagan_west_monotone_convex_forward_interpolation(&HaganWestMonotoneConvexSpec {
+            interval_start_years_t0: 0.0,
+            interval_end_years_t1: 1.0,
+            target_maturity_years_t: 0.0,
+            start_zero_rate_r0: 0.0,
+            previous_discrete_forward_f_prev: 0.03,
+            current_discrete_forward_f_curr: 0.04,
+            next_discrete_forward_f_next: 0.05,
+            node_blending_weight_w: 0.5,
+        });
+    assert!(interp_t0.interpolated_zero_rate.is_finite());
+    assert!(
+        (interp_t0.interpolated_zero_rate - interp_t0.instantaneous_forward_rate).abs() < 1e-15
+    );
+
+    // NSS / Svensson small-u limit approaches exact beta0 + beta1 without clamp collapse
+    let nss =
+        evaluate_brigo_tuckman_nss_and_key_rate_durations(&BrigoTuckmanNssKeyRateDurationSpec {
+            beta0_level: 0.04,
+            beta1_slope: -0.015,
+            beta2_hump1: 0.01,
+            beta3_hump2: 0.005,
+            tau1_decay: 200.0,
+            tau2_decay: 5.0,
+            eval_maturity: 1.5e-6,
+            cashflow_weights_2y_5y_10y: [0.3, 0.4, 0.3],
+        });
+    assert!(
+        (nss.nss_zero_yield_at_eval - 0.025).abs() < 1e-7,
+        "small-u NSS zero yield={}",
+        nss.nss_zero_yield_at_eval
+    );
+    assert!(
+        nss.forward_zero_differential_error < 1e-7,
+        "diff_err={}",
+        nss.forward_zero_differential_error
+    );
+
+    // Monthly swap starting Jan 31 anchors coupon dates to start without EOM drift
+    let start = Date::from_ymd(2024, 1, 31).unwrap();
+    let end = Date::from_ymd(2024, 5, 31).unwrap();
+    let flat = FlatForwardCurve::new(start, 0.04);
+    let swap = OisSwapInstrument {
+        start,
+        end,
+        fixed_rate: 0.04,
+        frequency: ql_time::Frequency::Monthly,
+        day_counter: DayCounter::Act365Fixed,
+    };
+    let par = swap.par_rate(&flat);
+    let expected_dates = [
+        Date::from_ymd(2024, 1, 31).unwrap(),
+        Date::from_ymd(2024, 2, 29).unwrap(),
+        Date::from_ymd(2024, 3, 31).unwrap(),
+        Date::from_ymd(2024, 4, 30).unwrap(),
+        Date::from_ymd(2024, 5, 31).unwrap(),
+    ];
+    let mut ann = 0.0;
+    for w in expected_dates.windows(2) {
+        let tau = DayCounter::Act365Fixed.year_fraction(w[0], w[1], None, None);
+        let t = DayCounter::Act365Fixed.year_fraction(start, w[1], None, None);
+        ann += flat.discount_factor(t) * tau;
+    }
+    let expected_par = (1.0
+        - flat.discount_factor(DayCounter::Act365Fixed.year_fraction(start, end, None, None)))
+        / ann;
+    assert!(
+        (par - expected_par).abs() < 1e-15,
+        "par={par} expected={expected_par}"
+    );
+}
+
+#[test]
+fn hagan_west_flat_dual2_ameliorate_slopes_and_multicurve_eom_parity() {
+    use ql_ad::Dual2;
+    let ref_date = Date::from_ymd(2024, 1, 2).unwrap();
+
+    // Near-zero opposite-sign endpoints in Hagan-West 4-region avoid 1/(g1 - g0) AD blow-up.
+    let g0 = Dual2::<1> {
+        val: 1e-16,
+        d1: [1.0],
+        d2: [[0.5]],
+    };
+    let g1 = Dual2::<1> {
+        val: -3e-16,
+        d1: [-2.0],
+        d2: [[-1.0]],
+    };
+    let (g_val, g_int) = hagan_west_4region_g_and_int(g0, g1, Dual2::from_value(0.5));
+    assert_eq!(g_val, Dual2::zero());
+    assert_eq!(g_int, Dual2::zero());
+
+    // Flat Hagan-West bootstrap Dual2 parallel shift matches central FD.
+    let eval_flat_hw = |q: f64| {
+        bootstrap_hagan_west_monotone_convex_curve(&HaganWestMonotoneConvexBootstrapSpec {
+            reference_date: ref_date,
+            pillar_times: vec![1.0, 2.0, 3.0],
+            par_swap_quotes: vec![q, q, q],
+            payment_frequency_per_year: 2,
+            enforce_positivity: true,
+            ameliorate_slopes: false,
+            query_time: 1.5,
+        })
+    };
+    let q0 = 0.04;
+    let q_ad = Dual2::<1>::variable(q0, 0);
+    let rep_d2 =
+        bootstrap_hagan_west_monotone_convex_curve(&HaganWestMonotoneConvexBootstrapSpec {
+            reference_date: ref_date,
+            pillar_times: vec![1.0, 2.0, 3.0],
+            par_swap_quotes: vec![q_ad, q_ad, q_ad],
+            payment_frequency_per_year: 2,
+            enforce_positivity: true,
+            ameliorate_slopes: false,
+            query_time: 1.5,
+        });
+    assert!(rep_d2.query_discount_factor.all_lanes_finite());
+    assert!(rep_d2.query_instantaneous_forward.all_lanes_finite());
+    let h = 1e-5;
+    let rp = eval_flat_hw(q0 + h);
+    let r0 = eval_flat_hw(q0);
+    let rm = eval_flat_hw(q0 - h);
+    let fd_df1 = (rp.query_discount_factor - rm.query_discount_factor) / (2.0 * h);
+    let fd_df2 = (rp.query_discount_factor - 2.0 * r0.query_discount_factor
+        + rm.query_discount_factor)
+        / (h * h);
+    let fd_f1 = (rp.query_instantaneous_forward - rm.query_instantaneous_forward) / (2.0 * h);
+    let fd_f2 = (rp.query_instantaneous_forward - 2.0 * r0.query_instantaneous_forward
+        + rm.query_instantaneous_forward)
+        / (h * h);
+    assert!((rep_d2.query_discount_factor.d1[0] - fd_df1).abs() < 1e-9);
+    assert!((rep_d2.query_discount_factor.d2[0][0] - fd_df2).abs() < 1e-6);
+    assert!((rep_d2.query_instantaneous_forward.d1[0] - fd_f1).abs() < 1e-9);
+    assert!((rep_d2.query_instantaneous_forward.d2[0][0] - fd_f2).abs() < 1e-6);
+
+    // Constant 4% MonotoneConvexZeroCurve with ameliorate_slopes = true stays flat 0.04 everywhere.
+    for enforce_positivity in [true, false] {
+        let flat_mc = MonotoneConvexZeroCurve::with_options(
+            ref_date,
+            vec![1.0, 2.0, 5.0, 10.0],
+            vec![0.04; 4],
+            enforce_positivity,
+            true,
+        );
+        for &nf in &flat_mc.nodal_forwards {
+            assert!((nf - 0.04).abs() < 1e-15, "nodal_forward={nf}");
+        }
+        for &t in &[0.0, 0.25, 0.5, 1.0, 1.5, 3.5, 7.5, 10.0] {
+            assert!(
+                (flat_mc.instantaneous_forward(t) - 0.04).abs() < 1e-15,
+                "fwd({t})={}",
+                flat_mc.instantaneous_forward(t)
+            );
+            assert!(
+                (flat_mc.zero_rate(t) - 0.04).abs() < 1e-15,
+                "zero({t})={}",
+                flat_mc.zero_rate(t)
+            );
+        }
+    }
+
+    // DiscountedIrsMultiHelper & TenorBasisMultiHelper EOM 2024-08-31 -> 2025-08-31 parity.
+    let start = Date::from_ymd(2024, 8, 31).unwrap();
+    let end = Date::from_ymd(2025, 8, 31).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let disc = DiscountCurve::new(
+        start,
+        vec![0.25, 0.5, 0.75, 1.0, 2.0],
+        vec![
+            (-0.030 * 0.25_f64).exp(),
+            (-0.032 * 0.50_f64).exp(),
+            (-0.034 * 0.75_f64).exp(),
+            (-0.036 * 1.00_f64).exp(),
+            (-0.040 * 2.00_f64).exp(),
+        ],
+    );
+    let proj = DiscountCurve::new(
+        start,
+        vec![0.25, 0.5, 0.75, 1.0, 2.0],
+        vec![
+            (-0.035 * 0.25_f64).exp(),
+            (-0.038 * 0.50_f64).exp(),
+            (-0.041 * 0.75_f64).exp(),
+            (-0.044 * 1.00_f64).exp(),
+            (-0.048 * 2.00_f64).exp(),
+        ],
+    );
+    let irs = IrsSwapInstrument {
+        start,
+        end,
+        fixed_rate: 0.04,
+        frequency: Frequency::Semiannual,
+        day_counter: dc.clone(),
+    };
+    let irs_helper = DiscountedIrsMultiHelper::new(1, 0, irs.clone())
+        .with_float_leg(Frequency::Semiannual, dc.clone());
+    let helper_rate = irs_helper.par_rate(&proj, &disc);
+    let base_rate = irs.par_rate_with_discount(&proj, &disc);
+    assert!(
+        (helper_rate - base_rate).abs() < 1e-15,
+        "helper_rate={helper_rate} base_rate={base_rate}"
+    );
+    let semi_dates = [
+        Date::from_ymd(2024, 8, 31).unwrap(),
+        Date::from_ymd(2025, 2, 28).unwrap(),
+        Date::from_ymd(2025, 8, 31).unwrap(),
+    ];
+    let qtr_dates = [
+        Date::from_ymd(2024, 8, 31).unwrap(),
+        Date::from_ymd(2024, 11, 30).unwrap(),
+        Date::from_ymd(2025, 2, 28).unwrap(),
+        Date::from_ymd(2025, 5, 31).unwrap(),
+        Date::from_ymd(2025, 8, 31).unwrap(),
+    ];
+    let mut manual_flt = 0.0;
+    let mut manual_ann = 0.0;
+    for w in semi_dates.windows(2) {
+        let t1 = dc.year_fraction(start, w[0], None, None);
+        let t2 = dc.year_fraction(start, w[1], None, None);
+        let tau = dc.year_fraction(w[0], w[1], None, None);
+        let p_disc = disc.discount_factor(t2);
+        manual_flt += (proj.discount_factor(t1) / proj.discount_factor(t2) - 1.0) * p_disc;
+        manual_ann += p_disc * tau;
+    }
+    assert!((helper_rate - manual_flt / manual_ann).abs() < 1e-15);
+
+    let basis = TenorBasisMultiHelper::new(
+        1,
+        0,
+        1,
+        0,
+        start,
+        end,
+        Frequency::Quarterly,
+        Frequency::Semiannual,
+        0.0,
+        dc.clone(),
+    );
+    let mut pv_a = 0.0;
+    for w in qtr_dates.windows(2) {
+        let t1 = dc.year_fraction(start, w[0], None, None);
+        let t2 = dc.year_fraction(start, w[1], None, None);
+        let p_disc = disc.discount_factor(t2);
+        pv_a += (disc.discount_factor(t1) / disc.discount_factor(t2) - 1.0) * p_disc;
+    }
+    let expected_spread = (pv_a - manual_flt) / manual_ann;
+    let actual_spread = basis.par_spread(&disc, &proj, &disc);
+    assert!(
+        (actual_spread - expected_spread).abs() < 1e-15,
+        "actual_spread={actual_spread} expected_spread={expected_spread}"
+    );
+}

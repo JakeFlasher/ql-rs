@@ -1,6 +1,6 @@
 //! Markowitz mean-variance, risk budgeting, Mean-CVaR, Kelly, and dense allocation solvers.
 
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -18,32 +18,48 @@ pub fn try_solve_dense_allocation_v16<T: Real>(
     a: &[Vec<T>],
     b: &[T],
 ) -> Result<Vec<T>, &'static str> {
-    checked_dense_solve(a, b)
+    TapeScope::rollback_on_err(|| checked_dense_solve(a, b))
 }
 
-pub(crate) fn checked_dense_solve<T: Real>(a: &[Vec<T>], b: &[T]) -> Result<Vec<T>, &'static str> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinearSolveFailure {
+    InvalidSystem,
+    Singular,
+    NonFiniteSolution,
+}
+
+fn gauss_jordan_solve<T: Real>(
+    a: &[Vec<T>],
+    b: &[T],
+    pivot_rel_tol: f64,
+    min_pivot_tol: f64,
+    normalize_extreme_scales: bool,
+) -> Result<(Vec<T>, f64), LinearSolveFailure> {
     let n = b.len();
     if n == 0
         || a.len() != n
         || a.iter().any(|r| r.len() != n)
         || a.iter().flatten().chain(b).any(|x| !x.all_lanes_finite())
     {
-        return Err("invalid linear system");
+        return Err(LinearSolveFailure::InvalidSystem);
     }
     let scale = a
         .iter()
         .flatten()
         .map(|v| v.val().abs())
-        .fold(0.0, f64::max);
-    if scale == 0.0 {
-        return Err("singular linear system");
+        .fold(0.0_f64, f64::max);
+    if !scale.is_finite() || scale == 0.0 {
+        return Err(LinearSolveFailure::Singular);
     }
-    // Keep the ordinary operation tree; normalize only at extreme scales.
-    let normalizer = if scale < f64::MIN_POSITIVE.sqrt() || scale > f64::MAX.sqrt() {
+    // Keep the ordinary operation tree; normalize only at extreme scales when enabled.
+    let normalizer = if normalize_extreme_scales
+        && (scale < f64::MIN_POSITIVE.sqrt() || scale > f64::MAX.sqrt())
+    {
         scale
     } else {
         1.0
     };
+    let pivot_tol = (pivot_rel_tol * (scale / normalizer)).max(min_pivot_tol);
     let mut m: Vec<Vec<T>> = a
         .iter()
         .zip(b)
@@ -65,10 +81,8 @@ pub(crate) fn checked_dense_solve<T: Real>(a: &[Vec<T>], b: &[T]) -> Result<Vec<
         });
         m.swap(i, p);
         let pivot = m[i][i];
-        if !pivot.all_lanes_finite()
-            || pivot.val().abs() <= (16.0 * f64::EPSILON * n as f64) * (scale / normalizer)
-        {
-            return Err("singular linear system");
+        if !pivot.all_lanes_finite() || pivot.val().abs() <= pivot_tol {
+            return Err(LinearSolveFailure::Singular);
         }
         for value in &mut m[i][i..=n] {
             *value /= pivot;
@@ -83,10 +97,22 @@ pub(crate) fn checked_dense_solve<T: Real>(a: &[Vec<T>], b: &[T]) -> Result<Vec<
             }
         }
     }
-    let x: Vec<T> = m.iter().map(|row| row[n]).collect();
+    let x: Vec<T> = m.into_iter().map(|row| row[n]).collect();
     if x.iter().any(|v| !v.all_lanes_finite()) {
-        return Err("non-finite linear solution");
+        return Err(LinearSolveFailure::NonFiniteSolution);
     }
+    Ok((x, scale))
+}
+
+pub(crate) fn checked_dense_solve<T: Real>(a: &[Vec<T>], b: &[T]) -> Result<Vec<T>, &'static str> {
+    let n = b.len();
+    let (x, scale) = gauss_jordan_solve(a, b, 16.0 * f64::EPSILON * n as f64, 0.0, true).map_err(
+        |err| match err {
+            LinearSolveFailure::InvalidSystem => "invalid linear system",
+            LinearSolveFailure::Singular => "singular linear system",
+            LinearSolveFailure::NonFiniteSolution => "non-finite linear solution",
+        },
+    )?;
     for (row, &rhs) in a.iter().zip(b) {
         let (value, norm) =
             row.iter()
@@ -139,47 +165,16 @@ pub(super) fn invm<T: Real>(a: &[Vec<T>]) -> Vec<Vec<T>> {
 /// primal-only, but every row operation is performed in `T`, so Dual/Dual2
 /// and TapeVar derivatives survive the solve.
 pub fn solve_linear_generic<T: Real>(a: &[Vec<T>], b: &[T]) -> Result<Vec<T>, AllocationError> {
-    let n = b.len();
-    if n == 0
-        || a.len() != n
-        || a.iter().any(|r| r.len() != n)
-        || a.iter().flatten().any(|x| !x.val().is_finite())
-        || b.iter().any(|x| !x.val().is_finite())
-    {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    let mut m = vec![vec![T::zero(); n + 1]; n];
-    for i in 0..n {
-        for j in 0..n {
-            m[i][j] = a[i][j];
-        }
-        m[i][n] = b[i];
-    }
-    for k in 0..n {
-        let Some(p) = (k..n).max_by(|&i, &j| m[i][k].val().abs().total_cmp(&m[j][k].val().abs()))
-        else {
-            return Err(AllocationError::SingularCovariance);
-        };
-        if !m[p][k].val().is_finite() || m[p][k].val().abs() <= 1e-14 {
-            return Err(AllocationError::SingularCovariance);
-        }
-        m.swap(k, p);
-        let pivot = m[k][k];
-        for value in m[k].iter_mut().take(n + 1).skip(k) {
-            *value /= pivot;
-        }
-        let pivot_row = m[k].clone();
-        for (i, row) in m.iter_mut().enumerate() {
-            if i == k {
-                continue;
-            }
-            let f = row[k];
-            for j in k..=n {
-                row[j] -= f * pivot_row[j];
-            }
-        }
-    }
-    Ok(m.into_iter().map(|r| r[n]).collect())
+    TapeScope::rollback_on_err(|| {
+        gauss_jordan_solve(a, b, 1e-14, f64::MIN_POSITIVE, false)
+            .map(|(x, _)| x)
+            .map_err(|err| match err {
+                LinearSolveFailure::InvalidSystem => AllocationError::InvalidDimensions,
+                LinearSolveFailure::Singular | LinearSolveFailure::NonFiniteSolution => {
+                    AllocationError::SingularCovariance
+                }
+            })
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -194,214 +189,225 @@ pub struct BoxConstrainedMarkowitzSpec<T: Real> {
 pub fn try_box_constrained_markowitz_weights<T: Real>(
     s: &BoxConstrainedMarkowitzSpec<T>,
 ) -> Result<Vec<T>, AllocationError> {
-    let n = s.expected_returns.len();
-    if n == 0
-        || s.covariance.len() != n
-        || s.covariance.iter().any(|r| r.len() != n)
-        || s.lower_bounds.len() != n
-        || s.upper_bounds.len() != n
-        || !s.risk_aversion.val().is_finite()
-        || s.covariance
-            .iter()
-            .flat_map(|r| r.iter())
-            .any(|x| !x.val().is_finite())
-        || s.expected_returns.iter().any(|x| !x.val().is_finite())
-        || s.lower_bounds
-            .iter()
-            .chain(s.upper_bounds.iter())
-            .any(|x| !x.val().is_finite())
-    {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    if s.risk_aversion.val() <= 0.0 {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    if s.lower_bounds
-        .iter()
-        .zip(&s.upper_bounds)
-        .any(|(l, u)| l.val() > u.val() + 1e-12)
-        || s.lower_bounds.iter().map(|x| x.val()).sum::<f64>() > 1.0 + 1e-12
-        || s.upper_bounds.iter().map(|x| x.val()).sum::<f64>() < 1.0 - 1e-12
-    {
-        return Err(AllocationError::InfeasibleBounds);
-    }
-    // Determine the active set on primal f64 data.  No iterative solve is
-    // recorded on an AD tape; the reduced KKT system is lifted once below.
-    let mut state = vec![0i8; n]; // -1 lower, +1 upper, 0 free
-    let cf = s
-        .covariance
-        .iter()
-        .map(|r| r.iter().map(|x| x.val()).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
-    let muf = s
-        .expected_returns
-        .iter()
-        .map(|x| x.val())
-        .collect::<Vec<_>>();
-    let lf = s.lower_bounds.iter().map(|x| x.val()).collect::<Vec<_>>();
-    let uf = s.upper_bounds.iter().map(|x| x.val()).collect::<Vec<_>>();
-    let gam = s.risk_aversion.val();
-    let solve_primal = |state: &[i8]| -> Result<(Vec<f64>, f64), AllocationError> {
-        let free = (0..n).filter(|&i| state[i] == 0).collect::<Vec<_>>();
-        if free.is_empty() {
-            let w = state
+    TapeScope::rollback_on_err(|| {
+        let n = s.expected_returns.len();
+        if n == 0
+            || s.covariance.len() != n
+            || s.covariance.iter().any(|r| r.len() != n)
+            || s.lower_bounds.len() != n
+            || s.upper_bounds.len() != n
+            || !s.risk_aversion.all_lanes_finite()
+            || s.covariance
                 .iter()
-                .enumerate()
-                .map(|(i, z)| if *z < 0 { lf[i] } else { uf[i] })
-                .collect::<Vec<_>>();
-            let g_fn = |i: usize| muf[i] - gam * (0..n).map(|j| cf[i][j] * w[j]).sum::<f64>();
-            let lo_lam = (0..n)
-                .filter(|&i| state[i] > 0)
-                .map(g_fn)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let hi_lam = (0..n)
-                .filter(|&i| state[i] < 0)
-                .map(g_fn)
-                .fold(f64::INFINITY, f64::min);
-            let lambda = match (lo_lam.is_finite(), hi_lam.is_finite()) {
-                (true, true) => 0.5 * (lo_lam + hi_lam),
-                (true, false) => lo_lam,
-                (false, true) => hi_lam,
-                (false, false) => 0.0,
-            };
-            return Ok((w, lambda));
+                .flat_map(|r| r.iter())
+                .any(|x| !x.all_lanes_finite())
+            || s.expected_returns.iter().any(|x| !x.all_lanes_finite())
+            || s.lower_bounds
+                .iter()
+                .chain(s.upper_bounds.iter())
+                .any(|x| !x.all_lanes_finite())
+        {
+            return Err(AllocationError::InvalidDimensions);
         }
-        let m = free.len() + 1;
-        let mut a = vec![vec![0.0; m]; m];
-        let mut b = vec![0.0; m];
-        let fixed_sum = (0..n)
-            .filter(|&i| state[i] != 0)
-            .map(|i| if state[i] < 0 { lf[i] } else { uf[i] })
-            .sum::<f64>();
-        for (ii, &i) in free.iter().enumerate() {
-            for (jj, &j) in free.iter().enumerate() {
-                a[ii][jj] = gam * cf[i][j];
+        if s.risk_aversion.val() <= 0.0 {
+            return Err(AllocationError::InvalidDimensions);
+        }
+        if s.lower_bounds
+            .iter()
+            .zip(&s.upper_bounds)
+            .any(|(l, u)| l.val() > u.val() + 1e-12)
+            || s.lower_bounds.iter().map(|x| x.val()).sum::<f64>() > 1.0 + 1e-12
+            || s.upper_bounds.iter().map(|x| x.val()).sum::<f64>() < 1.0 - 1e-12
+        {
+            return Err(AllocationError::InfeasibleBounds);
+        }
+        // Determine the active set on primal f64 data.  No iterative solve is
+        // recorded on an AD tape; the reduced KKT system is lifted once below.
+        let mut state = vec![0i8; n]; // -1 lower, +1 upper, 0 free
+        let cf = s
+            .covariance
+            .iter()
+            .map(|r| r.iter().map(|x| x.val()).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let muf = s
+            .expected_returns
+            .iter()
+            .map(|x| x.val())
+            .collect::<Vec<_>>();
+        let lf = s.lower_bounds.iter().map(|x| x.val()).collect::<Vec<_>>();
+        let uf = s.upper_bounds.iter().map(|x| x.val()).collect::<Vec<_>>();
+        let gam = s.risk_aversion.val();
+        let solve_primal = |state: &[i8]| -> Result<(Vec<f64>, f64), AllocationError> {
+            let free = (0..n).filter(|&i| state[i] == 0).collect::<Vec<_>>();
+            if free.is_empty() {
+                let w = state
+                    .iter()
+                    .enumerate()
+                    .map(|(i, z)| if *z < 0 { lf[i] } else { uf[i] })
+                    .collect::<Vec<_>>();
+                let g_fn = |i: usize| muf[i] - gam * (0..n).map(|j| cf[i][j] * w[j]).sum::<f64>();
+                let lo_lam = (0..n)
+                    .filter(|&i| state[i] > 0)
+                    .map(g_fn)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let hi_lam = (0..n)
+                    .filter(|&i| state[i] < 0)
+                    .map(g_fn)
+                    .fold(f64::INFINITY, f64::min);
+                let lambda = match (lo_lam.is_finite(), hi_lam.is_finite()) {
+                    (true, true) => 0.5 * (lo_lam + hi_lam),
+                    (true, false) => lo_lam,
+                    (false, true) => hi_lam,
+                    (false, false) => 0.0,
+                };
+                return Ok((w, lambda));
             }
-            a[ii][m - 1] = 1.0;
-            a[m - 1][ii] = 1.0;
-            b[ii] = muf[i]
-                - (0..n)
-                    .filter(|&j| state[j] != 0)
-                    .map(|j| gam * cf[i][j] * if state[j] < 0 { lf[j] } else { uf[j] })
-                    .sum::<f64>();
-        }
-        b[m - 1] = 1.0 - fixed_sum;
-        let sol = solve_linear_generic::<f64>(&a, &b)?;
-        let mut w = vec![0.0; n];
-        for i in 0..n {
-            w[i] = if state[i] < 0 {
-                lf[i]
-            } else if state[i] > 0 {
-                uf[i]
-            } else {
-                0.0
-            };
-        }
-        for (ii, &i) in free.iter().enumerate() {
-            w[i] = sol[ii];
-        }
-        Ok((w, sol[m - 1]))
-    };
-    for _ in 0..(4 * n + 16) {
-        let (w, lambda) = solve_primal(&state)?;
-        let fixed_sum = (0..n).filter(|&i| state[i] != 0).map(|i| w[i]).sum::<f64>();
-        if state.iter().all(|z| *z != 0) && (fixed_sum - 1.0).abs() > 1e-10 {
-            // An all-active partition can only be feasible when the bounds
-            // themselves sum to one.  Release one bound and re-solve the
-            // equality KKT system instead of returning an infeasible budget.
-            let want_upper = fixed_sum > 1.0;
-            if let Some(i) =
-                (0..n).find(|&i| (want_upper && state[i] > 0) || (!want_upper && state[i] < 0))
-            {
-                state[i] = 0;
-                continue;
+            let m = free.len() + 1;
+            let mut a = vec![vec![0.0; m]; m];
+            let mut b = vec![0.0; m];
+            let fixed_sum = (0..n)
+                .filter(|&i| state[i] != 0)
+                .map(|i| if state[i] < 0 { lf[i] } else { uf[i] })
+                .sum::<f64>();
+            for (ii, &i) in free.iter().enumerate() {
+                for (jj, &j) in free.iter().enumerate() {
+                    a[ii][jj] = gam * cf[i][j];
+                }
+                a[ii][m - 1] = 1.0;
+                a[m - 1][ii] = 1.0;
+                b[ii] = muf[i]
+                    - (0..n)
+                        .filter(|&j| state[j] != 0)
+                        .map(|j| gam * cf[i][j] * if state[j] < 0 { lf[j] } else { uf[j] })
+                        .sum::<f64>();
             }
-        }
-        let mut worst: Option<(usize, f64)> = None;
-        for i in 0..n {
-            if state[i] == 0 {
-                let v = if w[i] < lf[i] - 1e-11 {
-                    lf[i] - w[i]
-                } else if w[i] > uf[i] + 1e-11 {
-                    w[i] - uf[i]
+            b[m - 1] = 1.0 - fixed_sum;
+            let sol = solve_linear_generic::<f64>(&a, &b)?;
+            let mut w = vec![0.0; n];
+            for i in 0..n {
+                w[i] = if state[i] < 0 {
+                    lf[i]
+                } else if state[i] > 0 {
+                    uf[i]
                 } else {
                     0.0
                 };
-                if v > 0.0 && worst.as_ref().is_none_or(|(_, x)| v > *x) {
-                    worst = Some((i, v));
+            }
+            for (ii, &i) in free.iter().enumerate() {
+                w[i] = sol[ii];
+            }
+            Ok((w, sol[m - 1]))
+        };
+        for _ in 0..(4 * n + 16) {
+            let (w, lambda) = solve_primal(&state)?;
+            let fixed_sum = (0..n).filter(|&i| state[i] != 0).map(|i| w[i]).sum::<f64>();
+            if state.iter().all(|z| *z != 0) && (fixed_sum - 1.0).abs() > 1e-10 {
+                // An all-active partition can only be feasible when the bounds
+                // themselves sum to one.  Release one bound and re-solve the
+                // equality KKT system instead of returning an infeasible budget.
+                let want_upper = fixed_sum > 1.0;
+                if let Some(i) =
+                    (0..n).find(|&i| (want_upper && state[i] > 0) || (!want_upper && state[i] < 0))
+                {
+                    state[i] = 0;
+                    continue;
                 }
             }
-        }
-        if let Some((i, _)) = worst {
-            state[i] = if w[i] < lf[i] { -1 } else { 1 };
-            continue;
-        }
-        // Release an incorrectly active bound using the KKT multiplier.
-        let mut release: Option<(usize, f64)> = None;
-        for i in 0..n {
-            if state[i] == 0 {
+            let mut worst: Option<(usize, f64)> = None;
+            for i in 0..n {
+                if state[i] == 0 {
+                    let v = if w[i] < lf[i] - 1e-11 {
+                        lf[i] - w[i]
+                    } else if w[i] > uf[i] + 1e-11 {
+                        w[i] - uf[i]
+                    } else {
+                        0.0
+                    };
+                    if v > 0.0 && worst.as_ref().is_none_or(|(_, x)| v > *x) {
+                        worst = Some((i, v));
+                    }
+                }
+            }
+            if let Some((i, _)) = worst {
+                state[i] = if w[i] < lf[i] { -1 } else { 1 };
                 continue;
             }
-            let grad = gam * (0..n).map(|j| cf[i][j] * w[j]).sum::<f64>() - muf[i] + lambda;
-            let violation = if state[i] < 0 {
-                (-grad).max(0.0)
+            // Release an incorrectly active bound using the KKT multiplier.
+            let mut release: Option<(usize, f64)> = None;
+            for i in 0..n {
+                if state[i] == 0 {
+                    continue;
+                }
+                let grad = gam * (0..n).map(|j| cf[i][j] * w[j]).sum::<f64>() - muf[i] + lambda;
+                let violation = if state[i] < 0 {
+                    (-grad).max(0.0)
+                } else {
+                    grad.max(0.0)
+                };
+                if violation > 1e-10 && release.is_none_or(|(_, x)| violation > x) {
+                    release = Some((i, violation));
+                }
+            }
+            if let Some((i, _)) = release {
+                state[i] = 0;
+                continue;
+            }
+            break;
+        }
+        let free = (0..n).filter(|&i| state[i] == 0).collect::<Vec<_>>();
+        let mut w = vec![T::zero(); n];
+        let fixed = (0..n).filter(|&i| state[i] != 0).fold(T::zero(), |a, i| {
+            a + if state[i] < 0 {
+                s.lower_bounds[i]
             } else {
-                grad.max(0.0)
-            };
-            if violation > 1e-10 && release.is_none_or(|(_, x)| violation > x) {
-                release = Some((i, violation));
+                s.upper_bounds[i]
+            }
+        });
+        for i in 0..n {
+            if state[i] < 0 {
+                w[i] = s.lower_bounds[i];
+            } else if state[i] > 0 {
+                w[i] = s.upper_bounds[i];
             }
         }
-        if let Some((i, _)) = release {
-            state[i] = 0;
-            continue;
+        if free.is_empty() {
+            if w.iter().any(|x| !x.all_lanes_finite()) {
+                return Err(AllocationError::SingularCovariance);
+            }
+            return Ok(w);
         }
-        break;
-    }
-    let free = (0..n).filter(|&i| state[i] == 0).collect::<Vec<_>>();
-    let mut w = vec![T::zero(); n];
-    let fixed = (0..n).filter(|&i| state[i] != 0).fold(T::zero(), |a, i| {
-        a + if state[i] < 0 {
-            s.lower_bounds[i]
-        } else {
-            s.upper_bounds[i]
+        if free.len() == 1 {
+            w[free[0]] = T::one() - fixed;
+            if w.iter().any(|x| !x.all_lanes_finite()) {
+                return Err(AllocationError::SingularCovariance);
+            }
+            return Ok(w);
         }
-    });
-    for i in 0..n {
-        if state[i] < 0 {
-            w[i] = s.lower_bounds[i];
-        } else if state[i] > 0 {
-            w[i] = s.upper_bounds[i];
+        let m = free.len() + 1;
+        let mut a = vec![vec![T::zero(); m]; m];
+        let mut b = vec![T::zero(); m];
+        for (ii, &i) in free.iter().enumerate() {
+            for (jj, &j) in free.iter().enumerate() {
+                a[ii][jj] = s.risk_aversion * s.covariance[i][j];
+            }
+            a[ii][m - 1] = T::one();
+            a[m - 1][ii] = T::one();
+            b[ii] = s.expected_returns[i]
+                - (0..n)
+                    .filter(|&j| state[j] != 0)
+                    .map(|j| s.risk_aversion * s.covariance[i][j] * w[j])
+                    .fold(T::zero(), |x, y| x + y);
         }
-    }
-    if free.is_empty() {
-        return Ok(w);
-    }
-    if free.len() == 1 {
-        w[free[0]] = T::one() - fixed;
-        return Ok(w);
-    }
-    let m = free.len() + 1;
-    let mut a = vec![vec![T::zero(); m]; m];
-    let mut b = vec![T::zero(); m];
-    for (ii, &i) in free.iter().enumerate() {
-        for (jj, &j) in free.iter().enumerate() {
-            a[ii][jj] = s.risk_aversion * s.covariance[i][j];
+        b[m - 1] = T::one() - fixed;
+        let sol = solve_linear_generic(&a, &b)?;
+        for (ii, &i) in free.iter().enumerate() {
+            w[i] = sol[ii];
         }
-        a[ii][m - 1] = T::one();
-        a[m - 1][ii] = T::one();
-        b[ii] = s.expected_returns[i]
-            - (0..n)
-                .filter(|&j| state[j] != 0)
-                .map(|j| s.risk_aversion * s.covariance[i][j] * w[j])
-                .fold(T::zero(), |x, y| x + y);
-    }
-    b[m - 1] = T::one() - fixed;
-    let sol = solve_linear_generic(&a, &b)?;
-    for (ii, &i) in free.iter().enumerate() {
-        w[i] = sol[ii];
-    }
-    Ok(w)
+        if w.iter().any(|x| !x.all_lanes_finite()) {
+            return Err(AllocationError::SingularCovariance);
+        }
+        Ok(w)
+    })
 }
 
 pub fn box_constrained_markowitz_weights<T: Real>(s: &BoxConstrainedMarkowitzSpec<T>) -> Vec<T> {
@@ -435,17 +441,26 @@ pub fn long_only_markowitz_weights<T: Real>(
 pub fn try_markowitz_minimum_variance_weights<T: Real>(
     cov: &[Vec<T>],
 ) -> Result<Vec<T>, AllocationError> {
-    let n = cov.len();
-    if n == 0 || cov.iter().any(|r| r.len() != n) {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    let ones = vec![T::one(); n];
-    let x = solve_linear_generic(cov, &ones)?;
-    let z = x.iter().fold(T::zero(), |a, b| a + *b);
-    if !z.val().is_finite() || z.val().abs() <= 1e-14 {
-        return Err(AllocationError::SingularCovariance);
-    }
-    Ok(x.into_iter().map(|x| x / z).collect())
+    TapeScope::rollback_on_err(|| {
+        let n = cov.len();
+        if n == 0
+            || cov.iter().any(|r| r.len() != n)
+            || cov.iter().flatten().any(|x| !x.all_lanes_finite())
+        {
+            return Err(AllocationError::InvalidDimensions);
+        }
+        let ones = vec![T::one(); n];
+        let x = solve_linear_generic(cov, &ones)?;
+        let z = x.iter().fold(T::zero(), |a, b| a + *b);
+        if !z.all_lanes_finite() || z.val().abs() <= 1e-14 {
+            return Err(AllocationError::SingularCovariance);
+        }
+        let weights: Vec<T> = x.into_iter().map(|x| x / z).collect();
+        if weights.iter().any(|w| !w.all_lanes_finite()) {
+            return Err(AllocationError::SingularCovariance);
+        }
+        Ok(weights)
+    })
 }
 
 pub fn markowitz_minimum_variance_weights<T: Real>(cov: &[Vec<T>]) -> Vec<T> {
@@ -456,16 +471,27 @@ pub fn try_markowitz_tangency_weights<T: Real>(
     cov: &[Vec<T>],
     excess: &[T],
 ) -> Result<Vec<T>, AllocationError> {
-    let n = cov.len();
-    if n == 0 || excess.len() != n || cov.iter().any(|r| r.len() != n) {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    let x = solve_linear_generic(cov, excess)?;
-    let z = x.iter().fold(T::zero(), |a, b| a + *b);
-    if !z.val().is_finite() || z.val().abs() <= 1e-14 {
-        return Err(AllocationError::SingularCovariance);
-    }
-    Ok(x.into_iter().map(|x| x / z).collect())
+    TapeScope::rollback_on_err(|| {
+        let n = cov.len();
+        if n == 0
+            || excess.len() != n
+            || cov.iter().any(|r| r.len() != n)
+            || cov.iter().flatten().any(|x| !x.all_lanes_finite())
+            || excess.iter().any(|x| !x.all_lanes_finite())
+        {
+            return Err(AllocationError::InvalidDimensions);
+        }
+        let x = solve_linear_generic(cov, excess)?;
+        let z = x.iter().fold(T::zero(), |a, b| a + *b);
+        if !z.all_lanes_finite() || z.val().abs() <= 1e-14 {
+            return Err(AllocationError::SingularCovariance);
+        }
+        let weights: Vec<T> = x.into_iter().map(|x| x / z).collect();
+        if weights.iter().any(|w| !w.all_lanes_finite()) {
+            return Err(AllocationError::SingularCovariance);
+        }
+        Ok(weights)
+    })
 }
 
 pub fn markowitz_tangency_weights<T: Real>(cov: &[Vec<T>], excess: &[T]) -> Vec<T> {
@@ -486,82 +512,117 @@ pub struct RobustMarkowitzSpec<T: Real> {
 pub fn try_robust_markowitz_weights<T: Real>(
     s: &RobustMarkowitzSpec<T>,
 ) -> Result<Vec<T>, AllocationError> {
-    let n = s.expected_returns.len();
-    // Validate shapes before indexing in the fixed-point loop, and require
-    // a non-negative radius for the adversarial covariance adjustment.
-    if n == 0
-        || s.covariance.len() != n
-        || s.covariance.iter().any(|r| r.len() != n)
-        || s.return_uncertainty_cov.len() != n
-        || s.return_uncertainty_cov.iter().any(|r| r.len() != n)
-        || s.lower_bounds.len() != n
-        || s.upper_bounds.len() != n
-        || !s.risk_aversion.val().is_finite()
-        || s.risk_aversion.val() <= 0.0
-        || !s.uncertainty_radius.val().is_finite()
-        || s.uncertainty_radius.val() < 0.0
-        || s.expected_returns
-            .iter()
-            .chain(s.lower_bounds.iter())
-            .chain(s.upper_bounds.iter())
-            .any(|x| !x.val().is_finite())
-        || s.covariance
-            .iter()
-            .chain(s.return_uncertainty_cov.iter())
-            .flat_map(|r| r.iter())
-            .any(|x| !x.val().is_finite())
-    {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    let mut cov = s.covariance.clone();
-    let mut w = try_box_constrained_markowitz_weights(&BoxConstrainedMarkowitzSpec {
-        covariance: cov.clone(),
-        expected_returns: s.expected_returns.clone(),
-        risk_aversion: s.risk_aversion,
-        lower_bounds: s.lower_bounds.clone(),
-        upper_bounds: s.upper_bounds.clone(),
-    })?;
-    for iter in 0..32 {
-        let mut ow = T::zero();
-        for i in 0..n {
-            for j in 0..n {
-                ow += w[i] * s.return_uncertainty_cov[i][j] * w[j];
-            }
+    TapeScope::rollback_on_err(|| {
+        let n = s.expected_returns.len();
+        // Validate shapes before indexing in the fixed-point loop, and require
+        // a non-negative radius for the adversarial covariance adjustment.
+        if n == 0
+            || s.covariance.len() != n
+            || s.covariance.iter().any(|r| r.len() != n)
+            || s.return_uncertainty_cov.len() != n
+            || s.return_uncertainty_cov.iter().any(|r| r.len() != n)
+            || s.lower_bounds.len() != n
+            || s.upper_bounds.len() != n
+            || !s.risk_aversion.all_lanes_finite()
+            || s.risk_aversion.val() <= 0.0
+            || !s.uncertainty_radius.all_lanes_finite()
+            || s.uncertainty_radius.val() < 0.0
+            || s.expected_returns
+                .iter()
+                .chain(s.lower_bounds.iter())
+                .chain(s.upper_bounds.iter())
+                .any(|x| !x.all_lanes_finite())
+            || s.covariance
+                .iter()
+                .chain(s.return_uncertainty_cov.iter())
+                .flat_map(|r| r.iter())
+                .any(|x| !x.all_lanes_finite())
+        {
+            return Err(AllocationError::InvalidDimensions);
         }
-        let scale = s.uncertainty_radius / (ow + T::from_f64(1e-16)).sqrt();
-        for i in 0..n {
-            for j in 0..n {
-                cov[i][j] = s.covariance[i][j]
-                    + scale * s.return_uncertainty_cov[i][j]
-                        / s.risk_aversion.max_val(T::from_f64(1e-12));
-            }
-        }
-        let nw = try_box_constrained_markowitz_weights(&BoxConstrainedMarkowitzSpec {
+        let mut cov = s.covariance.clone();
+        let mut w = try_box_constrained_markowitz_weights(&BoxConstrainedMarkowitzSpec {
             covariance: cov.clone(),
             expected_returns: s.expected_returns.clone(),
             risk_aversion: s.risk_aversion,
             lower_bounds: s.lower_bounds.clone(),
             upper_bounds: s.upper_bounds.clone(),
         })?;
-        if iter >= 16
-            && nw
-                .iter()
-                .zip(&w)
-                .all(|(a, b)| (a.val() - b.val()).abs() < 1e-14)
-        {
+        for iter in 0..32 {
+            let mut ow = T::zero();
+            for i in 0..n {
+                for j in 0..n {
+                    ow += w[i] * s.return_uncertainty_cov[i][j] * w[j];
+                }
+            }
+            let scale = s.uncertainty_radius / (ow + T::from_f64(1e-16)).sqrt();
+            for i in 0..n {
+                for j in 0..n {
+                    cov[i][j] = s.covariance[i][j]
+                        + scale * s.return_uncertainty_cov[i][j]
+                            / s.risk_aversion.max_val(T::from_f64(1e-12));
+                }
+            }
+            let nw = try_box_constrained_markowitz_weights(&BoxConstrainedMarkowitzSpec {
+                covariance: cov.clone(),
+                expected_returns: s.expected_returns.clone(),
+                risk_aversion: s.risk_aversion,
+                lower_bounds: s.lower_bounds.clone(),
+                upper_bounds: s.upper_bounds.clone(),
+            })?;
+            if iter >= 16
+                && nw
+                    .iter()
+                    .zip(&w)
+                    .all(|(a, b)| (a.val() - b.val()).abs() < 1e-14)
+            {
+                w = nw;
+                break;
+            }
             w = nw;
-            break;
         }
-        w = nw;
-    }
-    Ok(w)
+        if w.iter().any(|x| !x.all_lanes_finite()) {
+            return Err(AllocationError::SingularCovariance);
+        }
+        Ok(w)
+    })
 }
 
 pub fn robust_markowitz_weights<T: Real>(s: &RobustMarkowitzSpec<T>) -> Vec<T> {
     try_robust_markowitz_weights(s).expect("valid robust Markowitz inputs")
 }
 
-fn ccd(c: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
+fn is_spd_cholesky(c: &[Vec<f64>]) -> bool {
+    let n = c.len();
+    let max_diag = (0..n).map(|i| c[i][i].abs()).fold(0.0_f64, f64::max);
+    if !max_diag.is_finite() || max_diag <= 0.0 {
+        return false;
+    }
+    let tol = 16.0 * f64::EPSILON * (n as f64);
+    let mut l = vec![vec![0.0_f64; n]; n];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = c[i][j] / max_diag;
+            for k in 0..j {
+                sum -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= tol {
+                    return false;
+                }
+                l[i][i] = sum.sqrt();
+            } else {
+                l[i][j] = sum / l[j][j];
+                if !l[i][j].is_finite() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn ccd(c: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, AllocationError> {
     let n = b.len();
     let mut y = b.iter().map(|x| x.sqrt()).collect::<Vec<_>>();
     for _ in 0..5000 {
@@ -571,8 +632,15 @@ fn ccd(c: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
                 .filter(|&j| j != i)
                 .map(|j| c[i][j] * y[j])
                 .sum::<f64>();
-            let disc = off * off + 4. * c[i][i].max(1e-14) * b[i];
-            let ny = (-off + disc.sqrt()) / (2. * c[i][i].max(1e-14));
+            let diag = c[i][i];
+            let disc = off * off + 4.0 * diag * b[i];
+            if !disc.is_finite() || disc < 0.0 || diag <= 0.0 {
+                return Err(AllocationError::SingularCovariance);
+            }
+            let ny = (-off + disc.sqrt()) / (2.0 * diag);
+            if !ny.is_finite() || ny <= 0.0 {
+                return Err(AllocationError::SingularCovariance);
+            }
             max = max.max((ny - y[i]).abs());
             y[i] = ny;
         }
@@ -580,10 +648,14 @@ fn ccd(c: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
             break;
         }
     }
-    for _ in 0..5 {
+    for _ in 0..8 {
         let f = (0..n)
             .map(|i| (0..n).map(|j| c[i][j] * y[j]).sum::<f64>() - b[i] / y[i])
             .collect::<Vec<_>>();
+        let converged = (0..n).all(|i| f[i].abs() <= 1e-13 * (1.0 + (b[i] / y[i]).abs()));
+        if converged {
+            break;
+        }
         let h = (0..n)
             .map(|i| {
                 (0..n)
@@ -597,99 +669,125 @@ fn ccd(c: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
                     .collect()
             })
             .collect::<Vec<Vec<_>>>();
-        let d = solve_linear_generic::<f64>(&h, &f).expect("risk-budgeting Hessian is SPD");
+        let d = solve_linear_generic::<f64>(&h, &f)?;
+        let mut alpha = 1.0_f64;
+        while alpha > 1e-8 && (0..n).any(|i| y[i] - alpha * d[i] <= 0.0) {
+            alpha *= 0.5;
+        }
+        if (0..n).any(|i| y[i] - alpha * d[i] <= 0.0) {
+            return Err(AllocationError::SingularCovariance);
+        }
         for i in 0..n {
-            y[i] -= d[i];
+            y[i] -= alpha * d[i];
         }
     }
-    y
+    if y.iter().any(|x| !x.is_finite() || *x <= 0.0) {
+        return Err(AllocationError::SingularCovariance);
+    }
+    let residual_ok = (0..n).all(|i| {
+        let res = (0..n).map(|j| c[i][j] * y[j]).sum::<f64>() - b[i] / y[i];
+        res.is_finite() && res.abs() <= 1e-10 * (1.0 + (b[i] / y[i]).abs())
+    });
+    if !residual_ok {
+        return Err(AllocationError::SingularCovariance);
+    }
+    Ok(y)
 }
 
 pub fn try_risk_budgeting_weights<T: Real>(
     cov: &[Vec<T>],
     budgets: &[T],
 ) -> Result<Vec<T>, AllocationError> {
-    let n = cov.len();
-    if n == 0
-        || budgets.len() != n
-        || cov.iter().any(|r| r.len() != n)
-        || budgets
-            .iter()
-            .any(|x| !x.val().is_finite() || x.val() <= 0.0)
-        || cov
-            .iter()
-            .flat_map(|r| r.iter())
-            .any(|x| !x.val().is_finite())
-    {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    // Risk budgeting is defined for a symmetric positive-definite covariance
-    // matrix.  Without this guard the coordinate descent below can generate
-    // NaNs (negative diagonal or an asymmetric input) and those NaNs used to
-    // leak out as apparently valid weights.
-    for i in 0..n {
-        if cov[i][i].val() <= 0.0 {
-            return Err(AllocationError::SingularCovariance);
+    TapeScope::rollback_on_err(|| {
+        let n = cov.len();
+        if n == 0
+            || budgets.len() != n
+            || cov.iter().any(|r| r.len() != n)
+            || budgets
+                .iter()
+                .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
+            || cov
+                .iter()
+                .flat_map(|r| r.iter())
+                .any(|x| !x.all_lanes_finite())
+        {
+            return Err(AllocationError::InvalidDimensions);
         }
-        for j in (i + 1)..n {
-            if (cov[i][j].val() - cov[j][i].val()).abs() > 1e-10 {
-                return Err(AllocationError::InvalidDimensions);
+        // Risk budgeting requires a symmetric positive-definite covariance matrix.
+        let max_diag = (0..n)
+            .map(|i| cov[i][i].val().abs())
+            .fold(0.0_f64, f64::max);
+        let sym_tol = 1e-10 * max_diag.max(1.0);
+        for i in 0..n {
+            if cov[i][i].val() <= 0.0 {
+                return Err(AllocationError::SingularCovariance);
+            }
+            for j in (i + 1)..n {
+                if (cov[i][j].val() - cov[j][i].val()).abs() > sym_tol {
+                    return Err(AllocationError::InvalidDimensions);
+                }
             }
         }
-    }
-    let sum = budgets.iter().map(|x| x.val()).sum::<f64>().max(1e-14);
-    let b = budgets.iter().map(|x| x.val() / sum).collect::<Vec<_>>();
-    let cf = cov
-        .iter()
-        .map(|r| r.iter().map(|x| x.val()).collect())
-        .collect::<Vec<Vec<_>>>();
-    let y = ccd(&cf, &b);
-    if y.iter().any(|x| !x.is_finite() || *x <= 0.0) {
-        return Err(AllocationError::SingularCovariance);
-    }
-    let h = (0..n)
-        .map(|i| {
-            (0..n)
-                .map(|j| {
-                    if i == j {
-                        cf[i][j] + b[i] / (y[i] * y[i])
+        let mut cf = vec![vec![0.0_f64; n]; n];
+        for i in 0..n {
+            cf[i][i] = cov[i][i].val() / max_diag;
+            for j in (i + 1)..n {
+                let avg = 0.5 * (cov[i][j].val() / max_diag + cov[j][i].val() / max_diag);
+                cf[i][j] = avg;
+                cf[j][i] = avg;
+            }
+        }
+        if !is_spd_cholesky(&cf) {
+            return Err(AllocationError::SingularCovariance);
+        }
+        let sum = budgets.iter().map(|x| x.val()).sum::<f64>();
+        if !sum.is_finite() || sum <= 0.0 {
+            return Err(AllocationError::InvalidDimensions);
+        }
+        let b = budgets.iter().map(|x| x.val() / sum).collect::<Vec<_>>();
+        let y = ccd(&cf, &b)?;
+
+        // Lift primal y* into T via 2 full generic Newton-IFT steps on
+        // F(y, Sigma / c, b) = (Sigma / c) y - b / y = 0 with primal constant c = max_diag,
+        // preserving exact scale invariance and 1st/2nd-order AD derivatives across 1e-300..1e300.
+        let budget_sum_t = budgets.iter().fold(T::zero(), |a, x| a + *x);
+        let b_t: Vec<T> = budgets.iter().map(|&x| x / budget_sum_t).collect();
+        let cov_norm: Vec<Vec<T>> = cov
+            .iter()
+            .map(|row| row.iter().map(|&v| v / max_diag).collect())
+            .collect();
+        let mut yt: Vec<T> = y.into_iter().map(T::from_f64).collect();
+        let mut f_t = vec![T::zero(); n];
+        let mut h_t = vec![vec![T::zero(); n]; n];
+        for _ in 0..2 {
+            for i in 0..n {
+                let mut cy_i = T::zero();
+                for j in 0..n {
+                    let cij = cov_norm[i][j];
+                    cy_i += cij * yt[j];
+                    h_t[i][j] = if i == j {
+                        cij + b_t[i] / (yt[i] * yt[i])
                     } else {
-                        cf[i][j]
-                    }
-                })
-                .collect()
-        })
-        .collect::<Vec<Vec<_>>>();
-    let inv = (0..n)
-        .map(|i| {
-            solve_linear_generic::<f64>(
-                &h,
-                &(0..n)
-                    .map(|j| if i == j { 1. } else { 0. })
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let budget_sum_t = budgets.iter().fold(T::zero(), |a, x| a + *x);
-    let mut yt = vec![T::zero(); n];
-    for i in 0..n {
-        let d = (0..n)
-            .map(|j| {
-                T::from_f64(-inv[j][i])
-                    * (((0..n)
-                        .map(|k| cov[j][k] * y[k])
-                        .fold(T::zero(), |a, x| a + x)
-                        - budgets[j] / budget_sum_t / y[j])
-                        - T::from_f64((0..n).map(|k| cf[j][k] * y[k]).sum::<f64>() - b[j] / y[j]))
-            })
-            .fold(T::zero(), |a, x| a + x);
-        yt[i] = T::from_f64(y[i]) + d;
-    }
-    let z = yt.iter().fold(T::zero(), |a, x| a + *x);
-    if !z.val().is_finite() || z.val().abs() <= 1e-14 {
-        return Err(AllocationError::SingularCovariance);
-    }
-    Ok(yt.into_iter().map(|x| x / z).collect())
+                        cij
+                    };
+                }
+                f_t[i] = cy_i - b_t[i] / yt[i];
+            }
+            let delta = solve_linear_generic::<T>(&h_t, &f_t)?;
+            for i in 0..n {
+                yt[i] -= delta[i];
+            }
+        }
+        let z = yt.iter().fold(T::zero(), |a, x| a + *x);
+        if !z.all_lanes_finite() || z.val().abs() <= 1e-14 {
+            return Err(AllocationError::SingularCovariance);
+        }
+        let weights: Vec<T> = yt.into_iter().map(|x| x / z).collect();
+        if weights.iter().any(|w| !w.all_lanes_finite()) {
+            return Err(AllocationError::SingularCovariance);
+        }
+        Ok(weights)
+    })
 }
 
 pub fn risk_budgeting_weights<T: Real>(cov: &[Vec<T>], budgets: &[T]) -> Vec<T> {
@@ -942,133 +1040,142 @@ fn project_capped_simplex<T: Real>(
 pub fn try_mean_cvar_weights<T: Real>(
     s: &MeanCvarSpec<T>,
 ) -> Result<MeanCvarResult<T>, AllocationError> {
-    let n = s.expected_returns.len();
-    let m_scen = s.scenario_returns.len();
-    if n == 0
-        || m_scen == 0
-        || s.scenario_returns.iter().any(|r| r.len() != n)
-        || s.lower_bounds.len() != n
-        || s.upper_bounds.len() != n
-        || !(0.5..1.0).contains(&s.confidence)
-        || !s.risk_aversion.val().is_finite()
-        || s.risk_aversion.val() < 0.0
-        || !s.smoothing_eps.is_finite()
-        || s.smoothing_eps < 0.0
-        || s.scenario_returns
-            .iter()
-            .flat_map(|r| r.iter())
-            .chain(s.expected_returns.iter())
-            .chain(s.lower_bounds.iter())
-            .chain(s.upper_bounds.iter())
-            .any(|x| !x.val().is_finite())
-    {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    let eps = T::from_f64(s.smoothing_eps.max(1e-5));
-    let tail_mass = T::from_f64(((1.0 - s.confidence) * m_scen as f64).max(1e-12));
-    let idx = ((s.confidence * m_scen as f64).floor() as usize).min(m_scen - 1);
-    let init_guess: Vec<T> = (0..n).map(|_| T::from_f64(1.0 / n as f64)).collect();
-    let mut w = project_capped_simplex(&init_guess, &s.lower_bounds, &s.upper_bounds)?;
-    let solve_zeta = |weights: &[T]| -> (T, Vec<T>) {
-        let losses: Vec<T> = s
-            .scenario_returns
-            .iter()
-            .map(|r| {
-                -r.iter()
-                    .zip(weights)
-                    .map(|(x, y)| *x * *y)
-                    .fold(T::zero(), |a, z| a + z)
-            })
-            .collect();
-        let mut sorted = losses.clone();
-        sorted.sort_by(|a, b| a.val().total_cmp(&b.val()));
-        let mut zeta = sorted[idx];
-        for _ in 0..4 {
-            let mut f = -tail_mass;
-            let mut df = T::zero();
-            for &l in &losses {
-                let u = l - zeta;
-                let rad = (u * u + eps * eps).sqrt();
-                f += (T::one() + u / rad) * 0.5;
-                df += eps * eps / (rad * rad * rad) * 0.5;
+    TapeScope::rollback_on_err(|| {
+        let n = s.expected_returns.len();
+        let m_scen = s.scenario_returns.len();
+        if n == 0
+            || m_scen == 0
+            || s.scenario_returns.iter().any(|r| r.len() != n)
+            || s.lower_bounds.len() != n
+            || s.upper_bounds.len() != n
+            || !(0.5..1.0).contains(&s.confidence)
+            || !s.risk_aversion.all_lanes_finite()
+            || s.risk_aversion.val() < 0.0
+            || !s.smoothing_eps.is_finite()
+            || s.smoothing_eps < 0.0
+            || s.scenario_returns
+                .iter()
+                .flat_map(|r| r.iter())
+                .chain(s.expected_returns.iter())
+                .chain(s.lower_bounds.iter())
+                .chain(s.upper_bounds.iter())
+                .any(|x| !x.all_lanes_finite())
+        {
+            return Err(AllocationError::InvalidDimensions);
+        }
+        let eps = T::from_f64(s.smoothing_eps.max(1e-5));
+        let tail_mass = T::from_f64(((1.0 - s.confidence) * m_scen as f64).max(1e-12));
+        let idx = ((s.confidence * m_scen as f64).floor() as usize).min(m_scen - 1);
+        let init_guess: Vec<T> = (0..n).map(|_| T::from_f64(1.0 / n as f64)).collect();
+        let mut w = project_capped_simplex(&init_guess, &s.lower_bounds, &s.upper_bounds)?;
+        let solve_zeta = |weights: &[T]| -> (T, Vec<T>) {
+            let losses: Vec<T> = s
+                .scenario_returns
+                .iter()
+                .map(|r| {
+                    -r.iter()
+                        .zip(weights)
+                        .map(|(x, y)| *x * *y)
+                        .fold(T::zero(), |a, z| a + z)
+                })
+                .collect();
+            let mut sorted = losses.clone();
+            sorted.sort_by(|a, b| a.val().total_cmp(&b.val()));
+            let mut zeta = sorted[idx];
+            for _ in 0..4 {
+                let mut f = -tail_mass;
+                let mut df = T::zero();
+                for &l in &losses {
+                    let u = l - zeta;
+                    let rad = (u * u + eps * eps).sqrt();
+                    f += (T::one() + u / rad) * 0.5;
+                    df += eps * eps / (rad * rad * rad) * 0.5;
+                }
+                zeta += f / df.max_val(T::from_f64(1e-12));
             }
-            zeta += f / df.max_val(T::from_f64(1e-12));
-        }
-        (zeta, losses)
-    };
-    let eval_obj = |weights: &[T]| -> T {
-        let (z, ls) = solve_zeta(weights);
-        let mut h_sum = T::zero();
-        for &l in &ls {
-            let u = l - z;
-            h_sum += (u + (u * u + eps * eps).sqrt()) * 0.5;
-        }
-        let cv = z + h_sum / tail_mass;
-        let mu = s
-            .expected_returns
-            .iter()
-            .zip(weights)
-            .map(|(a, b)| *a * *b)
-            .fold(T::zero(), |a, x| a + x);
-        -mu + s.risk_aversion * cv
-    };
-    for _ in 0..32 {
-        let (zeta, losses) = solve_zeta(&w);
-        let mut dphi_over_tm = vec![T::zero(); m_scen];
-        let mut h_sum = T::zero();
-        for m in 0..m_scen {
-            let u = losses[m] - zeta;
-            let rad = (u * u + eps * eps).sqrt();
-            dphi_over_tm[m] = (T::one() + u / rad) * (T::from_f64(0.5) / tail_mass);
-            h_sum += (u + rad) * T::from_f64(0.5);
-        }
-        let mut grad = vec![T::zero(); n];
-        let mut g_norm2 = 0.0;
-        for i in 0..n {
-            let mut tail_g = T::zero();
+            (zeta, losses)
+        };
+        let eval_obj = |weights: &[T]| -> T {
+            let (z, ls) = solve_zeta(weights);
+            let mut h_sum = T::zero();
+            for &l in &ls {
+                let u = l - z;
+                h_sum += (u + (u * u + eps * eps).sqrt()) * 0.5;
+            }
+            let cv = z + h_sum / tail_mass;
+            let mu = s
+                .expected_returns
+                .iter()
+                .zip(weights)
+                .map(|(a, b)| *a * *b)
+                .fold(T::zero(), |a, x| a + x);
+            -mu + s.risk_aversion * cv
+        };
+        for _ in 0..32 {
+            let (zeta, losses) = solve_zeta(&w);
+            let mut dphi_over_tm = vec![T::zero(); m_scen];
+            let mut h_sum = T::zero();
             for m in 0..m_scen {
-                tail_g -= dphi_over_tm[m] * s.scenario_returns[m][i];
+                let u = losses[m] - zeta;
+                let rad = (u * u + eps * eps).sqrt();
+                dphi_over_tm[m] = (T::one() + u / rad) * (T::from_f64(0.5) / tail_mass);
+                h_sum += (u + rad) * T::from_f64(0.5);
             }
-            grad[i] = -s.expected_returns[i] + s.risk_aversion * tail_g;
-            g_norm2 += grad[i].val() * grad[i].val();
+            let mut grad = vec![T::zero(); n];
+            let mut g_norm2 = 0.0;
+            for i in 0..n {
+                let mut tail_g = T::zero();
+                for m in 0..m_scen {
+                    tail_g -= dphi_over_tm[m] * s.scenario_returns[m][i];
+                }
+                grad[i] = -s.expected_returns[i] + s.risk_aversion * tail_g;
+                g_norm2 += grad[i].val() * grad[i].val();
+            }
+            let g_norm = g_norm2.sqrt().max(1e-12);
+            let mu = s
+                .expected_returns
+                .iter()
+                .zip(&w)
+                .map(|(a, b)| *a * *b)
+                .fold(T::zero(), |a, x| a + x);
+            let base_obj = (-mu + s.risk_aversion * (zeta + h_sum / tail_mass)).val();
+            let mut step = 0.5 / g_norm;
+            for _ in 0..6 {
+                let trial_in: Vec<T> = (0..n).map(|i| w[i] - grad[i] * step).collect();
+                let cand = project_capped_simplex(&trial_in, &s.lower_bounds, &s.upper_bounds)?;
+                if eval_obj(&cand).val() <= base_obj + 1e-12 {
+                    w = cand;
+                    break;
+                }
+                step *= 0.5;
+            }
         }
-        let g_norm = g_norm2.sqrt().max(1e-12);
-        let mu = s
+        let (zeta, losses) = solve_zeta(&w);
+        let mut smooth_hinge_sum = T::zero();
+        for &l in &losses {
+            let u = l - zeta;
+            smooth_hinge_sum += (u + (u * u + eps * eps).sqrt()) * 0.5;
+        }
+        let cvar = zeta + smooth_hinge_sum / tail_mass;
+        let er = s
             .expected_returns
             .iter()
             .zip(&w)
             .map(|(a, b)| *a * *b)
-            .fold(T::zero(), |a, x| a + x);
-        let base_obj = (-mu + s.risk_aversion * (zeta + h_sum / tail_mass)).val();
-        let mut step = 0.5 / g_norm;
-        for _ in 0..6 {
-            let trial_in: Vec<T> = (0..n).map(|i| w[i] - grad[i] * step).collect();
-            let cand = project_capped_simplex(&trial_in, &s.lower_bounds, &s.upper_bounds)?;
-            if eval_obj(&cand).val() <= base_obj + 1e-12 {
-                w = cand;
-                break;
-            }
-            step *= 0.5;
+            .fold(T::zero(), |a, z| a + z);
+        if w.iter().any(|x| !x.all_lanes_finite())
+            || !zeta.all_lanes_finite()
+            || !cvar.all_lanes_finite()
+            || !er.all_lanes_finite()
+        {
+            return Err(AllocationError::SingularCovariance);
         }
-    }
-    let (zeta, losses) = solve_zeta(&w);
-    let mut smooth_hinge_sum = T::zero();
-    for &l in &losses {
-        let u = l - zeta;
-        smooth_hinge_sum += (u + (u * u + eps * eps).sqrt()) * 0.5;
-    }
-    let cvar = zeta + smooth_hinge_sum / tail_mass;
-    let er = s
-        .expected_returns
-        .iter()
-        .zip(&w)
-        .map(|(a, b)| *a * *b)
-        .fold(T::zero(), |a, z| a + z);
-    Ok(MeanCvarResult {
-        weights: w,
-        var_threshold: zeta,
-        cvar,
-        expected_return: er,
+        Ok(MeanCvarResult {
+            weights: w,
+            var_threshold: zeta,
+            cvar,
+            expected_return: er,
+        })
     })
 }
 
@@ -1180,55 +1287,65 @@ pub struct KellyAllocationResult<T: Real> {
 pub fn try_kelly_fractional_allocation<T: Real>(
     s: &KellyAllocationSpec<T>,
 ) -> Result<KellyAllocationResult<T>, AllocationError> {
-    let n = s.expected_returns.len();
-    if n == 0
-        || s.expected_returns.iter().any(|x| !x.val().is_finite())
-        || s.covariance.len() != n
-        || s.covariance
+    TapeScope::rollback_on_err(|| {
+        let n = s.expected_returns.len();
+        if n == 0
+            || s.expected_returns.iter().any(|x| !x.all_lanes_finite())
+            || s.covariance.len() != n
+            || s.covariance
+                .iter()
+                .any(|r| r.len() != n || r.iter().any(|x| !x.all_lanes_finite()))
+            || !s.risk_free_rate.all_lanes_finite()
+            || !s.max_kelly_fraction.all_lanes_finite()
+            || !s.max_drawdown_limit.all_lanes_finite()
+            || !s.drawdown_tail_prob.all_lanes_finite()
+        {
+            return Err(AllocationError::InvalidDimensions);
+        }
+        let excess: Vec<T> = s
+            .expected_returns
             .iter()
-            .any(|r| r.len() != n || r.iter().any(|x| !x.val().is_finite()))
-        || !s.risk_free_rate.val().is_finite()
-        || !s.max_kelly_fraction.val().is_finite()
-        || !s.max_drawdown_limit.val().is_finite()
-        || !s.drawdown_tail_prob.val().is_finite()
-    {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    let excess: Vec<T> = s
-        .expected_returns
-        .iter()
-        .map(|&m| m - s.risk_free_rate)
-        .collect();
-    let w_full = solve_linear_generic(&s.covariance, &excess)?;
-    let mut sr2 = T::zero();
-    for i in 0..n {
-        sr2 += excess[i] * w_full[i];
-    }
-    let sr2_safe = sr2.max_val(T::from_f64(1e-12));
-    let d_max = s
-        .max_drawdown_limit
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.95));
-    let beta = s
-        .drawdown_tail_prob
-        .max_val(T::from_f64(1e-4))
-        .min_val(T::from_f64(0.99));
-    let neg_ln_one_minus_d = -(T::one() - d_max).ln();
-    let neg_ln_beta = -beta.ln();
-    let f_dd =
-        (neg_ln_one_minus_d * 2.0) / (neg_ln_beta + neg_ln_one_minus_d).max_val(T::from_f64(1e-12));
-    let f_eff = s.max_kelly_fraction.min_val(f_dd).max_val(T::zero());
-    let weights: Vec<T> = w_full.into_iter().map(|w| w * f_eff).collect();
-    let sum_w = weights.iter().copied().fold(T::zero(), |a, b| a + b);
-    let cash_weight = T::one() - sum_w;
-    let growth = s.risk_free_rate + f_eff * sr2_safe - f_eff * f_eff * sr2_safe * 0.5;
-    let vol = f_eff * sr2_safe.sqrt();
-    Ok(KellyAllocationResult {
-        weights,
-        cash_weight,
-        effective_kelly_fraction: f_eff,
-        expected_log_growth_rate: growth,
-        portfolio_volatility: vol,
+            .map(|&m| m - s.risk_free_rate)
+            .collect();
+        let w_full = solve_linear_generic(&s.covariance, &excess)?;
+        let mut sr2 = T::zero();
+        for i in 0..n {
+            sr2 += excess[i] * w_full[i];
+        }
+        let sr2_safe = sr2.max_val(T::from_f64(1e-12));
+        let d_max = s
+            .max_drawdown_limit
+            .max_val(T::from_f64(0.01))
+            .min_val(T::from_f64(0.95));
+        let beta = s
+            .drawdown_tail_prob
+            .max_val(T::from_f64(1e-4))
+            .min_val(T::from_f64(0.99));
+        let neg_ln_one_minus_d = -(T::one() - d_max).ln();
+        let neg_ln_beta = -beta.ln();
+        let f_dd = (neg_ln_one_minus_d * 2.0)
+            / (neg_ln_beta + neg_ln_one_minus_d).max_val(T::from_f64(1e-12));
+        let f_eff = s.max_kelly_fraction.min_val(f_dd).max_val(T::zero());
+        let weights: Vec<T> = w_full.into_iter().map(|w| w * f_eff).collect();
+        let sum_w = weights.iter().copied().fold(T::zero(), |a, b| a + b);
+        let cash_weight = T::one() - sum_w;
+        let growth = s.risk_free_rate + f_eff * sr2_safe - f_eff * f_eff * sr2_safe * 0.5;
+        let vol = f_eff * sr2_safe.sqrt();
+        if weights.iter().any(|x| !x.all_lanes_finite())
+            || !cash_weight.all_lanes_finite()
+            || !f_eff.all_lanes_finite()
+            || !growth.all_lanes_finite()
+            || !vol.all_lanes_finite()
+        {
+            return Err(AllocationError::SingularCovariance);
+        }
+        Ok(KellyAllocationResult {
+            weights,
+            cash_weight,
+            effective_kelly_fraction: f_eff,
+            expected_log_growth_rate: growth,
+            portfolio_volatility: vol,
+        })
     })
 }
 

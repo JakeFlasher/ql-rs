@@ -47,9 +47,15 @@ fn eval_copula_checked<T: Real, F: FnOnce(T, T) -> T>(
     param_check: Result<(), MathError>,
     eval: F,
 ) -> Result<T, MathError> {
-    check_unit_prob(u, v)?;
-    param_check?;
-    Ok(eval(u, v))
+    ql_ad::TapeScope::rollback_on_err(|| {
+        check_unit_prob(u, v)?;
+        param_check?;
+        let out = eval(u, v);
+        if !out.all_lanes_finite() {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        Ok(out)
+    })
 }
 
 #[inline]
@@ -140,7 +146,11 @@ impl<T: Real> AliMikhailHaqCopula<T> {
     }
 
     fn eval_unchecked(&self, u: T, v: T) -> T {
-        let denom = T::one() - self.theta * (T::one() - u) * (T::one() - v);
+        let denom = if self.theta.val() >= 0.0 {
+            (T::one() - self.theta) + self.theta * (u + v - u * v)
+        } else {
+            T::one() - self.theta * (T::one() - u) * (T::one() - v)
+        };
         if denom.val() <= 0.0 {
             T::zero()
         } else {
@@ -1251,10 +1261,17 @@ pub fn binomial_cdf<T: Real>(k: u64, n: u64, p: T) -> T {
     let a = (k + 1) as f64;
     let b = (n - k) as f64;
     let pv = p.val();
-    let Ok(ib) = try_incomplete_beta_f64(a, b, pv) else {
-        return T::from_f64(f64::NAN);
+    let val = if pv < (a + 1.0) / (a + b + 2.0) {
+        let Ok(ib) = try_incomplete_beta_f64(a, b, pv) else {
+            return T::from_f64(f64::NAN);
+        };
+        1.0 - ib
+    } else {
+        let Ok(cdf) = try_incomplete_beta_f64(b, a, 1.0 - pv) else {
+            return T::from_f64(f64::NAN);
+        };
+        cdf
     };
-    let val = 1.0 - ib;
     // Exact derivatives wrt p: d/dp [1 - I_p(a, b)] = -p^{a-1} (1 - p)^{b-1} / B(a, b)
     let log_deriv = libm::lgamma(a + b) - libm::lgamma(a) - libm::lgamma(b)
         + (a - 1.0) * pv.ln()
@@ -1297,15 +1314,39 @@ fn inv_tgamma_real(z: f64) -> f64 {
     }
 }
 
-fn digamma_integer(m: usize) -> f64 {
-    // Euler-Mascheroni constant gamma = -psi(1).
-    let euler_mascheroni = f64::from_bits(0x3fe2_788c_fc6f_b619);
-    let mut s = -euler_mascheroni;
-    for j in 1..m {
-        s += 1.0 / j as f64;
-    }
-    s
-}
+/// Even Taylor coefficients `c_{2m}` of `1 / Gamma(1 + mu)` for `gamma_2(mu)`.
+const INV_GAMMA_EVEN_COEFFS: [f64; 13] = [
+    1.0,
+    -6.558_780_715_202_539e-1,
+    1.665_386_113_822_914_8e-1,
+    -9.621_971_527_876_973e-3,
+    -1.165_167_591_859_065_2e-3,
+    1.280_502_823_881_162e-4,
+    -1.250_493_482_142_670_6e-6,
+    -2.056_338_416_977_607e-7,
+    5.002_007_644_469_223e-9,
+    1.043_426_711_691_100_5e-10,
+    -3.696_805_618_642_206e-12,
+    -2.058_326_053_566_506_6e-14,
+    1.226_778_628_238_260_8e-15,
+];
+
+/// Negated odd Taylor coefficients `-c_{2m+1}` of `1 / Gamma(1 + mu)` for `gamma_1(mu)`.
+const INV_GAMMA_NEG_ODD_COEFFS: [f64; 13] = [
+    -f64::from_bits(0x3fe2_788c_fc6f_b619),
+    4.200_263_503_409_524e-2,
+    4.219_773_455_554_433e-2,
+    -7.218_943_246_663_1e-3,
+    2.152_416_741_149_509_8e-4,
+    2.013_485_478_078_824e-5,
+    -1.133_027_231_981_696e-6,
+    -6.116_095_104_481_416e-9,
+    1.181_274_570_487_02e-9,
+    -7.782_263_439_905_071e-12,
+    -5.100_370_287_454_476e-13,
+    5.348_122_539_423_018e-15,
+    1.181_259_301_697_458_8e-16,
+];
 
 fn bessel_i_f64_impl(mut nu: f64, x: f64, exp_weighted: bool) -> Result<f64, MathError> {
     if !nu.is_finite() || x.is_nan() {
@@ -1405,55 +1446,83 @@ fn bessel_i_f64_impl(mut nu: f64, x: f64, exp_weighted: bool) -> Result<f64, Mat
     }
 }
 
-fn bessel_k_integer_f64_impl(n: usize, x: f64, exp_weighted: bool) -> Result<f64, MathError> {
-    let half = 0.5 * x;
-    let y = half * half;
+/// Temme (1975) cancellation-free small-`x` evaluation of `K_{|nu|}(x)` (or
+/// `e^{-x} K_{|nu|}(x)`) for `0 < x < 2` and any real order `anu = |nu| >= 0`.
+fn bessel_k_temme_small_x(anu: f64, x: f64, exp_weighted: bool) -> f64 {
+    // For x < 2 and |nu| > 250, e^{-2} K_{250}(2) > 10^{489} >> f64::MAX.
+    if anu > 250.0 {
+        return f64::INFINITY;
+    }
+    let n = (anu + 0.5).floor() as usize;
+    let mu = anu - n as f64;
+    let mu2 = mu * mu;
 
-    let mut sum1 = 0.0;
-    if n > 0 {
-        // (1/2) (x/2)^{-n} sum_{k=0}^{n-1} ((n - k - 1)! / k!) (-x^2 / 4)^k
-        let mut log_coeff = log_factorial_u64((n - 1) as u64);
-        let mut log_k_fact = 0.0;
-        let mut minus_y_pow = 1.0;
-        for k in 0..n {
-            if k > 0 {
-                log_k_fact += (k as f64).ln();
-                log_coeff -= ((n - k) as f64).ln();
-                minus_y_pow *= -y;
-            }
-            sum1 += (log_coeff - log_k_fact).exp() * minus_y_pow;
-        }
-        sum1 *= 0.5 * half.powi(-(n as i32));
+    let mut gamma2 = 0.0_f64;
+    for &c in INV_GAMMA_EVEN_COEFFS.iter().rev() {
+        gamma2 = gamma2 * mu2 + c;
+    }
+    let mut gamma1 = 0.0_f64;
+    for &c in INV_GAMMA_NEG_ODD_COEFFS.iter().rev() {
+        gamma1 = gamma1 * mu2 + c;
     }
 
-    let sign = if n.is_multiple_of(2) { -1.0 } else { 1.0 };
-    let i_n = bessel_i_f64_impl(n as f64, x, false)?;
-    let sum2 = sign * half.ln() * i_n;
+    let y = (2.0 / x).ln();
+    let sigma = mu * y;
+    let pimu_over_sin = if mu.abs() < 1e-4 {
+        let pm = std::f64::consts::PI * mu;
+        let pm2 = pm * pm;
+        1.0 + pm2 * (1.0 / 6.0 + pm2 * (7.0 / 360.0 + pm2 * (31.0 / 15120.0)))
+    } else {
+        (std::f64::consts::PI * mu) / (std::f64::consts::PI * mu).sin()
+    };
+    let sinhc = if sigma.abs() < 1e-4 {
+        let s2 = sigma * sigma;
+        1.0 + s2 * (1.0 / 6.0 + s2 * (1.0 / 120.0 + s2 * (1.0 / 5040.0)))
+    } else {
+        sigma.sinh() / sigma
+    };
 
-    let mut sum3 = 0.0;
-    let mut y_pow = 1.0;
-    let mut k_fact = 1.0;
-    let mut nk_fact = 1.0;
-    for j in 1..=n {
-        nk_fact *= j as f64;
-    }
-    for k in 0..1000_usize {
-        if k > 0 {
-            k_fact *= k as f64;
-            nk_fact *= (n + k) as f64;
-            y_pow *= y;
-        }
-        let term =
-            (digamma_integer(k + 1) + digamma_integer(n + k + 1)) * y_pow / (k_fact * nk_fact);
-        sum3 += term;
-        if k > 2 && term.abs() <= sum3.abs() * f64::EPSILON {
+    let mut f = pimu_over_sin * (gamma1 * sigma.cosh() + gamma2 * y * sinhc);
+    let mut p = 0.5 * sigma.exp() / (gamma2 - mu * gamma1);
+    let mut q = 0.5 * (-sigma).exp() / (gamma2 + mu * gamma1);
+
+    let mut sum_k0 = f;
+    let mut sum_k1 = p;
+    let mut coeff = 1.0_f64;
+    let half_x_sq = 0.25 * x * x;
+    for k in 1..=100_usize {
+        let kf = k as f64;
+        f = (kf * f + p + q) / (kf * kf - mu2);
+        p /= kf - mu;
+        q /= kf + mu;
+        coeff *= half_x_sq / kf;
+        let term0 = coeff * f;
+        let term1 = coeff * (p - kf * f);
+        sum_k0 += term0;
+        sum_k1 += term1;
+        if k >= 3
+            && term0.abs() <= 0.5 * f64::EPSILON * sum_k0.abs()
+            && term1.abs() <= 0.5 * f64::EPSILON * sum_k1.abs()
+        {
             break;
         }
     }
-    sum3 *= -sign * 0.5 * half.powi(n as i32);
 
-    let w = if exp_weighted { (-x).exp() } else { 1.0 };
-    Ok((sum1 + sum2 + sum3) * w)
+    let weight = if exp_weighted { (-x).exp() } else { 1.0 };
+    let mut km_prev = sum_k0 * weight;
+    if n == 0 {
+        return km_prev;
+    }
+    let mut km_curr = (2.0 / x) * sum_k1 * weight;
+    for j in 1..n {
+        let km_next = km_prev + (2.0 * (mu + j as f64) / x) * km_curr;
+        km_prev = km_curr;
+        km_curr = km_next;
+        if !km_curr.is_finite() {
+            return f64::INFINITY;
+        }
+    }
+    km_curr
 }
 
 fn bessel_k_f64_impl(nu: f64, x: f64, exp_weighted: bool) -> Result<f64, MathError> {
@@ -1505,7 +1574,8 @@ fn bessel_k_f64_impl(nu: f64, x: f64, exp_weighted: bool) -> Result<f64, MathErr
         }
         let h = a1 * h_unit;
         let km0_scaled = (std::f64::consts::PI / (2.0 * x)).sqrt() / s;
-        let scaled_k = if n == 0 {
+        let mut rem_exp = if exp_weighted { -2.0 * x } else { -x };
+        let mut scaled_k = if n == 0 {
             km0_scaled
         } else {
             let mut km_prev = km0_scaled;
@@ -1514,25 +1584,27 @@ fn bessel_k_f64_impl(nu: f64, x: f64, exp_weighted: bool) -> Result<f64, MathErr
                 let km_next = km_prev + (2.0 * (mu + j as f64) / x) * km_curr;
                 km_prev = km_curr;
                 km_curr = km_next;
+                if km_curr > 1e150 && rem_exp < 0.0 {
+                    let shift = rem_exp.max(-350.0);
+                    let scale = shift.exp();
+                    km_prev *= scale;
+                    km_curr *= scale;
+                    rem_exp -= shift;
+                } else if !km_curr.is_finite() && rem_exp == 0.0 {
+                    return Ok(f64::INFINITY);
+                }
             }
             km_curr
         };
-        let exp_factor = if exp_weighted {
-            (-2.0 * x).exp()
-        } else {
-            (-x).exp()
-        };
-        return Ok(scaled_k * exp_factor);
+        while rem_exp < 0.0 && scaled_k > 0.0 && scaled_k.is_finite() {
+            let shift = rem_exp.max(-350.0);
+            scaled_k *= shift.exp();
+            rem_exp -= shift;
+        }
+        return Ok(scaled_k);
     }
 
-    let nearest = (anu + 0.5).floor();
-    if (anu - nearest).abs() < 1e-8 && nearest <= 100.0 {
-        return bessel_k_integer_f64_impl(nearest as usize, x, exp_weighted);
-    }
-
-    let i_minus = bessel_i_f64_impl(-anu, x, exp_weighted)?;
-    let i_plus = bessel_i_f64_impl(anu, x, exp_weighted)?;
-    Ok(std::f64::consts::FRAC_PI_2 * (i_minus - i_plus) / (std::f64::consts::PI * anu).sin())
+    Ok(bessel_k_temme_small_x(anu, x, exp_weighted))
 }
 
 /// Modified Bessel function of the first kind $I_\nu(x)$ (`QuantLib::modifiedBesselFunction_i`),

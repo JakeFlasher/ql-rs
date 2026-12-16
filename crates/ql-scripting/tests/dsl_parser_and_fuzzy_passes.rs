@@ -1185,7 +1185,7 @@ fn strict_comparisons_match_at_zero_half_width_across_ssa_generic_and_folding() 
 
 #[test]
 fn affine_shifted_and_fixing_branch_guarded_divisions_and_missing_asset_index() {
-    // 1. Exact Major 3 regression: affine-shifted condition guarding shifted divisor
+    // 1. Affine-shifted condition guarding shifted divisor
     let shifted_prog = parse_script_dsl(
         r#"
         event 1.0 {
@@ -1264,7 +1264,7 @@ fn affine_shifted_and_fixing_branch_guarded_divisions_and_missing_asset_index() 
         );
     }
 
-    // 3. Minor 1 regression: MissingAssetDomain reports actual first out-of-range asset index
+    // 3. MissingAssetDomain reports actual first out-of-range asset index
     let asset3_prog = parse_script_dsl("event 1.0 { pay(spot(3), 1.0); }").unwrap();
     let err = analyze_script_domains(&asset3_prog, &env_hw2).unwrap_err();
     assert_eq!(
@@ -1334,7 +1334,7 @@ fn lognormal_envelope_is_outward_sound_across_10k_randomized_inputs() {
         (val.next_down().max(0.0), val.next_up())
     }
 
-    // 1. Exact Major 4 counterexample checked against 80-digit Decimal ground truth:
+    // 1. Extreme lognormal envelope case checked against 80-digit Decimal ground truth:
     let spec_ce = AssetDomainSpec::lognormal_envelope(
         4321.123456789,
         0.0525504,
@@ -1437,4 +1437,168 @@ fn lognormal_envelope_is_outward_sound_across_10k_randomized_inputs() {
             spec.bounds.hi
         );
     }
+}
+
+#[test]
+fn subnormal_mul_div_outward_rounding_strict_zero_and_past_fixing_guards() {
+    // Subnormal & underflow outward rounding in IntervalBounds::checked_mul.
+    let tiny = IntervalBounds::point(1e-200).unwrap();
+    let prod_pos = tiny.checked_mul(tiny).unwrap();
+    assert_eq!(prod_pos.lo, 0.0);
+    assert_eq!(prod_pos.hi, 0.0_f64.next_up());
+
+    let neg_tiny = IntervalBounds::point(-1e-200).unwrap();
+    let prod_neg = neg_tiny.checked_mul(tiny).unwrap();
+    assert_eq!(prod_neg.lo, (-0.0_f64).next_down());
+    assert_eq!(prod_neg.hi, 0.0);
+
+    let a_min = IntervalBounds::point(f64::MIN_POSITIVE).unwrap();
+    let b_eps = IntervalBounds::point(f64::EPSILON * (1.0 + f64::EPSILON)).unwrap();
+    let prod_sub = a_min.checked_mul(b_eps).unwrap();
+    assert!(
+        prod_sub.hi > 0.0_f64.next_up(),
+        "subnormal upper enclosure violated: hi = {:e}",
+        prod_sub.hi
+    );
+
+    // Must not falsely fold `if spot(0) * spot(1) > 0.0` to AlwaysFalse on tiny positive spots.
+    let tiny_prog = parse_script_dsl(
+        "event 1.0 { if spot(0) * spot(1) > 0.0 { pay(1.0, 1.0); } else { pay(0.0, 1.0); } }",
+    )
+    .unwrap();
+    let env_tiny = ScriptDomainEnv::new(vec![
+        AssetDomainSpec { bounds: tiny },
+        AssetDomainSpec { bounds: tiny },
+    ]);
+    let rep_tiny = analyze_script_domains(&tiny_prog, &env_tiny).unwrap();
+    assert_ne!(rep_tiny.conditions[0].status, ConditionStatus::AlwaysFalse);
+
+    // Subnormal & underflow outward rounding in IntervalBounds::checked_div.
+    let sub_1 = IntervalBounds::point(f64::from_bits(1)).unwrap();
+    let sub_3 = IntervalBounds::point(f64::from_bits(3)).unwrap();
+    let div_1_3 = sub_1.checked_div(sub_3).unwrap();
+    assert_eq!(div_1_3.lo, 1.0 / 3.0);
+    assert_eq!(div_1_3.hi, (1.0_f64 / 3.0).next_up());
+
+    let div_underflow_pos = IntervalBounds::point(1e-200)
+        .unwrap()
+        .checked_div(IntervalBounds::point(1e200).unwrap())
+        .unwrap();
+    assert_eq!(div_underflow_pos.lo, 0.0);
+    assert_eq!(div_underflow_pos.hi, 0.0_f64.next_up());
+
+    let div_underflow_neg = IntervalBounds::point(-1e-200)
+        .unwrap()
+        .checked_div(IntervalBounds::point(1e200).unwrap())
+        .unwrap();
+    assert_eq!(div_underflow_neg.lo, (-0.0_f64).next_down());
+    assert_eq!(div_underflow_neg.hi, 0.0);
+
+    let div_zero_num = IntervalBounds::point(0.0)
+        .unwrap()
+        .checked_div(sub_3)
+        .unwrap();
+    assert_eq!(div_zero_num.lo, 0.0);
+    assert_eq!(div_zero_num.hi, 0.0);
+
+    let a_small_q = f64::from_bits(0x0360_0000_0000_0001);
+    let b_small_q = 3.0 * 2.0_f64.powi(-900);
+    let q_small = a_small_q / b_small_q;
+    let div_small_q = IntervalBounds::point(a_small_q)
+        .unwrap()
+        .checked_div(IntervalBounds::point(b_small_q).unwrap())
+        .unwrap();
+    assert!(
+        div_small_q.lo < div_small_q.hi && div_small_q.lo <= q_small && q_small <= div_small_q.hi,
+        "small-q outward division enclosure failed: {div_small_q:?} vs q={q_small:e}"
+    );
+
+    // Subnormal quotient in branch-guard inversion (`c = 0x0010_0000_0000_0003`, `k = 1.5`):
+    // `q = c / k` satisfies `q * k > c`, so `spot(0) = q` enters the active branch and hits
+    // `1.0 / (spot(0) - q) = 1.0 / 0.0`, which must be rejected rather than clamped away.
+    let c_sub = f64::from_bits(0x0010_0000_0000_0003);
+    let k_sub = 1.5_f64;
+    let q_sub = c_sub / k_sub;
+    assert!(q_sub * k_sub > c_sub);
+    let div_c_k = IntervalBounds::point(c_sub)
+        .unwrap()
+        .checked_div(IntervalBounds::point(k_sub).unwrap())
+        .unwrap();
+    assert_eq!(div_c_k.lo, q_sub.next_down());
+    assert_eq!(div_c_k.hi, q_sub);
+
+    let sub_guard_src = format!(
+        "event 1.0 {{ if spot(0) * {k_sub:?} > {c_sub:?} {{ pay(1.0 / (spot(0) - {q_sub:?}), 1.0); }} else {{ pay(0.0, 1.0); }} }}"
+    );
+    let sub_guard_prog = parse_script_dsl(&sub_guard_src).unwrap();
+    let sub_guard_ssa =
+        lower_to_compiled_multi_asset(&sub_guard_prog, &ScriptLoweringConfig::default()).unwrap();
+    assert!(sub_guard_ssa.eval_path(&[q_sub]).is_err());
+    assert!(sub_guard_ssa.eval_path_aad(&[q_sub]).is_err());
+    let sub_guard_env = ScriptDomainEnv::single_asset(0.0, 1.0).unwrap();
+    assert!(analyze_script_domains(&sub_guard_prog, &sub_guard_env).is_err());
+
+    // Strict `> 0.0` and `< 0.0` guarded divisions at half_width == 0.0.
+    let gt0_prog = parse_script_dsl(
+        "event 1.0 { if spot(0) > 0.0 { pay(100.0 / spot(0), 1.0); } else { pay(5.0, 1.0); } }",
+    )
+    .unwrap();
+    let gt0_ssa =
+        lower_to_compiled_multi_asset(&gt0_prog, &ScriptLoweringConfig::default()).unwrap();
+    assert_eq!(gt0_ssa.eval_path(&[0.0]).unwrap(), 5.0);
+    assert_eq!(gt0_ssa.eval_path(&[-2.0]).unwrap(), 5.0);
+    assert!((gt0_ssa.eval_path(&[25.0]).unwrap() - 4.0).abs() < 1e-12);
+    assert_eq!(gt0_ssa.eval_path_aad(&[0.0]).unwrap(), (5.0, vec![0.0]));
+
+    let lt0_prog = parse_script_dsl(
+        "event 1.0 { if spot(0) < 0.0 { pay(100.0 / spot(0), 1.0); } else { pay(5.0, 1.0); } }",
+    )
+    .unwrap();
+    let lt0_ssa =
+        lower_to_compiled_multi_asset(&lt0_prog, &ScriptLoweringConfig::default()).unwrap();
+    assert_eq!(lt0_ssa.eval_path(&[0.0]).unwrap(), 5.0);
+    assert!((lt0_ssa.eval_path(&[-25.0]).unwrap() + 4.0).abs() < 1e-12);
+
+    // Multi-event past-fixing guarded division `fixing(0, 0) > 10.0` at Event 1.
+    let past_fix_prog = parse_script_dsl(
+        r#"
+        var x = 0.0;
+        event 0.5 { x = spot(0); }
+        event 1.0 {
+            if fixing(0, 0) > 10.0 {
+                pay(100.0 / fixing(0, 0), 1.0);
+            } else {
+                pay(5.0, 1.0);
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let past_fix_ssa =
+        lower_to_compiled_multi_asset(&past_fix_prog, &ScriptLoweringConfig::default()).unwrap();
+    assert_eq!(past_fix_ssa.eval_path(&[0.0, 100.0]).unwrap(), 5.0);
+    assert!((past_fix_ssa.eval_path(&[20.0, 100.0]).unwrap() - 5.0).abs() < 1e-12);
+    assert!((past_fix_ssa.eval_path(&[25.0, 100.0]).unwrap() - 4.0).abs() < 1e-12);
+
+    // Consistent input finiteness validation across eval_f64x8 (n=8, n=9) and eval_path.
+    let unused_slot_prog =
+        parse_script_dsl("event 0.5 { pay(spot(0), 0.5); } event 1.0 { pay(1.0, 1.0); }").unwrap();
+    let unused_ssa =
+        lower_to_compiled_multi_asset(&unused_slot_prog, &ScriptLoweringConfig::default()).unwrap();
+    let s0_8 = vec![10.0; 8];
+    let s1_8 = vec![f64::NAN; 8];
+    let s0_9 = vec![10.0; 9];
+    let s1_9 = vec![f64::NAN; 9];
+    assert!(matches!(
+        unused_ssa.eval_path(&[10.0, f64::NAN]),
+        Err(ScriptingCompileError::NonFinite("path spot input"))
+    ));
+    assert!(matches!(
+        unused_ssa.eval_f64x8(&[&s0_8, &s1_8]),
+        Err(ScriptingCompileError::NonFinite("path spot input"))
+    ));
+    assert!(matches!(
+        unused_ssa.eval_f64x8(&[&s0_9, &s1_9]),
+        Err(ScriptingCompileError::NonFinite("path spot input"))
+    ));
 }

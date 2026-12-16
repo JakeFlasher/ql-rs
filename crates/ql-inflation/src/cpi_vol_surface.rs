@@ -20,7 +20,6 @@ use ql_curves::{CashflowDiscount, DatedCashflowError, SwapValuationDates, YieldT
 use ql_math::{Interpolator1D, LinearInterpolator, MonotoneCubicInterpolator, brent_solve};
 use ql_time::{Date, DayCounter};
 use ql_vol::{OptionletError, OptionletModel, bachelier_price, black::black76_with_difference};
-use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Volatility convention on the cumulative gross CPI ratio $R(T) = I^{\text{obs}}(T) / I_{\text{base}}$.
@@ -646,7 +645,6 @@ impl<T: Real> VarianceSmileInterp<T> {
 #[derive(Clone, Debug)]
 struct CompiledCpiVolSlice<T: Real> {
     maturity_date: Date,
-    payment_date: Date,
     expiry: f64,
     strike_years: f64,
     forward_ratio: T,
@@ -819,7 +817,6 @@ impl<T: Real> CpiCapFloorTermVolSurface<T> {
 
                 compiled.push(CompiledCpiVolSlice {
                     maturity_date: s.maturity_date,
-                    payment_date: s.payment_date,
                     expiry,
                     strike_years,
                     forward_ratio: s.forward_ratio,
@@ -1247,41 +1244,6 @@ impl<'a, T: Real> SurfaceCpiCapFloorEngine<'a, T> {
         })
     }
 
-    fn contractual_maturity_for_observation(
-        &self,
-        end_obs: CpiObservation,
-        payment: Date,
-    ) -> Result<Date, CpiVolSurfaceError> {
-        let b = self.surface.basis();
-        let lag_i32 = i32::try_from(b.lag_months).map_err(|_| CpiVolSurfaceError::InvalidInput)?;
-        if let Some(exact) = self
-            .surface
-            .slices
-            .iter()
-            .find(|s| {
-                s.payment_date == payment
-                    && CpiObservation::resolve(s.maturity_date, b.lag_months, b.interpolation).ok()
-                        == Some(end_obs)
-            })
-            .map(|s| s.maturity_date)
-        {
-            return Ok(exact);
-        }
-        let first = end_obs.first_month();
-        match end_obs.second_month() {
-            None => Ok(first.add_months(lag_i32, false)),
-            Some((_, w)) => {
-                let unlagged_first = first.add_months(lag_i32, false);
-                let (y, m, _) = unlagged_first.ymd();
-                let dim = ql_time::days_in_month(y, m);
-                let day = ((w * f64::from(dim)).round() as u8)
-                    .saturating_add(1)
-                    .clamp(1, dim);
-                Ok(Date::from_ymd(y, m, day).map_err(DatedCpiError::from)?)
-            }
-        }
-    }
-
     /// Price a spot-base [`DatedCpiOption`] at arbitrary maturity and strike.
     #[allow(clippy::too_many_arguments)]
     pub fn price_cpi_option<D: YieldTermStructure<T> + ?Sized>(
@@ -1352,7 +1314,7 @@ impl<'a, T: Real> SurfaceCpiCapFloorEngine<'a, T> {
                     (f_s, k_s, f_s - k_s, surf_base / base)
                 };
 
-                let mat = self.contractual_maturity_for_observation(end_obs, option.payment())?;
+                let mat = option.maturity();
                 let w = self.surface.total_variance(mat, f_surf, k_surf)?;
                 let unit_surf = self.surface.vol_type().unit_price_from_total_variance(
                     f_surf,
@@ -1409,12 +1371,11 @@ impl<'a, T: Real> SurfaceCpiCapFloorEngine<'a, T> {
             let u = coupon.underlying();
             let cpn_base =
                 self.resolve_coupon_known_base(u, as_of, history, zero_curve, seasonality)?;
-            let mut mat_map = BTreeMap::new();
-            mat_map.insert(u.vol_end_date(), (u.accrual_end(), cpn_base));
             let pricer = SurfaceCouponPricer {
                 surface: self.surface,
                 surf_base,
-                mat_map,
+                maturity: u.accrual_end(),
+                cpn_base,
             };
             Ok(coupon.price(
                 &b.index,
@@ -1456,25 +1417,28 @@ impl<'a, T: Real> SurfaceCpiCapFloorEngine<'a, T> {
             }
             let surf_base =
                 self.resolve_surface_start_cpi(as_of, history, zero_curve, seasonality)?;
-            let mut mat_map = BTreeMap::new();
+            let mut contexts = Vec::with_capacity(leg.coupons().len());
             for cpn in leg.coupons() {
                 let u = cpn.underlying();
                 let cpn_base =
                     self.resolve_coupon_known_base(u, as_of, history, zero_curve, seasonality)?;
-                mat_map.insert(u.vol_end_date(), (u.accrual_end(), cpn_base));
+                contexts.push((u.accrual_end(), cpn_base));
             }
-            let pricer = SurfaceCouponPricer {
-                surface: self.surface,
-                surf_base,
-                mat_map,
-            };
-            Ok(leg.price(
+            Ok(leg.price_each_with(
                 as_of,
                 history,
                 discount,
                 discount_clock,
                 dates,
-                &pricer,
+                |idx| {
+                    let (maturity, cpn_base) = contexts[idx];
+                    SurfaceCouponPricer {
+                        surface: self.surface,
+                        surf_base,
+                        maturity,
+                        cpn_base,
+                    }
+                },
                 |m| {
                     project_cpi_month_with_seasonality(zero_curve, seasonality, m)
                         .map_err(|_| DatedCpiCouponError::InvalidValue)
@@ -1506,25 +1470,28 @@ impl<'a, T: Real> SurfaceCpiCapFloorEngine<'a, T> {
             }
             let surf_base =
                 self.resolve_surface_start_cpi(as_of, history, zero_curve, seasonality)?;
-            let mut mat_map = BTreeMap::new();
+            let mut contexts = Vec::with_capacity(leg.coupons().len());
             for sc in leg.coupons() {
                 let u = sc.underlying().underlying();
                 let cpn_base =
                     self.resolve_coupon_known_base(u, as_of, history, zero_curve, seasonality)?;
-                mat_map.insert(u.vol_end_date(), (u.accrual_end(), cpn_base));
+                contexts.push((u.accrual_end(), cpn_base));
             }
-            let pricer = SurfaceCouponPricer {
-                surface: self.surface,
-                surf_base,
-                mat_map,
-            };
-            Ok(leg.price(
+            Ok(leg.price_each_with(
                 as_of,
                 history,
                 discount,
                 discount_clock,
                 dates,
-                &pricer,
+                |idx| {
+                    let (maturity, cpn_base) = contexts[idx];
+                    SurfaceCouponPricer {
+                        surface: self.surface,
+                        surf_base,
+                        maturity,
+                        cpn_base,
+                    }
+                },
                 |m| {
                     project_cpi_month_with_seasonality(zero_curve, seasonality, m)
                         .map_err(|_| DatedCpiCouponError::InvalidValue)
@@ -1560,7 +1527,8 @@ impl<'a, T: Real> SurfaceCpiCapFloorEngine<'a, T> {
 struct SurfaceCouponPricer<'a, T: Real> {
     surface: &'a CpiCapFloorTermVolSurface<T>,
     surf_base: T,
-    mat_map: BTreeMap<Date, (Date, T)>,
+    maturity: Date,
+    cpn_base: T,
 }
 
 impl<T: Real> CpiCouponPricer<T> for SurfaceCouponPricer<'_, T> {
@@ -1571,7 +1539,7 @@ impl<T: Real> CpiCouponPricer<T> for SurfaceCouponPricer<'_, T> {
         ratio_strike: T,
         is_call: bool,
         _vol_start_date: Option<Date>,
-        vol_end_date: Date,
+        _vol_end_date: Date,
     ) -> Result<(T, T, T), DatedCpiCouponError> {
         if regime == ForwardCpiLifecycleRegime::Historical {
             let diff = raw_forward_ratio - ratio_strike;
@@ -1581,10 +1549,7 @@ impl<T: Real> CpiCouponPricer<T> for SurfaceCouponPricer<'_, T> {
         if regime == ForwardCpiLifecycleRegime::ForwardStarting {
             return Err(DatedCpiCouponError::InvalidTerms);
         }
-        let &(maturity, cpn_base) = self
-            .mat_map
-            .get(&vol_end_date)
-            .ok_or(DatedCpiCouponError::InvalidDates)?;
+        let (maturity, cpn_base) = (self.maturity, self.cpn_base);
         let base_diff = cpn_base - self.surf_base;
         let same_base = base_diff.val().abs() <= 32.0 * f64::EPSILON * self.surf_base.val()
             && !base_diff.has_nonzero_derivative_lanes();

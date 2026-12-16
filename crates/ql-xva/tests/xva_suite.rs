@@ -3174,3 +3174,332 @@ fn lognormal_cva_profile_rare_intervals_and_validation() {
         assert!(profile(&[bad], 1., 1.).is_err());
     }
 }
+
+#[test]
+fn saccr_inconsistent_entity_metadata_and_xva_tape_rollback() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_xva::*;
+
+    // 1. Conflicting Credit supervisory_factor or is_index on shared entity must return Err.
+    let credit_conflict_sf = SaCcrNettingSet {
+        trades: vec![
+            SaCcrTrade {
+                mtm: 0.0,
+                notional: 100.0,
+                maturity: 1.0,
+                asset_class: SaCcrAssetClass::Credit {
+                    entity: "ACME".into(),
+                    is_index: false,
+                    supervisory_factor: 0.0054,
+                },
+                is_long_primary: true,
+                option_spec: None,
+            },
+            SaCcrTrade {
+                mtm: 0.0,
+                notional: 50.0,
+                maturity: 1.0,
+                asset_class: SaCcrAssetClass::Credit {
+                    entity: "ACME".into(),
+                    is_index: false,
+                    supervisory_factor: 0.0106,
+                },
+                is_long_primary: false,
+                option_spec: None,
+            },
+        ],
+        collateral: 0.0,
+        is_margined: false,
+        threshold: 0.0,
+        mta: 0.0,
+        nica: 0.0,
+        mpor_years: 0.04,
+    };
+    assert!(matches!(
+        try_compute_sa_ccr_ead(&credit_conflict_sf),
+        Err(SaCcrEadError::InvalidParameter(_))
+    ));
+
+    let equity_conflict_idx = SaCcrNettingSet {
+        trades: vec![
+            SaCcrTrade {
+                mtm: 0.0,
+                notional: 100.0,
+                maturity: 1.0,
+                asset_class: SaCcrAssetClass::Equity {
+                    entity: "EQ1".into(),
+                    is_index: true,
+                },
+                is_long_primary: true,
+                option_spec: None,
+            },
+            SaCcrTrade {
+                mtm: 0.0,
+                notional: 100.0,
+                maturity: 1.0,
+                asset_class: SaCcrAssetClass::Equity {
+                    entity: "EQ1".into(),
+                    is_index: false,
+                },
+                is_long_primary: false,
+                option_spec: None,
+            },
+        ],
+        ..credit_conflict_sf.clone()
+    };
+    assert!(matches!(
+        try_compute_sa_ccr_ead(&equity_conflict_idx),
+        Err(SaCcrEadError::InvalidParameter(_))
+    ));
+
+    // 2. TapeScope rollback on Err across XVA regulatory entry points.
+    let _guard = TapeScope::guard();
+    let tv_max = TapeScope::with_active(|t| t.input(f64::MAX));
+    let tv_one = TapeScope::with_active(|t| t.input(1.0));
+    let tv_zero = TapeVar::from_f64(0.0);
+
+    let bad_saccr = SaCcrNettingSet {
+        trades: vec![SaCcrTrade {
+            mtm: tv_max,
+            notional: tv_max,
+            maturity: 1.0,
+            asset_class: SaCcrAssetClass::Fx {
+                pair: "USD/EUR".into(),
+            },
+            is_long_primary: true,
+            option_spec: None,
+        }],
+        collateral: tv_zero,
+        is_margined: false,
+        threshold: tv_zero,
+        mta: tv_zero,
+        nica: tv_zero,
+        mpor_years: 0.04,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_sa_ccr_ead(&bad_saccr).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_sa_ccr_ead_v16(&bad_saccr).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_compute_green_saccr_lifetime_kva_mva(&GreenSaCcrLifetimeKvaMvaSpec {
+            time_grid: vec![0.0, 0.5],
+            trade_notional: tv_max,
+            trade_maturity: 1.0,
+            initial_mtm: tv_max,
+            mtm_volatility: tv_one,
+            collateral_threshold: tv_zero,
+            initial_margin_ratio: tv_one,
+            counterparty_pd: TapeVar::from_f64(0.02),
+            counterparty_lgd: TapeVar::from_f64(0.6),
+            cva_risk_weight: tv_one,
+            capital_ratio_requirement: tv_one,
+            hurdle_rate_gamma_k: tv_one,
+            funding_spread_sf: tv_one,
+            mva_spread_sm: tv_one,
+            risk_free_rate: TapeVar::from_f64(0.02),
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_compute_ba_cva_capital(&BaCvaPortfolioSpec {
+            counterparties: vec![
+                BaCvaCounterpartySpec {
+                    risk_weight: tv_one,
+                    effective_maturity: tv_one,
+                    ead: tv_max,
+                    single_name_hedges: vec![],
+                },
+                BaCvaCounterpartySpec {
+                    risk_weight: tv_one,
+                    effective_maturity: tv_one,
+                    ead: tv_max,
+                    single_name_hedges: vec![],
+                },
+            ],
+            index_hedges: vec![],
+            hurdle_rate: tv_one,
+            risk_free_rate: tv_zero,
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_evaluate_green_frtb_cva_hedge_relief_and_kva(
+            &GreenFrtbCvaHedgeCapitalSpec {
+                counterparty_sacr_eads: vec![tv_max],
+                counterparty_effective_maturities: vec![tv_one],
+                counterparty_risk_weights: vec![tv_one],
+                single_name_hedge_notionals: vec![],
+                single_name_hedge_maturities: vec![],
+                hedge_reference_correlations_rhc: vec![],
+                index_hedge_notional: tv_zero,
+                index_hedge_maturity: tv_one,
+                index_risk_weight: tv_one,
+                sa_cva_spread_deltas: vec![tv_zero],
+                sa_cva_vega_sensitivities: vec![tv_zero],
+                hurdle_rate_gamma_k: tv_one,
+                hedge_margin_funding_spread: tv_one,
+                discount_rate: TapeVar::from_f64(1e-100),
+            },
+            &[],
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_evaluate_large_exposures(&LargeExposureSpec {
+            tier1_capital: TapeVar::from_f64(1e-300),
+            reporting_bank_is_gsib: false,
+            general_limit_ratio: TapeVar::from_f64(0.25),
+            gsib_limit_ratio: TapeVar::from_f64(0.15),
+            large_exposure_threshold: TapeVar::from_f64(0.10),
+            lines: vec![LargeExposureLine {
+                counterparty_id: "cp".into(),
+                counterparty_is_gsib: false,
+                exposure_value: tv_max,
+                pre_mitigation_exposure: tv_max,
+            }],
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_evaluate_capital_buffers(&CapitalBufferSpec {
+            cet1_capital: tv_max,
+            tier1_capital: tv_max,
+            total_capital: tv_max,
+            risk_weighted_assets: TapeVar::from_f64(1e-300),
+            leverage_exposure: tv_one,
+            distributable_earnings: tv_one,
+            countercyclical_buffer: tv_zero,
+            gsib_buffer: tv_zero,
+            dsib_buffer: tv_zero,
+            pillar2_buffer: tv_zero,
+            capital_conservation_buffer: TapeVar::from_f64(0.025),
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_evaluate_lcr(&LcrSpec {
+            hqla: LcrHqlaSpec {
+                level1: tv_max,
+                level2a: tv_zero,
+                level2b: tv_zero,
+                level1_haircut: tv_zero,
+                level2a_haircut: TapeVar::from_f64(0.15),
+                level2b_haircut: TapeVar::from_f64(0.5),
+            },
+            gross_outflows: TapeVar::from_f64(1e-300),
+            contractual_inflows: tv_zero,
+            level2_cap: TapeVar::from_f64(0.4),
+            level2b_cap: TapeVar::from_f64(0.15),
+            floor: tv_one,
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_evaluate_nsfr(&NsfrSpec {
+            available_stable_funding: vec![NsfrBucket {
+                amount: tv_max,
+                factor: tv_one,
+            }],
+            required_stable_funding: vec![NsfrBucket {
+                amount: TapeVar::from_f64(1e-300),
+                factor: tv_one,
+            }],
+            floor: tv_one,
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_discounted_annuity_v16(TapeVar::from_f64(-1000.0), tv_one).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let sa_cva_spec = SaCvaSpecV16::new(
+        "USD",
+        vec![SaCvaFactorV16 {
+            factor_id: "f1".into(),
+            risk_class: SaCvaRiskClassV16::ForeignExchange,
+            risk_type: SaCvaRiskTypeV16::Delta,
+            unit: SaCvaUnitV16::CashPerRelativeMove,
+            component: SaCvaComponentV16::Spot,
+            currency: Some("EUR".into()),
+            bucket: 0,
+            sector: None,
+            quality: None,
+            tenor: SaCvaTenorV16::None,
+            name_id: None,
+            legal_group_id: None,
+            index_series: None,
+            qualified_index: false,
+        }],
+        vec![],
+    );
+    let prepared = prepare_sa_cva_v16(&sa_cva_spec).unwrap();
+    let mut ws = SaCvaWorkspaceV16::new(&prepared);
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_evaluate_sa_cva_v16(
+            &prepared,
+            SaCvaInputV16 {
+                cva: &[tv_max],
+                hedges: &[],
+            },
+            &mut ws,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_evaluate_sa_ccr_capital_v15(&SaCcrCapitalV15Spec {
+            profile: RegulatoryProfileV15::BaselIII2023,
+            capital_ratio_requirement: 0.08,
+            kva_hurdle_rate: 0.1,
+            kva_horizon_years: 1.0,
+            kva_discount_factor: tv_one,
+            netting_sets: vec![],
+            frtb_positions: vec![FrtbJumpToDefaultPositionV15 {
+                position_id: "p1".into(),
+                obligor_id: "cp".into(),
+                bucket_risk_weight: 1.0,
+                lgd: 1.0,
+                notional_or_face: tv_max,
+                market_value: tv_max,
+                is_long_credit_exposure: true,
+                rrao_notional: tv_zero,
+                rrao_exotic_weight: 0.0,
+            }],
+            caps: SaCcrCapitalCapsV15 {
+                max_total_ead: None,
+                max_total_rwa: None,
+                max_leverage_exposure: None,
+            },
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}

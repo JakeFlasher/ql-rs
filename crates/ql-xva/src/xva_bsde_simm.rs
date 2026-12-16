@@ -3,7 +3,7 @@
 //! pullback, and EU CRR Art. 105 / EBA RTS prudent valuation `AVA`.
 
 use crate::{SimmBucket, compute_isda_simm, compute_isda_simm_6_risk_classes};
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_math::norm_cdf;
 use ql_mc::PhiloxRng;
 use std::fmt;
@@ -1492,24 +1492,87 @@ impl ZeroToParJacobian {
         }
         ensure_all_finite(par_rates, "par_rates")?;
         let mut z = par_rates.to_vec();
-        for _ in 0..20 {
-            let r_cur = par_swap_rates_from_zero_pillars(tenors, &z, payments_per_year)?;
-            let mut residual = vec![0.0; z.len()];
-            let mut max_err = 0.0_f64;
-            for i in 0..z.len() {
-                residual[i] = r_cur[i] - par_rates[i];
-                max_err = max_err.max(residual[i].abs());
+        let mut r_cur = par_swap_rates_from_zero_pillars(tenors, &z, payments_per_year)?;
+        let mut residual = vec![0.0; z.len()];
+        let mut max_err = 0.0_f64;
+        for i in 0..z.len() {
+            residual[i] = r_cur[i] - par_rates[i];
+            if !residual[i].is_finite() {
+                return Err(AbsdeSimmXvaError::NonFiniteExposure(
+                    "bootstrap_zero_rates_from_par_swaps encountered non-finite residual".into(),
+                ));
             }
+            max_err = max_err.max(residual[i].abs());
+        }
+        for _ in 0..50 {
             if max_err <= 1e-14 {
                 return Ok(z);
             }
             let jac = Self::from_par_swap_zero_pillars(tenors, &z, payments_per_year)?;
             let delta_z = jac.solve_direct(&residual)?;
-            for i in 0..z.len() {
-                z[i] -= delta_z[i];
+            let mut alpha = 1.0_f64;
+            let mut accepted = false;
+            for _ in 0..12 {
+                let z_try: Vec<f64> = z
+                    .iter()
+                    .zip(&delta_z)
+                    .map(|(&zi, &dz)| zi - alpha * dz)
+                    .collect();
+                if z_try.iter().any(|x| !x.is_finite()) {
+                    alpha *= 0.5;
+                    continue;
+                }
+                if let Ok(r_try) =
+                    par_swap_rates_from_zero_pillars(tenors, &z_try, payments_per_year)
+                {
+                    let mut res_try = vec![0.0; z.len()];
+                    let mut err_try = 0.0_f64;
+                    let mut all_finite = true;
+                    for i in 0..z.len() {
+                        res_try[i] = r_try[i] - par_rates[i];
+                        if !res_try[i].is_finite() {
+                            all_finite = false;
+                            break;
+                        }
+                        err_try = err_try.max(res_try[i].abs());
+                    }
+                    if all_finite && (err_try < max_err || err_try <= 1e-14) {
+                        z = z_try;
+                        r_cur = r_try;
+                        residual = res_try;
+                        max_err = err_try;
+                        accepted = true;
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                for i in 0..z.len() {
+                    z[i] -= alpha * delta_z[i];
+                }
+                r_cur = par_swap_rates_from_zero_pillars(tenors, &z, payments_per_year)?;
+                max_err = 0.0;
+                for i in 0..z.len() {
+                    residual[i] = r_cur[i] - par_rates[i];
+                    if !residual[i].is_finite() {
+                        return Err(AbsdeSimmXvaError::NonFiniteExposure(
+                            "bootstrap_zero_rates_from_par_swaps diverged to non-finite residual"
+                                .into(),
+                        ));
+                    }
+                    max_err = max_err.max(residual[i].abs());
+                }
             }
         }
-        Ok(z)
+        let _ = r_cur;
+        if max_err <= 1e-12 {
+            Ok(z)
+        } else {
+            Err(AbsdeSimmXvaError::InvalidInput(format!(
+                "bootstrap_zero_rates_from_par_swaps failed to converge (max residual = {max_err:.3e})"
+            )))
+        }
     }
 
     pub fn tenors(&self) -> &[f64] {
@@ -1643,6 +1706,9 @@ impl SimmRiskClassConfig {
                 }
             }
         }
+        crate::frtb::psd_symmetric(&self.inter_bucket_corr, class_name).map_err(|e| {
+            AbsdeSimmXvaError::InvalidInput(format!("{class_name}: invalid inter_bucket_corr: {e}"))
+        })?;
         for (b_idx, b) in self.buckets.iter().enumerate() {
             let nf = b.risk_weights.len();
             if nf == 0 {
@@ -1676,6 +1742,11 @@ impl SimmRiskClassConfig {
                     }
                 }
             }
+            crate::frtb::psd_symmetric(&b.intra_corr, class_name).map_err(|e| {
+                AbsdeSimmXvaError::InvalidInput(format!(
+                    "{class_name} bucket {b_idx}: invalid intra_corr: {e}"
+                ))
+            })?;
         }
         Ok(())
     }
@@ -2050,6 +2121,12 @@ pub struct SimmMvaSensitivityReport<T: Real = f64> {
 pub fn compute_simm_mva_from_sensitivities<T: Real>(
     spec: &SimmMvaSensitivitySpec<T>,
 ) -> Result<SimmMvaSensitivityReport<T>, AbsdeSimmXvaError> {
+    TapeScope::rollback_on_err(|| compute_simm_mva_from_sensitivities_inner(spec))
+}
+
+fn compute_simm_mva_from_sensitivities_inner<T: Real>(
+    spec: &SimmMvaSensitivitySpec<T>,
+) -> Result<SimmMvaSensitivityReport<T>, AbsdeSimmXvaError> {
     let nt = spec.times.len();
     if nt == 0 {
         return Err(AbsdeSimmXvaError::InvalidInput(
@@ -2136,14 +2213,30 @@ pub fn compute_simm_mva_from_sensitivities<T: Real>(
                 raw
             };
             let cm = eval_single_class_simm(&spec.risk_classes[c], par_sens);
+            if !cm.all_lanes_finite() {
+                return Err(AbsdeSimmXvaError::NonFiniteExposure(format!(
+                    "slice {k} class {} margin is non-finite",
+                    SIMM_CLASS_NAMES[c]
+                )));
+            }
             class_margins[c] = cm;
             class_im_profiles[c].push(cm);
         }
         let im_k = compute_isda_simm_6_risk_classes(&class_margins);
+        if !im_k.all_lanes_finite() {
+            return Err(AbsdeSimmXvaError::NonFiniteExposure(format!(
+                "slice {k} SIMM IM is non-finite"
+            )));
+        }
         im_profile.push(im_k);
 
         let df_joint = (-eff_rate * t_k).exp();
         mva += spec.im_funding_spread * im_k * df_joint * dt;
+        if !mva.all_lanes_finite() {
+            return Err(AbsdeSimmXvaError::NonFiniteExposure(format!(
+                "slice {k} MVA is non-finite"
+            )));
+        }
     }
 
     Ok(SimmMvaSensitivityReport {

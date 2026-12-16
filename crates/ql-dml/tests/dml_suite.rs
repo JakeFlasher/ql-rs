@@ -325,3 +325,202 @@ fn jacobi_zero_offdiagonal_distinct_eigenvalue_curvature() {
     assert!(r.diff_pca_eigenvalues[0].d1[0].abs() < 1e-14);
     assert!((r.diff_pca_eigenvalues[0].d2[0][0] - 4.0 / 3.0).abs() < 1e-12);
 }
+
+#[test]
+fn iv_2sls_preserves_negative_instrument_covariance_and_ad_derivatives() {
+    use ql_ad::Dual;
+    let rep = evaluate_wooldridge_greene_2sls_iv_and_did(&WooldridgeGreene2slsDidSpec {
+        endogenous_x: vec![2.0, 1.0, -1.0, -2.0],
+        instrument_z: vec![-2.0, -1.0, 1.0, 2.0],
+        outcome_y: vec![6.0, 3.0, -3.0, -6.0],
+        treated_pre_mean: 1.0,
+        treated_post_mean: 2.5,
+        control_pre_mean: 0.5,
+        control_post_mean: 1.2,
+    });
+    assert!((rep.first_stage_instrument_pi1 + 1.0).abs() < 1e-12);
+    assert!((rep.two_stage_ls_iv_beta - 3.0).abs() < 1e-12);
+    assert!(rep.hausman_endogeneity_wedge.abs() < 1e-12);
+
+    type D = Dual<1>;
+    let c = D::from_value;
+    let y0 = D::variable(6.0, 0);
+    let rep_d = evaluate_wooldridge_greene_2sls_iv_and_did(&WooldridgeGreene2slsDidSpec {
+        endogenous_x: vec![c(2.0), c(1.0), c(-1.0), c(-2.0)],
+        instrument_z: vec![c(-2.0), c(-1.0), c(1.0), c(2.0)],
+        outcome_y: vec![y0, c(3.0), c(-3.0), c(-6.0)],
+        treated_pre_mean: c(1.0),
+        treated_post_mean: c(2.5),
+        control_pre_mean: c(0.5),
+        control_post_mean: c(1.2),
+    });
+    // d(zy / xz)/d(y0) = (z0 - mz) / xz = (-2) / (-10) = +0.2.
+    assert!((rep_d.two_stage_ls_iv_beta.val - 3.0).abs() < 1e-12);
+    assert!((rep_d.two_stage_ls_iv_beta.d[0] - 0.2).abs() < 1e-12);
+}
+
+#[test]
+fn harq_jump_day_and_abm_r2_noise_floor_regressions() {
+    let harq = evaluate_corsi_bollerslev_patton_quaedvlieg_harq_volatility(
+        &CorsiBollerslevPattonQuaedvliegHarqSpec {
+            intercept_beta0: 1.8e-5,
+            daily_persistence_beta_d: 0.42,
+            weekly_persistence_beta_w: 0.34,
+            monthly_persistence_beta_m: 0.20,
+            quarticity_attenuation_beta_q: -0.25,
+            daily_realized_variance_rv_d: 0.0012,
+            weekly_realized_variance_rv_w: 1.8e-4,
+            monthly_realized_variance_rv_m: 1.5e-4,
+            realized_quarticity_excess_rq: 2.5,
+        },
+    );
+    assert!(harq.harq_attenuated_rv_forecast >= 1e-8);
+    assert!(harq.annualized_harq_volatility_forecast.is_finite());
+    assert!(harq.annualized_harq_volatility_forecast > 0.0);
+    assert!(
+        (harq.annualized_harq_volatility_forecast.powi(2)
+            - 252.0 * harq.harq_attenuated_rv_forecast)
+            .abs()
+            < 1e-14
+    );
+
+    for delta in [0.0125, 0.02] {
+        let abm = evaluate_andersen_bollerslev_meddahi_rv_forecast_error_correction(
+            &AndersenBollerslevMeddahiRvForecastConfig {
+                raw_mincer_zarnowitz_r_squared: 0.35,
+                realized_variance_sample_variance: 0.00012,
+                mean_integrated_quarticity: 0.0048,
+                sampling_interval_delta: delta,
+                mincer_zarnowitz_slope: 1.0,
+            },
+        );
+        assert!(abm.latent_integrated_variance_dispersion > 0.0);
+        assert!(abm.attenuation_multiplier.is_finite() && abm.attenuation_multiplier > 0.0);
+        assert!(
+            abm.corrected_latent_iv_r_squared.is_finite()
+                && abm.corrected_latent_iv_r_squared > 0.0
+        );
+        assert!(
+            abm.sampling_frequency_raw_r_squared
+                .iter()
+                .all(|x| x.is_finite() && *x > 0.0)
+        );
+    }
+}
+
+#[test]
+fn ql_dml_fallible_kernels_rollback_active_tape_on_late_errors() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+
+    let guard = TapeScope::guard_with_capacity(2048);
+    let v1 = TapeScope::with_active(|t| t.input(1.0));
+    let v_bad = TapeScope::with_active(|t| t.input(0.9));
+
+    // 1. cholesky_lower_generic: 3x3 matrix with positive 2x2 leading block but negative 3rd Schur
+    // complement fails at i = 2 after recording rows 0 and 1 onto the tape.
+    let non_spd = vec![
+        vec![v1, v_bad, v_bad],
+        vec![v_bad, v1, v_bad],
+        vec![v_bad, v_bad, TapeVar::from_f64(0.5)],
+    ];
+    let snap_chol = TapeScope::with_active(|t| t.len());
+    assert!(cholesky_lower_generic(&non_spd).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_chol);
+    assert!(cholesky_lower_generic_typed(&non_spd).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_chol);
+
+    // 2. try_evaluate_dcc_garch: alpha + beta >= 1 records TapeVar addition during validation.
+    let dcc_bad = DccGarchSpec {
+        returns: vec![
+            vec![v1, TapeVar::from_f64(-0.01)],
+            vec![TapeVar::from_f64(0.02), v_bad],
+        ],
+        omega: vec![TapeVar::from_f64(1e-5), TapeVar::from_f64(1e-5)],
+        alpha: vec![TapeVar::from_f64(0.05), TapeVar::from_f64(0.05)],
+        beta: vec![TapeVar::from_f64(0.90), TapeVar::from_f64(0.90)],
+        dcc_alpha: v_bad,
+        dcc_beta: TapeVar::from_f64(0.25), // 0.9 + 0.25 >= 1.0!
+        portfolio_weights: vec![TapeVar::from_f64(0.5), TapeVar::from_f64(0.5)],
+    };
+    let snap_dcc = TapeScope::with_active(|t| t.len());
+    assert!(try_evaluate_dcc_garch(&dcc_bad).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_dcc);
+
+    // 3. try_evaluate_huge_savine_differential_pca_and_twin_dml: repeated eigenvalues (isotropic 2D)
+    // fail AFTER running the entire differential PCA evaluation!
+    let pca_deg = HugeSavineDifferentialPcaSpec {
+        state_samples: vec![
+            vec![v1, TapeVar::from_f64(0.0)],
+            vec![TapeVar::from_f64(0.0), v1],
+            vec![-v1, TapeVar::from_f64(0.0)],
+            vec![TapeVar::from_f64(0.0), -v1],
+        ],
+        payoff_samples: vec![v1, v1, v1, v1],
+        aad_gradient_samples: vec![
+            vec![v1, TapeVar::from_f64(0.0)],
+            vec![TapeVar::from_f64(0.0), v1],
+            vec![v1, TapeVar::from_f64(0.0)],
+            vec![TapeVar::from_f64(0.0), v1],
+        ],
+        twin_fd_gradient_samples: vec![
+            vec![v1, TapeVar::from_f64(0.0)],
+            vec![TapeVar::from_f64(0.0), v1],
+            vec![v1, TapeVar::from_f64(0.0)],
+            vec![TapeVar::from_f64(0.0), v1],
+        ],
+        retained_rank: 1,
+        ridge_regularization: TapeVar::from_f64(1e-4),
+    };
+    let snap_pca = TapeScope::with_active(|t| t.len());
+    assert!(try_evaluate_huge_savine_differential_pca_and_twin_dml(&pca_deg).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_pca);
+
+    // 4. ChebyshevTensorTrain rolls back tape on late non-finite Clenshaw evaluation.
+    let mut tt_bad = ChebyshevTensorTrain::<TapeVar<f64>>::from_function(
+        &[0.0],
+        &[1.0],
+        &ChebyshevTtConfig {
+            degree: 2,
+            ..Default::default()
+        },
+        |x| x[0],
+    )
+    .unwrap();
+    tt_bad.cores[0][0] = TapeVar::from_f64(f64::INFINITY);
+    let snap_tt = TapeScope::with_active(|t| t.len());
+    assert!(tt_bad.evaluate(&[v_bad]).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_tt);
+    assert!(tt_bad.eval_value_delta_gamma(&[v_bad]).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_tt);
+
+    // 5. SecondOrderTwinNet & GammaDiffPolynomialRegressor rollback on overflow / non-finite output.
+    let states = vec![vec![0.0], vec![0.5], vec![1.0], vec![1.5]];
+    let payoffs: Vec<f64> = states.iter().map(|s| s[0] * s[0]).collect();
+    let deltas: Vec<Vec<f64>> = states.iter().map(|s| vec![2.0 * s[0]]).collect();
+    let gammas: Vec<Vec<Vec<f64>>> = states.iter().map(|_| vec![vec![2.0]]).collect();
+    let poly = GammaDiffPolynomialRegressor::fit(
+        &states,
+        &payoffs,
+        &deltas,
+        &gammas,
+        &GammaDiffPolynomialConfig {
+            degree: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let huge_x = TapeScope::with_active(|t| t.input(1e200));
+    let snap_poly = TapeScope::with_active(|t| t.len());
+    assert!(poly.predict_value_delta_gamma(&[huge_x]).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_poly);
+
+    let mut net = SecondOrderTwinNet::new(1, vec![4], SmoothActivation::Tanh, 42).unwrap();
+    net.out_weights[0] = f64::INFINITY;
+    let snap_net = TapeScope::with_active(|t| t.len());
+    assert!(net.predict_value_delta_gamma(&[v_bad]).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_net);
+
+    if let Some(mut t) = guard.stop() {
+        t.clear();
+    }
+}

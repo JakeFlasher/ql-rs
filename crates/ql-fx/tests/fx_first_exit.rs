@@ -178,3 +178,26 @@ fn wide_corridor_tails_and_near_wall_complements() {
     .unwrap();
     assert!(no_carry.lower.probability > no_carry.upper.probability);
 }
+
+#[test]
+fn fx_first_exit_rolls_back_tape_on_err() {
+    use ql_ad::{TapeScope, TapeVar};
+
+    let guard = TapeScope::guard();
+    let (s, v) = TapeScope::with_active(|t| (t.input(1.0), t.input(0.0)));
+    let before = TapeScope::with_active(|t| t.len());
+    let res = Claim {
+        spot: s,
+        lower: TapeVar::from_f64(0.9),
+        upper: TapeVar::from_f64(1.1),
+        time: 1.0,
+        domestic_df: TapeVar::from_f64(0.98),
+        foreign_df: TapeVar::from_f64(0.99),
+        volatility: v,
+        previous_hit: None,
+    }
+    .price();
+    assert!(res.is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

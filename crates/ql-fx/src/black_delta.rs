@@ -198,86 +198,90 @@ impl<T: Real> FxDeltaCalculator<T> {
         foreign_df: T,
         std_dev: T,
     ) -> Result<Self, FxDeltaError> {
-        if ![spot, domestic_df, foreign_df].into_iter().all(positive)
-            || !std_dev.all_lanes_finite()
-            || std_dev.val() < 0.
-        {
-            return Err(FxDeltaError::InvalidInput);
-        }
-        let direct = spot * (foreign_df / domestic_df);
-        let forward = if positive(direct) {
-            direct
-        } else {
-            strike_at(spot, log_ratio(foreign_df, domestic_df))?
-        };
-        Ok(Self {
-            side,
-            convention,
-            spot,
-            forward,
-            weight: if convention.spot() {
-                foreign_df
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if ![spot, domestic_df, foreign_df].into_iter().all(positive)
+                || !std_dev.all_lanes_finite()
+                || std_dev.val() < 0.
+            {
+                return Err(FxDeltaError::InvalidInput);
+            }
+            let direct = spot * (foreign_df / domestic_df);
+            let forward = if positive(direct) {
+                direct
             } else {
-                T::one()
-            },
-            std_dev,
+                strike_at(spot, log_ratio(foreign_df, domestic_df))?
+            };
+            Ok(Self {
+                side,
+                convention,
+                spot,
+                forward,
+                weight: if convention.spot() {
+                    foreign_df
+                } else {
+                    T::one()
+                },
+                std_dev,
+            })
         })
     }
     pub fn forward(&self) -> T {
         self.forward
     }
     pub fn delta_from_strike(&self, k: T) -> Result<T, FxDeltaError> {
-        if !k.all_lanes_finite() || k.val() < 0. {
-            return Err(FxDeltaError::InvalidInput);
-        }
-        let (s, f, phi) = (self.std_dev, self.forward, self.side.sign());
-        let pa = self.convention.premium();
-        if k.val() == 0. {
-            return checked(if self.side == FxOptionSide::Put {
-                T::zero()
-            } else if pa {
-                self.weight * (k / f)
-            } else {
-                self.weight
-            });
-        }
-        if s.val() == 0. {
-            let d = f - k;
-            let prob = if d.val() == 0. {
-                if d.has_nonzero_derivative_lanes() {
-                    return Err(FxDeltaError::NotIdentified);
-                }
-                (s * (if pa { -0.5 } else { 0.5 }) * phi).norm_cdf()
-            } else if d.val() * phi > 0. {
-                T::one()
-            } else {
-                T::zero()
-            };
-            return checked(if pa {
-                if prob.val() == 0. {
-                    T::zero()
-                } else {
-                    strike_at(self.weight, log_ratio(k, f))? * prob * phi
-                }
-            } else {
-                self.weight * prob * phi
-            });
-        }
-        let x = log_ratio(k, f);
-        let z = (-x / s - s * 0.5) * phi;
-        if pa {
-            if self.side == FxOptionSide::Put && z.val() > 48. {
-                return Ok(-strike_at(self.weight, x)?);
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !k.all_lanes_finite() || k.val() < 0. {
+                return Err(FxDeltaError::InvalidInput);
             }
-            let v = if z.val() < -12. {
-                log_pa(z, s, phi) + self.weight.ln()
+            let (s, f, phi) = (self.std_dev, self.forward, self.side.sign());
+            let pa = self.convention.premium();
+            if k.val() == 0. {
+                return checked(if self.side == FxOptionSide::Put {
+                    T::zero()
+                } else if pa {
+                    self.weight * (k / f)
+                } else {
+                    self.weight
+                });
+            }
+            if s.val() == 0. {
+                let d = f - k;
+                let prob = if d.val() == 0. {
+                    if d.has_nonzero_derivative_lanes() {
+                        return Err(FxDeltaError::NotIdentified);
+                    }
+                    (s * (if pa { -0.5 } else { 0.5 }) * phi).norm_cdf()
+                } else if d.val() * phi > 0. {
+                    T::one()
+                } else {
+                    T::zero()
+                };
+                return checked(if pa {
+                    if prob.val() == 0. {
+                        T::zero()
+                    } else {
+                        strike_at(self.weight, log_ratio(k, f))? * prob * phi
+                    }
+                } else {
+                    self.weight * prob * phi
+                });
+            }
+            let x = log_ratio(k, f);
+            let z = (-x / s - s * 0.5) * phi;
+            if pa {
+                if self.side == FxOptionSide::Put && z.val() > 48. {
+                    return Ok(-strike_at(self.weight, x)?);
+                }
+                let v = if z.val() < -12. {
+                    log_pa(z, s, phi) + self.weight.ln()
+                } else {
+                    self.weight.ln() + x + log_phi(z)
+                };
+                checked(v.exp() * phi)
             } else {
-                self.weight.ln() + x + log_phi(z)
-            };
-            checked(v.exp() * phi)
-        } else {
-            checked(self.weight * ((-x / s + s * 0.5) * phi).norm_cdf() * phi)
-        }
+                checked(self.weight * ((-x / s + s * 0.5) * phi).norm_cdf() * phi)
+            }
+        })
     }
     // A mathematical root can round onto F (or onto a much different tail
     // probability) when a standard deviation spans too few floating-point strikes.
@@ -303,86 +307,90 @@ impl<T: Real> FxDeltaCalculator<T> {
     /// only an adjusted put strictly in its linear ITM region is invertible here. A
     /// floating-point strike must reproduce its delta to sqrt(machine epsilon) relative.
     pub fn strike_from_delta(&self, delta: T) -> Result<T, FxDeltaError> {
-        if !delta.all_lanes_finite() {
-            return Err(FxDeltaError::InvalidInput);
-        }
-        let phi = self.side.sign();
-        let target = delta * phi;
-        if target.val() <= 0. {
-            return Err(FxDeltaError::UnattainableDelta);
-        }
-        let p = target / self.weight;
-        let s = self.std_dev;
-        let v = s.val();
-        if v == 0. {
-            return if self.convention.premium() && phi < 0. && p.val() > 1. {
-                self.quoted_strike(log_ratio(target, self.weight), delta)
-            } else {
-                Err(FxDeltaError::NotIdentified)
-            };
-        }
-        if !self.convention.premium() {
-            if target.val() >= self.weight.val() {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !delta.all_lanes_finite() {
+                return Err(FxDeltaError::InvalidInput);
+            }
+            let phi = self.side.sign();
+            let target = delta * phi;
+            if target.val() <= 0. {
                 return Err(FxDeltaError::UnattainableDelta);
             }
-            if !(p.val() > 0. && p.val() < 1.) {
-                return Err(FxDeltaError::Numerical);
+            let p = target / self.weight;
+            let s = self.std_dev;
+            let v = s.val();
+            if v == 0. {
+                return if self.convention.premium() && phi < 0. && p.val() > 1. {
+                    self.quoted_strike(log_ratio(target, self.weight), delta)
+                } else {
+                    Err(FxDeltaError::NotIdentified)
+                };
             }
-            let z = try_inv_norm_cdf(p).map_err(|_| FxDeltaError::Numerical)?;
-            return self.quoted_strike(s * (s * 0.5 - z * phi), delta);
-        }
-        let lp = log_ratio(target, self.weight);
-        let lower = f64::from_bits(1).ln() - self.forward.val().ln();
-        let upper = f64::MAX.ln() - self.forward.val().ln();
-        let xlo = if phi > 0. {
-            let peak = peak_z(v)?;
-            let max_log = log_pa(peak, v, 1.);
-            let gap = max_log - lp.val();
-            let tol = 4. * f64::EPSILON * (1. + max_log.abs());
-            if gap < -tol {
-                return Err(FxDeltaError::UnattainableDelta);
+            if !self.convention.premium() {
+                if target.val() >= self.weight.val() {
+                    return Err(FxDeltaError::UnattainableDelta);
+                }
+                if !(p.val() > 0. && p.val() < 1.) {
+                    return Err(FxDeltaError::Numerical);
+                }
+                let z = try_inv_norm_cdf(p).map_err(|_| FxDeltaError::Numerical)?;
+                return self.quoted_strike(s * (s * 0.5 - z * phi), delta);
             }
-            if gap <= tol {
-                return Err(FxDeltaError::SingularInverse);
-            }
-            (-v * (peak + 0.5 * v)).max(lower)
-        } else {
-            lower
-        };
-        let residual = |x: f64| {
-            let z = (-x / v - 0.5 * v) * phi;
-            let log = if z < -12. {
-                log_pa(z, v, phi)
+            let lp = log_ratio(target, self.weight);
+            let lower = f64::from_bits(1).ln() - self.forward.val().ln();
+            let upper = f64::MAX.ln() - self.forward.val().ln();
+            let xlo = if phi > 0. {
+                let peak = peak_z(v)?;
+                let max_log = log_pa(peak, v, 1.);
+                let gap = max_log - lp.val();
+                let tol = 4. * f64::EPSILON * (1. + max_log.abs());
+                if gap < -tol {
+                    return Err(FxDeltaError::UnattainableDelta);
+                }
+                if gap <= tol {
+                    return Err(FxDeltaError::SingularInverse);
+                }
+                (-v * (peak + 0.5 * v)).max(lower)
             } else {
-                x + log_phi(z)
+                lower
             };
-            (lp.val() - log) * phi
-        };
-        let x = root(xlo, upper, residual)?;
-        // Work in standardized d2 units for the implicit derivatives; a small
-        // total vol should not square an already huge log-strike derivative.
-        let z0 = (-x / v - v * 0.5) * phi;
-        if z0 > 48. && phi < 0. {
-            return self.quoted_strike(lp, delta);
-        }
-        let hz = hazard(z0);
-        let slope = T::from_f64(hz) - s * phi;
-        let z = try_ift_lift_1d(z0, |z| log_pa(z, s, phi) - lp, slope, -hz * (z0 + hz))
-            .map_err(|_| FxDeltaError::SingularInverse)?;
-        self.quoted_strike(-s * (z * phi + s * 0.5), delta)
+            let residual = |x: f64| {
+                let z = (-x / v - 0.5 * v) * phi;
+                let log = if z < -12. {
+                    log_pa(z, v, phi)
+                } else {
+                    x + log_phi(z)
+                };
+                (lp.val() - log) * phi
+            };
+            let x = root(xlo, upper, residual)?;
+            // Work in standardized d2 units for the implicit derivatives; a small
+            // total vol should not square an already huge log-strike derivative.
+            let z0 = (-x / v - v * 0.5) * phi;
+            if z0 > 48. && phi < 0. {
+                return self.quoted_strike(lp, delta);
+            }
+            let hz = hazard(z0);
+            let slope = T::from_f64(hz) - s * phi;
+            let z = try_ift_lift_1d(z0, |z| log_pa(z, s, phi) - lp, slope, -hz * (z0 + hz))
+                .map_err(|_| FxDeltaError::SingularInverse)?;
+            self.quoted_strike(-s * (z * phi + s * 0.5), delta)
+        })
     }
     pub fn atm_strike(&self, mode: FxAtmConvention) -> Result<T, FxDeltaError> {
-        let s = self.std_dev;
-        match mode {
-            FxAtmConvention::Spot => Ok(self.spot),
-            FxAtmConvention::Forward => Ok(self.forward),
-            FxAtmConvention::PutCall50 if self.convention != FxDeltaConvention::Forward => {
-                Err(FxDeltaError::InvalidAtm)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let s = self.std_dev;
+            match mode {
+                FxAtmConvention::Spot => Ok(self.spot),
+                FxAtmConvention::Forward => Ok(self.forward),
+                FxAtmConvention::PutCall50 if self.convention != FxDeltaConvention::Forward => {
+                    Err(FxDeltaError::InvalidAtm)
+                }
+                FxAtmConvention::DeltaNeutral if self.convention.premium() => {
+                    strike_at(self.forward, -s * s * 0.5)
+                }
+                _ => strike_at(self.forward, s * s * 0.5),
             }
-            FxAtmConvention::DeltaNeutral if self.convention.premium() => {
-                strike_at(self.forward, -s * s * 0.5)
-            }
-            _ => strike_at(self.forward, s * s * 0.5),
-        }
+        })
     }
 }

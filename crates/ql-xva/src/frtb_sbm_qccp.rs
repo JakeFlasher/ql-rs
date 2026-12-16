@@ -424,96 +424,17 @@ pub fn power_two_scale(max_abs: f64) -> f64 {
     }
 }
 
-/// Lift `sum d_i^2 + 2 sum c_ij p_i p_j` with one dynamic contraction.
-fn lift_mixed_quadratic<T: Real>(diag: &[T], pair: &[T], coeff: &[T], scale: f64) -> T {
-    let n = diag.len();
-    let mut q = 0.0;
-    for x in diag {
-        let z = x.val() / scale;
-        q += z * z;
+/// Exact power-of-two scaling handling subnormal inputs without reciprocal overflow/underflow.
+#[inline]
+fn sbm_scalbn(mut x: f64, mut exp: i32) -> f64 {
+    if exp > 1023 {
+        x *= f64::from_bits(2046_u64 << 52);
+        exp -= 1023;
+    } else if exp < -1022 {
+        x *= f64::from_bits(54_u64 << 52); // 2^-969
+        exp += 969;
     }
-    let mut p = 0;
-    for i in 0..n {
-        for j in (i + 1)..n {
-            q += 2.0 * coeff[p].val() * (pair[i].val() / scale) * (pair[j].val() / scale);
-            p += 1;
-        }
-    }
-    let coeff_active = coeff.iter().any(Real::has_nonzero_derivative_lanes);
-    if !coeff_active
-        && !diag.iter().any(Real::has_nonzero_derivative_lanes)
-        && !pair.iter().any(Real::has_nonzero_derivative_lanes)
-    {
-        return T::from_f64(q);
-    }
-    let extra = if coeff_active { coeff.len() } else { 0 };
-    let mut inputs = Vec::with_capacity(2 * n + extra);
-    inputs.extend(diag.iter().map(|x| *x / scale));
-    inputs.extend(pair.iter().map(|x| *x / scale));
-    if coeff_active {
-        inputs.extend(coeff.iter().copied());
-    }
-    let grad = |a: usize| {
-        let mut g = 0.0;
-        if a < n {
-            g += 2.0 * (diag[a].val() / scale);
-        } else if a < 2 * n {
-            let i = a - n;
-            if i < n {
-                g = 0.0;
-                for (j, value) in pair.iter().enumerate().take(n) {
-                    if j != i {
-                        let (lo, hi) = if i < j { (i, j) } else { (j, i) };
-                        let k = pair_index(n, lo, hi);
-                        g += 2.0 * coeff[k].val() * (value.val() / scale);
-                    }
-                }
-            }
-        } else {
-            let k = a - 2 * n;
-            let (i, j) = pair_from_index(n, k);
-            g = 2.0 * (pair[i].val() / scale) * (pair[j].val() / scale);
-        }
-        ScaledJetCoeff::from_f64(g)
-    };
-    let hess = |a: usize, b: usize| {
-        let v = if a < n && b < n {
-            if a == b { 2.0 } else { 0.0 }
-        } else if a >= n && a < 2 * n && b >= n && b < 2 * n {
-            let i = a - n;
-            let j = b - n;
-            if i == j {
-                0.0
-            } else {
-                let (lo, hi) = if i < j { (i, j) } else { (j, i) };
-                2.0 * coeff[pair_index(n, lo, hi)].val()
-            }
-        } else if a >= n && a < 2 * n && b >= 2 * n {
-            let i = a - n;
-            let (u, v) = pair_from_index(n, b - 2 * n);
-            if i == u {
-                2.0 * pair[v].val() / scale
-            } else if i == v {
-                2.0 * pair[u].val() / scale
-            } else {
-                0.0
-            }
-        } else if b >= n && b < 2 * n && a >= 2 * n {
-            let i = b - n;
-            let (u, v) = pair_from_index(n, a - 2 * n);
-            if i == u {
-                2.0 * pair[v].val() / scale
-            } else if i == v {
-                2.0 * pair[u].val() / scale
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-        ScaledJetCoeff::from_f64(v)
-    };
-    T::lift_jet2_fn(&inputs, q, grad, hess)
+    x * f64::from_bits(((exp + 1023) as u64) << 52)
 }
 
 #[inline]
@@ -534,39 +455,162 @@ fn pair_from_index(n: usize, k: usize) -> (usize, usize) {
     (i, i + 1 + k.saturating_sub(offset))
 }
 
+/// Lift `sqrt(sum d_i^2 + 2 sum c_ij p_i p_j)` directly on unscaled inputs using
+/// exponent-separated `ScaledJetCoeff` partials so tiny/huge scales never overflow AD lanes.
 fn mixed_root<T: Real>(
     diag: &[T],
     pair: &[T],
     coeff: &[T],
 ) -> Result<(T, f64), FrtbSbmQccpErrorV17> {
-    if diag.len() != pair.len() {
+    let n = diag.len();
+    if n != pair.len() {
         return Err(FrtbSbmQccpErrorV17::InvalidDimension(
             "quadratic vectors differ".into(),
         ));
+    }
+    if n == 0 {
+        return Ok((T::zero(), 0.0));
     }
     let max_abs = diag
         .iter()
         .chain(pair)
         .map(|x| x.val().abs())
-        .fold(0.0, f64::max);
+        .fold(0.0_f64, f64::max);
     if !max_abs.is_finite() {
         return Err(FrtbSbmQccpErrorV17::NonFiniteInput(
             "quadratic input".into(),
         ));
     }
-    let scale = power_two_scale(max_abs);
-    let q = lift_mixed_quadratic(diag, pair, coeff, scale);
-    if !q.all_lanes_finite() {
+    if max_abs == 0.0 {
+        return Ok((T::zero(), 0.0));
+    }
+
+    let exp = ScaledJetCoeff::from_f64(max_abs).exp2 as i32;
+    let d_hat: Vec<f64> = diag.iter().map(|x| sbm_scalbn(x.val(), -exp)).collect();
+    let p_hat: Vec<f64> = pair.iter().map(|x| sbm_scalbn(x.val(), -exp)).collect();
+
+    let mut q_hat = 0.0_f64;
+    for &z in &d_hat {
+        q_hat += z * z;
+    }
+    let mut p_idx = 0;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            q_hat += 2.0 * coeff[p_idx].val() * p_hat[i] * p_hat[j];
+            p_idx += 1;
+        }
+    }
+    if !q_hat.is_finite() {
+        return Err(FrtbSbmQccpErrorV17::Numerical(
+            "non-finite quadratic value".into(),
+        ));
+    }
+    if q_hat <= 0.0 {
+        return Ok((T::zero(), q_hat));
+    }
+
+    let r_hat = q_hat.sqrt();
+    let k0 = sbm_scalbn(r_hat, exp);
+    if !k0.is_finite() || k0 == 0.0 {
+        return Err(FrtbSbmQccpErrorV17::Numerical(
+            "non-finite quadratic root".into(),
+        ));
+    }
+
+    let coeff_active = coeff.iter().any(Real::has_nonzero_derivative_lanes);
+    if !coeff_active
+        && !diag.iter().any(Real::has_nonzero_derivative_lanes)
+        && !pair.iter().any(Real::has_nonzero_derivative_lanes)
+    {
+        return Ok((T::from_f64(k0), q_hat));
+    }
+
+    let extra = if coeff_active { coeff.len() } else { 0 };
+    let mut inputs = Vec::with_capacity(2 * n + extra);
+    inputs.extend_from_slice(diag);
+    inputs.extend_from_slice(pair);
+    if coeff_active {
+        inputs.extend_from_slice(coeff);
+    }
+
+    // Dimensionless scaled first derivatives k_hat[a] = (dQ_hat / d x_hat_a) / (2 * r_hat):
+    // - for a < 2*n: dK / d x_a = k_hat[a] (scale-invariant, exp2 shift = 0)
+    // - for a >= 2*n: dK / d c_k = 2^exp * k_hat[a] (exp2 shift = +exp)
+    let mut k_hat = vec![0.0_f64; 2 * n + extra];
+    for a in 0..n {
+        k_hat[a] = d_hat[a] / r_hat;
+    }
+    for i in 0..n {
+        let mut s = 0.0_f64;
+        for (j, &pj) in p_hat.iter().enumerate() {
+            if j != i {
+                let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                s += coeff[pair_index(n, lo, hi)].val() * pj;
+            }
+        }
+        k_hat[n + i] = s / r_hat;
+    }
+    if coeff_active {
+        for k in 0..coeff.len() {
+            let (i, j) = pair_from_index(n, k);
+            k_hat[2 * n + k] = (p_hat[i] * p_hat[j]) / r_hat;
+        }
+    }
+
+    let exp_i64 = i64::from(exp);
+    let grad = |a: usize| {
+        let c = ScaledJetCoeff::from_f64(k_hat[a]);
+        if a < 2 * n { c } else { c.scale_exp2(exp_i64) }
+    };
+    let hess = |a: usize, b: usize| {
+        if a < 2 * n && b < 2 * n {
+            let half_h = if a < n && b < n {
+                if a == b { 1.0 } else { 0.0 }
+            } else if a >= n && b >= n {
+                let i = a - n;
+                let j = b - n;
+                if i == j {
+                    0.0
+                } else {
+                    let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                    coeff[pair_index(n, lo, hi)].val()
+                }
+            } else {
+                0.0
+            };
+            ScaledJetCoeff::from_f64((half_h - k_hat[a] * k_hat[b]) / r_hat).scale_exp2(-exp_i64)
+        } else if a >= 2 * n && b >= 2 * n {
+            ScaledJetCoeff::from_f64(-(k_hat[a] * k_hat[b]) / r_hat).scale_exp2(exp_i64)
+        } else {
+            let (v_idx, c_idx) = if a < 2 * n {
+                (a, b - 2 * n)
+            } else {
+                (b, a - 2 * n)
+            };
+            let half_h = if v_idx >= n {
+                let i = v_idx - n;
+                let (u, v) = pair_from_index(n, c_idx);
+                if i == u {
+                    p_hat[v]
+                } else if i == v {
+                    p_hat[u]
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            ScaledJetCoeff::from_f64((half_h - k_hat[a] * k_hat[b]) / r_hat)
+        }
+    };
+
+    let out = T::lift_jet2_fn(&inputs, k0, grad, hess);
+    if !out.all_lanes_finite() {
         return Err(FrtbSbmQccpErrorV17::Numerical(
             "non-finite quadratic lanes".into(),
         ));
     }
-    let qv = q.val();
-    if qv <= 0.0 {
-        Ok((T::zero(), qv))
-    } else {
-        Ok((q.sqrt() * scale, qv))
-    }
+    Ok((out, q_hat))
 }
 
 fn scenario_corr<T: Real>(
@@ -917,6 +961,12 @@ fn scenario_charge<T: Real>(
 pub fn try_compute_frtb_sbm_v17<T: Real>(
     spec: &FrtbSbmSpecV17<T>,
 ) -> Result<FrtbSbmReportV17<T>, FrtbSbmQccpErrorV17> {
+    ql_ad::TapeScope::rollback_on_err(|| try_compute_frtb_sbm_v17_inner(spec))
+}
+
+fn try_compute_frtb_sbm_v17_inner<T: Real>(
+    spec: &FrtbSbmSpecV17<T>,
+) -> Result<FrtbSbmReportV17<T>, FrtbSbmQccpErrorV17> {
     validate_sbm_spec(spec)?;
     let mut kinks = Vec::new();
     let mut nondiff = false;
@@ -1033,37 +1083,55 @@ pub(crate) fn exact_quotient<T: Real>(num: T, den: T) -> T {
     let a = num.val();
     let b = den.val();
     let val = a / b;
-    let inv_b = 1.0 / b;
-    let inv_b2 = inv_b * inv_b;
-    let inv_b3 = inv_b2 * inv_b;
-    let g_den = -a * inv_b2;
-    let h_den = 2.0 * a * inv_b3;
-    if val.is_finite()
-        && inv_b.is_finite()
-        && inv_b3.is_finite()
-        && inv_b3 != 0.0
-        && g_den.is_finite()
-        && h_den.is_finite()
-    {
-        T::lift_jet2_fn(
-            &[num, den],
-            val,
-            |idx| ScaledJetCoeff::from_f64(if idx == 0 { inv_b } else { g_den }),
-            |i, j| {
-                ScaledJetCoeff::from_f64(match (i, j) {
-                    (0, 0) => 0.0,
-                    (0, 1) | (1, 0) => -inv_b2,
-                    _ => h_den,
-                })
-            },
-        )
-    } else {
-        num / den
+    if !val.is_finite() || !a.is_finite() || !b.is_finite() || b == 0.0 {
+        return num / den;
     }
+    if !num.has_nonzero_derivative_lanes() && !den.has_nonzero_derivative_lanes() {
+        return T::from_f64(val);
+    }
+    // Scale numerator and denominator by exact powers of two so 1/b_hat, 1/b_hat^2,
+    // and 1/b_hat^3 stay in [1, 8] with full 53-bit precision even when 1/b^3 would
+    // be IEEE-754 subnormal or overflow/underflow.
+    let exp_b = ScaledJetCoeff::from_f64(b).exp2 as i32;
+    let b_hat = sbm_scalbn(b, -exp_b);
+    let inv_b_hat = 1.0 / b_hat;
+    let inv_b2_hat = inv_b_hat * inv_b_hat;
+    let inv_b3_hat = inv_b2_hat * inv_b_hat;
+
+    let (exp_a, a_hat) = if a == 0.0 {
+        (0_i32, 0.0_f64)
+    } else {
+        let ea = ScaledJetCoeff::from_f64(a).exp2 as i32;
+        (ea, sbm_scalbn(a, -ea))
+    };
+
+    let eb = i64::from(exp_b);
+    let ea = i64::from(exp_a);
+    let g_num = ScaledJetCoeff::from_f64(inv_b_hat).scale_exp2(-eb);
+    let g_den = ScaledJetCoeff::from_f64(-a_hat * inv_b2_hat).scale_exp2(ea - 2 * eb);
+    let h_ab = ScaledJetCoeff::from_f64(-inv_b2_hat).scale_exp2(-2 * eb);
+    let h_bb = ScaledJetCoeff::from_f64(2.0 * a_hat * inv_b3_hat).scale_exp2(ea - 3 * eb);
+
+    T::lift_jet2_fn(
+        &[num, den],
+        val,
+        |idx| if idx == 0 { g_num } else { g_den },
+        |i, j| match (i, j) {
+            (0, 0) => ScaledJetCoeff::ZERO,
+            (0, 1) | (1, 0) => h_ab,
+            _ => h_bb,
+        },
+    )
 }
 
 #[inline(never)]
 pub fn try_compute_qccp_v17<T: Real>(
+    spec: &QccpSpecV17<T>,
+) -> Result<QccpReportV17<T>, FrtbSbmQccpErrorV17> {
+    ql_ad::TapeScope::rollback_on_err(|| try_compute_qccp_v17_inner(spec))
+}
+
+fn try_compute_qccp_v17_inner<T: Real>(
     spec: &QccpSpecV17<T>,
 ) -> Result<QccpReportV17<T>, FrtbSbmQccpErrorV17> {
     if spec.accounts.is_empty() {
@@ -1165,6 +1233,11 @@ pub fn try_compute_qccp_v17<T: Real>(
             T::zero()
         } else {
             let ratio = exact_quotient(numerator, denom);
+            if !ratio.all_lanes_finite() {
+                return Err(FrtbSbmQccpErrorV17::Numerical(
+                    "non-finite default-fund ratio".into(),
+                ));
+            }
             let floor = df * 0.08 * 0.02;
             if ratio.val() >= floor.val() {
                 if ratio.val() == floor.val() {
@@ -1264,25 +1337,27 @@ pub fn try_compute_frtb_sbm_qccp_v17<T: Real>(
     sbm: &FrtbSbmSpecV17<T>,
     qccp: Option<&QccpSpecV17<T>>,
 ) -> Result<FrtbSbmQccpReportV17<T>, FrtbSbmQccpErrorV17> {
-    let sbm_report = try_compute_frtb_sbm_v17(sbm)?;
-    let bilateral = sbm_report.charge + sbm_report.rrao.total;
-    let qreport = qccp.map(try_compute_qccp_v17).transpose()?;
-    let qcap = qreport.as_ref().map(|q| bilateral + q.total_k_cm);
-    let total = qcap.unwrap_or(bilateral);
-    if !bilateral.all_lanes_finite()
-        || qcap.as_ref().is_some_and(|x| !x.all_lanes_finite())
-        || !total.all_lanes_finite()
-    {
-        return Err(FrtbSbmQccpErrorV17::Numerical(
-            "non-finite combined capital".into(),
-        ));
-    }
-    Ok(FrtbSbmQccpReportV17 {
-        sbm: sbm_report,
-        qccp: qreport,
-        bilateral_capital: bilateral,
-        qccp_capital: qcap,
-        total_capital: total,
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let sbm_report = try_compute_frtb_sbm_v17(sbm)?;
+        let bilateral = sbm_report.charge + sbm_report.rrao.total;
+        let qreport = qccp.map(try_compute_qccp_v17).transpose()?;
+        let qcap = qreport.as_ref().map(|q| bilateral + q.total_k_cm);
+        let total = qcap.unwrap_or(bilateral);
+        if !bilateral.all_lanes_finite()
+            || qcap.as_ref().is_some_and(|x| !x.all_lanes_finite())
+            || !total.all_lanes_finite()
+        {
+            return Err(FrtbSbmQccpErrorV17::Numerical(
+                "non-finite combined capital".into(),
+            ));
+        }
+        Ok(FrtbSbmQccpReportV17 {
+            sbm: sbm_report,
+            qccp: qreport,
+            bilateral_capital: bilateral,
+            qccp_capital: qcap,
+            total_capital: total,
+        })
     })
 }
 

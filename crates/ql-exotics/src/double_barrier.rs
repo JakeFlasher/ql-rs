@@ -40,10 +40,22 @@ pub fn price_double_barrier_option<T: Real>(spec: &DoubleBarrierOptionSpec<T>) -
             DoubleBarrierType::KnockIn => vanilla,
         };
     }
-    if spec.expiry.val() <= 0.0 || spec.vol.val() <= 0.0 {
+    if spec.expiry.val() <= 0.0 {
         return match spec.barrier_type {
-            DoubleBarrierType::KnockOut => T::zero(),
-            DoubleBarrierType::KnockIn => vanilla,
+            DoubleBarrierType::KnockOut => vanilla,
+            DoubleBarrierType::KnockIn => T::zero(),
+        };
+    }
+    if spec.vol.val() <= 0.0 {
+        let fwd = spec.spot * ((spec.rate - spec.div_yield) * spec.expiry).exp();
+        let ko = if fwd.val() > spec.barrier_lo.val() && fwd.val() < spec.barrier_hi.val() {
+            vanilla
+        } else {
+            T::zero()
+        };
+        return match spec.barrier_type {
+            DoubleBarrierType::KnockOut => ko,
+            DoubleBarrierType::KnockIn => vanilla - ko,
         };
     }
     let std = spec.vol * spec.expiry.sqrt();

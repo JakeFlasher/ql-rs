@@ -2915,4 +2915,49 @@ mod frtb_drc_workstation_regressions {
             proposal_banner = "FRTB-SA/DRC/QCCP — proposal only",
         };
     }
+
+    #[test]
+    fn step_tick_handles_edge_case_base_market_quotes_without_panicking() {
+        let mut ws_spot = DeskWorkstation::new();
+        ws_spot.base_market.eq_spot = 0.0;
+        let f_spot = ws_spot.step_tick();
+        assert!(f_spot.total_npv.is_finite());
+
+        let mut ws_inf = DeskWorkstation::new();
+        ws_inf.base_market.inflation_quotes = vec![("1Y".into(), -1.5)];
+        let f_inf = ws_inf.step_tick();
+        assert!(f_inf.total_npv.is_finite());
+
+        let mut ws_nan = DeskWorkstation::new();
+        ws_nan.base_market.ois_quotes[0] = f64::NAN;
+        ws_nan.base_market.fwd_quotes[1] = f64::INFINITY;
+        ws_nan.base_market.eq_vol = f64::NAN;
+        let f_nan = ws_nan.step_tick();
+        assert!(f_nan.total_npv.is_finite());
+
+        for ois in [[-0.04; 3], [-0.005; 3], [0.0; 3], [0.50; 3]] {
+            let mut ws_ois = DeskWorkstation::new();
+            ws_ois.base_market.ois_quotes = ois;
+            let f_ois = ws_ois.step_tick();
+            assert!(
+                f_ois.total_npv.is_finite(),
+                "non-finite NPV for ois_quotes={ois:?}"
+            );
+        }
+
+        for vol in [3.50_f64, 5.0] {
+            let mut ws_vol = DeskWorkstation::new();
+            ws_vol.base_market.eq_vol = vol;
+            let f_vol = ws_vol.step_tick();
+            assert!(
+                f_vol.total_npv.is_finite(),
+                "non-finite NPV for eq_vol={vol}"
+            );
+        }
+
+        let mut ws_high_spot = DeskWorkstation::new();
+        ws_high_spot.base_market.eq_spot = 1e12;
+        let f_high_spot = ws_high_spot.step_tick();
+        assert!(f_high_spot.total_npv.is_finite());
+    }
 }

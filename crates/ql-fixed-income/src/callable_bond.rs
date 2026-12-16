@@ -192,133 +192,141 @@ impl<T: Real> CallableFixedRateBond<T> {
         oas: T,
         steps: usize,
     ) -> Result<T, CallableBondError> {
-        check_coupon_times(
-            self.coupon_times.iter().map(|t| t.val()),
-            self.maturity.val(),
-        )
-        .map_err(|_| CallableBondError::InvalidInput("coupon schedule or maturity"))?;
-        if [short_rate, oas].iter().any(|x| !x.val().is_finite())
-            || [rate_vol, self.face_amount, self.coupon_rate]
+        ql_ad::TapeScope::rollback_on_err(|| {
+            check_coupon_times(
+                self.coupon_times.iter().map(|t| t.val()),
+                self.maturity.val(),
+            )
+            .map_err(|_| CallableBondError::InvalidInput("coupon schedule or maturity"))?;
+            if [short_rate, oas, self.maturity]
                 .iter()
-                .any(|x| !x.val().is_finite() || x.val() < 0.0)
-            || self.schedule.iter().any(|c| {
-                !c.exercise_time.val().is_finite()
-                    || c.exercise_time.val() < 0.0
-                    || c.exercise_time.val() > self.maturity.val()
-                    || !c.clean_strike.val().is_finite()
-                    || c.clean_strike.val() < 0.0
-            })
-            || (self.maturity.val() > 0.0 && !(1..=4096).contains(&steps))
-        {
-            return Err(CallableBondError::InvalidInput(
-                "financial inputs, exercise schedule or steps",
-            ));
-        }
-        if self.maturity.val() == 0.0 {
-            let mut value = self.face_amount;
-            for c in &self.schedule {
-                value = if c.is_call {
-                    value.min_val(c.clean_strike)
-                } else {
-                    value.max_val(c.clean_strike)
-                };
+                .any(|x| !x.all_lanes_finite())
+                || self.coupon_times.iter().any(|t| !t.all_lanes_finite())
+                || [rate_vol, self.face_amount, self.coupon_rate]
+                    .iter()
+                    .any(|x| !x.all_lanes_finite() || x.val() < 0.0)
+                || self.schedule.iter().any(|c| {
+                    !c.exercise_time.all_lanes_finite()
+                        || c.exercise_time.val() < 0.0
+                        || c.exercise_time.val() > self.maturity.val()
+                        || !c.clean_strike.all_lanes_finite()
+                        || c.clean_strike.val() < 0.0
+                })
+                || (self.maturity.val() > 0.0 && !(1..=4096).contains(&steps))
+            {
+                return Err(CallableBondError::InvalidInput(
+                    "financial inputs, exercise schedule or steps",
+                ));
             }
-            return Ok(value);
-        }
-        let n = steps;
-        let dt = self.maturity / n as f64;
-        let vol_step = rate_vol * dt.sqrt();
-        // Fit each level using discounted Arrow–Debreu state prices, not
-        // deterministic forward rates: volatility changes expected discounts.
-        let mut values = vec![T::zero(); n + 1];
-        let mut next = vec![T::zero(); n + 1];
-        let mut theta_step = Vec::with_capacity(n);
-        values[0] = T::one();
-        for j in 0..n {
-            next[..=j + 1].fill(T::zero());
-            for i in 0..=j {
-                let node_rate = short_rate + oas + vol_step * (2.0 * i as f64 - j as f64);
-                let state_price = values[i] * (-node_rate * dt).exp() * 0.5;
-                next[i] += state_price;
-                next[i + 1] += state_price;
-            }
-            let unshifted = next[..=j + 1].iter().copied().fold(T::zero(), |a, q| a + q);
-            let target = (-(short_rate + oas) * dt * (j + 1) as f64).exp();
-            let scale = target / unshifted;
-            theta_step.push(-scale.ln() / dt);
-            next[..=j + 1].iter_mut().for_each(|q| *q *= scale);
-            std::mem::swap(&mut values, &mut next);
-        }
-        let mut step_coupons = vec![T::zero(); n + 1];
-        for (idx, &t) in self.coupon_times.iter().enumerate() {
-            let step_idx = ((t / dt).val().round() as usize).min(n);
-            let cashflow = self.coupon_amount(idx);
-            step_coupons[step_idx] += cashflow;
-        }
-        // Principal is paid at maturity; the final coupon is added at the
-        // maturity node just like every other coupon below.
-        let exercise_steps: Vec<(usize, bool, T)> = self
-            .schedule
-            .iter()
-            .map(|c| {
-                (
-                    ((c.exercise_time / dt).val().round() as usize).min(n),
-                    c.is_call,
-                    c.clean_strike,
-                )
-            })
-            .collect();
-        let mut terminal = self.face_amount;
-        for &(step, is_call, strike) in &exercise_steps {
-            if step == n {
-                terminal = if is_call {
-                    terminal.min_val(strike)
-                } else {
-                    terminal.max_val(strike)
-                };
-            }
-        }
-        values.fill(terminal + step_coupons[n]);
-        for j in (0..n).rev() {
-            let base_rate = short_rate + oas + theta_step[j];
-            for i in 0..=j {
-                let short_node = base_rate + vol_step * (2.0 * i as f64 - j as f64);
-                let disc = (-short_node * dt).exp();
-                next[i] = (values[i] + values[i + 1]) * disc * 0.5;
-            }
-            // Callability strikes are clean prices: a coupon paid on the
-            // exercise date is received in addition to the call/put amount.
-            // Apply the exercise condition to the ex-coupon continuation and
-            // add any date cashflow afterwards; between dates the strike must
-            // also include interest accrued since the previous payment.
-            let accrued = ex_coupon_accrued_interest(
-                dt * j as f64,
-                self.coupon_times.iter().enumerate().map(|(i, &time)| {
-                    let step = ((time / dt).val().round() as usize).min(n);
-                    (dt * step as f64, self.coupon_amount(i))
-                }),
-            );
-            for &(exercise_step, is_call, clean_strike) in &exercise_steps {
-                if exercise_step != j {
-                    continue;
-                }
-                let strike = clean_strike + accrued;
-                for value in &mut next[..=j] {
-                    *value = if is_call {
-                        value.min_val(strike)
+            if self.maturity.val() == 0.0 {
+                let mut value = self.face_amount;
+                for c in &self.schedule {
+                    value = if c.is_call {
+                        value.min_val(c.clean_strike)
                     } else {
-                        value.max_val(strike)
+                        value.max_val(c.clean_strike)
+                    };
+                }
+                return value
+                    .all_lanes_finite()
+                    .then_some(value)
+                    .ok_or(CallableBondError::NonFiniteValue);
+            }
+            let n = steps;
+            let dt = self.maturity / n as f64;
+            let vol_step = rate_vol * dt.sqrt();
+            // Fit each level using discounted Arrow–Debreu state prices, not
+            // deterministic forward rates: volatility changes expected discounts.
+            let mut values = vec![T::zero(); n + 1];
+            let mut next = vec![T::zero(); n + 1];
+            let mut theta_step = Vec::with_capacity(n);
+            values[0] = T::one();
+            for j in 0..n {
+                next[..=j + 1].fill(T::zero());
+                for i in 0..=j {
+                    let node_rate = short_rate + oas + vol_step * (2.0 * i as f64 - j as f64);
+                    let state_price = values[i] * (-node_rate * dt).exp() * 0.5;
+                    next[i] += state_price;
+                    next[i + 1] += state_price;
+                }
+                let unshifted = next[..=j + 1].iter().copied().fold(T::zero(), |a, q| a + q);
+                let target = (-(short_rate + oas) * dt * (j + 1) as f64).exp();
+                let scale = target / unshifted;
+                theta_step.push(-scale.ln() / dt);
+                next[..=j + 1].iter_mut().for_each(|q| *q *= scale);
+                std::mem::swap(&mut values, &mut next);
+            }
+            let mut step_coupons = vec![T::zero(); n + 1];
+            for (idx, &t) in self.coupon_times.iter().enumerate() {
+                let step_idx = ((t / dt).val().round() as usize).min(n);
+                let cashflow = self.coupon_amount(idx);
+                step_coupons[step_idx] += cashflow;
+            }
+            // Principal is paid at maturity; the final coupon is added at the
+            // maturity node just like every other coupon below.
+            let exercise_steps: Vec<(usize, bool, T)> = self
+                .schedule
+                .iter()
+                .map(|c| {
+                    (
+                        ((c.exercise_time / dt).val().round() as usize).min(n),
+                        c.is_call,
+                        c.clean_strike,
+                    )
+                })
+                .collect();
+            let mut terminal = self.face_amount;
+            for &(step, is_call, strike) in &exercise_steps {
+                if step == n {
+                    terminal = if is_call {
+                        terminal.min_val(strike)
+                    } else {
+                        terminal.max_val(strike)
                     };
                 }
             }
-            let coupon = step_coupons[j];
-            next[..=j].iter_mut().for_each(|value| *value += coupon);
-            std::mem::swap(&mut values, &mut next);
-        }
-        if !values[0].val().is_finite() {
-            return Err(CallableBondError::NonFiniteValue);
-        }
-        Ok(values[0])
+            values.fill(terminal + step_coupons[n]);
+            for j in (0..n).rev() {
+                let base_rate = short_rate + oas + theta_step[j];
+                for i in 0..=j {
+                    let short_node = base_rate + vol_step * (2.0 * i as f64 - j as f64);
+                    let disc = (-short_node * dt).exp();
+                    next[i] = (values[i] + values[i + 1]) * disc * 0.5;
+                }
+                // Callability strikes are clean prices: a coupon paid on the
+                // exercise date is received in addition to the call/put amount.
+                // Apply the exercise condition to the ex-coupon continuation and
+                // add any date cashflow afterwards; between dates the strike must
+                // also include interest accrued since the previous payment.
+                let accrued = ex_coupon_accrued_interest(
+                    dt * j as f64,
+                    self.coupon_times.iter().enumerate().map(|(i, &time)| {
+                        let step = ((time / dt).val().round() as usize).min(n);
+                        (dt * step as f64, self.coupon_amount(i))
+                    }),
+                );
+                for &(exercise_step, is_call, clean_strike) in &exercise_steps {
+                    if exercise_step != j {
+                        continue;
+                    }
+                    let strike = clean_strike + accrued;
+                    for value in &mut next[..=j] {
+                        *value = if is_call {
+                            value.min_val(strike)
+                        } else {
+                            value.max_val(strike)
+                        };
+                    }
+                }
+                let coupon = step_coupons[j];
+                next[..=j].iter_mut().for_each(|value| *value += coupon);
+                std::mem::swap(&mut values, &mut next);
+            }
+            if !values[0].all_lanes_finite() {
+                return Err(CallableBondError::NonFiniteValue);
+            }
+            Ok(values[0])
+        })
     }
     pub fn solve_callable_bond_oas(
         &self,
@@ -450,7 +458,9 @@ fn callable_tree_with_spread_derivatives<T: Real>(
     let mut state_prices = vec![T::zero(); n + 1];
     let mut next_prices = vec![T::zero(); n + 1];
     state_prices[0] = T::one();
-    if !vol_step.val().is_finite() || !base_discount.val().is_finite() || base_discount.val() <= 0.0
+    if !vol_step.all_lanes_finite()
+        || !base_discount.all_lanes_finite()
+        || base_discount.val() <= 0.0
     {
         return Err(CallableBondError::NonFiniteValue);
     }
@@ -459,11 +469,11 @@ fn callable_tree_with_spread_derivatives<T: Real>(
         for (i, &q) in state_prices[..=j].iter().enumerate() {
             z += q * (-vol_step * (2.0 * i as f64 - j as f64) * dt).exp();
         }
-        if !z.val().is_finite() || z.val() <= 0.0 {
+        if !z.all_lanes_finite() || z.val() <= 0.0 {
             return Err(CallableBondError::NonFiniteValue);
         }
         *discount = base_discount / z;
-        if !discount.val().is_finite() || discount.val() <= 0.0 {
+        if !discount.all_lanes_finite() || discount.val() <= 0.0 {
             return Err(CallableBondError::NonFiniteValue);
         }
         next_prices.fill(T::zero());
@@ -474,7 +484,7 @@ fn callable_tree_with_spread_derivatives<T: Real>(
         }
         if next_prices[..=j + 1]
             .iter()
-            .any(|q| !q.val().is_finite() || q.val() < 0.0)
+            .any(|q| !q.all_lanes_finite() || q.val() < 0.0)
         {
             return Err(CallableBondError::NonFiniteValue);
         }
@@ -505,7 +515,7 @@ fn callable_tree_with_spread_derivatives<T: Real>(
         for i in 0..=j {
             let state_shift = 2.0 * (i as f64) - (j as f64);
             let df = discounts[j] * (-(oas + vol_step * state_shift) * dt).exp();
-            if !df.val().is_finite() || df.val() <= 0.0 {
+            if !df.all_lanes_finite() || df.val() <= 0.0 {
                 return Err(CallableBondError::NonFiniteValue);
             }
             let cont_str = (straight_vals[i] + straight_vals[i + 1]) * df * 0.5;
@@ -535,7 +545,7 @@ fn callable_tree_with_spread_derivatives<T: Real>(
             second[i] = d2;
             if [next_str[i], next_call[i], d1, d2]
                 .iter()
-                .any(|x| !x.val().is_finite())
+                .any(|x| !x.all_lanes_finite())
             {
                 return Err(CallableBondError::NonFiniteValue);
             }
@@ -555,76 +565,83 @@ pub fn analyze_callable_bond_oas_ad<T: Real>(
 pub fn try_analyze_callable_bond_oas_ad<T: Real>(
     s: &CallableBondOasSpec<T>,
 ) -> Result<CallableBondOasReport<T>, CallableBondError> {
-    check_coupon_times(
-        s.payment_times.iter().copied(),
-        s.payment_times.last().copied().unwrap_or(0.0),
-    )
-    .map_err(|_| CallableBondError::InvalidInput("payment times"))?;
-    if s.payment_times.is_empty()
-        || !(1..=4096).contains(&s.tree_steps)
-        || !s.short_rate.val().is_finite()
-        || !s.smoothing_eps.is_finite()
-        || s.smoothing_eps < 0.0
-        || [s.face_amount, s.coupon_rate, s.short_rate_vol]
-            .into_iter()
-            .chain(s.call_price)
-            .chain(s.put_price)
-            .any(|x| !x.val().is_finite() || x.val() < 0.0)
-    {
-        return Err(CallableBondError::InvalidInput("OAS model inputs"));
-    }
-    let s_f64 = CallableBondOasSpec::<f64> {
-        market_dirty_price: s.market_dirty_price.val(),
-        face_amount: s.face_amount.val(),
-        coupon_rate: s.coupon_rate.val(),
-        payment_times: s.payment_times.clone(),
-        call_price: s.call_price.map(|v| v.val()),
-        put_price: s.put_price.map(|v| v.val()),
-        short_rate: s.short_rate.val(),
-        short_rate_vol: s.short_rate_vol.val(),
-        tree_steps: s.tree_steps,
-        smoothing_eps: s.smoothing_eps,
-    };
-    let maturity = *s.payment_times.last().unwrap();
-    // Bracket in dimensionless spread*time, avoiding tiny-time FD cancellation
-    // in the shared bracket solver's identifiability check.
-    let mut x_root = solve_bracketed_oas(s_f64.market_dirty_price, |x| {
-        Ok(
-            callable_tree_with_spread_derivatives(&s_f64, x / maturity)?.0
-                - s_f64.market_dirty_price,
+    ql_ad::TapeScope::rollback_on_err(|| {
+        check_coupon_times(
+            s.payment_times.iter().copied(),
+            s.payment_times.last().copied().unwrap_or(0.0),
         )
-    })? / maturity;
-    for _ in 0..3 {
-        let (price, _, slope, _) = callable_tree_with_spread_derivatives(&s_f64, x_root)?;
-        if !slope.is_finite() || slope.abs() <= 1e-14 {
-            return Err(CallableBondError::UnidentifiableRoot);
+        .map_err(|_| CallableBondError::InvalidInput("payment times"))?;
+        if s.payment_times.is_empty()
+            || !(1..=4096).contains(&s.tree_steps)
+            || !s.short_rate.all_lanes_finite()
+            || !s.market_dirty_price.all_lanes_finite()
+            || !s.smoothing_eps.is_finite()
+            || s.smoothing_eps < 0.0
+            || [s.face_amount, s.coupon_rate, s.short_rate_vol]
+                .into_iter()
+                .chain(s.call_price)
+                .chain(s.put_price)
+                .any(|x| !x.all_lanes_finite() || x.val() < 0.0)
+        {
+            return Err(CallableBondError::InvalidInput("OAS model inputs"));
         }
-        x_root -= (price - s_f64.market_dirty_price) / slope;
-    }
-    let (root_price, _, f_x, f_xx) = callable_tree_with_spread_derivatives(s, T::from_f64(x_root))?;
-    let oas = ql_ad::try_ift_lift_1d(
-        x_root,
-        |_| root_price - s.market_dirty_price,
-        f_x,
-        f_xx.val(),
-    )
-    .map_err(|_| CallableBondError::UnidentifiableRoot)?;
-    let (cp, sp, first, second) = callable_tree_with_spread_derivatives(s, oas)?;
-    if cp.val() <= 0.0
-        || (cp.val() - s.market_dirty_price.val()).abs()
-            > 1e-10 * s.market_dirty_price.val().max(1.0)
-    {
-        return Err(CallableBondError::RootNotConverged);
-    }
-    // A parallel base-rate shift is exactly an OAS shift on this fitted tree.
-    let dur = -first / cp;
-    let conv = second / cp;
-    Ok(CallableBondOasReport {
-        oas,
-        straight_bond_price: sp,
-        embedded_option_value: sp - cp,
-        effective_duration: dur,
-        effective_convexity: conv,
+        let s_f64 = CallableBondOasSpec::<f64> {
+            market_dirty_price: s.market_dirty_price.val(),
+            face_amount: s.face_amount.val(),
+            coupon_rate: s.coupon_rate.val(),
+            payment_times: s.payment_times.clone(),
+            call_price: s.call_price.map(|v| v.val()),
+            put_price: s.put_price.map(|v| v.val()),
+            short_rate: s.short_rate.val(),
+            short_rate_vol: s.short_rate_vol.val(),
+            tree_steps: s.tree_steps,
+            smoothing_eps: s.smoothing_eps,
+        };
+        let maturity = *s.payment_times.last().unwrap();
+        // Bracket in dimensionless spread*time, avoiding tiny-time FD cancellation
+        // in the shared bracket solver's identifiability check.
+        let mut x_root = solve_bracketed_oas(s_f64.market_dirty_price, |x| {
+            Ok(
+                callable_tree_with_spread_derivatives(&s_f64, x / maturity)?.0
+                    - s_f64.market_dirty_price,
+            )
+        })? / maturity;
+        for _ in 0..3 {
+            let (price, _, slope, _) = callable_tree_with_spread_derivatives(&s_f64, x_root)?;
+            if !slope.is_finite() || slope.abs() <= 1e-14 {
+                return Err(CallableBondError::UnidentifiableRoot);
+            }
+            x_root -= (price - s_f64.market_dirty_price) / slope;
+        }
+        let (root_price, _, f_x, f_xx) =
+            callable_tree_with_spread_derivatives(s, T::from_f64(x_root))?;
+        let oas = ql_ad::try_ift_lift_1d(
+            x_root,
+            |_| root_price - s.market_dirty_price,
+            f_x,
+            f_xx.val(),
+        )
+        .map_err(|_| CallableBondError::UnidentifiableRoot)?;
+        let (cp, sp, first, second) = callable_tree_with_spread_derivatives(s, oas)?;
+        if cp.val() <= 0.0
+            || (cp.val() - s.market_dirty_price.val()).abs()
+                > 1e-10 * s.market_dirty_price.val().max(1.0)
+        {
+            return Err(CallableBondError::RootNotConverged);
+        }
+        // A parallel base-rate shift is exactly an OAS shift on this fitted tree.
+        let dur = -first / cp;
+        let conv = second / cp;
+        if ![oas, sp, cp, dur, conv].iter().all(Real::all_lanes_finite) {
+            return Err(CallableBondError::NonFiniteValue);
+        }
+        Ok(CallableBondOasReport {
+            oas,
+            straight_bond_price: sp,
+            embedded_option_value: sp - cp,
+            effective_duration: dur,
+            effective_convexity: conv,
+        })
     })
 }
 
@@ -657,10 +674,6 @@ pub struct BlackKarasinskiCallableFrnReport<T: Real = f64> {
     pub effective_convexity: T,
 }
 
-fn bk_tree_frn_prices<T: Real>(s: &BlackKarasinskiCallableFrnSpec<T>, oas: T) -> (T, T, T) {
-    try_black_karasinski_frn_prices(s, oas).expect("invalid BK tree")
-}
-
 /// Moment-matched Euler-OU row, ordered up/middle/down. Only the fixed cap
 /// uses an inward stencil; expanding edges keep destinations j+1, j, j-1.
 pub fn black_karasinski_transition<T: Real>(
@@ -669,203 +682,207 @@ pub fn black_karasinski_transition<T: Real>(
     j: isize,
     j_max: isize,
 ) -> Result<[(isize, T); 3], CallableBondError> {
-    if !mean_reversion.val().is_finite()
-        || mean_reversion.val() < 0.0
-        || !dt.is_finite()
-        || dt <= 0.0
-        || j_max < 1
-        || j.unsigned_abs() > j_max as usize
-    {
-        return Err(CallableBondError::InvalidInput("BK transition inputs"));
-    }
-    let center = if j == j_max {
-        j - 1
-    } else if j == -j_max {
-        j + 1
-    } else {
-        j
-    };
-    let mean = -mean_reversion * (j as f64 * dt) - (center - j) as f64;
-    let second = T::from_f64(1.0 / 3.0) + mean * mean;
-    let weights = [
-        (second + mean) * 0.5,
-        T::one() - second,
-        (second - mean) * 0.5,
-    ];
-    if weights
-        .iter()
-        .any(|p| !p.val().is_finite() || p.val() < 0.0)
-        || (weights.iter().map(|p| p.val()).sum::<f64>() - 1.0).abs() > 32.0 * f64::EPSILON
-    {
-        return Err(CallableBondError::InadmissibleGrid);
-    }
-    Ok([
-        (center + 1, weights[0]),
-        (center, weights[1]),
-        (center - 1, weights[2]),
-    ])
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !mean_reversion.all_lanes_finite()
+            || mean_reversion.val() < 0.0
+            || !dt.is_finite()
+            || dt <= 0.0
+            || j_max < 1
+            || j.unsigned_abs() > j_max as usize
+        {
+            return Err(CallableBondError::InvalidInput("BK transition inputs"));
+        }
+        let center = if j == j_max {
+            j - 1
+        } else if j == -j_max {
+            j + 1
+        } else {
+            j
+        };
+        let mean = -mean_reversion * (j as f64 * dt) - (center - j) as f64;
+        let second = T::from_f64(1.0 / 3.0) + mean * mean;
+        let weights = [
+            (second + mean) * 0.5,
+            T::one() - second,
+            (second - mean) * 0.5,
+        ];
+        if weights
+            .iter()
+            .any(|p| !p.all_lanes_finite() || p.val() < 0.0)
+            || (weights.iter().map(|p| p.val()).sum::<f64>() - 1.0).abs() > 32.0 * f64::EPSILON
+        {
+            return Err(CallableBondError::InadmissibleGrid);
+        }
+        Ok([
+            (center + 1, weights[0]),
+            (center, weights[1]),
+            (center - 1, weights[2]),
+        ])
+    })
 }
 
 pub fn try_black_karasinski_frn_prices<T: Real>(
     s: &BlackKarasinskiCallableFrnSpec<T>,
     oas: T,
 ) -> Result<(T, T, T), CallableBondError> {
-    if !s.maturity.is_finite()
-        || s.maturity <= 0.0
-        || !(1..=4096).contains(&s.coupon_steps)
-        || !s.first_call_time.is_finite()
-        || s.first_call_time < 0.0
-        || !s.smoothing_eps.is_finite()
-        || s.smoothing_eps < 0.0
-        || [oas, s.quoted_margin, s.cap_rate, s.floor_rate]
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !s.maturity.is_finite()
+            || s.maturity <= 0.0
+            || !(1..=4096).contains(&s.coupon_steps)
+            || !s.first_call_time.is_finite()
+            || s.first_call_time < 0.0
+            || !s.smoothing_eps.is_finite()
+            || s.smoothing_eps < 0.0
+            || [oas, s.quoted_margin, s.cap_rate, s.floor_rate]
+                .iter()
+                .any(|x| !x.all_lanes_finite())
+            || [
+                s.face_amount,
+                s.call_price,
+                s.mean_reversion,
+                s.log_rate_vol,
+            ]
             .iter()
-            .any(|x| !x.val().is_finite())
-        || [
-            s.face_amount,
-            s.call_price,
-            s.mean_reversion,
-            s.log_rate_vol,
-        ]
-        .iter()
-        .any(|x| !x.val().is_finite() || x.val() < 0.0)
-        || !s.flat_zero_rate.val().is_finite()
-        || s.flat_zero_rate.val() <= 0.0
-        || s.floor_rate.val() > s.cap_rate.val()
-    {
-        return Err(CallableBondError::InvalidInput("BK model inputs"));
-    }
-    let n = s.coupon_steps.max(2);
-    let dt = s.maturity / n as f64;
-    let a = s.mean_reversion;
-    let sigma = s.log_rate_vol;
-    let r0 = s.flat_zero_rate;
-    let dx = sigma * (3.0 * dt).sqrt();
-    let j_max = if a.val() == 0.0 {
-        n as isize
-    } else {
-        (0.184 / (a.val() * dt)).ceil().max(1.0).min(n as f64) as isize
-    };
-    // Validate only reachable transition rows, not the unused terminal level.
-    let extent = ((n - 2) as isize).min(j_max);
-    let rows = (-extent..=extent)
-        .map(|j| black_karasinski_transition(a, dt, j, j_max))
-        .collect::<Result<Vec<_>, _>>()?;
-    let exp_j_dx: Vec<T> = (-j_max..=j_max).map(|j| (dx * (j as f64)).exp()).collect();
-    let eps = T::from_f64(s.smoothing_eps.max(1e-4));
-    let idx_of = |j: isize, m: isize| -> usize { (j + m) as usize };
-    let branch_probs = |j: isize| -> (isize, T, T, T) {
-        let [(_, pu), (center, pm), (_, pd)] = rows[(j + extent) as usize];
-        (center, pu, pm, pd)
-    };
-
-    // Forward Arrow-Debreu calibration of Black-Karasinski median rate r*(t_i) = exp(alpha_i)
-    let mut r_star = vec![r0; n];
-    let state_width = (2 * j_max + 1) as usize;
-    let mut q_state = vec![T::zero(); state_width];
-    q_state[0] = T::one();
-    let mut q_next = vec![T::zero(); state_width];
-    for (i, r_star_i) in r_star.iter_mut().enumerate().take(n) {
-        let m = (i as isize).min(j_max);
-        let p_target = (-r0 * ((i + 1) as f64 * dt)).exp();
-        let mut alpha = r0.ln();
-        for _ in 0..6 {
-            let mut f = -p_target;
-            let mut df = T::zero();
-            let alpha_exp = alpha.exp();
-            for j in -m..=m {
-                let qj = q_state[idx_of(j, m)];
-                let r_ij = alpha_exp * exp_j_dx[(j + j_max) as usize];
-                let disc = (-r_ij * dt).exp();
-                f += qj * disc;
-                df -= qj * disc * r_ij * dt;
-            }
-            alpha -= f / df.min_val(T::from_f64(-1e-12));
+            .any(|x| !x.all_lanes_finite() || x.val() < 0.0)
+            || !s.flat_zero_rate.all_lanes_finite()
+            || s.flat_zero_rate.val() <= 0.0
+            || s.floor_rate.val() > s.cap_rate.val()
+        {
+            return Err(CallableBondError::InvalidInput("BK model inputs"));
         }
-        *r_star_i = alpha.exp();
-        if i + 1 < n {
-            let m_next = ((i + 1) as isize).min(j_max);
-            q_next[..=(2 * m_next) as usize].fill(T::zero());
-            for j in -m..=m {
-                let qj = q_state[idx_of(j, m)];
-                let r_ij = *r_star_i * exp_j_dx[(j + j_max) as usize];
-                let disc = (-r_ij * dt).exp();
-                let (k_mid, pu, pm, pd) = branch_probs(j);
-                q_next[idx_of(k_mid + 1, m_next)] += qj * disc * pu;
-                q_next[idx_of(k_mid, m_next)] += qj * disc * pm;
-                q_next[idx_of(k_mid - 1, m_next)] += qj * disc * pd;
-            }
-            std::mem::swap(&mut q_state, &mut q_next);
-        }
-    }
-
-    let m_last = ((n - 1) as isize).min(j_max);
-    let mut v_call = vec![s.face_amount; (2 * m_last + 1) as usize];
-    let mut v_cap = vec![s.face_amount; (2 * m_last + 1) as usize];
-    let mut v_str = vec![s.face_amount; (2 * m_last + 1) as usize];
-    let mut next_call = vec![T::zero(); v_call.len()];
-    let mut next_cap = vec![T::zero(); v_cap.len()];
-    let mut next_str = vec![T::zero(); v_str.len()];
-
-    for i in (0..n).rev() {
-        let t_i = i as f64 * dt;
-        let m = (i as isize).min(j_max);
-        let m_next = if i + 1 < n {
-            ((i + 1) as isize).min(j_max)
+        let n = s.coupon_steps.max(2);
+        let dt = s.maturity / n as f64;
+        let a = s.mean_reversion;
+        let sigma = s.log_rate_vol;
+        let r0 = s.flat_zero_rate;
+        let dx = sigma * (3.0 * dt).sqrt();
+        let j_max = if a.val() == 0.0 {
+            n as isize
         } else {
-            m
+            (0.184 / (a.val() * dt)).ceil().max(1.0).min(n as f64) as isize
         };
-        for j in -m..=m {
-            let idx = idx_of(j, m);
-            let r_ij = r_star[i] * exp_j_dx[(j + j_max) as usize];
-            let disc_oas = (-(r_ij + oas) * dt).exp();
-            let raw_rate = r_ij + s.quoted_margin;
-            let floor_diff = raw_rate - s.floor_rate;
-            let floored =
-                (raw_rate + s.floor_rate + (floor_diff * floor_diff + eps * eps).sqrt()) * 0.5;
-            let cap_diff = floored - s.cap_rate;
-            let capped_rate =
-                (floored + s.cap_rate - (cap_diff * cap_diff + eps * eps).sqrt()) * 0.5;
+        // Validate only reachable transition rows, not the unused terminal level.
+        let extent = ((n - 2) as isize).min(j_max);
+        let rows = (-extent..=extent)
+            .map(|j| black_karasinski_transition(a, dt, j, j_max))
+            .collect::<Result<Vec<_>, _>>()?;
+        let exp_j_dx: Vec<T> = (-j_max..=j_max).map(|j| (dx * (j as f64)).exp()).collect();
+        let eps = T::from_f64(s.smoothing_eps.max(1e-4));
+        let idx_of = |j: isize, m: isize| -> usize { (j + m) as usize };
+        let branch_probs = |j: isize| -> (isize, T, T, T) {
+            let [(_, pu), (center, pm), (_, pd)] = rows[(j + extent) as usize];
+            (center, pu, pm, pd)
+        };
 
-            let cpn_str = s.face_amount * raw_rate * dt;
-            let cpn_cap = s.face_amount * capped_rate * dt;
-
-            let (ev_call, ev_cap, ev_str) = if i + 1 == n {
-                (s.face_amount, s.face_amount, s.face_amount)
-            } else {
-                let (k_mid, pu, pm, pd) = branch_probs(j);
-                let iu = idx_of(k_mid + 1, m_next);
-                let im = idx_of(k_mid, m_next);
-                let id = idx_of(k_mid - 1, m_next);
-                (
-                    pu * v_call[iu] + pm * v_call[im] + pd * v_call[id],
-                    pu * v_cap[iu] + pm * v_cap[im] + pd * v_cap[id],
-                    pu * v_str[iu] + pm * v_str[im] + pd * v_str[id],
-                )
-            };
-            let cont_str = (ev_str + cpn_str) * disc_oas;
-            let cont_cap = (ev_cap + cpn_cap) * disc_oas;
-            let cont_ex_cpn = ev_call * disc_oas;
-            let called_ex_cpn = if i > 0 && t_i + 1e-9 >= s.first_call_time {
-                let d_call = cont_ex_cpn - s.call_price;
-                (cont_ex_cpn + s.call_price - (d_call * d_call + eps * eps).sqrt()) * 0.5
-            } else {
-                cont_ex_cpn
-            };
-            next_str[idx] = cont_str;
-            next_cap[idx] = cont_cap;
-            next_call[idx] = called_ex_cpn + cpn_cap * disc_oas;
+        // Forward Arrow-Debreu calibration of Black-Karasinski median rate r*(t_i) = exp(alpha_i)
+        let mut r_star = vec![r0; n];
+        let state_width = (2 * j_max + 1) as usize;
+        let mut q_state = vec![T::zero(); state_width];
+        q_state[0] = T::one();
+        let mut q_next = vec![T::zero(); state_width];
+        for (i, r_star_i) in r_star.iter_mut().enumerate().take(n) {
+            let m = (i as isize).min(j_max);
+            let p_target = (-r0 * ((i + 1) as f64 * dt)).exp();
+            let mut alpha = r0.ln();
+            for _ in 0..6 {
+                let mut f = -p_target;
+                let mut df = T::zero();
+                let alpha_exp = alpha.exp();
+                for j in -m..=m {
+                    let qj = q_state[idx_of(j, m)];
+                    let r_ij = alpha_exp * exp_j_dx[(j + j_max) as usize];
+                    let disc = (-r_ij * dt).exp();
+                    f += qj * disc;
+                    df -= qj * disc * r_ij * dt;
+                }
+                alpha -= f / df.min_val(T::from_f64(-1e-12));
+            }
+            *r_star_i = alpha.exp();
+            if i + 1 < n {
+                let m_next = ((i + 1) as isize).min(j_max);
+                q_next[..=(2 * m_next) as usize].fill(T::zero());
+                for j in -m..=m {
+                    let qj = q_state[idx_of(j, m)];
+                    let r_ij = *r_star_i * exp_j_dx[(j + j_max) as usize];
+                    let disc = (-r_ij * dt).exp();
+                    let (k_mid, pu, pm, pd) = branch_probs(j);
+                    q_next[idx_of(k_mid + 1, m_next)] += qj * disc * pu;
+                    q_next[idx_of(k_mid, m_next)] += qj * disc * pm;
+                    q_next[idx_of(k_mid - 1, m_next)] += qj * disc * pd;
+                }
+                std::mem::swap(&mut q_state, &mut q_next);
+            }
         }
-        std::mem::swap(&mut v_str, &mut next_str);
-        std::mem::swap(&mut v_cap, &mut next_cap);
-        std::mem::swap(&mut v_call, &mut next_call);
-    }
-    if [v_call[0], v_cap[0], v_str[0]]
-        .iter()
-        .any(|v| !v.val().is_finite())
-    {
-        return Err(CallableBondError::NonFiniteValue);
-    }
-    Ok((v_call[0], v_cap[0], v_str[0]))
+
+        let m_last = ((n - 1) as isize).min(j_max);
+        let mut v_call = vec![s.face_amount; (2 * m_last + 1) as usize];
+        let mut v_cap = vec![s.face_amount; (2 * m_last + 1) as usize];
+        let mut v_str = vec![s.face_amount; (2 * m_last + 1) as usize];
+        let mut next_call = vec![T::zero(); v_call.len()];
+        let mut next_cap = vec![T::zero(); v_cap.len()];
+        let mut next_str = vec![T::zero(); v_str.len()];
+
+        for i in (0..n).rev() {
+            let t_i = i as f64 * dt;
+            let m = (i as isize).min(j_max);
+            let m_next = if i + 1 < n {
+                ((i + 1) as isize).min(j_max)
+            } else {
+                m
+            };
+            for j in -m..=m {
+                let idx = idx_of(j, m);
+                let r_ij = r_star[i] * exp_j_dx[(j + j_max) as usize];
+                let disc_oas = (-(r_ij + oas) * dt).exp();
+                let raw_rate = r_ij + s.quoted_margin;
+                let floor_diff = raw_rate - s.floor_rate;
+                let floored =
+                    (raw_rate + s.floor_rate + (floor_diff * floor_diff + eps * eps).sqrt()) * 0.5;
+                let cap_diff = floored - s.cap_rate;
+                let capped_rate =
+                    (floored + s.cap_rate - (cap_diff * cap_diff + eps * eps).sqrt()) * 0.5;
+
+                let cpn_str = s.face_amount * raw_rate * dt;
+                let cpn_cap = s.face_amount * capped_rate * dt;
+
+                let (ev_call, ev_cap, ev_str) = if i + 1 == n {
+                    (s.face_amount, s.face_amount, s.face_amount)
+                } else {
+                    let (k_mid, pu, pm, pd) = branch_probs(j);
+                    let iu = idx_of(k_mid + 1, m_next);
+                    let im = idx_of(k_mid, m_next);
+                    let id = idx_of(k_mid - 1, m_next);
+                    (
+                        pu * v_call[iu] + pm * v_call[im] + pd * v_call[id],
+                        pu * v_cap[iu] + pm * v_cap[im] + pd * v_cap[id],
+                        pu * v_str[iu] + pm * v_str[im] + pd * v_str[id],
+                    )
+                };
+                let cont_str = (ev_str + cpn_str) * disc_oas;
+                let cont_cap = (ev_cap + cpn_cap) * disc_oas;
+                let cont_ex_cpn = ev_call * disc_oas;
+                let called_ex_cpn = if i > 0 && t_i + 1e-9 >= s.first_call_time {
+                    let d_call = cont_ex_cpn - s.call_price;
+                    (cont_ex_cpn + s.call_price - (d_call * d_call + eps * eps).sqrt()) * 0.5
+                } else {
+                    cont_ex_cpn
+                };
+                next_str[idx] = cont_str;
+                next_cap[idx] = cont_cap;
+                next_call[idx] = called_ex_cpn + cpn_cap * disc_oas;
+            }
+            std::mem::swap(&mut v_str, &mut next_str);
+            std::mem::swap(&mut v_cap, &mut next_cap);
+            std::mem::swap(&mut v_call, &mut next_call);
+        }
+        if [v_call[0], v_cap[0], v_str[0]]
+            .iter()
+            .any(|v| !v.all_lanes_finite())
+        {
+            return Err(CallableBondError::NonFiniteValue);
+        }
+        Ok((v_call[0], v_cap[0], v_str[0]))
+    })
 }
 
 /// Black-Karasinski (1991) lognormal short-rate trinomial tree OAS, collar decomposition,
@@ -879,77 +896,100 @@ pub fn analyze_black_karasinski_callable_frn_oas_ad<T: Real>(
 pub fn try_analyze_black_karasinski_callable_frn_oas_ad<T: Real>(
     s: &BlackKarasinskiCallableFrnSpec<T>,
 ) -> Result<BlackKarasinskiCallableFrnReport<T>, CallableBondError> {
-    try_black_karasinski_frn_prices(s, T::zero())?;
-    let s_f64 = BlackKarasinskiCallableFrnSpec::<f64> {
-        face_amount: s.face_amount.val(),
-        quoted_margin: s.quoted_margin.val(),
-        cap_rate: s.cap_rate.val(),
-        floor_rate: s.floor_rate.val(),
-        maturity: s.maturity,
-        coupon_steps: s.coupon_steps,
-        mean_reversion: s.mean_reversion.val(),
-        log_rate_vol: s.log_rate_vol.val(),
-        flat_zero_rate: s.flat_zero_rate.val(),
-        call_price: s.call_price.val(),
-        first_call_time: s.first_call_time,
-        target_market_price: s.target_market_price.val(),
-        smoothing_eps: s.smoothing_eps,
-    };
-    let oas_root = solve_bracketed_oas(s.target_market_price.val(), |oas| {
-        Ok(try_black_karasinski_frn_prices(&s_f64, oas)?.0 - s_f64.target_market_price)
-    })?;
-    let seed_spec = BlackKarasinskiCallableFrnSpec {
-        face_amount: ql_ad::Dual::<1>::from_value(s_f64.face_amount),
-        quoted_margin: ql_ad::Dual::<1>::from_value(s_f64.quoted_margin),
-        cap_rate: ql_ad::Dual::<1>::from_value(s_f64.cap_rate),
-        floor_rate: ql_ad::Dual::<1>::from_value(s_f64.floor_rate),
-        mean_reversion: ql_ad::Dual::<1>::from_value(s_f64.mean_reversion),
-        log_rate_vol: ql_ad::Dual::<1>::from_value(s_f64.log_rate_vol),
-        flat_zero_rate: ql_ad::Dual::<1>::from_value(s_f64.flat_zero_rate),
-        call_price: ql_ad::Dual::<1>::from_value(s_f64.call_price),
-        target_market_price: ql_ad::Dual::<1>::from_value(s_f64.target_market_price),
-        maturity: s_f64.maturity,
-        coupon_steps: s_f64.coupon_steps,
-        first_call_time: s_f64.first_call_time,
-        smoothing_eps: s_f64.smoothing_eps,
-    };
-    let slope = try_black_karasinski_frn_prices(&seed_spec, ql_ad::Dual::variable(oas_root, 0))?
-        .0
-        .d[0];
-    if !slope.is_finite() || slope.abs() <= 1e-12 * s.target_market_price.val().max(1.0) {
-        return Err(CallableBondError::UnidentifiableRoot);
-    }
-    let mut oas_spread = T::from_f64(oas_root);
-    // The live second residual supplies f_xp and f_xx, unlike a frozen-slope IFT lift.
-    for _ in 0..2 {
-        let residual = bk_tree_frn_prices(s, oas_spread).0 - s.target_market_price;
-        oas_spread -= (residual - residual.val()) / slope;
-    }
-    let (model_price_at_oas, capped_floored_no_call_price, straight_frn_price) =
-        bk_tree_frn_prices(s, oas_spread);
-    let embedded_collar_value = capped_floored_no_call_price - straight_frn_price;
-    let embedded_call_option_value = capped_floored_no_call_price - model_price_at_oas;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !s.target_market_price.all_lanes_finite() {
+            return Err(CallableBondError::InvalidInput("BK target market price"));
+        }
+        try_black_karasinski_frn_prices(s, T::zero())?;
+        let s_f64 = BlackKarasinskiCallableFrnSpec::<f64> {
+            face_amount: s.face_amount.val(),
+            quoted_margin: s.quoted_margin.val(),
+            cap_rate: s.cap_rate.val(),
+            floor_rate: s.floor_rate.val(),
+            maturity: s.maturity,
+            coupon_steps: s.coupon_steps,
+            mean_reversion: s.mean_reversion.val(),
+            log_rate_vol: s.log_rate_vol.val(),
+            flat_zero_rate: s.flat_zero_rate.val(),
+            call_price: s.call_price.val(),
+            first_call_time: s.first_call_time,
+            target_market_price: s.target_market_price.val(),
+            smoothing_eps: s.smoothing_eps,
+        };
+        let oas_root = solve_bracketed_oas(s.target_market_price.val(), |oas| {
+            Ok(try_black_karasinski_frn_prices(&s_f64, oas)?.0 - s_f64.target_market_price)
+        })?;
+        let seed_spec = BlackKarasinskiCallableFrnSpec {
+            face_amount: ql_ad::Dual::<1>::from_value(s_f64.face_amount),
+            quoted_margin: ql_ad::Dual::<1>::from_value(s_f64.quoted_margin),
+            cap_rate: ql_ad::Dual::<1>::from_value(s_f64.cap_rate),
+            floor_rate: ql_ad::Dual::<1>::from_value(s_f64.floor_rate),
+            mean_reversion: ql_ad::Dual::<1>::from_value(s_f64.mean_reversion),
+            log_rate_vol: ql_ad::Dual::<1>::from_value(s_f64.log_rate_vol),
+            flat_zero_rate: ql_ad::Dual::<1>::from_value(s_f64.flat_zero_rate),
+            call_price: ql_ad::Dual::<1>::from_value(s_f64.call_price),
+            target_market_price: ql_ad::Dual::<1>::from_value(s_f64.target_market_price),
+            maturity: s_f64.maturity,
+            coupon_steps: s_f64.coupon_steps,
+            first_call_time: s_f64.first_call_time,
+            smoothing_eps: s_f64.smoothing_eps,
+        };
+        let slope =
+            try_black_karasinski_frn_prices(&seed_spec, ql_ad::Dual::variable(oas_root, 0))?
+                .0
+                .d[0];
+        if !slope.is_finite() || slope.abs() <= 1e-12 * s.target_market_price.val().max(1.0) {
+            return Err(CallableBondError::UnidentifiableRoot);
+        }
+        let mut oas_spread = T::from_f64(oas_root);
+        // The live second residual supplies f_xp and f_xx, unlike a frozen-slope IFT lift.
+        for _ in 0..2 {
+            let residual =
+                try_black_karasinski_frn_prices(s, oas_spread)?.0 - s.target_market_price;
+            oas_spread -= (residual - residual.val()) / slope;
+        }
+        let (model_price_at_oas, capped_floored_no_call_price, straight_frn_price) =
+            try_black_karasinski_frn_prices(s, oas_spread)?;
+        let embedded_collar_value = capped_floored_no_call_price - straight_frn_price;
+        let embedded_call_option_value = capped_floored_no_call_price - model_price_at_oas;
 
-    let dr = 1e-4;
-    let mut s_up = *s;
-    s_up.flat_zero_rate += T::from_f64(dr);
-    let mut s_dn = *s;
-    s_dn.flat_zero_rate -= T::from_f64(dr);
-    let p_up = bk_tree_frn_prices(&s_up, oas_spread).0;
-    let p_dn = bk_tree_frn_prices(&s_dn, oas_spread).0;
-    let p_safe = model_price_at_oas.max_val(T::from_f64(1e-12));
-    let effective_duration = -(p_up - p_dn) / (p_safe * (2.0 * dr));
-    let effective_convexity = (p_up + p_dn - model_price_at_oas * 2.0) / (p_safe * (dr * dr));
+        let dr = 1e-4;
+        let mut s_up = *s;
+        s_up.flat_zero_rate += T::from_f64(dr);
+        let mut s_dn = *s;
+        s_dn.flat_zero_rate -= T::from_f64(dr);
+        let p_up = try_black_karasinski_frn_prices(&s_up, oas_spread)?.0;
+        let p_dn = try_black_karasinski_frn_prices(&s_dn, oas_spread)?.0;
+        let p_safe = model_price_at_oas.max_val(T::from_f64(1e-12));
+        let effective_duration = -(p_up - p_dn) / (p_safe * (2.0 * dr));
+        let effective_convexity = (p_up + p_dn - model_price_at_oas * 2.0) / (p_safe * (dr * dr));
 
-    Ok(BlackKarasinskiCallableFrnReport {
-        oas_spread,
-        model_price_at_oas,
-        straight_frn_price,
-        capped_floored_no_call_price,
-        embedded_collar_value,
-        embedded_call_option_value,
-        effective_duration,
-        effective_convexity,
+        if ![
+            oas_spread,
+            model_price_at_oas,
+            straight_frn_price,
+            capped_floored_no_call_price,
+            embedded_collar_value,
+            embedded_call_option_value,
+            effective_duration,
+            effective_convexity,
+        ]
+        .iter()
+        .all(Real::all_lanes_finite)
+        {
+            return Err(CallableBondError::NonFiniteValue);
+        }
+
+        Ok(BlackKarasinskiCallableFrnReport {
+            oas_spread,
+            model_price_at_oas,
+            straight_frn_price,
+            capped_floored_no_call_price,
+            embedded_collar_value,
+            embedded_call_option_value,
+            effective_duration,
+            effective_convexity,
+        })
     })
 }
 

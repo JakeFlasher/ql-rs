@@ -1170,3 +1170,48 @@ fn validation_and_error_contracts_cover_all_variants() {
     let dyn_err: &dyn std::error::Error = &err_corr;
     assert!(!dyn_err.to_string().is_empty());
 }
+
+#[test]
+fn sec_non_ctp_drc_rejects_cross_bucket_pool_id_conflict() {
+    let approach = SecTrancheCapitalApproach::SecErba {
+        rating: SecErbaRating::Bbb,
+        is_senior: false,
+        is_stc: false,
+    };
+    let conflict = FrtbSecNonCtpDrcSpec {
+        positions: vec![
+            FrtbSecNonCtpPosition {
+                position_id: "long_b1".into(),
+                pool_id: "SHARED_POOL".into(),
+                bucket_id: 1,
+                is_long: true,
+                attachment: 0.0,
+                detachment: 0.05,
+                pool_notional: 100.0,
+                market_value: 5.0,
+                maturity_years: 1.0,
+                approach,
+            },
+            FrtbSecNonCtpPosition {
+                position_id: "short_b2".into(),
+                pool_id: "SHARED_POOL".into(),
+                bucket_id: 2,
+                is_long: false,
+                attachment: 0.0,
+                detachment: 0.05,
+                pool_notional: 100.0,
+                market_value: 5.0,
+                maturity_years: 1.0,
+                approach,
+            },
+        ],
+    };
+    let err = try_compute_frtb_sec_non_ctp_drc(&conflict).unwrap_err();
+    assert!(matches!(err, FrtbSecCtpError::InvalidBucketId(_)));
+
+    // Same pool_id inside the same bucket remains valid and offsets identically.
+    let mut same_bucket = conflict;
+    same_bucket.positions[1].bucket_id = 1;
+    let rep = try_compute_frtb_sec_non_ctp_drc(&same_bucket).unwrap();
+    assert!(rep.total_drc.abs() < 1e-12);
+}

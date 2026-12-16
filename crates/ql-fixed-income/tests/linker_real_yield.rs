@@ -189,4 +189,12 @@ fn known_final_cash_and_nonstandard_or_unidentifiable_quotes_are_explicit() {
     let mut odd = tips();
     odd.maturity = d(2034, 8, 15);
     assert!(LinkerRealYield::resolve(odd, odd.issue_date, UsTips).is_err());
+
+    use ql_ad::TapeScope;
+    let guard = TapeScope::guard();
+    let p_tv = TapeScope::with_active(|t| t.input(1e9));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(q.yield_from_price(Clean(p_tv), (-0.05, 0.2)).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
 }

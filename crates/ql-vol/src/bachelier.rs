@@ -1,6 +1,6 @@
 use crate::black::{VolError, bracket_otm_vol_brent};
 use implied_vol::{DefaultSpecialFn, ImpliedNormalVolatility};
-use ql_ad::{Real, ift_lift_1d, try_ift_lift_1d};
+use ql_ad::{Real, TapeScope, try_ift_lift_1d};
 const FRAC_1_SQRT_2PI: f64 = 0.3989422804014327;
 pub fn bachelier_price<T: Real>(
     forward: T,
@@ -46,28 +46,50 @@ pub fn implied_normal_vol<T: Real>(
     undiscounted_price: T,
     is_call: bool,
 ) -> Result<T, VolError> {
-    let sigma = ImpliedNormalVolatility::builder()
-        .forward(forward.val())
-        .strike(strike.val())
-        .expiry(expiry.val())
-        .option_price(undiscounted_price.val())
-        .is_call(is_call)
-        .build()
-        .and_then(|x| x.calculate::<DefaultSpecialFn>())
-        .ok_or(VolError::SolverFailed)?;
-    // The validated fixed-ATM inverse is linear in undiscounted price,
-    // including its positive-time right derivative at zero price.
-    if expiry.val() > 0.0 && forward.val() == strike.val() && undiscounted_price.val() == 0.0 {
-        return Ok(undiscounted_price * (T::from_f64(std::f64::consts::TAU) / expiry).sqrt());
-    }
-    let residual =
-        |v: T| bachelier_price(forward, strike, v, expiry, T::one(), is_call) - undiscounted_price;
-    let ss = T::from_f64(sigma);
-    let sq = expiry.sqrt();
-    let d = (forward - strike) / (ss * sq);
-    let vega = sq * d.norm_pdf();
-    let volga = vega * d * d / ss;
-    Ok(ift_lift_1d(sigma, residual, vega, volga.val()))
+    TapeScope::rollback_on_err(|| {
+        if ![forward, strike, expiry, undiscounted_price]
+            .iter()
+            .all(|x| x.all_lanes_finite())
+        {
+            return Err(VolError::InvalidInput);
+        }
+        let sigma = ImpliedNormalVolatility::builder()
+            .forward(forward.val())
+            .strike(strike.val())
+            .expiry(expiry.val())
+            .option_price(undiscounted_price.val())
+            .is_call(is_call)
+            .build()
+            .and_then(|x| x.calculate::<DefaultSpecialFn>())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or(VolError::SolverFailed)?;
+        // The validated fixed-ATM inverse is linear in undiscounted price,
+        // including its positive-time right derivative at zero price.
+        if expiry.val() > 0.0 && forward.val() == strike.val() && undiscounted_price.val() == 0.0 {
+            let out = undiscounted_price * (T::from_f64(std::f64::consts::TAU) / expiry).sqrt();
+            if !out.all_lanes_finite() {
+                return Err(VolError::SolverFailed);
+            }
+            return Ok(out);
+        }
+        if sigma == 0.0 {
+            return Ok(T::zero());
+        }
+        let residual = |v: T| {
+            bachelier_price(forward, strike, v, expiry, T::one(), is_call) - undiscounted_price
+        };
+        let ss = T::from_f64(sigma);
+        let sq = expiry.sqrt();
+        let d = (forward - strike) / (ss * sq);
+        let vega = sq * d.norm_pdf();
+        let volga = vega * d * d / ss;
+        let out = try_ift_lift_1d(sigma, residual, vega, volga.val())
+            .map_err(|_| VolError::SolverFailed)?;
+        if !out.all_lanes_finite() {
+            return Err(VolError::SolverFailed);
+        }
+        Ok(out)
+    })
 }
 
 pub(crate) fn bachelier_otm_primal_implied_vol(

@@ -579,18 +579,19 @@ impl FdBlackScholesAsianEngine {
             apply_jumps_and_pre_exercise(t_to, &mut u);
         }
 
+        if last_dt > 0.0 {
+            apply_jumps_and_pre_exercise(0.0, &mut prev_u);
+        }
+
         let x0 = spec.spot.ln();
         let y0 = avg_init.ln().clamp(ag.nodes[0], ag.nodes[na - 1]);
         let (mut price, dx, dxx) = lagrange_2d_x_jet(&xg.nodes, &ag.nodes, &u, x0, y0);
+        let mut prev_price = interp_quadratic_2d(&xg.nodes, &ag.nodes, &prev_u, x0, y0);
         if is_ex_active(0.0) && fixings_elapsed_pre(0.0) > 0 {
-            price = price.max(eval_asian_payoff(
-                spec.spot,
-                avg_init,
-                spec.strike_type,
-                spec.option_type,
-            ));
+            let ex0 = eval_asian_payoff(spec.spot, avg_init, spec.strike_type, spec.option_type);
+            price = price.max(ex0);
+            prev_price = prev_price.max(ex0);
         }
-        let prev_price = interp_quadratic_2d(&xg.nodes, &ag.nodes, &prev_u, x0, y0);
 
         Ok(FdValuation {
             price: price.max(0.0),

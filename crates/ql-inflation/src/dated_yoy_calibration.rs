@@ -10,7 +10,7 @@ use crate::{
 };
 use bounds::Grid;
 pub use global::*;
-use ql_ad::{Dual, Real, ScaledJetCoeff as W};
+use ql_ad::{Dual, Real, ScaledJetCoeff as W, TapeScope};
 use ql_curves::{CashflowDiscount, DatedCashflowError, SwapValuationDates, YieldTermStructure};
 use ql_time::{Date, DayCounter};
 use ql_vol::OptionletError;
@@ -490,285 +490,287 @@ pub fn calibrate_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
     vol_clock: &DayCounter,
     options: DatedYoyCalibrationOptions,
 ) -> R<DatedYoyCalibration<T>> {
-    if market.is_empty()
-        || !dates.valid(as_of, discount.reference_date())
-        || !options.pv_tolerance.is_finite()
-        || options.pv_tolerance < 0.
-    {
-        return Err(E::InvalidInput);
-    }
-    let support = effective_support(options.support, model)?;
-    let tol = options.pv_tolerance;
-    let book = Book {
-        date: as_of,
-        history,
-        d: discount,
-        dc: discount_clock,
-        dates,
-        model,
-        base: vol_base_date,
-        vc: vol_clock,
-    };
-    let d = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-    let mut strikes: Vec<_> = market[0]
-        .quotes
-        .iter()
-        .map(|q| canonical(q.strike))
-        .collect();
-    strikes.sort_by(f64::total_cmp);
-    strikes.dedup();
-    if strikes.is_empty() {
-        return Err(E::QuoteGrid);
-    }
-    let inputs = resolve_market(market, &strikes)?;
-    let mut fit = DatedYoyFit {
-        strikes,
-        rows: vec![],
-        fixings: vec![],
-    };
-    let n = fit.strikes.len();
-    let mut before: &[DatedYoyOptionlet<T>] = &[];
-    let mut previous = vec![(T::zero(), T::zero()); n];
-    let mut total_a = T::zero();
-    let mut floating = T::zero();
-    for (j, m) in market.iter().enumerate() {
-        let index = m.trade.index();
-        let rows = m.trade.optionlets();
-        let add = &rows[before.len()..];
-        let mut known = Vec::new();
-        let mut live = Vec::new();
-        let mut a = T::zero();
-        for (row, weight, rate) in observations(add, index, as_of, history, dates, &d)? {
-            total_a += weight;
-            if let Some(v) = rate {
-                known.push(row);
-                floating = v.mul_add(weight, floating);
-            } else {
-                let month = row.observation.first_month();
-                if fit.fixings.last().is_some_and(|p| p.month >= month)
-                    || live.last().is_some_and(|p: &Date| *p >= month)
-                {
-                    return Err(E::NonNested);
-                }
-                a += weight;
-                live.push(month);
-            }
+    TapeScope::rollback_on_err(|| {
+        if market.is_empty()
+            || !dates.valid(as_of, discount.reference_date())
+            || !options.pv_tolerance.is_finite()
+            || options.pv_tolerance < 0.
+        {
+            return Err(E::InvalidInput);
         }
-        if !a.all_lanes_finite() || !total_a.all_lanes_finite() {
-            return Err(E::Numerical);
-        }
-        let mut prefix = Vec::with_capacity(n);
-        for (&k, &(c, p)) in fit.strikes.iter().zip(&previous) {
-            prefix.push((
-                c + book.price(index, &known, &fit, k, true)?,
-                p + book.price(index, &known, &fit, k, false)?,
-            ));
-        }
-        let net: Vec<_> = inputs[j]
+        let support = effective_support(options.support, model)?;
+        let tol = options.pv_tolerance;
+        let book = Book {
+            date: as_of,
+            history,
+            d: discount,
+            dc: discount_clock,
+            dates,
+            model,
+            base: vol_base_date,
+            vc: vol_clock,
+        };
+        let d = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
+        let mut strikes: Vec<_> = market[0]
             .quotes
             .iter()
-            .zip(&prefix)
-            .map(|(p, (c, f))| Pair {
-                cap: p.cap.map(|v| v - *c),
-                floor: p.floor.map(|v| v - *f),
-            })
+            .map(|q| canonical(q.strike))
             .collect();
-        if net.iter().any(|q| {
-            q.cap
-                .into_iter()
-                .chain(q.floor)
-                .any(|x| !x.all_lanes_finite())
-        }) {
-            return Err(E::Numerical);
+        strikes.sort_by(f64::total_cmp);
+        strikes.dedup();
+        if strikes.is_empty() {
+            return Err(E::QuoteGrid);
         }
-        let mut shape_roundoff_pv = 0.;
-        if live.len() > 1 && m.selected_forward.is_some() {
-            return Err(E::InvalidInput);
-        }
-        if !live.is_empty() {
-            let unit: Vec<_> = net
-                .iter()
-                .map(|p| Pair {
-                    cap: p.cap.map(|x| w(x.val()) / a.val()),
-                    floor: p.floor.map(|x| w(x.val()) / a.val()),
-                })
-                .collect();
-            let shape = Grid::new(&fit.strikes, &unit, support);
-            let scale = m
-                .quotes
-                .iter()
-                .map(|q| q.pv.val())
-                .chain(prefix.iter().flat_map(|(c, p)| [c.val(), p.val()]))
-                .fold(0., f64::max);
-            let eps = w(tol.min(scale * (64. * f64::EPSILON))) / a.val();
-            let mut observed = None;
-            for &i in &inputs[j].order {
-                if let (Some(c), Some(p)) = (net[i].cap, net[i].floor) {
-                    let f = (c - p) / a + fit.strikes[i];
-                    if !f.all_lanes_finite() {
-                        return Err(E::Numerical);
+        let inputs = resolve_market(market, &strikes)?;
+        let mut fit = DatedYoyFit {
+            strikes,
+            rows: vec![],
+            fixings: vec![],
+        };
+        let n = fit.strikes.len();
+        let mut before: &[DatedYoyOptionlet<T>] = &[];
+        let mut previous = vec![(T::zero(), T::zero()); n];
+        let mut total_a = T::zero();
+        let mut floating = T::zero();
+        for (j, m) in market.iter().enumerate() {
+            let index = m.trade.index();
+            let rows = m.trade.optionlets();
+            let add = &rows[before.len()..];
+            let mut known = Vec::new();
+            let mut live = Vec::new();
+            let mut a = T::zero();
+            for (row, weight, rate) in observations(add, index, as_of, history, dates, &d)? {
+                total_a += weight;
+                if let Some(v) = rate {
+                    known.push(row);
+                    floating = v.mul_add(weight, floating);
+                } else {
+                    let month = row.observation.first_month();
+                    if fit.fixings.last().is_some_and(|p| p.month >= month)
+                        || live.last().is_some_and(|p: &Date| *p >= month)
+                    {
+                        return Err(E::NonNested);
                     }
-                    let anchor = *observed.get_or_insert(f);
-                    let discrepancy =
-                        (w(anchor.val()) - w(fit.strikes[i])) * a.val() - (w(c.val()) - w(p.val()));
-                    if cmp(discrepancy, w(tol)).is_gt() || cmp(discrepancy, -w(tol)).is_lt() {
-                        return Err(E::Parity);
-                    }
+                    a += weight;
+                    live.push(month);
                 }
             }
-            if let (Some(f), Some(s)) = (observed, m.selected_forward)
-                && ((f.val() - s.val()) * a.val()).abs() > tol
-            {
-                return Err(E::Parity);
-            }
-            let anchor = observed.or(m.selected_forward);
-            let (f, source) = if let Some(f) = anchor {
-                shape.at(f.val(), eps)?;
-                if live.len() > 1 {
-                    let band = if observed.is_some() {
-                        YoyForwardBand {
-                            roundoff_pv: 0.,
-                            lower: f.val(),
-                            upper: f.val(),
-                            lower_attained: true,
-                            upper_attained: true,
-                        }
-                    } else {
-                        shape.band(eps)?.view(a.val())
-                    };
-                    return Ok(DatedYoyCalibration::Unresolved {
-                        prefix: fit,
-                        row: j,
-                        months: live,
-                        new_live_annuity: a,
-                        conditional_band: band,
-                        reason: if j + 1 < market.len() {
-                            YoyIdentificationLimit::IncompletePrefix
-                        } else {
-                            YoyIdentificationLimit::AggregateOnly
-                        },
-                    });
-                }
-                (
-                    f,
-                    if observed.is_some() {
-                        YoyForwardSource::Parity
-                    } else {
-                        YoyForwardSource::Selected
-                    },
-                )
-            } else {
-                let band = shape.band(eps)?;
-                let rounded = band.lo.v.to_f64() == band.hi.v.to_f64();
-                let tight = band.lo.closed && band.hi.closed && rounded;
-                let active = a.has_nonzero_derivative_lanes()
-                    || net.iter().any(|q| {
-                        q.cap
-                            .into_iter()
-                            .chain(q.floor)
-                            .any(|x| x.has_nonzero_derivative_lanes())
-                    })
-                    || matches!(model,YoyVolModel::ShiftedBlack{shift} if shift.has_nonzero_derivative_lanes());
-                if !tight || active || live.len() > 1 {
-                    let reason = if j + 1 < market.len() {
-                        YoyIdentificationLimit::IncompletePrefix
-                    } else if live.len() > 1 {
-                        YoyIdentificationLimit::AggregateOnly
-                    } else if tight {
-                        YoyIdentificationLimit::ShapeBoundaryRisk
-                    } else if rounded {
-                        YoyIdentificationLimit::ResolutionLimited
-                    } else {
-                        YoyIdentificationLimit::Ambiguous
-                    };
-                    return Ok(DatedYoyCalibration::Unresolved {
-                        prefix: fit,
-                        row: j,
-                        months: live,
-                        new_live_annuity: a,
-                        conditional_band: band.view(a.val()),
-                        reason,
-                    });
-                }
-                (
-                    T::from_f64(band.lo.v.to_f64()),
-                    if !cmp(band.lo.v, band.hi.v).is_eq() || !band.roundoff.is_zero() {
-                        YoyForwardSource::RoundedBoundary
-                    } else {
-                        YoyForwardSource::ShapeBoundary
-                    },
-                )
-            };
-            shape_roundoff_pv = (shape.at(f.val(), eps)? * a.val()).to_f64();
-            if f.val() <= -1. {
-                return Err(E::InvalidInput);
-            }
-            let month = live[0];
-            let t = if month > vol_base_date {
-                vol_clock.year_fraction(vol_base_date, month, None, None)
-            } else {
-                0.
-            };
-            if !t.is_finite() || t < 0. {
-                return Err(E::InvalidInput);
-            }
-            let vols = fit
-                .strikes
-                .iter()
-                .zip(&net)
-                .map(|(&k, &p)| volatile(model, f, k, t, p, a, tol))
-                .collect::<R<Vec<_>>>()?;
-            fit.fixings.push(DatedYoyFixing {
-                month,
-                vol_observation: month,
-                forward: f,
-                source,
-                vols,
-            });
-            floating = f.mul_add(a, floating);
-        } else if m.selected_forward.is_some() {
-            return Err(E::InvalidInput);
-        }
-        let mut priced = Vec::with_capacity(n);
-        for &k in &fit.strikes {
-            priced.push((
-                book.price(index, rows, &fit, k, true)?,
-                book.price(index, rows, &fit, k, false)?,
-            ));
-        }
-        let mut costs = priced.clone();
-        let mut repriced_pvs = Vec::with_capacity(m.quotes.len());
-        let mut residuals = Vec::with_capacity(m.quotes.len());
-        for (q, &i) in m.quotes.iter().zip(&inputs[j].handles) {
-            // Subtract original observed currency at the next maturity; a missing
-            // side may be filled only by this fitted dated coupon engine.
-            let v = if q.is_cap {
-                costs[i].0 = q.pv;
-                priced[i].0
-            } else {
-                costs[i].1 = q.pv;
-                priced[i].1
-            };
-            let e = v - q.pv;
-            if !e.all_lanes_finite() || e.val().abs() > tol {
+            if !a.all_lanes_finite() || !total_a.all_lanes_finite() {
                 return Err(E::Numerical);
             }
-            repriced_pvs.push(v);
-            residuals.push(e);
+            let mut prefix = Vec::with_capacity(n);
+            for (&k, &(c, p)) in fit.strikes.iter().zip(&previous) {
+                prefix.push((
+                    c + book.price(index, &known, &fit, k, true)?,
+                    p + book.price(index, &known, &fit, k, false)?,
+                ));
+            }
+            let net: Vec<_> = inputs[j]
+                .quotes
+                .iter()
+                .zip(&prefix)
+                .map(|(p, (c, f))| Pair {
+                    cap: p.cap.map(|v| v - *c),
+                    floor: p.floor.map(|v| v - *f),
+                })
+                .collect();
+            if net.iter().any(|q| {
+                q.cap
+                    .into_iter()
+                    .chain(q.floor)
+                    .any(|x| !x.all_lanes_finite())
+            }) {
+                return Err(E::Numerical);
+            }
+            let mut shape_roundoff_pv = 0.;
+            if live.len() > 1 && m.selected_forward.is_some() {
+                return Err(E::InvalidInput);
+            }
+            if !live.is_empty() {
+                let unit: Vec<_> = net
+                    .iter()
+                    .map(|p| Pair {
+                        cap: p.cap.map(|x| w(x.val()) / a.val()),
+                        floor: p.floor.map(|x| w(x.val()) / a.val()),
+                    })
+                    .collect();
+                let shape = Grid::new(&fit.strikes, &unit, support);
+                let scale = m
+                    .quotes
+                    .iter()
+                    .map(|q| q.pv.val())
+                    .chain(prefix.iter().flat_map(|(c, p)| [c.val(), p.val()]))
+                    .fold(0., f64::max);
+                let eps = w(tol.min(scale * (64. * f64::EPSILON))) / a.val();
+                let mut observed = None;
+                for &i in &inputs[j].order {
+                    if let (Some(c), Some(p)) = (net[i].cap, net[i].floor) {
+                        let f = (c - p) / a + fit.strikes[i];
+                        if !f.all_lanes_finite() {
+                            return Err(E::Numerical);
+                        }
+                        let anchor = *observed.get_or_insert(f);
+                        let discrepancy = (w(anchor.val()) - w(fit.strikes[i])) * a.val()
+                            - (w(c.val()) - w(p.val()));
+                        if cmp(discrepancy, w(tol)).is_gt() || cmp(discrepancy, -w(tol)).is_lt() {
+                            return Err(E::Parity);
+                        }
+                    }
+                }
+                if let (Some(f), Some(s)) = (observed, m.selected_forward)
+                    && ((f.val() - s.val()) * a.val()).abs() > tol
+                {
+                    return Err(E::Parity);
+                }
+                let anchor = observed.or(m.selected_forward);
+                let (f, source) = if let Some(f) = anchor {
+                    shape.at(f.val(), eps)?;
+                    if live.len() > 1 {
+                        let band = if observed.is_some() {
+                            YoyForwardBand {
+                                roundoff_pv: 0.,
+                                lower: f.val(),
+                                upper: f.val(),
+                                lower_attained: true,
+                                upper_attained: true,
+                            }
+                        } else {
+                            shape.band(eps)?.view(a.val())
+                        };
+                        return Ok(DatedYoyCalibration::Unresolved {
+                            prefix: fit,
+                            row: j,
+                            months: live,
+                            new_live_annuity: a,
+                            conditional_band: band,
+                            reason: if j + 1 < market.len() {
+                                YoyIdentificationLimit::IncompletePrefix
+                            } else {
+                                YoyIdentificationLimit::AggregateOnly
+                            },
+                        });
+                    }
+                    (
+                        f,
+                        if observed.is_some() {
+                            YoyForwardSource::Parity
+                        } else {
+                            YoyForwardSource::Selected
+                        },
+                    )
+                } else {
+                    let band = shape.band(eps)?;
+                    let rounded = band.lo.v.to_f64() == band.hi.v.to_f64();
+                    let tight = band.lo.closed && band.hi.closed && rounded;
+                    let active = a.has_nonzero_derivative_lanes()
+                        || net.iter().any(|q| {
+                            q.cap
+                                .into_iter()
+                                .chain(q.floor)
+                                .any(|x| x.has_nonzero_derivative_lanes())
+                        })
+                        || matches!(model,YoyVolModel::ShiftedBlack{shift} if shift.has_nonzero_derivative_lanes());
+                    if !tight || active || live.len() > 1 {
+                        let reason = if j + 1 < market.len() {
+                            YoyIdentificationLimit::IncompletePrefix
+                        } else if live.len() > 1 {
+                            YoyIdentificationLimit::AggregateOnly
+                        } else if tight {
+                            YoyIdentificationLimit::ShapeBoundaryRisk
+                        } else if rounded {
+                            YoyIdentificationLimit::ResolutionLimited
+                        } else {
+                            YoyIdentificationLimit::Ambiguous
+                        };
+                        return Ok(DatedYoyCalibration::Unresolved {
+                            prefix: fit,
+                            row: j,
+                            months: live,
+                            new_live_annuity: a,
+                            conditional_band: band.view(a.val()),
+                            reason,
+                        });
+                    }
+                    (
+                        T::from_f64(band.lo.v.to_f64()),
+                        if !cmp(band.lo.v, band.hi.v).is_eq() || !band.roundoff.is_zero() {
+                            YoyForwardSource::RoundedBoundary
+                        } else {
+                            YoyForwardSource::ShapeBoundary
+                        },
+                    )
+                };
+                shape_roundoff_pv = (shape.at(f.val(), eps)? * a.val()).to_f64();
+                if f.val() <= -1. {
+                    return Err(E::InvalidInput);
+                }
+                let month = live[0];
+                let t = if month > vol_base_date {
+                    vol_clock.year_fraction(vol_base_date, month, None, None)
+                } else {
+                    0.
+                };
+                if !t.is_finite() || t < 0. {
+                    return Err(E::InvalidInput);
+                }
+                let vols = fit
+                    .strikes
+                    .iter()
+                    .zip(&net)
+                    .map(|(&k, &p)| volatile(model, f, k, t, p, a, tol))
+                    .collect::<R<Vec<_>>>()?;
+                fit.fixings.push(DatedYoyFixing {
+                    month,
+                    vol_observation: month,
+                    forward: f,
+                    source,
+                    vols,
+                });
+                floating = f.mul_add(a, floating);
+            } else if m.selected_forward.is_some() {
+                return Err(E::InvalidInput);
+            }
+            let mut priced = Vec::with_capacity(n);
+            for &k in &fit.strikes {
+                priced.push((
+                    book.price(index, rows, &fit, k, true)?,
+                    book.price(index, rows, &fit, k, false)?,
+                ));
+            }
+            let mut costs = priced.clone();
+            let mut repriced_pvs = Vec::with_capacity(m.quotes.len());
+            let mut residuals = Vec::with_capacity(m.quotes.len());
+            for (q, &i) in m.quotes.iter().zip(&inputs[j].handles) {
+                // Subtract original observed currency at the next maturity; a missing
+                // side may be filled only by this fitted dated coupon engine.
+                let v = if q.is_cap {
+                    costs[i].0 = q.pv;
+                    priced[i].0
+                } else {
+                    costs[i].1 = q.pv;
+                    priced[i].1
+                };
+                let e = v - q.pv;
+                if !e.all_lanes_finite() || e.val().abs() > tol {
+                    return Err(E::Numerical);
+                }
+                repriced_pvs.push(v);
+                residuals.push(e);
+            }
+            if !floating.all_lanes_finite() {
+                return Err(E::Numerical);
+            }
+            fit.rows.push(DatedYoyRowFit {
+                cash_annuity: total_a,
+                new_live_annuity: a,
+                shape_roundoff_pv,
+                par_yoy_rate: (total_a.val() > 0.).then(|| floating / total_a),
+                repriced_pvs,
+                residuals,
+            });
+            previous = costs;
+            before = rows;
         }
-        if !floating.all_lanes_finite() {
-            return Err(E::Numerical);
-        }
-        fit.rows.push(DatedYoyRowFit {
-            cash_annuity: total_a,
-            new_live_annuity: a,
-            shape_roundoff_pv,
-            par_yoy_rate: (total_a.val() > 0.).then(|| floating / total_a),
-            repriced_pvs,
-            residuals,
-        });
-        previous = costs;
-        before = rows;
-    }
-    Ok(DatedYoyCalibration::Fitted(fit))
+        Ok(DatedYoyCalibration::Fitted(fit))
+    })
 }

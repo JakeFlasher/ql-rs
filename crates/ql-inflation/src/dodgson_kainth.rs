@@ -1328,6 +1328,7 @@ impl<T: Real> DodgsonKainthModel<T> {
             let m_count = instruments.len();
             let mut pillar_sim_dates = Vec::with_capacity(m_count);
             let mut pillar_obs_times = Vec::with_capacity(m_count);
+            let mut pillar_straddling = Vec::with_capacity(m_count);
 
             for (idx, inst) in instruments.iter().enumerate() {
                 if !dates.entitled(inst.option.payment()) {
@@ -1354,14 +1355,25 @@ impl<T: Real> DodgsonKainthModel<T> {
                     return Err(DkError::InvalidQuote);
                 }
                 let sim_first = cpi_month_offset(obs.first_month(), curve_lag_months)?;
+                let mut is_straddling = false;
                 let sim_date = match obs.second_month() {
-                    None => sim_first.min(inst.option.payment()),
-                    Some((m2, w)) => {
-                        let sim_second = cpi_month_offset(m2, curve_lag_months)?;
-                        let days_span = f64::from(sim_second - sim_first);
-                        let offset_days = (w * days_span).round() as i32;
-                        sim_first.add_days(offset_days).min(inst.option.payment())
+                    Some((m2, w)) if w > 0.0 => {
+                        if inst
+                            .option
+                            .index()
+                            .historical_level(obs.first_month(), reference_date, history)?
+                            .is_some()
+                        {
+                            is_straddling = true;
+                            cpi_month_offset(m2, curve_lag_months)?.min(inst.option.payment())
+                        } else {
+                            let sim_second = cpi_month_offset(m2, curve_lag_months)?;
+                            let days_span = f64::from(sim_second - sim_first);
+                            let offset_days = (w * days_span - 1e-12).ceil() as i32;
+                            sim_first.add_days(offset_days).min(inst.option.payment())
+                        }
                     }
+                    _ => sim_first.min(inst.option.payment()),
                 };
                 if sim_date <= reference_date {
                     return Err(DkError::InvalidDates);
@@ -1377,6 +1389,7 @@ impl<T: Real> DodgsonKainthModel<T> {
                 }
                 pillar_sim_dates.push(sim_date);
                 pillar_obs_times.push(t_obs);
+                pillar_straddling.push(is_straddling);
             }
 
             let step_dates: Vec<Date> = if m_count > 1 {
@@ -1433,14 +1446,18 @@ impl<T: Real> DodgsonKainthModel<T> {
                             None,
                             None,
                         );
-                        let t_obs = model.observation_model_time(
-                            primal_options[k].observation(),
-                            primal_options[k].index(),
-                            reference_date,
-                            history,
-                            curve_lag_months,
-                            t_pay,
-                        )?;
+                        let t_obs = if pillar_straddling[k] {
+                            pillar_obs_times[k].min(t_pay)
+                        } else {
+                            model.observation_model_time(
+                                primal_options[k].observation(),
+                                primal_options[k].index(),
+                                reference_date,
+                                history,
+                                curve_lag_months,
+                                t_pay,
+                            )?
+                        };
                         let v = model.cpi_variance(0.0, t_obs, t_pay)?;
                         Ok(v - target_v.val())
                     }
@@ -1498,14 +1515,18 @@ impl<T: Real> DodgsonKainthModel<T> {
                             None,
                             None,
                         );
-                        let t_obs = model.observation_model_time(
-                            dual_options[k].observation(),
-                            dual_options[k].index(),
-                            reference_date,
-                            history,
-                            curve_lag_months,
-                            t_pay,
-                        )?;
+                        let t_obs = if pillar_straddling[k] {
+                            pillar_obs_times[k].min(t_pay)
+                        } else {
+                            model.observation_model_time(
+                                dual_options[k].observation(),
+                                dual_options[k].index(),
+                                reference_date,
+                                history,
+                                curve_lag_months,
+                                t_pay,
+                            )?
+                        };
                         let v = model.cpi_variance(0.0, t_obs, t_pay)?;
                         Ok(v - Dual::from_value(target_v.val()))
                     }
@@ -1708,14 +1729,18 @@ impl<T: Real> DodgsonKainthModel<T> {
                                 None,
                                 None,
                             );
-                            let t_obs = model_t.observation_model_time(
-                                instruments[k].option.observation(),
-                                instruments[k].option.index(),
-                                reference_date,
-                                history,
-                                curve_lag_months,
-                                t_pay,
-                            )?;
+                            let t_obs = if pillar_straddling[k] {
+                                pillar_obs_times[k].min(t_pay)
+                            } else {
+                                model_t.observation_model_time(
+                                    instruments[k].option.observation(),
+                                    instruments[k].option.index(),
+                                    reference_date,
+                                    history,
+                                    curve_lag_months,
+                                    t_pay,
+                                )?
+                            };
                             model_t.cpi_variance(0.0, t_obs, t_pay)? - target_v
                         }
                     };
@@ -1765,6 +1790,78 @@ impl<'a, T: Real> AnalyticDkCpiCapFloorEngine<'a, T> {
         self.model
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn price_spot_base_observation_option(
+        &self,
+        end_obs: CpiObservation,
+        index: &MonthlyCpiIndex,
+        as_of: Date,
+        history: &MonthlyCpiHistory,
+        zero_curve: &MonthlyZeroCurve<T>,
+        seasonality: Option<&DatedMultiplicativeSeasonality>,
+        curve_lag: i32,
+        t_pay: f64,
+        base: T,
+        gross_strike: T,
+        is_cap: bool,
+    ) -> Result<(T, T, T, T), DkError> {
+        if let Some((m2, w)) = end_obs.second_month()
+            && w > 0.0
+            && w < 1.0
+            && let Some(hist_m1) = index.historical_level(end_obs.first_month(), as_of, history)?
+            && index.historical_level(m2, as_of, history)?.is_none()
+        {
+            // Straddling Linear observation: (1 - w) * I_hist(m1) is deterministic
+            // while w * I(m2) is lognormal with full variance cpi_variance(0, t2, t_pay).
+            let i0_m2 = project_cpi_month_with_seasonality(zero_curve, seasonality, m2)
+                .map_err(|_| DkError::InvalidParameters)?;
+            let sim_d2 = cpi_month_offset(m2, curve_lag)?;
+            let t2 = self
+                .model
+                .clock()
+                .year_fraction(self.model.reference_date(), sim_d2, None, None)
+                .max(0.0)
+                .min(t_pay);
+            if !t2.is_finite() {
+                return Err(DkError::InvalidDates);
+            }
+            let fwd_m2 = self
+                .model
+                .cpi_forward_under_payment_measure(t2, t_pay, i0_m2)?;
+            let fwd_end = T::from_f64((1.0 - w) * hist_m1) + fwd_m2 * w;
+            let fixed_part = T::from_f64((1.0 - w) * hist_m1) / base;
+            let stochastic_fwd = (fwd_m2 * w) / base;
+            let f_ratio = fixed_part + stochastic_fwd;
+            let diff = f_ratio - gross_strike;
+            let k_eff = gross_strike - fixed_part;
+            let (std_dev, var) = self.model.safe_std_dev_single_time(0.0, t2);
+            let opt = if k_eff.val() <= 0.0 {
+                if is_cap { diff } else { T::zero() }
+            } else {
+                black76_with_difference(stochastic_fwd, k_eff, diff, std_dev, T::one(), is_cap)
+            };
+            return Ok((f_ratio, var, opt, fwd_end));
+        }
+        let fwd_end = self.model.observation_forward_under_pay_measure(
+            end_obs,
+            index,
+            as_of,
+            history,
+            zero_curve,
+            seasonality,
+            curve_lag,
+            t_pay,
+        )?;
+        let t_obs = self
+            .model
+            .observation_model_time(end_obs, index, as_of, history, curve_lag, t_pay)?;
+        let (std_dev, var) = self.model.safe_std_dev_single_time(0.0, t_obs);
+        let f_ratio = fwd_end / base;
+        let diff = f_ratio - gross_strike;
+        let opt = black76_with_difference(f_ratio, gross_strike, diff, std_dev, T::one(), is_cap);
+        Ok((f_ratio, var, opt, fwd_end))
+    }
+
     /// Closed-form Black76 pricing of a spot-base [`DatedCpiOption`] under $\mathbb{Q}^{T_{\text{pay}}}$.
     #[allow(clippy::too_many_arguments)]
     pub fn price_cpi_option<D: YieldTermStructure<T> + ?Sized>(
@@ -1811,12 +1908,15 @@ impl<'a, T: Real> AnalyticDkCpiCapFloorEngine<'a, T> {
             let end_obs = option.observation();
             let is_fixed = observation_is_fixed(end_obs, option.index(), as_of, history)?;
 
-            let forward_cpi = if is_fixed {
-                end_obs.level(option.index(), as_of, history, |_| {
+            let (forward_cpi, option_rate) = if is_fixed {
+                let fwd: T = end_obs.level(option.index(), as_of, history, |_| {
                     Err(DkError::InvalidDates)
-                })?
+                })?;
+                let diff = fwd / base - gross_strike;
+                let opt = (if option.is_cap() { diff } else { -diff }).max_val(T::zero());
+                (fwd, opt)
             } else {
-                self.model.observation_forward_under_pay_measure(
+                let (_, _, opt, fwd) = self.price_spot_base_observation_option(
                     end_obs,
                     option.index(),
                     as_of,
@@ -1825,31 +1925,11 @@ impl<'a, T: Real> AnalyticDkCpiCapFloorEngine<'a, T> {
                     seasonality,
                     curve_lag,
                     t_pay,
-                )?
-            };
-
-            let f_ratio = forward_cpi / base;
-            let diff = f_ratio - gross_strike;
-            let option_rate = if is_fixed {
-                (if option.is_cap() { diff } else { -diff }).max_val(T::zero())
-            } else {
-                let t_obs = self.model.observation_model_time(
-                    end_obs,
-                    option.index(),
-                    as_of,
-                    history,
-                    curve_lag,
-                    t_pay,
-                )?;
-                let (std_dev, _) = self.model.safe_std_dev_single_time(0.0, t_obs);
-                black76_with_difference(
-                    f_ratio,
+                    base,
                     gross_strike,
-                    diff,
-                    std_dev,
-                    T::one(),
                     option.is_cap(),
-                )
+                )?;
+                (fwd, opt)
             };
 
             let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?
@@ -1945,38 +2025,19 @@ impl<'a, T: Real> AnalyticDkCpiCapFloorEngine<'a, T> {
                     let opt = (if option.is_cap() { diff } else { -diff }).max_val(T::zero());
                     (r, T::zero(), opt, end_cpi_raw)
                 }
-                ForwardCpiLifecycleRegime::SpotBase => {
-                    let fwd_end = self.model.observation_forward_under_pay_measure(
-                        end_obs,
-                        option.index(),
-                        as_of,
-                        history,
-                        zero_curve,
-                        seasonality,
-                        curve_lag,
-                        t_pay,
-                    )?;
-                    let t_end = self.model.observation_model_time(
-                        end_obs,
-                        option.index(),
-                        as_of,
-                        history,
-                        curve_lag,
-                        t_pay,
-                    )?;
-                    let (std_dev, var) = self.model.safe_std_dev_single_time(0.0, t_end);
-                    let f_ratio = fwd_end / start_cpi;
-                    let diff = f_ratio - gross_strike;
-                    let opt = black76_with_difference(
-                        f_ratio,
-                        gross_strike,
-                        diff,
-                        std_dev,
-                        T::one(),
-                        option.is_cap(),
-                    );
-                    (f_ratio, var, opt, fwd_end)
-                }
+                ForwardCpiLifecycleRegime::SpotBase => self.price_spot_base_observation_option(
+                    end_obs,
+                    option.index(),
+                    as_of,
+                    history,
+                    zero_curve,
+                    seasonality,
+                    curve_lag,
+                    t_pay,
+                    start_cpi,
+                    gross_strike,
+                    option.is_cap(),
+                )?,
                 ForwardCpiLifecycleRegime::ForwardStarting => {
                     let start_obs = option.start_observation().ok_or(DkError::InvalidDates)?;
                     let t_start = self.model.observation_model_time(

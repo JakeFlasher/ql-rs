@@ -248,9 +248,21 @@ impl ScheduleBuilder {
                 dates.push(end);
                 regular.push(true);
             } else {
+                let is_regular_step = |from: Date, to: Date, dir: i64| -> Result<bool, TimeError> {
+                    let snap = eom && self.calendar.try_is_end_of_month(from)?;
+                    let Some(expected) = step.at(from, dir, snap) else {
+                        return Ok(false);
+                    };
+                    if expected == to {
+                        return Ok(true);
+                    }
+                    Ok(snap
+                        && (expected.year(), expected.month()) == (to.year(), to.month())
+                        && self.calendar.try_is_end_of_month(to)?)
+                };
                 if let Some(d) = seed_stub {
                     dates.push(d);
-                    regular.push(step.at(origin, direction, eom) == Some(d));
+                    regular.push(is_regular_step(origin, d, direction)?);
                     seed = d;
                 } else if twentieth {
                     let mut next = next_twentieth(start, self.rule)?;
@@ -264,6 +276,7 @@ impl ScheduleBuilder {
                     }
                 }
                 let stop = exit_stub.unwrap_or(finish);
+                let seed_eom = eom && self.calendar.try_is_end_of_month(seed)?;
                 // Every regular roll uses the same seed. Rolling Jan 31 from Feb 28
                 // instead would permanently drift to the 28th.
                 let count = step.periods_between(seed, stop);
@@ -273,9 +286,20 @@ impl ScheduleBuilder {
                     ));
                 }
                 for k in 1..=count + 1 {
-                    let Some(d) = step.at(seed, direction * k, eom) else {
+                    let Some(d) = step.at(seed, direction * k, seed_eom) else {
                         break;
                     };
+                    if seed_eom
+                        && (d.year(), d.month()) == (stop.year(), stop.month())
+                        && self.calendar.try_is_end_of_month(stop)?
+                    {
+                        if adjust(*dates.last().unwrap(), convention)? != adjust(stop, convention)?
+                        {
+                            dates.push(stop);
+                            regular.push(true);
+                        }
+                        break;
+                    }
                     if if backward { d < stop } else { d > stop } {
                         break;
                     }
@@ -288,7 +312,7 @@ impl ScheduleBuilder {
                     let prev = *dates.last().unwrap();
                     if adjust(prev, convention)? != adjust(d, convention)? {
                         dates.push(d);
-                        regular.push(step.at(prev, direction, eom) == Some(d));
+                        regular.push(is_regular_step(prev, d, direction)?);
                     }
                 }
                 let finish_conv = if backward { convention } else { term };
@@ -300,7 +324,7 @@ impl ScheduleBuilder {
                         finish
                     };
                     dates.push(d);
-                    regular.push(twentieth || (backward && step.at(prev, -1, eom) == Some(d)));
+                    regular.push(twentieth || is_regular_step(prev, d, direction)?);
                 }
                 if backward {
                     dates.reverse();
@@ -398,7 +422,7 @@ impl Step {
         }
     }
 
-    fn at(self, seed: Date, k: i64, eom: bool) -> Option<Date> {
+    fn at(self, seed: Date, k: i64, snap_eom: bool) -> Option<Date> {
         match self {
             Self::Days(n) => i32::try_from(i64::from(seed.days()) + n * k)
                 .ok()
@@ -408,12 +432,7 @@ impl Step {
                 let y = i32::try_from(i.div_euclid(12)).ok()?;
                 let m = (i.rem_euclid(12) + 1) as u8;
                 let days = crate::days_in_month(y, m);
-                let (sy, sm, sd) = seed.ymd();
-                let day = if eom && sd == crate::days_in_month(sy, sm) {
-                    days
-                } else {
-                    sd.min(days)
-                };
+                let day = if snap_eom { days } else { seed.day().min(days) };
                 Date::from_ymd(y, m, day).ok()
             }
         }

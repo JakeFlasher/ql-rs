@@ -365,38 +365,40 @@ impl<T: Real, C: YieldTermStructure<T>> ImpliedYieldCurve<T, C> {
         new_reference_date: Date,
         day_counter: DayCounter,
     ) -> Result<Self, YieldAdapterError> {
-        let base_ref = base.reference_date();
-        if new_reference_date < base_ref {
-            return Err(YieldAdapterError::ReferenceDateBeforeBase {
-                base: base_ref,
-                implied: new_reference_date,
-            });
-        }
-        let t_ref = day_counter.year_fraction(base_ref, new_reference_date, None, None);
-        if !t_ref.is_finite() || t_ref < 0.0 {
-            return Err(YieldAdapterError::NonFiniteInput);
-        }
-        let ref_df = if t_ref == 0.0 {
-            T::one()
-        } else {
-            base.discount_factor(t_ref)
-        };
-        if !ref_df.all_lanes_finite() || ref_df.val() <= 0.0 {
-            return Err(YieldAdapterError::InvalidBaseDiscount);
-        }
-        let knots = base
-            .integration_knots()
-            .iter()
-            .copied()
-            .filter(|&k| k.is_finite() && k > t_ref)
-            .map(|k| k - t_ref)
-            .collect();
-        Ok(Self {
-            base,
-            new_reference_date,
-            t_ref,
-            ref_df,
-            knots,
+        TapeScope::rollback_on_err(|| {
+            let base_ref = base.reference_date();
+            if new_reference_date < base_ref {
+                return Err(YieldAdapterError::ReferenceDateBeforeBase {
+                    base: base_ref,
+                    implied: new_reference_date,
+                });
+            }
+            let t_ref = day_counter.year_fraction(base_ref, new_reference_date, None, None);
+            if !t_ref.is_finite() || t_ref < 0.0 {
+                return Err(YieldAdapterError::NonFiniteInput);
+            }
+            let ref_df = if t_ref == 0.0 {
+                T::one()
+            } else {
+                base.discount_factor(t_ref)
+            };
+            if !ref_df.all_lanes_finite() || ref_df.val() <= 0.0 {
+                return Err(YieldAdapterError::InvalidBaseDiscount);
+            }
+            let knots = base
+                .integration_knots()
+                .iter()
+                .copied()
+                .filter(|&k| k.is_finite() && k > t_ref)
+                .map(|k| k - t_ref)
+                .collect();
+            Ok(Self {
+                base,
+                new_reference_date,
+                t_ref,
+                ref_df,
+                knots,
+            })
         })
     }
 
@@ -406,14 +408,16 @@ impl<T: Real, C: YieldTermStructure<T>> ImpliedYieldCurve<T, C> {
         settlement_days: u32,
         day_counter: DayCounter,
     ) -> Result<Self, YieldAdapterError> {
-        let lag = i32::try_from(settlement_days).map_err(|_| TimeError::OutOfRange)?;
-        let new_ref = calendar.try_advance(
-            base.reference_date(),
-            Period::Days(lag),
-            Bdc::Following,
-            false,
-        )?;
-        Self::try_new(base, new_ref, day_counter)
+        TapeScope::rollback_on_err(|| {
+            let lag = i32::try_from(settlement_days).map_err(|_| TimeError::OutOfRange)?;
+            let new_ref = calendar.try_advance(
+                base.reference_date(),
+                Period::Days(lag),
+                Bdc::Following,
+                false,
+            )?;
+            Self::try_new(base, new_ref, day_counter)
+        })
     }
 
     pub fn base(&self) -> &C {
@@ -474,20 +478,22 @@ impl<T: Real, C: YieldTermStructure<T>> ZeroSpreadedCurve<T, C> {
         spread: T,
         compounding: Compounding,
     ) -> Result<Self, YieldAdapterError> {
-        if !spread.all_lanes_finite() {
-            return Err(YieldAdapterError::NonFiniteInput);
-        }
-        validate_spread_compounding(compounding)?;
-        check_compounding_base(&base, 0.0, spread, compounding)?;
-        for &knot in base.integration_knots() {
-            if knot.is_finite() && knot >= 0.0 {
-                check_compounding_base(&base, knot, spread, compounding)?;
+        TapeScope::rollback_on_err(|| {
+            if !spread.all_lanes_finite() {
+                return Err(YieldAdapterError::NonFiniteInput);
             }
-        }
-        Ok(Self {
-            base,
-            spread,
-            compounding,
+            validate_spread_compounding(compounding)?;
+            check_compounding_base(&base, 0.0, spread, compounding)?;
+            for &knot in base.integration_knots() {
+                if knot.is_finite() && knot >= 0.0 {
+                    check_compounding_base(&base, knot, spread, compounding)?;
+                }
+            }
+            Ok(Self {
+                base,
+                spread,
+                compounding,
+            })
         })
     }
 
@@ -560,19 +566,34 @@ impl<T: Real, C: YieldTermStructure<T>> PiecewiseZeroSpreadedCurve<T, C> {
         compounding: Compounding,
         extrapolation: SpreadExtrapolation,
     ) -> Result<Self, YieldAdapterError> {
-        validate_spread_pillars(&times, &spreads)?;
-        validate_spread_compounding(compounding)?;
-        for (&t_i, &s_i) in times.iter().zip(spreads.iter()) {
-            check_compounding_base(&base, t_i, s_i, compounding)?;
-        }
-        let knots = merge_knots(base.integration_knots(), &times);
-        Ok(Self {
-            base,
-            times,
-            spreads,
-            compounding,
-            extrapolation,
-            knots,
+        TapeScope::rollback_on_err(|| {
+            validate_spread_pillars(&times, &spreads)?;
+            validate_spread_compounding(compounding)?;
+            let knots = merge_knots(base.integration_knots(), &times);
+            let curve = Self {
+                base,
+                times,
+                spreads,
+                compounding,
+                extrapolation,
+                knots,
+            };
+            for (&t_i, &s_i) in curve.times.iter().zip(curve.spreads.iter()) {
+                check_compounding_base(&curve.base, t_i, s_i, compounding)?;
+            }
+            if !matches!(compounding, Compounding::Continuous) {
+                if curve.times[0] > 0.0 {
+                    let s0 = curve.spread_at(0.0);
+                    check_compounding_base(&curve.base, 0.0, s0, compounding)?;
+                }
+                for &knot in curve.base.integration_knots() {
+                    if knot.is_finite() && knot > 0.0 {
+                        let s_k = curve.spread_at(knot);
+                        check_compounding_base(&curve.base, knot, s_k, compounding)?;
+                    }
+                }
+            }
+            Ok(curve)
         })
     }
 
@@ -1202,38 +1223,40 @@ impl<T: Real, C: YieldTermStructure<T>> UltimateForwardCurve<T, C> {
         ufr: T,
         alpha: T,
     ) -> Result<Self, YieldAdapterError> {
-        if !llp.is_finite() || llp <= 0.0 {
-            return Err(YieldAdapterError::InvalidLastLiquidPoint);
-        }
-        if !ufr.all_lanes_finite() {
-            return Err(YieldAdapterError::NonFiniteInput);
-        }
-        if !alpha.all_lanes_finite() || alpha.val() <= 0.0 {
-            return Err(YieldAdapterError::NonPositiveAlpha);
-        }
-        let df_llp = base.discount_factor(llp);
-        if !df_llp.all_lanes_finite() || df_llp.val() <= 0.0 {
-            return Err(YieldAdapterError::InvalidBaseDiscount);
-        }
-        if !base.zero_rate(llp).all_lanes_finite()
-            || (llfr.is_none() && !base.instantaneous_forward(llp).all_lanes_finite())
-        {
-            return Err(YieldAdapterError::NonFiniteInput);
-        }
-        let clipped: Vec<f64> = base
-            .integration_knots()
-            .iter()
-            .copied()
-            .filter(|&k| k.is_finite() && k > 0.0 && k < llp)
-            .collect();
-        let knots = merge_knots(&clipped, &[llp]);
-        Ok(Self {
-            base,
-            llp,
-            llfr,
-            ufr,
-            alpha,
-            knots,
+        TapeScope::rollback_on_err(|| {
+            if !llp.is_finite() || llp <= 0.0 {
+                return Err(YieldAdapterError::InvalidLastLiquidPoint);
+            }
+            if !ufr.all_lanes_finite() {
+                return Err(YieldAdapterError::NonFiniteInput);
+            }
+            if !alpha.all_lanes_finite() || alpha.val() <= 0.0 {
+                return Err(YieldAdapterError::NonPositiveAlpha);
+            }
+            let df_llp = base.discount_factor(llp);
+            if !df_llp.all_lanes_finite() || df_llp.val() <= 0.0 {
+                return Err(YieldAdapterError::InvalidBaseDiscount);
+            }
+            if !base.zero_rate(llp).all_lanes_finite()
+                || (llfr.is_none() && !base.instantaneous_forward(llp).all_lanes_finite())
+            {
+                return Err(YieldAdapterError::NonFiniteInput);
+            }
+            let clipped: Vec<f64> = base
+                .integration_knots()
+                .iter()
+                .copied()
+                .filter(|&k| k.is_finite() && k > 0.0 && k < llp)
+                .collect();
+            let knots = merge_knots(&clipped, &[llp]);
+            Ok(Self {
+                base,
+                llp,
+                llfr,
+                ufr,
+                alpha,
+                knots,
+            })
         })
     }
 

@@ -269,7 +269,23 @@ fn mul_down(a: f64, b: f64) -> f64 {
     if !p.is_finite() {
         return p;
     }
-    let err = a.mul_add(b, -p);
+    if a == 0.0 || b == 0.0 {
+        return 0.0;
+    }
+    if p == 0.0 {
+        return if (a > 0.0) == (b > 0.0) {
+            0.0
+        } else {
+            (-0.0_f64).next_down()
+        };
+    }
+    let err = if p.abs() < f64::from_bits(0x0370_0000_0000_0000) {
+        let s54 = f64::from_bits(0x4350_0000_0000_0000);
+        let s108 = f64::from_bits(0x46b0_0000_0000_0000);
+        (a * s54).mul_add(b * s54, -(p * s108))
+    } else {
+        a.mul_add(b, -p)
+    };
     if err < 0.0 { p.next_down() } else { p }
 }
 
@@ -280,8 +296,40 @@ fn mul_up(a: f64, b: f64) -> f64 {
     if !p.is_finite() {
         return p;
     }
-    let err = a.mul_add(b, -p);
+    if a == 0.0 || b == 0.0 {
+        return 0.0;
+    }
+    if p == 0.0 {
+        return if (a > 0.0) == (b > 0.0) {
+            0.0_f64.next_up()
+        } else {
+            0.0
+        };
+    }
+    let err = if p.abs() < f64::from_bits(0x0370_0000_0000_0000) {
+        let s54 = f64::from_bits(0x4350_0000_0000_0000);
+        let s108 = f64::from_bits(0x46b0_0000_0000_0000);
+        (a * s54).mul_add(b * s54, -(p * s108))
+    } else {
+        a.mul_add(b, -p)
+    };
     if err > 0.0 { p.next_up() } else { p }
+}
+
+/// Directed IEEE-754 division residual `a - q * b`, scaled by `2^108` near subnormal `a`
+/// so tiny remainders retain their exact sign without underflowing to zero.
+#[inline]
+fn div_rem(a: f64, b: f64, q: f64) -> f64 {
+    if a.abs() < f64::from_bits(0x0370_0000_0000_0000) {
+        let s108 = f64::from_bits(0x46b0_0000_0000_0000);
+        if q.abs() >= f64::from_bits(0x3c90_0000_0000_0000) {
+            (-q).mul_add(b * s108, a * s108)
+        } else {
+            (-(q * s108)).mul_add(b, a * s108)
+        }
+    } else {
+        (-q).mul_add(b, a)
+    }
 }
 
 /// Directed IEEE-754 division rounded toward $-\infty$ (`b != 0`).
@@ -291,7 +339,17 @@ fn div_down(a: f64, b: f64) -> f64 {
     if !q.is_finite() {
         return q;
     }
-    let rem = (-q).mul_add(b, a);
+    if a == 0.0 {
+        return 0.0;
+    }
+    if q == 0.0 {
+        return if (a > 0.0) == (b > 0.0) {
+            0.0
+        } else {
+            (-0.0_f64).next_down()
+        };
+    }
+    let rem = div_rem(a, b, q);
     if (rem > 0.0 && b < 0.0) || (rem < 0.0 && b > 0.0) {
         q.next_down()
     } else {
@@ -306,7 +364,17 @@ fn div_up(a: f64, b: f64) -> f64 {
     if !q.is_finite() {
         return q;
     }
-    let rem = (-q).mul_add(b, a);
+    if a == 0.0 {
+        return 0.0;
+    }
+    if q == 0.0 {
+        return if (a > 0.0) == (b > 0.0) {
+            0.0_f64.next_up()
+        } else {
+            0.0
+        };
+    }
+    let rem = div_rem(a, b, q);
     if (rem > 0.0 && b > 0.0) || (rem < 0.0 && b < 0.0) {
         q.next_up()
     } else {
@@ -1556,6 +1624,7 @@ impl CompiledMultiAssetScript {
 
     /// Evaluate a single flattened path (`path_spots[event_idx * num_assets + asset_idx]`).
     pub fn eval_path(&self, path_spots: &[f64]) -> Result<f64, ScriptingCompileError> {
+        self.ssa.validate()?;
         let slots = self.num_slots();
         if path_spots.len() < slots {
             return Err(ScriptingCompileError::InvalidPath(format!(
@@ -1652,6 +1721,12 @@ impl CompiledMultiAssetScript {
                 "asset SoA slices must be non-empty, equally long, and cover all event*asset slots"
                     .into(),
             ));
+        }
+        if asset_slices[..slots]
+            .iter()
+            .any(|slice| slice.iter().any(|x| !x.is_finite()))
+        {
+            return Err(ScriptingCompileError::NonFinite("path spot input"));
         }
 
         let mut out = vec![0.0; n_paths];
@@ -1759,6 +1834,7 @@ impl CompiledMultiAssetScript {
         &self,
         path_spots: &[f64],
     ) -> Result<(f64, Vec<f64>), ScriptingCompileError> {
+        self.ssa.validate()?;
         let slots = self.num_slots();
         if path_spots.len() < slots {
             return Err(ScriptingCompileError::InvalidPath(format!(
@@ -1953,6 +2029,12 @@ impl CompiledMultiAssetScript {
                 "asset SoA slices must be non-empty, equally long, and cover all event*asset slots"
                     .into(),
             ));
+        }
+        if asset_slices[..slots]
+            .iter()
+            .any(|slice| slice.iter().any(|x| !x.is_finite()))
+        {
+            return Err(ScriptingCompileError::NonFinite("path spot input"));
         }
         let mut pvs = Vec::with_capacity(n_paths);
         let mut grads_by_slot = vec![vec![0.0; n_paths]; slots];
@@ -2301,12 +2383,19 @@ impl SsaBuilder {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct GuardInterval {
+    lo: Option<(f64, bool)>,
+    hi: Option<(f64, bool)>,
+}
+
 #[derive(Clone)]
 struct SsaLoweringState {
     vars: Vec<u16>,
     alive: u16,
-    spot_guards: Vec<(Option<f64>, Option<f64>)>,
-    var_guards: Vec<(Option<f64>, Option<f64>)>,
+    num_assets: usize,
+    fixing_guards: Vec<GuardInterval>,
+    var_guards: Vec<GuardInterval>,
     branch_depth: usize,
 }
 
@@ -2340,13 +2429,14 @@ pub fn lower_to_compiled_multi_asset(
     let mut state = SsaLoweringState {
         vars: var_regs,
         alive,
-        spot_guards: vec![(None, None); num_assets],
-        var_guards: vec![(None, None); prog.vars.len()],
+        num_assets,
+        fixing_guards: vec![GuardInterval::default(); num_events * num_assets],
+        var_guards: vec![GuardInterval::default(); prog.vars.len()],
         branch_depth: 0,
     };
 
     for (event_idx, ev) in prog.events.iter().enumerate() {
-        state.spot_guards.fill((None, None));
+        state.fixing_guards.fill(GuardInterval::default());
         let event_pv = lower_block_to_ssa(
             &ev.statements,
             event_idx,
@@ -2393,7 +2483,7 @@ fn lower_block_to_ssa(
             DslStmt::Assign { var, expr } => {
                 let val = lower_expr_to_ssa(expr, event_idx, num_assets, cfg, builder, state)?;
                 state.vars[*var] = val;
-                state.var_guards[*var] = (None, None);
+                state.var_guards[*var] = GuardInterval::default();
             }
             DslStmt::Pay {
                 amount,
@@ -2482,7 +2572,7 @@ fn lower_block_to_ssa(
                 for i in 0..state.vars.len() {
                     state.vars[i] = builder.emit_mux(w, then_state.vars[i], else_state.vars[i])?;
                     if then_state.vars[i] != else_state.vars[i] {
-                        state.var_guards[i] = (None, None);
+                        state.var_guards[i] = GuardInterval::default();
                     }
                 }
                 state.alive = builder.emit_mux(w, then_state.alive, else_state.alive)?;
@@ -2520,14 +2610,20 @@ fn apply_ssa_branch_guard(
                 (op, when_true),
                 (CmpOp::Gt | CmpOp::Ge, true) | (CmpOp::Lt | CmpOp::Le, false)
             );
+            let cmp_strict = hw == 0.0
+                && matches!(
+                    (op, when_true),
+                    (CmpOp::Gt | CmpOp::Lt, true) | (CmpOp::Le | CmpOp::Ge, false)
+                );
             if let Some(rhs_b) = eval_const_bounds(rhs, historical) {
                 let c = if is_ge {
                     add_down(rhs_b.lo, -hw)
                 } else {
                     add_up(rhs_b.hi, hw)
                 };
+                let strict = cmp_strict && rhs_b.lo == rhs_b.hi;
                 if c.is_finite() {
-                    record_guard_slot(lhs, c, is_ge, event_idx, historical, state);
+                    record_guard_slot(lhs, c, is_ge, strict, event_idx, historical, state);
                 }
             }
             if let Some(lhs_b) = eval_const_bounds(lhs, historical) {
@@ -2536,8 +2632,9 @@ fn apply_ssa_branch_guard(
                 } else {
                     add_up(lhs_b.hi, hw)
                 };
+                let strict = cmp_strict && lhs_b.lo == lhs_b.hi;
                 if c.is_finite() {
-                    record_guard_slot(rhs, c, !is_ge, event_idx, historical, state);
+                    record_guard_slot(rhs, c, !is_ge, strict, event_idx, historical, state);
                 }
             }
         }
@@ -2549,6 +2646,7 @@ fn record_guard_slot(
     target: &DslExpr,
     c: f64,
     is_lower: bool,
+    is_strict: bool,
     event_idx: usize,
     historical: &HistoricalFixings,
     state: &mut SsaLoweringState,
@@ -2557,18 +2655,25 @@ fn record_guard_slot(
         return;
     }
     match target {
-        DslExpr::Spot(a) => update_guard_entry(state.spot_guards.get_mut(*a), c, is_lower),
-        DslExpr::Var(v) => update_guard_entry(state.var_guards.get_mut(*v), c, is_lower),
-        DslExpr::Fixing { asset, fixing }
-            if *fixing == event_idx && historical.get(*asset, *fixing).is_none() =>
-        {
-            update_guard_entry(state.spot_guards.get_mut(*asset), c, is_lower);
+        DslExpr::Spot(a) => {
+            let slot = event_idx * state.num_assets + *a;
+            update_guard_entry(state.fixing_guards.get_mut(slot), c, is_lower, is_strict);
+        }
+        DslExpr::Var(v) => {
+            update_guard_entry(state.var_guards.get_mut(*v), c, is_lower, is_strict);
+        }
+        DslExpr::Fixing { asset, fixing } if historical.get(*asset, *fixing).is_none() => {
+            let slot = *fixing * state.num_assets + *asset;
+            update_guard_entry(state.fixing_guards.get_mut(slot), c, is_lower, is_strict);
         }
         DslExpr::Hist { asset, time, .. } if *time > 0.0 => {
-            update_guard_entry(state.spot_guards.get_mut(*asset), c, is_lower);
+            let slot = event_idx * state.num_assets + *asset;
+            update_guard_entry(state.fixing_guards.get_mut(slot), c, is_lower, is_strict);
         }
         DslExpr::Neg(inner) => {
-            record_guard_slot(inner, -c, !is_lower, event_idx, historical, state);
+            record_guard_slot(
+                inner, -c, !is_lower, is_strict, event_idx, historical, state,
+            );
         }
         DslExpr::Add(a, b) => {
             if let Some(kb) = eval_const_bounds(b, historical) {
@@ -2577,14 +2682,34 @@ fn record_guard_slot(
                 } else {
                     add_up(c, -kb.lo)
                 };
-                record_guard_slot(a, next_c, is_lower, event_idx, historical, state);
+                let next_strict =
+                    is_strict && kb.lo == kb.hi && add_down(c, -kb.hi) == add_up(c, -kb.lo);
+                record_guard_slot(
+                    a,
+                    next_c,
+                    is_lower,
+                    next_strict,
+                    event_idx,
+                    historical,
+                    state,
+                );
             } else if let Some(ka) = eval_const_bounds(a, historical) {
                 let next_c = if is_lower {
                     add_down(c, -ka.hi)
                 } else {
                     add_up(c, -ka.lo)
                 };
-                record_guard_slot(b, next_c, is_lower, event_idx, historical, state);
+                let next_strict =
+                    is_strict && ka.lo == ka.hi && add_down(c, -ka.hi) == add_up(c, -ka.lo);
+                record_guard_slot(
+                    b,
+                    next_c,
+                    is_lower,
+                    next_strict,
+                    event_idx,
+                    historical,
+                    state,
+                );
             }
         }
         DslExpr::Sub(a, b) => {
@@ -2594,39 +2719,97 @@ fn record_guard_slot(
                 } else {
                     add_up(c, kb.hi)
                 };
-                record_guard_slot(a, next_c, is_lower, event_idx, historical, state);
+                let next_strict =
+                    is_strict && kb.lo == kb.hi && add_down(c, kb.lo) == add_up(c, kb.hi);
+                record_guard_slot(
+                    a,
+                    next_c,
+                    is_lower,
+                    next_strict,
+                    event_idx,
+                    historical,
+                    state,
+                );
             } else if let Some(ka) = eval_const_bounds(a, historical) {
                 let next_c = if is_lower {
                     add_up(ka.hi, -c)
                 } else {
                     add_down(ka.lo, -c)
                 };
-                record_guard_slot(b, next_c, !is_lower, event_idx, historical, state);
+                let next_strict =
+                    is_strict && ka.lo == ka.hi && add_down(ka.lo, -c) == add_up(ka.hi, -c);
+                record_guard_slot(
+                    b,
+                    next_c,
+                    !is_lower,
+                    next_strict,
+                    event_idx,
+                    historical,
+                    state,
+                );
             }
         }
         DslExpr::Mul(a, b) => {
             if let Some(kb) = eval_const_bounds(b, historical)
                 && let Some((next_c, next_is_lower)) = invert_mul_bound(c, kb, is_lower)
             {
-                record_guard_slot(a, next_c, next_is_lower, event_idx, historical, state);
+                let next_strict = is_strict
+                    && kb.lo == kb.hi
+                    && (c == 0.0 || div_down(c, kb.lo) == div_up(c, kb.hi));
+                record_guard_slot(
+                    a,
+                    next_c,
+                    next_is_lower,
+                    next_strict,
+                    event_idx,
+                    historical,
+                    state,
+                );
             } else if let Some(ka) = eval_const_bounds(a, historical)
                 && let Some((next_c, next_is_lower)) = invert_mul_bound(c, ka, is_lower)
             {
-                record_guard_slot(b, next_c, next_is_lower, event_idx, historical, state);
+                let next_strict = is_strict
+                    && ka.lo == ka.hi
+                    && (c == 0.0 || div_down(c, ka.lo) == div_up(c, ka.hi));
+                record_guard_slot(
+                    b,
+                    next_c,
+                    next_is_lower,
+                    next_strict,
+                    event_idx,
+                    historical,
+                    state,
+                );
             }
         }
         DslExpr::Div(a, b) => {
             if let Some(kb) = eval_const_bounds(b, historical)
                 && let Some((next_c, next_is_lower)) = invert_div_bound(c, kb, is_lower)
             {
-                record_guard_slot(a, next_c, next_is_lower, event_idx, historical, state);
+                let next_strict = is_strict
+                    && kb.lo == kb.hi
+                    && (c == 0.0 || mul_down(c, kb.lo) == mul_up(c, kb.hi));
+                record_guard_slot(
+                    a,
+                    next_c,
+                    next_is_lower,
+                    next_strict,
+                    event_idx,
+                    historical,
+                    state,
+                );
             }
         }
         _ => {}
     }
 }
 
-fn update_guard_entry(slot: Option<&mut (Option<f64>, Option<f64>)>, bound: f64, is_lower: bool) {
+fn update_guard_entry(
+    slot: Option<&mut GuardInterval>,
+    bound: f64,
+    is_lower: bool,
+    is_strict: bool,
+) {
     let Some(entry) = slot else {
         return;
     };
@@ -2634,9 +2817,31 @@ fn update_guard_entry(slot: Option<&mut (Option<f64>, Option<f64>)>, bound: f64,
         return;
     }
     if is_lower {
-        entry.0 = Some(entry.0.map_or(bound, |prev| prev.max(bound)));
+        entry.lo = Some(match entry.lo {
+            Some((prev, prev_s)) => {
+                if bound > prev {
+                    (bound, is_strict)
+                } else if bound < prev {
+                    (prev, prev_s)
+                } else {
+                    (prev, prev_s || is_strict)
+                }
+            }
+            None => (bound, is_strict),
+        });
     } else {
-        entry.1 = Some(entry.1.map_or(bound, |prev| prev.min(bound)));
+        entry.hi = Some(match entry.hi {
+            Some((prev, prev_s)) => {
+                if bound < prev {
+                    (bound, is_strict)
+                } else if bound > prev {
+                    (prev, prev_s)
+                } else {
+                    (prev, prev_s || is_strict)
+                }
+            }
+            None => (bound, is_strict),
+        });
     }
 }
 
@@ -2738,19 +2943,49 @@ fn lower_expr_to_ssa(
             let ra = lower_expr_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
             let mut rb = lower_expr_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
             if state.branch_depth > 0
-                && let Some((lo, hi)) =
+                && let Some(guard) =
                     infer_guarded_divisor_bounds(b, event_idx, &cfg.historical, state)
             {
-                if let Some(pos_lo) = lo
-                    && pos_lo > 0.0
+                if let Some((pos_lo, strict_lo)) = guard.lo
+                    && (pos_lo > 0.0 || (pos_lo == 0.0 && strict_lo))
                 {
-                    let lo_reg = builder.emit_const(pos_lo)?;
-                    rb = builder.emit_max(rb, lo_reg)?;
-                } else if let Some(neg_hi) = hi
-                    && neg_hi < 0.0
+                    if pos_lo >= 1e-100 {
+                        let lo_reg = builder.emit_const(pos_lo)?;
+                        rb = builder.emit_max(rb, lo_reg)?;
+                    } else {
+                        let thr = builder.emit_const(pos_lo)?;
+                        let mask_out = if strict_lo {
+                            let diff = builder.emit_sub(thr, rb)?;
+                            builder.emit_smooth_barrier(diff, 0.0, 0.0)?
+                        } else {
+                            let diff = builder.emit_sub(rb, thr)?;
+                            let mask_in = builder.emit_smooth_barrier(diff, 0.0, 0.0)?;
+                            let one = builder.emit_const(1.0)?;
+                            builder.emit_sub(one, mask_in)?
+                        };
+                        let one = builder.emit_const(1.0)?;
+                        rb = builder.emit_mux(mask_out, one, rb)?;
+                    }
+                } else if let Some((neg_hi, strict_hi)) = guard.hi
+                    && (neg_hi < 0.0 || (neg_hi == 0.0 && strict_hi))
                 {
-                    let hi_reg = builder.emit_const(neg_hi)?;
-                    rb = builder.emit_min(rb, hi_reg)?;
+                    if neg_hi <= -1e-100 {
+                        let hi_reg = builder.emit_const(neg_hi)?;
+                        rb = builder.emit_min(rb, hi_reg)?;
+                    } else {
+                        let thr = builder.emit_const(neg_hi)?;
+                        let mask_out = if strict_hi {
+                            let diff = builder.emit_sub(rb, thr)?;
+                            builder.emit_smooth_barrier(diff, 0.0, 0.0)?
+                        } else {
+                            let diff = builder.emit_sub(thr, rb)?;
+                            let mask_in = builder.emit_smooth_barrier(diff, 0.0, 0.0)?;
+                            let one = builder.emit_const(1.0)?;
+                            builder.emit_sub(one, mask_in)?
+                        };
+                        let neg_one = builder.emit_const(-1.0)?;
+                        rb = builder.emit_mux(mask_out, neg_one, rb)?;
+                    }
                 }
             }
             Ok(builder.emit_div(ra, rb)?)
@@ -2785,58 +3020,87 @@ fn lower_expr_to_ssa(
     }
 }
 
-fn scale_partial_bounds_by_const(
-    bounds: (Option<f64>, Option<f64>),
-    k: IntervalBounds,
-) -> (Option<f64>, Option<f64>) {
-    let (lo, hi) = bounds;
+fn scale_partial_bounds_by_const(bounds: GuardInterval, k: IntervalBounds) -> GuardInterval {
+    let GuardInterval { lo, hi } = bounds;
     if k.lo == 0.0 && k.hi == 0.0 {
-        return (Some(0.0), Some(0.0));
+        return GuardInterval {
+            lo: Some((0.0, false)),
+            hi: Some((0.0, false)),
+        };
     }
+    let exact_k = k.lo == k.hi;
     if k.lo > 0.0 {
-        let next_lo = lo
-            .map(|l| mul_down(l, if l >= 0.0 { k.lo } else { k.hi }))
-            .filter(|v| v.is_finite());
-        let next_hi = hi
-            .map(|h| mul_up(h, if h >= 0.0 { k.hi } else { k.lo }))
-            .filter(|v| v.is_finite());
-        (next_lo, next_hi)
+        let lo = lo.and_then(|(l, s)| {
+            let down = mul_down(l, if l >= 0.0 { k.lo } else { k.hi });
+            let up = mul_up(l, if l >= 0.0 { k.hi } else { k.lo });
+            down.is_finite()
+                .then_some((down, s && exact_k && (l == 0.0 || down == up)))
+        });
+        let hi = hi.and_then(|(h, s)| {
+            let up = mul_up(h, if h >= 0.0 { k.hi } else { k.lo });
+            let down = mul_down(h, if h >= 0.0 { k.lo } else { k.hi });
+            up.is_finite()
+                .then_some((up, s && exact_k && (h == 0.0 || down == up)))
+        });
+        GuardInterval { lo, hi }
     } else if k.hi < 0.0 {
-        let next_lo = hi
-            .map(|h| mul_down(h, if h >= 0.0 { k.lo } else { k.hi }))
-            .filter(|v| v.is_finite());
-        let next_hi = lo
-            .map(|l| mul_up(l, if l >= 0.0 { k.hi } else { k.lo }))
-            .filter(|v| v.is_finite());
-        (next_lo, next_hi)
+        let next_lo = hi.and_then(|(h, s)| {
+            let down = mul_down(h, if h >= 0.0 { k.lo } else { k.hi });
+            let up = mul_up(h, if h >= 0.0 { k.hi } else { k.lo });
+            down.is_finite()
+                .then_some((down, s && exact_k && (h == 0.0 || down == up)))
+        });
+        let next_hi = lo.and_then(|(l, s)| {
+            let up = mul_up(l, if l >= 0.0 { k.hi } else { k.lo });
+            let down = mul_down(l, if l >= 0.0 { k.lo } else { k.hi });
+            up.is_finite()
+                .then_some((up, s && exact_k && (l == 0.0 || down == up)))
+        });
+        GuardInterval {
+            lo: next_lo,
+            hi: next_hi,
+        }
     } else {
-        (None, None)
+        GuardInterval::default()
     }
 }
 
-fn div_partial_bounds_by_const(
-    bounds: (Option<f64>, Option<f64>),
-    k: IntervalBounds,
-) -> (Option<f64>, Option<f64>) {
-    let (lo, hi) = bounds;
+fn div_partial_bounds_by_const(bounds: GuardInterval, k: IntervalBounds) -> GuardInterval {
+    let GuardInterval { lo, hi } = bounds;
+    let exact_k = k.lo == k.hi;
     if k.lo > 0.0 {
-        let next_lo = lo
-            .map(|l| div_down(l, if l >= 0.0 { k.hi } else { k.lo }))
-            .filter(|v| v.is_finite());
-        let next_hi = hi
-            .map(|h| div_up(h, if h >= 0.0 { k.lo } else { k.hi }))
-            .filter(|v| v.is_finite());
-        (next_lo, next_hi)
+        let lo = lo.and_then(|(l, s)| {
+            let down = div_down(l, if l >= 0.0 { k.hi } else { k.lo });
+            let up = div_up(l, if l >= 0.0 { k.lo } else { k.hi });
+            down.is_finite()
+                .then_some((down, s && exact_k && (l == 0.0 || down == up)))
+        });
+        let hi = hi.and_then(|(h, s)| {
+            let up = div_up(h, if h >= 0.0 { k.lo } else { k.hi });
+            let down = div_down(h, if h >= 0.0 { k.hi } else { k.lo });
+            up.is_finite()
+                .then_some((up, s && exact_k && (h == 0.0 || down == up)))
+        });
+        GuardInterval { lo, hi }
     } else if k.hi < 0.0 {
-        let next_lo = hi
-            .map(|h| div_down(h, if h >= 0.0 { k.hi } else { k.lo }))
-            .filter(|v| v.is_finite());
-        let next_hi = lo
-            .map(|l| div_up(l, if l >= 0.0 { k.lo } else { k.hi }))
-            .filter(|v| v.is_finite());
-        (next_lo, next_hi)
+        let next_lo = hi.and_then(|(h, s)| {
+            let down = div_down(h, if h >= 0.0 { k.hi } else { k.lo });
+            let up = div_up(h, if h >= 0.0 { k.lo } else { k.hi });
+            down.is_finite()
+                .then_some((down, s && exact_k && (h == 0.0 || down == up)))
+        });
+        let next_hi = lo.and_then(|(l, s)| {
+            let up = div_up(l, if l >= 0.0 { k.lo } else { k.hi });
+            let down = div_down(l, if l >= 0.0 { k.hi } else { k.lo });
+            up.is_finite()
+                .then_some((up, s && exact_k && (l == 0.0 || down == up)))
+        });
+        GuardInterval {
+            lo: next_lo,
+            hi: next_hi,
+        }
     } else {
-        (None, None)
+        GuardInterval::default()
     }
 }
 
@@ -2845,46 +3109,65 @@ fn infer_guarded_divisor_bounds(
     event_idx: usize,
     historical: &HistoricalFixings,
     state: &SsaLoweringState,
-) -> Option<(Option<f64>, Option<f64>)> {
+) -> Option<GuardInterval> {
     if let Some(kb) = eval_const_bounds(expr, historical) {
-        return Some((Some(kb.lo), Some(kb.hi)));
+        return Some(GuardInterval {
+            lo: Some((kb.lo, false)),
+            hi: Some((kb.hi, false)),
+        });
     }
     match expr {
-        DslExpr::Spot(a) => state.spot_guards.get(*a).copied(),
+        DslExpr::Spot(a) => state
+            .fixing_guards
+            .get(event_idx * state.num_assets + *a)
+            .copied(),
         DslExpr::Var(v) => state.var_guards.get(*v).copied(),
-        DslExpr::Fixing { asset, fixing }
-            if *fixing == event_idx && historical.get(*asset, *fixing).is_none() =>
-        {
-            state.spot_guards.get(*asset).copied()
-        }
-        DslExpr::Hist { asset, time, .. } if *time > 0.0 => state.spot_guards.get(*asset).copied(),
+        DslExpr::Fixing { asset, fixing } if historical.get(*asset, *fixing).is_none() => state
+            .fixing_guards
+            .get(*fixing * state.num_assets + *asset)
+            .copied(),
+        DslExpr::Hist { asset, time, .. } if *time > 0.0 => state
+            .fixing_guards
+            .get(event_idx * state.num_assets + *asset)
+            .copied(),
         DslExpr::Neg(x) => {
-            let (lo, hi) = infer_guarded_divisor_bounds(x, event_idx, historical, state)?;
-            Some((hi.map(|h| -h), lo.map(|l| -l)))
+            let g = infer_guarded_divisor_bounds(x, event_idx, historical, state)?;
+            Some(GuardInterval {
+                lo: g.hi.map(|(h, s)| (-h, s)),
+                hi: g.lo.map(|(l, s)| (-l, s)),
+            })
         }
         DslExpr::Add(lhs, rhs) => {
-            let (la, ha) = infer_guarded_divisor_bounds(lhs, event_idx, historical, state)?;
-            let (lb, hb) = infer_guarded_divisor_bounds(rhs, event_idx, historical, state)?;
-            Some((
-                la.zip(lb)
-                    .map(|(a, b)| add_down(a, b))
-                    .filter(|v| v.is_finite()),
-                ha.zip(hb)
-                    .map(|(a, b)| add_up(a, b))
-                    .filter(|v| v.is_finite()),
-            ))
+            let ga = infer_guarded_divisor_bounds(lhs, event_idx, historical, state)?;
+            let gb = infer_guarded_divisor_bounds(rhs, event_idx, historical, state)?;
+            Some(GuardInterval {
+                lo: ga.lo.zip(gb.lo).and_then(|((a, sa), (b, sb))| {
+                    let down = add_down(a, b);
+                    down.is_finite()
+                        .then_some((down, (sa || sb) && down == add_up(a, b)))
+                }),
+                hi: ga.hi.zip(gb.hi).and_then(|((a, sa), (b, sb))| {
+                    let up = add_up(a, b);
+                    up.is_finite()
+                        .then_some((up, (sa || sb) && up == add_down(a, b)))
+                }),
+            })
         }
         DslExpr::Sub(lhs, rhs) => {
-            let (la, ha) = infer_guarded_divisor_bounds(lhs, event_idx, historical, state)?;
-            let (lb, hb) = infer_guarded_divisor_bounds(rhs, event_idx, historical, state)?;
-            Some((
-                la.zip(hb)
-                    .map(|(a, b)| add_down(a, -b))
-                    .filter(|v| v.is_finite()),
-                ha.zip(lb)
-                    .map(|(a, b)| add_up(a, -b))
-                    .filter(|v| v.is_finite()),
-            ))
+            let ga = infer_guarded_divisor_bounds(lhs, event_idx, historical, state)?;
+            let gb = infer_guarded_divisor_bounds(rhs, event_idx, historical, state)?;
+            Some(GuardInterval {
+                lo: ga.lo.zip(gb.hi).and_then(|((a, sa), (b, sb))| {
+                    let down = add_down(a, -b);
+                    down.is_finite()
+                        .then_some((down, (sa || sb) && down == add_up(a, -b)))
+                }),
+                hi: ga.hi.zip(gb.lo).and_then(|((a, sa), (b, sb))| {
+                    let up = add_up(a, -b);
+                    up.is_finite()
+                        .then_some((up, (sa || sb) && up == add_down(a, -b)))
+                }),
+            })
         }
         DslExpr::Mul(lhs, rhs) => {
             if let Some(kb) = eval_const_bounds(rhs, historical) {

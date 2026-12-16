@@ -709,4 +709,291 @@ fn signature_stopping_input_validation_guards() {
         simulate_rough_bergomi(100.0, 0.04, 1.5, -1.2, 0.1, 0.05, 10, 1.0, 16, false, 1),
         Err(SignatureStoppingError::InvalidInput(_))
     ));
+
+    let mut bad_dual_spec = SignatureBermudanSpec {
+        spot: Dual::<1>::from_value(100.0),
+        strike: Dual::<1>::from_value(100.0),
+        rate: Dual::<1>::from_value(0.03),
+        dividend: Dual::<1>::from_value(0.0),
+        vol: Dual::<1>::from_value(0.2),
+        maturity: Dual::<1>::from_value(1.0),
+        is_call: false,
+        n_steps: 4,
+        n_train_paths: 16,
+        n_eval_paths: 16,
+        antithetic: true,
+        seed: 42,
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 2,
+        augmentation: StateAugmentationMode::TimeState,
+        ridge_lambda: 1e-3,
+        compute_dual: true,
+        dual_lambda: 1e-4,
+        dual_smooth_tau: 0.0,
+        payoff_smoothing_width: 0.0,
+    };
+    assert!(matches!(
+        price_signature_bermudan_option(&bad_dual_spec),
+        Err(SignatureStoppingError::InvalidInput(_))
+    ));
+    bad_dual_spec.dual_smooth_tau = 0.25;
+    bad_dual_spec.spot.d[0] = f64::NAN;
+    assert!(matches!(
+        price_signature_bermudan_option(&bad_dual_spec),
+        Err(SignatureStoppingError::InvalidInput(_))
+    ));
+
+    let guard = TapeScope::guard_with_capacity(256);
+    let s_tv = TapeScope::with_active(|t| t.input(100.0));
+    let snap = TapeScope::with_active(|t| t.len());
+    let bad_tape_spec = SignatureBermudanSpec {
+        spot: s_tv,
+        strike: TapeVar::from_f64(100.0),
+        rate: TapeVar::from_f64(0.03),
+        dividend: TapeVar::from_f64(0.0),
+        vol: TapeVar::from_f64(0.2),
+        maturity: TapeVar::from_f64(1.0),
+        is_call: false,
+        n_steps: 4,
+        n_train_paths: 16,
+        n_eval_paths: 16,
+        antithetic: true,
+        seed: 42,
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 2,
+        augmentation: StateAugmentationMode::TimeState,
+        ridge_lambda: 1e-3,
+        compute_dual: true,
+        dual_lambda: 1e-4,
+        dual_smooth_tau: -0.1,
+        payoff_smoothing_width: 0.0,
+    };
+    assert!(price_signature_bermudan_option(&bad_tape_spec).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+    if let Some(mut t) = guard.stop() {
+        t.clear();
+    }
+}
+
+#[test]
+fn signature_bermudan_weak_duality_scale_invariance_and_dual_ad() {
+    // 1. OTM put with smooth_w = 2.0 must satisfy weak duality (primal <= dual_exact_upper_bound).
+    let otm_spec = SignatureBermudanSpec {
+        spot: 140.0_f64,
+        strike: 100.0,
+        rate: 0.05,
+        dividend: 0.0,
+        vol: 0.05,
+        maturity: 1.0,
+        is_call: false,
+        n_steps: 8,
+        n_train_paths: 1_024,
+        n_eval_paths: 2_048,
+        antithetic: true,
+        seed: 42,
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 3,
+        augmentation: StateAugmentationMode::PayoffExtended,
+        ridge_lambda: 1e-3,
+        compute_dual: true,
+        dual_lambda: 1e-4,
+        dual_smooth_tau: 0.25,
+        payoff_smoothing_width: 2.0,
+    };
+    let otm_res = price_signature_bermudan_option(&otm_spec).unwrap();
+    let otm_upper = otm_res.dual_exact_upper_bound.unwrap();
+    let otm_se = otm_res.primal_se.hypot(otm_res.dual_se.unwrap());
+    assert!(
+        otm_res.primal_value <= otm_upper + 3.0 * otm_se,
+        "weak duality violated: primal={} > upper={} (se={})",
+        otm_res.primal_value,
+        otm_upper,
+        otm_se
+    );
+
+    // 2. Scale invariance when scaling (S, K, smooth_w, dual_smooth_tau) by 1e-6.
+    let unit_spec = SignatureBermudanSpec {
+        spot: 100.0_f64,
+        strike: 100.0,
+        rate: 0.05,
+        dividend: 0.0,
+        vol: 0.25,
+        maturity: 1.0,
+        is_call: false,
+        n_steps: 8,
+        n_train_paths: 1_024,
+        n_eval_paths: 1_024,
+        antithetic: true,
+        seed: 123,
+        basis_kind: SignatureBasisKind::TruncatedLogSignature,
+        truncation_level: 2,
+        augmentation: StateAugmentationMode::PayoffExtended,
+        ridge_lambda: 1e-3,
+        compute_dual: true,
+        dual_lambda: 1e-4,
+        dual_smooth_tau: 0.25,
+        payoff_smoothing_width: 0.5,
+    };
+    let scale = 1e-6;
+    let scaled_spec = SignatureBermudanSpec {
+        spot: unit_spec.spot * scale,
+        strike: unit_spec.strike * scale,
+        dual_smooth_tau: unit_spec.dual_smooth_tau * scale,
+        payoff_smoothing_width: unit_spec.payoff_smoothing_width * scale,
+        ..unit_spec.clone()
+    };
+    let u_res = price_signature_bermudan_option(&unit_spec).unwrap();
+    let s_res = price_signature_bermudan_option(&scaled_spec).unwrap();
+    assert!(
+        (s_res.primal_value / scale - u_res.primal_value).abs() < 1e-6,
+        "primal scale drift: {} vs {}",
+        s_res.primal_value / scale,
+        u_res.primal_value
+    );
+    assert!(
+        (s_res.dual_smooth_value.unwrap() / scale - u_res.dual_smooth_value.unwrap()).abs() < 1e-5,
+        "dual_smooth scale drift: {} vs {}",
+        s_res.dual_smooth_value.unwrap() / scale,
+        u_res.dual_smooth_value.unwrap()
+    );
+    assert!(
+        (s_res.dual_exact_upper_bound.unwrap() / scale - u_res.dual_exact_upper_bound.unwrap())
+            .abs()
+            < 1e-5,
+        "dual_exact scale drift: {} vs {}",
+        s_res.dual_exact_upper_bound.unwrap() / scale,
+        u_res.dual_exact_upper_bound.unwrap()
+    );
+
+    // 3. ATM put dual_smooth_value AD vs CRN FD & TapeVar parity (both TruncatedSignature and TruncatedLogSignature).
+    let (s0, k0, r0, q0, v0, t0) = (100.0, 100.0, 0.05, 0.0, 0.25, 1.0);
+    for (basis_kind, level) in [
+        (SignatureBasisKind::TruncatedSignature, 3),
+        (SignatureBasisKind::TruncatedLogSignature, 3),
+    ] {
+        let dual_spec = SignatureBermudanSpec {
+            spot: Dual::<3>::variable(s0, 0),
+            strike: Dual::<3>::from_f64(k0),
+            rate: Dual::<3>::variable(r0, 1),
+            dividend: Dual::<3>::from_f64(q0),
+            vol: Dual::<3>::variable(v0, 2),
+            maturity: Dual::<3>::from_f64(t0),
+            is_call: false,
+            n_steps: 8,
+            n_train_paths: 1_024,
+            n_eval_paths: 1_024,
+            antithetic: true,
+            seed: 77,
+            basis_kind,
+            truncation_level: level,
+            augmentation: StateAugmentationMode::PayoffExtended,
+            ridge_lambda: 1e-3,
+            compute_dual: true,
+            dual_lambda: 1e-4,
+            dual_smooth_tau: 0.5,
+            payoff_smoothing_width: 0.5,
+        };
+        let dual_res = price_signature_bermudan_option(&dual_spec).unwrap();
+        let d_env = dual_res.dual_smooth_value.unwrap();
+
+        let make_f64 = |spot: f64, rate: f64, vol: f64| SignatureBermudanSpec {
+            spot,
+            strike: k0,
+            rate,
+            dividend: q0,
+            vol,
+            maturity: t0,
+            is_call: false,
+            n_steps: 8,
+            n_train_paths: 1_024,
+            n_eval_paths: 1_024,
+            antithetic: true,
+            seed: 77,
+            basis_kind,
+            truncation_level: level,
+            augmentation: StateAugmentationMode::PayoffExtended,
+            ridge_lambda: 1e-3,
+            compute_dual: true,
+            dual_lambda: 1e-4,
+            dual_smooth_tau: 0.5,
+            payoff_smoothing_width: 0.5,
+        };
+        let hs = 1e-2;
+        let hv = 1e-3;
+        let fd_s = (price_signature_bermudan_option(&make_f64(s0 + hs, r0, v0))
+            .unwrap()
+            .dual_smooth_value
+            .unwrap()
+            - price_signature_bermudan_option(&make_f64(s0 - hs, r0, v0))
+                .unwrap()
+                .dual_smooth_value
+                .unwrap())
+            / (2.0 * hs);
+        let fd_v = (price_signature_bermudan_option(&make_f64(s0, r0, v0 + hv))
+            .unwrap()
+            .dual_smooth_value
+            .unwrap()
+            - price_signature_bermudan_option(&make_f64(s0, r0, v0 - hv))
+                .unwrap()
+                .dual_smooth_value
+                .unwrap())
+            / (2.0 * hv);
+        assert!(
+            d_env.d[0] < -0.25 && d_env.d[0] > -0.60,
+            "{basis_kind:?} dual_smooth_value Delta out of range: {}",
+            d_env.d[0]
+        );
+        assert!(
+            d_env.d[2] > 25.0 && d_env.d[2] < 55.0,
+            "{basis_kind:?} dual_smooth_value Vega out of range: {}",
+            d_env.d[2]
+        );
+        if basis_kind == SignatureBasisKind::TruncatedLogSignature {
+            assert!(
+                (d_env.d[0] - fd_s).abs() < 2e-2,
+                "LogSig dual_smooth d/dS AD={} vs FD={fd_s}",
+                d_env.d[0]
+            );
+            assert!(
+                (d_env.d[2] - fd_v).abs() < 1.0,
+                "LogSig dual_smooth d/dvol AD={} vs FD={fd_v}",
+                d_env.d[2]
+            );
+        }
+
+        // Reverse-mode TapeVar must match Dual<3> on dual_smooth_value to machine precision.
+        let guard = TapeScope::guard();
+        let s_tv = TapeScope::with_active(|t| t.input(s0));
+        let r_tv = TapeScope::with_active(|t| t.input(r0));
+        let v_tv = TapeScope::with_active(|t| t.input(v0));
+        let tv_spec = SignatureBermudanSpec {
+            spot: s_tv,
+            strike: TapeVar::from_f64(k0),
+            rate: r_tv,
+            dividend: TapeVar::from_f64(q0),
+            vol: v_tv,
+            maturity: TapeVar::from_f64(t0),
+            is_call: false,
+            n_steps: 8,
+            n_train_paths: 1_024,
+            n_eval_paths: 1_024,
+            antithetic: true,
+            seed: 77,
+            basis_kind,
+            truncation_level: level,
+            augmentation: StateAugmentationMode::PayoffExtended,
+            ridge_lambda: 1e-3,
+            compute_dual: true,
+            dual_lambda: 1e-4,
+            dual_smooth_tau: 0.5,
+            payoff_smoothing_width: 0.5,
+        };
+        let tv_res = price_signature_bermudan_option(&tv_spec).unwrap();
+        let tape = guard.stop().expect("active ArenaTape");
+        let adj = tape.gradient_from(tv_res.dual_smooth_value.unwrap());
+        assert!((tv_res.dual_smooth_value.unwrap().val() - d_env.val).abs() < 1e-12);
+        assert!((adj.gradient(s_tv) - d_env.d[0]).abs() < 1e-10);
+        assert!((adj.gradient(r_tv) - d_env.d[1]).abs() < 1e-10);
+        assert!((adj.gradient(v_tv) - d_env.d[2]).abs() < 1e-10);
+    }
 }

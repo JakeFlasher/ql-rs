@@ -397,40 +397,42 @@ pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
 pub fn try_evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
     s: &HugeSavineDifferentialPcaSpec<T>,
 ) -> Result<HugeSavineDifferentialPcaReport<T>, &'static str> {
-    let n = s.state_samples.len();
-    let d = s.state_samples.first().map_or(0, Vec::len);
-    if n == 0
-        || d == 0
-        || s.payoff_samples.len() != n
-        || s.aad_gradient_samples.len() != n
-        || s.twin_fd_gradient_samples.len() != n
-        || [
-            &s.state_samples,
-            &s.aad_gradient_samples,
-            &s.twin_fd_gradient_samples,
-        ]
-        .iter()
-        .any(|rows| {
-            rows.iter()
-                .any(|row| row.len() != d || row.iter().any(|x| !x.all_lanes_finite()))
-        })
-        || s.payoff_samples.iter().any(|x| !x.all_lanes_finite())
-        || !s.ridge_regularization.all_lanes_finite()
-        || s.ridge_regularization.val() < 0.0
-        || s.retained_rank > d
-    {
-        return Err("invalid differential PCA inputs");
-    }
-    let report = evaluate_huge_savine_differential_pca_and_twin_dml(s);
-    for spectrum in [
-        &report.diff_pca_eigenvalues,
-        &report.standard_pca_eigenvalues,
-    ] {
-        if spectrum.iter().any(|x| !x.all_lanes_finite())
-            || spectrum.windows(2).any(|w| w[0].val() == w[1].val())
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let n = s.state_samples.len();
+        let d = s.state_samples.first().map_or(0, Vec::len);
+        if n == 0
+            || d == 0
+            || s.payoff_samples.len() != n
+            || s.aad_gradient_samples.len() != n
+            || s.twin_fd_gradient_samples.len() != n
+            || [
+                &s.state_samples,
+                &s.aad_gradient_samples,
+                &s.twin_fd_gradient_samples,
+            ]
+            .iter()
+            .any(|rows| {
+                rows.iter()
+                    .any(|row| row.len() != d || row.iter().any(|x| !x.all_lanes_finite()))
+            })
+            || s.payoff_samples.iter().any(|x| !x.all_lanes_finite())
+            || !s.ridge_regularization.all_lanes_finite()
+            || s.ridge_regularization.val() < 0.0
+            || s.retained_rank > d
         {
-            return Err("non-finite or repeated PCA eigenvalues");
+            return Err("invalid differential PCA inputs");
         }
-    }
-    Ok(report)
+        let report = evaluate_huge_savine_differential_pca_and_twin_dml(s);
+        for spectrum in [
+            &report.diff_pca_eigenvalues,
+            &report.standard_pca_eigenvalues,
+        ] {
+            if spectrum.iter().any(|x| !x.all_lanes_finite())
+                || spectrum.windows(2).any(|w| w[0].val() == w[1].val())
+            {
+                return Err("non-finite or repeated PCA eigenvalues");
+            }
+        }
+        Ok(report)
+    })
 }

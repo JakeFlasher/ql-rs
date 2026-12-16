@@ -104,6 +104,12 @@ fn validate_ratio<T: Real>(x: T, name: &'static str) -> Result<(), LargeExposure
 pub fn try_evaluate_large_exposures<T: Real>(
     spec: &LargeExposureSpec<T>,
 ) -> Result<LargeExposureReport<T>, LargeExposureError> {
+    ql_ad::TapeScope::rollback_on_err(|| try_evaluate_large_exposures_inner(spec))
+}
+
+fn try_evaluate_large_exposures_inner<T: Real>(
+    spec: &LargeExposureSpec<T>,
+) -> Result<LargeExposureReport<T>, LargeExposureError> {
     if !finite(spec.tier1_capital) || spec.tier1_capital.val() <= 0.0 {
         return Err(LargeExposureError::InvalidTier1Capital);
     }

@@ -202,3 +202,46 @@ fn live_quote_risk_rebuilds_the_pillars_and_adaptation_is_joint_survival_weighte
     close(v.knock_in.d[6], 1. - v.survival_probability.val, 1e-12);
     assert!((v.survival_probability.val - 0.572286552033).abs() > 0.05); // product of two one-wall survivals
 }
+
+#[test]
+fn vv_double_barrier_rolls_back_arena_tape_on_err() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_fx::FxOptionSide;
+
+    let guard = TapeScope::guard();
+    let (s, k_lo, k_mid, k_hi, vol) = TapeScope::with_active(|t| {
+        let k = 1.1_f64;
+        (
+            t.input(1.1),
+            t.input(k.next_down()),
+            t.input(k),
+            t.input(k.next_up()),
+            t.input(0.15),
+        )
+    });
+    let tiny = FxVvAnchors::from_strikes(
+        s,
+        TapeVar::one(),
+        TapeVar::one(),
+        1.0,
+        [k_lo, k_mid, k_hi],
+        [vol; 3],
+    )
+    .unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    let res = price_fx_vv_double_barrier(
+        &tiny,
+        FxVvDoubleBarrier {
+            strike: k_mid,
+            lower: TapeVar::from_f64(0.95),
+            upper: TapeVar::from_f64(1.25),
+            side: FxOptionSide::Call,
+            already_touched: false,
+            foreign_notional: 1.0,
+            external_vanilla: None,
+        },
+    );
+    assert!(res.is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

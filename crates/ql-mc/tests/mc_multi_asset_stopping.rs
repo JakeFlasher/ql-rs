@@ -534,3 +534,99 @@ fn pathwise_frozen_policy_dual_ad_deltas_and_vegas_match_finite_differences() {
         }
     }
 }
+
+#[test]
+fn t0_stopping_is_deterministic_respects_intrinsic_bound_and_never_uses_hindsight() {
+    use ql_mc::price_mc_american_basket_with_policy;
+
+    // 1. Deep-ITM put: t = 0 immediate exercise dominates continuation.
+    let deep_itm_spec = McAmericanBasketSpec {
+        spots: vec![10.0],
+        vols: vec![0.01],
+        divs: vec![0.0],
+        rate: 0.20,
+        correlation: vec![vec![1.0]],
+        strike: 100.0,
+        expiry: 5.0,
+        is_call: false,
+        payoff_kind: BasketPayoffKind::EqualWeight,
+        n_steps: 1,
+        n_calibration_paths: 1_024,
+        n_valuation_paths: 4_096,
+        basis_degree: 2,
+        polynomial_kind: LsmPolynomialKind::Monomial,
+        include_payoff_basis: true,
+        correlation_root: CorrelationRootKind::Cholesky,
+        driver: MultiAssetPathDriver::Philox { antithetic: true },
+        seed: 42,
+        compute_greeks: true,
+    };
+    let deep_res = price_mc_american_basket(&deep_itm_spec).unwrap();
+    assert!(
+        (deep_res.price - 90.0).abs() < 1e-12,
+        "got {}",
+        deep_res.price
+    );
+    assert_eq!(deep_res.std_error, 0.0);
+    assert_eq!(deep_res.early_exercise_probability, 1.0);
+    assert!((deep_res.in_sample_price - 90.0).abs() < 1e-12);
+    assert!(deep_res.policy.in_sample_continuation < 35.0);
+    assert!((deep_res.deltas[0] - (-1.0)).abs() < 1e-12);
+    assert!(deep_res.vegas[0].abs() < 1e-12);
+    assert!(deep_res.rho.abs() < 1e-12);
+
+    // 2. Shifted-spot valuation with frozen policy must stay a valid lower bound (no per-path hindsight).
+    let base_spec = McAmericanBasketSpec {
+        spots: vec![100.0],
+        vols: vec![0.40],
+        divs: vec![0.0],
+        rate: 0.02,
+        correlation: vec![vec![1.0]],
+        strike: 100.0,
+        expiry: 1.0,
+        is_call: false,
+        payoff_kind: BasketPayoffKind::EqualWeight,
+        n_steps: 1,
+        n_calibration_paths: 4_096,
+        n_valuation_paths: 16_384,
+        basis_degree: 2,
+        polynomial_kind: LsmPolynomialKind::Monomial,
+        include_payoff_basis: true,
+        correlation_root: CorrelationRootKind::Cholesky,
+        driver: MultiAssetPathDriver::Philox { antithetic: true },
+        seed: 7,
+        compute_greeks: true,
+    };
+    let policy = calibrate_mc_american_basket_policy(&base_spec).unwrap();
+    let shifted_spec = McAmericanBasketSpec {
+        spots: vec![84.0],
+        ..base_spec.clone()
+    };
+    let shifted_res = price_mc_american_basket_with_policy(&shifted_spec, &policy).unwrap();
+    let true_1step_snell = black_scholes_price(84.0, 100.0, 0.40, 1.0, 0.02, 0.0, false).max(16.0);
+    assert!(
+        (shifted_res.price - 16.0).abs() < 1e-12,
+        "deterministic t=0 stopping should pay exact intrinsic 16.0, got {}",
+        shifted_res.price
+    );
+    assert!(shifted_res.price <= true_1step_snell + 1e-12);
+    assert_eq!(shifted_res.std_error, 0.0);
+    assert_eq!(shifted_res.early_exercise_probability, 1.0);
+    assert!((shifted_res.deltas[0] - (-1.0)).abs() < 1e-12);
+    assert!(shifted_res.vegas[0].abs() < 1e-12);
+    assert!(shifted_res.rho.abs() < 1e-12);
+
+    // Shifted spot where immediate < policy.in_sample_continuation continues without pathwise clamping.
+    let mild_shift = McAmericanBasketSpec {
+        spots: vec![90.0],
+        compute_greeks: false,
+        ..base_spec
+    };
+    let mild_res = price_mc_american_basket_with_policy(&mild_shift, &policy).unwrap();
+    let bs_90 = black_scholes_price(90.0, 100.0, 0.40, 1.0, 0.02, 0.0, false);
+    assert!(
+        (mild_res.price - bs_90).abs() < 3.5 * mild_res.std_error + 1e-2,
+        "got {} vs BS {bs_90}",
+        mild_res.price
+    );
+}

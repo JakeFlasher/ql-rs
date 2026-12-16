@@ -23,6 +23,13 @@ pub struct GaussianCopula<T: Real> {
 }
 impl<T: Real> GaussianCopula<T> {
     pub fn kendall_tau(&self) -> T {
+        let rv = self.rho.val();
+        if rv.abs() == 1.0
+            && self.rho.all_lanes_finite()
+            && !self.rho.has_nonzero_derivative_lanes()
+        {
+            return T::from_f64(rv.signum());
+        }
         T::from_f64(2.0 / std::f64::consts::PI)
             * (self.rho / (T::one() - self.rho * self.rho).sqrt()).atan()
     }
@@ -585,26 +592,30 @@ fn clayton_lift<T: Real>(theta: T, u: T, v: T, conditional: bool) -> T {
 impl<T: Real> ClaytonCopula<T> {
     /// Checked Clayton domain: interior probabilities and nonnegative dependence.
     pub fn try_cdf(&self, u: T, v: T) -> Result<T, crate::solvers::MathError> {
-        self.check_inputs(u, v)?;
-        let out = clayton_lift(self.theta, u, v, false);
-        if out.all_lanes_finite() {
-            Ok(out)
-        } else {
-            Err(crate::solvers::MathError::NonFiniteEvaluation)
-        }
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.check_inputs(u, v)?;
+            let out = clayton_lift(self.theta, u, v, false);
+            if out.all_lanes_finite() {
+                Ok(out)
+            } else {
+                Err(crate::solvers::MathError::NonFiniteEvaluation)
+            }
+        })
     }
     pub fn try_conditional_cdf_v_given_u(
         &self,
         u: T,
         v: T,
     ) -> Result<T, crate::solvers::MathError> {
-        self.check_inputs(u, v)?;
-        let out = clayton_lift(self.theta, u, v, true);
-        if out.all_lanes_finite() {
-            Ok(out)
-        } else {
-            Err(crate::solvers::MathError::NonFiniteEvaluation)
-        }
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.check_inputs(u, v)?;
+            let out = clayton_lift(self.theta, u, v, true);
+            if out.all_lanes_finite() {
+                Ok(out)
+            } else {
+                Err(crate::solvers::MathError::NonFiniteEvaluation)
+            }
+        })
     }
     fn check_inputs(&self, u: T, v: T) -> Result<(), crate::solvers::MathError> {
         if !self.theta.all_lanes_finite() || !u.all_lanes_finite() || !v.all_lanes_finite() {
@@ -630,7 +641,7 @@ impl<T: Real> ClaytonCopula<T> {
         self.theta / (self.theta + 2.0)
     }
     pub fn lower_tail_dependence(&self) -> T {
-        if self.theta.val() == 0.0 {
+        if self.theta.val() <= 0.0 {
             T::zero()
         } else {
             (-T::from_f64(std::f64::consts::LN_2) / self.theta).exp()
@@ -697,6 +708,12 @@ fn positive_theta_log_numerator<T: Real>(theta: T, u: T, v: T) -> T {
 }
 
 fn frank_positive_cdf<T: Real>(theta: T, u: T, v: T) -> T {
+    let tv = theta.val();
+    let r_val = (-(-tv * u.val()).exp_m1()) * (-(-tv * v.val()).exp_m1()) / (-(-tv).exp_m1());
+    if r_val <= 0.5 {
+        let r = (-(-theta * u).exp_m1()) * (-(-theta * v).exp_m1()) / (-(-theta).exp_m1());
+        return -(-r).ln_1p() / theta;
+    }
     let numerator = positive_theta_log_numerator(theta, u, v);
     let denominator = log_one_minus_exp_neg(theta);
     -(numerator - denominator) / theta
@@ -718,6 +735,16 @@ fn negative_theta_log_numerator<T: Real>(t: T, u: T, v: T) -> T {
 }
 
 fn frank_negative_cdf<T: Real>(t: T, u: T, v: T) -> T {
+    let tv = t.val();
+    let log_r_est = tv * (u.val() + v.val() - 1.0)
+        + log_one_minus_exp_neg(tv * u.val())
+        + log_one_minus_exp_neg(tv * v.val())
+        - log_one_minus_exp_neg(tv);
+    if log_r_est <= 0.0 {
+        let r = (t * (u + v - T::one())).exp() * (-(-t * u).exp_m1()) * (-(-t * v).exp_m1())
+            / (-(-t).exp_m1());
+        return r.ln_1p() / t;
+    }
     let numerator = negative_theta_log_numerator(t, u, v);
     let denominator = log_exp_m1_pos(t);
     (numerator - denominator) / t

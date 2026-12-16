@@ -89,70 +89,72 @@ fn solve4m<T: Real>(mut a: [[T; 4]; 4], mut b: [[T; 4]; 4]) -> [[T; 4]; 4] {
 pub fn try_evaluate_jlt_rating_migration_and_crcva<T: Real>(
     s: &JarrowLandoTurnbullRatingMigrationSpec<T>,
 ) -> Result<JarrowLandoTurnbullRatingMigrationReport<T>, &'static str> {
-    if s.initial_rating_index >= 3
-        || s.maturity.val() < 0.0
-        || !s.maturity.all_lanes_finite()
-        || !s.risk_free_rate.all_lanes_finite()
-        || !s.recovery_rate.all_lanes_finite()
-        || !(0.0..=1.0).contains(&s.recovery_rate.val())
-        || !s.base_coupon_rate.all_lanes_finite()
-        || !s.hy_downgrade_stepup_spread.all_lanes_finite()
-        || !s.counterparty_epe_notional.all_lanes_finite()
-        || s.risk_premium_multipliers
-            .iter()
-            .any(|x| !x.all_lanes_finite() || x.val() < 0.0)
-    {
-        return Err("invalid migration inputs");
-    }
-    for (i, row) in s.physical_generator_4x4.iter().enumerate() {
-        if row.iter().any(|x| !x.all_lanes_finite())
-            || row.iter().enumerate().any(|(j, x)| i != j && x.val() < 0.0)
-        {
-            return Err("invalid migration generator");
-        }
-        let scale = row.iter().map(|x| x.val().abs()).fold(1.0, f64::max);
-        if row.iter().map(|x| x.val() / scale).sum::<f64>().abs() > 64.0 * f64::EPSILON
-            || (i == 3 && row.iter().any(|x| x.val() != 0.0))
-        {
-            return Err("migration generator must be conservative with absorbing default");
-        }
-        if i < 3
-            && (row
+    TapeScope::rollback_on_err(|| {
+        if s.initial_rating_index >= 3
+            || s.maturity.val() < 0.0
+            || !s.maturity.all_lanes_finite()
+            || !s.risk_free_rate.all_lanes_finite()
+            || !s.recovery_rate.all_lanes_finite()
+            || !(0.0..=1.0).contains(&s.recovery_rate.val())
+            || !s.base_coupon_rate.all_lanes_finite()
+            || !s.hy_downgrade_stepup_spread.all_lanes_finite()
+            || !s.counterparty_epe_notional.all_lanes_finite()
+            || s.risk_premium_multipliers
                 .iter()
-                .any(|x| !(x.val() * s.risk_premium_multipliers[i].val()).is_finite())
-                || !row
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| *j != i)
-                    .map(|(_, x)| x.val() * s.risk_premium_multipliers[i].val())
-                    .sum::<f64>()
-                    .is_finite())
+                .any(|x| !x.all_lanes_finite() || x.val() < 0.0)
         {
-            return Err("unrepresentable risk-neutral generator");
+            return Err("invalid migration inputs");
         }
-    }
-    let out = evaluate_jlt_rating_migration_and_crcva(s);
-    if out
-        .transition_matrix_at_maturity
-        .iter()
-        .flatten()
-        .chain(&out.cumulative_default_probabilities_by_rating)
-        .chain(&out.credit_spreads_bps_by_rating)
-        .chain(&[
-            out.max_row_sum_stochastic_error,
-            out.downgrade_probability_at_maturity,
-            out.vanilla_risky_bond_price,
-            out.stepup_rating_sensitive_bond_price,
-            out.stepup_clause_option_value,
-            out.default_only_cva,
-            out.rating_migration_adjusted_crcva,
-        ])
-        .any(|x| !x.all_lanes_finite())
-    {
-        Err("non-finite migration valuation")
-    } else {
-        Ok(out)
-    }
+        for (i, row) in s.physical_generator_4x4.iter().enumerate() {
+            if row.iter().any(|x| !x.all_lanes_finite())
+                || row.iter().enumerate().any(|(j, x)| i != j && x.val() < 0.0)
+            {
+                return Err("invalid migration generator");
+            }
+            let scale = row.iter().map(|x| x.val().abs()).fold(1.0, f64::max);
+            if row.iter().map(|x| x.val() / scale).sum::<f64>().abs() > 64.0 * f64::EPSILON
+                || (i == 3 && row.iter().any(|x| x.val() != 0.0))
+            {
+                return Err("migration generator must be conservative with absorbing default");
+            }
+            if i < 3
+                && (row
+                    .iter()
+                    .any(|x| !(x.val() * s.risk_premium_multipliers[i].val()).is_finite())
+                    || !row
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| *j != i)
+                        .map(|(_, x)| x.val() * s.risk_premium_multipliers[i].val())
+                        .sum::<f64>()
+                        .is_finite())
+            {
+                return Err("unrepresentable risk-neutral generator");
+            }
+        }
+        let out = evaluate_jlt_rating_migration_and_crcva(s);
+        if out
+            .transition_matrix_at_maturity
+            .iter()
+            .flatten()
+            .chain(&out.cumulative_default_probabilities_by_rating)
+            .chain(&out.credit_spreads_bps_by_rating)
+            .chain(&[
+                out.max_row_sum_stochastic_error,
+                out.downgrade_probability_at_maturity,
+                out.vanilla_risky_bond_price,
+                out.stepup_rating_sensitive_bond_price,
+                out.stepup_clause_option_value,
+                out.default_only_cva,
+                out.rating_migration_adjusted_crcva,
+            ])
+            .any(|x| !x.all_lanes_finite())
+        {
+            Err("non-finite migration valuation")
+        } else {
+            Ok(out)
+        }
+    })
 }
 
 pub fn evaluate_jlt_rating_migration_and_crcva<T: Real>(
@@ -509,113 +511,116 @@ impl IsdaCdsEngine {
         discount: &impl YieldTermStructure<T>,
         credit: &SurvivalProbabilityCurve<T>,
     ) -> Result<CdsValuation<T>, CreditError> {
-        if !cds.notional.is_finite()
-            || cds.notional <= 0.0
-            || !cds.running_spread.is_finite()
-            || !cds.recovery_rate.is_finite()
-            || !(0.0..1.0).contains(&cds.recovery_rate)
-            || cds
-                .payment_times
-                .iter()
-                .any(|t| !t.is_finite() || *t <= 0.0)
-            || cds.payment_times.windows(2).any(|w| w[1] <= w[0])
-            || cds.accrual_fractions.len() > cds.payment_times.len()
-            || cds
-                .accrual_fractions
-                .iter()
-                .any(|a| !a.is_finite() || *a < 0.0)
-        {
-            return Err(CreditError::InvalidInput);
-        }
-        // Build one deterministic mesh per coupon.  The discount curve may
-        // have interior slope knots that are not credit pillars; omitting them
-        // integrates the wrong forward rate.  Coupon endpoints remain the
-        // contractual payment dates and are not manufactured by this union.
-        let mut integration_knots = discount
-            .integration_knots()
-            .iter()
-            .copied()
-            .filter(|x| x.is_finite() && *x > 0.0)
-            .collect::<Vec<_>>();
-        integration_knots.extend(
-            credit
-                .pillar_times
-                .iter()
-                .copied()
-                .filter(|x| x.is_finite() && *x > 0.0),
-        );
-        integration_knots.sort_by(f64::total_cmp);
-        merge_knots(&mut integration_knots);
-
-        let mut unit_protection = T::zero();
-        let mut unit_aod = T::zero();
-        let mut unit_premium = T::zero();
-        let mut prev = 0.0;
-        let one_minus_rec = T::from_f64(1.0 - cds.recovery_rate);
-        for (j, &end) in cds.payment_times.iter().enumerate() {
-            let alpha = cds.accrual_fractions.get(j).copied().unwrap_or(end - prev);
-            let period_len = (end - prev).max(1e-12);
-            let accrual_scale = alpha / period_len;
-            let mut mesh = integration_knots
-                .iter()
-                .copied()
-                .filter(|x| *x > prev && *x < end)
-                .collect::<Vec<_>>();
-            mesh.push(end);
-            mesh.sort_by(f64::total_cmp);
-            merge_knots(&mut mesh);
-            let mut left = prev;
-            for right in mesh {
-                if right <= left {
-                    continue;
-                }
-                let q0 = credit.survival_probability(left);
-                let q1 = credit.survival_probability(right);
-                let p0 = discount.discount_factor(left);
-                let p1 = discount.discount_factor(right);
-                let mid = left + 0.5 * (right - left);
-                let hazard = credit.hazard_rate(mid);
-                if !q0.all_lanes_finite()
-                    || !q1.all_lanes_finite()
-                    || !p0.all_lanes_finite()
-                    || !p1.all_lanes_finite()
-                    || !hazard.all_lanes_finite()
-                {
-                    return Err(CreditError::InvalidInput);
-                }
-                let hh = hazard * T::from_f64(right - left);
-                let (pr, ao) = interval_terms_from_values([p0, p1, q0, q1, hh], left, right, prev);
-                unit_protection += one_minus_rec * pr;
-                unit_aod += T::from_f64(accrual_scale) * ao;
-                left = right;
+        TapeScope::rollback_on_err(|| {
+            if !cds.notional.is_finite()
+                || cds.notional <= 0.0
+                || !cds.running_spread.is_finite()
+                || !cds.recovery_rate.is_finite()
+                || !(0.0..1.0).contains(&cds.recovery_rate)
+                || cds
+                    .payment_times
+                    .iter()
+                    .any(|t| !t.is_finite() || *t <= 0.0)
+                || cds.payment_times.windows(2).any(|w| w[1] <= w[0])
+                || cds.accrual_fractions.len() > cds.payment_times.len()
+                || cds
+                    .accrual_fractions
+                    .iter()
+                    .any(|a| !a.is_finite() || *a < 0.0)
+            {
+                return Err(CreditError::InvalidInput);
             }
-            let payment = discount.discount_factor(end) * credit.survival_probability(end);
-            unit_premium += T::from_f64(alpha) * payment;
-            prev = end;
-        }
-        let unit_risky_annuity = unit_premium + unit_aod;
-        if !unit_risky_annuity.val().is_finite() || unit_risky_annuity.val() == 0.0 {
-            return Err(CreditError::ZeroRiskyAnnuity);
-        }
-        let notional = T::from_f64(cds.notional);
-        let spread = T::from_f64(cds.running_spread);
-        let protection = notional * unit_protection;
-        let premium = notional * spread * unit_premium;
-        let aod = notional * spread * unit_aod;
-        let fair_spread = unit_protection / unit_risky_annuity;
-        let net = protection - premium - aod;
-        let npv = if cds.side == ProtectionSide::Buyer {
-            net
-        } else {
-            -net
-        };
-        Ok(CdsValuation {
-            protection_leg_npv: protection,
-            premium_leg_npv: premium,
-            accrual_on_default_npv: aod,
-            risky_annuity: unit_risky_annuity,
-            npv,
-            fair_spread,
+            // Build one deterministic mesh per coupon.  The discount curve may
+            // have interior slope knots that are not credit pillars; omitting them
+            // integrates the wrong forward rate.  Coupon endpoints remain the
+            // contractual payment dates and are not manufactured by this union.
+            let mut integration_knots = discount
+                .integration_knots()
+                .iter()
+                .copied()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .collect::<Vec<_>>();
+            integration_knots.extend(
+                credit
+                    .pillar_times
+                    .iter()
+                    .copied()
+                    .filter(|x| x.is_finite() && *x > 0.0),
+            );
+            integration_knots.sort_by(f64::total_cmp);
+            merge_knots(&mut integration_knots);
+
+            let mut unit_protection = T::zero();
+            let mut unit_aod = T::zero();
+            let mut unit_premium = T::zero();
+            let mut prev = 0.0;
+            let one_minus_rec = T::from_f64(1.0 - cds.recovery_rate);
+            for (j, &end) in cds.payment_times.iter().enumerate() {
+                let alpha = cds.accrual_fractions.get(j).copied().unwrap_or(end - prev);
+                let period_len = (end - prev).max(1e-12);
+                let accrual_scale = alpha / period_len;
+                let mut mesh = integration_knots
+                    .iter()
+                    .copied()
+                    .filter(|x| *x > prev && *x < end)
+                    .collect::<Vec<_>>();
+                mesh.push(end);
+                mesh.sort_by(f64::total_cmp);
+                merge_knots(&mut mesh);
+                let mut left = prev;
+                for right in mesh {
+                    if right <= left {
+                        continue;
+                    }
+                    let q0 = credit.survival_probability(left);
+                    let q1 = credit.survival_probability(right);
+                    let p0 = discount.discount_factor(left);
+                    let p1 = discount.discount_factor(right);
+                    let mid = left + 0.5 * (right - left);
+                    let hazard = credit.hazard_rate(mid);
+                    if !q0.all_lanes_finite()
+                        || !q1.all_lanes_finite()
+                        || !p0.all_lanes_finite()
+                        || !p1.all_lanes_finite()
+                        || !hazard.all_lanes_finite()
+                    {
+                        return Err(CreditError::InvalidInput);
+                    }
+                    let hh = hazard * T::from_f64(right - left);
+                    let (pr, ao) =
+                        interval_terms_from_values([p0, p1, q0, q1, hh], left, right, prev);
+                    unit_protection += one_minus_rec * pr;
+                    unit_aod += T::from_f64(accrual_scale) * ao;
+                    left = right;
+                }
+                let payment = discount.discount_factor(end) * credit.survival_probability(end);
+                unit_premium += T::from_f64(alpha) * payment;
+                prev = end;
+            }
+            let unit_risky_annuity = unit_premium + unit_aod;
+            if !unit_risky_annuity.all_lanes_finite() || unit_risky_annuity.val() == 0.0 {
+                return Err(CreditError::ZeroRiskyAnnuity);
+            }
+            let notional = T::from_f64(cds.notional);
+            let spread = T::from_f64(cds.running_spread);
+            let protection = notional * unit_protection;
+            let premium = notional * spread * unit_premium;
+            let aod = notional * spread * unit_aod;
+            let fair_spread = unit_protection / unit_risky_annuity;
+            let net = protection - premium - aod;
+            let npv = if cds.side == ProtectionSide::Buyer {
+                net
+            } else {
+                -net
+            };
+            Ok(CdsValuation {
+                protection_leg_npv: protection,
+                premium_leg_npv: premium,
+                accrual_on_default_npv: aod,
+                risky_annuity: unit_risky_annuity,
+                npv,
+                fair_spread,
+            })
         })
     }
 

@@ -266,255 +266,260 @@ impl<T: Real> DatedCmsCoupon<T> {
         cfg: CmsHagan<'_, T>,
         mut lookup: impl FnMut(SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
     ) -> Result<CmsCash<T>, CmsError> {
-        self.cash_with_projection(
-            m,
-            cfg.vol_reference,
-            cfg.vol_clock,
-            |CmsProjection {
-                 swap,
-                 forward: f,
-                 annuity,
-                 time,
-             }| {
-                let years = crate::swaption_grid::tenor_length(self.tenor())
-                    .map_err(|_| CmsError::InvalidTerms)?;
-                let mapping =
-                    HaganRateMapping::resolve(&swap, self.payment_date(), m, cfg.yield_curve)?;
-                let mut quote = |k| {
-                    lookup(SwaptionVolQuery {
-                        exercise: self.fixing_date(),
-                        swap_length: years,
-                        strike: k,
-                        forward: f,
-                    })
-                };
-                let atm = quote(f)?;
-                let black = regime(atm.model)?;
-                if !atm.volatility.all_lanes_finite()
-                    || atm.volatility.val() < 0.
-                    || black && f.val() <= 0.
-                {
-                    return Err(CmsError::InvalidSmile);
-                }
-                let sd = atm.volatility * time.sqrt();
-                let var = sd * sd;
-                let (g, g1, _) = mapping.value_derivatives(f)?;
-                let mut vanilla = |k: T, call: bool| {
-                    let q = quote(k)?;
-                    if regime(q.model)? != black {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.cash_with_projection(
+                m,
+                cfg.vol_reference,
+                cfg.vol_clock,
+                |CmsProjection {
+                     swap,
+                     forward: f,
+                     annuity,
+                     time,
+                 }| {
+                    let years = crate::swaption_grid::tenor_length(self.tenor())
+                        .map_err(|_| CmsError::InvalidTerms)?;
+                    let mapping =
+                        HaganRateMapping::resolve(&swap, self.payment_date(), m, cfg.yield_curve)?;
+                    let mut quote = |k| {
+                        lookup(SwaptionVolQuery {
+                            exercise: self.fixing_date(),
+                            swap_length: years,
+                            strike: k,
+                            forward: f,
+                        })
+                    };
+                    let atm = quote(f)?;
+                    let black = regime(atm.model)?;
+                    if !atm.volatility.all_lanes_finite()
+                        || atm.volatility.val() < 0.
+                        || black && f.val() <= 0.
+                    {
                         return Err(CmsError::InvalidSmile);
                     }
-                    Ok::<T, CmsError>(q.model.unit_price(f, k, time, q.volatility, call)?)
-                };
-                match cfg.replication {
-                    HaganReplication::Analytic => {
-                        let d = CashflowDiscount::new(
-                            m.discount,
-                            m.discount_clock,
-                            m.discount.reference_date(),
-                        )?
-                        .at(self.payment_date())?;
-                        let coef = g1 * (annuity / d);
-                        let adjustment = coef * if black { f * f * var.exp_m1() } else { var };
-                        let adjusted = finite(f + adjustment)?;
-                        self.cash_from_options(f, adjusted, |k, call| {
-                            let sign = if call { 1. } else { -1. };
-                            if black && k.val() <= 0. {
-                                return Ok(if call { adjusted - k } else { T::zero() });
-                            }
-                            let base = vanilla(k, call)?;
-                            let moment = if sd.val() == 0. {
-                                let active = if sign * (f.val() - k.val()) > 0. {
-                                    1.
-                                } else if f.val() == k.val() {
-                                    0.5
-                                } else {
-                                    0.
-                                };
-                                (if black { f * f } else { T::one() }) * var * (sign * active)
-                            } else if black {
-                                let d1 = if (f.val() - k.val()).abs() < 0.5 * k.val() {
-                                    ((f - k) / k).ln_1p() / sd + sd * 0.5
-                                } else {
-                                    (f.ln() - k.ln()) / sd + sd * 0.5
-                                };
-                                // Eval the equivalent covariance via a short smooth delta integral
-                                // when subtracting the three CDF terms would erase its small variance.
-                                if sd.val() < 0.02 {
-                                    let rule = gauss_legendre(6);
-                                    let mut integral = T::zero();
-                                    for (&z, &w) in rule.nodes().iter().zip(rule.weights()) {
-                                        let u = (z + 1.) * 0.5;
-                                        integral += (var * u).exp()
-                                            * ((d1 + sd * u) * sign).norm_cdf()
-                                            * (w * 0.5);
-                                    }
-                                    f * f * var * (integral * sign)
-                                } else {
-                                    let (lo, mid, hi) = (
-                                        ((d1 - sd) * sign).norm_cdf(),
-                                        (d1 * sign).norm_cdf(),
-                                        ((d1 + sd) * sign).norm_cdf(),
-                                    );
-                                    f * ((f * var.exp_m1() * hi)
-                                        + (f * (hi - mid))
-                                        + (k * (lo - mid)))
-                                        * sign
-                                }
-                            } else {
-                                var * (((f - k) * sign) / sd).norm_cdf() * sign
-                            };
-                            finite(coef.mul_add(moment, base))
-                        })
-                    }
-                    HaganReplication::Numerical { range, order }
-                    | HaganReplication::Normalized { range, order } => {
-                        let normalized =
-                            matches!(cfg.replication, HaganReplication::Normalized { .. });
-                        if let HaganRange::StdDevs { count, hard_upper } = range
-                            && sd.val() == 0.
-                            && !sd.has_nonzero_derivative_lanes()
-                        {
-                            if !count.is_finite()
-                                || count <= 0.
-                                || !hard_upper.is_finite()
-                                || !(2..=256).contains(&order)
-                            {
-                                return Err(CmsError::InvalidTerms);
-                            }
-                            return self.cash_from_options(f, f, |k, call| {
-                                let q = quote(k)?;
-                                if regime(q.model)? != black
-                                    || q.volatility.val() != 0.
-                                    || !q.volatility.all_lanes_finite()
-                                    || q.volatility.has_nonzero_derivative_lanes()
-                                {
-                                    return Err(CmsError::InvalidSmile);
-                                }
-                                Ok((if call { f - k } else { k - f }).max_val(T::zero()))
-                            });
-                        }
-                        if !(2..=256).contains(&order) {
-                            return Err(CmsError::InvalidTerms);
-                        }
-                        let (lo, hi) = match range {
-                            HaganRange::Rates { lower, upper } => {
-                                (T::from_f64(lower), T::from_f64(upper))
-                            }
-                            HaganRange::StdDevs { count, hard_upper } => {
-                                if !count.is_finite() || count <= 0. || !hard_upper.is_finite() {
-                                    return Err(CmsError::InvalidTerms);
-                                }
-                                if black {
-                                    (
-                                        T::zero(),
-                                        (f * (sd * count).exp()).min_val(T::from_f64(hard_upper)),
-                                    )
-                                } else {
-                                    (
-                                        f - sd * count,
-                                        (f + sd * count).min_val(T::from_f64(hard_upper)),
-                                    )
-                                }
-                            }
-                        };
-                        if !lo.all_lanes_finite()
-                            || !hi.all_lanes_finite()
-                            || lo.val() > f.val()
-                            || hi.val() < f.val()
-                            || black && lo.val() < 0.
-                        {
+                    let sd = atm.volatility * time.sqrt();
+                    let var = sd * sd;
+                    let (g, g1, _) = mapping.value_derivatives(f)?;
+                    let mut vanilla = |k: T, call: bool| {
+                        let q = quote(k)?;
+                        if regime(q.model)? != black {
                             return Err(CmsError::InvalidSmile);
                         }
-                        let rule = gauss_legendre(order);
-                        // The normalized model holds its likelihood ratio constant outside
-                        // the integration bounds. Boundary slope jumps multiply puts/calls.
-                        let mut z = T::one();
-                        let mut left = T::zero();
-                        let mut right = T::zero();
-                        let (mut gl, mut gu) = (T::zero(), T::zero());
-                        if normalized {
-                            let (l, l1, _) = mapping.value_derivatives(lo)?;
-                            let (u, u1, _) = mapping.value_derivatives(hi)?;
-                            gl = l / g;
-                            gu = u / g;
-                            left = l1 / g * vanilla(lo, false)?;
-                            right = u1 / g * vanilla(hi, true)?;
-                            z += left - right;
-                            for (l, r, side) in [(lo, f, false), (f, hi, true)] {
-                                z += integrate(&rule, l, r, |x| {
-                                    Ok(mapping.value_derivatives(x)?.2 / g * vanilla(x, side)?)
-                                })?;
-                            }
-                            if !z.all_lanes_finite() || z.val() <= 0. {
-                                return Err(CmsError::InvalidSmile);
-                            }
-                        }
-                        let mut opt = |k: T, call: bool| -> Result<T, CmsError> {
-                            if k.val() < lo.val() || k.val() > hi.val() {
-                                if normalized && (call == (k.val() > hi.val())) {
-                                    return finite(
-                                        vanilla(k, call)? * if call { gu } else { gl } / z,
-                                    );
+                        Ok::<T, CmsError>(q.model.unit_price(f, k, time, q.volatility, call)?)
+                    };
+                    match cfg.replication {
+                        HaganReplication::Analytic => {
+                            let d = CashflowDiscount::new(
+                                m.discount,
+                                m.discount_clock,
+                                m.discount.reference_date(),
+                            )?
+                            .at(self.payment_date())?;
+                            let coef = g1 * (annuity / d);
+                            let adjustment = coef * if black { f * f * var.exp_m1() } else { var };
+                            let adjusted = finite(f + adjustment)?;
+                            self.cash_from_options(f, adjusted, |k, call| {
+                                let sign = if call { 1. } else { -1. };
+                                if black && k.val() <= 0. {
+                                    return Ok(if call { adjusted - k } else { T::zero() });
                                 }
-                                return Err(CmsError::InvalidSmile);
-                            }
-                            let sign = if call { 1. } else { -1. };
-                            let mut value = mapping.value_derivatives(k)?.0 / g * vanilla(k, call)?;
-                            let (l, r) = if call { (k, hi) } else { (lo, k) };
-                            let split = if l.val() < f.val() && f.val() < r.val() {
-                                f
-                            } else {
-                                l
-                            };
-                            for (a, b) in [(l, split), (split, r)] {
-                                value += integrate(&rule, a, b, |x| {
-                                    let (_, gp, gpp) = mapping.value_derivatives(x)?;
-                                    Ok(vanilla(x, call)? * (gp * 2. + (x - k) * gpp) / g)
-                                })? * sign;
-                            }
-                            value += if call {
-                                -(hi - k) * right
-                            } else {
-                                (k - lo) * left
-                            };
-                            finite(value / z)
-                        };
-                        let adjusted = finite(f + opt(f, true)? - opt(f, false)?)?;
-                        let cash = self.cash_from_options(f, adjusted, |k, call| {
-                            if black && k.val() <= 0. {
-                                return Ok(if call { adjusted - k } else { T::zero() });
-                            }
-                            if normalized && k.val() < lo.val() && call {
-                                return finite(opt(k, false)? + (adjusted - k));
-                            }
-                            if normalized && k.val() > hi.val() && !call {
-                                return finite(opt(k, true)? + (k - adjusted));
-                            }
-                            opt(k, call)
-                        })?;
-                        if normalized {
-                            use crate::{CmsPayoff, DatedCapFloorStrike as Strike};
-                            let r = cash.rate.val();
-                            let eps = 64. * f64::EPSILON * (1. + r.abs());
-                            let invalid = match self.payoff() {
-                                CmsPayoff::Covered(Strike::Cap(k)) => r - k.val() > eps,
-                                CmsPayoff::Covered(Strike::Floor(k)) => k.val() - r > eps,
-                                CmsPayoff::Covered(Strike::Collar { cap, floor }) => {
-                                    r - cap.val() > eps || floor.val() - r > eps
-                                }
-                                CmsPayoff::Naked(Strike::Cap(_) | Strike::Floor(_)) => r < -eps,
-                                _ => false,
-                            };
-                            if invalid {
-                                return Err(CmsError::InvalidSmile);
-                            }
+                                let base = vanilla(k, call)?;
+                                let moment = if sd.val() == 0. {
+                                    let active = if sign * (f.val() - k.val()) > 0. {
+                                        1.
+                                    } else if f.val() == k.val() {
+                                        0.5
+                                    } else {
+                                        0.
+                                    };
+                                    (if black { f * f } else { T::one() }) * var * (sign * active)
+                                } else if black {
+                                    let d1 = if (f.val() - k.val()).abs() < 0.5 * k.val() {
+                                        ((f - k) / k).ln_1p() / sd + sd * 0.5
+                                    } else {
+                                        (f.ln() - k.ln()) / sd + sd * 0.5
+                                    };
+                                    // Eval the equivalent covariance via a short smooth delta integral
+                                    // when subtracting the three CDF terms would erase its small variance.
+                                    if sd.val() < 0.02 {
+                                        let rule = gauss_legendre(6);
+                                        let mut integral = T::zero();
+                                        for (&z, &w) in rule.nodes().iter().zip(rule.weights()) {
+                                            let u = (z + 1.) * 0.5;
+                                            integral += (var * u).exp()
+                                                * ((d1 + sd * u) * sign).norm_cdf()
+                                                * (w * 0.5);
+                                        }
+                                        f * f * var * (integral * sign)
+                                    } else {
+                                        let (lo, mid, hi) = (
+                                            ((d1 - sd) * sign).norm_cdf(),
+                                            (d1 * sign).norm_cdf(),
+                                            ((d1 + sd) * sign).norm_cdf(),
+                                        );
+                                        f * ((f * var.exp_m1() * hi)
+                                            + (f * (hi - mid))
+                                            + (k * (lo - mid)))
+                                            * sign
+                                    }
+                                } else {
+                                    var * (((f - k) * sign) / sd).norm_cdf() * sign
+                                };
+                                finite(coef.mul_add(moment, base))
+                            })
                         }
-                        Ok(cash)
+                        HaganReplication::Numerical { range, order }
+                        | HaganReplication::Normalized { range, order } => {
+                            let normalized =
+                                matches!(cfg.replication, HaganReplication::Normalized { .. });
+                            if let HaganRange::StdDevs { count, hard_upper } = range
+                                && sd.val() == 0.
+                                && !sd.has_nonzero_derivative_lanes()
+                            {
+                                if !count.is_finite()
+                                    || count <= 0.
+                                    || !hard_upper.is_finite()
+                                    || !(2..=256).contains(&order)
+                                {
+                                    return Err(CmsError::InvalidTerms);
+                                }
+                                return self.cash_from_options(f, f, |k, call| {
+                                    let q = quote(k)?;
+                                    if regime(q.model)? != black
+                                        || q.volatility.val() != 0.
+                                        || !q.volatility.all_lanes_finite()
+                                        || q.volatility.has_nonzero_derivative_lanes()
+                                    {
+                                        return Err(CmsError::InvalidSmile);
+                                    }
+                                    Ok((if call { f - k } else { k - f }).max_val(T::zero()))
+                                });
+                            }
+                            if !(2..=256).contains(&order) {
+                                return Err(CmsError::InvalidTerms);
+                            }
+                            let (lo, hi) = match range {
+                                HaganRange::Rates { lower, upper } => {
+                                    (T::from_f64(lower), T::from_f64(upper))
+                                }
+                                HaganRange::StdDevs { count, hard_upper } => {
+                                    if !count.is_finite() || count <= 0. || !hard_upper.is_finite()
+                                    {
+                                        return Err(CmsError::InvalidTerms);
+                                    }
+                                    if black {
+                                        (
+                                            T::zero(),
+                                            (f * (sd * count).exp())
+                                                .min_val(T::from_f64(hard_upper)),
+                                        )
+                                    } else {
+                                        (
+                                            f - sd * count,
+                                            (f + sd * count).min_val(T::from_f64(hard_upper)),
+                                        )
+                                    }
+                                }
+                            };
+                            if !lo.all_lanes_finite()
+                                || !hi.all_lanes_finite()
+                                || lo.val() > f.val()
+                                || hi.val() < f.val()
+                                || black && lo.val() < 0.
+                            {
+                                return Err(CmsError::InvalidSmile);
+                            }
+                            let rule = gauss_legendre(order);
+                            // The normalized model holds its likelihood ratio constant outside
+                            // the integration bounds. Boundary slope jumps multiply puts/calls.
+                            let mut z = T::one();
+                            let mut left = T::zero();
+                            let mut right = T::zero();
+                            let (mut gl, mut gu) = (T::zero(), T::zero());
+                            if normalized {
+                                let (l, l1, _) = mapping.value_derivatives(lo)?;
+                                let (u, u1, _) = mapping.value_derivatives(hi)?;
+                                gl = l / g;
+                                gu = u / g;
+                                left = l1 / g * vanilla(lo, false)?;
+                                right = u1 / g * vanilla(hi, true)?;
+                                z += left - right;
+                                for (l, r, side) in [(lo, f, false), (f, hi, true)] {
+                                    z += integrate(&rule, l, r, |x| {
+                                        Ok(mapping.value_derivatives(x)?.2 / g * vanilla(x, side)?)
+                                    })?;
+                                }
+                                if !z.all_lanes_finite() || z.val() <= 0. {
+                                    return Err(CmsError::InvalidSmile);
+                                }
+                            }
+                            let mut opt = |k: T, call: bool| -> Result<T, CmsError> {
+                                if k.val() < lo.val() || k.val() > hi.val() {
+                                    if normalized && (call == (k.val() > hi.val())) {
+                                        return finite(
+                                            vanilla(k, call)? * if call { gu } else { gl } / z,
+                                        );
+                                    }
+                                    return Err(CmsError::InvalidSmile);
+                                }
+                                let sign = if call { 1. } else { -1. };
+                                let mut value =
+                                    mapping.value_derivatives(k)?.0 / g * vanilla(k, call)?;
+                                let (l, r) = if call { (k, hi) } else { (lo, k) };
+                                let split = if l.val() < f.val() && f.val() < r.val() {
+                                    f
+                                } else {
+                                    l
+                                };
+                                for (a, b) in [(l, split), (split, r)] {
+                                    value += integrate(&rule, a, b, |x| {
+                                        let (_, gp, gpp) = mapping.value_derivatives(x)?;
+                                        Ok(vanilla(x, call)? * (gp * 2. + (x - k) * gpp) / g)
+                                    })? * sign;
+                                }
+                                value += if call {
+                                    -(hi - k) * right
+                                } else {
+                                    (k - lo) * left
+                                };
+                                finite(value / z)
+                            };
+                            let adjusted = finite(f + opt(f, true)? - opt(f, false)?)?;
+                            let cash = self.cash_from_options(f, adjusted, |k, call| {
+                                if black && k.val() <= 0. {
+                                    return Ok(if call { adjusted - k } else { T::zero() });
+                                }
+                                if normalized && k.val() < lo.val() && call {
+                                    return finite(opt(k, false)? + (adjusted - k));
+                                }
+                                if normalized && k.val() > hi.val() && !call {
+                                    return finite(opt(k, true)? + (k - adjusted));
+                                }
+                                opt(k, call)
+                            })?;
+                            if normalized {
+                                use crate::{CmsPayoff, DatedCapFloorStrike as Strike};
+                                let r = cash.rate.val();
+                                let eps = 64. * f64::EPSILON * (1. + r.abs());
+                                let invalid = match self.payoff() {
+                                    CmsPayoff::Covered(Strike::Cap(k)) => r - k.val() > eps,
+                                    CmsPayoff::Covered(Strike::Floor(k)) => k.val() - r > eps,
+                                    CmsPayoff::Covered(Strike::Collar { cap, floor }) => {
+                                        r - cap.val() > eps || floor.val() - r > eps
+                                    }
+                                    CmsPayoff::Naked(Strike::Cap(_) | Strike::Floor(_)) => r < -eps,
+                                    _ => false,
+                                };
+                                if invalid {
+                                    return Err(CmsError::InvalidSmile);
+                                }
+                            }
+                            Ok(cash)
+                        }
                     }
-                }
-            },
-        )
+                },
+            )
+        })
     }
 
     pub fn price_hagan<D: YieldTermStructure<T> + ?Sized>(
@@ -526,8 +531,10 @@ impl<T: Real> DatedCmsCoupon<T> {
         cfg: CmsHagan<'_, T>,
         lookup: impl FnMut(SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
     ) -> Result<CmsValue<T>, CmsError> {
-        self.discounted_cash(market.ibor.as_of, discount, discount_clock, dates, || {
-            self.cash_hagan(market, cfg, lookup)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.discounted_cash(market.ibor.as_of, discount, discount_clock, dates, || {
+                self.cash_hagan(market, cfg, lookup)
+            })
         })
     }
 }

@@ -221,3 +221,21 @@ fn clean_quote_reprices_with_same_day_or_delayed_principal() {
         }
     }
 }
+
+#[test]
+fn tape_rolls_back_on_out_of_order_yield_cashflow_error() {
+    use ql_ad::{TapeScope, TapeVar};
+    let guard = TapeScope::guard();
+    let r = TapeScope::with_active(|t| t.input(0.05));
+    let before = TapeScope::with_active(|t| t.len());
+    let y = InterestRate::try_new(r, DayCounter::Act365Fixed, Continuous).unwrap();
+    let npv = d(2023, 4, 29);
+    let mut flows = sample::<TapeVar>(false);
+    flows.swap(1, 2); // flow 0 succeeds (allocates tape nodes), flow 2 fails out-of-order.
+    assert_eq!(
+        price(&flows, &y, npv, npv, false),
+        Err(YieldCashflowError::InvalidDates)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
+}

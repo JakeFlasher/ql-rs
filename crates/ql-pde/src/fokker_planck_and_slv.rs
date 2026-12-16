@@ -672,52 +672,63 @@ impl TrBdf2Stepper {
     where
         F: FnMut(f64, &mut TridiagOp1D<T>),
     {
-        if !self.alpha.is_finite()
-            || self.alpha <= 0.0
-            || self.alpha >= 1.0
-            || !dt.val().is_finite()
-        {
-            return Err(PdeError::InvalidParameters(
-                "invalid TR-BDF2 step parameters",
-            ));
-        }
-        let n = u.len();
-        if n == 0 {
-            return Ok(());
-        }
-        let alpha_t = T::from_f64(self.alpha);
-        let half_alpha_dt = dt * T::from_f64(0.5 * self.alpha);
-        let beta_dt = dt * T::from_f64((1.0 - self.alpha) / (2.0 - self.alpha));
-        let t_star = t0 + self.alpha * dt.val();
-        let t_next = t0 + dt.val();
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !self.alpha.is_finite()
+                || self.alpha <= 0.0
+                || self.alpha >= 1.0
+                || !t0.is_finite()
+                || !dt.all_lanes_finite()
+            {
+                return Err(PdeError::InvalidParameters(
+                    "invalid TR-BDF2 step parameters",
+                ));
+            }
+            if !u.iter().all(|x| x.all_lanes_finite()) {
+                return Err(PdeError::InvalidParameters(
+                    "non-finite TR-BDF2 input state",
+                ));
+            }
+            let n = u.len();
+            if n == 0 {
+                return Ok(());
+            }
+            let half_alpha_dt = dt * T::from_f64(0.5 * self.alpha);
+            let beta_dt = dt * T::from_f64((1.0 - self.alpha) / (2.0 - self.alpha));
+            let t_star = t0 + self.alpha * dt.val();
+            let t_next = t0 + dt.val();
 
-        let mut op = TridiagOp1D::new(n);
-        let mut lu0 = vec![T::zero(); n];
-        let mut rhs_tr = vec![T::zero(); n];
-        let mut u_star = vec![T::zero(); n];
-        let mut c_scratch = vec![T::zero(); n];
+            let mut op = TridiagOp1D::new(n);
+            let mut lu0 = vec![T::zero(); n];
+            let mut rhs_tr = vec![T::zero(); n];
+            let mut u_star = vec![T::zero(); n];
+            let mut u_next = vec![T::zero(); n];
+            let mut c_scratch = vec![T::zero(); n];
 
-        // Stage 1: Trapezoidal step over [t0, t0 + alpha * dt].
-        build_op(t0, &mut op);
-        op.apply_into(u, &mut lu0);
-        for i in 0..n {
-            rhs_tr[i] = u[i] + half_alpha_dt * lu0[i];
-        }
-        build_op(t_star, &mut op);
-        op.solve_implicit(&rhs_tr, half_alpha_dt, true, &mut u_star, &mut c_scratch);
+            // Stage 1: Trapezoidal step over [t0, t0 + alpha * dt].
+            build_op(t0, &mut op);
+            op.apply_into(u, &mut lu0);
+            for i in 0..n {
+                rhs_tr[i] = u[i] + half_alpha_dt * lu0[i];
+            }
+            build_op(t_star, &mut op);
+            op.solve_implicit(&rhs_tr, half_alpha_dt, true, &mut u_star, &mut c_scratch);
 
-        // Stage 2: BDF2 step from (u^n, u^*) to u^{n+1}.
-        let c_star = T::from_f64(1.0 / (self.alpha * (2.0 - self.alpha)));
-        let c_old = T::from_f64(
-            ((1.0 - self.alpha) * (1.0 - self.alpha)) / (self.alpha * (2.0 - self.alpha)),
-        );
-        let _ = alpha_t;
-        for i in 0..n {
-            rhs_tr[i] = c_star * u_star[i] - c_old * u[i];
-        }
-        build_op(t_next, &mut op);
-        op.solve_implicit(&rhs_tr, beta_dt, true, u, &mut c_scratch);
-        Ok(())
+            // Stage 2: BDF2 step from (u^n, u^*) to u^{n+1}.
+            let c_star = T::from_f64(1.0 / (self.alpha * (2.0 - self.alpha)));
+            let c_old = T::from_f64(
+                ((1.0 - self.alpha) * (1.0 - self.alpha)) / (self.alpha * (2.0 - self.alpha)),
+            );
+            for i in 0..n {
+                rhs_tr[i] = c_star * u_star[i] - c_old * u[i];
+            }
+            build_op(t_next, &mut op);
+            op.solve_implicit(&rhs_tr, beta_dt, true, &mut u_next, &mut c_scratch);
+            if !u_next.iter().all(|x| x.all_lanes_finite()) {
+                return Err(PdeError::SolverFailed("non-finite TR-BDF2 output state"));
+            }
+            u.copy_from_slice(&u_next);
+            Ok(())
+        })
     }
 
     /// Convenience 1D autonomous TR-BDF2 step $\frac{du}{d\tau} = L u$.
@@ -727,44 +738,56 @@ impl TrBdf2Stepper {
         dt: T,
         op: &TridiagOp1D<T>,
     ) -> Result<(), PdeError> {
-        if !self.alpha.is_finite()
-            || self.alpha <= 0.0
-            || self.alpha >= 1.0
-            || !dt.val().is_finite()
-        {
-            return Err(PdeError::InvalidParameters(
-                "invalid TR-BDF2 step parameters",
-            ));
-        }
-        let n = u.len();
-        if n != op.len() {
-            return Err(PdeError::InvalidGrid);
-        }
-        if n == 0 {
-            return Ok(());
-        }
-        let half_alpha_dt = dt * T::from_f64(0.5 * self.alpha);
-        let beta_dt = dt * T::from_f64((1.0 - self.alpha) / (2.0 - self.alpha));
-        let mut lu0 = vec![T::zero(); n];
-        let mut rhs = vec![T::zero(); n];
-        let mut u_star = vec![T::zero(); n];
-        let mut c_scratch = vec![T::zero(); n];
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !self.alpha.is_finite()
+                || self.alpha <= 0.0
+                || self.alpha >= 1.0
+                || !dt.all_lanes_finite()
+            {
+                return Err(PdeError::InvalidParameters(
+                    "invalid TR-BDF2 step parameters",
+                ));
+            }
+            let n = u.len();
+            if n != op.len() {
+                return Err(PdeError::InvalidGrid);
+            }
+            if !u.iter().all(|x| x.all_lanes_finite()) {
+                return Err(PdeError::InvalidParameters(
+                    "non-finite TR-BDF2 input state",
+                ));
+            }
+            if n == 0 {
+                return Ok(());
+            }
+            let half_alpha_dt = dt * T::from_f64(0.5 * self.alpha);
+            let beta_dt = dt * T::from_f64((1.0 - self.alpha) / (2.0 - self.alpha));
+            let mut lu0 = vec![T::zero(); n];
+            let mut rhs = vec![T::zero(); n];
+            let mut u_star = vec![T::zero(); n];
+            let mut u_next = vec![T::zero(); n];
+            let mut c_scratch = vec![T::zero(); n];
 
-        op.apply_into(u, &mut lu0);
-        for i in 0..n {
-            rhs[i] = u[i] + half_alpha_dt * lu0[i];
-        }
-        op.solve_implicit(&rhs, half_alpha_dt, true, &mut u_star, &mut c_scratch);
+            op.apply_into(u, &mut lu0);
+            for i in 0..n {
+                rhs[i] = u[i] + half_alpha_dt * lu0[i];
+            }
+            op.solve_implicit(&rhs, half_alpha_dt, true, &mut u_star, &mut c_scratch);
 
-        let c_star = T::from_f64(1.0 / (self.alpha * (2.0 - self.alpha)));
-        let c_old = T::from_f64(
-            ((1.0 - self.alpha) * (1.0 - self.alpha)) / (self.alpha * (2.0 - self.alpha)),
-        );
-        for i in 0..n {
-            rhs[i] = c_star * u_star[i] - c_old * u[i];
-        }
-        op.solve_implicit(&rhs, beta_dt, true, u, &mut c_scratch);
-        Ok(())
+            let c_star = T::from_f64(1.0 / (self.alpha * (2.0 - self.alpha)));
+            let c_old = T::from_f64(
+                ((1.0 - self.alpha) * (1.0 - self.alpha)) / (self.alpha * (2.0 - self.alpha)),
+            );
+            for i in 0..n {
+                rhs[i] = c_star * u_star[i] - c_old * u[i];
+            }
+            op.solve_implicit(&rhs, beta_dt, true, &mut u_next, &mut c_scratch);
+            if !u_next.iter().all(|x| x.all_lanes_finite()) {
+                return Err(PdeError::SolverFailed("non-finite TR-BDF2 output state"));
+            }
+            u.copy_from_slice(&u_next);
+            Ok(())
+        })
     }
 
     /// Advance a 2D ADI operator $\frac{du}{d\tau} = (A_0 + A_1 + A_2) u$ from $t_0$ to $t_0 + \Delta t$
@@ -781,6 +804,7 @@ impl TrBdf2Stepper {
         if !self.alpha.is_finite()
             || self.alpha <= 0.0
             || self.alpha >= 1.0
+            || !t0.is_finite()
             || !dt.is_finite()
             || !self.rel_tol.is_finite()
             || self.rel_tol <= 0.0
@@ -790,6 +814,11 @@ impl TrBdf2Stepper {
         let n = op.len();
         if u.len() != n {
             return Err(PdeError::InvalidGrid);
+        }
+        if !u.iter().all(|v| v.is_finite()) {
+            return Err(PdeError::InvalidParameters(
+                "non-finite 2D TR-BDF2 input state",
+            ));
         }
         if n == 0 {
             return Ok(0);
@@ -871,9 +900,17 @@ impl TrBdf2Stepper {
             r[k] = f_rhs[k] - ax[k];
         }
         let r_norm0 = dot(&r, &r).sqrt();
+        if !r_norm0.is_finite() || !rhs_norm.is_finite() {
+            return Err(PdeError::SolverFailed(
+                "non-finite 2D TR-BDF2 initial residual",
+            ));
+        }
         if r_norm0 <= self.rel_tol * rhs_norm {
+            op.enforce_boundaries(t_next, &mut x);
+            if !x.iter().all(|v| v.is_finite()) {
+                return Err(PdeError::SolverFailed("non-finite 2D TR-BDF2 output state"));
+            }
             u.copy_from_slice(&x);
-            op.enforce_boundaries(t_next, u);
             return Ok(0);
         }
 
@@ -939,8 +976,11 @@ impl TrBdf2Stepper {
             rho_prev = rho;
         }
 
+        op.enforce_boundaries(t_next, &mut x);
+        if !x.iter().all(|v| v.is_finite()) {
+            return Err(PdeError::SolverFailed("non-finite 2D TR-BDF2 output state"));
+        }
         u.copy_from_slice(&x);
-        op.enforce_boundaries(t_next, u);
         Ok(iters)
     }
 }
@@ -2890,17 +2930,21 @@ fn price_heston_slv_fdm_internal(
             tr * df_r
         } else if is_call {
             0.0
-        } else if american {
-            (strike - spot_nodes[0]).max(0.0)
         } else {
-            (strike * df_r - spot_nodes[0] * df_q).max(0.0)
+            let eur = (strike * df_r - spot_nodes[0] * df_q).max(0.0);
+            if american { eur.max(intrinsic[0]) } else { eur }
         };
         let bc_high = if upper_barrier.is_some() {
             rebate
         } else if let Some(tr) = terminal_rebate {
             tr * df_r
         } else if is_call {
-            (spot_nodes[nx - 1] * df_q - strike * df_r).max(0.0)
+            let eur = (spot_nodes[nx - 1] * df_q - strike * df_r).max(0.0);
+            if american {
+                eur.max(intrinsic[nx - 1])
+            } else {
+                eur
+            }
         } else {
             0.0
         };
@@ -2979,7 +3023,9 @@ fn price_heston_slv_fdm_internal(
         );
 
         if american {
-            for i in 1..nx - 1 {
+            let i_start = if lower_barrier.is_some() { 1 } else { 0 };
+            let i_end = if upper_barrier.is_some() { nx - 1 } else { nx };
+            for i in i_start..i_end {
                 let ex = intrinsic[i];
                 for j in 0..nv {
                     u[i * nv + j] = u[i * nv + j].max(ex);
@@ -2989,13 +3035,16 @@ fn price_heston_slv_fdm_internal(
         t_phys = t_next;
     }
 
-    Ok(interp_quadratic_2d(
-        &xg.nodes,
-        &vg.nodes,
-        &u,
-        cal.spot.ln(),
-        p.v0,
-    ))
+    let mut price = interp_quadratic_2d(&xg.nodes, &vg.nodes, &u, cal.spot.ln(), p.v0);
+    if american && lower_barrier.is_none() && upper_barrier.is_none() {
+        let spot_intrinsic = if is_call {
+            (cal.spot - strike).max(0.0)
+        } else {
+            (strike - cal.spot).max(0.0)
+        };
+        price = price.max(spot_intrinsic);
+    }
+    Ok(price)
 }
 
 #[allow(clippy::too_many_arguments)]

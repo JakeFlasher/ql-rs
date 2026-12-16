@@ -638,50 +638,54 @@ impl<T: Real> BondFitHelper<T> {
         settlement: Date,
         quote: DatedBondPrice<T>,
     ) -> Result<Self, FittedBondCurveError> {
-        let face = bond.outstanding_face(settlement)?;
-        let (accrued_deduction, dirty_check) = match quote {
-            DatedBondPrice::Clean(q) => {
-                let acc = bond.accrued_per_100(settlement)?;
-                (acc, q + acc)
-            }
-            DatedBondPrice::Dirty(q) => (0.0, q),
-        };
-        let q_raw = match quote {
-            DatedBondPrice::Clean(q) | DatedBondPrice::Dirty(q) => q,
-        };
-        if !q_raw.all_lanes_finite() || !dirty_check.all_lanes_finite() || dirty_check.val() <= 0.0
-        {
-            return Err(FittedBondCurveError::InvalidQuote { index: 0 });
-        }
-        let flows = bond.cashflows();
-        let start = flows.partition_point(|cf| cf.payment_date <= settlement);
-        let mut payments_per_100 = Vec::with_capacity(flows.len() - start);
-        for flow in &flows[start..] {
-            if flow
-                .coupon
-                .and_then(|c| c.ex_coupon_date)
-                .is_some_and(|ex| settlement >= ex)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let face = bond.outstanding_face(settlement)?;
+            let (accrued_deduction, dirty_check) = match quote {
+                DatedBondPrice::Clean(q) => {
+                    let acc = bond.accrued_per_100(settlement)?;
+                    (acc, q + acc)
+                }
+                DatedBondPrice::Dirty(q) => (0.0, q),
+            };
+            let q_raw = match quote {
+                DatedBondPrice::Clean(q) | DatedBondPrice::Dirty(q) => q,
+            };
+            if !q_raw.all_lanes_finite()
+                || !dirty_check.all_lanes_finite()
+                || dirty_check.val() <= 0.0
             {
-                continue;
+                return Err(FittedBondCurveError::InvalidQuote { index: 0 });
             }
-            let amount = (flow.amount / face) * 100.0;
-            if !amount.is_finite() {
-                return Err(DatedFixedBondError::NonFinite.into());
+            let flows = bond.cashflows();
+            let start = flows.partition_point(|cf| cf.payment_date <= settlement);
+            let mut payments_per_100 = Vec::with_capacity(flows.len() - start);
+            for flow in &flows[start..] {
+                if flow
+                    .coupon
+                    .and_then(|c| c.ex_coupon_date)
+                    .is_some_and(|ex| settlement >= ex)
+                {
+                    continue;
+                }
+                let amount = (flow.amount / face) * 100.0;
+                if !amount.is_finite() {
+                    return Err(DatedFixedBondError::NonFinite.into());
+                }
+                payments_per_100.push((flow.payment_date, amount));
             }
-            payments_per_100.push((flow.payment_date, amount));
-        }
-        let latest_payment = payments_per_100
-            .last()
-            .ok_or(FittedBondCurveError::NotTradable { index: 0 })?
-            .0;
-        Ok(Self {
-            bond: bond.clone(),
-            settlement,
-            latest_payment,
-            payments_per_100,
-            accrued_deduction,
-            quote,
-            weight: None,
+            let latest_payment = payments_per_100
+                .last()
+                .ok_or(FittedBondCurveError::NotTradable { index: 0 })?
+                .0;
+            Ok(Self {
+                bond: bond.clone(),
+                settlement,
+                latest_payment,
+                payments_per_100,
+                accrued_deduction,
+                quote,
+                weight: None,
+            })
         })
     }
 
@@ -1625,13 +1629,15 @@ impl<T: Real> FittedBondDiscountCurve<T, NoBaseCurve> {
         helpers: &[BondFitHelper<T>],
         method: impl Into<BondFitFamily>,
     ) -> Result<Self, FittedBondCurveError> {
-        Self::fit_with_options(
-            reference_date,
-            day_counter,
-            helpers,
-            method,
-            &BondFitOptions::default(),
-        )
+        ql_ad::TapeScope::rollback_on_err(|| {
+            Self::fit_with_options(
+                reference_date,
+                day_counter,
+                helpers,
+                method,
+                &BondFitOptions::default(),
+            )
+        })
     }
 
     /// Fit a standalone parametric discount curve with custom optimization/regularization options.
@@ -1642,14 +1648,16 @@ impl<T: Real> FittedBondDiscountCurve<T, NoBaseCurve> {
         method: impl Into<BondFitFamily>,
         options: &BondFitOptions,
     ) -> Result<Self, FittedBondCurveError> {
-        Self::fit_internal(
-            reference_date,
-            day_counter,
-            helpers,
-            method.into(),
-            NoBaseCurve,
-            options,
-        )
+        ql_ad::TapeScope::rollback_on_err(|| {
+            Self::fit_internal(
+                reference_date,
+                day_counter,
+                helpers,
+                method.into(),
+                NoBaseCurve,
+                options,
+            )
+        })
     }
 
     /// Construct a curve directly from precalculated parameters without running optimization.
@@ -1681,13 +1689,15 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
         helpers: &[BondFitHelper<T>],
         spread_method: SpreadedBondFit<Base>,
     ) -> Result<Self, FittedBondCurveError> {
-        Self::fit_spreaded_with_options(
-            reference_date,
-            day_counter,
-            helpers,
-            spread_method,
-            &BondFitOptions::default(),
-        )
+        ql_ad::TapeScope::rollback_on_err(|| {
+            Self::fit_spreaded_with_options(
+                reference_date,
+                day_counter,
+                helpers,
+                spread_method,
+                &BondFitOptions::default(),
+            )
+        })
     }
 
     /// Fit an additive zero-spread parametric curve with custom optimization/regularization options.
@@ -1698,14 +1708,16 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
         spread_method: SpreadedBondFit<Base>,
         options: &BondFitOptions,
     ) -> Result<Self, FittedBondCurveError> {
-        Self::fit_internal(
-            reference_date,
-            day_counter,
-            helpers,
-            spread_method.family,
-            spread_method.base,
-            options,
-        )
+        ql_ad::TapeScope::rollback_on_err(|| {
+            Self::fit_internal(
+                reference_date,
+                day_counter,
+                helpers,
+                spread_method.family,
+                spread_method.base,
+                options,
+            )
+        })
     }
 
     /// Construct a spreaded curve directly from precalculated spread parameters without fitting.
@@ -2290,33 +2302,35 @@ impl<T: Real, Base: YieldTermStructure<T>> FittedBondDiscountCurve<T, Base> {
         &self,
         helper: &BondFitHelper<Q>,
     ) -> Result<T, FittedBondCurveError> {
-        if helper.settlement < self.reference_date {
-            return Err(FittedBondCurveError::SettlementBeforeReference {
-                index: 0,
-                settlement: helper.settlement,
-                reference: self.reference_date,
-            });
-        }
-        let t_settle =
-            self.day_counter
-                .year_fraction(self.reference_date, helper.settlement, None, None);
-        let ds = self.discount_factor(t_settle);
-        if !ds.all_lanes_finite() || ds.val() <= 0.0 {
-            return Err(FittedBondCurveError::InvalidBaseDiscount);
-        }
-        let mut dirty = T::zero();
-        for &(pay_date, amt) in &helper.payments_per_100 {
-            let t_pay = self
-                .day_counter
-                .year_fraction(self.reference_date, pay_date, None, None);
-            let dp = self.discount_factor(t_pay);
-            dirty += (dp / ds) * amt;
-        }
-        let implied = dirty - helper.accrued_deduction;
-        if !implied.all_lanes_finite() {
-            return Err(DatedFixedBondError::NonFinite.into());
-        }
-        Ok(implied)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if helper.settlement < self.reference_date {
+                return Err(FittedBondCurveError::SettlementBeforeReference {
+                    index: 0,
+                    settlement: helper.settlement,
+                    reference: self.reference_date,
+                });
+            }
+            let t_settle =
+                self.day_counter
+                    .year_fraction(self.reference_date, helper.settlement, None, None);
+            let ds = self.discount_factor(t_settle);
+            if !ds.all_lanes_finite() || ds.val() <= 0.0 {
+                return Err(FittedBondCurveError::InvalidBaseDiscount);
+            }
+            let mut dirty = T::zero();
+            for &(pay_date, amt) in &helper.payments_per_100 {
+                let t_pay =
+                    self.day_counter
+                        .year_fraction(self.reference_date, pay_date, None, None);
+                let dp = self.discount_factor(t_pay);
+                dirty += (dp / ds) * amt;
+            }
+            let implied = dirty - helper.accrued_deduction;
+            if !implied.all_lanes_finite() {
+                return Err(DatedFixedBondError::NonFinite.into());
+            }
+            Ok(implied)
+        })
     }
 }
 

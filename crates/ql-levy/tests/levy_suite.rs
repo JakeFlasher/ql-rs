@@ -2746,3 +2746,482 @@ fn bates_closed_cf_price_preserves_homogeneous_mixed_jet() {
         assert!(p.d2[0][0].abs() < 1e-9, "{p:?}");
     }
 }
+
+#[test]
+fn bates_branch_cut_free_long_and_short_maturity_and_ad_regressions() {
+    use ql_levy::{
+        ContTankovBatesSvjPideSpec, try_evaluate_cont_tankov_bates_svj_characteristic_and_pide,
+    };
+    // 1) Long-maturity Little Heston Trap regime (kappa - rho * sigma_v = -0.3 < 0):
+    for (maturity, expected) in [(10.0, 19.663_213), (15.0, 24.761_352)] {
+        let s = ContTankovBatesSvjPideSpec {
+            spot: 100.0,
+            strike: 100.0,
+            maturity,
+            risk_free_rate: 0.02,
+            dividend_yield: 0.01,
+            v0: 0.04,
+            kappa: 0.5,
+            theta: 0.04,
+            sigma_v: 1.0,
+            rho: 0.8,
+            jump_intensity_lambda: 0.0,
+            jump_mean_mu_j: 0.0,
+            jump_std_sigma_j: 0.0,
+        };
+        let r = try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&s).unwrap();
+        assert!(
+            (r.bates_svj_call_price - expected).abs() < 1e-4,
+            "T={maturity}: got {}, expected {expected}",
+            r.bates_svj_call_price
+        );
+        assert!(
+            (r.pure_heston_no_jump_call_price - expected).abs() < 1e-4,
+            "T={maturity}: pure={}",
+            r.pure_heston_no_jump_call_price
+        );
+        assert!(r.put_call_parity_abs_error < 1e-12);
+    }
+
+    // 2) Extreme negative Re(k_u) even on Lewis contour (kappa - 0.5 * rho * sigma_v = -0.25 < 0)
+    //    with Dual AD verification against central finite differences:
+    let eval_extreme = |v0: f64, rho: f64| {
+        try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&ContTankovBatesSvjPideSpec {
+            spot: 100.0,
+            strike: 105.0,
+            maturity: 10.0,
+            risk_free_rate: 0.02,
+            dividend_yield: 0.01,
+            v0,
+            kappa: 0.2,
+            theta: 0.04,
+            sigma_v: 1.0,
+            rho,
+            jump_intensity_lambda: 0.1,
+            jump_mean_mu_j: -0.05,
+            jump_std_sigma_j: 0.15,
+        })
+        .unwrap()
+        .bates_svj_call_price
+    };
+    type D2 = Dual<2>;
+    let c = D2::from_value;
+    let r_ad =
+        try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&ContTankovBatesSvjPideSpec {
+            spot: c(100.0),
+            strike: c(105.0),
+            maturity: c(10.0),
+            risk_free_rate: c(0.02),
+            dividend_yield: c(0.01),
+            v0: D2::variable(0.04, 0),
+            kappa: c(0.2),
+            theta: c(0.04),
+            sigma_v: c(1.0),
+            rho: D2::variable(0.9, 1),
+            jump_intensity_lambda: c(0.1),
+            jump_mean_mu_j: c(-0.05),
+            jump_std_sigma_j: c(0.15),
+        })
+        .unwrap();
+    let h = 1e-5;
+    let dv0_fd = (eval_extreme(0.04 + h, 0.9) - eval_extreme(0.04 - h, 0.9)) / (2.0 * h);
+    let drho_fd = (eval_extreme(0.04, 0.9 + h) - eval_extreme(0.04, 0.9 - h)) / (2.0 * h);
+    assert!(
+        (r_ad.bates_svj_call_price.d[0] - dv0_fd).abs() < 1e-6 * (1.0 + dv0_fd.abs()),
+        "dV/dv0: ad={}, fd={dv0_fd}, val={}",
+        r_ad.bates_svj_call_price.d[0],
+        r_ad.bates_svj_call_price.val
+    );
+    assert!(
+        (r_ad.bates_svj_call_price.d[1] - drho_fd).abs() < 1e-6 * (1.0 + drho_fd.abs()),
+        "dV/drho: ad={}, fd={drho_fd}",
+        r_ad.bates_svj_call_price.d[1]
+    );
+
+    // 3) Short-maturity low-variance regimes (no negative prices or cutoff artifacts):
+    let short_atm =
+        try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&ContTankovBatesSvjPideSpec {
+            spot: 100.0,
+            strike: 100.5,
+            maturity: 1e-3,
+            risk_free_rate: 0.02,
+            dividend_yield: 0.0,
+            v0: 0.0025,
+            kappa: 1.0,
+            theta: 0.0025,
+            sigma_v: 1e-4,
+            rho: 0.0,
+            jump_intensity_lambda: 0.0,
+            jump_mean_mu_j: 0.0,
+            jump_std_sigma_j: 0.0,
+        })
+        .unwrap();
+    let bs_ref = black_scholes_price(100.0, 100.5, 0.05, 1e-3, 0.02, 0.0, true);
+    assert!(short_atm.bates_svj_call_price >= 0.0);
+    assert!(
+        (short_atm.bates_svj_call_price - bs_ref).abs() < 1e-6,
+        "short ATM call: got {}, bs={bs_ref}",
+        short_atm.bates_svj_call_price
+    );
+
+    let short_otm =
+        try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&ContTankovBatesSvjPideSpec {
+            spot: 100.0,
+            strike: 105.0,
+            maturity: 1e-3,
+            risk_free_rate: 0.02,
+            dividend_yield: 0.0,
+            v0: 0.01,
+            kappa: 1.0,
+            theta: 0.01,
+            sigma_v: 1e-4,
+            rho: 0.0,
+            jump_intensity_lambda: 0.0,
+            jump_mean_mu_j: 0.0,
+            jump_std_sigma_j: 0.0,
+        })
+        .unwrap();
+    assert!(
+        short_otm.bates_svj_call_price >= 0.0 && short_otm.bates_svj_call_price < 1e-6,
+        "short OTM call: got {}",
+        short_otm.bates_svj_call_price
+    );
+
+    // 4) Small |d*t| series branch (kappa = 0, small sigma_v, small T) matches BS + finite AD:
+    let small_dt =
+        try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&ContTankovBatesSvjPideSpec {
+            spot: c(100.0),
+            strike: c(100.0),
+            maturity: c(0.01),
+            risk_free_rate: c(0.02),
+            dividend_yield: c(0.01),
+            v0: D2::variable(0.04, 0),
+            kappa: c(0.01),
+            theta: c(0.04),
+            sigma_v: D2::variable(1e-3, 1),
+            rho: c(-0.3),
+            jump_intensity_lambda: c(0.0),
+            jump_mean_mu_j: c(0.0),
+            jump_std_sigma_j: c(0.0),
+        })
+        .unwrap();
+    let bs_small = black_scholes_price(100.0, 100.0, 0.2, 0.01, 0.02, 0.01, true);
+    assert!((small_dt.bates_svj_call_price.val - bs_small).abs() < 1e-5);
+    assert!(small_dt.bates_svj_call_price.all_lanes_finite());
+}
+
+#[test]
+fn lewis_adaptive_tan_quadrature_low_vol_and_pure_jump_regressions() {
+    use ql_levy::lewis_levy_price_strip;
+
+    let low_vol = MertonJumpDiffusion {
+        sigma: 0.01,
+        lambda_j: 0.0,
+        mu_j: 0.0,
+        delta_j: 0.0,
+    };
+    let lv_px = lewis_levy_price_strip(
+        &low_vol,
+        100.0,
+        &[100.0],
+        0.0,
+        0.0,
+        0.01,
+        OptionType::Call,
+        4096,
+    )[0];
+    let bs_lv = black_scholes_price(100.0, 100.0, 0.01, 0.01, 0.0, 0.0, true);
+    assert!(
+        (lv_px - bs_lv).abs() < 1e-6,
+        "low-vol Lewis: got {lv_px}, exact {bs_lv}"
+    );
+
+    let pure_jump = MertonJumpDiffusion {
+        sigma: 0.0,
+        lambda_j: 0.5,
+        mu_j: -0.05,
+        delta_j: 0.2,
+    };
+    let pj_lewis = lewis_levy_price_strip(
+        &pure_jump,
+        100.0,
+        &[100.0],
+        0.03,
+        0.01,
+        0.5,
+        OptionType::Call,
+        4096,
+    )[0];
+    let pj_series =
+        pure_jump.merton_series_price(100.0, 100.0, 0.03, 0.01, 0.5, OptionType::Call, 64);
+    assert!(
+        (pj_lewis - pj_series).abs() < 5e-3,
+        "pure-jump Lewis: got {pj_lewis}, series {pj_series}"
+    );
+}
+
+#[test]
+fn cgmy_tape_rollback_and_kou_vg_lane_finiteness_regressions() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_levy::{
+        CgmyFractionalFftAndPideSpec, try_evaluate_cgmy_fractional_fft_and_pide,
+        try_evaluate_cgmy_fractional_fft_and_pide_with_jets,
+    };
+
+    // 1) CGMY late-error tape rollback + TapeVar impl for CgmyCheckedScalar:
+    let _guard = TapeScope::guard();
+    let rate = TapeScope::with_active(|t| t.input(0.02));
+    let before = TapeScope::with_active(|t| t.len());
+    let bad_spec = CgmyFractionalFftAndPideSpec {
+        process: CgmyProcess {
+            sigma: TapeVar::from_f64(0.1),
+            c: TapeVar::from_f64(0.4),
+            g: TapeVar::from_f64(5.0),
+            m: TapeVar::from_f64(10.0),
+            y: TapeVar::from_f64(0.5),
+        },
+        spot: TapeVar::from_f64(100.0),
+        strikes: vec![TapeVar::from_f64(100.0)],
+        risk_free_rate: rate,
+        dividend_yield: TapeVar::from_f64(0.01),
+        expiry: TapeVar::from_f64(1.0),
+        damping_alpha: 1.5,
+        fourier_step_eta: 0.25,
+        log_strike_step_lambda: 0.05,
+        small_jump_cutoff_eps: TapeVar::from_f64(1e-300),
+    };
+    assert!(try_evaluate_cgmy_fractional_fft_and_pide(&bad_spec).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(try_evaluate_cgmy_fractional_fft_and_pide_with_jets(&bad_spec).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // Valid TapeVar call through _with_jets succeeds:
+    let good_spec = CgmyFractionalFftAndPideSpec {
+        small_jump_cutoff_eps: TapeVar::from_f64(0.05),
+        ..bad_spec
+    };
+    let good = try_evaluate_cgmy_fractional_fft_and_pide_with_jets(&good_spec).unwrap();
+    assert!(good.frft_call_prices[0].val() > 0.0);
+
+    // 2) Kou & VG reject NaN AD derivative lanes and VG rolls back tape on error:
+    let nan_dual = Dual::<1> {
+        val: 0.2,
+        d: [f64::NAN],
+    };
+    let bad_kou = KouJumpDiffusion {
+        sigma: nan_dual,
+        lambda_j: Dual::from_value(0.5),
+        p_up: Dual::from_value(0.4),
+        eta1: Dual::from_value(5.0),
+        eta2: Dual::from_value(4.0),
+    };
+    assert!(bad_kou.validate_martingale_domain().is_err());
+
+    let bad_vg = VarianceGamma {
+        sigma: nan_dual,
+        nu: Dual::from_value(0.2),
+        theta: Dual::from_value(-0.1),
+    };
+    assert!(bad_vg.validate_martingale_domain().is_err());
+
+    let before_vg = TapeScope::with_active(|t| t.len());
+    let bad_vg_tape = VarianceGamma {
+        sigma: TapeScope::with_active(|t| t.input(3.0)),
+        nu: TapeVar::from_f64(0.5),
+        theta: TapeVar::from_f64(0.0),
+    };
+    let after_input = TapeScope::with_active(|t| t.len());
+    assert!(after_input > before_vg);
+    assert!(bad_vg_tape.validate_martingale_domain().is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), after_input);
+}
+
+#[test]
+fn bates_high_skew_otm_monotonicity_and_pure_jump_merton_parity() {
+    use ql_levy::{
+        ContTankovBatesSvjPideSpec, try_evaluate_cont_tankov_bates_svj_characteristic_and_pide,
+    };
+
+    // 1) High-skew OTM call strike monotonicity (sigma_v = 2.5, rho = -0.98, K in [140, 155]):
+    for (v_lvl, lambda) in [(0.04, 0.0), (0.04, 0.25), (0.20, 0.0), (0.20, 0.25)] {
+        let mut prev_call = f64::INFINITY;
+        let mut prices = Vec::new();
+        for k_int in 140..=155 {
+            let strike = k_int as f64;
+            let spec = ContTankovBatesSvjPideSpec {
+                spot: 100.0,
+                strike,
+                maturity: 1.0,
+                risk_free_rate: 0.02,
+                dividend_yield: 0.01,
+                v0: v_lvl,
+                kappa: 1.5,
+                theta: v_lvl,
+                sigma_v: 2.5,
+                rho: -0.98,
+                jump_intensity_lambda: lambda,
+                jump_mean_mu_j: -0.05,
+                jump_std_sigma_j: 0.15,
+            };
+            let rep = try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&spec).unwrap();
+            assert!(rep.bates_svj_call_price.is_finite() && rep.bates_svj_call_price >= 0.0);
+            assert!(rep.put_call_parity_abs_error < 1e-12);
+            assert!(
+                rep.bates_svj_call_price <= prev_call + 1e-12,
+                "high-skew call monotonicity violated at K={strike} (v={v_lvl}, lambda={lambda}): prev={prev_call}, cur={}",
+                rep.bates_svj_call_price
+            );
+            prev_call = rep.bates_svj_call_price;
+            prices.push(rep.bates_svj_call_price);
+
+            // Verify AD dC/dK <= 0 and matches central finite differences.
+            type D1 = Dual<1>;
+            let c = D1::from_value;
+            let rep_ad = try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(
+                &ContTankovBatesSvjPideSpec {
+                    spot: c(100.0),
+                    strike: D1::variable(strike, 0),
+                    maturity: c(1.0),
+                    risk_free_rate: c(0.02),
+                    dividend_yield: c(0.01),
+                    v0: c(v_lvl),
+                    kappa: c(1.5),
+                    theta: c(v_lvl),
+                    sigma_v: c(2.5),
+                    rho: c(-0.98),
+                    jump_intensity_lambda: c(lambda),
+                    jump_mean_mu_j: c(-0.05),
+                    jump_std_sigma_j: c(0.15),
+                },
+            )
+            .unwrap();
+            assert!(
+                rep_ad.bates_svj_call_price.d[0] <= 1e-12,
+                "dC/dK must be <= 0 at K={strike} (v={v_lvl}, lambda={lambda}): got {}",
+                rep_ad.bates_svj_call_price.d[0]
+            );
+            if k_int == 145 || k_int == 150 {
+                let h = 1e-3;
+                let up = try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(
+                    &ContTankovBatesSvjPideSpec {
+                        strike: strike + h,
+                        ..spec
+                    },
+                )
+                .unwrap()
+                .bates_svj_call_price;
+                let dn = try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(
+                    &ContTankovBatesSvjPideSpec {
+                        strike: strike - h,
+                        ..spec
+                    },
+                )
+                .unwrap()
+                .bates_svj_call_price;
+                let fd = (up - dn) / (2.0 * h);
+                assert!(
+                    (rep_ad.bates_svj_call_price.d[0] - fd).abs() < 1e-6,
+                    "high-skew dC/dK AD vs FD at K={strike} (v={v_lvl}): ad={}, fd={fd}",
+                    rep_ad.bates_svj_call_price.d[0]
+                );
+            }
+        }
+        for w in prices.windows(3) {
+            assert!(
+                w[0] - 2.0 * w[1] + w[2] >= -1e-9,
+                "high-skew call butterfly convexity violated (v={v_lvl}, lambda={lambda}): {w:?}"
+            );
+        }
+    }
+
+    // 2) Pure-jump Bates (v0 = 0, theta = 0) parity vs MertonJumpDiffusion::try_merton_series_price:
+    for maturity in [0.25, 1.0] {
+        for strike in [85.0, 100.0, 115.0] {
+            let r = 0.03;
+            let q = 0.01;
+            let lam = 0.8;
+            let mu_j = -0.08;
+            let sig_j = 0.15;
+            let bates = try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(
+                &ContTankovBatesSvjPideSpec {
+                    spot: 100.0,
+                    strike,
+                    maturity,
+                    risk_free_rate: r,
+                    dividend_yield: q,
+                    v0: 0.0,
+                    kappa: 1.5,
+                    theta: 0.0,
+                    sigma_v: 0.4,
+                    rho: -0.6,
+                    jump_intensity_lambda: lam,
+                    jump_mean_mu_j: mu_j,
+                    jump_std_sigma_j: sig_j,
+                },
+            )
+            .unwrap();
+            let merton = MertonJumpDiffusion {
+                sigma: 0.0,
+                lambda_j: lam,
+                mu_j,
+                delta_j: sig_j,
+            };
+            let merton_call = merton
+                .try_merton_series_price(100.0, strike, r, q, maturity, OptionType::Call, 16_384)
+                .unwrap();
+            let fwd_intrinsic =
+                (100.0 * (-q * maturity).exp() - strike * (-r * maturity).exp()).max(0.0);
+            assert!(
+                (bates.bates_svj_call_price - merton_call).abs() < 1e-13,
+                "pure-jump Bates vs Merton (T={maturity}, K={strike}): bates={}, merton={merton_call}",
+                bates.bates_svj_call_price
+            );
+            assert!(
+                (bates.pure_heston_no_jump_call_price - fwd_intrinsic).abs() < 1e-14,
+                "pure-jump pure_heston_no_jump_call_price mismatch: got {}, expected {fwd_intrinsic}",
+                bates.pure_heston_no_jump_call_price
+            );
+            assert!(bates.put_call_parity_abs_error < 1e-12);
+        }
+    }
+
+    // Pure-jump Bates AD parity wrt spot and jump intensity lambda:
+    type D2 = Dual<2>;
+    let c = D2::from_value;
+    let bates_ad =
+        try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&ContTankovBatesSvjPideSpec {
+            spot: D2::variable(100.0, 0),
+            strike: c(100.0),
+            maturity: c(0.5),
+            risk_free_rate: c(0.03),
+            dividend_yield: c(0.01),
+            v0: c(0.0),
+            kappa: c(1.5),
+            theta: c(0.0),
+            sigma_v: c(0.3),
+            rho: c(-0.5),
+            jump_intensity_lambda: D2::variable(0.6, 1),
+            jump_mean_mu_j: c(-0.05),
+            jump_std_sigma_j: c(0.2),
+        })
+        .unwrap();
+    let merton_ad = MertonJumpDiffusion {
+        sigma: c(0.0),
+        lambda_j: D2::variable(0.6, 1),
+        mu_j: c(-0.05),
+        delta_j: c(0.2),
+    }
+    .try_merton_series_price(
+        D2::variable(100.0, 0),
+        c(100.0),
+        c(0.03),
+        c(0.01),
+        c(0.5),
+        OptionType::Call,
+        16_384,
+    )
+    .unwrap();
+    assert!((bates_ad.bates_svj_call_price.val - merton_ad.val).abs() < 1e-13);
+    assert!((bates_ad.bates_svj_call_price.d[0] - merton_ad.d[0]).abs() < 1e-13);
+    assert!((bates_ad.bates_svj_call_price.d[1] - merton_ad.d[1]).abs() < 1e-13);
+}

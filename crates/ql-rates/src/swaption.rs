@@ -1028,7 +1028,141 @@ impl HullWhiteBermudanTreeEngine {
         Some(self.price(m, ctx.discount_curve(d)?, ctx.forward_curve(f)?, s))
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FdHwSwaptionError {
+    #[error("non-finite PDE state or AD derivative lane in Hull-White Bermudan engine")]
+    NonFinite,
+}
+
 impl Fd1dHullWhiteBermudanEngine {
+    pub fn try_price<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
+        &self,
+        model: &ql_models::HullWhite1F<T>,
+        ois: &D,
+        fwd: &F,
+        s: &BermudanSwaption,
+    ) -> Result<T, FdHwSwaptionError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !model.a.all_lanes_finite() || !model.sigma.all_lanes_finite() {
+                return Err(FdHwSwaptionError::NonFinite);
+            }
+            let mut ex = s
+                .exercise_times
+                .iter()
+                .copied()
+                .filter(|x| *x > 0.0)
+                .collect::<Vec<_>>();
+            ex.sort_by(f64::total_cmp);
+            ex.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+            if ex.is_empty() {
+                return Ok(T::zero());
+            }
+            let nbase = self.time_steps.max(2);
+            let last_t = *ex.last().unwrap();
+            let h = last_t / nbase as f64;
+            let mut times = vec![0.0];
+            for i in 1..=nbase {
+                times.push(i as f64 * h);
+            }
+            times.extend(ex.iter().copied());
+            times.sort_by(f64::total_cmp);
+            times.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+            let nx = self.state_points.max(51) | 1;
+            let xmax = (model.sigma * hw_var(model, T::from_f64(last_t)).sqrt() * 5.5)
+                .max_val(T::from_f64(1e-4));
+            let dx = xmax * 2.0 / T::from_f64((nx - 1) as f64);
+            let xgrid = (0..nx)
+                .map(|i| -xmax + dx * T::from_f64(i as f64))
+                .collect::<Vec<_>>();
+            let msteps = times.len() - 1;
+            let dx2 = dx * dx;
+            let sig2 = model.sigma * model.sigma;
+            let half_sig2_dx2 = sig2 / (dx2 * 2.0);
+            let sig2_dx2 = sig2 / dx2;
+            let a_over_2dx = model.a / (dx * 2.0);
+            let mut values = vec![T::zero(); nx];
+            for (i, x) in xgrid.iter().enumerate() {
+                values[i] = bermudan_payoff(model, ois, fwd, s, last_t, *x);
+            }
+            if !values.iter().all(Real::all_lanes_finite) {
+                return Err(FdHwSwaptionError::NonFinite);
+            }
+            let nint = nx - 2;
+            let mut lower = vec![T::zero(); nint.saturating_sub(1)];
+            let mut diag = vec![T::zero(); nint];
+            let mut upper = vec![T::zero(); nint.saturating_sub(1)];
+            let mut rhs = vec![T::zero(); nint];
+            let mut out = vec![T::zero(); nint];
+            let mut scratch = vec![T::zero(); nint];
+            let mut new_values = vec![T::zero(); nx];
+            let mut df_next = ois.discount_factor(times[msteps]);
+            let b_next = model.b_factor(0.0, times[msteps]);
+            let mut b_next_sq = b_next * b_next;
+            for m in (0..msteps).rev() {
+                let dt_f = (times[m + 1] - times[m]).max(1e-12);
+                let dt = T::from_f64(dt_f);
+                let theta = if msteps - m <= 2 {
+                    T::one()
+                } else {
+                    T::from_f64(0.5)
+                };
+                let df_curr = ois.discount_factor(times[m]);
+                let b_curr = model.b_factor(0.0, times[m]);
+                let b_curr_sq = b_curr * b_curr;
+                let phi = -((df_next / df_curr).ln()) / dt
+                    + model.sigma * model.sigma * (b_curr_sq + b_next_sq) * 0.25;
+                let bc_low = bermudan_payoff(model, ois, fwd, s, times[m], xgrid[0]);
+                let bc_high = bermudan_payoff(model, ois, fwd, s, times[m], xgrid[nx - 1]);
+                new_values[0] = bc_low;
+                new_values[nx - 1] = bc_high;
+                for i in 1..nx - 1 {
+                    let ell = half_sig2_dx2 + a_over_2dx * xgrid[i];
+                    let upp = half_sig2_dx2 - a_over_2dx * xgrid[i];
+                    let c = -sig2_dx2 - (xgrid[i] + phi);
+                    let ii = i - 1;
+                    let a_left = -theta * dt * ell;
+                    let a_right = -theta * dt * upp;
+                    diag[ii] = T::one() - theta * dt * c;
+                    if ii > 0 {
+                        lower[ii - 1] = a_left;
+                    }
+                    if ii + 1 < nint {
+                        upper[ii] = a_right;
+                    }
+                    rhs[ii] = values[i]
+                        + (T::one() - theta)
+                            * dt
+                            * (ell * values[i - 1] + c * values[i] + upp * values[i + 1]);
+                    if ii == 0 {
+                        rhs[ii] -= a_left * bc_low;
+                    }
+                    if ii + 1 == nint {
+                        rhs[ii] -= a_right * bc_high;
+                    }
+                }
+                solve_tridiagonal(&lower, &diag, &upper, &rhs, &mut out, &mut scratch);
+                new_values[1..nx - 1].copy_from_slice(&out);
+                if ex.iter().any(|e| (times[m] - *e).abs() < 1e-10) {
+                    for i in 1..nx - 1 {
+                        new_values[i] = new_values[i]
+                            .max_val(bermudan_payoff(model, ois, fwd, s, times[m], xgrid[i]));
+                    }
+                }
+                std::mem::swap(&mut values, &mut new_values);
+                df_next = df_curr;
+                b_next_sq = b_curr_sq;
+                if !values.iter().all(Real::all_lanes_finite) {
+                    return Err(FdHwSwaptionError::NonFinite);
+                }
+            }
+            let out_val = values[nx / 2];
+            out_val
+                .all_lanes_finite()
+                .then_some(out_val)
+                .ok_or(FdHwSwaptionError::NonFinite)
+        })
+    }
+
     pub fn price<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
         &self,
         model: &ql_models::HullWhite1F<T>,
@@ -1036,113 +1170,8 @@ impl Fd1dHullWhiteBermudanEngine {
         fwd: &F,
         s: &BermudanSwaption,
     ) -> T {
-        let mut ex = s
-            .exercise_times
-            .iter()
-            .copied()
-            .filter(|x| *x > 0.0)
-            .collect::<Vec<_>>();
-        ex.sort_by(f64::total_cmp);
-        ex.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
-        if ex.is_empty() {
-            return T::zero();
-        }
-        let nbase = self.time_steps.max(2);
-        let last_t = *ex.last().unwrap();
-        let h = last_t / nbase as f64;
-        let mut times = vec![0.0];
-        for i in 1..=nbase {
-            times.push(i as f64 * h);
-        }
-        times.extend(ex.iter().copied());
-        times.sort_by(f64::total_cmp);
-        times.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
-        let nx = self.state_points.max(51) | 1;
-        let xmax = (model.sigma * hw_var(model, T::from_f64(last_t)).sqrt() * 5.5)
-            .max_val(T::from_f64(1e-4));
-        let dx = xmax * 2.0 / T::from_f64((nx - 1) as f64);
-        let xgrid = (0..nx)
-            .map(|i| -xmax + dx * T::from_f64(i as f64))
-            .collect::<Vec<_>>();
-        let msteps = times.len() - 1;
-        let dx2 = dx * dx;
-        let sig2 = model.sigma * model.sigma;
-        let half_sig2_dx2 = sig2 / (dx2 * 2.0);
-        let sig2_dx2 = sig2 / dx2;
-        let a_over_2dx = model.a / (dx * 2.0);
-        let mut values = vec![T::zero(); nx];
-        for (i, x) in xgrid.iter().enumerate() {
-            values[i] = bermudan_payoff(model, ois, fwd, s, last_t, *x);
-        }
-        let nint = nx - 2;
-        let mut lower = vec![T::zero(); nint.saturating_sub(1)];
-        let mut diag = vec![T::zero(); nint];
-        let mut upper = vec![T::zero(); nint.saturating_sub(1)];
-        let mut rhs = vec![T::zero(); nint];
-        let mut out = vec![T::zero(); nint];
-        let mut scratch = vec![T::zero(); nint];
-        let mut new_values = vec![T::zero(); nx];
-        let mut df_next = ois.discount_factor(times[msteps]);
-        let b_next = model.b_factor(0.0, times[msteps]);
-        let mut b_next_sq = b_next * b_next;
-        for m in (0..msteps).rev() {
-            let dt_f = (times[m + 1] - times[m]).max(1e-12);
-            let dt = T::from_f64(dt_f);
-            let theta = if msteps - m <= 2 {
-                T::one()
-            } else {
-                T::from_f64(0.5)
-            };
-            let df_curr = ois.discount_factor(times[m]);
-            let b_curr = model.b_factor(0.0, times[m]);
-            let b_curr_sq = b_curr * b_curr;
-            let phi = -((df_next / df_curr).ln()) / dt
-                + model.sigma * model.sigma * (b_curr_sq + b_next_sq) * 0.25;
-            let bc_low = bermudan_payoff(model, ois, fwd, s, times[m], xgrid[0]);
-            let bc_high = bermudan_payoff(model, ois, fwd, s, times[m], xgrid[nx - 1]);
-            new_values[0] = bc_low;
-            new_values[nx - 1] = bc_high;
-            for i in 1..nx - 1 {
-                let ell = half_sig2_dx2 + a_over_2dx * xgrid[i];
-                let upp = half_sig2_dx2 - a_over_2dx * xgrid[i];
-                let c = -sig2_dx2 - (xgrid[i] + phi);
-                let ii = i - 1;
-                let a_left = -theta * dt * ell;
-                let a_right = -theta * dt * upp;
-                diag[ii] = T::one() - theta * dt * c;
-                if ii > 0 {
-                    lower[ii - 1] = a_left;
-                }
-                if ii + 1 < nint {
-                    upper[ii] = a_right;
-                }
-                rhs[ii] = values[i]
-                    + (T::one() - theta)
-                        * dt
-                        * (ell * values[i - 1] + c * values[i] + upp * values[i + 1]);
-                if ii == 0 {
-                    rhs[ii] -= a_left * bc_low;
-                }
-                if ii + 1 == nint {
-                    rhs[ii] -= a_right * bc_high;
-                }
-            }
-            solve_tridiagonal(&lower, &diag, &upper, &rhs, &mut out, &mut scratch);
-            new_values[1..nx - 1].copy_from_slice(&out);
-            if ex.iter().any(|e| (times[m] - *e).abs() < 1e-10) {
-                for i in 1..nx - 1 {
-                    new_values[i] = new_values[i]
-                        .max_val(bermudan_payoff(model, ois, fwd, s, times[m], xgrid[i]));
-                }
-            }
-            std::mem::swap(&mut values, &mut new_values);
-            df_next = df_curr;
-            b_next_sq = b_curr_sq;
-            if values.iter().any(|z| !z.val().is_finite()) {
-                return T::zero();
-            }
-        }
-        values[nx / 2]
+        self.try_price(model, ois, fwd, s)
+            .unwrap_or_else(|_| T::from_f64(f64::NAN))
     }
     pub fn price_single_curve<T: Real, C: YieldTermStructure<T>>(
         &self,

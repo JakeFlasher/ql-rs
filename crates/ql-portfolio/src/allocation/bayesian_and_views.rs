@@ -1,7 +1,7 @@
 //! Black-Litterman, entropy pooling, ambiguity aversion, and Bayesian asset-pricing priors.
 
 use super::markowitz_and_risk_budgeting::{AllocationError, invm, solve_linear_generic};
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlackLittermanSpec<T: Real> {
@@ -63,120 +63,131 @@ pub fn implied_equilibrium_returns<T: Real>(
 pub fn try_black_litterman_posterior<T: Real>(
     s: &BlackLittermanSpec<T>,
 ) -> Result<BlackLittermanPosterior<T>, AllocationError> {
-    let n = s.covariance.len();
-    let k = s.view_returns.len();
-    if n == 0
-        || s.market_weights.len() != n
-        || s.covariance.iter().any(|r| r.len() != n)
-        || s.view_matrix.len() != k
-        || s.view_matrix.iter().any(|r| r.len() != n)
-        || s.omega.len() != k
-        || s.omega.iter().any(|r| r.len() != k)
-        || !s.risk_aversion.val().is_finite()
-        || s.risk_aversion.val() <= 0.0
-        || !s.tau.val().is_finite()
-        || s.tau.val() < 0.0
-        || s.market_weights.iter().any(|x| !x.val().is_finite())
-        || s.covariance
-            .iter()
-            .flat_map(|r| r.iter())
-            .any(|x| !x.val().is_finite())
-        || s.view_matrix
-            .iter()
-            .flat_map(|r| r.iter())
-            .chain(s.view_returns.iter())
-            .chain(s.omega.iter().flat_map(|r| r.iter()))
-            .any(|x| !x.val().is_finite())
-    {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    let pi = implied_equilibrium_returns(&s.covariance, &s.market_weights, s.risk_aversion);
-    if k == 0 {
-        return Ok(BlackLittermanPosterior {
-            expected_returns: pi.clone(),
-            covariance: s.covariance.clone(),
-            weights: s.market_weights.clone(),
-        });
-    }
-    let tau_cov = s
-        .covariance
-        .iter()
-        .map(|row| row.iter().map(|x| *x * s.tau).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
-    let mut tau_cov_pt = vec![vec![T::zero(); k]; n];
-    for i in 0..n {
-        for a in 0..k {
-            tau_cov_pt[i][a] = (0..n)
-                .map(|b| tau_cov[i][b] * s.view_matrix[a][b])
-                .fold(T::zero(), |x, y| x + y);
+    TapeScope::rollback_on_err(|| {
+        let n = s.covariance.len();
+        let k = s.view_returns.len();
+        if n == 0
+            || s.market_weights.len() != n
+            || s.covariance.iter().any(|r| r.len() != n)
+            || s.view_matrix.len() != k
+            || s.view_matrix.iter().any(|r| r.len() != n)
+            || s.omega.len() != k
+            || s.omega.iter().any(|r| r.len() != k)
+            || !s.risk_aversion.all_lanes_finite()
+            || s.risk_aversion.val() <= 0.0
+            || !s.tau.all_lanes_finite()
+            || s.tau.val() < 0.0
+            || s.market_weights.iter().any(|x| !x.all_lanes_finite())
+            || s.covariance
+                .iter()
+                .flat_map(|r| r.iter())
+                .any(|x| !x.all_lanes_finite())
+            || s.view_matrix
+                .iter()
+                .flat_map(|r| r.iter())
+                .chain(s.view_returns.iter())
+                .chain(s.omega.iter().flat_map(|r| r.iter()))
+                .any(|x| !x.all_lanes_finite())
+        {
+            return Err(AllocationError::InvalidDimensions);
         }
-    }
-    let mut middle = vec![vec![T::zero(); k]; k];
-    for i in 0..k {
-        for j in 0..k {
-            middle[i][j] = s.omega[i][j]
-                + (0..n)
-                    .map(|a| s.view_matrix[i][a] * tau_cov_pt[a][j])
+        let pi = implied_equilibrium_returns(&s.covariance, &s.market_weights, s.risk_aversion);
+        if k == 0 {
+            if pi.iter().any(|x| !x.all_lanes_finite()) {
+                return Err(AllocationError::SingularCovariance);
+            }
+            return Ok(BlackLittermanPosterior {
+                expected_returns: pi.clone(),
+                covariance: s.covariance.clone(),
+                weights: s.market_weights.clone(),
+            });
+        }
+        let tau_cov = s
+            .covariance
+            .iter()
+            .map(|row| row.iter().map(|x| *x * s.tau).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let mut tau_cov_pt = vec![vec![T::zero(); k]; n];
+        for i in 0..n {
+            for a in 0..k {
+                tau_cov_pt[i][a] = (0..n)
+                    .map(|b| tau_cov[i][b] * s.view_matrix[a][b])
                     .fold(T::zero(), |x, y| x + y);
+            }
         }
-    }
-    let mut rhs_y = vec![vec![T::zero(); n]; k];
-    for i in 0..k {
-        for j in 0..n {
-            rhs_y[i][j] = (0..n)
-                .map(|a| s.view_matrix[i][a] * tau_cov[a][j])
-                .fold(T::zero(), |x, y| x + y);
-        }
-    }
-    let mut ymat = vec![vec![T::zero(); n]; k];
-    for j in 0..n {
-        let rhs = (0..k).map(|i| rhs_y[i][j]).collect::<Vec<_>>();
-        let sol = solve_linear_generic(&middle, &rhs)?;
+        let mut middle = vec![vec![T::zero(); k]; k];
         for i in 0..k {
-            ymat[i][j] = sol[i];
+            for j in 0..k {
+                middle[i][j] = s.omega[i][j]
+                    + (0..n)
+                        .map(|a| s.view_matrix[i][a] * tau_cov_pt[a][j])
+                        .fold(T::zero(), |x, y| x + y);
+            }
         }
-    }
-    let rhs_v = (0..k)
-        .map(|i| {
-            s.view_returns[i]
-                - (0..n)
-                    .map(|j| s.view_matrix[i][j] * pi[j])
-                    .fold(T::zero(), |x, y| x + y)
-        })
-        .collect::<Vec<_>>();
-    let v = solve_linear_generic(&middle, &rhs_v)?;
-    let mu = (0..n)
-        .map(|i| {
-            pi[i]
-                + (0..k)
-                    .map(|a| tau_cov_pt[i][a] * v[a])
-                    .fold(T::zero(), |x, y| x + y)
-        })
-        .collect::<Vec<_>>();
-    let mut post_cov = vec![vec![T::zero(); n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            post_cov[i][j] = s.covariance[i][j] + tau_cov[i][j]
-                - (0..k)
-                    .map(|a| tau_cov_pt[i][a] * ymat[a][j])
+        let mut rhs_y = vec![vec![T::zero(); n]; k];
+        for i in 0..k {
+            for j in 0..n {
+                rhs_y[i][j] = (0..n)
+                    .map(|a| s.view_matrix[i][a] * tau_cov[a][j])
                     .fold(T::zero(), |x, y| x + y);
+            }
         }
-    }
-    let weighted = s
-        .covariance
-        .iter()
-        .map(|row| row.iter().map(|x| *x * s.risk_aversion).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
-    let raw = solve_linear_generic(&weighted, &mu)?;
-    let z = raw.iter().fold(T::zero(), |a, x| a + *x);
-    if !z.val().is_finite() || z.val().abs() <= 1e-14 {
-        return Err(AllocationError::SingularCovariance);
-    }
-    let w = raw.iter().map(|x| *x / z).collect::<Vec<_>>();
-    Ok(BlackLittermanPosterior {
-        expected_returns: mu,
-        covariance: post_cov,
-        weights: w,
+        let mut ymat = vec![vec![T::zero(); n]; k];
+        for j in 0..n {
+            let rhs = (0..k).map(|i| rhs_y[i][j]).collect::<Vec<_>>();
+            let sol = solve_linear_generic(&middle, &rhs)?;
+            for i in 0..k {
+                ymat[i][j] = sol[i];
+            }
+        }
+        let rhs_v = (0..k)
+            .map(|i| {
+                s.view_returns[i]
+                    - (0..n)
+                        .map(|j| s.view_matrix[i][j] * pi[j])
+                        .fold(T::zero(), |x, y| x + y)
+            })
+            .collect::<Vec<_>>();
+        let v = solve_linear_generic(&middle, &rhs_v)?;
+        let mu = (0..n)
+            .map(|i| {
+                pi[i]
+                    + (0..k)
+                        .map(|a| tau_cov_pt[i][a] * v[a])
+                        .fold(T::zero(), |x, y| x + y)
+            })
+            .collect::<Vec<_>>();
+        let mut post_cov = vec![vec![T::zero(); n]; n];
+        for i in 0..n {
+            for j in 0..n {
+                post_cov[i][j] = s.covariance[i][j] + tau_cov[i][j]
+                    - (0..k)
+                        .map(|a| tau_cov_pt[i][a] * ymat[a][j])
+                        .fold(T::zero(), |x, y| x + y);
+            }
+        }
+        let weighted = s
+            .covariance
+            .iter()
+            .map(|row| row.iter().map(|x| *x * s.risk_aversion).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let raw = solve_linear_generic(&weighted, &mu)?;
+        let z = raw.iter().fold(T::zero(), |a, x| a + *x);
+        if !z.all_lanes_finite() || z.val().abs() <= 1e-14 {
+            return Err(AllocationError::SingularCovariance);
+        }
+        let w = raw.iter().map(|x| *x / z).collect::<Vec<_>>();
+        if mu.iter().any(|x| !x.all_lanes_finite())
+            || post_cov.iter().flatten().any(|x| !x.all_lanes_finite())
+            || w.iter().any(|x| !x.all_lanes_finite())
+        {
+            return Err(AllocationError::SingularCovariance);
+        }
+        Ok(BlackLittermanPosterior {
+            expected_returns: mu,
+            covariance: post_cov,
+            weights: w,
+        })
     })
 }
 
@@ -198,109 +209,120 @@ pub struct IdzorekBlackLittermanSpec<T: Real = f64> {
 pub fn try_idzorek_black_litterman_posterior<T: Real>(
     s: &IdzorekBlackLittermanSpec<T>,
 ) -> Result<BlackLittermanPosterior<T>, AllocationError> {
-    let n = s.covariance.len();
-    let k = s.view_returns.len();
-    if n == 0
-        || s.market_weights.len() != n
-        || s.market_weights.iter().any(|x| !x.val().is_finite())
-        || s.covariance
-            .iter()
-            .any(|r| r.len() != n || r.iter().any(|x| !x.val().is_finite()))
-        || s.view_matrix.len() != k
-        || s.view_matrix
-            .iter()
-            .any(|r| r.len() != n || r.iter().any(|x| !x.val().is_finite()))
-        || s.view_returns.iter().any(|x| !x.val().is_finite())
-        || s.view_confidences.len() != k
-        || s.view_confidences.iter().any(|x| !x.val().is_finite())
-        || !s.risk_aversion.val().is_finite()
-        || s.risk_aversion.val() <= 0.0
-        || !s.tau.val().is_finite()
-        || s.tau.val() <= 0.0
-    {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    let pi = implied_equilibrium_returns(&s.covariance, &s.market_weights, s.risk_aversion);
-    if k == 0 {
-        return Ok(BlackLittermanPosterior {
-            expected_returns: pi,
-            covariance: s.covariance.clone(),
-            weights: s.market_weights.clone(),
-        });
-    }
+    TapeScope::rollback_on_err(|| {
+        let n = s.covariance.len();
+        let k = s.view_returns.len();
+        if n == 0
+            || s.market_weights.len() != n
+            || s.market_weights.iter().any(|x| !x.all_lanes_finite())
+            || s.covariance
+                .iter()
+                .any(|r| r.len() != n || r.iter().any(|x| !x.all_lanes_finite()))
+            || s.view_matrix.len() != k
+            || s.view_matrix
+                .iter()
+                .any(|r| r.len() != n || r.iter().any(|x| !x.all_lanes_finite()))
+            || s.view_returns.iter().any(|x| !x.all_lanes_finite())
+            || s.view_confidences.len() != k
+            || s.view_confidences.iter().any(|x| !x.all_lanes_finite())
+            || !s.risk_aversion.all_lanes_finite()
+            || s.risk_aversion.val() <= 0.0
+            || !s.tau.all_lanes_finite()
+            || s.tau.val() <= 0.0
+        {
+            return Err(AllocationError::InvalidDimensions);
+        }
+        let pi = implied_equilibrium_returns(&s.covariance, &s.market_weights, s.risk_aversion);
+        if k == 0 {
+            if pi.iter().any(|x| !x.all_lanes_finite()) {
+                return Err(AllocationError::SingularCovariance);
+            }
+            return Ok(BlackLittermanPosterior {
+                expected_returns: pi,
+                covariance: s.covariance.clone(),
+                weights: s.market_weights.clone(),
+            });
+        }
 
-    let mut p_sigma = vec![vec![T::zero(); n]; k];
-    for i in 0..k {
-        for j in 0..n {
-            for a in 0..n {
-                p_sigma[i][j] += s.view_matrix[i][a] * s.covariance[a][j];
+        let mut p_sigma = vec![vec![T::zero(); n]; k];
+        for i in 0..k {
+            for j in 0..n {
+                for a in 0..n {
+                    p_sigma[i][j] += s.view_matrix[i][a] * s.covariance[a][j];
+                }
             }
         }
-    }
-    let mut p_sigma_pt = vec![vec![T::zero(); k]; k];
-    for i in 0..k {
-        for j in i..k {
-            for a in 0..n {
-                p_sigma_pt[i][j] += p_sigma[i][a] * s.view_matrix[j][a];
+        let mut p_sigma_pt = vec![vec![T::zero(); k]; k];
+        for i in 0..k {
+            for j in i..k {
+                for a in 0..n {
+                    p_sigma_pt[i][j] += p_sigma[i][a] * s.view_matrix[j][a];
+                }
+                p_sigma_pt[j][i] = p_sigma_pt[i][j];
             }
-            p_sigma_pt[j][i] = p_sigma_pt[i][j];
         }
-    }
 
-    let mut m_c = vec![vec![T::zero(); k]; k];
-    let mut rhs_v = vec![T::zero(); k];
-    let c_clamped: Vec<T> = (0..k)
-        .map(|i| s.view_confidences[i].max_val(T::zero()).min_val(T::one()))
-        .collect();
-    for i in 0..k {
-        let c_i = c_clamped[i];
-        let one_minus_c = T::one() - c_i;
-        for j in 0..k {
-            m_c[i][j] = c_i * p_sigma_pt[i][j];
+        let mut m_c = vec![vec![T::zero(); k]; k];
+        let mut rhs_v = vec![T::zero(); k];
+        let c_clamped: Vec<T> = (0..k)
+            .map(|i| s.view_confidences[i].max_val(T::zero()).min_val(T::one()))
+            .collect();
+        for i in 0..k {
+            let c_i = c_clamped[i];
+            let one_minus_c = T::one() - c_i;
+            for j in 0..k {
+                m_c[i][j] = c_i * p_sigma_pt[i][j];
+            }
+            m_c[i][i] += one_minus_c * p_sigma_pt[i][i].max_val(T::from_f64(1e-14));
+            let mut p_pi = T::zero();
+            for a in 0..n {
+                p_pi += s.view_matrix[i][a] * pi[a];
+            }
+            rhs_v[i] = c_i * (s.view_returns[i] - p_pi);
         }
-        m_c[i][i] += one_minus_c * p_sigma_pt[i][i].max_val(T::from_f64(1e-14));
-        let mut p_pi = T::zero();
+
+        let v = solve_linear_generic(&m_c, &rhs_v)?;
+        let mut mu = pi;
         for a in 0..n {
-            p_pi += s.view_matrix[i][a] * pi[a];
-        }
-        rhs_v[i] = c_i * (s.view_returns[i] - p_pi);
-    }
-
-    let v = solve_linear_generic(&m_c, &rhs_v)?;
-    let mut mu = pi;
-    for a in 0..n {
-        for i in 0..k {
-            mu[a] += p_sigma[i][a] * v[i];
-        }
-    }
-
-    let mut y_mat = vec![vec![T::zero(); n]; k];
-    for j in 0..n {
-        let col_rhs: Vec<T> = (0..k).map(|i| c_clamped[i] * p_sigma[i][j]).collect();
-        let sol = solve_linear_generic(&m_c, &col_rhs)?;
-        for i in 0..k {
-            y_mat[i][j] = sol[i];
-        }
-    }
-
-    let mut post_cov = vec![vec![T::zero(); n]; n];
-    for a in 0..n {
-        for b in a..n {
-            let mut red = T::zero();
             for i in 0..k {
-                red += p_sigma[i][a] * y_mat[i][b];
+                mu[a] += p_sigma[i][a] * v[i];
             }
-            post_cov[a][b] = s.covariance[a][b] * (T::one() + s.tau) - s.tau * red;
-            post_cov[b][a] = post_cov[a][b];
         }
-    }
 
-    let raw_w = solve_linear_generic(&s.covariance, &mu)?;
-    let weights: Vec<T> = raw_w.into_iter().map(|w| w / s.risk_aversion).collect();
-    Ok(BlackLittermanPosterior {
-        expected_returns: mu,
-        covariance: post_cov,
-        weights,
+        let mut y_mat = vec![vec![T::zero(); n]; k];
+        for j in 0..n {
+            let col_rhs: Vec<T> = (0..k).map(|i| c_clamped[i] * p_sigma[i][j]).collect();
+            let sol = solve_linear_generic(&m_c, &col_rhs)?;
+            for i in 0..k {
+                y_mat[i][j] = sol[i];
+            }
+        }
+
+        let mut post_cov = vec![vec![T::zero(); n]; n];
+        for a in 0..n {
+            for b in a..n {
+                let mut red = T::zero();
+                for i in 0..k {
+                    red += p_sigma[i][a] * y_mat[i][b];
+                }
+                post_cov[a][b] = s.covariance[a][b] * (T::one() + s.tau) - s.tau * red;
+                post_cov[b][a] = post_cov[a][b];
+            }
+        }
+
+        let raw_w = solve_linear_generic(&s.covariance, &mu)?;
+        let weights: Vec<T> = raw_w.into_iter().map(|w| w / s.risk_aversion).collect();
+        if mu.iter().any(|x| !x.all_lanes_finite())
+            || post_cov.iter().flatten().any(|x| !x.all_lanes_finite())
+            || weights.iter().any(|x| !x.all_lanes_finite())
+        {
+            return Err(AllocationError::SingularCovariance);
+        }
+        Ok(BlackLittermanPosterior {
+            expected_returns: mu,
+            covariance: post_cov,
+            weights,
+        })
     })
 }
 
@@ -627,197 +649,335 @@ pub struct EntropyPoolingResult<T: Real> {
 pub fn try_entropy_pooling_posterior<T: Real>(
     s: &EntropyPoolingSpec<T>,
 ) -> Result<EntropyPoolingResult<T>, AllocationError> {
-    let n = s.prior_probs.len();
-    let k = s.view_matrix.len();
-    if n == 0
-        || s.scenario_returns.len() != n
-        || s.scenario_returns[0].is_empty()
-        || s.scenario_returns.iter().any(|r| {
-            r.len() != s.scenario_returns[0].len() || r.iter().any(|x| !x.val().is_finite())
-        })
-        || s.prior_probs
-            .iter()
-            .any(|x| !x.val().is_finite() || x.val() <= 0.0)
-        || s.view_matrix
-            .iter()
-            .any(|r| r.len() != n || r.iter().any(|x| !x.val().is_finite()))
-        || s.view_targets.len() != k
-        || s.view_targets.iter().any(|x| !x.val().is_finite())
-        || !s.risk_aversion.val().is_finite()
-        || s.risk_aversion.val() <= 0.0
-    {
-        return Err(AllocationError::InvalidDimensions);
-    }
+    TapeScope::rollback_on_err(|| {
+        let n = s.prior_probs.len();
+        let k = s.view_matrix.len();
+        if n == 0
+            || s.scenario_returns.len() != n
+            || s.scenario_returns[0].is_empty()
+            || s.scenario_returns.iter().any(|r| {
+                r.len() != s.scenario_returns[0].len() || r.iter().any(|x| !x.all_lanes_finite())
+            })
+            || s.prior_probs
+                .iter()
+                .any(|x| !x.all_lanes_finite() || x.val() <= 0.0)
+            || s.view_matrix
+                .iter()
+                .any(|r| r.len() != n || r.iter().any(|x| !x.all_lanes_finite()))
+            || s.view_targets.len() != k
+            || s.view_targets.iter().any(|x| !x.all_lanes_finite())
+            || !s.risk_aversion.all_lanes_finite()
+            || s.risk_aversion.val() <= 0.0
+        {
+            return Err(AllocationError::InvalidDimensions);
+        }
 
-    // 1. Primal f64 Newton solve for Lagrange multipliers \lambda^*
-    let mut lam_f64 = vec![0.0_f64; k];
-    if k > 0 {
-        let mut logits = vec![0.0_f64; n];
-        let mut p_f64 = vec![0.0_f64; n];
-        let mut g = vec![0.0_f64; k];
-        let mut h = vec![vec![0.0_f64; k]; k];
-        let mut mu = vec![0.0_f64; k];
-        let mut rhs = vec![0.0_f64; k];
-        for _ in 0..2 {
-            logits.fill(0.0);
+        let p0_sum_f64: f64 = s.prior_probs.iter().map(|x| x.val()).sum();
+        if !p0_sum_f64.is_finite() || p0_sum_f64 <= 0.0 {
+            return Err(AllocationError::InvalidDimensions);
+        }
+        let p0_f64: Vec<f64> = s.prior_probs.iter().map(|x| x.val() / p0_sum_f64).collect();
+        let v_f64: Vec<Vec<f64>> = s
+            .view_matrix
+            .iter()
+            .map(|row| row.iter().map(|x| x.val()).collect())
+            .collect();
+        let targets_f64: Vec<f64> = s.view_targets.iter().map(|x| x.val()).collect();
+
+        // 1. Primal f64 damped Newton + backtracking line search on the convex dual objective
+        //    Phi(lambda) = ln(sum_i p0_i * exp((lambda^T V)_i)) - lambda^T v_bar.
+        let mut lam_f64 = vec![0.0_f64; k];
+        if k > 0 {
+            let mut logits = vec![0.0_f64; n];
+            let mut p_f64 = vec![0.0_f64; n];
+            let mut mu = vec![0.0_f64; k];
+            let mut g = vec![0.0_f64; k];
+            let mut h_raw = vec![vec![0.0_f64; k]; k];
+            let mut h_reg = vec![vec![0.0_f64; k]; k];
+            let mut rhs = vec![0.0_f64; k];
+            let mut trial_lam = vec![0.0_f64; k];
+
+            let eval_dual_state = |lam_vec: &[f64],
+                                   logits_buf: &mut [f64],
+                                   p_buf: &mut [f64],
+                                   mu_buf: &mut [f64],
+                                   g_buf: &mut [f64]|
+             -> Option<f64> {
+                logits_buf.fill(0.0);
+                for i in 0..n {
+                    let mut s_val = 0.0_f64;
+                    for j in 0..k {
+                        s_val += lam_vec[j] * v_f64[j][i];
+                    }
+                    if !s_val.is_finite() {
+                        return None;
+                    }
+                    logits_buf[i] = s_val;
+                }
+                let mx = logits_buf.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let mut z = 0.0_f64;
+                for i in 0..n {
+                    let wi = p0_f64[i] * (logits_buf[i] - mx).exp();
+                    p_buf[i] = wi;
+                    z += wi;
+                }
+                if !z.is_finite() || z <= 0.0 {
+                    return None;
+                }
+                for x in p_buf.iter_mut() {
+                    *x /= z;
+                }
+                for j in 0..k {
+                    let mut m_j = 0.0_f64;
+                    for i in 0..n {
+                        m_j += p_buf[i] * v_f64[j][i];
+                    }
+                    mu_buf[j] = m_j;
+                    g_buf[j] = m_j - targets_f64[j];
+                }
+                let dot: f64 = lam_vec.iter().zip(&targets_f64).map(|(l, t)| l * t).sum();
+                let phi = mx + z.ln() - dot;
+                phi.is_finite().then_some(phi)
+            };
+
+            let eval_dual_obj = |lam_vec: &[f64]| -> Option<f64> {
+                let mut mx = f64::NEG_INFINITY;
+                let mut tmp = vec![0.0_f64; n];
+                for i in 0..n {
+                    let mut s_val = 0.0_f64;
+                    for j in 0..k {
+                        s_val += lam_vec[j] * v_f64[j][i];
+                    }
+                    if !s_val.is_finite() {
+                        return None;
+                    }
+                    tmp[i] = s_val;
+                    if s_val > mx {
+                        mx = s_val;
+                    }
+                }
+                let mut z = 0.0_f64;
+                for i in 0..n {
+                    z += p0_f64[i] * (tmp[i] - mx).exp();
+                }
+                if !z.is_finite() || z <= 0.0 {
+                    return None;
+                }
+                let dot: f64 = lam_vec.iter().zip(&targets_f64).map(|(l, t)| l * t).sum();
+                let phi = mx + z.ln() - dot;
+                phi.is_finite().then_some(phi)
+            };
+
+            for _ in 0..128 {
+                let Some(phi) = eval_dual_state(&lam_f64, &mut logits, &mut p_f64, &mut mu, &mut g)
+                else {
+                    return Err(AllocationError::InfeasibleBounds);
+                };
+                if (0..k).all(|j| g[j].abs() <= 1e-12 * (1.0 + targets_f64[j].abs())) {
+                    break;
+                }
+                for row in &mut h_raw {
+                    row.fill(0.0);
+                }
+                let mut trace_h = 0.0_f64;
+                for a in 0..k {
+                    for b in a..k {
+                        let mut value = 0.0_f64;
+                        for i in 0..n {
+                            value += p_f64[i] * (v_f64[a][i] - mu[a]) * (v_f64[b][i] - mu[b]);
+                        }
+                        h_raw[a][b] = value;
+                        h_raw[b][a] = value;
+                    }
+                    trace_h += h_raw[a][a];
+                }
+                for (slot, &value) in rhs.iter_mut().zip(&g) {
+                    *slot = -value;
+                }
+                let reg_scale = (trace_h / k as f64).max(1e-12);
+                let mut chosen_step: Option<(Vec<f64>, f64)> = None;
+                for mult in [0.0_f64, 1e-14, 1e-11, 1e-8, 1e-5, 1e-2] {
+                    for a in 0..k {
+                        h_reg[a].copy_from_slice(&h_raw[a]);
+                        h_reg[a][a] += mult * reg_scale;
+                    }
+                    if let Ok(cand) = solve_linear_generic(&h_reg, &rhs) {
+                        let g_dot_d: f64 = g.iter().zip(&cand).map(|(gi, di)| gi * di).sum();
+                        if g_dot_d.is_finite() && g_dot_d < 0.0 {
+                            chosen_step = Some((cand, g_dot_d));
+                            break;
+                        }
+                    }
+                }
+                let Some((step, g_dot_d)) = chosen_step else {
+                    break;
+                };
+                let mut alpha = 1.0_f64;
+                let mut accepted = false;
+                for _ in 0..48 {
+                    for j in 0..k {
+                        trial_lam[j] = lam_f64[j] + alpha * step[j];
+                    }
+                    if let Some(trial_phi) = eval_dual_obj(&trial_lam)
+                        && trial_phi <= phi + 1e-4 * alpha * g_dot_d
+                    {
+                        lam_f64.copy_from_slice(&trial_lam);
+                        accepted = true;
+                        break;
+                    }
+                    alpha *= 0.5;
+                }
+                if !accepted {
+                    break;
+                }
+            }
+
+            // Certify primal view feasibility / convergence before AD lift.
+            let Some(_) = eval_dual_state(&lam_f64, &mut logits, &mut p_f64, &mut mu, &mut g)
+            else {
+                return Err(AllocationError::InfeasibleBounds);
+            };
+            if (0..k)
+                .any(|j| !g[j].is_finite() || g[j].abs() > 1e-10 * (1.0 + targets_f64[j].abs()))
+            {
+                return Err(AllocationError::InfeasibleBounds);
+            }
+        }
+
+        // 2. Lift lambda* into T: Real via 2 full generic Newton-IFT steps so 1st- and 2nd-order
+        //    derivatives are exact.
+        let p0_sum_t = s.prior_probs.iter().copied().fold(T::zero(), |a, x| a + x);
+        let p0_t: Vec<T> = s.prior_probs.iter().map(|&x| x / p0_sum_t).collect();
+        let mut lam: Vec<T> = lam_f64.into_iter().map(T::from_f64).collect();
+        let mut p = vec![T::zero(); n];
+        let mut logits = vec![T::zero(); n];
+        let mut g = vec![T::zero(); k];
+        let mut mu = vec![T::zero(); k];
+        let mut h = vec![vec![T::zero(); k]; k];
+        let mut rhs = vec![T::zero(); k];
+
+        let eval_posterior_t = |lam_vec: &[T],
+                                logits_buf: &mut [T],
+                                p_buf: &mut [T]|
+         -> Result<(f64, T), AllocationError> {
+            logits_buf.fill(T::zero());
             for i in 0..n {
                 for j in 0..k {
-                    logits[i] += lam_f64[j] * s.view_matrix[j][i].val();
+                    logits_buf[i] += lam_vec[j] * s.view_matrix[j][i];
                 }
             }
-            let mx = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            p_f64.fill(0.0);
-            let mut z = 0.0_f64;
+            let mx = logits_buf
+                .iter()
+                .map(|x| x.val())
+                .fold(f64::NEG_INFINITY, f64::max);
+            if !mx.is_finite() {
+                return Err(AllocationError::SingularCovariance);
+            }
+            let mut z = T::zero();
             for i in 0..n {
-                p_f64[i] = s.prior_probs[i].val() * (logits[i] - mx).exp();
-                z += p_f64[i];
+                p_buf[i] = p0_t[i] * (logits_buf[i] - mx).exp();
+                z += p_buf[i];
             }
-            for x in &mut p_f64 {
-                *x /= z.max(1e-16);
+            if !z.all_lanes_finite() || z.val() <= 0.0 {
+                return Err(AllocationError::SingularCovariance);
             }
-            mu.fill(0.0);
-            for j in 0..k {
-                for i in 0..n {
-                    mu[j] += p_f64[i] * s.view_matrix[j][i].val();
-                }
-                g[j] = mu[j] - s.view_targets[j].val();
+            for x in p_buf.iter_mut() {
+                *x /= z;
             }
-            if g.iter().all(|x| x.abs() < 1e-13) {
-                break;
-            }
-            for row in &mut h {
-                row.fill(0.0);
-            }
-            for a in 0..k {
-                for b in a..k {
-                    let mut value = 0.0_f64;
-                    for i in 0..n {
-                        value += p_f64[i]
-                            * (s.view_matrix[a][i].val() - mu[a])
-                            * (s.view_matrix[b][i].val() - mu[b]);
-                    }
-                    if a == b {
-                        value += 1e-10;
-                    }
-                    h[a][b] = value;
-                    h[b][a] = value;
-                }
-            }
-            for (slot, &value) in rhs.iter_mut().zip(&g) {
-                *slot = -value;
-            }
-            let step = solve_linear_generic(&h, &rhs)?;
-            for j in 0..k {
-                lam_f64[j] += step[j];
-            }
-        }
-    }
+            Ok((mx, z))
+        };
 
-    // 2. Lift \lambda^* into T: Real via 2 generic Newton IFT polish steps
-    let mut lam: Vec<T> = lam_f64.into_iter().map(T::from_f64).collect();
-    let mut p = vec![T::zero(); n];
-    let mut logits = vec![T::zero(); n];
-    let mut g = vec![T::zero(); k];
-    let mut mu = vec![T::zero(); k];
-    let mut h = vec![vec![T::zero(); k]; k];
-    let mut rhs = vec![T::zero(); k];
-    for _ in 0..12 {
-        logits.fill(T::zero());
-        for i in 0..n {
-            for j in 0..k {
-                logits[i] += lam[j] * s.view_matrix[j][i];
-            }
-        }
-        let mx = logits
-            .iter()
-            .map(|x| x.val())
-            .fold(f64::NEG_INFINITY, f64::max);
-        let mut z = T::zero();
-        for i in 0..n {
-            p[i] = s.prior_probs[i] * (logits[i] - mx).exp();
-            z += p[i];
-        }
-        for x in &mut p {
-            *x /= z.max_val(T::from_f64(1e-16));
-        }
         if k > 0 {
-            g.fill(T::zero());
-            mu.fill(T::zero());
-            for j in 0..k {
-                for i in 0..n {
-                    mu[j] += p[i] * s.view_matrix[j][i];
-                }
-                g[j] = mu[j] - s.view_targets[j];
-            }
-            for row in &mut h {
-                row.fill(T::zero());
-            }
-            for a in 0..k {
-                for b in a..k {
-                    let mut value = T::zero();
+            for _ in 0..2 {
+                let _ = eval_posterior_t(&lam, &mut logits, &mut p)?;
+                g.fill(T::zero());
+                mu.fill(T::zero());
+                for j in 0..k {
                     for i in 0..n {
-                        value +=
-                            p[i] * (s.view_matrix[a][i] - mu[a]) * (s.view_matrix[b][i] - mu[b]);
+                        mu[j] += p[i] * s.view_matrix[j][i];
                     }
-                    if a == b {
-                        value += T::from_f64(1e-10);
+                    g[j] = mu[j] - s.view_targets[j];
+                }
+                for row in &mut h {
+                    row.fill(T::zero());
+                }
+                for a in 0..k {
+                    for b in a..k {
+                        let mut value = T::zero();
+                        for i in 0..n {
+                            value += p[i]
+                                * (s.view_matrix[a][i] - mu[a])
+                                * (s.view_matrix[b][i] - mu[b]);
+                        }
+                        h[a][b] = value;
+                        h[b][a] = value;
                     }
-                    h[a][b] = value;
-                    h[b][a] = value;
+                }
+                for (slot, &value) in rhs.iter_mut().zip(&g) {
+                    *slot = -value;
+                }
+                let step = solve_linear_generic(&h, &rhs)?;
+                for j in 0..k {
+                    lam[j] += step[j];
                 }
             }
-            for (slot, &value) in rhs.iter_mut().zip(&g) {
-                *slot = -value;
-            }
-            let step = solve_linear_generic(&h, &rhs)?;
-            for j in 0..k {
-                lam[j] += step[j];
-            }
         }
-    }
+        let (mx, z) = eval_posterior_t(&lam, &mut logits, &mut p)?;
 
-    let m = s.scenario_returns[0].len();
-    let mut mean = vec![T::zero(); m];
-    for i in 0..n {
-        for j in 0..m {
-            mean[j] += p[i] * s.scenario_returns[i][j];
-        }
-    }
-    let mut cov = vec![vec![T::zero(); m]; m];
-    let mut reg_cov = vec![vec![T::zero(); m]; m];
-    for i in 0..n {
-        for a in 0..m {
-            for b in 0..m {
-                let term = p[i]
-                    * (s.scenario_returns[i][a] - mean[a])
-                    * (s.scenario_returns[i][b] - mean[b]);
-                cov[a][b] += term;
-                reg_cov[a][b] += term * s.risk_aversion;
+        let m = s.scenario_returns[0].len();
+        let mut mean = vec![T::zero(); m];
+        for i in 0..n {
+            for j in 0..m {
+                mean[j] += p[i] * s.scenario_returns[i][j];
             }
         }
-    }
-    for (a, row) in reg_cov.iter_mut().enumerate().take(m) {
-        row[a] += T::from_f64(1e-6);
-    }
-    let weights = solve_linear_generic(&reg_cov, &mean)?;
+        let mut cov = vec![vec![T::zero(); m]; m];
+        let mut reg_cov = vec![vec![T::zero(); m]; m];
+        for i in 0..n {
+            for a in 0..m {
+                for b in 0..m {
+                    let term = p[i]
+                        * (s.scenario_returns[i][a] - mean[a])
+                        * (s.scenario_returns[i][b] - mean[b]);
+                    cov[a][b] += term;
+                    reg_cov[a][b] += term * s.risk_aversion;
+                }
+            }
+        }
+        for (a, row) in reg_cov.iter_mut().enumerate().take(m) {
+            row[a] += T::from_f64(1e-6);
+        }
+        let weights = solve_linear_generic(&reg_cov, &mean)?;
 
-    let mut kl = T::zero();
-    let mut en_log = T::zero();
-    for i in 0..n {
-        let q = p[i].max_val(T::from_f64(1e-16));
-        let ln_q = q.ln();
-        kl += p[i] * (q / s.prior_probs[i].max_val(T::from_f64(1e-16))).ln();
-        en_log -= q * ln_q;
-    }
-    let en = en_log.exp();
+        let ln_z = z.ln();
+        let mut kl = T::zero();
+        let mut en_log = T::zero();
+        for i in 0..n {
+            let log_ratio = (logits[i] - mx) - ln_z;
+            let log_p = p0_t[i].ln() + log_ratio;
+            kl += p[i] * log_ratio;
+            en_log -= p[i] * log_p;
+        }
+        let en = en_log.exp();
 
-    Ok(EntropyPoolingResult {
-        posterior_probs: p,
-        posterior_mean: mean,
-        posterior_covariance: cov,
-        weights,
-        kl_divergence: kl,
-        effective_num_scenarios: en,
+        if p.iter().any(|x| !x.all_lanes_finite())
+            || mean.iter().any(|x| !x.all_lanes_finite())
+            || cov.iter().flatten().any(|x| !x.all_lanes_finite())
+            || weights.iter().any(|x| !x.all_lanes_finite())
+            || !kl.all_lanes_finite()
+            || !en.all_lanes_finite()
+        {
+            return Err(AllocationError::SingularCovariance);
+        }
+
+        Ok(EntropyPoolingResult {
+            posterior_probs: p,
+            posterior_mean: mean,
+            posterior_covariance: cov,
+            weights,
+            kl_divergence: kl,
+            effective_num_scenarios: en,
+        })
     })
 }
 

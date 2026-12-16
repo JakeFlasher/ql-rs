@@ -89,24 +89,52 @@ pub struct CrossRossReport<T: Real = f64> {
 pub fn evaluate_cross_ross_phase2<T: Real>(
     s: &CrossRossHedge<T>,
 ) -> Result<CrossRossReport<T>, CsdcRepoError> {
-    if s.hedge_maturity_months < 1 || s.effectiveness.val() < 0.0 {
-        return Err(CsdcRepoError::InvalidInput("hedge maturity/effectiveness"));
-    }
-    let eq = s.cb_equity_exposure + s.eb_equity_exposure;
-    let corridor = s.effectiveness.val() >= 0.8 && s.effectiveness.val() <= 1.25;
-    let rec = if corridor {
-        s.hedge_notional
-            .min_val((s.ic_exposure + s.im_exposure + s.etf_option_exposure).max_val(T::zero()))
-    } else {
-        T::zero()
-    };
-    let excess = (eq - rec).max_val(T::zero());
-    Ok(CrossRossReport {
-        ir_capital: T::zero(),
-        equity_capital: eq * T::from_f64(0.23),
-        recognized_hedge: rec,
-        excess_naked_short: excess,
-        total_market_capital: eq * T::from_f64(0.23) + excess * T::from_f64(0.35),
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if s.hedge_maturity_months < 1
+            || ![
+                s.cb_equity_exposure,
+                s.eb_equity_exposure,
+                s.ic_exposure,
+                s.im_exposure,
+                s.etf_option_exposure,
+                s.hedge_notional,
+                s.effectiveness,
+            ]
+            .iter()
+            .all(|x| x.all_lanes_finite())
+            || s.effectiveness.val() < 0.0
+        {
+            return Err(CsdcRepoError::InvalidInput("hedge maturity/effectiveness"));
+        }
+        let eq = s.cb_equity_exposure + s.eb_equity_exposure;
+        let corridor = s.effectiveness.val() >= 0.8 && s.effectiveness.val() <= 1.25;
+        let rec = if corridor {
+            s.hedge_notional
+                .min_val((s.ic_exposure + s.im_exposure + s.etf_option_exposure).max_val(T::zero()))
+        } else {
+            T::zero()
+        };
+        let excess = (eq - rec).max_val(T::zero());
+        let report = CrossRossReport {
+            ir_capital: T::zero(),
+            equity_capital: eq * T::from_f64(0.23),
+            recognized_hedge: rec,
+            excess_naked_short: excess,
+            total_market_capital: eq * T::from_f64(0.23) + excess * T::from_f64(0.35),
+        };
+        if ![
+            report.ir_capital,
+            report.equity_capital,
+            report.recognized_hedge,
+            report.excess_naked_short,
+            report.total_market_capital,
+        ]
+        .iter()
+        .all(|x| x.all_lanes_finite())
+        {
+            return Err(CsdcRepoError::SolverFailed);
+        }
+        Ok(report)
     })
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -129,44 +157,69 @@ pub struct CsdcRepoPideReport<T: Real = f64> {
 pub fn solve_csdc_repo_solvency<T: Real>(
     s: &CsdcRepoPideSpec<T>,
 ) -> Result<CsdcRepoPideReport<T>, CsdcRepoError> {
-    if s.grid.len() < 2
-        || s.initial.len() != s.grid.len()
-        || s.dt.val() <= 0.0
-        || s.rate.val() < 0.0
-    {
-        return Err(CsdcRepoError::InvalidInput("grid/time step"));
-    }
-    let mut v = s.initial.clone();
-    let rho = standard_bond_conversion_ratio(
-        csdc_pledge_eligible(s.eligibility),
-        T::one(),
-        T::one(),
-        s.loan_to_value,
-        T::one(),
-    );
-    for it in 0..128 {
-        let old = v.clone();
-        for i in 1..v.len() - 1 {
-            let lap = (old[i - 1] - T::from_f64(2.0) * old[i] + old[i + 1])
-                / (s.grid[i] - s.grid[i - 1])
-                    .abs()
-                    .max_val(T::from_f64(1e-12))
-                    .powf(2.0);
-            v[i] = (old[i] + s.dt * lap * s.loss_rate) / (T::one() + s.dt * s.rate);
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if s.grid.len() < 2
+            || s.initial.len() != s.grid.len()
+            || !s.dt.all_lanes_finite()
+            || s.dt.val() <= 0.0
+            || !s.rate.all_lanes_finite()
+            || s.rate.val() < 0.0
+            || !s.loss_rate.all_lanes_finite()
+            || !s.loan_to_value.all_lanes_finite()
+            || s.grid.iter().any(|x| !x.all_lanes_finite())
+            || s.initial.iter().any(|x| !x.all_lanes_finite())
+        {
+            return Err(CsdcRepoError::InvalidInput("grid/time step"));
         }
-        let err = v
-            .iter()
-            .zip(old.iter())
-            .map(|(a, b)| (a.val() - b.val()).abs())
-            .fold(0.0, f64::max);
-        if err < 1e-10 {
-            return Ok(CsdcRepoPideReport {
-                values: v,
-                conversion_ratio: rho,
-                residual: T::from_f64(err),
-                iterations: it + 1,
-            });
+        let mut v = s.initial.clone();
+        let rho = standard_bond_conversion_ratio(
+            csdc_pledge_eligible(s.eligibility),
+            T::one(),
+            T::one(),
+            s.loan_to_value,
+            T::one(),
+        );
+        if !rho.all_lanes_finite() {
+            return Err(CsdcRepoError::SolverFailed);
         }
-    }
-    Err(CsdcRepoError::SolverFailed)
+        for it in 0..128 {
+            let old = v.clone();
+            for i in 1..v.len() - 1 {
+                let lap = (old[i - 1] - T::from_f64(2.0) * old[i] + old[i + 1])
+                    / (s.grid[i] - s.grid[i - 1])
+                        .abs()
+                        .max_val(T::from_f64(1e-12))
+                        .powf(2.0);
+                v[i] = (old[i] + s.dt * lap * s.loss_rate) / (T::one() + s.dt * s.rate);
+            }
+            if v.iter().any(|x| !x.all_lanes_finite()) {
+                return Err(CsdcRepoError::SolverFailed);
+            }
+            let err = v
+                .iter()
+                .zip(old.iter())
+                .map(|(a, b)| (a.val() - b.val()).abs())
+                .fold(0.0_f64, |acc, d| {
+                    if acc.is_nan() || d.is_nan() {
+                        f64::NAN
+                    } else if d > acc {
+                        d
+                    } else {
+                        acc
+                    }
+                });
+            if !err.is_finite() {
+                return Err(CsdcRepoError::SolverFailed);
+            }
+            if err < 1e-10 {
+                return Ok(CsdcRepoPideReport {
+                    values: v,
+                    conversion_ratio: rho,
+                    residual: T::from_f64(err),
+                    iterations: it + 1,
+                });
+            }
+        }
+        Err(CsdcRepoError::SolverFailed)
+    })
 }

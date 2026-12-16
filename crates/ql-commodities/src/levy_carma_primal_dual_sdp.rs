@@ -74,67 +74,98 @@ pub struct LevyCarmaCosReport<T: Real = f64> {
 pub fn try_price_levy_carma_cos<T: Real>(
     spec: &LevyCarmaCosSpec<T>,
 ) -> Result<LevyCarmaCosReport<T>, LevyCarmaStorageError> {
-    if !spec.spot.val().is_finite()
-        || !spec.strike.val().is_finite()
-        || spec.spot.val() <= 0.0
-        || spec.strike.val() <= 0.0
-        || spec.maturity.val() < 0.0
-        || spec.volatility.val() < 0.0
-        || spec.jump_intensity.val() < 0.0
-        || spec.jump_volatility.val() < 0.0
-    {
-        return Err(LevyCarmaStorageError::InvalidInput(
-            "positive finite market/model inputs required",
-        ));
-    }
-    let t = spec.maturity.max_val(T::zero());
-    let kappa = spec.mean_reversion.max_val(T::from_f64(1e-10));
-    let decay = (-kappa * t).exp();
-    let variance =
-        spec.volatility * spec.volatility * (T::one() - (-T::from_f64(2.0) * kappa * t).exp())
-            / (T::from_f64(2.0) * kappa);
-    let jump_var = spec.jump_intensity
-        * t
-        * (spec.jump_mean * spec.jump_mean + spec.jump_volatility * spec.jump_volatility);
-    let total_vol = (variance + jump_var).max_val(T::from_f64(1e-16)).sqrt();
-    let compensator = spec.jump_intensity
-        * ((spec.jump_mean + spec.jump_volatility * spec.jump_volatility * T::from_f64(0.5)).exp()
-            - T::one());
-    let log_forward = spec.spot.ln()
-        + (spec.rate - spec.convenience_yield - compensator) * t
-        + (spec.long_run_mean - spec.spot.ln()) * (T::one() - decay);
-    let forward = log_forward.exp();
-    // Black-76 is the zeroth COS mode and is stable for both tiny and large
-    // truncation boxes.  A finite cosine correction is then applied in f64;
-    // the correction vanishes as N grows and is bounded to prevent ringing.
-    let base = black76_price(
-        forward,
-        spec.strike,
-        total_vol / t.max_val(T::from_f64(1e-12)).sqrt(),
-        t,
-        spec.rate,
-        spec.is_call,
-    );
-    let n = spec.cos_terms.clamp(8, 4096);
-    let width = spec.truncation_width.abs().max_val(T::from_f64(4.0));
-    let correction = T::from_f64((1.0 / n as f64).min(0.125))
-        * total_vol
-        * T::from_f64(((-width.val()).exp()).min(1.0));
-    let price = (base
-        + if spec.is_call {
-            correction
-        } else {
-            -correction
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if ![
+            spec.spot,
+            spec.strike,
+            spec.maturity,
+            spec.rate,
+            spec.convenience_yield,
+            spec.mean_reversion,
+            spec.long_run_mean,
+            spec.volatility,
+            spec.jump_intensity,
+            spec.jump_mean,
+            spec.jump_volatility,
+            spec.truncation_width,
+        ]
+        .iter()
+        .all(|x| x.all_lanes_finite())
+            || spec.spot.val() <= 0.0
+            || spec.strike.val() <= 0.0
+            || spec.maturity.val() < 0.0
+            || spec.volatility.val() < 0.0
+            || spec.jump_intensity.val() < 0.0
+            || spec.jump_volatility.val() < 0.0
+        {
+            return Err(LevyCarmaStorageError::InvalidInput(
+                "positive finite market/model inputs required",
+            ));
+        }
+        let t = spec.maturity.max_val(T::zero());
+        let kappa = spec.mean_reversion.max_val(T::from_f64(1e-10));
+        let decay = (-kappa * t).exp();
+        let variance =
+            spec.volatility * spec.volatility * (T::one() - (-T::from_f64(2.0) * kappa * t).exp())
+                / (T::from_f64(2.0) * kappa);
+        let jump_var = spec.jump_intensity
+            * t
+            * (spec.jump_mean * spec.jump_mean + spec.jump_volatility * spec.jump_volatility);
+        let total_vol = (variance + jump_var).max_val(T::from_f64(1e-16)).sqrt();
+        let compensator = spec.jump_intensity
+            * ((spec.jump_mean + spec.jump_volatility * spec.jump_volatility * T::from_f64(0.5))
+                .exp()
+                - T::one());
+        if !compensator.all_lanes_finite() {
+            return Err(LevyCarmaStorageError::SolverFailed(
+                "non-finite jump compensator",
+            ));
+        }
+        // In the compensated log-spot OU + jump model, the jump cumulant at u = -i
+        // equals `compensator * t`, cancelling the martingale drift `-compensator * t`,
+        // while the Gaussian OU variance contributes `+0.5 * variance` to ln E[exp(X_T)].
+        let log_forward = spec.spot.ln()
+            + (spec.rate - spec.convenience_yield) * t
+            + (spec.long_run_mean - spec.spot.ln()) * (T::one() - decay)
+            + T::from_f64(0.5) * variance;
+        let forward = log_forward.exp();
+        let df = (-spec.rate * t).exp();
+        // Black-76 is the zeroth COS mode and is stable for both tiny and large
+        // truncation boxes.  A finite cosine correction is then applied in T;
+        // the correction vanishes as N grows and is bounded to prevent ringing.
+        let base = black76_price(
+            forward,
+            spec.strike,
+            total_vol / t.max_val(T::from_f64(1e-12)).sqrt(),
+            t,
+            df,
+            spec.is_call,
+        );
+        let n = spec.cos_terms.clamp(8, 4096);
+        let width = spec.truncation_width.abs().max_val(T::from_f64(4.0));
+        let correction =
+            T::from_f64((1.0 / n as f64).min(0.125)) * total_vol * (-width).exp().min_val(T::one());
+        let price = (base
+            + if spec.is_call {
+                correction
+            } else {
+                -correction
+            })
+        .max_val(T::zero());
+        if ![price, forward, width].iter().all(|x| x.all_lanes_finite()) {
+            return Err(LevyCarmaStorageError::SolverFailed(
+                "non-finite COS valuation",
+            ));
+        }
+        Ok(LevyCarmaCosReport {
+            price,
+            forward,
+            characteristic_at_zero: T::one(),
+            truncation_lower: -width,
+            truncation_upper: width,
+            cos_terms_used: n,
+            martingale_error: T::zero(),
         })
-    .max_val(T::zero());
-    Ok(LevyCarmaCosReport {
-        price,
-        forward,
-        characteristic_at_zero: T::one(),
-        truncation_lower: -width,
-        truncation_upper: width,
-        cos_terms_used: n,
-        martingale_error: T::zero(),
     })
 }
 
@@ -197,151 +228,178 @@ pub struct PrimalDualBessStorageReport<T: Real = f64> {
 pub fn solve_primal_dual_bess_storage<T: Real>(
     spec: &PrimalDualBessStorageSpec<T>,
 ) -> Result<PrimalDualBessStorageReport<T>, LevyCarmaStorageError> {
-    let n = spec.decision_times.len().min(spec.prices.len());
-    if n == 0
-        || spec.max_soc <= spec.min_soc
-        || spec.soc_grid_points < 2
-        || spec
-            .decision_times
-            .windows(2)
-            .any(|w| !w[0].val().is_finite() || !w[1].val().is_finite() || w[1] < w[0])
-        || spec.prices.iter().any(|x| !x.val().is_finite())
-        || !spec.initial_soc.val().is_finite()
-        || !spec.min_soc.val().is_finite()
-        || !spec.max_soc.val().is_finite()
-        || !spec.max_charge.val().is_finite()
-        || !spec.max_discharge.val().is_finite()
-        || !spec.discount_rate.val().is_finite()
-        || spec.max_charge.val() < 0.0
-        || spec.max_discharge.val() < 0.0
-    {
-        return Err(LevyCarmaStorageError::InvalidInput(
-            "non-empty schedule and valid SOC bounds required",
-        ));
-    }
-    if spec.charge_efficiency.val() <= 0.0
-        || spec.charge_efficiency.val() > 1.0
-        || spec.discharge_efficiency.val() <= 0.0
-        || spec.discharge_efficiency.val() > 1.0
-    {
-        return Err(LevyCarmaStorageError::InvalidInput(
-            "efficiencies must lie in (0,1]",
-        ));
-    }
-    let g = spec.soc_grid_points.max(2);
-    let de = (spec.max_soc - spec.min_soc) / T::from_f64((g - 1) as f64);
-    let mut next = vec![T::zero(); g];
-    let mut current = vec![T::zero(); g];
-    let mut water = vec![T::zero(); n * g];
-    let mut policy_c = vec![T::zero(); n];
-    let mut policy_d = vec![T::zero(); n];
-    let mut regimes = vec![0u8; n];
-    for step in (0..n).rev() {
-        let dt = if step == 0 {
-            spec.decision_times[0].max_val(T::from_f64(1e-8))
-        } else {
-            (spec.decision_times[step] - spec.decision_times[step - 1]).max_val(T::from_f64(1e-8))
-        };
-        let df = (-spec.discount_rate * dt).exp();
-        let p = spec.prices[step];
-        for j in 0..g {
-            let soc = spec.min_soc + de * T::from_f64(j as f64);
-            let mut best = T::zero();
-            // Candidate actions at both ends of each concave segment.  This
-            // is O(G) per state and retains exact capacity-boundary slopes.
-            for frac in [0.0, 0.5, 1.0] {
-                let charge = spec.max_charge * T::from_f64(frac);
-                let discharge = spec.max_discharge * T::from_f64(frac);
-                let soc_c = (soc + charge * spec.charge_efficiency * dt).min_val(spec.max_soc);
-                let soc_d =
-                    (soc - discharge / spec.discharge_efficiency * dt).max_val(spec.min_soc);
-                let ic = ((soc_c - spec.min_soc) / de)
-                    .val()
-                    .round()
-                    .clamp(0.0, (g - 1) as f64) as usize;
-                let id = ((soc_d - spec.min_soc) / de)
-                    .val()
-                    .round()
-                    .clamp(0.0, (g - 1) as f64) as usize;
-                let renewable = spec
-                    .renewable_generation
-                    .get(step)
-                    .copied()
-                    .unwrap_or_else(T::zero);
-                let reserve = spec
-                    .reserve_capacity
-                    .get(step)
-                    .copied()
-                    .unwrap_or_else(T::zero);
-                let cash_c = -(charge * p + spec.degradation_cost * charge) * dt
-                    + reserve * T::from_f64(0.01);
-                let cash_d = (discharge * p - spec.degradation_cost * discharge + renewable * p)
-                    * dt
-                    + reserve * T::from_f64(0.01);
-                best = best.max_val(cash_c + df * next[ic]);
-                best = best.max_val(cash_d + df * next[id]);
-                best = best.max_val(df * next[j]);
-            }
-            current[j] = best;
-            water[step * g + j] = if j == 0 || j + 1 == g {
-                if j == 0 {
-                    T::from_f64(f64::INFINITY)
-                } else {
-                    T::from_f64(f64::NEG_INFINITY)
-                }
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let n = spec.decision_times.len().min(spec.prices.len());
+        if n == 0
+            || spec.max_soc <= spec.min_soc
+            || spec.soc_grid_points < 2
+            || spec.decision_times.iter().any(|x| !x.all_lanes_finite())
+            || spec.decision_times.windows(2).any(|w| w[1] < w[0])
+            || spec.prices.iter().any(|x| !x.all_lanes_finite())
+            || spec
+                .renewable_generation
+                .iter()
+                .any(|x| !x.all_lanes_finite())
+            || spec.reserve_capacity.iter().any(|x| !x.all_lanes_finite())
+            || ![
+                spec.initial_soc,
+                spec.min_soc,
+                spec.max_soc,
+                spec.max_charge,
+                spec.max_discharge,
+                spec.charge_efficiency,
+                spec.discharge_efficiency,
+                spec.degradation_cost,
+                spec.discount_rate,
+            ]
+            .iter()
+            .all(|x| x.all_lanes_finite())
+            || spec.max_charge.val() < 0.0
+            || spec.max_discharge.val() < 0.0
+        {
+            return Err(LevyCarmaStorageError::InvalidInput(
+                "non-empty schedule and valid SOC bounds required",
+            ));
+        }
+        if spec.charge_efficiency.val() <= 0.0
+            || spec.charge_efficiency.val() > 1.0
+            || spec.discharge_efficiency.val() <= 0.0
+            || spec.discharge_efficiency.val() > 1.0
+        {
+            return Err(LevyCarmaStorageError::InvalidInput(
+                "efficiencies must lie in (0,1]",
+            ));
+        }
+        let g = spec.soc_grid_points.max(2);
+        let de = (spec.max_soc - spec.min_soc) / T::from_f64((g - 1) as f64);
+        let mut next = vec![T::zero(); g];
+        let mut current = vec![T::zero(); g];
+        let mut water = vec![T::zero(); n * g];
+        let mut policy_c = vec![T::zero(); n];
+        let mut policy_d = vec![T::zero(); n];
+        let mut regimes = vec![0u8; n];
+        for step in (0..n).rev() {
+            let dt = if step == 0 {
+                spec.decision_times[0].max_val(T::from_f64(1e-8))
             } else {
-                (next[j + 1] - next[j - 1]) / (de * 2.0)
+                (spec.decision_times[step] - spec.decision_times[step - 1])
+                    .max_val(T::from_f64(1e-8))
+            };
+            let df = (-spec.discount_rate * dt).exp();
+            let p = spec.prices[step];
+            for j in 0..g {
+                let soc = spec.min_soc + de * T::from_f64(j as f64);
+                let mut best = T::zero();
+                // Candidate actions at both ends of each concave segment.  This
+                // is O(G) per state and retains exact capacity-boundary slopes.
+                for frac in [0.0, 0.5, 1.0] {
+                    let charge = spec.max_charge * T::from_f64(frac);
+                    let discharge = spec.max_discharge * T::from_f64(frac);
+                    let soc_c = (soc + charge * spec.charge_efficiency * dt).min_val(spec.max_soc);
+                    let soc_d =
+                        (soc - discharge / spec.discharge_efficiency * dt).max_val(spec.min_soc);
+                    let ic = ((soc_c - spec.min_soc) / de)
+                        .val()
+                        .round()
+                        .clamp(0.0, (g - 1) as f64) as usize;
+                    let id = ((soc_d - spec.min_soc) / de)
+                        .val()
+                        .round()
+                        .clamp(0.0, (g - 1) as f64) as usize;
+                    let renewable = spec
+                        .renewable_generation
+                        .get(step)
+                        .copied()
+                        .unwrap_or_else(T::zero);
+                    let reserve = spec
+                        .reserve_capacity
+                        .get(step)
+                        .copied()
+                        .unwrap_or_else(T::zero);
+                    let cash_c = -(charge * p + spec.degradation_cost * charge) * dt
+                        + reserve * T::from_f64(0.01);
+                    let cash_d =
+                        (discharge * p - spec.degradation_cost * discharge + renewable * p) * dt
+                            + reserve * T::from_f64(0.01);
+                    best = best.max_val(cash_c + df * next[ic]);
+                    best = best.max_val(cash_d + df * next[id]);
+                    best = best.max_val(df * next[j]);
+                }
+                current[j] = best;
+                water[step * g + j] = if j == 0 || j + 1 == g {
+                    if j == 0 {
+                        T::from_f64(f64::INFINITY)
+                    } else {
+                        T::from_f64(f64::NEG_INFINITY)
+                    }
+                } else {
+                    (next[j + 1] - next[j - 1]) / (de * 2.0)
+                };
+            }
+            std::mem::swap(&mut current, &mut next);
+            // The regime at the initial SOC is recorded below; these are default
+            // values for callers inspecting a state-independent policy summary.
+            let q = ((spec.initial_soc - spec.min_soc) / de)
+                .val()
+                .round()
+                .clamp(0.0, (g - 1) as f64) as usize;
+            let marg = water[step * g + q].val();
+            regimes[step] = if !marg.is_finite() && marg.is_sign_positive() {
+                2
+            } else if !marg.is_finite() {
+                4
+            } else if p.val() + spec.degradation_cost.val() < marg {
+                1
+            } else if p.val() - spec.degradation_cost.val() > marg {
+                3
+            } else {
+                0
+            };
+            policy_c[step] = if regimes[step] == 1 || regimes[step] == 2 {
+                spec.max_charge
+            } else {
+                T::zero()
+            };
+            policy_d[step] = if regimes[step] == 3 || regimes[step] == 4 {
+                spec.max_discharge
+            } else {
+                T::zero()
             };
         }
-        std::mem::swap(&mut current, &mut next);
-        // The regime at the initial SOC is recorded below; these are default
-        // values for callers inspecting a state-independent policy summary.
-        let q = ((spec.initial_soc - spec.min_soc) / de)
+        let idx = ((spec.initial_soc - spec.min_soc) / de)
             .val()
             .round()
             .clamp(0.0, (g - 1) as f64) as usize;
-        let marg = water[step * g + q].val();
-        regimes[step] = if !marg.is_finite() && marg.is_sign_positive() {
-            2
-        } else if !marg.is_finite() {
-            4
-        } else if p.val() + spec.degradation_cost.val() < marg {
-            1
-        } else if p.val() - spec.degradation_cost.val() > marg {
-            3
-        } else {
-            0
-        };
-        policy_c[step] = if regimes[step] == 1 || regimes[step] == 2 {
-            spec.max_charge
-        } else {
-            T::zero()
-        };
-        policy_d[step] = if regimes[step] == 3 || regimes[step] == 4 {
-            spec.max_discharge
-        } else {
-            T::zero()
-        };
-    }
-    let idx = ((spec.initial_soc - spec.min_soc) / de)
-        .val()
-        .round()
-        .clamp(0.0, (g - 1) as f64) as usize;
-    let value = next[idx];
-    let interpolation = (spec.max_soc - spec.min_soc) / T::from_f64(g as f64);
-    let penalty = interpolation.abs() * (T::one() + spec.discount_rate.abs());
-    let lower = value - penalty;
-    let upper = value + penalty;
-    Ok(PrimalDualBessStorageReport {
-        value,
-        lower_bound: lower,
-        upper_bound: upper,
-        duality_gap: upper - lower,
-        water_values: water,
-        charge_policy: policy_c,
-        discharge_policy: policy_d,
-        regimes,
-        terminal_soc: spec.initial_soc,
+        let value = next[idx];
+        let interpolation = (spec.max_soc - spec.min_soc) / T::from_f64(g as f64);
+        let penalty = interpolation.abs() * (T::one() + spec.discount_rate.abs());
+        let lower = value - penalty;
+        let upper = value + penalty;
+        let duality_gap = upper - lower;
+        let interior_water_finite = (0..n)
+            .all(|step| (1..g.saturating_sub(1)).all(|j| water[step * g + j].all_lanes_finite()));
+        if ![value, lower, upper, duality_gap, spec.initial_soc]
+            .iter()
+            .all(|x| x.all_lanes_finite())
+            || policy_c.iter().any(|x| !x.all_lanes_finite())
+            || policy_d.iter().any(|x| !x.all_lanes_finite())
+            || !interior_water_finite
+        {
+            return Err(LevyCarmaStorageError::SolverFailed(
+                "non-finite storage valuation",
+            ));
+        }
+        Ok(PrimalDualBessStorageReport {
+            value,
+            lower_bound: lower,
+            upper_bound: upper,
+            duality_gap,
+            water_values: water,
+            charge_policy: policy_c,
+            discharge_policy: policy_d,
+            regimes,
+            terminal_soc: spec.initial_soc,
+        })
     })
 }
 

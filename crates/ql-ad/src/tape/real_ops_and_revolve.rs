@@ -1,4 +1,5 @@
 use super::arena_core::{ACTIVE, CONST_IDX, SECOND_ORDER_DEMAND, TapeScope, TapeVar};
+use crate::dual::{atan_jet2, pow_nonpositive_base_partials, sqrt_jet2};
 use crate::scalar::{Jet2Term, RationalJet2Term, Real, ScaledJetCoeff};
 use std::cell::Cell;
 use std::fmt;
@@ -155,6 +156,44 @@ pub(super) fn ln_jet2(u: f64) -> Jet2Term<1> {
 #[inline(never)]
 fn tape_ln_wide(a: TapeVar<f64>, value: f64, u: f64) -> TapeVar<f64> {
     TapeVar::lift_jet2(&[a], value, &ln_jet2(u))
+}
+
+#[inline]
+fn sqrt_partials_normal(g: f64, hessian: bool) -> bool {
+    let w = 0.5 / g;
+    if !hessian {
+        return w.is_normal();
+    }
+    let g3 = (g * g) * g;
+    let h = -0.25 / g3;
+    w.is_normal() && g3.is_normal() && h.is_normal()
+}
+
+#[cold]
+#[inline(never)]
+fn tape_sqrt_wide(a: TapeVar<f64>, g: f64) -> TapeVar<f64> {
+    TapeVar::lift_jet2(&[a], g, &sqrt_jet2(a.val))
+}
+
+#[inline]
+fn atan_partials_normal(x: f64, hessian: bool) -> bool {
+    let denom = 1.0 + x * x;
+    let w = 1.0 / denom;
+    if !hessian {
+        return denom.is_normal() && w.is_normal();
+    }
+    if x == 0.0 {
+        return true;
+    }
+    let denom2 = denom * denom;
+    let h = (-2.0 * x) / denom2;
+    denom.is_normal() && w.is_normal() && denom2.is_normal() && h.is_normal()
+}
+
+#[cold]
+#[inline(never)]
+fn tape_atan_wide(a: TapeVar<f64>) -> TapeVar<f64> {
+    TapeVar::lift_jet2(&[a], a.val.atan(), &atan_jet2(a.val))
 }
 
 impl fmt::Display for TapeVar<f64> {
@@ -429,6 +468,13 @@ impl Real for TapeVar<f64> {
     }
     fn sqrt(self) -> Self {
         let g = self.val.sqrt();
+        if self.idx != CONST_IDX
+            && self.val > 0.0
+            && self.val.is_finite()
+            && !sqrt_partials_normal(g, Self::needs_second_order())
+        {
+            return tape_sqrt_wide(self, g);
+        }
         let w = if g == 0.0 { 0.0 } else { 0.5 / g };
         let h = if g == 0.0 { 0.0 } else { -0.25 / (g * g * g) };
         active_unary_with_hessian(self, g, w, h)
@@ -480,6 +526,12 @@ impl Real for TapeVar<f64> {
         active_unary_with_hessian(self, t, w, 2.0 * t * w)
     }
     fn atan(self) -> Self {
+        if self.idx != CONST_IDX
+            && self.val.is_finite()
+            && !atan_partials_normal(self.val, Self::needs_second_order())
+        {
+            return tape_atan_wide(self);
+        }
         let d = 1.0 + self.val * self.val;
         active_unary_with_hessian(self, self.val.atan(), 1.0 / d, -2.0 * self.val / (d * d))
     }
@@ -541,8 +593,14 @@ impl Real for TapeVar<f64> {
         if p.idx == CONST_IDX {
             return self.powf(p.val);
         }
-        if self.val == 0.0 {
-            return self.powf(p.val);
+        if self.val <= 0.0 && self.val.is_finite() {
+            let (g, fx, fp, hess) = pow_nonpositive_base_partials(self.val, p.val);
+            let hessian = if Self::needs_second_order() {
+                hess
+            } else {
+                [0.0; 3]
+            };
+            return active_binary_with_hessian(self, p, g, fx, fp, hessian);
         }
         if self.val > 0.0 && self.val.is_finite() && p.val.is_finite() {
             let x = self.val;

@@ -192,3 +192,129 @@ fn curvature_signs_positive_part_and_psi() {
     let r = try_compute_frtb_sbm_v17(&spec(vec![b], vec![])).unwrap();
     assert!((r.medium.curvature - ((4.0 + 4.0 + 2.0 * 0.25 * 4.0).sqrt())).abs() < 1e-12);
 }
+
+#[test]
+fn qccp_subnormal_inv_b3_dual2_hessian_and_tiny_scale_sbm_root() {
+    use ql_ad::{TapeScope, TapeVar};
+
+    // 1. Subnormal inv_b3 at 1.23456789e107 must fall back to num/den and preserve exact Dual2 Hessian.
+    let v = 1.23456789e107_f64;
+    let q = QccpSpecV17 {
+        profile: QccpRegulatoryProfileV17::BaselCre54,
+        accounts: vec![QccpAccountEadV17 {
+            account_id: "h".into(),
+            member_id: "m".into(),
+            identity: QccpSubAccountIdentityV17::House,
+            ead: Dual2::<1>::from_f64(v),
+            client_protection: None,
+        }],
+        default_funds: vec![QccpDefaultFundV17 {
+            member_id: "m".into(),
+            member_prefunded: Dual2::variable(v, 0),
+            ccp_own_prefunded: Dual2::from_f64(v),
+        }],
+        non_qccp_cap: None,
+    };
+    let r = try_compute_qccp_v17(&q).unwrap();
+    // f(x) = (0.016 * v) * x / (v + x) => f''(v) = -2 * 0.016 * v^2 / (2v)^3 = -0.004 / v.
+    let exact_d2 = -0.004 / v;
+    let got_d2 = r.members[0].default_fund_capital.d2[0][0];
+    assert!(
+        ((got_d2 - exact_d2) / exact_d2).abs() < 1e-12,
+        "got_d2={got_d2:e} exact_d2={exact_d2:e}"
+    );
+
+    // 2. Tiny sensitivities (<= 1e-155) must not overflow Dual2 derivatives in mixed_root.
+    let s0 = 1e-160_f64;
+    let s1 = 2e-160_f64;
+    let x = Dual2::<2>::variable(s0, 0);
+    let y = Dual2::<2>::variable(s1, 1);
+    let mut b = bucket(FrtbSbmRiskClassV17::Girr, 1, vec![x, y]);
+    b.intra_bucket_corr = vec![
+        Dual2::from_f64(1.0),
+        Dual2::from_f64(0.2),
+        Dual2::from_f64(0.2),
+        Dual2::from_f64(1.0),
+    ];
+    let r_tiny = try_compute_frtb_sbm_v17(&spec(vec![b], vec![])).unwrap();
+    assert!(r_tiny.medium.delta.all_lanes_finite());
+    let q_hat = 1.0_f64 + 4.0 + 2.0 * 0.2 * 2.0; // 5.8
+    let z_hat = q_hat.sqrt();
+    let expected_d1_0 = (1.0 + 0.2 * 2.0) / z_hat;
+    let expected_d2_00 = (1.0 - expected_d1_0 * expected_d1_0) / (z_hat * s0);
+    assert!((r_tiny.medium.delta.d1[0] - expected_d1_0).abs() < 1e-12);
+    assert!(
+        ((r_tiny.medium.delta.d2[0][0] - expected_d2_00) / expected_d2_00).abs() < 1e-12,
+        "got={} expected={}",
+        r_tiny.medium.delta.d2[0][0],
+        expected_d2_00
+    );
+
+    // 3. TapeScope rollback on Err for SBM, QCCP, combined SBM+QCCP, DRC, and SA complete.
+    let _guard = TapeScope::guard();
+    let tv_max = TapeScope::with_active(|t| t.input(f64::MAX));
+    let mut bad_sbm = spec(
+        vec![bucket(FrtbSbmRiskClassV17::Girr, 1, vec![tv_max, tv_max])],
+        vec![],
+    );
+    bad_sbm.buckets[0].delta_risk_weights = vec![10.0, 10.0];
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_frtb_sbm_v17(&bad_sbm).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let bad_qccp = QccpSpecV17 {
+        profile: QccpRegulatoryProfileV17::BaselCre54,
+        accounts: vec![QccpAccountEadV17 {
+            account_id: "h".into(),
+            member_id: "m".into(),
+            identity: QccpSubAccountIdentityV17::House,
+            ead: tv_max,
+            client_protection: None,
+        }],
+        default_funds: vec![QccpDefaultFundV17 {
+            member_id: "m".into(),
+            member_prefunded: tv_max,
+            ccp_own_prefunded: tv_max,
+        }],
+        non_qccp_cap: None,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_qccp_v17(&bad_qccp).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let ok_sbm = spec(
+        vec![bucket(
+            FrtbSbmRiskClassV17::Girr,
+            1,
+            vec![TapeVar::from_f64(10.0)],
+        )],
+        vec![],
+    );
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_frtb_sbm_qccp_v17(&ok_sbm, Some(&bad_qccp)).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let bad_drc = FrtbDrcSpec {
+        profile: FrtbDrcRegulatoryProfile::BaselMar22,
+        positions: vec![FrtbDrcPosition {
+            position_id: "p1".into(),
+            obligor_id: "ob1".into(),
+            bucket: FrtbDrcBucket::Corporates,
+            credit_quality: FrtbDrcCreditQuality::Defaulted,
+            sovereign_zero_rw_exempt: false,
+            maturity_years: 1.0,
+            instrument: FrtbDrcInstrumentKind::CashEquity {
+                is_long: true,
+                market_value: tv_max,
+                quarter_year_horizon: false,
+            },
+        }],
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_frtb_drc(&bad_drc).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_frtb_sa_complete(&ok_sbm, &bad_drc, None).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}

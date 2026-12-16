@@ -1250,12 +1250,12 @@ pub fn price_fd_sabr_vanilla(spec: &FdSabrVanillaSpec) -> Result<FdValuation, Pd
         let df_tau = (-spec.rate * tau_to).exp();
         let american = matches!(spec.exercise, FdExerciseStyle::American);
         let bc_low = if american {
-            intrinsic[0]
+            (df_tau * intrinsic[0]).max(intrinsic[0])
         } else {
             df_tau * intrinsic[0]
         };
         let bc_high = if american {
-            intrinsic[nf - 1]
+            (df_tau * intrinsic[nf - 1]).max(intrinsic[nf - 1])
         } else {
             df_tau * intrinsic[nf - 1]
         };
@@ -2583,7 +2583,13 @@ pub fn price_fd_black_scholes_shout(spec: &FdShoutSpec) -> Result<FdValuation, P
     )?;
 
     let (price, dx, dxx) = lagrange_1d_jet(&grid.nodes, &u, x0);
-    let (prev_price, _, _) = lagrange_1d_jet(&grid.nodes, &prev_u, x0);
+    let s_dt_diffused = if last_dt > 1e-12 {
+        (s0_diffused + div_adj_at(last_dt, true) - div_adj_at(0.0, false)).max(1e-12)
+    } else {
+        s0_diffused
+    };
+    let x_dt = s_dt_diffused.ln();
+    let (prev_price, _, _) = lagrange_1d_jet(&grid.nodes, &prev_u, x_dt);
     Ok(FdValuation {
         price,
         delta: dx / s0_diffused,

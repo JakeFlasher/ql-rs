@@ -3,7 +3,7 @@ use crate::{
     CpiMonthDeviation, CpiMonthQuote, CpiObservation, CpiPremiumError, CpiPremiumSurface,
     DatedCpiError, DatedCpiOption, DatedCpiOptionError, MonthlyCpiHistory, PrimalYieldCurve,
 };
-use ql_ad::{Dual, Jet2Term, Real, ScaledJetCoeff as Wide};
+use ql_ad::{Dual, Jet2Term, Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, FrozenDiscount, SwapValuationDates, YieldTermStructure,
 };
@@ -67,93 +67,95 @@ pub fn price_seasoned_cpi_from_pillar<T: Real, D: YieldTermStructure<T> + ?Sized
     discount: &D,
     discount_clock: &DayCounter,
 ) -> Result<T> {
-    let b = surface.basis();
-    let at = b.reference_date;
-    if !dates.valid(at, discount.reference_date()) {
-        return Err(SeasonedCpiError::InvalidTerms);
-    }
-    if !dates.entitled(trade.payment()) {
-        return Ok(T::zero());
-    }
-    let donor = surface
-        .pillar_term(standard_maturity)
-        .ok_or(SeasonedCpiError::IncompatiblePillar)?;
-    let end = CpiObservation::resolve(standard_maturity, b.lag_months, b.interpolation)?;
-    if trade.index() != &b.index
-        || donor.payment != trade.payment()
-        || !months(end).eq(months(trade.observation()))
-    {
-        return Err(SeasonedCpiError::IncompatiblePillar);
-    }
-    let d = CashflowDiscount::new(discount, discount_clock, at)?;
-    let dp = d.at(donor.payment)?;
-    // Check the observed discount snapshot, not its tangent coordinates.
-    // The donor quotes/forward/discount carry their own market lanes; this
-    // curve supplies the reporting numeraire (and prices fully published cash).
-    if (dp.val() - donor.payment_discount.val()).abs() > 32. * f64::EPSILON * dp.val() {
-        return Err(SeasonedCpiError::IncompatiblePillar);
-    }
-    let mut fixed = true;
-    for (m, _) in months(end) {
-        fixed &= b.index.historical_level(m, at, history)?.is_some();
-    }
-    if fixed {
-        // With publication complete there is no remaining option value to interpolate.
-        return Ok(trade
-            .price(
-                history,
-                at,
-                dates,
-                discount,
-                discount_clock,
-                T::zero(),
-                |_| Err(DatedCpiOptionError::InvalidTerms),
-            )?
-            .npv);
-    }
-    let base = trade.known_base(at, history)?;
-    let anchor = CpiObservation::resolve(b.start_date, b.lag_months, b.interpolation)?;
-    let reference: f64 = anchor.level(&b.index, at, history, |_| {
-        Err(DatedCpiOptionError::UnknownBase)
-    })?;
-    let years = b
-        .strike_clock
-        .year_fraction(b.start_date, standard_maturity, None, None);
-    let same = base - reference;
-    let strike =
-        if years == trade.years() && same.val() == 0. && !same.has_nonzero_derivative_lanes() {
-            trade.annual_strike()
-        } else {
-            ((log_ratio(base, T::from_f64(reference))
-                + trade.annual_strike().ln_1p() * trade.years())
-                / years)
-                .exp_m1()
+    TapeScope::rollback_on_err(|| {
+        let b = surface.basis();
+        let at = b.reference_date;
+        if !dates.valid(at, discount.reference_date()) {
+            return Err(SeasonedCpiError::InvalidTerms);
+        }
+        if !dates.entitled(trade.payment()) {
+            return Ok(T::zero());
+        }
+        let donor = surface
+            .pillar_term(standard_maturity)
+            .ok_or(SeasonedCpiError::IncompatiblePillar)?;
+        let end = CpiObservation::resolve(standard_maturity, b.lag_months, b.interpolation)?;
+        if trade.index() != &b.index
+            || donor.payment != trade.payment()
+            || !months(end).eq(months(trade.observation()))
+        {
+            return Err(SeasonedCpiError::IncompatiblePillar);
+        }
+        let d = CashflowDiscount::new(discount, discount_clock, at)?;
+        let dp = d.at(donor.payment)?;
+        // Check the observed discount snapshot, not its tangent coordinates.
+        // The donor quotes/forward/discount carry their own market lanes; this
+        // curve supplies the reporting numeraire (and prices fully published cash).
+        if (dp.val() - donor.payment_discount.val()).abs() > 32. * f64::EPSILON * dp.val() {
+            return Err(SeasonedCpiError::IncompatiblePillar);
+        }
+        let mut fixed = true;
+        for (m, _) in months(end) {
+            fixed &= b.index.historical_level(m, at, history)?.is_some();
+        }
+        if fixed {
+            // With publication complete there is no remaining option value to interpolate.
+            return Ok(trade
+                .price(
+                    history,
+                    at,
+                    dates,
+                    discount,
+                    discount_clock,
+                    T::zero(),
+                    |_| Err(DatedCpiOptionError::InvalidTerms),
+                )?
+                .npv);
+        }
+        let base = trade.known_base(at, history)?;
+        let anchor = CpiObservation::resolve(b.start_date, b.lag_months, b.interpolation)?;
+        let reference: f64 = anchor.level(&b.index, at, history, |_| {
+            Err(DatedCpiOptionError::UnknownBase)
+        })?;
+        let years = b
+            .strike_clock
+            .year_fraction(b.start_date, standard_maturity, None, None);
+        let same = base - reference;
+        let strike =
+            if years == trade.years() && same.val() == 0. && !same.has_nonzero_derivative_lanes() {
+                trade.annual_strike()
+            } else {
+                ((log_ratio(base, T::from_f64(reference))
+                    + trade.annual_strike().ln_1p() * trade.years())
+                    / years)
+                    .exp_m1()
+            };
+        let p = surface.unit_premiums(donor, strike)?;
+        let unit = if trade.is_cap() { p.cap } else { p.floor };
+        let report = d.at(dates.npv_date)?;
+        // The base-adjusted face itself need not be representable. Contract the
+        // currency mark and its local derivatives only after applying all factors.
+        let p = unit.val();
+        let n = trade.notional().val();
+        let b = base.val();
+        let d = report.val();
+        let c = Wide::from_f64(reference) / b / d;
+        let value = c * p * n;
+        let [vp, vn, vb, vd] = [c * n, c * p, -value / b, -value / d];
+        let h = Jet2Term {
+            grad: [vp, vn, vb, vd],
+            hess: [
+                [Wide::ZERO, c, -vp / b, -vp / d],
+                [c, Wide::ZERO, -vn / b, -vn / d],
+                [-vp / b, -vn / b, -vb * 2. / b, -vb / d],
+                [-vp / d, -vn / d, -vb / d, -vd * 2. / d],
+            ],
         };
-    let p = surface.unit_premiums(donor, strike)?;
-    let unit = if trade.is_cap() { p.cap } else { p.floor };
-    let report = d.at(dates.npv_date)?;
-    // The base-adjusted face itself need not be representable. Contract the
-    // currency mark and its local derivatives only after applying all factors.
-    let p = unit.val();
-    let n = trade.notional().val();
-    let b = base.val();
-    let d = report.val();
-    let c = Wide::from_f64(reference) / b / d;
-    let value = c * p * n;
-    let [vp, vn, vb, vd] = [c * n, c * p, -value / b, -value / d];
-    let h = Jet2Term {
-        grad: [vp, vn, vb, vd],
-        hess: [
-            [Wide::ZERO, c, -vp / b, -vp / d],
-            [c, Wide::ZERO, -vn / b, -vn / d],
-            [-vp / b, -vn / b, -vb * 2. / b, -vb / d],
-            [-vp / d, -vn / d, -vb / d, -vd * 2. / d],
-        ],
-    };
-    let v = T::lift_jet2(&[unit, trade.notional(), base, report], value.to_f64(), &h);
-    v.all_lanes_finite()
-        .then_some(v)
-        .ok_or(SeasonedCpiError::Numerical)
+        let v = T::lift_jet2(&[unit, trade.notional(), base, report], value.to_f64(), &h);
+        v.all_lanes_finite()
+            .then_some(v)
+            .ok_or(SeasonedCpiError::Numerical)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -334,226 +336,229 @@ pub fn fit_seasoned_cpi_scale<T: Real, D: YieldTermStructure<T> + ?Sized>(
     mut shape: impl FnMut(Date) -> std::result::Result<CpiMonthQuote<T>, DatedCpiOptionError>,
     options: CpiScaleOptions,
 ) -> Result<CpiScaleFit<T>> {
-    use SeasonedCpiError as E;
-    if !target_pv.all_lanes_finite()
-        || !dates.valid(as_of, discount.reference_date())
-        || !options.max_scale.is_finite()
-        || options.max_scale <= 0.
-        || !options.absolute_pv_tolerance.is_finite()
-        || options.absolute_pv_tolerance <= 0.
-        || options.max_evaluations == 0
-    {
-        return Err(E::InvalidTerms);
-    }
-    let target = target_pv.val();
-    if target < 0. {
-        return Err(E::Unattainable);
-    }
-    if !dates.entitled(trade.payment()) {
-        return if target == 0. {
-            Ok(CpiScaleFit::Unidentified {
-                lower: 0.,
-                upper: options.max_scale,
-                repriced_pv: 0.,
-            })
-        } else {
-            Err(E::Unattainable)
-        };
-    }
-    let base = trade.known_base(as_of, history)?;
-    let mut m = Vec::with_capacity(2);
-    for (date, w) in months(trade.observation()) {
-        let known = trade.index().historical_level(date, as_of, history)?;
-        let quote = if let Some(v) = known {
-            CpiMonthQuote {
-                forward: T::from_f64(v),
-                deviation: CpiMonthDeviation::Normal(T::zero()),
-            }
-        } else {
-            shape(date)?
-        };
-        let (_, v) = dev(quote.deviation);
-        if !quote.forward.all_lanes_finite()
-            || quote.forward.val() <= 0.
-            || !v.all_lanes_finite()
-            || v.val() < 0.
+    TapeScope::rollback_on_err(|| {
+        use SeasonedCpiError as E;
+        if !target_pv.all_lanes_finite()
+            || !dates.valid(as_of, discount.reference_date())
+            || !options.max_scale.is_finite()
+            || options.max_scale <= 0.
+            || !options.absolute_pv_tolerance.is_finite()
+            || options.absolute_pv_tolerance <= 0.
+            || options.max_evaluations == 0
         {
             return Err(E::InvalidTerms);
         }
-        m.push(Month {
-            date,
-            w,
-            quote,
-            published: known.is_some(),
-        });
-    }
-    let law = support(
-        &m,
-        base.val(),
-        trade.annual_strike().val().ln_1p() * trade.years(),
-        correlation.val(),
-        trade.is_cap(),
-    )?;
-    let plain = trade.map_values(|x| x.val());
-    let dc = PrimalYieldCurve::new(discount);
-    let cash = |s: f64, left: &mut usize| -> Result<f64> {
-        spend(left)?;
-        Ok(plain
-            .price(
-                history,
-                as_of,
-                dates,
-                &dc,
-                discount_clock,
-                correlation.val(),
-                |d| scaled(&m, d, s, |x| x.val()),
-            )?
-            .npv)
-    };
-    let mut left = options.max_evaluations;
-    let p0 = cash(0., &mut left)?;
-    if target < p0 {
-        return Err(E::Unattainable);
-    }
-    if target == p0 {
-        return if law.plateau > 0. {
-            Ok(CpiScaleFit::Unidentified {
-                lower: 0.,
-                upper: law.plateau.min(options.max_scale),
-                repriced_pv: p0,
-            })
-        } else {
-            Ok(CpiScaleFit::Boundary {
-                scale: 0.,
-                repriced_pv: p0,
-            })
-        };
-    }
-    if law.limit.hi.is_finite() {
-        let df = CashflowDiscount::new(&dc, discount_clock, dates.npv_date)?.at(trade.payment())?;
-        let limit = law.limit * df * trade.notional().val();
-        if (Wide::from_f64(target) - limit).hi >= 0. {
+        let target = target_pv.val();
+        if target < 0. {
             return Err(E::Unattainable);
         }
-    }
-    if law.plateau >= options.max_scale {
-        return Err(E::OutsideRange);
-    }
-    let (mut lo, mut pl) = (0., p0);
-    let mut hi = options.max_scale.min(1.);
-    let ph = loop {
-        let p = cash(hi, &mut left)?;
-        if p >= target {
-            break p;
+        if !dates.entitled(trade.payment()) {
+            return if target == 0. {
+                Ok(CpiScaleFit::Unidentified {
+                    lower: 0.,
+                    upper: options.max_scale,
+                    repriced_pv: 0.,
+                })
+            } else {
+                Err(E::Unattainable)
+            };
         }
-        if hi == options.max_scale {
+        let base = trade.known_base(as_of, history)?;
+        let mut m = Vec::with_capacity(2);
+        for (date, w) in months(trade.observation()) {
+            let known = trade.index().historical_level(date, as_of, history)?;
+            let quote = if let Some(v) = known {
+                CpiMonthQuote {
+                    forward: T::from_f64(v),
+                    deviation: CpiMonthDeviation::Normal(T::zero()),
+                }
+            } else {
+                shape(date)?
+            };
+            let (_, v) = dev(quote.deviation);
+            if !quote.forward.all_lanes_finite()
+                || quote.forward.val() <= 0.
+                || !v.all_lanes_finite()
+                || v.val() < 0.
+            {
+                return Err(E::InvalidTerms);
+            }
+            m.push(Month {
+                date,
+                w,
+                quote,
+                published: known.is_some(),
+            });
+        }
+        let law = support(
+            &m,
+            base.val(),
+            trade.annual_strike().val().ln_1p() * trade.years(),
+            correlation.val(),
+            trade.is_cap(),
+        )?;
+        let plain = trade.map_values(|x| x.val());
+        let dc = PrimalYieldCurve::new(discount);
+        let cash = |s: f64, left: &mut usize| -> Result<f64> {
+            spend(left)?;
+            Ok(plain
+                .price(
+                    history,
+                    as_of,
+                    dates,
+                    &dc,
+                    discount_clock,
+                    correlation.val(),
+                    |d| scaled(&m, d, s, |x| x.val()),
+                )?
+                .npv)
+        };
+        let mut left = options.max_evaluations;
+        let p0 = cash(0., &mut left)?;
+        if target < p0 {
+            return Err(E::Unattainable);
+        }
+        if target == p0 {
+            return if law.plateau > 0. {
+                Ok(CpiScaleFit::Unidentified {
+                    lower: 0.,
+                    upper: law.plateau.min(options.max_scale),
+                    repriced_pv: p0,
+                })
+            } else {
+                Ok(CpiScaleFit::Boundary {
+                    scale: 0.,
+                    repriced_pv: p0,
+                })
+            };
+        }
+        if law.limit.hi.is_finite() {
+            let df =
+                CashflowDiscount::new(&dc, discount_clock, dates.npv_date)?.at(trade.payment())?;
+            let limit = law.limit * df * trade.notional().val();
+            if (Wide::from_f64(target) - limit).hi >= 0. {
+                return Err(E::Unattainable);
+            }
+        }
+        if law.plateau >= options.max_scale {
             return Err(E::OutsideRange);
         }
-        lo = hi;
-        pl = p;
-        hi = (2. * hi).min(options.max_scale);
-    };
-    let root = if ph == target {
-        hi
-    } else {
-        let mut failure = None;
-        let budget = left.saturating_add(2);
-        let solve = brent_solve(
-            |x| {
-                let p = if x == lo {
-                    Ok(pl)
-                } else if x == hi {
-                    Ok(ph)
-                } else {
-                    cash(x, &mut left)
-                };
-                match p {
-                    Ok(v) => v - target,
-                    Err(e) => {
-                        failure = Some(e);
-                        f64::NAN
-                    }
-                }
-            },
-            lo,
-            hi,
-            0.,
-            budget,
-        );
-        if let Some(e) = failure {
-            return Err(e);
-        }
-        solve.map_err(|_| {
-            if left == 0 {
-                E::WorkLimit
-            } else {
-                E::Numerical
+        let (mut lo, mut pl) = (0., p0);
+        let mut hi = options.max_scale.min(1.);
+        let ph = loop {
+            let p = cash(hi, &mut left)?;
+            if p >= target {
+                break p;
             }
-        })?
-    };
-    if root <= 0. || root < law.plateau {
-        return Err(E::Numerical);
-    }
-    if root == options.max_scale && ph == target {
-        return Ok(CpiScaleFit::Boundary {
-            scale: root,
-            repriced_pv: ph,
-        });
-    }
+            if hi == options.max_scale {
+                return Err(E::OutsideRange);
+            }
+            lo = hi;
+            pl = p;
+            hi = (2. * hi).min(options.max_scale);
+        };
+        let root = if ph == target {
+            hi
+        } else {
+            let mut failure = None;
+            let budget = left.saturating_add(2);
+            let solve = brent_solve(
+                |x| {
+                    let p = if x == lo {
+                        Ok(pl)
+                    } else if x == hi {
+                        Ok(ph)
+                    } else {
+                        cash(x, &mut left)
+                    };
+                    match p {
+                        Ok(v) => v - target,
+                        Err(e) => {
+                            failure = Some(e);
+                            f64::NAN
+                        }
+                    }
+                },
+                lo,
+                hi,
+                0.,
+                budget,
+            );
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            solve.map_err(|_| {
+                if left == 0 {
+                    E::WorkLimit
+                } else {
+                    E::Numerical
+                }
+            })?
+        };
+        if root <= 0. || root < law.plateau {
+            return Err(E::Numerical);
+        }
+        if root == options.max_scale && ph == target {
+            return Ok(CpiScaleFit::Boundary {
+                scale: root,
+                repriced_pv: ph,
+            });
+        }
 
-    // Only the local scale lane is seeded here; keep every trade and discount
-    // convention, including the original reporting numeraire, in the same engine.
-    spend(&mut left)?;
-    let vd = trade.map_values(|x| Dual::<1>::from_value(x.val()));
-    let z = Dual::variable(root, 0);
-    let v = vd
-        .price(
-            history,
-            as_of,
-            dates,
-            &FrozenDiscount(&dc),
-            discount_clock,
-            Dual::from_value(correlation.val()),
-            |d| scaled(&m, d, z, |x| Dual::from_value(x.val())),
-        )?
-        .npv;
-    let vega = v.d[0];
-    if !vega.is_finite() || vega <= 0. {
-        return Err(E::WeakIdentification);
-    }
-    if (v.val - target).abs() > options.absolute_pv_tolerance {
-        return Err(E::Numerical);
-    }
-    let mut s = T::from_f64(root);
-    let mut reprice = |at: T| -> Result<T> {
+        // Only the local scale lane is seeded here; keep every trade and discount
+        // convention, including the original reporting numeraire, in the same engine.
         spend(&mut left)?;
-        Ok(trade
+        let vd = trade.map_values(|x| Dual::<1>::from_value(x.val()));
+        let z = Dual::variable(root, 0);
+        let v = vd
             .price(
                 history,
                 as_of,
                 dates,
-                discount,
+                &FrozenDiscount(&dc),
                 discount_clock,
-                correlation,
-                |d| scaled(&m, d, at, |x| x),
+                Dual::from_value(correlation.val()),
+                |d| scaled(&m, d, z, |x| Dual::from_value(x.val())),
             )?
-            .npv)
-    };
-    // At the scalar root the Newton map has zero derivative in its scale.
-    // One centered pass lifts first derivatives; the second recovers all mixed Hessians.
-    for _ in 0..if T::needs_second_order() { 2 } else { 1 } {
-        let diff = reprice(s)? - target_pv;
-        s -= (diff - T::from_f64(diff.val())) / vega;
-        if !s.all_lanes_finite() {
+            .npv;
+        let vega = v.d[0];
+        if !vega.is_finite() || vega <= 0. {
+            return Err(E::WeakIdentification);
+        }
+        if (v.val - target).abs() > options.absolute_pv_tolerance {
             return Err(E::Numerical);
         }
-    }
-    let repriced_pv = reprice(s)?;
-    if (repriced_pv.val() - target).abs() > options.absolute_pv_tolerance {
-        return Err(E::Numerical);
-    }
-    Ok(CpiScaleFit::Identified {
-        scale: s,
-        repriced_pv,
+        let mut s = T::from_f64(root);
+        let mut reprice = |at: T| -> Result<T> {
+            spend(&mut left)?;
+            Ok(trade
+                .price(
+                    history,
+                    as_of,
+                    dates,
+                    discount,
+                    discount_clock,
+                    correlation,
+                    |d| scaled(&m, d, at, |x| x),
+                )?
+                .npv)
+        };
+        // At the scalar root the Newton map has zero derivative in its scale.
+        // One centered pass lifts first derivatives; the second recovers all mixed Hessians.
+        for _ in 0..if T::needs_second_order() { 2 } else { 1 } {
+            let diff = reprice(s)? - target_pv;
+            s -= (diff - T::from_f64(diff.val())) / vega;
+            if !s.all_lanes_finite() {
+                return Err(E::Numerical);
+            }
+        }
+        let repriced_pv = reprice(s)?;
+        if (repriced_pv.val() - target).abs() > options.absolute_pv_tolerance {
+            return Err(E::Numerical);
+        }
+        Ok(CpiScaleFit::Identified {
+            scale: s,
+            repriced_pv,
+        })
     })
 }

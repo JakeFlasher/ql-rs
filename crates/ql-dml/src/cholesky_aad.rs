@@ -484,55 +484,67 @@ pub fn evaluate_glasserman_malliavin_checkpointed_aad<T: Real>(
 }
 
 pub fn cholesky_lower_generic<T: Real>(c: &[Vec<T>]) -> Result<Vec<Vec<T>>, String> {
-    let n = c.len();
-    if n == 0 || c.iter().any(|r| r.len() != n) {
-        return Err("non-square matrix".into());
-    }
-    // Enforce symmetry explicitly before factoring the lower triangle so
-    // asymmetric inputs cannot yield inconsistent sensitivities.
-    for i in 0..n {
-        if !c[i][i].all_lanes_finite() {
-            return Err("matrix contains non-finite entries".into());
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let n = c.len();
+        if n == 0 || c.iter().any(|r| r.len() != n) {
+            return Err("non-square matrix".into());
         }
-        for j in (i + 1)..n {
-            if !c[i][j].all_lanes_finite()
-                || !c[j][i].all_lanes_finite()
-                || (c[i][j].val() - c[j][i].val()).abs() > 1e-12
-            {
-                return Err("matrix must be symmetric".into());
+        let mut max_diag = 0.0_f64;
+        for (i, row) in c.iter().enumerate() {
+            if !row[i].all_lanes_finite() {
+                return Err("matrix contains non-finite entries".into());
             }
+            max_diag = max_diag.max(row[i].val().abs());
         }
-    }
-    if (0..n).any(|i| c[i][i].val() <= 0.0) {
-        return Err("matrix is not positive definite".into());
-    }
-    let scales: Vec<f64> = (0..n).map(|i| c[i][i].val().sqrt()).collect();
-    let mut l = vec![vec![T::zero(); n]; n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = c[i][j] / scales[i] / scales[j];
-            for k in 0..j {
-                sum -= l[i][k] * l[j][k];
-            }
-            if i == j {
-                if sum.val() <= 0.0 || !sum.val().is_finite() {
-                    return Err("matrix is not positive definite".into());
+        let sym_tol = 1e-11 * (1.0 + max_diag);
+        // Enforce symmetry explicitly before factoring the lower triangle so
+        // asymmetric inputs cannot yield inconsistent sensitivities.
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if !c[i][j].all_lanes_finite()
+                    || !c[j][i].all_lanes_finite()
+                    || (c[i][j].val() - c[j][i].val()).abs() > sym_tol
+                {
+                    return Err("matrix must be symmetric".into());
                 }
-                l[i][j] = sum.sqrt();
-            } else {
-                l[i][j] = sum / l[j][j];
             }
         }
-    }
-    for (row, scale) in l.iter_mut().zip(scales) {
-        for value in row {
-            *value = *value * scale;
-            if !value.all_lanes_finite() {
-                return Err("non-finite Cholesky factor".into());
+        if (0..n).any(|i| c[i][i].val() <= 0.0) {
+            return Err("matrix is not positive definite".into());
+        }
+        let scales: Vec<f64> = (0..n).map(|i| c[i][i].val().sqrt()).collect();
+        let mut l = vec![vec![T::zero(); n]; n];
+        for i in 0..n {
+            for j in 0..=i {
+                let entry = if j < i {
+                    (c[i][j] + c[j][i]) * 0.5
+                } else {
+                    c[i][i]
+                };
+                let mut sum = entry / scales[i] / scales[j];
+                for k in 0..j {
+                    sum -= l[i][k] * l[j][k];
+                }
+                if i == j {
+                    if sum.val() <= 0.0 || !sum.val().is_finite() {
+                        return Err("matrix is not positive definite".into());
+                    }
+                    l[i][j] = sum.sqrt();
+                } else {
+                    l[i][j] = sum / l[j][j];
+                }
             }
         }
-    }
-    Ok(l)
+        for (row, scale) in l.iter_mut().zip(scales) {
+            for value in row {
+                *value = *value * scale;
+                if !value.all_lanes_finite() {
+                    return Err("non-finite Cholesky factor".into());
+                }
+            }
+        }
+        Ok(l)
+    })
 }
 pub fn cholesky_lower(c: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, String> {
     let n = c.len();

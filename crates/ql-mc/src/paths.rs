@@ -442,14 +442,34 @@ impl HestonQeSimulator {
             let log_next = s + (self.rate - self.div - 0.5 * v_int / dt) * dt + v_int.sqrt() * z_x;
             return (log_next, m.max(0.0));
         }
+        if m <= f64::MIN_POSITIVE {
+            let v_int = (0.5 * v.max(0.0) * dt).max(0.0);
+            let log_next = s + (self.rate - self.div) * dt - 0.5 * v_int + v_int.sqrt() * z_x;
+            return (log_next, 0.0);
+        }
         let s2 = if kappa.abs() < 1e-14 {
-            v * sig2 * dt
+            (v * sig2 * dt).max(0.0)
         } else {
             (v * sig2 * e / kappa * one_m_e + theta * sig2 / (2.0 * kappa) * one_m_e * one_m_e)
                 .max(0.0)
         };
-        let s2 = s2.max(1e-16);
-        let psi = s2 / (m * m).max(1e-16);
+        if s2 <= 0.0 {
+            let v_int = if kappa.abs() < 1e-12 {
+                v * dt
+            } else {
+                theta * dt + (v - theta) * one_m_e / kappa
+            }
+            .max(0.0);
+            let log_next = s + (self.rate - self.div) * dt - 0.5 * v_int + v_int.sqrt() * z_x;
+            return (log_next, m);
+        }
+        let cv = s2.sqrt() / m;
+        let psi = cv * cv;
+        if psi <= 0.0 {
+            let v_int = (0.5 * (v.max(0.0) + m) * dt).max(0.0);
+            let log_next = s + (self.rate - self.div) * dt - 0.5 * v_int + v_int.sqrt() * z_x;
+            return (log_next, m);
+        }
         let (b, aa, pp, beta, vv) = if psi <= 1.5 {
             let inv_psi = 2.0 / psi;
             let b2 = inv_psi - 1.0 + (inv_psi * (inv_psi - 1.0)).sqrt();
@@ -458,7 +478,7 @@ impl HestonQeSimulator {
             (b, aa, 0.0, 0.0, aa * (b + z_v) * (b + z_v))
         } else {
             let pp = (psi - 1.0) / (psi + 1.0);
-            let beta = (1.0 - pp) / m.max(1e-16);
+            let beta = (1.0 - pp) / m;
             let uu = ql_ad::Real::norm_cdf(z_v);
             let vv = if uu <= pp {
                 0.0
@@ -507,6 +527,7 @@ impl HestonQeSimulator {
         let rng = crate::PhiloxRng::new(self.seed);
         let steps = self.n_steps.max(1);
         let dt = self.expiry / steps as f64;
+        let qe_step = HestonQeStep::new(&self.params, dt, (self.rate - self.div) * dt).ok();
         let qe_constants = self.qe_constants(dt);
         let df = (-self.rate * self.expiry).exp();
         let log_spot = self.spot.ln();
@@ -520,8 +541,14 @@ impl HestonQeSimulator {
             let mut v_neg = v_pos;
             for j in 0..steps {
                 let z = rng.normal4(p as u64, j as u32);
-                (s_pos, v_pos) = self.qe_step(s_pos, v_pos, dt, z[0], z[1], qe_constants);
-                (s_neg, v_neg) = self.qe_step(s_neg, v_neg, dt, -z[0], -z[1], qe_constants);
+                (s_pos, v_pos) = qe_step
+                    .and_then(|step| step.advance(v_pos, z[0], z[1]).ok())
+                    .map(|(ret, vn)| (s_pos + ret, vn))
+                    .unwrap_or_else(|| self.qe_step(s_pos, v_pos, dt, z[0], z[1], qe_constants));
+                (s_neg, v_neg) = qe_step
+                    .and_then(|step| step.advance(v_neg, -z[0], -z[1]).ok())
+                    .map(|(ret, vn)| (s_neg + ret, vn))
+                    .unwrap_or_else(|| self.qe_step(s_neg, v_neg, dt, -z[0], -z[1], qe_constants));
             }
             let st_pos = s_pos.exp();
             let st_neg = s_neg.exp();

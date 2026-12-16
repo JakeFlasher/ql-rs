@@ -93,232 +93,246 @@ pub fn price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
 pub fn try_price_brigo_mercurio_g2_twist_and_swaption<T: Real>(
     s: &BrigoMercurioG2TwistSwaptionSpec<T>,
 ) -> Result<BrigoMercurioG2TwistSwaptionReport<T>, &'static str> {
-    if [
-        s.a,
-        s.sigma,
-        s.b,
-        s.eta,
-        s.rho,
-        s.flat_zero_rate,
-        s.option_expiry,
-        s.fixed_strike,
-        s.notional,
-    ]
-    .iter()
-    .any(|x| !x.all_lanes_finite())
-        || s.a.val() < 0.0
-        || s.b.val() < 0.0
-        || s.option_expiry.val() < 0.0
-        || s.swap_payment_times.is_empty()
-        || s.swap_payment_times
-            .iter()
-            .any(|t| !t.all_lanes_finite() || t.val() < s.option_expiry.val())
-        || s.swap_payment_times
-            .windows(2)
-            .any(|w| w[1].val() <= w[0].val())
-    {
-        return Err("invalid G2 swaption inputs");
-    }
-    let a = s.a;
-    let b = s.b;
-    let sig = s.sigma.abs().max_val(T::from_f64(1e-8));
-    let eta = s.eta.abs().max_val(T::from_f64(1e-8));
-    let rho = s
-        .rho
-        .max_val(T::from_f64(-0.999))
-        .min_val(T::from_f64(0.999));
-    let t0 = s.option_expiry.max_val(T::from_f64(1e-6));
-    let b_fn = |k: T, dt: T| G2PlusPlus::<T>::phi1(k * dt) * dt;
-    let v_fn = |u: T| {
-        let product =
-            |x: T, y: T| G2PlusPlus::<T>::integrated_b_product(x * u, y * u, 1.0) * u * u * u;
-        sig * sig * product(a, a)
-            + eta * eta * product(b, b)
-            + rho * sig * eta * product(a, b) * 2.0
-    };
-    let sx = (sig * sig * b_fn(a * 2.0, t0))
-        .max_val(T::from_f64(1e-16))
-        .sqrt();
-    let sy = (eta * eta * b_fn(b * 2.0, t0))
-        .max_val(T::from_f64(1e-16))
-        .sqrt();
-    let cxy = rho * sig * eta * b_fn(a + b, t0);
-    let rxy = quotient(cxy, (sx * sy).max_val(T::from_f64(1e-16)))
-        .max_val(T::from_f64(-0.999))
-        .min_val(T::from_f64(0.999));
-    let s1mr2 = (T::one() - rxy * rxy).max_val(T::from_f64(1e-12)).sqrt();
-    let ba = b_fn(a, t0);
-    let bb = b_fn(b, t0);
-    let difference = |x: T, y: T| G2PlusPlus::<T>::b_difference(x * t0, y * t0, 1.0) * t0 * t0;
-    let mux = -(sig * sig * ba * ba * 0.5 + rho * sig * eta * difference(a, b));
-    let muy = -(eta * eta * bb * bb * 0.5 + rho * sig * eta * difference(b, a));
-    let p0_t0 = (-s.flat_zero_rate * t0).exp();
-    let n = s.swap_payment_times.len();
-    let mut c_vec = Vec::with_capacity(n);
-    let mut a_vec = Vec::with_capacity(n);
-    let mut ba_vec = Vec::with_capacity(n);
-    let mut bb_vec = Vec::with_capacity(n);
-    let mut swap_pv = p0_t0;
-    let mut prev_t = t0;
-    let v_t0 = v_fn(t0);
-    for (i, &ti) in s.swap_payment_times.iter().enumerate() {
-        let dt = (ti - prev_t).max_val(T::from_f64(1e-6));
-        prev_t = ti;
-        let tau = (ti - t0).max_val(T::from_f64(1e-6));
-        let p0_ti = (-s.flat_zero_rate * ti).exp();
-        let ci = if i + 1 == n {
-            T::one() + s.fixed_strike * dt
-        } else {
-            s.fixed_strike * dt
-        };
-        swap_pv -= ci * p0_ti;
-        let ai = quotient(p0_ti, p0_t0) * (T::from_f64(0.5) * (v_fn(tau) - v_fn(ti) + v_t0)).exp();
-        c_vec.push(ci);
-        a_vec.push(ai);
-        ba_vec.push(b_fn(a, tau));
-        bb_vec.push(b_fn(b, tau));
-    }
-    if bb_vec
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if [
+            s.a,
+            s.sigma,
+            s.b,
+            s.eta,
+            s.rho,
+            s.flat_zero_rate,
+            s.option_expiry,
+            s.fixed_strike,
+            s.notional,
+        ]
         .iter()
-        .any(|b| !b.all_lanes_finite() || b.val() <= 0.0)
-    {
-        return Err("invalid G2 bond loadings");
-    }
-    let b_min = bb_vec.iter().map(|b| b.val()).fold(f64::INFINITY, f64::min);
-    let solve_y_star = |xq: T| -> Result<(T, Vec<T>), &'static str> {
-        let ca_ba_x: Vec<T> = (0..n)
-            .map(|i| c_vec[i] * a_vec[i] * (-ba_vec[i] * xq).exp())
-            .collect();
-        if ca_ba_x
-            .iter()
-            .any(|c| !c.all_lanes_finite() || c.val() < 0.0)
+        .any(|x| !x.all_lanes_finite())
+            || s.a.val() < 0.0
+            || s.b.val() < 0.0
+            || s.option_expiry.val() < 0.0
+            || s.swap_payment_times.is_empty()
+            || s.swap_payment_times
+                .iter()
+                .any(|t| !t.all_lanes_finite() || t.val() < s.option_expiry.val())
+            || s.swap_payment_times
+                .windows(2)
+                .any(|w| w[1].val() <= w[0].val())
         {
-            return Err("negative or non-finite G2 cashflows");
+            return Err("invalid G2 swaption inputs");
         }
-        let s0: f64 = ca_ba_x.iter().map(|c| c.val()).sum();
-        if !s0.is_finite() || s0 <= 0.0 {
-            return Err("invalid G2 critical-root scale");
-        }
-        let (lower, upper) = if s0 >= 1.0 {
-            (0.0, s0.ln() / b_min + 1.0)
-        } else {
-            // A single cashflow reaches one at ln(c_i)/b_i. The largest
-            // such root is a lower bound for the full positive sum.
-            let lower = ca_ba_x
-                .iter()
-                .zip(&bb_vec)
-                .filter(|(c, _)| c.val() > 0.0)
-                .map(|(c, b)| c.val().ln() / b.val())
-                .fold(f64::NEG_INFINITY, f64::max);
-            (lower - 1.0, 0.0)
+        let a = s.a;
+        let b = s.b;
+        let sig = s.sigma.abs().max_val(T::from_f64(1e-8));
+        let eta = s.eta.abs().max_val(T::from_f64(1e-8));
+        let rho = s
+            .rho
+            .max_val(T::from_f64(-0.999))
+            .min_val(T::from_f64(0.999));
+        let t0 = s.option_expiry.max_val(T::from_f64(1e-6));
+        let b_fn = |k: T, dt: T| G2PlusPlus::<T>::phi1(k * dt) * dt;
+        let v_fn = |u: T| {
+            let product =
+                |x: T, y: T| G2PlusPlus::<T>::integrated_b_product(x * u, y * u, 1.0) * u * u * u;
+            sig * sig * product(a, a)
+                + eta * eta * product(b, b)
+                + rho * sig * eta * product(a, b) * 2.0
         };
-        let f_scalar = |yv: f64| {
-            if yv == 0.0 {
-                return s0 - 1.0;
+        let sx = (sig * sig * b_fn(a * 2.0, t0))
+            .max_val(T::from_f64(1e-16))
+            .sqrt();
+        let sy = (eta * eta * b_fn(b * 2.0, t0))
+            .max_val(T::from_f64(1e-16))
+            .sqrt();
+        let cxy = rho * sig * eta * b_fn(a + b, t0);
+        let rxy = quotient(cxy, (sx * sy).max_val(T::from_f64(1e-16)))
+            .max_val(T::from_f64(-0.999))
+            .min_val(T::from_f64(0.999));
+        let s1mr2 = (T::one() - rxy * rxy).max_val(T::from_f64(1e-12)).sqrt();
+        let ba = b_fn(a, t0);
+        let bb = b_fn(b, t0);
+        let difference = |x: T, y: T| G2PlusPlus::<T>::b_difference(x * t0, y * t0, 1.0) * t0 * t0;
+        let mux = -(sig * sig * ba * ba * 0.5 + rho * sig * eta * difference(a, b));
+        let muy = -(eta * eta * bb * bb * 0.5 + rho * sig * eta * difference(b, a));
+        let p0_t0 = (-s.flat_zero_rate * t0).exp();
+        let n = s.swap_payment_times.len();
+        let mut c_vec = Vec::with_capacity(n);
+        let mut a_vec = Vec::with_capacity(n);
+        let mut ba_vec = Vec::with_capacity(n);
+        let mut bb_vec = Vec::with_capacity(n);
+        let mut swap_pv = p0_t0;
+        let mut prev_t = t0;
+        let v_t0 = v_fn(t0);
+        for (i, &ti) in s.swap_payment_times.iter().enumerate() {
+            let dt = (ti - prev_t).max_val(T::from_f64(1e-6));
+            prev_t = ti;
+            let tau = (ti - t0).max_val(T::from_f64(1e-6));
+            let p0_ti = (-s.flat_zero_rate * ti).exp();
+            let ci = if i + 1 == n {
+                T::one() + s.fixed_strike * dt
+            } else {
+                s.fixed_strike * dt
+            };
+            swap_pv -= ci * p0_ti;
+            let ai =
+                quotient(p0_ti, p0_t0) * (T::from_f64(0.5) * (v_fn(tau) - v_fn(ti) + v_t0)).exp();
+            c_vec.push(ci);
+            a_vec.push(ai);
+            ba_vec.push(b_fn(a, tau));
+            bb_vec.push(b_fn(b, tau));
+        }
+        if bb_vec
+            .iter()
+            .any(|b| !b.all_lanes_finite() || b.val() <= 0.0)
+        {
+            return Err("invalid G2 bond loadings");
+        }
+        let b_min = bb_vec.iter().map(|b| b.val()).fold(f64::INFINITY, f64::min);
+        let solve_y_star = |xq: T| -> Result<(T, Vec<T>), &'static str> {
+            let ca_ba_x: Vec<T> = (0..n)
+                .map(|i| c_vec[i] * a_vec[i] * (-ba_vec[i] * xq).exp())
+                .collect();
+            if ca_ba_x
+                .iter()
+                .any(|c| !c.all_lanes_finite() || c.val() < 0.0)
+            {
+                return Err("negative or non-finite G2 cashflows");
             }
-            ca_ba_x
-                .iter()
-                .zip(&bb_vec)
-                .filter(|(c, _)| c.val() > 0.0)
-                .map(|(c, b)| (c.val().ln() - b.val() * yv).exp())
-                .sum::<f64>()
-                - 1.0
+            let s0: f64 = ca_ba_x.iter().map(|c| c.val()).sum();
+            if !s0.is_finite() || s0 <= 0.0 {
+                return Err("invalid G2 critical-root scale");
+            }
+            let (lower, upper) = if s0 >= 1.0 {
+                (0.0, s0.ln() / b_min + 1.0)
+            } else {
+                // A single cashflow reaches one at ln(c_i)/b_i. The largest
+                // such root is a lower bound for the full positive sum.
+                let lower = ca_ba_x
+                    .iter()
+                    .zip(&bb_vec)
+                    .filter(|(c, _)| c.val() > 0.0)
+                    .map(|(c, b)| c.val().ln() / b.val())
+                    .fold(f64::NEG_INFINITY, f64::max);
+                (lower - 1.0, 0.0)
+            };
+            let f_scalar = |yv: f64| {
+                if yv == 0.0 {
+                    return s0 - 1.0;
+                }
+                ca_ba_x
+                    .iter()
+                    .zip(&bb_vec)
+                    .filter(|(c, _)| c.val() > 0.0)
+                    .map(|(c, b)| (c.val().ln() - b.val() * yv).exp())
+                    .sum::<f64>()
+                    - 1.0
+            };
+            let root = brent_solve(f_scalar, lower, upper, 1e-12, 128)
+                .map_err(|_| "G2 critical root did not converge")?;
+            let residual_and_slope = |y: T| {
+                let mut residual = -T::one();
+                let mut slope = T::zero();
+                for i in 0..n {
+                    let term = ca_ba_x[i] * (-bb_vec[i] * y).exp();
+                    residual += term;
+                    slope -= bb_vec[i] * term;
+                }
+                (residual, slope)
+            };
+            let mut y = T::from_f64(root);
+            for _ in 0..3 {
+                let (residual, slope) = residual_and_slope(y);
+                if !residual.all_lanes_finite() || !slope.all_lanes_finite() || slope.val() >= 0.0 {
+                    return Err("invalid G2 critical-root slope");
+                }
+                y -= quotient(residual, slope);
+            }
+            let (residual, _) = residual_and_slope(y);
+            if !y.all_lanes_finite() || !residual.all_lanes_finite() || residual.val().abs() > 1e-11
+            {
+                return Err("G2 critical-root residual exceeds tolerance");
+            }
+            Ok((y, ca_ba_x))
         };
-        let root = brent_solve(f_scalar, lower, upper, 1e-12, 128)
-            .map_err(|_| "G2 critical root did not converge")?;
-        let residual_and_slope = |y: T| {
-            let mut residual = -T::one();
-            let mut slope = T::zero();
+        let (y_star_mean, _) = solve_y_star(mux)?;
+        let sy_s1mr2 = sy * s1mr2;
+        let h2_shift: Vec<T> = bb_vec.iter().map(|&bb| bb * sy_s1mr2).collect();
+        let kappa_base: Vec<T> = bb_vec
+            .iter()
+            .map(|&bb| muy - T::from_f64(0.5) * (T::one() - rxy * rxy) * sy * sy * bb)
+            .collect();
+        let mut payer = T::zero();
+        let mut receiver = T::zero();
+        for q in 0..9 {
+            let xq = mux + sx * T::from_f64(Z_GH9[q]);
+            let (yq, ca_ba_x) = solve_y_star(xq)?;
+            let h1 = quotient(yq - muy, sy_s1mr2) - quotient(rxy * T::from_f64(Z_GH9[q]), s1mr2);
+            let mut sum_pay = (-h1).norm_cdf();
+            let mut sum_rec = -h1.norm_cdf();
             for i in 0..n {
-                let term = ca_ba_x[i] * (-bb_vec[i] * y).exp();
-                residual += term;
-                slope -= bb_vec[i] * term;
+                let h2 = h1 + h2_shift[i];
+                let kappa_i = -bb_vec[i] * (kappa_base[i] + rxy * sy * T::from_f64(Z_GH9[q]));
+                let coef = ca_ba_x[i] * kappa_i.exp();
+                sum_pay -= coef * (-h2).norm_cdf();
+                sum_rec += coef * h2.norm_cdf();
             }
-            (residual, slope)
+            payer += T::from_f64(W_GH9[q]) * sum_pay;
+            receiver += T::from_f64(W_GH9[q]) * sum_rec;
+        }
+        payer *= s.notional * p0_t0;
+        receiver *= s.notional * p0_t0;
+        let underlying = s.notional * swap_pv;
+        let t_first = s.swap_payment_times[0];
+        let t_first_safe = t_first.max_val(T::from_f64(1e-6));
+        let t_last = s.swap_payment_times[n - 1];
+        let t_last_safe = t_last.max_val(T::from_f64(1e-6));
+        let ts = quotient(b_fn(a, t_first), t_first_safe);
+        let tl = quotient(b_fn(a, t_last), t_last_safe);
+        let us = quotient(b_fn(b, t_first), t_first_safe);
+        let ul = quotient(b_fn(b, t_last), t_last_safe);
+        let (xs, xl, ys, yl) = (ts * sx, tl * sx, us * sy, ul * sy);
+        let vs = xs * xs + ys * ys + T::from_f64(2.0) * ts * us * cxy;
+        let vl = xl * xl + yl * yl + T::from_f64(2.0) * tl * ul * cxy;
+        let cv = xs * xl + ys * yl + (ts * ul + tl * us) * cxy;
+        let ycorr = if cv.val() > 0.0
+            && (vs.val().max(0.0).sqrt() * vl.val().max(0.0).sqrt()) > 1e-12
+            && (sx * sy).val() > 1e-16
+            && rxy.val().abs() < 0.999
+        {
+            // Cancellation-free Lagrange identity: vs * vl - cv^2 = (1 - rxy^2) * (xs*yl - xl*ys)^2.
+            let u = quotient(s1mr2 * (xs * yl - xl * ys), cv);
+            quotient(T::one(), (T::one() + u * u).sqrt())
+        } else {
+            quotient(cv, (vs.sqrt() * vl.sqrt()).max_val(T::from_f64(1e-12)))
         };
-        let mut y = T::from_f64(root);
-        for _ in 0..3 {
-            let (residual, slope) = residual_and_slope(y);
-            if !residual.all_lanes_finite() || !slope.all_lanes_finite() || slope.val() >= 0.0 {
-                return Err("invalid G2 critical-root slope");
-            }
-            y -= quotient(residual, slope);
-        }
-        let (residual, _) = residual_and_slope(y);
-        if !y.all_lanes_finite() || !residual.all_lanes_finite() || residual.val().abs() > 1e-11 {
-            return Err("G2 critical-root residual exceeds tolerance");
-        }
-        Ok((y, ca_ba_x))
-    };
-    let (y_star_mean, _) = solve_y_star(mux)?;
-    let sy_s1mr2 = sy * s1mr2;
-    let h2_shift: Vec<T> = bb_vec.iter().map(|&bb| bb * sy_s1mr2).collect();
-    let kappa_base: Vec<T> = bb_vec
+        let parity_error = (payer - receiver - underlying).abs();
+        if [
+            payer,
+            receiver,
+            underlying,
+            sx,
+            sy,
+            rxy,
+            ycorr,
+            parity_error,
+        ]
         .iter()
-        .map(|&bb| muy - T::from_f64(0.5) * (T::one() - rxy * rxy) * sy * sy * bb)
-        .collect();
-    let mut payer = T::zero();
-    let mut receiver = T::zero();
-    for q in 0..9 {
-        let xq = mux + sx * T::from_f64(Z_GH9[q]);
-        let (yq, ca_ba_x) = solve_y_star(xq)?;
-        let h1 = quotient(yq - muy, sy_s1mr2) - quotient(rxy * T::from_f64(Z_GH9[q]), s1mr2);
-        let mut sum_pay = (-h1).norm_cdf();
-        let mut sum_rec = -h1.norm_cdf();
-        for i in 0..n {
-            let h2 = h1 + h2_shift[i];
-            let kappa_i = -bb_vec[i] * (kappa_base[i] + rxy * sy * T::from_f64(Z_GH9[q]));
-            let coef = ca_ba_x[i] * kappa_i.exp();
-            sum_pay -= coef * (-h2).norm_cdf();
-            sum_rec += coef * h2.norm_cdf();
+        .any(|x| !x.all_lanes_finite())
+        {
+            return Err("non-finite G2 swaption valuation");
         }
-        payer += T::from_f64(W_GH9[q]) * sum_pay;
-        receiver += T::from_f64(W_GH9[q]) * sum_rec;
-    }
-    payer *= s.notional * p0_t0;
-    receiver *= s.notional * p0_t0;
-    let underlying = s.notional * swap_pv;
-    let t_first = s.swap_payment_times[0];
-    let t_first_safe = t_first.max_val(T::from_f64(1e-6));
-    let t_last = s.swap_payment_times[n - 1];
-    let t_last_safe = t_last.max_val(T::from_f64(1e-6));
-    let ts = quotient(b_fn(a, t_first), t_first_safe);
-    let tl = quotient(b_fn(a, t_last), t_last_safe);
-    let us = quotient(b_fn(b, t_first), t_first_safe);
-    let ul = quotient(b_fn(b, t_last), t_last_safe);
-    let (xs, xl, ys, yl) = (ts * sx, tl * sx, us * sy, ul * sy);
-    let vs = xs * xs + ys * ys + T::from_f64(2.0) * ts * us * cxy;
-    let vl = xl * xl + yl * yl + T::from_f64(2.0) * tl * ul * cxy;
-    let cv = xs * xl + ys * yl + (ts * ul + tl * us) * cxy;
-    let ycorr = quotient(cv, (vs.sqrt() * vl.sqrt()).max_val(T::from_f64(1e-12)));
-    let parity_error = (payer - receiver - underlying).abs();
-    if [
-        payer,
-        receiver,
-        underlying,
-        sx,
-        sy,
-        rxy,
-        ycorr,
-        parity_error,
-    ]
-    .iter()
-    .any(|x| !x.all_lanes_finite())
-    {
-        return Err("non-finite G2 swaption valuation");
-    }
-    Ok(BrigoMercurioG2TwistSwaptionReport {
-        sigma_x_expiry: sx,
-        sigma_y_expiry: sy,
-        terminal_factor_correlation: rxy,
-        corr_xy_expiry: rxy,
-        zero_rate_2y_10y_correlation: ycorr,
-        yield_twist_correlation: ycorr,
-        payer_swaption_pv: payer,
-        receiver_swaption_pv: receiver,
-        underlying_swap_pv: underlying,
-        payer_receiver_parity_error: parity_error,
-        critical_y_star_at_mean: y_star_mean,
+        Ok(BrigoMercurioG2TwistSwaptionReport {
+            sigma_x_expiry: sx,
+            sigma_y_expiry: sy,
+            terminal_factor_correlation: rxy,
+            corr_xy_expiry: rxy,
+            zero_rate_2y_10y_correlation: ycorr,
+            yield_twist_correlation: ycorr,
+            payer_swaption_pv: payer,
+            receiver_swaption_pv: receiver,
+            underlying_swap_pv: underlying,
+            payer_receiver_parity_error: parity_error,
+            critical_y_star_at_mean: y_star_mean,
+        })
     })
 }
 

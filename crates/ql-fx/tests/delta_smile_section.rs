@@ -140,3 +140,41 @@ fn ambiguous_knots_and_nonfinite_market_lanes_fail_explicitly() {
         Err(FxSmileError::InvalidStrike)
     );
 }
+
+#[test]
+fn fx_smile_section_rolls_back_tape_on_err() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+
+    let guard = TapeScope::guard();
+    let (k1, v1, k2, v2, k_q) = TapeScope::with_active(|t| {
+        (
+            t.input(0.9),
+            t.input(0.20),
+            t.input(1.2),
+            t.input(0.05),
+            t.input(2.0),
+        )
+    });
+    let before = TapeScope::with_active(|t| t.len());
+    // Extrapolation into negative vol rolls back tape ops in `volatility`.
+    let sec = FxSmileSection::new(vec![(k1, v1), (k2, v2)], Linear, false).unwrap();
+    let before_vol = TapeScope::with_active(|t| t.len());
+    assert_eq!(sec.volatility(k_q), Err(FxSmileError::InvalidVolatility));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_vol);
+
+    // Overflowing secant in `new` rolls back tape ops.
+    let (k_a, k_b, v_big) =
+        TapeScope::with_active(|t| (t.input(1.0), t.input(1.0_f64.next_up()), t.input(1e305)));
+    let before_new = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        FxSmileSection::new(
+            vec![(k_a, TapeVar::from_f64(0.1)), (k_b, v_big), (k2, v2)],
+            CubicSpline,
+            false
+        ),
+        Err(FxSmileError::Numerical)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_new);
+    assert!(before <= before_new);
+    drop(guard.stop());
+}

@@ -1,7 +1,7 @@
 //! Growth-only zero-coupon inflation swap on two dated CPI observations.
 //! The annual fixed rate compounds over the unadjusted contract dates.
 use crate::{CpiInterpolation, CpiObservation, DatedCpiError, MonthlyCpiHistory, MonthlyCpiIndex};
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::{CashflowDiscount, DatedCashflowError, SwapValuationDates, YieldTermStructure};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
@@ -132,92 +132,94 @@ impl DatedZciis {
         fixed_rate: T,
         mut forecast: impl FnMut(Date) -> Result<T, E>,
     ) -> Result<DatedZciisValue<T>, E> {
-        if !fixed_rate.all_lanes_finite()
-            || fixed_rate.val() <= -1.
-            || !dates.valid(as_of, discount.reference_date())
-        {
-            return Err(DatedZciisError::InvalidTerms.into());
-        }
-        let inflation = dates.entitled(self.inflation_payment);
-        let fixed = dates.entitled(self.fixed_payment);
-        let mut v = DatedZciisValue {
-            npv: T::zero(),
-            fixed_leg_npv: T::zero(),
-            inflation_leg_npv: T::zero(),
-            fixed_leg_bps: T::zero(),
-            fair_fixed_rate: None,
-            start_cpi: None,
-            end_cpi: None,
-        };
-        if !inflation && !fixed {
-            return Ok(v);
-        }
-        let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)
-            .map_err(DatedZciisError::from)?;
-        let sign = match self.side {
-            ZciisSide::PayFixed => 1.,
-            ZciisSide::PayInflation => -1.,
-        };
-        let mut infl_growth_pv = T::zero();
-        let mut inflation_df = T::zero();
-        if inflation {
-            let start = self
-                .start
-                .level(&self.index, as_of, history, &mut forecast)?;
-            let end = self.end.level(&self.index, as_of, history, forecast)?;
-            let p = df
-                .at(self.inflation_payment)
-                .map_err(DatedZciisError::from)?;
-            inflation_df = p;
-            infl_growth_pv = ((end - start) / start) * p;
-            v.inflation_leg_npv = infl_growth_pv * (sign * self.notional);
-            v.start_cpi = Some(start);
-            v.end_cpi = Some(end);
-        }
-        if fixed {
-            let p = df.at(self.fixed_payment).map_err(DatedZciisError::from)?;
-            let scale = p * (-sign * self.notional);
-            v.fixed_leg_npv = (fixed_rate.ln_1p() * self.years).exp_m1() * scale;
-            // Use the bumped compounded level and 1-exp(-delta) to avoid
-            // cancellation between nearly equal compounded cash amounts.
-            let bump = T::from_f64(1e-4);
-            let step = (bump / (T::one() + fixed_rate)).ln_1p() * self.years;
-            v.fixed_leg_bps =
-                ((fixed_rate + bump).ln_1p() * self.years).exp() * (-(-step).exp_m1()) * scale;
-            let growth = infl_growth_pv / p;
-            if !growth.all_lanes_finite() {
-                return Err(DatedZciisError::InvalidValue.into());
+        TapeScope::rollback_on_err(|| {
+            if !fixed_rate.all_lanes_finite()
+                || fixed_rate.val() <= -1.
+                || !dates.valid(as_of, discount.reference_date())
+            {
+                return Err(DatedZciisError::InvalidTerms.into());
             }
-            let log_level = if growth.val() > -0.5 {
-                Some(growth.ln_1p())
-            } else if let (Some(start), Some(end)) = (v.start_cpi, v.end_cpi) {
-                // In severe deflation, 1 + (end-start)/start can round to zero.
-                if self.fixed_payment == self.inflation_payment {
-                    Some(end.ln() - start.ln())
-                } else {
-                    let level = (p - inflation_df + inflation_df * (end / start)) / p;
-                    (level.val() > 0.).then(|| level.ln())
-                }
-            } else {
-                None
+            let inflation = dates.entitled(self.inflation_payment);
+            let fixed = dates.entitled(self.fixed_payment);
+            let mut v = DatedZciisValue {
+                npv: T::zero(),
+                fixed_leg_npv: T::zero(),
+                inflation_leg_npv: T::zero(),
+                fixed_leg_bps: T::zero(),
+                fair_fixed_rate: None,
+                start_cpi: None,
+                end_cpi: None,
             };
-            if let Some(log_level) = log_level {
-                let k = (log_level / self.years).exp_m1();
-                if !k.all_lanes_finite() {
+            if !inflation && !fixed {
+                return Ok(v);
+            }
+            let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)
+                .map_err(DatedZciisError::from)?;
+            let sign = match self.side {
+                ZciisSide::PayFixed => 1.,
+                ZciisSide::PayInflation => -1.,
+            };
+            let mut infl_growth_pv = T::zero();
+            let mut inflation_df = T::zero();
+            if inflation {
+                let start = self
+                    .start
+                    .level(&self.index, as_of, history, &mut forecast)?;
+                let end = self.end.level(&self.index, as_of, history, forecast)?;
+                let p = df
+                    .at(self.inflation_payment)
+                    .map_err(DatedZciisError::from)?;
+                inflation_df = p;
+                infl_growth_pv = ((end - start) / start) * p;
+                v.inflation_leg_npv = infl_growth_pv * (sign * self.notional);
+                v.start_cpi = Some(start);
+                v.end_cpi = Some(end);
+            }
+            if fixed {
+                let p = df.at(self.fixed_payment).map_err(DatedZciisError::from)?;
+                let scale = p * (-sign * self.notional);
+                v.fixed_leg_npv = (fixed_rate.ln_1p() * self.years).exp_m1() * scale;
+                // Use the bumped compounded level and 1-exp(-delta) to avoid
+                // cancellation between nearly equal compounded cash amounts.
+                let bump = T::from_f64(1e-4);
+                let step = (bump / (T::one() + fixed_rate)).ln_1p() * self.years;
+                v.fixed_leg_bps =
+                    ((fixed_rate + bump).ln_1p() * self.years).exp() * (-(-step).exp_m1()) * scale;
+                let growth = infl_growth_pv / p;
+                if !growth.all_lanes_finite() {
                     return Err(DatedZciisError::InvalidValue.into());
                 }
-                if k.val() > -1. {
-                    v.fair_fixed_rate = Some(k);
+                let log_level = if growth.val() > -0.5 {
+                    Some(growth.ln_1p())
+                } else if let (Some(start), Some(end)) = (v.start_cpi, v.end_cpi) {
+                    // In severe deflation, 1 + (end-start)/start can round to zero.
+                    if self.fixed_payment == self.inflation_payment {
+                        Some(end.ln() - start.ln())
+                    } else {
+                        let level = (p - inflation_df + inflation_df * (end / start)) / p;
+                        (level.val() > 0.).then(|| level.ln())
+                    }
+                } else {
+                    None
+                };
+                if let Some(log_level) = log_level {
+                    let k = (log_level / self.years).exp_m1();
+                    if !k.all_lanes_finite() {
+                        return Err(DatedZciisError::InvalidValue.into());
+                    }
+                    if k.val() > -1. {
+                        v.fair_fixed_rate = Some(k);
+                    }
                 }
             }
-        }
-        v.npv = v.fixed_leg_npv + v.inflation_leg_npv;
-        if ![v.npv, v.fixed_leg_npv, v.inflation_leg_npv, v.fixed_leg_bps]
-            .iter()
-            .all(|n| n.all_lanes_finite())
-        {
-            return Err(DatedZciisError::InvalidValue.into());
-        }
-        Ok(v)
+            v.npv = v.fixed_leg_npv + v.inflation_leg_npv;
+            if ![v.npv, v.fixed_leg_npv, v.inflation_leg_npv, v.fixed_leg_bps]
+                .iter()
+                .all(|n| n.all_lanes_finite())
+            {
+                return Err(DatedZciisError::InvalidValue.into());
+            }
+            Ok(v)
+        })
     }
 }

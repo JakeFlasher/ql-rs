@@ -104,6 +104,8 @@ fn amc_policy_pays_at_maturity_when_not_exercised_early() {
     let policy = ExerciseBoundaryPolicy {
         coeffs: vec![Vec::new()],
         spot_scale: 100.0,
+        in_sample_continuation: f64::INFINITY,
+        is_call: true,
     };
     let (value, _) = amc.price_with_policy(&policy, 90.0, 100.0, 0.0, 0.01, 1.0, true);
     assert!((value - (100.0 - 90.0 * (-0.01_f64).exp())).abs() < 1e-12);
@@ -184,5 +186,203 @@ fn amc_rank_deficient_design_preserves_deterministic_continuations() {
     assert_eq!(
         policy,
         engine.calibrate_policy(100.0, 80.0, 0.0, 0.0, 1.0, false)
+    );
+}
+
+#[test]
+fn amc_t0_exercise_empty_coeffs_ad_parity_and_call_policy_flag() {
+    use ql_ad::{Dual, Real};
+
+    // 1. Deep-ITM put exercises deterministically at t = 0 with exact AD Greeks.
+    let deep = AmcEngine {
+        n_calibration_paths: 1_024,
+        n_valuation_paths: 4_096,
+        n_steps: 4,
+        basis_degree: 2,
+        seed: 42,
+    };
+    let (price, se) = deep.price_american(100.0, 10.0, 0.01, 0.20, 5.0, false);
+    assert!((price - 90.0).abs() < 1e-12, "got {price}");
+    assert_eq!(se, 0.0);
+
+    let deep_policy = deep.calibrate_policy(100.0, 10.0, 0.01, 0.20, 5.0, false);
+    let deep_ad = deep.price_with_policy_ad(
+        &deep_policy,
+        Dual::<3>::variable(10.0, 0),
+        Dual::<3>::from_f64(100.0),
+        Dual::<3>::variable(0.20, 1),
+        Dual::<3>::from_f64(0.0),
+        Dual::<3>::variable(0.01, 2),
+        Dual::<3>::from_f64(5.0),
+    );
+    assert!((deep_ad.val - 90.0).abs() < 1e-12);
+    assert!((deep_ad.d[0] - (-1.0)).abs() < 1e-12);
+    assert!(deep_ad.d[1].abs() < 1e-12);
+    assert!(deep_ad.d[2].abs() < 1e-12);
+
+    // 2. OTM call with empty early regression steps: f64 and AD paths match identically and preserve is_call.
+    let otm_call = AmcEngine {
+        n_calibration_paths: 256,
+        n_valuation_paths: 4_096,
+        n_steps: 10,
+        basis_degree: 3,
+        seed: 7,
+    };
+    let call_policy = otm_call.calibrate_policy_with_div(125.0, 100.0, 0.25, 0.02, 0.06, 1.0, true);
+    assert!(call_policy.is_call);
+    assert!(
+        call_policy.coeffs.iter().skip(1).any(|c| c.is_empty()),
+        "expected empty early steps for OTM call calibration"
+    );
+    let (p_f64, _) =
+        otm_call.price_with_policy_and_div(&call_policy, 125.0, 100.0, 0.25, 0.02, 0.06, 1.0, true);
+    let p_ad_div = otm_call.price_with_policy_ad_and_div(
+        &call_policy,
+        100.0,
+        125.0,
+        0.02,
+        0.06,
+        0.25,
+        1.0,
+        true,
+    );
+    let p_ad = otm_call.price_with_policy_ad(&call_policy, 100.0, 125.0, 0.02, 0.06, 0.25, 1.0);
+    assert!(
+        (p_f64 - p_ad_div).abs() < 1e-12,
+        "f64={p_f64} vs ad_div={p_ad_div}"
+    );
+    assert!((p_f64 - p_ad).abs() < 1e-12, "f64={p_f64} vs ad={p_ad}");
+}
+
+#[test]
+fn andersen_broadie_upper_bound_ad_matches_crn_fd() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+
+    let amc = AmcEngine {
+        n_calibration_paths: 2_048,
+        n_valuation_paths: 1_024,
+        n_steps: 8,
+        basis_degree: 3,
+        seed: 42,
+    };
+    let (s0, k0, r0, q0, v0, t0) = (98.0, 100.0, 0.05, 0.0, 0.25, 1.0);
+    let policy = amc.calibrate_policy_with_div(k0, s0, v0, r0, q0, t0, false);
+
+    let ad = amc.andersen_broadie_primal_dual_bounds(
+        &policy,
+        Dual::<4>::variable(s0, 0),
+        Dual::<4>::variable(k0, 3),
+        Dual::<4>::variable(r0, 1),
+        Dual::<4>::from_f64(q0),
+        Dual::<4>::variable(v0, 2),
+        Dual::<4>::from_f64(t0),
+        false,
+        16,
+    );
+
+    let hs = 1e-5;
+    let hk = 1e-5;
+    let hr = 1e-6;
+    let hv = 1e-6;
+    let up_s =
+        amc.andersen_broadie_primal_dual_bounds(&policy, s0 + hs, k0, r0, q0, v0, t0, false, 16);
+    let dn_s =
+        amc.andersen_broadie_primal_dual_bounds(&policy, s0 - hs, k0, r0, q0, v0, t0, false, 16);
+    let up_k =
+        amc.andersen_broadie_primal_dual_bounds(&policy, s0, k0 + hk, r0, q0, v0, t0, false, 16);
+    let dn_k =
+        amc.andersen_broadie_primal_dual_bounds(&policy, s0, k0 - hk, r0, q0, v0, t0, false, 16);
+    let up_r =
+        amc.andersen_broadie_primal_dual_bounds(&policy, s0, k0, r0 + hr, q0, v0, t0, false, 16);
+    let dn_r =
+        amc.andersen_broadie_primal_dual_bounds(&policy, s0, k0, r0 - hr, q0, v0, t0, false, 16);
+    let up_v =
+        amc.andersen_broadie_primal_dual_bounds(&policy, s0, k0, r0, q0, v0 + hv, t0, false, 16);
+    let dn_v =
+        amc.andersen_broadie_primal_dual_bounds(&policy, s0, k0, r0, q0, v0 - hv, t0, false, 16);
+
+    let fd_hi_s = (up_s.upper_bound - dn_s.upper_bound) / (2.0 * hs);
+    let fd_hi_k = (up_k.upper_bound - dn_k.upper_bound) / (2.0 * hk);
+    let fd_hi_r = (up_r.upper_bound - dn_r.upper_bound) / (2.0 * hr);
+    let fd_hi_v = (up_v.upper_bound - dn_v.upper_bound) / (2.0 * hv);
+    assert!(
+        (ad.upper_bound.d[0] - fd_hi_s).abs() < 1e-5,
+        "AB upper d/dS AD={} vs FD={fd_hi_s}",
+        ad.upper_bound.d[0]
+    );
+    assert!(
+        (ad.upper_bound.d[3] - fd_hi_k).abs() < 1e-5,
+        "AB upper d/dK AD={} vs FD={fd_hi_k}",
+        ad.upper_bound.d[3]
+    );
+    assert!(
+        (ad.upper_bound.d[1] - fd_hi_r).abs() < 1e-4,
+        "AB upper d/dr AD={} vs FD={fd_hi_r}",
+        ad.upper_bound.d[1]
+    );
+    assert!(
+        (ad.upper_bound.d[2] - fd_hi_v).abs() < 1e-4,
+        "AB upper d/dvol AD={} vs FD={fd_hi_v}",
+        ad.upper_bound.d[2]
+    );
+
+    // Reverse-mode TapeVar agrees with Dual<4> to machine precision.
+    let guard = TapeScope::guard();
+    let s_tv = TapeScope::with_active(|t| t.input(s0));
+    let k_tv = TapeScope::with_active(|t| t.input(k0));
+    let r_tv = TapeScope::with_active(|t| t.input(r0));
+    let v_tv = TapeScope::with_active(|t| t.input(v0));
+    let tv_bounds = amc.andersen_broadie_primal_dual_bounds(
+        &policy,
+        s_tv,
+        k_tv,
+        r_tv,
+        TapeVar::from_f64(q0),
+        v_tv,
+        TapeVar::from_f64(t0),
+        false,
+        16,
+    );
+    let tape = guard.stop().expect("active ArenaTape");
+    let adj = tape.gradient_from(tv_bounds.upper_bound);
+    assert!((tv_bounds.upper_bound.val() - ad.upper_bound.val).abs() < 1e-12);
+    assert!((adj.gradient(s_tv) - ad.upper_bound.d[0]).abs() < 1e-10);
+    assert!((adj.gradient(r_tv) - ad.upper_bound.d[1]).abs() < 1e-10);
+    assert!((adj.gradient(v_tv) - ad.upper_bound.d[2]).abs() < 1e-10);
+    assert!((adj.gradient(k_tv) - ad.upper_bound.d[3]).abs() < 1e-10);
+
+    // Deep-ITM put respects t = 0 exercise in both lower and upper bounds.
+    let deep_policy = amc.calibrate_policy(100.0, 10.0, 0.01, 0.20, 5.0, false);
+    let deep_ab = amc.andersen_broadie_primal_dual_bounds(
+        &deep_policy,
+        10.0,
+        100.0,
+        0.20,
+        0.0,
+        0.01,
+        5.0,
+        false,
+        8,
+    );
+    assert!((deep_ab.lower_bound - 90.0).abs() < 1e-12);
+    assert!(deep_ab.lower_se.abs() < 1e-12);
+    assert!(deep_ab.upper_bound >= 90.0 - 1e-12);
+}
+
+#[test]
+fn heston_qe_simulator_is_accurate_in_low_variance_regime() {
+    let p = HestonParams {
+        v0: 1e-12,
+        kappa: 1.0,
+        theta: 1e-12,
+        sigma_v: 1e-6,
+        rho: -0.5,
+    };
+    let sim = HestonQeSimulator::new(p, 100.0, 0.0, 0.0, 1.0, 4_096, 16, 42);
+    let (price, se) = sim.price_european(100.0, true);
+    let exact = ql_vol::black_scholes_price(100.0, 100.0, 1e-6, 1.0, 0.0, 0.0, true);
+    assert!(
+        (price - exact).abs() < 3.5 * se + 1e-7,
+        "low-variance Heston QE price={price:.6e} +/- {se:.3e} vs exact={exact:.6e}"
     );
 }

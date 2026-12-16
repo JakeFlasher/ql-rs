@@ -139,41 +139,50 @@ pub(crate) fn lift_multivariate_ift_knots<T: Real, C, E>(
     build: impl Fn(&[T]) -> Result<C, E>,
     residual_at: impl Fn(&C, usize) -> Result<(T, f64), E>,
 ) -> Result<C, E> {
-    let n = primal_knots.len();
-    let mut solved: Vec<T> = primal_knots.iter().map(|&v| T::from_f64(v)).collect();
-    let passes = if T::needs_second_order() { 2 } else { 1 };
-    for _ in 0..passes {
-        let c = build(&solved)?;
-        let mut centered = Vec::with_capacity(n);
-        let mut active = T::needs_second_order();
+    TapeScope::rollback_on_err(|| {
+        let n = primal_knots.len();
+        let mut solved: Vec<T> = primal_knots.iter().map(|&v| T::from_f64(v)).collect();
+        let passes = if T::needs_second_order() { 2 } else { 1 };
+        for _ in 0..passes {
+            let c = build(&solved)?;
+            let mut centered = Vec::with_capacity(n);
+            let mut active = T::needs_second_order();
+            let mut primal_ok = true;
+            for i in 0..n {
+                let (diff, tol) = residual_at(&c, i)?;
+                if !diff.all_lanes_finite() {
+                    return Err(invalid_err());
+                }
+                if diff.val().abs() > tol {
+                    primal_ok = false;
+                }
+                let delta = diff - T::from_f64(diff.val());
+                active |= delta.has_nonzero_derivative_lanes();
+                centered.push(delta);
+            }
+            if !active {
+                if !primal_ok {
+                    return Err(invalid_err());
+                }
+                return Ok(c);
+            }
+            for row in 0..n {
+                let mut step = T::zero();
+                for col in 0..n {
+                    step = centered[col].mul_add(T::from_f64(quote_sensitivity[(row, col)]), step);
+                }
+                solved[row] -= step;
+            }
+        }
+        let out = build(&solved)?;
         for i in 0..n {
-            let (diff, _) = residual_at(&c, i)?;
-            if !diff.all_lanes_finite() {
+            let (diff, tol) = residual_at(&out, i)?;
+            if !diff.all_lanes_finite() || diff.val().abs() > tol {
                 return Err(invalid_err());
             }
-            let delta = diff - T::from_f64(diff.val());
-            active |= delta.has_nonzero_derivative_lanes();
-            centered.push(delta);
         }
-        if !active {
-            return Ok(c);
-        }
-        for row in 0..n {
-            let mut step = T::zero();
-            for col in 0..n {
-                step = centered[col].mul_add(T::from_f64(quote_sensitivity[(row, col)]), step);
-            }
-            solved[row] -= step;
-        }
-    }
-    let out = build(&solved)?;
-    for i in 0..n {
-        let (diff, tol) = residual_at(&out, i)?;
-        if !diff.all_lanes_finite() || diff.val().abs() > tol {
-            return Err(invalid_err());
-        }
-    }
-    Ok(out)
+        Ok(out)
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -522,88 +531,91 @@ impl<T: Real> ZeroInflationCurve<T> {
         quotes: &[(f64, T)],
         seasonality: Option<MultiplicativeSeasonality>,
     ) -> Result<Self, InflationError> {
-        if !base_cpi.is_finite()
-            || base_cpi <= 0.0
-            || quotes.is_empty()
-            || quotes.iter().any(|(t, k)| {
-                !t.is_finite() || *t <= 0.0 || !k.all_lanes_finite() || k.val() <= -1.0
-            })
-            || quotes.windows(2).any(|w| w[1].0 <= w[0].0)
-        {
-            return Err(InflationError::InvalidCurve);
-        }
-        if let Some(s) = seasonality {
-            MultiplicativeSeasonality::new(s.factors)?;
-        }
-        let mut scalar_curve = ZeroInflationCurve::new(
-            base,
-            base_cpi,
-            quotes.iter().map(|(t, _)| *t).collect(),
-            vec![0.02; quotes.len()],
-            seasonality,
-        );
-        let mut slope_curve = scalar_curve.to_ad(&vec![Dual::<1>::from_value(0.02); quotes.len()]);
-        let mut curve = scalar_curve.to_ad(&vec![T::from_f64(0.02); quotes.len()]);
-        for (k, &(maturity, quote)) in quotes.iter().enumerate() {
-            let discount = d.discount_factor(maturity);
-            let fixed_growth = (T::one() + quote).powf(maturity);
-            let swap_scale = discount.val().abs() * fixed_growth.val().abs();
-            if !discount.all_lanes_finite()
-                || discount.val() <= 0.0
-                || !fixed_growth.all_lanes_finite()
-                || !swap_scale.is_finite()
+        TapeScope::rollback_on_err(|| {
+            if !base_cpi.is_finite()
+                || base_cpi <= 0.0
+                || quotes.is_empty()
+                || quotes.iter().any(|(t, k)| {
+                    !t.is_finite() || *t <= 0.0 || !k.all_lanes_finite() || k.val() <= -1.0
+                })
+                || quotes.windows(2).any(|w| w[1].0 <= w[0].0)
             {
                 return Err(InflationError::InvalidCurve);
             }
-            let tolerance = 1e-12 * (1.0 + swap_scale);
-            let mut root = brent_solve(
-                |z| {
-                    scalar_curve.zero_rates[k] = z;
-                    scalar_curve.pillar_residual(maturity, discount.val(), fixed_growth.val())
-                },
-                -0.99,
-                2.0,
-                1e-14,
-                200,
-            )
-            .map_err(|_| InflationError::InvalidCurve)?;
-            let mut value_and_slope = |z| {
-                slope_curve.zero_rates[k] = Dual::variable(z, 0);
-                slope_curve.pillar_residual(
-                    maturity,
-                    Dual::from_value(discount.val()),
-                    Dual::from_value(fixed_growth.val()),
-                )
-            };
-            for _ in 0..2 {
-                let r = value_and_slope(root);
-                if !r.all_lanes_finite() || r.d[0].abs() <= tolerance {
+            if let Some(s) = seasonality {
+                MultiplicativeSeasonality::new(s.factors)?;
+            }
+            let mut scalar_curve = ZeroInflationCurve::new(
+                base,
+                base_cpi,
+                quotes.iter().map(|(t, _)| *t).collect(),
+                vec![0.02; quotes.len()],
+                seasonality,
+            );
+            let mut slope_curve =
+                scalar_curve.to_ad(&vec![Dual::<1>::from_value(0.02); quotes.len()]);
+            let mut curve = scalar_curve.to_ad(&vec![T::from_f64(0.02); quotes.len()]);
+            for (k, &(maturity, quote)) in quotes.iter().enumerate() {
+                let discount = d.discount_factor(maturity);
+                let fixed_growth = (T::one() + quote).powf(maturity);
+                let swap_scale = discount.val().abs() * fixed_growth.val().abs();
+                if !discount.all_lanes_finite()
+                    || discount.val() <= 0.0
+                    || !fixed_growth.all_lanes_finite()
+                    || !swap_scale.is_finite()
+                {
                     return Err(InflationError::InvalidCurve);
                 }
-                root -= r.val / r.d[0];
-            }
-            let r = value_and_slope(root);
-            if !r.all_lanes_finite() || r.d[0].abs() <= tolerance || r.val.abs() > tolerance {
-                return Err(InflationError::InvalidCurve);
-            }
-            scalar_curve.zero_rates[k] = root;
-            slope_curve.zero_rates[k] = Dual::from_value(root);
-            curve.zero_rates[k] = T::from_f64(root);
-            // Center only the primal residual: two -r/f_z corrections give
-            // exact first and second implicit jets, keeping earlier lifts live.
-            for _ in 0..2 {
+                let tolerance = 1e-12 * (1.0 + swap_scale);
+                let mut root = brent_solve(
+                    |z| {
+                        scalar_curve.zero_rates[k] = z;
+                        scalar_curve.pillar_residual(maturity, discount.val(), fixed_growth.val())
+                    },
+                    -0.99,
+                    2.0,
+                    1e-14,
+                    200,
+                )
+                .map_err(|_| InflationError::InvalidCurve)?;
+                let mut value_and_slope = |z| {
+                    slope_curve.zero_rates[k] = Dual::variable(z, 0);
+                    slope_curve.pillar_residual(
+                        maturity,
+                        Dual::from_value(discount.val()),
+                        Dual::from_value(fixed_growth.val()),
+                    )
+                };
+                for _ in 0..2 {
+                    let r = value_and_slope(root);
+                    if !r.all_lanes_finite() || r.d[0].abs() <= tolerance {
+                        return Err(InflationError::InvalidCurve);
+                    }
+                    root -= r.val / r.d[0];
+                }
+                let r = value_and_slope(root);
+                if !r.all_lanes_finite() || r.d[0].abs() <= tolerance || r.val.abs() > tolerance {
+                    return Err(InflationError::InvalidCurve);
+                }
+                scalar_curve.zero_rates[k] = root;
+                slope_curve.zero_rates[k] = Dual::from_value(root);
+                curve.zero_rates[k] = T::from_f64(root);
+                // Center only the primal residual: two -r/f_z corrections give
+                // exact first and second implicit jets, keeping earlier lifts live.
+                for _ in 0..2 {
+                    let residual = curve.pillar_residual(maturity, discount, fixed_growth);
+                    curve.zero_rates[k] -= (residual - T::from_f64(residual.val())) / r.d[0];
+                }
                 let residual = curve.pillar_residual(maturity, discount, fixed_growth);
-                curve.zero_rates[k] -= (residual - T::from_f64(residual.val())) / r.d[0];
+                if !curve.zero_rates[k].all_lanes_finite()
+                    || !residual.all_lanes_finite()
+                    || residual.val().abs() > tolerance
+                {
+                    return Err(InflationError::InvalidCurve);
+                }
             }
-            let residual = curve.pillar_residual(maturity, discount, fixed_growth);
-            if !curve.zero_rates[k].all_lanes_finite()
-                || !residual.all_lanes_finite()
-                || residual.val().abs() > tolerance
-            {
-                return Err(InflationError::InvalidCurve);
-            }
-        }
-        Ok(curve)
+            Ok(curve)
+        })
     }
 
     pub fn to_ad<S: Real>(&self, nodes: &[S]) -> ZeroInflationCurve<S> {
@@ -868,11 +880,9 @@ pub fn jarrow_yildirim_yoy_moments<T: Real>(
         - rho_rc_sig * jy_int_b(p.a_real, dt) * 2.0;
     let var = (pre + acc).max_val(T::zero());
     let conv = if t0 > 0.0 {
-        let integral = sig_real2 * exponential_b(p.a_real, p.a_real, t0)
-            - rho_rc_sig * jy_b(p.a_real, t0)
-            - rho_nr_sig
-                * (jy_b(p.a_nom, dt) * jy_b(p.a_real, t0)
-                    + (-p.a_nom * dt).exp() * exponential_b(p.a_real, p.a_nom, t0));
+        let integral = -sig_real2 * exponential_b(p.a_real, p.a_real, t0)
+            + rho_rc_sig * jy_b(p.a_real, t0)
+            + rho_nr_sig * exponential_b(p.a_real, p.a_nom, t0);
         br * integral
     } else {
         T::zero()

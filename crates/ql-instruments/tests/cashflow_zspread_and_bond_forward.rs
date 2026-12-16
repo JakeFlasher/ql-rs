@@ -677,3 +677,38 @@ fn forward_keeps_ex_detached_income_and_amortization_even_beyond_the_strike_cash
         );
     }
 }
+
+#[test]
+fn cashflows_npv_with_z_spread_rolls_back_arena_tape_on_err() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    let ref_date = d(2025, 1, 15);
+    let dc = DayCounter::Act365Fixed;
+    let guard = TapeScope::guard();
+    let (r, z_bad) = TapeScope::with_active(|t| (t.input(0.03), t.input(-2.0)));
+    let before = TapeScope::with_active(|t| t.len());
+    let curve = FlatForwardCurve::with_day_counter(ref_date, r, dc.clone());
+    let flows = vec![
+        ql_instruments::YieldCashflow {
+            payment_date: d(2026, 1, 15),
+            amount: TapeVar::from_f64(5.0),
+            coupon: None,
+        },
+        ql_instruments::YieldCashflow {
+            payment_date: d(2027, 1, 15),
+            amount: TapeVar::from_f64(105.0),
+            coupon: None,
+        },
+    ];
+    // Simple compounding at z = -2.0 hits the 1 + z*t <= 0 pole mid-loop.
+    let res = ql_instruments::cashflows_npv_with_z_spread(
+        &flows,
+        &curve,
+        &dc,
+        z_bad,
+        Compounding::Simple,
+        ql_curves::SwapValuationDates::at(ref_date),
+    );
+    assert!(res.is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
+}

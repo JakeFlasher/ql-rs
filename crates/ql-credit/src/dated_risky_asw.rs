@@ -647,88 +647,90 @@ pub fn price_dated_risky_asw<T: Real, F: YieldTermStructure<T> + ?Sized>(
     contractual_spread: T,
     recovery: T,
 ) -> Result<DatedRiskyAswValue<T>, DatedAswError> {
-    let delivery = *float_schedule
-        .dates()
-        .first()
-        .ok_or(DatedAswError::InvalidTerms)?;
-    match underlier {
-        DatedAswUnderlier::Issued(bond) => {
-            let swap = SwapCashLeg::resolve(bond, float_schedule, terms)?;
-            let frp_bond = price_dated_frp_bond(bond, delivery, discount, credit, recovery)?;
-            let sv = swap.price_with_dirty_and_bond_leg(
-                market,
-                discount,
-                &DayCounter::Act365Fixed,
-                dates,
-                frp_bond.clean_per_100,
-                T::from_f64(swap.accrued),
-                None,
-                T::one(),
-                contractual_spread,
-                DatedAswRepayment::LastScheduled,
-                notional,
-            )?;
-            Ok(DatedRiskyAswValue {
-                frp_bond,
-                par_coupon: None,
-                npv: sv.npv,
-                bond_leg_npv: sv.bond_leg_npv,
-                floating_leg_npv: sv.floating_leg_npv,
-                unit_float_annuity: sv.unit_float_annuity,
-                float_annuity: sv.float_annuity,
-                fair_spread: sv.fair_spread,
-                swap_implied_clean_per_100: sv.implied_clean,
-            })
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let delivery = *float_schedule
+            .dates()
+            .first()
+            .ok_or(DatedAswError::InvalidTerms)?;
+        match underlier {
+            DatedAswUnderlier::Issued(bond) => {
+                let swap = SwapCashLeg::resolve(bond, float_schedule, terms)?;
+                let frp_bond = price_dated_frp_bond(bond, delivery, discount, credit, recovery)?;
+                let sv = swap.price_with_dirty_and_bond_leg(
+                    market,
+                    discount,
+                    &DayCounter::Act365Fixed,
+                    dates,
+                    frp_bond.clean_per_100,
+                    T::from_f64(swap.accrued),
+                    None,
+                    T::one(),
+                    contractual_spread,
+                    DatedAswRepayment::LastScheduled,
+                    notional,
+                )?;
+                Ok(DatedRiskyAswValue {
+                    frp_bond,
+                    par_coupon: None,
+                    npv: sv.npv,
+                    bond_leg_npv: sv.bond_leg_npv,
+                    floating_leg_npv: sv.floating_leg_npv,
+                    unit_float_annuity: sv.unit_float_annuity,
+                    float_annuity: sv.float_annuity,
+                    fair_spread: sv.fair_spread,
+                    swap_implied_clean_per_100: sv.implied_clean,
+                })
+            }
+            DatedAswUnderlier::ParStruck(spec) => {
+                let resolved = resolve_par_struck(
+                    &spec.fixed_schedule,
+                    &spec.fixed_day_counter,
+                    spec.payment_convention,
+                    delivery,
+                    terms,
+                    dates,
+                    discount,
+                )?;
+                let swap = SwapCashLeg::resolve(&resolved.bond_c0, float_schedule, terms)?;
+                let extra = resolved
+                    .bond_c0_plus_1
+                    .as_ref()
+                    .map(|b1| (b1, resolved.par_coupon, resolved.accrued_unit_per_100));
+                let (frp_bond, acc_t) = eval_frp_for_underlier(
+                    &resolved.bond_c0,
+                    extra,
+                    delivery,
+                    discount,
+                    credit,
+                    recovery,
+                )?;
+                let sv = swap.price_with_dirty_and_bond_leg(
+                    market,
+                    discount,
+                    &DayCounter::Act365Fixed,
+                    dates,
+                    frp_bond.clean_per_100,
+                    acc_t,
+                    Some(resolved.swap_bond_flows_pv),
+                    T::one(),
+                    contractual_spread,
+                    DatedAswRepayment::LastScheduled,
+                    notional,
+                )?;
+                Ok(DatedRiskyAswValue {
+                    frp_bond,
+                    par_coupon: Some(resolved.par_coupon),
+                    npv: sv.npv,
+                    bond_leg_npv: sv.bond_leg_npv,
+                    floating_leg_npv: sv.floating_leg_npv,
+                    unit_float_annuity: sv.unit_float_annuity,
+                    float_annuity: sv.float_annuity,
+                    fair_spread: sv.fair_spread,
+                    swap_implied_clean_per_100: sv.implied_clean,
+                })
+            }
         }
-        DatedAswUnderlier::ParStruck(spec) => {
-            let resolved = resolve_par_struck(
-                &spec.fixed_schedule,
-                &spec.fixed_day_counter,
-                spec.payment_convention,
-                delivery,
-                terms,
-                dates,
-                discount,
-            )?;
-            let swap = SwapCashLeg::resolve(&resolved.bond_c0, float_schedule, terms)?;
-            let extra = resolved
-                .bond_c0_plus_1
-                .as_ref()
-                .map(|b1| (b1, resolved.par_coupon, resolved.accrued_unit_per_100));
-            let (frp_bond, acc_t) = eval_frp_for_underlier(
-                &resolved.bond_c0,
-                extra,
-                delivery,
-                discount,
-                credit,
-                recovery,
-            )?;
-            let sv = swap.price_with_dirty_and_bond_leg(
-                market,
-                discount,
-                &DayCounter::Act365Fixed,
-                dates,
-                frp_bond.clean_per_100,
-                acc_t,
-                Some(resolved.swap_bond_flows_pv),
-                T::one(),
-                contractual_spread,
-                DatedAswRepayment::LastScheduled,
-                notional,
-            )?;
-            Ok(DatedRiskyAswValue {
-                frp_bond,
-                par_coupon: Some(resolved.par_coupon),
-                npv: sv.npv,
-                bond_leg_npv: sv.bond_leg_npv,
-                floating_leg_npv: sv.floating_leg_npv,
-                unit_float_annuity: sv.unit_float_annuity,
-                float_annuity: sv.float_annuity,
-                fair_spread: sv.fair_spread,
-                swap_implied_clean_per_100: sv.implied_clean,
-            })
-        }
-    }
+    })
 }
 
 /// Typed asset-swap credit benchmark for sequential backward-flat hazard calibration.
@@ -849,223 +851,226 @@ pub fn bootstrap_dated_asw<T: Real, F: YieldTermStructure<T> + ?Sized>(
     recovery: T,
     benchmarks: &[DatedAswBenchmark<T>],
 ) -> Result<DatedAswCalibration<T>, DatedAswError> {
-    if benchmarks.is_empty() {
-        return Err(DatedAswError::InvalidTerms);
-    }
-    let origin = discount.reference_date();
-    let n = benchmarks.len();
-    let mut bonds_c0 = Vec::with_capacity(n);
-    let mut par_extras: Vec<Option<(DatedFixedBond, T, f64)>> = Vec::with_capacity(n);
-    let mut deliveries = Vec::with_capacity(n);
-    let mut pillar_dates = Vec::with_capacity(n);
-    let mut par_coupons = Vec::with_capacity(n);
-    let mut implied_clean = Vec::with_capacity(n);
-    let mut any_dynamic_par_coupon = false;
-
-    for b in benchmarks {
-        let delivery = *b
-            .float_schedule
-            .dates()
-            .first()
-            .ok_or(DatedAswError::InvalidTerms)?;
-        if delivery < origin {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if benchmarks.is_empty() {
             return Err(DatedAswError::InvalidTerms);
         }
-        match &b.underlier {
-            DatedAswUnderlier::Issued(bond) => {
-                let swap = SwapCashLeg::resolve(bond, &b.float_schedule, &b.terms)?;
-                // Probe at clean = 100 to solve the affine zero-NPV swap clean price.
-                let sv = swap.price_with_dirty_and_bond_leg(
-                    market,
-                    discount,
-                    &DayCounter::Act365Fixed,
-                    b.dates,
-                    T::from_f64(100.0),
-                    T::from_f64(swap.accrued),
-                    None,
-                    T::one(),
-                    b.spread,
-                    DatedAswRepayment::LastScheduled,
-                    100.0,
-                )?;
-                let clean = sv.implied_clean.ok_or(DatedAswError::Unidentified)?;
-                let pillar = bond
-                    .principal_payments()
-                    .last()
-                    .ok_or(DatedAswError::InvalidTerms)?
-                    .payment_date;
-                bonds_c0.push(bond.clone());
-                par_extras.push(None);
-                deliveries.push(delivery);
-                pillar_dates.push(pillar);
-                par_coupons.push(None);
-                implied_clean.push(clean);
+        let origin = discount.reference_date();
+        let n = benchmarks.len();
+        let mut bonds_c0 = Vec::with_capacity(n);
+        let mut par_extras: Vec<Option<(DatedFixedBond, T, f64)>> = Vec::with_capacity(n);
+        let mut deliveries = Vec::with_capacity(n);
+        let mut pillar_dates = Vec::with_capacity(n);
+        let mut par_coupons = Vec::with_capacity(n);
+        let mut implied_clean = Vec::with_capacity(n);
+        let mut any_dynamic_par_coupon = false;
+
+        for b in benchmarks {
+            let delivery = *b
+                .float_schedule
+                .dates()
+                .first()
+                .ok_or(DatedAswError::InvalidTerms)?;
+            if delivery < origin {
+                return Err(DatedAswError::InvalidTerms);
             }
-            DatedAswUnderlier::ParStruck(spec) => {
-                let resolved = resolve_par_struck(
-                    &spec.fixed_schedule,
-                    &spec.fixed_day_counter,
-                    spec.payment_convention,
-                    delivery,
-                    &b.terms,
-                    b.dates,
-                    discount,
-                )?;
-                let swap = SwapCashLeg::resolve(&resolved.bond_c0, &b.float_schedule, &b.terms)?;
-                let dc = resolved.par_coupon - T::from_f64(resolved.par_coupon.val());
-                let acc_t = T::from_f64(swap.accrued) + dc * resolved.accrued_unit_per_100;
-                let sv = swap.price_with_dirty_and_bond_leg(
-                    market,
-                    discount,
-                    &DayCounter::Act365Fixed,
-                    b.dates,
-                    T::from_f64(100.0),
-                    acc_t,
-                    Some(resolved.swap_bond_flows_pv),
-                    T::one(),
-                    b.spread,
-                    DatedAswRepayment::LastScheduled,
-                    100.0,
-                )?;
-                let clean = sv.implied_clean.ok_or(DatedAswError::Unidentified)?;
-                let pillar = resolved
-                    .bond_c0
-                    .principal_payments()
-                    .last()
-                    .ok_or(DatedAswError::InvalidTerms)?
-                    .payment_date;
-                if let Some(b1) = resolved.bond_c0_plus_1 {
-                    any_dynamic_par_coupon = true;
-                    par_extras.push(Some((
-                        b1,
-                        resolved.par_coupon,
-                        resolved.accrued_unit_per_100,
-                    )));
-                } else {
+            match &b.underlier {
+                DatedAswUnderlier::Issued(bond) => {
+                    let swap = SwapCashLeg::resolve(bond, &b.float_schedule, &b.terms)?;
+                    // Probe at clean = 100 to solve the affine zero-NPV swap clean price.
+                    let sv = swap.price_with_dirty_and_bond_leg(
+                        market,
+                        discount,
+                        &DayCounter::Act365Fixed,
+                        b.dates,
+                        T::from_f64(100.0),
+                        T::from_f64(swap.accrued),
+                        None,
+                        T::one(),
+                        b.spread,
+                        DatedAswRepayment::LastScheduled,
+                        100.0,
+                    )?;
+                    let clean = sv.implied_clean.ok_or(DatedAswError::Unidentified)?;
+                    let pillar = bond
+                        .principal_payments()
+                        .last()
+                        .ok_or(DatedAswError::InvalidTerms)?
+                        .payment_date;
+                    bonds_c0.push(bond.clone());
                     par_extras.push(None);
+                    deliveries.push(delivery);
+                    pillar_dates.push(pillar);
+                    par_coupons.push(None);
+                    implied_clean.push(clean);
                 }
-                bonds_c0.push(resolved.bond_c0);
-                deliveries.push(delivery);
-                pillar_dates.push(pillar);
-                par_coupons.push(Some(resolved.par_coupon));
-                implied_clean.push(clean);
+                DatedAswUnderlier::ParStruck(spec) => {
+                    let resolved = resolve_par_struck(
+                        &spec.fixed_schedule,
+                        &spec.fixed_day_counter,
+                        spec.payment_convention,
+                        delivery,
+                        &b.terms,
+                        b.dates,
+                        discount,
+                    )?;
+                    let swap =
+                        SwapCashLeg::resolve(&resolved.bond_c0, &b.float_schedule, &b.terms)?;
+                    let dc = resolved.par_coupon - T::from_f64(resolved.par_coupon.val());
+                    let acc_t = T::from_f64(swap.accrued) + dc * resolved.accrued_unit_per_100;
+                    let sv = swap.price_with_dirty_and_bond_leg(
+                        market,
+                        discount,
+                        &DayCounter::Act365Fixed,
+                        b.dates,
+                        T::from_f64(100.0),
+                        acc_t,
+                        Some(resolved.swap_bond_flows_pv),
+                        T::one(),
+                        b.spread,
+                        DatedAswRepayment::LastScheduled,
+                        100.0,
+                    )?;
+                    let clean = sv.implied_clean.ok_or(DatedAswError::Unidentified)?;
+                    let pillar = resolved
+                        .bond_c0
+                        .principal_payments()
+                        .last()
+                        .ok_or(DatedAswError::InvalidTerms)?
+                        .payment_date;
+                    if let Some(b1) = resolved.bond_c0_plus_1 {
+                        any_dynamic_par_coupon = true;
+                        par_extras.push(Some((
+                            b1,
+                            resolved.par_coupon,
+                            resolved.accrued_unit_per_100,
+                        )));
+                    } else {
+                        par_extras.push(None);
+                    }
+                    bonds_c0.push(resolved.bond_c0);
+                    deliveries.push(delivery);
+                    pillar_dates.push(pillar);
+                    par_coupons.push(Some(resolved.par_coupon));
+                    implied_clean.push(clean);
+                }
             }
         }
-    }
 
-    let curve = if !any_dynamic_par_coupon {
-        let frp_quotes: Vec<DatedFrpBenchmark<'_, T>> = (0..n)
-            .map(|i| DatedFrpBenchmark {
-                bond: &bonds_c0[i],
-                delivery: deliveries[i],
-                clean_per_100: implied_clean[i],
-                hazard_bracket: benchmarks[i].hazard_bracket,
-            })
-            .collect();
-        bootstrap_dated_frp(discount, recovery, &frp_quotes)?
-    } else {
-        let dp = discount.map(|v| v.val());
-        let dd = discount.map(|v| Dual::<1>::from_value(v.val()));
-        let primal_quotes: Vec<DatedFrpBenchmark<'_, f64>> = (0..n)
-            .map(|i| DatedFrpBenchmark {
-                bond: &bonds_c0[i],
-                delivery: deliveries[i],
-                clean_per_100: implied_clean[i].val(),
-                hazard_bracket: benchmarks[i].hazard_bracket,
-            })
-            .collect();
-        let primal_curve = bootstrap_dated_frp(&dp, recovery.val(), &primal_quotes)?;
-        let mut lifted = SurvivalProbabilityCurve::try_new(
-            origin,
-            primal_curve.pillar_times.clone(),
-            primal_curve
-                .hazard_rates
-                .iter()
-                .map(|&h| T::from_f64(h))
-                .collect(),
-        )
-        .map_err(|_| FrpBondError::InvalidTerms)?;
+        let curve = if !any_dynamic_par_coupon {
+            let frp_quotes: Vec<DatedFrpBenchmark<'_, T>> = (0..n)
+                .map(|i| DatedFrpBenchmark {
+                    bond: &bonds_c0[i],
+                    delivery: deliveries[i],
+                    clean_per_100: implied_clean[i],
+                    hazard_bracket: benchmarks[i].hazard_bracket,
+                })
+                .collect();
+            bootstrap_dated_frp(discount, recovery, &frp_quotes)?
+        } else {
+            let dp = discount.map(|v| v.val());
+            let dd = discount.map(|v| Dual::<1>::from_value(v.val()));
+            let primal_quotes: Vec<DatedFrpBenchmark<'_, f64>> = (0..n)
+                .map(|i| DatedFrpBenchmark {
+                    bond: &bonds_c0[i],
+                    delivery: deliveries[i],
+                    clean_per_100: implied_clean[i].val(),
+                    hazard_bracket: benchmarks[i].hazard_bracket,
+                })
+                .collect();
+            let primal_curve = bootstrap_dated_frp(&dp, recovery.val(), &primal_quotes)?;
+            let mut lifted = SurvivalProbabilityCurve::try_new(
+                origin,
+                primal_curve.pillar_times.clone(),
+                primal_curve
+                    .hazard_rates
+                    .iter()
+                    .map(|&h| T::from_f64(h))
+                    .collect(),
+            )
+            .map_err(|_| FrpBondError::InvalidTerms)?;
 
-        let mut slopes_curve = SurvivalProbabilityCurve::new(
-            origin,
-            primal_curve.pillar_times.clone(),
-            primal_curve
-                .hazard_rates
-                .iter()
-                .map(|&h| Dual::<1>::from_value(h))
-                .collect(),
-        );
-        for i in 0..n {
-            let h = primal_curve.hazard_rates[i];
-            slopes_curve.hazard_rates[i] = Dual::variable(h, 0);
-            let slope = price_dated_frp_bond(
-                &bonds_c0[i],
-                deliveries[i],
-                &dd,
-                &slopes_curve,
-                Dual::from_value(recovery.val()),
-            )?
-            .dirty_per_100
-            .d[0];
-            slopes_curve.hazard_rates[i] = Dual::from_value(h);
-            if !slope.is_finite() || slope >= 0.0 {
-                return Err(FrpBondError::Unidentified.into());
-            }
-            let extra_ref = par_extras[i].as_ref().map(|(b1, pc, au)| (b1, *pc, *au));
-            for _ in 0..if T::needs_second_order() { 2 } else { 1 } {
-                let (frp_v, acc_t) = eval_frp_for_underlier(
+            let mut slopes_curve = SurvivalProbabilityCurve::new(
+                origin,
+                primal_curve.pillar_times.clone(),
+                primal_curve
+                    .hazard_rates
+                    .iter()
+                    .map(|&h| Dual::<1>::from_value(h))
+                    .collect(),
+            );
+            for i in 0..n {
+                let h = primal_curve.hazard_rates[i];
+                slopes_curve.hazard_rates[i] = Dual::variable(h, 0);
+                let slope = price_dated_frp_bond(
                     &bonds_c0[i],
-                    extra_ref,
                     deliveries[i],
-                    discount,
-                    &lifted,
-                    recovery,
-                )?;
-                let target_dirty = implied_clean[i] + acc_t;
-                let err = frp_v.dirty_per_100 - target_dirty;
-                if err.val().abs() / target_dirty.val() > 2e-12 {
+                    &dd,
+                    &slopes_curve,
+                    Dual::from_value(recovery.val()),
+                )?
+                .dirty_per_100
+                .d[0];
+                slopes_curve.hazard_rates[i] = Dual::from_value(h);
+                if !slope.is_finite() || slope >= 0.0 {
                     return Err(FrpBondError::Unidentified.into());
                 }
-                let risk = (err - err.val()) / slope;
-                if !risk.all_lanes_finite() {
-                    return Err(FrpBondError::Unidentified.into());
+                let extra_ref = par_extras[i].as_ref().map(|(b1, pc, au)| (b1, *pc, *au));
+                for _ in 0..if T::needs_second_order() { 2 } else { 1 } {
+                    let (frp_v, acc_t) = eval_frp_for_underlier(
+                        &bonds_c0[i],
+                        extra_ref,
+                        deliveries[i],
+                        discount,
+                        &lifted,
+                        recovery,
+                    )?;
+                    let target_dirty = implied_clean[i] + acc_t;
+                    let err = frp_v.dirty_per_100 - target_dirty;
+                    if err.val().abs() / target_dirty.val() > 2e-12 {
+                        return Err(FrpBondError::Unidentified.into());
+                    }
+                    let risk = (err - err.val()) / slope;
+                    if !risk.all_lanes_finite() {
+                        return Err(FrpBondError::Unidentified.into());
+                    }
+                    if h == 0.0 && risk.has_nonzero_derivative_lanes() {
+                        return Err(FrpBondError::BoundaryRisk.into());
+                    }
+                    lifted.hazard_rates[i] -= risk;
                 }
-                if h == 0.0 && risk.has_nonzero_derivative_lanes() {
-                    return Err(FrpBondError::BoundaryRisk.into());
-                }
-                lifted.hazard_rates[i] -= risk;
             }
-        }
-        lifted
-    };
+            lifted
+        };
 
-    let mut implied_spreads = Vec::with_capacity(n);
-    for b in benchmarks {
-        let v = price_dated_risky_asw(
-            &b.underlier,
-            &b.float_schedule,
-            &b.terms,
-            market,
-            discount,
-            &curve,
-            b.dates,
-            100.0,
-            b.spread,
-            recovery,
-        )?;
-        let z = v.fair_spread.ok_or(DatedAswError::Unidentified)?;
-        if (z.val() - b.spread.val()).abs() > 2e-12 * (1.0 + b.spread.val().abs()) {
-            return Err(DatedAswError::Unidentified);
+        let mut implied_spreads = Vec::with_capacity(n);
+        for b in benchmarks {
+            let v = price_dated_risky_asw(
+                &b.underlier,
+                &b.float_schedule,
+                &b.terms,
+                market,
+                discount,
+                &curve,
+                b.dates,
+                100.0,
+                b.spread,
+                recovery,
+            )?;
+            let z = v.fair_spread.ok_or(DatedAswError::Unidentified)?;
+            if (z.val() - b.spread.val()).abs() > 2e-12 * (1.0 + b.spread.val().abs()) {
+                return Err(DatedAswError::Unidentified);
+            }
+            implied_spreads.push(z);
         }
-        implied_spreads.push(z);
-    }
 
-    Ok(DatedAswCalibration {
-        curve,
-        pillar_dates,
-        par_coupons,
-        implied_clean_prices_per_100: implied_clean,
-        implied_spreads,
+        Ok(DatedAswCalibration {
+            curve,
+            pillar_dates,
+            par_coupons,
+            implied_clean_prices_per_100: implied_clean,
+            implied_spreads,
+        })
     })
 }
 

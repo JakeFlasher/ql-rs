@@ -308,6 +308,138 @@ fn dual_exp_wide<const N: usize>(val: f64, primal: f64, seeds: [f64; N]) -> Dual
 
 #[cold]
 #[inline(never)]
+pub(crate) fn sqrt_jet2(u: f64) -> Jet2Term<1> {
+    let (mu, eu) = frexp_bits(u);
+    let (m2, k) = if eu.rem_euclid(2) == 0 {
+        (mu, i64::from(eu / 2))
+    } else {
+        (mu * 2.0, i64::from((eu - 1) / 2))
+    };
+    let s0 = m2.sqrt();
+    let sm2 = ScaledJetCoeff::from_f64(m2);
+    let ss0 = ScaledJetCoeff::from_f64(s0);
+    let sg = (ss0 + sm2 / ss0).scale_exp2(k - 1);
+    let grad0 = ScaledJetCoeff::from_f64(0.5) / sg;
+    let hess00 = -(grad0 / ScaledJetCoeff::from_f64(u)).scale_exp2(-1);
+    Jet2Term {
+        grad: [grad0],
+        hess: [[hess00]],
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn atan_jet2(x: f64) -> Jet2Term<1> {
+    let sx = ScaledJetCoeff::from_f64(x);
+    let denom = ScaledJetCoeff::from_f64(1.0) + sx * sx;
+    let w = ScaledJetCoeff::from_f64(1.0) / denom;
+    let h = (ScaledJetCoeff::from_f64(-2.0) * sx) * (w * w);
+    Jet2Term {
+        grad: [w],
+        hess: [[h]],
+    }
+}
+
+#[inline]
+pub(crate) fn pow_nonpositive_base_partials(x: f64, q: f64) -> (f64, f64, f64, [f64; 3]) {
+    let g = x.powf(q);
+    if x == 0.0 {
+        let fx = if q == 0.0 || q > 1.0 {
+            0.0
+        } else if q == 1.0 {
+            1.0
+        } else {
+            q * x.powf(q - 1.0)
+        };
+        let fp = if q > 0.0 && q.is_finite() {
+            0.0
+        } else if q == 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            g * x.abs().ln()
+        };
+        let fxx = if q == 0.0 || q == 1.0 || q > 2.0 {
+            0.0
+        } else if q == 2.0 {
+            2.0
+        } else {
+            q * (q - 1.0) * x.powf(q - 2.0)
+        };
+        let fxp = if q > 1.0 && q.is_finite() {
+            0.0
+        } else if q > 0.0 && q <= 1.0 {
+            f64::NEG_INFINITY
+        } else {
+            f64::NAN
+        };
+        let fpp = if q > 0.0 && q.is_finite() {
+            0.0
+        } else if q == 0.0 {
+            f64::INFINITY
+        } else {
+            f64::NAN
+        };
+        (g, fx, fp, [fxx, fxp, fpp])
+    } else {
+        let fx = if q == 0.0 {
+            0.0
+        } else if q == 1.0 {
+            1.0
+        } else {
+            q * x.powf(q - 1.0)
+        };
+        let fxx = if q == 0.0 || q == 1.0 {
+            0.0
+        } else if q == 2.0 {
+            2.0
+        } else {
+            q * (q - 1.0) * x.powf(q - 2.0)
+        };
+        (g, fx, f64::NAN, [fxx, f64::NAN, f64::NAN])
+    }
+}
+
+#[inline]
+fn dual2_ln_u<const N: usize>(input: Dual2<N>, val: f64, u: f64) -> Dual2<N> {
+    if u > 0.0 && u.is_finite() {
+        let d1 = input.d1.map(|x| (x / u) + 0.0);
+        let d2 = core::array::from_fn(|i| {
+            core::array::from_fn(|j| {
+                let first = input.d2[i][j] / u;
+                let second = if input.d1[i] == 0.0 || input.d1[j] == 0.0 {
+                    0.0
+                } else {
+                    d1[i] * d1[j]
+                };
+                let d1_ok = (input.d1[i] == 0.0 || d1[i].is_normal())
+                    && (input.d1[j] == 0.0 || d1[j].is_normal());
+                let second_ok = input.d1[i] == 0.0 || input.d1[j] == 0.0 || second.is_normal();
+                let first_ok = input.d2[i][j] == 0.0 || first.is_normal();
+                if first.is_finite() && first_ok && d1_ok && second_ok {
+                    (first - second) + 0.0
+                } else if !input.d1[i].is_finite()
+                    || !input.d1[j].is_finite()
+                    || !input.d2[i][j].is_finite()
+                {
+                    first - second
+                } else {
+                    let inv_u = ScaledJetCoeff::from_f64(1.0) / ScaledJetCoeff::from_f64(u);
+                    let neg_inv_u2 = -(inv_u * inv_u);
+                    let mut acc = WideVal::default();
+                    acc.add_coeff_mul_f64(inv_u, input.d2[i][j]);
+                    acc.add_coeff_mul_f64_pair(neg_inv_u2, input.d1[i], input.d1[j]);
+                    acc.to_f64()
+                }
+            })
+        });
+        Dual2 { val, d1, d2 }
+    } else {
+        input.unary(val, 1.0 / u, -(1.0 / u) / u)
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn dual2_exp_wide<const N: usize>(x: Dual2<N>, primal: f64) -> Dual2<N> {
     let coeff = exp_coefficient(x.val);
     let d1 = x.d1.map(|seed| {
@@ -748,7 +880,19 @@ impl<const N: usize> Real for Dual<N> {
     }
     #[inline(always)]
     fn ln(self) -> Self {
-        self.unary(self.val.ln(), 1.0 / self.val)
+        let u = self.val;
+        let val = u.ln();
+        if u > 0.0 && u.is_finite() {
+            let inv = 1.0 / u;
+            if inv.is_normal() && dual_lanes_in_division_box(&self.d) {
+                return self.unary(val, inv);
+            }
+            return Self {
+                val,
+                d: self.d.map(|x| (x / u) + 0.0),
+            };
+        }
+        self.unary(val, 1.0 / u)
     }
     #[inline(always)]
     fn sin(self) -> Self {
@@ -765,7 +909,15 @@ impl<const N: usize> Real for Dual<N> {
     }
     #[inline(always)]
     fn atan(self) -> Self {
-        self.unary(self.val.atan(), 1.0 / (1.0 + self.val * self.val))
+        let denom = 1.0 + self.val * self.val;
+        let inv = 1.0 / denom;
+        if self.val.is_finite()
+            && self.all_lanes_finite()
+            && (!denom.is_normal() || !inv.is_normal())
+        {
+            return Self::lift_jet2_terms(&[self], self.val.atan(), &[atan_jet2(self.val)]);
+        }
+        self.unary(self.val.atan(), inv)
     }
     #[inline(always)]
     fn sinh(self) -> Self {
@@ -816,11 +968,22 @@ impl<const N: usize> Real for Dual<N> {
         // A constant exponent can use the guarded scalar-power path.  In
         // particular this avoids evaluating ln(0) and 0.powf(-1) for the
         // common x^0/x^1/x^2 cases.
-        if p.d.iter().all(|&x| x == 0.0) {
+        if !p.has_nonzero_derivative_lanes() {
             return self.powf(p.val);
         }
-        if self.val == 0.0 {
-            return self.powf(p.val);
+        if self.val <= 0.0 && self.val.is_finite() {
+            let (g, fx, fp, _) = pow_nonpositive_base_partials(self.val, p.val);
+            let mut d = [0.0; N];
+            for i in 0..N {
+                let tx = if self.d[i] == 0.0 {
+                    0.0
+                } else {
+                    fx * self.d[i]
+                };
+                let tp = if p.d[i] == 0.0 { 0.0 } else { fp * p.d[i] };
+                d[i] = (tx + tp) + 0.0;
+            }
+            return Self { val: g, d };
         }
         if self.val > 0.0 && self.val.is_finite() && p.val.is_finite() {
             let x = self.val;
@@ -1470,10 +1633,20 @@ impl<const N: usize> Real for Dual2<N> {
     fn sqrt(self) -> Self {
         let g = self.val.sqrt();
         if g == 0.0 {
-            self.unary(g, 0.0, 0.0)
-        } else {
-            self.unary(g, 0.5 / g, -0.25 / (g * g * g))
+            return self.unary(g, 0.0, 0.0);
         }
+        if self.val > 0.0 && self.val.is_finite() && self.all_lanes_finite() {
+            let fast = denominator_in_division_box(self.val)
+                && self
+                    .d1
+                    .iter()
+                    .chain(self.d2.iter().flatten())
+                    .all(|&x| lane_in_division_box(x));
+            if !fast {
+                return Self::lift_jet2_terms(&[self], g, &[sqrt_jet2(self.val)]);
+            }
+        }
+        self.unary(g, 0.5 / g, -0.25 / (g * g * g))
     }
     fn exp(self) -> Self {
         let g = self.val.exp();
@@ -1504,50 +1677,10 @@ impl<const N: usize> Real for Dual2<N> {
     }
     #[inline]
     fn ln_1p(self) -> Self {
-        let u = 1.0 + self.val;
-        if u > 0.0 && u.is_finite() {
-            let d1 = self.d1.map(|x| x / u);
-            let d2 = core::array::from_fn(|i| {
-                core::array::from_fn(|j| {
-                    let first = self.d2[i][j] / u;
-                    let second = if self.d1[i] == 0.0 || self.d1[j] == 0.0 {
-                        0.0
-                    } else {
-                        d1[i] * d1[j]
-                    };
-                    if first.is_finite()
-                        && second.is_finite()
-                        && d1[i].is_finite()
-                        && d1[j].is_finite()
-                    {
-                        first - second
-                    } else {
-                        let (m, e) = frexp_bits(u);
-                        let mut acc = WideVal::default();
-                        acc.add_coeff_mul_f64(
-                            ScaledJetCoeff::from_f64(1.0 / m).scale_exp2(-i64::from(e)),
-                            self.d2[i][j],
-                        );
-                        acc.add_coeff_mul_f64_pair(
-                            ScaledJetCoeff::from_f64(-1.0 / (m * m)).scale_exp2(-2 * i64::from(e)),
-                            self.d1[i],
-                            self.d1[j],
-                        );
-                        acc.to_f64()
-                    }
-                })
-            });
-            Self {
-                val: self.val.ln_1p(),
-                d1,
-                d2,
-            }
-        } else {
-            self.unary(self.val.ln_1p(), 1.0 / u, -(1.0 / u) / u)
-        }
+        dual2_ln_u(self, self.val.ln_1p(), 1.0 + self.val)
     }
     fn ln(self) -> Self {
-        self.unary(self.val.ln(), 1.0 / self.val, -1.0 / (self.val * self.val))
+        dual2_ln_u(self, self.val.ln(), self.val)
     }
     fn sin(self) -> Self {
         let s = self.val.sin();
@@ -1564,6 +1697,17 @@ impl<const N: usize> Real for Dual2<N> {
         self.unary(t, g, 2.0 * t * g)
     }
     fn atan(self) -> Self {
+        if self.val.is_finite() && self.all_lanes_finite() {
+            let fast = lane_in_division_box(self.val)
+                && self
+                    .d1
+                    .iter()
+                    .chain(self.d2.iter().flatten())
+                    .all(|&x| lane_in_division_box(x));
+            if !fast {
+                return Self::lift_jet2_terms(&[self], self.val.atan(), &[atan_jet2(self.val)]);
+            }
+        }
         let denom = 1.0 + self.val * self.val;
         self.unary(
             self.val.atan(),
@@ -1626,11 +1770,56 @@ impl<const N: usize> Real for Dual2<N> {
         self.unary(g, g1, g2)
     }
     fn pow(self, p: Self) -> Self {
-        if p.d1.iter().all(|&x| x == 0.0) && p.d2.iter().flatten().all(|&x| x == 0.0) {
+        if !p.has_nonzero_derivative_lanes() {
             return self.powf(p.val);
         }
-        if self.val == 0.0 {
-            return self.powf(p.val);
+        if self.val <= 0.0 && self.val.is_finite() {
+            let (g, fx, fp, [fxx, fxp, fpp]) = pow_nonpositive_base_partials(self.val, p.val);
+            let mut d1 = [0.0; N];
+            let mut d2 = [[0.0; N]; N];
+            for i in 0..N {
+                let tx = if self.d1[i] == 0.0 {
+                    0.0
+                } else {
+                    fx * self.d1[i]
+                };
+                let tp = if p.d1[i] == 0.0 { 0.0 } else { fp * p.d1[i] };
+                d1[i] = (tx + tp) + 0.0;
+                for j in 0..N {
+                    let t_x2 = if self.d2[i][j] == 0.0 {
+                        0.0
+                    } else {
+                        fx * self.d2[i][j]
+                    };
+                    let t_p2 = if p.d2[i][j] == 0.0 {
+                        0.0
+                    } else {
+                        fp * p.d2[i][j]
+                    };
+                    let t_xx = if self.d1[i] == 0.0 || self.d1[j] == 0.0 {
+                        0.0
+                    } else {
+                        (fxx * self.d1[i]) * self.d1[j]
+                    };
+                    let t_xp1 = if self.d1[i] == 0.0 || p.d1[j] == 0.0 {
+                        0.0
+                    } else {
+                        (fxp * self.d1[i]) * p.d1[j]
+                    };
+                    let t_xp2 = if self.d1[j] == 0.0 || p.d1[i] == 0.0 {
+                        0.0
+                    } else {
+                        (fxp * self.d1[j]) * p.d1[i]
+                    };
+                    let t_pp = if p.d1[i] == 0.0 || p.d1[j] == 0.0 {
+                        0.0
+                    } else {
+                        (fpp * self.d1[i]) * p.d1[j]
+                    };
+                    d2[i][j] = (t_x2 + t_p2 + t_xx + t_xp1 + t_xp2 + t_pp) + 0.0;
+                }
+            }
+            return Self { val: g, d1, d2 };
         }
         if self.val > 0.0 && self.val.is_finite() && p.val.is_finite() {
             let x = self.val;

@@ -495,3 +495,35 @@ fn a_small_positive_vol_quote_does_not_make_zero_variance_cash_singular() {
     assert_eq!(x.d1, [-0.5]);
     assert_eq!(x.d2, [[0.]]);
 }
+
+#[test]
+fn dated_variance_swap_price_rolls_back_tape_on_error() {
+    use ql_ad::{TapeScope, TapeVar};
+
+    let guard = TapeScope::guard();
+    let idx = idx();
+    let cal = DayCounter::Act365Fixed;
+    let (strike_tv, rate_tv) = TapeScope::with_active(|t| (t.input(0.04), t.input(0.02)));
+    let trade = DatedVarianceSwap::new(
+        idx.clone(),
+        VarianceObservations::Continuous {
+            start: day(0),
+            end: day(365),
+        },
+        day(366),
+        VarianceAnnualization::Elapsed(cal.clone()),
+        strike_tv,
+        TapeVar::from_f64(100.0),
+    )
+    .unwrap();
+    let disc = flat(day(0), day(366), rate_tv, cal);
+    let before = TapeScope::with_active(|t| t.len());
+    // Missing dynamics for unfixed future interval triggers Err after recording discount ops.
+    assert!(
+        trade
+            .price(day(0), SwapValuationDates::at(day(0)), &disc, &empty())
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

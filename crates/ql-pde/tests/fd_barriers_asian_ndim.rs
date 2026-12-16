@@ -1517,3 +1517,554 @@ fn fd_ndim_rank_deficient_deltas_psd_and_asian_pre_jump_lv_regressions() {
         );
     }
 }
+
+#[test]
+fn fd_asian_t0_div_theta_and_heston_t0_div_expiry_zero_regressions() {
+    // 1) Asian theta stays smooth and mesh-stable across a t = 0 cash dividend:
+    let proc = FdBsProcessSpec::flat(0.03, 0.0, 0.20).unwrap();
+    let asian_spec = FdBsDiscreteAsianSpec {
+        spot: 100.0,
+        strike_type: AsianStrikeType::AveragePrice { strike: 100.0 },
+        option_type: OptionType::Call,
+        expiry: 1.0,
+        fixing_times: vec![0.5, 1.0],
+        running_accumulator: 0.0,
+        past_fixings: 0,
+        cash_dividends: vec![(0.0, 5.0)],
+        exercise: FdExerciseStyle::European,
+        process: proc.clone(),
+    };
+    let th_100 = FdBlackScholesAsianEngine::new(
+        100,
+        101,
+        51,
+        2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+    )
+    .price(&asian_spec)
+    .unwrap()
+    .theta;
+    let th_400 = FdBlackScholesAsianEngine::new(
+        400,
+        101,
+        51,
+        2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+    )
+    .price(&asian_spec)
+    .unwrap()
+    .theta;
+    assert!(
+        th_100.is_finite() && th_400.is_finite() && th_100 < 0.0 && th_400 < 0.0,
+        "Asian t=0 div theta should be smooth negative decay: nt100={th_100}, nt400={th_400}"
+    );
+    assert!(
+        (th_100 - th_400).abs() < 0.1,
+        "Asian t=0 div theta blew up on refinement: nt100={th_100}, nt400={th_400}"
+    );
+
+    // 2) expiry == 0.0 with a t = 0 cash dividend across Heston barrier, double barrier & rebate engines:
+    let heston_model = FdHestonModelSpec::new(
+        ql_models::HestonParams {
+            v0: 0.04,
+            kappa: 1.5,
+            theta: 0.04,
+            sigma_v: 0.3,
+            rho: -0.5,
+        },
+        0.05,
+        0.01,
+    );
+    let h_eng = FdHestonBarrierEngine::new(20, 41, 15, 2, AdiScheme::HundsdorferVerwer);
+    let divs_t0 = vec![(0.0, 15.0)];
+    for strike in [90.0, 85.0] {
+        let van = h_eng
+            .price_vanilla(
+                105.0,
+                strike,
+                OptionType::Call,
+                0.0,
+                &divs_t0,
+                &heston_model,
+            )
+            .unwrap()
+            .price;
+        let down_out = h_eng
+            .price(&FdHestonSingleBarrierSpec {
+                spot: 105.0,
+                strike,
+                barrier: 95.0,
+                rebate: 0.0,
+                rebate_timing: FdRebateTiming::RebateAtHit,
+                option_type: OptionType::Call,
+                barrier_type: BarrierType::DownOut,
+                expiry: 0.0,
+                cash_dividends: divs_t0.clone(),
+                model: heston_model.clone(),
+            })
+            .unwrap()
+            .price;
+        let down_in = h_eng
+            .price(&FdHestonSingleBarrierSpec {
+                spot: 105.0,
+                strike,
+                barrier: 95.0,
+                rebate: 0.0,
+                rebate_timing: FdRebateTiming::RebateAtHit,
+                option_type: OptionType::Call,
+                barrier_type: BarrierType::DownIn,
+                expiry: 0.0,
+                cash_dividends: divs_t0.clone(),
+                model: heston_model.clone(),
+            })
+            .unwrap()
+            .price;
+        assert_close(down_out, 0.0, 1e-12, "Heston DownOut t=0 div breach");
+        assert_close(
+            down_out + down_in,
+            van,
+            1e-12,
+            "Heston KI + KO == Vanilla at expiry=0 with t=0 div",
+        );
+    }
+
+    let hd_eng = FdHestonDoubleBarrierEngine::new(20, 41, 15, 2, AdiScheme::HundsdorferVerwer);
+    let van_85 = h_eng
+        .price_vanilla(105.0, 85.0, OptionType::Call, 0.0, &divs_t0, &heston_model)
+        .unwrap()
+        .price;
+    let d_ko = hd_eng
+        .price(&ql_pde::FdHestonDoubleBarrierSpec {
+            spot: 105.0,
+            strike: 85.0,
+            barrier_lo: 95.0,
+            barrier_hi: 130.0,
+            rebate: 0.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Call,
+            barrier_type: FdDoubleBarrierType::KnockOut,
+            expiry: 0.0,
+            cash_dividends: divs_t0.clone(),
+            model: heston_model.clone(),
+        })
+        .unwrap()
+        .price;
+    let d_ki = hd_eng
+        .price(&ql_pde::FdHestonDoubleBarrierSpec {
+            spot: 105.0,
+            strike: 85.0,
+            barrier_lo: 95.0,
+            barrier_hi: 130.0,
+            rebate: 0.0,
+            rebate_timing: FdRebateTiming::RebateAtHit,
+            option_type: OptionType::Call,
+            barrier_type: FdDoubleBarrierType::KnockIn,
+            expiry: 0.0,
+            cash_dividends: divs_t0.clone(),
+            model: heston_model.clone(),
+        })
+        .unwrap()
+        .price;
+    assert_close(d_ko, 0.0, 1e-12, "Heston Double KO t=0 div breach");
+    assert_close(
+        d_ko + d_ki,
+        van_85,
+        1e-12,
+        "Heston Double KI + KO == Vanilla at expiry=0 with t=0 div",
+    );
+
+    let bs_reb_hit = FdBlackScholesRebateEngine::new(
+        20,
+        41,
+        2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+        FdRebatePayoffMode::PayAtHit,
+    );
+    let bs_reb_nohit = FdBlackScholesRebateEngine::new(
+        20,
+        41,
+        2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+        FdRebatePayoffMode::PayAtExpiryIfNoHit,
+    );
+    let bs_reb_spec = FdBsSingleBarrierSpec {
+        spot: 105.0,
+        strike: 90.0,
+        barrier: 95.0,
+        rebate: 3.5,
+        rebate_timing: FdRebateTiming::RebateAtHit,
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::DownOut,
+        expiry: 0.0,
+        exercise: FdExerciseStyle::European,
+        american_exercise_start: 0.0,
+        cash_dividends: divs_t0.clone(),
+        process: proc,
+    };
+    assert_close(
+        bs_reb_hit.price_single(&bs_reb_spec).unwrap().price,
+        3.5,
+        1e-12,
+        "BS rebate PayAtHit t=0 div breach",
+    );
+    assert_close(
+        bs_reb_nohit.price_single(&bs_reb_spec).unwrap().price,
+        0.0,
+        1e-12,
+        "BS rebate PayAtExpiryIfNoHit t=0 div breach",
+    );
+
+    let h_reb_hit = FdHestonRebateEngine::new(
+        20,
+        41,
+        15,
+        2,
+        AdiScheme::HundsdorferVerwer,
+        FdRebatePayoffMode::PayAtHit,
+    );
+    let h_reb_nohit = FdHestonRebateEngine::new(
+        20,
+        41,
+        15,
+        2,
+        AdiScheme::HundsdorferVerwer,
+        FdRebatePayoffMode::PayAtExpiryIfNoHit,
+    );
+    let h_reb_spec = FdHestonSingleBarrierSpec {
+        spot: 105.0,
+        strike: 90.0,
+        barrier: 95.0,
+        rebate: 3.5,
+        rebate_timing: FdRebateTiming::RebateAtHit,
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::DownOut,
+        expiry: 0.0,
+        cash_dividends: divs_t0,
+        model: heston_model,
+    };
+    assert_close(
+        h_reb_hit.price(&h_reb_spec).unwrap().price,
+        3.5,
+        1e-12,
+        "Heston rebate PayAtHit t=0 div breach",
+    );
+    assert_close(
+        h_reb_nohit.price(&h_reb_spec).unwrap().price,
+        0.0,
+        1e-12,
+        "Heston rebate PayAtExpiryIfNoHit t=0 div breach",
+    );
+}
+
+#[test]
+fn fd_barriers_t0_cash_dividend_theta_converges_on_time_refinement() {
+    let proc = FdBsProcessSpec::flat(0.03, 0.01, 0.22).unwrap();
+    let div_amt = 4.0;
+    let divs_t0 = vec![(0.0, div_amt)];
+    let spot = 104.0;
+    let spot_ex = spot - div_amt;
+    let strike = 100.0;
+    let expiry = 1.0;
+
+    let bs_100 = FdBlackScholesBarrierEngine::new(
+        100,
+        121,
+        2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+    );
+    let bs_400 = FdBlackScholesBarrierEngine::new(
+        400,
+        121,
+        2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+    );
+
+    // 1) BS Vanilla (European & American) with t = 0 cash dividend:
+    for ex_style in [FdExerciseStyle::European, FdExerciseStyle::American] {
+        let v100 = bs_100
+            .price_vanilla(
+                spot,
+                strike,
+                OptionType::Call,
+                expiry,
+                &ex_style,
+                0.0,
+                &divs_t0,
+                &proc,
+            )
+            .unwrap();
+        let v400 = bs_400
+            .price_vanilla(
+                spot,
+                strike,
+                OptionType::Call,
+                expiry,
+                &ex_style,
+                0.0,
+                &divs_t0,
+                &proc,
+            )
+            .unwrap();
+        assert!(v100.theta.is_finite() && v400.theta.is_finite());
+        assert!(
+            (v100.theta - v400.theta).abs() < 0.1,
+            "BS vanilla ({ex_style:?}) t=0 div theta diverged: nt100={}, nt400={}",
+            v100.theta,
+            v400.theta
+        );
+        if matches!(ex_style, FdExerciseStyle::European) {
+            let ref_ex = bs_400
+                .price_vanilla(
+                    spot_ex,
+                    strike,
+                    OptionType::Call,
+                    expiry,
+                    &ex_style,
+                    0.0,
+                    &[],
+                    &proc,
+                )
+                .unwrap();
+            assert_close(
+                v400.theta,
+                ref_ex.theta,
+                0.15,
+                "BS European vanilla t=0 div theta vs ex-div spot",
+            );
+        }
+    }
+
+    // 2) BS Single Barrier DownOut & DownIn with t = 0 cash dividend:
+    for btype in [BarrierType::DownOut, BarrierType::DownIn] {
+        let spec = FdBsSingleBarrierSpec {
+            spot,
+            strike,
+            barrier: 85.0,
+            rebate: 1.5,
+            rebate_timing: FdRebateTiming::RebateAtExpiry,
+            option_type: OptionType::Call,
+            barrier_type: btype,
+            expiry,
+            exercise: FdExerciseStyle::European,
+            american_exercise_start: 0.0,
+            cash_dividends: divs_t0.clone(),
+            process: proc.clone(),
+        };
+        let v100 = bs_100.price_single(&spec).unwrap();
+        let v400 = bs_400.price_single(&spec).unwrap();
+        assert!(v100.theta.is_finite() && v400.theta.is_finite());
+        assert!(
+            (v100.theta - v400.theta).abs() < 0.15,
+            "BS {btype:?} t=0 div theta diverged: nt100={}, nt400={}",
+            v100.theta,
+            v400.theta
+        );
+        let ref_ex = bs_400
+            .price_single(&FdBsSingleBarrierSpec {
+                spot: spot_ex,
+                cash_dividends: vec![],
+                ..spec.clone()
+            })
+            .unwrap();
+        assert_close(
+            v400.theta,
+            ref_ex.theta,
+            0.25,
+            "BS single barrier t=0 div theta vs ex-div spot",
+        );
+    }
+
+    // DownIn where t = 0 dividend crosses the lower barrier (S = 91, D = 4 -> S_ex = 87 < B = 90):
+    let di_cross_spec = FdBsSingleBarrierSpec {
+        spot: 91.0,
+        strike: 90.0,
+        barrier: 90.0,
+        rebate: 0.0,
+        rebate_timing: FdRebateTiming::RebateAtHit,
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::DownIn,
+        expiry,
+        exercise: FdExerciseStyle::European,
+        american_exercise_start: 0.0,
+        cash_dividends: divs_t0.clone(),
+        process: proc.clone(),
+    };
+    let di_c100 = bs_100.price_single(&di_cross_spec).unwrap();
+    let di_c400 = bs_400.price_single(&di_cross_spec).unwrap();
+    assert!(
+        (di_c100.theta - di_c400.theta).abs() < 0.15,
+        "BS DownIn dividend-breach t=0 theta diverged: nt100={}, nt400={}",
+        di_c100.theta,
+        di_c400.theta
+    );
+
+    // 3) BS Double KnockOut with t = 0 cash dividend:
+    let dko_spec = FdBsDoubleBarrierSpec {
+        spot,
+        strike,
+        barrier_lo: 80.0,
+        barrier_hi: 130.0,
+        rebate: 1.0,
+        rebate_timing: FdRebateTiming::RebateAtExpiry,
+        option_type: OptionType::Call,
+        barrier_type: FdDoubleBarrierType::KnockOut,
+        expiry,
+        exercise: FdExerciseStyle::European,
+        american_exercise_start: 0.0,
+        cash_dividends: divs_t0.clone(),
+        process: proc.clone(),
+    };
+    let dko100 = bs_100.price_double(&dko_spec).unwrap();
+    let dko400 = bs_400.price_double(&dko_spec).unwrap();
+    assert!(
+        (dko100.theta - dko400.theta).abs() < 0.15,
+        "BS DoubleKO t=0 div theta diverged: nt100={}, nt400={}",
+        dko100.theta,
+        dko400.theta
+    );
+    let dko_ref = bs_400
+        .price_double(&FdBsDoubleBarrierSpec {
+            spot: spot_ex,
+            cash_dividends: vec![],
+            ..dko_spec
+        })
+        .unwrap();
+    assert_close(
+        dko400.theta,
+        dko_ref.theta,
+        0.25,
+        "BS DoubleKO t=0 div theta vs ex-div spot",
+    );
+
+    // 4) BS Rebate engine (PayAtHit & PayAtExpiryIfNoHit) with t = 0 cash dividend:
+    for mode in [
+        FdRebatePayoffMode::PayAtHit,
+        FdRebatePayoffMode::PayAtExpiryIfNoHit,
+    ] {
+        let reb_100 = FdBlackScholesRebateEngine::new(
+            100,
+            121,
+            2,
+            Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+            mode,
+        );
+        let reb_400 = FdBlackScholesRebateEngine::new(
+            400,
+            121,
+            2,
+            Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+            mode,
+        );
+        let reb_spec = FdBsSingleBarrierSpec {
+            spot,
+            strike,
+            barrier: 85.0,
+            rebate: 5.0,
+            rebate_timing: FdRebateTiming::RebateAtExpiry,
+            option_type: OptionType::Call,
+            barrier_type: BarrierType::DownOut,
+            expiry,
+            exercise: FdExerciseStyle::European,
+            american_exercise_start: 0.0,
+            cash_dividends: divs_t0.clone(),
+            process: proc.clone(),
+        };
+        let r100 = reb_100.price_single(&reb_spec).unwrap();
+        let r400 = reb_400.price_single(&reb_spec).unwrap();
+        assert!(
+            (r100.theta - r400.theta).abs() < 0.1,
+            "BS Rebate ({mode:?}) t=0 div theta diverged: nt100={}, nt400={}",
+            r100.theta,
+            r400.theta
+        );
+    }
+
+    // 5) Heston 2D Vanilla, DownOut, DownIn, DoubleKO & Rebate with t = 0 cash dividend:
+    let heston_model = FdHestonModelSpec::new(
+        ql_models::HestonParams {
+            v0: 0.04,
+            kappa: 1.5,
+            theta: 0.04,
+            sigma_v: 0.3,
+            rho: -0.5,
+        },
+        0.03,
+        0.01,
+    );
+    let h_100 = FdHestonBarrierEngine::new(100, 61, 15, 2, AdiScheme::HundsdorferVerwer);
+    let h_400 = FdHestonBarrierEngine::new(400, 61, 15, 2, AdiScheme::HundsdorferVerwer);
+
+    let hv100 = h_100
+        .price_vanilla(
+            spot,
+            strike,
+            OptionType::Call,
+            expiry,
+            &divs_t0,
+            &heston_model,
+        )
+        .unwrap();
+    let hv400 = h_400
+        .price_vanilla(
+            spot,
+            strike,
+            OptionType::Call,
+            expiry,
+            &divs_t0,
+            &heston_model,
+        )
+        .unwrap();
+    assert!(
+        (hv100.theta - hv400.theta).abs() < 0.15,
+        "Heston vanilla t=0 div theta diverged: nt100={}, nt400={}",
+        hv100.theta,
+        hv400.theta
+    );
+
+    for btype in [BarrierType::DownOut, BarrierType::DownIn] {
+        let h_spec = FdHestonSingleBarrierSpec {
+            spot,
+            strike,
+            barrier: 85.0,
+            rebate: 1.5,
+            rebate_timing: FdRebateTiming::RebateAtExpiry,
+            option_type: OptionType::Call,
+            barrier_type: btype,
+            expiry,
+            cash_dividends: divs_t0.clone(),
+            model: heston_model.clone(),
+        };
+        let s100 = h_100.price(&h_spec).unwrap();
+        let s400 = h_400.price(&h_spec).unwrap();
+        assert!(
+            (s100.theta - s400.theta).abs() < 0.2,
+            "Heston {btype:?} t=0 div theta diverged: nt100={}, nt400={}",
+            s100.theta,
+            s400.theta
+        );
+    }
+
+    let hd_100 = FdHestonDoubleBarrierEngine::new(100, 61, 15, 2, AdiScheme::HundsdorferVerwer);
+    let hd_400 = FdHestonDoubleBarrierEngine::new(400, 61, 15, 2, AdiScheme::HundsdorferVerwer);
+    let hd_spec = ql_pde::FdHestonDoubleBarrierSpec {
+        spot,
+        strike,
+        barrier_lo: 80.0,
+        barrier_hi: 130.0,
+        rebate: 1.0,
+        rebate_timing: FdRebateTiming::RebateAtExpiry,
+        option_type: OptionType::Call,
+        barrier_type: FdDoubleBarrierType::KnockOut,
+        expiry,
+        cash_dividends: divs_t0,
+        model: heston_model,
+    };
+    let hd100 = hd_100.price(&hd_spec).unwrap();
+    let hd400 = hd_400.price(&hd_spec).unwrap();
+    assert!(
+        (hd100.theta - hd400.theta).abs() < 0.2,
+        "Heston DoubleKO t=0 div theta diverged: nt100={}, nt400={}",
+        hd100.theta,
+        hd400.theta
+    );
+}

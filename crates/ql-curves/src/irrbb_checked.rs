@@ -7,7 +7,7 @@ use crate::curves::{
     BcbsD368SixScenarioIrrbbReport, BcbsD368SixScenarioIrrbbSpec,
     evaluate_bcbs_d368_six_scenario_irrbb,
 };
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -67,75 +67,77 @@ fn validate_positive<T: Real>(x: T, name: &'static str) -> Result<(), IrrbbError
 pub fn try_evaluate_bcbs_d368_six_scenario_irrbb<T: Real>(
     spec: &BcbsD368SixScenarioIrrbbSpec<T>,
 ) -> Result<IrrbbReport<T>, IrrbbError> {
-    let n = spec.bucket_midpoints_years.len();
-    if n == 0
-        || spec.asset_repricing_cashflows.len() != n
-        || spec.liability_repricing_cashflows.len() != n
-        || spec.baseline_zero_rates.len() != n
-    {
-        return Err(IrrbbError::ShapeMismatch);
-    }
-    for (index, value) in spec.bucket_midpoints_years.iter().enumerate() {
-        validate_positive(*value, "bucket_midpoints_years")?;
-        if index > 0 && value.val() <= spec.bucket_midpoints_years[index - 1].val() {
-            return Err(IrrbbError::NonIncreasingBuckets);
+    TapeScope::rollback_on_err(|| {
+        let n = spec.bucket_midpoints_years.len();
+        if n == 0
+            || spec.asset_repricing_cashflows.len() != n
+            || spec.liability_repricing_cashflows.len() != n
+            || spec.baseline_zero_rates.len() != n
+        {
+            return Err(IrrbbError::ShapeMismatch);
         }
-    }
-    for value in &spec.asset_repricing_cashflows {
-        if !finite(*value) {
-            return Err(IrrbbError::NonFiniteInput("asset_repricing_cashflows"));
+        for (index, value) in spec.bucket_midpoints_years.iter().enumerate() {
+            validate_positive(*value, "bucket_midpoints_years")?;
+            if index > 0 && value.val() <= spec.bucket_midpoints_years[index - 1].val() {
+                return Err(IrrbbError::NonIncreasingBuckets);
+            }
         }
-    }
-    for value in &spec.liability_repricing_cashflows {
-        if !finite(*value) {
-            return Err(IrrbbError::NonFiniteInput("liability_repricing_cashflows"));
+        for value in &spec.asset_repricing_cashflows {
+            if !finite(*value) {
+                return Err(IrrbbError::NonFiniteInput("asset_repricing_cashflows"));
+            }
         }
-    }
-    for value in &spec.baseline_zero_rates {
-        if !finite(*value) {
-            return Err(IrrbbError::NonFiniteInput("baseline_zero_rates"));
+        for value in &spec.liability_repricing_cashflows {
+            if !finite(*value) {
+                return Err(IrrbbError::NonFiniteInput("liability_repricing_cashflows"));
+            }
         }
-    }
-    for (value, name) in [
-        (spec.parallel_shock_bps, "parallel_shock_bps"),
-        (spec.short_shock_bps, "short_shock_bps"),
-        (spec.long_shock_bps, "long_shock_bps"),
-    ] {
-        validate_nonnegative(value, name)?;
-    }
-    validate_positive(spec.decay_tau_years, "decay_tau_years")?;
-    validate_positive(spec.tier1_capital, "tier1_capital")?;
-    if !finite(spec.pass_through_deposit_beta) {
-        return Err(IrrbbError::NonFiniteInput("pass_through_deposit_beta"));
-    }
-    if !(0.0..=1.0).contains(&spec.pass_through_deposit_beta.val()) {
-        return Err(IrrbbError::InvalidDepositBeta);
-    }
+        for value in &spec.baseline_zero_rates {
+            if !finite(*value) {
+                return Err(IrrbbError::NonFiniteInput("baseline_zero_rates"));
+            }
+        }
+        for (value, name) in [
+            (spec.parallel_shock_bps, "parallel_shock_bps"),
+            (spec.short_shock_bps, "short_shock_bps"),
+            (spec.long_shock_bps, "long_shock_bps"),
+        ] {
+            validate_nonnegative(value, name)?;
+        }
+        validate_positive(spec.decay_tau_years, "decay_tau_years")?;
+        validate_positive(spec.tier1_capital, "tier1_capital")?;
+        if !finite(spec.pass_through_deposit_beta) {
+            return Err(IrrbbError::NonFiniteInput("pass_through_deposit_beta"));
+        }
+        if !(0.0..=1.0).contains(&spec.pass_through_deposit_beta.val()) {
+            return Err(IrrbbError::InvalidDepositBeta);
+        }
 
-    let scenario_report = evaluate_bcbs_d368_six_scenario_irrbb(spec);
-    let outputs = scenario_report
-        .scenario_delta_eves
-        .iter()
-        .copied()
-        .chain([
-            scenario_report.baseline_eve,
-            scenario_report.worst_case_delta_eveloss,
-            scenario_report.parallel_up_delta_nii_1y,
-            scenario_report.parallel_down_delta_nii_1y,
-            scenario_report.steepener_delta_eve,
-            scenario_report.flattener_delta_eve,
-            scenario_report.supervisory_outlier_ratio_tier1,
-        ])
-        .all(finite);
-    if !outputs {
-        return Err(IrrbbError::NonFiniteResult);
-    }
-    let threshold = T::from_f64(0.15);
-    Ok(IrrbbReport {
-        supervisory_outlier: scenario_report.supervisory_outlier_ratio_tier1.val()
-            >= threshold.val(),
-        supervisory_outlier_threshold: threshold,
-        scenario_report,
+        let scenario_report = evaluate_bcbs_d368_six_scenario_irrbb(spec);
+        let outputs = scenario_report
+            .scenario_delta_eves
+            .iter()
+            .copied()
+            .chain([
+                scenario_report.baseline_eve,
+                scenario_report.worst_case_delta_eveloss,
+                scenario_report.parallel_up_delta_nii_1y,
+                scenario_report.parallel_down_delta_nii_1y,
+                scenario_report.steepener_delta_eve,
+                scenario_report.flattener_delta_eve,
+                scenario_report.supervisory_outlier_ratio_tier1,
+            ])
+            .all(finite);
+        if !outputs {
+            return Err(IrrbbError::NonFiniteResult);
+        }
+        let threshold = T::from_f64(0.15);
+        Ok(IrrbbReport {
+            supervisory_outlier: scenario_report.supervisory_outlier_ratio_tier1.val()
+                >= threshold.val(),
+            supervisory_outlier_threshold: threshold,
+            scenario_report,
+        })
     })
 }
 

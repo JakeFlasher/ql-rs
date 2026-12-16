@@ -362,7 +362,16 @@ pub fn price_turnbull_wakeman_arithmetic_asian<T: Real>(
 ) -> T {
     let n = future_fixing_times.len();
     if n == 0 {
-        return T::zero();
+        return if past_fixings_count > 0 {
+            let intrinsic = if option_type.is_call() {
+                (running_average - strike).max_val(T::zero())
+            } else {
+                (strike - running_average).max_val(T::zero())
+            };
+            (-rate * expiry.max_val(T::zero())).exp() * intrinsic
+        } else {
+            T::zero()
+        };
     }
     let m = past_fixings_count as f64;
     let total = m + n as f64;

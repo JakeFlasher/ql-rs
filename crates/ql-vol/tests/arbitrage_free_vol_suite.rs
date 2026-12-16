@@ -1122,3 +1122,31 @@ fn piecewise_black_variance_surface_kahale_slices_and_dual2_ad_sensitivities() {
         .unwrap();
     assert!(iv_core.all_lanes_finite() && iv_core.d1[0] < -1e-4);
 }
+
+#[test]
+fn piecewise_surface_dw_dt_respects_allow_extrapolation_false() {
+    let ref_date = SurfaceDate::from_ymd(2026, 1, 15).unwrap();
+    let d1 = SurfaceDate::from_ymd(2026, 7, 15).unwrap();
+    let d2 = SurfaceDate::from_ymd(2027, 1, 15).unwrap();
+    let cfg = PiecewiseSurfaceConfig {
+        allow_extrapolation: false,
+        ..PiecewiseSurfaceConfig::default()
+    };
+    let surf = PiecewiseBlackVarianceSurface::from_dated_grid(
+        ref_date,
+        &[d1, d2],
+        100.0,
+        &[101.0, 102.0],
+        &[90.0, 100.0, 110.0],
+        &[vec![0.24, 0.23], vec![0.21, 0.21], vec![0.20, 0.205]],
+        cfg,
+    )
+    .unwrap();
+    let t_max = ref_date.year_fraction_act365f(d2);
+    assert!(surf.dw_dt(t_max, 100.0).is_ok());
+    assert!(surf.dw_dt(t_max + 0.25, 100.0).is_err());
+    assert!(
+        surf.total_variance_at_log_moneyness(t_max + 0.25, 0.0)
+            .is_err()
+    );
+}

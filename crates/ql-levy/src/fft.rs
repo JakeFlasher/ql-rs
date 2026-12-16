@@ -45,20 +45,36 @@ pub fn lewis_levy_price_strip<T: Real, M: LevyModel<T>>(
         return crate::intrinsic_strip(spot, strikes, option_type);
     }
     let n = n_quad.max(128);
-    let u_max = 120.0_f64;
-    let du = u_max / n as f64;
+    let (_, c2, _) = model.cumulants(rate, div_yield, expiry);
+    let c_u = if c2.val().is_finite() {
+        (1.0 / c2.val().max(1e-12).sqrt()).clamp(0.5, 1e5)
+    } else {
+        10.0
+    };
     let drift = rate - div_yield + model.martingale_compensator();
     let beta = T::from_f64(0.5);
+    // Map u(s) = 0.5 * sinh(s), where du / (u^2 + 1/4) = 2 * sech(s) * ds has a smooth O(1)
+    // kernel across both the u ~ O(1) Lorentzian peak and exponentially wide high-frequency tails.
+    let (re_probe, _) = model.char_exponent_shifted(T::from_f64(20.0 * c_u), beta);
+    let fast_decay = ((drift * 0.5 + re_probe) * expiry).val() < -36.0;
+    let s_max = if fast_decay {
+        (40.0 * c_u).asinh().clamp(6.0, 24.0)
+    } else {
+        (2.0e4 * c_u).asinh().clamp(18.0, 24.0)
+    };
+    let ds = s_max / n as f64;
     let mut phi = Vec::with_capacity(n);
     for j in 0..n {
-        let u_f = (j as f64 + 0.5) * du;
+        let s = (j as f64 + 0.5) * ds;
+        let u_f = 0.5 * s.sinh();
         let u = T::from_f64(u_f);
         let (re_psi, im_psi) = model.char_exponent_shifted(u, beta);
         assert!(
             re_psi.all_lanes_finite() && im_psi.all_lanes_finite(),
             "invalid Levy characteristic exponent"
         );
-        let amp = ((drift * 0.5 + re_psi) * expiry).exp() * T::from_f64(du / (u_f * u_f + 0.25));
+        let weight = 2.0 * ds / s.cosh();
+        let amp = ((drift * 0.5 + re_psi) * expiry).exp() * T::from_f64(weight);
         let ph = (u * drift + im_psi) * expiry;
         assert!(
             amp.all_lanes_finite() && ph.all_lanes_finite(),
@@ -183,14 +199,14 @@ pub(crate) fn validate_fft_inputs<T: Real>(
     div: T,
     expiry: T,
 ) -> Result<(), &'static str> {
-    if !spot.val().is_finite()
+    if !spot.all_lanes_finite()
         || spot.val() <= 0.0
         || strikes
             .iter()
-            .any(|k| !k.val().is_finite() || k.val() <= 0.0)
-        || !rate.val().is_finite()
-        || !div.val().is_finite()
-        || !expiry.val().is_finite()
+            .any(|k| !k.all_lanes_finite() || k.val() <= 0.0)
+        || !rate.all_lanes_finite()
+        || !div.all_lanes_finite()
+        || !expiry.all_lanes_finite()
         || expiry.val() < 0.0
     {
         return Err(
@@ -221,7 +237,7 @@ pub fn carr_madan_fft_levy_price_strip<T: Real, M: LevyModel<T>>(
         .expect("invalid Levy process");
     assert_ne!(moment, Some(false), "Levy process has no stock moment");
     assert!(
-        model.martingale_compensator().val().is_finite(),
+        model.martingale_compensator().all_lanes_finite(),
         "invalid Levy compensator"
     );
     try_carr_madan_fft_levy_price_strip(
@@ -297,151 +313,160 @@ pub(crate) fn try_carr_madan_on_grid<T: Real, M: LevyModel<T>>(
     lambda: f64,
     fractional: bool,
 ) -> Result<Vec<T>, QlError> {
-    if !eta.is_finite()
-        || eta <= 0.0
-        || !lambda.is_finite()
-        || lambda <= 0.0
-        || !(256..=8192).contains(&n)
-        || !n.is_power_of_two()
-    {
-        return Err(QlError::InvalidArgument("invalid Carr-Madan grid"));
-    }
-    validate_fft_inputs(spot, strikes, rate, div_yield, expiry)?;
-    if !damping_alpha.is_finite() || damping_alpha <= 0.0 {
-        return Err(QlError::InvalidArgument(
-            "Carr-Madan damping alpha must be finite and positive",
-        ));
-    }
-    match model.exponential_moment_is_finite(damping_alpha + 1.0)? {
-        Some(true) => (),
-        Some(false) => {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !eta.is_finite()
+            || eta <= 0.0
+            || !lambda.is_finite()
+            || lambda <= 0.0
+            || !(256..=8192).contains(&n)
+            || !n.is_power_of_two()
+        {
+            return Err(QlError::InvalidArgument("invalid Carr-Madan grid"));
+        }
+        validate_fft_inputs(spot, strikes, rate, div_yield, expiry)?;
+        if !damping_alpha.is_finite() || damping_alpha <= 0.0 {
             return Err(QlError::InvalidArgument(
-                "Carr-Madan damping lies outside the open moment strip",
+                "Carr-Madan damping alpha must be finite and positive",
             ));
         }
-        None => {
-            return Err(QlError::InvalidArgument(
-                "Carr-Madan requires a known exponential-moment strip",
-            ));
-        }
-    }
-    if expiry.val() <= 0.0 {
-        return Ok(crate::intrinsic_strip(spot, strikes, option_type));
-    }
-    let alpha = damping_alpha;
-    let b = 0.5 * n as f64 * lambda;
-    // Four-point Catmull-Rom interpolation needs nodes i-1 through i+2.
-    let lower = -b + lambda;
-    let upper = -b + (n - 2) as f64 * lambda;
-    if !b.is_finite()
-        || !lower.is_finite()
-        || !upper.is_finite()
-        || strikes.iter().any(|k| {
-            let x = k.val().ln() - spot.val().ln();
-            !x.is_finite() || x < lower || x > upper
-        })
-    {
-        return Err(QlError::InvalidArgument(
-            "strike outside Carr-Madan interpolation stencil",
-        ));
-    }
-
-    let drift = rate - div_yield + model.martingale_compensator();
-    if !drift.val().is_finite() {
-        return Err(QlError::InvalidArgument("non-finite Levy drift"));
-    }
-    let beta = T::from_f64(alpha + 1.0);
-    let drift_beta = drift * beta;
-    let df_r = (-rate * expiry).exp();
-    let df_q = (-div_yield * expiry).exp();
-    let spot_df_q = spot * df_q;
-    if !spot_df_q.val().is_finite() || strikes.iter().any(|&k| !(k * df_r).val().is_finite()) {
-        return Err(QlError::InvalidArgument(
-            "non-finite discounted spot or strike",
-        ));
-    }
-    let mut buf = vec![(T::zero(), T::zero()); n];
-    for (j, slot) in buf.iter_mut().enumerate() {
-        let v_f = j as f64 * eta;
-        let v = T::from_f64(v_f);
-        let (re_psi, im_psi) = model.char_exponent_shifted(v, beta);
-        let amp = df_r * ((drift_beta + re_psi) * expiry).exp();
-        let ph = (v * drift + im_psi) * expiry + T::from_f64(b * v_f);
-        if !amp.val().is_finite() || !ph.val().is_finite() {
-            return Err(QlError::InvalidArgument("non-finite Carr-Madan transform"));
-        }
-        let phi_r = amp * ph.cos();
-        let phi_i = amp * ph.sin();
-        let den_r = alpha * alpha + alpha - v_f * v_f;
-        let den_i = (2.0 * alpha + 1.0) * v_f;
-        let den_norm = den_r * den_r + den_i * den_i;
-        let simpson = eta / 3.0
-            * if j == 0 {
-                1.0
-            } else if j % 2 == 1 {
-                4.0
-            } else {
-                2.0
-            };
-        let scale = T::from_f64(simpson / den_norm);
-        let qr = (phi_r * T::from_f64(den_r) + phi_i * T::from_f64(den_i)) * scale;
-        let qi = (phi_i * T::from_f64(den_r) - phi_r * T::from_f64(den_i)) * scale;
-        *slot = (qr, qi);
-    }
-    if fractional {
-        chirp_z_in_place(&mut buf, eta * lambda);
-    } else {
-        radix2_fft_in_place(&mut buf, false);
-    }
-    let inv_pi = 1.0 / std::f64::consts::PI;
-    // Only undamp requested stencils: unused extreme ordinates can overflow.
-    let grid_call = |m: usize| {
-        let km = -b + m as f64 * lambda;
-        buf[m].0 * T::from_f64((-alpha * km).exp() * inv_pi)
-    };
-    strikes
-        .iter()
-        .map(|&k| {
-            let log_k = k.ln() - spot.ln();
-            let u = (log_k + T::from_f64(b)) / T::from_f64(lambda);
-            let idx = (u.val().floor() as isize).clamp(1, n as isize - 3) as usize;
-            let t = u - T::from_f64(idx as f64);
-            let y0 = grid_call(idx - 1);
-            let y1 = grid_call(idx);
-            let y2 = grid_call(idx + 1);
-            let y3 = grid_call(idx + 2);
-            let c0 = y1;
-            let c1 = (y2 - y0) * 0.5;
-            let c2 = y0 - y1 * 2.5 + y2 * 2.0 - y3 * 0.5;
-            let c3 = (y3 - y0) * 0.5 + (y1 - y2) * 1.5;
-            let call = spot * (c0 + t * (c1 + t * (c2 + t * c3)));
-            let strike_df_r = k * df_r;
-            let (price, lower, upper) = if option_type.is_call() {
-                (
-                    call,
-                    (spot_df_q - strike_df_r).val().max(0.0),
-                    spot_df_q.val(),
-                )
-            } else {
-                (
-                    call - spot_df_q + strike_df_r,
-                    (strike_df_r - spot_df_q).val().max(0.0),
-                    strike_df_r.val(),
-                )
-            };
-            // Admission, not an accuracy certificate. Never scale by the
-            // computed price, the undamping factor, or an unrelated payoff.
-            let tolerance = 1e-8 * upper.max(1.0);
-            if !price.val().is_finite()
-                || price.val() < lower - tolerance
-                || price.val() > upper + tolerance
-            {
-                Err(QlError::InvalidArgument(
-                    "Carr-Madan price violates no-arbitrage bounds",
-                ))
-            } else {
-                Ok(price)
+        match model.exponential_moment_is_finite(damping_alpha + 1.0)? {
+            Some(true) => (),
+            Some(false) => {
+                return Err(QlError::InvalidArgument(
+                    "Carr-Madan damping lies outside the open moment strip",
+                ));
             }
-        })
-        .collect()
+            None => {
+                return Err(QlError::InvalidArgument(
+                    "Carr-Madan requires a known exponential-moment strip",
+                ));
+            }
+        }
+        if expiry.val() <= 0.0 {
+            let intrinsic = crate::intrinsic_strip(spot, strikes, option_type);
+            if intrinsic.iter().any(|p| !p.all_lanes_finite()) {
+                return Err(QlError::InvalidArgument(
+                    "non-finite Carr-Madan intrinsic price",
+                ));
+            }
+            return Ok(intrinsic);
+        }
+        let alpha = damping_alpha;
+        let b = 0.5 * n as f64 * lambda;
+        // Four-point Catmull-Rom interpolation needs nodes i-1 through i+2.
+        let lower = -b + lambda;
+        let upper = -b + (n - 2) as f64 * lambda;
+        if !b.is_finite()
+            || !lower.is_finite()
+            || !upper.is_finite()
+            || strikes.iter().any(|k| {
+                let x = k.val().ln() - spot.val().ln();
+                !x.is_finite() || x < lower || x > upper
+            })
+        {
+            return Err(QlError::InvalidArgument(
+                "strike outside Carr-Madan interpolation stencil",
+            ));
+        }
+
+        let drift = rate - div_yield + model.martingale_compensator();
+        if !drift.all_lanes_finite() {
+            return Err(QlError::InvalidArgument("non-finite Levy drift"));
+        }
+        let beta = T::from_f64(alpha + 1.0);
+        let drift_beta = drift * beta;
+        let df_r = (-rate * expiry).exp();
+        let df_q = (-div_yield * expiry).exp();
+        let spot_df_q = spot * df_q;
+        if !spot_df_q.all_lanes_finite() || strikes.iter().any(|&k| !(k * df_r).all_lanes_finite())
+        {
+            return Err(QlError::InvalidArgument(
+                "non-finite discounted spot or strike",
+            ));
+        }
+        let mut buf = vec![(T::zero(), T::zero()); n];
+        for (j, slot) in buf.iter_mut().enumerate() {
+            let v_f = j as f64 * eta;
+            let v = T::from_f64(v_f);
+            let (re_psi, im_psi) = model.char_exponent_shifted(v, beta);
+            let amp = df_r * ((drift_beta + re_psi) * expiry).exp();
+            let ph = (v * drift + im_psi) * expiry + T::from_f64(b * v_f);
+            if !amp.all_lanes_finite() || !ph.all_lanes_finite() {
+                return Err(QlError::InvalidArgument("non-finite Carr-Madan transform"));
+            }
+            let phi_r = amp * ph.cos();
+            let phi_i = amp * ph.sin();
+            let den_r = alpha * alpha + alpha - v_f * v_f;
+            let den_i = (2.0 * alpha + 1.0) * v_f;
+            let den_norm = den_r * den_r + den_i * den_i;
+            let simpson = eta / 3.0
+                * if j == 0 {
+                    1.0
+                } else if j % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+            let scale = T::from_f64(simpson / den_norm);
+            let qr = (phi_r * T::from_f64(den_r) + phi_i * T::from_f64(den_i)) * scale;
+            let qi = (phi_i * T::from_f64(den_r) - phi_r * T::from_f64(den_i)) * scale;
+            *slot = (qr, qi);
+        }
+        if fractional {
+            chirp_z_in_place(&mut buf, eta * lambda);
+        } else {
+            radix2_fft_in_place(&mut buf, false);
+        }
+        let inv_pi = 1.0 / std::f64::consts::PI;
+        // Only undamp requested stencils: unused extreme ordinates can overflow.
+        let grid_call = |m: usize| {
+            let km = -b + m as f64 * lambda;
+            buf[m].0 * T::from_f64((-alpha * km).exp() * inv_pi)
+        };
+        strikes
+            .iter()
+            .map(|&k| {
+                let log_k = k.ln() - spot.ln();
+                let u = (log_k + T::from_f64(b)) / T::from_f64(lambda);
+                let idx = (u.val().floor() as isize).clamp(1, n as isize - 3) as usize;
+                let t = u - T::from_f64(idx as f64);
+                let y0 = grid_call(idx - 1);
+                let y1 = grid_call(idx);
+                let y2 = grid_call(idx + 1);
+                let y3 = grid_call(idx + 2);
+                let c0 = y1;
+                let c1 = (y2 - y0) * 0.5;
+                let c2 = y0 - y1 * 2.5 + y2 * 2.0 - y3 * 0.5;
+                let c3 = (y3 - y0) * 0.5 + (y1 - y2) * 1.5;
+                let call = spot * (c0 + t * (c1 + t * (c2 + t * c3)));
+                let strike_df_r = k * df_r;
+                let (price, lower, upper) = if option_type.is_call() {
+                    (
+                        call,
+                        (spot_df_q - strike_df_r).val().max(0.0),
+                        spot_df_q.val(),
+                    )
+                } else {
+                    (
+                        call - spot_df_q + strike_df_r,
+                        (strike_df_r - spot_df_q).val().max(0.0),
+                        strike_df_r.val(),
+                    )
+                };
+                // Admission, not an accuracy certificate. Never scale by the
+                // computed price, the undamping factor, or an unrelated payoff.
+                let tolerance = 1e-8 * upper.max(1.0);
+                if !price.all_lanes_finite()
+                    || price.val() < lower - tolerance
+                    || price.val() > upper + tolerance
+                {
+                    Err(QlError::InvalidArgument(
+                        "Carr-Madan price violates no-arbitrage bounds",
+                    ))
+                } else {
+                    Ok(price)
+                }
+            })
+            .collect()
+    })
 }

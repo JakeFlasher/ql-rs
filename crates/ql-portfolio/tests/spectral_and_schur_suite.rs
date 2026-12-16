@@ -6,10 +6,10 @@ mod common;
 use nalgebra::{Cholesky, DMatrix, DVector};
 use ql_ad::{Dual, Dual2, Real};
 use ql_portfolio::{
-    HierarchicalMinimumVarianceSpec, HmvLinkage, MultiPeriodConvexAllocationSpec, SchurHrpSpec,
-    ShrinkageMethod, SpectralShrinkageError, SpectralShrinkageSpec, VecchiaKnotNcoSpec,
-    estimate_optimal_hmv_gamma, loewner_spectral_vjp, shrink_covariance_matrix,
-    shrink_sample_covariance, solve_hierarchical_minimum_variance,
+    HierarchicalMinimumVarianceSpec, HmvLinkage, MultiPeriodConvexAllocationSpec,
+    SchurAllocationError, SchurHrpSpec, ShrinkageMethod, SpectralShrinkageError,
+    SpectralShrinkageSpec, VecchiaKnotNcoSpec, estimate_optimal_hmv_gamma, loewner_spectral_vjp,
+    shrink_covariance_matrix, shrink_sample_covariance, solve_hierarchical_minimum_variance,
     solve_multi_period_convex_allocation, solve_vecchia_knot_nco, try_hierarchical_risk_parity,
     try_schur_complementary_hrp,
 };
@@ -1231,4 +1231,188 @@ fn multi_period_convex_allocation_constraints_turnover_and_kkt_ift() {
         2e-5,
         1e-6,
     );
+}
+
+#[test]
+fn spectral_shrinkage_collinear_scale_relative_psd_and_vjp_rank_guards() {
+    // 1. Collinear rank-1 matrix (p = 2 <= n_eff = 100, r = 1): Qis and AnsEpanechnikov must
+    // preserve +100% correlation sign, eigenvalue ordering, and equal-weight portfolio variance.
+    let collinear = vec![vec![0.04, 0.04], vec![0.04, 0.04]];
+    for method in [ShrinkageMethod::Qis, ShrinkageMethod::AnsEpanechnikov] {
+        let rep = shrink_covariance_matrix(&collinear, 100, method).unwrap();
+        assert_eq!(rep.numerical_rank, 1);
+        assert!(
+            rep.shrunk_eigenvalues[0] > 0.0
+                && rep.shrunk_eigenvalues[0] < rep.shrunk_eigenvalues[1],
+            "{method:?} inverted collinear spectrum: {:?}",
+            rep.shrunk_eigenvalues
+        );
+        let s = &rep.shrunk_covariance;
+        let corr = s[0][1] / (s[0][0] * s[1][1]).sqrt();
+        assert!(
+            corr > 0.99,
+            "{method:?} flipped collinear correlation: {corr}"
+        );
+        let ew_var = 0.25 * (s[0][0] + s[1][1] + 2.0 * s[0][1]);
+        assert!(
+            (ew_var - 0.04).abs() < 1e-4,
+            "{method:?} distorted equal-weight variance: {ew_var}"
+        );
+        assert!(rep.trace_preservation_error < 1e-13);
+    }
+
+    // 2. Mixed singular + collinear (p = 4 > n_eff = 3, r = 2): null modes must stay strictly
+    // below active shrunk eigenvalues and preserve positive correlation in both 2x2 blocks.
+    let block_collinear = vec![
+        vec![0.04, 0.04, 0.0, 0.0],
+        vec![0.04, 0.04, 0.0, 0.0],
+        vec![0.0, 0.0, 0.09, 0.09],
+        vec![0.0, 0.0, 0.09, 0.09],
+    ];
+    for method in [ShrinkageMethod::Qis, ShrinkageMethod::AnsEpanechnikov] {
+        let rep = shrink_covariance_matrix(&block_collinear, 3, method).unwrap();
+        assert_eq!(rep.numerical_rank, 2);
+        let min_active = rep.shrunk_eigenvalues[2].min(rep.shrunk_eigenvalues[3]);
+        assert!(
+            rep.shrunk_eigenvalues[0] < min_active && rep.shrunk_eigenvalues[1] < min_active,
+            "{method:?} null modes exceeded active modes: {:?}",
+            rep.shrunk_eigenvalues
+        );
+        assert!(
+            rep.shrunk_covariance[0][1] > 0.0 && rep.shrunk_covariance[2][3] > 0.0,
+            "{method:?} flipped block correlations: {:?}",
+            rep.shrunk_covariance
+        );
+    }
+
+    // 3. Scale-relative PSD check rejects indefinite matrices at small variance scales and zero matrices.
+    let small_indef = vec![vec![1e-8, 2e-8], vec![2e-8, 1e-8]];
+    assert_eq!(
+        shrink_covariance_matrix(&small_indef, 100, ShrinkageMethod::Qis).unwrap_err(),
+        SpectralShrinkageError::InvalidDimensions
+    );
+    let zero_cov = vec![vec![0.0, 0.0], vec![0.0, 0.0]];
+    assert_eq!(
+        shrink_covariance_matrix(&zero_cov, 100, ShrinkageMethod::Qis).unwrap_err(),
+        SpectralShrinkageError::InvalidDimensions
+    );
+
+    // 4. loewner_spectral_vjp rejects rank-deficient covariance for Lis/Gis consistently with shrink_covariance_matrix.
+    let eye2 = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+    for method in [ShrinkageMethod::Lis, ShrinkageMethod::Gis] {
+        assert_eq!(
+            loewner_spectral_vjp(&collinear, 100, method, &eye2).unwrap_err(),
+            SpectralShrinkageError::SingularRatioUnsupported {
+                assets: 2,
+                observations: 100,
+            }
+        );
+    }
+}
+
+#[test]
+fn multi_period_simplex_corner_licq_and_scale_relative_tc_psd() {
+    // 1. Simplex corner w* = [1, 0] with perturbation on lower_bounds[1]:
+    // LICQ releases the redundant upper bound w0 <= 1 so 1^T dw = 0 holds in Dual, Dual2, and TapeVar.
+    fn eval_corner<T: Real>(l1: T) -> (Vec<T>, T) {
+        let spec = MultiPeriodConvexAllocationSpec {
+            expected_returns: vec![vec![T::from_f64(0.20), T::from_f64(0.01)]],
+            covariances: vec![vec![
+                vec![T::from_f64(0.04), T::zero()],
+                vec![T::zero(), T::from_f64(0.04)],
+            ]],
+            initial_weights: vec![T::from_f64(0.5), T::from_f64(0.5)],
+            risk_aversion: T::one(),
+            turnover_penalties: vec![T::zero()],
+            transaction_cost_matrix: None,
+            smooth_tc_rates: None,
+            smooth_tc_eps: 1e-4,
+            lower_bounds: vec![T::zero(), l1],
+            upper_bounds: vec![T::one(), T::one()],
+            factor_exposure_matrix: vec![],
+        };
+        let rep = solve_multi_period_convex_allocation(&spec).unwrap();
+        (rep.weights_trajectory[0].clone(), rep.total_net_utility)
+    }
+
+    let (w_d1, u_d1) = eval_corner(Dual::<1>::variable(0.0, 0));
+    assert!((w_d1[0].val - 1.0).abs() < 1e-12 && w_d1[1].val.abs() < 1e-12);
+    assert!(
+        (w_d1[0].d[0] - (-1.0)).abs() < 1e-10 && (w_d1[1].d[0] - 1.0).abs() < 1e-10,
+        "corner Dual dw/dl1 = [{}, {}]",
+        w_d1[0].d[0],
+        w_d1[1].d[0]
+    );
+    assert!((w_d1[0].d[0] + w_d1[1].d[0]).abs() < 1e-10);
+    assert!(
+        (u_d1.d[0] - (-0.15)).abs() < 1e-10,
+        "corner Dual du/dl1 = {}",
+        u_d1.d[0]
+    );
+
+    let (w_d2, u_d2) = eval_corner(Dual2::<1>::variable(0.0, 0));
+    assert!((w_d2[0].d1[0] - (-1.0)).abs() < 1e-10 && (w_d2[1].d1[0] - 1.0).abs() < 1e-10);
+    assert!((w_d2[0].d2[0][0]).abs() < 1e-10 && (w_d2[1].d2[0][0]).abs() < 1e-10);
+    assert!((u_d2.d1[0] - (-0.15)).abs() < 1e-10);
+    assert!((u_d2.d2[0][0] - (-0.08)).abs() < 1e-10);
+
+    let grad_u_tape = common::eval_tape_vjp(&[0.0], |th| eval_corner(th[0]).1)[0];
+    let grad_w0_tape = common::eval_tape_vjp(&[0.0], |th| eval_corner(th[0]).0[0])[0];
+    assert!((grad_u_tape - (-0.15)).abs() < 1e-10);
+    assert!((grad_w0_tape - (-1.0)).abs() < 1e-10);
+
+    // Mirror perturbation on upper_bounds[0] at the same corner: w0 = u0, w1 = 1 - u0, du/du0 = +0.15.
+    let spec_ub = MultiPeriodConvexAllocationSpec {
+        expected_returns: vec![vec![Dual::<1>::from_f64(0.20), Dual::from_f64(0.01)]],
+        covariances: vec![vec![
+            vec![Dual::from_f64(0.04), Dual::zero()],
+            vec![Dual::zero(), Dual::from_f64(0.04)],
+        ]],
+        initial_weights: vec![Dual::from_f64(0.5), Dual::from_f64(0.5)],
+        risk_aversion: Dual::one(),
+        turnover_penalties: vec![Dual::zero()],
+        transaction_cost_matrix: None,
+        smooth_tc_rates: None,
+        smooth_tc_eps: 1e-4,
+        lower_bounds: vec![Dual::zero(), Dual::zero()],
+        upper_bounds: vec![Dual::variable(1.0, 0), Dual::one()],
+        factor_exposure_matrix: vec![],
+    };
+    let rep_ub = solve_multi_period_convex_allocation(&spec_ub).unwrap();
+    let w_ub = &rep_ub.weights_trajectory[0];
+    assert!((w_ub[0].d[0] - 1.0).abs() < 1e-10 && (w_ub[1].d[0] - (-1.0)).abs() < 1e-10);
+    assert!((w_ub[0].d[0] + w_ub[1].d[0]).abs() < 1e-10);
+    assert!((rep_ub.total_net_utility.d[0] - 0.15).abs() < 1e-10);
+
+    // 2. Scale-relative PSD check rejects small-scale indefinite transaction_cost_matrix.
+    let bad_tc_spec = MultiPeriodConvexAllocationSpec {
+        expected_returns: vec![vec![0.20, 0.01]],
+        covariances: vec![vec![vec![0.04, 0.0], vec![0.0, 0.04]]],
+        initial_weights: vec![0.5, 0.5],
+        risk_aversion: 1.0,
+        turnover_penalties: vec![1.0],
+        transaction_cost_matrix: Some(vec![vec![1e-9, 2e-9], vec![2e-9, 1e-9]]),
+        smooth_tc_rates: None,
+        smooth_tc_eps: 1e-4,
+        lower_bounds: vec![0.0, 0.0],
+        upper_bounds: vec![1.0, 1.0],
+        factor_exposure_matrix: vec![],
+    };
+    assert_eq!(
+        solve_multi_period_convex_allocation(&bad_tc_spec).unwrap_err(),
+        SchurAllocationError::NonPositiveDefinite
+    );
+    let zero_diag_indef = MultiPeriodConvexAllocationSpec {
+        transaction_cost_matrix: Some(vec![vec![0.0, 1e-12], vec![1e-12, 0.0]]),
+        ..bad_tc_spec.clone()
+    };
+    assert_eq!(
+        solve_multi_period_convex_allocation(&zero_diag_indef).unwrap_err(),
+        SchurAllocationError::NonPositiveDefinite
+    );
+    let zero_tc = MultiPeriodConvexAllocationSpec {
+        transaction_cost_matrix: Some(vec![vec![0.0, 0.0], vec![0.0, 0.0]]),
+        ..bad_tc_spec
+    };
+    assert!(solve_multi_period_convex_allocation(&zero_tc).is_ok());
 }
