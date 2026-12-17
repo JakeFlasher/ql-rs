@@ -675,7 +675,7 @@ fn same_convexity(a: OvernightFutureConvexity<f64>, b: OvernightFutureConvexity<
     }
 }
 
-fn same_overnight_future_template(
+pub(crate) fn same_overnight_future_template(
     a: &DatedOvernightFutureRateHelper,
     b: &DatedOvernightFutureRateHelper,
 ) -> bool {

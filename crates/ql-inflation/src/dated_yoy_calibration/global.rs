@@ -24,7 +24,7 @@ impl Default for GlobalYoyOptions {
 pub enum GlobalYoyError {
     #[error("no integrable joint set of coupon marginals matches the quoted book")]
     Infeasible,
-    #[error("a tenor must add at most one new, distinct, positive-expiry live observation")]
+    #[error("new live observations must have strictly increasing, positive-expiry months")]
     UnsupportedStep,
     #[error("the payoff law is feasible, but no witness respects the dated index's forward domain")]
     NoDatedWitness,
@@ -58,6 +58,8 @@ pub enum GlobalYoyOrigin {
 pub struct GlobalYoyForward {
     pub row: usize,
     pub month: Date,
+    /// Globally sharp band for this row's annuity-weighted live forward block
+    /// (equals the individual month's forward band when the row has one live month).
     pub band: GlobalYoyBand,
     pub chosen: f64,
     pub origin: GlobalYoyOrigin,
@@ -80,7 +82,7 @@ struct Period {
     eq: Set,
     law: Set,
     weight: Rat,
-    month: Option<Date>,
+    months: Vec<Date>,
     known: Vec<(Rat, Rat)>,
     points: Vec<(f64, Form, Form)>,
     end_payoffs: Vec<(Form, Form)>,
@@ -181,7 +183,7 @@ fn legs<T: Real, D: YieldTermStructure<T> + ?Sized>(
         let mut a = Rat::zero();
         let mut known = vec![];
         let mut known_cash = vec![];
-        let mut month = None;
+        let mut months = vec![];
         for (row, w, f) in observations(
             &rows[before..],
             index,
@@ -195,7 +197,8 @@ fn legs<T: Real, D: YieldTermStructure<T> + ?Sized>(
                 known_cash.push((rat(w.val()), rat(y.val())));
             } else {
                 let d = row.observation.first_month();
-                if month.is_some() || last_month.is_some_and(|p| d <= p) {
+                let prev_month = months.last().copied().or(last_month);
+                if prev_month.is_some_and(|p| d <= p) {
                     return Err(GlobalYoyError::UnsupportedStep);
                 }
                 // A zero volatility clock with a still-unpublished fixing is not
@@ -204,8 +207,8 @@ fn legs<T: Real, D: YieldTermStructure<T> + ?Sized>(
                 if d <= book.base || !expiry.is_finite() || expiry <= 0. {
                     return Err(GlobalYoyError::UnsupportedStep);
                 }
-                month = Some(d);
-                a = rat(w.val());
+                months.push(d);
+                a += rat(w.val());
             }
         }
         let sum = &total + &a;
@@ -214,7 +217,7 @@ fn legs<T: Real, D: YieldTermStructure<T> + ?Sized>(
             p.1 += rat(book.price(index, &known, &empty, k, false)?.val());
         }
         let mut eq = Set::default();
-        if month.is_none() {
+        if months.is_empty() {
             if m.selected_forward.is_some() {
                 return Err(E::InvalidInput.into());
             }
@@ -271,21 +274,24 @@ fn legs<T: Real, D: YieldTermStructure<T> + ?Sized>(
                 c = c.minus(&pc);
                 p = p.minus(&pp);
             }
-            if month.is_none() {
+            if months.is_empty() {
                 eq.equal(c.clone(), &eps);
                 eq.equal(p.clone(), &eps);
             }
             points.push((k, c, p));
         }
         let mut law = eq.clone();
-        if month.is_some() {
+        if !months.is_empty() {
             attach_shape(&mut law, points.clone(), &a, support, &eps);
+        }
+        if let Some(&last) = months.last() {
+            last_month = Some(last);
         }
         periods.push(Period {
             eq,
             law,
             weight: a,
-            month,
+            months,
             known: known_cash,
             eps,
             points,
@@ -294,9 +300,6 @@ fn legs<T: Real, D: YieldTermStructure<T> + ?Sized>(
             paired: anchor.is_some(),
         });
         before = rows.len();
-        if month.is_some() {
-            last_month = month;
-        }
         total = sum;
         prev = quotes;
     }
@@ -307,7 +310,7 @@ fn backwards(ps: &[Period], native: bool, w: &mut Work) -> G<Vec<Interval>> {
     for j in (0..ps.len()).rev() {
         let mut s = ps[j].law.clone();
         s.attach(&back[j + 1], Form::var(1));
-        if native && ps[j].month.is_some() {
+        if native && !ps[j].months.is_empty() {
             s.strict(mean().plus(&Form::n(ps[j].weight.clone())));
         }
         back[j] = project(&s, &Form::var(0), w)?;
@@ -316,9 +319,10 @@ fn backwards(ps: &[Period], native: bool, w: &mut Work) -> G<Vec<Interval>> {
 }
 
 /// Determine full-book ranges on one common original strike grid and price a
-/// compatible path. A new tenor may add known cash or one positive-expiry live
-/// fixing. Multiple new unresolved fixing months need a larger state and are
-/// rejected, not divided among coupons by interpolation.
+/// compatible path. A new tenor may add known cash and zero or more strictly
+/// increasing, positive-expiry live fixing months; when a step adds multiple
+/// live months, its aggregate marginal law is solved over the block's total
+/// live annuity and distributed identically across those months in the witness.
 #[allow(clippy::too_many_arguments)]
 pub fn calibrate_global_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
     market: &[DatedYoyQuoteSlice<'_, T>],
@@ -390,7 +394,7 @@ pub fn calibrate_global_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
         let mut all = vec![];
         let mut need_native = false;
         for (j, p) in ps.iter().enumerate() {
-            if p.month.is_some() {
+            if !p.months.is_empty() {
                 let mut s = p.law.clone();
                 s.attach(&front[j], Form::var(0));
                 s.attach(&back[j + 1], Form::var(1));
@@ -423,7 +427,7 @@ pub fn calibrate_global_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
             let mut s = p.law.clone();
             s.attach(&Interval::point(x.clone()), Form::var(0));
             s.attach(&suffix[j + 1], Form::var(1));
-            if need_native && p.month.is_some() {
+            if need_native && !p.months.is_empty() {
                 s.strict(mean().plus(&Form::n(p.weight.clone())));
             }
             let feasible = project(&s, &Form::var(1), &mut w).map_err(|e| {
@@ -435,7 +439,7 @@ pub fn calibrate_global_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
             })?;
             let y = feasible.pick(x, &(&p.weight / rat(32.)));
             let mut selected = m.selected_forward;
-            if let Some(month) = p.month {
+            if !p.months.is_empty() {
                 let mut iv = bands.next().unwrap();
                 let tight = iv.singleton();
                 for cut in [&mut iv.lo, &mut iv.hi] {
@@ -459,13 +463,16 @@ pub fn calibrate_global_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
                 if !p.paired && selected.is_none() {
                     selected = Some(T::from_f64(f));
                 }
-                forwards.push(GlobalYoyForward {
-                    row: j,
-                    month,
-                    band: iv.view()?,
-                    chosen: f,
-                    origin,
-                });
+                let band = iv.view()?;
+                for &month in &p.months {
+                    forwards.push(GlobalYoyForward {
+                        row: j,
+                        month,
+                        band,
+                        chosen: f,
+                        origin,
+                    });
+                }
             }
             chosen.push(y);
             inputs.push(DatedYoyQuoteSlice {
@@ -477,7 +484,7 @@ pub fn calibrate_global_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
         for (p, single) in ps.iter_mut().zip(singletons) {
             p.singleton = single;
         }
-        let DatedYoyCalibration::Fitted(witness) = calibrate_dated_yoy(
+        let DatedYoyCalibration::Fitted(witness) = calibrate_dated_yoy_impl(
             &inputs,
             as_of,
             history,
@@ -488,11 +495,14 @@ pub fn calibrate_global_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
             vol_base_date,
             vol_clock,
             options.calibration,
+            true,
         )?
         else {
             return Err(GlobalYoyError::Numerical);
         };
+        debug_assert_eq!(forwards.len(), witness.fixings.len());
         for (f, n) in forwards.iter_mut().zip(&witness.fixings) {
+            debug_assert_eq!(f.month, n.month);
             f.chosen = n.forward.val();
         }
         let conditional_witness_risk = forwards.iter().any(|f| {
@@ -536,7 +546,7 @@ impl<T: Real> GlobalDatedYoyFit<T> {
         w: &mut Work,
     ) -> G<Interval> {
         let p = self.periods.get(row).ok_or(E::InvalidInput)?;
-        if p.month.is_none() || !k.is_finite() {
+        if p.months.is_empty() || !k.is_finite() {
             return Err(E::InvalidInput.into());
         }
         let i = self.grid.binary_search_by(|v| v.total_cmp(&canonical(k)));
@@ -563,8 +573,8 @@ impl<T: Real> GlobalDatedYoyFit<T> {
         project(&s, &obj, w)
     }
 
-    /// Globally sharp original-currency price range for the *one new live
-    /// coupon* of this input row, including additional unquoted strikes.
+    /// Globally sharp original-currency price range for the *newly live
+    /// coupon(s)* of this input row, including additional unquoted strikes.
     pub fn coupon_price_band(
         &self,
         row: usize,
@@ -624,12 +634,12 @@ impl<T: Real> GlobalDatedYoyFit<T> {
             let pair = &p.end_payoffs[i];
             r = project(&s, if is_cap { &pair.0 } else { &pair.1 }, &mut w)?;
         } else {
-            let several = ps.iter().filter(|p| p.month.is_some()).count() > 1;
-            if several && ps.iter().any(|p| p.month.is_some() && !p.singleton) {
+            let several = ps.iter().filter(|p| !p.months.is_empty()).count() > 1;
+            if several && ps.iter().any(|p| !p.months.is_empty() && !p.singleton) {
                 scope = GlobalYoyPriceScope::WitnessConditional;
             }
             for (j, p) in ps.iter().enumerate() {
-                if p.month.is_some() {
+                if !p.months.is_empty() {
                     r = r.add(&self.coupon_range(j, strike, is_cap, several, &mut w)?);
                 }
                 let known = p

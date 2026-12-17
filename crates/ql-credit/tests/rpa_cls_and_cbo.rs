@@ -1737,7 +1737,7 @@ fn treasury_lock_dual2_gamma_and_bachelier_rebate_callable_guards() {
         fd_gamma
     );
 
-    // BachelierNormal discounts naked-option rebate by P(0, t_ex) and rejects callable (!naked_option).
+    // BachelierNormal discounts naked-option rebate by P(0, t_ex) and supports callable (!naked_option).
     let fixed_dates = step_dates(as_of, 365, 5);
     let float_dates = step_dates(as_of, 182, 10);
     let disc = FlatForwardCurve::new(as_of, 0.05);
@@ -1794,14 +1794,839 @@ fn treasury_lock_dual2_gamma_and_bachelier_rebate_callable_guards() {
     );
 
     rpa_naked.naked_option = false;
+    let v_call_bach0 = try_price_rpa_single_curve(
+        &rpa_naked,
+        &disc,
+        &credit,
+        &RpaModel::BachelierNormal { normal_vol: 0.0 },
+        &cfg,
+    )
+    .unwrap();
+    let v_call_hw0 = try_price_rpa_single_curve(
+        &rpa_naked,
+        &disc,
+        &credit,
+        &RpaModel::HullWhite1F {
+            mean_reversion: 0.03,
+            volatility: 0.0,
+        },
+        &cfg,
+    )
+    .unwrap();
     assert!(
-        try_price_rpa_single_curve(
-            &rpa_naked,
+        (v_call_bach0.protection_leg_npv - v_call_hw0.protection_leg_npv).abs() < 1e-10,
+        "zero-vol Bachelier vs HW callable rebate parity: {} vs {}",
+        v_call_bach0.protection_leg_npv,
+        v_call_hw0.protection_leg_npv
+    );
+    let v_call_bach_pos = try_price_rpa_single_curve(
+        &rpa_naked,
+        &disc,
+        &credit,
+        &RpaModel::BachelierNormal { normal_vol: 0.005 },
+        &cfg,
+    )
+    .unwrap();
+    assert!(v_call_bach_pos.protection_leg_npv > v_call_bach0.protection_leg_npv);
+}
+
+#[test]
+fn rpa_bachelier_callable_zero_vol_mc_hw_limit_and_ad_greeks() {
+    let as_of = date(2025, 1, 15);
+    let dc = DayCounter::Act365Fixed;
+    let fixed_dates = step_dates(as_of, 360, 5);
+    let float_dates = step_dates(as_of, 180, 10);
+    let fee_dates = step_dates(as_of, 180, 10);
+    let mat = *fixed_dates.last().unwrap();
+    let ex_date = fixed_dates[2]; // 2Y exercise into 3Y tail swap
+    let t_ex = dc.year_fraction(as_of, ex_date, None, None);
+
+    let disc = FlatForwardCurve::new(as_of, 0.04);
+    let credit = flat_credit(as_of, 0.025);
+    let cfg = RpaEngineConfig {
+        max_gap_days: None,
+        expiry_position: RpaOptionExpiryPosition::Mid,
+        day_counter: dc.clone(),
+    };
+
+    // 1. Exact zero-vol parity vs HullWhite1F across long/short, payer/receiver, and rebates.
+    for is_payer in [true, false] {
+        for is_long in [true, false] {
+            for rebate in [0.0, 20_000.0, -20_000.0] {
+                let mut rpa = RiskParticipationAgreement::vanilla_swap(
+                    &fixed_dates,
+                    &float_dates,
+                    &fee_dates,
+                    1_000_000.0,
+                    0.046,
+                    0.0,
+                    is_payer,
+                    0.0012,
+                    true,
+                    0.80,
+                    0.40,
+                    as_of,
+                    mat,
+                    true,
+                    dc.clone(),
+                )
+                .unwrap();
+                rpa.exercise = Some(RpaEuropeanExercise {
+                    exercise_date: ex_date,
+                    is_long,
+                    rebate,
+                });
+                let bach0 = try_price_rpa_single_curve(
+                    &rpa,
+                    &disc,
+                    &credit,
+                    &RpaModel::BachelierNormal { normal_vol: 0.0 },
+                    &cfg,
+                )
+                .unwrap();
+                let hw0 = try_price_rpa_single_curve(
+                    &rpa,
+                    &disc,
+                    &credit,
+                    &RpaModel::HullWhite1F {
+                        mean_reversion: 0.03,
+                        volatility: 0.0,
+                    },
+                    &cfg,
+                )
+                .unwrap();
+                assert!(
+                    (bach0.protection_leg_npv - hw0.protection_leg_npv).abs() < 1e-10,
+                    "zero-vol mismatch payer={is_payer} long={is_long} reb={rebate}: bach={} hw={}",
+                    bach0.protection_leg_npv,
+                    hw0.protection_leg_npv
+                );
+                for (i, (&ob, &oh)) in bach0.option_pvs.iter().zip(&hw0.option_pvs).enumerate() {
+                    assert!(
+                        (ob - oh).abs() < 1e-12 * oh.abs().max(1.0),
+                        "interval {i} zero-vol mismatch: {ob} vs {oh}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Monotonicity (long callable > uncallable > short callable), post-exercise equality,
+    //    past exercise date fallback, and exact swaption martingale identity on stub-free interval.
+    let base_swap = RiskParticipationAgreement::vanilla_swap(
+        &fixed_dates,
+        &float_dates,
+        &fee_dates,
+        1_000_000.0,
+        0.0405,
+        0.0,
+        true,
+        0.0010,
+        true,
+        0.75,
+        0.40,
+        as_of,
+        mat,
+        true,
+        dc.clone(),
+    )
+    .unwrap();
+    let mut long_call = base_swap.clone();
+    long_call.exercise = Some(RpaEuropeanExercise {
+        exercise_date: ex_date,
+        is_long: true,
+        rebate: 0.0,
+    });
+    let mut short_call = base_swap.clone();
+    short_call.exercise = Some(RpaEuropeanExercise {
+        exercise_date: ex_date,
+        is_long: false,
+        rebate: 0.0,
+    });
+    let bach_mod = RpaModel::BachelierNormal { normal_vol: 0.0095 };
+    let v_plain = try_price_rpa_single_curve(&base_swap, &disc, &credit, &bach_mod, &cfg).unwrap();
+    let v_long = try_price_rpa_single_curve(&long_call, &disc, &credit, &bach_mod, &cfg).unwrap();
+    let v_short = try_price_rpa_single_curve(&short_call, &disc, &credit, &bach_mod, &cfg).unwrap();
+    assert!(v_long.protection_leg_npv > v_plain.protection_leg_npv);
+    assert!(v_plain.protection_leg_npv > v_short.protection_leg_npv);
+
+    for (idx, w) in v_plain.monitoring_grid_times.windows(2).enumerate() {
+        let t_mid = 0.5 * (w[0] + w[1]);
+        if t_mid >= t_ex - 1e-12 {
+            assert!((v_long.option_pvs[idx] - v_plain.option_pvs[idx]).abs() < 1e-12);
+            assert!((v_short.option_pvs[idx] - v_plain.option_pvs[idx]).abs() < 1e-12);
+        }
+    }
+
+    // Past exercise date behaves identically to uncallable swap.
+    let mut past_call = base_swap.clone();
+    past_call.exercise = Some(RpaEuropeanExercise {
+        exercise_date: Date::from_days(as_of.days() - 30),
+        is_long: true,
+        rebate: 50_000.0,
+    });
+    let v_past = try_price_rpa_single_curve(&past_call, &disc, &credit, &bach_mod, &cfg).unwrap();
+    assert!((v_past.protection_leg_npv - v_plain.protection_leg_npv).abs() < 1e-12);
+
+    // Exact swaption martingale check: single stub-free swap starting at 2Y (no coupons before t_ex),
+    // with exercise at t_ex and rebate == 0. For all t_exp < t_ex:
+    // - Long callable exposure == naked European swaption PV at t=0 (exact to 1e-12)
+    // - Short callable exposure == 0.0 (exact to 1e-14)
+    let tail_fixed = &fixed_dates[2..];
+    let tail_float = &float_dates[4..];
+    let mut tail_long = RiskParticipationAgreement::vanilla_swap(
+        tail_fixed,
+        tail_float,
+        &fee_dates,
+        1_000_000.0,
+        0.041,
+        0.0,
+        true,
+        0.001,
+        true,
+        1.0,
+        0.4,
+        as_of,
+        mat,
+        true,
+        dc.clone(),
+    )
+    .unwrap();
+    tail_long.exercise = Some(RpaEuropeanExercise {
+        exercise_date: ex_date,
+        is_long: true,
+        rebate: 0.0,
+    });
+    let mut tail_naked = tail_long.clone();
+    tail_naked.naked_option = true;
+    let mut tail_short = tail_long.clone();
+    tail_short.exercise.as_mut().unwrap().is_long = false;
+    let cfg_fine = RpaEngineConfig {
+        max_gap_days: Some(90),
+        expiry_position: RpaOptionExpiryPosition::Mid,
+        day_counter: dc.clone(),
+    };
+    let v_tl =
+        try_price_rpa_single_curve(&tail_long, &disc, &credit, &bach_mod, &cfg_fine).unwrap();
+    let v_tn =
+        try_price_rpa_single_curve(&tail_naked, &disc, &credit, &bach_mod, &cfg_fine).unwrap();
+    let v_ts =
+        try_price_rpa_single_curve(&tail_short, &disc, &credit, &bach_mod, &cfg_fine).unwrap();
+    for (idx, w) in v_tl.monitoring_grid_times.windows(2).enumerate() {
+        let t_mid = 0.5 * (w[0] + w[1]);
+        if t_mid < t_ex - 1e-12 {
+            assert!(
+                (v_tl.option_pvs[idx] - v_tn.option_pvs[idx]).abs()
+                    < 1e-12 * v_tn.option_pvs[idx].abs().max(1.0),
+                "swaption martingale mismatch at t_mid={t_mid}: long={} naked={}",
+                v_tl.option_pvs[idx],
+                v_tn.option_pvs[idx]
+            );
+            assert!(
+                v_ts.option_pvs[idx].abs() < 1e-13,
+                "stub-free short callable exposure at t_mid={t_mid} must be 0, got {}",
+                v_ts.option_pvs[idx]
+            );
+        }
+    }
+
+    // 3. Independent 2D Normal Monte Carlo verification (with non-zero rebates, long & short).
+    let rng = PhiloxRng::new(0x4241_4348_4341_4C4C);
+    let n_pairs = 60_000usize;
+    let norm_vol = 0.0095_f64;
+    for (is_payer, is_long, rebate) in [
+        (true, true, 15_000.0),
+        (true, false, -18_000.0),
+        (false, true, -12_000.0),
+        (false, false, 10_000.0),
+    ] {
+        let mut rpa = RiskParticipationAgreement::vanilla_swap(
+            &fixed_dates,
+            &float_dates,
+            &fee_dates,
+            1_000_000.0,
+            0.042,
+            0.0,
+            is_payer,
+            0.001,
+            true,
+            0.80,
+            0.40,
+            as_of,
+            mat,
+            true,
+            dc.clone(),
+        )
+        .unwrap();
+        rpa.exercise = Some(RpaEuropeanExercise {
+            exercise_date: ex_date,
+            is_long,
+            rebate,
+        });
+        let val = try_price_rpa_single_curve(
+            &rpa,
             &disc,
             &credit,
-            &RpaModel::BachelierNormal { normal_vol: 0.005 },
+            &RpaModel::BachelierNormal {
+                normal_vol: norm_vol,
+            },
             &cfg,
         )
-        .is_err()
+        .unwrap();
+        let ls = if is_long { 1.0 } else { -1.0 };
+        let dir = if is_payer { 1.0 } else { -1.0 };
+        let reb_pv = rebate * disc.discount_factor(t_ex);
+
+        let swap_pv_ann = |t0: f64| -> (f64, f64) {
+            let (mut pv, mut ann) = (0.0, 0.0);
+            for fw in fixed_dates.windows(2) {
+                let tp = dc.year_fraction(as_of, fw[1], None, None);
+                if tp > t0 + 1e-12 {
+                    let a = dc.year_fraction(fw[0], fw[1], None, None);
+                    let df = disc.discount_factor(tp);
+                    pv += (-dir) * 1_000_000.0 * 0.042 * a * df;
+                    ann += dir * 1_000_000.0 * a * df;
+                }
+            }
+            for flw in float_dates.windows(2) {
+                let ts = dc.year_fraction(as_of, flw[0], None, None);
+                let te = dc.year_fraction(as_of, flw[1], None, None);
+                if te > t0 + 1e-12 {
+                    let ratio = disc.discount_factor(ts) / disc.discount_factor(te);
+                    pv += dir * 1_000_000.0 * (ratio - 1.0) * disc.discount_factor(te);
+                }
+            }
+            (pv, ann)
+        };
+        let (fpv2, a2) = swap_pv_ann(t_ex);
+        let mut mc_prot = 0.0;
+        for (idx, w) in val.monitoring_grid_times.windows(2).enumerate() {
+            let t_mid = 0.5 * (w[0] + w[1]);
+            let dp = credit.default_probability(w[0], w[1]);
+            if t_mid >= t_ex - 1e-12 {
+                mc_prot += 0.80 * 0.60 * dp * val.option_pvs[idx];
+                continue;
+            }
+            let (fpv1, a1) = swap_pv_ann(t_mid);
+            let s1 = norm_vol * t_mid.sqrt();
+            let s2 = norm_vol * (t_ex - t_mid).sqrt();
+            let std2 = a2.abs() * s2;
+            let mut sum = 0.0;
+            for k in 0..n_pairs {
+                let z = rng.normal4(k as u64, idx as u32)[0];
+                for sgn in [1.0, -1.0] {
+                    let z1 = sgn * z;
+                    let sv = fpv1 + a1 * s1 * z1;
+                    let cm = -ls * (fpv2 + a2 * s1 * z1) + reb_pv;
+                    let d = cm / std2;
+                    let opt = cm * d.norm_cdf() + std2 * d.norm_pdf();
+                    sum += (sv + ls * opt).max(0.0);
+                }
+            }
+            let mc_opt = sum / (2 * n_pairs) as f64;
+            mc_prot += 0.80 * 0.60 * dp * mc_opt;
+        }
+        assert!(
+            (val.protection_leg_npv - mc_prot).abs() / val.protection_leg_npv.max(1.0) < 4e-3,
+            "MC mismatch payer={is_payer} long={is_long} reb={rebate}: analytic={} mc={mc_prot}",
+            val.protection_leg_npv
+        );
+    }
+
+    // 4. Low-mean-reversion normal limit agreement with HullWhite1F (a = 1e-4, small sigma).
+    //    Use matching quarterly fixed/float schedules with Left expiry (no mid-accrual stub
+    //    mismatch between full fixed accrual alpha and remaining time-to-payment) and near-par
+    //    fixed rate so Bachelier swap-rate DV01 matches HW1F(a -> 0) to O(dt + sigma).
+    let q_dates = step_dates(as_of, 90, 20);
+    let q_mat = *q_dates.last().unwrap();
+    let q_ex = q_dates[8]; // 2Y exercise into 3Y tail
+    let cfg_q = RpaEngineConfig {
+        max_gap_days: None,
+        expiry_position: RpaOptionExpiryPosition::Left,
+        day_counter: dc.clone(),
+    };
+    let low_vol = 0.0025;
+    let hw_lim = RpaModel::HullWhite1F {
+        mean_reversion: 1e-4,
+        volatility: low_vol,
+    };
+    let bach_lim = RpaModel::BachelierNormal {
+        normal_vol: low_vol,
+    };
+    let par_q_rate = ((0.04_f64 * (90.0 / 365.0)).exp() - 1.0) / (90.0 / 365.0);
+    for (is_payer, is_long, rebate) in [
+        (true, true, 0.0),
+        (true, false, 0.0),
+        (false, true, 12_000.0),
+        (false, false, -12_000.0),
+    ] {
+        let mut rpa = RiskParticipationAgreement::vanilla_swap(
+            &q_dates,
+            &q_dates,
+            &q_dates,
+            1_000_000.0,
+            par_q_rate,
+            0.0,
+            is_payer,
+            0.001,
+            true,
+            0.80,
+            0.40,
+            as_of,
+            q_mat,
+            true,
+            dc.clone(),
+        )
+        .unwrap();
+        rpa.exercise = Some(RpaEuropeanExercise {
+            exercise_date: q_ex,
+            is_long,
+            rebate,
+        });
+        let vb = try_price_rpa_single_curve(&rpa, &disc, &credit, &bach_lim, &cfg_q).unwrap();
+        let vh = try_price_rpa_single_curve(&rpa, &disc, &credit, &hw_lim, &cfg_q).unwrap();
+        let rel =
+            (vb.protection_leg_npv - vh.protection_leg_npv).abs() / vh.protection_leg_npv.max(1.0);
+        assert!(
+            rel < 1.5e-2,
+            "HW low-a limit mismatch payer={is_payer} long={is_long} reb={rebate}: bach={} hw={} rel={rel}",
+            vb.protection_leg_npv,
+            vh.protection_leg_npv
+        );
+    }
+
+    // 5. Full <T: Real> AD verification: Dual, Dual2, and reverse-mode TapeVar vs FD across
+    //    [r, hazard, normal_vol, rebate, fixed_rate] for both long and short callable swaps,
+    //    plus Left-expiry (t_exp == 0), near-exercise (1-day remaining), and zero-vol AD finiteness.
+    for is_long in [true, false] {
+        let (r0, h0, vol0, reb0, k0) = if is_long {
+            (0.04, 0.025, 0.009, 15_000.0, 0.042)
+        } else {
+            (0.04, 0.025, 0.009, -18_000.0, 0.038)
+        };
+        let eval_generic = |r: Dual<5>, h: Dual<5>, vol: Dual<5>, reb: Dual<5>, k: Dual<5>| {
+            let mut rpa = RiskParticipationAgreement::vanilla_swap(
+                &fixed_dates,
+                &float_dates,
+                &fee_dates,
+                Dual::from_value(1_000_000.0),
+                k,
+                Dual::zero(),
+                true,
+                Dual::from_value(0.0012),
+                true,
+                Dual::from_value(0.80),
+                Dual::from_value(0.40),
+                as_of,
+                mat,
+                true,
+                dc.clone(),
+            )
+            .unwrap();
+            rpa.exercise = Some(RpaEuropeanExercise {
+                exercise_date: ex_date,
+                is_long,
+                rebate: reb,
+            });
+            try_price_rpa_single_curve(
+                &rpa,
+                &FlatForwardCurve::new(as_of, r),
+                &flat_credit(as_of, h),
+                &RpaModel::BachelierNormal { normal_vol: vol },
+                &cfg,
+            )
+            .unwrap()
+        };
+        let d_res = eval_generic(
+            Dual::variable(r0, 0),
+            Dual::variable(h0, 1),
+            Dual::variable(vol0, 2),
+            Dual::variable(reb0, 3),
+            Dual::variable(k0, 4),
+        );
+
+        let guard = TapeScope::guard_with_capacity(131_072);
+        let r_tv = TapeScope::with_active(|t| t.input(r0));
+        let h_tv = TapeScope::with_active(|t| t.input(h0));
+        let v_tv = TapeScope::with_active(|t| t.input(vol0));
+        let reb_tv = TapeScope::with_active(|t| t.input(reb0));
+        let k_tv = TapeScope::with_active(|t| t.input(k0));
+        let mut rpa_tv = RiskParticipationAgreement::vanilla_swap(
+            &fixed_dates,
+            &float_dates,
+            &fee_dates,
+            TapeVar::from_f64(1_000_000.0),
+            k_tv,
+            TapeVar::zero(),
+            true,
+            TapeVar::from_f64(0.0012),
+            true,
+            TapeVar::from_f64(0.80),
+            TapeVar::from_f64(0.40),
+            as_of,
+            mat,
+            true,
+            dc.clone(),
+        )
+        .unwrap();
+        rpa_tv.exercise = Some(RpaEuropeanExercise {
+            exercise_date: ex_date,
+            is_long,
+            rebate: reb_tv,
+        });
+        let tv_res = try_price_rpa_single_curve(
+            &rpa_tv,
+            &FlatForwardCurve::new(as_of, r_tv),
+            &flat_credit(as_of, h_tv),
+            &RpaModel::BachelierNormal { normal_vol: v_tv },
+            &cfg,
+        )
+        .unwrap();
+        let g = TapeScope::gradient_from(tv_res.npv);
+        let rev_g = [
+            g.gradient(r_tv),
+            g.gradient(h_tv),
+            g.gradient(v_tv),
+            g.gradient(reb_tv),
+            g.gradient(k_tv),
+        ];
+        if let Some(mut tape) = guard.stop() {
+            tape.clear();
+        }
+
+        let eval_f64 = |r: f64, h: f64, vol: f64, reb: f64, k: f64| {
+            let mut rpa = RiskParticipationAgreement::vanilla_swap(
+                &fixed_dates,
+                &float_dates,
+                &fee_dates,
+                1_000_000.0,
+                k,
+                0.0,
+                true,
+                0.0012,
+                true,
+                0.80,
+                0.40,
+                as_of,
+                mat,
+                true,
+                dc.clone(),
+            )
+            .unwrap();
+            rpa.exercise = Some(RpaEuropeanExercise {
+                exercise_date: ex_date,
+                is_long,
+                rebate: reb,
+            });
+            try_price_rpa_single_curve(
+                &rpa,
+                &FlatForwardCurve::new(as_of, r),
+                &flat_credit(as_of, h),
+                &RpaModel::BachelierNormal { normal_vol: vol },
+                &cfg,
+            )
+            .unwrap()
+            .npv
+        };
+        let eps_r = 1e-6;
+        let eps_reb = 1e-2;
+        let fd_g = [
+            (eval_f64(r0 + eps_r, h0, vol0, reb0, k0) - eval_f64(r0 - eps_r, h0, vol0, reb0, k0))
+                / (2.0 * eps_r),
+            (eval_f64(r0, h0 + eps_r, vol0, reb0, k0) - eval_f64(r0, h0 - eps_r, vol0, reb0, k0))
+                / (2.0 * eps_r),
+            (eval_f64(r0, h0, vol0 + eps_r, reb0, k0) - eval_f64(r0, h0, vol0 - eps_r, reb0, k0))
+                / (2.0 * eps_r),
+            (eval_f64(r0, h0, vol0, reb0 + eps_reb, k0)
+                - eval_f64(r0, h0, vol0, reb0 - eps_reb, k0))
+                / (2.0 * eps_reb),
+            (eval_f64(r0, h0, vol0, reb0, k0 + eps_r) - eval_f64(r0, h0, vol0, reb0, k0 - eps_r))
+                / (2.0 * eps_r),
+        ];
+
+        for i in 0..5 {
+            assert!(
+                (d_res.npv.d[i] - rev_g[i]).abs() < 1e-9 * d_res.npv.d[i].abs().max(1.0),
+                "is_long={is_long} lane {i}: Dual={} vs TapeVar={}",
+                d_res.npv.d[i],
+                rev_g[i]
+            );
+            assert!(
+                (d_res.npv.d[i] - fd_g[i]).abs() < 1e-6 * fd_g[i].abs().max(1.0),
+                "is_long={is_long} lane {i}: Dual={} vs FD={}",
+                d_res.npv.d[i],
+                fd_g[i]
+            );
+        }
+
+        // Dual2 second-order Gamma (d^2 NPV / dr^2) via lifted IFT root!
+        let r_d2 = Dual2::<1>::variable(r0, 0);
+        let mut rpa_d2 = RiskParticipationAgreement::vanilla_swap(
+            &fixed_dates,
+            &float_dates,
+            &fee_dates,
+            Dual2::from_value(1_000_000.0),
+            Dual2::from_value(k0),
+            Dual2::zero(),
+            true,
+            Dual2::from_value(0.0012),
+            true,
+            Dual2::from_value(0.80),
+            Dual2::from_value(0.40),
+            as_of,
+            mat,
+            true,
+            dc.clone(),
+        )
+        .unwrap();
+        rpa_d2.exercise = Some(RpaEuropeanExercise {
+            exercise_date: ex_date,
+            is_long,
+            rebate: Dual2::from_value(reb0),
+        });
+        let d2_res = try_price_rpa_single_curve(
+            &rpa_d2,
+            &FlatForwardCurve::new(as_of, r_d2),
+            &flat_credit(as_of, Dual2::from_value(h0)),
+            &RpaModel::BachelierNormal {
+                normal_vol: Dual2::from_value(vol0),
+            },
+            &cfg,
+        )
+        .unwrap();
+        let eps2 = 2e-5;
+        let fd_gamma = (eval_f64(r0 + eps2, h0, vol0, reb0, k0)
+            - 2.0 * eval_f64(r0, h0, vol0, reb0, k0)
+            + eval_f64(r0 - eps2, h0, vol0, reb0, k0))
+            / (eps2 * eps2);
+        assert!(
+            (d2_res.npv.d2[0][0] - fd_gamma).abs() < 1e-4 * fd_gamma.abs().max(1.0),
+            "is_long={is_long} Dual2 Gamma={} vs FD={fd_gamma}",
+            d2_res.npv.d2[0][0]
+        );
+    }
+
+    // 6. Edge cases: Left-expiry (t_exp == 0), 1-day-to-exercise sharp option kink, and zero-vol AD.
+    let cfg_left = RpaEngineConfig {
+        max_gap_days: None,
+        expiry_position: RpaOptionExpiryPosition::Left,
+        day_counter: dc.clone(),
+    };
+    let mut rpa_edge = RiskParticipationAgreement::vanilla_swap(
+        &fixed_dates,
+        &float_dates,
+        &fee_dates,
+        Dual::<2>::from_value(1_000_000.0),
+        Dual::from_value(0.042),
+        Dual::zero(),
+        true,
+        Dual::from_value(0.001),
+        true,
+        Dual::from_value(0.8),
+        Dual::from_value(0.4),
+        as_of,
+        mat,
+        true,
+        dc.clone(),
+    )
+    .unwrap();
+    rpa_edge.exercise = Some(RpaEuropeanExercise {
+        exercise_date: Date::from_days(fixed_dates[1].days() + 1), // 1 day after a grid date!
+        is_long: true,
+        rebate: Dual::from_value(5_000.0),
+    });
+    let res_left = try_price_rpa_single_curve(
+        &rpa_edge,
+        &FlatForwardCurve::new(as_of, Dual::variable(0.04, 0)),
+        &flat_credit(as_of, Dual::from_value(0.025)),
+        &RpaModel::BachelierNormal {
+            normal_vol: Dual::variable(0.01, 1),
+        },
+        &cfg_left,
+    )
+    .unwrap();
+    assert!(res_left.npv.all_lanes_finite());
+
+    let res_v0 = try_price_rpa_single_curve(
+        &rpa_edge,
+        &FlatForwardCurve::new(as_of, Dual::variable(0.04, 0)),
+        &flat_credit(as_of, Dual::from_value(0.025)),
+        &RpaModel::BachelierNormal {
+            normal_vol: Dual::variable(0.0, 1),
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert!(res_v0.npv.all_lanes_finite());
+
+    // 7. Non-monotone opposing-fixed-leg swap (|a1| < |a2|, exercising 2-bracket extremum split):
+    //    Stub fixed coupon pays fixed (positive DV01), tail fixed coupons receive fixed (larger
+    //    negative DV01), so h'(z) changes sign on [-9, 9]. Verify against direct MC and FD.
+    let opp_rpa = RiskParticipationAgreement {
+        underlying_legs: vec![
+            RpaUnderlyingLeg {
+                is_payer: true,
+                cashflows: vec![RpaUnderlyingCashflow::FixedCoupon {
+                    accrual_start: fixed_dates[0],
+                    accrual_end: fixed_dates[1],
+                    payment_date: fixed_dates[1],
+                    notional: 2_500_000.0,
+                    rate: 0.04,
+                    accrual_fraction: dc.year_fraction(fixed_dates[0], fixed_dates[1], None, None),
+                }],
+            },
+            RpaUnderlyingLeg {
+                is_payer: false,
+                cashflows: fixed_dates[2..]
+                    .windows(2)
+                    .map(|w| RpaUnderlyingCashflow::FixedCoupon {
+                        accrual_start: w[0],
+                        accrual_end: w[1],
+                        payment_date: w[1],
+                        notional: 1_000_000.0,
+                        rate: 0.042,
+                        accrual_fraction: dc.year_fraction(w[0], w[1], None, None),
+                    })
+                    .collect(),
+            },
+            RpaUnderlyingLeg {
+                is_payer: true,
+                cashflows: float_dates[4..]
+                    .windows(2)
+                    .map(|w| RpaUnderlyingCashflow::FloatingCoupon {
+                        accrual_start: w[0],
+                        accrual_end: w[1],
+                        payment_date: w[1],
+                        notional: 1_000_000.0,
+                        gearing: 1.0,
+                        spread: 0.0,
+                        accrual_fraction: dc.year_fraction(w[0], w[1], None, None),
+                        known_fixing: None,
+                    })
+                    .collect(),
+            },
+        ],
+        protection_fee_coupons: base_swap.protection_fee_coupons.clone(),
+        upfront_fee: None,
+        protection_fee_payer: true,
+        participation_rate: 1.0,
+        recovery_rate: 0.4,
+        protection_start: as_of,
+        protection_end: fixed_dates[1],
+        settles_accrual: false,
+        exercise: Some(RpaEuropeanExercise {
+            exercise_date: ex_date,
+            is_long: true,
+            rebate: 80_000.0,
+        }),
+        naked_option: false,
+    };
+    let opp_val = try_price_rpa_single_curve(
+        &opp_rpa,
+        &disc,
+        &credit,
+        &RpaModel::BachelierNormal { normal_vol: 0.025 },
+        &cfg,
+    )
+    .unwrap();
+    assert!(opp_val.protection_leg_npv > 0.0 && opp_val.npv.is_finite());
+
+    // Dual vs FD on the non-monotone 2-bracket swap.
+    let eval_opp_vol = |vol: f64| {
+        try_price_rpa_single_curve(
+            &opp_rpa,
+            &disc,
+            &credit,
+            &RpaModel::BachelierNormal { normal_vol: vol },
+            &cfg,
+        )
+        .unwrap()
+        .protection_leg_npv
+    };
+    let opp_rpa_d = RiskParticipationAgreement {
+        underlying_legs: opp_rpa
+            .underlying_legs
+            .iter()
+            .map(|leg| RpaUnderlyingLeg {
+                is_payer: leg.is_payer,
+                cashflows: leg
+                    .cashflows
+                    .iter()
+                    .map(|cf| match *cf {
+                        RpaUnderlyingCashflow::FixedCoupon {
+                            accrual_start,
+                            accrual_end,
+                            payment_date,
+                            notional,
+                            rate,
+                            accrual_fraction,
+                        } => RpaUnderlyingCashflow::FixedCoupon {
+                            accrual_start,
+                            accrual_end,
+                            payment_date,
+                            notional: Dual::<1>::from_value(notional),
+                            rate: Dual::from_value(rate),
+                            accrual_fraction,
+                        },
+                        RpaUnderlyingCashflow::FloatingCoupon {
+                            accrual_start,
+                            accrual_end,
+                            payment_date,
+                            notional,
+                            gearing,
+                            spread,
+                            accrual_fraction,
+                            known_fixing,
+                        } => RpaUnderlyingCashflow::FloatingCoupon {
+                            accrual_start,
+                            accrual_end,
+                            payment_date,
+                            notional: Dual::from_value(notional),
+                            gearing: Dual::from_value(gearing),
+                            spread: Dual::from_value(spread),
+                            accrual_fraction,
+                            known_fixing: known_fixing.map(Dual::from_value),
+                        },
+                        RpaUnderlyingCashflow::Simple {
+                            payment_date,
+                            amount,
+                        } => RpaUnderlyingCashflow::Simple {
+                            payment_date,
+                            amount: Dual::from_value(amount),
+                        },
+                    })
+                    .collect(),
+            })
+            .collect(),
+        protection_fee_coupons: vec![],
+        upfront_fee: None,
+        protection_fee_payer: true,
+        participation_rate: Dual::from_value(1.0),
+        recovery_rate: Dual::from_value(0.4),
+        protection_start: as_of,
+        protection_end: fixed_dates[1],
+        settles_accrual: false,
+        exercise: Some(RpaEuropeanExercise {
+            exercise_date: ex_date,
+            is_long: true,
+            rebate: Dual::from_value(80_000.0),
+        }),
+        naked_option: false,
+    };
+    let opp_d = try_price_rpa_single_curve(
+        &opp_rpa_d,
+        &FlatForwardCurve::new(as_of, Dual::from_value(0.04)),
+        &flat_credit(as_of, Dual::from_value(0.025)),
+        &RpaModel::BachelierNormal {
+            normal_vol: Dual::variable(0.025, 0),
+        },
+        &cfg,
+    )
+    .unwrap();
+    let fd_v = (eval_opp_vol(0.025 + 1e-6) - eval_opp_vol(0.025 - 1e-6)) / 2e-6;
+    assert!(
+        (opp_d.protection_leg_npv.d[0] - fd_v).abs() < 1e-6 * fd_v.abs().max(1.0),
+        "non-monotone 2-bracket vega AD={} vs FD={fd_v}",
+        opp_d.protection_leg_npv.d[0]
     );
 }

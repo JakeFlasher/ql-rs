@@ -15,17 +15,20 @@ operations, storage and sparsity; there is no universal constant speedup.
 lane count and is distinct from a two-direction hyper-dual representation.
 
 [The tape implementation](../crates/ql-ad/src/tape.rs) uses indexed arena data
-and a thread-local active recording scope with guards. Marks/rewinds support
-repeated path work, and `TapeScope::rollback_on_err` restores the active tape
-length whenever a fallible `<T: Real>` kernel returns `Err`, preventing leaked
-nodes across error paths. In `ql-xva::cg_xva_sensi`, `CgXvaEngine` isolates a
-single-backward-sweep `ArenaTape` computation graph via `TapeScope::guard` to
-differentiate bilateral CVA, DVA, FCA, FBA, and MVA proxies with respect to
-multi-currency zero curves, FX spots, hazard pillars, and funding spreads; pathwise
-adjoint accuracy still assumes fixed Monte Carlo draws and locally smooth payoffs.
-It is not a promise that every engine uses a SIMD tape or shares a pre-recorded
-prefix across threads. Seeds, draw order, tape lifetime and reduction order are
-part of reproducible sensitivity calculations.
+and a thread-local active recording scope with guards, alongside an 8-lane
+portable-SIMD tape (`ArenaTape<F64x8>`, `TapeVar8`, `SimdTapeScope`,
+`SimdAdjointAccumulator`). Marks/rewinds support repeated path work, and
+`TapeScope::rollback_on_err` / `SimdTapeScope::rollback_on_err` restore the
+active tape length whenever a fallible kernel returns `Err`, preventing leaked
+nodes across error paths. In `ql-xva`, `CgXvaEngine` provides full-tape
+(`cg_xva_sensi`), prefix-checkpointed $O(1\text{-path})$ (`cg_xva_checkpoint`,
+with Danskin Bermudan LSMC and `IftSystemSensitivity` par-quote pullbacks), and
+8-lane SIMD prefix-checkpointed (`cg_xva_simd_aad`) reverse-mode AAD for
+bilateral CVA, DVA, FCA, FBA, and MVA with respect to multi-currency zero
+curves, FX spots, hazard pillars, and funding spreads; pathwise adjoint accuracy
+still assumes fixed Monte Carlo draws and locally smooth payoffs. Seeds, draw
+order, tape lifetime and reduction order are part of reproducible sensitivity
+calculations.
 
 ## Implicit differentiation of calibration
 
@@ -303,9 +306,10 @@ path signature \(S^{\le N}(X)_{0,t}\) (or its Lyndon-word Lie log-signature) sup
 history-aware basis functions for primal stopping and discrete Itô signature
 martingales \(M_t=\sum_k\langle\ell,S^{\le N}_{0,t_k}\rangle\Delta W_{t_k}\) for
 non-nested dual upper bounds ([Bayer, Pelizzari & Schoenmakers](https://arxiv.org/abs/2312.03444)).
-Duality holds for any integrable martingale in expectation, but truncation at
-level \(N\le 4\), discrete exercise/quadrature grids, and finite regression samples
-leave a positive primal-dual gap and statistical estimation error.
+Duality holds for any integrable martingale in expectation, but finite
+truncation (`1 <= N <= 16` within `MAX_SIGNATURE_DIMENSION = 131_072`), discrete
+exercise/quadrature grids, and finite regression samples leave a positive
+primal-dual gap and statistical estimation error.
 Philox, Sobol, Brownian bridges and antithetics address different aspects of
 simulation. Randomized-QMC error estimates require the stated randomization.
 
@@ -394,10 +398,11 @@ regularization, and finite training paths leave controlled projection and
 statistical error.
 
 Worst-of autocallables combine a smooth minimum with coupon, call and knock-in
-gates. The current `price_worst_of_autocallable_aad` implementation uses chunked
-`Dual<16>` lanes, including correlation derivatives through local Cholesky; its
-name does not imply one reverse sweep. The separate DML Cholesky adjoint has a
-different implementation and error policy.
+gates. `price_worst_of_autocallable_reverse_aad_typed` computes all spot, vol,
+rate, and Cholesky correlation sensitivities in a single reverse `ArenaTape`
+sweep, while legacy `price_worst_of_autocallable_aad` preserves chunked
+`Dual<16>` lanes. The separate DML Cholesky adjoint has a different
+implementation and error policy.
 
 ## Regulatory attribution, anticipated BSDEs and interval branch-and-bound
 
@@ -550,9 +555,35 @@ tail-shape misspecification beyond the tested confidence level.
   Kernel bandwidth, finite particles and martingale projection introduce
   approximation choices; derivatives may hold those choices fixed.
 - Rough Bergomi uses a Volterra Gaussian driver and
-  \(V_t=\xi_0(t)\exp(\eta\widetilde W_t^H-\eta^2t^{2H}/2)\).
-  Hybrid head/tail discretization and conditional pricing reduce error/variance
-  under their assumptions, not by a universal factor.
+  \(V_t=\xi_0(t)\exp(\eta\widetilde W_t^H-\eta^2t^{2H}/2)\). Alongside flat-$\xi_0$
+  `ql-models::rough::rbergomi_hybrid_mc_price`, `ql-models::rbergomi_turbo` adds
+  piecewise-constant forward variance curves $\xi_0(t)$, generic `<T: Real>`
+  Hurst $H \in (0, 0.5)$, $O(N\log N)$ radix-2 FFT Volterra convolution, and
+  2-fold cross-fitted McCrickerd–Pakkanen turbocharged control variates with
+  smooth scale-aware ridge regularization. Hybrid head/tail discretization and
+  conditional pricing reduce error/variance under their assumptions, not by a
+  universal factor.
+- Stretched-Brownian Bass local volatility and multi-marginal MOT
+  (`ql-vol::bass_lv_and_multiperiod_mot`): `BassLocalVolSurface` constructs a
+  continuous-time martingale $S_{T_k}=f_k(W_k)$ across $M \ge 2$ convex-ordered
+  slices via variance-scale-switched Gauss–Hermite heat-kernel fixed-point
+  iteration and SVD-lifted IFT without Dupire $\partial_{KK}C$ division, while
+  `solve_multiperiod_mot_bounds` computes entropic Sinkhorn-Newton sub- and
+  super-replication bounds with per-component gauge pinning, SVD KKT IFT AD, and
+  product-grid `microlp` LP certification.
+- Multi-rank Chebyshev Tensor-Train Cross (`ql-dml::chebyshev_tensor_train`):
+  `ChebyshevTensorTrain` builds multi-rank Chebyshev-Lobatto TT cores via
+  two-site DMRG-Cross, Maxvol pivoting, TT-SVD rounding, and mode-2 DCT-I,
+  yielding analytical gradients, diagonal Gammas, and non-zero off-diagonal
+  cross-Gammas generically over `<T: Real>`.
+- Multivariate factor-subordinated Lévy and Hurd–Zhou 2D Fourier pricing
+  (`ql-levy::multi_asset_fourier`): `MultiAssetFactorLevy` / `FactorLevyProcess2D`
+  compose arbitrary `LevyModel<T>` factors with exact risk-neutral drift
+  compensators and signed strip certification, pricing spreads via Nyquist-resolved
+  2D Gauss–Legendre or $O(N^2\log N)$ 2D radix-2 / Bluestein Chirp-Z FFT with
+  holomorphic complex Lanczos $\ln\Gamma(z)$, $K=0$ bivariate exchanges via 1D
+  $S_2$-numeraire Esscher–Lewis quadrature, and 1D IFT implied correlation /
+  spread volatility.
 - Diamond-forest implied-variance expansions (`ql-vol::forest_and_zabr`) are
   asymptotic small-vol-of-vol / short-maturity series rather than globally
   convergent representations, and magic-strike swap fixed points approximate
@@ -705,11 +736,13 @@ tail-shape misspecification beyond the tested confidence level.
   spot sensitivities.
 - Structured credit (`ql-credit::rpa_and_cls`) prices Risk Participation
   Agreements by Hull–White Jamshidian or Bachelier swaptionlet decomposition over
-  monitoring intervals and prices Collateralized Bond Obligations by deterministic
-  Philox 1-factor Gaussian-copula waterfall simulation; pairwise/dispersion
-  variance swaps and outperformance options (`ql-exotics::pairwise_var_and_outperformance`)
-  require no-arbitrage variance inputs, PSD 2- or 3-factor spot/FX correlations,
-  and explicit treatment of deterministic zero-vol kinks.
+  monitoring intervals (including callable underlyings under both `HullWhite1F`
+  and `BachelierNormal` via root-split conditional quadrature with 1D IFT) and
+  prices Collateralized Bond Obligations by deterministic Philox 1-factor
+  Gaussian-copula waterfall simulation; pairwise/dispersion variance swaps and
+  outperformance options (`ql-exotics::pairwise_var_and_outperformance`) require
+  no-arbitrage variance inputs, PSD 2- or 3-factor spot/FX correlations, and
+  explicit treatment of deterministic zero-vol kinks.
 - Monotone-convex forwards preserve pillar integrals; positivity depends on inputs
   and enforcement options. Meeting-date OIS curves encode scheduled jumps.
 - eSSVI butterfly and calendar constraints, model-free VIX strip replication and

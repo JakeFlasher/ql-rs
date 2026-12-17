@@ -21,6 +21,9 @@ const FRAC_1_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 pub enum QdAmericanError {
     #[error("invalid American option input: {0}")]
     InvalidInput(&'static str),
+    /// Retained for public API compatibility; coupled double-boundary American regimes
+    /// (`q < r < 0` for puts, `r < q < 0` for calls) are now solved via Andersen--Lake
+    /// coupled `QD-FP` / `QD+`.
     #[error(
         "double-boundary American regime (q < r < 0 for put, r < q < 0 for call) is not supported"
     )]
@@ -358,6 +361,44 @@ impl<T: Real> QdExerciseBoundary<T> {
     /// Evaluates the upper exercise boundary `B_u(tau)` in the double-boundary regime.
     pub fn upper_boundary_at_tau(&self, tau: T) -> Option<T> {
         self.boundary_pair_at_tau(tau).map(|(_, bu)| bu)
+    }
+
+    /// Returns `(lower_nodes, upper_nodes)` at the collocation `tau_nodes` in the
+    /// double-boundary regime, or `None` outside the double-boundary regime.
+    pub fn double_boundary_node_pairs(&self) -> Option<(Vec<T>, Vec<T>)> {
+        match &self.repr {
+            BoundaryRepresentation::PutDoubleBoundary(repr) => {
+                let lower = repr
+                    .log_bl_nodes
+                    .iter()
+                    .map(|&l| repr.strike * l.exp())
+                    .collect();
+                let upper = repr
+                    .log_bu_nodes
+                    .iter()
+                    .map(|&l| repr.strike * l.exp())
+                    .collect();
+                Some((lower, upper))
+            }
+            BoundaryRepresentation::CallDoubleBoundarySymmetry { scale, dual } => {
+                if dual.strike.val() <= 0.0 {
+                    return None;
+                }
+                let ratio = *scale / dual.strike;
+                let lower = dual
+                    .log_bu_nodes
+                    .iter()
+                    .map(|&l| ratio * (-l).exp())
+                    .collect();
+                let upper = dual
+                    .log_bl_nodes
+                    .iter()
+                    .map(|&l| ratio * (-l).exp())
+                    .collect();
+                Some((lower, upper))
+            }
+            _ => None,
+        }
     }
 }
 

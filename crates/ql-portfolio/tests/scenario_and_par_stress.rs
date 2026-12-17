@@ -1,21 +1,25 @@
-use ql_ad::{Real, TapeScope, TapeVar};
+use ql_ad::{Dual, Real, TapeScope, TapeVar};
 use ql_credit::{
     CalibratedCreditCurve, CdsQuote, CreditDefaultSwap, IsdaCdsEngine, ProtectionSide,
 };
-use ql_curves::{DiscountCurve, GlobalBootstrapOptions};
-use ql_instruments::SwapType;
+use ql_curves::{DiscountCurve, FixingPolicy, GlobalBootstrapOptions, IndexFixings, RateIndex};
+use ql_instruments::{
+    DatedOvernightFuture, DatedOvernightFutureRateHelper, OvernightFutureConvexity,
+    SofrFutureTenor, SwapType,
+};
 use ql_portfolio::{
     ConvertedStressMarket, CreditDiscountLink, CreditZeroPillarKind, DatedMarketSnapshot,
     HistoricalScenarioConfig, HistoricalScenarioGenerator, MultiCurveGroupSpec,
     MultiCurveInstrument, MultiCurveMarketSnapshot, MultiCurvePortfolioDag, MultiCurveTrade,
     ParCdsInstrument, ParCreditCurveSpec, ParCurveInstrument, ParCurveShock, ParCurveStressEntry,
-    ParShiftKind, ParSpotShock, ParStressConversionConfig, ParStressScenarioConverter,
-    ParStressScenarioSpec, ScenarioReturnConfig, ScenarioReturnKind, ScenarioStressError,
-    WindowOverlapMode, XccyLegKind, XccyLegSpec, apply_zero_shifts_to_curves,
-    snapshot_factor_vector, try_apply_historical_return, try_ewma_vol_scaled_returns,
-    try_historical_return, try_par_curve_shock_vector,
+    ParJacobianRegularization, ParShiftKind, ParSpotShock, ParStressConversionConfig,
+    ParStressScenarioConverter, ParStressScenarioSpec, ScenarioReturnConfig, ScenarioReturnKind,
+    ScenarioStressError, WindowOverlapMode, XccyLegKind, XccyLegSpec, ZeroToParConverter,
+    apply_zero_shifts_to_curves, snapshot_factor_vector, try_apply_historical_return,
+    try_ewma_vol_scaled_returns, try_historical_return, try_par_curve_shock_vector,
 };
 use ql_time::{Date, DayCounter, Frequency, Period};
+use std::sync::Arc;
 
 fn d(y: i32, m: u8, day: u8) -> Date {
     Date::from_ymd(y, m, day).unwrap()
@@ -1364,4 +1368,713 @@ fn red_team_par_stress_ir_credit_cross_jacobian_and_butterfly_belly_endpoint() {
     {
         assert!((dh_l - dh_e).abs() < 1e-8);
     }
+}
+
+fn build_non_vanilla_ir_snapshot() -> (
+    MultiCurveMarketSnapshot,
+    DatedOvernightFutureRateHelper,
+    DatedOvernightFutureRateHelper,
+) {
+    let as_of = d(2026, 2, 2);
+    let dc = DayCounter::Act365Fixed;
+    let sofr = Arc::new(RateIndex::sofr());
+    let fixings = Arc::new(IndexFixings::empty(&sofr));
+    let policy = FixingPolicy::default();
+    let hw_conv = OvernightFutureConvexity::HullWhite {
+        mean_reversion: 0.05,
+        sigma: 0.009,
+    };
+
+    let fut_1m = DatedOvernightFuture::sofr(2026, 3, SofrFutureTenor::Monthly).unwrap();
+    let fut_3m = DatedOvernightFuture::sofr(2026, 6, SofrFutureTenor::Quarterly).unwrap();
+    let h_fut_1m = DatedOvernightFutureRateHelper::try_with_policy(
+        fut_1m,
+        as_of,
+        Arc::clone(&fixings),
+        policy,
+        dc.clone(),
+        95.65,
+        hw_conv,
+    )
+    .unwrap();
+    let h_fut_3m = DatedOvernightFutureRateHelper::try_with_policy(
+        fut_3m,
+        as_of,
+        fixings,
+        policy,
+        dc.clone(),
+        95.45,
+        hw_conv,
+    )
+    .unwrap();
+
+    // 4-curve group exercising ALL non-vanilla IR helpers:
+    // - Curve 0: OIS discount via 1M & 3M OvernightFuture (HullWhite convexity) + 1Y/2Y/5Y OisSwap
+    // - Curve 1: 3M projection via 1Y/2Y/5Y DiscountedIrs
+    // - Curve 2: 6M projection via 1Y/2Y/5Y TenorBasis (curve_a=2 vs curve_b=1, disc=0)
+    // - Curve 3: CSA discount via 1Y/2Y/5Y XccyBasisFloat (disc=3, proj=1)
+    let group = MultiCurveGroupSpec::new("USD_NON_VANILLA_4C", 4)
+        .with_options(tight_opts())
+        // Curve 0: Overnight futures + OIS swaps
+        .with_instrument(
+            MultiCurveInstrument::OvernightFuture {
+                curve_idx: 0,
+                helper: h_fut_1m.clone(),
+            },
+            95.65,
+        )
+        .with_instrument(
+            MultiCurveInstrument::OvernightFuture {
+                curve_idx: 0,
+                helper: h_fut_3m.clone(),
+            },
+            95.45,
+        )
+        .with_instrument(
+            MultiCurveInstrument::OisSwap {
+                curve_idx: 0,
+                start: as_of,
+                end: as_of.add_period(Period::Years(1), false),
+                frequency: Frequency::Annual,
+                day_counter: dc.clone(),
+            },
+            0.0445,
+        )
+        .with_instrument(
+            MultiCurveInstrument::OisSwap {
+                curve_idx: 0,
+                start: as_of,
+                end: as_of.add_period(Period::Years(2), false),
+                frequency: Frequency::Annual,
+                day_counter: dc.clone(),
+            },
+            0.0435,
+        )
+        .with_instrument(
+            MultiCurveInstrument::OisSwap {
+                curve_idx: 0,
+                start: as_of,
+                end: as_of.add_period(Period::Years(5), false),
+                frequency: Frequency::Annual,
+                day_counter: dc.clone(),
+            },
+            0.0425,
+        )
+        // Curve 1: 3M projection IRS
+        .with_instrument(
+            MultiCurveInstrument::DiscountedIrs {
+                proj_idx: 1,
+                disc_idx: 0,
+                pillar_curve_idx: 1,
+                start: as_of,
+                end: as_of.add_period(Period::Years(1), false),
+                fixed_frequency: Frequency::Annual,
+                fixed_day_counter: dc.clone(),
+                float_frequency: Some(Frequency::Quarterly),
+                float_day_counter: Some(dc.clone()),
+                curve_day_counter: Some(dc.clone()),
+            },
+            0.0470,
+        )
+        .with_instrument(
+            MultiCurveInstrument::DiscountedIrs {
+                proj_idx: 1,
+                disc_idx: 0,
+                pillar_curve_idx: 1,
+                start: as_of,
+                end: as_of.add_period(Period::Years(2), false),
+                fixed_frequency: Frequency::Annual,
+                fixed_day_counter: dc.clone(),
+                float_frequency: Some(Frequency::Quarterly),
+                float_day_counter: Some(dc.clone()),
+                curve_day_counter: Some(dc.clone()),
+            },
+            0.0462,
+        )
+        .with_instrument(
+            MultiCurveInstrument::DiscountedIrs {
+                proj_idx: 1,
+                disc_idx: 0,
+                pillar_curve_idx: 1,
+                start: as_of,
+                end: as_of.add_period(Period::Years(5), false),
+                fixed_frequency: Frequency::Annual,
+                fixed_day_counter: dc.clone(),
+                float_frequency: Some(Frequency::Quarterly),
+                float_day_counter: Some(dc.clone()),
+                curve_day_counter: Some(dc.clone()),
+            },
+            0.0455,
+        )
+        // Curve 2: 6M projection calibrated via TenorBasis vs 3M Curve 1
+        .with_instrument(
+            MultiCurveInstrument::TenorBasis {
+                pillar_curve_idx: 2,
+                curve_a: 2,
+                curve_b: 1,
+                disc_idx: 0,
+                start: as_of,
+                end: as_of.add_period(Period::Years(1), false),
+                freq_a: Frequency::Semiannual,
+                freq_b: Frequency::Quarterly,
+                day_counter_a: dc.clone(),
+                day_counter_b: dc.clone(),
+                curve_day_counter: dc.clone(),
+            },
+            0.0018,
+        )
+        .with_instrument(
+            MultiCurveInstrument::TenorBasis {
+                pillar_curve_idx: 2,
+                curve_a: 2,
+                curve_b: 1,
+                disc_idx: 0,
+                start: as_of,
+                end: as_of.add_period(Period::Years(2), false),
+                freq_a: Frequency::Semiannual,
+                freq_b: Frequency::Quarterly,
+                day_counter_a: dc.clone(),
+                day_counter_b: dc.clone(),
+                curve_day_counter: dc.clone(),
+            },
+            0.0021,
+        )
+        .with_instrument(
+            MultiCurveInstrument::TenorBasis {
+                pillar_curve_idx: 2,
+                curve_a: 2,
+                curve_b: 1,
+                disc_idx: 0,
+                start: as_of,
+                end: as_of.add_period(Period::Years(5), false),
+                freq_a: Frequency::Semiannual,
+                freq_b: Frequency::Quarterly,
+                day_counter_a: dc.clone(),
+                day_counter_b: dc.clone(),
+                curve_day_counter: dc.clone(),
+            },
+            0.0024,
+        )
+        // Curve 3: CSA discount curve calibrated via XccyBasisFloat against Curve 1
+        .with_instrument(
+            MultiCurveInstrument::XccyBasisFloat {
+                pillar_curve_idx: 3,
+                proj_curve_idx: 1,
+                start: as_of,
+                end: as_of.add_period(Period::Years(1), false),
+                frequency: Frequency::Quarterly,
+                accrual_dc: dc.clone(),
+                curve_dc: dc.clone(),
+            },
+            -0.0015,
+        )
+        .with_instrument(
+            MultiCurveInstrument::XccyBasisFloat {
+                pillar_curve_idx: 3,
+                proj_curve_idx: 1,
+                start: as_of,
+                end: as_of.add_period(Period::Years(2), false),
+                frequency: Frequency::Quarterly,
+                accrual_dc: dc.clone(),
+                curve_dc: dc.clone(),
+            },
+            -0.0020,
+        )
+        .with_instrument(
+            MultiCurveInstrument::XccyBasisFloat {
+                pillar_curve_idx: 3,
+                proj_curve_idx: 1,
+                start: as_of,
+                end: as_of.add_period(Period::Years(5), false),
+                frequency: Frequency::Quarterly,
+                accrual_dc: dc.clone(),
+                curve_dc: dc,
+            },
+            -0.0025,
+        );
+
+    let snap = MultiCurveMarketSnapshot {
+        ref_date: as_of,
+        curve_groups: vec![group],
+        fx_spots: vec![1.10],
+        ir_lgm_alphas: vec![0.008],
+        ir_lgm_reversions: vec![0.03],
+        fx_vols: vec![0.10],
+        correlations: vec![0.25],
+        eq_spots: vec![100.0],
+        eq_vols: vec![0.20],
+    };
+    (snap, h_fut_1m, h_fut_3m)
+}
+
+#[test]
+fn par_curve_instrument_non_vanilla_roundtrip_jacobian_and_ad() {
+    let (snap, h_fut_1m, h_fut_3m) = build_non_vanilla_ir_snapshot();
+    let as_of = snap.ref_date;
+    let dc = DayCounter::Act365Fixed;
+
+    let mut dag = MultiCurvePortfolioDag::new();
+    dag.evaluate_portfolio(&[], &snap).unwrap();
+    let curves = dag.cached_curve_group(0).unwrap().system.curves.clone();
+
+    let par_insts = vec![
+        ParCurveInstrument::overnight_future(0, h_fut_1m.clone()),
+        ParCurveInstrument::overnight_future(0, h_fut_3m.clone()),
+        ParCurveInstrument::ois(
+            0,
+            as_of,
+            as_of.add_period(Period::Years(1), false),
+            Frequency::Annual,
+            dc.clone(),
+        ),
+        ParCurveInstrument::ois(
+            0,
+            as_of,
+            as_of.add_period(Period::Years(2), false),
+            Frequency::Annual,
+            dc.clone(),
+        ),
+        ParCurveInstrument::ois(
+            0,
+            as_of,
+            as_of.add_period(Period::Years(5), false),
+            Frequency::Annual,
+            dc.clone(),
+        ),
+        ParCurveInstrument::dual_curve_irs(
+            1,
+            0,
+            as_of,
+            as_of.add_period(Period::Years(1), false),
+            Frequency::Annual,
+            dc.clone(),
+            Frequency::Quarterly,
+            dc.clone(),
+            dc.clone(),
+        ),
+        ParCurveInstrument::dual_curve_irs(
+            1,
+            0,
+            as_of,
+            as_of.add_period(Period::Years(2), false),
+            Frequency::Annual,
+            dc.clone(),
+            Frequency::Quarterly,
+            dc.clone(),
+            dc.clone(),
+        ),
+        ParCurveInstrument::dual_curve_irs(
+            1,
+            0,
+            as_of,
+            as_of.add_period(Period::Years(5), false),
+            Frequency::Annual,
+            dc.clone(),
+            Frequency::Quarterly,
+            dc.clone(),
+            dc.clone(),
+        ),
+        ParCurveInstrument::tenor_basis(
+            2,
+            1,
+            0,
+            as_of,
+            as_of.add_period(Period::Years(1), false),
+            Frequency::Semiannual,
+            Frequency::Quarterly,
+            dc.clone(),
+            dc.clone(),
+            dc.clone(),
+        ),
+        ParCurveInstrument::tenor_basis(
+            2,
+            1,
+            0,
+            as_of,
+            as_of.add_period(Period::Years(2), false),
+            Frequency::Semiannual,
+            Frequency::Quarterly,
+            dc.clone(),
+            dc.clone(),
+            dc.clone(),
+        ),
+        ParCurveInstrument::tenor_basis(
+            2,
+            1,
+            0,
+            as_of,
+            as_of.add_period(Period::Years(5), false),
+            Frequency::Semiannual,
+            Frequency::Quarterly,
+            dc.clone(),
+            dc.clone(),
+            dc.clone(),
+        ),
+        ParCurveInstrument::xccy_basis_float(
+            3,
+            1,
+            as_of,
+            as_of.add_period(Period::Years(1), false),
+            Frequency::Quarterly,
+            dc.clone(),
+            dc.clone(),
+        ),
+        ParCurveInstrument::xccy_basis_float(
+            3,
+            1,
+            as_of,
+            as_of.add_period(Period::Years(2), false),
+            Frequency::Quarterly,
+            dc.clone(),
+            dc.clone(),
+        ),
+        ParCurveInstrument::xccy_basis_float(
+            3,
+            1,
+            as_of,
+            as_of.add_period(Period::Years(5), false),
+            Frequency::Quarterly,
+            dc.clone(),
+            dc.clone(),
+        ),
+    ];
+
+    // 1. Exact par-rate roundtrip vs input quotes (futures converted from price 100*(1 - R)).
+    let expected_rates = [
+        (100.0 - 95.65) * 0.01,
+        (100.0 - 95.45) * 0.01,
+        0.0445,
+        0.0435,
+        0.0425,
+        0.0470,
+        0.0462,
+        0.0455,
+        0.0018,
+        0.0021,
+        0.0024,
+        -0.0015,
+        -0.0020,
+        -0.0025,
+    ];
+    for (i, (inst, &exp)) in par_insts.iter().zip(&expected_rates).enumerate() {
+        let got = inst.try_par_rate(&curves).unwrap();
+        assert!(
+            (got - exp).abs() < 1e-12,
+            "pillar {i} roundtrip mismatch: got={got} expected={exp}"
+        );
+    }
+
+    // PartialEq reflexivity / distinction check for all new variants.
+    assert_eq!(par_insts[0], par_insts[0]);
+    assert_ne!(par_insts[0], par_insts[1]);
+    assert_eq!(par_insts[8], par_insts[8]);
+    assert_ne!(par_insts[8], par_insts[9]);
+    assert_eq!(par_insts[11], par_insts[11]);
+    assert_ne!(par_insts[11], par_insts[12]);
+
+    // 2. Exact ZeroToParConverter Dual<1> Jacobian vs central finite differences on every entry.
+    let z2p = ZeroToParConverter::from_discount_curves(
+        &curves,
+        &par_insts,
+        ParJacobianRegularization::None,
+    )
+    .unwrap();
+    let j = z2p.jacobian();
+    let n = par_insts.len();
+    let eps = 1e-6;
+    for col in 0..n {
+        let mut dz_p = vec![0.0; n];
+        let mut dz_m = vec![0.0; n];
+        dz_p[col] = eps;
+        dz_m[col] = -eps;
+        let cp = apply_zero_shifts_to_curves(&curves, &dz_p).unwrap();
+        let cm = apply_zero_shifts_to_curves(&curves, &dz_m).unwrap();
+        for (row, inst) in par_insts.iter().enumerate() {
+            let fd =
+                (inst.try_par_rate(&cp).unwrap() - inst.try_par_rate(&cm).unwrap()) / (2.0 * eps);
+            assert!(
+                (j[(row, col)] - fd).abs() < 1e-7 * fd.abs().max(1.0),
+                "Jacobian ({row},{col}) AD={} vs FD={fd}",
+                j[(row, col)]
+            );
+        }
+    }
+
+    // 3. Reverse-mode TapeVar & Dual<1> agreement + TapeScope::rollback_on_err safety.
+    let guard = TapeScope::guard_with_capacity(65_536);
+    let mut z_vars = Vec::with_capacity(n);
+    let mut tv_curves = Vec::with_capacity(curves.len());
+    for c in &curves {
+        let mut dfs = Vec::with_capacity(c.times.len());
+        for (&t, &p) in c.times.iter().zip(&c.discounts) {
+            let z = TapeScope::with_active(|tape| tape.input(-p.ln() / t));
+            z_vars.push(z);
+            dfs.push((-z * t).exp());
+        }
+        tv_curves.push(DiscountCurve::try_new(c.reference_date, c.times.clone(), dfs).unwrap());
+    }
+    let nodes_before_err = TapeScope::with_active(|t| t.len());
+    assert!(
+        ParCurveInstrument::tenor_basis(
+            2,
+            1,
+            0,
+            as_of,
+            as_of,
+            Frequency::Semiannual,
+            Frequency::Quarterly,
+            dc.clone(),
+            dc.clone(),
+            dc.clone(),
+        )
+        .try_par_rate(&tv_curves)
+        .is_err()
+    );
+    assert!(
+        ParCurveInstrument::xccy_basis_float(
+            3,
+            1,
+            Date::from_days(as_of.days() - 5),
+            as_of.add_period(Period::Years(1), false),
+            Frequency::Quarterly,
+            dc.clone(),
+            dc.clone(),
+        )
+        .try_par_rate(&tv_curves)
+        .is_err()
+    );
+    assert!(
+        ParCurveInstrument::overnight_future(99, h_fut_1m)
+            .try_par_rate(&tv_curves)
+            .is_err()
+    );
+    assert_eq!(nodes_before_err, TapeScope::with_active(|t| t.len()));
+
+    // Check reverse-mode TapeVar gradients for representative OvernightFuture (0, 1),
+    // TenorBasis (10), and XccyBasisFloat (13) rows against Dual Jacobian j.
+    for row in [0usize, 1, 10, 13] {
+        let rate_tv = par_insts[row].try_par_rate(&tv_curves).unwrap();
+        let grad = TapeScope::gradient_from(rate_tv);
+        for (col, &zv) in z_vars.iter().enumerate() {
+            assert!(
+                (grad.gradient(zv) - j[(row, col)]).abs() < 1e-10,
+                "TapeVar vs Dual mismatch at ({row},{col}): tv={} dual={}",
+                grad.gradient(zv),
+                j[(row, col)]
+            );
+        }
+    }
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+
+    // Explicit Dual<1> sanity check on 3M compounded OvernightFuture with HullWhite convexity.
+    let mut c0_dual: Vec<DiscountCurve<Dual<1>>> = curves
+        .iter()
+        .map(|c| {
+            c.to_ad_curve(
+                &c.discounts
+                    .iter()
+                    .map(|&p| Dual::from_value(p))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let t1 = curves[0].times[1];
+    let p1 = curves[0].discounts[1];
+    c0_dual[0].discounts[1] = Dual {
+        val: p1,
+        d: [-t1 * p1],
+    };
+    let r_fut_d = par_insts[1].try_par_rate(&c0_dual).unwrap();
+    assert!((r_fut_d.d[0] - j[(1, 1)]).abs() < 1e-13);
+}
+
+#[test]
+fn par_stress_non_vanilla_ir_helpers_exact_rebootstrap_and_taylor_pnl() {
+    let (base, h_fut_1m, h_fut_3m) = build_non_vanilla_ir_snapshot();
+    let as_of = base.ref_date;
+    let dc = DayCounter::Act365Fixed;
+
+    let conv = ParStressScenarioConverter::from_snapshot(
+        base.clone(),
+        vec![],
+        ParStressConversionConfig::default(),
+    )
+    .unwrap();
+
+    // Base par snapshot stores futures price quotes (100 * (1 - R_fut)) for OvernightFuture.
+    let base_q = &conv.par_base_snapshot().curve_groups[0].quotes;
+    assert!((base_q[0] - 95.65).abs() < 1e-10);
+    assert!((base_q[1] - 95.45).abs() < 1e-10);
+
+    // Custom opaque helper must still be cleanly rejected.
+    let custom_bad = ParStressScenarioConverter::from_snapshot(
+        conv.base_zero_snapshot().clone(),
+        vec![],
+        ParStressConversionConfig::default(),
+    );
+    assert!(matches!(
+        custom_bad,
+        Err(ScenarioStressError::InvalidInput(_))
+    ));
+
+    // Stress suite covering parallel, negative-rate futures (>100 price), per-curve basis shocks,
+    // and relative shock on OvernightFuture + OIS curve.
+    let scenarios = vec![
+        ParStressScenarioSpec::new("all_parallel_up_150bp").with_ir_parallel(0, 0.0150),
+        ParStressScenarioSpec::new("ois_fut_negative_rates").with_ir_shock(
+            0,
+            ParCurveStressEntry::absolute(ParCurveShock::Parallel(-0.0550)).for_curve(0),
+        ),
+        ParStressScenarioSpec::new("tenor_basis_widening_50bp").with_ir_shock(
+            0,
+            ParCurveStressEntry::absolute(ParCurveShock::Steepener {
+                short_shift: 0.0020,
+                long_shift: 0.0060,
+            })
+            .for_curve(2),
+        ),
+        ParStressScenarioSpec::new("xccy_basis_tightening_40bp").with_ir_shock(
+            0,
+            ParCurveStressEntry::absolute(ParCurveShock::Parallel(-0.0040)).for_curve(3),
+        ),
+        ParStressScenarioSpec::new("ois_fut_relative_20pct").with_ir_shock(
+            0,
+            ParCurveStressEntry::relative(ParCurveShock::Parallel(0.20)).for_curve(0),
+        ),
+    ];
+
+    let mut dag = MultiCurvePortfolioDag::new();
+    for spec in &scenarios {
+        let rep = conv.convert_scenario(spec).unwrap();
+        let res = &rep.ir_conversions[&0];
+        assert!(
+            res.exact_max_par_error < 1e-11,
+            "{}: exact_max_par_error={:e}",
+            spec.name,
+            res.exact_max_par_error
+        );
+
+        // Verify exact DAG curves reprice futures prices, tenor basis spreads, and xccy spreads.
+        dag.evaluate_portfolio(&[], &rep.exact.snapshot).unwrap();
+        let exact_curves = &dag.cached_curve_group(0).unwrap().system.curves;
+        let p_1m = h_fut_1m
+            .implied_price(&exact_curves[0], h_fut_1m.convexity())
+            .unwrap();
+        let p_3m = h_fut_3m
+            .implied_price(&exact_curves[0], h_fut_3m.convexity())
+            .unwrap();
+        assert!(
+            (p_1m - 100.0 * (1.0 - res.target_par_quotes[0])).abs() < 1e-9,
+            "{}: 1M future price {p_1m} vs target {}",
+            spec.name,
+            100.0 * (1.0 - res.target_par_quotes[0])
+        );
+        assert!(
+            (p_3m - 100.0 * (1.0 - res.target_par_quotes[1])).abs() < 1e-9,
+            "{}: 3M future price {p_3m} vs target {}",
+            spec.name,
+            100.0 * (1.0 - res.target_par_quotes[1])
+        );
+    }
+
+    // Confirm negative-rate stress drives futures rates negative (implied price > 100).
+    let neg_rep = conv.convert_scenario(&scenarios[1]).unwrap();
+    assert!(neg_rep.ir_conversions[&0].target_par_quotes[0] < 0.0);
+    assert!(neg_rep.ir_conversions[&0].target_par_quotes[1] < 0.0);
+    // Confirm targeted curve-2 shock leaves curves 0, 1, 3 par shifts strictly zero.
+    let tb_rep = conv.convert_scenario(&scenarios[2]).unwrap();
+    let tb_shifts = &tb_rep.ir_conversions[&0].par_shifts;
+    assert!(tb_shifts[..8].iter().all(|&s| s == 0.0));
+    assert!(tb_shifts[8..11].iter().all(|&s| s > 0.001));
+    assert!(tb_shifts[11..].iter().all(|&s| s == 0.0));
+
+    // Portfolio stress P&L & par Taylor (with -100 * par_shift conversion for OvernightFuture):
+    // Swaps referencing curves 0 (OIS/futures), 1 (3M), 2 (6M TenorBasis), and 3 (XccyBasisFloat).
+    let trades = vec![
+        MultiCurveTrade::MultiCurveIrsSwap {
+            id: 101,
+            curve_group: 0,
+            disc_curve_idx: 0,
+            proj_curve_idx: 2, // 6M curve calibrated via TenorBasis
+            fx_index: None,
+            notional: 10_000_000.0,
+            fixed_rate: 0.0470,
+            start: as_of,
+            end: as_of.add_period(Period::Years(5), false),
+            fixed_frequency: Frequency::Annual,
+            float_frequency: Frequency::Semiannual,
+            fixed_dc: dc.clone(),
+            float_dc: dc.clone(),
+            curve_dc: dc.clone(),
+            swap_type: SwapType::Payer,
+        },
+        MultiCurveTrade::MultiCurveIrsSwap {
+            id: 102,
+            curve_group: 0,
+            disc_curve_idx: 3, // CSA discount curve calibrated via XccyBasisFloat
+            proj_curve_idx: 1,
+            fx_index: None,
+            notional: 8_000_000.0,
+            fixed_rate: 0.0455,
+            start: as_of,
+            end: as_of.add_period(Period::Years(4), false),
+            fixed_frequency: Frequency::Annual,
+            float_frequency: Frequency::Quarterly,
+            fixed_dc: dc.clone(),
+            float_dc: dc.clone(),
+            curve_dc: dc,
+            swap_type: SwapType::Receiver,
+        },
+    ];
+
+    // 1 bp parallel shock: exact, linearized, and par Taylor agree tightly!
+    let spec_1bp = ParStressScenarioSpec::new("nv_1bp").with_ir_parallel(0, 1e-4);
+    let rep_1bp = conv
+        .evaluate_stress_pnl(&mut dag, &trades, &spec_1bp)
+        .unwrap();
+    assert!(
+        rep_1bp.linearized_vs_exact_rel_diff.unwrap() < 1e-3,
+        "1bp lin vs exact rel diff = {:?}",
+        rep_1bp.linearized_vs_exact_rel_diff
+    );
+    assert!(
+        rep_1bp.taylor_vs_exact_rel_diff.unwrap() < 1e-4,
+        "1bp taylor vs exact rel diff = {:?}",
+        rep_1bp.taylor_vs_exact_rel_diff
+    );
+
+    // 1 bp OIS+futures-only shock specifically verifies -100 * par_shift sign & scale!
+    let spec_fut_1bp = ParStressScenarioSpec::new("fut_1bp").with_ir_shock(
+        0,
+        ParCurveStressEntry::absolute(ParCurveShock::Parallel(1e-4)).for_curve(0),
+    );
+    let rep_fut_1bp = conv
+        .evaluate_stress_pnl(&mut dag, &trades, &spec_fut_1bp)
+        .unwrap();
+    assert!(
+        rep_fut_1bp.taylor_vs_exact_rel_diff.unwrap() < 1e-4,
+        "futures-curve 1bp taylor vs exact rel diff = {:?}",
+        rep_fut_1bp.taylor_vs_exact_rel_diff
+    );
+
+    // 50 bp vs 200 bp stress: par Taylor sharply beats Delta-only and scales O(dc^3).
+    let spec_50bp = ParStressScenarioSpec::new("nv_50bp").with_ir_parallel(0, 0.0050);
+    let spec_200bp = ParStressScenarioSpec::new("nv_200bp").with_ir_parallel(0, 0.0200);
+    let batch = conv
+        .evaluate_stress_scenarios(&mut dag, &trades, &[spec_50bp, spec_200bp])
+        .unwrap();
+    let (r50, r200) = (&batch[0], &batch[1]);
+    let delta_err_200 = (r200.exact_reval_pnl - r200.par_delta_pnl).abs();
+    assert!(
+        r200.exact_vs_taylor_error.abs() < 0.25 * delta_err_200,
+        "200bp par Taylor err={} should sharply beat Delta-only err={delta_err_200}",
+        r200.exact_vs_taylor_error.abs()
+    );
+    let cubic_ratio = r200.exact_vs_taylor_error.abs() / r50.exact_vs_taylor_error.abs();
+    assert!(
+        cubic_ratio > 35.0 && cubic_ratio < 95.0,
+        "expected ~64x O(dc^3) Taylor error scaling (50bp->200bp), got {cubic_ratio}"
+    );
 }

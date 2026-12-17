@@ -628,11 +628,12 @@ fn init_fixed_horizon_guess(
     expiry: f64,
 ) -> Option<Vec<f64>> {
     let (m, b0) = (cache.m, p.r / p.q);
-    let bl_lo = b0 * (1.0 + 1e-6);
+    let margin = (p.vol * p.vol * expiry).clamp(1e-13, 1e-6);
+    let bl_lo = b0 * (1.0 + margin);
     let mut y = vec![0.0; 2 * m];
     for i in 1..=m {
         let (bl_raw, bu) = qd_plus_db_pair(p, expiry * cache.tau_frac[i], 1e-8)?;
-        let bl_hi = bu * (1.0 - 1e-6);
+        let bl_hi = bu * (1.0 - margin);
         if !(bl_lo < bl_hi && bu < 1.0) {
             return None;
         }

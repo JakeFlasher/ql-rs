@@ -1,5 +1,6 @@
-//! European Heston–Hull–White rollback in log spot, CIR variance and the
-//! centered Gaussian short-rate factor. Both yield curves use the same clock.
+//! European, Bermudan, and American Heston–Hull–White FD rollback in log spot,
+//! CIR variance, and short rate, with cash dividends and Ikonen–Toivanen LCP.
+//! Both yield curves use the same clock.
 use crate::{PdeError, SinhGrid1D};
 use ql_curves::YieldTermStructure;
 
@@ -53,6 +54,16 @@ impl HhwDynamics {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HhwAmericanMethod {
+    /// Post-step payoff projection `u = max(u, g)` at each rollback time node.
+    Projection,
+    /// Ikonen–Toivanen / Haentjens–in 't Hout operator-splitting LCP with
+    /// Lagrange multiplier updates for second-order temporal convergence.
+    #[default]
+    IkonenToivanen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,11 +171,30 @@ fn bracket(nodes: &[f64], p: f64) -> (usize, usize, f64) {
     (i, i + 1, (p - nodes[i]) / (nodes[i + 1] - nodes[i]))
 }
 
+fn quad_center(nodes: &[f64], p: f64) -> usize {
+    let (lo, hi, w) = bracket(nodes, p);
+    if w < 0.5 { lo } else { hi }.clamp(1, nodes.len() - 2)
+}
+
+/// Evaluates `(p(dx), p'(dx), p''(dx) / 2)` for the 3-point non-uniform quadratic
+/// interpolant centered at `nodes[i]` through `(l, c, r)`.
+#[inline]
+fn quad_eval(nodes: &[f64], i: usize, p: f64, l: f64, c: f64, r: f64) -> (f64, f64, f64) {
+    let (hl, hr, dx) = (
+        nodes[i] - nodes[i - 1],
+        nodes[i + 1] - nodes[i],
+        p - nodes[i],
+    );
+    let (dl, dr) = ((c - l) / hl, (r - c) / hr);
+    let d2 = (dr - dl) / (hr + hl);
+    let d1 = dl + hl * d2;
+    (c + dx * (d1 + dx * d2), d1 + 2. * dx * d2, d2)
+}
+
 impl Grid {
     fn read(&self, values: &[f64], m: &HhwDynamics, s: f64) -> (f64, f64, f64) {
         let (x, v, z) = (&self.x.nodes, &self.v.nodes, &self.z.nodes);
-        let (xl, xr, w) = bracket(x, s);
-        let i = if w < 0.5 { xl } else { xr }.clamp(1, x.len() - 2);
+        let i = quad_center(x, s);
         let (vl, vr, wv) = bracket(v, m.v0);
         let (rl, rr, wr) = bracket(z, 0.);
         let at = |i| {
@@ -176,20 +206,38 @@ impl Grid {
             let a = vplane(rl);
             a + wr * (vplane(rr) - a)
         };
-        let (l, c, r) = (at(i - 1), at(i), at(i + 1));
-        let hl = x[i] - x[i - 1];
-        let hr = x[i + 1] - x[i];
-        let dx = s - x[i];
-        let dl = (c - l) / hl;
-        let dr = (r - c) / hr;
-        let d2 = (dr - dl) / (hr + hl);
-        let d1 = dl + hl * d2;
-        let px = d1 + 2. * dx * d2;
-        (
-            c + dx * (d1 + dx * d2),
-            px / m.spot,
-            ((2. * d2 - px) / m.spot) / m.spot,
-        )
+        let (val, px, d2) = quad_eval(x, i, s, at(i - 1), at(i), at(i + 1));
+        (val, px / m.spot, ((2. * d2 - px) / m.spot) / m.spot)
+    }
+
+    fn read_dv0(&self, values: &[f64], m: &HhwDynamics, s: f64) -> f64 {
+        let (x, v, z) = (&self.x.nodes, &self.v.nodes, &self.z.nodes);
+        if v.len() < 3 {
+            return 0.;
+        }
+        let (ix, jv) = (quad_center(x, s), quad_center(v, m.v0));
+        let (rl, rr, wr) = bracket(z, 0.);
+        let at_v = |j| {
+            let x_val = |k| {
+                let b = (k * v.len() + j) * x.len() + ix;
+                quad_eval(x, ix, s, values[b - 1], values[b], values[b + 1]).0
+            };
+            let a = x_val(rl);
+            a + wr * (x_val(rr) - a)
+        };
+        quad_eval(v, jv, m.v0, at_v(jv - 1), at_v(jv), at_v(jv + 1)).1
+    }
+}
+
+#[inline]
+fn lcp_project_node(u: &mut f64, lambda: &mut f64, obstacle: f64, dt: f64) {
+    let cand = *lambda + (obstacle - *u) / dt;
+    if cand > 0.0 {
+        *lambda = cand;
+        *u = obstacle;
+    } else {
+        *u = (*u - dt * *lambda).max(obstacle);
+        *lambda = 0.0;
     }
 }
 
@@ -236,9 +284,10 @@ pub fn price_hhw_european(
     )
 }
 
-/// European, Bermudan, or grid-exercised American option with immediate cash
-/// settlement. Cash is removed from every stock slice before testing exercise
-/// on pre-dividend spot; a quote at a valuation-time dividend is cum-dividend.
+/// European, Bermudan, or American option with immediate cash settlement.
+/// American options use the Ikonen–Toivanen operator-splitting LCP step by
+/// default. Cash is removed from every stock slice before testing exercise on
+/// pre-dividend spot; a quote at a valuation-time dividend is cum-dividend.
 pub fn price_hhw_option(
     m: &HhwDynamics,
     cfg: &HhwFdConfig,
@@ -246,7 +295,36 @@ pub fn price_hhw_option(
     risk_free: &impl YieldTermStructure<f64>,
     dividend: &impl YieldTermStructure<f64>,
 ) -> Result<HhwFdValue, PdeError> {
-    solve(m, cfg, option, &[option.strike], risk_free, dividend, None).map(|mut v| v.remove(0))
+    price_hhw_option_with_method(
+        m,
+        cfg,
+        option,
+        HhwAmericanMethod::default(),
+        risk_free,
+        dividend,
+    )
+}
+
+/// Price an HHW option with an explicit American exercise discretization method.
+pub fn price_hhw_option_with_method(
+    m: &HhwDynamics,
+    cfg: &HhwFdConfig,
+    option: &HhwOption<'_>,
+    method: HhwAmericanMethod,
+    risk_free: &impl YieldTermStructure<f64>,
+    dividend: &impl YieldTermStructure<f64>,
+) -> Result<HhwFdValue, PdeError> {
+    solve(
+        m,
+        cfg,
+        option,
+        &[option.strike],
+        risk_free,
+        dividend,
+        None,
+        method,
+    )
+    .map(|mut v| v.remove(0).0)
 }
 
 /// Read multiple strikes from one homogeneous no-cash-dividend rollback.
@@ -259,12 +337,126 @@ pub fn price_hhw_strike_strip(
     risk_free: &impl YieldTermStructure<f64>,
     dividend: &impl YieldTermStructure<f64>,
 ) -> Result<Vec<HhwFdValue>, PdeError> {
+    price_hhw_strike_strip_with_method(
+        m,
+        cfg,
+        base,
+        strikes,
+        HhwAmericanMethod::default(),
+        risk_free,
+        dividend,
+    )
+}
+
+/// Read multiple strikes from one homogeneous no-cash-dividend rollback with
+/// an explicit American exercise discretization method.
+pub fn price_hhw_strike_strip_with_method(
+    m: &HhwDynamics,
+    cfg: &HhwFdConfig,
+    base: &HhwOption<'_>,
+    strikes: &[f64],
+    method: HhwAmericanMethod,
+    risk_free: &impl YieldTermStructure<f64>,
+    dividend: &impl YieldTermStructure<f64>,
+) -> Result<Vec<HhwFdValue>, PdeError> {
     if base.dividends.iter().any(|d| d.amount > 0.) {
         return Err(PdeError::InvalidParameters(
             "fixed cash breaks strike homogeneity",
         ));
     }
-    solve(m, cfg, base, strikes, risk_free, dividend, None)
+    solve(m, cfg, base, strikes, risk_free, dividend, None, method)
+        .map(|v| v.into_iter().map(|(val, _)| val).collect())
+}
+
+pub(super) fn solve_with_dv0(
+    m: &HhwDynamics,
+    cfg: &HhwFdConfig,
+    option: &HhwOption<'_>,
+    strikes: &[f64],
+    risk_free: &impl YieldTermStructure<f64>,
+    dividend: &impl YieldTermStructure<f64>,
+    method: HhwAmericanMethod,
+) -> Result<Vec<(HhwFdValue, f64, Option<f64>)>, PdeError> {
+    if strikes.len() > 1 && option.dividends.iter().any(|d| d.amount > 0.) {
+        return Err(PdeError::InvalidParameters(
+            "fixed cash breaks strike homogeneity",
+        ));
+    }
+    let mut base: Vec<(HhwFdValue, f64, Option<f64>)> =
+        solve(m, cfg, option, strikes, risk_free, dividend, None, method)?
+            .into_iter()
+            .map(|(v, dv0)| (v, dv0, None))
+            .collect();
+    let fixed_v = m.vol_of_vol == 0. && (m.v0 == m.theta || m.kappa == 0.)
+        || m.v0 == 0. && (m.kappa == 0. || m.theta == 0.);
+    if fixed_v && option.expiry > 0. {
+        if m.v0 == 0. && m.vol_of_vol > 0. {
+            // On the collapsed v0 = 0 deterministic slice with vol_of_vol > 0,
+            // dV/dv0|_{0^+} is governed by the transverse Heston excursion law
+            // and cannot be inferred from a deterministic nv = 1 bump.
+            for entry in &mut base {
+                entry.1 = f64::NAN;
+            }
+            return Ok(base);
+        }
+        if base.iter().any(|(v, _, _)| v.grid_nodes > 0) {
+            let post_reserve = |t: f64| (t < option.expiry && option.cash_at(t) > 0.).then_some(0.);
+            let reserve = |_: f64| 0.;
+            let bumped_prices = |v0_bump: f64| -> Result<Vec<f64>, PdeError> {
+                let variance_rate = |t0: f64, t1: f64| {
+                    let dt = t1 - t0;
+                    m.theta
+                        + (v0_bump - m.theta)
+                            * (-m.kappa * t0).exp()
+                            * (decay_integral(m.kappa, dt) / dt)
+                };
+                let inputs = BlackInputs {
+                    variance_rate: &variance_rate,
+                    reserve: &reserve,
+                    post_reserve: &post_reserve,
+                    terminal_reserve: 0.,
+                };
+                solve(
+                    m,
+                    cfg,
+                    option,
+                    strikes,
+                    risk_free,
+                    dividend,
+                    Some(&inputs),
+                    method,
+                )
+                .map(|res| res.into_iter().map(|(v, _)| v.price).collect())
+            };
+            if m.v0 > 0. {
+                let h = (1e-4 * m.v0).max(1e-7).min(0.25 * m.v0);
+                let hi = bumped_prices(m.v0 + h)?;
+                let lo = bumped_prices(m.v0 - h)?;
+                for ((entry, p_hi), p_lo) in base.iter_mut().zip(hi).zip(lo) {
+                    entry.1 = (p_hi - p_lo) / (2. * h);
+                }
+            } else if m.rate_vol > 0. && m.rho_sr != 0. {
+                // Correlated Gaussian HHW has a rho_sr * rate_vol * sqrt(v0) term,
+                // so dV/dv0|_{0^+} is singular (O(v0^{-1/2})) while vega = dV/d(sqrt(v0))|_{0^+}
+                // is finite and smooth in sigma_0 = sqrt(v0).
+                let hs = 1e-4;
+                let p1 = bumped_prices(hs * hs)?;
+                let p2 = bumped_prices((2. * hs) * (2. * hs))?;
+                for ((entry, y1), y2) in base.iter_mut().zip(p1).zip(p2) {
+                    entry.1 = f64::NAN;
+                    entry.2 = Some((-3. * entry.0.price + 4. * y1 - y2) / (2. * hs));
+                }
+            } else {
+                let h = 1e-6;
+                let p1 = bumped_prices(h)?;
+                let p2 = bumped_prices(2. * h)?;
+                for ((entry, y1), y2) in base.iter_mut().zip(p1).zip(p2) {
+                    entry.1 = (-3. * entry.0.price + 4. * y1 - y2) / (2. * h);
+                }
+            }
+        }
+    }
+    Ok(base)
 }
 
 /// Dated Black limit only: interval variance rate and a deterministic cash
@@ -293,9 +485,11 @@ pub(crate) fn price_dated_black(
         risk_free,
         dividend,
         Some(inputs),
+        HhwAmericanMethod::default(),
     )
-    .map(|mut v| v.remove(0))
+    .map(|mut v| v.remove(0).0)
 }
+#[allow(clippy::too_many_arguments)]
 fn solve(
     m: &HhwDynamics,
     cfg: &HhwFdConfig,
@@ -304,7 +498,8 @@ fn solve(
     risk_free: &impl YieldTermStructure<f64>,
     dividend: &impl YieldTermStructure<f64>,
     black: Option<&BlackInputs<'_>>,
-) -> Result<Vec<HhwFdValue>, PdeError> {
+    method: HhwAmericanMethod,
+) -> Result<Vec<(HhwFdValue, f64)>, PdeError> {
     let reserve = |t| black.map_or(0., |b| (b.reserve)(t));
     let terminal_reserve = black.map_or(0., |b| b.terminal_reserve);
     if strikes.is_empty() || strikes.iter().any(|k| !k.is_finite() || *k <= 0.) {
@@ -387,7 +582,7 @@ fn solve(
                     }
                     v.theta = Some(th);
                 }
-                Ok(v)
+                Ok((v, 0.))
             })
             .collect();
     }
@@ -542,11 +737,34 @@ fn solve(
             (reserve(expiry), None),
         )?;
     }
+    let use_lcp = method == HhwAmericanMethod::IkonenToivanen
+        && matches!(option.exercise, HhwExercise::American { .. });
+    let mut lambda = if use_lcp { vec![0.; n] } else { Vec::new() };
+    let mut zlambda = if use_lcp && zstate.is_some() {
+        vec![0.; nr]
+    } else {
+        Vec::new()
+    };
     let mut at_snapshot = Vec::new();
     for (t, dt, rates, damped) in steps {
-        work.step(&op, &mut u, dt, rates, damped)?;
+        let in_lcp = use_lcp && option.can_exercise(t);
+        work.step(
+            &op,
+            &mut u,
+            dt,
+            rates,
+            damped,
+            in_lcp.then_some(lambda.as_slice()),
+        )?;
         if let Some((zop, zw)) = &mut zstate {
-            zw.step(zop, &mut zero, dt, rates, damped)?;
+            zw.step(
+                zop,
+                &mut zero,
+                dt,
+                rates,
+                damped,
+                in_lcp.then_some(zlambda.as_slice()),
+            )?;
         }
         let post =
             if matches!(option.exercise, HhwExercise::American { .. }) && option.can_exercise(t) {
@@ -557,7 +775,33 @@ fn solve(
             } else {
                 None
             };
-        events::apply(option, t, &spots, &mut u, &zero, nv, (reserve(t), post))?;
+        if in_lcp {
+            let cash = option.cash_at(t);
+            let ex_res = post.unwrap_or_else(|| reserve(t));
+            let nx = cfg.nx;
+            for (row_u, row_l) in u.chunks_exact_mut(nx).zip(lambda.chunks_exact_mut(nx)) {
+                for ((u_i, l_i), &spot) in row_u.iter_mut().zip(row_l.iter_mut()).zip(&spots) {
+                    lcp_project_node(u_i, l_i, (cp * ((spot - strike) + ex_res)).max(0.0), dt);
+                }
+            }
+            if zstate.is_some() {
+                for (z, zl) in zero.iter_mut().zip(zlambda.iter_mut()) {
+                    lcp_project_node(z, zl, strike, dt);
+                }
+            }
+            if cash > 0.0 || post.is_some() {
+                events::apply(option, t, &spots, &mut u, &zero, nv, (reserve(t), post))?;
+                // Reset the multiplier after a dividend or reserve discontinuity.
+                lambda.fill(0.0);
+            }
+        } else {
+            events::apply(option, t, &spots, &mut u, &zero, nv, (reserve(t), post))?;
+            if zstate.is_some() && option.can_exercise(t) {
+                for z in &mut zero {
+                    *z = z.max(strike);
+                }
+            }
+        }
         if snapshot == Some(t) {
             at_snapshot = queries
                 .iter()
@@ -572,17 +816,13 @@ fn solve(
                 })
                 .collect();
         }
-        if zstate.is_some() && option.can_exercise(t) {
-            for z in &mut zero {
-                *z = z.max(strike);
-            }
-        }
     }
     queries
         .iter()
         .enumerate()
         .map(|(i, &(x, scale))| {
             let (p, d, gamma0) = g.read(&u, m, x);
+            let mut dv0 = g.read_dv0(&u, m, x) * scale;
             let (mut price, mut delta, mut gamma) = (p * scale, d * scale, gamma0 * scale);
             if option.can_exercise(0.) {
                 let intrinsic = cp * ((m.spot - strikes[i]) + reserve(0.));
@@ -590,10 +830,11 @@ fn solve(
                     price = intrinsic;
                     delta = cp;
                     gamma = 0.;
+                    dv0 = 0.;
                 }
             }
             let theta = snapshot.map(|t| (at_snapshot[i] - price) / t);
-            if ![price, delta, gamma].iter().all(|v| v.is_finite())
+            if ![price, delta, gamma, dv0].iter().all(|v| v.is_finite())
                 || theta.is_some_and(|v| !v.is_finite())
             {
                 return Err(PdeError::SolverFailed("nonfinite readout"));
@@ -603,14 +844,17 @@ fn solve(
                     "negative option value; refine the mesh",
                 ));
             }
-            Ok(HhwFdValue {
-                price,
-                delta,
-                gamma,
-                theta,
-                grid_nodes: n,
-                time_steps: nsteps,
-            })
+            Ok((
+                HhwFdValue {
+                    price,
+                    delta,
+                    gamma,
+                    theta,
+                    grid_nodes: n,
+                    time_steps: nsteps,
+                },
+                dv0,
+            ))
         })
         .collect()
 }

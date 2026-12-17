@@ -30,8 +30,9 @@ use ql_ad::{Dual, Real, TapeScope};
 use ql_credit::{CreditDefaultSwap, IsdaCdsEngine, ProtectionSide, SurvivalProbabilityCurve};
 use ql_curves::{
     DepositInstrument, DiscountCurve, DiscountedIrsMultiHelper, FraInstrument, IrsSwapInstrument,
-    MultiCurveSystem, OisSwapInstrument, YieldTermStructure,
+    MultiCurveSystem, OisSwapInstrument, TenorBasisMultiHelper, YieldTermStructure,
 };
+use ql_instruments::DatedOvernightFutureRateHelper;
 use ql_time::{Date, DayCounter, Frequency};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -39,6 +40,7 @@ use thiserror::Error;
 use crate::{
     MultiCurveMarketSnapshot, MultiCurvePortfolioDag, MultiCurvePortfolioError,
     MultiCurvePortfolioHessianSummary, MultiCurveTrade, RiskFactorLayout,
+    XccyBasisFloatMultiHelper, same_overnight_future_template,
 };
 
 // ============================================================================
@@ -139,7 +141,7 @@ impl Default for ParJacobianRegularization {
 // ============================================================================
 
 /// Benchmark interest-rate par instrument evaluated on a slice of [`DiscountCurve`]s.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum ParCurveInstrument {
     /// Money-market deposit par rate on `curves[curve_idx]`.
     Deposit {
@@ -176,6 +178,198 @@ pub enum ParCurveInstrument {
         float_day_counter: Option<DayCounter>,
         curve_day_counter: Option<DayCounter>,
     },
+    /// Floating-vs-floating tenor basis swap par spread on `curves[curve_b]` equating
+    /// `PV(leg_a) == PV(leg_b + spread)` under discounting curve `curves[disc_curve_idx]`.
+    TenorBasis {
+        curve_a: usize,
+        curve_b: usize,
+        disc_curve_idx: usize,
+        start: Date,
+        end: Date,
+        freq_a: Frequency,
+        freq_b: Frequency,
+        day_counter_a: DayCounter,
+        day_counter_b: DayCounter,
+        curve_day_counter: DayCounter,
+    },
+    /// Dated overnight index future convexity-adjusted par rate $R_{\text{fut}} = (100 - P_{\text{fut}})/100$
+    /// evaluated on `curves[curve_idx]`.
+    OvernightFuture {
+        curve_idx: usize,
+        helper: DatedOvernightFutureRateHelper,
+    },
+    /// Cross-currency floating-leg CSA basis par spread projecting on `curves[proj_curve_idx]`
+    /// and discounting on `curves[disc_curve_idx]`.
+    XccyBasisFloat {
+        disc_curve_idx: usize,
+        proj_curve_idx: usize,
+        start: Date,
+        end: Date,
+        frequency: Frequency,
+        accrual_dc: DayCounter,
+        curve_dc: DayCounter,
+    },
+}
+
+impl PartialEq for ParCurveInstrument {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Deposit {
+                    curve_idx: c1,
+                    start: s1,
+                    end: e1,
+                    day_counter: d1,
+                },
+                Self::Deposit {
+                    curve_idx: c2,
+                    start: s2,
+                    end: e2,
+                    day_counter: d2,
+                },
+            ) => c1 == c2 && s1 == s2 && e1 == e2 && d1 == d2,
+            (
+                Self::Fra {
+                    curve_idx: c1,
+                    fixing_start: s1,
+                    fixing_end: e1,
+                    day_counter: d1,
+                },
+                Self::Fra {
+                    curve_idx: c2,
+                    fixing_start: s2,
+                    fixing_end: e2,
+                    day_counter: d2,
+                },
+            ) => c1 == c2 && s1 == s2 && e1 == e2 && d1 == d2,
+            (
+                Self::Ois {
+                    curve_idx: c1,
+                    start: s1,
+                    end: e1,
+                    frequency: f1,
+                    day_counter: d1,
+                },
+                Self::Ois {
+                    curve_idx: c2,
+                    start: s2,
+                    end: e2,
+                    frequency: f2,
+                    day_counter: d2,
+                },
+            ) => c1 == c2 && s1 == s2 && e1 == e2 && f1 == f2 && d1 == d2,
+            (
+                Self::Irs {
+                    proj_curve_idx: p1,
+                    disc_curve_idx: dc1,
+                    start: s1,
+                    end: e1,
+                    fixed_frequency: ff1,
+                    fixed_day_counter: fdc1,
+                    float_frequency: flf1,
+                    float_day_counter: fldc1,
+                    curve_day_counter: cdc1,
+                },
+                Self::Irs {
+                    proj_curve_idx: p2,
+                    disc_curve_idx: dc2,
+                    start: s2,
+                    end: e2,
+                    fixed_frequency: ff2,
+                    fixed_day_counter: fdc2,
+                    float_frequency: flf2,
+                    float_day_counter: fldc2,
+                    curve_day_counter: cdc2,
+                },
+            ) => {
+                p1 == p2
+                    && dc1 == dc2
+                    && s1 == s2
+                    && e1 == e2
+                    && ff1 == ff2
+                    && fdc1 == fdc2
+                    && flf1 == flf2
+                    && fldc1 == fldc2
+                    && cdc1 == cdc2
+            }
+            (
+                Self::TenorBasis {
+                    curve_a: ca1,
+                    curve_b: cb1,
+                    disc_curve_idx: d1,
+                    start: s1,
+                    end: e1,
+                    freq_a: fa1,
+                    freq_b: fb1,
+                    day_counter_a: dca1,
+                    day_counter_b: dcb1,
+                    curve_day_counter: cdc1,
+                },
+                Self::TenorBasis {
+                    curve_a: ca2,
+                    curve_b: cb2,
+                    disc_curve_idx: d2,
+                    start: s2,
+                    end: e2,
+                    freq_a: fa2,
+                    freq_b: fb2,
+                    day_counter_a: dca2,
+                    day_counter_b: dcb2,
+                    curve_day_counter: cdc2,
+                },
+            ) => {
+                ca1 == ca2
+                    && cb1 == cb2
+                    && d1 == d2
+                    && s1 == s2
+                    && e1 == e2
+                    && fa1 == fa2
+                    && fb1 == fb2
+                    && dca1 == dca2
+                    && dcb1 == dcb2
+                    && cdc1 == cdc2
+            }
+            (
+                Self::OvernightFuture {
+                    curve_idx: c1,
+                    helper: h1,
+                },
+                Self::OvernightFuture {
+                    curve_idx: c2,
+                    helper: h2,
+                },
+            ) => c1 == c2 && same_overnight_future_template(h1, h2),
+            (
+                Self::XccyBasisFloat {
+                    disc_curve_idx: d1,
+                    proj_curve_idx: p1,
+                    start: s1,
+                    end: e1,
+                    frequency: f1,
+                    accrual_dc: adc1,
+                    curve_dc: cdc1,
+                },
+                Self::XccyBasisFloat {
+                    disc_curve_idx: d2,
+                    proj_curve_idx: p2,
+                    start: s2,
+                    end: e2,
+                    frequency: f2,
+                    accrual_dc: adc2,
+                    curve_dc: cdc2,
+                },
+            ) => {
+                d1 == d2
+                    && p1 == p2
+                    && s1 == s2
+                    && e1 == e2
+                    && f1 == f2
+                    && adc1 == adc2
+                    && cdc1 == cdc2
+            }
+            _ => false,
+        }
+    }
 }
 
 impl ParCurveInstrument {
@@ -265,6 +459,64 @@ impl ParCurveInstrument {
             float_frequency: Some(float_frequency),
             float_day_counter: Some(float_day_counter),
             curve_day_counter: Some(curve_day_counter),
+        }
+    }
+
+    /// Convenience constructor for a floating-vs-floating tenor basis swap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tenor_basis(
+        curve_a: usize,
+        curve_b: usize,
+        disc_curve_idx: usize,
+        start: Date,
+        end: Date,
+        freq_a: Frequency,
+        freq_b: Frequency,
+        day_counter_a: DayCounter,
+        day_counter_b: DayCounter,
+        curve_day_counter: DayCounter,
+    ) -> Self {
+        Self::TenorBasis {
+            curve_a,
+            curve_b,
+            disc_curve_idx,
+            start,
+            end,
+            freq_a,
+            freq_b,
+            day_counter_a,
+            day_counter_b,
+            curve_day_counter,
+        }
+    }
+
+    /// Convenience constructor for a convexity-adjusted overnight index future on `curve_idx`.
+    pub fn overnight_future(curve_idx: usize, helper: DatedOvernightFutureRateHelper) -> Self {
+        Self::OvernightFuture {
+            curve_idx,
+            helper: helper.with_curve_index(curve_idx),
+        }
+    }
+
+    /// Convenience constructor for a cross-currency CSA basis floating swap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn xccy_basis_float(
+        disc_curve_idx: usize,
+        proj_curve_idx: usize,
+        start: Date,
+        end: Date,
+        frequency: Frequency,
+        accrual_dc: DayCounter,
+        curve_dc: DayCounter,
+    ) -> Self {
+        Self::XccyBasisFloat {
+            disc_curve_idx,
+            proj_curve_idx,
+            start,
+            end,
+            frequency,
+            accrual_dc,
+            curve_dc,
         }
     }
 
@@ -400,6 +652,119 @@ impl ParCurveInstrument {
                         helper = helper.with_curve_day_counter(cdc);
                     }
                     helper.par_rate(proj, disc)
+                }
+                Self::TenorBasis {
+                    curve_a,
+                    curve_b,
+                    disc_curve_idx,
+                    start,
+                    end,
+                    freq_a,
+                    freq_b,
+                    day_counter_a,
+                    day_counter_b,
+                    curve_day_counter,
+                } => {
+                    if start >= end
+                        || matches!(freq_a, Frequency::NoFrequency)
+                        || matches!(freq_b, Frequency::NoFrequency)
+                    {
+                        return Err(ParSensitivityError::InvalidInstrument(
+                            "TenorBasis requires start < end and valid frequencies".into(),
+                        ));
+                    }
+                    let ca =
+                        curves
+                            .get(*curve_a)
+                            .ok_or(ParSensitivityError::CurveIndexOutOfRange {
+                                curve_idx: *curve_a,
+                                num_curves: curves.len(),
+                            })?;
+                    let cb =
+                        curves
+                            .get(*curve_b)
+                            .ok_or(ParSensitivityError::CurveIndexOutOfRange {
+                                curve_idx: *curve_b,
+                                num_curves: curves.len(),
+                            })?;
+                    let disc = curves.get(*disc_curve_idx).ok_or(
+                        ParSensitivityError::CurveIndexOutOfRange {
+                            curve_idx: *disc_curve_idx,
+                            num_curves: curves.len(),
+                        },
+                    )?;
+                    TenorBasisMultiHelper::new(
+                        *curve_b,
+                        *curve_a,
+                        *curve_b,
+                        *disc_curve_idx,
+                        *start,
+                        *end,
+                        *freq_a,
+                        *freq_b,
+                        0.0,
+                        curve_day_counter.clone(),
+                    )
+                    .with_leg_day_counters(day_counter_a.clone(), day_counter_b.clone())
+                    .par_spread(ca, cb, disc)
+                }
+                Self::OvernightFuture { curve_idx, helper } => {
+                    let curve = curves.get(*curve_idx).ok_or(
+                        ParSensitivityError::CurveIndexOutOfRange {
+                            curve_idx: *curve_idx,
+                            num_curves: curves.len(),
+                        },
+                    )?;
+                    helper
+                        .implied_futures_rate(curve, helper.convexity().lift::<T>())
+                        .map_err(|e| {
+                            ParSensitivityError::InvalidInstrument(format!(
+                                "OvernightFuture par rate failed: {e}"
+                            ))
+                        })?
+                }
+                Self::XccyBasisFloat {
+                    disc_curve_idx,
+                    proj_curve_idx,
+                    start,
+                    end,
+                    frequency,
+                    accrual_dc,
+                    curve_dc,
+                } => {
+                    if start >= end || matches!(frequency, Frequency::NoFrequency) {
+                        return Err(ParSensitivityError::InvalidInstrument(
+                            "XccyBasisFloat requires start < end and valid frequency".into(),
+                        ));
+                    }
+                    let disc = curves.get(*disc_curve_idx).ok_or(
+                        ParSensitivityError::CurveIndexOutOfRange {
+                            curve_idx: *disc_curve_idx,
+                            num_curves: curves.len(),
+                        },
+                    )?;
+                    let proj = curves.get(*proj_curve_idx).ok_or(
+                        ParSensitivityError::CurveIndexOutOfRange {
+                            curve_idx: *proj_curve_idx,
+                            num_curves: curves.len(),
+                        },
+                    )?;
+                    if *start < disc.reference_date() {
+                        return Err(ParSensitivityError::InvalidInstrument(
+                            "XccyBasisFloat requires start >= discount curve reference date".into(),
+                        ));
+                    }
+                    XccyBasisFloatMultiHelper::new(
+                        *disc_curve_idx,
+                        *proj_curve_idx,
+                        *start,
+                        *end,
+                        *frequency,
+                        0.0,
+                        accrual_dc.clone(),
+                        curve_dc.clone(),
+                    )
+                    .par_spread(proj, disc)
                 }
             };
             if !rate.all_lanes_finite() {
@@ -671,7 +1036,8 @@ impl ZeroToParConverter {
     }
 
     /// Build a single-curve IR [`ZeroToParConverter`] using exact `Dual<1>` sensitivities of
-    /// `Deposit`, `FRA`, `OIS`, and `IRS` par rates w.r.t. continuously compounded zero pillars
+    /// `Deposit`, `FRA`, `OIS`, `IRS`, `TenorBasis`, `OvernightFuture`, and `XccyBasisFloat`
+    /// par rates/spreads w.r.t. continuously compounded zero pillars
     /// $z_k = -\ln P(t_k) / t_k$.
     pub fn from_discount_curve(
         curve: &DiscountCurve<f64>,
@@ -1393,6 +1759,33 @@ fn factor_block_id(layout: &RiskFactorLayout, idx: usize) -> usize {
     }
 }
 
+#[inline]
+fn quadratic_taylor_kernel<T: Real>(
+    grad: &[T],
+    delta_q: &[T],
+    hess_at: impl Fn(usize, usize) -> T,
+) -> (T, T, T) {
+    let mut delta_pnl = T::zero();
+    let mut pure_gamma = T::zero();
+    let mut cross_gamma = T::zero();
+    let half = T::from_f64(0.5);
+    for (i, (&gi, &dqi)) in grad.iter().zip(delta_q).enumerate() {
+        if dqi.val() == 0.0 && !dqi.has_nonzero_derivative_lanes() {
+            continue;
+        }
+        delta_pnl += gi * dqi;
+        pure_gamma += half * hess_at(i, i) * dqi * dqi;
+        for (j, &dqj) in delta_q.iter().enumerate().skip(i + 1) {
+            if dqj.val() == 0.0 && !dqj.has_nonzero_derivative_lanes() {
+                continue;
+            }
+            let hij = half * (hess_at(i, j) + hess_at(j, i));
+            cross_gamma += hij * dqi * dqj;
+        }
+    }
+    (delta_pnl, pure_gamma, cross_gamma)
+}
+
 /// Generic `<T: Real>` second-order Taylor P&L decomposition over a factor shift vector
 /// `delta_q`, wrapped in `TapeScope::rollback_on_err`.
 ///
@@ -1418,20 +1811,8 @@ pub fn try_taylor_pnl_components<T: Real>(
         {
             return Err(PnlExplainError::NonFiniteValue("Taylor P&L inputs"));
         }
-        let mut delta_pnl = T::zero();
-        let mut pure_gamma = T::zero();
-        let mut cross_gamma = T::zero();
-        let half = T::from_f64(0.5);
-        for i in 0..n {
-            let dqi = delta_q[i];
-            delta_pnl += grad[i] * dqi;
-            pure_gamma += half * hessian_row_major[i * n + i] * dqi * dqi;
-            for j in (i + 1)..n {
-                let dqj = delta_q[j];
-                let hij = half * (hessian_row_major[i * n + j] + hessian_row_major[j * n + i]);
-                cross_gamma += hij * dqi * dqj;
-            }
-        }
+        let (delta_pnl, pure_gamma, cross_gamma) =
+            quadratic_taylor_kernel(grad, delta_q, |i, j| hessian_row_major[i * n + j]);
         let total = delta_pnl + pure_gamma + cross_gamma;
         if !total.all_lanes_finite() {
             return Err(PnlExplainError::NonFiniteValue("Taylor P&L output"));
@@ -1599,6 +1980,27 @@ fn build_attribution(
     })
 }
 
+fn evaluate_snapshot_npvs(
+    dag: &mut MultiCurvePortfolioDag,
+    trades: &[MultiCurveTrade],
+    snapshot: &MultiCurveMarketSnapshot,
+    include_trade_breakdown: bool,
+) -> Result<(f64, BTreeMap<usize, f64>), PnlExplainError> {
+    let summary = dag.evaluate_portfolio(trades, snapshot)?;
+    let mut by_trade = BTreeMap::new();
+    if include_trade_breakdown {
+        for t in trades {
+            let id = t.id();
+            let npv = dag
+                .cached_trade_valuation(id)
+                .ok_or(MultiCurvePortfolioError::CacheUnavailable)?
+                .npv;
+            by_trade.insert(id, npv);
+        }
+    }
+    Ok((summary.total_npv, by_trade))
+}
+
 /// Full-revaluation vs second-order Taylor P&L Explain engine integrating directly with
 /// [`MultiCurvePortfolioDag`] and [`MultiCurveMarketSnapshot`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -1735,64 +2137,27 @@ impl PnlExplainEngine {
             };
 
         // 2. Clean market-moved valuation at (t_0, m_1) in one parallel DAG evaluation.
-        let target_summary = dag.evaluate_portfolio(request.trades, request.target_snapshot)?;
-        let target_trade_npvs: BTreeMap<usize, f64> = if request.include_trade_breakdown {
-            request
-                .trades
-                .iter()
-                .map(|t| {
-                    let id = t.id();
-                    let npv = dag
-                        .cached_trade_valuation(id)
-                        .ok_or(MultiCurvePortfolioError::CacheUnavailable)?
-                        .npv;
-                    Ok((id, npv))
-                })
-                .collect::<Result<_, PnlExplainError>>()?
-        } else {
-            BTreeMap::new()
-        };
+        let (target_total_npv, target_trade_npvs) = evaluate_snapshot_npvs(
+            dag,
+            request.trades,
+            request.target_snapshot,
+            request.include_trade_breakdown,
+        )?;
 
-        // 3. Optional aged base valuation at (t_1, m_0) for theta & roll-down.
+        // 3–4. Optional aged base (t_1, m_0) and aged target (t_1, m_1) valuations.
         let trades_t1 = request.aged_trades.unwrap_or(request.trades);
+        let mut eval_optional_aged =
+            |snap: Option<&MultiCurveMarketSnapshot>| -> Result<_, PnlExplainError> {
+                snap.map(|s| {
+                    evaluate_snapshot_npvs(dag, trades_t1, s, request.include_trade_breakdown)
+                })
+                .transpose()
+                .map(|opt| opt.map_or((None, BTreeMap::new()), |(v, m)| (Some(v), m)))
+            };
         let (aged_base_total_npv, aged_base_trade_npvs) =
-            if let Some(aged_base) = request.aged_base_snapshot {
-                let summary = dag.evaluate_portfolio(trades_t1, aged_base)?;
-                let mut by_trade = BTreeMap::new();
-                if request.include_trade_breakdown {
-                    for t in trades_t1 {
-                        let id = t.id();
-                        let npv = dag
-                            .cached_trade_valuation(id)
-                            .ok_or(MultiCurvePortfolioError::CacheUnavailable)?
-                            .npv;
-                        by_trade.insert(id, npv);
-                    }
-                }
-                (Some(summary.total_npv), by_trade)
-            } else {
-                (None, BTreeMap::new())
-            };
-
-        // 4. Optional aged target valuation at (t_1, m_1) for full dirty P&L.
+            eval_optional_aged(request.aged_base_snapshot)?;
         let (aged_target_total_npv, aged_target_trade_npvs) =
-            if let Some(aged_target) = request.aged_target_snapshot {
-                let summary = dag.evaluate_portfolio(trades_t1, aged_target)?;
-                let mut by_trade = BTreeMap::new();
-                if request.include_trade_breakdown {
-                    for t in trades_t1 {
-                        let id = t.id();
-                        let npv = dag
-                            .cached_trade_valuation(id)
-                            .ok_or(MultiCurvePortfolioError::CacheUnavailable)?
-                            .npv;
-                        by_trade.insert(id, npv);
-                    }
-                }
-                (Some(summary.total_npv), by_trade)
-            } else {
-                (None, BTreeMap::new())
-            };
+            eval_optional_aged(request.aged_target_snapshot)?;
 
         let portfolio_cf: f64 = request
             .trades
@@ -1809,7 +2174,7 @@ impl PnlExplainEngine {
         let portfolio = build_attribution(
             &base_layout,
             base_total_npv,
-            target_summary.total_npv,
+            target_total_npv,
             aged_base_total_npv,
             aged_target_total_npv,
             portfolio_cf,
@@ -1884,26 +2249,10 @@ impl PnlExplainEngine {
             if dq.iter().any(|x| !x.is_finite()) {
                 return Err(PnlExplainError::NonFiniteValue("scenario factor shifts"));
             }
-            let mut delta_pnl = 0.0_f64;
-            let mut pure_gamma = 0.0_f64;
-            let mut cross_gamma = 0.0_f64;
-            for i in 0..n {
-                let dqi = dq[i];
-                if dqi == 0.0 {
-                    continue;
-                }
-                delta_pnl += base_summary.quote_deltas[i] * dqi;
-                pure_gamma += 0.5 * base_summary.quote_hessian[(i, i)] * dqi * dqi;
-                for j in (i + 1)..n {
-                    let dqj = dq[j];
-                    if dqj == 0.0 {
-                        continue;
-                    }
-                    let hij = 0.5
-                        * (base_summary.quote_hessian[(i, j)] + base_summary.quote_hessian[(j, i)]);
-                    cross_gamma += hij * dqi * dqj;
-                }
-            }
+            let (delta_pnl, pure_gamma, cross_gamma) =
+                quadratic_taylor_kernel(&base_summary.quote_deltas, dq, |i, j| {
+                    base_summary.quote_hessian[(i, j)]
+                });
             let second_order = pure_gamma + cross_gamma;
             let total = delta_pnl + second_order;
             if !total.is_finite() {

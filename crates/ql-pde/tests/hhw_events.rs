@@ -435,3 +435,185 @@ fn liquidation_exactly_at_cash_dividend_has_a_delta_kink() {
     assert_eq!(p.delta, -0.5);
     assert!(p.gamma.is_nan());
 }
+
+#[test]
+fn ikonen_toivanen_lcp_achieves_second_order_temporal_convergence_and_bounds() {
+    use ql_pde::{
+        HhwAmericanMethod, price_hhw_option_with_method, price_hhw_strike_strip_with_method,
+    };
+
+    let (r, q) = curves();
+    let m_3d = market();
+    let put = HhwOption {
+        strike: 100.,
+        expiry: 1.,
+        is_call: false,
+        exercise: American { from: 0. },
+        dividends: &[],
+    };
+    let euro_put = HhwOption {
+        exercise: European,
+        ..put
+    };
+
+    // 1. Fixed spatial mesh temporal refinement: verify O(dt^2) for Ikonen-Toivanen vs O(dt) for Projection.
+    let m_2d = HhwDynamics {
+        rate_vol: 0.,
+        ..m_3d
+    };
+    let ref_cfg = grid(61, 17, 1, 256);
+    let ref_it = price_hhw_option_with_method(
+        &m_2d,
+        &ref_cfg,
+        &put,
+        HhwAmericanMethod::IkonenToivanen,
+        &r,
+        &q,
+    )
+    .unwrap()
+    .price;
+    let mut errs_it = Vec::new();
+    let mut errs_proj = Vec::new();
+    for nt in [16, 32, 64] {
+        let c = grid(61, 17, 1, nt);
+        let p_it = price_hhw_option_with_method(
+            &m_2d,
+            &c,
+            &put,
+            HhwAmericanMethod::IkonenToivanen,
+            &r,
+            &q,
+        )
+        .unwrap()
+        .price;
+        let p_proj =
+            price_hhw_option_with_method(&m_2d, &c, &put, HhwAmericanMethod::Projection, &r, &q)
+                .unwrap()
+                .price;
+        errs_it.push((p_it - ref_it).abs());
+        errs_proj.push((p_proj - ref_it).abs());
+    }
+    // Second-order temporal convergence: halving dt cuts error by ~4x (order >= 1.7).
+    let ratio1 = errs_it[0] / errs_it[1];
+    let ratio2 = errs_it[1] / errs_it[2];
+    assert!(
+        ratio1 > 3.2 && ratio2 > 3.2,
+        "expected O(dt^2) ratios > 3.2, got {ratio1:.2}, {ratio2:.2}, errs_it={errs_it:?}, errs_proj={errs_proj:?}"
+    );
+    for (it_e, proj_e) in errs_it.iter().zip(&errs_proj) {
+        assert!(
+            it_e < proj_e,
+            "Ikonen-Toivanen error {it_e} should beat Projection {proj_e}"
+        );
+    }
+
+    // 2. Full 3D HHW temporal convergence and strike-strip obstacle/premium bounds.
+    let ref_3d = price_hhw_option_with_method(
+        &m_3d,
+        &grid(45, 13, 9, 256),
+        &put,
+        HhwAmericanMethod::IkonenToivanen,
+        &r,
+        &q,
+    )
+    .unwrap()
+    .price;
+    let mut errs_3d_it = Vec::new();
+    let mut errs_3d_proj = Vec::new();
+    for nt in [16, 32, 64] {
+        let p_it = price_hhw_option_with_method(
+            &m_3d,
+            &grid(45, 13, 9, nt),
+            &put,
+            HhwAmericanMethod::IkonenToivanen,
+            &r,
+            &q,
+        )
+        .unwrap()
+        .price;
+        let p_proj = price_hhw_option_with_method(
+            &m_3d,
+            &grid(45, 13, 9, nt),
+            &put,
+            HhwAmericanMethod::Projection,
+            &r,
+            &q,
+        )
+        .unwrap()
+        .price;
+        errs_3d_it.push((p_it - ref_3d).abs());
+        errs_3d_proj.push((p_proj - ref_3d).abs());
+    }
+    let r3d_1 = errs_3d_it[0] / errs_3d_it[1];
+    let r3d_2 = errs_3d_it[1] / errs_3d_it[2];
+    assert!(
+        r3d_1 > 2.6
+            && r3d_2 > 2.75
+            && r3d_2 > r3d_1
+            && errs_3d_it[0] * 4. < errs_3d_proj[0]
+            && errs_3d_it[2] * 5. < errs_3d_proj[2],
+        "3D HHW LCP temporal convergence: r1={r3d_1:.2}, r2={r3d_2:.2}, it={errs_3d_it:?}, proj={errs_3d_proj:?}"
+    );
+
+    let g = grid(61, 19, 11, 32);
+    let strikes = [60., 80., 95., 100., 115., 140., 200.];
+    let am_strip = price_hhw_strike_strip_with_method(
+        &m_3d,
+        &g,
+        &put,
+        &strikes,
+        HhwAmericanMethod::IkonenToivanen,
+        &r,
+        &q,
+    )
+    .unwrap();
+    let eu_strip = price_hhw_strike_strip(&m_3d, &g, &euro_put, &strikes, &r, &q).unwrap();
+    let df_r = (-0.05_f64).exp();
+    for ((&k, am), eu) in strikes.iter().zip(&am_strip).zip(&eu_strip) {
+        let intrinsic = (k - m_3d.spot).max(0.);
+        assert!(
+            am.price >= intrinsic,
+            "u < g at K={k}: {} < {intrinsic}",
+            am.price
+        );
+        assert!(
+            am.price + 1e-12 >= eu.price,
+            "American < European at K={k}: {} < {}",
+            am.price,
+            eu.price
+        );
+        // For r > 0, q = 0 (modest rate vol), early exercise premium is bounded by K(1 - df_r) + small rate-vol cushion.
+        assert!(
+            am.price <= eu.price + k * (1. - df_r) + 0.05 * k,
+            "American premium unexpectedly large at K={k}: am={}, eu={}",
+            am.price,
+            eu.price
+        );
+    }
+    // Strictly positive early-exercise premium for ATM/ITM puts.
+    assert!(am_strip[3].price > eu_strip[3].price + 0.1);
+    assert!(am_strip[4].price > eu_strip[4].price + 0.5);
+
+    // 3. Deterministic-rate call with q=0 has zero early-exercise premium; with q>0 has positive premium.
+    let call_am = HhwOption {
+        is_call: true,
+        ..put
+    };
+    let call_eu = HhwOption {
+        exercise: European,
+        ..call_am
+    };
+    let c_am = price_hhw_option(&m_2d, &g, &call_am, &r, &q).unwrap().price;
+    let c_eu = price_hhw_option(&m_2d, &g, &call_eu, &r, &q).unwrap().price;
+    assert!(c_am >= c_eu);
+    close(c_am, c_eu, 5e-4);
+
+    let q_pos = FlatForwardCurve::new(Date::EPOCH, 0.06);
+    let c_am_q = price_hhw_option(&m_2d, &g, &call_am, &r, &q_pos)
+        .unwrap()
+        .price;
+    let c_eu_q = price_hhw_option(&m_2d, &g, &call_eu, &r, &q_pos)
+        .unwrap()
+        .price;
+    assert!(c_am_q > c_eu_q + 0.1);
+}

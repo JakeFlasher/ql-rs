@@ -1,3 +1,5 @@
+#![feature(portable_simd)]
+
 pub mod sa_cva;
 #[doc(hidden)]
 pub use sa_cva as sa_cva_v16;
@@ -120,6 +122,9 @@ pub use cg_xva_sensi::*;
 
 pub mod cg_xva_checkpoint;
 pub use cg_xva_checkpoint::*;
+
+pub mod cg_xva_simd_aad;
+pub use cg_xva_simd_aad::*;
 
 pub mod dim_and_dynamic_credit_xva;
 pub use dim_and_dynamic_credit_xva::*;

@@ -73,6 +73,7 @@ pub(super) struct Operator<'a> {
     var_band: Vec<[f64; 2]>,
     rate_band: Vec<[f64; 2]>,
     mixed: Vec<[f64; 3]>,
+    rho_sr_rate_vol: f64,
     n: usize,
 }
 
@@ -135,6 +136,7 @@ impl<'a> Operator<'a> {
             var_band,
             rate_band,
             mixed,
+            rho_sr_rate_vol: m.rho_sr * m.rate_vol,
             n,
         })
     }
@@ -196,7 +198,10 @@ impl<'a> Operator<'a> {
         let mut p = 0;
         for (k, &z) in self.rows[2].iter().enumerate() {
             for (j, &v) in self.rows[1].iter().enumerate() {
-                let [xv, xz, vz] = self.mixed[j];
+                let [xv, mut xz, vz] = self.mixed[j];
+                if let Some(var) = rates.variance {
+                    xz = self.rho_sr_rate_vol * var.sqrt();
+                }
                 for (i, &x) in self.rows[0].iter().enumerate() {
                     out[p] += self.directional(1, u, p, [i, j, k], rates)
                         + self.directional(2, u, p, [i, j, k], rates);

@@ -131,7 +131,23 @@ fn dated_cum_and_ex_rights_cannot_reappear_after_their_event() {
         exercise: EquityExercise::American { from: day(0) },
         ..ob
     };
-    assert!(price(&m, &american, Available, Cum, &cfg(81, 50)).is_err());
+    assert_eq!(
+        price(&m, &american, Available, Cum, &cfg(81, 50))
+            .unwrap()
+            .price,
+        0.
+    );
+    assert!(price(&m, &american, Available, Ex, &cfg(81, 50)).is_err());
+    let american_ex = DatedEquityOption {
+        maturity_cash: Ex,
+        ..american
+    };
+    assert_eq!(
+        price(&m, &american_ex, Available, Ex, &cfg(81, 50))
+            .unwrap()
+            .price,
+        10.
+    );
 }
 
 #[test]
@@ -365,4 +381,180 @@ fn remote_cash_with_material_unlocked_terminal_option_retains_its_hedges() {
     close(r.price / 20209038992.63343, 1., 0.002);
     close(r.delta / 2.9044742667732136e-7, 1., 0.002);
     close(r.gamma / 3.764947583847341e-24, 1., 0.002);
+}
+
+#[test]
+fn continuous_dated_shout_converges_from_bermudan_and_respects_bounds_and_dividends() {
+    use ql_pde::{ShoutWindow, price_windowed_equity_shout};
+
+    let g = cfg(301, 240);
+
+    // 1. Zero-rate/zero-carry ATM call & put: compare against European, exact fixed-strike
+    //    lookback upper bound, and densifying Bermudan schedules.
+    let m0 = market(365, 0., 0., 0.09); // sigma = 0.30, T = 1
+    let s = 100.;
+    let sd = 0.3;
+    let d1 = 0.5 * sd;
+    // Exact zero-drift fixed-strike ATM lookback bounds:
+    // Call: E[(max S_t - S_0)+] = C_BS + S_0 * sd * (phi(d1) + d1 * Phi(d1))
+    // Put:  E[(S_0 - min S_t)+] = P_BS + S_0 * sd * (phi(d1) - d1 * Phi(-d1)) (actually by symmetry <= S_0 * 2 * (1 - ...) check exact):
+    // Exact put: P(min S_t <= y) = Phi(d2(S0,y)) + (S0/y) * Phi(d1(S0,y)) -> int_0^S0 = P_BS + S0*sd*(phi(-d1) + (-d1)*Phi(-d1))?
+    // Check: for y = S0 * exp(-a), a >= 0, P(min X_t <= -a) = Phi((-a + s^2/2)/s) + e^a * Phi((-a - s^2/2)/s).
+    // Integral_0^S0 P(min S_t <= y) dy = P_BS + S0 * int_0^inf Phi((-a - s^2/2)/s) da = P_BS + S0 * s * (phi(s/2) - (s/2)*Phi(-s/2)).
+    let bs_atm = s * (2. * ql_math::norm_cdf(d1) - 1.);
+    let lb_call = bs_atm + s * sd * (ql_math::norm_pdf(d1) + d1 * ql_math::norm_cdf(d1));
+    let lb_put = bs_atm + s * sd * (ql_math::norm_pdf(d1) - d1 * ql_math::norm_cdf(-d1));
+
+    for (is_call, lookback_ub) in [(true, lb_call), (false, lb_put)] {
+        let base_am = DatedEquityOption {
+            strike: 100.,
+            is_call,
+            exercise: EquityExercise::American { from: day(0) },
+            ..opt(&[], &[])
+        };
+        let euro = price(
+            &m0,
+            &DatedEquityOption {
+                exercise: EquityExercise::European,
+                ..base_am
+            },
+            Available,
+            Ex,
+            &g,
+        )
+        .unwrap();
+        let cont = price(&m0, &base_am, Available, Ex, &g).unwrap();
+        let win = price_windowed_equity_shout(
+            &m0,
+            &base_am,
+            Available,
+            ShoutWindow {
+                through: day(365),
+                opening_side: Ex,
+                closing_side: Ex,
+            },
+            &g,
+        )
+        .unwrap();
+        assert_eq!(cont, win);
+        assert!(cont.price > euro.price + 1.0);
+        assert!(
+            cont.price < lookback_ub,
+            "shout {} >= lookback {lookback_ub}",
+            cont.price
+        );
+
+        // Locked shout reduces identically to European.
+        for lock in [0., 7.5] {
+            let locked_am = price(&m0, &base_am, Locked(lock), Ex, &g).unwrap();
+            let locked_eu = price(
+                &m0,
+                &DatedEquityOption {
+                    exercise: EquityExercise::European,
+                    ..base_am
+                },
+                Locked(lock),
+                Ex,
+                &g,
+            )
+            .unwrap();
+            assert_eq!(locked_am, locked_eu);
+        }
+
+        // Densifying Bermudan schedules converge monotonically from below to continuous American shout.
+        let mut prev = euro.price;
+        let mut gap = f64::INFINITY;
+        for n in [2, 4, 8, 16, 32, 64] {
+            let dates: Vec<_> = (1..=n).map(|i| day((365 * i) / n)).collect();
+            let b = price(
+                &m0,
+                &DatedEquityOption {
+                    exercise: EquityExercise::Bermudan(&dates),
+                    ..base_am
+                },
+                Available,
+                Ex,
+                &g,
+            )
+            .unwrap()
+            .price;
+            assert!(
+                b >= prev - 1e-6 && b <= cont.price + 2e-3,
+                "non-monotone or above continuous (is_call={is_call}, n={n}): prev={prev}, b={b}, cont={}",
+                cont.price
+            );
+            prev = b;
+            gap = (cont.price - b).abs();
+        }
+        assert!(
+            gap < 0.25,
+            "64-date Bermudan did not approach continuous shout: gap={gap}"
+        );
+    }
+
+    // 2. Nonzero carry + discrete dividends: interior drop, boundary decision_side (Cum vs Ex),
+    //    delayed start, and monotonic Bermudan convergence.
+    let m = market(365, -0.05, -0.01, 0.09);
+    let divs = [(day(90), 4.), (day(182), 10.), (day(270), 4.)];
+    for is_call in [true, false] {
+        let base = DatedEquityOption {
+            strike: 95.,
+            is_call,
+            exercise: EquityExercise::American { from: day(90) },
+            ..opt(&[], &divs)
+        };
+        let cum_am = price(&m, &base, Available, Cum, &g).unwrap();
+        let ex_am = price(&m, &base, Available, Ex, &g).unwrap();
+        let eu = price(
+            &m,
+            &DatedEquityOption {
+                exercise: EquityExercise::European,
+                ..base
+            },
+            Available,
+            Cum,
+            &g,
+        )
+        .unwrap();
+        if is_call {
+            // Opening Cum at day(90) captures the day(90) dividend before drop, dominating Ex.
+            assert!(cum_am.price >= ex_am.price);
+        } else {
+            // For a put, opening Cum still admits Ex on day(90)+ since the window continues past day(90).
+            close(cum_am.price, ex_am.price, 1e-3);
+        }
+        assert!(cum_am.price > eu.price);
+        assert!(ex_am.price > eu.price);
+
+        // Densifying Bermudan over [day(90), day(365)] converges from below to continuous American.
+        let mut prev = eu.price;
+        for n in [2, 6, 18, 45] {
+            let mut dates: Vec<_> = (0..=n).map(|i| day(90 + ((365 - 90) * i) / n)).collect();
+            dates.sort_unstable();
+            dates.dedup();
+            let b = price(
+                &m,
+                &DatedEquityOption {
+                    exercise: EquityExercise::Bermudan(&dates),
+                    ..base
+                },
+                Available,
+                Cum,
+                &g,
+            )
+            .unwrap()
+            .price;
+            assert!(
+                b >= prev - 1e-5 && b <= cum_am.price + 5e-3,
+                "div shout convergence (is_call={is_call}, n={n}): prev={prev}, b={b}, am={}",
+                cum_am.price
+            );
+            prev = b;
+        }
+        assert!(
+            (cum_am.price - prev).abs() < 0.35,
+            "div Bermudan gap too large: cont={}, b={prev}",
+            cum_am.price
+        );
+    }
 }

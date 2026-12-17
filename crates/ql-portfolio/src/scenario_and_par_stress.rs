@@ -698,6 +698,22 @@ fn zero_rate_group_spec(
     }
 }
 
+#[inline]
+fn par_rate_to_market_quote(inst: &MultiCurveInstrument, par_rate: f64) -> f64 {
+    match inst {
+        MultiCurveInstrument::OvernightFuture { .. } => 100.0 * (1.0 - par_rate),
+        _ => par_rate,
+    }
+}
+
+#[inline]
+fn par_shift_to_market_quote_shift(inst: &MultiCurveInstrument, par_shift: f64) -> f64 {
+    match inst {
+        MultiCurveInstrument::OvernightFuture { .. } => -100.0 * par_shift,
+        _ => par_shift,
+    }
+}
+
 fn map_ir_inst(
     inst: &MultiCurveInstrument,
     curves: &[DiscountCurve<f64>],
@@ -760,7 +776,64 @@ fn map_ir_inst(
             *end,
             curve_day_counter.as_ref().unwrap_or(fixed_day_counter),
         ),
-        _ => return Err(inv("unsupported IR instrument")),
+        M::TenorBasis {
+            pillar_curve_idx,
+            curve_a,
+            curve_b,
+            disc_idx,
+            start,
+            end,
+            freq_a,
+            freq_b,
+            day_counter_a,
+            day_counter_b,
+            curve_day_counter,
+        } => (
+            ParCurveInstrument::TenorBasis {
+                curve_a: *curve_a,
+                curve_b: *curve_b,
+                disc_curve_idx: *disc_idx,
+                start: *start,
+                end: *end,
+                freq_a: *freq_a,
+                freq_b: *freq_b,
+                day_counter_a: day_counter_a.clone(),
+                day_counter_b: day_counter_b.clone(),
+                curve_day_counter: curve_day_counter.clone(),
+            },
+            *pillar_curve_idx,
+            *end,
+            curve_day_counter,
+        ),
+        M::OvernightFuture { curve_idx, helper } => (
+            ParCurveInstrument::overnight_future(*curve_idx, helper.clone()),
+            *curve_idx,
+            helper.latest_relevant_date(),
+            helper.curve_dc(),
+        ),
+        M::XccyBasisFloat {
+            pillar_curve_idx,
+            proj_curve_idx,
+            start,
+            end,
+            frequency,
+            accrual_dc,
+            curve_dc,
+        } => (
+            ParCurveInstrument::XccyBasisFloat {
+                disc_curve_idx: *pillar_curve_idx,
+                proj_curve_idx: *proj_curve_idx,
+                start: *start,
+                end: *end,
+                frequency: *frequency,
+                accrual_dc: accrual_dc.clone(),
+                curve_dc: curve_dc.clone(),
+            },
+            *pillar_curve_idx,
+            *end,
+            curve_dc,
+        ),
+        M::Custom { .. } => return Err(inv("unsupported IR instrument")),
     };
     let c = curves
         .get(ci)
@@ -1272,7 +1345,12 @@ impl ParStressScenarioConverter {
             )?;
             let name = g_spec.name.clone();
             zero_base.curve_groups[g_idx] = zero_rate_group_spec(&name, g_idx, &curves);
-            par_base.curve_groups[g_idx].quotes = converter.base_par_rates().to_vec();
+            par_base.curve_groups[g_idx].quotes = par_base.curve_groups[g_idx]
+                .instruments
+                .iter()
+                .zip(converter.base_par_rates())
+                .map(|(inst, &r)| par_rate_to_market_quote(inst, r))
+                .collect();
             par_base.curve_groups[g_idx].options = GlobalBootstrapOptions {
                 accuracy: 1e-14,
                 ..GlobalBootstrapOptions::default()
@@ -1608,7 +1686,11 @@ impl ParStressScenarioConverter {
                 .total_npv;
             let mut dq = vec![0.0; par_base.layout.total_factors];
             for (&g, c) in &conversion.ir_conversions {
-                dq[par_base.layout.curve_quote_range(g)].copy_from_slice(&c.par_shifts);
+                let range = par_base.layout.curve_quote_range(g);
+                let insts = &self.par_base_snapshot.curve_groups[g].instruments;
+                for ((dst, inst), &shift) in dq[range].iter_mut().zip(insts).zip(&c.par_shifts) {
+                    *dst = par_shift_to_market_quote_shift(inst, shift);
+                }
             }
             for (&fx_idx, &shift) in &conversion.fx_spot_shifts {
                 dq[par_base.layout.fx_spot_index(fx_idx)] = shift;

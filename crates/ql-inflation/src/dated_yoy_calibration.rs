@@ -28,7 +28,9 @@ pub struct DatedYoyQuoteSlice<'a, T: Real = f64> {
     /// Template strikes are replaced with each quoted strike. Coupon economics must be unchanged.
     pub trade: &'a DatedYoyCapFloor<T>,
     pub quotes: &'a [DatedYoyPremium<T>],
-    /// Optional extra market information about the *one new live fixing*, not the whole term's swap par.
+    /// Optional extra market information about the row's live fixing(s)
+    /// (the single new live fixing in `calibrate_dated_yoy`, or the annuity-weighted
+    /// live block forward in `calibrate_global_dated_yoy`), not the whole term's swap par.
     pub selected_forward: Option<T>,
 }
 /// Support of an integrable marginal law. A shifted-Black quote model also
@@ -490,6 +492,35 @@ pub fn calibrate_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
     vol_clock: &DayCounter,
     options: DatedYoyCalibrationOptions,
 ) -> R<DatedYoyCalibration<T>> {
+    calibrate_dated_yoy_impl(
+        market,
+        as_of,
+        history,
+        discount,
+        discount_clock,
+        dates,
+        model,
+        vol_base_date,
+        vol_clock,
+        options,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn calibrate_dated_yoy_impl<T: Real, D: YieldTermStructure<T> + ?Sized>(
+    market: &[DatedYoyQuoteSlice<'_, T>],
+    as_of: Date,
+    history: YoyHistory<'_>,
+    discount: &D,
+    discount_clock: &DayCounter,
+    dates: SwapValuationDates,
+    model: YoyVolModel<T>,
+    vol_base_date: Date,
+    vol_clock: &DayCounter,
+    options: DatedYoyCalibrationOptions,
+    distribute_multi_live: bool,
+) -> R<DatedYoyCalibration<T>> {
     TapeScope::rollback_on_err(|| {
         if market.is_empty()
             || !dates.valid(as_of, discount.reference_date())
@@ -583,7 +614,7 @@ pub fn calibrate_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
                 return Err(E::Numerical);
             }
             let mut shape_roundoff_pv = 0.;
-            if live.len() > 1 && m.selected_forward.is_some() {
+            if !distribute_multi_live && live.len() > 1 && m.selected_forward.is_some() {
                 return Err(E::InvalidInput);
             }
             if !live.is_empty() {
@@ -625,7 +656,7 @@ pub fn calibrate_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
                 let anchor = observed.or(m.selected_forward);
                 let (f, source) = if let Some(f) = anchor {
                     shape.at(f.val(), eps)?;
-                    if live.len() > 1 {
+                    if !distribute_multi_live && live.len() > 1 {
                         let band = if observed.is_some() {
                             YoyForwardBand {
                                 roundoff_pv: 0.,
@@ -670,7 +701,7 @@ pub fn calibrate_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
                                 .any(|x| x.has_nonzero_derivative_lanes())
                         })
                         || matches!(model,YoyVolModel::ShiftedBlack{shift} if shift.has_nonzero_derivative_lanes());
-                    if !tight || active || live.len() > 1 {
+                    if !tight || active || (!distribute_multi_live && live.len() > 1) {
                         let reason = if j + 1 < market.len() {
                             YoyIdentificationLimit::IncompletePrefix
                         } else if live.len() > 1 {
@@ -704,28 +735,29 @@ pub fn calibrate_dated_yoy<T: Real, D: YieldTermStructure<T> + ?Sized>(
                 if f.val() <= -1. {
                     return Err(E::InvalidInput);
                 }
-                let month = live[0];
-                let t = if month > vol_base_date {
-                    vol_clock.year_fraction(vol_base_date, month, None, None)
-                } else {
-                    0.
-                };
-                if !t.is_finite() || t < 0. {
-                    return Err(E::InvalidInput);
+                for &month in &live {
+                    let t = if month > vol_base_date {
+                        vol_clock.year_fraction(vol_base_date, month, None, None)
+                    } else {
+                        0.
+                    };
+                    if !t.is_finite() || t < 0. {
+                        return Err(E::InvalidInput);
+                    }
+                    let vols = fit
+                        .strikes
+                        .iter()
+                        .zip(&net)
+                        .map(|(&k, &p)| volatile(model, f, k, t, p, a, tol))
+                        .collect::<R<Vec<_>>>()?;
+                    fit.fixings.push(DatedYoyFixing {
+                        month,
+                        vol_observation: month,
+                        forward: f,
+                        source,
+                        vols,
+                    });
                 }
-                let vols = fit
-                    .strikes
-                    .iter()
-                    .zip(&net)
-                    .map(|(&k, &p)| volatile(model, f, k, t, p, a, tol))
-                    .collect::<R<Vec<_>>>()?;
-                fit.fixings.push(DatedYoyFixing {
-                    month,
-                    vol_observation: month,
-                    forward: f,
-                    source,
-                    vols,
-                });
                 floating = f.mul_add(a, floating);
             } else if m.selected_forward.is_some() {
                 return Err(E::InvalidInput);

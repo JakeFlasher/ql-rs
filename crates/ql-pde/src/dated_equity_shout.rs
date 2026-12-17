@@ -359,16 +359,18 @@ impl Escrow {
     }
 }
 
-/// Price the issued terminal cash floor with one available discrete right or
-/// a recorded lock. `decision_side` applies only at scheduled dates, not to
-/// the valuation quote or terminal fixing. A cum right today has expired
-/// at an ex-dividend snapshot; a material ex-side right after cum terminal
-/// settlement is invalid. Only the escrowed stock model is supported;
-/// American windows are not approximated by manufactured rights. Theta is not
-/// reported. At a deterministic kink delta averages the sides and gamma is NaN.
-/// Remote Bermudan cash uses conditional Gaussian transitions. If convex
-/// price/spot-risk envelopes cannot resolve it on the requested mesh, refine
-/// `nx`; no zero boundary or best-single-right substitute is returned.
+/// Price the issued terminal cash floor with one available shout right (European,
+/// discrete Bermudan, or continuous American from `from` through `maturity`) or
+/// a recorded lock. For Bermudan schedules `decision_side` applies at scheduled
+/// dates; for continuous American exercise it specifies the opening and closing
+/// dividend sides of `[from, maturity]` (interior dividends admit both one-sided
+/// limits). A cum right today has expired at an ex-dividend snapshot; a material
+/// ex-side right after cum terminal settlement is invalid. Only the escrowed
+/// stock model is supported. Theta is not reported. At a deterministic kink
+/// delta averages the sides and gamma is NaN. Remote Bermudan cash uses
+/// conditional Gaussian transitions. If convex price/spot-risk envelopes cannot
+/// resolve it on the requested mesh, refine `nx`; no zero boundary or
+/// best-single-right substitute is returned.
 pub fn price_dated_equity_shout(
     market: &DatedEquityMarket,
     o: &DatedEquityOption<'_>,
@@ -390,9 +392,17 @@ pub fn price_dated_equity_shout(
         EquityExercise::European => &[][..],
         EquityExercise::Bermudan(ds) => ds,
         EquityExercise::American { .. } => {
-            return Err(PdeError::InvalidParameters(
-                "continuous dated shout not supported",
-            ));
+            return price_windowed_equity_shout(
+                market,
+                o,
+                state,
+                ShoutWindow {
+                    through: o.maturity,
+                    opening_side: decision_side,
+                    closing_side: decision_side,
+                },
+                cfg,
+            );
         }
     };
     let book = Escrow::resolve(market, o, exercise)?;

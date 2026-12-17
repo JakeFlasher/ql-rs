@@ -32,7 +32,7 @@ These references connect mathematical topics to workspace modules. “Informs”
 
 ## PDE, Monte Carlo, COS, and RQMC
 
-1. [Haentjens & in ’t Hout, *ADI finite difference schemes for the Heston–Hull–White PDE* (2011 preprint; 2012 publication)](https://arxiv.org/abs/1111.4087) — The `ql-pde::hhw_fd` backward solver uses the three-direction Hundsdorfer–Verwer scheme on a log-spot, variance and centered-rate mesh. Its American method projects onto the payoff; it is not the multiplier-based scheme in [Haentjens & in ’t Hout (2013)](https://arxiv.org/abs/1309.0110).
+1. [Haentjens & in ’t Hout, *ADI finite difference schemes for the Heston–Hull–White PDE* (2011 preprint; 2012 publication)](https://arxiv.org/abs/1111.4087) and [Haentjens & in ’t Hout (2013)](https://arxiv.org/abs/1309.0110) — The `ql-pde::hhw_fd` backward solver uses the three-direction Hundsdorfer–Verwer scheme on a log-spot, variance and centered-rate mesh, defaulting to Ikonen–Toivanen operator-splitting LCP (`HhwAmericanMethod::IkonenToivanen`) for American exercise alongside explicit payoff projection (`HhwAmericanMethod::Projection`), plus European Heston control-variate prices and Greeks (`HhwControlledGreeks`).
 
 2. **Duering et al 2015 High Order ADI Stochastic Vol** — High-order compact mixed-derivative discretization informs ql-pde non-uniform stencils and cross terms.
 

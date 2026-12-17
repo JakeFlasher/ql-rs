@@ -732,11 +732,12 @@ struct SwapEnv<'a, T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStruc
 impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Sized>
     SwapEnv<'_, T, D, F>
 {
-    fn terms(&self, t_exp: f64, hw: Option<(T, T)>) -> Res<(Vec<HwTerm<T>>, T, T)> {
+    fn terms(&self, t_exp: f64, hw: Option<(T, T)>) -> Res<(Vec<HwTerm<T>>, T, T, T)> {
         use RpaUnderlyingCashflow::*;
         let sx = hw.map_or(T::zero(), |(a, s)| hw_sigma_x(a, s, t_exp));
         let sig = |tk: f64| hw.map_or(T::zero(), |(a, _)| hw_b(a, tk - t_exp) * sx);
-        let (mut terms, mut fpv, mut ann) = (Vec::new(), T::zero(), T::zero());
+        let (mut terms, mut fpv, mut ann, mut ann_s) =
+            (Vec::new(), T::zero(), T::zero(), T::zero());
         for leg in self.legs {
             let sgn = if leg.is_payer { -T::one() } else { T::one() };
             for cf in &leg.cashflows {
@@ -759,9 +760,11 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
                             Inv("invalid fixed swap coupon")
                         );
                         let c = sgn * n * r * af * dfp;
+                        let a_cf = n * af * dfp;
                         terms.push((tp, c, sig(tp)));
                         fpv += c;
-                        ann += n * af * dfp;
+                        ann += a_cf;
+                        ann_s -= sgn * a_cf;
                     }
                     FloatingCoupon {
                         accrual_start: s,
@@ -806,7 +809,7 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
                 }
             }
         }
-        Ok((coalesce_hw_terms(terms), fpv, ann))
+        Ok((coalesce_hw_terms(terms), fpv, ann, ann_s))
     }
 
     fn exercise_hw(
@@ -824,14 +827,14 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
             return Ok(T::zero());
         }
         if (naked && reb_zero) || (!naked && t_exp >= t_ex - 1e-12) {
-            let (mut t, _, _) = self.terms(if naked { t_ex } else { t_exp }, Some((a, sig)))?;
+            let (mut t, _, _, _) = self.terms(if naked { t_ex } else { t_exp }, Some((a, sig)))?;
             if naked {
                 t.iter_mut().for_each(|(_, c, _)| *c *= ls);
             }
             return eval_jamshidian_positive_part(&t);
         }
-        let (swap_t, _, _) = self.terms(t_exp, Some((a, sig)))?;
-        let (ex_t0, _, _) = self.terms(t_ex, Some((a, sig)))?;
+        let (swap_t, _, _, _) = self.terms(t_exp, Some((a, sig)))?;
+        let (ex_t0, _, _, _) = self.terms(t_ex, Some((a, sig)))?;
         let df_ex = checked_df(self.disc, t_ex)?;
         let (sxe, sxr) = (
             hw_sigma_x(a, sig, t_exp),
@@ -875,6 +878,139 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
             .try_fold(T::zero(), |acc, (&z, &w)| {
                 Ok(acc + eval_z1(z)?.max_val(T::zero()) * w)
             })
+    }
+
+    fn exercise_bachelier(&self, t_exp: f64, ex: RpaEuropeanExercise<T>, normal_vol: T) -> Res<T> {
+        let t_ex = yf(self.dc, self.as_of, ex.exercise_date);
+        let te = t_exp.max(0.0);
+        if t_exp >= t_ex - 1e-12 {
+            let (_, fpv, ann, _) = self.terms(te, None)?;
+            return Ok(bachelier_call_zero_strike(
+                fpv,
+                ann.abs() * normal_vol * te.sqrt(),
+            ));
+        }
+
+        let (_, fpv_exp, _, a1) = self.terms(te, None)?;
+        let (_, fpv_ex, _, a2) = self.terms(t_ex, None)?;
+        let reb_pv = ex.rebate * checked_df(self.disc, t_ex)?;
+        let ls = if ex.is_long { T::one() } else { -T::one() };
+        let ls_f = if ex.is_long { 1.0 } else { -1.0 };
+
+        let s1 = normal_vol * te.sqrt();
+        let s2 = normal_vol * (t_ex - te).max(0.0).sqrt();
+        let (a1_s1, a2_s1, std2) = (a1 * s1, a2 * s1, a2.abs() * s2);
+
+        if normal_vol.val() == 0.0 || te <= 0.0 || (a1_s1.val() == 0.0 && a2_s1.val() == 0.0) {
+            let opt = bachelier_call_zero_strike(-ls * fpv_ex + reb_pv, std2);
+            return Ok((fpv_exp + ls * opt).max_val(T::zero()));
+        }
+        if std2.val() <= 0.0 || a2_s1.val() == 0.0 {
+            let opt = bachelier_call_zero_strike(-ls * fpv_ex + reb_pv, std2);
+            return Ok(bachelier_call_zero_strike(fpv_exp + ls * opt, a1_s1.abs()));
+        }
+
+        let eval_h = |z: T| -> T {
+            let sv = fpv_exp + a1_s1 * z;
+            let cm = -ls * (fpv_ex + a2_s1 * z) + reb_pv;
+            sv + ls * bachelier_call_zero_strike(cm, std2)
+        };
+        let eval_h_derivs = |z: T| -> (T, f64) {
+            let d = (-ls * (fpv_ex + a2_s1 * z) + reb_pv) / std2;
+            let dv = d.val();
+            let (cdf, pdf_f) = if dv > 38.0 {
+                (T::one(), 0.0)
+            } else if dv < -38.0 {
+                (T::zero(), 0.0)
+            } else {
+                (d.norm_cdf(), d.norm_pdf().val())
+            };
+            let hp = a1_s1 - a2_s1 * cdf;
+            let hpp = ls_f * (a2_s1.val() * a2_s1.val() / std2.val()) * pdf_f;
+            (hp, hpp)
+        };
+
+        let (fpv1_v, fpv2_v, reb_v) = (fpv_exp.val(), fpv_ex.val(), reb_pv.val());
+        let (a1s1_v, a2s1_v, std2_v) = (a1_s1.val(), a2_s1.val(), std2.val());
+        let h_f64 = |z: f64| -> f64 {
+            let sv = fpv1_v + a1s1_v * z;
+            let cm = -ls_f * (fpv2_v + a2s1_v * z) + reb_v;
+            sv + ls_f * bachelier_call_zero_strike(cm, std2_v)
+        };
+        let hp_f64 = |z: f64| -> f64 {
+            let d = (-ls_f * (fpv2_v + a2s1_v * z) + reb_v) / std2_v;
+            let cdf = if d > 38.0 {
+                1.0
+            } else if d < -38.0 {
+                0.0
+            } else {
+                d.norm_cdf()
+            };
+            a1s1_v - a2s1_v * cdf
+        };
+
+        let z_max = 9.0_f64;
+        let mut brackets: Vec<(f64, f64)> = Vec::with_capacity(2);
+        if hp_f64(-z_max) * hp_f64(z_max) < 0.0 {
+            let z_ext =
+                brent_solve(hp_f64, -z_max, z_max, 1e-13, 200).map_err(|e| Solv(e.to_string()))?;
+            brackets.push((-z_max, z_ext));
+            brackets.push((z_ext, z_max));
+        } else {
+            brackets.push((-z_max, z_max));
+        }
+
+        let mut knots: Vec<(f64, T)> = Vec::with_capacity(4);
+        knots.push((-z_max, T::from_f64(-z_max)));
+        for &(l, r) in &brackets {
+            let (hl, hr) = (h_f64(l), h_f64(r));
+            if (hl > 0.0 && hr < 0.0) || (hl < 0.0 && hr > 0.0) {
+                let zs = brent_solve(h_f64, l, r, 1e-14, 200).map_err(|e| Solv(e.to_string()))?;
+                let zc = T::from_f64(zs);
+                let (hp, hpp) = eval_h_derivs(zc);
+                let zt = try_ift_lift_1d(zs, eval_h, hp, hpp).unwrap_or(zc);
+                knots.push((zs, zt));
+            }
+        }
+        knots.push((z_max, T::from_f64(z_max)));
+
+        let gl = gauss_legendre(32);
+        let z_opt = (ls_f * reb_v - fpv2_v) / a2s1_v;
+        let w_opt = (std2_v / a2s1_v.abs()).abs();
+        let mut opt_splits = [z_opt - 4.0 * w_opt, z_opt, z_opt + 4.0 * w_opt];
+        opt_splits.sort_by(f64::total_cmp);
+
+        let mut total = T::zero();
+        for seg in knots.windows(2) {
+            let ((a_f, a_t), (b_f, b_t)) = (seg[0], seg[1]);
+            let span = b_f - a_f;
+            if span <= 1e-14 {
+                continue;
+            }
+            if h_f64(a_f + 0.5 * span) <= 0.0 && h_f64(a_f + 0.25 * span) <= 0.0 {
+                continue;
+            }
+            let mut panels: Vec<T> = Vec::with_capacity(5);
+            panels.push(a_t);
+            let mut prev_f = a_f;
+            for m in opt_splits {
+                if m.is_finite() && m > prev_f + 1e-9 && m < b_f - 1e-9 {
+                    panels.push(T::from_f64(m));
+                    prev_f = m;
+                }
+            }
+            panels.push(b_t);
+
+            for p in panels.windows(2) {
+                let (half, mid) = ((p[1] - p[0]) * 0.5, (p[0] + p[1]) * 0.5);
+                for (&xi, &wi) in gl.nodes().iter().zip(gl.weights()) {
+                    let z = mid + half * xi;
+                    let phi = (-z * z * 0.5).exp() * INV_SQRT_2PI;
+                    total += eval_h(z) * phi * half * wi;
+                }
+            }
+        }
+        Ok(total)
     }
 }
 
@@ -949,32 +1085,26 @@ where
                         None => eval_jamshidian_positive_part(&env.terms(t_exp, Some((a, v)))?.0)?,
                     },
                     RpaModel::BachelierNormal { normal_vol } => {
-                        let (te, reb_pv, skip) = match (rpa.naked_option, rpa.exercise) {
+                        match (rpa.naked_option, rpa.exercise) {
+                            (false, Some(ex)) => env.exercise_bachelier(t_exp, ex, normal_vol)?,
                             (true, Some(ex)) => {
                                 let t = yf(dc, as_of, ex.exercise_date);
-                                let skip = t_exp > t + 1e-12 || t <= 0.0 || !ex.is_long;
-                                let r_pv = if skip {
+                                if t_exp > t + 1e-12 || t <= 0.0 || !ex.is_long {
                                     T::zero()
                                 } else {
-                                    ex.rebate * checked_df(discount, t)?
-                                };
-                                (t, r_pv, skip)
+                                    let reb_pv = ex.rebate * checked_df(discount, t)?;
+                                    let (_, fpv, ann, _) = env.terms(t, None)?;
+                                    bachelier_call_zero_strike(
+                                        fpv + reb_pv,
+                                        ann.abs() * normal_vol * t.sqrt(),
+                                    )
+                                }
                             }
-                            (false, Some(_)) => {
-                                return Err(Inv(
-                                    "BachelierNormal RPA does not support callable underlying",
-                                ));
+                            _ => {
+                                let te = t_exp.max(0.0);
+                                let (_, fpv, ann, _) = env.terms(te, None)?;
+                                bachelier_call_zero_strike(fpv, ann.abs() * normal_vol * te.sqrt())
                             }
-                            _ => (t_exp.max(0.0), T::zero(), false),
-                        };
-                        if skip {
-                            T::zero()
-                        } else {
-                            let (_, fpv, ann) = env.terms(te, None)?;
-                            bachelier_call_zero_strike(
-                                fpv + reb_pv,
-                                ann.abs() * normal_vol * te.sqrt(),
-                            )
                         }
                     }
                 }

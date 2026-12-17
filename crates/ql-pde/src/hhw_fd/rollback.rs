@@ -33,6 +33,8 @@ impl Workspace {
     }
 
     /// One physical time step; Douglas (theta=1) for damping or HV otherwise.
+    /// When `lambda` is supplied, adds the frozen Ikonen–Toivanen Lagrange
+    /// multiplier source term to the PDE generator over the interval.
     pub(super) fn step(
         &mut self,
         op: &Operator<'_>,
@@ -40,6 +42,7 @@ impl Workspace {
         dt: f64,
         rates: Rates,
         damped: bool,
+        lambda: Option<&[f64]>,
     ) -> Result<(), PdeError> {
         let Self {
             p,
@@ -48,12 +51,22 @@ impl Workspace {
             scratch,
         } = self;
         let n = op.len();
-        if n != u.len() || n != p.len() || !(dt > 0. && dt.is_finite()) {
+        if n != u.len()
+            || n != p.len()
+            || lambda.is_some_and(|l| l.len() != n)
+            || !(dt > 0. && dt.is_finite())
+        {
             return Err(PdeError::InvalidGrid);
         }
         op.apply(u, rates, p);
-        for x in p.iter_mut() {
-            *x *= dt;
+        if let Some(lam) = lambda {
+            for (x, &l) in p.iter_mut().zip(lam) {
+                *x = (*x + l) * dt;
+            }
+        } else {
+            for x in p.iter_mut() {
+                *x *= dt;
+            }
         }
         if damped {
             sweep(op, dt, rates, p, scratch)?;

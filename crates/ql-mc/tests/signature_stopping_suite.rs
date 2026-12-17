@@ -690,8 +690,13 @@ fn signature_stopping_input_validation_guards() {
         Err(SignatureStoppingError::InvalidTruncationLevel(0))
     ));
     assert!(matches!(
-        signature_dimension(2, 5),
-        Err(SignatureStoppingError::InvalidTruncationLevel(5))
+        signature_dimension(2, MAX_SIGNATURE_LEVEL + 1),
+        Err(SignatureStoppingError::InvalidTruncationLevel(lvl)) if lvl == MAX_SIGNATURE_LEVEL + 1
+    ));
+    assert!(signature_dimension(10, 20).is_err());
+    assert!(matches!(
+        signature_dimension(10, 6),
+        Err(SignatureStoppingError::InvalidInput(_))
     ));
     assert!(matches!(
         signature_dimension(1, 2),
@@ -996,4 +1001,325 @@ fn signature_bermudan_weak_duality_scale_invariance_and_dual_ad() {
         assert!((adj.gradient(r_tv) - d_env.d[1]).abs() < 1e-10);
         assert!((adj.gradient(v_tv) - d_env.d[2]).abs() < 1e-10);
     }
+}
+
+fn word_flat_index(channels: usize, word: &[usize]) -> usize {
+    let mut offset = 0usize;
+    let mut pow_c = 1usize;
+    for _ in 0..word.len() {
+        offset += pow_c;
+        pow_c *= channels;
+    }
+    let mut rel = 0usize;
+    for &ch in word {
+        rel = rel * channels + ch;
+    }
+    offset + rel
+}
+
+fn shuffle_words(u: &[usize], v: &[usize]) -> Vec<Vec<usize>> {
+    if u.is_empty() {
+        return vec![v.to_vec()];
+    }
+    if v.is_empty() {
+        return vec![u.to_vec()];
+    }
+    let mut out = Vec::new();
+    for mut tail in shuffle_words(&u[1..], v) {
+        let mut w = Vec::with_capacity(1 + tail.len());
+        w.push(u[0]);
+        w.append(&mut tail);
+        out.push(w);
+    }
+    for mut tail in shuffle_words(u, &v[1..]) {
+        let mut w = Vec::with_capacity(1 + tail.len());
+        w.push(v[0]);
+        w.append(&mut tail);
+        out.push(w);
+    }
+    out
+}
+
+#[test]
+fn higher_order_signatures_n5_n6_chen_scaling_polynomial_and_stopping() {
+    // 1. Exact tensor & Witt Lyndon log-signature dimensions for N = 5, 6, 7.
+    let expected_c2_sig = [(5, 63usize), (6, 127), (7, 255)];
+    let expected_c2_log = [(5, 14usize), (6, 23), (7, 41)];
+    for (&(lvl, exp_sig), &(_, exp_log)) in expected_c2_sig.iter().zip(&expected_c2_log) {
+        assert_eq!(signature_dimension(2, lvl).unwrap(), exp_sig);
+        assert_eq!(log_signature_dimension(2, lvl).unwrap(), exp_log);
+        assert_eq!(LyndonBasis::new(2, lvl).unwrap().dimension(), exp_log);
+    }
+    let expected_c3_sig = [(5, 364usize), (6, 1093), (7, 3280)];
+    let expected_c3_log = [(5, 80usize), (6, 196), (7, 508)];
+    for (&(lvl, exp_sig), &(_, exp_log)) in expected_c3_sig.iter().zip(&expected_c3_log) {
+        assert_eq!(signature_dimension(3, lvl).unwrap(), exp_sig);
+        assert_eq!(log_signature_dimension(3, lvl).unwrap(), exp_log);
+        assert_eq!(LyndonBasis::new(3, lvl).unwrap().dimension(), exp_log);
+    }
+    assert_eq!(signature_dimension(4, 5).unwrap(), 1365);
+    assert_eq!(signature_dimension(4, 6).unwrap(), 5461);
+
+    // 2. Chen's identity, time-reversal inverse, scaling homogeneity, shuffle product,
+    //    and Lyndon Lie roundtrip at N = 5 and N = 6 for a 3-channel path.
+    let path_x = vec![
+        vec![0.0, 1.0, -0.5],
+        vec![0.25, 1.35, -0.15],
+        vec![0.55, 0.90, 0.40],
+        vec![0.80, 1.60, 0.10],
+    ];
+    let path_y = vec![
+        vec![0.80, 1.60, 0.10],
+        vec![1.05, 1.20, -0.35],
+        vec![1.40, 2.05, 0.55],
+        vec![1.75, 1.75, 0.25],
+    ];
+    let mut path_xy = path_x.clone();
+    path_xy.extend_from_slice(&path_y[1..]);
+    let mut path_x_rev = path_x.clone();
+    path_x_rev.reverse();
+
+    let lambda = 1.35_f64;
+    let path_xy_scaled: Vec<Vec<f64>> = path_xy
+        .iter()
+        .map(|pt| pt.iter().map(|&v| v * lambda).collect())
+        .collect();
+
+    for level in [5usize, 6usize] {
+        let sig_x = compute_path_signatures(&path_x, level)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let sig_y = compute_path_signatures(&path_y, level)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let sig_xy = compute_path_signatures(&path_xy, level)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let prod_xy = tensor_product_truncated(&sig_x, &sig_y, 3, level).unwrap();
+        assert_eq!(sig_xy.len(), signature_dimension(3, level).unwrap());
+        for (idx, (&a, &b)) in sig_xy.iter().zip(&prod_xy).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-12,
+                "N={level} Chen mismatch at {idx}: {a} vs {b}"
+            );
+        }
+
+        // Time-reversal inverse: S(X) \otimes S(\overleftarrow{X}) = 1.
+        let sig_x_rev = compute_path_signatures(&path_x_rev, level)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let inv_check = tensor_product_truncated(&sig_x, &sig_x_rev, 3, level).unwrap();
+        let id = identity_signature(3, level).unwrap();
+        for (idx, (&a, &b)) in inv_check.iter().zip(&id).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-12,
+                "N={level} inverse mismatch at {idx}: {a} vs {b}"
+            );
+        }
+
+        // Scaling homogeneity: level-m coordinates scale by lambda^m.
+        let sig_scaled = compute_path_signatures(&path_xy_scaled, level)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut cursor = 0usize;
+        let mut pow_c = 1usize;
+        for m in 0..=level {
+            let scale_m = lambda.powi(m as i32);
+            for offset in 0..pow_c {
+                let idx = cursor + offset;
+                assert!(
+                    (sig_scaled[idx] - sig_xy[idx] * scale_m).abs()
+                        < 1e-11 * (1.0 + sig_scaled[idx].abs()),
+                    "N={level} level-{m} scaling mismatch at {idx}: {} vs {}",
+                    sig_scaled[idx],
+                    sig_xy[idx] * scale_m
+                );
+            }
+            cursor += pow_c;
+            pow_c *= 3;
+        }
+
+        // Exact shuffle product identities reaching levels 5 and 6.
+        let check_shuffle = |u: &[usize], v: &[usize]| {
+            let lhs = sig_xy[word_flat_index(3, u)] * sig_xy[word_flat_index(3, v)];
+            let rhs: f64 = shuffle_words(u, v)
+                .iter()
+                .map(|w| sig_xy[word_flat_index(3, w)])
+                .sum();
+            assert!(
+                (lhs - rhs).abs() < 1e-12 * (1.0 + lhs.abs()),
+                "N={level} shuffle ({u:?} sh {v:?}) mismatch: lhs={lhs} vs rhs={rhs}"
+            );
+        };
+        check_shuffle(&[0, 1], &[1, 2, 0]); // level 5
+        if level >= 6 {
+            check_shuffle(&[0, 1, 2], &[2, 1, 0]); // level 6
+        }
+
+        // Lyndon Lie-algebra log-signature extraction, reconstruction, and exp(log(S)) == S.
+        let basis = LyndonBasis::new(3, level).unwrap();
+        let coords = basis.extract(&sig_xy).unwrap();
+        assert_eq!(coords.len(), log_signature_dimension(3, level).unwrap());
+        let log_direct = tensor_log_truncated(&sig_xy, 3, level).unwrap();
+        let log_recon = basis.reconstruct_lie_tensor(&coords).unwrap();
+        for (idx, (&a, &b)) in log_direct.iter().zip(&log_recon).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-12 * (1.0 + a.abs()),
+                "N={level} Lyndon reconstruction mismatch at {idx}: {a} vs {b}"
+            );
+        }
+        let exp_log = tensor_exp_truncated(&log_recon, 3, level).unwrap();
+        for (idx, (&a, &b)) in sig_xy.iter().zip(&exp_log).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-11 * (1.0 + a.abs()),
+                "N={level} exp(log(S)) mismatch at {idx}: {a} vs {b}"
+            );
+        }
+    }
+
+    // 3. Exact polynomial iterated integrals for X(t) = (t, t^2) on [0, 1] at levels 5 and 6.
+    let n_grid = 2_000usize;
+    let poly_path: Vec<Vec<f64>> = (0..=n_grid)
+        .map(|k| {
+            let t = (k as f64) / (n_grid as f64);
+            vec![t, t * t]
+        })
+        .collect();
+    let poly_sig = compute_path_signatures(&poly_path, 6)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let poly_checks: &[(&[usize], f64, f64)] = &[
+        (&[0, 0, 0, 0, 0], 1.0 / 120.0, 1e-13),
+        (&[1, 1, 1, 1, 1], 1.0 / 120.0, 1e-13),
+        (&[0, 0, 0, 0, 1], 1.0 / 72.0, 5e-6),
+        (&[1, 0, 0, 0, 0], 1.0 / 360.0, 5e-6),
+        (&[0, 1, 0, 1, 0], 1.0 / 126.0, 5e-6),
+        (&[0, 0, 0, 0, 0, 0], 1.0 / 720.0, 1e-13),
+        (&[0, 0, 0, 0, 0, 1], 1.0 / 420.0, 5e-6),
+        (&[0, 1, 0, 1, 0, 1], 1.0 / 567.0, 5e-6),
+        (&[1, 1, 0, 0, 1, 0], 1.0 / 2160.0, 5e-6),
+    ];
+    for &(word, expected, tol) in poly_checks {
+        let actual = poly_sig[word_flat_index(2, word)];
+        assert!(
+            (actual - expected).abs() < tol,
+            "poly integral S^{word:?}: actual={actual:.12e} vs expected={expected:.12e}"
+        );
+    }
+
+    // 4. Optimal stopping with truncation_level = 5 (both TruncatedSignature and TruncatedLogSignature)
+    //    on rough fBm H = 0.2, plus Real-generic Dual<2>/TapeVar Bermudan AD at N = 5.
+    let fbm_train = simulate_fbm_cholesky(0.2, 24, 1.0, 2_048, true, 5_501).unwrap();
+    let fbm_eval = simulate_fbm_cholesky(0.2, 24, 1.0, 2_048, true, 5_502).unwrap();
+
+    for (basis_kind, expected_dim) in [
+        (SignatureBasisKind::TruncatedSignature, 63usize),
+        (SignatureBasisKind::TruncatedLogSignature, 15usize),
+    ] {
+        let primal_cfg = SignaturePrimalConfig {
+            basis_kind,
+            truncation_level: 5,
+            augmentation: StateAugmentationMode::TimeState,
+            itm_only: false,
+            allow_exercise_at_zero: true,
+            discount_rate: 0.0,
+            ridge_lambda: 1e-3,
+        };
+        let dual_cfg = SignatureDualConfig {
+            basis_kind,
+            truncation_level: 5,
+            augmentation: StateAugmentationMode::TimeState,
+            discount_rate: 0.0,
+            allow_exercise_at_zero: true,
+            dual_lambda: 1e-4,
+            lse_temperatures: vec![0.1, 0.02, 0.005],
+            max_iters_per_stage: 50,
+        };
+        let rep = solve_signature_primal_dual_bounds(
+            &fbm_train,
+            &fbm_eval,
+            &primal_cfg,
+            &dual_cfg,
+            |_step, _t, x| x[0],
+        )
+        .unwrap();
+        assert_eq!(rep.primal.feature_dimension, expected_dim);
+        assert!(
+            rep.lower_bound > 0.45,
+            "N=5 {basis_kind:?} primal lower bound too low: {}",
+            rep.lower_bound
+        );
+        assert!(rep.max_martingale_drift_abs < 8e-3);
+        let se = rep.lower_se.hypot(rep.upper_se);
+        assert!(
+            rep.lower_bound <= rep.upper_bound + 2.5 * se,
+            "N=5 {basis_kind:?} primal-dual ordering violated: L={} U={} se={se}",
+            rep.lower_bound,
+            rep.upper_bound
+        );
+    }
+
+    // Real-generic Bermudan AD at N = 5 exercises step_signature_level_rec with Dual<2> and TapeVar.
+    let (s0, v0) = (100.0, 0.22);
+    let dual_spec = SignatureBermudanSpec {
+        spot: Dual::<2>::variable(s0, 0),
+        strike: Dual::<2>::from_f64(100.0),
+        rate: Dual::<2>::from_f64(0.05),
+        dividend: Dual::<2>::from_f64(0.0),
+        vol: Dual::<2>::variable(v0, 1),
+        maturity: Dual::<2>::from_f64(1.0),
+        is_call: false,
+        n_steps: 6,
+        n_train_paths: 512,
+        n_eval_paths: 512,
+        antithetic: true,
+        seed: 5_005,
+        basis_kind: SignatureBasisKind::TruncatedLogSignature,
+        truncation_level: 5,
+        augmentation: StateAugmentationMode::TimeState,
+        ridge_lambda: 1e-3,
+        compute_dual: true,
+        dual_lambda: 1e-4,
+        dual_smooth_tau: 0.4,
+        payoff_smoothing_width: 0.5,
+    };
+    let dual_res = price_signature_bermudan_option(&dual_spec).unwrap();
+    let d_env = dual_res.dual_smooth_value.unwrap();
+
+    let guard = TapeScope::guard();
+    let (s_tv, v_tv) = TapeScope::with_active(|t| (t.input(s0), t.input(v0)));
+    let tv_spec = SignatureBermudanSpec {
+        spot: s_tv,
+        strike: TapeVar::from_f64(100.0),
+        rate: TapeVar::from_f64(0.05),
+        dividend: TapeVar::from_f64(0.0),
+        vol: v_tv,
+        maturity: TapeVar::from_f64(1.0),
+        is_call: false,
+        n_steps: 6,
+        n_train_paths: 512,
+        n_eval_paths: 512,
+        antithetic: true,
+        seed: 5_005,
+        basis_kind: SignatureBasisKind::TruncatedLogSignature,
+        truncation_level: 5,
+        augmentation: StateAugmentationMode::TimeState,
+        ridge_lambda: 1e-3,
+        compute_dual: true,
+        dual_lambda: 1e-4,
+        dual_smooth_tau: 0.4,
+        payoff_smoothing_width: 0.5,
+    };
+    let tv_res = price_signature_bermudan_option(&tv_spec).unwrap();
+    let tape = guard.stop().expect("active ArenaTape");
+    let adj = tape.gradient_from(tv_res.dual_smooth_value.unwrap());
+    assert!((tv_res.dual_smooth_value.unwrap().val() - d_env.val).abs() < 1e-12);
+    assert!((adj.gradient(s_tv) - d_env.d[0]).abs() < 1e-10);
+    assert!((adj.gradient(v_tv) - d_env.d[1]).abs() < 1e-10);
 }

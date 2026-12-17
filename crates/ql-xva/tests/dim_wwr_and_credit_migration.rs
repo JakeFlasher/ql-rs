@@ -1,4 +1,4 @@
-use ql_ad::{Dual, Real, TapeScope, TapeVar};
+use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
 use ql_curves::FlatForwardCurve;
 use ql_math::{PhiloxRng, cir_riccati, inv_norm_cdf_f64};
 use ql_models::HullWhite1F;
@@ -1679,4 +1679,516 @@ fn red_team_constant_t0_regressor_unilateral_dva_and_probit_invariants() {
     ])
     .unwrap();
     assert_eq!(th[0][0], f64::INFINITY);
+}
+
+#[test]
+fn test_credit_migration_generic_real_dual_tapevar_and_rollback() {
+    // 4-rating transition matrix with ||P - I||_inf = 0.28 > 0.25 so ContinuousGenerator exercises
+    // matrix square root + exact Sylvester IFT lift + matrix exponential + ordered probit inv_norm_cdf.
+    let p_def0 = 0.012_f64;
+    let p_down0 = 0.082_f64;
+    let horizon0 = 2.0_f64;
+    let spread_val0 = 91.5_f64; // rating-2 MTM horizon value (spread sensitivity)
+    let lgd0 = 0.58_f64; // default recovery = (1 - lgd) * notional
+    let exposure0 = 100.0_f64; // base notional / current exposure
+
+    let build_and_eval =
+        |p_def: f64, p_down: f64, horizon: f64, spread_val: f64, lgd: f64, exposure: f64| {
+            let p_stay = 1.0 - 0.040 - p_down - p_def;
+            let trans = vec![
+                vec![0.910, 0.075, 0.013, 0.002],
+                vec![0.040, p_stay, p_down, p_def],
+                vec![0.005, 0.055, 0.860, 0.080],
+                vec![0.000, 0.000, 0.000, 1.000],
+            ];
+            let obligors: Vec<CreditMigrationObligor<f64>> = (0..6)
+                .map(|i| {
+                    let scale = 1.0 + 0.07 * (i as f64);
+                    let not = exposure * scale;
+                    CreditMigrationObligor {
+                        name: format!("OBL_{i}"),
+                        initial_rating: if i < 4 { 1 } else { 2 },
+                        current_value: not,
+                        state_horizon_values: vec![
+                            not * 1.035,
+                            not * 1.010,
+                            spread_val * scale,
+                            not * (1.0 - lgd),
+                        ],
+                    }
+                })
+                .collect();
+            let calc = CreditMigrationCalculator::new(CreditMigrationConfig {
+                transition_matrix: trans,
+                horizon_scaling: TransitionHorizonScaling::ContinuousGenerator {
+                    horizon_years: horizon,
+                },
+                copula: CreditCopulaSpec::homogeneous_single_factor(6, 0.25).unwrap(),
+                confidence: 0.95,
+                n_paths: 512,
+                seed: 2_026_777,
+                antithetic: true,
+            })
+            .unwrap();
+            calc.evaluate(&obligors).unwrap()
+        };
+
+    // 1. Forward-mode Dual<6>:
+    // lanes: [0]=p_def, [1]=p_down, [2]=horizon, [3]=spread_val, [4]=lgd, [5]=exposure
+    let d_pdef = Dual::<6>::variable(p_def0, 0);
+    let d_pdown = Dual::<6>::variable(p_down0, 1);
+    let d_hor = Dual::<6>::variable(horizon0, 2);
+    let d_sp = Dual::<6>::variable(spread_val0, 3);
+    let d_lgd = Dual::<6>::variable(lgd0, 4);
+    let d_exp = Dual::<6>::variable(exposure0, 5);
+    let d_stay = Dual::one() - 0.040 - d_pdown - d_pdef;
+    let trans_d = vec![
+        vec![
+            Dual::from_f64(0.910),
+            Dual::from_f64(0.075),
+            Dual::from_f64(0.013),
+            Dual::from_f64(0.002),
+        ],
+        vec![Dual::from_f64(0.040), d_stay, d_pdown, d_pdef],
+        vec![
+            Dual::from_f64(0.005),
+            Dual::from_f64(0.055),
+            Dual::from_f64(0.860),
+            Dual::from_f64(0.080),
+        ],
+        vec![Dual::zero(), Dual::zero(), Dual::zero(), Dual::one()],
+    ];
+    let obligors_d: Vec<CreditMigrationObligor<Dual<6>>> = (0..6)
+        .map(|i| {
+            let scale = 1.0 + 0.07 * (i as f64);
+            let not = d_exp * scale;
+            CreditMigrationObligor {
+                name: format!("OBL_{i}"),
+                initial_rating: if i < 4 { 1 } else { 2 },
+                current_value: not,
+                state_horizon_values: vec![
+                    not * 1.035,
+                    not * 1.010,
+                    d_sp * scale,
+                    not * (Dual::one() - d_lgd),
+                ],
+            }
+        })
+        .collect();
+    let calc_d = CreditMigrationCalculator::new(CreditMigrationConfig {
+        transition_matrix: trans_d,
+        horizon_scaling: TransitionHorizonScaling::ContinuousGenerator {
+            horizon_years: d_hor,
+        },
+        copula: CreditCopulaSpec::homogeneous_single_factor(6, Dual::from_f64(0.25)).unwrap(),
+        confidence: 0.95,
+        n_paths: 512,
+        seed: 2_026_777,
+        antithetic: true,
+    })
+    .unwrap();
+    let rep_d = calc_d.evaluate(&obligors_d).unwrap();
+
+    // 2. Central finite differences in f64 for all 6 parameters (scale-matched step sizes
+    //    avoid catastrophic cancellation on O(600) portfolio values while keeping O(h^2) tiny).
+    let hp = 1e-6;
+    let hv = 1e-4;
+    let fd6 = |f: &dyn Fn(&ql_xva::CreditMigrationReport<f64>) -> f64| -> [f64; 6] {
+        [
+            (f(&build_and_eval(
+                p_def0 + hp,
+                p_down0,
+                horizon0,
+                spread_val0,
+                lgd0,
+                exposure0,
+            )) - f(&build_and_eval(
+                p_def0 - hp,
+                p_down0,
+                horizon0,
+                spread_val0,
+                lgd0,
+                exposure0,
+            ))) / (2.0 * hp),
+            (f(&build_and_eval(
+                p_def0,
+                p_down0 + hp,
+                horizon0,
+                spread_val0,
+                lgd0,
+                exposure0,
+            )) - f(&build_and_eval(
+                p_def0,
+                p_down0 - hp,
+                horizon0,
+                spread_val0,
+                lgd0,
+                exposure0,
+            ))) / (2.0 * hp),
+            (f(&build_and_eval(
+                p_def0,
+                p_down0,
+                horizon0 + hp,
+                spread_val0,
+                lgd0,
+                exposure0,
+            )) - f(&build_and_eval(
+                p_def0,
+                p_down0,
+                horizon0 - hp,
+                spread_val0,
+                lgd0,
+                exposure0,
+            ))) / (2.0 * hp),
+            (f(&build_and_eval(
+                p_def0,
+                p_down0,
+                horizon0,
+                spread_val0 + hv,
+                lgd0,
+                exposure0,
+            )) - f(&build_and_eval(
+                p_def0,
+                p_down0,
+                horizon0,
+                spread_val0 - hv,
+                lgd0,
+                exposure0,
+            ))) / (2.0 * hv),
+            (f(&build_and_eval(
+                p_def0,
+                p_down0,
+                horizon0,
+                spread_val0,
+                lgd0 + hv,
+                exposure0,
+            )) - f(&build_and_eval(
+                p_def0,
+                p_down0,
+                horizon0,
+                spread_val0,
+                lgd0 - hv,
+                exposure0,
+            ))) / (2.0 * hv),
+            (f(&build_and_eval(
+                p_def0,
+                p_down0,
+                horizon0,
+                spread_val0,
+                lgd0,
+                exposure0 + hv,
+            )) - f(&build_and_eval(
+                p_def0,
+                p_down0,
+                horizon0,
+                spread_val0,
+                lgd0,
+                exposure0 - hv,
+            ))) / (2.0 * hv),
+        ]
+    };
+
+    // Analytical expectations, scaled transition probabilities, and ordered probit thresholds
+    // match central FD across ALL 6 inputs (transition probs, horizon, spread, LGD, exposure).
+    let fd_ana_v = fd6(&|r| r.analytical_expected_portfolio_value);
+    let fd_ana_mig = fd6(&|r| r.analytical_expected_mtm_migration_pnl);
+    let fd_ana_def = fd6(&|r| r.analytical_expected_default_only_pnl);
+    let fd_p13 = fd6(&|r| r.scaled_transition_matrix[1][3]);
+    let fd_th13 = fd6(&|r| r.ordered_probit_thresholds[1][3]);
+    let fd_th12 = fd6(&|r| r.ordered_probit_thresholds[1][2]);
+    for lane in 0..6 {
+        assert_close(
+            rep_d.analytical_expected_portfolio_value.d[lane],
+            fd_ana_v[lane],
+            1e-6,
+            1e-7,
+            &format!("Dual d(ana_v)/d(param[{lane}])"),
+        );
+        assert_close(
+            rep_d.analytical_expected_mtm_migration_pnl.d[lane],
+            fd_ana_mig[lane],
+            1e-6,
+            1e-7,
+            &format!("Dual d(ana_mig)/d(param[{lane}])"),
+        );
+        assert_close(
+            rep_d.analytical_expected_default_only_pnl.d[lane],
+            fd_ana_def[lane],
+            1e-6,
+            1e-7,
+            &format!("Dual d(ana_def)/d(param[{lane}])"),
+        );
+        assert_close(
+            rep_d.scaled_transition_matrix[1][3].d[lane],
+            fd_p13[lane],
+            1e-6,
+            1e-8,
+            &format!("Dual d(P_scaled[1][3])/d(param[{lane}])"),
+        );
+        assert_close(
+            rep_d.ordered_probit_thresholds[1][3].d[lane],
+            fd_th13[lane],
+            1e-6,
+            1e-7,
+            &format!("Dual d(threshold[1][3])/d(param[{lane}])"),
+        );
+        assert_close(
+            rep_d.ordered_probit_thresholds[1][2].d[lane],
+            fd_th12[lane],
+            1e-6,
+            1e-7,
+            &format!("Dual d(threshold[1][2])/d(param[{lane}])"),
+        );
+    }
+
+    // Monte Carlo risk measures match central FD w.r.t. spread value, LGD, and exposure (lanes 3..6).
+    let fd_exp_v = fd6(&|r| r.expected_portfolio_value);
+    let fd_std = fd6(&|r| r.portfolio_value_std);
+    let fd_var = fd6(&|r| r.credit_var);
+    let fd_es = fd6(&|r| r.credit_es);
+    let fd_def_es = fd6(&|r| r.default_only_credit_es);
+    let fd_mig_es = fd6(&|r| r.migration_only_credit_es);
+    for lane in 3..6 {
+        assert_close(
+            rep_d.expected_portfolio_value.d[lane],
+            fd_exp_v[lane],
+            1e-7,
+            1e-7,
+            &format!("Dual d(MC exp_v)/d(param[{lane}])"),
+        );
+        assert_close(
+            rep_d.portfolio_value_std.d[lane],
+            fd_std[lane],
+            1e-7,
+            1e-7,
+            &format!("Dual d(MC std)/d(param[{lane}])"),
+        );
+        assert_close(
+            rep_d.credit_var.d[lane],
+            fd_var[lane],
+            1e-7,
+            1e-7,
+            &format!("Dual d(credit_var)/d(param[{lane}])"),
+        );
+        assert_close(
+            rep_d.credit_es.d[lane],
+            fd_es[lane],
+            1e-7,
+            1e-7,
+            &format!("Dual d(credit_es)/d(param[{lane}])"),
+        );
+        assert_close(
+            rep_d.default_only_credit_es.d[lane],
+            fd_def_es[lane],
+            1e-7,
+            1e-7,
+            &format!("Dual d(def_es)/d(param[{lane}])"),
+        );
+        assert_close(
+            rep_d.migration_only_credit_es.d[lane],
+            fd_mig_es[lane],
+            1e-7,
+            1e-7,
+            &format!("Dual d(mig_es)/d(param[{lane}])"),
+        );
+    }
+
+    // 3. Second-order Dual2<2> verification on ContinuousGenerator (validates 2nd-order Sylvester lift).
+    let d2_pdef = Dual2::<2>::variable(p_def0, 0);
+    let d2_hor = Dual2::<2>::variable(horizon0, 1);
+    let trans_d2 = vec![
+        vec![
+            Dual2::from_f64(0.910),
+            Dual2::from_f64(0.075),
+            Dual2::from_f64(0.013),
+            Dual2::from_f64(0.002),
+        ],
+        vec![
+            Dual2::from_f64(0.040),
+            Dual2::one() - 0.040 - p_down0 - d2_pdef,
+            Dual2::from_f64(p_down0),
+            d2_pdef,
+        ],
+        vec![
+            Dual2::from_f64(0.005),
+            Dual2::from_f64(0.055),
+            Dual2::from_f64(0.860),
+            Dual2::from_f64(0.080),
+        ],
+        vec![Dual2::zero(), Dual2::zero(), Dual2::zero(), Dual2::one()],
+    ];
+    let (p_scaled_d2, _) = CreditMigrationCalculator::scale_transition_matrix(
+        &trans_d2,
+        &TransitionHorizonScaling::ContinuousGenerator {
+            horizon_years: d2_hor,
+        },
+    )
+    .unwrap();
+    let h2 = 1e-4;
+    let p_c = build_and_eval(p_def0, p_down0, horizon0, spread_val0, lgd0, exposure0)
+        .scaled_transition_matrix[1][3];
+    let p_pp = build_and_eval(p_def0 + h2, p_down0, horizon0, spread_val0, lgd0, exposure0)
+        .scaled_transition_matrix[1][3];
+    let p_mm = build_and_eval(p_def0 - h2, p_down0, horizon0, spread_val0, lgd0, exposure0)
+        .scaled_transition_matrix[1][3];
+    let fd_d2 = (p_pp - 2.0 * p_c + p_mm) / (h2 * h2);
+    assert_close(
+        p_scaled_d2[1][3].d2[0][0],
+        fd_d2,
+        1e-4,
+        1e-5,
+        "Dual2 d2(P_scaled[1][3])/d(p_def)^2",
+    );
+
+    // 4. Reverse-mode TapeVar parity with Dual<6> to machine precision + TapeScope::rollback_on_err!
+    let guard = TapeScope::guard();
+    let (t_pdef, t_pdown, t_hor, t_sp, t_lgd, t_exp) = TapeScope::with_active(|t| {
+        (
+            t.input(p_def0),
+            t.input(p_down0),
+            t.input(horizon0),
+            t.input(spread_val0),
+            t.input(lgd0),
+            t.input(exposure0),
+        )
+    });
+    let t_stay = TapeVar::one() - 0.040 - t_pdown - t_pdef;
+    let trans_t = vec![
+        vec![
+            TapeVar::from_f64(0.910),
+            TapeVar::from_f64(0.075),
+            TapeVar::from_f64(0.013),
+            TapeVar::from_f64(0.002),
+        ],
+        vec![TapeVar::from_f64(0.040), t_stay, t_pdown, t_pdef],
+        vec![
+            TapeVar::from_f64(0.005),
+            TapeVar::from_f64(0.055),
+            TapeVar::from_f64(0.860),
+            TapeVar::from_f64(0.080),
+        ],
+        vec![
+            TapeVar::zero(),
+            TapeVar::zero(),
+            TapeVar::zero(),
+            TapeVar::one(),
+        ],
+    ];
+    let obligors_t: Vec<CreditMigrationObligor<TapeVar<f64>>> = (0..6)
+        .map(|i| {
+            let scale = 1.0 + 0.07 * (i as f64);
+            let not = t_exp * scale;
+            CreditMigrationObligor {
+                name: format!("OBL_{i}"),
+                initial_rating: if i < 4 { 1 } else { 2 },
+                current_value: not,
+                state_horizon_values: vec![
+                    not * 1.035,
+                    not * 1.010,
+                    t_sp * scale,
+                    not * (TapeVar::one() - t_lgd),
+                ],
+            }
+        })
+        .collect();
+    let calc_t = CreditMigrationCalculator::new(CreditMigrationConfig {
+        transition_matrix: trans_t.clone(),
+        horizon_scaling: TransitionHorizonScaling::ContinuousGenerator {
+            horizon_years: t_hor,
+        },
+        copula: CreditCopulaSpec::homogeneous_single_factor(6, TapeVar::from_f64(0.25)).unwrap(),
+        confidence: 0.95,
+        n_paths: 512,
+        seed: 2_026_777,
+        antithetic: true,
+    })
+    .unwrap();
+    let rep_t = calc_t.evaluate(&obligors_t).unwrap();
+
+    let tv_inputs = [t_pdef, t_pdown, t_hor, t_sp, t_lgd, t_exp];
+    let adj_ana_v = TapeScope::gradient_from(rep_t.analytical_expected_portfolio_value);
+    let adj_th13 = TapeScope::gradient_from(rep_t.ordered_probit_thresholds[1][3]);
+    let adj_es = TapeScope::gradient_from(rep_t.credit_es);
+    let adj_var = TapeScope::gradient_from(rep_t.credit_var);
+    for (lane, &var_in) in tv_inputs.iter().enumerate() {
+        assert_close(
+            adj_ana_v.gradient(var_in),
+            rep_d.analytical_expected_portfolio_value.d[lane],
+            1e-11,
+            1e-11,
+            &format!("TapeVar vs Dual ana_v lane {lane}"),
+        );
+        assert_close(
+            adj_th13.gradient(var_in),
+            rep_d.ordered_probit_thresholds[1][3].d[lane],
+            1e-11,
+            1e-11,
+            &format!("TapeVar vs Dual th13 lane {lane}"),
+        );
+        assert_close(
+            adj_es.gradient(var_in),
+            rep_d.credit_es.d[lane],
+            1e-11,
+            1e-11,
+            &format!("TapeVar vs Dual credit_es lane {lane}"),
+        );
+        assert_close(
+            adj_var.gradient(var_in),
+            rep_d.credit_var.d[lane],
+            1e-11,
+            1e-11,
+            &format!("TapeVar vs Dual credit_var lane {lane}"),
+        );
+    }
+
+    // 5. TapeScope::rollback_on_err must leave zero leaked ops on error paths.
+    let snap = TapeScope::with_active(|t| t.len());
+    // Error in new() AFTER scale_transition_matrix & ordered_probit_thresholds have recorded ops:
+    let bad_cfg = CreditMigrationConfig {
+        transition_matrix: trans_t,
+        horizon_scaling: TransitionHorizonScaling::ContinuousGenerator {
+            horizon_years: t_hor,
+        },
+        copula: CreditCopulaSpec::SingleFactor {
+            loadings: vec![TapeVar::from_f64(1.5); 6],
+        },
+        confidence: 0.95,
+        n_paths: 64,
+        seed: 1,
+        antithetic: false,
+    };
+    assert!(matches!(
+        CreditMigrationCalculator::new(bad_cfg),
+        Err(DimDynamicCreditError::InvalidConfig(_))
+    ));
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        snap,
+        "CreditMigrationCalculator::new Err leaked tape ops"
+    );
+
+    // Error in evaluate() mid-loop (first obligor records ops, second has out-of-range initial_rating):
+    let mut bad_obligors = obligors_t;
+    bad_obligors[1].initial_rating = 99;
+    assert!(matches!(
+        calc_t.evaluate(&bad_obligors),
+        Err(DimDynamicCreditError::InvalidInput(_))
+    ));
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        snap,
+        "CreditMigrationCalculator::evaluate Err leaked tape ops"
+    );
+
+    // Error in homogeneous_single_factor:
+    assert!(matches!(
+        CreditCopulaSpec::homogeneous_single_factor(4, TapeVar::from_f64(1.25)),
+        Err(DimDynamicCreditError::InvalidConfig(_))
+    ));
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        snap,
+        "CreditCopulaSpec::homogeneous_single_factor Err leaked tape ops"
+    );
+    drop(guard);
 }

@@ -4,7 +4,8 @@
 //! non-nested discrete Itô signature martingale dual upper bound of Bayer,
 //! Pelizzari & Schoenmakers (`arXiv:2312.03444`, *Finance & Stochastics*),
 //! including incremental $O(D)$ Chen signature updates, canonical Lyndon-word
-//! Lie-algebra log-signature projection up to level $N \le 4$, filtration-adapted
+//! Lie-algebra log-signature projection for arbitrary truncation depth $N \ge 1$
+//! (capped by [`MAX_SIGNATURE_LEVEL`] and [`MAX_SIGNATURE_DIMENSION`]), filtration-adapted
 //! Cholesky generators for fractional Brownian motion and rough Bergomi, and
 //! `Real`-generic Envelope/Danskin sensitivities.
 
@@ -14,7 +15,10 @@ use nalgebra::{DMatrix, DVector};
 use ql_ad::Real;
 
 /// Maximum supported signature and log-signature truncation level.
-pub const MAX_SIGNATURE_LEVEL: usize = 4;
+pub const MAX_SIGNATURE_LEVEL: usize = 16;
+
+/// Maximum allowed truncated signature tensor dimension $D = \sum_{m=0}^N c^m$ to prevent memory explosion.
+pub const MAX_SIGNATURE_DIMENSION: usize = 131_072;
 
 /// Minimum Ridge regularization floor for continuation regressions.
 pub const MIN_RIDGE_LAMBDA: f64 = 1e-8;
@@ -24,7 +28,7 @@ pub const MIN_RIDGE_LAMBDA: f64 = 1e-8;
 pub enum SignatureStoppingError {
     /// Invalid model, grid, or configuration parameter.
     InvalidInput(String),
-    /// Unsupported signature truncation level (must be in `1..=4`).
+    /// Unsupported signature truncation level (must be in `1..=MAX_SIGNATURE_LEVEL`).
     InvalidTruncationLevel(usize),
     /// Inconsistent path, state, channel, or Brownian driver dimensions.
     DimensionMismatch {
@@ -110,7 +114,7 @@ impl StateAugmentationMode {
 fn level_offsets(
     channels: usize,
     level: usize,
-) -> Result<([usize; MAX_SIGNATURE_LEVEL + 2], usize), SignatureStoppingError> {
+) -> Result<(Vec<usize>, usize), SignatureStoppingError> {
     if !(1..=MAX_SIGNATURE_LEVEL).contains(&level) {
         return Err(SignatureStoppingError::InvalidTruncationLevel(level));
     }
@@ -119,21 +123,26 @@ fn level_offsets(
             "augmented path requires at least 2 channels, got {channels}"
         )));
     }
-    let mut offsets = [0usize; MAX_SIGNATURE_LEVEL + 2];
+    let mut offsets = Vec::with_capacity(level + 2);
     let mut pow_c = 1usize;
     let mut total = 0usize;
-    for (m, offset_slot) in offsets.iter_mut().enumerate().take(level + 1) {
-        *offset_slot = total;
+    for m in 0..=level {
+        offsets.push(total);
         total = total.checked_add(pow_c).ok_or_else(|| {
             SignatureStoppingError::InvalidInput("signature tensor dimension overflow".into())
         })?;
+        if total > MAX_SIGNATURE_DIMENSION {
+            return Err(SignatureStoppingError::InvalidInput(format!(
+                "signature tensor dimension {total} exceeds cap {MAX_SIGNATURE_DIMENSION} (channels={channels}, level={level})"
+            )));
+        }
         if m < level {
             pow_c = pow_c.checked_mul(channels).ok_or_else(|| {
                 SignatureStoppingError::InvalidInput("signature tensor power overflow".into())
             })?;
         }
     }
-    offsets[level + 1] = total;
+    offsets.push(total);
     Ok((offsets, total))
 }
 
@@ -142,24 +151,45 @@ pub fn signature_dimension(channels: usize, level: usize) -> Result<usize, Signa
     Ok(level_offsets(channels, level)?.1)
 }
 
+fn mobius(mut n: usize) -> i128 {
+    let mut mu = 1i128;
+    let mut p = 2usize;
+    while p * p <= n {
+        if n.is_multiple_of(p) {
+            n /= p;
+            if n.is_multiple_of(p) {
+                return 0;
+            }
+            mu = -mu;
+        }
+        p += 1;
+    }
+    if n > 1 {
+        mu = -mu;
+    }
+    mu
+}
+
 /// Dimension $D_{\text{log}} = \sum_{m=1}^N M(c, m)$ of the truncated free Lie algebra
-/// (Witt formula over Lyndon words of length $1 \dots N$).
+/// (Witt formula $M(c, m) = \frac{1}{m}\sum_{d \mid m} \mu(d) c^{m/d}$ over Lyndon words of length $1 \dots N$).
 pub fn log_signature_dimension(
     channels: usize,
     level: usize,
 ) -> Result<usize, SignatureStoppingError> {
     let _ = level_offsets(channels, level)?;
-    let c = channels;
-    let mut total = c;
-    if level >= 2 {
-        total += c * (c - 1) / 2;
-    }
-    if level >= 3 {
-        total += (c * c * c - c) / 3;
-    }
-    if level >= 4 {
-        let c2 = c * c;
-        total += (c2 * c2 - c2) / 4;
+    let c = channels as i128;
+    let mut total = 0usize;
+    for m in 1..=level {
+        let mut sum = 0i128;
+        for d in 1..=m {
+            if m.is_multiple_of(d) {
+                let mu = mobius(d);
+                if mu != 0 {
+                    sum += mu * c.pow((m / d) as u32);
+                }
+            }
+        }
+        total += (sum / (m as i128)) as usize;
     }
     Ok(total)
 }
@@ -203,15 +233,47 @@ pub fn step_signature(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn step_signature_level_rec<T: Real>(
+    sig: &mut [T],
+    dx: &[T],
+    c: usize,
+    offsets: &[usize],
+    target_m: usize,
+    depth: usize,
+    prefix_idx: usize,
+    prev_t: T,
+) {
+    let next_depth = depth + 1;
+    if next_depth == target_m {
+        let base = offsets[target_m] + prefix_idx * c;
+        for i in 0..c {
+            sig[base + i] += prev_t * dx[i];
+        }
+    } else {
+        let scale = 1.0 / ((target_m - depth) as f64);
+        let o_next = offsets[next_depth];
+        let base_idx = prefix_idx * c;
+        for i in 0..c {
+            let idx = base_idx + i;
+            let t_next = sig[o_next + idx] + prev_t * dx[i] * scale;
+            step_signature_level_rec(sig, dx, c, offsets, target_m, next_depth, idx, t_next);
+        }
+    }
+}
+
 #[inline]
 fn step_signature_unchecked<T: Real>(
     sig: &mut [T],
     dx: &[T],
     c: usize,
     level: usize,
-    offsets: &[usize; MAX_SIGNATURE_LEVEL + 2],
+    offsets: &[usize],
 ) {
     let s0 = sig[0];
+    for target_m in (5..=level).rev() {
+        step_signature_level_rec(sig, dx, c, offsets, target_m, 0, 0, s0);
+    }
     let o1 = offsets[1];
     if level >= 4 {
         let o2 = offsets[2];
@@ -291,13 +353,7 @@ pub fn tensor_product_truncated(
 }
 
 #[inline]
-fn tensor_product_into<T: Real>(
-    a: &[T],
-    b: &[T],
-    level: usize,
-    offsets: &[usize; MAX_SIGNATURE_LEVEL + 2],
-    out: &mut [T],
-) {
+fn tensor_product_into<T: Real>(a: &[T], b: &[T], level: usize, offsets: &[usize], out: &mut [T]) {
     out.fill(T::zero());
     for m in 0..=level {
         let out_base = offsets[m];
@@ -387,7 +443,7 @@ pub fn tensor_log_truncated(
 fn tensor_log_into<T: Real>(
     sig: &[T],
     level: usize,
-    offsets: &[usize; MAX_SIGNATURE_LEVEL + 2],
+    offsets: &[usize],
     x_scratch: &mut [T],
     prod_scratch: &mut [T],
     out: &mut [T],
@@ -479,7 +535,7 @@ struct LyndonWordEntry {
 pub struct LyndonBasis {
     channels: usize,
     level: usize,
-    offsets: [usize; MAX_SIGNATURE_LEVEL + 2],
+    offsets: Vec<usize>,
     entries_by_level: Vec<Vec<LyndonWordEntry>>,
     total_dim: usize,
 }
@@ -505,23 +561,31 @@ fn commutator_sparse(
 ) -> Vec<(usize, f64)> {
     let pow_v = channels.pow(len_v as u32);
     let pow_u = channels.pow(len_u as u32);
-    let total_words = pow_u * pow_v;
-    let mut dense = vec![0.0f64; total_words];
+    let mut acc = Vec::with_capacity(2 * u_terms.len() * v_terms.len());
     for &(ru, cu) in u_terms {
         for &(rv, cv) in v_terms {
-            dense[ru * pow_v + rv] += cu * cv;
-            dense[rv * pow_u + ru] -= cv * cu;
+            let prod = cu * cv;
+            acc.push((ru * pow_v + rv, prod));
+            acc.push((rv * pow_u + ru, -prod));
         }
     }
-    dense
-        .into_iter()
-        .enumerate()
-        .filter(|&(_, val)| val.abs() > 1e-15)
-        .collect()
+    acc.sort_unstable_by_key(|&(idx, _)| idx);
+    let mut out: Vec<(usize, f64)> = Vec::with_capacity(acc.len());
+    for (idx, val) in acc {
+        if let Some(last) = out.last_mut()
+            && last.0 == idx
+        {
+            last.1 += val;
+        } else {
+            out.push((idx, val));
+        }
+    }
+    out.retain(|&(_, val)| val.abs() > 1e-15);
+    out
 }
 
 impl LyndonBasis {
-    /// Construct the canonical Lyndon Lie basis up to `level` ($\le 4$) over `channels` ($\ge 2$).
+    /// Construct the canonical Lyndon Lie basis up to `level` over `channels` ($\ge 2$).
     pub fn new(channels: usize, level: usize) -> Result<Self, SignatureStoppingError> {
         let (offsets, _) = level_offsets(channels, level)?;
         let mut entries_by_level: Vec<Vec<LyndonWordEntry>> = Vec::with_capacity(level);
@@ -543,10 +607,11 @@ impl LyndonBasis {
                     words_m.push((rel, word_buf.clone()));
                 }
             }
-            let mut level_rel_brackets: Vec<Vec<(usize, f64)>> = Vec::with_capacity(words_m.len());
-            let mut level_entries: Vec<LyndonWordEntry> = Vec::with_capacity(words_m.len());
+            let n_lyndon = words_m.len();
+            let mut level_rel_brackets: Vec<Vec<(usize, f64)>> = Vec::with_capacity(n_lyndon);
+            let mut couplings_by_k: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_lyndon];
 
-            for (k, (rel_idx, word)) in words_m.iter().enumerate() {
+            for (j, (rel_idx, word)) in words_m.iter().enumerate() {
                 let rel_terms = if m == 1 {
                     vec![(*rel_idx, 1.0)]
                 } else {
@@ -558,15 +623,13 @@ impl LyndonBasis {
                     let v = &word[split..];
                     let len_u = u.len();
                     let len_v = v.len();
-                    let rel_u = word_rel_index(u, channels);
-                    let rel_v = word_rel_index(v, channels);
+                    let flat_u = offsets[len_u] + word_rel_index(u, channels);
+                    let flat_v = offsets[len_v] + word_rel_index(v, channels);
                     let pos_u = entries_by_level[len_u - 1]
-                        .iter()
-                        .position(|e| e.flat_idx - offsets[len_u] == rel_u)
+                        .binary_search_by_key(&flat_u, |e| e.flat_idx)
                         .expect("standard prefix u of a Lyndon word must be Lyndon");
                     let pos_v = entries_by_level[len_v - 1]
-                        .iter()
-                        .position(|e| e.flat_idx - offsets[len_v] == rel_v)
+                        .binary_search_by_key(&flat_v, |e| e.flat_idx)
                         .expect("standard suffix v of a Lyndon word must be Lyndon");
                     commutator_sparse(
                         &rel_brackets[len_u - 1][pos_u],
@@ -577,30 +640,34 @@ impl LyndonBasis {
                     )
                 };
 
-                let diag = rel_terms
-                    .iter()
-                    .find(|&&(r, _)| r == *rel_idx)
-                    .map(|&(_, c)| c)
-                    .unwrap_or(0.0);
-                debug_assert!(diag.abs() > 0.5, "Lyndon bracket diagonal must be nonzero");
-
-                let mut couplings = Vec::new();
-                for (j, prev_terms) in level_rel_brackets.iter().enumerate().take(k) {
-                    if let Some(&(_, c_jk)) = prev_terms.iter().find(|&&(r, _)| r == *rel_idx) {
-                        couplings.push((j, c_jk));
+                for &(r, c_jk) in &rel_terms {
+                    if r > *rel_idx
+                        && let Ok(k) = words_m.binary_search_by_key(&r, |&(rel, _)| rel)
+                    {
+                        couplings_by_k[k].push((j, c_jk));
                     }
                 }
+                level_rel_brackets.push(rel_terms);
+            }
 
-                let base_m = offsets[m];
+            let base_m = offsets[m];
+            let mut level_entries: Vec<LyndonWordEntry> = Vec::with_capacity(n_lyndon);
+            for ((rel_idx, word), (rel_terms, couplings)) in words_m
+                .into_iter()
+                .zip(level_rel_brackets.iter().zip(couplings_by_k))
+            {
+                let diag = rel_terms
+                    .binary_search_by_key(&rel_idx, |&(r, _)| r)
+                    .map(|idx| rel_terms[idx].1)
+                    .unwrap_or(0.0);
+                debug_assert!(diag.abs() > 0.5, "Lyndon bracket diagonal must be nonzero");
                 let bracket_terms = rel_terms
                     .iter()
                     .map(|&(r, c)| (base_m + r, c))
                     .collect::<Vec<_>>();
-
-                level_rel_brackets.push(rel_terms);
                 level_entries.push(LyndonWordEntry {
-                    word: word.clone(),
-                    flat_idx: base_m + *rel_idx,
+                    word,
+                    flat_idx: base_m + rel_idx,
                     diag,
                     couplings,
                     bracket_terms,
@@ -946,6 +1013,36 @@ fn lower_cholesky_psd(cov: &DMatrix<f64>) -> Result<DMatrix<f64>, SignatureStopp
     Ok(l)
 }
 
+fn uniform_time_grid(maturity: f64, n_steps: usize) -> (f64, Vec<f64>) {
+    let dt = maturity / (n_steps as f64);
+    let times = (0..=n_steps)
+        .map(|k| {
+            if k == n_steps {
+                maturity
+            } else {
+                (k as f64) * dt
+            }
+        })
+        .collect();
+    (dt, times)
+}
+
+#[inline]
+fn antithetic_draw_index(path_idx: usize, antithetic: bool) -> (u64, f64) {
+    if antithetic {
+        (
+            (path_idx / 2) as u64,
+            if path_idx.is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            },
+        )
+    } else {
+        (path_idx as u64, 1.0)
+    }
+}
+
 /// Simulate exact fractional Brownian motion $B^H_{t_k}$ via lower-triangular Cholesky
 /// factorization of $R_{ij} = \frac{1}{2}(t_i^{2H} + t_j^{2H} - |t_i - t_j|^{2H})$.
 ///
@@ -968,17 +1065,8 @@ pub fn simulate_fbm_cholesky(
             "simulate_fbm_cholesky requires n_steps >= 1, maturity > 0, and n_paths >= 1".into(),
         ));
     }
-    let dt = maturity / (n_steps as f64);
+    let (dt, times) = uniform_time_grid(maturity, n_steps);
     let sqrt_dt = dt.sqrt();
-    let times = (0..=n_steps)
-        .map(|k| {
-            if k == n_steps {
-                maturity
-            } else {
-                (k as f64) * dt
-            }
-        })
-        .collect::<Vec<_>>();
 
     let two_h = 2.0 * hurst;
     let mut cov = DMatrix::<f64>::zeros(n_steps, n_steps);
@@ -1001,11 +1089,7 @@ pub fn simulate_fbm_cholesky(
     let mut z_vec = vec![0.0; n_steps];
 
     for p in 0..n_paths {
-        let (base_idx, sign) = if antithetic {
-            ((p / 2) as u64, if p % 2 == 0 { 1.0 } else { -1.0 })
-        } else {
-            (p as u64, 1.0)
-        };
+        let (base_idx, sign) = antithetic_draw_index(p, antithetic);
         let mut p_inc = Vec::with_capacity(n_steps);
         for (u, z_slot) in z_vec.iter_mut().enumerate() {
             let z = rng.normal4(base_idx, u as u32)[0] * sign;
@@ -1147,17 +1231,8 @@ pub fn simulate_rough_bergomi(
         ));
     }
 
-    let dt = maturity / (n_steps as f64);
+    let (dt, times) = uniform_time_grid(maturity, n_steps);
     let sqrt_dt = dt.sqrt();
-    let times = (0..=n_steps)
-        .map(|k| {
-            if k == n_steps {
-                maturity
-            } else {
-                (k as f64) * dt
-            }
-        })
-        .collect::<Vec<_>>();
 
     let dim = 2 * n_steps;
     let mut cov = DMatrix::<f64>::zeros(dim, dim);
@@ -1198,11 +1273,7 @@ pub fn simulate_rough_bergomi(
     let mut z_vec = vec![0.0; dim];
 
     for p in 0..n_paths {
-        let (base_idx, sign) = if antithetic {
-            ((p / 2) as u64, if p % 2 == 0 { 1.0 } else { -1.0 })
-        } else {
-            (p as u64, 1.0)
-        };
+        let (base_idx, sign) = antithetic_draw_index(p, antithetic);
         let mut p_inc = Vec::with_capacity(n_steps);
         for u in 0..n_steps {
             let draws = rng.normal4(base_idx, u as u32);
@@ -1275,28 +1346,15 @@ pub fn simulate_gbm_batch(
             "invalid geometric Brownian motion parameters".into(),
         ));
     }
-    let dt = maturity / (n_steps as f64);
+    let (dt, times) = uniform_time_grid(maturity, n_steps);
     let sqrt_dt = dt.sqrt();
     let drift_dt = (rate - div - 0.5 * vol * vol) * dt;
-    let times = (0..=n_steps)
-        .map(|k| {
-            if k == n_steps {
-                maturity
-            } else {
-                (k as f64) * dt
-            }
-        })
-        .collect::<Vec<_>>();
     let rng = PhiloxRng::new(seed);
     let mut states = Vec::with_capacity(n_paths);
     let mut brownian_increments = Vec::with_capacity(n_paths);
 
     for p in 0..n_paths {
-        let (base_idx, sign) = if antithetic {
-            ((p / 2) as u64, if p % 2 == 0 { 1.0 } else { -1.0 })
-        } else {
-            (p as u64, 1.0)
-        };
+        let (base_idx, sign) = antithetic_draw_index(p, antithetic);
         let mut s = s0;
         let mut p_states = Vec::with_capacity(n_steps + 1);
         let mut p_inc = Vec::with_capacity(n_steps);
@@ -1325,7 +1383,7 @@ pub fn simulate_gbm_batch(
 pub struct SignaturePrimalConfig {
     /// Signature vs Lyndon log-signature feature basis.
     pub basis_kind: SignatureBasisKind,
-    /// Truncation level $N \in \{1, 2, 3, 4\}$.
+    /// Truncation level $N \in [1, \text{MAX\_SIGNATURE\_LEVEL}]$.
     pub truncation_level: usize,
     /// State-to-path augmentation mode.
     pub augmentation: StateAugmentationMode,
@@ -1455,98 +1513,196 @@ impl AugmentationScaler {
 type BatchFeatureGrid = Vec<Vec<Vec<f64>>>;
 type PayoffMatrix = Vec<Vec<f64>>;
 
+/// Precomputed signature/log-signature basis metadata shared across primal, dual, and AD passes.
+struct SignatureBasisSetup {
+    channels: usize,
+    level: usize,
+    offsets: Vec<usize>,
+    feat_dim: usize,
+    augmentation: StateAugmentationMode,
+    lyndon: Option<LyndonBasis>,
+}
+
+impl SignatureBasisSetup {
+    fn new(
+        state_dim: usize,
+        basis_kind: SignatureBasisKind,
+        level: usize,
+        augmentation: StateAugmentationMode,
+    ) -> Result<Self, SignatureStoppingError> {
+        let channels = augmentation.augmented_channels(state_dim);
+        let (offsets, sig_dim) = level_offsets(channels, level)?;
+        let (lyndon, feat_dim) = match basis_kind {
+            SignatureBasisKind::TruncatedSignature => (None, sig_dim),
+            SignatureBasisKind::TruncatedLogSignature => {
+                let lb = LyndonBasis::new(channels, level)?;
+                let dim = 1 + lb.dimension();
+                (Some(lb), dim)
+            }
+        };
+        Ok(Self {
+            channels,
+            level,
+            offsets,
+            feat_dim,
+            augmentation,
+            lyndon,
+        })
+    }
+
+    #[inline]
+    fn sig_dim(&self) -> usize {
+        self.offsets[self.level + 1]
+    }
+
+    fn prepare<F: Fn(usize, f64, &[f64]) -> f64>(
+        self,
+        train_paths: &NonMarkovianPathBatch,
+        eval_paths: &NonMarkovianPathBatch,
+        discount_rate: f64,
+        intrinsic_payoff: &F,
+    ) -> Result<PreparedFeatureData, SignatureStoppingError> {
+        let (train_raw, train_disc) =
+            evaluate_payoff_tables(train_paths, discount_rate, intrinsic_payoff)?;
+        let (eval_raw, eval_disc) =
+            evaluate_payoff_tables(eval_paths, discount_rate, intrinsic_payoff)?;
+        let scaler = AugmentationScaler::fit(&train_paths.states, &train_raw);
+        let train_feats = compute_batch_features(train_paths, &train_raw, &scaler, &self);
+        let eval_feats = compute_batch_features(eval_paths, &eval_raw, &scaler, &self);
+        Ok(PreparedFeatureData {
+            basis: self,
+            scaler,
+            train_raw,
+            train_disc,
+            eval_raw,
+            eval_disc,
+            train_feats,
+            eval_feats,
+        })
+    }
+}
+
+/// Reusable pathwise signature/log-signature stepper buffers generic over `<T: Real>`.
+struct SignatureFeatureStepper<'a, T: Real> {
+    basis: &'a SignatureBasisSetup,
+    scaler: &'a AugmentationScaler,
+    prev_aug: Vec<T>,
+    curr_aug: Vec<T>,
+    dx: Vec<T>,
+    sig: Vec<T>,
+    x_scratch: Vec<T>,
+    prod_scratch: Vec<T>,
+    log_scratch: Vec<T>,
+}
+
+impl<'a, T: Real> SignatureFeatureStepper<'a, T> {
+    fn new(basis: &'a SignatureBasisSetup, scaler: &'a AugmentationScaler) -> Self {
+        let sig_dim = basis.sig_dim();
+        let log_len = if basis.lyndon.is_some() { sig_dim } else { 0 };
+        Self {
+            basis,
+            scaler,
+            prev_aug: vec![T::zero(); basis.channels],
+            curr_aug: vec![T::zero(); basis.channels],
+            dx: vec![T::zero(); basis.channels],
+            sig: vec![T::zero(); sig_dim],
+            x_scratch: vec![T::zero(); log_len],
+            prod_scratch: vec![T::zero(); log_len],
+            log_scratch: vec![T::zero(); log_len],
+        }
+    }
+
+    fn reset(&mut self, tau: f64, state: &[T], intrinsic: T) {
+        self.sig.fill(T::zero());
+        self.sig[0] = T::one();
+        self.scaler.write_augmented_point(
+            tau,
+            state,
+            intrinsic,
+            self.basis.augmentation,
+            &mut self.prev_aug,
+        );
+    }
+
+    fn advance(&mut self, tau: f64, state: &[T], intrinsic: T, out_feat: &mut [T]) {
+        let b = self.basis;
+        self.scaler.write_augmented_point(
+            tau,
+            state,
+            intrinsic,
+            b.augmentation,
+            &mut self.curr_aug,
+        );
+        for c in 0..b.channels {
+            self.dx[c] = self.curr_aug[c] - self.prev_aug[c];
+            self.prev_aug[c] = self.curr_aug[c];
+        }
+        step_signature_unchecked(&mut self.sig, &self.dx, b.channels, b.level, &b.offsets);
+        match &b.lyndon {
+            None => out_feat.copy_from_slice(&self.sig),
+            Some(lyndon) => {
+                out_feat[0] = T::one();
+                lyndon.extract_into(
+                    &self.sig,
+                    &mut self.x_scratch,
+                    &mut self.prod_scratch,
+                    &mut self.log_scratch,
+                    &mut out_feat[1..],
+                );
+            }
+        }
+    }
+}
+
+/// Shared payoff tables, training scaler, and per-step signature features for train/eval batches.
+struct PreparedFeatureData {
+    basis: SignatureBasisSetup,
+    scaler: AugmentationScaler,
+    train_raw: PayoffMatrix,
+    train_disc: PayoffMatrix,
+    eval_raw: PayoffMatrix,
+    eval_disc: PayoffMatrix,
+    train_feats: BatchFeatureGrid,
+    eval_feats: BatchFeatureGrid,
+}
+
 /// Extract per-path, per-step feature vectors `[path][step][feat_dim]` where `feat[0] == 1.0`.
-#[allow(clippy::too_many_arguments)]
 fn compute_batch_features(
     batch: &NonMarkovianPathBatch,
     intrinsic_payoffs: &[Vec<f64>],
     scaler: &AugmentationScaler,
-    basis_kind: SignatureBasisKind,
-    level: usize,
-    mode: StateAugmentationMode,
-    lyndon_opt: Option<&LyndonBasis>,
-) -> Result<(BatchFeatureGrid, usize, usize), SignatureStoppingError> {
+    basis: &SignatureBasisSetup,
+) -> BatchFeatureGrid {
     let n_paths = batch.states.len();
     let n_steps = batch.times.len() - 1;
-    let state_dim = batch.states[0][0].len();
-    let channels = mode.augmented_channels(state_dim);
-    let (offsets, sig_dim) = level_offsets(channels, level)?;
-    let feat_dim = match basis_kind {
-        SignatureBasisKind::TruncatedSignature => sig_dim,
-        SignatureBasisKind::TruncatedLogSignature => {
-            1 + lyndon_opt
-                .expect("LyndonBasis required for TruncatedLogSignature")
-                .dimension()
-        }
-    };
-
     let t0 = batch.times[0];
     let span = (batch.times[n_steps] - t0).max(1e-12);
-    let taus = batch
-        .times
-        .iter()
-        .map(|&t| (t - t0) / span)
-        .collect::<Vec<_>>();
+    let taus: Vec<f64> = batch.times.iter().map(|&t| (t - t0) / span).collect();
 
     let mut all_features = Vec::with_capacity(n_paths);
-    let mut prev_aug = vec![0.0; channels];
-    let mut curr_aug = vec![0.0; channels];
-    let mut dx = vec![0.0; channels];
-    let mut sig = vec![0.0; sig_dim];
-    let mut x_scratch = vec![0.0; sig_dim];
-    let mut prod_scratch = vec![0.0; sig_dim];
-    let mut log_scratch = vec![0.0; sig_dim];
+    let mut stepper = SignatureFeatureStepper::<f64>::new(basis, scaler);
 
     for p in 0..n_paths {
-        sig.fill(0.0);
-        sig[0] = 1.0;
-        scaler.write_augmented_point(
-            taus[0],
-            &batch.states[p][0],
-            intrinsic_payoffs[p][0],
-            mode,
-            &mut prev_aug,
-        );
+        stepper.reset(taus[0], &batch.states[p][0], intrinsic_payoffs[p][0]);
         let mut p_feats = Vec::with_capacity(n_steps + 1);
-        let mut f0 = vec![0.0; feat_dim];
+        let mut f0 = vec![0.0; basis.feat_dim];
         f0[0] = 1.0;
         p_feats.push(f0);
 
         for k in 0..n_steps {
-            scaler.write_augmented_point(
+            let mut fk = vec![0.0; basis.feat_dim];
+            stepper.advance(
                 taus[k + 1],
                 &batch.states[p][k + 1],
                 intrinsic_payoffs[p][k + 1],
-                mode,
-                &mut curr_aug,
+                &mut fk,
             );
-            for c_idx in 0..channels {
-                dx[c_idx] = curr_aug[c_idx] - prev_aug[c_idx];
-                prev_aug[c_idx] = curr_aug[c_idx];
-            }
-            step_signature_unchecked(&mut sig, &dx, channels, level, &offsets);
-            match basis_kind {
-                SignatureBasisKind::TruncatedSignature => {
-                    p_feats.push(sig.clone());
-                }
-                SignatureBasisKind::TruncatedLogSignature => {
-                    let mut fk = vec![0.0; feat_dim];
-                    fk[0] = 1.0;
-                    lyndon_opt.unwrap().extract_into(
-                        &sig,
-                        &mut x_scratch,
-                        &mut prod_scratch,
-                        &mut log_scratch,
-                        &mut fk[1..],
-                    );
-                    p_feats.push(fk);
-                }
-            }
+            p_feats.push(fk);
         }
         all_features.push(p_feats);
     }
 
-    Ok((all_features, feat_dim, channels))
+    all_features
 }
 
 /// Standardized Ridge regression solving $\min_w \frac{1}{M}\sum_{i \in \mathcal{I}} (w^\top \phi_i - y_i)^2 + \lambda_{\text{ridge}} \|\tilde{w}_{1..}\|_2^2$.
@@ -1744,6 +1900,35 @@ where
     Ok((raw, discounted))
 }
 
+fn validate_train_eval_batches(
+    train_paths: &NonMarkovianPathBatch,
+    eval_paths: &NonMarkovianPathBatch,
+    check_bm_dim: bool,
+) -> Result<(usize, usize), SignatureStoppingError> {
+    let (_, n_steps, state_dim, bm_dim) = train_paths.validate()?;
+    let (_, eval_steps, eval_state_dim, eval_bm_dim) = eval_paths.validate()?;
+    for (expected, actual, context) in [
+        (n_steps, eval_steps, "eval_paths n_steps"),
+        (state_dim, eval_state_dim, "eval_paths state_dim"),
+    ] {
+        if actual != expected {
+            return Err(SignatureStoppingError::DimensionMismatch {
+                expected,
+                actual,
+                context,
+            });
+        }
+    }
+    if check_bm_dim && eval_bm_dim != bm_dim {
+        return Err(SignatureStoppingError::DimensionMismatch {
+            expected: bm_dim,
+            actual: eval_bm_dim,
+            context: "dual_eval_paths bm_dim",
+        });
+    }
+    Ok((state_dim, bm_dim))
+}
+
 /// Solve optimal stopping on `train_paths` by backward signature Ridge regression and
 /// evaluate the learned stopping policy strictly out-of-sample on `eval_paths`.
 pub fn solve_signature_primal_stopping<F>(
@@ -1755,42 +1940,7 @@ pub fn solve_signature_primal_stopping<F>(
 where
     F: Fn(usize, f64, &[f64]) -> f64,
 {
-    solve_signature_primal_stopping_with_itm_filter(
-        train_paths,
-        eval_paths,
-        config,
-        intrinsic_payoff,
-        |_step, _t, _st, raw_payoff| raw_payoff > 0.0,
-    )
-}
-
-fn solve_signature_primal_stopping_with_itm_filter<F, G>(
-    train_paths: &NonMarkovianPathBatch,
-    eval_paths: &NonMarkovianPathBatch,
-    config: &SignaturePrimalConfig,
-    intrinsic_payoff: F,
-    is_itm: G,
-) -> Result<SignaturePrimalReport, SignatureStoppingError>
-where
-    F: Fn(usize, f64, &[f64]) -> f64,
-    G: Fn(usize, f64, &[f64], f64) -> bool,
-{
-    let (n_train, n_steps, state_dim, _) = train_paths.validate()?;
-    let (n_eval, eval_steps, eval_state_dim, _) = eval_paths.validate()?;
-    if eval_steps != n_steps {
-        return Err(SignatureStoppingError::DimensionMismatch {
-            expected: n_steps,
-            actual: eval_steps,
-            context: "eval_paths n_steps",
-        });
-    }
-    if eval_state_dim != state_dim {
-        return Err(SignatureStoppingError::DimensionMismatch {
-            expected: state_dim,
-            actual: eval_state_dim,
-            context: "eval_paths state_dim",
-        });
-    }
+    let (state_dim, _) = validate_train_eval_batches(train_paths, eval_paths, false)?;
     if !config.discount_rate.is_finite()
         || !config.ridge_lambda.is_finite()
         || config.ridge_lambda < MIN_RIDGE_LAMBDA
@@ -1801,39 +1951,51 @@ where
         )));
     }
 
-    let channels = config.augmentation.augmented_channels(state_dim);
-    let _ = level_offsets(channels, config.truncation_level)?;
-    let lyndon_opt = match config.basis_kind {
-        SignatureBasisKind::TruncatedSignature => None,
-        SignatureBasisKind::TruncatedLogSignature => {
-            Some(LyndonBasis::new(channels, config.truncation_level)?)
-        }
-    };
-
-    let (train_raw, train_disc) =
-        evaluate_payoff_tables(train_paths, config.discount_rate, &intrinsic_payoff)?;
-    let (eval_raw, eval_disc) =
-        evaluate_payoff_tables(eval_paths, config.discount_rate, &intrinsic_payoff)?;
-
-    let scaler = AugmentationScaler::fit(&train_paths.states, &train_raw);
-    let (train_feats, feat_dim, aug_channels) = compute_batch_features(
+    let prepared = SignatureBasisSetup::new(
+        state_dim,
+        config.basis_kind,
+        config.truncation_level,
+        config.augmentation,
+    )?
+    .prepare(
         train_paths,
-        &train_raw,
-        &scaler,
-        config.basis_kind,
-        config.truncation_level,
-        config.augmentation,
-        lyndon_opt.as_ref(),
-    )?;
-    let (eval_feats, _, _) = compute_batch_features(
         eval_paths,
-        &eval_raw,
-        &scaler,
-        config.basis_kind,
-        config.truncation_level,
-        config.augmentation,
-        lyndon_opt.as_ref(),
+        config.discount_rate,
+        &intrinsic_payoff,
     )?;
+    solve_primal_from_prepared(
+        train_paths,
+        eval_paths,
+        config,
+        &prepared,
+        |_step, _t, _st, raw_payoff| raw_payoff > 0.0,
+    )
+}
+
+fn solve_primal_from_prepared<G>(
+    train_paths: &NonMarkovianPathBatch,
+    eval_paths: &NonMarkovianPathBatch,
+    config: &SignaturePrimalConfig,
+    prepared: &PreparedFeatureData,
+    is_itm: G,
+) -> Result<SignaturePrimalReport, SignatureStoppingError>
+where
+    G: Fn(usize, f64, &[f64], f64) -> bool,
+{
+    let n_train = train_paths.states.len();
+    let n_eval = eval_paths.states.len();
+    let n_steps = train_paths.times.len() - 1;
+    let PreparedFeatureData {
+        basis,
+        train_raw,
+        train_disc,
+        eval_raw,
+        eval_disc,
+        train_feats,
+        eval_feats,
+        ..
+    } = prepared;
+    let (feat_dim, aug_channels) = (basis.feat_dim, basis.channels);
 
     // Backward dynamic programming on discounted cashflows cf[p] (in t_0 numeraire).
     let mut cf = (0..n_train)
@@ -1857,7 +2019,7 @@ where
 
         if sample_idx.len() >= 2 {
             let w = fit_standardized_ridge(
-                &train_feats,
+                train_feats,
                 step,
                 &sample_idx,
                 &cf,
@@ -1952,7 +2114,7 @@ where
 pub struct SignatureDualConfig {
     /// Signature vs Lyndon log-signature basis for martingale integrands $\Phi_{t_u}$.
     pub basis_kind: SignatureBasisKind,
-    /// Truncation level $N \in \{1, 2, 3, 4\}$.
+    /// Truncation level $N \in [1, \text{MAX\_SIGNATURE\_LEVEL}]$.
     pub truncation_level: usize,
     /// State-to-path augmentation mode.
     pub augmentation: StateAugmentationMode,
@@ -2320,29 +2482,7 @@ pub fn solve_signature_dual_stopping<F>(
 where
     F: Fn(usize, f64, &[f64]) -> f64,
 {
-    let (n_train, n_steps, state_dim, bm_dim) = dual_train_paths.validate()?;
-    let (n_eval, eval_steps, eval_state_dim, eval_bm_dim) = dual_eval_paths.validate()?;
-    if eval_steps != n_steps {
-        return Err(SignatureStoppingError::DimensionMismatch {
-            expected: n_steps,
-            actual: eval_steps,
-            context: "dual_eval_paths n_steps",
-        });
-    }
-    if eval_state_dim != state_dim {
-        return Err(SignatureStoppingError::DimensionMismatch {
-            expected: state_dim,
-            actual: eval_state_dim,
-            context: "dual_eval_paths state_dim",
-        });
-    }
-    if eval_bm_dim != bm_dim {
-        return Err(SignatureStoppingError::DimensionMismatch {
-            expected: bm_dim,
-            actual: eval_bm_dim,
-            context: "dual_eval_paths bm_dim",
-        });
-    }
+    let (state_dim, bm_dim) = validate_train_eval_batches(dual_train_paths, dual_eval_paths, true)?;
     if !config.discount_rate.is_finite()
         || !config.dual_lambda.is_finite()
         || config.dual_lambda < 0.0
@@ -2362,43 +2502,45 @@ where
         ));
     }
 
-    let channels = config.augmentation.augmented_channels(state_dim);
-    let _ = level_offsets(channels, config.truncation_level)?;
-    let lyndon_opt = match config.basis_kind {
-        SignatureBasisKind::TruncatedSignature => None,
-        SignatureBasisKind::TruncatedLogSignature => {
-            Some(LyndonBasis::new(channels, config.truncation_level)?)
-        }
-    };
-
-    let (train_raw, train_disc) =
-        evaluate_payoff_tables(dual_train_paths, config.discount_rate, &intrinsic_payoff)?;
-    let (eval_raw, eval_disc) =
-        evaluate_payoff_tables(dual_eval_paths, config.discount_rate, &intrinsic_payoff)?;
-
-    let scaler = AugmentationScaler::fit(&dual_train_paths.states, &train_raw);
-    let (train_feats, feat_dim, _) = compute_batch_features(
+    let prepared = SignatureBasisSetup::new(
+        state_dim,
+        config.basis_kind,
+        config.truncation_level,
+        config.augmentation,
+    )?
+    .prepare(
         dual_train_paths,
-        &train_raw,
-        &scaler,
-        config.basis_kind,
-        config.truncation_level,
-        config.augmentation,
-        lyndon_opt.as_ref(),
-    )?;
-    let (eval_feats, _, _) = compute_batch_features(
         dual_eval_paths,
-        &eval_raw,
-        &scaler,
-        config.basis_kind,
-        config.truncation_level,
-        config.augmentation,
-        lyndon_opt.as_ref(),
+        config.discount_rate,
+        &intrinsic_payoff,
     )?;
+    solve_dual_from_prepared(dual_train_paths, dual_eval_paths, config, bm_dim, &prepared)
+}
+
+fn solve_dual_from_prepared(
+    dual_train_paths: &NonMarkovianPathBatch,
+    dual_eval_paths: &NonMarkovianPathBatch,
+    config: &SignatureDualConfig,
+    bm_dim: usize,
+    prepared: &PreparedFeatureData,
+) -> Result<SignatureDualReport, SignatureStoppingError> {
+    let n_train = dual_train_paths.states.len();
+    let n_eval = dual_eval_paths.states.len();
+    let n_steps = dual_train_paths.times.len() - 1;
+    let PreparedFeatureData {
+        basis,
+        scaler,
+        train_disc,
+        eval_disc,
+        train_feats,
+        eval_feats,
+        ..
+    } = prepared;
+    let feat_dim = basis.feat_dim;
 
     let n_params = feat_dim * bm_dim;
     let train_m_raw =
-        build_martingale_basis_tensor(dual_train_paths, &train_feats, feat_dim, bm_dim);
+        build_martingale_basis_tensor(dual_train_paths, train_feats, feat_dim, bm_dim);
 
     // Deterministic column RMS scaling fitted ONLY on dual_train_paths terminal martingales.
     let stride_raw = (n_steps + 1) * n_params;
@@ -2595,7 +2737,7 @@ pub struct SignatureBermudanSpec<T: Real> {
     pub seed: u64,
     /// Signature vs Lyndon log-signature feature basis.
     pub basis_kind: SignatureBasisKind,
-    /// Truncation level $N \in \{1, 2, 3, 4\}$.
+    /// Truncation level $N \in [1, \text{MAX\_SIGNATURE\_LEVEL}]$.
     pub truncation_level: usize,
     /// Path state augmentation mode.
     pub augmentation: StateAugmentationMode,
@@ -2742,6 +2884,10 @@ fn price_signature_bermudan_option_inner<T: Real>(
         }
     };
 
+    let prepared =
+        SignatureBasisSetup::new(1, spec.basis_kind, spec.truncation_level, spec.augmentation)?
+            .prepare(&train_batch, &eval_batch, r_f, &payoff_fn)?;
+
     let primal_cfg = SignaturePrimalConfig {
         basis_kind: spec.basis_kind,
         truncation_level: spec.truncation_level,
@@ -2751,15 +2897,15 @@ fn price_signature_bermudan_option_inner<T: Real>(
         discount_rate: r_f,
         ridge_lambda: spec.ridge_lambda.max(MIN_RIDGE_LAMBDA),
     };
-    let primal_rep = solve_signature_primal_stopping_with_itm_filter(
+    let primal_rep = solve_primal_from_prepared(
         &train_batch,
         &eval_batch,
         &primal_cfg,
-        payoff_fn,
+        &prepared,
         itm_filter,
     )?;
 
-    let dual_info = if spec.compute_dual {
+    let dual_rep = if spec.compute_dual {
         let dual_cfg = SignatureDualConfig {
             basis_kind: spec.basis_kind,
             truncation_level: spec.truncation_level,
@@ -2770,36 +2916,18 @@ fn price_signature_bermudan_option_inner<T: Real>(
             lse_temperatures: vec![0.1, 0.02, 0.004],
             max_iters_per_stage: 60,
         };
-        let dual_rep =
-            solve_signature_dual_stopping(&train_batch, &eval_batch, &dual_cfg, payoff_fn)?;
-
-        // Prepare frozen scalar training scaler & basis metadata so M_{p,k}(\alpha^*, \widehat{X}(\theta))
-        // propagates generic T: Real through the pathwise signature features at fixed \alpha^*.
-        let channels = spec.augmentation.augmented_channels(1);
-        let (offsets, sig_dim) = level_offsets(channels, spec.truncation_level)?;
-        let lyndon_opt = match spec.basis_kind {
-            SignatureBasisKind::TruncatedSignature => None,
-            SignatureBasisKind::TruncatedLogSignature => {
-                Some(LyndonBasis::new(channels, spec.truncation_level)?)
-            }
-        };
-        let feat_dim = match spec.basis_kind {
-            SignatureBasisKind::TruncatedSignature => sig_dim,
-            SignatureBasisKind::TruncatedLogSignature => {
-                1 + lyndon_opt
-                    .as_ref()
-                    .expect("LyndonBasis required for TruncatedLogSignature")
-                    .dimension()
-            }
-        };
-        let (train_raw, _) = evaluate_payoff_tables(&train_batch, r_f, &payoff_fn)?;
-        let scaler = AugmentationScaler::fit(&train_batch.states, &train_raw);
-        Some((
-            dual_rep, scaler, lyndon_opt, channels, offsets, sig_dim, feat_dim,
-        ))
+        Some(solve_dual_from_prepared(
+            &train_batch,
+            &eval_batch,
+            &dual_cfg,
+            1,
+            &prepared,
+        )?)
     } else {
         None
     };
+    // Retain only the frozen basis metadata & training scaler for generic T: Real propagation.
+    let PreparedFeatureData { basis, scaler, .. } = prepared;
 
     // Propagate T: Real along exact common-random-number evaluation paths at frozen \hat{\tau}_p.
     let n_steps = spec.n_steps;
@@ -2821,43 +2949,12 @@ fn price_signature_bermudan_option_inner<T: Real>(
     let tau_smooth = T::from_f64(spec.dual_smooth_tau.max(tau_floor));
     let mut a_steps = Vec::with_capacity(n_steps + 1);
 
-    let (
-        mut prev_aug,
-        mut curr_aug,
-        mut dx,
-        mut sig,
-        mut phi,
-        mut x_scratch,
-        mut prod_scratch,
-        mut log_scratch,
-    ) = if let Some((_, _, _, channels, _, sig_dim, feat_dim)) = &dual_info {
-        let log_len = if spec.basis_kind == SignatureBasisKind::TruncatedLogSignature {
-            *sig_dim
-        } else {
-            0
-        };
+    let mut dual_state = dual_rep.as_ref().map(|_| {
         (
-            vec![T::zero(); *channels],
-            vec![T::zero(); *channels],
-            vec![T::zero(); *channels],
-            vec![T::zero(); *sig_dim],
-            vec![T::zero(); *feat_dim],
-            vec![T::zero(); log_len],
-            vec![T::zero(); log_len],
-            vec![T::zero(); log_len],
+            SignatureFeatureStepper::<T>::new(&basis, &scaler),
+            vec![T::zero(); basis.feat_dim],
         )
-    } else {
-        (
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        )
-    };
+    });
 
     for (p, &tau_idx) in primal_rep
         .eval_stopping_steps
@@ -2865,31 +2962,19 @@ fn price_signature_bermudan_option_inner<T: Real>(
         .enumerate()
         .take(spec.n_eval_paths)
     {
-        let (base_idx, sign) = if spec.antithetic {
-            ((p / 2) as u64, if p % 2 == 0 { 1.0 } else { -1.0 })
-        } else {
-            (p as u64, 1.0)
-        };
-        let max_step_needed = if dual_info.is_some() {
-            n_steps
-        } else {
-            tau_idx
-        };
+        let (base_idx, sign) = antithetic_draw_index(p, spec.antithetic);
+        let max_step_needed = if dual_rep.is_some() { n_steps } else { tau_idx };
 
         let mut s = spec.spot;
         let g0 = intrinsic_real(s, spec.strike, is_call, smooth_w);
         let mut chosen_payoff = if tau_idx == 0 { g0 } else { T::zero() };
 
-        if let Some((ref dual_rep, ref scaler, ref lyndon_opt, channels, offsets, _, feat_dim)) =
-            dual_info
-        {
+        if let (Some(dual_rep), Some((stepper, phi))) = (dual_rep.as_ref(), dual_state.as_mut()) {
             a_steps.clear();
             a_steps.push(g0);
-            sig.fill(T::zero());
-            sig[0] = T::one();
+            stepper.reset(0.0, &[s], g0);
             phi.fill(T::zero());
             phi[0] = T::one();
-            scaler.write_augmented_point(0.0, &[s], g0, spec.augmentation, &mut prev_aug);
             let mut m_acc = T::zero();
             let weights = &dual_rep.weights;
 
@@ -2902,7 +2987,7 @@ fn price_signature_bermudan_option_inner<T: Real>(
                 let z_draw = rng.normal4(base_idx, (k - 1) as u32)[0] * sign;
                 let dw = sqrt_dt * z_draw;
                 let mut integrand = T::zero();
-                for d in 0..feat_dim {
+                for d in 0..basis.feat_dim {
                     let w = weights[d];
                     if w != 0.0 && (phi[d].val() != 0.0 || phi[d].has_nonzero_derivative_lanes()) {
                         integrand += phi[d] * w;
@@ -2919,34 +3004,7 @@ fn price_signature_bermudan_option_inner<T: Real>(
                 a_steps.push(zk - m_acc);
 
                 if k < max_step_needed {
-                    let tau_k = (k as f64) / (n_steps as f64);
-                    scaler.write_augmented_point(tau_k, &[s], gk, spec.augmentation, &mut curr_aug);
-                    for c_idx in 0..channels {
-                        dx[c_idx] = curr_aug[c_idx] - prev_aug[c_idx];
-                        prev_aug[c_idx] = curr_aug[c_idx];
-                    }
-                    step_signature_unchecked(
-                        &mut sig,
-                        &dx,
-                        channels,
-                        spec.truncation_level,
-                        &offsets,
-                    );
-                    match spec.basis_kind {
-                        SignatureBasisKind::TruncatedSignature => {
-                            phi.copy_from_slice(&sig);
-                        }
-                        SignatureBasisKind::TruncatedLogSignature => {
-                            phi[0] = T::one();
-                            lyndon_opt.as_ref().unwrap().extract_into(
-                                &sig,
-                                &mut x_scratch,
-                                &mut prod_scratch,
-                                &mut log_scratch,
-                                &mut phi[1..],
-                            );
-                        }
-                    }
+                    stepper.advance((k as f64) / (n_steps as f64), &[s], gk, phi);
                 }
             }
             let mut a_max_val = f64::NEG_INFINITY;
@@ -2987,22 +3045,21 @@ fn price_signature_bermudan_option_inner<T: Real>(
             "non-finite primal signature stopping value".into(),
         ));
     }
-    let (dual_smooth_value, dual_exact_upper_bound, dual_se) =
-        if let Some((dual_rep, _, _, _, _, _, _)) = dual_info {
-            let dv = dual_sum * inv_eval;
-            if !dv.all_lanes_finite() {
-                return Err(SignatureStoppingError::DualOptimizationFailed(
-                    "non-finite dual signature stopping value".into(),
-                ));
-            }
-            (
-                Some(dv),
-                Some(dual_rep.upper_bound),
-                Some(dual_rep.upper_se),
-            )
-        } else {
-            (None, None, None)
-        };
+    let (dual_smooth_value, dual_exact_upper_bound, dual_se) = if let Some(dual_rep) = dual_rep {
+        let dv = dual_sum * inv_eval;
+        if !dv.all_lanes_finite() {
+            return Err(SignatureStoppingError::DualOptimizationFailed(
+                "non-finite dual signature stopping value".into(),
+            ));
+        }
+        (
+            Some(dv),
+            Some(dual_rep.upper_bound),
+            Some(dual_rep.upper_se),
+        )
+    } else {
+        (None, None, None)
+    };
 
     Ok(SignatureBermudanResult {
         primal_value,

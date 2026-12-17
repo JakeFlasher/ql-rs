@@ -1531,3 +1531,378 @@ fn kls_grid_resolution_stress_and_boundary_beta_nu_ad_limits() {
     assert!(y_bd.val() == f64::NEG_INFINITY && !y_bd.d[0].is_nan());
     assert!(z_bd.val() == f64::NEG_INFINITY && !z_bd.d[0].is_nan());
 }
+
+#[test]
+fn carr_madan_surface_generic_real_prices_implied_local_vols_and_rollback() {
+    // 1. Flat shifted-lognormal surface with varying forwards verifies exact implied vol
+    //    and Dupire local vol recovery along forward-moneyness rays.
+    let shift = 0.03;
+    let flat_vol = 0.30;
+    let fine_m: Vec<f64> = (0..=40).map(|i| 0.5 + 0.025 * i as f64).collect();
+    let flat_exp = vec![0.5, 1.0, 1.5, 2.0];
+    let flat_fwd = vec![0.015, 0.020, 0.025, 0.030];
+    let flat_vols = vec![vec![flat_vol; fine_m.len()]; flat_exp.len()];
+    let flat_surf = CarrMadanSurface::from_moneyness_implied_vols(
+        flat_exp,
+        flat_fwd,
+        fine_m,
+        &flat_vols,
+        CarrMadanVolQuoteKind::shifted_lognormal(shift),
+    )
+    .unwrap();
+    assert!(flat_surf.surface_arbitrage_free());
+    let iv_mid = flat_surf.implied_vol(1.25, 0.0225).unwrap();
+    let lv_mid = flat_surf.local_vol(1.25, 0.0225).unwrap();
+    assert_close(iv_mid, flat_vol, 3e-3, "flat shifted-lognormal implied_vol");
+    assert_close(lv_mid, flat_vol, 5e-3, "flat shifted-lognormal local_vol");
+
+    // 2. Shifted-lognormal skewed surface: verify Dual<6> and TapeVar sensitivities of
+    //    surface call_price, implied_vol, and local_vol w.r.t.
+    //    [0]=vol quote[1][4], [1]=strike[4], [2]=expiry[1], [3]=forward[1], [4]=query_k, [5]=query_t.
+    let base_exp = vec![0.5, 1.0, 2.0];
+    let base_fwd = vec![0.020, 0.025, 0.032];
+    let base_strikes = vec![
+        -0.010, 0.000, 0.010, 0.018, 0.026, 0.034, 0.044, 0.056, 0.070,
+    ];
+    let base_vols: Vec<Vec<f64>> = base_exp
+        .iter()
+        .zip(&base_fwd)
+        .enumerate()
+        .map(|(ti, (_, &f))| {
+            let lvl = 0.28 + 0.02 * (ti as f64);
+            base_strikes
+                .iter()
+                .map(|&k| lvl - 0.35 * (k - f) + 1.2 * (k - f) * (k - f))
+                .collect()
+        })
+        .collect();
+
+    let vq0 = base_vols[1][4];
+    let sk0 = base_strikes[4];
+    let te0 = base_exp[1];
+    let fw0 = base_fwd[1];
+    let qk0 = 0.030;
+    let qt0 = 1.35;
+
+    let eval_f64 = |vq: f64, sk: f64, te: f64, fw: f64, qk: f64, qt: f64| -> (f64, f64, f64) {
+        let mut ex = base_exp.clone();
+        let mut fwds = base_fwd.clone();
+        let mut ks = base_strikes.clone();
+        let mut vs = base_vols.clone();
+        ex[1] = te;
+        fwds[1] = fw;
+        ks[4] = sk;
+        vs[1][4] = vq;
+        let s = CarrMadanSurface::from_implied_vols(
+            ex,
+            fwds,
+            ks,
+            &vs,
+            CarrMadanVolQuoteKind::shifted_lognormal(shift),
+        )
+        .unwrap();
+        assert!(s.surface_arbitrage_free());
+        (
+            s.call_price(qt, qk).unwrap(),
+            s.implied_vol(qt, qk).unwrap(),
+            s.local_vol(qt, qk).unwrap(),
+        )
+    };
+
+    // Dual<6>
+    let mut ex_d: Vec<Dual<6>> = base_exp.iter().map(|&x| Dual::from_f64(x)).collect();
+    let mut fw_d: Vec<Dual<6>> = base_fwd.iter().map(|&x| Dual::from_f64(x)).collect();
+    let mut ks_d: Vec<Dual<6>> = base_strikes.iter().map(|&x| Dual::from_f64(x)).collect();
+    let mut vs_d: Vec<Vec<Dual<6>>> = base_vols
+        .iter()
+        .map(|row| row.iter().map(|&x| Dual::from_f64(x)).collect())
+        .collect();
+    vs_d[1][4] = Dual::variable(vq0, 0);
+    ks_d[4] = Dual::variable(sk0, 1);
+    ex_d[1] = Dual::variable(te0, 2);
+    fw_d[1] = Dual::variable(fw0, 3);
+    let qk_d = Dual::variable(qk0, 4);
+    let qt_d = Dual::variable(qt0, 5);
+    let surf_d = CarrMadanSurface::from_implied_vols(
+        ex_d,
+        fw_d,
+        ks_d,
+        &vs_d,
+        CarrMadanVolQuoteKind::shifted_lognormal(shift),
+    )
+    .unwrap();
+    let c_d = surf_d.call_price(qt_d, qk_d).unwrap();
+    let iv_d = surf_d.implied_vol(qt_d, qk_d).unwrap();
+    let lv_d = surf_d.local_vol(qt_d, qk_d).unwrap();
+
+    // Central finite differences
+    let hs = [1e-6, 1e-6, 1e-6, 1e-6, 1e-6, 1e-6];
+    let mut fd_c = [0.0; 6];
+    let mut fd_iv = [0.0; 6];
+    let mut fd_lv = [0.0; 6];
+    let p0 = [vq0, sk0, te0, fw0, qk0, qt0];
+    for lane in 0..6 {
+        let mut pp = p0;
+        let mut pm = p0;
+        pp[lane] += hs[lane];
+        pm[lane] -= hs[lane];
+        let (cp, ivp, lvp) = eval_f64(pp[0], pp[1], pp[2], pp[3], pp[4], pp[5]);
+        let (cm, ivm, lvm) = eval_f64(pm[0], pm[1], pm[2], pm[3], pm[4], pm[5]);
+        fd_c[lane] = (cp - cm) / (2.0 * hs[lane]);
+        fd_iv[lane] = (ivp - ivm) / (2.0 * hs[lane]);
+        fd_lv[lane] = (lvp - lvm) / (2.0 * hs[lane]);
+    }
+    for lane in 0..6 {
+        assert_close(
+            c_d.d[lane],
+            fd_c[lane],
+            1e-6 * (1.0 + fd_c[lane].abs()),
+            &format!("Dual call_price lane {lane}"),
+        );
+        assert_close(
+            iv_d.d[lane],
+            fd_iv[lane],
+            1e-5 * (1.0 + fd_iv[lane].abs()),
+            &format!("Dual implied_vol lane {lane}"),
+        );
+        assert_close(
+            lv_d.d[lane],
+            fd_lv[lane],
+            1e-5 * (1.0 + fd_lv[lane].abs()),
+            &format!("Dual local_vol lane {lane}"),
+        );
+    }
+
+    // Reverse-mode TapeVar parity with Dual<6>
+    let guard = TapeScope::guard();
+    let (tv_vq, tv_sk, tv_te, tv_fw, tv_qk, tv_qt) = TapeScope::with_active(|t| {
+        (
+            t.input(vq0),
+            t.input(sk0),
+            t.input(te0),
+            t.input(fw0),
+            t.input(qk0),
+            t.input(qt0),
+        )
+    });
+    let mut ex_t: Vec<TapeVar<f64>> = base_exp.iter().map(|&x| TapeVar::from_f64(x)).collect();
+    let mut fw_t: Vec<TapeVar<f64>> = base_fwd.iter().map(|&x| TapeVar::from_f64(x)).collect();
+    let mut ks_t: Vec<TapeVar<f64>> = base_strikes.iter().map(|&x| TapeVar::from_f64(x)).collect();
+    let mut vs_t: Vec<Vec<TapeVar<f64>>> = base_vols
+        .iter()
+        .map(|row| row.iter().map(|&x| TapeVar::from_f64(x)).collect())
+        .collect();
+    vs_t[1][4] = tv_vq;
+    ks_t[4] = tv_sk;
+    ex_t[1] = tv_te;
+    fw_t[1] = tv_fw;
+    let surf_t = CarrMadanSurface::from_implied_vols(
+        ex_t.clone(),
+        fw_t.clone(),
+        ks_t.clone(),
+        &vs_t,
+        CarrMadanVolQuoteKind::shifted_lognormal(shift),
+    )
+    .unwrap();
+    let c_t = surf_t.call_price(tv_qt, tv_qk).unwrap();
+    let iv_t = surf_t.implied_vol(tv_qt, tv_qk).unwrap();
+    let lv_t = surf_t.local_vol(tv_qt, tv_qk).unwrap();
+
+    let adj_c = TapeScope::gradient_from(c_t);
+    let adj_iv = TapeScope::gradient_from(iv_t);
+    let adj_lv = TapeScope::gradient_from(lv_t);
+    let vars = [tv_vq, tv_sk, tv_te, tv_fw, tv_qk, tv_qt];
+    for (lane, &v) in vars.iter().enumerate() {
+        assert_close(
+            adj_c.gradient(v),
+            c_d.d[lane],
+            1e-11 * (1.0 + c_d.d[lane].abs()),
+            &format!("TapeVar vs Dual call_price lane {lane}"),
+        );
+        assert_close(
+            adj_iv.gradient(v),
+            iv_d.d[lane],
+            1e-10 * (1.0 + iv_d.d[lane].abs()),
+            &format!("TapeVar vs Dual implied_vol lane {lane}"),
+        );
+        assert_close(
+            adj_lv.gradient(v),
+            lv_d.d[lane],
+            1e-10 * (1.0 + lv_d.d[lane].abs()),
+            &format!("TapeVar vs Dual local_vol lane {lane}"),
+        );
+    }
+
+    // 3. Normal (Bachelier) surface with negative strikes: verify Dual<4> & TapeVar vs central FD.
+    let norm_exp = vec![0.5, 1.5];
+    let norm_fwd = vec![0.005, 0.010];
+    let norm_strikes = vec![-0.025, -0.015, -0.005, 0.005, 0.015, 0.025, 0.035];
+    let norm_vols = vec![
+        vec![0.014, 0.0135, 0.013, 0.013, 0.0135, 0.014, 0.0145],
+        vec![0.0155, 0.015, 0.0145, 0.0145, 0.015, 0.0155, 0.016],
+    ];
+    let nv0 = norm_vols[0][3];
+    let nk0 = norm_strikes[3];
+    let nqk0 = 0.008;
+    let nqt0 = 1.0;
+    let eval_norm = |nv: f64, nk: f64, qk: f64, qt: f64| -> (f64, f64, f64) {
+        let mut ks = norm_strikes.clone();
+        let mut vs = norm_vols.clone();
+        ks[3] = nk;
+        vs[0][3] = nv;
+        let s = CarrMadanSurface::from_implied_vols(
+            norm_exp.clone(),
+            norm_fwd.clone(),
+            ks,
+            &vs,
+            CarrMadanVolQuoteKind::Normal,
+        )
+        .unwrap();
+        (
+            s.call_price(qt, qk).unwrap(),
+            s.implied_vol(qt, qk).unwrap(),
+            s.local_vol(qt, qk).unwrap(),
+        )
+    };
+    let mut nks_d: Vec<Dual<4>> = norm_strikes.iter().map(|&x| Dual::from_f64(x)).collect();
+    let mut nvs_d: Vec<Vec<Dual<4>>> = norm_vols
+        .iter()
+        .map(|r| r.iter().map(|&x| Dual::from_f64(x)).collect())
+        .collect();
+    nvs_d[0][3] = Dual::variable(nv0, 0);
+    nks_d[3] = Dual::variable(nk0, 1);
+    let nsurf_d = CarrMadanSurface::from_implied_vols(
+        norm_exp.iter().map(|&x| Dual::from_f64(x)).collect(),
+        norm_fwd.iter().map(|&x| Dual::from_f64(x)).collect(),
+        nks_d,
+        &nvs_d,
+        CarrMadanVolQuoteKind::Normal,
+    )
+    .unwrap();
+    let nc_d = nsurf_d
+        .call_price(Dual::variable(nqt0, 3), Dual::variable(nqk0, 2))
+        .unwrap();
+    let niv_d = nsurf_d
+        .implied_vol(Dual::variable(nqt0, 3), Dual::variable(nqk0, 2))
+        .unwrap();
+    let nlv_d = nsurf_d
+        .local_vol(Dual::variable(nqt0, 3), Dual::variable(nqk0, 2))
+        .unwrap();
+    let np0 = [nv0, nk0, nqk0, nqt0];
+    for lane in 0..4 {
+        let mut pp = np0;
+        let mut pm = np0;
+        pp[lane] += 1e-6;
+        pm[lane] -= 1e-6;
+        let (cp, ivp, lvp) = eval_norm(pp[0], pp[1], pp[2], pp[3]);
+        let (cm, ivm, lvm) = eval_norm(pm[0], pm[1], pm[2], pm[3]);
+        let fc = (cp - cm) / 2e-6;
+        let fiv = (ivp - ivm) / 2e-6;
+        let flv = (lvp - lvm) / 2e-6;
+        assert_close(
+            nc_d.d[lane],
+            fc,
+            1e-6 * (1.0 + fc.abs()),
+            &format!("Normal call_price lane {lane}"),
+        );
+        assert_close(
+            niv_d.d[lane],
+            fiv,
+            1e-5 * (1.0 + fiv.abs()),
+            &format!("Normal implied_vol lane {lane}"),
+        );
+        assert_close(
+            nlv_d.d[lane],
+            flv,
+            1e-5 * (1.0 + flv.abs()),
+            &format!("Normal local_vol lane {lane}"),
+        );
+    }
+
+    // 4. TapeScope::rollback_on_err on CarrMadanSurface error paths.
+    let snap = TapeScope::with_active(|t| t.len());
+    // Fail on second slice after first slice recorded Black-76 ops:
+    let mut bad_vs = vs_t;
+    bad_vs[1][0] = TapeVar::from_f64(-0.1);
+    assert!(matches!(
+        CarrMadanSurface::from_implied_vols(
+            ex_t,
+            fw_t,
+            ks_t,
+            &bad_vs,
+            CarrMadanVolQuoteKind::shifted_lognormal(shift),
+        ),
+        Err(CarrMadanError::InvalidInput(_))
+    ));
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        snap,
+        "CarrMadanSurface::from_implied_vols Err leaked tape ops"
+    );
+
+    // Fail on local_vol expiry > max expiry after forward interpolation ops:
+    assert!(matches!(
+        surf_t.local_vol(TapeVar::from_f64(5.0), tv_qk),
+        Err(CarrMadanError::InvalidInput(_))
+    ));
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        snap,
+        "CarrMadanSurface::local_vol Err leaked tape ops"
+    );
+
+    // Fail on implied_vol with shifted strike <= 0:
+    assert!(matches!(
+        surf_t.implied_vol(tv_qt, TapeVar::from_f64(-shift)),
+        Err(CarrMadanError::InvalidInput(_))
+    ));
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        snap,
+        "CarrMadanSurface::implied_vol Err leaked tape ops"
+    );
+    // 5. Short-end (T <= T_0) and single-slice Dupire local_vol must remain bounded
+    //    (no O(T^{-1/2}) blow-up as T -> 0+) and recover flat vol cleanly for both
+    //    ShiftedLognormal and Normal surfaces.
+    let flat_vol_ln = 0.30;
+    let k_short: Vec<f64> = (0..41).map(|i| 40.0 + 3.0 * i as f64).collect();
+    let single_ln = CarrMadanSurface::from_implied_vols(
+        vec![0.5],
+        vec![100.0],
+        k_short.clone(),
+        &[vec![flat_vol_ln; k_short.len()]],
+        CarrMadanVolQuoteKind::shifted_lognormal(0.0),
+    )
+    .unwrap();
+    for &t_q in &[1e-6, 0.005, 0.05, 0.25, 0.5] {
+        for &k_q in &[80.0, 100.0, 120.0] {
+            let lv = single_ln.local_vol(t_q, k_q).unwrap();
+            assert_close(
+                lv,
+                flat_vol_ln,
+                5e-3,
+                &format!("short-end ShiftedLognormal local_vol(T={t_q}, K={k_q})"),
+            );
+        }
+    }
+    let flat_vol_norm = 0.0080;
+    let k_short_n: Vec<f64> = (-20..=20).map(|i| 0.02 + 0.0015 * i as f64).collect();
+    let single_norm = CarrMadanSurface::from_implied_vols(
+        vec![0.5],
+        vec![0.02],
+        k_short_n.clone(),
+        &[vec![flat_vol_norm; k_short_n.len()]],
+        CarrMadanVolQuoteKind::Normal,
+    )
+    .unwrap();
+    for &t_q in &[1e-6, 0.05, 0.5] {
+        let lv = single_norm.local_vol(t_q, 0.02).unwrap();
+        assert_close(
+            lv,
+            flat_vol_norm,
+            2e-4,
+            &format!("short-end Normal local_vol(T={t_q})"),
+        );
+    }
+    drop(guard);
+}

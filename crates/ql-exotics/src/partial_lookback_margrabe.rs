@@ -1,12 +1,18 @@
 //! Analytical engines for Heynen--Kat continuous partial-time lookback options
-//! and Bjerksund--Stensland American Margrabe exchange options:
+//! and American Margrabe exchange options (Bjerksund--Stensland single-boundary
+//! and Andersen--Lake coupled double-boundary `QD-FP` / `QD+` for $q_2 < q_1 < 0$):
 //!
 //! - `price_continuous_partial_fixed_lookback` (`AnalyticContinuousPartialFixedLookbackEngine`)
 //! - `price_continuous_partial_floating_lookback` (`AnalyticContinuousPartialFloatingLookbackEngine`)
 //! - `price_american_margrabe` (`AnalyticAmericanMargrabeEngine`)
+//! - `price_american_margrabe_double_boundary_report`
 
 use crate::lookback::{price_fixed_lookback_continuous, price_floating_lookback_continuous};
-use ql_ad::{Real, ift_lift_1d};
+use crate::qd_american::{
+    QdAmericanError, QdAmericanResult, QdAmericanSpec, QdExerciseBoundary, QdFpEquation,
+    QdFpScheme, QdPlusConfig, price_qd_fp_american, price_qd_plus_american,
+};
+use ql_ad::{Real, TapeScope, ift_lift_1d};
 use ql_instruments::{BjerksundStensland2002Engine, OptionType};
 use ql_math::bivariate_normal_cdf;
 use ql_vol::black_scholes_price;
@@ -16,13 +22,66 @@ use thiserror::Error;
 pub enum PartialLookbackMargrabeError {
     #[error("invalid exotic option input: {0}")]
     InvalidInput(&'static str),
+    /// Retained for public API compatibility; coupled double-boundary American exchange
+    /// regimes (`q2 < q1 < 0`) are now solved via Andersen--Lake coupled `QD-FP` / `QD+`.
     #[error("double-boundary American exchange regime (q1 < 0 and q2 < q1) is not supported")]
     UnsupportedDoubleBoundary,
+    #[error("American exchange numerical failure: {0}")]
+    NumericalFailure(&'static str),
 }
 
 // ============================================================================
 // Removable-singularity Taylor jet helpers at zero carry (x = 2*(r-q)/sigma^2 -> 0)
 // ============================================================================
+
+/// Returns $(g'(0), g''(0), g'''(0), g^{(4)}(0))$ for $g(\xi) = \Phi(x_0 + c\xi)$.
+#[inline]
+fn norm_cdf_deriv_jets_at_zero<T: Real>(x0: T, c: T) -> (T, T, T, T) {
+    let pdf = x0.norm_pdf();
+    let x0_2 = x0 * x0;
+    (
+        c * pdf,
+        -c * c * x0 * pdf,
+        c * c * c * (x0_2 - 1.0) * pdf,
+        c * c * c * c * x0 * (T::from_f64(3.0) - x0_2) * pdf,
+    )
+}
+
+/// Returns $(\psi(0), \psi'(0), \psi''(0), \psi'''(0))$ for the conditional normal term
+/// $\psi(\xi) = c_x \phi(x_0 + c_x \xi) \Phi\bigl(\frac{(y_0 - \rho x_0) + (c_y - \rho c_x)\xi}{z}\bigr)$.
+#[inline]
+fn bvn_cond_jets_at_zero<T: Real>(x0: T, cx: T, y0: T, cy: T, rho: T, z: T) -> (T, T, T, T) {
+    let w0 = (y0 - rho * x0) / z;
+    let cw = (cy - rho * cx) / z;
+    let s = cx * x0.norm_pdf();
+    let cdf_w0 = w0.norm_cdf();
+    let pdf_w0 = w0.norm_pdf();
+    let x0_2 = x0 * x0;
+    let w0_2 = w0 * w0;
+    (
+        s * cdf_w0,
+        s * (-cx * x0 * cdf_w0 + cw * pdf_w0),
+        s * (cx * cx * (x0_2 - 1.0) * cdf_w0 - (cx * cw * x0 * 2.0 + cw * cw * w0) * pdf_w0),
+        s * (cx * cx * cx * x0 * (T::from_f64(3.0) - x0_2) * cdf_w0
+            + (cx * cx * cw * (x0_2 - 1.0) * 3.0
+                + cx * cw * cw * x0 * w0 * 3.0
+                + cw * cw * cw * (w0_2 - 1.0))
+                * pdf_w0),
+    )
+}
+
+/// Combines $(g(0), g'(0), g''(0), g'''(0), g^{(4)}(0))$ with $e^{\gamma \xi}$ via
+/// Leibniz's rule to return $(H'(0), H''(0), H'''(0), H^{(4)}(0))$ for $H(\xi) = e^{\gamma\xi} g(\xi)$.
+#[inline]
+fn exp_leibniz_jets_at_zero<T: Real>(gamma: T, g0: T, g1: T, g2: T, g3: T, g4: T) -> (T, T, T, T) {
+    let gam2 = gamma * gamma;
+    (
+        gamma * g0 + g1,
+        gam2 * g0 + gamma * g1 * 2.0 + g2,
+        gam2 * gamma * g0 + gam2 * g1 * 3.0 + gamma * g2 * 3.0 + g3,
+        gam2 * gam2 * g0 + gam2 * gamma * g1 * 4.0 + gam2 * g2 * 6.0 + gamma * g3 * 4.0 + g4,
+    )
+}
 
 /// Given $g(\xi) = \Phi_2(h_0 + c_1 \xi, k_0 + c_2 \xi; \rho)$ with $|\rho| < 1$
 /// and $H(\xi) = e^{\gamma \xi} g(\xi)$, returns $(H'(0), H''(0), H'''(0), H^{(4)}(0))$
@@ -41,63 +100,16 @@ fn exp_bvn_jets_at_zero<T: Real>(gamma: T, h0: T, c1: T, k0: T, c2: T, rho: T) -
                 return exp_cdf_jets_at_zero(gamma, k0, c2);
             }
         } else if (h0 + k0).val() > 0.0 {
-            let ph = h0.norm_pdf();
-            let pk = k0.norm_pdf();
-            let p1 = c1 * ph + c2 * pk;
-            let p2 = -c1 * c1 * h0 * ph - c2 * c2 * k0 * pk;
-            let p3 = c1 * c1 * c1 * (h0 * h0 - 1.0) * ph + c2 * c2 * c2 * (k0 * k0 - 1.0) * pk;
-            let p4 = c1 * c1 * c1 * c1 * h0 * (T::from_f64(3.0) - h0 * h0) * ph
-                + c2 * c2 * c2 * c2 * k0 * (T::from_f64(3.0) - k0 * k0) * pk;
-            (p1, p2, p3, p4)
+            let (a1, a2, a3, a4) = norm_cdf_deriv_jets_at_zero(h0, c1);
+            let (b1, b2, b3, b4) = norm_cdf_deriv_jets_at_zero(k0, c2);
+            (a1 + b1, a2 + b2, a3 + b3, a4 + b4)
         } else {
             (T::zero(), T::zero(), T::zero(), T::zero())
         }
     } else {
         let z = one_minus_rho2.sqrt();
-        // Term A: psi_A(xi) = c1 * phi(h0 + c1*xi) * Phi(a0 + alpha1*xi)
-        let a0 = (k0 - rho * h0) / z;
-        let alpha1 = (c2 - rho * c1) / z;
-        let phi_h0 = h0.norm_pdf();
-        let cdf_a0 = a0.norm_cdf();
-        let pdf_a0 = a0.norm_pdf();
-        let h0_2 = h0 * h0;
-        let a0_2 = a0 * a0;
-        let psi_a0 = c1 * phi_h0 * cdf_a0;
-        let psi_a1 = c1 * phi_h0 * (-c1 * h0 * cdf_a0 + alpha1 * pdf_a0);
-        let psi_a2 = c1
-            * phi_h0
-            * (c1 * c1 * (h0_2 - 1.0) * cdf_a0
-                - (c1 * alpha1 * h0 * 2.0 + alpha1 * alpha1 * a0) * pdf_a0);
-        let psi_a3 = c1
-            * phi_h0
-            * (c1 * c1 * c1 * h0 * (T::from_f64(3.0) - h0_2) * cdf_a0
-                + (c1 * c1 * alpha1 * (h0_2 - 1.0) * 3.0
-                    + c1 * alpha1 * alpha1 * h0 * a0 * 3.0
-                    + alpha1 * alpha1 * alpha1 * (a0_2 - 1.0))
-                    * pdf_a0);
-
-        // Term B: psi_B(xi) = c2 * phi(k0 + c2*xi) * Phi(b0 + beta1*xi)
-        let b0 = (h0 - rho * k0) / z;
-        let beta1 = (c1 - rho * c2) / z;
-        let phi_k0 = k0.norm_pdf();
-        let cdf_b0 = b0.norm_cdf();
-        let pdf_b0 = b0.norm_pdf();
-        let k0_2 = k0 * k0;
-        let b0_2 = b0 * b0;
-        let psi_b0 = c2 * phi_k0 * cdf_b0;
-        let psi_b1 = c2 * phi_k0 * (-c2 * k0 * cdf_b0 + beta1 * pdf_b0);
-        let psi_b2 = c2
-            * phi_k0
-            * (c2 * c2 * (k0_2 - 1.0) * cdf_b0
-                - (c2 * beta1 * k0 * 2.0 + beta1 * beta1 * b0) * pdf_b0);
-        let psi_b3 = c2
-            * phi_k0
-            * (c2 * c2 * c2 * k0 * (T::from_f64(3.0) - k0_2) * cdf_b0
-                + (c2 * c2 * beta1 * (k0_2 - 1.0) * 3.0
-                    + c2 * beta1 * beta1 * k0 * b0 * 3.0
-                    + beta1 * beta1 * beta1 * (b0_2 - 1.0))
-                    * pdf_b0);
-
+        let (psi_a0, psi_a1, psi_a2, psi_a3) = bvn_cond_jets_at_zero(h0, c1, k0, c2, rho, z);
+        let (psi_b0, psi_b1, psi_b2, psi_b3) = bvn_cond_jets_at_zero(k0, c2, h0, c1, rho, z);
         (
             psi_a0 + psi_b0,
             psi_a1 + psi_b1,
@@ -105,64 +117,28 @@ fn exp_bvn_jets_at_zero<T: Real>(gamma: T, h0: T, c1: T, k0: T, c2: T, rho: T) -
             psi_a3 + psi_b3,
         )
     };
-
-    let gam2 = gamma * gamma;
-    let h1 = gamma * g0 + g1;
-    let h2 = gam2 * g0 + gamma * g1 * 2.0 + g2;
-    let h3 = gam2 * gamma * g0 + gam2 * g1 * 3.0 + gamma * g2 * 3.0 + g3;
-    let h4 = gam2 * gam2 * g0 + gam2 * gamma * g1 * 4.0 + gam2 * g2 * 6.0 + gamma * g3 * 4.0 + g4;
-    (h1, h2, h3, h4)
+    exp_leibniz_jets_at_zero(gamma, g0, g1, g2, g3, g4)
 }
 
 /// Returns $(H'(0), H''(0), H'''(0), H^{(4)}(0))$ for $H(\xi) = e^{\gamma \xi} \Phi(a_0 + c_1 \xi)$.
 #[inline]
 fn exp_cdf_jets_at_zero<T: Real>(gamma: T, a0: T, c1: T) -> (T, T, T, T) {
-    let g0 = a0.norm_cdf();
-    let pdf = a0.norm_pdf();
-    let a0_2 = a0 * a0;
-    let g1 = c1 * pdf;
-    let g2 = -c1 * c1 * a0 * pdf;
-    let g3 = c1 * c1 * c1 * (a0_2 - 1.0) * pdf;
-    let g4 = c1 * c1 * c1 * c1 * a0 * (T::from_f64(3.0) - a0_2) * pdf;
-    let gam2 = gamma * gamma;
-    let h1 = gamma * g0 + g1;
-    let h2 = gam2 * g0 + gamma * g1 * 2.0 + g2;
-    let h3 = gam2 * gamma * g0 + gam2 * g1 * 3.0 + gamma * g2 * 3.0 + g3;
-    let h4 = gam2 * gam2 * g0 + gam2 * gamma * g1 * 4.0 + gam2 * g2 * 6.0 + gamma * g3 * 4.0 + g4;
-    (h1, h2, h3, h4)
+    let (g1, g2, g3, g4) = norm_cdf_deriv_jets_at_zero(a0, c1);
+    exp_leibniz_jets_at_zero(gamma, a0.norm_cdf(), g1, g2, g3, g4)
 }
 
 /// Returns $(H'(0), H''(0), H'''(0), H^{(4)}(0))$ for $H(\xi) = e^{\gamma \xi} \Phi(a_0 + c_1 \xi) \Phi(b_0 + c_2 \xi)$.
 #[inline]
 fn exp_prod_cdf_jets_at_zero<T: Real>(gamma: T, a0: T, c1: T, b0: T, c2: T) -> (T, T, T, T) {
-    let fa0 = a0.norm_cdf();
-    let pa0 = a0.norm_pdf();
-    let a0_2 = a0 * a0;
-    let fa1 = c1 * pa0;
-    let fa2 = -c1 * c1 * a0 * pa0;
-    let fa3 = c1 * c1 * c1 * (a0_2 - 1.0) * pa0;
-    let fa4 = c1 * c1 * c1 * c1 * a0 * (T::from_f64(3.0) - a0_2) * pa0;
-
-    let fb0 = b0.norm_cdf();
-    let pb0 = b0.norm_pdf();
-    let b0_2 = b0 * b0;
-    let fb1 = c2 * pb0;
-    let fb2 = -c2 * c2 * b0 * pb0;
-    let fb3 = c2 * c2 * c2 * (b0_2 - 1.0) * pb0;
-    let fb4 = c2 * c2 * c2 * c2 * b0 * (T::from_f64(3.0) - b0_2) * pb0;
+    let (fa0, (fa1, fa2, fa3, fa4)) = (a0.norm_cdf(), norm_cdf_deriv_jets_at_zero(a0, c1));
+    let (fb0, (fb1, fb2, fb3, fb4)) = (b0.norm_cdf(), norm_cdf_deriv_jets_at_zero(b0, c2));
 
     let g0 = fa0 * fb0;
     let g1 = fa1 * fb0 + fa0 * fb1;
     let g2 = fa2 * fb0 + fa1 * fb1 * 2.0 + fa0 * fb2;
     let g3 = fa3 * fb0 + (fa2 * fb1 + fa1 * fb2) * 3.0 + fa0 * fb3;
     let g4 = fa4 * fb0 + (fa3 * fb1 + fa1 * fb3) * 4.0 + fa2 * fb2 * 6.0 + fa0 * fb4;
-
-    let gam2 = gamma * gamma;
-    let h1 = gamma * g0 + g1;
-    let h2 = gam2 * g0 + gamma * g1 * 2.0 + g2;
-    let h3 = gam2 * gamma * g0 + gam2 * g1 * 3.0 + gamma * g2 * 3.0 + g3;
-    let h4 = gam2 * gam2 * g0 + gam2 * gamma * g1 * 4.0 + gam2 * g2 * 6.0 + gamma * g3 * 4.0 + g4;
-    (h1, h2, h3, h4)
+    exp_leibniz_jets_at_zero(gamma, g0, g1, g2, g3, g4)
 }
 
 // ============================================================================
@@ -595,15 +571,23 @@ pub fn price_continuous_partial_floating_lookback<T: Real>(
 // 3. Bjerksund--Stensland American Margrabe Exchange Option Engine
 // ============================================================================
 
-/// Bjerksund--Stensland approximation variant for `price_american_margrabe_with_model`.
+/// Pricing model variant for `price_american_margrabe_with_model`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AmericanMargrabeModel {
     /// QuantLib `AnalyticAmericanMargrabeEngine` (`BjerksundStenslandApproximationEngine`
-    /// with optimal flat-trigger search for negative carry and smooth $\beta \to 1$ limit).
+    /// with optimal flat-trigger search for negative carry and smooth $\beta \to 1$ limit);
+    /// automatically routes the double-boundary regime ($q_2 < q_1 < 0$) to `QdFp` (`Accurate`).
     #[default]
     QuantLibBjerksundStensland,
-    /// Two-stage Bjerksund & Stensland (2002) numeraire reduction (`BjerksundStensland2002Engine`).
+    /// Two-stage Bjerksund & Stensland (2002) numeraire reduction (`BjerksundStensland2002Engine`);
+    /// automatically routes the double-boundary regime ($q_2 < q_1 < 0$) to `QdFp` (`Accurate`).
     BjerksundStensland2002,
+    /// Andersen--Lake `QD-FP` Chebyshev collocation engine (`QdFpScheme::Accurate`, `QdFpEquation::Auto`)
+    /// across all carry regimes including double-boundary $q_2 < q_1 < 0$.
+    QdFp,
+    /// Li (2009) `QD+` approximation (`QdPlusConfig::default()`)
+    /// across all carry regimes including double-boundary $q_2 < q_1 < 0$.
+    QdPlus,
 }
 
 /// Specification for `price_american_margrabe` (`AnalyticAmericanMargrabeEngine`):
@@ -621,6 +605,78 @@ pub struct AmericanMargrabeSpec<T: Real = f64> {
     pub vol2: T,
     pub correlation: T,
     pub expiry: T,
+}
+
+/// Double-boundary American Margrabe exchange report for $q_2 < q_1 < 0$,
+/// returning the American price, European Margrabe bound, early-exercise premium,
+/// critical intersection horizon $\tau^*$, and dimensionless exchange-ratio
+/// exercise boundaries $[b_\ell(\tau), b_u(\tau)]$ for $Y = (Q_1 S_1)/(Q_2 S_2)$.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AmericanMargrabeDoubleBoundaryReport<T: Real = f64> {
+    /// American exchange option value $V(S_1, S_2, T)$.
+    pub price: T,
+    /// European Margrabe exchange lower bound $V_{\text{Euro}}(S_1, S_2, T)$.
+    pub european_price: T,
+    /// Early-exercise premium $(V - V_{\text{Euro}})_+$.
+    pub early_exercise_premium: T,
+    /// Composite exchange volatility $\sigma_M = \sqrt{\sigma_1^2 - 2\rho\sigma_1\sigma_2 + \sigma_2^2}$.
+    pub composite_vol: T,
+    /// Option expiry $T$.
+    pub expiry: T,
+    /// Critical intersection horizon $\tau^*$ where $b_\ell(\tau^*) = b_u(\tau^*)$,
+    /// if $\tau^* \le T$ (otherwise `None`).
+    pub critical_horizon: Option<T>,
+    /// Time-to-expiry collocation nodes $\tau_k \in [0, \min(T, \tau^*)]$.
+    pub tau_nodes: Vec<T>,
+    /// Lower dimensionless exchange-ratio boundary nodes $b_\ell(\tau_k) = 1 / B_{u,\text{dual}}(\tau_k)$
+    /// with terminal limit $b_\ell(0^+) = 1$.
+    pub lower_ratio_boundary_nodes: Vec<T>,
+    /// Upper dimensionless exchange-ratio boundary nodes $b_u(\tau_k) = 1 / B_{\ell,\text{dual}}(\tau_k)$
+    /// with terminal limit $b_u(0^+) = q_2 / q_1$.
+    pub upper_ratio_boundary_nodes: Vec<T>,
+    dual_boundary: Option<QdExerciseBoundary<T>>,
+    terminal_upper_ratio: T,
+}
+
+impl<T: Real> AmericanMargrabeDoubleBoundaryReport<T> {
+    /// Returns the terminal dimensionless exchange-ratio exercise interval
+    /// $(b_\ell(0^+), b_u(0^+)) = (1, q_2 / q_1)$.
+    pub fn terminal_ratio_limits(&self) -> (T, T) {
+        (T::one(), self.terminal_upper_ratio)
+    }
+
+    /// Evaluates the dimensionless exchange-ratio exercise interval
+    /// $(b_\ell(\tau), b_u(\tau)) = (1 / B_{u,\text{dual}}(\tau), 1 / B_{\ell,\text{dual}}(\tau))$
+    /// at time-to-expiry $\tau \ge 0$, where immediate exercise is optimal for
+    /// $b_\ell(\tau) \le (Q_1 S_1)/(Q_2 S_2) \le b_u(\tau)$.
+    ///
+    /// Returns `None` if $\tau < 0$, $\tau$ is non-finite, or $\tau > \tau^*$.
+    pub fn ratio_boundary_pair_at_tau(&self, tau: T) -> Option<(T, T)> {
+        if !tau.all_lanes_finite() || tau.val() < 0.0 {
+            return None;
+        }
+        match &self.dual_boundary {
+            Some(bnd) => {
+                let (bl_dual, bu_dual) = bnd.boundary_pair_at_tau(tau)?;
+                if bl_dual.val() <= 0.0 || bu_dual.val() <= 0.0 {
+                    None
+                } else {
+                    Some((T::one() / bu_dual, T::one() / bl_dual))
+                }
+            }
+            None => Some((T::one(), self.terminal_upper_ratio)),
+        }
+    }
+
+    /// Evaluates the lower dimensionless exchange-ratio exercise boundary $b_\ell(\tau)$.
+    pub fn lower_ratio_boundary_at_tau(&self, tau: T) -> Option<T> {
+        self.ratio_boundary_pair_at_tau(tau).map(|(bl, _)| bl)
+    }
+
+    /// Evaluates the upper dimensionless exchange-ratio exercise boundary $b_u(\tau)$.
+    pub fn upper_ratio_boundary_at_tau(&self, tau: T) -> Option<T> {
+        self.ratio_boundary_pair_at_tau(tau).map(|(_, bu)| bu)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -976,12 +1032,22 @@ fn quantlib_bjerksund_stensland_call<T: Real>(
     approx.max_val(euro).max_val(intrinsic)
 }
 
-/// Prices an American Margrabe exchange option (`AnalyticAmericanMargrabeEngine`)
-/// using the chosen Bjerksund--Stensland approximation variant.
-pub fn price_american_margrabe_with_model<T: Real>(
+#[inline]
+fn map_qd_american_error(err: QdAmericanError) -> PartialLookbackMargrabeError {
+    match err {
+        QdAmericanError::InvalidInput(msg) => PartialLookbackMargrabeError::InvalidInput(msg),
+        QdAmericanError::UnsupportedDoubleBoundary => {
+            PartialLookbackMargrabeError::UnsupportedDoubleBoundary
+        }
+        QdAmericanError::NumericalFailure(msg) => {
+            PartialLookbackMargrabeError::NumericalFailure(msg)
+        }
+    }
+}
+
+fn validate_american_margrabe_spec<T: Real>(
     spec: &AmericanMargrabeSpec<T>,
-    model: AmericanMargrabeModel,
-) -> Result<T, PartialLookbackMargrabeError> {
+) -> Result<(), PartialLookbackMargrabeError> {
     let inputs = [
         spec.spot1,
         spec.spot2,
@@ -1024,71 +1090,390 @@ pub fn price_american_margrabe_with_model<T: Real>(
             "expiry must be non-negative",
         ));
     }
+    Ok(())
+}
 
-    // Double-boundary check on reduced American call (rate = q2, div = q1).
-    if spec.div_yield1.val() < 0.0 && spec.div_yield2.val() < spec.div_yield1.val() {
-        return Err(PartialLookbackMargrabeError::UnsupportedDoubleBoundary);
-    }
-
-    let s = spec.quantity1 * spec.spot1;
-    let x = spec.quantity2 * spec.spot2;
-    let intrinsic = (s - x).max_val(T::zero());
-
-    if spec.expiry.val() == 0.0 {
-        return Ok(intrinsic);
-    }
-
-    // Cancellation-safe composite variance rate:
-    // sigma_M^2 = (sigma1 - sigma2)^2 + 2*(1 - rho)*sigma1*sigma2  for rho >= 0
-    //           = (sigma1 + sigma2)^2 - 2*(1 + rho)*sigma1*sigma2  for rho < 0
-    let v1 = spec.vol1;
-    let v2 = spec.vol2;
-    let rho = spec.correlation;
-    let var_rate = if rho.val() >= 0.0 {
+/// Cancellation-safe composite variance rate:
+/// $\sigma_M^2 = (\sigma_1 - \sigma_2)^2 + 2(1 - \rho)\sigma_1\sigma_2$ for $\rho \ge 0$,
+/// and $(\sigma_1 + \sigma_2)^2 - 2(1 + \rho)\sigma_1\sigma_2$ for $\rho < 0$.
+#[inline]
+fn composite_variance_rate<T: Real>(v1: T, v2: T, rho: T) -> T {
+    if rho.val() >= 0.0 {
         let diff = v1 - v2;
         diff * diff + (T::one() - rho) * v1 * v2 * 2.0
     } else {
         let sum = v1 + v2;
         sum * sum - (T::one() + rho) * v1 * v2 * 2.0
     }
-    .max_val(T::zero());
+    .max_val(T::zero())
+}
 
-    let variance = var_rate * spec.expiry;
-    if variance.val() < f64::EPSILON {
-        let det_euro = (s * (-spec.div_yield1 * spec.expiry).exp()
-            - x * (-spec.div_yield2 * spec.expiry).exp())
-        .max_val(T::zero());
-        return Ok(det_euro.max_val(intrinsic));
+/// Exact deterministic ($\sigma_M = 0$) American and European Margrabe exchange values
+/// `(american, european)` maximizing $g(t) = (S e^{-q_1 t} - X e^{-q_2 t})_+$ over $t \in [0, T]$.
+fn deterministic_american_margrabe_values<T: Real>(
+    s: T,
+    x: T,
+    div_yield1: T,
+    div_yield2: T,
+    expiry: T,
+) -> (T, T) {
+    let pv_at =
+        |t: T| (s * (-div_yield1 * t).exp() - x * (-div_yield2 * t).exp()).max_val(T::zero());
+    let intrinsic = (s - x).max_val(T::zero());
+    let euro = pv_at(expiry);
+    let mut best = intrinsic.max_val(euro);
+    let q1 = div_yield1.val();
+    let q2 = div_yield2.val();
+    // Interior strict maximum of g(t) occurs when g''(t*) = (q1 - q2) * q1 * S * exp(-q1*t*) < 0,
+    // i.e. q2 < q1 < 0 (double-boundary deterministic limit) or 0 < q1 < q2.
+    if (q1 - q2).abs() > 42.0 * f64::EPSILON * q1.abs().max(q2.abs()).max(1.0)
+        && q1 * (q1 - q2) < 0.0
+    {
+        let ratio = (div_yield1 * s) / (div_yield2 * x);
+        if ratio.val() > 0.0 {
+            let t_star = ratio.ln() / (div_yield1 - div_yield2);
+            if t_star.val() > 0.0 && t_star.val() < expiry.val() {
+                best = best.max_val(pv_at(t_star));
+            }
+        }
     }
+    (best, euro)
+}
 
-    match model {
-        AmericanMargrabeModel::QuantLibBjerksundStensland => Ok(quantlib_bjerksund_stensland_call(
-            s,
-            x,
-            spec.div_yield2,
-            spec.div_yield1,
-            variance,
-            spec.expiry,
-        )),
-        AmericanMargrabeModel::BjerksundStensland2002 => {
-            let vol = var_rate.sqrt();
-            Ok(BjerksundStensland2002Engine::price(
-                s,
-                x,
-                spec.div_yield2,
-                spec.div_yield1,
-                vol,
-                spec.expiry,
-                true,
-            )
-            .max_val(intrinsic))
+#[derive(Clone, Copy)]
+enum DoubleBoundarySolver {
+    QdFp(QdFpScheme),
+    QdPlus(QdPlusConfig),
+}
+
+impl DoubleBoundarySolver {
+    fn solve<T: Real>(
+        self,
+        spec: &QdAmericanSpec<T>,
+    ) -> Result<QdAmericanResult<T>, QdAmericanError> {
+        match self {
+            Self::QdFp(scheme) => price_qd_fp_american(spec, scheme, QdFpEquation::Auto),
+            Self::QdPlus(config) => price_qd_plus_american(spec, config),
         }
     }
 }
 
+#[inline]
+fn is_double_boundary_regime<T: Real>(spec: &AmericanMargrabeSpec<T>) -> bool {
+    spec.div_yield1.val() < 0.0 && spec.div_yield2.val() < spec.div_yield1.val()
+}
+
+enum DualPutOutcome<T: Real> {
+    Solved {
+        dual_spec: QdAmericanSpec<T>,
+        result: QdAmericanResult<T>,
+    },
+    DeterministicFallback {
+        price: T,
+        european_price: T,
+    },
+}
+
+/// Solves the McDonald--Schroeder unit-strike dual American put
+/// $C(S, X, q_2, q_1, \sigma_M, T) = S \, P(X/S, 1, q_1, q_2, \sigma_M, T)$,
+/// falling back to the exact deterministic interior-optimum limit in the
+/// high-Péclet double-boundary regime ($\sigma_M \sqrt{T} < 10^{-2}$).
+fn solve_unit_dual_put_with_fallback<T: Real>(
+    spec: &AmericanMargrabeSpec<T>,
+    s: T,
+    x: T,
+    composite_vol: T,
+    solver: DoubleBoundarySolver,
+) -> Result<DualPutOutcome<T>, PartialLookbackMargrabeError> {
+    let dual_spec = QdAmericanSpec {
+        option_type: OptionType::Put,
+        spot: x / s,
+        strike: T::one(),
+        rate: spec.div_yield1,
+        div_yield: spec.div_yield2,
+        vol: composite_vol,
+        expiry: spec.expiry,
+    };
+    match solver.solve(&dual_spec) {
+        Ok(result) => Ok(DualPutOutcome::Solved { dual_spec, result }),
+        Err(_)
+            if is_double_boundary_regime(spec)
+                && composite_vol.val() * spec.expiry.val().sqrt() < 1e-2 =>
+        {
+            // High-Peclet near-deterministic limit (sigma_M * sqrt(T) << |q1 - q2| * T):
+            // Gaussian kernels underflow to 0 on the collocation grid, so the exact
+            // deterministic interior-optimum limit applies smoothly without NaN lanes.
+            let (price, european_price) = deterministic_american_margrabe_values(
+                s,
+                x,
+                spec.div_yield1,
+                spec.div_yield2,
+                spec.expiry,
+            );
+            Ok(DualPutOutcome::DeterministicFallback {
+                price,
+                european_price,
+            })
+        }
+        Err(err) => Err(map_qd_american_error(err)),
+    }
+}
+
+fn solve_american_margrabe_double_boundary_report<T: Real>(
+    spec: &AmericanMargrabeSpec<T>,
+    solver: DoubleBoundarySolver,
+) -> Result<AmericanMargrabeDoubleBoundaryReport<T>, PartialLookbackMargrabeError> {
+    TapeScope::rollback_on_err(|| {
+        validate_american_margrabe_spec(spec)?;
+        if !is_double_boundary_regime(spec) {
+            return Err(PartialLookbackMargrabeError::InvalidInput(
+                "double-boundary American Margrabe regime requires div_yield2 < div_yield1 < 0",
+            ));
+        }
+
+        let s = spec.quantity1 * spec.spot1;
+        let x = spec.quantity2 * spec.spot2;
+        let intrinsic = (s - x).max_val(T::zero());
+        let terminal_upper_ratio = spec.div_yield2 / spec.div_yield1;
+        let var_rate = composite_variance_rate(spec.vol1, spec.vol2, spec.correlation);
+
+        if spec.expiry.val() == 0.0 {
+            let composite_vol = if var_rate.val() < f64::EPSILON {
+                T::zero()
+            } else {
+                var_rate.sqrt()
+            };
+            return Ok(AmericanMargrabeDoubleBoundaryReport {
+                price: intrinsic,
+                european_price: intrinsic,
+                early_exercise_premium: T::zero(),
+                composite_vol,
+                expiry: spec.expiry,
+                critical_horizon: None,
+                tau_nodes: vec![T::zero(), T::zero()],
+                lower_ratio_boundary_nodes: vec![T::one(), T::one()],
+                upper_ratio_boundary_nodes: vec![terminal_upper_ratio, terminal_upper_ratio],
+                dual_boundary: None,
+                terminal_upper_ratio,
+            });
+        }
+
+        let variance = var_rate * spec.expiry;
+        if variance.val() < f64::EPSILON {
+            let (price, european_price) = deterministic_american_margrabe_values(
+                s,
+                x,
+                spec.div_yield1,
+                spec.div_yield2,
+                spec.expiry,
+            );
+            let early_exercise_premium = (price - european_price).max_val(T::zero());
+            return Ok(AmericanMargrabeDoubleBoundaryReport {
+                price,
+                european_price,
+                early_exercise_premium,
+                composite_vol: T::zero(),
+                expiry: spec.expiry,
+                critical_horizon: None,
+                tau_nodes: vec![T::zero(), spec.expiry],
+                lower_ratio_boundary_nodes: vec![T::one(), T::one()],
+                upper_ratio_boundary_nodes: vec![terminal_upper_ratio, terminal_upper_ratio],
+                dual_boundary: None,
+                terminal_upper_ratio,
+            });
+        }
+
+        let composite_vol = var_rate.sqrt();
+        let (dual_spec, dual_res) =
+            match solve_unit_dual_put_with_fallback(spec, s, x, composite_vol, solver)? {
+                DualPutOutcome::Solved { dual_spec, result } => (dual_spec, result),
+                DualPutOutcome::DeterministicFallback {
+                    price,
+                    european_price,
+                } => {
+                    let early_exercise_premium = (price - european_price).max_val(T::zero());
+                    return Ok(AmericanMargrabeDoubleBoundaryReport {
+                        price,
+                        european_price,
+                        early_exercise_premium,
+                        composite_vol,
+                        expiry: spec.expiry,
+                        critical_horizon: None,
+                        tau_nodes: Vec::new(),
+                        lower_ratio_boundary_nodes: Vec::new(),
+                        upper_ratio_boundary_nodes: Vec::new(),
+                        dual_boundary: None,
+                        terminal_upper_ratio,
+                    });
+                }
+            };
+
+        let price = (s * dual_res.price).max_val(intrinsic);
+        let european_price = (s * dual_res.european_price).max_val(T::zero());
+        let early_exercise_premium = (price - european_price).max_val(T::zero());
+        // The double-boundary profile [b_l(tau), b_u(tau)] and critical horizon tau* are
+        // independent of the spot ratio X/S; if X/S underflows to zero in `qd_american`,
+        // recover the exact double-boundary representation at unit dual spot.
+        let boundary_res = if dual_res.boundary.double_boundary_node_pairs().is_some() {
+            dual_res
+        } else {
+            let unit_spot_spec = QdAmericanSpec {
+                spot: T::one(),
+                ..dual_spec
+            };
+            solver
+                .solve(&unit_spot_spec)
+                .map_err(map_qd_american_error)?
+        };
+        let (bl_dual_nodes, bu_dual_nodes) = boundary_res
+            .boundary
+            .double_boundary_node_pairs()
+            .ok_or(PartialLookbackMargrabeError::NumericalFailure(
+                "expected double-boundary representation in q2 < q1 < 0 regime",
+            ))?;
+        let mut lower_ratio_boundary_nodes = Vec::with_capacity(bu_dual_nodes.len());
+        let mut upper_ratio_boundary_nodes = Vec::with_capacity(bl_dual_nodes.len());
+        for (&bl_d, &bu_d) in bl_dual_nodes.iter().zip(&bu_dual_nodes) {
+            if bl_d.val() <= 0.0 || bu_d.val() <= 0.0 {
+                return Err(PartialLookbackMargrabeError::NumericalFailure(
+                    "non-positive dual double-boundary node",
+                ));
+            }
+            lower_ratio_boundary_nodes.push(T::one() / bu_d);
+            upper_ratio_boundary_nodes.push(T::one() / bl_d);
+        }
+
+        let critical_horizon = boundary_res.boundary.critical_horizon();
+        let tau_nodes = boundary_res.boundary.tau_nodes.clone();
+        Ok(AmericanMargrabeDoubleBoundaryReport {
+            price,
+            european_price,
+            early_exercise_premium,
+            composite_vol,
+            expiry: spec.expiry,
+            critical_horizon,
+            tau_nodes,
+            lower_ratio_boundary_nodes,
+            upper_ratio_boundary_nodes,
+            dual_boundary: Some(boundary_res.boundary),
+            terminal_upper_ratio,
+        })
+    })
+}
+
+/// Prices a double-boundary American Margrabe exchange option ($q_2 < q_1 < 0$)
+/// using Andersen--Lake `QD-FP` (`QdFpScheme::Accurate`) and returns the full
+/// boundary, European bound, early-exercise premium, and critical horizon report.
+pub fn price_american_margrabe_double_boundary_report<T: Real>(
+    spec: &AmericanMargrabeSpec<T>,
+) -> Result<AmericanMargrabeDoubleBoundaryReport<T>, PartialLookbackMargrabeError> {
+    solve_american_margrabe_double_boundary_report(
+        spec,
+        DoubleBoundarySolver::QdFp(QdFpScheme::Accurate),
+    )
+}
+
+/// Prices a double-boundary American Margrabe exchange option ($q_2 < q_1 < 0$)
+/// using Andersen--Lake `QD-FP` with an explicit [`QdFpScheme`].
+pub fn price_american_margrabe_double_boundary_report_with_scheme<T: Real>(
+    spec: &AmericanMargrabeSpec<T>,
+    scheme: QdFpScheme,
+) -> Result<AmericanMargrabeDoubleBoundaryReport<T>, PartialLookbackMargrabeError> {
+    solve_american_margrabe_double_boundary_report(spec, DoubleBoundarySolver::QdFp(scheme))
+}
+
+/// Prices a double-boundary American Margrabe exchange option ($q_2 < q_1 < 0$)
+/// using Li (2009) `QD+` with an explicit [`QdPlusConfig`].
+pub fn price_american_margrabe_double_boundary_report_qd_plus<T: Real>(
+    spec: &AmericanMargrabeSpec<T>,
+    config: QdPlusConfig,
+) -> Result<AmericanMargrabeDoubleBoundaryReport<T>, PartialLookbackMargrabeError> {
+    solve_american_margrabe_double_boundary_report(spec, DoubleBoundarySolver::QdPlus(config))
+}
+
+/// Prices an American Margrabe exchange option (`AnalyticAmericanMargrabeEngine`)
+/// using the chosen pricing model, automatically routing the double-boundary
+/// regime ($q_2 < q_1 < 0$) through Andersen--Lake coupled `QD-FP` / `QD+`.
+pub fn price_american_margrabe_with_model<T: Real>(
+    spec: &AmericanMargrabeSpec<T>,
+    model: AmericanMargrabeModel,
+) -> Result<T, PartialLookbackMargrabeError> {
+    TapeScope::rollback_on_err(|| {
+        validate_american_margrabe_spec(spec)?;
+
+        let s = spec.quantity1 * spec.spot1;
+        let x = spec.quantity2 * spec.spot2;
+        let intrinsic = (s - x).max_val(T::zero());
+
+        if spec.expiry.val() == 0.0 {
+            return Ok(intrinsic);
+        }
+
+        let var_rate = composite_variance_rate(spec.vol1, spec.vol2, spec.correlation);
+        let variance = var_rate * spec.expiry;
+        if variance.val() < f64::EPSILON {
+            return Ok(deterministic_american_margrabe_values(
+                s,
+                x,
+                spec.div_yield1,
+                spec.div_yield2,
+                spec.expiry,
+            )
+            .0);
+        }
+
+        let is_double_boundary = is_double_boundary_regime(spec);
+        let price_via_unit_dual_put =
+            |solver: DoubleBoundarySolver| match solve_unit_dual_put_with_fallback(
+                spec,
+                s,
+                x,
+                var_rate.sqrt(),
+                solver,
+            )? {
+                DualPutOutcome::Solved { result, .. } => Ok((s * result.price).max_val(intrinsic)),
+                DualPutOutcome::DeterministicFallback { price, .. } => Ok(price),
+            };
+
+        match model {
+            AmericanMargrabeModel::QuantLibBjerksundStensland if !is_double_boundary => {
+                Ok(quantlib_bjerksund_stensland_call(
+                    s,
+                    x,
+                    spec.div_yield2,
+                    spec.div_yield1,
+                    variance,
+                    spec.expiry,
+                ))
+            }
+            AmericanMargrabeModel::BjerksundStensland2002 if !is_double_boundary => {
+                Ok(BjerksundStensland2002Engine::price(
+                    s,
+                    x,
+                    spec.div_yield2,
+                    spec.div_yield1,
+                    var_rate.sqrt(),
+                    spec.expiry,
+                    true,
+                )
+                .max_val(intrinsic))
+            }
+            AmericanMargrabeModel::QuantLibBjerksundStensland
+            | AmericanMargrabeModel::BjerksundStensland2002
+            | AmericanMargrabeModel::QdFp => {
+                price_via_unit_dual_put(DoubleBoundarySolver::QdFp(QdFpScheme::Accurate))
+            }
+            AmericanMargrabeModel::QdPlus => {
+                price_via_unit_dual_put(DoubleBoundarySolver::QdPlus(QdPlusConfig::default()))
+            }
+        }
+    })
+}
+
 /// Prices an American Margrabe exchange option (`AnalyticAmericanMargrabeEngine`)
 /// to exchange `quantity2 * spot2` for `quantity1 * spot1` via numeraire reduction
-/// to Bjerksund--Stensland.
+/// (Bjerksund--Stensland in single-boundary regimes and Andersen--Lake coupled `QD-FP`
+/// in the double-boundary regime $q_2 < q_1 < 0$).
 pub fn price_american_margrabe<T: Real>(
     spec: &AmericanMargrabeSpec<T>,
 ) -> Result<T, PartialLookbackMargrabeError> {

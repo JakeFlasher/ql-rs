@@ -4,7 +4,7 @@
 
 use crate::cube::{CubeError, NpvCube};
 use ql_ad::{Real, TapeScope};
-use ql_math::{PhiloxRng, inv_norm_cdf_f64, try_inv_norm_cdf_f64};
+use ql_math::{PhiloxRng, inv_norm_cdf, try_inv_norm_cdf_f64};
 use thiserror::Error;
 
 mod causal;
@@ -28,7 +28,7 @@ pub enum DimDynamicCreditError {
 use DimDynamicCreditError as E;
 type Res<T> = Result<T, DimDynamicCreditError>;
 type DimOutput<T> = (NpvCube<T>, Vec<T>, Vec<T>, T, T);
-type ScaledTransition = (Vec<Vec<f64>>, Option<Vec<Vec<f64>>>);
+type ScaledTransition<T> = (Vec<Vec<T>>, Option<Vec<Vec<T>>>);
 
 fn req_cfg(ok: bool, m: &str) -> Res<()> {
     ok.then_some(()).ok_or_else(|| E::InvalidConfig(m.into()))
@@ -160,16 +160,24 @@ fn emp_q_real<T: Real>(vals: &[T], alpha: f64) -> T {
     vals[ord[lo]] * T::from_f64(1.0 - w) + vals[ord[hi]] * T::from_f64(w)
 }
 
-fn emp_var_es(sorted: &[f64], alpha: f64) -> (f64, f64) {
-    let (n, nf) = (sorted.len(), sorted.len() as f64);
-    let var = sorted[((alpha * nf).ceil() as usize).saturating_sub(1).min(n - 1)];
+fn emp_var_es<T: Real>(vals: &[T], alpha: f64) -> (T, T) {
+    let (n, nf) = (vals.len(), vals.len() as f64);
+    let mut ord: Vec<usize> = (0..n).collect();
+    ord.sort_by(|&a, &b| vals[a].val().total_cmp(&vals[b].val()));
+    let var = vals[ord[((alpha * nf).ceil() as usize).saturating_sub(1).min(n - 1)]];
     let k = ((alpha * nf).floor() as usize).min(n - 1);
     let mass = (1.0 - alpha) * nf;
     if mass <= 1e-15 {
-        return (var, sorted[n - 1]);
+        return (var, vals[ord[n - 1]]);
     }
-    let head = (k as f64 + 1.0 - alpha * nf).max(0.0) * sorted[k];
-    let es = ((head + sorted[k + 1..].iter().sum::<f64>()) / mass).max(var);
+    let head = vals[ord[k]] * T::from_f64((k as f64 + 1.0 - alpha * nf).max(0.0));
+    let tail = ord[k + 1..].iter().fold(head, |acc, &idx| acc + vals[idx]);
+    let es_raw = tail * T::from_f64(1.0 / mass);
+    let es = if es_raw.val() >= var.val() {
+        es_raw
+    } else {
+        var
+    };
     (var, es)
 }
 
@@ -1794,53 +1802,63 @@ impl DynamicCreditXvaCalculator<f64> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum TransitionHorizonScaling {
+pub enum TransitionHorizonScaling<T: Real = f64> {
     DiscretePower(usize),
     ContinuousGenerator {
-        horizon_years: f64,
+        horizon_years: T,
     },
     ExplicitGenerator {
-        generator: Vec<Vec<f64>>,
-        horizon_years: f64,
+        generator: Vec<Vec<T>>,
+        horizon_years: T,
     },
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum CreditCopulaSpec {
+pub enum CreditCopulaSpec<T: Real = f64> {
     SingleFactor {
-        loadings: Vec<f64>,
+        loadings: Vec<T>,
     },
     MultiFactor {
-        factor_correlation: Vec<Vec<f64>>,
-        loadings: Vec<Vec<f64>>,
+        factor_correlation: Vec<Vec<T>>,
+        loadings: Vec<Vec<T>>,
     },
 }
 
-impl CreditCopulaSpec {
-    pub fn homogeneous_single_factor(n_obligors: usize, asset_correlation: f64) -> Res<Self> {
-        let ok = n_obligors > 0
-            && asset_correlation.is_finite()
-            && (0.0..=1.0).contains(&asset_correlation);
-        req_cfg(ok, "invalid single-factor copula")?;
-        Ok(Self::SingleFactor {
-            loadings: vec![asset_correlation.sqrt(); n_obligors],
+impl<T: Real> CreditCopulaSpec<T> {
+    pub fn homogeneous_single_factor(n_obligors: usize, asset_correlation: T) -> Res<Self> {
+        TapeScope::rollback_on_err(|| {
+            let ok = n_obligors > 0
+                && asset_correlation.all_lanes_finite()
+                && (0.0..=1.0).contains(&asset_correlation.val());
+            req_cfg(ok, "invalid single-factor copula")?;
+            let loading = if asset_correlation.val() == 0.0
+                && !asset_correlation.has_nonzero_derivative_lanes()
+            {
+                T::zero()
+            } else {
+                asset_correlation.sqrt()
+            };
+            req_fin(loading.all_lanes_finite(), "non-finite copula loading")?;
+            Ok(Self::SingleFactor {
+                loadings: vec![loading; n_obligors],
+            })
         })
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct CreditMigrationObligor {
+pub struct CreditMigrationObligor<T: Real = f64> {
     pub name: String,
     pub initial_rating: usize,
-    pub current_value: f64,
-    pub state_horizon_values: Vec<f64>,
+    pub current_value: T,
+    pub state_horizon_values: Vec<T>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct CreditMigrationConfig {
-    pub transition_matrix: Vec<Vec<f64>>,
-    pub horizon_scaling: TransitionHorizonScaling,
-    pub copula: CreditCopulaSpec,
+pub struct CreditMigrationConfig<T: Real = f64> {
+    pub transition_matrix: Vec<Vec<T>>,
+    pub horizon_scaling: TransitionHorizonScaling<T>,
+    pub copula: CreditCopulaSpec<T>,
     pub confidence: f64,
     pub n_paths: usize,
     pub seed: u64,
@@ -1848,46 +1866,50 @@ pub struct CreditMigrationConfig {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct CreditMigrationReport {
-    pub scaled_transition_matrix: Vec<Vec<f64>>,
-    pub ordered_probit_thresholds: Vec<Vec<f64>>,
-    pub current_portfolio_value: f64,
-    pub unchanged_rating_horizon_value: f64,
-    pub expected_portfolio_value: f64,
-    pub analytical_expected_portfolio_value: f64,
-    pub expected_total_pnl: f64,
-    pub expected_carry_pnl: f64,
-    pub expected_mtm_migration_pnl: f64,
-    pub expected_default_only_pnl: f64,
-    pub analytical_expected_mtm_migration_pnl: f64,
-    pub analytical_expected_default_only_pnl: f64,
-    pub portfolio_value_std: f64,
-    pub credit_var: f64,
-    pub credit_es: f64,
-    pub unexpected_loss_var: f64,
-    pub unexpected_loss_es: f64,
-    pub default_only_credit_var: f64,
-    pub default_only_credit_es: f64,
-    pub migration_only_credit_var: f64,
-    pub migration_only_credit_es: f64,
+pub struct CreditMigrationReport<T: Real = f64> {
+    pub scaled_transition_matrix: Vec<Vec<T>>,
+    pub ordered_probit_thresholds: Vec<Vec<T>>,
+    pub current_portfolio_value: T,
+    pub unchanged_rating_horizon_value: T,
+    pub expected_portfolio_value: T,
+    pub analytical_expected_portfolio_value: T,
+    pub expected_total_pnl: T,
+    pub expected_carry_pnl: T,
+    pub expected_mtm_migration_pnl: T,
+    pub expected_default_only_pnl: T,
+    pub analytical_expected_mtm_migration_pnl: T,
+    pub analytical_expected_default_only_pnl: T,
+    pub portfolio_value_std: T,
+    pub credit_var: T,
+    pub credit_es: T,
+    pub unexpected_loss_var: T,
+    pub unexpected_loss_es: T,
+    pub default_only_credit_var: T,
+    pub default_only_credit_es: T,
+    pub migration_only_credit_var: T,
+    pub migration_only_credit_es: T,
     pub empirical_rating_frequencies: Vec<Vec<f64>>,
     pub empirical_default_rate: f64,
 }
 
-fn mat_id(n: usize) -> Vec<Vec<f64>> {
+fn mat_id<T: Real>(n: usize) -> Vec<Vec<T>> {
     (0..n)
-        .map(|i| (0..n).map(|j| f64::from(i == j)).collect())
+        .map(|i| {
+            (0..n)
+                .map(|j| if i == j { T::one() } else { T::zero() })
+                .collect()
+        })
         .collect()
 }
 
-fn mat_axpy(dst: &mut [Vec<f64>], src: &[Vec<f64>], w: f64) {
+fn mat_axpy<T: Real>(dst: &mut [Vec<T>], src: &[Vec<T>], w: f64) {
     dst.iter_mut()
         .zip(src)
-        .for_each(|(dr, sr)| dr.iter_mut().zip(sr).for_each(|(d, &s)| *d += w * s));
+        .for_each(|(dr, sr)| dr.iter_mut().zip(sr).for_each(|(d, &s)| *d += s * w));
 }
 
-fn mat_pow(p: &[Vec<f64>], mut e: usize) -> Vec<Vec<f64>> {
-    let (mut acc, mut b) = (mat_id(p.len()), p.to_vec());
+fn mat_pow<T: Real>(p: &[Vec<T>], mut e: usize) -> Vec<Vec<T>> {
+    let (mut acc, mut b) = (mat_id::<T>(p.len()), p.to_vec());
     while e > 0 {
         if e & 1 == 1 {
             acc = mat_mul(&acc, &b);
@@ -1900,11 +1922,96 @@ fn mat_pow(p: &[Vec<f64>], mut e: usize) -> Vec<Vec<f64>> {
     acc
 }
 
-fn exp_scaled_gen(q: &[Vec<f64>], t: f64) -> Res<Vec<Vec<f64>>> {
+fn mat_sqrt_real<T: Real>(a: &[Vec<T>]) -> Res<Vec<Vec<T>>> {
+    let n = a.len();
+    let a0: Vec<Vec<f64>> = a
+        .iter()
+        .map(|r| r.iter().map(|v| v.val()).collect())
+        .collect();
+    let (mut y0, mut ok) = (a0.clone(), false);
+    for _ in 0..32 {
+        let yia = gauss_jordan(&y0, &a0)?;
+        let mut diff = 0.0_f64;
+        for (yr, wr) in y0.iter_mut().zip(&yia) {
+            for (yv, &wv) in yr.iter_mut().zip(wr) {
+                let yn = 0.5 * (*yv + wv);
+                diff = diff.max((yn - *yv).abs());
+                *yv = yn;
+            }
+        }
+        if diff < 1e-13 {
+            ok = true;
+            break;
+        }
+    }
+    req_num(ok, "matrix sqrt did not converge")?;
+    if !a.iter().flatten().any(Real::has_nonzero_derivative_lanes) {
+        return Ok(y0
+            .into_iter()
+            .map(|r| r.into_iter().map(T::from_f64).collect())
+            .collect());
+    }
+    // Exact Sylvester IFT lift for Y^2 = A: Y0 dY + dY Y0 = A - Y0^2 (plus 2nd-order term for Dual2).
+    let m = n * n;
+    let mut k_mat = vec![vec![0.0_f64; m]; m];
+    for i in 0..n {
+        for j in 0..n {
+            let row = i * n + j;
+            for k in 0..n {
+                k_mat[row][k * n + j] += y0[i][k];
+                k_mat[row][i * n + k] += y0[k][j];
+            }
+        }
+    }
+    let k_inv = gauss_jordan(&k_mat, &mat_id::<f64>(m))?;
+    let apply_k_inv = |rhs: &[Vec<T>]| -> Vec<Vec<T>> {
+        let mut out = vec![vec![T::zero(); n]; n];
+        for i in 0..n {
+            for j in 0..n {
+                let row = &k_inv[i * n + j];
+                let mut acc = T::zero();
+                for p in 0..n {
+                    for q in 0..n {
+                        let c = row[p * n + q];
+                        if c != 0.0 {
+                            acc += rhs[p][q] * c;
+                        }
+                    }
+                }
+                out[i][j] = acc;
+            }
+        }
+        out
+    };
+    let y0_sq = mat_mul(&y0, &y0);
+    let res1: Vec<Vec<T>> = (0..n)
+        .map(|i| (0..n).map(|j| a[i][j] - y0_sq[i][j]).collect())
+        .collect();
+    let d1 = apply_k_inv(&res1);
+    let mut y: Vec<Vec<T>> = (0..n)
+        .map(|i| (0..n).map(|j| T::from_f64(y0[i][j]) + d1[i][j]).collect())
+        .collect();
+    if T::needs_second_order() {
+        let neg_d1_sq: Vec<Vec<T>> = mat_mul(&d1, &d1)
+            .into_iter()
+            .map(|r| r.into_iter().map(|v| -v).collect())
+            .collect();
+        let d2 = apply_k_inv(&neg_d1_sq);
+        for i in 0..n {
+            for j in 0..n {
+                y[i][j] += d2[i][j];
+            }
+        }
+    }
+    Ok(y)
+}
+
+fn exp_scaled_gen<T: Real>(q: &[Vec<T>], t: T) -> Res<Vec<Vec<T>>> {
     let n = q.len();
+    let tv = t.val();
     let norm = q
         .iter()
-        .map(|r| r.iter().map(|x| (x * t).abs()).sum::<f64>())
+        .map(|r| r.iter().map(|x| (x.val() * tv).abs()).sum::<f64>())
         .fold(0.0, f64::max);
     let s = if norm > 0.25 {
         (norm * 4.0).log2().ceil() as u32
@@ -1912,84 +2019,74 @@ fn exp_scaled_gen(q: &[Vec<f64>], t: f64) -> Res<Vec<Vec<f64>>> {
         0
     };
     let sc = t * 2.0_f64.powi(-(s as i32));
-    let b: Vec<Vec<_>> = q
+    let b: Vec<Vec<T>> = q
         .iter()
         .map(|r| r.iter().map(|&v| v * sc).collect())
         .collect();
-    let (mut sum, mut term) = (mat_id(n), mat_id(n));
+    let (mut sum, mut term) = (mat_id::<T>(n), mat_id::<T>(n));
     for k in 1..=18 {
         term = mat_mul(&term, &b);
-        term.iter_mut().flatten().for_each(|v| *v /= k as f64);
+        let inv_k = 1.0 / k as f64;
+        term.iter_mut().flatten().for_each(|v| *v = *v * inv_k);
         mat_axpy(&mut sum, &term, 1.0);
     }
     (0..s).for_each(|_| sum = mat_mul(&sum, &sum));
     for (i, row) in sum.iter_mut().enumerate() {
         if i == n - 1 {
-            (0..n).for_each(|j| row[j] = f64::from(j == n - 1));
+            (0..n).for_each(|j| row[j] = if j == n - 1 { T::one() } else { T::zero() });
         } else {
             row.iter_mut().for_each(|v| {
-                if *v < 0.0 && *v > -1e-12 {
-                    *v = 0.0;
+                if v.val() < 0.0 && v.val() > -1e-12 {
+                    *v = T::zero();
                 }
             });
-            let rs: f64 = row.iter().sum();
-            if rs > 0.0 && (rs - 1.0).abs() <= 1e-10 {
-                row.iter_mut().for_each(|v| *v /= rs);
+            let rs = row.iter().fold(T::zero(), |a, &b| a + b);
+            if rs.val() > 0.0 && (rs.val() - 1.0).abs() <= 1e-10 {
+                let inv_rs = T::one() / rs;
+                row.iter_mut().for_each(|v| *v *= inv_rs);
             }
         }
     }
-    CreditMigrationCalculator::validate_transition_matrix(&sum)?;
+    CreditMigrationCalculator::<T>::validate_transition_matrix(&sum)?;
     Ok(sum)
 }
 
-fn markov_gen(p: &[Vec<f64>]) -> Res<Vec<Vec<f64>>> {
-    let (n, id) = (p.len(), mat_id(p.len()));
+fn markov_gen<T: Real>(p: &[Vec<T>]) -> Res<Vec<Vec<T>>> {
+    let (n, id) = (p.len(), mat_id::<T>(p.len()));
     let (mut a, mut s) = (p.to_vec(), 0u32);
     loop {
         let row_d = |i: usize| {
             (0..n)
-                .map(|j| (a[i][j] - f64::from(i == j)).abs())
+                .map(|j| (a[i][j].val() - f64::from(i == j)).abs())
                 .sum::<f64>()
         };
         if (0..n).map(row_d).fold(0.0, f64::max) <= 0.25 {
             break;
         }
         req_num(s < 12, "transition matrix too far from identity")?;
-        let (mut y, mut ok) = (a.clone(), false);
-        for _ in 0..32 {
-            let yia = gauss_jordan(&y, &a)?;
-            let mut diff = 0.0_f64;
-            for (yr, wr) in y.iter_mut().zip(&yia) {
-                for (yv, &wv) in yr.iter_mut().zip(wr) {
-                    let yn = 0.5 * (*yv + wv);
-                    diff = diff.max((yn - *yv).abs());
-                    *yv = yn;
-                }
-            }
-            if diff < 1e-13 {
-                ok = true;
-                break;
-            }
-        }
-        req_num(ok, "matrix sqrt did not converge")?;
+        let y = mat_sqrt_real(&a)?;
         (a, s) = (y, s + 1);
     }
     let (mut am, mut ap) = (a.clone(), a);
-    (0..n).for_each(|i| (am[i][i] -= 1.0, ap[i][i] += 1.0).0);
+    (0..n).for_each(|i| {
+        am[i][i] -= T::one();
+        ap[i][i] += T::one();
+    });
     let x = mat_mul(&am, &gauss_jordan(&ap, &id)?);
     let x2 = mat_mul(&x, &x);
-    let (mut xp, mut lg) = (x, vec![vec![0.0; n]; n]);
+    let (mut xp, mut lg) = (x, vec![vec![T::zero(); n]; n]);
     for m in 0..=7 {
         mat_axpy(&mut lg, &xp, 2.0 / (2 * m + 1) as f64);
         if m < 7 {
             xp = mat_mul(&xp, &x2);
         }
     }
-    let (sc, mut q) = (2.0_f64.powi(s as i32), vec![vec![0.0; n]; n]);
+    let (sc, mut q) = (2.0_f64.powi(s as i32), vec![vec![T::zero(); n]; n]);
     for i in 0..(n - 1) {
         for j in (0..n).filter(|&j| j != i) {
-            q[i][j] = (lg[i][j] * sc).max(0.0);
-            q[i][i] -= q[i][j];
+            q[i][j] = (lg[i][j] * sc).max_val(T::zero());
+            let q_ij = q[i][j];
+            q[i][i] -= q_ij;
         }
     }
     Ok(q)
@@ -1997,239 +2094,323 @@ fn markov_gen(p: &[Vec<f64>]) -> Res<Vec<Vec<f64>>> {
 
 /// Multi-rating Gaussian-copula credit migration and default simulator.
 #[derive(Clone, Debug)]
-pub struct CreditMigrationCalculator {
-    config: CreditMigrationConfig,
-    scaled_transition: Vec<Vec<f64>>,
-    generator: Option<Vec<Vec<f64>>>,
-    thresholds: Vec<Vec<f64>>,
+pub struct CreditMigrationCalculator<T: Real = f64> {
+    config: CreditMigrationConfig<T>,
+    scaled_transition: Vec<Vec<T>>,
+    generator: Option<Vec<Vec<T>>>,
+    thresholds: Vec<Vec<T>>,
     factor_cholesky: Vec<Vec<f64>>,
     obligor_loadings: Vec<Vec<f64>>,
     idiosyncratic_vols: Vec<f64>,
 }
 
-impl CreditMigrationCalculator {
-    pub fn validate_transition_matrix(m: &[Vec<f64>]) -> Res<()> {
+impl<T: Real> CreditMigrationCalculator<T> {
+    pub fn validate_transition_matrix(m: &[Vec<T>]) -> Res<()> {
         let r = m.len();
         let ok_r = r >= 2 && m.iter().all(|row| row.len() == r);
         req_cfg(ok_r, "transition matrix must be R x R (R >= 2)")?;
         let ok_p = m.iter().all(|row| {
-            row.iter().all(|&p| p.is_finite() && p >= 0.0)
-                && (row.iter().sum::<f64>() - 1.0).abs() <= 1e-8
+            row.iter().all(|p| p.all_lanes_finite() && p.val() >= 0.0)
+                && (row.iter().map(|p| p.val()).sum::<f64>() - 1.0).abs() <= 1e-8
         });
         req_cfg(ok_p, "invalid transition matrix probabilities")?;
-        let abs = (0..r).all(|j| (m[r - 1][j] - f64::from(j == r - 1)).abs() <= 1e-8);
+        let abs = (0..r).all(|j| (m[r - 1][j].val() - f64::from(j == r - 1)).abs() <= 1e-8);
         req_cfg(abs, "final transition row must be absorbing Default")
     }
 
     pub fn scale_transition_matrix(
-        m: &[Vec<f64>],
-        scaling: &TransitionHorizonScaling,
-    ) -> Res<ScaledTransition> {
-        Self::validate_transition_matrix(m)?;
-        let r = m.len();
-        match scaling {
-            TransitionHorizonScaling::DiscretePower(n) => Ok((mat_pow(m, *n), None)),
-            TransitionHorizonScaling::ContinuousGenerator { horizon_years: t } => {
-                req_cfg(t.is_finite() && *t >= 0.0, "horizon_years must be >= 0")?;
-                let q = markov_gen(m)?;
-                Ok((exp_scaled_gen(&q, *t)?, Some(q)))
-            }
-            TransitionHorizonScaling::ExplicitGenerator {
-                generator: g,
-                horizon_years: t,
-            } => {
-                let ok_h = t.is_finite()
-                    && *t >= 0.0
-                    && g.len() == r
-                    && g[r - 1].iter().all(|&v| v.abs() <= 1e-10);
-                req_cfg(ok_h, "invalid explicit generator")?;
-                for (i, row) in g.iter().enumerate() {
-                    let ok = row.len() == r
-                        && row.iter().all(|v| v.is_finite())
-                        && (0..r).all(|j| i == j || row[j] >= -1e-12)
-                        && row.iter().sum::<f64>().abs() <= 1e-8;
-                    req_cfg(ok, "invalid explicit generator row")?;
+        m: &[Vec<T>],
+        scaling: &TransitionHorizonScaling<T>,
+    ) -> Res<ScaledTransition<T>> {
+        TapeScope::rollback_on_err(|| {
+            Self::validate_transition_matrix(m)?;
+            let r = m.len();
+            match scaling {
+                TransitionHorizonScaling::DiscretePower(n) => Ok((mat_pow(m, *n), None)),
+                TransitionHorizonScaling::ContinuousGenerator { horizon_years: t } => {
+                    req_cfg(
+                        t.all_lanes_finite() && t.val() >= 0.0,
+                        "horizon_years must be >= 0",
+                    )?;
+                    let q = markov_gen(m)?;
+                    Ok((exp_scaled_gen(&q, *t)?, Some(q)))
                 }
-                Ok((exp_scaled_gen(g, *t)?, Some(g.clone())))
-            }
-        }
-    }
-
-    pub fn ordered_probit_thresholds(m: &[Vec<f64>]) -> Res<Vec<Vec<f64>>> {
-        Self::validate_transition_matrix(m)?;
-        let r = m.len();
-        let mut out = vec![vec![0.0; r]; r];
-        let th = |p: f64| match p {
-            x if x <= 0.0 => f64::NEG_INFINITY,
-            x if x >= 1.0 - 1e-15 => f64::INFINITY,
-            x => inv_norm_cdf_f64(x),
-        };
-        for i in 0..r {
-            let row_sum = m[i].iter().sum::<f64>().max(1e-30);
-            let mut tail = 0.0;
-            for j in (0..r).rev() {
-                tail += m[i][j];
-                out[i][j] = th((tail / row_sum).min(1.0));
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn new(config: CreditMigrationConfig) -> Res<Self> {
-        check_conf(config.confidence, 0.0)?;
-        req_cfg(config.n_paths > 0, "n_paths must be positive")?;
-        let (st, generator) =
-            Self::scale_transition_matrix(&config.transition_matrix, &config.horizon_scaling)?;
-        let thresholds = Self::ordered_probit_thresholds(&st)?;
-        let (chol, loads, idio) = match &config.copula {
-            CreditCopulaSpec::SingleFactor { loadings: l } => {
-                let ok = !l.is_empty() && l.iter().all(|&w| w.is_finite() && w.abs() <= 1.0);
-                req_cfg(ok, "invalid loadings")?;
-                let lv = l.iter().map(|&w| vec![w]).collect();
-                let iv = l.iter().map(|&w| (1.0 - w * w).max(0.0).sqrt()).collect();
-                (vec![vec![1.0]], lv, iv)
-            }
-            CreditCopulaSpec::MultiFactor {
-                factor_correlation: fc,
-                loadings: ls,
-            } => {
-                let f = fc.len();
-                let diag = (0..f).all(|i| fc[i].len() == f && (fc[i][i] - 1.0).abs() <= 1e-8);
-                req_cfg(
-                    f > 0 && !ls.is_empty() && diag,
-                    "invalid multi-factor copula",
-                )?;
-                let ch = factor_psd(fc, f, "factor_correlation")?;
-                let mut iv = Vec::with_capacity(ls.len());
-                for w in ls {
-                    let ok_w = w.len() == f && w.iter().all(|x| x.is_finite());
-                    req_cfg(ok_w, "invalid obligor loadings")?;
-                    let sv = dot(w, &mat_vec(fc, w));
-                    let sv_ok = (-1e-10..=1.0 + 1e-10).contains(&sv);
-                    req_cfg(sv_ok, "systematic variance outside [0, 1]")?;
-                    iv.push((1.0 - sv).max(0.0).sqrt());
+                TransitionHorizonScaling::ExplicitGenerator {
+                    generator: g,
+                    horizon_years: t,
+                } => {
+                    let ok_h = t.all_lanes_finite()
+                        && t.val() >= 0.0
+                        && g.len() == r
+                        && g[r - 1]
+                            .iter()
+                            .all(|v| v.all_lanes_finite() && v.val().abs() <= 1e-10);
+                    req_cfg(ok_h, "invalid explicit generator")?;
+                    for (i, row) in g.iter().enumerate() {
+                        let ok = row.len() == r
+                            && row.iter().all(Real::all_lanes_finite)
+                            && (0..r).all(|j| i == j || row[j].val() >= -1e-12)
+                            && row.iter().map(|v| v.val()).sum::<f64>().abs() <= 1e-8;
+                        req_cfg(ok, "invalid explicit generator row")?;
+                    }
+                    Ok((exp_scaled_gen(g, *t)?, Some(g.clone())))
                 }
-                (ch, ls.clone(), iv)
             }
-        };
-        Ok(Self {
-            config,
-            scaled_transition: st,
-            generator,
-            thresholds,
-            factor_cholesky: chol,
-            obligor_loadings: loads,
-            idiosyncratic_vols: idio,
         })
     }
 
-    pub fn config(&self) -> &CreditMigrationConfig {
+    pub fn ordered_probit_thresholds(m: &[Vec<T>]) -> Res<Vec<Vec<T>>> {
+        TapeScope::rollback_on_err(|| {
+            Self::validate_transition_matrix(m)?;
+            let r = m.len();
+            let mut out = vec![vec![T::zero(); r]; r];
+            let th = |p: T| {
+                let pv = p.val();
+                if pv <= 0.0 {
+                    T::from_f64(f64::NEG_INFINITY)
+                } else if pv >= 1.0 - 1e-15 {
+                    T::from_f64(f64::INFINITY)
+                } else {
+                    inv_norm_cdf(p)
+                }
+            };
+            for i in 0..r {
+                let row_sum_raw = m[i].iter().fold(T::zero(), |a, &b| a + b);
+                let row_sum = if row_sum_raw.val() > 1e-30 {
+                    row_sum_raw
+                } else {
+                    T::from_f64(1e-30)
+                };
+                let mut tail = T::zero();
+                for j in (0..r).rev() {
+                    tail += m[i][j];
+                    let ratio = tail / row_sum;
+                    let capped = if ratio.val() < 1.0 { ratio } else { T::one() };
+                    out[i][j] = th(capped);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn new(config: CreditMigrationConfig<T>) -> Res<Self> {
+        TapeScope::rollback_on_err(|| {
+            check_conf(config.confidence, 0.0)?;
+            req_cfg(config.n_paths > 0, "n_paths must be positive")?;
+            let (st, generator) =
+                Self::scale_transition_matrix(&config.transition_matrix, &config.horizon_scaling)?;
+            let thresholds = Self::ordered_probit_thresholds(&st)?;
+            let (chol, loads, idio) = match &config.copula {
+                CreditCopulaSpec::SingleFactor { loadings: l } => {
+                    let ok = !l.is_empty()
+                        && l.iter()
+                            .all(|w| w.all_lanes_finite() && w.val().abs() <= 1.0);
+                    req_cfg(ok, "invalid loadings")?;
+                    let lv = l.iter().map(|w| vec![w.val()]).collect();
+                    let iv = l
+                        .iter()
+                        .map(|w| {
+                            let wv = w.val();
+                            (1.0 - wv * wv).max(0.0).sqrt()
+                        })
+                        .collect();
+                    (vec![vec![1.0]], lv, iv)
+                }
+                CreditCopulaSpec::MultiFactor {
+                    factor_correlation: fc,
+                    loadings: ls,
+                } => {
+                    let f = fc.len();
+                    let diag =
+                        (0..f).all(|i| fc[i].len() == f && (fc[i][i].val() - 1.0).abs() <= 1e-8);
+                    req_cfg(
+                        f > 0 && !ls.is_empty() && diag,
+                        "invalid multi-factor copula",
+                    )?;
+                    let ch = factor_psd(fc, f, "factor_correlation")?;
+                    let mut iv = Vec::with_capacity(ls.len());
+                    let mut loads_f64 = Vec::with_capacity(ls.len());
+                    for w in ls {
+                        let ok_w = w.len() == f && w.iter().all(Real::all_lanes_finite);
+                        req_cfg(ok_w, "invalid obligor loadings")?;
+                        let sv = dot(w, &mat_vec(fc, w));
+                        req_fin(sv.all_lanes_finite(), "non-finite systematic variance")?;
+                        let sv_ok = (-1e-10..=1.0 + 1e-10).contains(&sv.val());
+                        req_cfg(sv_ok, "systematic variance outside [0, 1]")?;
+                        iv.push((1.0 - sv.val()).max(0.0).sqrt());
+                        loads_f64.push(w.iter().map(|x| x.val()).collect());
+                    }
+                    (ch, loads_f64, iv)
+                }
+            };
+            Ok(Self {
+                config,
+                scaled_transition: st,
+                generator,
+                thresholds,
+                factor_cholesky: chol,
+                obligor_loadings: loads,
+                idiosyncratic_vols: idio,
+            })
+        })
+    }
+
+    pub fn config(&self) -> &CreditMigrationConfig<T> {
         &self.config
     }
-    pub fn scaled_transition_matrix(&self) -> &[Vec<f64>] {
+    pub fn scaled_transition_matrix(&self) -> &[Vec<T>] {
         &self.scaled_transition
     }
-    pub fn generator_matrix(&self) -> Option<&[Vec<f64>]> {
+    pub fn generator_matrix(&self) -> Option<&[Vec<T>]> {
         self.generator.as_deref()
     }
-    pub fn thresholds(&self) -> &[Vec<f64>] {
+    pub fn thresholds(&self) -> &[Vec<T>] {
         &self.thresholds
     }
 
-    pub fn evaluate(&self, obligors: &[CreditMigrationObligor]) -> Res<CreditMigrationReport> {
-        let (r, n_obl) = (self.scaled_transition.len(), obligors.len());
-        let def_st = r - 1;
-        let ok_n = n_obl > 0 && n_obl == self.obligor_loadings.len();
-        req_inp(ok_n, "obligor count mismatch")?;
-        let (mut cur_v, mut unch_v, mut ana_v) = (0.0, 0.0, 0.0);
-        let (mut ana_mig, mut ana_def) = (0.0, 0.0);
-        for o in obligors {
-            let ok = o.initial_rating < r
-                && o.state_horizon_values.len() == r
-                && o.current_value.is_finite()
-                && o.state_horizon_values.iter().all(|v| v.is_finite());
-            req_inp(ok, "invalid obligor specification")?;
-            let (r0, v0) = (o.initial_rating, o.state_horizon_values[o.initial_rating]);
-            (cur_v, unch_v) = (cur_v + o.current_value, unch_v + v0);
-            for st in 0..r {
-                let (p, v) = (self.scaled_transition[r0][st], o.state_horizon_values[st]);
-                ana_v += p * v;
-                *if st == def_st {
-                    &mut ana_def
-                } else {
-                    &mut ana_mig
-                } += p * (v - v0);
+    pub fn evaluate(
+        &self,
+        obligors: &[CreditMigrationObligor<T>],
+    ) -> Res<CreditMigrationReport<T>> {
+        TapeScope::rollback_on_err(|| {
+            let (r, n_obl) = (self.scaled_transition.len(), obligors.len());
+            let def_st = r - 1;
+            let ok_n = n_obl > 0 && n_obl == self.obligor_loadings.len();
+            req_inp(ok_n, "obligor count mismatch")?;
+            let (mut cur_v, mut unch_v, mut ana_v) = (T::zero(), T::zero(), T::zero());
+            let (mut ana_mig, mut ana_def) = (T::zero(), T::zero());
+            for o in obligors {
+                let ok = o.initial_rating < r
+                    && o.state_horizon_values.len() == r
+                    && o.current_value.all_lanes_finite()
+                    && o.state_horizon_values.iter().all(Real::all_lanes_finite);
+                req_inp(ok, "invalid obligor specification")?;
+                let (r0, v0) = (o.initial_rating, o.state_horizon_values[o.initial_rating]);
+                (cur_v, unch_v) = (cur_v + o.current_value, unch_v + v0);
+                for st in 0..r {
+                    let (p, v) = (self.scaled_transition[r0][st], o.state_horizon_values[st]);
+                    ana_v += p * v;
+                    *if st == def_st {
+                        &mut ana_def
+                    } else {
+                        &mut ana_mig
+                    } += p * (v - v0);
+                }
             }
-        }
-        let (n_paths, n_fac) = (self.config.n_paths, self.factor_cholesky.len());
-        let (rng, idio_off) = (PhiloxRng::new(self.config.seed), n_fac.div_ceil(4) as u32);
-        let (mut tot_l, mut def_l, mut mig_l) =
-            (vec![0.0; n_paths], vec![0.0; n_paths], vec![0.0; n_paths]);
-        let mut counts = vec![vec![0usize; r]; n_obl];
-        let (mut sv, mut sv2, mut sm, mut sd, mut defs) = (0.0, 0.0, 0.0, 0.0, 0usize);
-        let (mut sf, mut cf) = (vec![0.0; n_fac], vec![0.0; n_fac]);
-        let anti = self.config.antithetic;
-        for idx in 0..n_paths {
-            let pid = if anti { idx / 2 } else { idx } as u64;
-            let sign = if anti && idx % 2 == 1 { -1.0 } else { 1.0 };
-            for (fi, sl) in sf.iter_mut().enumerate() {
-                *sl = sign * rng.normal4(pid, (fi / 4) as u32)[fi % 4];
+            let (n_paths, n_fac) = (self.config.n_paths, self.factor_cholesky.len());
+            let (rng, idio_off) = (PhiloxRng::new(self.config.seed), n_fac.div_ceil(4) as u32);
+            let (mut tot_l, mut def_l, mut mig_l) = (
+                vec![T::zero(); n_paths],
+                vec![T::zero(); n_paths],
+                vec![T::zero(); n_paths],
+            );
+            let mut counts = vec![vec![0usize; r]; n_obl];
+            let (mut sv, mut sm, mut sd, mut defs) = (T::zero(), T::zero(), T::zero(), 0usize);
+            let (mut sf, mut cf) = (vec![0.0; n_fac], vec![0.0; n_fac]);
+            let th_vals: Vec<Vec<f64>> = self
+                .thresholds
+                .iter()
+                .map(|row| row.iter().map(|x| x.val()).collect())
+                .collect();
+            let st_vals: Vec<Vec<f64>> = self
+                .scaled_transition
+                .iter()
+                .map(|row| row.iter().map(|x| x.val()).collect())
+                .collect();
+            let anti = self.config.antithetic;
+            for idx in 0..n_paths {
+                let pid = if anti { idx / 2 } else { idx } as u64;
+                let sign = if anti && idx % 2 == 1 { -1.0 } else { 1.0 };
+                for (fi, sl) in sf.iter_mut().enumerate() {
+                    *sl = sign * rng.normal4(pid, (fi / 4) as u32)[fi % 4];
+                }
+                for i in 0..n_fac {
+                    cf[i] = (0..=i).map(|j| self.factor_cholesky[i][j] * sf[j]).sum();
+                }
+                let (mut pv, mut mp, mut dp) = (T::zero(), T::zero(), T::zero());
+                for (i, o) in obligors.iter().enumerate() {
+                    let eps = sign * rng.normal4(pid, idio_off + (i / 4) as u32)[i % 4];
+                    let z = dot(&self.obligor_loadings[i], &cf) + self.idiosyncratic_vols[i] * eps;
+                    let r0 = o.initial_rating;
+                    let term = map_latent(z, &th_vals[r0], &st_vals[r0]);
+                    counts[i][term] += 1;
+                    defs += usize::from(term == def_st);
+                    let (vt, vb) = (o.state_horizon_values[term], o.state_horizon_values[r0]);
+                    pv += vt;
+                    *if term == def_st { &mut dp } else { &mut mp } += vt - vb;
+                }
+                (tot_l[idx], def_l[idx], mig_l[idx]) = (cur_v - pv, -dp, -mp);
+                (sv, sm, sd) = (sv + pv, sm + mp, sd + dp);
             }
-            for i in 0..n_fac {
-                cf[i] = (0..=i).map(|j| self.factor_cholesky[i][j] * sf[j]).sum();
-            }
-            let (mut pv, mut mp, mut dp) = (0.0, 0.0, 0.0);
-            for (i, o) in obligors.iter().enumerate() {
-                let eps = sign * rng.normal4(pid, idio_off + (i / 4) as u32)[i % 4];
-                let z = dot(&self.obligor_loadings[i], &cf) + self.idiosyncratic_vols[i] * eps;
-                let r0 = o.initial_rating;
-                let term = map_latent(z, &self.thresholds[r0], &self.scaled_transition[r0]);
-                counts[i][term] += 1;
-                defs += usize::from(term == def_st);
-                let (vt, vb) = (o.state_horizon_values[term], o.state_horizon_values[r0]);
-                pv += vt;
-                *if term == def_st { &mut dp } else { &mut mp } += vt - vb;
-            }
-            (tot_l[idx], def_l[idx], mig_l[idx]) = (cur_v - pv, -dp, -mp);
-            (sv, sv2, sm, sd) = (sv + pv, sv2 + pv * pv, sm + mp, sd + dp);
-        }
-        let (inv_n, exp_v) = (1.0 / n_paths as f64, sv / n_paths as f64);
-        let ve = |mut v: Vec<f64>| {
-            v.sort_by(f64::total_cmp);
-            emp_var_es(&v, self.config.confidence)
-        };
-        let (credit_var, credit_es) = ve(tot_l);
-        let (def_var, def_es) = ve(def_l);
-        let (mig_var, mig_es) = ve(mig_l);
-        let exp_loss = cur_v - exp_v;
-        let freqs = counts
-            .into_iter()
-            .map(|c| c.into_iter().map(|v| v as f64 * inv_n).collect())
-            .collect();
-        Ok(CreditMigrationReport {
-            scaled_transition_matrix: self.scaled_transition.clone(),
-            ordered_probit_thresholds: self.thresholds.clone(),
-            current_portfolio_value: cur_v,
-            unchanged_rating_horizon_value: unch_v,
-            expected_portfolio_value: exp_v,
-            analytical_expected_portfolio_value: ana_v,
-            expected_total_pnl: exp_v - cur_v,
-            expected_carry_pnl: unch_v - cur_v,
-            expected_mtm_migration_pnl: sm * inv_n,
-            expected_default_only_pnl: sd * inv_n,
-            analytical_expected_mtm_migration_pnl: ana_mig,
-            analytical_expected_default_only_pnl: ana_def,
-            portfolio_value_std: (sv2 * inv_n - exp_v * exp_v).max(0.0).sqrt(),
-            credit_var,
-            credit_es,
-            unexpected_loss_var: credit_var - exp_loss,
-            unexpected_loss_es: credit_es - exp_loss,
-            default_only_credit_var: def_var,
-            default_only_credit_es: def_es,
-            migration_only_credit_var: mig_var,
-            migration_only_credit_es: mig_es,
-            empirical_rating_frequencies: freqs,
-            empirical_default_rate: defs as f64 / (n_paths * n_obl) as f64,
+            let inv_n = 1.0 / n_paths as f64;
+            let exp_v = sv * inv_n;
+            let (credit_var, credit_es) = emp_var_es(&tot_l, self.config.confidence);
+            let (def_var, def_es) = emp_var_es(&def_l, self.config.confidence);
+            let (mig_var, mig_es) = emp_var_es(&mig_l, self.config.confidence);
+            let exp_loss = cur_v - exp_v;
+            let var_v = tot_l.iter().fold(T::zero(), |acc, &l| {
+                let d = l - exp_loss;
+                acc + d * d
+            }) * inv_n;
+            let portfolio_value_std = if var_v.val() > 0.0 {
+                var_v.sqrt()
+            } else {
+                T::zero()
+            };
+            let freqs = counts
+                .into_iter()
+                .map(|c| c.into_iter().map(|v| v as f64 * inv_n).collect())
+                .collect();
+            let rep = CreditMigrationReport {
+                scaled_transition_matrix: self.scaled_transition.clone(),
+                ordered_probit_thresholds: self.thresholds.clone(),
+                current_portfolio_value: cur_v,
+                unchanged_rating_horizon_value: unch_v,
+                expected_portfolio_value: exp_v,
+                analytical_expected_portfolio_value: ana_v,
+                expected_total_pnl: exp_v - cur_v,
+                expected_carry_pnl: unch_v - cur_v,
+                expected_mtm_migration_pnl: sm * inv_n,
+                expected_default_only_pnl: sd * inv_n,
+                analytical_expected_mtm_migration_pnl: ana_mig,
+                analytical_expected_default_only_pnl: ana_def,
+                portfolio_value_std,
+                credit_var,
+                credit_es,
+                unexpected_loss_var: credit_var - exp_loss,
+                unexpected_loss_es: credit_es - exp_loss,
+                default_only_credit_var: def_var,
+                default_only_credit_es: def_es,
+                migration_only_credit_var: mig_var,
+                migration_only_credit_es: mig_es,
+                empirical_rating_frequencies: freqs,
+                empirical_default_rate: defs as f64 / (n_paths * n_obl) as f64,
+            };
+            let fin = [
+                rep.current_portfolio_value,
+                rep.unchanged_rating_horizon_value,
+                rep.expected_portfolio_value,
+                rep.analytical_expected_portfolio_value,
+                rep.expected_total_pnl,
+                rep.expected_carry_pnl,
+                rep.expected_mtm_migration_pnl,
+                rep.expected_default_only_pnl,
+                rep.analytical_expected_mtm_migration_pnl,
+                rep.analytical_expected_default_only_pnl,
+                rep.portfolio_value_std,
+                rep.credit_var,
+                rep.credit_es,
+                rep.unexpected_loss_var,
+                rep.unexpected_loss_es,
+                rep.default_only_credit_var,
+                rep.default_only_credit_es,
+                rep.migration_only_credit_var,
+                rep.migration_only_credit_es,
+            ]
+            .iter()
+            .all(Real::all_lanes_finite);
+            req_fin(fin, "credit migration output non-finite")?;
+            Ok(rep)
         })
     }
 }
