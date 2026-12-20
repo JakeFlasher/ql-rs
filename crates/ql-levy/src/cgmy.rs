@@ -159,6 +159,9 @@ impl<T: Real> LevyModel<T> for CgmyProcess<T> {
             beta.is_finite() && beta > -self.g.val() && beta < self.m.val(),
         ))
     }
+    fn gaussian_diffusion_vol(&self) -> Option<T> {
+        (self.c.val() == 0.0 && !self.c.has_nonzero_derivative_lanes()).then_some(self.sigma)
+    }
     fn martingale_compensator(&self) -> T {
         self.validate_martingale_domain()
             .expect("invalid CGMY martingale domain");

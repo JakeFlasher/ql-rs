@@ -72,3 +72,7 @@ rayon = "1.11"
 
 [patch.crates-io]
 implied-vol = { path = "repos/implied-vol" }
+
+# The matrix-free hedging tests exercise full-size numerical solves.
+[profile.test.package.ql-dml]
+opt-level = 2

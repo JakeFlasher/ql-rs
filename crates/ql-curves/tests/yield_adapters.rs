@@ -533,6 +533,109 @@ fn ultimate_forward_curve_continuity_convergence_and_cpp_parity() {
 }
 
 #[test]
+fn market_context_ad_preserves_overrides_order_and_node_ownership() {
+    use ql_ad::TapeScope;
+    use ql_curves::{DiscountCurveId, ForwardIndexId};
+
+    let date = d(2025, 1, 2);
+    let typed = DiscountCurve::new(date, vec![1., 2.], vec![0.96, 0.92]);
+    let replacement = DiscountCurve::new(date, vec![1., 2.], vec![0.95, 0.92]);
+    let boxed: Box<dyn YieldTermStructure> = Box::new(typed.clone());
+    let shared: Arc<dyn YieldTermStructure> = Arc::new(typed.clone());
+    for curve in [&typed as &dyn YieldTermStructure, &&typed, &boxed, &shared] {
+        assert_eq!(curve.as_discount_curve(), Some(&typed));
+    }
+    let context = MarketContext::new()
+        .with_discount("Desk", shared)
+        .with_forward("First", Arc::new(replacement.clone()))
+        .with_forward_curve(ForwardIndexId::UsdSofr, typed.clone())
+        .with_discount_curve(DiscountCurveId::UsdSofr, typed.clone())
+        .with_discount("UsdSofr", Arc::new(replacement))
+        .with_forward("UsdSofr", Arc::new(typed));
+    let _guard = TapeScope::guard();
+    let ad = context.to_ad();
+
+    let priced = ad.discount("UsdSofr").unwrap().discount_factor(1.);
+    assert_eq!(
+        priced.val(),
+        context.discount("UsdSofr").unwrap().discount_factor(1.)
+    );
+    assert_eq!(
+        ad.curve_store
+            .get("discount:UsdSofr")
+            .unwrap()
+            .discount_factor(1.)
+            .val(),
+        priced.val()
+    );
+    assert!(
+        ad.named_discount_curves
+            .keys()
+            .eq(context.named_discount_curves.keys())
+    );
+    assert!(
+        ad.named_forward_curves
+            .keys()
+            .eq(context.named_forward_curves.keys())
+    );
+    assert!(ad.curve_store.keys().eq(context.curve_store.keys()));
+
+    let discount_node = ad
+        .discount_curve(DiscountCurveId::UsdSofr)
+        .unwrap()
+        .discounts[0];
+    assert_eq!(TapeScope::gradient_from(priced).gradient(discount_node), 0.);
+    let before = TapeScope::with_active(|t| t.len());
+    let desk = ad.discount("Desk").unwrap().discount_factor(1.);
+    assert_eq!(TapeScope::with_active(|t| t.len()), before + 1);
+    assert_eq!(TapeScope::gradient_from(desk).gradient(discount_node), 0.);
+
+    let forward_node = ad.forward_curve(ForwardIndexId::UsdSofr).unwrap().discounts[0];
+    for curve in [
+        ad.forward("UsdSofr").unwrap(),
+        ad.curve_store.get("forward:UsdSofr").unwrap().as_ref(),
+    ] {
+        let gradient = TapeScope::gradient_from(curve.discount_factor(1.)).gradient(forward_node);
+        assert!((gradient - 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn market_context_ad_forwards_custom_knots_and_forward_quotes() {
+    struct Quoted;
+    impl YieldTermStructure for Quoted {
+        fn reference_date(&self) -> Date {
+            Date::EPOCH
+        }
+        fn discount_factor(&self, _: f64) -> f64 {
+            1.
+        }
+        fn zero_rate(&self, _: f64) -> f64 {
+            0.
+        }
+        fn instantaneous_forward(&self, _: f64) -> f64 {
+            0.
+        }
+        fn integration_knots(&self) -> &[f64] {
+            &[0.25, 0.75]
+        }
+        fn forward_rate(&self, _: Date, _: Date, _: DayCounter) -> f64 {
+            0.041
+        }
+    }
+    let context = MarketContext::new().with_forward("Desk", Arc::new(Quoted));
+    let ad = context.to_ad();
+    let curve = ad.forward("Desk").unwrap();
+    assert_eq!(curve.integration_knots(), Quoted.integration_knots());
+    assert_eq!(
+        curve
+            .forward_rate(Date::EPOCH, Date::EPOCH.add_days(30), DayCounter::Act360)
+            .val(),
+        0.041
+    );
+}
+
+#[test]
 fn adapter_composability_and_checked_input_validation() {
     let ref_date = d(2024, 6, 9);
     let base: Arc<dyn YieldTermStructure<f64>> = Arc::new(sample_zero_curve(ref_date, 0.0));

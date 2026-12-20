@@ -404,32 +404,19 @@ impl<T: Real> DatedCpiCoupon<T> {
         forecast_cpi: impl FnMut(Date) -> Result<T, DatedCpiCouponError>,
     ) -> Result<T, DatedCpiCouponError> {
         TapeScope::rollback_on_err(|| {
-            if settlement <= self.accrual_start || settlement > self.payment_date {
+            let Some(signed_tau) = ql_curves::ex_coupon_accrual_fraction(
+                settlement,
+                self.accrual_start,
+                self.accrual_end,
+                self.payment_date,
+                self.ex_coupon_date,
+                &self.day_counter,
+                (self.reference_start, self.reference_end),
+            )
+            .map_err(|_| DatedCpiCouponError::InvalidDates)?
+            else {
                 return Ok(T::zero());
-            }
-            let stop = settlement.min(self.accrual_end);
-            let is_ex = self.ex_coupon_date.is_some_and(|ex| settlement >= ex);
-            let (a, b) = if is_ex {
-                (stop, self.accrual_end)
-            } else {
-                (self.accrual_start, stop)
             };
-            if a == b {
-                return Ok(T::zero());
-            }
-            let raw = self.day_counter.year_fraction(
-                a,
-                b,
-                Some(self.reference_start),
-                Some(self.reference_end),
-            );
-            if !raw.is_finite() || raw < 0. {
-                return Err(DatedCpiCouponError::InvalidDates);
-            }
-            if raw == 0. {
-                return Ok(T::zero());
-            }
-            let signed_tau = if is_ex { -raw } else { raw };
             let ratio = self.index_ratio_at(settlement, index, as_of, history, forecast_cpi)?;
             let rate = (self.gearing * self.real_rate).mul_add(ratio, self.spread);
             let amt = self.notional * rate * signed_tau;

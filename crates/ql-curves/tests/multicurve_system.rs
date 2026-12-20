@@ -112,6 +112,35 @@ fn cyclic_three_curve_ois_3m_6m_matches_cpp_quantlib_nodes_and_cross_jacobians()
     let sys = build(q_init);
     assert_eq!(sys.curve_pillar_offsets, vec![0, 3, 5, 7]);
 
+    let nodes: Vec<_> = sys
+        .parameters
+        .iter()
+        .copied()
+        .map(|x| Dual2::<1>::variable(x, 0))
+        .collect();
+    assert_eq!(
+        sys.split_ad_curves(&nodes).unwrap(),
+        sys.to_ad_curves(&nodes)
+    );
+
+    // The last two cases preserve individual curve widths but skip a node.
+    for (len, offsets) in [
+        (7, vec![0, usize::MAX, 5, 7]),
+        (7, vec![0, 3, 2, 7]),
+        (7, vec![0, 3, 5]),
+        (7, vec![0, 2, 5, 7]),
+        (8, vec![1, 4, 6, 8]),
+        (8, vec![0, 3, 5, 7]),
+    ] {
+        let mut bad = sys.clone();
+        bad.parameters.resize(len, 1.);
+        bad.curve_pillar_offsets = offsets;
+        assert_eq!(
+            bad.split_ad_curves(&bad.parameters),
+            Err(ql_curves::BootstrapError::InvalidInput)
+        );
+    }
+
     // 1. Verify all 7 calibrated discount factors against C++ QuantLib 156c70ecb MultiCurve
     let expected_ois = [0.9901795887363681, 0.979431929480901, 0.956442818177682];
     let expected_3m = [0.9882042172483539, 0.9527439259299965];

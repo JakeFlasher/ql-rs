@@ -51,6 +51,9 @@ impl<T: Real> LevyModel<T> for VarianceGamma<T> {
             - self.sigma.val().powi(2) * self.nu.val() * beta * beta * 0.5;
         Ok(Some(beta.is_finite() && moment > 0.0))
     }
+    fn gaussian_diffusion_vol(&self) -> Option<T> {
+        (self.nu.val() == 0.0 && !self.nu.has_nonzero_derivative_lanes()).then_some(self.sigma)
+    }
     fn martingale_compensator(&self) -> T {
         self.validate_martingale_domain()
             .expect("invalid VG martingale domain");

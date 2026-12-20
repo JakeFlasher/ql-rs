@@ -4,6 +4,7 @@
 
 use crate::{BatesParams, Complex, DoubleHestonParams, HestonParams};
 use ql_ad::Real;
+use ql_math::sample_moments::{AntitheticStats, MonteCarloMoments};
 use ql_math::{MathError, PhiloxRng};
 use std::fmt;
 
@@ -399,6 +400,23 @@ fn heston_mgf_log_poly9<T: Real>(p: &HestonParams<T>, tau: T) -> TaylorPoly9<T> 
 fn poly9_to_cumulants8<T: Real>(poly: TaylorPoly9<T>) -> [T; 8] {
     const FACT: [f64; 8] = [1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0, 40320.0];
     std::array::from_fn(|idx| poly.0[idx + 1] * FACT[idx])
+}
+
+/// Exact 4th cumulant $c_4$ of $\ln(S_T / F_T)$ for a single Heston factor, smooth at
+/// $\sigma_v = 0$ and $\kappa = 0$ across `f64`, `Dual`, `Dual2`, and `TapeVar`.
+pub(crate) fn heston_exact_c4<T: Real>(v0: T, theta: T, sigma_v: T, kappa: T, rho: T, t: T) -> T {
+    heston_mgf_log_poly9(
+        &HestonParams {
+            v0,
+            kappa,
+            theta,
+            sigma_v,
+            rho,
+        },
+        t,
+    )
+    .0[4]
+        * 24.0
 }
 
 /// Branch-cut-free unit-forward log-return characteristic function
@@ -1372,31 +1390,33 @@ struct CirAesFactorPrecomp {
 impl CirAesFactorPrecomp {
     fn new(p: &HestonParams<f64>, dt: f64) -> Self {
         let k = p.kappa;
-        let sig = p.sigma_v;
+        // A deterministic variance path reveals no stock innovation. Its entire
+        // spot variance remains in the independent Gaussian draw.
+        let sig = if p.sigma_v <= 1e-12 { 0.0 } else { p.sigma_v };
         let sig2 = sig * sig;
         let exp_kdt = (-k * dt).exp();
-        let c_bar = if sig2 <= 1e-24 {
+        let c_bar = if sig == 0.0 {
             0.0
         } else {
             0.25 * sig2 * dt * crate::short_rate::decay_integral_ratio(k * dt)
         };
-        let df = if sig2 <= 1e-24 {
+        let df = if sig == 0.0 {
             0.0
         } else {
             4.0 * k * p.theta / sig2
         };
-        let a_slope = if sig <= 1e-12 {
+        let a_slope = if sig == 0.0 {
             0.0
         } else {
             (p.rho / sig) * (1.0 + 0.5 * k * dt) - 0.25 * p.rho * p.rho * dt
         };
-        let use_exact_mgf_drift = sig > 1e-12 && 2.0 * a_slope * c_bar < 0.95;
+        let use_exact_mgf_drift = sig > 0.0 && 2.0 * a_slope * c_bar < 0.95;
         Self {
             v0: p.v0,
             kappa: k,
             theta: p.theta,
             sigma_v: sig,
-            rho: p.rho,
+            rho: if sig == 0.0 { 0.0 } else { p.rho },
             c_bar,
             exp_kdt,
             df,
@@ -1407,7 +1427,7 @@ impl CirAesFactorPrecomp {
 
     #[inline]
     fn step_variance(&self, v_cur: f64, dt: f64, stream: &mut PhiloxStream) -> (f64, f64) {
-        if self.sigma_v <= 1e-12 {
+        if self.sigma_v == 0.0 {
             let v_next = self.theta + (v_cur - self.theta) * self.exp_kdt;
             let drift_part = -0.25 * (v_cur + v_next) * dt;
             return (v_next, drift_part);
@@ -1430,6 +1450,8 @@ impl CirAesFactorPrecomp {
 /// Checked Kalicanin Dimitrov et al. (`arXiv:2601.00815v1`) Double-Heston Almost-Exact
 /// Simulation (`AES`) European option strip pricer using exact noncentral `\chi'^2` CIR
 /// variance transitions and conditional mean/variance-matched log-spot steps.
+/// Each of the `n_paths` draws has equal weight. An odd count ends with a single
+/// positive-sign innovation after the complete antithetic pairs.
 #[allow(clippy::too_many_arguments)]
 pub fn try_simulate_double_heston_aes(
     params: &DoubleHestonParams<f64>,
@@ -1467,7 +1489,25 @@ pub fn try_simulate_double_heston_aes(
         ));
     }
 
+    // Each pair needs at least two uniforms per step for the spot innovation.
+    let n_pairs = n_paths.div_ceil(2);
+    if n_paths as u64 > 1_u64 << f64::MANTISSA_DIGITS
+        || n_steps > u32::MAX as usize
+        || n_pairs
+            .checked_mul(2)
+            .and_then(|n| n.checked_mul(n_steps))
+            .is_none()
+    {
+        return Err(ModelsError::InvalidInput(
+            "unrepresentable Double-Heston AES counts",
+        ));
+    }
+    let numerical = ModelsError::InvalidInput("non-finite Double-Heston AES statistic");
+    let sample_error = |_| numerical.clone();
     let forward = spot * ((rate - div) * expiry).exp();
+    if !forward.is_finite() {
+        return Err(numerical);
+    }
     if strikes.is_empty() {
         return Ok(DoubleHestonAesStripResult {
             prices: Vec::new(),
@@ -1487,14 +1527,13 @@ pub fn try_simulate_double_heston_aes(
     let df_r = (-rate * expiry).exp();
 
     // Pair antithetic orthogonal spot innovations on each exact CIR variance trajectory.
-    let n_pairs = n_paths.div_ceil(2);
-    let total_paths = n_pairs * 2;
-    let m_strikes = strikes.len();
-    let mut sum_payoff = vec![0.0_f64; m_strikes];
-    let mut sum_sq_pair = vec![0.0_f64; m_strikes];
+    let mut prices = vec![0.0; strikes.len()];
+    let mut stats: Vec<_> = strikes.iter().map(|_| AntitheticStats::new(true)).collect();
+    let mut spot_moments = MonteCarloMoments::default();
     let mut spot_sum = 0.0_f64;
 
     for pair_idx in 0..n_pairs {
+        let paired = pair_idx < n_paths / 2;
         let mut stream = PhiloxStream::new(seed, pair_idx as u64);
         let mut v1 = f1.v0;
         let mut v2 = f2.v0;
@@ -1510,50 +1549,54 @@ pub fn try_simulate_double_heston_aes(
             let z_spot = stream.next_normal();
             let base = carry_dt + drift1 + drift2;
             log_s_pos += base + cond_std * z_spot;
-            log_s_neg += base - cond_std * z_spot;
+            if paired {
+                log_s_neg += base - cond_std * z_spot;
+            }
             v1 = v1_next;
             v2 = v2_next;
         }
 
-        let s_pos = log_s_pos.exp();
-        let s_neg = log_s_neg.exp();
-        spot_sum += s_pos + s_neg;
-
-        for (j, &k_strike) in strikes.iter().enumerate() {
-            let p_pos = if is_call {
-                (s_pos - k_strike).max(0.0)
-            } else {
-                (k_strike - s_pos).max(0.0)
-            };
-            let p_neg = if is_call {
-                (s_neg - k_strike).max(0.0)
-            } else {
-                (k_strike - s_neg).max(0.0)
-            };
-            let pair_avg = 0.5 * df_r * (p_pos + p_neg);
-            sum_payoff[j] += pair_avg;
-            sum_sq_pair[j] += pair_avg * pair_avg;
+        let pair = [log_s_pos.exp(), if paired { log_s_neg.exp() } else { 0.0 }];
+        let spots = &pair[..1 + usize::from(paired)];
+        for &s in spots {
+            spot_moments.push(s).map_err(sample_error)?;
+        }
+        spot_sum += pair[0] + pair[1];
+        for (j, &strike) in strikes.iter().enumerate() {
+            let mut pair_sum = 0.0;
+            for &s in spots {
+                let payoff = if is_call { s - strike } else { strike - s }.max(0.0);
+                stats[j].push(payoff).map_err(sample_error)?;
+                pair_sum += payoff;
+            }
+            prices[j] += 0.5 * df_r * pair_sum;
         }
     }
 
-    let inv_pairs = 1.0 / n_pairs as f64;
-    let mut prices = Vec::with_capacity(m_strikes);
-    let mut std_errors = Vec::with_capacity(m_strikes);
-    for j in 0..m_strikes {
-        let mean = sum_payoff[j] * inv_pairs;
-        let var_pair = if n_pairs > 1 {
-            ((sum_sq_pair[j] - n_pairs as f64 * mean * mean) / (n_pairs - 1) as f64).max(0.0)
-        } else {
-            0.0
-        };
-        prices.push(mean);
-        std_errors.push((var_pair * inv_pairs).sqrt());
+    // Preserve the seeded pairwise reduction, falling back to scaled moments on overflow.
+    let inv_pairs = 2.0 / n_paths as f64;
+    let mut std_errors = Vec::with_capacity(strikes.len());
+    for (price, moments) in prices.iter_mut().zip(stats) {
+        let (mean, se) = moments.finish().map_err(sample_error)?;
+        *price *= inv_pairs;
+        if !price.is_finite() {
+            *price = df_r * mean;
+        }
+        let error = df_r * se;
+        if !price.is_finite() || !error.is_finite() {
+            return Err(numerical);
+        }
+        std_errors.push(error);
     }
 
     Ok(DoubleHestonAesStripResult {
         prices,
         std_errors,
-        terminal_spot_mean: spot_sum / total_paths as f64,
+        terminal_spot_mean: if spot_sum.is_finite() {
+            spot_sum / n_paths as f64
+        } else {
+            spot_moments.sample_mean().map_err(sample_error)?
+        },
         forward,
     })
 }

@@ -134,29 +134,21 @@ fn integrated_loadings(
     Ok(a)
 }
 fn common_clock(a: &[&EquityVarianceCurve]) -> bool {
-    a.iter().all(|x| {
-        matches!(
-            x.clock(),
-            DayCounter::Act360
-                | DayCounter::Act365Fixed
-                | DayCounter::Act364
-                | DayCounter::Act36525
-                | DayCounter::Act366
-        )
-    }) || a.iter().all(|x| {
-        // Only clocks known to be nondecreasing from a fixed origin.
-        // E.g. Actual/365L can *decrease* at the first included leap day.
-        matches!(
-            x.clock(),
-            DayCounter::ActActIsda
-                | DayCounter::Act365NoLeap
-                | DayCounter::Business252(_)
-                | DayCounter::Thirty360Euro
-                | DayCounter::Thirty365
-                | DayCounter::ActActIsmaSchedule(_)
-        ) && x.clock() == a[0].clock()
-            && x.reference_date() == a[0].reference_date()
-    })
+    a.iter().all(|x| x.clock().is_linear_in_days())
+        || a.iter().all(|x| {
+            // Only clocks known to be nondecreasing from a fixed origin.
+            // E.g. Actual/365L can *decrease* at the first included leap day.
+            matches!(
+                x.clock(),
+                DayCounter::ActActIsda
+                    | DayCounter::Act365NoLeap
+                    | DayCounter::Business252(_)
+                    | DayCounter::Thirty360Euro
+                    | DayCounter::Thirty365
+                    | DayCounter::ActActIsmaSchedule(_)
+            ) && x.clock() == a[0].clock()
+                && x.reference_date() == a[0].reference_date()
+        })
 }
 
 // A checked integrated quotation already has raw-unit loadings. An

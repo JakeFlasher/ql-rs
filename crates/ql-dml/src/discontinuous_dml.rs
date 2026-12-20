@@ -317,12 +317,18 @@ fn cholesky_spd(mat: &[Vec<f64>], tol: f64) -> Option<Vec<Vec<f64>>> {
 
 fn validate_and_factor_correlation(
     corr: &[Vec<f64>],
+    state_dim: usize,
 ) -> Result<Vec<Vec<f64>>, DiscontinuousDmlError> {
     let d = corr.len();
     if d == 0 || corr.iter().any(|r| r.len() != d) {
         return Err(DiscontinuousDmlError::NonPositiveDefiniteCorrelation(
             "correlation matrix must be non-empty and square".to_string(),
         ));
+    }
+    if d != state_dim {
+        return Err(DiscontinuousDmlError::InvalidInput(format!(
+            "correlation dimension {d} does not match state dimension {state_dim}"
+        )));
     }
     for i in 0..d {
         if !corr[i][i].is_finite() || (corr[i][i] - 1.0).abs() > 1e-10 {
@@ -715,12 +721,10 @@ fn scaled_covariance_inverse_from_factor(
     vols: &[f64],
     maturity: f64,
 ) -> Vec<Vec<f64>> {
-    let d = vols.len();
-    let corr_inv = cholesky_invert(l_corr);
-    let mut omega_inv = vec![vec![0.0; d]; d];
-    for j in 0..d {
-        for l in 0..d {
-            omega_inv[j][l] = corr_inv[j][l] / (vols[j] * vols[l] * maturity);
+    let mut omega_inv = cholesky_invert(l_corr);
+    for (row, &v) in omega_inv.iter_mut().zip(vols) {
+        for (entry, &w) in row.iter_mut().zip(vols) {
+            *entry /= v * w * maturity;
         }
     }
     omega_inv
@@ -731,7 +735,7 @@ fn scaled_covariance_inverse(
     vols: &[f64],
     maturity: f64,
 ) -> Result<Vec<Vec<f64>>, DiscontinuousDmlError> {
-    let l_corr = validate_and_factor_correlation(correlation)?;
+    let l_corr = validate_and_factor_correlation(correlation, vols.len())?;
     Ok(scaled_covariance_inverse_from_factor(
         &l_corr, vols, maturity,
     ))
@@ -964,12 +968,26 @@ pub fn generate_terminal_lrm_dataset(
             "invalid terminal LRM specification dimensions or maturity".to_string(),
         ));
     }
-    if spec.n_samples < 2 {
+    let m = spec.n_samples;
+    if m < 2 {
         return Err(DiscontinuousDmlError::InsufficientSamples(format!(
-            "n_samples must be >= 2, got {}",
-            spec.n_samples
+            "n_samples must be >= 2, got {m}"
         )));
     }
+    // Reserve separate Philox blocks for states and both shock vectors.
+    // Retain the seeded offsets 0, 16, 32 through 64 assets.
+    let stride = d.div_ceil(4).max(16);
+    if stride > u32::MAX as usize / 3
+        || m.checked_mul(d).is_none_or(|rows| {
+            rows > isize::MAX as usize / size_of::<Vec<f64>>()
+                || rows > isize::MAX as usize / size_of::<f64>() / d
+        })
+    {
+        return Err(DiscontinuousDmlError::InvalidInput(
+            "terminal sample shape exceeds storage or random counter range".into(),
+        ));
+    }
+    let stride = stride as u32;
     for j in 0..d {
         if !spec.spot_lower[j].is_finite()
             || !spec.spot_upper[j].is_finite()
@@ -985,10 +1003,9 @@ pub fn generate_terminal_lrm_dataset(
         }
     }
     spec.payoff.validate(d)?;
-    let l_corr = validate_and_factor_correlation(&spec.correlation)?;
+    let l_corr = validate_and_factor_correlation(&spec.correlation, d)?;
     let omega_inv = scaled_covariance_inverse_from_factor(&l_corr, &spec.vols, spec.maturity);
 
-    let m = spec.n_samples;
     let df = (-spec.rate * spec.maturity).exp();
     let sqrt_t = spec.maturity.sqrt();
     let rng = PhiloxRng::new(spec.seed);
@@ -1002,25 +1019,26 @@ pub fn generate_terminal_lrm_dataset(
     let mut unctrl_g = Vec::with_capacity(m);
     let mut naive_pw = Vec::with_capacity(m);
 
-    let mut u_buf = vec![0.0; d];
-    let mut z_buf = vec![0.0; d];
+    let mut draws = vec![0.0; d];
     let mut corr_z = vec![0.0; d];
     let mut x_term = vec![0.0; d];
 
     for i in 0..m {
-        draw_uniforms(&rng, i as u64, 0, d, &mut u_buf);
+        draw_uniforms(&rng, i as u64, 0, d, &mut draws);
         let x0: Vec<f64> = (0..d)
-            .map(|j| spec.spot_lower[j] + u_buf[j] * (spec.spot_upper[j] - spec.spot_lower[j]))
+            .map(|j| spec.spot_lower[j] + draws[j] * (spec.spot_upper[j] - spec.spot_lower[j]))
             .collect();
 
-        draw_normals(&rng, i as u64, 16, d, &mut z_buf);
-        for j in 0..d {
-            let mut s = 0.0;
-            for k in 0..=j {
-                s += l_corr[j][k] * z_buf[k];
+        let mut draw_correlated = |step, shock: &mut [f64]| {
+            draw_normals(&rng, i as u64, step, d, &mut draws);
+            for j in 0..d {
+                let mut s = 0.0;
+                for k in 0..=j {
+                    s += l_corr[j][k] * draws[k];
+                }
+                shock[j] = s;
             }
-            corr_z[j] = s;
-        }
+        };
 
         let eval_draw = |sign: f64,
                          shock: &[f64],
@@ -1071,6 +1089,7 @@ pub fn generate_terminal_lrm_dataset(
             }
         };
 
+        draw_correlated(stride, &mut corr_z);
         let (g_pos, pw_pos, s1_pos, s2_pos) = eval_draw(1.0, &corr_z, &mut x_term);
         // Uncontrolled single-draw baseline always records the primary +Z_i draw
         // for direct apples-to-apples comparison against single-draw LRM.
@@ -1084,17 +1103,9 @@ pub fn generate_terminal_lrm_dataset(
 
         if spec.antithetic_subpaths {
             let (g_neg, pw_neg, s1_neg, s2_neg) = eval_draw(-1.0, &corr_z, &mut x_term);
-            draw_normals(&rng, i as u64, 32, d, &mut z_buf);
-            let mut corr_z2 = vec![0.0; d];
-            for j in 0..d {
-                let mut s = 0.0;
-                for k in 0..=j {
-                    s += l_corr[j][k] * z_buf[k];
-                }
-                corr_z2[j] = s;
-            }
-            let (g_pos2, pw_pos2, s1_pos2, s2_pos2) = eval_draw(1.0, &corr_z2, &mut x_term);
-            let (g_neg2, pw_neg2, s1_neg2, s2_neg2) = eval_draw(-1.0, &corr_z2, &mut x_term);
+            draw_correlated(2 * stride, &mut corr_z);
+            let (g_pos2, pw_pos2, s1_pos2, s2_pos2) = eval_draw(1.0, &corr_z, &mut x_term);
+            let (g_neg2, pw_neg2, s1_neg2, s2_neg2) = eval_draw(-1.0, &corr_z, &mut x_term);
 
             let g_avg = 0.25 * (g_pos + g_neg + g_pos2 + g_neg2);
             let pw_avg: Vec<f64> = (0..d)

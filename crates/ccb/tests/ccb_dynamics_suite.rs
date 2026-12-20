@@ -2641,6 +2641,62 @@ fn w7_f26_equal_rules_retain_positional_clause_histories() {
         "{}",
         result.valuation.model_price
     );
+
+    // Both rules have the same threshold, but only one reset was triggered.
+    let mut s = spec(6);
+    s.conversion.window_start = valuation().add_days(1);
+    for (days, reset_price) in [(1, 80.0), (2, 50.0)] {
+        s.resets.push(ResetRule {
+            effective_date: valuation().add_days(days),
+            lower_bound: 1.0,
+            upper_bound: None,
+            reset_price,
+            trigger: Some(rule),
+            floor_ratio: None,
+            statutory_floor: None,
+            source_id: format!("reset-{days}"),
+        });
+    }
+    let mut bond = resolve(s);
+    bond.state.reset_active = true;
+    bond.state.trigger_counters = c.state.trigger_counters;
+    let last = Some(bond.spec.spec.maturity_date);
+    let m = market(200.0, 0.0, 0.0, 0.0);
+    let config = TfLatticeConfig {
+        future_trigger_mode: FutureTriggerMode::FrozenTriggerStatus,
+        enable_extended_clauses: true,
+        ..Default::default()
+    };
+    let willow = WillowTreeConfig {
+        future_trigger_mode: config.future_trigger_mode,
+        enable_extended_clauses: true,
+        ..Default::default()
+    };
+    let request = CbPricingRequest {
+        model: CbModel::TfLattice(config),
+        risk: RiskRequest {
+            theta_days: 2.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for strike in [80.0, 50.0] {
+        assert_eq!(
+            try_conversion_terms_at(&bond, last, true).unwrap(),
+            (strike, 100.0 / strike)
+        );
+        let parity = 100.0 / strike * m.spot;
+        let theta = decompose_cb_theta(&bond, &m, &request).unwrap();
+        let tree = price_willow_tree_cb(&bond, &m, &willow, &diagnostics()).unwrap();
+        for value in [
+            theta.base_model_price,
+            theta.shifted_model_price,
+            tree.total_price,
+        ] {
+            assert!((value - parity).abs() < 1e-10, "{value} vs {parity}");
+        }
+        bond.state.trigger_counters.swap(0, 1);
+    }
 }
 
 #[test]
@@ -8870,14 +8926,57 @@ fn w13_pledge_config(subgrid: CbRollingSubgrid) -> EbRollingPledgePideConfig {
         max_collateral_states: 8,
     }
 }
+
+fn w13_zero_intensity_model() -> EbTwoNameJumpModel {
+    let mut model = w13_model();
+    model.intensities.issuer_only[0] = 0.0;
+    model.intensities.underlying_only[0] = 0.0;
+    model.intensities.common[0] = 0.0;
+    model
+}
+
+#[test]
+fn delivery_and_collateral_keep_partial_cash_with_a_reused_redemption_label() {
+    let mut raw = spec(2);
+    let payment = valuation().add_days(1);
+    raw.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: payment,
+            fraction: 0.25,
+            source_id: "redemption".into(),
+        });
+    let c = resolve(raw);
+    let m = market(60.0, 0.0, 0.0, 0.0);
+    let delivery =
+        price_cb_with_conversion_delivery_policy(&c, &m, None, &w8_config(), &w7_policy(false))
+            .unwrap();
+    assert!((delivery.model_price - 100.0).abs() < 1e-10);
+
+    let model = w13_zero_intensity_model();
+    for (shares, expected) in [(5.0, 100.0), (0.0, 25.0 + 0.4 * 75.0)] {
+        let r = price_eb_rolling_window_pledge_delivery_with_tangents(
+            &c,
+            &m,
+            &model,
+            EbRollingPledgeClaim::LiveConvertible,
+            &w13_policy(),
+            &w13_collateral(&[shares], &[payment]),
+            &[],
+            &DeliveryClauseConfig::default(),
+            DeliverySpreads::default(),
+            &w13_pledge_config(CbRollingSubgrid::HardNodes),
+            &EbRollingPledgeTangentRequest { parameters: &[] },
+        )
+        .unwrap();
+        assert!((r.dirty_value - expected).abs() < 1e-10);
+    }
+}
+
 #[test]
 fn w13_finite_collateral_enumeration_seed_and_capacity() {
     let c = resolve(spec(2));
     let m = market(100.0, 0.0, 0.0, 0.0);
-    let mut md = w13_model();
-    md.intensities.issuer_only[0] = 0.0;
-    md.intensities.underlying_only[0] = 0.0;
-    md.intensities.common[0] = 0.0;
+    let md = w13_zero_intensity_model();
     let cfg = w13_pledge_config(CbRollingSubgrid::HardNodes);
     let policy = w13_policy();
     let dates = [valuation().add_days(1)];
@@ -8938,10 +9037,7 @@ fn w13_joint_collateral_cut_tangents_and_admission() {
     use EbRollingPledgeRiskParameter as R;
     let c = w13_owners(1.03, 0.97);
     let m = market(100.0, 0.0, 0.0, 0.0);
-    let mut md = w13_model();
-    md.intensities.issuer_only[0] = 0.0;
-    md.intensities.underlying_only[0] = 0.0;
-    md.intensities.common[0] = 0.0;
+    let md = w13_zero_intensity_model();
     let cfg = w13_pledge_config(CbRollingSubgrid::CellAverage);
     let dates = [valuation().add_days(1)];
     let levels = [0.9, 1.25];
@@ -9042,10 +9138,7 @@ fn w13_frozen_collateral_split_ledger_all_name_states_and_risk_matrix() {
     ];
     let c = resolve(raw);
     let policy = w13_policy();
-    let mut md = w13_model();
-    md.intensities.issuer_only[0] = 0.0;
-    md.intensities.underlying_only[0] = 0.0;
-    md.intensities.common[0] = 0.0;
+    let md = w13_zero_intensity_model();
     let frozen = ResolvedConversionDelivery {
         election_date: valuation().add_days(-1),
         settlement_date: valuation().add_days(2),
@@ -9536,8 +9629,16 @@ fn w14_k2_vwap_rolling_reset_oracles() {
         })
         .collect();
     let sessions = build_vwap_sessions(&dates, &slices, None);
-    let price = |lower_bound: f64, audited_bps: f64, projection| {
+    let price = |lower_bound: f64, audited_bps: f64, projection, partial: Option<&str>| {
         let mut raw = spec(365);
+        if let Some(source_id) = partial {
+            raw.corporate_actions
+                .push(CorporateAction::PartialRedemption {
+                    effective_date: raw.maturity_date,
+                    fraction: 0.25,
+                    source_id: source_id.into(),
+                });
+        }
         raw.conversion.initial_price = 10.0;
         raw.conversion.initial_ratio = 10.0;
         raw.resets.push(ResetRule {
@@ -9609,12 +9710,15 @@ fn w14_k2_vwap_rolling_reset_oracles() {
         )
         .unwrap()
     };
-    let no_reset = price(10.0, 0.0, CbVwapRollingProjection::LinearInterp);
-    let with_reset = price(4.0, 0.0, CbVwapRollingProjection::LinearInterp);
-    let blocked = price(4.0, 15.0, CbVwapRollingProjection::LinearInterp);
+    let linear = CbVwapRollingProjection::LinearInterp;
+    let partial = |source| price(10.0, 0.0, linear, Some(source)).dirty_value;
+    assert_eq!(partial("partial"), partial("redemption"));
+    let no_reset = price(10.0, 0.0, linear, None);
+    let with_reset = price(4.0, 0.0, linear, None);
+    let blocked = price(4.0, 15.0, linear, None);
     assert!(with_reset.dirty_value > no_reset.dirty_value + 2.0);
     assert!((blocked.dirty_value - no_reset.dirty_value).abs() < 1e-10);
-    let cell_average = price(4.0, 0.0, CbVwapRollingProjection::CellAverage);
+    let cell_average = price(4.0, 0.0, CbVwapRollingProjection::CellAverage, None);
     assert!(cell_average.max_accumulator_moment_residual < 1e-13);
     assert!(cell_average.max_mass_residual < 1e-13);
 }

@@ -39,6 +39,10 @@ impl<T: Real> LevyModel<T> for KouJumpDiffusion<T> {
             beta.is_finite() && beta > -self.eta2.val() && beta < self.eta1.val(),
         ))
     }
+    fn gaussian_diffusion_vol(&self) -> Option<T> {
+        (self.lambda_j.val() == 0.0 && !self.lambda_j.has_nonzero_derivative_lanes())
+            .then_some(self.sigma)
+    }
     fn martingale_compensator(&self) -> T {
         self.validate_martingale_domain()
             .expect("invalid Kou martingale domain");

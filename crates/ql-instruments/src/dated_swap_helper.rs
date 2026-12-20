@@ -251,9 +251,6 @@ macro_rules! dated_swap_rate_helper {
 
 pub(crate) use {dated_swap_rate_helper, impl_single_curve_helper};
 
-/// Signed accrual year fraction on `date` for a dated coupon, accounting for
-/// ex-coupon dates. Returns `Ok(None)` when accrued interest is identically zero,
-/// `Ok(Some(fraction))` when non-zero, or `Err(())` for invalid/non-finite fractions.
 pub(crate) fn ex_coupon_accrual_fraction(
     date: Date,
     start: Date,
@@ -263,23 +260,10 @@ pub(crate) fn ex_coupon_accrual_fraction(
     coupon_dc: &DayCounter,
     reference: (Date, Date),
 ) -> Result<Option<f64>, ()> {
-    if date <= start || date > payment {
-        return Ok(None);
-    }
-    let stop = date.min(end);
-    let is_ex = ex_coupon.is_some_and(|ex| ex <= date);
-    let (a, b) = if is_ex { (stop, end) } else { (start, stop) };
-    if a == b {
-        return Ok(None);
-    }
-    let raw = coupon_dc.year_fraction(a, b, Some(reference.0), Some(reference.1));
-    if !raw.is_finite() || raw < 0.0 {
-        return Err(());
-    }
-    if raw == 0.0 {
-        return Ok(None);
-    }
-    Ok(Some(if is_ex { -raw } else { raw }))
+    ql_curves::ex_coupon_accrual_fraction(
+        date, start, end, payment, ex_coupon, coupon_dc, reference,
+    )
+    .map_err(|_| ())
 }
 
 pub(crate) use ql_math::{MonotoneBracket, bracket_monotone_spread, solve_monotone_spread_brent};

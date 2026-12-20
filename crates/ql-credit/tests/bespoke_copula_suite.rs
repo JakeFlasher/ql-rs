@@ -1514,3 +1514,78 @@ fn bespoke_cdo_top_down_recovery_conservation_and_tape_rollback() {
         Err(CreditError::ZeroRiskyAnnuity)
     );
 }
+
+#[test]
+fn monotone_concave_hermite_spline_tape_rollback_on_arbitrage_violation() {
+    use ql_ad::TapeVar;
+
+    let guard = TapeScope::guard_with_capacity(4_096);
+    let y0 = TapeScope::with_active(|t| t.input(0.0));
+    let y1 = TapeScope::with_active(|t| t.input(0.025));
+    let y2_slope_gt_1 = TapeScope::with_active(|t| t.input(0.05));
+    let y2_neg_slope = TapeScope::with_active(|t| t.input(0.01));
+    let y2_convex = TapeScope::with_active(|t| t.input(0.04));
+    let y3_convex = TapeScope::with_active(|t| t.input(0.095));
+    let sentinel = y1 * y1 + y2_convex * 3.0;
+
+    let before_len = TapeScope::with_active(|t| t.len());
+    let before_ops = TapeScope::with_active(|t| t.ops.len());
+    assert!(before_ops > 0);
+
+    // 1. Initial secant slope > 1.0 -> BaseCorrelationArbitrageViolation, zero tape leak.
+    let err1 = MonotoneConcaveHermiteSpline::try_new(vec![0.0, 0.03], vec![y0, y2_slope_gt_1]);
+    assert!(matches!(
+        err1,
+        Err(BespokeCopulaError::BaseCorrelationArbitrageViolation { .. })
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_len);
+    assert_eq!(TapeScope::with_active(|t| t.ops.len()), before_ops);
+
+    // 2. Negative secant slope < 0.0 -> BaseCorrelationArbitrageViolation, zero tape leak.
+    let err2 =
+        MonotoneConcaveHermiteSpline::try_new(vec![0.0, 0.03, 0.07], vec![y0, y1, y2_neg_slope]);
+    assert!(matches!(
+        err2,
+        Err(BespokeCopulaError::BaseCorrelationArbitrageViolation { .. })
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_len);
+    assert_eq!(TapeScope::with_active(|t| t.ops.len()), before_ops);
+
+    // 3. Convex kink s_{i+1} > s_i -> BaseCorrelationArbitrageViolation, zero tape leak.
+    let err3 = MonotoneConcaveHermiteSpline::try_new(
+        vec![0.0, 0.03, 0.07, 0.15],
+        vec![y0, y1, y2_convex, y3_convex],
+    );
+    assert!(matches!(
+        err3,
+        Err(BespokeCopulaError::BaseCorrelationArbitrageViolation { .. })
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_len);
+    assert_eq!(TapeScope::with_active(|t| t.ops.len()), before_ops);
+
+    // Verify sentinel gradient on the active tape is completely uncorrupted after all rollbacks.
+    let adj = TapeScope::gradient_from(sentinel);
+    assert!((adj.gradient(y1) - 2.0 * 0.025).abs() < 1e-14);
+    assert!((adj.gradient(y2_convex) - 3.0).abs() < 1e-14);
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+
+    // Valid TapeVar construction still succeeds and differentiates smoothly.
+    let guard2 = TapeScope::guard_with_capacity(4_096);
+    let vy0 = TapeVar::zero();
+    let vy1 = TapeScope::with_active(|t| t.input(0.024));
+    let vy2 = TapeScope::with_active(|t| t.input(0.044));
+    let vy3 = TapeScope::with_active(|t| t.input(0.060));
+    let sp = MonotoneConcaveHermiteSpline::try_new(
+        vec![0.0, 0.03, 0.07, 0.15],
+        vec![vy0, vy1, vy2, vy3],
+    )
+    .unwrap();
+    let val = sp.eval(TapeVar::from_f64(0.05));
+    let g2 = TapeScope::gradient_from(val);
+    assert!(g2.gradient(vy1).is_finite() && g2.gradient(vy2).is_finite());
+    if let Some(mut tape) = guard2.stop() {
+        tape.clear();
+    }
+}

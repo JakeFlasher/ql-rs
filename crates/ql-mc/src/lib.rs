@@ -35,7 +35,7 @@ pub use rng_qmc_ext::*;
 pub mod mc_multi_asset_stopping;
 pub use mc_multi_asset_stopping::*;
 
-pub mod sample_moments;
+pub use ql_math::sample_moments;
 pub use sample_moments::{MonteCarloMoments, SampleError};
 
 mod dated_gaussian_tilt;
@@ -48,3 +48,9 @@ pub mod heston_slv_mc;
 pub use heston_slv_mc::*;
 pub mod mc_heston_hull_white;
 pub use mc_heston_hull_white::*;
+
+pub mod simd_aad_basket_and_autocall;
+pub use simd_aad_basket_and_autocall::*;
+
+pub mod mlmc_greeks;
+pub use mlmc_greeks::*;

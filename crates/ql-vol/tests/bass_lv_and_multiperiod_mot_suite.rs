@@ -151,6 +151,46 @@ fn bass_lv_flat_vol_exact_recovery_and_forward_start() {
 }
 
 #[test]
+fn bass_mc_preserves_raw_path_counts_weights_and_antithetic_error() {
+    let c = Dual2::<1>::from_value;
+    let slices = [0.25, 0.5].map(|t| BassMarginalSlice::FlatVol {
+        expiry: c(t),
+        vol: c(0.25),
+    });
+    let surf = BassLocalVolSurface::calibrate(c(100.), &slices, &BassCalibrationConfig::default())
+        .unwrap();
+    let x = Dual2::variable(1., 0);
+    // Payoffs 1, 2, … give pair means 1.5 and 3.5, each with half-difference −0.5.
+    for (n, variance) in [(1, 0_f64), (2, 0.), (3, 7. / 12.), (4, 1.), (5, 0.73)] {
+        let calls = std::cell::Cell::new(0);
+        let result = surf
+            .price_payoff_mc(
+                |_| {
+                    calls.set(calls.get() + 1);
+                    x * x * calls.get() as f64
+                },
+                n,
+                42,
+            )
+            .unwrap();
+        assert_eq!(calls.get(), n);
+        let mean = (n + 1) as f64 * 0.5;
+        assert_eq!(result.price.val, mean);
+        assert_eq!(result.price.d1[0], 2. * mean);
+        assert_eq!(result.price.d2[0][0], 2. * mean);
+        assert!((result.std_error - variance.sqrt()).abs() < 1e-14);
+    }
+
+    for amount in [f64::from_bits(1), f64::MAX] {
+        for n in [1, 4, 5] {
+            let result = surf.price_payoff_mc(|_| c(amount), n, 42).unwrap();
+            assert_eq!(result.price.val, amount);
+            assert_eq!(result.std_error, 0.);
+        }
+    }
+}
+
+#[test]
 fn bass_lv_multi_slice_skewed_essvi_repricing_martingale_and_cliquet() {
     let forward = 100.0;
     // 3 strictly increasing arbitrage-free negatively skewed eSSVI smiles in strict convex order.
@@ -833,7 +873,11 @@ fn bass_lv_ift_ad_parity_dual_dual2_and_tapevar() {
             let fd_thth = (up_th2[i] - 2.0 * base[i] + dn_th2[i]) / (h2 * h2);
             let fd_rhrh = (up_rh2[i] - 2.0 * base[i] + dn_rh2[i]) / (h2 * h2);
             let fd_thrh = (pp[i] - pm[i] - mp[i] + mm[i]) / (4.0 * h2 * h2);
-            assert!((d2_out[i].d2[0][0] - fd_thth).abs() < 2e-4 * (1.0 + fd_thth.abs()));
+            assert!(
+                (d2_out[i].d2[0][0] - fd_thth).abs() < 2e-4 * (1.0 + fd_thth.abs()),
+                "Bass Dual2 primal fd d2/dtheta2[{i}]: ad={}, fd={fd_thth}",
+                d2_out[i].d2[0][0]
+            );
             assert!((d2_out[i].d2[1][1] - fd_rhrh).abs() < 2e-4 * (1.0 + fd_rhrh.abs()));
             assert!((d2_out[i].d2[0][1] - fd_thrh).abs() < 2e-4 * (1.0 + fd_thrh.abs()));
         }
@@ -2397,4 +2441,1020 @@ fn regression_f7_honest_solver_tolerance_enforcement() {
         mot_mid.is_some(),
         "expected an iteration budget accepted at tol=1e-7 and rejected at tol=1e-12"
     );
+}
+
+#[test]
+fn regression_r6_deep_itm_low_vol_put_call_parity_and_seam_smoothness() {
+    let forward = 100.0;
+    let cfg = BassCalibrationConfig::default();
+
+    // 1. Marginal call prices across vol = 20% and low-vol 2% on all three branches:
+    //    slice 0 (None), slice 1 (Some, use_z0_split = false: T_prev=0.25 < dt=0.75),
+    //    slice 2 (Some, use_z0_split = true: T_prev=1.00 > dt=0.25).
+    let strikes = [
+        1e-12, 1e-6, 1.0, 30.0, 80.0, 95.0, 97.0, 99.9, 100.0, 100.1, 150.0,
+    ];
+    for &vol in &[0.20_f64, 0.02_f64] {
+        let expiries = [0.25_f64, 1.00_f64, 1.25_f64];
+        let slices: Vec<_> = expiries
+            .iter()
+            .map(|&expiry| BassMarginalSlice::FlatVol { expiry, vol })
+            .collect();
+        let surf = BassLocalVolSurface::calibrate(forward, &slices, &cfg)
+            .expect("flat-vol calibration must succeed");
+
+        for (slice_idx, &expiry) in expiries.iter().enumerate() {
+            let mut prices = Vec::with_capacity(strikes.len());
+            for &k in &strikes {
+                let c = surf.marginal_call_price(slice_idx, k).unwrap();
+                let bs = black76_undiscounted(forward, k, vol, expiry, true);
+                let intrinsic = (forward - k).max(0.0);
+                assert!(
+                    c.is_finite()
+                        && c >= intrinsic - 1e-11 * forward
+                        && c <= forward + 1e-11 * forward,
+                    "call bound violated vol={vol} slice={slice_idx} K={k}: c={c}, intrinsic={intrinsic}"
+                );
+                assert!(
+                    (c - bs).abs() < 1e-8 * forward.max(1.0),
+                    "BS mismatch vol={vol} slice={slice_idx} K={k}: bass={c}, bs={bs}"
+                );
+                prices.push(c);
+            }
+            // Monotonicity dC/dK in [-1, 0] and discrete convexity d2C/dK2 >= 0.
+            let mut slopes = Vec::with_capacity(strikes.len() - 1);
+            for i in 0..strikes.len() - 1 {
+                let dk = strikes[i + 1] - strikes[i];
+                let slope = (prices[i + 1] - prices[i]) / dk;
+                // Account for f64 ulp(forward) / dk cancellation when dk = 1e-6.
+                let slope_tol = (1e-9_f64).max(1e-13 * forward / dk);
+                assert!(
+                    (-1.0 - slope_tol..=slope_tol).contains(&slope),
+                    "monotone violation vol={vol} slice={slice_idx} K=[{}, {}]: slope={slope}",
+                    strikes[i],
+                    strikes[i + 1]
+                );
+                slopes.push(slope);
+            }
+            for i in 0..slopes.len() - 1 {
+                let dk_min = (strikes[i + 1] - strikes[i]).min(strikes[i + 2] - strikes[i + 1]);
+                let cvx_tol = (1e-8_f64).max(2e-13 * forward / dk_min);
+                assert!(
+                    slopes[i + 1] >= slopes[i] - cvx_tol,
+                    "convexity violation vol={vol} slice={slice_idx} idx={i}: {} < {}",
+                    slopes[i + 1],
+                    slopes[i]
+                );
+            }
+
+            // Smooth C^2 transition across both z_star == 0.0 and z_star == -3.0 (put-call parity seam).
+            let surf_d2 = BassLocalVolSurface::calibrate(
+                Dual2::<1>::from_f64(forward),
+                &expiries
+                    .iter()
+                    .map(|&e| BassMarginalSlice::FlatVol {
+                        expiry: Dual2::from_f64(e),
+                        vol: Dual2::from_f64(vol),
+                    })
+                    .collect::<Vec<_>>(),
+                &cfg,
+            )
+            .unwrap();
+            for &z_seam in &[0.0_f64, -3.0_f64] {
+                let k_seam =
+                    forward * (-0.5 * vol * vol * expiry + vol * expiry.sqrt() * z_seam).exp();
+                let eps = 1e-5 * k_seam;
+                let c_lo = surf_d2
+                    .marginal_call_price(slice_idx, Dual2::variable(k_seam - eps, 0))
+                    .unwrap();
+                let c_at = surf_d2
+                    .marginal_call_price(slice_idx, Dual2::variable(k_seam, 0))
+                    .unwrap();
+                let c_hi = surf_d2
+                    .marginal_call_price(slice_idx, Dual2::variable(k_seam + eps, 0))
+                    .unwrap();
+                let fd_d1 = (c_hi.val - c_lo.val) / (2.0 * eps);
+                let fd_d2 = (c_hi.val - 2.0 * c_at.val + c_lo.val) / (eps * eps);
+                assert!(
+                    (c_at.d1[0] - fd_d1).abs() < 1e-7 * (1.0 + fd_d1.abs()),
+                    "seam z={z_seam} d1 jump vol={vol} slice={slice_idx}: ad={}, fd={fd_d1}",
+                    c_at.d1[0]
+                );
+                assert!(
+                    (c_at.d2[0][0] - fd_d2).abs() < 1e-4 * (1.0 + fd_d2.abs()),
+                    "seam z={z_seam} d2 jump vol={vol} slice={slice_idx}: ad={}, fd={fd_d2}",
+                    c_at.d2[0][0]
+                );
+                assert!(
+                    c_lo.d2[0][0] >= -1e-12 && c_at.d2[0][0] >= -1e-12 && c_hi.d2[0][0] >= -1e-12,
+                    "negative gamma near seam z={z_seam} vol={vol} slice={slice_idx}"
+                );
+            }
+        }
+
+        // 2. Forward-start calls across kappa in [0.0, 1e-8, 1e-4, 0.05, 0.10, 0.50, 1.0, 1.5]
+        //    on both (0->1, dt=0.75, use_z0_split=false) and (1->2, dt=0.25, use_z0_split=true).
+        let kappas = [0.0, 1e-8, 1e-4, 0.05, 0.10, 0.50, 1.0, 1.5];
+        for (s_idx, e_idx, dt) in [(0, 1, 0.75_f64), (1, 2, 0.25_f64)] {
+            let mut fs_prices = Vec::with_capacity(kappas.len());
+            for &kappa in &kappas {
+                let c = surf.price_forward_start_call(s_idx, e_idx, kappa).unwrap();
+                let bs = if kappa == 0.0 {
+                    1.0
+                } else {
+                    black76_undiscounted(1.0, kappa, vol, dt, true)
+                };
+                let intrinsic = (1.0 - kappa).max(0.0);
+                assert!(
+                    c.is_finite() && c >= intrinsic - 1e-12 && c <= 1.0 + 1e-12,
+                    "forward-start bound violated vol={vol} [{s_idx}->{e_idx}] k={kappa}: c={c}"
+                );
+                assert!(
+                    (c - bs).abs() < 1e-8,
+                    "forward-start BS mismatch vol={vol} [{s_idx}->{e_idx}] k={kappa}: bass={c}, bs={bs}"
+                );
+                if kappa <= 1e-4 {
+                    assert!(
+                        (c - (1.0 - kappa)).abs() < 1e-12,
+                        "forward-start 1-kappa limit failed vol={vol} [{s_idx}->{e_idx}] k={kappa}: c={c}"
+                    );
+                }
+                fs_prices.push(c);
+            }
+            for i in 0..kappas.len() - 1 {
+                let dk = kappas[i + 1] - kappas[i];
+                let slope = (fs_prices[i + 1] - fs_prices[i]) / dk;
+                let slope_tol = (1e-9_f64).max(1e-13 / dk);
+                assert!(
+                    (-1.0 - slope_tol..=slope_tol).contains(&slope),
+                    "forward-start monotone violation vol={vol} [{s_idx}->{e_idx}] k=[{}, {}]: slope={slope}",
+                    kappas[i],
+                    kappas[i + 1]
+                );
+            }
+        }
+    }
+
+    // 3. Skewed non-linear eSSVI seam smoothness across z_star == -3.0 and z_star == 0.0
+    //    (slices 0, 1, 2 & forward-start), strict convexity, and strict (F - K)^+ <= C <= F bounds.
+    let essvi_slices = [
+        BassMarginalSlice::Essvi {
+            expiry: 0.25,
+            theta: 0.015,
+            rho: -0.45,
+            psi: 0.14,
+        },
+        BassMarginalSlice::Essvi {
+            expiry: 0.75,
+            theta: 0.048,
+            rho: -0.40,
+            psi: 0.24,
+        },
+        BassMarginalSlice::Essvi {
+            expiry: 1.00,
+            theta: 0.064,
+            rho: -0.38,
+            psi: 0.28,
+        },
+    ];
+    let essvi_d1 = BassLocalVolSurface::calibrate(
+        Dual::<1>::from_f64(forward),
+        &[
+            BassMarginalSlice::Essvi {
+                expiry: Dual::from_f64(0.25),
+                theta: Dual::from_f64(0.015),
+                rho: Dual::from_f64(-0.45),
+                psi: Dual::from_f64(0.14),
+            },
+            BassMarginalSlice::Essvi {
+                expiry: Dual::from_f64(0.75),
+                theta: Dual::from_f64(0.048),
+                rho: Dual::from_f64(-0.40),
+                psi: Dual::from_f64(0.24),
+            },
+            BassMarginalSlice::Essvi {
+                expiry: Dual::from_f64(1.00),
+                theta: Dual::from_f64(0.064),
+                rho: Dual::from_f64(-0.38),
+                psi: Dual::from_f64(0.28),
+            },
+        ],
+        &cfg,
+    )
+    .unwrap();
+    let essvi_f64 = BassLocalVolSurface::calibrate(forward, &essvi_slices, &cfg).unwrap();
+    // Calibrate Dual2<2> with lane 0 = slice-0 theta (0.015) and lane 1 = strike to check
+    // continuity of dC/dK, d2C/dK2, dC/dtheta, d2C/dtheta2 across z_star = -3.0 and z_star = 0.0.
+    let essvi_d2_th0 = BassLocalVolSurface::calibrate(
+        Dual2::<2>::from_f64(forward),
+        &[
+            BassMarginalSlice::Essvi {
+                expiry: Dual2::from_f64(0.25),
+                theta: Dual2::variable(0.015, 0),
+                rho: Dual2::from_f64(-0.45),
+                psi: Dual2::from_f64(0.14),
+            },
+            BassMarginalSlice::Essvi {
+                expiry: Dual2::from_f64(0.75),
+                theta: Dual2::from_f64(0.048),
+                rho: Dual2::from_f64(-0.40),
+                psi: Dual2::from_f64(0.24),
+            },
+            BassMarginalSlice::Essvi {
+                expiry: Dual2::from_f64(1.00),
+                theta: Dual2::from_f64(0.064),
+                rho: Dual2::from_f64(-0.38),
+                psi: Dual2::from_f64(0.28),
+            },
+        ],
+        &cfg,
+    )
+    .unwrap();
+    let find_strike_for_delta = |slice_idx: usize, target_d1: f64| -> f64 {
+        let (mut lo_k, mut hi_k) = (10.0_f64, 140.0_f64);
+        for _ in 0..64 {
+            let mid = 0.5 * (lo_k + hi_k);
+            let d1 = essvi_d1
+                .marginal_call_price(slice_idx, Dual::variable(mid, 0))
+                .unwrap()
+                .d[0];
+            if d1 < target_d1 {
+                lo_k = mid;
+            } else {
+                hi_k = mid;
+            }
+        }
+        0.5 * (lo_k + hi_k)
+    };
+    let k0_essvi = find_strike_for_delta(0, -0.5);
+    let km3_essvi = find_strike_for_delta(0, -1.0 + (-3.0_f64).norm_cdf());
+    for &(label, k_seam) in &[
+        ("z=-3", km3_essvi),
+        ("K=37.006578055927", 37.006578055927_f64),
+        ("z=0", k0_essvi),
+        ("K=forward", forward),
+    ] {
+        let step = 1e-9 * k_seam;
+        let c_lo = essvi_d2_th0
+            .marginal_call_price(0, Dual2::variable(k_seam - step, 1))
+            .unwrap();
+        let c_at = essvi_d2_th0
+            .marginal_call_price(0, Dual2::variable(k_seam, 1))
+            .unwrap();
+        let c_hi = essvi_d2_th0
+            .marginal_call_price(0, Dual2::variable(k_seam + step, 1))
+            .unwrap();
+        assert!(
+            (c_hi.d1[1] - c_lo.d1[1]).abs() < 1e-6 * (1.0 + c_at.d1[1].abs()),
+            "eSSVI {label} dC/dK jump: lo={}, hi={}",
+            c_lo.d1[1],
+            c_hi.d1[1]
+        );
+        assert!(
+            (c_hi.d1[0] - c_lo.d1[0]).abs() < 1e-6 * (1.0 + c_at.d1[0].abs()),
+            "eSSVI {label} dC/dtheta jump: lo={}, hi={}",
+            c_lo.d1[0],
+            c_hi.d1[0]
+        );
+        assert!(
+            (c_hi.d2[0][0] - c_lo.d2[0][0]).abs() < 1e-6 * (1.0 + c_at.d2[0][0].abs()),
+            "eSSVI {label} d2C/dtheta2 jump: lo={}, hi={}",
+            c_lo.d2[0][0],
+            c_hi.d2[0][0]
+        );
+        assert!(
+            (c_hi.d2[1][1] - c_lo.d2[1][1]).abs() < 1e-6 * (1.0 + c_at.d2[1][1].abs()),
+            "eSSVI {label} d2C/dK2 jump: lo={}, hi={}",
+            c_lo.d2[1][1],
+            c_hi.d2[1][1]
+        );
+        let eps_fd = 1e-5 * k_seam;
+        let p_m = essvi_f64.marginal_call_price(0, k_seam - eps_fd).unwrap();
+        let p_0 = essvi_f64.marginal_call_price(0, k_seam).unwrap();
+        let p_p = essvi_f64.marginal_call_price(0, k_seam + eps_fd).unwrap();
+        let fd1 = (p_p - p_m) / (2.0 * eps_fd);
+        let fd2 = (p_p - 2.0 * p_0 + p_m) / (eps_fd * eps_fd);
+        assert!(
+            (c_at.d1[1] - fd1).abs() < 1e-7 * (1.0 + fd1.abs()),
+            "eSSVI {label} d1 FD mismatch: ad={}, fd={fd1}",
+            c_at.d1[1]
+        );
+        assert!(
+            (c_at.d2[1][1] - fd2).abs() < 1e-3 * (1.0 + fd2.abs()),
+            "eSSVI {label} d2 FD mismatch (gamma spike): ad={}, fd={fd2}",
+            c_at.d2[1][1]
+        );
+        assert!(
+            c_at.d2[1][1] >= 0.0 && fd2 >= 0.0,
+            "eSSVI {label} negative gamma: ad={}, fd={fd2}",
+            c_at.d2[1][1]
+        );
+    }
+    // Check seam z_star = 0.0 on slices 1 & 2, strict convexity at counterexample strikes,
+    // and strict (F - K)^+ <= C <= F bounds down to K = 1e-12 across slices 0, 1, 2.
+    let essvi_counterexample_strikes: [&[f64]; 3] = [
+        &[1e-12, 1e-6, 5.0, 10.0, 37.006578055927, 38.6970],
+        &[1e-12, 1e-6, 4.0545, 5.0, 10.0],
+        &[1e-12, 1e-6, 5.0, 8.5990, 10.0],
+    ];
+    for (slice_idx, ks) in essvi_counterexample_strikes.iter().enumerate() {
+        let k_med = find_strike_for_delta(slice_idx, -0.5);
+        for &k_seam in &[k_med, forward] {
+            let step = 1e-9 * k_seam;
+            let c_lo = essvi_d2_th0
+                .marginal_call_price(slice_idx, Dual2::variable(k_seam - step, 1))
+                .unwrap();
+            let c_at = essvi_d2_th0
+                .marginal_call_price(slice_idx, Dual2::variable(k_seam, 1))
+                .unwrap();
+            let c_hi = essvi_d2_th0
+                .marginal_call_price(slice_idx, Dual2::variable(k_seam + step, 1))
+                .unwrap();
+            assert!(
+                (c_hi.d1[1] - c_lo.d1[1]).abs() < 1e-6 * (1.0 + c_at.d1[1].abs())
+                    && (c_hi.d2[1][1] - c_lo.d2[1][1]).abs() < 1e-6 * (1.0 + c_at.d2[1][1].abs())
+                    && (c_hi.d1[0] - c_lo.d1[0]).abs() < 1e-6 * (1.0 + c_at.d1[0].abs())
+                    && (c_hi.d2[0][0] - c_lo.d2[0][0]).abs() < 1e-6 * (1.0 + c_at.d2[0][0].abs()),
+                "eSSVI slice {slice_idx} K={k_seam} seam jump"
+            );
+        }
+        for &k in *ks {
+            let c_d2 = essvi_d2_th0
+                .marginal_call_price(slice_idx, Dual2::variable(k, 1))
+                .unwrap();
+            let intrinsic = (forward - k).max(0.0);
+            assert!(
+                c_d2.val.is_finite() && c_d2.val >= intrinsic && c_d2.val <= forward,
+                "eSSVI slice {slice_idx} K={k} bound violated: c={}, intrinsic={intrinsic}, F={forward}",
+                c_d2.val
+            );
+            assert!(
+                (-1.0 - 1e-12..=1e-12).contains(&c_d2.d1[1]),
+                "eSSVI slice {slice_idx} K={k} dC/dK out of [-1,0]: {}",
+                c_d2.d1[1]
+            );
+            assert!(
+                c_d2.d2[1][1] >= 0.0,
+                "eSSVI slice {slice_idx} K={k} negative Dual2 gamma: {}",
+                c_d2.d2[1][1]
+            );
+            if k >= 1.0 {
+                let h = 1e-4 * k;
+                let pm = essvi_f64.marginal_call_price(slice_idx, k - h).unwrap();
+                let p0 = essvi_f64.marginal_call_price(slice_idx, k).unwrap();
+                let pp = essvi_f64.marginal_call_price(slice_idx, k + h).unwrap();
+                let fd2 = (pp - 2.0 * p0 + pm) / (h * h);
+                assert!(
+                    fd2 >= -1e-9,
+                    "eSSVI slice {slice_idx} K={k} negative primal FD gamma: {fd2}"
+                );
+            }
+        }
+    }
+    // Deep-ITM & full-grid eSSVI forward-start monotonicity, bounds, and kappa = 1.0 seam.
+    let fs_kappas = [0.0, 1e-8, 1e-4, 0.05, 0.50, 0.99, 1.0, 1.01, 1.5];
+    let mut prev_fs = f64::INFINITY;
+    for &kappa in &fs_kappas {
+        let c = essvi_f64.price_forward_start_call(0, 1, kappa).unwrap();
+        assert!(
+            c.is_finite() && c >= (1.0 - kappa).max(0.0) && c <= 1.0,
+            "eSSVI forward-start bound violated k={kappa}: c={c}"
+        );
+        assert!(c <= prev_fs + 1e-12);
+        prev_fs = c;
+    }
+    {
+        let step = 1e-9_f64;
+        let fs_lo = essvi_d2_th0
+            .price_forward_start_call(0, 1, Dual2::variable(1.0 - step, 1))
+            .unwrap();
+        let fs_at = essvi_d2_th0
+            .price_forward_start_call(0, 1, Dual2::variable(1.0, 1))
+            .unwrap();
+        let fs_hi = essvi_d2_th0
+            .price_forward_start_call(0, 1, Dual2::variable(1.0 + step, 1))
+            .unwrap();
+        assert!(
+            (fs_hi.d1[1] - fs_lo.d1[1]).abs() < 1e-6 * (1.0 + fs_at.d1[1].abs())
+                && (fs_hi.d2[1][1] - fs_lo.d2[1][1]).abs() < 1e-6 * (1.0 + fs_at.d2[1][1].abs())
+                && (fs_hi.d1[0] - fs_lo.d1[0]).abs() < 1e-6 * (1.0 + fs_at.d1[0].abs())
+                && (fs_hi.d2[0][0] - fs_lo.d2[0][0]).abs() < 1e-6 * (1.0 + fs_at.d2[0][0].abs()),
+            "eSSVI forward-start kappa=1.0 seam jump"
+        );
+    }
+
+    // 3b. High-vol skewed eSSVI: vol = 0.80 marginal_call_price (strict d2C/dK2 >= 0 down to 1e-12)
+    //     and vol = 0.60 price_forward_start_call (dC/dkappa in [-1, 0], d2C/dkappa2 >= 0, C >= (1-k)^+).
+    {
+        let expiries_hv = [0.25_f64, 1.00_f64, 1.25_f64];
+        let make_hv_essvi = |vol: f64| -> Vec<BassMarginalSlice<Dual2<1>>> {
+            expiries_hv
+                .iter()
+                .map(|&t| {
+                    let th = vol * vol * t;
+                    BassMarginalSlice::Essvi {
+                        expiry: Dual2::from_f64(t),
+                        theta: Dual2::from_f64(th),
+                        rho: Dual2::from_f64(-0.45),
+                        psi: Dual2::from_f64(0.8 * th.sqrt()),
+                    }
+                })
+                .collect()
+        };
+        let surf_hv80 = BassLocalVolSurface::calibrate(
+            Dual2::<1>::from_f64(forward),
+            &make_hv_essvi(0.80),
+            &cfg,
+        )
+        .unwrap();
+        for slice_idx in 0..3 {
+            for &k in &[1e-12_f64, 1e-6, 0.60, 1.00, 100.0] {
+                let c = surf_hv80
+                    .marginal_call_price(slice_idx, Dual2::variable(k, 0))
+                    .unwrap();
+                let intrinsic = (forward - k).max(0.0);
+                assert!(
+                    c.val.is_finite() && c.val >= intrinsic && c.val <= forward,
+                    "hv80 eSSVI slice {slice_idx} K={k} bound violated: c={}, intrinsic={intrinsic}",
+                    c.val
+                );
+                assert!(
+                    (-1.0 - 1e-12..=1e-12).contains(&c.d1[0]),
+                    "hv80 eSSVI slice {slice_idx} K={k} delta out of [-1,0]: {}",
+                    c.d1[0]
+                );
+                assert!(
+                    c.d2[0][0] >= 0.0,
+                    "hv80 eSSVI slice {slice_idx} K={k} negative gamma: {}",
+                    c.d2[0][0]
+                );
+                if k >= 0.5 {
+                    let h = 1e-4 * k;
+                    let cm = surf_hv80
+                        .marginal_call_price(slice_idx, Dual2::from_f64(k - h))
+                        .unwrap()
+                        .val;
+                    let cp = surf_hv80
+                        .marginal_call_price(slice_idx, Dual2::from_f64(k + h))
+                        .unwrap()
+                        .val;
+                    let fd2 = (cp - 2.0 * c.val + cm) / (h * h);
+                    assert!(
+                        fd2 >= -1e-9 && (c.d2[0][0] - fd2).abs() < 1e-3 * (1.0 + fd2.abs()),
+                        "hv80 eSSVI slice {slice_idx} K={k} FD gamma mismatch: ad={}, fd={fd2}",
+                        c.d2[0][0]
+                    );
+                }
+            }
+        }
+
+        let surf_hv60 = BassLocalVolSurface::calibrate(
+            Dual2::<1>::from_f64(forward),
+            &make_hv_essvi(0.60),
+            &cfg,
+        )
+        .unwrap();
+        for (s_idx, e_idx) in [(0, 1), (1, 2)] {
+            for &kappa in &[1e-4_f64, 0.020, 0.50, 1.0] {
+                let fs = surf_hv60
+                    .price_forward_start_call(s_idx, e_idx, Dual2::variable(kappa, 0))
+                    .unwrap();
+                let intrinsic = (1.0 - kappa).max(0.0);
+                assert!(
+                    fs.val.is_finite() && fs.val >= intrinsic && fs.val <= 1.0,
+                    "hv60 eSSVI FS [{s_idx}->{e_idx}] k={kappa} bound violated: c={}",
+                    fs.val
+                );
+                assert!(
+                    (-1.0 - 1e-12..=1e-12).contains(&fs.d1[0]),
+                    "hv60 eSSVI FS [{s_idx}->{e_idx}] k={kappa} dC/dkappa out of [-1,0]: {}",
+                    fs.d1[0]
+                );
+                assert!(
+                    fs.d2[0][0] >= 0.0,
+                    "hv60 eSSVI FS [{s_idx}->{e_idx}] k={kappa} negative gamma: {}",
+                    fs.d2[0][0]
+                );
+                let hk = (1e-4 * kappa).max(1e-6);
+                let fm = surf_hv60
+                    .price_forward_start_call(s_idx, e_idx, Dual2::from_f64(kappa - hk))
+                    .unwrap()
+                    .val;
+                let fp = surf_hv60
+                    .price_forward_start_call(s_idx, e_idx, Dual2::from_f64(kappa + hk))
+                    .unwrap()
+                    .val;
+                let fd1 = (fp - fm) / (2.0 * hk);
+                let fd2 = (fp - 2.0 * fs.val + fm) / (hk * hk);
+                assert!(
+                    (fs.d1[0] - fd1).abs() < 1e-6 * (1.0 + fd1.abs()),
+                    "hv60 eSSVI FS [{s_idx}->{e_idx}] k={kappa} d1 FD mismatch: ad={}, fd={fd1}",
+                    fs.d1[0]
+                );
+                if kappa >= 0.01 {
+                    assert!(
+                        fd2 >= -1e-9 && (fs.d2[0][0] - fd2).abs() < 1e-3 * (1.0 + fd2.abs()),
+                        "hv60 eSSVI FS [{s_idx}->{e_idx}] k={kappa} d2 FD mismatch: ad={}, fd={fd2}",
+                        fs.d2[0][0]
+                    );
+                }
+            }
+        }
+    }
+
+    // 3c. ImpliedVolStrip (strikes = [70..135]): strict (F - K)^+ <= C <= F and d2C/dK2 >= 0 at K = 1e-12.
+    {
+        let strip_k: Vec<Dual2<1>> = [70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 135.0]
+            .into_iter()
+            .map(Dual2::from_f64)
+            .collect();
+        let iv0: Vec<Dual2<1>> = [0.25, 0.23, 0.21, 0.20, 0.195, 0.195, 0.20]
+            .into_iter()
+            .map(Dual2::from_f64)
+            .collect();
+        let iv1: Vec<Dual2<1>> = [0.27, 0.25, 0.23, 0.22, 0.215, 0.215, 0.22]
+            .into_iter()
+            .map(Dual2::from_f64)
+            .collect();
+        let strip_surf = BassLocalVolSurface::calibrate(
+            Dual2::<1>::from_f64(forward),
+            &[
+                BassMarginalSlice::ImpliedVolStrip {
+                    expiry: Dual2::from_f64(0.5),
+                    strikes: strip_k.clone(),
+                    implied_vols: iv0,
+                },
+                BassMarginalSlice::ImpliedVolStrip {
+                    expiry: Dual2::from_f64(1.0),
+                    strikes: strip_k,
+                    implied_vols: iv1,
+                },
+            ],
+            &cfg,
+        )
+        .unwrap();
+        for slice_idx in 0..2 {
+            for &k in &[1e-12_f64, 1e-6, 1.0, 100.0] {
+                let c = strip_surf
+                    .marginal_call_price(slice_idx, Dual2::variable(k, 0))
+                    .unwrap();
+                let intrinsic = (forward - k).max(0.0);
+                assert!(
+                    c.val.is_finite() && c.val >= intrinsic && c.val <= forward,
+                    "ImpliedVolStrip slice {slice_idx} K={k} bound violated: c={}, intrinsic={intrinsic}",
+                    c.val
+                );
+                assert!(
+                    (-1.0 - 1e-12..=1e-12).contains(&c.d1[0]) && c.d2[0][0] >= 0.0,
+                    "ImpliedVolStrip slice {slice_idx} K={k} invalid derivs: d1={}, d2={}",
+                    c.d1[0],
+                    c.d2[0][0]
+                );
+            }
+        }
+    }
+
+    // 3d. High-vol long-expiry FlatVol (vol = 0.80 and 1.20, expiries = [1.0, 4.0, 5.0]):
+    //     adaptive upper tail z_hi = max(upper_slope_z + 10, 10) avoids clipping, matching Black-76 < 1e-11.
+    for &vol_hi in &[0.80_f64, 1.20_f64] {
+        let expiries_long = [1.0_f64, 4.0_f64, 5.0_f64];
+        let slices_long: Vec<_> = expiries_long
+            .iter()
+            .map(|&expiry| BassMarginalSlice::FlatVol {
+                expiry,
+                vol: vol_hi,
+            })
+            .collect();
+        let surf_long = BassLocalVolSurface::calibrate(forward, &slices_long, &cfg).unwrap();
+        for (slice_idx, &expiry) in expiries_long.iter().enumerate() {
+            for &k in &[1e-12_f64, 1e-6, 1.0, 50.0, 100.0, 200.0, 500.0] {
+                let c = surf_long.marginal_call_price(slice_idx, k).unwrap();
+                let bs = black76_undiscounted(forward, k, vol_hi, expiry, true);
+                let intrinsic = (forward - k).max(0.0);
+                assert!(
+                    c.is_finite() && c >= intrinsic && c <= forward,
+                    "high-vol FlatVol vol={vol_hi} slice={slice_idx} K={k} bound violated: c={c}, intrinsic={intrinsic}"
+                );
+                assert!(
+                    (c - bs).abs() < 1e-11,
+                    "high-vol FlatVol vol={vol_hi} slice={slice_idx} K={k} Black-76 mismatch: bass={c}, bs={bs}, diff={:+.3e}",
+                    c - bs
+                );
+            }
+        }
+    }
+
+    // 3e. Skewed eSSVI Dual, Dual2, and TapeVar AD parity wrt (expiry, theta, rho, psi, strike)
+    //     at z_star = -3.0 (slice 0) and deep-ITM K = 1e-6 (slice 1).
+    {
+        let eval_essvi_call =
+            |t0_v: f64, th0_v: f64, rh0_v: f64, ps0_v: f64, k_v: f64| -> [f64; 2] {
+                let s = BassLocalVolSurface::calibrate(
+                    forward,
+                    &[
+                        BassMarginalSlice::Essvi {
+                            expiry: t0_v,
+                            theta: th0_v,
+                            rho: rh0_v,
+                            psi: ps0_v,
+                        },
+                        BassMarginalSlice::Essvi {
+                            expiry: 0.75,
+                            theta: 0.048,
+                            rho: -0.40,
+                            psi: 0.24,
+                        },
+                    ],
+                    &cfg,
+                )
+                .unwrap();
+                [
+                    s.marginal_call_price(0, k_v).unwrap(),
+                    s.marginal_call_price(1, 1e-6).unwrap(),
+                ]
+            };
+        let (t0_v, th0_v, rh0_v, ps0_v, k_v) = (
+            0.25_f64,
+            0.015_f64,
+            -0.45_f64,
+            0.14_f64,
+            37.006578055927_f64,
+        );
+        let surf_e_d1 = BassLocalVolSurface::calibrate(
+            Dual::<5>::from_f64(forward),
+            &[
+                BassMarginalSlice::Essvi {
+                    expiry: Dual::variable(t0_v, 0),
+                    theta: Dual::variable(th0_v, 1),
+                    rho: Dual::variable(rh0_v, 2),
+                    psi: Dual::variable(ps0_v, 3),
+                },
+                BassMarginalSlice::Essvi {
+                    expiry: Dual::from_f64(0.75),
+                    theta: Dual::from_f64(0.048),
+                    rho: Dual::from_f64(-0.40),
+                    psi: Dual::from_f64(0.24),
+                },
+            ],
+            &cfg,
+        )
+        .unwrap();
+        let e_d1 = [
+            surf_e_d1
+                .marginal_call_price(0, Dual::variable(k_v, 4))
+                .unwrap(),
+            surf_e_d1
+                .marginal_call_price(1, Dual::from_f64(1e-6))
+                .unwrap(),
+        ];
+        let surf_e_d2 = BassLocalVolSurface::calibrate(
+            Dual2::<5>::from_f64(forward),
+            &[
+                BassMarginalSlice::Essvi {
+                    expiry: Dual2::variable(t0_v, 0),
+                    theta: Dual2::variable(th0_v, 1),
+                    rho: Dual2::variable(rh0_v, 2),
+                    psi: Dual2::variable(ps0_v, 3),
+                },
+                BassMarginalSlice::Essvi {
+                    expiry: Dual2::from_f64(0.75),
+                    theta: Dual2::from_f64(0.048),
+                    rho: Dual2::from_f64(-0.40),
+                    psi: Dual2::from_f64(0.24),
+                },
+            ],
+            &cfg,
+        )
+        .unwrap();
+        let e_d2 = [
+            surf_e_d2
+                .marginal_call_price(0, Dual2::variable(k_v, 4))
+                .unwrap(),
+            surf_e_d2
+                .marginal_call_price(1, Dual2::from_f64(1e-6))
+                .unwrap(),
+        ];
+        let hs = [1e-4, 1e-5, 1e-4, 1e-4, 1e-4];
+        let up = [
+            eval_essvi_call(t0_v + hs[0], th0_v, rh0_v, ps0_v, k_v),
+            eval_essvi_call(t0_v, th0_v + hs[1], rh0_v, ps0_v, k_v),
+            eval_essvi_call(t0_v, th0_v, rh0_v + hs[2], ps0_v, k_v),
+            eval_essvi_call(t0_v, th0_v, rh0_v, ps0_v + hs[3], k_v),
+            eval_essvi_call(t0_v, th0_v, rh0_v, ps0_v, k_v + hs[4]),
+        ];
+        let dn = [
+            eval_essvi_call(t0_v - hs[0], th0_v, rh0_v, ps0_v, k_v),
+            eval_essvi_call(t0_v, th0_v - hs[1], rh0_v, ps0_v, k_v),
+            eval_essvi_call(t0_v, th0_v, rh0_v - hs[2], ps0_v, k_v),
+            eval_essvi_call(t0_v, th0_v, rh0_v, ps0_v - hs[3], k_v),
+            eval_essvi_call(t0_v, th0_v, rh0_v, ps0_v, k_v - hs[4]),
+        ];
+        let _guard = TapeScope::guard_with_capacity(262_144);
+        let vt = TapeScope::with_active(|t| t.input(t0_v));
+        let vth = TapeScope::with_active(|t| t.input(th0_v));
+        let vrh = TapeScope::with_active(|t| t.input(rh0_v));
+        let vps = TapeScope::with_active(|t| t.input(ps0_v));
+        let vk = TapeScope::with_active(|t| t.input(k_v));
+        let surf_e_tv = BassLocalVolSurface::calibrate(
+            TapeVar::from_f64(forward),
+            &[
+                BassMarginalSlice::Essvi {
+                    expiry: vt,
+                    theta: vth,
+                    rho: vrh,
+                    psi: vps,
+                },
+                BassMarginalSlice::Essvi {
+                    expiry: TapeVar::from_f64(0.75),
+                    theta: TapeVar::from_f64(0.048),
+                    rho: TapeVar::from_f64(-0.40),
+                    psi: TapeVar::from_f64(0.24),
+                },
+            ],
+            &cfg,
+        )
+        .unwrap();
+        let e_tv = [
+            surf_e_tv.marginal_call_price(0, vk).unwrap(),
+            surf_e_tv
+                .marginal_call_price(1, TapeVar::from_f64(1e-6))
+                .unwrap(),
+        ];
+        let tv_vars = [vt, vth, vrh, vps, vk];
+        for out_i in 0..2 {
+            let adj = TapeScope::gradient_from(e_tv[out_i]);
+            for lane in 0..5 {
+                let fd = (up[lane][out_i] - dn[lane][out_i]) / (2.0 * hs[lane]);
+                assert!(
+                    (e_d1[out_i].d[lane] - fd).abs() < 1e-5 * (1.0 + fd.abs()),
+                    "eSSVI Dual[{out_i}] lane {lane}: ad={}, fd={fd}",
+                    e_d1[out_i].d[lane]
+                );
+                assert!(
+                    (e_d2[out_i].d1[lane] - e_d1[out_i].d[lane]).abs() < 1e-10,
+                    "eSSVI Dual2 d1[{out_i}] lane {lane} mismatch"
+                );
+                assert!(
+                    (adj.gradient(tv_vars[lane]) - e_d1[out_i].d[lane]).abs()
+                        < 1e-8 * (1.0 + e_d1[out_i].d[lane].abs()),
+                    "eSSVI TapeVar[{out_i}] lane {lane}: tape={}, dual={}",
+                    adj.gradient(tv_vars[lane]),
+                    e_d1[out_i].d[lane]
+                );
+            }
+        }
+    }
+
+    // 4. Full <T: Real> AD (Dual, Dual2, TapeVar) parity vs central FD at deep-ITM (K=10, kappa=0.05)
+    //    and near z_star == 0 (for both marginal_call_price and price_forward_start_call),
+    //    plus TapeScope::rollback_on_err with 0 leaked ops.
+    let vol_ad = 0.20_f64;
+    let t0 = 0.25_f64;
+    let t1 = 1.00_f64;
+    let k_seam = forward * (-0.5 * vol_ad * vol_ad * t1).exp() - 1e-3;
+    let kappa_seam = (-0.5 * vol_ad * vol_ad * (t1 - t0)).exp() - 1e-4;
+
+    let eval_call_primal = |f: f64, v: f64, k: f64| -> f64 {
+        let s = BassLocalVolSurface::calibrate(
+            f,
+            &[
+                BassMarginalSlice::FlatVol { expiry: t0, vol: v },
+                BassMarginalSlice::FlatVol { expiry: t1, vol: v },
+            ],
+            &cfg,
+        )
+        .unwrap();
+        s.marginal_call_price(1, k).unwrap()
+    };
+    let eval_fs_primal = |v: f64, kappa: f64| -> f64 {
+        let s = BassLocalVolSurface::calibrate(
+            forward,
+            &[
+                BassMarginalSlice::FlatVol { expiry: t0, vol: v },
+                BassMarginalSlice::FlatVol { expiry: t1, vol: v },
+            ],
+            &cfg,
+        )
+        .unwrap();
+        s.price_forward_start_call(0, 1, kappa).unwrap()
+    };
+
+    // Dual<3> & Dual2<3> wrt (forward, vol, strike) at deep-ITM K=10.0 and near z_star=0.
+    for &k_test in &[10.0_f64, k_seam] {
+        let surf_d1 = BassLocalVolSurface::calibrate(
+            Dual::<3>::variable(forward, 0),
+            &[
+                BassMarginalSlice::FlatVol {
+                    expiry: Dual::from_f64(t0),
+                    vol: Dual::variable(vol_ad, 1),
+                },
+                BassMarginalSlice::FlatVol {
+                    expiry: Dual::from_f64(t1),
+                    vol: Dual::variable(vol_ad, 1),
+                },
+            ],
+            &cfg,
+        )
+        .unwrap();
+        let c_d1 = surf_d1
+            .marginal_call_price(1, Dual::variable(k_test, 2))
+            .unwrap();
+
+        let surf_d2 = BassLocalVolSurface::calibrate(
+            Dual2::<3>::variable(forward, 0),
+            &[
+                BassMarginalSlice::FlatVol {
+                    expiry: Dual2::from_f64(t0),
+                    vol: Dual2::variable(vol_ad, 1),
+                },
+                BassMarginalSlice::FlatVol {
+                    expiry: Dual2::from_f64(t1),
+                    vol: Dual2::variable(vol_ad, 1),
+                },
+            ],
+            &cfg,
+        )
+        .unwrap();
+        let c_d2 = surf_d2
+            .marginal_call_price(1, Dual2::variable(k_test, 2))
+            .unwrap();
+
+        let hf = 1e-4;
+        let hv = 1e-4;
+        let hk = 1e-4;
+        let c0 = eval_call_primal(forward, vol_ad, k_test);
+        let fd_df = (eval_call_primal(forward + hf, vol_ad, k_test)
+            - eval_call_primal(forward - hf, vol_ad, k_test))
+            / (2.0 * hf);
+        let fd_dv = (eval_call_primal(forward, vol_ad + hv, k_test)
+            - eval_call_primal(forward, vol_ad - hv, k_test))
+            / (2.0 * hv);
+        let fd_dk = (eval_call_primal(forward, vol_ad, k_test + hk)
+            - eval_call_primal(forward, vol_ad, k_test - hk))
+            / (2.0 * hk);
+        let fd_d2k = (eval_call_primal(forward, vol_ad, k_test + hk) - 2.0 * c0
+            + eval_call_primal(forward, vol_ad, k_test - hk))
+            / (hk * hk);
+
+        assert!((c_d1.d[0] - fd_df).abs() < 1e-6 * (1.0 + fd_df.abs()));
+        assert!((c_d1.d[1] - fd_dv).abs() < 1e-5 * (1.0 + fd_dv.abs()));
+        assert!((c_d1.d[2] - fd_dk).abs() < 1e-6 * (1.0 + fd_dk.abs()));
+        assert!((c_d2.d1[0] - c_d1.d[0]).abs() < 1e-10);
+        assert!((c_d2.d1[1] - c_d1.d[1]).abs() < 1e-10);
+        assert!((c_d2.d1[2] - c_d1.d[2]).abs() < 1e-10);
+        assert!(
+            (c_d2.d2[2][2] - fd_d2k).abs() < 1e-4 * (1.0 + fd_d2k.abs()),
+            "marginal_call_price d2/dK2 mismatch at K={k_test}: ad={}, fd={fd_d2k}",
+            c_d2.d2[2][2]
+        );
+        if (k_test - 10.0).abs() < 1e-12 {
+            assert!((c_d1.d[0] - 1.0).abs() < 1e-10);
+            assert!((c_d1.d[2] + 1.0).abs() < 1e-10);
+            assert!(c_d2.d2[2][2].abs() < 1e-10);
+        }
+
+        // Reverse-mode TapeVar parity.
+        let _guard = TapeScope::guard_with_capacity(131_072);
+        let vf = TapeScope::with_active(|t| t.input(forward));
+        let vv = TapeScope::with_active(|t| t.input(vol_ad));
+        let vk = TapeScope::with_active(|t| t.input(k_test));
+        let surf_tv = BassLocalVolSurface::calibrate(
+            vf,
+            &[
+                BassMarginalSlice::FlatVol {
+                    expiry: TapeVar::from_f64(t0),
+                    vol: vv,
+                },
+                BassMarginalSlice::FlatVol {
+                    expiry: TapeVar::from_f64(t1),
+                    vol: vv,
+                },
+            ],
+            &cfg,
+        )
+        .unwrap();
+        let c_tv = surf_tv.marginal_call_price(1, vk).unwrap();
+        let adj = TapeScope::gradient_from(c_tv);
+        assert!((adj.gradient(vf) - c_d1.d[0]).abs() < 1e-8 * (1.0 + c_d1.d[0].abs()));
+        assert!((adj.gradient(vv) - c_d1.d[1]).abs() < 1e-8 * (1.0 + c_d1.d[1].abs()));
+        assert!((adj.gradient(vk) - c_d1.d[2]).abs() < 1e-8 * (1.0 + c_d1.d[2].abs()));
+    }
+
+    // Forward-start Dual<2>, Dual2<2>, TapeVar parity at deep-ITM kappa=0.05 and near z_star=0.
+    for &kappa_test in &[0.05_f64, kappa_seam] {
+        let surf_d1 = BassLocalVolSurface::calibrate(
+            Dual::<2>::from_f64(forward),
+            &[
+                BassMarginalSlice::FlatVol {
+                    expiry: Dual::from_f64(t0),
+                    vol: Dual::variable(vol_ad, 0),
+                },
+                BassMarginalSlice::FlatVol {
+                    expiry: Dual::from_f64(t1),
+                    vol: Dual::variable(vol_ad, 0),
+                },
+            ],
+            &cfg,
+        )
+        .unwrap();
+        let fs_d1 = surf_d1
+            .price_forward_start_call(0, 1, Dual::variable(kappa_test, 1))
+            .unwrap();
+
+        let surf_d2 = BassLocalVolSurface::calibrate(
+            Dual2::<2>::from_f64(forward),
+            &[
+                BassMarginalSlice::FlatVol {
+                    expiry: Dual2::from_f64(t0),
+                    vol: Dual2::variable(vol_ad, 0),
+                },
+                BassMarginalSlice::FlatVol {
+                    expiry: Dual2::from_f64(t1),
+                    vol: Dual2::variable(vol_ad, 0),
+                },
+            ],
+            &cfg,
+        )
+        .unwrap();
+        let fs_d2 = surf_d2
+            .price_forward_start_call(0, 1, Dual2::variable(kappa_test, 1))
+            .unwrap();
+
+        let hv = 1e-4;
+        let hk = 1e-4;
+        let f0 = eval_fs_primal(vol_ad, kappa_test);
+        let fd_dv = (eval_fs_primal(vol_ad + hv, kappa_test)
+            - eval_fs_primal(vol_ad - hv, kappa_test))
+            / (2.0 * hv);
+        let fd_dk = (eval_fs_primal(vol_ad, kappa_test + hk)
+            - eval_fs_primal(vol_ad, kappa_test - hk))
+            / (2.0 * hk);
+        let fd_d2k = (eval_fs_primal(vol_ad, kappa_test + hk) - 2.0 * f0
+            + eval_fs_primal(vol_ad, kappa_test - hk))
+            / (hk * hk);
+
+        assert!((fs_d1.d[0] - fd_dv).abs() < 1e-5 * (1.0 + fd_dv.abs()));
+        assert!((fs_d1.d[1] - fd_dk).abs() < 1e-6 * (1.0 + fd_dk.abs()));
+        assert!((fs_d2.d1[0] - fs_d1.d[0]).abs() < 1e-10);
+        assert!((fs_d2.d1[1] - fs_d1.d[1]).abs() < 1e-10);
+        assert!(
+            (fs_d2.d2[1][1] - fd_d2k).abs() < 1e-4 * (1.0 + fd_d2k.abs()),
+            "forward_start d2/dkappa2 mismatch at kappa={kappa_test}: ad={}, fd={fd_d2k}",
+            fs_d2.d2[1][1]
+        );
+        if (kappa_test - 0.05).abs() < 1e-12 {
+            assert!((fs_d1.d[1] + 1.0).abs() < 1e-10);
+            assert!(fs_d2.d2[1][1].abs() < 1e-10);
+        }
+
+        let _guard = TapeScope::guard_with_capacity(131_072);
+        let vv = TapeScope::with_active(|t| t.input(vol_ad));
+        let vk = TapeScope::with_active(|t| t.input(kappa_test));
+        let surf_tv = BassLocalVolSurface::calibrate(
+            TapeVar::from_f64(forward),
+            &[
+                BassMarginalSlice::FlatVol {
+                    expiry: TapeVar::from_f64(t0),
+                    vol: vv,
+                },
+                BassMarginalSlice::FlatVol {
+                    expiry: TapeVar::from_f64(t1),
+                    vol: vv,
+                },
+            ],
+            &cfg,
+        )
+        .unwrap();
+        let fs_tv = surf_tv.price_forward_start_call(0, 1, vk).unwrap();
+        let adj = TapeScope::gradient_from(fs_tv);
+        assert!((adj.gradient(vv) - fs_d1.d[0]).abs() < 1e-8 * (1.0 + fs_d1.d[0].abs()));
+        assert!((adj.gradient(vk) - fs_d1.d[1]).abs() < 1e-8 * (1.0 + fs_d1.d[1].abs()));
+
+        // TapeScope::rollback_on_err leaves 0 leaked ops on invalid inputs.
+        let before = TapeScope::with_active(|t| t.ops.len());
+        assert!(
+            surf_tv
+                .marginal_call_price(1, TapeVar::from_f64(f64::NAN))
+                .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.ops.len()), before);
+        assert!(
+            surf_tv
+                .marginal_call_price(9, TapeVar::from_f64(10.0))
+                .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.ops.len()), before);
+        assert!(
+            surf_tv
+                .price_forward_start_call(0, 1, TapeVar::from_f64(f64::NAN))
+                .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.ops.len()), before);
+        assert!(
+            surf_tv
+                .price_forward_start_call(1, 1, TapeVar::from_f64(0.05))
+                .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.ops.len()), before);
+    }
 }

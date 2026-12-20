@@ -1090,12 +1090,18 @@ fn test5_tape_scope_rollback_on_err_zero_leak_on_invalid_inputs() {
     assert_eq!(TapeScope::with_active(|t| t.ops.len()), len_before);
     assert_eq!(TapeScope::with_active(|t| t.mark()), mark_before);
 
-    let zero_paths = CgXvaConfig::default().with_paths(0);
-    assert!(
-        try_compute_cg_xva_checkpointed_aad_greeks(&zero_paths, &market, &trades, &exposure_times)
-            .is_err()
-    );
-    assert_eq!(TapeScope::with_active(|t| t.ops.len()), len_before);
+    for paths in [0, usize::MAX] {
+        let invalid = CgXvaConfig::default().with_paths(paths);
+        assert!(try_evaluate_cg_xva(&invalid, &market, &trades, &exposure_times).is_err());
+        assert!(
+            try_fit_frozen_bermudan_policy(&invalid, &market, &trades, &exposure_times).is_err()
+        );
+        assert!(
+            try_compute_cg_xva_checkpointed_aad_greeks(&invalid, &market, &trades, &exposure_times)
+                .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.ops.len()), len_before);
+    }
 
     let bad_berm = vec![CgXvaTradeSpec::BermudanSwaption(CamBermudanSwaption::new(
         0,

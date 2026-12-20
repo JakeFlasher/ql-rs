@@ -30,12 +30,32 @@ pub enum YieldCashflowError {
     Rate(#[from] InterestRateError),
 }
 
-pub(crate) fn step_time<T>(
-    flow: &YieldCashflow<T>,
-    dc: &DayCounter,
-    last: Date,
-    origin: Date,
-) -> f64 {
+impl<T: Real> YieldCashflow<T> {
+    pub(crate) fn validate(&self, prior: Option<Date>) -> Result<(), YieldCashflowError> {
+        let pay = self.payment_date;
+        if prior.is_some_and(|d| d > pay)
+            || self.coupon.is_some_and(|c| {
+                c.reference_start >= c.reference_end
+                    || c.accrual_start > pay
+                    || c.ex_coupon_date.is_some_and(|d| d > pay)
+            })
+        {
+            return Err(YieldCashflowError::InvalidDates);
+        }
+        if !self.amount.all_lanes_finite() {
+            return Err(YieldCashflowError::NonFinite);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_ex_coupon(&self, settlement: Date) -> bool {
+        self.coupon
+            .and_then(|c| c.ex_coupon_date)
+            .is_some_and(|d| d <= settlement)
+    }
+}
+
+fn step_time<T>(flow: &YieldCashflow<T>, dc: &DayCounter, last: Date, origin: Date) -> f64 {
     if let Some(c) = flow.coupon {
         let fraction =
             |from, to| dc.year_fraction(from, to, Some(c.reference_start), Some(c.reference_end));
@@ -59,6 +79,68 @@ pub(crate) fn step_time<T>(
     )
 }
 
+/// Tied payments have no discount step. An ex-coupon payment has no amount,
+/// but still advances the interval and the hybrid compounding convention.
+pub(crate) fn for_each_yield_step<T: Real>(
+    flows: &[YieldCashflow<T>],
+    yield_rate: &InterestRate<T>,
+    settlement: Date,
+    npv_date: Date,
+    include_settlement_flows: bool,
+    mut visit: impl FnMut(Option<(&InterestRate<T>, f64)>, Option<T>) -> Result<(), InterestRateError>,
+) -> Result<(), YieldCashflowError> {
+    let Some(final_flow) = flows.last() else {
+        return Ok(());
+    };
+    use Compounding::{CompoundedThenSimple, SimpleThenCompounded};
+    let comp = yield_rate.compounding();
+    let dc = yield_rate.day_counter();
+    let hybrids = match comp {
+        SimpleThenCompounded(f) | CompoundedThenSimple(f) => Some((
+            InterestRate::try_new(yield_rate.rate(), dc.clone(), Compounding::Simple)?,
+            InterestRate::try_new(yield_rate.rate(), dc.clone(), Compounding::Compounded(f)),
+        )),
+        _ => None,
+    };
+    let mut prior_flow = None;
+    let mut last = npv_date;
+    let mut first = true;
+    for flow in flows {
+        let pay = flow.payment_date;
+        flow.validate(prior_flow)?;
+        prior_flow = Some(pay);
+        if pay < settlement || (pay == settlement && !include_settlement_flows) {
+            continue;
+        }
+        if pay < last {
+            return Err(YieldCashflowError::InvalidDates);
+        }
+        let step = if pay == last {
+            None
+        } else {
+            let rate = if let Some((simple, periodic)) = &hybrids {
+                if (matches!(comp, SimpleThenCompounded(_)) && first)
+                    || (matches!(comp, CompoundedThenSimple(_)) && pay == final_flow.payment_date)
+                {
+                    simple
+                } else {
+                    periodic.as_ref().map_err(|e| *e)?
+                }
+            } else {
+                yield_rate
+            };
+            Some((rate, step_time(flow, dc, last, npv_date)))
+        };
+        visit(
+            step,
+            (!flow.is_ex_coupon(settlement)).then_some(flow.amount),
+        )?;
+        first = false;
+        last = pay;
+    }
+    Ok(())
+}
+
 /// NPV on `npv_date`, using successive payment intervals for discounting. Settlement
 /// controls entitlement, independently of the NPV date. Payments must be ordered;
 /// ties retain caller order. An ex-coupon amount is zero but still ends its interval.
@@ -72,74 +154,27 @@ pub fn try_cashflows_npv_at_yield<T: Real>(
     include_settlement_flows: bool,
 ) -> Result<T, YieldCashflowError> {
     ql_ad::TapeScope::rollback_on_err(|| {
-        let Some(final_flow) = flows.last() else {
-            return Ok(T::zero());
-        };
-        use Compounding::{CompoundedThenSimple, SimpleThenCompounded};
-        let comp = yield_rate.compounding();
-        let dc = yield_rate.day_counter();
-        let hybrids = match comp {
-            SimpleThenCompounded(f) | CompoundedThenSimple(f) => Some((
-                InterestRate::try_new(yield_rate.rate(), dc.clone(), Compounding::Simple)?,
-                InterestRate::try_new(yield_rate.rate(), dc.clone(), Compounding::Compounded(f)),
-            )),
-            _ => None,
-        };
-        let mut prior_flow = None;
-        let mut last = npv_date;
-        let mut first = true;
         let mut discount = T::one();
         let mut total = T::zero();
-        for flow in flows {
-            let pay = flow.payment_date;
-            if prior_flow.is_some_and(|d| d > pay)
-                || flow.coupon.is_some_and(|c| {
-                    c.reference_start >= c.reference_end
-                        || c.accrual_start > pay
-                        || c.ex_coupon_date.is_some_and(|d| d > pay)
-                })
-            {
-                return Err(YieldCashflowError::InvalidDates);
-            }
-            if !flow.amount.all_lanes_finite() {
-                return Err(YieldCashflowError::NonFinite);
-            }
-            prior_flow = Some(pay);
-            if pay < settlement || (pay == settlement && !include_settlement_flows) {
-                continue;
-            }
-            if pay < last {
-                return Err(YieldCashflowError::InvalidDates);
-            }
-            if pay != last {
-                let rate = if let Some((simple, periodic)) = &hybrids {
-                    if (matches!(comp, SimpleThenCompounded(_)) && first)
-                        || (matches!(comp, CompoundedThenSimple(_))
-                            && pay == final_flow.payment_date)
-                    {
-                        simple
-                    } else {
-                        periodic.as_ref().map_err(|e| *e)?
+        for_each_yield_step(
+            flows,
+            yield_rate,
+            settlement,
+            npv_date,
+            include_settlement_flows,
+            |step, amount| {
+                if let Some((rate, dt)) = step {
+                    discount *= rate.discount_factor(T::from_f64(dt))?;
+                    if !discount.all_lanes_finite() || discount.val() <= 0.0 {
+                        return Err(InterestRateError::InvalidFactor);
                     }
-                } else {
-                    yield_rate
-                };
-                discount *=
-                    rate.discount_factor(T::from_f64(step_time(flow, dc, last, npv_date)))?;
-                if !discount.all_lanes_finite() || discount.val() <= 0.0 {
-                    return Err(InterestRateError::InvalidFactor.into());
                 }
-            }
-            if flow
-                .coupon
-                .and_then(|c| c.ex_coupon_date)
-                .is_none_or(|d| d > settlement)
-            {
-                total += flow.amount * discount;
-            }
-            first = false;
-            last = pay;
-        }
+                if let Some(amount) = amount {
+                    total += amount * discount;
+                }
+                Ok(())
+            },
+        )?;
         if total.all_lanes_finite() {
             Ok(total)
         } else {

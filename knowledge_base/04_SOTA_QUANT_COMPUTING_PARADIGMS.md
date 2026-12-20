@@ -153,7 +153,9 @@ are needed for the usual convexity argument.
 For nonlinear spectral covariance shrinkage (`ql-portfolio::spectral_shrinkage`),
 a symmetric sample covariance \(S=U\operatorname{diag}(\lambda)U^T\) maps to
 \(\hat\Sigma=U\operatorname{diag}(d(\lambda))U^T\) (`QIS`, `LIS`, `GIS`, or
-Epanechnikov `ANS`). Given a symmetrized upstream cotangent \(\bar\Sigma\) and
+Epanechnikov `ANS`, including the singular \(p > n_{\mathrm{eff}}\) Ledoit–Wolf
+2022 §4.3 `LIS`/`GIS` regime with exact block Loewner VJP across the null
+subspace). Given a symmetrized upstream cotangent \(\bar\Sigma\) and
 \(\tilde{\bar\Sigma}=U^T\bar\Sigma U\), the Daleckii–Krein / Loewner VJP
 (`loewner_spectral_vjp`) sets \(\bar S=U\tilde{\bar S}U^T\) with diagonal entries
 \(\tilde{\bar S}_{ii}=\sum_k(\partial d_k/\partial\lambda_i)\tilde{\bar\Sigma}_{kk}\)
@@ -576,6 +578,83 @@ tail-shape misspecification beyond the tested confidence level.
   two-site DMRG-Cross, Maxvol pivoting, TT-SVD rounding, and mode-2 DCT-I,
   yielding analytical gradients, diagonal Gammas, and non-zero off-diagonal
   cross-Gammas generically over `<T: Real>`.
+- Joint SPX–VIX dispersion-constrained MOT and Schrödinger bridge
+  (`ql-vol::joint_spx_vix_mot`): enforces discrete SPX($T_1$) and SPX($T_2$)
+  marginals, VIX($T_1$) marginals, conditional SPX martingality, and the exact
+  CBOE log-contract dispersion constraint via Bregman orthogonalization,
+  Dulmage–Mendelsohn tight Hall-cut pruning, exact algebraic gauge-nullspace
+  pinning, reduced Schur-complement Newton, factored 1-/2-pass SVD IFT AD, and
+  full-grid `microlp` LP sub-/super-replication certification.
+- 8-lane SIMD AAD multi-asset basket Bermudan LSMC and structured autocallables
+  (`ql-mc::simd_aad_basket_and_autocall`): streams `PhiloxAntithetic`, `Philox`,
+  `SobolBridge`, and `BurleyOwenBridge` paths through prefix-checkpointed
+  `ArenaTape<F64x8>` chunks with $O(N_{\mathrm{prefix}}+N_{\mathrm{chunk}})$
+  memory across `FrozenPolicyDanskin` and `FullRegressionVjp` ($C^2$ Hermite
+  exercise smoothing + Stage-2b training pullback) and structured payoffs
+  (`StepDownAutocall`, `PhoenixMemory`, `Snowball`, `Lizard`, `BermudanCallable`).
+- Globally convex path-signature optimal hedging and 8-lane SIMD deep hedging
+  (`ql-dml::deep_and_signature_hedging`): `SignatureHedgingEngine` minimizes
+  convex OCE risk measures (`Entropic`, `SmoothCvar` with exact vacuum-risk
+  normalization, `QuadraticMse`) over truncated Chen signatures or Lyndon
+  log-signatures under proportional/quadratic frictions and position limits
+  with 1-/2-pass centered SVD optimality IFT (`try_solve_signature_hedging_ift`),
+  while `DeepHedgingMlpEngine` trains semi-recurrent hedging policies via
+  prefix-checkpointed `ArenaTape<F64x8>` sweeps alongside BSM, Leland, and
+  Whalley–Wilmott benchmarks.
+- Displaced-skew Stochastic-Volatility Cheyette (`ql-rates::sv_cheyette_swaption_cms`):
+  combines Andersen–Piterbarg Piterbarg projection, branch-cut-free complex
+  Riccati–Lewis European swaption pricing (with per-strike bucketed shifted
+  contours and $C^2$ quintic smootherstep blending), `Jet1<T>` 1-/2-pass
+  overdetermined smile IFT calibration, 2D $(x, V)$ HV-ADI PDE Bermudan / CMS /
+  CMS-spread pricing, and 3-state Andersen-QE MC/LSMC cross-verification.
+- Self-exciting Hawkes and exogenous macro dynamic contagion credit
+  (`ql-credit::hawkes_dynamic_contagion`): solves complex affine Riccati ODEs
+  (with exact equilibrium tail stepping for stiff fast mean reversion) for
+  `Fixed`, `DiscreteTable`, `Exponential`, and `Gamma` severities, pricing CDO
+  tranches and $k$-th-to-default swaps via multi-shock count-FFT or compact
+  exponentially-damped COS with unified Compound-Poisson / Gamma-mixture
+  control variates, Ogata thinning MC, constituent thinning, Contagion WWR-CVA,
+  and primal-anchored 1-/2-pass IFT calibration.
+- Filtered Historical Simulation CCP initial margin and EMIR APC
+  (`ql-xva::fhs_ccp_margin`): pairs `Ewma`, `Garch11`, and `Unfiltered`
+  volatility filters (`FactorLevel` and $\|\Delta\|_2$-normalized
+  `PortfolioLevel`, with forecast-only `vol_floor`) with smooth Harrell–Davis
+  VaR, coherent PAVA spectral Expected Shortfall, EMIR RTS 153/2013 Art. 28
+  anti-procyclicality mechanisms (`MarginBuffer`, `StressedWeight`,
+  `LookbackFloor`), exact `<T: Real>` Euler allocations, and rolling margin-path
+  procyclicality diagnostics.
+- Multi-meeting central-bank hike and short-rate spike RFR options
+  (`ql-rates::rfr_spike_hike`): couples discrete `MeetingJump` / regime-switching
+  `MarkovMeetingChain` policy moves with deterministic `ScheduledSpike` and
+  stochastic `PoissonSpike` repo/turn spikes over a Gaussian short-rate core,
+  evaluating OIS discounts, compounded forwards, SOFR futures, and caplet/floorlet
+  strips via exact mixture integration and Fourier/atom extraction alongside
+  scale-invariant multi-start sigma calibration with 1-/2-pass IFT AD.
+- Multilevel Monte Carlo Greeks for discontinuous payoffs
+  (`ql-mc::mlmc_greeks`): combines Giles–Szpruch antithetic Milstein coupling on
+  correlated multi-asset GBM baskets and full-truncation Heston with
+  first-macro-step likelihood-ratio scores (Willard-conditioned for Heston),
+  Burgos–Giles vibrato splitting and Giles–Haji-Ali adaptive branching for
+  digitals, and Giles Brownian-bridge survival with exact first-step product-rule
+  LRM for continuous knock-out barriers on top of `ql-mc::mlmc::adaptive_mlmc_with_cost`.
+- Signature-based stochastic volatility (`ql-models::signature_vol`): represents
+  instantaneous volatility $\sigma_t = \langle \ell, \operatorname{Sig}^{\le N}(t, X)_{0,t} \rangle$
+  over an OU primary process, derives the exact closed lower-triangular
+  polynomial-signature generator $A$ and PSD quadratic form
+  $\operatorname{VIX}_T^2(\omega) = \ell^\top Q(\omega; T, \Delta)\ell$ via
+  `ql-math::expm_real` / scaling-and-squaring $\Phi_1(\Delta)$ (plus a compact
+  pure-$X$ polynomial specialization up to quintic OU), prices SPX strips by
+  log-sum-exp-stabilized Romano–Touzi conditional Black–Scholes, and jointly
+  calibrates SPX + VIX quotes via Levenberg–Marquardt with 1-/2-pass IFT AD.
+- Queue-reactive limit order book CTMC analytics
+  (`ql-portfolio::queue_reactive_lob`): models Huang–Lehalle–Rosenbaum (2015)
+  Model I and coupled 2D Bodor–Carlier (2024) queue-reactive dynamics via
+  row/column-equilibrated banded LU with 2-pass linear-solve IFT AD, delivering
+  exact mid-price move probabilities and hitting times, FIFO queue-position fill
+  times, uniformized/binary-squared finite-horizon and 2D/3D competing-risk fill
+  probabilities, HLR Proposition 1 product-form and 2D reflecting/regenerating
+  stationary distributions, Poisson MLE calibration with large-queue tail
+  pooling, and deterministic `PhiloxRng` Gillespie verification.
 - Multivariate factor-subordinated Lévy and Hurd–Zhou 2D Fourier pricing
   (`ql-levy::multi_asset_fourier`): `MultiAssetFactorLevy` / `FactorLevyProcess2D`
   compose arbitrary `LevyModel<T>` factors with exact risk-neutral drift
@@ -590,9 +669,12 @@ tail-shape misspecification beyond the tested confidence level.
   attainable variance/gamma/power swaps up to finite stencil order.
 - Certified forward-centered COS pricing (`ql-models::contour_and_certified_cos::try_certified_cos_price_strip`)
   bounds truncation range and series length from characteristic-function moments,
-  whereas legacy `ql-models::cos` and `ql-levy::cos` use cumulant heuristics; Riesz
-  B-spline `PROJ`/`BPROJ`/`APROJ`/`CTMC-PROJ` (`ql-levy::proj`) instead projects
-  transition densities onto compactly supported dual spline frames.
+  whereas `ql-models::cos` and `ql-models::ptd_heston_and_asian` use exact fourth
+  cumulants $c_4$ (smoothly floored at the Black–Scholes limit) within
+  Fang–Oosterlee cumulant truncation and `ql-levy::cos` retains a cumulant
+  heuristic; Riesz B-spline `PROJ`/`BPROJ`/`APROJ`/`CTMC-PROJ` (`ql-levy::proj`)
+  instead projects transition densities onto compactly supported dual spline
+  frames.
 - Generalized forward-market models decay RFR volatility inside accrual periods;
   randomized Hull–White (`ql-rates::cheyette_smile_and_rfr::RandomizedHullWhite`)
   generates swaption skews/smiles via finite Gauss–Hermite mean-reversion mixtures;

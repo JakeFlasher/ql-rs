@@ -3200,131 +3200,135 @@ impl<T: Real> MonotoneConcaveHermiteSpline<T> {
     /// Construct a `C^1` monotone-concave Hermite cubic spline from strictly increasing knots
     /// whose secant slopes satisfy `1 >= s_0 >= s_1 >= ... >= s_{n-1} >= 0`.
     pub fn try_new(x: Vec<f64>, y: Vec<T>) -> Result<Self, BespokeCopulaError> {
-        if x.len() < 2 || x.len() != y.len() {
-            return Err(BespokeCopulaError::InvalidInput(
-                "MonotoneConcaveHermiteSpline requires at least 2 matching knots",
-            ));
-        }
-        if x.iter().any(|v| !v.is_finite())
-            || x.windows(2).any(|w| w[1] <= w[0])
-            || y.iter().any(|v| !v.all_lanes_finite())
-        {
-            return Err(BespokeCopulaError::InvalidInput(
-                "MonotoneConcaveHermiteSpline knots must be finite and strictly increasing",
-            ));
-        }
-        let n = x.len() - 1;
-        let hs: Vec<f64> = (0..n).map(|i| x[i + 1] - x[i]).collect();
-        let ss: Vec<T> = (0..n).map(|i| (y[i + 1] - y[i]) / hs[i]).collect();
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if x.len() < 2 || x.len() != y.len() {
+                return Err(BespokeCopulaError::InvalidInput(
+                    "MonotoneConcaveHermiteSpline requires at least 2 matching knots",
+                ));
+            }
+            if x.iter().any(|v| !v.is_finite())
+                || x.windows(2).any(|w| w[1] <= w[0])
+                || y.iter().any(|v| !v.all_lanes_finite())
+            {
+                return Err(BespokeCopulaError::InvalidInput(
+                    "MonotoneConcaveHermiteSpline knots must be finite and strictly increasing",
+                ));
+            }
+            let n = x.len() - 1;
+            let hs: Vec<f64> = (0..n).map(|i| x[i + 1] - x[i]).collect();
+            let ss: Vec<T> = (0..n).map(|i| (y[i + 1] - y[i]) / hs[i]).collect();
 
-        let tol = 1e-12;
-        if ss[0].val() > 1.0 + tol {
-            return Err(BespokeCopulaError::BaseCorrelationArbitrageViolation {
-                detachment: x[1],
-                left_slope: 1.0,
-                right_slope: ss[0].val(),
-            });
-        }
-        for i in 0..n {
-            if ss[i].val() < -tol {
+            let tol = 1e-12;
+            if ss[0].val() > 1.0 + tol {
                 return Err(BespokeCopulaError::BaseCorrelationArbitrageViolation {
-                    detachment: x[i + 1],
-                    left_slope: ss[i].val(),
-                    right_slope: 0.0,
+                    detachment: x[1],
+                    left_slope: 1.0,
+                    right_slope: ss[0].val(),
                 });
             }
-            if i + 1 < n && ss[i + 1].val() > ss[i].val() + tol {
-                return Err(BespokeCopulaError::BaseCorrelationArbitrageViolation {
-                    detachment: x[i + 1],
-                    left_slope: ss[i].val(),
-                    right_slope: ss[i + 1].val(),
-                });
-            }
-        }
-
-        let mut ds = vec![T::zero(); n + 1];
-        if n == 1 {
-            ds[0] = ss[0];
-            ds[1] = ss[0];
-        } else {
-            ds[0] = if (ss[0].val() - ss[1].val()).abs() <= 1e-14 {
-                ss[0]
-            } else {
-                let extrap = ss[0] + (ss[0] - ss[1]) * (hs[0] / (hs[0] + hs[1]));
-                extrap.min_val(T::one())
-            };
-            ds[n] = if (ss[n - 2].val() - ss[n - 1].val()).abs() <= 1e-14 {
-                ss[n - 1]
-            } else {
-                let extrap =
-                    ss[n - 1] - (ss[n - 2] - ss[n - 1]) * (hs[n - 1] / (hs[n - 2] + hs[n - 1]));
-                extrap.max_val(T::zero())
-            };
-            for j in 1..n {
-                if (ss[j - 1].val() - ss[j].val()).abs() <= 1e-14 {
-                    ds[j] = ss[j];
-                } else {
-                    ds[j] = (ss[j - 1] * hs[j] + ss[j] * hs[j - 1]) / (hs[j - 1] + hs[j]);
+            for i in 0..n {
+                if ss[i].val() < -tol {
+                    return Err(BespokeCopulaError::BaseCorrelationArbitrageViolation {
+                        detachment: x[i + 1],
+                        left_slope: ss[i].val(),
+                        right_slope: 0.0,
+                    });
+                }
+                if i + 1 < n && ss[i + 1].val() > ss[i].val() + tol {
+                    return Err(BespokeCopulaError::BaseCorrelationArbitrageViolation {
+                        detachment: x[i + 1],
+                        left_slope: ss[i].val(),
+                        right_slope: ss[i + 1].val(),
+                    });
                 }
             }
-            // Mean-Value-Theorem collinearity propagation: if a concave C^1 function matches
-            // the secant slope at either endpoint of [x_j, x_{j+1}], it is affine on [x_j, x_{j+1}].
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for j in 0..n {
-                    let s0 = ss[j].val();
-                    if (ds[j].val() - s0).abs() <= 1e-14 && (ds[j + 1].val() - s0).abs() > 1e-14 {
-                        ds[j + 1] = ss[j];
-                        changed = true;
-                    } else if (ds[j + 1].val() - s0).abs() <= 1e-14
-                        && (ds[j].val() - s0).abs() > 1e-14
-                    {
+
+            let mut ds = vec![T::zero(); n + 1];
+            if n == 1 {
+                ds[0] = ss[0];
+                ds[1] = ss[0];
+            } else {
+                ds[0] = if (ss[0].val() - ss[1].val()).abs() <= 1e-14 {
+                    ss[0]
+                } else {
+                    let extrap = ss[0] + (ss[0] - ss[1]) * (hs[0] / (hs[0] + hs[1]));
+                    extrap.min_val(T::one())
+                };
+                ds[n] = if (ss[n - 2].val() - ss[n - 1].val()).abs() <= 1e-14 {
+                    ss[n - 1]
+                } else {
+                    let extrap =
+                        ss[n - 1] - (ss[n - 2] - ss[n - 1]) * (hs[n - 1] / (hs[n - 2] + hs[n - 1]));
+                    extrap.max_val(T::zero())
+                };
+                for j in 1..n {
+                    if (ss[j - 1].val() - ss[j].val()).abs() <= 1e-14 {
                         ds[j] = ss[j];
-                        changed = true;
+                    } else {
+                        ds[j] = (ss[j - 1] * hs[j] + ss[j] * hs[j - 1]) / (hs[j - 1] + hs[j]);
+                    }
+                }
+                // Mean-Value-Theorem collinearity propagation: if a concave C^1 function matches
+                // the secant slope at either endpoint of [x_j, x_{j+1}], it is affine on [x_j, x_{j+1}].
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    for j in 0..n {
+                        let s0 = ss[j].val();
+                        if (ds[j].val() - s0).abs() <= 1e-14 && (ds[j + 1].val() - s0).abs() > 1e-14
+                        {
+                            ds[j + 1] = ss[j];
+                            changed = true;
+                        } else if (ds[j + 1].val() - s0).abs() <= 1e-14
+                            && (ds[j].val() - s0).abs() > 1e-14
+                        {
+                            ds[j] = ss[j];
+                            changed = true;
+                        }
                     }
                 }
             }
-        }
 
-        let mut knots = Vec::with_capacity(2 * n + 1);
-        let mut values = Vec::with_capacity(2 * n + 1);
-        let mut slopes = Vec::with_capacity(2 * n + 1);
-        knots.push(T::from_f64(x[0]));
-        values.push(y[0]);
-        slopes.push(ds[0]);
+            let mut knots = Vec::with_capacity(2 * n + 1);
+            let mut values = Vec::with_capacity(2 * n + 1);
+            let mut slopes = Vec::with_capacity(2 * n + 1);
+            knots.push(T::from_f64(x[0]));
+            values.push(y[0]);
+            slopes.push(ds[0]);
 
-        for j in 0..n {
-            let h = hs[j];
-            let s = ss[j];
-            let dj = ds[j];
-            let dj1 = ds[j + 1];
-            let c_left = 2.0 * dj.val() + dj1.val() - 3.0 * s.val();
-            let c_right = 3.0 * s.val() - (dj.val() + 2.0 * dj1.val());
-            if (dj.val() - dj1.val()).abs() <= 1e-14 || (c_left >= -1e-13 && c_right >= -1e-13) {
-                knots.push(T::from_f64(x[j + 1]));
-                values.push(y[j + 1]);
-                slopes.push(dj1);
-            } else {
-                // Schumaker (1983) exact 2-piece C^1 concave Hermite refinement in T: Real so
-                // interior knot position xi differentiates smoothly wrt calibrated ETL values!
-                let alpha = (s - dj1) / (dj - dj1);
-                let xi = T::from_f64(x[j]) + alpha * h;
-                let sigma = s * 2.0 - dj * alpha - dj1 * (T::one() - alpha);
-                let eta = y[j] + (dj + sigma) * (alpha * (0.5 * h));
-                knots.push(xi);
-                values.push(eta);
-                slopes.push(sigma);
-                knots.push(T::from_f64(x[j + 1]));
-                values.push(y[j + 1]);
-                slopes.push(dj1);
+            for j in 0..n {
+                let h = hs[j];
+                let s = ss[j];
+                let dj = ds[j];
+                let dj1 = ds[j + 1];
+                let c_left = 2.0 * dj.val() + dj1.val() - 3.0 * s.val();
+                let c_right = 3.0 * s.val() - (dj.val() + 2.0 * dj1.val());
+                if (dj.val() - dj1.val()).abs() <= 1e-14 || (c_left >= -1e-13 && c_right >= -1e-13)
+                {
+                    knots.push(T::from_f64(x[j + 1]));
+                    values.push(y[j + 1]);
+                    slopes.push(dj1);
+                } else {
+                    // Schumaker (1983) exact 2-piece C^1 concave Hermite refinement in T: Real so
+                    // interior knot position xi differentiates smoothly wrt calibrated ETL values!
+                    let alpha = (s - dj1) / (dj - dj1);
+                    let xi = T::from_f64(x[j]) + alpha * h;
+                    let sigma = s * 2.0 - dj * alpha - dj1 * (T::one() - alpha);
+                    let eta = y[j] + (dj + sigma) * (alpha * (0.5 * h));
+                    knots.push(xi);
+                    values.push(eta);
+                    slopes.push(sigma);
+                    knots.push(T::from_f64(x[j + 1]));
+                    values.push(y[j + 1]);
+                    slopes.push(dj1);
+                }
             }
-        }
 
-        Ok(Self {
-            knots,
-            values,
-            slopes,
+            Ok(Self {
+                knots,
+                values,
+                slopes,
+            })
         })
     }
 

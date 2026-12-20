@@ -8,6 +8,7 @@ use crate::barrier::{BarrierOptionSpec, MonitoringFrequency, price_barrier_optio
 use crate::dated_quanto::QuantoFxQuote;
 use crate::digital_american::{exp_power_times_norm_cdf, exp_power_times_norm_cdf_diff};
 use crate::double_barrier::DoubleBarrierType;
+use crate::lookback::intrinsic_payoff;
 use ql_ad::{Real, TapeScope};
 use ql_instruments::{
     BarrierType, DatedEquityMarket, DatedEquityMarketError, EquityDiscountCurve,
@@ -47,45 +48,144 @@ pub enum DatedBarrierRebateTiming {
     AtHit,
 }
 
-#[inline]
-fn dated_vanilla_pv<T: Real>(
-    spot: T,
-    strike: T,
+fn single_barrier_status(kind: BarrierType, spot: f64, barrier: f64) -> (bool, bool) {
+    let knock_in = matches!(kind, BarrierType::DownIn | BarrierType::UpIn);
+    let breached = match kind {
+        BarrierType::DownIn | BarrierType::DownOut => spot <= barrier,
+        BarrierType::UpIn | BarrierType::UpOut => spot >= barrier,
+    };
+    (knock_in, breached)
+}
+
+struct BarrierSettlement<T> {
     option_type: OptionType,
-    as_of: Date,
+    strike: T,
+    rebate: T,
+    timing: DatedBarrierRebateTiming,
     expiry: Date,
     payment: Date,
-    market: &DatedEquityMarket<T>,
-) -> Result<T, BarrierEngineError> {
-    let df_pay = market.risk_free.relative_discount(as_of, payment)?;
-    if as_of == expiry {
-        let intr = if option_type.is_call() {
-            (spot - strike).max_val(T::zero())
-        } else {
-            (strike - spot).max_val(T::zero())
-        };
-        return Ok(df_pay * intr);
+    knock_in: bool,
+}
+
+impl<T: Real> BarrierSettlement<T> {
+    fn vanilla(
+        &self,
+        as_of: Date,
+        spot: T,
+        df_pay: T,
+        market: &DatedEquityMarket<T>,
+    ) -> Result<T, BarrierEngineError> {
+        if as_of == self.expiry {
+            return Ok(df_pay * intrinsic_payoff(spot, self.strike, self.option_type));
+        }
+        let df_exp = market.risk_free.relative_discount(as_of, self.expiry)?;
+        let df_q = market.carry.relative_discount(as_of, self.expiry)?;
+        let var = market.variance.variance_increment(as_of, self.expiry)?;
+        let fwd = spot * (df_q / df_exp);
+        if var.val() <= 0.0 {
+            return Ok(df_pay * intrinsic_payoff(fwd, self.strike, self.option_type));
+        }
+        Ok(black76_price(
+            fwd,
+            self.strike,
+            var.sqrt(),
+            T::one(),
+            df_pay,
+            self.option_type.is_call(),
+        ))
     }
-    let df_exp = market.risk_free.relative_discount(as_of, expiry)?;
-    let df_q = market.carry.relative_discount(as_of, expiry)?;
-    let var = market.variance.variance_increment(as_of, expiry)?;
-    let fwd = spot * (df_q / df_exp);
-    if var.val() <= 0.0 {
-        let intr = if option_type.is_call() {
-            (fwd - strike).max_val(T::zero())
-        } else {
-            (strike - fwd).max_val(T::zero())
-        };
-        return Ok(df_pay * intr);
+
+    fn price(
+        &self,
+        as_of: Date,
+        spot: T,
+        already_triggered: bool,
+        breached_now: bool,
+        market: &DatedEquityMarket<T>,
+        live: impl FnOnce(T, T, T, T) -> Result<T, BarrierEngineError>,
+    ) -> Result<T, BarrierEngineError> {
+        if as_of > self.payment {
+            return Ok(T::zero());
+        }
+        let intrinsic = || intrinsic_payoff(spot, self.strike, self.option_type);
+        if as_of > self.expiry {
+            // After expiry the supplied spot is the fixing. Only the recorded trigger counts.
+            let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
+            let amount = if already_triggered == self.knock_in {
+                intrinsic()
+            } else {
+                self.rebate
+            };
+            return Ok(amount * df_pay);
+        }
+        if already_triggered || breached_now {
+            let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
+            if self.knock_in {
+                return self.vanilla(as_of, spot, df_pay, market);
+            }
+            let df = if self.timing == DatedBarrierRebateTiming::AtHit && !already_triggered {
+                market
+                    .risk_free
+                    .relative_discount(self.expiry, self.payment)?
+            } else {
+                df_pay
+            };
+            return Ok(self.rebate * df);
+        }
+        let df_delay = market
+            .risk_free
+            .relative_discount(self.expiry, self.payment)?;
+        if as_of == self.expiry {
+            let amount = if self.knock_in {
+                self.rebate
+            } else {
+                intrinsic()
+            };
+            return Ok(amount * df_delay);
+        }
+
+        let rt = -market.risk_free.log_discount_change(as_of, self.expiry)?;
+        let qt = -market.carry.log_discount_change(as_of, self.expiry)?;
+        let var = market.variance.variance_increment(as_of, self.expiry)?;
+        live(df_delay, rt, qt, var)
     }
-    Ok(black76_price(
-        fwd,
-        strike,
-        var.sqrt(),
-        T::one(),
-        df_pay,
-        option_type.is_call(),
-    ))
+}
+
+// A deferred knock-out rebate uses the undiscounted hit probability and the payment discount.
+fn deferred_knock_out<T: Real>(
+    spec: &BarrierOptionSpec<T>,
+    timing: DatedBarrierRebateTiming,
+    variance: T,
+) -> Option<(T, T)> {
+    if timing != DatedBarrierRebateTiming::AtPayment
+        || !matches!(spec.barrier_type, BarrierType::DownOut | BarrierType::UpOut)
+        || (spec.rebate.val() == 0.0 && !spec.rebate.has_nonzero_derivative_lanes())
+    {
+        return None;
+    }
+    let survival = price_barrier_option(&BarrierOptionSpec {
+        rebate: T::zero(),
+        ..*spec
+    });
+    let barrier = match spec.monitoring {
+        MonitoringFrequency::Continuous => spec.barrier,
+        MonitoringFrequency::Discrete { observations } => crate::barrier::bgk_adjusted_barrier(
+            spec.spot,
+            spec.barrier,
+            spec.vol,
+            spec.expiry,
+            observations,
+        ),
+    };
+    let hit = single_barrier_hit_discount_factor(
+        spec.spot,
+        barrier,
+        spec.barrier_type == BarrierType::DownOut,
+        T::zero(),
+        spec.div_yield - spec.rate,
+        variance,
+    );
+    Some((survival, hit))
 }
 
 // =============================================================================
@@ -188,150 +288,49 @@ impl<T: Real> DatedBarrierOption<T> {
                 "invalid DatedBarrierOption valuation inputs",
             ));
         }
-        if as_of > self.payment {
-            return Ok(T::zero());
-        }
-        if as_of > self.expiry && !already_triggered {
-            // Post-expiry, pre-payment: if never triggered before expiry, knock-in pays rebate on `payment`,
-            // while knock-out survived to expiry and requires terminal spot (`spot` supplied as expiry fixing).
-            let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
-            let is_ki = matches!(self.barrier_type, BarrierType::DownIn | BarrierType::UpIn);
-            return if is_ki {
-                Ok(self.rebate * df_pay)
-            } else {
-                let intr = if self.option_type.is_call() {
-                    (spot - self.strike).max_val(T::zero())
-                } else {
-                    (self.strike - spot).max_val(T::zero())
-                };
-                Ok(intr * df_pay)
-            };
-        }
-
-        let is_down = matches!(
-            self.barrier_type,
-            BarrierType::DownIn | BarrierType::DownOut
-        );
-        let is_knock_in = matches!(self.barrier_type, BarrierType::DownIn | BarrierType::UpIn);
-        let breached_now = if is_down {
-            spot.val() <= self.barrier.val()
-        } else {
-            spot.val() >= self.barrier.val()
-        };
-
-        if already_triggered || breached_now {
-            if is_knock_in {
-                if as_of > self.expiry {
-                    let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
-                    let intr = if self.option_type.is_call() {
-                        (spot - self.strike).max_val(T::zero())
-                    } else {
-                        (self.strike - spot).max_val(T::zero())
-                    };
-                    return Ok(intr * df_pay);
-                }
-                return dated_vanilla_pv(
-                    spot,
-                    self.strike,
-                    self.option_type,
-                    as_of,
-                    self.expiry,
-                    self.payment,
-                    market,
-                );
-            }
-            let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
-            return match self.rebate_timing {
-                DatedBarrierRebateTiming::AtPayment => Ok(self.rebate * df_pay),
-                DatedBarrierRebateTiming::AtHit => {
-                    if already_triggered {
-                        Ok(self.rebate * df_pay)
-                    } else {
-                        let df_delay = market
-                            .risk_free
-                            .relative_discount(self.expiry, self.payment)?;
-                        Ok(self.rebate * df_delay)
-                    }
-                }
-            };
-        }
-
-        let df_delay = market
-            .risk_free
-            .relative_discount(self.expiry, self.payment)?;
-        if as_of == self.expiry {
-            let surv = if is_knock_in {
-                self.rebate
-            } else if self.option_type.is_call() {
-                (spot - self.strike).max_val(T::zero())
-            } else {
-                (self.strike - spot).max_val(T::zero())
-            };
-            return Ok(surv * df_delay);
-        }
-
-        let rt = -market.risk_free.log_discount_change(as_of, self.expiry)?;
-        let qt = -market.carry.log_discount_change(as_of, self.expiry)?;
-        let var = market.variance.variance_increment(as_of, self.expiry)?;
-        if var.val() <= 0.0 {
-            return Err(BarrierEngineError::InvalidInput(
-                "positive variance increment required over live barrier life",
-            ));
-        }
-        let vol_eff = var.sqrt();
-
-        // If KO rebate is deferred to payment (`AtPayment`) rather than paid at hit (`AtHit`),
-        // separate survival option value (rebate = 0) + deferred one-touch rebate = R * df_pay * P_Q*(hit),
-        // where under zero risk-free rate (r_hit = 0, q_hit = -(rt - qt)), hit probability is exact!
-        if !is_knock_in
-            && self.rebate_timing == DatedBarrierRebateTiming::AtPayment
-            && (self.rebate.val() != 0.0 || self.rebate.has_nonzero_derivative_lanes())
-        {
-            let ko_zero = price_barrier_option(&BarrierOptionSpec {
-                option_type: self.option_type,
-                barrier_type: self.barrier_type,
-                spot,
-                strike: self.strike,
-                barrier: self.barrier,
-                rebate: T::zero(),
-                rate: rt,
-                div_yield: qt,
-                vol: vol_eff,
-                expiry: T::one(),
-                monitoring: self.monitoring,
-            });
-            let eff_h = match self.monitoring {
-                MonitoringFrequency::Continuous => self.barrier,
-                MonitoringFrequency::Discrete { observations } => {
-                    crate::barrier::bgk_adjusted_barrier(
-                        spot,
-                        self.barrier,
-                        vol_eff,
-                        T::one(),
-                        observations,
-                    )
-                }
-            };
-            let hit_prob =
-                single_barrier_hit_discount_factor(spot, eff_h, is_down, T::zero(), qt - rt, var);
-            let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
-            return Ok(ko_zero * df_delay + self.rebate * df_pay * hit_prob);
-        }
-
-        let base = price_barrier_option(&BarrierOptionSpec {
+        let (knock_in, breached_now) =
+            single_barrier_status(self.barrier_type, spot.val(), self.barrier.val());
+        BarrierSettlement {
             option_type: self.option_type,
-            barrier_type: self.barrier_type,
-            spot,
             strike: self.strike,
-            barrier: self.barrier,
             rebate: self.rebate,
-            rate: rt,
-            div_yield: qt,
-            vol: vol_eff,
-            expiry: T::one(),
-            monitoring: self.monitoring,
-        });
-        Ok(base * df_delay)
+            timing: self.rebate_timing,
+            expiry: self.expiry,
+            payment: self.payment,
+            knock_in,
+        }
+        .price(
+            as_of,
+            spot,
+            already_triggered,
+            breached_now,
+            market,
+            |df_delay, rt, qt, var| {
+                if var.val() <= 0.0 {
+                    return Err(BarrierEngineError::InvalidInput(
+                        "positive variance increment required over live barrier life",
+                    ));
+                }
+                let spec = BarrierOptionSpec {
+                    option_type: self.option_type,
+                    barrier_type: self.barrier_type,
+                    spot,
+                    strike: self.strike,
+                    barrier: self.barrier,
+                    rebate: self.rebate,
+                    rate: rt,
+                    div_yield: qt,
+                    vol: var.sqrt(),
+                    expiry: T::one(),
+                    monitoring: self.monitoring,
+                };
+                if let Some((survival, hit)) = deferred_knock_out(&spec, self.rebate_timing, var) {
+                    let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
+                    return Ok(survival * df_delay + self.rebate * df_pay * hit);
+                }
+                Ok(price_barrier_option(&spec) * df_delay)
+            },
+        )
     }
 }
 
@@ -437,159 +436,80 @@ impl<T: Real> DatedDoubleBarrierOption<T> {
                 "invalid DatedDoubleBarrierOption valuation inputs",
             ));
         }
-        if as_of > self.payment {
-            return Ok(T::zero());
-        }
         let is_ki = self.barrier_type == DoubleBarrierType::KnockIn;
-        if as_of > self.expiry && !already_triggered {
-            let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
-            return if is_ki {
-                Ok(self.rebate * df_pay)
-            } else {
-                let intr = if self.option_type.is_call() {
-                    (spot - self.strike).max_val(T::zero())
-                } else {
-                    (self.strike - spot).max_val(T::zero())
-                };
-                Ok(intr * df_pay)
-            };
-        }
-
         let breached_now =
             spot.val() <= self.barrier_lo.val() || spot.val() >= self.barrier_hi.val();
-        if already_triggered || breached_now {
-            if is_ki {
-                if as_of > self.expiry {
-                    let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
-                    let intr = if self.option_type.is_call() {
-                        (spot - self.strike).max_val(T::zero())
-                    } else {
-                        (self.strike - spot).max_val(T::zero())
-                    };
-                    return Ok(intr * df_pay);
+        BarrierSettlement {
+            option_type: self.option_type,
+            strike: self.strike,
+            rebate: self.rebate,
+            timing: self.rebate_timing,
+            expiry: self.expiry,
+            payment: self.payment,
+            knock_in: is_ki,
+        }
+        .price(
+            as_of,
+            spot,
+            already_triggered,
+            breached_now,
+            market,
+            |df_delay, rt, qt, var| {
+                if var.val() <= 0.0 {
+                    return Err(BarrierEngineError::InvalidInput(
+                        "positive variance increment required over live double-barrier life",
+                    ));
                 }
-                return dated_vanilla_pv(
-                    spot,
-                    self.strike,
-                    self.option_type,
-                    as_of,
-                    self.expiry,
-                    self.payment,
-                    market,
+                let vol_eff = var.sqrt();
+
+                let base_opt = crate::double_barrier::price_double_barrier_option(
+                    &crate::double_barrier::DoubleBarrierOptionSpec {
+                        option_type: self.option_type,
+                        barrier_type: self.barrier_type,
+                        spot,
+                        strike: self.strike,
+                        barrier_lo: self.barrier_lo,
+                        barrier_hi: self.barrier_hi,
+                        rate: rt,
+                        div_yield: qt,
+                        vol: vol_eff,
+                        expiry: T::one(),
+                        series_terms: self.series_terms,
+                    },
                 );
-            }
-            let df_pay = market.risk_free.relative_discount(as_of, self.payment)?;
-            return match self.rebate_timing {
-                DatedBarrierRebateTiming::AtPayment => Ok(self.rebate * df_pay),
-                DatedBarrierRebateTiming::AtHit => {
-                    if already_triggered {
-                        Ok(self.rebate * df_pay)
-                    } else {
-                        let df_delay = market
-                            .risk_free
-                            .relative_discount(self.expiry, self.payment)?;
-                        Ok(self.rebate * df_delay)
+
+                let has_rebate =
+                    self.rebate.val() != 0.0 || self.rebate.has_nonzero_derivative_lanes();
+                if !has_rebate {
+                    return Ok(base_opt * df_delay);
+                }
+
+                let settlement = match (is_ki, self.rebate_timing) {
+                    (true, _) => DoubleBarrierBinarySettlement::KnockOutAtExpiry,
+                    (false, DatedBarrierRebateTiming::AtHit) => {
+                        DoubleBarrierBinarySettlement::OneTouchAtHit
                     }
-                }
-            };
-        }
-
-        let df_delay = market
-            .risk_free
-            .relative_discount(self.expiry, self.payment)?;
-        if as_of == self.expiry {
-            let surv = if is_ki {
-                self.rebate
-            } else if self.option_type.is_call() {
-                (spot - self.strike).max_val(T::zero())
-            } else {
-                (self.strike - spot).max_val(T::zero())
-            };
-            return Ok(surv * df_delay);
-        }
-
-        let rt = -market.risk_free.log_discount_change(as_of, self.expiry)?;
-        let qt = -market.carry.log_discount_change(as_of, self.expiry)?;
-        let var = market.variance.variance_increment(as_of, self.expiry)?;
-        if var.val() <= 0.0 {
-            return Err(BarrierEngineError::InvalidInput(
-                "positive variance increment required over live double-barrier life",
-            ));
-        }
-        let vol_eff = var.sqrt();
-
-        let base_opt = crate::double_barrier::price_double_barrier_option(
-            &crate::double_barrier::DoubleBarrierOptionSpec {
-                option_type: self.option_type,
-                barrier_type: self.barrier_type,
-                spot,
-                strike: self.strike,
-                barrier_lo: self.barrier_lo,
-                barrier_hi: self.barrier_hi,
-                rate: rt,
-                div_yield: qt,
-                vol: vol_eff,
-                expiry: T::one(),
-                series_terms: self.series_terms,
+                    (false, DatedBarrierRebateTiming::AtPayment) => {
+                        DoubleBarrierBinarySettlement::KnockInAtExpiry
+                    }
+                };
+                let rebate = AnalyticDoubleBarrierBinaryEngine::default().price_scalar(
+                    &DoubleBarrierBinarySpec {
+                        payoff_type: BinaryBarrierPayoff::CashOrNothing { cash: self.rebate },
+                        settlement,
+                        spot,
+                        barrier_lo: self.barrier_lo,
+                        barrier_hi: self.barrier_hi,
+                        rate: rt,
+                        div_yield: qt,
+                        vol: vol_eff,
+                        expiry: T::one(),
+                    },
+                )?;
+                let rebate_pv = rebate * df_delay;
+                Ok(base_opt * df_delay + rebate_pv)
             },
-        );
-
-        let has_rebate = self.rebate.val() != 0.0 || self.rebate.has_nonzero_derivative_lanes();
-        if !has_rebate {
-            return Ok(base_opt * df_delay);
-        }
-
-        // Rebate valuation matching `analyticdoublebarrierengine.cpp` lines 36-68:
-        let bin_engine = AnalyticDoubleBarrierBinaryEngine::default();
-        let rebate_pv = if is_ki {
-            // Knock-in rebate paid at expiry if neither barrier is hit (no-touch).
-            let no_touch = bin_engine.price_scalar(&DoubleBarrierBinarySpec {
-                payoff_type: BinaryBarrierPayoff::CashOrNothing { cash: self.rebate },
-                settlement: DoubleBarrierBinarySettlement::KnockOutAtExpiry,
-                spot,
-                barrier_lo: self.barrier_lo,
-                barrier_hi: self.barrier_hi,
-                rate: rt,
-                div_yield: qt,
-                vol: vol_eff,
-                expiry: T::one(),
-            })?;
-            no_touch * df_delay
-        } else {
-            match self.rebate_timing {
-                DatedBarrierRebateTiming::AtHit => {
-                    let touch = bin_engine.price_scalar(&DoubleBarrierBinarySpec {
-                        payoff_type: BinaryBarrierPayoff::CashOrNothing { cash: self.rebate },
-                        settlement: DoubleBarrierBinarySettlement::OneTouchAtHit,
-                        spot,
-                        barrier_lo: self.barrier_lo,
-                        barrier_hi: self.barrier_hi,
-                        rate: rt,
-                        div_yield: qt,
-                        vol: vol_eff,
-                        expiry: T::one(),
-                    })?;
-                    touch * df_delay
-                }
-                DatedBarrierRebateTiming::AtPayment => {
-                    // Deferred hit rebate paid on `payment`: R * df_pay * (1 - P_Q(no-touch)).
-                    let hit_at_exp = bin_engine.price_scalar(&DoubleBarrierBinarySpec {
-                        payoff_type: BinaryBarrierPayoff::CashOrNothing { cash: self.rebate },
-                        settlement: DoubleBarrierBinarySettlement::KnockInAtExpiry,
-                        spot,
-                        barrier_lo: self.barrier_lo,
-                        barrier_hi: self.barrier_hi,
-                        rate: rt,
-                        div_yield: qt,
-                        vol: vol_eff,
-                        expiry: T::one(),
-                    })?;
-                    hit_at_exp * df_delay
-                }
-            }
-        };
-
-        Ok(base_opt * df_delay + rebate_pv)
+        )
     }
 }
 
@@ -739,63 +659,46 @@ impl<T: Real> DatedQuantoBarrierOption<T> {
         let df_dom_pay = market
             .domestic_risk_free
             .relative_discount(as_of, self.payment)?;
+        let (is_ki, breached_now) =
+            single_barrier_status(self.barrier_type, spot.val(), self.barrier.val());
         if as_of > self.expiry && !already_triggered {
-            let is_ki = matches!(self.barrier_type, BarrierType::DownIn | BarrierType::UpIn);
-            let unit = if is_ki {
-                self.rebate * df_dom_pay
+            let amount = if is_ki {
+                self.rebate
             } else {
-                let intr = if self.option_type.is_call() {
-                    (spot - self.strike).max_val(T::zero())
-                } else {
-                    (self.strike - spot).max_val(T::zero())
-                };
-                intr * df_dom_pay
+                intrinsic_payoff(spot, self.strike, self.option_type)
             };
-            return Ok(dom_mult * unit);
+            return Ok(dom_mult * (amount * df_dom_pay));
         }
-
-        let is_down = matches!(
-            self.barrier_type,
-            BarrierType::DownIn | BarrierType::DownOut
-        );
-        let is_ki = matches!(self.barrier_type, BarrierType::DownIn | BarrierType::UpIn);
-        let breached_now = if is_down {
-            spot.val() <= self.barrier.val()
-        } else {
-            spot.val() >= self.barrier.val()
+        let foreign_inputs = || -> Result<_, DatedEquityMarketError> {
+            Ok((
+                -market
+                    .foreign_risk_free
+                    .log_discount_change(as_of, self.expiry)?,
+                -market
+                    .foreign_carry
+                    .log_discount_change(as_of, self.expiry)?,
+                market
+                    .equity_variance
+                    .variance_increment(as_of, self.expiry)?,
+                market.fx_variance.variance_increment(as_of, self.expiry)?,
+            ))
+        };
+        let covariance = |vs: T, vx: T| {
+            market.equity_fx_correlation * (vs * vx).max_val(T::zero()).sqrt() * quote_sign
         };
 
         if already_triggered || breached_now {
             if is_ki {
                 if as_of >= self.expiry {
-                    let intr = if self.option_type.is_call() {
-                        (spot - self.strike).max_val(T::zero())
-                    } else {
-                        (self.strike - spot).max_val(T::zero())
-                    };
+                    let intr = intrinsic_payoff(spot, self.strike, self.option_type);
                     return Ok(dom_mult * intr * df_dom_pay);
                 }
-                let r_f_t = -market
-                    .foreign_risk_free
-                    .log_discount_change(as_of, self.expiry)?;
-                let q_f_t = -market
-                    .foreign_carry
-                    .log_discount_change(as_of, self.expiry)?;
-                let v_s = market
-                    .equity_variance
-                    .variance_increment(as_of, self.expiry)?;
-                let v_x = market.fx_variance.variance_increment(as_of, self.expiry)?;
-                let cov = market.equity_fx_correlation
-                    * (v_s * v_x).max_val(T::zero()).sqrt()
-                    * quote_sign;
+                let (r_f_t, q_f_t, v_s, v_x) = foreign_inputs()?;
+                let cov = covariance(v_s, v_x);
                 // Under domestic measure, foreign equity forward is S * exp((r_f - q_f - cov_dom_per_for)*T).
                 let fwd_quanto = spot * (r_f_t - q_f_t - cov).exp();
                 let unit_pv = if v_s.val() <= 0.0 {
-                    let intr = if self.option_type.is_call() {
-                        (fwd_quanto - self.strike).max_val(T::zero())
-                    } else {
-                        (self.strike - fwd_quanto).max_val(T::zero())
-                    };
+                    let intr = intrinsic_payoff(fwd_quanto, self.strike, self.option_type);
                     df_dom_pay * intr
                 } else {
                     black76_price(
@@ -809,20 +712,15 @@ impl<T: Real> DatedQuantoBarrierOption<T> {
                 };
                 return Ok(dom_mult * unit_pv);
             }
-            let unit_reb = match self.rebate_timing {
-                DatedBarrierRebateTiming::AtPayment => self.rebate * df_dom_pay,
-                DatedBarrierRebateTiming::AtHit => {
-                    if already_triggered {
-                        self.rebate * df_dom_pay
-                    } else {
-                        let df_delay = market
-                            .domestic_risk_free
-                            .relative_discount(self.expiry, self.payment)?;
-                        self.rebate * df_delay
-                    }
-                }
+            let df = if self.rebate_timing == DatedBarrierRebateTiming::AtHit && !already_triggered
+            {
+                market
+                    .domestic_risk_free
+                    .relative_discount(self.expiry, self.payment)?
+            } else {
+                df_dom_pay
             };
-            return Ok(dom_mult * unit_reb);
+            return Ok(dom_mult * (self.rebate * df));
         }
 
         let df_delay = market
@@ -831,10 +729,8 @@ impl<T: Real> DatedQuantoBarrierOption<T> {
         if as_of == self.expiry {
             let surv = if is_ki {
                 self.rebate
-            } else if self.option_type.is_call() {
-                (spot - self.strike).max_val(T::zero())
             } else {
-                (self.strike - spot).max_val(T::zero())
+                intrinsic_payoff(spot, self.strike, self.option_type)
             };
             return Ok(dom_mult * surv * df_delay);
         }
@@ -843,66 +739,15 @@ impl<T: Real> DatedQuantoBarrierOption<T> {
         let r_d_t = -market
             .domestic_risk_free
             .log_discount_change(as_of, self.expiry)?;
-        let r_f_t = -market
-            .foreign_risk_free
-            .log_discount_change(as_of, self.expiry)?;
-        let q_f_t = -market
-            .foreign_carry
-            .log_discount_change(as_of, self.expiry)?;
-        let v_s = market
-            .equity_variance
-            .variance_increment(as_of, self.expiry)?;
-        let v_x = market.fx_variance.variance_increment(as_of, self.expiry)?;
+        let (r_f_t, q_f_t, v_s, v_x) = foreign_inputs()?;
         if v_s.val() <= 0.0 || v_x.val() < 0.0 {
             return Err(BarrierEngineError::InvalidInput(
                 "quanto barrier requires positive equity variance and non-negative FX variance",
             ));
         }
-        let cov = market.equity_fx_correlation * (v_s * v_x).max_val(T::zero()).sqrt() * quote_sign;
+        let cov = covariance(v_s, v_x);
         let q_quanto_t = q_f_t + r_d_t - r_f_t + cov;
-        let vol_eff = v_s.sqrt();
-
-        if !is_ki
-            && self.rebate_timing == DatedBarrierRebateTiming::AtPayment
-            && (self.rebate.val() != 0.0 || self.rebate.has_nonzero_derivative_lanes())
-        {
-            let ko_zero = price_barrier_option(&BarrierOptionSpec {
-                option_type: self.option_type,
-                barrier_type: self.barrier_type,
-                spot,
-                strike: self.strike,
-                barrier: self.barrier,
-                rebate: T::zero(),
-                rate: r_d_t,
-                div_yield: q_quanto_t,
-                vol: vol_eff,
-                expiry: T::one(),
-                monitoring: self.monitoring,
-            });
-            let eff_h = match self.monitoring {
-                MonitoringFrequency::Continuous => self.barrier,
-                MonitoringFrequency::Discrete { observations } => {
-                    crate::barrier::bgk_adjusted_barrier(
-                        spot,
-                        self.barrier,
-                        vol_eff,
-                        T::one(),
-                        observations,
-                    )
-                }
-            };
-            let hit_prob = single_barrier_hit_discount_factor(
-                spot,
-                eff_h,
-                is_down,
-                T::zero(),
-                q_quanto_t - r_d_t,
-                v_s,
-            );
-            return Ok(dom_mult * (ko_zero * df_delay + self.rebate * df_dom_pay * hit_prob));
-        }
-
-        let unit = price_barrier_option(&BarrierOptionSpec {
+        let spec = BarrierOptionSpec {
             option_type: self.option_type,
             barrier_type: self.barrier_type,
             spot,
@@ -911,11 +756,14 @@ impl<T: Real> DatedQuantoBarrierOption<T> {
             rebate: self.rebate,
             rate: r_d_t,
             div_yield: q_quanto_t,
-            vol: vol_eff,
+            vol: v_s.sqrt(),
             expiry: T::one(),
             monitoring: self.monitoring,
-        });
-        Ok(dom_mult * unit * df_delay)
+        };
+        if let Some((survival, hit)) = deferred_knock_out(&spec, self.rebate_timing, v_s) {
+            return Ok(dom_mult * (survival * df_delay + self.rebate * df_dom_pay * hit));
+        }
+        Ok(dom_mult * price_barrier_option(&spec) * df_delay)
     }
 }
 
@@ -1111,11 +959,7 @@ impl SuoWangDoubleBarrierEngine {
                         rebate
                     }
                     (DoubleBarrierType::KnockOut, false) | (DoubleBarrierType::KnockIn, true) => {
-                        if option_type.is_call() {
-                            (spot - strike).max_val(T::zero())
-                        } else {
-                            (strike - spot).max_val(T::zero())
-                        }
+                        intrinsic_payoff(spot, strike, option_type)
                     }
                 };
                 return Ok(v * df_delay);

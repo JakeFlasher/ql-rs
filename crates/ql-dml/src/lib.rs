@@ -1,3 +1,4 @@
+#![feature(portable_simd)]
 pub mod cholesky_aad;
 pub mod discontinuous_dml;
 pub mod pca;
@@ -17,3 +18,6 @@ pub use dcc_garch::*;
 
 pub mod random_features;
 pub use random_features::*;
+
+pub mod deep_and_signature_hedging;
+pub use deep_and_signature_hedging::*;

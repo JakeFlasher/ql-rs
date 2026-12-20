@@ -23,15 +23,7 @@ pub(crate) const END_DAY: i32 = 67_934; // 2155-12-31
 const N_WORDS: usize = 1461;
 
 pub(crate) const fn weekday_bit(w: Weekday) -> u8 {
-    match w {
-        Weekday::Monday => 1 << 0,
-        Weekday::Tuesday => 1 << 1,
-        Weekday::Wednesday => 1 << 2,
-        Weekday::Thursday => 1 << 3,
-        Weekday::Friday => 1 << 4,
-        Weekday::Saturday => 1 << 5,
-        Weekday::Sunday => 1 << 6,
-    }
+    1 << w as u8
 }
 
 pub const WEEKEND_MASK_SAT_SUN: u8 = weekday_bit(Weekday::Saturday) | weekday_bit(Weekday::Sunday);
@@ -354,11 +346,8 @@ impl BitsetCalendar {
         self.set(e.add_days(offset), false);
     }
     fn nth_weekday(&mut self, y: i32, m: u8, w: Weekday, n: u8) {
-        if let Ok(mut d) = Date::from_ymd(y, m, 1) {
-            while d.weekday() != w {
-                d = d.add_days(1);
-            }
-            self.set(d.add_days(7 * (n as i32 - 1)), false);
+        if let Ok(d) = crate::nth_weekday_of_month(y, m, w, n) {
+            self.set(d, false);
         }
     }
     fn last_weekday(&mut self, y: i32, m: u8, w: Weekday) {
@@ -490,46 +479,17 @@ impl BitsetCalendar {
 
     /// Find the nth open date strictly after (positive) or before (negative) d.
     fn seek_business_day(&self, date: Date, n: i32) -> Result<Date, TimeError> {
-        debug_assert_ne!(n, 0);
         let d = i64::from(date.0);
-        let n = i64::from(n);
-        let distance = n.abs();
-        let limit = if n > 0 {
-            i64::from(i32::MAX) - d
-        } else {
-            d - i64::from(i32::MIN)
-        };
-        let count = |k| {
-            if n > 0 {
-                self.count_half_open(d + 1, d + k + 1)
+        let distance = i64::from(n).abs();
+        date.first_matching_day(n, |candidate| {
+            let end = i64::from(candidate.0);
+            let count = if n > 0 {
+                self.count_half_open(d + 1, end + 1)
             } else {
-                self.count_half_open(d - k, d)
-            }
-        };
-        if distance > limit {
-            return Err(TimeError::OutOfRange);
-        }
-
-        // Bracket locally for short lags; select by rank rather than walking
-        // every skipped date on long lags or sparse closure calendars.
-        let mut lo = distance;
-        let mut hi = lo;
-        while count(hi) < distance {
-            if hi == limit {
-                return Err(TimeError::OutOfRange);
-            }
-            lo = hi + 1;
-            hi = (2 * hi).min(limit);
-        }
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if count(mid) < distance {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        Ok(Date::from_days((d + n.signum() * lo) as i32))
+                self.count_half_open(end, d)
+            };
+            count >= distance
+        })
     }
 
     pub fn try_adjust(&self, d: Date, bdc: BusinessDayConvention) -> Result<Date, TimeError> {
@@ -631,19 +591,12 @@ impl BitsetCalendar {
             Period::Frequency(n, f) => i64::from(n) * i64::from(f.months()),
         };
 
-        let (y, m, day) = d.ymd();
-        let idx = i64::from(y) * 12 + i64::from(m) - 1 + months;
-        let yy = i32::try_from(idx.div_euclid(12)).map_err(|_| TimeError::OutOfRange)?;
-        let mm = idx.rem_euclid(12) as u8 + 1;
-        let last = days_in_month(yy, mm);
-        let shifted = Date::from_ymd(yy, mm, day.min(last))?;
-        if eom {
-            if bdc == BusinessDayConvention::Unadjusted && day == days_in_month(y, m) {
-                return Date::from_ymd(yy, mm, last);
-            }
-            if bdc != BusinessDayConvention::Unadjusted && self.try_is_end_of_month(d)? {
-                return self.try_end_of_month(shifted);
-            }
+        if bdc == BusinessDayConvention::Unadjusted {
+            return d.shift_months(months, eom && d.is_civil_month_end());
+        }
+        let shifted = d.shift_months(months, false)?;
+        if eom && self.try_is_end_of_month(d)? {
+            return self.try_end_of_month(shifted);
         }
         self.try_adjust(shifted, bdc)
     }

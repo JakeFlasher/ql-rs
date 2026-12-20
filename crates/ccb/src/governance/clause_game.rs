@@ -797,10 +797,7 @@ pub(super) fn is_partial_redemption(
     contract: &ResolvedConvertibleBond,
     event: &crate::events::ResolvedEvent,
 ) -> bool {
-    contract.spec.spec.corporate_actions.iter().any(|action| {
-        action.source_id() == event.source_id
-            && matches!(action, CorporateAction::PartialRedemption { .. })
-    })
+    contract.partial_redemption_fraction(event).is_some()
 }
 
 impl<'a> Game<'a> {
@@ -969,13 +966,7 @@ impl<'a> Game<'a> {
                 && date > contract.valuation_date
             {
                 for event in contract.events_on(date) {
-                    if let Some(CorporateAction::PartialRedemption { fraction, .. }) = contract
-                        .spec
-                        .spec
-                        .corporate_actions
-                        .iter()
-                        .find(|action| action.source_id() == event.source_id)
-                    {
+                    if let Some(fraction) = contract.partial_redemption_fraction(event) {
                         principal *= 1.0 - fraction;
                         point.partial_cash += event.cash_amount;
                     }
@@ -1563,7 +1554,6 @@ impl<'a> Game<'a> {
                     && self.active(state, 1, trigger)
                     && (trigger.is_none() || self.put_allowed(date))
                 {
-                    let price = price * self.partial_scale(state.step);
                     let deadline = self.deadline(&event.source_id)?;
                     let mut value = if deadline == state.step {
                         self.cash_exit(spot, price)
@@ -1670,7 +1660,6 @@ impl<'a> Game<'a> {
                 && self.active(state, 0, trigger)
                 && (state.waiver_until == 0 || self.points[state.step].close > state.waiver_until)
             {
-                let price = price * self.partial_scale(state.step);
                 let deadline = self.deadline(&event.source_id)?;
                 let value = self.holder(GameState {
                     call: Some(Pending {

@@ -46,6 +46,60 @@ fn hagan_west_rejects_non_finite_or_unbounded_grids() {
 }
 
 #[test]
+fn discounted_irs_uses_each_curves_own_reference_date() {
+    use ql_ad::Dual2;
+    let start = Date::from_ymd(2023, 1, 1).unwrap();
+    let swap = IrsSwapInstrument {
+        start,
+        end: start.add_months(12, false),
+        fixed_rate: 0.0,
+        frequency: Frequency::Semiannual,
+        day_counter: DayCounter::Thirty360Euro,
+    };
+    let p = Dual2::<1>::from_value;
+    let d = Dual2::variable(0.92, 0);
+    let projection = DiscountCurve::new(start, vec![0.5, 1.0], vec![p(0.99), p(0.91)]);
+    let discount = DiscountCurve::new(
+        start.add_months(-3, false),
+        vec![0.25, 0.75, 1.25],
+        vec![p(0.99), d, p(0.78)],
+    );
+    // Both payments fall exactly on discount pillars, three months past projection time.
+    let expected = (d * (1.0 / 0.99 - 1.0) + 0.78 * (0.99 / 0.91 - 1.0)) / ((d + 0.78) * 0.5);
+    let actual = swap.par_rate_with_discount(&projection, &discount);
+    let explicit = DiscountedIrsMultiHelper::new(0, 1, swap)
+        .with_curve_day_counter(DayCounter::Thirty360Euro)
+        .par_rate(&projection, &discount);
+    assert_eq!(actual, explicit);
+    assert!((actual.val - expected.val).abs() < 1e-14);
+    assert!((actual.d1[0] - expected.d1[0]).abs() < 1e-14);
+    assert!((actual.d2[0][0] - expected.d2[0][0]).abs() < 1e-14);
+}
+
+#[test]
+fn meeting_jump_bootstrap_needs_a_bounded_payment_grid_and_post_meeting_exposure() {
+    let fit = |meeting, maturity| {
+        CalibratedMeetingJumpOisCurve::bootstrap_from_ois_swaps(
+            Date::EPOCH,
+            0.015,
+            &[meeting],
+            &[maturity],
+            &[0.04],
+        )
+    };
+    for (meeting, maturity) in [(0.5, 0.5), (0.25, 10_001.0)] {
+        assert!(matches!(
+            fit(meeting, maturity),
+            Err(BootstrapError::InvalidInput)
+        ));
+    }
+    let calibrated = fit(0.25, 0.5).unwrap();
+    let expected_jump = (0.02_f64.ln_1p() - 0.015 * 0.5) / 0.25;
+    assert!((calibrated.curve.meeting_jumps[0] - expected_jump).abs() < 1e-13);
+    assert!((calibrated.sensitivity.vjp(&[1.0])[0] - 2.0 / 1.02).abs() < 1e-12);
+}
+
+#[test]
 fn multicurve_bootstrap_and_ift_par_dv01_gamma_parity() {
     let ref_date = Date::from_ymd(2024, 1, 1).unwrap();
     let ois_quotes = [0.04, 0.042, 0.045];

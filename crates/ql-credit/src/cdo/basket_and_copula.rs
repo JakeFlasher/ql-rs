@@ -3,6 +3,7 @@
 //! copula models.
 
 use super::lhp_and_base_corr::normal_hermite_32;
+use crate::discounted_annuity;
 use ql_ad::Real;
 use ql_math::{inv_norm_cdf, norm_cdf};
 use std::sync::LazyLock;
@@ -1355,7 +1356,7 @@ pub fn evaluate_schonbucher_archimedean_clayton_copula_cdo_tranche_loss<T: Real>
     }
 
     let r = spec.risk_free_rate_r;
-    let risky_annuity = (T::one() - (-r * t).exp()) / r * (T::one() - half * exp_tranche_loss);
+    let risky_annuity = discounted_annuity(r, t) * (T::one() - half * exp_tranche_loss);
     let protection_pv = (-half * r * t).exp() * exp_tranche_loss;
     let fair_spread = protection_pv / risky_annuity;
 

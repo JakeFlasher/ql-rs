@@ -3,7 +3,7 @@ use ql_ad::Real;
 use ql_curves::YieldTermStructure;
 use ql_time::{
     BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Period,
-    ScheduleBuilder,
+    ScheduleBuilder, TimeError,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -132,9 +132,16 @@ impl VanillaSwapSpec {
     /// Legacy projection-only valuation: precomputed times assume the pricing
     /// curves share this reference date. Use `try_resolve_dated` for seasoned trades.
     pub fn resolve(self, reference_date: Date) -> ResolvedVanillaSwap {
-        let fs = self.schedule(self.fixed_tenor).build();
-        let fl = self.schedule(self.float_tenor).build();
-        ResolvedVanillaSwap {
+        self.try_resolve(reference_date).expect("valid schedule")
+    }
+
+    /// Resolve a projection-only swap, returning any schedule construction error.
+    pub fn try_resolve(self, reference_date: Date) -> Result<ResolvedVanillaSwap, TimeError> {
+        let fs = self.schedule(self.fixed_tenor).try_build()?;
+        let fl = (self.float_tenor != self.fixed_tenor)
+            .then(|| self.schedule(self.float_tenor).try_build())
+            .transpose()?;
+        Ok(ResolvedVanillaSwap {
             fixed_leg: leg_from_schedule(
                 &fs,
                 reference_date,
@@ -142,9 +149,15 @@ impl VanillaSwapSpec {
                 self.fixed_rate_or_coupon,
                 self.fixed_dc,
             ),
-            floating_leg: leg_from_schedule(&fl, reference_date, self.notional, 0.0, self.float_dc),
+            floating_leg: leg_from_schedule(
+                fl.as_ref().unwrap_or(&fs),
+                reference_date,
+                self.notional,
+                0.0,
+                self.float_dc,
+            ),
             swap_type: self.swap_type,
-        }
+        })
     }
 }
 impl ResolvedVanillaSwap {

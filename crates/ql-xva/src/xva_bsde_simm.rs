@@ -4,7 +4,10 @@
 
 use crate::{SimmBucket, compute_isda_simm, compute_isda_simm_6_risk_classes};
 use ql_ad::{Real, TapeScope};
-use ql_math::norm_cdf;
+use ql_math::{
+    norm_cdf,
+    sample_moments::{MonteCarloMoments, SampleError},
+};
 use ql_mc::PhiloxRng;
 use std::fmt;
 
@@ -1115,29 +1118,37 @@ pub fn certify_absde_twin_mc_error(
     ensure_all_finite(y_twin_1, "y_twin_1")?;
     ensure_all_finite(y_twin_2, "y_twin_2")?;
 
-    let inv_n = 1.0 / n as f64;
-    let mut prod_terms = Vec::with_capacity(n);
-    let mut sum_prod = 0.0;
-    let mut sum_diff_sq = 0.0;
-
-    for p in 0..n {
-        let g = regressed_values[p];
-        let z_p = (g - y_twin_1[p]) * (g - y_twin_2[p]);
-        let dy = y_twin_1[p] - y_twin_2[p];
-        prod_terms.push(z_p);
-        sum_prod += z_p;
-        sum_diff_sq += dy * dy;
-    }
-
-    let l2_error_squared = sum_prod * inv_n;
-    let mut var_acc = 0.0;
-    for &z_p in &prod_terms {
-        let d = z_p - l2_error_squared;
-        var_acc += d * d;
-    }
-    let sample_var = var_acc / (n - 1) as f64;
-    let standard_error = (sample_var * inv_n).sqrt();
-    let conditional_noise_variance = 0.5 * sum_diff_sq * inv_n;
+    let invalid =
+        |e: SampleError| AbsdeSimmXvaError::NonFiniteExposure(format!("twin-MC statistics: {e}"));
+    let mut scales = [1.0; 2];
+    let [products, noise] = 'retry: loop {
+        let mut moments = [MonteCarloMoments::default(); 2];
+        for p in 0..n {
+            let (g, a, b) = (regressed_values[p], y_twin_1[p], y_twin_2[p]);
+            let dy = a - b;
+            let terms = [(g - a, g - b), (0.5 * dy, dy)];
+            for (i, (x, y)) in terms.into_iter().enumerate() {
+                if let Err(e) = moments[i].push((x * scales[i]) * y) {
+                    if scales[i] != 1.0 {
+                        return Err(invalid(e));
+                    }
+                    // A product can overflow even when its mean fits. Only
+                    // rescale that statistic, since the other may be subnormal.
+                    scales[i] = 1.0 / n.next_power_of_two() as f64;
+                    continue 'retry;
+                }
+            }
+        }
+        break moments;
+    };
+    let (mean, se) = products.estimate().map_err(invalid)?;
+    let l2_error_squared = mean / scales[0];
+    let standard_error = se / scales[0];
+    let conditional_noise_variance = noise.sample_mean().map_err(invalid)? / scales[1];
+    ensure_all_finite(
+        &[l2_error_squared, standard_error, conditional_noise_variance],
+        "twin-MC statistics",
+    )?;
 
     Ok(TwinMcRegressionCertificate {
         l2_error_squared,

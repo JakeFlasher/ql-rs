@@ -1,10 +1,10 @@
 //! Settlement-aware fixed coupon and redemption prices. Prices are per 100
 //! outstanding face; the discounted cash amount is in currency units.
 
+use crate::cashflow_analytics::solve_cashflow_rate;
 use crate::{YieldCashflow, YieldCashflowError, YieldCouponDates, try_cashflows_npv_at_yield};
 use ql_ad::{Dual2, Real, try_ift_lift_1d};
 use ql_curves::{Compounding, InterestRate, InterestRateError};
-use ql_math::brent_solve;
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
 
@@ -330,40 +330,21 @@ impl DatedFixedBond {
                 finite((pv / face) * 100.0 - dirty.val())
             };
             let at_zero = residual(0.0)?;
-            let root = if at_zero == 0.0 {
-                0.0
-            } else {
-                // Bisection up to an inadmissible probe recovers the valid side
-                // of simple/periodic poles without hard-coding a yield floor.
-                let mut good = 0.0;
-                let mut trial = 0.0625_f64.copysign(at_zero);
-                let mut invalid = None;
-                let mut bracket = None;
-                for _ in 0..1150 {
-                    if !trial.is_finite() || trial == good {
-                        break;
-                    }
-                    match residual(trial) {
-                        Ok(v) if v == 0.0 || v.is_sign_positive() != at_zero.is_sign_positive() => {
-                            bracket = Some((good.min(trial), good.max(trial)));
-                            break;
-                        }
-                        Ok(_) => good = trial,
-                        Err(_) => invalid = Some(trial),
-                    }
-                    trial = invalid.map_or(2.0 * trial, |bad| good + 0.5 * (bad - good));
-                }
-                let (a, b) = bracket.ok_or(NoYield)?;
-                brent_solve(|x| residual(x).unwrap_or(f64::NAN), a, b, 0.0, 160)
-                    .map_err(|_| NoYield)?
-            };
+            let repricing_tol = 1e-11 * dirty.val();
+            let (root, _) = solve_cashflow_rate(
+                at_zero,
+                true,
+                (comp != Compounding::Continuous).then_some(repricing_tol),
+                NoYield,
+                residual,
+            )?;
             let y = InterestRate::try_new(root, dc, comp)?;
             let jet = self.yield_jet(settlement, &y)?;
             let pr = (jet.val / face) * 100.;
             let d1 = (jet.d1[0] / face) * 100.;
             let d2 = (jet.d2[0][0] / face) * 100.;
             if !(d1 < 0.0 && d1.is_finite() && d2.is_finite())
-                || (pr - dirty.val()).abs() > 1e-11 * dirty.val()
+                || (pr - dirty.val()).abs() > repricing_tol
             {
                 return Err(NoYield);
             }

@@ -21,11 +21,11 @@ const FRAC_1_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 pub enum QdAmericanError {
     #[error("invalid American option input: {0}")]
     InvalidInput(&'static str),
-    /// Retained for public API compatibility; coupled double-boundary American regimes
-    /// (`q < r < 0` for puts, `r < q < 0` for calls) are now solved via Andersen--Lake
+    /// Legacy compatibility variant; coupled double-boundary American regimes
+    /// (`q < r < 0` for puts, `r < q < 0` for calls) are solved via Andersen--Lake
     /// coupled `QD-FP` / `QD+`.
     #[error(
-        "double-boundary American regime (q < r < 0 for put, r < q < 0 for call) is not supported"
+        "legacy compatibility variant: double-boundary American regimes (q < r < 0 for put, r < q < 0 for call) are solved via coupled QD-FP / QD+"
     )]
     UnsupportedDoubleBoundary,
     #[error("QD American numerical failure: {0}")]

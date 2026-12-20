@@ -5,9 +5,11 @@ use ql_curves::FlatForwardCurve;
 use ql_models::HullWhite1F;
 use ql_time::Date;
 use ql_xva::{
-    ChebyshevInterpolant1D, ChebyshevTensor2D, CsaSpec, NettingSetSwap, NpvCube, SimmBucket,
-    compute_bruteforce_dim_and_mva, compute_chebyshev_dim_and_mva, compute_isda_simm, compute_xva,
-    simulate_hw1f_exposure_cube, simulate_hw1f_multi_netting_set_cube,
+    ChebyshevInterpolant1D, ChebyshevTensor2D, CsaSpec, CubeError, NettingSetSwap, NpvCube,
+    SimmBucket, compute_bruteforce_dim_and_mva, compute_chebyshev_dim_and_mva, compute_isda_simm,
+    compute_xva, expected_positive_exposure, potential_future_exposure, price_contingent_cds,
+    simulate_hw1f_exposure_cube, simulate_hw1f_multi_netting_set_cube, try_price_contingent_cds,
+    try_simulate_hw1f_exposure_cube, try_simulate_hw1f_multi_netting_set_cube,
 };
 
 fn setup() -> (
@@ -150,11 +152,177 @@ fn hw1f_cubes_preserve_odd_antithetic_path_counts() {
     assert_eq!(cube.n_paths, 3);
     assert!(cube.data.iter().all(|value| value.is_finite()));
 
-    let multi =
-        simulate_hw1f_multi_netting_set_cube(&model, &curve, &[vec![swap]], &[1.0, 2.0], 3, 19);
-    assert_eq!(multi.n_paths, 3);
-    assert!(multi.data.iter().all(|value| value.is_finite()));
-    assert_eq!(cube.data, multi.data);
+    let sets = [vec![swap]];
+    let multi = simulate_hw1f_multi_netting_set_cube(&model, &curve, &sets, &cube.times, 3, 19);
+    assert_eq!(cube, multi);
+    assert_eq!(
+        try_simulate_hw1f_exposure_cube(&model, &curve, &sets[0], &cube.times, 3, 19).unwrap(),
+        cube
+    );
+    assert_eq!(
+        try_simulate_hw1f_multi_netting_set_cube(&model, &curve, &sets, &cube.times, 3, 19)
+            .unwrap(),
+        cube
+    );
+}
+
+#[test]
+fn checked_cubes_reject_unaddressable_storage_and_mismatched_coupons() {
+    let (curve, model, mut swap, _) = setup();
+    let too_many = isize::MAX as usize / size_of::<Dual<3>>() + 1;
+    assert_eq!(
+        NpvCube::<Dual<3>>::try_new(1, vec![1.0], too_many),
+        Err(CubeError::DimensionOverflow)
+    );
+    assert_eq!(
+        try_simulate_hw1f_exposure_cube(&model, &curve, &[], &[1., 2.], usize::MAX, 1),
+        Err(CubeError::DimensionOverflow)
+    );
+    assert_eq!(
+        try_simulate_hw1f_multi_netting_set_cube(&model, &curve, &[vec![]], &[1.], usize::MAX, 1),
+        Err(CubeError::DimensionOverflow)
+    );
+
+    for len in [4, 6] {
+        swap.accruals.resize(len, 1.0);
+        assert!(matches!(
+            try_simulate_hw1f_multi_netting_set_cube(
+                &model,
+                &curve,
+                &[vec![], vec![swap.clone()]],
+                &[1.],
+                2,
+                1
+            ),
+            Err(CubeError::InvalidSwap(_))
+        ));
+    }
+}
+
+#[test]
+fn exposure_profiles_keep_netting_sets_separate_and_handle_zero_paths() {
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.02);
+    let mut cube = NpvCube::new(2, vec![1., 2.], 0);
+    let check = |cube: &NpvCube, ee: [f64; 2], pfe: [f64; 2]| {
+        assert_eq!(expected_positive_exposure(cube), ee);
+        assert_eq!(potential_future_exposure(cube, 0.95), pfe);
+        let report = xva_f64(cube, &curve, 0.01, 0.02, 0.005);
+        assert_eq!(report.ee, ee);
+        assert_eq!(report.pfe_95, pfe);
+    };
+    check(&cube, [0.; 2], [0.; 2]);
+    cube.n_paths = 2;
+    cube.data = vec![5., -4., 2., -1., -3., 6., 0., 9.];
+    check(&cube, [5.5, 5.5], [6., 9.]);
+
+    let quote = |cube: &NpvCube| try_price_contingent_cds(cube, 1, None, &curve, 0.02, 0.6, 0.01);
+    assert_eq!(
+        quote(&cube).unwrap(),
+        price_contingent_cds(&cube, 1, None, &curve, 0.02, 0.6, 0.01)
+    );
+    cube.data.pop();
+    assert!(quote(&cube).is_err());
+    cube.n_paths = usize::MAX;
+    assert!(quote(&cube).is_err());
+}
+
+#[test]
+fn exposure_means_and_time_weights_stay_finite_at_extreme_scales() {
+    use ql_ad::{TapeScope, TapeVar};
+
+    let m = f64::MAX;
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    for paths in [1, 2, 3, 11] {
+        let mut cube = NpvCube::new(2, vec![0., 1., 4.], paths);
+        let (positive, negative) = cube.data.split_at_mut(3 * paths);
+        positive.fill(m);
+        negative.fill(-m);
+        assert_eq!(expected_positive_exposure(&cube), [m; 3]);
+        for report in [
+            xva_f64(&cube, &curve, 0., 0., 0.),
+            ql_xva::compute_correlated_first_to_default_bilateral_xva(
+                &cube, &curve, None, 0., 0.6, 0., 0.6, 0., 0.,
+            ),
+            ql_xva::compute_xva_with_wwr(&cube, &curve, None, 0., 0.6, 0., 0.6, 0., 0.),
+        ] {
+            assert_eq!(report.ee, [m; 3]);
+            assert_eq!(report.ene, [-m; 3]);
+            assert_eq!(report.pfe_95, [m; 3]);
+            assert_eq!(report.epe, m);
+        }
+    }
+
+    // Include EE(0) = 0. The irregular grid gives date weights 1/2 and 3/8.
+    let mut cube = NpvCube::new(1, vec![1., 4.], 3);
+    for p in 0..3 {
+        cube.set(0, 0, p, Dual::<2>::variable(m, 0));
+        cube.set(0, 1, p, Dual::<2>::variable(m * 0.5, 1));
+    }
+    let zero = Dual::zero();
+    let curve = FlatForwardCurve::new(Date::EPOCH, zero);
+    let report = compute_xva(&cube, &curve, None, zero, zero, zero, zero, zero);
+    assert!((report.epe.val / m - 0.6875).abs() < 1e-15);
+    assert_eq!(report.epe.d, [0.5, 0.375]);
+
+    // The primal can have a representable sum while a derivative overflows.
+    cube.data.fill(Dual {
+        val: 2.,
+        d: [m, -m],
+    });
+    let report = compute_xva(&cube, &curve, None, zero, zero, zero, zero, zero);
+    assert_eq!(report.ee[0].d, [m, -m]);
+    assert!((report.epe.d[0] / m - 0.875).abs() < 1e-15);
+    assert!((report.epe.d[1] / m + 0.875).abs() < 1e-15);
+
+    // Independent equal-valued paths retain separate reverse weights.
+    let guard = TapeScope::guard();
+    let mut cube = NpvCube::new(1, vec![1., 4.], 3);
+    TapeScope::with_active(|t| cube.data.fill_with(|| t.input(m)));
+    let zero = TapeVar::zero();
+    let curve = FlatForwardCurve::new(Date::EPOCH, zero);
+    let report = compute_xva(&cube, &curve, None, zero, zero, zero, zero, zero);
+    let tape = guard.stop().unwrap();
+    let gradient = tape.gradient_from(report.epe);
+    for (i, &x) in cube.data.iter().enumerate() {
+        let expected = if i < 3 { 1. / 6. } else { 1. / 8. };
+        assert!((gradient.gradient(x) - expected).abs() < 1e-15);
+    }
+}
+
+#[test]
+fn failed_simulation_and_contingent_cds_restore_the_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let (_, _, mut swap, _) = setup();
+    let _guard = TapeScope::guard();
+    let rate = TapeScope::with_active(|t| t.input(0.02));
+    let curve = FlatForwardCurve::new(Date::EPOCH, rate);
+    let model = HullWhite1F {
+        a: rate,
+        sigma: rate,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    swap.fixed_rate = f64::MAX;
+    assert!(matches!(
+        try_simulate_hw1f_exposure_cube(&model, &curve, &[swap], &[1.], 2, 1),
+        Err(CubeError::NonFiniteInput(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let mut cube = NpvCube::new(1, vec![1.], 1);
+    cube.set(0, 0, 0, TapeVar::from_f64(2.));
+    assert!(
+        try_price_contingent_cds(
+            &cube,
+            0,
+            None,
+            &curve,
+            rate,
+            rate,
+            TapeVar::from_f64(f64::MAX)
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
 }
 
 fn lift_cube(cube: &NpvCube<f64>) -> NpvCube<Dual<3>> {

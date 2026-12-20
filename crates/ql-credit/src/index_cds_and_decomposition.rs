@@ -4,7 +4,7 @@
 //! with exact 1D IFT AD (`Dual` / `Dual2` / `TapeVar`), and constituent single-name
 //! hazard-pillar CS01 / jump-to-default (`JTD`) sensitivity decomposition.
 
-use crate::{ProtectionSide, SurvivalProbabilityCurve, merge_knots};
+use crate::{ProtectionSide, SurvivalProbabilityCurve, sort_knots};
 use ql_ad::{Dual2, Real, TapeScope, TapeVar, try_ift_lift_1d};
 use ql_curves::YieldTermStructure;
 use ql_math::brent_solve;
@@ -274,8 +274,7 @@ fn integrate_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
             }
         }
     }
-    knots.sort_by(f64::total_cmp);
-    merge_knots(&mut knots);
+    sort_knots(&mut knots);
     let surv_db = |dt: f64| -> [T; 2] {
         if dt <= 0.0 {
             return [T::one(), T::zero()];
@@ -313,12 +312,9 @@ fn integrate_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
             .filter(|&x| x > c.t_eff && x < c.t_e)
             .chain([c.t_e])
         {
-            if b - a <= 8.0 * f64::EPSILON * b.max(1.0) {
-                continue;
-            }
             let (p0, p1) = (ctx.rel_df(a)?, ctx.rel_df(b)?);
             let ([q0, dq0], [q1, dq1]) = (surv_db(a), surv_db(b));
-            let dhh = crv.hazard_rate(tc0 + 0.5 * (a + b)) * (b - a);
+            let dhh = crv.integrated_hazard(tc0 + a, tc0 + b);
             let r = interval_prot_aod_db(
                 (p0, p1),
                 (q0, dq0),

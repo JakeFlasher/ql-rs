@@ -247,6 +247,41 @@ fn twin_mc_regression_certificate_matches_analytical_l2_error_and_decreases_by_d
     );
 }
 
+#[test]
+fn twin_mc_preserves_signed_products_and_scaled_sampling_error() {
+    let zero = [0.0; 2];
+    for x in [1e-100, 1e100, 1.5e154] {
+        let report = certify_absde_twin_mc_error(&[x, 0.0], &zero, &zero).unwrap();
+        let expected = 0.5 * x * x;
+        assert_eq!(report.l2_error_squared, expected);
+        assert_eq!(report.standard_error, expected);
+        assert_eq!(report.conditional_noise_variance, 0.0);
+    }
+
+    let x = 8e153;
+    let report = certify_absde_twin_mc_error(&zero, &[x; 2], &[-x; 2]).unwrap();
+    assert_eq!(report.l2_error_squared, -x * x);
+    assert_eq!(report.l2_rmse, 0.0);
+    assert_eq!(report.standard_error, 0.0);
+    assert_eq!(report.conditional_noise_variance, 2.0 * x * x);
+
+    let tiny = f64::from_bits(2).sqrt();
+    let a = [0.0, tiny];
+    let b = [2e154, tiny];
+    let report = certify_absde_twin_mc_error(&zero, &a, &b).unwrap();
+    assert_eq!(report, certify_absde_twin_mc_error(&zero, &b, &a).unwrap());
+    assert_eq!(report.l2_error_squared, f64::from_bits(1));
+    assert_eq!(report.standard_error, f64::from_bits(1));
+    assert_eq!(report.conditional_noise_variance, 1e308);
+
+    for (g, y) in [(1.5e154, 0.0), (1e200, 0.0), (0.0, 1e200)] {
+        assert!(matches!(
+            certify_absde_twin_mc_error(&[g; 2], &[y; 2], &zero),
+            Err(AbsdeSimmXvaError::NonFiniteExposure(_))
+        ));
+    }
+}
+
 fn build_six_class_simm_fixture(
     tenors: &[f64],
     zero_rates: &[f64],

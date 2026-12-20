@@ -1719,6 +1719,11 @@ pub fn benchmark_cross_asset_cam_amc_exposure_cube_ordered(
         lin_sota_sum
     );
     assert!(
+        sota.berm_t0_se.is_finite() && sota.berm_t0_se >= 0.0,
+        "Suite 3 AMC invalid Bermudan standard error: {}",
+        sota.berm_t0_se
+    );
+    assert!(
         (sota.berm_t0 - base.berm_t0_exact).abs()
             <= (3.0 * sota.berm_t0_se).max(0.02 * base.berm_t0_exact.abs().max(1.0)),
         "Suite 3 AMC Bermudan t0 ({:.4}) deviates from exact LGM1F reference ({:.4}), se={:.4}",

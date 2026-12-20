@@ -291,7 +291,6 @@ pub(super) fn apply_two_factor_event_projection(
     let terms_before = conversion_terms_at(contract, Some(conversion_date), date.is_none());
     let ratio_after = terms_after.1;
     let diluted_ratio_after = diluted(ratio_after);
-    let ratio_before = terms_before.1;
     let current_conversion_price_after = terms_after.0;
     let current_conversion_price_before = terms_before.0;
     let conversion_ratio = diluted_ratio_after;
@@ -451,7 +450,7 @@ pub(super) fn apply_two_factor_event_projection(
                             )?;
                             if activation > 0.0 {
                                 let transformed = diluted(
-                                    ratio_before * (current_conversion_price_before / *price),
+                                    ratio_after * (current_conversion_price_after / *price),
                                 ) * spot_i;
                                 if transformed > value {
                                     let reset_val = smooth_max(value, transformed, 1e-5);
@@ -629,23 +628,7 @@ fn two_factor_core_price(
     )?;
     let diluted = |ratio: f64| diluted_conversion_ratio(ratio, config.dilution.as_ref());
     let terminal_date = contract.event_grid.dates.last().copied();
-    let terminal_cash = terminal_date
-        .map(|date| {
-            let cash: f64 = contract
-                .events_on(date)
-                .iter()
-                .filter_map(|event| match event.kind {
-                    EventKind::Coupon | EventKind::Redemption => Some(event.cash_amount),
-                    _ => None,
-                })
-                .sum();
-            if cash > 0.0 {
-                cash
-            } else {
-                contract.state.outstanding_principal
-            }
-        })
-        .unwrap_or(contract.state.outstanding_principal);
+    let terminal_cash = crate::resolve::terminal_cash(contract, terminal_date);
     let explicit_mandatory_conversion = terminal_date.is_some_and(|date| {
         contract
             .events_on(date)
@@ -658,17 +641,9 @@ fn two_factor_core_price(
         || mandatory_conversion;
     let terminal_base_ratio = conversion_terms_at(contract, terminal_date, true).1;
     let terminal_ratio = diluted(terminal_base_ratio);
-    let terminal_coupon = terminal_date
-        .map(|date| {
-            contract
-                .events_on(date)
-                .iter()
-                .filter_map(|event| {
-                    crate::resolve::is_common_due_cash(contract, event).then_some(event.cash_amount)
-                })
-                .sum::<f64>()
-        })
-        .unwrap_or(0.0);
+    let terminal_coupon = terminal_date.map_or(0.0, |date| {
+        crate::resolve::common_due_cash(contract, contract.events_on(date))
+    });
     let mut values = vec![vec![0.0; m]; nr];
     let mut bond_values = vec![vec![0.0; m]; nr];
     for r in 0..nr {

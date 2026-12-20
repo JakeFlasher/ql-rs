@@ -1,4 +1,6 @@
+use crate::DmlError;
 use nalgebra::{DMatrix, SymmetricEigen};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PcaDecomposition {
     pub eigenvalues: Vec<f64>,
@@ -7,92 +9,121 @@ pub struct PcaDecomposition {
     pub mean: Vec<f64>,
     pub dim: usize,
 }
-fn fit(mat: &[Vec<f64>], center: bool) -> PcaDecomposition {
+
+/// Decompose the population covariance (`center = true`) or the uncentered
+/// second moment. Eigenvectors are columns in descending eigenvalue order.
+pub fn try_fit_pca(mat: &[Vec<f64>], center: bool) -> Result<PcaDecomposition, DmlError> {
     let m = mat.len();
-    assert!(m > 0, "PCA requires at least one observation");
-    let d = mat[0].len();
-    assert!(d > 0, "PCA requires at least one feature");
-    assert!(
-        mat.iter()
-            .all(|row| row.len() == d && row.iter().all(|x| x.is_finite())),
-        "PCA observations must have equal finite dimensions"
-    );
-    // Scale before accumulating.  Summing values near `f64::MAX` can
-    // overflow even when their arithmetic mean is representable, and
-    // squaring the centred values can otherwise turn a finite input into an
-    // infinite covariance silently.
-    let max_abs = mat
-        .iter()
-        .flat_map(|row| row.iter())
-        .fold(0.0_f64, |a, &x| a.max(x.abs()));
-    let scale = if max_abs == 0.0 { 1.0 } else { max_abs };
-    let mean = if center {
-        (0..d)
-            .map(|j| {
-                let scaled_sum = mat.iter().map(|x| x[j] / scale).sum::<f64>() / m as f64;
-                let value = scaled_sum * scale;
-                assert!(value.is_finite(), "PCA mean overflow");
-                value
-            })
-            .collect::<Vec<_>>()
-    } else {
-        vec![0.; d]
-    };
-    let mut c: DMatrix<f64> = DMatrix::zeros(d, d);
+    let d = mat.first().map_or(0, Vec::len);
+    if d == 0 || d > (isize::MAX as usize / size_of::<f64>()).isqrt() {
+        return Err(DmlError::InvalidInput("invalid PCA dimensions".into()));
+    }
+    let mut scales = vec![0.0_f64; d];
     for row in mat {
-        for i in 0..d {
-            for j in i..d {
-                let di = (row[i] - mean[i]) / scale;
-                let dj = (row[j] - mean[j]) / scale;
-                c[(i, j)] += di * dj;
+        if row.len() != d || row.iter().any(|v| !v.is_finite()) {
+            return Err(DmlError::InvalidInput(
+                "PCA observations must have equal finite dimensions".into(),
+            ));
+        }
+        for (scale, value) in scales.iter_mut().zip(row) {
+            *scale = scale.max(value.abs());
+        }
+    }
+
+    // Keep the common scale when squared deviations fit. For extreme
+    // columns, subtract a local origin first to retain small variations.
+    let common = scales.iter().copied().fold(0.0, f64::max);
+    let mut origin = vec![0.0; d];
+    let mut mean = vec![0.0; d];
+    for j in 0..d {
+        if (common * common).is_normal()
+            && scales[j] / common >= f64::MIN_POSITIVE.sqrt() / f64::EPSILON
+        {
+            scales[j] = common;
+        } else if center {
+            origin[j] = mat[0][j];
+            scales[j] = mat
+                .iter()
+                .map(|x| (x[j] - origin[j]).abs())
+                .fold(0.0, f64::max);
+        }
+        if scales[j] == 0.0 {
+            scales[j] = 1.0;
+        }
+        if center {
+            let sum = mat
+                .iter()
+                .map(|x| (x[j] - origin[j]) / scales[j])
+                .sum::<f64>();
+            mean[j] = (sum / m as f64) * scales[j];
+        }
+    }
+
+    let mut c = DMatrix::<f64>::zeros(d, d);
+    let mut residual = vec![0.0; d];
+    for row in mat {
+        for j in 0..d {
+            residual[j] = (row[j] - origin[j] - mean[j]) / scales[j];
+            for i in 0..=j {
+                c[(i, j)] += residual[i] * residual[j];
             }
         }
     }
     let inv_m = 1.0 / m as f64;
     for i in 0..d {
+        mean[i] += origin[i];
+        if !mean[i].is_finite() {
+            return Err(DmlError::InvalidInput("PCA mean overflow".into()));
+        }
         for j in i..d {
-            c[(i, j)] *= inv_m;
-            // Apply the common scale after accumulation.  Keep exact zeros
-            // zero so a constant `[1e308, 1e308]` sample remains valid rather
-            // than becoming `0 * inf = NaN`.
-            if c[(i, j)] != 0.0 {
-                let magnitude = c[(i, j)].abs();
-                let max_scale = (f64::MAX / magnitude).sqrt();
-                assert!(scale <= max_scale, "PCA covariance overflow");
-                c[(i, j)] *= scale * scale;
+            let normalized = c[(i, j)] * inv_m;
+            let scale = scales[i] * scales[j];
+            let cov = if scale.is_normal() {
+                normalized * scale
+            } else {
+                normalized * scales[i].max(scales[j]) * scales[i].min(scales[j])
+            };
+            if !cov.is_finite() || (i == j && normalized > 0.0 && cov == 0.0) {
+                return Err(DmlError::InvalidInput(
+                    "unrepresentable PCA covariance".into(),
+                ));
             }
-            assert!(c[(i, j)].is_finite(), "PCA covariance is non-finite");
-            if j != i {
-                c[(j, i)] = c[(i, j)];
-            }
+            c[(i, j)] = cov;
+            c[(j, i)] = cov;
         }
     }
     let e = SymmetricEigen::new(c);
-    assert!(
-        e.eigenvalues.iter().all(|x| x.is_finite()) && e.eigenvectors.iter().all(|x| x.is_finite()),
-        "PCA eigendecomposition is non-finite"
-    );
+    if e.eigenvalues
+        .iter()
+        .chain(e.eigenvectors.iter())
+        .any(|x| !x.is_finite())
+    {
+        return Err(DmlError::InvalidInput(
+            "non-finite PCA eigendecomposition".into(),
+        ));
+    }
     let mut ix: Vec<usize> = (0..d).collect();
     ix.sort_by(|&i, &j| e.eigenvalues[j].total_cmp(&e.eigenvalues[i]));
     let vals = ix.iter().map(|&i| e.eigenvalues[i].max(0.)).collect();
     let vecs = (0..d)
         .map(|r| ix.iter().map(|&i| e.eigenvectors[(r, i)]).collect())
         .collect();
-    PcaDecomposition {
+    Ok(PcaDecomposition {
         eigenvalues: vals,
         eigenvectors: vecs,
         mean,
         dim: d,
-    }
+    })
 }
+
 pub fn fit_classical_pca(states: &[Vec<f64>]) -> PcaDecomposition {
-    fit(states, true)
+    try_fit_pca(states, true).expect("invalid centered PCA input")
 }
 pub fn fit_differential_pca_non_central(z: &[Vec<f64>]) -> PcaDecomposition {
-    fit(z, false)
+    try_fit_pca(z, false).expect("invalid non-central PCA input")
 }
 pub fn fit_differential_pca_central(z: &[Vec<f64>]) -> PcaDecomposition {
-    fit(z, true)
+    fit_classical_pca(z)
 }
 impl PcaDecomposition {
     pub fn encode(&self, x: &[f64], p: usize) -> Vec<f64> {
@@ -125,10 +156,13 @@ impl PcaDecomposition {
     }
     pub fn explained_ratio(&self, p: usize) -> f64 {
         let total: f64 = self.eigenvalues.iter().sum();
-        if total == 0. {
-            0.
-        } else {
+        if total == 0.0 {
+            0.0
+        } else if total.is_finite() {
             self.eigenvalues.iter().take(p).sum::<f64>() / total
+        } else {
+            let scaled = self.eigenvalues.iter().map(|&v| v / self.eigenvalues[0]);
+            scaled.clone().take(p).sum::<f64>() / scaled.sum::<f64>()
         }
     }
 }

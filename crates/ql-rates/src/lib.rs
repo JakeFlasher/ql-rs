@@ -162,3 +162,11 @@ pub use average_ois_and_bma::*;
 
 pub mod knockout_swap_and_rate_digital;
 pub use knockout_swap_and_rate_digital::*;
+
+mod jet;
+
+pub mod sv_cheyette_swaption_cms;
+pub use sv_cheyette_swaption_cms::*;
+
+pub mod rfr_spike_hike;
+pub use rfr_spike_hike::*;

@@ -1,7 +1,8 @@
 use ql_ad::{Dual2, Real};
 use ql_curves::{Compounding::*, InterestRate};
 use ql_instruments::{
-    YieldCashflow, YieldCashflowError, YieldCouponDates, try_cashflows_npv_at_yield as price,
+    CashflowAnalyticsError, YieldCashflow, YieldCashflowError, YieldCouponDates, basis_point_value,
+    try_cashflows_npv_at_yield as price, yield_value_basis_point,
 };
 use ql_time::{Date, DayCounter, Frequency::Semiannual, Thirty360Convention};
 
@@ -76,6 +77,16 @@ fn npv_and_two_yield_derivatives_match_quantlib() {
         close(result.val, pv);
         close(result.d1[0], dy);
         close(result.d2[0][0], d2y);
+        close(
+            basis_point_value(&flows, &y, npv, npv, false).unwrap().val,
+            dy * 1e-4 + d2y * 0.5e-8,
+        );
+        close(
+            yield_value_basis_point(&flows, &y, npv, npv, false)
+                .unwrap()
+                .val,
+            0.01 / dy,
+        );
     }
 }
 
@@ -176,6 +187,173 @@ fn including_a_payment_today_consumes_the_first_hybrid_interval() {
         price(&flows, &y, settle, settle, false).unwrap(),
         100. / 1.025,
     );
+}
+
+#[test]
+fn hybrid_yield_checks_periodic_compounding_only_on_periodic_steps() {
+    let settle = d(2024, 1, 1);
+    let flow = |days| YieldCashflow {
+        payment_date: settle.add_days(days),
+        amount: 100.,
+        coupon: None,
+    };
+    for comp in [
+        SimpleThenCompounded(Semiannual),
+        CompoundedThenSimple(Semiannual),
+    ] {
+        let y = InterestRate::try_new(-3., DayCounter::Act360, comp).unwrap();
+        // A single simple quarter has a positive base of 0.25, despite a negative periodic base.
+        let flows = [flow(90)];
+        close(price(&flows, &y, settle, settle, false).unwrap(), 400.);
+        close(
+            basis_point_value(&flows, &y, settle, settle, false).unwrap(),
+            -400. * 1e-4 + 400. * 1e-8,
+        );
+        close(
+            yield_value_basis_point(&flows, &y, settle, settle, false).unwrap(),
+            -0.01 / 400.,
+        );
+        assert!(matches!(
+            basis_point_value(&[flow(90), flow(180)], &y, settle, settle, false),
+            Err(CashflowAnalyticsError::Rate(
+                ql_curves::InterestRateError::InvalidFactor
+            ))
+        ));
+    }
+}
+
+#[test]
+fn z_spread_requires_a_unique_root_at_the_reporting_date() {
+    use ql_curves::{DiscountCurve, FlatForwardCurve, SwapValuationDates};
+    use ql_instruments::{cashflows_npv_with_z_spread, solve_z_spread};
+
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.0);
+    let dates = SwapValuationDates {
+        npv_date: Date::from_days(360),
+        ..SwapValuationDates::at(Date::EPOCH)
+    };
+    let flows = [180, 540].map(|day| YieldCashflow {
+        payment_date: Date::from_days(day),
+        amount: 100.0,
+        coupon: None,
+    });
+    let dc = &DayCounter::Act360;
+    for (comp, z1, z2) in [
+        (Continuous, -0.5, 0.5),
+        (Simple, 0.1, -0.1 / 1.2),
+        (Compounded(Semiannual), 0.1, -0.1 / 1.05),
+    ] {
+        let pv = |leg: &[YieldCashflow], z| {
+            cashflows_npv_with_z_spread(leg, &curve, dc, z, comp, dates).unwrap()
+        };
+        close(pv(&flows, z1), pv(&flows, z2));
+        for z in [z1, z2] {
+            let solve =
+                |leg: &[YieldCashflow]| solve_z_spread(leg, pv(leg, z), &curve, dc, comp, dates);
+            assert_eq!(solve(&flows), Err(CashflowAnalyticsError::NoZSpread));
+            for leg in [&flows[..1], &flows[1..]] {
+                assert!((solve(leg).unwrap() - z).abs() < 1e-14);
+            }
+        }
+    }
+
+    // At -60% the simple PV exceeds the limit at positive infinity.
+    let target = cashflows_npv_with_z_spread(&flows, &curve, dc, -0.6, Simple, dates).unwrap();
+    close(
+        solve_z_spread(&flows, target, &curve, dc, Simple, dates).unwrap(),
+        -0.6,
+    );
+
+    // The second roots, -4/9 and -4/3, fall below the later knot's
+    // respective bounds of -1/32 and -1.
+    let bounded = DiscountCurve::new(Date::EPOCH, vec![1.5, 2.], vec![1., 16.]);
+    for comp in [Simple, Compounded(Semiannual)] {
+        let pv = cashflows_npv_with_z_spread(&flows, &bounded, dc, 4., comp, dates).unwrap();
+        close(
+            solve_z_spread(&flows, pv, &bounded, dc, comp, dates).unwrap(),
+            4.,
+        );
+    }
+
+    // With x = 1 + z/2, PV is 100 (x + x²/(x+0.01)³). The late payment
+    // peaks at x = 0.02 and creates two extra crossings for a quote of 300.
+    let rising = DiscountCurve::new(Date::EPOCH, vec![1., 1.5], vec![1., 1.01_f64.powi(-3)]);
+    let comp = Compounded(Semiannual);
+    let pv = |z| cashflows_npv_with_z_spread(&flows, &rising, dc, z, comp, dates).unwrap();
+    let solve = |quote| solve_z_spread(&flows, quote, &rising, dc, comp, dates);
+    assert!(pv(-1.99998) < 300. && pv(-1.96) > 300. && pv(0.) < 300. && pv(8.) > 300.);
+    assert_eq!(solve(300.), Err(CashflowAnalyticsError::NoZSpread));
+    close(solve(pv(30.)).unwrap(), 30.);
+}
+
+#[test]
+fn z_spread_and_yield_round_trip_adjacent_to_simple_and_periodic_poles() {
+    use ql_curves::{FlatForwardCurve, SwapValuationDates};
+    use ql_instruments::{
+        DatedBondPrice::Dirty, DatedFixedBond, DatedPrincipal, cashflows_npv_with_z_spread,
+        solve_z_spread,
+    };
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.0);
+    let dates = SwapValuationDates::at(Date::EPOCH);
+    let flows = [YieldCashflow {
+        payment_date: Date::from_days(360),
+        amount: 100.0,
+        coupon: None,
+    }];
+    let bond = DatedFixedBond::try_new(
+        Date::EPOCH,
+        vec![],
+        vec![DatedPrincipal {
+            payment_date: flows[0].payment_date,
+            face_repaid: 100.,
+            amount: 100.,
+        }],
+    )
+    .unwrap();
+    for (comp, pole) in [(Simple, -1.0_f64), (Compounded(Semiannual), -2.0)] {
+        let sixth = f64::from_bits(pole.to_bits() - 6);
+        for z in [pole.next_up(), sixth, pole + 1e-14, pole + 1e-10] {
+            let pv =
+                cashflows_npv_with_z_spread(&flows, &curve, &DayCounter::Act360, z, comp, dates)
+                    .unwrap();
+            assert_eq!(
+                solve_z_spread(&flows, pv, &curve, &DayCounter::Act360, comp, dates),
+                Ok(z)
+            );
+            let rate = InterestRate::try_new(z, DayCounter::Act360, comp).unwrap();
+            let price = bond
+                .price_at_yield(Date::EPOCH, &rate)
+                .unwrap()
+                .dirty_per_100;
+            assert_eq!(
+                bond.yield_from_price(Date::EPOCH, Dirty(price), DayCounter::Act360, comp),
+                Ok(z)
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_z_spread_solve_discards_curve_validation_tape_nodes() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_curves::{DiscountCurve, SwapValuationDates};
+    let guard = TapeScope::guard();
+    let pillar = TapeScope::with_active(|t| t.input(0.94));
+    let curve = DiscountCurve::new(Date::EPOCH, vec![1.], vec![pillar]);
+    let before = TapeScope::with_active(|t| t.len());
+    for comp in [Simple, Compounded(Semiannual)] {
+        let result = ql_instruments::solve_z_spread(
+            &[],
+            TapeVar::from_f64(100.),
+            &curve,
+            &DayCounter::Act365Fixed,
+            comp,
+            SwapValuationDates::at(Date::EPOCH),
+        );
+        assert!(matches!(result, Err(CashflowAnalyticsError::NoZSpread)));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    }
+    let _ = guard.stop();
 }
 
 #[test]

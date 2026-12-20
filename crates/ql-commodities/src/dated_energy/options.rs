@@ -4,8 +4,8 @@
 
 use super::{
     EnergyError, EnergyFxQuery, EnergyFxTiming, EnergyFxUse, EnergyIndex, EnergyLegMarket,
-    EnergyObservation, EnergyPriceDomain, EnergyPriceSource, StandardCommodityUnit, convert_price,
-    exchange_rate, market::label,
+    EnergyObservation, EnergyPriceSource, StandardCommodityUnit, convert_price, exchange_rate,
+    market::label, normalize_observations,
 };
 use ql_ad::{Real, TapeScope};
 use ql_curves::{CashflowDiscount, SwapValuationDates};
@@ -281,49 +281,6 @@ pub struct DatedEnergyApoPeriod<T: Real = f64> {
     pub option_type: OptionType,
 }
 
-impl<T: Real> DatedEnergyApoPeriod<T> {
-    fn normalize_and_validate(&mut self) -> Result<(), EnergyError> {
-        if self.start > self.end
-            || self.payment_date < self.end
-            || !self.quantity.is_finite()
-            || self.quantity <= 0.0
-            || !label(&self.strike.currency)
-            || !self.strike.amount.all_lanes_finite()
-            || self.observations.is_empty()
-            || self
-                .observations
-                .windows(2)
-                .any(|w| w[0].delivery_date >= w[1].delivery_date)
-            || self.observations.iter().any(|o| {
-                o.delivery_date < self.start
-                    || o.delivery_date > self.end
-                    || o.fixing_date > self.payment_date
-                    || !o.weight.is_finite()
-                    || o.weight < 0.0
-            })
-        {
-            return Err(EnergyError::InvalidTerms);
-        }
-        let max_w = self
-            .observations
-            .iter()
-            .map(|o| o.weight)
-            .fold(0.0_f64, f64::max);
-        if max_w == 0.0 {
-            return Err(EnergyError::InvalidTerms);
-        }
-        let sum_w: f64 = self.observations.iter().map(|o| o.weight / max_w).sum();
-        for o in &mut self.observations {
-            let w = (o.weight / max_w) / sum_w;
-            if w == 0.0 && o.weight > 0.0 {
-                return Err(EnergyError::InvalidValue);
-            }
-            o.weight = w;
-        }
-        Ok(())
-    }
-}
-
 /// Per-period valuation details of [`DatedEnergyAveragePriceOption`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct DatedEnergyApoPeriodValue<T: Real = f64> {
@@ -386,7 +343,15 @@ impl<T: Real> DatedEnergyAveragePriceOption<T> {
             return Err(EnergyError::InvalidTerms);
         }
         for p in &mut periods {
-            p.normalize_and_validate()?;
+            if p.start > p.end
+                || !p.quantity.is_finite()
+                || p.quantity <= 0.0
+                || !label(&p.strike.currency)
+                || !p.strike.amount.all_lanes_finite()
+            {
+                return Err(EnergyError::InvalidTerms);
+            }
+            normalize_observations(p.start, p.end, p.payment_date, &mut p.observations)?;
             physical_bridge.price_factor_in(index.unit().into(), p.quantity_unit)?;
             if let Some(b) = &basis {
                 physical_bridge.price_factor_in(b.unit, p.quantity_unit)?;
@@ -434,10 +399,6 @@ impl<T: Real> DatedEnergyAveragePriceOption<T> {
                 return Err(EnergyError::InvalidTerms);
             }
             let (beta, is_normal) = model.validate()?;
-            if !is_normal && self.index.domain() == EnergyPriceDomain::Signed {
-                // Signed domain is still permitted if every resolved future forward is strictly > 0;
-                // checked per observation below.
-            }
             let disc = CashflowDiscount::new(
                 leg_market.discount,
                 leg_market.discount_clock,
@@ -466,11 +427,8 @@ impl<T: Real> DatedEnergyAveragePriceOption<T> {
                 let strike_unit_factor = self
                     .strike_bridge
                     .price_factor_in(p.strike.unit, p.quantity_unit)?;
-                let (strike_fx_date, strike_fx_use) = match self.price_fx {
-                    EnergyFxTiming::Valuation => (as_of, EnergyFxUse::Valuation),
-                    EnergyFxTiming::Fixing => (p.end, EnergyFxUse::Fixing),
-                    EnergyFxTiming::Payment => (p.payment_date, EnergyFxUse::Payment),
-                };
+                let (strike_fx_date, strike_fx_use) =
+                    self.price_fx.resolve(as_of, p.end, p.payment_date);
                 let strike_fx = rate(
                     &p.strike.currency,
                     &self.payment_currency,
@@ -490,11 +448,8 @@ impl<T: Real> DatedEnergyAveragePriceOption<T> {
                     if o.weight == 0.0 {
                         continue;
                     }
-                    let (fx_date, fx_use) = match self.price_fx {
-                        EnergyFxTiming::Valuation => (as_of, EnergyFxUse::Valuation),
-                        EnergyFxTiming::Fixing => (o.fixing_date, EnergyFxUse::Fixing),
-                        EnergyFxTiming::Payment => (p.payment_date, EnergyFxUse::Payment),
-                    };
+                    let (fx_date, fx_use) =
+                        self.price_fx.resolve(as_of, o.fixing_date, p.payment_date);
                     let (raw_px, src) = idx_mkt.price(&self.index, o.fixing_date, as_of)?;
                     let ex = rate(
                         self.index.currency(),
@@ -630,10 +585,7 @@ fn black_undiscounted<T: Real>(option_type: OptionType, forward: T, strike: T, s
     if std_dev.val() <= 1e-15 {
         return vanilla_intrinsic(option_type, forward - strike);
     }
-    let cp = if option_type.is_call() { 1.0 } else { -1.0 };
-    let d1 = (forward / strike).ln() / std_dev + std_dev * 0.5;
-    let d2 = d1 - std_dev;
-    (forward * (d1 * cp).norm_cdf() - strike * (d2 * cp).norm_cdf()) * cp
+    ql_vol::black76_undiscounted(forward, strike, std_dev, T::one(), option_type.is_call())
 }
 
 #[inline]
@@ -848,59 +800,15 @@ pub fn bjerksund_stensland_spread_option<T: Real>(
     t2: f64,
     option_type: OptionType,
 ) -> Result<T, EnergyError> {
-    TapeScope::rollback_on_err(|| {
-        if ![f1, f2, strike, vol1, vol2, rho, discount_factor]
-            .iter()
-            .all(|x| x.all_lanes_finite())
-            || f1.val() <= 0.0
-            || f2.val() <= 0.0
-            || vol1.val() < 0.0
-            || vol2.val() < 0.0
-            || rho.val().abs() > 1.0
-            || discount_factor.val() <= 0.0
-            || !t1.is_finite()
-            || !t2.is_finite()
-            || t1 < 0.0
-            || t2 < 0.0
-        {
-            return Err(EnergyError::InvalidTerms);
-        }
-
-        // Exact swap symmetry when `strike < 0`:
-        // max(cp * (S1 - S2 - K), 0) == max((-cp) * (S2 - S1 - (-K)), 0), keeping b = g2 / (g2 + k) in (0, 1].
-        let (g1, g2, k, v1, v2, tau1, tau2, opt) = if strike.val() < 0.0 {
-            let flipped = match option_type {
-                OptionType::Call => OptionType::Put,
-                OptionType::Put => OptionType::Call,
-            };
-            (f2, f1, -strike, vol2, vol1, t2, t1, flipped)
-        } else {
-            (f1, f2, strike, vol1, vol2, t1, t2, option_type)
-        };
-
-        let var1 = v1 * v1 * tau1;
-        let var2 = v2 * v2 * tau2;
-        let cov12 = rho * v1 * v2 * tau1.min(tau2);
-        let a = g2 + k;
-        let b = g2 / a;
-        let stdev_sq = (var1 + b * b * var2 - b * cov12 * 2.0).max_val(T::zero());
-        if stdev_sq.val() <= 1e-28 {
-            return Ok(discount_factor * vanilla_intrinsic(opt, g1 - g2 - k));
-        }
-        let stdev = stdev_sq.sqrt();
-        let lfa = (g1 / a).ln();
-        let d1 = (lfa + var1 * 0.5 + b * b * var2 * 0.5 - b * cov12) / stdev;
-        let d2 = (lfa - var1 * 0.5 + var2 * b * (b * 0.5 - 1.0) + cov12) / stdev;
-        let d3 = (lfa - var1 * 0.5 + b * b * var2 * 0.5) / stdev;
-        let cp = if opt.is_call() { 1.0 } else { -1.0 };
-        let val = discount_factor
-            * (g1 * (d1 * cp).norm_cdf() - g2 * (d2 * cp).norm_cdf() - k * (d3 * cp).norm_cdf())
-            * cp;
-        if !val.all_lanes_finite() {
-            return Err(EnergyError::InvalidValue);
-        }
-        Ok(val)
-    })
+    price_two_leg_spread(
+        EnergySpreadOptionModel::BjerksundStensland,
+        (f1, vol1, t1),
+        (f2, vol2, t2),
+        strike,
+        rho,
+        discount_factor,
+        option_type,
+    )
 }
 
 /// Checked standalone Kirk (1995) spread option formula matching `QuantLib::KirkEngine`
@@ -918,44 +826,15 @@ pub fn kirk_spread_option_dated<T: Real>(
     t2: f64,
     option_type: OptionType,
 ) -> Result<T, EnergyError> {
-    TapeScope::rollback_on_err(|| {
-        if ![f1, f2, strike, vol1, vol2, rho, discount_factor]
-            .iter()
-            .all(|x| x.all_lanes_finite())
-            || f1.val() <= 0.0
-            || f2.val() <= 0.0
-            || vol1.val() < 0.0
-            || vol2.val() < 0.0
-            || rho.val().abs() > 1.0
-            || discount_factor.val() <= 0.0
-            || !t1.is_finite()
-            || !t2.is_finite()
-            || t1 < 0.0
-            || t2 < 0.0
-        {
-            return Err(EnergyError::InvalidTerms);
-        }
-        let (g1, g2, k, v1, v2, tau1, tau2, opt) = if strike.val() < 0.0 {
-            let flipped = match option_type {
-                OptionType::Call => OptionType::Put,
-                OptionType::Put => OptionType::Call,
-            };
-            (f2, f1, -strike, vol2, vol1, t2, t1, flipped)
-        } else {
-            (f1, f2, strike, vol1, vol2, t1, t2, option_type)
-        };
-        let var1 = v1 * v1 * tau1;
-        let var2 = v2 * v2 * tau2;
-        let cov12 = rho * v1 * v2 * tau1.min(tau2);
-        let a = g2 + k;
-        let b = g2 / a;
-        let stdev_sq = (var1 + b * b * var2 - b * cov12 * 2.0).max_val(T::zero());
-        let val = discount_factor * black_undiscounted(opt, g1, a, stdev_sq.sqrt());
-        if !val.all_lanes_finite() {
-            return Err(EnergyError::InvalidValue);
-        }
-        Ok(val)
-    })
+    price_two_leg_spread(
+        EnergySpreadOptionModel::Kirk,
+        (f1, vol1, t1),
+        (f2, vol2, t2),
+        strike,
+        rho,
+        discount_factor,
+        option_type,
+    )
 }
 
 /// Checked standalone Bachelier Gaussian spread option formula for `max(±(F1 - F2 - K), 0)`.
@@ -972,22 +851,36 @@ pub fn bachelier_spread_option<T: Real>(
     t2: f64,
     option_type: OptionType,
 ) -> Result<T, EnergyError> {
+    price_two_leg_spread(
+        EnergySpreadOptionModel::Bachelier,
+        (f1, normal_vol1, t1),
+        (f2, normal_vol2, t2),
+        strike,
+        rho,
+        discount_factor,
+        option_type,
+    )
+}
+
+fn price_two_leg_spread<T: Real>(
+    model: EnergySpreadOptionModel,
+    (f1, vol1, t1): (T, T, f64),
+    (f2, vol2, t2): (T, T, f64),
+    strike: T,
+    rho: T,
+    df: T,
+    opt: OptionType,
+) -> Result<T, EnergyError> {
     TapeScope::rollback_on_err(|| {
-        if ![
-            f1,
-            f2,
-            strike,
-            normal_vol1,
-            normal_vol2,
-            rho,
-            discount_factor,
-        ]
-        .iter()
-        .all(|x| x.all_lanes_finite())
-            || normal_vol1.val() < 0.0
-            || normal_vol2.val() < 0.0
+        let normal = model == EnergySpreadOptionModel::Bachelier;
+        if ![f1, f2, strike, vol1, vol2, rho, df]
+            .iter()
+            .all(|x| x.all_lanes_finite())
+            || (!normal && (f1.val() <= 0.0 || f2.val() <= 0.0))
+            || vol1.val() < 0.0
+            || vol2.val() < 0.0
             || rho.val().abs() > 1.0
-            || discount_factor.val() <= 0.0
+            || df.val() <= 0.0
             || !t1.is_finite()
             || !t2.is_finite()
             || t1 < 0.0
@@ -995,16 +888,106 @@ pub fn bachelier_spread_option<T: Real>(
         {
             return Err(EnergyError::InvalidTerms);
         }
-        let var = (normal_vol1 * normal_vol1 * t1 + normal_vol2 * normal_vol2 * t2
-            - rho * normal_vol1 * normal_vol2 * (2.0 * t1.min(t2)))
-        .max_val(T::zero());
-        let val =
-            discount_factor * bachelier_undiscounted(option_type, f1 - f2, strike, var.sqrt());
-        if !val.all_lanes_finite() {
-            return Err(EnergyError::InvalidValue);
-        }
-        Ok(val)
+        let value = df
+            * if normal {
+                bachelier_undiscounted(
+                    opt,
+                    f1 - f2,
+                    strike,
+                    two_leg_std_dev(vol1, vol2, t1, t2, rho)?,
+                )
+            } else {
+                lognormal_spread_undiscounted(
+                    model,
+                    [f1, f2],
+                    [vol1, vol2],
+                    [t1, t2],
+                    rho,
+                    strike,
+                    opt,
+                )?
+            };
+        value
+            .all_lanes_finite()
+            .then_some(value)
+            .ok_or(EnergyError::InvalidValue)
     })
+}
+
+fn flipped(opt: OptionType) -> OptionType {
+    match opt {
+        OptionType::Call => OptionType::Put,
+        OptionType::Put => OptionType::Call,
+    }
+}
+
+fn spread_std_dev<T: Real>(variance: T) -> Result<T, EnergyError> {
+    if !variance.all_lanes_finite() {
+        return Err(EnergyError::InvalidValue);
+    }
+    // A perfect hedge has zero variance. Avoid the singular AD derivative of sqrt(0).
+    Ok(if variance.val() <= 0.0 {
+        T::zero()
+    } else {
+        variance.sqrt()
+    })
+}
+
+fn two_leg_std_dev<T: Real>(v1: T, v2: T, t1: f64, t2: f64, rho: T) -> Result<T, EnergyError> {
+    let common = t1.min(t2);
+    let gap = v1 - v2;
+    if t1 == t2 && rho.val() == 1.0 && !rho.has_nonzero_derivative_lanes() {
+        return Ok(if gap.val() == 0.0 {
+            T::zero()
+        } else {
+            gap.abs() * common.sqrt()
+        });
+    }
+    // On the shared fixing interval, square the difference before adding decorrelation risk.
+    spread_std_dev(
+        (gap * gap + (T::one() - rho) * v1 * v2 * 2.0) * common
+            + v1 * v1 * (t1 - common)
+            + v2 * v2 * (t2 - common),
+    )
+}
+
+fn lognormal_spread_undiscounted<T: Real>(
+    model: EnergySpreadOptionModel,
+    forwards: [T; 2],
+    vols: [T; 2],
+    times: [f64; 2],
+    rho: T,
+    strike: T,
+    opt: OptionType,
+) -> Result<T, EnergyError> {
+    // Swapping the legs for negative strikes keeps b in (0, 1].
+    let (i, j, k, opt) = if strike.val() < 0.0 {
+        (1, 0, -strike, flipped(opt))
+    } else {
+        (0, 1, strike, opt)
+    };
+    let (f1, f2) = (forwards[i], forwards[j]);
+    let (v1, v2) = (vols[i], vols[j]);
+    let (t1, t2) = (times[i], times[j]);
+    let a = f2 + k;
+    let b = f2 / a;
+    let sd = two_leg_std_dev(v1, b * v2, t1, t2, rho)?;
+    // Both models reduce to the exchange option for a fixed zero strike.
+    if model == EnergySpreadOptionModel::Kirk
+        || (k.val() == 0.0 && !k.has_nonzero_derivative_lanes())
+    {
+        return Ok(black_undiscounted(opt, f1, a, sd));
+    }
+    if sd.val() <= 1e-14 {
+        return Ok(vanilla_intrinsic(opt, f1 - f2 - k));
+    }
+    let log_m = (f1 / a).ln();
+    let shift = (rho * v1 * t1.min(t2) - b * v2 * t2) * v2 / sd;
+    let d1 = log_m / sd + sd * 0.5;
+    let d2 = d1 - sd + (T::one() - b) * shift;
+    let d3 = d2 - shift;
+    let cp = if opt.is_call() { 1.0 } else { -1.0 };
+    Ok((f1 * (d1 * cp).norm_cdf() - f2 * (d2 * cp).norm_cdf() - k * (d3 * cp).norm_cdf()) * cp)
 }
 
 /// Definition of one commodity leg in a [`DatedEnergySpreadStripOption`].
@@ -1081,17 +1064,7 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
             return Err(EnergyError::InvalidTerms);
         }
         strike_bridge.validate()?;
-        for l in &legs {
-            if !l.signed_weight.is_finite() || l.signed_weight == 0.0 {
-                return Err(EnergyError::InvalidTerms);
-            }
-            l.physical_bridge.validate()?;
-            if let Some(b) = &l.basis
-                && (!label(&b.currency) || !b.amount.all_lanes_finite())
-            {
-                return Err(EnergyError::InvalidTerms);
-            }
-        }
+        Self::validate_legs(&legs)?;
         for p in &periods {
             if p.leg_fixing_dates.len() != legs.len()
                 || p.leg_fixing_dates.iter().any(|&fd| fd > p.payment_date)
@@ -1118,6 +1091,21 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
             strike_fx,
             periods,
         })
+    }
+
+    fn validate_legs(legs: &[DatedSpreadLegSpec<T>]) -> Result<(), EnergyError> {
+        for leg in legs {
+            if !leg.signed_weight.is_finite() || leg.signed_weight == 0.0 {
+                return Err(EnergyError::InvalidTerms);
+            }
+            leg.physical_bridge.validate()?;
+            if let Some(b) = &leg.basis
+                && (!label(&b.currency) || !b.amount.all_lanes_finite())
+            {
+                return Err(EnergyError::InvalidTerms);
+            }
+        }
+        Ok(())
     }
 
     pub fn periods(&self) -> &[DatedSpreadStripPeriod<T>] {
@@ -1151,11 +1139,16 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
             if dates.settlement < as_of
                 || !label(report_currency)
                 || leg_markets.len() != self.legs.len()
+                || self
+                    .periods
+                    .iter()
+                    .any(|p| p.leg_fixing_dates.len() != self.legs.len())
                 || self.payment_currency != discount_currency
                 || !dates.valid(as_of, discount.reference_date())
             {
                 return Err(EnergyError::InvalidTerms);
             }
+            Self::validate_legs(&self.legs)?;
             let disc = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
             let is_normal = model == EnergySpreadOptionModel::Bachelier;
             let mut rate = |from: &str, to: &str, d: Date, purpose: EnergyFxUse| {
@@ -1175,11 +1168,9 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                 let strike_factor = self
                     .strike_bridge
                     .price_factor_in(p.strike.unit, p.quantity_unit)?;
-                let (sk_date, sk_use) = match self.strike_fx {
-                    EnergyFxTiming::Valuation => (as_of, EnergyFxUse::Valuation),
-                    EnergyFxTiming::Fixing => (p.delivery_date, EnergyFxUse::Fixing),
-                    EnergyFxTiming::Payment => (p.payment_date, EnergyFxUse::Payment),
-                };
+                let (sk_date, sk_use) =
+                    self.strike_fx
+                        .resolve(as_of, p.delivery_date, p.payment_date);
                 let sk_fx = rate(&p.strike.currency, &self.payment_currency, sk_date, sk_use)?;
                 let k_conv = convert_price(p.strike.amount, sk_fx, strike_factor);
 
@@ -1199,11 +1190,7 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                 for l_idx in 0..n_legs {
                     let leg = &self.legs[l_idx];
                     let fix_d = p.leg_fixing_dates[l_idx];
-                    let (fx_d, fx_u) = match leg.price_fx {
-                        EnergyFxTiming::Valuation => (as_of, EnergyFxUse::Valuation),
-                        EnergyFxTiming::Fixing => (fix_d, EnergyFxUse::Fixing),
-                        EnergyFxTiming::Payment => (p.payment_date, EnergyFxUse::Payment),
-                    };
+                    let (fx_d, fx_u) = leg.price_fx.resolve(as_of, fix_d, p.payment_date);
                     let u_fac = leg
                         .physical_bridge
                         .price_factor_in(leg.index.unit().into(), p.quantity_unit)?;
@@ -1246,7 +1233,10 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                             if !vol.all_lanes_finite() || vol.val() < 0.0 {
                                 return Err(EnergyError::InvalidTerms);
                             }
-                            if t_fix == 0.0 || vol.val() == 0.0 {
+                            if t_fix == 0.0
+                                || (vol.val() == 0.0
+                                    && (!is_normal || !vol.has_nonzero_derivative_lanes()))
+                            {
                                 realized_sum += w_val;
                             } else {
                                 live.push(LiveLeg {
@@ -1281,12 +1271,13 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                             df * black_undiscounted(p.option_type, l0.signed_val, k_rem, sd)
                         } else {
                             // Payoff max(cp * (-|X| - k_rem), 0) == max((-cp) * (|X| - (-k_rem)), 0)
-                            let flipped = match p.option_type {
-                                OptionType::Call => OptionType::Put,
-                                OptionType::Put => OptionType::Call,
-                            };
                             let sd = l0.vol * l0.t_fix.sqrt();
-                            df * black_undiscounted(flipped, -l0.signed_val, -k_rem, sd)
+                            df * black_undiscounted(
+                                flipped(p.option_type),
+                                -l0.signed_val,
+                                -k_rem,
+                                sd,
+                            )
                         }
                     }
                     2 => {
@@ -1313,60 +1304,31 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                                 l1.t_fix,
                                 p.option_type,
                             )?
+                        } else if (l0.signed_val.val() > 0.0) != (l1.signed_val.val() > 0.0) {
+                            let (pos, neg) = if l0.signed_val.val() > 0.0 {
+                                (l0, l1)
+                            } else {
+                                (l1, l0)
+                            };
+                            price_two_leg_spread(
+                                model,
+                                (pos.signed_val, pos.vol, pos.t_fix),
+                                (-neg.signed_val, neg.vol, neg.t_fix),
+                                k_rem,
+                                rho,
+                                df,
+                                p.option_type,
+                            )?
                         } else {
-                            // Standard spread has one positive and one negative leg (`+F_pos - F_neg - k_rem`).
-                            // If both have the same sign, aggregate via moment-matched 1-basket lognormal.
-                            match (l0.signed_val.val() > 0.0, l1.signed_val.val() > 0.0) {
-                                (true, false) => dispatch_2leg_lognormal(
-                                    model,
-                                    l0.signed_val,
-                                    -l1.signed_val,
-                                    k_rem,
-                                    l0.vol,
-                                    l1.vol,
-                                    rho,
-                                    df,
-                                    l0.t_fix,
-                                    l1.t_fix,
-                                    p.option_type,
-                                )?,
-                                (false, true) => dispatch_2leg_lognormal(
-                                    model,
-                                    l1.signed_val,
-                                    -l0.signed_val,
-                                    k_rem,
-                                    l1.vol,
-                                    l0.vol,
-                                    rho,
-                                    df,
-                                    l1.t_fix,
-                                    l0.t_fix,
-                                    p.option_type,
-                                )?,
-                                (same_pos, _) => {
-                                    let sign_b = if same_pos { 1.0 } else { -1.0 };
-                                    let a0 = l0.signed_val * sign_b;
-                                    let a1 = l1.signed_val * sign_b;
-                                    let m1_b = a0 + a1;
-                                    let v0 = l0.vol * l0.vol * l0.t_fix;
-                                    let v1 = l1.vol * l1.vol * l1.t_fix;
-                                    let c01 = rho * l0.vol * l1.vol * l0.t_fix.min(l1.t_fix);
-                                    let m2_b = a0 * a0 * v0.exp()
-                                        + a1 * a1 * v1.exp()
-                                        + a0 * a1 * c01.exp() * 2.0;
-                                    let sd_b = (m2_b / (m1_b * m1_b)).max_val(T::one()).ln().sqrt();
-                                    let (opt_b, k_b) = if same_pos {
-                                        (p.option_type, k_rem)
-                                    } else {
-                                        let fl = match p.option_type {
-                                            OptionType::Call => OptionType::Put,
-                                            OptionType::Put => OptionType::Call,
-                                        };
-                                        (fl, -k_rem)
-                                    };
-                                    df * black_undiscounted(opt_b, m1_b, k_b, sd_b)
-                                }
-                            }
+                            df * lognormal_basket_undiscounted(
+                                model,
+                                [l0.signed_val, l1.signed_val],
+                                [l0.vol, l1.vol],
+                                [l0.t_fix, l1.t_fix],
+                                [[T::one(), rho], [rho, T::one()]],
+                                k_rem,
+                                p.option_type,
+                            )?
                         }
                     }
                     3 => {
@@ -1385,46 +1347,38 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
                         {
                             return Err(EnergyError::InvalidTerms);
                         }
+                        let rmat = [
+                            [T::one(), r01, r02],
+                            [r01, T::one(), r12],
+                            [r02, r12, T::one()],
+                        ];
                         if is_normal {
                             let ls = [l0, l1, l2];
-                            let rmat = [
-                                [T::one(), r01, r02],
-                                [r01, T::one(), r12],
-                                [r02, r12, T::one()],
-                            ];
+                            // Form each covariance row's net exposure before the quadratic form.
+                            let loads = ls.map(|l| l.vol * self.legs[l.leg_idx].signed_weight);
                             let mut var = T::zero();
                             for i in 0..3 {
-                                let wi = self.legs[ls[i].leg_idx].signed_weight;
+                                let mut row = T::zero();
                                 for j in 0..3 {
-                                    let wj = self.legs[ls[j].leg_idx].signed_weight;
-                                    var += rmat[i][j]
-                                        * ls[i].vol
-                                        * ls[j].vol
-                                        * (wi * wj * ls[i].t_fix.min(ls[j].t_fix));
+                                    row += rmat[i][j] * loads[j] * ls[i].t_fix.min(ls[j].t_fix);
                                 }
+                                var += loads[i] * row;
                             }
                             let fwd = l0.signed_val + l1.signed_val + l2.signed_val;
                             df * bachelier_undiscounted(
                                 p.option_type,
                                 fwd,
                                 k_rem,
-                                var.max_val(T::zero()).sqrt(),
+                                spread_std_dev(var)?,
                             )
                         } else {
-                            // Partition into positive sub-basket P and negative sub-basket N (`P - N - k_rem`),
-                            // moment-match P and N + covariance, then apply Kirk or Bjerksund–Stensland!
-                            price_3leg_lognormal_basket(
+                            df * lognormal_basket_undiscounted(
                                 model,
                                 [l0.signed_val, l1.signed_val, l2.signed_val],
                                 [l0.vol, l1.vol, l2.vol],
                                 [l0.t_fix, l1.t_fix, l2.t_fix],
-                                [
-                                    [T::one(), r01, r02],
-                                    [r01, T::one(), r12],
-                                    [r02, r12, T::one()],
-                                ],
+                                rmat,
                                 k_rem,
-                                df,
                                 p.option_type,
                             )?
                         }
@@ -1470,118 +1424,86 @@ impl<T: Real> DatedEnergySpreadStripOption<T> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dispatch_2leg_lognormal<T: Real>(
+// Moment-match the positive and negative sub-baskets, preserving exact hedges.
+fn lognormal_basket_undiscounted<T: Real, const N: usize>(
     model: EnergySpreadOptionModel,
-    f1: T,
-    f2: T,
+    signed_vals: [T; N],
+    vols: [T; N],
+    times: [f64; N],
+    rhos: [[T; N]; N],
     k: T,
-    vol1: T,
-    vol2: T,
-    rho: T,
-    df: T,
-    t1: f64,
-    t2: f64,
     opt: OptionType,
 ) -> Result<T, EnergyError> {
-    match model {
-        EnergySpreadOptionModel::Kirk => {
-            kirk_spread_option_dated(f1, f2, k, vol1, vol2, rho, df, t1, t2, opt)
-        }
-        EnergySpreadOptionModel::BjerksundStensland => {
-            bjerksund_stensland_spread_option(f1, f2, k, vol1, vol2, rho, df, t1, t2, opt)
-        }
-        EnergySpreadOptionModel::Bachelier => unreachable!(),
+    let side = signed_vals.map(|v| usize::from(v.val() < 0.0));
+    let mut means = [T::zero(); 2];
+    for i in 0..N {
+        means[side[i]] += signed_vals[i].abs();
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn price_3leg_lognormal_basket<T: Real>(
-    model: EnergySpreadOptionModel,
-    signed_vals: [T; 3],
-    vols: [T; 3],
-    times: [f64; 3],
-    rhos: [[T; 3]; 3],
-    k: T,
-    df: T,
-    opt: OptionType,
-) -> Result<T, EnergyError> {
-    let mut pos_idx = Vec::new();
-    let mut neg_idx = Vec::new();
-    for (i, sv) in signed_vals.iter().enumerate() {
-        if sv.val() >= 0.0 {
-            pos_idx.push(i);
-        } else {
-            neg_idx.push(i);
+    let weights: [T; N] = std::array::from_fn(|i| signed_vals[i].abs() / means[side[i]]);
+    let log_cov = |p: usize, q: usize| {
+        if means[p].val() == 0.0 || means[q].val() == 0.0 {
+            return T::zero();
         }
-    }
-    if pos_idx.is_empty() || neg_idx.is_empty() {
-        let all_pos = neg_idx.is_empty();
-        let sign = if all_pos { 1.0 } else { -1.0 };
-        let a: [T; 3] = std::array::from_fn(|i| signed_vals[i] * sign);
-        let m1 = a[0] + a[1] + a[2];
-        let mut m2 = T::zero();
-        for i in 0..3 {
-            for j in 0..3 {
-                let c = rhos[i][j] * vols[i] * vols[j] * times[i].min(times[j]);
-                m2 += a[i] * a[j] * c.exp();
-            }
+        let pairs = (0..N)
+            .filter(|&i| side[i] == p)
+            .flat_map(|i| (0..N).filter(|&j| side[j] == q).map(move |j| (i, j)));
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut shift = f64::NEG_INFINITY;
+        for (i, j) in pairs.clone() {
+            let c = rhos[i][j].val() * vols[i].val() * vols[j].val() * times[i].min(times[j]);
+            lo = lo.min(c);
+            hi = hi.max(c);
+            shift = shift.max(c + weights[i].val().ln() + weights[j].val().ln());
         }
-        let sd = (m2 / (m1 * m1)).max_val(T::one()).ln().sqrt();
-        let (o_use, k_use) = if all_pos {
-            (opt, k)
-        } else {
-            let fl = match opt {
-                OptionType::Call => OptionType::Put,
-                OptionType::Put => OptionType::Call,
+        // Keep small covariance differences with expm1. For a wide range use log-sum-exp
+        // including both weights, since even a tiny leg can dominate the second moment.
+        let wide = hi - lo > 1.0;
+        let mut sum = T::zero();
+        for (i, j) in pairs {
+            let c = rhos[i][j] * vols[i] * vols[j] * times[i].min(times[j]);
+            sum += if wide {
+                (c + weights[i].ln() + weights[j].ln() - shift).exp()
+            } else {
+                weights[i] * weights[j] * (c - lo).exp_m1()
             };
-            (fl, -k)
-        };
-        return Ok(df * black_undiscounted(o_use, m1, k_use, sd));
-    }
-
-    // Moment-match positive sub-basket P and negative sub-basket N (where E[P] = f_p > 0, E[N] = f_n > 0).
-    let mut f_p = T::zero();
-    let mut m2_p = T::zero();
-    for &i in &pos_idx {
-        f_p += signed_vals[i];
-        for &j in &pos_idx {
-            let c = rhos[i][j] * vols[i] * vols[j] * times[i].min(times[j]);
-            m2_p += signed_vals[i] * signed_vals[j] * c.exp();
         }
-    }
-    let mut f_n = T::zero();
-    let mut m2_n = T::zero();
-    for &i in &neg_idx {
-        let ni = -signed_vals[i];
-        f_n += ni;
-        for &j in &neg_idx {
-            let nj = -signed_vals[j];
-            let c = rhos[i][j] * vols[i] * vols[j] * times[i].min(times[j]);
-            m2_n += ni * nj * c.exp();
+        if wide {
+            sum.ln() + shift
+        } else {
+            sum.ln_1p() + lo
         }
-    }
-    let mut m_pn = T::zero();
-    for &i in &pos_idx {
-        for &j in &neg_idx {
-            let nj = -signed_vals[j];
-            let c = rhos[i][j] * vols[i] * vols[j] * times[i].min(times[j]);
-            m_pn += signed_vals[i] * nj * c.exp();
-        }
-    }
-
-    let var_p = (m2_p / (f_p * f_p)).max_val(T::one()).ln();
-    let var_n = (m2_n / (f_n * f_n)).max_val(T::one()).ln();
-    let cov_pn = (m_pn / (f_p * f_n)).ln();
-    let sd_p = var_p.sqrt();
-    let sd_n = var_n.sqrt();
-    let denom = sd_p * sd_n;
-    let rho_eff = if denom.val() > 1e-15 {
-        (cov_pn / denom)
-            .max_val(T::from_f64(-0.999999))
-            .min_val(T::from_f64(0.999999))
-    } else {
-        T::zero()
     };
-    dispatch_2leg_lognormal(model, f_p, f_n, k, sd_p, sd_n, rho_eff, df, 1.0, 1.0, opt)
+
+    let [vp, vn] = [log_cov(0, 0), log_cov(1, 1)];
+    if means[1].val() == 0.0 {
+        return Ok(black_undiscounted(opt, means[0], k, spread_std_dev(vp)?));
+    }
+    if means[0].val() == 0.0 {
+        return Ok(black_undiscounted(
+            flipped(opt),
+            means[1],
+            -k,
+            spread_std_dev(vn)?,
+        ));
+    }
+
+    let cov = log_cov(0, 1);
+    let limit = spread_std_dev(vp * vn)?;
+    let rho = if limit.val() == 0.0 {
+        T::zero()
+    } else if cov.val().abs() > limit.val() {
+        T::from_f64(cov.val().signum())
+    } else {
+        cov / limit
+    };
+    lognormal_spread_undiscounted(
+        model,
+        means,
+        [spread_std_dev(vp)?, spread_std_dev(vn)?],
+        [1.0; 2],
+        rho,
+        k,
+        opt,
+    )
 }

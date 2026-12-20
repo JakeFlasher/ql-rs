@@ -1,5 +1,5 @@
 use super::{OvernightAveraging, OvernightCoupon, OvernightCouponError as E, OvernightMarket};
-use ql_ad::{Real, ScaledJetCoeff as Wide};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope};
 use ql_curves::YieldTermStructure;
 type Result<T> = std::result::Result<T, E>;
 
@@ -20,53 +20,55 @@ impl OvernightCoupon {
         &self,
         market: &OvernightMarket<'_, C>,
     ) -> Result<DailySpreadAccrual<T>> {
-        if market.history.index() != self.index.as_ref() {
-            return Err(ql_curves::RateIndexError::WrongHistory.into());
-        }
-        if self.convention.averaging != OvernightAveraging::Compounded
-            || !self.convention.daily_spread
-        {
-            return Err(E::InvalidConvention);
-        }
-        let mut resets = Vec::with_capacity(self.resets.len());
-        let mut last = None;
-        let mut lower = f64::NEG_INFINITY;
-        for r in &self.resets {
-            let d = r.observation.fixing_date;
-            let known =
-                self.index
-                    .historical_fixing(d, market.as_of, market.policy, market.history)?;
-            let rate = self.applied_fixing(d, known, market, &mut last)?;
-            lower = lower.max(factor_floor(
-                rate.val(),
-                if self.index.is_annual_effective() {
-                    1.
+        TapeScope::rollback_on_err(|| {
+            if market.history.index() != self.index.as_ref() {
+                return Err(ql_curves::RateIndexError::WrongHistory.into());
+            }
+            if self.convention.averaging != OvernightAveraging::Compounded
+                || !self.convention.daily_spread
+            {
+                return Err(E::InvalidConvention);
+            }
+            let mut resets = Vec::with_capacity(self.resets.len());
+            let mut last = None;
+            let mut lower = f64::NEG_INFINITY;
+            for r in &self.resets {
+                let d = r.observation.fixing_date;
+                let known =
+                    self.index
+                        .historical_fixing(d, market.as_of, market.policy, market.history)?;
+                let rate = self.applied_fixing(d, known, market, &mut last)?;
+                lower = lower.max(factor_floor(
+                    rate.val(),
+                    if self.index.is_annual_effective() {
+                        1.
+                    } else {
+                        r.weight
+                    },
+                ));
+                // Annual CDI stores business counts, so the full period's
+                // power has an exact integer numerator over 252.
+                let weight = if self.index.is_annual_effective() {
+                    f64::from(
+                        self.index
+                            .fixing_calendar()
+                            .business_days_between(r.weight_start, r.weight_end),
+                    )
                 } else {
                     r.weight
-                },
-            ));
-            // Annual CDI stores business counts, so the full period's
-            // power has an exact integer numerator over 252.
-            let weight = if self.index.is_annual_effective() {
-                f64::from(
-                    self.index
-                        .fixing_calendar()
-                        .business_days_between(r.weight_start, r.weight_end),
-                )
-            } else {
-                r.weight
-            };
-            resets.push((rate, weight));
-        }
-        let scale = self.accrual / self.compounding_fraction()?;
-        if !scale.is_finite() || scale <= 0. {
-            return Err(E::InvalidPeriod);
-        }
-        Ok(DailySpreadAccrual {
-            resets,
-            scale,
-            lower,
-            annual: self.index.is_annual_effective(),
+                };
+                resets.push((rate, weight));
+            }
+            let scale = self.accrual / self.compounding_fraction()?;
+            if !scale.is_finite() || scale <= 0. {
+                return Err(E::InvalidPeriod);
+            }
+            Ok(DailySpreadAccrual {
+                resets,
+                scale,
+                lower,
+                annual: self.index.is_annual_effective(),
+            })
         })
     }
 }
@@ -279,44 +281,48 @@ impl<T: Real> DailySpreadAccrual<T> {
     /// Cash and its first two partial derivatives with respect to the annual
     /// inside spread. Market/reset AD lanes remain active on all three.
     pub fn cash_jet(&self, s: T) -> Result<(T, T, T)> {
-        if !s.all_lanes_finite() {
-            return Err(E::InvalidValue);
-        }
-        if self.annual {
-            return super::annual::coupon_jet(&self.resets, s, self.scale);
-        }
-        let mut wide = Compound::new();
-        let scale = Wide::from_f64(self.scale);
-        let mut state = [T::from_f64(self.scale), T::zero(), T::zero()];
-        let mut exponent = 0;
-        for &(r, w) in &self.resets {
-            let f = wide.apply(r.val(), s.val(), w)?;
-            let e = factor_scale(f, f, w);
-            let weight = Wide::from_f64(w).scale_exp2(-e).to_f64();
-            let x = delta(r, s, weight) + f.scale_exp2(-e).to_f64();
+        TapeScope::rollback_on_err(|| {
+            if !s.all_lanes_finite() {
+                return Err(E::InvalidValue);
+            }
+            if self.annual {
+                return super::annual::coupon_jet(&self.resets, s, self.scale);
+            }
+            let mut wide = Compound::new();
+            let scale = Wide::from_f64(self.scale);
+            let mut state = [T::from_f64(self.scale), T::zero(), T::zero()];
+            let mut exponent = 0;
+            for &(r, w) in &self.resets {
+                let f = wide.apply(r.val(), s.val(), w)?;
+                let e = factor_scale(f, f, w);
+                let weight = Wide::from_f64(w).scale_exp2(-e).to_f64();
+                let x = delta(r, s, weight) + f.scale_exp2(-e).to_f64();
+                let [p, d, dd] = state;
+                state = [
+                    p * x,
+                    d.mul_add(x, p * weight),
+                    dd.mul_add(x, d * (2. * weight)),
+                ];
+                exponent += e;
+                state[0] = (state[0] - state[0].val())
+                    + product(wide.gross, scale).scale_exp2(-exponent).to_f64();
+                normalize(&mut state, &mut exponent);
+            }
+            let k = Wide::from_f64(1.).scale_exp2(exponent);
             let [p, d, dd] = state;
-            state = [
-                p * x,
-                d.mul_add(x, p * weight),
-                dd.mul_add(x, d * (2. * weight)),
-            ];
-            exponent += e;
-            state[0] = (state[0] - state[0].val())
-                + product(wide.gross, scale).scale_exp2(-exponent).to_f64();
-            normalize(&mut state, &mut exponent);
-        }
-        let k = Wide::from_f64(1.).scale_exp2(exponent);
-        let [p, d, dd] = state;
-        let cash = scaled(p - p.val(), k) + wide.cash(self.scale)?;
-        Ok((finite(cash)?, finite(scaled(d, k))?, finite(scaled(dd, k))?))
+            let cash = scaled(p - p.val(), k) + wide.cash(self.scale)?;
+            Ok((finite(cash)?, finite(scaled(d, k))?, finite(scaled(dd, k))?))
+        })
     }
 
     /// Exact finite change C(s+bump)−C(s), even when s+bump rounds to s.
     pub fn cash_change(&self, s: T, bump: f64) -> Result<T> {
-        if !s.all_lanes_finite() || !bump.is_finite() {
-            return Err(E::InvalidValue);
-        }
-        self.change(s, bump, |r| r, None)
+        TapeScope::rollback_on_err(|| {
+            if !s.all_lanes_finite() || !bump.is_finite() {
+                return Err(E::InvalidValue);
+            }
+            self.change(s, bump, |r| r, None)
+        })
     }
 
     /// Detached C(to)−C(from) without subtracting nearly equal coupons or
@@ -378,109 +384,115 @@ pub fn implied_daily_spread<T: Real>(
     periods: &[(T, DailySpreadAccrual<T>)],
     target: T,
 ) -> Result<Option<T>> {
-    if !target.all_lanes_finite()
-        || periods
+    match TapeScope::rollback_on_err(|| -> std::result::Result<T, Option<E>> {
+        if !target.all_lanes_finite()
+            || periods
+                .iter()
+                .any(|(w, _)| !w.all_lanes_finite() || w.val() <= 0.)
+        {
+            return Err(Some(E::InvalidValue));
+        }
+        if periods.is_empty() {
+            return Err(None);
+        }
+        let lower = periods
             .iter()
-            .any(|(w, _)| !w.all_lanes_finite() || w.val() <= 0.)
-    {
-        return Err(E::InvalidValue);
-    }
-    if periods.is_empty() {
-        return Ok(None);
-    }
-    let lower = periods
-        .iter()
-        .map(|(_, c)| c.lower_bound())
-        .fold(f64::NEG_INFINITY, f64::max);
-    let weights: Vec<_> = periods
-        .iter()
-        .map(|(w, c)| product(Wide::from_f64(w.val()), Wide::from_f64(c.scale)))
-        .collect();
-    let principal = weights.iter().copied().fold(Wide::ZERO, add);
-    let target_w = Wide::from_f64(target.val());
-    let gross_target = add(principal, target_w);
-    if gross_target.hi <= 0. {
-        return Ok(None);
-    }
-    // Near the loss of all principal, compare positive *gross* factors rather
-    // than two coupons whose net cash may both round to minus one.
-    let gross = add(principal.scale_exp2(-1), target_w).hi < 0.;
-    let exp = periods
-        .iter()
-        .map(|(w, _)| Wide::from_f64(w.val()).exp2)
-        .max()
-        .unwrap();
-    let residual = |s: f64| -> Option<Wide> {
-        if !s.is_finite() || s <= lower {
-            return None;
+            .map(|(_, c)| c.lower_bound())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let weights: Vec<_> = periods
+            .iter()
+            .map(|(w, c)| product(Wide::from_f64(w.val()), Wide::from_f64(c.scale)))
+            .collect();
+        let principal = weights.iter().copied().fold(Wide::ZERO, add);
+        let target_w = Wide::from_f64(target.val());
+        let gross_target = add(principal, target_w);
+        if gross_target.hi <= 0. {
+            return Err(None);
         }
-        let mut v = if gross { -gross_target } else { -target_w };
-        for ((_, c), &w) in periods.iter().zip(&weights) {
-            let p = c.compound_at(s).ok()?;
-            v = add(v, product(w, if gross { p.gross } else { p.gain() }));
-        }
-        Some(v.scale_exp2(-exp))
-    };
-    let eval = |s| {
-        residual(s).and_then(|v| {
-            let r = v.to_f64();
-            r.is_finite().then_some(if r == 0. && !v.is_zero() {
-                f64::from_bits(1).copysign(v.hi)
-            } else {
-                r
-            })
-        })
-    };
-    let first = lower.next_up();
-    let edge = eval(first);
-    if edge.is_some_and(|x| x > 0.) {
-        return Ok(None);
-    }
-    let anchor = if edge == Some(0.) || eval(0.).is_none() {
-        first
-    } else {
-        0.
-    };
-    let Some(initial) = eval(anchor) else {
-        return Ok(None);
-    };
-    let Ok(dx) =
-        ql_math::solve_monotone_spread_brent(initial, -initial.signum(), 190, (), |shift| {
-            Ok(eval(anchor + shift))
-        })
-    else {
-        return Ok(None);
-    };
-    let root = anchor + dx;
-    let norm = Wide::from_f64(1.).scale_exp2(-exp);
-    let mut f = -scaled(target, norm);
-    let mut slope = T::zero();
-    let mut curvature = 0.;
-    for (weight, c) in periods {
-        let Ok((v, a, b)) = c.cash_jet(T::from_f64(root)) else {
-            return Ok(None);
+        // Near the loss of all principal, compare positive *gross* factors rather
+        // than two coupons whose net cash may both round to minus one.
+        let gross = add(principal.scale_exp2(-1), target_w).hi < 0.;
+        let exp = periods
+            .iter()
+            .map(|(w, _)| Wide::from_f64(w.val()).exp2)
+            .max()
+            .unwrap();
+        let residual = |s: f64| -> Option<Wide> {
+            if !s.is_finite() || s <= lower {
+                return None;
+            }
+            let mut v = if gross { -gross_target } else { -target_w };
+            for ((_, c), &w) in periods.iter().zip(&weights) {
+                let p = c.compound_at(s).ok()?;
+                v = add(v, product(w, if gross { p.gross } else { p.gain() }));
+            }
+            Some(v.scale_exp2(-exp))
         };
-        let w = scaled(*weight, norm);
-        f = w.mul_add(v, f);
-        slope = w.mul_add(a, slope);
-        curvature = w.val().mul_add(b.val(), curvature);
+        let eval = |s| {
+            residual(s).and_then(|v| {
+                let r = v.to_f64();
+                r.is_finite().then_some(if r == 0. && !v.is_zero() {
+                    f64::from_bits(1).copysign(v.hi)
+                } else {
+                    r
+                })
+            })
+        };
+        let first = lower.next_up();
+        let edge = eval(first);
+        if edge.is_some_and(|x| x > 0.) {
+            return Err(None);
+        }
+        let anchor = if edge == Some(0.) || eval(0.).is_none() {
+            first
+        } else {
+            0.
+        };
+        let Some(initial) = eval(anchor) else {
+            return Err(None);
+        };
+        let Ok(dx) =
+            ql_math::solve_monotone_spread_brent(initial, -initial.signum(), 190, (), |shift| {
+                Ok(eval(anchor + shift))
+            })
+        else {
+            return Err(None);
+        };
+        let root = anchor + dx;
+        let norm = Wide::from_f64(1.).scale_exp2(-exp);
+        let mut f = -scaled(target, norm);
+        let mut slope = T::zero();
+        let mut curvature = 0.;
+        for (weight, c) in periods {
+            let Ok((v, a, b)) = c.cash_jet(T::from_f64(root)) else {
+                return Err(None);
+            };
+            let w = scaled(*weight, norm);
+            f = w.mul_add(v, f);
+            slope = w.mul_add(a, slope);
+            curvature = w.val().mul_add(b.val(), curvature);
+        }
+        let fx = slope.val();
+        if !(fx > 0. && fx.is_finite()) {
+            return Err(None);
+        }
+        let Some(r) = residual(root) else {
+            return Err(None);
+        };
+        let error = ((f - f.val()) + r.to_f64()) / fx;
+        if !error.all_lanes_finite() || error.val().abs() > 1e-11 * root.abs().max(1.) {
+            return Err(None);
+        }
+        // Lift the displacement from the solved spread. A huge absolute
+        // spread is not a singularity of the normalized local slope.
+        let lifted = ql_ad::try_ift_lift_1d(0., |_| error, slope / fx, curvature / fx)
+            .ok()
+            .map(|d| d + root)
+            .filter(|x| x.all_lanes_finite() && eval(x.val()).is_some());
+        lifted.ok_or(None)
+    }) {
+        Ok(x) => Ok(Some(x)),
+        Err(None) => Ok(None),
+        Err(Some(e)) => Err(e),
     }
-    let fx = slope.val();
-    if !(fx > 0. && fx.is_finite()) {
-        return Ok(None);
-    }
-    let Some(r) = residual(root) else {
-        return Ok(None);
-    };
-    let error = ((f - f.val()) + r.to_f64()) / fx;
-    if !error.all_lanes_finite() || error.val().abs() > 1e-11 * root.abs().max(1.) {
-        return Ok(None);
-    }
-    // Lift the displacement from the solved spread. A huge absolute
-    // spread is not a singularity of the normalized local slope.
-    let lifted = ql_ad::try_ift_lift_1d(0., |_| error, slope / fx, curvature / fx)
-        .ok()
-        .map(|d| d + root);
-
-    Ok(lifted.filter(|x| x.all_lanes_finite() && eval(x.val()).is_some()))
 }

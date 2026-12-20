@@ -4,13 +4,16 @@
 mod common;
 
 use nalgebra::{Cholesky, DMatrix, DVector};
-use ql_ad::{Dual, Dual2, Real};
+use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
 use ql_portfolio::{
-    HierarchicalMinimumVarianceSpec, HmvLinkage, MultiPeriodConvexAllocationSpec,
-    SchurAllocationError, SchurHrpSpec, ShrinkageMethod, SpectralShrinkageError,
-    SpectralShrinkageSpec, VecchiaKnotNcoSpec, estimate_optimal_hmv_gamma, loewner_spectral_vjp,
-    shrink_covariance_matrix, shrink_sample_covariance, solve_hierarchical_minimum_variance,
-    solve_multi_period_convex_allocation, solve_vecchia_knot_nco, try_hierarchical_risk_parity,
+    AllocationError, HierarchicalMinimumVarianceSpec, HmvLinkage, MultiAssetAlmgrenChrissSpec,
+    MultiPeriodConvexAllocationSpec, NestedClusteredOptimizationSpec, SchurAllocationError,
+    SchurHrpSpec, ShrinkageMethod, SpectralShrinkageError, SpectralShrinkageSpec,
+    VecchiaKnotNcoSpec, estimate_optimal_hmv_gamma, loewner_spectral_vjp,
+    loewner_spectral_vjp_with_spec, shrink_covariance_matrix, shrink_sample_covariance,
+    solve_hierarchical_minimum_variance, solve_multi_period_convex_allocation,
+    solve_vecchia_knot_nco, try_hierarchical_risk_parity, try_multi_asset_almgren_chriss_execution,
+    try_nested_clustered_optimization_weights, try_oas_and_nonlinear_shrinkage_covariance,
     try_schur_complementary_hrp,
 };
 
@@ -200,6 +203,23 @@ fn build_population_cov_and_sample(
     (pop_cov, returns)
 }
 
+fn stein_and_skl_loss(est: &[Vec<f64>], pop: &[Vec<f64>]) -> (f64, f64) {
+    let p = pop.len();
+    let dm_est = DMatrix::from_row_slice(p, p, &est.iter().flatten().copied().collect::<Vec<_>>());
+    let dm_pop = DMatrix::from_row_slice(p, p, &pop.iter().flatten().copied().collect::<Vec<_>>());
+    let chol_pop = Cholesky::new(dm_pop.clone()).expect("SPD pop");
+    let chol_est = Cholesky::new(dm_est.clone()).expect("SPD est");
+    let pop_inv_est = chol_pop.solve(&dm_est);
+    let est_inv_pop = chol_est.solve(&dm_pop);
+    let tr_pop_inv_est: f64 = (0..p).map(|i| pop_inv_est[(i, i)]).sum();
+    let tr_est_inv_pop: f64 = (0..p).map(|i| est_inv_pop[(i, i)]).sum();
+    let logdet_pop: f64 = 2.0 * (0..p).map(|i| chol_pop.l()[(i, i)].ln()).sum::<f64>();
+    let logdet_est: f64 = 2.0 * (0..p).map(|i| chol_est.l()[(i, i)].ln()).sum::<f64>();
+    let stein = (tr_pop_inv_est - (logdet_est - logdet_pop)) / (p as f64) - 1.0;
+    let skl = 0.5 * (tr_pop_inv_est + tr_est_inv_pop) / (p as f64) - 1.0;
+    (stein, skl)
+}
+
 fn assert_spd_and_inverse_pair(cov: &[Vec<f64>], prec: &[Vec<f64>], tol: f64) {
     let p = cov.len();
     let flat_c: Vec<f64> = cov.iter().flatten().copied().collect();
@@ -299,60 +319,67 @@ fn spectral_shrinkage_regular_and_singular_regimes_invariants() {
     let mut loss_sample_sing = 0.0;
     let mut loss_lin_sing = 0.0;
     let mut loss_qis_sing = 0.0;
+    let mut loss_lis_sing = 0.0;
+    let mut loss_gis_sing = 0.0;
     let mut loss_ans_sing = 0.0;
+    let mut stein_lin_sing = 0.0;
+    let mut stein_lis_sing = 0.0;
+    let mut skl_lin_sing = 0.0;
+    let mut skl_gis_sing = 0.0;
 
-    for t in 0..trials {
+    for _ in 0..trials {
         let (pop_cov, returns) = build_population_cov_and_sample(p_sing, n_sing, &mut rng);
         let sample_cov = sample_covariance_f64(&returns);
         let lin_cov = linear_identity_shrinkage(&returns);
         let tr_sample: f64 = (0..p_sing).map(|i| sample_cov[i][i]).sum();
 
-        if t == 0 {
-            for bad_method in [ShrinkageMethod::Lis, ShrinkageMethod::Gis] {
-                let err =
-                    shrink_sample_covariance(&returns, &SpectralShrinkageSpec::new(bad_method))
-                        .unwrap_err();
-                assert_eq!(
-                    err,
-                    SpectralShrinkageError::SingularRatioUnsupported {
-                        assets: p_sing,
-                        observations: n_sing,
-                    }
-                );
-                let err_mat =
-                    shrink_covariance_matrix(&sample_cov, n_sing - 1, bad_method).unwrap_err();
-                assert_eq!(
-                    err_mat,
-                    SpectralShrinkageError::SingularRatioUnsupported {
-                        assets: p_sing,
-                        observations: n_sing - 1,
-                    }
-                );
-            }
-        }
-
         loss_sample_sing += frobenius_diff(&sample_cov, &pop_cov);
         loss_lin_sing += frobenius_diff(&lin_cov, &pop_cov);
+        let (st_lin, sk_lin) = stein_and_skl_loss(&lin_cov, &pop_cov);
+        stein_lin_sing += st_lin;
+        skl_lin_sing += sk_lin;
 
-        for method in [ShrinkageMethod::Qis, ShrinkageMethod::AnsEpanechnikov] {
+        for method in [
+            ShrinkageMethod::Qis,
+            ShrinkageMethod::Lis,
+            ShrinkageMethod::Gis,
+            ShrinkageMethod::AnsEpanechnikov,
+        ] {
             let rep = shrink_sample_covariance(&returns, &SpectralShrinkageSpec::new(method))
-                .expect("singular QIS/ANS must succeed");
+                .expect("singular QIS/LIS/GIS/ANS must succeed");
             assert_eq!(rep.numerical_rank, n_sing - 1);
             assert!(rep.concentration_ratio > 2.0);
             assert!(
                 rep.shrunk_eigenvalues.iter().all(|&d| d > 1e-4),
-                "null-space shrunk eigenvalues must be strictly positive"
+                "{method:?} null-space shrunk eigenvalues must be strictly positive"
             );
+            if matches!(method, ShrinkageMethod::Lis | ShrinkageMethod::Gis) {
+                for w in rep.shrunk_eigenvalues.windows(2) {
+                    assert!(
+                        w[0] <= w[1] + 1e-12,
+                        "{method:?} singular shrunk eigenvalues must be monotone non-decreasing: {:?}",
+                        rep.shrunk_eigenvalues
+                    );
+                }
+            }
             assert!(rep.trace_preservation_error < 1e-12);
             let tr_shrunk: f64 = (0..p_sing).map(|i| rep.shrunk_covariance[i][i]).sum();
             assert!((tr_shrunk - tr_sample).abs() < 1e-12);
             assert_spd_and_inverse_pair(&rep.shrunk_covariance, &rep.shrunk_precision, 1e-11);
 
             let loss = frobenius_diff(&rep.shrunk_covariance, &pop_cov);
+            let (st, sk) = stein_and_skl_loss(&rep.shrunk_covariance, &pop_cov);
             match method {
                 ShrinkageMethod::Qis => loss_qis_sing += loss,
+                ShrinkageMethod::Lis => {
+                    loss_lis_sing += loss;
+                    stein_lis_sing += st;
+                }
+                ShrinkageMethod::Gis => {
+                    loss_gis_sing += loss;
+                    skl_gis_sing += sk;
+                }
                 ShrinkageMethod::AnsEpanechnikov => loss_ans_sing += loss,
-                _ => unreachable!(),
             }
         }
     }
@@ -360,6 +387,14 @@ fn spectral_shrinkage_regular_and_singular_regimes_invariants() {
     assert!(
         loss_qis_sing < loss_sample_sing && loss_qis_sing < loss_lin_sing,
         "Singular QIS ({loss_qis_sing}) must beat sample ({loss_sample_sing}) and linear ({loss_lin_sing}) on p=30, n=15"
+    );
+    assert!(
+        loss_lis_sing < loss_sample_sing && stein_lis_sing < stein_lin_sing,
+        "Singular LIS must beat sample on Frobenius ({loss_lis_sing} vs {loss_sample_sing}) and linear on Stein loss ({stein_lis_sing} vs {stein_lin_sing})"
+    );
+    assert!(
+        loss_gis_sing < loss_sample_sing && skl_gis_sing < skl_lin_sing,
+        "Singular GIS must beat sample on Frobenius ({loss_gis_sing} vs {loss_sample_sing}) and linear on Symmetrized-KL loss ({skl_gis_sing} vs {skl_lin_sing})"
     );
     assert!(
         loss_ans_sing < loss_sample_sing && loss_ans_sing < loss_lin_sing,
@@ -1269,7 +1304,12 @@ fn spectral_shrinkage_collinear_scale_relative_psd_and_vjp_rank_guards() {
         vec![0.0, 0.0, 0.09, 0.09],
         vec![0.0, 0.0, 0.09, 0.09],
     ];
-    for method in [ShrinkageMethod::Qis, ShrinkageMethod::AnsEpanechnikov] {
+    for method in [
+        ShrinkageMethod::Qis,
+        ShrinkageMethod::Lis,
+        ShrinkageMethod::Gis,
+        ShrinkageMethod::AnsEpanechnikov,
+    ] {
         let rep = shrink_covariance_matrix(&block_collinear, 3, method).unwrap();
         assert_eq!(rep.numerical_rank, 2);
         let min_active = rep.shrunk_eigenvalues[2].min(rep.shrunk_eigenvalues[3]);
@@ -1296,17 +1336,28 @@ fn spectral_shrinkage_collinear_scale_relative_psd_and_vjp_rank_guards() {
         shrink_covariance_matrix(&zero_cov, 100, ShrinkageMethod::Qis).unwrap_err(),
         SpectralShrinkageError::InvalidDimensions
     );
-
-    // 4. loewner_spectral_vjp rejects rank-deficient covariance for Lis/Gis consistently with shrink_covariance_matrix.
-    let eye2 = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+    // Degenerate n_eff == 0 guard still rejects invalid sample size for Lis/Gis as well.
     for method in [ShrinkageMethod::Lis, ShrinkageMethod::Gis] {
         assert_eq!(
-            loewner_spectral_vjp(&collinear, 100, method, &eye2).unwrap_err(),
-            SpectralShrinkageError::SingularRatioUnsupported {
-                assets: 2,
-                observations: 100,
-            }
+            shrink_covariance_matrix(&collinear, 0, method).unwrap_err(),
+            SpectralShrinkageError::InvalidDimensions
         );
+    }
+
+    // 4. Rank-deficient covariance & loewner_spectral_vjp succeed cleanly for Lis/Gis
+    // with SPD output, positive correlation preservation, and exact trace cotangent (I -> I).
+    let eye2 = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+    for method in [ShrinkageMethod::Lis, ShrinkageMethod::Gis] {
+        let rep = shrink_covariance_matrix(&collinear, 100, method).unwrap();
+        assert_eq!(rep.numerical_rank, 1);
+        assert!(
+            rep.shrunk_eigenvalues[0] > 0.0
+                && rep.shrunk_eigenvalues[0] < rep.shrunk_eigenvalues[1]
+        );
+        assert!(rep.shrunk_covariance[0][1] > 0.0);
+        let vjp = loewner_spectral_vjp(&collinear, 100, method, &eye2).unwrap();
+        assert!((vjp[0][0] - 1.0).abs() < 1e-12 && (vjp[1][1] - 1.0).abs() < 1e-12);
+        assert!(vjp[0][1].abs() < 1e-12 && vjp[1][0].abs() < 1e-12);
     }
 }
 
@@ -1415,4 +1466,1198 @@ fn multi_period_simplex_corner_licq_and_scale_relative_tc_psd() {
         ..bad_tc_spec
     };
     assert!(solve_multi_period_convex_allocation(&zero_tc).is_ok());
+}
+
+#[test]
+fn singular_lis_and_gis_spd_monotonicity_continuity_and_loewner_vjp() {
+    let mut rng = DeterministicRng::new(0x1156_1522);
+
+    // 1. Continuity across p ≈ n_eff on fixed SPD matrix (n_eff sweeps p+2 .. p-2)
+    // and across sample panels transitioning from regular (p < n_eff) to singular (p > n_eff).
+    let p_cont = 8;
+    let (pop_cov, _) = build_population_cov_and_sample(p_cont, 30, &mut rng);
+    for method in [ShrinkageMethod::Lis, ShrinkageMethod::Gis] {
+        let mut prev_eigs: Option<Vec<f64>> = None;
+        for n_eff in [p_cont + 2, p_cont + 1, p_cont, p_cont - 1, p_cont - 2] {
+            let rep = shrink_covariance_matrix(&pop_cov, n_eff, method).unwrap();
+            assert_spd_and_inverse_pair(&rep.shrunk_covariance, &rep.shrunk_precision, 1e-11);
+            assert!(rep.trace_preservation_error < 1e-12);
+            for w in rep.shrunk_eigenvalues.windows(2) {
+                assert!(
+                    w[0] <= w[1] + 1e-12,
+                    "{method:?} n_eff={n_eff} non-monotone: {:?}",
+                    rep.shrunk_eigenvalues
+                );
+            }
+            if let Some(prev) = prev_eigs {
+                let max_jump = rep
+                    .shrunk_eigenvalues
+                    .iter()
+                    .zip(&prev)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    max_jump < 0.75,
+                    "{method:?} discontinuous jump {max_jump} across n_eff={n_eff}"
+                );
+            }
+            prev_eigs = Some(rep.shrunk_eigenvalues);
+        }
+
+        // Transition across sample sizes n_obs = p+3 down to p-2 (crossing p == n_eff).
+        let (_, full_rets) = build_population_cov_and_sample(p_cont, p_cont + 4, &mut rng);
+        for n_obs in [
+            p_cont + 3,
+            p_cont + 2,
+            p_cont + 1,
+            p_cont,
+            p_cont - 1,
+            p_cont - 2,
+        ] {
+            let rep =
+                shrink_sample_covariance(&full_rets[..n_obs], &SpectralShrinkageSpec::new(method))
+                    .unwrap();
+            assert_eq!(rep.numerical_rank, p_cont.min(n_obs - 1));
+            assert_spd_and_inverse_pair(&rep.shrunk_covariance, &rep.shrunk_precision, 1e-11);
+            for w in rep.shrunk_eigenvalues.windows(2) {
+                assert!(w[0] <= w[1] + 1e-12);
+            }
+        }
+    }
+
+    // 2. Exact block Loewner / Daleckii-Krein VJP, Dual, Dual2 Hessian, and ArenaTape VJP
+    // in the singular p > n_eff regime (p = 8, n = 5, n_eff = 4, c = 2.0).
+    let p = 8;
+    let n_obs = 5;
+    let n_eff = n_obs - 1;
+    let (_, sing_returns) = build_population_cov_and_sample(p, n_obs, &mut rng);
+    let base_cov = sample_covariance_f64(&sing_returns);
+
+    // Upstream cotangent G for covariance-only scalar L = <G, \hat{\Sigma}>.
+    let mut upstream_adj = vec![vec![0.0; p]; p];
+    for (i, row_adj) in upstream_adj.iter_mut().enumerate() {
+        let wi = 0.25 * ((i + 1) as f64) - 0.7;
+        for (j, cell) in row_adj.iter_mut().enumerate() {
+            let vj = -0.3 * ((j + 2) as f64) + 0.9;
+            *cell = wi * vj;
+        }
+    }
+
+    // Dense congruence matrix K rotating eigenvectors across nullspace-positive blocks and
+    // perturbing positive eigenvalues while staying strictly on the rank-r PSD manifold.
+    let mut k_mat = DMatrix::zeros(p, p);
+    for i in 0..p {
+        for j in 0..p {
+            k_mat[(i, j)] = (((i + 1) * 5 + (j + 2) * 3) as f64 * 0.61).sin() * 0.2;
+        }
+    }
+    let s0_dm = DMatrix::from_row_slice(
+        p,
+        p,
+        &base_cov.iter().flatten().copied().collect::<Vec<_>>(),
+    );
+    // d/dtheta [(I + theta K) S0 (I + theta K)^T]|_{theta=0} = K S0 + S0 K^T
+    let ds_cong = &k_mat * &s0_dm + &s0_dm * k_mat.transpose();
+
+    for method in [ShrinkageMethod::Lis, ShrinkageMethod::Gis] {
+        let rep0 =
+            shrink_sample_covariance(&sing_returns, &SpectralShrinkageSpec::new(method)).unwrap();
+        assert_eq!(rep0.numerical_rank, n_eff);
+        assert_spd_and_inverse_pair(&rep0.shrunk_covariance, &rep0.shrunk_precision, 1e-11);
+        for w in rep0.shrunk_eigenvalues.windows(2) {
+            assert!(w[0] <= w[1] + 1e-12);
+        }
+        // Null modes (0..p-r) must be strictly positive, equal, and below positive bulk.
+        let n_null = p - n_eff;
+        for j in 1..n_null {
+            assert!((rep0.shrunk_eigenvalues[j] - rep0.shrunk_eigenvalues[0]).abs() < 1e-14);
+        }
+        assert!(rep0.shrunk_eigenvalues[0] > 0.0);
+        assert!(rep0.shrunk_eigenvalues[0] < rep0.shrunk_eigenvalues[n_null]);
+
+        // 2a. Congruence direction check for loewner_spectral_vjp vs central FD.
+        let vjp_mat = loewner_spectral_vjp(&base_cov, n_eff, method, &upstream_adj).unwrap();
+        let mut vjp_cong = 0.0;
+        for i in 0..p {
+            for j in 0..p {
+                vjp_cong += vjp_mat[i][j] * ds_cong[(i, j)];
+            }
+        }
+        let eval_cong = |th: f64| -> f64 {
+            let m = DMatrix::identity(p, p) + &k_mat * th;
+            let s_th = &m * &s0_dm * m.transpose();
+            let cov_th: Vec<Vec<f64>> = (0..p)
+                .map(|i| {
+                    (0..p)
+                        .map(|j| 0.5 * (s_th[(i, j)] + s_th[(j, i)]))
+                        .collect()
+                })
+                .collect();
+            let r = shrink_covariance_matrix(&cov_th, n_eff, method).unwrap();
+            let mut acc = 0.0;
+            for i in 0..p {
+                for j in 0..p {
+                    acc += r.shrunk_covariance[i][j] * upstream_adj[i][j];
+                }
+            }
+            acc
+        };
+        let eps = 2e-6;
+        let fd_cong = (eval_cong(eps) - eval_cong(-eps)) / (2.0 * eps);
+        assert!(
+            (vjp_cong - fd_cong).abs() < 1e-7,
+            "singular {method:?} block Loewner VJP mismatch on congruence: got {vjp_cong}, fd {fd_cong}"
+        );
+
+        // 2b. End-to-end return-matrix Dual, Dual2 full Hessian, TapeVar VJP, and loewner_spectral_vjp.
+        let eval_ret_generic = |th: &[Dual<2>; 2]| {
+            let mut r: Vec<Vec<Dual<2>>> = sing_returns
+                .iter()
+                .map(|row| row.iter().map(|&v| Dual::from_f64(v)).collect())
+                .collect();
+            r[0][1] += th[0];
+            r[2][5] += th[1];
+            scalar_spectral_probe(
+                &shrink_sample_covariance(&r, &SpectralShrinkageSpec::new(method)).unwrap(),
+            )
+        };
+        let eval_ret_d2 = |th: &[Dual2<2>; 2]| {
+            let mut r: Vec<Vec<Dual2<2>>> = sing_returns
+                .iter()
+                .map(|row| row.iter().map(|&v| Dual2::from_f64(v)).collect())
+                .collect();
+            r[0][1] += th[0];
+            r[2][5] += th[1];
+            scalar_spectral_probe(
+                &shrink_sample_covariance(&r, &SpectralShrinkageSpec::new(method)).unwrap(),
+            )
+        };
+        let (out_d1, out_d2) =
+            common::eval_dual_and_dual2(&[0.0; 2], eval_ret_generic, eval_ret_d2);
+        let grad_tape = common::eval_tape_vjp(&[0.0; 2], |th| {
+            let mut r: Vec<Vec<TapeVar<f64>>> = sing_returns
+                .iter()
+                .map(|row| row.iter().map(|&v| TapeVar::from_f64(v)).collect())
+                .collect();
+            r[0][1] += th[0];
+            r[2][5] += th[1];
+            scalar_spectral_probe(
+                &shrink_sample_covariance(&r, &SpectralShrinkageSpec::new(method)).unwrap(),
+            )
+        });
+        let eval_ret_f64 = |d: &[f64; 2]| -> f64 {
+            let mut r = sing_returns.clone();
+            r[0][1] += d[0];
+            r[2][5] += d[1];
+            scalar_spectral_probe(
+                &shrink_sample_covariance(&r, &SpectralShrinkageSpec::new(method)).unwrap(),
+            )
+        };
+        let f0 = eval_ret_f64(&[0.0; 2]);
+        for a in 0..2 {
+            let fd_g = common::central_fd_grad(eval_ret_f64, &[0.0; 2], a, 1e-6);
+            assert!(
+                (out_d1.d[a] - fd_g).abs() < 1e-7,
+                "singular {method:?} Dual grad dir {a}: got {}, fd {fd_g}",
+                out_d1.d[a]
+            );
+            assert!((out_d2.d1[a] - fd_g).abs() < 1e-7);
+            assert!(
+                (grad_tape[a] - fd_g).abs() < 1e-7,
+                "singular {method:?} TapeVar grad dir {a}: got {}, fd {fd_g}",
+                grad_tape[a]
+            );
+        }
+        common::assert_hessian_matches_fd(
+            &format!("singular {method:?} Dual2"),
+            &out_d2.d2,
+            eval_ret_f64,
+            &[0.0; 2],
+            f0,
+            1.5e-4,
+            1e-5,
+        );
+    }
+}
+
+#[test]
+fn multi_asset_ac_checks_schedule_and_variance() {
+    let mut spec = MultiAssetAlmgrenChrissSpec {
+        initial_inventory: vec![1., 1.],
+        horizon: 1.,
+        num_steps: 2,
+        covariance: vec![vec![1., 0.], vec![0., 1.]],
+        temporary_impact: vec![vec![1., 0.], vec![0., 1.]],
+        permanent_impact: vec![vec![0.; 2]; 2],
+        risk_aversion: 0.,
+    };
+    let report = try_multi_asset_almgren_chriss_execution(&spec).unwrap();
+    assert_eq!(report.times, [0., 0.5, 1.]);
+    assert_eq!(report.inventory_schedule[1], [0.5, 0.5]);
+    assert_eq!(report.cost_variance, 0.25);
+    for num_steps in [usize::MAX, usize::MAX / 2 + 2, usize::MAX / 4] {
+        spec.num_steps = num_steps;
+        assert_eq!(
+            try_multi_asset_almgren_chriss_execution(&spec),
+            Err(AllocationError::InvalidDimensions)
+        );
+    }
+    spec.num_steps = 2;
+    spec.horizon = f64::from_bits(1);
+    assert!(try_multi_asset_almgren_chriss_execution(&spec).is_err());
+    spec.horizon = 1.;
+    spec.covariance = vec![vec![1., -2.], vec![-2., 1.]];
+    assert!(try_multi_asset_almgren_chriss_execution(&spec).is_err());
+}
+
+#[test]
+fn multi_asset_ac_hedged_variance_preserves_curvature() {
+    fn hedged<T: Real>(first: T) -> MultiAssetAlmgrenChrissSpec<T> {
+        let c = T::from_f64;
+        MultiAssetAlmgrenChrissSpec {
+            initial_inventory: vec![first, c(0.33)],
+            horizon: c(1.),
+            num_steps: 2,
+            covariance: vec![vec![c(1.), c(-1.)], vec![c(-1.), c(1.)]],
+            temporary_impact: vec![vec![c(1.), c(0.)], vec![c(0.), c(1.)]],
+            permanent_impact: vec![vec![c(0.); 2]; 2],
+            risk_aversion: c(0.1),
+        }
+    }
+
+    let report = try_multi_asset_almgren_chriss_execution(&hedged(0.33)).unwrap();
+    assert!((report.expected_cost - 0.2178).abs() < 1e-14);
+    let x = &report.inventory_schedule[1];
+    assert_eq!(report.cost_variance, 0.5 * (x[0] - x[1]).powi(2));
+
+    let ad =
+        try_multi_asset_almgren_chriss_execution(&hedged(Dual2::<1>::variable(0.33, 0))).unwrap();
+    let x = &ad.inventory_schedule[1];
+    let spread = x[0] - x[1];
+    let expected = spread * spread * 0.5;
+    assert_eq!(ad.cost_variance.val, expected.val);
+    assert!((ad.cost_variance.d1[0] - expected.d1[0]).abs() < 1e-15);
+    assert!((ad.cost_variance.d2[0][0] - expected.d2[0][0]).abs() < 1e-14);
+    assert!(ad.cost_variance.d2[0][0] > 0.);
+}
+
+#[test]
+fn multi_asset_ac_one_step_validates_inputs_and_cost_jets() {
+    let c = Dual2::<1>::from_value;
+    let mut spec = MultiAssetAlmgrenChrissSpec {
+        initial_inventory: vec![Dual2::variable(3., 0)],
+        horizon: c(2.),
+        num_steps: 1,
+        covariance: vec![vec![c(0.04)]],
+        temporary_impact: vec![vec![c(1.5)]],
+        permanent_impact: vec![vec![c(0.125)]],
+        risk_aversion: c(0.2),
+    };
+    // One trade has no holding risk and costs eta * X^2 / T.
+    let report = try_multi_asset_almgren_chriss_execution(&spec).unwrap();
+    assert_eq!(report.cost_variance, c(0.));
+    assert_eq!(report.expected_cost.val, 6.75);
+    assert_eq!(report.expected_cost.d1, [4.5]);
+    assert_eq!(report.expected_cost.d2, [[1.5]]);
+    spec.covariance[0][0].d1[0] = f64::NAN;
+    assert_eq!(
+        try_multi_asset_almgren_chriss_execution(&spec),
+        Err(AllocationError::InvalidDimensions)
+    );
+    spec.covariance[0][0] = c(0.04);
+    spec.initial_inventory[0] = c(f64::MAX);
+    assert!(try_multi_asset_almgren_chriss_execution(&spec).is_err());
+}
+
+#[test]
+fn schur_hrp_oas_nco_and_multi_asset_ac_rollback_tape_on_err() {
+    let guard = TapeScope::guard();
+    let (v04, v01, v10, v_hor, v_nan) = TapeScope::with_active(|t| {
+        (
+            t.input(0.04),
+            t.input(0.01),
+            t.input(1.0),
+            t.input(1.0),
+            t.input(f64::NAN),
+        )
+    });
+    let z = TapeVar::zero();
+    let nodes_before = TapeScope::with_active(|t| t.len());
+
+    // 1. try_schur_complementary_hrp: valid first 2x2 block records ops, singular second 2x2 block fails.
+    let bad_schur_cov = vec![
+        vec![v04, z, z, z],
+        vec![z, v04, z, z],
+        vec![z, z, v04, v04],
+        vec![z, z, v04, v04],
+    ];
+    let err_schur = try_schur_complementary_hrp(&SchurHrpSpec {
+        covariance: bad_schur_cov,
+        gamma: TapeVar::from_f64(0.5),
+    })
+    .unwrap_err();
+    assert_eq!(err_schur, AllocationError::SingularCovariance);
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        nodes_before,
+        "try_schur_complementary_hrp must roll back tape on Err"
+    );
+
+    // 2. try_nested_clustered_optimization_weights: singular sub-cluster fails after recording ops.
+    let bad_nco_cov = vec![vec![v04, z, z], vec![z, v04, v04], vec![z, v04, v04]];
+    let err_nco = try_nested_clustered_optimization_weights(&NestedClusteredOptimizationSpec {
+        covariance: bad_nco_cov,
+        expected_returns: Some(vec![v01, v01, v01]),
+        risk_aversion: v10,
+        num_clusters: 2,
+    })
+    .unwrap_err();
+    assert_eq!(err_nco, AllocationError::SingularCovariance);
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        nodes_before,
+        "try_nested_clustered_optimization_weights must roll back tape on Err"
+    );
+
+    // 3. try_oas_and_nonlinear_shrinkage_covariance: NaN return records mean/S/OAS ops before invert fails.
+    let bad_returns = vec![vec![v01, v04], vec![v_nan, v01]];
+    let err_oas = try_oas_and_nonlinear_shrinkage_covariance(&bad_returns).unwrap_err();
+    assert_eq!(err_oas, AllocationError::InvalidDimensions);
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        nodes_before,
+        "try_oas_and_nonlinear_shrinkage_covariance must roll back tape on Err"
+    );
+
+    // 4a. try_multi_asset_almgren_chriss_execution: h_tilde[i][i] <= 0 fails after dt and h_tilde ops.
+    let bad_ac_htilde = MultiAssetAlmgrenChrissSpec {
+        initial_inventory: vec![v10, v10],
+        horizon: v_hor,
+        num_steps: 2,
+        covariance: vec![vec![v04, z], vec![z, v04]],
+        temporary_impact: vec![vec![v01, z], vec![z, v01]],
+        permanent_impact: vec![vec![v10, z], vec![z, v10]],
+        risk_aversion: v01,
+    };
+    assert_eq!(
+        try_multi_asset_almgren_chriss_execution(&bad_ac_htilde).unwrap_err(),
+        AllocationError::InvalidDimensions
+    );
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        nodes_before,
+        "try_multi_asset_almgren_chriss_execution (h_tilde <= 0) must roll back tape on Err"
+    );
+
+    // 4b. try_multi_asset_almgren_chriss_execution: singular linear system fails after matrix assembly ops.
+    let bad_ac_sing = MultiAssetAlmgrenChrissSpec {
+        initial_inventory: vec![v10, v10],
+        horizon: v_hor,
+        num_steps: 3,
+        covariance: vec![vec![z, z], vec![z, z]],
+        temporary_impact: vec![vec![v10, v10], vec![v10, v10]],
+        permanent_impact: vec![vec![z, z], vec![z, z]],
+        risk_aversion: z,
+    };
+    assert_eq!(
+        try_multi_asset_almgren_chriss_execution(&bad_ac_sing).unwrap_err(),
+        AllocationError::SingularCovariance
+    );
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        nodes_before,
+        "try_multi_asset_almgren_chriss_execution (singular solve) must roll back tape on Err"
+    );
+
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}
+
+#[test]
+fn loewner_scale_equivariance_and_null_boundary_ad_match_fd() {
+    // 1. Degree-1 scale equivariance on 3x5 singular return panel (p=5, n_eff=3, demean=false)
+    // across unit, daily decimal (1e-3), and intraday decimal (2e-5) return scales.
+    let base_x = [
+        [2.0_f64, -1.0, 3.0, 1.5, -2.5],
+        [-1.5, 2.5, -1.0, 2.0, 1.0],
+        [1.0, 0.5, -2.0, -3.0, 2.0],
+    ];
+    let loss = |sigma: &[Vec<f64>]| 1.7 * sigma[0][3] + 2.3 * sigma[3][4] + 0.9 * sigma[4][4];
+    let loss_generic =
+        |sigma: &[Vec<Dual<2>>]| sigma[0][3] * 1.7 + sigma[3][4] * 2.3 + sigma[4][4] * 0.9;
+    let loss_d2 =
+        |sigma: &[Vec<Dual2<2>>]| sigma[0][3] * 1.7 + sigma[3][4] * 2.3 + sigma[4][4] * 0.9;
+    let loss_tv =
+        |sigma: &[Vec<TapeVar<f64>>]| sigma[0][3] * 1.7 + sigma[3][4] * 2.3 + sigma[4][4] * 0.9;
+
+    let mut upstream_adj = vec![vec![0.0_f64; 5]; 5];
+    upstream_adj[0][3] = 0.85;
+    upstream_adj[3][0] = 0.85;
+    upstream_adj[3][4] = 1.15;
+    upstream_adj[4][3] = 1.15;
+    upstream_adj[4][4] = 0.90;
+
+    for method in [
+        ShrinkageMethod::Lis,
+        ShrinkageMethod::Qis,
+        ShrinkageMethod::Gis,
+        ShrinkageMethod::AnsEpanechnikov,
+    ] {
+        let mut ref_grad_unit = [0.0_f64; 2];
+        let mut ref_hess_unit = [[0.0_f64; 2]; 2];
+
+        for (s_idx, &scale) in [1.0_f64, 1e-3, 2e-5].iter().enumerate() {
+            let scaled_x: Vec<Vec<f64>> = base_x
+                .iter()
+                .map(|row| row.iter().map(|&v| v * scale).collect())
+                .collect();
+            let spec_f64 = SpectralShrinkageSpec {
+                method,
+                bandwidth_override: None,
+                demean: false,
+            };
+
+            let eval_f64 = |d: &[f64; 2]| -> f64 {
+                let mut x = scaled_x.clone();
+                x[0][3] += d[0];
+                x[1][4] += d[1];
+                let rep = shrink_sample_covariance(&x, &spec_f64).unwrap();
+                loss(&rep.shrunk_covariance)
+            };
+            let f0 = eval_f64(&[0.0; 2]);
+            let h1 = 1e-6 * scale;
+            let h2 = 1e-4 * scale;
+            let fd_g = [
+                common::central_fd_grad(eval_f64, &[0.0; 2], 0, h1),
+                common::central_fd_grad(eval_f64, &[0.0; 2], 1, h1),
+            ];
+            let fd_h = [
+                [
+                    common::central_fd_hessian_2nd(eval_f64, &[0.0; 2], f0, 0, 0, h2),
+                    common::central_fd_hessian_2nd(eval_f64, &[0.0; 2], f0, 0, 1, h2),
+                ],
+                [
+                    common::central_fd_hessian_2nd(eval_f64, &[0.0; 2], f0, 1, 0, h2),
+                    common::central_fd_hessian_2nd(eval_f64, &[0.0; 2], f0, 1, 1, h2),
+                ],
+            ];
+
+            // Forward Dual<2>
+            let mut x_d1: Vec<Vec<Dual<2>>> = scaled_x
+                .iter()
+                .map(|row| row.iter().map(|&v| Dual::from_f64(v)).collect())
+                .collect();
+            x_d1[0][3] = Dual::variable(scaled_x[0][3], 0);
+            x_d1[1][4] = Dual::variable(scaled_x[1][4], 1);
+            let out_d1 = loss_generic(
+                &shrink_sample_covariance(
+                    &x_d1,
+                    &SpectralShrinkageSpec {
+                        method,
+                        bandwidth_override: None,
+                        demean: false,
+                    },
+                )
+                .unwrap()
+                .shrunk_covariance,
+            );
+
+            // Forward Dual2<2>
+            let mut x_d2: Vec<Vec<Dual2<2>>> = scaled_x
+                .iter()
+                .map(|row| row.iter().map(|&v| Dual2::from_f64(v)).collect())
+                .collect();
+            x_d2[0][3] = Dual2::variable(scaled_x[0][3], 0);
+            x_d2[1][4] = Dual2::variable(scaled_x[1][4], 1);
+            let out_d2 = loss_d2(
+                &shrink_sample_covariance(
+                    &x_d2,
+                    &SpectralShrinkageSpec {
+                        method,
+                        bandwidth_override: None,
+                        demean: false,
+                    },
+                )
+                .unwrap()
+                .shrunk_covariance,
+            );
+
+            // Reverse TapeVar<f64> (1st + 2nd order Hessian)
+            let guard = TapeScope::guard_with_hessian();
+            let mut x_tv: Vec<Vec<TapeVar<f64>>> = scaled_x
+                .iter()
+                .map(|row| row.iter().map(|&v| TapeVar::from_f64(v)).collect())
+                .collect();
+            let v0 = TapeScope::with_active(|t| t.input(scaled_x[0][3]));
+            let v1 = TapeScope::with_active(|t| t.input(scaled_x[1][4]));
+            x_tv[0][3] = v0;
+            x_tv[1][4] = v1;
+            let out_tv = loss_tv(
+                &shrink_sample_covariance(
+                    &x_tv,
+                    &SpectralShrinkageSpec {
+                        method,
+                        bandwidth_override: None,
+                        demean: false,
+                    },
+                )
+                .unwrap()
+                .shrunk_covariance,
+            );
+            let mut tape = guard.stop().expect("active hessian tape");
+            let (tv_val, tv_grad, tv_hess) = tape.value_grad_and_hessian(&out_tv, &[v0, v1]);
+            tape.clear();
+
+            // Reverse analytical loewner_spectral_vjp_with_spec pulled back to X[0][3] and X[1][4]
+            let mut s_cov = vec![vec![0.0_f64; 5]; 5];
+            for row in &scaled_x {
+                for a in 0..5 {
+                    for b in 0..5 {
+                        s_cov[a][b] += row[a] * row[b] / 3.0;
+                    }
+                }
+            }
+            let d_s = loewner_spectral_vjp_with_spec(&s_cov, 3, &spec_f64, &upstream_adj).unwrap();
+            let mut vjp_g = [0.0_f64; 2];
+            for j in 0..5 {
+                // dS/dX[r][c] has entry (c,j) = X[r][j]/n_eff and (j,c) = X[r][j]/n_eff
+                vjp_g[0] += (2.0 / 3.0) * d_s[3][j] * scaled_x[0][j];
+                vjp_g[1] += (2.0 / 3.0) * d_s[4][j] * scaled_x[1][j];
+            }
+
+            assert!((out_d1.val - f0).abs() <= 1e-12 * scale * scale);
+            assert!((out_d2.val - f0).abs() <= 1e-12 * scale * scale);
+            assert!((tv_val - f0).abs() <= 1e-12 * scale * scale);
+
+            for a in 0..2 {
+                let g_tol = 1e-5 * scale.max(1e-15);
+                assert!(
+                    (out_d1.d[a] - fd_g[a]).abs() < g_tol,
+                    "{method:?} scale={scale:e} Dual grad[{a}]={} vs fd={}",
+                    out_d1.d[a],
+                    fd_g[a]
+                );
+                assert!(
+                    (out_d2.d1[a] - fd_g[a]).abs() < g_tol,
+                    "{method:?} scale={scale:e} Dual2 grad[{a}]={} vs fd={}",
+                    out_d2.d1[a],
+                    fd_g[a]
+                );
+                assert!(
+                    (tv_grad[a] - fd_g[a]).abs() < g_tol,
+                    "{method:?} scale={scale:e} TapeVar grad[{a}]={} vs fd={}",
+                    tv_grad[a],
+                    fd_g[a]
+                );
+                assert!(
+                    (vjp_g[a] - fd_g[a]).abs() < g_tol,
+                    "{method:?} scale={scale:e} VJP grad[{a}]={} vs fd={}",
+                    vjp_g[a],
+                    fd_g[a]
+                );
+                for b in 0..2 {
+                    assert!(
+                        (out_d2.d2[a][b] - fd_h[a][b]).abs() < 1e-4,
+                        "{method:?} scale={scale:e} Dual2 H[{a},{b}]={} vs fd={}",
+                        out_d2.d2[a][b],
+                        fd_h[a][b]
+                    );
+                    assert!(
+                        (tv_hess[a][b] - fd_h[a][b]).abs() < 1e-4,
+                        "{method:?} scale={scale:e} TapeVar H[{a},{b}]={} vs fd={}",
+                        tv_hess[a][b],
+                        fd_h[a][b]
+                    );
+                }
+            }
+
+            if s_idx == 0 {
+                ref_grad_unit = out_d2.d1;
+                ref_hess_unit = out_d2.d2;
+            } else {
+                for a in 0..2 {
+                    assert!(
+                        (out_d2.d1[a] / scale - ref_grad_unit[a]).abs() < 1e-10,
+                        "{method:?} scale={scale:e} grad homogeneity drift"
+                    );
+                    for b in 0..2 {
+                        assert!(
+                            (out_d2.d2[a][b] - ref_hess_unit[a][b]).abs() < 1e-10,
+                            "{method:?} scale={scale:e} Hessian invariance drift"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Null/positive spectral-gap boundary guard: small positive eigenvalue (1e-5 * lambda_max)
+    // sitting within 2nd-order confluence distance of null eigenvalues must NOT trigger confluent limits.
+    let p = 4;
+    let mut rng = DeterministicRng::new(0x0B00_57AF);
+    let mut g_flat = Vec::with_capacity(p * p);
+    for _ in 0..(p * p) {
+        g_flat.push(rng.next_normal());
+    }
+    let q = DMatrix::from_row_slice(p, p, &g_flat).qr().q();
+    let eigs = [0.0_f64, 0.0, 1e-5, 1.0];
+    let mut base_cov = vec![vec![0.0_f64; p]; p];
+    for i in 0..p {
+        for j in 0..p {
+            base_cov[i][j] = (0..p).map(|k| q[(i, k)] * eigs[k] * q[(j, k)]).sum();
+        }
+    }
+    // Symmetric perturbations keeping the 2-dim null space strictly positive-semidefinite via
+    // congruence S(th) = (I + th0*E0 + th1*E1) S0 (I + th0*E0 + th1*E1)^T.
+    let mut e0 = vec![vec![0.0_f64; p]; p];
+    let mut e1 = vec![vec![0.0_f64; p]; p];
+    for i in 0..p {
+        for j in 0..p {
+            e0[i][j] = (((i + 1) * 3 + (j + 2) * 5) as f64 * 0.41).sin() * 0.02;
+            e1[i][j] = (((i + 2) * 7 - (j + 1) * 2) as f64 * 0.53).cos() * 0.02;
+        }
+    }
+    let build_cong = |th: &[f64; 2]| -> Vec<Vec<f64>> {
+        let mut m = vec![vec![0.0; p]; p];
+        for i in 0..p {
+            for j in 0..p {
+                m[i][j] = (if i == j { 1.0 } else { 0.0 }) + th[0] * e0[i][j] + th[1] * e1[i][j];
+            }
+        }
+        let mut tmp = vec![vec![0.0; p]; p];
+        for i in 0..p {
+            for j in 0..p {
+                tmp[i][j] = (0..p).map(|k| m[i][k] * base_cov[k][j]).sum();
+            }
+        }
+        let mut out = vec![vec![0.0; p]; p];
+        for i in 0..p {
+            for j in 0..p {
+                out[i][j] = (0..p).map(|k| tmp[i][k] * m[j][k]).sum();
+            }
+        }
+        out
+    };
+    let build_cong_d2 = |th: &[Dual2<2>; 2]| -> Vec<Vec<Dual2<2>>> {
+        let mut m = vec![vec![Dual2::zero(); p]; p];
+        for i in 0..p {
+            for j in 0..p {
+                m[i][j] = Dual2::from_f64(if i == j { 1.0 } else { 0.0 })
+                    + th[0] * e0[i][j]
+                    + th[1] * e1[i][j];
+            }
+        }
+        let mut tmp = vec![vec![Dual2::zero(); p]; p];
+        for i in 0..p {
+            for j in 0..p {
+                let mut acc = Dual2::zero();
+                for k in 0..p {
+                    acc += m[i][k] * base_cov[k][j];
+                }
+                tmp[i][j] = acc;
+            }
+        }
+        let mut out = vec![vec![Dual2::zero(); p]; p];
+        for i in 0..p {
+            for j in 0..p {
+                let mut acc = Dual2::zero();
+                for k in 0..p {
+                    acc += tmp[i][k] * m[j][k];
+                }
+                out[i][j] = acc;
+            }
+        }
+        out
+    };
+    let cov_probe_f64 = |cov: &[Vec<f64>]| -> f64 {
+        let mut s = 0.0;
+        for (i, row) in cov.iter().enumerate() {
+            let wi = 0.35 * ((i + 1) as f64) - 0.5;
+            for (j, &cij) in row.iter().enumerate() {
+                let vj = -0.25 * ((j + 2) as f64) + 0.7;
+                s += cij * (wi * vj);
+            }
+        }
+        s
+    };
+    let cov_probe_d2 = |cov: &[Vec<Dual2<2>>]| -> Dual2<2> {
+        let mut s = Dual2::zero();
+        for (i, row) in cov.iter().enumerate() {
+            let wi = 0.35 * ((i + 1) as f64) - 0.5;
+            for (j, &cij) in row.iter().enumerate() {
+                let vj = -0.25 * ((j + 2) as f64) + 0.7;
+                s += cij * (wi * vj);
+            }
+        }
+        s
+    };
+    let th_d2 = [Dual2::variable(0.0, 0), Dual2::variable(0.0, 1)];
+    let rep_gap =
+        shrink_covariance_matrix(&build_cong_d2(&th_d2), 2, ShrinkageMethod::Lis).unwrap();
+    let probe_gap = cov_probe_d2(&rep_gap.shrunk_covariance);
+    let eval_gap = |th: &[f64; 2]| {
+        cov_probe_f64(
+            &shrink_covariance_matrix(&build_cong(th), 2, ShrinkageMethod::Lis)
+                .unwrap()
+                .shrunk_covariance,
+        )
+    };
+    let f0_gap = eval_gap(&[0.0; 2]);
+    for a in 0..2 {
+        let fd_g = common::central_fd_grad(eval_gap, &[0.0; 2], a, 1e-6);
+        assert!(
+            (probe_gap.d1[a] - fd_g).abs() < 1e-7 * (1.0 + fd_g.abs()),
+            "null-gap grad[{a}]={} vs fd={fd_g}",
+            probe_gap.d1[a]
+        );
+        for (b, &hab) in probe_gap.d2[a].iter().enumerate() {
+            let fd_h = common::central_fd_hessian_2nd(eval_gap, &[0.0; 2], f0_gap, a, b, 1e-4);
+            assert!(
+                (hab - fd_h).abs() < 1e-5 * (1.0 + fd_h.abs()),
+                "null-gap H[{a},{b}]={hab} vs fd={fd_h}"
+            );
+        }
+    }
+
+    // 3. Scaled degenerate confluent spectrum at decimal daily variance scale (~1e-6).
+    let deg_eigs_scaled = [0.18e-6, 0.18e-6, 0.55e-6, 0.55e-6];
+    let mut deg_cov = vec![vec![0.0_f64; p]; p];
+    for i in 0..p {
+        for j in 0..p {
+            deg_cov[i][j] = (0..p)
+                .map(|k| q[(i, k)] * deg_eigs_scaled[k] * q[(j, k)])
+                .sum();
+        }
+    }
+    let mut dir0 = vec![vec![0.0_f64; p]; p];
+    let mut dir1 = vec![vec![0.0_f64; p]; p];
+    for i in 0..p {
+        for j in i..p {
+            let v0 = (((i + 1) * (j + 3)) as f64 * 0.71).sin() * 0.1e-6;
+            let v1 = (((i + 2) + 3 * (j + 1)) as f64 * 1.13).cos() * 0.1e-6;
+            dir0[i][j] = v0;
+            dir0[j][i] = v0;
+            dir1[i][j] = v1;
+            dir1[j][i] = v1;
+        }
+    }
+    let eval_deg = |th: &[f64; 2]| {
+        let cov: Vec<Vec<f64>> = (0..p)
+            .map(|i| {
+                (0..p)
+                    .map(|j| deg_cov[i][j] + th[0] * dir0[i][j] + th[1] * dir1[i][j])
+                    .collect()
+            })
+            .collect();
+        let rep = shrink_covariance_matrix(&cov, 20, ShrinkageMethod::Qis).unwrap();
+        let mut s = 0.0;
+        for (i, row) in rep.shrunk_covariance.iter().enumerate() {
+            for (j, &cij) in row.iter().enumerate() {
+                s += cij * ((i + 1) as f64 * 0.3 - (j + 1) as f64 * 0.2);
+            }
+        }
+        s * 1e6
+    };
+    let cov_deg_d2: Vec<Vec<Dual2<2>>> = (0..p)
+        .map(|i| {
+            (0..p)
+                .map(|j| {
+                    Dual2::from_f64(deg_cov[i][j]) + th_d2[0] * dir0[i][j] + th_d2[1] * dir1[i][j]
+                })
+                .collect()
+        })
+        .collect();
+    let rep_deg_d2 = shrink_covariance_matrix(&cov_deg_d2, 20, ShrinkageMethod::Qis).unwrap();
+    let mut probe_deg = Dual2::zero();
+    for (i, row) in rep_deg_d2.shrunk_covariance.iter().enumerate() {
+        for (j, &cij) in row.iter().enumerate() {
+            probe_deg += cij * ((i + 1) as f64 * 0.3 - (j + 1) as f64 * 0.2);
+        }
+    }
+    probe_deg = probe_deg * 1e6;
+    let f0_deg = eval_deg(&[0.0; 2]);
+    common::assert_hessian_matches_fd(
+        "scaled confluent QIS Dual2",
+        &probe_deg.d2,
+        eval_deg,
+        &[0.0; 2],
+        f0_deg,
+        1.5e-4,
+        1e-5,
+    );
+}
+
+#[test]
+fn spectral_shrinkage_local_confluence_lis_gis_pava_and_intraday_symmetry() {
+    // 1. Multi-scale SPD spectrum [2e-6, 1.5e-5, 1.0] (p = 3, n_eff = 20):
+    // local positive-pair confluence must NOT collapse distinct low-variance modes.
+    let basis3 = DMatrix::from_row_slice(3, 3, &[1.0, 2.0, -1.0, -1.0, 1.0, 2.0, 2.0, -1.0, 1.0])
+        .qr()
+        .q();
+    let q0 = [basis3[(0, 0)], basis3[(1, 0)], basis3[(2, 0)]];
+    let q1 = [basis3[(0, 1)], basis3[(1, 1)], basis3[(2, 1)]];
+    let build_rot_cov = |eigs: [f64; 3], theta: f64| -> Vec<Vec<f64>> {
+        let mut s = vec![vec![0.0_f64; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                let base = (0..3)
+                    .map(|k| basis3[(i, k)] * eigs[k] * basis3[(j, k)])
+                    .sum::<f64>();
+                s[i][j] = base + theta * (q0[i] * q1[j] + q1[i] * q0[j]);
+            }
+        }
+        s
+    };
+    let build_rot_cov_d2 = |eigs: [f64; 3], theta: Dual2<1>| -> Vec<Vec<Dual2<1>>> {
+        let mut s = vec![vec![Dual2::zero(); 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                let base = (0..3)
+                    .map(|k| basis3[(i, k)] * eigs[k] * basis3[(j, k)])
+                    .sum::<f64>();
+                s[i][j] = Dual2::from_f64(base) + theta * (q0[i] * q1[j] + q1[i] * q0[j]);
+            }
+        }
+        s
+    };
+    let quad_form_f64 = |m: &[Vec<f64>], u: &[f64; 3], v: &[f64; 3]| -> f64 {
+        let mut acc = 0.0;
+        for i in 0..3 {
+            for j in 0..3 {
+                acc += u[i] * m[i][j] * v[j];
+            }
+        }
+        acc
+    };
+    let quad_form_d2 = |m: &[Vec<Dual2<1>>], u: &[f64; 3], v: &[f64; 3]| -> Dual2<1> {
+        let mut acc = Dual2::zero();
+        for i in 0..3 {
+            for j in 0..3 {
+                acc += m[i][j] * (u[i] * v[j]);
+            }
+        }
+        acc
+    };
+
+    let multi_eigs = [2.0e-6, 1.5e-5, 1.0];
+    let th_d2 = Dual2::<1>::variable(0.0, 0);
+    let cov_multi_d2 = build_rot_cov_d2(multi_eigs, th_d2);
+    let h_fd = 2e-7;
+    for method in [
+        ShrinkageMethod::Qis,
+        ShrinkageMethod::Lis,
+        ShrinkageMethod::Gis,
+        ShrinkageMethod::AnsEpanechnikov,
+    ] {
+        let rep_d2 = shrink_covariance_matrix(&cov_multi_d2, 20, method).unwrap();
+        let sig00_d2 = quad_form_d2(&rep_d2.shrunk_covariance, &q0, &q0);
+        let omg00_d2 = quad_form_d2(&rep_d2.shrunk_precision, &q0, &q0);
+        let cond_d2 = rep_d2.condition_number;
+
+        let r0 = shrink_covariance_matrix(&build_rot_cov(multi_eigs, 0.0), 20, method).unwrap();
+        let rp1 = shrink_covariance_matrix(&build_rot_cov(multi_eigs, h_fd), 20, method).unwrap();
+        let rm1 = shrink_covariance_matrix(&build_rot_cov(multi_eigs, -h_fd), 20, method).unwrap();
+        let rp2 =
+            shrink_covariance_matrix(&build_rot_cov(multi_eigs, 2.0 * h_fd), 20, method).unwrap();
+        let rm2 =
+            shrink_covariance_matrix(&build_rot_cov(multi_eigs, -2.0 * h_fd), 20, method).unwrap();
+
+        let richardson_d2 = |f0: f64, fp1: f64, fm1: f64, fp2: f64, fm2: f64| {
+            (-fp2 + 16.0 * fp1 - 30.0 * f0 + 16.0 * fm1 - fm2) / (12.0 * h_fd * h_fd)
+        };
+        let fd_sig00 = richardson_d2(
+            quad_form_f64(&r0.shrunk_covariance, &q0, &q0),
+            quad_form_f64(&rp1.shrunk_covariance, &q0, &q0),
+            quad_form_f64(&rm1.shrunk_covariance, &q0, &q0),
+            quad_form_f64(&rp2.shrunk_covariance, &q0, &q0),
+            quad_form_f64(&rm2.shrunk_covariance, &q0, &q0),
+        );
+        let fd_omg00 = richardson_d2(
+            quad_form_f64(&r0.shrunk_precision, &q0, &q0),
+            quad_form_f64(&rp1.shrunk_precision, &q0, &q0),
+            quad_form_f64(&rm1.shrunk_precision, &q0, &q0),
+            quad_form_f64(&rp2.shrunk_precision, &q0, &q0),
+            quad_form_f64(&rm2.shrunk_precision, &q0, &q0),
+        );
+        let fd_cond = richardson_d2(
+            r0.condition_number,
+            rp1.condition_number,
+            rm1.condition_number,
+            rp2.condition_number,
+            rm2.condition_number,
+        );
+
+        assert!(
+            (sig00_d2.d2[0][0] - fd_sig00).abs() < 1e-3 * fd_sig00.abs().max(1.0),
+            "{method:?} d2(q0^T Sigma q0)={} vs fd={fd_sig00}",
+            sig00_d2.d2[0][0]
+        );
+        assert!(
+            (omg00_d2.d2[0][0] - fd_omg00).abs() < 1e-3 * fd_omg00.abs().max(1.0),
+            "{method:?} d2(q0^T Omega q0)={} vs fd={fd_omg00}",
+            omg00_d2.d2[0][0]
+        );
+        assert!(
+            (cond_d2.d2[0][0] - fd_cond).abs() < 1e-3 * fd_cond.abs().max(1.0),
+            "{method:?} d2(cond)={} vs fd={fd_cond}",
+            cond_d2.d2[0][0]
+        );
+    }
+
+    // 2. End-to-end daily decimal return panel (4x3, demean = false, Qis).
+    let base_x = [
+        [3e-5, 0.0, 0.0],
+        [0.0, 8e-5, 0.0],
+        [0.0, 0.0, 2e-2],
+        [-3e-5, -8e-5, -2e-2],
+    ];
+    let mut x_d2: Vec<Vec<Dual2<1>>> = base_x
+        .iter()
+        .map(|row| row.iter().map(|&v| Dual2::from_f64(v)).collect())
+        .collect();
+    x_d2[0][1] = Dual2::variable(0.0, 0);
+    let spec_d2 = SpectralShrinkageSpec {
+        method: ShrinkageMethod::Qis,
+        bandwidth_override: None,
+        demean: false,
+    };
+    let rep_panel_d2 = shrink_sample_covariance(&x_d2, &spec_d2).unwrap();
+    let eval_panel = |dx: f64| -> (f64, f64) {
+        let mut x: Vec<Vec<f64>> = base_x.iter().map(|r| r.to_vec()).collect();
+        x[0][1] += dx;
+        let spec_f = SpectralShrinkageSpec {
+            method: ShrinkageMethod::Qis,
+            bandwidth_override: None,
+            demean: false,
+        };
+        let r = shrink_sample_covariance(&x, &spec_f).unwrap();
+        (r.shrunk_covariance[0][0], r.shrunk_precision[0][0])
+    };
+    let h_p = 1e-7;
+    let (s0, o0) = eval_panel(0.0);
+    let (sp, op) = eval_panel(h_p);
+    let (sm, om) = eval_panel(-h_p);
+    let fd_s00 = (sp - 2.0 * s0 + sm) / (h_p * h_p);
+    let fd_o00 = (op - 2.0 * o0 + om) / (h_p * h_p);
+    assert!(
+        (rep_panel_d2.shrunk_covariance[0][0].d2[0][0] - fd_s00).abs() < 1e-4 * fd_s00.abs(),
+        "panel d2(Sigma_00)={} vs fd={fd_s00}",
+        rep_panel_d2.shrunk_covariance[0][0].d2[0][0]
+    );
+    assert!(
+        (rep_panel_d2.shrunk_precision[0][0].d2[0][0] - fd_o00).abs() < 1e-4 * fd_o00.abs(),
+        "panel d2(Omega_00)={} vs fd={fd_o00}",
+        rep_panel_d2.shrunk_precision[0][0].d2[0][0]
+    );
+
+    // 3. 1st-order Dual & loewner_spectral_vjp on close positive modes [2e-8, 2.8e-8, 1.0].
+    let close_eigs = [2.0e-8, 2.8e-8, 1.0];
+    let th_d1 = Dual::<1>::variable(0.0, 0);
+    let mut cov_close_d1 = vec![vec![Dual::<1>::zero(); 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let base = (0..3)
+                .map(|k| basis3[(i, k)] * close_eigs[k] * basis3[(j, k)])
+                .sum::<f64>();
+            cov_close_d1[i][j] = Dual::from_f64(base) + th_d1 * (q0[i] * q1[j] + q1[i] * q0[j]);
+        }
+    }
+    let rep_close_d1 = shrink_covariance_matrix(&cov_close_d1, 20, ShrinkageMethod::Qis).unwrap();
+    let mut sig01_d1 = Dual::<1>::zero();
+    let mut omg01_d1 = Dual::<1>::zero();
+    for i in 0..3 {
+        for j in 0..3 {
+            let w = q0[i] * q1[j];
+            sig01_d1 += rep_close_d1.shrunk_covariance[i][j] * w;
+            omg01_d1 += rep_close_d1.shrunk_precision[i][j] * w;
+        }
+    }
+    // On the rotated matrix, q0^T Sigma q1 is O(1e-11) inside an O(1.0) matrix, so FD loses ~11 digits
+    // in the quadratic form; verify exact agreement on the unrotated basis (< 1e-7) and rotated basis (< 5e-4).
+    let h_c = 1e-11;
+    let cp1 = shrink_covariance_matrix(&build_rot_cov(close_eigs, h_c), 20, ShrinkageMethod::Qis)
+        .unwrap();
+    let cm1 = shrink_covariance_matrix(&build_rot_cov(close_eigs, -h_c), 20, ShrinkageMethod::Qis)
+        .unwrap();
+    let fd_sig01 = (quad_form_f64(&cp1.shrunk_covariance, &q0, &q1)
+        - quad_form_f64(&cm1.shrunk_covariance, &q0, &q1))
+        / (2.0 * h_c);
+    let fd_omg01 = (quad_form_f64(&cp1.shrunk_precision, &q0, &q1)
+        - quad_form_f64(&cm1.shrunk_precision, &q0, &q1))
+        / (2.0 * h_c);
+    assert!(
+        (sig01_d1.d[0] - fd_sig01).abs() < 5e-4 * fd_sig01.abs(),
+        "close-modes rotated Dual d(q0^T Sigma q1)={} vs fd={fd_sig01}",
+        sig01_d1.d[0]
+    );
+    assert!(
+        (omg01_d1.d[0] - fd_omg01).abs() < 5e-4 * fd_omg01.abs(),
+        "close-modes rotated Dual d(q0^T Omega q1)={} vs fd={fd_omg01}",
+        omg01_d1.d[0]
+    );
+    let adj_q01: Vec<Vec<f64>> = (0..3)
+        .map(|i| {
+            (0..3)
+                .map(|j| 0.5 * (q0[i] * q1[j] + q1[i] * q0[j]))
+                .collect()
+        })
+        .collect();
+    let vjp_close = loewner_spectral_vjp(
+        &build_rot_cov(close_eigs, 0.0),
+        20,
+        ShrinkageMethod::Qis,
+        &adj_q01,
+    )
+    .unwrap();
+    let mut vjp_dir = 0.0;
+    for i in 0..3 {
+        for j in 0..3 {
+            vjp_dir += vjp_close[i][j] * (q0[i] * q1[j] + q1[i] * q0[j]);
+        }
+    }
+    assert!(
+        (vjp_dir - sig01_d1.d[0]).abs() < 1e-10 * sig01_d1.d[0].abs(),
+        "close-modes VJP={vjp_dir} vs Dual={}",
+        sig01_d1.d[0]
+    );
+    let diag_close = |th: f64| {
+        vec![
+            vec![close_eigs[0], th, 0.0],
+            vec![th, close_eigs[1], 0.0],
+            vec![0.0, 0.0, close_eigs[2]],
+        ]
+    };
+    let dp = shrink_covariance_matrix(&diag_close(1e-12), 20, ShrinkageMethod::Qis).unwrap();
+    let dm = shrink_covariance_matrix(&diag_close(-1e-12), 20, ShrinkageMethod::Qis).unwrap();
+    let fd_diag_sig01 = (dp.shrunk_covariance[0][1] - dm.shrunk_covariance[0][1]) / 2e-12;
+    let fd_diag_omg01 = (dp.shrunk_precision[0][1] - dm.shrunk_precision[0][1]) / 2e-12;
+    assert!(
+        (sig01_d1.d[0] - fd_diag_sig01).abs() < 1e-5 * fd_diag_sig01.abs(),
+        "close-modes Dual={} vs unrotated fd={fd_diag_sig01}",
+        sig01_d1.d[0]
+    );
+    assert!(
+        (omg01_d1.d[0] - fd_diag_omg01).abs() < 1e-5 * fd_diag_omg01.abs(),
+        "close-modes Dual Omega={} vs unrotated fd={fd_diag_omg01}",
+        omg01_d1.d[0]
+    );
+
+    // 4. Degenerate LIS/GIS cluster [0.18e-6, 0.18e-6, 0.55e-6, 0.55e-6]:
+    // 1st-order & mixed (dir0, h) Dual2 Hessian must match central FD.
+    let p4 = 4;
+    let q4 = DMatrix::from_row_slice(
+        p4,
+        p4,
+        &[
+            1.0, 2.0, -1.0, 0.5, -1.0, 1.0, 2.0, 1.5, 2.0, -1.0, 1.0, -0.5, 0.5, 1.5, -0.5, 2.0,
+        ],
+    )
+    .qr()
+    .q();
+    let deg_eigs = [0.18e-6, 0.18e-6, 0.55e-6, 0.55e-6];
+    let mut deg_cov = vec![vec![0.0_f64; p4]; p4];
+    for i in 0..p4 {
+        for j in 0..p4 {
+            deg_cov[i][j] = (0..p4).map(|k| q4[(i, k)] * deg_eigs[k] * q4[(j, k)]).sum();
+        }
+    }
+    let mut dir0 = vec![vec![0.0_f64; p4]; p4];
+    for i in 0..p4 {
+        for j in i..p4 {
+            let v0 = (((i + 1) * (j + 3)) as f64 * 0.71).sin() * 0.1e-6;
+            dir0[i][j] = v0;
+            dir0[j][i] = v0;
+        }
+    }
+    let h_default = 20.0_f64.powf(-1.0 / 3.0);
+    let th_h_d2 = [Dual2::<2>::variable(0.0, 0), Dual2::variable(h_default, 1)];
+    let deg_cov_d2: Vec<Vec<Dual2<2>>> = (0..p4)
+        .map(|i| {
+            (0..p4)
+                .map(|j| Dual2::from_f64(deg_cov[i][j]) + th_h_d2[0] * dir0[i][j])
+                .collect()
+        })
+        .collect();
+    for method in [ShrinkageMethod::Lis, ShrinkageMethod::Gis] {
+        let spec_ad = SpectralShrinkageSpec {
+            method,
+            bandwidth_override: Some(th_h_d2[1]),
+            demean: true,
+        };
+        let rep_ad =
+            ql_portfolio::shrink_covariance_matrix_with_spec(&deg_cov_d2, 20, &spec_ad).unwrap();
+        let mut probe = Dual2::zero();
+        for (i, row) in rep_ad.shrunk_covariance.iter().enumerate() {
+            for (j, &cij) in row.iter().enumerate() {
+                probe += cij * ((i + 1) as f64 * 0.3 - (j + 1) as f64 * 0.2);
+            }
+        }
+        probe = probe * 1e6;
+
+        let eval_deg_h = |pt: &[f64; 2]| -> f64 {
+            let cov: Vec<Vec<f64>> = (0..p4)
+                .map(|i| {
+                    (0..p4)
+                        .map(|j| deg_cov[i][j] + pt[0] * dir0[i][j])
+                        .collect()
+                })
+                .collect();
+            let spec_f = SpectralShrinkageSpec {
+                method,
+                bandwidth_override: Some(pt[1]),
+                demean: true,
+            };
+            let rep = ql_portfolio::shrink_covariance_matrix_with_spec(&cov, 20, &spec_f).unwrap();
+            let mut s = 0.0;
+            for (i, row) in rep.shrunk_covariance.iter().enumerate() {
+                for (j, &cij) in row.iter().enumerate() {
+                    s += cij * ((i + 1) as f64 * 0.3 - (j + 1) as f64 * 0.2);
+                }
+            }
+            s * 1e6
+        };
+        let base_pt = [0.0, h_default];
+        let f0 = eval_deg_h(&base_pt);
+        for (a, &g_ad) in probe.d1.iter().enumerate() {
+            let fd_g = common::central_fd_grad(eval_deg_h, &base_pt, a, 1e-6);
+            assert!(
+                (g_ad - fd_g).abs() < 1e-5 * (1.0 + fd_g.abs()),
+                "{method:?} degenerate grad[{a}]={g_ad} vs fd={fd_g}",
+            );
+        }
+        common::assert_hessian_matches_fd(
+            &format!("{method:?} degenerate (dir0, h) Dual2"),
+            &probe.d2,
+            eval_deg_h,
+            &base_pt,
+            f0,
+            1e-4,
+            1e-4,
+        );
+    }
+
+    // 5. Intraday-scale non-symmetric matrices must be rejected with NonSymmetricCovariance.
+    for scale in [1.0_f64, 1e-10, 1e-20] {
+        let nonsym = vec![
+            vec![2.0 * scale, 3.0 * scale],
+            vec![-3.0 * scale, 2.0 * scale],
+        ];
+        assert_eq!(
+            shrink_covariance_matrix(&nonsym, 20, ShrinkageMethod::Qis),
+            Err(SpectralShrinkageError::NonSymmetricCovariance),
+            "scale {scale:e} shrink_covariance_matrix must reject non-symmetric matrix"
+        );
+        let adj = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+        assert_eq!(
+            loewner_spectral_vjp(&nonsym, 20, ShrinkageMethod::Qis, &adj),
+            Err(SpectralShrinkageError::NonSymmetricCovariance),
+            "scale {scale:e} loewner_spectral_vjp must reject non-symmetric matrix"
+        );
+    }
+    let zeros = vec![vec![0.0, 0.0], vec![0.0, 0.0]];
+    assert_eq!(
+        shrink_covariance_matrix(&zeros, 20, ShrinkageMethod::Qis),
+        Err(SpectralShrinkageError::InvalidDimensions)
+    );
 }

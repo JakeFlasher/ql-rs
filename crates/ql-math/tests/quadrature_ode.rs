@@ -5,6 +5,7 @@ use ql_math::{
     fractional_adams, fractional_adams_system, gauss_chebyshev, gauss_chebyshev_second_kind,
     gauss_hermite, gauss_jacobi, gauss_kronrod_integrate, gauss_laguerre, gauss_lobatto_integrate,
     norm_pdf, riemann_liouville_integral, tanh_sinh_integrate, two_dimensional_integrate,
+    two_dimensional_integrate_with,
 };
 
 fn assert_close(actual: f64, expected: f64, tol: f64, ctx: &str) {
@@ -52,6 +53,69 @@ fn adaptive_kronrod_and_lobatto_integrators_and_ad() {
     assert_close(int_ad.val, exact.val, 1e-12, "kronrod AD val");
     assert_close(int_ad.d1[0], exact.d1[0], 1e-12, "kronrod AD d1");
     assert_close(int_ad.d2[0][0], exact.d2[0][0], 1e-12, "kronrod AD d2");
+}
+
+#[test]
+fn finite_intervals_retain_their_limits_when_endpoint_sums_overflow() {
+    let (a, b) = (1e308, 1.5e308);
+    let integrand = |x: f64| {
+        assert!((a..=b).contains(&x), "out-of-interval probe: {x}");
+        1e-308
+    };
+    for (lo, hi, expected) in [(a, b, 0.5), (b, a, -0.5)] {
+        for result in [
+            gauss_kronrod_integrate(integrand, lo, hi, 1e-10, 100),
+            gauss_lobatto_integrate(integrand, lo, hi, 1e-10, 100),
+            exp_sinh_integrate_range(integrand, lo, hi, 1e-10, 12),
+        ] {
+            assert_close(result.unwrap(), expected, 1e-10, "finite endpoints");
+        }
+    }
+    let wide = filon_integrate(
+        |x| {
+            assert!(x.is_finite());
+            1.0 / f64::MAX
+        },
+        -f64::MAX,
+        f64::MAX,
+        0.0,
+        6,
+        FilonTrigKind::Cosine,
+    )
+    .unwrap();
+    assert_close(wide, 2.0, 1e-12, "wide Filon interval");
+}
+
+#[test]
+fn quadratures_reject_overflow_in_stored_sensitivities() {
+    let mut constant = Dual2::<1>::from_value(1.0);
+    constant.d1[0] = f64::MAX;
+    for result in [
+        gauss_kronrod_integrate(|_| constant, 0.0, 2.0, 1e-10, 100),
+        gauss_lobatto_integrate(|_| constant, 0.0, 2.0, 1e-10, 100),
+        tanh_sinh_integrate(|_| constant, 0.0, 2.0, 1e-10, 12),
+        filon_integrate(|_| constant, 0.0, 2.0, 0.0, 4, FilonTrigKind::Cosine),
+        two_dimensional_integrate_with(
+            |_, _| constant,
+            (0., 0.),
+            (2., 1.),
+            |f, a, b| Ok(f(a.midpoint(b))? * (b - a)),
+            |f, a, b| Ok(f(a.midpoint(b)) * (b - a)),
+        ),
+    ] {
+        assert_eq!(result, Err(MathError::NonFiniteEvaluation));
+    }
+    let mut sensitivity = Dual2::<1>::from_value(0.0);
+    sensitivity.d1[0] = f64::MAX;
+    assert_eq!(
+        exp_sinh_integrate(
+            |x| sensitivity * (-100.0 * (x - 1.0).powi(2)).exp(),
+            0.0,
+            1e-10,
+            12
+        ),
+        Err(MathError::NonFiniteEvaluation)
+    );
 }
 
 #[test]
@@ -120,6 +184,51 @@ fn double_exponential_tanh_sinh_and_exp_sinh_handle_singularities_and_infinite_t
         1e-11,
         "exp-sinh (-inf, inf)",
     );
+}
+
+#[test]
+fn jacobi_normalization_avoids_an_overflowing_power_of_two() {
+    // Integration by parts gives I_n / I_{n-1} = 2n / (2n+1)
+    // for the integral of (1-x^2)^n over [-1, 1].
+    let expected = (1..=600).fold(2.0, |v, n| v * (2 * n) as f64 / (2 * n + 1) as f64);
+    let rule = gauss_jacobi(4, 600.0, 600.0).unwrap();
+    assert_close(rule.weights().iter().sum(), expected, 1e-12, "Jacobi mass");
+    assert_eq!(
+        gauss_laguerre(2, 200.0),
+        Err(MathError::NonFiniteEvaluation)
+    );
+}
+
+#[test]
+fn jacobi_nodes_remain_symmetric_just_above_the_parameter_limit() {
+    let a = (-1.0_f64).next_up();
+    let rule = gauss_jacobi(2, a, a).unwrap();
+    let expected = 1.0 / (3.0 + 2.0 * a).sqrt();
+    assert_close(rule.nodes()[0], -expected, 1e-14, "left Jacobi node");
+    assert_close(rule.nodes()[1], expected, 1e-14, "right Jacobi node");
+}
+
+#[test]
+fn impossible_integration_grids_fail_before_sampling() {
+    for (steps, end) in [(usize::MAX, 1.0), (3, f64::from_bits(2))] {
+        assert_eq!(
+            fractional_adams(0.5, |_, _| unreachable!(), 0.0, end, steps),
+            Err(MathError::MaxIterations)
+        );
+    }
+    for (intervals, end) in [(usize::MAX - 1, 1.0), (2, f64::from_bits(1))] {
+        assert_eq!(
+            filon_integrate::<f64, _>(
+                |_| unreachable!(),
+                0.0,
+                end,
+                1.0,
+                intervals,
+                FilonTrigKind::Cosine
+            ),
+            Err(MathError::MaxIterations)
+        );
+    }
 }
 
 #[test]
@@ -266,6 +375,79 @@ fn filon_oscillatory_and_2d_iterated_integrals_match_quantlib() {
     assert_close(val_2d.val, 1.0 + 0.5 * e1_m1 * e2_m1, 1e-10, "2D val");
     assert_close(val_2d.d1[0], e1_m1 * e2_m1, 1e-10, "2D d1");
     assert_close(val_2d.d2[0][0], 0.0, 1e-12, "2D d2");
+}
+
+#[test]
+fn rk45_respects_very_short_intervals_and_direction() {
+    for (start, end) in [(0.0, 1e-200), (1e-200, 0.0)] {
+        for h1 in [1e-201, 2e-200] {
+            let config = AdaptiveRungeKuttaConfig {
+                h1,
+                ..Default::default()
+            };
+            let y = adaptive_runge_kutta_1d(
+                |t, _| {
+                    assert!((0.0..=1e-200).contains(&t));
+                    1.0
+                },
+                0.0,
+                start,
+                end,
+                &config,
+            )
+            .unwrap();
+            assert_close(y / (end - start), 1.0, 1e-14, "tiny interval");
+        }
+    }
+}
+
+#[test]
+fn ode_callbacks_receive_only_finite_stage_states() {
+    let ode = |_: f64, y: f64| {
+        assert!(y.is_finite());
+        f64::MAX
+    };
+    assert_eq!(
+        adaptive_runge_kutta_1d(ode, f64::MAX, 0.0, 1.0, &Default::default()),
+        Err(MathError::NonFiniteEvaluation)
+    );
+    assert_eq!(
+        fractional_adams(1.0, ode, f64::MAX, 1.0, 1),
+        Err(MathError::NonFiniteEvaluation)
+    );
+}
+
+#[test]
+fn rk45_requires_time_progress_and_scales_error_by_the_actual_step() {
+    let mut config = AdaptiveRungeKuttaConfig {
+        h1: 1.0,
+        ..Default::default()
+    };
+    // At 2^53 a step of one rounds back to the start.
+    let start = 2.0_f64.powi(53);
+    assert_eq!(
+        adaptive_runge_kutta_1d(|_, _| 1.0, 0.0, start, start + 8.0, &config),
+        Err(MathError::MaxIterations)
+    );
+    config.h1 = 5.0;
+    let snapped = adaptive_runge_kutta_1d(|_, _| 1.0, 0.0, start, start + 8.0, &config).unwrap();
+    assert_close(snapped, 8.0, 1e-14, "rounded step");
+    config.h1 = 1e200;
+    config.eps = 1e-12;
+    config.max_steps = 1;
+    assert_eq!(
+        adaptive_runge_kutta_1d(|_, y| y, 1.0, 0.0, 1.0, &config),
+        Err(MathError::MaxIterations)
+    );
+    config.max_steps = 100;
+    config.hmin = 0.5;
+    assert_eq!(
+        adaptive_runge_kutta_1d(|_, y| y, 1.0, 0.0, 1.0, &config),
+        Err(MathError::MaxIterations)
+    );
+    config.hmin = 0.0;
+    let value = adaptive_runge_kutta_1d(|_, y| y, 1.0, 0.0, 1.0, &config).unwrap();
+    assert_close(value, std::f64::consts::E, 1e-11, "clipped RK45 step");
 }
 
 #[test]

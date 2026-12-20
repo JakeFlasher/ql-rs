@@ -104,20 +104,9 @@ pub(super) fn step_obstacles(
     let partial = schedule
         .crossed_events
         .iter()
-        .filter(|e| {
-            matches!(e.kind, EventKind::Redemption)
-                && contract.spec.spec.corporate_actions.iter().any(|action| {
-                    action.source_id() == e.source_id
-                        && matches!(action, CorporateAction::PartialRedemption { .. })
-                })
-        })
+        .filter(|e| contract.partial_redemption_fraction(e).is_some())
         .map(|e| e.cash_amount)
         .sum::<f64>();
-    let principal_scale = if partial > 0.0 && step > 0 {
-        path.outstanding_principal[step] / path.outstanding_principal[step - 1].max(1e-12)
-    } else {
-        1.0
-    };
     let accrued = if contract.spec.spec.conversion.accrued_interest
         || contract
             .spec
@@ -172,7 +161,7 @@ pub(super) fn step_obstacles(
         if trigger.is_none() || path.conditional_put[step] {
             Some(
                 effective_put_floor_with_notice(
-                    *price * principal_scale,
+                    *price,
                     schedule.put_notice_days,
                     rate,
                     local_hazard,
@@ -186,7 +175,7 @@ pub(super) fn step_obstacles(
     let call = schedule.call_event.as_ref().and_then(|(price, trigger)| {
         (trigger.is_none() || path.soft_call[step]).then(|| {
             effective_call_ceiling_with_notice(
-                *price * principal_scale,
+                *price,
                 schedule.call_notice_days,
                 schedule.conv_avail,
                 diluted_base_ratio + make_whole_ratio * dilution_multiplier,
@@ -745,31 +734,17 @@ pub(super) fn apply_path_event(
             // matching market entries were excluded from the separate cash jumps.
             let cum_dividend_spot = *spot;
             *spot = (*spot - event.cash_amount).max(0.0);
-            if let Some(action) = contract
-                .spec
-                .spec
-                .corporate_actions
-                .iter()
-                .find(|action| action.source_id() == event.source_id)
-            {
-                let mut ratio = contract.spec.spec.face_per_unit / conversion_price.max(1e-12);
-                crate::state::apply_corporate_action_terms_with_spot(
-                    &contract.spec,
-                    conversion_price,
-                    &mut ratio,
-                    action,
-                    Some(cum_dividend_spot),
-                );
-            }
+            let mut ratio = contract.spec.spec.face_per_unit / conversion_price.max(1e-12);
+            crate::state::apply_dividend_terms(
+                &contract.spec,
+                conversion_price,
+                &mut ratio,
+                event.cash_amount,
+                Some(cum_dividend_spot),
+            );
         }
         EventKind::Redemption => {
-            if let Some(CorporateAction::PartialRedemption { fraction, .. }) =
-                contract.spec.spec.corporate_actions.iter().find(|action| {
-                    action.source_id() == event.source_id
-                        || (action.date() == event.date
-                            && matches!(action, CorporateAction::PartialRedemption { .. }))
-                })
-            {
+            if let Some(fraction) = contract.partial_redemption_fraction(event) {
                 *principal *= (1.0 - fraction).max(0.0);
             }
         }
@@ -919,20 +894,9 @@ pub(super) fn terminal_payoff(
     let partial = context
         .events
         .iter()
-        .filter(|e| {
-            matches!(e.kind, EventKind::Redemption)
-                && contract.spec.spec.corporate_actions.iter().any(|a| {
-                    a.source_id() == e.source_id
-                        && matches!(a, CorporateAction::PartialRedemption { .. })
-                })
-        })
+        .filter(|e| contract.partial_redemption_fraction(e).is_some())
         .map(|e| e.cash_amount)
         .sum::<f64>();
-    let principal_scale = if partial > 0.0 && step > 0 {
-        path.outstanding_principal[step] / path.outstanding_principal[step - 1]
-    } else {
-        1.0
-    };
     let redemption_cash = context.terminal_cash - context.terminal_coupon - partial;
     let terminal_coupon = context.terminal_coupon;
     let mandatory = context.mandatory;
@@ -993,7 +957,7 @@ pub(super) fn terminal_payoff(
             ..
         } if trigger.is_none() || path.soft_call[step] => {
             let effective = effective_call_ceiling_with_notice(
-                *price * principal_scale,
+                *price,
                 *notice_days,
                 conversion_allowed,
                 diluted_base_ratio,
@@ -1015,7 +979,7 @@ pub(super) fn terminal_payoff(
         EventKind::HolderPut { price, trigger, .. }
             if trigger.is_none() || path.conditional_put[step] =>
         {
-            Some(*price * principal_scale)
+            Some(*price)
         }
         _ => None,
     });

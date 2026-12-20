@@ -4,7 +4,7 @@ use crate::{
     CpiInterpolation, CpiObservation, DatedCpiError, MonthlyCpiHistory, MonthlyCpiIndex,
     cpi_month_offset, cpi_month_start,
 };
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_time::{Date, days_in_month};
 use thiserror::Error;
 
@@ -130,69 +130,72 @@ impl YoyObservation {
         mut forecast_yoy: impl FnMut(Date) -> Result<T, E>,
         mut forecast_cpi: impl FnMut(Date) -> Result<T, E>,
     ) -> Result<T, E> {
-        let idx = history.index();
-        let boundary = idx.availability_month(as_of).map_err(DatedYoyError::from)?;
-        if let YoyHistory::Ratio(levels) = history
-            && self.observation.second_month().is_some()
-        {
-            // The regime follows the *unlagged* contract month. Merely deciding
-            // the regime must not require an otherwise-unused mandatory print.
-            let month = cpi_month_start(self.contract).map_err(DatedYoyError::from)?;
-            if month < boundary
-                || month == boundary
-                    && idx
-                        .historical_level(month, as_of, levels)
-                        .map_err(DatedYoyError::from)?
-                        .is_some()
+        TapeScope::rollback_on_err(|| {
+            let idx = history.index();
+            let boundary = idx.availability_month(as_of).map_err(DatedYoyError::from)?;
+            if let YoyHistory::Ratio(levels) = history
+                && self.observation.second_month().is_some()
             {
-                let (y, m, d) = self.contract.ymd();
-                let prev = Date::from_ymd(y - 1, m, d.min(days_in_month(y - 1, m)))
-                    .map_err(DatedCpiError::from)
-                    .map_err(DatedYoyError::from)?;
-                let prior = CpiObservation::resolve(prev, self.lag, CpiInterpolation::Linear)
-                    .map_err(DatedYoyError::from)?;
-                let mut level = |o: CpiObservation| {
-                    o.level(idx, as_of, levels, |d| forecast_cpi(d).map_err(CpiLookup))
-                        .map_err(|e| e.0)
-                };
-                let a = level(self.observation)?;
-                let b = level(prior)?;
-                return Ok(checked_rate((a - b) / b)?);
-            }
-        }
-        let mut rate = |month| -> Result<T, E> {
-            match history {
-                YoyHistory::Quoted(h) if month <= boundary => {
-                    if let Some(r) = lookup_month(&h.rates, month) {
-                        return Ok(T::from_f64(r));
-                    }
-                    if month < boundary {
-                        return Err(DatedYoyError::MissingFixing(month).into());
-                    }
-                }
-                YoyHistory::Ratio(h) => {
-                    if let Some(a) = idx
-                        .historical_level(month, as_of, h)
-                        .map_err(DatedYoyError::from)?
-                    {
-                        let prior = cpi_month_offset(month, -12).map_err(DatedYoyError::from)?;
-                        let b = idx
-                            .historical_level(prior, as_of, h)
+                // The regime follows the *unlagged* contract month. Merely deciding
+                // the regime must not require an otherwise-unused mandatory print.
+                let month = cpi_month_start(self.contract).map_err(DatedYoyError::from)?;
+                if month < boundary
+                    || month == boundary
+                        && idx
+                            .historical_level(month, as_of, levels)
                             .map_err(DatedYoyError::from)?
-                            .ok_or(DatedYoyError::Cpi(DatedCpiError::MissingFixing(prior)))?;
-                        return Ok(checked_rate(T::from_f64((a - b) / b))?);
-                    }
+                            .is_some()
+                {
+                    let (y, m, d) = self.contract.ymd();
+                    let prev = Date::from_ymd(y - 1, m, d.min(days_in_month(y - 1, m)))
+                        .map_err(DatedCpiError::from)
+                        .map_err(DatedYoyError::from)?;
+                    let prior = CpiObservation::resolve(prev, self.lag, CpiInterpolation::Linear)
+                        .map_err(DatedYoyError::from)?;
+                    let mut level = |o: CpiObservation| {
+                        o.level(idx, as_of, levels, |d| forecast_cpi(d).map_err(CpiLookup))
+                            .map_err(|e| e.0)
+                    };
+                    let a = level(self.observation)?;
+                    let b = level(prior)?;
+                    return Ok(checked_rate((a - b) / b)?);
                 }
-                _ => {}
             }
-            Ok(checked_rate(forecast_yoy(month)?)?)
-        };
-        let a = rate(self.observation.first_month())?;
-        if let Some((m, w)) = self.observation.second_month() {
-            let b = rate(m)?;
-            Ok(checked_rate((b - a).mul_add(T::from_f64(w), a))?)
-        } else {
-            Ok(a)
-        }
+            let mut rate = |month| -> Result<T, E> {
+                match history {
+                    YoyHistory::Quoted(h) if month <= boundary => {
+                        if let Some(r) = lookup_month(&h.rates, month) {
+                            return Ok(T::from_f64(r));
+                        }
+                        if month < boundary {
+                            return Err(DatedYoyError::MissingFixing(month).into());
+                        }
+                    }
+                    YoyHistory::Ratio(h) => {
+                        if let Some(a) = idx
+                            .historical_level(month, as_of, h)
+                            .map_err(DatedYoyError::from)?
+                        {
+                            let prior =
+                                cpi_month_offset(month, -12).map_err(DatedYoyError::from)?;
+                            let b = idx
+                                .historical_level(prior, as_of, h)
+                                .map_err(DatedYoyError::from)?
+                                .ok_or(DatedYoyError::Cpi(DatedCpiError::MissingFixing(prior)))?;
+                            return Ok(checked_rate(T::from_f64((a - b) / b))?);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(checked_rate(forecast_yoy(month)?)?)
+            };
+            let a = rate(self.observation.first_month())?;
+            if let Some((m, w)) = self.observation.second_month() {
+                let b = rate(m)?;
+                Ok(checked_rate((b - a).mul_add(T::from_f64(w), a))?)
+            } else {
+                Ok(a)
+            }
+        })
     }
 }

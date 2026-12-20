@@ -12,6 +12,7 @@ use ql_instruments::{
     DatedEquityMarket, DatedEquityMarketError, EquityDiscountCurve, EquityVarianceCurve, OptionType,
 };
 use ql_math::quadrature::{GaussLegendreRule, gauss_legendre};
+use ql_math::sample_moments::AntitheticStats;
 use ql_math::{MathError, PhiloxRng, bivariate_normal_cdf, probabilist_gauss_hermite};
 use ql_mc::{MAX_SOBOL_DIMENSION, SobolGenerator};
 use ql_time::{Date, DayCounter};
@@ -589,6 +590,7 @@ pub struct WorstOfBasketSwapValuation<T: Real = f64> {
     pub funding_leg_npv: T,
     pub downside_put_npv: T,
     pub autocall_probabilities: Vec<T>,
+    /// Path dispersion diagnostic for a single deterministic Sobol sequence.
     pub std_error: f64,
     pub num_paths: usize,
 }
@@ -730,7 +732,7 @@ impl<T: Real> DatedWorstOfBasketSwap<T> {
             .then(|| SobolGenerator::try_new(dim).map_err(|_| inv("Sobol init failed")))
             .transpose()?;
         let philox = PhiloxRng::new(config.fallback_seed);
-        let signs: &[f64] = if config.antithetic {
+        let signs: &[f64] = if config.antithetic && config.num_paths > 1 {
             &[1.0, -1.0]
         } else {
             &[1.0]
@@ -741,7 +743,8 @@ impl<T: Real> DatedWorstOfBasketSwap<T> {
             (vec![0.0_f64; dim], vec![T::zero(); d], vec![T::zero(); d]);
         let (mut ac_buf, mut sum_ac) = (vec![T::zero(); m], vec![T::zero(); m]);
         let (mut sum_st, mut sum_fu, mut sum_pu) = (T::zero(), T::zero(), T::zero());
-        let (mut mean_val, mut m2_val) = (0.0_f64, 0.0_f64);
+        let mut stats = AntitheticStats::new(config.antithetic);
+        let numerical = |_| WorstOfResettableFvaError::Numerical;
         let (eps, temp) = (config.indicator_eps, config.smooth_min_temp);
 
         let mut eval_path = |z_vec: &[f64], sign: f64, ac_out: &mut [T]| -> (T, T, T) {
@@ -812,8 +815,12 @@ impl<T: Real> DatedWorstOfBasketSwap<T> {
                 }
             }
             let (mut st, mut fu, mut pu) = (T::zero(), T::zero(), T::zero());
-            for &sgn in signs {
+            // An unpaired final draw retains the same weight as each paired path.
+            for &sgn in signs.iter().take(config.num_paths - s * signs.len()) {
                 let (a, b, c) = eval_path(&raw_z, sgn, &mut ac_buf);
+                stats
+                    .push((a.val() - c.val() - b.val()) * self.notional.val())
+                    .map_err(numerical)?;
                 st += a * inv_s;
                 fu += b * inv_s;
                 pu += c * inv_s;
@@ -824,13 +831,9 @@ impl<T: Real> DatedWorstOfBasketSwap<T> {
             sum_st += st;
             sum_fu += fu;
             sum_pu += pu;
-            let sample_swap = ((st - pu - fu) * self.notional).val();
-            let delta = sample_swap - mean_val;
-            mean_val += delta / (s + 1) as f64;
-            m2_val += delta * (sample_swap - mean_val);
         }
 
-        let inv_n = 1.0 / n_samples as f64;
+        let inv_n = signs.len() as f64 / config.num_paths as f64;
         let (st, fu, pu) = (
             sum_st * self.notional * inv_n,
             sum_fu * self.notional * inv_n,
@@ -838,16 +841,9 @@ impl<T: Real> DatedWorstOfBasketSwap<T> {
         );
         let swap_npv = st - pu - fu;
         let autocall_probabilities: Vec<T> = sum_ac.into_iter().map(|p| p * inv_n).collect();
-        let std_error = if n_samples > 1 {
-            (m2_val / ((n_samples - 1) as f64 * n_samples as f64)).sqrt()
-        } else {
-            0.0
-        };
+        let (_, std_error) = stats.finish().map_err(numerical)?;
         check_num(&[swap_npv, st, fu, pu])?;
         check_num(&autocall_probabilities)?;
-        if !std_error.is_finite() {
-            return Err(WorstOfResettableFvaError::Numerical);
-        }
         Ok(WorstOfBasketSwapValuation {
             swap_npv,
             structured_leg_npv: st,
@@ -855,7 +851,7 @@ impl<T: Real> DatedWorstOfBasketSwap<T> {
             downside_put_npv: pu,
             autocall_probabilities,
             std_error,
-            num_paths: n_samples * signs.len(),
+            num_paths: config.num_paths,
         })
     }
 }

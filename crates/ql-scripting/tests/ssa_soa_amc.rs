@@ -1,6 +1,6 @@
 use ql_scripting::{
     HistoricalFixings, MultiAssetExpr, ScriptingCompileError, SsaCompiler, SsaOpcode, SsaProgram,
-    ridge_regression,
+    eval_amc_lsmc_step_generic, regression_vjp, ridge_regression,
 };
 
 #[test]
@@ -31,13 +31,103 @@ fn historical_fixings_specialize_to_constants() {
 }
 
 #[test]
-fn ridge_regression_and_vjp_are_finite() {
+fn ridge_regression_and_vjp_reproduce_a_linear_fit() {
     let phi = [1.0, 0.0, 1.0, 1.0, 1.0, 2.0];
     let y = [1.0, 2.0, 3.0];
-    let beta = ridge_regression(&phi, &y, 3, 2, 1e-8).unwrap();
-    assert!(beta.iter().all(|x| x.is_finite()));
-    let (bp, by) = ql_scripting::regression_vjp(&phi, &y, &[1.0, 1.0, 1.0], 3, 2, 1e-8).unwrap();
-    assert!(bp.iter().chain(by.iter()).all(|x| x.is_finite()));
+    let beta = ridge_regression(&phi, &y, 3, 2, 0.0).unwrap();
+    assert!(beta.iter().all(|x| (x - 1.).abs() < 1e-14));
+    let (bp, by) = regression_vjp(&phi, &y, &[1.; 3], 3, 2, 0.0).unwrap();
+    assert!(bp.iter().all(|g| g.abs() < 1e-14));
+    assert!(by.iter().all(|g| (g - 1.).abs() < 1e-14));
+
+    // At unit ridge the normal matrix is [[4, 3], [3, 6]].
+    let beta = ridge_regression(&phi, &y, 3, 2, 1.).unwrap();
+    assert!((beta[0] - 0.8).abs() < 1e-14 && (beta[1] - 14. / 15.).abs() < 1e-14);
+    let (bp, by) = regression_vjp(&phi, &y, &[1.; 3], 3, 2, 1.).unwrap();
+    assert!(bp.iter().all(|g| g.is_finite()));
+    assert!(
+        by.iter()
+            .zip([0.6, 0.8, 1.])
+            .all(|(g, want)| (g - want).abs() < 1e-14)
+    );
+}
+
+#[test]
+fn ridge_rejects_dimension_overflow_and_nonfinite_ad_lanes() {
+    use ql_ad::Dual2;
+    let y = [1., 2.];
+    assert!(ridge_regression(&[], &y, 2, usize::MAX, 0.).is_err());
+    assert!(regression_vjp(&[], &y, &y, 2, usize::MAX, 0.).is_err());
+    assert!(eval_amc_lsmc_step_generic(&y, &y, &[], usize::MAX, 0., 0.1).is_err());
+
+    let y = y.map(Dual2::<2>::from_value);
+    let mut basis = [Dual2::from_value(1.); 2];
+    basis[1].d2[0][1] = f64::NAN;
+    assert!(eval_amc_lsmc_step_generic(&y, &y, &basis, 1, 0., 0.1).is_err());
+}
+
+#[test]
+fn ssa_rejects_invalid_slots_and_hidden_nonfinite_values() {
+    use MultiAssetExpr::*;
+    let compiler = SsaCompiler::default();
+    for expr in [
+        Asset(usize::MAX),
+        Var(usize::MAX),
+        Fixing {
+            asset: 0,
+            fixing: usize::MAX,
+        },
+        Const(2.).barrier(1., -0.1),
+        Const(2.).barrier(f64::NAN, 0.),
+        Historical {
+            asset: 0,
+            time: f64::NEG_INFINITY,
+            value: 1.,
+        },
+    ] {
+        assert!(compiler.compile_one(&expr).is_err());
+    }
+    let mut expr = compiler
+        .compile_one(&(Spot / Const(0.)).min(Const(1.)))
+        .unwrap();
+    assert!(expr.eval_path(&[1.], &[]).is_err());
+    expr.instructions[0] = SsaOpcode::Add { dst: 0, a: 1, b: 1 };
+    assert!(expr.validate().is_err());
+}
+
+#[test]
+fn continuation_writes_its_destination_across_evaluators() {
+    use ql_scripting::{ScriptLoweringConfig, lower_to_compiled_multi_asset, parse_script_dsl};
+
+    let prog = parse_script_dsl("event 1 { pay(spot(), 1); }").unwrap();
+    let mut script =
+        lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap();
+    script.ssa = SsaProgram {
+        instructions: vec![
+            SsaOpcode::Asset(0),
+            SsaOpcode::Const(2.),
+            SsaOpcode::Add { dst: 3, a: 0, b: 1 },
+            SsaOpcode::Continuation {
+                dst: 2,
+                continuation: 0,
+            },
+        ],
+        outputs: vec![3],
+        registers: 4,
+        num_assets: 1,
+        num_vars: 0,
+        fixing_count: 0,
+    };
+    assert_eq!(script.ssa.eval_path(&[5.], &[]).unwrap(), [7.]);
+    assert_eq!(script.eval_path(&[5.]).unwrap(), 7.);
+    assert_eq!(script.eval_path_generic(&[5.]).unwrap(), 7.);
+    assert_eq!(script.eval_path_aad(&[5.]).unwrap(), (7., vec![1.]));
+    let batch = &[&[5.; 9][..]];
+    assert_eq!(script.eval_f64x8(batch).unwrap(), [7.; 9]);
+    assert_eq!(
+        script.eval_f64x8_aad(batch).unwrap(),
+        (vec![7.; 9], vec![vec![1.; 9]])
+    );
 }
 
 #[test]
@@ -50,6 +140,7 @@ fn ssa_program_multi_asset_eval_path_validation_amc_and_fixings() {
         vec![vec![30.0]]
     );
     assert_eq!(p.eval_path(&[10.0, 20.0], &[]).unwrap(), vec![30.0]);
+    assert!(p.eval_soa(&[&[10.0], &[20.0, 21.0]], &[], None).is_err());
 
     // 2. validate() rejects instructions.len() > registers and out-of-range Exercise.intrinsic.
     let bad_len = SsaProgram {
@@ -129,4 +220,17 @@ fn ssa_program_multi_asset_eval_path_validation_amc_and_fixings() {
         .unwrap();
     assert_eq!(amc_out[0], vec![15.0, 12.0]);
     assert_eq!(amc_out[1], vec![5.0, 5.0]);
+
+    // A continuation can come from the external AMC table without a local register.
+    let mut external = amc_prog;
+    if let SsaOpcode::Exercise { continuation, .. } = &mut external.instructions[3] {
+        *continuation = 3;
+    }
+    assert!(external.validate().is_err());
+    assert_eq!(
+        external
+            .eval_soa_with_amc(&[&[10.0, 2.0]], &[5.0], &[0., 0., 0., 12.], None)
+            .unwrap(),
+        amc_out
+    );
 }

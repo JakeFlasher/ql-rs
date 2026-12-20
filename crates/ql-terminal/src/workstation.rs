@@ -81,60 +81,6 @@ struct XvaCacheKey {
     scenario: ScenarioKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CapitalQuoteCacheKey {
-    ref_date: i32,
-    tick: usize,
-    scenario: ScenarioKind,
-    spec_bits: u64,
-    quote_ids: Vec<String>,
-    quote_bits: Vec<u64>,
-    market_bits: Vec<u64>,
-    inflation_quotes: Vec<(String, u64)>,
-}
-
-impl CapitalQuoteCacheKey {
-    fn from_snapshot(
-        snapshot: &crate::capital_quote::CapitalQuoteSnapshotV15,
-        tick: usize,
-    ) -> Self {
-        let market = &snapshot.market_binding;
-        let bits = ql_portfolio::canonical_f64_bits;
-        let inflation_quotes = market
-            .inflation_quotes
-            .iter()
-            .map(|(id, quote)| (id.clone(), bits(*quote)))
-            .collect::<Vec<_>>();
-        let mut market_bits = Vec::with_capacity(3 + 3 + inflation_quotes.len() + 7);
-        market_bits.extend(market.ois_quotes.iter().copied().map(bits));
-        market_bits.extend(market.fwd_quotes.iter().copied().map(bits));
-        market_bits.extend(inflation_quotes.iter().map(|(_, quote)| *quote));
-        market_bits.extend([
-            bits(market.eq_spot),
-            bits(market.eq_vol),
-            bits(market.heston_params.v0),
-            bits(market.heston_params.kappa),
-            bits(market.heston_params.theta),
-            bits(market.heston_params.sigma_v),
-            bits(market.heston_params.rho),
-        ]);
-        let tick_key = if matches!(snapshot.scenario, ScenarioKind::Normal) {
-            tick
-        } else {
-            0
-        };
-        Self {
-            ref_date: market.ref_date.0,
-            tick: tick_key,
-            scenario: snapshot.scenario,
-            spec_bits: snapshot.spec_key,
-            quote_ids: snapshot.quote_ids.clone(),
-            quote_bits: snapshot.quote_key_bits(),
-            market_bits,
-            inflation_quotes,
-        }
-    }
-}
 type XvaMetricsCacheValue = (f64, f64, f64);
 
 fn get_or_insert_cached<K: PartialEq, V: Clone>(
@@ -235,13 +181,6 @@ pub(super) struct ChartCacheEntry {
     pub(super) canvas: BrailleCanvas,
 }
 
-#[derive(Clone)]
-pub(super) struct ScenarioFrameCacheEntry {
-    pub(super) scenario: ScenarioKind,
-    pub(super) market: MarketSnapshot,
-    pub(super) frame: WorkstationFrameData,
-}
-
 pub struct DeskWorkstation {
     pub dag: PortfolioDag,
     pub base_market: MarketSnapshot,
@@ -265,7 +204,7 @@ pub struct DeskWorkstation {
     pub(super) chart_cache: RefCell<Vec<ChartCacheEntry>>,
     /// Completed telemetry frames keyed by immutable scenario/market state.
     /// A small vector keeps iteration deterministic and avoids hash overhead.
-    pub(super) scenario_frame_cache: Vec<ScenarioFrameCacheEntry>,
+    pub(super) scenario_frame_cache: Vec<WorkstationFrameData>,
     convertible_desk_snapshot: Option<ConvertibleDeskSnapshot>,
     convertible_quote_novation_snapshot:
         Option<crate::scenario::ConvertibleQuoteNovationDeskSnapshot>,
@@ -276,12 +215,11 @@ pub struct DeskWorkstation {
     convertible_predeal_snapshot: Option<crate::scenario::ConvertiblePreDealDeskSnapshot>,
     convertible_credit_stress_snapshot:
         Option<crate::scenario::ConvertibleCreditStressDeskSnapshot>,
-    convertible_capital_quote_snapshot_v15: Option<crate::capital_quote::CapitalQuoteSnapshotV15>,
+    capital_quote_frame: Option<crate::capital_quote::CapitalQuoteFrameV15>,
     convertible_margin_risk:
         Option<std::sync::Arc<ql_portfolio::ConvertibleNettingSetMarginRiskReport>>,
     convertible_snapshot_market: Option<MarketSnapshot>,
     convertible_snapshot_base_market: Option<MarketSnapshot>,
-    capital_quote_cache_key: Option<CapitalQuoteCacheKey>,
 }
 impl DeskWorkstation {
     pub(super) fn workstation_netting_set_swap(fixed_rate: f64) -> NettingSetSwap {
@@ -373,12 +311,12 @@ impl DeskWorkstation {
         ];
         let mut dag = PortfolioDag::new();
         let summary = dag.evaluate_portfolio(&market, &trades);
-        Self {
+        let mut desk = Self {
             dag,
             base_market: market,
             scenario: ScenarioKind::Normal,
             chart_mode: ChartMode::YieldAndInflationCurves,
-            npv_history: vec![summary.total_npv],
+            npv_history: Vec::new(),
             trades,
             last_summary: summary,
             tick: 0,
@@ -398,12 +336,17 @@ impl DeskWorkstation {
             convertible_multi_pillar_quote_snapshot: None,
             convertible_predeal_snapshot: None,
             convertible_credit_stress_snapshot: None,
-            convertible_capital_quote_snapshot_v15: None,
+            capital_quote_frame: None,
             convertible_margin_risk: None,
             convertible_snapshot_market: None,
             convertible_snapshot_base_market: None,
-            capital_quote_cache_key: None,
-        }
+        };
+        // Opening and subsequent marks must include the same positions.
+        let (_, _, _, cds_npv) = desk.credit_metrics(&desk.base_market, desk.scenario);
+        let (_, inflation_npv) = desk.inflation_metrics(&desk.base_market, desk.scenario);
+        desk.npv_history
+            .push(desk.last_summary.total_npv + cds_npv + inflation_npv);
+        desk
     }
     pub(super) fn evaluate_scenario_portfolio(
         &mut self,
@@ -434,11 +377,10 @@ impl DeskWorkstation {
 
     fn clear_derived_convertible_proposals(&mut self) {
         self.convertible_credit_stress_snapshot = None;
-        self.convertible_capital_quote_snapshot_v15 = None;
+        self.capital_quote_frame = None;
         self.convertible_cross_factor_stress_snapshot = None;
         self.convertible_quote_novation_snapshot = None;
         self.convertible_multi_pillar_quote_snapshot = None;
-        self.capital_quote_cache_key = None;
     }
 
     fn matches_live_market(&self, bound: &MarketSnapshot) -> bool {
@@ -611,9 +553,8 @@ impl DeskWorkstation {
         self.convertible_multi_pillar_quote_snapshot = None;
     }
 
-    /// Install an owned capital quote only when it is bound to the live
-    /// market and scenario.  The cache key carries every market/quote bit and
-    /// the capital-spec key, so a normal intraday spot tick cannot reuse it.
+    /// The owned snapshot freezes its quotes and spec. Normal quotes also
+    /// expire on the next tick, even when the live market is unchanged.
     pub fn try_install_convertible_capital_quote_snapshot_v15(
         &mut self,
         snapshot: crate::capital_quote::CapitalQuoteSnapshotV15,
@@ -622,9 +563,12 @@ impl DeskWorkstation {
         if !self.matches_live_binding(snapshot.scenario, snapshot.as_of, &snapshot.market_binding) {
             return Err("capital quote snapshot differs from current market/scenario");
         }
-        self.capital_quote_cache_key =
-            Some(CapitalQuoteCacheKey::from_snapshot(&snapshot, self.tick));
-        self.convertible_capital_quote_snapshot_v15 = Some(snapshot);
+        // Expire the old panel now so its next-tick cleanup cannot discard the new quote.
+        self.clear_stale_convertible_snapshots(&snapshot.market_binding);
+        self.capital_quote_frame = Some(crate::capital_quote::CapitalQuoteFrameV15 {
+            snapshot,
+            tick: self.tick,
+        });
         Ok(())
     }
 
@@ -643,17 +587,17 @@ impl DeskWorkstation {
     pub fn convertible_capital_quote_snapshot_v15(
         &self,
     ) -> Option<&crate::capital_quote::CapitalQuoteSnapshotV15> {
-        let snapshot = self.convertible_capital_quote_snapshot_v15.as_ref()?;
-        if !self.matches_live_binding(snapshot.scenario, snapshot.as_of, &snapshot.market_binding) {
+        let frame = self.capital_quote_frame.as_ref()?;
+        let snapshot = &frame.snapshot;
+        if snapshot.scenario == ScenarioKind::Normal && frame.tick != self.tick {
             return None;
         }
-        let key = CapitalQuoteCacheKey::from_snapshot(snapshot, self.tick);
-        (self.capital_quote_cache_key.as_ref() == Some(&key)).then_some(snapshot)
+        self.matches_live_binding(snapshot.scenario, snapshot.as_of, &snapshot.market_binding)
+            .then_some(snapshot)
     }
 
     pub fn clear_convertible_capital_quote_snapshot_v15(&mut self) {
-        self.convertible_capital_quote_snapshot_v15 = None;
-        self.capital_quote_cache_key = None;
+        self.capital_quote_frame = None;
     }
 
     pub fn try_install_convertible_capital_quote_snapshot(
@@ -862,37 +806,35 @@ impl DeskWorkstation {
         Some(snapshot)
     }
 
+    fn clear_stale_convertible_snapshots(&mut self, market: &MarketSnapshot) {
+        let market_changed = self
+            .convertible_snapshot_market
+            .as_ref()
+            .is_some_and(|bound| !ql_portfolio::same_market_snapshot(bound, market));
+        let scenario_changed = self
+            .convertible_desk_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.scenario != self.scenario);
+        let base_changed = self
+            .convertible_snapshot_base_market
+            .as_ref()
+            .is_some_and(|bound| !ql_portfolio::same_market_snapshot(bound, &self.base_market));
+        if scenario_changed
+            || base_changed
+            || (market_changed && self.scenario != ScenarioKind::Normal)
+        {
+            self.invalidate_convertible_desk_snapshot();
+        } else if market_changed {
+            self.convertible_predeal_snapshot = None;
+            self.clear_derived_convertible_proposals();
+        }
+    }
+
     pub(super) fn active_convertible_desk_snapshot(
         &mut self,
         market: &MarketSnapshot,
     ) -> Option<ConvertibleDeskSnapshot> {
-        if self
-            .convertible_snapshot_market
-            .as_ref()
-            .is_some_and(|bound| !ql_portfolio::same_market_snapshot(bound, market))
-        {
-            self.convertible_predeal_snapshot = None;
-            self.clear_derived_convertible_proposals();
-        }
-        let stale = self
-            .convertible_snapshot_market
-            .as_ref()
-            .is_some_and(|bound| {
-                self.scenario != ScenarioKind::Normal
-                    && !ql_portfolio::same_market_snapshot(bound, market)
-            })
-            || self
-                .convertible_desk_snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.scenario != self.scenario);
-        let stale = stale
-            || self
-                .convertible_snapshot_base_market
-                .as_ref()
-                .is_some_and(|bound| !ql_portfolio::same_market_snapshot(bound, &self.base_market));
-        if stale {
-            self.invalidate_convertible_desk_snapshot();
-        }
+        self.clear_stale_convertible_snapshots(market);
         self.convertible_desk_snapshot.clone()
     }
     /// Credit-sensitive telemetry bump shared by every live-metric wrapper.

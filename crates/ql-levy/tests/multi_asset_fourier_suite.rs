@@ -2,11 +2,11 @@ use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
 use ql_instruments::OptionType;
 use ql_levy::{
     BlackScholesLevy, CgmyProcess, FactorLevyProcess2D, GridInterpolation, HurdZhouFftConfig,
-    HurdZhouQuadConfig, KouJumpDiffusion, LevyComponent, MertonJumpDiffusion, MultiAssetFactorLevy,
-    SpreadOptionSpec, VarianceGamma, complex_ln_gamma, hurd_zhou_log_payoff_transform,
-    hurd_zhou_payoff_transform, kirk_spread_approximation, margrabe_black_scholes_price,
-    price_exchange_levy_margrabe, price_spread_hurd_zhou, price_spread_hurd_zhou_fft_grid,
-    try_implied_correlation_spread, try_implied_spread_vol,
+    HurdZhouQuadConfig, KouJumpDiffusion, LevyComponent, LevyModel, MertonJumpDiffusion,
+    MultiAssetFactorLevy, SpreadOptionSpec, VarianceGamma, complex_ln_gamma,
+    hurd_zhou_log_payoff_transform, hurd_zhou_payoff_transform, kirk_spread_approximation,
+    margrabe_black_scholes_price, price_exchange_levy_margrabe, price_spread_hurd_zhou,
+    price_spread_hurd_zhou_fft_grid, try_implied_correlation_spread, try_implied_spread_vol,
 };
 use ql_vol::{TwoAssetIntegration, TwoAssetLaw, TwoAssetModel};
 use std::f64::consts::{PI, TAU};
@@ -358,6 +358,180 @@ fn multivariate_factor_levy_martingale_cumulants_and_correlation() {
     let (m2r, m2i) = pair.joint_char_function(0.0, 0.0, 0.0, -1.0, t).unwrap();
     assert!((m1r - ((r - q[0]) * t).exp()).abs() < 1e-13 && m1i.abs() < 1e-14);
     assert!((m2r - ((r - q[2]) * t).exp()).abs() < 1e-13 && m2i.abs() < 1e-14);
+}
+
+#[test]
+fn near_perfect_gaussian_hedge_preserves_atm_price_and_greeks() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let s1 = D::variable(50.0, 1);
+    let (s2, w1, w2) = (c(200.0), c(2.0), c(0.5));
+    let (zero, one) = (c(0.0), c(1.0));
+    for (gap, t) in [
+        (2.0_f64.powi(-31), 1.),
+        (-2.0_f64.powi(-40), 1.),
+        (1e-15, 2.),
+    ] {
+        let sig1 = c(0.25);
+        let sig2 = D::variable(0.25 + gap, 0);
+        let gap = sig2.val - sig1.val;
+        let expiry = c(t);
+        let bs =
+            FactorLevyProcess2D::bivariate_black_scholes(sig1, sig2, one, zero, [zero; 2]).unwrap();
+        let factor = FactorLevyProcess2D::single_factor(
+            BlackScholesLevy { sigma: one },
+            [-sig1, -sig2],
+            [BlackScholesLevy { sigma: zero }; 2],
+            zero,
+            [zero; 2],
+        )
+        .unwrap();
+        assert_eq!(bs.spread_diff_variance(expiry).unwrap().val, gap * gap * t);
+        for kind in [OptionType::Call, OptionType::Put] {
+            let spec = SpreadOptionSpec {
+                spot1: s1,
+                spot2: s2,
+                weight1: w1,
+                weight2: w2,
+                strike: zero,
+                expiry,
+                option_type: kind,
+            };
+            for price in [
+                price_exchange_levy_margrabe(&bs, s1, s2, w1, w2, expiry, kind).unwrap(),
+                price_exchange_levy_margrabe(&factor, s1, s2, w1, w2, expiry, kind).unwrap(),
+                margrabe_black_scholes_price(
+                    s1, s2, w1, w2, sig1, sig2, one, zero, zero, expiry, kind,
+                )
+                .unwrap(),
+                kirk_spread_approximation(&spec, sig1, sig2, one, zero, zero, zero).unwrap(),
+            ] {
+                // Equal weighted forwards of 100. At these gaps the cubic term is below roundoff.
+                let sd = gap.abs() * t.sqrt();
+                let d_sd = gap.signum() * t.sqrt();
+                let phi = 1.0 / TAU.sqrt();
+                let sign = if kind.is_call() { 1.0 } else { -1.0 };
+                assert!((price.val / sd - 100.0 * phi).abs() < 1e-12);
+                assert!((price.d1[0] - d_sd * 100.0 * phi).abs() < 1e-12);
+                assert!((price.d1[1] - (sign + sd * phi)).abs() < 1e-14);
+                assert!((price.d2[0][0] / sd + 25.0 * t * phi).abs() < 1e-12);
+                assert!((price.d2[1][1] * sd - 0.04 * phi).abs() < 1e-14);
+                assert!((price.d2[0][1] - d_sd * phi).abs() < 1e-14);
+            }
+        }
+    }
+
+    let rho = 1.0_f64.next_down();
+    let bs = FactorLevyProcess2D::bivariate_black_scholes(0.2, 0.2, rho, 0.0, [0.0; 2]).unwrap();
+    assert_eq!(
+        bs.spread_diff_variance(1.0).unwrap(),
+        0.2 * 0.2 * 2.0 * (1.0 - rho)
+    );
+}
+
+#[test]
+fn kirk_at_zero_strike_matches_margrabe_and_preserves_strike_greeks() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let (zero, one) = (c(0.), c(1.));
+    let (s1, s2) = (D::variable(49., 0), c(49.));
+    for kind in [OptionType::Call, OptionType::Put] {
+        let mut spec = SpreadOptionSpec {
+            spot1: s1,
+            spot2: s2,
+            weight1: one,
+            weight2: one,
+            strike: zero,
+            expiry: one,
+            option_type: kind,
+        };
+        // 49 * (1 / 49) rounds below one even though the strike is exactly zero.
+        for sigma in [0.2, 0.2_f64.next_up(), 0.2_f64.next_down()] {
+            let sig2 = D::variable(sigma, 1);
+            let kirk =
+                kirk_spread_approximation(&spec, c(0.2), sig2, one, zero, zero, zero).unwrap();
+            let exact = margrabe_black_scholes_price(
+                s1,
+                s2,
+                one,
+                one,
+                c(0.2),
+                sig2,
+                one,
+                zero,
+                zero,
+                one,
+                kind,
+            )
+            .unwrap();
+            assert_eq!(kirk.val, exact.val);
+            assert_eq!(kirk.d1, exact.d1);
+            assert_eq!(kirk.d2, exact.d2);
+        }
+
+        // A live correlation still differentiates the full variance at rho=1.
+        let sigma2 = 0.125;
+        let v = 0.25 - sigma2;
+        let phi = (v * 0.5).norm_pdf();
+        let rho = D::variable(1., 1);
+        let correlated =
+            kirk_spread_approximation(&spec, c(0.25), c(sigma2), rho, zero, zero, zero).unwrap();
+        assert!((correlated.d1[1] + s2.val * phi * 0.25).abs() < 1e-14);
+        assert!((correlated.d2[1][1] + s2.val * phi * (0.5 + v / 64.)).abs() < 1e-13);
+
+        // At fixed rho=1 and sigma1>sigma2 the effective vol is sigma1 - sigma2 F/(F+K).
+        spec.strike = D::variable(0., 1);
+        let price =
+            kirk_spread_approximation(&spec, c(0.25), c(sigma2), one, zero, zero, zero).unwrap();
+        let sign = if kind.is_call() { -1. } else { 1. };
+        let first = sign * (sign * v * 0.5).norm_cdf() + sigma2 * phi;
+        let second = phi / s2.val * (1. / v - sigma2 - 0.25 * v * sigma2 * sigma2);
+        assert!((price.d1[1] - first).abs() < 1e-14);
+        assert!((price.d2[1][1] - second).abs() < 1e-14);
+
+        // For equal forwards and unit vols at rho=1, sd=K/(F+K). As K tends
+        // to zero the call is K * (phi(1) - Phi(-1)), even below one ulp of F.
+        spec.strike = D::variable(1e-16, 1);
+        let tiny = kirk_spread_approximation(&spec, one, one, one, zero, zero, zero).unwrap();
+        let slope =
+            1.0_f64.norm_pdf() - (-1.0_f64).norm_cdf() + if kind.is_call() { 0.0 } else { 1.0 };
+        assert!((tiny.val / spec.strike.val - slope).abs() < 1e-14);
+        assert!((tiny.d1[1] - slope).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn margrabe_keeps_vg_skew_sensitivity_at_zero_nu() {
+    let c = Dual2::<1>::from_value;
+    let (zero, one, spot) = (c(0.0), c(1.0), c(100.0));
+    let sigma = 0.2;
+    let price = |theta: f64| {
+        let vg = VarianceGamma {
+            sigma: zero,
+            theta: c(theta),
+            nu: Dual2::variable(0.0, 0),
+        };
+        let model = FactorLevyProcess2D::single_factor(
+            vg,
+            [one, zero],
+            [
+                BlackScholesLevy { sigma: c(sigma) },
+                BlackScholesLevy { sigma: zero },
+            ],
+            zero,
+            [zero; 2],
+        )
+        .unwrap();
+        price_exchange_levy_margrabe(&model, spot, spot, one, one, one, OptionType::Call).unwrap()
+    };
+    // At nu=0, c4 is O(nu^3), but c3 = 2 theta^3 nu^2. The odd part of
+    // the ATM price Hessian is theta^3 F phi(sigma/2) / sigma.
+    let theta = 0.3;
+    let (p, m) = (price(theta), price(-theta));
+    let vega = 100.0 * (sigma * 0.5).norm_pdf();
+    assert!((p.d1[0] - vega * theta * theta / (2.0 * sigma)).abs() < 1e-11);
+    let skew = (p.d2[0][0] - m.d2[0][0]) * 0.5;
+    assert!((skew - vega * theta.powi(3) / sigma).abs() < 1e-10);
 }
 
 #[test]
@@ -981,7 +1155,17 @@ fn invalid_contour_strip_violations_and_tape_rollback() {
     )
     .unwrap();
 
+    let multi = MultiAssetFactorLevy::new(
+        vec![BlackScholesLevy { sigma: sig1 }],
+        vec![vec![w1], vec![w2]],
+        vec![BlackScholesLevy { sigma: sig2 }; 2],
+        r,
+        vec![q1, q2],
+    )
+    .unwrap();
     let snap = TapeScope::with_active(|t| t.len());
+    assert!(multi.pair_view(0, 0).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
 
     // 1. Invalid damping contours: eps2 <= 0 and eps1 + eps2 >= -1.
     for (e1, e2) in [(-2.0, 0.0), (-2.0, -0.5), (-1.5, 0.5), (-1.2, 0.3)] {
@@ -2413,7 +2597,7 @@ fn zero_strike_ift_strike_ad_lanes_and_fft_node_tape_rollback() {
     )
     .unwrap();
     // Large dx puts corner node (n-1, 0) at x1 = +400, x2 = -400 => -eps1*x1 - eps2*x2 = 1600 -> exp overflows!
-    let grid_t = price_spread_hurd_zhou_fft_grid(
+    let mut grid_t = price_spread_hurd_zhou_fft_grid(
         &bs_t,
         TapeVar::from_f64(1.0),
         &HurdZhouFftConfig {
@@ -2433,7 +2617,2893 @@ fn zero_strike_ift_strike_ad_lanes_and_fft_node_tape_rollback() {
         snap,
         "unit_call_at_node leaked TapeVar nodes on undamp overflow"
     );
+    for n in [0, grid_t.n + 1, usize::MAX] {
+        grid_t.n = n;
+        assert!(grid_t.unit_call_at_node(2, 0).is_err());
+        for method in [GridInterpolation::Bilinear, GridInterpolation::Bicubic] {
+            assert!(grid_t.interpolate_unit_call(sig_t, sig_t, method).is_err());
+        }
+        assert_eq!(TapeScope::with_active(|tp| tp.len()), snap);
+    }
     if let Some(mut tape) = guard.stop() {
         tape.clear();
+    }
+}
+
+/// Independent high-resolution 1D numerical quadrature benchmark for the comonotonic /
+/// anti-comonotonic ($\rho = \pm 1$) single-factor Gaussian spread payoff.
+#[allow(clippy::too_many_arguments)]
+fn exact_1d_single_factor_gaussian_spread_ref(
+    spec: &SpreadOptionSpec<f64>,
+    sigma1: f64,
+    sigma2: f64,
+    rho_sign: f64,
+    r: f64,
+    q1: f64,
+    q2: f64,
+) -> f64 {
+    let t = spec.expiry;
+    let df = (-r * t).exp();
+    let f1 = spec.weight1 * spec.spot1 * ((r - q1) * t).exp();
+    let f2 = spec.weight2 * spec.spot2 * ((r - q2) * t).exp();
+    let s1 = sigma1 * t.sqrt();
+    let s2 = rho_sign * sigma2 * t.sqrt();
+    let z_lo = -12.0;
+    let z_hi = 12.0;
+    let n = 200_000usize;
+    let dz = (z_hi - z_lo) / n as f64;
+    let inv_sqrt_tau = 1.0 / TAU.sqrt();
+    let mut acc = 0.0;
+    for i in 0..n {
+        let z = z_lo + (i as f64 + 0.5) * dz;
+        let pdf = (-0.5 * z * z).exp() * inv_sqrt_tau;
+        let g = f1 * (-0.5 * s1 * s1 + s1 * z).exp()
+            - f2 * (-0.5 * s2 * s2 + s2 * z).exp()
+            - spec.strike;
+        let payoff = if spec.option_type.is_call() {
+            g.max(0.0)
+        } else {
+            (-g).max(0.0)
+        };
+        acc += dz * pdf * payoff;
+    }
+    df * acc
+}
+
+#[test]
+fn comonotonic_and_degenerate_gaussian_spread_pricing_and_limits() {
+    let cfg = HurdZhouQuadConfig::default();
+    let r = 0.03;
+    let q = [0.01, 0.02];
+    let t = 1.0;
+    let df = (-r * t).exp();
+
+    // 1. Exact comonotonic counterexample: bivariate_black_scholes(0.20, 0.30, 1.0, 0.03, [0.01, 0.02]).
+    let m_como = FactorLevyProcess2D::bivariate_black_scholes(0.20, 0.30, 1.0, r, q).unwrap();
+    let f1_0 = 100.0 * ((r - q[0]) * t).exp();
+    let f2_0 = 95.0 * ((r - q[1]) * t).exp();
+
+    // K > 0 across 2-root ITM (K=5), 2-root OTM (K=12), near-tangency (K=17.4), and 0-root (K=25).
+    for &k in &[5.0, 12.0, 17.4, 25.0] {
+        let sp_c = SpreadOptionSpec {
+            spot1: 100.0,
+            spot2: 95.0,
+            weight1: 1.0,
+            weight2: 1.0,
+            strike: k,
+            expiry: t,
+            option_type: OptionType::Call,
+        };
+        let sp_p = SpreadOptionSpec {
+            option_type: OptionType::Put,
+            ..sp_c
+        };
+        let c = price_spread_hurd_zhou(&m_como, &sp_c, &cfg).unwrap();
+        let p = price_spread_hurd_zhou(&m_como, &sp_p, &cfg).unwrap();
+        let ref_c =
+            exact_1d_single_factor_gaussian_spread_ref(&sp_c, 0.20, 0.30, 1.0, r, q[0], q[1]);
+        let ref_p =
+            exact_1d_single_factor_gaussian_spread_ref(&sp_p, 0.20, 0.30, 1.0, r, q[0], q[1]);
+        assert!(
+            (c - ref_c).abs() < 1e-8,
+            "rho=1 Call mismatch at K={k}: got={c:.12}, ref={ref_c:.12}"
+        );
+        assert!(
+            (p - ref_p).abs() < 1e-8,
+            "rho=1 Put mismatch at K={k}: got={p:.12}, ref={ref_p:.12}"
+        );
+        let parity = c - p - df * (f1_0 - f2_0 - k);
+        assert!(
+            parity.abs() < 1e-12,
+            "rho=1 parity error at K={k}: {parity:.3e}"
+        );
+    }
+    // 0-root regime K=25 > g_max + K ~ 17.61 must yield exact 0.0 Call.
+    let sp_zero_call = SpreadOptionSpec {
+        spot1: 100.0,
+        spot2: 95.0,
+        weight1: 1.0,
+        weight2: 1.0,
+        strike: 25.0,
+        expiry: t,
+        option_type: OptionType::Call,
+    };
+    assert_eq!(
+        price_spread_hurd_zhou(&m_como, &sp_zero_call, &cfg).unwrap(),
+        0.0
+    );
+
+    // 2. K = 0 via price_exchange_levy_margrabe and continuous K -> 0+ limit from price_spread_hurd_zhou.
+    for kind in [OptionType::Call, OptionType::Put] {
+        let ex_levy =
+            price_exchange_levy_margrabe(&m_como, 100.0, 95.0, 1.0, 1.0, t, kind).unwrap();
+        let ex_bs = margrabe_black_scholes_price(
+            100.0, 95.0, 1.0, 1.0, 0.20, 0.30, 1.0, q[0], q[1], t, kind,
+        )
+        .unwrap();
+        assert!(
+            (ex_levy - ex_bs).abs() < 1e-11,
+            "rho=1 K=0 Margrabe mismatch ({kind:?}): levy={ex_levy}, bs={ex_bs}"
+        );
+        let sp_tiny_k = SpreadOptionSpec {
+            spot1: 100.0,
+            spot2: 95.0,
+            weight1: 1.0,
+            weight2: 1.0,
+            strike: 1e-6,
+            expiry: t,
+            option_type: kind,
+        };
+        let p_tiny_k = price_spread_hurd_zhou(&m_como, &sp_tiny_k, &cfg).unwrap();
+        assert!(
+            (p_tiny_k - ex_levy).abs() < 1e-5,
+            "rho=1 K->0+ continuity failed ({kind:?}): hz(1e-6)={p_tiny_k}, margrabe={ex_levy}"
+        );
+    }
+
+    // 3. Negative-strike equivalence via leg-swap symmetry at rho = 1.0:
+    //    (w1 S1 - w2 S2 - (-K))_+ = (w1 S1 - w2 S2 + K) + (w2 S2 - w1 S1 - K)_+ = Put(S2, S1, K) + ...
+    //    Specifically, Put(S2, S1, K) == Call(S1, S2, -K) and Call(S2, S1, K) == Put(S1, S2, -K).
+    let m_como_swap =
+        FactorLevyProcess2D::bivariate_black_scholes(0.30, 0.20, 1.0, r, [q[1], q[0]]).unwrap();
+    for &k_pos in &[5.0, 12.0] {
+        let sp_neg_ref_c = SpreadOptionSpec {
+            spot1: 100.0,
+            spot2: 95.0,
+            weight1: 1.0,
+            weight2: 1.0,
+            strike: -k_pos,
+            expiry: t,
+            option_type: OptionType::Call,
+        };
+        let sp_neg_ref_p = SpreadOptionSpec {
+            option_type: OptionType::Put,
+            ..sp_neg_ref_c
+        };
+        let sp_swap_p = SpreadOptionSpec {
+            spot1: 95.0,
+            spot2: 100.0,
+            weight1: 1.0,
+            weight2: 1.0,
+            strike: k_pos,
+            expiry: t,
+            option_type: OptionType::Put,
+        };
+        let sp_swap_c = SpreadOptionSpec {
+            option_type: OptionType::Call,
+            ..sp_swap_p
+        };
+        let ref_neg_c = exact_1d_single_factor_gaussian_spread_ref(
+            &sp_neg_ref_c,
+            0.20,
+            0.30,
+            1.0,
+            r,
+            q[0],
+            q[1],
+        );
+        let ref_neg_p = exact_1d_single_factor_gaussian_spread_ref(
+            &sp_neg_ref_p,
+            0.20,
+            0.30,
+            1.0,
+            r,
+            q[0],
+            q[1],
+        );
+        let hz_swap_p = price_spread_hurd_zhou(&m_como_swap, &sp_swap_p, &cfg).unwrap();
+        let hz_swap_c = price_spread_hurd_zhou(&m_como_swap, &sp_swap_c, &cfg).unwrap();
+        assert!((hz_swap_p - ref_neg_c).abs() < 1e-8);
+        assert!((hz_swap_c - ref_neg_p).abs() < 1e-8);
+    }
+
+    // 4. Continuous convergence as rho -> 1.0 (0.9999999999 vs 1.0) and rho -> -1.0.
+    for &(sig1, sig2) in &[(0.20, 0.30), (0.30, 0.20), (0.25, 0.25)] {
+        let m_one = FactorLevyProcess2D::bivariate_black_scholes(sig1, sig2, 1.0, r, q).unwrap();
+        let m_near_one =
+            FactorLevyProcess2D::bivariate_black_scholes(sig1, sig2, 0.999_999_999_9, r, q)
+                .unwrap();
+        let m_neg_one =
+            FactorLevyProcess2D::bivariate_black_scholes(sig1, sig2, -1.0, r, q).unwrap();
+        let m_near_neg =
+            FactorLevyProcess2D::bivariate_black_scholes(sig1, sig2, -0.999_999_999_9, r, q)
+                .unwrap();
+        for kind in [OptionType::Call, OptionType::Put] {
+            let sp = SpreadOptionSpec {
+                spot1: 100.0,
+                spot2: 95.0,
+                weight1: 1.0,
+                weight2: 1.0,
+                strike: 5.0,
+                expiry: t,
+                option_type: kind,
+            };
+            let p1 = price_spread_hurd_zhou(&m_one, &sp, &cfg).unwrap();
+            let p1_near = price_spread_hurd_zhou(&m_near_one, &sp, &cfg).unwrap();
+            assert!(
+                (p1 - p1_near).abs() < 1e-6,
+                "rho->1 discontinuity ({sig1},{sig2},{kind:?}): p(1)={p1}, p(1-1e-10)={p1_near}"
+            );
+            let pm1 = price_spread_hurd_zhou(&m_neg_one, &sp, &cfg).unwrap();
+            let pm1_near = price_spread_hurd_zhou(&m_near_neg, &sp, &cfg).unwrap();
+            let pm1_ref =
+                exact_1d_single_factor_gaussian_spread_ref(&sp, sig1, sig2, -1.0, r, q[0], q[1]);
+            assert!(
+                (pm1 - pm1_near).abs() < 1e-6 && (pm1 - pm1_ref).abs() < 1e-8,
+                "rho->-1 mismatch ({sig1},{sig2},{kind:?}): p(-1)={pm1}, near={pm1_near}, ref={pm1_ref}"
+            );
+        }
+    }
+
+    // 5. Equal-vol sigma1 == sigma2 at rho = 1.0: exact Black-Scholes reduction on (w1*F1 - w2*F2).
+    let sig_eq = 0.25;
+    let m_eq = FactorLevyProcess2D::bivariate_black_scholes(sig_eq, sig_eq, 1.0, r, q).unwrap();
+    let w1 = 1.15;
+    let w2 = 1.0;
+    let k_eq = 10.0;
+    let f1_eq = w1 * 100.0 * ((r - q[0]) * t).exp();
+    let f2_eq = w2 * 95.0 * ((r - q[1]) * t).exp();
+    let f_net = f1_eq - f2_eq;
+    let sd_eq = sig_eq * t.sqrt();
+    let d1 = (f_net / k_eq).ln() / sd_eq + 0.5 * sd_eq;
+    let d2 = d1 - sd_eq;
+    let bs_call_exact = df * (f_net * d1.norm_cdf() - k_eq * d2.norm_cdf());
+    let bs_put_exact = df * (k_eq * (-d2).norm_cdf() - f_net * (-d1).norm_cdf());
+    let sp_eq_c = SpreadOptionSpec {
+        spot1: 100.0,
+        spot2: 95.0,
+        weight1: w1,
+        weight2: w2,
+        strike: k_eq,
+        expiry: t,
+        option_type: OptionType::Call,
+    };
+    let sp_eq_p = SpreadOptionSpec {
+        option_type: OptionType::Put,
+        ..sp_eq_c
+    };
+    assert!((price_spread_hurd_zhou(&m_eq, &sp_eq_c, &cfg).unwrap() - bs_call_exact).abs() < 1e-13);
+    assert!((price_spread_hurd_zhou(&m_eq, &sp_eq_p, &cfg).unwrap() - bs_put_exact).abs() < 1e-13);
+
+    // Equal-vol with w1*F1 <= w2*F2 => Call = 0 identically, Put = df * (w2*F2 - w1*F1 + K).
+    let sp_eq_neg_f = SpreadOptionSpec {
+        spot1: 90.0,
+        spot2: 100.0,
+        weight1: 1.0,
+        weight2: 1.0,
+        strike: 5.0,
+        expiry: t,
+        option_type: OptionType::Call,
+    };
+    assert_eq!(
+        price_spread_hurd_zhou(&m_eq, &sp_eq_neg_f, &cfg).unwrap(),
+        0.0
+    );
+    let sp_eq_neg_f_put = SpreadOptionSpec {
+        option_type: OptionType::Put,
+        ..sp_eq_neg_f
+    };
+    let expected_put = df * (100.0 * ((r - q[1]) * t).exp() - 90.0 * ((r - q[0]) * t).exp() + 5.0);
+    assert!(
+        (price_spread_hurd_zhou(&m_eq, &sp_eq_neg_f_put, &cfg).unwrap() - expected_put).abs()
+            < 1e-13
+    );
+
+    // 6. Degenerate single-leg zero-vol and tiny-vol cases (s11 == 0, s22 == 0, s11 = 1e-20).
+    let m_z2 = FactorLevyProcess2D::bivariate_black_scholes(0.20, 0.0, 0.0, r, q).unwrap();
+    let m_z1 = FactorLevyProcess2D::bivariate_black_scholes(0.0, 0.30, 0.0, r, q).unwrap();
+    let m_tiny1 = FactorLevyProcess2D::bivariate_black_scholes(1e-10, 0.30, 0.5, r, q).unwrap();
+    let sp_std = SpreadOptionSpec {
+        spot1: 100.0,
+        spot2: 95.0,
+        weight1: 1.0,
+        weight2: 1.0,
+        strike: 5.0,
+        expiry: t,
+        option_type: OptionType::Call,
+    };
+    let k_eff1 = f2_0 + 5.0;
+    let d1_1 = (f1_0 / k_eff1).ln() / 0.20 + 0.10;
+    let exact_z2 = df * (f1_0 * d1_1.norm_cdf() - k_eff1 * (d1_1 - 0.20).norm_cdf());
+    assert!((price_spread_hurd_zhou(&m_z2, &sp_std, &cfg).unwrap() - exact_z2).abs() < 1e-13);
+
+    let k_eff2 = f1_0 - 5.0;
+    let d1_2 = (f2_0 / k_eff2).ln() / 0.30 + 0.15;
+    let exact_z1 = df * (k_eff2 * (0.30 - d1_2).norm_cdf() - f2_0 * (-d1_2).norm_cdf());
+    let p_z1 = price_spread_hurd_zhou(&m_z1, &sp_std, &cfg).unwrap();
+    let p_tiny1 = price_spread_hurd_zhou(&m_tiny1, &sp_std, &cfg).unwrap();
+    assert!((p_z1 - exact_z1).abs() < 1e-13);
+    assert!((p_tiny1 - exact_z1).abs() < 1e-7);
+}
+
+#[test]
+fn comonotonic_gaussian_spread_ad_dual_dual2_tapevar_parity_vs_fd() {
+    let cfg = HurdZhouQuadConfig::default();
+    let r = 0.03;
+    let q = [0.01, 0.02];
+    let t = 1.0;
+
+    // Test 5-parameter AD across (spot1, spot2, strike, vol1, vol2) for:
+    //  - rho = +1, sigma1 < sigma2 (2-root Call band, both ITM fwd_spread > 0 and OTM fwd_spread < 0, Call & Put)
+    //  - rho = +1, sigma1 > sigma2 (1-root Call)
+    //  - rho = +1, sigma1 == sigma2 (equal-vol BS reduction with separate active vol1 & vol2 lanes)
+    //  - rho = -1, sigma1 < sigma2 (anti-comonotonic 1-root Call)
+    let cases = [
+        (
+            "como_2root_itm_call",
+            [100.0, 95.0, 5.0, 0.20, 0.30],
+            1.0,
+            OptionType::Call,
+        ),
+        (
+            "como_2root_itm_put",
+            [100.0, 95.0, 5.0, 0.20, 0.30],
+            1.0,
+            OptionType::Put,
+        ),
+        (
+            "como_2root_otm_call",
+            [100.0, 95.0, 10.0, 0.20, 0.30],
+            1.0,
+            OptionType::Call,
+        ),
+        (
+            "como_1root_call",
+            [100.0, 95.0, 5.0, 0.30, 0.20],
+            1.0,
+            OptionType::Call,
+        ),
+        (
+            "como_eqvol_atm_call",
+            [100.0, 95.0, 6.0, 0.25, 0.25],
+            1.0,
+            OptionType::Call,
+        ),
+        (
+            "como_eqvol_itm_call",
+            [100.0, 95.0, 4.0, 0.25, 0.25],
+            1.0,
+            OptionType::Call,
+        ),
+        (
+            "anti_como_call",
+            [100.0, 95.0, 5.0, 0.20, 0.30],
+            -1.0,
+            OptionType::Call,
+        ),
+    ];
+
+    let h1s = [1e-3, 1e-3, 5e-4, 1e-5, 1e-5];
+    let h2s = [5e-3, 5e-3, 2e-3, 5e-5, 5e-5];
+    for (name, p0, rho_val, kind) in cases {
+        let eval_f64 = |p: [f64; 5]| -> f64 {
+            let model =
+                FactorLevyProcess2D::bivariate_black_scholes(p[3], p[4], rho_val, r, q).unwrap();
+            let sp = SpreadOptionSpec {
+                spot1: p[0],
+                spot2: p[1],
+                weight1: 1.0,
+                weight2: 1.0,
+                strike: p[2],
+                expiry: t,
+                option_type: kind,
+            };
+            price_spread_hurd_zhou(&model, &sp, &cfg).unwrap()
+        };
+
+        // 1. Dual::<5>
+        let m_d1 = FactorLevyProcess2D::bivariate_black_scholes(
+            Dual::<5>::variable(p0[3], 3),
+            Dual::<5>::variable(p0[4], 4),
+            Dual::<5>::from_value(rho_val),
+            Dual::<5>::from_value(r),
+            [Dual::from_value(q[0]), Dual::from_value(q[1])],
+        )
+        .unwrap();
+        let sp_d1 = SpreadOptionSpec {
+            spot1: Dual::<5>::variable(p0[0], 0),
+            spot2: Dual::<5>::variable(p0[1], 1),
+            weight1: Dual::from_value(1.0),
+            weight2: Dual::from_value(1.0),
+            strike: Dual::<5>::variable(p0[2], 2),
+            expiry: Dual::from_value(t),
+            option_type: kind,
+        };
+        let p_d1 = price_spread_hurd_zhou(&m_d1, &sp_d1, &cfg).unwrap();
+
+        // 2. Dual2::<5>
+        let m_d2 = FactorLevyProcess2D::bivariate_black_scholes(
+            Dual2::<5>::variable(p0[3], 3),
+            Dual2::<5>::variable(p0[4], 4),
+            Dual2::<5>::from_value(rho_val),
+            Dual2::<5>::from_value(r),
+            [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+        )
+        .unwrap();
+        let sp_d2 = SpreadOptionSpec {
+            spot1: Dual2::<5>::variable(p0[0], 0),
+            spot2: Dual2::<5>::variable(p0[1], 1),
+            weight1: Dual2::from_value(1.0),
+            weight2: Dual2::from_value(1.0),
+            strike: Dual2::<5>::variable(p0[2], 2),
+            expiry: Dual2::from_value(t),
+            option_type: kind,
+        };
+        let p_d2 = price_spread_hurd_zhou(&m_d2, &sp_d2, &cfg).unwrap();
+        let v0 = eval_f64(p0);
+        assert!((p_d1.val - v0).abs() < 1e-13 && (p_d2.val - v0).abs() < 1e-13);
+
+        // Compare Dual, Dual2 1st and pure 2nd derivatives vs central FD.
+        for i in 0..5 {
+            let h1 = h1s[i];
+            let mut pp1 = p0;
+            let mut pm1 = p0;
+            pp1[i] += h1;
+            pm1[i] -= h1;
+            let fd1 = (eval_f64(pp1) - eval_f64(pm1)) / (2.0 * h1);
+
+            let h2 = h2s[i];
+            let mut pp2 = p0;
+            let mut pm2 = p0;
+            pp2[i] += h2;
+            pm2[i] -= h2;
+            let fd2 = (eval_f64(pp2) - 2.0 * v0 + eval_f64(pm2)) / (h2 * h2);
+            assert!(
+                (p_d1.d[i] - fd1).abs() < 1e-6 * (1.0 + fd1.abs()),
+                "{name} Dual d[{i}] mismatch: ad={}, fd={fd1}",
+                p_d1.d[i]
+            );
+            assert!(
+                (p_d2.d1[i] - p_d1.d[i]).abs() < 1e-12,
+                "{name} Dual2 vs Dual d1[{i}] mismatch"
+            );
+            assert!(
+                (p_d2.d2[i][i] - fd2).abs() < 5e-4 * (1.0 + fd2.abs()),
+                "{name} Dual2 d2[{i}][{i}] mismatch: ad={}, fd={fd2}",
+                p_d2.d2[i][i]
+            );
+        }
+
+        // Cross-check mixed 2nd partials (spot1, vol1), (strike, vol2), and (vol1, vol2).
+        for &(i, j) in &[(0usize, 3usize), (2, 4), (3, 4)] {
+            let (hi, hj) = (h2s[i], h2s[j]);
+            let mut ppp = p0;
+            let mut ppm = p0;
+            let mut pmp = p0;
+            let mut pmm = p0;
+            ppp[i] += hi;
+            ppp[j] += hj;
+            ppm[i] += hi;
+            ppm[j] -= hj;
+            pmp[i] -= hi;
+            pmp[j] += hj;
+            pmm[i] -= hi;
+            pmm[j] -= hj;
+            let fd_mix =
+                (eval_f64(ppp) - eval_f64(ppm) - eval_f64(pmp) + eval_f64(pmm)) / (4.0 * hi * hj);
+            assert!(
+                (p_d2.d2[i][j] - fd_mix).abs() < 5e-4 * (1.0 + fd_mix.abs()),
+                "{name} Dual2 mixed d2[{i}][{j}] mismatch: ad={}, fd={fd_mix}",
+                p_d2.d2[i][j]
+            );
+        }
+
+        // 3. Reverse-mode TapeVar gradient parity.
+        let guard = TapeScope::guard_with_capacity(65_536);
+        let vars = [
+            TapeScope::with_active(|tp| tp.input(p0[0])),
+            TapeScope::with_active(|tp| tp.input(p0[1])),
+            TapeScope::with_active(|tp| tp.input(p0[2])),
+            TapeScope::with_active(|tp| tp.input(p0[3])),
+            TapeScope::with_active(|tp| tp.input(p0[4])),
+        ];
+        let m_t = FactorLevyProcess2D::bivariate_black_scholes(
+            vars[3],
+            vars[4],
+            TapeVar::from_f64(rho_val),
+            TapeVar::from_f64(r),
+            [TapeVar::from_f64(q[0]), TapeVar::from_f64(q[1])],
+        )
+        .unwrap();
+        let sp_t = SpreadOptionSpec {
+            spot1: vars[0],
+            spot2: vars[1],
+            weight1: TapeVar::from_f64(1.0),
+            weight2: TapeVar::from_f64(1.0),
+            strike: vars[2],
+            expiry: TapeVar::from_f64(t),
+            option_type: kind,
+        };
+        let p_t = price_spread_hurd_zhou(&m_t, &sp_t, &cfg).unwrap();
+        let adj = TapeScope::gradient_from(p_t);
+        for i in 0..5 {
+            assert!(
+                (adj.gradient(vars[i]) - p_d2.d1[i]).abs() < 1e-10 * (1.0 + p_d2.d1[i].abs()),
+                "{name} TapeVar grad[{i}] mismatch: tape={}, dual={}",
+                adj.gradient(vars[i]),
+                p_d2.d1[i]
+            );
+        }
+        // TapeScope rollback hygiene on invalid strike & active |rho| == 1 derivative lane.
+        let snap = TapeScope::with_active(|tp| tp.len());
+        let bad_sp = SpreadOptionSpec {
+            strike: TapeVar::from_f64(-1.0),
+            ..sp_t
+        };
+        assert!(price_spread_hurd_zhou(&m_t, &bad_sp, &cfg).is_err());
+        assert_eq!(TapeScope::with_active(|tp| tp.len()), snap);
+        let active_rho = TapeScope::with_active(|tp| tp.input(1.0));
+        let snap2 = TapeScope::with_active(|tp| tp.len());
+        assert!(
+            FactorLevyProcess2D::bivariate_black_scholes(
+                vars[3],
+                vars[4],
+                active_rho,
+                TapeVar::from_f64(r),
+                [TapeVar::from_f64(q[0]), TapeVar::from_f64(q[1])],
+            )
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|tp| tp.len()), snap2);
+        if let Some(mut tape) = guard.stop() {
+            tape.clear();
+        }
+    }
+}
+
+/// High-resolution independent conditional-BS spread reference zooming tightly around a known
+/// window `[z_zoom_lo, z_zoom_hi]` so near-comonotonic (`1 - rho <= 1e-12`) 2-root narrow bands
+/// are resolved to `< 1e-13`.
+#[allow(clippy::too_many_arguments)]
+fn dense_conditional_bs_spread_ref(
+    spec: &SpreadOptionSpec<f64>,
+    sigma1: f64,
+    sigma2: f64,
+    rho: f64,
+    r: f64,
+    q1: f64,
+    q2: f64,
+    z_zoom: (f64, f64),
+) -> f64 {
+    let t = spec.expiry;
+    let df = (-r * t).exp();
+    let f1 = spec.weight1 * spec.spot1 * ((r - q1) * t).exp();
+    let f2 = spec.weight2 * spec.spot2 * ((r - q2) * t).exp();
+    let s1 = sigma1 * t.sqrt();
+    let s2 = sigma2 * t.sqrt();
+    let beta = rho * s1;
+    let sd_cond = s1 * ((1.0 - rho) * (1.0 + rho)).sqrt();
+    let inv_sqrt_tau = 1.0 / TAU.sqrt();
+
+    let eval_call_at = |z: f64| -> f64 {
+        let f1_c = f1 * (-0.5 * beta * beta + beta * z).exp();
+        let k_eff = f2 * (-0.5 * s2 * s2 + s2 * z).exp() + spec.strike;
+        let phi = (-0.5 * z * z).exp() * inv_sqrt_tau;
+        if sd_cond == 0.0 {
+            phi * (f1_c - k_eff).max(0.0)
+        } else {
+            let d1 = (f1_c / k_eff).ln() / sd_cond + 0.5 * sd_cond;
+            let d2 = d1 - sd_cond;
+            phi * (f1_c * d1.norm_cdf() - k_eff * d2.norm_cdf())
+        }
+    };
+    const GL8_X: [f64; 8] = [
+        0.095_012_509_837_637_44,
+        0.281_603_550_779_258_9,
+        0.458_016_777_657_227_4,
+        0.617_876_244_402_643_8,
+        0.755_404_408_355_003,
+        0.865_631_202_387_831_8,
+        0.944_575_023_073_232_6,
+        0.989_400_934_991_649_9,
+    ];
+    const GL8_W: [f64; 8] = [
+        0.189_450_610_455_068_47,
+        0.182_603_415_044_923_6,
+        0.169_156_519_395_002_56,
+        0.149_595_988_816_576_82,
+        0.124_628_971_255_533_95,
+        0.095_158_511_682_492_9,
+        0.062_253_523_938_647_78,
+        0.027_152_459_411_754_058,
+    ];
+    let integ = |a: f64, b: f64, panels: usize| -> f64 {
+        let step = (b - a) / panels as f64;
+        let half = 0.5 * step;
+        let mut acc = 0.0;
+        for p in 0..panels {
+            let mid = a + (p as f64 + 0.5) * step;
+            for (&xn, &wn) in GL8_X.iter().zip(&GL8_W) {
+                let off = half * xn;
+                acc += (eval_call_at(mid - off) + eval_call_at(mid + off)) * wn;
+            }
+        }
+        acc * half
+    };
+
+    let (zl, zh) = z_zoom;
+    let call = df * (integ(-10.0, zl, 200) + integ(zl, zh, 8_000) + integ(zh, 10.6, 200));
+    if spec.option_type.is_call() {
+        call
+    } else {
+        call - df * (f1 - f2 - spec.strike)
+    }
+}
+
+#[test]
+fn near_comonotonic_two_root_narrow_band_monotonicity_and_strike_gamma() {
+    let cfg = HurdZhouQuadConfig::default();
+    let r = 0.03;
+    let q = [0.01, 0.02];
+    let t = 1.0;
+    let sig1 = 0.30;
+    let sig2 = 0.60;
+
+    let cases = [
+        ("narrow_2root_a", 195.89, 108.15, (0.15, 0.70)),
+        ("narrow_2root_b", 195.8886, 108.13174, (0.15, 0.70)),
+        ("narrow_2root_c", 212.0, 126.185546, (0.25, 1.15)),
+    ];
+    let rhos = [1.0 - 1e-6, 1.0 - 1e-8, 1.0 - 1e-12, 1.0];
+
+    for (name, spot1, strike, zoom) in cases {
+        let mut prices = Vec::with_capacity(rhos.len());
+        for &rho in &rhos {
+            let model =
+                FactorLevyProcess2D::bivariate_black_scholes(sig1, sig2, rho, r, q).unwrap();
+            let sp = SpreadOptionSpec {
+                spot1,
+                spot2: 100.0,
+                weight1: 1.0,
+                weight2: 1.0,
+                strike,
+                expiry: t,
+                option_type: OptionType::Call,
+            };
+            let got = price_spread_hurd_zhou(&model, &sp, &cfg).unwrap();
+            let exact = dense_conditional_bs_spread_ref(&sp, sig1, sig2, rho, r, q[0], q[1], zoom);
+            assert!(
+                (got - exact).abs() < 1e-10,
+                "{name} rho={rho:.15} price mismatch: got={got:.12e}, exact={exact:.12e}, diff={:.3e}",
+                (got - exact).abs()
+            );
+            prices.push(got);
+
+            // Dual2 strike delta dC/dK and strike gamma d2C/dK2 parity vs central FD.
+            let m_d2 = FactorLevyProcess2D::bivariate_black_scholes(
+                Dual2::<1>::from_value(sig1),
+                Dual2::from_value(sig2),
+                Dual2::from_value(rho),
+                Dual2::from_value(r),
+                [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+            )
+            .unwrap();
+            let sp_d2 = SpreadOptionSpec {
+                spot1: Dual2::from_value(spot1),
+                spot2: Dual2::from_value(100.0),
+                weight1: Dual2::from_value(1.0),
+                weight2: Dual2::from_value(1.0),
+                strike: Dual2::<1>::variable(strike, 0),
+                expiry: Dual2::from_value(t),
+                option_type: OptionType::Call,
+            };
+            let p_d2 = price_spread_hurd_zhou(&m_d2, &sp_d2, &cfg).unwrap();
+            let hk = 1e-4;
+            let sp_p = SpreadOptionSpec {
+                strike: strike + hk,
+                ..sp
+            };
+            let sp_m = SpreadOptionSpec {
+                strike: strike - hk,
+                ..sp
+            };
+            let vp = price_spread_hurd_zhou(&model, &sp_p, &cfg).unwrap();
+            let vm = price_spread_hurd_zhou(&model, &sp_m, &cfg).unwrap();
+            let fd1 = (vp - vm) / (2.0 * hk);
+            let fd2 = (vp - 2.0 * got + vm) / (hk * hk);
+            assert!(
+                (p_d2.d1[0] - fd1).abs() < 1e-5 * (1.0 + fd1.abs()),
+                "{name} rho={rho:.15} dC/dK mismatch: ad={}, fd={fd1}",
+                p_d2.d1[0]
+            );
+            assert!(
+                p_d2.d2[0][0] > 0.0 && (p_d2.d2[0][0] - fd2).abs() < 1e-3 * (1.0 + fd2.abs()),
+                "{name} rho={rho:.15} d2C/dK2 mismatch: ad={}, fd={fd2}",
+                p_d2.d2[0][0]
+            );
+
+            // Reverse-mode TapeVar strike delta parity.
+            let guard = TapeScope::guard_with_capacity(65_536);
+            let k_t = TapeScope::with_active(|tp| tp.input(strike));
+            let m_t = FactorLevyProcess2D::bivariate_black_scholes(
+                TapeVar::from_f64(sig1),
+                TapeVar::from_f64(sig2),
+                TapeVar::from_f64(rho),
+                TapeVar::from_f64(r),
+                [TapeVar::from_f64(q[0]), TapeVar::from_f64(q[1])],
+            )
+            .unwrap();
+            let sp_t = SpreadOptionSpec {
+                spot1: TapeVar::from_f64(spot1),
+                spot2: TapeVar::from_f64(100.0),
+                weight1: TapeVar::from_f64(1.0),
+                weight2: TapeVar::from_f64(1.0),
+                strike: k_t,
+                expiry: TapeVar::from_f64(t),
+                option_type: OptionType::Call,
+            };
+            let p_t = price_spread_hurd_zhou(&m_t, &sp_t, &cfg).unwrap();
+            let adj = TapeScope::gradient_from(p_t);
+            assert!(
+                (adj.gradient(k_t) - p_d2.d1[0]).abs() < 1e-9 * (1.0 + p_d2.d1[0].abs()),
+                "{name} rho={rho:.15} TapeVar dC/dK mismatch: tape={}, dual2={}",
+                adj.gradient(k_t),
+                p_d2.d1[0]
+            );
+            if let Some(mut tape) = guard.stop() {
+                tape.clear();
+            }
+        }
+        // Strict submodularity ordering: C(1-1e-6) > C(1-1e-8) > C(1-1e-12) > C(1.0) > 0.
+        assert!(
+            prices[0] > prices[1]
+                && prices[1] > prices[2]
+                && prices[2] > prices[3]
+                && prices[3] > 0.0,
+            "{name} violated comonotonic monotonicity: {prices:?}"
+        );
+    }
+
+    // 0-root near-tangency Call (strike just above K_tan ~ 108.1635): C(rho) >= C(1.0) == 0.0 and accurate.
+    let sp_above_tan = SpreadOptionSpec {
+        spot1: 195.89,
+        spot2: 100.0,
+        weight1: 1.0,
+        weight2: 1.0,
+        strike: 108.17,
+        expiry: t,
+        option_type: OptionType::Call,
+    };
+    let m_one = FactorLevyProcess2D::bivariate_black_scholes(sig1, sig2, 1.0, r, q).unwrap();
+    assert_eq!(
+        price_spread_hurd_zhou(&m_one, &sp_above_tan, &cfg).unwrap(),
+        0.0
+    );
+    for &rho in &[1.0 - 1e-6, 1.0 - 1e-8, 1.0 - 1e-12] {
+        let m = FactorLevyProcess2D::bivariate_black_scholes(sig1, sig2, rho, r, q).unwrap();
+        let got = price_spread_hurd_zhou(&m, &sp_above_tan, &cfg).unwrap();
+        let exact = dense_conditional_bs_spread_ref(
+            &sp_above_tan,
+            sig1,
+            sig2,
+            rho,
+            r,
+            q[0],
+            q[1],
+            (0.15, 0.70),
+        );
+        assert!(got >= 0.0 && (got - exact).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn near_singular_correlation_dual2_and_tapevar_sensitivities() {
+    let cfg = HurdZhouQuadConfig::default();
+    let r = 0.03;
+    let q = [0.01, 0.02];
+    let t = 1.0;
+
+    // Exact Price's-theorem limits at |rho| -> 1:
+    //  - (0.20, 0.30, K=5, +1): dV/drho -> -25.77760301, d2V/drho2 -> -190.2595
+    //  - (0.20, 0.30, K=12, +1): dV/drho -> -25.278627, d2V/drho2 -> -206.9174
+    //  - (0.30, 0.20, K=5, +1): dV/drho -> -20.259438, d2V/drho2 -> -94.5790
+    //  - (0.25, 0.25, K=5, +1): dV/drho -> -104.412538, d2V/drho2 -> +16803.7102
+    //  - (0.20, 0.30, K=5, -1): dV/drho -> -4.476205, d2V/drho2 -> -1.1511
+    let boundary_cases = [
+        (
+            "2root_k5_pos",
+            0.20,
+            0.30,
+            5.0,
+            1.0,
+            -25.77760301,
+            -190.2595,
+        ),
+        (
+            "2root_k12_pos",
+            0.20,
+            0.30,
+            12.0,
+            1.0,
+            -25.278627,
+            -206.9174,
+        ),
+        ("1root_k5_pos", 0.30, 0.20, 5.0, 1.0, -20.259438, -94.5790),
+        (
+            "eqvol_k5_pos",
+            0.25,
+            0.25,
+            5.0,
+            1.0,
+            -104.412538,
+            16803.7102,
+        ),
+        ("anti_k5_neg", 0.20, 0.30, 5.0, -1.0, -4.476205, -1.1511),
+    ];
+
+    for (name, sig1, sig2, k, sgn, d1_lim, d2_lim) in boundary_cases {
+        for &eps in &[1e-7, 1e-8, 6e-9, 4e-9, 1e-10, 1e-12, 1e-14, 1e-15] {
+            let rho = sgn * (1.0 - eps);
+            let m_d2 = FactorLevyProcess2D::bivariate_black_scholes(
+                Dual2::<1>::from_value(sig1),
+                Dual2::from_value(sig2),
+                Dual2::<1>::variable(rho, 0),
+                Dual2::from_value(r),
+                [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+            )
+            .unwrap();
+            let sp_d2 = SpreadOptionSpec {
+                spot1: Dual2::from_value(100.0),
+                spot2: Dual2::from_value(95.0),
+                weight1: Dual2::from_value(1.0),
+                weight2: Dual2::from_value(1.0),
+                strike: Dual2::from_value(k),
+                expiry: Dual2::from_value(t),
+                option_type: OptionType::Call,
+            };
+            let res = price_spread_hurd_zhou(&m_d2, &sp_d2, &cfg).unwrap();
+            let expected_d1 = d1_lim - sgn * eps * d2_lim;
+            let d1_tol = if eps <= 1e-8 { 2e-5 } else { 5e-4 };
+            let d2_tol = if eps <= 1e-8 { 5e-3 } else { 2e-2 };
+            assert!(
+                (res.d1[0] - expected_d1).abs() < d1_tol * (1.0 + expected_d1.abs()),
+                "{name} eps={eps:.0e} dV/drho mismatch: got={}, expected={expected_d1}",
+                res.d1[0]
+            );
+            assert!(
+                (res.d2[0][0] - d2_lim).abs() < d2_tol * (1.0 + d2_lim.abs()),
+                "{name} eps={eps:.0e} d2V/drho2 mismatch: got={}, expected={d2_lim}",
+                res.d2[0][0]
+            );
+
+            // Put shares identical rho derivatives with Call via strike/spot parity.
+            let sp_put = SpreadOptionSpec {
+                option_type: OptionType::Put,
+                ..sp_d2
+            };
+            let res_put = price_spread_hurd_zhou(&m_d2, &sp_put, &cfg).unwrap();
+            assert!((res_put.d1[0] - res.d1[0]).abs() < 1e-11 * (1.0 + res.d1[0].abs()));
+            assert!((res_put.d2[0][0] - res.d2[0][0]).abs() < 1e-9 * (1.0 + res.d2[0][0].abs()));
+
+            // Reverse-mode TapeVar dV/drho parity.
+            let guard = TapeScope::guard_with_capacity(65_536);
+            let rho_t = TapeScope::with_active(|tp| tp.input(rho));
+            let m_t = FactorLevyProcess2D::bivariate_black_scholes(
+                TapeVar::from_f64(sig1),
+                TapeVar::from_f64(sig2),
+                rho_t,
+                TapeVar::from_f64(r),
+                [TapeVar::from_f64(q[0]), TapeVar::from_f64(q[1])],
+            )
+            .unwrap();
+            let sp_t = SpreadOptionSpec {
+                spot1: TapeVar::from_f64(100.0),
+                spot2: TapeVar::from_f64(95.0),
+                weight1: TapeVar::from_f64(1.0),
+                weight2: TapeVar::from_f64(1.0),
+                strike: TapeVar::from_f64(k),
+                expiry: TapeVar::from_f64(t),
+                option_type: OptionType::Call,
+            };
+            let p_t = price_spread_hurd_zhou(&m_t, &sp_t, &cfg).unwrap();
+            let adj = TapeScope::gradient_from(p_t);
+            assert!(
+                (adj.gradient(rho_t) - res.d1[0]).abs() < 1e-10 * (1.0 + res.d1[0].abs()),
+                "{name} eps={eps:.0e} TapeVar dV/drho mismatch: tape={}, dual2={}",
+                adj.gradient(rho_t),
+                res.d1[0]
+            );
+            if let Some(mut tape) = guard.stop() {
+                tape.clear();
+            }
+        }
+    }
+
+    // Cross-check Dual2 mixed partials d2V/(dS1 drho), d2V/(dK drho), d2V/(dsig1 drho) at rho = 1 - 1e-14
+    // against central FD of dV/drho.
+    let rho0 = 1.0 - 1e-14;
+    let m_mix = FactorLevyProcess2D::bivariate_black_scholes(
+        Dual2::<4>::variable(0.20, 2),
+        Dual2::from_value(0.30),
+        Dual2::<4>::variable(rho0, 3),
+        Dual2::from_value(r),
+        [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+    )
+    .unwrap();
+    let sp_mix = SpreadOptionSpec {
+        spot1: Dual2::<4>::variable(100.0, 0),
+        spot2: Dual2::from_value(95.0),
+        weight1: Dual2::from_value(1.0),
+        weight2: Dual2::from_value(1.0),
+        strike: Dual2::<4>::variable(5.0, 1),
+        expiry: Dual2::from_value(t),
+        option_type: OptionType::Call,
+    };
+    let v_mix = price_spread_hurd_zhou(&m_mix, &sp_mix, &cfg).unwrap();
+    let dv_drho_at = |s1_v: f64, k_v: f64, sig1_v: f64| -> f64 {
+        let m = FactorLevyProcess2D::bivariate_black_scholes(
+            Dual::<1>::from_value(sig1_v),
+            Dual::from_value(0.30),
+            Dual::<1>::variable(rho0, 0),
+            Dual::from_value(r),
+            [Dual::from_value(q[0]), Dual::from_value(q[1])],
+        )
+        .unwrap();
+        let sp = SpreadOptionSpec {
+            spot1: Dual::from_value(s1_v),
+            spot2: Dual::from_value(95.0),
+            weight1: Dual::from_value(1.0),
+            weight2: Dual::from_value(1.0),
+            strike: Dual::from_value(k_v),
+            expiry: Dual::from_value(t),
+            option_type: OptionType::Call,
+        };
+        price_spread_hurd_zhou(&m, &sp, &cfg).unwrap().d[0]
+    };
+    let fd_s1_rho =
+        (dv_drho_at(100.0 + 1e-3, 5.0, 0.20) - dv_drho_at(100.0 - 1e-3, 5.0, 0.20)) / 2e-3;
+    let fd_k_rho =
+        (dv_drho_at(100.0, 5.0 + 1e-3, 0.20) - dv_drho_at(100.0, 5.0 - 1e-3, 0.20)) / 2e-3;
+    let fd_sig1_rho =
+        (dv_drho_at(100.0, 5.0, 0.20 + 1e-5) - dv_drho_at(100.0, 5.0, 0.20 - 1e-5)) / 2e-5;
+    assert!((v_mix.d2[0][3] - fd_s1_rho).abs() < 1e-5 * (1.0 + fd_s1_rho.abs()));
+    assert!((v_mix.d2[1][3] - fd_k_rho).abs() < 1e-5 * (1.0 + fd_k_rho.abs()));
+    assert!((v_mix.d2[2][3] - fd_sig1_rho).abs() < 1e-5 * (1.0 + fd_sig1_rho.abs()));
+
+    // Verify PartialEq transparency between bivariate_black_scholes and manual FactorLevyProcess2D::new.
+    let bs_auto = FactorLevyProcess2D::bivariate_black_scholes(0.20, 0.30, 0.60, r, q).unwrap();
+    let bs_manual = FactorLevyProcess2D::new(
+        vec![BlackScholesLevy { sigma: 1.0 }],
+        vec![[0.20, 0.60 * 0.30]],
+        [
+            BlackScholesLevy { sigma: 0.0 },
+            BlackScholesLevy {
+                sigma: 0.30 * ((1.0 - 0.60) * (1.0 + 0.60)).sqrt(),
+            },
+        ],
+        r,
+        q,
+    )
+    .unwrap();
+    assert_eq!(bs_auto, bs_manual);
+}
+
+#[test]
+fn single_leg_zero_and_tiny_vol_dual2_vomma_continuity() {
+    let cfg = HurdZhouQuadConfig::default();
+    let r = 0.03;
+    let q = [0.01, 0.02];
+    let t = 1.0;
+
+    // Exercise both ITM (spot1=100, K=5) and OTM/swapped-side (spot1=100, K=15 and spot1=120, K=5)
+    // branches across Call and Put, vol in {0.0, 5e-13}, rho in {0.0, 0.5}.
+    for &(spot1, strike) in &[(100.0, 5.0), (100.0, 15.0), (120.0, 5.0)] {
+        for &rho in &[0.0, 0.5] {
+            for kind in [OptionType::Call, OptionType::Put] {
+                let eval_f = |v1: f64, v2: f64| -> f64 {
+                    let m =
+                        FactorLevyProcess2D::bivariate_black_scholes(v1, v2, rho, r, q).unwrap();
+                    let sp = SpreadOptionSpec {
+                        spot1,
+                        spot2: 95.0,
+                        weight1: 1.0,
+                        weight2: 1.0,
+                        strike,
+                        expiry: t,
+                        option_type: kind,
+                    };
+                    price_spread_hurd_zhou(&m, &sp, &cfg).unwrap()
+                };
+
+                // Leg 1 zero/tiny vol: verify Dual2 vega & vomma against right-sided 2nd-order FD
+                // and continuity across vol1 = 1e-12 -> 2e-12.
+                let h = 1e-4;
+                let v1_0 = eval_f(0.0, 0.25);
+                let v1_h = eval_f(h, 0.25);
+                let v1_2h = eval_f(2.0 * h, 0.25);
+                let fd1_leg1 = (-3.0 * v1_0 + 4.0 * v1_h - v1_2h) / (2.0 * h);
+                let fd2_leg1 = (v1_0 - 2.0 * v1_h + v1_2h) / (h * h);
+
+                for &vol1 in &[0.0, 5e-13, 2e-12] {
+                    let m = FactorLevyProcess2D::bivariate_black_scholes(
+                        Dual2::<1>::variable(vol1, 0),
+                        Dual2::from_value(0.25),
+                        Dual2::from_value(rho),
+                        Dual2::from_value(r),
+                        [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+                    )
+                    .unwrap();
+                    let sp = SpreadOptionSpec {
+                        spot1: Dual2::from_value(spot1),
+                        spot2: Dual2::from_value(95.0),
+                        weight1: Dual2::from_value(1.0),
+                        weight2: Dual2::from_value(1.0),
+                        strike: Dual2::from_value(strike),
+                        expiry: Dual2::from_value(t),
+                        option_type: kind,
+                    };
+                    let p = price_spread_hurd_zhou(&m, &sp, &cfg).unwrap();
+                    assert!(
+                        (p.d1[0] - fd1_leg1).abs() < 1e-4 * (1.0 + fd1_leg1.abs()),
+                        "leg1 vol1={vol1:.1e} rho={rho} (S1={spot1},K={strike},{kind:?}) d1 mismatch: ad={}, fd={fd1_leg1}",
+                        p.d1[0]
+                    );
+                    assert!(
+                        (p.d2[0][0] - fd2_leg1).abs() < 2e-3 * (1.0 + fd2_leg1.abs()),
+                        "leg1 vol1={vol1:.1e} rho={rho} (S1={spot1},K={strike},{kind:?}) vomma mismatch: ad={}, fd={fd2_leg1}",
+                        p.d2[0][0]
+                    );
+                }
+
+                // Leg 2 zero/tiny vol: verify Dual2 vega & vomma and continuity across 1e-12 -> 2e-12.
+                let v2_0 = eval_f(0.25, 0.0);
+                let v2_h = eval_f(0.25, h);
+                let v2_2h = eval_f(0.25, 2.0 * h);
+                let fd1_leg2 = (-3.0 * v2_0 + 4.0 * v2_h - v2_2h) / (2.0 * h);
+                let fd2_leg2 = (v2_0 - 2.0 * v2_h + v2_2h) / (h * h);
+
+                for &vol2 in &[0.0, 5e-13, 2e-12] {
+                    let m = FactorLevyProcess2D::bivariate_black_scholes(
+                        Dual2::from_value(0.25),
+                        Dual2::<1>::variable(vol2, 0),
+                        Dual2::from_value(rho),
+                        Dual2::from_value(r),
+                        [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+                    )
+                    .unwrap();
+                    let sp = SpreadOptionSpec {
+                        spot1: Dual2::from_value(spot1),
+                        spot2: Dual2::from_value(95.0),
+                        weight1: Dual2::from_value(1.0),
+                        weight2: Dual2::from_value(1.0),
+                        strike: Dual2::from_value(strike),
+                        expiry: Dual2::from_value(t),
+                        option_type: kind,
+                    };
+                    let p = price_spread_hurd_zhou(&m, &sp, &cfg).unwrap();
+                    assert!(
+                        (p.d1[0] - fd1_leg2).abs() < 1e-4 * (1.0 + fd1_leg2.abs()),
+                        "leg2 vol2={vol2:.1e} rho={rho} (S1={spot1},K={strike},{kind:?}) d1 mismatch: ad={}, fd={fd1_leg2}",
+                        p.d1[0]
+                    );
+                    assert!(
+                        (p.d2[0][0] - fd2_leg2).abs() < 2e-3 * (1.0 + fd2_leg2.abs()),
+                        "leg2 vol2={vol2:.1e} rho={rho} (S1={spot1},K={strike},{kind:?}) vomma mismatch: ad={}, fd={fd2_leg2}",
+                        p.d2[0][0]
+                    );
+                }
+            }
+        }
+    }
+
+    // Reverse-mode TapeVar vega parity at vol = 0.0 and 5e-13 for both legs at rho = 0.5.
+    for &vol_tiny in &[0.0, 5e-13] {
+        let guard = TapeScope::guard_with_capacity(65_536);
+        let v1_t = TapeScope::with_active(|tp| tp.input(vol_tiny));
+        let m1_t = FactorLevyProcess2D::bivariate_black_scholes(
+            v1_t,
+            TapeVar::from_f64(0.25),
+            TapeVar::from_f64(0.5),
+            TapeVar::from_f64(r),
+            [TapeVar::from_f64(q[0]), TapeVar::from_f64(q[1])],
+        )
+        .unwrap();
+        let sp_t = SpreadOptionSpec {
+            spot1: TapeVar::from_f64(100.0),
+            spot2: TapeVar::from_f64(95.0),
+            weight1: TapeVar::from_f64(1.0),
+            weight2: TapeVar::from_f64(1.0),
+            strike: TapeVar::from_f64(5.0),
+            expiry: TapeVar::from_f64(t),
+            option_type: OptionType::Call,
+        };
+        let p1_t = price_spread_hurd_zhou(&m1_t, &sp_t, &cfg).unwrap();
+        let adj1 = TapeScope::gradient_from(p1_t);
+        let m1_d = FactorLevyProcess2D::bivariate_black_scholes(
+            Dual::<1>::variable(vol_tiny, 0),
+            Dual::from_value(0.25),
+            Dual::from_value(0.5),
+            Dual::from_value(r),
+            [Dual::from_value(q[0]), Dual::from_value(q[1])],
+        )
+        .unwrap();
+        let sp_d = SpreadOptionSpec {
+            spot1: Dual::from_value(100.0),
+            spot2: Dual::from_value(95.0),
+            weight1: Dual::from_value(1.0),
+            weight2: Dual::from_value(1.0),
+            strike: Dual::from_value(5.0),
+            expiry: Dual::from_value(t),
+            option_type: OptionType::Call,
+        };
+        let p1_d = price_spread_hurd_zhou(&m1_d, &sp_d, &cfg).unwrap();
+        assert!((adj1.gradient(v1_t) - p1_d.d[0]).abs() < 1e-11);
+
+        let v2_t = TapeScope::with_active(|tp| tp.input(vol_tiny));
+        let m2_t = FactorLevyProcess2D::bivariate_black_scholes(
+            TapeVar::from_f64(0.25),
+            v2_t,
+            TapeVar::from_f64(0.5),
+            TapeVar::from_f64(r),
+            [TapeVar::from_f64(q[0]), TapeVar::from_f64(q[1])],
+        )
+        .unwrap();
+        let p2_t = price_spread_hurd_zhou(&m2_t, &sp_t, &cfg).unwrap();
+        let adj2 = TapeScope::gradient_from(p2_t);
+        let m2_d = FactorLevyProcess2D::bivariate_black_scholes(
+            Dual::from_value(0.25),
+            Dual::<1>::variable(vol_tiny, 0),
+            Dual::from_value(0.5),
+            Dual::from_value(r),
+            [Dual::from_value(q[0]), Dual::from_value(q[1])],
+        )
+        .unwrap();
+        let p2_d = price_spread_hurd_zhou(&m2_d, &sp_d, &cfg).unwrap();
+        assert!((adj2.gradient(v2_t) - p2_d.d[0]).abs() < 1e-11);
+
+        if let Some(mut tape) = guard.stop() {
+            tape.clear();
+        }
+    }
+}
+
+#[test]
+fn exact_bs_params_cache_invalidates_on_public_field_mutations() {
+    let cfg = HurdZhouQuadConfig::default();
+
+    // 1. Primal f64 mutation in tiny-variance regime (1e-8 -> 1e-7) and at rho = 1.0.
+    let mut m_tiny =
+        FactorLevyProcess2D::bivariate_black_scholes(1e-8, 1e-8, 0.0, 0.0, [0.0, 0.0]).unwrap();
+    m_tiny.idiosyncratic[1].sigma = 1e-7;
+    let m_tiny_ref = FactorLevyProcess2D::new(
+        vec![BlackScholesLevy { sigma: 1.0 }],
+        vec![[1e-8, 0.0]],
+        [
+            BlackScholesLevy { sigma: 0.0 },
+            BlackScholesLevy { sigma: 1e-7 },
+        ],
+        0.0,
+        [0.0, 0.0],
+    )
+    .unwrap();
+    assert_eq!(m_tiny, m_tiny_ref);
+    let cov_mut = m_tiny.covariance(1.0).unwrap();
+    let cov_ref = m_tiny_ref.covariance(1.0).unwrap();
+    assert!((cov_mut.0 - cov_ref.0).abs() <= 1e-28);
+    assert!((cov_mut.1 - cov_ref.1).abs() <= 1e-28);
+    assert!((cov_mut.2 - 1e-14).abs() <= 1e-28 && (cov_mut.2 - cov_ref.2).abs() <= 1e-28);
+
+    let sp_atm = SpreadOptionSpec {
+        spot1: 100.0,
+        spot2: 90.0,
+        weight1: 1.0,
+        weight2: 1.0,
+        strike: 10.0,
+        expiry: 1.0,
+        option_type: OptionType::Call,
+    };
+    let p_mut = price_spread_hurd_zhou(&m_tiny, &sp_atm, &cfg).unwrap();
+    let p_ref = price_spread_hurd_zhou(&m_tiny_ref, &sp_atm, &cfg).unwrap();
+    assert!(
+        (p_mut - p_ref).abs() <= 1e-13 && (p_mut - 3.612_576e-6).abs() < 1e-9,
+        "mutated f64 spread price stale: got={p_mut:.12e}, ref={p_ref:.12e}"
+    );
+    let ex_mut =
+        price_exchange_levy_margrabe(&m_tiny, 100.0, 100.0, 1.0, 1.0, 1.0, OptionType::Call)
+            .unwrap();
+    let ex_ref =
+        price_exchange_levy_margrabe(&m_tiny_ref, 100.0, 100.0, 1.0, 1.0, 1.0, OptionType::Call)
+            .unwrap();
+    // At equal forwards, Margrabe reduces to F * erf(sqrt(variance / 8)).
+    let ex_atm = 100.0 * Real::erf(1e-8_f64.hypot(1e-7) / 8.0_f64.sqrt());
+    assert!(
+        (ex_mut - ex_ref).abs() <= 1e-13 && (ex_mut - ex_atm).abs() < 1e-19,
+        "mutated f64 exchange price stale: got={ex_mut:.12e}, ref={ex_ref:.12e}"
+    );
+
+    let mut m_rho1 =
+        FactorLevyProcess2D::bivariate_black_scholes(0.20, 0.30, 1.0, 0.03, [0.01, 0.02]).unwrap();
+    m_rho1.idiosyncratic[1].sigma = 1e-7;
+    assert!((m_rho1.covariance(1.0).unwrap().2 - (0.09 + 1e-14)).abs() <= 1e-20);
+
+    // Factor sigma and structural length mutations must invalidate cache.
+    let mut m_fac =
+        FactorLevyProcess2D::bivariate_black_scholes(0.20, 0.30, 0.5, 0.03, [0.01, 0.02]).unwrap();
+    m_fac.factors[0].sigma = 2.0;
+    assert!((m_fac.covariance(1.0).unwrap().0 - 0.16).abs() < 1e-14);
+    m_fac.factors.push(BlackScholesLevy { sigma: 1.0 });
+    m_fac.loadings.push([0.10, 0.10]);
+    assert!((m_fac.covariance(1.0).unwrap().0 - 0.17).abs() < 1e-14);
+
+    // 2. Passive -> active and lane-changed Dual / Dual2 public field mutations.
+    let mut m_d = FactorLevyProcess2D::bivariate_black_scholes(
+        Dual::<2>::from_value(0.20),
+        Dual::from_value(0.30),
+        Dual::from_value(0.60),
+        Dual::from_value(0.03),
+        [Dual::from_value(0.01), Dual::from_value(0.02)],
+    )
+    .unwrap();
+    m_d.loadings[0][0] = Dual::variable(0.20, 0);
+    let m_d_ref = FactorLevyProcess2D::new(
+        m_d.factors.clone(),
+        m_d.loadings.clone(),
+        m_d.idiosyncratic,
+        m_d.risk_free_rate,
+        m_d.dividend_yields,
+    )
+    .unwrap();
+    assert_eq!(m_d, m_d_ref);
+    assert!((m_d.covariance(Dual::from_value(1.0)).unwrap().0.d[0] - 0.4).abs() < 1e-14);
+    let sp_d = SpreadOptionSpec {
+        spot1: Dual::<2>::from_value(100.0),
+        spot2: Dual::from_value(95.0),
+        weight1: Dual::from_value(1.0),
+        weight2: Dual::from_value(1.0),
+        strike: Dual::from_value(5.0),
+        expiry: Dual::from_value(1.0),
+        option_type: OptionType::Call,
+    };
+    let p_d = price_spread_hurd_zhou(&m_d, &sp_d, &cfg).unwrap();
+    let p_d_ref = price_spread_hurd_zhou(&m_d_ref, &sp_d, &cfg).unwrap();
+    assert!(
+        (p_d.d[0] - p_d_ref.d[0]).abs() < 1e-11 && p_d.d[0].abs() > 4.0,
+        "Dual loading mutation returned stale cache: got={}, ref={}",
+        p_d.d[0],
+        p_d_ref.d[0]
+    );
+    // Active -> different lane mutation.
+    let mut m_d_lane = FactorLevyProcess2D::bivariate_black_scholes(
+        Dual::<2>::variable(0.20, 0),
+        Dual::from_value(0.30),
+        Dual::from_value(0.60),
+        Dual::from_value(0.03),
+        [Dual::from_value(0.01), Dual::from_value(0.02)],
+    )
+    .unwrap();
+    m_d_lane.loadings[0][0] = Dual::variable(0.20, 1);
+    let p_d_lane = price_spread_hurd_zhou(&m_d_lane, &sp_d, &cfg).unwrap();
+    assert!(p_d_lane.d[0].abs() < 1e-14);
+    assert!((p_d_lane.d[1] - p_d_ref.d[0]).abs() < 1e-11);
+
+    // Zero-sigma idiosyncratic passive -> active Dual2 mutation must invalidate cache.
+    let mut m_d2 = FactorLevyProcess2D::bivariate_black_scholes(
+        Dual2::<1>::from_value(0.20),
+        Dual2::from_value(0.30),
+        Dual2::from_value(0.60),
+        Dual2::from_value(0.03),
+        [Dual2::from_value(0.01), Dual2::from_value(0.02)],
+    )
+    .unwrap();
+    m_d2.idiosyncratic[0].sigma = Dual2::variable(0.0, 0);
+    assert!((m_d2.covariance(Dual2::from_value(1.0)).unwrap().0.d2[0][0] - 2.0).abs() < 1e-14);
+
+    // 3. TapeVar passive -> active mutation AND active node replacement (same primal, new node).
+    let guard = TapeScope::guard_with_capacity(262_144);
+    let a0_act = TapeScope::with_active(|tp| tp.input(0.20));
+    let mut m_t = FactorLevyProcess2D::bivariate_black_scholes(
+        TapeVar::from_f64(0.20),
+        TapeVar::from_f64(0.30),
+        TapeVar::from_f64(0.60),
+        TapeVar::from_f64(0.03),
+        [TapeVar::from_f64(0.01), TapeVar::from_f64(0.02)],
+    )
+    .unwrap();
+    m_t.loadings[0][0] = a0_act;
+    let sp_t = SpreadOptionSpec {
+        spot1: TapeVar::from_f64(100.0),
+        spot2: TapeVar::from_f64(95.0),
+        weight1: TapeVar::from_f64(1.0),
+        weight2: TapeVar::from_f64(1.0),
+        strike: TapeVar::from_f64(5.0),
+        expiry: TapeVar::from_f64(1.0),
+        option_type: OptionType::Call,
+    };
+    let cov_t = m_t.covariance(TapeVar::from_f64(1.0)).unwrap().0;
+    let adj_cov = TapeScope::gradient_from(cov_t);
+    assert!((adj_cov.gradient(a0_act) - 0.4).abs() < 1e-14);
+    let p_t = price_spread_hurd_zhou(&m_t, &sp_t, &cfg).unwrap();
+    let adj_p = TapeScope::gradient_from(p_t);
+    assert!(
+        (adj_p.gradient(a0_act) - p_d_ref.d[0]).abs() < 1e-10,
+        "TapeVar passive->active mutation stale: got={}, ref={}",
+        adj_p.gradient(a0_act),
+        p_d_ref.d[0]
+    );
+
+    let orig_node = TapeScope::with_active(|tp| tp.input(0.20));
+    let repl_node = TapeScope::with_active(|tp| tp.input(0.20));
+    let mut m_repl = FactorLevyProcess2D::bivariate_black_scholes(
+        orig_node,
+        TapeVar::from_f64(0.30),
+        TapeVar::from_f64(0.60),
+        TapeVar::from_f64(0.03),
+        [TapeVar::from_f64(0.01), TapeVar::from_f64(0.02)],
+    )
+    .unwrap();
+    m_repl.loadings[0][0] = repl_node;
+    let p_repl = price_spread_hurd_zhou(&m_repl, &sp_t, &cfg).unwrap();
+    let adj_repl = TapeScope::gradient_from(p_repl);
+    assert!(adj_repl.gradient(orig_node).abs() < 1e-14);
+    assert!((adj_repl.gradient(repl_node) - p_d_ref.d[0]).abs() < 1e-10);
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}
+
+#[test]
+fn conditional_z1_high_rho_primal_continuity_and_dual2_partials() {
+    let cfg = HurdZhouQuadConfig::default();
+    let r = 0.03;
+    let q = [0.01, 0.02];
+    let t = 1.0;
+    let df = (-r * t).exp();
+    let vol2 = 0.25;
+    let rhos = [0.99, 0.999, 0.99999, 1.0 - 6e-9, -(1.0 - 6e-9)];
+
+    // 1. OTM Call & Put (spot1=100, spot2=95, K=60) at vol1 in {2e-12, 1e-10}:
+    //    verify primal accuracy against exact vol1=0 Black-Scholes put on leg 2 and parity.
+    let f1_100 = 100.0 * ((r - q[0]) * t).exp();
+    let f2_95 = 95.0 * ((r - q[1]) * t).exp();
+    let keff_60 = f1_100 - 60.0;
+    let d1_60 = (f2_95 / keff_60).ln() / vol2 + 0.5 * vol2;
+    let exact_k60_call = df * (keff_60 * (vol2 - d1_60).norm_cdf() - f2_95 * (-d1_60).norm_cdf());
+    for &rho in &rhos {
+        for &vol1 in &[2e-12, 1e-10] {
+            let m = FactorLevyProcess2D::bivariate_black_scholes(vol1, vol2, rho, r, q).unwrap();
+            let sp_c = SpreadOptionSpec {
+                spot1: 100.0,
+                spot2: 95.0,
+                weight1: 1.0,
+                weight2: 1.0,
+                strike: 60.0,
+                expiry: t,
+                option_type: OptionType::Call,
+            };
+            let sp_p = SpreadOptionSpec {
+                option_type: OptionType::Put,
+                ..sp_c
+            };
+            let c = price_spread_hurd_zhou(&m, &sp_c, &cfg).unwrap();
+            let p = price_spread_hurd_zhou(&m, &sp_p, &cfg).unwrap();
+            assert!(
+                (c - exact_k60_call).abs() < 1e-8,
+                "OTM K=60 mismatch (rho={rho:.12}, vol1={vol1:.1e}): got={c:.12e}, exact={exact_k60_call:.12e}"
+            );
+            let parity = c - p - df * (f1_100 - f2_95 - 60.0);
+            assert!(parity.abs() < 1e-12);
+        }
+    }
+
+    // 2. Continuity across vol1 = 1e-12 -> 2e-12 for primal, Dual2 vega, Dual2 vomma d2V/dvol1^2,
+    //    and Dual2 mixed partial d2V/(dvol1 drho) on (100, 60), (130, 5), and (100, 5).
+    for &(spot1, strike) in &[(100.0, 60.0), (130.0, 5.0), (100.0, 5.0)] {
+        for &rho in &rhos {
+            for kind in [OptionType::Call, OptionType::Put] {
+                let eval_d2 = |v1: f64| -> Dual2<2> {
+                    let m = FactorLevyProcess2D::bivariate_black_scholes(
+                        Dual2::<2>::variable(v1, 0),
+                        Dual2::from_value(vol2),
+                        Dual2::<2>::variable(rho, 1),
+                        Dual2::from_value(r),
+                        [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+                    )
+                    .unwrap();
+                    let sp = SpreadOptionSpec {
+                        spot1: Dual2::from_value(spot1),
+                        spot2: Dual2::from_value(95.0),
+                        weight1: Dual2::from_value(1.0),
+                        weight2: Dual2::from_value(1.0),
+                        strike: Dual2::from_value(strike),
+                        expiry: Dual2::from_value(t),
+                        option_type: kind,
+                    };
+                    price_spread_hurd_zhou(&m, &sp, &cfg).unwrap()
+                };
+                let p_1 = eval_d2(1e-12);
+                let p_2 = eval_d2(2e-12);
+                assert!(
+                    (p_2.val - p_1.val).abs() < 1e-9,
+                    "primal jump across 1e-12->2e-12 (S1={spot1},K={strike},rho={rho:.12},{kind:?}): p1={}, p2={}",
+                    p_1.val,
+                    p_2.val
+                );
+                assert!(
+                    (p_2.d1[0] - p_1.d1[0]).abs() < 1e-5 * (1.0 + p_1.d1[0].abs()),
+                    "vega jump across 1e-12->2e-12 (S1={spot1},K={strike},rho={rho:.12},{kind:?}): d1_1={}, d1_2={}",
+                    p_1.d1[0],
+                    p_2.d1[0]
+                );
+                assert!(
+                    (p_2.d2[0][0] - p_1.d2[0][0]).abs() < 1e-4 * (1.0 + p_1.d2[0][0].abs()),
+                    "vomma jump across 1e-12->2e-12 (S1={spot1},K={strike},rho={rho:.12},{kind:?}): v1={}, v2={}",
+                    p_1.d2[0][0],
+                    p_2.d2[0][0]
+                );
+                assert!(
+                    (p_2.d2[0][1] - p_1.d2[0][1]).abs() < 1e-4 * (1.0 + p_1.d2[0][1].abs()),
+                    "mixed d2V/(dvol1 drho) jump (S1={spot1},K={strike},rho={rho:.12},{kind:?}): m1={}, m2={}",
+                    p_1.d2[0][1],
+                    p_2.d2[0][1]
+                );
+            }
+        }
+    }
+
+    // 3. TapeVar parity at vol1 = 2e-12 across rho = 0.99999 and 1 - 6e-9, plus z_k inside domain.
+    for &rho in &[0.99999, 1.0 - 6e-9] {
+        let guard = TapeScope::guard_with_capacity(262_144);
+        let v1_t = TapeScope::with_active(|tp| tp.input(2e-12));
+        let rho_t = TapeScope::with_active(|tp| tp.input(rho));
+        let m_t = FactorLevyProcess2D::bivariate_black_scholes(
+            v1_t,
+            TapeVar::from_f64(vol2),
+            rho_t,
+            TapeVar::from_f64(r),
+            [TapeVar::from_f64(q[0]), TapeVar::from_f64(q[1])],
+        )
+        .unwrap();
+        let sp_t = SpreadOptionSpec {
+            spot1: TapeVar::from_f64(130.0),
+            spot2: TapeVar::from_f64(95.0),
+            weight1: TapeVar::from_f64(1.0),
+            weight2: TapeVar::from_f64(1.0),
+            strike: TapeVar::from_f64(5.0),
+            expiry: TapeVar::from_f64(t),
+            option_type: OptionType::Call,
+        };
+        let p_t = price_spread_hurd_zhou(&m_t, &sp_t, &cfg).unwrap();
+        let adj = TapeScope::gradient_from(p_t);
+
+        let m_d = FactorLevyProcess2D::bivariate_black_scholes(
+            Dual::<2>::variable(2e-12, 0),
+            Dual::from_value(vol2),
+            Dual::<2>::variable(rho, 1),
+            Dual::from_value(r),
+            [Dual::from_value(q[0]), Dual::from_value(q[1])],
+        )
+        .unwrap();
+        let sp_d = SpreadOptionSpec {
+            spot1: Dual::from_value(130.0),
+            spot2: Dual::from_value(95.0),
+            weight1: Dual::from_value(1.0),
+            weight2: Dual::from_value(1.0),
+            strike: Dual::from_value(5.0),
+            expiry: Dual::from_value(t),
+            option_type: OptionType::Call,
+        };
+        let p_d = price_spread_hurd_zhou(&m_d, &sp_d, &cfg).unwrap();
+        assert!((adj.gradient(v1_t) - p_d.d[0]).abs() < 1e-8 * (1.0 + p_d.d[0].abs()));
+        assert!((adj.gradient(rho_t) - p_d.d[1]).abs() < 1e-8 * (1.0 + p_d.d[1].abs()));
+        if let Some(mut tape) = guard.stop() {
+            tape.clear();
+        }
+    }
+
+    // Active-domain boundary z_k inside (z_lo, z_hi) when F1 ~= K.
+    let m_zk = FactorLevyProcess2D::bivariate_black_scholes(2e-12, vol2, 0.99, r, q).unwrap();
+    let sp_zk = SpreadOptionSpec {
+        spot1: 100.0,
+        spot2: 95.0,
+        weight1: 1.0,
+        weight2: 1.0,
+        strike: f1_100,
+        expiry: t,
+        option_type: OptionType::Call,
+    };
+    let c_zk = price_spread_hurd_zhou(&m_zk, &sp_zk, &cfg).unwrap();
+    let p_zk = price_spread_hurd_zhou(
+        &m_zk,
+        &SpreadOptionSpec {
+            option_type: OptionType::Put,
+            ..sp_zk
+        },
+        &cfg,
+    )
+    .unwrap();
+    assert!((0.0..1e-12).contains(&c_zk));
+    assert!((c_zk - p_zk - df * (f1_100 - f2_95 - f1_100)).abs() < 1e-12);
+
+    // Symmetric leg-2 tiny vol at high rho = 1 - 6e-9: Dual2 vomma & mixed partial continuity.
+    let eval_leg2_d2 = |v2: f64| -> Dual2<2> {
+        let m = FactorLevyProcess2D::bivariate_black_scholes(
+            Dual2::from_value(vol2),
+            Dual2::<2>::variable(v2, 0),
+            Dual2::<2>::variable(1.0 - 6e-9, 1),
+            Dual2::from_value(r),
+            [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+        )
+        .unwrap();
+        let sp = SpreadOptionSpec {
+            spot1: Dual2::from_value(130.0),
+            spot2: Dual2::from_value(95.0),
+            weight1: Dual2::from_value(1.0),
+            weight2: Dual2::from_value(1.0),
+            strike: Dual2::from_value(5.0),
+            expiry: Dual2::from_value(t),
+            option_type: OptionType::Call,
+        };
+        price_spread_hurd_zhou(&m, &sp, &cfg).unwrap()
+    };
+    let l2_1 = eval_leg2_d2(1e-12);
+    let l2_2 = eval_leg2_d2(2e-12);
+    assert!((l2_2.val - l2_1.val).abs() < 1e-9);
+    assert!((l2_2.d1[0] - l2_1.d1[0]).abs() < 1e-5 * (1.0 + l2_1.d1[0].abs()));
+    assert!((l2_2.d2[0][0] - l2_1.d2[0][0]).abs() < 1e-4 * (1.0 + l2_1.d2[0][0].abs()));
+    assert!((l2_2.d2[0][1] - l2_1.d2[0][1]).abs() < 1e-4 * (1.0 + l2_1.d2[0][1].abs()));
+}
+
+#[test]
+fn both_legs_tiny_vol_primal_monotonicity_and_ad_continuity() {
+    let cfg = HurdZhouQuadConfig::default();
+    let r = 0.03;
+    let q = [0.01, 0.02];
+    let t = 1.0;
+    let df = (-r * t).exp();
+
+    // Exact Bachelier limit for tiny-vol lognormal spread (O(vol^2) = O(1e-24) relative gap).
+    let bachelier_spread_jets = |s1: f64,
+                                 s2: f64,
+                                 k: f64,
+                                 v1: f64,
+                                 v2: f64,
+                                 rho: f64,
+                                 kind: OptionType|
+     -> (f64, f64, f64) {
+        let f1 = s1 * ((r - q[0]) * t).exp();
+        let f2 = s2 * ((r - q[1]) * t).exp();
+        let mu = f1 - f2 - k;
+        let sig_s = (f1 * f1 * v1 * v1 * t - 2.0 * rho * f1 * f2 * v1 * v2 * t
+            + f2 * f2 * v2 * v2 * t)
+            .sqrt();
+        let z = mu / sig_s;
+        let phi = z.norm_pdf();
+        let call = df * (mu * z.norm_cdf() + sig_s * phi);
+        let price = if kind.is_call() { call } else { call - df * mu };
+        let h1 = (f1 * f1 * v1 * t - rho * f1 * f2 * v2 * t) / sig_s;
+        let vega1 = df * phi * h1;
+        let vomma1 = df * phi * (f1 * f1 * t / sig_s + (h1 * h1 / sig_s) * (z * z - 1.0));
+        (price, vega1, vomma1)
+    };
+
+    let f1_100 = 100.0 * ((r - q[0]) * t).exp();
+    let f2_95 = 95.0 * ((r - q[1]) * t).exp();
+    let k_sym_atm = f1_100 - f2_95; // ~6.06536813
+
+    let f1_1000 = 1000.0 * ((r - q[0]) * t).exp();
+    let f2_100 = 100.0 * ((r - q[1]) * t).exp();
+    let k_scaled_atm = f1_1000 - f2_100; // ~919.196323
+
+    let cases = [
+        ("sym_atm_rho0", 100.0, 95.0, k_sym_atm, 2e-12, 0.0),
+        (
+            "sym_near_otm_rho0",
+            100.0,
+            95.0,
+            k_sym_atm + 1e-10,
+            2e-12,
+            0.0,
+        ),
+        ("scaled_atm_rho0", 1000.0, 100.0, k_scaled_atm, 1.5e-12, 0.0),
+        ("sym_atm_rho05", 100.0, 95.0, k_sym_atm, 2e-12, 0.5),
+        ("sym_atm_rho099", 100.0, 95.0, k_sym_atm, 2e-12, 0.99),
+    ];
+
+    for (name, spot1, spot2, strike, vol2, rho) in cases {
+        for kind in [OptionType::Call, OptionType::Put] {
+            let mut prev_price: Option<f64> = None;
+            let mut prev_vomma: Option<f64> = None;
+            for &vol1 in &[1.00e-12, 1.01e-12] {
+                let (ref_p, ref_v1, ref_vomma1) =
+                    bachelier_spread_jets(spot1, spot2, strike, vol1, vol2, rho, kind);
+
+                let m_d2 = FactorLevyProcess2D::bivariate_black_scholes(
+                    Dual2::<1>::variable(vol1, 0),
+                    Dual2::from_value(vol2),
+                    Dual2::from_value(rho),
+                    Dual2::from_value(r),
+                    [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+                )
+                .unwrap();
+                let sp_d2 = SpreadOptionSpec {
+                    spot1: Dual2::from_value(spot1),
+                    spot2: Dual2::from_value(spot2),
+                    weight1: Dual2::from_value(1.0),
+                    weight2: Dual2::from_value(1.0),
+                    strike: Dual2::from_value(strike),
+                    expiry: Dual2::from_value(t),
+                    option_type: kind,
+                };
+                let got_d2 = price_spread_hurd_zhou(&m_d2, &sp_d2, &cfg).unwrap();
+
+                assert!(
+                    (got_d2.val - ref_p).abs() < 1e-8 * ref_p.abs().max(1e-15),
+                    "{name} ({kind:?}) vol1={vol1:.2e} primal mismatch: got={:.12e}, ref={ref_p:.12e}",
+                    got_d2.val
+                );
+                assert!(
+                    (got_d2.d1[0] - ref_v1).abs() < 1e-6 * (1.0 + ref_v1.abs()),
+                    "{name} ({kind:?}) vol1={vol1:.2e} Dual2 vega mismatch: got={:.12e}, ref={ref_v1:.12e}",
+                    got_d2.d1[0]
+                );
+                assert!(
+                    (got_d2.d2[0][0] - ref_vomma1).abs() < 1e-5 * (1.0 + ref_vomma1.abs()),
+                    "{name} ({kind:?}) vol1={vol1:.2e} Dual2 vomma mismatch: got={:.12e}, ref={ref_vomma1:.12e}",
+                    got_d2.d2[0][0]
+                );
+
+                // Dual & TapeVar vega parity.
+                let m_d1 = FactorLevyProcess2D::bivariate_black_scholes(
+                    Dual::<1>::variable(vol1, 0),
+                    Dual::from_value(vol2),
+                    Dual::from_value(rho),
+                    Dual::from_value(r),
+                    [Dual::from_value(q[0]), Dual::from_value(q[1])],
+                )
+                .unwrap();
+                let sp_d1 = SpreadOptionSpec {
+                    spot1: Dual::from_value(spot1),
+                    spot2: Dual::from_value(spot2),
+                    weight1: Dual::from_value(1.0),
+                    weight2: Dual::from_value(1.0),
+                    strike: Dual::from_value(strike),
+                    expiry: Dual::from_value(t),
+                    option_type: kind,
+                };
+                let got_d1 = price_spread_hurd_zhou(&m_d1, &sp_d1, &cfg).unwrap();
+                assert!((got_d1.d[0] - got_d2.d1[0]).abs() < 1e-9 * (1.0 + got_d2.d1[0].abs()));
+
+                let guard = TapeScope::guard_with_capacity(262_144);
+                let v1_t = TapeScope::with_active(|tp| tp.input(vol1));
+                let m_t = FactorLevyProcess2D::bivariate_black_scholes(
+                    v1_t,
+                    TapeVar::from_f64(vol2),
+                    TapeVar::from_f64(rho),
+                    TapeVar::from_f64(r),
+                    [TapeVar::from_f64(q[0]), TapeVar::from_f64(q[1])],
+                )
+                .unwrap();
+                let sp_t = SpreadOptionSpec {
+                    spot1: TapeVar::from_f64(spot1),
+                    spot2: TapeVar::from_f64(spot2),
+                    weight1: TapeVar::from_f64(1.0),
+                    weight2: TapeVar::from_f64(1.0),
+                    strike: TapeVar::from_f64(strike),
+                    expiry: TapeVar::from_f64(t),
+                    option_type: kind,
+                };
+                let p_t = price_spread_hurd_zhou(&m_t, &sp_t, &cfg).unwrap();
+                let adj = TapeScope::gradient_from(p_t);
+                assert!(
+                    (adj.gradient(v1_t) - got_d2.d1[0]).abs() < 1e-8 * (1.0 + got_d2.d1[0].abs()),
+                    "{name} ({kind:?}) TapeVar vega mismatch: tape={}, dual2={}",
+                    adj.gradient(v1_t),
+                    got_d2.d1[0]
+                );
+                if let Some(mut tape) = guard.stop() {
+                    tape.clear();
+                }
+
+                if let Some(p0) = prev_price
+                    && rho == 0.0
+                {
+                    assert!(
+                        got_d2.val > p0,
+                        "{name} ({kind:?}) violated vega monotonicity: V(1.01e-12)={} <= V(1.00e-12)={p0}",
+                        got_d2.val
+                    );
+                }
+                if let Some(v0) = prev_vomma {
+                    assert!(
+                        (got_d2.d2[0][0] - v0).abs() < 0.05 * v0.abs().max(1.0),
+                        "{name} ({kind:?}) Dual2 vomma discontinuous across 1.00e-12->1.01e-12: v0={v0:.6e}, v1={:.6e}",
+                        got_d2.d2[0][0]
+                    );
+                }
+                prev_price = Some(got_d2.val);
+                prev_vomma = Some(got_d2.d2[0][0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn non_cached_pure_gaussian_referential_transparency_and_tiny_vol_ad() {
+    let cfg = HurdZhouQuadConfig::default();
+    let r = 0.03;
+    let q = [0.01, 0.02];
+    let t = 1.0;
+    let vol1_tiny = 2e-12;
+    let vol2_norm = 0.25;
+    let rhos = [-0.60, 0.30, 0.51, 0.99, 0.99999, 1.0 - 6e-9, -(1.0 - 6e-9)];
+
+    let spec_d2 = |s1: f64, k: f64, kind: OptionType| SpreadOptionSpec {
+        spot1: Dual2::<2>::from_value(s1),
+        spot2: Dual2::from_value(95.0),
+        weight1: Dual2::from_value(1.0),
+        weight2: Dual2::from_value(1.0),
+        strike: Dual2::from_value(k),
+        expiry: Dual2::from_value(t),
+        option_type: kind,
+    };
+
+    let assert_d2_match = |label: &str, got: Dual2<2>, want: Dual2<2>, tol: f64, d2_11_tol: f64| {
+        assert!(
+            (got.val - want.val).abs() <= tol * (1.0 + want.val.abs()),
+            "{label}: val mismatch got={:.15e}, want={:.15e}",
+            got.val,
+            want.val
+        );
+        for i in 0..2 {
+            assert!(
+                (got.d1[i] - want.d1[i]).abs() <= tol * (1.0 + want.d1[i].abs()),
+                "{label}: d1[{i}] mismatch got={:.15e}, want={:.15e}",
+                got.d1[i],
+                want.d1[i]
+            );
+            for j in 0..2 {
+                let entry_tol = if i == 1 && j == 1 { d2_11_tol } else { tol };
+                assert!(
+                    (got.d2[i][j] - want.d2[i][j]).abs() <= entry_tol * (1.0 + want.d2[i][j].abs()),
+                    "{label}: d2[{i}][{j}] mismatch got={:.15e}, want={:.15e}",
+                    got.d2[i][j],
+                    want.d2[i][j]
+                );
+            }
+        }
+    };
+
+    // 1. 1-factor single_factor, new, MultiAssetFactorLevy::pair_view, and LevyComponent wrapper
+    //    matching unmutated bivariate_black_scholes across Dual2 and TapeVar.
+    for &rho in &rhos {
+        for kind in [OptionType::Call, OptionType::Put] {
+            let v1 = Dual2::<2>::variable(vol1_tiny, 0);
+            let v2 = Dual2::<2>::from_value(vol2_norm);
+            let rho_d = Dual2::<2>::variable(rho, 1);
+            let r_d = Dual2::<2>::from_value(r);
+            let q_d = [Dual2::<2>::from_value(q[0]), Dual2::<2>::from_value(q[1])];
+            let sp = spec_d2(130.0, 5.0, kind);
+
+            let m_bs =
+                FactorLevyProcess2D::bivariate_black_scholes(v1, v2, rho_d, r_d, q_d).unwrap();
+            let y1_sig = v2 * ((Dual2::one() - rho_d) * (Dual2::one() + rho_d)).sqrt();
+            let m_sf = FactorLevyProcess2D::single_factor(
+                BlackScholesLevy {
+                    sigma: Dual2::one(),
+                },
+                [v1, rho_d * v2],
+                [
+                    BlackScholesLevy {
+                        sigma: Dual2::zero(),
+                    },
+                    BlackScholesLevy { sigma: y1_sig },
+                ],
+                r_d,
+                q_d,
+            )
+            .unwrap();
+            assert_eq!(m_bs, m_sf);
+
+            let multi = MultiAssetFactorLevy::new(
+                vec![LevyComponent::from(BlackScholesLevy {
+                    sigma: Dual2::one(),
+                })],
+                vec![vec![v1], vec![rho_d * v2]],
+                vec![
+                    LevyComponent::from(BlackScholesLevy {
+                        sigma: Dual2::zero(),
+                    }),
+                    LevyComponent::from(BlackScholesLevy { sigma: y1_sig }),
+                ],
+                r_d,
+                vec![q_d[0], q_d[1]],
+            )
+            .unwrap();
+            let m_pv = multi.pair_view(0, 1).unwrap();
+
+            let p_bs = price_spread_hurd_zhou(&m_bs, &sp, &cfg).unwrap();
+            let p_sf = price_spread_hurd_zhou(&m_sf, &sp, &cfg).unwrap();
+            let p_pv = price_spread_hurd_zhou(&m_pv, &sp, &cfg).unwrap();
+            assert_d2_match(&format!("sf rho={rho} {kind:?}"), p_sf, p_bs, 1e-11, 1e-11);
+            assert_d2_match(
+                &format!("pair_view rho={rho} {kind:?}"),
+                p_pv,
+                p_bs,
+                1e-11,
+                1e-11,
+            );
+        }
+
+        // Dual and TapeVar vega/rho parity on single_factor at vol1 = 2e-12.
+        let v1_d1 = Dual::<2>::variable(vol1_tiny, 0);
+        let v2_d1 = Dual::<2>::from_value(vol2_norm);
+        let rho_d1 = Dual::<2>::variable(rho, 1);
+        let r_d1 = Dual::<2>::from_value(r);
+        let q_d1 = [Dual::<2>::from_value(q[0]), Dual::<2>::from_value(q[1])];
+        let sp_d1 = SpreadOptionSpec {
+            spot1: Dual::from_value(130.0),
+            spot2: Dual::from_value(95.0),
+            weight1: Dual::from_value(1.0),
+            weight2: Dual::from_value(1.0),
+            strike: Dual::from_value(5.0),
+            expiry: Dual::from_value(t),
+            option_type: OptionType::Call,
+        };
+        let m_bs_d1 =
+            FactorLevyProcess2D::bivariate_black_scholes(v1_d1, v2_d1, rho_d1, r_d1, q_d1).unwrap();
+        let m_sf_d1 = FactorLevyProcess2D::single_factor(
+            BlackScholesLevy { sigma: Dual::one() },
+            [v1_d1, rho_d1 * v2_d1],
+            [
+                BlackScholesLevy {
+                    sigma: Dual::zero(),
+                },
+                BlackScholesLevy {
+                    sigma: v2_d1 * ((Dual::one() - rho_d1) * (Dual::one() + rho_d1)).sqrt(),
+                },
+            ],
+            r_d1,
+            q_d1,
+        )
+        .unwrap();
+        let p_bs_d1 = price_spread_hurd_zhou(&m_bs_d1, &sp_d1, &cfg).unwrap();
+        let p_sf_d1 = price_spread_hurd_zhou(&m_sf_d1, &sp_d1, &cfg).unwrap();
+        assert!((p_sf_d1.val - p_bs_d1.val).abs() < 1e-12);
+        assert!((p_sf_d1.d[0] - p_bs_d1.d[0]).abs() < 1e-10 * (1.0 + p_bs_d1.d[0].abs()));
+        assert!((p_sf_d1.d[1] - p_bs_d1.d[1]).abs() < 1e-10 * (1.0 + p_bs_d1.d[1].abs()));
+
+        let guard = TapeScope::guard_with_capacity(262_144);
+        let v1_t = TapeScope::with_active(|tp| tp.input(vol1_tiny));
+        let rho_t = TapeScope::with_active(|tp| tp.input(rho));
+        let v2_t = TapeVar::from_f64(vol2_norm);
+        let m_sf_t = FactorLevyProcess2D::single_factor(
+            BlackScholesLevy {
+                sigma: TapeVar::one(),
+            },
+            [v1_t, rho_t * v2_t],
+            [
+                BlackScholesLevy {
+                    sigma: TapeVar::zero(),
+                },
+                BlackScholesLevy {
+                    sigma: v2_t * ((TapeVar::one() - rho_t) * (TapeVar::one() + rho_t)).sqrt(),
+                },
+            ],
+            TapeVar::from_f64(r),
+            [TapeVar::from_f64(q[0]), TapeVar::from_f64(q[1])],
+        )
+        .unwrap();
+        let sp_t = SpreadOptionSpec {
+            spot1: TapeVar::from_f64(130.0),
+            spot2: TapeVar::from_f64(95.0),
+            weight1: TapeVar::from_f64(1.0),
+            weight2: TapeVar::from_f64(1.0),
+            strike: TapeVar::from_f64(5.0),
+            expiry: TapeVar::from_f64(t),
+            option_type: OptionType::Call,
+        };
+        let p_t = price_spread_hurd_zhou(&m_sf_t, &sp_t, &cfg).unwrap();
+        let adj = TapeScope::gradient_from(p_t);
+        assert!(
+            (adj.gradient(v1_t) - p_bs_d1.d[0]).abs() < 1e-10 * (1.0 + p_bs_d1.d[0].abs()),
+            "TapeVar vega mismatch rho={rho}: tape={}, ref={}",
+            adj.gradient(v1_t),
+            p_bs_d1.d[0]
+        );
+        assert!(
+            (adj.gradient(rho_t) - p_bs_d1.d[1]).abs() < 1e-10 * (1.0 + p_bs_d1.d[1].abs()),
+            "TapeVar rho grad mismatch rho={rho}: tape={}, ref={}",
+            adj.gradient(rho_t),
+            p_bs_d1.d[1]
+        );
+        if let Some(mut tape) = guard.stop() {
+            tape.clear();
+        }
+    }
+
+    // 2. Symmetric leg-2 tiny vol (vol1 = 0.25, vol2 = 2e-12) via FactorLevyProcess2D::new
+    //    across both Cholesky layouts (including two active O(vol2) entries on leg 2) and
+    //    generic non-dyadic correlations.
+    for &rho in &[
+        -0.847_162_5,
+        -0.60,
+        -0.371_928_3,
+        0.123_456_7,
+        0.51,
+        0.512_345_678_9,
+        0.60,
+        0.731_928_374,
+        0.99,
+        0.99999,
+        1.0 - 6e-9,
+        -(1.0 - 6e-9),
+    ] {
+        let v1 = Dual2::<2>::from_value(vol2_norm);
+        let v2 = Dual2::<2>::variable(vol1_tiny, 0);
+        let rho_d = Dual2::<2>::variable(rho, 1);
+        let r_d = Dual2::<2>::from_value(r);
+        let q_d = [Dual2::<2>::from_value(q[0]), Dual2::<2>::from_value(q[1])];
+        let sp = spec_d2(130.0, 5.0, OptionType::Call);
+
+        let m_bs = FactorLevyProcess2D::bivariate_black_scholes(v1, v2, rho_d, r_d, q_d).unwrap();
+        let sqrt_1m_r2 = ((Dual2::one() - rho_d) * (Dual2::one() + rho_d)).sqrt();
+        // Layout A: leg 2 has TWO active O(vol2) entries (idiosyncratic[1] and loading[0][1]).
+        let m_new_a = FactorLevyProcess2D::new(
+            vec![BlackScholesLevy {
+                sigma: Dual2::one(),
+            }],
+            vec![[v1, rho_d * v2]],
+            [
+                BlackScholesLevy {
+                    sigma: Dual2::zero(),
+                },
+                BlackScholesLevy {
+                    sigma: v2 * sqrt_1m_r2,
+                },
+            ],
+            r_d,
+            q_d,
+        )
+        .unwrap();
+        // Layout B: leg 2 has a single O(vol2) loading entry.
+        let m_new_b = FactorLevyProcess2D::new(
+            vec![BlackScholesLevy {
+                sigma: Dual2::one(),
+            }],
+            vec![[rho_d * v1, v2]],
+            [
+                BlackScholesLevy {
+                    sigma: v1 * sqrt_1m_r2,
+                },
+                BlackScholesLevy {
+                    sigma: Dual2::zero(),
+                },
+            ],
+            r_d,
+            q_d,
+        )
+        .unwrap();
+
+        let p_bs = price_spread_hurd_zhou(&m_bs, &sp, &cfg).unwrap();
+        let p_a = price_spread_hurd_zhou(&m_new_a, &sp, &cfg).unwrap();
+        let p_b = price_spread_hurd_zhou(&m_new_b, &sp, &cfg).unwrap();
+        let rho2_tol = if rho.abs() > 0.999 { 1e-6 } else { 1e-9 };
+        assert_d2_match(
+            &format!("leg2_tiny layoutA rho={rho}"),
+            p_a,
+            p_bs,
+            1e-8,
+            rho2_tol,
+        );
+        assert_d2_match(
+            &format!("leg2_tiny layoutB rho={rho}"),
+            p_b,
+            p_bs,
+            1e-11,
+            1e-11,
+        );
+    }
+
+    // 3. 2-factor pure-Gaussian FactorLevyProcess2D::new (both standard & 2-active-tiny-entry leg 1).
+    for &rho in &[
+        -0.60,
+        -0.371_928_3,
+        0.123_456_7,
+        0.51,
+        0.512_345_678_9,
+        0.731_928_374,
+        0.99,
+        1.0 - 6e-9,
+    ] {
+        let v1 = Dual2::<2>::variable(vol1_tiny, 0);
+        let v2 = Dual2::<2>::from_value(vol2_norm);
+        let rho_d = Dual2::<2>::variable(rho, 1);
+        let r_d = Dual2::<2>::from_value(r);
+        let q_d = [Dual2::<2>::from_value(q[0]), Dual2::<2>::from_value(q[1])];
+        let sp = spec_d2(100.0, 5.0, OptionType::Call);
+        let sqrt_1m_r2 = ((Dual2::one() - rho_d) * (Dual2::one() + rho_d)).sqrt();
+
+        let m_bs = FactorLevyProcess2D::bivariate_black_scholes(v1, v2, rho_d, r_d, q_d).unwrap();
+        let m_2f_std = FactorLevyProcess2D::new(
+            vec![
+                BlackScholesLevy {
+                    sigma: Dual2::one(),
+                },
+                BlackScholesLevy {
+                    sigma: Dual2::one(),
+                },
+            ],
+            vec![[v1, rho_d * v2], [Dual2::zero(), v2 * sqrt_1m_r2]],
+            [
+                BlackScholesLevy {
+                    sigma: Dual2::zero(),
+                },
+                BlackScholesLevy {
+                    sigma: Dual2::zero(),
+                },
+            ],
+            r_d,
+            q_d,
+        )
+        .unwrap();
+        let m_2f_split_u = FactorLevyProcess2D::new(
+            vec![
+                BlackScholesLevy {
+                    sigma: Dual2::one(),
+                },
+                BlackScholesLevy {
+                    sigma: Dual2::one(),
+                },
+            ],
+            vec![[rho_d * v1, v2], [v1 * sqrt_1m_r2, Dual2::zero()]],
+            [
+                BlackScholesLevy {
+                    sigma: Dual2::zero(),
+                },
+                BlackScholesLevy {
+                    sigma: Dual2::zero(),
+                },
+            ],
+            r_d,
+            q_d,
+        )
+        .unwrap();
+
+        let p_bs = price_spread_hurd_zhou(&m_bs, &sp, &cfg).unwrap();
+        let p_2f = price_spread_hurd_zhou(&m_2f_std, &sp, &cfg).unwrap();
+        let p_2f_u = price_spread_hurd_zhou(&m_2f_split_u, &sp, &cfg).unwrap();
+        let rho2_tol = if rho.abs() > 0.999 { 1e-6 } else { 1e-9 };
+        assert_d2_match(&format!("2f_std rho={rho}"), p_2f, p_bs, 1e-11, 1e-11);
+        assert_d2_match(
+            &format!("2f_split_u rho={rho}"),
+            p_2f_u,
+            p_bs,
+            1e-8,
+            rho2_tol,
+        );
+    }
+
+    // 4. 1-ULP public-field mutation invalidating ExactBsCache must match unmutated Dual2 vomma & TapeVar vega.
+    for &rho in &[-0.60, 0.50, 0.51, 0.99, 1.0 - 6e-9] {
+        let v1 = Dual2::<2>::variable(vol1_tiny, 0);
+        let v2 = Dual2::<2>::from_value(vol2_norm);
+        let rho_d = Dual2::<2>::variable(rho, 1);
+        let r_d = Dual2::<2>::from_value(r);
+        let q_d = [Dual2::<2>::from_value(q[0]), Dual2::<2>::from_value(q[1])];
+        let sp = spec_d2(130.0, 5.0, OptionType::Call);
+
+        let m_ref = FactorLevyProcess2D::bivariate_black_scholes(v1, v2, rho_d, r_d, q_d).unwrap();
+        let mut m_mut = m_ref.clone();
+        m_mut.idiosyncratic[1].sigma.val =
+            f64::from_bits(m_mut.idiosyncratic[1].sigma.val.to_bits() + 1);
+
+        let p_ref = price_spread_hurd_zhou(&m_ref, &sp, &cfg).unwrap();
+        let p_mut = price_spread_hurd_zhou(&m_mut, &sp, &cfg).unwrap();
+        let rho2_tol = if rho.abs() > 0.999 { 1e-6 } else { 1e-9 };
+        assert_d2_match(&format!("1ulp_mut rho={rho}"), p_mut, p_ref, 1e-9, rho2_tol);
+
+        let guard = TapeScope::guard_with_capacity(262_144);
+        let v1_t = TapeScope::with_active(|tp| tp.input(vol1_tiny));
+        let m_ref_t = FactorLevyProcess2D::bivariate_black_scholes(
+            v1_t,
+            TapeVar::from_f64(vol2_norm),
+            TapeVar::from_f64(rho),
+            TapeVar::from_f64(r),
+            [TapeVar::from_f64(q[0]), TapeVar::from_f64(q[1])],
+        )
+        .unwrap();
+        let mut m_mut_t = m_ref_t.clone();
+        m_mut_t.idiosyncratic[1].sigma = TapeVar::from_f64(f64::from_bits(
+            m_mut_t.idiosyncratic[1].sigma.val().to_bits() + 1,
+        ));
+        let sp_t = SpreadOptionSpec {
+            spot1: TapeVar::from_f64(130.0),
+            spot2: TapeVar::from_f64(95.0),
+            weight1: TapeVar::from_f64(1.0),
+            weight2: TapeVar::from_f64(1.0),
+            strike: TapeVar::from_f64(5.0),
+            expiry: TapeVar::from_f64(t),
+            option_type: OptionType::Call,
+        };
+        let p_mut_t = price_spread_hurd_zhou(&m_mut_t, &sp_t, &cfg).unwrap();
+        let adj = TapeScope::gradient_from(p_mut_t);
+        assert!(
+            (adj.gradient(v1_t) - p_ref.d1[0]).abs() < 1e-9 * (1.0 + p_ref.d1[0].abs()),
+            "1ulp_mut TapeVar vega mismatch rho={rho}: tape={}, ref={}",
+            adj.gradient(v1_t),
+            p_ref.d1[0]
+        );
+        if let Some(mut tape) = guard.stop() {
+            tape.clear();
+        }
+    }
+
+    // 5. Passive-zero-jump MertonJumpDiffusion pure-Gaussian limit matches bivariate_black_scholes.
+    {
+        let v1 = Dual2::<2>::variable(vol1_tiny, 0);
+        let v2 = Dual2::<2>::from_value(vol2_norm);
+        let rho_d = Dual2::<2>::variable(0.51, 1);
+        let r_d = Dual2::<2>::from_value(r);
+        let q_d = [Dual2::<2>::from_value(q[0]), Dual2::<2>::from_value(q[1])];
+        let sp = spec_d2(130.0, 5.0, OptionType::Call);
+        let y1_sig = v2 * ((Dual2::one() - rho_d) * (Dual2::one() + rho_d)).sqrt();
+        let zero_merton = |sigma: Dual2<2>| MertonJumpDiffusion {
+            sigma,
+            lambda_j: Dual2::zero(),
+            mu_j: Dual2::from_value(-0.05),
+            delta_j: Dual2::from_value(0.1),
+        };
+        let m_merton = FactorLevyProcess2D::single_factor(
+            zero_merton(Dual2::one()),
+            [v1, rho_d * v2],
+            [zero_merton(Dual2::zero()), zero_merton(y1_sig)],
+            r_d,
+            q_d,
+        )
+        .unwrap();
+        let m_bs = FactorLevyProcess2D::bivariate_black_scholes(v1, v2, rho_d, r_d, q_d).unwrap();
+        let p_m = price_spread_hurd_zhou(&m_merton, &sp, &cfg).unwrap();
+        let p_bs = price_spread_hurd_zhou(&m_bs, &sp, &cfg).unwrap();
+        assert_d2_match("zero_jump_merton rho=0.51", p_m, p_bs, 1e-11, 1e-11);
+    }
+
+    // 6. Smooth vol1 = 1e-12 -> 2e-12 -> 1e-11 -> 1e-9 continuity on single_factor at high rho,
+    //    plus both-legs-tiny-vol referential transparency on single_factor.
+    for &rho in &[0.99999, 1.0 - 6e-9] {
+        for &v1_val in &[1e-12, 2e-12, 1e-11, 1e-9] {
+            let v1 = Dual2::<2>::variable(v1_val, 0);
+            let v2 = Dual2::<2>::from_value(vol2_norm);
+            let rho_d = Dual2::<2>::variable(rho, 1);
+            let r_d = Dual2::<2>::from_value(r);
+            let q_d = [Dual2::<2>::from_value(q[0]), Dual2::<2>::from_value(q[1])];
+            let sp = spec_d2(130.0, 5.0, OptionType::Call);
+            let m_bs =
+                FactorLevyProcess2D::bivariate_black_scholes(v1, v2, rho_d, r_d, q_d).unwrap();
+            let y1_sig = v2 * ((Dual2::one() - rho_d) * (Dual2::one() + rho_d)).sqrt();
+            let m_sf = FactorLevyProcess2D::single_factor(
+                BlackScholesLevy {
+                    sigma: Dual2::one(),
+                },
+                [v1, rho_d * v2],
+                [
+                    BlackScholesLevy {
+                        sigma: Dual2::zero(),
+                    },
+                    BlackScholesLevy { sigma: y1_sig },
+                ],
+                r_d,
+                q_d,
+            )
+            .unwrap();
+            let p_bs = price_spread_hurd_zhou(&m_bs, &sp, &cfg).unwrap();
+            let p_sf = price_spread_hurd_zhou(&m_sf, &sp, &cfg).unwrap();
+            assert_d2_match(
+                &format!("sf_sweep v1={v1_val:.0e} rho={rho}"),
+                p_sf,
+                p_bs,
+                1e-10,
+                1e-10,
+            );
+        }
+    }
+    {
+        let f1_100 = 100.0 * ((r - q[0]) * t).exp();
+        let f2_95 = 95.0 * ((r - q[1]) * t).exp();
+        let k_atm = f1_100 - f2_95;
+        for &rho in &[-0.60, 0.51, 0.99] {
+            let v1 = Dual2::<2>::variable(1.01e-12, 0);
+            let v2 = Dual2::<2>::from_value(2e-12);
+            let rho_d = Dual2::<2>::variable(rho, 1);
+            let r_d = Dual2::<2>::from_value(r);
+            let q_d = [Dual2::<2>::from_value(q[0]), Dual2::<2>::from_value(q[1])];
+            let sp = spec_d2(100.0, k_atm, OptionType::Call);
+            let m_bs =
+                FactorLevyProcess2D::bivariate_black_scholes(v1, v2, rho_d, r_d, q_d).unwrap();
+            let y1_sig = v2 * ((Dual2::one() - rho_d) * (Dual2::one() + rho_d)).sqrt();
+            let m_sf = FactorLevyProcess2D::single_factor(
+                BlackScholesLevy {
+                    sigma: Dual2::one(),
+                },
+                [v1, rho_d * v2],
+                [
+                    BlackScholesLevy {
+                        sigma: Dual2::zero(),
+                    },
+                    BlackScholesLevy { sigma: y1_sig },
+                ],
+                r_d,
+                q_d,
+            )
+            .unwrap();
+            let p_bs = price_spread_hurd_zhou(&m_bs, &sp, &cfg).unwrap();
+            let p_sf = price_spread_hurd_zhou(&m_sf, &sp, &cfg).unwrap();
+            assert_d2_match(&format!("both_tiny_sf rho={rho}"), p_sf, p_bs, 1e-10, 1e-10);
+        }
+    }
+}
+
+#[test]
+fn non_collinear_tiny_vol_cv_hessian_symmetry_and_zero_vol_fallbacks() {
+    let r = 0.03;
+    let q = [0.01, 0.02];
+    let t = 1.0;
+    let cfg = HurdZhouQuadConfig::default();
+
+    let make_spec = |s1: f64, s2: f64, k: f64, kind: OptionType| -> SpreadOptionSpec<f64> {
+        SpreadOptionSpec {
+            spot1: s1,
+            spot2: s2,
+            weight1: 1.0,
+            weight2: 1.0,
+            strike: k,
+            expiry: t,
+            option_type: kind,
+        }
+    };
+    let make_spec_t = |s1: f64, s2: f64, k: f64, kind: OptionType| SpreadOptionSpec {
+        spot1: Dual2::<2>::from_value(s1),
+        spot2: Dual2::<2>::from_value(s2),
+        weight1: Dual2::one(),
+        weight2: Dual2::one(),
+        strike: Dual2::from_value(k),
+        expiry: Dual2::from_value(t),
+        option_type: kind,
+    };
+
+    // 1. 1-factor single_factor & pair_view(0, 1) with independent tiny (a1, y1):
+    //    exact Hessian [[106.0545, 0], [0, 95.7796]] and exact Dual/TapeVar vega dV/dy1 = 95.7796 * vol.
+    for &(s1, s2, k) in &[(130.0, 95.0, 5.0), (95.0, 130.0, 5.0)] {
+        let eval_1f = |a1: f64, y1: f64, kind: OptionType| -> f64 {
+            let m = FactorLevyProcess2D::single_factor(
+                BlackScholesLevy { sigma: 1.0 },
+                [a1, 0.15],
+                [
+                    BlackScholesLevy { sigma: y1 },
+                    BlackScholesLevy { sigma: 0.20 },
+                ],
+                r,
+                q,
+            )
+            .unwrap();
+            price_spread_hurd_zhou(&m, &make_spec(s1, s2, k, kind), &cfg).unwrap()
+        };
+        let h = 2e-4;
+        let f00 = eval_1f(0.0, 0.0, OptionType::Call);
+        let d1_1f = |s: f64| {
+            (eval_1f(s, 0.0, OptionType::Call) - eval_1f(-s, 0.0, OptionType::Call)) / (2.0 * s)
+        };
+        let d2a1_1f = |s: f64| {
+            (eval_1f(s, 0.0, OptionType::Call) - 2.0 * f00 + eval_1f(-s, 0.0, OptionType::Call))
+                / (s * s)
+        };
+        let d2y1_1f = |s: f64| 2.0 * (eval_1f(0.0, s, OptionType::Call) - f00) / (s * s);
+        let fd_da1 = (4.0 * d1_1f(h) - d1_1f(2.0 * h)) / 3.0;
+        let fd_d2a1 = (4.0 * d2a1_1f(h) - d2a1_1f(2.0 * h)) / 3.0;
+        let fd_d2y1 = (4.0 * d2y1_1f(h) - d2y1_1f(2.0 * h)) / 3.0;
+
+        if s1 == 130.0 {
+            assert!((fd_d2a1 - 106.0545).abs() < 1e-3, "fd_d2a1={fd_d2a1}");
+            assert!((fd_d2y1 - 95.7796).abs() < 1e-3, "fd_d2y1={fd_d2y1}");
+        }
+
+        for kind in [OptionType::Call, OptionType::Put] {
+            let sp2 = make_spec_t(s1, s2, k, kind);
+            for &vol in &[1e-12, 2e-12, 1e-11, 1e-9, 1e-7] {
+                let a1 = Dual2::<2>::variable(vol, 0);
+                let y1 = Dual2::<2>::variable(vol, 1);
+                let r_d = Dual2::<2>::from_value(r);
+                let q_d = [Dual2::<2>::from_value(q[0]), Dual2::<2>::from_value(q[1])];
+
+                let m_sf = FactorLevyProcess2D::single_factor(
+                    BlackScholesLevy {
+                        sigma: Dual2::one(),
+                    },
+                    [a1, Dual2::from_value(0.15)],
+                    [
+                        BlackScholesLevy { sigma: y1 },
+                        BlackScholesLevy {
+                            sigma: Dual2::from_value(0.20),
+                        },
+                    ],
+                    r_d,
+                    q_d,
+                )
+                .unwrap();
+                let p_sf = price_spread_hurd_zhou(&m_sf, &sp2, &cfg).unwrap();
+
+                let multi = MultiAssetFactorLevy::new(
+                    vec![LevyComponent::from(BlackScholesLevy {
+                        sigma: Dual2::one(),
+                    })],
+                    vec![vec![a1], vec![Dual2::from_value(0.15)]],
+                    vec![
+                        LevyComponent::from(BlackScholesLevy { sigma: y1 }),
+                        LevyComponent::from(BlackScholesLevy {
+                            sigma: Dual2::from_value(0.20),
+                        }),
+                    ],
+                    r_d,
+                    vec![q_d[0], q_d[1]],
+                )
+                .unwrap();
+                let p_pv =
+                    price_spread_hurd_zhou(&multi.pair_view(0, 1).unwrap(), &sp2, &cfg).unwrap();
+
+                let expected_da1 = fd_da1 + fd_d2a1 * vol;
+                let expected_dy1 = fd_d2y1 * vol;
+                let h_tol = 5e-4 * (1.0 + fd_d2a1.abs()) + 1e4 * vol;
+                for (tag, p) in [("single_factor", p_sf), ("pair_view", p_pv)] {
+                    assert!(
+                        (p.d1[0] - expected_da1).abs() < 1e-6 * (1.0 + expected_da1.abs()),
+                        "{tag} {kind:?} s1={s1} vol={vol:.0e} d1[0]={}, exp={expected_da1}",
+                        p.d1[0]
+                    );
+                    assert!(
+                        (p.d1[1] - expected_dy1).abs() < 1e-6 * expected_dy1.abs() + 1e-12 * vol,
+                        "{tag} {kind:?} s1={s1} vol={vol:.0e} d1[1]={}, exp={expected_dy1}",
+                        p.d1[1]
+                    );
+                    assert!(
+                        (p.d2[0][0] - fd_d2a1).abs() < h_tol,
+                        "{tag} {kind:?} s1={s1} vol={vol:.0e} d2[0][0]={}, exp={fd_d2a1}",
+                        p.d2[0][0]
+                    );
+                    assert!(
+                        (p.d2[1][1] - fd_d2y1).abs() < h_tol,
+                        "{tag} {kind:?} s1={s1} vol={vol:.0e} d2[1][1]={}, exp={fd_d2y1}",
+                        p.d2[1][1]
+                    );
+                    assert!(
+                        p.d2[0][1].abs() < 1e-5 + 1e4 * vol
+                            && (p.d2[0][1] - p.d2[1][0]).abs() < 1e-10,
+                        "{tag} {kind:?} s1={s1} vol={vol:.0e} cross=({}, {})",
+                        p.d2[0][1],
+                        p.d2[1][0]
+                    );
+                }
+                assert!(
+                    (p_sf.val - p_pv.val).abs() <= 1e-14
+                        && (p_sf.d2[0][0] - p_pv.d2[0][0]).abs() <= 1e-11
+                        && (p_sf.d2[1][1] - p_pv.d2[1][1]).abs() <= 1e-11,
+                    "single_factor vs pair_view mismatch vol={vol:.0e}"
+                );
+
+                // Dual<2> and TapeVar first-order vega match exact dV/da1 and dV/dy1.
+                let a1_d = Dual::<2>::variable(vol, 0);
+                let y1_d = Dual::<2>::variable(vol, 1);
+                let m_d = FactorLevyProcess2D::single_factor(
+                    BlackScholesLevy { sigma: Dual::one() },
+                    [a1_d, Dual::from_value(0.15)],
+                    [
+                        BlackScholesLevy { sigma: y1_d },
+                        BlackScholesLevy {
+                            sigma: Dual::from_value(0.20),
+                        },
+                    ],
+                    Dual::from_value(r),
+                    [Dual::from_value(q[0]), Dual::from_value(q[1])],
+                )
+                .unwrap();
+                let sp_d = SpreadOptionSpec {
+                    spot1: Dual::from_value(s1),
+                    spot2: Dual::from_value(s2),
+                    weight1: Dual::one(),
+                    weight2: Dual::one(),
+                    strike: Dual::from_value(k),
+                    expiry: Dual::from_value(t),
+                    option_type: kind,
+                };
+                let p_d = price_spread_hurd_zhou(&m_d, &sp_d, &cfg).unwrap();
+                assert!(
+                    (p_d.d[0] - p_sf.d1[0]).abs() <= 1e-11 * (1.0 + p_sf.d1[0].abs())
+                        && (p_d.d[1] - p_sf.d1[1]).abs() <= 1e-9 * expected_dy1.abs() + 1e-16,
+                    "Dual mismatch {kind:?} vol={vol:.0e}: dual={:?}, d2={:?}",
+                    p_d.d,
+                    p_sf.d1
+                );
+
+                let guard = TapeScope::guard_with_capacity(262_144);
+                let a1_t = TapeScope::with_active(|tp| tp.input(vol));
+                let y1_t = TapeScope::with_active(|tp| tp.input(vol));
+                let m_t = FactorLevyProcess2D::single_factor(
+                    BlackScholesLevy {
+                        sigma: TapeVar::one(),
+                    },
+                    [a1_t, TapeVar::from_f64(0.15)],
+                    [
+                        BlackScholesLevy { sigma: y1_t },
+                        BlackScholesLevy {
+                            sigma: TapeVar::from_f64(0.20),
+                        },
+                    ],
+                    TapeVar::from_f64(r),
+                    [TapeVar::from_f64(q[0]), TapeVar::from_f64(q[1])],
+                )
+                .unwrap();
+                let sp_t = SpreadOptionSpec {
+                    spot1: TapeVar::from_f64(s1),
+                    spot2: TapeVar::from_f64(s2),
+                    weight1: TapeVar::one(),
+                    weight2: TapeVar::one(),
+                    strike: TapeVar::from_f64(k),
+                    expiry: TapeVar::from_f64(t),
+                    option_type: kind,
+                };
+                let p_t = price_spread_hurd_zhou(&m_t, &sp_t, &cfg).unwrap();
+                let adj = TapeScope::gradient_from(p_t);
+                let (ga1, gy1) = (adj.gradient(a1_t), adj.gradient(y1_t));
+                if let Some(mut tp) = guard.stop() {
+                    tp.clear();
+                }
+                assert!(
+                    (ga1 - p_sf.d1[0]).abs() <= 1e-11 * (1.0 + p_sf.d1[0].abs())
+                        && (gy1 - p_sf.d1[1]).abs() <= 1e-8 * expected_dy1.abs() + 1e-15,
+                    "TapeVar mismatch {kind:?} vol={vol:.0e}: tape=({ga1}, {gy1}), ref={:?}",
+                    p_sf.d1
+                );
+            }
+        }
+    }
+
+    // Single-variable active a1 with passive non-collinear y1.
+    {
+        let a1 = Dual2::<1>::variable(2e-12, 0);
+        let m = FactorLevyProcess2D::single_factor(
+            BlackScholesLevy {
+                sigma: Dual2::one(),
+            },
+            [a1, Dual2::from_value(0.15)],
+            [
+                BlackScholesLevy {
+                    sigma: Dual2::from_value(1.5e-12),
+                },
+                BlackScholesLevy {
+                    sigma: Dual2::from_value(0.20),
+                },
+            ],
+            Dual2::from_value(r),
+            [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+        )
+        .unwrap();
+        let sp = SpreadOptionSpec {
+            spot1: Dual2::from_value(130.0),
+            spot2: Dual2::from_value(95.0),
+            weight1: Dual2::one(),
+            weight2: Dual2::one(),
+            strike: Dual2::from_value(5.0),
+            expiry: Dual2::from_value(t),
+            option_type: OptionType::Call,
+        };
+        let p = price_spread_hurd_zhou(&m, &sp, &cfg).unwrap();
+        assert!(
+            (p.d2[0][0] - 106.0545).abs() < 1e-3,
+            "1-active+1-passive vomma={}, expected ~106.0545",
+            p.d2[0][0]
+        );
+    }
+
+    // 2. 2-factor FactorLevyProcess2D::new with independent tiny loadings [[vol0, 0.15], [vol1, 0.20]]:
+    //    exact Hessian [[106.05, 13.70], [13.70, 114.05]].
+    {
+        let eval_2f = |a0: f64, a1: f64| -> f64 {
+            let m = FactorLevyProcess2D::new(
+                vec![
+                    BlackScholesLevy { sigma: 1.0 },
+                    BlackScholesLevy { sigma: 1.0 },
+                ],
+                vec![[a0, 0.15], [a1, 0.20]],
+                [
+                    BlackScholesLevy { sigma: 0.0 },
+                    BlackScholesLevy { sigma: 0.0 },
+                ],
+                r,
+                q,
+            )
+            .unwrap();
+            price_spread_hurd_zhou(&m, &make_spec(130.0, 95.0, 5.0, OptionType::Call), &cfg)
+                .unwrap()
+        };
+        let h = 2e-4;
+        let f00 = eval_2f(0.0, 0.0);
+        let d2_00 = |s: f64| (eval_2f(s, 0.0) - 2.0 * f00 + eval_2f(-s, 0.0)) / (s * s);
+        let d2_11 = |s: f64| (eval_2f(0.0, s) - 2.0 * f00 + eval_2f(0.0, -s)) / (s * s);
+        let d2_01 = |s: f64| {
+            (eval_2f(s, s) - eval_2f(s, -s) - eval_2f(-s, s) + eval_2f(-s, -s)) / (4.0 * s * s)
+        };
+        let fd_d2_00 = (4.0 * d2_00(h) - d2_00(2.0 * h)) / 3.0;
+        let fd_d2_11 = (4.0 * d2_11(h) - d2_11(2.0 * h)) / 3.0;
+        let fd_d2_01 = (4.0 * d2_01(h) - d2_01(2.0 * h)) / 3.0;
+        assert!((fd_d2_00 - 106.05).abs() < 0.02, "fd_d2_00={fd_d2_00}");
+        assert!((fd_d2_01 - 13.70).abs() < 0.02, "fd_d2_01={fd_d2_01}");
+        assert!((fd_d2_11 - 114.05).abs() < 0.02, "fd_d2_11={fd_d2_11}");
+
+        for &vol in &[1e-12, 2e-12, 1e-11, 1e-9] {
+            let v0 = Dual2::<2>::variable(vol, 0);
+            let v1 = Dual2::<2>::variable(vol, 1);
+            let m = FactorLevyProcess2D::new(
+                vec![
+                    BlackScholesLevy {
+                        sigma: Dual2::one(),
+                    },
+                    BlackScholesLevy {
+                        sigma: Dual2::one(),
+                    },
+                ],
+                vec![[v0, Dual2::from_value(0.15)], [v1, Dual2::from_value(0.20)]],
+                [
+                    BlackScholesLevy {
+                        sigma: Dual2::zero(),
+                    },
+                    BlackScholesLevy {
+                        sigma: Dual2::zero(),
+                    },
+                ],
+                Dual2::from_value(r),
+                [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+            )
+            .unwrap();
+            let p =
+                price_spread_hurd_zhou(&m, &make_spec_t(130.0, 95.0, 5.0, OptionType::Call), &cfg)
+                    .unwrap();
+            let tol = 5e-4 + 1e4 * vol;
+            assert!(
+                (p.d2[0][0] - fd_d2_00).abs() < tol
+                    && (p.d2[1][1] - fd_d2_11).abs() < tol
+                    && (p.d2[0][1] - fd_d2_01).abs() < tol
+                    && (p.d2[0][1] - p.d2[1][0]).abs() < 1e-10,
+                "2f new vol={vol:.0e} Hessian={:?}, exp=[[{fd_d2_00}, {fd_d2_01}], [{fd_d2_01}, {fd_d2_11}]]",
+                p.d2
+            );
+        }
+    }
+
+    // 3. Symmetric leg-2 tiny vol (a1 = 0.15, y1 = 0.20, a2 = vol, y2 = 0.75 * vol):
+    //    exact d2V/da2^2 = 94.5393 across Call & Put and OTM/ITM moneyness, plus TapeVar vega.
+    for &(s1, s2, k) in &[(130.0, 95.0, 5.0), (95.0, 130.0, 5.0)] {
+        let eval_leg2 = |a2: f64, y2: f64, kind: OptionType| -> f64 {
+            let m = FactorLevyProcess2D::single_factor(
+                BlackScholesLevy { sigma: 1.0 },
+                [0.15, a2],
+                [
+                    BlackScholesLevy { sigma: 0.20 },
+                    BlackScholesLevy { sigma: y2 },
+                ],
+                r,
+                q,
+            )
+            .unwrap();
+            price_spread_hurd_zhou(&m, &make_spec(s1, s2, k, kind), &cfg).unwrap()
+        };
+        let h = 2e-4;
+        let f00 = eval_leg2(0.0, 0.0, OptionType::Call);
+        let d1_l2 = |s: f64| {
+            (eval_leg2(s, 0.0, OptionType::Call) - eval_leg2(-s, 0.0, OptionType::Call)) / (2.0 * s)
+        };
+        let d2a2_l2 = |s: f64| {
+            (eval_leg2(s, 0.0, OptionType::Call) - 2.0 * f00 + eval_leg2(-s, 0.0, OptionType::Call))
+                / (s * s)
+        };
+        let d2y2_l2 = |s: f64| 2.0 * (eval_leg2(0.0, s, OptionType::Call) - f00) / (s * s);
+        let fd_da2 = (4.0 * d1_l2(h) - d1_l2(2.0 * h)) / 3.0;
+        let fd_d2a2 = (4.0 * d2a2_l2(h) - d2a2_l2(2.0 * h)) / 3.0;
+        let fd_d2y2 = (4.0 * d2y2_l2(h) - d2y2_l2(2.0 * h)) / 3.0;
+        if s1 == 130.0 {
+            assert!((fd_d2a2 - 94.536_854_4).abs() < 1e-3, "fd_d2a2={fd_d2a2}");
+        }
+
+        for kind in [OptionType::Call, OptionType::Put] {
+            for &vol in &[1e-12, 2e-12, 1e-11, 1e-9, 1e-7, 1e-5] {
+                // Single-active a2 with passive y2 = 0.75 * vol.
+                let a2_1 = Dual2::<1>::variable(vol, 0);
+                let m1 = FactorLevyProcess2D::single_factor(
+                    BlackScholesLevy {
+                        sigma: Dual2::one(),
+                    },
+                    [Dual2::from_value(0.15), a2_1],
+                    [
+                        BlackScholesLevy {
+                            sigma: Dual2::from_value(0.20),
+                        },
+                        BlackScholesLevy {
+                            sigma: Dual2::from_value(0.75 * vol),
+                        },
+                    ],
+                    Dual2::from_value(r),
+                    [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+                )
+                .unwrap();
+                let sp1 = SpreadOptionSpec {
+                    spot1: Dual2::from_value(s1),
+                    spot2: Dual2::from_value(s2),
+                    weight1: Dual2::one(),
+                    weight2: Dual2::one(),
+                    strike: Dual2::from_value(k),
+                    expiry: Dual2::from_value(t),
+                    option_type: kind,
+                };
+                let p1 = price_spread_hurd_zhou(&m1, &sp1, &cfg).unwrap();
+                let tol = 5e-4 * (1.0 + fd_d2a2.abs()) + 1e4 * vol;
+                assert!(
+                    (p1.d1[0] - (fd_da2 + fd_d2a2 * vol)).abs()
+                        < 1e-6 * (1.0 + fd_da2.abs()) + 1e3 * vol * vol,
+                    "leg2 {kind:?} s1={s1} vol={vol:.0e} d1={}, exp={}",
+                    p1.d1[0],
+                    fd_da2 + fd_d2a2 * vol
+                );
+                assert!(
+                    (p1.d2[0][0] - fd_d2a2).abs() < tol,
+                    "leg2 {kind:?} s1={s1} vol={vol:.0e} d2={}, exp={fd_d2a2}",
+                    p1.d2[0][0]
+                );
+
+                // Joint Dual2<2> Hessian and TapeVar gradient on (a2, y2).
+                let a2_2 = Dual2::<2>::variable(vol, 0);
+                let y2_2 = Dual2::<2>::variable(0.75 * vol, 1);
+                let m2 = FactorLevyProcess2D::single_factor(
+                    BlackScholesLevy {
+                        sigma: Dual2::one(),
+                    },
+                    [Dual2::from_value(0.15), a2_2],
+                    [
+                        BlackScholesLevy {
+                            sigma: Dual2::from_value(0.20),
+                        },
+                        BlackScholesLevy { sigma: y2_2 },
+                    ],
+                    Dual2::from_value(r),
+                    [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+                )
+                .unwrap();
+                let p2 = price_spread_hurd_zhou(&m2, &make_spec_t(s1, s2, k, kind), &cfg).unwrap();
+                assert!(
+                    (p2.d2[0][0] - fd_d2a2).abs() < tol
+                        && (p2.d2[1][1] - fd_d2y2).abs() < tol
+                        && p2.d2[0][1].abs() < 1e-5 + 1e4 * vol
+                        && (p2.d2[0][1] - p2.d2[1][0]).abs() < 1e-10,
+                    "leg2 joint {kind:?} s1={s1} vol={vol:.0e} Hessian={:?}",
+                    p2.d2
+                );
+
+                let guard = TapeScope::guard_with_capacity(262_144);
+                let a2_t = TapeScope::with_active(|tp| tp.input(vol));
+                let y2_t = TapeScope::with_active(|tp| tp.input(0.75 * vol));
+                let mt = FactorLevyProcess2D::single_factor(
+                    BlackScholesLevy {
+                        sigma: TapeVar::one(),
+                    },
+                    [TapeVar::from_f64(0.15), a2_t],
+                    [
+                        BlackScholesLevy {
+                            sigma: TapeVar::from_f64(0.20),
+                        },
+                        BlackScholesLevy { sigma: y2_t },
+                    ],
+                    TapeVar::from_f64(r),
+                    [TapeVar::from_f64(q[0]), TapeVar::from_f64(q[1])],
+                )
+                .unwrap();
+                let sp_t = SpreadOptionSpec {
+                    spot1: TapeVar::from_f64(s1),
+                    spot2: TapeVar::from_f64(s2),
+                    weight1: TapeVar::one(),
+                    weight2: TapeVar::one(),
+                    strike: TapeVar::from_f64(k),
+                    expiry: TapeVar::from_f64(t),
+                    option_type: kind,
+                };
+                let pt = price_spread_hurd_zhou(&mt, &sp_t, &cfg).unwrap();
+                let adj = TapeScope::gradient_from(pt);
+                let (ga2, gy2) = (adj.gradient(a2_t), adj.gradient(y2_t));
+                if let Some(mut tp) = guard.stop() {
+                    tp.clear();
+                }
+                let exp_dy2 = fd_d2y2 * (0.75 * vol);
+                assert!(
+                    (ga2 - p2.d1[0]).abs() <= 1e-11 * (1.0 + p2.d1[0].abs())
+                        && (gy2 - p2.d1[1]).abs() <= 1e-8 * exp_dy2.abs() + 1e-15,
+                    "leg2 TapeVar {kind:?} s1={s1} vol={vol:.0e}: tape=({ga2}, {gy2}), ref={:?}",
+                    p2.d1
+                );
+            }
+        }
+    }
+
+    // 4. Zero-size jump MertonJumpDiffusion (lambda_j > 0, mu_j = 0, delta_j = 0).
+    for &vol in &[0.0, 1e-12, 2e-12, 1e-11, 1e-9] {
+        let v1 = Dual2::<2>::variable(vol, 0);
+        let lam = Dual2::<2>::variable(0.5, 1);
+        let v2 = Dual2::<2>::from_value(0.25);
+        let rho_d = Dual2::<2>::from_value(0.51);
+        let r_d = Dual2::<2>::from_value(r);
+        let q_d = [Dual2::<2>::from_value(q[0]), Dual2::<2>::from_value(q[1])];
+        let sp = make_spec_t(130.0, 95.0, 5.0, OptionType::Call);
+        let y1_sig = v2 * ((Dual2::one() - rho_d) * (Dual2::one() + rho_d)).sqrt();
+
+        let zero_size_merton = |sigma: Dual2<2>| MertonJumpDiffusion {
+            sigma,
+            lambda_j: lam,
+            mu_j: Dual2::zero(),
+            delta_j: Dual2::zero(),
+        };
+        let m_mz = FactorLevyProcess2D::single_factor(
+            zero_size_merton(Dual2::one()),
+            [v1, rho_d * v2],
+            [zero_size_merton(Dual2::zero()), zero_size_merton(y1_sig)],
+            r_d,
+            q_d,
+        )
+        .unwrap();
+        let m_bs = FactorLevyProcess2D::bivariate_black_scholes(v1, v2, rho_d, r_d, q_d).unwrap();
+        let p_mz = price_spread_hurd_zhou(&m_mz, &sp, &cfg).unwrap();
+        let p_bs = price_spread_hurd_zhou(&m_bs, &sp, &cfg).unwrap();
+        assert!(
+            (p_mz.val - p_bs.val).abs() <= 1e-13
+                && (p_mz.d1[0] - p_bs.d1[0]).abs() <= 1e-11 * (1.0 + p_bs.d1[0].abs())
+                && (p_mz.d2[0][0] - p_bs.d2[0][0]).abs() <= 1e-10 * (1.0 + p_bs.d2[0][0].abs())
+                && p_mz.d1[1] == 0.0
+                && p_mz.d2[1][1] == 0.0
+                && p_mz.d2[0][1] == 0.0,
+            "zero-size Merton loading vol={vol:.0e}: got={p_mz:?}, bs={p_bs:?}"
+        );
+
+        let m_mz_sig = FactorLevyProcess2D::single_factor(
+            zero_size_merton(v1),
+            [Dual2::one(), Dual2::zero()],
+            [zero_size_merton(Dual2::zero()), zero_size_merton(v2)],
+            r_d,
+            q_d,
+        )
+        .unwrap();
+        let m_bs_0 =
+            FactorLevyProcess2D::bivariate_black_scholes(v1, v2, Dual2::zero(), r_d, q_d).unwrap();
+        let p_mz_sig = price_spread_hurd_zhou(&m_mz_sig, &sp, &cfg).unwrap();
+        let p_bs_0 = price_spread_hurd_zhou(&m_bs_0, &sp, &cfg).unwrap();
+        assert!(
+            (p_mz_sig.val - p_bs_0.val).abs() <= 1e-13
+                && (p_mz_sig.d1[0] - p_bs_0.d1[0]).abs() <= 1e-11 * (1.0 + p_bs_0.d1[0].abs())
+                && (p_mz_sig.d2[0][0] - p_bs_0.d2[0][0]).abs()
+                    <= 1e-10 * (1.0 + p_bs_0.d2[0][0].abs()),
+            "zero-size Merton sigma vol={vol:.0e}: got={p_mz_sig:?}, bs={p_bs_0:?}"
+        );
+    }
+
+    // 5. Custom LevyModel without gaussian_diffusion_vol() override at sigma = Dual2::variable(0.0, 0)
+    //    (solo zero-vol, coupled zero-vol, and mixed with tiny active loading).
+    #[derive(Clone, Copy)]
+    struct CustomGaussian<T: Real> {
+        sigma: T,
+    }
+    impl<T: Real> LevyModel<T> for CustomGaussian<T> {
+        fn exponential_moment_is_finite(&self, beta: f64) -> Result<Option<bool>, &'static str> {
+            Ok(Some(beta.is_finite()))
+        }
+        fn martingale_compensator(&self) -> T {
+            -self.sigma * self.sigma * 0.5
+        }
+        fn char_exponent(&self, u: T) -> (T, T) {
+            (-self.sigma * self.sigma * u * u * 0.5, T::zero())
+        }
+        fn char_exponent_shifted(&self, u: T, beta: T) -> (T, T) {
+            let s2 = self.sigma * self.sigma;
+            (s2 * (beta * beta - u * u) * 0.5, s2 * u * beta)
+        }
+        fn cumulants(&self, rate: T, div_yield: T, expiry: T) -> (T, T, T) {
+            let s2 = self.sigma * self.sigma;
+            (
+                (rate - div_yield - s2 * 0.5) * expiry,
+                s2 * expiry,
+                T::zero(),
+            )
+        }
+    }
+    let sp1 = SpreadOptionSpec {
+        spot1: Dual2::<1>::from_value(130.0),
+        spot2: Dual2::from_value(95.0),
+        weight1: Dual2::one(),
+        weight2: Dual2::one(),
+        strike: Dual2::from_value(5.0),
+        expiry: Dual2::from_value(t),
+        option_type: OptionType::Call,
+    };
+    for &vol in &[0.0, 1e-12, 2e-12, 1e-9] {
+        let v1 = Dual2::<1>::variable(vol, 0);
+        let v2 = Dual2::<1>::from_value(0.25);
+        let r_d = Dual2::<1>::from_value(r);
+        let q_d = [Dual2::<1>::from_value(q[0]), Dual2::<1>::from_value(q[1])];
+        let m_cg = FactorLevyProcess2D::single_factor(
+            CustomGaussian { sigma: v1 },
+            [Dual2::one(), Dual2::zero()],
+            [
+                CustomGaussian {
+                    sigma: Dual2::zero(),
+                },
+                CustomGaussian { sigma: v2 },
+            ],
+            r_d,
+            q_d,
+        )
+        .unwrap();
+        let m_bs =
+            FactorLevyProcess2D::bivariate_black_scholes(v1, v2, Dual2::zero(), r_d, q_d).unwrap();
+        let p_cg = price_spread_hurd_zhou(&m_cg, &sp1, &cfg).unwrap();
+        let p_bs = price_spread_hurd_zhou(&m_bs, &sp1, &cfg).unwrap();
+        assert!(
+            (p_cg.val - p_bs.val).abs() <= 1e-13
+                && (p_cg.d1[0] - p_bs.d1[0]).abs() <= 1e-11 * (1.0 + p_bs.d1[0].abs())
+                && (p_cg.d2[0][0] - p_bs.d2[0][0]).abs() <= 1e-10 * (1.0 + p_bs.d2[0][0].abs()),
+            "CustomGaussian vol={vol:.0e}: got={p_cg:?}, bs={p_bs:?}"
+        );
+    }
+    // Mixed: CustomGaussian(Dual2::variable(0.0, 0)) as idio[0] alongside passive tiny loading a1 = 1e-12.
+    {
+        let y1_cg = Dual2::<1>::variable(0.0, 0);
+        let m_mix_cg = FactorLevyProcess2D::single_factor(
+            CustomGaussian {
+                sigma: Dual2::one(),
+            },
+            [Dual2::from_value(1e-12), Dual2::from_value(0.15)],
+            [
+                CustomGaussian { sigma: y1_cg },
+                CustomGaussian {
+                    sigma: Dual2::from_value(0.20),
+                },
+            ],
+            Dual2::from_value(r),
+            [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+        )
+        .unwrap();
+        let m_mix_bs = FactorLevyProcess2D::single_factor(
+            BlackScholesLevy {
+                sigma: Dual2::one(),
+            },
+            [Dual2::from_value(1e-12), Dual2::from_value(0.15)],
+            [
+                BlackScholesLevy { sigma: y1_cg },
+                BlackScholesLevy {
+                    sigma: Dual2::from_value(0.20),
+                },
+            ],
+            Dual2::from_value(r),
+            [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+        )
+        .unwrap();
+        let p_cg = price_spread_hurd_zhou(&m_mix_cg, &sp1, &cfg).unwrap();
+        let p_bs = price_spread_hurd_zhou(&m_mix_bs, &sp1, &cfg).unwrap();
+        assert!(
+            (p_cg.val - p_bs.val).abs() <= 1e-13
+                && (p_cg.d1[0] - p_bs.d1[0]).abs() <= 1e-12
+                && (p_cg.d2[0][0] - p_bs.d2[0][0]).abs() <= 1e-9,
+            "CustomGaussian mixed zero-vol: got={p_cg:?}, bs={p_bs:?}"
+        );
     }
 }

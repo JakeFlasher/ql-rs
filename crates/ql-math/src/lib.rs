@@ -15,6 +15,7 @@ pub use tridiagonal::*;
 
 pub mod philox;
 pub use philox::PhiloxRng;
+pub mod sample_moments;
 
 pub mod mvn_expm_aaa;
 pub use mvn_expm_aaa::*;

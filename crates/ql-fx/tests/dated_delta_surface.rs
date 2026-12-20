@@ -1,6 +1,6 @@
 mod common;
 use common::{SlopedCurve as Curve, d, near};
-use ql_ad::{Dual, Real};
+use ql_ad::{Dual, Real, TapeScope, TapeVar};
 use ql_curves::FlatForwardCurve;
 use ql_fx::*;
 use ql_time::{Date, DayCounter as Dc};
@@ -302,5 +302,87 @@ fn two_wall_hedge_uses_the_query_date_forward_and_wing_quotes() {
         .unwrap();
         near(v.knock_out, reference, 1e-9);
         near(v.knock_in + v.knock_out, 0.36, 1e-14);
+    }
+}
+
+#[test]
+fn dated_delta_surface_rolls_back_tape_on_err() {
+    let guard = TapeScope::guard();
+    let spot_tv = TapeScope::with_active(|t| t.input(1.11));
+    let rd_tv = TapeScope::with_active(|t| t.input(0.036));
+    let rf_tv = TapeScope::with_active(|t| t.input(0.017));
+    let v_short_tv = TapeScope::with_active(|t| t.input(0.30));
+    let v_long_tv = TapeScope::with_active(|t| t.input(0.05));
+
+    let (short_reg, long_reg) = regimes();
+    let dom = FlatForwardCurve::new(start(), rd_tv);
+    let forgn = FlatForwardCurve::new(start(), rf_tv);
+    let market = FxSmileMarket {
+        spot: spot_tv,
+        spot_date: start(),
+        domestic: &dom,
+        domestic_clock: &Dc::Act365Fixed,
+        foreign: &forgn,
+        foreign_clock: &Dc::Act365Fixed,
+    };
+
+    // Surface with calendar total-variance inversion on the last bucket:
+    // t0 = 0.5Y, v0^2 * t0 = 0.045 > t1 = 1.0Y, v1^2 * t1 = 0.0025 -> fails on LinearVariance extrapolation.
+    let inv_surface = DatedFxDeltaSurface::new(
+        FxSurfaceTerms {
+            reference: start(),
+            clock: Dc::Act365Fixed,
+            short: short_reg,
+            switch: Some((d(2025, 5, 15), long_reg)),
+            strike_interpolation: FxSmileInterpolation::Linear,
+            flat_wings: true,
+            time_tail: FxSmileTimeTail::LinearVariance,
+        },
+        vec![quote_date(d(2024, 11, 15)), quote_date(d(2025, 5, 15))],
+        vec![FxDeltaBucket::Put(-0.25), FxDeltaBucket::Atm],
+        vec![
+            vec![TapeVar::from_f64(0.18), v_short_tv],
+            vec![TapeVar::from_f64(0.18), v_long_tv],
+        ],
+    )
+    .unwrap();
+
+    let past_end = quote_date(d(2026, 5, 15));
+    let in_range = quote_date(d(2025, 2, 15));
+    let len_before = TapeScope::with_active(|t| t.len());
+
+    // 1. smile records discounts + Put(-0.25) bucket/strike ops before failing on Atm calendar inversion.
+    assert!(inv_surface.smile(past_end, &market, true).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    // 2. volatility records discounts + section ops before failing on calendar inversion.
+    assert!(
+        inv_surface
+            .volatility(past_end, Some(TapeVar::from_f64(1.10)), &market, true)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    // 3. vv_anchors records discounts + Put(-0.25) & Atm bucket vols before failing on missing Call(0.25).
+    assert!(inv_surface.vv_anchors(in_range, &market, false).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    // 4. volatility_at_time rolls back on calendar inversion.
+    assert!(
+        inv_surface
+            .volatility_at_time(
+                1.5,
+                Some(TapeVar::from_f64(1.10)),
+                spot_tv,
+                &dom,
+                &forgn,
+                true,
+            )
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
     }
 }

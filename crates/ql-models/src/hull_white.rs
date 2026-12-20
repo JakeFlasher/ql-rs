@@ -7,7 +7,13 @@ use ql_ad::Real;
 use ql_curves::YieldTermStructure;
 use ql_math::MathError;
 
-fn zcb_option_from_factors<T: Real>(pe: T, pm: T, strike: T, sigma_p: T, is_call: bool) -> T {
+pub(crate) fn zcb_option_from_factors<T: Real>(
+    pe: T,
+    pm: T,
+    strike: T,
+    sigma_p: T,
+    is_call: bool,
+) -> T {
     if sigma_p.val() <= 0.0 {
         let intrinsic = if is_call {
             pm - strike * pe
@@ -28,12 +34,11 @@ fn zcb_option_from_factors<T: Real>(pe: T, pm: T, strike: T, sigma_p: T, is_call
         }
         return kink;
     }
-    let h = ((pm / (pe * strike)).ln() + T::from_f64(0.5) * sigma_p * sigma_p) / sigma_p;
-    if is_call {
-        pm * h.norm_cdf() - strike * pe * (h - sigma_p).norm_cdf()
-    } else {
-        strike * pe * (-h + sigma_p).norm_cdf() - pm * (-h).norm_cdf()
+    if pe.val() <= 0.0 || pm.val() <= 0.0 || strike.val() < 0.0 {
+        return T::from_f64(f64::NAN);
     }
+    // Both legs are already discounted and sigma_p is the total deviation.
+    ql_vol::black76_undiscounted(pm, strike * pe, sigma_p, T::one(), is_call)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]

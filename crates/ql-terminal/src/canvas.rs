@@ -158,16 +158,22 @@ pub fn render_sparkline(values: &[f64], width: usize) -> String {
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
             (lo.min(v), hi.max(v))
         });
-    if !lo.is_finite() || !hi.is_finite() {
+    if lo >= hi {
         return std::iter::repeat_n(LEVELS[0], width).collect();
     }
-    let span = (hi - lo).abs().max(f64::EPSILON);
+    let scale = if (hi - lo).is_finite() { 1.0 } else { 0.5 };
+    let span = hi * scale - lo * scale;
+    let last = values.len() - 1;
+    let intervals = (width - 1) as u128;
     (0..width)
         .map(|i| {
-            let j = i * values.len() / width;
-            let v = values[j.min(values.len() - 1)];
+            // Sample both endpoints. A one-cell chart shows the latest observation.
+            let j = (i as u128 * last as u128 + intervals / 2)
+                .checked_div(intervals)
+                .map_or(last, |index| index as usize);
+            let v = values[j];
             let v = if v.is_finite() { v } else { lo };
-            let level = (((v - lo) / span) * 7.0).round().clamp(0.0, 7.0) as usize;
+            let level = ((v * scale - lo * scale) / span * 7.0).round() as usize;
             LEVELS[level]
         })
         .collect()

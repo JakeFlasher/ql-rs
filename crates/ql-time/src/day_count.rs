@@ -53,6 +53,28 @@ pub enum DayCounter {
     ActActIsmaSchedule(IsmaSchedule),
 }
 impl DayCounter {
+    // Fixed elapsed-day conventions share the same exact inverse, including the
+    // extra day when the end date is counted.
+    fn actual_basis(&self) -> Option<(f64, i64)> {
+        Some(match self {
+            Self::Act360 => (360.0, 0),
+            Self::Act360IncludeLast => (360.0, 1),
+            Self::Act364 => (364.0, 0),
+            Self::Act365Fixed => (365.0, 0),
+            Self::Act36525 => (365.25, 0),
+            Self::Act36525IncludeLast => (365.25, 1),
+            Self::Act366 => (366.0, 0),
+            Self::Act366IncludeLast => (366.0, 1),
+            _ => return None,
+        })
+    }
+
+    /// Whether year fractions are proportional to elapsed calendar days,
+    /// with a zero fraction on the reference date.
+    pub fn is_linear_in_days(&self) -> bool {
+        matches!(self.actual_basis(), Some((_, 0)))
+    }
+
     pub const fn actual_360(include_last_day: bool) -> Self {
         if include_last_day {
             Self::Act360IncludeLast
@@ -114,38 +136,25 @@ impl DayCounter {
         ref_start: Option<Date>,
         ref_end: Option<Date>,
     ) -> f64 {
-        match self {
+        if let Some((basis, extra)) = self.actual_basis() {
+            return (i64::from(d2.days()) - i64::from(d1.days()) + extra) as f64 / basis;
+        }
+        let (a, b, sign) = if d2 >= d1 {
+            (d1, d2, 1.0)
+        } else {
+            (d2, d1, -1.0)
+        };
+        let value = match self {
             Self::Thirty360(c) => return c.day_count(d1, d2) as f64 / 360.0,
             Self::Thirty365 => {
                 return Thirty360Convention::European.day_count(d1, d2) as f64 / 365.0;
-            }
-            Self::Act360IncludeLast => {
-                return (i64::from(d2.days()) - i64::from(d1.days()) + 1) as f64 / 360.0;
-            }
-            Self::Act36525IncludeLast => {
-                return (i64::from(d2.days()) - i64::from(d1.days()) + 1) as f64 / 365.25;
-            }
-            Self::Act366IncludeLast => {
-                return (i64::from(d2.days()) - i64::from(d1.days()) + 1) as f64 / 366.0;
             }
             Self::OneDayCounter => return if d2 >= d1 { 1.0 } else { -1.0 },
             Self::SimpleDayCounter => return simple_year_fraction(d1, d2),
             Self::Act365FixedCanadian => {
                 return act365_canadian(d1, d2, ref_start, ref_end).unwrap_or(f64::NAN);
             }
-            _ => {}
-        }
-        let sign = if d2 > d1 { 1.0 } else { -1.0 };
-        let (a, b) = if sign > 0.0 { (d1, d2) } else { (d2, d1) };
-        if a == b {
-            return 0.0;
-        }
-        let value = match self {
-            Self::Act360 => (i64::from(b.days()) - i64::from(a.days())) as f64 / 360.0,
-            Self::Act364 => (i64::from(b.days()) - i64::from(a.days())) as f64 / 364.0,
-            Self::Act365Fixed => (i64::from(b.days()) - i64::from(a.days())) as f64 / 365.0,
-            Self::Act36525 => (i64::from(b.days()) - i64::from(a.days())) as f64 / 365.25,
-            Self::Act366 => (i64::from(b.days()) - i64::from(a.days())) as f64 / 366.0,
+            _ if a == b => return 0.0,
             Self::Act365Leap => act365_l(a, b),
             Self::Act365NoLeap => (no_leap_serial(b) - no_leap_serial(a)) as f64 / 365.0,
             Self::ActActAfb => act_act_afb(a, b),
@@ -165,20 +174,12 @@ impl DayCounter {
                     && !matches!(frequency, Frequency::Weekly | Frequency::Daily)
                 {
                     let months = i64::from(12 / frequency.periods_per_year());
-                    isma::year_fraction_with_months(a, b, rs, re, months).unwrap_or(f64::NAN)
+                    isma::forward(a, b, months, 0.0).unwrap_or(f64::NAN)
                 } else {
                     let numerator = (i64::from(b.days()) - i64::from(a.days())) as f64;
                     let denom = (i64::from(re.days()) - i64::from(rs.days())) as f64
                         * frequency.periods_per_year() as f64;
-                    if denom == 0.0 {
-                        if numerator == 0.0 {
-                            0.0
-                        } else {
-                            numerator / 365.0
-                        }
-                    } else {
-                        numerator / denom
-                    }
+                    numerator / if denom == 0.0 { 365.0 } else { denom }
                 }
             }
             Self::Thirty360Us => Thirty360Convention::Us.legacy_fraction(a, b),
@@ -186,15 +187,15 @@ impl DayCounter {
             Self::Thirty360Isda => {
                 Thirty360Convention::Isda { termination: None }.legacy_fraction(a, b)
             }
-            Self::Business252(c) => c.business_days_between(a, b) as f64 / 252.0,
-            Self::Thirty360(_)
-            | Self::Thirty365
+            Self::Business252(c) => c.business_days_between_with(a, b, true, false) as f64 / 252.0,
+            Self::Act360
+            | Self::Act364
+            | Self::Act365Fixed
+            | Self::Act36525
+            | Self::Act366
             | Self::Act360IncludeLast
             | Self::Act36525IncludeLast
-            | Self::Act366IncludeLast
-            | Self::OneDayCounter
-            | Self::SimpleDayCounter
-            | Self::Act365FixedCanadian => unreachable!(),
+            | Self::Act366IncludeLast => unreachable!(),
         };
         sign * value
     }
@@ -307,14 +308,6 @@ fn checked_add_days_i32(d: Date, days: i32) -> Result<Date, TimeError> {
         .ok_or(TimeError::OutOfRange)
 }
 
-fn checked_add_months(d: Date, months: i32) -> Result<Date, TimeError> {
-    let (y, m, day) = d.ymd();
-    let z = i64::from(y) * 12 + i64::from(m) - 1 + i64::from(months);
-    let ny = i32::try_from(z.div_euclid(12)).map_err(|_| TimeError::OutOfRange)?;
-    let nm = (z.rem_euclid(12) + 1) as u8;
-    Date::from_ymd(ny, nm, day.min(days_in_month(ny, nm)))
-}
-
 /// Invert a `DayCounter` year fraction from `reference_date` (`QuantLib::yearFractionToDate`).
 pub fn year_fraction_to_date(
     day_counter: &DayCounter,
@@ -323,6 +316,15 @@ pub fn year_fraction_to_date(
 ) -> Result<Date, TimeError> {
     if !t.is_finite() {
         return Err(TimeError::InvalidDayCount("year fraction must be finite"));
+    }
+    // Exact day counts can span the full serial range. Fractional days need
+    // the directional tie breaking of the date search below.
+    let fixed = day_counter.actual_basis();
+    if let Some((basis, extra)) = fixed {
+        let days = (t * basis).round();
+        if days / basis == t {
+            return checked_add_days_f64(reference_date, days - extra as f64);
+        }
     }
     if let DayCounter::Business252(cal) = day_counter
         && cal.weekend_mask == 0x7f
@@ -333,20 +335,24 @@ pub fn year_fraction_to_date(
             "Business252 calendar has no open days",
         ));
     }
-    let mut guess_date = checked_add_days_f64(reference_date, t * 365.25)?;
-    let mut guess_time = day_counter.year_fraction(reference_date, guess_date, None, None);
-    if !guess_time.is_finite() {
-        return Err(TimeError::InvalidDayCount(
-            "day counter cannot evaluate year fraction without reference period",
-        ));
-    }
-
-    guess_date = checked_add_days_f64(guess_date, (t - guess_time) * 365.25)?;
-    guess_time = day_counter.year_fraction(reference_date, guess_date, None, None);
-    if !guess_time.is_finite() {
-        return Err(TimeError::InvalidDayCount(
-            "day counter cannot evaluate year fraction without reference period",
-        ));
+    let search_by_day = fixed.is_some() || matches!(day_counter, DayCounter::Business252(_));
+    let fraction = |d| day_counter.year_fraction(reference_date, d, None, None);
+    let mut guess_date = reference_date;
+    let mut guess_time = 0.0;
+    for _ in 0..2 {
+        let days = (t - guess_time) * 365.25;
+        guess_date = if search_by_day {
+            // The estimate can overshoot a reachable date near either serial limit.
+            Date::from_days((f64::from(guess_date.days()) + days.round()) as i32)
+        } else {
+            checked_add_days_f64(guess_date, days)?
+        };
+        guess_time = fraction(guess_date);
+        if !guess_time.is_finite() {
+            return Err(TimeError::InvalidDayCount(
+                "day counter cannot evaluate year fraction without reference period",
+            ));
+        }
     }
 
     if ql_close_enough(guess_time, t) {
@@ -366,33 +372,51 @@ pub fn year_fraction_to_date(
     let dir_f = f64::from(dir);
     let comp_t = t + dir_f * 500.0 * f64::EPSILON;
 
-    for step in [0u8, 1, 2] {
-        loop {
-            let next_date = match step {
-                0 => checked_add_months(guess_date, 12 * dir)?,
-                1 => checked_add_months(guess_date, dir)?,
-                _ => checked_add_days_i32(guess_date, dir)?,
-            };
-            let next_time = day_counter.year_fraction(reference_date, next_date, None, None);
-            if !next_time.is_finite() {
-                return Err(TimeError::InvalidDayCount(
-                    "day counter returned non-finite year fraction during inversion",
-                ));
-            }
-            if dir_f * (next_time - comp_t) < 0.0 {
-                guess_date = next_date;
-            } else {
-                break;
+    let next_date = if search_by_day {
+        // A monotone clock permits a rank search, including over long closures.
+        match guess_date.first_matching_day(dir, |d| dir_f * (fraction(d) - comp_t) >= 0.0) {
+            Ok(next) => next,
+            Err(error) => {
+                let edge = Date::from_days(if dir > 0 { i32::MAX } else { i32::MIN });
+                return if ql_close_enough(fraction(edge), t) {
+                    Ok(edge)
+                } else {
+                    Err(error)
+                };
             }
         }
-    }
+    } else {
+        for months in [12, 1] {
+            loop {
+                let next = guess_date.shift_months(months * i64::from(dir), false)?;
+                let time = fraction(next);
+                if !time.is_finite() {
+                    return Err(TimeError::InvalidDayCount(
+                        "day counter returned non-finite year fraction during inversion",
+                    ));
+                }
+                if dir_f * (time - comp_t) >= 0.0 {
+                    break;
+                }
+                guess_date = next;
+            }
+        }
+        loop {
+            let next = checked_add_days_i32(guess_date, dir)?;
+            let time = fraction(next);
+            if !time.is_finite() || dir_f * (time - comp_t) >= 0.0 {
+                break next;
+            }
+            guess_date = next;
+        }
+    };
 
-    guess_time = day_counter.year_fraction(reference_date, guess_date, None, None);
+    let guess_date = checked_add_days_i32(next_date, -dir)?;
+    let guess_time = fraction(guess_date);
     if ql_close_enough(guess_time, t) {
         return Ok(guess_date);
     }
-    let next_date = checked_add_days_i32(guess_date, dir)?;
-    let next_time = day_counter.year_fraction(reference_date, next_date, None, None);
+    let next_time = fraction(next_date);
     if !next_time.is_finite() {
         return Err(TimeError::InvalidDayCount(
             "day counter returned non-finite year fraction during rounding",

@@ -1,19 +1,14 @@
-//! Suites 184--188: numerical core, PDE, static scripting, FX-LSV/TARF and
-//! global inflation calibration.  These are intentionally small deterministic
-//! fixtures; the comparison harness still executes the same value on both
-//! paths, so registry smoke tests remain useful in debug builds.
-
-use crate::harness::{ComparisonRow, run_single_sample_row as row};
+use crate::harness::{ComparisonRow, repeatability};
 use ql_ad::Real;
 
 pub fn benchmark_mvncdf_plackett_expm_frechet_aaa(scale: usize) -> ComparisonRow {
-    row(
+    repeatability!(
         "184_mvncdf_plackett_expm_frechet_aaa",
-        "MVN/Plackett, matrix exponential Fréchet and AAA rational parity",
+        "Student t CDF and AAA rational interpolation",
         scale,
         1e-10,
         || {
-            let p = ql_math::mvn_expm_aaa::student_t_cdf(0.5, 5.0).unwrap_or(0.0);
+            let p = ql_math::mvn_expm_aaa::student_t_cdf(0.5, 5.0).expect("Student t CDF");
             let a = ql_math::mvn_expm_aaa::AaaRationalApproximant::new(
                 &[-1.0, 0.0, 1.0],
                 &[0.0, 1.0, 2.0],
@@ -25,23 +20,24 @@ pub fn benchmark_mvncdf_plackett_expm_frechet_aaa(scale: usize) -> ComparisonRow
 }
 
 pub fn benchmark_hhw3d_adi_and_american_sv_lcp_ift(scale: usize) -> ComparisonRow {
-    row(
+    repeatability!(
         "185_hhw3d_adi_and_american_sv_lcp_ift",
-        "3D HHW ADI and American stochastic-volatility LCP",
+        "Three-dimensional Heston–Hull–White ADI pricing",
         scale,
         1e-10,
         || {
             ql_pde::try_price_hhw3d_adi(&ql_pde::Hhw3dAdiParams::default())
-                .map(|r| r.price.val())
-                .unwrap_or(0.0)
+                .expect("HHW ADI fixture")
+                .price
+                .val()
         },
     )
 }
 
 pub fn benchmark_compiled_soa_amc_script_aad(scale: usize) -> ComparisonRow {
-    row(
+    repeatability!(
         "186_compiled_soa_amc_script_aad",
-        "Compiled SSA SoA VM and callable AMC parity",
+        "Compile and evaluate a two-path SSA expression",
         scale,
         1e-12,
         || {
@@ -54,9 +50,9 @@ pub fn benchmark_compiled_soa_amc_script_aad(scale: usize) -> ComparisonRow {
 }
 
 pub fn benchmark_fx_lsv_tarf_adi_and_cross_smile(scale: usize) -> ComparisonRow {
-    row(
+    repeatability!(
         "187_fx_lsv_tarf_adi_and_cross_smile",
-        "Discrete-transpose FX-LSV, TARF ADI and hub cross-smile",
+        "FX stochastic local volatility calibration and terminal probability mass",
         scale,
         1e-10,
         || {
@@ -77,9 +73,9 @@ pub fn benchmark_fx_lsv_tarf_adi_and_cross_smile(scale: usize) -> ComparisonRow 
 }
 
 pub fn benchmark_inflation_spline_seasonality_ift_lpi(scale: usize) -> ComparisonRow {
-    row(
+    repeatability!(
         "188_inflation_spline_seasonality_ift_lpi",
-        "Global CPI spline/seasonality IFT and SABR-JY LPI",
+        "Global CPI spline calibration and interpolation",
         scale,
         1e-10,
         || {

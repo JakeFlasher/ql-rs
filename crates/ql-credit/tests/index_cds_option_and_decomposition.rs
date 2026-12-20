@@ -225,6 +225,50 @@ fn index_cds_homogeneous_matches_market_and_single_name_isda_engine() {
 }
 
 #[test]
+fn index_cds_retains_adjacent_hazard_pillars_after_rebasing() {
+    let c = Dual2::<1>::from_value;
+    let as_of = d(2025, 3, 20);
+    let end = as_of.add_days(730);
+    let dc = DayCounter::Act365Fixed;
+    let discount = FlatForwardCurve::new(as_of, c(0.0));
+    let index = DatedIndexCds::new(
+        ProtectionSide::Buyer,
+        c(1.0),
+        c(0.01),
+        as_of,
+        vec![IndexCdsCoupon {
+            accrual_start: as_of,
+            accrual_end: end,
+            payment_date: end,
+            accrual_fraction: 2.0,
+        }],
+        vec![IndexCdsConstituent::new("Single", 1.0, c(0.4), false).unwrap()],
+        true,
+        true,
+    )
+    .unwrap();
+    for lag in [0, 365] {
+        let reference = as_of.add_days(-lag);
+        let left = 1.0 + f64::from(lag) / 365.0;
+        let right = left.next_up();
+        let curve = term_credit(
+            reference,
+            vec![left, right, left + 1.0],
+            vec![c(0.0), Dual2::variable(1.0, 0) / (right - left), c(0.0)],
+        );
+        let value = index
+            .price_intrinsic(as_of, &discount, &[curve], &dc)
+            .unwrap();
+        let survival = (-1.0_f64).exp();
+        let protection = value.protection_leg_npv;
+        assert!((protection.val - 0.6 * (1.0 - survival)).abs() < 1e-15);
+        assert!((protection.d1[0] - 0.6 * survival).abs() < 1e-15);
+        assert!((protection.d2[0][0] + 0.6 * survival).abs() < 1e-15);
+        assert!((value.accrual_on_default_npv.val - 0.01 * (1.0 - survival)).abs() < 1e-15);
+    }
+}
+
+#[test]
 fn index_cds_settled_defaults_reduce_surviving_notional_and_aod_flags_behave_consistently() {
     let as_of = d(2025, 3, 20);
     let mat = d(2030, 3, 20);

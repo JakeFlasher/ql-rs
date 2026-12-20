@@ -14,6 +14,11 @@ impl<T: Real> LevyModel<T> for MertonJumpDiffusion<T> {
         self.validate_martingale_domain()?;
         Ok(Some(beta.is_finite()))
     }
+    fn gaussian_diffusion_vol(&self) -> Option<T> {
+        let passive_zero = |x: T| x.val() == 0.0 && !x.has_nonzero_derivative_lanes();
+        (passive_zero(self.lambda_j) || (passive_zero(self.mu_j) && passive_zero(self.delta_j)))
+            .then_some(self.sigma)
+    }
     fn martingale_compensator(&self) -> T {
         self.validate_martingale_domain()
             .expect("invalid Merton martingale domain");

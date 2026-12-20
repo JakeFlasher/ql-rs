@@ -404,6 +404,98 @@ fn rhw_collapses_to_hw1f_and_matches_dual2_jamshidian_greeks() {
     }
 }
 
+fn rhw_single_coupon_mc(
+    model: &RandomizedHullWhite<Dual<2>>,
+    n_paths: usize,
+    n_steps: usize,
+) -> Result<RhwFokkerPlanckMcReport<Dual<2>>, RatesError> {
+    let curve = FlatForwardCurve::new(Date::from_ymd(2025, 1, 2).unwrap(), Dual::variable(0.03, 0));
+    let spec = SwaptionSmileStripSpec {
+        notional: Dual::variable(1., 1),
+        expiry: 1.,
+        swap_times: vec![1., 2.],
+        strikes: vec![Dual::from_value(0.025), Dual::from_value(0.04)],
+        is_payer: true,
+    };
+    let cfg = RhwFokkerPlanckMcConfig {
+        n_paths,
+        n_steps,
+        seed: 42,
+    };
+    simulate_rhw_fokker_planck_mc(model, &curve, &spec, &cfg)
+}
+
+#[test]
+fn rhw_mc_prices_the_requested_draws_and_measures_pair_error() {
+    // Three identical mixture branches reduce to one constant-parameter process.
+    let c = Dual::<2>::from_value;
+    let theta = 0.1_f64;
+    let sigma = 0.02;
+    let model = RandomizedHullWhite::new(c(theta), c(0.), vec![(1., c(sigma))], 3);
+
+    // One Heun step from zero centered rate, then a single annual swap payment.
+    let v = sigma * sigma * (1. - (-2. * theta).exp()) / (2. * theta);
+    let b = (1. - (-theta).exp()) / theta;
+    let rng = ql_math::PhiloxRng::new(42);
+    let paths: [[f64; 2]; 5] = std::array::from_fn(|i| {
+        let dw = sigma * rng.normal4((i / 2) as u64, 0)[0] * if i % 2 == 0 { 1. } else { -1. };
+        let x = dw + 0.5 * (v - theta * dw);
+        let df = (-0.03 - 0.5 * x).exp();
+        let bond = (-0.03 - b * x - 0.5 * b * b * v).exp();
+        [df, df * (1. - 1.025 * bond).max(0.)]
+    });
+    for n in 2..=5 {
+        let report = rhw_single_coupon_mc(&model, n, 1).unwrap();
+        let estimates = [
+            (report.expiry_zcb_price.val, report.expiry_zcb_std_error),
+            (report.swaption_prices[0].val, report.swaption_std_errors[0]),
+        ];
+        for (i, (mean, se)) in estimates.into_iter().enumerate() {
+            let expected = paths[..n].iter().map(|p| p[i]).sum::<f64>() / n as f64;
+            assert!(
+                (mean - expected).abs() < 1e-14,
+                "{n} paths: {mean} vs {expected}"
+            );
+            assert!(se.is_finite() && se >= 0.);
+            if n == 2 {
+                assert_eq!(se, 0.);
+            }
+            if n == 4 {
+                let [a, b, c, d, _] = paths.map(|p| p[i]);
+                assert!((se - (a + b - c - d).abs() / 4.).abs() < 1e-14);
+            }
+        }
+        assert_eq!(
+            report.swaption_prices[0].d[1],
+            report.swaption_prices[0].val
+        );
+    }
+    for (n, steps) in [(1, 1), (2, 0), (usize::MAX, 1), (2, usize::MAX)] {
+        assert!(rhw_single_coupon_mc(&model, n, steps).is_err());
+    }
+}
+
+#[test]
+fn rhw_mc_zero_volatility_reduces_to_discounted_intrinsic() {
+    let c = Dual::<2>::from_value;
+    let price = |sigma, spread| {
+        let model = RandomizedHullWhite::new(c(0.06), c(spread), vec![(1., c(sigma))], 5);
+        rhw_single_coupon_mc(&model, 5, 4)
+    };
+    let mc = price(0., 0.035).unwrap();
+    let df = (-0.03_f64).exp();
+    let terminal = 1.025 * (-0.06_f64).exp();
+    assert!((mc.expiry_zcb_price.val - df).abs() < 1e-14);
+    assert!((mc.swaption_prices[0].val - (df - terminal)).abs() < 1e-14);
+    assert!((mc.swaption_prices[0].d[0] - (2. * terminal - df)).abs() < 1e-14);
+    assert_eq!(mc.swaption_prices[1], c(0.));
+    assert_eq!(mc.expiry_zcb_std_error, 0.);
+    assert_eq!(mc.swaption_std_errors, [0.; 2]);
+    assert!(price(f64::MAX, 0.035).is_err());
+    // Positive variance in some branches, underflow to zero in others.
+    assert!(price(1e-153, 1e20).is_err());
+}
+
 #[test]
 fn rhw_fokker_planck_softmax_drift_and_mc_zcb_swaption_parity() {
     let curve = sample_ois_curve(0.0);
@@ -942,4 +1034,143 @@ fn fontana_jcirpp_jensen_parity_in_accrual_intrinsic_and_dual2_greeks() {
         |p| eval_jcir(p, s, end_t),
         |p| eval_jcir(p, s, end_t),
     );
+}
+
+#[test]
+fn cheyette_rhw_and_rfr_tape_rollback_on_err_leaves_zero_leaked_ops() {
+    let guard = TapeScope::guard();
+    let shift = TapeScope::with_active(|t| t.input(0.0));
+    let mu1 = TapeScope::with_active(|t| t.input(0.05));
+    let mu2 = TapeScope::with_active(|t| t.input(0.12));
+    let sig1 = TapeScope::with_active(|t| t.input(0.01));
+    let sig2 = TapeScope::with_active(|t| t.input(0.008));
+    let rho = TapeScope::with_active(|t| t.input(-0.3));
+    let curve = sample_ois_curve(shift);
+    let chey2f = Cheyette2FLocalVol {
+        mu1,
+        mu2,
+        sigma1: sig1,
+        sigma2: sig2,
+        rho,
+    };
+    let smile = CheyetteBachelierSabrSmile {
+        alpha: TapeScope::with_active(|t| t.input(0.008)),
+        rho: TapeScope::with_active(|t| t.input(-0.2)),
+        nu: TapeScope::with_active(|t| t.input(0.35)),
+    };
+
+    // 1. explicit_cheyette_1f_local_variance_exact fails on negative local variance after recording ops.
+    let w_tv = TapeScope::with_active(|t| t.input(1e-4));
+    let dw_dt_tv = TapeScope::with_active(|t| t.input(-1.0));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        explicit_cheyette_1f_local_variance_exact(
+            mu1,
+            TapeVar::from_f64(0.01),
+            w_tv,
+            dw_dt_tv,
+            TapeVar::from_f64(0.0),
+            TapeVar::from_f64(0.0),
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 2. calibrate_cheyette_short_rate_density fails on 2nd strike below -1/tau_max after 1st strike records ops.
+    let swap_times = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let k_ok = TapeScope::with_active(|t| t.input(0.032));
+    let k_bad = TapeScope::with_active(|t| t.input(-1.5));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        calibrate_cheyette_short_rate_density(
+            &chey2f,
+            &curve,
+            1.0,
+            &swap_times,
+            &smile,
+            &[k_ok, k_bad],
+            None,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 3. price_rhw_swaption_strip fails after quadrature_branches records ops.
+    let rhw = RandomizedHullWhite::new(
+        TapeScope::with_active(|t| t.input(0.04)),
+        TapeScope::with_active(|t| t.input(0.01)),
+        vec![(5.0, TapeScope::with_active(|t| t.input(0.009)))],
+        5,
+    );
+    let bad_strip = SwaptionSmileStripSpec {
+        notional: TapeVar::from_f64(1.0),
+        expiry: 1.0,
+        swap_times: swap_times.to_vec(),
+        strikes: vec![k_ok, k_bad],
+        is_payer: true,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(price_rhw_swaption_strip(&rhw, &curve, &bad_strip).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 4. rhw_fokker_planck_drift fails on zero branch variance after quadrature_branches & forward ops.
+    let zero_vol_rhw = RandomizedHullWhite::new(
+        TapeScope::with_active(|t| t.input(0.04)),
+        TapeScope::with_active(|t| t.input(0.01)),
+        vec![(5.0, TapeScope::with_active(|t| t.input(0.0)))],
+        3,
+    );
+    let y_tv = TapeScope::with_active(|t| t.input(0.03));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        rhw_fokker_planck_drift(&zero_vol_rhw, &curve, 1.0, y_tv, TapeVar::from_f64(0.0)).is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 5. simulate_rhw_fokker_planck_mc fails validation cleanly (and invalid n_quad in quadrature_branches).
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        simulate_rhw_fokker_planck_mc(
+            &rhw,
+            &curve,
+            &bad_strip,
+            &RhwFokkerPlanckMcConfig {
+                n_paths: 1,
+                n_steps: 4,
+                seed: 7,
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 6. price_affine_rfr_caplet_strip fails mid-execution (in-accrual missing accrued_compound after zero_coupon_bond ops).
+    let jcir = CirPlusPlusJumpProcess::new(
+        TapeScope::with_active(|t| t.input(0.025)),
+        TapeScope::with_active(|t| t.input(0.006)),
+        TapeScope::with_active(|t| t.input(0.25)),
+        TapeScope::with_active(|t| t.input(0.06)),
+        TapeScope::with_active(|t| t.input(0.5)),
+        TapeScope::with_active(|t| t.input(0.008)),
+    );
+    let k_rfr = TapeScope::with_active(|t| t.input(0.03));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        price_affine_rfr_caplet_strip(
+            &jcir,
+            &curve,
+            AffineRfrOptionKind::BackwardLookingCaplet,
+            1.1,
+            1.0,
+            1.5,
+            &[k_rfr],
+            None,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
 }

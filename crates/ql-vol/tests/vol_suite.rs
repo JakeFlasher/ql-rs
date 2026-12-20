@@ -467,6 +467,105 @@ fn normal_iv_zero_price_preserves_fixed_atm_right_and_time_mixed_jets() {
 }
 
 #[test]
+fn black_scholes_delta_keeps_carry_and_small_tail_probabilities() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let q = D::variable(0.02, 0);
+    for vol in [0.0, 0.2] {
+        let put = black_scholes_delta(c(0.), c(100.), c(vol), c(2.), c(0.05), q, false);
+        let expected = -(-q * 2.0).exp();
+        assert_eq!(put.val, expected.val);
+        assert_eq!(put.d1, expected.d1);
+        assert_eq!(put.d2, expected.d2);
+    }
+
+    // The undiscounted forward is exactly at the strike. Discounting the two
+    // levels separately can move the zero-volatility delta by half the carry.
+    let k = 100.0 * (0.05_f64 - 0.02).exp();
+    for call in [true, false] {
+        let delta = black_scholes_delta(100., k, 0., 1., 0.05, 0.02, call);
+        let reference = black76_greeks(k, k, 0., 1., (-0.02_f64).exp(), call).1;
+        assert_eq!(delta, reference);
+    }
+    let put = black_scholes_delta(600., 100., 0.2, 1., 0., 0., false);
+    let reference = black76_greeks(600., 100., 0.2, 1., 1., false).1;
+    assert!(reference < 0. && (put / reference - 1.).abs() < 1e-13);
+
+    // At tiny positive volatility a one-ulp price gap matters for both delta and gamma.
+    for (strike, rate, div) in [(100.0_f64.next_up(), 0., 0.), (k, 0.05, 0.02)] {
+        let s = D::variable(100., 0);
+        let price = black_scholes_price(s, c(strike), c(1e-16), c(1.), c(rate), c(div), true);
+        let delta = black_scholes_delta(s, c(strike), c(1e-16), c(1.), c(rate), c(div), true);
+        assert!((delta.val - price.d1[0]).abs() < 1e-14);
+        assert!((delta.d1[0] / price.d2[0][0] - 1.).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn small_black_gap_and_volatility_can_vary_together() {
+    fn price<T: Real>(gap: T) -> T {
+        let f = T::from_f64(100.);
+        let k = f + gap;
+        black76_with_difference(f, k, -gap, gap / k, T::one(), true)
+    }
+
+    // At gap → 0+ the call curvature tends to −φ(1)/F. Its separate
+    // gamma, vanna and volga contributions each diverge as 1/gap.
+    let expected = -1_f64.norm_pdf() / 100.;
+    for gap in [1e-14, 1e-16] {
+        let dual = price(Dual2::<1>::variable(gap, 0));
+        let guard = TapeScope::guard_with_hessian();
+        let x = TapeScope::with_active(|t| t.input(gap));
+        let y = price(x);
+        let tape = guard.stop().unwrap();
+        let (_, _, h) = tape.value_grad_and_hessian(&y, &[x]);
+        for curvature in [dual.d2[0][0], h[0][0]] {
+            assert!((curvature / expected - 1.).abs() < 1e-12, "{curvature:e}");
+        }
+    }
+}
+
+#[test]
+fn small_black_tail_hessians_retain_the_forward_scale() {
+    let s = 1e-10;
+    for (k, u) in [(1e-300, 5_f64), (1e-300, 40.), (1e300, 40.)] {
+        let gap = k * (u * s).exp_m1();
+        let f = k + gap;
+        let d = Dual2::<2>::variable(gap, 0);
+        let p = black76_with_difference(
+            d + k,
+            Dual2::from_value(k),
+            d,
+            Dual2::variable(s, 1),
+            Dual2::one(),
+            true,
+        );
+        // Log-domain gamma and volga stay meaningful even when φ(d1) underflows.
+        let d1 = u + 0.5 * s;
+        let log_pdf = -0.5 * (d1 * d1 + std::f64::consts::TAU.ln());
+        let gamma = (log_pdf - f.ln() - s.ln()).exp();
+        let volga = (log_pdf + f.ln() + (d1 * (d1 - s) / s).ln()).exp();
+        for (got, want) in [(p.d2[0][0], gamma), (p.d2[1][1], volga)] {
+            assert!((got - want).abs() <= 3e-12 * want, "{got:e} vs {want:e}");
+        }
+    }
+}
+
+#[test]
+fn failed_optionlet_prices_leave_the_active_tape_unchanged() {
+    let _guard = TapeScope::guard();
+    let [f, k, shift, vol] =
+        TapeScope::with_active(|t| [-0.02, 0.01, 0.01, 0.2].map(|x| t.input(x)));
+    let model = OptionletModel::ShiftedLognormal { shift };
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        model.unit_price(f, k, 1., vol, true).unwrap_err(),
+        OptionletError::InvalidInput,
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
 fn zero_vol_black_scholes_delta_uses_forward_moneyness_and_carry() {
     type D = Dual2<2>;
     for (spot, strike, rate, div) in [

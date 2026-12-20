@@ -6,7 +6,7 @@ use crate::{
     cpi_month_offset,
 };
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Real};
+use ql_ad::{Dual, Real, TapeScope};
 use ql_curves::{FrozenDiscount, SwapValuationDates, YieldTermStructure};
 use ql_time::{Date, DayCounter};
 
@@ -64,18 +64,20 @@ impl DatedZciisRateHelper {
         curve: &MonthlyZeroCurve<T>,
         market: &MonthlyZciisMarket<'_>,
     ) -> Result<T, MonthlyZeroError> {
-        self.trade
-            .price(
-                market.as_of,
-                market.history,
-                &FrozenDiscount(market.discount),
-                market.discount_clock,
-                market.dates,
-                T::zero(),
-                |d| curve.monthly_level(d),
-            )?
-            .fair_fixed_rate
-            .ok_or(MonthlyZeroError::InvalidLadder)
+        TapeScope::rollback_on_err(|| {
+            self.trade
+                .price(
+                    market.as_of,
+                    market.history,
+                    &FrozenDiscount(market.discount),
+                    market.discount_clock,
+                    market.dates,
+                    T::zero(),
+                    |d| curve.monthly_level(d),
+                )?
+                .fair_fixed_rate
+                .ok_or(MonthlyZeroError::InvalidLadder)
+        })
     }
 }
 
@@ -153,18 +155,20 @@ impl<T: Real> DatedZciisAdHelper<T> {
         discount_clock: &DayCounter,
         dates: SwapValuationDates,
     ) -> Result<T, MonthlyZeroError> {
-        self.trade
-            .price(
-                as_of,
-                history,
-                discount,
-                discount_clock,
-                dates,
-                T::zero(),
-                |d| curve.monthly_level(d),
-            )?
-            .fair_fixed_rate
-            .ok_or(MonthlyZeroError::InvalidLadder)
+        TapeScope::rollback_on_err(|| {
+            self.trade
+                .price(
+                    as_of,
+                    history,
+                    discount,
+                    discount_clock,
+                    dates,
+                    T::zero(),
+                    |d| curve.monthly_level(d),
+                )?
+                .fair_fixed_rate
+                .ok_or(MonthlyZeroError::InvalidLadder)
+        })
     }
 }
 
@@ -321,50 +325,57 @@ pub fn bootstrap_monthly_zero_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
     helpers: &[DatedZciisAdHelper<T>],
     seasonality: Option<DatedMultiplicativeSeasonality>,
 ) -> Result<MonthlyZeroCurve<T>, MonthlyZeroError> {
-    if helpers.is_empty() {
-        return Err(MonthlyZeroError::InvalidLadder);
-    }
-    let scalar_helpers: Vec<DatedZciisRateHelper> = helpers
-        .iter()
-        .map(|h| DatedZciisRateHelper {
-            trade: h.trade.clone(),
-            quote: h.quote.val(),
-            pillar: h.pillar,
-            latest: h.latest,
-        })
-        .collect();
-    let primal_disc = crate::PrimalYieldCurve::new(discount);
-    let scalar_market = MonthlyZciisMarket {
-        as_of,
-        history,
-        discount: &primal_disc,
-        discount_clock,
-        dates,
-    };
-    let cal = MonthlyZciisCalibration::fit_with_seasonality(
-        terms,
-        &scalar_market,
-        &scalar_helpers,
-        seasonality,
-    )?;
-    crate::lift_multivariate_ift_knots(
-        &cal.curve.rates()[1..],
-        &cal.quote_sensitivity,
-        || MonthlyZeroError::InvalidValue,
-        |s| {
-            MonthlyZeroCurve::new_with_seasonality(
-                cal.curve.terms().clone(),
-                cal.curve.dates().to_vec(),
-                std::iter::once(s[0]).chain(s.iter().copied()).collect(),
-                cal.curve.dated_seasonality().cloned(),
-            )
-        },
-        |c, i| {
-            let h = &helpers[i];
-            let imp = h.implied_quote(c, as_of, history, discount, discount_clock, dates)?;
-            Ok((imp - h.quote, 3e-14))
-        },
-    )
+    TapeScope::rollback_on_err(|| {
+        if helpers.is_empty() {
+            return Err(MonthlyZeroError::InvalidLadder);
+        }
+        let scalar_helpers: Vec<DatedZciisRateHelper> = helpers
+            .iter()
+            .map(|h| DatedZciisRateHelper {
+                trade: h.trade.clone(),
+                quote: h.quote.val(),
+                pillar: h.pillar,
+                latest: h.latest,
+            })
+            .collect();
+        let primal_disc = crate::PrimalYieldCurve::new(discount);
+        let scalar_market = MonthlyZciisMarket {
+            as_of,
+            history,
+            discount: &primal_disc,
+            discount_clock,
+            dates,
+        };
+        let mut cal = None;
+        let _ = TapeScope::rollback_on_err(|| -> Result<(), ()> {
+            cal = Some(MonthlyZciisCalibration::fit_with_seasonality(
+                terms,
+                &scalar_market,
+                &scalar_helpers,
+                seasonality,
+            ));
+            Err(())
+        });
+        let cal = cal.expect("primal ZCIIS fit executed")?;
+        crate::lift_multivariate_ift_knots(
+            &cal.curve.rates()[1..],
+            &cal.quote_sensitivity,
+            || MonthlyZeroError::InvalidValue,
+            |s| {
+                MonthlyZeroCurve::new_with_seasonality(
+                    cal.curve.terms().clone(),
+                    cal.curve.dates().to_vec(),
+                    std::iter::once(s[0]).chain(s.iter().copied()).collect(),
+                    cal.curve.dated_seasonality().cloned(),
+                )
+            },
+            |c, i| {
+                let h = &helpers[i];
+                let imp = h.implied_quote(c, as_of, history, discount, discount_clock, dates)?;
+                Ok((imp - h.quote, 3e-14))
+            },
+        )
+    })
 }
 
 fn residuals(

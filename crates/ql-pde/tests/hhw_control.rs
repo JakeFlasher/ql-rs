@@ -149,13 +149,22 @@ fn controlled_greeks_recover_heston_reference_and_improve_hhw_greeks() {
         nt: 24,
         damping_steps: 2,
     };
-    let cos = CosHestonEngine {
-        n_terms: 1024,
-        l_trunc: 24.,
-    };
+    // Independent kappa=0 put prices from the Lewis half-moment integral.
+    // Trapezoidal integration on [0, 600] agrees at steps 0.05 and 0.025.
+    let zero_kappa_puts = [
+        2.1398041842661115,
+        3.632084507113433,
+        4.727831644134639,
+        12.062873717792257,
+    ];
     let hs = 1e-4;
     let hv = 1e-6;
     for (kappa, is_call) in [(1.5, false), (1.5, true), (0., false)] {
+        // The characteristic function decays more slowly without mean reversion.
+        let cos = CosHestonEngine {
+            n_terms: if kappa == 0. { 4096 } else { 1024 },
+            l_trunc: 24.,
+        };
         let m = HhwDynamics {
             kappa,
             ..market(0.)
@@ -184,6 +193,9 @@ fn controlled_greeks_recover_heston_reference_and_improve_hhw_greeks() {
             let ref_gamma = (p_sp[i] - 2. * p0[i] + p_sm[i]) / (hs * hs);
             let ref_dv0 = (p_vp[i] - p_vm[i]) / (2. * hv);
             let ref_vega = 2. * m.v0.sqrt() * ref_dv0;
+            if kappa == 0. && !is_call {
+                close(p0[i], zero_kappa_puts[i], 1e-10);
+            }
             close(v.price, p0[i], 1e-8);
             close(g.delta, ref_delta, 1e-6);
             close(g.gamma, ref_gamma, 1e-5);

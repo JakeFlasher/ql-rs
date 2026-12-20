@@ -958,7 +958,7 @@ fn partial_redemption_preserves_cash_and_remaining_conversion_principal() {
         .push(CorporateAction::PartialRedemption {
             effective_date: d(2, 5),
             fraction: 0.4,
-            source_id: "amortization".into(),
+            source_id: "redemption".into(),
         });
     let c = resolve(s);
     let debt =
@@ -975,6 +975,24 @@ fn partial_redemption_preserves_cash_and_remaining_conversion_principal() {
         ),
         Err(CbError::UnsupportedClause(_))
     ));
+}
+
+#[test]
+fn price_limit_put_scales_on_the_adjusted_amortization_date() {
+    let m = market(6.0, 0.0, 0.0, 0.0, 0.0);
+    for effective_date in [d(1, 6), d(1, 8)] {
+        let mut s = micro_spec(d(1, 12), false);
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date,
+                fraction: 0.25,
+                source_id: "partial".into(),
+            });
+        s.holder_puts
+            .push(common::holder_put(d(1, 8), d(1, 8), 120.0, false, None));
+        let r = price_cb_with_daily_price_limits(&resolve(s), &m, &limits()).unwrap();
+        close(r.clamped_cb_price, 25.0 + 0.75 * 120.0, 1e-8);
+    }
 }
 
 #[test]

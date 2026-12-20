@@ -169,42 +169,39 @@ impl<'a, T: Real> AccumulatorStrip<'a, T> {
             smiles,
         }
     }
-    fn value(&self, k: T) -> T {
+    fn unbarriered_fixing(&self, strike: T, t: T) -> T {
         let s = self.spec;
-        let be = self.barrier;
-        let is_up = self.is_up;
-        let smiles = &self.smiles;
+        let price = |is_call| {
+            crate::garman_kohlhagen_price(
+                s.spot,
+                strike,
+                s.volatility,
+                t,
+                s.domestic_rate,
+                s.foreign_rate,
+                is_call,
+            )
+        };
+        price(true) - s.downside_gearing * price(false)
+    }
 
-        let mut u = T::zero();
-        for (i, &t) in s.fixing_times.iter().enumerate() {
-            let vv = if i < s.guaranteed_fixings {
-                let c = crate::garman_kohlhagen_price(
-                    s.spot,
-                    k,
-                    s.volatility,
-                    t,
-                    s.domestic_rate,
-                    s.foreign_rate,
-                    true,
-                );
-                let p = crate::garman_kohlhagen_price(
-                    s.spot,
-                    k,
-                    s.volatility,
-                    t,
-                    s.domestic_rate,
-                    s.foreign_rate,
-                    false,
-                );
-                c - s.downside_gearing * p
-            } else {
-                let sm = &smiles[i - s.guaranteed_fixings];
-                sm.price_knock_out_barrier(k, be, is_up, true)
-                    - s.downside_gearing * sm.price_knock_out_barrier(k, be, is_up, false)
-            };
-            u += vv;
+    fn guaranteed_and_total(&self, strike: T) -> (T, T) {
+        let s = self.spec;
+        let mut guaranteed = T::zero();
+        for &t in s.fixing_times.iter().take(s.guaranteed_fixings) {
+            guaranteed += self.unbarriered_fixing(strike, t);
         }
-        u
+        let mut total = guaranteed;
+        for smile in &self.smiles {
+            let price =
+                |is_call| smile.price_knock_out_barrier(strike, self.barrier, self.is_up, is_call);
+            total += price(true) - s.downside_gearing * price(false);
+        }
+        (guaranteed, total)
+    }
+
+    fn value(&self, strike: T) -> T {
+        self.guaranteed_and_total(strike).1
     }
 }
 impl<T: Real> WystupFxStructuredProductSpec<T> {
@@ -290,63 +287,11 @@ pub fn evaluate_wystup_fx_accumulator_and_dcd<T: Real>(
         };
     }
     let prepared = AccumulatorStrip::new(s);
-    let be = prepared.barrier;
-    let smiles = &prepared.smiles;
-    let is_up = prepared.is_up;
     let kf = accumulator_fair_strike(s, &prepared).unwrap_or_else(|_| T::from_f64(f64::NAN));
-    let guar = if s.guaranteed_fixings > 0 {
-        let mut x = T::zero();
-        for &t in s.fixing_times.iter().take(s.guaranteed_fixings) {
-            x += crate::garman_kohlhagen_price(
-                s.spot,
-                s.accumulator_strike,
-                s.volatility,
-                t,
-                s.domestic_rate,
-                s.foreign_rate,
-                true,
-            ) - s.downside_gearing
-                * crate::garman_kohlhagen_price(
-                    s.spot,
-                    s.accumulator_strike,
-                    s.volatility,
-                    t,
-                    s.domestic_rate,
-                    s.foreign_rate,
-                    false,
-                );
-        }
-        x
-    } else {
-        T::zero()
-    };
-    let mut total = guar;
-    for (i, _) in s.fixing_times.iter().enumerate().skip(s.guaranteed_fixings) {
-        let sm = &smiles[i - s.guaranteed_fixings];
-        total += sm.price_knock_out_barrier(s.accumulator_strike, be, is_up, true)
-            - s.downside_gearing
-                * sm.price_knock_out_barrier(s.accumulator_strike, be, is_up, false);
-    }
+    let (guar, total) = prepared.guaranteed_and_total(s.accumulator_strike);
     let mut unbar = guar;
     for &t in s.fixing_times.iter().skip(s.guaranteed_fixings) {
-        unbar += crate::garman_kohlhagen_price(
-            s.spot,
-            s.accumulator_strike,
-            s.volatility,
-            t,
-            s.domestic_rate,
-            s.foreign_rate,
-            true,
-        ) - s.downside_gearing
-            * crate::garman_kohlhagen_price(
-                s.spot,
-                s.accumulator_strike,
-                s.volatility,
-                t,
-                s.domestic_rate,
-                s.foreign_rate,
-                false,
-            );
+        unbar += prepared.unbarriered_fixing(s.accumulator_strike, t);
     }
     let ko = total - guar;
     let put = crate::garman_kohlhagen_price(
@@ -362,7 +307,7 @@ pub fn evaluate_wystup_fx_accumulator_and_dcd<T: Real>(
     let pickup =
         (s.domestic_rate * s.dcd_tenor).exp() / s.dcd_tenor.max_val(T::from_f64(1e-12)) * prem;
     WystupFxStructuredProductReport {
-        bgk_shifted_barrier: be,
+        bgk_shifted_barrier: prepared.barrier,
         guaranteed_period_npv: guar,
         ko_protected_strip_npv: ko,
         total_accumulator_npv: total,
@@ -570,14 +515,12 @@ pub fn price_fx_accumulator_mc_ad<T: Real>(
     let eps_sq = eps * eps;
     let base_drift = spec.r_dom - spec.r_for - spec.vol * spec.vol * 0.5;
     let omega = if spec.is_accumulator { 1.0 } else { -1.0 };
-    let mut dt_vec = vec![0.0; spec.fixing_times.len()];
     let mut sqrt_dt_vec = vec![0.0; spec.fixing_times.len()];
     let mut drift_dt_vec = vec![T::zero(); spec.fixing_times.len()];
     let mut df_vec = vec![T::zero(); spec.fixing_times.len()];
     let mut prev_t = 0.0;
     for (m, &t) in spec.fixing_times.iter().enumerate() {
         let dt = (t - prev_t).max(1e-8);
-        dt_vec[m] = dt;
         sqrt_dt_vec[m] = dt.sqrt();
         drift_dt_vec[m] = base_drift * dt;
         df_vec[m] = (-spec.r_dom * t).exp();
@@ -662,13 +605,18 @@ pub fn try_evaluate_wystup_fx_accumulator_and_dcd<T: Real>(
     {
         return Err(crate::FxError::InvalidQuote);
     }
-    let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
-    let result = (|| {
+    ql_ad::TapeScope::rollback_on_err(|| {
         let report = evaluate_wystup_fx_accumulator_and_dcd(s);
         if [
-            report.fair_zero_cost_accumulator_strike,
+            report.bgk_shifted_barrier,
+            report.guaranteed_period_npv,
+            report.ko_protected_strip_npv,
             report.total_accumulator_npv,
+            report.unbarriered_strip_npv,
+            report.fair_zero_cost_accumulator_strike,
+            report.dcd_embedded_put_premium_pct,
             report.dcd_enhanced_yield_rate,
+            report.dcd_yield_pickup_bps,
         ]
         .iter()
         .any(|x| !x.all_lanes_finite())
@@ -676,9 +624,5 @@ pub fn try_evaluate_wystup_fx_accumulator_and_dcd<T: Real>(
             return Err(crate::FxError::InvalidQuote);
         }
         Ok(report)
-    })();
-    if let Some((len, mark)) = saved.filter(|_| result.is_err()) {
-        ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-    }
-    result
+    })
 }

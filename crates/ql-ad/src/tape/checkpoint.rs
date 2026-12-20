@@ -205,7 +205,7 @@ pub(super) use impl_indexed_slot;
 pub(super) struct QuarantineRing<const QCAP: usize> {
     addr_table: [u32; ADDR_TABLE_CAP],
     id_table: [u32; ADDR_TABLE_CAP],
-    quarantine: [(u32, u32, u64); QCAP],
+    quarantine: [(u32, u32, u64, usize); QCAP],
     next_gen: u64,
     quarantine_pos: usize,
 }
@@ -214,7 +214,7 @@ impl<const QCAP: usize> QuarantineRing<QCAP> {
     pub(super) const NEW: Self = Self {
         addr_table: [0; ADDR_TABLE_CAP],
         id_table: [0; ADDR_TABLE_CAP],
-        quarantine: [(0, 0, 0); QCAP],
+        quarantine: [(0, 0, 0, 0); QCAP],
         next_gen: 0,
         quarantine_pos: 0,
     };
@@ -241,6 +241,27 @@ impl<const QCAP: usize> QuarantineRing<QCAP> {
             id = slot.addr_next();
         }
         None
+    }
+
+    // A public Vec move can free an address before the active tape next
+    // synchronizes. A foreign tape may already own the address by then.
+    pub(super) fn previous_owner<S: IndexedSlot, const N: usize>(
+        &self,
+        slots: &TwoTierSlab<S, N>,
+        tape_id: u32,
+        address: usize,
+    ) -> Option<u32> {
+        self.find(slots, address)
+            .filter(|&id| slots.get(id).tape_id() == tape_id)
+            .or_else(|| {
+                self.id_chain(slots, tape_id).find(|&id| {
+                    let generation = slots.get(id).detach_gen();
+                    generation != 0
+                        && self
+                            .quarantine
+                            .contains(&(id, tape_id, generation, address))
+                })
+            })
     }
 
     pub(super) fn id_chain<'a, S: IndexedSlot, const N: usize>(
@@ -340,7 +361,8 @@ impl<const QCAP: usize> QuarantineRing<QCAP> {
             self.next_gen = 1;
         }
         let generation = self.next_gen;
-        if slots.get(id).address() != 0 {
+        let address = slots.get(id).address();
+        if address != 0 {
             self.remove_address(slots, id);
         }
         let tape_id = {
@@ -349,8 +371,8 @@ impl<const QCAP: usize> QuarantineRing<QCAP> {
             *slot.detach_gen_mut() = generation;
             slot.tape_id()
         };
-        let (ev_id, ev_tape_id, ev_gen) = self.quarantine[self.quarantine_pos];
-        self.quarantine[self.quarantine_pos] = (id, tape_id, generation);
+        let (ev_id, ev_tape_id, ev_gen, _) = self.quarantine[self.quarantine_pos];
+        self.quarantine[self.quarantine_pos] = (id, tape_id, generation, address);
         self.quarantine_pos = (self.quarantine_pos + 1) % QCAP;
         // A ticket may outlive clear() and a same-tape-ID clone's recycled slot.
         (ev_id != 0
@@ -669,6 +691,21 @@ impl CheckpointTable {
         }
     }
 
+    pub(super) fn relocate_active(
+        &mut self,
+        tape_id: u32,
+        previous: Option<usize>,
+        address: usize,
+    ) {
+        if let Some(old) = previous
+            && let Some(id) = self.index.previous_owner(&self.slots, tape_id, old)
+        {
+            self.relocate_slot(id, address);
+        } else {
+            self.clear_address_for(tape_id, address);
+        }
+    }
+
     pub(super) fn rewind(
         &mut self,
         tape_id: u32,
@@ -897,23 +934,17 @@ impl CheckpointTable {
         self.release(id);
     }
 
-    pub(super) fn restore_snapshot(
-        &mut self,
-        id: u32,
-        tape_id: u32,
-        address: usize,
-        has_alloc: bool,
-    ) {
-        self.clear(tape_id, address, has_alloc);
-        if has_alloc {
+    pub(super) fn restore_snapshot(&mut self, saved: Option<u32>, tape_id: u32, address: usize) {
+        if let Some(id) = saved {
             self.clear_address_for(tape_id, address);
-            self.slots.get_mut(id).tape_id = tape_id;
-            self.slots.get_mut(id).address = address;
-            self.slots.get_mut(id).detach_gen = 0;
+            let slot = self.slots.get_mut(id);
+            slot.tape_id = tape_id;
+            slot.address = address;
+            slot.detach_gen = 0;
             self.index.insert_address(&mut self.slots, id);
             self.index.insert_id(&mut self.slots, id);
         } else {
-            self.release(id);
+            self.clear(tape_id, address, true);
         }
     }
 }

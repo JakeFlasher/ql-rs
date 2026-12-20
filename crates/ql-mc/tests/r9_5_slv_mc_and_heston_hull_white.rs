@@ -5,6 +5,7 @@ use ql_models::{
     ConstantLocalVolSurface, DatedAnalyticHestonHullWhite, HestonParams, HullWhiteShortRateVol,
 };
 use ql_time::{Date, DayCounter};
+use std::cell::RefCell;
 use std::sync::Arc;
 
 #[test]
@@ -51,6 +52,53 @@ fn heston_slv_mc_stationary_and_stochastic_calibration_match_cpp_quantlib_156c70
         cfg_det,
     )
     .unwrap();
+
+    // The odd path set is the exact prefix of the next even run.
+    let paths = |n| {
+        let draws = RefCell::new(Vec::new());
+        let price = slv_det
+            .price_path_dependent(&[1.0], n, 42, |path| {
+                let pay = (path[0] - 100.0).max(0.0);
+                draws.borrow_mut().push(pay);
+                pay
+            })
+            .unwrap();
+        (price, draws.into_inner())
+    };
+    let (_, reference) = paths(6);
+    for n in [3, 5] {
+        let (price, draws) = paths(n);
+        assert_eq!(draws, reference[..n]);
+        let expected = draws.iter().sum::<f64>() * r_curve.discount_factor(1.0) / n as f64;
+        assert!((price.0 - expected).abs() < 1e-12);
+        assert_eq!(
+            price,
+            slv_det.price_european(100., 1., true, n, 42).unwrap()
+        );
+        let barrier = SlvMcBarrierSpec {
+            barrier_type: SlvBarrierType::DownAndOut,
+            barrier: 1e-10,
+            rebate: 0.,
+            strike: 100.,
+            is_call: true,
+            continuous_bridge: false,
+        };
+        let double = SlvMcDoubleBarrierSpec {
+            lower_barrier: barrier.barrier,
+            upper_barrier: 1e10,
+            rebate: 0.,
+            strike: 100.,
+            is_call: true,
+            is_knock_out: true,
+        };
+        for result in [
+            slv_det.price_barrier(&barrier, 1., n, 42),
+            slv_det.price_double_barrier(&double, 1., n, 42),
+        ] {
+            let (pv, se) = result.unwrap();
+            assert!((pv - expected).abs() < 1e-12 && (se - price.1).abs() < 1e-12);
+        }
+    }
 
     for &t in &[0.0, 0.2, 0.5, 1.0] {
         let expected = (0.20 + 0.20 * t) / 0.20;
@@ -272,6 +320,81 @@ fn heston_slv_mc_on_andreasen_huge_surface_and_barrier_in_out_parity() {
 }
 
 #[test]
+fn mc_heston_hull_white_uses_the_integrated_variance_for_both_stock_shocks() {
+    let today = Date::from_ymd(2026, 1, 1).unwrap();
+    let flat = FlatForwardCurve::new(today, 0.);
+    let maturity = today.add_days(365);
+    let mut mc = McHestonHullWhiteEngine::new(
+        today,
+        DayCounter::Act365Fixed,
+        HestonParams {
+            v0: 0.36,
+            theta: 0.01,
+            kappa: 4.,
+            sigma_v: 0.,
+            rho: -0.5,
+        },
+        0.3,
+        HullWhiteShortRateVol::constant(0.),
+        HestonHullWhiteCorrelations::with_zero_vr(-0.5, 0.),
+        1,
+        5,
+        42,
+    )
+    .with_control_variate(false);
+    let rng = PhiloxRng::new(mc.seed);
+    let integrated = 0.01 + 0.35 * (1. - (-4.0_f64).exp()) / 4.;
+    for sigma_v in [0., 1e-13, 1e-12, 1e-10] {
+        mc.heston.sigma_v = sigma_v;
+        let draws = RefCell::new(Vec::new());
+        let estimate = mc
+            .price_path_dependent_dated(100., &[maturity], &flat, &flat, |obs| {
+                draws.borrow_mut().push(obs[0].1);
+                (obs[0].1 - 100.).max(0.)
+            })
+            .unwrap();
+        for (p, spot) in draws.into_inner().into_iter().enumerate() {
+            let id = (p / 2) as u64;
+            let sign = if p % 2 == 0 { 1. } else { -1. };
+            let z = -0.5 * rng.normal4(id, 0)[0] + 0.75_f64.sqrt() * rng.normal4(id, 1)[0];
+            let expected = 100. * (sign * z * integrated.sqrt() - 0.5 * integrated).exp();
+            assert!(
+                (spot - expected).abs() < 1e-7,
+                "{sigma_v} {spot} {expected}"
+            );
+        }
+        let plain = mc
+            .price_european_dated(100., 100., maturity, &flat, &flat, true)
+            .unwrap();
+        assert_eq!(estimate, (plain.price, plain.standard_error));
+    }
+
+    mc.heston = HestonParams {
+        v0: 0.01,
+        kappa: 1.,
+        theta: 0.5,
+        sigma_v: 1.,
+        rho: 0.99,
+    };
+    mc.correlations = HestonHullWhiteCorrelations::with_zero_vr(0.99, 0.);
+    let expiry = today.add_days(3650);
+    for rho in [0.99, f64::NAN] {
+        mc.heston.rho = rho;
+        let vanilla = mc.price_european_dated(100., 100., expiry, &flat, &flat, true);
+        let path = mc.price_path_dependent_dated(100., &[expiry], &flat, &flat, |_| {
+            panic!("invalid states must not reach the payoff")
+        });
+        for err in [vanilla.unwrap_err(), path.unwrap_err()] {
+            if rho.is_nan() {
+                assert!(matches!(err, McHestonHullWhiteError::InvalidInput(_)));
+            } else {
+                assert!(matches!(err, McHestonHullWhiteError::Numerical(_)));
+            }
+        }
+    }
+}
+
+#[test]
 fn mc_heston_hull_white_dated_curves_3x3_corr_and_control_variate() {
     let dc = DayCounter::Act365Fixed;
     let today = Date::from_ymd(2012, 7, 15).unwrap();
@@ -384,6 +507,60 @@ fn mc_heston_hull_white_dated_curves_3x3_corr_and_control_variate() {
     let rep_corr = mc_corr
         .price_european_dated(100.0, 100.0, mat_5y, &r_disc, &q_disc, true)
         .unwrap();
+    // The singleton carries one raw path's weight and does not refit the control.
+    let terminal = |mc: &McHestonHullWhiteEngine, n| {
+        let mut engine = mc.clone();
+        engine.n_paths = n;
+        let draws = RefCell::new(Vec::new());
+        let result = engine
+            .price_path_dependent_dated(100., &[mat_5y], &r_disc, &q_disc, |obs| {
+                let payoff = (obs[0].1 - 100.).max(0.) * obs[0].3;
+                draws.borrow_mut().push(payoff);
+                payoff
+            })
+            .unwrap();
+        assert_eq!(draws.borrow().len(), n);
+        (result, draws.into_inner())
+    };
+    let european = |n, control| {
+        let mut engine = mc_corr.clone().with_control_variate(control);
+        engine.n_paths = n;
+        engine.price_european_dated(100., 100., mat_5y, &r_disc, &q_disc, true)
+    };
+    let mut uncorrelated = mc_corr.clone();
+    uncorrelated.correlations = mc_unc.correlations;
+    let (_, ys) = terminal(&uncorrelated, 8);
+    let (_, xs) = terminal(&mc_corr, 8);
+    for n in [3, 5, 7] {
+        let (path, draws) = terminal(&mc_corr, n);
+        assert_eq!(draws, xs[..n]);
+        let plain = european(n, false).unwrap();
+        assert_eq!(path, (plain.price, plain.standard_error));
+        let fitted = european(n, true).unwrap();
+        let beta = european(n - 1, true).unwrap().control_variate_beta;
+        assert_eq!(fitted.control_variate_beta, beta);
+        let target = fitted.control_variate_analytic.unwrap();
+        let mut residuals = sample_moments::AntitheticStats::new(true);
+        for i in 0..n {
+            residuals.push(xs[i] - beta * (ys[i] - target)).unwrap();
+        }
+        let (mean, se) = residuals.finish().unwrap();
+        assert!((fitted.price - mean.max(0.)).abs() < 1e-12);
+        assert!((fitted.standard_error - se).abs() < 1e-12);
+    }
+    for control in [true, false] {
+        assert!(matches!(
+            european(usize::MAX, control),
+            Err(McHestonHullWhiteError::InvalidInput(_))
+        ));
+    }
+    let mut oversized = mc_corr.clone();
+    oversized.n_steps = usize::MAX;
+    assert!(matches!(
+        oversized.price_european_dated(100., 100., mat_5y, &r_disc, &q_disc, true),
+        Err(McHestonHullWhiteError::InvalidInput(_))
+    ));
+
     let an_h1hw =
         DatedAnalyticHestonHullWhite::with_hw_vol(today, dc.clone(), hp, 0.03, pw_vol, 0.45)
             .price_dated(100.0, 100.0, mat_5y, &r_disc, &q_disc, true);

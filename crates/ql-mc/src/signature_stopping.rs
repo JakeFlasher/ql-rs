@@ -9,10 +9,12 @@
 //! Cholesky generators for fractional Brownian motion and rough Bergomi, and
 //! `Real`-generic Envelope/Danskin sensitivities.
 
-use crate::PhiloxRng;
+use crate::{
+    MonteCarloMoments, PhiloxRng, SampleError, paths::PayoffSum, sample_moments::AntitheticStats,
+};
 use core::fmt;
 use nalgebra::{DMatrix, DVector};
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff};
 
 /// Maximum supported signature and log-signature truncation level.
 pub const MAX_SIGNATURE_LEVEL: usize = 16;
@@ -229,7 +231,11 @@ pub fn step_signature(
             context: "step_signature increment",
         });
     }
-    step_signature_unchecked(sig, increment, channels, level, &offsets);
+    // Keep the last valid prefix available if the next tensor overflows.
+    let mut next = sig.to_vec();
+    step_signature_unchecked(&mut next, increment, channels, level, &offsets);
+    check_signature_values(&next, "signature update")?;
+    sig.copy_from_slice(&next);
     Ok(())
 }
 
@@ -347,8 +353,11 @@ pub fn tensor_product_truncated(
             context: "tensor_product_truncated rhs",
         });
     }
+    check_signature_values(a, "tensor product input")?;
+    check_signature_values(b, "tensor product input")?;
     let mut out = vec![0.0; dim];
     tensor_product_into(a, b, level, &offsets, &mut out);
+    check_signature_values(&out, "tensor product")?;
     Ok(out)
 }
 
@@ -392,7 +401,7 @@ pub fn tensor_exp_truncated(
             context: "tensor_exp_truncated input",
         });
     }
-    if x[0].abs() > 1e-12 {
+    if !x[0].is_finite() || x[0].abs() > 1e-12 {
         return Err(SignatureStoppingError::InvalidInput(
             "tensor_exp_truncated requires scalar level-0 component to be 0".into(),
         ));
@@ -408,6 +417,7 @@ pub fn tensor_exp_truncated(
             acc[i] = prod[i] * inv_k;
         }
     }
+    check_signature_values(&acc, "tensor exponential")?;
     Ok(acc)
 }
 
@@ -436,6 +446,7 @@ pub fn tensor_log_truncated(
     let mut prod = vec![0.0; dim];
     let mut out = vec![0.0; dim];
     tensor_log_into(sig, level, &offsets, &mut x, &mut prod, &mut out);
+    check_signature_values(&out, "tensor logarithm")?;
     Ok(out)
 }
 
@@ -475,46 +486,64 @@ pub fn compute_path_signatures(
     augmented_path: &[Vec<f64>],
     level: usize,
 ) -> Result<Vec<Vec<f64>>, SignatureStoppingError> {
-    if augmented_path.is_empty() {
+    compute_path_signatures_real(augmented_path, level)
+}
+
+fn check_signature_values<T: Real>(
+    values: &[T],
+    context: &str,
+) -> Result<(), SignatureStoppingError> {
+    if values.iter().any(|v| !v.all_lanes_finite()) {
+        return Err(SignatureStoppingError::InvalidInput(format!(
+            "non-finite value in {context}"
+        )));
+    }
+    Ok(())
+}
+
+/// Compute every prefix signature of a path with differentiable coordinates.
+/// Non-finite increments or signatures roll back any recorded tape operations.
+pub fn compute_path_signatures_real<T: Real>(
+    augmented_path: &[impl AsRef<[T]>],
+    level: usize,
+) -> Result<Vec<Vec<T>>, SignatureStoppingError> {
+    let Some(initial) = augmented_path.first() else {
         return Err(SignatureStoppingError::InvalidInput(
             "augmented_path must contain at least one point".into(),
         ));
-    }
-    let channels = augmented_path[0].len();
+    };
+    let channels = initial.as_ref().len();
     let (offsets, dim) = level_offsets(channels, level)?;
-    if augmented_path[0].iter().any(|v| !v.is_finite()) {
-        return Err(SignatureStoppingError::InvalidInput(
-            "non-finite value in initial path state".into(),
-        ));
-    }
-    let mut out = Vec::with_capacity(augmented_path.len());
-    let mut sig = vec![0.0; dim];
-    sig[0] = 1.0;
-    out.push(sig.clone());
-    let mut dx = vec![0.0; channels];
-    for k in 0..(augmented_path.len() - 1) {
-        let next = &augmented_path[k + 1];
-        if next.len() != channels {
+    for point in augmented_path {
+        let row = point.as_ref();
+        if row.len() != channels {
             return Err(SignatureStoppingError::DimensionMismatch {
                 expected: channels,
-                actual: next.len(),
+                actual: row.len(),
                 context: "augmented_path channel length",
             });
         }
-        let prev = &augmented_path[k];
-        for c_idx in 0..channels {
-            let v = next[c_idx];
-            if !v.is_finite() {
-                return Err(SignatureStoppingError::InvalidInput(
-                    "non-finite value in augmented_path".into(),
-                ));
-            }
-            dx[c_idx] = v - prev[c_idx];
-        }
-        step_signature_unchecked(&mut sig, &dx, channels, level, &offsets);
-        out.push(sig.clone());
+        check_signature_values(row, "augmented_path")?;
     }
-    Ok(out)
+
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let mut out = Vec::with_capacity(augmented_path.len());
+        let mut sig = vec![T::zero(); dim];
+        sig[0] = T::one();
+        out.push(sig.clone());
+        let mut dx = vec![T::zero(); channels];
+        for points in augmented_path.windows(2) {
+            let (prev, next) = (points[0].as_ref(), points[1].as_ref());
+            for i in 0..channels {
+                dx[i] = next[i] - prev[i];
+            }
+            check_signature_values(&dx, "path increment")?;
+            step_signature_unchecked(&mut sig, &dx, channels, level, &offsets);
+            check_signature_values(&sig, "path signature")?;
+            out.push(sig.clone());
+        }
+        Ok(out)
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -743,6 +772,11 @@ impl LyndonBasis {
 
     /// Extract canonical Lyndon Lie-bracket coordinates from a truncated signature $S^{\le N}$.
     pub fn extract(&self, sig: &[f64]) -> Result<Vec<f64>, SignatureStoppingError> {
+        self.extract_real(sig)
+    }
+
+    /// Project a differentiable signature onto this basis using the sparse triangular solve.
+    pub fn extract_real<T: Real>(&self, sig: &[T]) -> Result<Vec<T>, SignatureStoppingError> {
         let full_dim = self.offsets[self.level + 1];
         if sig.len() != full_dim {
             return Err(SignatureStoppingError::DimensionMismatch {
@@ -751,18 +785,23 @@ impl LyndonBasis {
                 context: "LyndonBasis::extract signature buffer",
             });
         }
-        if !sig[0].is_finite() || (sig[0] - 1.0).abs() > 1e-7 {
+        check_signature_values(sig, "Lyndon input signature")?;
+        if (sig[0].val() - 1.0).abs() > 1e-7 {
             return Err(SignatureStoppingError::InvalidInput(format!(
                 "LyndonBasis::extract requires S_0 == 1, got {}",
-                sig[0]
+                sig[0].val()
             )));
         }
-        let mut x = vec![0.0; full_dim];
-        let mut prod = vec![0.0; full_dim];
-        let mut log_t = vec![0.0; full_dim];
-        let mut out = vec![0.0; self.total_dim];
-        self.extract_into(sig, &mut x, &mut prod, &mut log_t, &mut out);
-        Ok(out)
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let mut x = vec![T::zero(); full_dim];
+            let mut prod = vec![T::zero(); full_dim];
+            let mut log_t = vec![T::zero(); full_dim];
+            let mut out = vec![T::zero(); self.total_dim];
+            self.extract_into(sig, &mut x, &mut prod, &mut log_t, &mut out);
+            check_signature_values(&log_t, "tensor logarithm")?;
+            check_signature_values(&out, "Lyndon coordinates")?;
+            Ok(out)
+        })
     }
 
     /// Reconstruct the full Lie-algebra tensor $\sum_{w \in \mathcal{L}_{\le N}} \lambda_w b_w \in T^{\le N}(\mathbb{R}^c)$
@@ -807,6 +846,21 @@ pub fn extract_log_signature_lyndon(
     basis.extract(sig)
 }
 
+fn time_span(times: &[f64]) -> Result<f64, SignatureStoppingError> {
+    if times.len() < 2 || !times.windows(2).all(|t| t[0] < t[1]) {
+        return Err(SignatureStoppingError::InvalidInput(
+            "expected at least two strictly increasing times".into(),
+        ));
+    }
+    let span = times[times.len() - 1] - times[0];
+    if !span.is_finite() {
+        return Err(SignatureStoppingError::InvalidInput(
+            "non-finite time span".into(),
+        ));
+    }
+    Ok(span)
+}
+
 /// Lift a raw state trajectory $X_{t_0}, \dots, X_{t_L} \in \mathbb{R}^d$ and intrinsic payoffs
 /// $g_{t_0}, \dots, g_{t_L}$ to an augmented path $\widehat{X}_{t_0}, \dots, \widehat{X}_{t_L} \in \mathbb{R}^c$.
 pub fn augment_trajectory(
@@ -815,11 +869,7 @@ pub fn augment_trajectory(
     intrinsic_payoffs: &[f64],
     mode: StateAugmentationMode,
 ) -> Result<Vec<Vec<f64>>, SignatureStoppingError> {
-    if times.len() < 2 {
-        return Err(SignatureStoppingError::InvalidInput(
-            "augment_trajectory requires at least 2 time points".into(),
-        ));
-    }
+    let span = time_span(times)?;
     if path_states.len() != times.len() {
         return Err(SignatureStoppingError::DimensionMismatch {
             expected: times.len(),
@@ -841,7 +891,6 @@ pub fn augment_trajectory(
         ));
     }
     let t0 = times[0];
-    let span = (times[times.len() - 1] - t0).max(1e-12);
     let c = mode.augmented_channels(state_dim);
     let mut out = Vec::with_capacity(times.len());
     for (k, &tk) in times.iter().enumerate() {
@@ -868,6 +917,7 @@ pub fn augment_trajectory(
                 row.push(1.0 - 2.0 * u + 0.5 * u * u);
             }
         }
+        check_signature_values(&row, "augmented trajectory")?;
         out.push(row);
     }
     Ok(out)
@@ -890,17 +940,7 @@ pub struct NonMarkovianPathBatch {
 impl NonMarkovianPathBatch {
     /// Validate internal dimensions and finiteness of the path batch.
     pub fn validate(&self) -> Result<(usize, usize, usize, usize), SignatureStoppingError> {
-        if self.times.len() < 2 {
-            return Err(SignatureStoppingError::InvalidInput(
-                "NonMarkovianPathBatch requires at least 2 grid times (n_steps >= 1)".into(),
-            ));
-        }
-        if !self.times.iter().all(|t| t.is_finite()) || !self.times.windows(2).all(|w| w[1] > w[0])
-        {
-            return Err(SignatureStoppingError::InvalidInput(
-                "NonMarkovianPathBatch times must be finite and strictly increasing".into(),
-            ));
-        }
+        time_span(&self.times)?;
         let n_paths = self.states.len();
         if n_paths == 0 {
             return Err(SignatureStoppingError::InvalidInput(
@@ -991,12 +1031,13 @@ fn lower_cholesky_psd(cov: &DMatrix<f64>) -> Result<DMatrix<f64>, SignatureStopp
         for k in 0..i {
             sum_diag -= l[(i, k)] * l[(i, k)];
         }
-        if !sum_diag.is_finite() || sum_diag < -1e-9 {
+        let variance = cov[(i, i)].abs().min(1.0);
+        if !sum_diag.is_finite() || sum_diag < -1e-9 * variance {
             return Err(SignatureStoppingError::InvalidInput(format!(
                 "covariance matrix not positive semi-definite at row {i}: pivot={sum_diag}"
             )));
         }
-        if sum_diag <= 1e-15 {
+        if sum_diag <= 1e-15 * variance {
             continue;
         }
         let diag = sum_diag.sqrt();
@@ -1013,9 +1054,37 @@ fn lower_cholesky_psd(cov: &DMatrix<f64>) -> Result<DMatrix<f64>, SignatureStopp
     Ok(l)
 }
 
-fn uniform_time_grid(maturity: f64, n_steps: usize) -> (f64, Vec<f64>) {
+fn covariance_dimension(n_steps: usize, factors: usize) -> Result<usize, SignatureStoppingError> {
+    n_steps
+        .checked_mul(factors)
+        .filter(|&n| n <= (isize::MAX as usize / size_of::<f64>()).isqrt())
+        .ok_or_else(|| {
+            SignatureStoppingError::InvalidInput("covariance matrix size overflow".into())
+        })
+}
+
+fn uniform_time_grid(
+    maturity: f64,
+    n_steps: usize,
+    n_paths: usize,
+) -> Result<(f64, Vec<f64>), SignatureStoppingError> {
+    // Philox uses a u32 step counter. Each path holds a vector per observation.
+    if n_paths == 0
+        || n_steps == 0
+        || !maturity.is_finite()
+        || maturity <= 0.0
+        || u32::try_from(n_steps - 1).is_err()
+        || n_steps
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(n_paths))
+            .is_none_or(|n| n > isize::MAX as usize / size_of::<Vec<f64>>())
+    {
+        return Err(SignatureStoppingError::InvalidInput(
+            "invalid path grid dimensions or maturity".into(),
+        ));
+    }
     let dt = maturity / (n_steps as f64);
-    let times = (0..=n_steps)
+    let times: Vec<_> = (0..=n_steps)
         .map(|k| {
             if k == n_steps {
                 maturity
@@ -1024,7 +1093,8 @@ fn uniform_time_grid(maturity: f64, n_steps: usize) -> (f64, Vec<f64>) {
             }
         })
         .collect();
-    (dt, times)
+    time_span(&times)?;
+    Ok((dt, times))
 }
 
 #[inline]
@@ -1060,16 +1130,12 @@ pub fn simulate_fbm_cholesky(
     if !hurst.is_finite() || hurst <= 0.0 || hurst >= 1.0 {
         return Err(SignatureStoppingError::InvalidHurstExponent(hurst));
     }
-    if n_steps == 0 || !maturity.is_finite() || maturity <= 0.0 || n_paths == 0 {
-        return Err(SignatureStoppingError::InvalidInput(
-            "simulate_fbm_cholesky requires n_steps >= 1, maturity > 0, and n_paths >= 1".into(),
-        ));
-    }
-    let (dt, times) = uniform_time_grid(maturity, n_steps);
+    let dim = covariance_dimension(n_steps, 1)?;
+    let (dt, times) = uniform_time_grid(maturity, n_steps, n_paths)?;
+    let mut cov = DMatrix::zeros(dim, dim);
     let sqrt_dt = dt.sqrt();
 
     let two_h = 2.0 * hurst;
-    let mut cov = DMatrix::<f64>::zeros(n_steps, n_steps);
     for i in 0..n_steps {
         let ti = times[i + 1];
         let ti_2h = ti.powf(two_h);
@@ -1103,6 +1169,7 @@ pub fn simulate_fbm_cholesky(
             for (u, &zu) in z_vec.iter().enumerate().take(n + 1) {
                 b_val += chol[(n, u)] * zu;
             }
+            check_signature_values(&[b_val], "fractional Brownian path")?;
             p_states.push(vec![b_val]);
         }
         states.push(p_states);
@@ -1221,21 +1288,17 @@ pub fn simulate_rough_bergomi(
         || !rho.is_finite()
         || !(-1.0..=1.0).contains(&rho)
         || !rate.is_finite()
-        || n_steps == 0
-        || !maturity.is_finite()
-        || maturity <= 0.0
-        || n_paths == 0
     {
         return Err(SignatureStoppingError::InvalidInput(
             "invalid rough Bergomi parameters".into(),
         ));
     }
 
-    let (dt, times) = uniform_time_grid(maturity, n_steps);
+    let dim = covariance_dimension(n_steps, 2)?;
+    let (dt, times) = uniform_time_grid(maturity, n_steps, n_paths)?;
+    let mut cov = DMatrix::zeros(dim, dim);
     let sqrt_dt = dt.sqrt();
 
-    let dim = 2 * n_steps;
-    let mut cov = DMatrix::<f64>::zeros(dim, dim);
     let alpha = hurst + 0.5;
     let cross_prefactor = rho * (2.0 * hurst).sqrt() / alpha;
 
@@ -1304,7 +1367,9 @@ pub fn simulate_rough_bergomi(
             let t_next = times[u + 1];
             let v_next = v0 * (eta * w_tilde - 0.5 * eta * eta * t_next.powf(two_h)).exp();
             v_curr = v_next;
-            p_states.push(vec![log_s.exp(), v_next]);
+            let state = vec![log_s.exp(), v_next];
+            check_signature_values(&state, "rough Bergomi path")?;
+            p_states.push(state);
         }
         states.push(p_states);
         brownian_increments.push(p_inc);
@@ -1337,16 +1402,12 @@ pub fn simulate_gbm_batch(
         || vol < 0.0
         || !rate.is_finite()
         || !div.is_finite()
-        || n_steps == 0
-        || !maturity.is_finite()
-        || maturity <= 0.0
-        || n_paths == 0
     {
         return Err(SignatureStoppingError::InvalidInput(
             "invalid geometric Brownian motion parameters".into(),
         ));
     }
-    let (dt, times) = uniform_time_grid(maturity, n_steps);
+    let (dt, times) = uniform_time_grid(maturity, n_steps, n_paths)?;
     let sqrt_dt = dt.sqrt();
     let drift_dt = (rate - div - 0.5 * vol * vol) * dt;
     let rng = PhiloxRng::new(seed);
@@ -1363,6 +1424,7 @@ pub fn simulate_gbm_batch(
             let z = rng.normal4(base_idx, u as u32)[0] * sign;
             let dw = sqrt_dt * z;
             s *= (drift_dt + vol * dw).exp();
+            check_signature_values(&[s], "geometric Brownian path")?;
             p_inc.push(vec![dw]);
             p_states.push(vec![s]);
         }
@@ -1440,44 +1502,55 @@ struct AugmentationScaler {
     payoff_scale: f64,
 }
 
+// Keep the ordinary reduction order. Only rescale if the intermediate sum overflows.
+fn mean(values: impl ExactSizeIterator<Item = f64> + Clone) -> f64 {
+    let count = values.len() as f64;
+    let sum = values.clone().sum::<f64>();
+    if sum.is_finite() {
+        return sum / count;
+    }
+    let scale = values.clone().map(f64::abs).fold(0.0, f64::max);
+    (values.map(|v| v / scale).sum::<f64>() / count) * scale
+}
+
+fn rms(
+    values: impl Iterator<Item = f64> + Clone,
+    count: usize,
+) -> Result<f64, SignatureStoppingError> {
+    let sum = values.clone().map(|x| x * x).sum::<f64>();
+    let norm = if sum.is_finite() {
+        (sum / count as f64).sqrt()
+    } else {
+        let scale = values.clone().map(f64::abs).fold(0.0, f64::max);
+        let squares = values.map(|x| (x / scale).powi(2)).sum::<f64>();
+        scale * (squares / count as f64).sqrt()
+    };
+    check_signature_values(&[norm], "signature normalization")?;
+    Ok(norm)
+}
+
 impl AugmentationScaler {
-    fn fit(states: &[Vec<Vec<f64>>], intrinsic_payoffs: &[Vec<f64>]) -> Self {
-        let n_paths = states.len();
-        let n_points = states[0].len();
+    fn fit(
+        states: &[Vec<Vec<f64>>],
+        intrinsic_payoffs: &[Vec<f64>],
+    ) -> Result<Self, SignatureStoppingError> {
+        let count = states.len() * states[0].len();
         let state_dim = states[0][0].len();
-        let count = (n_paths * n_points).max(1) as f64;
-        let mut state_center = vec![0.0; state_dim];
-        for p_states in states {
-            for d in 0..state_dim {
-                state_center[d] += p_states[0][d];
-            }
+        let mut state_center = Vec::with_capacity(state_dim);
+        let mut state_scale = Vec::with_capacity(state_dim);
+        let scale = |rms: f64| if rms > 1e-8 { rms } else { 1.0 };
+        for d in 0..state_dim {
+            let center = mean(states.iter().map(|path| path[0][d]));
+            let values = states.iter().flatten().map(|x| x[d] - center);
+            state_center.push(center);
+            state_scale.push(scale(rms(values, count)?));
         }
-        for c in &mut state_center {
-            *c /= n_paths.max(1) as f64;
-        }
-        let mut state_scale = vec![0.0; state_dim];
-        let mut payoff_sq = 0.0;
-        for (p, p_states) in states.iter().enumerate() {
-            for (k, st) in p_states.iter().enumerate() {
-                for d in 0..state_dim {
-                    let diff = st[d] - state_center[d];
-                    state_scale[d] += diff * diff;
-                }
-                let z = intrinsic_payoffs[p][k];
-                payoff_sq += z * z;
-            }
-        }
-        for s in &mut state_scale {
-            let rms = (*s / count).sqrt();
-            *s = if rms > 1e-8 { rms } else { 1.0 };
-        }
-        let payoff_rms = (payoff_sq / count).sqrt();
-        let payoff_scale = if payoff_rms > 1e-8 { payoff_rms } else { 1.0 };
-        Self {
+        let payoff_scale = scale(rms(intrinsic_payoffs.iter().flatten().copied(), count)?);
+        Ok(Self {
             state_center,
             state_scale,
             payoff_scale,
-        }
+        })
     }
 
     #[inline]
@@ -1566,9 +1639,9 @@ impl SignatureBasisSetup {
             evaluate_payoff_tables(train_paths, discount_rate, intrinsic_payoff)?;
         let (eval_raw, eval_disc) =
             evaluate_payoff_tables(eval_paths, discount_rate, intrinsic_payoff)?;
-        let scaler = AugmentationScaler::fit(&train_paths.states, &train_raw);
-        let train_feats = compute_batch_features(train_paths, &train_raw, &scaler, &self);
-        let eval_feats = compute_batch_features(eval_paths, &eval_raw, &scaler, &self);
+        let scaler = AugmentationScaler::fit(&train_paths.states, &train_raw)?;
+        let train_feats = compute_batch_features(train_paths, &train_raw, &scaler, &self)?;
+        let eval_feats = compute_batch_features(eval_paths, &eval_raw, &scaler, &self)?;
         Ok(PreparedFeatureData {
             basis: self,
             scaler,
@@ -1672,37 +1745,28 @@ fn compute_batch_features(
     intrinsic_payoffs: &[Vec<f64>],
     scaler: &AugmentationScaler,
     basis: &SignatureBasisSetup,
-) -> BatchFeatureGrid {
-    let n_paths = batch.states.len();
+) -> Result<BatchFeatureGrid, SignatureStoppingError> {
+    // At maturity the payoff is mandatory and the martingale has no next increment.
     let n_steps = batch.times.len() - 1;
     let t0 = batch.times[0];
-    let span = (batch.times[n_steps] - t0).max(1e-12);
-    let taus: Vec<f64> = batch.times.iter().map(|&t| (t - t0) / span).collect();
-
-    let mut all_features = Vec::with_capacity(n_paths);
+    let span = time_span(&batch.times)?;
+    let taus: Vec<_> = batch.times[..n_steps]
+        .iter()
+        .map(|t| (t - t0) / span)
+        .collect();
+    let mut features = Vec::with_capacity(batch.states.len());
     let mut stepper = SignatureFeatureStepper::<f64>::new(basis, scaler);
-
-    for p in 0..n_paths {
-        stepper.reset(taus[0], &batch.states[p][0], intrinsic_payoffs[p][0]);
-        let mut p_feats = Vec::with_capacity(n_steps + 1);
-        let mut f0 = vec![0.0; basis.feat_dim];
-        f0[0] = 1.0;
-        p_feats.push(f0);
-
-        for k in 0..n_steps {
-            let mut fk = vec![0.0; basis.feat_dim];
-            stepper.advance(
-                taus[k + 1],
-                &batch.states[p][k + 1],
-                intrinsic_payoffs[p][k + 1],
-                &mut fk,
-            );
-            p_feats.push(fk);
+    for (states, payoffs) in batch.states.iter().zip(intrinsic_payoffs) {
+        stepper.reset(0.0, &states[0], payoffs[0]);
+        let mut path = vec![vec![0.0; basis.feat_dim]; n_steps];
+        path[0][0] = 1.0;
+        for k in 1..n_steps {
+            stepper.advance(taus[k], &states[k], payoffs[k], &mut path[k]);
+            check_signature_values(&path[k], "stopping features")?;
         }
-        all_features.push(p_feats);
+        features.push(path);
     }
-
-    all_features
+    Ok(features)
 }
 
 /// Standardized Ridge regression solving $\min_w \frac{1}{M}\sum_{i \in \mathcal{I}} (w^\top \phi_i - y_i)^2 + \lambda_{\text{ridge}} \|\tilde{w}_{1..}\|_2^2$.
@@ -1719,7 +1783,11 @@ fn fit_standardized_ridge(
         return Ok(Vec::new());
     }
     let inv_m = 1.0 / (m as f64);
-    let y_mean = sample_indices.iter().map(|&p| targets[p]).sum::<f64>() * inv_m;
+    let values = sample_indices.iter().map(|&p| targets[p]);
+    let mut y_mean = values.clone().sum::<f64>() * inv_m;
+    if !y_mean.is_finite() {
+        y_mean = mean(values);
+    }
     if m == 1 || feat_dim <= 1 {
         let mut w = vec![0.0; feat_dim.max(1)];
         w[0] = y_mean;
@@ -1819,48 +1887,29 @@ fn fit_standardized_ridge(
         intercept -= wj * means[col_j];
     }
     weights[0] = intercept;
+    check_signature_values(&weights, "stopping policy")?;
     Ok(weights)
 }
 
-fn mean_and_stderr(values: &[f64], antithetic: bool) -> (f64, f64) {
-    let n = values.len();
-    if n == 0 {
-        return (0.0, 0.0);
+fn invalid_sample(error: SampleError) -> SignatureStoppingError {
+    SignatureStoppingError::InvalidInput(error.to_string())
+}
+
+fn mean_and_stderr(values: &[f64], antithetic: bool) -> Result<(f64, f64), SignatureStoppingError> {
+    // Preserve pair-order summation for complete runs. An odd run needs the
+    // individual draws to estimate the singleton contribution to variance.
+    let full_pairs = antithetic && values.len().is_multiple_of(2);
+    let mut stats = AntitheticStats::new(antithetic && !full_pairs);
+    let observations = values.chunks_exact(if full_pairs { 2 } else { 1 });
+    for sample in observations {
+        let value = if full_pairs {
+            sample[0].midpoint(sample[1])
+        } else {
+            sample[0]
+        };
+        stats.push(value).map_err(invalid_sample)?;
     }
-    if antithetic && n >= 2 {
-        let pairs = n / 2;
-        let rem = n % 2;
-        let total_samples = pairs + rem;
-        let mut sum = 0.0;
-        let mut samples = Vec::with_capacity(total_samples);
-        for m in 0..pairs {
-            let v = 0.5 * (values[2 * m] + values[2 * m + 1]);
-            sum += v;
-            samples.push(v);
-        }
-        if rem == 1 {
-            let v = values[n - 1];
-            sum += v;
-            samples.push(v);
-        }
-        let mean = sum / (total_samples as f64);
-        if total_samples <= 1 {
-            return (mean, 0.0);
-        }
-        let var = samples
-            .iter()
-            .map(|&x| (x - mean) * (x - mean))
-            .sum::<f64>()
-            / ((total_samples - 1) as f64);
-        (mean, (var / (total_samples as f64)).sqrt())
-    } else {
-        let mean = values.iter().sum::<f64>() / (n as f64);
-        if n <= 1 {
-            return (mean, 0.0);
-        }
-        let var = values.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / ((n - 1) as f64);
-        (mean, (var / (n as f64)).sqrt())
-    }
+    stats.finish().map_err(invalid_sample)
 }
 
 fn evaluate_payoff_tables<F>(
@@ -1891,8 +1940,10 @@ where
                     "intrinsic_payoff returned a non-finite value".into(),
                 ));
             }
+            let value = g * disc[k];
+            check_signature_values(&[value], "discounted stopping payoff")?;
             r_row.push(g);
-            d_row.push(g * disc[k]);
+            d_row.push(value);
         }
         raw.push(r_row);
         discounted.push(d_row);
@@ -2003,6 +2054,11 @@ where
         .collect::<Vec<_>>();
     let mut step_weights = vec![Vec::new(); n_steps + 1];
     let mut sample_idx = Vec::with_capacity(n_train);
+    let continuation = |w: &[f64], features: &[f64]| {
+        let value = w.iter().zip(features).map(|(a, b)| a * b).sum::<f64>();
+        check_signature_values(&[value], "stopping continuation")?;
+        Ok::<_, SignatureStoppingError>(value)
+    };
 
     for step in (1..n_steps).rev() {
         sample_idx.clear();
@@ -2017,32 +2073,26 @@ where
             sample_idx.extend(0..n_train);
         }
 
-        if sample_idx.len() >= 2 {
-            let w = fit_standardized_ridge(
-                train_feats,
-                step,
-                &sample_idx,
-                &cf,
-                feat_dim,
-                config.ridge_lambda,
-            )?;
-            for &p in &sample_idx {
-                let cont = w
-                    .iter()
-                    .zip(train_feats[p][step].iter())
-                    .map(|(a, b)| a * b)
-                    .sum::<f64>();
-                let exercise_val = train_disc[p][step];
-                if exercise_val >= cont {
-                    cf[p] = exercise_val;
-                }
+        let w = fit_standardized_ridge(
+            train_feats,
+            step,
+            &sample_idx,
+            &cf,
+            feat_dim,
+            config.ridge_lambda,
+        )?;
+        for &p in &sample_idx {
+            let cont = continuation(&w, &train_feats[p][step])?;
+            let exercise_val = train_disc[p][step];
+            if exercise_val >= cont {
+                cf[p] = exercise_val;
             }
-            step_weights[step] = w;
         }
+        step_weights[step] = w;
     }
 
     if config.allow_exercise_at_zero {
-        let cont_zero = cf.iter().sum::<f64>() / (n_train as f64);
+        let cont_zero = mean(cf.iter().copied());
         let mut w0 = vec![0.0; feat_dim];
         w0[0] = cont_zero;
         step_weights[0] = w0;
@@ -2071,11 +2121,7 @@ where
             {
                 continue;
             }
-            let cont = w
-                .iter()
-                .zip(eval_feats[p][step].iter())
-                .map(|(a, b)| a * b)
-                .sum::<f64>();
+            let cont = continuation(w, &eval_feats[p][step])?;
             if eval_disc[p][step] >= cont {
                 chosen_step = step;
                 break;
@@ -2086,16 +2132,12 @@ where
         eval_payoffs.push(eval_disc[p][chosen_step]);
     }
 
-    let (lower_bound, lower_se) = mean_and_stderr(&eval_payoffs, eval_paths.antithetic);
+    let (lower_bound, lower_se) = mean_and_stderr(&eval_payoffs, eval_paths.antithetic)?;
     let exercise_probabilities = counts
         .iter()
         .map(|&c| (c as f64) / (n_eval as f64))
         .collect::<Vec<_>>();
-    let mean_stopping_time = eval_stopping_steps
-        .iter()
-        .map(|&s| eval_paths.times[s])
-        .sum::<f64>()
-        / (n_eval as f64);
+    let mean_stopping_time = mean(eval_stopping_steps.iter().map(|&s| eval_paths.times[s]));
 
     Ok(SignaturePrimalReport {
         lower_bound,
@@ -2308,18 +2350,6 @@ fn optimize_dual_lse_homotopy(
     max_iters_per_stage: usize,
 ) -> Result<(Vec<f64>, f64), SignatureStoppingError> {
     let p_act = active_indices.len();
-    if p_act == 0 {
-        let mut sum = 0.0;
-        for z_row in payoffs_disc.iter().take(n_paths) {
-            let mx = z_row[start_step..=n_steps]
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max);
-            sum += mx;
-        }
-        return Ok((Vec::new(), sum / (n_paths as f64)));
-    }
-
     let m_hist = 12usize;
     let mut w = vec![0.0; p_act];
     let mut grad = vec![0.0; p_act];
@@ -2547,13 +2577,9 @@ fn solve_dual_from_prepared(
     let mut col_scales = vec![0.0; n_params];
     let mut active_indices = Vec::with_capacity(n_params);
     for j in 0..n_params {
-        let mut sq = 0.0;
-        for p in 0..n_train {
-            let v = train_m_raw[p * stride_raw + n_steps * n_params + j];
-            sq += v * v;
-        }
-        let rms = (sq / (n_train as f64)).sqrt();
-        if rms > 1e-12 && rms.is_finite() {
+        let terminal = (0..n_train).map(|p| train_m_raw[p * stride_raw + n_steps * n_params + j]);
+        let rms = rms(terminal, n_train)?;
+        if rms > 1e-12 {
             col_scales[j] = rms;
             active_indices.push(j);
         }
@@ -2608,10 +2634,15 @@ fn solve_dual_from_prepared(
         weights[col_j] = w_unit[a] * (scaler.payoff_scale / col_scales[col_j]);
     }
 
+    if !train_smooth_objective.is_finite() || weights.iter().any(|w| !w.is_finite()) {
+        return Err(SignatureStoppingError::DualOptimizationFailed(
+            "non-finite trained dual report".into(),
+        ));
+    }
+
     // Strictly out-of-sample evaluation using EXACT discrete pathwise max on dual_eval_paths.
     let mut eval_suprema = Vec::with_capacity(n_eval);
-    let mut step_drift_sums = vec![0.0; n_steps];
-    let mut cum_mean_sums = vec![0.0; n_steps + 1];
+    let mut diagnostics = vec![[MonteCarloMoments::default(); 2]; n_steps];
 
     for p in 0..n_eval {
         let mut m_val = 0.0;
@@ -2633,10 +2664,11 @@ fn solve_dual_from_prepared(
                     dm += weights[base + q] * pd * dw_u[q];
                 }
             }
-            step_drift_sums[u] += dm;
             m_val += dm;
-            cum_mean_sums[u + 1] += m_val;
+            diagnostics[u][0].push(dm).map_err(invalid_sample)?;
+            diagnostics[u][1].push(m_val).map_err(invalid_sample)?;
             let cand = eval_disc[p][u + 1] - m_val;
+            check_signature_values(&[cand], "discounted payoff minus martingale")?;
             if cand > best {
                 best = cand;
             }
@@ -2644,17 +2676,14 @@ fn solve_dual_from_prepared(
         eval_suprema.push(best);
     }
 
-    let (upper_bound, upper_se) = mean_and_stderr(&eval_suprema, dual_eval_paths.antithetic);
-    let inv_eval = 1.0 / (n_eval as f64);
-    let max_martingale_drift_abs = step_drift_sums
-        .iter()
-        .map(|s| (s * inv_eval).abs())
-        .fold(0.0_f64, f64::max);
-    let max_martingale_mean_abs = cum_mean_sums
-        .iter()
-        .skip(1)
-        .map(|s| (s * inv_eval).abs())
-        .fold(0.0_f64, f64::max);
+    let (upper_bound, upper_se) = mean_and_stderr(&eval_suprema, dual_eval_paths.antithetic)?;
+    let mut maxima = [0.0_f64; 2];
+    for step in diagnostics {
+        for (maximum, moments) in maxima.iter_mut().zip(step) {
+            *maximum = maximum.max(moments.sample_mean().map_err(invalid_sample)?.abs());
+        }
+    }
+    let [max_martingale_drift_abs, max_martingale_mean_abs] = maxima;
 
     Ok(SignatureDualReport {
         upper_bound,
@@ -2679,6 +2708,14 @@ pub fn solve_signature_primal_dual_bounds<F>(
 where
     F: Fn(usize, f64, &[f64]) -> f64,
 {
+    if primal_config.discount_rate != dual_config.discount_rate
+        || (primal_config.allow_exercise_at_zero && !dual_config.allow_exercise_at_zero)
+    {
+        return Err(SignatureStoppingError::InvalidInput(
+            "bounds need the same discount rate and the dual must cover every primal exercise date"
+                .into(),
+        ));
+    }
     let primal =
         solve_signature_primal_stopping(train_paths, eval_paths, primal_config, &intrinsic_payoff)?;
     let dual =
@@ -2688,9 +2725,10 @@ where
     let upper_bound = dual.upper_bound;
     let upper_se = dual.upper_se;
     let duality_gap = upper_bound - lower_bound;
-    let point_estimate = 0.5 * (lower_bound + upper_bound);
+    let point_estimate = lower_bound.midpoint(upper_bound);
     let ci_95_low = lower_bound - 1.96 * lower_se;
     let ci_95_high = upper_bound + 1.96 * upper_se;
+    check_signature_values(&[duality_gap, ci_95_low, ci_95_high], "signature bounds")?;
     let max_martingale_drift_abs = dual.max_martingale_drift_abs;
 
     Ok(SignaturePrimalDualReport {
@@ -2778,7 +2816,27 @@ fn intrinsic_real<T: Real>(spot: T, strike: T, is_call: bool, smoothing_width: f
         strike - spot
     };
     if smoothing_width > 0.0 {
-        let eps2 = T::from_f64(smoothing_width * smoothing_width);
+        let eps2 = smoothing_width * smoothing_width;
+        if !eps2.is_normal() || !(diff.val() * diff.val() + eps2).is_finite() {
+            // For f = (x + R)/2 with R = hypot(x, width), f' = f/R and
+            // f'' = (width/R)^2 / (2R). Scale before squaring either input.
+            let scale = diff.val().abs().max(smoothing_width);
+            let x = diff.val() / scale;
+            let r = x.hypot(smoothing_width / scale);
+            let ratio = ScaledJetCoeff::from_f64(smoothing_width) / scale / r;
+            let slope = if x >= 0.0 {
+                ScaledJetCoeff::from_f64(0.5 * (1.0 + x / r))
+            } else {
+                ratio * ratio * 0.5 / (1.0 - x / r)
+            };
+            return T::lift_jet2_fn(
+                &[diff],
+                (slope * r * scale).to_f64(),
+                |_| slope,
+                |_, _| ratio * ratio * 0.5 / r / scale,
+            );
+        }
+        let eps2 = T::from_f64(eps2);
         let root = (diff * diff + eps2).sqrt();
         if diff.val() >= 0.0 {
             (diff + root) * 0.5
@@ -2943,8 +3001,8 @@ fn price_signature_bermudan_option_inner<T: Real>(
     }
 
     let rng = PhiloxRng::new(eval_seed);
-    let mut primal_sum = T::zero();
-    let mut dual_sum = T::zero();
+    let mut primal_sum = PayoffSum::new();
+    let mut dual_sum = PayoffSum::new();
     let tau_floor = 1e-8 * s0_f.max(k_f).max(f64::MIN_POSITIVE);
     let tau_smooth = T::from_f64(spec.dual_smooth_tau.max(tau_floor));
     let mut a_steps = Vec::with_capacity(n_steps + 1);
@@ -3020,7 +3078,7 @@ fn price_signature_bermudan_option_inner<T: Real>(
             for &ak in &a_steps {
                 sum_exp += ((ak - a_anchor) / tau_smooth).exp();
             }
-            dual_sum += a_anchor + tau_smooth * sum_exp.ln();
+            dual_sum.add(a_anchor + tau_smooth * sum_exp.ln());
         } else {
             for (k, &df_k) in disc_factors
                 .iter()
@@ -3035,18 +3093,18 @@ fn price_signature_bermudan_option_inner<T: Real>(
                 }
             }
         }
-        primal_sum += chosen_payoff;
+        primal_sum.add(chosen_payoff);
     }
 
     let inv_eval = 1.0 / (spec.n_eval_paths as f64);
-    let primal_value = primal_sum * inv_eval;
+    let primal_value = primal_sum.finish(|total| total * inv_eval);
     if !primal_value.all_lanes_finite() {
         return Err(SignatureStoppingError::RegressionFailed(
             "non-finite primal signature stopping value".into(),
         ));
     }
     let (dual_smooth_value, dual_exact_upper_bound, dual_se) = if let Some(dual_rep) = dual_rep {
-        let dv = dual_sum * inv_eval;
+        let dv = dual_sum.finish(|total| total * inv_eval);
         if !dv.all_lanes_finite() {
             return Err(SignatureStoppingError::DualOptimizationFailed(
                 "non-finite dual signature stopping value".into(),

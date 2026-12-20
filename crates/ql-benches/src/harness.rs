@@ -60,31 +60,43 @@ pub(crate) fn configured_counts(default_warmup: usize, default_samples: usize) -
         .unwrap_or((default_warmup, default_samples))
 }
 
+fn sorted_median(values: &[f64]) -> f64 {
+    let n = values.len();
+    values[(n - 1) / 2].midpoint(values[n / 2])
+}
+
+pub(crate) fn timing_stats(samples: &mut [f64]) -> (f64, f64) {
+    samples.sort_by(f64::total_cmp);
+    let n = samples.len();
+    (sorted_median(samples), samples[3 * n / 4] - samples[n / 4])
+}
+
+/// Returns the median and IQR in ns/op and the last result. The first
+/// nonfinite result, including during warmup, persists for the parity check.
 pub fn measure_ns<F: FnMut() -> f64>(cfg: BenchConfig, mut f: F) -> (f64, f64, f64) {
-    for _ in 0..cfg.warmup_iters {
-        black_box(f());
-    }
     if cfg.samples == 0 || cfg.iters_per_sample == 0 {
         return (0.0, 0.0, 0.0);
     }
+    let mut last = 0.0_f64;
+    let mut run = || {
+        let value = black_box(f());
+        if last.is_finite() {
+            last = value;
+        }
+    };
+    for _ in 0..cfg.warmup_iters {
+        run();
+    }
     let mut samples = Vec::with_capacity(cfg.samples);
-    let mut last = 0.0;
     for _ in 0..cfg.samples {
         let start = Instant::now();
         for _ in 0..cfg.iters_per_sample {
-            last = black_box(f());
+            run();
         }
         let elapsed = start.elapsed();
         samples.push(elapsed.as_nanos() as f64 / cfg.iters_per_sample as f64);
     }
-    samples.sort_by(f64::total_cmp);
-    let n = samples.len();
-    let median = if n % 2 == 0 {
-        0.5 * (samples[n / 2 - 1] + samples[n / 2])
-    } else {
-        samples[n / 2]
-    };
-    let iqr = samples[3 * n / 4] - samples[n / 4];
+    let (median, iqr) = timing_stats(&mut samples);
     (median, iqr, last)
 }
 
@@ -115,12 +127,13 @@ where
     B: FnMut() -> f64,
     S: FnMut() -> f64,
 {
+    let (warmup_iters, samples) = configured_counts(0, 1);
     run_comparison(
         id,
         description,
         BenchConfig {
-            warmup_iters: 0,
-            samples: 1,
+            warmup_iters,
+            samples,
             iters_per_sample: scale.max(1),
         },
         tol,
@@ -129,14 +142,28 @@ where
     )
 }
 
-pub(crate) fn run_single_sample_row(
-    id: &'static str,
-    description: &'static str,
-    scale: usize,
-    tol: f64,
-    f: impl Fn() -> f64 + Copy,
-) -> ComparisonRow {
-    run_single_sample_pair(id, description, scale, tol, f, f)
+// Keep the marker and the repeated workload together, including on empty rows.
+macro_rules! repeatability {
+    (@prefix) => { "Repeatability only · " };
+    ($id:literal, $description:literal, $scale:expr, $tol:expr, $f:expr $(,)?) => {{
+        let workload = $f;
+        $crate::harness::run_single_sample_pair(
+            $id,
+            concat!($crate::harness::repeatability!(@prefix), $description),
+            $scale,
+            $tol,
+            workload,
+            workload,
+        )
+    }};
+}
+
+pub(crate) use repeatability;
+
+impl ComparisonRow {
+    fn comparison_speedup(&self) -> Option<f64> {
+        (!self.description.starts_with(repeatability!(@prefix))).then_some(self.speedup)
+    }
 }
 
 pub(crate) fn zero_sample_row(
@@ -160,10 +187,34 @@ pub(crate) fn zero_sample_row(
     }
 }
 
+// Validate each component before f64::max can discard a NaN.
+pub(crate) fn checked_max_error(label: &str, errors: impl Iterator<Item = f64>) -> f64 {
+    let mut max = 0.0_f64;
+    for (i, error) in errors.enumerate() {
+        assert!(
+            error.is_finite() && error >= 0.0,
+            "{label}[{i}] invalid error {error}"
+        );
+        max = max.max(error);
+    }
+    max
+}
+
+pub(crate) fn max_abs_diff(label: &str, baseline: &[f64], optimized: &[f64]) -> f64 {
+    assert_eq!(baseline.len(), optimized.len(), "{label} observation count");
+    checked_max_error(
+        label,
+        baseline.iter().zip(optimized).map(|(a, b)| (a - b).abs()),
+    )
+}
+
 pub(crate) fn patch_row_parity(row: &mut ComparisonRow, extra_max_diff: f64) {
-    row.max_abs_diff = row.max_abs_diff.max(extra_max_diff);
+    // A nonfinite component or an empty comparison cannot be rescued by f64::max.
+    row.parity_ok &= (0.0..=row.parity_tol).contains(&extra_max_diff);
+    if extra_max_diff.is_nan() || extra_max_diff > row.max_abs_diff {
+        row.max_abs_diff = extra_max_diff;
+    }
     row.parity_diff = row.max_abs_diff;
-    row.parity_ok = row.parity_diff.is_finite() && row.parity_diff <= row.parity_tol;
 }
 
 macro_rules! def_ordered_forwarders {
@@ -232,16 +283,18 @@ pub fn format_markdown_table(rows: &[ComparisonRow]) -> String {
     out.push_str(TABLE_HEADER);
     out.push_str("\n|---|---|---:|---:|---:|---:|\n");
     for row in rows {
+        let speedup = row
+            .comparison_speedup()
+            .map_or_else(|| "—".to_owned(), |ratio| format!("{ratio:.2}x"));
         writeln!(
             out,
-            "| {} | {} | {:.2} (IQR {:.2}) | {:.2} (IQR {:.2}) | {:.2}x | {:.3e} |",
+            "| {} | {} | {:.2} (IQR {:.2}) | {:.2} (IQR {:.2}) | {speedup} | {:.3e} |",
             row.id,
             row.description,
             row.baseline_median_ns,
             row.baseline_iqr_ns,
             row.sota_median_ns,
             row.sota_iqr_ns,
-            row.speedup,
             row.max_abs_diff,
         )
         .expect("writing to String cannot fail");
@@ -252,20 +305,49 @@ pub fn format_markdown_table(rows: &[ComparisonRow]) -> String {
 /// Complete scorecard shared by the executable and Cargo benchmark entry point.
 pub fn format_benchmark_report(rows: &[ComparisonRow]) -> Result<String, String> {
     let last = rows.last().ok_or("no benchmark results")?;
-    if rows.iter().any(|row| !row.parity_ok) {
-        return Err("benchmark parity failed".into());
+    for row in rows {
+        let tolerance = 0.0..=row.parity_tol;
+        if !row.parity_ok
+            || !row.parity_tol.is_finite()
+            || !tolerance.contains(&row.parity_diff)
+            || !tolerance.contains(&row.max_abs_diff)
+        {
+            return Err(format!("benchmark {} parity failed", row.id));
+        }
+        if [
+            row.baseline_median_ns,
+            row.baseline_iqr_ns,
+            row.sota_median_ns,
+            row.sota_iqr_ns,
+            row.speedup,
+        ]
+        .iter()
+        .any(|&v| !v.is_finite() || v < 0.0)
+        {
+            return Err(format!("benchmark {} has invalid timings", row.id));
+        }
     }
-    let mut speedups: Vec<_> = rows.iter().map(|r| r.speedup).collect();
-    speedups.sort_by(f64::total_cmp);
-    let mean = speedups.iter().sum::<f64>() / speedups.len() as f64;
+    let mut speedups: Vec<_> = rows
+        .iter()
+        .filter_map(ComparisonRow::comparison_speedup)
+        .collect();
+    let summary = if speedups.is_empty() {
+        "No distinct implementations were compared.".to_owned()
+    } else {
+        speedups.sort_by(f64::total_cmp);
+        let n = speedups.len();
+        let mean = speedups.iter().sum::<f64>() / n as f64;
+        format!(
+            "Speedups range from **{:.2}x** to **{:.2}x** (median **{:.2}x**, mean **{mean:.2}x**, n = {n}).",
+            speedups[0],
+            speedups[n - 1],
+            sorted_median(&speedups),
+        )
+    };
     Ok(format!(
-        "# ql-rs Quantitative Performance Benchmarks\n\nGenerated by `cargo run -p ql-benches --release --locked -- --write-report --scale 5`.\n\n{}\nSummary: {} benchmark suites; speedups range from **{:.2}x** to **{:.2}x** (median **{:.2}x**, mean **{:.2}x**). All parity checks pass their domain tolerances; latest suite parity is **{:.3e}**.\n",
+        "# ql-rs Quantitative Performance Benchmarks\n\nGenerated by `ql-benches`.\n\n{}\nSummary: {} benchmark suites. {summary} All parity checks pass their domain tolerances. Latest suite parity is **{:.3e}**.\n",
         format_markdown_table(rows),
         rows.len(),
-        speedups[0],
-        speedups[speedups.len() - 1],
-        speedups[speedups.len() / 2],
-        mean,
         last.parity_diff,
     ))
 }
@@ -282,10 +364,11 @@ pub fn write_benchmark_report(
 
 /// Print results; replace the generated scorecard only when explicitly requested.
 pub fn publish_benchmarks(rows: &[ComparisonRow], write: bool) -> Result<(), String> {
-    print!("{}", format_benchmark_report(rows)?);
+    let document = format_benchmark_report(rows)?;
+    print!("{document}");
     if write {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("BENCHMARK_RESULTS.md");
-        write_benchmark_report(&path, rows)
+        std::fs::write(&path, document)
             .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     }
     Ok(())

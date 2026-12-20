@@ -67,18 +67,9 @@ impl BytecodeProgram {
         program.validate_typed().map(|()| program)
     }
 
-    /// Validate stack balance, variable bounds, and event-step references.
-    ///
-    /// `BytecodeProgram` fields remain public for zero-copy construction, so
-    /// callers that deserialize or assemble opcodes should call this method
-    /// before evaluation.
-    pub fn validate(&self) -> Result<(), String> {
-        self.validate_string()
-    }
-
     /// Typed service-facing variant of [`Self::validate`].
     pub fn validate_typed(&self) -> Result<(), ScriptError> {
-        self.validate_string().map_err(ScriptError::InvalidProgram)
+        self.validate().map_err(ScriptError::InvalidProgram)
     }
 
     /// Fallible path evaluator for service boundaries.
@@ -96,7 +87,7 @@ impl BytecodeProgram {
         stack: &mut Vec<T>,
     ) -> Result<T, String> {
         let res = ql_ad::TapeScope::rollback_on_err(|| {
-            self.validate_string()?;
+            self.validate()?;
             if spots.len() < self.times.len() {
                 return Err(format!(
                     "path has {} points but program requires {}",
@@ -128,7 +119,9 @@ impl BytecodeProgram {
         res
     }
 
-    fn validate_string(&self) -> Result<(), String> {
+    /// Validate stack balance, variable bounds, and event-step references before
+    /// evaluating externally assembled bytecode. A spot load needs an active step.
+    pub fn validate(&self) -> Result<(), String> {
         let mut previous_time = None;
         for (index, &time) in self.times.iter().enumerate() {
             if !time.is_finite() {
@@ -145,6 +138,7 @@ impl BytecodeProgram {
             previous_time = Some(time);
         }
         let mut depth = 0usize;
+        let mut has_step = false;
         for (pc, op) in self.ops.iter().enumerate() {
             let need = |depth: usize, required: usize, opname: &str| {
                 if depth < required {
@@ -163,6 +157,7 @@ impl BytecodeProgram {
                             self.times.len()
                         ));
                     }
+                    has_step = true;
                 }
                 OpCode::LoadConst(value) => {
                     if !value.is_finite() {
@@ -170,7 +165,12 @@ impl BytecodeProgram {
                     }
                     depth += 1;
                 }
-                OpCode::LoadSpot => depth += 1,
+                OpCode::LoadSpot => {
+                    if !has_step {
+                        return Err(format!("LoadSpot at pc {pc} precedes BeginStep"));
+                    }
+                    depth += 1;
+                }
                 OpCode::LoadVar(index) => {
                     if index >= self.num_vars {
                         return Err(format!(
@@ -210,7 +210,9 @@ impl BytecodeProgram {
                 }
                 OpCode::Pay { discount_time } => {
                     if !discount_time.is_finite() || discount_time < 0.0 {
-                        return Err(format!("Pay at pc {pc} has a non-finite discount time"));
+                        return Err(format!(
+                            "Pay at pc {pc} has a non-finite or negative discount time"
+                        ));
                     }
                     need(depth, 1, "Pay")?;
                     depth -= 1;
@@ -256,18 +258,7 @@ impl BytecodeProgram {
         vars: &mut [T],
         stack: &mut Vec<T>,
     ) -> T {
-        self.eval_path_with_discounts(spots, rate, vars, stack, &[])
-    }
-
-    fn eval_path_with_discounts<T: Real>(
-        &self,
-        spots: &[T],
-        rate: T,
-        vars: &mut [T],
-        stack: &mut Vec<T>,
-        discounts: &[T],
-    ) -> T {
-        self.eval_path_impl::<T, false>(spots, rate, vars, stack, discounts)
+        self.eval_path_impl::<T, false>(spots, rate, vars, stack, &[])
             .expect("unchecked interpreter cannot return an error")
     }
 
@@ -284,6 +275,12 @@ impl BytecodeProgram {
         let mut pv = T::zero();
         let mut alive = T::one();
         let mut cur = T::zero();
+        let discount = |pc: usize, time: f64| {
+            discounts
+                .get(pc)
+                .copied()
+                .unwrap_or_else(|| (-rate * T::from_f64(time)).exp())
+        };
         for (pc, op) in self.ops.iter().enumerate() {
             match *op {
                 OpCode::BeginStep { step_idx } => {
@@ -308,10 +305,7 @@ impl BytecodeProgram {
                 }
                 OpCode::Pay { discount_time } => {
                     let a = stack.pop().expect("invalid bytecode stack");
-                    let df = discounts
-                        .get(pc)
-                        .copied()
-                        .unwrap_or_else(|| (-rate * T::from_f64(discount_time)).exp());
+                    let df = discount(pc, discount_time);
                     pv += alive * a * df;
                 }
                 OpCode::Autocall {
@@ -322,10 +316,7 @@ impl BytecodeProgram {
                     let red = stack.pop().expect("invalid bytecode stack");
                     let x = stack.pop().expect("invalid bytecode stack");
                     let w = x.smooth_heaviside(T::from_f64(barrier), half_width);
-                    let df = discounts
-                        .get(pc)
-                        .copied()
-                        .unwrap_or_else(|| (-rate * T::from_f64(discount_time)).exp());
+                    let df = discount(pc, discount_time);
                     pv += alive * w * red * df;
                     alive *= T::one() - w;
                 }
@@ -347,49 +338,26 @@ fn bin<T: Real, F: Fn(T, T) -> T>(s: &mut Vec<T>, f: F) {
     s.push(f(a, b));
 }
 fn compile_expr(e: &Expr, o: &mut Vec<OpCode>) {
+    let mut binary = |a: &Expr, b: &Expr, op| {
+        compile_expr(a, o);
+        compile_expr(b, o);
+        o.push(op);
+    };
     match e {
         Expr::Const(x) => o.push(OpCode::LoadConst(*x)),
         Expr::Spot => o.push(OpCode::LoadSpot),
         Expr::Var(i) => o.push(OpCode::LoadVar(*i)),
-        Expr::Add(a, b) => {
-            compile_expr(a, o);
-            compile_expr(b, o);
-            o.push(OpCode::Add)
-        }
-        Expr::Sub(a, b) => {
-            compile_expr(a, o);
-            compile_expr(b, o);
-            o.push(OpCode::Sub)
-        }
-        Expr::Mul(a, b) => {
-            compile_expr(a, o);
-            compile_expr(b, o);
-            o.push(OpCode::Mul)
-        }
-        Expr::Div(a, b) => {
-            compile_expr(a, o);
-            compile_expr(b, o);
-            o.push(OpCode::Div)
-        }
-        Expr::Max(a, b) => {
-            compile_expr(a, o);
-            compile_expr(b, o);
-            o.push(OpCode::Max)
-        }
-        Expr::Min(a, b) => {
-            compile_expr(a, o);
-            compile_expr(b, o);
-            o.push(OpCode::Min)
-        }
+        Expr::Add(a, b) => binary(a, b, OpCode::Add),
+        Expr::Sub(a, b) => binary(a, b, OpCode::Sub),
+        Expr::Mul(a, b) => binary(a, b, OpCode::Mul),
+        Expr::Div(a, b) => binary(a, b, OpCode::Div),
+        Expr::Max(a, b) => binary(a, b, OpCode::Max),
+        Expr::Min(a, b) => binary(a, b, OpCode::Min),
         Expr::SmoothStep {
             x,
             threshold,
             half_width,
-        } => {
-            compile_expr(x, o);
-            compile_expr(threshold, o);
-            o.push(OpCode::SmoothStep(*half_width))
-        }
+        } => binary(x, threshold, OpCode::SmoothStep(*half_width)),
     }
 }
 fn compile_stmt(s: &Stmt, o: &mut Vec<OpCode>) {
@@ -437,9 +405,7 @@ impl ScriptMcEngine {
             .expect("unchecked GBM cannot return an error")
     }
 
-    /// Checked GBM entry point for externally assembled bytecode.  Validation
-    /// is performed once per program, while the inner path evaluator remains
-    /// allocation-free and deterministic.
+    /// Checked GBM evaluation requires at least one antithetic path pair.
     pub fn try_price_gbm<T: Real>(
         &self,
         p: &BytecodeProgram,
@@ -450,6 +416,11 @@ impl ScriptMcEngine {
     ) -> Result<T, ScriptError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             p.validate_typed()?;
+            if self.n_paths == 0 {
+                return Err(ScriptError::InvalidProgram(
+                    "GBM requires at least one antithetic path pair".into(),
+                ));
+            }
             if !spot.all_lanes_finite()
                 || !vol.all_lanes_finite()
                 || !rate.all_lanes_finite()
@@ -478,7 +449,12 @@ impl ScriptMcEngine {
         let rng = ql_mc::PhiloxRng::new(self.seed);
         let n = self.n_paths.max(1);
         let mut sum = T::zero();
-        let mut vars = vec![T::zero(); p.num_vars];
+        let mut vars = Vec::new();
+        if CHECKED {
+            vars.try_reserve_exact(p.num_vars)
+                .map_err(|_| "GBM variable buffer is too large".to_owned())?;
+        }
+        vars.resize(p.num_vars, T::zero());
         let mut stack = Vec::with_capacity(16);
         let mut pos = vec![T::zero(); p.times.len()];
         let mut neg = vec![T::zero(); p.times.len()];

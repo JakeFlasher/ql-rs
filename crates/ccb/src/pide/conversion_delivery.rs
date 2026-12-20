@@ -951,6 +951,10 @@ pub(crate) fn delivery_passive_maps(
                 action,
                 CorporateAction::DownwardReset { .. } | CorporateAction::PartialRedemption { .. }
             )
+            && !contract
+                .events_on(date)
+                .iter()
+                .any(|e| crate::resolve::matches_action_source(e, action))
         {
             maps.entry(date).or_default().push(action.clone());
         }
@@ -960,28 +964,8 @@ pub(crate) fn delivery_passive_maps(
             continue;
         }
         let actions = maps.entry(event.date).or_default();
-        if matches!(
-            event.kind,
-            EventKind::Dividend | EventKind::CorporateAction(_)
-        ) {
-            actions.retain(|a| a.source_id() != event.source_id);
-        }
-        match &event.kind {
-            EventKind::Dividend => actions.push(CorporateAction::Dividend {
-                source_id: event.source_id.clone(),
-                ex_date: event.date,
-                amount_per_share: event.cash_amount,
-            }),
-            EventKind::CorporateAction(action)
-                if !matches!(
-                    action,
-                    CorporateAction::DownwardReset { .. }
-                        | CorporateAction::PartialRedemption { .. }
-                ) =>
-            {
-                actions.push(action.clone())
-            }
-            _ => {}
+        if let Some(action) = crate::resolve::passive_action(event) {
+            actions.push(action);
         }
     }
     for dividend in &market.dividends {
@@ -2007,23 +1991,9 @@ impl DeliveryEngine<'_> {
                 let common: f64 = if put_claim || (notice.is_some() && k == 0) {
                     0.0
                 } else {
-                    events
-                        .iter()
-                        .filter(|e| {
-                            matches!(e.kind, EventKind::Coupon)
-                                || (matches!(e.kind, EventKind::Redemption)
-                                    && e.source_id != "redemption")
-                        })
-                        .map(|e| e.cash_amount)
-                        .sum()
+                    crate::resolve::common_due_cash(self.contract, events)
                 };
-                let redemption: f64 = events
-                    .iter()
-                    .filter(|e| {
-                        matches!(e.kind, EventKind::Redemption) && e.source_id == "redemption"
-                    })
-                    .map(|e| e.cash_amount)
-                    .sum();
+                let redemption = crate::resolve::final_redemption_cash(self.contract, events);
                 for mask in 0..self.variants.len() {
                     let terms = self.terms(mask, legal_date, TermsStage::PostAction, notice);
                     let election = if available {

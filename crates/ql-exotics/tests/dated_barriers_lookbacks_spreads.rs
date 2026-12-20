@@ -2167,6 +2167,137 @@ fn dated_lookback_future_monitoring_start_and_zero_variance_regressions() {
 }
 
 #[test]
+fn zero_variance_lookbacks_use_only_forwards_in_the_monitoring_window() {
+    let d0 = Date::from_ymd(2025, 5, 15).unwrap();
+    let [low, mid, high, expiry, payment] = [90, 180, 270, 360, 365].map(|n| d0.add_days(n));
+    let c = Dual2::<2>::from_value;
+    // The spot path is 100 -> 80 -> 100 -> 125 -> 100. Only carry has a knot
+    // at the minimum and only the risk-free curve has one at the maximum.
+    let m = DatedEquityMarket {
+        risk_free: EquityDiscountCurve::new(
+            d0.add_days(-30),
+            DayCounter::Act360,
+            vec![
+                (d0, c(0.9)),
+                (mid, c(0.9)),
+                (high, Dual2::variable(0.72, 1)),
+                (expiry, c(0.9)),
+                (payment, c(0.9 * 0.96)),
+            ],
+        )
+        .unwrap(),
+        carry: EquityDiscountCurve::new(
+            d0,
+            DayCounter::Act365Fixed,
+            vec![
+                (low, Dual2::variable(0.8, 0)),
+                (mid, c(1.)),
+                (expiry, c(1.)),
+            ],
+        )
+        .unwrap(),
+        variance: EquityVarianceCurve::new(d0, DayCounter::Act365Fixed, vec![(expiry, c(0.))])
+            .unwrap(),
+    };
+    let s = c(100.);
+    for (fixed_type, floating_type, expected, lane, sensitivity) in [
+        (OptionType::Put, OptionType::Call, 20., 0, -100.),
+        (OptionType::Call, OptionType::Put, 25., 1, -125. / 0.72),
+    ] {
+        let fixed = DatedFixedLookbackOption::new(fixed_type, s, expiry, payment).unwrap();
+        let floating = DatedFloatingLookbackOption::new(floating_type, expiry, payment).unwrap();
+        for value in [
+            fixed.price(d0, s, None, &m).unwrap(),
+            floating.price(d0, s, None, &m).unwrap(),
+            fixed
+                .with_monitoring_start(Some(low))
+                .unwrap()
+                .price(d0, s, None, &m)
+                .unwrap(),
+        ] {
+            assert_close(
+                value.val,
+                expected * 0.96,
+                1e-12,
+                "discounted path extremum",
+            );
+            assert_close(
+                value.d1[lane],
+                sensitivity * 0.96,
+                1e-12,
+                "selected knot derivative",
+            );
+            assert_close(value.d1[1 - lane], 0., 1e-12, "unselected knot derivative");
+        }
+        let history = DatedLookbackHistory::new(Some(c(70.)), Some(c(130.)));
+        for value in [
+            fixed.price_with_history(d0, s, &history, &m).unwrap(),
+            floating.price_with_history(d0, s, &history, &m).unwrap(),
+        ] {
+            assert_close(value.val, 28.8, 1e-12, "realized extremum dominates");
+            assert_close(
+                value.d1[lane],
+                0.,
+                1e-12,
+                "history is independent of future knots",
+            );
+        }
+        let late = fixed
+            .with_monitoring_start(Some(mid))
+            .unwrap()
+            .price(d0, s, None, &m)
+            .unwrap();
+        let early = floating
+            .with_monitoring_window(None, Some(mid))
+            .unwrap()
+            .price(d0, s, None, &m)
+            .unwrap();
+        let forward = floating
+            .with_monitoring_window(Some(mid), None)
+            .unwrap()
+            .price_with_history(d0, s, &history, &m)
+            .unwrap();
+        for value in [late, forward] {
+            assert_close(
+                value.val,
+                if lane == 1 { 24. } else { 0. },
+                1e-12,
+                "late window",
+            );
+        }
+        assert_close(
+            early.val,
+            if lane == 0 { 19.2 } else { 0. },
+            1e-12,
+            "early window",
+        );
+    }
+}
+
+#[test]
+fn zero_variance_lookback_respects_each_curve_clock_between_knots() {
+    let d0 = Date::from_ymd(2024, 2, 28).unwrap();
+    let expiry = d0.add_days(2);
+    // The carry clock skips February 29. Only the risk-free factor falls to 0.9
+    // that day, even though both curves finish at 0.81.
+    let market = DatedEquityMarket {
+        risk_free: EquityDiscountCurve::new(d0, DayCounter::Act365Fixed, vec![(expiry, 0.81)])
+            .unwrap(),
+        carry: EquityDiscountCurve::new(d0, DayCounter::Act365NoLeap, vec![(expiry, 0.81)])
+            .unwrap(),
+        variance: EquityVarianceCurve::new(d0, DayCounter::Act365Fixed, vec![(expiry, 0.)])
+            .unwrap(),
+    };
+    let call = DatedFixedLookbackOption::new(OptionType::Call, 100., expiry, expiry).unwrap();
+    assert_close(
+        call.price(d0, 100., None, &market).unwrap(),
+        9.,
+        1e-12,
+        "leap-day maximum",
+    );
+}
+
+#[test]
 fn double_barrier_low_vol_binary_zero_var_and_kiko_negative_rate_regressions() {
     // 1) Low-vol (`vol = 0.004`) double-barrier reflection series free of `INFINITY * 0.0 = NaN`:
     let sw = SuoWangDoubleBarrierEngine::new(5);

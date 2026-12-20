@@ -49,28 +49,45 @@ pub fn regret(returns: &[f64], target: f64) -> f64 {
 pub fn empirical_var(returns: &[f64], confidence: f64) -> f64 {
     let alpha = validate_confidence(confidence);
     assert!(!returns.is_empty());
-    let mut sorted = returns.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let index = ((sorted.len() as f64 * alpha).floor() as usize).min(sorted.len() - 1);
-    -sorted[index]
+    let k = (returns.len() as f64 * alpha).floor() as usize;
+    -*returns.to_vec().select_nth_unstable_by(k, f64::total_cmp).1
 }
 
 /// Coherent finite-sample expected shortfall using the exact fractional-tail
 /// estimator from Acerbi--Tasche (2002), Eq. (13).
 pub fn empirical_expected_shortfall(returns: &[f64], confidence: f64) -> f64 {
-    let alpha = validate_confidence(confidence);
-    assert!(!returns.is_empty());
-    let mut sorted = returns.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let n = sorted.len();
-    let mass = n as f64 * alpha;
+    empirical_var_and_es(returns, confidence).1
+}
+
+pub(crate) fn empirical_var_and_es(returns: &[f64], confidence: f64) -> (f64, f64) {
+    sort_and_measure_tail(&mut returns.to_vec(), confidence, |&x| x)
+}
+
+/// Sort worst first, preserving scenario order for ties.
+pub(crate) fn sort_and_measure_tail<R>(
+    rows: &mut [R],
+    confidence: f64,
+    pnl: impl Fn(&R) -> f64,
+) -> (f64, f64) {
+    let mass = rows.len() as f64 * validate_confidence(confidence);
+    assert!(!rows.is_empty());
+    rows.sort_by(|a, b| pnl(a).total_cmp(&pnl(b)));
     let whole = mass.floor() as usize;
+    let var = -pnl(&rows[whole]);
     let theta = mass - whole as f64;
-    let mut numerator = sorted[..whole.min(n)].iter().sum::<f64>();
-    if whole < n {
-        numerator += theta * sorted[whole];
-    }
-    -numerator / mass
+    let tail_sum = |scale: f64| {
+        rows[..whole].iter().map(|x| pnl(x) / scale).sum::<f64>() - theta * (var / scale)
+    };
+    let sum = tail_sum(1.0);
+    let es = if whole == 0 && sum.abs() < f64::MIN_POSITIVE {
+        var
+    } else if sum.is_finite() {
+        -sum / mass
+    } else {
+        let scale = pnl(&rows[0]).abs().max(var.abs());
+        -tail_sum(scale) / mass * scale
+    };
+    (var, es)
 }
 
 pub fn value_at_risk(returns: &[f64], confidence: f64) -> f64 {

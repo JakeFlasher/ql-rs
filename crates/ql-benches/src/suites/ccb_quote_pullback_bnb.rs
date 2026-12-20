@@ -1,5 +1,5 @@
 //! Production CB/ASCOT quote pullback, coupled legal novation and certified search.
-use super::ccb_suite::resolve_zero_coupon_cb;
+use super::ccb_suite::{empty_grid_row, resolve_zero_coupon_cb};
 use crate::{
     ccb_afv_benchmark_inputs,
     harness::{self, ComparisonRow, def_ordered_forwarders},
@@ -481,6 +481,12 @@ pub fn benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_nova
     scale: usize,
     reversed: bool,
 ) -> ComparisonRow {
+    let id = "162_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge";
+    let desc = "Fresh-cache memoized exhaustive versus certified interval BnB; coupled novation, at-par equity quote hedges and real scheduled CDS/IRS second-order IFT";
+    let (warmups, samples) = harness::configured_counts(2, 7);
+    if samples == 0 {
+        return empty_grid_row(id, desc, 0.0);
+    }
     fixture(scale > 1, |scenes, request| {
         let baseline = || {
             let grid = prepare_convertible_quote_novation_grid(scenes, request).unwrap();
@@ -514,10 +520,12 @@ pub fn benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_nova
         let grid = prepare_convertible_quote_novation_grid(scenes, request).unwrap();
         let checked = verify_convertible_quote_novation_enclosures(&grid).unwrap();
         assert!(a.financial_bits_equal(&checked));
-        let (warmups, samples) = harness::configured_counts(2, 7);
-        let (mut base, mut opt) = (Vec::new(), Vec::new());
-        for i in 0..warmups + samples {
-            let mut measure = |is_base: bool| {
+        let mut base = Vec::with_capacity(samples);
+        let mut opt = Vec::with_capacity(samples);
+        // Keep the paired execution order for every warmup and every sample.
+        for record in std::iter::repeat_n(false, warmups).chain(std::iter::repeat_n(true, samples))
+        {
+            for is_base in [!reversed, reversed] {
                 let start = Instant::now();
                 if is_base {
                     black_box(baseline());
@@ -525,30 +533,15 @@ pub fn benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_nova
                     black_box(optimized());
                 }
                 let ns = start.elapsed().as_nanos() as f64;
-                if i >= warmups {
-                    if is_base {
-                        base.push(ns);
-                    } else {
-                        opt.push(ns);
-                    }
+                if record {
+                    let times = if is_base { &mut base } else { &mut opt };
+                    times.push(ns);
                 }
-            };
-            if reversed {
-                measure(false);
-                measure(true);
-            } else {
-                measure(true);
-                measure(false);
             }
         }
-        let stats = |mut x: Vec<f64>| {
-            x.sort_by(f64::total_cmp);
-            let n = x.len();
-            (x[n / 2], x[(3 * n) / 4] - x[n / 4])
-        };
-        let (bm, bi) = stats(base);
-        let (om, oi) = stats(opt);
-        let speedup = bm / om;
+        let (bm, bi) = harness::timing_stats(&mut base);
+        let (om, oi) = harness::timing_stats(&mut opt);
+        let speedup = bm / om.max(1e-9);
         eprintln!(
             "162 candidates={} cells={} leaves={} pruned={} bounds={} enclosures={} winner={} reversed={reversed}: baseline {bm:.0} ns IQR {bi:.0}; optimized {om:.0} ns IQR {oi:.0}; {speedup:.9}x all_financial_bits=true",
             a.canonical_points,
@@ -560,8 +553,8 @@ pub fn benchmark_ccb_quote_pullback_curvature_and_certified_bnb_compression_nova
             b.winner.as_ref().unwrap().rank
         );
         ComparisonRow {
-            id: "162_ccb_quote_pullback_curvature_and_certified_bnb_compression_novation_hedge",
-            description: "Fresh-cache memoized exhaustive versus certified interval BnB; coupled novation, at-par equity quote hedges and real scheduled CDS/IRS second-order IFT",
+            id,
+            description: desc,
             baseline_median_ns: bm,
             baseline_iqr_ns: bi,
             sota_median_ns: om,

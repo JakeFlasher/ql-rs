@@ -670,7 +670,7 @@ impl<'a, const N: usize> Model<'a, N> {
                         sigma,
                     )?;
                     let transformed = self
-                        .conversion(spot, self.diluted(c(before.1 * (before.0 / price))).val)
+                        .conversion(spot, self.diluted(c(after.1 * (after.0 / price))).val)
                         .0;
                     if available && activation.val > 0.0 && transformed.val > value.val {
                         value = activation

@@ -535,3 +535,58 @@ fn a_partially_published_future_base_is_projected_once_with_joint_quote_risk() {
     close(z.npv.d1[1], 100. / b, 1e-14);
     close(z.npv.d2[0][1], -100. * w / (b * b), 1e-14);
 }
+
+#[test]
+fn dated_cpi_swap_price_tape_rollback_on_err_zero_leak() {
+    use ql_ad::{TapeScope, TapeVar};
+
+    let guard = TapeScope::guard();
+    let m = Market::new(false, false);
+    let s = m
+        .standard(m.terms(CpiSwapSide::PayFloating, CpiBondPrincipal::Full, 100., 100.))
+        .unwrap();
+    let r_tv = TapeScope::with_active(|t| t.input(0.03));
+    let real_rate = TapeScope::with_active(|t| t.input(0.015));
+    let spread = TapeScope::with_active(|t| t.input(0.002));
+    let base_cpi = TapeScope::with_active(|t| t.input(195.0));
+    let cpi_lvl = TapeScope::with_active(|t| t.input(200.0));
+    let flat = FlatForwardCurve::new(today(), r_tv);
+    let i = IndexMarket {
+        as_of: today(),
+        history: &m.fixes,
+        policy: FixingPolicy::default(),
+        forward: &flat,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+
+    // Fail on the 2nd CPI forecast month after the 1st coupon records discount/ratio TapeVar ops.
+    let mut calls = 0usize;
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        s.price(
+            CpiSwapBase::Level(base_cpi),
+            real_rate,
+            spread,
+            &i,
+            &m.hist,
+            |_| {
+                calls += 1;
+                if calls >= 2 {
+                    Err(DatedCpiSwapError::InvalidValue)
+                } else {
+                    Ok::<TapeVar<f64>, DatedCpiSwapError>(cpi_lvl * 1.01)
+                }
+            },
+            &flat,
+            &DayCounter::Act365Fixed,
+            settle(today(), false),
+        )
+        .is_err()
+    );
+    assert!(calls >= 2);
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}

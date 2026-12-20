@@ -488,6 +488,116 @@ fn dated_fixed_vs_float_xccy_rate_helper_matches_quantlib_156c70e_and_provides_e
 }
 
 #[test]
+fn fx_reset_accrual_uses_signed_coupon_dates_and_only_required_fixings() {
+    use ql_curves::FixedCouponPeriod;
+    use ql_fx::{FxResetFixedCoupon, FxResetFloatingCoupon, FxResetUnderlyingCoupon};
+    use ql_instruments::IborCoupon;
+
+    let start = d(2025, 7, 17);
+    let end = d(2025, 10, 17);
+    let ex = end.add_days(-2);
+    let pay = end.add_days(3);
+    let pair = FxPair::new("EUR", "USD").unwrap();
+    let reset = FxResetObservation::try_new(start, start).unwrap();
+    let curve = FlatForwardCurve::new(ex, 0.03);
+    let fx = DiscountingFxResetMarket {
+        as_of: ex,
+        base_discount: &curve,
+        base_discount_clock: &DayCounter::Act365Fixed,
+        quote_discount: &curve,
+        quote_discount_clock: &DayCounter::Act365Fixed,
+        spot: 1.2,
+        spot_date: ex,
+        fx_history: &FxFixings::new(pair.clone(), vec![(start, 1.1)]).unwrap(),
+        fx_today: TodayFixing::Forecast,
+    };
+    let index = Arc::new(RateIndex::usd_libor(Period::Months(3)).unwrap());
+    let rates = IndexMarket {
+        as_of: ex,
+        history: &IndexFixings::empty(&index),
+        policy: FixingPolicy::default(),
+        forward: &curve as &dyn YieldTermStructure<f64>,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let ibor = IborCoupon::resolve(
+        index,
+        start,
+        end,
+        pay,
+        DayCounter::Act360,
+        None,
+        IborCouponConvention::default(),
+    )
+    .unwrap()
+    .with_ex_coupon_date(ex)
+    .unwrap();
+    let mut floating = FxResetFloatingCoupon::try_new(
+        FxResetUnderlyingCoupon::Ibor(ibor),
+        1000.,
+        0.,
+        0.015,
+        reset,
+    )
+    .unwrap();
+    let fixed = FxResetFixedCoupon::try_new(
+        FixedCouponPeriod {
+            accrual_start: start,
+            accrual_end: end,
+            reference_start: start,
+            reference_end: end,
+            payment_date: pay,
+            fraction: floating.accrual_fraction(),
+        },
+        1000.,
+        0.04,
+        DayCounter::Act360,
+        Compounding::Compounded(Frequency::Semiannual),
+        Some(ex),
+        reset,
+    )
+    .unwrap();
+    for (date, days) in [
+        (start, 0),
+        (ex.add_days(-1), 89),
+        (ex, -2),
+        (end, 0),
+        (pay, 0),
+    ] {
+        let fraction = f64::from(days) / 360.;
+        let growth = 1.02_f64.powf(2. * fraction.abs()) - 1.;
+        close(
+            fixed
+                .accrued_amount(date, &pair, XccyLeg::Quote, &fx, None)
+                .unwrap(),
+            1100. * growth * fraction.signum(),
+            1e-12,
+        );
+        close(
+            floating
+                .accrued_amount(date, &pair, XccyLeg::Quote, &fx, &rates, None)
+                .unwrap(),
+            1100. * 0.015 * fraction,
+            1e-12,
+        );
+    }
+    floating.gearing = 1.;
+    assert!(matches!(
+        floating.accrued_amount(ex, &pair, XccyLeg::Quote, &fx, &rates, None),
+        Err(DatedXccyError::Coupon(_))
+    ));
+    let expired = DiscountingFxResetMarket {
+        fx_history: &FxFixings::new(pair.clone(), vec![]).unwrap(),
+        ..fx
+    };
+    for date in [end, pay, pay.add_days(1)] {
+        assert_eq!(
+            floating.accrued_amount(date, &pair, XccyLeg::Quote, &expired, &rates, None),
+            Ok(0.)
+        );
+    }
+}
+
+#[test]
 fn fx_linked_cashflows_and_dated_fx_reset_leg_match_quantlib_156c70e_and_all_exchange_modes() {
     let today = d(2025, 10, 15);
     let cal = Arc::new(BitsetCalendar::target());
@@ -813,10 +923,20 @@ fn fx_linked_cashflows_and_dated_fx_reset_leg_match_quantlib_156c70e_and_all_exc
     );
 
     // Validation: fixing_date > value_date and TodayFixing::Require with missing today FX
-    assert_eq!(
-        FxResetObservation::try_new(d(2025, 10, 20), d(2025, 10, 19)),
-        Err(DatedXccyError::InvalidTerms)
-    );
+    for fixing_date in [r0.fixing_date, d(2025, 10, 20)] {
+        let invalid = FxResetObservation {
+            fixing_date,
+            value_date: fixing_date.add_days(-1),
+        };
+        assert_eq!(
+            FxResetObservation::try_new(fixing_date, invalid.value_date),
+            Err(DatedXccyError::InvalidTerms)
+        );
+        assert_eq!(
+            fx_mkt.fx_rate(&pair, XccyLeg::Quote, invalid),
+            Err(DatedXccyError::InvalidTerms)
+        );
+    }
     let only_past_fx = FxFixings::new(pair.clone(), vec![(r0.fixing_date, 1.0720)]).unwrap();
     let req_mkt = DiscountingFxResetMarket {
         fx_history: &only_past_fx,
@@ -1682,5 +1802,19 @@ fn spread_curve_dated_helper_exactness_and_fx_reset_zero_gearing_and_hybrid_comp
             )
             .unwrap();
         assert!(amt_d.val.is_finite() && amt_d.d[0] > 0.0);
+        let accrued = fc
+            .accrued_amount(
+                fc.accrual_start().add_days(1),
+                &pair,
+                XccyLeg::Quote,
+                &fx_mkt_d,
+                &rate_mkt_d,
+                Some(Dual::variable(0., 0)),
+            )
+            .unwrap();
+        assert_eq!(accrued.val, 0.);
+        close(accrued.d[0], 1_085_000. / 360., 1e-9);
+    } else {
+        panic!("expected a floating coupon");
     }
 }

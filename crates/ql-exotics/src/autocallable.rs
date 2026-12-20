@@ -1,4 +1,5 @@
 use ql_ad::{CONST_IDX, Real, TapeScope, TapeVar, smooth_min_slice};
+use ql_math::sample_moments::MonteCarloMoments;
 use thiserror::Error;
 
 /// Typed failures for the Monte Carlo autocallable service boundary.
@@ -30,6 +31,7 @@ pub struct WorstOfAutocallableSpec<T: Real> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AutocallableRiskReport {
     pub price: f64,
+    /// Population standard deviation of path prices divided by the square root of the path count.
     pub stderr: f64,
     pub autocall_probabilities: Vec<f64>,
     pub expected_life: f64,
@@ -37,8 +39,83 @@ pub struct AutocallableRiskReport {
     pub vegas: Vec<f64>,
     pub rate_rho: f64,
     pub corr_cega: Vec<Vec<f64>>,
+    /// Sample standard error across bin means, zero with a single bin.
     pub corr_cega_stderr: Vec<Vec<f64>>,
 }
+
+impl AutocallableRiskReport {
+    fn all_finite(&self) -> bool {
+        self.price.is_finite()
+            && self.stderr.is_finite()
+            && self.expected_life.is_finite()
+            && self.rate_rho.is_finite()
+            && self.autocall_probabilities.iter().all(|x| x.is_finite())
+            && self.spot_deltas.iter().all(|x| x.is_finite())
+            && self.vegas.iter().all(|x| x.is_finite())
+            && self
+                .corr_cega
+                .iter()
+                .chain(&self.corr_cega_stderr)
+                .flatten()
+                .all(|x| x.is_finite())
+    }
+}
+
+fn price_stderr(moments: &MonteCarloMoments, paths: usize) -> f64 {
+    // A rejected path leaves the legacy report nonfinite for the checked APIs to detect.
+    if moments.count() != paths {
+        return f64::NAN;
+    }
+    if paths == 1 {
+        return 0.0;
+    }
+    let n = paths as f64;
+    moments
+        .estimate()
+        .map_or(f64::NAN, |(_, se)| se * ((n - 1.0) / n).sqrt())
+}
+
+fn bin_count(paths: usize, requested: usize, columns: usize) -> Result<usize, String> {
+    let bins = requested.clamp(1, paths);
+    // Both modes assign path p to p * bins / paths and keep a row of risk per bin.
+    if (paths - 1).checked_mul(bins).is_none()
+        || bins > isize::MAX as usize / size_of::<f64>() / columns.max(1)
+    {
+        return Err("autocallable risk bin dimensions overflow".into());
+    }
+    Ok(bins)
+}
+
+fn correlation_risk(
+    n: usize,
+    counts: &[usize],
+    sensitivity: impl Fn(usize) -> f64,
+    bin_sum: impl Fn(usize, usize) -> f64,
+) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let mut cega = vec![vec![0.0; n]; n];
+    let mut errors = vec![vec![0.0; n]; n];
+    let mut pair = 0;
+    for i in 0..n {
+        for j in 0..i {
+            cega[i][j] = sensitivity(pair);
+            cega[j][i] = cega[i][j];
+            if counts.len() > 1 {
+                let mut moments = MonteCarloMoments::default();
+                let se = counts
+                    .iter()
+                    .enumerate()
+                    .try_for_each(|(bin, &size)| moments.push(bin_sum(bin, pair) / size as f64))
+                    .and_then(|_| moments.estimate())
+                    .map_or(f64::NAN, |(_, se)| se);
+                errors[i][j] = se;
+                errors[j][i] = se;
+            }
+            pair += 1;
+        }
+    }
+    (cega, errors)
+}
+
 /// Diagnostics returned alongside the single-sweep reverse-AAD autocallable risk report.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AutocallableReverseAadDiagnostics {
@@ -247,21 +324,23 @@ pub fn price_worst_of_autocallable_aad(
     type D = ql_ad::Dual<16>;
     let n = validate_dimensions(s)?;
     let m = s.observation_times.len();
-    let total_lanes = 2 * n + 1 + n * (n - 1) / 2;
+    let pairs = n * (n - 1) / 2;
+    let corr_start = 2 * n + 1;
+    let total_lanes = corr_start + pairs;
     let inv_refs: Vec<D> = s
         .spots
         .iter()
         .map(|&v| D::from_f64(1.0 / ref_spot(v)))
         .collect();
     let n_paths = np.max(1);
-    let n_bins = bins.clamp(1, n_paths);
+    let n_bins = bin_count(n_paths, bins, pairs)?;
     let t_last = *s.observation_times.last().unwrap();
     let mut all_d = vec![0.0; total_lanes];
     let mut price = 0.0;
-    let mut stderr = 0.0;
+    let mut moments = MonteCarloMoments::default();
     let mut call_probs = vec![0.0; m];
     let mut expected_life = 0.0;
-    let mut bin_cega = vec![0.0; n_bins * n * n];
+    let mut bin_cega = vec![0.0; n_bins * pairs];
     let mut bin_counts = vec![0usize; n_bins];
     let mut spots = vec![D::from_f64(0.0); n];
     let mut vols = vec![D::from_f64(0.0); n];
@@ -297,7 +376,7 @@ pub fn price_worst_of_autocallable_aad(
                 corr[i * n + j] = mk(s.correlation[i][j], None);
             }
         }
-        let mut g_idx = 2 * n + 1;
+        let mut g_idx = corr_start;
         for i in 0..n {
             for j in 0..i {
                 corr[i * n + j] = mk(s.correlation[i][j], Some(g_idx));
@@ -318,7 +397,6 @@ pub fn price_worst_of_autocallable_aad(
             prev = time;
         }
         let mut total = D::from_f64(0.0);
-        let mut sum_sq = 0.0;
         let mut exp_life = 0.0;
         for p in 0..n_paths {
             x.clone_from_slice(&spots);
@@ -393,26 +471,18 @@ pub fn price_worst_of_autocallable_aad(
             total += pv;
             let b = p * n_bins / n_paths;
             if chunk_base == 0 {
-                sum_sq += pv.val * pv.val;
+                let _ = moments.push(pv.val);
                 bin_counts[b] += 1;
             }
-            for i in 0..n {
-                for j in 0..i {
-                    let g_q = 2 * n + 1 + i * (i - 1) / 2 + j;
-                    if g_q >= chunk_base && g_q < chunk_base + 16 {
-                        let d_val = pv.d[g_q - chunk_base];
-                        bin_cega[(b * n + i) * n + j] += d_val;
-                        bin_cega[(b * n + j) * n + i] += d_val;
-                    }
-                }
+            for lane in corr_start.max(chunk_base)..total_lanes.min(chunk_base + 16) {
+                let pair = lane - corr_start;
+                bin_cega[b * pairs + pair] += pv.d[lane - chunk_base];
             }
         }
         let inv_n = 1.0 / n_paths as f64;
         let out = total * inv_n;
         if chunk_base == 0 {
             price = out.val;
-            let var = (sum_sq * inv_n - out.val * out.val).max(0.0);
-            stderr = (var / n_paths as f64).sqrt();
             for prob in &mut call_probs {
                 *prob *= inv_n;
             }
@@ -424,36 +494,22 @@ pub fn price_worst_of_autocallable_aad(
             }
         }
     }
-    let mut c = vec![vec![0.0; n]; n];
-    let mut c_err = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in 0..i {
-            let g_q = 2 * n + 1 + i * (i - 1) / 2 + j;
-            c[i][j] = all_d[g_q];
-            c[j][i] = all_d[g_q];
-            if n_bins > 1 {
-                let means: Vec<f64> = (0..n_bins)
-                    .filter(|&b| bin_counts[b] > 0)
-                    .map(|b| bin_cega[(b * n + i) * n + j] / bin_counts[b] as f64)
-                    .collect();
-                let bm = means.iter().sum::<f64>() / means.len() as f64;
-                let bv = means.iter().map(|&x| (x - bm) * (x - bm)).sum::<f64>()
-                    / (means.len() * (means.len() - 1).max(1)) as f64;
-                c_err[i][j] = bv.sqrt();
-                c_err[j][i] = c_err[i][j];
-            }
-        }
-    }
+    let (corr_cega, corr_cega_stderr) = correlation_risk(
+        n,
+        &bin_counts,
+        |pair| all_d[corr_start + pair],
+        |bin, pair| bin_cega[bin * pairs + pair],
+    );
     Ok(AutocallableRiskReport {
         price,
-        stderr,
+        stderr: price_stderr(&moments, n_paths),
         autocall_probabilities: call_probs,
         expected_life,
         spot_deltas: all_d[0..n].to_vec(),
         vegas: all_d[n..(2 * n)].to_vec(),
         rate_rho: all_d[2 * n],
-        corr_cega: c,
-        corr_cega_stderr: c_err,
+        corr_cega,
+        corr_cega_stderr,
     })
 }
 
@@ -519,7 +575,6 @@ pub fn price_worst_of_autocallable_reverse_aad_with_diagnostics(
     let n = validate_finite_spec_f64(s)?;
     let m = s.observation_times.len();
     let n_paths = np.max(1);
-    let n_bins = bins.clamp(1, n_paths);
     let t_last = *s.observation_times.last().unwrap();
 
     let _guard = TapeScope::guard();
@@ -582,9 +637,10 @@ pub fn price_worst_of_autocallable_reverse_aad_with_diagnostics(
     let mut rel = vec![V::from_f64(0.0); n];
 
     let mut total_pv = 0.0;
-    let mut sum_sq = 0.0;
+    let mut moments = MonteCarloMoments::default();
     let mut call_probs = vec![0.0; m];
     let mut exp_life = 0.0;
+    let n_bins = bin_count(n_paths, bins, mark).map_err(AutocallableError::InvalidInput)?;
     let mut bin_counts = vec![0usize; n_bins];
     let mut bin_mark_adj = vec![vec![0.0; mark]; n_bins];
     let mut adj_scratch: Vec<f64> = Vec::new();
@@ -657,7 +713,7 @@ pub fn price_worst_of_autocallable_reverse_aad_with_diagnostics(
 
         let pv_val = pv.val();
         total_pv += pv_val;
-        sum_sq += pv_val * pv_val;
+        let _ = moments.push(pv_val);
         let b = p * n_bins / n_paths;
         bin_counts[b] += 1;
 
@@ -683,32 +739,17 @@ pub fn price_worst_of_autocallable_reverse_aad_with_diagnostics(
     }
 
     let mut total_adj = vec![0.0; mark];
-    let mut bin_cega = vec![0.0; n_bins * n * n];
     TapeScope::with_active(|tape| {
-        for b in 0..n_bins {
-            if bin_counts[b] == 0 {
-                continue;
-            }
-            tape.propagate_mark_to_start(&mut bin_mark_adj[b]);
-            for (dst, &src) in total_adj.iter_mut().zip(&bin_mark_adj[b]) {
+        for adjoints in &mut bin_mark_adj {
+            tape.propagate_mark_to_start(adjoints);
+            for (dst, &src) in total_adj.iter_mut().zip(adjoints.iter()) {
                 *dst += src;
-            }
-            let mut pair_idx = 0usize;
-            for i in 0..n {
-                for j in 0..i {
-                    let d_val = bin_mark_adj[b][corr_vars[pair_idx].idx as usize];
-                    bin_cega[(b * n + i) * n + j] = d_val;
-                    bin_cega[(b * n + j) * n + i] = d_val;
-                    pair_idx += 1;
-                }
             }
         }
     });
 
     let inv_n = 1.0 / n_paths as f64;
     let price = total_pv * inv_n;
-    let var = (sum_sq * inv_n - price * price).max(0.0);
-    let stderr = (var / n_paths as f64).sqrt();
     for prob in &mut call_probs {
         *prob *= inv_n;
     }
@@ -724,56 +765,31 @@ pub fn price_worst_of_autocallable_reverse_aad_with_diagnostics(
         .collect();
     let rate_rho = total_adj[rate.idx as usize] * inv_n;
 
-    let mut c = vec![vec![0.0; n]; n];
-    let mut c_err = vec![vec![0.0; n]; n];
-    let mut pair_idx = 0usize;
-    for i in 0..n {
-        for j in 0..i {
-            let c_val = total_adj[corr_vars[pair_idx].idx as usize] * inv_n;
-            c[i][j] = c_val;
-            c[j][i] = c_val;
-            if n_bins > 1 {
-                let means: Vec<f64> = (0..n_bins)
-                    .filter(|&b| bin_counts[b] > 0)
-                    .map(|b| bin_cega[(b * n + i) * n + j] / bin_counts[b] as f64)
-                    .collect();
-                let bm = means.iter().sum::<f64>() / means.len() as f64;
-                let bv = means.iter().map(|&x| (x - bm) * (x - bm)).sum::<f64>()
-                    / (means.len() * (means.len() - 1).max(1)) as f64;
-                c_err[i][j] = bv.sqrt();
-                c_err[j][i] = c_err[i][j];
-            }
-            pair_idx += 1;
-        }
-    }
-
-    let all_finite = price.is_finite()
-        && stderr.is_finite()
-        && expected_life.is_finite()
-        && rate_rho.is_finite()
-        && call_probs.iter().all(|x| x.is_finite())
-        && spot_deltas.iter().all(|x| x.is_finite())
-        && vegas.iter().all(|x| x.is_finite())
-        && c.iter().all(|row| row.iter().all(|x| x.is_finite()))
-        && c_err.iter().all(|row| row.iter().all(|x| x.is_finite()));
-    if !all_finite {
+    let (corr_cega, corr_cega_stderr) = correlation_risk(
+        n,
+        &bin_counts,
+        |pair| total_adj[corr_vars[pair].idx as usize] * inv_n,
+        |bin, pair| bin_mark_adj[bin][corr_vars[pair].idx as usize],
+    );
+    let report = AutocallableRiskReport {
+        price,
+        stderr: price_stderr(&moments, n_paths),
+        autocall_probabilities: call_probs,
+        expected_life,
+        spot_deltas,
+        vegas,
+        rate_rho,
+        corr_cega,
+        corr_cega_stderr,
+    };
+    if !report.all_finite() {
         return Err(AutocallableError::InvalidInput(
             "non-finite autocallable reverse-AAD output".into(),
         ));
     }
 
     Ok(AutocallableReverseAadDiagnostics {
-        report: AutocallableRiskReport {
-            price,
-            stderr,
-            autocall_probabilities: call_probs,
-            expected_life,
-            spot_deltas,
-            vegas,
-            rate_rho,
-            corr_cega: c,
-            corr_cega_stderr: c_err,
-        },
+        report,
         prefix_tape_len: mark,
         peak_tape_len,
     })
@@ -875,5 +891,9 @@ pub fn try_price_worst_of_autocallable_aad(
     if bins == 0 {
         return Err("positive bin count required".into());
     }
-    price_worst_of_autocallable_aad(s, paths, bins, seed)
+    let report = price_worst_of_autocallable_aad(s, paths, bins, seed)?;
+    if !report.all_finite() {
+        return Err("non-finite autocallable AAD output".into());
+    }
+    Ok(report)
 }

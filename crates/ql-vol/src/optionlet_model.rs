@@ -1,6 +1,6 @@
 //! Checked unit-notional option prices and annual implied volatilities.
 use crate::{bachelier_price, implied_normal_vol};
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use thiserror::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,20 +53,22 @@ impl<T: Real> OptionletModel<T> {
         vol: T,
         call: bool,
     ) -> Result<T, OptionletError> {
-        if !time.is_finite() || time < 0. || !vol.all_lanes_finite() || vol.val() < 0. {
-            return Err(OptionletError::InvalidInput);
-        }
-        let (f, k) = self.coordinates(forward, strike)?;
-        let t = T::from_f64(time);
-        let price = match self {
-            Self::Normal => bachelier_price(f, k, vol, t, T::one(), call),
-            Self::ShiftedLognormal { .. } => {
-                crate::black::black76_with_difference(f, k, forward - strike, vol, t, call)
+        TapeScope::rollback_on_err(|| {
+            if !time.is_finite() || time < 0. || !vol.all_lanes_finite() || vol.val() < 0. {
+                return Err(OptionletError::InvalidInput);
             }
-        };
-        (price.all_lanes_finite() && price.val() >= 0.)
-            .then_some(price)
-            .ok_or(OptionletError::Numerical)
+            let (f, k) = self.coordinates(forward, strike)?;
+            let t = T::from_f64(time);
+            let price = match self {
+                Self::Normal => bachelier_price(f, k, vol, t, T::one(), call),
+                Self::ShiftedLognormal { .. } => {
+                    crate::black::black76_with_difference(f, k, forward - strike, vol, t, call)
+                }
+            };
+            (price.all_lanes_finite() && price.val() >= 0.)
+                .then_some(price)
+                .ok_or(OptionletError::Numerical)
+        })
     }
 }
 impl OptionletModel<f64> {

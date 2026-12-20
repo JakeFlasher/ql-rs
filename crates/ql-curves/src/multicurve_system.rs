@@ -2,23 +2,16 @@
 //! `QuantLib::GlobalBootstrap`) with analytical cross-curve implicit-function Jacobians
 //! and exact `Dual2<2>` second-order quote Hessians.
 
-use crate::bootstrap::{BootstrapError, IrsSwapInstrument, SingleCurveHelper};
+use crate::bootstrap::{
+    BootstrapError, CurveJets, CurveLayout, EquilibratedIft, HoldingHessian, IrsSwapInstrument,
+    SingleCurveHelper, swap_periods,
+};
 use crate::curves::{DiscountCurve, YieldTermStructure};
-use nalgebra::{DMatrix, DVector, LU};
+use nalgebra::{DMatrix, DVector};
 use ql_ad::{Dual, Dual2, IftSystemSensitivity, Real, TapeScope, TapeVar};
-use ql_time::{Date, DayCounter, Frequency, Period};
+use ql_time::{Date, DayCounter, Frequency};
 use std::ops::Range;
 use std::sync::Arc;
-
-fn scale_period(period: Period, k: i32) -> Period {
-    match period {
-        Period::Days(n) => Period::Days(n.saturating_mul(k)),
-        Period::Weeks(n) => Period::Weeks(n.saturating_mul(k)),
-        Period::Months(n) => Period::Months(n.saturating_mul(k)),
-        Period::Years(n) => Period::Years(n.saturating_mul(k)),
-        Period::Frequency(n, f) => Period::Frequency(n.saturating_mul(k), f),
-    }
-}
 
 /// Retained exact second-order evaluator for one instrument row over `[DiscountCurve<Dual2<2>>]`
 /// and live market quote `Dual2<2>`.
@@ -309,6 +302,36 @@ impl MultiCurveHelper for SingleCurveMultiAdapter<'_> {
     }
 }
 
+/// Request the discounted accrual annuity only for the leg carrying a par spread.
+fn floating_leg_pv<T: Real>(
+    periods: impl Iterator<Item = (Date, Date)>,
+    projection: &DiscountCurve<T>,
+    discount: &DiscountCurve<T>,
+    curve_dc: &DayCounter,
+    leg_dc: &DayCounter,
+    mut annuity: Option<&mut T>,
+) -> T {
+    let mut pv = T::zero();
+    let rescale = leg_dc != curve_dc;
+    for (prev, next) in periods {
+        let t1 = curve_dc.year_fraction(projection.reference_date(), prev, None, None);
+        let t2 = curve_dc.year_fraction(projection.reference_date(), next, None, None);
+        let t_pay = curve_dc.year_fraction(discount.reference_date(), next, None, None);
+        let p = discount.discount_factor(t_pay);
+        let mut amount = projection.discount_factor(t1) / projection.discount_factor(t2) - T::one();
+        let tau = leg_dc.year_fraction(prev, next, None, None);
+        if rescale {
+            let tau_curve = curve_dc.year_fraction(prev, next, None, None).max(1e-14);
+            amount = amount * (tau / tau_curve);
+        }
+        pv += amount * p;
+        if let Some(a) = annuity.as_deref_mut() {
+            *a += p * tau;
+        }
+    }
+    pv
+}
+
 /// Fixed-vs-floating interest-rate swap helper projecting floating coupons on `proj_idx`
 /// and discounting both legs on `disc_idx`.
 #[derive(Debug, Clone, PartialEq)]
@@ -372,57 +395,19 @@ impl DiscountedIrsMultiHelper {
         let float_dc = self.float_day_counter.as_ref().unwrap_or(curve_dc);
 
         let mut fixed_ann = T::zero();
-        let mut prev = self.swap.start;
-        let fix_period = Period::from(self.swap.frequency);
-        let mut k = 1i32;
-        while prev < self.swap.end {
-            let next = self
-                .swap
-                .start
-                .add_period(scale_period(fix_period, k), false)
-                .min(self.swap.end);
+        for (prev, next) in swap_periods(self.swap.start, self.swap.end, self.swap.frequency) {
             let tau = self.swap.day_counter.year_fraction(prev, next, None, None);
             let t_pay = curve_dc.year_fraction(disc.reference_date(), next, None, None);
             fixed_ann += disc.discount_factor(t_pay) * tau;
-            if next <= prev {
-                break;
-            }
-            prev = next;
-            k = k.saturating_add(1);
         }
-
-        let mut floating_pv = T::zero();
-        let mut f_prev = self.swap.start;
-        let flt_period = Period::from(float_freq);
-        let mut f_k = 1i32;
-        while f_prev < self.swap.end {
-            let f_next = self
-                .swap
-                .start
-                .add_period(scale_period(flt_period, f_k), false)
-                .min(self.swap.end);
-            let t1 = curve_dc.year_fraction(proj.reference_date(), f_prev, None, None);
-            let t2 = curve_dc.year_fraction(proj.reference_date(), f_next, None, None);
-            let t_pay = curve_dc.year_fraction(disc.reference_date(), f_next, None, None);
-            let p_disc = disc.discount_factor(t_pay);
-            let fwd_amount = if float_dc == curve_dc {
-                proj.discount_factor(t1) / proj.discount_factor(t2) - T::one()
-            } else {
-                let tau_proj = curve_dc
-                    .year_fraction(f_prev, f_next, None, None)
-                    .max(1e-14);
-                let tau_flt = float_dc.year_fraction(f_prev, f_next, None, None);
-                (proj.discount_factor(t1) / proj.discount_factor(t2) - T::one())
-                    * (tau_flt / tau_proj)
-            };
-            floating_pv += fwd_amount * p_disc;
-            if f_next <= f_prev {
-                break;
-            }
-            f_prev = f_next;
-            f_k = f_k.saturating_add(1);
-        }
-
+        let floating_pv = floating_leg_pv(
+            swap_periods(self.swap.start, self.swap.end, float_freq),
+            proj,
+            disc,
+            curve_dc,
+            float_dc,
+            None,
+        );
         floating_pv / fixed_ann
     }
 
@@ -542,70 +527,23 @@ impl TenorBasisMultiHelper {
         cb: &DiscountCurve<T>,
         disc: &DiscountCurve<T>,
     ) -> T {
-        let curve_dc = &self.curve_day_counter;
-
-        let mut pv_a = T::zero();
-        let mut prev_a = self.start;
-        let period_a = Period::from(self.freq_a);
-        let mut k_a = 1i32;
-        while prev_a < self.end {
-            let next_a = self
-                .start
-                .add_period(scale_period(period_a, k_a), false)
-                .min(self.end);
-            let t1 = curve_dc.year_fraction(ca.reference_date(), prev_a, None, None);
-            let t2 = curve_dc.year_fraction(ca.reference_date(), next_a, None, None);
-            let t_pay = curve_dc.year_fraction(disc.reference_date(), next_a, None, None);
-            let p_disc = disc.discount_factor(t_pay);
-            let fwd_amt = if &self.day_counter_a == curve_dc {
-                ca.discount_factor(t1) / ca.discount_factor(t2) - T::one()
-            } else {
-                let tau_curve = curve_dc
-                    .year_fraction(prev_a, next_a, None, None)
-                    .max(1e-14);
-                let tau_leg = self.day_counter_a.year_fraction(prev_a, next_a, None, None);
-                (ca.discount_factor(t1) / ca.discount_factor(t2) - T::one()) * (tau_leg / tau_curve)
-            };
-            pv_a += fwd_amt * p_disc;
-            if next_a <= prev_a {
-                break;
-            }
-            prev_a = next_a;
-            k_a = k_a.saturating_add(1);
-        }
-
-        let mut pv_b0 = T::zero();
+        let pv_a = floating_leg_pv(
+            swap_periods(self.start, self.end, self.freq_a),
+            ca,
+            disc,
+            &self.curve_day_counter,
+            &self.day_counter_a,
+            None,
+        );
         let mut ann_b = T::zero();
-        let mut prev_b = self.start;
-        let period_b = Period::from(self.freq_b);
-        let mut k_b = 1i32;
-        while prev_b < self.end {
-            let next_b = self
-                .start
-                .add_period(scale_period(period_b, k_b), false)
-                .min(self.end);
-            let t1 = curve_dc.year_fraction(cb.reference_date(), prev_b, None, None);
-            let t2 = curve_dc.year_fraction(cb.reference_date(), next_b, None, None);
-            let t_pay = curve_dc.year_fraction(disc.reference_date(), next_b, None, None);
-            let tau_b = self.day_counter_b.year_fraction(prev_b, next_b, None, None);
-            let p_disc = disc.discount_factor(t_pay);
-            let fwd_amt = if &self.day_counter_b == curve_dc {
-                cb.discount_factor(t1) / cb.discount_factor(t2) - T::one()
-            } else {
-                let tau_curve = curve_dc
-                    .year_fraction(prev_b, next_b, None, None)
-                    .max(1e-14);
-                (cb.discount_factor(t1) / cb.discount_factor(t2) - T::one()) * (tau_b / tau_curve)
-            };
-            pv_b0 += fwd_amt * p_disc;
-            ann_b += p_disc * tau_b;
-            if next_b <= prev_b {
-                break;
-            }
-            prev_b = next_b;
-            k_b = k_b.saturating_add(1);
-        }
-
+        let pv_b0 = floating_leg_pv(
+            swap_periods(self.start, self.end, self.freq_b),
+            cb,
+            disc,
+            &self.curve_day_counter,
+            &self.day_counter_b,
+            Some(&mut ann_b),
+        );
         (pv_a - pv_b0) / ann_b
     }
 
@@ -1112,308 +1050,41 @@ fn solve_lm_step(
         .filter(|dx| dx.iter().all(|v| v.is_finite()))
 }
 
-struct MultiCurveEquilibratedIft {
-    row_scales: Vec<f64>,
-    dimless_scales: Vec<f64>,
-    b_hat: DMatrix<f64>,
-    lu: LU<f64, nalgebra::Dyn, nalgebra::Dyn>,
-    lu_t: LU<f64, nalgebra::Dyn, nalgebra::Dyn>,
+struct SeededMultiJet2Curves<'a> {
+    rows: &'a [Option<RetainedMultiRowJet2>],
+    curves: Vec<DiscountCurve<Dual2<2>>>,
+    offsets: &'a [usize],
 }
 
-impl MultiCurveEquilibratedIft {
-    fn try_from_system(
-        sys: &MultiCurveSystem,
-        require_row_jets: bool,
-    ) -> Result<Self, BootstrapError> {
-        if !sys.is_exact_square {
-            return Err(BootstrapError::Solver(
-                "exact implicit-function quote sensitivities require square unpenalized calibration"
-                    .into(),
-            ));
+impl<'a> SeededMultiJet2Curves<'a> {
+    fn try_new(sys: &'a MultiCurveSystem) -> Result<Self, BootstrapError> {
+        let curves = sys.split_nodes(&sys.parameters, |nodes| {
+            nodes.iter().copied().map(Dual2::from_value).collect()
+        })?;
+        Ok(Self {
+            curves,
+            offsets: &sys.curve_pillar_offsets,
+            rows: &sys.row_jets,
+        })
+    }
+}
+
+impl CurveJets for SeededMultiJet2Curves<'_> {
+    fn seed(&mut self, x_u: &[f64], x_v: &[f64]) {
+        for (curve, &base) in self.curves.iter_mut().zip(self.offsets) {
+            for (k, node) in curve.discounts.iter_mut().enumerate() {
+                node.d1 = [x_u[base + k], x_v[base + k]];
+            }
         }
-        let n = sys.parameters.len();
-        let m = sys.quotes.len();
-        if n == 0
-            || m != n
-            || sys.sensitivity.j_theta.nrows() != n
-            || sys.sensitivity.j_theta.ncols() != n
-            || sys.sensitivity.j_q.nrows() != n
-            || sys.sensitivity.j_q.ncols() != m
-            || sys.parameters.iter().any(|x| !x.is_finite() || *x <= 0.0)
-            || sys.quotes.iter().any(|q| !q.is_finite())
-        {
-            return Err(BootstrapError::InvalidInput);
-        }
-        if require_row_jets && !sys.has_complete_row_jets() {
+    }
+
+    fn residual(&self, row: usize, quote: Dual2<2>) -> Result<Dual2<2>, BootstrapError> {
+        let Some(RetainedMultiRowJet2(eval)) = self.rows[row].as_ref() else {
             return Err(BootstrapError::Solver(
                 "incomplete exact second-order calibration evaluators".into(),
             ));
-        }
-        if !sys.matches_snapshot() {
-            return Err(BootstrapError::Solver(
-                "stale or mutated calibrated multi-curve snapshot".into(),
-            ));
-        }
-
-        let a = &sys.sensitivity.j_theta;
-        let b = &sys.sensitivity.j_q;
-        let mut row_scales = Vec::with_capacity(n);
-        let mut dimless_scales = Vec::with_capacity(n);
-
-        for i in 0..n {
-            let mut r_max = 0.0_f64;
-            let mut r_dimless = 0.0_f64;
-            for j in 0..n {
-                let a_ij = a[(i, j)];
-                if !a_ij.is_finite() {
-                    return Err(BootstrapError::Solver(
-                        "non-finite calibration Jacobian".into(),
-                    ));
-                }
-                r_max = r_max.max(a_ij.abs());
-                let d_ij = (a_ij * sys.parameters[j]).abs();
-                if !d_ij.is_finite() {
-                    return Err(BootstrapError::Solver(
-                        "non-finite calibration Jacobian".into(),
-                    ));
-                }
-                r_dimless = r_dimless.max(d_ij);
-            }
-            let mut bq_dimless = 0.0_f64;
-            for l in 0..m {
-                let b_il = b[(i, l)];
-                if !b_il.is_finite() {
-                    return Err(BootstrapError::Solver("non-finite quote Jacobian".into()));
-                }
-                let bq_il = (b_il * sys.quotes[l].abs().max(1.0)).abs();
-                if !bq_il.is_finite() {
-                    return Err(BootstrapError::Solver("non-finite quote Jacobian".into()));
-                }
-                bq_dimless = bq_dimless.max(bq_il);
-            }
-            if r_max == 0.0 || !r_max.is_finite() || r_dimless == 0.0 || !r_dimless.is_finite() {
-                return Err(BootstrapError::Solver(
-                    "singular calibration Jacobian".into(),
-                ));
-            }
-            if bq_dimless > 0.0 && r_dimless <= 1e-18 * bq_dimless {
-                return Err(BootstrapError::Solver(
-                    "near-singular calibration Jacobian".into(),
-                ));
-            }
-            row_scales.push(r_max);
-            dimless_scales.push(r_dimless);
-        }
-
-        let a_hat = DMatrix::from_fn(n, n, |i, j| a[(i, j)] / row_scales[i]);
-        let b_hat = DMatrix::from_fn(n, m, |i, l| b[(i, l)] / row_scales[i]);
-        if a_hat.iter().any(|v| !v.is_finite()) || b_hat.iter().any(|v| !v.is_finite()) {
-            return Err(BootstrapError::Solver(
-                "non-finite equilibrated calibration Jacobian".into(),
-            ));
-        }
-
-        // Physical log-DF Jacobian F_{ln theta} row-equilibrated without per-column rescaling,
-        // matching EquilibratedIft in bootstrap.rs.
-        let m_hat = DMatrix::from_fn(n, n, |i, j| {
-            (a[(i, j)] * sys.parameters[j]) / dimless_scales[i]
-        });
-        if m_hat.iter().any(|v| !v.is_finite()) {
-            return Err(BootstrapError::Solver(
-                "non-finite equilibrated calibration Jacobian".into(),
-            ));
-        }
-        let sv = m_hat.svd(false, false).singular_values;
-        let s_max = sv.iter().copied().fold(0.0_f64, f64::max);
-        let s_min = sv.iter().copied().fold(f64::INFINITY, f64::min);
-        if sv.iter().any(|s| !s.is_finite()) || s_max == 0.0 || s_min <= 1e-12 * s_max {
-            return Err(BootstrapError::Solver(
-                "rank-deficient calibration Jacobian".into(),
-            ));
-        }
-
-        let lu = a_hat.clone().lu();
-        let lu_t = a_hat.transpose().lu();
-        if !lu.is_invertible() || !lu_t.is_invertible() {
-            return Err(BootstrapError::Solver(
-                "singular calibration Jacobian".into(),
-            ));
-        }
-
-        Ok(Self {
-            row_scales,
-            dimless_scales,
-            b_hat,
-            lu,
-            lu_t,
-        })
-    }
-
-    fn solve_jacobian(&self) -> Result<DMatrix<f64>, BootstrapError> {
-        let rhs = -&self.b_hat;
-        let x = self
-            .lu
-            .solve(&rhs)
-            .ok_or_else(|| BootstrapError::Solver("singular calibration Jacobian".into()))?;
-        if x.iter().any(|v| !v.is_finite()) {
-            return Err(BootstrapError::Solver(
-                "non-finite tangent calibration sensitivity".into(),
-            ));
-        }
-        Ok(x)
-    }
-
-    fn solve_tangent(&self, dir: &[f64]) -> Result<DVector<f64>, BootstrapError> {
-        let rhs = -&self.b_hat * DVector::from_column_slice(dir);
-        let x = self
-            .lu
-            .solve(&rhs)
-            .ok_or_else(|| BootstrapError::Solver("singular calibration Jacobian".into()))?;
-        if x.iter().any(|v| !v.is_finite()) {
-            return Err(BootstrapError::Solver(
-                "non-finite tangent calibration sensitivity".into(),
-            ));
-        }
-        Ok(x)
-    }
-
-    fn solve_scaled_adjoint(&self, g_theta: &[f64]) -> Result<DVector<f64>, BootstrapError> {
-        let rhs = DVector::from_column_slice(g_theta);
-        let hat_lambda = self
-            .lu_t
-            .solve(&rhs)
-            .ok_or_else(|| BootstrapError::Solver("singular calibration Jacobian".into()))?;
-        if hat_lambda.iter().any(|v| !v.is_finite()) {
-            return Err(BootstrapError::Solver(
-                "non-finite adjoint calibration sensitivity".into(),
-            ));
-        }
-        Ok(hat_lambda)
-    }
-}
-
-struct SeededMultiJet2Curves {
-    curves: Vec<DiscountCurve<Dual2<2>>>,
-    offsets: Vec<usize>,
-}
-
-impl SeededMultiJet2Curves {
-    fn try_new(sys: &MultiCurveSystem) -> Result<Self, BootstrapError> {
-        if sys.curves.is_empty() || sys.curve_pillar_offsets.len() != sys.curves.len() + 1 {
-            return Err(BootstrapError::InvalidInput);
-        }
-        let mut curves = Vec::with_capacity(sys.curves.len());
-        for (c_idx, c) in sys.curves.iter().enumerate() {
-            let start = sys.curve_pillar_offsets[c_idx];
-            let end = sys.curve_pillar_offsets[c_idx + 1];
-            if end > sys.parameters.len() || c.times.len() != end - start {
-                return Err(BootstrapError::InvalidInput);
-            }
-            curves.push(DiscountCurve::new(
-                c.reference_date,
-                c.times.clone(),
-                sys.parameters[start..end]
-                    .iter()
-                    .copied()
-                    .map(Dual2::from_value)
-                    .collect(),
-            ));
-        }
-        Ok(Self {
-            curves,
-            offsets: sys.curve_pillar_offsets.clone(),
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn contract_pair(
-        &mut self,
-        sys: &MultiCurveSystem,
-        row_scales: &[f64],
-        dimless_scales: &[f64],
-        x_u: &[f64],
-        u: &[f64],
-        x_v: &[f64],
-        v: &[f64],
-        hat_lambda: &[f64],
-        verify_all_rows: bool,
-    ) -> Result<f64, BootstrapError> {
-        for c_idx in 0..self.curves.len() {
-            let base = self.offsets[c_idx];
-            let len = self.offsets[c_idx + 1] - base;
-            for (k, node) in self.curves[c_idx]
-                .discounts
-                .iter_mut()
-                .enumerate()
-                .take(len)
-            {
-                let p = base + k;
-                node.d1 = [x_u[p], x_v[p]];
-            }
-        }
-        let mut sum = 0.0_f64;
-        let n = sys.parameters.len();
-        for r in 0..n {
-            if !verify_all_rows && hat_lambda[r] == 0.0 {
-                continue;
-            }
-            let q_seeded = Dual2 {
-                val: sys.quotes[r],
-                d1: [u[r], v[r]],
-                d2: [[0.0; 2]; 2],
-            };
-            let Some(RetainedMultiRowJet2(eval)) = sys.row_jets[r].as_ref() else {
-                return Err(BootstrapError::Solver(
-                    "incomplete exact second-order calibration evaluators".into(),
-                ));
-            };
-            let res = eval(&self.curves, q_seeded);
-            if !res.all_lanes_finite() {
-                return Err(BootstrapError::Solver(
-                    "non-finite second-order calibration residual".into(),
-                ));
-            }
-            if verify_all_rows {
-                let root_tol = 1e-7
-                    * (dimless_scales[r]
-                        + (sys.sensitivity.j_q[(r, r)] * sys.quotes[r]).abs()
-                        + row_scales[r] * 1e-8);
-                if res.val.abs() > root_tol {
-                    return Err(BootstrapError::Solver(
-                        "inconsistent second-order calibration residual at root".into(),
-                    ));
-                }
-                let mut lin_u = (sys.sensitivity.j_q[(r, r)] * u[r]).abs();
-                let mut lin_v = (sys.sensitivity.j_q[(r, r)] * v[r]).abs();
-                for j in 0..n {
-                    let a_rj = sys.sensitivity.j_theta[(r, j)];
-                    lin_u = lin_u.max((a_rj * x_u[j]).abs());
-                    lin_v = lin_v.max((a_rj * x_v[j]).abs());
-                }
-                if res.d1[0].abs() > 1e-7 * (lin_u + row_scales[r] * 1e-8)
-                    || res.d1[1].abs() > 1e-7 * (lin_v + row_scales[r] * 1e-8)
-                {
-                    return Err(BootstrapError::Solver(
-                        "inconsistent second-order calibration tangent".into(),
-                    ));
-                }
-            }
-            if hat_lambda[r] != 0.0 {
-                let term = hat_lambda[r] * (res.d2[0][1] / row_scales[r]);
-                if !term.is_finite() {
-                    return Err(BootstrapError::Solver(
-                        "non-finite calibration curvature contraction".into(),
-                    ));
-                }
-                sum += term;
-            }
-        }
-        if !sum.is_finite() {
-            return Err(BootstrapError::Solver(
-                "non-finite calibration curvature contraction".into(),
-            ));
-        }
-        Ok(sum)
+        };
+        Ok(eval(&self.curves, quote))
     }
 }
 
@@ -2142,9 +1813,35 @@ impl MultiCurveSystem {
             && self.row_jets.iter().all(Option::is_some)
     }
 
+    fn checked_ift(&self, require_row_jets: bool) -> Result<EquilibratedIft<'_>, BootstrapError> {
+        if !self.is_exact_square {
+            return Err(BootstrapError::Solver(
+                "exact implicit-function quote sensitivities require square unpenalized calibration"
+                    .into(),
+            ));
+        }
+        EquilibratedIft::check_inputs(&self.parameters, &self.quotes, &self.sensitivity)?;
+        if require_row_jets && !self.has_complete_row_jets() {
+            return Err(BootstrapError::Solver(
+                "incomplete exact second-order calibration evaluators".into(),
+            ));
+        }
+        if !self.matches_snapshot() {
+            return Err(BootstrapError::Solver(
+                "stale or mutated calibrated multi-curve snapshot".into(),
+            ));
+        }
+        EquilibratedIft::factor(
+            &self.parameters,
+            &self.quotes,
+            &self.sensitivity,
+            CurveLayout::Global,
+        )
+    }
+
     /// Run the physical log-DF rank-deficiency and snapshot integrity verification.
     pub fn verify_well_conditioned(&self) -> Result<(), BootstrapError> {
-        MultiCurveEquilibratedIft::try_from_system(self, false).map(|_| ())
+        self.checked_ift(false).map(|_| ())
     }
 
     /// Parameter slice range `start..end` in `self.parameters` belonging to `curve_idx`.
@@ -2157,28 +1854,38 @@ impl MultiCurveSystem {
         }
     }
 
+    fn split_nodes<S, T: Real>(
+        &self,
+        nodes: &[S],
+        discounts: impl Fn(&[S]) -> Vec<T>,
+    ) -> Result<Vec<DiscountCurve<T>>, BootstrapError> {
+        let offsets = &self.curve_pillar_offsets;
+        if self.curves.is_empty()
+            || nodes.len() != self.parameters.len()
+            || offsets.len() != self.curves.len() + 1
+            || offsets.first() != Some(&0)
+            || offsets.last() != Some(&nodes.len())
+        {
+            return Err(BootstrapError::InvalidInput);
+        }
+        let mut out = Vec::with_capacity(self.curves.len());
+        for (c, pair) in self.curves.iter().zip(offsets.windows(2)) {
+            let slice = nodes
+                .get(pair[0]..pair[1])
+                .ok_or(BootstrapError::InvalidInput)?;
+            let dc = DiscountCurve::try_new(c.reference_date, c.times.clone(), discounts(slice))
+                .map_err(|_| BootstrapError::InvalidInput)?;
+            out.push(dc);
+        }
+        Ok(out)
+    }
+
     /// Reconstruct AD `DiscountCurve<T>` instances from a flat parameter slice `nodes` of length `N`.
     pub fn split_ad_curves<T: Real>(
         &self,
         nodes: &[T],
     ) -> Result<Vec<DiscountCurve<T>>, BootstrapError> {
-        TapeScope::rollback_on_err(|| {
-            if nodes.len() != self.parameters.len()
-                || self.curve_pillar_offsets.len() != self.curves.len() + 1
-            {
-                return Err(BootstrapError::InvalidInput);
-            }
-            let mut out = Vec::with_capacity(self.curves.len());
-            for (c_idx, c) in self.curves.iter().enumerate() {
-                let s = self.curve_pillar_offsets[c_idx];
-                let e = self.curve_pillar_offsets[c_idx + 1];
-                let dc =
-                    DiscountCurve::try_new(c.reference_date, c.times.clone(), nodes[s..e].to_vec())
-                        .map_err(|_| BootstrapError::InvalidInput)?;
-                out.push(dc);
-            }
-            Ok(out)
-        })
+        TapeScope::rollback_on_err(|| self.split_nodes(nodes, <[T]>::to_vec))
     }
 
     /// Infallible convenience wrapper around [`Self::split_ad_curves`] for pricer closures.
@@ -2203,7 +1910,7 @@ impl MultiCurveSystem {
     /// Checked cross-curve Jacobian $\partial \theta / \partial q$ (`N x M`) with physical
     /// log-DF rank verification.
     pub fn try_jacobian_dtheta_dq(&self) -> Result<DMatrix<f64>, BootstrapError> {
-        let ift = MultiCurveEquilibratedIft::try_from_system(self, false)?;
+        let ift = self.checked_ift(false)?;
         ift.solve_jacobian()
     }
 
@@ -2233,31 +1940,15 @@ impl MultiCurveSystem {
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let ift = MultiCurveEquilibratedIft::try_from_system(self, false)?;
-        let guard = TapeScope::guard();
-        let vars: Vec<_> = self
-            .parameters
-            .iter()
-            .map(|&x| TapeScope::with_active(|t| t.input(x)))
-            .collect();
-        let out = pricer(&vars);
-        let adj = TapeScope::gradient_from(out);
-        let g_theta: Vec<f64> = vars.iter().map(|v| adj.gradient(*v)).collect();
-        let value = out.val;
-        if let Some(mut tape) = guard.stop() {
-            tape.clear();
-        }
+        let ift = self.checked_ift(false)?;
+        let (value, g_theta) = TapeScope::value_and_gradient(&self.parameters, pricer);
         if !value.is_finite() || g_theta.iter().any(|x| !x.is_finite()) {
             return Err(BootstrapError::Solver(
                 "non-finite holding value or pillar gradient".into(),
             ));
         }
         let hat_lambda = ift.solve_scaled_adjoint(&g_theta)?;
-        let dv_vec = -&ift.b_hat.transpose() * &hat_lambda;
-        let dv01: Vec<f64> = dv_vec.iter().copied().collect();
-        if dv01.iter().any(|x| !x.is_finite()) {
-            return Err(BootstrapError::Solver("non-finite quote DV01".into()));
-        }
+        let dv01 = ift.quote_gradient(&hat_lambda, &[])?;
         Ok((value, dv01))
     }
 
@@ -2265,118 +1956,8 @@ impl MultiCurveSystem {
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let guard = TapeScope::guard();
-        let vars: Vec<_> = self
-            .parameters
-            .iter()
-            .map(|&x| TapeScope::with_active(|t| t.input(x)))
-            .collect();
-        let out = pricer(&vars);
-        let adj = TapeScope::gradient_from(out);
-        let pillar: Vec<f64> = vars.iter().map(|v| adj.gradient(*v)).collect();
-        let value = out.val;
-        if let Some(mut tape) = guard.stop() {
-            tape.clear();
-        }
+        let (value, pillar) = TapeScope::value_and_gradient(&self.parameters, pricer);
         (value, self.sensitivity.vjp(&pillar))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn exact_dv01_and_gamma_from_holding(
-        &self,
-        value: f64,
-        g_theta: &[f64],
-        g_q: Option<&[f64]>,
-        h_theta_theta: &DMatrix<f64>,
-        h_theta_q: Option<&DMatrix<f64>>,
-        h_q_q: Option<&DMatrix<f64>>,
-    ) -> Result<(f64, Vec<f64>, DMatrix<f64>), BootstrapError> {
-        if !value.is_finite()
-            || g_theta.iter().any(|x| !x.is_finite())
-            || h_theta_theta.iter().any(|x| !x.is_finite())
-            || g_q.is_some_and(|gq| gq.iter().any(|x| !x.is_finite()))
-            || h_theta_q.is_some_and(|htq| htq.iter().any(|x| !x.is_finite()))
-            || h_q_q.is_some_and(|hqq| hqq.iter().any(|x| !x.is_finite()))
-        {
-            return Err(BootstrapError::Solver(
-                "non-finite holding value, gradient, or Hessian".into(),
-            ));
-        }
-
-        let ift = MultiCurveEquilibratedIft::try_from_system(self, true)?;
-        let x_mat = ift.solve_jacobian()?;
-        let hat_lambda = ift.solve_scaled_adjoint(g_theta)?;
-        let m = self.quotes.len();
-        let n = self.parameters.len();
-
-        let mut dv_vec = -&ift.b_hat.transpose() * &hat_lambda;
-        if let Some(gq) = g_q {
-            for a in 0..m {
-                dv_vec[a] += gq[a];
-            }
-        }
-        let dv01: Vec<f64> = dv_vec.iter().copied().collect();
-        if dv01.iter().any(|x| !x.is_finite()) {
-            return Err(BootstrapError::Solver("non-finite quote DV01".into()));
-        }
-
-        let mut gamma = x_mat.transpose() * h_theta_theta * &x_mat;
-        if let Some(htq) = h_theta_q {
-            let cross = x_mat.transpose() * htq;
-            gamma += &cross + cross.transpose();
-        }
-        if let Some(hqq) = h_q_q {
-            gamma += hqq;
-        }
-
-        let mut curves_ws = SeededMultiJet2Curves::try_new(self)?;
-        let mut x_a = vec![0.0_f64; n];
-        let mut x_b = vec![0.0_f64; n];
-        let mut u = vec![0.0_f64; m];
-        let mut v = vec![0.0_f64; m];
-        let lambda_slice = hat_lambda.as_slice();
-
-        for a in 0..m {
-            for p in 0..n {
-                x_a[p] = x_mat[(p, a)];
-            }
-            u[a] = 1.0;
-            for b in a..m {
-                for p in 0..n {
-                    x_b[p] = x_mat[(p, b)];
-                }
-                v[b] = 1.0;
-                let corr = curves_ws.contract_pair(
-                    self,
-                    &ift.row_scales,
-                    &ift.dimless_scales,
-                    &x_a,
-                    &u,
-                    &x_b,
-                    &v,
-                    lambda_slice,
-                    a == b,
-                )?;
-                gamma[(a, b)] -= corr;
-                if a != b {
-                    gamma[(b, a)] -= corr;
-                }
-                v[b] = 0.0;
-            }
-            u[a] = 0.0;
-        }
-
-        for a in 0..m {
-            for b in (a + 1)..m {
-                let sym = 0.5 * (gamma[(a, b)] + gamma[(b, a)]);
-                gamma[(a, b)] = sym;
-                gamma[(b, a)] = sym;
-            }
-        }
-        if gamma.iter().any(|x| !x.is_finite()) {
-            return Err(BootstrapError::Solver("non-finite quote Hessian".into()));
-        }
-        Ok((value, dv01, gamma))
     }
 
     /// Exact value, cross-curve par-quote DV01, and full second-order quote Hessian $\Gamma = \partial^2 V / \partial q^2$.
@@ -2387,21 +1968,9 @@ impl MultiCurveSystem {
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let ift_precheck = MultiCurveEquilibratedIft::try_from_system(self, true)?;
-        drop(ift_precheck);
-        let guard = TapeScope::guard_with_hessian();
-        let vars: Vec<_> = self
-            .parameters
-            .iter()
-            .map(|&x| TapeScope::with_active(|t| t.input(x)))
-            .collect();
-        let out = pricer(&vars);
-        let mut tape = guard.stop().expect("active Hessian tape");
-        let (value, g, h) = tape.value_grad_and_hessian(&out, &vars);
-        tape.clear();
-        let k = g.len();
-        let h_mat = DMatrix::from_fn(k, k, |i, j| h[i][j]);
-        self.exact_dv01_and_gamma_from_holding(value, &g, None, &h_mat, None, None)
+        let ift = self.checked_ift(true)?;
+        let holding = HoldingHessian::record(&self.parameters, &[], |vars, _| pricer(vars));
+        ift.quote_hessian(&holding, || SeededMultiJet2Curves::try_new(self))
     }
 
     /// Exact value, par-quote DV01, and full second-order quote Hessian for holdings $V(\theta(q), q)$
@@ -2413,33 +1982,9 @@ impl MultiCurveSystem {
     where
         F: Fn(&[TapeVar<f64>], &[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let ift_precheck = MultiCurveEquilibratedIft::try_from_system(self, true)?;
-        drop(ift_precheck);
-        let n = self.parameters.len();
-        let m = self.quotes.len();
-        let guard = TapeScope::guard_with_hessian();
-        let mut all_vars = Vec::with_capacity(n + m);
-        for &x in &self.parameters {
-            all_vars.push(TapeScope::with_active(|t| t.input(x)));
-        }
-        for &q in &self.quotes {
-            all_vars.push(TapeScope::with_active(|t| t.input(q)));
-        }
-        let out = pricer(&all_vars[..n], &all_vars[n..]);
-        let mut tape = guard.stop().expect("active Hessian tape");
-        let (value, grad, hess) = tape.value_grad_and_hessian(&out, &all_vars);
-        tape.clear();
-        let h_tt = DMatrix::from_fn(n, n, |i, j| hess[i][j]);
-        let h_tq = DMatrix::from_fn(n, m, |i, b| hess[i][n + b]);
-        let h_qq = DMatrix::from_fn(m, m, |a, b| hess[n + a][n + b]);
-        self.exact_dv01_and_gamma_from_holding(
-            value,
-            &grad[..n],
-            Some(&grad[n..]),
-            &h_tt,
-            Some(&h_tq),
-            Some(&h_qq),
-        )
+        let ift = self.checked_ift(true)?;
+        let holding = HoldingHessian::record(&self.parameters, &self.quotes, &pricer);
+        ift.quote_hessian(&holding, || SeededMultiJet2Curves::try_new(self))
     }
 
     /// Exact directional second derivative $u^T (\partial^2 V / \partial q^2) v$ in $O(1)$
@@ -2453,74 +1998,10 @@ impl MultiCurveSystem {
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let m = self.quotes.len();
-        if dir_u.len() != m
-            || dir_v.len() != m
-            || dir_u.iter().any(|x| !x.is_finite())
-            || dir_v.iter().any(|x| !x.is_finite())
-        {
-            return Err(BootstrapError::InvalidInput);
-        }
-        let ift = MultiCurveEquilibratedIft::try_from_system(self, true)?;
-        let x_u = ift.solve_tangent(dir_u)?;
-        let x_v = ift.solve_tangent(dir_v)?;
-        let n = self.parameters.len();
-
-        let guard = TapeScope::guard_with_hessian();
-        let s_u = TapeScope::with_active(|t| t.input(0.0));
-        let s_v = TapeScope::with_active(|t| t.input(0.0));
-        let base_vars: Vec<_> = self
-            .parameters
-            .iter()
-            .map(|&x| TapeScope::with_active(|t| t.input(x)))
-            .collect();
-        let theta_vars: Vec<_> = (0..n)
-            .map(|p| {
-                let mut v = base_vars[p];
-                if x_u[p] != 0.0 {
-                    v += s_u * x_u[p];
-                }
-                if x_v[p] != 0.0 {
-                    v += s_v * x_v[p];
-                }
-                v
+        EquilibratedIft::check_directions(self.quotes.len(), dir_u, dir_v)?;
+        self.checked_ift(true)?
+            .directional_quote_hessian(&pricer, dir_u, dir_v, || {
+                SeededMultiJet2Curves::try_new(self)
             })
-            .collect();
-        let out = pricer(&theta_vars);
-        let mut tape = guard.stop().expect("active Hessian tape");
-        let adj = tape.gradient_from(out);
-        let g_theta: Vec<f64> = base_vars.iter().map(|v| adj.gradient(*v)).collect();
-        let (value, g2, h2) = tape.value_grad_and_hessian(&out, &[s_u, s_v]);
-        tape.clear();
-        if !value.is_finite()
-            || g_theta.iter().any(|x| !x.is_finite())
-            || g2.iter().any(|x| !x.is_finite())
-            || h2.iter().any(|row| row.iter().any(|x| !x.is_finite()))
-        {
-            return Err(BootstrapError::Solver(
-                "non-finite holding value, gradient, or directional Hessian".into(),
-            ));
-        }
-
-        let hat_lambda = ift.solve_scaled_adjoint(&g_theta)?;
-        let mut curves_ws = SeededMultiJet2Curves::try_new(self)?;
-        let corr = curves_ws.contract_pair(
-            self,
-            &ift.row_scales,
-            &ift.dimless_scales,
-            x_u.as_slice(),
-            dir_u,
-            x_v.as_slice(),
-            dir_v,
-            hat_lambda.as_slice(),
-            true,
-        )?;
-        let total = h2[0][1] - corr;
-        if !total.is_finite() {
-            return Err(BootstrapError::Solver(
-                "non-finite directional quote Hessian".into(),
-            ));
-        }
-        Ok(total)
     }
 }

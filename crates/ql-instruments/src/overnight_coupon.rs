@@ -1,5 +1,5 @@
 //! Dated overnight coupons. Daily averaging is exact (no arithmetic convexity adjustment).
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::{
     FixingPolicy, IndexFixings, IndexObservation, RateIndex, RateIndexError, YieldTermStructure,
     forecast_log_growth,
@@ -382,12 +382,14 @@ impl OvernightCoupon {
         gearing: T,
         spread: T,
     ) -> Result<T, OvernightCouponError> {
-        if gearing.val() == 0. && !gearing.has_nonzero_derivative_lanes() {
-            self.validate_inputs(market.history, notional, gearing, spread)?;
-            self.ungeared_cash(spread, self.accrual, notional)
-        } else {
-            Ok(self.value(market, notional, gearing, spread)?.amount)
-        }
+        TapeScope::rollback_on_err(|| {
+            if gearing.val() == 0. && !gearing.has_nonzero_derivative_lanes() {
+                self.validate_inputs(market.history, notional, gearing, spread)?;
+                self.ungeared_cash(spread, self.accrual, notional)
+            } else {
+                Ok(self.value(market, notional, gearing, spread)?.amount)
+            }
+        })
     }
 
     /// Return the plain value and whether every applied reset was historical
@@ -399,16 +401,18 @@ impl OvernightCoupon {
         gearing: T,
         spread: T,
     ) -> Result<(OvernightCouponValue<T>, bool), OvernightCouponError> {
-        self.validate_inputs(market.history, notional, gearing, spread)?;
-        let v = self.value_to(
-            (self.end, self.accrual),
-            market,
-            notional,
-            gearing,
-            spread,
-            None,
-        )?;
-        Ok((v.plain, v.all_known))
+        TapeScope::rollback_on_err(|| {
+            self.validate_inputs(market.history, notional, gearing, spread)?;
+            let v = self.value_to(
+                (self.end, self.accrual),
+                market,
+                notional,
+                gearing,
+                spread,
+                None,
+            )?;
+            Ok((v.plain, v.all_known))
+        })
     }
 
     /// Jointly bound the applied daily fixings before averaging/compounding,
@@ -422,18 +426,20 @@ impl OvernightCoupon {
         bounds: OvernightLocalBounds<T>,
         projection: OvernightLocalProjection,
     ) -> Result<OvernightBoundedValue<T>, OvernightCouponError> {
-        self.validate_inputs(market.history, notional, gearing, spread)?;
-        if !bounds.valid() {
-            return Err(OvernightCouponError::InvalidValue);
-        }
-        self.value_to(
-            (self.end, self.accrual),
-            market,
-            notional,
-            gearing,
-            spread,
-            Some((bounds, projection)),
-        )
+        TapeScope::rollback_on_err(|| {
+            self.validate_inputs(market.history, notional, gearing, spread)?;
+            if !bounds.valid() {
+                return Err(OvernightCouponError::InvalidValue);
+            }
+            self.value_to(
+                (self.end, self.accrual),
+                market,
+                notional,
+                gearing,
+                spread,
+                Some((bounds, projection)),
+            )
+        })
     }
 
     /// Accrued cash measured at `date` with information available as of the
@@ -446,34 +452,36 @@ impl OvernightCoupon {
         gearing: T,
         spread: T,
     ) -> Result<T, OvernightCouponError> {
-        self.validate_inputs(market.history, notional, gearing, spread)?;
-        let Some(fraction) = crate::dated_swap_helper::ex_coupon_accrual_fraction(
-            date,
-            self.start,
-            self.end,
-            self.payment,
-            self.ex_coupon,
-            &self.coupon_dc,
-            self.reference,
-        )
-        .map_err(|()| OvernightCouponError::InvalidPeriod)?
-        else {
-            return Ok(T::zero());
-        };
-        if gearing.val() == 0. && !gearing.has_nonzero_derivative_lanes() {
-            return self.ungeared_cash(spread, fraction, notional);
-        }
-        Ok(self
-            .value_to(
-                (date.min(self.end), fraction),
-                market,
-                notional,
-                gearing,
-                spread,
-                None,
-            )?
-            .plain
-            .amount)
+        TapeScope::rollback_on_err(|| {
+            self.validate_inputs(market.history, notional, gearing, spread)?;
+            let Some(fraction) = crate::dated_swap_helper::ex_coupon_accrual_fraction(
+                date,
+                self.start,
+                self.end,
+                self.payment,
+                self.ex_coupon,
+                &self.coupon_dc,
+                self.reference,
+            )
+            .map_err(|()| OvernightCouponError::InvalidPeriod)?
+            else {
+                return Ok(T::zero());
+            };
+            if gearing.val() == 0. && !gearing.has_nonzero_derivative_lanes() {
+                return self.ungeared_cash(spread, fraction, notional);
+            }
+            Ok(self
+                .value_to(
+                    (date.min(self.end), fraction),
+                    market,
+                    notional,
+                    gearing,
+                    spread,
+                    None,
+                )?
+                .plain
+                .amount)
+        })
     }
 
     // A lockout reuses a fixing, not its interest-period weight.

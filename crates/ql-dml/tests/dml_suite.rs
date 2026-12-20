@@ -18,6 +18,43 @@ fn pca_and_regression() {
 }
 
 #[test]
+fn pca_preserves_variation_across_extreme_feature_scales() {
+    let pca = fit_classical_pca(&[vec![1e308, -1.0], vec![1e308, 1.0]]);
+    assert_eq!(pca.mean, [1e308, 0.0]);
+    assert_eq!(pca.eigenvalues, [1.0, 0.0]);
+    assert_eq!(pca.eigenvectors[1][0].abs(), 1.0);
+
+    // The feature levels cannot be squared, but their centered variations can.
+    let x = 1e155;
+    let y = 1.00001e155;
+    let pca = fit_classical_pca(&[vec![x, -2.0 * x], vec![y, -2.0 * y]]);
+    let expected = 5.0 * ((y - x) * 0.5).powi(2);
+    assert!((pca.eigenvalues[0] / expected - 1.0).abs() < 1e-13);
+    let alignment = (pca.eigenvectors[0][0] - 2.0 * pca.eigenvectors[1][0]) / 5.0_f64.sqrt();
+    assert!((alignment.abs() - 1.0).abs() < 1e-14);
+
+    let pca = fit_differential_pca_non_central(&[vec![1e154, 1e154], vec![1e154, -1e154]]);
+    assert_eq!(pca.explained_ratio(1), 0.5);
+    assert_eq!(pca.explained_ratio(2), 1.0);
+}
+
+#[test]
+fn pca_reports_invalid_samples_and_unrepresentable_covariances() {
+    for rows in [
+        vec![],
+        vec![vec![0.0], vec![]],
+        vec![vec![f64::NAN]],
+        vec![vec![-1e200], vec![1e200]],
+        vec![vec![-1e-200], vec![1e-200]],
+    ] {
+        assert!(matches!(
+            try_fit_pca(&rows, true),
+            Err(DmlError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
 fn differential_pca_finds_spread_risk_axis() {
     let states = (0..512)
         .map(|i| {
@@ -84,6 +121,7 @@ fn cholesky_ad_matches_fd() {
     let l = cholesky_lower(&c).unwrap();
     let mut lb = vec![vec![0.; 2]; 2];
     lb[1][0] = 1.;
+    lb[0][1] = 42.; // The upper triangle carries no input adjoints.
     let a = cholesky_adjoint(&c, &lb).unwrap();
     let h = 1e-5;
     let mut up = c.clone();
@@ -98,63 +136,70 @@ fn cholesky_ad_matches_fd() {
     assert!((fd - a[1][0]).abs() < 1e-5);
     assert!(l[0][0] > 0.);
 }
-#[test]
-fn basket_corr_report() {
-    let c = vec![vec![1., 0.2], vec![0.2, 1.]];
-    let r = price_correlated_basket_call_aad(
-        &[100., 100.],
+fn basket_report(
+    rho: f64,
+    paths: usize,
+    bins: usize,
+    unit: f64,
+) -> Result<BasketCorrelationRiskReport, String> {
+    price_correlated_basket_call_aad(
+        &[100. * unit; 2],
         &[0.2, 0.2],
         &[0.5, 0.5],
-        &c,
+        &[vec![1., rho], vec![rho, 1.]],
         0.02,
         1.,
-        100.,
-        2048,
-        8,
-        1e-6,
+        100. * unit,
+        paths,
+        bins,
+        1e-6 * unit,
         3,
     )
-    .unwrap();
+}
+
+#[test]
+fn basket_corr_report() {
+    let report = |rho| basket_report(rho, 2048, 8, 1.).unwrap();
+    let r = report(0.2);
     assert!(r.price > 0. && r.spot_deltas.len() == 2);
     assert!(r.corr_stderr[0][1] > 0.0);
     let h = 1e-4;
-    let mut up = c.clone();
-    let mut dn = c.clone();
-    up[0][1] += h;
-    up[1][0] += h;
-    dn[0][1] -= h;
-    dn[1][0] -= h;
-    let pu = price_correlated_basket_call_aad(
-        &[100., 100.],
-        &[0.2, 0.2],
-        &[0.5, 0.5],
-        &up,
-        0.02,
-        1.,
-        100.,
-        2048,
-        8,
-        1e-6,
-        3,
-    )
-    .unwrap()
-    .price;
-    let pd = price_correlated_basket_call_aad(
-        &[100., 100.],
-        &[0.2, 0.2],
-        &[0.5, 0.5],
-        &dn,
-        0.02,
-        1.,
-        100.,
-        2048,
-        8,
-        1e-6,
-        3,
-    )
-    .unwrap()
-    .price;
+    let pu = report(0.2 + h).price;
+    let pd = report(0.2 - h).price;
     assert!((r.corr_sensitivities[0][1] - (pu - pd) / (2. * h)).abs() < 1e-5);
+}
+
+#[test]
+fn basket_corr_error_uses_only_nonempty_bins() {
+    assert!(basket_report(0.25, 0, 1, 1.).is_err());
+    assert!(basket_report(0.25, 5, 0, 1.).is_err());
+    let run = |paths, bins| basket_report(0.25, paths, bins, 1.).unwrap();
+    assert_eq!(run(5, 1).corr_stderr[0][1], 0.);
+    let r = run(5, 3);
+    assert_eq!(r, run(5, 4));
+    assert_eq!(run(5, 5), run(5, usize::MAX));
+
+    // Reconstruct the three bin means from prefixes of the seeded path stream.
+    let prefix = |n| run(n, 1).corr_sensitivities[0][1];
+    let (a, m4, mean) = (prefix(2), prefix(4), prefix(5));
+    let b = 2. * m4 - a;
+    let c = 5. * mean - 4. * m4;
+    let ssq = 2. * (a - mean).powi(2) + 2. * (b - mean).powi(2) + (c - mean).powi(2);
+    assert!((r.corr_stderr[0][1] - (ssq / (5. * 2.)).sqrt()).abs() < 1e-13);
+    assert!(basket_report(0.25, usize::MAX, usize::MAX, 1.).is_err());
+}
+
+#[test]
+fn basket_corr_price_and_risk_scale_with_currency() {
+    let run = |unit| basket_report(0.25, 5, 3, unit).unwrap();
+    let base = run(1.);
+    for unit in [2.0_f64.powi(-600), 2.0_f64.powi(600)] {
+        let r = run(unit);
+        assert!((r.price / unit - base.price).abs() < 1e-13);
+        assert!((r.spot_deltas[0] - base.spot_deltas[0]).abs() < 1e-13);
+        assert!((r.corr_sensitivities[0][1] / unit - base.corr_sensitivities[0][1]).abs() < 1e-13);
+        assert!((r.corr_stderr[0][1] / unit - base.corr_stderr[0][1]).abs() < 1e-13);
+    }
 }
 
 #[test]

@@ -3827,9 +3827,8 @@ mod exotics_suite {
         assert!((left + right - all).abs() < 1e-8);
     }
 
-    #[test]
-    fn autocallable_price_greeks_and_life_invariants() {
-        let s = WorstOfAutocallableSpec {
+    fn autocallable_spec() -> WorstOfAutocallableSpec<f64> {
+        WorstOfAutocallableSpec {
             notional: 1.0,
             spots: vec![100.25, 100.0],
             vols: vec![0.2, 0.2],
@@ -3847,7 +3846,40 @@ mod exotics_suite {
             observe_ki_all_dates: true,
             smoothing_half_width: 0.02,
             smooth_min_temp: 0.01,
-        };
+        }
+    }
+
+    #[test]
+    fn autocallable_errors_scale_with_notional_in_both_ad_modes() {
+        let mut s = autocallable_spec();
+        assert!(try_price_worst_of_autocallable_aad(&s, usize::MAX, usize::MAX, 7).is_err());
+        assert!(
+            price_worst_of_autocallable_reverse_aad_typed(&s, usize::MAX, usize::MAX, 7).is_err()
+        );
+        let [a, b] =
+            [7, 8].map(|seed| try_price_worst_of_autocallable_aad(&s, 1, 1, seed).unwrap());
+        assert_eq!(a.stderr, 0.0);
+        // Price uses population dispersion. Correlation risk uses sample dispersion over bins.
+        let price_se = (a.price - b.price).abs() / (2.0 * 2.0_f64.sqrt());
+        let cega_se = (a.corr_cega[1][0] - b.corr_cega[1][0]).abs() / 2.0;
+        assert!(price_se > 0.0 && cega_se > 0.0);
+        for scale in [1.0, 1e165] {
+            s.notional = scale;
+            for report in [
+                try_price_worst_of_autocallable_aad(&s, 2, 2, 7).unwrap(),
+                price_worst_of_autocallable_reverse_aad_typed(&s, 2, 2, 7).unwrap(),
+            ] {
+                assert!((report.stderr / scale - price_se).abs() < 1e-12);
+                assert!((report.corr_cega_stderr[0][1] / scale - cega_se).abs() < 1e-12);
+            }
+        }
+        s.notional = f64::MAX;
+        assert!(try_price_worst_of_autocallable_aad(&s, 2, 2, 7).is_err());
+    }
+
+    #[test]
+    fn autocallable_price_greeks_and_life_invariants() {
+        let s = autocallable_spec();
         let r = price_worst_of_autocallable_aad(&s, 64, 4, 7).unwrap();
         assert!(r.price.is_finite() && r.stderr.is_finite());
         assert_eq!(r.autocall_probabilities.len(), s.observation_times.len());

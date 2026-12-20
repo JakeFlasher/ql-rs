@@ -286,17 +286,12 @@ impl Clock<'_> {
     // Standard calendars are monotone by construction. For other provisioned
     // day counters verify monotonicity on the requested window before searching.
     fn validate(&self) -> Result<()> {
-        if !matches!(
-            self.dc,
-            DayCounter::Act360
-                | DayCounter::Act364
-                | DayCounter::Act365Fixed
-                | DayCounter::Act36525
-                | DayCounter::Act366
-                | DayCounter::Act365NoLeap
-                | DayCounter::ActActIsda
-                | DayCounter::Business252(_)
-        ) {
+        if !self.dc.is_linear_in_days()
+            && !matches!(
+                self.dc,
+                DayCounter::Act365NoLeap | DayCounter::ActActIsda | DayCounter::Business252(_)
+            )
+        {
             let mut prev = self.origin;
             for serial in i64::from(self.as_of.days()) + 1..=i64::from(self.horizon.days()) {
                 let next = self.time(Date::from_days(serial as i32))?;

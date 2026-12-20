@@ -1,59 +1,15 @@
+mod common;
+use common::assert_valid_row;
 use std::collections::BTreeSet;
 
 use ql_benches::{
-    ComparisonRow, benchmark_cross_asset_cam_amc_exposure_cube,
+    benchmark_cross_asset_cam_amc_exposure_cube,
     benchmark_markov_functional_andreasen_huge_dk_inflation,
     benchmark_multicurve_portfolio_dag_incremental_risk,
     benchmark_multicurve_sofr_future_quote_hessian_ift,
     benchmark_savine_dsl_fuzzy_domain_ssa_lowering, benchmark_suite_registry,
     extended_parity_suite_registry, harness, run_extended_parity_suites,
 };
-
-fn assert_valid_row(row: &ComparisonRow) {
-    assert!(!row.id.is_empty(), "benchmark id must be non-empty");
-    assert!(
-        !row.description.is_empty(),
-        "benchmark {} description must be non-empty",
-        row.id
-    );
-    assert!(
-        row.baseline_median_ns.is_finite() && row.baseline_median_ns > 0.0,
-        "{} baseline_median_ns must be finite and positive, got {}",
-        row.id,
-        row.baseline_median_ns
-    );
-    assert!(
-        row.sota_median_ns.is_finite() && row.sota_median_ns > 0.0,
-        "{} sota_median_ns must be finite and positive, got {}",
-        row.id,
-        row.sota_median_ns
-    );
-    assert!(
-        row.speedup.is_finite() && row.speedup > 0.0,
-        "{} speedup must be finite and positive, got {}",
-        row.id,
-        row.speedup
-    );
-    assert!(
-        row.parity_ok,
-        "{} parity failed: max_abs_diff={:.3e}, tol={:.3e}",
-        row.id, row.max_abs_diff, row.parity_tol
-    );
-    assert!(
-        row.max_abs_diff.is_finite() && row.max_abs_diff <= row.parity_tol,
-        "{} parity exceeded tolerance: max_abs_diff={:.3e} > tol={:.3e}",
-        row.id,
-        row.max_abs_diff,
-        row.parity_tol
-    );
-    assert!(
-        row.parity_diff.is_finite() && row.parity_diff <= row.parity_tol,
-        "{} parity_diff exceeded tolerance: parity_diff={:.3e} > tol={:.3e}",
-        row.id,
-        row.parity_diff,
-        row.parity_tol
-    );
-}
 
 #[test]
 fn extended_parity_registry_and_frozen_catalog_invariants() {
@@ -132,6 +88,7 @@ fn run_extended_parity_suites_runs_all_twenty_with_unique_ids() {
 fn zero_sample_override_skips_execution_without_claiming_parity() {
     let rows = harness::with_config_override(0, 0, || run_extended_parity_suites(1));
     assert_eq!(rows.len(), 20);
+    assert_eq!(rows.iter().map(|r| r.id).collect::<BTreeSet<_>>().len(), 20);
     for row in &rows {
         assert!(
             !row.parity_ok,

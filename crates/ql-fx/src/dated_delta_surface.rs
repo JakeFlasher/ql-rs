@@ -4,7 +4,7 @@ use crate::{
     FxAtmConvention, FxDeltaCalculator, FxDeltaConvention, FxDeltaError, FxOptionSide,
     FxSmileError, FxSmileInterpolation, FxSmileSection,
 };
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::{CashflowDiscount, DatedCashflowError, YieldTermStructure};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
@@ -265,9 +265,11 @@ impl<T: Real> DatedFxDeltaSurface<T> {
         m: &FxSmileMarket<'_, T>,
         allow: bool,
     ) -> Result<FxSmileSection<T>, FxSurfaceError> {
-        let (t, delivery) = self.date_time(d, allow)?;
-        let (dd, df) = self.discounts(delivery, m)?;
-        self.section(t, m.spot, dd, df)
+        TapeScope::rollback_on_err(|| {
+            let (t, delivery) = self.date_time(d, allow)?;
+            let (dd, df) = self.discounts(delivery, m)?;
+            self.section(t, m.spot, dd, df)
+        })
     }
     /// None requests the quoted ATM bucket directly, or the ATMF smile if
     /// there is no such quote. The latter requires the funding curves.
@@ -278,12 +280,14 @@ impl<T: Real> DatedFxDeltaSurface<T> {
         m: &FxSmileMarket<'_, T>,
         allow: bool,
     ) -> Result<T, FxSurfaceError> {
-        let (t, delivery) = self.date_time(d, allow)?;
-        if let (None, Some(j)) = (strike, self.atm) {
-            return self.bucket_vol(t, j);
-        }
-        let (dd, df) = self.discounts(delivery, m)?;
-        self.value(t, strike, m.spot, dd, df)
+        TapeScope::rollback_on_err(|| {
+            let (t, delivery) = self.date_time(d, allow)?;
+            if let (None, Some(j)) = (strike, self.atm) {
+                return self.bucket_vol(t, j);
+            }
+            let (dd, df) = self.discounts(delivery, m)?;
+            self.value(t, strike, m.spot, dd, df)
+        })
     }
     /// Roll the quoted 25P/ATM/25C *bucket vols* to the requested expiry,
     /// then rebuild market pillars with that expiry's conventions and actual
@@ -295,34 +299,36 @@ impl<T: Real> DatedFxDeltaSurface<T> {
         m: &FxSmileMarket<'_, T>,
         allow: bool,
     ) -> Result<crate::FxVvAnchors<T>, FxSurfaceError> {
-        let (u, _) = self.date_time(d, allow)?;
-        let t = self
-            .terms
-            .clock
-            .year_fraction(self.terms.reference, d.expiry, None, None);
-        let (dd, df) = self.discounts(d.delivery, m)?;
-        let vol = |b: FxDeltaBucket| {
-            self.buckets
-                .iter()
-                .position(|p| *p == b)
-                .ok_or(FxSurfaceError::InvalidGrid)
-                .and_then(|j| self.bucket_vol(u, j))
-        };
-        let vols = [
-            vol(FxDeltaBucket::Put(-0.25))?,
-            vol(FxDeltaBucket::Atm)?,
-            vol(FxDeltaBucket::Call(0.25))?,
-        ];
-        let c = self.convention(t);
-        Ok(crate::FxVvAnchors::new(
-            m.spot,
-            dd,
-            df,
-            t,
-            vols,
-            [c.delta, c.atm_delta.unwrap_or(c.delta), c.delta],
-            c.atm,
-        )?)
+        TapeScope::rollback_on_err(|| {
+            let (u, _) = self.date_time(d, allow)?;
+            let t = self
+                .terms
+                .clock
+                .year_fraction(self.terms.reference, d.expiry, None, None);
+            let (dd, df) = self.discounts(d.delivery, m)?;
+            let vol = |b: FxDeltaBucket| {
+                self.buckets
+                    .iter()
+                    .position(|p| *p == b)
+                    .ok_or(FxSurfaceError::InvalidGrid)
+                    .and_then(|j| self.bucket_vol(u, j))
+            };
+            let vols = [
+                vol(FxDeltaBucket::Put(-0.25))?,
+                vol(FxDeltaBucket::Atm)?,
+                vol(FxDeltaBucket::Call(0.25))?,
+            ];
+            let c = self.convention(t);
+            Ok(crate::FxVvAnchors::new(
+                m.spot,
+                dd,
+                df,
+                t,
+                vols,
+                [c.delta, c.atm_delta.unwrap_or(c.delta), c.delta],
+                c.atm,
+            )?)
+        })
     }
     /// QuantLib's scalar-time route (cash spot; the same scalar time is read
     /// from both funding curves). Use dated volatility for other clocks or delivery.
@@ -338,17 +344,19 @@ impl<T: Real> DatedFxDeltaSurface<T> {
         foreign: &F,
         allow: bool,
     ) -> Result<T, FxSurfaceError> {
-        let u = self.time(t, allow)?;
-        if let (None, Some(j)) = (strike, self.atm) {
-            return self.bucket_vol(u, j);
-        }
-        self.value(
-            u,
-            strike,
-            spot,
-            domestic.discount_factor(u),
-            foreign.discount_factor(u),
-        )
+        TapeScope::rollback_on_err(|| {
+            let u = self.time(t, allow)?;
+            if let (None, Some(j)) = (strike, self.atm) {
+                return self.bucket_vol(u, j);
+            }
+            self.value(
+                u,
+                strike,
+                spot,
+                domestic.discount_factor(u),
+                foreign.discount_factor(u),
+            )
+        })
     }
     fn value(&self, t: f64, k: Option<T>, spot: T, dd: T, df: T) -> Result<T, FxSurfaceError> {
         if k.is_some_and(|v| !v.all_lanes_finite() || v.val() <= 0.) {

@@ -778,6 +778,8 @@ struct Point {
     time: f64,
     strike: f64,
     principal: f64,
+    common_cash: f64,
+    final_redemption: f64,
     shares_scale: f64,
 }
 
@@ -925,7 +927,6 @@ impl<'a> Grid<'a> {
             return Err(invalid("invalid credit recovery"));
         }
         let mut points = Vec::with_capacity(dates.len());
-        let mut principal = contract.state.outstanding_principal;
         let mut shares_scale = 1.0;
         let mut path_spot = market.spot;
         let mut low = market.spot;
@@ -969,23 +970,19 @@ impl<'a> Grid<'a> {
                     };
                 }
             }
-            for action in &contract.spec.spec.corporate_actions {
-                if let CorporateAction::PartialRedemption { fraction, .. } = action {
-                    let d = contract
-                        .calendar
-                        .adjust(action.date(), BusinessDayConvention::Following)?;
-                    if d > previous_date && d <= date {
-                        principal *= 1.0 - fraction;
-                    }
-                }
-            }
             low = low.min(path_spot.max(market.spot * 1e-6));
             high = high.max(path_spot);
             let time = (date - contract.valuation_date) as f64 / 365.0;
+            let principal = contract.outstanding_principal_after_events_at(time);
+            let events = contract.events_on(date);
+            let common_cash = crate::resolve::common_due_cash(contract, events);
+            let final_redemption = crate::resolve::final_redemption_cash(contract, events);
             let strike = conversion_terms_at(&anchored, Some(date), true).0;
             finite(&[
                 strike,
                 principal,
+                common_cash,
+                final_redemption,
                 shares_scale,
                 market.discount_factor(time),
                 market.borrow_rate(time)?,
@@ -998,6 +995,8 @@ impl<'a> Grid<'a> {
                 time,
                 strike,
                 principal,
+                common_cash,
+                final_redemption,
                 shares_scale,
             });
             previous_date = date;
@@ -1315,33 +1314,6 @@ fn apply_exercise(
             c.small_balance_threshold > 0.0 && feature < c.small_balance_threshold
         });
     let conversion = scenario.conversion(grid, point, spot, feature, lock, v.hit);
-    let is_partial = |e: &crate::events::ResolvedEvent| {
-        matches!(e.kind, EventKind::Redemption)
-            && grid.contract.spec.spec.corporate_actions.iter().any(|a| {
-                a.source_id() == e.source_id
-                    && matches!(a, CorporateAction::PartialRedemption { .. })
-            })
-    };
-    let step_cash = events
-        .iter()
-        .filter(|e| matches!(e.kind, EventKind::Coupon) || is_partial(e))
-        .map(|e| e.cash_amount)
-        .sum::<f64>();
-    let principal_scale = grid
-        .contract
-        .spec
-        .spec
-        .corporate_actions
-        .iter()
-        .filter_map(|a| match a {
-            CorporateAction::PartialRedemption {
-                effective_date,
-                fraction,
-                ..
-            } if *effective_date == point.date => Some(1.0 - fraction),
-            _ => None,
-        })
-        .product::<f64>();
     for e in events {
         if let EventKind::IssuerCall {
             trigger: Some(rule),
@@ -1351,10 +1323,8 @@ fn apply_exercise(
         {
             v.hit = 1.0;
         }
-        if matches!(e.kind, EventKind::Redemption) && !is_partial(e) {
-            v.cash += e.cash_amount;
-        }
     }
+    v.cash += point.final_redemption;
     if let Some(e) = events.iter().find(|e| matches!(e.kind, EventKind::Default)) {
         return Value::cash(
             crate::resolve::default_settlement(grid.contract, point.date, e.cash_amount),
@@ -1385,7 +1355,7 @@ fn apply_exercise(
                     EventKind::IssuerCall { price, trigger, .. },
                     ExerciseConflictPriority::IssuerCall,
                 ) if small || grid.counters.active(*trigger, counter) => {
-                    let mut ceiling = Value::cash(*price * principal_scale, v.hit);
+                    let mut ceiling = Value::cash(*price, v.hit);
                     if available {
                         ceiling = ceiling.max(conversion);
                     }
@@ -1395,7 +1365,7 @@ fn apply_exercise(
                     EventKind::HolderPut { price, trigger, .. },
                     ExerciseConflictPriority::HolderPut,
                 ) if grid.counters.active(*trigger, counter) => {
-                    v = v.max(Value::cash(*price * principal_scale, v.hit));
+                    v = v.max(Value::cash(*price, v.hit));
                 }
                 (EventKind::MandatoryConversion, ExerciseConflictPriority::MandatoryConversion) => {
                     v = conversion;
@@ -1404,7 +1374,7 @@ fn apply_exercise(
             }
         }
     }
-    v.cash += step_cash;
+    v.cash += point.common_cash;
     v
 }
 

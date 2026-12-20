@@ -1,28 +1,9 @@
 //! IMM, ASX, and ECB date and futures-code cycle utilities (`ql/time/{imm,asx,ecb}`).
 
-use crate::{Date, TimeError, Weekday};
+use crate::{Date, TimeError, Weekday, nth_weekday_of_month};
 
 const ALL_CYCLE_CODES: &[u8; 12] = b"FGHJKMNQUVXZ";
 const MAIN_CYCLE_CODES: &[u8; 4] = b"HMUZ";
-
-fn weekday_index_mon0(w: Weekday) -> i32 {
-    match w {
-        Weekday::Monday => 0,
-        Weekday::Tuesday => 1,
-        Weekday::Wednesday => 2,
-        Weekday::Thursday => 3,
-        Weekday::Friday => 4,
-        Weekday::Saturday => 5,
-        Weekday::Sunday => 6,
-    }
-}
-
-fn nth_weekday_of_month(year: i32, month: u8, target: Weekday, nth: u8) -> Result<Date, TimeError> {
-    let first = Date::from_ymd(year, month, 1)?;
-    let offset = (weekday_index_mon0(target) - weekday_index_mon0(first.weekday())).rem_euclid(7);
-    let day = 1 + offset + 7 * (i32::from(nth) - 1);
-    Date::from_ymd(year, month, day as u8)
-}
 
 fn is_two_char_cycle_code(code: &str, main_cycle: bool) -> bool {
     let bytes = code.as_bytes();

@@ -6,7 +6,7 @@ use crate::{
     MultiplicativeSeasonality, SeasonalityMode, cpi_month_start,
 };
 pub use bootstrap::*;
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_math::{Interpolator1D, LinearInterpolator};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
@@ -174,28 +174,32 @@ impl<T: Real> MonthlyZeroCurve<T> {
     }
     /// Seasonally adjusted annual zero-inflation rate of this fixing month.
     pub fn zero_rate(&self, date: Date) -> Result<T, MonthlyZeroError> {
-        let (rate, years, seasonal_log) = self.parts(date)?;
-        let z = if seasonal_log == 0. {
-            rate
-        } else {
-            (rate.ln_1p() + seasonal_log / years).exp_m1()
-        };
-        if z.all_lanes_finite() && z.val() > -1. {
-            Ok(z)
-        } else {
-            Err(MonthlyZeroError::InvalidValue)
-        }
+        TapeScope::rollback_on_err(|| {
+            let (rate, years, seasonal_log) = self.parts(date)?;
+            let z = if seasonal_log == 0. {
+                rate
+            } else {
+                (rate.ln_1p() + seasonal_log / years).exp_m1()
+            };
+            if z.all_lanes_finite() && z.val() > -1. {
+                Ok(z)
+            } else {
+                Err(MonthlyZeroError::InvalidValue)
+            }
+        })
     }
     pub fn monthly_level(&self, date: Date) -> Result<T, MonthlyZeroError> {
-        let (rate, years, seasonal_log) = self.parts(date)?;
-        if years == 0. {
-            return Ok(T::from_f64(self.terms.base_cpi));
-        }
-        let cpi = (rate.ln_1p() * years + seasonal_log).exp() * self.terms.base_cpi;
-        if cpi.all_lanes_finite() && cpi.val() > 0. {
-            Ok(cpi)
-        } else {
-            Err(MonthlyZeroError::InvalidValue)
-        }
+        TapeScope::rollback_on_err(|| {
+            let (rate, years, seasonal_log) = self.parts(date)?;
+            if years == 0. {
+                return Ok(T::from_f64(self.terms.base_cpi));
+            }
+            let cpi = (rate.ln_1p() * years + seasonal_log).exp() * self.terms.base_cpi;
+            if cpi.all_lanes_finite() && cpi.val() > 0. {
+                Ok(cpi)
+            } else {
+                Err(MonthlyZeroError::InvalidValue)
+            }
+        })
     }
 }

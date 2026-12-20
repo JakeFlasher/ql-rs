@@ -490,14 +490,7 @@ pub fn price_step_up_convertible_bond<T: Real>(
     let hazard_dt = credit_spread * (T::one() - recovery) * dt;
     let survival = (-hazard_dt).exp();
     let credit_discount = risk_free_discount * survival;
-    // Real has no expm1; this series retains small-intensity accuracy and AD tangents.
-    let default_probability = if hazard_dt.val().abs() < 1e-5 {
-        hazard_dt
-            * (T::one() - hazard_dt * 0.5 + hazard_dt * hazard_dt / 6.0
-                - hazard_dt * hazard_dt * hazard_dt / 24.0)
-    } else {
-        T::one() - survival
-    };
+    let default_probability = -(-hazard_dt).exp_m1();
     let recovery_cash = risk_free_discount * default_probability * spec.face_value * recovery;
     for k in (0..n).rev() {
         for i in 0..=k {
@@ -706,21 +699,14 @@ fn try_refined_crr_step<T: Real>(
 }
 
 pub(super) fn crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {
-    let growth = (carry * dt).exp();
     if vol.val() == 0.0 || dt.val() == 0.0 {
+        let growth = (carry * dt).exp();
         return (growth, growth, T::from_f64(0.5));
     }
-    let up = (vol * dt.sqrt()).exp();
-    let down = T::one() / up;
-    let expm1 = |x: T| {
-        if x.val().abs() < 1e-5 {
-            x * (T::one() + x * 0.5 + x * x / 6.0 + x * x * x / 24.0)
-        } else {
-            x.exp() - T::one()
-        }
-    };
     let h = vol * dt.sqrt();
-    (up, down, expm1(carry * dt + h) / expm1(h * 2.0))
+    let up = h.exp();
+    let down = T::one() / up;
+    (up, down, (carry * dt + h).exp_m1() / (h * 2.0).exp_m1())
 }
 
 pub(crate) fn validated_crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {

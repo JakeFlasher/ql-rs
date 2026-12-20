@@ -7,16 +7,18 @@
 //! generic `T: Real`, and computes exact reverse-mode AAD sensitivities on
 //! [`ql_ad::ArenaTape`] via [`ql_ad::TapeScope::guard`].
 
+pub(crate) use crate::cam_amc_cube::time_tol;
 use crate::cam_amc_cube::{
     BermudanSettlement, CamAmcBasisKind, CamAmcBermudanSwaption, CamAmcCubeError,
     CamConstNotionalXccyFixedFloat, CamFxForward, CamPathGenerator, CamVanillaSwap, XccyLegKind,
+    nearest_time_index, scramble_seed_u32, validate_bermudan_schedule, validate_schedule,
 };
 use crate::cg_xva_checkpoint::{
     CgXvaCheckpointedSensitivityReport, CgXvaParPullback,
     try_compute_cg_xva_checkpointed_aad_greeks,
     try_compute_cg_xva_checkpointed_aad_greeks_with_ift,
 };
-use crate::cube::CubeError;
+use crate::cube::{CubeError, path_buffer};
 use ql_ad::{AdjointResult, CONST_IDX, Real, TapeScope, TapeVar};
 use ql_curves::{YieldTermStructure, ZeroCurve};
 use ql_mc::{MAX_SOBOL_DIMENSION, PhiloxRng, QuantLibBurleySobol};
@@ -24,14 +26,7 @@ use ql_models::{CrossAssetModel, CrossAssetStepPropagator, FxBsComponent, IrLgm1
 use ql_time::Date;
 
 pub(crate) const Q_99: f64 = 2.326_347_874_040_840_8;
-const TIME_DEDUP_REL_TOL: f64 = 1e-12;
-const TIME_LOOKUP_REL_TOL: f64 = 1e-10;
 const MAX_REGRESSION_DEGREE: usize = 8;
-
-#[inline]
-pub(crate) fn time_tol(t: f64) -> f64 {
-    TIME_DEDUP_REL_TOL * (1.0 + t.abs())
-}
 
 #[inline]
 pub(crate) fn safe_pos_sqrt<T: Real>(x: T) -> T {
@@ -421,39 +416,6 @@ impl CgXvaEngine {
 // Validation, Grid Construction, and Pre-Generated Gaussian Draws
 // ---------------------------------------------------------------------------
 
-pub(crate) fn validate_schedule(
-    start_time: f64,
-    payment_times: &[f64],
-    accruals: &[f64],
-    label: &str,
-) -> Result<(), CamAmcCubeError> {
-    if !start_time.is_finite() || start_time < 0.0 {
-        return Err(CamAmcCubeError::InvalidTrade(format!(
-            "{label}: start_time must be finite and >= 0"
-        )));
-    }
-    if payment_times.is_empty() || payment_times.len() != accruals.len() {
-        return Err(CamAmcCubeError::InvalidTrade(format!(
-            "{label}: payment_times and accruals must be non-empty with equal length"
-        )));
-    }
-    if payment_times
-        .iter()
-        .any(|t| !t.is_finite() || *t <= start_time)
-        || payment_times.windows(2).any(|w| w[1] <= w[0])
-    {
-        return Err(CamAmcCubeError::InvalidTrade(format!(
-            "{label}: payment_times must be finite, strictly increasing, and > start_time"
-        )));
-    }
-    if accruals.iter().any(|a| !a.is_finite() || *a <= 0.0) {
-        return Err(CamAmcCubeError::InvalidTrade(format!(
-            "{label}: accruals must be finite and strictly positive"
-        )));
-    }
-    Ok(())
-}
-
 fn validate_bermudan_swaption(
     b: &CamBermudanSwaption,
     n_ccy: usize,
@@ -471,7 +433,9 @@ fn validate_bermudan_swaption(
     }
     if b.exercise_times.is_empty()
         || b.exercise_times.iter().any(|t| !t.is_finite() || *t <= 0.0)
-        || b.exercise_times.windows(2).any(|w| w[1] <= w[0])
+        || b.exercise_times
+            .windows(2)
+            .any(|w| w[1] - w[0] <= time_tol(w[0].abs().max(w[1].abs())))
     {
         return Err(CamAmcCubeError::InvalidTrade(
             "CamBermudanSwaption exercise_times must be non-empty, finite, > 0, strictly increasing"
@@ -486,35 +450,13 @@ fn validate_bermudan_swaption(
             "CamBermudanSwaption regression_degree must be <= {MAX_REGRESSION_DEGREE} and ridge_lambda finite >= 0"
         )));
     }
-    validate_schedule(
-        b.exercise_times[0],
+    validate_bermudan_schedule(
+        &b.exercise_times,
         &b.payment_times,
         &b.accruals,
+        b.swap_start_times.as_deref(),
         "CamBermudanSwaption",
-    )?;
-    let last_pay = *b.payment_times.last().unwrap();
-    let last_ex = *b.exercise_times.last().unwrap();
-    if last_pay <= last_ex + time_tol(last_pay) {
-        return Err(CamAmcCubeError::InvalidTrade(
-            "CamBermudanSwaption last exercise time must precede final payment time".into(),
-        ));
-    }
-    if let Some(starts) = &b.swap_start_times {
-        if starts.len() != b.exercise_times.len() {
-            return Err(CamAmcCubeError::InvalidTrade(
-                "CamBermudanSwaption swap_start_times length must match exercise_times".into(),
-            ));
-        }
-        for (&ex_t, &st_t) in b.exercise_times.iter().zip(starts) {
-            if !st_t.is_finite() || st_t < ex_t || last_pay <= st_t + time_tol(last_pay) {
-                return Err(CamAmcCubeError::InvalidTrade(
-                    "CamBermudanSwaption swap_start_times must satisfy exercise_time <= swap_start < final payment"
-                        .into(),
-                ));
-            }
-        }
-    }
-    Ok(())
+    )
 }
 
 pub(crate) fn validate_cg_inputs<T: Real>(
@@ -535,7 +477,9 @@ pub(crate) fn validate_cg_inputs<T: Real>(
     }
     if exposure_times.is_empty()
         || exposure_times.iter().any(|t| !t.is_finite() || *t < 0.0)
-        || exposure_times.windows(2).any(|w| w[1] <= w[0])
+        || exposure_times
+            .windows(2)
+            .any(|w| w[1] - w[0] <= time_tol(w[0].abs().max(w[1].abs())))
     {
         return Err(CamAmcCubeError::Cube(CubeError::InvalidTimeGrid));
     }
@@ -669,7 +613,7 @@ pub(crate) fn validate_cg_inputs<T: Real>(
     Ok(())
 }
 
-pub(crate) fn build_sim_grid(trades: &[CgXvaTradeSpec], exposure_times: &[f64]) -> Vec<f64> {
+fn build_sim_grid(trades: &[CgXvaTradeSpec], exposure_times: &[f64]) -> Vec<f64> {
     let max_exp = exposure_times.last().copied().unwrap_or(0.0);
     let mut times = Vec::with_capacity(exposure_times.len() + 16);
     times.push(0.0);
@@ -715,51 +659,25 @@ pub(crate) fn build_sim_grid(trades: &[CgXvaTradeSpec], exposure_times: &[f64]) 
     times
 }
 
-pub(crate) fn find_time_idx(grid: &[f64], t: f64) -> Result<usize, CamAmcCubeError> {
-    let pos = grid.partition_point(|&g| g < t);
-    let tol = TIME_LOOKUP_REL_TOL * (1.0 + t.abs());
-    let right = (pos < grid.len()).then(|| (pos, (grid[pos] - t).abs()));
-    let left = (pos > 0).then(|| (pos - 1, (grid[pos - 1] - t).abs()));
-    let best = match (left, right) {
-        (Some((li, ld)), Some((ri, rd))) => {
-            if ld <= rd {
-                Some((li, ld))
-            } else {
-                Some((ri, rd))
-            }
-        }
-        (Some(l), None) => Some(l),
-        (None, Some(r)) => Some(r),
-        (None, None) => None,
-    };
-    if let Some((idx, dist)) = best
-        && dist <= tol
-    {
-        return Ok(idx);
-    }
-    Err(CamAmcCubeError::InvalidConfiguration(format!(
-        "time {t} missing from CG simulation grid"
-    )))
-}
-
-fn scramble_seed_u32(seed: u64) -> u32 {
-    let folded = (seed ^ (seed >> 32)) as u32;
-    if folded == 0 { 1 } else { folded }
+fn find_time_idx(grid: &[f64], t: f64) -> Result<usize, CamAmcCubeError> {
+    nearest_time_index(grid, t).ok_or_else(|| {
+        CamAmcCubeError::InvalidConfiguration(format!("time {t} missing from CG simulation grid"))
+    })
 }
 
 /// Pre-generates standard normal draws of shape `[n_paths][total_step_rank]` in pure `f64`
 /// so reverse-mode AAD records only differentiable market operations.
-pub(crate) fn pregenerate_normal_draws(
+fn pregenerate_normal_draws(
     step_ranks: &[usize],
+    total_dim: usize,
     n_paths: usize,
     seed: u64,
     generator: CamPathGenerator,
 ) -> Result<Vec<f64>, CamAmcCubeError> {
-    let total_dim: usize = step_ranks.iter().sum();
     if total_dim == 0 {
         return Ok(Vec::new());
     }
-    let mut draws = vec![0.0_f64; n_paths * total_dim];
+    let mut draws = path_buffer(1, n_paths, total_dim, 0.0)?;
     match generator {
         CamPathGenerator::PhiloxAntithetic => {
             let rng = PhiloxRng::new(seed);
@@ -1133,65 +1051,14 @@ pub(crate) fn try_evaluate_cg_xva_inner<T: Real>(
 
         let (curves, cam) = build_curves_and_cam(market)?;
 
-        let sim_grid = build_sim_grid(trades, exposure_times);
-        let exp_to_sim: Vec<usize> = exposure_times
-            .iter()
-            .map(|&t| find_time_idx(&sim_grid, t))
-            .collect::<Result<_, _>>()?;
-
-        let curve_refs: Vec<&dyn YieldTermStructure<T>> = curves
-            .iter()
-            .map(|c| c as &dyn YieldTermStructure<T>)
-            .collect();
-
-        let propagator = if sim_grid.len() >= 2 {
-            Some(CrossAssetStepPropagator::new(&cam, &curve_refs, &sim_grid)?)
-        } else {
-            None
-        };
-
-        let n_sim = sim_grid.len();
         let n_paths = config.n_paths;
         let state_dim = cam.state_dim();
-        let x0 = cam.initial_state();
-        let z0_idx = cam.ir_state_idx(0);
-
-        let mut states = vec![T::zero(); n_sim * n_paths * state_dim];
-        let mut numeraires = vec![T::one(); n_sim * n_paths];
-        for p in 0..n_paths {
-            let off = p * state_dim;
-            states[off..off + state_dim].copy_from_slice(&x0);
-        }
-
-        if let Some(prop) = &propagator {
-            let step_ranks: Vec<usize> = prop.steps().iter().map(|s| s.active_rank).collect();
-            let total_dim: usize = step_ranks.iter().sum();
-            let max_rank = step_ranks.iter().copied().max().unwrap_or(0);
-            let draws =
-                pregenerate_normal_draws(&step_ranks, n_paths, config.seed, config.path_generator)?;
-
-            let mut z_buf = vec![T::zero(); max_rank];
-            let mut curr = vec![T::zero(); state_dim];
-            let mut next = vec![T::zero(); state_dim];
-
-            for p in 0..n_paths {
-                curr.copy_from_slice(&x0);
-                let mut cursor = p * total_dim;
-                for (k, &rank) in step_ranks.iter().enumerate() {
-                    for r in 0..rank {
-                        z_buf[r] = T::from_f64(draws[cursor + r]);
-                    }
-                    cursor += rank;
-                    prop.step(k).advance(&curr, &z_buf[..rank], &mut next);
-                    let t_next = sim_grid[k + 1];
-                    let off = ((k + 1) * n_paths + p) * state_dim;
-                    states[off..off + state_dim].copy_from_slice(&next);
-                    numeraires[(k + 1) * n_paths + p] =
-                        cam.ir[0].numeraire(&curves[0], t_next, next[z0_idx]);
-                    std::mem::swap(&mut curr, &mut next);
-                }
-            }
-        }
+        let (x0, sim_grid, exp_to_sim, states, numeraires) = {
+            let grid = CgSimulationGrid::new(config, trades, exposure_times, &cam, &curves)?;
+            let x0 = cam.initial_state();
+            let (states, numeraires) = grid.simulate(&cam, &curves, &x0)?;
+            (x0, grid.times, grid.exp_to_sim, states, numeraires)
+        };
 
         // Exact analytical t = 0 netting-set MtM plus optional AMC Bermudan swaptions.
         let mut t0_mtm = T::zero();
@@ -1269,7 +1136,7 @@ pub(crate) fn try_evaluate_cg_xva_inner<T: Real>(
                 let mut v = T::zero();
                 for tr in trades {
                     v += eval_trade_at(&cam, &curves, tr, t_m, state_p, |ccy, ts| {
-                        find_time_idx(&sim_grid, ts).ok().map(|rk| {
+                        nearest_time_index(&sim_grid, ts).map(|rk| {
                             let roff = (rk * n_paths + p) * state_dim + cam.ir_state_idx(ccy);
                             states[roff]
                         })
@@ -1941,11 +1808,10 @@ pub(crate) fn fit_single_bermudan_policy(
     let last_ex_sim_k = *ex_sim_indices.last().unwrap();
     let feat_indices = bermudan_feature_indices(cam, berm.ccy_idx);
 
-    #[derive(Clone, Copy)]
     struct BermDate {
         sim_k: usize,
         ex_idx: Option<usize>,
-        exp_idx: Option<usize>,
+        exp_indices: Vec<usize>,
     }
     let mut date_map: Vec<BermDate> = ex_sim_indices
         .iter()
@@ -1953,7 +1819,7 @@ pub(crate) fn fit_single_bermudan_policy(
         .map(|(j, &sim_k)| BermDate {
             sim_k,
             ex_idx: Some(j),
-            exp_idx: None,
+            exp_indices: Vec::new(),
         })
         .collect();
     for (m, (&t, &sim_k)) in exposure_times.iter().zip(exp_to_sim).enumerate() {
@@ -1961,12 +1827,12 @@ pub(crate) fn fit_single_bermudan_policy(
             continue;
         }
         if let Some(d) = date_map.iter_mut().find(|d| d.sim_k == sim_k) {
-            d.exp_idx = Some(m);
+            d.exp_indices.push(m);
         } else {
             date_map.push(BermDate {
                 sim_k,
                 ex_idx: None,
-                exp_idx: Some(m),
+                exp_indices: vec![m],
             });
         }
     }
@@ -1999,7 +1865,7 @@ pub(crate) fn fit_single_bermudan_policy(
     for d in date_map.iter().rev() {
         let need_cont = match d.ex_idx {
             Some(j) => j + 1 < n_ex,
-            None => d.exp_idx.is_some(),
+            None => !d.exp_indices.is_empty(),
         };
         let proj = if need_cont {
             Some(PrimalBasisProjection::fit_from_states(
@@ -2016,10 +1882,12 @@ pub(crate) fn fit_single_bermudan_policy(
             None
         };
         let u_hat = proj.as_ref().map(|pr| pr.project(&v_next));
-        if let (Some(m), Some(pr), Some(uh)) = (d.exp_idx, proj.clone(), u_hat.clone()) {
-            exp_projections[m] = Some(pr);
-            exp_tail_stop[m] = Some(tail_stop.clone());
-            exp_u_hat[m] = Some(uh);
+        if let (Some(pr), Some(uh)) = (proj.as_ref(), u_hat.as_ref()) {
+            for &m in &d.exp_indices {
+                exp_projections[m] = Some(pr.clone());
+                exp_tail_stop[m] = Some(tail_stop.clone());
+                exp_u_hat[m] = Some(uh.clone());
+            }
         }
         if let Some(j) = d.ex_idx {
             for p in 0..n_paths {
@@ -2064,7 +1932,7 @@ pub(crate) fn fit_single_bermudan_policy(
                         t_m,
                         &states_f64[off..off + state_dim],
                         |ccy, ts| {
-                            find_time_idx(sim_grid, ts).ok().map(|rk| {
+                            nearest_time_index(sim_grid, ts).map(|rk| {
                                 states_f64[(rk * n_paths + p) * state_dim + cam.ir_state_idx(ccy)]
                             })
                         },
@@ -2178,7 +2046,7 @@ fn eval_frozen_policy_on_states<T: Real>(
                             t_m,
                             &states[off..off + state_dim],
                             |ccy, ts| {
-                                find_time_idx(sim_grid, ts).ok().map(|rk| {
+                                nearest_time_index(sim_grid, ts).map(|rk| {
                                     states[(rk * n_paths + p) * state_dim + cam.ir_state_idx(ccy)]
                                 })
                             },
@@ -2289,47 +2157,109 @@ fn evaluate_bermudan_trades_monolithic<T: Real>(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn simulate_all_paths_f64(
-    cam: &CrossAssetModel<f64>,
-    curves: &[ZeroCurve<f64>],
-    propagator: Option<&CrossAssetStepPropagator<f64>>,
-    sim_grid: &[f64],
-    step_ranks: &[usize],
-    total_dim: usize,
-    max_rank: usize,
-    draws: &[f64],
+/// Event times and independent draws shared by valuation, policy fitting
+/// and the scalar and SIMD checkpoint sweeps. Streaming paths need no state cube.
+pub(crate) struct CgSimulationGrid<T: Real> {
+    pub(crate) times: Vec<f64>,
+    pub(crate) exp_to_sim: Vec<usize>,
+    pub(crate) propagator: Option<CrossAssetStepPropagator<T>>,
+    pub(crate) step_ranks: Vec<usize>,
+    pub(crate) total_dim: usize,
+    pub(crate) max_rank: usize,
+    pub(crate) draws: Vec<f64>,
     n_paths: usize,
-) -> (Vec<f64>, Vec<f64>) {
-    let (n_sim, state_dim) = (sim_grid.len(), cam.state_dim());
-    let (x0, z0_idx) = (cam.initial_state(), cam.ir_state_idx(0));
-    let mut states = vec![0.0_f64; n_sim * n_paths * state_dim];
-    let mut numeraires = vec![1.0_f64; n_sim * n_paths];
-    for p in 0..n_paths {
-        states[p * state_dim..(p + 1) * state_dim].copy_from_slice(&x0);
+}
+
+impl<T: Real> CgSimulationGrid<T> {
+    pub(crate) fn new(
+        config: &CgXvaConfig,
+        trades: &[CgXvaTradeSpec],
+        exposure_times: &[f64],
+        cam: &CrossAssetModel<T>,
+        curves: &[ZeroCurve<T>],
+    ) -> Result<Self, CamAmcCubeError> {
+        let sim_grid = build_sim_grid(trades, exposure_times);
+        let exp_to_sim = exposure_times
+            .iter()
+            .map(|&t| find_time_idx(&sim_grid, t))
+            .collect::<Result<_, _>>()?;
+        let refs: Vec<&dyn YieldTermStructure<T>> = curves
+            .iter()
+            .map(|c| c as &dyn YieldTermStructure<T>)
+            .collect();
+        let propagator = (sim_grid.len() >= 2)
+            .then(|| CrossAssetStepPropagator::new(cam, &refs, &sim_grid))
+            .transpose()?;
+        let step_ranks: Vec<_> = propagator
+            .iter()
+            .flat_map(|p| p.steps())
+            .map(|s| s.active_rank)
+            .collect();
+        let total_dim = step_ranks
+            .iter()
+            .copied()
+            .try_fold(0usize, usize::checked_add)
+            .ok_or(CubeError::DimensionOverflow)?;
+        let max_rank = step_ranks.iter().copied().max().unwrap_or(0);
+        let n_paths = config.n_paths;
+        let draws = pregenerate_normal_draws(
+            &step_ranks,
+            total_dim,
+            n_paths,
+            config.seed,
+            config.path_generator,
+        )?;
+        Ok(Self {
+            times: sim_grid,
+            exp_to_sim,
+            propagator,
+            step_ranks,
+            total_dim,
+            max_rank,
+            draws,
+            n_paths,
+        })
     }
-    if let Some(prop) = propagator {
-        let (mut curr, mut next, mut z_buf) = (
-            vec![0.0; state_dim],
-            vec![0.0; state_dim],
-            vec![0.0; max_rank],
-        );
+
+    pub(crate) fn simulate(
+        &self,
+        cam: &CrossAssetModel<T>,
+        curves: &[ZeroCurve<T>],
+        initial: &[T],
+    ) -> Result<(Vec<T>, Vec<T>), CamAmcCubeError> {
+        let (n_sim, n_paths, dim) = (self.times.len(), self.n_paths, cam.state_dim());
+        let mut states = path_buffer(n_sim, n_paths, dim, T::zero())?;
+        let mut numeraires = path_buffer(n_sim, n_paths, 1, T::one())?;
+        for path in states[..n_paths * dim].chunks_exact_mut(dim) {
+            path.copy_from_slice(initial);
+        }
+        let Some(prop) = &self.propagator else {
+            return Ok((states, numeraires));
+        };
+        let z0_idx = cam.ir_state_idx(0);
+        let mut curr = vec![T::zero(); dim];
+        let mut next = vec![T::zero(); dim];
+        let mut shocks = vec![T::zero(); self.max_rank];
         for p in 0..n_paths {
-            curr.copy_from_slice(&x0);
-            let mut cursor = p * total_dim;
-            for (k, &rank) in step_ranks.iter().enumerate() {
-                z_buf[..rank].copy_from_slice(&draws[cursor..cursor + rank]);
+            curr.copy_from_slice(initial);
+            let mut cursor = p * self.total_dim;
+            for (k, &rank) in self.step_ranks.iter().enumerate() {
+                for (z, &r) in shocks[..rank]
+                    .iter_mut()
+                    .zip(&self.draws[cursor..cursor + rank])
+                {
+                    *z = T::from_f64(r);
+                }
                 cursor += rank;
-                prop.step(k).advance(&curr, &z_buf[..rank], &mut next);
-                let off = ((k + 1) * n_paths + p) * state_dim;
-                states[off..off + state_dim].copy_from_slice(&next);
-                numeraires[(k + 1) * n_paths + p] =
-                    cam.ir[0].numeraire(&curves[0], sim_grid[k + 1], next[z0_idx]);
+                prop.step(k).advance(&curr, &shocks[..rank], &mut next);
+                let node = (k + 1) * n_paths + p;
+                states[node * dim..(node + 1) * dim].copy_from_slice(&next);
+                numeraires[node] = cam.ir[0].numeraire(&curves[0], self.times[k + 1], next[z0_idx]);
                 std::mem::swap(&mut curr, &mut next);
             }
         }
+        Ok((states, numeraires))
     }
-    (states, numeraires)
 }
 
 /// Fits the Pass-1 LSMC optimal exercise policy and basis projections in `f64` for all
@@ -2342,44 +2272,13 @@ pub fn try_fit_frozen_bermudan_policy(
 ) -> Result<CgXvaFrozenBermudanPolicy, CamAmcCubeError> {
     validate_cg_inputs(config, market, trades, exposure_times)?;
     let (curves, cam) = build_curves_and_cam(market)?;
-    let sim_grid = build_sim_grid(trades, exposure_times);
-    let exp_to_sim: Vec<usize> = exposure_times
-        .iter()
-        .map(|&t| find_time_idx(&sim_grid, t))
-        .collect::<Result<_, _>>()?;
-    let refs: Vec<&dyn YieldTermStructure<f64>> = curves
-        .iter()
-        .map(|c| c as &dyn YieldTermStructure<f64>)
-        .collect();
-    let prop = (sim_grid.len() >= 2)
-        .then(|| CrossAssetStepPropagator::new(&cam, &refs, &sim_grid))
-        .transpose()?;
-    let step_ranks: Vec<usize> = prop.as_ref().map_or_else(Vec::new, |p| {
-        p.steps().iter().map(|s| s.active_rank).collect()
-    });
-    let total_dim: usize = step_ranks.iter().sum();
-    let max_rank = step_ranks.iter().copied().max().unwrap_or(0);
-    let draws = if prop.is_some() {
-        pregenerate_normal_draws(
-            &step_ranks,
-            config.n_paths,
-            config.seed,
-            config.path_generator,
-        )?
-    } else {
-        Vec::new()
-    };
-    let (states, numeraires) = simulate_all_paths_f64(
-        &cam,
-        &curves,
-        prop.as_ref(),
-        &sim_grid,
-        &step_ranks,
-        total_dim,
-        max_rank,
-        &draws,
-        config.n_paths,
-    );
+    let grid = CgSimulationGrid::new(config, trades, exposure_times, &cam, &curves)?;
+    let (states, numeraires) = grid.simulate(&cam, &curves, &cam.initial_state())?;
+    let CgSimulationGrid {
+        times: sim_grid,
+        exp_to_sim,
+        ..
+    } = grid;
     let mut policies = Vec::new();
     for (idx, tr) in trades.iter().enumerate() {
         if let CgXvaTradeSpec::BermudanSwaption(b) = tr {

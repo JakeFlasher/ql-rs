@@ -236,7 +236,7 @@ impl ScheduleBuilder {
                 let prev = previous_cds_twentieth(start)?;
                 // If the previous coupon has not paid yet, retain its accrual period.
                 if adjust(prev, convention)? > start {
-                    dates.push(shift_months_checked(prev, -3)?);
+                    dates.push(prev.shift_months(-3, false)?);
                     regular.push(true);
                 }
                 prev
@@ -267,7 +267,7 @@ impl ScheduleBuilder {
                 } else if twentieth {
                     let mut next = next_twentieth(start, self.rule)?;
                     if self.rule == OldCds && next - start < 30 {
-                        next = shift_months_checked(next, 3)?;
+                        next = next.shift_months(3, false)?;
                     }
                     if next != start {
                         dates.push(next);
@@ -389,12 +389,12 @@ enum Step {
 impl Step {
     fn from_period(p: Period, rule: DateGenerationRule) -> Result<Self, TimeError> {
         let step = match p {
-            Period::Days(n) => Self::Days(i64::from(n)),
-            Period::Weeks(n) => Self::Days(i64::from(n) * 7),
+            Period::Days(n) | Period::Frequency(n, Frequency::Daily) => Self::Days(i64::from(n)),
+            Period::Weeks(n) | Period::Frequency(n, Frequency::Weekly) => {
+                Self::Days(i64::from(n) * 7)
+            }
             Period::Months(n) => Self::Months(i64::from(n)),
             Period::Years(n) => Self::Months(i64::from(n) * 12),
-            Period::Frequency(n, Frequency::Weekly) => Self::Days(i64::from(n) * 7),
-            Period::Frequency(n, Frequency::Daily) => Self::Days(i64::from(n)),
             Period::Frequency(_, Frequency::Once) if rule == DateGenerationRule::Zero => {
                 Self::Days(0)
             }
@@ -410,15 +410,10 @@ impl Step {
         Ok(step)
     }
 
-    fn month_index(d: Date) -> i64 {
-        let (y, m, _) = d.ymd();
-        i64::from(y) * 12 + i64::from(m) - 1
-    }
-
     fn periods_between(self, a: Date, b: Date) -> i64 {
         match self {
             Self::Days(n) => (i64::from(a.days()) - i64::from(b.days())).abs() / n,
-            Self::Months(n) => (Self::month_index(a) - Self::month_index(b)).abs() / n,
+            Self::Months(n) => (a.month_index() - b.month_index()).abs() / n,
         }
     }
 
@@ -427,36 +422,22 @@ impl Step {
             Self::Days(n) => i32::try_from(i64::from(seed.days()) + n * k)
                 .ok()
                 .map(Date::from_days),
-            Self::Months(n) => {
-                let i = Self::month_index(seed) + n * k;
-                let y = i32::try_from(i.div_euclid(12)).ok()?;
-                let m = (i.rem_euclid(12) + 1) as u8;
-                let days = crate::days_in_month(y, m);
-                let day = if snap_eom { days } else { seed.day().min(days) };
-                Date::from_ymd(y, m, day).ok()
-            }
+            Self::Months(n) => seed.shift_months(n * k, snap_eom).ok(),
         }
     }
 }
 
 fn next_twentieth(date: Date, rule: DateGenerationRule) -> Result<Date, TimeError> {
-    let (y, m, d) = date.ymd();
-    let mut i = i64::from(y) * 12 + i64::from(m) - 1 + i64::from(d > 20);
+    let mut i = date.month_index() + i64::from(date.day() > 20);
     if rule != DateGenerationRule::Twentieth {
         i += (2 - i.rem_euclid(3)).rem_euclid(3);
     }
     Date::from_ymd(i.div_euclid(12) as i32, (i.rem_euclid(12) + 1) as u8, 20)
 }
 fn previous_cds_twentieth(date: Date) -> Result<Date, TimeError> {
-    let i = Step::month_index(date) - i64::from(date.day() < 20);
+    let i = date.month_index() - i64::from(date.day() < 20);
     let i = i - (i + 1).rem_euclid(3);
     Date::from_ymd(i.div_euclid(12) as i32, (i.rem_euclid(12) + 1) as u8, 20)
-}
-
-fn shift_months_checked(date: Date, months: i64) -> Result<Date, TimeError> {
-    Step::Months(months)
-        .at(date, 1, false)
-        .ok_or(TimeError::OutOfRange)
 }
 
 /// Unadjusted standardized CDS maturity; not the final adjusted premium payment date.
@@ -489,7 +470,9 @@ pub fn cds_maturity(
     if skip_quarter && months == 0 {
         Ok(None)
     } else {
-        shift_months_checked(anchor, months + if skip_quarter { 0 } else { 3 }).map(Some)
+        anchor
+            .shift_months(months + if skip_quarter { 0 } else { 3 }, false)
+            .map(Some)
     }
 }
 

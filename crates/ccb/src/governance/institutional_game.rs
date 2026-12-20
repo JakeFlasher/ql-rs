@@ -385,7 +385,7 @@ impl InstitutionalGame<'_> {
             })
             .sum::<f64>();
         let live = if state.principal_per_unit > 0.0 {
-            crate::resolve::default_settlement(
+            crate::resolve::default_recovery_with_coupon(
                 self.contract,
                 date,
                 state.principal_per_unit * recovery,

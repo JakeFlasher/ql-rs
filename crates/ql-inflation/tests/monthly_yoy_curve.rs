@@ -288,3 +288,82 @@ fn two_identical_quotes_at_distinct_months_do_not_identify_two_rates() {
         Err(MonthlyYoyCurveError::InvalidLadder)
     ));
 }
+
+#[test]
+fn monthly_yoy_curve_and_bootstrap_tape_rollback_on_err_zero_leak() {
+    use ql_ad::{TapeScope, TapeVar};
+
+    let guard = TapeScope::guard();
+    let idx = MonthlyCpiIndex::uk_rpi();
+    let (_, h) = hist(&idx);
+    let r_tv = TapeScope::with_active(|t| t.input(0.032));
+    let dsc = FlatForwardCurve::new(eval(), r_tv);
+    let tr = swap(
+        d(2023, 12, 15),
+        d(2025, 6, 15),
+        YoySwapIndex::Quoted(idx),
+        CpiInterpolation::Linear,
+    );
+    let q0 = TapeScope::with_active(|t| t.input(0.025));
+    let q1 = TapeScope::with_active(|t| t.input(0.025));
+    let pair = [
+        DatedYoyAdHelper::new(
+            tr.clone(),
+            q0,
+            MonthlyYoyPillar::DominantAt(d(2023, 12, 15)),
+        )
+        .unwrap(),
+        DatedYoyAdHelper::new(tr.clone(), q1, MonthlyYoyPillar::LastUsed).unwrap(),
+    ];
+
+    // 1. Failing bootstrap_monthly_yoy_curve rolls back all PrimalYieldCurve / forecast_cpi ops.
+    let cpi_base = TapeScope::with_active(|t| t.input(110.0));
+    let cpi_fn = |_: Date| -> Result<TapeVar<f64>, MonthlyYoyCurveError> { Ok(cpi_base * 1.02) };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        bootstrap_monthly_yoy_curve(
+            terms(),
+            eval(),
+            YoyHistory::Quoted(&h),
+            &dsc,
+            &DayCounter::Act365Fixed,
+            SwapValuationDates::at(eval()),
+            &pair,
+            Some(&cpi_fn),
+            None,
+        ),
+        Err(MonthlyYoyCurveError::InvalidLadder)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 2. Failing MonthlyYoyCurve::monthly_rate (extrapolated <= -1) rolls back interpolator ops.
+    let k1 = TapeScope::with_active(|t| t.input(-0.90));
+    let steep = MonthlyYoyCurve::new(terms(), &[d(2024, 7, 1)], &[k1]).unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        steep.monthly_rate(d(2026, 1, 1)),
+        Err(MonthlyYoyCurveError::InvalidCurve)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 3. Failing DatedYoyAdHelper::implied_quote rolls back all ops.
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        pair[0]
+            .implied_quote(
+                &steep,
+                eval(),
+                YoyHistory::Quoted(&h),
+                &dsc,
+                &DayCounter::Act365Fixed,
+                SwapValuationDates::at(eval()),
+                Some(&cpi_fn),
+            )
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}

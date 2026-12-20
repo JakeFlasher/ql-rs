@@ -14,6 +14,7 @@
 use ql_ad::{Real, TapeScope};
 use ql_instruments::{DatedEquityMarket, DatedEquityMarketError};
 use ql_math::quadrature::{GaussLegendreRule, gauss_legendre};
+use ql_math::sample_moments::AntitheticStats;
 use ql_math::{GaussianQuadratureRule, MathError, PhiloxRng, probabilist_gauss_hermite};
 use ql_time::Date;
 use thiserror::Error;
@@ -565,31 +566,31 @@ fn run_mc<T: Real>(
     mut sim: impl FnMut(&[f64], f64) -> T,
 ) -> Result<ExoticMcValuation<T>> {
     let (np, seed, anti) = cfg;
+    let anti = anti && np > 1;
     let (rng, ng) = (PhiloxRng::new(seed), if anti { np.div_ceil(2) } else { np });
-    let (mut z, mut sum, mut mean, mut m2) = (vec![0.0_f64; dim], T::zero(), 0.0_f64, 0.0_f64);
+    let (mut z, mut sum) = (vec![0.0; dim], T::zero());
+    let mut stats = AntitheticStats::new(anti);
+    let numerical = |_| AccumulatorTarfError::Numerical;
     for g in 0..ng {
         for (step, ch) in z.chunks_mut(4).enumerate() {
             ch.copy_from_slice(&rng.normal4(g as u64, step as u32)[..ch.len()]);
         }
-        let s = if anti {
-            (sim(&z, 1.0) + sim(&z, -1.0)) * 0.5
-        } else {
-            sim(&z, 1.0)
-        };
-        sum += s;
-        let d = s.val() - mean;
-        mean += d / (g + 1) as f64;
-        m2 += d * (s.val() - mean);
+        let mut payoff = sim(&z, 1.0);
+        stats.push(payoff.val()).map_err(numerical)?;
+        if anti && g < np / 2 {
+            let other = sim(&z, -1.0);
+            stats.push(other.val()).map_err(numerical)?;
+            payoff += other;
+        }
+        // Keep the paired AD sum in pair units, including a half-weight singleton.
+        sum += if anti { payoff * 0.5 } else { payoff };
     }
-    let se = if ng > 1 {
-        (m2 / ((ng - 1) as f64 * ng as f64)).sqrt()
-    } else {
-        0.0
-    };
+    let weight = if anti { 0.5 } else { 1.0 };
+    let (_, std_error) = stats.finish().map_err(numerical)?;
     Ok(ExoticMcValuation {
-        price: check_out(sum / (ng as f64))?,
-        std_error: se,
-        num_paths: if anti { ng * 2 } else { ng },
+        price: check_out(sum / (np as f64 * weight))?,
+        std_error,
+        num_paths: np,
     })
 }
 

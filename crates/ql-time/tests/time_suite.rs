@@ -1,4 +1,19 @@
 use ql_time::*;
+
+#[test]
+fn week_offsets_saturate_only_after_adding_the_start_date() {
+    let min = Date::from_days(i32::MIN);
+    for (n, start, end) in [
+        (i32::MAX, min, Date::MAX),
+        (i32::MIN, Date::MAX, min),
+        (400_000_000, min, Date::from_days(652_516_352)),
+    ] {
+        for tenor in [Period::Weeks(n), Period::Frequency(n, Frequency::Weekly)] {
+            assert_eq!(start.add_period(tenor, false), end);
+        }
+    }
+}
+
 #[test]
 fn civil_round_trip_and_imm() {
     for y in 1900..=2155 {

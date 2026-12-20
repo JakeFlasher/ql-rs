@@ -339,6 +339,20 @@ impl BurleyOwenSobol {
     }
 }
 
+// Each observation is a path, a complete pair mean or a scramble mean.
+// Consume the full stream even if a user callback returns a nonfinite value.
+pub(crate) fn sample_estimate(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    let mut stats = crate::sample_moments::AntitheticStats::new(false);
+    let mut valid = true;
+    for value in values {
+        valid &= stats.push(value).is_ok();
+    }
+    match stats.finish() {
+        Ok(estimate) if valid => estimate,
+        _ => (f64::NAN, f64::NAN),
+    }
+}
+
 pub fn rqmc_estimate_with_stderr<F>(
     dimension: usize,
     points_per_scramble: u32,
@@ -352,25 +366,20 @@ where
     let m = scrambles.max(2);
     let n = points_per_scramble.max(1);
     let mut sobol = BurleyOwenSobol::new(dimension, hash_combine_u32(base_seed, 0));
-    let mut means = Vec::with_capacity(m as usize);
     let mut point = vec![0.0; dimension];
-    for s in 0..m {
+    sample_estimate((0..m).map(|s| {
         if s != 0 {
             sobol.seed = hash_combine_u32(base_seed, s);
             for (d, x) in sobol.dim_seeds.iter_mut().enumerate() {
                 *x = hash_combine_u32(sobol.seed, d as u32 + 1);
             }
         }
-        let mut sum = 0.0;
-        for i in 0..n {
+        let (mean, _) = sample_estimate((0..n).map(|i| {
             sobol.normal_point_at(i, &mut point);
-            sum += integrand(&point);
-        }
-        means.push(sum / n as f64);
-    }
-    let mean = means.iter().sum::<f64>() / m as f64;
-    let var = means.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (m.saturating_sub(1) as f64);
-    (mean, (var / m as f64).sqrt())
+            integrand(&point)
+        }));
+        mean
+    }))
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrownianBridge {

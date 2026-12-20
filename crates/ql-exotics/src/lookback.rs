@@ -18,7 +18,7 @@ fn degenerate_std<T: Real>(vol: T, expiry: T) -> bool {
 }
 
 #[inline]
-fn intrinsic_payoff<T: Real>(lhs: T, rhs: T, option_type: OptionType) -> T {
+pub(super) fn intrinsic_payoff<T: Real>(lhs: T, rhs: T, option_type: OptionType) -> T {
     if option_type.is_call() {
         (lhs - rhs).max_val(T::zero())
     } else {
@@ -69,10 +69,10 @@ fn degenerate_fixed_lookback<T: Real>(
     }
 }
 
-/// Taylor coefficients `[g_1, ..., g_6]` of `g(lambda) = exp(alpha * lambda) * Phi(y0 + c * lambda)`
-/// around `lambda = 0`, where `g(lambda) = Phi(y0) + sum_{m=1}^6 g_m * lambda^m + O(lambda^7)`.
+/// Taylor coefficients `[g_1, ..., g_7]` of `g(lambda) = exp(alpha * lambda) * Phi(y0 + c * lambda)`
+/// around `lambda = 0`, where `g(lambda) = Phi(y0) + sum_{m=1}^7 g_m * lambda^m + O(lambda^8)`.
 #[inline]
-fn exp_cdf_taylor_coeffs<T: Real>(alpha: T, y0: T, c: T) -> [T; 6] {
+fn exp_cdf_taylor_coeffs<T: Real>(alpha: T, y0: T, c: T) -> [T; 7] {
     let c0 = y0.norm_cdf();
     let n0 = y0.norm_pdf();
     let y2 = y0 * y0;
@@ -81,6 +81,7 @@ fn exp_cdf_taylor_coeffs<T: Real>(alpha: T, y0: T, c: T) -> [T; 6] {
     let c4 = c2 * c2;
     let c5 = c4 * c;
     let c6 = c3 * c3;
+    let c7 = c6 * c;
     let a = [
         c0,
         c * n0,
@@ -89,13 +90,15 @@ fn exp_cdf_taylor_coeffs<T: Real>(alpha: T, y0: T, c: T) -> [T; 6] {
         y0 * (T::from_f64(3.0) - y2) * c4 * n0 / 24.0,
         (y2 * (y2 - T::from_f64(6.0)) + T::from_f64(3.0)) * c5 * n0 / 120.0,
         -y0 * (y2 * (y2 - T::from_f64(10.0)) + T::from_f64(15.0)) * c6 * n0 / 720.0,
+        (y2 * (y2 * (y2 - T::from_f64(15.0)) + T::from_f64(45.0)) - T::from_f64(15.0)) * c7 * n0
+            / 5040.0,
     ];
-    let mut e = [T::one(); 7];
-    for j in 1..=6 {
+    let mut e = [T::one(); 8];
+    for j in 1..=7 {
         e[j] = e[j - 1] * alpha / (j as f64);
     }
-    let mut g = [T::zero(); 6];
-    for m in 1..=6 {
+    let mut g = [T::zero(); 7];
+    for m in 1..=7 {
         let mut sum = T::zero();
         for k in 0..=m {
             sum += e[m - k] * a[k];
@@ -111,8 +114,8 @@ fn exp_cdf_taylor_coeffs<T: Real>(alpha: T, y0: T, c: T) -> [T; 6] {
 fn lookback_carry_quotient_taylor<T: Real>(lambda: T, lns: T, std: T, y0: T, c1: T) -> T {
     let g1 = exp_cdf_taylor_coeffs(-lns, y0, c1);
     let g2 = exp_cdf_taylor_coeffs(T::from_f64(0.5) * std * std, y0, -c1);
-    let mut acc = g1[5] - g2[5];
-    for m in (0..5).rev() {
+    let mut acc = g1[6] - g2[6];
+    for m in (0..6).rev() {
         acc = acc * lambda + (g1[m] - g2[m]);
     }
     acc
@@ -121,7 +124,7 @@ fn lookback_carry_quotient_taylor<T: Real>(lambda: T, lns: T, std: T, y0: T, c1:
 #[inline]
 fn use_lookback_taylor(lambda_abs: f64, lns_abs: f64, std_val: f64) -> bool {
     let scale = lns_abs.max(0.5 * std_val * std_val).max(std_val).max(1.0);
-    lambda_abs < 5e-3 && lambda_abs * scale < 0.05
+    lambda_abs < 2.5e-2 && lambda_abs * scale < 0.15
 }
 
 /// Floating-strike continuous lookback. `extremum` is the running minimum

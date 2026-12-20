@@ -84,6 +84,62 @@ fn unlagged_interpolation_weight_and_lazy_fixing_demand_match_compiled_ukrpi() {
 }
 
 #[test]
+fn rejected_forecasts_discard_all_interpolation_tape_nodes() {
+    use ql_ad::TapeScope;
+    use ql_inflation::{
+        DatedYoyError, MonthlyYoyHistory, QuarterlyCpiHistory, QuarterlyCpiIndex,
+        QuarterlyCpiObservation, YoyHistory, YoyObservation,
+    };
+
+    let idx = Index::uk_rpi();
+    let qidx = QuarterlyCpiIndex::au_cpi();
+    let as_of = d(2024, 1, 1);
+    let date = d(2024, 10, 15);
+    let history = History::empty(&idx);
+    let _guard = TapeScope::guard();
+    let input = TapeScope::with_active(|t| t.input(0.02));
+    let len = || TapeScope::with_active(|t| t.len());
+    let before = len();
+    let forecast = |month| {
+        if month == d(2024, 10, 1) {
+            Ok(input * 2.)
+        } else {
+            Err(E::MissingFixing(month))
+        }
+    };
+
+    let monthly = CpiObservation::resolve(date, 0, Linear).unwrap();
+    assert_eq!(
+        monthly.level(&idx, as_of, &history, forecast),
+        Err(E::MissingFixing(d(2024, 11, 1)))
+    );
+    assert_eq!(len(), before);
+    let quarterly = QuarterlyCpiObservation::resolve(date, 0, Linear).unwrap();
+    assert_eq!(
+        quarterly.level(&qidx, as_of, &QuarterlyCpiHistory::empty(&qidx), forecast),
+        Err(E::MissingFixing(d(2025, 1, 1)))
+    );
+    assert_eq!(len(), before);
+    let yoy = YoyObservation::resolve(date, 0, Linear).unwrap();
+    let quoted = MonthlyYoyHistory::empty(&idx);
+    assert_eq!(
+        yoy.rate(as_of, YoyHistory::Quoted(&quoted), |m| forecast(m)
+            .map_err(DatedYoyError::from)),
+        Err(DatedYoyError::Cpi(E::MissingFixing(d(2024, 11, 1))))
+    );
+    assert_eq!(len(), before);
+    assert_eq!(
+        idx.monthly_level(date, as_of, &history, |_| Ok::<_, E>(-input)),
+        Err(E::InvalidLevel)
+    );
+    assert_eq!(len(), before);
+    let valid = monthly
+        .level(&idx, as_of, &history, |_| Ok::<_, E>(input * 2.))
+        .unwrap();
+    near(TapeScope::gradient_from(valid).gradient(input), 2., 1e-14);
+}
+
+#[test]
 fn invalid_dates_aliases_and_levels_are_rejected_without_releasing_future_data() {
     let idx = Index::eu_hicpxt();
     let t = d(2024, 2, 1);

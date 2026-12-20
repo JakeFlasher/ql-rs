@@ -57,6 +57,10 @@ fn canvas_and_scalar_renderers_are_deterministic() {
     let spark = render_sparkline(&[-1.0, 0.0, 1.0], 12);
     assert_eq!(spark.chars().count(), 12);
     assert!(spark.contains('▁') && spark.contains('█'));
+    assert_eq!(render_sparkline(&[0.0, 0.0, 1.0], 2), "▁█");
+    assert_eq!(render_sparkline(&[0.0, 1.0], 1), "█");
+    assert_eq!(render_sparkline(&[-f64::MAX, 0.0, f64::MAX], 3), "▁▅█");
+    assert_eq!(render_sparkline(&[0.0, 1e-30], 2), "▁█");
     for value in [-2.0, 2.0] {
         let bar = render_diverging_bar(value, 4.0, 8, false);
         assert_eq!(bar.chars().count(), 17);
@@ -205,6 +209,25 @@ fn public_market_mutation_invalidates_cached_snapshot() {
 }
 
 #[test]
+fn first_tick_pnl_tracks_the_change_in_book_value() {
+    let mut desk = DeskWorkstation::new();
+    let dag_npv = |desk: &DeskWorkstation| {
+        (0..desk.dag.cached_trade_count())
+            .map(|id| desk.dag.cached_trade_valuation(id).unwrap().npv)
+            .sum::<f64>()
+    };
+    let opening = dag_npv(&desk);
+    let frame = desk.step_tick();
+    // The normal tick moves spot only. The CDS and inflation positions are unchanged.
+    let expected = dag_npv(&desk) - opening;
+    assert!(
+        (frame.intraday_pnl - expected).abs() < 1e-7,
+        "{} vs {expected}",
+        frame.intraday_pnl
+    );
+}
+
+#[test]
 fn workstation_appends_convertible_without_displacing_scripted_note() {
     let mut workstation = DeskWorkstation::new();
     assert_eq!(workstation.dag.cached_trade_count(), 7);
@@ -237,6 +260,9 @@ fn captured_normal_chart_is_not_contaminated_by_later_scenario() {
 
     workstation.set_scenario(ScenarioKind::StagflationPlus150Bp);
     workstation.set_chart_mode(ChartMode::RoughHestonAndFxSmiles);
+    workstation.step_tick();
+    assert_eq!(workstation.render_dashboard(&normal, false), expected);
+    workstation.npv_history.clear();
     assert_eq!(workstation.render_dashboard(&normal, false), expected);
 }
 
@@ -247,12 +273,35 @@ fn credit_stress_reprices_convertible_without_mutating_base_trade() {
     let base = desk.dag.cached_trade_valuation(6).unwrap().npv;
     desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
     let stressed = desk.step_tick();
-    assert!(stressed.total_npv < base + stressed.total_npv);
+    assert_eq!(
+        stressed.intraday_pnl,
+        stressed.total_npv - desk.npv_history[0]
+    );
     assert!(desk.dag.cached_trade_valuation(6).unwrap().npv < base);
     desk.set_scenario(ScenarioKind::Normal);
     let _ = desk.step_tick();
     assert!(desk.dag.cached_trade_valuation(6).unwrap().npv.is_finite());
-    let _ = market;
+    assert_eq!(desk.base_market, market);
+}
+
+#[test]
+fn normal_ticks_refresh_simulations_when_the_market_repeats() {
+    let mut desk = DeskWorkstation::new();
+    let first = desk.step_tick();
+    // Offset the next spot drift so only the Monte Carlo seed changes.
+    desk.base_market.eq_spot -= 0.0001;
+    let second = desk.step_tick();
+    assert_eq!(second.total_npv, first.total_npv);
+    assert_eq!(second.intraday_pnl, 0.0);
+
+    let mut reference = DeskWorkstation::new();
+    reference.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+    reference.step_tick();
+    reference.set_scenario(ScenarioKind::Normal);
+    reference.base_market.eq_spot = desk.base_market.eq_spot;
+    let expected = reference.step_tick().slv_rough_worst_of_metric;
+    assert_ne!(expected, first.slv_rough_worst_of_metric);
+    assert_eq!(second.slv_rough_worst_of_metric, expected);
 }
 
 #[test]
@@ -261,10 +310,20 @@ fn revisiting_cached_scenario_keeps_public_convertible_valuation_current() {
     desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
     let first = desk.step_tick();
     desk.set_scenario(ScenarioKind::EquityCrashMinus15Pct);
-    let _ = desk.step_tick();
+    let crash = desk.step_tick();
+    let mut direct = DeskWorkstation::new();
+    direct.set_scenario(ScenarioKind::EquityCrashMinus15Pct);
+    assert_eq!(
+        crash.slv_rough_worst_of_metric,
+        direct.step_tick().slv_rough_worst_of_metric,
+    );
     desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
     let revisited = desk.step_tick();
     assert_eq!(first.total_npv, revisited.total_npv);
+    assert_eq!(
+        revisited.intraday_pnl,
+        revisited.total_npv - crash.total_npv
+    );
     let row = revisited
         .blotter_rows
         .iter()

@@ -3,7 +3,7 @@
 use super::markowitz_and_risk_budgeting::{
     AllocationError, invert_with_solver, invm, solve_dense_alloc, solve_linear_generic,
 };
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HierarchicalRiskParityResult<T: Real> {
@@ -299,22 +299,24 @@ fn schur_bisect_weights<T: Real>(
 pub fn try_schur_complementary_hrp<T: Real>(
     spec: &SchurHrpSpec<T>,
 ) -> Result<SchurHrpReport<T>, AllocationError> {
-    let n = spec.covariance.len();
-    if n == 0 || spec.covariance.iter().any(|r| r.len() != n) {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    let g = spec.gamma.max_val(T::zero()).min_val(T::one());
-    let ones = vec![T::one(); n];
-    let weights = schur_bisect_weights(&spec.covariance, &ones, g)?;
-    let mut port_var = T::zero();
-    for i in 0..n {
-        for j in 0..n {
-            port_var += weights[i] * spec.covariance[i][j] * weights[j];
+    TapeScope::rollback_on_err(|| {
+        let n = spec.covariance.len();
+        if n == 0 || spec.covariance.iter().any(|r| r.len() != n) {
+            return Err(AllocationError::InvalidDimensions);
         }
-    }
-    Ok(SchurHrpReport {
-        weights,
-        portfolio_variance: port_var,
+        let g = spec.gamma.max_val(T::zero()).min_val(T::one());
+        let ones = vec![T::one(); n];
+        let weights = schur_bisect_weights(&spec.covariance, &ones, g)?;
+        let mut port_var = T::zero();
+        for i in 0..n {
+            for j in 0..n {
+                port_var += weights[i] * spec.covariance[i][j] * weights[j];
+            }
+        }
+        Ok(SchurHrpReport {
+            weights,
+            portfolio_variance: port_var,
+        })
     })
 }
 
@@ -331,6 +333,12 @@ pub struct NestedClusteredOptimizationSpec<T: Real = f64> {
 }
 
 pub fn try_nested_clustered_optimization_weights<T: Real>(
+    s: &NestedClusteredOptimizationSpec<T>,
+) -> Result<Vec<T>, AllocationError> {
+    TapeScope::rollback_on_err(|| try_nested_clustered_optimization_weights_inner(s))
+}
+
+fn try_nested_clustered_optimization_weights_inner<T: Real>(
     s: &NestedClusteredOptimizationSpec<T>,
 ) -> Result<Vec<T>, AllocationError> {
     let n = s.covariance.len();
@@ -891,6 +899,12 @@ pub struct OasNonlinearShrinkageReport<T: Real> {
 }
 
 pub fn try_oas_and_nonlinear_shrinkage_covariance<T: Real>(
+    returns: &[Vec<T>],
+) -> Result<OasNonlinearShrinkageReport<T>, AllocationError> {
+    TapeScope::rollback_on_err(|| try_oas_and_nonlinear_shrinkage_covariance_inner(returns))
+}
+
+fn try_oas_and_nonlinear_shrinkage_covariance_inner<T: Real>(
     returns: &[Vec<T>],
 ) -> Result<OasNonlinearShrinkageReport<T>, AllocationError> {
     let n_obs = returns.len();

@@ -1,14 +1,15 @@
 #![feature(portable_simd)]
 
-use ql_ad::{F64x8, IftSystemSensitivity, SimdTapeScope, TapeVar8};
+use ql_ad::{F64x8, IftSystemSensitivity, Real, SimdTapeScope, TapeScope, TapeVar, TapeVar8};
 use ql_curves::{DiscountedIrsMultiHelper, IrsSwapInstrument, MultiCurveSystem};
 use ql_time::{Date, DayCounter, Frequency};
 use ql_xva::{
     BermudanSettlement, CG_XVA_SIMD_LANES, CamAmcBasisKind, CamAmcBermudanSwaption,
-    CamBermudanSwaption, CamConstNotionalXccyFixedFloat, CamFxForward, CamPathGenerator,
-    CamVanillaSwap, CgXvaConfig, CgXvaEngine, CgXvaGradientBundle, CgXvaHazardCurveSpec,
-    CgXvaMarketInputs, CgXvaParPullback, CgXvaTradeSpec, CgXvaValuation, CgXvaZeroCurveSpec,
-    XccyLegKind, try_compute_cg_xva_checkpointed_aad_greeks,
+    CamAmcCubeError, CamBermudanSwaption, CamConstNotionalXccyFixedFloat, CamFxForward,
+    CamPathGenerator, CamVanillaSwap, CgXvaConfig, CgXvaEngine, CgXvaGradientBundle,
+    CgXvaHazardCurveSpec, CgXvaMarketInputs, CgXvaParPullback, CgXvaTradeSpec, CgXvaValuation,
+    CgXvaZeroCurveSpec, CubeError, XccyLegKind, try_compute_cg_xva_aad_greeks,
+    try_compute_cg_xva_checkpointed_aad_greeks,
     try_compute_cg_xva_checkpointed_aad_greeks_with_ift, try_compute_cg_xva_simd_aad_greeks,
     try_compute_cg_xva_simd_aad_greeks_with_ift, try_evaluate_cg_xva,
     try_evaluate_cg_xva_with_frozen_policy, try_fit_frozen_bermudan_policy,
@@ -1373,4 +1374,729 @@ fn test6_simd_tape_scope_rollback_on_err_zero_leak() {
         tape.clear();
     }
     assert!(SimdTapeScope::try_with_active(|t| t.len()).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Near-Coincident Exposure Grid Rejection & Tape Hygiene
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test7_near_coincident_exposure_times_rejected_with_zero_tape_leak() {
+    let market = usd_eur_market(None);
+    let trades = vec![CgXvaTradeSpec::BermudanSwaption(CamBermudanSwaption::new(
+        1,
+        1_000_000.0,
+        0.028,
+        vec![1.0, 1.5],
+        vec![1.5, 2.0, 2.5],
+        vec![0.5, 0.5, 0.5],
+        true,
+        BermudanSettlement::Physical,
+    ))];
+    let config = CgXvaConfig::default().with_paths(64).with_seed(0xC01C_1D3E);
+
+    let near_coincident_grids = [
+        vec![0.5, 0.5 + 5e-13, 1.0, 1.5],
+        vec![0.5, 0.5 + 1.49e-12, 1.0, 1.5],
+        vec![0.0, 1e-12, 1.0],
+    ];
+
+    assert!(SimdTapeScope::try_with_active(|t| t.len()).is_none());
+    assert!(TapeScope::try_with_active(|t| t.ops.len()).is_none());
+
+    for bad_grid in &near_coincident_grids {
+        assert_eq!(
+            try_evaluate_cg_xva(&config, &market, &trades, bad_grid),
+            Err(CamAmcCubeError::Cube(CubeError::InvalidTimeGrid)),
+        );
+        assert_eq!(
+            try_compute_cg_xva_aad_greeks(&config, &market, &trades, bad_grid),
+            Err(CamAmcCubeError::Cube(CubeError::InvalidTimeGrid)),
+        );
+        assert_eq!(
+            try_compute_cg_xva_checkpointed_aad_greeks(&config, &market, &trades, bad_grid),
+            Err(CamAmcCubeError::Cube(CubeError::InvalidTimeGrid)),
+        );
+        assert_eq!(
+            try_compute_cg_xva_simd_aad_greeks(&config, &market, &trades, bad_grid),
+            Err(CamAmcCubeError::Cube(CubeError::InvalidTimeGrid)),
+        );
+        assert!(matches!(
+            try_fit_frozen_bermudan_policy(&config, &market, &trades, bad_grid),
+            Err(CamAmcCubeError::Cube(CubeError::InvalidTimeGrid)),
+        ));
+        assert!(SimdTapeScope::try_with_active(|t| t.len()).is_none());
+        assert!(TapeScope::try_with_active(|t| t.ops.len()).is_none());
+    }
+
+    // Verify zero leaks on nested active SimdTapeScope and scalar TapeScope.
+    let bad_grid = vec![0.5, 0.5 + 5e-13, 1.0, 1.5];
+    let simd_guard = SimdTapeScope::guard();
+    let s_in = SimdTapeScope::input_splat(2.0);
+    let s_expr = s_in * 4.0 + TapeVar8::from_f64(1.0);
+    SimdTapeScope::set_mark();
+    let simd_len_before = SimdTapeScope::with_active(|t| t.len());
+    let simd_mark_before = SimdTapeScope::with_active(|t| t.mark());
+    assert_eq!(
+        try_compute_cg_xva_simd_aad_greeks(&config, &market, &trades, &bad_grid),
+        Err(CamAmcCubeError::Cube(CubeError::InvalidTimeGrid)),
+    );
+    assert_eq!(SimdTapeScope::with_active(|t| t.len()), simd_len_before);
+    assert_eq!(SimdTapeScope::with_active(|t| t.mark()), simd_mark_before);
+    SimdTapeScope::propagate_to_mark(s_expr);
+    SimdTapeScope::propagate_mark_to_start();
+    assert_close(
+        SimdTapeScope::reduce_lanes_to_f64(s_in.idx),
+        32.0,
+        1e-14,
+        1e-14,
+        "outer SIMD tape preserved after invalid exposure grid",
+    );
+    if let Some(mut tape) = simd_guard.stop() {
+        tape.clear();
+    }
+    assert!(SimdTapeScope::try_with_active(|t| t.len()).is_none());
+
+    let scalar_guard = TapeScope::guard();
+    let t_in = TapeScope::with_active(|t| t.input(2.0));
+    let t_expr = t_in * TapeVar::from_f64(4.0) + TapeVar::from_f64(1.0);
+    let scalar_len_before = TapeScope::with_active(|t| {
+        t.set_mark();
+        t.ops.len()
+    });
+    assert_eq!(
+        try_compute_cg_xva_checkpointed_aad_greeks(&config, &market, &trades, &bad_grid),
+        Err(CamAmcCubeError::Cube(CubeError::InvalidTimeGrid)),
+    );
+    assert_eq!(
+        TapeScope::with_active(|t| t.ops.len()),
+        scalar_len_before,
+        "outer scalar tape length unchanged after invalid exposure grid"
+    );
+    let adj = TapeScope::gradient_from(t_expr);
+    assert_close(
+        adj.adjoints[t_in.idx as usize],
+        4.0,
+        1e-14,
+        1e-14,
+        "outer scalar tape preserved after invalid exposure grid",
+    );
+    if let Some(mut tape) = scalar_guard.stop() {
+        tape.clear();
+    }
+    assert!(TapeScope::try_with_active(|t| t.ops.len()).is_none());
+
+    // A grid separated strictly beyond simulation clock resolution must succeed with full parity
+    // and without collapsing first-bucket continuation EPE.
+    let tight_valid_grid = vec![0.5, 0.5 + 2e-12, 1.0, 1.5];
+    let tight_mono =
+        try_compute_cg_xva_aad_greeks(&config, &market, &trades, &tight_valid_grid).unwrap();
+    let tight_ckpt =
+        try_compute_cg_xva_checkpointed_aad_greeks(&config, &market, &trades, &tight_valid_grid)
+            .unwrap();
+    let tight_simd =
+        try_compute_cg_xva_simd_aad_greeks(&config, &market, &trades, &tight_valid_grid).unwrap();
+
+    assert!(tight_simd.valuation.discounted_epe[0] > 100.0);
+    assert_close(
+        tight_simd.valuation.discounted_epe[0],
+        tight_simd.valuation.discounted_epe[1],
+        1e-4,
+        1e-4,
+        "tight valid grid preserves first-bucket EPE across 2e-12 step",
+    );
+    assert_valuations_close(
+        &tight_simd.valuation,
+        &tight_mono.valuation,
+        1e-12,
+        1e-12,
+        "tight valid simd vs mono",
+    );
+    assert_gradient_bundles_close(
+        &tight_simd.cva_gradients,
+        &tight_mono.cva_gradients,
+        1e-12,
+        1e-12,
+        "tight valid simd vs mono cva",
+    );
+    assert_gradient_bundles_close(
+        &tight_simd.total_xva_gradients,
+        &tight_mono.total_xva_gradients,
+        1e-12,
+        1e-12,
+        "tight valid simd vs mono total_xva",
+    );
+    assert_gradient_bundles_close(
+        &tight_ckpt.total_xva_gradients,
+        &tight_mono.total_xva_gradients,
+        1e-12,
+        1e-12,
+        "tight valid ckpt vs mono total_xva",
+    );
+
+    // Bracketed trade dates can still cause two valid exposure times (> time_tol apart) to
+    // snap to the same simulation grid node; BermDate::exp_indices must populate both buckets.
+    let bracket_trades = vec![
+        trades[0].clone(),
+        CgXvaTradeSpec::VanillaSwap(CamVanillaSwap {
+            ccy_idx: 0,
+            notional: 0.0,
+            fixed_rate: 0.04,
+            start_time: 0.5 - 1.35e-12,
+            payment_times: vec![1.0, 1.5],
+            accruals: vec![0.5, 0.5],
+            is_payer: true,
+        }),
+        CgXvaTradeSpec::VanillaSwap(CamVanillaSwap {
+            ccy_idx: 0,
+            notional: 0.0,
+            fixed_rate: 0.04,
+            start_time: 0.5 + 0.9e-12,
+            payment_times: vec![1.0, 1.5],
+            accruals: vec![0.5, 0.5],
+            is_payer: false,
+        }),
+    ];
+    let bracket_grid = vec![0.5, 0.5 + 1.65e-12, 1.0, 1.5];
+    let b_mono =
+        try_compute_cg_xva_aad_greeks(&config, &market, &bracket_trades, &bracket_grid).unwrap();
+    let b_ckpt = try_compute_cg_xva_checkpointed_aad_greeks(
+        &config,
+        &market,
+        &bracket_trades,
+        &bracket_grid,
+    )
+    .unwrap();
+    let b_simd =
+        try_compute_cg_xva_simd_aad_greeks(&config, &market, &bracket_trades, &bracket_grid)
+            .unwrap();
+    assert!(b_simd.valuation.discounted_epe[0] > 100.0);
+    assert_close(
+        b_simd.valuation.discounted_epe[0],
+        b_simd.valuation.discounted_epe[1],
+        1e-6,
+        1e-4,
+        "bracketed shared sim_k preserves both exposure buckets",
+    );
+    assert_valuations_close(
+        &b_simd.valuation,
+        &b_mono.valuation,
+        1e-12,
+        1e-12,
+        "bracketed simd vs mono val",
+    );
+    assert_gradient_bundles_close(
+        &b_simd.cva_gradients,
+        &b_mono.cva_gradients,
+        1e-12,
+        1e-12,
+        "bracketed simd vs mono cva",
+    );
+    assert_gradient_bundles_close(
+        &b_simd.total_xva_gradients,
+        &b_mono.total_xva_gradients,
+        1e-12,
+        1e-12,
+        "bracketed simd vs mono total_xva",
+    );
+    assert_gradient_bundles_close(
+        &b_ckpt.total_xva_gradients,
+        &b_mono.total_xva_gradients,
+        1e-12,
+        1e-12,
+        "bracketed ckpt vs mono total_xva",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Sub-Tolerance First Exposure (0 < t_0 <= time_tol(0)) Bermudan AAD Parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test8_sub_tol_first_exposure_bermudan_t0_adjoint_parity() {
+    let mut market = usd_eur_market(None);
+    market.cpty_hazard.hazard_rates = vec![0.50, 0.50, 0.50];
+    market.own_hazard.hazard_rates = vec![0.35, 0.35, 0.35];
+    let config = CgXvaConfig::default().with_paths(19).with_seed(0x50B7_0100);
+    let exposure_times = vec![1e-12, 2.0];
+
+    // 1. Standalone EUR CashSettled & Physical Bermudans (positive EPE at t_0 = 1e-12 -> CVA, FCA, MVA).
+    for (label, settlement) in [
+        ("eur_cash_settled", BermudanSettlement::CashSettled),
+        ("eur_physical", BermudanSettlement::Physical),
+    ] {
+        let trades = vec![CgXvaTradeSpec::BermudanSwaption(CamBermudanSwaption::new(
+            1,
+            5_000_000.0,
+            0.025,
+            vec![0.5, 1.0, 1.5],
+            vec![1.0, 1.5, 2.0, 2.5],
+            vec![0.5, 0.5, 0.5, 0.5],
+            true,
+            settlement,
+        ))];
+
+        let mono =
+            try_compute_cg_xva_aad_greeks(&config, &market, &trades, &exposure_times).unwrap();
+        let ckpt =
+            try_compute_cg_xva_checkpointed_aad_greeks(&config, &market, &trades, &exposure_times)
+                .unwrap();
+        let simd =
+            try_compute_cg_xva_simd_aad_greeks(&config, &market, &trades, &exposure_times).unwrap();
+        let policy =
+            try_fit_frozen_bermudan_policy(&config, &market, &trades, &exposure_times).unwrap();
+
+        assert!(mono.valuation.cva > 0.0, "{label} positive CVA");
+        assert!(mono.valuation.fca > 0.0, "{label} positive FCA");
+        assert!(
+            mono.cva_gradients.d_fx_spots[0].abs() > 0.0,
+            "{label} non-zero d(CVA)/d(fx_spot)"
+        );
+        assert!(
+            mono.cva_gradients.d_zero_rates[1]
+                .iter()
+                .any(|&g| g.abs() > 0.0),
+            "{label} non-zero d(CVA)/d(EUR_zero)"
+        );
+
+        assert_valuations_close(
+            &simd.valuation,
+            &mono.valuation,
+            1e-12,
+            1e-14,
+            &format!("{label} simd vs mono val"),
+        );
+        assert_valuations_close(
+            &ckpt.valuation,
+            &mono.valuation,
+            1e-12,
+            1e-14,
+            &format!("{label} ckpt vs mono val"),
+        );
+        assert_gradient_bundles_close(
+            &simd.cva_gradients,
+            &mono.cva_gradients,
+            1e-12,
+            1e-20,
+            &format!("{label} simd vs mono cva"),
+        );
+        assert_gradient_bundles_close(
+            &ckpt.cva_gradients,
+            &mono.cva_gradients,
+            1e-12,
+            1e-20,
+            &format!("{label} ckpt vs mono cva"),
+        );
+        assert_gradient_bundles_close(
+            &simd.total_xva_gradients,
+            &mono.total_xva_gradients,
+            1e-12,
+            1e-14,
+            &format!("{label} simd vs mono total_xva"),
+        );
+        assert_gradient_bundles_close(
+            &ckpt.total_xva_gradients,
+            &mono.total_xva_gradients,
+            1e-12,
+            1e-14,
+            &format!("{label} ckpt vs mono total_xva"),
+        );
+        assert_gradient_bundles_close(
+            &simd.t0_mtm_gradients,
+            &ckpt.t0_mtm_gradients,
+            1e-12,
+            1e-12,
+            &format!("{label} simd vs ckpt t0_mtm"),
+        );
+
+        // Frozen-policy central FD on fx_spot and EUR zero curve for both CVA and total_xva.
+        // For CashSettled after last exercise (t_1 = 2.0 > 1.5), dv_1 is path-invariant so
+        // sqrt(var_dv) sits at the 0^+ cusp under 1-ULP mean rounding; verify smooth total_xva
+        // central FD on Physical directly and on CashSettled with mpor = 0 (true MVA = 0).
+        let cfg_fd_tot = if matches!(settlement, BermudanSettlement::CashSettled) {
+            config.clone().with_mpor_years(0.0)
+        } else {
+            config.clone()
+        };
+        let h_fx = 1e-5;
+        let (mut m_up, mut m_dn) = (market.clone(), market.clone());
+        m_up.fx_spots[0] += h_fx;
+        m_dn.fx_spots[0] -= h_fx;
+        let v_up = try_evaluate_cg_xva_with_frozen_policy(
+            &config,
+            &m_up,
+            &trades,
+            &exposure_times,
+            &policy,
+        )
+        .unwrap();
+        let v_dn = try_evaluate_cg_xva_with_frozen_policy(
+            &config,
+            &m_dn,
+            &trades,
+            &exposure_times,
+            &policy,
+        )
+        .unwrap();
+        let v_up_tot = try_evaluate_cg_xva_with_frozen_policy(
+            &cfg_fd_tot,
+            &m_up,
+            &trades,
+            &exposure_times,
+            &policy,
+        )
+        .unwrap();
+        let v_dn_tot = try_evaluate_cg_xva_with_frozen_policy(
+            &cfg_fd_tot,
+            &m_dn,
+            &trades,
+            &exposure_times,
+            &policy,
+        )
+        .unwrap();
+        let fd_cva_fx = (v_up.cva - v_dn.cva) / (2.0 * h_fx);
+        let fd_tot_fx = (v_up_tot.total_xva - v_dn_tot.total_xva) / (2.0 * h_fx);
+        assert_close(
+            simd.cva_gradients.d_fx_spots[0],
+            fd_cva_fx,
+            1e-6,
+            1e-15,
+            &format!("{label} simd vs fd cva fx_spot"),
+        );
+        assert_close(
+            ckpt.cva_gradients.d_fx_spots[0],
+            fd_cva_fx,
+            1e-6,
+            1e-15,
+            &format!("{label} ckpt vs fd cva fx_spot"),
+        );
+        assert_close(
+            simd.total_xva_gradients.d_fx_spots[0],
+            fd_tot_fx,
+            1e-6,
+            1e-12,
+            &format!("{label} simd vs fd total_xva fx_spot"),
+        );
+        assert_close(
+            ckpt.total_xva_gradients.d_fx_spots[0],
+            fd_tot_fx,
+            1e-6,
+            1e-12,
+            &format!("{label} ckpt vs fd total_xva fx_spot"),
+        );
+
+        let h_z = 1e-5;
+        let fd_cva_floor =
+            1e-13_f64.max(8.0 * f64::EPSILON * mono.valuation.cva.abs() / (2.0 * h_z));
+        let fd_tot_floor =
+            1e-12_f64.max(8.0 * f64::EPSILON * mono.valuation.total_xva.abs() / (2.0 * h_z));
+        for j in 0..market.zero_curves[1].zero_rates.len() {
+            let (mut z_up, mut z_dn) = (market.clone(), market.clone());
+            z_up.zero_curves[1].zero_rates[j] += h_z;
+            z_dn.zero_curves[1].zero_rates[j] -= h_z;
+            let vu = try_evaluate_cg_xva_with_frozen_policy(
+                &config,
+                &z_up,
+                &trades,
+                &exposure_times,
+                &policy,
+            )
+            .unwrap();
+            let vd = try_evaluate_cg_xva_with_frozen_policy(
+                &config,
+                &z_dn,
+                &trades,
+                &exposure_times,
+                &policy,
+            )
+            .unwrap();
+            let fd_cva_z = (vu.cva - vd.cva) / (2.0 * h_z);
+            assert_close(
+                simd.cva_gradients.d_zero_rates[1][j],
+                fd_cva_z,
+                1e-5,
+                fd_cva_floor,
+                &format!("{label} simd vs fd cva EUR_zero[{j}]"),
+            );
+            assert_close(
+                ckpt.cva_gradients.d_zero_rates[1][j],
+                fd_cva_z,
+                1e-5,
+                fd_cva_floor,
+                &format!("{label} ckpt vs fd cva EUR_zero[{j}]"),
+            );
+            let vu_tot = try_evaluate_cg_xva_with_frozen_policy(
+                &cfg_fd_tot,
+                &z_up,
+                &trades,
+                &exposure_times,
+                &policy,
+            )
+            .unwrap();
+            let vd_tot = try_evaluate_cg_xva_with_frozen_policy(
+                &cfg_fd_tot,
+                &z_dn,
+                &trades,
+                &exposure_times,
+                &policy,
+            )
+            .unwrap();
+            let fd_tot_z = (vu_tot.total_xva - vd_tot.total_xva) / (2.0 * h_z);
+            assert_close(
+                simd.total_xva_gradients.d_zero_rates[1][j],
+                fd_tot_z,
+                1e-5,
+                fd_tot_floor,
+                &format!("{label} simd vs fd total_xva EUR_zero[{j}]"),
+            );
+            assert_close(
+                ckpt.total_xva_gradients.d_zero_rates[1][j],
+                fd_tot_z,
+                1e-5,
+                fd_tot_floor,
+                &format!("{label} ckpt vs fd total_xva EUR_zero[{j}]"),
+            );
+        }
+    }
+
+    // 1b. EUR Physical Bermudan on [1e-12, 3.0] (post-maturity t_1 = 3.0 > 2.5) isolates the
+    //     t_0 = 1e-12 Physical Bermudan CVA/FCA adjoints cleanly for full-precision FD on every EUR pillar.
+    {
+        let phys_trades = vec![CgXvaTradeSpec::BermudanSwaption(CamBermudanSwaption::new(
+            1,
+            5_000_000.0,
+            0.025,
+            vec![0.5, 1.0, 1.5],
+            vec![1.0, 1.5, 2.0, 2.5],
+            vec![0.5, 0.5, 0.5, 0.5],
+            true,
+            BermudanSettlement::Physical,
+        ))];
+        let post_mat_grid = vec![1e-12, 3.0];
+        let mono =
+            try_compute_cg_xva_aad_greeks(&config, &market, &phys_trades, &post_mat_grid).unwrap();
+        let ckpt = try_compute_cg_xva_checkpointed_aad_greeks(
+            &config,
+            &market,
+            &phys_trades,
+            &post_mat_grid,
+        )
+        .unwrap();
+        let simd =
+            try_compute_cg_xva_simd_aad_greeks(&config, &market, &phys_trades, &post_mat_grid)
+                .unwrap();
+        let policy =
+            try_fit_frozen_bermudan_policy(&config, &market, &phys_trades, &post_mat_grid).unwrap();
+        assert!(mono.valuation.cva > 0.0);
+        assert_gradient_bundles_close(
+            &simd.cva_gradients,
+            &mono.cva_gradients,
+            1e-12,
+            1e-20,
+            "phys_post_mat simd vs mono cva",
+        );
+        assert_gradient_bundles_close(
+            &ckpt.cva_gradients,
+            &mono.cva_gradients,
+            1e-12,
+            1e-20,
+            "phys_post_mat ckpt vs mono cva",
+        );
+        let cfg_no_mpor = config.clone().with_mpor_years(0.0);
+        let h_z = 1e-6;
+        for j in 0..market.zero_curves[1].zero_rates.len() {
+            let (mut z_up, mut z_dn) = (market.clone(), market.clone());
+            z_up.zero_curves[1].zero_rates[j] += h_z;
+            z_dn.zero_curves[1].zero_rates[j] -= h_z;
+            let vu = try_evaluate_cg_xva_with_frozen_policy(
+                &cfg_no_mpor,
+                &z_up,
+                &phys_trades,
+                &post_mat_grid,
+                &policy,
+            )
+            .unwrap();
+            let vd = try_evaluate_cg_xva_with_frozen_policy(
+                &cfg_no_mpor,
+                &z_dn,
+                &phys_trades,
+                &post_mat_grid,
+                &policy,
+            )
+            .unwrap();
+            assert_close(
+                simd.cva_gradients.d_zero_rates[1][j],
+                (vu.cva - vd.cva) / (2.0 * h_z),
+                1e-5,
+                1e-14,
+                &format!("phys_post_mat simd vs fd cva EUR_zero[{j}]"),
+            );
+            assert_close(
+                simd.total_xva_gradients.d_zero_rates[1][j],
+                (vu.total_xva - vd.total_xva) / (2.0 * h_z),
+                1e-5,
+                1e-14,
+                &format!("phys_post_mat simd vs fd total_xva EUR_zero[{j}]"),
+            );
+        }
+    }
+
+    // 2. Netting set with negative t_0 exposure (DVA + FBA + MVA active at t_0 = 1e-12) and CSA threshold.
+    for (label, settlement, csa) in [
+        ("neg_netting_cash", BermudanSettlement::CashSettled, None),
+        ("neg_netting_phys", BermudanSettlement::Physical, None),
+        (
+            "neg_netting_phys_csa_unclamped",
+            BermudanSettlement::Physical,
+            Some(5_000_000.0),
+        ),
+        (
+            "neg_netting_phys_csa_clamped",
+            BermudanSettlement::Physical,
+            Some(50_000.0),
+        ),
+    ] {
+        let mut mkt = market.clone();
+        mkt.csa_threshold = csa;
+        let trades = vec![
+            CgXvaTradeSpec::BermudanSwaption(CamBermudanSwaption::new(
+                1,
+                5_000_000.0,
+                0.025,
+                vec![0.5, 1.0, 1.5],
+                vec![1.0, 1.5, 2.0, 2.5],
+                vec![0.5, 0.5, 0.5, 0.5],
+                true,
+                settlement,
+            )),
+            // Off-market payer swap drives netting-set t_0 MtM negative so DVA & FBA are active at t_0.
+            CgXvaTradeSpec::VanillaSwap(CamVanillaSwap {
+                ccy_idx: 1,
+                notional: 8_000_000.0,
+                fixed_rate: 0.080,
+                start_time: 0.0,
+                payment_times: vec![0.5, 1.0, 1.5, 2.0, 2.5],
+                accruals: vec![0.5, 0.5, 0.5, 0.5, 0.5],
+                is_payer: true,
+            }),
+        ];
+
+        let mono = try_compute_cg_xva_aad_greeks(&config, &mkt, &trades, &exposure_times).unwrap();
+        let ckpt =
+            try_compute_cg_xva_checkpointed_aad_greeks(&config, &mkt, &trades, &exposure_times)
+                .unwrap();
+        let simd =
+            try_compute_cg_xva_simd_aad_greeks(&config, &mkt, &trades, &exposure_times).unwrap();
+
+        assert!(mono.valuation.dva > 0.0, "{label} positive DVA");
+        assert!(mono.valuation.fba > 0.0, "{label} positive FBA");
+        assert!(mono.valuation.mva > 0.0, "{label} positive MVA");
+        assert_valuations_close(
+            &simd.valuation,
+            &mono.valuation,
+            1e-12,
+            1e-12,
+            &format!("{label} simd vs mono val"),
+        );
+        assert_gradient_bundles_close(
+            &simd.cva_gradients,
+            &mono.cva_gradients,
+            1e-12,
+            1e-14,
+            &format!("{label} simd vs mono cva"),
+        );
+        assert_gradient_bundles_close(
+            &ckpt.cva_gradients,
+            &mono.cva_gradients,
+            1e-12,
+            1e-14,
+            &format!("{label} ckpt vs mono cva"),
+        );
+        assert_gradient_bundles_close(
+            &simd.total_xva_gradients,
+            &mono.total_xva_gradients,
+            1e-12,
+            1e-12,
+            &format!("{label} simd vs mono total_xva"),
+        );
+        assert_gradient_bundles_close(
+            &ckpt.total_xva_gradients,
+            &mono.total_xva_gradients,
+            1e-12,
+            1e-12,
+            &format!("{label} ckpt vs mono total_xva"),
+        );
+    }
+
+    // 3. Single-bucket t_0 = 1e-12 grid isolating pure DVA/FBA t_0 Bermudan adjoints (zero t_1 noise)
+    //    verified directly against frozen-policy central FD on fx_spot and EUR zero curve.
+    let single_t0 = vec![1e-12];
+    let neg_trades = vec![
+        CgXvaTradeSpec::BermudanSwaption(CamBermudanSwaption::new(
+            1,
+            5_000_000.0,
+            0.025,
+            vec![0.5, 1.0, 1.5],
+            vec![1.0, 1.5, 2.0, 2.5],
+            vec![0.5, 0.5, 0.5, 0.5],
+            true,
+            BermudanSettlement::CashSettled,
+        )),
+        CgXvaTradeSpec::VanillaSwap(CamVanillaSwap {
+            ccy_idx: 1,
+            notional: 8_000_000.0,
+            fixed_rate: 0.080,
+            start_time: 0.0,
+            payment_times: vec![0.5, 1.0, 1.5, 2.0, 2.5],
+            accruals: vec![0.5, 0.5, 0.5, 0.5, 0.5],
+            is_payer: true,
+        }),
+    ];
+    let mono_1 = try_compute_cg_xva_aad_greeks(&config, &market, &neg_trades, &single_t0).unwrap();
+    let ckpt_1 =
+        try_compute_cg_xva_checkpointed_aad_greeks(&config, &market, &neg_trades, &single_t0)
+            .unwrap();
+    let simd_1 =
+        try_compute_cg_xva_simd_aad_greeks(&config, &market, &neg_trades, &single_t0).unwrap();
+    let pol_1 = try_fit_frozen_bermudan_policy(&config, &market, &neg_trades, &single_t0).unwrap();
+    assert!(mono_1.valuation.dva > 0.0 && mono_1.valuation.fba > 0.0);
+    assert_gradient_bundles_close(
+        &simd_1.total_xva_gradients,
+        &mono_1.total_xva_gradients,
+        1e-12,
+        1e-20,
+        "single_t0 neg simd vs mono total_xva",
+    );
+    assert_gradient_bundles_close(
+        &ckpt_1.total_xva_gradients,
+        &mono_1.total_xva_gradients,
+        1e-12,
+        1e-20,
+        "single_t0 neg ckpt vs mono total_xva",
+    );
+    let h_fx = 1e-5;
+    let (mut m_up, mut m_dn) = (market.clone(), market.clone());
+    m_up.fx_spots[0] += h_fx;
+    m_dn.fx_spots[0] -= h_fx;
+    let vu =
+        try_evaluate_cg_xva_with_frozen_policy(&config, &m_up, &neg_trades, &single_t0, &pol_1)
+            .unwrap();
+    let vd =
+        try_evaluate_cg_xva_with_frozen_policy(&config, &m_dn, &neg_trades, &single_t0, &pol_1)
+            .unwrap();
+    let fd_tot_fx = (vu.total_xva - vd.total_xva) / (2.0 * h_fx);
+    assert_close(
+        simd_1.total_xva_gradients.d_fx_spots[0],
+        fd_tot_fx,
+        1e-6,
+        1e-15,
+        "single_t0 neg simd vs fd total_xva fx_spot",
+    );
+    assert_close(
+        ckpt_1.total_xva_gradients.d_fx_spots[0],
+        fd_tot_fx,
+        1e-6,
+        1e-15,
+        "single_t0 neg ckpt vs fd total_xva fx_spot",
+    );
 }

@@ -1,9 +1,10 @@
 //! Forward amounts and mark-dependent ownership on a bond cash source.
 use super::{BondForwardSide, DatedBondForwardError};
+use crate::cashflow_analytics::solve_cashflow_rate;
 use crate::{BondIncomeDate, BondIncomeKind, BondIncomeSource, DatedBondPrice};
-use ql_ad::{Dual2, Real, ScaledJetCoeff as Wide, try_ift_lift_1d};
+use ql_ad::{Dual2, Real, ScaledJetCoeff as Wide, TapeScope, try_ift_lift_1d};
 use ql_curves::{CashflowDiscount, Compounding, InterestRate, YieldTermStructure};
-use ql_math::{brent_solve, newton_solve};
+use ql_math::newton_solve;
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
 
@@ -201,30 +202,33 @@ impl ProjectedBondForward {
         income_clock: &DayCounter,
         npv_date: Option<Date>,
     ) -> PResult<ProjectedBondForwardValue<T>, S::Error> {
-        let n = self.report_date(
-            repo_discount.reference_date(),
-            income_discount.reference_date(),
-            npv_date,
-        )?;
-        self.check_vintage(source, None)?;
-        if self.value < bond_discount.reference_date() {
-            return Err(DatedBondForwardError::InvalidDates.into());
-        }
-        self.face(source, self.value)?;
-        let rows = self.marks(source, true)?;
-        let spot = InvoiceCash::stated(pv(&rows, self.value, bond_discount, bond_clock, false)?);
-        self.price_marked(
-            source,
-            side,
-            strike,
-            spot,
-            &rows,
-            repo_discount,
-            repo_clock,
-            income_discount,
-            income_clock,
-            n,
-        )
+        TapeScope::rollback_on_err(|| {
+            let n = self.report_date(
+                repo_discount.reference_date(),
+                income_discount.reference_date(),
+                npv_date,
+            )?;
+            self.check_vintage(source, None)?;
+            if self.value < bond_discount.reference_date() {
+                return Err(DatedBondForwardError::InvalidDates.into());
+            }
+            self.face(source, self.value)?;
+            let rows = self.marks(source, true)?;
+            let spot =
+                InvoiceCash::stated(pv(&rows, self.value, bond_discount, bond_clock, false)?);
+            self.price_marked(
+                source,
+                side,
+                strike,
+                spot,
+                &rows,
+                repo_discount,
+                repo_clock,
+                income_discount,
+                income_clock,
+                n,
+            )
+        })
     }
     /// Reuse a stated spot quote or booked cash instead of repricing the full
     /// bond. Only retained cash is marked. Past booked positions still need
@@ -247,27 +251,29 @@ impl ProjectedBondForward {
         income_clock: &DayCounter,
         npv_date: Option<Date>,
     ) -> PResult<ProjectedBondForwardValue<T>, S::Error> {
-        let n = self.report_date(
-            repo_discount.reference_date(),
-            income_discount.reference_date(),
-            npv_date,
-        )?;
-        self.check_vintage(source, Some(spot_quote))?;
-        let face = self.face(source, self.value)?;
-        let spot = invoice(source, spot_quote, self.value, face)?.cash;
-        let rows = self.marks(source, false)?;
-        self.price_marked(
-            source,
-            side,
-            strike,
-            spot,
-            &rows,
-            repo_discount,
-            repo_clock,
-            income_discount,
-            income_clock,
-            n,
-        )
+        TapeScope::rollback_on_err(|| {
+            let n = self.report_date(
+                repo_discount.reference_date(),
+                income_discount.reference_date(),
+                npv_date,
+            )?;
+            self.check_vintage(source, Some(spot_quote))?;
+            let face = self.face(source, self.value)?;
+            let spot = invoice(source, spot_quote, self.value, face)?.cash;
+            let rows = self.marks(source, false)?;
+            self.price_marked(
+                source,
+                side,
+                strike,
+                spot,
+                &rows,
+                repo_discount,
+                repo_clock,
+                income_discount,
+                income_clock,
+                n,
+            )
+        })
     }
     #[allow(clippy::too_many_arguments)]
     fn price_marked<
@@ -355,20 +361,22 @@ impl ProjectedBondForward {
         clock: DayCounter,
         compounding: Compounding,
     ) -> PResult<T, S::Error> {
-        let RepoCash {
-            spot: s,
-            forward: f,
-            rows,
-        } = self.repo_marks(source, spot, forward)?;
-        Ok(same_repo(
-            self.value,
-            self.maturity,
-            s,
-            f,
-            &rows,
-            clock,
-            compounding,
-        )?)
+        TapeScope::rollback_on_err(|| {
+            let RepoCash {
+                spot: s,
+                forward: f,
+                rows,
+            } = self.repo_marks(source, spot, forward)?;
+            Ok(same_repo(
+                self.value,
+                self.maturity,
+                s,
+                f,
+                &rows,
+                clock,
+                compounding,
+            )?)
+        })
     }
     /// Hold the independently discounted value-date income fixed while
     /// implying the financing yield on the net spot outlay.
@@ -387,17 +395,19 @@ impl ProjectedBondForward {
         clock: DayCounter,
         compounding: Compounding,
     ) -> PResult<T, S::Error> {
-        if self.value < income.reference_date() {
-            return Err(DatedBondForwardError::InvalidDates.into());
-        }
-        let RepoCash {
-            spot: s,
-            forward: f,
-            rows,
-        } = self.repo_marks(source, spot, forward)?;
-        let retained = pv(&rows, self.value, income, income_clock, true)?;
-        let tau = clock.year_fraction(self.value, self.maturity, None, None);
-        Ok(held_repo(s, f, retained, tau, clock, compounding)?)
+        TapeScope::rollback_on_err(|| {
+            if self.value < income.reference_date() {
+                return Err(DatedBondForwardError::InvalidDates.into());
+            }
+            let RepoCash {
+                spot: s,
+                forward: f,
+                rows,
+            } = self.repo_marks(source, spot, forward)?;
+            let retained = pv(&rows, self.value, income, income_clock, true)?;
+            let tau = clock.year_fraction(self.value, self.maturity, None, None);
+            Ok(held_repo(s, f, retained, tau, clock, compounding)?)
+        })
     }
 }
 // With no retained payments the two repo definitions have this same closed form.
@@ -662,27 +672,8 @@ fn same_repo<T: Real>(
     let root = if at_zero == 0.0 {
         0.0
     } else {
-        let mut good = 0.0;
-        let mut trial = 0.0625_f64.copysign(at_zero);
-        let mut invalid = None;
-        let mut bracket = None;
-        for _ in 0..1150 {
-            if !trial.is_finite() || trial == good {
-                break;
-            }
-            match residual_scalar(trial) {
-                Ok(v) if v == 0.0 || v.is_sign_positive() != at_zero.is_sign_positive() => {
-                    bracket = Some((good.min(trial), good.max(trial)));
-                    break;
-                }
-                Ok(_) => good = trial,
-                Err(_) => invalid = Some(trial),
-            }
-            trial = invalid.map_or(2.0 * trial, |bad| good + 0.5 * (bad - good));
-        }
-        let (a, b) = bracket.ok_or(NoImpliedRepoRate)?;
-        let brent_root = brent_solve(|x| residual_scalar(x).unwrap_or(f64::NAN), a, b, 0.0, 160)
-            .map_err(|_| NoImpliedRepoRate)?;
+        let (brent_root, (a, b)) =
+            solve_cashflow_rate(at_zero, true, None, NoImpliedRepoRate, residual_scalar)?;
         // Optional safeguarded Newton polish inside the verified bracket.
         newton_solve(
             |x| {

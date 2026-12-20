@@ -71,6 +71,134 @@ fn fdm_point_history_condition_interpolates_values_and_slices() {
 }
 
 #[test]
+fn point_history_rejects_nonfinite_inputs_without_changing_a_recorded_slice() {
+    let mut history = FdmPointHistoryCondition::new(vec![0.0, 1.0], 0.5, vec![0.5]).unwrap();
+    history.apply_to(&[1.0, 3.0], 0.5).unwrap();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(FdmPointHistoryCondition::new(vec![bad, 1.0], 0.5, vec![]).is_err());
+        assert!(FdmPointHistoryCondition::new(vec![0.0, 1.0], 0.5, vec![bad]).is_err());
+        assert!(history.apply_to(&[bad, 3.0], 0.5).is_err());
+        assert!(history.apply_to(&[1.0, 3.0], bad).is_err());
+        assert!(history.value_at(bad).is_err());
+        assert!(history.solution_at(bad).is_err());
+    }
+    assert_eq!(history.value_at(0.5).unwrap(), 2.0);
+    assert_eq!(history.solution_at(0.5).unwrap(), &[1.0, 3.0]);
+}
+
+#[test]
+fn cash_dividend_fires_once_even_next_to_a_time_step() {
+    let mut process = FdBsProcessSpec::flat(0.02, 0.0, 0.20).unwrap();
+    let h = 5e-11;
+    // Keep the rollback mesh and damping intervals fixed as the event moves.
+    process.curve_knots = vec![h, 0.5 - h, 0.5 + h, 1.0 - h];
+    let engine = FdBlackScholesBarrierEngine {
+        nt: 20,
+        nx: 101,
+        ..Default::default()
+    };
+    let vanilla = |dividends: &[(f64, f64)]| {
+        engine
+            .price_vanilla(
+                100.0,
+                100.0,
+                OptionType::Call,
+                1.0,
+                &FdExerciseStyle::European,
+                0.0,
+                dividends,
+                &process,
+            )
+            .unwrap()
+            .price
+    };
+    for (time, nearby) in [(0.0, h), (0.5, 0.5 - h), (0.5, 0.5 + h), (1.0, 1.0 - h)] {
+        assert_close(
+            vanilla(&[(time, 8.0)]),
+            vanilla(&[(nearby, 8.0)]),
+            1e-7,
+            "one cash dividend",
+        );
+    }
+    assert_eq!(vanilla(&[(0.5, 3.0), (0.5, 5.0)]), vanilla(&[(0.5, 8.0)]));
+    assert_close(
+        vanilla(&[(0.5 + h, 3.0), (0.5 - h, 5.0)]),
+        vanilla(&[(0.5 + 1e-7, 3.0), (0.5 - 1e-7, 5.0)]),
+        1e-5,
+        "distinct cash dividends",
+    );
+}
+
+#[test]
+fn fd_time_grid_rejects_unrepresentable_dimensions_and_bounds_damping() {
+    let process = FdBsProcessSpec::flat(0.02, 0., 0.2).unwrap();
+    let price = |nt, nx, damping_steps| {
+        FdBlackScholesBarrierEngine {
+            nt,
+            nx,
+            damping_steps,
+            ..Default::default()
+        }
+        .price_vanilla(
+            100.,
+            100.,
+            OptionType::Call,
+            1.,
+            &FdExerciseStyle::European,
+            0.,
+            &[],
+            &process,
+        )
+    };
+    assert_eq!(
+        price(10, 31, usize::MAX).unwrap(),
+        price(10, 31, 10).unwrap()
+    );
+    assert_eq!(price(usize::MAX, 31, 1), Err(PdeError::InvalidGrid));
+    assert_eq!(price(10, usize::MAX, 1), Err(PdeError::InvalidGrid));
+}
+
+#[test]
+fn seasoned_asian_applies_a_fixing_once_next_to_a_grid_knot() {
+    let engine = FdBlackScholesAsianEngine {
+        nt: 20,
+        nx: 51,
+        na: 31,
+        ..Default::default()
+    };
+    let mut spec = FdBsDiscreteAsianSpec {
+        spot: 100.0,
+        strike_type: AsianStrikeType::AveragePrice { strike: 100.0 },
+        option_type: OptionType::Call,
+        expiry: 1.0,
+        fixing_times: vec![0.5, 1.0],
+        running_accumulator: 130.0,
+        past_fixings: 1,
+        cash_dividends: vec![],
+        exercise: FdExerciseStyle::European,
+        process: FdBsProcessSpec::flat(0.02, 0.0, 0.20).unwrap(),
+    };
+    let expected = engine.price(&spec).unwrap().price;
+    spec.fixing_times[0] += 5e-12;
+    assert_close(
+        engine.price(&spec).unwrap().price,
+        expected,
+        1e-7,
+        "single fixing",
+    );
+    let huge = FdBlackScholesAsianEngine {
+        na: usize::MAX,
+        ..engine
+    };
+    assert_eq!(huge.price(&spec), Err(PdeError::InvalidGrid));
+    spec.past_fixings = usize::MAX;
+    assert!(matches!(
+        engine.price(&spec),
+        Err(PdeError::InvalidParameters(_))
+    ));
+}
+
+#[test]
 fn fd_black_scholes_barrier_and_rebate_match_quantlib_156c70ecb() {
     let proc = FdBsProcessSpec::flat(0.05, 0.01, 0.25).unwrap();
     let eng = FdBlackScholesBarrierEngine::new(
@@ -494,6 +622,36 @@ fn fd_black_scholes_discrete_dividend_knock_in_parity_156c70ecb() {
 }
 
 #[test]
+fn fd_dated_process_keeps_leap_day_carry_and_variance_increments() {
+    let start = Date::from_ymd(2024, 2, 28).unwrap();
+    let end = start.add_days(2);
+    let market = DatedEquityMarket {
+        risk_free: EquityDiscountCurve::new(
+            start.add_days(-2),
+            DayCounter::Act360,
+            vec![(start, 0.9), (end, 0.9 * 0.81)],
+        )
+        .unwrap(),
+        carry: EquityDiscountCurve::new(start, DayCounter::Act365NoLeap, vec![(end, 0.81)])
+            .unwrap(),
+        variance: EquityVarianceCurve::new(start, DayCounter::Act365NoLeap, vec![(end, 0.04)])
+            .unwrap(),
+    };
+    let (process, expiry) = FdBsProcessSpec::from_dated_market(&market, start, end).unwrap();
+    let leap_day = 1. / 365.;
+    assert_close(process.discount_r(leap_day), 0.9, 1e-14, "risk-free clock");
+    assert_eq!(process.discount_q(leap_day), 1.);
+    assert_eq!(process.forward_variance_rate(0., leap_day), 0.);
+    assert_close(
+        process.forward_variance_rate(leap_day, expiry),
+        0.04 * 365.,
+        1e-13,
+        "variance after leap day",
+    );
+    assert_eq!(process.curve_knots, [leap_day]);
+}
+
+#[test]
 fn fd_black_scholes_dated_term_structure_and_dupire_local_vol() {
     // Matches C++ 156c70ecb piecewise time-dependent UpOut Put (`PERT_TD_FD_REF = 8.710796079820`):
     let d0 = Date::from_ymd(2025, 5, 15).unwrap();
@@ -532,6 +690,7 @@ fn fd_black_scholes_dated_term_structure_and_dupire_local_vol() {
 
     let (proc_td, expiry) = FdBsProcessSpec::from_dated_market(&market, d0, d_end).unwrap();
     assert_close(expiry, 1.0, 1e-12, "ACT/365F 1Y expiry");
+    assert_eq!(proc_td.curve_knots, [t_mid]);
 
     let eng = FdBlackScholesBarrierEngine::new(
         300,
@@ -1390,6 +1549,25 @@ fn fd_ndim_rank_deficient_deltas_psd_and_asian_pre_jump_lv_regressions() {
         eng_3d.price(&non_psd_zero_vol),
         Err(PdeError::NonPsdCorrelation)
     );
+    let mut valid = non_psd_zero_vol.clone();
+    valid.correlation = vec![
+        vec![1.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0],
+        vec![0.0, 0.0, 1.0],
+    ];
+    let huge = FdNdimBlackScholesVanillaEngine::with_grids(
+        vec![usize::MAX, 4, 4],
+        20,
+        1,
+        AdiScheme::Douglas,
+    );
+    assert_eq!(huge.price(&valid), Err(PdeError::InvalidGrid));
+    for (i, j) in [(0, 0), (0, 1), (1, 0)] {
+        let mut bad = valid.clone();
+        bad.expiry = 0.0;
+        bad.correlation[i][j] = f64::NAN;
+        assert_eq!(eng_3d.price(&bad), Err(PdeError::NonPsdCorrelation));
+    }
     assert_eq!(
         eng_3d.price(&FdNdimBlackScholesSpec {
             expiry: 0.0,
@@ -1576,6 +1754,14 @@ fn fd_asian_t0_div_theta_and_heston_t0_div_expiry_zero_regressions() {
         0.01,
     );
     let h_eng = FdHestonBarrierEngine::new(20, 41, 15, 2, AdiScheme::HundsdorferVerwer);
+    let huge = FdHestonBarrierEngine {
+        nv: usize::MAX,
+        ..h_eng
+    };
+    assert_eq!(
+        huge.price_vanilla(105., 90., OptionType::Call, 1., &[], &heston_model),
+        Err(PdeError::InvalidGrid)
+    );
     let divs_t0 = vec![(0.0, 15.0)];
     for strike in [90.0, 85.0] {
         let van = h_eng
@@ -1754,6 +1940,24 @@ fn fd_asian_t0_div_theta_and_heston_t0_div_expiry_zero_regressions() {
         1e-12,
         "Heston rebate PayAtExpiryIfNoHit t=0 div breach",
     );
+    for barrier in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(
+            bs_reb_hit
+                .price_single(&FdBsSingleBarrierSpec {
+                    barrier,
+                    ..bs_reb_spec.clone()
+                })
+                .is_err()
+        );
+        assert!(
+            h_reb_hit
+                .price(&FdHestonSingleBarrierSpec {
+                    barrier,
+                    ..h_reb_spec.clone()
+                })
+                .is_err()
+        );
+    }
 }
 
 #[test]

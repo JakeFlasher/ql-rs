@@ -874,3 +874,71 @@ fn linearized_active_policy_greeks_match_central_finite_differences_and_statutor
         Err(CbPricingError::InvalidRequest(_))
     ));
 }
+
+#[test]
+fn neeq_t0_termination_applies_tier_haircut_to_straight_bond_floor() {
+    // Regression for missing tier_haircut at t = 0 Parisian termination and DelistedNeeq:
+    // spot = 0.20, SubInstitutional (haircut 0.72), initial_parisian_days = 20 (= d_max).
+    let parisian_spec = RegimeDelistingLendingPideSpec {
+        spot: 0.20,
+        initial_rating: CreditSuitabilityTier::SubInstitutional,
+        initial_parisian_days: 20,
+        ..Default::default()
+    };
+    let rep_par = solve_regime_delisting_lending_pide(&parisian_spec).expect("t=0 parisian");
+    let expected_floor = parisian_spec.delisting.neeq_recovery_value(
+        parisian_spec.par_value,
+        0.0,
+        parisian_spec.spot,
+        parisian_spec.initial_rating,
+    );
+    assert!(
+        (rep_par.straight_bond_floor - expected_floor).abs() < 1e-12,
+        "straight_bond_floor {} vs expected {expected_floor}",
+        rep_par.straight_bond_floor
+    );
+    assert!(
+        (rep_par.straight_bond_floor - 18.0).abs() < 1e-12,
+        "SubInstitutional NEEQ floor should be 100 * 0.25 * 0.72 = 18.0, got {}",
+        rep_par.straight_bond_floor
+    );
+    assert!(
+        rep_par.value >= rep_par.straight_bond_floor,
+        "convertible value {} must be >= straight_bond_floor {}",
+        rep_par.value,
+        rep_par.straight_bond_floor
+    );
+
+    // Verify all credit suitability tiers under BOTH DelistedNeeq venue and initial_parisian_days == d_max.
+    for tier in [
+        CreditSuitabilityTier::Aaa,
+        CreditSuitabilityTier::AaPlus,
+        CreditSuitabilityTier::Aa,
+        CreditSuitabilityTier::AaMinus,
+        CreditSuitabilityTier::SubInstitutional,
+    ] {
+        let mut s_delisted = parisian_spec.clone();
+        s_delisted.initial_venue = ChinaVenueRegime::DelistedNeeq;
+        s_delisted.initial_rating = tier;
+        s_delisted.initial_parisian_days = 0;
+        let r_del = solve_regime_delisting_lending_pide(&s_delisted).expect("delisted venue");
+
+        let mut s_clock = parisian_spec.clone();
+        s_clock.initial_venue = ChinaVenueRegime::MainBoard;
+        s_clock.initial_rating = tier;
+        s_clock.initial_parisian_days = s_clock.delisting.max_consecutive_days;
+        let r_clk = solve_regime_delisting_lending_pide(&s_clock).expect("parisian d_max");
+
+        let exp_floor = s_delisted.delisting.neeq_recovery_value(
+            s_delisted.par_value,
+            0.0,
+            s_delisted.spot,
+            tier,
+        );
+        assert!((r_del.straight_bond_floor - exp_floor).abs() < 1e-12);
+        assert!((r_clk.straight_bond_floor - exp_floor).abs() < 1e-12);
+        assert!(r_del.value >= r_del.straight_bond_floor);
+        assert!(r_clk.value >= r_clk.straight_bond_floor);
+        assert!((r_del.value - r_clk.value).abs() < 1e-12);
+    }
+}

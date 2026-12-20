@@ -322,23 +322,7 @@ fn heston_core_price(
         return Err(CbPricingError::Solver("empty Heston time grid".into()));
     }
     let terminal_date = contract.event_grid.dates.last().copied();
-    let terminal_cash = terminal_date
-        .map(|date| {
-            let cash: f64 = contract
-                .events_on(date)
-                .iter()
-                .filter_map(|event| match event.kind {
-                    EventKind::Coupon | EventKind::Redemption => Some(event.cash_amount),
-                    _ => None,
-                })
-                .sum();
-            if cash > 0.0 {
-                cash
-            } else {
-                contract.state.outstanding_principal
-            }
-        })
-        .unwrap_or(contract.state.outstanding_principal);
+    let terminal_cash = crate::resolve::terminal_cash(contract, terminal_date);
     let explicit_mandatory_conversion = terminal_date.is_some_and(|date| {
         contract
             .events_on(date)
@@ -351,17 +335,9 @@ fn heston_core_price(
         || mandatory_conversion;
     let terminal_base_ratio = conversion_terms_at(contract, terminal_date, true).1;
     let terminal_ratio = diluted_conversion_ratio(terminal_base_ratio, config.dilution.as_ref());
-    let terminal_coupon = terminal_date
-        .map(|date| {
-            contract
-                .events_on(date)
-                .iter()
-                .filter_map(|event| {
-                    crate::resolve::is_common_due_cash(contract, event).then_some(event.cash_amount)
-                })
-                .sum::<f64>()
-        })
-        .unwrap_or(0.0);
+    let terminal_coupon = terminal_date.map_or(0.0, |date| {
+        crate::resolve::common_due_cash(contract, contract.events_on(date))
+    });
     let mut values = vec![vec![0.0; m]; states];
     let mut bond_values = vec![vec![0.0; m]; states];
     for variance_slice in 0..states {

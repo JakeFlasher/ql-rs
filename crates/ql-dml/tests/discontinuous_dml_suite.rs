@@ -47,6 +47,67 @@ fn geometric_basket_digital_analytical_3d(
     (jet.val, jet.d1, jet.d2)
 }
 
+fn independent_bachelier(d: usize) -> MultiAssetTerminalSpec {
+    MultiAssetTerminalSpec {
+        law: TerminalDiffusionLaw::Bachelier,
+        spot_lower: vec![0.0; d],
+        spot_upper: vec![1.0; d],
+        div_yields: vec![0.0; d],
+        vols: vec![1.0; d],
+        rate: 0.0,
+        maturity: 1.0,
+        correlation: (0..d)
+            .map(|i| (0..d).map(|j| f64::from(i == j)).collect())
+            .collect(),
+        payoff: DiscontinuousPayoffKind::VanillaCall { strike: -10.0 },
+        n_samples: 2,
+        antithetic_subpaths: true,
+        seed: 42,
+    }
+}
+
+#[test]
+fn terminal_scores_use_independent_state_and_shock_draws_across_64_assets() {
+    for (d, first, second) in [(1, 16, 32), (64, 16, 32), (65, 17, 34)] {
+        let spec = independent_bachelier(d);
+        let ds = generate_terminal_lrm_dataset(&spec).unwrap();
+        let rng = ql_math::PhiloxRng::new(spec.seed);
+        for (i, state) in ds.states.iter().enumerate() {
+            let path = i as u64;
+            let z = |start, j: usize| rng.normal4(path, start + (j / 4) as u32)[j % 4];
+            let (a, b) = (z(first, 0), z(second, 0));
+            for j in 0..d {
+                assert_eq!(state[j], rng.uniform4(path, (j / 4) as u32)[j % 4]);
+                // Unit covariance makes the score Z. In each in-the-money pair,
+                // the constant part of the call payoff cancels against -Z.
+                let raw = (state[0] + a + 10.0) * z(first, j);
+                let paired = 0.5 * (a * z(first, j) + b * z(second, j));
+                assert!((ds.uncontrolled_delta_labels[i][j] - raw).abs() < 1e-12);
+                assert!((ds.delta_labels[i][j] - paired).abs() < 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_scores_check_correlation_dimension_and_sample_capacity() {
+    let mut spec = independent_bachelier(2);
+    spec.n_samples = usize::MAX;
+    assert!(generate_terminal_lrm_dataset(&spec).is_err());
+    spec.n_samples = 2;
+    let ones = [1.0; 2];
+    let zeros = [0.0; 2];
+    for d in [1, 3] {
+        spec.correlation = independent_bachelier(d).correlation;
+        let corr = &spec.correlation;
+        assert!(generate_terminal_lrm_dataset(&spec).is_err());
+        assert!(bachelier_terminal_scores(&ones, &ones, &zeros, &ones, corr, 1.0).is_err());
+        assert!(
+            black_scholes_terminal_scores(&ones, &ones, 0.0, &zeros, &ones, corr, 1.0).is_err()
+        );
+    }
+}
+
 #[test]
 fn loo_sherman_morrison_matches_bruteforce_leave_one_out_refit() {
     let spec = MultiAssetTerminalSpec {

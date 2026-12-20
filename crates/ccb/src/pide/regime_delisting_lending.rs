@@ -3077,6 +3077,9 @@ pub fn solve_regime_delisting_lending_pide(
         spec.spot,
         spec.initial_rating,
     );
+    let neeq_straight_bond_floor =
+        spec.delisting
+            .neeq_recovery_value(spec.par_value, 0.0, spec.spot, spec.initial_rating);
 
     if spec.initial_venue.is_delisted() {
         return Ok(RegimeDelistingLendingReport {
@@ -3090,7 +3093,7 @@ pub fn solve_regime_delisting_lending_pide(
             },
             parisian_clock_values: vec![neeq_delisted_value; prep.d_max + 1],
             neeq_delisted_value,
-            straight_bond_floor: spec.par_value * spec.delisting.neeq_recovery_rate,
+            straight_bond_floor: neeq_straight_bond_floor,
             parity_value,
             effective_venue_volatility: 0.0,
             clipped_jump_compensator: 0.0,
@@ -3143,7 +3146,7 @@ pub fn solve_regime_delisting_lending_pide(
 
     let value = parisian_clock_values[spec.initial_parisian_days];
     let straight_bond_floor = if spec.initial_parisian_days == prep.d_max {
-        spec.par_value * spec.delisting.neeq_recovery_rate
+        neeq_straight_bond_floor
     } else {
         let s_idx = prep.slice_index(0, v0_idx, g0_idx, spec.initial_parisian_days);
         let (bf, _, _) =

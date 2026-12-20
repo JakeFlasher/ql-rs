@@ -1,7 +1,7 @@
 //! Real-rate CPI coupons and indexed capital against IBOR plus spread.
 //! Settlement uses final CPI prints, not provisional payments with a true-up.
 use crate::CpiBondPrincipal;
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, FixedCouponPeriod, RateIndex, SwapPayment,
     SwapValuationDates, YieldTermStructure,
@@ -88,7 +88,7 @@ pub struct DatedCpiSwap {
 /// Leg/constituent PVs and exact +1bp PV changes carry the trade sign;
 /// annuities are unsigned PVs per unit annual coupon/spread. NPV nets nearby
 /// principal amounts before rounding, so it need not equal a sum of rounded legs.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DatedCpiSwapValue<T: Real = f64> {
     pub npv: T,
     pub cpi_leg_npv: T,
@@ -104,6 +104,27 @@ pub struct DatedCpiSwapValue<T: Real = f64> {
     pub fair_real_rate: Option<T>,
     pub fair_spread: Option<T>,
     pub base_cpi: Option<T>,
+}
+
+impl<T: Real> Default for DatedCpiSwapValue<T> {
+    fn default() -> Self {
+        Self {
+            npv: T::zero(),
+            cpi_leg_npv: T::zero(),
+            floating_leg_npv: T::zero(),
+            cpi_coupon_pv: T::zero(),
+            cpi_principal_pv: T::zero(),
+            floating_coupon_pv: T::zero(),
+            floating_principal_pv: T::zero(),
+            real_annuity: T::zero(),
+            floating_annuity: T::zero(),
+            cpi_leg_bps: T::zero(),
+            floating_leg_bps: T::zero(),
+            fair_real_rate: None,
+            fair_spread: None,
+            base_cpi: None,
+        }
+    }
 }
 
 impl DatedCpiSwap {
@@ -235,162 +256,164 @@ impl DatedCpiSwap {
         discount_clock: &DayCounter,
         dates: SwapValuationDates,
     ) -> Result<DatedCpiSwapValue<T>, E> {
-        use DatedCpiSwapError as PriceError;
-        let t = ibor_market.as_of;
-        if !dates.valid(t, discount.reference_date())
-            || !real_rate.all_lanes_finite()
-            || !spread.all_lanes_finite()
-        {
-            return Err(PriceError::InvalidTerms.into());
-        }
-        let base_obs = match base {
-            CpiSwapBase::Level(v) if !(v.all_lanes_finite() && v.val() > 0.) => {
+        TapeScope::rollback_on_err(|| {
+            use DatedCpiSwapError as PriceError;
+            let t = ibor_market.as_of;
+            if !dates.valid(t, discount.reference_date())
+                || !real_rate.all_lanes_finite()
+                || !spread.all_lanes_finite()
+            {
                 return Err(PriceError::InvalidTerms.into());
             }
-            CpiSwapBase::Level(_) => None,
-            CpiSwapBase::Observe(d) => {
-                if d > self
-                    .real
-                    .first()
-                    .map_or(self.capital.cpi_observation, |p| p.0.accrual_end)
-                {
+            let base_obs = match base {
+                CpiSwapBase::Level(v) if !(v.all_lanes_finite() && v.val() > 0.) => {
                     return Err(PriceError::InvalidTerms.into());
                 }
-                let o = CpiObservation::resolve(
-                    d,
-                    self.terms.observation_lag_months,
-                    self.terms.interpolation,
-                )?;
-                if o.latest_month()
-                    > self
-                        .terms
-                        .index
-                        .availability_month(self.first_cpi_payment)?
-                {
-                    return Err(PriceError::UnpublishedAtPayment.into());
+                CpiSwapBase::Level(_) => None,
+                CpiSwapBase::Observe(d) => {
+                    if d > self
+                        .real
+                        .first()
+                        .map_or(self.capital.cpi_observation, |p| p.0.accrual_end)
+                    {
+                        return Err(PriceError::InvalidTerms.into());
+                    }
+                    let o = CpiObservation::resolve(
+                        d,
+                        self.terms.observation_lag_months,
+                        self.terms.interpolation,
+                    )?;
+                    if o.latest_month()
+                        > self
+                            .terms
+                            .index
+                            .availability_month(self.first_cpi_payment)?
+                    {
+                        return Err(PriceError::UnpublishedAtPayment.into());
+                    }
+                    Some(o)
                 }
-                Some(o)
-            }
-        };
-        let (nc, nf) = (self.terms.cpi_notional, self.terms.ibor_notional);
-        let full = self.terms.principal == CpiBondPrincipal::Full;
-        let float_capital = if full { nf } else { nf - nc };
-        let cr = dates.entitled(self.capital.cpi_payment);
-        let fr = dates.entitled(self.capital.ibor_payment) && float_capital != 0.;
-        let real_live = cr
-            || self
-                .real
-                .iter()
-                .any(|(p, _)| dates.entitled(p.payment_date));
-        let live_float = |c: &IborCoupon| {
-            dates.entitled(c.payment_date())
-                && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
-        };
-        let mut out = DatedCpiSwapValue::default();
-        if !(real_live || fr || self.ibor.iter().any(live_float)) {
-            return Ok(out);
-        }
-        let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)
-            .map_err(PriceError::from)?;
-        let at = |d| df.at(d).map_err(PriceError::from);
-        let mut level =
-            |obs: CpiObservation| obs.level(&self.terms.index, t, cpi_history, &mut forecast);
-        let mut cpi_df = T::zero();
-        let mut growth = T::zero();
-        let mut near_base = false;
-        if real_live {
-            let b = match (base, base_obs) {
-                (CpiSwapBase::Level(v), _) => v,
-                (_, Some(o)) => level(o)?,
-                _ => unreachable!(),
             };
-            out.base_cpi = Some(b);
-            let mut last = None;
-            for (p, o) in self
-                .real
-                .iter()
-                .filter(|(p, _)| dates.entitled(p.payment_date))
+            let (nc, nf) = (self.terms.cpi_notional, self.terms.ibor_notional);
+            let full = self.terms.principal == CpiBondPrincipal::Full;
+            let float_capital = if full { nf } else { nf - nc };
+            let cr = dates.entitled(self.capital.cpi_payment);
+            let fr = dates.entitled(self.capital.ibor_payment) && float_capital != 0.;
+            let real_live = cr
+                || self
+                    .real
+                    .iter()
+                    .any(|(p, _)| dates.entitled(p.payment_date));
+            let live_float = |c: &IborCoupon| {
+                dates.entitled(c.payment_date())
+                    && c.ex_coupon_date().is_none_or(|d| d > dates.settlement)
+            };
+            let mut out = DatedCpiSwapValue::default();
+            if !(real_live || fr || self.ibor.iter().any(live_float)) {
+                return Ok(out);
+            }
+            let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)
+                .map_err(PriceError::from)?;
+            let at = |d| df.at(d).map_err(PriceError::from);
+            let mut level =
+                |obs: CpiObservation| obs.level(&self.terms.index, t, cpi_history, &mut forecast);
+            let mut cpi_df = T::zero();
+            let mut growth = T::zero();
+            let mut near_base = false;
+            if real_live {
+                let b = match (base, base_obs) {
+                    (CpiSwapBase::Level(v), _) => v,
+                    (_, Some(o)) => level(o)?,
+                    _ => unreachable!(),
+                };
+                out.base_cpi = Some(b);
+                let mut last = None;
+                for (p, o) in self
+                    .real
+                    .iter()
+                    .filter(|(p, _)| dates.entitled(p.payment_date))
+                {
+                    let index = if base_obs == Some(*o) { b } else { level(*o)? };
+                    out.real_annuity += (index / b) * (at(p.payment_date)? * p.fraction * nc);
+                    last = Some((*o, index));
+                }
+                if cr {
+                    let v = match last {
+                        Some((o, v)) if o == self.end => v,
+                        _ if base_obs == Some(self.end) => b,
+                        _ => level(self.end)?,
+                    };
+                    cpi_df = at(self.capital.cpi_payment)?;
+                    growth = ((v - b) / b) * (cpi_df * nc);
+                    near_base = (v.val() - b.val()).abs() <= 0.5 * b.val();
+                    out.cpi_principal_pv = if full {
+                        (v / b) * (cpi_df * nc)
+                    } else {
+                        growth
+                    };
+                }
+            }
+            let mut float_base = T::zero();
+            for c in self.ibor.iter().filter(|c| live_float(c)) {
+                let unit = at(c.payment_date())? * c.accrual_fraction() * nf;
+                let fixing = c
+                    .value(ibor_market, 1., T::one(), T::zero())
+                    .map_err(PriceError::from)?
+                    .adjusted_fixing;
+                float_base = fixing.mul_add(unit, float_base);
+                out.floating_annuity += unit;
+            }
+            let ff = if fr && cr && self.capital.cpi_payment == self.capital.ibor_payment {
+                cpi_df
+            } else if fr {
+                at(self.capital.ibor_payment)?
+            } else {
+                T::zero()
+            };
+            out.floating_principal_pv = ff * float_capital;
+            // Two full dated principals can each round to the same value while
+            // their net still contains a real index move or a small face mismatch.
+            let net_capital = if full && cr && fr && near_base && (nf - nc).abs() <= 0.5 * nc {
+                growth + (cpi_df - ff) * nc - ff * (nf - nc)
+            } else {
+                out.cpi_principal_pv - out.floating_principal_pv
+            };
+            out.cpi_coupon_pv = real_rate * out.real_annuity;
+            out.floating_coupon_pv = spread.mul_add(out.floating_annuity, float_base);
+            let sign = if self.terms.side == CpiSwapSide::PayFloating {
+                1.
+            } else {
+                -1.
+            };
+            out.npv =
+                (real_rate.mul_add(out.real_annuity, net_capital) - out.floating_coupon_pv) * sign;
+            out.fair_real_rate = (out.real_annuity.val() > 0.)
+                .then(|| (out.floating_coupon_pv - net_capital) / out.real_annuity);
+            out.fair_spread = (out.floating_annuity.val() > 0.)
+                .then(|| (out.cpi_coupon_pv + net_capital - float_base) / out.floating_annuity);
+            out.cpi_coupon_pv = out.cpi_coupon_pv * sign;
+            out.cpi_principal_pv = out.cpi_principal_pv * sign;
+            out.floating_coupon_pv = out.floating_coupon_pv * (-sign);
+            out.floating_principal_pv = out.floating_principal_pv * (-sign);
+            out.cpi_leg_npv = out.cpi_coupon_pv + out.cpi_principal_pv;
+            out.floating_leg_npv = out.floating_coupon_pv + out.floating_principal_pv;
+            out.cpi_leg_bps = out.real_annuity * (sign * 1e-4);
+            out.floating_leg_bps = out.floating_annuity * (-sign * 1e-4);
+            if [
+                out.npv,
+                out.real_annuity,
+                out.floating_annuity,
+                out.cpi_leg_npv,
+                out.floating_leg_npv,
+            ]
+            .iter()
+            .any(|v| !v.all_lanes_finite())
+                || out.fair_real_rate.is_some_and(|v| !v.all_lanes_finite())
+                || out.fair_spread.is_some_and(|v| !v.all_lanes_finite())
             {
-                let index = if base_obs == Some(*o) { b } else { level(*o)? };
-                out.real_annuity += (index / b) * (at(p.payment_date)? * p.fraction * nc);
-                last = Some((*o, index));
+                return Err(PriceError::InvalidValue.into());
             }
-            if cr {
-                let v = match last {
-                    Some((o, v)) if o == self.end => v,
-                    _ if base_obs == Some(self.end) => b,
-                    _ => level(self.end)?,
-                };
-                cpi_df = at(self.capital.cpi_payment)?;
-                growth = ((v - b) / b) * (cpi_df * nc);
-                near_base = (v.val() - b.val()).abs() <= 0.5 * b.val();
-                out.cpi_principal_pv = if full {
-                    (v / b) * (cpi_df * nc)
-                } else {
-                    growth
-                };
-            }
-        }
-        let mut float_base = T::zero();
-        for c in self.ibor.iter().filter(|c| live_float(c)) {
-            let unit = at(c.payment_date())? * c.accrual_fraction() * nf;
-            let fixing = c
-                .value(ibor_market, 1., T::one(), T::zero())
-                .map_err(PriceError::from)?
-                .adjusted_fixing;
-            float_base = fixing.mul_add(unit, float_base);
-            out.floating_annuity += unit;
-        }
-        let ff = if fr && cr && self.capital.cpi_payment == self.capital.ibor_payment {
-            cpi_df
-        } else if fr {
-            at(self.capital.ibor_payment)?
-        } else {
-            T::zero()
-        };
-        out.floating_principal_pv = ff * float_capital;
-        // Two full dated principals can each round to the same value while
-        // their net still contains a real index move or a small face mismatch.
-        let net_capital = if full && cr && fr && near_base && (nf - nc).abs() <= 0.5 * nc {
-            growth + (cpi_df - ff) * nc - ff * (nf - nc)
-        } else {
-            out.cpi_principal_pv - out.floating_principal_pv
-        };
-        out.cpi_coupon_pv = real_rate * out.real_annuity;
-        out.floating_coupon_pv = spread.mul_add(out.floating_annuity, float_base);
-        let sign = if self.terms.side == CpiSwapSide::PayFloating {
-            1.
-        } else {
-            -1.
-        };
-        out.npv =
-            (real_rate.mul_add(out.real_annuity, net_capital) - out.floating_coupon_pv) * sign;
-        out.fair_real_rate = (out.real_annuity.val() > 0.)
-            .then(|| (out.floating_coupon_pv - net_capital) / out.real_annuity);
-        out.fair_spread = (out.floating_annuity.val() > 0.)
-            .then(|| (out.cpi_coupon_pv + net_capital - float_base) / out.floating_annuity);
-        out.cpi_coupon_pv = out.cpi_coupon_pv * sign;
-        out.cpi_principal_pv = out.cpi_principal_pv * sign;
-        out.floating_coupon_pv = out.floating_coupon_pv * (-sign);
-        out.floating_principal_pv = out.floating_principal_pv * (-sign);
-        out.cpi_leg_npv = out.cpi_coupon_pv + out.cpi_principal_pv;
-        out.floating_leg_npv = out.floating_coupon_pv + out.floating_principal_pv;
-        out.cpi_leg_bps = out.real_annuity * (sign * 1e-4);
-        out.floating_leg_bps = out.floating_annuity * (-sign * 1e-4);
-        if [
-            out.npv,
-            out.real_annuity,
-            out.floating_annuity,
-            out.cpi_leg_npv,
-            out.floating_leg_npv,
-        ]
-        .iter()
-        .any(|v| !v.all_lanes_finite())
-            || out.fair_real_rate.is_some_and(|v| !v.all_lanes_finite())
-            || out.fair_spread.is_some_and(|v| !v.all_lanes_finite())
-        {
-            return Err(PriceError::InvalidValue.into());
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 }

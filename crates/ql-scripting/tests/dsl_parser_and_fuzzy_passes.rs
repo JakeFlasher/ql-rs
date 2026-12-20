@@ -15,6 +15,174 @@ fn assert_round_trip(src: &str) -> ScriptDslProgram {
 }
 
 #[test]
+fn script_dimensions_reject_index_product_and_buffer_overflow() {
+    let max = usize::MAX;
+    for source in [
+        format!("event 1 {{ pay(spot({max}), 1); }}"),
+        format!("event 1 {{ pay_ccy(1, {max}, 1); }}"),
+    ] {
+        assert!(matches!(
+            parse_script_dsl(&source),
+            Err(ScriptParseError::InvalidNumber { .. })
+        ));
+    }
+
+    let cfg = ScriptLoweringConfig::default();
+    let max_floats = isize::MAX as usize / size_of::<f64>();
+    for asset in [usize::MAX / 2, max_floats] {
+        let prog = parse_script_dsl(&format!(
+            "event 1 {{ pay(spot({asset}), 1); }} event 2 {{ pay(1, 2); }}"
+        ))
+        .unwrap();
+        assert!(lower_to_compiled_multi_asset(&prog, &cfg).is_err());
+        assert!(compile_dsl_fuzzy(&prog, 0., HistoricalFixings::default()).is_err());
+    }
+
+    // Slot counts that fit f64 but overflow the SoA slice table or interval buffer.
+    let max_intervals = isize::MAX as usize / size_of::<IntervalBounds>();
+    let prog = parse_script_dsl(&format!("event 1 {{ pay(spot({max_intervals}), 1); }}")).unwrap();
+    assert!(lower_to_compiled_multi_asset(&prog, &cfg).is_err());
+    let prog = parse_script_dsl(&format!("event 1 {{ pay_ccy(1, {max_intervals}, 1); }}")).unwrap();
+    let env = ScriptDomainEnv::single_asset(1., 2.).unwrap();
+    assert!(analyze_script_domains(&prog, &env).is_err());
+}
+
+#[test]
+fn fuzzy_union_preserves_a_true_operand_and_skips_the_dead_divisor() {
+    let prog = parse_script_dsl(
+        "event 1 {
+            if (spot(0) >= 1 or spot(1) >= 1) { pay(3 * spot(0), 1); }
+            else { pay(min(1 / spot(2), 1), 1); }
+        }",
+    )
+    .unwrap();
+    let script = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::new(1., 0.)).unwrap();
+    // Either operand may be fully true. One interior path needs both payoffs.
+    let x = [2., 2., 0.01, 0.05, 2., 1., 2., 0.1, 2.];
+    let y = [0.01, 0.05, 2., 2., 0.1, 1., 1., 2., 0.01];
+    let z = [0., 0., 0., 0., 0., 2., 0., 0., 0.];
+    let batch = &[&x[..], &y[..], &z[..]];
+    let (pvs, grads) = script.eval_f64x8_aad(batch).unwrap();
+    assert_eq!(script.eval_f64x8(batch).unwrap(), pvs);
+    for i in 0..x.len() {
+        let path = [x[i], y[i], z[i]];
+        let duals = std::array::from_fn::<_, 3, _>(|j| Dual::<3>::variable(path[j], j));
+        let reference = evaluate_dsl_generic(&prog, 1., None, &duals, &[], &[])
+            .unwrap()
+            .domestic_total;
+        assert_eq!(script.eval_path_generic(&duals).unwrap(), reference);
+        assert_eq!(script.eval_path(&path).unwrap(), reference.val());
+        let (pv, grad) = script.eval_path_aad(&path).unwrap();
+        assert_eq!(pv, reference.val());
+        assert_eq!(grad, reference.d);
+        assert_eq!(pvs[i], pv);
+        for (row, d) in grads.iter().zip(grad) {
+            assert_eq!(row[i], d);
+        }
+    }
+    // Both branches remain live inside the transition, even if the weight rounds to one.
+    for x in [1., 1.999999] {
+        assert!(script.eval_path(&[x, 0., 0.]).is_err());
+        assert!(script.eval_path_generic(&[x, 0., 0.]).is_err());
+        assert!(
+            script
+                .eval_f64x8_aad(&[&[x; 9], &[0.; 9], &[0.; 9]])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn nested_arithmetic_masks_only_inactive_paths() {
+    let prog = parse_script_dsl(
+        "event 1 {
+            if (spot(0) < 1) {
+                if (spot(1) >= 1) { pay(min(1e308 * spot(1), 100), 1); }
+            } else { pay(5, 1); }
+        }",
+    )
+    .unwrap();
+    let script = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::new(1., 0.)).unwrap();
+    let batch = &[&[2.; 9][..], &[2.; 9][..]];
+    assert_eq!(script.eval_path_generic(&[2., 2.]).unwrap(), 5.);
+    assert_eq!(script.eval_path_aad(&[2., 2.]).unwrap(), (5., vec![0.; 2]));
+    assert_eq!(
+        script.eval_f64x8_aad(batch).unwrap(),
+        (vec![5.; 9], vec![vec![0.; 9]; 2])
+    );
+    for x in [0., 1., 1.999999] {
+        assert!(script.eval_path(&[x, 2.]).is_err());
+        assert!(script.eval_path_generic(&[x, 2.]).is_err());
+        assert!(script.eval_f64x8(&[&[x; 9], &[2.; 9]]).is_err());
+    }
+
+    // The mask has zero derivative even when its incoming adjoint overflows.
+    let prog = parse_script_dsl("event 1 { if (spot(0) >= 1) { pay((1e308 - spot(1)) * 2, 1); } }")
+        .unwrap();
+    let script = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap();
+    assert_eq!(
+        script.eval_path_aad(&[2., 1e308]).unwrap(),
+        (0., vec![0., -2.])
+    );
+    let batch = &[&[2.; 9][..], &[1e308; 9][..]];
+    assert_eq!(
+        script.eval_f64x8_aad(batch).unwrap().1,
+        [vec![0.; 9], vec![-2.; 9]]
+    );
+}
+
+#[test]
+fn compiled_ssa_rejects_nonfinite_intermediates_hidden_by_min() {
+    let program = parse_script_dsl("event 1 { pay(min(spot(0) / spot(1), 1), 1); }").unwrap();
+    let script =
+        lower_to_compiled_multi_asset(&program, &ScriptLoweringConfig::new(0., 0.)).unwrap();
+    let valid: [&[f64]; 2] = [&[1.; 11], &[2.; 11]];
+    assert_eq!(script.eval_f64x8(&valid).unwrap(), [0.5; 11]);
+    assert_eq!(script.eval_f64x8_aad(&valid).unwrap().0, [0.5; 11]);
+
+    for (a, b) in [(1., 0.), (0., 0.), (f64::MAX, 0.5)] {
+        assert!(script.eval_path_generic(&[a, b]).is_err());
+        assert!(script.eval_path(&[a, b]).is_err());
+        assert!(script.eval_path_aad(&[a, b]).is_err());
+        for lane in [0, 7, 8, 10] {
+            let mut numerators = [1.; 11];
+            let mut denominators = [2.; 11];
+            numerators[lane] = a;
+            denominators[lane] = b;
+            let batch: [&[f64]; 2] = [&numerators, &denominators];
+            assert!(script.eval_f64x8(&batch).is_err());
+            assert!(script.eval_soa_aad(&batch).is_err());
+            assert!(script.eval_f64x8_aad(&batch).is_err());
+            assert!(
+                script
+                    .eval_f64x8_aad_with_adjoints(&batch, &[0.; 11])
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn compiled_layout_mismatches_return_errors_across_evaluators() {
+    let prog =
+        parse_script_dsl("event 1 { pay(spot(1), 1); } event 2 { pay(spot(), 2); }").unwrap();
+    let mut ssa = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap();
+    let mut fuzzy = compile_dsl_fuzzy(&prog, 0., HistoricalFixings::default()).unwrap();
+    let slices: [&[f64]; 2] = [&[1.; 8], &[2.; 8]];
+    for assets in [1, usize::MAX] {
+        ssa.num_assets = assets;
+        fuzzy.num_assets = assets;
+        assert!(ssa.eval_path(&[1., 2.]).is_err());
+        assert!(ssa.eval_path_aad(&[1., 2.]).is_err());
+        assert!(ssa.eval_path_generic(&[1., 2.]).is_err());
+        assert!(ssa.eval_f64x8(&slices).is_err());
+        assert!(ssa.eval_f64x8_aad(&slices).is_err());
+        assert!(ssa.eval_soa_aad(&slices).is_err());
+        assert!(evaluate_compiled_dsl_path(&fuzzy, &[1., 2.], &[], &[]).is_err());
+    }
+}
+
+#[test]
 fn round_trip_parser_and_formatter_across_exotic_families() {
     // 1. Seasoned + live arithmetic Asian call option (with // and # comments)
     let asian_src = r#"

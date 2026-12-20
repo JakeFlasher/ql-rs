@@ -13,6 +13,13 @@ pub struct QuadratureReport<T: Real> {
     pub evaluations: usize,
 }
 
+fn checked_value<T: Real>(value: T) -> Result<T, MathError> {
+    value
+        .all_lanes_finite()
+        .then_some(value)
+        .ok_or(MathError::NonFiniteEvaluation)
+}
+
 // 17-digit QUADPACK G7-K15 abscissae and weights on [-1, 1] (symmetric: 0..=7 from 0 outward).
 const K15_T: [f64; 8] = [
     0.0,
@@ -58,38 +65,27 @@ fn gk15_recursive<T: Real, F: FnMut(f64) -> T>(
     if *evals + 15 > max_evals {
         return Err(MathError::MaxIterations);
     }
-    let half = 0.5 * (b - a);
-    let center = 0.5 * (a + b);
+    let half = b.midpoint(-a);
+    let center = a.midpoint(b);
 
-    let fc = f(center);
-    if !fc.all_lanes_finite() {
-        return Err(MathError::NonFiniteEvaluation);
-    }
+    let fc = checked_value(f(center))?;
     let mut g7 = fc * G7_W[0];
     let mut k15 = fc * K15_W[0];
 
+    let mut pair = |j: usize| -> Result<T, MathError> {
+        let t = half * K15_T[j];
+        let (left, right) = (f(center - t), f(center + t));
+        Ok(checked_value(left)? + checked_value(right)?)
+    };
     for (j, &gw) in G7_W.iter().enumerate().skip(1) {
         let j2 = 2 * j;
-        let t = half * K15_T[j2];
-        let fl = f(center - t);
-        let fr = f(center + t);
-        if !fl.all_lanes_finite() || !fr.all_lanes_finite() {
-            return Err(MathError::NonFiniteEvaluation);
-        }
-        let fsum = fl + fr;
+        let fsum = pair(j2)?;
         g7 += fsum * gw;
         k15 += fsum * K15_W[j2];
     }
 
     for j2 in [1, 3, 5, 7] {
-        let t = half * K15_T[j2];
-        let fl = f(center - t);
-        let fr = f(center + t);
-        if !fl.all_lanes_finite() || !fr.all_lanes_finite() {
-            return Err(MathError::NonFiniteEvaluation);
-        }
-        let fsum = fl + fr;
-        k15 += fsum * K15_W[j2];
+        k15 += pair(j2)? * K15_W[j2];
     }
 
     g7 = g7 * half;
@@ -196,8 +192,8 @@ pub fn gauss_kronrod_integrate_report_with_relative_tol<T: Real, F: FnMut(f64) -
             0,
         )?;
         Ok(QuadratureReport {
-            value: val * sign,
-            estimated_error: err_accum,
+            value: checked_value(val * sign)?,
+            estimated_error: checked_value(err_accum)?,
             evaluations: evals,
         })
     })
@@ -230,8 +226,8 @@ fn gauss_lobatto_step<T: Real, F: FnMut(f64) -> T>(
     }
     let alpha = (2.0_f64 / 3.0).sqrt();
     let beta = 1.0 / 5.0_f64.sqrt();
-    let h = 0.5 * (b - a);
-    let m = 0.5 * (a + b);
+    let h = b.midpoint(-a);
+    let m = a.midpoint(b);
     let mll = m - alpha * h;
     let ml = m - beta * h;
     let mr = m + beta * h;
@@ -308,8 +304,8 @@ pub fn gauss_lobatto_integrate_with_options<T: Real, F: FnMut(f64) -> T>(
         let x2 = 0.641_853_342_345_781_3;
         let x3 = 0.236_383_199_662_149_88;
 
-        let m = 0.5 * (lo + hi);
-        let h = 0.5 * (hi - lo);
+        let m = lo.midpoint(hi);
+        let h = hi.midpoint(-lo);
 
         let y1 = f(lo);
         let y3 = f(m - alpha * h);
@@ -401,7 +397,7 @@ pub fn gauss_lobatto_integrate_with_options<T: Real, F: FnMut(f64) -> T>(
             let s6 = gauss_lobatto_step(&mut f, mrr, hi, y11, y13, eff_tol, max_evals, &mut evals)?;
             s1 + s2 + s3 + s4 + s5 + s6
         };
-        Ok(integral * sign)
+        checked_value(integral * sign)
     })
 }
 
@@ -436,15 +432,12 @@ pub fn tanh_sinh_integrate<T: Real, F: FnMut(f64) -> T>(
             return Ok(T::zero());
         }
         let (lo, hi, sign) = if a < b { (a, b, 1.0) } else { (b, a, -1.0) };
-        let half_len = 0.5 * (hi - lo);
-        let center = 0.5 * (lo + hi);
+        let half_len = hi.midpoint(-lo);
+        let center = lo.midpoint(hi);
         let tol = rel_tol.max(4.0 * f64::EPSILON);
 
         // At t = 0: u = 0, weight = pi / 2.
-        let f0 = f(center);
-        if !f0.all_lanes_finite() {
-            return Err(MathError::NonFiniteEvaluation);
-        }
+        let f0 = checked_value(f(center))?;
         let w0 = std::f64::consts::FRAC_PI_2;
         let mut sum = f0 * w0;
         let mut l1 = f0.val().abs() * w0;
@@ -479,18 +472,12 @@ pub fn tanh_sinh_integrate<T: Real, F: FnMut(f64) -> T>(
             let mut pair = T::zero();
             let mut abs_sum = 0.0_f64;
             if has_left {
-                let fl = f(xl);
-                if !fl.all_lanes_finite() {
-                    return Err(MathError::NonFiniteEvaluation);
-                }
+                let fl = checked_value(f(xl))?;
                 pair += fl;
                 abs_sum += fl.val().abs();
             }
             if has_right {
-                let fr = f(xr);
-                if !fr.all_lanes_finite() {
-                    return Err(MathError::NonFiniteEvaluation);
-                }
+                let fr = checked_value(f(xr))?;
                 pair += fr;
                 abs_sum += fr.val().abs();
             }
@@ -552,7 +539,7 @@ pub fn tanh_sinh_integrate<T: Real, F: FnMut(f64) -> T>(
                 && (err_est <= tol * est_l1.max(est.val().abs()).max(f64::MIN_POSITIVE)
                     || diff == 0.0)
             {
-                return Ok(est * sign);
+                return checked_value(est * sign);
             }
             prev_diff = diff;
             prev_est = est;
@@ -561,7 +548,7 @@ pub fn tanh_sinh_integrate<T: Real, F: FnMut(f64) -> T>(
 
         // Return converged finest level if residual change is within loose tolerance, else error.
         if prev_diff <= 10.0 * tol * prev_l1.max(prev_est.val().abs()).max(f64::MIN_POSITIVE) {
-            Ok(prev_est * sign)
+            checked_value(prev_est * sign)
         } else {
             Err(MathError::MaxIterations)
         }
@@ -606,18 +593,12 @@ pub fn exp_sinh_integrate<T: Real, F: FnMut(f64) -> T>(
             // Far out in the upper tail f(x) may underflow cleanly to 0; if x is huge and
             // an expression overflows inside f(x) beyond integrable decay, stop the tail.
             if !fx.all_lanes_finite() {
-                if t > 3.5 {
+                if t > 3.5 && !fx.val().is_finite() {
                     return Ok(None);
                 }
                 return Err(MathError::NonFiniteEvaluation);
             }
-            let term = fx * w;
-            if !term.all_lanes_finite() {
-                if fx.val() == 0.0 {
-                    return Ok(None);
-                }
-                return Err(MathError::NonFiniteEvaluation);
-            }
+            let term = checked_value(fx * w)?;
             Ok(Some((term, term.val().abs())))
         };
 
@@ -680,7 +661,7 @@ pub fn exp_sinh_integrate<T: Real, F: FnMut(f64) -> T>(
                 && (err_est <= tol * est_l1.max(est.val().abs()).max(f64::MIN_POSITIVE)
                     || diff == 0.0)
             {
-                return Ok(est);
+                return checked_value(est);
             }
             prev_diff = diff;
             prev_est = est;
@@ -688,7 +669,7 @@ pub fn exp_sinh_integrate<T: Real, F: FnMut(f64) -> T>(
         }
 
         if prev_diff <= 10.0 * tol * prev_l1.max(prev_est.val().abs()).max(f64::MIN_POSITIVE) {
-            Ok(prev_est)
+            checked_value(prev_est)
         } else {
             Err(MathError::MaxIterations)
         }
@@ -709,15 +690,15 @@ pub fn exp_sinh_integrate_range<T: Real, F: FnMut(f64) -> T>(
         if a.is_nan() || b.is_nan() {
             return Err(MathError::NotBracketed);
         }
-        let a_neg_inf = a == f64::NEG_INFINITY || a <= -0.5 * f64::MAX;
-        let b_pos_inf = b == f64::INFINITY || b >= 0.5 * f64::MAX;
+        let a_neg_inf = a == f64::NEG_INFINITY || a == f64::MIN;
+        let b_pos_inf = b == f64::INFINITY || b == f64::MAX;
         match (a_neg_inf, b_pos_inf) {
             (false, true) => exp_sinh_integrate(f, a, rel_tol, max_refinements),
             (true, false) => exp_sinh_integrate(|u| f(b - u), 0.0, rel_tol, max_refinements),
             (true, true) => {
                 let right = exp_sinh_integrate(&mut f, 0.0, rel_tol, max_refinements)?;
                 let left = exp_sinh_integrate(|u| f(-u), 0.0, rel_tol, max_refinements)?;
-                Ok(left + right)
+                checked_value(left + right)
             }
             (false, false) => tanh_sinh_integrate(f, a, b, rel_tol, max_refinements),
         }
@@ -739,6 +720,14 @@ pub struct GaussianQuadratureRule {
 }
 
 impl GaussianQuadratureRule {
+    fn empty() -> Self {
+        Self {
+            nodes: Vec::new(),
+            weights: Vec::new(),
+            quantlib_weights: Vec::new(),
+        }
+    }
+
     pub fn nodes(&self) -> &[f64] {
         &self.nodes
     }
@@ -773,8 +762,8 @@ impl GaussianQuadratureRule {
 
     /// Map a `[-1, 1]` quadrature rule onto `[a, b]` (`QuantLib::GaussianQuadratureIntegrator`).
     pub fn integrate_interval<T: Real, F: FnMut(f64) -> T>(&self, mut f: F, a: f64, b: f64) -> T {
-        let c1 = 0.5 * (b - a);
-        let c2 = 0.5 * (a + b);
+        let c1 = b.midpoint(-a);
+        let c2 = a.midpoint(b);
         self.integrate_unweighted(|u| f(c1 * u + c2)) * c1
     }
 }
@@ -863,6 +852,9 @@ fn build_quadrature_rule<W: Fn(f64) -> (f64, f64)>(
     subdiag: Vec<f64>,
     weight_and_log_w: W,
 ) -> Result<GaussianQuadratureRule, MathError> {
+    if !mu_0.is_finite() || mu_0 <= 0.0 {
+        return Err(MathError::NonFiniteEvaluation);
+    }
     let (nodes, ev0) = golub_welsch_tridiagonal(diag, subdiag)?;
     let n = nodes.len();
     let mut weights = Vec::with_capacity(n);
@@ -907,11 +899,7 @@ pub fn gauss_laguerre(n: usize, s: f64) -> Result<GaussianQuadratureRule, MathEr
         return Err(MathError::NotBracketed);
     }
     if n == 0 {
-        return Ok(GaussianQuadratureRule {
-            nodes: Vec::new(),
-            weights: Vec::new(),
-            quantlib_weights: Vec::new(),
-        });
+        return Ok(GaussianQuadratureRule::empty());
     }
     let mu_0 = libm::lgamma(s + 1.0).exp();
     let diag: Vec<f64> = (0..n).map(|i| 2.0 * i as f64 + 1.0 + s).collect();
@@ -929,11 +917,7 @@ pub fn gauss_hermite(n: usize, mu: f64) -> Result<GaussianQuadratureRule, MathEr
         return Err(MathError::NotBracketed);
     }
     if n == 0 {
-        return Ok(GaussianQuadratureRule {
-            nodes: Vec::new(),
-            weights: Vec::new(),
-            quantlib_weights: Vec::new(),
-        });
+        return Ok(GaussianQuadratureRule::empty());
     }
     let mu_0 = libm::lgamma(mu + 0.5).exp();
     let diag = vec![0.0; n];
@@ -989,51 +973,31 @@ pub fn gauss_jacobi(n: usize, alpha: f64, beta: f64) -> Result<GaussianQuadratur
         return Err(MathError::NotBracketed);
     }
     if n == 0 {
-        return Ok(GaussianQuadratureRule {
-            nodes: Vec::new(),
-            weights: Vec::new(),
-            quantlib_weights: Vec::new(),
-        });
+        return Ok(GaussianQuadratureRule::empty());
     }
     let ab = alpha + beta;
-    let mu_0 = 2.0_f64.powf(ab + 1.0)
-        * (libm::lgamma(alpha + 1.0) + libm::lgamma(beta + 1.0) - libm::lgamma(ab + 2.0)).exp();
+    // Sum the positive shifts first to retain precision when both exponents approach -1.
+    let shifted_sum = (alpha + 1.0) + (beta + 1.0);
+    let log_beta = libm::lgamma(alpha + 1.0) + libm::lgamma(beta + 1.0) - libm::lgamma(shifted_sum);
+    let mu_0 = if ab + 1.0 >= f64::MAX_EXP as f64 {
+        ((ab + 1.0) * std::f64::consts::LN_2 + log_beta).exp()
+    } else {
+        2.0_f64.powf(ab + 1.0) * log_beta.exp()
+    };
 
     let mut diag = Vec::with_capacity(n);
-    for i in 0..n {
-        if i == 0 {
-            diag.push((beta - alpha) / (ab + 2.0));
-        } else {
-            let two_i_ab = 2.0 * i as f64 + ab;
-            let num = beta * beta - alpha * alpha;
-            let denom = two_i_ab * (two_i_ab + 2.0);
-            if denom.abs() <= 4.0 * f64::EPSILON {
-                if num.abs() > 1e-12 {
-                    return Err(MathError::Singular);
-                }
-                diag.push(beta / (two_i_ab + 1.0));
-            } else {
-                diag.push(num / denom);
-            }
-        }
-    }
-
-    let mut subdiag = Vec::with_capacity(n.saturating_sub(1));
+    diag.push((beta - alpha) / shifted_sum);
+    let mut subdiag = Vec::with_capacity(n - 1);
     for i in 1..n {
+        let two_i_ab = 2.0 * (i - 1) as f64 + shifted_sum;
+        diag.push((beta - alpha) * ab / (two_i_ab * (two_i_ab + 2.0)));
         let b_i = if i == 1 {
-            let s = 2.0 + ab;
-            4.0 * (1.0 + alpha) * (1.0 + beta) / (s * s * (s + 1.0))
+            4.0 * (1.0 + alpha) * (1.0 + beta) / (two_i_ab * two_i_ab * (two_i_ab + 1.0))
         } else {
             let fi = i as f64;
-            let two_i_ab = 2.0 * fi + ab;
-            let num = 4.0 * fi * (fi + alpha) * (fi + beta) * (fi + ab);
+            let num = 4.0 * fi * (fi + alpha) * (fi + beta) * (fi - 2.0 + shifted_sum);
             let denom = two_i_ab * two_i_ab * (two_i_ab * two_i_ab - 1.0);
-            if denom.abs() <= 4.0 * f64::EPSILON {
-                let d2 = 2.0 * two_i_ab;
-                4.0 * fi * (fi + beta) * (2.0 * fi + 2.0 * alpha + beta) / (d2 * (d2 - 1.0))
-            } else {
-                num / denom
-            }
+            num / denom
         };
         if !b_i.is_finite() || b_i < 0.0 {
             return Err(MathError::Singular);
@@ -1051,11 +1015,7 @@ pub fn gauss_jacobi(n: usize, alpha: f64, beta: f64) -> Result<GaussianQuadratur
 /// matching `QuantLib::GaussChebyshevIntegration`.
 pub fn gauss_chebyshev(n: usize) -> GaussianQuadratureRule {
     if n == 0 {
-        return GaussianQuadratureRule {
-            nodes: Vec::new(),
-            weights: Vec::new(),
-            quantlib_weights: Vec::new(),
-        };
+        return GaussianQuadratureRule::empty();
     }
     let w = std::f64::consts::PI / n as f64;
     let mut nodes = Vec::with_capacity(n);
@@ -1077,11 +1037,7 @@ pub fn gauss_chebyshev(n: usize) -> GaussianQuadratureRule {
 /// matching `QuantLib::GaussChebyshev2ndIntegration`.
 pub fn gauss_chebyshev_second_kind(n: usize) -> GaussianQuadratureRule {
     if n == 0 {
-        return GaussianQuadratureRule {
-            nodes: Vec::new(),
-            weights: Vec::new(),
-            quantlib_weights: Vec::new(),
-        };
+        return GaussianQuadratureRule::empty();
     }
     let scale = std::f64::consts::PI / (n + 1) as f64;
     let mut nodes = Vec::with_capacity(n);
@@ -1131,7 +1087,19 @@ pub fn filon_integrate<T: Real, F: FnMut(f64) -> T>(
         }
 
         let n = intervals / 2;
-        let h = (b - a) / (2 * n) as f64;
+        let h = b.midpoint(-a) / n as f64;
+        if a + h == a || b - h == b {
+            return Err(MathError::MaxIterations);
+        }
+        let point = |i: usize| {
+            if i == n {
+                a.midpoint(b)
+            } else if i < n {
+                a + i as f64 * h
+            } else {
+                b - (intervals - i) as f64 * h
+            }
+        };
         let theta = omega * h;
         let theta2 = theta * theta;
 
@@ -1159,14 +1127,11 @@ pub fn filon_integrate<T: Real, F: FnMut(f64) -> T>(
             (alpha, beta, gamma)
         };
 
-        let mut v = Vec::with_capacity(2 * n + 1);
-        for idx in 0..=2 * n {
-            let x = a + idx as f64 * h;
-            let val = f(x);
-            if !val.all_lanes_finite() {
-                return Err(MathError::NonFiniteEvaluation);
-            }
-            v.push(val);
+        let mut v = Vec::new();
+        v.try_reserve_exact(intervals + 1)
+            .map_err(|_| MathError::MaxIterations)?;
+        for idx in 0..=intervals {
+            v.push(checked_value(f(point(idx)))?);
         }
 
         type ScalarFn = fn(f64) -> f64;
@@ -1175,19 +1140,16 @@ pub fn filon_integrate<T: Real, F: FnMut(f64) -> T>(
             FilonTrigKind::Sine => (f64::cos, f64::sin, -1.0),
         };
 
-        let x_end = a + (2 * n) as f64 * h;
         let mut c_2n_1 = T::zero();
-        let mut c_2n = v[0] * (0.5 * f2(omega * a)) - v[2 * n] * (0.5 * f2(omega * x_end));
+        let mut c_2n = v[0] * (0.5 * f2(omega * a)) - v[intervals] * (0.5 * f2(omega * b));
 
         for i in 1..=n {
-            let x_even = a + (2 * i) as f64 * h;
-            let x_odd = a + (2 * i - 1) as f64 * h;
-            c_2n += v[2 * i] * f2(omega * x_even);
-            c_2n_1 += v[2 * i - 1] * f2(omega * x_odd);
+            c_2n += v[2 * i] * f2(omega * point(2 * i));
+            c_2n_1 += v[2 * i - 1] * f2(omega * point(2 * i - 1));
         }
 
-        let boundary = (v[2 * n] * f1(omega * x_end) - v[0] * f1(omega * a)) * (alpha * sign_alpha);
-        Ok((boundary + c_2n * beta + c_2n_1 * gamma) * h)
+        let boundary = (v[intervals] * f1(omega * b) - v[0] * f1(omega * a)) * (alpha * sign_alpha);
+        checked_value((boundary + c_2n * beta + c_2n_1 * gamma) * h)
     })
 }
 
@@ -1212,7 +1174,8 @@ where
         if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
             return Err(MathError::NotBracketed);
         }
-        integrate_x(&mut |x| integrate_y(&mut |y| f(x, y), ay, by), ax, bx)
+        let mut inner = |x| checked_value(integrate_y(&mut |y| f(x, y), ay, by)?);
+        checked_value(integrate_x(&mut inner, ax, bx)?)
     })
 }
 
@@ -1285,17 +1248,31 @@ impl Default for AdaptiveRungeKuttaConfig {
     }
 }
 
+fn checked_derivative<T: Real>(
+    ode: &mut impl FnMut(f64, &[T]) -> Vec<T>,
+    t: f64,
+    y: &[T],
+) -> Result<Vec<T>, MathError> {
+    if !t.is_finite() || y.iter().any(|v| !v.all_lanes_finite()) {
+        return Err(MathError::NonFiniteEvaluation);
+    }
+    let dy = ode(t, y);
+    if dy.len() != y.len() || dy.iter().any(|v| !v.all_lanes_finite()) {
+        return Err(MathError::NonFiniteEvaluation);
+    }
+    Ok(dy)
+}
+
 fn rkck_step<T: Real, F: FnMut(f64, &[T]) -> Vec<T>>(
     y: &[T],
     dydx: &[T],
     x: f64,
-    h: f64,
+    x_next: f64,
     derivs: &mut F,
 ) -> Result<(Vec<T>, Vec<f64>), MathError> {
     const A2: f64 = 0.2;
     const A3: f64 = 0.3;
     const A4: f64 = 0.6;
-    const A5: f64 = 1.0;
     const A6: f64 = 0.875;
     const B21: f64 = 0.2;
     const B31: f64 = 3.0 / 40.0;
@@ -1323,45 +1300,34 @@ fn rkck_step<T: Real, F: FnMut(f64, &[T]) -> Vec<T>>(
     const DC6: f64 = C6 - 0.25;
 
     let n = y.len();
-    let check = |v: &[T]| -> Result<(), MathError> {
-        if v.len() != n || v.iter().any(|val| !val.all_lanes_finite()) {
-            Err(MathError::NonFiniteEvaluation)
-        } else {
-            Ok(())
-        }
-    };
+    let h = x_next - x;
 
     let mut ytemp = vec![T::zero(); n];
     for i in 0..n {
         ytemp[i] = y[i] + dydx[i] * (B21 * h);
     }
-    let ak2 = derivs(x + A2 * h, &ytemp);
-    check(&ak2)?;
+    let ak2 = checked_derivative(derivs, x + A2 * h, &ytemp)?;
 
     for i in 0..n {
         ytemp[i] = y[i] + (dydx[i] * B31 + ak2[i] * B32) * h;
     }
-    let ak3 = derivs(x + A3 * h, &ytemp);
-    check(&ak3)?;
+    let ak3 = checked_derivative(derivs, x + A3 * h, &ytemp)?;
 
     for i in 0..n {
         ytemp[i] = y[i] + (dydx[i] * B41 + ak2[i] * B42 + ak3[i] * B43) * h;
     }
-    let ak4 = derivs(x + A4 * h, &ytemp);
-    check(&ak4)?;
+    let ak4 = checked_derivative(derivs, x + A4 * h, &ytemp)?;
 
     for i in 0..n {
         ytemp[i] = y[i] + (dydx[i] * B51 + ak2[i] * B52 + ak3[i] * B53 + ak4[i] * B54) * h;
     }
-    let ak5 = derivs(x + A5 * h, &ytemp);
-    check(&ak5)?;
+    let ak5 = checked_derivative(derivs, x_next, &ytemp)?;
 
     for i in 0..n {
         ytemp[i] =
             y[i] + (dydx[i] * B61 + ak2[i] * B62 + ak3[i] * B63 + ak4[i] * B64 + ak5[i] * B65) * h;
     }
-    let ak6 = derivs(x + A6 * h, &ytemp);
-    check(&ak6)?;
+    let ak6 = checked_derivative(derivs, x + A6 * h, &ytemp)?;
 
     let mut yout = Vec::with_capacity(n);
     let mut yerr = Vec::with_capacity(n);
@@ -1375,7 +1341,9 @@ fn rkck_step<T: Real, F: FnMut(f64, &[T]) -> Vec<T>>(
                 + DC6 * ak6[i].val()),
         );
     }
-    check(&yout)?;
+    if yout.iter().any(|v| !v.all_lanes_finite()) {
+        return Err(MathError::NonFiniteEvaluation);
+    }
     Ok((yout, yerr))
 }
 
@@ -1418,65 +1386,54 @@ pub fn adaptive_runge_kutta<T: Real, F: FnMut(f64, &[T]) -> Vec<T>>(
 
         let n = y1.len();
         let mut y = y1.to_vec();
-        let mut y_scale = vec![0.0_f64; n];
         let mut x = x1;
-        let mut h = config.h1.abs() * if x1 <= x2 { 1.0 } else { -1.0 };
+        let mut h = config.h1.copysign(x2 - x1);
+        let (lo, hi) = (x1.min(x2), x1.max(x2));
 
         for _ in 0..config.max_steps {
-            let dydx = ode(x, &y);
-            if dydx.len() != n || dydx.iter().any(|v| !v.all_lanes_finite()) {
-                return Err(MathError::NonFiniteEvaluation);
-            }
-            for i in 0..n {
-                y_scale[i] = y[i].val().abs() + (dydx[i].val() * h).abs() + TINY;
-            }
-            if (x + h - x2) * (x + h - x1) > 0.0 {
-                h = x2 - x;
-            }
-
-            // Quality-controlled Cash-Karp step (rkqs).
-            let hnext;
+            let dydx = checked_derivative(&mut ode, x, &y)?;
             loop {
-                let (ytemp, yerr) = rkck_step(&y, &dydx, x, h, &mut ode)?;
+                // Use the same representable interval for all stages and error scaling.
+                let x_next = (x + h).clamp(lo, hi);
+                h = x_next - x;
+                if h == 0.0 || !h.is_finite() {
+                    return Err(MathError::MaxIterations);
+                }
+                let (ytemp, yerr) = rkck_step(&y, &dydx, x, x_next, &mut ode)?;
                 let mut errmax = 0.0_f64;
                 for i in 0..n {
-                    errmax = errmax.max((yerr[i] / y_scale[i]).abs());
+                    let scale = y[i].val().abs() + (dydx[i].val() * h).abs() + TINY;
+                    if !scale.is_finite() || !yerr[i].is_finite() {
+                        return Err(MathError::NonFiniteEvaluation);
+                    }
+                    errmax = errmax.max((yerr[i] / scale).abs());
                 }
                 errmax /= config.eps;
                 if !errmax.is_finite() {
                     return Err(MathError::NonFiniteEvaluation);
                 }
                 if errmax > 1.0 {
-                    let htemp1 = SAFETY * h * errmax.powf(PSHRINK);
-                    let htemp2 = 0.1 * h;
-                    h = if h >= 0.0 {
-                        htemp1.max(htemp2)
-                    } else {
-                        htemp1.min(htemp2)
-                    };
-                    let xnew = x + h;
-                    if xnew == x {
+                    h *= (SAFETY * errmax.powf(PSHRINK)).max(0.1);
+                    if h.abs() <= config.hmin || x + h == x_next {
                         return Err(MathError::MaxIterations);
                     }
-                } else {
-                    hnext = if errmax > ERRCON {
-                        SAFETY * h * errmax.powf(PGROW)
-                    } else {
-                        5.0 * h
-                    };
-                    x += h;
-                    y = ytemp;
-                    break;
+                    continue;
                 }
+                if x_next == x2 {
+                    return Ok(ytemp);
+                }
+                h = if errmax > ERRCON {
+                    SAFETY * h * errmax.powf(PGROW)
+                } else {
+                    5.0 * h
+                };
+                if h.abs() <= config.hmin {
+                    return Err(MathError::MaxIterations);
+                }
+                x = x_next;
+                y = ytemp;
+                break;
             }
-
-            if (x - x2) * (x2 - x1) >= 0.0 {
-                return Ok(y);
-            }
-            if hnext.abs() <= config.hmin {
-                return Err(MathError::MaxIterations);
-            }
-            h = hnext;
         }
 
         Err(MathError::MaxIterations)
@@ -1535,14 +1492,21 @@ pub fn fractional_adams_system<T: Real, F: FnMut(f64, &[T]) -> Vec<T>>(
         }
 
         let dim = y0.len();
+        let nodes = steps.checked_add(1).ok_or(MathError::MaxIterations)?;
         let dt = t_max / steps as f64;
+        if dt == 0.0 || (steps - 1) as f64 * dt >= t_max {
+            return Err(MathError::MaxIterations);
+        }
+        let mut y = Vec::new();
+        y.try_reserve_exact(nodes)
+            .map_err(|_| MathError::MaxIterations)?;
         let dt_alpha = dt.powf(alpha);
         let scale_pred = dt_alpha / libm::tgamma(alpha + 1.0);
         let scale_corr = dt_alpha / libm::tgamma(alpha + 2.0);
 
-        let mut alpha_powers = vec![0.0_f64; steps + 2];
-        let mut alpha_plus_one_powers = vec![0.0_f64; steps + 2];
-        for k in 0..=steps + 1 {
+        let mut alpha_powers = vec![0.0_f64; nodes + 1];
+        let mut alpha_plus_one_powers = vec![0.0_f64; nodes + 1];
+        for k in 0..=nodes {
             let kf = k as f64;
             alpha_powers[k] = kf.powf(alpha);
             alpha_plus_one_powers[k] = alpha_powers[k] * kf;
@@ -1556,17 +1520,16 @@ pub fn fractional_adams_system<T: Real, F: FnMut(f64, &[T]) -> Vec<T>>(
                 - 2.0 * alpha_plus_one_powers[k + 1];
         }
 
-        let mut y = Vec::with_capacity(steps + 1);
-        let mut f_hist = Vec::with_capacity(steps + 1);
+        let mut f_hist = Vec::with_capacity(nodes);
         y.push(y0.to_vec());
-        let f0 = ode(0.0, y0);
-        if f0.len() != dim || f0.iter().any(|v| !v.all_lanes_finite()) {
-            return Err(MathError::NonFiniteEvaluation);
-        }
-        f_hist.push(f0);
+        f_hist.push(checked_derivative(&mut ode, 0.0, y0)?);
 
         for n in 0..steps {
-            let t_next = (n + 1) as f64 * dt;
+            let t_next = if n + 1 == steps {
+                t_max
+            } else {
+                (n + 1) as f64 * dt
+            };
             let a0 = alpha_plus_one_powers[n] - (n as f64 - alpha) * alpha_powers[n + 1];
 
             let mut pred_sum = vec![T::zero(); dim];
@@ -1586,23 +1549,14 @@ pub fn fractional_adams_system<T: Real, F: FnMut(f64, &[T]) -> Vec<T>>(
             }
 
             let y_p: Vec<T> = (0..dim).map(|d| y0[d] + pred_sum[d] * scale_pred).collect();
-            let f_pred = ode(t_next, &y_p);
-            if f_pred.len() != dim || f_pred.iter().any(|v| !v.all_lanes_finite()) {
-                return Err(MathError::NonFiniteEvaluation);
-            }
+            let f_pred = checked_derivative(&mut ode, t_next, &y_p)?;
 
             let mut y_next = Vec::with_capacity(dim);
             for d in 0..dim {
                 corr_sum[d] += f_pred[d];
                 y_next.push(y0[d] + corr_sum[d] * scale_corr);
             }
-            let f_next = ode(t_next, &y_next);
-            if y_next.iter().any(|v| !v.all_lanes_finite())
-                || f_next.len() != dim
-                || f_next.iter().any(|v| !v.all_lanes_finite())
-            {
-                return Err(MathError::NonFiniteEvaluation);
-            }
+            let f_next = checked_derivative(&mut ode, t_next, &y_next)?;
             y.push(y_next);
             f_hist.push(f_next);
         }
@@ -1634,10 +1588,6 @@ pub fn riemann_liouville_integral<T: Real>(y: &[T], alpha: f64, dt: f64) -> Resu
             let wj = pow_a1[k + 1] + pow_a1[k - 1] - 2.0 * pow_a1[k];
             sum += yj * wj;
         }
-        let out = sum * (dt.powf(alpha) / gamma);
-        if !out.all_lanes_finite() {
-            return Err(MathError::NonFiniteEvaluation);
-        }
-        Ok(out)
+        checked_value(sum * (dt.powf(alpha) / gamma))
     })
 }

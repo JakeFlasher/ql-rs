@@ -4,7 +4,7 @@ use super::helpers::*;
 use crate::canvas::{BrailleCanvas, pad_visible, visible_width};
 use crate::live_metrics::{monotone_convex_clark_saccr_rvol_cartea_live_metric, range2, range3};
 use crate::prelude::*;
-use crate::workstation::{CONVERTIBLE_TRADE_ID, ChartCacheEntry, ScenarioFrameCacheEntry};
+use crate::workstation::{CONVERTIBLE_TRADE_ID, ChartCacheEntry};
 use crate::{
     ChartMode, DeskWorkstation, MarketSnapshot, ScenarioKind, TabId, WorkstationFrameData,
     render_sparkline,
@@ -2633,6 +2633,12 @@ impl DeskWorkstation {
             + pen.ohlson_juettner_implied_cost_of_equity
     }
 
+    fn record_npv(&mut self, npv: f64) -> (f64, String) {
+        let previous = self.npv_history.last().copied().unwrap_or(npv);
+        self.npv_history.push(npv);
+        (npv - previous, render_sparkline(&self.npv_history, 16))
+    }
+
     pub fn step_tick(&mut self) -> WorkstationFrameData {
         self.tick += 1;
         let market = self.scenario_market();
@@ -2640,27 +2646,24 @@ impl DeskWorkstation {
         let start = Instant::now();
         let summary = self.evaluate_scenario_portfolio(&market);
         let elapsed = start.elapsed().as_secs_f64() * 1e6;
-        // Keep the public DAG current even when reusing a cached scenario frame.
-        // Stressed scenarios are market-invariant across ticks.  Reuse the
-        // fully evaluated frame and only update presentation-time fields;
-        // Normal intentionally carries a tiny spot drift and therefore does
-        // not hit this whole-frame cache on every tick.
-        if let Some(cached) = self.scenario_frame_cache.iter().find(|entry| {
-            entry.scenario == self.scenario
-                && ql_portfolio::same_market_snapshot(&entry.market, &market)
-        }) {
-            let mut frame = cached.frame.clone();
-            let prev = self.npv_history.last().copied().unwrap_or(frame.total_npv);
-            self.last_summary = summary.clone();
+        // Normal simulations use the tick as their seed even when spot repeats.
+        let is_stress = self.scenario != ScenarioKind::Normal;
+        if is_stress
+            && let Some(cached) = self.scenario_frame_cache.iter().find(|entry| {
+                entry.scenario == self.scenario
+                    && ql_portfolio::same_market_snapshot(&entry.market, &market)
+            })
+        {
+            let mut frame = cached.clone();
             frame.tick = self.tick;
             frame.chart_mode = self.chart_mode;
             frame.eval_micros = elapsed;
-            frame.intraday_pnl = frame.total_npv - prev;
+            (frame.intraday_pnl, frame.npv_sparkline) = self.record_npv(frame.total_npv);
             frame.dag_recomputed_trades = summary.last_trade_recomputes;
             frame.dag_curves_rebuilt = summary.last_curve_recomputes > 0;
             frame.convertible_desk_snapshot = convertible_desk_snapshot.clone();
-            frame.convertible_snapshot = convertible_desk_snapshot.clone();
-            self.npv_history.push(frame.total_npv);
+            frame.convertible_snapshot = convertible_desk_snapshot;
+            self.last_summary = summary;
             self.refresh_chart(&frame);
             return frame;
         }
@@ -2987,13 +2990,6 @@ impl DeskWorkstation {
         ];
         let simm = compute_isda_simm_6_risk_classes(&class_margins);
         let adjusted_total_npv = summary.total_npv + cds_npv + inflation_npv;
-        let prev = self
-            .npv_history
-            .last()
-            .copied()
-            .unwrap_or(adjusted_total_npv);
-        self.npv_history.push(adjusted_total_npv);
-        self.last_summary = summary.clone();
         let rate = active_curves.curves[0].zero_rate(1.0).val();
         let eq_vega = {
             let params = HestonParams {
@@ -3354,6 +3350,8 @@ impl DeskWorkstation {
                     sabr_atm + sabr_vega.iter().sum::<f64>()
                 })
                 .unwrap_or(0.20);
+        // A stressed market has the same draws on its first visit and after cache eviction.
+        let seed = if is_stress { 1 } else { self.tick as u64 };
         let rough_metric = rbergomi_hybrid_mc_price(
             market.eq_spot,
             100.0,
@@ -3369,7 +3367,7 @@ impl DeskWorkstation {
             8,
             64,
             true,
-            self.tick as u64,
+            seed,
         )
         .val()
             + price_worst_of_autocallable(
@@ -3393,7 +3391,7 @@ impl DeskWorkstation {
                     smooth_min_temp: 0.01,
                 },
                 32,
-                self.tick as u64 + 17,
+                seed + 17,
             )
             .unwrap_or(0.0);
         let execution_metric = obizhaeva_wang_execution(&ObizhaevaWangSpec {
@@ -4548,6 +4546,7 @@ impl DeskWorkstation {
                 }
             };
         }
+        let (intraday_pnl, npv_sparkline) = self.record_npv(adjusted_total_npv);
         let frame = crate::tabs::for_each_tab!(
             build_workstation_frame,
             eval,
@@ -4555,13 +4554,14 @@ impl DeskWorkstation {
                 tick: self.tick,
                 scenario: self.scenario,
                 chart_mode: self.chart_mode,
-                market: market.clone(),
+                market,
                 eval_micros: elapsed,
                 dag_recomputed_trades: summary.last_trade_recomputes,
                 dag_total_trades: self.trades.len(),
                 dag_curves_rebuilt: summary.last_curve_recomputes > 0,
                 total_npv: adjusted_total_npv,
-                intraday_pnl: adjusted_total_npv - prev,
+                intraday_pnl,
+                npv_sparkline,
                 eq_delta: summary.total_eq_delta,
                 eq_vega,
                 fx_spot_delta: fx_delta,
@@ -4599,15 +4599,14 @@ impl DeskWorkstation {
                 convertible_snapshot: convertible_desk_snapshot,
             }
         );
+        self.last_summary = summary;
         self.refresh_chart(&frame);
-        if self.scenario_frame_cache.len() >= 16 {
-            self.scenario_frame_cache.remove(0);
+        if is_stress {
+            if self.scenario_frame_cache.len() >= 16 {
+                self.scenario_frame_cache.remove(0);
+            }
+            self.scenario_frame_cache.push(frame.clone());
         }
-        self.scenario_frame_cache.push(ScenarioFrameCacheEntry {
-            scenario: self.scenario,
-            market,
-            frame: frame.clone(),
-        });
         frame
     }
 
@@ -4791,8 +4790,7 @@ impl DeskWorkstation {
         left_top.push("1. BOOK SUMMARY, XVA & ISDA SIMM".to_string());
         left_top.push(format!(
             "Total NPV: {:>14.2} {}",
-            frame.total_npv,
-            render_sparkline(&self.npv_history, 16)
+            frame.total_npv, frame.npv_sparkline
         ));
         left_top.push(format!("Intraday PnL: {:>11.2}", frame.intraday_pnl));
         left_top.push(format!(

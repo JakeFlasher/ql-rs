@@ -1,10 +1,13 @@
 use super::macros_and_helpers::{config, date};
-use crate::harness::{ComparisonRow, def_ordered_forwarders, patch_row_parity, run_comparison};
+use crate::harness::{
+    ComparisonRow, checked_max_error, def_ordered_forwarders, max_abs_diff, patch_row_parity,
+    run_comparison, zero_sample_row,
+};
 use crate::suites::ccb_suite::{
-    WCI_NAMES, default_exposure_margin_config, fit_patched_surface_const90, resolve_zero_coupon_cb,
-    wci_credit_drivers, wci_early_ascot_settlement, wci_factors, wci_flat_market,
-    wci_greek_requests, wci_im_models, wci_margin_configs, wci_scenarios, wci_step_downs,
-    wci_times, wci_xva_configs,
+    WCI_NAMES, default_exposure_margin_config, empty_grid_row, fit_patched_surface_const90,
+    resolve_zero_coupon_cb, wci_credit_drivers, wci_early_ascot_settlement, wci_factors,
+    wci_flat_market, wci_greek_requests, wci_im_models, wci_margin_configs, wci_scenarios,
+    wci_step_downs, wci_times, wci_xva_configs,
 };
 use ql_ad::Dual2;
 
@@ -99,6 +102,13 @@ pub fn ccb_afv_benchmark_inputs() -> (ccb::ResolvedConvertibleBond, ccb::Convert
 }
 
 pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
+    let id = "151_ccb_afv_ift_risk";
+    let desc = "AFV PDE price/delta/gamma/vega/rho/credit: finite-difference repricings vs single-pass IFT";
+    let timing = config(scale);
+    let tol = 1e-3;
+    if timing.samples == 0 {
+        return zero_sample_row(id, desc, tol);
+    }
     let (contract, market) = ccb_afv_benchmark_inputs();
     let pde_config = ccb::AfvPdeConfig {
         spot_nodes: 121,
@@ -208,7 +218,6 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
             greeks.gamma,
         ]
     };
-    let tolerance = 1e-3;
     let mut max_component_diff: f64 = 0.0;
     for ((name, fd), ift) in [
         "price",
@@ -231,22 +240,20 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
         max_component_diff = max_component_diff.max(difference);
     }
     let mut row = run_comparison(
-        "151_ccb_afv_ift_risk",
-        "AFV PDE price/delta/gamma/vega/rho/credit: finite-difference repricings vs single-pass IFT",
-        config(scale),
-        tolerance,
+        id,
+        desc,
+        timing,
+        tol,
         || baseline().iter().sum(),
         || sota().iter().sum(),
     );
     // Do not let cancellation in the timed checksum hide a mismatched Greek.
-    row.max_abs_diff = row.max_abs_diff.max(max_component_diff);
+    patch_row_parity(&mut row, max_component_diff);
     assert!(
         row.max_abs_diff < 1e-4,
         "AFV aggregate parity exceeded strict threshold: {:.3e}",
         row.max_abs_diff
     );
-    row.parity_diff = row.max_abs_diff;
-    row.parity_ok = row.max_abs_diff.is_finite() && row.max_abs_diff <= row.parity_tol;
     let report = ccb::evaluate_afv_ift_cb_risk(&contract, &market, &pde_config, None, &diagnostics)
         .expect("AFV IFT benchmark report");
     let hazard_fd = baseline()[4];
@@ -265,6 +272,13 @@ pub fn benchmark_ccb_afv_ift_risk(scale: usize) -> ComparisonRow {
 /// Cached resolved-CB scenario-grid benchmark.  Every component is compared
 /// before the timed checksum so a cancellation cannot hide a cache mismatch.
 pub fn benchmark_ccb_resolved_scenario_cache(scale: usize) -> ComparisonRow {
+    let id = "152_ccb_resolved_scenario_cache";
+    let desc = "resolved-CB spot/hazard scenario grid: uncached vs CbValuationCache";
+    let timing = config(scale);
+    let tol = 1e-10;
+    if timing.samples == 0 {
+        return zero_sample_row(id, desc, tol);
+    }
     let (contract, market) = ccb_afv_benchmark_inputs();
     let request = ccb::CbPricingRequest {
         model: ccb::CbModel::AfvPde(ccb::AfvPdeConfig {
@@ -349,15 +363,7 @@ pub fn benchmark_ccb_resolved_scenario_cache(scale: usize) -> ComparisonRow {
             })
             .sum::<f64>()
     };
-    let tolerance = 1e-10;
-    run_comparison(
-        "152_ccb_resolved_scenario_cache",
-        "resolved-CB spot/hazard scenario grid: uncached vs CbValuationCache",
-        config(scale),
-        tolerance,
-        direct,
-        cached,
-    )
+    run_comparison(id, desc, timing, tol, direct, cached)
 }
 
 /// Cold conditional price interpolation, not a statistical convergence claim.
@@ -368,6 +374,13 @@ pub fn benchmark_ccb_hybrid_chebyshev_surrogate(scale: usize) -> ComparisonRow {
     const EPS: f64 = 1e-2;
     const DEGREE: usize = 2;
     const GRID_SIDE: usize = 7;
+    let id = "153_ccb_hybrid_chebyshev_surrogate";
+    let desc =
+        "conditional 3-factor HwHazard AMC grid: direct re-simulation vs Chebyshev slice fit+query";
+    let timing = config(scale);
+    if timing.samples == 0 {
+        return zero_sample_row(id, desc, EPS);
+    }
     let (template, mut market) = ccb_afv_benchmark_inputs();
     let today = market.valuation_date;
     let maturity = today.add_days(730);
@@ -522,12 +535,12 @@ pub fn benchmark_ccb_hybrid_chebyshev_surrogate(scale: usize) -> ComparisonRow {
             .expect("conditional slice query")
     };
     let bank = build();
-    let max_held_out = bank
-        .iter()
-        .map(|slice| slice.max_held_out_abs_error)
-        .fold(0.0, f64::max);
+    let max_held_out = checked_max_error(
+        "conditional held-out",
+        bank.iter().map(|slice| slice.max_held_out_abs_error),
+    );
     assert!(
-        max_held_out.is_finite() && max_held_out <= EPS,
+        max_held_out <= EPS,
         "conditional held-out parity: {max_held_out:.6e}"
     );
     let mut max_error = 0.0_f64;
@@ -577,14 +590,7 @@ pub fn benchmark_ccb_hybrid_chebyshev_surrogate(scale: usize) -> ComparisonRow {
             .sum::<f64>()
             / n
     };
-    let mut row = run_comparison(
-        "153_ccb_hybrid_chebyshev_surrogate",
-        "conditional 3-factor HwHazard AMC grid: direct re-simulation vs Chebyshev slice fit+query",
-        config(scale),
-        EPS,
-        baseline,
-        cold,
-    );
+    let mut row = run_comparison(id, desc, timing, EPS, baseline, cold);
     patch_row_parity(&mut row, max_error);
     assert!(row.parity_ok);
     row
@@ -592,6 +598,13 @@ pub fn benchmark_ccb_hybrid_chebyshev_surrogate(scale: usize) -> ComparisonRow {
 
 pub fn benchmark_ccb_panel_ift_calibration(scale: usize) -> ComparisonRow {
     use ccb::{CbCalibrationHessian, CbPanelJacobian, QuoteConvention};
+    let id = "154_ccb_panel_ift_calibration";
+    let desc = "joint CB panel (dirty/clean/yield/OAS): finite-difference vs analytic 9-lane AFV IFT Jacobian";
+    let timing = config(scale);
+    let tol = 1e-6;
+    if timing.samples == 0 {
+        return zero_sample_row(id, desc, tol);
+    }
     let (contract, market) = ccb_afv_benchmark_inputs();
     let mut markets = [market.clone(), market];
     markets[0].spot = 8.5;
@@ -674,17 +687,23 @@ pub fn benchmark_ccb_panel_ift_calibration(scale: usize) -> ComparisonRow {
         fd.converged && ad.converged,
         "panel convergence: FD={fd:?}, IFT={ad:?}"
     );
-    let mut max_error = (fd.oas_shift - ad.oas_shift)
-        .abs()
-        .max((fd.volatility_shift - ad.volatility_shift).abs());
-    for (a, b) in fd
-        .standardized_residuals
-        .iter()
-        .zip(&ad.standardized_residuals)
-        .chain(fd.repriced_quotes.iter().zip(&ad.repriced_quotes))
-    {
-        max_error = max_error.max((a - b).abs());
-    }
+    assert_eq!(fd.standardized_residuals.len(), rows.len());
+    assert_eq!(fd.repriced_quotes.len(), rows.len());
+    let max_error = max_abs_diff(
+        "panel parameters",
+        &[fd.oas_shift, fd.volatility_shift],
+        &[ad.oas_shift, ad.volatility_shift],
+    )
+    .max(max_abs_diff(
+        "panel residuals",
+        &fd.standardized_residuals,
+        &ad.standardized_residuals,
+    ))
+    .max(max_abs_diff(
+        "panel quotes",
+        &fd.repriced_quotes,
+        &ad.repriced_quotes,
+    ));
     assert!(
         max_error <= 1e-6,
         "panel parameter/residual parity: {max_error:.3e}"
@@ -714,10 +733,10 @@ pub fn benchmark_ccb_panel_ift_calibration(scale: usize) -> ComparisonRow {
         r.oas_shift + r.volatility_shift + r.standardized_residuals.iter().sum::<f64>()
     };
     let mut row = run_comparison(
-        "154_ccb_panel_ift_calibration",
-        "joint CB panel (dirty/clean/yield/OAS): finite-difference vs analytic 9-lane AFV IFT Jacobian",
-        config(scale),
-        1e-6,
+        id,
+        desc,
+        timing,
+        tol,
         || checksum(baseline()),
         || checksum(optimized()),
     );
@@ -729,6 +748,13 @@ pub fn benchmark_ccb_panel_ift_calibration(scale: usize) -> ComparisonRow {
 /// the exercise policy are prepared once, outside both timed closures.
 pub fn benchmark_ccb_netting_set_surface_xva(scale: usize) -> ComparisonRow {
     use ql_portfolio::*;
+    let id = "155_ccb_netting_set_surface_xva";
+    let desc = "four signed CBs/shared CSA: conditional AMC vs pre-fitted value-only surfaces (warm states/policy)";
+    let timing = config(scale);
+    if timing.samples == 0 {
+        // The cash tolerance requires a measured interpolation error.
+        return zero_sample_row(id, desc, f64::NAN);
+    }
     let (base, market) = ccb_afv_benchmark_inputs();
     let amc = ccb::LsmcConfig {
         num_paths: 2048,
@@ -907,15 +933,15 @@ pub fn benchmark_ccb_netting_set_surface_xva(scale: usize) -> ComparisonRow {
     // Four-sigma cash-loss sampling envelope for 256 inner paths, plus the
     // measured tensor interpolation error. Credit/funding tolerances carry
     // that cash error through their integrated loss/spread coefficients.
-    let interpolation = surfaces
-        .iter()
-        .flat_map(|s| s.slices())
-        .map(|s| {
-            s.value
-                .max_held_out_abs_error
-                .max(s.floor.max_held_out_abs_error)
-        })
-        .fold(0.0_f64, f64::max);
+    let interpolation = checked_max_error(
+        "surface interpolation",
+        surfaces.iter().flat_map(|s| s.slices()).flat_map(|s| {
+            [
+                s.value.max_held_out_abs_error,
+                s.floor.max_held_out_abs_error,
+            ]
+        }),
+    );
     let total_notional = faces.iter().map(|n| n.abs()).sum::<f64>();
     let cash_tolerance =
         4.0 * 0.6 * total_notional * (0.08 * times[2] / 256.0).sqrt() + interpolation * 4.0;
@@ -924,40 +950,41 @@ pub fn benchmark_ccb_netting_set_surface_xva(scale: usize) -> ComparisonRow {
     let funding_tolerance = cash_tolerance * 0.015 * times[2];
     let mut normalized_error = 0.0_f64;
     let mut max_notional_error = 0.0_f64;
-    let mut compare = |a: f64, b: f64, tolerance: f64| {
-        assert!(a.is_finite() && b.is_finite());
-        normalized_error = normalized_error.max((a - b).abs() / tolerance.max(1e-10));
-        max_notional_error = max_notional_error.max((a - b).abs() / total_notional);
+    let mut check_error = |error: f64, tolerance: f64| {
+        assert!(error.is_finite());
+        normalized_error = normalized_error.max(error / tolerance.max(1e-10));
+        max_notional_error = max_notional_error.max(error / total_notional);
     };
-    for (a, b) in reference
-        .expected_exposure
-        .iter()
-        .zip(&fast.expected_exposure)
-        .chain(
-            reference
-                .expected_negative_exposure
-                .iter()
-                .zip(&fast.expected_negative_exposure),
-        )
-        .chain(reference.pfe_95.iter().zip(&fast.pfe_95))
-    {
-        compare(*a, *b, cash_tolerance);
-    }
-    compare(reference.cva, fast.cva, cva_tolerance);
-    compare(reference.dva, fast.dva, dva_tolerance);
-    compare(reference.standalone_cva, fast.standalone_cva, cva_tolerance);
-    compare(
-        reference.uncollateralized_netting_cva,
-        fast.uncollateralized_netting_cva,
-        cva_tolerance,
-    );
-    for (a, b) in [
-        (reference.fca, fast.fca),
-        (reference.fba, fast.fba),
-        (reference.im_funding_cost, fast.im_funding_cost),
-        (reference.fva, fast.fva),
+    for (label, a, b) in [
+        ("EE", &reference.expected_exposure, &fast.expected_exposure),
+        (
+            "ENE",
+            &reference.expected_negative_exposure,
+            &fast.expected_negative_exposure,
+        ),
+        ("PFE", &reference.pfe_95, &fast.pfe_95),
     ] {
-        compare(a, b, funding_tolerance);
+        check_error(max_abs_diff(label, a, b), cash_tolerance);
+    }
+    for (a, b, tolerance) in [
+        (reference.cva, fast.cva, cva_tolerance),
+        (reference.dva, fast.dva, dva_tolerance),
+        (reference.standalone_cva, fast.standalone_cva, cva_tolerance),
+        (
+            reference.uncollateralized_netting_cva,
+            fast.uncollateralized_netting_cva,
+            cva_tolerance,
+        ),
+        (reference.fca, fast.fca, funding_tolerance),
+        (reference.fba, fast.fba, funding_tolerance),
+        (
+            reference.im_funding_cost,
+            fast.im_funding_cost,
+            funding_tolerance,
+        ),
+        (reference.fva, fast.fva, funding_tolerance),
+    ] {
+        check_error((a - b).abs(), tolerance);
     }
     assert!(
         normalized_error <= 1.0,
@@ -968,9 +995,9 @@ pub fn benchmark_ccb_netting_set_surface_xva(scale: usize) -> ComparisonRow {
         fast.surface_queries, reference.conditional_amc_calls, fast.out_of_domain_count
     );
     let mut row = run_comparison(
-        "155_ccb_netting_set_surface_xva",
-        "four signed CBs/shared CSA: conditional AMC vs pre-fitted value-only surfaces (warm states/policy)",
-        config(scale),
+        id,
+        desc,
+        timing,
         cash_tolerance / total_notional,
         || direct().cva / total_notional,
         || surface().cva / total_notional,
@@ -982,6 +1009,13 @@ pub fn benchmark_ccb_netting_set_surface_xva(scale: usize) -> ComparisonRow {
 /// Warm, frozen-unit-claim CSA allocation. Fits/calibration/outer sampling are excluded on both sides.
 pub fn benchmark_ccb_netting_set_xva_greeks_and_allocation(scale: usize) -> ComparisonRow {
     use ql_portfolio::*;
+    let id = "156_ccb_netting_set_xva_greeks_and_allocation";
+    let desc = "16 signed claims/4 issuers: warm cached-unit FD vs branch-exact CSA marginal/Euler (conditional, frozen actions)";
+    let timing = config(scale);
+    let tol = 1e-7;
+    if timing.samples == 0 {
+        return zero_sample_row(id, desc, tol);
+    }
     let start = std::time::Instant::now();
     let (base, market) = ccb_afv_benchmark_inputs();
     let amc = ccb::LsmcConfig {
@@ -1177,14 +1211,11 @@ pub fn benchmark_ccb_netting_set_xva_greeks_and_allocation(scale: usize) -> Comp
         for (i, (a, b)) in fast.allocations.iter().zip(&reference).enumerate() {
             assert_eq!(a.trade_id, ids[i]);
             assert_eq!(a.signed_face_notional, faces[i]);
-            for (a, b) in a
-                .marginal_per_face
-                .components()
-                .into_iter()
-                .zip(b.components())
-            {
-                max_error = max_error.max((a - b).abs());
-            }
+            max_error = max_error.max(max_abs_diff(
+                "XVA marginals",
+                &b.components(),
+                &a.marginal_per_face.components(),
+            ));
         }
     }
     for k in 0..6 {
@@ -1477,10 +1508,10 @@ pub fn benchmark_ccb_netting_set_xva_greeks_and_allocation(scale: usize) -> Comp
         fast.base.surface_queries, fast.work.direct_fallback_calls, fast.work.out_of_domain_queries
     );
     let mut row = run_comparison(
-        "156_ccb_netting_set_xva_greeks_and_allocation",
-        "16 signed claims/4 issuers: warm cached-unit FD vs branch-exact CSA marginal/Euler (conditional, frozen actions)",
-        config(scale),
-        1e-7,
+        id,
+        desc,
+        timing,
+        tol,
         || baseline(0.001).iter().map(|x| x.cva).sum(),
         || {
             optimized()
@@ -1498,7 +1529,13 @@ pub fn benchmark_ccb_netting_set_xva_greeks_and_allocation(scale: usize) -> Comp
 /// Cold/strong-FD preparation is separate from the candidate-only aggregate replay.
 pub fn benchmark_ccb_dynamic_im_mva_and_incremental_xva(scale: usize) -> ComparisonRow {
     use ql_portfolio::*;
+    let id = "157_ccb_dynamic_im_mva_and_incremental_xva";
+    let desc = "Shared-factor CB/ASCOT sensitivity-IM proxy: cold full-book scalar-state FD versus fused jets/candidate aggregate replay (strong cached-state FD checked separately)";
     let timing = config(scale);
+    let tol = 1e-8;
+    if timing.samples == 0 {
+        return zero_sample_row(id, desc, tol);
+    }
     let smoke = timing.samples == 1 && timing.warmup_iters == 0;
     let paths = if smoke { 64 } else { 1024 };
     let start = std::time::Instant::now();
@@ -1765,21 +1802,22 @@ pub fn benchmark_ccb_dynamic_im_mva_and_incremental_xva(scale: usize) -> Compari
     let mut max_error: f64 = 0.0;
     for h in [0.5, 1.0, 2.0] {
         let fd = strong(fd_steps.map(|step| h * step));
-        for (a, b) in fd
-            .incremental
-            .components()
-            .into_iter()
-            .zip(fast.incremental.components())
-        {
-            max_error = max_error.max((a - b).abs() / a.abs().max(b.abs()).max(1.0));
-        }
-        for (a, b) in fd
-            .expected_posted_im_change
+        assert_eq!(
+            fd.expected_posted_im_change.len(),
+            fast.expected_posted_im_change.len()
+        );
+        let fd_components = fd.incremental.components();
+        let fast_components = fast.incremental.components();
+        let errors = fd_components
             .iter()
-            .zip(&fast.expected_posted_im_change)
-        {
-            max_error = max_error.max((a - b).abs() / a.abs().max(b.abs()).max(1.0));
-        }
+            .chain(&fd.expected_posted_im_change)
+            .zip(
+                fast_components
+                    .iter()
+                    .chain(&fast.expected_posted_im_change),
+            )
+            .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0));
+        max_error = max_error.max(checked_max_error("incremental XVA and IM", errors));
     }
     for n in [4, 16, 64] {
         let trades = make_trades(n);
@@ -1811,6 +1849,7 @@ pub fn benchmark_ccb_dynamic_im_mva_and_incremental_xva(scale: usize) -> Compari
             .into_iter()
             .zip(r.values().components())
         {
+            assert!(a.is_finite() && b.is_finite());
             assert!((a - b).abs() <= 1e-10 * a.abs().max(b.abs()).max(1.0));
         }
         for (change, base, full) in [
@@ -1840,7 +1879,10 @@ pub fn benchmark_ccb_dynamic_im_mva_and_incremental_xva(scale: usize) -> Compari
                 &r.xva_risk.base.expected_negative_exposure,
             ),
         ] {
+            assert_eq!(change.len(), base.len());
+            assert_eq!(change.len(), full.len());
             for ((delta, base), full) in change.iter().zip(base).zip(full) {
+                assert!(delta.is_finite() && base.is_finite() && full.is_finite());
                 assert!((base + delta - full).abs() <= 1e-10 * full.abs().max(base.abs()).max(1.0));
             }
         }
@@ -1852,10 +1894,10 @@ pub fn benchmark_ccb_dynamic_im_mva_and_incremental_xva(scale: usize) -> Compari
     );
     assert!(reference.work.scalar_queries > fast.work.scalar_queries);
     let mut row = run_comparison(
-        "157_ccb_dynamic_im_mva_and_incremental_xva",
-        "Shared-factor CB/ASCOT sensitivity-IM proxy: cold full-book scalar-state FD versus fused jets/candidate aggregate replay (strong cached-state FD checked separately)",
+        id,
+        desc,
         timing,
-        1e-8,
+        tol,
         || cold().incremental.total_cost(),
         || optimized().incremental.total_cost(),
     );
@@ -1881,7 +1923,13 @@ pub fn benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing_ordered(
 ) -> ComparisonRow {
     use ql_portfolio::*;
     use std::hint::black_box;
+    let id = "158_ccb_batch_predeal_xva_greeks_and_hedge_sizing";
+    let desc = "Matched warm sequential analytic route preparation + exhaustive sizing versus shared-universe batch + bounded-grid sizing";
     let timing = config(scale);
+    let tol = 1e-10;
+    if timing.samples == 0 {
+        return empty_grid_row(id, desc, tol);
+    }
     let smoke = timing.samples == 1 && timing.warmup_iters == 0;
     let paths = if smoke { 32 } else { 512 };
     let incumbents = if smoke { 4 } else { 16 };
@@ -2359,10 +2407,10 @@ pub fn benchmark_ccb_batch_predeal_xva_greeks_and_hedge_sizing_ordered(
         "158 K=3 Q=4 paths={paths} incumbents/set={incumbents}, 9 hedge lots: preparation={prep_time:?}; all route/component/status/profile/Greek/novation/hedge vectors checked; candidate jets shared once, no incumbent queries/new paths. Analytic coefficient responses of a manufactured frozen-action map, not a hybrid fit accuracy claim."
     );
     let mut row = crate::harness::run_comparison_ordered(
-        "158_ccb_batch_predeal_xva_greeks_and_hedge_sizing",
-        "Matched warm sequential analytic route preparation + exhaustive sizing versus shared-universe batch + bounded-grid sizing",
+        id,
+        desc,
         timing,
-        1e-10,
+        tol,
         reversed,
         || {
             let r = sequential();
@@ -2394,7 +2442,13 @@ pub fn benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva_ordered(
 ) -> ComparisonRow {
     use ql_portfolio::*;
     use std::hint::black_box;
+    let id = "159_ccb_third_order_im_gamma_and_downgrade_csa_xva";
+    let desc = "Matched warm 8-scene complete compression replay versus cached legal-set replay; third jets prepared equally, 32/512 paths";
     let timing = config(scale);
+    let tol = 1e-10;
+    if timing.samples == 0 {
+        return empty_grid_row(id, desc, tol);
+    }
     let smoke = timing.samples == 1 && timing.warmup_iters == 0;
     let paths = if smoke { 32 } else { 512 };
     let count = if smoke { 4 } else { 16 };
@@ -2762,10 +2816,10 @@ pub fn benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva_ordered(
         choices.pow(3)
     );
     let mut row = crate::harness::run_comparison_ordered(
-        "159_ccb_third_order_im_gamma_and_downgrade_csa_xva",
-        "Matched warm 8-scene complete compression replay versus cached legal-set replay; third jets prepared equally, 32/512 paths",
+        id,
+        desc,
         timing,
-        1e-10,
+        tol,
         reversed,
         || {
             let r = brute();
@@ -2781,10 +2835,7 @@ pub fn benchmark_ccb_third_order_im_gamma_and_downgrade_csa_xva_ordered(
         },
     );
     row.category = "8".into();
-    row.max_abs_diff = full_vector_difference;
-    row.parity_diff = full_vector_difference;
-    row.parity_ok = full_vector_difference <= 1e-10;
-    row.parity_tol = 1e-10;
+    patch_row_parity(&mut row, full_vector_difference);
     eprintln!(
         "159 matched warm speedup {:.3}x; baseline {:.0} ns, optimized {:.0} ns",
         row.speedup, row.baseline_median_ns, row.sota_median_ns

@@ -785,20 +785,7 @@ impl IntervalPrincipal {
             {
                 continue;
             }
-            if let Some(fraction) = contract
-                .spec
-                .spec
-                .corporate_actions
-                .iter()
-                .find_map(|action| match action {
-                    CorporateAction::PartialRedemption {
-                        fraction,
-                        source_id,
-                        ..
-                    } if *source_id == event.source_id => Some(*fraction),
-                    _ => None,
-                })
-            {
+            if let Some(fraction) = contract.partial_redemption_fraction(event) {
                 redemptions.push((
                     (event.date - contract.valuation_date) as f64 / 365.0,
                     fraction,

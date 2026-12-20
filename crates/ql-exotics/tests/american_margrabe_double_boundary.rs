@@ -20,7 +20,7 @@ use ql_exotics::{
     price_american_margrabe, price_american_margrabe_double_boundary_report,
     price_american_margrabe_double_boundary_report_qd_plus,
     price_american_margrabe_double_boundary_report_with_scheme, price_american_margrabe_with_model,
-    price_qd_fp_american,
+    price_qd_fp_american, price_qd_plus_american,
 };
 use ql_vol::black_scholes_price;
 
@@ -750,6 +750,123 @@ fn double_boundary_margrabe_homogeneity_euler_and_put_call_symmetry() {
 }
 
 #[test]
+fn qd_plus_tiny_lower_boundary_preserves_volatility_derivatives() {
+    fn price<T: Real>(vol: T) -> T {
+        let put = QdAmericanSpec {
+            option_type: OptionType::Put,
+            spot: T::one(),
+            strike: T::one(),
+            rate: T::from_f64(-1e-14),
+            div_yield: T::from_f64(-0.05),
+            vol,
+            expiry: T::one(),
+        };
+        price_qd_plus_american(&put, QdPlusConfig::default())
+            .unwrap()
+            .price
+    }
+    let (v, h) = (0.2, 1e-4);
+    let (lo, mid, hi) = (price(v - h), price(v), price(v + h));
+    let ad = price(Dual2::<1>::variable(v, 0));
+    assert!((ad.val - mid).abs() < 1e-12);
+    assert!((ad.d1[0] - (hi - lo) / (2. * h)).abs() < 1e-6);
+    assert!((ad.d2[0][0] - (hi - 2. * mid + lo) / (h * h)).abs() < 1e-4);
+}
+
+#[test]
+fn narrow_negative_rate_exercise_band_has_an_interior_solver_guess() {
+    let put = QdAmericanSpec {
+        option_type: OptionType::Put,
+        spot: 1.,
+        strike: 1.,
+        rate: -0.05,
+        div_yield: -0.05 - 1e-10,
+        vol: 1e-6,
+        expiry: 1.,
+    };
+    let result = price_qd_fp_american(&put, QdFpScheme::Accurate, QdFpEquation::Auto).unwrap();
+    let horizon = result.boundary.critical_horizon().unwrap();
+    assert!(0. < horizon && horizon < put.expiry);
+    // At equal negative rate and yield, the European put dominates immediate
+    // exercise. Raising the yield to the rate therefore gives an upper bound.
+    let upper = black_scholes_price(1., 1., put.vol, 1., put.rate, put.rate, false);
+    assert!(result.european_price <= result.price && result.price <= upper + 1e-13);
+}
+
+#[test]
+fn near_comonotonic_margrabe_keeps_time_value_and_correlation_greeks() {
+    let c = Dual2::<1>::from_value;
+    let gap = f64::EPSILON;
+    let spec = AmericanMargrabeSpec {
+        spot1: c(100.),
+        spot2: c(100.),
+        quantity1: c(1e9),
+        quantity2: c(1e9),
+        div_yield1: c(0.),
+        div_yield2: c(0.),
+        rate: c(0.05),
+        vol1: c(0.2),
+        vol2: c(0.2),
+        correlation: Dual2::variable(1. - gap, 0),
+        expiry: c(1.),
+    };
+    // At zero yields early exercise has no premium. The next ATM Black
+    // series term is smaller than roundoff at this composite volatility.
+    let sigma = 0.2 * (2. * gap).sqrt();
+    let expected = 1e11 * sigma / std::f64::consts::TAU.sqrt();
+    for model in [
+        AmericanMargrabeModel::QuantLibBjerksundStensland,
+        AmericanMargrabeModel::BjerksundStensland2002,
+        AmericanMargrabeModel::QdFp,
+        AmericanMargrabeModel::QdPlus,
+    ] {
+        let px = price_american_margrabe_with_model(&spec, model).unwrap();
+        assert!((px.val / expected - 1.).abs() < 1e-12, "{model:?}: {px:?}");
+        assert!((px.d1[0] * (2. * gap) / expected + 1.).abs() < 1e-12);
+        assert!((px.d2[0][0] * (4. * gap * gap) / expected + 1.).abs() < 1e-12);
+    }
+
+    let double = AmericanMargrabeSpec {
+        div_yield1: c(-0.02),
+        div_yield2: c(-0.05),
+        ..spec
+    };
+    for expiry in [c(0.), c(1.)] {
+        let report = price_american_margrabe_double_boundary_report(&AmericanMargrabeSpec {
+            expiry,
+            ..double
+        })
+        .unwrap();
+        assert!((report.composite_vol.val / sigma - 1.).abs() < 1e-12);
+    }
+
+    let near_equal = AmericanMargrabeSpec {
+        div_yield1: c(-0.05),
+        div_yield2: c(-0.05 - 1e-13),
+        ..spec
+    };
+    let report = price_american_margrabe_double_boundary_report(&near_equal).unwrap();
+    assert!(report.european_price.val > 0. && report.price.val >= report.european_price.val);
+    let invalid = QdPlusConfig {
+        interpolation_points: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        price_american_margrabe_double_boundary_report_qd_plus(&near_equal, invalid),
+        Err(PartialLookbackMargrabeError::InvalidInput(_))
+    ));
+
+    let positive = AmericanMargrabeSpec {
+        div_yield1: c(0.02),
+        div_yield2: c(0.05),
+        ..spec
+    };
+    let price = price_american_margrabe_with_model(&positive, AmericanMargrabeModel::QdFp).unwrap();
+    let euro = black_scholes_price(1e11, 1e11, sigma, 1., 0.05, 0.02, true);
+    assert!((price.val / euro - 1.).abs() < 1e-12);
+}
+
+#[test]
 fn double_boundary_margrabe_zero_variance_limit_and_no_nan_lanes() {
     // Interior optimal exercise time t* = ln((q1*S)/(q2*X)) / (q1 - q2) in deterministic limit:
     // S = 300, X = 100, q1 = -0.02, q2 = -0.05, T = 20 => t* = ln(1.2) / 0.03 = 6.077385...
@@ -1230,6 +1347,14 @@ fn double_boundary_margrabe_dual_dual2_tapevar_ad_vs_central_fd_and_rollback() {
         div_yield2: TapeVar::from_f64(-0.05),
         ..non_db
     };
+    let overflow = AmericanMargrabeSpec {
+        quantity1: TapeVar::from_f64(f64::MAX),
+        expiry: TapeVar::zero(),
+        ..valid_db
+    };
+    assert!(price_american_margrabe(&overflow).is_err());
+    assert!(price_american_margrabe_double_boundary_report(&overflow).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
     assert!(
         price_american_margrabe_double_boundary_report_with_scheme(&valid_db, bad_scheme).is_err()
     );

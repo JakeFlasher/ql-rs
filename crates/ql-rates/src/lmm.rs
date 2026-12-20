@@ -10,6 +10,8 @@ pub struct ForwardMarketModel<T: Real> {
     pub volatilities: Vec<T>,
     pub corr_decay: f64,
     pub corr_floor: f64,
+    /// Approximate compounded RFRs with full volatility until accrual starts,
+    /// then linear decay to zero by the end of each period.
     pub backward_looking_rfr: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -89,20 +91,26 @@ impl<T: Real> ForwardMarketModel<T> {
         let l = self.corr_chol();
         let rng = PhiloxRng::new(seed);
         let df_terminal = self.discount_factor_0(m);
-        let rfr_scale = if self.backward_looking_rfr {
-            (1.0 / 3.0_f64).sqrt()
-        } else {
-            1.0
-        };
+        let in_arrears = usize::from(self.backward_looking_rfr);
         let taus: Vec<f64> = (0..m)
             .map(|i| self.tenor_times[i + 1] - self.tenor_times[i])
             .collect();
         let disps: Vec<T> = (0..m)
             .map(|i| self.displacements.get(i).copied().unwrap_or(T::zero()))
             .collect();
-        let vols: Vec<T> = (0..m)
-            .map(|i| self.volatilities.get(i).copied().unwrap_or(T::zero()) * rfr_scale)
+        // Deterministic rates stay at their initial value, including negative
+        // fixings. A zero volatility with a live sensitivity still needs its shock.
+        let vols: Vec<_> = (0..m)
+            .map(|i| {
+                self.volatilities
+                    .get(i)
+                    .copied()
+                    .filter(|v| v.val() != 0.0 || v.has_nonzero_derivative_lanes())
+            })
             .collect();
+        let loading = |i: usize, rate: T, vol: T| {
+            (rate + disps[i]) * vol / (T::one() + rate * taus[i]).max_val(T::from_f64(1e-6))
+        };
         let mut tau_rho = vec![0.0; m * m];
         for i in 0..m {
             for j in 0..=i {
@@ -119,7 +127,6 @@ impl<T: Real> ForwardMarketModel<T> {
         let mut f = vec![T::zero(); m];
         let mut z_raw = vec![0.0; m];
         let mut z = vec![0.0; m];
-        let mut f_pred = vec![T::zero(); m];
         let mut g_pred = vec![T::zero(); m];
         let mut g_corr = vec![T::zero(); m];
         let mut drift0 = vec![T::zero(); m];
@@ -127,7 +134,7 @@ impl<T: Real> ForwardMarketModel<T> {
         for p in 0..n_paths.max(1) {
             f.copy_from_slice(&self.initial_forwards[..m]);
             let mut prev_t = 0.0;
-            for (step, &time) in self.tenor_times.iter().take(m).enumerate() {
+            for (step, &time) in self.tenor_times.iter().take(m + in_arrears).enumerate() {
                 let t = time.max(prev_t);
                 let dt = t - prev_t;
                 prev_t = t;
@@ -135,47 +142,66 @@ impl<T: Real> ForwardMarketModel<T> {
                     continue;
                 }
                 let sqrt_dt = dt.sqrt();
+                let first = step.saturating_sub(in_arrears);
+                let mut bridge = 0.0;
                 for (j, value) in z_raw.iter_mut().enumerate() {
-                    *value = rng.normal4(p as u64, (step * m + j) as u32)[0];
+                    let normals = rng.normal4(p as u64, (step * m + j) as u32);
+                    *value = normals[0];
+                    if j == first {
+                        bridge = normals[2];
+                    }
                 }
-                for i in step..m {
+                for i in first..m {
                     let mut acc = 0.0;
                     for j in 0..=i {
                         acc += l[i * m + j] * z_raw[j];
                     }
                     z[i] = acc;
                 }
-                for j in (step + 1)..m {
-                    g_pred[j] = (f[j] + disps[j]) * vols[j]
-                        / (T::one() + f[j] * taus[j]).max_val(T::from_f64(1e-6));
+                for j in (first + 1)..m {
+                    if let Some(vj) = vols[j] {
+                        g_pred[j] = loading(j, f[j], vj);
+                    }
                 }
-                for i in step..m {
-                    let si = disps[i];
-                    let vi = vols[i];
+                for i in first..m {
+                    let Some(vi) = vols[i] else { continue };
                     let mut mu = T::zero();
                     for j in (i + 1)..m {
                         mu -= g_pred[j] * tau_rho[i * m + j];
                     }
                     drift0[i] = mu * vi;
-                    let fi_s = (f[i] + si).max_val(T::from_f64(1e-8));
-                    f_pred[i] = fi_s
-                        * ((drift0[i] - vi * vi * 0.5) * dt + vi * (sqrt_dt * z[i])).exp()
-                        - si;
+                    // Only later forwards enter the terminal-measure drift.
+                    if i > first {
+                        let si = disps[i];
+                        let fi_s = (f[i] + si).max_val(T::zero());
+                        let predicted = fi_s
+                            * ((drift0[i] - vi * vi * 0.5) * dt + vi * (sqrt_dt * z[i])).exp()
+                            - si;
+                        g_corr[i] = loading(i, predicted, vi);
+                    }
                 }
-                for j in (step + 1)..m {
-                    g_corr[j] = (f_pred[j] + disps[j]) * vols[j]
-                        / (T::one() + f_pred[j] * taus[j]).max_val(T::from_f64(1e-6));
-                }
-                for i in step..m {
+                for i in first..m {
+                    let Some(vi) = vols[i] else { continue };
                     let si = disps[i];
-                    let vi = vols[i];
                     let mut mu1 = T::zero();
                     for j in (i + 1)..m {
                         mu1 -= g_corr[j] * tau_rho[i * m + j];
                     }
                     let drift = (drift0[i] + mu1 * vi) * 0.5;
-                    let fi_s = (f[i] + si).max_val(T::from_f64(1e-8));
-                    f[i] = fi_s * ((drift - vi * vi * 0.5) * dt + vi * (sqrt_dt * z[i])).exp() - si;
+                    let (log_drift, shock) = if i < step {
+                        // Linear decay gives half the covariance with later rates
+                        // and one third of the variance. The bridge supplies the
+                        // independent residual. A period in progress starts below 1.
+                        let w = dt / taus[i];
+                        (
+                            drift * (0.5 * w) - vi * vi * (w * w / 6.0),
+                            w * (0.5 * z[i] + bridge / 12.0_f64.sqrt()),
+                        )
+                    } else {
+                        (drift - vi * vi * 0.5, z[i])
+                    };
+                    let fi_s = (f[i] + si).max_val(T::zero());
+                    f[i] = fi_s * (log_drift * dt + vi * (sqrt_dt * shock)).exp() - si;
                 }
             }
             let mut acc = df_terminal;

@@ -12,6 +12,7 @@
 //!   measure reduction (Theorems 4 and 5).
 
 use ql_ad::Real;
+use ql_math::sample_moments::AntitheticStats;
 use ql_mc::PhiloxRng;
 use std::f64::consts::{LN_2, PI, SQRT_2, TAU};
 use std::sync::LazyLock;
@@ -336,7 +337,7 @@ pub struct CocoCatMcConfig {
     pub steps_per_year: usize,
     /// Deterministic Philox counter-based RNG seed.
     pub seed: u64,
-    /// Pair diffusive Brownian draws `(Z, -Z)` antithetically per independent sample unit.
+    /// Pair catastrophe and diffusive draws. An odd path count leaves one ordinary draw.
     pub antithetic: bool,
 }
 
@@ -356,7 +357,7 @@ impl Default for CocoCatMcConfig {
 pub struct CocoCatMcReport {
     /// Monte Carlo mean total price.
     pub total_price: f64,
-    /// Unbiased sample standard error of `total_price`.
+    /// Estimated standard error, zero for one path or a single antithetic pair.
     pub total_price_std_err: f64,
     /// Monte Carlo mean survival / principal redemption PV.
     pub redemption_survival_pv: f64,
@@ -1863,55 +1864,58 @@ pub fn simulate_il_cococat_mc(
 
     let (_, deficit_alpha) = severity_laplace_and_deficit(&spec.severity, spec.alpha_dilution)?;
     let n_base_steps = ((spec.maturity * (config.steps_per_year as f64)).ceil() as usize).max(8);
-
-    // Build sorted master diffusive grid containing uniform base nodes and all discrete coupon dates.
-    let mut base_times = Vec::with_capacity(n_base_steps + 32);
-    base_times.push(0.0_f64);
-    for k in 1..=n_base_steps {
-        base_times.push(spec.maturity * (k as f64) / (n_base_steps as f64));
-    }
     let coupon_times: &[f64] = match &spec.coupons {
         CocoCatCouponSchedule::DiscreteFixed { payment_times, .. }
         | CocoCatCouponSchedule::DiscreteFloatingSpread { payment_times, .. } => payment_times,
         CocoCatCouponSchedule::ZeroCoupon | CocoCatCouponSchedule::Continuous { .. } => &[],
     };
-    for &ct in coupon_times {
-        base_times.push(ct);
+    let paths_per_unit = if config.antithetic && config.num_paths > 1 {
+        2
+    } else {
+        1
+    };
+    let n_units = config.num_paths.div_ceil(paths_per_unit);
+    let grid_error = || CocoCatError::InvalidNumericalConfig("Monte Carlo grid is too large");
+    let capacity = n_base_steps
+        .checked_add(coupon_times.len())
+        .and_then(|n| n.checked_add(2)) // time zero and a possible trigger
+        .ok_or_else(grid_error)?;
+    // Two Philox path IDs per unit and three normals per segment, four per u32 step.
+    if n_units as u64 > u64::MAX / 2 + 1 || (capacity - 1) as u64 > (u32::MAX as u64 + 1) * 4 / 3 {
+        return Err(CocoCatError::InvalidNumericalConfig(
+            "Monte Carlo Philox counter overflow",
+        ));
     }
-    base_times.sort_by(|a, b| a.total_cmp(b));
+
+    let mut base_times = Vec::new();
+    let mut path_times = Vec::new();
+    base_times
+        .try_reserve_exact(capacity)
+        .and_then(|_| path_times.try_reserve_exact(capacity))
+        .map_err(|_| grid_error())?;
+    base_times.push(0.0_f64);
+    for k in 1..=n_base_steps {
+        base_times.push(spec.maturity * (k as f64) / (n_base_steps as f64));
+    }
+    base_times.extend_from_slice(coupon_times);
+    base_times.sort_unstable_by(f64::total_cmp);
     base_times.dedup_by(|a, b| (*a - *b).abs() <= 1e-13);
     if let Some(last) = base_times.last_mut() {
         *last = spec.maturity;
     }
 
-    let n_units = if config.antithetic {
-        config.num_paths.div_ceil(2)
-    } else {
-        config.num_paths
-    };
     let corr_orth = (1.0 - spec.rho * spec.rho).sqrt();
     let z0 = spec.r0.sqrt();
 
-    let mut sum_total = 0.0_f64;
-    let mut sum_sq_total = 0.0_f64;
-    let mut sum_red = 0.0_f64;
-    let mut sum_conv = 0.0_f64;
-    let mut sum_coup = 0.0_f64;
-    let mut sum_trig = 0.0_f64;
-    let mut path_times = Vec::with_capacity(base_times.len() + 2);
+    let mut stats = AntitheticStats::new(config.antithetic);
+    let mut sums = [0.0_f64; 4];
+    let mut triggers = 0usize;
+    let mut scale = 1.0;
 
     for unit in 0..n_units {
-        let signs: &[bool] = if config.antithetic {
-            &[false, true]
-        } else {
-            &[false]
-        };
-
-        let mut unit_total = 0.0_f64;
-        let mut unit_red = 0.0_f64;
-        let mut unit_conv = 0.0_f64;
-        let mut unit_coup = 0.0_f64;
-        let mut unit_trig = 0.0_f64;
+        let paired = config.antithetic && unit < config.num_paths / 2;
+        let signs: &[bool] = if paired { &[false, true] } else { &[false] };
+        let mut values = [0.0_f64; 4];
 
         for &invert in signs {
             let mut cat_stream = PhiloxStream::new(config.seed, (unit as u64) * 2, invert);
@@ -2030,47 +2034,45 @@ pub fn simulate_il_cococat_mc(
             };
 
             let path_tot = red_pv + conv_pv + coup_pv;
-            unit_total += path_tot;
-            unit_red += red_pv;
-            unit_conv += conv_pv;
-            unit_coup += coup_pv;
-            if triggered {
-                unit_trig += 1.0;
+            stats
+                .push(path_tot)
+                .map_err(|_| CocoCatError::NonFiniteOutput)?;
+            triggers += usize::from(triggered);
+            for (value, pv) in values.iter_mut().zip([path_tot, red_pv, conv_pv, coup_pv]) {
+                *value = if invert { value.midpoint(pv) } else { pv };
             }
         }
 
-        let inv_s = 1.0 / (signs.len() as f64);
-        unit_total *= inv_s;
-        unit_red *= inv_s;
-        unit_conv *= inv_s;
-        unit_coup *= inv_s;
-        unit_trig *= inv_s;
-
-        sum_total += unit_total;
-        sum_sq_total += unit_total * unit_total;
-        sum_red += unit_red;
-        sum_conv += unit_conv;
-        sum_coup += unit_coup;
-        sum_trig += unit_trig;
+        // Keep the paired reduction order, with half weight for an unpaired tail.
+        let weight = signs.len() as f64 / paths_per_unit as f64;
+        if !(sums[0] + values[0] * weight * scale).is_finite() {
+            sums = sums.map(|x| x * 0.5);
+            scale *= 0.5;
+        }
+        for (sum, value) in sums.iter_mut().zip(values) {
+            *sum += value * weight * scale;
+        }
     }
 
-    let n_u = n_units as f64;
-    let mean_total = sum_total / n_u;
-    let std_err = if n_units > 1 {
-        let var =
-            ((sum_sq_total - n_u * mean_total * mean_total) / ((n_units - 1) as f64)).max(0.0);
-        (var / n_u).sqrt()
-    } else {
-        0.0
-    };
-
+    let (_, std_err) = stats.finish().map_err(|_| CocoCatError::NonFiniteOutput)?;
+    let n = config.num_paths as f64;
+    let means = sums.map(|sum| sum / (n / paths_per_unit as f64 * scale));
+    if !means.iter().all(|v| v.is_finite()) {
+        return Err(CocoCatError::NonFiniteOutput);
+    }
+    let [
+        total_price,
+        redemption_survival_pv,
+        conversion_equity_pv,
+        coupon_stream_pv,
+    ] = means;
     Ok(CocoCatMcReport {
-        total_price: mean_total,
+        total_price,
         total_price_std_err: std_err,
-        redemption_survival_pv: sum_red / n_u,
-        conversion_equity_pv: sum_conv / n_u,
-        coupon_stream_pv: sum_coup / n_u,
-        risk_neutral_trigger_prob: sum_trig / n_u,
+        redemption_survival_pv,
+        conversion_equity_pv,
+        coupon_stream_pv,
+        risk_neutral_trigger_prob: triggers as f64 / n,
     })
 }
 

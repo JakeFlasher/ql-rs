@@ -22,8 +22,8 @@ use crate::resolve::{
     ResolvedConvertibleBond, adjusted_equity_terms, call_cash_component, conversion_terms_at,
     corporate_action_spot, default_settlement, diluted_conversion_ratio,
     effective_call_ceiling_with_notice, effective_put_floor_with_notice, exercise_priority,
-    exercise_winner, put_cash_component, put_notice_days_on, put_trigger_is_active,
-    trigger_event_probability_for_event,
+    exercise_winner, put_cash_component, put_notice_days_on, trigger_event_probability_for_event,
+    trigger_is_active,
 };
 use crate::state::{FutureTriggerMode, TriggerStateSpace};
 use ql_ad::Real;

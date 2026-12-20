@@ -4,12 +4,13 @@ use crate::multi_ccy_ssa_aad::{
 };
 use crate::parser::{CmpOp, DslCond, DslEvent, DslExpr, DslStmt, ScriptDslProgram};
 use crate::ssa_soa_amc::{
-    HistoricalFixings, ScriptingCompileError, SsaOpcode, SsaProgram,
-    continuation_exercise_decision, ridge_regression,
+    HistoricalFixings, ScriptingCompileError, SsaOpcode, SsaProgram, amc_lsmc_step_forward,
+    smooth_barrier, smooth_barrier_grad,
 };
 use core::simd::Select;
 use core::simd::prelude::{SimdFloat, SimdPartialOrd};
 use ql_ad::{F64x8, Real};
+use std::alloc::Layout;
 use std::collections::HashMap;
 use thiserror::Error;
 
@@ -45,6 +46,25 @@ pub enum ScriptDomainError {
     CompileError(#[from] ScriptingCompileError),
     #[error("invalid evaluation input: {0}")]
     InvalidEvaluationInput(String),
+}
+
+fn checked_slots<T>(slots: usize) -> Result<usize, ScriptDomainError> {
+    if slots == 0 || Layout::array::<T>(slots).is_err() {
+        return Err(ScriptDomainError::InvalidEvaluationInput(
+            "invalid script slot count".into(),
+        ));
+    }
+    Ok(slots)
+}
+
+// The currency indices in a script determine the size of its payoff buffer.
+fn slot_buffer<T: Clone>(slots: usize, value: T) -> Result<Vec<T>, ScriptDomainError> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(slots).map_err(|_| {
+        ScriptDomainError::InvalidEvaluationInput("script slot allocation failed".into())
+    })?;
+    buffer.resize(slots, value);
+    Ok(buffer)
 }
 
 /// Closed real interval `[lo, hi]` with sound outward IEEE-754 interval operations.
@@ -216,8 +236,8 @@ impl IntervalBounds {
         }
         let u_lo = div_down(diff.lo, half_width);
         let u_hi = div_up(diff.hi, half_width);
-        let lo = smooth_barrier_f64(u_lo, 0.0, 1.0);
-        let hi = smooth_barrier_f64(u_hi, 0.0, 1.0);
+        let lo = smooth_barrier(u_lo, 0.0, 1.0);
+        let hi = smooth_barrier(u_hi, 0.0, 1.0);
         // The degree-5 Hermite polynomial sums O(1) terms with <= 3.1 * f64::EPSILON rounding
         // error, so interior endpoints strictly inside (-half_width, half_width) are padded
         // outward by 8 * f64::EPSILON (covering both 4+ ULPs near 1.0 and O(1e-16) cancellation
@@ -664,7 +684,7 @@ fn run_domain_and_fold_pass(
         spots: base_spots.clone(),
         fixing_history: Vec::with_capacity(prog.events.len()),
         alive: IntervalBounds { lo: 1.0, hi: 1.0 },
-        payoffs: vec![IntervalBounds { lo: 0.0, hi: 0.0 }; num_ccy],
+        payoffs: slot_buffer(num_ccy, IntervalBounds { lo: 0.0, hi: 0.0 })?,
     };
 
     let mut conditions = Vec::new();
@@ -1512,36 +1532,6 @@ fn apply_interval_bound(slot: Option<&mut IntervalBounds>, bound: f64, is_lower:
 }
 
 #[inline]
-fn smooth_barrier_f64(x: f64, threshold: f64, half_width: f64) -> f64 {
-    if half_width <= 0.0 {
-        return if x >= threshold { 1.0 } else { 0.0 };
-    }
-    let u = (x - threshold) / half_width;
-    if u <= -1.0 {
-        0.0
-    } else if u >= 1.0 {
-        1.0
-    } else {
-        (0.5 + 15.0 * u / 16.0 - 5.0 * u * u * u / 8.0 + 3.0 * u * u * u * u * u / 16.0)
-            .clamp(0.0, 1.0)
-    }
-}
-
-#[inline]
-fn smooth_barrier_grad_f64(x: f64, threshold: f64, half_width: f64) -> f64 {
-    if half_width <= 0.0 {
-        return 0.0;
-    }
-    let u = (x - threshold) / half_width;
-    if u <= -1.0 || u >= 1.0 {
-        0.0
-    } else {
-        let one_minus_u2 = 1.0 - u * u;
-        (15.0 / 16.0) * one_minus_u2 * one_minus_u2 / half_width
-    }
-}
-
-#[inline]
 pub(crate) fn smooth_step_c2_real<T: Real>(
     x: T,
     threshold: T,
@@ -1639,31 +1629,49 @@ impl CompiledMultiAssetScript {
         self.ssa.instructions.len()
     }
 
-    /// Number of underlying spot/fixing slots (`num_events * num_assets`).
+    /// Event-major spot count. Invalid, overflowing layouts saturate at `usize::MAX`.
     #[inline]
     pub fn num_spot_slots(&self) -> usize {
-        self.num_events * self.num_assets
+        self.num_events.saturating_mul(self.num_assets)
     }
 
-    /// Total SSA input slots (`spot_slots + bound DF slots + bound FX slots`).
+    /// Total SSA input slots, including discount factors and FX, saturating on overflow.
     #[inline]
     pub fn num_slots(&self) -> usize {
-        self.num_spot_slots()
-            + self
-                .multi_currency
-                .as_ref()
-                .map_or(0, MultiCurrencySlotLayout::extra_slot_count)
+        let extra = self
+            .multi_currency
+            .as_ref()
+            .map_or(0, MultiCurrencySlotLayout::extra_slot_count);
+        self.num_spot_slots().saturating_add(extra)
     }
 
+    /// Event-major index for an in-range event and asset, saturating on overflow.
     #[inline]
     pub fn slot_index(&self, event_idx: usize, asset_idx: usize) -> usize {
-        event_idx * self.num_assets + asset_idx
+        event_idx
+            .saturating_mul(self.num_assets)
+            .saturating_add(asset_idx)
     }
 
-    /// Evaluate a single flattened path (`path_spots[event_idx * num_assets + asset_idx]`).
-    pub fn eval_path(&self, path_spots: &[f64]) -> Result<f64, ScriptingCompileError> {
+    fn validate_slots(&self) -> Result<usize, ScriptingCompileError> {
         self.ssa.validate()?;
         let slots = self.num_slots();
+        if self.ssa.num_assets > slots
+            || self.ssa.fixing_count > self.num_events
+            || (self.ssa.fixing_count != 0
+                && self.ssa.instructions.iter().any(
+                    |op| matches!(op, SsaOpcode::Fixing { asset, .. } if *asset >= self.num_assets),
+                ))
+        {
+            return Err(ScriptingCompileError::InvalidPath(
+                "SSA input exceeds the slot layout".into(),
+            ));
+        }
+        Ok(slots)
+    }
+
+    fn validate_path(&self, path_spots: &[f64]) -> Result<(), ScriptingCompileError> {
+        let slots = self.validate_slots()?;
         if path_spots.len() < slots {
             return Err(ScriptingCompileError::InvalidPath(format!(
                 "path_spots has {} elements, expected at least {}",
@@ -1674,16 +1682,24 @@ impl CompiledMultiAssetScript {
         if path_spots[..slots].iter().any(|x| !x.is_finite()) {
             return Err(ScriptingCompileError::NonFinite("path spot input"));
         }
+        Ok(())
+    }
+
+    /// Evaluate a single flattened path (`path_spots[event_idx * num_assets + asset_idx]`).
+    pub fn eval_path(&self, path_spots: &[f64]) -> Result<f64, ScriptingCompileError> {
+        self.validate_path(path_spots)?;
+        Ok(self.forward_registers(path_spots)?[self.ssa.outputs[0] as usize])
+    }
+
+    // Called after scalar or SoA validation, once per path.
+    fn forward_registers(&self, path_spots: &[f64]) -> Result<Vec<f64>, ScriptingCompileError> {
         let mut regs = vec![0.0; self.ssa.registers];
         for (pc, op) in self.ssa.instructions.iter().enumerate() {
             match *op {
                 SsaOpcode::Const(v) => regs[pc] = v,
                 SsaOpcode::Asset(i) => regs[pc] = path_spots[i],
                 SsaOpcode::Fixing { asset, fixing } => {
-                    regs[pc] = path_spots
-                        .get(fixing * self.num_assets + asset)
-                        .copied()
-                        .unwrap_or(0.0);
+                    regs[pc] = path_spots[self.slot_index(fixing, asset)];
                 }
                 SsaOpcode::Var(_) => regs[pc] = 0.0,
                 SsaOpcode::Add { dst, a, b } => {
@@ -1710,8 +1726,7 @@ impl CompiledMultiAssetScript {
                     threshold,
                     half_width,
                 } => {
-                    regs[dst as usize] =
-                        smooth_barrier_f64(regs[x as usize], threshold, half_width);
+                    regs[dst as usize] = smooth_barrier(regs[x as usize], threshold, half_width);
                 }
                 SsaOpcode::SmoothStep {
                     dst,
@@ -1720,7 +1735,7 @@ impl CompiledMultiAssetScript {
                     half_width,
                 } => {
                     regs[dst as usize] =
-                        smooth_barrier_f64(regs[x as usize], regs[threshold as usize], half_width);
+                        smooth_barrier(regs[x as usize], regs[threshold as usize], half_width);
                 }
                 SsaOpcode::Continuation { dst, .. } => {
                     regs[dst as usize] = 0.0;
@@ -1733,30 +1748,29 @@ impl CompiledMultiAssetScript {
                 } => {
                     let iv = regs[intrinsic as usize];
                     let cv = regs[continuation as usize];
-                    let w = smooth_barrier_f64(iv - cv, 0.0, half_width);
+                    let w = smooth_barrier(iv - cv, 0.0, half_width);
                     regs[dst as usize] = w * iv + (1.0 - w) * cv;
                 }
             }
         }
-        let out = regs[self.ssa.outputs[0] as usize];
-        if !out.is_finite() {
-            return Err(ScriptingCompileError::NonFinite("SSA output"));
+        if regs.iter().any(|x| !x.is_finite()) {
+            return Err(ScriptingCompileError::NonFinite("SSA register"));
         }
-        Ok(out)
+        Ok(regs)
     }
 
-    /// Evaluate an SoA batch of paths (`asset_slices.len() >= num_events * num_assets`,
-    /// each slice of length `n_paths`) using 8-wide [`F64x8`] SIMD execution.
-    pub fn eval_f64x8(&self, asset_slices: &[&[f64]]) -> Result<Vec<f64>, ScriptingCompileError> {
-        self.ssa.validate()?;
-        let slots = self.num_slots();
+    pub(crate) fn validate_soa(
+        &self,
+        asset_slices: &[&[f64]],
+    ) -> Result<(usize, usize), ScriptingCompileError> {
+        let slots = self.validate_slots()?;
         let n_paths = asset_slices.first().map_or(0, |s| s.len());
         if n_paths == 0
             || asset_slices.len() < slots
             || asset_slices[..slots].iter().any(|s| s.len() != n_paths)
         {
             return Err(ScriptingCompileError::InvalidPath(
-                "asset SoA slices must be non-empty, equally long, and cover all event*asset slots"
+                "asset SoA slices must be non-empty, equally long, and cover all SSA input slots"
                     .into(),
             ));
         }
@@ -1766,88 +1780,21 @@ impl CompiledMultiAssetScript {
         {
             return Err(ScriptingCompileError::NonFinite("path spot input"));
         }
+        Ok((slots, n_paths))
+    }
 
+    /// Evaluate an SoA batch of paths (`asset_slices.len() >= num_events * num_assets`,
+    /// each slice of length `n_paths`) using 8-wide [`F64x8`] SIMD execution.
+    pub fn eval_f64x8(&self, asset_slices: &[&[f64]]) -> Result<Vec<f64>, ScriptingCompileError> {
+        let (slots, n_paths) = self.validate_soa(asset_slices)?;
         let mut out = vec![0.0; n_paths];
         let chunks = n_paths / 8;
         let mut simd_regs = vec![F64x8::splat(0.0); self.ssa.registers];
 
         for chunk in 0..chunks {
             let base = chunk * 8;
-            for (pc, op) in self.ssa.instructions.iter().enumerate() {
-                match *op {
-                    SsaOpcode::Const(v) => simd_regs[pc] = F64x8::splat(v),
-                    SsaOpcode::Asset(i) => {
-                        simd_regs[pc] = F64x8::from_slice(&asset_slices[i][base..base + 8]);
-                    }
-                    SsaOpcode::Fixing { asset, fixing } => {
-                        let slot = fixing * self.num_assets + asset;
-                        simd_regs[pc] = if slot < asset_slices.len() {
-                            F64x8::from_slice(&asset_slices[slot][base..base + 8])
-                        } else {
-                            F64x8::splat(0.0)
-                        };
-                    }
-                    SsaOpcode::Var(_) | SsaOpcode::Continuation { .. } => {
-                        simd_regs[pc] = F64x8::splat(0.0);
-                    }
-                    SsaOpcode::Add { dst, a, b } => {
-                        simd_regs[dst as usize] = simd_regs[a as usize] + simd_regs[b as usize];
-                    }
-                    SsaOpcode::Sub { dst, a, b } => {
-                        simd_regs[dst as usize] = simd_regs[a as usize] - simd_regs[b as usize];
-                    }
-                    SsaOpcode::Mul { dst, a, b } => {
-                        simd_regs[dst as usize] = simd_regs[a as usize] * simd_regs[b as usize];
-                    }
-                    SsaOpcode::Div { dst, a, b } => {
-                        simd_regs[dst as usize] = simd_regs[a as usize] / simd_regs[b as usize];
-                    }
-                    SsaOpcode::Max { dst, a, b } => {
-                        simd_regs[dst as usize] =
-                            simd_regs[a as usize].simd_max(simd_regs[b as usize]);
-                    }
-                    SsaOpcode::Min { dst, a, b } => {
-                        simd_regs[dst as usize] =
-                            simd_regs[a as usize].simd_min(simd_regs[b as usize]);
-                    }
-                    SsaOpcode::SmoothBarrier {
-                        dst,
-                        x,
-                        threshold,
-                        half_width,
-                    } => {
-                        simd_regs[dst as usize] = simd_smooth_barrier(
-                            simd_regs[x as usize],
-                            F64x8::splat(threshold),
-                            half_width,
-                        );
-                    }
-                    SsaOpcode::SmoothStep {
-                        dst,
-                        x,
-                        threshold,
-                        half_width,
-                    } => {
-                        simd_regs[dst as usize] = simd_smooth_barrier(
-                            simd_regs[x as usize],
-                            simd_regs[threshold as usize],
-                            half_width,
-                        );
-                    }
-                    SsaOpcode::Exercise {
-                        dst,
-                        intrinsic,
-                        continuation,
-                        half_width,
-                    } => {
-                        let iv = simd_regs[intrinsic as usize];
-                        let cv = simd_regs[continuation as usize];
-                        let w = simd_smooth_barrier(iv - cv, F64x8::splat(0.0), half_width);
-                        simd_regs[dst as usize] = w * iv + (F64x8::splat(1.0) - w) * cv;
-                    }
-                }
-            }
-            simd_regs[self.ssa.outputs[0] as usize].copy_to_slice(&mut out[base..base + 8]);
+            self.forward_simd_registers(asset_slices, base, 8, &mut simd_regs)?
+                .copy_to_slice(&mut out[base..base + 8]);
         }
 
         if chunks * 8 < n_paths {
@@ -1856,13 +1803,10 @@ impl CompiledMultiAssetScript {
                 for slot in 0..slots {
                     single_path[slot] = asset_slices[slot][path_idx];
                 }
-                out[path_idx] = self.eval_path(&single_path)?;
+                out[path_idx] = self.forward_registers(&single_path)?[self.ssa.outputs[0] as usize];
             }
         }
 
-        if out.iter().any(|x| !x.is_finite()) {
-            return Err(ScriptingCompileError::NonFinite("SIMD SSA output"));
-        }
         Ok(out)
     }
 
@@ -1872,85 +1816,18 @@ impl CompiledMultiAssetScript {
         &self,
         path_spots: &[f64],
     ) -> Result<(f64, Vec<f64>), ScriptingCompileError> {
-        self.ssa.validate()?;
+        self.validate_path(path_spots)?;
+        self.eval_validated_path_aad(path_spots)
+    }
+
+    fn eval_validated_path_aad(
+        &self,
+        path_spots: &[f64],
+    ) -> Result<(f64, Vec<f64>), ScriptingCompileError> {
         let slots = self.num_slots();
-        if path_spots.len() < slots {
-            return Err(ScriptingCompileError::InvalidPath(format!(
-                "path_spots has {} elements, expected at least {}",
-                path_spots.len(),
-                slots
-            )));
-        }
-        if path_spots[..slots].iter().any(|x| !x.is_finite()) {
-            return Err(ScriptingCompileError::NonFinite("path spot input"));
-        }
-        let mut regs = vec![0.0; self.ssa.registers];
-        for (pc, op) in self.ssa.instructions.iter().enumerate() {
-            match *op {
-                SsaOpcode::Const(v) => regs[pc] = v,
-                SsaOpcode::Asset(i) => regs[pc] = path_spots[i],
-                SsaOpcode::Fixing { asset, fixing } => {
-                    regs[pc] = path_spots
-                        .get(fixing * self.num_assets + asset)
-                        .copied()
-                        .unwrap_or(0.0);
-                }
-                SsaOpcode::Var(_) | SsaOpcode::Continuation { .. } => regs[pc] = 0.0,
-                SsaOpcode::Add { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize] + regs[b as usize];
-                }
-                SsaOpcode::Sub { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize] - regs[b as usize];
-                }
-                SsaOpcode::Mul { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize] * regs[b as usize];
-                }
-                SsaOpcode::Div { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize] / regs[b as usize];
-                }
-                SsaOpcode::Max { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize].max(regs[b as usize]);
-                }
-                SsaOpcode::Min { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize].min(regs[b as usize]);
-                }
-                SsaOpcode::SmoothBarrier {
-                    dst,
-                    x,
-                    threshold,
-                    half_width,
-                } => {
-                    regs[dst as usize] =
-                        smooth_barrier_f64(regs[x as usize], threshold, half_width);
-                }
-                SsaOpcode::SmoothStep {
-                    dst,
-                    x,
-                    threshold,
-                    half_width,
-                } => {
-                    regs[dst as usize] =
-                        smooth_barrier_f64(regs[x as usize], regs[threshold as usize], half_width);
-                }
-                SsaOpcode::Exercise {
-                    dst,
-                    intrinsic,
-                    continuation,
-                    half_width,
-                } => {
-                    let iv = regs[intrinsic as usize];
-                    let cv = regs[continuation as usize];
-                    let w = smooth_barrier_f64(iv - cv, 0.0, half_width);
-                    regs[dst as usize] = w * iv + (1.0 - w) * cv;
-                }
-            }
-        }
+        let regs = self.forward_registers(path_spots)?;
         let out_reg = self.ssa.outputs[0] as usize;
         let pv = regs[out_reg];
-        if !pv.is_finite() {
-            return Err(ScriptingCompileError::NonFinite("SSA output"));
-        }
-
         let mut bar_regs = vec![0.0; self.ssa.registers];
         let mut bar_spots = vec![0.0; slots];
         bar_regs[out_reg] = 1.0;
@@ -1962,10 +1839,7 @@ impl CompiledMultiAssetScript {
                     bar_spots[i] += bar_regs[pc];
                 }
                 SsaOpcode::Fixing { asset, fixing } => {
-                    let slot = fixing * self.num_assets + asset;
-                    if slot < slots {
-                        bar_spots[slot] += bar_regs[pc];
-                    }
+                    bar_spots[self.slot_index(fixing, asset)] += bar_regs[pc];
                 }
                 SsaOpcode::Add { dst, a, b } => {
                     let bar = bar_regs[dst as usize];
@@ -2042,10 +1916,10 @@ impl CompiledMultiAssetScript {
                     half_width,
                 } => {
                     let bar = bar_regs[dst as usize];
-                    if bar == 0.0 {
+                    if half_width == 0.0 || bar == 0.0 {
                         continue;
                     }
-                    let g = smooth_barrier_grad_f64(regs[x as usize], threshold, half_width);
+                    let g = smooth_barrier_grad(regs[x as usize], threshold, half_width);
                     bar_regs[x as usize] += bar * g;
                 }
                 SsaOpcode::SmoothStep {
@@ -2055,14 +1929,11 @@ impl CompiledMultiAssetScript {
                     half_width,
                 } => {
                     let bar = bar_regs[dst as usize];
-                    if bar == 0.0 {
+                    if half_width == 0.0 || bar == 0.0 {
                         continue;
                     }
-                    let g = smooth_barrier_grad_f64(
-                        regs[x as usize],
-                        regs[threshold as usize],
-                        half_width,
-                    );
+                    let g =
+                        smooth_barrier_grad(regs[x as usize], regs[threshold as usize], half_width);
                     bar_regs[x as usize] += bar * g;
                     bar_regs[threshold as usize] -= bar * g;
                 }
@@ -2079,8 +1950,8 @@ impl CompiledMultiAssetScript {
                     let iv = regs[intrinsic as usize];
                     let cv = regs[continuation as usize];
                     let diff = iv - cv;
-                    let w = smooth_barrier_f64(diff, 0.0, half_width);
-                    let dw = smooth_barrier_grad_f64(diff, 0.0, half_width);
+                    let w = smooth_barrier(diff, 0.0, half_width);
+                    let dw = smooth_barrier_grad(diff, 0.0, half_width);
                     bar_regs[intrinsic as usize] += bar * (w + dw * diff);
                     bar_regs[continuation as usize] += bar * ((1.0 - w) - dw * diff);
                 }
@@ -2097,23 +1968,7 @@ impl CompiledMultiAssetScript {
         &self,
         asset_slices: &[&[f64]],
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), ScriptingCompileError> {
-        let slots = self.num_slots();
-        let n_paths = asset_slices.first().map_or(0, |s| s.len());
-        if n_paths == 0
-            || asset_slices.len() < slots
-            || asset_slices[..slots].iter().any(|s| s.len() != n_paths)
-        {
-            return Err(ScriptingCompileError::InvalidPath(
-                "asset SoA slices must be non-empty, equally long, and cover all event*asset slots"
-                    .into(),
-            ));
-        }
-        if asset_slices[..slots]
-            .iter()
-            .any(|slice| slice.iter().any(|x| !x.is_finite()))
-        {
-            return Err(ScriptingCompileError::NonFinite("path spot input"));
-        }
+        let (slots, n_paths) = self.validate_soa(asset_slices)?;
         let mut pvs = Vec::with_capacity(n_paths);
         let mut grads_by_slot = vec![vec![0.0; n_paths]; slots];
         let mut path_buf = vec![0.0; slots];
@@ -2121,7 +1976,7 @@ impl CompiledMultiAssetScript {
             for slot in 0..slots {
                 path_buf[slot] = asset_slices[slot][path_idx];
             }
-            let (pv, grad) = self.eval_path_aad(&path_buf)?;
+            let (pv, grad) = self.eval_validated_path_aad(&path_buf)?;
             pvs.push(pv);
             for slot in 0..slots {
                 grads_by_slot[slot][path_idx] = grad[slot];
@@ -2141,26 +1996,15 @@ impl CompiledMultiAssetScript {
         ridge: f64,
     ) -> Result<Vec<f64>, ScriptingCompileError> {
         let continuation_realized = self.eval_f64x8(asset_slices)?;
-        let n_paths = continuation_realized.len();
-        if exercise_intrinsic.len() != n_paths {
-            return Err(ScriptingCompileError::InvalidInput(
-                "AMC intrinsic vector length must match path count".into(),
-            ));
-        }
-        let beta = ridge_regression(basis_phi, &continuation_realized, n_paths, n_basis, ridge)?;
-        let mut blended = Vec::with_capacity(n_paths);
-        for row in 0..n_paths {
-            let fitted = (0..n_basis)
-                .map(|j| basis_phi[row * n_basis + j] * beta[j])
-                .sum::<f64>();
-            let (val, _) =
-                continuation_exercise_decision(exercise_intrinsic[row], fitted, self.half_width);
-            if !val.is_finite() {
-                return Err(ScriptingCompileError::NonFinite("AMC blended value"));
-            }
-            blended.push(val);
-        }
-        Ok(blended)
+        let step = amc_lsmc_step_forward(
+            exercise_intrinsic,
+            &continuation_realized,
+            basis_phi,
+            n_basis,
+            ridge,
+            self.half_width,
+        )?;
+        Ok(step.values)
     }
 }
 
@@ -2381,7 +2225,7 @@ impl SsaBuilder {
         let thr = normalize_zero(threshold);
         let hw = normalize_zero(half_width);
         if let Some(vx) = self.const_of(x) {
-            return self.emit_const(smooth_barrier_f64(vx, thr, hw));
+            return self.emit_const(smooth_barrier(vx, thr, hw));
         }
         let key = SsaMemoKey::SmoothBarrier {
             x,
@@ -2447,11 +2291,11 @@ impl SsaBuilder {
         if self.const_of(w) == Some(0.0) {
             return Ok(v_else);
         }
-        let one = self.emit_const(1.0)?;
-        let one_minus_w = self.emit_sub(one, w)?;
         if self.const_of(v_else) == Some(0.0) {
             return self.emit_mul(w, v_then);
         }
+        let one = self.emit_const(1.0)?;
+        let one_minus_w = self.emit_sub(one, w)?;
         if self.const_of(v_then) == Some(0.0) {
             return self.emit_mul(one_minus_w, v_else);
         }
@@ -2461,21 +2305,79 @@ impl SsaBuilder {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct GuardInterval {
-    lo: Option<(f64, bool)>,
-    hi: Option<(f64, bool)>,
-}
-
 #[derive(Clone)]
 struct SsaLoweringState {
     vars: Vec<u16>,
     alive: u16,
-    num_assets: usize,
-    fixing_guards: Vec<GuardInterval>,
-    var_guards: Vec<GuardInterval>,
-    branch_depth: usize,
-    branch_weight: Option<u16>,
+    branch_margin: Option<u16>,
+    half_width: f64,
+}
+
+impl SsaLoweringState {
+    fn branch(&self, builder: &mut SsaBuilder, margin: u16) -> Result<Self, ScriptingCompileError> {
+        let margin = match self.branch_margin {
+            Some(parent) => builder.emit_min(parent, margin)?,
+            None => margin,
+        };
+        Ok(Self {
+            branch_margin: Some(margin),
+            ..self.clone()
+        })
+    }
+
+    fn opposite_margin(
+        &self,
+        builder: &mut SsaBuilder,
+        margin: u16,
+    ) -> Result<u16, ScriptingCompileError> {
+        let origin = builder.emit_const(if self.half_width == 0.0 { 1.0 } else { 0.0 })?;
+        builder.emit_sub(origin, margin)
+    }
+
+    // The straight-line program executes both sides. Substitute a safe operand only
+    // on inactive paths and leave the fuzzy weight for the final branch merge.
+    fn operand(
+        &self,
+        builder: &mut SsaBuilder,
+        value: u16,
+        fallback: f64,
+    ) -> Result<u16, ScriptingCompileError> {
+        let Some(margin) = self.branch_margin else {
+            return Ok(value);
+        };
+        if builder.const_of(value) == Some(fallback) {
+            return Ok(value);
+        }
+        let fallback = builder.emit_const(fallback)?;
+        if self.half_width == 0.0 {
+            return builder.emit_mux(margin, value, fallback);
+        }
+        let edge = builder.emit_const(-self.half_width)?;
+        let inactive = builder.emit_smooth_step(edge, margin, 0.0)?;
+        builder.emit_mux(inactive, fallback, value)
+    }
+
+    fn sum_operand(
+        &self,
+        builder: &mut SsaBuilder,
+        a: u16,
+        b: u16,
+    ) -> Result<u16, ScriptingCompileError> {
+        // Skip masking if one addend cannot overflow even the largest finite input.
+        if [a, b].into_iter().any(|r| {
+            builder
+                .const_of(r)
+                .is_some_and(|v| (v.abs() + f64::MAX).is_finite())
+        }) {
+            return Ok(a);
+        }
+        self.operand(builder, a, 0.0)
+    }
+
+    fn add(&self, builder: &mut SsaBuilder, a: u16, b: u16) -> Result<u16, ScriptingCompileError> {
+        let a = self.sum_operand(builder, a, b)?;
+        builder.emit_add(a, b)
+    }
 }
 
 /// Lower a multi-asset [`ScriptDslProgram`] via fuzzy if-conversion into a static
@@ -2498,7 +2400,7 @@ pub fn lower_to_compiled_multi_asset(
 
     let num_assets = prog.num_assets();
     let num_events = prog.events.len();
-    let spot_slots = num_events * num_assets;
+    let spot_slots = checked_slots::<&[f64]>(num_events.saturating_mul(num_assets))?;
     let mc_layout = match &cfg.multi_currency {
         Some(env) => Some(collect_multi_currency_layout(prog, env, spot_slots)?),
         None => None,
@@ -2516,15 +2418,11 @@ pub fn lower_to_compiled_multi_asset(
     let mut state = SsaLoweringState {
         vars: var_regs,
         alive,
-        num_assets,
-        fixing_guards: vec![GuardInterval::default(); spot_slots],
-        var_guards: vec![GuardInterval::default(); prog.vars.len()],
-        branch_depth: 0,
-        branch_weight: None,
+        branch_margin: None,
+        half_width: cfg.half_width,
     };
 
     for (event_idx, ev) in prog.events.iter().enumerate() {
-        state.fixing_guards.fill(GuardInterval::default());
         let event_pv = lower_block_to_ssa(
             &ev.statements,
             event_idx,
@@ -2538,10 +2436,10 @@ pub fn lower_to_compiled_multi_asset(
         total_pv = builder.emit_add(total_pv, event_pv)?;
     }
 
-    let total_slots = spot_slots
-        + mc_layout
-            .as_ref()
-            .map_or(0, MultiCurrencySlotLayout::extra_slot_count);
+    let extra_slots = mc_layout
+        .as_ref()
+        .map_or(0, MultiCurrencySlotLayout::extra_slot_count);
+    let total_slots = checked_slots::<&[f64]>(spot_slots.saturating_add(extra_slots))?;
     let registers = builder.instructions.len();
     let ssa = SsaProgram {
         instructions: builder.instructions,
@@ -2567,6 +2465,7 @@ pub fn lower_to_compiled_multi_asset(
 #[allow(clippy::too_many_arguments)]
 fn emit_cashflow_discount_and_fx(
     amt: u16,
+    state: &SsaLoweringState,
     event_idx: usize,
     event_time: f64,
     currency_index: usize,
@@ -2575,6 +2474,11 @@ fn emit_cashflow_discount_and_fx(
     mc_layout: Option<&MultiCurrencySlotLayout>,
     builder: &mut SsaBuilder,
 ) -> Result<u16, ScriptDomainError> {
+    let amt = if mc_layout.is_some() || cfg.discount_rate < 0.0 {
+        state.operand(builder, amt, 0.0)?
+    } else {
+        amt
+    };
     let Some(layout) = mc_layout else {
         if currency_index != 0 {
             return Err(ScriptDomainError::MultiCurrencyUnsupportedInSsa { currency_index });
@@ -2624,6 +2528,8 @@ fn emit_cashflow_discount_and_fx(
             let r_df0_ev = builder.emit_asset(df0_ev)?;
             let r_dfc_pay = builder.emit_asset(dfc_pay)?;
             let r_dfc_ev = builder.emit_asset(dfc_ev)?;
+            let r_dfc_ev = state.operand(builder, r_dfc_ev, 1.0)?;
+            let r_df0_ev = state.operand(builder, r_df0_ev, 0.0)?;
             let fwd_df = builder.emit_div(r_dfc_pay, r_dfc_ev)?;
             builder.emit_mul(r_df0_ev, fwd_df)?
         };
@@ -2665,9 +2571,6 @@ fn lower_block_to_ssa(
             DslStmt::Assign { var, expr } => {
                 let val = lower_expr_to_ssa(expr, event_idx, num_assets, cfg, builder, state)?;
                 state.vars[*var] = val;
-                state.var_guards[*var] =
-                    infer_guarded_divisor_bounds(expr, event_idx, &cfg.historical, state)
-                        .unwrap_or_default();
             }
             DslStmt::Pay {
                 amount,
@@ -2677,6 +2580,7 @@ fn lower_block_to_ssa(
                 let amt = lower_expr_to_ssa(amount, event_idx, num_assets, cfg, builder, state)?;
                 let disc_amt = emit_cashflow_discount_and_fx(
                     amt,
+                    state,
                     event_idx,
                     event_time,
                     *currency_index,
@@ -2686,7 +2590,7 @@ fn lower_block_to_ssa(
                     builder,
                 )?;
                 let weighted = builder.emit_mul(state.alive, disc_amt)?;
-                block_pv = builder.emit_add(block_pv, weighted)?;
+                block_pv = state.add(builder, block_pv, weighted)?;
             }
             DslStmt::Autocall {
                 spot_expr,
@@ -2701,6 +2605,7 @@ fn lower_block_to_ssa(
                     lower_expr_to_ssa(redemption, event_idx, num_assets, cfg, builder, state)?;
                 let red_df = emit_cashflow_discount_and_fx(
                     red,
+                    state,
                     event_idx,
                     event_time,
                     0,
@@ -2711,7 +2616,7 @@ fn lower_block_to_ssa(
                 )?;
                 let trig_pay = builder.emit_mul(w_ac, red_df)?;
                 let weighted = builder.emit_mul(state.alive, trig_pay)?;
-                block_pv = builder.emit_add(block_pv, weighted)?;
+                block_pv = state.add(builder, block_pv, weighted)?;
 
                 let one = builder.emit_const(1.0)?;
                 let survive = builder.emit_sub(one, w_ac)?;
@@ -2722,22 +2627,9 @@ fn lower_block_to_ssa(
                 then_body,
                 else_body,
             } => {
-                let w = lower_cond_to_ssa(cond, event_idx, num_assets, cfg, builder, state)?;
-
-                let mut then_state = state.clone();
-                then_state.branch_depth += 1;
-                then_state.branch_weight = Some(match state.branch_weight {
-                    Some(pw) => builder.emit_mul(pw, w)?,
-                    None => w,
-                });
-                apply_ssa_branch_guard(
-                    cond,
-                    true,
-                    cfg.half_width,
-                    event_idx,
-                    &cfg.historical,
-                    &mut then_state,
-                );
+                let SsaCondition { weight, margin } =
+                    lower_cond_to_ssa(cond, event_idx, num_assets, cfg, builder, state)?;
+                let mut then_state = state.branch(builder, margin)?;
                 let pv_then = lower_block_to_ssa(
                     then_body,
                     event_idx,
@@ -2749,22 +2641,8 @@ fn lower_block_to_ssa(
                     &mut then_state,
                 )?;
 
-                let one = builder.emit_const(1.0)?;
-                let one_minus_w = builder.emit_sub(one, w)?;
-                let mut else_state = state.clone();
-                else_state.branch_depth += 1;
-                else_state.branch_weight = Some(match state.branch_weight {
-                    Some(pw) => builder.emit_mul(pw, one_minus_w)?,
-                    None => one_minus_w,
-                });
-                apply_ssa_branch_guard(
-                    cond,
-                    false,
-                    cfg.half_width,
-                    event_idx,
-                    &cfg.historical,
-                    &mut else_state,
-                );
+                let opposite = state.opposite_margin(builder, margin)?;
+                let mut else_state = state.branch(builder, opposite)?;
                 let pv_else = lower_block_to_ssa(
                     else_body,
                     event_idx,
@@ -2776,289 +2654,24 @@ fn lower_block_to_ssa(
                     &mut else_state,
                 )?;
 
-                for i in 0..state.vars.len() {
-                    let prev_var = state.vars[i];
-                    state.vars[i] = builder.emit_mux(w, then_state.vars[i], else_state.vars[i])?;
-                    if state.vars[i] != prev_var || then_state.vars[i] != else_state.vars[i] {
-                        state.var_guards[i] = GuardInterval::default();
-                    }
+                for (i, var) in state.vars.iter_mut().enumerate() {
+                    *var = builder.emit_mux(weight, then_state.vars[i], else_state.vars[i])?;
                 }
-                state.alive = builder.emit_mux(w, then_state.alive, else_state.alive)?;
-                let branch_pv = builder.emit_mux(w, pv_then, pv_else)?;
-                block_pv = builder.emit_add(block_pv, branch_pv)?;
+                state.alive = builder.emit_mux(weight, then_state.alive, else_state.alive)?;
+                let branch_pv = builder.emit_mux(weight, pv_then, pv_else)?;
+                block_pv = state.add(builder, block_pv, branch_pv)?;
             }
         }
     }
     Ok(block_pv)
 }
 
-fn apply_ssa_branch_guard(
-    cond: &DslCond,
-    when_true: bool,
-    half_width: f64,
-    event_idx: usize,
-    historical: &HistoricalFixings,
-    state: &mut SsaLoweringState,
-) {
-    let hw = half_width.max(0.0);
-    match cond {
-        DslCond::Not(inner) => {
-            apply_ssa_branch_guard(inner, !when_true, hw, event_idx, historical, state)
-        }
-        DslCond::And(a, b) if when_true => {
-            apply_ssa_branch_guard(a, true, hw, event_idx, historical, state);
-            apply_ssa_branch_guard(b, true, hw, event_idx, historical, state);
-        }
-        DslCond::Or(a, b) if !when_true => {
-            apply_ssa_branch_guard(a, false, hw, event_idx, historical, state);
-            apply_ssa_branch_guard(b, false, hw, event_idx, historical, state);
-        }
-        DslCond::Compare { lhs, op, rhs } => {
-            let is_ge = matches!(
-                (op, when_true),
-                (CmpOp::Gt | CmpOp::Ge, true) | (CmpOp::Lt | CmpOp::Le, false)
-            );
-            let cmp_strict = hw == 0.0
-                && matches!(
-                    (op, when_true),
-                    (CmpOp::Gt | CmpOp::Lt, true) | (CmpOp::Le | CmpOp::Ge, false)
-                );
-            if let Some(rhs_b) = eval_const_bounds(rhs, historical) {
-                let c = if is_ge {
-                    add_down(rhs_b.lo, -hw)
-                } else {
-                    add_up(rhs_b.hi, hw)
-                };
-                let strict = cmp_strict && rhs_b.lo == rhs_b.hi;
-                if c.is_finite() {
-                    record_guard_slot(lhs, c, is_ge, strict, event_idx, historical, state);
-                }
-            }
-            if let Some(lhs_b) = eval_const_bounds(lhs, historical) {
-                let c = if !is_ge {
-                    add_down(lhs_b.lo, -hw)
-                } else {
-                    add_up(lhs_b.hi, hw)
-                };
-                let strict = cmp_strict && lhs_b.lo == lhs_b.hi;
-                if c.is_finite() {
-                    record_guard_slot(rhs, c, !is_ge, strict, event_idx, historical, state);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn record_guard_slot(
-    target: &DslExpr,
-    c: f64,
-    is_lower: bool,
-    is_strict: bool,
-    event_idx: usize,
-    historical: &HistoricalFixings,
-    state: &mut SsaLoweringState,
-) {
-    if !c.is_finite() {
-        return;
-    }
-    match target {
-        DslExpr::Spot(a) => {
-            let slot = event_idx * state.num_assets + *a;
-            update_guard_entry(state.fixing_guards.get_mut(slot), c, is_lower, is_strict);
-        }
-        DslExpr::Var(v) => {
-            update_guard_entry(state.var_guards.get_mut(*v), c, is_lower, is_strict);
-        }
-        DslExpr::Fixing { asset, fixing } if historical.get(*asset, *fixing).is_none() => {
-            let slot = *fixing * state.num_assets + *asset;
-            update_guard_entry(state.fixing_guards.get_mut(slot), c, is_lower, is_strict);
-        }
-        DslExpr::Hist { asset, time, .. } if *time > 0.0 => {
-            let slot = event_idx * state.num_assets + *asset;
-            update_guard_entry(state.fixing_guards.get_mut(slot), c, is_lower, is_strict);
-        }
-        DslExpr::Neg(inner) => {
-            record_guard_slot(
-                inner, -c, !is_lower, is_strict, event_idx, historical, state,
-            );
-        }
-        DslExpr::Add(a, b) => {
-            if let Some(kb) = eval_const_bounds(b, historical) {
-                let next_c = if is_lower {
-                    add_down(c, -kb.hi)
-                } else {
-                    add_up(c, -kb.lo)
-                };
-                let next_strict =
-                    is_strict && kb.lo == kb.hi && add_down(c, -kb.hi) == add_up(c, -kb.lo);
-                record_guard_slot(
-                    a,
-                    next_c,
-                    is_lower,
-                    next_strict,
-                    event_idx,
-                    historical,
-                    state,
-                );
-            } else if let Some(ka) = eval_const_bounds(a, historical) {
-                let next_c = if is_lower {
-                    add_down(c, -ka.hi)
-                } else {
-                    add_up(c, -ka.lo)
-                };
-                let next_strict =
-                    is_strict && ka.lo == ka.hi && add_down(c, -ka.hi) == add_up(c, -ka.lo);
-                record_guard_slot(
-                    b,
-                    next_c,
-                    is_lower,
-                    next_strict,
-                    event_idx,
-                    historical,
-                    state,
-                );
-            }
-        }
-        DslExpr::Sub(a, b) => {
-            if let Some(kb) = eval_const_bounds(b, historical) {
-                let next_c = if is_lower {
-                    add_down(c, kb.lo)
-                } else {
-                    add_up(c, kb.hi)
-                };
-                let next_strict =
-                    is_strict && kb.lo == kb.hi && add_down(c, kb.lo) == add_up(c, kb.hi);
-                record_guard_slot(
-                    a,
-                    next_c,
-                    is_lower,
-                    next_strict,
-                    event_idx,
-                    historical,
-                    state,
-                );
-            } else if let Some(ka) = eval_const_bounds(a, historical) {
-                let next_c = if is_lower {
-                    add_up(ka.hi, -c)
-                } else {
-                    add_down(ka.lo, -c)
-                };
-                let next_strict =
-                    is_strict && ka.lo == ka.hi && add_down(ka.lo, -c) == add_up(ka.hi, -c);
-                record_guard_slot(
-                    b,
-                    next_c,
-                    !is_lower,
-                    next_strict,
-                    event_idx,
-                    historical,
-                    state,
-                );
-            }
-        }
-        DslExpr::Mul(a, b) => {
-            if let Some(kb) = eval_const_bounds(b, historical)
-                && let Some((next_c, next_is_lower)) = invert_mul_bound(c, kb, is_lower)
-            {
-                let next_strict = is_strict
-                    && kb.lo == kb.hi
-                    && (c == 0.0 || div_down(c, kb.lo) == div_up(c, kb.hi));
-                record_guard_slot(
-                    a,
-                    next_c,
-                    next_is_lower,
-                    next_strict,
-                    event_idx,
-                    historical,
-                    state,
-                );
-            } else if let Some(ka) = eval_const_bounds(a, historical)
-                && let Some((next_c, next_is_lower)) = invert_mul_bound(c, ka, is_lower)
-            {
-                let next_strict = is_strict
-                    && ka.lo == ka.hi
-                    && (c == 0.0 || div_down(c, ka.lo) == div_up(c, ka.hi));
-                record_guard_slot(
-                    b,
-                    next_c,
-                    next_is_lower,
-                    next_strict,
-                    event_idx,
-                    historical,
-                    state,
-                );
-            }
-        }
-        DslExpr::Div(a, b) => {
-            if let Some(kb) = eval_const_bounds(b, historical)
-                && let Some((next_c, next_is_lower)) = invert_div_bound(c, kb, is_lower)
-            {
-                let next_strict = is_strict
-                    && kb.lo == kb.hi
-                    && (c == 0.0 || mul_down(c, kb.lo) == mul_up(c, kb.hi));
-                record_guard_slot(
-                    a,
-                    next_c,
-                    next_is_lower,
-                    next_strict,
-                    event_idx,
-                    historical,
-                    state,
-                );
-            }
-        }
-        DslExpr::Min(a, b) if is_lower => {
-            record_guard_slot(a, c, true, is_strict, event_idx, historical, state);
-            record_guard_slot(b, c, true, is_strict, event_idx, historical, state);
-        }
-        DslExpr::Max(a, b) if !is_lower => {
-            record_guard_slot(a, c, false, is_strict, event_idx, historical, state);
-            record_guard_slot(b, c, false, is_strict, event_idx, historical, state);
-        }
-        _ => {}
-    }
-}
-
-fn update_guard_entry(
-    slot: Option<&mut GuardInterval>,
-    bound: f64,
-    is_lower: bool,
-    is_strict: bool,
-) {
-    let Some(entry) = slot else {
-        return;
-    };
-    if !bound.is_finite() {
-        return;
-    }
-    if is_lower {
-        entry.lo = Some(match entry.lo {
-            Some((prev, prev_s)) => {
-                if bound > prev {
-                    (bound, is_strict)
-                } else if bound < prev {
-                    (prev, prev_s)
-                } else {
-                    (prev, prev_s || is_strict)
-                }
-            }
-            None => (bound, is_strict),
-        });
-    } else {
-        entry.hi = Some(match entry.hi {
-            Some((prev, prev_s)) => {
-                if bound < prev {
-                    (bound, is_strict)
-                } else if bound > prev {
-                    (prev, prev_s)
-                } else {
-                    (prev, prev_s || is_strict)
-                }
-            }
-            None => (bound, is_strict),
-        });
-    }
+// Inside a fuzzy band the C2 weight may round to 0 or 1. Use the signed
+// comparison margin for activity, and the weight only for the blend.
+// Hard conditions use the exact 0/1 result as their margin.
+struct SsaCondition {
+    weight: u16,
+    margin: u16,
 }
 
 fn lower_cond_to_ssa(
@@ -3068,43 +2681,64 @@ fn lower_cond_to_ssa(
     cfg: &ScriptLoweringConfig,
     builder: &mut SsaBuilder,
     state: &SsaLoweringState,
-) -> Result<u16, ScriptDomainError> {
+) -> Result<SsaCondition, ScriptDomainError> {
+    let hw = cfg.half_width;
     match cond {
         DslCond::Compare { lhs, op, rhs } => {
             let l = lower_expr_to_ssa(lhs, event_idx, num_assets, cfg, builder, state)?;
             let r = lower_expr_to_ssa(rhs, event_idx, num_assets, cfg, builder, state)?;
-            if cfg.half_width <= 0.0 && matches!(op, CmpOp::Gt | CmpOp::Lt) {
-                let rev_diff = match op {
-                    CmpOp::Gt => builder.emit_sub(r, l)?,
-                    CmpOp::Lt => builder.emit_sub(l, r)?,
-                    CmpOp::Ge | CmpOp::Le => unreachable!(),
-                };
-                let flipped = builder.emit_smooth_barrier(rev_diff, 0.0, 0.0)?;
-                let one = builder.emit_const(1.0)?;
-                return Ok(builder.emit_sub(one, flipped)?);
-            }
-            let diff = match op {
-                CmpOp::Gt | CmpOp::Ge => builder.emit_sub(l, r)?,
-                CmpOp::Lt | CmpOp::Le => builder.emit_sub(r, l)?,
+            let (x, threshold) = match op {
+                CmpOp::Gt | CmpOp::Ge => (l, r),
+                CmpOp::Lt | CmpOp::Le => (r, l),
             };
-            Ok(builder.emit_smooth_barrier(diff, 0.0, cfg.half_width)?)
+            if hw == 0.0 {
+                let weight = if matches!(op, CmpOp::Gt | CmpOp::Lt) {
+                    let flipped = builder.emit_smooth_step(threshold, x, 0.0)?;
+                    state.opposite_margin(builder, flipped)?
+                } else {
+                    builder.emit_smooth_step(x, threshold, 0.0)?
+                };
+                return Ok(SsaCondition {
+                    weight,
+                    margin: weight,
+                });
+            }
+            let x = state.sum_operand(builder, x, threshold)?;
+            let margin = builder.emit_sub(x, threshold)?;
+            Ok(SsaCondition {
+                weight: builder.emit_smooth_barrier(margin, 0.0, hw)?,
+                margin,
+            })
         }
         DslCond::Not(inner) => {
-            let w = lower_cond_to_ssa(inner, event_idx, num_assets, cfg, builder, state)?;
+            let c = lower_cond_to_ssa(inner, event_idx, num_assets, cfg, builder, state)?;
             let one = builder.emit_const(1.0)?;
-            Ok(builder.emit_sub(one, w)?)
+            Ok(SsaCondition {
+                weight: builder.emit_sub(one, c.weight)?,
+                margin: state.opposite_margin(builder, c.margin)?,
+            })
         }
-        DslCond::And(a, b) => {
-            let w1 = lower_cond_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
-            let w2 = lower_cond_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
-            Ok(builder.emit_mul(w1, w2)?)
-        }
-        DslCond::Or(a, b) => {
-            let w1 = lower_cond_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
-            let w2 = lower_cond_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
-            let sum = builder.emit_add(w1, w2)?;
-            let prod = builder.emit_mul(w1, w2)?;
-            Ok(builder.emit_sub(sum, prod)?)
+        DslCond::And(a, b) | DslCond::Or(a, b) => {
+            let a = lower_cond_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
+            let b = lower_cond_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
+            let conjunction = matches!(cond, DslCond::And(..));
+            let margin = if conjunction {
+                builder.emit_min(a.margin, b.margin)?
+            } else {
+                builder.emit_max(a.margin, b.margin)?
+            };
+            let weight = if hw == 0.0 {
+                margin
+            } else if conjunction {
+                builder.emit_mul(a.weight, b.weight)?
+            } else {
+                // Preserve either fully true operand exactly.
+                let one = builder.emit_const(1.0)?;
+                let complement = builder.emit_sub(one, a.weight)?;
+                let extra = builder.emit_mul(complement, b.weight)?;
+                builder.emit_add(a.weight, extra)?
+            };
+            Ok(SsaCondition { weight, margin })
         }
     }
 }
@@ -3143,77 +2777,31 @@ fn lower_expr_to_ssa(
         DslExpr::Add(a, b) => {
             let ra = lower_expr_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
             let rb = lower_expr_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
-            Ok(builder.emit_add(ra, rb)?)
+            Ok(state.add(builder, ra, rb)?)
         }
         DslExpr::Sub(a, b) => {
             let ra = lower_expr_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
             let rb = lower_expr_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
+            let ra = state.sum_operand(builder, ra, rb)?;
             Ok(builder.emit_sub(ra, rb)?)
         }
         DslExpr::Mul(a, b) => {
             let ra = lower_expr_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
             let rb = lower_expr_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
+            let ra = if [ra, rb]
+                .into_iter()
+                .any(|r| builder.const_of(r).is_some_and(|v| v.abs() <= 1.0))
+            {
+                ra
+            } else {
+                state.operand(builder, ra, 0.0)?
+            };
             Ok(builder.emit_mul(ra, rb)?)
         }
         DslExpr::Div(a, b) => {
             let ra = lower_expr_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
-            let mut rb = lower_expr_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
-            let mut clamped_nonzero = false;
-            if state.branch_depth > 0
-                && let Some(guard) =
-                    infer_guarded_divisor_bounds(b, event_idx, &cfg.historical, state)
-            {
-                if let Some((pos_lo, strict_lo)) = guard.lo
-                    && (pos_lo > 0.0 || (pos_lo == 0.0 && strict_lo))
-                {
-                    if pos_lo >= 1e-100 {
-                        let lo_reg = builder.emit_const(pos_lo)?;
-                        rb = builder.emit_max(rb, lo_reg)?;
-                    } else {
-                        let thr = builder.emit_const(pos_lo)?;
-                        let mask_out = if strict_lo {
-                            let diff = builder.emit_sub(thr, rb)?;
-                            builder.emit_smooth_barrier(diff, 0.0, 0.0)?
-                        } else {
-                            let diff = builder.emit_sub(rb, thr)?;
-                            let mask_in = builder.emit_smooth_barrier(diff, 0.0, 0.0)?;
-                            let one = builder.emit_const(1.0)?;
-                            builder.emit_sub(one, mask_in)?
-                        };
-                        let one = builder.emit_const(1.0)?;
-                        rb = builder.emit_mux(mask_out, one, rb)?;
-                    }
-                    clamped_nonzero = true;
-                } else if let Some((neg_hi, strict_hi)) = guard.hi
-                    && (neg_hi < 0.0 || (neg_hi == 0.0 && strict_hi))
-                {
-                    if neg_hi <= -1e-100 {
-                        let hi_reg = builder.emit_const(neg_hi)?;
-                        rb = builder.emit_min(rb, hi_reg)?;
-                    } else {
-                        let thr = builder.emit_const(neg_hi)?;
-                        let mask_out = if strict_hi {
-                            let diff = builder.emit_sub(rb, thr)?;
-                            builder.emit_smooth_barrier(diff, 0.0, 0.0)?
-                        } else {
-                            let diff = builder.emit_sub(thr, rb)?;
-                            let mask_in = builder.emit_smooth_barrier(diff, 0.0, 0.0)?;
-                            let one = builder.emit_const(1.0)?;
-                            builder.emit_sub(one, mask_in)?
-                        };
-                        let neg_one = builder.emit_const(-1.0)?;
-                        rb = builder.emit_mux(mask_out, neg_one, rb)?;
-                    }
-                    clamped_nonzero = true;
-                }
-            }
-            if !clamped_nonzero && let Some(bw) = state.branch_weight {
-                let zero = builder.emit_const(0.0)?;
-                let neg_bw = builder.emit_sub(zero, bw)?;
-                let inactive = builder.emit_smooth_barrier(neg_bw, 0.0, 0.0)?;
-                let one = builder.emit_const(1.0)?;
-                rb = builder.emit_mux(inactive, one, rb)?;
-            }
+            let rb = lower_expr_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
+            let rb = state.operand(builder, rb, 1.0)?;
             Ok(builder.emit_div(ra, rb)?)
         }
         DslExpr::Min(a, b) => {
@@ -3243,178 +2831,6 @@ fn lower_expr_to_ssa(
             let rx = lower_expr_to_ssa(x, event_idx, num_assets, cfg, builder, state)?;
             Ok(builder.emit_smooth_barrier(rx, *threshold, *half_width)?)
         }
-    }
-}
-
-fn scale_partial_bounds_by_const(bounds: GuardInterval, k: IntervalBounds) -> GuardInterval {
-    let GuardInterval { lo, hi } = bounds;
-    if k.lo == 0.0 && k.hi == 0.0 {
-        return GuardInterval {
-            lo: Some((0.0, false)),
-            hi: Some((0.0, false)),
-        };
-    }
-    let exact_k = k.lo == k.hi;
-    if k.lo > 0.0 {
-        let lo = lo.and_then(|(l, s)| {
-            let down = mul_down(l, if l >= 0.0 { k.lo } else { k.hi });
-            let up = mul_up(l, if l >= 0.0 { k.hi } else { k.lo });
-            down.is_finite()
-                .then_some((down, s && exact_k && (l == 0.0 || down == up)))
-        });
-        let hi = hi.and_then(|(h, s)| {
-            let up = mul_up(h, if h >= 0.0 { k.hi } else { k.lo });
-            let down = mul_down(h, if h >= 0.0 { k.lo } else { k.hi });
-            up.is_finite()
-                .then_some((up, s && exact_k && (h == 0.0 || down == up)))
-        });
-        GuardInterval { lo, hi }
-    } else if k.hi < 0.0 {
-        let next_lo = hi.and_then(|(h, s)| {
-            let down = mul_down(h, if h >= 0.0 { k.lo } else { k.hi });
-            let up = mul_up(h, if h >= 0.0 { k.hi } else { k.lo });
-            down.is_finite()
-                .then_some((down, s && exact_k && (h == 0.0 || down == up)))
-        });
-        let next_hi = lo.and_then(|(l, s)| {
-            let up = mul_up(l, if l >= 0.0 { k.hi } else { k.lo });
-            let down = mul_down(l, if l >= 0.0 { k.lo } else { k.hi });
-            up.is_finite()
-                .then_some((up, s && exact_k && (l == 0.0 || down == up)))
-        });
-        GuardInterval {
-            lo: next_lo,
-            hi: next_hi,
-        }
-    } else {
-        GuardInterval::default()
-    }
-}
-
-fn div_partial_bounds_by_const(bounds: GuardInterval, k: IntervalBounds) -> GuardInterval {
-    let GuardInterval { lo, hi } = bounds;
-    let exact_k = k.lo == k.hi;
-    if k.lo > 0.0 {
-        let lo = lo.and_then(|(l, s)| {
-            let down = div_down(l, if l >= 0.0 { k.hi } else { k.lo });
-            let up = div_up(l, if l >= 0.0 { k.lo } else { k.hi });
-            down.is_finite()
-                .then_some((down, s && exact_k && (l == 0.0 || down == up)))
-        });
-        let hi = hi.and_then(|(h, s)| {
-            let up = div_up(h, if h >= 0.0 { k.lo } else { k.hi });
-            let down = div_down(h, if h >= 0.0 { k.hi } else { k.lo });
-            up.is_finite()
-                .then_some((up, s && exact_k && (h == 0.0 || down == up)))
-        });
-        GuardInterval { lo, hi }
-    } else if k.hi < 0.0 {
-        let next_lo = hi.and_then(|(h, s)| {
-            let down = div_down(h, if h >= 0.0 { k.hi } else { k.lo });
-            let up = div_up(h, if h >= 0.0 { k.lo } else { k.hi });
-            down.is_finite()
-                .then_some((down, s && exact_k && (h == 0.0 || down == up)))
-        });
-        let next_hi = lo.and_then(|(l, s)| {
-            let up = div_up(l, if l >= 0.0 { k.lo } else { k.hi });
-            let down = div_down(l, if l >= 0.0 { k.hi } else { k.lo });
-            up.is_finite()
-                .then_some((up, s && exact_k && (l == 0.0 || down == up)))
-        });
-        GuardInterval {
-            lo: next_lo,
-            hi: next_hi,
-        }
-    } else {
-        GuardInterval::default()
-    }
-}
-
-fn infer_guarded_divisor_bounds(
-    expr: &DslExpr,
-    event_idx: usize,
-    historical: &HistoricalFixings,
-    state: &SsaLoweringState,
-) -> Option<GuardInterval> {
-    if let Some(kb) = eval_const_bounds(expr, historical) {
-        return Some(GuardInterval {
-            lo: Some((kb.lo, false)),
-            hi: Some((kb.hi, false)),
-        });
-    }
-    match expr {
-        DslExpr::Spot(a) => state
-            .fixing_guards
-            .get(event_idx * state.num_assets + *a)
-            .copied(),
-        DslExpr::Var(v) => state.var_guards.get(*v).copied(),
-        DslExpr::Fixing { asset, fixing } if historical.get(*asset, *fixing).is_none() => state
-            .fixing_guards
-            .get(*fixing * state.num_assets + *asset)
-            .copied(),
-        DslExpr::Hist { asset, time, .. } if *time > 0.0 => state
-            .fixing_guards
-            .get(event_idx * state.num_assets + *asset)
-            .copied(),
-        DslExpr::Neg(x) => {
-            let g = infer_guarded_divisor_bounds(x, event_idx, historical, state)?;
-            Some(GuardInterval {
-                lo: g.hi.map(|(h, s)| (-h, s)),
-                hi: g.lo.map(|(l, s)| (-l, s)),
-            })
-        }
-        DslExpr::Add(lhs, rhs) => {
-            let ga = infer_guarded_divisor_bounds(lhs, event_idx, historical, state)?;
-            let gb = infer_guarded_divisor_bounds(rhs, event_idx, historical, state)?;
-            Some(GuardInterval {
-                lo: ga.lo.zip(gb.lo).and_then(|((a, sa), (b, sb))| {
-                    let down = add_down(a, b);
-                    down.is_finite()
-                        .then_some((down, (sa || sb) && down == add_up(a, b)))
-                }),
-                hi: ga.hi.zip(gb.hi).and_then(|((a, sa), (b, sb))| {
-                    let up = add_up(a, b);
-                    up.is_finite()
-                        .then_some((up, (sa || sb) && up == add_down(a, b)))
-                }),
-            })
-        }
-        DslExpr::Sub(lhs, rhs) => {
-            let ga = infer_guarded_divisor_bounds(lhs, event_idx, historical, state)?;
-            let gb = infer_guarded_divisor_bounds(rhs, event_idx, historical, state)?;
-            Some(GuardInterval {
-                lo: ga.lo.zip(gb.hi).and_then(|((a, sa), (b, sb))| {
-                    let down = add_down(a, -b);
-                    down.is_finite()
-                        .then_some((down, (sa || sb) && down == add_up(a, -b)))
-                }),
-                hi: ga.hi.zip(gb.lo).and_then(|((a, sa), (b, sb))| {
-                    let up = add_up(a, -b);
-                    up.is_finite()
-                        .then_some((up, (sa || sb) && up == add_down(a, -b)))
-                }),
-            })
-        }
-        DslExpr::Mul(lhs, rhs) => {
-            if let Some(kb) = eval_const_bounds(rhs, historical) {
-                let b = infer_guarded_divisor_bounds(lhs, event_idx, historical, state)?;
-                Some(scale_partial_bounds_by_const(b, kb))
-            } else if let Some(ka) = eval_const_bounds(lhs, historical) {
-                let b = infer_guarded_divisor_bounds(rhs, event_idx, historical, state)?;
-                Some(scale_partial_bounds_by_const(b, ka))
-            } else {
-                None
-            }
-        }
-        DslExpr::Div(lhs, rhs) => {
-            if let Some(kb) = eval_const_bounds(rhs, historical) {
-                let b = infer_guarded_divisor_bounds(lhs, event_idx, historical, state)?;
-                Some(div_partial_bounds_by_const(b, kb))
-            } else {
-                None
-            }
-        }
-        _ => None,
     }
 }
 
@@ -3655,10 +3071,13 @@ pub fn compile_dsl_fuzzy(
         return Err(ScriptDomainError::InvalidHalfWidth(half_width));
     }
     validate_program_structure(prog, &historical, false)?;
+    let num_assets = prog.num_assets();
+    checked_slots::<f64>(prog.events.len().saturating_mul(num_assets))?;
+    let num_currencies = checked_slots::<f64>(prog.num_currencies())?;
     Ok(CompiledDslProgram {
         program: prog.clone(),
-        num_assets: prog.num_assets(),
-        num_currencies: prog.num_currencies(),
+        num_assets,
+        num_currencies,
         half_width,
         historical,
     })
@@ -3701,8 +3120,8 @@ pub fn evaluate_compiled_dsl_path<T: Real>(
     ql_ad::TapeScope::rollback_on_err(|| {
         let num_events = compiled.program.events.len();
         let num_assets = compiled.num_assets;
-        let num_ccy = compiled.num_currencies;
-        let required_spots = num_events * num_assets;
+        let num_ccy = checked_slots::<T>(compiled.num_currencies)?;
+        let required_spots = checked_slots::<T>(num_events.saturating_mul(num_assets))?;
 
         if path_spots.len() < required_spots {
             return Err(ScriptDomainError::InvalidEvaluationInput(format!(
@@ -3846,13 +3265,25 @@ fn eval_generic_block<T: Real>(
         match stmt {
             DslStmt::Assign { var, expr } => {
                 let val = eval_generic_expr(expr, event_idx, compiled, path_spots, &state.vars)?;
-                state.vars[*var] = val;
+                let num_vars = state.vars.len();
+                *state
+                    .vars
+                    .get_mut(*var)
+                    .ok_or(ScriptDomainError::InvalidVariableIndex {
+                        index: *var,
+                        num_vars,
+                    })? = val;
             }
             DslStmt::Pay {
                 amount,
                 currency_index,
                 discount_time,
             } => {
+                if *currency_index >= num_ccy {
+                    return Err(ScriptDomainError::InvalidEvaluationInput(
+                        "payment currency exceeds the compiled slot count".into(),
+                    ));
+                }
                 let amt = eval_generic_expr(amount, event_idx, compiled, path_spots, &state.vars)?;
                 let df = discount_factor_for_ccy(discount_rates, *currency_index, *discount_time);
                 let contrib = state.alive * amt * df;
@@ -4070,7 +3501,7 @@ fn eval_generic_cond<T: Real>(
             } else if t2 == FuzzyTruth::Zero {
                 (w1, t1)
             } else {
-                (w1 + w2 - w1 * w2, FuzzyTruth::Fuzzy)
+                (w1 + (T::one() - w1) * w2, FuzzyTruth::Fuzzy)
             })
         }
     }
@@ -4083,22 +3514,35 @@ fn eval_generic_expr<T: Real>(
     path_spots: &[T],
     vars: &[T],
 ) -> Result<T, ScriptDomainError> {
+    let spot = |event: usize, asset: usize| {
+        if event > event_idx || asset >= compiled.num_assets {
+            return Err(ScriptDomainError::InvalidEvaluationInput(
+                "observation exceeds the available event or asset slots".into(),
+            ));
+        }
+        Ok(path_spots[event * compiled.num_assets + asset])
+    };
     let val = match expr {
         DslExpr::Const(v) => T::from_f64(*v),
-        DslExpr::Var(idx) => vars[*idx],
-        DslExpr::Spot(asset) => path_spots[event_idx * compiled.num_assets + *asset],
+        DslExpr::Var(idx) => *vars
+            .get(*idx)
+            .ok_or(ScriptDomainError::InvalidVariableIndex {
+                index: *idx,
+                num_vars: vars.len(),
+            })?,
+        DslExpr::Spot(asset) => spot(event_idx, *asset)?,
         DslExpr::Fixing { asset, fixing } => {
             if let Some(v) = compiled.historical.get(*asset, *fixing) {
                 T::from_f64(v)
             } else {
-                path_spots[*fixing * compiled.num_assets + *asset]
+                spot(*fixing, *asset)?
             }
         }
         DslExpr::Hist { asset, time, value } => {
             if *time <= 0.0 {
                 T::from_f64(*value)
             } else {
-                path_spots[event_idx * compiled.num_assets + *asset]
+                spot(event_idx, *asset)?
             }
         }
         DslExpr::Neg(x) => -eval_generic_expr(x, event_idx, compiled, path_spots, vars)?,

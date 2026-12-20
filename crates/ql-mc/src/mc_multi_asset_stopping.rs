@@ -2,6 +2,7 @@
 //! with two-stage out-of-sample valuation and pathwise frozen-policy `Dual` AD sensitivities,
 //! plus multi-asset roofed/floored Asian portfolio performance (`MCPagodaEngine`).
 
+use crate::sample_moments::{AntitheticStats, MonteCarloMoments};
 use crate::{
     BridgeOrdering, BridgeUnits, BrownianSequence, Mt19937UniformRng, PhiloxRng,
     SobolBrownianGenerator, SobolFamily,
@@ -45,7 +46,28 @@ impl fmt::Display for MultiAssetMcError {
     }
 }
 
+impl From<crate::SampleError> for MultiAssetMcError {
+    fn from(error: crate::SampleError) -> Self {
+        Self::InvalidInput(error.to_string())
+    }
+}
+
 impl std::error::Error for MultiAssetMcError {}
+
+pub(crate) fn check_dimension(
+    expected: usize,
+    actual: usize,
+    context: &'static str,
+) -> Result<(), MultiAssetMcError> {
+    if actual != expected {
+        return Err(MultiAssetMcError::DimensionMismatch {
+            expected,
+            actual,
+            context,
+        });
+    }
+    Ok(())
+}
 
 /// Matrix square-root factorization for correlating independent Brownian increments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,33 +290,38 @@ pub fn spectral_pseudo_sqrt(corr: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, MultiAss
 }
 
 fn validate_correlation_shape(corr: &[Vec<f64>]) -> Result<(), MultiAssetMcError> {
+    validate_correlation_entries(corr, 1e-10, 1.0 + 1e-12)
+}
+
+pub(crate) fn validate_correlation_entries(
+    corr: &[Vec<f64>],
+    tolerance: f64,
+    magnitude_limit: f64,
+) -> Result<(), MultiAssetMcError> {
     let n = corr.len();
     if n == 0 {
         return Err(MultiAssetMcError::InvalidCorrelation(
             "empty correlation matrix".into(),
         ));
     }
-    if let Some(row) = corr.iter().find(|row| row.len() != n) {
-        return Err(MultiAssetMcError::DimensionMismatch {
-            expected: n,
-            actual: row.len(),
-            context: "correlation matrix row",
-        });
+    // Validate every width before reading the transposed entries below.
+    for row in corr {
+        check_dimension(n, row.len(), "correlation matrix row")?;
     }
     for (i, row) in corr.iter().enumerate() {
-        if !row[i].is_finite() || (row[i] - 1.0).abs() > 1e-10 {
+        if !row[i].is_finite() || (row[i] - 1.0).abs() > tolerance {
             return Err(MultiAssetMcError::InvalidCorrelation(format!(
                 "diagonal entry ({i},{i}) = {} must be 1.0",
                 row[i]
             )));
         }
         for (j, &rij) in row.iter().enumerate() {
-            if !rij.is_finite() || !(-1.0 - 1e-12..=1.0 + 1e-12).contains(&rij) {
+            if !rij.is_finite() || rij.abs() > magnitude_limit {
                 return Err(MultiAssetMcError::InvalidCorrelation(format!(
                     "entry ({i},{j}) = {rij} outside [-1, 1]"
                 )));
             }
-            if (rij - corr[j][i]).abs() > 1e-10 {
+            if (rij - corr[j][i]).abs() > tolerance {
                 return Err(MultiAssetMcError::InvalidCorrelation(format!(
                     "correlation matrix is not symmetric at ({i},{j})"
                 )));
@@ -414,13 +441,7 @@ fn validate_basket_payoff(
 ) -> Result<(), MultiAssetMcError> {
     match kind {
         BasketPayoffKind::Weighted(w) => {
-            if w.len() != n_assets {
-                return Err(MultiAssetMcError::DimensionMismatch {
-                    expected: n_assets,
-                    actual: w.len(),
-                    context: "Weighted basket weights",
-                });
-            }
+            check_dimension(n_assets, w.len(), "Weighted basket weights")?;
             if w.iter().any(|x| !x.is_finite()) {
                 return Err(MultiAssetMcError::InvalidInput(
                     "basket weights must be finite".into(),
@@ -428,13 +449,7 @@ fn validate_basket_payoff(
             }
         }
         BasketPayoffKind::Spread => {
-            if n_assets != 2 {
-                return Err(MultiAssetMcError::DimensionMismatch {
-                    expected: 2,
-                    actual: n_assets,
-                    context: "Spread basket requires 2 assets",
-                });
-            }
+            check_dimension(2, n_assets, "Spread basket requires 2 assets")?;
         }
         BasketPayoffKind::EqualWeight | BasketPayoffKind::MinOf | BasketPayoffKind::MaxOf => {}
     }
@@ -477,6 +492,16 @@ fn basket_aggregate_ad<T: Real>(kind: &BasketPayoffKind, spots: &[T]) -> T {
 }
 
 #[inline]
+fn check_path_value<T: Real>(value: T) -> Result<(), MultiAssetMcError> {
+    if !value.all_lanes_finite() {
+        return Err(MultiAssetMcError::InvalidInput(
+            "non-finite American basket path".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
 fn basket_intrinsic_ad<T: Real>(
     kind: &BasketPayoffKind,
     spots: &[T],
@@ -489,6 +514,73 @@ fn basket_intrinsic_ad<T: Real>(
     } else {
         (strike - agg).max_val(T::zero())
     }
+}
+
+pub(crate) fn check_basis_size(
+    d: usize,
+    degree: usize,
+    extra: usize,
+    maximum: usize,
+) -> Result<(), MultiAssetMcError> {
+    // Count C(d + degree, degree) before enumerating multi-indices.
+    let mut count = 1u128;
+    let k = degree.min(d);
+    for i in 1..=k {
+        count = count.saturating_mul((d.max(degree) as u128) + i as u128) / i as u128;
+        if count > maximum as u128 {
+            break;
+        }
+    }
+    if count.saturating_add(extra as u128) > maximum as u128 {
+        return Err(MultiAssetMcError::InvalidInput(format!(
+            "LSMC polynomial basis exceeds {maximum} entries for d={d}, degree={degree}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_frozen_basis(
+    d: usize,
+    degree: usize,
+    scale: f64,
+    indices: &[Vec<usize>],
+) -> Result<(), MultiAssetMcError> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(MultiAssetMcError::InvalidInput(
+            "frozen policy state_scale must be finite and positive".into(),
+        ));
+    }
+    if degree
+        .checked_add(1)
+        .and_then(|stride| d.checked_mul(stride))
+        .is_none_or(|len| len > isize::MAX as usize / size_of::<f64>())
+    {
+        return Err(MultiAssetMcError::InvalidInput(
+            "frozen policy basis workspace overflow".into(),
+        ));
+    }
+    for tuple in indices {
+        check_dimension(d, tuple.len(), "frozen policy multi_index")?;
+        if tuple.iter().any(|&exp| exp > degree) {
+            return Err(MultiAssetMcError::InvalidInput(
+                "frozen policy multi_index degree exceeds basis_degree".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_coefficients(
+    row: &[f64],
+    basis_len: usize,
+) -> Result<(), MultiAssetMcError> {
+    check_dimension(basis_len, row.len(), "frozen policy coeff row")?;
+    if row.iter().any(|c| !c.is_finite()) {
+        return Err(MultiAssetMcError::InvalidInput(
+            "frozen policy coefficients must be finite".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Calibrated Longstaff–Schwartz exercise boundary policy for a multi-asset American/Bermudan option.
@@ -521,6 +613,23 @@ impl AmericanBasketPolicy {
     /// Total number of regression basis functions per exercise step.
     pub fn basis_len(&self) -> usize {
         self.multi_indices.len() + usize::from(self.include_payoff_basis)
+    }
+
+    fn validate(&self, d: usize, steps: usize) -> Result<(), MultiAssetMcError> {
+        check_dimension(d, self.n_assets, "policy n_assets")?;
+        check_dimension(steps, self.n_steps, "policy n_steps")?;
+        check_dimension(steps, self.coeffs.len(), "policy coeffs")?;
+        if !self.in_sample_price.is_finite() || !self.in_sample_continuation.is_finite() {
+            return Err(MultiAssetMcError::InvalidInput(
+                "non-finite policy valuation".into(),
+            ));
+        }
+        validate_frozen_basis(d, self.basis_degree, self.state_scale, &self.multi_indices)?;
+        // Step zero is unused. Empty later rows mean no continuation regression was fitted.
+        for row in self.coeffs.iter().skip(1).filter(|row| !row.is_empty()) {
+            validate_coefficients(row, self.basis_len())?;
+        }
+        Ok(())
     }
 
     fn eval_basis(&self, spots: &[f64], intrinsic_val: f64, out: &mut [f64]) {
@@ -619,20 +728,8 @@ impl McAmericanBasketSpec {
                 "at least one asset is required".into(),
             ));
         }
-        if self.vols.len() != d {
-            return Err(MultiAssetMcError::DimensionMismatch {
-                expected: d,
-                actual: self.vols.len(),
-                context: "vols",
-            });
-        }
-        if self.divs.len() != d {
-            return Err(MultiAssetMcError::DimensionMismatch {
-                expected: d,
-                actual: self.divs.len(),
-                context: "divs",
-            });
-        }
+        check_dimension(d, self.vols.len(), "vols")?;
+        check_dimension(d, self.divs.len(), "divs")?;
         if self.spots.iter().any(|&s| !s.is_finite() || s <= 0.0) {
             return Err(MultiAssetMcError::InvalidInput(
                 "spots must be finite and strictly positive".into(),
@@ -660,15 +757,8 @@ impl McAmericanBasketSpec {
             ));
         }
         validate_basket_payoff(&self.payoff_kind, d)?;
-        validate_correlation_shape(&self.correlation)?;
-        if self.correlation.len() != d {
-            return Err(MultiAssetMcError::DimensionMismatch {
-                expected: d,
-                actual: self.correlation.len(),
-                context: "correlation matrix",
-            });
-        }
-        Ok(())
+        check_dimension(d, self.correlation.len(), "correlation matrix")?;
+        validate_correlation_shape(&self.correlation)
     }
 }
 
@@ -715,29 +805,87 @@ pub struct McAmericanBasketResult {
     pub policy: AmericanBasketPolicy,
 }
 
-/// Stream of time-major independent standard-normal path increments `dw_std[step * d + factor]`
-/// (each entry $\sim \mathcal{N}(0, 1)$, i.e., before $\sqrt{\Delta t}$ scaling).
-pub(crate) enum NormalPathSource {
-    Philox {
-        rng: PhiloxRng,
-        antithetic: bool,
-        factors: usize,
-        steps: usize,
-        path_idx: usize,
-        cached_base: Vec<f64>,
-    },
-    Mt19937 {
-        rng: Box<Mt19937UniformRng>,
-        antithetic: bool,
-        path_idx: usize,
-        cached_base: Vec<f64>,
-    },
-    QmcBridge {
-        bridge_gen: SobolBrownianGenerator,
-    },
+pub(crate) fn checked_path_len(
+    n_paths: usize,
+    steps: usize,
+    factors: usize,
+) -> Result<usize, MultiAssetMcError> {
+    n_paths
+        .checked_mul(steps)
+        .and_then(|n| n.checked_mul(factors))
+        .filter(|&n| n > 0 && n <= isize::MAX as usize / size_of::<f64>())
+        .ok_or_else(|| MultiAssetMcError::InvalidInput("path dimension overflow".into()))
+}
+
+impl MultiAssetPathDriver {
+    pub(crate) fn checked_qmc_skip(
+        self,
+        skip: usize,
+        count: usize,
+    ) -> Result<u32, MultiAssetMcError> {
+        if matches!(self, Self::Philox { .. } | Self::Mt19937 { .. }) {
+            return Ok(0);
+        }
+        // u32::MAX is the exhausted cursor, not a drawable ordinal.
+        if skip
+            .checked_add(count)
+            .is_none_or(|end| end > u32::MAX as usize)
+        {
+            return Err(MultiAssetMcError::SequenceError(
+                "QMC path range exhausted".into(),
+            ));
+        }
+        Ok(skip as u32)
+    }
+
+    fn path_dimension(self, factors: usize, steps: usize) -> Result<usize, MultiAssetMcError> {
+        let total = checked_path_len(1, steps, factors)?;
+        match self {
+            Self::Philox { .. } if factors.div_ceil(4) * steps - 1 > u32::MAX as usize => Err(
+                MultiAssetMcError::InvalidInput("Philox step counter overflow".into()),
+            ),
+            Self::SobolBridge { .. } | Self::BurleyBridge { .. }
+                if total > crate::MAX_SOBOL_DIMENSION =>
+            {
+                Err(MultiAssetMcError::SequenceError(
+                    crate::QmcError::InvalidDimension.to_string(),
+                ))
+            }
+            _ => Ok(total),
+        }
+    }
+}
+
+enum NormalGenerator {
+    Philox { rng: PhiloxRng, factors: usize },
+    Mt19937(Box<Mt19937UniformRng>),
+    QmcBridge(Box<SobolBrownianGenerator>),
+}
+
+/// Independent standard-normal increments in time-major order, before sqrt(dt) scaling.
+pub(crate) struct NormalPathSource {
+    generator: NormalGenerator,
+    path_idx: usize,
+    dimension: usize,
+    cached_base: Option<Vec<f64>>,
 }
 
 impl NormalPathSource {
+    fn on_uniform_grid(
+        driver: MultiAssetPathDriver,
+        factors: usize,
+        steps: usize,
+        expiry: f64,
+        seed: u64,
+        qmc_skip_paths: u32,
+    ) -> Result<Self, MultiAssetMcError> {
+        driver.path_dimension(factors, steps)?;
+        let times = (1..=steps)
+            .map(|k| expiry * (k as f64) / (steps as f64))
+            .collect();
+        Self::try_new(driver, factors, times, seed, qmc_skip_paths)
+    }
+
     pub(crate) fn try_new(
         driver: MultiAssetPathDriver,
         factors: usize,
@@ -745,168 +893,124 @@ impl NormalPathSource {
         seed: u64,
         qmc_skip_paths: u32,
     ) -> Result<Self, MultiAssetMcError> {
-        let steps = times.len();
-        let total = factors
-            .checked_mul(steps)
-            .filter(|&n| n > 0 && n <= isize::MAX as usize / std::mem::size_of::<f64>())
-            .ok_or_else(|| MultiAssetMcError::InvalidInput("path dimension".into()))?;
+        let total = driver.path_dimension(factors, times.len())?;
         if times.iter().any(|t| !t.is_finite() || *t <= 0.)
             || times.windows(2).any(|w| w[0] >= w[1])
-            || matches!(driver, MultiAssetPathDriver::Philox { .. })
-                && (factors.div_ceil(4) * steps - 1) > u32::MAX as usize
         {
-            return Err(MultiAssetMcError::InvalidInput(
-                "invalid path times or generator counter".into(),
-            ));
+            return Err(MultiAssetMcError::InvalidInput("invalid path times".into()));
         }
 
-        match driver {
-            MultiAssetPathDriver::Philox { antithetic } => Ok(Self::Philox {
-                rng: PhiloxRng::new(seed),
-                antithetic,
+        let bridge = |ordering, sequence| {
+            let mut generator = SobolBrownianGenerator::try_new(
                 factors,
-                steps,
-                path_idx: 0,
-                cached_base: vec![0.0; total],
-            }),
-            MultiAssetPathDriver::Mt19937 { antithetic } => Ok(Self::Mt19937 {
-                rng: Box::new(Mt19937UniformRng::new(seed)),
+                times,
+                ordering,
+                BridgeUnits::Normalized,
+                sequence,
+            )
+            .map_err(|e| MultiAssetMcError::SequenceError(e.to_string()))?;
+            if qmc_skip_paths > 0 {
+                generator
+                    .seek(qmc_skip_paths)
+                    .map_err(|e| MultiAssetMcError::SequenceError(e.to_string()))?;
+            }
+            Ok::<_, MultiAssetMcError>((NormalGenerator::QmcBridge(Box::new(generator)), false))
+        };
+        let (generator, antithetic) = match driver {
+            MultiAssetPathDriver::Philox { antithetic } => (
+                NormalGenerator::Philox {
+                    rng: PhiloxRng::new(seed),
+                    factors,
+                },
                 antithetic,
-                path_idx: 0,
-                cached_base: vec![0.0; total],
-            }),
+            ),
+            MultiAssetPathDriver::Mt19937 { antithetic } => (
+                NormalGenerator::Mt19937(Box::new(Mt19937UniformRng::new(seed))),
+                antithetic,
+            ),
             MultiAssetPathDriver::SobolBridge {
                 family,
                 direction_seed,
                 ordering,
-            } => {
-                let mut bridge_gen = SobolBrownianGenerator::try_new(
-                    factors,
-                    times,
-                    ordering,
-                    BridgeUnits::Normalized,
-                    BrownianSequence::Sobol {
-                        family,
-                        direction_seed,
-                    },
-                )
-                .map_err(|e| MultiAssetMcError::SequenceError(e.to_string()))?;
-                if qmc_skip_paths > 0 {
-                    bridge_gen
-                        .seek(qmc_skip_paths)
-                        .map_err(|e| MultiAssetMcError::SequenceError(e.to_string()))?;
-                }
-                Ok(Self::QmcBridge { bridge_gen })
-            }
+            } => bridge(
+                ordering,
+                BrownianSequence::Sobol {
+                    family,
+                    direction_seed,
+                },
+            )?,
             MultiAssetPathDriver::BurleyBridge {
                 family,
                 direction_seed,
                 scramble_seed,
                 ordering,
-            } => {
-                let eff_scramble = if scramble_seed == 0 { 1 } else { scramble_seed };
-                let mut bridge_gen = SobolBrownianGenerator::try_new(
-                    factors,
-                    times,
-                    ordering,
-                    BridgeUnits::Normalized,
-                    BrownianSequence::Burley {
-                        family,
-                        direction_seed,
-                        scramble_seed: eff_scramble,
-                    },
-                )
-                .map_err(|e| MultiAssetMcError::SequenceError(e.to_string()))?;
-                if qmc_skip_paths > 0 {
-                    bridge_gen
-                        .seek(qmc_skip_paths)
-                        .map_err(|e| MultiAssetMcError::SequenceError(e.to_string()))?;
-                }
-                Ok(Self::QmcBridge { bridge_gen })
-            }
-        }
+            } => bridge(
+                ordering,
+                BrownianSequence::Burley {
+                    family,
+                    direction_seed,
+                    scramble_seed: scramble_seed.max(1),
+                },
+            )?,
+        };
+        Ok(Self {
+            generator,
+            path_idx: 0,
+            dimension: total,
+            cached_base: antithetic.then(|| vec![0.0; total]),
+        })
     }
 
     pub(crate) fn is_antithetic(&self) -> bool {
-        match self {
-            Self::Philox { antithetic, .. } | Self::Mt19937 { antithetic, .. } => *antithetic,
-            Self::QmcBridge { .. } => false,
-        }
+        self.cached_base.is_some()
     }
 
     pub(crate) fn next_standard_normals(
         &mut self,
         out: &mut [f64],
     ) -> Result<(), MultiAssetMcError> {
-        match self {
-            Self::Philox {
-                rng,
-                antithetic,
-                factors,
-                steps,
-                path_idx,
-                cached_base,
-            } => {
-                if *antithetic && *path_idx % 2 == 1 {
-                    for (dst, &src) in out.iter_mut().zip(cached_base.iter()) {
-                        *dst = -src;
-                    }
-                    *path_idx += 1;
-                    return Ok(());
-                }
-                let stream_id = if *antithetic {
-                    (*path_idx / 2) as u64
-                } else {
-                    *path_idx as u64
-                };
-                let chunks_per_step = factors.div_ceil(4);
-                for s in 0..*steps {
-                    let row = &mut out[s * *factors..(s + 1) * *factors];
-                    for c in 0..chunks_per_step {
-                        let z4 = rng.normal4(stream_id, (s * chunks_per_step + c) as u32);
-                        let base = c * 4;
-                        let take = (*factors - base).min(4);
-                        row[base..base + take].copy_from_slice(&z4[..take]);
-                    }
-                }
-                if *antithetic {
-                    cached_base.copy_from_slice(out);
-                }
-                *path_idx += 1;
-                Ok(())
+        check_dimension(self.dimension, out.len(), "normal path buffer")?;
+        if let Some(base) = &self.cached_base
+            && self.path_idx % 2 == 1
+        {
+            for (dst, &src) in out.iter_mut().zip(base) {
+                *dst = -src;
             }
-            Self::Mt19937 {
-                rng,
-                antithetic,
-                path_idx,
-                cached_base,
-            } => {
-                if *antithetic && *path_idx % 2 == 1 {
-                    for (dst, &src) in out.iter_mut().zip(cached_base.iter()) {
-                        *dst = -src;
+        } else {
+            match &mut self.generator {
+                NormalGenerator::Philox { rng, factors } => {
+                    let stream_id = if self.cached_base.is_some() {
+                        self.path_idx / 2
+                    } else {
+                        self.path_idx
+                    };
+                    let chunks_per_step = factors.div_ceil(4);
+                    for (step, row) in out.chunks_exact_mut(*factors).enumerate() {
+                        for (block, chunk) in row.chunks_mut(4).enumerate() {
+                            let counter = (step * chunks_per_step + block) as u32;
+                            let draws = rng.normal4(stream_id as u64, counter);
+                            chunk.copy_from_slice(&draws[..chunk.len()]);
+                        }
                     }
-                    *path_idx += 1;
-                    return Ok(());
                 }
-                rng.fill_normal(out);
-                if *antithetic {
-                    cached_base.copy_from_slice(out);
+                NormalGenerator::Mt19937(rng) => rng.fill_normal(out),
+                NormalGenerator::QmcBridge(generator) => {
+                    let path = generator
+                        .next_path()
+                        .map_err(|e| MultiAssetMcError::SequenceError(e.to_string()))?;
+                    out.copy_from_slice(path);
                 }
-                *path_idx += 1;
-                Ok(())
             }
-            Self::QmcBridge { bridge_gen } => {
-                let path = bridge_gen
-                    .next_path()
-                    .map_err(|e| MultiAssetMcError::SequenceError(e.to_string()))?;
-                out.copy_from_slice(path);
-                Ok(())
+            if let Some(base) = &mut self.cached_base {
+                base.copy_from_slice(out);
             }
         }
+        self.path_idx += 1;
+        Ok(())
     }
 }
 
-fn valuation_seed_for(seed: u64) -> u64 {
+pub(crate) fn valuation_seed_for(seed: u64) -> u64 {
     seed.wrapping_add(1_000_003)
 }
 
@@ -922,11 +1026,18 @@ pub fn calibrate_mc_american_basket_policy(
     let sqrt_dt = dt.sqrt();
     let df_step = (-spec.rate * dt).exp();
 
+    spec.driver
+        .checked_qmc_skip(n_cal, spec.n_valuation_paths)?;
+    let states_len = checked_path_len(n_cal, n_steps, d)?;
+    check_basis_size(
+        d,
+        spec.basis_degree,
+        usize::from(spec.include_payoff_basis),
+        isize::MAX as usize / size_of::<Vec<usize>>(),
+    )?;
     let corr_root = correlation_factor_matrix(&spec.correlation, spec.correlation_root)?;
-    let times: Vec<f64> = (1..=n_steps)
-        .map(|k| spec.expiry * (k as f64) / (n_steps as f64))
-        .collect();
-    let mut source = NormalPathSource::try_new(spec.driver, d, times, spec.seed, 0)?;
+    let mut source =
+        NormalPathSource::on_uniform_grid(spec.driver, d, n_steps, spec.expiry, spec.seed, 0)?;
 
     let drifts: Vec<f64> = (0..d)
         .map(|i| (spec.rate - spec.divs[i] - 0.5 * spec.vols[i] * spec.vols[i]) * dt)
@@ -934,7 +1045,7 @@ pub fn calibrate_mc_american_basket_policy(
     let vol_sqrt_dts: Vec<f64> = (0..d).map(|i| spec.vols[i] * sqrt_dt).collect();
 
     // Store calibration states at steps 1..=n_steps: `states[(p * n_steps + (j - 1)) * d .. + d]`
-    let mut states = vec![0.0; n_cal * n_steps * d];
+    let mut states = vec![0.0; states_len];
     let mut z_buf = vec![0.0; n_steps * d];
     let mut cur_s = vec![0.0; d];
 
@@ -950,6 +1061,7 @@ pub fn calibrate_mc_american_basket_policy(
                     dz += lij * z_step[col];
                 }
                 cur_s[i] *= (drifts[i] + vol_sqrt_dts[i] * dz).exp();
+                check_path_value(cur_s[i])?;
                 dst[i] = cur_s[i];
             }
         }
@@ -1024,74 +1136,20 @@ pub fn calibrate_mc_american_basket_policy(
         }
     }
 
-    let in_sample = cashflows.iter().sum::<f64>() * df_step / (n_cal as f64);
+    let mut in_sample = cashflows.iter().sum::<f64>() * df_step / (n_cal as f64);
+    if !in_sample.is_finite() {
+        // A finite mean need not have a representable undiscounted total.
+        let mut moments = MonteCarloMoments::default();
+        for &cashflow in &cashflows {
+            moments.push(cashflow)?;
+        }
+        in_sample = moments.sample_mean()? * df_step;
+    }
     let immediate = basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
     policy.in_sample_continuation = in_sample;
     policy.in_sample_price = in_sample.max(immediate);
+    policy.validate(d, n_steps)?;
     Ok(policy)
-}
-
-struct AntitheticAccumulator {
-    antithetic: bool,
-    raw_sum: f64,
-    raw_count: usize,
-    obs_sum: f64,
-    obs_sq_sum: f64,
-    obs_count: usize,
-    pending_pair_first: Option<f64>,
-}
-
-impl AntitheticAccumulator {
-    fn new(antithetic: bool) -> Self {
-        Self {
-            antithetic,
-            raw_sum: 0.0,
-            raw_count: 0,
-            obs_sum: 0.0,
-            obs_sq_sum: 0.0,
-            obs_count: 0,
-            pending_pair_first: None,
-        }
-    }
-
-    #[inline]
-    fn record_obs(&mut self, obs: f64) {
-        self.obs_sum += obs;
-        self.obs_sq_sum += obs * obs;
-        self.obs_count += 1;
-    }
-
-    #[inline]
-    fn push(&mut self, value: f64) {
-        self.raw_sum += value;
-        self.raw_count += 1;
-        if self.antithetic {
-            if let Some(prev) = self.pending_pair_first.take() {
-                self.record_obs(0.5 * (prev + value));
-            } else {
-                self.pending_pair_first = Some(value);
-            }
-        } else {
-            self.record_obs(value);
-        }
-    }
-
-    fn finish(mut self) -> (f64, f64) {
-        if let Some(rem) = self.pending_pair_first.take() {
-            self.record_obs(rem);
-        }
-        let mean = self.raw_sum / (self.raw_count as f64);
-        let std_error = if self.obs_count > 1 {
-            let obs_mean = self.obs_sum / (self.obs_count as f64);
-            let sample_var = ((self.obs_sq_sum - (self.obs_count as f64) * obs_mean * obs_mean)
-                / ((self.obs_count - 1) as f64))
-                .max(0.0);
-            (sample_var / (self.obs_count as f64)).sqrt()
-        } else {
-            0.0
-        };
-        (mean, std_error)
-    }
 }
 
 /// Evaluate a frozen [`AmericanBasketPolicy`] on independent out-of-sample paths (`Stage 2`),
@@ -1103,22 +1161,20 @@ pub fn price_mc_american_basket_with_policy(
     spec.validate()?;
     let d = spec.spots.len();
     let n_steps = spec.n_steps;
-    if policy.n_assets != d || policy.n_steps != n_steps {
-        return Err(MultiAssetMcError::DimensionMismatch {
-            expected: d,
-            actual: policy.n_assets,
-            context: "policy n_assets/n_steps",
-        });
-    }
+    policy.validate(d, n_steps)?;
+    let qmc_skip = spec
+        .driver
+        .checked_qmc_skip(spec.n_calibration_paths, spec.n_valuation_paths)?;
 
     let dt = spec.expiry / (n_steps as f64);
     let sqrt_dt = dt.sqrt();
     let corr_root = correlation_factor_matrix(&spec.correlation, spec.correlation_root)?;
 
     let immediate = basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
+    check_path_value(immediate)?;
     if immediate > 0.0 && immediate >= policy.in_sample_continuation {
         let (deltas, vegas, rho) = if spec.compute_greeks {
-            compute_dual_greeks_chunked(spec, policy)?
+            compute_dual_greeks_chunked(spec, policy, qmc_skip)?
         } else {
             (Vec::new(), Vec::new(), 0.0)
         };
@@ -1134,12 +1190,14 @@ pub fn price_mc_american_basket_with_policy(
         });
     }
 
-    let times: Vec<f64> = (1..=n_steps)
-        .map(|k| spec.expiry * (k as f64) / (n_steps as f64))
-        .collect();
-    let qmc_skip = u32::try_from(spec.n_calibration_paths).unwrap_or(u32::MAX / 2);
-    let val_seed = valuation_seed_for(spec.seed);
-    let mut source = NormalPathSource::try_new(spec.driver, d, times, val_seed, qmc_skip)?;
+    let mut source = NormalPathSource::on_uniform_grid(
+        spec.driver,
+        d,
+        n_steps,
+        spec.expiry,
+        valuation_seed_for(spec.seed),
+        qmc_skip,
+    )?;
     let antithetic = source.is_antithetic();
 
     let drifts: Vec<f64> = (0..d)
@@ -1155,7 +1213,7 @@ pub fn price_mc_american_basket_with_policy(
     let mut cur_s = vec![0.0; d];
     let mut basis_scratch = vec![0.0; policy.basis_len()];
 
-    let mut acc = AntitheticAccumulator::new(antithetic);
+    let mut acc = AntitheticStats::new(antithetic);
     let mut exercised_count = 0usize;
 
     for _ in 0..n_val {
@@ -1172,6 +1230,7 @@ pub fn price_mc_american_basket_with_policy(
                     dz += lij * z_step[col];
                 }
                 cur_s[i] *= (drifts[i] + vol_sqrt_dts[i] * dz).exp();
+                check_path_value(cur_s[i])?;
             }
             let ex = basket_intrinsic_ad(&spec.payoff_kind, &cur_s, spec.strike, spec.is_call);
             if j < n_steps && ex > 0.0 {
@@ -1188,15 +1247,15 @@ pub fn price_mc_american_basket_with_policy(
             }
         }
 
-        acc.push(path_pv);
+        acc.push(path_pv)?;
         if exercised {
             exercised_count += 1;
         }
     }
-    let (mean, std_error) = acc.finish();
+    let (mean, std_error) = acc.finish()?;
 
     let (deltas, vegas, rho) = if spec.compute_greeks {
-        compute_dual_greeks_chunked(spec, policy)?
+        compute_dual_greeks_chunked(spec, policy, qmc_skip)?
     } else {
         (Vec::new(), Vec::new(), 0.0)
     };
@@ -1229,46 +1288,17 @@ pub fn price_mc_american_basket_ad<T: Real>(
                 "AD spots must be non-empty".into(),
             ));
         }
-        if spec.vols.len() != d {
-            return Err(MultiAssetMcError::DimensionMismatch {
-                expected: d,
-                actual: spec.vols.len(),
-                context: "AD vols",
-            });
-        }
-        if spec.divs.len() != d {
-            return Err(MultiAssetMcError::DimensionMismatch {
-                expected: d,
-                actual: spec.divs.len(),
-                context: "AD divs",
-            });
-        }
-        if policy.n_assets != d {
-            return Err(MultiAssetMcError::DimensionMismatch {
-                expected: d,
-                actual: policy.n_assets,
-                context: "AD policy n_assets",
-            });
-        }
+        check_dimension(d, spec.vols.len(), "AD vols")?;
+        check_dimension(d, spec.divs.len(), "AD divs")?;
+        check_dimension(d, spec.correlation.len(), "AD correlation")?;
         if spec.n_steps == 0 {
             return Err(MultiAssetMcError::InvalidInput(
                 "AD n_steps must be positive".into(),
             ));
         }
-        if policy.n_steps != spec.n_steps {
-            return Err(MultiAssetMcError::DimensionMismatch {
-                expected: spec.n_steps,
-                actual: policy.n_steps,
-                context: "AD policy n_steps",
-            });
-        }
-        if spec.correlation.len() != d {
-            return Err(MultiAssetMcError::DimensionMismatch {
-                expected: d,
-                actual: spec.correlation.len(),
-                context: "AD correlation",
-            });
-        }
+        policy.validate(d, spec.n_steps)?;
+        spec.driver
+            .checked_qmc_skip(spec.qmc_skip_paths as usize, spec.n_valuation_paths)?;
         if !spec.rate.all_lanes_finite()
             || !spec.strike.all_lanes_finite()
             || !spec.expiry.all_lanes_finite()
@@ -1298,22 +1328,16 @@ pub fn price_mc_american_basket_ad<T: Real>(
 
         let immediate =
             basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
+        check_path_value(immediate)?;
         if immediate.val() > 0.0 && immediate.val() >= policy.in_sample_continuation {
-            if !immediate.all_lanes_finite() {
-                return Err(MultiAssetMcError::InvalidInput(
-                    "non-finite AD American basket valuation".into(),
-                ));
-            }
             return Ok(immediate);
         }
 
-        let times: Vec<f64> = (1..=n_steps)
-            .map(|k| expiry_val * (k as f64) / (n_steps as f64))
-            .collect();
-        let mut source = NormalPathSource::try_new(
+        let mut source = NormalPathSource::on_uniform_grid(
             spec.driver,
             d,
-            times,
+            n_steps,
+            expiry_val,
             spec.valuation_seed,
             spec.qmc_skip_paths,
         )?;
@@ -1333,8 +1357,10 @@ pub fn price_mc_american_basket_ad<T: Real>(
         let mut cur_primal = vec![0.0; d];
         let mut basis_scratch = vec![0.0; policy.basis_len()];
         let mut total = T::zero();
+        let count = spec.n_valuation_paths as f64;
+        let mut averaging = false;
 
-        for _ in 0..spec.n_valuation_paths {
+        for path in 0..spec.n_valuation_paths {
             source.next_standard_normals(&mut z_buf)?;
             cur_s.copy_from_slice(&spec.spots);
             let mut path_pv = T::zero();
@@ -1347,6 +1373,7 @@ pub fn price_mc_american_basket_ad<T: Real>(
                         dz += lij * z_step[col];
                     }
                     cur_s[i] *= (drifts[i] + vol_sqrt_dts[i] * dz).exp();
+                    check_path_value(cur_s[i])?;
                     cur_primal[i] = cur_s[i].val();
                 }
                 let ex_ad =
@@ -1365,15 +1392,27 @@ pub fn price_mc_american_basket_ad<T: Real>(
                 }
             }
 
-            total += path_pv;
+            check_path_value(path_pv)?;
+            // Keep the ordered sum until any lane would overflow. Check the
+            // primal first to avoid recording an infinite sum on the tape.
+            if !averaging {
+                if (total.val() + path_pv.val()).is_finite() {
+                    let next = total + path_pv;
+                    if next.all_lanes_finite() {
+                        total = next;
+                        continue;
+                    }
+                }
+                total = total / path as f64;
+                averaging = true;
+            }
+            // Once the sum no longer fits, update the mean. Halving before
+            // subtraction also protects large derivatives of opposite signs.
+            total += (path_pv * 0.5 - total * 0.5) * (2.0 / (path + 1) as f64);
         }
 
-        let out = total / (spec.n_valuation_paths as f64);
-        if !out.all_lanes_finite() {
-            return Err(MultiAssetMcError::InvalidInput(
-                "non-finite AD American basket valuation".into(),
-            ));
-        }
+        let out = if averaging { total } else { total / count };
+        check_path_value(out)?;
         Ok(out)
     })
 }
@@ -1381,12 +1420,12 @@ pub fn price_mc_american_basket_ad<T: Real>(
 fn compute_dual_greeks_chunked(
     spec: &McAmericanBasketSpec,
     policy: &AmericanBasketPolicy,
+    qmc_skip: u32,
 ) -> Result<(Vec<f64>, Vec<f64>, f64), MultiAssetMcError> {
     const LANES: usize = 8;
     let d = spec.spots.len();
     let total_params = 2 * d + 1; // spots[0..d], vols[0..d], rate
     let mut grads = vec![0.0; total_params];
-    let qmc_skip = u32::try_from(spec.n_calibration_paths).unwrap_or(u32::MAX / 2);
     let val_seed = valuation_seed_for(spec.seed);
 
     for chunk_start in (0..total_params).step_by(LANES) {
@@ -1576,21 +1615,10 @@ impl PagodaOptionSpec {
                 "Pagoda option requires at least one asset".into(),
             ));
         }
-        if self.vols.len() != d || self.divs.len() != d {
-            return Err(MultiAssetMcError::DimensionMismatch {
-                expected: d,
-                actual: self.vols.len(),
-                context: "Pagoda vols/divs",
-            });
-        }
+        check_dimension(d, self.vols.len(), "Pagoda vols")?;
+        check_dimension(d, self.divs.len(), "Pagoda divs")?;
         if let Some(w) = &self.weights {
-            if w.len() != d {
-                return Err(MultiAssetMcError::DimensionMismatch {
-                    expected: d,
-                    actual: w.len(),
-                    context: "Pagoda weights",
-                });
-            }
+            check_dimension(d, w.len(), "Pagoda weights")?;
             if w.iter().any(|x| !x.is_finite()) {
                 return Err(MultiAssetMcError::InvalidInput(
                     "Pagoda weights must be finite".into(),
@@ -1645,13 +1673,7 @@ impl PagodaOptionSpec {
             ));
         }
         validate_correlation_shape(&self.correlation)?;
-        if self.correlation.len() != d {
-            return Err(MultiAssetMcError::DimensionMismatch {
-                expected: d,
-                actual: self.correlation.len(),
-                context: "Pagoda correlation",
-            });
-        }
+        check_dimension(d, self.correlation.len(), "Pagoda correlation")?;
         Ok(())
     }
 }
@@ -1672,6 +1694,7 @@ pub fn price_mc_pagoda_option(
     spec.validate()?;
     let d = spec.spots.len();
     let m = spec.fixing_times.len();
+    spec.driver.checked_qmc_skip(0, spec.n_paths)?;
     let corr_root = correlation_factor_matrix(&spec.correlation, spec.correlation_root)?;
     let mut source =
         NormalPathSource::try_new(spec.driver, d, spec.fixing_times.clone(), spec.seed, 0)?;
@@ -1708,7 +1731,7 @@ pub fn price_mc_pagoda_option(
     }
 
     let mut z_buf = vec![0.0; m * d];
-    let mut acc = AntitheticAccumulator::new(antithetic);
+    let mut acc = AntitheticStats::new(antithetic);
 
     for _ in 0..spec.n_paths {
         source.next_standard_normals(&mut z_buf)?;
@@ -1735,9 +1758,9 @@ pub fn price_mc_pagoda_option(
                 discount * roof * perf.min(1.0).max(floor)
             }
         };
-        acc.push(path_pv);
+        acc.push(path_pv)?;
     }
-    let (price, std_error) = acc.finish();
+    let (price, std_error) = acc.finish()?;
 
     Ok(PagodaOptionResult { price, std_error })
 }

@@ -3,7 +3,7 @@
 //! Heston squared returns have distinct laws.
 use super::{
     DatedVarianceSwap, DatedVarianceSwapError, Term, VarianceDynamics, VarianceObservations,
-    VarianceSwapMarket, Variations, finite, variance_discount_parts, w,
+    VarianceSwapMarket, VarianceTradeQuote, Variations, finite, variance_discount_parts, w,
 };
 use ql_ad::{Real, ScaledJetCoeff as Wide, sum_products};
 use ql_instruments::{EquityDiscountCurve, SwapValuationDates};
@@ -107,7 +107,11 @@ pub struct DatedNonlinearVarianceValue<T> {
 pub enum NonlinearVarianceError {
     #[error("invalid nonlinear variance payoff or integration controls")]
     Terms,
-    #[error("the supplied dynamics do not specify a supported nonlinear variance law")]
+    /// Legacy compatibility variant; all current `VarianceDynamics` regimes (deterministic
+    /// and continuous or sampled Heston, including multi-return CTMC) are supported.
+    #[error(
+        "legacy compatibility variant: all current VarianceDynamics regimes are supported by nonlinear variance pricing"
+    )]
     UnsupportedDynamics,
     #[error("requested sensitivities are not smooth or identified at this boundary")]
     BoundaryRisk,
@@ -131,6 +135,91 @@ fn signed<T: Real>(out: &mut Vec<Term<T>>, t: &[Term<T>], s: f64) {
 fn checked<T: Real>(v: T) -> Result<T> {
     v.all_lanes_finite().then_some(v).ok_or(E::Numerical)
 }
+
+// Preserve the components of each payoff until they are summed in payment units.
+struct VarianceSettlement<'a, T: Real> {
+    full: &'a [Term<T>],
+    known: &'a [Term<T>],
+    mean: T,
+    quote: VarianceTradeQuote<T>,
+    scale: Wide,
+    df: T,
+}
+
+impl<T: Real> VarianceSettlement<'_, T> {
+    fn volatility(
+        &self,
+        out: &mut DatedNonlinearVarianceValue<T>,
+        (strike, n): (T, T),
+        (baseline, correction): (T, T),
+    ) -> Result<()> {
+        // Recover the low part of sqrt(mean) before subtracting the strike.
+        let low = if baseline.val() > 0. {
+            let norm = w(1.).scale_exp2(-w(self.mean.val()).exp2);
+            let mut v = self
+                .full
+                .iter()
+                .map(|(c, [x, y])| (*c * norm, [x.val(), y.val()]))
+                .collect::<Vec<_>>();
+            v.push((-norm, [baseline.val(), baseline.val()]));
+            w(sum_products(&v)) / norm / w(baseline.val()) * 0.5
+        } else {
+            Wide::ZERO
+        };
+        let fv = [
+            (w(1.), [baseline]),
+            (w(1.), [correction]),
+            (low, [T::one()]),
+        ];
+        out.fair_volatility = Some(checked(sum_products(&fv))?);
+        let amount = |k: Wide, d: T| {
+            finite(sum_products(&[
+                (k, [n, baseline, d]),
+                (k, [n, correction, d]),
+                (k * low, [n, T::one(), d]),
+                (-k, [n, strike, d]),
+            ]))
+        };
+        out.payment_amount = amount(w(1.), T::one())?;
+        out.npv = amount(self.scale, self.df)?;
+        Ok(())
+    }
+
+    fn options(
+        &self,
+        out: &mut DatedNonlinearVarianceValue<T>,
+        [floor, cap]: [Option<T>; 2],
+        linear: bool,
+        mut evaluate: impl FnMut(bool, &[Term<T>], T, T) -> Result<(T, Vec<Term<T>>)>,
+    ) -> Result<()> {
+        let mut cash_terms = if linear { self.full.to_vec() } else { vec![] };
+        for (lev, is_cap) in [(floor, false), (cap, true)] {
+            let Some(level) = lev else { continue };
+            let mut gaps = self.full.to_vec();
+            gaps.push(term(level, -1.));
+            let gap = checked(sum_products(&gaps))?;
+            let mut h = vec![term(level, 1.)];
+            signed(&mut h, self.known, -1.);
+            let h = checked(sum_products(&h))?;
+            let (price, option) = evaluate(is_cap, &gaps, gap, h)?;
+            if is_cap {
+                out.cap_rate = Some(price);
+            } else {
+                out.floor_rate = Some(price);
+            }
+            let short_cap = is_cap && (linear || floor.is_some());
+            signed(&mut cash_terms, &option, if short_cap { -1. } else { 1. });
+        }
+        out.payment_amount = self
+            .quote
+            .payoff_amount(&cash_terms, w(1.), T::one(), linear)?;
+        out.npv = self
+            .quote
+            .payoff_amount(&cash_terms, self.scale, self.df, linear)?;
+        Ok(())
+    }
+}
+
 impl<T: Real> DatedVarianceSwap<T> {
     /// Conditional expectation of the original owned payment, discounted to the
     /// separate reporting date. Paid claims do not read history or future curves.
@@ -447,128 +536,51 @@ impl<T: Real> DatedVarianceSwap<T> {
         let mean = checked(sum_products(&full))?;
         out.fair_variance = Some(mean);
 
+        let settlement = VarianceSettlement {
+            full: &full,
+            known: &known,
+            mean,
+            quote: self.quote,
+            scale,
+            df,
+        };
+        let levels = [floor, cap];
         match &backend {
             NonlinearBackend::Laplace(law) => {
                 let mut integ = Inversion::new(law, self.annualizer, options)?;
-                let (mut cash_terms, mut subtract) = (vec![], false);
-                if let Some((strike, n)) = vol {
-                    let (baseline, correction) =
-                        integ.volatility(mean, checked(sum_products(&known))?)?;
-                    let low = if baseline.val() > 0. {
-                        let norm = w(1.).scale_exp2(-w(mean.val()).exp2);
-                        let mut v = full
-                            .iter()
-                            .map(|(c, [x, y])| (*c * norm, [x.val(), y.val()]))
-                            .collect::<Vec<_>>();
-                        v.push((-norm, [baseline.val(), baseline.val()]));
-                        w(sum_products(&v)) / norm / w(baseline.val()) * 0.5
-                    } else {
-                        Wide::ZERO
-                    };
-                    let fv = [
-                        (w(1.), [baseline]),
-                        (w(1.), [correction]),
-                        (low, [T::one()]),
-                    ];
-                    out.fair_volatility = Some(checked(sum_products(&fv))?);
-                    let amount = |k: Wide, d: T| {
-                        finite(sum_products(&[
-                            (k, [n, baseline, d]),
-                            (k, [n, correction, d]),
-                            (k * low, [n, T::one(), d]),
-                            (-k, [n, strike, d]),
-                        ]))
-                    };
-                    out.payment_amount = amount(w(1.), T::one())?;
-                    out.npv = amount(scale, df)?;
+                if let Some(position) = vol {
+                    let values = integ.volatility(mean, checked(sum_products(&known))?)?;
+                    settlement.volatility(&mut out, position, values)?;
                 } else {
-                    if linear {
-                        cash_terms = full.clone();
-                        subtract = true
-                    }
-                    for (lev, is_cap) in [(floor, false), (cap, true)] {
-                        let Some(level) = lev else { continue };
-                        let mut gaps = full.clone();
-                        gaps.push(term(level, -1.));
-                        let gap = checked(sum_products(&gaps))?;
-                        let mut h = vec![term(level, 1.)];
-                        signed(&mut h, &known, -1.);
-                        let h = checked(sum_products(&h))?;
+                    settlement.options(&mut out, levels, linear, |is_cap, gaps, gap, h| {
                         let (k, tv) = integ.time_value(gap, h)?;
                         let mut option = vec![(k, [tv, T::one()])];
                         if (is_cap && gap.val() >= 0.) || (!is_cap && gap.val() < 0.) {
-                            signed(&mut option, &gaps, if is_cap { 1. } else { -1. })
+                            signed(&mut option, gaps, if is_cap { 1. } else { -1. });
                         }
-                        let price = checked(sum_products(&option))?;
-                        if is_cap {
-                            out.cap_rate = Some(price)
-                        } else {
-                            out.floor_rate = Some(price)
-                        }
-                        signed(
-                            &mut cash_terms,
-                            &option,
-                            if is_cap && (linear || floor.is_some()) {
-                                -1.
-                            } else {
-                                1.
-                            },
-                        );
-                    }
-                    out.payment_amount =
-                        self.quote
-                            .payoff_amount(&cash_terms, w(1.), T::one(), subtract)?;
-                    out.npv = self.quote.payoff_amount(&cash_terms, scale, df, subtract)?;
+                        Ok((checked(sum_products(&option))?, option))
+                    })?;
                 }
                 out.evaluations = integ.used;
             }
             NonlinearBackend::SampledHeston(law) => {
                 let known_sum = checked(sum_products(&known))?;
                 let g_f64 = self.annualizer.to_f64();
-                let r_hint = [floor, cap]
+                let r_hint = levels
                     .into_iter()
                     .flatten()
                     .map(|k| ((k.val() - known_sum.val()).max(0.0) / g_f64).sqrt())
                     .fold(0.0_f64, f64::max);
-                let has_strike_ad = [floor, cap]
+                let has_strike_ad = levels
                     .into_iter()
                     .flatten()
                     .any(|k| k.has_nonzero_derivative_lanes())
                     || known_sum.has_nonzero_derivative_lanes();
                 let mut eng =
                     SampledHestonEngine::new(law, self.annualizer, r_hint, has_strike_ad, options)?;
-                if let Some((strike, n)) = vol {
-                    let (baseline, correction) = eng.volatility(mean, known_sum)?;
-                    let low = if baseline.val() > 0. {
-                        let norm = w(1.).scale_exp2(-w(mean.val()).exp2);
-                        let mut v = full
-                            .iter()
-                            .map(|(c, [x, y])| (*c * norm, [x.val(), y.val()]))
-                            .collect::<Vec<_>>();
-                        v.push((-norm, [baseline.val(), baseline.val()]));
-                        w(sum_products(&v)) / norm / w(baseline.val()) * 0.5
-                    } else {
-                        Wide::ZERO
-                    };
-                    let fv = [
-                        (w(1.), [baseline]),
-                        (w(1.), [correction]),
-                        (low, [T::one()]),
-                    ];
-                    out.fair_volatility = Some(checked(sum_products(&fv))?);
-                    let amount = |k: Wide, d: T| {
-                        finite(sum_products(&[
-                            (k, [n, baseline, d]),
-                            (k, [n, correction, d]),
-                            (k * low, [n, T::one(), d]),
-                            (-k, [n, strike, d]),
-                        ]))
-                    };
-                    out.payment_amount = amount(w(1.), T::one())?;
-                    out.npv = amount(scale, df)?;
+                if let Some(position) = vol {
+                    settlement.volatility(&mut out, position, eng.volatility(mean, known_sum)?)?;
                 } else {
-                    let mut cash_terms = if linear { full.clone() } else { vec![] };
-                    let subtract = linear;
                     let disc_mag = (scale * df.val()).to_f64().abs();
                     let cash_face = self.quote.unit_scale()
                         * if disc_mag.is_finite() && disc_mag > 1.0 {
@@ -576,35 +588,10 @@ impl<T: Real> DatedVarianceSwap<T> {
                         } else {
                             w(1.0)
                         };
-                    for (lev, is_cap) in [(floor, false), (cap, true)] {
-                        let Some(level) = lev else { continue };
-                        let mut gaps = full.clone();
-                        gaps.push(term(level, -1.));
-                        let gap = checked(sum_products(&gaps))?;
-                        let mut h = vec![term(level, 1.)];
-                        signed(&mut h, &known, -1.);
-                        let h = checked(sum_products(&h))?;
-                        let option = eng.option_price(is_cap, &gaps, gap, h, cash_face)?;
-                        let price = checked(sum_products(&option))?;
-                        if is_cap {
-                            out.cap_rate = Some(price);
-                        } else {
-                            out.floor_rate = Some(price);
-                        }
-                        signed(
-                            &mut cash_terms,
-                            &option,
-                            if is_cap && (linear || floor.is_some()) {
-                                -1.
-                            } else {
-                                1.
-                            },
-                        );
-                    }
-                    out.payment_amount =
-                        self.quote
-                            .payoff_amount(&cash_terms, w(1.), T::one(), subtract)?;
-                    out.npv = self.quote.payoff_amount(&cash_terms, scale, df, subtract)?;
+                    settlement.options(&mut out, levels, linear, |is_cap, gaps, gap, h| {
+                        let option = eng.option_price(is_cap, gaps, gap, h, cash_face)?;
+                        Ok((checked(sum_products(&option))?, option))
+                    })?;
                 }
                 out.evaluations = eng.used;
             }
@@ -613,74 +600,20 @@ impl<T: Real> DatedVarianceSwap<T> {
                 let exact_future_var = checked(mean - known_sum)?;
                 let mut eng =
                     CtmcSampledHestonEngine::new(law, self.annualizer, exact_future_var, options)?;
-                if let Some((strike, n)) = vol {
-                    let (baseline, correction) = eng.volatility(mean, known_sum)?;
-                    let low = if baseline.val() > 0. {
-                        let norm = w(1.).scale_exp2(-w(mean.val()).exp2);
-                        let mut v = full
-                            .iter()
-                            .map(|(c, [x, y])| (*c * norm, [x.val(), y.val()]))
-                            .collect::<Vec<_>>();
-                        v.push((-norm, [baseline.val(), baseline.val()]));
-                        w(sum_products(&v)) / norm / w(baseline.val()) * 0.5
-                    } else {
-                        Wide::ZERO
-                    };
-                    let fv = [
-                        (w(1.), [baseline]),
-                        (w(1.), [correction]),
-                        (low, [T::one()]),
-                    ];
-                    out.fair_volatility = Some(checked(sum_products(&fv))?);
-                    let amount = |k: Wide, d: T| {
-                        finite(sum_products(&[
-                            (k, [n, baseline, d]),
-                            (k, [n, correction, d]),
-                            (k * low, [n, T::one(), d]),
-                            (-k, [n, strike, d]),
-                        ]))
-                    };
-                    out.payment_amount = amount(w(1.), T::one())?;
-                    out.npv = amount(scale, df)?;
+                if let Some(position) = vol {
+                    settlement.volatility(&mut out, position, eng.volatility(mean, known_sum)?)?;
                 } else {
-                    let mut cash_terms = if linear { full.clone() } else { vec![] };
-                    let subtract = linear;
-                    for (lev, is_cap) in [(floor, false), (cap, true)] {
-                        let Some(level) = lev else { continue };
-                        let mut gaps = full.clone();
-                        gaps.push(term(level, -1.));
-                        let gap = checked(sum_products(&gaps))?;
-                        let mut h = vec![term(level, 1.)];
-                        signed(&mut h, &known, -1.);
-                        let h = checked(sum_products(&h))?;
+                    settlement.options(&mut out, levels, linear, |is_cap, _, gap, h| {
                         let price = eng.option_rate(is_cap, gap, h)?;
-                        if is_cap {
-                            out.cap_rate = Some(price);
-                        } else {
-                            out.floor_rate = Some(price);
-                        }
-                        let option = vec![(w(1.), [price, T::one()])];
-                        signed(
-                            &mut cash_terms,
-                            &option,
-                            if is_cap && (linear || floor.is_some()) {
-                                -1.
-                            } else {
-                                1.
-                            },
-                        );
-                    }
-                    out.payment_amount =
-                        self.quote
-                            .payoff_amount(&cash_terms, w(1.), T::one(), subtract)?;
-                    out.npv = self.quote.payoff_amount(&cash_terms, scale, df, subtract)?;
+                        Ok((price, vec![term(price, 1.)]))
+                    })?;
                 }
                 out.evaluations = eng.used;
             }
             NonlinearBackend::CtmcMarkedTape(plan) => {
                 let known_sum = checked(sum_products(&known))?;
                 let exact_future_var = checked(mean - known_sum)?;
-                if let Some((strike, n)) = vol {
+                if let Some(position) = vol {
                     let (baseline, correction, used) = plan.eval_volatility(
                         self.annualizer,
                         exact_future_var,
@@ -688,46 +621,11 @@ impl<T: Real> DatedVarianceSwap<T> {
                         known_sum,
                         options,
                     )?;
-                    let low = if baseline.val() > 0. {
-                        let norm = w(1.).scale_exp2(-w(mean.val()).exp2);
-                        let mut v = full
-                            .iter()
-                            .map(|(c, [x, y])| (*c * norm, [x.val(), y.val()]))
-                            .collect::<Vec<_>>();
-                        v.push((-norm, [baseline.val(), baseline.val()]));
-                        w(sum_products(&v)) / norm / w(baseline.val()) * 0.5
-                    } else {
-                        Wide::ZERO
-                    };
-                    let fv = [
-                        (w(1.), [baseline]),
-                        (w(1.), [correction]),
-                        (low, [T::one()]),
-                    ];
-                    out.fair_volatility = Some(checked(sum_products(&fv))?);
-                    let amount = |k: Wide, d: T| {
-                        finite(sum_products(&[
-                            (k, [n, baseline, d]),
-                            (k, [n, correction, d]),
-                            (k * low, [n, T::one(), d]),
-                            (-k, [n, strike, d]),
-                        ]))
-                    };
-                    out.payment_amount = amount(w(1.), T::one())?;
-                    out.npv = amount(scale, df)?;
+                    settlement.volatility(&mut out, position, (baseline, correction))?;
                     out.evaluations = used;
                 } else {
-                    let mut cash_terms = if linear { full.clone() } else { vec![] };
-                    let subtract = linear;
                     let mut total_used = 0usize;
-                    for (lev, is_cap) in [(floor, false), (cap, true)] {
-                        let Some(level) = lev else { continue };
-                        let mut gaps = full.clone();
-                        gaps.push(term(level, -1.));
-                        let gap = checked(sum_products(&gaps))?;
-                        let mut h = vec![term(level, 1.)];
-                        signed(&mut h, &known, -1.);
-                        let h = checked(sum_products(&h))?;
+                    settlement.options(&mut out, levels, linear, |is_cap, _, gap, h| {
                         let mut opt_rem = options;
                         opt_rem.max_evaluations =
                             options.max_evaluations.saturating_sub(total_used);
@@ -740,26 +638,8 @@ impl<T: Real> DatedVarianceSwap<T> {
                             opt_rem,
                         )?;
                         total_used += used;
-                        if is_cap {
-                            out.cap_rate = Some(price);
-                        } else {
-                            out.floor_rate = Some(price);
-                        }
-                        let option = vec![(w(1.), [price, T::one()])];
-                        signed(
-                            &mut cash_terms,
-                            &option,
-                            if is_cap && (linear || floor.is_some()) {
-                                -1.
-                            } else {
-                                1.
-                            },
-                        );
-                    }
-                    out.payment_amount =
-                        self.quote
-                            .payoff_amount(&cash_terms, w(1.), T::one(), subtract)?;
-                    out.npv = self.quote.payoff_amount(&cash_terms, scale, df, subtract)?;
+                        Ok((price, vec![term(price, 1.)]))
+                    })?;
                     out.evaluations = total_used;
                 }
             }

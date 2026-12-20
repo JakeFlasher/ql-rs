@@ -2,7 +2,9 @@ mod common;
 
 mod allocation_suite {
     use ql_portfolio::{
+        AllocationError, BoxConstrainedMarkowitzSpec, box_constrained_markowitz_weights,
         equal_risk_contribution_weights, euler_risk_contributions, risk_budgeting_weights,
+        try_box_constrained_markowitz_weights,
     };
 
     #[test]
@@ -19,10 +21,6 @@ mod allocation_suite {
 
     #[test]
     fn box_markowitz_budget_bounds_and_errors() {
-        use ql_portfolio::{
-            AllocationError, BoxConstrainedMarkowitzSpec, box_constrained_markowitz_weights,
-            try_box_constrained_markowitz_weights,
-        };
         let spec = BoxConstrainedMarkowitzSpec {
             covariance: vec![vec![0.04, 0.01], vec![0.01, 0.09]],
             expected_returns: vec![0.08, 0.04],
@@ -51,6 +49,243 @@ mod allocation_suite {
             try_box_constrained_markowitz_weights(&bad),
             Err(AllocationError::InfeasibleBounds)
         );
+        // These caps sum to one up to a rounding error and determine the entire allocation.
+        let capped = BoxConstrainedMarkowitzSpec {
+            covariance: vec![vec![1., 0., 0.], vec![0., 1., 0.], vec![0., 0., 1.]],
+            expected_returns: vec![1., 0.1, 0.],
+            risk_aversion: 1.,
+            lower_bounds: vec![0.; 3],
+            upper_bounds: vec![0.1, 0.7, 0.2],
+        };
+        let w = try_box_constrained_markowitz_weights(&capped).unwrap();
+        assert!((w.iter().sum::<f64>() - 1.).abs() < 1e-14);
+        for (weight, cap) in w.iter().zip(capped.upper_bounds) {
+            assert!((weight - cap).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn box_markowitz_correlated_assets_satisfy_kkt() {
+        // A positive definite one-factor covariance where clamping the largest violation cycles.
+        let exposures = [0.5, 0.5, 0.3, -0.3, -0.5];
+        let residuals = [0.01, 0.001, 0.001, 0.001, 0.01];
+        let mut covariance: Vec<Vec<f64>> = exposures
+            .iter()
+            .map(|x| exposures.iter().map(|y| x * y).collect())
+            .collect();
+        for (i, row) in covariance.iter_mut().enumerate() {
+            row[i] += residuals[i];
+        }
+        let spec = BoxConstrainedMarkowitzSpec {
+            covariance,
+            expected_returns: vec![0.1, 0.03, 0.03, 0.03, 0.05],
+            risk_aversion: 1.0,
+            lower_bounds: vec![0.; 5],
+            upper_bounds: vec![0.2, 0.4, 0.1, 0.2, 0.5],
+        };
+        let w = try_box_constrained_markowitz_weights(&spec).unwrap();
+        let expected = [0.2, 41. / 140., 1. / 140., 0., 0.5];
+        for (i, &weight) in expected.iter().enumerate() {
+            assert!((w[i] - weight).abs() < 1e-12, "{w:?}");
+            let grad = spec.covariance[i]
+                .iter()
+                .zip(&w)
+                .map(|(c, x)| c * x)
+                .sum::<f64>()
+                - spec.expected_returns[i]
+                + 0.03042142857142857;
+            if weight == spec.lower_bounds[i] {
+                assert!(grad >= -1e-12);
+            } else if weight == spec.upper_bounds[i] {
+                assert!(grad <= 1e-12);
+            } else {
+                assert!(grad.abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn box_markowitz_active_bounds_preserve_free_asset_derivatives() {
+        use ql_ad::Dual2;
+        let c = Dual2::<2>::from_value;
+        let fixed = Dual2::variable(0.4, 0);
+        let mut spec = BoxConstrainedMarkowitzSpec {
+            covariance: vec![
+                vec![c(1.), c(0.), c(0.)],
+                vec![c(0.), c(1.), c(0.)],
+                vec![c(0.), c(0.), c(1.)],
+            ],
+            expected_returns: vec![c(0.), Dual2::variable(0.1, 1), c(0.)],
+            risk_aversion: c(1.),
+            lower_bounds: vec![fixed, c(0.), c(0.)],
+            upper_bounds: vec![fixed, c(1.), c(1.)],
+        };
+        let expected = [(0.4, [1., 0.]), (0.35, [-0.5, 0.5]), (0.25, [-0.5, -0.5])];
+        for (lo, hi, mu) in [(fixed, fixed, 0.), (fixed, c(1.), 0.), (c(0.), fixed, 1.)] {
+            spec.lower_bounds[0] = lo;
+            spec.upper_bounds[0] = hi;
+            spec.expected_returns[0] = c(mu);
+            let w = try_box_constrained_markowitz_weights(&spec).unwrap();
+            for (i, (weight, gradient)) in expected.into_iter().enumerate() {
+                assert!((w[i].val - weight).abs() < 1e-12);
+                assert_eq!(w[i].d1, gradient);
+                assert_eq!(w[i].d2, [[0.; 2]; 2]);
+            }
+        }
+        spec.upper_bounds = vec![fixed, c(0.1), c(0.9) - fixed];
+        spec.lower_bounds.clone_from(&spec.upper_bounds);
+        assert_eq!(
+            try_box_constrained_markowitz_weights(&spec).unwrap(),
+            spec.lower_bounds
+        );
+    }
+
+    #[test]
+    fn box_markowitz_scales_the_objective_and_active_set_together() {
+        use ql_ad::Dual2;
+        for scale in [f64::from_bits(1), f64::MAX] {
+            let spec = BoxConstrainedMarkowitzSpec {
+                covariance: vec![vec![scale, 0.], vec![0., scale]],
+                expected_returns: vec![0.; 2],
+                risk_aversion: 1.,
+                lower_bounds: vec![0.; 2],
+                upper_bounds: vec![1.; 2],
+            };
+            assert_eq!(
+                try_box_constrained_markowitz_weights(&spec).unwrap(),
+                [0.5; 2]
+            );
+        }
+        let c = Dual2::<1>::from_value;
+        for (scale, offset) in [
+            (1., 0.),
+            (1e-11, 0.),
+            (1e-16, 0.),
+            (1e8, 0.),
+            (1e200, 0.),
+            (1e-200, 0.),
+            (1., 1e10),
+            (1e-12, 0.01),
+            (1e-12, -0.01),
+        ] {
+            let a = |x| c(x * scale);
+            let spec = BoxConstrainedMarkowitzSpec {
+                covariance: vec![
+                    vec![a(4.1), a(-2.), c(0.)],
+                    vec![a(-2.), a(1.1), c(0.)],
+                    vec![c(0.), c(0.), a(0.1)],
+                ],
+                expected_returns: vec![
+                    c(offset),
+                    Dual2::variable(0.5, 0) * scale + offset,
+                    a(0.5) + offset,
+                ],
+                risk_aversion: c(1.),
+                lower_bounds: vec![c(0.); 3],
+                upper_bounds: vec![c(1.); 3],
+            };
+            let w = try_box_constrained_markowitz_weights(&spec).unwrap();
+            // At the first asset's floor, 1.2 w_1 = 0.1 + mu_1 - mu_2 in unscaled units.
+            for (i, (weight, slope)) in [(0., 0.), (1. / 12., 5. / 6.), (11. / 12., -5. / 6.)]
+                .into_iter()
+                .enumerate()
+            {
+                assert!((w[i].val - weight).abs() < 1e-12, "{scale:e} {w:?}");
+                assert!((w[i].d1[0] - slope).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn box_markowitz_checks_each_bound_on_its_own_scale() {
+        use ql_ad::Dual2;
+        let c = Dual2::<1>::from_value;
+        for variance in [1e10, 1e11, 1e16] {
+            for (lo, hi, mu, held) in [
+                (0., 0., 0., 0.),
+                (0., 1., 0., 0.),
+                (0.2, 0.2, 0., 0.2),
+                (0.2, 1., 0., 0.2),
+                (0., 0.2, 0.3 * variance, 0.2),
+            ] {
+                let cross = if held == 0. { 0. } else { 0.1 };
+                let spec = BoxConstrainedMarkowitzSpec {
+                    covariance: vec![
+                        vec![c(4.1), c(-2.), c(0.), c(0.)],
+                        vec![c(-2.), c(1.1), c(0.), c(cross)],
+                        vec![c(0.), c(0.), c(0.1), c(0.)],
+                        vec![c(0.), c(cross), c(0.), c(variance)],
+                    ],
+                    expected_returns: vec![c(0.), Dual2::variable(0.5, 0), c(0.5), c(mu)],
+                    risk_aversion: c(1.),
+                    lower_bounds: vec![c(0.), c(0.), c(0.), c(lo)],
+                    upper_bounds: vec![c(1.), c(1.), c(1.), c(hi)],
+                };
+                let w = try_box_constrained_markowitz_weights(&spec).unwrap();
+                // Once the last asset binds, only its cross-covariance affects the free weights.
+                let first = (0.1 * (1. - held) - cross * held) / 1.2;
+                let expected = [0., first, 1. - held - first, held];
+                for (i, slope) in [0., 5. / 6., -5. / 6., 0.].into_iter().enumerate() {
+                    assert!(
+                        (w[i].val - expected[i]).abs() < 1e-12,
+                        "{variance:e} {lo} {hi} {w:?}"
+                    );
+                    assert!((w[i].d1[0] - slope).abs() < 1e-12);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn box_markowitz_accepts_cash_and_rejects_negative_curvature() {
+        let mut spec = BoxConstrainedMarkowitzSpec {
+            covariance: vec![vec![0., 0.], vec![0., 1.]],
+            expected_returns: vec![0., 0.25],
+            risk_aversion: 1.,
+            lower_bounds: vec![0., 0.],
+            upper_bounds: vec![1., 1.],
+        };
+        assert_eq!(
+            try_box_constrained_markowitz_weights(&spec).unwrap(),
+            [0.75, 0.25]
+        );
+        let forced = BoxConstrainedMarkowitzSpec {
+            covariance: vec![vec![1.; 2]; 2],
+            upper_bounds: vec![0.4, 0.6],
+            ..spec.clone()
+        };
+        assert_eq!(
+            try_box_constrained_markowitz_weights(&forced).unwrap(),
+            forced.upper_bounds
+        );
+        // Factor exposures (1,0), (1,d), (0,1) make the first two assets nearly identical.
+        let d = 1e-4;
+        let factors = BoxConstrainedMarkowitzSpec {
+            covariance: vec![vec![1., 1., 0.], vec![1., 1. + d * d, d], vec![0., d, 1.]],
+            expected_returns: vec![0.; 3],
+            risk_aversion: 1.,
+            lower_bounds: vec![0.; 3],
+            upper_bounds: vec![1.; 3],
+        };
+        let w = try_box_constrained_markowitz_weights(&factors).unwrap();
+        for (weight, expected) in w.iter().zip([0.5, 0., 0.5]) {
+            assert!((weight - expected).abs() < 1e-12);
+        }
+        spec.covariance = vec![vec![1., 2.], vec![2., 1.]];
+        // Negative curvature can give either an interior maximum or a cycling partition.
+        for mu in [0., 2.] {
+            spec.expected_returns = vec![mu, 0.];
+            assert!(try_box_constrained_markowitz_weights(&spec).is_err());
+        }
+        let masked = BoxConstrainedMarkowitzSpec {
+            covariance: vec![vec![1., 2., 0.], vec![2., 1., 0.], vec![0., 0., 1e16]],
+            expected_returns: vec![0.; 3],
+            upper_bounds: vec![1., 1., 0.],
+            ..factors
+        };
+        assert!(try_box_constrained_markowitz_weights(&masked).is_err());
+        spec.covariance = vec![vec![1., 0.5], vec![0., 1.]];
+        assert!(try_box_constrained_markowitz_weights(&spec).is_err());
     }
 
     #[test]
@@ -444,6 +679,65 @@ mod portfolio_suite {
             Err(PortfolioError::DuplicateTradeId(7))
         ));
         assert!(snapshot().try_to_market_context_typed().is_ok());
+    }
+
+    #[test]
+    fn malformed_trades_fail_in_input_order_without_replacing_cached_values() {
+        use ql_portfolio::PortfolioError;
+        use ql_scripting::OpCode;
+
+        let market = snapshot();
+        let mut dag = PortfolioDag::new();
+        let swap = |id, fixed_rate, maturity_years| PortfolioTrade::IrsSwap {
+            id,
+            notional: 1.0,
+            fixed_rate,
+            maturity_years,
+        };
+        let note = |id, ops, num_vars| PortfolioTrade::ScriptedNote {
+            id,
+            program: BytecodeProgram {
+                ops,
+                times: vec![1.0],
+                num_vars,
+            },
+            expiry: 1.0,
+        };
+        dag.try_evaluate_portfolio_typed(&[swap(1, 0.0, 5)], &market)
+            .unwrap();
+        let hit = dag
+            .try_evaluate_portfolio_typed(&[swap(1, -0.0, 5)], &market)
+            .unwrap();
+        assert_eq!(hit.trade_recomputes, 0);
+        let cached = dag.cached_trade_valuation(1).unwrap().clone();
+        let malformed = [
+            note(8, vec![OpCode::Add], 0),
+            swap(6, 0.02, usize::MAX),
+            PortfolioTrade::BermudanSwaption {
+                id: 3,
+                notional: 1.0,
+                fixed_rate: 0.02,
+                exercise_years: vec![1],
+                maturity_years: usize::MAX,
+                is_payer: true,
+                hw_a: 0.05,
+                hw_sigma: 0.01,
+            },
+            note(5, vec![], usize::MAX),
+            swap(4, 0.02, 1_000_001),
+            swap(1, f64::NAN, 5),
+        ];
+        for (i, id) in [8, 6, 3, 5, 4, 1].into_iter().enumerate() {
+            let err = dag
+                .try_evaluate_portfolio_typed(&malformed[i..], &market)
+                .unwrap_err();
+            assert!(
+                matches!(err, PortfolioError::Numerical(msg) if msg.starts_with(&format!("trade {id}:")))
+            );
+            assert_eq!(dag.cached_trade_count(), 1);
+            assert_eq!(dag.cached_trade_valuation(1), Some(&cached));
+            assert_eq!(dag.total_trade_recomputes, 1);
+        }
     }
 }
 
@@ -3829,8 +4123,16 @@ mod risk_and_execution_hardening_suite {
         assert_eq!(TapeScope::with_active(|t| t.len()), before);
 
         let before = TapeScope::with_active(|t| t.len());
-        assert!(shrink_covariance_matrix(&cov_tv, 1, ShrinkageMethod::Lis).is_err());
+        assert!(shrink_covariance_matrix(&cov_tv, 0, ShrinkageMethod::Lis).is_err());
+        assert!(
+            shrink_sample_covariance(
+                &zero_returns,
+                &SpectralShrinkageSpec::new(ShrinkageMethod::Lis)
+            )
+            .is_err()
+        );
         assert_eq!(TapeScope::with_active(|t| t.len()), before);
+        assert!(shrink_covariance_matrix(&cov_tv, 1, ShrinkageMethod::Lis).is_ok());
     }
 
     #[test]

@@ -33407,3 +33407,103 @@ fn bjerksund_stensland_negative_carry_long_dated_bounds_and_dual2() {
         }
     }
 }
+
+#[test]
+fn option_adjusted_spread_dual2_mixed_partial_and_tapevar_zero_brent_trace() {
+    use ql_ad::{Dual2, Real, TapeScope};
+    use ql_curves::FlatForwardCurve;
+    use ql_instruments::{CallableBondTreeConfig, FixedRateBondSpec, ResolvedFixedRateBond};
+    use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Frequency};
+    use std::sync::Arc;
+
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let settle = Date::from_ymd(2025, 1, 1).unwrap();
+    let maturity = Date::from_ymd(2030, 1, 1).unwrap();
+    let bond: ResolvedFixedRateBond = FixedRateBondSpec::new(
+        settle,
+        maturity,
+        0.04,
+        Frequency::Annual,
+        100.0,
+        cal,
+        BusinessDayConvention::Unadjusted,
+        DayCounter::Act365Fixed,
+    )
+    .resolve(settle);
+    let config = CallableBondTreeConfig {
+        rate_volatility: 0.0,
+        steps: 20,
+        exercises: Vec::new(),
+    };
+
+    // Counterexample from adversarial audit: on a straight 5Y 4% annual bond with sigma = 0,
+    // P(r, oas) = g(r + oas), so oas*(r) = c - r => d(oas)/dr == -1.0 and d2(oas)/dr2 == 0.0.
+    for r0 in [0.04_f64, 0.03_f64, 0.055_f64] {
+        let curve_d2 = FlatForwardCurve::new(settle, Dual2::<1>::variable(r0, 0));
+        let oas_d2 = bond.option_adjusted_spread(&curve_d2, Dual2::from_value(100.0), &config);
+        assert!(
+            (oas_d2.d1[0] - (-1.0)).abs() < 1e-10,
+            "r0={r0}: expected d(oas)/dr == -1.0, got {}",
+            oas_d2.d1[0]
+        );
+        assert!(
+            oas_d2.d2[0][0].abs() < 1e-10,
+            "r0={r0}: expected d2(oas)/dr2 == 0.0, got {}",
+            oas_d2.d2[0][0]
+        );
+    }
+
+    // TapeVar: zero Brent-loop tracing + exact reverse-mode gradients vs central FD.
+    let guard = TapeScope::guard();
+    let r_tv = TapeScope::with_active(|t| t.input(0.03));
+    let target_tv = TapeScope::with_active(|t| t.input(100.0));
+    let curve_tv = FlatForwardCurve::new(settle, r_tv);
+
+    let before_price = TapeScope::with_active(|t| t.len());
+    let _p_tv =
+        bond.price_with_embedded_options(&curve_tv, ql_ad::TapeVar::from_f64(0.01), &config);
+    let single_tree_ops = TapeScope::with_active(|t| t.len()) - before_price;
+
+    let before_oas = TapeScope::with_active(|t| t.len());
+    let oas_tv = bond.option_adjusted_spread(&curve_tv, target_tv, &config);
+    let oas_ops = TapeScope::with_active(|t| t.len()) - before_oas;
+
+    // Brent takes ~15-30 iterations; with primal Brent in f64 + 1 AD evaluation, oas_ops < 3x.
+    assert!(
+        oas_ops < 3 * single_tree_ops,
+        "TapeVar recorded Brent iterations: oas_ops={oas_ops}, single_tree_ops={single_tree_ops}"
+    );
+    let adj = TapeScope::gradient_from(oas_tv);
+    assert!(
+        (adj.gradient(r_tv) - (-1.0)).abs() < 1e-10,
+        "TapeVar d(oas)/dr mismatch: {}",
+        adj.gradient(r_tv)
+    );
+    let h = 1e-4;
+    let curve_f64 = FlatForwardCurve::new(settle, 0.03_f64);
+    let fd_target = (bond.option_adjusted_spread(&curve_f64, 100.0 + h, &config)
+        - bond.option_adjusted_spread(&curve_f64, 100.0 - h, &config))
+        / (2.0 * h);
+    assert!(
+        (adj.gradient(target_tv) - fd_target).abs() < 1e-8,
+        "TapeVar d(oas)/d(target) mismatch: {} vs {fd_target}",
+        adj.gradient(target_tv)
+    );
+
+    // Rollback on failure: unattainable negative target records zero ops on ArenaTape.
+    let before_fail = TapeScope::with_active(|t| t.len());
+    let bad = bond.option_adjusted_spread(&curve_tv, ql_ad::TapeVar::from_f64(-10.0), &config);
+    assert!(bad.val().is_nan());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_fail);
+
+    // Rollback on singular IFT lift (empty bond schedule, target = 0.0): zero leaked ops.
+    let mut empty_bond = bond.clone();
+    empty_bond.payment_times.clear();
+    let before_sing = TapeScope::with_active(|t| t.len());
+    let _sing =
+        empty_bond.option_adjusted_spread(&curve_tv, ql_ad::TapeVar::from_f64(0.0), &config);
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_sing);
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}

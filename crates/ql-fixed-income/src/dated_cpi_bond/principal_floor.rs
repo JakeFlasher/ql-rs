@@ -3,7 +3,7 @@ use super::{
     CpiBondDates, CpiBondPrincipal, CpiBondQuote, DatedCpiBond, DatedCpiBondError,
     DatedCpiBondValue,
 };
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::{CashflowDiscount, DatedCashflowError, YieldTermStructure};
 use ql_inflation::{DatedCpiError, MonthlyCpiHistory};
 use ql_time::{Date, DayCounter};
@@ -71,56 +71,52 @@ impl DatedCpiBond {
         dates: CpiBondDates,
         law: impl FnOnce(CpiFloorExposure) -> Result<CpiFloorLaw<T>, CpiPrincipalFloorError>,
     ) -> Result<DatedCpiBondValue<T>, CpiPrincipalFloorError> {
-        if self.terms.principal != CpiBondPrincipal::Full {
-            return Err(CpiPrincipalFloorError::GrowthOnly);
-        }
-        if dates.book < as_of
-            || dates.book < discount.reference_date()
-            || dates.settlement < dates.book
-            || dates.settlement < self.terms.issue_date
-        {
-            return Err(DatedCpiBondError::InvalidTerms.into());
-        }
-        let redemption = self
-            .real
-            .cashflows()
-            .last()
-            .ok_or(DatedCpiBondError::InvalidTerms)?;
-        let pay = redemption.payment_date;
-        let book = pay > dates.book || pay == dates.book && dates.include_book_date_cash;
-        let settle = pay > dates.settlement;
-        let cash = if !book && !settle {
-            T::zero()
-        } else if redemption.amount == 0. {
-            T::from_f64(self.terms.face)
-        } else {
-            self.expected_topup(as_of, history, pay, redemption.amount, law)?
-        };
-        // A zero primal with active volatility/mean sensitivity must still be discounted.
-        let pv = |owned, date| -> Result<T, CpiPrincipalFloorError> {
-            if !owned || (cash.val() == 0. && !cash.has_nonzero_derivative_lanes()) {
-                return Ok(T::zero());
+        TapeScope::rollback_on_err(|| {
+            if self.terms.principal != CpiBondPrincipal::Full {
+                return Err(CpiPrincipalFloorError::GrowthOnly);
             }
-            let v = cash * CashflowDiscount::new(discount, discount_clock, date)?.at(pay)?;
-            if !v.all_lanes_finite() {
-                return Err(CpiPrincipalFloorError::InvalidValue);
-            }
-            Ok(v)
-        };
-        let book_npv = pv(book, dates.book)?;
-        let settlement_value = pv(settle, dates.settlement)?;
-        let nominal_quote = if settle {
-            Some(CpiBondQuote::new(
-                settlement_value / self.terms.face * 100.,
-                T::zero(),
-            )?)
-        } else {
-            None
-        };
-        Ok(DatedCpiBondValue {
-            book_npv,
-            settlement_value,
-            nominal_quote,
+            self.validate_dates(as_of, discount.reference_date(), dates)?;
+            let redemption = self
+                .real
+                .cashflows()
+                .last()
+                .ok_or(DatedCpiBondError::InvalidTerms)?;
+            let pay = redemption.payment_date;
+            let book = pay > dates.book || pay == dates.book && dates.include_book_date_cash;
+            let settle = pay > dates.settlement;
+            let cash = if !book && !settle {
+                T::zero()
+            } else if redemption.amount == 0. {
+                T::from_f64(self.terms.face)
+            } else {
+                self.expected_topup(as_of, history, pay, redemption.amount, law)?
+            };
+            // A zero primal with active volatility/mean sensitivity must still be discounted.
+            let pv = |owned, date| -> Result<T, CpiPrincipalFloorError> {
+                if !owned || (cash.val() == 0. && !cash.has_nonzero_derivative_lanes()) {
+                    return Ok(T::zero());
+                }
+                let v = cash * CashflowDiscount::new(discount, discount_clock, date)?.at(pay)?;
+                if !v.all_lanes_finite() {
+                    return Err(CpiPrincipalFloorError::InvalidValue);
+                }
+                Ok(v)
+            };
+            let book_npv = pv(book, dates.book)?;
+            let settlement_value = pv(settle, dates.settlement)?;
+            let nominal_quote = if settle {
+                Some(CpiBondQuote::new(
+                    settlement_value / self.terms.face * 100.,
+                    T::zero(),
+                )?)
+            } else {
+                None
+            };
+            Ok(DatedCpiBondValue {
+                book_npv,
+                settlement_value,
+                nominal_quote,
+            })
         })
     }
 
@@ -150,10 +146,7 @@ impl DatedCpiBond {
             && (second.is_none() || b.is_some())
         {
             let level = x + (b.unwrap_or(x) - x) * w;
-            let ratio = level / base;
-            if !ratio.is_finite() || ratio <= 0. {
-                return Err(InvalidValue);
-            }
+            let ratio = self.checked_ratio(level).ok_or(InvalidValue)?;
             return Ok(T::from_f64((-real).mul_add(ratio, face).max(0.)));
         }
         // Only unresolved contributions enter the conditional basket.

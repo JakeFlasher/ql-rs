@@ -2630,3 +2630,1510 @@ fn rpa_bachelier_callable_zero_vol_mc_hw_limit_and_ad_greeks() {
         opp_d.protection_leg_npv.d[0]
     );
 }
+
+#[test]
+fn rpa_bachelier_signed_annuity_zero_cashflow_and_callable_dominance() {
+    let as_of = date(2025, 1, 15);
+    let dc = DayCounter::Act365Fixed;
+    let fixed_dates = step_dates(as_of, 360, 5);
+    let float_dates = step_dates(as_of, 180, 10);
+    let fee_dates = step_dates(as_of, 180, 10);
+    let mat = *fixed_dates.last().unwrap();
+    let ex_date = fixed_dates[2];
+    let t_ex = dc.year_fraction(as_of, ex_date, None, None);
+
+    let disc = FlatForwardCurve::new(as_of, 0.04);
+    let credit = flat_credit(as_of, 0.025);
+    let cfg = RpaEngineConfig {
+        max_gap_days: None,
+        expiry_position: RpaOptionExpiryPosition::Mid,
+        day_counter: dc.clone(),
+    };
+    let bach = RpaModel::BachelierNormal { normal_vol: 0.012 };
+    let hw = RpaModel::HullWhite1F {
+        mean_reversion: 0.03,
+        volatility: 0.012,
+    };
+
+    // (a) Two identical offsetting fixed legs (net cashflow == 0) must yield exact 0.0 exposure
+    //     across uncallable, long/short callable, and naked option under both BachelierNormal & HW1F.
+    let fixed_cfs: Vec<RpaUnderlyingCashflow<f64>> = fixed_dates
+        .windows(2)
+        .map(|w| RpaUnderlyingCashflow::FixedCoupon {
+            accrual_start: w[0],
+            accrual_end: w[1],
+            payment_date: w[1],
+            notional: 1_000_000.0,
+            rate: 0.04,
+            accrual_fraction: dc.year_fraction(w[0], w[1], None, None),
+        })
+        .collect();
+    let offsetting_base = RiskParticipationAgreement {
+        underlying_legs: vec![
+            RpaUnderlyingLeg {
+                is_payer: true,
+                cashflows: fixed_cfs.clone(),
+            },
+            RpaUnderlyingLeg {
+                is_payer: false,
+                cashflows: fixed_cfs,
+            },
+        ],
+        protection_fee_coupons: vec![],
+        upfront_fee: None,
+        protection_fee_payer: true,
+        participation_rate: 1.0,
+        recovery_rate: 0.4,
+        protection_start: as_of,
+        protection_end: mat,
+        settles_accrual: false,
+        exercise: None,
+        naked_option: false,
+    };
+    for (label, exercise, naked_option) in [
+        ("uncallable", None, false),
+        (
+            "long_callable",
+            Some(RpaEuropeanExercise {
+                exercise_date: ex_date,
+                is_long: true,
+                rebate: 0.0,
+            }),
+            false,
+        ),
+        (
+            "short_callable",
+            Some(RpaEuropeanExercise {
+                exercise_date: ex_date,
+                is_long: false,
+                rebate: 0.0,
+            }),
+            false,
+        ),
+        (
+            "long_naked",
+            Some(RpaEuropeanExercise {
+                exercise_date: ex_date,
+                is_long: true,
+                rebate: 0.0,
+            }),
+            true,
+        ),
+    ] {
+        let mut rpa = offsetting_base.clone();
+        rpa.exercise = exercise;
+        rpa.naked_option = naked_option;
+        for (mname, model) in [("BachelierNormal", &bach), ("HullWhite1F", &hw)] {
+            let v = try_price_rpa_single_curve(&rpa, &disc, &credit, model, &cfg).unwrap();
+            assert_eq!(
+                v.protection_leg_npv, 0.0,
+                "{mname} {label} offsetting legs must give exact 0.0 protection, got {}",
+                v.protection_leg_npv
+            );
+            assert!(
+                v.option_pvs.iter().all(|&x| x == 0.0),
+                "{mname} {label} offsetting legs must give exact 0.0 on every interval: {:?}",
+                v.option_pvs
+            );
+        }
+    }
+
+    // (b) Opposing fixed legs (`opp_rpa` with protection_end = mat, rebate = 0):
+    //     adding free long cancellation strictly increases exposure above uncallable,
+    //     and short cancellation strictly decreases exposure below uncallable.
+    let opp_uncallable = RiskParticipationAgreement {
+        underlying_legs: vec![
+            RpaUnderlyingLeg {
+                is_payer: true,
+                cashflows: vec![RpaUnderlyingCashflow::FixedCoupon {
+                    accrual_start: fixed_dates[0],
+                    accrual_end: fixed_dates[1],
+                    payment_date: fixed_dates[1],
+                    notional: 2_500_000.0,
+                    rate: 0.04,
+                    accrual_fraction: dc.year_fraction(fixed_dates[0], fixed_dates[1], None, None),
+                }],
+            },
+            RpaUnderlyingLeg {
+                is_payer: false,
+                cashflows: fixed_dates[2..]
+                    .windows(2)
+                    .map(|w| RpaUnderlyingCashflow::FixedCoupon {
+                        accrual_start: w[0],
+                        accrual_end: w[1],
+                        payment_date: w[1],
+                        notional: 1_000_000.0,
+                        rate: 0.042,
+                        accrual_fraction: dc.year_fraction(w[0], w[1], None, None),
+                    })
+                    .collect(),
+            },
+            RpaUnderlyingLeg {
+                is_payer: true,
+                cashflows: float_dates[4..]
+                    .windows(2)
+                    .map(|w| RpaUnderlyingCashflow::FloatingCoupon {
+                        accrual_start: w[0],
+                        accrual_end: w[1],
+                        payment_date: w[1],
+                        notional: 1_000_000.0,
+                        gearing: 1.0,
+                        spread: 0.0,
+                        accrual_fraction: dc.year_fraction(w[0], w[1], None, None),
+                        known_fixing: None,
+                    })
+                    .collect(),
+            },
+        ],
+        protection_fee_coupons: fee_dates
+            .windows(2)
+            .map(|w| RpaFeeCoupon {
+                accrual_start: w[0],
+                accrual_end: w[1],
+                payment_date: w[1],
+                notional: 1_000_000.0,
+                fee_rate: 0.001,
+                day_counter: dc.clone(),
+            })
+            .collect(),
+        upfront_fee: None,
+        protection_fee_payer: true,
+        participation_rate: 1.0,
+        recovery_rate: 0.4,
+        protection_start: as_of,
+        protection_end: mat,
+        settles_accrual: false,
+        exercise: None,
+        naked_option: false,
+    };
+    let mut opp_long = opp_uncallable.clone();
+    opp_long.exercise = Some(RpaEuropeanExercise {
+        exercise_date: ex_date,
+        is_long: true,
+        rebate: 0.0,
+    });
+    let mut opp_short = opp_uncallable.clone();
+    opp_short.exercise = Some(RpaEuropeanExercise {
+        exercise_date: ex_date,
+        is_long: false,
+        rebate: 0.0,
+    });
+    let bach_opp = RpaModel::BachelierNormal { normal_vol: 0.025 };
+    let v_uncall =
+        try_price_rpa_single_curve(&opp_uncallable, &disc, &credit, &bach_opp, &cfg).unwrap();
+    let v_long = try_price_rpa_single_curve(&opp_long, &disc, &credit, &bach_opp, &cfg).unwrap();
+    let v_short = try_price_rpa_single_curve(&opp_short, &disc, &credit, &bach_opp, &cfg).unwrap();
+
+    assert!(
+        v_long.protection_leg_npv >= v_uncall.protection_leg_npv
+            && v_uncall.protection_leg_npv >= v_short.protection_leg_npv,
+        "callable dominance violated: long={} uncall={} short={}",
+        v_long.protection_leg_npv,
+        v_uncall.protection_leg_npv,
+        v_short.protection_leg_npv
+    );
+    assert!(v_long.protection_leg_npv > v_uncall.protection_leg_npv);
+    assert!(v_uncall.protection_leg_npv > v_short.protection_leg_npv);
+    for (idx, w) in v_uncall.monitoring_grid_times.windows(2).enumerate() {
+        let t_mid = 0.5 * (w[0] + w[1]);
+        if t_mid < t_ex - 1e-12 {
+            assert!(v_long.option_pvs[idx] >= v_uncall.option_pvs[idx] - 1e-12);
+            assert!(v_uncall.option_pvs[idx] >= v_short.option_pvs[idx] - 1e-12);
+        } else {
+            assert!((v_long.option_pvs[idx] - v_uncall.option_pvs[idx]).abs() < 1e-12);
+            assert!((v_short.option_pvs[idx] - v_uncall.option_pvs[idx]).abs() < 1e-12);
+        }
+    }
+
+    // Stub-free opposing tail legs: long callable exposure before t_ex matches naked option PV.
+    let mut tail_opp_long = opp_long;
+    tail_opp_long.underlying_legs.remove(0);
+    tail_opp_long.underlying_legs.push(RpaUnderlyingLeg {
+        is_payer: true,
+        cashflows: fixed_dates[2..]
+            .windows(2)
+            .map(|w| RpaUnderlyingCashflow::FixedCoupon {
+                accrual_start: w[0],
+                accrual_end: w[1],
+                payment_date: w[1],
+                notional: 400_000.0,
+                rate: 0.038,
+                accrual_fraction: dc.year_fraction(w[0], w[1], None, None),
+            })
+            .collect(),
+    });
+    let mut tail_opp_naked = tail_opp_long.clone();
+    tail_opp_naked.naked_option = true;
+    let vt_long =
+        try_price_rpa_single_curve(&tail_opp_long, &disc, &credit, &bach_opp, &cfg).unwrap();
+    let vt_naked =
+        try_price_rpa_single_curve(&tail_opp_naked, &disc, &credit, &bach_opp, &cfg).unwrap();
+    for (idx, w) in vt_long.monitoring_grid_times.windows(2).enumerate() {
+        if 0.5 * (w[0] + w[1]) < t_ex - 1e-12 {
+            assert!(
+                (vt_long.option_pvs[idx] - vt_naked.option_pvs[idx]).abs()
+                    < 1e-12 * vt_naked.option_pvs[idx].abs().max(1.0),
+                "opposing-tail martingale mismatch at idx={idx}: long={} naked={}",
+                vt_long.option_pvs[idx],
+                vt_naked.option_pvs[idx]
+            );
+        }
+    }
+}
+
+#[test]
+fn rpa_hw_naked_option_rebate_ad_primal_invariance_and_fd() {
+    let as_of = date(2025, 1, 10);
+    let dc = DayCounter::Act365Fixed;
+    let fixed_dates = step_dates(as_of, 360, 5);
+    let float_dates = step_dates(as_of, 180, 10);
+    let fee_dates = step_dates(as_of, 180, 10);
+    let mat = *fixed_dates.last().unwrap();
+    let ex_date = fixed_dates[2];
+
+    let cfg_left = RpaEngineConfig {
+        max_gap_days: None,
+        expiry_position: RpaOptionExpiryPosition::Left,
+        day_counter: dc.clone(),
+    };
+
+    let build_naked = |reb: f64, is_long: bool| {
+        let mut rpa = RiskParticipationAgreement::vanilla_swap(
+            &fixed_dates,
+            &float_dates,
+            &fee_dates,
+            1_000_000.0,
+            0.035,
+            0.0,
+            true,
+            0.001,
+            true,
+            0.75,
+            0.40,
+            as_of,
+            mat,
+            true,
+            dc.clone(),
+        )
+        .unwrap();
+        rpa.naked_option = true;
+        rpa.exercise = Some(RpaEuropeanExercise {
+            exercise_date: ex_date,
+            is_long,
+            rebate: reb,
+        });
+        rpa
+    };
+    let price_f64 = |reb: f64, is_long: bool| {
+        try_price_rpa_single_curve(
+            &build_naked(reb, is_long),
+            &FlatForwardCurve::new(as_of, 0.035),
+            &flat_credit(as_of, 0.025),
+            &RpaModel::HullWhite1F {
+                mean_reversion: 0.03,
+                volatility: 0.012,
+            },
+            &cfg_left,
+        )
+        .unwrap()
+    };
+
+    // Test at rebate == 0.0 and non-zero rebates across f64, Dual, Dual2, and reverse TapeVar.
+    for &reb0 in &[0.0, 20_000.0, -20_000.0] {
+        let v_f64 = price_f64(reb0, true);
+        let eps = 1e-2;
+        let fd_d1 =
+            (price_f64(reb0 + eps, true).npv - price_f64(reb0 - eps, true).npv) / (2.0 * eps);
+        let eps2 = 25.0;
+        let fd_d2 = (price_f64(reb0 + eps2, true).npv - 2.0 * v_f64.npv
+            + price_f64(reb0 - eps2, true).npv)
+            / (eps2 * eps2);
+
+        // Dual<1>
+        let mut rpa_d1 = RiskParticipationAgreement::vanilla_swap(
+            &fixed_dates,
+            &float_dates,
+            &fee_dates,
+            Dual::<1>::from_value(1_000_000.0),
+            Dual::from_value(0.035),
+            Dual::zero(),
+            true,
+            Dual::from_value(0.001),
+            true,
+            Dual::from_value(0.75),
+            Dual::from_value(0.40),
+            as_of,
+            mat,
+            true,
+            dc.clone(),
+        )
+        .unwrap();
+        rpa_d1.naked_option = true;
+        rpa_d1.exercise = Some(RpaEuropeanExercise {
+            exercise_date: ex_date,
+            is_long: true,
+            rebate: Dual::variable(reb0, 0),
+        });
+        let v_d1 = try_price_rpa_single_curve(
+            &rpa_d1,
+            &FlatForwardCurve::new(as_of, Dual::from_value(0.035)),
+            &flat_credit(as_of, Dual::from_value(0.025)),
+            &RpaModel::HullWhite1F {
+                mean_reversion: Dual::from_value(0.03),
+                volatility: Dual::from_value(0.012),
+            },
+            &cfg_left,
+        )
+        .unwrap();
+        assert!(
+            (v_d1.npv.val() - v_f64.npv).abs() < 1e-14 * v_f64.npv.abs().max(1.0),
+            "Dual primal mismatch at reb={reb0}: {} vs {}",
+            v_d1.npv.val(),
+            v_f64.npv
+        );
+        assert!(
+            (v_d1.npv.d[0] - fd_d1).abs() < 1e-7 * fd_d1.abs().max(1.0),
+            "Dual d(NPV)/d(rebate) mismatch at reb={reb0}: {} vs FD={fd_d1}",
+            v_d1.npv.d[0]
+        );
+        for (i, (od, of)) in v_d1.option_pvs.iter().zip(&v_f64.option_pvs).enumerate() {
+            assert!(
+                (od.val() - *of).abs() < 1e-13 * of.abs().max(1.0),
+                "interval {i} Dual primal mismatch at reb={reb0}: {} vs {of}",
+                od.val()
+            );
+        }
+        // Active vs constant Dual at the exact same rebate value must be bit-for-bit identical.
+        let mut rpa_d1_const = rpa_d1.clone();
+        rpa_d1_const.exercise.as_mut().unwrap().rebate = Dual::from_value(reb0);
+        let v_d1_const = try_price_rpa_single_curve(
+            &rpa_d1_const,
+            &FlatForwardCurve::new(as_of, Dual::from_value(0.035)),
+            &flat_credit(as_of, Dual::from_value(0.025)),
+            &RpaModel::HullWhite1F {
+                mean_reversion: Dual::from_value(0.03),
+                volatility: Dual::from_value(0.012),
+            },
+            &cfg_left,
+        )
+        .unwrap();
+        assert_eq!(v_d1.npv.val(), v_d1_const.npv.val());
+
+        // Dual2<1>
+        let mut rpa_d2 = RiskParticipationAgreement::vanilla_swap(
+            &fixed_dates,
+            &float_dates,
+            &fee_dates,
+            Dual2::<1>::from_value(1_000_000.0),
+            Dual2::from_value(0.035),
+            Dual2::zero(),
+            true,
+            Dual2::from_value(0.001),
+            true,
+            Dual2::from_value(0.75),
+            Dual2::from_value(0.40),
+            as_of,
+            mat,
+            true,
+            dc.clone(),
+        )
+        .unwrap();
+        rpa_d2.naked_option = true;
+        rpa_d2.exercise = Some(RpaEuropeanExercise {
+            exercise_date: ex_date,
+            is_long: true,
+            rebate: Dual2::variable(reb0, 0),
+        });
+        let v_d2 = try_price_rpa_single_curve(
+            &rpa_d2,
+            &FlatForwardCurve::new(as_of, Dual2::from_value(0.035)),
+            &flat_credit(as_of, Dual2::from_value(0.025)),
+            &RpaModel::HullWhite1F {
+                mean_reversion: Dual2::from_value(0.03),
+                volatility: Dual2::from_value(0.012),
+            },
+            &cfg_left,
+        )
+        .unwrap();
+        assert!((v_d2.npv.val() - v_f64.npv).abs() < 1e-14 * v_f64.npv.abs().max(1.0));
+        assert!((v_d2.npv.d1[0] - fd_d1).abs() < 1e-7 * fd_d1.abs().max(1.0));
+        assert!(
+            (v_d2.npv.d2[0][0] - fd_d2).abs() < 1e-5 * fd_d2.abs().max(1e-8),
+            "Dual2 d2(NPV)/d(rebate)^2 mismatch at reb={reb0}: {} vs FD={fd_d2}",
+            v_d2.npv.d2[0][0]
+        );
+
+        // Reverse-mode TapeVar
+        let guard = TapeScope::guard_with_capacity(65_536);
+        let reb_tv = TapeScope::with_active(|t| t.input(reb0));
+        let mut rpa_tv = RiskParticipationAgreement::vanilla_swap(
+            &fixed_dates,
+            &float_dates,
+            &fee_dates,
+            TapeVar::from_f64(1_000_000.0),
+            TapeVar::from_f64(0.035),
+            TapeVar::zero(),
+            true,
+            TapeVar::from_f64(0.001),
+            true,
+            TapeVar::from_f64(0.75),
+            TapeVar::from_f64(0.40),
+            as_of,
+            mat,
+            true,
+            dc.clone(),
+        )
+        .unwrap();
+        rpa_tv.naked_option = true;
+        rpa_tv.exercise = Some(RpaEuropeanExercise {
+            exercise_date: ex_date,
+            is_long: true,
+            rebate: reb_tv,
+        });
+        let v_tv = try_price_rpa_single_curve(
+            &rpa_tv,
+            &FlatForwardCurve::new(as_of, TapeVar::from_f64(0.035)),
+            &flat_credit(as_of, TapeVar::from_f64(0.025)),
+            &RpaModel::HullWhite1F {
+                mean_reversion: TapeVar::from_f64(0.03),
+                volatility: TapeVar::from_f64(0.012),
+            },
+            &cfg_left,
+        )
+        .unwrap();
+        let g = TapeScope::gradient_from(v_tv.npv);
+        assert!((v_tv.npv.val() - v_f64.npv).abs() < 1e-14 * v_f64.npv.abs().max(1.0));
+        assert!((g.gradient(reb_tv) - v_d1.npv.d[0]).abs() < 1e-12);
+        if let Some(mut tape) = guard.stop() {
+            tape.clear();
+        }
+
+        // Short naked option must return exact 0.0 for all finite rebates.
+        let v_short = price_f64(reb0, false);
+        assert_eq!(v_short.protection_leg_npv, 0.0);
+        assert!(v_short.option_pvs.iter().all(|&x| x == 0.0));
+    }
+
+    // Forward-starting fixed-only naked option (no swap term at t_ex) at rebate = Dual(0.0):
+    // exercises zero-primal active-AD term retention in coalesce_hw_terms & Jamshidian.
+    let fwd_price_f64 = |reb: f64| {
+        let rpa = RiskParticipationAgreement {
+            underlying_legs: vec![
+                RpaUnderlyingLeg {
+                    is_payer: false,
+                    cashflows: vec![RpaUnderlyingCashflow::Simple {
+                        payment_date: fixed_dates[3],
+                        amount: 1_000_000.0,
+                    }],
+                },
+                RpaUnderlyingLeg {
+                    is_payer: true,
+                    cashflows: vec![RpaUnderlyingCashflow::Simple {
+                        payment_date: fixed_dates[5],
+                        amount: 1_080_000.0,
+                    }],
+                },
+            ],
+            protection_fee_coupons: vec![],
+            upfront_fee: None,
+            protection_fee_payer: true,
+            participation_rate: 1.0,
+            recovery_rate: 0.4,
+            protection_start: as_of,
+            protection_end: mat,
+            settles_accrual: false,
+            exercise: Some(RpaEuropeanExercise {
+                exercise_date: ex_date,
+                is_long: true,
+                rebate: reb,
+            }),
+            naked_option: true,
+        };
+        try_price_rpa_single_curve(
+            &rpa,
+            &FlatForwardCurve::new(as_of, 0.035),
+            &flat_credit(as_of, 0.025),
+            &RpaModel::HullWhite1F {
+                mean_reversion: 0.03,
+                volatility: 0.015,
+            },
+            &cfg_left,
+        )
+        .unwrap()
+        .npv
+    };
+    let fwd_rpa_d = RiskParticipationAgreement {
+        underlying_legs: vec![
+            RpaUnderlyingLeg {
+                is_payer: false,
+                cashflows: vec![RpaUnderlyingCashflow::Simple {
+                    payment_date: fixed_dates[3],
+                    amount: Dual::<1>::from_value(1_000_000.0),
+                }],
+            },
+            RpaUnderlyingLeg {
+                is_payer: true,
+                cashflows: vec![RpaUnderlyingCashflow::Simple {
+                    payment_date: fixed_dates[5],
+                    amount: Dual::from_value(1_080_000.0),
+                }],
+            },
+        ],
+        protection_fee_coupons: vec![],
+        upfront_fee: None,
+        protection_fee_payer: true,
+        participation_rate: Dual::from_value(1.0),
+        recovery_rate: Dual::from_value(0.4),
+        protection_start: as_of,
+        protection_end: mat,
+        settles_accrual: false,
+        exercise: Some(RpaEuropeanExercise {
+            exercise_date: ex_date,
+            is_long: true,
+            rebate: Dual::variable(0.0, 0),
+        }),
+        naked_option: true,
+    };
+    let fwd_d = try_price_rpa_single_curve(
+        &fwd_rpa_d,
+        &FlatForwardCurve::new(as_of, Dual::from_value(0.035)),
+        &flat_credit(as_of, Dual::from_value(0.025)),
+        &RpaModel::HullWhite1F {
+            mean_reversion: Dual::from_value(0.03),
+            volatility: Dual::from_value(0.015),
+        },
+        &cfg_left,
+    )
+    .unwrap()
+    .npv;
+    let fwd_0 = fwd_price_f64(0.0);
+    let fwd_fd = (fwd_price_f64(1e-2) - fwd_price_f64(-1e-2)) / 2e-2;
+    assert!((fwd_d.val() - fwd_0).abs() < 1e-14 * fwd_0.abs().max(1.0));
+    assert!(
+        (fwd_d.d[0] - fwd_fd).abs() < 1e-7 * fwd_fd.abs().max(1.0),
+        "forward-starting zero-rebate d(NPV)/d(rebate)={} vs FD={fwd_fd}",
+        fwd_d.d[0]
+    );
+}
+
+fn single_bond_cbo(
+    as_of: Date,
+    payment_dates: Vec<Date>,
+    coupon_rate: f64,
+    hazard_rate: f64,
+    recovery_rate: f64,
+) -> DatedCboSpec {
+    let bond = CboCollateralBond::from_schedule(
+        100.0,
+        coupon_rate,
+        hazard_rate,
+        recovery_rate,
+        0.0,
+        as_of,
+        payment_dates.clone(),
+        DayCounter::Act365Fixed,
+    )
+    .unwrap();
+    DatedCboSpec {
+        as_of,
+        payment_dates,
+        day_counter: DayCounter::Act365Fixed,
+        collateral_bonds: vec![bond],
+        tranches: vec![CboTrancheSpec {
+            name: "Single".into(),
+            face_amount: 100.0,
+            coupon_rate,
+            oc_ratio: None,
+            ic_ratio: None,
+        }],
+        senior_fee_rate: 0.0,
+        subordinated_fee_rate: 0.0,
+        equity_kicker: 0.0,
+    }
+}
+
+#[test]
+fn cbo_waterfall_rejects_collateral_maturing_after_the_final_distribution() {
+    let as_of = date(2025, 1, 15);
+    let mut spec = single_bond_cbo(as_of, vec![as_of.add_days(366)], 0.0, 0.0, 0.4);
+    spec.payment_dates[0] = as_of.add_days(365);
+    let discount = FlatForwardCurve::new(as_of, 0.0);
+    assert!(matches!(
+        try_price_cbo_waterfall_mc(&spec, &discount, &CboMcConfig::default()),
+        Err(StructuredCreditError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn cbo_waterfall_pays_recovery_only_on_exact_coupon_or_maturity_default() {
+    let as_of = date(2025, 1, 15);
+    let disc = FlatForwardCurve::new(as_of, 0.05);
+    let cfg = CboMcConfig {
+        num_paths: 1,
+        seed: 1,
+        antithetic: false,
+    };
+    // With zero factor loading, this path defaults at exactly one year.
+    let hazard = -ql_math::normal_log_cdf(-PhiloxRng::new(cfg.seed).normal4(0, 1)[0]);
+    for years in [1, 2] {
+        let dates = step_dates(as_of, 365, years)[1..].to_vec();
+        let mut spec = single_bond_cbo(as_of, dates, 0.06, hazard, 0.4);
+        spec.tranches[0].oc_ratio = Some(1.0);
+        let report = try_price_cbo_waterfall_mc(&spec, &disc, &cfg).unwrap();
+        assert_eq!(report.collateral_pool_pv, 40.0 * disc.discount_factor(1.0));
+        assert_eq!(report.tranches[0].interest_pv, 0.0);
+        assert_eq!(report.tranches[0].expected_principal_loss, 60.0);
+        assert_eq!(report.expected_pool_loss, 60.0);
+        assert_eq!(report.oc_breach_frequency, 1.0);
+    }
+}
+
+#[test]
+fn cbo_waterfall_errors_use_independent_paths_or_antithetic_pairs() {
+    let as_of = date(2025, 1, 15);
+    let disc = FlatForwardCurve::new(as_of, 0.0);
+    let mut spec = single_bond_cbo(
+        as_of,
+        vec![as_of.add_days(365)],
+        0.0,
+        std::f64::consts::LN_2,
+        0.4,
+    );
+    // At 50% default probability every pair pays 100 and 40, in either order.
+    for num_paths in [2, 3, 16, 17] {
+        let cfg = CboMcConfig {
+            num_paths,
+            seed: 1,
+            antithetic: true,
+        };
+        let report = try_price_cbo_waterfall_mc(&spec, &disc, &cfg).unwrap();
+        let tail = if num_paths % 2 == 0 {
+            0.0
+        } else {
+            30.0 / num_paths as f64
+        };
+        assert!(((report.collateral_pool_pv - 70.0).abs() - tail).abs() < 1e-13);
+        assert!((report.collateral_pool_std_error - tail).abs() < 1e-13);
+        assert!((report.tranches[0].pv_std_error - tail).abs() < 1e-13);
+    }
+
+    // Independent Bernoulli sample error, even when squaring a cashflow would overflow.
+    let cfg = CboMcConfig {
+        num_paths: 17,
+        seed: 1,
+        antithetic: false,
+    };
+    let face = 1e200;
+    spec.collateral_bonds[0].notional = face;
+    spec.tranches[0].face_amount = face;
+    let report = try_price_cbo_waterfall_mc(&spec, &disc, &cfg).unwrap();
+    let m = report.collateral_pool_pv / face;
+    let expected = ((m - 0.4) * (1.0 - m) / (cfg.num_paths - 1) as f64).sqrt();
+    assert!(expected > 0.0);
+    assert!((report.collateral_pool_std_error / face - expected).abs() < 1e-14);
+    assert!((report.tranches[0].pv_std_error / face - expected).abs() < 1e-14);
+}
+
+#[test]
+fn cbo_waterfall_period_end_discounting_eliminates_negative_fair_spread() {
+    let as_of = date(2025, 1, 15);
+    let dc = DayCounter::Act365Fixed;
+    let wd_1y = date(2026, 1, 15);
+    let dt_1y = dc.year_fraction(as_of, wd_1y, None, None);
+    let r = 0.05_f64;
+    let disc = FlatForwardCurve::new(as_of, r);
+    let df_1y = disc.discount_factor(dt_1y);
+    let rf_par = (1.0 - df_1y) / (dt_1y * df_1y);
+    let cfg = CboMcConfig {
+        num_paths: 1_024,
+        seed: 0xC80_5161_0001,
+        antithetic: true,
+    };
+
+    // 1. Full recovery is distributed at period end without reinvestment.
+    let spec_full_rec = single_bond_cbo(as_of, vec![wd_1y], 0.0, 10.0, 1.0);
+    let rep = try_price_cbo_waterfall_mc(&spec_full_rec, &disc, &cfg).unwrap();
+    let tr = &rep.tranches[0];
+    let expected_pv = 100.0 * df_1y;
+    assert!(
+        (rep.collateral_pool_pv - expected_pv).abs() < 1e-12 * expected_pv,
+        "pool_pv={} expected_pv={expected_pv} diff={}",
+        rep.collateral_pool_pv,
+        (rep.collateral_pool_pv - expected_pv).abs()
+    );
+    assert!((tr.principal_pv - expected_pv).abs() < 1e-12 * expected_pv);
+    assert!((tr.pv - expected_pv).abs() < 1e-12 * expected_pv);
+    assert!((tr.par_coupon_rate.unwrap() - rf_par).abs() < 1e-12);
+    assert!(
+        tr.fair_spread.unwrap() >= -1e-13 && tr.fair_spread.unwrap().abs() < 1e-12,
+        "1Y full-recovery CBO must have zero (non-negative) fair_spread, got {}",
+        tr.fair_spread.unwrap()
+    );
+    assert!(rep.conservation_error < 1e-11);
+
+    // 2. Partial recovery (recovery = 0.6) -> strictly positive fair_spread and exact period-end PV.
+    let mut spec_part = spec_full_rec.clone();
+    spec_part.collateral_bonds[0].recovery_rate = 0.6;
+    let rep_part = try_price_cbo_waterfall_mc(&spec_part, &disc, &cfg).unwrap();
+    let tr_part = &rep_part.tranches[0];
+    assert!(tr_part.expected_principal_loss > 0.0);
+    assert!(tr_part.fair_spread.unwrap() > 0.0);
+    assert!(
+        (tr_part.principal_pv - (100.0 - tr_part.expected_principal_loss) * df_1y).abs()
+            < 1e-12 * expected_pv
+    );
+    assert!(rep_part.conservation_error < 1e-11);
+
+    // 3. Intra-period bond coupon (6M coupon feeding a 1Y waterfall date, zero hazard):
+    //    un-reinvested coupon cash distributed at 1Y is discounted at P(0, 1Y).
+    let d_6m = Date::from_days(as_of.days() + 182);
+    let mut spec_intra_cpn = single_bond_cbo(as_of, vec![d_6m, wd_1y], 0.06, 0.0, 1.0);
+    spec_intra_cpn.payment_dates = vec![wd_1y];
+    let rep_cpn = try_price_cbo_waterfall_mc(&spec_intra_cpn, &disc, &cfg).unwrap();
+    let expected_cpn_pool = (100.0 + 100.0 * 0.06 * dt_1y) * df_1y;
+    assert!((rep_cpn.collateral_pool_pv - expected_cpn_pool).abs() < 1e-12 * expected_cpn_pool);
+    assert!(rep_cpn.tranches[0].fair_spread.unwrap().abs() < 1e-12);
+    assert!(rep_cpn.conservation_error < 1e-11);
+
+    // 4. Multi-period (2 semiannual periods) full-recovery early amortization on a flat curve
+    //    preserves the exact par identity (fair_spread == 0).
+    let pay_2 = step_dates(as_of, 180, 2)[1..].to_vec();
+    let spec_2p = single_bond_cbo(as_of, pay_2, 0.0, 5.0, 1.0);
+    let rep_2p = try_price_cbo_waterfall_mc(&spec_2p, &disc, &cfg).unwrap();
+    assert!(
+        rep_2p.tranches[0].fair_spread.unwrap().abs() < 1e-12,
+        "2-period full-recovery flat-curve CBO must have zero fair_spread, got {:?}",
+        rep_2p.tranches[0].fair_spread
+    );
+    assert!(rep_2p.conservation_error < 1e-12);
+}
+
+#[test]
+fn cbo_waterfall_lrm_ad_hazard_curve_and_factor_loading_parity() {
+    let as_of = date(2025, 1, 15);
+    let dc = DayCounter::Act365Fixed;
+    let pay_dates = step_dates(as_of, 180, 6)[1..].to_vec(); // 6 semiannual periods (~3Y)
+    let mat_t = dc.year_fraction(as_of, *pay_dates.last().unwrap(), None, None);
+
+    let build_spec_flat = |h: f64, beta: f64, rec: f64| -> DatedCboSpec<f64> {
+        let bonds = (0..8)
+            .map(|_| {
+                CboCollateralBond::from_schedule(
+                    100.0,
+                    0.065,
+                    h,
+                    rec,
+                    beta,
+                    as_of,
+                    pay_dates.clone(),
+                    dc.clone(),
+                )
+                .unwrap()
+            })
+            .collect();
+        DatedCboSpec {
+            as_of,
+            payment_dates: pay_dates.clone(),
+            day_counter: dc.clone(),
+            collateral_bonds: bonds,
+            tranches: vec![
+                CboTrancheSpec {
+                    name: "Senior".into(),
+                    face_amount: 500.0,
+                    coupon_rate: 0.045,
+                    oc_ratio: Some(1.20),
+                    ic_ratio: None,
+                },
+                CboTrancheSpec {
+                    name: "Mezz".into(),
+                    face_amount: 150.0,
+                    coupon_rate: 0.075,
+                    oc_ratio: None,
+                    ic_ratio: None,
+                },
+                CboTrancheSpec {
+                    name: "Equity".into(),
+                    face_amount: 150.0,
+                    coupon_rate: 0.0,
+                    oc_ratio: None,
+                    ic_ratio: None,
+                },
+            ],
+            senior_fee_rate: 0.0025,
+            subordinated_fee_rate: 0.0015,
+            equity_kicker: 0.05,
+        }
+    };
+
+    let build_spec_ad = |h: Dual<3>, beta: Dual<3>, rec: Dual<3>| -> DatedCboSpec<Dual<3>> {
+        let bonds = (0..8)
+            .map(|_| {
+                CboCollateralBond::from_schedule(
+                    Dual::from_value(100.0),
+                    Dual::from_value(0.065),
+                    h,
+                    rec,
+                    beta,
+                    as_of,
+                    pay_dates.clone(),
+                    dc.clone(),
+                )
+                .unwrap()
+            })
+            .collect();
+        DatedCboSpec {
+            as_of,
+            payment_dates: pay_dates.clone(),
+            day_counter: dc.clone(),
+            collateral_bonds: bonds,
+            tranches: vec![
+                CboTrancheSpec {
+                    name: "Senior".into(),
+                    face_amount: Dual::from_value(500.0),
+                    coupon_rate: Dual::from_value(0.045),
+                    oc_ratio: Some(Dual::from_value(1.20)),
+                    ic_ratio: None,
+                },
+                CboTrancheSpec {
+                    name: "Mezz".into(),
+                    face_amount: Dual::from_value(150.0),
+                    coupon_rate: Dual::from_value(0.075),
+                    oc_ratio: None,
+                    ic_ratio: None,
+                },
+                CboTrancheSpec {
+                    name: "Equity".into(),
+                    face_amount: Dual::from_value(150.0),
+                    coupon_rate: Dual::zero(),
+                    oc_ratio: None,
+                    ic_ratio: None,
+                },
+            ],
+            senior_fee_rate: Dual::from_value(0.0025),
+            subordinated_fee_rate: Dual::from_value(0.0015),
+            equity_kicker: Dual::from_value(0.05),
+        }
+    };
+
+    let (h0, beta0, rec0, r0) = (0.06, 0.50, 0.40, 0.035);
+    let cfg = CboMcConfig {
+        num_paths: 16_384,
+        seed: 0xC80_1234_5678,
+        antithetic: true,
+    };
+
+    let rep_f = try_price_cbo_waterfall_mc(
+        &build_spec_flat(h0, beta0, rec0),
+        &FlatForwardCurve::new(as_of, r0),
+        &cfg,
+    )
+    .unwrap();
+    let rep_d = try_price_cbo_waterfall_mc(
+        &build_spec_ad(
+            Dual::variable(h0, 0),
+            Dual::variable(beta0, 1),
+            Dual::variable(rec0, 2),
+        ),
+        &FlatForwardCurve::new(as_of, Dual::from_value(r0)),
+        &cfg,
+    )
+    .unwrap();
+
+    // 1. Bit-for-bit f64 primal parity between f64 and active-LRM Dual evaluation.
+    assert_eq!(
+        rep_d.collateral_pool_pv.val().to_bits(),
+        rep_f.collateral_pool_pv.to_bits()
+    );
+    assert_eq!(
+        rep_d.expected_pool_loss.val().to_bits(),
+        rep_f.expected_pool_loss.to_bits()
+    );
+    assert_eq!(
+        rep_d.senior_fee_pv.val().to_bits(),
+        rep_f.senior_fee_pv.to_bits()
+    );
+    assert_eq!(
+        rep_d.subordinated_fee_pv.val().to_bits(),
+        rep_f.subordinated_fee_pv.to_bits()
+    );
+    for (td, tf) in rep_d.tranches.iter().zip(&rep_f.tranches) {
+        assert_eq!(td.pv.val().to_bits(), tf.pv.to_bits());
+        assert_eq!(td.interest_pv.val().to_bits(), tf.interest_pv.to_bits());
+        assert_eq!(td.principal_pv.val().to_bits(), tf.principal_pv.to_bits());
+        assert_eq!(
+            td.expected_principal_loss.val().to_bits(),
+            tf.expected_principal_loss.to_bits()
+        );
+    }
+
+    // 2. Exact algebraic conservation in primal AND all AD lanes (d/dh, d/dbeta, d/drec).
+    assert!(
+        rep_d.conservation_error.val() < 1e-9,
+        "conservation_error.val() = {:e}, rep_f.conservation_error = {:e}, pool_pv = {}, fee_pv = {}",
+        rep_d.conservation_error.val(),
+        rep_f.conservation_error,
+        rep_f.collateral_pool_pv,
+        rep_f.total_fee_pv
+    );
+    for (lane, &d_err) in rep_d.conservation_error.d.iter().enumerate() {
+        assert!(
+            d_err.abs() < 1e-9,
+            "conservation_error lane {lane} = {d_err}"
+        );
+    }
+
+    // 3. Analytical & central-FD parity for hazard_rate and factor_loading.
+    let exact_dloss_dh = 8.0 * 100.0 * (1.0 - rec0) * mat_t * (-h0 * mat_t).exp();
+    let rel_loss_dh = (rep_d.expected_pool_loss.d[0] - exact_dloss_dh).abs() / exact_dloss_dh;
+    assert!(
+        rel_loss_dh < 0.03,
+        "d(expected_pool_loss)/dh Dual={:.4} vs exact={:.4} (rel={rel_loss_dh:.4})",
+        rep_d.expected_pool_loss.d[0],
+        exact_dloss_dh
+    );
+    // Pool loss is marginal, so d(expected_pool_loss)/dbeta == 0 within MC SE.
+    assert!(
+        rep_d.expected_pool_loss.d[1].abs() < 4.0,
+        "d(expected_pool_loss)/dbeta should be ~0, got {:.4}",
+        rep_d.expected_pool_loss.d[1]
+    );
+
+    // Central FD on high-path MC for Senior/Mezz/Equity PV wrt hazard_rate and factor_loading.
+    let cfg_fd = CboMcConfig {
+        num_paths: 65_536,
+        seed: 0xC80_9876_5432,
+        antithetic: true,
+    };
+    let disc_f = FlatForwardCurve::new(as_of, r0);
+    let dh = 4e-3;
+    let rep_hp =
+        try_price_cbo_waterfall_mc(&build_spec_flat(h0 + dh, beta0, rec0), &disc_f, &cfg_fd)
+            .unwrap();
+    let rep_hm =
+        try_price_cbo_waterfall_mc(&build_spec_flat(h0 - dh, beta0, rec0), &disc_f, &cfg_fd)
+            .unwrap();
+    let fd_sr_dh = (rep_hp.tranches[0].pv - rep_hm.tranches[0].pv) / (2.0 * dh);
+    let fd_eq_dh = (rep_hp.tranches[2].pv - rep_hm.tranches[2].pv) / (2.0 * dh);
+    let fd_pool_dh = (rep_hp.collateral_pool_pv - rep_hm.collateral_pool_pv) / (2.0 * dh);
+
+    let db = 2e-2;
+    let rep_bp =
+        try_price_cbo_waterfall_mc(&build_spec_flat(h0, beta0 + db, rec0), &disc_f, &cfg_fd)
+            .unwrap();
+    let rep_bm =
+        try_price_cbo_waterfall_mc(&build_spec_flat(h0, beta0 - db, rec0), &disc_f, &cfg_fd)
+            .unwrap();
+    let fd_sr_db = (rep_bp.tranches[0].pv - rep_bm.tranches[0].pv) / (2.0 * db);
+    let fd_eq_db = (rep_bp.tranches[2].pv - rep_bm.tranches[2].pv) / (2.0 * db);
+
+    assert!(rep_d.tranches[0].pv.d[0] < 0.0 && fd_sr_dh < 0.0);
+    assert!(rep_d.tranches[0].pv.d[1] < 0.0 && fd_sr_db < 0.0);
+    assert!(rep_d.tranches[2].pv.d[1] > 0.0 && fd_eq_db > 0.0);
+    for (label, ad, fd, tol) in [
+        ("dPool/dh", rep_d.collateral_pool_pv.d[0], fd_pool_dh, 0.06),
+        ("dSr/dh", rep_d.tranches[0].pv.d[0], fd_sr_dh, 0.10),
+        ("dEq/dh", rep_d.tranches[2].pv.d[0], fd_eq_dh, 0.08),
+        ("dSr/dbeta", rep_d.tranches[0].pv.d[1], fd_sr_db, 0.12),
+        ("dEq/dbeta", rep_d.tranches[2].pv.d[1], fd_eq_db, 0.12),
+    ] {
+        let rel = (ad - fd).abs() / fd.abs().max(1.0);
+        assert!(
+            rel < tol,
+            "{label}: LRM Dual={ad:.4} vs central FD={fd:.4} (rel={rel:.4}, tol={tol})"
+        );
+    }
+
+    // 4. Dual2 1st & 2nd order (d^2/dh^2 and mixed d^2/(dh*drec)) + conservation in Hessian lanes.
+    let mut bonds_d2 = Vec::with_capacity(8);
+    let h_d2 = Dual2::<3>::variable(h0, 0);
+    let beta_d2 = Dual2::<3>::variable(beta0, 1);
+    let rec_d2 = Dual2::<3>::variable(rec0, 2);
+    for _ in 0..8 {
+        bonds_d2.push(
+            CboCollateralBond::from_schedule(
+                Dual2::from_value(100.0),
+                Dual2::from_value(0.065),
+                h_d2,
+                rec_d2,
+                beta_d2,
+                as_of,
+                pay_dates.clone(),
+                dc.clone(),
+            )
+            .unwrap(),
+        );
+    }
+    let spec_d2 = DatedCboSpec {
+        as_of,
+        payment_dates: pay_dates.clone(),
+        day_counter: dc.clone(),
+        collateral_bonds: bonds_d2,
+        tranches: vec![
+            CboTrancheSpec {
+                name: "Senior".into(),
+                face_amount: Dual2::from_value(500.0),
+                coupon_rate: Dual2::from_value(0.045),
+                oc_ratio: Some(Dual2::from_value(1.20)),
+                ic_ratio: None,
+            },
+            CboTrancheSpec {
+                name: "Mezz".into(),
+                face_amount: Dual2::from_value(150.0),
+                coupon_rate: Dual2::from_value(0.075),
+                oc_ratio: None,
+                ic_ratio: None,
+            },
+            CboTrancheSpec {
+                name: "Equity".into(),
+                face_amount: Dual2::from_value(150.0),
+                coupon_rate: Dual2::zero(),
+                oc_ratio: None,
+                ic_ratio: None,
+            },
+        ],
+        senior_fee_rate: Dual2::from_value(0.0025),
+        subordinated_fee_rate: Dual2::from_value(0.0015),
+        equity_kicker: Dual2::from_value(0.05),
+    };
+    let rep_d2 = try_price_cbo_waterfall_mc(
+        &spec_d2,
+        &FlatForwardCurve::new(as_of, Dual2::from_value(r0)),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(
+        rep_d2.tranches[0].pv.val().to_bits(),
+        rep_f.tranches[0].pv.to_bits()
+    );
+    for lane in 0..3 {
+        assert!((rep_d2.tranches[0].pv.d1[lane] - rep_d.tranches[0].pv.d[lane]).abs() < 1e-10);
+        assert!(rep_d2.conservation_error.d1[lane].abs() < 1e-9);
+        for (lane2, &h_err) in rep_d2.conservation_error.d2[lane].iter().enumerate() {
+            assert!(
+                h_err.abs() < 1e-8,
+                "conservation_error H[{lane}][{lane2}] = {h_err}"
+            );
+        }
+    }
+    let exact_d2loss_dhdrec = -8.0 * 100.0 * mat_t * (-h0 * mat_t).exp();
+    assert!(
+        (rep_d2.expected_pool_loss.d2[0][2] - exact_d2loss_dhdrec).abs()
+            / exact_d2loss_dhdrec.abs()
+            < 0.03,
+        "Dual2 d2(loss)/(dh*drec)={:.4} vs exact={:.4}",
+        rep_d2.expected_pool_loss.d2[0][2],
+        exact_d2loss_dhdrec
+    );
+    // Low-variance 2-bond, 2-period Dual2 verification for pure 2nd-order LRM Hessian d^2(loss)/dh^2.
+    let pay_2p = step_dates(as_of, 365, 2)[1..].to_vec();
+    let mat_2p = dc.year_fraction(as_of, *pay_2p.last().unwrap(), None, None);
+    let bonds_2p: Vec<_> = (0..2)
+        .map(|_| {
+            CboCollateralBond::from_schedule(
+                Dual2::<2>::from_value(100.0),
+                Dual2::from_value(0.06),
+                Dual2::variable(0.08, 0),
+                Dual2::from_value(0.40),
+                Dual2::variable(0.45, 1),
+                as_of,
+                pay_2p.clone(),
+                dc.clone(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let spec_2p_d2 = DatedCboSpec {
+        as_of,
+        payment_dates: pay_2p,
+        day_counter: dc.clone(),
+        collateral_bonds: bonds_2p,
+        tranches: vec![
+            CboTrancheSpec {
+                name: "Senior".into(),
+                face_amount: Dual2::from_value(130.0),
+                coupon_rate: Dual2::from_value(0.045),
+                oc_ratio: Some(Dual2::from_value(1.15)),
+                ic_ratio: None,
+            },
+            CboTrancheSpec {
+                name: "Equity".into(),
+                face_amount: Dual2::from_value(70.0),
+                coupon_rate: Dual2::zero(),
+                oc_ratio: None,
+                ic_ratio: None,
+            },
+        ],
+        senior_fee_rate: Dual2::from_value(0.002),
+        subordinated_fee_rate: Dual2::zero(),
+        equity_kicker: Dual2::zero(),
+    };
+    let rep_2p_d2 = try_price_cbo_waterfall_mc(
+        &spec_2p_d2,
+        &FlatForwardCurve::new(as_of, Dual2::from_value(r0)),
+        &CboMcConfig {
+            num_paths: 131_072,
+            seed: 0xC80_2222_0001,
+            antithetic: true,
+        },
+    )
+    .unwrap();
+    let exact_2p_d2 = -2.0 * 100.0 * (1.0 - 0.40) * mat_2p * mat_2p * (-0.08 * mat_2p).exp();
+    assert!(
+        (rep_2p_d2.expected_pool_loss.d2[0][0] - exact_2p_d2).abs() / exact_2p_d2.abs() < 0.06,
+        "2-bond Dual2 d2(loss)/dh2={:.4} vs exact={:.4}",
+        rep_2p_d2.expected_pool_loss.d2[0][0],
+        exact_2p_d2
+    );
+    assert!(rep_2p_d2.tranches[0].pv.all_lanes_finite());
+    assert!(rep_2p_d2.conservation_error.d2[0][0].abs() < 1e-8);
+    assert!(rep_2p_d2.conservation_error.d2[1][1].abs() < 1e-8);
+    assert!(rep_2p_d2.conservation_error.d2[0][1].abs() < 1e-8);
+
+    // 5. Piecewise survival_curve Dual accuracy vs exact & central FD, plus reverse-mode TapeVar exact parity.
+    let cfg_curve = CboMcConfig {
+        num_paths: 16_384,
+        seed: 0xC80_5555_AAAA,
+        antithetic: true,
+    };
+    let cfg_tape = CboMcConfig {
+        num_paths: 4_096,
+        seed: 0xC80_5555_AAAA,
+        antithetic: true,
+    };
+    let (h1_0, h2_0) = (0.04, 0.09);
+    let build_curve_spec_dual = || -> DatedCboSpec<Dual<4>> {
+        let sc = SurvivalProbabilityCurve::try_new(
+            as_of,
+            vec![1.5, 5.0],
+            vec![Dual::variable(h1_0, 0), Dual::variable(h2_0, 1)],
+        )
+        .unwrap();
+        let bonds = (0..6)
+            .map(|_| {
+                let mut b = CboCollateralBond::from_schedule(
+                    Dual::from_value(100.0),
+                    Dual::from_value(0.06),
+                    Dual::from_value(0.0),
+                    Dual::variable(rec0, 3),
+                    Dual::variable(beta0, 2),
+                    as_of,
+                    pay_dates.clone(),
+                    dc.clone(),
+                )
+                .unwrap();
+                b.survival_curve = Some(sc.clone());
+                b
+            })
+            .collect();
+        DatedCboSpec {
+            as_of,
+            payment_dates: pay_dates.clone(),
+            day_counter: dc.clone(),
+            collateral_bonds: bonds,
+            tranches: vec![
+                CboTrancheSpec {
+                    name: "Senior".into(),
+                    face_amount: Dual::from_value(380.0),
+                    coupon_rate: Dual::from_value(0.045),
+                    oc_ratio: Some(Dual::from_value(1.20)),
+                    ic_ratio: None,
+                },
+                CboTrancheSpec {
+                    name: "Equity".into(),
+                    face_amount: Dual::from_value(220.0),
+                    coupon_rate: Dual::zero(),
+                    oc_ratio: None,
+                    ic_ratio: None,
+                },
+            ],
+            senior_fee_rate: Dual::from_value(0.002),
+            subordinated_fee_rate: Dual::from_value(0.001),
+            equity_kicker: Dual::from_value(0.05),
+        }
+    };
+    let curve_spec_d = build_curve_spec_dual();
+    let curve_d_hi = try_price_cbo_waterfall_mc(
+        &curve_spec_d,
+        &FlatForwardCurve::new(as_of, Dual::from_value(r0)),
+        &cfg_curve,
+    )
+    .unwrap();
+    let curve_d = try_price_cbo_waterfall_mc(
+        &curve_spec_d,
+        &FlatForwardCurve::new(as_of, Dual::from_value(r0)),
+        &cfg_tape,
+    )
+    .unwrap();
+
+    // Analytical expected_pool_loss sensitivities wrt survival_curve pillars h1 (on [0, 1.5]) and h2 (on (1.5, mat_t]).
+    let cum_h_mat = h1_0 * 1.5 + h2_0 * (mat_t - 1.5);
+    let exact_dloss_dh1 = 6.0 * 100.0 * (1.0 - rec0) * 1.5 * (-cum_h_mat).exp();
+    let exact_dloss_dh2 = 6.0 * 100.0 * (1.0 - rec0) * (mat_t - 1.5) * (-cum_h_mat).exp();
+    assert!(
+        (curve_d_hi.expected_pool_loss.d[0] - exact_dloss_dh1).abs() / exact_dloss_dh1 < 0.04,
+        "survival_curve d(loss)/dh1 Dual={:.4} vs exact={:.4}",
+        curve_d_hi.expected_pool_loss.d[0],
+        exact_dloss_dh1
+    );
+    assert!(
+        (curve_d_hi.expected_pool_loss.d[1] - exact_dloss_dh2).abs() / exact_dloss_dh2 < 0.04,
+        "survival_curve d(loss)/dh2 Dual={:.4} vs exact={:.4}",
+        curve_d_hi.expected_pool_loss.d[1],
+        exact_dloss_dh2
+    );
+    // Verify Senior PV has strictly negative sensitivity to both early and late survival_curve pillars.
+    assert!(curve_d_hi.tranches[0].pv.d[0] < -10.0);
+    assert!(curve_d_hi.tranches[0].pv.d[1] < -10.0);
+
+    {
+        let guard = TapeScope::guard_with_capacity(1 << 20);
+        let vh1 = TapeScope::with_active(|t| t.input(h1_0));
+        let vh2 = TapeScope::with_active(|t| t.input(h2_0));
+        let vbeta = TapeScope::with_active(|t| t.input(beta0));
+        let vrec = TapeScope::with_active(|t| t.input(rec0));
+        let sc = SurvivalProbabilityCurve::try_new(as_of, vec![1.5, 5.0], vec![vh1, vh2]).unwrap();
+        let bonds = (0..6)
+            .map(|_| {
+                let mut b = CboCollateralBond::from_schedule(
+                    TapeVar::from_f64(100.0),
+                    TapeVar::from_f64(0.06),
+                    TapeVar::from_f64(0.0),
+                    vrec,
+                    vbeta,
+                    as_of,
+                    pay_dates.clone(),
+                    dc.clone(),
+                )
+                .unwrap();
+                b.survival_curve = Some(sc.clone());
+                b
+            })
+            .collect();
+        let spec_tv = DatedCboSpec {
+            as_of,
+            payment_dates: pay_dates.clone(),
+            day_counter: dc.clone(),
+            collateral_bonds: bonds,
+            tranches: vec![
+                CboTrancheSpec {
+                    name: "Senior".into(),
+                    face_amount: TapeVar::from_f64(380.0),
+                    coupon_rate: TapeVar::from_f64(0.045),
+                    oc_ratio: Some(TapeVar::from_f64(1.20)),
+                    ic_ratio: None,
+                },
+                CboTrancheSpec {
+                    name: "Equity".into(),
+                    face_amount: TapeVar::from_f64(220.0),
+                    coupon_rate: TapeVar::zero(),
+                    oc_ratio: None,
+                    ic_ratio: None,
+                },
+            ],
+            senior_fee_rate: TapeVar::from_f64(0.002),
+            subordinated_fee_rate: TapeVar::from_f64(0.001),
+            equity_kicker: TapeVar::from_f64(0.05),
+        };
+        let rep_tv = try_price_cbo_waterfall_mc(
+            &spec_tv,
+            &FlatForwardCurve::new(as_of, TapeVar::from_f64(r0)),
+            &cfg_tape,
+        )
+        .unwrap();
+        assert_eq!(
+            rep_tv.tranches[0].pv.val().to_bits(),
+            curve_d.tranches[0].pv.val().to_bits()
+        );
+        let vars = [vh1, vh2, vbeta, vrec];
+        let g_sr = TapeScope::gradient_from(rep_tv.tranches[0].pv);
+        let g_loss = TapeScope::gradient_from(rep_tv.expected_pool_loss);
+        let g_cons = TapeScope::gradient_from(rep_tv.conservation_error);
+        for (lane, &var) in vars.iter().enumerate() {
+            assert!(
+                (g_sr.gradient(var) - curve_d.tranches[0].pv.d[lane]).abs() < 1e-10,
+                "TapeVar vs Dual Senior PV lane {lane}: tv={} vs dual={}",
+                g_sr.gradient(var),
+                curve_d.tranches[0].pv.d[lane]
+            );
+            assert!(
+                (g_loss.gradient(var) - curve_d.expected_pool_loss.d[lane]).abs() < 1e-10,
+                "TapeVar vs Dual pool loss lane {lane}: tv={} vs dual={}",
+                g_loss.gradient(var),
+                curve_d.expected_pool_loss.d[lane]
+            );
+            assert!(
+                g_cons.gradient(var).abs() < 1e-9,
+                "TapeVar conservation_error grad lane {lane} = {}",
+                g_cons.gradient(var)
+            );
+        }
+        if let Some(mut tape) = guard.stop() {
+            tape.clear();
+        }
+    }
+}
+
+#[test]
+fn cbo_waterfall_lrm_edge_cases_zero_high_hazard_negative_beta_and_rollback() {
+    let as_of = date(2025, 1, 15);
+    let dc = DayCounter::Act365Fixed;
+    let pay_dates = step_dates(as_of, 180, 4)[1..].to_vec();
+    let cfg = CboMcConfig {
+        num_paths: 1_024,
+        seed: 0xC80_ED6E_0001,
+        antithetic: true,
+    };
+
+    // 1. Zero-hazard bonds with active hazard_rate and factor_loading (both beta=0 and beta=0.5)
+    //    must stay completely finite in Dual2 with exact zero conservation error.
+    for beta_v in [0.0, 0.5] {
+        let bonds = (0..4)
+            .map(|_| {
+                CboCollateralBond::from_schedule(
+                    Dual2::<2>::from_value(100.0),
+                    Dual2::from_value(0.05),
+                    Dual2::variable(0.0, 0),
+                    Dual2::from_value(0.40),
+                    Dual2::variable(beta_v, 1),
+                    as_of,
+                    pay_dates.clone(),
+                    dc.clone(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let spec = DatedCboSpec {
+            as_of,
+            payment_dates: pay_dates.clone(),
+            day_counter: dc.clone(),
+            collateral_bonds: bonds,
+            tranches: vec![
+                CboTrancheSpec {
+                    name: "Senior".into(),
+                    face_amount: Dual2::from_value(250.0),
+                    coupon_rate: Dual2::from_value(0.04),
+                    oc_ratio: Some(Dual2::from_value(1.20)),
+                    ic_ratio: None,
+                },
+                CboTrancheSpec {
+                    name: "Equity".into(),
+                    face_amount: Dual2::from_value(150.0),
+                    coupon_rate: Dual2::zero(),
+                    oc_ratio: None,
+                    ic_ratio: None,
+                },
+            ],
+            senior_fee_rate: Dual2::from_value(0.002),
+            subordinated_fee_rate: Dual2::zero(),
+            equity_kicker: Dual2::zero(),
+        };
+        let rep = try_price_cbo_waterfall_mc(
+            &spec,
+            &FlatForwardCurve::new(as_of, Dual2::from_value(0.03)),
+            &cfg,
+        )
+        .unwrap();
+        assert!(rep.collateral_pool_pv.all_lanes_finite());
+        assert!(rep.tranches[0].pv.all_lanes_finite());
+        assert!(rep.expected_pool_loss.all_lanes_finite() && rep.expected_pool_loss.val() == 0.0);
+        assert!(rep.conservation_error.val() < 1e-11);
+    }
+
+    // 2. Extreme high hazard (H > 40 where 1 - exp(-H) rounds to 1.0 in f64) & negative beta:
+    //    must remain finite across Dual2 without NaN/Inf.
+    let bonds_hi = (0..4)
+        .map(|_| {
+            CboCollateralBond::from_schedule(
+                Dual2::<2>::from_value(100.0),
+                Dual2::from_value(0.06),
+                Dual2::variable(25.0, 0),
+                Dual2::from_value(0.40),
+                Dual2::variable(-0.45, 1),
+                as_of,
+                pay_dates.clone(),
+                dc.clone(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let spec_hi = DatedCboSpec {
+        as_of,
+        payment_dates: pay_dates.clone(),
+        day_counter: dc.clone(),
+        collateral_bonds: bonds_hi,
+        tranches: vec![
+            CboTrancheSpec {
+                name: "Senior".into(),
+                face_amount: Dual2::from_value(250.0),
+                coupon_rate: Dual2::from_value(0.04),
+                oc_ratio: None,
+                ic_ratio: None,
+            },
+            CboTrancheSpec {
+                name: "Equity".into(),
+                face_amount: Dual2::from_value(150.0),
+                coupon_rate: Dual2::zero(),
+                oc_ratio: None,
+                ic_ratio: None,
+            },
+        ],
+        senior_fee_rate: Dual2::from_value(0.002),
+        subordinated_fee_rate: Dual2::zero(),
+        equity_kicker: Dual2::zero(),
+    };
+    let rep_hi = try_price_cbo_waterfall_mc(
+        &spec_hi,
+        &FlatForwardCurve::new(as_of, Dual2::from_value(0.03)),
+        &cfg,
+    )
+    .unwrap();
+    assert!(rep_hi.collateral_pool_pv.all_lanes_finite());
+    assert!(rep_hi.tranches[0].pv.all_lanes_finite());
+    assert!(rep_hi.tranches[1].pv.all_lanes_finite());
+    assert!(rep_hi.conservation_error.val() < 1e-10);
+
+    // 3. TapeScope::rollback_on_err preserves zero tape leaks on error with active LRM variables.
+    {
+        let guard = TapeScope::guard_with_capacity(4_096);
+        let vh = TapeScope::with_active(|t| t.input(0.05));
+        let vbeta = TapeScope::with_active(|t| t.input(1.0)); // invalid |beta| >= 1.0
+        let bond = CboCollateralBond::from_schedule(
+            TapeVar::from_f64(100.0),
+            TapeVar::from_f64(0.05),
+            vh,
+            TapeVar::from_f64(0.40),
+            vbeta,
+            as_of,
+            pay_dates.clone(),
+            dc.clone(),
+        )
+        .unwrap();
+        let bad_spec = DatedCboSpec {
+            as_of,
+            payment_dates: pay_dates.clone(),
+            day_counter: dc.clone(),
+            collateral_bonds: vec![bond],
+            tranches: vec![CboTrancheSpec {
+                name: "Single".into(),
+                face_amount: TapeVar::from_f64(100.0),
+                coupon_rate: TapeVar::from_f64(0.04),
+                oc_ratio: None,
+                ic_ratio: None,
+            }],
+            senior_fee_rate: TapeVar::zero(),
+            subordinated_fee_rate: TapeVar::zero(),
+            equity_kicker: TapeVar::zero(),
+        };
+        let n_before = TapeScope::with_active(|t| t.ops.len());
+        let err = try_price_cbo_waterfall_mc(
+            &bad_spec,
+            &FlatForwardCurve::new(as_of, TapeVar::from_f64(0.03)),
+            &cfg,
+        );
+        assert!(matches!(err, Err(StructuredCreditError::InvalidInput(_))));
+        assert_eq!(TapeScope::with_active(|t| t.ops.len()), n_before);
+        if let Some(mut tape) = guard.stop() {
+            tape.clear();
+        }
+    }
+}

@@ -265,31 +265,22 @@ impl CalibratedCommodityCurve {
     where
         F: FnOnce(&CommodityFuturesCurve<TapeVar<f64>>) -> TapeVar<f64>,
     {
-        let guard = TapeScope::guard();
-        let vars: Vec<_> = self
-            .log_base_forwards
-            .iter()
-            .map(|&x| TapeScope::with_active(|t| t.input(x)))
-            .collect();
-        let curve = CommodityFuturesCurve {
-            times: self.times.iter().map(|&x| TapeVar::from_f64(x)).collect(),
-            log_base_forwards: vars.clone(),
-            seasonal: SeasonalParams {
-                a1: TapeVar::from_f64(self.seasonal.a1),
-                b1: TapeVar::from_f64(self.seasonal.b1),
-                a2: TapeVar::from_f64(self.seasonal.a2),
-                b2: TapeVar::from_f64(self.seasonal.b2),
-            },
-        };
-        let out = pricer(&curve);
-        let adj = TapeScope::gradient_from(out);
-        let deltas = vars
-            .iter()
-            .enumerate()
-            .map(|(j, v)| adj.gradient(*v) / self.market_futures[j])
-            .collect();
-        let value = out.val;
-        let _ = guard.stop();
+        let (value, mut deltas) = TapeScope::value_and_gradient(&self.log_base_forwards, |vars| {
+            let curve = CommodityFuturesCurve {
+                times: self.times.iter().map(|&x| TapeVar::from_f64(x)).collect(),
+                log_base_forwards: vars.to_vec(),
+                seasonal: SeasonalParams {
+                    a1: TapeVar::from_f64(self.seasonal.a1),
+                    b1: TapeVar::from_f64(self.seasonal.b1),
+                    a2: TapeVar::from_f64(self.seasonal.a2),
+                    b2: TapeVar::from_f64(self.seasonal.b2),
+                },
+            };
+            pricer(&curve)
+        });
+        for (j, delta) in deltas.iter_mut().enumerate() {
+            *delta /= self.market_futures[j];
+        }
         (value, deltas)
     }
 }

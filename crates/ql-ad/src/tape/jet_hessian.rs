@@ -83,7 +83,10 @@ impl ArenaTape<f64> {
         grad: impl Fn(usize) -> ScaledJetCoeff,
         hess: impl Fn(usize, usize) -> ScaledJetCoeff,
     ) -> TapeVar<f64> {
-        self.record_jet2_node(inputs, value, |jet, positions, rows, hessian| {
+        let contract = |jet: &mut TapeJet2Node,
+                        positions: &[Option<usize>],
+                        rows: &mut Vec<JetHessianEntry>,
+                        hessian: bool| {
             let width = jet.inputs.len();
             for (a, &p) in positions.iter().enumerate() {
                 let Some(p) = p else { continue };
@@ -115,6 +118,16 @@ impl ArenaTape<f64> {
                     }
                 }
             }
+        };
+        // The operation reserves its index before invoking the callbacks.
+        // A failed callback must not leave a jet without derivative records.
+        let len = self.len();
+        let record = || self.record_jet2_node(inputs, value, contract);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(record)).unwrap_or_else(|panic| {
+            if self.len() > len {
+                self.truncate_to(len, self.mark);
+            }
+            std::panic::resume_unwind(panic)
         })
     }
 
@@ -1045,6 +1058,29 @@ impl StaticMetadata {
 
     pub(super) fn find(&self, address: usize) -> Option<u32> {
         self.index.find(&self.slots, address)
+    }
+
+    pub(super) fn relocate_active_buffer(
+        &mut self,
+        tape_id: u32,
+        previous: usize,
+        ops: &[OpRecord<f64>],
+    ) {
+        let address = ops.as_ptr() as usize;
+        let occupant = self.find(address);
+        if let Some(source) = self.index.previous_owner(&self.slots, tape_id, previous)
+            && self.slots.get(source).active_scope
+            && occupant.is_none_or(|id| self.slots.get(id).tape_id != tape_id)
+            && self.displaced_clear_match(source, ops)
+        {
+            // Restore the owner before detaching another slot can evict it.
+            let seed = (!self.slots.get(source).checkpoint_absent).then_some(previous);
+            self.relocate(source, address);
+            if let Some(id) = occupant {
+                self.detach_foreign(id);
+            }
+            checkpoints().relocate_active(tape_id, seed, address);
+        }
     }
 
     pub(super) fn checkpoint_recovery(

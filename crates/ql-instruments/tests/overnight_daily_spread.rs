@@ -354,3 +354,198 @@ fn strict_growth_roots_scale_and_omit_unidentified_or_unattainable_cases() {
     // target isn't a root even when the smallest admissible cash rounds to it.
     assert_eq!(solve(&[(1., ill)], -(1. / 365.) / (1. / 360.)), Ok(None));
 }
+
+#[test]
+fn overnight_daily_spread_cdi_and_ibor_tape_rollback_on_err_zero_leak() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_curves::SwapValuationDates;
+    use ql_instruments::{
+        DatedCdiSwap, IborCoupon, IborCouponConvention, OvernightLocalBounds,
+        OvernightLocalProjection, SwapType, implied_daily_spread,
+    };
+    use ql_time::Period;
+
+    let guard = TapeScope::guard();
+
+    // 1. DailySpreadAccrual::cash_jet, cash_change, and implied_daily_spread (Err and Ok(None)).
+    let fwd_tv = TapeScope::with_active(|t| t.input(0.03));
+    let accrual = fixed(&[0.02, -0.01, -400.0], fwd_tv);
+    let bad_s = TapeScope::with_active(|t| t.input(-10.0));
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(accrual.cash_jet(bad_s), Err(E::InvalidGrowth));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let ok_s = TapeScope::with_active(|t| t.input(50.0));
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(accrual.cash_change(ok_s, -100.0), Err(E::InvalidGrowth));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // implied_daily_spread returning Ok(None) after recording TapeVar ops must also roll back.
+    let w_tv = TapeScope::with_active(|t| t.input(1.0));
+    let ill = fixed(&[-1000.0], fwd_tv);
+    let tgt_unattainable = TapeScope::with_active(|t| t.input(-(1.0 / 365.0) / (1.0 / 360.0)));
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        implied_daily_spread(&[(w_tv, ill)], tgt_unattainable),
+        Ok(None)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 2. OvernightCoupon::value_with_status, local_bounded_value, accrued_amount, daily_spread_accrual.
+    let ix = Arc::new(RateIndex::estr());
+    let start = d(0);
+    let end = d(7);
+    let cpn = OvernightCoupon::resolve(
+        ix.clone(),
+        start,
+        end,
+        end,
+        DayCounter::Act365Fixed,
+        OvernightConvention {
+            daily_spread: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Curve reference date sits in the middle of the coupon resets -> earlier resets succeed in
+    // TapeVar, later reset fails or vice versa; use a curve with negative rate causing InvalidGrowth.
+    let h_empty = IndexFixings::empty(&ix);
+    let curve_ok = FlatForwardCurve::new(start, fwd_tv);
+    let mkt = IndexMarket {
+        as_of: start,
+        history: &h_empty,
+        policy: FixingPolicy::default(),
+        forward: &curve_ok,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let bad_spread = TapeScope::with_active(|t| t.input(-1000.0));
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        cpn.value_with_status(&mkt, 1e6, TapeVar::from_f64(1.0), bad_spread),
+        Err(E::InvalidGrowth)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    assert_eq!(
+        cpn.accrued_amount(d(4), &mkt, 1e6, TapeVar::from_f64(1.0), bad_spread),
+        Err(E::InvalidGrowth)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let cpn_ext = OvernightCoupon::resolve(
+        ix.clone(),
+        start,
+        end,
+        end,
+        DayCounter::Act365Fixed,
+        OvernightConvention::default(),
+    )
+    .unwrap();
+    let bounds = OvernightLocalBounds::Collar {
+        floor: TapeScope::with_active(|t| t.input(0.01)),
+        cap: TapeScope::with_active(|t| t.input(0.05)),
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        cpn_ext
+            .local_bounded_value(
+                &mkt,
+                1e6,
+                TapeVar::from_f64(1.0),
+                TapeVar::from_f64(0.0),
+                bounds,
+                OvernightLocalProjection::KnownOnly,
+            )
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // daily_spread_accrual failing mid-loop when historical fixing is missing for a later past date.
+    let mid_as_of = d(3);
+    let h_partial = IndexFixings::try_new(&ix, vec![(d(0), 0.03)]).unwrap();
+    let mkt_partial = IndexMarket {
+        as_of: mid_as_of,
+        history: &h_partial,
+        policy: FixingPolicy::default(),
+        forward: &curve_ok,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(cpn.daily_spread_accrual(&mkt_partial).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 3. DatedCdiSwap::price failing mid-loop on missing historical fixing after recording df & lf ops.
+    let cdi = Arc::new(RateIndex::cdi());
+    let cdi_swap = DatedCdiSwap::new(SwapType::Payer, 1e6, start, d(14), d(14)).unwrap();
+    let h_cdi = IndexFixings::try_new(&cdi, vec![(d(0), 0.105)]).unwrap();
+    let curve_cdi = FlatForwardCurve::new(d(0), TapeScope::with_active(|t| t.input(0.105)));
+    let mkt_cdi = IndexMarket {
+        as_of: d(4),
+        history: &h_cdi,
+        policy: FixingPolicy::default(),
+        forward: &curve_cdi,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let fixed_cdi = TapeScope::with_active(|t| t.input(0.10));
+    let part_cdi = TapeScope::with_active(|t| t.input(1.0));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        cdi_swap
+            .price(
+                &mkt_cdi,
+                &curve_cdi,
+                &DayCounter::Act365Fixed,
+                SwapValuationDates::at(d(4)),
+                fixed_cdi,
+                part_cdi,
+            )
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 4. IborCoupon::value_with_timing & accrued_amount_with_timing failing on overflow/non-finite.
+    let ibor = Arc::new(RateIndex::euribor(Period::Months(3)).unwrap());
+    let ibor_cpn = IborCoupon::resolve(
+        ibor.clone(),
+        d(10),
+        d(100),
+        d(100),
+        DayCounter::Act360,
+        None,
+        IborCouponConvention::default(),
+    )
+    .unwrap();
+    let h_ibor = IndexFixings::empty(&ibor);
+    let mkt_ibor = IndexMarket {
+        as_of: start,
+        history: &h_ibor,
+        policy: FixingPolicy::default(),
+        forward: &curve_ok,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let huge_gearing = TapeScope::with_active(|t| t.input(1e308));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        ibor_cpn
+            .value_with_timing(&mkt_ibor, 1e6, huge_gearing, TapeVar::from_f64(0.0), None)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(
+        ibor_cpn
+            .accrued_amount_with_timing(
+                d(50),
+                &mkt_ibor,
+                1e6,
+                huge_gearing,
+                TapeVar::from_f64(0.0),
+                None,
+            )
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}

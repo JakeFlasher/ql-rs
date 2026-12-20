@@ -1,7 +1,7 @@
 //! Core fixed-rate, floating-rate, zero-coupon, step-up, callable, and curve/immunization bond analytics.
 
 use super::brc_log_price_ratio;
-use ql_ad::{Dual, Dual2, Real, ift_lift_1d};
+use ql_ad::{Dual, Dual2, Real, TapeScope, ift_lift_1d, try_ift_lift_1d};
 use ql_curves::YieldTermStructure;
 use ql_math::{brent_solve, norm_cdf};
 use ql_time::{
@@ -671,9 +671,8 @@ pub struct CallableBondRiskReport {
     pub effective_convexity: f64,
 }
 
-/// Lift a scalar view of a discount curve to the second-order AD type used to
-/// obtain the short-rate tree's OAS Jacobian.  External curve sensitivities
-/// are supplied by the residual closure passed to `ift_lift_1d`.
+/// Project a discount curve's primal values into another `Real` scalar type (for example `f64`
+/// during primal root-finding so `TapeVar` does not record solver iterations).
 struct LiftedDiscountCurve<'a, C, U> {
     curve: &'a C,
     marker: core::marker::PhantomData<U>,
@@ -688,25 +687,26 @@ impl<'a, C, U> LiftedDiscountCurve<'a, C, U> {
     }
 }
 
-impl<C, U> YieldTermStructure<Dual2<1>> for LiftedDiscountCurve<'_, C, U>
+impl<C, U, V> YieldTermStructure<V> for LiftedDiscountCurve<'_, C, U>
 where
     C: YieldTermStructure<U>,
     U: Real,
+    V: Real,
 {
     fn reference_date(&self) -> Date {
         self.curve.reference_date()
     }
 
-    fn discount_factor(&self, t: f64) -> Dual2<1> {
-        Dual2::from_f64(self.curve.discount_factor(t).val())
+    fn discount_factor(&self, t: f64) -> V {
+        V::from_f64(self.curve.discount_factor(t).val())
     }
 
-    fn zero_rate(&self, t: f64) -> Dual2<1> {
-        Dual2::from_f64(self.curve.zero_rate(t).val())
+    fn zero_rate(&self, t: f64) -> V {
+        V::from_f64(self.curve.zero_rate(t).val())
     }
 
-    fn instantaneous_forward(&self, t: f64) -> Dual2<1> {
-        Dual2::from_f64(self.curve.instantaneous_forward(t).val())
+    fn instantaneous_forward(&self, t: f64) -> V {
+        V::from_f64(self.curve.instantaneous_forward(t).val())
     }
 }
 
@@ -1100,12 +1100,11 @@ fn solve_yield_newton_ift<T: Real>(
 }
 
 impl BondTreeInputs<'_> {
-    fn price_with_embedded_options<T: Real, C: YieldTermStructure<T>>(
+    fn build_tree_discounts<T: Real, C: YieldTermStructure<T>>(
         &self,
         discount_curve: &C,
-        oas: T,
         config: &CallableBondTreeConfig,
-    ) -> T {
+    ) -> Option<(usize, f64, Vec<Vec<T>>)> {
         let maturity = self
             .payment_times
             .iter()
@@ -1113,7 +1112,7 @@ impl BondTreeInputs<'_> {
             .filter(|time| *time > 0.0)
             .fold(0.0, f64::max);
         if maturity <= 0.0 || !maturity.is_finite() {
-            return T::zero();
+            return None;
         }
         let steps = config.steps.max(4);
         let dt = maturity / steps as f64;
@@ -1138,6 +1137,19 @@ impl BondTreeInputs<'_> {
                 state_prices[step + 1][j + 1] += propagated;
             }
         }
+        Some((steps, dt, base_discounts))
+    }
+
+    fn price_with_embedded_options<T: Real, C: YieldTermStructure<T>>(
+        &self,
+        discount_curve: &C,
+        oas: T,
+        config: &CallableBondTreeConfig,
+    ) -> T {
+        let Some((steps, dt, base_discounts)) = self.build_tree_discounts(discount_curve, config)
+        else {
+            return T::zero();
+        };
 
         let mut mapped_cashflows = vec![T::zero(); steps + 1];
         for (payment_time, cashflow) in self
@@ -1192,31 +1204,126 @@ impl BondTreeInputs<'_> {
         next[0]
     }
 
+    /// Evaluate `(P(theta, oas), dP/doas(theta, oas), d^2P/doas^2(theta, oas))` at a scalar `oas`
+    /// while preserving full `<T: Real>` dependence on `discount_curve` parameters `theta` in both
+    /// `P` and `dP/doas` (so second-order mixed partials `d^2P/(dtheta doas)` survive `ift_lift_1d`).
+    fn price_and_oas_derivatives<T: Real, C: YieldTermStructure<T>>(
+        &self,
+        discount_curve: &C,
+        oas: f64,
+        config: &CallableBondTreeConfig,
+    ) -> (T, T, f64) {
+        let Some((steps, dt, base_discounts)) = self.build_tree_discounts(discount_curve, config)
+        else {
+            return (T::zero(), T::zero(), 0.0);
+        };
+
+        let mut mapped_cashflows = vec![T::zero(); steps + 1];
+        let mut mapped_cashflows_d1 = vec![T::zero(); steps + 1];
+        let mut mapped_cashflows_d2 = vec![0.0_f64; steps + 1];
+        for (payment_time, cashflow) in self
+            .payment_times
+            .iter()
+            .copied()
+            .zip(self.cashflows.iter().copied())
+        {
+            if cashflow == 0.0 || payment_time < 0.0 {
+                continue;
+            }
+            if payment_time == 0.0 {
+                mapped_cashflows[0] += T::from_f64(cashflow);
+                continue;
+            }
+            let mapped = ((payment_time / dt).round() as isize).clamp(1, steps as isize) as usize;
+            let mapped_time = mapped as f64 * dt;
+            let delta_t = payment_time - mapped_time;
+            let ratio = discount_curve.discount_factor(payment_time)
+                / discount_curve.discount_factor(mapped_time);
+            let oas_adjustment = (-oas * delta_t).exp();
+            let cf = T::from_f64(cashflow) * ratio * T::from_f64(oas_adjustment);
+            mapped_cashflows[mapped] += cf;
+            mapped_cashflows_d1[mapped] += cf * T::from_f64(-delta_t);
+            mapped_cashflows_d2[mapped] += cf.val() * (delta_t * delta_t);
+        }
+
+        let oas_step_factor = (-oas * dt).exp();
+        let mut next = vec![mapped_cashflows[steps]; steps + 1];
+        let mut next_d1 = vec![mapped_cashflows_d1[steps]; steps + 1];
+        let mut next_d2 = vec![mapped_cashflows_d2[steps]; steps + 1];
+        let mut current = vec![T::zero(); steps + 1];
+        let mut current_d1 = vec![T::zero(); steps + 1];
+        let mut current_d2 = vec![0.0_f64; steps + 1];
+        for step in (0..steps).rev() {
+            let t = step as f64 * dt;
+            for j in 0..=step {
+                let d = base_discounts[step][j] * T::from_f64(oas_step_factor);
+                let avg = T::from_f64(0.5) * (next[j] + next[j + 1]);
+                let avg_d1 = T::from_f64(0.5) * (next_d1[j] + next_d1[j + 1]);
+                let avg_d2 = 0.5 * (next_d2[j] + next_d2[j + 1]);
+                let mut continuation = d * avg;
+                let mut continuation_d1 = d * (avg_d1 - avg * T::from_f64(dt));
+                let mut continuation_d2 =
+                    d.val() * (avg_d2 - 2.0 * dt * avg_d1.val() + dt * dt * avg.val());
+                for exercise in config.exercises.iter().filter(|exercise| {
+                    if !exercise.exercise_time.is_finite() {
+                        return false;
+                    }
+                    let exercise_step = ((exercise.exercise_time / dt).round() as isize)
+                        .clamp(0, steps.saturating_sub(1) as isize)
+                        as usize;
+                    exercise_step == step
+                }) {
+                    let accrued = accrued_at_time(t, &self.accrual_periods);
+                    if let Some(put) = exercise.put_clean_price {
+                        let put_dirty = put + accrued;
+                        if continuation.val() < put_dirty {
+                            continuation = T::from_f64(put_dirty);
+                            continuation_d1 = T::zero();
+                            continuation_d2 = 0.0;
+                        }
+                    }
+                    if let Some(call) = exercise.call_clean_price {
+                        let call_dirty = call + accrued;
+                        if continuation.val() > call_dirty {
+                            continuation = T::from_f64(call_dirty);
+                            continuation_d1 = T::zero();
+                            continuation_d2 = 0.0;
+                        }
+                    }
+                }
+                current[j] = continuation + mapped_cashflows[step];
+                current_d1[j] = continuation_d1 + mapped_cashflows_d1[step];
+                current_d2[j] = continuation_d2 + mapped_cashflows_d2[step];
+            }
+            std::mem::swap(&mut next, &mut current);
+            std::mem::swap(&mut next_d1, &mut current_d1);
+            std::mem::swap(&mut next_d2, &mut current_d2);
+        }
+        (next[0], next_d1[0], next_d2[0])
+    }
+
     fn option_adjusted_spread<T: Real, C: YieldTermStructure<T>>(
         &self,
         discount_curve: &C,
         target_dirty_price: T,
         config: &CallableBondTreeConfig,
     ) -> T {
-        let scalar = |oas: f64| {
-            self.price_with_embedded_options(discount_curve, T::from_f64(oas), config)
-                .val()
-                - target_dirty_price.val()
-        };
-        let Ok(root) = brent_solve(scalar, -5.0, 5.0, 1e-12, 200) else {
+        let root = TapeScope::probe(|| {
+            let primal_curve = LiftedDiscountCurve::<C, T>::new(discount_curve);
+            let scalar = |oas: f64| {
+                self.price_with_embedded_options(&primal_curve, oas, config)
+                    - target_dirty_price.val()
+            };
+            brent_solve(scalar, -5.0, 5.0, 1e-12, 200).ok()
+        });
+        let Some(root) = root else {
             return T::from_f64(f64::NAN);
         };
-        let lifted_curve = LiftedDiscountCurve::<C, T>::new(discount_curve);
-        let root_ad = Dual2::<1>::variable(root, 0);
-        let ad_value = self.price_with_embedded_options(&lifted_curve, root_ad, config);
-        ift_lift_1d(
-            root,
-            |oas: T| {
-                self.price_with_embedded_options(discount_curve, oas, config) - target_dirty_price
-            },
-            T::from_f64(ad_value.d1[0]),
-            ad_value.d2[0][0],
-        )
+        TapeScope::rollback_on_err(|| {
+            let (price_t, f_x, f_xx) = self.price_and_oas_derivatives(discount_curve, root, config);
+            try_ift_lift_1d(root, |_| price_t - target_dirty_price, f_x, f_xx)
+        })
+        .unwrap_or_else(|_| T::from_f64(root))
     }
 
     // Cashflow descriptors are prepared once; valuation and bump order remain explicit.

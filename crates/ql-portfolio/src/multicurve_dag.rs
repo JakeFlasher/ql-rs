@@ -19,10 +19,10 @@ use ql_scripting::{
 };
 use ql_time::{Date, DayCounter, Frequency, Period};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::canonical_f64_bits;
 
@@ -257,6 +257,188 @@ impl MultiCurveHelper for XccyBasisFloatMultiHelper {
 pub type CustomMultiCurveHelperBuilder =
     Arc<dyn Fn(f64) -> Result<Arc<dyn MultiCurveHelper>, String> + Send + Sync>;
 
+#[derive(Clone)]
+pub(crate) struct CustomParMetadata {
+    pub quote_scale: f64,
+    pub quote_offset: f64,
+    pub evaluator: Option<Arc<dyn crate::CustomParRateEvaluator>>,
+}
+
+struct CustomParMetaGuard {
+    key: OnceLock<usize>,
+}
+
+impl CustomParMetaGuard {
+    fn new() -> Self {
+        Self {
+            key: OnceLock::new(),
+        }
+    }
+}
+
+impl Drop for CustomParMetaGuard {
+    fn drop(&mut self) {
+        if let Some(&key) = self.key.get()
+            && let Ok(mut map) = custom_par_metadata_registry().write()
+        {
+            map.remove(&key);
+        }
+    }
+}
+
+fn custom_par_metadata_registry() -> &'static RwLock<HashMap<usize, CustomParMetadata>> {
+    static REGISTRY: OnceLock<RwLock<HashMap<usize, CustomParMetadata>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn register_custom_par_metadata(
+    builder: &CustomMultiCurveHelperBuilder,
+    guard: Arc<CustomParMetaGuard>,
+    meta: CustomParMetadata,
+) {
+    let key = Arc::as_ptr(builder) as *const () as usize;
+    if let Ok(mut map) = custom_par_metadata_registry().write() {
+        map.insert(key, meta);
+    }
+    let _ = guard.key.set(key);
+}
+
+pub(crate) fn custom_builder_par_metadata(
+    builder: &CustomMultiCurveHelperBuilder,
+) -> Option<CustomParMetadata> {
+    let key = Arc::as_ptr(builder) as *const () as usize;
+    custom_par_metadata_registry()
+        .read()
+        .ok()
+        .and_then(|map| map.get(&key).cloned())
+}
+
+/// Explicit par-stress metadata descriptor for a [`MultiCurveInstrument::Custom`] curve helper.
+///
+/// Specifies `pillar_curve_idx`, maturity `end`, `curve_day_counter`, a generic par-rate
+/// `evaluator`, and an optional linear quote transform
+/// `market_quote = quote_offset + quote_scale * par_rate` (defaulting to identity `1.0`, `0.0`).
+#[derive(Clone)]
+pub struct CustomParStressDescriptor {
+    pub pillar_curve_idx: usize,
+    pub end: Date,
+    pub curve_day_counter: DayCounter,
+    pub evaluator: Arc<dyn crate::CustomParRateEvaluator>,
+    pub quote_scale: f64,
+    pub quote_offset: f64,
+}
+
+impl fmt::Debug for CustomParStressDescriptor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomParStressDescriptor")
+            .field("pillar_curve_idx", &self.pillar_curve_idx)
+            .field("end", &self.end)
+            .field("curve_day_counter", &self.curve_day_counter)
+            .field("quote_scale", &self.quote_scale)
+            .field("quote_offset", &self.quote_offset)
+            .finish()
+    }
+}
+
+impl CustomParStressDescriptor {
+    /// Construct a descriptor with identity quote convention (`market_quote == par_rate`).
+    pub fn new(
+        pillar_curve_idx: usize,
+        end: Date,
+        curve_day_counter: DayCounter,
+        evaluator: Arc<dyn crate::CustomParRateEvaluator>,
+    ) -> Self {
+        Self {
+            pillar_curve_idx,
+            end,
+            curve_day_counter,
+            evaluator,
+            quote_scale: 1.0,
+            quote_offset: 0.0,
+        }
+    }
+
+    /// Construct a descriptor directly from any [`crate::GenericParRateKernel`].
+    pub fn from_kernel<K: crate::GenericParRateKernel + 'static>(
+        pillar_curve_idx: usize,
+        end: Date,
+        curve_day_counter: DayCounter,
+        kernel: K,
+    ) -> Self {
+        Self::new(pillar_curve_idx, end, curve_day_counter, Arc::new(kernel))
+    }
+
+    /// Set a linear quote-to-par mapping `market_quote = quote_offset + quote_scale * par_rate`
+    /// (for example `quote_scale = -100.0, quote_offset = 100.0` for price-quoted rate futures).
+    pub fn with_linear_quote_transform(mut self, quote_scale: f64, quote_offset: f64) -> Self {
+        self.quote_scale = quote_scale;
+        self.quote_offset = quote_offset;
+        self
+    }
+}
+
+struct GenericParRateMultiHelper<K> {
+    pillar_curve_idx: usize,
+    end: Date,
+    curve_day_counter: DayCounter,
+    quote: f64,
+    quote_scale: f64,
+    quote_offset: f64,
+    kernel: Arc<K>,
+}
+
+impl<K: crate::GenericParRateKernel + 'static> GenericParRateMultiHelper<K> {
+    fn eval_generic<T: Real>(&self, curves: &[DiscountCurve<T>], quote: T) -> T {
+        match self.kernel.eval_par_rate(curves) {
+            Ok(par) => T::from_f64(self.quote_offset) + par * self.quote_scale - quote,
+            Err(_) => T::from_f64(f64::NAN),
+        }
+    }
+}
+
+impl<K: crate::GenericParRateKernel + 'static> MultiCurveHelper for GenericParRateMultiHelper<K> {
+    fn curve_index(&self) -> usize {
+        self.pillar_curve_idx
+    }
+
+    fn pillar_time(&self, reference_date: Date) -> f64 {
+        self.curve_day_counter
+            .year_fraction(reference_date, self.end, None, None)
+    }
+
+    fn quote_value(&self) -> f64 {
+        self.quote
+    }
+
+    fn residual_curves(&self, curves: &[DiscountCurve<f64>]) -> f64 {
+        self.eval_generic(curves, self.quote)
+    }
+
+    fn residual_curves_dual(&self, curves: &[DiscountCurve<Dual<1>>]) -> Dual<1> {
+        self.eval_generic(curves, Dual::from_value(self.quote))
+    }
+
+    fn residual_curves_jet2(
+        &self,
+        curves: &[DiscountCurve<Dual2<2>>],
+        quote: Dual2<2>,
+    ) -> Option<Dual2<2>> {
+        Some(self.eval_generic(curves, quote))
+    }
+
+    fn boxed_multicurve_jet2(&self) -> Option<MultiCurveJet2Evaluator> {
+        let kernel = Arc::clone(&self.kernel);
+        let quote_scale = self.quote_scale;
+        let quote_offset = self.quote_offset;
+        Some(Arc::new(move |curves, quote| {
+            match kernel.eval_par_rate(curves) {
+                Ok(par) => Dual2::from_f64(quote_offset) + par * quote_scale - quote,
+                Err(_) => Dual2::from_f64(f64::NAN),
+            }
+        }))
+    }
+}
+
 /// Calibration instrument template inside a [`MultiCurveGroupSpec`].
 ///
 /// The live market quote for each instrument is stored in [`MultiCurveGroupSpec::quotes`]
@@ -431,6 +613,124 @@ impl fmt::Debug for MultiCurveInstrument {
 }
 
 impl MultiCurveInstrument {
+    /// Convenience constructor for [`MultiCurveInstrument::Custom`].
+    pub fn custom(tag: u64, builder: CustomMultiCurveHelperBuilder) -> Self {
+        Self::Custom { tag, builder }
+    }
+
+    /// Convenience constructor for [`MultiCurveInstrument::Custom`] with a linear quote transform
+    /// `market_quote = quote_offset + quote_scale * par_rate`.
+    pub fn custom_with_quote_transform(
+        tag: u64,
+        builder: CustomMultiCurveHelperBuilder,
+        quote_scale: f64,
+        quote_offset: f64,
+    ) -> Self {
+        let guard = Arc::new(CustomParMetaGuard::new());
+        let guard_in_closure = Arc::clone(&guard);
+        let wrapped: CustomMultiCurveHelperBuilder = Arc::new(move |quote| {
+            let _keep_alive = &guard_in_closure;
+            if !quote_scale.is_finite() || quote_scale == 0.0 || !quote_offset.is_finite() {
+                return Err(
+                    "custom helper linear quote transform must be finite and non-zero".into(),
+                );
+            }
+            builder(quote)
+        });
+        register_custom_par_metadata(
+            &wrapped,
+            guard,
+            CustomParMetadata {
+                quote_scale,
+                quote_offset,
+                evaluator: None,
+            },
+        );
+        Self::Custom {
+            tag,
+            builder: wrapped,
+        }
+    }
+
+    /// Linear quote-to-par transform `(quote_scale, quote_offset)` mapping decimal par rates
+    /// to market quotes via `market_quote = quote_offset + quote_scale * par_rate`.
+    pub fn quote_transform(&self) -> (f64, f64) {
+        match self {
+            Self::OvernightFuture { .. } => (-100.0, 100.0),
+            Self::Custom { builder, .. } => custom_builder_par_metadata(builder)
+                .map_or((1.0, 0.0), |m| (m.quote_scale, m.quote_offset)),
+            _ => (1.0, 0.0),
+        }
+    }
+
+    /// Construct a [`MultiCurveInstrument::Custom`] calibration helper directly from a
+    /// [`crate::GenericParRateKernel`], automatically supporting full `Dual<1>`/`Dual2<2>`
+    /// bootstrap sensitivities and [`crate::ParStressScenarioConverter`] par stressing.
+    pub fn custom_from_par_kernel<K: crate::GenericParRateKernel + 'static>(
+        tag: u64,
+        pillar_curve_idx: usize,
+        end: Date,
+        curve_day_counter: DayCounter,
+        kernel: K,
+    ) -> Self {
+        Self::custom_from_par_kernel_with_quote_transform(
+            tag,
+            pillar_curve_idx,
+            end,
+            curve_day_counter,
+            kernel,
+            1.0,
+            0.0,
+        )
+    }
+
+    /// Construct a [`MultiCurveInstrument::Custom`] calibration helper from a
+    /// [`crate::GenericParRateKernel`] with linear quote transform
+    /// `market_quote = quote_offset + quote_scale * par_rate`.
+    pub fn custom_from_par_kernel_with_quote_transform<K: crate::GenericParRateKernel + 'static>(
+        tag: u64,
+        pillar_curve_idx: usize,
+        end: Date,
+        curve_day_counter: DayCounter,
+        kernel: K,
+        quote_scale: f64,
+        quote_offset: f64,
+    ) -> Self {
+        let kernel = Arc::new(kernel);
+        let evaluator: Arc<dyn crate::CustomParRateEvaluator> = Arc::clone(&kernel) as _;
+        let guard = Arc::new(CustomParMetaGuard::new());
+        let guard_in_closure = Arc::clone(&guard);
+        let builder: CustomMultiCurveHelperBuilder = Arc::new(move |quote| {
+            let _keep_alive = &guard_in_closure;
+            if !quote.is_finite()
+                || !quote_scale.is_finite()
+                || quote_scale == 0.0
+                || !quote_offset.is_finite()
+            {
+                return Err("custom par-kernel quote and linear transform must be finite".into());
+            }
+            Ok(Arc::new(GenericParRateMultiHelper {
+                pillar_curve_idx,
+                end,
+                curve_day_counter: curve_day_counter.clone(),
+                quote,
+                quote_scale,
+                quote_offset,
+                kernel: Arc::clone(&kernel),
+            }))
+        });
+        register_custom_par_metadata(
+            &builder,
+            guard,
+            CustomParMetadata {
+                quote_scale,
+                quote_offset,
+                evaluator: Some(evaluator),
+            },
+        );
+        Self::Custom { tag, builder }
+    }
+
     fn validate_terms(&self) -> Result<(), String> {
         match self {
             Self::Deposit { start, end, .. } => {

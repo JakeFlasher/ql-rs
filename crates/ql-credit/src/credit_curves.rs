@@ -1,7 +1,7 @@
 //! Hazard-rate spread/factor curve adapters and unconditional default-density curves.
 
-use crate::{CreditError, SurvivalProbabilityCurve, merge_knots};
-use ql_ad::Real;
+use crate::{CreditError, SurvivalProbabilityCurve, exact_curve_knots};
+use ql_ad::{Real, TapeScope};
 use ql_time::{Date, DayCounter};
 
 /// Common query interface for single-name default-probability term structures.
@@ -67,31 +67,15 @@ fn build_transformed_survival_curve<T: Real>(
     extra_knots: &[f64],
     mut transform: impl FnMut(f64, T) -> T,
 ) -> Result<SurvivalProbabilityCurve<T>, CreditError> {
-    let mut knots = Vec::with_capacity(base.pillar_times.len() + extra_knots.len());
-    knots.extend_from_slice(&base.pillar_times);
-    knots.extend_from_slice(extra_knots);
-    knots.sort_by(f64::total_cmp);
-    merge_knots(&mut knots);
-    if knots.is_empty() {
-        return Err(CreditError::InvalidInput);
-    }
-    let mut hazards = Vec::with_capacity(knots.len());
-    let mut left = 0.0;
-    for &right in &knots {
-        let mid = left + 0.5 * (right - left);
-        let h = transform(mid, base.hazard_rate(mid));
-        if !h.all_lanes_finite() || h.val() < 0.0 {
-            return Err(CreditError::InvalidInput);
-        }
-        hazards.push(h);
-        left = right;
-    }
-    let tail_probe = left + 1.0;
-    let h_tail = transform(tail_probe, base.hazard_rate(tail_probe));
-    if !h_tail.all_lanes_finite() || h_tail.val() < 0.0 {
-        return Err(CreditError::InvalidInput);
-    }
-    SurvivalProbabilityCurve::try_new(base.reference_date, knots, hazards)
+    TapeScope::rollback_on_err(|| {
+        let knots = exact_curve_knots(&base.pillar_times, extra_knots);
+        // Both inputs are backward-flat, with the final rate continuing past maturity.
+        let hazards = knots
+            .iter()
+            .map(|&right| transform(right, base.hazard_rate(right)))
+            .collect();
+        SurvivalProbabilityCurve::try_new(base.reference_date, knots, hazards)
+    })
 }
 
 macro_rules! impl_delegating_hazard_curve {
@@ -342,7 +326,7 @@ impl<T: Real> FactorSpreadedHazardRateCurve<T> {
         base: SurvivalProbabilityCurve<T>,
         relative_spread: T,
     ) -> Result<Self, CreditError> {
-        Self::try_new_constant(base, T::one() + relative_spread)
+        TapeScope::rollback_on_err(|| Self::try_new_constant(base, T::one() + relative_spread))
     }
 
     pub fn try_new_piecewise(

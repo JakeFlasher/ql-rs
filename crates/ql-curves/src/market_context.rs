@@ -1,7 +1,6 @@
-use crate::curves::DiscountCurve;
-use ql_ad::Real;
-use ql_ad::TapeVar;
-use ql_time::Date;
+use crate::curves::{DiscountCurve, YieldTermStructure};
+use ql_ad::{Real, TapeVar};
+use ql_time::{Date, DayCounter};
 use std::borrow::Borrow;
 use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +122,15 @@ impl<K, V> FlatStore<K, V> {
 
     pub fn as_slice(&self) -> &[(K, V)] {
         &self.entries
+    }
+
+    fn map_values<W>(&self, mut f: impl FnMut(&K, &V) -> W) -> FlatStore<K, W>
+    where
+        K: Clone,
+    {
+        FlatStore {
+            entries: self.iter().map(|(k, v)| (k.clone(), f(k, v))).collect(),
+        }
     }
 }
 
@@ -400,37 +408,63 @@ impl<T: Real + 'static> MarketContext<T> {
 /// semantics without guessing a node grid.
 #[derive(Clone)]
 struct LiftedNamedCurve {
-    source: Arc<dyn crate::curves::YieldTermStructure<f64>>,
+    source: Arc<dyn YieldTermStructure<f64>>,
 }
 
-impl LiftedNamedCurve {
-    fn new(source: Arc<dyn crate::curves::YieldTermStructure<f64>>) -> Self {
-        Self { source }
-    }
-
-    #[inline]
-    fn lift(value: f64) -> TapeVar<f64> {
-        ql_ad::TapeScope::try_with_active(|tape| tape.input(value))
-            .unwrap_or_else(|| TapeVar::from_f64(value))
-    }
+fn lift(value: f64) -> TapeVar<f64> {
+    ql_ad::TapeScope::try_with_active(|tape| tape.input(value))
+        .unwrap_or_else(|| TapeVar::from_f64(value))
 }
 
-impl crate::curves::YieldTermStructure<TapeVar<f64>> for LiftedNamedCurve {
+impl YieldTermStructure<TapeVar<f64>> for LiftedNamedCurve {
     fn reference_date(&self) -> Date {
         self.source.reference_date()
     }
 
     fn discount_factor(&self, t: f64) -> TapeVar<f64> {
-        Self::lift(self.source.discount_factor(t))
+        lift(self.source.discount_factor(t))
     }
 
     fn zero_rate(&self, t: f64) -> TapeVar<f64> {
-        Self::lift(self.source.zero_rate(t))
+        lift(self.source.zero_rate(t))
     }
 
     fn instantaneous_forward(&self, t: f64) -> TapeVar<f64> {
-        Self::lift(self.source.instantaneous_forward(t))
+        lift(self.source.instantaneous_forward(t))
     }
+
+    fn integration_knots(&self) -> &[f64] {
+        self.source.integration_knots()
+    }
+
+    fn forward_rate(&self, d1: Date, d2: Date, dc: DayCounter) -> TapeVar<f64> {
+        lift(self.source.forward_rate(d1, d2, dc))
+    }
+}
+
+type NamedCurves<T> = FlatStore<String, Arc<dyn YieldTermStructure<T>>>;
+
+fn lift_named(source: &NamedCurves<f64>, aliases: &NamedCurves<TapeVar>) -> NamedCurves<TapeVar> {
+    source.map_values(|name, curve| {
+        // A typed insertion stores a clone. Only an exact same-name, same-node
+        // alias shares the typed inputs. Other curves lift their own query values.
+        if let Some(alias) = aliases.get(name)
+            && let Some(original) = curve.as_discount_curve()
+            && let Some(typed) = alias.as_discount_curve()
+            && original.reference_date == typed.reference_date
+            && original.times == typed.times
+            && original
+                .discounts
+                .iter()
+                .copied()
+                .eq(typed.discounts.iter().map(|x| x.val()))
+        {
+            return alias.clone();
+        }
+        Arc::new(LiftedNamedCurve {
+            source: curve.clone(),
+        })
+    })
 }
 
 impl MarketContext<f64> {
@@ -439,72 +473,36 @@ impl MarketContext<f64> {
     /// is retained, so callers can record one coherent tape pass over the
     /// context rather than rebuilding ad-hoc maps.
     pub fn to_ad(&self) -> MarketContext<TapeVar<f64>> {
-        let lift = |x: f64| {
-            ql_ad::TapeScope::try_with_active(|tape| tape.input(x))
-                .unwrap_or_else(|| TapeVar::from_f64(x))
-        };
         let mut out =
             MarketContext::<TapeVar<f64>>::default().with_reference_date(self.reference_date);
-
-        // Typed curves, including every `Custom(u16)` identifier, retain their
-        // exact node layout and deterministic insertion order.
-        for (id, curve) in &self.discount_curves {
-            let vars = curve
+        let lift_typed = |curve: &DiscountCurve| {
+            let inputs = curve
                 .discounts
                 .iter()
                 .copied()
                 .map(lift)
                 .collect::<Vec<_>>();
-            out.insert_discount_curve(*id, curve.to_ad_curve(&vars));
+            curve.to_ad_curve(&inputs)
+        };
+        for (id, curve) in &self.discount_curves {
+            out.insert_discount_curve(*id, lift_typed(curve));
         }
         for (id, curve) in &self.forward_curves {
-            let vars = curve
-                .discounts
-                .iter()
-                .copied()
-                .map(lift)
-                .collect::<Vec<_>>();
-            out.insert_forward_curve(*id, curve.to_ad_curve(&vars));
+            out.insert_forward_curve(*id, lift_typed(curve));
         }
 
-        // Named/trait-object curves cannot expose their node variables through
-        // an object-safe generic method.  The adapter lifts exact query values
-        // on demand, preserving interpolation and custom curve behavior while
-        // keeping names and insertion order unchanged.
-        for (name, curve) in &self.named_discount_curves {
-            if !out.named_discount_curves.contains_key(name) {
-                out.named_discount_curves
-                    .insert(name.clone(), Arc::new(LiftedNamedCurve::new(curve.clone())));
-            }
-        }
-        for (name, curve) in &self.named_forward_curves {
-            if !out.named_forward_curves.contains_key(name) {
-                out.named_forward_curves
-                    .insert(name.clone(), Arc::new(LiftedNamedCurve::new(curve.clone())));
-            }
-        }
-        for (name, curve) in &self.curve_store {
-            if !out.curve_store.contains_key(name) {
-                out.curve_store
-                    .insert(name.clone(), Arc::new(LiftedNamedCurve::new(curve.clone())));
-            }
-        }
+        out.named_discount_curves =
+            lift_named(&self.named_discount_curves, &out.named_discount_curves);
+        out.named_forward_curves =
+            lift_named(&self.named_forward_curves, &out.named_forward_curves);
+        out.curve_store = lift_named(&self.curve_store, &out.curve_store);
 
-        for (k, v) in self.spots.iter() {
-            out.spots.insert(k.clone(), lift(*v));
-        }
-        for (k, v) in self.vols.iter() {
-            out.vols.insert(k.clone(), lift(*v));
-        }
-        for (k, v) in &self.dividend_yields {
-            out.dividend_yields.insert(k.clone(), lift(*v));
-        }
-        for (k, v) in &self.borrow_rates {
-            out.borrow_rates.insert(k.clone(), lift(*v));
-        }
-        for (k, v) in &self.credit_spreads {
-            out.credit_spreads.insert(k.clone(), lift(*v));
-        }
+        let observable = |_: &String, &value: &f64| lift(value);
+        out.spots = self.spots.map_values(observable);
+        out.vols = self.vols.map_values(observable);
+        out.dividend_yields = self.dividend_yields.map_values(observable);
+        out.borrow_rates = self.borrow_rates.map_values(observable);
+        out.credit_spreads = self.credit_spreads.map_values(observable);
         out
     }
 }

@@ -106,6 +106,28 @@ impl<T: Real> SpreadOptionScalarSpec<T> {
             discount: df,
         })
     }
+
+    fn price_with(
+        &self,
+        pearson: Option<PearsonSpreadEngine>,
+        price: impl FnOnce(&SpreadForwardInputs<T>) -> Result<T, SpreadEngineError>,
+    ) -> Result<T, SpreadEngineError> {
+        TapeScope::rollback_on_err(|| {
+            let inp = self.to_forward_inputs()?;
+            // Squaring an active zero volatility erases the first derivative.
+            if let Some(engine) = pearson
+                && scalar_has_active_single_zero_vol(self)
+            {
+                let sqrt_t = self.expiry.sqrt();
+                return engine.integrate_conditional_stdevs(
+                    &inp,
+                    self.vol1 * sqrt_t,
+                    self.vol2 * sqrt_t,
+                );
+            }
+            price(&inp)
+        })
+    }
 }
 
 /// Dated two-asset spread option specification over paired [`DatedEquityMarket`] curves
@@ -211,6 +233,24 @@ impl<T: Real> DatedSpreadOptionSpec<T> {
             correlation: self.correlation,
             discount: df_pay,
         }))
+    }
+
+    fn price_with(
+        &self,
+        as_of: Date,
+        spot1: T,
+        spot2: T,
+        market1: &DatedEquityMarket<T>,
+        market2: &DatedEquityMarket<T>,
+        price: impl FnOnce(&SpreadForwardInputs<T>) -> Result<T, SpreadEngineError>,
+    ) -> Result<T, SpreadEngineError> {
+        TapeScope::rollback_on_err(|| {
+            let Some(inp) = self.extract_forward_inputs(as_of, spot1, spot2, market1, market2)?
+            else {
+                return Ok(T::zero());
+            };
+            price(&inp)
+        })
     }
 }
 
@@ -371,6 +411,26 @@ fn scalar_has_active_single_zero_vol<T: Real>(spec: &SpreadOptionScalarSpec<T>) 
         && (spec.vol1.has_nonzero_derivative_lanes() || spec.vol2.has_nonzero_derivative_lanes())
 }
 
+const PEARSON_FALLBACK: PearsonSpreadEngine = PearsonSpreadEngine {
+    quadrature: PearsonQuadrature::GaussHermite { order: 32 },
+};
+
+fn price_approximation<T: Real>(
+    inp: &SpreadForwardInputs<T>,
+    approximate: impl FnOnce(&SpreadForwardInputs<T>) -> T,
+) -> Result<T, SpreadEngineError> {
+    TapeScope::rollback_on_err(|| {
+        validate_forward_inputs(inp)?;
+        if let Some(v) = degenerate_zero_var_spread(inp) {
+            return Ok(v);
+        }
+        if is_collinear_or_zero_var_spread(inp) {
+            return PEARSON_FALLBACK.price_forwards(inp);
+        }
+        Ok(approximate(inp))
+    })
+}
+
 // =============================================================================
 // 1. BjerksundStenslandSpreadEngine (`bjerksundstenslandspreadengine.cpp`)
 // =============================================================================
@@ -385,32 +445,14 @@ impl BjerksundStenslandSpreadEngine {
         &self,
         inp: &SpreadForwardInputs<T>,
     ) -> Result<T, SpreadEngineError> {
-        TapeScope::rollback_on_err(|| {
-            validate_forward_inputs(inp)?;
-            if let Some(v) = degenerate_zero_var_spread(inp) {
-                return Ok(v);
-            }
-            if is_collinear_or_zero_var_spread(inp) {
-                return PearsonSpreadEngine::new(PearsonQuadrature::GaussHermite { order: 32 })
-                    .price_forwards(inp);
-            }
-            Ok(Self::calc_core(inp))
-        })
+        price_approximation(inp, Self::calc_core)
     }
 
     pub fn price_scalar<T: Real>(
         &self,
         spec: &SpreadOptionScalarSpec<T>,
     ) -> Result<T, SpreadEngineError> {
-        TapeScope::rollback_on_err(|| {
-            let inp = spec.to_forward_inputs()?;
-            if scalar_has_active_single_zero_vol(spec) {
-                let sqrt_t = spec.expiry.sqrt();
-                return PearsonSpreadEngine::new(PearsonQuadrature::GaussHermite { order: 32 })
-                    .integrate_conditional_stdevs(&inp, spec.vol1 * sqrt_t, spec.vol2 * sqrt_t);
-            }
-            self.price_forwards(&inp)
-        })
+        spec.price_with(Some(PEARSON_FALLBACK), |inp| self.price_forwards(inp))
     }
 
     pub fn price_dated<T: Real>(
@@ -422,12 +464,8 @@ impl BjerksundStenslandSpreadEngine {
         market1: &DatedEquityMarket<T>,
         market2: &DatedEquityMarket<T>,
     ) -> Result<T, SpreadEngineError> {
-        TapeScope::rollback_on_err(|| {
-            let Some(inp) = spec.extract_forward_inputs(as_of, spot1, spot2, market1, market2)?
-            else {
-                return Ok(T::zero());
-            };
-            self.price_forwards(&inp)
+        spec.price_with(as_of, spot1, spot2, market1, market2, |inp| {
+            self.price_forwards(inp)
         })
     }
 
@@ -496,32 +534,14 @@ impl OperatorSplittingSpreadEngine {
         &self,
         inp: &SpreadForwardInputs<T>,
     ) -> Result<T, SpreadEngineError> {
-        TapeScope::rollback_on_err(|| {
-            validate_forward_inputs(inp)?;
-            if let Some(v) = degenerate_zero_var_spread(inp) {
-                return Ok(v);
-            }
-            if is_collinear_or_zero_var_spread(inp) {
-                return PearsonSpreadEngine::new(PearsonQuadrature::GaussHermite { order: 32 })
-                    .price_forwards(inp);
-            }
-            Ok(self.calc_core(inp))
-        })
+        price_approximation(inp, |inp| self.calc_core(inp))
     }
 
     pub fn price_scalar<T: Real>(
         &self,
         spec: &SpreadOptionScalarSpec<T>,
     ) -> Result<T, SpreadEngineError> {
-        TapeScope::rollback_on_err(|| {
-            let inp = spec.to_forward_inputs()?;
-            if scalar_has_active_single_zero_vol(spec) {
-                let sqrt_t = spec.expiry.sqrt();
-                return PearsonSpreadEngine::new(PearsonQuadrature::GaussHermite { order: 32 })
-                    .integrate_conditional_stdevs(&inp, spec.vol1 * sqrt_t, spec.vol2 * sqrt_t);
-            }
-            self.price_forwards(&inp)
-        })
+        spec.price_with(Some(PEARSON_FALLBACK), |inp| self.price_forwards(inp))
     }
 
     pub fn price_dated<T: Real>(
@@ -533,12 +553,8 @@ impl OperatorSplittingSpreadEngine {
         market1: &DatedEquityMarket<T>,
         market2: &DatedEquityMarket<T>,
     ) -> Result<T, SpreadEngineError> {
-        TapeScope::rollback_on_err(|| {
-            let Some(inp) = spec.extract_forward_inputs(as_of, spot1, spot2, market1, market2)?
-            else {
-                return Ok(T::zero());
-            };
-            self.price_forwards(&inp)
+        spec.price_with(as_of, spot1, spot2, market1, market2, |inp| {
+            self.price_forwards(inp)
         })
     }
 
@@ -641,11 +657,7 @@ impl OperatorSplittingSpreadEngine {
             let exp_arg =
                 (exp_arg_num * exp_arg_num) / (r24 * vol12 * 8.0 - km_r22 * r22 * vol22 * 8.0);
             let diff_sq = r22 * vol12 - km_r22 * vol22;
-            // Note: include `df` factor on ooPlt (in C++ line 104, `df` multiplies the discounted density `o`;
-            // let's check C++ line 104 vs line 140!).
-            // Wait: in `operatorsplittingspreadengine.cpp` line 104, C++ forgot `df` on the `rs < eps^0.625` branch
-            // (`ooPlt` has `df` via `o = df * exp(-0.5 * f^2)` on line 140, whereas line 104 divided by `exp(...)` without `df`!).
-            // Including `df` makes put-call parity and discounting exact when `r != 0`, and coincides with C++ when `r == 0`!
+            // The limiting correction carries the same discount factor as the regular branch.
             let den = exp_arg.exp()
                 * SQRT_TWO_PI_F64
                 * r22
@@ -918,18 +930,7 @@ impl PearsonSpreadEngine {
         &self,
         spec: &SpreadOptionScalarSpec<T>,
     ) -> Result<T, SpreadEngineError> {
-        TapeScope::rollback_on_err(|| {
-            let inp = spec.to_forward_inputs()?;
-            if scalar_has_active_single_zero_vol(spec) {
-                let sqrt_t = spec.expiry.sqrt();
-                return self.integrate_conditional_stdevs(
-                    &inp,
-                    spec.vol1 * sqrt_t,
-                    spec.vol2 * sqrt_t,
-                );
-            }
-            self.price_forwards(&inp)
-        })
+        spec.price_with(Some(*self), |inp| self.price_forwards(inp))
     }
 
     pub fn price_dated<T: Real>(
@@ -941,12 +942,8 @@ impl PearsonSpreadEngine {
         market1: &DatedEquityMarket<T>,
         market2: &DatedEquityMarket<T>,
     ) -> Result<T, SpreadEngineError> {
-        TapeScope::rollback_on_err(|| {
-            let Some(inp) = spec.extract_forward_inputs(as_of, spot1, spot2, market1, market2)?
-            else {
-                return Ok(T::zero());
-            };
-            self.price_forwards(&inp)
+        spec.price_with(as_of, spot1, spot2, market1, market2, |inp| {
+            self.price_forwards(inp)
         })
     }
 
@@ -1509,10 +1506,7 @@ impl GaussianCopulaSpreadEngine {
         &self,
         spec: &SpreadOptionScalarSpec<T>,
     ) -> Result<T, SpreadEngineError> {
-        TapeScope::rollback_on_err(|| {
-            let inp = spec.to_forward_inputs()?;
-            self.price_forwards(&inp)
-        })
+        spec.price_with(None, |inp| self.price_forwards(inp))
     }
 
     /// Price over paired [`DatedEquityMarket`] term structures (with optional marginal smile overrides).
@@ -1525,12 +1519,8 @@ impl GaussianCopulaSpreadEngine {
         market1: &DatedEquityMarket<T>,
         market2: &DatedEquityMarket<T>,
     ) -> Result<T, SpreadEngineError> {
-        TapeScope::rollback_on_err(|| {
-            let Some(inp) = spec.extract_forward_inputs(as_of, spot1, spot2, market1, market2)?
-            else {
-                return Ok(T::zero());
-            };
-            self.price_forwards(&inp)
+        spec.price_with(as_of, spot1, spot2, market1, market2, |inp| {
+            self.price_forwards(inp)
         })
     }
 
@@ -1547,13 +1537,9 @@ impl GaussianCopulaSpreadEngine {
         smile1: SpreadMarginalSmile<T>,
         smile2: SpreadMarginalSmile<T>,
     ) -> Result<T, SpreadEngineError> {
-        TapeScope::rollback_on_err(|| {
-            let Some(inp) = spec.extract_forward_inputs(as_of, spot1, spot2, market1, market2)?
-            else {
-                return Ok(T::zero());
-            };
+        spec.price_with(as_of, spot1, spot2, market1, market2, |inp| {
             if as_of >= spec.expiry {
-                return self.price_forwards(&inp);
+                return self.price_forwards(inp);
             }
             self.price_inner(&GaussianCopulaSpreadSpec {
                 option_type: spec.option_type,

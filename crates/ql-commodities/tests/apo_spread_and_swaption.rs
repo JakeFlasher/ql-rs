@@ -190,12 +190,13 @@ fn apo_turnbull_wakeman_vs_monte_carlo_all_models() {
         let tol_s1f = (4.0 * mc_s1f.std_error).max(0.005 * tw_s1f.npv.abs().max(1.0));
         assert_close(tw_s1f.npv, mc_s1f.npv, tol_s1f, "TW vs MC Schwartz1F");
     }
+}
 
-    // Non-PSD correlation matrix must be rejected.
-    let bad_corr = vec![1.0, 0.9, 0.9, 0.9, 1.0, -0.9, 0.9, -0.9, 1.0];
-    let bad_model = CommodityApoModel::TermFuturesVolMatrix {
-        correlations: bad_corr,
-    };
+#[test]
+fn apo_correlation_matrix_checks_the_column_below_a_zero_pivot() {
+    let as_of = d(2025, 1, 2);
+    let dc = DayCounter::Act365Fixed;
+    let disc = flat_curve(as_of, 0.04, &dc);
     let apo3 = DatedCommodityApo::new(
         vec![
             CommodityApoFixing::spot(d(2025, 4, 1), 1.0 / 3.0, 70.0, Some(0.25)),
@@ -212,10 +213,107 @@ fn apo_turnbull_wakeman_vs_monte_carlo_all_models() {
         None,
     )
     .unwrap();
-    assert!(matches!(
-        apo3.price_turnbull_wakeman(as_of, &dc, &disc, &bad_model),
-        Err(CommodityOptionError::InvalidMarket(_))
-    ));
+    let price = |xy, xz, yz| {
+        let model = CommodityApoModel::TermFuturesVolMatrix {
+            correlations: vec![1.0, xy, xz, xy, 1.0, yz, xz, yz, 1.0],
+        };
+        apo3.price_turnbull_wakeman(as_of, &dc, &disc, &model)
+    };
+    for (xy, xz, yz) in [(0.9, 0.9, -0.9), (1.0, 0.0, 0.5)] {
+        assert!(matches!(
+            price(xy, xz, yz),
+            Err(CommodityOptionError::InvalidMarket(_))
+        ));
+    }
+    assert!(price(1.0, 0.5, 0.5).is_ok());
+    // A small positive pivot can still have a material residual column.
+    assert!(price(1.0 - 1e-15, 0.0, 1e-8).is_ok());
+    assert!(price(1.0_f64.next_down(), 0.032, 0.03200001489352984).is_ok());
+}
+
+#[test]
+fn apo_mc_keeps_small_covariances_and_their_vega() {
+    type D = Dual<1>;
+    let as_of = Date::EPOCH;
+    let expiry = as_of.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let disc = flat_curve(as_of, D::zero(), &dc);
+    let vol = D::variable(1e-8, 0);
+    let f = D::from_value(100.0);
+    let apo = DatedCommodityApo::new(
+        vec![CommodityApoFixing::spot(expiry, 1.0, f, Some(vol))],
+        D::one(),
+        D::zero(),
+        f,
+        D::one(),
+        OptionType::Call,
+        expiry,
+        CommodityApoPayoff::default(),
+        None,
+    )
+    .unwrap();
+    let model = CommodityApoModel::TermFuturesVol {
+        decorrelation_beta: D::zero(),
+    };
+    let mc = apo
+        .price_monte_carlo(
+            as_of,
+            &dc,
+            &disc,
+            &model,
+            CommodityApoMcConfig {
+                paths: 4096,
+                seed: 7,
+                antithetic: true,
+            },
+        )
+        .unwrap();
+    let exact = black76_price(f, f, vol, D::one(), D::one(), true);
+    assert!(mc.std_error > 0.0);
+    assert_close(
+        mc.npv.val,
+        exact.val,
+        5.0 * mc.std_error,
+        "small-volatility call",
+    );
+    assert_close(
+        mc.npv.d[0],
+        exact.d[0],
+        5.0 * mc.std_error / vol.val,
+        "small-volatility vega",
+    );
+
+    // Keep the historical pairwise reduction, with a final positive draw for odd counts.
+    let rng = ql_math::PhiloxRng::new(7);
+    let payoff = |z: f64| (f * (-(vol * vol) * 0.5 + vol * z).exp() - f).max_val(D::zero());
+    for paths in [2, 4, 3, 5, 17] {
+        let mc = apo
+            .price_monte_carlo(
+                as_of,
+                &dc,
+                &disc,
+                &model,
+                CommodityApoMcConfig {
+                    paths,
+                    seed: 7,
+                    antithetic: true,
+                },
+            )
+            .unwrap();
+        let mut expected = D::zero();
+        for draw in 0..paths / 2 {
+            let z = rng.normal4(draw as u64, 0)[0];
+            expected += (payoff(z) + payoff(-z)) * 0.5;
+        }
+        if paths % 2 == 1 {
+            expected += payoff(rng.normal4((paths / 2) as u64, 0)[0]) * 0.5;
+        }
+        expected /= D::from_value(paths as f64 * 0.5);
+        assert_eq!(mc.paths_evaluated, paths);
+        assert_eq!(mc.npv.val, expected.val);
+        assert_eq!(mc.npv.d, expected.d);
+        assert_eq!(mc.std_error > 0.0, paths > 2);
+    }
 }
 
 #[test]
@@ -702,6 +800,32 @@ fn apo_cap_floor_digital_and_knockout_barrier() {
         (4.0 * mc_dc.std_error).max(0.015 * qty * cash),
         "digital call TW vs MC",
     );
+
+    // Only the unpaired draw pays. Scaling keeps the NPV finite but overflows its error.
+    let mut odd = dig_call;
+    odd.strike = 100.0;
+    let three = CommodityApoMcConfig {
+        paths: 3,
+        seed: 5,
+        ..mc_cfg
+    };
+    let mc = |apo: &DatedCommodityApo| apo.price_monte_carlo(as_of, &dc, &disc, &model, three);
+    let base = mc(&odd).unwrap();
+    odd.quantity = 4e307;
+    let ratio = odd.quantity / qty;
+    assert!((base.npv * ratio).is_finite() && (base.std_error * ratio).is_infinite());
+    assert!(matches!(
+        mc(&odd),
+        Err(CommodityOptionError::NumericalFailure(_))
+    ));
+
+    // A worthless digital still reports its effective strike.
+    odd.gearing = 1e-307;
+    assert!(
+        odd.price_turnbull_wakeman(as_of, &dc, &disc, &model)
+            .is_err()
+    );
+    assert!(mc(&odd).is_err());
 
     // 3. Discrete knock-out barrier: TW rejects live barrier, MC monotonicity & CRN extreme limit
     let make_bar = |ty: BarrierType, lvl: f64, rebate: f64| {
@@ -1373,6 +1497,15 @@ fn spread_calendar_crack_fx_and_asian_seasoned_legs() {
     // Expired spread option == 0
     let v_exp = sp_asian.price(d(2025, 11, 1), &dc, &disc).unwrap();
     assert_close(v_exp.npv, 0.0, 1e-15, "expired spread == 0");
+
+    // Both legs are fully realized. An overflowing accrual can hide behind a zero call.
+    let mut oversized = sp_asian;
+    oversized.leg1 = oversized.leg2.clone();
+    oversized.weight2 = f64::MAX;
+    assert!(matches!(
+        oversized.price(as_of, &dc, &disc),
+        Err(CommodityOptionError::NumericalFailure(_))
+    ));
 }
 
 #[test]
@@ -1796,6 +1929,17 @@ fn swaption_single_period_matches_black76_and_edge_cases() {
         .unwrap();
     assert_close(v_otm.npv, 0.0, 1e-14, "extreme deep OTM swaption == 0");
     assert!(v_otm.critical_state_z.unwrap() > 38.0);
+
+    // The trivial payoff still reports every component's volatility and sensitivities.
+    let d = Dual::<1>::from_value;
+    let legs = sample_swaption_periods(d(-100.0));
+    let swaption = DatedCommoditySwaption::new(as_of.add_days(60), SwapType::Payer, legs).unwrap();
+    let model = Schwartz1FParams::new(Dual::variable(0.0, 0) * 1e308, d(4.0)).unwrap();
+    let disc = flat_curve(as_of, d(0.0), &dc);
+    assert!(matches!(
+        swaption.price_jamshidian(as_of, &dc, &disc, &model),
+        Err(CommodityOptionError::NumericalFailure(_))
+    ));
 }
 
 #[test]
@@ -2250,4 +2394,134 @@ fn apo_rejects_active_ad_at_deterministic_digital_kink_and_rank_deficient_choles
         apo_mc_d1.price_monte_carlo(as_of, &dc, &disc_d1, &rank_def_model, mc_cfg),
         Err(CommodityOptionError::NumericalFailure(_))
     ));
+}
+
+#[test]
+fn spread_perfect_corr_preserves_rho_ad_lanes_at_boundary() {
+    let as_of = d(2025, 1, 2);
+    let fix_dt = d(2026, 1, 2); // exact 1.0Y on Act365Fixed
+    let pay_dt = fix_dt;
+    let dc = DayCounter::Act365Fixed;
+
+    let price_at = |rho: f64| -> f64 {
+        let disc = flat_curve(as_of, 0.0, &dc);
+        let inst = DatedCommoditySpreadOption::new(
+            CommoditySpreadLeg::SingleFuture {
+                fixing_date: fix_dt,
+                maturity_date: fix_dt,
+                forward: 100.0,
+                vol: Some(0.30),
+                realized: None,
+                fx_forward: None,
+            },
+            CommoditySpreadLeg::SingleFuture {
+                fixing_date: fix_dt,
+                maturity_date: fix_dt,
+                forward: 90.0,
+                vol: Some(0.25),
+                realized: None,
+                fx_forward: None,
+            },
+            1.0,
+            1.0,
+            5.0,
+            1.0,
+            OptionType::Call,
+            pay_dt,
+            CommoditySpreadCorrelation::Constant(rho),
+        )
+        .unwrap();
+        inst.price(as_of, &dc, &disc).unwrap().npv
+    };
+
+    for &(rho0, step) in &[(1.0_f64, -1e-4_f64), (-1.0_f64, 1e-4_f64)] {
+        let disc_d1 = flat_curve(as_of, Dual::<1>::from_f64(0.0), &dc);
+        let inst_d1 = DatedCommoditySpreadOption::new(
+            CommoditySpreadLeg::SingleFuture {
+                fixing_date: fix_dt,
+                maturity_date: fix_dt,
+                forward: Dual::from_f64(100.0),
+                vol: Some(Dual::from_f64(0.30)),
+                realized: None,
+                fx_forward: None,
+            },
+            CommoditySpreadLeg::SingleFuture {
+                fixing_date: fix_dt,
+                maturity_date: fix_dt,
+                forward: Dual::from_f64(90.0),
+                vol: Some(Dual::from_f64(0.25)),
+                realized: None,
+                fx_forward: None,
+            },
+            Dual::from_f64(1.0),
+            Dual::from_f64(1.0),
+            Dual::from_f64(5.0),
+            Dual::from_f64(1.0),
+            OptionType::Call,
+            pay_dt,
+            CommoditySpreadCorrelation::Constant(Dual::variable(rho0, 0)),
+        )
+        .unwrap();
+        let val_d1 = inst_d1.price(as_of, &dc, &disc_d1).unwrap();
+        // Richardson one-sided FD into the interior (-1, 1).
+        let f0 = price_at(rho0);
+        let f1 = price_at(rho0 + step);
+        let f2 = price_at(rho0 + 2.0 * step);
+        let fd = (-3.0 * f0 + 4.0 * f1 - f2) / (2.0 * step);
+
+        assert!(
+            val_d1.npv.d[0] < -1.0,
+            "rho={rho0} expected strongly negative d(npv)/drho, got {}",
+            val_d1.npv.d[0]
+        );
+        assert_close(
+            val_d1.npv.d[0],
+            fd,
+            5e-3 * fd.abs().max(1.0),
+            &format!("rho={rho0} Dual d(npv)/drho vs one-sided FD"),
+        );
+
+        // Verify TapeVar reverse-mode adjoint matches Dual<1> tangent at |rho| = 1.
+        let guard = TapeScope::guard_with_capacity(4096);
+        let rho_tv = TapeScope::with_active(|t| t.input(rho0));
+        let disc_tv = flat_curve(as_of, TapeVar::from_f64(0.0), &dc);
+        let inst_tv = DatedCommoditySpreadOption::new(
+            CommoditySpreadLeg::SingleFuture {
+                fixing_date: fix_dt,
+                maturity_date: fix_dt,
+                forward: TapeVar::from_f64(100.0),
+                vol: Some(TapeVar::from_f64(0.30)),
+                realized: None,
+                fx_forward: None,
+            },
+            CommoditySpreadLeg::SingleFuture {
+                fixing_date: fix_dt,
+                maturity_date: fix_dt,
+                forward: TapeVar::from_f64(90.0),
+                vol: Some(TapeVar::from_f64(0.25)),
+                realized: None,
+                fx_forward: None,
+            },
+            TapeVar::from_f64(1.0),
+            TapeVar::from_f64(1.0),
+            TapeVar::from_f64(5.0),
+            TapeVar::from_f64(1.0),
+            OptionType::Call,
+            pay_dt,
+            CommoditySpreadCorrelation::Constant(rho_tv),
+        )
+        .unwrap();
+        let out_tv = inst_tv.price(as_of, &dc, &disc_tv).unwrap();
+        let adj = TapeScope::gradient_from(out_tv.npv);
+        let grad_rho = adj.gradient(rho_tv);
+        let mut stopped: ArenaTape<f64> = guard.stop().expect("tape");
+        stopped.clear();
+        drop(stopped);
+        assert_close(
+            grad_rho,
+            val_d1.npv.d[0],
+            1e-10 * val_d1.npv.d[0].abs().max(1.0),
+            &format!("rho={rho0} TapeVar vs Dual"),
+        );
+    }
 }

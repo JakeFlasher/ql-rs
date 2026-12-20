@@ -4,8 +4,9 @@
 //! $3 \times 3$ correlation matrix $(\rho_{sv}, \rho_{sr}, \rho_{vr})$ over dated
 //! `YieldTermStructure`s and optional [`DatedAnalyticHestonHullWhite`] control variate.
 
-use crate::PhiloxRng;
+use crate::{HestonQeStep, PhiloxRng};
 use ql_ad::Real;
+use ql_math::sample_moments::{AntitheticStats, MonteCarloMoments, SampleError};
 use ql_models::ql_curves::YieldTermStructure;
 use ql_models::{
     DatedAnalyticHestonHullWhite, HestonParams, HullWhiteShortRateVol, ModelsError,
@@ -130,12 +131,36 @@ struct StepCell {
     // QE variance constants
     exp_neg_kv_dt: f64,
     one_m_ev_over_kv: f64,
-    k0_base: f64,
     k1: f64,
     k2: f64,
     k3: f64,
-    k4: f64,
     a_corr: f64,
+}
+
+#[derive(Clone, Copy)]
+struct PathState {
+    log_spot: f64,
+    short_rate_factor: f64,
+    integrated_rate: f64,
+}
+
+impl PathState {
+    fn advance(&mut self, cell: &StepCell, g_x: f64, g_i: f64, drift: f64, shock: f64) {
+        let delta_r = cell.delta_phi + cell.b_dt * self.short_rate_factor + cell.sigma_r * g_i;
+        self.short_rate_factor = cell.exp_neg_a_dt * self.short_rate_factor + cell.sigma_r * g_x;
+        self.integrated_rate += delta_r;
+        self.log_spot += delta_r + cell.neg_delta_q + drift + shock;
+    }
+
+    fn spot_and_discount(self) -> Result<(f64, f64), McHestonHullWhiteError> {
+        let spot = self.log_spot.exp();
+        let discount = (-self.integrated_rate).exp();
+        if spot.is_finite() && discount.is_finite() {
+            Ok((spot, discount))
+        } else {
+            Err(McHestonHullWhiteError::Numerical("non-finite path state"))
+        }
+    }
 }
 
 /// Dated 3-factor $(S_t, V_t, r_t)$ Monte Carlo engine (`QuantLib::MCHestonHullWhiteEngine`).
@@ -148,10 +173,26 @@ pub struct McHestonHullWhiteEngine {
     pub hw_vol: HullWhiteShortRateVol<f64>,
     pub correlations: HestonHullWhiteCorrelations,
     pub n_steps: usize,
+    /// Number of raw draws, at least two. Odd antithetic runs end with one positive draw.
     pub n_paths: usize,
     pub antithetic: bool,
     pub control_variate: bool,
     pub seed: u64,
+}
+
+fn sampling_error(_: SampleError) -> McHestonHullWhiteError {
+    McHestonHullWhiteError::Numerical("non-finite path payoff or Heston-Hull-White estimate")
+}
+
+fn estimate(
+    raw_pairs: bool,
+    values: impl IntoIterator<Item = Result<f64, McHestonHullWhiteError>>,
+) -> Result<(f64, f64), McHestonHullWhiteError> {
+    let mut stats = AntitheticStats::new(raw_pairs);
+    for value in values {
+        stats.push(value?).map_err(sampling_error)?;
+    }
+    stats.finish().map_err(sampling_error)
 }
 
 impl McHestonHullWhiteEngine {
@@ -192,6 +233,24 @@ impl McHestonHullWhiteEngine {
         self
     }
 
+    fn validate_model(&self, spot: f64) -> Result<(f64, f64, f64), McHestonHullWhiteError> {
+        let h = &self.heston;
+        if !spot.is_finite()
+            || spot <= 0.0
+            || [self.hw_a, h.v0, h.kappa, h.theta, h.sigma_v]
+                .iter()
+                .any(|&v| !v.is_finite() || v < 0.0)
+            || !(-1.0..=1.0).contains(&h.rho)
+            || (h.rho - self.correlations.rho_sv).abs() > 1e-12
+        {
+            return Err(McHestonHullWhiteError::InvalidInput(
+                "invalid parameters or mismatch between heston.rho and correlations.rho_sv",
+            ));
+        }
+        self.hw_vol.validate()?;
+        self.correlations.validate()
+    }
+
     fn build_step_cells(
         &self,
         expiry_time: f64,
@@ -216,7 +275,16 @@ impl McHestonHullWhiteEngine {
         knots.sort_by(f64::total_cmp);
         knots.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * expiry_time.max(1.0));
 
-        let mut grid = Vec::with_capacity(target_steps + knots.len() + 1);
+        // Each step consumes two distinct 32-bit Philox counters.
+        const MAX_STEPS: usize = u32::MAX as usize / 2 + 1;
+        if target_steps > MAX_STEPS {
+            return Err(McHestonHullWhiteError::InvalidInput(
+                "too many simulation steps",
+            ));
+        }
+        let mut grid = Vec::new();
+        grid.try_reserve_exact(target_steps + knots.len() + 1)
+            .map_err(|_| McHestonHullWhiteError::InvalidInput("step grid capacity overflow"))?;
         grid.push(0.0);
         let mut prev = 0.0;
         for knot in knots {
@@ -234,7 +302,15 @@ impl McHestonHullWhiteEngine {
         }
 
         let m = grid.len() - 1;
-        let mut cells = Vec::with_capacity(m);
+        if m > MAX_STEPS {
+            return Err(McHestonHullWhiteError::InvalidInput(
+                "too many simulation steps",
+            ));
+        }
+        let mut cells = Vec::new();
+        cells
+            .try_reserve_exact(m)
+            .map_err(|_| McHestonHullWhiteError::InvalidInput("step cell capacity overflow"))?;
         let mut prev_bond_var = 0.0;
         let mut prev_df_r = r_curve.discount_factor(0.0);
         let mut prev_df_q = q_curve.discount_factor(0.0);
@@ -284,25 +360,10 @@ impl McHestonHullWhiteEngine {
             let exp_neg_kv_dt = (-kv * dt).exp();
             let one_m_ev_over_kv = dt * hw_decay_ratio(kv * dt);
 
-            let (k0_base, k1, k2, k3, k4, a_corr) = if sig_v.abs() < 1e-12 {
-                (
-                    0.0,
-                    -0.25 * dt,
-                    -0.25 * dt,
-                    0.5 * dt * (1.0 - rho_sv * rho_sv),
-                    0.5 * dt * (1.0 - rho_sv * rho_sv),
-                    0.0,
-                )
-            } else {
-                let rho_over_sig = rho_sv / sig_v;
-                let k1 = 0.5 * dt * (kv * rho_over_sig - 0.5) - rho_over_sig;
-                let k2 = 0.5 * dt * (kv * rho_over_sig - 0.5) + rho_over_sig;
-                let k3 = 0.5 * dt * (1.0 - rho_sv * rho_sv);
-                let k4 = 0.5 * dt * (1.0 - rho_sv * rho_sv);
-                let a_corr = k2 + 0.5 * k4;
-                let k0_base = -rho_sv * kv * self.heston.theta * dt / sig_v;
-                (k0_base, k1, k2, k3, k4, a_corr)
-            };
+            let rho_over_sig = if sig_v < 1e-12 { 0.0 } else { rho_sv / sig_v };
+            let k1 = 0.5 * dt * (kv * rho_over_sig - 0.5) - rho_over_sig;
+            let k2 = 0.5 * dt * (kv * rho_over_sig - 0.5) + rho_over_sig;
+            let k3 = 0.5 * dt * (1.0 - rho_sv * rho_sv);
 
             cells.push(StepCell {
                 dt,
@@ -317,75 +378,174 @@ impl McHestonHullWhiteEngine {
                 neg_delta_q,
                 exp_neg_kv_dt,
                 one_m_ev_over_kv,
-                k0_base,
                 k1,
                 k2,
                 k3,
-                k4,
-                a_corr,
+                a_corr: k2 + 0.5 * k3,
             });
         }
 
         Ok((grid, cells))
     }
 
+    // Return the common QE-M drift and the residual stock volatility. The
+    // short-rate path and its control share the same variance innovation.
     #[inline]
-    fn qe_variance_and_drift(&self, v: f64, w1: f64, cell: &StepCell) -> (f64, f64) {
-        let v_pos = v.max(0.0);
-        let theta = self.heston.theta;
-        let sig_v = self.heston.sigma_v;
-        let m = theta + (v_pos - theta) * cell.exp_neg_kv_dt;
-
-        if sig_v.abs() < 1e-12 {
-            let v_next = m.max(0.0);
-            let v_int = (theta * cell.dt + (v_pos - theta) * cell.one_m_ev_over_kv).max(0.0);
-            let log_drift = -0.5 * v_int + self.correlations.rho_sv * v_int.sqrt() * w1;
-            return (v_next, log_drift);
+    fn qe_transition(
+        &self,
+        v: f64,
+        w1: f64,
+        cell: &StepCell,
+    ) -> Result<(f64, f64, f64), McHestonHullWhiteError> {
+        let h = &self.heston;
+        let rho = self.correlations.rho_sv;
+        let m = h.theta + (v - h.theta) * cell.exp_neg_kv_dt;
+        let sig2 = h.sigma_v * h.sigma_v;
+        let s2 = v * sig2 * cell.exp_neg_kv_dt * cell.one_m_ev_over_kv
+            + 0.5 * h.theta * sig2 * h.kappa * cell.one_m_ev_over_kv * cell.one_m_ev_over_kv;
+        let psi = s2 / (m * m);
+        let checked = || {
+            // Zero asset innovation leaves only the common part of the return.
+            HestonQeStep::new(&HestonParams { rho, ..*h }, cell.dt, 0.0)
+                .and_then(|step| step.advance(v, 0.0, w1))
+                .map_err(|_| McHestonHullWhiteError::Numerical("invalid QE-M transition or moment"))
+        };
+        if h.sigma_v == 0.0 || psi <= f64::EPSILON {
+            // Below machine precision in relative variance, use the exact
+            // integrated variance for both shocks and the drift. Stochastic
+            // QE uses an endpoint trapezoid, which can differ on coarse grids.
+            let x = h.kappa * cell.dt;
+            let integrated = if v >= h.theta {
+                h.theta * cell.dt + (v - h.theta) * cell.one_m_ev_over_kv
+            } else {
+                let fraction = if x < 1.0 {
+                    x * hw_b_integral_ratio(x)
+                } else {
+                    1.0 - cell.one_m_ev_over_kv / cell.dt
+                };
+                (v + (h.theta - v) * fraction) * cell.dt
+            };
+            let next = if h.sigma_v < 1e-12 {
+                if v == h.theta {
+                    v
+                } else {
+                    v * cell.exp_neg_kv_dt - h.theta * (-x).exp_m1()
+                }
+            } else {
+                checked()?.1
+            };
+            let drift = -0.5 * integrated + rho * integrated.sqrt() * w1;
+            return Ok((next, drift, (integrated * (1.0 - rho * rho)).sqrt()));
         }
 
-        let sig2 = sig_v * sig_v;
-        let s2 = (v_pos * sig2 * cell.exp_neg_kv_dt * cell.one_m_ev_over_kv
-            + 0.5
-                * theta
-                * sig2
-                * self.heston.kappa
-                * cell.one_m_ev_over_kv
-                * cell.one_m_ev_over_kv)
-            .max(1e-18);
-        let psi = s2 / (m * m).max(1e-18);
-
-        let (b, aa, pp, beta, v_next) = if psi <= 1.5 {
-            let inv_psi = 2.0 / psi;
-            let b2 = inv_psi - 1.0 + (inv_psi * (inv_psi - 1.0)).max(0.0).sqrt();
+        // Retain the original arithmetic on well-conditioned paths. Use
+        // the centered step for tiny moments and near the MGF boundary.
+        let (drift, next) = if h.sigma_v < 1e-12 || s2 < 1e-18 || m < 1e-9 || !psi.is_finite() {
+            checked()?
+        } else if psi <= 1.5 {
+            let inv = 2.0 / psi;
+            let b2 = inv - 1.0 + (inv * (inv - 1.0)).sqrt();
             let b = b2.sqrt();
-            let aa = m / (1.0 + b2);
-            (b, aa, 0.0, 0.0, aa * (b + w1) * (b + w1))
+            let a = m / (1.0 + b2);
+            let den = 1.0 - 2.0 * cell.a_corr * a;
+            if den > 1e-12 {
+                let next = a * (b + w1) * (b + w1);
+                let k0 =
+                    -cell.a_corr * b * b * a / den + 0.5 * den.ln() - (cell.k1 + 0.5 * cell.k3) * v;
+                (k0 + cell.k1 * v + cell.k2 * next, next)
+            } else {
+                checked()?
+            }
         } else {
             let pp = (psi - 1.0) / (psi + 1.0);
-            let beta = (1.0 - pp) / m.max(1e-16);
-            let u = Real::norm_cdf(w1);
-            let vv = if u <= pp {
-                0.0
+            let beta = (1.0 - pp) / m;
+            if beta > cell.a_corr + 1e-12 && pp < 1.0 {
+                let u = Real::norm_cdf(w1);
+                let next = if u <= pp {
+                    0.0
+                } else {
+                    ((1.0 - pp) / (1.0 - u)).ln() / beta
+                };
+                let k0 = -(pp + beta * (1.0 - pp) / (beta - cell.a_corr)).ln()
+                    - (cell.k1 + 0.5 * cell.k3) * v;
+                (k0 + cell.k1 * v + cell.k2 * next, next)
             } else {
-                ((1.0 - pp) / (1.0 - u).max(f64::MIN_POSITIVE)).ln() / beta
-            };
-            (0.0, 0.0, pp, beta, vv)
-        };
-        let v_next = v_next.max(0.0);
-
-        let mut k0 = cell.k0_base;
-        if psi <= 1.5 {
-            let den = 1.0 - 2.0 * cell.a_corr * aa;
-            if den > 1e-12 {
-                k0 = -cell.a_corr * b * b * aa / den + 0.5 * den.ln()
-                    - (cell.k1 + 0.5 * cell.k3) * v_pos;
+                checked()?
             }
-        } else if beta > cell.a_corr + 1e-12 {
-            k0 = -(pp + beta * (1.0 - pp) / (beta - cell.a_corr)).ln()
-                - (cell.k1 + 0.5 * cell.k3) * v_pos;
-        }
+        };
+        Ok((next, drift, (cell.k3 * v + cell.k3 * next).sqrt()))
+    }
 
-        (v_next, k0 + cell.k1 * v_pos + cell.k2 * v_next)
+    fn draw_path(
+        &self,
+        log_spot: f64,
+        cells: &[StepCell],
+        (l_r2, c_sr, c_s_perp): (f64, f64, f64),
+        (id, sign): (u64, f64),
+        with_control: bool,
+        mut observe: impl FnMut(usize, PathState, f64) -> Result<(), McHestonHullWhiteError>,
+    ) -> Result<(PathState, PathState), McHestonHullWhiteError> {
+        let mut path = PathState {
+            log_spot,
+            short_rate_factor: 0.0,
+            integrated_rate: 0.0,
+        };
+        let mut control = path;
+        let mut v = self.heston.v0;
+        let rho_vr = self.correlations.rho_vr;
+        let rho_sv = self.correlations.rho_sv;
+        let inv_rho_compl = 1.0 / (1.0 - rho_sv * rho_sv).sqrt();
+        let rng = PhiloxRng::new(self.seed);
+        for (k, cell) in cells.iter().enumerate() {
+            let [w1, w1_tilde, w2, w2_tilde] = rng.normal4(id, (2 * k) as u32).map(|w| sign * w);
+            let w3 = sign * rng.normal4(id, (2 * k + 1) as u32)[0];
+            let g1_x = cell.mu2 * w1 + cell.s2 * w1_tilde;
+            let g1_i = cell.mu3 * w1 - cell.s3 * w1_tilde;
+            let g2_x = cell.mu2 * w2 + cell.s2 * w2_tilde;
+            let g2_i = cell.mu3 * w2 - cell.s3 * w2_tilde;
+            let (next, drift, orth_std) = self.qe_transition(v, w1, cell)?;
+            let z_perp = (c_sr * w2 + c_s_perp * w3) * inv_rho_compl;
+            path.advance(
+                cell,
+                rho_vr * g1_x + l_r2 * g2_x,
+                rho_vr * g1_i + l_r2 * g2_i,
+                drift,
+                orth_std * z_perp,
+            );
+            if with_control {
+                control.advance(cell, g2_x, g2_i, drift, orth_std * w3);
+            }
+            v = next;
+            observe(k, path, v)?;
+        }
+        Ok((path, control))
+    }
+
+    // Retain pair-order summation for complete runs. An odd run exposes both
+    // members of each pair so the final singleton has the same raw weight.
+    fn samples<const N: usize>(
+        &self,
+        mut draw: impl FnMut(u64, f64) -> Result<[f64; N], McHestonHullWhiteError>,
+    ) -> (
+        bool,
+        impl ExactSizeIterator<Item = Result<[f64; N], McHestonHullWhiteError>>,
+    ) {
+        let n = self.n_paths.max(2);
+        let raw_pairs = self.antithetic && !n.is_multiple_of(2);
+        let averaged = self.antithetic && !raw_pairs;
+        let count = if averaged { n / 2 } else { n };
+        let values = (0..count).map(move |i| {
+            if averaged {
+                let x = draw(i as u64, 1.)?;
+                let y = draw(i as u64, -1.)?;
+                Ok(std::array::from_fn(|j| x[j].midpoint(y[j])))
+            } else if raw_pairs {
+                draw((i / 2) as u64, if i % 2 == 0 { 1. } else { -1. })
+            } else {
+                draw(i as u64, 1.)
+            }
+        });
+        (raw_pairs, values)
     }
 
     /// Price a European Call or Put at `expiry_date` over general dated `YieldTermStructure`s.
@@ -411,6 +571,8 @@ impl McHestonHullWhiteEngine {
 
     /// Price a European Call or Put at continuous maturity `expiry_time >= 0` over general
     /// risk-free and dividend `YieldTermStructure`s.
+    /// Odd antithetic samples fit the control on complete pairs only. The reported
+    /// error conditions on this fitted coefficient and includes the unpaired draw.
     pub fn price_european_at_time(
         &self,
         spot: f64,
@@ -420,30 +582,12 @@ impl McHestonHullWhiteEngine {
         q_curve: &impl YieldTermStructure<f64>,
         is_call: bool,
     ) -> Result<McHestonHullWhiteReport, McHestonHullWhiteError> {
-        if !spot.is_finite()
-            || spot <= 0.0
-            || !strike.is_finite()
-            || strike <= 0.0
-            || !expiry_time.is_finite()
-            || expiry_time < 0.0
-            || !self.hw_a.is_finite()
-            || self.hw_a < 0.0
-            || !self.heston.v0.is_finite()
-            || self.heston.v0 < 0.0
-            || !self.heston.kappa.is_finite()
-            || self.heston.kappa < 0.0
-            || !self.heston.theta.is_finite()
-            || self.heston.theta < 0.0
-            || !self.heston.sigma_v.is_finite()
-            || self.heston.sigma_v < 0.0
-            || (self.heston.rho - self.correlations.rho_sv).abs() > 1e-12
-        {
+        if !strike.is_finite() || strike <= 0.0 || !expiry_time.is_finite() || expiry_time < 0.0 {
             return Err(McHestonHullWhiteError::InvalidInput(
-                "invalid parameters or mismatch between heston.rho and correlations.rho_sv",
+                "invalid strike or expiry",
             ));
         }
-        self.hw_vol.validate()?;
-        let (l_r2, c_sr, c_s_perp) = self.correlations.validate()?;
+        let cholesky = self.validate_model(spot)?;
 
         if expiry_time == 0.0 {
             let v = if is_call {
@@ -460,15 +604,6 @@ impl McHestonHullWhiteEngine {
         }
 
         let (_, cells) = self.build_step_cells(expiry_time, r_curve, q_curve, &[])?;
-        let m_steps = cells.len();
-        let rho_sv = self.correlations.rho_sv;
-        let rho_vr = self.correlations.rho_vr;
-        let inv_rho_compl = if 1.0 - rho_sv * rho_sv > 1e-15 {
-            1.0 / (1.0 - rho_sv * rho_sv).sqrt()
-        } else {
-            0.0
-        };
-
         let cv_analytic = if self.control_variate {
             let cv_engine = DatedAnalyticHestonHullWhite::with_hw_vol(
                 self.reference_date,
@@ -490,168 +625,121 @@ impl McHestonHullWhiteEngine {
             None
         };
 
-        let rng = PhiloxRng::new(self.seed);
-        let log_s0 = spot.ln();
-
-        let sim_single = |path_id: u64, sign: f64| -> (f64, f64) {
-            let mut ln_s = log_s0;
-            let mut v = self.heston.v0;
-            let mut x_r = 0.0_f64;
-            let mut r_int = 0.0_f64;
-
-            // Paired uncorrelated (rho_sr = rho_vr = 0) control variate state
-            let mut ln_s_cv = log_s0;
-            let mut x_r_cv = 0.0_f64;
-            let mut r_int_cv = 0.0_f64;
-
-            for (k, cell) in cells.iter().enumerate() {
-                let z4 = rng.normal4(path_id, (2 * k) as u32);
-                let z_extra = rng.normal4(path_id, (2 * k + 1) as u32);
-                let w1 = sign * z4[0];
-                let w1_tilde = sign * z4[1];
-                let w2 = sign * z4[2];
-                let w2_tilde = sign * z4[3];
-                let w3 = sign * z_extra[0];
-
-                // Exact Brownian functionals for B_1 and B_2
-                let g1_x = cell.mu2 * w1 + cell.s2 * w1_tilde;
-                let g1_i = cell.mu3 * w1 - cell.s3 * w1_tilde;
-                let g2_x = cell.mu2 * w2 + cell.s2 * w2_tilde;
-                let g2_i = cell.mu3 * w2 - cell.s3 * w2_tilde;
-
-                // Correlated OU short-rate & integrated-rate step
-                let eps_x = cell.sigma_r * (rho_vr * g1_x + l_r2 * g2_x);
-                let eps_i = cell.sigma_r * (rho_vr * g1_i + l_r2 * g2_i);
-                let delta_r = cell.delta_phi + cell.b_dt * x_r + eps_i;
-                x_r = cell.exp_neg_a_dt * x_r + eps_x;
-                r_int += delta_r;
-
-                // QE-M variance and drift
-                let (v_next, log_drift) = self.qe_variance_and_drift(v, w1, cell);
-                let orth_std = (cell.k3 * v + cell.k4 * v_next).max(0.0).sqrt();
-                let z_perp = (c_sr * w2 + c_s_perp * w3) * inv_rho_compl;
-                ln_s += delta_r + cell.neg_delta_q + log_drift + orth_std * z_perp;
-
-                if self.control_variate {
-                    let eps_x_cv = cell.sigma_r * g2_x;
-                    let eps_i_cv = cell.sigma_r * g2_i;
-                    let delta_r_cv = cell.delta_phi + cell.b_dt * x_r_cv + eps_i_cv;
-                    x_r_cv = cell.exp_neg_a_dt * x_r_cv + eps_x_cv;
-                    r_int_cv += delta_r_cv;
-                    ln_s_cv += delta_r_cv + cell.neg_delta_q + log_drift + orth_std * w3;
-                }
-
-                v = v_next;
-            }
-            let _ = m_steps;
-
-            let s_term = ln_s.exp();
-            let df_path = (-r_int).exp();
-            let pay = (if is_call {
-                (s_term - strike).max(0.0)
-            } else {
-                (strike - s_term).max(0.0)
-            }) * df_path;
-
-            let pay_cv = if self.control_variate {
-                let s_cv = ln_s_cv.exp();
-                let df_cv = (-r_int_cv).exp();
-                (if is_call {
-                    (s_cv - strike).max(0.0)
-                } else {
-                    (strike - s_cv).max(0.0)
-                }) * df_cv
+        let log_spot = spot.ln();
+        let payoff = |state: PathState| {
+            let (s, df) = state.spot_and_discount()?;
+            let intrinsic = if is_call { s - strike } else { strike - s };
+            Ok::<_, McHestonHullWhiteError>(intrinsic.max(0.0) * df)
+        };
+        let sim_single = |id, sign| {
+            let (path, control) = self.draw_path(
+                log_spot,
+                &cells,
+                cholesky,
+                (id, sign),
+                self.control_variate,
+                |_, _, _| Ok(()),
+            )?;
+            let control_pay = if self.control_variate {
+                payoff(control)?
             } else {
                 0.0
             };
-
-            (pay, pay_cv)
+            Ok([payoff(path)?, control_pay])
         };
 
-        let n_eff = if self.antithetic {
-            self.n_paths.div_ceil(2).max(1)
-        } else {
-            self.n_paths.max(2)
+        let (raw_pairs, samples) = self.samples(sim_single);
+        let capacity_error = McHestonHullWhiteError::InvalidInput("path sample capacity overflow");
+        if samples.len() > isize::MAX as usize / size_of::<f64>() {
+            return Err(capacity_error);
+        }
+        let Some(mu_y) = cv_analytic else {
+            let (price, standard_error) =
+                estimate(raw_pairs, samples.map(|sample| sample.map(|[x, _]| x)))?;
+            return Ok(McHestonHullWhiteReport {
+                price,
+                standard_error,
+                control_variate_analytic: None,
+                control_variate_beta: 0.0,
+            });
         };
 
-        let mut xs = Vec::with_capacity(n_eff);
-        let mut ys = if self.control_variate {
-            Vec::with_capacity(n_eff)
-        } else {
-            Vec::new()
-        };
-
-        for p in 0..n_eff {
-            let (x_obs, y_obs) = if self.antithetic {
-                let (x_p, y_p) = sim_single(p as u64, 1.0);
-                let (x_n, y_n) = sim_single(p as u64, -1.0);
-                (0.5 * (x_p + x_n), 0.5 * (y_p + y_n))
-            } else {
-                sim_single(p as u64, 1.0)
-            };
-            if !x_obs.is_finite() || !y_obs.is_finite() {
+        let mut paths = Vec::new();
+        paths
+            .try_reserve_exact(samples.len())
+            .map_err(|_| capacity_error)?;
+        for sample in samples {
+            let [x, y] = sample?;
+            if !x.is_finite() || !y.is_finite() {
                 return Err(McHestonHullWhiteError::Numerical(
                     "non-finite path payoff in McHestonHullWhiteEngine",
                 ));
             }
-            xs.push(x_obs);
-            if self.control_variate {
-                ys.push(y_obs);
-            }
+            paths.push([x, y]);
         }
 
-        let n_f = n_eff as f64;
-        let mean_x = xs.iter().sum::<f64>() / n_f;
-
-        if let Some(mu_y) = cv_analytic {
-            let mean_y = ys.iter().sum::<f64>() / n_f;
-            let mut cov_xy = 0.0;
-            let mut var_y = 0.0;
-            for (&x, &y) in xs.iter().zip(ys.iter()) {
-                let dx = x - mean_x;
-                let dy = y - mean_y;
-                cov_xy += dx * dy;
-                var_y += dy * dy;
-            }
-            // Match QuantLib beta = 1 when var_y is tiny, otherwise sample OLS beta clamped safely
-            let beta = if var_y > 1e-20 * n_f {
-                (cov_xy / var_y).clamp(-2.5, 2.5)
+        // For odd counts, chunks_exact excludes the unpaired draw from the fit.
+        let stride = if raw_pairs { 2 } else { 1 };
+        let units = paths.chunks_exact(stride).map(|v| {
+            if raw_pairs {
+                std::array::from_fn(|i| v[0][i].midpoint(v[1][i]))
             } else {
-                1.0
-            };
-            let raw_adj = mean_x - beta * (mean_y - mu_y);
-            // Match QuantLib MCHestonHullWhiteEngine::calculate(): clamp deep-OTM CV overshoot at 0
-            let price = raw_adj.max(0.0);
-
-            let mut var_adj = 0.0;
-            for (&x, &y) in xs.iter().zip(ys.iter()) {
-                let resid = (x - mean_x) - beta * (y - mean_y);
-                var_adj += resid * resid;
+                v[0]
             }
-            let denom = if n_eff > 2 { (n_eff - 2) as f64 } else { n_f };
-            let se = ((var_adj / denom).max(0.0) / n_f).sqrt();
-
-            Ok(McHestonHullWhiteReport {
-                price,
-                standard_error: se,
-                control_variate_analytic: Some(mu_y),
-                control_variate_beta: beta,
-            })
-        } else {
-            let mut var_x = 0.0;
-            for &x in &xs {
-                let dx = x - mean_x;
-                var_x += dx * dx;
-            }
-            let denom = (n_eff.saturating_sub(1)).max(1) as f64;
-            let se = ((var_x / denom).max(0.0) / n_f).sqrt();
-            Ok(McHestonHullWhiteReport {
-                price: mean_x,
-                standard_error: se,
-                control_variate_analytic: None,
-                control_variate_beta: 0.0,
-            })
+        });
+        let n_eff = units.len();
+        let n_f = n_eff as f64;
+        let (sx, sy) = units
+            .clone()
+            .fold((0.0, 0.0), |(sx, sy), [x, y]| (sx + x, sy + y));
+        let (mean_x, mean_y) = (sx / n_f, sy / n_f);
+        let mut cov_xy = 0.0;
+        let mut var_y = 0.0;
+        for [x, y] in units {
+            let dx = x - mean_x;
+            let dy = y - mean_y;
+            cov_xy += dx * dy;
+            var_y += dy * dy;
         }
+        let beta = if var_y > 1e-20 * n_f {
+            (cov_xy / var_y).clamp(-2.5, 2.5)
+        } else {
+            1.0
+        };
+
+        let (raw_adj, standard_error) = if raw_pairs {
+            estimate(
+                true,
+                paths.into_iter().map(|[x, y]| Ok(x - beta * (y - mu_y))),
+            )?
+        } else {
+            let mut residuals = MonteCarloMoments::default();
+            for [x, y] in paths {
+                residuals
+                    .push((x - mean_x) - beta * (y - mean_y))
+                    .map_err(sampling_error)?;
+            }
+            // Preserve the fitted regression's residual degrees of freedom.
+            let se = if n_eff > 1 {
+                let denom = if n_eff > 2 { n_f - 2.0 } else { n_f };
+                residuals.estimate().map_err(sampling_error)?.1 * ((n_f - 1.0) / denom).sqrt()
+            } else {
+                0.0
+            };
+            (mean_x - beta * (mean_y - mu_y), se)
+        };
+        if !raw_adj.is_finite() || !standard_error.is_finite() {
+            return Err(McHestonHullWhiteError::Numerical(
+                "non-finite control-variate estimate",
+            ));
+        }
+        Ok(McHestonHullWhiteReport {
+            // QuantLib clamps deep-OTM control-variate overshoots at zero.
+            price: raw_adj.max(0.0),
+            standard_error,
+            control_variate_analytic: Some(mu_y),
+            control_variate_beta: beta,
+        })
     }
 
     /// Simulate path-dependent equity/rate expectations $\mathbb{E}\big[g\big(\{(t_k, S_{t_k}, V_{t_k}, D_{t_k})\}\big)\big]$
@@ -667,25 +755,12 @@ impl McHestonHullWhiteEngine {
     where
         F: Fn(&[(f64, f64, f64, f64)]) -> f64,
     {
-        if observation_dates.is_empty()
-            || !spot.is_finite()
-            || spot <= 0.0
-            || !self.hw_a.is_finite()
-            || self.hw_a < 0.0
-            || !self.heston.v0.is_finite()
-            || self.heston.v0 < 0.0
-            || !self.heston.kappa.is_finite()
-            || self.heston.kappa < 0.0
-            || !self.heston.theta.is_finite()
-            || self.heston.theta < 0.0
-            || !self.heston.sigma_v.is_finite()
-            || self.heston.sigma_v < 0.0
-            || (self.heston.rho - self.correlations.rho_sv).abs() > 1e-12
-        {
+        if observation_dates.is_empty() {
             return Err(McHestonHullWhiteError::InvalidInput(
-                "invalid parameters, mismatch between heston.rho and correlations.rho_sv, or empty observation_dates",
+                "empty observation_dates",
             ));
         }
+        let cholesky = self.validate_model(spot)?;
         let obs_times: Vec<f64> = observation_dates
             .iter()
             .map(|&d| {
@@ -703,8 +778,6 @@ impl McHestonHullWhiteEngine {
                 "observation_dates must be strictly increasing after reference_date",
             ));
         }
-        self.hw_vol.validate()?;
-        let (l_r2, c_sr, c_s_perp) = self.correlations.validate()?;
         let (grid, cells) = self.build_step_cells(expiry_time, r_curve, q_curve, &obs_times)?;
 
         let mut obs_at_step: Vec<Option<usize>> = vec![None; cells.len()];
@@ -723,80 +796,29 @@ impl McHestonHullWhiteEngine {
             ));
         }
 
-        let rho_sv = self.correlations.rho_sv;
-        let rho_vr = self.correlations.rho_vr;
-        let inv_rho_compl = if 1.0 - rho_sv * rho_sv > 1e-15 {
-            1.0 / (1.0 - rho_sv * rho_sv).sqrt()
-        } else {
-            0.0
-        };
-        let rng = PhiloxRng::new(self.seed);
-        let log_s0 = spot.ln();
-        let n_eff = if self.antithetic {
-            self.n_paths.div_ceil(2).max(1)
-        } else {
-            self.n_paths.max(2)
-        };
-
+        let log_spot = spot.ln();
         let mut state_buf = vec![(0.0, 0.0, 0.0, 0.0); obs_times.len()];
-        let mut run_one = |path_id: u64, sign: f64| -> f64 {
-            let mut ln_s = log_s0;
-            let mut v = self.heston.v0;
-            let mut x_r = 0.0_f64;
-            let mut r_int = 0.0_f64;
-
-            for (k, cell) in cells.iter().enumerate() {
-                let z4 = rng.normal4(path_id, (2 * k) as u32);
-                let z_extra = rng.normal4(path_id, (2 * k + 1) as u32);
-                let w1 = sign * z4[0];
-                let w1_tilde = sign * z4[1];
-                let w2 = sign * z4[2];
-                let w2_tilde = sign * z4[3];
-                let w3 = sign * z_extra[0];
-
-                let g1_x = cell.mu2 * w1 + cell.s2 * w1_tilde;
-                let g1_i = cell.mu3 * w1 - cell.s3 * w1_tilde;
-                let g2_x = cell.mu2 * w2 + cell.s2 * w2_tilde;
-                let g2_i = cell.mu3 * w2 - cell.s3 * w2_tilde;
-
-                let eps_x = cell.sigma_r * (rho_vr * g1_x + l_r2 * g2_x);
-                let eps_i = cell.sigma_r * (rho_vr * g1_i + l_r2 * g2_i);
-                let delta_r = cell.delta_phi + cell.b_dt * x_r + eps_i;
-                x_r = cell.exp_neg_a_dt * x_r + eps_x;
-                r_int += delta_r;
-
-                let (v_next, log_drift) = self.qe_variance_and_drift(v, w1, cell);
-                let orth_std = (cell.k3 * v + cell.k4 * v_next).max(0.0).sqrt();
-                let z_perp = (c_sr * w2 + c_s_perp * w3) * inv_rho_compl;
-                ln_s += delta_r + cell.neg_delta_q + log_drift + orth_std * z_perp;
-                v = v_next;
-
-                if let Some(oi) = obs_at_step[k] {
-                    state_buf[oi] = (obs_times[oi], ln_s.exp(), v, (-r_int).exp());
-                }
-            }
-            payoff(&state_buf)
+        let run_one = |id, sign| {
+            self.draw_path(
+                log_spot,
+                &cells,
+                cholesky,
+                (id, sign),
+                false,
+                |k, path, v| {
+                    if let Some(oi) = obs_at_step[k] {
+                        let (s, df) = path.spot_and_discount()?;
+                        state_buf[oi] = (obs_times[oi], s, v, df);
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok([payoff(&state_buf)])
         };
-
-        let mut sum = 0.0;
-        let mut sum_sq = 0.0;
-        for p in 0..n_eff {
-            let obs = if self.antithetic {
-                0.5 * (run_one(p as u64, 1.0) + run_one(p as u64, -1.0))
-            } else {
-                run_one(p as u64, 1.0)
-            };
-            if !obs.is_finite() {
-                return Err(McHestonHullWhiteError::Numerical(
-                    "non-finite path-dependent payoff in McHestonHullWhiteEngine",
-                ));
-            }
-            sum += obs;
-            sum_sq += obs * obs;
-        }
-        let n_f = n_eff as f64;
-        let mean = sum / n_f;
-        let se = ((sum_sq / n_f - mean * mean).max(0.0) / n_f).sqrt();
-        Ok((mean, se))
+        let (raw_pairs, samples) = self.samples(run_one);
+        estimate(
+            raw_pairs,
+            samples.map(|sample| sample.map(|[payoff]| payoff)),
+        )
     }
 }

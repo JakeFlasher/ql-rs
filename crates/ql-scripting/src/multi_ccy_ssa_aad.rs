@@ -824,30 +824,94 @@ impl CompiledMultiAssetScript {
         })
     }
 
+    pub(crate) fn forward_simd_registers(
+        &self,
+        asset_slices: &[&[f64]],
+        base: usize,
+        lane_count: usize,
+        regs: &mut [F64x8],
+    ) -> Result<F64x8, ScriptingCompileError> {
+        let zero = F64x8::splat(0.0);
+        let one = F64x8::splat(1.0);
+        for (pc, op) in self.ssa.instructions.iter().enumerate() {
+            match *op {
+                SsaOpcode::Const(v) => regs[pc] = F64x8::splat(v),
+                SsaOpcode::Asset(i) => {
+                    regs[pc] = load_lane_chunk(asset_slices[i], base, lane_count);
+                }
+                SsaOpcode::Fixing { asset, fixing } => {
+                    let slot = self.slot_index(fixing, asset);
+                    regs[pc] = load_lane_chunk(asset_slices[slot], base, lane_count);
+                }
+                SsaOpcode::Var(_) => regs[pc] = zero,
+                SsaOpcode::Continuation { dst, .. } => regs[dst as usize] = zero,
+                SsaOpcode::Add { dst, a, b } => {
+                    regs[dst as usize] = regs[a as usize] + regs[b as usize];
+                }
+                SsaOpcode::Sub { dst, a, b } => {
+                    regs[dst as usize] = regs[a as usize] - regs[b as usize];
+                }
+                SsaOpcode::Mul { dst, a, b } => {
+                    regs[dst as usize] = regs[a as usize] * regs[b as usize];
+                }
+                SsaOpcode::Div { dst, a, b } => {
+                    regs[dst as usize] = regs[a as usize] / regs[b as usize];
+                }
+                SsaOpcode::Max { dst, a, b } => {
+                    regs[dst as usize] = regs[a as usize].simd_max(regs[b as usize]);
+                }
+                SsaOpcode::Min { dst, a, b } => {
+                    regs[dst as usize] = regs[a as usize].simd_min(regs[b as usize]);
+                }
+                SsaOpcode::SmoothBarrier {
+                    dst,
+                    x,
+                    threshold,
+                    half_width,
+                } => {
+                    regs[dst as usize] =
+                        simd_smooth_barrier(regs[x as usize], F64x8::splat(threshold), half_width);
+                }
+                SsaOpcode::SmoothStep {
+                    dst,
+                    x,
+                    threshold,
+                    half_width,
+                } => {
+                    regs[dst as usize] =
+                        simd_smooth_barrier(regs[x as usize], regs[threshold as usize], half_width);
+                }
+                SsaOpcode::Exercise {
+                    dst,
+                    intrinsic,
+                    continuation,
+                    half_width,
+                } => {
+                    let iv = regs[intrinsic as usize];
+                    let cv = regs[continuation as usize];
+                    let w = simd_smooth_barrier(iv - cv, zero, half_width);
+                    regs[dst as usize] = w * iv + (one - w) * cv;
+                }
+            }
+        }
+
+        // A later min/max can mask a non-finite register. Exclude padding lanes.
+        let live_lanes = (1_u64 << lane_count) - 1;
+        if regs
+            .iter()
+            .any(|r| (!r.is_finite()).to_bitmask() & live_lanes != 0)
+        {
+            return Err(ScriptingCompileError::NonFinite("SSA register"));
+        }
+        Ok(regs[self.ssa.outputs[0] as usize])
+    }
+
     fn eval_f64x8_aad_core(
         &self,
         asset_slices: &[&[f64]],
         upstream_adjoints: Option<&[f64]>,
     ) -> Result<(Vec<f64>, Vec<Vec<f64>>), ScriptingCompileError> {
-        self.ssa.validate()?;
-        let slots = self.num_slots();
-        let spot_slots = self.num_spot_slots();
-        let n_paths = asset_slices.first().map_or(0, |s| s.len());
-        if n_paths == 0
-            || asset_slices.len() < slots
-            || asset_slices[..slots].iter().any(|s| s.len() != n_paths)
-        {
-            return Err(ScriptingCompileError::InvalidPath(
-                "asset SoA slices must be non-empty, equally long, and cover all SSA input slots"
-                    .into(),
-            ));
-        }
-        if asset_slices[..slots]
-            .iter()
-            .any(|slice| slice.iter().any(|x| !x.is_finite()))
-        {
-            return Err(ScriptingCompileError::NonFinite("path spot input"));
-        }
+        let (slots, n_paths) = self.validate_soa(asset_slices)?;
         if let Some(adj) = upstream_adjoints {
             if adj.len() != n_paths {
                 return Err(ScriptingCompileError::InvalidInput(
@@ -871,81 +935,9 @@ impl CompiledMultiAssetScript {
         let mut base = 0usize;
         while base < n_paths {
             let lane_count = (n_paths - base).min(8);
-            for (pc, op) in self.ssa.instructions.iter().enumerate() {
-                match *op {
-                    SsaOpcode::Const(v) => regs[pc] = F64x8::splat(v),
-                    SsaOpcode::Asset(i) => {
-                        regs[pc] = load_lane_chunk(asset_slices[i], base, lane_count);
-                    }
-                    SsaOpcode::Fixing { asset, fixing } => {
-                        let slot = fixing * self.num_assets + asset;
-                        regs[pc] = if slot < spot_slots {
-                            load_lane_chunk(asset_slices[slot], base, lane_count)
-                        } else {
-                            zero
-                        };
-                    }
-                    SsaOpcode::Var(_) | SsaOpcode::Continuation { .. } => regs[pc] = zero,
-                    SsaOpcode::Add { dst, a, b } => {
-                        regs[dst as usize] = regs[a as usize] + regs[b as usize];
-                    }
-                    SsaOpcode::Sub { dst, a, b } => {
-                        regs[dst as usize] = regs[a as usize] - regs[b as usize];
-                    }
-                    SsaOpcode::Mul { dst, a, b } => {
-                        regs[dst as usize] = regs[a as usize] * regs[b as usize];
-                    }
-                    SsaOpcode::Div { dst, a, b } => {
-                        regs[dst as usize] = regs[a as usize] / regs[b as usize];
-                    }
-                    SsaOpcode::Max { dst, a, b } => {
-                        regs[dst as usize] = regs[a as usize].simd_max(regs[b as usize]);
-                    }
-                    SsaOpcode::Min { dst, a, b } => {
-                        regs[dst as usize] = regs[a as usize].simd_min(regs[b as usize]);
-                    }
-                    SsaOpcode::SmoothBarrier {
-                        dst,
-                        x,
-                        threshold,
-                        half_width,
-                    } => {
-                        regs[dst as usize] = simd_smooth_barrier(
-                            regs[x as usize],
-                            F64x8::splat(threshold),
-                            half_width,
-                        );
-                    }
-                    SsaOpcode::SmoothStep {
-                        dst,
-                        x,
-                        threshold,
-                        half_width,
-                    } => {
-                        regs[dst as usize] = simd_smooth_barrier(
-                            regs[x as usize],
-                            regs[threshold as usize],
-                            half_width,
-                        );
-                    }
-                    SsaOpcode::Exercise {
-                        dst,
-                        intrinsic,
-                        continuation,
-                        half_width,
-                    } => {
-                        let iv = regs[intrinsic as usize];
-                        let cv = regs[continuation as usize];
-                        let w = simd_smooth_barrier(iv - cv, zero, half_width);
-                        regs[dst as usize] = w * iv + (one - w) * cv;
-                    }
-                }
-            }
-
-            let out_arr = regs[out_reg].to_array();
-            if out_arr[..lane_count].iter().any(|v| !v.is_finite()) {
-                return Err(ScriptingCompileError::NonFinite("SSA output"));
-            }
+            let out_arr = self
+                .forward_simd_registers(asset_slices, base, lane_count, &mut regs)?
+                .to_array();
             pvs[base..base + lane_count].copy_from_slice(&out_arr[..lane_count]);
 
             bar_regs.fill(zero);
@@ -960,10 +952,7 @@ impl CompiledMultiAssetScript {
                     SsaOpcode::Const(_) | SsaOpcode::Var(_) | SsaOpcode::Continuation { .. } => {}
                     SsaOpcode::Asset(i) => bar_slots[i] += bar_regs[pc],
                     SsaOpcode::Fixing { asset, fixing } => {
-                        let slot = fixing * self.num_assets + asset;
-                        if slot < spot_slots {
-                            bar_slots[slot] += bar_regs[pc];
-                        }
+                        bar_slots[self.slot_index(fixing, asset)] += bar_regs[pc];
                     }
                     SsaOpcode::Add { dst, a, b } => {
                         let bar = bar_regs[dst as usize];
@@ -1045,7 +1034,7 @@ impl CompiledMultiAssetScript {
                     } => {
                         let bar = bar_regs[dst as usize];
                         let active = bar.simd_ne(zero);
-                        if !active.any() {
+                        if half_width == 0.0 || !active.any() {
                             continue;
                         }
                         let g = simd_smooth_barrier_grad(
@@ -1064,7 +1053,7 @@ impl CompiledMultiAssetScript {
                     } => {
                         let bar = bar_regs[dst as usize];
                         let active = bar.simd_ne(zero);
-                        if !active.any() {
+                        if half_width == 0.0 || !active.any() {
                             continue;
                         }
                         let g = simd_smooth_barrier_grad(

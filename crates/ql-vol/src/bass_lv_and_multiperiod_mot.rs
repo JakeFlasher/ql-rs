@@ -11,8 +11,9 @@
 use crate::black::black76_undiscounted;
 use microlp::{ComparisonOp::Eq, OptimizationDirection, Problem, SolutionStatus, SolveOptions};
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Real, TapeScope};
+use ql_ad::{Dual, Real, ScaledJetCoeff, TapeScope};
 use ql_math::quadrature::gauss_legendre;
+use ql_math::sample_moments::AntitheticStats;
 use ql_math::{PhiloxRng, probabilist_gauss_hermite, try_inv_norm_cdf};
 use thiserror::Error;
 
@@ -161,8 +162,44 @@ impl<T: Real> HarmonicPchip<T> {
         (val, dval)
     }
 
+    fn xs(&self) -> &[T] {
+        &self.x
+    }
+
+    fn max_slope_from(&self, x_start: f64) -> f64 {
+        let start = self
+            .x
+            .partition_point(|xi| xi.val() < x_start)
+            .saturating_sub(1);
+        self.m[start..]
+            .iter()
+            .map(|v| v.val())
+            .fold(self.m[self.m.len() - 1].val(), f64::max)
+    }
+
     fn eval(&self, z: T) -> T {
-        self.eval_and_deriv(z).0
+        let n = self.x.len();
+        let zv = z.val();
+        if zv <= self.x[0].val() {
+            return self.y[0] + self.m[0] * (z - self.x[0]);
+        }
+        if zv >= self.x[n - 1].val() {
+            return self.y[n - 1] + self.m[n - 1] * (z - self.x[n - 1]);
+        }
+        let i = self
+            .x
+            .partition_point(|xi| xi.val() <= zv)
+            .saturating_sub(1)
+            .min(n - 2);
+        let h = self.x[i + 1] - self.x[i];
+        let t = (z - self.x[i]) / h;
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let h00 = t3 * 2.0 - t2 * 3.0 + 1.0;
+        let h10 = t3 - t2 * 2.0 + t;
+        let h01 = -t3 * 2.0 + t2 * 3.0;
+        let h11 = t3 - t2;
+        h00 * self.y[i] + h10 * (self.m[i] * h) + h01 * self.y[i + 1] + h11 * (self.m[i + 1] * h)
     }
 
     /// Evaluates `(y(z), y'(z), y''(z), y'''(z))` on the piecewise-cubic Hermite spline.
@@ -229,11 +266,13 @@ impl<T: Real> HarmonicPchip<T> {
             lo + (hi - lo) * ((tv - self.y[i].val()) / (self.y[i + 1].val() - self.y[i].val()));
         let f64_pchip = self.to_f64();
         let mut slope = 1.0;
-        for _ in 0..30 {
+        for _ in 0..40 {
             let (val, der) = f64_pchip.eval_and_deriv(w);
             let diff = val - tv;
             slope = der;
-            if diff.abs() <= 1e-14 * (1.0 + tv.abs()) {
+            if diff.abs() <= 1e-15 * (1.0 + tv.abs())
+                || (hi - lo) <= 4.0 * f64::EPSILON * (1.0 + w.abs())
+            {
                 break;
             }
             if diff < 0.0 {
@@ -402,6 +441,7 @@ pub struct CliquetSpec<T: Real = f64> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BassMcResult<T: Real = f64> {
     pub price: T,
+    /// Sampling error from antithetic pairs and any final unpaired path.
     pub std_error: f64,
 }
 
@@ -1506,6 +1546,154 @@ fn bass_residual_jacobian(
     Ok(jac)
 }
 
+/// Fixed PCHIP-knot-aligned segment partition and precomputed Gaussian integrals
+/// on `[z_lo, z_hi]` so conditional expectations and kink-split call/put integrals
+/// share the exact same $C^\infty$ piecewise partition with zero seam jump.
+struct KnotAlignedPartition<U: Real> {
+    knots: Vec<f64>,
+    seg_spot: Vec<U>,
+    seg_phi: Vec<f64>,
+    cond_mean: U,
+}
+
+impl<U: Real> KnotAlignedPartition<U> {
+    fn build(
+        knots: Vec<f64>,
+        gl_nodes: &[f64],
+        gl_weights: &[f64],
+        mut spot_at: impl FnMut(U) -> U,
+    ) -> Self {
+        let m = knots.len() - 1;
+        let mut seg_spot = Vec::with_capacity(m);
+        let mut seg_phi = Vec::with_capacity(m);
+        let mut cond_mean = U::zero();
+        for s in 0..m {
+            let a = knots[s];
+            let b = knots[s + 1];
+            let mid = 0.5 * (a + b);
+            let half = 0.5 * (b - a);
+            let mut spot_acc = U::zero();
+            let mut phi_acc = 0.0_f64;
+            for (&xn, &wn) in gl_nodes.iter().zip(gl_weights) {
+                let z = mid + half * xn;
+                let phi_w = z.norm_pdf() * wn;
+                spot_acc += spot_at(U::from_f64(z)) * phi_w;
+                phi_acc += phi_w;
+            }
+            let s_val = spot_acc * half;
+            cond_mean += s_val;
+            seg_spot.push(s_val);
+            seg_phi.push(phi_acc * half);
+        }
+        Self {
+            knots,
+            seg_spot,
+            seg_phi,
+            cond_mean,
+        }
+    }
+
+    fn put_integral(
+        &self,
+        z_star: U,
+        strike: U,
+        gl_nodes: &[f64],
+        gl_weights: &[f64],
+        mut spot_at: impl FnMut(U) -> U,
+    ) -> U {
+        let zv = z_star.val();
+        let idx = self
+            .knots
+            .partition_point(|&x| x < zv)
+            .saturating_sub(1)
+            .min(self.seg_spot.len() - 1);
+        let mut spot_left = U::zero();
+        let mut phi_left = 0.0_f64;
+        for s in 0..idx {
+            spot_left += self.seg_spot[s];
+            phi_left += self.seg_phi[s];
+        }
+        let a = U::from_f64(self.knots[idx]);
+        let mid = (a + z_star) * 0.5;
+        let half = (z_star - a) * 0.5;
+        let mut split_acc = U::zero();
+        for (&xn, &wn) in gl_nodes.iter().zip(gl_weights) {
+            let z = mid + half * xn;
+            split_acc += (strike - spot_at(z)) * (z.norm_pdf() * wn);
+        }
+        (strike * phi_left - spot_left) + split_acc * half
+    }
+
+    fn call_value(
+        &self,
+        z_star: U,
+        strike: U,
+        gl_nodes: &[f64],
+        gl_weights: &[f64],
+        mut spot_at: impl FnMut(U) -> U,
+    ) -> U {
+        let zv = z_star.val();
+        let z_lo = self.knots[0];
+        let z_hi = self.knots[self.knots.len() - 1];
+        if zv >= z_hi {
+            return U::zero();
+        }
+        if zv <= z_lo {
+            return self.cond_mean - strike;
+        }
+        if zv >= 0.0 {
+            let idx = self
+                .knots
+                .partition_point(|&x| x <= zv)
+                .saturating_sub(1)
+                .min(self.seg_spot.len() - 1);
+            let b = U::from_f64(self.knots[idx + 1]);
+            let mid = (z_star + b) * 0.5;
+            let half = (b - z_star) * 0.5;
+            let mut split_acc = U::zero();
+            for (&xn, &wn) in gl_nodes.iter().zip(gl_weights) {
+                let z = mid + half * xn;
+                split_acc += (spot_at(z) - strike) * (z.norm_pdf() * wn);
+            }
+            let mut spot_right = U::zero();
+            let mut phi_right = 0.0_f64;
+            for s in (idx + 1)..self.seg_spot.len() {
+                spot_right += self.seg_spot[s];
+                phi_right += self.seg_phi[s];
+            }
+            split_acc * half + (spot_right - strike * phi_right)
+        } else {
+            (self.cond_mean - strike)
+                + self.put_integral(z_star, strike, gl_nodes, gl_weights, spot_at)
+        }
+    }
+
+    fn put_value(
+        &self,
+        z_star: U,
+        strike: U,
+        gl_nodes: &[f64],
+        gl_weights: &[f64],
+        spot_at: impl FnMut(U) -> U,
+    ) -> U {
+        let zv = z_star.val();
+        let z_lo = self.knots[0];
+        let z_hi = self.knots[self.knots.len() - 1];
+        if zv <= z_lo {
+            return U::zero();
+        }
+        if zv >= z_hi {
+            return strike - self.cond_mean;
+        }
+        if zv < 0.0 {
+            self.put_integral(z_star, strike, gl_nodes, gl_weights, spot_at)
+        } else {
+            self.call_value(z_star, strike, gl_nodes, gl_weights, spot_at)
+                + (strike - self.cond_mean)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CalibratedBassSlice<T: Real> {
     expiry: T,
@@ -1599,7 +1787,7 @@ impl<T: Real> BassLocalVolSurface<T> {
 
         // Slice 0: [0, T_1], alpha_0 = delta_0, f_1(w) = q_1(w / sqrt(T_1)).
         let t1 = expiries[0];
-        let nw = 2 * n - 1;
+        let nw = 4 * n - 3;
         let sqrt_t1 = t1.sqrt();
         let w1_max_t = sqrt_t1 * (config.z_max + 1.8);
         let w1_grid: Vec<T> = (0..nw)
@@ -2008,39 +2196,53 @@ impl<T: Real> BassLocalVolSurface<T> {
         })
     }
 
-    /// Evaluates the kink-split Gaussian call integral
-    /// $\int_{z^*}^\infty (\mathrm{spot}(z) - K)\,\varphi(z)\,dz$ via 4-panel composite GL16.
-    fn kink_split_call_quad<U: Real>(
-        z_star: U,
-        strike: U,
-        gl_nodes: &[f64],
-        gl_weights: &[f64],
-        mut spot_at: impl FnMut(U) -> U,
-    ) -> U {
-        let z_lo = z_star.val();
-        if z_lo >= 10.0 {
-            return U::zero();
-        }
-        let z_hi = if z_lo > 0.0 {
-            z_star + 9.0
-        } else {
-            U::from_f64(9.0)
-        };
-        let panel_w = (z_hi - z_star) * 0.25;
-        let half = panel_w * 0.5;
-        let mut acc = U::zero();
-        for p in 0..4 {
-            let mid = z_star + panel_w * (p as f64 + 0.5);
-            for (&xn, &wn) in gl_nodes.iter().zip(gl_weights) {
-                let z = mid + half * xn;
-                acc += (spot_at(z) - strike) * z.norm_pdf() * wn;
+    /// Builds a fixed primal breakpoint grid on `[z_lo, z_hi]` aligned to every
+    /// $C^1$ PCHIP knot, preserving `z_lo`, `0.0`, and `z_hi` exactly and subdividing
+    /// any gap wider than `1.0` so composite GL8 integrates every $C^\infty$ piece
+    /// to machine precision.
+    fn build_knot_grid(z_lo: f64, z_hi: f64, raw_knots: impl IntoIterator<Item = f64>) -> Vec<f64> {
+        const MAX_QUAD_GAP: f64 = 1.0;
+        const KNOT_DEDUP_TOL: f64 = 1e-12;
+        let mut pts = Vec::with_capacity(96);
+        pts.push(z_lo);
+        pts.push(0.0);
+        pts.push(z_hi);
+        for zk in raw_knots {
+            if zk.is_finite()
+                && zk > z_lo + KNOT_DEDUP_TOL
+                && zk < z_hi - KNOT_DEDUP_TOL
+                && zk.abs() > KNOT_DEDUP_TOL
+            {
+                pts.push(zk);
             }
         }
-        acc * half
+        pts.sort_by(f64::total_cmp);
+        let mut deduped = Vec::with_capacity(pts.len());
+        for p in pts {
+            if deduped.last().is_none_or(|&prev| p - prev > KNOT_DEDUP_TOL) {
+                deduped.push(p);
+            }
+        }
+        let mut out = Vec::with_capacity(deduped.len() + 24);
+        out.push(deduped[0]);
+        for w in deduped.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let gap = b - a;
+            if gap > MAX_QUAD_GAP {
+                let sub = (gap / MAX_QUAD_GAP).ceil() as usize;
+                for s in 1..sub {
+                    out.push(a + gap * (s as f64) / (sub as f64));
+                }
+            }
+            out.push(b);
+        }
+        out
     }
 
     /// Evaluates the calibrated marginal European call price $\mathbb{E}[(S_{T_k} - K)^+]$
-    /// using kink-split quadrature with full `<T: Real>` AD.
+    /// using PCHIP-knot-aligned fixed-partition Gaussian quadrature and exact forward
+    /// normalization so $(F - K)^+ \le C \le F$, $\partial_K^2 C \ge 0$, and full
+    /// `<T: Real>` AD hold across all strikes and volatility regimes.
     ///
     /// Wrapped in [`TapeScope::rollback_on_err`] so error paths leave reverse tapes untouched.
     pub fn marginal_call_price(&self, slice_idx: usize, strike: T) -> Result<T, BassMotError> {
@@ -2055,44 +2257,155 @@ impl<T: Real> BassLocalVolSurface<T> {
             }
             let slice = &self.slices[slice_idx];
             let sqrt_dt = slice.dt.sqrt();
-            let w_k = slice.log_f_pchip.invert(strike.ln())?;
-            let gl = gauss_legendre(16);
+            let sqrt_dt_v = sqrt_dt.val();
+            let gl = gauss_legendre(8);
+            let z_lo = -10.0_f64;
+            let use_put_parity = strike.val() < self.forward.val();
+
             match &slice.psi_pchip {
-                None => Ok(Self::kink_split_call_quad(
-                    w_k / sqrt_dt,
-                    strike,
-                    gl.nodes(),
-                    gl.weights(),
-                    |z| slice.log_f_pchip.eval(sqrt_dt * z).exp(),
-                )),
-                Some(psi) if slice.use_z0_split => {
-                    let mut total = T::zero();
-                    for (&z, &wt) in self.quad_nodes.iter().zip(&self.quad_weights) {
-                        let shift_w = sqrt_dt * z;
-                        let z_star = psi.invert(w_k - shift_w)?;
-                        total += Self::kink_split_call_quad(
-                            z_star,
-                            strike,
-                            gl.nodes(),
-                            gl.weights(),
-                            |z0| slice.log_f_pchip.eval(psi.eval(z0) + shift_w).exp(),
-                        ) * wt;
+                None => {
+                    let upper_slope_z = slice.log_f_pchip.max_slope_from(0.0) * sqrt_dt_v;
+                    let z_hi = (upper_slope_z + 10.0).max(10.0);
+                    let knots = Self::build_knot_grid(
+                        z_lo,
+                        z_hi,
+                        slice.log_f_pchip.xs().iter().map(|w| w.val() / sqrt_dt_v),
+                    );
+                    let part = KnotAlignedPartition::build(knots, gl.nodes(), gl.weights(), |z| {
+                        slice.log_f_pchip.eval(sqrt_dt * z).exp()
+                    });
+                    let model_forward = part.cond_mean;
+                    if !model_forward.all_lanes_finite() || model_forward.val() <= 0.0 {
+                        return Err(BassMotError::NonFinite);
                     }
-                    Ok(total)
+                    let scale = self.forward / model_forward;
+                    let strike_eff = strike / scale;
+                    let w_k = slice.log_f_pchip.invert(strike_eff.ln())?;
+                    let z_star = w_k / sqrt_dt;
+                    if use_put_parity {
+                        let put =
+                            part.put_value(z_star, strike_eff, gl.nodes(), gl.weights(), |z| {
+                                slice.log_f_pchip.eval(sqrt_dt * z).exp()
+                            });
+                        Ok((self.forward - strike) + scale * put)
+                    } else {
+                        let call =
+                            part.call_value(z_star, strike_eff, gl.nodes(), gl.weights(), |z| {
+                                slice.log_f_pchip.eval(sqrt_dt * z).exp()
+                            });
+                        Ok(scale * call)
+                    }
+                }
+                Some(psi) if slice.use_z0_split => {
+                    let psi_f64 = psi.to_f64();
+                    let psi_slope = psi.max_slope_from(0.0);
+                    let psi_zero = psi_f64.eval(0.0);
+                    let wt_sum: f64 = self.quad_weights.iter().sum();
+                    let mut nodes_data = Vec::with_capacity(self.quad_nodes.len());
+                    let mut model_forward = T::zero();
+                    for (&z, &wt) in self.quad_nodes.iter().zip(&self.quad_weights) {
+                        let wt_norm = wt / wt_sum;
+                        let shift_w = sqrt_dt * z;
+                        let shift_v = shift_w.val();
+                        let upper_slope_z =
+                            slice.log_f_pchip.max_slope_from(psi_zero + shift_v) * psi_slope;
+                        let z_hi = (upper_slope_z + 10.0).max(10.0);
+                        let w_lo_psi = psi_f64.eval(z_lo);
+                        let w_hi_psi = psi_f64.eval(z_hi);
+                        let mut raw_knots =
+                            Vec::with_capacity(psi.xs().len() + slice.log_f_pchip.xs().len());
+                        raw_knots.extend(psi.xs().iter().map(|z0| z0.val()));
+                        for w in slice.log_f_pchip.xs() {
+                            let target = w.val() - shift_v;
+                            if target > w_lo_psi && target < w_hi_psi {
+                                raw_knots.push(psi_f64.invert(target)?);
+                            }
+                        }
+                        let knots = Self::build_knot_grid(z_lo, z_hi, raw_knots);
+                        let part =
+                            KnotAlignedPartition::build(knots, gl.nodes(), gl.weights(), |z0| {
+                                slice.log_f_pchip.eval(psi.eval(z0) + shift_w).exp()
+                            });
+                        model_forward += part.cond_mean * wt_norm;
+                        nodes_data.push((shift_w, wt_norm, part));
+                    }
+                    if !model_forward.all_lanes_finite() || model_forward.val() <= 0.0 {
+                        return Err(BassMotError::NonFinite);
+                    }
+                    let scale = self.forward / model_forward;
+                    let strike_eff = strike / scale;
+                    let w_k = slice.log_f_pchip.invert(strike_eff.ln())?;
+                    let mut total = T::zero();
+                    for (shift_w, wt_norm, part) in &nodes_data {
+                        let z_star = psi.invert(w_k - *shift_w)?;
+                        let contrib = if use_put_parity {
+                            part.put_value(z_star, strike_eff, gl.nodes(), gl.weights(), |z0| {
+                                slice.log_f_pchip.eval(psi.eval(z0) + *shift_w).exp()
+                            })
+                        } else {
+                            part.call_value(z_star, strike_eff, gl.nodes(), gl.weights(), |z0| {
+                                slice.log_f_pchip.eval(psi.eval(z0) + *shift_w).exp()
+                            })
+                        };
+                        total += contrib * *wt_norm;
+                    }
+                    if use_put_parity {
+                        Ok((self.forward - strike) + scale * total)
+                    } else {
+                        Ok(scale * total)
+                    }
                 }
                 Some(psi) => {
-                    let mut total = T::zero();
+                    let wt_sum: f64 = self.quad_weights.iter().sum();
+                    let mut nodes_data = Vec::with_capacity(self.quad_nodes.len());
+                    let mut model_forward = T::zero();
                     for (&z, &wt) in self.quad_nodes.iter().zip(&self.quad_weights) {
+                        let wt_norm = wt / wt_sum;
                         let w0 = psi.eval(T::from_f64(z));
-                        total += Self::kink_split_call_quad(
-                            (w_k - w0) / sqrt_dt,
-                            strike,
-                            gl.nodes(),
-                            gl.weights(),
-                            |z1| slice.log_f_pchip.eval(w0 + sqrt_dt * z1).exp(),
-                        ) * wt;
+                        let w0_v = w0.val();
+                        let upper_slope_z = slice.log_f_pchip.max_slope_from(w0_v) * sqrt_dt_v;
+                        let z_hi = (upper_slope_z + 10.0).max(10.0);
+                        let knots = Self::build_knot_grid(
+                            z_lo,
+                            z_hi,
+                            slice
+                                .log_f_pchip
+                                .xs()
+                                .iter()
+                                .map(|w| (w.val() - w0_v) / sqrt_dt_v),
+                        );
+                        let part =
+                            KnotAlignedPartition::build(knots, gl.nodes(), gl.weights(), |z1| {
+                                slice.log_f_pchip.eval(w0 + sqrt_dt * z1).exp()
+                            });
+                        model_forward += part.cond_mean * wt_norm;
+                        nodes_data.push((w0, wt_norm, part));
                     }
-                    Ok(total)
+                    if !model_forward.all_lanes_finite() || model_forward.val() <= 0.0 {
+                        return Err(BassMotError::NonFinite);
+                    }
+                    let scale = self.forward / model_forward;
+                    let strike_eff = strike / scale;
+                    let w_k = slice.log_f_pchip.invert(strike_eff.ln())?;
+                    let mut total = T::zero();
+                    for (w0, wt_norm, part) in &nodes_data {
+                        let z_star = (w_k - *w0) / sqrt_dt;
+                        let contrib = if use_put_parity {
+                            part.put_value(z_star, strike_eff, gl.nodes(), gl.weights(), |z1| {
+                                slice.log_f_pchip.eval(*w0 + sqrt_dt * z1).exp()
+                            })
+                        } else {
+                            part.call_value(z_star, strike_eff, gl.nodes(), gl.weights(), |z1| {
+                                slice.log_f_pchip.eval(*w0 + sqrt_dt * z1).exp()
+                            })
+                        };
+                        total += contrib * *wt_norm;
+                    }
+                    if use_put_parity {
+                        Ok((self.forward - strike) + scale * total)
+                    } else {
+                        Ok(scale * total)
+                    }
                 }
             }
         })
@@ -2102,8 +2415,8 @@ impl<T: Real> BassLocalVolSurface<T> {
     /// under the calibrated Bass local volatility model.
     ///
     /// For consecutive slices (`end_slice == start_slice + 1`), evaluates exact
-    /// kink-split quadrature with full `<T: Real>` AD. For wider gaps, uses exact
-    /// antithetic Bass Monte Carlo.
+    /// knot-aligned fixed-partition quadrature with full `<T: Real>` AD. For wider
+    /// gaps, uses exact antithetic Bass Monte Carlo.
     ///
     /// Wrapped in [`TapeScope::rollback_on_err`] so error paths leave reverse tapes untouched.
     pub fn price_forward_start_call(
@@ -2124,39 +2437,68 @@ impl<T: Real> BassLocalVolSurface<T> {
                 ));
             }
             if end_slice == start_slice + 1 {
+                if rel_strike.val() == 0.0 {
+                    // Exact E[S_{end}/S_{start} - kappa] = 1 - kappa preserves d/dkappa = -1.
+                    return Ok(T::one() - rel_strike);
+                }
                 let slice = &self.slices[end_slice];
                 let psi = slice
                     .psi_pchip
                     .as_ref()
                     .ok_or(BassMotError::Numerical("missing Bass psi map"))?;
                 let sqrt_dt = slice.dt.sqrt();
-                let gl = gauss_legendre(16);
+                let sqrt_dt_v = sqrt_dt.val();
+                let gl = gauss_legendre(8);
+                let z_lo = -10.0_f64;
+                let wt_sum: f64 = self.quad_weights.iter().sum();
+                let use_put_parity = rel_strike.val() < 1.0;
                 let mut total = T::zero();
                 for (&z, &wt) in self.quad_nodes.iter().zip(&self.quad_weights) {
+                    let wt_norm = wt / wt_sum;
                     let w0 = psi.eval(T::from_f64(z));
-                    let (log_s_prev, _) = heat_kernel_log_spot_and_vol(
-                        &slice.log_f_pchip,
-                        w0,
-                        slice.dt,
-                        &self.quad_nodes,
-                        &self.quad_weights,
-                    )?;
-                    let s_prev = log_s_prev.exp();
+                    let w0_v = w0.val();
+                    let upper_slope_z = slice.log_f_pchip.max_slope_from(w0_v) * sqrt_dt_v;
+                    let z_hi = (upper_slope_z + 10.0).max(10.0);
+                    let knots = Self::build_knot_grid(
+                        z_lo,
+                        z_hi,
+                        slice
+                            .log_f_pchip
+                            .xs()
+                            .iter()
+                            .map(|w| (w.val() - w0_v) / sqrt_dt_v),
+                    );
+                    let part = KnotAlignedPartition::build(knots, gl.nodes(), gl.weights(), |z1| {
+                        slice.log_f_pchip.eval(w0 + sqrt_dt * z1).exp()
+                    });
+                    let s_prev = part.cond_mean;
+                    if !s_prev.all_lanes_finite() || s_prev.val() <= 0.0 {
+                        return Err(BassMotError::NonFinite);
+                    }
                     let k_eff = rel_strike * s_prev;
-                    let cond = if k_eff.val() <= 0.0 {
-                        // Exact E[S_{end}/S_{start} - kappa | S_{start}] = 1 - kappa preserves d/dkappa = -1.
-                        T::one() - rel_strike
+                    let contrib = if k_eff.val() <= 0.0 {
+                        if use_put_parity {
+                            T::zero()
+                        } else {
+                            T::one() - rel_strike
+                        }
                     } else {
                         let w_k = slice.log_f_pchip.invert(k_eff.ln())?;
-                        Self::kink_split_call_quad(
-                            (w_k - w0) / sqrt_dt,
-                            k_eff,
-                            gl.nodes(),
-                            gl.weights(),
-                            |z1| slice.log_f_pchip.eval(w0 + sqrt_dt * z1).exp(),
-                        ) / s_prev
+                        let z_star = (w_k - w0) / sqrt_dt;
+                        if use_put_parity {
+                            part.put_value(z_star, k_eff, gl.nodes(), gl.weights(), |z1| {
+                                slice.log_f_pchip.eval(w0 + sqrt_dt * z1).exp()
+                            }) / s_prev
+                        } else {
+                            part.call_value(z_star, k_eff, gl.nodes(), gl.weights(), |z1| {
+                                slice.log_f_pchip.eval(w0 + sqrt_dt * z1).exp()
+                            }) / s_prev
+                        }
                     };
-                    total += cond * wt;
+                    total += contrib * wt_norm;
+                }
+                if use_put_parity {
+                    return Ok((T::one() - rel_strike) + total);
                 }
                 return Ok(total);
             }
@@ -2171,6 +2513,7 @@ impl<T: Real> BassLocalVolSurface<T> {
 
     /// Prices an arbitrary path-dependent payoff $\Phi(S_{T_1}, \dots, S_{T_M})$
     /// via exact antithetic Bass Markov simulation (zero time-stepping bias).
+    /// An odd path count ends with one unpaired draw.
     ///
     /// Wrapped in [`TapeScope::rollback_on_err`] so error paths leave reverse tapes untouched.
     pub fn price_payoff_mc<F>(
@@ -2187,50 +2530,89 @@ impl<T: Real> BassLocalVolSurface<T> {
                 return Err(BassMotError::InvalidInput("num_paths must be positive"));
             }
             let m = self.slices.len();
-            let pairs = num_paths.div_ceil(2);
             let rng = PhiloxRng::new(seed);
             let sqrt_dts: Vec<T> = self.slices.iter().map(|s| s.dt.sqrt()).collect();
-            let mut path_pos = vec![T::zero(); m];
-            let mut path_neg = vec![T::zero(); m];
-            let mut sum = T::zero();
-            let mut sum_sq_f64 = 0.0_f64;
-
-            for p in 0..pairs {
-                let mut z_draws = Vec::with_capacity(m);
-                for step in 0..m.div_ceil(4) {
-                    let n4 = rng.normal4(p as u64, step as u32);
-                    z_draws.extend_from_slice(&n4);
+            let mut paths = [vec![T::zero(); m], vec![T::zero(); m]];
+            let mut z_draws = vec![0.; m];
+            let mut stats = AntitheticStats::new(true);
+            let mut sample = |path: &[T]| {
+                let value = payoff(path);
+                if !value.all_lanes_finite() {
+                    return Err(BassMotError::NonFinite);
                 }
-                for (sign, buf) in [(1.0_f64, &mut path_pos), (-1.0_f64, &mut path_neg)] {
+                stats
+                    .push(value.val())
+                    .map_err(|_| BassMotError::NonFinite)?;
+                Ok(value)
+            };
+            let mut sum = T::zero();
+            let mut averaging = false;
+            let finite_add = |a: T, b: T| {
+                if !(a.val() + b.val()).is_finite() {
+                    return None;
+                }
+                let total = a + b;
+                total.all_lanes_finite().then_some(total)
+            };
+
+            for p in 0..num_paths.div_ceil(2) {
+                for (step, chunk) in z_draws.chunks_mut(4).enumerate() {
+                    chunk.copy_from_slice(&rng.normal4(p as u64, step as u32)[..chunk.len()]);
+                }
+                let lanes = if p < num_paths / 2 { 2 } else { 1 };
+                for (path, sign) in paths[..lanes].iter_mut().zip([1., -1.]) {
                     let w1 = sqrt_dts[0] * (sign * z_draws[0]);
-                    buf[0] = self.slices[0].log_f_pchip.eval(w1).exp();
+                    path[0] = self.slices[0].log_f_pchip.eval(w1).exp();
                     for k in 1..m {
                         let w_prev = invert_log_g(
                             &self.slices[k].log_f_pchip,
-                            buf[k - 1].ln(),
+                            path[k - 1].ln(),
                             0.0,
                             self.slices[k].dt,
                             &self.quad_nodes,
                             &self.quad_weights,
                         )?;
                         let w_next = w_prev + sqrt_dts[k] * (sign * z_draws[k]);
-                        buf[k] = self.slices[k].log_f_pchip.eval(w_next).exp();
+                        path[k] = self.slices[k].log_f_pchip.eval(w_next).exp();
                     }
                 }
-                let v_pair = (payoff(&path_pos) + payoff(&path_neg)) * 0.5;
-                if !v_pair.all_lanes_finite() {
-                    return Err(BassMotError::NonFinite);
+                let first = sample(&paths[0])?;
+                let second = if lanes == 2 {
+                    sample(&paths[1])?
+                } else {
+                    T::zero()
+                };
+                if !averaging {
+                    // Sum pair means in order. A singleton restores raw path units.
+                    let next = if lanes == 2 {
+                        finite_add(first, second).and_then(|both| finite_add(sum, both * 0.5))
+                    } else {
+                        finite_add(sum, sum).and_then(|total| finite_add(total, first))
+                    };
+                    if let Some(next) = next {
+                        sum = next;
+                        continue;
+                    }
                 }
-                sum += v_pair;
-                sum_sq_f64 += v_pair.val() * v_pair.val();
+                // Switch to a running mean if a price or derivative sum would overflow.
+                let weight = ScaledJetCoeff::from_f64(1.) / (2 * p + lanes) as f64;
+                let previous = if averaging { 2 * p } else { 2 };
+                sum = T::sum_products(&[
+                    (weight * previous as f64, [sum]),
+                    (weight, [first]),
+                    (weight, [second]),
+                ]);
+                averaging = true;
             }
-            let pf = pairs as f64;
-            let mean = sum / pf;
-            let var = (sum_sq_f64 / pf - mean.val() * mean.val()).max(0.0);
-            Ok(BassMcResult {
-                price: mean,
-                std_error: (var / pf).sqrt(),
-            })
+            let price = if averaging {
+                sum
+            } else if num_paths.is_multiple_of(2) {
+                sum / (num_paths / 2) as f64
+            } else {
+                sum / num_paths as f64
+            };
+            let (_, std_error) = stats.finish().map_err(|_| BassMotError::NonFinite)?;
+            Ok(BassMcResult { price, std_error })
         })
     }
 

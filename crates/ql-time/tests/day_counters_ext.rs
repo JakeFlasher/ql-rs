@@ -240,6 +240,65 @@ fn thirty365_one_and_simple_day_counters() {
 }
 
 #[test]
+fn fixed_basis_inversion_and_business_time_cover_the_full_serial_range() {
+    let min = Date::from_days(i32::MIN);
+    let max = Date::MAX;
+    let business = DayCounter::Business252(Arc::new(BitsetCalendar::null_calendar()));
+    assert_eq!(business.day_count(min, max), i32::MAX);
+    assert_eq!(
+        business.year_fraction(min, max, None, None),
+        f64::from(u32::MAX) / 252.0
+    );
+    assert_eq!(
+        business.year_fraction(max, min, None, None),
+        -f64::from(u32::MAX) / 252.0
+    );
+
+    for dc in [
+        business,
+        DayCounter::Act360,
+        DayCounter::Act360IncludeLast,
+        DayCounter::Act364,
+        DayCounter::Act365Fixed,
+        DayCounter::Act36525,
+        DayCounter::Act36525IncludeLast,
+        DayCounter::Act366,
+        DayCounter::Act366IncludeLast,
+    ] {
+        for (start, end) in [(min, max), (max, min), (max, max), (min, min)] {
+            let t = dc.year_fraction(start, end, None, None);
+            assert_eq!(dc.year_fraction_to_date(start, t), Ok(end), "t={t}");
+        }
+    }
+    // Neither the rough calendar estimate nor a search by full years has to fit.
+    for (from, days) in [(max.add_days(-2), 1.5), (min.add_days(2), -1.5)] {
+        let expected = if days > 0.0 { max } else { min };
+        assert_eq!(
+            DayCounter::Act365Fixed.year_fraction_to_date(from, days / 365.0),
+            Ok(expected)
+        );
+    }
+}
+
+#[test]
+fn business_time_inverse_handles_long_closures_and_unattainable_dates() {
+    let start = d(1900, 1, 1);
+    let mut cal = BitsetCalendar::with_weekend_mask("sparse", 0x7f);
+    cal.remove_holiday(d(2000, 1, 1)).unwrap();
+    cal.remove_holiday(d(2100, 1, 1)).unwrap();
+    let dc = DayCounter::Business252(Arc::new(cal));
+    for (from, to) in [(start, d(2100, 1, 1)), (d(2100, 1, 1), start)] {
+        let t = dc.year_fraction(from, to, None, None);
+        let inverse = dc.year_fraction_to_date(from, t).unwrap();
+        assert_eq!(dc.year_fraction(from, inverse, None, None), t);
+    }
+    assert_eq!(
+        dc.year_fraction_to_date(start, 3.0 / 252.0),
+        Err(TimeError::OutOfRange)
+    );
+}
+
+#[test]
 fn year_fraction_to_date_bulk_roundtrip_rounding_and_errors() {
     let brazil = Arc::new(BitsetCalendar::brazil_settlement());
     let dcs = [
@@ -281,6 +340,17 @@ fn year_fraction_to_date_bulk_roundtrip_rounding_and_errors() {
     }
 
     // Rounding to nearest civil date on fractional day offsets.
+    for (dc, t, expected) in [
+        (DayCounter::Act365Fixed, 1.5 / 365.0, 2),
+        (DayCounter::Act360, -6.5 / 360.0, -7),
+        (DayCounter::Act360, 6.5 / 360.0, 7),
+    ] {
+        assert_eq!(
+            dc.year_fraction_to_date(Date::EPOCH, t),
+            Ok(Date::from_days(expected))
+        );
+    }
+
     let d1 = d(2023, 2, 1);
     let d2 = d(2124, 2, 17);
     for dc in [

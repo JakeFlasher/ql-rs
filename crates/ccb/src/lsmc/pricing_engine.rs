@@ -392,16 +392,7 @@ pub(super) fn price_lsmc_cb_internal(
         .map(|(step, schedule)| {
             if step > 0 {
                 for event in &schedule.crossed_events {
-                    if matches!(
-                        event.kind,
-                        EventKind::Redemption | EventKind::CorporateAction(_)
-                    ) && let Some(CorporateAction::PartialRedemption { fraction, .. }) = contract
-                        .spec
-                        .spec
-                        .corporate_actions
-                        .iter()
-                        .find(|action| action.source_id() == event.source_id)
-                    {
+                    if let Some(fraction) = contract.partial_redemption_fraction(event) {
                         principal *= 1.0 - fraction;
                     }
                 }

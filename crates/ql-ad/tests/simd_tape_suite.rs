@@ -59,6 +59,20 @@ where
 }
 
 #[test]
+fn division_preserves_representable_partials_when_denominator_square_is_extreme() {
+    let _guard = SimdTapeScope::guard();
+    let scales = F64x8::from_array([1e-200, -1e-200, 1e-160, 1e200, -1e200, 2.0, -4.0, 0.5]);
+    let numerator = SimdTapeScope::input_lanes(scales);
+    let denominator = SimdTapeScope::input_lanes(scales);
+    let inv = F64x8::splat(1.0) / scales;
+    for quotient in [numerator / denominator, scales / denominator] {
+        assert_eq!(quotient.to_array(), [1.0; 8]);
+        let adjoints = SimdTapeScope::gradient_from(quotient);
+        assert_eq!(adjoints.gradient(denominator), -inv);
+    }
+}
+
+#[test]
 fn arithmetic_powi_abs_min_max_bit_exact_lane_parity() {
     let x_arr = [-3.5, -1.25, -0.5, 0.0, 0.5, 1.25, 2.5, 4.0];
     let y_arr = [2.0, -2.5, 1.5, 1e-200, -0.5, 1.25, -3.0, 2.0];
@@ -554,6 +568,53 @@ fn prefix_checkpointing_edge_cases_and_standalone_accumulator() {
 }
 
 #[test]
+fn closing_a_suspended_simd_guard_preserves_the_active_tape() {
+    let outer = SimdTapeScope::guard();
+    let x = SimdTapeScope::input_splat(3.0);
+    let middle = SimdTapeScope::guard();
+    let inner = SimdTapeScope::guard();
+    let y = SimdTapeScope::input_splat(2.0);
+    SimdTapeScope::with_active(|_| drop(middle));
+    assert_eq!(outer.stop().unwrap().tape_id, x.tape_id);
+    let borrowed = SimdTapeScope::guard();
+    SimdTapeScope::with_active(|_| drop(borrowed));
+    assert_eq!(inner.stop().unwrap().tape_id, y.tape_id);
+    assert!(SimdTapeScope::stop_recording().is_none());
+}
+
+#[test]
+fn converting_a_simd_output_can_close_its_producing_scope() {
+    struct Recorded(ql_ad::SimdTapeGuard, TapeVar8);
+    impl From<Recorded> for TapeVar<F64x8> {
+        fn from(Recorded(_guard, output): Recorded) -> Self {
+            output.raw()
+        }
+    }
+
+    let _outer = SimdTapeScope::guard();
+    let x = SimdTapeScope::input_splat(1.);
+    let inner = SimdTapeScope::guard();
+    let y = SimdTapeScope::input_splat(2.);
+    assert!(SimdTapeScope::try_gradient_from(Recorded(inner, y * y)).is_none());
+    assert!(SimdTapeScope::try_gradient_from(x).is_some());
+}
+
+#[test]
+fn failed_simd_callback_cannot_restore_a_discarded_mark() {
+    let _guard = SimdTapeScope::guard();
+    let old = SimdTapeScope::input_splat(1.0);
+    SimdTapeScope::set_mark();
+    let failed = SimdTapeScope::rollback_on_err(|| {
+        SimdTapeScope::with_active(ArenaTape::clear);
+        Err::<(), _>("cleared")
+    });
+    assert_eq!(failed, Err("cleared"));
+    assert_eq!(SimdTapeScope::with_active(|t| (t.len(), t.mark())), (0, 0));
+    SimdTapeScope::input_splat(2.0);
+    assert!(SimdTapeScope::try_gradient_from(old).is_none());
+}
+
+#[test]
 fn simd_tape_scope_rollback_on_err_nested_and_top_level_zero_leak() {
     // 1. Top-level rollback_on_err with no active SIMD tape does not panic.
     let no_tape: Result<(), &'static str> = SimdTapeScope::rollback_on_err(|| Err("no tape"));
@@ -633,6 +694,14 @@ fn simd_tape_scope_rollback_on_err_nested_and_top_level_zero_leak() {
         Err("abort batch 2")
     });
     assert!(failed_batch.is_err());
+    let failed = std::panic::catch_unwind(|| {
+        SimdTapeScope::rollback_on_err::<(), (), _>(|| {
+            SimdTapeScope::propagate_to_mark(x * 100.0);
+            SimdTapeScope::set_mark();
+            panic!("batch failed");
+        })
+    });
+    assert!(failed.is_err());
     assert_eq!(
         SimdTapeScope::with_active(|t| (t.len(), t.mark())),
         (mark_len, mark_len)
@@ -656,4 +725,25 @@ fn simd_tape_scope_rollback_on_err_nested_and_top_level_zero_leak() {
     let tape = guard.stop().expect("guard returns tape");
     assert_eq!(tape.len(), mark_len);
     assert!(SimdTapeScope::try_with_active(|t| t.len()).is_none());
+
+    // 7. Default::default() on TapeVar and TapeVar8 must be constant (idx == CONST_IDX),
+    //    never aliasing node 0 or panicking inside an active tape scope.
+    let def_scalar = TapeVar::<f64>::default();
+    assert_eq!(def_scalar.idx, CONST_IDX);
+    assert_eq!(def_scalar.val, 0.0);
+    let _sc_guard = TapeScope::guard();
+    let x_sc = TapeScope::with_active(|t| t.input(3.0));
+    let y_sc = def_scalar + x_sc * 2.0;
+    let g_sc = TapeScope::gradient_from(y_sc);
+    assert_eq!(g_sc.gradient(x_sc), 2.0);
+    drop(_sc_guard);
+
+    let def_simd = TapeVar8::default();
+    assert_eq!(def_simd.idx, CONST_IDX);
+    assert_eq!(def_simd.val.to_array(), [0.0; 8]);
+    let _sm_guard = SimdTapeScope::guard();
+    let x_sm = SimdTapeScope::input_splat(3.0);
+    let y_sm = def_simd + x_sm * 2.0;
+    let g_sm = SimdTapeScope::gradient_from(y_sm);
+    assert_eq!(g_sm.reduce_lanes_to_f64(x_sm.idx), 16.0);
 }

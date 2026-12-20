@@ -953,17 +953,16 @@ fn eval_basis_grid<T: Real>(
 fn combine_base_and_basis<T: Real>(
     base: T,
     basis: T,
-    convention: CommodityBasisConvention,
-    enforce_positive_price: bool,
+    config: CommodityBasisCurveConfig,
     time: f64,
 ) -> Res<T> {
-    let px = match convention {
+    let px = match config.convention {
         CommodityBasisConvention::Additive => base + basis,
         CommodityBasisConvention::Subtractive => base - basis,
         CommodityBasisConvention::Multiplicative => base * basis,
     };
     let px = fin(px)?;
-    if enforce_positive_price && px.val() <= 0.0 {
+    if config.enforce_positive_price && px.val() <= 0.0 {
         return Err(CommoditySurfaceBasisError::NonPositiveForwardPrice {
             time,
             price: px.val(),
@@ -1086,16 +1085,21 @@ impl<T: Real> CommodityBasisPriceCurve<T> {
                 config,
             };
 
-            if config.enforce_positive_price {
-                for &t in &curve.pillar_times {
-                    let _ = curve.price(t)?;
-                }
-                for t in curve.base_curve.pillar_times() {
-                    let _ = curve.price(t)?;
-                }
-            }
+            curve.validate_prices([])?;
             Ok(curve)
         })
+    }
+
+    fn validate_prices(&self, observations: impl IntoIterator<Item = f64>) -> Res<()> {
+        if self.config.enforce_positive_price {
+            for t in self.pillar_times.iter().copied().chain(observations) {
+                self.price(t)?;
+            }
+            for t in self.base_curve.pillar_times() {
+                self.price(t)?;
+            }
+        }
+        Ok(())
     }
 
     /// Convenience constructor matching ORE's `add_basis: bool` (`true` -> `F_base + B`,
@@ -1158,13 +1162,7 @@ impl<T: Real> CommodityBasisPriceCurve<T> {
                 self.config.interpolation,
                 t,
             )?;
-            combine_base_and_basis(
-                f_base,
-                b,
-                self.config.convention,
-                self.config.enforce_positive_price,
-                t,
-            )
+            combine_base_and_basis(f_base, b, self.config, t)
         })
     }
 }
@@ -1311,10 +1309,7 @@ impl CommodityAverageBasisCurveConfig {
 /// (or $F_{\text{base}} - F_{\text{loc}}$ when `Subtractive`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CommodityAverageBasisPriceCurve<T: Real = f64> {
-    base_curve: CommodityBaseForwardCurve<T>,
-    pillar_times: Vec<f64>,
-    pillar_bases: Vec<T>,
-    config: CommodityAverageBasisCurveConfig,
+    curve: CommodityBasisPriceCurve<T>,
 }
 
 impl<T: Real> CommodityAverageBasisPriceCurve<T> {
@@ -1369,20 +1364,16 @@ impl<T: Real> CommodityAverageBasisPriceCurve<T> {
                     pillar.observation_times.len(),
                     pillar.weights.as_deref(),
                 )?;
-                let prev_end = if k == 0 {
-                    f64::NEG_INFINITY
-                } else {
-                    pillar_times[k - 1]
-                };
+                let prev_end = pillar_times.last().copied().unwrap_or(f64::NEG_INFINITY);
                 let cur_end = pillar.end_time;
 
                 let mut known_sum = T::zero();
                 let mut active_coeff = T::zero();
 
                 for (&t_obs, &w) in pillar.observation_times.iter().zip(&weights) {
-                    let scale_t = match config.convention {
+                    let base = match config.convention {
                         CommodityBasisConvention::Additive
-                        | CommodityBasisConvention::Subtractive => T::one(),
+                        | CommodityBasisConvention::Subtractive => None,
                         CommodityBasisConvention::Multiplicative => {
                             let fb = base_curve.price_validated(t_obs)?;
                             if !is_pos(fb) {
@@ -1391,71 +1382,40 @@ impl<T: Real> CommodityAverageBasisPriceCurve<T> {
                                     reason: "multiplicative bootstrap requires positive base forward",
                                 });
                             }
-                            fb
+                            Some(fb)
                         }
                     };
 
-                    let mut add_known_basis = |b_known: T| match config.convention {
-                        CommodityBasisConvention::Additive
-                        | CommodityBasisConvention::Subtractive => {
-                            known_sum += w * b_known;
-                        }
-                        CommodityBasisConvention::Multiplicative => {
-                            known_sum += w * scale_t * (b_known - T::one());
-                        }
-                    };
-
-                    if k == 0 {
-                        // All observations in window 0 sit at or below e_0, where B(t) = B_0.
-                        match config.convention {
-                            CommodityBasisConvention::Additive
-                            | CommodityBasisConvention::Subtractive => {
-                                active_coeff += w;
-                            }
-                            CommodityBasisConvention::Multiplicative => {
-                                known_sum -= w * scale_t;
-                                active_coeff += w * scale_t;
-                            }
-                        }
-                    } else if t_obs <= prev_end {
+                    if t_obs <= prev_end {
                         let b_known = eval_basis_grid(
                             &pillar_times,
                             &pillar_bases,
                             config.interpolation,
                             t_obs,
                         )?;
-                        add_known_basis(b_known);
+                        known_sum += match base {
+                            Some(fb) => w * fb * (b_known - T::one()),
+                            None => w * b_known,
+                        };
+                    } else if k == 0
+                        || config.interpolation == CommodityBasisInterpolation::PiecewiseConstant
+                    {
+                        // Every new observation takes the full current pillar.
+                        if let Some(fb) = base {
+                            known_sum -= w * fb;
+                            active_coeff += w * fb;
+                        } else {
+                            active_coeff += w;
+                        }
                     } else {
-                        match config.interpolation {
-                            CommodityBasisInterpolation::PiecewiseConstant => {
-                                match config.convention {
-                                    CommodityBasisConvention::Additive
-                                    | CommodityBasisConvention::Subtractive => {
-                                        active_coeff += w;
-                                    }
-                                    CommodityBasisConvention::Multiplicative => {
-                                        known_sum -= w * scale_t;
-                                        active_coeff += w * scale_t;
-                                    }
-                                }
-                            }
-                            CommodityBasisInterpolation::PiecewiseLinear => {
-                                let alpha =
-                                    ((t_obs - prev_end) / (cur_end - prev_end)).clamp(0.0, 1.0);
-                                let b_prev = pillar_bases[k - 1];
-                                match config.convention {
-                                    CommodityBasisConvention::Additive
-                                    | CommodityBasisConvention::Subtractive => {
-                                        known_sum += w * b_prev * (1.0 - alpha);
-                                        active_coeff += w * alpha;
-                                    }
-                                    CommodityBasisConvention::Multiplicative => {
-                                        known_sum +=
-                                            w * scale_t * (b_prev * (1.0 - alpha) - T::one());
-                                        active_coeff += w * scale_t * alpha;
-                                    }
-                                }
-                            }
+                        let alpha = ((t_obs - prev_end) / (cur_end - prev_end)).clamp(0.0, 1.0);
+                        let b_prev = pillar_bases[k - 1];
+                        if let Some(fb) = base {
+                            known_sum += w * fb * (b_prev * (1.0 - alpha) - T::one());
+                            active_coeff += w * fb * alpha;
+                        } else {
+                            known_sum += w * b_prev * (1.0 - alpha);
+                            active_coeff += w * alpha;
                         }
                     }
                 }
@@ -1481,86 +1441,64 @@ impl<T: Real> CommodityAverageBasisPriceCurve<T> {
                 pillar_bases.push(b_k);
             }
 
-            let curve = Self {
+            let curve = CommodityBasisPriceCurve {
                 base_curve,
                 pillar_times,
                 pillar_bases,
-                config,
+                config: CommodityBasisCurveConfig {
+                    convention: config.convention,
+                    interpolation: config.interpolation,
+                    enforce_positive_price: config.enforce_positive_price,
+                },
             };
-
-            if config.enforce_positive_price {
-                for &t in &curve.pillar_times {
-                    let _ = curve.price(t)?;
-                }
-                for p in pillars {
-                    for &t in &p.observation_times {
-                        let _ = curve.price(t)?;
-                    }
-                }
-                for t in curve.base_curve.pillar_times() {
-                    let _ = curve.price(t)?;
-                }
-            }
-            Ok(curve)
+            curve.validate_prices(
+                pillars
+                    .iter()
+                    .flat_map(|p| p.observation_times.iter().copied()),
+            )?;
+            Ok(Self { curve })
         })
     }
 
     pub fn base_curve(&self) -> &CommodityBaseForwardCurve<T> {
-        &self.base_curve
+        self.curve.base_curve()
     }
 
     pub fn pillar_times(&self) -> &[f64] {
-        &self.pillar_times
+        self.curve.pillar_times()
     }
 
     pub fn pillar_bases(&self) -> &[T] {
-        &self.pillar_bases
+        self.curve.pillar_bases()
     }
 
     pub fn config(&self) -> CommodityAverageBasisCurveConfig {
-        self.config
+        let config = self.curve.config();
+        CommodityAverageBasisCurveConfig {
+            convention: config.convention,
+            interpolation: config.interpolation,
+            enforce_positive_price: config.enforce_positive_price,
+        }
     }
 
     /// Outright local forward prices evaluated at each bootstrapped pillar end time.
     pub fn pillar_local_prices(&self) -> Res<Vec<T>> {
-        TapeScope::rollback_on_err(|| self.pillar_times.iter().map(|&t| self.price(t)).collect())
+        TapeScope::rollback_on_err(|| self.pillar_times().iter().map(|&t| self.price(t)).collect())
     }
 
     /// Interpolated bootstrapped basis $B(t)$.
     pub fn basis(&self, t: f64) -> Res<T> {
-        TapeScope::rollback_on_err(|| {
-            eval_basis_grid(
-                &self.pillar_times,
-                &self.pillar_bases,
-                self.config.interpolation,
-                t,
-            )
-        })
+        self.curve.basis(t)
     }
 
     /// Underlying base forward price $F_{\text{base}}(t)$.
     pub fn base_price(&self, t: f64) -> Res<T> {
-        TapeScope::rollback_on_err(|| self.base_curve.price_validated(t))
+        self.curve.base_price(t)
     }
 
     /// Outright regional/grade forward price $F_{\text{loc}}(t)$.
     pub fn price(&self, t: f64) -> Res<T> {
-        TapeScope::rollback_on_err(|| {
-            let f_base = self.base_curve.price_validated(t)?;
-            let b = eval_basis_grid(
-                &self.pillar_times,
-                &self.pillar_bases,
-                self.config.interpolation,
-                t,
-            )?;
-            combine_base_and_basis(
-                f_base,
-                b,
-                self.config.convention,
-                self.config.enforce_positive_price,
-                t,
-            )
-        })
+        self.curve.price(t)
     }
 
     /// Reprice an average-basis swap over `observation_times` (with optional positive weights
@@ -1569,25 +1507,15 @@ impl<T: Real> CommodityAverageBasisPriceCurve<T> {
     /// and $\sum_j w_j (F_{\text{base}}(t_j) - F_{\text{loc}}(t_j))$ for `Subtractive`.
     pub fn average_basis_spread(&self, observation_times: &[f64], weights: Option<&[T]>) -> Res<T> {
         TapeScope::rollback_on_err(|| {
-            if observation_times.is_empty() {
-                return Err(CommoditySurfaceBasisError::InvalidInput(
-                    "observation_times must be non-empty",
-                ));
-            }
             let norm_w = normalize_pillar_weights(observation_times.len(), weights)?;
+            let config = self.curve.config();
             let mut sum = T::zero();
             for (&t, &w) in observation_times.iter().zip(&norm_w) {
-                let base = self.base_curve.price_validated(t)?;
+                let base = self.base_curve().price_validated(t)?;
                 let basis = self.basis(t)?;
                 // Check the outright, but avoid differencing two nearly equal prices.
-                combine_base_and_basis(
-                    base,
-                    basis,
-                    self.config.convention,
-                    self.config.enforce_positive_price,
-                    t,
-                )?;
-                let diff = match self.config.convention {
+                combine_base_and_basis(base, basis, config, t)?;
+                let diff = match config.convention {
                     CommodityBasisConvention::Additive | CommodityBasisConvention::Subtractive => {
                         basis
                     }
@@ -1602,11 +1530,6 @@ impl<T: Real> CommodityAverageBasisPriceCurve<T> {
     /// Weighted average outright local forward price $\sum_j w_j F_{\text{loc}}(t_j)$.
     pub fn average_local_price(&self, observation_times: &[f64], weights: Option<&[T]>) -> Res<T> {
         TapeScope::rollback_on_err(|| {
-            if observation_times.is_empty() {
-                return Err(CommoditySurfaceBasisError::InvalidInput(
-                    "observation_times must be non-empty",
-                ));
-            }
             let norm_w = normalize_pillar_weights(observation_times.len(), weights)?;
             let mut sum = T::zero();
             for (&t, &w) in observation_times.iter().zip(&norm_w) {
@@ -1618,25 +1541,20 @@ impl<T: Real> CommodityAverageBasisPriceCurve<T> {
 
     /// Convert the bootstrapped curve into a [`CommodityBasisPriceCurve`] over the same pillars.
     pub fn to_basis_curve(&self) -> Res<CommodityBasisPriceCurve<T>> {
-        let pillars: Vec<CommodityBasisPillar<T>> = self
-            .pillar_times
-            .iter()
-            .zip(&self.pillar_bases)
-            .map(|(&t, &b)| CommodityBasisPillar::new(t, b))
-            .collect();
-        CommodityBasisPriceCurve::new(
-            self.base_curve.clone(),
-            &pillars,
-            CommodityBasisCurveConfig {
-                convention: self.config.convention,
-                interpolation: self.config.interpolation,
-                enforce_positive_price: self.config.enforce_positive_price,
-            },
-        )
+        TapeScope::rollback_on_err(|| {
+            // Recheck the outright prices in the current tape scope.
+            self.curve.validate_prices([])?;
+            Ok(self.curve.clone())
+        })
     }
 }
 
 fn normalize_pillar_weights<T: Real>(n: usize, weights: Option<&[T]>) -> Res<Vec<T>> {
+    if n == 0 {
+        return Err(CommoditySurfaceBasisError::InvalidInput(
+            "observation_times must be non-empty",
+        ));
+    }
     match weights {
         None => {
             let w = T::from_f64(1.0 / (n as f64));

@@ -137,6 +137,95 @@ fn chen_identity_time_reversal_and_lyndon_log_signature_dimensions() {
 }
 
 #[test]
+fn differentiable_lyndon_projection_retains_zero_primal_tangents() {
+    let c = Dual::<1>::from_value;
+    let x = Dual::<1>::variable(0.0, 0);
+    let path = [[c(0.0), c(0.0)], [x, c(0.0)], [x, c(2.0)]];
+    let basis = LyndonBasis::new(2, 5).unwrap();
+    let sig = compute_path_signatures_real(&path, 5)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let coords = basis.extract_real(&sig).unwrap();
+    // The [0,1] area coordinate of this L-shaped path is x * 2 / 2.
+    assert_eq!(coords[2].val, 0.0);
+    assert_eq!(coords[2].d[0], 1.0);
+
+    let evaluate = |x: f64| {
+        let path = [vec![0.0, 0.0], vec![x, 0.0], vec![x, 2.0]];
+        let sig = compute_path_signatures(&path, 5).unwrap().pop().unwrap();
+        basis.extract(&sig).unwrap()
+    };
+    let h = 1e-5;
+    let (base, up, down) = (evaluate(0.0), evaluate(h), evaluate(-h));
+    for (i, coord) in coords.iter().enumerate() {
+        assert_eq!(coord.val, base[i]);
+        assert!((coord.d[0] - (up[i] - down[i]) / (2.0 * h)).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn signature_arithmetic_rejects_nonfinite_values_and_tangents() {
+    let extreme = [[-f64::MAX, 0.0], [f64::MAX, 0.0]];
+    assert!(matches!(
+        compute_path_signatures_real(&extreme, 1),
+        Err(SignatureStoppingError::InvalidInput(_))
+    ));
+    let x = Dual::<1> {
+        val: 2.0,
+        d: [f64::NAN],
+    };
+    let basis = LyndonBasis::new(2, 1).unwrap();
+    assert!(matches!(
+        basis.extract_real(&[Dual::one(), x, Dual::zero()]),
+        Err(SignatureStoppingError::InvalidInput(_))
+    ));
+    let steep = Dual::<1> {
+        val: 4.0,
+        d: [f64::MAX],
+    };
+    let zero = Dual::zero();
+    assert!(compute_path_signatures_real(&[[zero, zero], [steep, zero]], 2).is_err());
+    let mut sig = [zero; 7];
+    sig[0] = Dual::one();
+    sig[1] = steep;
+    sig[2] = Dual::from_value(4.0);
+    let basis = LyndonBasis::new(2, 2).unwrap();
+    assert!(basis.extract_real(&sig).is_err());
+    // The [0,0] log coefficient overflows even though it is not a Lyndon word.
+    let hidden_overflow = [1.0, 1e200, 0.0, 0.0, 0.0, 0.0, 0.0];
+    assert!(basis.extract(&hidden_overflow).is_err());
+    assert!(tensor_log_truncated(&hidden_overflow, 2, 2).is_err());
+    assert!(tensor_product_truncated(&hidden_overflow, &hidden_overflow, 2, 2).is_err());
+    let mut inc = hidden_overflow;
+    inc[0] = 0.0;
+    assert!(tensor_exp_truncated(&inc, 2, 2).is_err());
+    let mut prefix = identity_signature(2, 2).unwrap();
+    assert!(step_signature(&mut prefix, &inc[1..3], 2, 2).is_err());
+    assert_eq!(prefix, identity_signature(2, 2).unwrap());
+}
+
+#[test]
+fn failed_signature_arithmetic_rolls_back_the_active_tape() {
+    let guard = TapeScope::guard();
+    let x = TapeScope::with_active(|t| t.input(1e200));
+    TapeScope::set_mark();
+    let y = x * 2.0;
+    let zero = TapeVar::from_f64(0.0);
+    let snapshot = || TapeScope::with_active(|t| (t.len(), t.mark()));
+    let before = snapshot();
+    // The first step is representable, then the second-order terms overflow.
+    let path = [[zero, zero], [zero, TapeVar::one()], [x, x]];
+    assert!(compute_path_signatures_real(&path, 2).is_err());
+    assert_eq!(snapshot(), before);
+    let basis = LyndonBasis::new(2, 2).unwrap();
+    let sig = [TapeVar::one(), x, x, zero, zero, zero, zero];
+    assert!(basis.extract_real(&sig).is_err());
+    assert_eq!(snapshot(), before);
+    assert_eq!(guard.stop().unwrap().gradient_from(y).gradient(x), 2.0);
+}
+
+#[test]
 fn fbm_non_markovian_optimal_stopping_and_brownian_zero_benchmark() {
     // Part A: Standard Brownian motion H = 0.5 -> sup_tau E[W_tau] = 0 by Optional Sampling.
     let bm_train = simulate_fbm_cholesky(0.5, 40, 1.0, 4_096, true, 101).unwrap();
@@ -528,6 +617,20 @@ fn envelope_ad_dual_dual2_and_arena_tape_greeks_match_crn_fd() {
     let vol0 = 0.22;
     let r0 = 0.04;
 
+    let small = SignatureBermudanSpec {
+        basis_kind: SignatureBasisKind::TruncatedSignature,
+        truncation_level: 1,
+        n_steps: 2,
+        n_train_paths: 64,
+        n_eval_paths: 5,
+        compute_dual: true,
+        seed: 77_182,
+        payoff_smoothing_width: 0.5,
+        ..make_f64_spec(s0, vol0, r0)
+    };
+    let odd = price_signature_bermudan_option(&small).unwrap();
+    assert!(odd.dual_exact_upper_bound.unwrap() <= odd.dual_smooth_value.unwrap() + 1e-9);
+
     // 1. Forward-mode Dual<3> sensitivities (Delta, Vega, Rho) + smooth Dual envelope:
     let dual_spec = SignatureBermudanSpec {
         spot: Dual::<3>::variable(s0, 0),
@@ -645,6 +748,23 @@ fn envelope_ad_dual_dual2_and_arena_tape_greeks_match_crn_fd() {
     );
     let dual_env = dual2_res.dual_smooth_value.unwrap();
     assert!(dual_env.all_lanes_finite() && dual_env.d2[0][0] > 0.0);
+    for width in [1e-170, 1e160, 1e308] {
+        let flat = SignatureBermudanSpec {
+            rate: Dual2::zero(),
+            dividend: Dual2::zero(),
+            vol: Dual2::zero(),
+            n_steps: 1,
+            n_train_paths: 4,
+            n_eval_paths: 5,
+            compute_dual: false,
+            payoff_smoothing_width: width,
+            ..dual2_spec.clone()
+        };
+        let price = price_signature_bermudan_option(&flat).unwrap().primal_value;
+        assert!((price.val / width - 0.5).abs() < 1e-14);
+        assert_eq!(price.d1[0], -0.5);
+        assert!((price.d2[0][0] * width - 0.5).abs() < 1e-14);
+    }
 
     // 4. Reverse-mode ArenaTape consistency with Dual<3> to machine precision:
     let guard = TapeScope::guard();
@@ -681,6 +801,159 @@ fn envelope_ad_dual_dual2_and_arena_tape_greeks_match_crn_fd() {
     assert!((adj.gradient(s_var) - delta_ad).abs() < 1e-10);
     assert!((adj.gradient(v_var) - vega_ad).abs() < 1e-10);
     assert!((adj.gradient(r_var) - rho_ad).abs() < 1e-10);
+}
+
+fn terminal_batch(payoffs: &[f64]) -> NonMarkovianPathBatch {
+    NonMarkovianPathBatch {
+        times: vec![0.0, 1.0],
+        states: payoffs.iter().map(|&x| vec![vec![0.0], vec![x]]).collect(),
+        brownian_increments: vec![vec![vec![0.0]]; payoffs.len()],
+        antithetic: true,
+    }
+}
+
+#[test]
+fn signature_stopping_weights_every_evaluation_path_once() {
+    let train = terminal_batch(&[0.0, 1.0, 2.0, 3.0]);
+    let primal = SignaturePrimalConfig {
+        allow_exercise_at_zero: false,
+        ..Default::default()
+    };
+    let dual = SignatureDualConfig {
+        allow_exercise_at_zero: false,
+        ..Default::default()
+    };
+    for (values, mean, se) in [
+        (&[1.0, 3.0, 8.0][..], 4.0, (88.5_f64 / 9.0).sqrt()),
+        (&[1.0, 3.0, 5.0, 7.0, 9.0], 5.0, (73.0_f64 / 25.0).sqrt()),
+        (&[1e308, 1e308], 1e308, 0.0),
+    ] {
+        let report = solve_signature_primal_dual_bounds(
+            &train,
+            &terminal_batch(values),
+            &primal,
+            &dual,
+            |_, _, x| x[0],
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                report.lower_bound,
+                report.upper_bound,
+                report.point_estimate
+            ),
+            (mean, mean, mean)
+        );
+        assert_eq!(report.duality_gap, 0.0);
+        assert!((report.lower_se - se).abs() < 1e-14);
+        assert_eq!(report.lower_se, report.upper_se);
+    }
+}
+
+#[test]
+fn one_in_the_money_path_fits_a_constant_instead_of_skipping_exercise() {
+    let mut batch = terminal_batch(&[0.0; 4]);
+    batch.times.insert(1, 0.5);
+    for (p, path) in batch.states.iter_mut().enumerate() {
+        path.insert(1, vec![if p == 0 { 10.0 } else { 0.0 }]);
+        batch.brownian_increments[p].push(vec![0.0]);
+    }
+    let report = solve_signature_primal_stopping(
+        &batch,
+        &batch,
+        &SignaturePrimalConfig::default(),
+        |_, _, x| x[0],
+    )
+    .unwrap();
+    assert_eq!(report.lower_bound, 2.5);
+    assert_eq!(report.eval_stopping_steps, [1, 2, 2, 2]);
+}
+
+#[test]
+fn signature_reports_preserve_units_and_reject_incompatible_bounds() {
+    let mut paths = terminal_batch(&[1.0, 3.0, 1.0, 3.0]);
+    let mut primal = SignaturePrimalConfig::default();
+    let mut dual = SignatureDualConfig::default();
+    let tied = solve_signature_dual_stopping(&paths, &paths, &dual, |_, _, _| 1.0).unwrap();
+    assert_eq!(
+        tied.train_smooth_objective,
+        1.0 + dual.lse_temperatures.last().unwrap() * 2.0_f64.ln()
+    );
+    for (p, noise) in paths.brownian_increments.iter_mut().enumerate() {
+        noise[0][0] = if p % 2 == 0 { -1.0 } else { 1.0 };
+    }
+    let solve = |p: &_, d: &_, scale| {
+        solve_signature_primal_dual_bounds(&paths, &paths, p, d, |_, _, x| x[0] * scale)
+    };
+    let unit = solve(&primal, &dual, 1.0).unwrap();
+    let scale = 1e160;
+    let large = solve(&primal, &dual, scale).unwrap();
+    assert_eq!(large.lower_bound / scale, unit.lower_bound);
+    assert!((large.upper_bound / scale - unit.upper_bound).abs() < 1e-12);
+    assert!((large.dual.weights[0] / scale - unit.dual.weights[0]).abs() < 1e-12);
+    assert!(large.dual.train_smooth_objective.is_finite());
+    let mut large_noise = paths.clone();
+    for noise in &mut large_noise.brownian_increments {
+        noise[0][0] = 1e308;
+    }
+    let diagnostics =
+        solve_signature_dual_stopping(&paths, &large_noise, &dual, |_, _, x| x[0]).unwrap();
+    for value in [
+        diagnostics.max_martingale_drift_abs,
+        diagnostics.max_martingale_mean_abs,
+    ] {
+        assert!((value / 1e308 - unit.dual.weights[0].abs()).abs() < 1e-12);
+    }
+    dual.allow_exercise_at_zero = false;
+    assert!(solve(&primal, &dual, 1.0).is_err());
+    primal.allow_exercise_at_zero = false;
+    dual.discount_rate = -800.0;
+    assert!(solve(&primal, &dual, 1.0).is_err());
+    primal.discount_rate = -800.0;
+    assert!(solve(&primal, &dual, 1.0).is_err());
+}
+
+#[test]
+fn signature_grids_preserve_short_intervals_and_reject_invalid_trajectories() {
+    let aug = |times: &[f64], last| {
+        augment_trajectory(
+            times,
+            &[vec![1.0], vec![last]],
+            &[0.0; 2],
+            StateAugmentationMode::TimeState,
+        )
+    };
+    assert_eq!(aug(&[0.0, 1e-16], 1.0).unwrap()[1][0], 1.0);
+    assert!(aug(&[1.0, 0.0], 1.0).is_err());
+    assert!(aug(&[0.0, 1.0], f64::NAN).is_err());
+    let short = simulate_fbm_cholesky(0.5, 1, 1e-16, 1, false, 1).unwrap();
+    assert_eq!(short.states[0][1], short.brownian_increments[0][0]);
+    assert!(simulate_gbm_batch(100.0, 0.2, 0.0, 0.0, 2, f64::from_bits(1), 1, false, 1).is_err());
+    assert!(simulate_gbm_batch(100.0, 0.2, 800.0, 0.0, 1, 1.0, 1, false, 1).is_err());
+    assert!(simulate_rough_bergomi(100.0, 0.1, 0.0, 0.0, 0.5, 800.0, 1, 1.0, 1, false, 1).is_err());
+}
+
+#[test]
+fn path_simulation_rejects_unrepresentable_sizes_before_allocating() {
+    for (steps, paths) in [(usize::MAX, 1), (1, usize::MAX)] {
+        assert!(simulate_gbm_batch(100.0, 0.2, 0.0, 0.0, steps, 1.0, paths, false, 1).is_err());
+        assert!(simulate_fbm_cholesky(0.5, steps, 1.0, paths, false, 1).is_err());
+        assert!(
+            simulate_rough_bergomi(100.0, 0.1, 0.0, 0.0, 0.5, 0.0, steps, 1.0, paths, false, 1)
+                .is_err()
+        );
+    }
+    let too_large = (isize::MAX as usize / size_of::<f64>()).isqrt() + 1;
+    for steps in [usize::MAX, too_large.div_ceil(2)] {
+        assert!(matches!(
+            simulate_rough_bergomi(100.0, 0.04, 1.5, -0.5, 0.1, 0.05, steps, 1.0, 2, false, 1),
+            Err(SignatureStoppingError::InvalidInput(_))
+        ));
+    }
+    assert!(matches!(
+        simulate_fbm_cholesky(0.5, too_large, 1.0, 2, false, 1),
+        Err(SignatureStoppingError::InvalidInput(_))
+    ));
 }
 
 #[test]

@@ -9,8 +9,8 @@ use crate::afv::{
 use crate::analytics::parity_report;
 use crate::contract::CorporateAction;
 use crate::diagnostics::{DiagnosticsRequest, ModelDiagnostics};
-use crate::errors::{CbMarketError, CbPricingError};
-use crate::events::EventKind;
+use crate::errors::{CbDataError, CbMarketError, CbPricingError};
+use crate::events::{EventKind, ResolvedEvent, ResolvedEventBook};
 use crate::hybrid_amc::{price_hybrid_amc_cb, price_lsmc_cb_with_slv};
 use crate::lattice::{price_tf_lattice, price_willow_tree_cb};
 use crate::lsmc::{LsmcConfig, price_lsmc_cb};
@@ -1160,8 +1160,7 @@ pub(crate) fn rolled_price_with(
         days,
         &crate::pide::DeliveryClauseConfig::default(),
     )?;
-    let shifted =
-        shift_contract_with_reference(contract, days, Some(market.effective_spot()), false)?;
+    let shifted = roll_lifecycle(contract, days, Some(market.effective_spot()), false)?.contract;
     if claims_settled(&shifted) {
         return Ok(0.0);
     }
@@ -1169,22 +1168,30 @@ pub(crate) fn rolled_price_with(
     price(&shifted, &rolled)
 }
 
+fn closed_lifecycle(contract: &ResolvedConvertibleBond) -> bool {
+    contract.state.has_no_principal()
+        && contract.event_grid.dates.is_empty()
+        && contract.payment_dates.is_empty()
+}
+
 pub(super) fn claims_settled(contract: &ResolvedConvertibleBond) -> bool {
-    contract.valuation_date >= contract.spec.spec.maturity_date
-        && !contract
-            .event_book
-            .events
-            .iter()
-            .any(|e| e.date > contract.valuation_date)
-        && !contract
-            .payment_dates
-            .iter()
-            .any(|d| *d > contract.valuation_date)
+    closed_lifecycle(contract)
+        || (contract.valuation_date >= contract.spec.spec.maturity_date
+            && !contract
+                .event_book
+                .events
+                .iter()
+                .any(|e| e.date > contract.valuation_date)
+            && !contract
+                .payment_dates
+                .iter()
+                .any(|d| *d > contract.valuation_date))
 }
 
 /// Ex-claim lifecycle state and separately paid contractual cash.
 pub struct CbLifecycleRoll {
     pub contract: ResolvedConvertibleBond,
+    /// Bond cash through the roll date. Conversion delivery is a separate claim.
     pub paid_cash: f64,
 }
 pub fn try_roll_cb_lifecycle(
@@ -1192,12 +1199,9 @@ pub fn try_roll_cb_lifecycle(
     shift_days: i32,
     cum_action_spot: Option<f64>,
 ) -> Result<CbLifecycleRoll, CbPricingError> {
-    let rolled = shift_contract_with_reference(contract, shift_days, cum_action_spot, true)?;
-    Ok(CbLifecycleRoll {
-        paid_cash: lifecycle_paid_cash(contract, rolled.valuation_date),
-        contract: rolled,
-    })
+    roll_lifecycle(contract, shift_days, cum_action_spot, true)
 }
+
 /// Replay a complete supplied observation/action history rather than stale aggregate flags.
 pub fn try_roll_cb_lifecycle_with_history(
     contract: &ResolvedConvertibleBond,
@@ -1209,160 +1213,304 @@ pub fn try_roll_cb_lifecycle_with_history(
             "backward lifecycle roll".into(),
         ));
     }
+    let actions = lifecycle_history_actions(contract, valuation_date, history.corporate_actions)?;
     let rolled = resolve_contract(
         contract.spec.clone(),
         &contract.calendar,
         valuation_date,
-        Some(history),
+        Some(&crate::state::CbHistoricalState {
+            corporate_actions: &actions,
+            ..history.clone()
+        }),
     )?;
+    finish_lifecycle_roll(contract, rolled, lifecycle_cutoff(contract, valuation_date))
+}
+
+fn lifecycle_history_actions(
+    contract: &ResolvedConvertibleBond,
+    date: Date,
+    supplied: &[CorporateAction],
+) -> Result<Vec<CorporateAction>, CbPricingError> {
+    let mut scheduled = contract.principal_history();
+    scheduled.extend(
+        contract
+            .event_book
+            .events
+            .iter()
+            .filter(|e| contract.valuation_date < e.date && e.date <= date)
+            .filter_map(|e| contract.partial_redemption(e)),
+    );
+    let payment = |d| {
+        contract
+            .calendar
+            .adjust(d, BusinessDayConvention::Following)
+    };
+    let same_payment =
+        |a, b| a == b || matches!((payment(a), payment(b)), (Ok(left), Ok(right)) if left == right);
+    let elapsed = contract.spec.spec.issue_date..=date.min(contract.spec.spec.maturity_date);
+    let mut actions = Vec::with_capacity(supplied.len() + scheduled.len());
+    for action in supplied {
+        if let CorporateAction::PartialRedemption { fraction, .. } = action
+            && elapsed.contains(&action.date())
+            && action.validate().is_ok()
+            && let Some((_, expected)) = scheduled.iter().find(|(known, _)| {
+                known.source_id() == action.source_id() && same_payment(known.date(), action.date())
+            })
+        {
+            if fraction != expected {
+                return Err(CbDataError::ConflictingObservation {
+                    date: action.date(),
+                }
+                .into());
+            }
+            continue;
+        }
+        actions.push(action.clone());
+    }
+    // Historical replay builds a live state. The cash ledger handles a scheduled
+    // full repayment as a terminal event, after validating any matching record.
+    actions.extend(
+        scheduled
+            .into_iter()
+            .filter(|(_, fraction)| *fraction < 1.0)
+            .map(|(action, _)| action.clone()),
+    );
+    Ok(actions)
+}
+
+fn finish_lifecycle_roll(
+    original: &ResolvedConvertibleBond,
+    mut rolled: ResolvedConvertibleBond,
+    cutoff: Option<&ResolvedEvent>,
+) -> Result<CbLifecycleRoll, CbPricingError> {
+    if closed_lifecycle(original) {
+        let mut contract = original.clone();
+        contract.valuation_date = rolled.valuation_date;
+        return Ok(CbLifecycleRoll {
+            contract,
+            paid_cash: 0.0,
+        });
+    }
+    let paid_cash = lifecycle_paid_cash(original, &rolled, cutoff)?;
+    let closed = rolled.valuation_date > original.valuation_date
+        && (cutoff.is_some() || claims_settled(&rolled));
+    if closed {
+        let last = cutoff.map_or(rolled.valuation_date, |e| e.date);
+        rolled.state.outstanding_principal = 0.0;
+        rolled.state.conversion_ratio = 0.0;
+        rolled.state.principal_schedule.clear();
+        rolled.event_book.events.retain(|e| e.date <= last);
+        rolled
+            .exercise_schedules
+            .retain(|s| s.settlement_date <= last);
+        rolled.coupons.retain(|c| c.payment_date <= last);
+        rolled.future_exchange_dates.clear();
+        rolled.payment_dates.clear();
+        rolled.payment_times.clear();
+        rolled.coupon_amounts.clear();
+        rolled.outstanding_principal.clear();
+        rolled.conversion_available.clear();
+        rolled.event_indices.clear();
+        rolled.event_grid.dates.clear();
+        rolled.event_grid.times.clear();
+        rolled.event_grid.indices.clear();
+    }
+    // Keep settled amortization as exact history. Cash already paid by the roll
+    // must not enter the next valuation's opening cashflows a second time.
+    let mut changed = closed;
+    for event in &mut rolled.event_book.events {
+        if event.date < original.valuation_date || event.date > rolled.valuation_date {
+            continue;
+        }
+        if event.date == original.valuation_date {
+            // Same-session history replay rebuilds coupon amounts from the spec.
+            if event.date != rolled.valuation_date
+                || !matches!(event.kind, EventKind::Coupon | EventKind::Redemption)
+                || !original.events_on(event.date).iter().any(|e| {
+                    e.kind == event.kind && e.source_id == event.source_id && e.cash_amount == 0.0
+                })
+            {
+                continue;
+            }
+        } else if matches!(event.kind, EventKind::Redemption)
+            && let Some((action, _)) = original.partial_redemption(event)
+        {
+            event.kind = EventKind::CorporateAction(action.clone());
+        } else if event.date != rolled.valuation_date
+            || !matches!(
+                event.kind,
+                EventKind::Coupon | EventKind::Redemption | EventKind::Default
+            )
+        {
+            continue;
+        }
+        event.cash_amount = 0.0;
+        changed = true;
+    }
+    if changed {
+        rolled.event_book = ResolvedEventBook::new(
+            std::mem::take(&mut rolled.event_book.events),
+            rolled.event_book.conflict_policy.clone(),
+        )?;
+        rolled.state.event_version = rolled.event_book.version.clone();
+    }
     Ok(CbLifecycleRoll {
-        paid_cash: lifecycle_paid_cash_with_history(contract, valuation_date, history)?,
         contract: rolled,
+        paid_cash,
     })
 }
-fn lifecycle_paid_cash(contract: &ResolvedConvertibleBond, date: Date) -> f64 {
+
+fn lifecycle_cutoff(contract: &ResolvedConvertibleBond, date: Date) -> Option<&ResolvedEvent> {
+    // On the same session default controls coupon recovery. A full repayment
+    // leaves no principal to deliver in a later mandatory conversion.
     contract
         .event_book
         .events
         .iter()
-        .filter(|e| {
-            e.date > contract.valuation_date
-                && e.date <= date
-                && matches!(
-                    e.kind,
-                    EventKind::Coupon | EventKind::Redemption | EventKind::Default
-                )
+        .take_while(|e| e.date <= date)
+        .filter_map(|e| match e.kind {
+            EventKind::Default => Some((e, 0)),
+            EventKind::Redemption if contract.partial_redemption_fraction(e) == Some(1.0) => {
+                Some((e, 1))
+            }
+            EventKind::MandatoryConversion => Some((e, 2)),
+            _ => None,
         })
-        .map(|e| e.cash_amount)
-        .sum()
+        .min_by_key(|(e, priority)| (e.date, *priority))
+        .map(|(e, _)| e)
 }
 
-/// Deterministic cash ledger for a historical replay.  A partial redemption
-/// supplied only through `CbHistoricalState` is intentionally lowered by the
-/// resolver as a zero-cash corporate-action event (the principal is already
-/// reduced at the new valuation).  Add that missing cash leg here while
-/// retaining the event-book coupon/redemption/default legs.
-fn lifecycle_paid_cash_with_history(
+fn lifecycle_paid_cash(
     contract: &ResolvedConvertibleBond,
-    date: Date,
-    history: &crate::state::CbHistoricalState<'_>,
+    rolled: &ResolvedConvertibleBond,
+    cutoff: Option<&ResolvedEvent>,
 ) -> Result<f64, CbPricingError> {
-    if date < contract.valuation_date {
-        return Err(CbPricingError::InvalidRequest(
-            "backward lifecycle cash ledger".into(),
-        ));
+    let events = &contract.event_book.events;
+    let date = rolled.valuation_date;
+    let replayed = &rolled.event_book.events;
+    let through = cutoff.map_or(date, |e| e.date);
+    let mandatory = cutoff.is_some_and(|e| matches!(e.kind, EventKind::MandatoryConversion));
+    if mandatory && date > contract.valuation_date {
+        let lag = contract.effective_conversion_settlement_lag()?;
+        if lag > 0 && contract.calendar.advance_business_days(through, lag)? > date {
+            return Err(CbPricingError::UnsupportedClause(
+                "pending mandatory conversion requires an explicit frozen delivery".into(),
+            ));
+        }
     }
-    let mut actions: Vec<&CorporateAction> = contract
-        .spec
-        .spec
-        .corporate_actions
+    if through <= contract.valuation_date {
+        return Ok(0.0);
+    }
+    let in_window = |d| contract.valuation_date < d && d <= through;
+    let principal = |d: Date| {
+        contract.outstanding_principal_after_events_at((d - contract.valuation_date) as f64 / 365.0)
+    };
+
+    // Replay records past partials in date/source order with zero cash. Only
+    // those missing from the original schedule reduce its payments further.
+    let mut paid = 0.0;
+    let mut remaining = 1.0;
+    let mut additional = Vec::new();
+    // A non-trading roll can sit between an effective date and its payment.
+    // The preceding session only narrows the search. Check each payment below.
+    let last_session = contract
+        .calendar
+        .adjust(contract.valuation_date, BusinessDayConvention::Preceding)
+        .ok();
+    for event in replayed
         .iter()
-        .chain(history.corporate_actions.iter())
-        .filter(|action| {
-            matches!(action, CorporateAction::PartialRedemption { .. })
-                && action.date() > contract.valuation_date
-                && action.date() <= date
-        })
-        .collect();
-    actions.sort_by(|left, right| {
-        left.date()
-            .cmp(&right.date())
-            .then(left.canonical_rank().cmp(&right.canonical_rank()))
-            .then(left.source_id().cmp(right.source_id()))
-    });
-    let mut paid = contract
-        .event_book
-        .events
-        .iter()
-        .filter(|event| {
-            event.date > contract.valuation_date
-                && event.date <= date
-                && matches!(
-                    event.kind,
-                    EventKind::Coupon | EventKind::Redemption | EventKind::Default
+        .filter(|e| e.date <= through && last_session.is_none_or(|d| d < e.date))
+    {
+        if let EventKind::CorporateAction(CorporateAction::PartialRedemption { fraction, .. }) =
+            &event.kind
+        {
+            let payment = contract
+                .calendar
+                .adjust(event.date, BusinessDayConvention::Following)?;
+            if in_window(payment)
+                && !contract.events_on(payment).iter().any(|e| {
+                    e.source_id == event.source_id
+                        && contract.partial_redemption_fraction(e).is_some()
+                })
+            {
+                paid += principal(payment) * remaining * *fraction;
+                remaining *= 1.0 - *fraction;
+                additional.push((payment, remaining));
+            }
+        }
+    }
+    let before = |d| {
+        let n = additional.partition_point(|(date, _)| *date < d);
+        additional[..n].last().map_or(1.0, |&(_, factor)| factor)
+    };
+    for e in events.iter().filter(|e| in_window(e.date)) {
+        let scale = before(e.date);
+        paid += match e.kind {
+            EventKind::Redemption if contract.partial_redemption_fraction(e).is_some() => {
+                e.cash_amount * scale
+            }
+            EventKind::Redemption if cutoff.is_some() && e.date == through => 0.0,
+            EventKind::Coupon
+                if cutoff.is_some_and(|end| matches!(end.kind, EventKind::Default))
+                    && e.date == through =>
+            {
+                0.0
+            }
+            EventKind::Redemption if !additional.is_empty() => {
+                crate::resolve::maturity_redemption_cash(
+                    &contract.spec.spec,
+                    &contract.coupons,
+                    principal(e.date) * remaining,
+                    before,
                 )
-        })
-        .filter(|event| {
-            // Partial-redemption event cash is recomputed below against the
-            // merged principal ledger.  Other redemption events (notably final
-            // maturity redemption) retain their resolved cash amount.
-            !actions.iter().any(|action| {
-                let CorporateAction::PartialRedemption { source_id, .. } = action else {
-                    return false;
-                };
-                let adjusted = contract
-                    .calendar
-                    .adjust(action.date(), BusinessDayConvention::Following)
-                    .ok();
-                event.source_id == *source_id
-                    && (event.date == action.date() || adjusted.is_some_and(|d| event.date == d))
-                    && matches!(event.kind, EventKind::Redemption)
-            })
-        })
-        .map(|event| event.cash_amount)
-        .sum::<f64>();
+            }
+            EventKind::Coupon | EventKind::Redemption => e.cash_amount * scale,
+            EventKind::Default if scale > 0.0 => {
+                // Recovery is post-amortization, but a contractual coupon is earned before it.
+                let recovery = e.cash_amount * (remaining / scale);
+                crate::resolve::default_recovery_with_coupon(contract, through, recovery) * scale
+            }
+            _ => 0.0,
+        };
+    }
     if !paid.is_finite() {
         return Err(CbPricingError::InvalidRequest(
             "nonfinite lifecycle cash ledger".into(),
         ));
     }
-    let mut seen = std::collections::BTreeSet::new();
-    let mut principal = contract.state.outstanding_principal;
-    for action in actions {
-        let CorporateAction::PartialRedemption {
-            fraction,
-            source_id,
-            ..
-        } = action
-        else {
-            continue;
-        };
-        if !fraction.is_finite() || *fraction <= 0.0 || *fraction > 1.0 {
-            return Err(CbPricingError::InvalidRequest(
-                "invalid partial-redemption fraction in history".into(),
-            ));
-        }
-        if !seen.insert((source_id.clone(), action.date())) {
-            continue;
-        }
-        paid += principal * *fraction;
-        if !paid.is_finite() {
-            return Err(CbPricingError::InvalidRequest(
-                "nonfinite lifecycle cash ledger".into(),
-            ));
-        }
-        principal *= 1.0 - *fraction;
-        if !principal.is_finite() || principal < 0.0 {
-            return Err(CbPricingError::InvalidRequest(
-                "invalid lifecycle principal ledger".into(),
-            ));
-        }
-    }
     Ok(paid)
 }
-pub(super) fn shift_contract_with_reference(
+
+// Projected risk can freeze triggers. Settlement and cash still follow the same ledger.
+pub(super) fn roll_lifecycle(
     contract: &ResolvedConvertibleBond,
     shift_days: i32,
     mut cum_action_spot: Option<f64>,
     require_observation_history: bool,
-) -> Result<ResolvedConvertibleBond, CbPricingError> {
+) -> Result<CbLifecycleRoll, CbPricingError> {
     if shift_days < 0 {
         return Err(CbPricingError::InvalidRequest(
             "backward lifecycle roll requires history".into(),
         ));
     }
-    let target = contract.valuation_date.add_days(shift_days);
+    if shift_days == 0 {
+        return Ok(CbLifecycleRoll {
+            contract: contract.clone(),
+            paid_cash: 0.0,
+        });
+    }
+    let valuation_date = contract.valuation_date.add_days(shift_days);
+    let cutoff = lifecycle_cutoff(contract, valuation_date);
+    let through = cutoff.map_or(valuation_date, |e| e.date.max(contract.valuation_date));
     let clauses = &contract.spec.spec;
     if require_observation_history
-        && shift_days > 0
         && (clauses.issuer_calls.iter().any(|c| c.trigger.is_some())
             || clauses.holder_puts.iter().any(|p| p.trigger.is_some())
             || clauses.resets.iter().any(|r| r.trigger.is_some()))
-        && contract.future_exchange_dates.iter().any(|d| *d <= target)
+        && contract.future_exchange_dates.iter().any(|d| *d <= through)
     {
         return Err(CbPricingError::UnsupportedClause("rolling lifecycle horizon requires observations/elections; use supplied historical replay".into()));
     }
-    let valuation_date = contract.valuation_date.add_days(shift_days);
     let event_indices = contract
         .event_indices
         .iter()
@@ -1408,73 +1556,38 @@ pub(super) fn shift_contract_with_reference(
         .event_book
         .events
         .iter()
-        .filter(|event| event.date > contract.valuation_date && event.date <= valuation_date)
+        .filter(|event| event.date > contract.valuation_date && event.date <= through)
     {
-        match &event.kind {
-            EventKind::CorporateAction(action) => match action {
-                CorporateAction::PartialRedemption { fraction, .. } => {
-                    shifted_state.outstanding_principal *= (1.0 - fraction).max(0.0);
-                    shifted_state.conversion_ratio *= (1.0 - fraction).max(0.0);
-                }
-                _ => {
-                    crate::state::try_apply_corporate_action_to_terms(
-                        &contract.spec,
-                        &mut shifted_state.conversion_price,
-                        &mut shifted_state.conversion_ratio,
-                        action,
-                        cum_action_spot,
-                    )
-                    .map_err(|e| CbPricingError::InvalidRequest(e.to_string()))?;
-                    cum_action_spot = cum_action_spot
-                        .map(|spot| crate::resolve::corporate_action_spot(spot, action));
-                }
-            },
-            EventKind::Dividend => {
-                if let Some(action) = contract
-                    .spec
-                    .spec
-                    .corporate_actions
-                    .iter()
-                    .find(|action| action.source_id() == event.source_id)
-                {
-                    crate::state::try_apply_corporate_action_to_terms(
-                        &contract.spec,
-                        &mut shifted_state.conversion_price,
-                        &mut shifted_state.conversion_ratio,
-                        action,
-                        cum_action_spot,
-                    )
-                    .map_err(|e| CbPricingError::InvalidRequest(e.to_string()))?;
-                    cum_action_spot = cum_action_spot
-                        .map(|spot| crate::resolve::corporate_action_spot(spot, action));
-                }
-            }
-            EventKind::Redemption => {
-                if let Some(CorporateAction::PartialRedemption { fraction, .. }) = contract
-                    .spec
-                    .spec
-                    .corporate_actions
-                    .iter()
-                    .find(|action| action.source_id() == event.source_id)
-                {
-                    shifted_state.outstanding_principal *= (1.0 - fraction).max(0.0);
-                    shifted_state.conversion_ratio *= (1.0 - fraction).max(0.0);
-                }
-            }
-            EventKind::Reset { price, trigger, .. } if trigger.is_none() => {
-                let new_price = shifted_state.conversion_price.min(*price).max(1e-12);
-                shifted_state.conversion_ratio *= shifted_state.conversion_price / new_price;
-                shifted_state.conversion_price = new_price;
-            }
-            _ => {}
+        if let Some(fraction) = contract.partial_redemption_fraction(event) {
+            shifted_state.outstanding_principal *= (1.0 - fraction).max(0.0);
+            shifted_state.conversion_ratio *= (1.0 - fraction).max(0.0);
+        } else if let Some(action) = crate::resolve::resolved_action(event) {
+            crate::state::try_apply_corporate_action_to_terms(
+                &contract.spec,
+                &mut shifted_state.conversion_price,
+                &mut shifted_state.conversion_ratio,
+                &action,
+                cum_action_spot,
+            )
+            .map_err(|e| CbPricingError::InvalidRequest(e.to_string()))?;
+            cum_action_spot =
+                cum_action_spot.map(|spot| crate::resolve::corporate_action_spot(spot, &action));
+        } else if let EventKind::Reset { price, trigger, .. } = event.kind
+            && (trigger.is_none()
+                || (!require_observation_history
+                    && crate::resolve::frozen_clause_active(contract, event)?))
+        {
+            let new_price = shifted_state.conversion_price.min(price).max(1e-12);
+            shifted_state.conversion_ratio *= shifted_state.conversion_price / new_price;
+            shifted_state.conversion_price = new_price;
         }
     }
     shifted_state.in_call_waiver = contract.spec.spec.issuer_calls.iter().any(|call| {
         call.call_waivers
             .iter()
-            .any(|window| valuation_date >= window.start_date && valuation_date <= window.end_date)
+            .any(|window| through >= window.start_date && through <= window.end_date)
     });
-    Ok(ResolvedConvertibleBond {
+    let rolled = ResolvedConvertibleBond {
         spec: contract.spec.clone(),
         calendar: contract.calendar.clone(),
         valuation_date,
@@ -1501,7 +1614,8 @@ pub(super) fn shift_contract_with_reference(
         state: shifted_state,
         trigger_audit: contract.trigger_audit.clone(),
         capability_status: contract.capability_status.clone(),
-    })
+    };
+    finish_lifecycle_roll(contract, rolled, cutoff)
 }
 
 pub(super) fn shift_market(

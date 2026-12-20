@@ -54,3 +54,6 @@ pub use scenario_and_par_stress::*;
 
 pub mod smrc_and_multistate_npv;
 pub use smrc_and_multistate_npv::*;
+
+pub mod queue_reactive_lob;
+pub use queue_reactive_lob::*;

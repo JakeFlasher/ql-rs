@@ -477,16 +477,7 @@ impl PledgeContext<'_> {
         let principal = e.contract.outstanding_principal_after_events_at(
             (date - e.contract.valuation_date) as f64 / 365.0,
         );
-        let due: f64 = e
-            .contract
-            .events_on(date)
-            .iter()
-            .filter(|e| {
-                matches!(e.kind, EventKind::Coupon)
-                    || matches!(e.kind, EventKind::Redemption) && e.source_id != "redemption"
-            })
-            .map(|e| e.cash_amount)
-            .sum();
+        let due = crate::resolve::common_due_cash(e.contract, e.contract.events_on(date));
         let session =
             date != e.contract.valuation_date && e.contract.calendar.is_business_day(date)?;
         let traded = matches!(

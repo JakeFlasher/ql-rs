@@ -55,6 +55,92 @@ fn weighted_integer_rows_match_expanded_rows() {
         let b = expanded.predict(&[z]).unwrap()[0];
         assert!((a - b).abs() < 1e-10, "{a} != {b}");
     }
+
+    // Multiplying every weight by the same positive factor leaves the fit unchanged.
+    let x = [vec![-2.0], vec![2.0]];
+    let y = [vec![-1.0], vec![1.0]];
+    let reference = RandomFeatureRegressor::fit(&x, &y, None, opts).unwrap();
+    for scale in [5e307, f64::MAX, f64::from_bits(1)] {
+        let scaled = RandomFeatureRegressor::fit(&x, &y, Some(&[scale; 2]), opts).unwrap();
+        assert_eq!(scaled, reference);
+    }
+}
+
+#[test]
+fn weighted_standardization_handles_extreme_feature_units() {
+    let opts = options(9, RandomFeatureActivation::Tanh);
+    let y = [vec![-1.0], vec![1.0]];
+    for magnitude in [1e154, 1e-200] {
+        let x = [vec![-magnitude], vec![magnitude]];
+        for weight in [0.5, 1.0, f64::MAX, f64::from_bits(1)] {
+            let fit = RandomFeatureRegressor::fit(&x, &y, Some(&[weight; 2]), opts).unwrap();
+            assert_eq!(fit.feature_mean[0], 0.0);
+            assert!((fit.feature_std[0] / magnitude - 1.0).abs() < 1e-14);
+        }
+    }
+    let x = [vec![0.0], vec![1e-300]];
+    let tiny = RandomFeatureRegressor::fit(&x, &y, Some(&[f64::from_bits(1); 2]), opts).unwrap();
+    assert_eq!(
+        tiny,
+        RandomFeatureRegressor::fit(&x, &y, None, opts).unwrap()
+    );
+}
+
+#[test]
+fn positive_rows_contribute_even_when_their_weight_ratio_underflows() {
+    let opts = RandomFeatureFitOptions {
+        hidden_units: 1,
+        activation: RandomFeatureActivation::Relu,
+        lambda: 1.0,
+        ..Default::default()
+    };
+    let x = [vec![0.0], vec![1e160]];
+    let y = [vec![0.0], vec![1e164]];
+    let fit = RandomFeatureRegressor::fit(&x, &y, Some(&[1e308, 1e-20]), opts).unwrap();
+    assert!((fit.feature_mean[0] / 1e-168 - 1.0).abs() < 1e-14);
+    assert!((fit.feature_std[0] / 1e-4 - 1.0).abs() < 1e-14);
+    // The second row's weighted activation and target are w and 1.
+    let w = fit.hidden_weights[0][0];
+    assert!(w > 0.0 && fit.hidden_bias[0] < 0.0);
+    assert!((fit.readout[0][1] - w / (1.0 + w * w)).abs() < 1e-14);
+}
+
+#[test]
+fn zero_weight_rows_are_validated_but_do_not_affect_the_fit() {
+    let opts = options(9, RandomFeatureActivation::Sine);
+    let mut x = [vec![0.0], vec![1e-10], vec![1e308]];
+    let y = [vec![1.0], vec![2.0], vec![1e308]];
+    let w = [1.0, 1.0, 0.0];
+    let expected = RandomFeatureRegressor::fit(&x[..2], &y[..2], None, opts).unwrap();
+    assert_eq!(
+        RandomFeatureRegressor::fit(&x, &y, Some(&w), opts).unwrap(),
+        expected
+    );
+    x[2][0] = f64::NAN;
+    assert_eq!(
+        RandomFeatureRegressor::fit(&x, &y, Some(&w), opts),
+        Err(RandomFeatureError::NonFinite)
+    );
+    x[2].clear();
+    assert_eq!(
+        RandomFeatureRegressor::fit(&x, &y, Some(&w), opts),
+        Err(RandomFeatureError::InputDimensionMismatch)
+    );
+}
+
+#[test]
+fn unrepresentable_training_dimensions_are_rejected() {
+    let max_square = (isize::MAX as usize / size_of::<f64>()).isqrt();
+    for hidden_units in [usize::MAX, usize::MAX - 1, max_square] {
+        let opts = RandomFeatureFitOptions {
+            hidden_units,
+            ..Default::default()
+        };
+        assert_eq!(
+            RandomFeatureRegressor::fit(&[vec![1.0]], &[vec![2.0]], None, opts),
+            Err(RandomFeatureError::InvalidDimension)
+        );
+    }
 }
 
 #[test]

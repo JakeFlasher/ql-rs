@@ -566,11 +566,175 @@ impl<T: Real> PiecewiseTimeDependentHestonModel<T> {
         (c1, c2)
     }
 
+    /// Exact first, second, and fourth cumulants `(c1, c2, c4)` of `ln(S_T / S_0)` across the
+    /// piecewise grid via an exact degree-4 backward Riccati `TaylorPoly5` propagation in $w = i u$.
+    /// Smooth at $\kappa = 0$ and $\sigma_v = 0$ across `f64`, `Dual`, `Dual2`, and `TapeVar`.
+    fn log_return_cumulants_c1_c2_c4(&self, rate: T, div: T, expiry: T) -> (T, T, T) {
+        #[derive(Copy, Clone)]
+        struct Poly5<U: Real>([U; 5]);
+        impl<U: Real> Poly5<U> {
+            fn zero() -> Self {
+                Self([U::zero(); 5])
+            }
+            fn constant(c0: U) -> Self {
+                let mut a = [U::zero(); 5];
+                a[0] = c0;
+                Self(a)
+            }
+            fn scale(self, s: U) -> Self {
+                Self(self.0.map(|x| x * s))
+            }
+            fn add(self, r: Self) -> Self {
+                Self(std::array::from_fn(|i| self.0[i] + r.0[i]))
+            }
+            fn sub(self, r: Self) -> Self {
+                Self(std::array::from_fn(|i| self.0[i] - r.0[i]))
+            }
+            fn mul(self, r: Self) -> Self {
+                let mut o = [U::zero(); 5];
+                for i in 0..5 {
+                    let a = self.0[i];
+                    for j in 0..(5 - i) {
+                        o[i + j] += a * r.0[j];
+                    }
+                }
+                Self(o)
+            }
+            fn inv(self) -> Self {
+                let inv0 = U::one() / self.0[0];
+                let mut o = [U::zero(); 5];
+                o[0] = inv0;
+                for m in 1..5 {
+                    let mut acc = U::zero();
+                    for j in 1..=m {
+                        acc += self.0[j] * o[m - j];
+                    }
+                    o[m] = -acc * inv0;
+                }
+                Self(o)
+            }
+            fn sqrt_pos(self) -> Self {
+                let s0 = self.0[0].sqrt();
+                let inv_2s0 = U::from_f64(0.5) / s0;
+                let mut o = [U::zero(); 5];
+                o[0] = s0;
+                for m in 1..5 {
+                    let mut conv = U::zero();
+                    for j in 1..m {
+                        conv += o[j] * o[m - j];
+                    }
+                    o[m] = (self.0[m] - conv) * inv_2s0;
+                }
+                Self(o)
+            }
+            fn exp(self) -> Self {
+                let e0 = self.0[0].exp();
+                let mut o = [U::zero(); 5];
+                o[0] = U::one();
+                for m in 1..5 {
+                    let mut acc = U::zero();
+                    for j in 1..=m {
+                        acc += self.0[j] * o[m - j] * (j as f64);
+                    }
+                    o[m] = acc / (m as f64);
+                }
+                Self(o).scale(e0)
+            }
+            fn ln_one_plus_zero(self) -> Self {
+                let mut o = [U::zero(); 5];
+                for m in 1..5 {
+                    let mut acc = U::zero();
+                    for j in 1..m {
+                        acc += o[j] * self.0[m - j] * (j as f64);
+                    }
+                    o[m] = self.0[m] - acc / (m as f64);
+                }
+                Self(o)
+            }
+        }
+
+        let t = expiry.max_val(T::from_f64(1e-8));
+        let segs = self.active_segments(t);
+        let q = Poly5([
+            T::zero(),
+            T::from_f64(-0.5),
+            T::from_f64(0.5),
+            T::zero(),
+            T::zero(),
+        ]);
+        let mut d_cur = Poly5::<T>::zero();
+        let mut c_cur = Poly5::<T>::zero();
+        let gl16 = gauss_legendre(16);
+
+        for &(begin, end, idx) in segs.iter().rev() {
+            let tau = end - begin;
+            let p = &self.pieces[idx];
+            let xi = Poly5([p.kappa, -p.rho * p.sigma_v, T::zero(), T::zero(), T::zero()]);
+            let sig2 = p.sigma_v * p.sigma_v;
+            let d2 = xi.mul(xi).sub(q.scale(sig2 * 2.0));
+            let d0 = d_cur;
+
+            let eval_zy = |s: T| -> (Poly5<T>, Poly5<T>) {
+                let (c, psi) = if p.kappa.val() * s.val() >= 0.1 {
+                    let d = d2.sqrt_pos();
+                    let e1 = d.sub(xi).scale(s * 0.5).exp();
+                    let e2 = d.add(xi).scale(-s * 0.5).exp();
+                    (e1.add(e2).scale(T::from_f64(0.5)), e1.sub(e2).mul(d.inv()))
+                } else {
+                    let qz = d2.scale(s * s * 0.25);
+                    let mut ch = Poly5::constant(T::one());
+                    let mut sh = Poly5::constant(T::one());
+                    let mut zp = Poly5::constant(T::one());
+                    let mut fact_even = 1.0_f64;
+                    for m in 1..=16 {
+                        zp = zp.mul(qz);
+                        fact_even *= (2 * m - 1) as f64 * (2 * m) as f64;
+                        let fact_odd = fact_even * (2 * m + 1) as f64;
+                        ch = ch.add(zp.scale(T::from_f64(1.0 / fact_even)));
+                        sh = sh.add(zp.scale(T::from_f64(1.0 / fact_odd)));
+                    }
+                    let em = xi.scale(-s * 0.5).exp();
+                    (em.mul(ch), em.mul(sh.scale(s)))
+                };
+                let half_xi_psi = xi.mul(psi).scale(T::from_f64(0.5));
+                let z = c.sub(half_xi_psi).mul(d0).add(q.mul(psi));
+                let y = c.add(half_xi_psi).sub(psi.mul(d0).scale(sig2 * 0.5));
+                (z, y)
+            };
+
+            let (z_tau, y_tau) = eval_zy(tau);
+            let d_next = z_tau.mul(y_tau.inv());
+            let int_d = if p.sigma_v.val().abs() > 1e-3 {
+                let mut y_tilde = y_tau.scale(T::one() / y_tau.0[0]);
+                y_tilde.0[0] = T::zero();
+                y_tilde.ln_one_plus_zero().scale(T::from_f64(-2.0) / sig2)
+            } else {
+                let mut acc = Poly5::zero();
+                for (&node, &weight) in gl16.nodes().iter().zip(gl16.weights().iter()) {
+                    let s = tau * (0.5 * (1.0 + node));
+                    let (z_s, y_s) = eval_zy(s);
+                    acc = acc.add(z_s.mul(y_s.inv()).scale(tau * (0.5 * weight)));
+                }
+                acc
+            };
+
+            c_cur = c_cur.add(int_d.scale(p.kappa * p.theta));
+            d_cur = d_next;
+        }
+
+        let total = c_cur.add(d_cur.scale(self.v0));
+        let c1 = (rate - div) * t + total.0[1];
+        let c2 = total.0[2] * 2.0;
+        let c4 = total.0[4] * 24.0;
+        (c1, c2, c4)
+    }
+
     fn cos_window(&self, rate: T, div: T, expiry: T, l_trunc: f64) -> (T, T) {
-        let (c1, c2) = self.log_return_cumulants_c1_c2(rate, div, expiry);
-        let c4 = (c2 * c2 * 0.25).max_val(T::zero());
+        let (c1, c2, c4) = self.log_return_cumulants_c1_c2_c4(rate, div, expiry);
         let var = c2.max_val(T::from_f64(1e-12));
-        let w = T::from_f64(l_trunc) * (var + c4.sqrt()).sqrt();
+        let c4_proxy = var * var * 0.25;
+        let c4_mag = (c4 * c4 + c4_proxy * c4_proxy).sqrt();
+        let w = T::from_f64(l_trunc) * (var + c4_mag.sqrt()).sqrt();
         (c1 - w, c1 + w)
     }
 }

@@ -1,11 +1,9 @@
-//! Suite 199: certified Basel Endgame pillar-1 interval BnB and workstation
-//! quote snapshot.
-use crate::harness::{ComparisonRow, run_single_sample_row};
+use crate::harness::{ComparisonRow, repeatability};
 
 pub fn benchmark_basel_endgame_pillar1_bnb(scale: usize) -> ComparisonRow {
-    run_single_sample_row(
+    repeatability!(
         "199_basel_endgame_pillar1_bnb",
-        "Certified four-branch Pillar-1 interval BnB and boxed Dual2 winner",
+        "Two-candidate Basel Endgame Pillar 1 capital selection",
         scale,
         1e-10,
         || {

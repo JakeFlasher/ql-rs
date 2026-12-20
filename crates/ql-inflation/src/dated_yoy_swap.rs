@@ -1,6 +1,7 @@
 //! Fixed versus year-on-year inflation swaps with independent accrual and payment schedules.
 use crate::{
-    CpiInterpolation, DatedYoyError, InflationSwapSide, MonthlyCpiIndex, YoyHistory, YoyObservation,
+    CpiInterpolation, DatedCpiError, DatedYoyError, InflationSwapSide, MonthlyCpiIndex, YoyHistory,
+    YoyObservation,
 };
 use ql_ad::{Real, TapeScope};
 use ql_curves::{
@@ -26,6 +27,44 @@ impl YoySwapIndex {
         match self {
             Self::Ratio(i) | Self::Quoted(i) => i,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_coupons<C, E>(
+        &self,
+        schedule: &Schedule,
+        tenor: Period,
+        clock: &DayCounter,
+        payment: SwapPayment<'_>,
+        lag: u32,
+        interpolation: CpiInterpolation,
+        invalid_terms: E,
+        mut build: impl FnMut(Date, Date, DatedYoyCoupon) -> Result<C, E>,
+    ) -> Result<Vec<C>, E>
+    where
+        E: From<TimeError> + From<DatedCashflowError> + From<DatedYoyError> + From<DatedCpiError>,
+    {
+        let refs = schedule.floating_coupon_reference_periods(tenor, schedule.convention)?;
+        let mut coupons = Vec::with_capacity(refs.len());
+        for (w, (a, b)) in schedule.dates().windows(2).zip(refs) {
+            let (start, end) = (w[0], w[1]);
+            let payment_date = payment.pay(end)?;
+            let accrual_fraction = clock.year_fraction(start, end, Some(a), Some(b));
+            if payment_date <= start || !accrual_fraction.is_finite() || accrual_fraction <= 0. {
+                return Err(invalid_terms);
+            }
+            let observation = YoyObservation::resolve(end, lag, interpolation)?;
+            if observation.latest_month() > self.cpi_index().availability_month(payment_date)? {
+                return Err(invalid_terms);
+            }
+            let coupon = DatedYoyCoupon {
+                payment_date,
+                accrual_fraction,
+                observation,
+            };
+            coupons.push(build(start, end, coupon)?);
+        }
+        Ok(coupons)
     }
 }
 pub struct DatedYoySwapTerms<'a> {
@@ -53,6 +92,11 @@ pub enum DatedYoySwapError {
     Discount(#[from] DatedCashflowError),
     #[error(transparent)]
     Calendar(#[from] TimeError),
+}
+impl From<DatedCpiError> for DatedYoySwapError {
+    fn from(error: DatedCpiError) -> Self {
+        Self::Observation(error.into())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,24 +136,16 @@ impl DatedYoySwap {
         let fixed = t
             .fixed_payment
             .fixed_periods(fixed, t.fixed_tenor, &t.fixed_clock)?;
-        let refs = yoy.floating_coupon_reference_periods(t.yoy_tenor, yoy.convention)?;
-        let mut flows = Vec::with_capacity(refs.len());
-        for (w, (a, b)) in yoy.dates().windows(2).zip(refs) {
-            let pay = t.yoy_payment.pay(w[1])?;
-            let tau = t.yoy_clock.year_fraction(w[0], w[1], Some(a), Some(b));
-            if pay <= w[0] || !tau.is_finite() || tau <= 0. {
-                return Err(DatedYoySwapError::InvalidTerms);
-            }
-            flows.push(DatedYoyCoupon {
-                payment_date: pay,
-                accrual_fraction: tau,
-                observation: YoyObservation::resolve(
-                    w[1],
-                    t.observation_lag_months,
-                    t.interpolation,
-                )?,
-            });
-        }
+        let flows = t.index.resolve_coupons(
+            yoy,
+            t.yoy_tenor,
+            &t.yoy_clock,
+            t.yoy_payment,
+            t.observation_lag_months,
+            t.interpolation,
+            DatedYoySwapError::InvalidTerms,
+            |_, _, coupon| Ok(coupon),
+        )?;
         Ok(Self {
             interpolation: t.interpolation,
             side: t.side,

@@ -284,7 +284,7 @@ impl SsaCompiler {
         let mut c = CompileState {
             instructions: Vec::new(),
             memo: HashMap::new(),
-            next: 0,
+            limit: self.max_registers.min(u16::MAX as usize),
             num_assets: 0,
             num_vars: 0,
             fixing_count: 0,
@@ -293,16 +293,10 @@ impl SsaCompiler {
         for expr in expressions {
             outputs.push(c.emit(expr, self)?);
         }
-        if c.next > self.max_registers {
-            return Err(ScriptingCompileError::RegisterOverflow {
-                needed: c.next,
-                limit: self.max_registers,
-            });
-        }
         Ok(SsaProgram {
+            registers: c.instructions.len(),
             instructions: c.instructions,
             outputs,
-            registers: c.next,
             num_assets: c.num_assets,
             num_vars: c.num_vars,
             fixing_count: c.fixing_count,
@@ -327,7 +321,7 @@ pub fn compile_multi_asset(
 struct CompileState {
     instructions: Vec<SsaOpcode>,
     memo: HashMap<String, u16>,
-    next: usize,
+    limit: usize,
     num_assets: usize,
     num_vars: usize,
     fixing_count: usize,
@@ -339,10 +333,17 @@ impl CompileState {
         // hash implementation on recursively boxed expressions.
         format!("{e:?}")
     }
-    fn new_reg(&mut self) -> u16 {
-        let r = self.next as u16;
-        self.next += 1;
-        r
+    fn push(&mut self, make: impl FnOnce(u16) -> SsaOpcode) -> Result<u16, ScriptingCompileError> {
+        let next = self.instructions.len();
+        if next >= self.limit {
+            return Err(ScriptingCompileError::RegisterOverflow {
+                needed: next + 1,
+                limit: self.limit,
+            });
+        }
+        let dst = next as u16;
+        self.instructions.push(make(dst));
+        Ok(dst)
     }
     fn emit(
         &mut self,
@@ -353,77 +354,47 @@ impl CompileState {
         if let Some(&r) = self.memo.get(&key) {
             return Ok(r);
         }
-        // Constant folding happens before register allocation.  In
-        // particular, historical fixings are compile-time constants and do
-        // not consume a live SoA register.
+        // Fold a known subtree into one register before emitting its operands.
         if let Some(value) = fold_constant(e, cfg) {
-            if !value.is_finite() {
-                return Err(ScriptingCompileError::NonFinite("constant expression"));
-            }
-            let r = self.new_reg();
-            self.instructions.push(SsaOpcode::Const(value));
+            let r = self.push(|_| SsaOpcode::Const(value))?;
             self.memo.insert(key, r);
             return Ok(r);
         }
         let r = match e {
-            MultiAssetExpr::Const(x) | MultiAssetExpr::Constant(x) => {
-                if !x.is_finite() {
-                    return Err(ScriptingCompileError::NonFinite("constant"));
-                }
-                let r = self.new_reg();
-                self.instructions.push(SsaOpcode::Const(*x));
-                r
+            MultiAssetExpr::Const(_) | MultiAssetExpr::Constant(_) => {
+                return Err(ScriptingCompileError::NonFinite("constant"));
             }
-            MultiAssetExpr::Spot | MultiAssetExpr::Asset(0) => {
+            MultiAssetExpr::Spot => {
                 self.num_assets = self.num_assets.max(1);
-                let r = self.new_reg();
-                self.instructions.push(SsaOpcode::Asset(0));
-                r
+                self.push(|_| SsaOpcode::Asset(0))?
             }
             MultiAssetExpr::Asset(i) => {
-                self.num_assets = self.num_assets.max(i + 1);
-                let r = self.new_reg();
-                self.instructions.push(SsaOpcode::Asset(*i));
-                r
+                self.num_assets = self.num_assets.max(slot_count(*i)?);
+                self.push(|_| SsaOpcode::Asset(*i))?
             }
             MultiAssetExpr::Fixing { asset, fixing } => {
-                self.num_assets = self.num_assets.max(asset + 1);
-                self.fixing_count = self.fixing_count.max(fixing + 1);
-                if let Some(v) = cfg.historical.get(*asset, *fixing) {
-                    let r = self.new_reg();
-                    self.instructions.push(SsaOpcode::Const(v));
-                    r
-                } else {
-                    let r = self.new_reg();
-                    self.instructions.push(SsaOpcode::Fixing {
-                        asset: *asset,
-                        fixing: *fixing,
-                    });
-                    r
+                if cfg.historical.get(*asset, *fixing).is_some() {
+                    // Finite historical fixings have already folded to constants.
+                    return Err(ScriptingCompileError::NonFinite("historical fixing"));
                 }
+                self.num_assets = self.num_assets.max(slot_count(*asset)?);
+                self.fixing_count = self.fixing_count.max(slot_count(*fixing)?);
+                self.push(|_| SsaOpcode::Fixing {
+                    asset: *asset,
+                    fixing: *fixing,
+                })?
             }
             MultiAssetExpr::Historical { asset, time, value } => {
                 if !time.is_finite() || !value.is_finite() {
                     return Err(ScriptingCompileError::NonFinite("historical fixing"));
                 }
-                // Historical (t <= 0) fixings specialize to constants. Future
-                // values are represented as the corresponding asset register.
-                if *time <= 0.0 {
-                    let r = self.new_reg();
-                    self.instructions.push(SsaOpcode::Const(*value));
-                    r
-                } else {
-                    self.num_assets = self.num_assets.max(asset + 1);
-                    let r = self.new_reg();
-                    self.instructions.push(SsaOpcode::Asset(*asset));
-                    r
-                }
+                // Future observations use the live asset.
+                self.num_assets = self.num_assets.max(slot_count(*asset)?);
+                self.push(|_| SsaOpcode::Asset(*asset))?
             }
             MultiAssetExpr::Var(i) => {
-                self.num_vars = self.num_vars.max(i + 1);
-                let r = self.new_reg();
-                self.instructions.push(SsaOpcode::Var(*i));
-                r
+                self.num_vars = self.num_vars.max(slot_count(*i)?);
+                self.push(|_| SsaOpcode::Var(*i))?
             }
             MultiAssetExpr::Add(a, b) => {
                 self.bin(a, b, |dst, a, b| SsaOpcode::Add { dst, a, b }, cfg)?
@@ -448,39 +419,35 @@ impl CompileState {
                 threshold,
                 half_width,
             } => {
-                if !threshold.is_finite() || !half_width.is_finite() || *half_width < 0.0 {
+                if !threshold.is_finite() || !finite_nonnegative(*half_width) {
                     return Err(ScriptingCompileError::InvalidInput(
                         "barrier width/threshold".into(),
                     ));
                 }
                 let x = self.emit(x, cfg)?;
-                let dst = self.new_reg();
-                self.instructions.push(SsaOpcode::SmoothBarrier {
+                self.push(|dst| SsaOpcode::SmoothBarrier {
                     dst,
                     x,
                     threshold: *threshold,
                     half_width: *half_width,
-                });
-                dst
+                })?
             }
             MultiAssetExpr::SmoothStep {
                 x,
                 threshold,
                 half_width,
             } => {
-                if !half_width.is_finite() || *half_width < 0.0 {
+                if !finite_nonnegative(*half_width) {
                     return Err(ScriptingCompileError::InvalidInput("smooth width".into()));
                 }
                 let x = self.emit(x, cfg)?;
                 let th = self.emit(threshold, cfg)?;
-                let dst = self.new_reg();
-                self.instructions.push(SsaOpcode::SmoothStep {
+                self.push(|dst| SsaOpcode::SmoothStep {
                     dst,
                     x,
                     threshold: th,
                     half_width: *half_width,
-                });
-                dst
+                })?
             }
         };
         self.memo.insert(key, r);
@@ -498,16 +465,26 @@ impl CompileState {
     {
         let ra = self.emit(a, cfg)?;
         let rb = self.emit(b, cfg)?;
-        let dst = self.new_reg();
-        self.instructions.push(op(dst, ra, rb));
-        Ok(dst)
+        self.push(|dst| op(dst, ra, rb))
     }
+}
+
+fn slot_count(index: usize) -> Result<usize, ScriptingCompileError> {
+    index
+        .checked_add(1)
+        .ok_or_else(|| ScriptingCompileError::InvalidInput("slot index overflow".into()))
+}
+
+fn finite_nonnegative(x: f64) -> bool {
+    x.is_finite() && x >= 0.0
 }
 
 fn fold_constant(e: &MultiAssetExpr, cfg: &SsaCompiler) -> Option<f64> {
     let value = match e {
         MultiAssetExpr::Const(x) | MultiAssetExpr::Constant(x) => Some(*x),
-        MultiAssetExpr::Historical { time, value, .. } if *time <= 0.0 => Some(*value),
+        MultiAssetExpr::Historical { time, value, .. } if time.is_finite() && *time <= 0.0 => {
+            Some(*value)
+        }
         MultiAssetExpr::Fixing { asset, fixing } => cfg.historical.get(*asset, *fixing),
         MultiAssetExpr::Add(a, b) => Some(fold_constant(a, cfg)? + fold_constant(b, cfg)?),
         MultiAssetExpr::Sub(a, b) => Some(fold_constant(a, cfg)? - fold_constant(b, cfg)?),
@@ -519,7 +496,7 @@ fn fold_constant(e: &MultiAssetExpr, cfg: &SsaCompiler) -> Option<f64> {
             x,
             threshold,
             half_width,
-        } => Some(smooth_barrier(
+        } if threshold.is_finite() && finite_nonnegative(*half_width) => Some(smooth_barrier(
             fold_constant(x, cfg)?,
             *threshold,
             *half_width,
@@ -528,7 +505,7 @@ fn fold_constant(e: &MultiAssetExpr, cfg: &SsaCompiler) -> Option<f64> {
             x,
             threshold,
             half_width,
-        } => Some(smooth_barrier(
+        } if finite_nonnegative(*half_width) => Some(smooth_barrier(
             fold_constant(x, cfg)?,
             fold_constant(threshold, cfg)?,
             *half_width,
@@ -569,58 +546,82 @@ pub(crate) fn smooth_barrier_grad(x: f64, threshold: f64, half_width: f64) -> f6
 
 impl SsaProgram {
     pub fn validate(&self) -> Result<(), ScriptingCompileError> {
+        self.validate_with_continuations(0)
+    }
+
+    fn validate_with_continuations(&self, external: usize) -> Result<(), ScriptingCompileError> {
         if self.registers == 0 || self.outputs.is_empty() {
             return Err(ScriptingCompileError::InvalidInput(
                 "empty SSA program".into(),
             ));
         }
-        if self.instructions.len() > self.registers
-            || self.registers > u16::MAX as usize
-            || self.outputs.iter().any(|&r| r as usize >= self.registers)
-        {
+        if self.instructions.len() > self.registers || self.registers > u16::MAX as usize {
             return Err(ScriptingCompileError::InvalidInput(
-                "register index out of range".into(),
+                "register count out of range".into(),
             ));
         }
-        for op in &self.instructions {
-            match *op {
-                SsaOpcode::Asset(i) if i >= self.num_assets => {
-                    return Err(ScriptingCompileError::InvalidInput(
-                        "asset index out of range".into(),
-                    ));
+        let mut written = vec![false; self.registers];
+        for (pc, op) in self.instructions.iter().enumerate() {
+            let defined = |r: u16| written.get(r as usize) == Some(&true);
+            let (dst, valid) = match *op {
+                SsaOpcode::Const(v) => (pc, v.is_finite()),
+                SsaOpcode::Asset(i) => (pc, i < self.num_assets),
+                SsaOpcode::Var(i) => (pc, i < self.num_vars),
+                SsaOpcode::Fixing { asset, fixing } => {
+                    (pc, asset < self.num_assets && fixing < self.fixing_count)
                 }
-                SsaOpcode::Var(i) if i >= self.num_vars => {
-                    return Err(ScriptingCompileError::InvalidInput(
-                        "variable index out of range".into(),
-                    ));
-                }
-                _ => {}
-            }
-            let refs = match *op {
                 SsaOpcode::Add { dst, a, b }
                 | SsaOpcode::Sub { dst, a, b }
                 | SsaOpcode::Mul { dst, a, b }
                 | SsaOpcode::Div { dst, a, b }
                 | SsaOpcode::Max { dst, a, b }
-                | SsaOpcode::Min { dst, a, b } => vec![dst, a, b],
-                SsaOpcode::SmoothBarrier { dst, x, .. } => vec![dst, x],
+                | SsaOpcode::Min { dst, a, b } => (dst as usize, defined(a) && defined(b)),
+                SsaOpcode::SmoothBarrier {
+                    dst,
+                    x,
+                    threshold,
+                    half_width,
+                } => (
+                    dst as usize,
+                    defined(x) && threshold.is_finite() && finite_nonnegative(half_width),
+                ),
                 SsaOpcode::SmoothStep {
-                    dst, x, threshold, ..
-                } => vec![dst, x, threshold],
-                SsaOpcode::Continuation { dst, .. } => vec![dst],
+                    dst,
+                    x,
+                    threshold,
+                    half_width,
+                } => (
+                    dst as usize,
+                    defined(x) && defined(threshold) && finite_nonnegative(half_width),
+                ),
+                SsaOpcode::Continuation { dst, .. } => (dst as usize, true),
                 SsaOpcode::Exercise {
                     dst,
                     intrinsic,
                     continuation,
-                    ..
-                } => vec![dst, intrinsic, continuation],
-                _ => vec![],
+                    half_width,
+                } => (
+                    dst as usize,
+                    defined(intrinsic)
+                        && (defined(continuation) || (continuation as usize) < external)
+                        && finite_nonnegative(half_width),
+                ),
             };
-            if refs.iter().any(|&r| r as usize >= self.registers) {
-                return Err(ScriptingCompileError::InvalidInput(
-                    "register index out of range".into(),
-                ));
+            if !valid || dst >= self.registers || written[dst] {
+                return Err(ScriptingCompileError::InvalidInput(format!(
+                    "invalid SSA instruction at pc {pc}"
+                )));
             }
+            written[dst] = true;
+        }
+        if self
+            .outputs
+            .iter()
+            .any(|&r| written.get(r as usize) != Some(&true))
+        {
+            return Err(ScriptingCompileError::InvalidInput(
+                "undefined SSA output".into(),
+            ));
         }
         Ok(())
     }
@@ -643,7 +644,7 @@ impl SsaProgram {
         continuation_vals: Option<&[f64]>,
         fixings: Option<&HistoricalFixings>,
     ) -> Result<Vec<Vec<f64>>, ScriptingCompileError> {
-        self.validate()?;
+        self.validate_with_continuations(continuation_vals.map_or(0, <[f64]>::len))?;
         let n = assets.first().map_or(0, |x| x.len());
         if n == 0 || assets.iter().any(|x| x.len() != n) {
             return Err(ScriptingCompileError::InvalidPath(
@@ -743,36 +744,30 @@ impl SsaProgram {
                         let iv = regs[intrinsic as usize][i];
                         let cv = continuation_vals
                             .and_then(|cont| cont.get(continuation as usize).copied())
-                            .unwrap_or(regs[continuation as usize][i]);
+                            .unwrap_or_else(|| regs[continuation as usize][i]);
                         let w = smooth_barrier(iv - cv, 0.0, half_width);
                         regs[dst as usize][i] = w * iv + (1.0 - w) * cv;
                     }
                 }
             }
         }
-        let out = self
+        if regs.iter().flatten().any(|x| !x.is_finite()) {
+            return Err(ScriptingCompileError::NonFinite("SSA register"));
+        }
+        Ok(self
             .outputs
             .iter()
             .map(|&r| regs[r as usize].clone())
-            .collect::<Vec<_>>();
-        if out.iter().flatten().any(|x| !x.is_finite()) {
-            return Err(ScriptingCompileError::NonFinite("SSA output"));
-        }
-        Ok(out)
+            .collect())
     }
 
-    /// Evaluate at most eight paths at a time using the same lane order as the
-    /// scalar evaluator. The final partial block is masked by `lane_count`.
+    /// Compatibility entry point preserving the lane order of [`Self::eval_soa`].
     pub fn eval_f64x8(
         &self,
         assets: &[&[f64]],
         vars: &[f64],
         fixings: Option<&HistoricalFixings>,
     ) -> Result<Vec<Vec<f64>>, ScriptingCompileError> {
-        // Constructing a SIMD value here is intentional: this keeps the
-        // kernel's lane contract explicit while preserving scalar f64 parity
-        // (portable SIMD transcendental approximations are not used).
-        let _zero = F64x8::splat(0.0);
         self.eval_soa(assets, vars, fixings)
     }
 
@@ -795,51 +790,73 @@ impl SsaProgram {
         assets: &[f64],
         vars: &[f64],
     ) -> Result<Vec<f64>, ScriptingCompileError> {
+        let mut refs: Vec<&[f64]> = assets.iter().map(std::slice::from_ref).collect();
         if assets.is_empty() && self.num_assets == 0 {
-            let dummy = [0.0];
-            return self
-                .eval_soa(&[&dummy], vars, None)
-                .map(|mut x| x.drain(..).map(|v| v[0]).collect());
+            refs.push(&[0.0]); // Supply one path for constant programs.
         }
-        let refs: Vec<&[f64]> = assets.iter().map(std::slice::from_ref).collect();
         self.eval_soa(&refs, vars, None)
-            .map(|mut x| x.drain(..).map(|v| v[0]).collect())
+            .map(|x| x.into_iter().map(|v| v[0]).collect())
     }
 }
 
-fn validate_and_factor_ridge(
-    phi: &[f64],
-    y: &[f64],
+/// Return the fitted coefficients and the lower factor reused by the VJP.
+fn fit_ridge<T: Real>(
+    phi: &[T],
+    y: &[T],
     n_rows: usize,
     k: usize,
     ridge: f64,
-) -> Result<Vec<f64>, ScriptingCompileError> {
+) -> Result<(Vec<T>, Vec<T>), ScriptingCompileError> {
     if n_rows == 0
         || k == 0
-        || phi.len() != n_rows * k
+        || n_rows.checked_mul(k) != Some(phi.len())
         || y.len() != n_rows
-        || !ridge.is_finite()
-        || ridge < 0.0
+        || !finite_nonnegative(ridge)
     {
         return Err(ScriptingCompileError::InvalidInput(
             "ridge dimensions".into(),
         ));
     }
-    if phi.iter().any(|p| !p.is_finite()) || y.iter().any(|v| !v.is_finite()) {
+    if phi.iter().chain(y).any(|p| !p.all_lanes_finite()) {
         return Err(ScriptingCompileError::NonFinite("regression input"));
     }
-    cholesky_factor(&normal_matrix(phi, n_rows, k, ridge), k)
-}
-
-fn phi_transpose_mul(phi: &[f64], rhs: &[f64], n_rows: usize, k: usize) -> Vec<f64> {
-    let mut out = vec![0.0; k];
-    for row in 0..n_rows {
-        let r = rhs[row];
+    let too_large = || ScriptingCompileError::InvalidInput("ridge matrix too large".into());
+    let len = k.checked_mul(k).ok_or_else(too_large)?;
+    let mut lower = Vec::new();
+    lower.try_reserve_exact(len).map_err(|_| too_large())?;
+    lower.resize(len, T::zero());
+    let mut rhs = vec![T::zero(); k];
+    for (row, &target) in phi.chunks_exact(k).zip(y) {
         for i in 0..k {
-            out[i] += phi[row * k + i] * r;
+            rhs[i] += row[i] * target;
+            for j in 0..=i {
+                lower[i * k + j] += row[i] * row[j];
+            }
         }
     }
-    out
+    for i in 0..k {
+        lower[i * k + i] += T::from_f64(ridge);
+    }
+
+    // Cholesky needs only the lower triangle and can overwrite it in place.
+    for i in 0..k {
+        for j in 0..=i {
+            let mut s = lower[i * k + j];
+            for m in 0..j {
+                s -= lower[i * k + m] * lower[j * k + m];
+            }
+            lower[i * k + j] = if i == j {
+                if !s.all_lanes_finite() || s.val() <= 1e-14 {
+                    return Err(ScriptingCompileError::SingularRegression);
+                }
+                s.sqrt()
+            } else {
+                s / lower[j * k + j]
+            };
+        }
+    }
+    let beta = cholesky_solve_from_factor(&lower, rhs)?;
+    Ok((beta, lower))
 }
 
 /// Deterministic ridge least-squares solve. `phi` is row-major `n_rows × k`.
@@ -850,9 +867,7 @@ pub fn ridge_regression(
     k: usize,
     ridge: f64,
 ) -> Result<Vec<f64>, ScriptingCompileError> {
-    let l = validate_and_factor_ridge(phi, y, n_rows, k, ridge)?;
-    let b = phi_transpose_mul(phi, y, n_rows, k);
-    cholesky_solve_from_factor(&l, &b, k)
+    fit_ridge(phi, y, n_rows, k, ridge).map(|(beta, _)| beta)
 }
 
 /// Reverse VJP for ridge regression. Returns `(bar_phi, bar_y)` for an
@@ -865,7 +880,7 @@ pub fn regression_vjp(
     k: usize,
     ridge: f64,
 ) -> Result<(Vec<f64>, Vec<f64>), ScriptingCompileError> {
-    if phi.len() != n_rows * k || y.len() != n_rows || bar_fitted.len() != n_rows {
+    if bar_fitted.len() != n_rows {
         return Err(ScriptingCompileError::InvalidInput(
             "regression VJP dimensions".into(),
         ));
@@ -873,10 +888,15 @@ pub fn regression_vjp(
     if bar_fitted.iter().any(|v| !v.is_finite()) {
         return Err(ScriptingCompileError::NonFinite("regression VJP adjoint"));
     }
-    let l = validate_and_factor_ridge(phi, y, n_rows, k, ridge)?;
-    let beta = cholesky_solve_from_factor(&l, &phi_transpose_mul(phi, y, n_rows, k), k)?;
-    let v = cholesky_solve_from_factor(&l, &phi_transpose_mul(phi, bar_fitted, n_rows, k), k)?;
-    let mut bar_phi = vec![0.0; n_rows * k];
+    let (beta, lower) = fit_ridge(phi, y, n_rows, k, ridge)?;
+    let mut rhs = vec![0.0; k];
+    for (row, &bar) in phi.chunks_exact(k).zip(bar_fitted) {
+        for i in 0..k {
+            rhs[i] += row[i] * bar;
+        }
+    }
+    let v = cholesky_solve_from_factor(&lower, rhs)?;
+    let mut bar_phi = vec![0.0; phi.len()];
     let mut bar_y = vec![0.0; n_rows];
     for row in 0..n_rows {
         let fitted = (0..k).map(|j| phi[row * k + j] * beta[j]).sum::<f64>();
@@ -892,72 +912,29 @@ pub fn regression_vjp(
     Ok((bar_phi, bar_y))
 }
 
-fn normal_matrix(phi: &[f64], n: usize, k: usize, ridge: f64) -> Vec<f64> {
-    let mut a = vec![0.; k * k];
-    for r in 0..n {
-        for i in 0..k {
-            for j in 0..=i {
-                a[i * k + j] += phi[r * k + i] * phi[r * k + j];
-            }
-        }
-    }
-    for i in 0..k {
-        a[i * k + i] += ridge;
-        for j in i + 1..k {
-            a[i * k + j] = a[j * k + i];
-        }
-    }
-    a
-}
-
-fn cholesky_factor(a: &[f64], n: usize) -> Result<Vec<f64>, ScriptingCompileError> {
-    let mut l = vec![0.; n * n];
+fn cholesky_solve_from_factor<T: Real>(
+    l: &[T],
+    mut x: Vec<T>,
+) -> Result<Vec<T>, ScriptingCompileError> {
+    let n = x.len();
     for i in 0..n {
-        for j in 0..=i {
-            let mut s = a[i * n + j];
-            for m in 0..j {
-                s -= l[i * n + m] * l[j * n + m];
-            }
-            if i == j {
-                if !s.is_finite() || s <= 1e-14 {
-                    return Err(ScriptingCompileError::SingularRegression);
-                }
-                l[i * n + j] = s.sqrt();
-            } else {
-                l[i * n + j] = s / l[j * n + j];
-            }
-        }
-    }
-    Ok(l)
-}
-
-fn cholesky_solve_from_factor(
-    l: &[f64],
-    b: &[f64],
-    n: usize,
-) -> Result<Vec<f64>, ScriptingCompileError> {
-    let mut z = vec![0.; n];
-    for i in 0..n {
-        let mut s = b[i];
+        let mut s = x[i];
         for j in 0..i {
-            s -= l[i * n + j] * z[j];
+            s -= l[i * n + j] * x[j];
         }
-        z[i] = s / l[i * n + i];
+        x[i] = s / l[i * n + i];
     }
-    let mut x = vec![0.; n];
-    for ii in 0..n {
-        let i = n - 1 - ii;
-        let mut s = z[i];
+    for i in (0..n).rev() {
+        let mut s = x[i];
         for j in i + 1..n {
             s -= l[j * n + i] * x[j];
         }
         x[i] = s / l[i * n + i];
+        if !x[i].all_lanes_finite() {
+            return Err(ScriptingCompileError::NonFinite("regression solution"));
+        }
     }
-    if x.iter().any(|v| !v.is_finite()) {
-        Err(ScriptingCompileError::NonFinite("regression solution"))
-    } else {
-        Ok(x)
-    }
+    Ok(x)
 }
 
 /// A compact continuation/exercise decision used by AMC callers.
@@ -1031,7 +1008,7 @@ pub fn amc_lsmc_step_forward(
             "AMC intrinsic vector length must match path count".into(),
         ));
     }
-    if !half_width.is_finite() || half_width < 0.0 || !ridge.is_finite() || ridge < 0.0 {
+    if !finite_nonnegative(half_width) || !finite_nonnegative(ridge) {
         return Err(ScriptingCompileError::InvalidInput(
             "AMC half_width and ridge must be finite and non-negative".into(),
         ));
@@ -1089,7 +1066,7 @@ pub fn amc_lsmc_step_vjp(
     if n_paths == 0
         || n_basis == 0
         || exercise_intrinsic.len() != n_paths
-        || basis_phi.len() != n_paths * n_basis
+        || n_paths.checked_mul(n_basis) != Some(basis_phi.len())
         || bar_values.len() != n_paths
         || step.fitted_continuation.len() != n_paths
         || step.exercise_weights.len() != n_paths
@@ -1098,7 +1075,7 @@ pub fn amc_lsmc_step_vjp(
             "AMC VJP dimensions do not match step state".into(),
         ));
     }
-    if !half_width.is_finite() || half_width < 0.0 || !ridge.is_finite() || ridge < 0.0 {
+    if !finite_nonnegative(half_width) || !finite_nonnegative(ridge) {
         return Err(ScriptingCompileError::InvalidInput(
             "AMC half_width and ridge must be finite and non-negative".into(),
         ));
@@ -1130,7 +1107,7 @@ pub fn amc_lsmc_step_vjp(
             Ok(AmcStepAdjoints {
                 bar_intrinsic,
                 bar_continuation,
-                bar_basis_phi: vec![0.0; n_paths * n_basis],
+                bar_basis_phi: vec![0.0; basis_phi.len()],
             })
         }
         AmcAadMode::FullRegressionVjp => {
@@ -1335,7 +1312,7 @@ pub fn eval_bermudan_lsmc_aad(
             "Bermudan LSMC requires at least two dates (one early exercise + maturity)".into(),
         ));
     }
-    if !half_width.is_finite() || half_width < 0.0 {
+    if !finite_nonnegative(half_width) {
         return Err(ScriptingCompileError::InvalidInput(
             "Bermudan half_width must be finite and non-negative".into(),
         ));
@@ -1353,26 +1330,23 @@ pub fn eval_bermudan_lsmc_aad(
     }
 
     // Backward induction from maturity m - 1 down to 0.
-    let mut steps_rev: Vec<AmcRegressionStep> = Vec::with_capacity(m - 1);
-    let mut continuations_rev: Vec<Vec<f64>> = Vec::with_capacity(m - 1);
-    let mut next_vals = intrinsics[m - 1].clone();
+    let mut steps: Vec<AmcRegressionStep> = Vec::with_capacity(m - 1);
+    let maturity = &intrinsics[m - 1];
     for k in (0..m - 1).rev() {
+        let next_vals = steps.last().map_or(maturity, |step| &step.values);
         let step = amc_lsmc_step_forward(
             &intrinsics[k],
-            &next_vals,
+            next_vals,
             dates[k].basis_phi,
             dates[k].n_basis,
             ridge,
             half_width,
         )?;
-        continuations_rev.push(next_vals);
-        next_vals = step.values.clone();
-        steps_rev.push(step);
+        steps.push(step);
     }
-    steps_rev.reverse();
-    continuations_rev.reverse();
+    steps.reverse();
 
-    let values = steps_rev[0].values.clone();
+    let values = steps[0].values.clone();
     let mean_value = simd_sum_f64(&values) / (n_paths as f64);
 
     // Reverse sweep forward in time from date 0 to maturity m - 1.
@@ -1383,14 +1357,15 @@ pub fn eval_bermudan_lsmc_aad(
     let mut d_intrinsic_by_date = Vec::with_capacity(m);
 
     for k in 0..m - 1 {
+        let next_vals = steps.get(k + 1).map_or(maturity, |step| &step.values);
         let adj = amc_lsmc_step_vjp(
             &intrinsics[k],
-            &continuations_rev[k],
+            next_vals,
             dates[k].basis_phi,
             dates[k].n_basis,
             ridge,
             half_width,
-            &steps_rev[k],
+            &steps[k],
             &bar_v,
             mode,
         )?;
@@ -1414,7 +1389,7 @@ pub fn eval_bermudan_lsmc_aad(
     Ok(BermudanLsmcAadResult {
         values,
         mean_value,
-        steps: steps_rev,
+        steps,
         d_slots_by_date,
         d_slots_total_by_date,
         d_basis_phi_by_date,
@@ -1434,90 +1409,15 @@ pub fn eval_amc_lsmc_step_generic<T: Real>(
 ) -> Result<Vec<T>, ScriptDomainError> {
     TapeScope::rollback_on_err(|| {
         let n_paths = continuation_realized.len();
-        if n_paths == 0
-            || n_basis == 0
-            || exercise_intrinsic.len() != n_paths
-            || basis_phi.len() != n_paths * n_basis
-            || !ridge.is_finite()
-            || ridge < 0.0
-            || !half_width.is_finite()
-            || half_width < 0.0
-        {
-            return Err(ScriptDomainError::CompileError(
-                ScriptingCompileError::InvalidInput("generic AMC LSMC dimensions".into()),
-            ));
+        if exercise_intrinsic.len() != n_paths || !finite_nonnegative(half_width) {
+            return Err(
+                ScriptingCompileError::InvalidInput("generic AMC LSMC dimensions".into()).into(),
+            );
         }
-        if exercise_intrinsic.iter().any(|v| !v.all_lanes_finite())
-            || continuation_realized.iter().any(|v| !v.all_lanes_finite())
-            || basis_phi.iter().any(|v| !v.all_lanes_finite())
-        {
-            return Err(ScriptDomainError::CompileError(
-                ScriptingCompileError::NonFinite("generic AMC LSMC input"),
-            ));
+        if exercise_intrinsic.iter().any(|v| !v.all_lanes_finite()) {
+            return Err(ScriptingCompileError::NonFinite("generic AMC LSMC input").into());
         }
-
-        let mut a = vec![T::zero(); n_basis * n_basis];
-        let mut b = vec![T::zero(); n_basis];
-        for r in 0..n_paths {
-            let y_r = continuation_realized[r];
-            for i in 0..n_basis {
-                let phi_ri = basis_phi[r * n_basis + i];
-                b[i] += phi_ri * y_r;
-                for j in 0..=i {
-                    a[i * n_basis + j] += phi_ri * basis_phi[r * n_basis + j];
-                }
-            }
-        }
-        for i in 0..n_basis {
-            a[i * n_basis + i] += T::from_f64(ridge);
-            for j in i + 1..n_basis {
-                a[i * n_basis + j] = a[j * n_basis + i];
-            }
-        }
-
-        let mut l = vec![T::zero(); n_basis * n_basis];
-        for i in 0..n_basis {
-            for j in 0..=i {
-                let mut s = a[i * n_basis + j];
-                for m in 0..j {
-                    s -= l[i * n_basis + m] * l[j * n_basis + m];
-                }
-                if i == j {
-                    if !s.all_lanes_finite() || s.val() <= 1e-14 {
-                        return Err(ScriptDomainError::CompileError(
-                            ScriptingCompileError::SingularRegression,
-                        ));
-                    }
-                    l[i * n_basis + j] = s.sqrt();
-                } else {
-                    l[i * n_basis + j] = s / l[j * n_basis + j];
-                }
-            }
-        }
-
-        let mut z = vec![T::zero(); n_basis];
-        for i in 0..n_basis {
-            let mut s = b[i];
-            for j in 0..i {
-                s -= l[i * n_basis + j] * z[j];
-            }
-            z[i] = s / l[i * n_basis + i];
-        }
-        let mut beta = vec![T::zero(); n_basis];
-        for ii in 0..n_basis {
-            let i = n_basis - 1 - ii;
-            let mut s = z[i];
-            for j in i + 1..n_basis {
-                s -= l[j * n_basis + i] * beta[j];
-            }
-            beta[i] = s / l[i * n_basis + i];
-            if !beta[i].all_lanes_finite() {
-                return Err(ScriptDomainError::CompileError(
-                    ScriptingCompileError::NonFinite("generic AMC regression solution"),
-                ));
-            }
-        }
-
+        let (beta, _) = fit_ridge(basis_phi, continuation_realized, n_paths, n_basis, ridge)?;
         let mut values = Vec::with_capacity(n_paths);
         for row in 0..n_paths {
             let mut fitted = T::zero();
@@ -1528,7 +1428,7 @@ pub fn eval_amc_lsmc_step_generic<T: Real>(
             let y = continuation_realized[row];
             let w = smooth_step_c2_real(h - fitted, T::zero(), half_width, false);
             let val = w * h + (T::one() - w) * y;
-            if !val.all_lanes_finite() {
+            if !fitted.all_lanes_finite() || !val.all_lanes_finite() {
                 return Err(ScriptDomainError::CompileError(
                     ScriptingCompileError::NonFinite("generic AMC step value"),
                 ));
@@ -1550,7 +1450,9 @@ pub(crate) fn eval_ssa_program_generic<T: Real>(
 ) -> Result<T, ScriptDomainError> {
     TapeScope::rollback_on_err(|| {
         ssa.validate()?;
-        if slot_inputs.len() < total_slots
+        if ssa.num_assets > total_slots
+            || spot_slots > total_slots
+            || slot_inputs.len() < total_slots
             || slot_inputs[..total_slots]
                 .iter()
                 .any(|x| !x.all_lanes_finite())
@@ -1565,14 +1467,17 @@ pub(crate) fn eval_ssa_program_generic<T: Real>(
                 SsaOpcode::Const(v) => regs[pc] = T::from_f64(v),
                 SsaOpcode::Asset(i) => regs[pc] = slot_inputs[i],
                 SsaOpcode::Fixing { asset, fixing } => {
-                    let slot = fixing * num_assets + asset;
-                    regs[pc] = if slot < spot_slots {
-                        slot_inputs[slot]
-                    } else {
-                        T::zero()
-                    };
+                    let slot = fixing
+                        .checked_mul(num_assets)
+                        .and_then(|offset| offset.checked_add(asset))
+                        .filter(|&i| asset < num_assets && i < spot_slots)
+                        .ok_or_else(|| {
+                            ScriptingCompileError::InvalidPath("fixing slot out of range".into())
+                        })?;
+                    regs[pc] = slot_inputs[slot];
                 }
-                SsaOpcode::Var(_) | SsaOpcode::Continuation { .. } => regs[pc] = T::zero(),
+                SsaOpcode::Var(_) => regs[pc] = T::zero(),
+                SsaOpcode::Continuation { dst, .. } => regs[dst as usize] = T::zero(),
                 SsaOpcode::Add { dst, a, b } => {
                     regs[dst as usize] = regs[a as usize] + regs[b as usize];
                 }
@@ -1636,12 +1541,9 @@ pub(crate) fn eval_ssa_program_generic<T: Real>(
                 }
             }
         }
-        let out = regs[ssa.outputs[0] as usize];
-        if !out.all_lanes_finite() {
-            return Err(ScriptDomainError::CompileError(
-                ScriptingCompileError::NonFinite("SSA generic output"),
-            ));
+        if regs.iter().any(|x| !x.all_lanes_finite()) {
+            return Err(ScriptingCompileError::NonFinite("SSA generic register").into());
         }
-        Ok(out)
+        Ok(regs[ssa.outputs[0] as usize])
     })
 }

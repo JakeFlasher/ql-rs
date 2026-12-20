@@ -4,7 +4,7 @@ use crate::{
     cpi_month_offset,
 };
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Real};
+use ql_ad::{Dual, Real, TapeScope};
 use ql_curves::{FrozenDiscount, SwapValuationDates, YieldTermStructure};
 use ql_time::{Date, DayCounter, days_in_month};
 
@@ -89,28 +89,30 @@ impl DatedYoyRateHelper {
         c: &MonthlyYoyCurve<T>,
         m: &MonthlyYoyMarket<'_>,
     ) -> Result<T, Error> {
-        // Only YoY-rate knots vary. Nominal DFs, observed prints and optional
-        // zero-CPI projection belong to the exogenous market.
-        let mut cpi = |d| -> Result<T, Error> {
-            let f = m
-                .forecast_cpi
-                .ok_or(DatedYoyError::MissingCpiProjection(d))?;
-            Ok(T::from_f64(f(d)?))
-        };
-        self.trade
-            .price(
-                m.as_of,
-                m.history,
-                &FrozenDiscount(m.discount),
-                m.discount_clock,
-                m.dates,
-                T::zero(),
-                T::zero(),
-                |d| c.monthly_rate(d),
-                Some(&mut cpi),
-            )?
-            .fair_fixed_rate
-            .ok_or(Error::InvalidLadder)
+        TapeScope::rollback_on_err(|| {
+            // Only YoY-rate knots vary. Nominal DFs, observed prints and optional
+            // zero-CPI projection belong to the exogenous market.
+            let mut cpi = |d| -> Result<T, Error> {
+                let f = m
+                    .forecast_cpi
+                    .ok_or(DatedYoyError::MissingCpiProjection(d))?;
+                Ok(T::from_f64(f(d)?))
+            };
+            self.trade
+                .price(
+                    m.as_of,
+                    m.history,
+                    &FrozenDiscount(m.discount),
+                    m.discount_clock,
+                    m.dates,
+                    T::zero(),
+                    T::zero(),
+                    |d| c.monthly_rate(d),
+                    Some(&mut cpi),
+                )?
+                .fair_fixed_rate
+                .ok_or(Error::InvalidLadder)
+        })
     }
 }
 
@@ -163,24 +165,26 @@ impl<T: Real> DatedYoyAdHelper<T> {
         dates: SwapValuationDates,
         forecast_cpi: Option<&dyn Fn(Date) -> Result<T, Error>>,
     ) -> Result<T, Error> {
-        let mut cpi = |d| -> Result<T, Error> {
-            let f = forecast_cpi.ok_or(DatedYoyError::MissingCpiProjection(d))?;
-            f(d)
-        };
-        self.trade
-            .price(
-                as_of,
-                history,
-                discount,
-                discount_clock,
-                dates,
-                T::zero(),
-                T::zero(),
-                |d| c.monthly_rate(d),
-                Some(&mut cpi),
-            )?
-            .fair_fixed_rate
-            .ok_or(Error::InvalidLadder)
+        TapeScope::rollback_on_err(|| {
+            let mut cpi = |d| -> Result<T, Error> {
+                let f = forecast_cpi.ok_or(DatedYoyError::MissingCpiProjection(d))?;
+                f(d)
+            };
+            self.trade
+                .price(
+                    as_of,
+                    history,
+                    discount,
+                    discount_clock,
+                    dates,
+                    T::zero(),
+                    T::zero(),
+                    |d| c.monthly_rate(d),
+                    Some(&mut cpi),
+                )?
+                .fair_fixed_rate
+                .ok_or(Error::InvalidLadder)
+        })
     }
 }
 
@@ -310,63 +314,70 @@ pub fn bootstrap_monthly_yoy_curve<T: Real, D: YieldTermStructure<T> + ?Sized>(
     forecast_cpi: Option<&dyn Fn(Date) -> Result<T, Error>>,
     seasonality: Option<DatedMultiplicativeSeasonality>,
 ) -> Result<MonthlyYoyCurve<T>, Error> {
-    if helpers.is_empty() {
-        return Err(Error::InvalidLadder);
-    }
-    let scalar_helpers: Vec<DatedYoyRateHelper> = helpers
-        .iter()
-        .map(|h| DatedYoyRateHelper {
-            trade: h.trade.clone(),
-            quote: h.quote.val(),
-            pillar: h.pillar,
-            earliest: h.earliest,
-            latest: h.latest,
-        })
-        .collect();
-    let primal_disc = crate::PrimalYieldCurve::new(discount);
-    let scalar_cpi = |d: Date| -> Result<f64, Error> {
-        let f = forecast_cpi.ok_or(DatedYoyError::MissingCpiProjection(d))?;
-        Ok(f(d)?.val())
-    };
-    let scalar_market = MonthlyYoyMarket {
-        as_of,
-        history,
-        discount: &primal_disc,
-        discount_clock,
-        dates,
-        forecast_cpi: forecast_cpi.map(|_| &scalar_cpi as &dyn Fn(Date) -> Result<f64, Error>),
-    };
-    let cal = MonthlyYoyCalibration::fit_with_seasonality(
-        terms,
-        &scalar_market,
-        &scalar_helpers,
-        seasonality,
-    )?;
-    let pillars = &cal.curve.dates()[1..];
-    crate::lift_multivariate_ift_knots(
-        &cal.curve.rates()[1..],
-        &cal.quote_sensitivity,
-        || Error::InvalidCurve,
-        |s| {
-            MonthlyYoyCurve::new_with_seasonality(
-                cal.curve.terms().clone(),
-                pillars,
-                s,
-                cal.curve.seasonality().cloned(),
-            )
-        },
-        |c, i| {
-            let h = &helpers[i];
-            let imp = h.implied_quote(
-                c,
-                as_of,
-                history,
-                discount,
-                discount_clock,
-                dates,
-                forecast_cpi,
-            )?;
-            Ok((imp - h.quote, 1e-12 * (1.0 + h.quote.val().abs())))
-        },
-    )
+    TapeScope::rollback_on_err(|| {
+        if helpers.is_empty() {
+            return Err(Error::InvalidLadder);
+        }
+        let scalar_helpers: Vec<DatedYoyRateHelper> = helpers
+            .iter()
+            .map(|h| DatedYoyRateHelper {
+                trade: h.trade.clone(),
+                quote: h.quote.val(),
+                pillar: h.pillar,
+                earliest: h.earliest,
+                latest: h.latest,
+            })
+            .collect();
+        let primal_disc = crate::PrimalYieldCurve::new(discount);
+        let scalar_cpi = |d: Date| -> Result<f64, Error> {
+            let f = forecast_cpi.ok_or(DatedYoyError::MissingCpiProjection(d))?;
+            Ok(f(d)?.val())
+        };
+        let scalar_market = MonthlyYoyMarket {
+            as_of,
+            history,
+            discount: &primal_disc,
+            discount_clock,
+            dates,
+            forecast_cpi: forecast_cpi.map(|_| &scalar_cpi as &dyn Fn(Date) -> Result<f64, Error>),
+        };
+        let mut cal = None;
+        let _ = TapeScope::rollback_on_err(|| -> Result<(), ()> {
+            cal = Some(MonthlyYoyCalibration::fit_with_seasonality(
+                terms,
+                &scalar_market,
+                &scalar_helpers,
+                seasonality,
+            ));
+            Err(())
+        });
+        let cal = cal.expect("primal YoY fit executed")?;
+        let pillars = &cal.curve.dates()[1..];
+        crate::lift_multivariate_ift_knots(
+            &cal.curve.rates()[1..],
+            &cal.quote_sensitivity,
+            || Error::InvalidCurve,
+            |s| {
+                MonthlyYoyCurve::new_with_seasonality(
+                    cal.curve.terms().clone(),
+                    pillars,
+                    s,
+                    cal.curve.seasonality().cloned(),
+                )
+            },
+            |c, i| {
+                let h = &helpers[i];
+                let imp = h.implied_quote(
+                    c,
+                    as_of,
+                    history,
+                    discount,
+                    discount_clock,
+                    dates,
+                    forecast_cpi,
+                )?;
+                Ok((imp - h.quote, 1e-12 * (1.0 + h.quote.val().abs())))
+            },
+        )
+    })
 }

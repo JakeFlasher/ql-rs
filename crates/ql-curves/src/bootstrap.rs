@@ -84,14 +84,28 @@ impl<T: Real> CalibrationHelper<T> for FraInstrument {
         self.quote
     }
 }
-fn scale_period(period: Period, k: i32) -> Period {
-    match period {
-        Period::Days(n) => Period::Days(n.saturating_mul(k)),
-        Period::Weeks(n) => Period::Weeks(n.saturating_mul(k)),
-        Period::Months(n) => Period::Months(n.saturating_mul(k)),
-        Period::Years(n) => Period::Years(n.saturating_mul(k)),
-        Period::Frequency(n, f) => Period::Frequency(n.saturating_mul(k), f),
-    }
+/// Anchor month rolls at the start so a short February never shifts later coupons.
+pub(crate) fn swap_periods(
+    start: Date,
+    end: Date,
+    frequency: Frequency,
+) -> impl Iterator<Item = (Date, Date)> {
+    let period = Period::from(frequency);
+    let mut months = 0;
+    let mut prev = start;
+    std::iter::from_fn(move || {
+        if prev >= end {
+            return None;
+        }
+        let next = if period.months() == 0 {
+            prev.add_period(period, false)
+        } else {
+            months += period.months();
+            start.add_months(months, false)
+        }
+        .min(end);
+        (next > prev).then(|| (std::mem::replace(&mut prev, next), next))
+    })
 }
 
 fn single_curve_swap_par_rate<T: Real>(
@@ -102,19 +116,10 @@ fn single_curve_swap_par_rate<T: Real>(
     c: &impl YieldTermStructure<T>,
 ) -> T {
     let mut ann = T::zero();
-    let mut prev = start;
-    let period = Period::from(frequency);
-    let mut k = 1i32;
-    while prev < end {
-        let next = start.add_period(scale_period(period, k), false).min(end);
+    for (prev, next) in swap_periods(start, end, frequency) {
         let tau = day_counter.year_fraction(prev, next, None, None);
         let t = curve_time(day_counter, c.reference_date(), next);
         ann += c.discount_factor(t) * tau;
-        if next <= prev {
-            break;
-        }
-        prev = next;
-        k = k.saturating_add(1);
     }
     let p0 = c.discount_factor(curve_time(day_counter, c.reference_date(), start));
     let pe = c.discount_factor(curve_time(day_counter, c.reference_date(), end));
@@ -641,40 +646,111 @@ impl CalibratedCurveSystem {
     }
 }
 
-struct EquilibratedIft {
+fn tape_inputs(parameters: &[f64], quotes: &[f64]) -> Vec<TapeVar> {
+    TapeScope::with_active(|t| {
+        parameters
+            .iter()
+            .chain(quotes)
+            .map(|&v| t.input(v))
+            .collect()
+    })
+}
+
+pub(crate) struct HoldingHessian {
+    value: f64,
+    gradient: Vec<f64>,
+    pillars: DMatrix<f64>,
+    // Pillar/quote and quote/quote blocks for holdings that read live quotes.
+    direct: Option<(DMatrix<f64>, DMatrix<f64>)>,
+}
+
+impl HoldingHessian {
+    pub(crate) fn record(
+        parameters: &[f64],
+        quotes: &[f64],
+        pricer: impl FnOnce(&[TapeVar], &[TapeVar]) -> TapeVar,
+    ) -> Self {
+        let n = parameters.len();
+        let m = quotes.len();
+        let guard = TapeScope::guard_with_hessian();
+        let vars = tape_inputs(parameters, quotes);
+        let out = pricer(&vars[..n], &vars[n..]);
+        let mut tape = guard.stop().expect("active Hessian tape");
+        let (value, gradient, h) = tape.value_grad_and_hessian(&out, &vars);
+        tape.clear();
+        let pillars = DMatrix::from_fn(n, n, |i, j| h[i][j]);
+        let direct = (m != 0).then(|| {
+            (
+                DMatrix::from_fn(n, m, |i, b| h[i][n + b]),
+                DMatrix::from_fn(m, m, |a, b| h[n + a][n + b]),
+            )
+        });
+        Self {
+            value,
+            gradient,
+            pillars,
+            direct,
+        }
+    }
+}
+
+/// A reusable pair of tangent directions on the system's native curve layout.
+pub(crate) trait CurveJets {
+    fn seed(&mut self, x_u: &[f64], x_v: &[f64]);
+    fn residual(&self, row: usize, quote: Dual2<2>) -> Result<Dual2<2>, BootstrapError>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CurveLayout {
+    OisForward,
+    Global,
+}
+
+/// One row-equilibrated factorization for the primal and adjoint IFT solves.
+pub(crate) struct EquilibratedIft<'a> {
+    layout: CurveLayout,
+    parameters: &'a [f64],
+    quotes: &'a [f64],
+    sensitivity: &'a IftSystemSensitivity,
+    dimless_scales: Vec<f64>,
     row_scales: Vec<f64>,
     b_hat: DMatrix<f64>,
     lu: nalgebra::LU<f64, nalgebra::Dyn, nalgebra::Dyn>,
     lu_t: nalgebra::LU<f64, nalgebra::Dyn, nalgebra::Dyn>,
 }
 
-impl EquilibratedIft {
-    fn try_from_system(sys: &CalibratedCurveSystem) -> Result<Self, BootstrapError> {
-        let n = sys.parameters.len();
-        let m = sys.quotes.len();
+impl<'a> EquilibratedIft<'a> {
+    pub(crate) fn check_inputs(
+        parameters: &[f64],
+        quotes: &[f64],
+        sensitivity: &IftSystemSensitivity,
+    ) -> Result<(), BootstrapError> {
+        let n = parameters.len();
+        let m = quotes.len();
         if n == 0
             || m != n
-            || sys.sensitivity.j_theta.nrows() != n
-            || sys.sensitivity.j_theta.ncols() != n
-            || sys.sensitivity.j_q.nrows() != n
-            || sys.sensitivity.j_q.ncols() != m
-            || sys.parameters.iter().any(|x| !x.is_finite() || *x <= 0.0)
-            || sys.quotes.iter().any(|q| !q.is_finite())
+            || sensitivity.j_theta.nrows() != n
+            || sensitivity.j_theta.ncols() != n
+            || sensitivity.j_q.nrows() != n
+            || sensitivity.j_q.ncols() != m
+            || parameters.iter().any(|x| !x.is_finite() || *x <= 0.0)
+            || quotes.iter().any(|q| !q.is_finite())
         {
             return Err(BootstrapError::InvalidInput);
         }
-        if !sys.has_complete_row_jets() {
-            return Err(BootstrapError::Solver(
-                "incomplete exact second-order calibration evaluators".into(),
-            ));
-        }
-        if !sys.matches_snapshot() {
-            return Err(BootstrapError::Solver(
-                "stale or mutated calibrated curve snapshot".into(),
-            ));
-        }
-        let a = &sys.sensitivity.j_theta;
-        let b = &sys.sensitivity.j_q;
+        Ok(())
+    }
+
+    pub(crate) fn factor(
+        parameters: &'a [f64],
+        quotes: &'a [f64],
+        sensitivity: &'a IftSystemSensitivity,
+        layout: CurveLayout,
+    ) -> Result<Self, BootstrapError> {
+        let n = parameters.len();
+        let m = quotes.len();
+        let a = &sensitivity.j_theta;
+        let b = &sensitivity.j_q;
         let mut row_scales = Vec::with_capacity(n);
         let mut dimless_scales = Vec::with_capacity(n);
         for i in 0..n {
@@ -688,7 +764,7 @@ impl EquilibratedIft {
                     ));
                 }
                 r_max = r_max.max(a_ij.abs());
-                let d_ij = (a_ij * sys.parameters[j]).abs();
+                let d_ij = (a_ij * parameters[j]).abs();
                 if !d_ij.is_finite() {
                     return Err(BootstrapError::Solver(
                         "non-finite calibration Jacobian".into(),
@@ -698,7 +774,10 @@ impl EquilibratedIft {
             }
             let mut b_max = 0.0_f64;
             for l in 0..m {
-                let b_il = b[(i, l)];
+                let b_il = match layout {
+                    CurveLayout::OisForward => b[(i, l)],
+                    CurveLayout::Global => b[(i, l)] * quotes[l].abs().max(1.0),
+                };
                 if !b_il.is_finite() {
                     return Err(BootstrapError::Solver("non-finite quote Jacobian".into()));
                 }
@@ -709,7 +788,13 @@ impl EquilibratedIft {
                     "singular calibration Jacobian".into(),
                 ));
             }
-            if b_max > 0.0 && r_max.max(r_dimless) <= 1e-18 * b_max * sys.quotes[i].abs().max(1.0) {
+            let near_singular = match layout {
+                CurveLayout::OisForward => {
+                    r_max.max(r_dimless) <= 1e-18 * b_max * quotes[i].abs().max(1.0)
+                }
+                CurveLayout::Global => r_dimless <= 1e-18 * b_max,
+            };
+            if b_max > 0.0 && near_singular {
                 return Err(BootstrapError::Solver(
                     "near-singular calibration Jacobian".into(),
                 ));
@@ -728,9 +813,7 @@ impl EquilibratedIft {
 
         // Physical log-DF Jacobian F_{ln theta} row-equilibrated without per-column rescaling,
         // so unidentifiable / cubic-inflection columns cannot be normalized back to O(1).
-        let m_hat = DMatrix::from_fn(n, n, |i, j| {
-            (a[(i, j)] * sys.parameters[j]) / dimless_scales[i]
-        });
+        let m_hat = DMatrix::from_fn(n, n, |i, j| (a[(i, j)] * parameters[j]) / dimless_scales[i]);
         if m_hat.iter().any(|v| !v.is_finite()) {
             return Err(BootstrapError::Solver(
                 "non-finite equilibrated calibration Jacobian".into(),
@@ -753,6 +836,11 @@ impl EquilibratedIft {
             ));
         }
         Ok(Self {
+            layout,
+            parameters,
+            quotes,
+            sensitivity,
+            dimless_scales,
             row_scales,
             b_hat,
             lu,
@@ -760,7 +848,7 @@ impl EquilibratedIft {
         })
     }
 
-    fn solve_jacobian(&self) -> Result<DMatrix<f64>, BootstrapError> {
+    pub(crate) fn solve_jacobian(&self) -> Result<DMatrix<f64>, BootstrapError> {
         let rhs = -&self.b_hat;
         let x = self
             .lu
@@ -788,7 +876,10 @@ impl EquilibratedIft {
         Ok(x)
     }
 
-    fn solve_scaled_adjoint(&self, g_theta: &[f64]) -> Result<DVector<f64>, BootstrapError> {
+    pub(crate) fn solve_scaled_adjoint(
+        &self,
+        g_theta: &[f64],
+    ) -> Result<DVector<f64>, BootstrapError> {
         let rhs = DVector::from_column_slice(g_theta);
         let hat_lambda = self
             .lu_t
@@ -801,16 +892,251 @@ impl EquilibratedIft {
         }
         Ok(hat_lambda)
     }
+
+    pub(crate) fn quote_gradient(
+        &self,
+        hat_lambda: &DVector<f64>,
+        direct: &[f64],
+    ) -> Result<Vec<f64>, BootstrapError> {
+        let mut dv = -&self.b_hat.transpose() * hat_lambda;
+        for (x, &g) in dv.iter_mut().zip(direct) {
+            *x += g;
+        }
+        if dv.iter().any(|x| !x.is_finite()) {
+            return Err(BootstrapError::Solver("non-finite quote DV01".into()));
+        }
+        Ok(dv.data.into())
+    }
+
+    fn contract_pair(
+        &self,
+        curves: &mut impl CurveJets,
+        (x_u, u): (&[f64], &[f64]),
+        (x_v, v): (&[f64], &[f64]),
+        hat_lambda: &[f64],
+        verify_all_rows: bool,
+    ) -> Result<f64, BootstrapError> {
+        curves.seed(x_u, x_v);
+        let row_scales = &self.row_scales;
+        let mut sum = 0.0_f64;
+        for r in 0..self.parameters.len() {
+            if !verify_all_rows && hat_lambda[r] == 0.0 {
+                continue;
+            }
+            let q_seeded = Dual2 {
+                val: self.quotes[r],
+                d1: [u[r], v[r]],
+                d2: [[0.0; 2]; 2],
+            };
+            let res = curves.residual(r, q_seeded)?;
+            if !res.all_lanes_finite() {
+                return Err(BootstrapError::Solver(
+                    "non-finite second-order calibration residual".into(),
+                ));
+            }
+            if verify_all_rows {
+                let n = self.parameters.len();
+                let root_tol = match self.layout {
+                    CurveLayout::OisForward => {
+                        1e-7 * row_scales[r]
+                            * (1.0 + self.parameters[r].abs() + self.quotes[r].abs())
+                    }
+                    CurveLayout::Global => {
+                        1e-7 * (self.dimless_scales[r]
+                            + (self.sensitivity.j_q[(r, r)] * self.quotes[r]).abs()
+                            + row_scales[r] * 1e-8)
+                    }
+                };
+                if res.val.abs() > root_tol {
+                    return Err(BootstrapError::Solver(
+                        "inconsistent second-order calibration residual at root".into(),
+                    ));
+                }
+                let mut lin_u = (self.sensitivity.j_q[(r, r)] * u[r]).abs();
+                let mut lin_v = (self.sensitivity.j_q[(r, r)] * v[r]).abs();
+                for j in 0..n {
+                    let a_rj = self.sensitivity.j_theta[(r, j)];
+                    lin_u = lin_u.max((a_rj * x_u[j]).abs());
+                    lin_v = lin_v.max((a_rj * x_v[j]).abs());
+                }
+                if res.d1[0].abs() > 1e-7 * (lin_u + row_scales[r] * 1e-8)
+                    || res.d1[1].abs() > 1e-7 * (lin_v + row_scales[r] * 1e-8)
+                {
+                    return Err(BootstrapError::Solver(
+                        "inconsistent second-order calibration tangent".into(),
+                    ));
+                }
+            }
+            if hat_lambda[r] != 0.0 {
+                let term = hat_lambda[r] * (res.d2[0][1] / row_scales[r]);
+                if !term.is_finite() {
+                    return Err(BootstrapError::Solver(
+                        "non-finite calibration curvature contraction".into(),
+                    ));
+                }
+                sum += term;
+            }
+        }
+        if !sum.is_finite() {
+            return Err(BootstrapError::Solver(
+                "non-finite calibration curvature contraction".into(),
+            ));
+        }
+        Ok(sum)
+    }
+
+    pub(crate) fn quote_hessian<C: CurveJets>(
+        &self,
+        holding: &HoldingHessian,
+        make_curves: impl FnOnce() -> Result<C, BootstrapError>,
+    ) -> Result<(f64, Vec<f64>, DMatrix<f64>), BootstrapError> {
+        if !holding.value.is_finite()
+            || holding.gradient.iter().any(|x| !x.is_finite())
+            || holding.pillars.iter().any(|x| !x.is_finite())
+            || holding
+                .direct
+                .as_ref()
+                .is_some_and(|(tq, qq)| tq.iter().chain(qq.iter()).any(|x| !x.is_finite()))
+        {
+            return Err(BootstrapError::Solver(
+                "non-finite holding value, gradient, or Hessian".into(),
+            ));
+        }
+        let (g_theta, g_q) = holding.gradient.split_at(self.parameters.len());
+        let x_mat = self.solve_jacobian()?;
+        let hat_lambda = self.solve_scaled_adjoint(g_theta)?;
+        let dv01 = self.quote_gradient(&hat_lambda, g_q)?;
+        let mut gamma = x_mat.transpose() * &holding.pillars * &x_mat;
+        if let Some((htq, hqq)) = &holding.direct {
+            let cross = x_mat.transpose() * htq;
+            gamma += &cross + cross.transpose();
+            gamma += hqq;
+        }
+
+        let mut curves = make_curves()?;
+        let m = self.quotes.len();
+        let mut u = vec![0.0_f64; m];
+        let mut v = vec![0.0_f64; m];
+        for a in 0..m {
+            u[a] = 1.0;
+            let x_a = x_mat.column(a);
+            for b in a..m {
+                v[b] = 1.0;
+                let corr = self.contract_pair(
+                    &mut curves,
+                    (x_a.as_slice(), &u),
+                    (x_mat.column(b).as_slice(), &v),
+                    hat_lambda.as_slice(),
+                    a == b,
+                )?;
+                gamma[(a, b)] -= corr;
+                if a != b {
+                    gamma[(b, a)] -= corr;
+                }
+                v[b] = 0.0;
+            }
+            u[a] = 0.0;
+        }
+
+        if self.layout == CurveLayout::Global {
+            for a in 0..m {
+                for b in (a + 1)..m {
+                    let sym = 0.5 * (gamma[(a, b)] + gamma[(b, a)]);
+                    gamma[(a, b)] = sym;
+                    gamma[(b, a)] = sym;
+                }
+            }
+        }
+        if gamma.iter().any(|x| !x.is_finite()) {
+            return Err(BootstrapError::Solver("non-finite quote Hessian".into()));
+        }
+        Ok((holding.value, dv01, gamma))
+    }
+
+    pub(crate) fn check_directions(
+        m: usize,
+        dir_u: &[f64],
+        dir_v: &[f64],
+    ) -> Result<(), BootstrapError> {
+        if dir_u.len() != m
+            || dir_v.len() != m
+            || dir_u.iter().any(|x| !x.is_finite())
+            || dir_v.iter().any(|x| !x.is_finite())
+        {
+            return Err(BootstrapError::InvalidInput);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn directional_quote_hessian<C: CurveJets>(
+        &self,
+        pricer: impl FnOnce(&[TapeVar]) -> TapeVar,
+        dir_u: &[f64],
+        dir_v: &[f64],
+        make_curves: impl FnOnce() -> Result<C, BootstrapError>,
+    ) -> Result<f64, BootstrapError> {
+        let x_u = self.solve_tangent(dir_u)?;
+        let x_v = self.solve_tangent(dir_v)?;
+        let n = self.parameters.len();
+
+        let guard = TapeScope::guard_with_hessian();
+        let s_u = TapeScope::with_active(|t| t.input(0.0));
+        let s_v = TapeScope::with_active(|t| t.input(0.0));
+        let base_vars = tape_inputs(self.parameters, &[]);
+        let theta_vars: Vec<_> = (0..n)
+            .map(|p| {
+                let mut v = base_vars[p];
+                if x_u[p] != 0.0 {
+                    v += s_u * x_u[p];
+                }
+                if x_v[p] != 0.0 {
+                    v += s_v * x_v[p];
+                }
+                v
+            })
+            .collect();
+        let out = pricer(&theta_vars);
+        let mut tape = guard.stop().expect("active Hessian tape");
+        let adj = tape.gradient_from(out);
+        let g_theta: Vec<f64> = base_vars.iter().map(|v| adj.gradient(*v)).collect();
+        let (value, g2, h2) = tape.value_grad_and_hessian(&out, &[s_u, s_v]);
+        tape.clear();
+        if !value.is_finite()
+            || g_theta.iter().any(|x| !x.is_finite())
+            || g2.iter().any(|x| !x.is_finite())
+            || h2.iter().any(|row| row.iter().any(|x| !x.is_finite()))
+        {
+            return Err(BootstrapError::Solver(
+                "non-finite holding value, gradient, or directional Hessian".into(),
+            ));
+        }
+
+        let hat_lambda = self.solve_scaled_adjoint(&g_theta)?;
+        let corr = self.contract_pair(
+            &mut make_curves()?,
+            (x_u.as_slice(), dir_u),
+            (x_v.as_slice(), dir_v),
+            hat_lambda.as_slice(),
+            true,
+        )?;
+        let total = h2[0][1] - corr;
+        if !total.is_finite() {
+            return Err(BootstrapError::Solver(
+                "non-finite directional quote Hessian".into(),
+            ));
+        }
+        Ok(total)
+    }
 }
 
-struct SeededJet2Curves {
+struct SeededJet2Curves<'a> {
+    rows: &'a [Option<RetainedRowJet2>],
     ois: DiscountCurve<Dual2<2>>,
     fwd: Option<DiscountCurve<Dual2<2>>>,
-    ko: usize,
 }
 
-impl SeededJet2Curves {
-    fn try_new(sys: &CalibratedCurveSystem) -> Result<Self, BootstrapError> {
+impl<'a> SeededJet2Curves<'a> {
+    fn try_new(sys: &'a CalibratedCurveSystem) -> Result<Self, BootstrapError> {
         let Some(c0) = sys.curves.first() else {
             return Err(BootstrapError::InvalidInput);
         };
@@ -844,98 +1170,36 @@ impl SeededJet2Curves {
         } else {
             None
         };
-        Ok(Self { ois, fwd, ko })
+        Ok(Self {
+            rows: &sys.row_jets,
+            ois,
+            fwd,
+        })
+    }
+}
+
+impl CurveJets for SeededJet2Curves<'_> {
+    fn seed(&mut self, x_u: &[f64], x_v: &[f64]) {
+        let ois = self.ois.discounts.iter_mut();
+        let fwd = self.fwd.iter_mut().flat_map(|c| &mut c.discounts);
+        for (p, node) in ois.chain(fwd).enumerate() {
+            node.d1 = [x_u[p], x_v[p]];
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn contract_pair(
-        &mut self,
-        sys: &CalibratedCurveSystem,
-        row_scales: &[f64],
-        x_u: &[f64],
-        u: &[f64],
-        x_v: &[f64],
-        v: &[f64],
-        hat_lambda: &[f64],
-        verify_all_rows: bool,
-    ) -> Result<f64, BootstrapError> {
-        for p in 0..self.ko {
-            self.ois.discounts[p].d1 = [x_u[p], x_v[p]];
+    fn residual(&self, row: usize, quote: Dual2<2>) -> Result<Dual2<2>, BootstrapError> {
+        match self.rows[row].as_ref() {
+            Some(RetainedRowJet2::Single(f)) => Ok(f(&self.ois, quote)),
+            Some(RetainedRowJet2::Multi(f)) => {
+                let fwd = self.fwd.as_ref().ok_or_else(|| {
+                    BootstrapError::Solver("missing forward curve for multicurve jet".into())
+                })?;
+                Ok(f(&self.ois, fwd, quote))
+            }
+            None => Err(BootstrapError::Solver(
+                "incomplete exact second-order calibration evaluators".into(),
+            )),
         }
-        if let Some(fwd) = self.fwd.as_mut() {
-            for p in self.ko..sys.parameters.len() {
-                fwd.discounts[p - self.ko].d1 = [x_u[p], x_v[p]];
-            }
-        }
-        let mut sum = 0.0_f64;
-        for r in 0..sys.parameters.len() {
-            if !verify_all_rows && hat_lambda[r] == 0.0 {
-                continue;
-            }
-            let q_seeded = Dual2 {
-                val: sys.quotes[r],
-                d1: [u[r], v[r]],
-                d2: [[0.0; 2]; 2],
-            };
-            let res = match sys.row_jets[r].as_ref() {
-                Some(RetainedRowJet2::Single(f)) => f(&self.ois, q_seeded),
-                Some(RetainedRowJet2::Multi(f)) => {
-                    let fwd = self.fwd.as_ref().ok_or_else(|| {
-                        BootstrapError::Solver("missing forward curve for multicurve jet".into())
-                    })?;
-                    f(&self.ois, fwd, q_seeded)
-                }
-                None => {
-                    return Err(BootstrapError::Solver(
-                        "incomplete exact second-order calibration evaluators".into(),
-                    ));
-                }
-            };
-            if !res.all_lanes_finite() {
-                return Err(BootstrapError::Solver(
-                    "non-finite second-order calibration residual".into(),
-                ));
-            }
-            if verify_all_rows {
-                let n = sys.parameters.len();
-                let root_tol =
-                    1e-7 * row_scales[r] * (1.0 + sys.parameters[r].abs() + sys.quotes[r].abs());
-                if res.val.abs() > root_tol {
-                    return Err(BootstrapError::Solver(
-                        "inconsistent second-order calibration residual at root".into(),
-                    ));
-                }
-                let mut lin_u = (sys.sensitivity.j_q[(r, r)] * u[r]).abs();
-                let mut lin_v = (sys.sensitivity.j_q[(r, r)] * v[r]).abs();
-                for j in 0..n {
-                    let a_rj = sys.sensitivity.j_theta[(r, j)];
-                    lin_u = lin_u.max((a_rj * x_u[j]).abs());
-                    lin_v = lin_v.max((a_rj * x_v[j]).abs());
-                }
-                if res.d1[0].abs() > 1e-7 * (lin_u + row_scales[r] * 1e-8)
-                    || res.d1[1].abs() > 1e-7 * (lin_v + row_scales[r] * 1e-8)
-                {
-                    return Err(BootstrapError::Solver(
-                        "inconsistent second-order calibration tangent".into(),
-                    ));
-                }
-            }
-            if hat_lambda[r] != 0.0 {
-                let term = hat_lambda[r] * (res.d2[0][1] / row_scales[r]);
-                if !term.is_finite() {
-                    return Err(BootstrapError::Solver(
-                        "non-finite calibration curvature contraction".into(),
-                    ));
-                }
-                sum += term;
-            }
-        }
-        if !sum.is_finite() {
-            return Err(BootstrapError::Solver(
-                "non-finite calibration curvature contraction".into(),
-            ));
-        }
-        Ok(sum)
     }
 }
 
@@ -997,93 +1261,24 @@ impl CalibratedCurveSystem {
             && self.row_jets.iter().all(Option::is_some)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn exact_dv01_and_gamma_from_holding(
-        &self,
-        value: f64,
-        g_theta: &[f64],
-        g_q: Option<&[f64]>,
-        h_theta_theta: &DMatrix<f64>,
-        h_theta_q: Option<&DMatrix<f64>>,
-        h_q_q: Option<&DMatrix<f64>>,
-    ) -> Result<(f64, Vec<f64>, DMatrix<f64>), BootstrapError> {
-        if !value.is_finite()
-            || g_theta.iter().any(|x| !x.is_finite())
-            || h_theta_theta.iter().any(|x| !x.is_finite())
-            || g_q.is_some_and(|gq| gq.iter().any(|x| !x.is_finite()))
-            || h_theta_q.is_some_and(|htq| htq.iter().any(|x| !x.is_finite()))
-            || h_q_q.is_some_and(|hqq| hqq.iter().any(|x| !x.is_finite()))
-        {
+    fn checked_ift(&self) -> Result<EquilibratedIft<'_>, BootstrapError> {
+        EquilibratedIft::check_inputs(&self.parameters, &self.quotes, &self.sensitivity)?;
+        if !self.has_complete_row_jets() {
             return Err(BootstrapError::Solver(
-                "non-finite holding value, gradient, or Hessian".into(),
+                "incomplete exact second-order calibration evaluators".into(),
             ));
         }
-        let ift = EquilibratedIft::try_from_system(self)?;
-        let x_mat = ift.solve_jacobian()?;
-        let hat_lambda = ift.solve_scaled_adjoint(g_theta)?;
-        let m = self.quotes.len();
-        let n = self.parameters.len();
-
-        let mut dv_vec = -&ift.b_hat.transpose() * &hat_lambda;
-        if let Some(gq) = g_q {
-            for a in 0..m {
-                dv_vec[a] += gq[a];
-            }
+        if !self.matches_snapshot() {
+            return Err(BootstrapError::Solver(
+                "stale or mutated calibrated curve snapshot".into(),
+            ));
         }
-        let dv01: Vec<f64> = dv_vec.iter().copied().collect();
-        if dv01.iter().any(|x| !x.is_finite()) {
-            return Err(BootstrapError::Solver("non-finite quote DV01".into()));
-        }
-
-        let mut gamma = x_mat.transpose() * h_theta_theta * &x_mat;
-        if let Some(htq) = h_theta_q {
-            let cross = x_mat.transpose() * htq;
-            gamma += &cross + cross.transpose();
-        }
-        if let Some(hqq) = h_q_q {
-            gamma += hqq;
-        }
-
-        let mut curves_ws = SeededJet2Curves::try_new(self)?;
-        let mut x_a = vec![0.0_f64; n];
-        let mut x_b = vec![0.0_f64; n];
-        let mut u = vec![0.0_f64; m];
-        let mut v = vec![0.0_f64; m];
-        let lambda_slice = hat_lambda.as_slice();
-
-        for a in 0..m {
-            for p in 0..n {
-                x_a[p] = x_mat[(p, a)];
-            }
-            u[a] = 1.0;
-            for b in a..m {
-                for p in 0..n {
-                    x_b[p] = x_mat[(p, b)];
-                }
-                v[b] = 1.0;
-                let corr = curves_ws.contract_pair(
-                    self,
-                    &ift.row_scales,
-                    &x_a,
-                    &u,
-                    &x_b,
-                    &v,
-                    lambda_slice,
-                    a == b,
-                )?;
-                gamma[(a, b)] -= corr;
-                if a != b {
-                    gamma[(b, a)] -= corr;
-                }
-                v[b] = 0.0;
-            }
-            u[a] = 0.0;
-        }
-
-        if gamma.iter().any(|x| !x.is_finite()) {
-            return Err(BootstrapError::Solver("non-finite quote Hessian".into()));
-        }
-        Ok((value, dv01, gamma))
+        EquilibratedIft::factor(
+            &self.parameters,
+            &self.quotes,
+            &self.sensitivity,
+            CurveLayout::OisForward,
+        )
     }
 
     pub fn try_value_par_dv01_and_gamma<F>(
@@ -1093,21 +1288,9 @@ impl CalibratedCurveSystem {
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let ift_precheck = EquilibratedIft::try_from_system(self)?;
-        drop(ift_precheck);
-        let guard = TapeScope::guard_with_hessian();
-        let vars: Vec<_> = self
-            .parameters
-            .iter()
-            .map(|&x| TapeScope::with_active(|t| t.input(x)))
-            .collect();
-        let out = pricer(&vars);
-        let mut tape = guard.stop().expect("active Hessian tape");
-        let (value, g, h) = tape.value_grad_and_hessian(&out, &vars);
-        tape.clear();
-        let k = g.len();
-        let h_mat = DMatrix::from_fn(k, k, |i, j| h[i][j]);
-        self.exact_dv01_and_gamma_from_holding(value, &g, None, &h_mat, None, None)
+        let ift = self.checked_ift()?;
+        let holding = HoldingHessian::record(&self.parameters, &[], |vars, _| pricer(vars));
+        ift.quote_hessian(&holding, || SeededJet2Curves::try_new(self))
     }
 
     pub fn try_value_par_dv01_and_gamma_with_quotes<F>(
@@ -1117,33 +1300,9 @@ impl CalibratedCurveSystem {
     where
         F: Fn(&[TapeVar<f64>], &[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let ift_precheck = EquilibratedIft::try_from_system(self)?;
-        drop(ift_precheck);
-        let n = self.parameters.len();
-        let m = self.quotes.len();
-        let guard = TapeScope::guard_with_hessian();
-        let mut all_vars = Vec::with_capacity(n + m);
-        for &x in &self.parameters {
-            all_vars.push(TapeScope::with_active(|t| t.input(x)));
-        }
-        for &q in &self.quotes {
-            all_vars.push(TapeScope::with_active(|t| t.input(q)));
-        }
-        let out = pricer(&all_vars[..n], &all_vars[n..]);
-        let mut tape = guard.stop().expect("active Hessian tape");
-        let (value, grad, hess) = tape.value_grad_and_hessian(&out, &all_vars);
-        tape.clear();
-        let h_tt = DMatrix::from_fn(n, n, |i, j| hess[i][j]);
-        let h_tq = DMatrix::from_fn(n, m, |i, b| hess[i][n + b]);
-        let h_qq = DMatrix::from_fn(m, m, |a, b| hess[n + a][n + b]);
-        self.exact_dv01_and_gamma_from_holding(
-            value,
-            &grad[..n],
-            Some(&grad[n..]),
-            &h_tt,
-            Some(&h_tq),
-            Some(&h_qq),
-        )
+        let ift = self.checked_ift()?;
+        let holding = HoldingHessian::record(&self.parameters, &self.quotes, &pricer);
+        ift.quote_hessian(&holding, || SeededJet2Curves::try_new(self))
     }
 
     pub fn try_directional_quote_hessian<F>(
@@ -1155,74 +1314,9 @@ impl CalibratedCurveSystem {
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let m = self.quotes.len();
-        if dir_u.len() != m
-            || dir_v.len() != m
-            || dir_u.iter().any(|x| !x.is_finite())
-            || dir_v.iter().any(|x| !x.is_finite())
-        {
-            return Err(BootstrapError::InvalidInput);
-        }
-        let ift = EquilibratedIft::try_from_system(self)?;
-        let x_u = ift.solve_tangent(dir_u)?;
-        let x_v = ift.solve_tangent(dir_v)?;
-        let n = self.parameters.len();
-
-        let guard = TapeScope::guard_with_hessian();
-        let s_u = TapeScope::with_active(|t| t.input(0.0));
-        let s_v = TapeScope::with_active(|t| t.input(0.0));
-        let base_vars: Vec<_> = self
-            .parameters
-            .iter()
-            .map(|&x| TapeScope::with_active(|t| t.input(x)))
-            .collect();
-        let theta_vars: Vec<_> = (0..n)
-            .map(|p| {
-                let mut v = base_vars[p];
-                if x_u[p] != 0.0 {
-                    v += s_u * x_u[p];
-                }
-                if x_v[p] != 0.0 {
-                    v += s_v * x_v[p];
-                }
-                v
-            })
-            .collect();
-        let out = pricer(&theta_vars);
-        let mut tape = guard.stop().expect("active Hessian tape");
-        let adj = tape.gradient_from(out);
-        let g_theta: Vec<f64> = base_vars.iter().map(|v| adj.gradient(*v)).collect();
-        let (value, g2, h2) = tape.value_grad_and_hessian(&out, &[s_u, s_v]);
-        tape.clear();
-        if !value.is_finite()
-            || g_theta.iter().any(|x| !x.is_finite())
-            || g2.iter().any(|x| !x.is_finite())
-            || h2.iter().any(|row| row.iter().any(|x| !x.is_finite()))
-        {
-            return Err(BootstrapError::Solver(
-                "non-finite holding value, gradient, or directional Hessian".into(),
-            ));
-        }
-
-        let hat_lambda = ift.solve_scaled_adjoint(&g_theta)?;
-        let mut curves_ws = SeededJet2Curves::try_new(self)?;
-        let corr = curves_ws.contract_pair(
-            self,
-            &ift.row_scales,
-            x_u.as_slice(),
-            dir_u,
-            x_v.as_slice(),
-            dir_v,
-            hat_lambda.as_slice(),
-            true,
-        )?;
-        let total = h2[0][1] - corr;
-        if !total.is_finite() {
-            return Err(BootstrapError::Solver(
-                "non-finite directional quote Hessian".into(),
-            ));
-        }
-        Ok(total)
+        EquilibratedIft::check_directions(self.quotes.len(), dir_u, dir_v)?;
+        self.checked_ift()?
+            .directional_quote_hessian(&pricer, dir_u, dir_v, || SeededJet2Curves::try_new(self))
     }
 
     pub fn vjp(&self, p: &[f64]) -> Vec<f64> {
@@ -1235,44 +1329,27 @@ impl CalibratedCurveSystem {
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let guard = TapeScope::guard();
-        let vars: Vec<_> = self
-            .parameters
-            .iter()
-            .map(|&x| TapeScope::with_active(|t| t.input(x)))
-            .collect();
-        let out = pricer(&vars);
-        let adj = TapeScope::gradient_from(out);
-        let pillar: Vec<f64> = vars.iter().map(|v| adj.gradient(*v)).collect();
-        let value = out.val;
-        if let Some(mut tape) = guard.stop() {
-            tape.clear();
-        }
+        let (value, pillar) = TapeScope::value_and_gradient(&self.parameters, pricer);
         (value, self.sensitivity.vjp(&pillar))
     }
     pub fn value_par_dv01_and_gamma<F>(&self, pricer: F) -> (f64, Vec<f64>, DMatrix<f64>)
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let guard = TapeScope::guard_with_hessian();
-        let vars: Vec<_> = self
-            .parameters
-            .iter()
-            .map(|&x| TapeScope::with_active(|t| t.input(x)))
-            .collect();
-        let out = pricer(&vars);
-        let mut tape = guard.stop().expect("active Hessian tape");
-        let (value, g, h) = tape.value_grad_and_hessian(&out, &vars);
-        tape.clear();
-        let k = g.len();
-        let h_eff = DMatrix::from_fn(k, k, |i, j| h[i][j]);
+        let holding = HoldingHessian::record(&self.parameters, &[], |vars, _| pricer(vars));
         if self.has_complete_row_jets()
-            && let Ok(exact) =
-                self.exact_dv01_and_gamma_from_holding(value, &g, None, &h_eff, None, None)
+            && let Ok(ift) = self.checked_ift()
+            && let Ok(exact) = ift.quote_hessian(&holding, || SeededJet2Curves::try_new(self))
         {
             return exact;
         }
-        let mut h_eff = h_eff;
+        let HoldingHessian {
+            value,
+            gradient: g,
+            pillars: mut h_eff,
+            ..
+        } = holding;
+        let k = g.len();
         let j = self.sensitivity.jacobian_dtheta_dq();
         let lambda = if self.instruments.len() == k {
             let g_vec = DVector::from_vec(g.clone());
@@ -1693,30 +1770,15 @@ impl IrsSwapInstrument {
     ) -> T {
         let mut fixed = T::zero();
         let mut floating = T::zero();
-        let mut prev = self.start;
-        let period = Period::from(self.frequency);
-        let mut k = 1i32;
-        while prev < self.end {
-            let next = self
-                .start
-                .add_period(scale_period(period, k), false)
-                .min(self.end);
+        for (prev, next) in swap_periods(self.start, self.end, self.frequency) {
             let tau = self.day_counter.year_fraction(prev, next, None, None);
-            let t = self
-                .day_counter
-                .year_fraction(projection.reference_date(), next, None, None);
-            let p = discount.discount_factor(t);
+            let t_pay = curve_time(&self.day_counter, discount.reference_date(), next);
+            let p = discount.discount_factor(t_pay);
             fixed += p * tau;
-            let a = self
-                .day_counter
-                .year_fraction(projection.reference_date(), prev, None, None);
+            let a = curve_time(&self.day_counter, projection.reference_date(), prev);
+            let t = curve_time(&self.day_counter, projection.reference_date(), next);
             floating +=
                 (projection.discount_factor(a) / projection.discount_factor(t) - T::one()) * p;
-            if next <= prev {
-                break;
-            }
-            prev = next;
-            k = k.saturating_add(1);
         }
         floating / fixed
     }
@@ -1795,14 +1857,15 @@ impl CalibratedMeetingJumpOisCurve {
             || meeting_times.len() != swap_quotes.len()
             || !initial_rate.is_finite()
             || meeting_times.iter().any(|t| !t.is_finite() || *t <= 0.0)
-            || swap_maturities.iter().any(|t| !t.is_finite() || *t <= 0.0)
+            // The annual annuity is summed payment by payment.
+            || swap_maturities.iter().any(|&t| !(t > 0.0 && t <= 10_000.0))
             || swap_quotes.iter().any(|q| !q.is_finite())
             || meeting_times.windows(2).any(|w| w[1] <= w[0])
             || swap_maturities.windows(2).any(|w| w[1] <= w[0])
             || meeting_times
                 .iter()
                 .zip(swap_maturities)
-                .any(|(m, t)| m > t)
+                .any(|(m, t)| m >= t)
             // Sequential scalar solves below rely on each newly introduced
             // meeting jump appearing first in its matching quote residual.
             // If meeting i occurs no later than maturity i-1 it also enters a
@@ -1904,24 +1967,14 @@ impl CalibratedMeetingJumpOisCurve {
         &self,
         pricer: F,
     ) -> (f64, Vec<f64>, Vec<f64>) {
-        let guard = TapeScope::guard();
-        let vars: Vec<_> = self
-            .curve
-            .meeting_jumps
-            .iter()
-            .map(|&x| TapeScope::with_active(|t| t.input(x)))
-            .collect();
-        let out = pricer(
-            &self
-                .curve
-                .to_ad_curve(TapeVar::from_f64(self.curve.initial_rate), &vars),
-        );
-        let adj = TapeScope::gradient_from(out);
-        let m: Vec<f64> = vars.iter().map(|v| adj.gradient(*v)).collect();
-        if let Some(mut tape) = guard.stop() {
-            tape.clear();
-        }
-        let p = self.sensitivity.vjp(&m);
-        (out.val, m, p)
+        let (value, jumps) = TapeScope::value_and_gradient(&self.curve.meeting_jumps, |vars| {
+            pricer(
+                &self
+                    .curve
+                    .to_ad_curve(TapeVar::from_f64(self.curve.initial_rate), vars),
+            )
+        });
+        let quotes = self.sensitivity.vjp(&jumps);
+        (value, jumps, quotes)
     }
 }

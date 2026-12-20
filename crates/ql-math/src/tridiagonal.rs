@@ -1,6 +1,8 @@
 use core::simd::Simd;
 use ql_ad::Real;
 use std::marker::PhantomData;
+use std::ops::{Div, Mul, Sub, SubAssign};
+
 pub fn solve_tridiagonal<T: Real>(
     lower: &[T],
     diag: &[T],
@@ -9,36 +11,53 @@ pub fn solve_tridiagonal<T: Real>(
     out: &mut [T],
     scratch: &mut [T],
 ) {
+    thomas(lower, diag, upper, rhs, out, scratch, T::zero())
+}
+
+fn thomas<T>(
+    lower: &[T],
+    diag: &[T],
+    upper: &[T],
+    rhs: &[T],
+    out: &mut [T],
+    scratch: &mut [T],
+    zero: T,
+) where
+    T: Copy + Div<Output = T> + Mul<Output = T> + Sub<Output = T> + SubAssign,
+{
     let n = diag.len();
     assert!(
         n > 0
-            && lower.len() >= n.saturating_sub(1)
-            && upper.len() >= n.saturating_sub(1)
+            && lower.len() >= n - 1
+            && upper.len() >= n - 1
             && rhs.len() >= n
             && out.len() >= n
             && scratch.len() >= n
     );
-    scratch[0] = if n > 1 { upper[0] / diag[0] } else { T::zero() };
+    scratch[0] = if n > 1 { upper[0] / diag[0] } else { zero };
     out[0] = rhs[0] / diag[0];
     for i in 1..n {
         let den = diag[i] - lower[i - 1] * scratch[i - 1];
-        scratch[i] = if i + 1 < n { upper[i] / den } else { T::zero() };
+        scratch[i] = if i + 1 < n { upper[i] / den } else { zero };
         out[i] = (rhs[i] - lower[i - 1] * out[i - 1]) / den;
     }
-    for i in (0..n.saturating_sub(1)).rev() {
+    for i in (0..n - 1).rev() {
         out[i] -= scratch[i] * out[i + 1];
     }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SimdThomasSolver<const LANES: usize> {
     pub n: usize,
     _p: PhantomData<[f64; LANES]>,
 }
+
 impl<const LANES: usize> SimdThomasSolver<LANES> {
     pub const fn new(n: usize) -> Self {
         Self { n, _p: PhantomData }
     }
 }
+
 macro_rules! impl_simd {
     ($lanes:literal) => {
         impl SimdThomasSolver<$lanes> {
@@ -51,34 +70,15 @@ macro_rules! impl_simd {
                 out: &mut [Simd<f64, $lanes>],
                 scratch: &mut [Simd<f64, $lanes>],
             ) {
-                let n = self.n;
-                assert!(
-                    n > 0
-                        && lower.len() >= n.saturating_sub(1)
-                        && upper.len() >= n.saturating_sub(1)
-                        && diag.len() >= n
-                        && rhs.len() >= n
-                        && out.len() >= n
-                        && scratch.len() >= n
-                );
-                scratch[0] = if n > 1 {
-                    upper[0] / diag[0]
-                } else {
-                    Simd::splat(0.0)
-                };
-                out[0] = rhs[0] / diag[0];
-                for i in 1..n {
-                    let den = diag[i] - lower[i - 1] * scratch[i - 1];
-                    scratch[i] = if i + 1 < n {
-                        upper[i] / den
-                    } else {
-                        Simd::splat(0.0)
-                    };
-                    out[i] = (rhs[i] - lower[i - 1] * out[i - 1]) / den;
-                }
-                for i in (0..n.saturating_sub(1)).rev() {
-                    out[i] -= scratch[i] * out[i + 1];
-                }
+                thomas(
+                    lower,
+                    &diag[..self.n],
+                    upper,
+                    rhs,
+                    out,
+                    scratch,
+                    Simd::splat(0.0),
+                )
             }
         }
     };

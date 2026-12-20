@@ -1,5 +1,5 @@
 //! Black's option on a forward CDS spread, including front-end protection.
-use crate::SurvivalProbabilityCurve;
+use crate::{SurvivalProbabilityCurve, discounted_annuity};
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
 
@@ -830,29 +830,13 @@ pub fn evaluate_schonbucher_cds_swaption_and_fep<T: Real>(
     // Forward survival-contingent risky annuity A(0; T_e, T_e + T_M):
     let u = r + lam;
     let df_surv_te = (-u * te).exp();
-    let ut = u * tm;
-    let annuity_kernel = if ut.val().abs() <= 1e-5 {
-        let ut2 = ut * ut;
-        let ut3 = ut2 * ut;
-        tm * (T::one() - ut * 0.5 + ut2 / 6.0 - ut3 / 24.0)
-    } else {
-        -(-ut).exp_m1() / u
-    };
-    let fwd_rpv01 = df_surv_te * annuity_kernel;
+    let fwd_rpv01 = df_surv_te * discounted_annuity(u, tm);
 
     // Knockout forward CDS par spread S_fwd = (1 - R) * lambda:
     let s_fwd = lgd * lam;
 
     // Front-End Protection (FEP) PV for default prior to option expiry T_e:
-    let u_te = u * te;
-    let fep_kernel = if u_te.val().abs() <= 1e-5 {
-        let u2 = u_te * u_te;
-        let u3 = u2 * u_te;
-        te * (T::one() - u_te * 0.5 + u2 / 6.0 - u3 / 24.0)
-    } else {
-        -(-u_te).exp_m1() / u
-    };
-    let fep_pv = lgd * lam * fep_kernel;
+    let fep_pv = lgd * lam * discounted_annuity(u, te);
     let s_fep = s_fwd + fep_pv / fwd_rpv01.max_val(T::from_f64(1e-8));
 
     // Black-76 under risky annuity numéraire for knockout payer/receiver swaption:
@@ -914,19 +898,6 @@ pub struct OKaneIsdaStandardCdsUpfrontReport<T: Real = f64> {
     pub jump_to_default_jtd_exposure: T,
 }
 
-fn evaluate_okane_isda_standard_cds_upfront_triangle_clean_rpv01<T: Real>(r: T, lam: T, t: T) -> T {
-    let y = r + lam;
-    let yt = y * t;
-    if yt.val().abs() <= 1e-5 {
-        let yt2 = yt * yt;
-        let yt3 = yt2 * yt;
-        let yt4 = yt3 * yt;
-        t * (T::one() - yt * 0.5 + yt2 / 6.0 - yt3 / 24.0 + yt4 / 120.0)
-    } else {
-        -(-yt).exp_m1() / y
-    }
-}
-
 pub fn evaluate_okane_isda_standard_cds_upfront_triangle<T: Real>(
     spec: &OKaneIsdaStandardCdsUpfrontSpec<T>,
 ) -> OKaneIsdaStandardCdsUpfrontReport<T> {
@@ -942,7 +913,7 @@ pub fn evaluate_okane_isda_standard_cds_upfront_triangle<T: Real>(
 
     // Credit triangle hazard rate lambda = S / (1 - R):
     let lam = s / lgd;
-    let rpv01_clean = evaluate_okane_isda_standard_cds_upfront_triangle_clean_rpv01(r, lam, t);
+    let rpv01_clean = discounted_annuity(r + lam, t);
     let accrual_on_default = T::from_f64(0.5) * T::from_f64(0.25) * lam * rpv01_clean;
     let rpv01_dirty = rpv01_clean + accrual_on_default;
 
@@ -954,12 +925,10 @@ pub fn evaluate_okane_isda_standard_cds_upfront_triangle<T: Real>(
     let bp = T::from_f64(1e-4);
     let s_up = s + bp;
     let lam_up = s_up / lgd;
-    let uf_s_up =
-        (s_up - c) * evaluate_okane_isda_standard_cds_upfront_triangle_clean_rpv01(r, lam_up, t);
+    let uf_s_up = (s_up - c) * discounted_annuity(r + lam_up, t);
     let cs01 = spec.notional_amount * (uf_s_up - clean_upfront_frac);
 
-    let uf_r_up =
-        (s - c) * evaluate_okane_isda_standard_cds_upfront_triangle_clean_rpv01(r + bp, lam, t);
+    let uf_r_up = (s - c) * discounted_annuity(r + bp + lam, t);
     let ir01 = spec.notional_amount * (uf_r_up - clean_upfront_frac);
 
     // Jump-to-default (JTD) net protection-buyer exposure = N * (LGD - CleanUpfrontFrac):
@@ -1017,7 +986,7 @@ pub fn evaluate_okane_cds_index_intrinsic_skew_basis<T: Real>(
     for spread in spec.constituent_spreads_s.iter() {
         let si = spread.max_val(T::from_f64(1e-5));
         let lami = si / lgd;
-        let rpvi = evaluate_okane_isda_standard_cds_upfront_triangle_clean_rpv01(r, lami, t);
+        let rpvi = discounted_annuity(r + lami, t);
         avg_s += third * si;
         num_s += third * si * rpvi;
         den_rpv += third * rpvi;
@@ -1031,7 +1000,7 @@ pub fn evaluate_okane_cds_index_intrinsic_skew_basis<T: Real>(
     let mkt_skew_bps = (spec.market_quoted_index_spread - s_intr) * T::from_f64(1e4);
 
     let lam_mkt = spec.market_quoted_index_spread.max_val(T::from_f64(1e-5)) / lgd;
-    let rpv_mkt = evaluate_okane_isda_standard_cds_upfront_triangle_clean_rpv01(r, lam_mkt, t);
+    let rpv_mkt = discounted_annuity(r + lam_mkt, t);
     let mkt_upfront = (spec.market_quoted_index_spread - c) * rpv_mkt;
     let basis_pv_bps = (mkt_upfront - intr_upfront) * T::from_f64(1e4);
 
@@ -1372,8 +1341,7 @@ pub fn evaluate_schonbucher_jamshidian_survival_measure_payer_cds_swaption<T: Re
 
     // Forward risky annuity C(0; T_a, T_b) = exp(-(r + lam0)*T_a) * (1 - exp(-(r + lam_f)*(T_b - T_a))) / (r + lam_f)
     let surv_df_ta = (-(r + lam0) * ta).exp();
-    let fwd_disc = (r + lam_f).max_val(T::from_f64(1e-5));
-    let fwd_rpv01 = surv_df_ta * (T::one() - (-fwd_disc * tenor).exp()) / fwd_disc;
+    let fwd_rpv01 = surv_df_ta * discounted_annuity(r + lam_f, tenor);
 
     // Forward par CDS spread S_0(T_a, T_b) = (1 - R) * lam_f
     let s0 = lgd * lam_f;
@@ -1386,8 +1354,7 @@ pub fn evaluate_schonbucher_jamshidian_survival_measure_payer_cds_swaption<T: Re
     let ko_pv = spec.notional_n * fwd_rpv01 * (s0 * norm_cdf(d1) - k * norm_cdf(d2));
 
     // Front-End Protection (FEP) PV over [0, T_a]
-    let short_disc = (r + lam0).max_val(T::from_f64(1e-5));
-    let fep_pv = spec.notional_n * lgd * (lam0 / short_disc) * (T::one() - surv_df_ta);
+    let fep_pv = spec.notional_n * lgd * lam0 * discounted_annuity(r + lam0, ta);
     let full_pv = ko_pv + fep_pv;
 
     SchonbucherJamshidianCdsSwaptionAnalytics {
@@ -1654,20 +1621,15 @@ pub fn evaluate_okane_brigo_recovery_lock_and_digital_default_swap<T: Real>(
     let lgd_def = T::one() - r_def;
     let lam_true = s_mkt / lgd_def;
     let r = spec.risk_free_rate_r;
-    let total_rate = r + lam_true;
-    let one_minus_df = T::one() - (-total_rate * t).exp();
-
     // Unit-loss Digital Default Swap protection PV = int_0^T lam_true * exp(-(r + lam_true)*u) du
-    let unit_def_pv = (lam_true / total_rate) * one_minus_df;
-    let rpv01 = one_minus_df / total_rate;
-    let s_dds = unit_def_pv / rpv01;
+    let unit_def_pv = lam_true * discounted_annuity(r + lam_true, t);
 
     // Recovery Lock Swap PV: exchanges fixed recovery R_lock for realized recovery R_tau at default time tau <= T
     let rec_lock_pv = unit_def_pv * (spec.recovery_lock_strike_r_lock - r_def);
     let combined_pv = unit_def_pv + rec_lock_pv;
 
     OkaneBrigoRecoveryLockCdsAnalytics {
-        digital_default_swap_par_spread: s_dds,
+        digital_default_swap_par_spread: lam_true,
         default_measure_expected_recovery: r_def,
         recovery_lock_swap_present_value: rec_lock_pv,
         recovery_adjusted_digital_protection_pv: combined_pv,

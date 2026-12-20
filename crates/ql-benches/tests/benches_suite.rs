@@ -15,23 +15,25 @@ fn cross_domain_workload_has_live_forward_partials() {
     assert!(output.d.iter().any(|derivative| derivative.abs() > 1e-9));
 }
 
-#[test]
-fn report_writer_uses_the_supplied_path_and_returns_io_errors() {
-    use ql_benches::{
-        BenchConfig, format_benchmark_report, run_comparison, write_benchmark_report,
-    };
-    let mut rows = [run_comparison(
+fn example_comparison() -> ql_benches::ComparisonRow {
+    ql_benches::run_comparison(
         "example",
-        "Equal numerical workloads",
-        BenchConfig {
+        "Numerical comparison",
+        ql_benches::BenchConfig {
             warmup_iters: 0,
             samples: 1,
             iters_per_sample: 1,
         },
-        1e-12,
+        0.25,
         || 2.0,
-        || 2.0,
-    )];
+        || 2.25,
+    )
+}
+
+#[test]
+fn report_writer_uses_the_supplied_path_and_returns_io_errors() {
+    use ql_benches::{format_benchmark_report, write_benchmark_report};
+    let mut rows = [example_comparison()];
     let directory =
         std::env::temp_dir().join(format!("ql-benchmark-report-{}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
@@ -46,6 +48,56 @@ fn report_writer_uses_the_supplied_path_and_returns_io_errors() {
     assert!(format_benchmark_report(&rows).is_err());
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(directory).unwrap();
+}
+
+#[test]
+fn report_uses_the_central_pair_and_checks_both_parity_fields() {
+    use ql_benches::{ComparisonRow, format_benchmark_report};
+    let mut row = ComparisonRow {
+        baseline_median_ns: 30.0,
+        sota_median_ns: 10.0,
+        speedup: 3.0,
+        ..example_comparison()
+    };
+    let slower = ComparisonRow {
+        baseline_median_ns: 10.0,
+        speedup: 1.0,
+        ..row.clone()
+    };
+    let report = format_benchmark_report(&[row.clone(), slower]).unwrap();
+    assert!(report.contains("median **2.00x**, mean **2.00x**"));
+    assert!(!report.contains("--scale 5"));
+    for bad in [f64::NAN, f64::INFINITY, -0.5, 0.251] {
+        row.max_abs_diff = bad;
+        assert!(format_benchmark_report(std::slice::from_ref(&row)).is_err());
+        row.max_abs_diff = row.parity_tol;
+        row.parity_diff = bad;
+        assert!(format_benchmark_report(std::slice::from_ref(&row)).is_err());
+        row.parity_diff = row.parity_tol;
+    }
+    row.speedup = f64::INFINITY;
+    assert!(format_benchmark_report(&[row]).is_err());
+}
+
+#[test]
+fn repeatability_checks_keep_timings_and_parity_but_do_not_affect_speedups() {
+    use ql_benches::{benchmark_mvncdf_plackett_expm_frechet_aaa, format_benchmark_report};
+    let mut repeat = benchmark_mvncdf_plackett_expm_frechet_aaa(1);
+    repeat.baseline_median_ns = 420.0;
+    repeat.sota_median_ns = 10.0;
+    repeat.speedup = 42.0;
+    let report = format_benchmark_report(std::slice::from_ref(&repeat)).unwrap();
+    assert!(report.contains("Repeatability only"));
+    assert!(report.contains("420.00 (IQR") && report.contains("10.00 (IQR"));
+    assert!(report.contains("| — |") && report.contains("No distinct implementations"));
+
+    let mut comparison = example_comparison();
+    comparison.speedup = 1.5;
+    let mixed = format_benchmark_report(&[repeat.clone(), comparison]).unwrap();
+    assert!(mixed.contains("median **1.50x**, mean **1.50x**"));
+    assert!(!mixed.contains("42.00x"));
+    repeat.parity_ok = false;
+    assert!(format_benchmark_report(&[repeat]).is_err());
 }
 
 #[test]
@@ -129,32 +181,63 @@ fn resolved_convertible_adapter_preserves_order_and_signed_units() {
 }
 
 #[test]
-fn w12_empty_comparisons_do_not_run_or_claim_parity() {
-    use ql_benches::{BenchConfig, run_comparison};
-    let called = std::cell::Cell::new(0);
+fn empty_measurements_skip_warmup() {
+    use ql_benches::{BenchConfig, harness::measure_ns, run_comparison};
+    let never = || -> f64 { panic!("empty measurement") };
     for (samples, iters_per_sample) in [(0, 1), (1, 0)] {
-        let r = run_comparison(
-            "empty",
-            "empty",
-            BenchConfig {
-                warmup_iters: 3,
-                samples,
-                iters_per_sample,
-            },
-            0.0,
-            || {
-                called.set(called.get() + 1);
-                1.0
-            },
-            || {
-                called.set(called.get() + 1);
-                2.0
-            },
-        );
-        assert_eq!(called.get(), 0);
-        assert!(!r.parity_ok && r.parity_diff.is_nan());
-        assert_eq!(r.speedup, 0.0);
+        let cfg = BenchConfig {
+            warmup_iters: 3,
+            samples,
+            iters_per_sample,
+        };
+        assert_eq!(measure_ns(cfg, never), (0.0, 0.0, 0.0));
+        let row = run_comparison("empty", "empty", cfg, 0.0, never, never);
+        assert!(!row.parity_ok && row.parity_diff.is_nan());
+        assert_eq!(row.speedup, 0.0);
     }
+}
+
+#[test]
+fn nonfinite_measurements_survive_later_finite_results() {
+    use ql_benches::{BenchConfig, harness::measure_ns};
+    let cfg = BenchConfig {
+        warmup_iters: 1,
+        samples: 2,
+        iters_per_sample: 2,
+    };
+    for (index, expected) in [
+        (0, f64::NAN),
+        (1, f64::INFINITY),
+        (3, f64::NEG_INFINITY),
+        (4, 5.0),
+    ] {
+        let mut values = [1.0, 2.0, 3.0, 4.0, 5.0];
+        values[index] = expected;
+        let mut values = values.into_iter();
+        let (_, _, result) = measure_ns(cfg, || values.next().unwrap());
+        assert_eq!(values.len(), 0);
+        assert_eq!(result.to_bits(), expected.to_bits());
+    }
+}
+
+#[test]
+fn empty_sampling_override_skips_custom_and_single_sample_suites() {
+    let registry = ql_benches::benchmark_suite_registry();
+    ql_benches::harness::with_config_override(2, 0, || {
+        for number in (184..=210).chain(151..=163) {
+            let row = registry[number - 1](1);
+            assert!(!row.parity_ok, "{}", row.id);
+            assert!(
+                row.parity_diff.is_nan() && row.max_abs_diff.is_nan(),
+                "{}",
+                row.id
+            );
+            assert_eq!(row.speedup, 0.0, "{}", row.id);
+            if (158..=162).contains(&number) {
+                assert_eq!(row.category, "8", "{}", row.id);
+            }
+        }
+    });
 }
 
 fn assert_category8_suite(bench: fn(usize) -> ql_benches::ComparisonRow, expected_id: &str) {

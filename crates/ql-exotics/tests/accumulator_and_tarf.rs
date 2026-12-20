@@ -235,6 +235,65 @@ fn accumulator_and_decumulator_barrier_infinity_equals_exact_vanilla_strip() {
 // =============================================================================
 
 #[test]
+fn accumulator_and_tarf_use_the_requested_philox_path_prefix() {
+    let d0 = Date::from_ymd(2025, 1, 2).unwrap();
+    let d1 = d0.add_days(365);
+    let c = Dual::<1>::from_value;
+    let spot = Dual::variable(100.0, 0);
+    let market = flat_market(d0, d1, c(0.0), c(0.0), c(0.2));
+    // Both one-period contracts pay the same forward payoff.
+    let acc = DatedAccumulator::new(
+        AccumulatorKind::Accumulator,
+        AccumulatorPosition::Long,
+        vec![AccumulatorFixing::new(d1, d1, c(99.0), c(1.0), c(1.0))],
+        None,
+        0,
+        KnockOutSettlementTiming::PeriodEnd,
+    )
+    .unwrap();
+    let tarf = DatedTarf::new(
+        TarfDirection::Buy,
+        TarfPosition::Long,
+        vec![TarfFixing::new(d1, d1, c(99.0), c(1.0), c(1.0), c(1.0))],
+        c(10.0),
+        TargetRedemptionCapMode::FullFinalCoupon,
+    )
+    .unwrap();
+    let seed = 41;
+    let rng = ql_math::PhiloxRng::new(seed);
+    for num_paths in 1..=5 {
+        let mut stats = ql_math::sample_moments::AntitheticStats::new(true);
+        for i in 0..num_paths {
+            let z = rng.normal4((i / 2) as u64, 0)[0];
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            stats
+                .push(100.0 * (-0.02 + 0.2 * sign * z).exp() - 99.0)
+                .unwrap();
+        }
+        let (price, se) = stats.finish().unwrap();
+        let ac = AccumulatorMcConfig {
+            num_paths,
+            seed,
+            ..Default::default()
+        };
+        let tc = TarfMcConfig {
+            num_paths,
+            seed,
+            ..Default::default()
+        };
+        for out in [
+            acc.price_mc(d0, spot, &[], &market, &ac).unwrap(),
+            tarf.price_mc(d0, spot, &[], &market, &tc).unwrap(),
+        ] {
+            assert_eq!(out.num_paths, num_paths);
+            assert_close(out.price.val, price, 1e-12, "forward");
+            assert_close(out.price.d[0], (price + 99.0) / 100.0, 1e-14, "delta");
+            assert_close(out.std_error, se, 1e-12, "sampling error");
+        }
+    }
+}
+
+#[test]
 fn accumulator_and_decumulator_grid_vs_mc_parity_and_timings() {
     let d0 = Date::from_ymd(2025, 4, 1).unwrap();
     let d_max = d0.add_days(400);

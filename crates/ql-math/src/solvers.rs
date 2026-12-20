@@ -89,6 +89,39 @@ fn checked_small_solve_inner<T: Real, const N: usize>(
     }
     Some(x)
 }
+
+pub(crate) enum RootBracket {
+    Exact(f64),
+    OppositeSigns(f64, f64),
+}
+
+pub(crate) fn root_tolerance(x: f64, tol: f64) -> f64 {
+    2.0 * f64::EPSILON * x.abs() + 0.5 * tol
+}
+
+pub(crate) fn checked_bracket(
+    mut f: impl FnMut(f64) -> f64,
+    a: f64,
+    b: f64,
+    tol: f64,
+) -> Result<RootBracket, MathError> {
+    if !a.is_finite() || !b.is_finite() || !tol.is_finite() || tol < 0.0 {
+        return Err(MathError::NotBracketed);
+    }
+    let (fa, fb) = (f(a), f(b));
+    if !fa.is_finite() || !fb.is_finite() {
+        Err(MathError::NotBracketed)
+    } else if fa == 0.0 {
+        Ok(RootBracket::Exact(a))
+    } else if fb == 0.0 {
+        Ok(RootBracket::Exact(b))
+    } else if fa.is_sign_positive() != fb.is_sign_positive() {
+        Ok(RootBracket::OppositeSigns(fa, fb))
+    } else {
+        Err(MathError::NotBracketed)
+    }
+}
+
 pub fn brent_solve<F: FnMut(f64) -> f64>(
     mut f: F,
     mut a: f64,
@@ -96,20 +129,10 @@ pub fn brent_solve<F: FnMut(f64) -> f64>(
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
-    if !a.is_finite() || !b.is_finite() || !tol.is_finite() || tol < 0.0 {
-        return Err(MathError::NotBracketed);
-    }
-    let mut fa = f(a);
-    let mut fb = f(b);
-    if !fa.is_finite() || !fb.is_finite() || (fa > 0.0 && fb > 0.0) || (fa < 0.0 && fb < 0.0) {
-        return Err(MathError::NotBracketed);
-    }
-    if fa == 0.0 {
-        return Ok(a);
-    }
-    if fb == 0.0 {
-        return Ok(b);
-    }
+    let (mut fa, mut fb) = match checked_bracket(&mut f, a, b, tol)? {
+        RootBracket::Exact(x) => return Ok(x),
+        RootBracket::OppositeSigns(fa, fb) => (fa, fb),
+    };
     let mut c = b;
     let mut fc = fb;
     let mut d = b - a;
@@ -129,12 +152,10 @@ pub fn brent_solve<F: FnMut(f64) -> f64>(
             fb = fc;
             fc = fa;
         }
-        let tol1 = 2.0 * f64::EPSILON * b.abs() + 0.5 * tol;
-        // Form the half-distance after scaling each endpoint.  Computing
-        // `c - b` first overflows for a perfectly valid bracket such as
-        // `[-1e308, 1e308]`.
-        let xm = 0.5 * c - 0.5 * b;
-        if xm.abs() <= tol1 || fb == 0.0 {
+        let tol1 = root_tolerance(b, tol);
+        // Compute (c - b) / 2 without overflowing or halving subnormals first.
+        let xm = c.midpoint(-b);
+        if xm.abs() <= tol1 {
             return Ok(b);
         }
         if e.abs() >= tol1 && fa.abs() > fb.abs() {
@@ -172,15 +193,17 @@ pub fn brent_solve<F: FnMut(f64) -> f64>(
             return Err(MathError::NotBracketed);
         }
         fb = f(b);
-        if !b.is_finite() || !fb.is_finite() {
+        if !fb.is_finite() {
             return Err(MathError::NotBracketed);
+        }
+        if fb == 0.0 {
+            return Ok(b);
         }
     }
     Err(MathError::MaxIterations)
 }
 fn accept_derivative_step<F: FnMut(f64) -> (f64, f64)>(
     x: f64,
-    v: f64,
     step: f64,
     tol: f64,
     mut eval_vd: F,
@@ -196,17 +219,12 @@ fn accept_derivative_step<F: FnMut(f64) -> (f64, f64)>(
     if !v_next.is_finite() {
         return Err(MathError::Singular);
     }
-    let step_small = step.abs() <= tol * (1.0 + n.abs());
-    let roundoff_step =
-        v_next.abs() <= v.abs() && step.abs() <= 4.0 * f64::EPSILON * (1.0 + n.abs());
-    let next_disp = if d_next.is_finite() && d_next != 0.0 {
-        (v_next / d_next).abs()
-    } else {
-        f64::INFINITY
-    };
-    let displacement_small = next_disp <= tol.max(4.0 * f64::EPSILON) * (1.0 + n.abs());
-    if (step_small || n == x || displacement_small)
-        && (v_next == 0.0 || v_next.abs() < v.abs() || roundoff_step || displacement_small)
+    // A Halley step can vanish at a stationary point far from a root.
+    // Test the residual in units of displacement at the new point.
+    if v_next == 0.0
+        || (d_next.is_finite()
+            && d_next != 0.0
+            && (v_next / d_next).abs() <= tol.max(4.0 * f64::EPSILON) * (1.0 + n.abs()))
     {
         return Ok((n, true));
     }
@@ -227,13 +245,16 @@ pub fn newton_solve<F: FnMut(f64) -> (f64, f64)>(
     }
     for _ in 0..max_iter {
         let (v, d) = f(x);
-        if !v.is_finite() || !d.is_finite() || d == 0.0 {
+        if !v.is_finite() || !d.is_finite() {
             return Err(MathError::Singular);
         }
         if v == 0.0 {
             return Ok(x);
         }
-        let (n, converged) = accept_derivative_step(x, v, v / d, tol, &mut f)?;
+        if d == 0.0 {
+            return Err(MathError::Singular);
+        }
+        let (n, converged) = accept_derivative_step(x, v / d, tol, &mut f)?;
         if converged {
             return Ok(n);
         }
@@ -274,7 +295,7 @@ pub fn halley_solve<F: FnMut(f64) -> (f64, f64, f64)>(
             return Err(MathError::Singular);
         }
         let step = 2.0 * vn * dn / den;
-        let (n, converged) = accept_derivative_step(x, v, step, tol, |t| {
+        let (n, converged) = accept_derivative_step(x, step, tol, |t| {
             let (vn, dn, _) = f(t);
             (vn, dn)
         })?;
@@ -311,23 +332,14 @@ pub fn brent_solve_ad_analytic<T: Real, F: FnMut(T) -> T, D: FnOnce(f64) -> (T, 
     tol: f64,
     max_iter: usize,
 ) -> Result<T, MathError> {
-    let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
-    let result = (|| {
-        let root = solve_root_detached(&mut f, saved, |fp| brent_solve(fp, a, b, tol, max_iter))?;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let root = solve_root_detached(&mut f, |fp| brent_solve(fp, a, b, tol, max_iter))?;
         let (fx, fxx) = derivatives(root);
         lift_scaled_root(root, f, fx, fxx)
-    })();
-    if let Some((len, mark)) = saved.filter(|_| result.is_err()) {
-        ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-    }
-    result
+    })
 }
 
-pub(crate) fn solve_root_detached<T, F, S>(
-    f: &mut F,
-    saved: Option<(usize, usize)>,
-    solve_primal: S,
-) -> Result<f64, MathError>
+pub(crate) fn solve_root_detached<T, F, S>(f: &mut F, solve_primal: S) -> Result<f64, MathError>
 where
     T: Real,
     F: FnMut(T) -> T,
@@ -335,16 +347,15 @@ where
 {
     let mut nonfinite = false;
     let root = solve_primal(&mut |x| {
-        let y = f(T::from_f64(x));
-        if let Some((len, mark)) = saved {
-            ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-        }
-        if y.all_lanes_finite() {
-            y.val()
-        } else {
-            nonfinite = true;
-            f64::NAN
-        }
+        ql_ad::TapeScope::probe(|| {
+            let y = f(T::from_f64(x));
+            if y.all_lanes_finite() {
+                y.val()
+            } else {
+                nonfinite = true;
+                f64::NAN
+            }
+        })
     });
     if nonfinite {
         Err(MathError::NonFiniteEvaluation)
@@ -387,28 +398,6 @@ pub(crate) fn lift_scaled_root<T: Real, F: FnMut(T) -> T>(
     })
 }
 
-#[inline(always)]
-pub(crate) fn probe_detached<T: Real, F: FnMut(T) -> T>(
-    f: &mut F,
-    x: f64,
-    saved: Option<(usize, usize)>,
-) -> T {
-    let y = f(T::from_f64(x));
-    let recorded_on_tape = saved.is_some_and(|(len, mark)| {
-        ql_ad::TapeScope::try_with_active(|t| {
-            let recorded = t.len() > len;
-            t.truncate_to(len, mark);
-            recorded
-        })
-        .unwrap_or(false)
-    });
-    // Detach truncated nodes, but preserve unrecorded forward lanes/variables.
-    if recorded_on_tape {
-        T::from_f64(y.val())
-    } else {
-        y
-    }
-}
 pub fn levenberg_marquardt<F>(
     mut theta: DVector<f64>,
     residual: F,
@@ -570,13 +559,20 @@ impl MonotoneBracket {
 pub fn bracket_monotone_spread<E>(
     at_zero: f64,
     dir: f64,
+    eval: impl FnMut(f64) -> Result<Option<f64>, E>,
+) -> Result<Option<MonotoneBracket>, E> {
+    bracket_from_trial(at_zero, 0.01 * dir, eval)
+}
+
+fn bracket_from_trial<E>(
+    at_zero: f64,
+    mut trial: f64,
     mut eval: impl FnMut(f64) -> Result<Option<f64>, E>,
 ) -> Result<Option<MonotoneBracket>, E> {
-    if !at_zero.is_finite() || at_zero == 0.0 || !dir.is_finite() || dir == 0.0 {
+    if !at_zero.is_finite() || at_zero == 0.0 {
         return Ok(None);
     }
     let mut good = 0.0;
-    let mut trial = 0.01 * dir;
     let mut bad = None;
     for _ in 0..1150 {
         if !trial.is_finite() || trial == good || bad == Some(trial) {
@@ -600,7 +596,10 @@ pub fn bracket_monotone_spread<E>(
             Some(_) => good = trial,
             None => bad = Some(trial),
         }
-        trial = bad.map_or(2.0 * trial, |stop| good + 0.5 * (stop - good));
+        trial = bad.map_or_else(
+            || (2.0 * trial).clamp(f64::MIN, f64::MAX),
+            |stop| good + 0.5 * (stop - good),
+        );
     }
     Ok(None)
 }
@@ -613,17 +612,31 @@ pub fn solve_monotone_spread_brent<E>(
     dir: f64,
     max_iter: usize,
     no_root: E,
-    mut eval: impl FnMut(f64) -> Result<Option<f64>, E>,
+    eval: impl FnMut(f64) -> Result<Option<f64>, E>,
 ) -> Result<f64, E> {
-    if !at_zero.is_finite() {
-        return Err(no_root);
-    }
+    solve_monotone_spread_with_bracket(at_zero, 0.01 * dir, max_iter, no_root, eval)
+        .map(|(root, _)| root)
+}
+
+/// Solve a spread equation starting at zero with a signed first trial.
+/// Returns the root and the bracketing interval for any subsequent refinement.
+/// As in [`bracket_monotone_spread`], `Ok(None)` denotes an inadmissible trial.
+pub fn solve_monotone_spread_with_bracket<E>(
+    at_zero: f64,
+    first_trial: f64,
+    max_iter: usize,
+    no_root: E,
+    mut eval: impl FnMut(f64) -> Result<Option<f64>, E>,
+) -> Result<(f64, (f64, f64)), E> {
     if at_zero == 0.0 {
-        return Ok(0.0);
+        return Ok((0.0, (0.0, 0.0)));
     }
-    match bracket_monotone_spread(at_zero, dir, &mut eval)? {
-        Some(MonotoneBracket::Exact { root, .. }) => Ok(root),
-        Some(MonotoneBracket::Bracket { lo, hi }) => {
+    let Some(bracket) = bracket_from_trial(at_zero, first_trial, &mut eval)? else {
+        return Err(no_root);
+    };
+    let root = match bracket {
+        MonotoneBracket::Exact { root, .. } => root,
+        MonotoneBracket::Bracket { lo, hi } => {
             let mut fatal = None;
             let res = brent_solve(
                 |s| {
@@ -645,11 +658,10 @@ pub fn solve_monotone_spread_brent<E>(
                 max_iter,
             );
             if let Some(e) = fatal {
-                Err(e)
-            } else {
-                res.map_err(|_| no_root)
+                return Err(e);
             }
+            res.map_err(|_| no_root)?
         }
-        None => Err(no_root),
-    }
+    };
+    Ok((root, bracket.bounds()))
 }

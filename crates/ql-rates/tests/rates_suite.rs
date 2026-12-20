@@ -64,6 +64,114 @@ mod rates_suite {
     }
 
     #[test]
+    fn lmm_rfr_caplets_match_forward_and_in_arrears_variances() {
+        let (forward, shift, vol, tau) = (0.03, 0.01, 0.25, 0.5);
+        for start in [0.0, 1.0] {
+            let mut model = ForwardMarketModel {
+                tenor_times: vec![start, start + tau],
+                initial_forwards: vec![forward],
+                initial_df_t0: 0.99,
+                displacements: vec![shift],
+                volatilities: vec![vol],
+                corr_decay: 0.1,
+                corr_floor: 0.0,
+                backward_looking_rfr: false,
+            };
+            let exact =
+                price_lyashenko_mercurio_fmm_caplet_and_swaption(&LyashenkoMercurioFmmSpec {
+                    notional: 1.0,
+                    exercise_time_t0: start,
+                    period_accruals: vec![tau],
+                    forward_rates: vec![forward],
+                    discount_factors: vec![model.discount_factor_0(1)],
+                    fmm_volatilities: vec![vol],
+                    displacement_shift: shift,
+                    inter_period_correlation_decay: 0.1,
+                    strike: forward,
+                    is_payer_or_caplet: true,
+                });
+            for (in_arrears, expected) in [
+                (false, exact.forward_looking_caplet_npv),
+                (true, exact.backward_looking_rfr_caplet_npv),
+            ] {
+                model.backward_looking_rfr = in_arrears;
+                let price = model.price_caplet_mc(0, forward, 32_768, 17);
+                assert!(
+                    (price - expected).abs() <= 0.04 * expected,
+                    "{price} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lmm_rfr_accrual_step_retains_half_the_covariance_with_later_forwards() {
+        let (f, g, vol, rho) = (0.02_f64, 0.03_f64, 0.25_f64, 0.5_f64);
+        let model = ForwardMarketModel {
+            tenor_times: vec![0.0, 1.0, 2.0],
+            initial_forwards: vec![f, g],
+            initial_df_t0: 1.0,
+            displacements: vec![],
+            volatilities: vec![vol; 2],
+            corr_decay: -rho.ln(),
+            corr_floor: 0.0,
+            backward_looking_rfr: true,
+        };
+        // The first annual period has one linearly decaying and one full-volatility rate.
+        let rng = ql_mc::PhiloxRng::new(17);
+        let [z, _, bridge, _] = rng.normal4(0, 2);
+        let zg = rho * z + (1.0 - rho * rho).sqrt() * rng.normal4(0, 3)[0];
+        let g1 = g * (vol * zg - 0.5 * vol * vol).exp();
+        let drift = -0.25 * rho * vol * vol * (g / (1.0 + g) + g1 / (1.0 + g1));
+        let shock = vol * (0.5 * z + bridge / 12.0_f64.sqrt());
+        let expected = f * (drift - vol * vol / 6.0 + shock).exp();
+        // Taking a ratio cancels the later realized numeraire factor on this path.
+        let first = model.price_caplet_mc(0, -1.0, 1, 17);
+        let second = model.price_caplet_mc(1, -1.0, 1, 17);
+        assert!((first / second - 1.0 - expected).abs() < 1e-14);
+    }
+
+    #[test]
+    fn lmm_zero_volatility_preserves_displaced_rates_and_deltas() {
+        type D = Dual<1>;
+        for (rate, shift) in [
+            (0.0, 0.0),
+            (1e-10, 0.0),
+            (-0.01, 0.01),
+            (-0.005, 0.0),
+            (0.025, 1e16),
+        ] {
+            let mut model = ForwardMarketModel {
+                tenor_times: vec![0.5, 1.0],
+                initial_forwards: vec![D::variable(rate, 0)],
+                initial_df_t0: D::one(),
+                displacements: vec![D::from_value(shift)],
+                volatilities: vec![D::zero()],
+                corr_decay: 0.1,
+                corr_floor: 0.0,
+                backward_looking_rfr: false,
+            };
+            let strike = rate - 0.01;
+            let df = 1.0 / (1.0 + 0.5 * rate);
+            for in_arrears in [false, true] {
+                model.backward_looking_rfr = in_arrears;
+                let pv = model.price_caplet_mc(0, D::from_value(strike), 1, 17);
+                assert!((pv.val - 0.5 * (rate - strike) * df).abs() < 1e-16);
+                assert!((pv.d[0] - 0.5 * (1.0 + 0.5 * strike) * df * df).abs() < 1e-15);
+            }
+            if rate + shift > 0.0 && shift == 0.0 {
+                model.initial_forwards[0] = D::from_value(rate);
+                model.volatilities[0] = D::variable(0.0, 0);
+                model.backward_looking_rfr = false;
+                let price = model.price_caplet_mc(0, D::from_value(strike), 1, 17);
+                let z = ql_mc::PhiloxRng::new(17).normal4(0, 0)[0];
+                let vega = 0.5 * df * rate * 0.5_f64.sqrt() * z;
+                assert!((price.d[0] - vega).abs() < 1e-14 * vega.abs());
+            }
+        }
+    }
+
+    #[test]
     fn lmm_clamps_mismatched_tenor_lengths() {
         let model = ForwardMarketModel {
             tenor_times: vec![0.0, 0.5],

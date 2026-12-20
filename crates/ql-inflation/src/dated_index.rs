@@ -1,7 +1,7 @@
 //! Monthly and quarterly CPI levels. Index availability and cashflow observation
 //! lag are distinct. Forecasts are requested only for periods the index may project.
 use crate::ZeroInflationCurve;
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_time::{Date, TimeError, days_in_month};
 use thiserror::Error;
 
@@ -118,7 +118,7 @@ fn resolve_level<T: Real, E: From<DatedCpiError>>(
     if let Some(v) = historical {
         return Ok(T::from_f64(v));
     }
-    Ok(checked_level(forecast(period)?)?)
+    TapeScope::rollback_on_err(|| Ok(checked_level(forecast(period)?)?))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,14 +296,16 @@ impl CpiObservation {
         history: &MonthlyCpiHistory,
         mut forecast: impl FnMut(Date) -> Result<T, E>,
     ) -> Result<T, E> {
-        let first = index.monthly_level(self.first, as_of, history, &mut forecast)?;
-        let Some(month) = self.second else {
-            return Ok(first);
-        };
-        let second = index.monthly_level(month, as_of, history, forecast)?;
-        Ok(checked_level(ZeroInflationCurve::interpolated_cpi(
-            first, second, self.day, self.days,
-        ))?)
+        TapeScope::rollback_on_err(|| {
+            let first = index.monthly_level(self.first, as_of, history, &mut forecast)?;
+            let Some(month) = self.second else {
+                return Ok(first);
+            };
+            let second = index.monthly_level(month, as_of, history, forecast)?;
+            Ok(checked_level(ZeroInflationCurve::interpolated_cpi(
+                first, second, self.day, self.days,
+            ))?)
+        })
     }
 }
 
@@ -467,11 +469,13 @@ impl QuarterlyCpiObservation {
         history: &QuarterlyCpiHistory,
         mut forecast: impl FnMut(Date) -> Result<T, E>,
     ) -> Result<T, E> {
-        let a = index.quarterly_level(self.first, as_of, history, &mut forecast)?;
-        let Some((second_q, w)) = self.second_quarter() else {
-            return Ok(a);
-        };
-        let b = index.quarterly_level(second_q, as_of, history, forecast)?;
-        Ok(checked_level((b - a).mul_add(T::from_f64(w), a))?)
+        TapeScope::rollback_on_err(|| {
+            let a = index.quarterly_level(self.first, as_of, history, &mut forecast)?;
+            let Some((second_q, w)) = self.second_quarter() else {
+                return Ok(a);
+            };
+            let b = index.quarterly_level(second_q, as_of, history, forecast)?;
+            Ok(checked_level((b - a).mul_add(T::from_f64(w), a))?)
+        })
     }
 }

@@ -779,20 +779,11 @@ impl CalibratedInflationCurve {
     where
         F: Fn(&ZeroInflationCurve<TapeVar>) -> TapeVar,
     {
-        let guard = TapeScope::guard();
-        let vars: Vec<_> = self
-            .curve
-            .zero_rates
-            .iter()
-            .map(|&x| TapeScope::with_active(|t| t.input(x)))
-            .collect();
-        let curve = self.curve.to_ad(&vars);
-        let out = f(&curve);
-        let adj = TapeScope::gradient_from(out);
-        let pillar: Vec<f64> = vars.iter().map(|v| adj.gradient(*v)).collect();
-        let _ = guard.stop();
-        let q = &self.sensitivities.transpose() * nalgebra::DVector::from_vec(pillar);
-        (out.val, q.iter().copied().collect())
+        let (value, pillar) = TapeScope::value_and_gradient(&self.curve.zero_rates, |vars| {
+            f(&self.curve.to_ad(vars))
+        });
+        let q = self.sensitivities.transpose() * nalgebra::DVector::from_vec(pillar);
+        (value, q.as_slice().to_vec())
     }
 }
 

@@ -32,9 +32,7 @@ use ql_ad::{Real, TapeScope};
 use ql_math::{erfc, try_incomplete_beta_f64};
 use thiserror::Error;
 
-use crate::{
-    empirical_expected_shortfall, empirical_var, gaussian_expected_shortfall, gaussian_var,
-};
+use crate::{empirical_var_and_es, gaussian_expected_shortfall, gaussian_var};
 
 // ============================================================================
 // Errors & Core Enums
@@ -437,16 +435,25 @@ pub fn basel_traffic_light(
     })
 }
 
-/// Compute $\ln(1 + u) - u$ without catastrophic cancellation near $u = 0$.
-#[inline]
-fn ln_1p_minus_u(u: f64) -> f64 {
-    if u.abs() < 1e-4 {
-        // Exact alternating Maclaurin series: -u^2 * (1/2 - u/3 + u^2/4 - u^3/5 + u^4/6)
-        let u2 = u * u;
-        -u2 * (0.5 - u * (1.0 / 3.0 - u * (0.25 - u * (0.2 - u / 6.0))))
-    } else {
-        u.ln_1p() - u
+/// Nonnegative contribution x log(x/e) - (x-e) to the binomial log likelihood ratio.
+fn deviance_term(x: f64, expected: f64) -> f64 {
+    let delta = x - expected;
+    if delta.abs() > 0.5 * expected {
+        let ratio = x / expected;
+        let log_ratio = if ratio.is_finite() {
+            ratio.ln()
+        } else {
+            // A subnormal nominal probability can overflow the ratio.
+            x.ln() - expected.ln()
+        };
+        return x * log_ratio - delta;
     }
+    let u = delta / expected;
+    if u.abs() < 1e-3 {
+        // (1+u) log(1+u) - u, expanded about the null.
+        return delta * u * (0.5 - u * (1. / 6. - u * (1. / 12. - u * (1. / 20. - u / 30.))));
+    }
+    x * u.ln_1p() - delta
 }
 
 /// Kupiec (1995) Proportion-of-Failures (`POF`) unconditional coverage test with exact
@@ -472,23 +479,16 @@ pub fn kupiec_pof_test(
     let q = confidence;
     let p = 1.0 - q;
     let p_hat = x / n;
-    let q_hat = (observations - exceptions) as f64 / n;
+    let y = (observations - exceptions) as f64;
 
     let lr_uc = if exceptions == 0 {
         // Exact limit as p_hat -> 0+: -2 * N * ln(1 - p) = -2 * N * ln(q)
-        (-2.0 * n * q.ln()).max(0.0)
+        -2.0 * n * q.ln()
     } else if exceptions == observations {
         // Exact limit as p_hat -> 1-: -2 * N * ln(p)
-        (-2.0 * n * p.ln()).max(0.0)
+        -2.0 * n * (-q).ln_1p()
     } else {
-        // Cancellation-free KL divergence:
-        // x ln(p_hat / p) + (n - x) ln(q_hat / q)
-        //   = n * (p_hat - p)^2 / (p * q) + x * (ln(1 + dp) - dp) + (n - x) * (ln(1 + dq) - dq)
-        let diff = p_hat - p;
-        let dp = diff / p;
-        let dq = (q_hat - q) / q;
-        let kl = n * (diff * diff) / (p * q) + x * ln_1p_minus_u(dp) + (n - x) * ln_1p_minus_u(dq);
-        (2.0 * kl).max(0.0)
+        2.0 * (deviance_term(x, n * p) + deviance_term(y, n * q))
     };
 
     Ok(KupiecPofResult {
@@ -775,33 +775,37 @@ pub fn try_acerbi_szekely_z1_z2<T: Real>(
     TapeScope::rollback_on_err(|| {
         validate_tail_series(pnls, vars, expected_shortfalls, confidence)?;
         validate_threshold(exception_threshold)?;
-        let n = pnls.len();
-        let mut ratio_sum = T::zero();
-        let mut n_exc = 0usize;
-        for i in 0..n {
-            validate_tail_row(i, pnls[i], vars[i], expected_shortfalls[i])?;
-            let loss = -pnls[i];
-            if loss.val() > vars[i].val() + exception_threshold {
-                ratio_sum += loss / expected_shortfalls[i];
-                n_exc += 1;
-            }
-        }
-
-        let z1 = if n_exc > 0 {
-            Some(T::one() - ratio_sum / T::from_f64(n_exc as f64))
-        } else {
-            None
-        };
-        let alpha = 1.0 - confidence;
-        let z2 = T::one() - ratio_sum / T::from_f64(n as f64 * alpha);
-
-        if z1.is_some_and(|v| !v.all_lanes_finite()) || !z2.all_lanes_finite() {
-            return Err(MarketRiskBacktestError::NonFiniteValue(
-                "Acerbi-Szekely Z1/Z2",
-            ));
-        }
-        Ok((z1, z2, n_exc))
+        acerbi_statistics(pnls, vars, expected_shortfalls, confidence, |i| {
+            -pnls[i].val() > vars[i].val() + exception_threshold
+        })
     })
+}
+
+fn acerbi_statistics<T: Real>(
+    pnls: &[T],
+    vars: &[T],
+    expected_shortfalls: &[T],
+    confidence: f64,
+    is_exception: impl Fn(usize) -> bool,
+) -> Result<(Option<T>, T, usize), MarketRiskBacktestError> {
+    let mut ratio_sum = T::zero();
+    let mut n_exc = 0usize;
+    for i in 0..pnls.len() {
+        validate_tail_row(i, pnls[i], vars[i], expected_shortfalls[i])?;
+        if is_exception(i) {
+            ratio_sum += -pnls[i] / expected_shortfalls[i];
+            n_exc += 1;
+        }
+    }
+
+    let z1 = (n_exc > 0).then(|| T::one() - ratio_sum / T::from_f64(n_exc as f64));
+    let z2 = T::one() - ratio_sum / T::from_f64(pnls.len() as f64 * (1.0 - confidence));
+    if z1.is_some_and(|v| !v.all_lanes_finite()) || !z2.all_lanes_finite() {
+        return Err(MarketRiskBacktestError::NonFiniteValue(
+            "Acerbi-Szekely Z1/Z2",
+        ));
+    }
+    Ok((z1, z2, n_exc))
 }
 
 /// Acerbi–Szekely (2014) Expected Shortfall backtest returning `Z_1`, `Z_2`, and tail ratio diagnostics.
@@ -812,21 +816,29 @@ pub fn acerbi_szekely_es_backtest(
     confidence: f64,
     exception_threshold: f64,
 ) -> Result<AcerbiSzekelyBacktestResult, MarketRiskBacktestError> {
-    let (z1, z2, exceptions) = try_acerbi_szekely_z1_z2(
+    let stats = try_acerbi_szekely_z1_z2(
         pnls,
         vars,
         expected_shortfalls,
         confidence,
         exception_threshold,
     )?;
-    Ok(AcerbiSzekelyBacktestResult {
-        observations: pnls.len(),
+    Ok(acerbi_report(pnls.len(), confidence, stats))
+}
+
+fn acerbi_report(
+    observations: usize,
+    confidence: f64,
+    (z1, z2, exceptions): (Option<f64>, f64, usize),
+) -> AcerbiSzekelyBacktestResult {
+    AcerbiSzekelyBacktestResult {
+        observations,
         exceptions,
         confidence,
         z1,
         z2,
         mean_exceedance_loss_to_es_ratio: z1.map(|v| 1.0 - v),
-    })
+    }
 }
 
 // ============================================================================
@@ -838,7 +850,7 @@ pub fn acerbi_szekely_es_backtest(
 pub struct MarketRiskBacktester {
     /// Model confidence level $c \in (0, 1)$ (e.g., `0.99` for Basel VaR / SIMM or `0.975` for FRTB ES).
     pub confidence: f64,
-    /// Minimum amount by which loss must exceed VaR/margin to count as an exception (default `0.0`).
+    /// Additive buffer for VaR, or a floor for SIMM margins (default `0.0`).
     pub exception_threshold: f64,
     /// Binomial stop-light quantile levels `[amber_level, red_level]` (default `[0.95, 0.9999]`).
     pub rag_levels: [f64; 2],
@@ -897,8 +909,12 @@ impl MarketRiskBacktester {
         if benchmark_pnls.is_empty() {
             return Err(MarketRiskBacktestError::EmptySeries);
         }
-        if benchmark_pnls.iter().any(|x| !x.is_finite()) {
-            return Err(MarketRiskBacktestError::NonFiniteValue("benchmark_pnls"));
+        let mut scale = 0.0_f64;
+        for &pnl in benchmark_pnls {
+            if !pnl.is_finite() {
+                return Err(MarketRiskBacktestError::NonFiniteValue("benchmark_pnls"));
+            }
+            scale = scale.max(pnl.abs());
         }
         if self.confidence <= 0.5 {
             return Err(MarketRiskBacktestError::InvalidBenchmark(
@@ -906,38 +922,36 @@ impl MarketRiskBacktester {
             ));
         }
 
-        match kind {
+        let (var, es) = match kind {
             BacktestBenchmarkKind::HistoricalSimulation
             | BacktestBenchmarkKind::HistoricalTaylorSensi => {
-                let var = empirical_var(benchmark_pnls, self.confidence);
-                let es = empirical_expected_shortfall(benchmark_pnls, self.confidence);
-                Ok((var, es))
+                empirical_var_and_es(benchmark_pnls, self.confidence)
             }
             BacktestBenchmarkKind::ParametricNormal => {
+                // Normalize before squaring and restore cash units only after combining moments.
+                if scale == 0.0 {
+                    return Ok((0.0, 0.0));
+                }
                 let n = benchmark_pnls.len();
-                let mean = benchmark_pnls.iter().sum::<f64>() / n as f64;
-                let std_dev = if n <= 1 {
-                    0.0
-                } else {
-                    let var_s = benchmark_pnls
-                        .iter()
-                        .map(|&x| (x - mean).powi(2))
-                        .sum::<f64>()
-                        / (n - 1) as f64;
-                    var_s.sqrt()
-                };
+                let sample = benchmark_pnls.iter().map(|x| x / scale);
+                let mean = sample.clone().sum::<f64>() / n as f64;
+                let squares = sample.map(|x| (x - mean).powi(2)).sum::<f64>();
+                let std_dev = (squares / (n - 1).max(1) as f64).sqrt();
                 let var = gaussian_var(mean, std_dev, self.confidence);
                 let es = gaussian_expected_shortfall(mean, std_dev, self.confidence);
-                Ok((var, es))
+                (var * scale, es * scale)
             }
-            BacktestBenchmarkKind::SimmMargin => Err(MarketRiskBacktestError::InvalidBenchmark(
+            BacktestBenchmarkKind::SimmMargin => return Err(MarketRiskBacktestError::InvalidBenchmark(
                 "SimmMargin thresholds are supplied externally via backtest_var or backtest_bilateral_simm".into(),
             )),
+        };
+        if !var.is_finite() || !es.is_finite() {
+            return Err(MarketRiskBacktestError::NonFiniteValue("benchmark VaR/ES"));
         }
+        Ok((var, es))
     }
 
-    /// Run a one-sided VaR or margin backtest over time-varying risk thresholds `vars_or_margins`:
-    /// exception at index $t$ iff `loss_t = -pnls[t] > vars_or_margins[t] + exception_threshold`.
+    /// A loss must exceed VaR plus the buffer, or both the SIMM margin and the threshold.
     pub fn backtest_var(
         &self,
         pnls: &[f64],
@@ -1149,19 +1163,21 @@ impl MarketRiskBacktester {
         }
 
         let exceptions = exception_indices.len();
+        let mean_risk_threshold = if threshold_sum.is_finite() {
+            threshold_sum / n as f64
+        } else {
+            vars_or_margins.iter().map(|v| v / f64::MAX).sum::<f64>() / n as f64 * f64::MAX
+        };
         let basel = basel_traffic_light(n, exceptions, self.confidence, self.rag_levels)?;
         let kupiec = kupiec_pof_test(n, exceptions, self.confidence)?;
         let christoffersen = christoffersen_test(&flags, self.confidence)?;
-        let acerbi_szekely = match expected_shortfalls {
-            Some(ess) => Some(acerbi_szekely_es_backtest(
-                pnls,
-                vars_or_margins,
-                ess,
-                self.confidence,
-                self.exception_threshold,
-            )?),
-            None => None,
-        };
+        let acerbi_szekely = expected_shortfalls
+            .map(|ess| {
+                let stats =
+                    acerbi_statistics(pnls, vars_or_margins, ess, self.confidence, |i| flags[i])?;
+                Ok(acerbi_report(n, self.confidence, stats))
+            })
+            .transpose()?;
 
         Ok(MarketRiskBacktestReport {
             benchmark,
@@ -1170,7 +1186,7 @@ impl MarketRiskBacktester {
             exception_indices,
             confidence: self.confidence,
             exception_threshold: self.exception_threshold,
-            mean_risk_threshold: threshold_sum / n as f64,
+            mean_risk_threshold,
             max_loss,
             basel,
             kupiec,

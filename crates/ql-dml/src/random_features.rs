@@ -146,49 +146,116 @@ impl RandomFeatureRegressor {
             return Err(RandomFeatureError::NonFinite);
         }
 
-        let mut row_weights = vec![1.0; n];
-        if let Some(ws) = weights {
+        // A common power-of-two unit keeps the total in range without
+        // perturbing ordinary ratios. Keep the original weights for tiny rows.
+        let weight_unit = if let Some(ws) = weights {
             if ws.len() != n || ws.iter().any(|&w| !w.is_finite() || w < 0.0) {
                 return Err(RandomFeatureError::InvalidWeights);
             }
-            row_weights.copy_from_slice(ws);
-        }
-        let weight_sum: f64 = row_weights.iter().sum();
+            let peak = ws.iter().copied().fold(0.0_f64, f64::max);
+            if peak.is_subnormal() {
+                // Subnormals encode the leading power of two in the significand.
+                f64::from_bits(1 << peak.to_bits().ilog2())
+            } else {
+                f64::from_bits(peak.to_bits() & f64::INFINITY.to_bits())
+            }
+        } else {
+            1.0
+        };
+        let rows = features
+            .iter()
+            .zip(targets)
+            .enumerate()
+            .filter_map(|(i, (x, y))| {
+                let w = weights.map_or(1.0, |ws| ws[i]);
+                (w > 0.0).then_some((x, y, w))
+            });
+        let (active, weight_sum, min_weight) = rows
+            .clone()
+            .fold((0usize, 0.0, f64::MAX), |(n, sum, min), (_, _, w)| {
+                (n + 1, sum + w / weight_unit, min.min(w))
+            });
         if !weight_sum.is_finite() || weight_sum <= 0.0 {
             return Err(RandomFeatureError::InvalidWeights);
         }
+        let probability = |w: f64| (w / weight_unit) / weight_sum;
+        let tiny_weights = !probability(min_weight).is_normal();
+        let row_scale = |w: f64| {
+            let p = probability(w);
+            if p.is_normal() {
+                p.sqrt()
+            } else {
+                w.sqrt() / weight_unit.sqrt() / weight_sum.sqrt()
+            }
+        };
 
-        // Weighted standardization makes integer row weights equivalent to
-        // explicitly duplicating rows, while constant columns remain usable.
+        let columns = options
+            .hidden_units
+            .checked_add(1)
+            .ok_or(RandomFeatureError::InvalidDimension)?;
+        let augmented_rows = active
+            .checked_add(columns)
+            .ok_or(RandomFeatureError::InvalidDimension)?;
+        let max_elements = isize::MAX as usize / size_of::<f64>();
+        if options.hidden_units > max_elements / d || augmented_rows > max_elements / columns.max(p)
+        {
+            return Err(RandomFeatureError::InvalidDimension);
+        }
+
+        // Standardize only rows with positive weight, in input order.
         let mut mean = vec![0.0; d];
-        for (row, &w) in features.iter().zip(&row_weights) {
+        for (row, _, w) in rows.clone() {
+            let w = w / weight_unit;
             for j in 0..d {
                 mean[j] += w * row[j];
             }
         }
-        for value in &mut mean {
-            *value /= weight_sum;
-        }
-        if mean.iter().any(|x| !x.is_finite()) {
-            return Err(RandomFeatureError::NonFinite);
-        }
         let mut std = vec![1.0; d];
         for j in 0..d {
-            let variance = features
-                .iter()
-                .zip(&row_weights)
-                .map(|(row, &w)| {
-                    let delta = row[j] - mean[j];
-                    w * delta * delta
-                })
-                .sum::<f64>()
-                / weight_sum;
-            if variance.is_finite() && variance > 0.0 {
-                std[j] = variance.sqrt();
+            mean[j] /= weight_sum;
+            if tiny_weights || !mean[j].is_finite() {
+                mean[j] = rows
+                    .clone()
+                    .map(|(row, _, w)| {
+                        let p = probability(w);
+                        if p.is_normal() {
+                            row[j] * p
+                        } else {
+                            let scale = row_scale(w);
+                            row[j] * scale * scale
+                        }
+                    })
+                    .sum();
+            } else {
+                let variance = rows
+                    .clone()
+                    .map(|(row, _, w)| {
+                        let delta = row[j] - mean[j];
+                        (w / weight_unit) * delta * delta
+                    })
+                    .sum::<f64>()
+                    / weight_sum;
+                if variance.is_normal() {
+                    std[j] = variance.sqrt();
+                    continue;
+                }
             }
-        }
-        if std.iter().any(|x| !x.is_finite() || *x <= 0.0) {
-            return Err(RandomFeatureError::NonFinite);
+            // A weighted residual can fit even when its square or weight cannot.
+            let sigma = rows.clone().fold(0.0_f64, |norm, (row, _, w)| {
+                let scale = row_scale(w);
+                let delta = row[j] - mean[j];
+                norm.hypot(if delta.is_finite() {
+                    delta * scale
+                } else {
+                    row[j] * scale - mean[j] * scale
+                })
+            });
+            if !sigma.is_finite() {
+                return Err(RandomFeatureError::NonFinite);
+            }
+            if sigma > 0.0 {
+                std[j] = sigma;
+            }
         }
 
         let mut rng = XorShift64::new(options.seed);
@@ -200,45 +267,24 @@ impl RandomFeatureRegressor {
             }
             hidden_bias[h] = rng.uniform_signed();
         }
-        let columns = options.hidden_units + 1;
-        let mut design = DMatrix::zeros(n, columns);
-        for i in 0..n {
-            design[(i, 0)] = 1.0;
-            let z = standardized_row(&features[i], &mean, &std)?;
-            for h in 0..options.hidden_units {
-                let pre = dot(&hidden_weights[h], &z) + hidden_bias[h];
-                if !pre.is_finite() {
-                    return Err(RandomFeatureError::NonFinite);
-                }
-                design[(i, h + 1)] = activate(options.activation, pre);
-            }
-        }
-        if design.iter().any(|x| !x.is_finite()) {
-            return Err(RandomFeatureError::NonFinite);
-        }
-
-        // Solve a weighted, augmented least-squares system with QR rather than
-        // explicitly forming H'WH. Dividing both terms by total weight makes
-        // weighted integer rows invariant to row expansion, unlike an
-        // unnormalised H'WH + lambda I system.
-        let augmented_rows = n + columns;
+        // Fit [sqrt(W / sum(W)) H; sqrt(lambda) I] by QR.
         let mut augmented = DMatrix::zeros(augmented_rows, columns);
         let mut augmented_targets = DMatrix::zeros(augmented_rows, p);
-        for i in 0..n {
-            let scale = (row_weights[i] / weight_sum).sqrt();
-            for j in 0..columns {
-                augmented[(i, j)] = scale * design[(i, j)];
+        for (i, (x, y, w)) in rows.enumerate() {
+            let scale = row_scale(w);
+            let z = standardized_row(x, &mean, &std)?;
+            augmented[(i, 0)] = scale;
+            for h in 0..options.hidden_units {
+                let pre = preactivation(&hidden_weights[h], &z, hidden_bias[h])?;
+                augmented[(i, h + 1)] = scale * activate(options.activation, pre);
             }
             for o in 0..p {
-                augmented_targets[(i, o)] = scale * targets[i][o];
+                augmented_targets[(i, o)] = scale * y[o];
             }
         }
         let lambda_sqrt = options.lambda.sqrt();
-        if !lambda_sqrt.is_finite() || lambda_sqrt <= 0.0 {
-            return Err(RandomFeatureError::InvalidRegularization);
-        }
         for j in 0..columns {
-            augmented[(n + j, j)] = lambda_sqrt;
+            augmented[(active + j, j)] = lambda_sqrt;
         }
         let qr = augmented.qr();
         qr.q_tr_mul(&mut augmented_targets);
@@ -298,11 +344,7 @@ impl RandomFeatureRegressor {
         let design = self.design_row(input)?;
         let mut output = vec![0.0; self.output_dim];
         for (o, value) in output.iter_mut().enumerate() {
-            *value = self.readout[o]
-                .iter()
-                .zip(design.iter())
-                .map(|(a, b)| a * b)
-                .sum();
+            *value = dot(&self.readout[o], &design);
         }
         if output.iter().any(|x| !x.is_finite()) {
             return Err(RandomFeatureError::NonFinite);
@@ -313,20 +355,10 @@ impl RandomFeatureRegressor {
     /// Jacobian with rows for outputs and columns for original input features.
     /// ReLU uses the conventional zero derivative at its kink.
     pub fn jacobian(&self, input: &[f64]) -> Result<Vec<Vec<f64>>, RandomFeatureError> {
-        self.validate_model()?;
-        if input.len() != self.input_dim {
-            return Err(RandomFeatureError::PredictionDimensionMismatch);
-        }
-        if input.iter().any(|x| !x.is_finite()) {
-            return Err(RandomFeatureError::NonFinite);
-        }
-        let z = standardized_row(input, &self.feature_mean, &self.feature_std)?;
+        let z = self.standardized_input(input)?;
         let mut out = vec![vec![0.0; self.input_dim]; self.output_dim];
         for h in 0..self.hidden_weights.len() {
-            let pre = dot(&self.hidden_weights[h], &z) + self.hidden_bias[h];
-            if !pre.is_finite() {
-                return Err(RandomFeatureError::NonFinite);
-            }
+            let pre = preactivation(&self.hidden_weights[h], &z, self.hidden_bias[h])?;
             let dact = activation_derivative(self.activation, pre);
             for o in 0..self.output_dim {
                 let coefficient = self.readout[o][h + 1] * dact;
@@ -341,22 +373,20 @@ impl RandomFeatureRegressor {
         Ok(out)
     }
 
-    fn design_row(&self, input: &[f64]) -> Result<Vec<f64>, RandomFeatureError> {
+    fn standardized_input(&self, input: &[f64]) -> Result<Vec<f64>, RandomFeatureError> {
         self.validate_model()?;
         if input.len() != self.input_dim {
             return Err(RandomFeatureError::PredictionDimensionMismatch);
         }
-        if input.iter().any(|x| !x.is_finite()) {
-            return Err(RandomFeatureError::NonFinite);
-        }
-        let z = standardized_row(input, &self.feature_mean, &self.feature_std)?;
+        standardized_row(input, &self.feature_mean, &self.feature_std)
+    }
+
+    fn design_row(&self, input: &[f64]) -> Result<Vec<f64>, RandomFeatureError> {
+        let z = self.standardized_input(input)?;
         let mut design = Vec::with_capacity(self.hidden_weights.len() + 1);
         design.push(1.0);
         for h in 0..self.hidden_weights.len() {
-            let pre = dot(&self.hidden_weights[h], &z) + self.hidden_bias[h];
-            if !pre.is_finite() {
-                return Err(RandomFeatureError::NonFinite);
-            }
+            let pre = preactivation(&self.hidden_weights[h], &z, self.hidden_bias[h])?;
             design.push(activate(self.activation, pre));
         }
         Ok(design)
@@ -371,7 +401,14 @@ fn standardized_row(
     let standardized = row
         .iter()
         .zip(mean.iter().zip(std))
-        .map(|(&x, (&m, &s))| (x - m) / s)
+        .map(|(&x, (&m, &s))| {
+            let delta = x - m;
+            if delta.is_finite() {
+                delta / s
+            } else {
+                x / s - m / s
+            }
+        })
         .collect::<Vec<_>>();
     if standardized.iter().any(|x| !x.is_finite()) {
         return Err(RandomFeatureError::NonFinite);
@@ -381,6 +418,14 @@ fn standardized_row(
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(&x, &y)| x * y).sum()
+}
+
+fn preactivation(weights: &[f64], z: &[f64], bias: f64) -> Result<f64, RandomFeatureError> {
+    let pre = dot(weights, z) + bias;
+    if !pre.is_finite() {
+        return Err(RandomFeatureError::NonFinite);
+    }
+    Ok(pre)
 }
 
 fn activate(kind: RandomFeatureActivation, x: f64) -> f64 {

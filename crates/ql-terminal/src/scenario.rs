@@ -607,6 +607,7 @@ macro_rules! define_workstation_frame_data {
             pub dag_curves_rebuilt: bool,
             pub total_npv: f64,
             pub intraday_pnl: f64,
+            pub(crate) npv_sparkline: String,
             pub eq_delta: f64,
             pub eq_vega: f64,
             pub fx_spot_delta: f64,

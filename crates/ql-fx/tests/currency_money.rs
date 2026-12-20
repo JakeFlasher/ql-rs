@@ -1,5 +1,5 @@
 use core::cmp::Ordering;
-use ql_ad::Dual2;
+use ql_ad::{Dual2, Real, TapeScope, TapeVar};
 use ql_fx::*;
 
 #[test]
@@ -132,6 +132,146 @@ fn iso_currency_catalog_covers_all_quantlib_regions_and_invariants() {
     assert!(Currency::try_new("", "XTS", 963, "", "", 100, Rounding::none()).is_err());
     assert!(Currency::try_new("Bad", " USD ", 840, "$", "", 100, Rounding::none()).is_err());
     assert!(Currency::try_new("Bad", "USD", 840, "$", "", 0, Rounding::none()).is_err());
+}
+
+#[test]
+fn custom_minor_units_quantize_on_the_actual_currency_grid() {
+    let currency =
+        |parts| Currency::try_new("Test", "XTS", 963, "", "", parts, Rounding::none()).unwrap();
+    let quarters = currency(4);
+    let amount = quarters.amount(Dual2::<1>::variable(1.26, 0));
+    let closest = amount.quantize_minor_units(RoundingType::Closest).value();
+    assert_eq!(closest.val, 1.25);
+    assert_eq!(closest.d1, [0.0]);
+    assert_eq!(
+        amount.quantize_minor_units(RoundingType::None).value().d1,
+        [1.0]
+    );
+    assert_eq!(amount.format_minor_units(), "1.25 XTS");
+    assert_eq!(
+        amount.quantize_minor_units(RoundingType::Up).value().val,
+        1.5
+    );
+    assert_eq!(quarters.amount(-1.375).format_minor_units(), "-1.50 XTS");
+    assert_eq!(currency(5).amount(1.18).format_minor_units(), "1.2 XTS");
+    assert_eq!(currency(8).amount(1.13).format_minor_units(), "1.125 XTS");
+    assert_eq!(currency(3).minor_unit_precision(), 16);
+    let unit = currency(7);
+    for mode in [RoundingType::Up, RoundingType::Down] {
+        for n in 1..100 {
+            let quantized = unit
+                .amount((n as f64 - 0.1) / 7.0)
+                .quantize_minor_units(mode);
+            assert_eq!(quantized.quantize_minor_units(mode), quantized);
+        }
+    }
+    let exact = 29.0_f64 / 7.0;
+    assert_eq!(
+        unit.amount(exact.next_up())
+            .quantize_minor_units(RoundingType::Up)
+            .value(),
+        30.0 / 7.0
+    );
+    assert_eq!(
+        currency(3)
+            .amount(1.31)
+            .quantize_minor_units(RoundingType::Closest)
+            .value(),
+        4.0 / 3.0
+    );
+    let custom = quarters.with_rounding(Rounding::down(1));
+    assert_eq!(custom.amount(1.26).format_minor_units(), "1.2 XTS");
+}
+
+#[test]
+fn failed_money_arithmetic_does_not_leave_tape_nodes() {
+    let _guard = TapeScope::guard();
+    let amount = Currency::USD.amount(TapeScope::with_active(|t| t.input(f64::MAX)));
+    let usd = Currency::USD.amount(TapeScope::with_active(|t| t.input(5.0)));
+    let jpy = Currency::JPY.amount(TapeVar::one());
+    let negative = Currency::USD.amount(TapeVar::from_f64(-f64::MAX));
+    let half = Currency::USD.amount(TapeVar::from_f64(0.5));
+    let rate = ExchangeRate::new(Currency::USD, Currency::EUR, TapeVar::from_f64(2.0)).unwrap();
+    let book = ExchangeRateBook::from_rates([rate.clone()]).unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    for result in [
+        amount.convert_to(Currency::EUR, &book),
+        rate.exchange(&amount),
+        amount.checked_add(&amount),
+        amount.checked_sub(&negative),
+        amount.checked_mul(TapeVar::from_f64(2.0)),
+        amount.checked_div_scalar(half.value()),
+    ] {
+        assert_eq!(result, Err(CurrencyError::NonFiniteAmount));
+    }
+    assert_eq!(
+        amount.checked_ratio(&half),
+        Err(CurrencyError::DivisionByZero)
+    );
+    assert!(usd.add_in(&jpy, Currency::EUR, &book).is_err());
+    assert!(usd.sub_in(&jpy, Currency::EUR, &book).is_err());
+    assert!(
+        amount
+            .ratio_via(&Currency::EUR.amount(TapeVar::one()), &book)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let result = usd.convert_to(Currency::EUR, &book).unwrap();
+    assert_eq!(
+        TapeScope::gradient_from(result.value()).gradient(usd.value()),
+        2.0
+    );
+}
+
+#[test]
+fn failed_rate_inversion_and_triangulation_leave_the_tape_unchanged() {
+    let _guard = TapeScope::guard();
+    let (eur, usd, gbp) = (Currency::EUR, Currency::USD, Currency::GBP);
+    let quote = |a, b, x| ExchangeRate::new(a, b, TapeScope::with_active(|t| t.input(x))).unwrap();
+    let first = quote(eur, usd, 1e200);
+    let second = quote(usd, gbp, 1e200);
+    let tiny = quote(usd, gbp, f64::from_bits(1));
+    let book = ExchangeRateBook::from_rates([first.clone(), second.clone()]).unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(tiny.inverse(), Err(CurrencyError::InvalidRate));
+    assert_eq!(
+        ExchangeRate::chain(&first, &second),
+        Err(CurrencyError::InvalidRate)
+    );
+    assert_eq!(book.lookup(eur, gbp), Err(CurrencyError::InvalidRate));
+    assert!(matches!(
+        book.with_rate(tiny),
+        Err(CurrencyError::InvalidRate)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn conversion_keeps_the_requested_rounding_even_for_the_same_code() {
+    let (eur, usd, gbp) = (Currency::EUR, Currency::USD, Currency::GBP);
+    let target = eur.with_rounding(Rounding::down(1));
+    assert_eq!(eur, target);
+    let book = ExchangeRateBook::from_rates([
+        ExchangeRate::new(usd, eur, 2.0).unwrap(),
+        ExchangeRate::new(usd, gbp, 2.0).unwrap(),
+        ExchangeRate::new(eur, Currency::CHF, 2.0).unwrap(),
+    ])
+    .unwrap();
+    // Same currency, direct and inverse quotes, and triangulation all resolve to 2.875 EUR.
+    for source in [
+        eur.amount(2.875),
+        usd.amount(1.4375),
+        Currency::CHF.amount(5.75),
+        gbp.amount(2.875),
+    ] {
+        let converted = source.convert_to(target, &book).unwrap();
+        assert_eq!(converted.value(), 2.875);
+        assert_eq!(converted.currency().rounding(), target.rounding());
+        assert_eq!(
+            source.convert_to_rounded(target, &book).unwrap().value(),
+            2.8
+        );
+    }
 }
 
 #[test]

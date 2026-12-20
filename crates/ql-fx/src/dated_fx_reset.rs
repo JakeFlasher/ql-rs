@@ -183,6 +183,7 @@ impl<T: Real> DiscountingFxResetMarket<'_, T> {
     ) -> Result<T, DatedXccyError> {
         ql_ad::TapeScope::rollback_on_err(|| {
             self.validate(pair)?;
+            let reset = FxResetObservation::try_new(reset.fixing_date, reset.value_date)?;
             if let Some(hist_q_per_b) =
                 self.fx_history
                     .known(reset.fixing_date, self.as_of, self.fx_today)?
@@ -376,35 +377,23 @@ impl FxResetFixedCoupon {
         rate_override: Option<T>,
     ) -> Result<T, DatedXccyError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            if date <= self.period.accrual_start || date > self.period.payment_date {
+            let Some(tau) = ql_curves::ex_coupon_accrual_fraction(
+                date,
+                self.period.accrual_start,
+                self.period.accrual_end,
+                self.period.payment_date,
+                self.ex_coupon_date,
+                &self.accrual_clock,
+                (self.period.reference_start, self.period.reference_end),
+            )
+            .map_err(|_| DatedXccyError::InvalidTerms)?
+            else {
                 return Ok(T::zero());
-            }
-            let stop = date.min(self.period.accrual_end);
-            let is_ex = self.ex_coupon_date.is_some_and(|ex| ex <= date);
-            let (a, b, sign) = if is_ex {
-                (stop, self.period.accrual_end, -1.0)
-            } else {
-                (self.period.accrual_start, stop, 1.0)
             };
-            if a == b {
-                return Ok(T::zero());
-            }
-            let tau = self.accrual_clock.year_fraction(
-                a,
-                b,
-                Some(self.period.reference_start),
-                Some(self.period.reference_end),
-            );
-            if !tau.is_finite() || tau < 0.0 {
-                return Err(DatedXccyError::InvalidTerms);
-            }
-            if tau == 0.0 {
-                return Ok(T::zero());
-            }
             let n = self.notional(pair, resettable_leg, market)?;
             let r = rate_override.unwrap_or_else(|| T::from_f64(self.rate));
-            let g = fixed_growth_minus_one(r, tau, &self.accrual_clock, self.compounding)?;
-            let out = (n * g) * sign;
+            let g = fixed_growth_minus_one(r, tau.abs(), &self.accrual_clock, self.compounding)?;
+            let out = (n * g) * tau.signum();
             out.all_lanes_finite()
                 .then_some(out)
                 .ok_or(DatedXccyError::InvalidValue)
@@ -539,11 +528,18 @@ impl FxResetFloatingCoupon {
         spread_override: Option<T>,
     ) -> Result<T, DatedXccyError> {
         ql_ad::TapeScope::rollback_on_err(|| {
+            if date <= self.accrual_start()
+                || date > self.payment_date()
+                || (date >= self.accrual_end()
+                    && self.ex_coupon_date().is_some_and(|ex| ex <= date))
+            {
+                return Ok(T::zero());
+            }
             let n = self.notional(pair, resettable_leg, fx_market)?;
             let s = spread_override.unwrap_or_else(|| T::from_f64(self.spread));
-            let unit =
-                self.coupon
-                    .unit_accrued_amount(date, rate_market, T::from_f64(self.gearing), s)?;
+            let unit = self
+                .coupon
+                .unit_accrued_amount(date, rate_market, self.gearing, s)?;
             let out = n * unit;
             out.all_lanes_finite()
                 .then_some(out)

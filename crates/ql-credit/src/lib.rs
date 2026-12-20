@@ -1,7 +1,7 @@
 use nalgebra::{DMatrix, DVector};
 use ql_ad::{Real, TapeGuard, TapeScope, TapeVar};
 use ql_curves::YieldTermStructure;
-use ql_math::brent_solve;
+use ql_math::{brent_solve, ou_moments::decay_ratio};
 use ql_time::Date;
 use thiserror::Error;
 
@@ -14,6 +14,11 @@ pub use cds_option::*;
 
 pub mod ifrs9_ecl;
 pub use ifrs9_ecl::*;
+
+/// Continuous unit annuity for a signed discount rate, including any hazard.
+fn discounted_annuity<T: Real>(rate: T, term: T) -> T {
+    term * decay_ratio(rate * term)
+}
 
 #[derive(Clone, Debug, Copy, PartialEq)]
 pub struct JarrowLandoTurnbullRatingMigrationSpec<T: Real = f64> {
@@ -435,6 +440,44 @@ pub struct CreditDefaultSwap {
     pub payment_times: Vec<f64>,
     pub accrual_fractions: Vec<f64>,
 }
+impl CreditDefaultSwap {
+    fn validate(&self) -> Result<(), CreditError> {
+        if !self.notional.is_finite()
+            || self.notional <= 0.0
+            || !self.running_spread.is_finite()
+            || !self.recovery_rate.is_finite()
+            || !(0.0..1.0).contains(&self.recovery_rate)
+            || self
+                .payment_times
+                .iter()
+                .any(|t| !t.is_finite() || *t <= 0.0)
+            || self.payment_times.windows(2).any(|w| w[1] <= w[0])
+            || self.accrual_fractions.len() > self.payment_times.len()
+            || self
+                .accrual_fractions
+                .iter()
+                .any(|a| !a.is_finite() || *a < 0.0)
+        {
+            return Err(CreditError::InvalidInput);
+        }
+        Ok(())
+    }
+
+    fn coupons(&self) -> impl Iterator<Item = (f64, f64, f64)> {
+        self.payment_times
+            .iter()
+            .enumerate()
+            .scan(0.0, |previous, (i, &end)| {
+                let start = std::mem::replace(previous, end);
+                let alpha = self
+                    .accrual_fractions
+                    .get(i)
+                    .copied()
+                    .unwrap_or(end - start);
+                Some((start, end, alpha))
+            })
+    }
+}
 #[derive(Clone, Debug, Copy, PartialEq)]
 pub struct CdsValuation<T: Real> {
     pub protection_leg_npv: T,
@@ -445,24 +488,21 @@ pub struct CdsValuation<T: Real> {
     pub fair_spread: T,
 }
 
-/// Merge adjacent integration nodes that are indistinguishable at their local
-/// ULP scale.  Exact-bit deduplication leaves tiny cancellation intervals when
-/// two independently built curves carry mathematically identical knots.
-fn merge_knots(knots: &mut Vec<f64>) {
-    if knots.len() < 2 {
-        return;
-    }
-    let mut write = 1usize;
-    for read in 1..knots.len() {
-        let prev = knots[write - 1];
-        let cur = knots[read];
-        let tol = 8.0 * f64::EPSILON * prev.abs().max(cur.abs()).max(1.0);
-        if cur - prev > tol {
-            knots[write] = cur;
-            write += 1;
-        }
-    }
-    knots.truncate(write);
+fn sort_knots(knots: &mut Vec<f64>) {
+    knots.sort_by(f64::total_cmp);
+    // Every distinct hazard interval can carry default mass.
+    knots.dedup();
+}
+
+fn exact_curve_knots(first: &[f64], second: &[f64]) -> Vec<f64> {
+    let mut knots: Vec<_> = first
+        .iter()
+        .chain(second)
+        .copied()
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .collect();
+    sort_knots(&mut knots);
+    knots
 }
 
 fn interval_terms_from_values<T: Real>(
@@ -501,6 +541,100 @@ fn interval_terms_from_values<T: Real>(
     }
 }
 
+/// Cumulative CDS legs before applying notional, recovery and running spread.
+#[derive(Clone, Copy)]
+struct CdsUnits<T> {
+    protection: T,
+    premium: T,
+    accrual: T,
+}
+
+impl<T: Real> CdsUnits<T> {
+    fn zero() -> Self {
+        Self {
+            protection: T::zero(),
+            premium: T::zero(),
+            accrual: T::zero(),
+        }
+    }
+
+    fn add_coupon(
+        &mut self,
+        (start, end, alpha): (f64, f64, f64),
+        knots: &[f64],
+        credit: &SurvivalProbabilityCurve<T>,
+        point: impl Fn(f64) -> (T, T),
+    ) -> Result<(), CreditError> {
+        let scale = T::from_f64(alpha / (end - start));
+        if !scale.all_lanes_finite() {
+            return Err(CreditError::InvalidInput);
+        }
+        let mut left = start;
+        let (mut p0, mut q0) = point(start);
+        // Split on both curves' interior knots and retain the exact payment time.
+        let first = knots.partition_point(|&t| t <= start);
+        let interior = knots[first..].iter().copied().take_while(|&t| t < end);
+        for right in interior.chain(std::iter::once(end)) {
+            let (p1, q1) = point(right);
+            // Backward-flat hazards apply on (left, right], even at adjacent floats.
+            let hh = credit.hazard_rate(right) * T::from_f64(right - left);
+            if p0.val() <= 0.0
+                || p1.val() <= 0.0
+                || ![p0, p1, q0, q1, hh].iter().all(|v| v.all_lanes_finite())
+            {
+                return Err(CreditError::InvalidInput);
+            }
+            let (pr, ao) = interval_terms_from_values([p0, p1, q0, q1, hh], left, right, start);
+            self.protection += pr;
+            self.accrual += scale * ao;
+            (left, p0, q0) = (right, p1, q1);
+        }
+        self.premium += T::from_f64(alpha) * (p0 * q0);
+        Ok(())
+    }
+
+    fn valuation(self, cds: &CreditDefaultSwap) -> Result<CdsValuation<T>, CreditError> {
+        let unit_protection = T::from_f64(1.0 - cds.recovery_rate) * self.protection;
+        let unit_risky_annuity = self.premium + self.accrual;
+        if !unit_risky_annuity.val().is_finite() {
+            return Err(CreditError::InvalidInput);
+        }
+        // A nonfinite tangent on a finite annuity has the same legacy error
+        // as a zero denominator. A nonfinite cash amount must never be skipped.
+        if unit_risky_annuity.val() == 0.0 || !unit_risky_annuity.all_lanes_finite() {
+            return Err(CreditError::ZeroRiskyAnnuity);
+        }
+        let coupon = T::from_f64(cds.notional * cds.running_spread);
+        if !coupon.all_lanes_finite() {
+            return Err(CreditError::InvalidInput);
+        }
+        let protection = T::from_f64(cds.notional) * unit_protection;
+        let premium = coupon * self.premium;
+        let aod = coupon * self.accrual;
+        let fair_spread = unit_protection / unit_risky_annuity;
+        let net = protection - premium - aod;
+        if ![protection, premium, aod, fair_spread, net]
+            .iter()
+            .all(|v| v.all_lanes_finite())
+        {
+            return Err(CreditError::InvalidInput);
+        }
+        let npv = if cds.side == ProtectionSide::Buyer {
+            net
+        } else {
+            -net
+        };
+        Ok(CdsValuation {
+            protection_leg_npv: protection,
+            premium_leg_npv: premium,
+            accrual_on_default_npv: aod,
+            risky_annuity: unit_risky_annuity,
+            npv,
+            fair_spread,
+        })
+    }
+}
+
 pub struct IsdaCdsEngine;
 impl IsdaCdsEngine {
     /// Checked CDS valuation.  The legacy [`price`](Self::price) adapter below
@@ -512,115 +646,16 @@ impl IsdaCdsEngine {
         credit: &SurvivalProbabilityCurve<T>,
     ) -> Result<CdsValuation<T>, CreditError> {
         TapeScope::rollback_on_err(|| {
-            if !cds.notional.is_finite()
-                || cds.notional <= 0.0
-                || !cds.running_spread.is_finite()
-                || !cds.recovery_rate.is_finite()
-                || !(0.0..1.0).contains(&cds.recovery_rate)
-                || cds
-                    .payment_times
-                    .iter()
-                    .any(|t| !t.is_finite() || *t <= 0.0)
-                || cds.payment_times.windows(2).any(|w| w[1] <= w[0])
-                || cds.accrual_fractions.len() > cds.payment_times.len()
-                || cds
-                    .accrual_fractions
-                    .iter()
-                    .any(|a| !a.is_finite() || *a < 0.0)
-            {
-                return Err(CreditError::InvalidInput);
+            cds.validate()?;
+            credit.validate_nodes()?;
+            let knots = exact_curve_knots(discount.integration_knots(), &credit.pillar_times);
+            let mut units = CdsUnits::zero();
+            for coupon in cds.coupons() {
+                units.add_coupon(coupon, &knots, credit, |t| {
+                    (discount.discount_factor(t), credit.survival_probability(t))
+                })?;
             }
-            // Build one deterministic mesh per coupon.  The discount curve may
-            // have interior slope knots that are not credit pillars; omitting them
-            // integrates the wrong forward rate.  Coupon endpoints remain the
-            // contractual payment dates and are not manufactured by this union.
-            let mut integration_knots = discount
-                .integration_knots()
-                .iter()
-                .copied()
-                .filter(|x| x.is_finite() && *x > 0.0)
-                .collect::<Vec<_>>();
-            integration_knots.extend(
-                credit
-                    .pillar_times
-                    .iter()
-                    .copied()
-                    .filter(|x| x.is_finite() && *x > 0.0),
-            );
-            integration_knots.sort_by(f64::total_cmp);
-            merge_knots(&mut integration_knots);
-
-            let mut unit_protection = T::zero();
-            let mut unit_aod = T::zero();
-            let mut unit_premium = T::zero();
-            let mut prev = 0.0;
-            let one_minus_rec = T::from_f64(1.0 - cds.recovery_rate);
-            for (j, &end) in cds.payment_times.iter().enumerate() {
-                let alpha = cds.accrual_fractions.get(j).copied().unwrap_or(end - prev);
-                let period_len = (end - prev).max(1e-12);
-                let accrual_scale = alpha / period_len;
-                let mut mesh = integration_knots
-                    .iter()
-                    .copied()
-                    .filter(|x| *x > prev && *x < end)
-                    .collect::<Vec<_>>();
-                mesh.push(end);
-                mesh.sort_by(f64::total_cmp);
-                merge_knots(&mut mesh);
-                let mut left = prev;
-                for right in mesh {
-                    if right <= left {
-                        continue;
-                    }
-                    let q0 = credit.survival_probability(left);
-                    let q1 = credit.survival_probability(right);
-                    let p0 = discount.discount_factor(left);
-                    let p1 = discount.discount_factor(right);
-                    let mid = left + 0.5 * (right - left);
-                    let hazard = credit.hazard_rate(mid);
-                    if !q0.all_lanes_finite()
-                        || !q1.all_lanes_finite()
-                        || !p0.all_lanes_finite()
-                        || !p1.all_lanes_finite()
-                        || !hazard.all_lanes_finite()
-                    {
-                        return Err(CreditError::InvalidInput);
-                    }
-                    let hh = hazard * T::from_f64(right - left);
-                    let (pr, ao) =
-                        interval_terms_from_values([p0, p1, q0, q1, hh], left, right, prev);
-                    unit_protection += one_minus_rec * pr;
-                    unit_aod += T::from_f64(accrual_scale) * ao;
-                    left = right;
-                }
-                let payment = discount.discount_factor(end) * credit.survival_probability(end);
-                unit_premium += T::from_f64(alpha) * payment;
-                prev = end;
-            }
-            let unit_risky_annuity = unit_premium + unit_aod;
-            if !unit_risky_annuity.all_lanes_finite() || unit_risky_annuity.val() == 0.0 {
-                return Err(CreditError::ZeroRiskyAnnuity);
-            }
-            let notional = T::from_f64(cds.notional);
-            let spread = T::from_f64(cds.running_spread);
-            let protection = notional * unit_protection;
-            let premium = notional * spread * unit_premium;
-            let aod = notional * spread * unit_aod;
-            let fair_spread = unit_protection / unit_risky_annuity;
-            let net = protection - premium - aod;
-            let npv = if cds.side == ProtectionSide::Buyer {
-                net
-            } else {
-                -net
-            };
-            Ok(CdsValuation {
-                protection_leg_npv: protection,
-                premium_leg_npv: premium,
-                accrual_on_default_npv: aod,
-                risky_annuity: unit_risky_annuity,
-                npv,
-                fair_spread,
-            })
+            units.valuation(cds)
         })
     }
 
@@ -653,20 +688,27 @@ impl IsdaCdsEngine {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CdsQuote {
+    /// Quarterly payments with a final short period at the quoted maturity.
     pub maturity_years: f64,
     pub par_spread: f64,
 }
 
-fn benchmark_cds(quote: CdsQuote, recovery_rate: f64) -> CreditDefaultSwap {
-    let n = (quote.maturity_years * 4.0).round() as usize;
-    CreditDefaultSwap {
+fn benchmark_cds(quote: CdsQuote, recovery_rate: f64) -> Result<CreditDefaultSwap, CreditError> {
+    let n = (quote.maturity_years * 4.0).ceil() as usize;
+    let mut payment_times = Vec::new();
+    payment_times
+        .try_reserve_exact(n)
+        .map_err(|_| CreditError::InvalidInput)?;
+    payment_times.extend((1..n).map(|i| i as f64 * 0.25));
+    payment_times.push(quote.maturity_years);
+    Ok(CreditDefaultSwap {
         side: ProtectionSide::Buyer,
         notional: 1.0,
         running_spread: quote.par_spread,
         recovery_rate,
-        payment_times: (1..=n).map(|i| i as f64 / 4.0).collect(),
-        accrual_fractions: vec![0.25; n],
-    }
+        payment_times,
+        accrual_fractions: Vec::new(),
+    })
 }
 
 impl SurvivalProbabilityCurve<f64> {
@@ -703,7 +745,7 @@ impl SurvivalProbabilityCurve<f64> {
         let mut hazards = vec![0.01; times.len()];
         for k in 0..times.len() {
             let quote = quotes[k];
-            let cds = benchmark_cds(quote, recovery_rate);
+            let cds = benchmark_cds(quote, recovery_rate)?;
             let mut f = |lambda: f64| {
                 trial_curve.hazard_rates[k] = lambda.max(1e-12);
                 IsdaCdsEngine::price(&cds, &discount, &trial_curve).npv
@@ -758,7 +800,7 @@ impl CalibratedCreditCurve {
             .iter()
             .copied()
             .map(|quote| benchmark_cds(quote, recovery_rate))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let dcurve = discount.to_ad_curve(
             &discount
                 .discounts
@@ -825,11 +867,9 @@ impl CalibratedCreditCurve {
         self.project_hazard_adjoint(out, &vars, guard)
     }
 
-    /// Price a portfolio of CDSs and map its hazard-rate adjoint to par
-    /// quote CS01s.  Unlike the fully generic closure API above, this path
-    /// shares every survival-curve node across the portfolio.  It is still a
-    /// single reverse tape pass, but avoids rebuilding the same piecewise
-    /// hazard integration once for every trade.
+    /// Price a CDS portfolio and project its hazard adjoint to par quote CS01s.
+    /// Shares curve values and coupon prefixes across trades in input order.
+    /// Invalid schedules or malformed calibration data give NaN values.
     pub fn value_and_par_cs01_portfolio<D>(
         &self,
         portfolio: &[CreditDefaultSwap],
@@ -838,195 +878,85 @@ impl CalibratedCreditCurve {
     where
         D: YieldTermStructure<f64>,
     {
+        let invalid = || (f64::NAN, vec![f64::NAN; self.sensitivity.ncols()]);
+        if self.curve.validate_nodes().is_err()
+            || self.sensitivity.nrows() != self.curve.hazard_rates.len()
+            || portfolio.iter().any(|cds| cds.validate().is_err())
+        {
+            return invalid();
+        }
+        let knots = exact_curve_knots(discount.integration_knots(), &self.curve.pillar_times);
         let mut times = vec![0.0];
         for cds in portfolio {
-            let mut prev = 0.0;
-            for &end in &cds.payment_times {
-                times.push(end);
-                times.extend(
-                    self.curve
-                        .pillar_times
-                        .iter()
-                        .copied()
-                        .filter(|&x| x > prev && x < end),
-                );
-                prev = end;
-            }
+            times.extend_from_slice(&cds.payment_times);
         }
-        times.sort_by(f64::total_cmp);
-        times.dedup_by(|a, b| (*a - *b).abs() < 1e-14);
+        let horizon = times.iter().copied().fold(0.0, f64::max);
+        times.extend(knots.iter().copied().take_while(|&t| t < horizon));
+        sort_knots(&mut times);
 
-        let guard = TapeScope::guard_with_capacity(16_384);
-        let n_pillars = self
-            .curve
-            .pillar_times
-            .len()
-            .min(self.curve.hazard_rates.len());
-        let vars: Vec<_> = self
-            .curve
-            .hazard_rates
-            .iter()
-            .map(|&x| TapeScope::with_active(|t| t.input(x)))
-            .collect();
-        let mut q_cache = Vec::with_capacity(times.len());
-        let mut pillar_idx = 0usize;
-        let mut left = 0.0;
-        let mut acc_pillars = TapeVar::from_f64(0.0);
-        for &t in &times {
-            if n_pillars == 0 {
-                q_cache.push(TapeVar::from_f64(1.0));
-                continue;
+        let (pv, risk) = self.value_and_par_cs01(|curve| {
+            // Integrate hazard once in time order; cache both factors at exact
+            // contractual endpoints, including those a single ULP apart.
+            let mut cache = Vec::with_capacity(times.len());
+            let mut pillar = 0;
+            let mut left = 0.0;
+            let mut cumulative = TapeVar::zero();
+            for &t in &times {
+                while pillar < curve.pillar_times.len() && curve.pillar_times[pillar] <= t {
+                    let right = curve.pillar_times[pillar];
+                    cumulative += curve.hazard_rates[pillar] * (right - left);
+                    left = right;
+                    pillar += 1;
+                }
+                let mut integral = cumulative;
+                if t > left {
+                    let index = pillar.min(curve.hazard_rates.len() - 1);
+                    integral += curve.hazard_rates[index] * (t - left);
+                }
+                cache.push((
+                    TapeVar::from_f64(discount.discount_factor(t)),
+                    (-integral).exp(),
+                ));
             }
-            let mut advanced = false;
-            while pillar_idx < n_pillars && self.curve.pillar_times[pillar_idx] <= t {
-                let right = self.curve.pillar_times[pillar_idx];
-                acc_pillars += vars[pillar_idx] * (right - left);
-                left = right;
-                pillar_idx += 1;
-                advanced = true;
-            }
-            let mut acc = acc_pillars;
-            if pillar_idx < n_pillars && (t > left || !advanced) {
-                acc += vars[pillar_idx] * (t - left);
-            } else if t > left {
-                acc += vars[n_pillars - 1] * (t - left);
-            }
-            q_cache.push((-acc).exp());
-        }
-        let lookup = |t: f64| -> TapeVar<f64> {
-            times
-                .binary_search_by(|x| x.total_cmp(&t))
-                .ok()
-                .and_then(|i| q_cache.get(i).copied())
-                .unwrap_or_else(TapeVar::zero)
-        };
-        let integrate_interval = |pillar_idx: &mut usize,
-                                  p0: &mut f64,
-                                  q0: &mut TapeVar<f64>,
-                                  prev: f64,
-                                  end: f64|
-         -> (TapeVar<f64>, TapeVar<f64>) {
-            while *pillar_idx < n_pillars && self.curve.pillar_times[*pillar_idx] <= prev {
-                *pillar_idx += 1;
-            }
-            let mut a = prev;
-            let mut protection = TapeVar::from_f64(0.0);
-            let mut accrual = TapeVar::from_f64(0.0);
-            while a < end {
-                let segment = (*pillar_idx).min(n_pillars.saturating_sub(1));
-                let next = self
-                    .curve
-                    .pillar_times
-                    .get(*pillar_idx)
-                    .copied()
-                    .filter(|_| n_pillars > 0);
-                let b = next.filter(|&x| x < end).unwrap_or(end);
-                let q1 = lookup(b);
-                let p1 = discount.discount_factor(b);
-                let hh = vars.get(segment).copied().unwrap_or_else(TapeVar::zero) * (b - a);
-                let (pr, ao) = interval_terms_from_values(
-                    [TapeVar::from_f64(*p0), TapeVar::from_f64(p1), *q0, q1, hh],
-                    a,
-                    b,
-                    prev,
-                );
-                protection += pr;
-                accrual += ao;
-                *p0 = p1;
-                *q0 = q1;
-                a = b;
-                if next == Some(b) {
-                    *pillar_idx += 1;
+            let point = |t: f64| {
+                let index = times
+                    .binary_search_by(|x| x.total_cmp(&t))
+                    .expect("all CDS integration and payment times are cached");
+                cache[index]
+            };
+
+            // A strip shares cumulative legs up to the first different
+            // payment or accrual. Shorter trades can reuse a longer strip.
+            let mut prefix = Vec::new();
+            let mut total = TapeVar::zero();
+            for cds in portfolio {
+                let mut units = CdsUnits::zero();
+                for (i, coupon @ (_, end, alpha)) in cds.coupons().enumerate() {
+                    if let Some(&(t, a, cached)) = prefix.get(i)
+                        && (t, a) == (end, alpha)
+                    {
+                        units = cached;
+                    } else {
+                        prefix.truncate(i);
+                        if units.add_coupon(coupon, &knots, curve, point).is_err() {
+                            return TapeVar::from_f64(f64::NAN);
+                        }
+                        prefix.push((end, alpha, units));
+                    }
+                }
+                match units.valuation(cds) {
+                    Ok(value) => total += value.npv,
+                    Err(CreditError::ZeroRiskyAnnuity) => continue,
+                    Err(_) => return TapeVar::from_f64(f64::NAN),
                 }
             }
-            (protection, accrual)
-        };
-
-        // The common institutional CDS strip is a regular schedule starting
-        // at time zero.  Build cumulative unit protection, accrual-on-default
-        // and premium sums once for that grid; every trade then becomes a
-        // handful of scalar tape operations instead of replaying all coupon
-        // intervals.  Irregular schedules use the general path below.
-        let regular_dt = portfolio.first().and_then(|cds| {
-            let dt = cds.payment_times.first().copied()?;
-            let regular = portfolio.iter().all(|trade| {
-                trade.payment_times.iter().enumerate().all(|(i, &t)| {
-                    (t - (i as f64 + 1.0) * dt).abs() < 1e-12
-                        && (trade.accrual_fractions.get(i).copied().unwrap_or(dt) - dt).abs()
-                            < 1e-12
-                })
-            });
-            regular.then_some(dt)
+            total
         });
-        let q0_init = lookup(0.0);
-        let p0_init = discount.discount_factor(0.0);
-        let total = if let Some(dt) = regular_dt {
-            let max_n = portfolio
-                .iter()
-                .map(|trade| trade.payment_times.len())
-                .max()
-                .unwrap_or(0);
-            let mut prot = vec![TapeVar::from_f64(0.0); max_n + 1];
-            let mut aod = vec![TapeVar::from_f64(0.0); max_n + 1];
-            let mut prem = vec![TapeVar::from_f64(0.0); max_n + 1];
-            let mut q0 = q0_init;
-            let mut p0 = p0_init;
-            let mut pillar_idx = 0usize;
-            for n in 0..max_n {
-                let prev = n as f64 * dt;
-                let end = (n as f64 + 1.0) * dt;
-                let (protection, accrual) =
-                    integrate_interval(&mut pillar_idx, &mut p0, &mut q0, prev, end);
-                prem[n + 1] = prem[n] + dt * TapeVar::from_f64(p0) * q0;
-                prot[n + 1] = prot[n] + protection;
-                aod[n + 1] = aod[n] + accrual;
-            }
-            let mut total = TapeVar::from_f64(0.0);
-            for cds in portfolio {
-                let n = cds.payment_times.len();
-                let net = TapeVar::from_f64(cds.notional)
-                    * (TapeVar::from_f64(1.0 - cds.recovery_rate) * prot[n]
-                        - TapeVar::from_f64(cds.running_spread) * (prem[n] + aod[n]));
-                total += if cds.side == ProtectionSide::Buyer {
-                    net
-                } else {
-                    -net
-                };
-            }
-            total
+        if pv.is_finite() && risk.iter().all(|v| v.is_finite()) {
+            (pv, risk)
         } else {
-            let mut total = TapeVar::from_f64(0.0);
-            for cds in portfolio {
-                let mut protection_unit = TapeVar::from_f64(0.0);
-                let mut aod_unit = TapeVar::from_f64(0.0);
-                let mut premium_unit = TapeVar::from_f64(0.0);
-                let mut prev = 0.0;
-                let mut q0 = q0_init;
-                let mut p0 = p0_init;
-                let one_minus_rec = TapeVar::from_f64(1.0 - cds.recovery_rate);
-                let mut pillar_idx = 0usize;
-                for (j, &end) in cds.payment_times.iter().enumerate() {
-                    let alpha = cds.accrual_fractions.get(j).copied().unwrap_or(end - prev);
-                    let scale = alpha / (end - prev).max(1e-12);
-                    let spread_scale = TapeVar::from_f64(cds.running_spread * scale);
-                    let (protection, accrual) =
-                        integrate_interval(&mut pillar_idx, &mut p0, &mut q0, prev, end);
-                    protection_unit += one_minus_rec * protection;
-                    aod_unit += spread_scale * accrual;
-                    premium_unit += cds.running_spread * alpha * p0 * q0;
-                    prev = end;
-                }
-                let net =
-                    TapeVar::from_f64(cds.notional) * (protection_unit - premium_unit - aod_unit);
-                total += if cds.side == ProtectionSide::Buyer {
-                    net
-                } else {
-                    -net
-                };
-            }
-            total
-        };
-        self.project_hazard_adjoint(total, &vars, guard)
+            invalid()
+        }
     }
     pub fn jump_to_default(cds: &CreditDefaultSwap, current_npv: f64) -> f64 {
         let sign = if cds.side == ProtectionSide::Buyer {
@@ -1584,7 +1514,7 @@ pub fn evaluate_feds_despiegeleer_at1_coco_dual_trigger<T: Real>(
     let df = (-s.risk_free_rate * t).exp();
     let h_trig = -(T::one() - total).max_val(T::from_f64(1e-8)).ln() / t;
     let rt = s.risk_free_rate + h_trig;
-    let ann_surv = (T::one() - (-rt * t).exp()) / rt.max_val(T::from_f64(1e-10));
+    let ann_surv = discounted_annuity(rt, t);
     let coupon = s.notional * s.coupon_rate * ann_surv;
     let principal = s.notional * (T::one() - total) * df;
     let recpv = s.notional * total * recovery * df;
@@ -1762,3 +1692,6 @@ pub use rpa_and_cls::*;
 
 pub mod index_cds_and_decomposition;
 pub use index_cds_and_decomposition::*;
+
+pub mod hawkes_dynamic_contagion;
+pub use hawkes_dynamic_contagion::*;

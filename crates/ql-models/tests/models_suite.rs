@@ -1261,7 +1261,7 @@ mod bond_option_boundary {
                 let d = Dual::<1>::from_value;
                 let first = price(d(a), Dual::variable(0.0, 0), d(1.0), 1.0, 2.0, call);
                 residual = residual.max((first.d[0] - q * inv_tau).abs());
-                for sigma in [1e-16, 1e-15, 1e-14, 1e-8] {
+                for sigma in [1e-20, 1e-16, 1e-15, 1e-14, 1e-8] {
                     let positive = price(c(a), D::variable(sigma, 0), c(1.0), 1.0, 2.0, call);
                     assert!(positive.d1[0] > 0.3, "{positive:?}");
                     assert!(
@@ -1278,7 +1278,9 @@ mod bond_option_boundary {
                     );
                     residual = residual.max((positive.d1[0] - q * inv_tau).abs());
                     let primal = price(a, sigma, 1.0, 1.0, 2.0, call);
-                    assert!((primal - sigma * q * inv_tau).abs() < 2e-16);
+                    let leading = sigma * q * inv_tau;
+                    assert!((primal - leading).abs() < 1e-14 * leading);
+                    assert_eq!(positive.val, primal);
                 }
             }
         }

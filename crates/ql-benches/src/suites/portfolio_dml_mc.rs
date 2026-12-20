@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::hint::black_box;
 
 use crate::harness::{
-    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, patch_row_parity,
-    run_comparison_ordered, zero_sample_row,
+    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, max_abs_diff,
+    patch_row_parity, run_comparison_ordered, zero_sample_row,
 };
 use ql_ad::{Dual, Dual2, Real};
 use ql_dml::{
@@ -1298,10 +1298,8 @@ pub fn benchmark_discontinuous_lrm_gamma_dml_ordered(
 
     let (loss_b, grad_b, poly_b) = last_b.into_inner();
     let (loss_s, grad_s, poly_s) = last_s.into_inner();
-    let mut max_comp_diff = (loss_b - loss_s).abs().max((poly_b - poly_s).abs());
-    for (gb, gs) in grad_b.iter().zip(&grad_s) {
-        max_comp_diff = max_comp_diff.max((gb - gs).abs());
-    }
+    let max_comp_diff = max_abs_diff("DML loss", &[loss_b, poly_b], &[loss_s, poly_s])
+        .max(max_abs_diff("DML gradient", &grad_b, &grad_s));
     assert!(
         max_comp_diff <= tol,
         "Suite 181 component parity failed: max_comp_diff={max_comp_diff:.3e}"
@@ -1435,10 +1433,7 @@ fn eval_incremental_chen_signatures(paths: &[Vec<Vec<f64>>], level: usize) -> f6
 
 fn make_bermudan_spec_182<T: Real>(
     fx: &Suite182Fixture,
-    spot: T,
-    vol: T,
-    rate: T,
-    strike: T,
+    [spot, vol, rate, strike]: [T; 4],
     compute_dual: bool,
 ) -> SignatureBermudanSpec<T> {
     SignatureBermudanSpec {
@@ -1466,127 +1461,46 @@ fn make_bermudan_spec_182<T: Real>(
 }
 
 fn eval_suite_182_baseline(fx: &Suite182Fixture, params: [f64; 4]) -> [f64; 7] {
-    let [spot, vol, rate, strike] = params;
     let sig_sum = eval_naive_prefix_signatures(&fx.augmented_paths, fx.truncation_level);
+    let base = price_signature_bermudan_option(&make_bermudan_spec_182(fx, params, true))
+        .expect("Suite 182 baseline primal-dual");
 
-    let base_res =
-        price_signature_bermudan_option(&make_bermudan_spec_182(fx, spot, vol, rate, strike, true))
-            .expect("Suite 182 baseline primal-dual");
-    let lower = base_res.primal_value;
-    let upper = base_res.dual_exact_upper_bound.expect("dual upper bound");
-
-    let hs = 1e-5;
-    let hv = 1e-6;
-    let hr = 1e-6;
-    let hk = 1e-5;
-
-    let sp = price_signature_bermudan_option(&make_bermudan_spec_182(
-        fx,
-        spot + hs,
-        vol,
-        rate,
-        strike,
-        false,
-    ))
-    .expect("spot +hs")
-    .primal_value;
-    let sm = price_signature_bermudan_option(&make_bermudan_spec_182(
-        fx,
-        spot - hs,
-        vol,
-        rate,
-        strike,
-        false,
-    ))
-    .expect("spot -hs")
-    .primal_value;
-
-    let vp = price_signature_bermudan_option(&make_bermudan_spec_182(
-        fx,
-        spot,
-        vol + hv,
-        rate,
-        strike,
-        false,
-    ))
-    .expect("vol +hv")
-    .primal_value;
-    let vm = price_signature_bermudan_option(&make_bermudan_spec_182(
-        fx,
-        spot,
-        vol - hv,
-        rate,
-        strike,
-        false,
-    ))
-    .expect("vol -hv")
-    .primal_value;
-
-    let rp = price_signature_bermudan_option(&make_bermudan_spec_182(
-        fx,
-        spot,
-        vol,
-        rate + hr,
-        strike,
-        false,
-    ))
-    .expect("rate +hr")
-    .primal_value;
-    let rm = price_signature_bermudan_option(&make_bermudan_spec_182(
-        fx,
-        spot,
-        vol,
-        rate - hr,
-        strike,
-        false,
-    ))
-    .expect("rate -hr")
-    .primal_value;
-
-    let kp = price_signature_bermudan_option(&make_bermudan_spec_182(
-        fx,
-        spot,
-        vol,
-        rate,
-        strike + hk,
-        false,
-    ))
-    .expect("strike +hk")
-    .primal_value;
-    let km = price_signature_bermudan_option(&make_bermudan_spec_182(
-        fx,
-        spot,
-        vol,
-        rate,
-        strike - hk,
-        false,
-    ))
-    .expect("strike -hk")
-    .primal_value;
+    // AD freezes each path's exercise step. Use local bumps and check that
+    // neither independent refit changes the exercise frequencies.
+    let fd = |i: usize| {
+        let h = 1e-7 * params[i].abs().max(1.0);
+        let price = |value| {
+            let mut bumped = params;
+            bumped[i] = value;
+            let result =
+                price_signature_bermudan_option(&make_bermudan_spec_182(fx, bumped, false))
+                    .expect("Suite 182 bumped primal");
+            assert_eq!(
+                result.exercise_probabilities, base.exercise_probabilities,
+                "Suite 182 exercise frequencies changed at parameter {i} = {value}"
+            );
+            result.primal_value
+        };
+        let up = params[i] + h;
+        let down = params[i] - h;
+        (price(up) - price(down)) / (up - down)
+    };
 
     [
         sig_sum,
-        lower,
-        upper,
-        (sp - sm) / (2.0 * hs),
-        0.01 * (vp - vm) / (2.0 * hv),
-        0.01 * (rp - rm) / (2.0 * hr),
-        (kp - km) / (2.0 * hk),
+        base.primal_value,
+        base.dual_exact_upper_bound.expect("dual upper bound"),
+        fd(0),
+        0.01 * fd(1),
+        0.01 * fd(2),
+        fd(3),
     ]
 }
 
 fn eval_suite_182_sota(fx: &Suite182Fixture, params: [f64; 4]) -> [f64; 7] {
-    let [spot, vol, rate, strike] = params;
     let sig_sum = eval_incremental_chen_signatures(&fx.augmented_paths, fx.truncation_level);
-
-    let dual_spec = make_bermudan_spec_182(
-        fx,
-        Dual::<4>::variable(spot, 0),
-        Dual::<4>::variable(vol, 1),
-        Dual::<4>::variable(rate, 2),
-        Dual::<4>::variable(strike, 3),
-        true,
-    );
+    let inputs = std::array::from_fn(|i| Dual::<4>::variable(params[i], i));
+    let dual_spec = make_bermudan_spec_182(fx, inputs, true);
     let res = price_signature_bermudan_option(&dual_spec).expect("Suite 182 Dual<4> primal-dual");
 
     [
@@ -1653,10 +1567,7 @@ pub fn benchmark_signature_primal_dual_stopping_ordered(
         comp_s[2],
         comp_s[1]
     );
-    let mut max_comp_diff = 0.0_f64;
-    for (b, s) in comp_b.iter().zip(&comp_s) {
-        max_comp_diff = max_comp_diff.max((b - s).abs());
-    }
+    let max_comp_diff = max_abs_diff("Signature Bermudan", &comp_b, &comp_s);
     assert!(
         max_comp_diff <= tol,
         "Suite 182 component parity failed: max_comp_diff={max_comp_diff:.3e}, base={comp_b:?}, sota={comp_s:?}"

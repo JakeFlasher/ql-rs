@@ -180,6 +180,7 @@ pub struct ScriptDslProgram {
 impl ScriptDslProgram {
     /// Minimum number of simulated underlying assets referenced by the script
     /// (at least 1 so SoA evaluators always know the path batch length).
+    /// Unrepresentable counts in hand-built programs saturate at `usize::MAX`.
     pub fn num_assets(&self) -> usize {
         let mut max_asset = 0usize;
         for ev in &self.events {
@@ -190,7 +191,8 @@ impl ScriptDslProgram {
         max_asset.max(1)
     }
 
-    /// Number of distinct currency indices referenced (`max(currency_index) + 1`, at least 1).
+    /// Required currency slots (`max(currency_index) + 1`, at least 1), saturating
+    /// at `usize::MAX` for invalid hand-built programs.
     pub fn num_currencies(&self) -> usize {
         let mut max_ccy = 0usize;
         for ev in &self.events {
@@ -206,7 +208,7 @@ fn expr_max_asset_plus_one(expr: &DslExpr) -> usize {
     match expr {
         DslExpr::Const(_) | DslExpr::Var(_) => 0,
         DslExpr::Spot(a) | DslExpr::Fixing { asset: a, .. } | DslExpr::Hist { asset: a, .. } => {
-            a + 1
+            a.saturating_add(1)
         }
         DslExpr::Neg(x) | DslExpr::Barrier { x, .. } => expr_max_asset_plus_one(x),
         DslExpr::Add(a, b)
@@ -259,7 +261,7 @@ fn stmt_max_asset_plus_one(stmt: &DslStmt) -> usize {
 
 fn stmt_max_ccy_plus_one(stmt: &DslStmt) -> usize {
     match stmt {
-        DslStmt::Pay { currency_index, .. } => currency_index + 1,
+        DslStmt::Pay { currency_index, .. } => currency_index.saturating_add(1),
         DslStmt::If {
             then_body,
             else_body,
@@ -949,13 +951,14 @@ impl<'a> Parser<'a> {
             return Err(sub.unexpected("end of integer index"));
         }
         match &tok.kind {
-            TokenKind::Number { raw, .. } => {
-                raw.parse::<usize>()
-                    .map_err(|_| ScriptParseError::InvalidNumber {
-                        span: tok.span,
-                        raw: raw.clone(),
-                    })
-            }
+            TokenKind::Number { raw, .. } => raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&i| i < usize::MAX)
+                .ok_or_else(|| ScriptParseError::InvalidNumber {
+                    span: tok.span,
+                    raw: raw.clone(),
+                }),
             _ => Err(ScriptParseError::UnexpectedToken {
                 span: tok.span,
                 found: tok.kind.describe(),

@@ -1534,3 +1534,77 @@ fn reverse_sweep_masks_zero_adjoints_and_underflowing_divisors() {
         assert!((g_sm[1][0] + inv).abs() / inv < 1e-13);
     }
 }
+
+#[test]
+fn eval_amc_lsmc_matches_eval_amc_lsmc_aad_on_two_path_counterexample() {
+    // 2-path counterexample distinguishing Longstaff-Schwartz realized continuation blend
+    // from Tsitsiklis-Van Roy fitted continuation blend:
+    // phi = [[1.0], [1.0]], continuation = [0.0, 2.0], intrinsic = [0.0, 0.0],
+    // ridge = 1.0, half_width = 0.01 => fitted = [2/3, 2/3], w = [0, 0],
+    // Longstaff-Schwartz values = [0.0, 2.0] (mean 1.0), NOT [2/3, 2/3] (mean 2/3).
+    let prog = parse_script_dsl("event 1.0 { pay(spot(0), 1.0); }").unwrap();
+    let cfg = ScriptLoweringConfig::new(0.01, 0.0);
+    let script = lower_to_compiled_multi_asset(&prog, &cfg).unwrap();
+
+    let s0 = [0.0, 2.0];
+    let slices: [&[f64]; 1] = [&s0];
+    let intrinsic = [0.0, 0.0];
+    let phi = [1.0, 1.0];
+    let ridge = 1.0;
+
+    let primal_vals = script
+        .eval_amc_lsmc(&slices, &intrinsic, &phi, 1, ridge)
+        .unwrap();
+    let aad_full = script
+        .eval_amc_lsmc_aad(
+            &slices,
+            &intrinsic,
+            &phi,
+            1,
+            ridge,
+            AmcAadMode::FullRegressionVjp,
+        )
+        .unwrap();
+    let aad_danskin = script
+        .eval_amc_lsmc_aad(
+            &slices,
+            &intrinsic,
+            &phi,
+            1,
+            ridge,
+            AmcAadMode::FrozenPolicyDanskin,
+        )
+        .unwrap();
+    let generic_vals = eval_amc_lsmc_step_generic(&intrinsic, &s0, &phi, 1, ridge, 0.01).unwrap();
+
+    assert_eq!(primal_vals, aad_full.values);
+    assert_eq!(primal_vals, aad_danskin.values);
+    for p in 0..2 {
+        assert!((primal_vals[p] - s0[p]).abs() < 1e-14);
+        assert!((primal_vals[p] - generic_vals[p]).abs() < 1e-14);
+    }
+    let mean = primal_vals.iter().sum::<f64>() / (primal_vals.len() as f64);
+    assert!((mean - 1.0).abs() < 1e-14);
+
+    // Also verify non-trivial smooth interior blend matches eval_amc_lsmc_aad bit-for-bit.
+    let prog_blend = parse_script_dsl("event 1.0 { pay(spot(0), 1.0); }").unwrap();
+    let script_blend =
+        lower_to_compiled_multi_asset(&prog_blend, &ScriptLoweringConfig::new(0.5, 0.0)).unwrap();
+    let s_mix = [0.4, 1.2, 1.8, 0.9, 2.5, 0.1];
+    let intr_mix = [0.8, 1.1, 1.0, 1.3, 1.2, 0.9];
+    let phi_mix: Vec<f64> = s_mix.iter().flat_map(|&x| [1.0, x]).collect();
+    let v_primal = script_blend
+        .eval_amc_lsmc(&[&s_mix], &intr_mix, &phi_mix, 2, 1e-4)
+        .unwrap();
+    let v_aad = script_blend
+        .eval_amc_lsmc_aad(
+            &[&s_mix],
+            &intr_mix,
+            &phi_mix,
+            2,
+            1e-4,
+            AmcAadMode::FullRegressionVjp,
+        )
+        .unwrap();
+    assert_eq!(v_primal, v_aad.values);
+}

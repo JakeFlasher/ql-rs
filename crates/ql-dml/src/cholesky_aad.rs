@@ -594,38 +594,36 @@ pub fn cholesky_adjoint(c: &[Vec<f64>], inbar: &[Vec<f64>]) -> Result<Vec<Vec<f6
     if inbar.len() != n || inbar.iter().any(|r| r.len() != n) {
         return Err("invalid adjoint shape".into());
     }
-    let mut lb = vec![vec![0.; n]; n];
-    for i in 0..n {
-        for j in 0..=i {
-            lb[i][j] = inbar[i][j];
-        }
-    }
-    let mut rb = vec![vec![0.; n]; n];
+    let mut bar = inbar.to_vec();
+    cholesky_pullback(&l, &mut bar);
+    Ok(bar)
+}
+
+// Reverse the lower triangle in place. Each output goes in the upper
+// triangle once the corresponding input adjoint has been consumed.
+fn cholesky_pullback(l: &[Vec<f64>], bar: &mut [Vec<f64>]) {
+    let n = l.len();
     for i in (0..n).rev() {
         for j in (i..n).rev() {
             let sb = if i == j {
-                let v = lb[i][i] / (2. * l[i][i]);
-                lb[i][i] = 0.;
-                v
+                bar[i][i] / (2. * l[i][i])
             } else {
-                let v = lb[j][i] / l[i][i];
-                lb[i][i] -= l[j][i] * v;
-                lb[j][i] = 0.;
+                let v = bar[j][i] / l[i][i];
+                bar[i][i] -= l[j][i] * v;
                 v
             };
             for k in 0..i {
-                lb[i][k] -= l[j][k] * sb;
-                lb[j][k] -= l[i][k] * sb;
+                bar[i][k] -= l[j][k] * sb;
+                bar[j][k] -= l[i][k] * sb;
             }
-            rb[i][j] += sb;
+            bar[i][j] = 0.0 + sb; // Keep exact zero adjoints positive.
         }
     }
     for i in 0..n {
         for j in i + 1..n {
-            rb[j][i] = rb[i][j];
+            bar[j][i] = bar[i][j];
         }
     }
-    Ok(rb)
 }
 
 /// Correlation CEGA sensitivities with fixed unit diagonal.  Off-diagonal
@@ -634,15 +632,9 @@ pub fn cholesky_corr_cega_adjoint(
     c: &[Vec<f64>],
     l_bar: &[Vec<f64>],
 ) -> Result<Vec<Vec<f64>>, String> {
-    let raw = cholesky_adjoint(c, l_bar)?;
-    let n = raw.len();
-    let mut out = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        for j in i + 1..n {
-            let v = raw[i][j];
-            out[i][j] = v;
-            out[j][i] = v;
-        }
+    let mut out = cholesky_adjoint(c, l_bar)?;
+    for (i, row) in out.iter_mut().enumerate() {
+        row[i] = 0.0;
     }
     Ok(out)
 }
@@ -689,8 +681,12 @@ pub fn price_correlated_basket_call_aad(
     }
     let l = cholesky_lower(corr)?;
     let rng = PhiloxRng::new(seed);
-    let bins = n_bins.max(1).min(n_paths.max(1));
-    let per = n_paths.max(1).div_ceil(bins);
+    // A rounded-up bin width can leave a short final bin or unused bins.
+    let per = n_paths.div_ceil(n_bins);
+    let bins = n_paths.div_ceil(per);
+    if bins > isize::MAX as usize / size_of::<Vec<Vec<f64>>>() {
+        return Err("basket bin count overflow".into());
+    }
     let mut price_sum = 0.0;
     let mut deltas = vec![vec![0.; n]; bins];
     let mut corrbins = vec![vec![vec![0.; n]; n]; bins];
@@ -706,7 +702,7 @@ pub fn price_correlated_basket_call_aad(
         .map(|vol| (rate - 0.5 * vol * vol) * expiry)
         .collect();
     let diffusion: Vec<f64> = vols.iter().map(|vol| vol * sqrt_t).collect();
-    for p in 0..n_paths.max(1) {
+    for p in 0..n_paths {
         for (i, u_i) in u.iter_mut().enumerate() {
             *u_i = rng.normal4(p as u64, i as u32)[0];
         }
@@ -725,57 +721,66 @@ pub fn price_correlated_basket_call_aad(
         let (payoff, ind) = if smoothing_eps == 0.0 {
             (x.max(0.0) * df, if x > 0.0 { 1.0 } else { 0.0 })
         } else {
-            let root = (x * x + eps2).sqrt();
-            (0.5 * (x + root) * df, 0.5 * (1. + x / root))
+            let sq = x * x + eps2;
+            let root = if sq.is_normal() {
+                sq.sqrt()
+            } else {
+                x.hypot(smoothing_eps)
+            };
+            (x.midpoint(root) * df, 0.5 * (1. + x / root))
         };
-        let b = (p / per.max(1)).min(bins - 1);
+        let b = p / per;
         bin_counts[b] += 1;
         price_sum += payoff;
         for i in 0..n {
             let dw_st = ind * df * weights[i] * st[i];
             let dz = dw_st * diffusion[i];
             deltas[b][i] += dw_st / spots[i];
-            for j in 0..n {
+            for j in 0..=i {
                 corrbins[b][i][j] += dz * u[j];
             }
         }
     }
-    let mean = price_sum / n_paths.max(1) as f64;
-    let mut cs = vec![vec![0.; n]; n];
-    let mut rb_bins = vec![vec![vec![0.; n]; n]; bins];
-    for b in 0..bins {
-        let scale = 1. / bin_counts[b].max(1) as f64;
-        for row in corrbins[b].iter_mut().take(n) {
-            for value in row.iter_mut().take(n) {
-                *value *= scale;
-            }
-        }
-        let rb = cholesky_corr_cega_adjoint(corr, &corrbins[b])?;
-        rb_bins[b] = rb;
-    }
     let total_paths = n_paths as f64;
-    for b in 0..bins {
+    let mean = price_sum / total_paths;
+    let mut cs = vec![vec![0.; n]; n];
+    for (bin, &count) in corrbins.iter_mut().zip(&bin_counts) {
+        let scale = 1. / count as f64;
+        for value in bin.iter_mut().flatten() {
+            *value *= scale;
+        }
+        cholesky_pullback(&l, bin);
         for i in 0..n {
-            for j in 0..n {
-                cs[i][j] += rb_bins[b][i][j] * bin_counts[b] as f64 / total_paths;
+            for j in i + 1..n {
+                cs[i][j] += bin[i][j] * count as f64 / total_paths;
+                cs[j][i] = cs[i][j];
             }
         }
     }
-    let deltas_final = (0..n)
-        .map(|i| deltas.iter().map(|v| v[i]).sum::<f64>() / n_paths.max(1) as f64)
+    let deltas_final: Vec<_> = (0..n)
+        .map(|i| deltas.iter().map(|v| v[i]).sum::<f64>() / total_paths)
         .collect();
-    let mut stderr = vec![vec![0.; n]; n];
-    for i in 0..n {
-        for j in 0..n {
-            let var = rb_bins
-                .iter()
-                .enumerate()
-                .map(|(b, r)| bin_counts[b] as f64 / total_paths * (r[i][j] - cs[i][j]).powi(2))
-                .sum::<f64>()
-                * bins as f64
-                / bins.saturating_sub(1).max(1) as f64;
-            stderr[i][j] = (var / bins.max(1) as f64).sqrt();
+    let mut stderr = vec![vec![0.0_f64; n]; n];
+    if bins > 1 {
+        // Weighted standard error of independent bin means, including a short last bin.
+        for (bin, count) in corrbins.iter().zip(bin_counts) {
+            let scale = (count as f64 / total_paths / (bins - 1) as f64).sqrt();
+            for i in 0..n {
+                for j in i + 1..n {
+                    stderr[i][j] = stderr[i][j].hypot((bin[i][j] - cs[i][j]) * scale);
+                    stderr[j][i] = stderr[i][j];
+                }
+            }
         }
+    }
+    if !mean.is_finite()
+        || deltas_final
+            .iter()
+            .chain(cs.iter().flatten())
+            .chain(stderr.iter().flatten())
+            .any(|x| !x.is_finite())
+    {
+        return Err("non-finite basket price or risk".into());
     }
     Ok(BasketCorrelationRiskReport {
         price: mean,

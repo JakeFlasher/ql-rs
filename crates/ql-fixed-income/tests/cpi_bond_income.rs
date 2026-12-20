@@ -152,6 +152,42 @@ fn zero_real_coupon_still_marks_real_rate_bps_and_deflation_reduces_principal() 
 }
 
 #[test]
+fn income_marks_and_cashflows_reject_an_underflowed_index_ratio() {
+    let (b, h) = fixture(0.04, CpiBondPrincipal::Full);
+    let mut source = b.income_source(d(2024, 6, 3), &h, |_| {
+        Ok::<_, DatedCpiBondError>(f64::from_bits(1))
+    });
+    for i in [1, 4] {
+        assert_eq!(source.amount_at(i), Err(DatedCpiBondError::InvalidValue));
+        assert_eq!(source.cash_at(i), Err(DatedCpiBondError::InvalidValue));
+    }
+}
+
+#[test]
+fn failed_indexed_accrual_rewinds_the_income_source_tape() {
+    use ql_ad::{Real, TapeScope};
+    let (b, h) = fixture(10., CpiBondPrincipal::Full);
+    let _guard = TapeScope::guard();
+    let level = TapeScope::with_active(|t| t.input(1e308));
+    let date = d(2024, 11, 17);
+    let mut source = b.income_source(d(2024, 6, 3), &h, |_| Ok::<_, DatedCpiBondError>(level));
+    assert!(
+        source
+            .nominal_per_real(date)
+            .unwrap()
+            .unwrap()
+            .val()
+            .is_finite()
+    );
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        source.accrued_per_100(date),
+        Err(DatedCpiBondError::InvalidValue)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
 fn dirty_forward_does_not_need_the_unknown_real_coupon_unit_rate_mark() {
     use ql_curves::FlatForwardCurve;
     use ql_instruments::{

@@ -50,21 +50,18 @@ pub enum Frequency {
 impl Frequency {
     pub fn months(self) -> i32 {
         match self {
-            Self::Once | Self::NoFrequency => 0,
+            Self::Once | Self::NoFrequency | Self::Weekly | Self::Daily => 0,
             Self::Annual => 12,
             Self::Semiannual | Self::Biannual => 6,
             Self::Quarterly => 3,
             Self::EveryFourthMonth => 4,
             Self::Bimonthly => 2,
             Self::Monthly => 1,
-            Self::Weekly => 0,
-            Self::Daily => 0,
         }
     }
     pub fn periods_per_year(self) -> i32 {
         match self {
-            Self::Once | Self::NoFrequency => 1,
-            Self::Annual => 1,
+            Self::Once | Self::NoFrequency | Self::Annual => 1,
             Self::Semiannual | Self::Biannual => 2,
             Self::Quarterly => 4,
             Self::EveryFourthMonth => 3,
@@ -200,21 +197,68 @@ impl Date {
     pub const fn add_days(self, days: i32) -> Self {
         Self(self.0.saturating_add(days))
     }
-    pub fn add_months(self, months: i32, eom: bool) -> Self {
-        let (y, m, d) = self.ymd();
-        let z = (y as i64) * 12 + (m as i64 - 1) + months as i64;
-        let ny64 = z.div_euclid(12);
-        if ny64 < i32::MIN as i64 || ny64 > i32::MAX as i64 {
-            return if z < 0 { Self::MIN } else { Self::MAX };
+
+    /// Find the first date satisfying a monotone predicate in the direction
+    /// of the signed minimum offset. Bracket locally, then search by rank.
+    pub(crate) fn first_matching_day(
+        self,
+        minimum: i32,
+        reached: impl Fn(Date) -> bool,
+    ) -> Result<Date, TimeError> {
+        debug_assert_ne!(minimum, 0);
+        let start = i64::from(self.0);
+        let dir = i64::from(minimum.signum());
+        let end = if dir > 0 { i32::MAX } else { i32::MIN };
+        let limit = (i64::from(end) - start).abs();
+        let at = |k: i64| Date((start + dir * k) as i32);
+        let mut lo = i64::from(minimum).abs();
+        if lo > limit {
+            return Err(TimeError::OutOfRange);
         }
-        let ny = ny64 as i32;
-        let nm = (z.rem_euclid(12) + 1) as u8;
-        let nd = if eom && d == days_in_month(y, m) {
-            days_in_month(ny, nm)
-        } else {
-            d.min(days_in_month(ny, nm))
-        };
-        Self::from_ymd(ny, nm, nd).unwrap_or(if z < 0 { Self::MIN } else { Self::MAX })
+        let mut hi = lo;
+        while !reached(at(hi)) {
+            if hi == limit {
+                return Err(TimeError::OutOfRange);
+            }
+            lo = hi + 1;
+            hi = (2 * hi).min(limit);
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if reached(at(mid)) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Ok(at(lo))
+    }
+
+    pub(crate) fn month_index(self) -> i64 {
+        let (y, m, _) = self.ymd();
+        i64::from(y) * 12 + i64::from(m) - 1
+    }
+
+    pub(crate) fn is_civil_month_end(self) -> bool {
+        let (y, m, d) = self.ymd();
+        d == days_in_month(y, m)
+    }
+
+    /// Roll from the original anchor. The caller chooses civil or business EOM.
+    pub(crate) fn shift_months(self, months: i64, snap_eom: bool) -> Result<Self, TimeError> {
+        let i = self
+            .month_index()
+            .checked_add(months)
+            .ok_or(TimeError::OutOfRange)?;
+        let y = i32::try_from(i.div_euclid(12)).map_err(|_| TimeError::OutOfRange)?;
+        let m = (i.rem_euclid(12) + 1) as u8;
+        let last = days_in_month(y, m);
+        Self::from_ymd(y, m, if snap_eom { last } else { self.day().min(last) })
+    }
+
+    pub fn add_months(self, months: i32, eom: bool) -> Self {
+        self.shift_months(i64::from(months), eom && self.is_civil_month_end())
+            .unwrap_or(if months < 0 { Self::MIN } else { Self::MAX })
     }
     pub fn imm_date(year: i32, month: u8) -> Result<Self, TimeError> {
         crate::imm_date(year, month)
@@ -225,20 +269,14 @@ impl Date {
     pub fn add_period(self, p: Period, eom: bool) -> Self {
         match p {
             Period::Days(n) => self.add_days(n),
-            Period::Weeks(n) => self.add_days(n.saturating_mul(7)),
-            Period::Months(n) => self.add_months(n, eom),
-            Period::Years(n) => self.add_months(n.saturating_mul(12), eom),
-            Period::Frequency(n, f) => {
-                if f.months() != 0 {
-                    self.add_months(n.saturating_mul(f.months()), eom)
-                } else {
-                    self.add_days(match f {
-                        Frequency::Weekly => n.saturating_mul(7),
-                        Frequency::Daily => n,
-                        _ => n,
-                    })
-                }
+            Period::Weeks(n) | Period::Frequency(n, Frequency::Weekly) => {
+                let serial = i64::from(self.0) + 7 * i64::from(n);
+                Self(serial.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
             }
+            Period::Frequency(n, Frequency::Daily | Frequency::NoFrequency | Frequency::Once) => {
+                self.add_days(n)
+            }
+            _ => self.add_months(p.months(), eom),
         }
     }
 }
@@ -284,19 +322,19 @@ fn civil_from_days(z: i32) -> (i32, u8, u8) {
     ((y + if m <= 2 { 1 } else { 0 }) as i32, m as u8, d as u8)
 }
 
-pub fn imm_date(year: i32, month: u8) -> Result<Date, TimeError> {
+pub(crate) fn nth_weekday_of_month(
+    year: i32,
+    month: u8,
+    target: Weekday,
+    nth: u8,
+) -> Result<Date, TimeError> {
     let first = Date::from_ymd(year, month, 1)?;
-    let wd: i32 = match first.weekday() {
-        Weekday::Monday => 0,
-        Weekday::Tuesday => 1,
-        Weekday::Wednesday => 2,
-        Weekday::Thursday => 3,
-        Weekday::Friday => 4,
-        Weekday::Saturday => 5,
-        Weekday::Sunday => 6,
-    };
-    let day = 1 + (2 - wd).rem_euclid(7) + 14;
+    let offset = (target as i32 - first.weekday() as i32).rem_euclid(7);
+    let day = 1 + offset + 7 * (i32::from(nth) - 1);
     Date::from_ymd(year, month, day as u8)
+}
+pub fn imm_date(year: i32, month: u8) -> Result<Date, TimeError> {
+    nth_weekday_of_month(year, month, Weekday::Wednesday, 3)
 }
 pub fn cds_date(year: i32, month: u8) -> Result<Date, TimeError> {
     if matches!(month, 3 | 6 | 9 | 12) {

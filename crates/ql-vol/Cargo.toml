@@ -16,5 +16,4 @@ implied-vol.workspace = true
 volsurf.workspace = true
 
 [lib]
-test = false
 doctest = false

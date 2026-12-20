@@ -37,7 +37,7 @@ fn trade(
     ratio: bool,
     style: CpiInterpolation,
     side: InflationSwapSide,
-) -> DatedYoySwap {
+) -> Result<DatedYoySwap, DatedYoySwapError> {
     let cal = Arc::new(BitsetCalendar::weekend_only());
     let sched = |p| {
         ScheduleBuilder::new(dt(2023, 11, 15), dt(2026, 11, 15), p, cal.clone())
@@ -77,7 +77,6 @@ fn trade(
             interpolation: style,
         },
     )
-    .unwrap()
 }
 fn interpolated<T: Real>(m: Date, mid: T) -> T {
     let (a, b, c) = (dt(2022, 1, 1), dt(2025, 1, 1), dt(2028, 1, 1));
@@ -91,6 +90,18 @@ fn check(x: f64, y: f64, t: f64) {
     assert!((x - y).abs() <= t, "{x} vs {y}");
 }
 #[test]
+fn payment_must_cover_the_latest_required_fixing_month() {
+    let idx = MonthlyCpiIndex::new("Three-month release lag", 3).unwrap();
+    for ratio in [false, true] {
+        let swap = |style| trade(&idx, ratio, style, InflationSwapSide::PayFixed);
+        assert!(swap(CpiInterpolation::Flat).is_ok());
+        assert!(matches!(
+            swap(CpiInterpolation::Linear),
+            Err(DatedYoySwapError::InvalidTerms)
+        ));
+    }
+}
+#[test]
 fn real_dated_yoy_swap_crosses_fixing_and_separate_payment_dates() {
     let (idx, h, _) = books();
     let sw = trade(
@@ -98,7 +109,8 @@ fn real_dated_yoy_swap_crosses_fixing_and_separate_payment_dates() {
         true,
         CpiInterpolation::Linear,
         InflationSwapSide::PayFixed,
-    );
+    )
+    .unwrap();
     for (d, inc, expected, fair, spread) in [
         (
             dt(2024, 4, 15),
@@ -171,7 +183,8 @@ fn signed_yoy_projection_and_nominal_risk_match_independent_revaluations() {
         false,
         CpiInterpolation::Linear,
         InflationSwapSide::PayInflation,
-    );
+    )
+    .unwrap();
     let d = dt(2024, 6, 15);
     let dates = SwapValuationDates::at(d);
     let hist = YoyHistory::Quoted(&h);

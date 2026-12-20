@@ -233,7 +233,10 @@ fn sample_levels(
         let mean = *origin + offset;
         let sd = se * (samples as f64).sqrt();
         let variance = sd * sd;
-        if !variance.is_finite() || (se > 0.0 && variance == 0.0) {
+        if !sd.is_finite()
+            || !variance.is_finite()
+            || (se > 0.0 && variance == 0.0 && !target.is_some_and(|t| se <= t))
+        {
             return Err(MlmcError::SamplingFailed);
         }
         let cost = *work / samples as f64;

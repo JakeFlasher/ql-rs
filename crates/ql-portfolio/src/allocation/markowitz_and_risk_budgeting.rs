@@ -212,202 +212,225 @@ pub fn try_box_constrained_markowitz_weights<T: Real>(
         if s.risk_aversion.val() <= 0.0 {
             return Err(AllocationError::InvalidDimensions);
         }
+        let lower_sum = s.lower_bounds.iter().map(|x| x.val()).sum::<f64>();
+        let upper_sum = s.upper_bounds.iter().map(|x| x.val()).sum::<f64>();
         if s.lower_bounds
             .iter()
             .zip(&s.upper_bounds)
             .any(|(l, u)| l.val() > u.val() + 1e-12)
-            || s.lower_bounds.iter().map(|x| x.val()).sum::<f64>() > 1.0 + 1e-12
-            || s.upper_bounds.iter().map(|x| x.val()).sum::<f64>() < 1.0 - 1e-12
+            || lower_sum > 1.0 + 1e-12
+            || upper_sum < 1.0 - 1e-12
         {
             return Err(AllocationError::InfeasibleBounds);
         }
-        // Determine the active set on primal f64 data.  No iterative solve is
-        // recorded on an AD tape; the reduced KKT system is lifted once below.
-        let mut state = vec![0i8; n]; // -1 lower, +1 upper, 0 free
-        let cf = s
-            .covariance
-            .iter()
-            .map(|r| r.iter().map(|x| x.val()).collect::<Vec<_>>())
-            .collect::<Vec<_>>();
-        let muf = s
-            .expected_returns
-            .iter()
-            .map(|x| x.val())
-            .collect::<Vec<_>>();
-        let lf = s.lower_bounds.iter().map(|x| x.val()).collect::<Vec<_>>();
-        let uf = s.upper_bounds.iter().map(|x| x.val()).collect::<Vec<_>>();
-        let gam = s.risk_aversion.val();
-        let solve_primal = |state: &[i8]| -> Result<(Vec<f64>, f64), AllocationError> {
-            let free = (0..n).filter(|&i| state[i] == 0).collect::<Vec<_>>();
-            if free.is_empty() {
-                let w = state
-                    .iter()
-                    .enumerate()
-                    .map(|(i, z)| if *z < 0 { lf[i] } else { uf[i] })
-                    .collect::<Vec<_>>();
-                let g_fn = |i: usize| muf[i] - gam * (0..n).map(|j| cf[i][j] * w[j]).sum::<f64>();
-                let lo_lam = (0..n)
-                    .filter(|&i| state[i] > 0)
-                    .map(g_fn)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let hi_lam = (0..n)
-                    .filter(|&i| state[i] < 0)
-                    .map(g_fn)
-                    .fold(f64::INFINITY, f64::min);
-                let lambda = match (lo_lam.is_finite(), hi_lam.is_finite()) {
-                    (true, true) => 0.5 * (lo_lam + hi_lam),
-                    (true, false) => lo_lam,
-                    (false, true) => hi_lam,
-                    (false, false) => 0.0,
-                };
-                return Ok((w, lambda));
-            }
-            let m = free.len() + 1;
-            let mut a = vec![vec![0.0; m]; m];
-            let mut b = vec![0.0; m];
-            let fixed_sum = (0..n)
-                .filter(|&i| state[i] != 0)
-                .map(|i| if state[i] < 0 { lf[i] } else { uf[i] })
-                .sum::<f64>();
-            for (ii, &i) in free.iter().enumerate() {
-                for (jj, &j) in free.iter().enumerate() {
-                    a[ii][jj] = gam * cf[i][j];
-                }
-                a[ii][m - 1] = 1.0;
-                a[m - 1][ii] = 1.0;
-                b[ii] = muf[i]
-                    - (0..n)
-                        .filter(|&j| state[j] != 0)
-                        .map(|j| gam * cf[i][j] * if state[j] < 0 { lf[j] } else { uf[j] })
-                        .sum::<f64>();
-            }
-            b[m - 1] = 1.0 - fixed_sum;
-            let sol = solve_linear_generic::<f64>(&a, &b)?;
-            let mut w = vec![0.0; n];
-            for i in 0..n {
-                w[i] = if state[i] < 0 {
-                    lf[i]
-                } else if state[i] > 0 {
-                    uf[i]
-                } else {
-                    0.0
-                };
-            }
-            for (ii, &i) in free.iter().enumerate() {
-                w[i] = sol[ii];
-            }
-            Ok((w, sol[m - 1]))
+        // Choose bounds in f64 and lift only the final partition onto an AD tape.
+        let values = |xs: &[T]| xs.iter().map(|x| x.val()).collect::<Vec<_>>();
+        let primal = BoxConstrainedMarkowitzSpec {
+            covariance: s.covariance.iter().map(|row| values(row)).collect(),
+            expected_returns: values(&s.expected_returns),
+            risk_aversion: s.risk_aversion.val(),
+            lower_bounds: values(&s.lower_bounds),
+            upper_bounds: values(&s.upper_bounds),
         };
-        for _ in 0..(4 * n + 16) {
-            let (w, lambda) = solve_primal(&state)?;
-            let fixed_sum = (0..n).filter(|&i| state[i] != 0).map(|i| w[i]).sum::<f64>();
-            if state.iter().all(|z| *z != 0) && (fixed_sum - 1.0).abs() > 1e-10 {
-                // An all-active partition can only be feasible when the bounds
-                // themselves sum to one.  Release one bound and re-solve the
-                // equality KKT system instead of returning an infeasible budget.
-                let want_upper = fixed_sum > 1.0;
-                if let Some(i) =
-                    (0..n).find(|&i| (want_upper && state[i] > 0) || (!want_upper && state[i] < 0))
-                {
-                    state[i] = 0;
-                    continue;
-                }
-            }
-            let mut worst: Option<(usize, f64)> = None;
-            for i in 0..n {
-                if state[i] == 0 {
-                    let v = if w[i] < lf[i] - 1e-11 {
-                        lf[i] - w[i]
-                    } else if w[i] > uf[i] + 1e-11 {
-                        w[i] - uf[i]
-                    } else {
-                        0.0
-                    };
-                    if v > 0.0 && worst.as_ref().is_none_or(|(_, x)| v > *x) {
-                        worst = Some((i, v));
-                    }
-                }
-            }
-            if let Some((i, _)) = worst {
-                state[i] = if w[i] < lf[i] { -1 } else { 1 };
-                continue;
-            }
-            // Release an incorrectly active bound using the KKT multiplier.
-            let mut release: Option<(usize, f64)> = None;
-            for i in 0..n {
-                if state[i] == 0 {
-                    continue;
-                }
-                let grad = gam * (0..n).map(|j| cf[i][j] * w[j]).sum::<f64>() - muf[i] + lambda;
-                let violation = if state[i] < 0 {
-                    (-grad).max(0.0)
-                } else {
-                    grad.max(0.0)
-                };
-                if violation > 1e-10 && release.is_none_or(|(_, x)| violation > x) {
-                    release = Some((i, violation));
-                }
-            }
-            if let Some((i, _)) = release {
-                state[i] = 0;
-                continue;
-            }
-            break;
+        validate_covariance(&primal.covariance, true)?;
+        // A binding budget fixes the portfolio even for a singular covariance.
+        if lower_sum >= 1.0 {
+            return Ok(s.lower_bounds.clone());
         }
-        let free = (0..n).filter(|&i| state[i] == 0).collect::<Vec<_>>();
-        let mut w = vec![T::zero(); n];
-        let fixed = (0..n).filter(|&i| state[i] != 0).fold(T::zero(), |a, i| {
-            a + if state[i] < 0 {
+        if upper_sum <= 1.0 {
+            return Ok(s.upper_bounds.clone());
+        }
+        let state = markowitz_active_set(&primal)?;
+        let weights = solve_markowitz_partition(s, &state)?;
+        if (weights.iter().map(|x| x.val()).sum::<f64>() - 1.).abs() > 1e-10 {
+            return Err(AllocationError::SingularCovariance);
+        }
+        Ok(weights)
+    })
+}
+
+const MARKOWITZ_REL_TOL: f64 = 1e-10;
+
+// The budget makes a common return constant. Center same-sign returns
+// without increasing any magnitude or subtracting opposite extremes.
+fn common_return(a: f64, b: f64) -> f64 {
+    0.0_f64.clamp(a.min(b), a.max(b))
+}
+
+fn markowitz_active_set(s: &BoxConstrainedMarkowitzSpec<f64>) -> Result<Vec<i8>, AllocationError> {
+    let n = s.expected_returns.len();
+    let (lo, hi) = (&s.lower_bounds, &s.upper_bounds);
+    // -1 lower, +1 upper, 0 free. Equality bounds never release.
+    let mut state: Vec<_> = (0..n)
+        .map(|i| if lo[i] == hi[i] { -1 } else { 0 })
+        .collect();
+    let mut current = vec![1.0 / n as f64; n];
+    if (0..n).any(|i| current[i] < lo[i] || current[i] > hi[i]) {
+        current = project_capped_simplex(&current, lo, hi)?;
+    }
+    for _ in 0..(4 * n + 16) {
+        let target = solve_markowitz_partition(s, &state)?;
+        // Only the last free weight, fixed by the budget, needs a rounding allowance.
+        let tolerance = if state.iter().filter(|&&side| side == 0).count() == 1 {
+            1e-11
+        } else {
+            0.
+        };
+        // Follow the feasible segment toward the reduced minimum up to the first blocking bound.
+        let mut blocker: Option<(usize, i8, f64)> = None;
+        for i in 0..n {
+            if state[i] != 0 {
+                continue;
+            }
+            let (bound, side) = if target[i] < lo[i] - tolerance {
+                (lo[i], -1)
+            } else if target[i] > hi[i] + tolerance {
+                (hi[i], 1)
+            } else {
+                continue;
+            };
+            let step = (bound - current[i]) / (target[i] - current[i]);
+            if !step.is_finite() {
+                return Err(AllocationError::SingularCovariance);
+            }
+            if blocker.is_none_or(|(_, _, best)| step < best) {
+                blocker = Some((i, side, step));
+            }
+        }
+        if let Some((i, side, step)) = blocker {
+            let step = step.clamp(0.0, 1.0);
+            for j in 0..n {
+                current[j] += step * (target[j] - current[j]);
+            }
+            current[i] = if side < 0 { lo[i] } else { hi[i] };
+            state[i] = side;
+            continue;
+        }
+        current = target;
+
+        let marginal_risk = |i: usize| {
+            let (exposure, magnitude) = s.covariance[i]
+                .iter()
+                .zip(&current)
+                .map(|(c, w)| c * w)
+                .fold((0., 0.), |(sum, norm), v| (sum + v, norm + v.abs()));
+            (
+                s.risk_aversion * exposure,
+                s.risk_aversion * magnitude,
+                s.expected_returns[i],
+            )
+        };
+        // Estimate the common multiplier from the free row least exposed to cancellation.
+        let (reference, _, ref_mu) = (0..n)
+            .filter(|&i| state[i] == 0)
+            .map(marginal_risk)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .ok_or(AllocationError::SingularCovariance)?;
+        if !reference.is_finite() {
+            return Err(AllocationError::SingularCovariance);
+        }
+        let mut release = None;
+        let mut worst = 0.0;
+        for i in 0..n {
+            if state[i] == 0 || lo[i] == hi[i] {
+                continue;
+            }
+            let (risk, norm, mu) = marginal_risk(i);
+            let offset = common_return(ref_mu, mu);
+            let lambda = (ref_mu - offset) - reference;
+            let mu = mu - offset;
+            let violation = state[i] as f64 * (risk - mu + lambda);
+            let scale = norm.max(mu.abs()).max(lambda.abs());
+            if !violation.is_finite() || !scale.is_finite() {
+                return Err(AllocationError::SingularCovariance);
+            }
+            if violation > worst && violation > MARKOWITZ_REL_TOL * scale {
+                release = Some(i);
+                worst = violation;
+            }
+        }
+        let Some(i) = release else {
+            return Ok(state);
+        };
+        state[i] = 0;
+    }
+    Err(AllocationError::SingularCovariance)
+}
+
+fn solve_markowitz_partition<T: Real>(
+    s: &BoxConstrainedMarkowitzSpec<T>,
+    state: &[i8],
+) -> Result<Vec<T>, AllocationError> {
+    let mut w = vec![T::zero(); state.len()];
+    let mut free = Vec::new();
+    let mut fixed = T::zero();
+    for (i, &side) in state.iter().enumerate() {
+        if side == 0 {
+            free.push(i);
+        } else {
+            w[i] = if side < 0 {
                 s.lower_bounds[i]
             } else {
                 s.upper_bounds[i]
-            }
-        });
-        for i in 0..n {
-            if state[i] < 0 {
-                w[i] = s.lower_bounds[i];
-            } else if state[i] > 0 {
-                w[i] = s.upper_bounds[i];
-            }
+            };
+            fixed += w[i];
         }
-        if free.is_empty() {
-            if w.iter().any(|x| !x.all_lanes_finite()) {
-                return Err(AllocationError::SingularCovariance);
+    }
+    let m = free.len();
+    if m == 1 {
+        w[free[0]] = T::one() - fixed;
+    } else if m > 1 {
+        let variances = free.iter().map(|&i| s.covariance[i][i].val());
+        let max = variances.clone().fold(0., f64::max);
+        let min = variances.filter(|&v| v > 0.).fold(max, f64::min);
+        // Change coordinates w = D y if the largest variance obscures smaller free assets.
+        let unit = if min <= max * MARKOWITZ_REL_TOL {
+            min
+        } else {
+            max
+        };
+        let scale = unit * s.risk_aversion.val();
+        let offset = free
+            .iter()
+            .map(|&i| s.expected_returns[i].val())
+            .reduce(common_return)
+            .unwrap_or_default();
+        let adjust = |x: T, i: usize| {
+            let variance = s.covariance[i][i].val();
+            if variance > unit {
+                x * (unit.sqrt() / variance.sqrt())
+            } else {
+                x
             }
-            return Ok(w);
-        }
-        if free.len() == 1 {
-            w[free[0]] = T::one() - fixed;
-            if w.iter().any(|x| !x.all_lanes_finite()) {
-                return Err(AllocationError::SingularCovariance);
-            }
-            return Ok(w);
-        }
-        let m = free.len() + 1;
-        let mut a = vec![vec![T::zero(); m]; m];
-        let mut b = vec![T::zero(); m];
+        };
+        let mut a = vec![vec![T::zero(); m + 1]; m + 1];
+        let mut b = vec![T::zero(); m + 1];
         for (ii, &i) in free.iter().enumerate() {
             for (jj, &j) in free.iter().enumerate() {
-                a[ii][jj] = s.risk_aversion * s.covariance[i][j];
+                a[ii][jj] = adjust(adjust(s.risk_aversion * s.covariance[i][j], i), j);
             }
-            a[ii][m - 1] = T::one();
-            a[m - 1][ii] = T::one();
+            // Match the budget constraint to the curvature scale for relative pivoting.
+            a[ii][m] = adjust(T::from_f64(scale), i);
+            a[m][ii] = a[ii][m];
             b[ii] = s.expected_returns[i]
-                - (0..n)
+                - offset
+                - (0..state.len())
                     .filter(|&j| state[j] != 0)
                     .map(|j| s.risk_aversion * s.covariance[i][j] * w[j])
                     .fold(T::zero(), |x, y| x + y);
+            b[ii] = adjust(b[ii], i);
         }
-        b[m - 1] = T::one() - fixed;
-        let sol = solve_linear_generic(&a, &b)?;
-        for (ii, &i) in free.iter().enumerate() {
-            w[i] = sol[ii];
+        b[m] = (T::one() - fixed) * scale;
+        let (solution, _) = gauss_jordan_solve(&a, &b, 1e-14, f64::MIN_POSITIVE, true)
+            .map_err(|_| AllocationError::SingularCovariance)?;
+        for (&i, &weight) in free.iter().zip(&solution) {
+            w[i] = adjust(weight, i);
         }
-        if w.iter().any(|x| !x.all_lanes_finite()) {
-            return Err(AllocationError::SingularCovariance);
-        }
-        Ok(w)
-    })
+    }
+    if w.iter().any(|x| !x.all_lanes_finite()) {
+        return Err(AllocationError::SingularCovariance);
+    }
+    Ok(w)
 }
 
 pub fn box_constrained_markowitz_weights<T: Real>(s: &BoxConstrainedMarkowitzSpec<T>) -> Vec<T> {
@@ -592,34 +615,75 @@ pub fn robust_markowitz_weights<T: Real>(s: &RobustMarkowitzSpec<T>) -> Vec<T> {
     try_robust_markowitz_weights(s).expect("valid robust Markowitz inputs")
 }
 
-fn is_spd_cholesky(c: &[Vec<f64>]) -> bool {
+fn validate_covariance(c: &[Vec<f64>], allow_singular: bool) -> Result<(), AllocationError> {
     let n = c.len();
     let max_diag = (0..n).map(|i| c[i][i].abs()).fold(0.0_f64, f64::max);
-    if !max_diag.is_finite() || max_diag <= 0.0 {
-        return false;
+    if allow_singular && max_diag == 0.0 && c.iter().flatten().all(|&x| x == 0.) {
+        return Ok(());
     }
-    let tol = 16.0 * f64::EPSILON * (n as f64);
+    if !max_diag.is_finite() || max_diag <= 0.0 {
+        return Err(AllocationError::SingularCovariance);
+    }
+    let tol = 16.0 * f64::EPSILON * n as f64;
+    let mut diag = (0..n).map(|i| c[i][i]).collect::<Vec<_>>();
+    if diag.iter().any(|&v| v < 0.0) {
+        return Err(AllocationError::SingularCovariance);
+    }
+    // Test semidefiniteness in correlation units so an unrelated variance
+    // cannot make an indefinite block look numerically zero.
+    let vol: Vec<_> = diag.iter().map(|v| v.sqrt()).collect();
+    for v in &mut diag {
+        *v = if allow_singular && *v > 0. {
+            1.
+        } else {
+            *v / max_diag
+        };
+    }
+    let mut order = (0..n).collect::<Vec<_>>();
     let mut l = vec![vec![0.0_f64; n]; n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = c[i][j] / max_diag;
-            for k in 0..j {
-                sum -= l[i][k] * l[j][k];
+    for k in 0..n {
+        // Pivot on the largest remaining variance before treating small residuals as zero.
+        if allow_singular {
+            let best = (k + 1..n).fold(k, |p, j| {
+                if diag[order[j]] > diag[order[p]] {
+                    j
+                } else {
+                    p
+                }
+            });
+            order.swap(k, best);
+        }
+        let i = order[k];
+        let pivot = diag[i];
+        if !pivot.is_finite() || pivot < -tol || (!allow_singular && pivot <= tol) {
+            return Err(AllocationError::SingularCovariance);
+        }
+        let root = pivot.max(0.).sqrt();
+        for &j in &order[k + 1..] {
+            let normalize = |x: f64| {
+                if allow_singular && x != 0. {
+                    x / vol[i].min(vol[j]) / vol[i].max(vol[j])
+                } else {
+                    x / max_diag
+                }
+            };
+            let mut sum = normalize(c[j][i]);
+            if (sum - normalize(c[i][j])).abs() > tol {
+                return Err(AllocationError::InvalidDimensions);
             }
-            if i == j {
-                if !sum.is_finite() || sum <= tol {
-                    return false;
-                }
-                l[i][i] = sum.sqrt();
-            } else {
-                l[i][j] = sum / l[j][j];
-                if !l[i][j].is_finite() {
-                    return false;
-                }
+            for h in 0..k {
+                sum -= l[i][h] * l[j][h];
+            }
+            if !sum.is_finite() || (pivot <= tol && sum.abs() > tol) {
+                return Err(AllocationError::SingularCovariance);
+            }
+            if pivot > tol {
+                l[j][k] = sum / root;
+                diag[j] -= l[j][k] * l[j][k];
             }
         }
     }
-    true
+    Ok(())
 }
 
 fn ccd(c: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, AllocationError> {
@@ -737,9 +801,7 @@ pub fn try_risk_budgeting_weights<T: Real>(
                 cf[j][i] = avg;
             }
         }
-        if !is_spd_cholesky(&cf) {
-            return Err(AllocationError::SingularCovariance);
-        }
+        validate_covariance(&cf, false)?;
         let sum = budgets.iter().map(|x| x.val()).sum::<f64>();
         if !sum.is_finite() || sum <= 0.0 {
             return Err(AllocationError::InvalidDimensions);

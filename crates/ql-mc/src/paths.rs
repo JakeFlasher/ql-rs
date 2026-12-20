@@ -4,6 +4,61 @@ use ql_ad::{Real, SimdReal};
 use ql_models::HestonParams;
 use ql_vol::black_scholes_price;
 
+// Legacy Heston and AMC errors use population dispersion per observation.
+pub(crate) fn population_estimate(values: impl ExactSizeIterator<Item = f64>) -> (f64, f64) {
+    let n = values.len() as f64;
+    let (price, sample_se) = crate::rng::sample_estimate(values);
+    (price, sample_se * ((n - 1.) / n).sqrt())
+}
+
+// Keep the path-order total in its original units until a nonnegative cash
+// addition would overflow. Multiplying both sum and denominator by the same
+// power of two preserves the price and its derivatives.
+pub(crate) struct PayoffSum<T: Real> {
+    total: T,
+    scale: f64,
+}
+
+impl<T: Real> PayoffSum<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            total: T::zero(),
+            scale: 1.,
+        }
+    }
+
+    pub(crate) fn add(&mut self, value: T) {
+        let term = if self.scale == 1. {
+            value
+        } else {
+            value * self.scale
+        };
+        if self.total.val() >= f64::MAX - term.val() {
+            self.total = self.total * 0.5 + term * 0.5;
+            self.scale *= 0.5;
+        } else {
+            self.total += term;
+        }
+    }
+
+    pub(crate) fn finish(self, normalize: impl FnOnce(T) -> T) -> T {
+        let value = normalize(self.total);
+        if self.scale == 1. {
+            value
+        } else {
+            value / self.scale
+        }
+    }
+}
+
+pub(crate) fn intrinsic<T: Real>(s: T, strike: T, is_call: bool) -> T {
+    (if is_call { s - strike } else { strike - s }).max_val(T::zero())
+}
+
+fn paired_payoff(pos: f64, neg: f64, strike: f64, is_call: bool) -> f64 {
+    intrinsic(pos, strike, is_call).midpoint(intrinsic(neg, strike, is_call))
+}
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct GbmSoaSimulator {
     pub spot: f64,
@@ -42,12 +97,7 @@ impl GbmSoaSimulator {
 
     pub fn price_european(&self, strike: f64, is_call: bool) -> (f64, f64) {
         if self.expiry <= 0.0 {
-            let value = if is_call {
-                (self.spot - strike).max(0.0)
-            } else {
-                (strike - self.spot).max(0.0)
-            };
-            return (value, 0.0);
+            return (intrinsic(self.spot, strike, is_call), 0.0);
         }
         let rng = crate::PhiloxRng::new(self.seed);
         let steps = self.n_steps.max(1);
@@ -58,11 +108,12 @@ impl GbmSoaSimulator {
         let zero = Simd::<f64, 8>::splat(0.0);
         let df = (-self.rate * self.expiry).exp();
 
-        let n_batches = self.n_paths.max(1).div_ceil(16);
+        let n_batches = self.n_paths.div_ceil(16);
         let log_spot = Simd::<f64, 8>::splat(self.spot.ln());
         let mut sum = 0.0;
-        let mut ss = 0.0;
-        let mut samples = 0usize;
+        let mut pairs = crate::MonteCarloMoments::default();
+        let mut singles = [0.0; 8];
+        let mut n_singles = 0;
         for b in 0..n_batches {
             let mut log_s_pos = log_spot;
             let mut log_s_neg = log_s_pos;
@@ -86,34 +137,48 @@ impl GbmSoaSimulator {
             };
             let pos = pay_pos.to_array();
             let neg = pay_neg.to_array();
-            let base = b * 16;
-            for lane in 0..8 {
-                let has_pos = base + lane < self.n_paths;
-                let has_neg = base + lane + 8 < self.n_paths;
-                if has_pos && has_neg {
-                    // Treat an antithetic pair as one effective observation;
-                    // reporting a path-level SE understates the estimator's
-                    // uncertainty whenever the pair correlation is negative.
-                    let pair = 0.5 * (pos[lane] + neg[lane]) * df;
-                    sum += pair;
-                    ss += pair * pair;
-                    samples += 1;
-                } else if has_pos {
-                    let pay = pos[lane] * df;
-                    sum += pay;
-                    ss += pay * pay;
-                    samples += 1;
-                } else if has_neg {
-                    let pay = neg[lane] * df;
-                    sum += pay;
-                    ss += pay * pay;
-                    samples += 1;
+            // The first eight slots are positive draws. The next eight
+            // supply their partners in the same lane order.
+            let valid = (self.n_paths - b * 16).min(16);
+            let paired = valid.saturating_sub(8);
+            for lane in 0..paired {
+                let pair = pos[lane].midpoint(neg[lane]) * df;
+                if pairs.push(pair).is_err() {
+                    return (f64::NAN, f64::NAN);
                 }
+                sum += pair;
+            }
+            for &pay in &pos[paired..valid.min(8)] {
+                singles[n_singles] = pay * df;
+                n_singles += 1;
             }
         }
-        let n_eff = samples.max(1) as f64;
-        let mean = sum / n_eff;
-        let se = ((ss / n_eff - mean * mean).max(0.0) / n_eff).sqrt();
+        if self.n_paths == 0 {
+            return (0.0, 0.0);
+        }
+        let n = self.n_paths as f64;
+        let k = pairs.count() as f64;
+        let (pair_mean, pair_se) = if pairs.count() < 2 {
+            (sum, 0.0)
+        } else {
+            pairs.estimate().unwrap_or((f64::NAN, f64::NAN))
+        };
+        let singles = &singles[..n_singles];
+        // Keep the path-order price, but center the error on a stable mean.
+        let mut center = pair_mean;
+        for (i, &x) in singles.iter().enumerate() {
+            center += (x - center) / (2.0 * k + (i + 1) as f64);
+        }
+        let total = 2.0 * sum + singles.iter().sum::<f64>();
+        let mean = if total.is_finite() { total / n } else { center };
+        // Population dispersion of independent pair sums and singleton draws.
+        // Sum squared deviations of k pair means = k (k - 1) pair_se².
+        let factor = 2.0 * k.sqrt() / n;
+        let mut se =
+            (pair_se * (factor * (k - 1.0).max(0.0).sqrt())).hypot((pair_mean - center) * factor);
+        for &x in singles {
+            se = se.hypot((x - center) / n);
+        }
         (mean, se)
     }
 
@@ -129,13 +194,10 @@ impl GbmSoaSimulator {
         )
     }
 
+    /// One Sobol point per requested path, with an antithetic partner.
     pub fn price_european_qmc(&self, strike: f64, is_call: bool) -> f64 {
         if self.expiry <= 0.0 {
-            return if is_call {
-                (self.spot - strike).max(0.0)
-            } else {
-                (strike - self.spot).max(0.0)
-            };
+            return intrinsic(self.spot, strike, is_call);
         }
         let steps = self.n_steps.max(1);
         let mut sob = crate::SobolGenerator::new(steps);
@@ -149,9 +211,7 @@ impl GbmSoaSimulator {
         let dt = self.expiry / steps as f64;
         let drift = (self.rate - self.div - 0.5 * self.vol * self.vol) * dt;
         let log_spot = self.spot.ln();
-        let mut sum = 0.0;
-        let n = self.n_paths.max(1);
-        for _ in 0..n {
+        let (mean, _) = crate::rng::sample_estimate((0..self.n_paths.max(1)).map(|_| {
             sob.next_normal_point(&mut z);
             bridge
                 .transform_with_scratch(&z, &mut dw, &mut scratch)
@@ -162,21 +222,9 @@ impl GbmSoaSimulator {
                 log_s_pos += drift + self.vol * w;
                 log_s_neg += drift - self.vol * w;
             }
-            let s_pos = log_s_pos.exp();
-            let s_neg = log_s_neg.exp();
-            let pay_pos = if is_call {
-                (s_pos - strike).max(0.0)
-            } else {
-                (strike - s_pos).max(0.0)
-            };
-            let pay_neg = if is_call {
-                (s_neg - strike).max(0.0)
-            } else {
-                (strike - s_neg).max(0.0)
-            };
-            sum += 0.5 * (pay_pos + pay_neg);
-        }
-        sum / n as f64 * (-self.rate * self.expiry).exp()
+            paired_payoff(log_s_pos.exp(), log_s_neg.exp(), strike, is_call)
+        }));
+        mean * (-self.rate * self.expiry).exp()
     }
 }
 
@@ -282,7 +330,7 @@ pub fn try_price_asian_arithmetic_rqmc(
     }
     let df = (-rate * expiry).exp();
     let log_spot = spot.ln();
-    let n_fix = fixing_times.len().max(1) as f64;
+    let n_fix = fixing_times.len() as f64;
     if !df.is_finite() || df <= 0. || !drifts.iter().all(|v| v.is_finite()) {
         return Err("nonfinite discount or GBM drift".into());
     }
@@ -302,27 +350,20 @@ pub fn try_price_asian_arithmetic_rqmc(
             }
             let mut log_pos = log_spot;
             let mut log_neg = log_spot;
-            let mut sum_pos = 0.0;
-            let mut sum_neg = 0.0;
+            let mut sum_pos = PayoffSum::new();
+            let mut sum_neg = PayoffSum::new();
             for i in 0..fixing_times.len() {
                 log_pos += drifts[i] + vol * increments[i];
                 log_neg += drifts[i] - vol * increments[i];
-                sum_pos += log_pos.exp();
-                sum_neg += log_neg.exp();
+                sum_pos.add(log_pos.exp());
+                sum_neg.add(log_neg.exp());
             }
-            if !sum_pos.is_finite() || !sum_neg.is_finite() {
+            let avg_pos = sum_pos.finish(|x| x / n_fix);
+            let avg_neg = sum_neg.finish(|x| x / n_fix);
+            if !avg_pos.is_finite() || !avg_neg.is_finite() {
                 return f64::NAN;
             }
-            let avg_pos = sum_pos / n_fix;
-            let avg_neg = sum_neg / n_fix;
-            let payoff = |avg: f64| {
-                if is_call {
-                    (avg - strike).max(0.0)
-                } else {
-                    (strike - avg).max(0.0)
-                }
-            };
-            0.5 * (payoff(avg_pos) + payoff(avg_neg)) * df
+            paired_payoff(avg_pos, avg_neg, strike, is_call) * df
         },
     );
     if !estimate.0.is_finite() || !estimate.1.is_finite() {
@@ -344,17 +385,6 @@ pub struct HestonQeSimulator {
     pub n_paths: usize,
     pub n_steps: usize,
     pub seed: u64,
-}
-
-#[derive(Clone, Copy)]
-struct HestonQeConstants {
-    e: f64,
-    k0_base: f64,
-    k1: f64,
-    k2: f64,
-    k3: f64,
-    k4: f64,
-    a_corr: f64,
 }
 
 impl HestonQeSimulator {
@@ -381,194 +411,40 @@ impl HestonQeSimulator {
         }
     }
 
-    fn qe_constants(&self, dt: f64) -> HestonQeConstants {
-        let kappa = self.params.kappa;
-        let sigma_v = self.params.sigma_v;
-        let rho = self.params.rho;
-        let e = (-kappa * dt).exp();
-        if sigma_v.abs() < 1e-14 {
-            return HestonQeConstants {
-                e,
-                k0_base: 0.0,
-                k1: 0.0,
-                k2: 0.0,
-                k3: 0.0,
-                k4: 0.0,
-                a_corr: 0.0,
-            };
-        }
-        let rho_over_sig = rho / sigma_v;
-        let g1 = 0.5;
-        let g2 = 0.5;
-        let k1 = g1 * dt * (kappa * rho_over_sig - 0.5) - rho_over_sig;
-        let k2 = g2 * dt * (kappa * rho_over_sig - 0.5) + rho_over_sig;
-        let k3 = g1 * dt * (1.0 - rho * rho);
-        let k4 = g2 * dt * (1.0 - rho * rho);
-        let a_corr = k2 + 0.5 * k4;
-        HestonQeConstants {
-            e,
-            k0_base: -rho * kappa * self.params.theta * dt / sigma_v,
-            k1,
-            k2,
-            k3,
-            k4,
-            a_corr,
-        }
-    }
-
-    fn qe_step(
-        &self,
-        s: f64,
-        v: f64,
-        dt: f64,
-        z_x: f64,
-        z_v: f64,
-        constants: HestonQeConstants,
-    ) -> (f64, f64) {
-        let kappa = self.params.kappa;
-        let theta = self.params.theta;
-        let sigma_v = self.params.sigma_v;
-        let sig2 = sigma_v * sigma_v;
-        let e = constants.e;
-        let one_m_e = 1.0 - e;
-        let m = theta + (v - theta) * e;
-        if sigma_v.abs() < 1e-14 {
-            let v_int = if kappa.abs() < 1e-12 {
-                v * dt
-            } else {
-                theta * dt + (v - theta) * one_m_e / kappa
-            }
-            .max(0.0);
-            let log_next = s + (self.rate - self.div - 0.5 * v_int / dt) * dt + v_int.sqrt() * z_x;
-            return (log_next, m.max(0.0));
-        }
-        if m <= f64::MIN_POSITIVE {
-            let v_int = (0.5 * v.max(0.0) * dt).max(0.0);
-            let log_next = s + (self.rate - self.div) * dt - 0.5 * v_int + v_int.sqrt() * z_x;
-            return (log_next, 0.0);
-        }
-        let s2 = if kappa.abs() < 1e-14 {
-            (v * sig2 * dt).max(0.0)
-        } else {
-            (v * sig2 * e / kappa * one_m_e + theta * sig2 / (2.0 * kappa) * one_m_e * one_m_e)
-                .max(0.0)
-        };
-        if s2 <= 0.0 {
-            let v_int = if kappa.abs() < 1e-12 {
-                v * dt
-            } else {
-                theta * dt + (v - theta) * one_m_e / kappa
-            }
-            .max(0.0);
-            let log_next = s + (self.rate - self.div) * dt - 0.5 * v_int + v_int.sqrt() * z_x;
-            return (log_next, m);
-        }
-        let cv = s2.sqrt() / m;
-        let psi = cv * cv;
-        if psi <= 0.0 {
-            let v_int = (0.5 * (v.max(0.0) + m) * dt).max(0.0);
-            let log_next = s + (self.rate - self.div) * dt - 0.5 * v_int + v_int.sqrt() * z_x;
-            return (log_next, m);
-        }
-        let (b, aa, pp, beta, vv) = if psi <= 1.5 {
-            let inv_psi = 2.0 / psi;
-            let b2 = inv_psi - 1.0 + (inv_psi * (inv_psi - 1.0)).sqrt();
-            let b = b2.sqrt();
-            let aa = m / (1.0 + b2);
-            (b, aa, 0.0, 0.0, aa * (b + z_v) * (b + z_v))
-        } else {
-            let pp = (psi - 1.0) / (psi + 1.0);
-            let beta = (1.0 - pp) / m;
-            let uu = ql_ad::Real::norm_cdf(z_v);
-            let vv = if uu <= pp {
-                0.0
-            } else {
-                ((1.0 - pp) / (1.0 - uu)).ln() / beta
-            };
-            (0.0, 0.0, pp, beta, vv)
-        };
-        let vv = vv.max(0.0);
-
-        // Andersen QE-M martingale correction (Eqs. 38--40).  The correction
-        // is evaluated from the same conditional variance law as the state
-        // transition, preserving E[S_{t+dt}|F_t] = S_t exp((r-q)dt).
-        // Martingale correction used by the regular QE branch as well as the
-        // QE-M branch.  Keeping this initialized avoids silently switching to
-        // an uncorrected drift when a moment condition is near singular.
-        let mut k0 = constants.k0_base;
-        if psi <= 1.5 {
-            let den = 1.0 - 2.0 * constants.a_corr * aa;
-            if den > 1e-12 {
-                k0 = -constants.a_corr * b * b * aa / den + 0.5 * den.ln()
-                    - (constants.k1 + 0.5 * constants.k3) * v;
-            }
-        } else if beta > constants.a_corr + 1e-12 {
-            k0 = -(pp + beta * (1.0 - pp) / (beta - constants.a_corr)).ln()
-                - (constants.k1 + 0.5 * constants.k3) * v;
-        }
-        let s_next = s
-            + (self.rate - self.div) * dt
-            + k0
-            + constants.k1 * v
-            + constants.k2 * vv
-            + ((constants.k3 * v + constants.k4 * vv).max(0.0)).sqrt() * z_x;
-        (s_next, vv)
-    }
-
+    /// Each sample is an antithetic pair. An invalid QE transition, including
+    /// a missing exponential moment, returns `(NaN, NaN)`.
     pub fn price_european(&self, strike: f64, is_call: bool) -> (f64, f64) {
         if self.expiry <= 0.0 {
-            let value = if is_call {
-                (self.spot - strike).max(0.0)
-            } else {
-                (strike - self.spot).max(0.0)
-            };
-            return (value, 0.0);
+            return (intrinsic(self.spot, strike, is_call), 0.0);
         }
         let rng = crate::PhiloxRng::new(self.seed);
         let steps = self.n_steps.max(1);
         let dt = self.expiry / steps as f64;
-        let qe_step = HestonQeStep::new(&self.params, dt, (self.rate - self.div) * dt).ok();
-        let qe_constants = self.qe_constants(dt);
+        let Ok(step) = HestonQeStep::new(&self.params, dt, (self.rate - self.div) * dt) else {
+            return (f64::NAN, f64::NAN);
+        };
         let df = (-self.rate * self.expiry).exp();
         let log_spot = self.spot.ln();
-        let n = self.n_paths.max(1);
-        let mut sum = 0.0;
-        let mut ss = 0.0;
-        for p in 0..n {
+        population_estimate((0..self.n_paths.max(1)).map(|p| {
             let mut s_pos = log_spot;
             let mut v_pos = self.params.v0;
             let mut s_neg = s_pos;
             let mut v_neg = v_pos;
             for j in 0..steps {
                 let z = rng.normal4(p as u64, j as u32);
-                (s_pos, v_pos) = qe_step
-                    .and_then(|step| step.advance(v_pos, z[0], z[1]).ok())
-                    .map(|(ret, vn)| (s_pos + ret, vn))
-                    .unwrap_or_else(|| self.qe_step(s_pos, v_pos, dt, z[0], z[1], qe_constants));
-                (s_neg, v_neg) = qe_step
-                    .and_then(|step| step.advance(v_neg, -z[0], -z[1]).ok())
-                    .map(|(ret, vn)| (s_neg + ret, vn))
-                    .unwrap_or_else(|| self.qe_step(s_neg, v_neg, dt, -z[0], -z[1], qe_constants));
+                let Ok((pos, v_next_pos)) = step.advance(v_pos, z[0], z[1]) else {
+                    return f64::NAN;
+                };
+                let Ok((neg, v_next_neg)) = step.advance(v_neg, -z[0], -z[1]) else {
+                    return f64::NAN;
+                };
+                s_pos += pos;
+                s_neg += neg;
+                v_pos = v_next_pos;
+                v_neg = v_next_neg;
             }
-            let st_pos = s_pos.exp();
-            let st_neg = s_neg.exp();
-            let pay_pos = if is_call {
-                (st_pos - strike).max(0.0)
-            } else {
-                (strike - st_pos).max(0.0)
-            };
-            let pay_neg = if is_call {
-                (st_neg - strike).max(0.0)
-            } else {
-                (strike - st_neg).max(0.0)
-            };
-            let pay = 0.5 * (pay_pos + pay_neg) * df;
-            sum += pay;
-            ss += pay * pay;
-        }
-        let mean = sum / n as f64;
-        let se = ((ss / n as f64 - mean * mean).max(0.0) / n as f64).sqrt();
-        (mean, se)
+            paired_payoff(s_pos.exp(), s_neg.exp(), strike, is_call) * df
+        }))
     }
 }
 
@@ -583,12 +459,16 @@ pub fn mc_gbm_pathwise_tape(
     n_paths: usize,
     seed: u64,
 ) -> (f64, f64, f64, f64, usize) {
+    // A call is homogeneous in spot and strike. Record in binary cash units
+    // so the price and its prefix adjoints can be summed before normalization.
+    let unit = f64::from_bits(spot.abs().max(strike.abs()).to_bits() & f64::INFINITY.to_bits())
+        .max(f64::MIN_POSITIVE);
     let guard = ql_ad::TapeScope::guard();
-    let s = ql_ad::TapeScope::with_active(|t| t.input(spot));
+    let s = ql_ad::TapeScope::with_active(|t| t.input(spot / unit));
     let v = ql_ad::TapeScope::with_active(|t| t.input(vol));
     let r = ql_ad::TapeScope::with_active(|t| t.input(rate));
     let d = ql_ad::TapeScope::with_active(|t| t.input(div));
-    let k = ql_ad::TapeScope::with_active(|t| t.input(strike));
+    let k = ql_ad::TapeScope::with_active(|t| t.input(strike / unit));
     let t = ql_ad::TapeScope::with_active(|t| t.input(expiry));
     let drift = (r - d - 0.5 * v * v) * t;
     let vol_sqrt_t = v * t.sqrt();
@@ -603,8 +483,8 @@ pub fn mc_gbm_pathwise_tape(
         let z = rng.normal4(p as u64, 0)[0];
         let st_pos = s * (drift + vol_sqrt_t * z).exp();
         let st_neg = s * (drift - vol_sqrt_t * z).exp();
-        let pay_pos = (st_pos - k).max_val(ql_ad::TapeVar::from_f64(0.0));
-        let pay_neg = (st_neg - k).max_val(ql_ad::TapeVar::from_f64(0.0));
+        let pay_pos = intrinsic(st_pos, k, true);
+        let pay_neg = intrinsic(st_neg, k, true);
         let pay = (pay_pos + pay_neg) * 0.5 * df;
         price += pay.val;
         ql_ad::TapeScope::with_active(|tape| {
@@ -625,10 +505,10 @@ pub fn mc_gbm_pathwise_tape(
     let _ = guard.stop();
     let n = n_paths.max(1) as f64;
     (
-        price / n,
+        price / n * unit,
         mark_adj.get(s.idx as usize).copied().unwrap_or(0.0) / n,
-        mark_adj.get(v.idx as usize).copied().unwrap_or(0.0) / n,
-        mark_adj.get(r.idx as usize).copied().unwrap_or(0.0) / n,
+        mark_adj.get(v.idx as usize).copied().unwrap_or(0.0) / n * unit,
+        mark_adj.get(r.idx as usize).copied().unwrap_or(0.0) / n * unit,
         peak,
     )
 }

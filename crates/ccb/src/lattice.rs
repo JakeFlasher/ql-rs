@@ -10,8 +10,7 @@ use crate::resolve::{
     ResolvedConvertibleBond, adjusted_equity_terms, call_cash_component, conversion_terms_at,
     default_settlement, diluted_conversion_ratio, effective_call_ceiling_with_notice,
     effective_put_floor_with_notice, exercise_priority, exercise_winner, put_cash_component,
-    put_notice_days_on, put_trigger_is_active, reset_trigger_is_active,
-    trigger_event_probability_with_vol, trigger_is_active,
+    put_notice_days_on, trigger_event_probability_for_event, trigger_is_active,
 };
 use crate::state::{FutureTriggerMode, TriggerStateSpace};
 use serde::{Deserialize, Serialize};
@@ -246,6 +245,7 @@ fn validate_lattice_inputs(
             .iter()
             .any(|put| put.clean_price);
     if has_future_trigger {
+        crate::resolve::validate_clause_owners(contract)?;
         match config.future_trigger_mode {
             FutureTriggerMode::UnsupportedClause => {
                 return Err(CbPricingError::UnsupportedClause(
@@ -596,12 +596,7 @@ pub fn price_tf_lattice(
     // These terminal quantities do not depend on the node.  Compute them once
     // rather than rescanning the event ledger for every terminal node.
     let terminal_date = contract.event_grid.dates.last().copied();
-    let terminal_cash = event_cash(contract, terminal_date);
-    let terminal_cash = if terminal_cash > 0.0 {
-        terminal_cash
-    } else {
-        contract.state.outstanding_principal
-    };
+    let terminal_cash = crate::resolve::terminal_cash(contract, terminal_date);
     let explicit_mandatory_conversion = terminal_date.is_some_and(|date| {
         contract
             .events_on(date)
@@ -714,17 +709,18 @@ pub fn price_tf_lattice(
                             local_hazard,
                             local_sigma,
                         );
-                        let activation = trigger_event_probability_with_vol(
+                        let activation = trigger_event_probability_for_event(
                             trigger.as_ref(),
+                            event,
                             contract,
-                            date,
+                            event.date,
                             spot,
                             current_conversion_price_after,
                             terminal_carry,
                             local_sigma,
                             config.future_trigger_mode,
                             config.max_trigger_states,
-                        );
+                        )?;
                         if activation > 0.0 {
                             if value > effective_call {
                                 record_stop(
@@ -767,29 +763,18 @@ pub fn price_tf_lattice(
                             terminal_rf,
                             local_hazard,
                         );
-                        let activation = if config.future_trigger_mode
-                            == FutureTriggerMode::FrozenTriggerStatus
-                        {
-                            f64::from(put_trigger_is_active(
-                                trigger.as_ref(),
-                                contract,
-                                spot,
-                                current_conversion_price_before,
-                                config.future_trigger_mode,
-                            ))
-                        } else {
-                            trigger_event_probability_with_vol(
-                                trigger.as_ref(),
-                                contract,
-                                date,
-                                spot,
-                                current_conversion_price_after,
-                                terminal_carry,
-                                local_sigma,
-                                config.future_trigger_mode,
-                                config.max_trigger_states,
-                            )
-                        };
+                        let activation = trigger_event_probability_for_event(
+                            trigger.as_ref(),
+                            event,
+                            contract,
+                            event.date,
+                            spot,
+                            current_conversion_price_after,
+                            terminal_carry,
+                            local_sigma,
+                            config.future_trigger_mode,
+                            config.max_trigger_states,
+                        )?;
                         if activation > 0.0 {
                             if value < effective_put {
                                 record_stop(
@@ -850,17 +835,17 @@ pub fn price_tf_lattice(
                     EventKind::Reset { price, trigger, .. }
                         if conversion_allowed
                             && *price > 0.0
-                            && reset_trigger_is_active(
+                            && trigger_is_active(
                                 trigger.as_ref(),
+                                event,
                                 contract,
                                 spot,
                                 current_conversion_price_before,
                                 config.future_trigger_mode,
-                            ) =>
+                            )? =>
                     {
                         let transformed =
-                            diluted(ratio_before * (current_conversion_price_before / *price))
-                                * spot;
+                            diluted(ratio_after * (current_conversion_price_after / *price)) * spot;
                         if transformed > value {
                             value = transformed;
                             bond = 0.0;
@@ -1145,29 +1130,18 @@ pub fn price_tf_lattice(
                             local_hazard,
                             local_sigma,
                         );
-                        let trigger_mass = if config.future_trigger_mode
-                            == FutureTriggerMode::FrozenTriggerStatus
-                        {
-                            f64::from(trigger_is_active(
-                                trigger.as_ref(),
-                                contract,
-                                spot,
-                                current_conversion_price_after,
-                                config.future_trigger_mode,
-                            ))
-                        } else {
-                            trigger_event_probability_with_vol(
-                                trigger.as_ref(),
-                                contract,
-                                event.date,
-                                spot,
-                                current_conversion_price_after,
-                                carry_rate,
-                                local_sigma,
-                                config.future_trigger_mode,
-                                config.max_trigger_states,
-                            )
-                        };
+                        let trigger_mass = trigger_event_probability_for_event(
+                            trigger.as_ref(),
+                            event,
+                            contract,
+                            event.date,
+                            spot,
+                            current_conversion_price_after,
+                            carry_rate,
+                            local_sigma,
+                            config.future_trigger_mode,
+                            config.max_trigger_states,
+                        )?;
                         let conversion = diluted(ratio_after) * spot;
                         let called_bond = call_cash_component(
                             value,
@@ -1214,29 +1188,18 @@ pub fn price_tf_lattice(
                         let put_notice = put_notice_days_on(contract, event.date);
                         let effective_put =
                             effective_put_floor_with_notice(*price, put_notice, rf, local_hazard);
-                        let trigger_mass = if config.future_trigger_mode
-                            == FutureTriggerMode::FrozenTriggerStatus
-                        {
-                            f64::from(put_trigger_is_active(
-                                trigger.as_ref(),
-                                contract,
-                                spot,
-                                current_conversion_price_after,
-                                config.future_trigger_mode,
-                            ))
-                        } else {
-                            trigger_event_probability_with_vol(
-                                trigger.as_ref(),
-                                contract,
-                                event.date,
-                                spot,
-                                current_conversion_price_after,
-                                carry_rate,
-                                local_sigma,
-                                config.future_trigger_mode,
-                                config.max_trigger_states,
-                            )
-                        };
+                        let trigger_mass = trigger_event_probability_for_event(
+                            trigger.as_ref(),
+                            event,
+                            contract,
+                            event.date,
+                            spot,
+                            current_conversion_price_after,
+                            carry_rate,
+                            local_sigma,
+                            config.future_trigger_mode,
+                            config.max_trigger_states,
+                        )?;
                         if trigger_mass > 0.0 {
                             let pre_put_value = value;
                             let put_bond = put_cash_component(value, bond, effective_put);
@@ -1278,32 +1241,21 @@ pub fn price_tf_lattice(
                     }
                     EventKind::Reset { price, trigger, .. } => {
                         if conversion_available && *price > 0.0 {
-                            let trigger_mass = if config.future_trigger_mode
-                                == FutureTriggerMode::FrozenTriggerStatus
-                            {
-                                f64::from(reset_trigger_is_active(
-                                    trigger.as_ref(),
-                                    contract,
-                                    spot,
-                                    current_conversion_price_before,
-                                    config.future_trigger_mode,
-                                ))
-                            } else {
-                                trigger_event_probability_with_vol(
-                                    trigger.as_ref(),
-                                    contract,
-                                    event.date,
-                                    spot,
-                                    current_conversion_price_before,
-                                    carry_rate,
-                                    local_sigma,
-                                    config.future_trigger_mode,
-                                    config.max_trigger_states,
-                                )
-                            };
+                            let trigger_mass = trigger_event_probability_for_event(
+                                trigger.as_ref(),
+                                event,
+                                contract,
+                                event.date,
+                                spot,
+                                current_conversion_price_before,
+                                carry_rate,
+                                local_sigma,
+                                config.future_trigger_mode,
+                                config.max_trigger_states,
+                            )?;
                             if trigger_mass > 0.0 {
                                 let conversion = diluted(
-                                    ratio_before * (current_conversion_price_before / *price),
+                                    ratio_after * (current_conversion_price_after / *price),
                                 ) * spot;
                                 if conversion > value {
                                     value =
@@ -1720,20 +1672,6 @@ fn node_spot(spot: f64, sigma: f64, time: f64, step: usize, up: usize) -> f64 {
     };
     let log_move = (2.0 * up as f64 - step as f64) * sigma * per_step_time.sqrt();
     adjusted * (-0.5 * sigma * sigma * time + log_move).exp()
-}
-
-fn event_cash(contract: &ResolvedConvertibleBond, date: Option<ql_time::Date>) -> f64 {
-    date.map(|date| {
-        contract
-            .events_on(date)
-            .iter()
-            .filter_map(|event| match event.kind {
-                EventKind::Coupon | EventKind::Redemption => Some(event.cash_amount),
-                _ => None,
-            })
-            .sum()
-    })
-    .unwrap_or(0.0)
 }
 
 fn dividend_adjustments(
@@ -2294,13 +2232,7 @@ pub fn price_willow_tree_cb(
     }
     let initial_ratio = contract.state.conversion_ratio;
     let terminal_date = contract.event_grid.dates.last().copied();
-    let terminal_cash = event_cash(contract, terminal_date).max(0.0).max(
-        if event_cash(contract, terminal_date) > 0.0 {
-            0.0
-        } else {
-            contract.state.outstanding_principal
-        },
-    );
+    let terminal_cash = crate::resolve::terminal_cash(contract, terminal_date);
     let explicit_mandatory_conversion = terminal_date.is_some_and(|date| {
         contract
             .events_on(date)
@@ -2426,29 +2358,18 @@ pub fn price_willow_tree_cb(
                         local_hazard,
                         local_sigma,
                     );
-                    let activation = if !terminal
-                        && config.future_trigger_mode == FutureTriggerMode::FrozenTriggerStatus
-                    {
-                        f64::from(trigger_is_active(
-                            trigger.as_ref(),
-                            contract,
-                            spot,
-                            current_conversion_price_after_step,
-                            config.future_trigger_mode,
-                        ))
-                    } else {
-                        trigger_event_probability_with_vol(
-                            trigger.as_ref(),
-                            contract,
-                            date,
-                            spot,
-                            current_conversion_price_after_step,
-                            rf - borrow,
-                            local_sigma,
-                            config.future_trigger_mode,
-                            4_096,
-                        )
-                    };
+                    let activation = trigger_event_probability_for_event(
+                        trigger.as_ref(),
+                        event,
+                        contract,
+                        event.date,
+                        spot,
+                        current_conversion_price_after_step,
+                        rf - borrow,
+                        local_sigma,
+                        config.future_trigger_mode,
+                        4_096,
+                    )?;
                     if activation > 0.0 {
                         let conversion = diluted(ratio_after_step) * spot;
                         let called_bond = call_cash_component(
@@ -2479,28 +2400,18 @@ pub fn price_willow_tree_cb(
                     let put_notice = put_notice_days_on(contract, date);
                     let effective_put =
                         effective_put_floor_with_notice(*price, put_notice, rf, local_hazard);
-                    let activation =
-                        if config.future_trigger_mode == FutureTriggerMode::FrozenTriggerStatus {
-                            f64::from(put_trigger_is_active(
-                                trigger.as_ref(),
-                                contract,
-                                spot,
-                                current_conversion_price_after_step,
-                                config.future_trigger_mode,
-                            ))
-                        } else {
-                            trigger_event_probability_with_vol(
-                                trigger.as_ref(),
-                                contract,
-                                date,
-                                spot,
-                                current_conversion_price_after_step,
-                                rf - borrow,
-                                local_sigma,
-                                config.future_trigger_mode,
-                                4_096,
-                            )
-                        };
+                    let activation = trigger_event_probability_for_event(
+                        trigger.as_ref(),
+                        event,
+                        contract,
+                        event.date,
+                        spot,
+                        current_conversion_price_after_step,
+                        rf - borrow,
+                        local_sigma,
+                        config.future_trigger_mode,
+                        4_096,
+                    )?;
                     if activation > 0.0 {
                         let put_bond = put_cash_component(value, bond, effective_put);
                         if config.future_trigger_mode == FutureTriggerMode::ExactDiscreteState
@@ -2531,32 +2442,21 @@ pub fn price_willow_tree_cb(
                 }
                 EventKind::Reset { price, trigger, .. } => {
                     if conversion_available && *price > 0.0 {
-                        let activation = if terminal
-                            || config.future_trigger_mode == FutureTriggerMode::FrozenTriggerStatus
-                        {
-                            f64::from(reset_trigger_is_active(
-                                trigger.as_ref(),
-                                contract,
-                                spot,
-                                current_conversion_price_before_step,
-                                config.future_trigger_mode,
-                            ))
-                        } else {
-                            trigger_event_probability_with_vol(
-                                trigger.as_ref(),
-                                contract,
-                                date,
-                                spot,
-                                current_conversion_price_before_step,
-                                rf - borrow,
-                                local_sigma,
-                                config.future_trigger_mode,
-                                4_096,
-                            )
-                        };
+                        let activation = trigger_event_probability_for_event(
+                            trigger.as_ref(),
+                            event,
+                            contract,
+                            event.date,
+                            spot,
+                            current_conversion_price_before_step,
+                            rf - borrow,
+                            local_sigma,
+                            config.future_trigger_mode,
+                            4_096,
+                        )?;
                         if activation > 0.0 {
                             let conversion = diluted(
-                                ratio_before_step * (current_conversion_price_before_step / *price),
+                                ratio_after_step * (current_conversion_price_after_step / *price),
                             ) * spot;
                             if conversion > value {
                                 value = activation * conversion + (1.0 - activation) * value;
@@ -3171,6 +3071,13 @@ fn needs_persistent_event_lattice(
 ) -> bool {
     (mode == FutureTriggerMode::ExactDiscreteState
         && c.spec.spec.resets.iter().any(|r| r.trigger.is_some()))
+        // A terminal contractual action changes the terms used at election.
+        // Map the stock and conversion terms together, even for one action.
+        || c.event_grid.dates.last().is_some_and(|&date| {
+            date > c.valuation_date && c.events_on(date).iter().any(|e| {
+                matches!(e.kind, EventKind::Dividend | EventKind::CorporateAction(_))
+            })
+        })
         || c.event_grid
             .dates
             .iter()
@@ -3518,7 +3425,7 @@ fn persistent_event_lattice(
                     let idx = executed * layers.legal.count + observed;
                     let common = crate::resolve::common_due_cash(c, events);
                     let mut v = if terminal {
-                        let cash = event_cash(c, Some(date)) - common;
+                        let cash = crate::resolve::final_redemption_cash(c, events);
                         LayerValue {
                             value: cash,
                             cash,

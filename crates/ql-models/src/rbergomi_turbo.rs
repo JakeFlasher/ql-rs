@@ -32,6 +32,13 @@ fn req(ok: bool, err: RbergomiTurboError) -> TurboResult<()> {
     if ok { Ok(()) } else { Err(err) }
 }
 
+fn check_buffer_len<T>(len: usize) -> TurboResult<()> {
+    req(
+        std::alloc::Layout::array::<T>(len).is_ok(),
+        RbergomiTurboError::InvalidInput("buffer length exceeds addressable size"),
+    )
+}
+
 #[inline]
 fn check_finite<T: Real>(x: T, msg: &'static str) -> TurboResult<T> {
     req(x.all_lanes_finite(), RbergomiTurboError::InvalidInput(msg)).map(|()| x)
@@ -261,6 +268,7 @@ impl<T: Real> ForwardVarianceCurve<T> {
                 n_steps >= 1,
                 RbergomiTurboError::InvalidInput("n_steps must be >= 1"),
             )?;
+            check_buffer_len::<T>(n_steps)?;
             if self.knot_times.is_empty() {
                 return Ok(vec![self.forward_variances[0]; n_steps]);
             }
@@ -380,6 +388,10 @@ impl Default for RbergomiTurboConfig {
 impl RbergomiTurboConfig {
     /// Validate numerical simulation settings.
     pub fn validate(&self) -> TurboResult<()> {
+        self.validated_effective_paths().map(|_| ())
+    }
+
+    fn validated_effective_paths(&self) -> TurboResult<usize> {
         req(
             self.n_steps >= 2,
             RbergomiTurboError::InvalidInput("n_steps must be >= 2"),
@@ -388,7 +400,15 @@ impl RbergomiTurboConfig {
             self.n_paths >= 2,
             RbergomiTurboError::InvalidInput("n_paths must be >= 2"),
         )?;
-        Ok(())
+        req(
+            u32::try_from(self.n_steps - 1).is_ok(),
+            RbergomiTurboError::InvalidInput("step index exceeds the Philox counter"),
+        )?;
+        self.n_paths
+            .checked_next_multiple_of(2)
+            .ok_or(RbergomiTurboError::InvalidInput(
+                "even antithetic path count overflows",
+            ))
     }
 }
 
@@ -462,6 +482,19 @@ pub struct RbergomiTurboResult<T: Real = f64> {
 // ============================================================================
 // Bennedsen-Lunde-Pakkanen (2017) Hybrid Kernel & Radix-2 FFT Convolution
 // ============================================================================
+
+fn volterra_fft_len<T: Real>(n: usize) -> TurboResult<usize> {
+    // For N >= 2, the convolution length 2N-1 and 2N pad to the same power of two.
+    let len = n
+        .checked_mul(2)
+        .and_then(usize::checked_next_power_of_two)
+        .ok_or(RbergomiTurboError::InvalidInput(
+            "Volterra FFT length overflows",
+        ))?;
+    check_buffer_len::<Complex<T>>(len)?;
+    check_buffer_len::<(f64, f64)>(len)?;
+    Ok(len)
+}
 
 /// Precomputed bit-reversal and pure-`f64` twiddle table for length-$L$ radix-2 FFTs.
 struct Radix2FftPlan {
@@ -595,7 +628,7 @@ fn build_blp_far_field_weights<T: Real>(hurst: T, n_steps: usize) -> (Vec<T>, Ve
 }
 
 impl<T: Real> HybridVolterraKernel<T> {
-    fn new(hurst: T, dt: T, n_steps: usize) -> Self {
+    fn new(hurst: T, dt: T, n_steps: usize, fft_len: usize) -> Self {
         let two_h = hurst * 2.0;
         let denom = hurst + 0.5;
         let c_h = two_h.sqrt() / denom;
@@ -615,7 +648,6 @@ impl<T: Real> HybridVolterraKernel<T> {
             discrete_var.push(dt_2h * cum_unit_var);
         }
 
-        let fft_len = (2 * n_steps - 1).next_power_of_two().max(2);
         let fft = Radix2FftPlan::new(fft_len);
         let mut kernel_fft = vec![Complex::zero(); fft_len];
         for (slot, &w) in kernel_fft.iter_mut().zip(weights.iter()) {
@@ -692,8 +724,8 @@ pub fn try_volterra_far_field_fft_convolve<T: Real>(
         validate_volterra_convolve_inputs(hurst, shocks)?;
 
         let n = shocks.len();
+        let fft_len = volterra_fft_len::<T>(n)?;
         let (weights, _) = build_blp_far_field_weights(hurst, n);
-        let fft_len = (2 * n - 1).next_power_of_two().max(2);
         let fft = Radix2FftPlan::new(fft_len);
 
         let mut kw = vec![Complex::zero(); fft_len];
@@ -727,6 +759,7 @@ pub fn try_volterra_far_field_direct_convolve<T: Real>(
         validate_volterra_convolve_inputs(hurst, shocks)?;
 
         let n = shocks.len();
+        check_buffer_len::<T>(n)?;
         let (weights, _) = build_blp_far_field_weights(hurst, n);
         let mut out = vec![T::zero(); n];
         for i in 2..n {
@@ -1081,7 +1114,7 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
         check_finite(rate, "rate must be finite")?;
         check_finite(div_yield, "div_yield must be finite")?;
         params.validate()?;
-        config.validate()?;
+        let effective_paths = config.validated_effective_paths()?;
 
         let forward = spot * ((rate - div_yield) * expiry).exp();
         let discount = (-rate * expiry).exp();
@@ -1093,8 +1126,8 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
             ),
         )?;
         let n_strikes = strikes.len();
-        let n_pairs = config.n_paths.div_ceil(2);
-        let effective_paths = 2 * n_pairs;
+        check_buffer_len::<Option<T>>(n_strikes)?;
+        check_buffer_len::<f64>(n_strikes)?;
 
         // Deterministic expiry = 0 limit: exact intrinsic payoff without 0^H or division by expiry.
         if expiry.val() == 0.0 {
@@ -1125,6 +1158,11 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
         }
 
         let n = config.n_steps;
+        let n_pairs = effective_paths / 2;
+        let fft_len = volterra_fft_len::<T>(n)?;
+        check_buffer_len::<Vec<T>>(n_strikes)?;
+        check_buffer_len::<[T; NUM_CV]>(n_pairs)?;
+        check_buffer_len::<f64>(n_pairs)?;
         let dt = expiry / (n as f64);
         let sqrt_dt = dt.sqrt();
         let bar_xi = params.xi0_curve.step_average_variances(expiry, n)?;
@@ -1137,7 +1175,7 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
             T::one() - rho_sq
         };
 
-        let kernel = HybridVolterraKernel::new(params.hurst, dt, n);
+        let kernel = HybridVolterraKernel::new(params.hurst, dt, n, fft_len);
 
         // L^2-optimal deterministic predictor \mu_i = E[\sqrt{V_i}] = \sqrt{\bar{\xi}_i} exp(-eta^2 Var(\hat{W}_{t_i}^H) / 8),
         // giving exact total variance \bar{V}_{eff} = \sum_i \mu_i^2 dt (\equiv \bar{V} at eta = 0).
@@ -1180,7 +1218,6 @@ pub fn try_price_rbergomi_turbo_strip<T: Real>(
             .collect();
         let bs_orth_var = rho_complement * v_eff;
 
-        let fft_len = kernel.fft.len;
         let rng = PhiloxRng::new(config.seed);
         let path_ctx = PathContext {
             bar_xi: &bar_xi,

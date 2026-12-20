@@ -1,5 +1,5 @@
 use implied_vol::{DefaultSpecialFn, ImpliedBlackVolatility, ImpliedBlackVolatilityNormalised};
-use ql_ad::{Dual2, Real, TapeScope, try_ift_lift_1d};
+use ql_ad::{Dual2, Real, ScaledJetCoeff, TapeScope, try_ift_lift_1d};
 use ql_math::brent_solve;
 use thiserror::Error;
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +18,19 @@ fn intrinsic_delta(forward: f64, strike: f64, is_call: bool) -> f64 {
         0.5
     };
     if is_call { call } else { call - 1.0 }
+}
+
+fn discounted_black_delta<T: Real>(d1: T, discount: T, is_call: bool) -> T {
+    if is_call {
+        discount * d1.norm_cdf()
+    } else {
+        -discount * (-d1).norm_cdf()
+    }
+}
+
+fn small_black_d1<T: Real>(gap: T, strike: T, std_dev: T) -> Option<T> {
+    (0. < std_dev.val() && std_dev.val() <= 1e-4 && (gap.val() / strike.val()).abs() <= 1e-4)
+        .then(|| (gap / strike).ln_1p() / std_dev + std_dev * 0.5)
 }
 
 /// At zero volatility and positive-time ATM, returns fixed-forward/strike
@@ -105,7 +118,6 @@ fn small_near_option<T: Real>(f: f64, k: T, d: T, std: T, call: bool) -> T {
         return (if call { d } else { -d }).max_val(T::zero());
     }
     let (d1, d2) = (u + s / 2., u - s / 2.);
-    let pdf = d1.norm_pdf();
     let vega = scaled_normal_density(f, d1);
     // Midpoint expansion for Φ(u+s/2)−Φ(u−s/2); |u*s| and s are <= 0.00011.
     let (l2, s2) = (log * log, s * s);
@@ -153,22 +165,22 @@ fn small_near_option<T: Real>(f: f64, k: T, d: T, std: T, call: bool) -> T {
     if !T::needs_second_order() {
         return linear;
     }
-    // The rate Hessian has rank one. Factoring the relative rate move also
-    // preserves an independent shared-shift lane when both totals round equal.
-    let dir = dd - kl * r;
-    let gamma = if (f * s).is_normal() {
-        (dir * dir) * (0.5 * pdf) / (f * s)
-    } else {
-        ((dir * dir) / f) * (0.5 * pdf) / s
-    };
-    let vanna = (dd + kl) * ds * pdf - ((dir * ds) * (d1 * pdf)) / s;
-    let v2 = ds * ds * (0.5 * vega);
-    let volga = if u.abs() < s {
-        v2 * (u * (u / s) - 0.25 * s)
-    } else {
-        ((v2 * u) * u) / s - v2 * (0.25 * s)
-    };
-    linear + gamma + vanna + volga
+    // Contract the Hessian before rounding the cancelling 1/s terms. Keep
+    // (K δD − D δK)² on one scale so a proportional rate move has zero gamma.
+    let phi = ScaledJetCoeff::from_log_product(1. / std::f64::consts::TAU.sqrt(), -0.5 * d1 * d1);
+    let rel = ScaledJetCoeff::from_f64(dk) / kk;
+    let weight = phi * 0.5 / f / s / kk / kk;
+    let cross = phi * u / s;
+    let (k0, d0, one) = (T::from_f64(kk), T::from_f64(dk), T::one());
+    linear
+        + T::sum_products(&[
+            (weight, [dd, k0, dd, k0]),
+            (weight * -2., [dd, k0, kl, d0]),
+            (weight, [kl, d0, kl, d0]),
+            (phi * 0.5 - cross, [dd, ds, one, one]),
+            (phi + (phi * 0.5 + cross) * rel, [kl, ds, one, one]),
+            ((cross * u - phi * s * 0.25) * f * 0.5, [ds, ds, one, one]),
+        ])
 }
 #[inline]
 fn scaled_normal_density(scale: f64, x: f64) -> f64 {
@@ -217,30 +229,27 @@ pub fn black_scholes_delta<T: Real>(
     dividend: T,
     is_call: bool,
 ) -> T {
-    if expiry.val() <= 0.0 || spot.val() <= 0.0 {
+    if expiry.val() <= 0.0 {
         return T::from_f64(intrinsic_delta(spot.val(), strike.val(), is_call));
     }
-    if strike.val() <= 0.0 {
-        return if is_call {
-            (-dividend * expiry).exp()
-        } else {
-            T::zero()
-        };
+    let carry = (-dividend * expiry).exp();
+    if spot.val() <= 0.0 || strike.val() <= 0.0 {
+        return carry * intrinsic_delta(spot.val(), strike.val(), is_call);
     }
     if vol.val() <= 0.0 {
-        let carry = (-dividend * expiry).exp();
-        let discounted_strike = strike * (-rate * expiry).exp();
-        return carry * intrinsic_delta((spot * carry).val(), discounted_strike.val(), is_call);
+        let forward = spot.val() * ((rate.val() - dividend.val()) * expiry.val()).exp();
+        return carry * intrinsic_delta(forward, strike.val(), is_call);
     }
-    let sqrt_t = expiry.sqrt();
+    let std_dev = vol * expiry.sqrt();
+    if std_dev.val() <= 1e-4 {
+        let forward = spot * ((rate - dividend) * expiry).exp();
+        if let Some(d1) = small_black_d1(forward - strike, strike, std_dev) {
+            return discounted_black_delta(d1, carry, is_call);
+        }
+    }
     let d1 = ((spot / strike).ln() + (rate - dividend + T::from_f64(0.5) * vol * vol) * expiry)
-        / (vol * sqrt_t);
-    let discount = (-dividend * expiry).exp();
-    if is_call {
-        discount * d1.norm_cdf()
-    } else {
-        discount * (d1.norm_cdf() - T::one())
-    }
+        / std_dev;
+    discounted_black_delta(d1, carry, is_call)
 }
 /// Zero-price ATM uses the same fixed-ATM right-jet convention as
 /// [`black76_undiscounted`]; zero-expiry volatility is unidentifiable.
@@ -513,20 +522,13 @@ pub fn black76_greeks<T: Real>(
     let s = expiry.sqrt();
     let vs = vol * s;
     let d = forward - strike;
-    let small = 0. < vs.val() && vs.val() <= 1e-4 && (d.val() / strike.val()).abs() <= 1e-4;
-    let d1 = if small {
-        (d / strike).ln_1p() / vs + vs * 0.5
-    } else {
-        ((forward / strike).ln() + T::from_f64(0.5) * vol * vol * expiry) / vs
-    };
+    let small_d1 = small_black_d1(d, strike, vs);
+    let d1 = small_d1
+        .unwrap_or_else(|| ((forward / strike).ln() + T::from_f64(0.5) * vol * vol * expiry) / vs);
     let d2 = d1 - vs;
     let pdf = d1.norm_pdf();
-    let delta = if is_call {
-        discount * d1.norm_cdf()
-    } else {
-        -discount * (-d1).norm_cdf()
-    };
-    let undiscounted = if small {
+    let delta = discounted_black_delta(d1, discount, is_call);
+    let undiscounted = if small_d1.is_some() {
         black76_with_difference(forward, strike, d, vol, expiry, is_call)
     } else if is_call {
         forward * d1.norm_cdf() - strike * d2.norm_cdf()

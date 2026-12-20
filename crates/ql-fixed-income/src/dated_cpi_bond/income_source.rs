@@ -1,5 +1,5 @@
-use super::{CpiBondPrincipal, DatedCpiBond, DatedCpiBondError};
-use ql_ad::Real;
+use super::{DatedCpiBond, DatedCpiBondError};
+use ql_ad::{Real, TapeScope};
 use ql_inflation::{DatedCpiError, MonthlyCpiHistory};
 use ql_instruments::{BondIncomeDate, BondIncomeMark, BondIncomeSource};
 use ql_time::Date;
@@ -47,8 +47,10 @@ impl<T: Real, E: From<DatedCpiBondError> + From<DatedCpiError>, F: FnMut(Date) -
             .map_err(DatedCpiBondError::from)?)
     }
     fn accrued_per_100(&mut self, date: Date) -> Result<T, E> {
-        self.bond
-            .accrued(date, self.as_of, self.history, &mut self.forecast)
+        TapeScope::rollback_on_err(|| {
+            self.bond
+                .accrued(date, self.as_of, self.history, &mut self.forecast)
+        })
     }
     fn amount_at(&mut self, i: usize) -> Result<T, E> {
         self.bond
@@ -56,38 +58,30 @@ impl<T: Real, E: From<DatedCpiBondError> + From<DatedCpiError>, F: FnMut(Date) -
             .map(|f| f.amount)
     }
     fn cash_at(&mut self, i: usize) -> Result<BondIncomeMark<T>, E> {
-        let real: BondIncomeMark<f64> = (&self.bond.real)
-            .cash_at(i)
-            .map_err(DatedCpiBondError::from)?;
-        if real.amount == 0. && real.coupon_bps == 0. {
-            return Ok(BondIncomeMark {
-                amount: T::zero(),
-                coupon_bps: T::zero(),
-            });
-        }
-        let b = &self.bond;
-        let obs = b
-            .observations
-            .get(i)
-            .ok_or(DatedCpiBondError::InvalidTerms)?;
-        let level = obs.level(&b.terms.index, self.as_of, self.history, &mut self.forecast)?;
-        let ratio = level / b.terms.base_cpi;
-        let growth_only =
-            i >= b.real.fixed_coupons().len() && b.terms.principal == CpiBondPrincipal::GrowthOnly;
-        let amount = if growth_only {
-            (level - b.terms.base_cpi) / b.terms.base_cpi
-        } else {
-            ratio
-        } * real.amount;
-        let coupon_bps = if real.coupon_bps == 0. {
-            T::zero()
-        } else {
-            ratio * real.coupon_bps
-        };
-        if !amount.all_lanes_finite() || !coupon_bps.all_lanes_finite() {
-            return Err(DatedCpiBondError::InvalidValue.into());
-        }
-        Ok(BondIncomeMark { amount, coupon_bps })
+        TapeScope::rollback_on_err(|| {
+            let real: BondIncomeMark<f64> = (&self.bond.real)
+                .cash_at(i)
+                .map_err(DatedCpiBondError::from)?;
+            if real.amount == 0. && real.coupon_bps == 0. {
+                return Ok(BondIncomeMark {
+                    amount: T::zero(),
+                    coupon_bps: T::zero(),
+                });
+            }
+            let factor =
+                self.bond
+                    .cashflow_factor(i, self.as_of, self.history, &mut self.forecast)?;
+            let amount = factor * real.amount;
+            let coupon_bps = if real.coupon_bps == 0. {
+                T::zero()
+            } else {
+                factor * real.coupon_bps
+            };
+            if !amount.all_lanes_finite() || !coupon_bps.all_lanes_finite() {
+                return Err(DatedCpiBondError::InvalidValue.into());
+            }
+            Ok(BondIncomeMark { amount, coupon_bps })
+        })
     }
     fn nominal_per_real(&mut self, date: Date) -> Result<Option<T>, E> {
         self.bond

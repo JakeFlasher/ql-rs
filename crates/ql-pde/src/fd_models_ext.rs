@@ -66,7 +66,7 @@ pub(crate) fn build_aligned_time_steps(
     knots.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * expiry.max(1.0));
 
     // Subdivide any gap larger than base_dt * 1.0001 and split the final `damping_steps` intervals near T.
-    let mut refined = Vec::with_capacity(knots.len() + damping_steps * 2);
+    let mut refined = Vec::with_capacity(knots.len());
     refined.push(0.0);
     for w in knots.windows(2) {
         let (a, b) = (w[0], w[1]);
@@ -98,7 +98,7 @@ pub(crate) fn build_aligned_time_steps(
     backward
 }
 
-fn validate_exercise(exercise: &FdExerciseStyle) -> Result<(), PdeError> {
+pub(crate) fn validate_exercise(exercise: &FdExerciseStyle) -> Result<(), PdeError> {
     if let FdExerciseStyle::Bermudan(dates) = exercise
         && dates.iter().any(|d| !d.is_finite() || *d < 0.0)
     {

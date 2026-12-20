@@ -15,15 +15,18 @@
 //!    subordinated / kicker fees, expected losses, fair spreads, and exact cashflow conservation.
 
 use crate::{DefaultProbabilityTermStructure, SurvivalProbabilityCurve};
-use ql_ad::{Real, TapeScope, try_ift_lift_1d};
+use ql_ad::{Jet2Term, Real, ScaledJetCoeff, TapeScope, try_ift_lift_1d};
 use ql_curves::YieldTermStructure;
 use ql_math::quadrature::gauss_legendre;
-use ql_math::{PhiloxRng, brent_solve, normal_log_cdf, probabilist_gauss_hermite};
+use ql_math::sample_moments::AntitheticStats;
+use ql_math::{
+    PhiloxRng, brent_solve, inv_norm_cdf_f64, normal_log_cdf, normal_mills_ratio,
+    probabilist_gauss_hermite,
+};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
 
 const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
 
 type HwTerm<T> = (f64, T, T);
 type Res<T> = Result<T, StructuredCreditError>;
@@ -126,19 +129,6 @@ fn bachelier_call_zero_strike<T: Real>(mean: T, std_dev: T) -> T {
     }
 }
 
-/// AD-safe `ln(Phi(x))` avoiding underflow in the far lower tail.
-#[inline]
-fn log_norm_cdf_ad<T: Real>(x: T) -> T {
-    let xv = x.val();
-    if xv > -30.0 {
-        return x.norm_cdf().ln();
-    }
-    let inv_x2 = T::one() / (x * x);
-    let approx = -x * x * 0.5 - (-x).ln() - T::from_f64(HALF_LN_2PI)
-        + (T::one() - inv_x2 + inv_x2 * inv_x2 * 3.0).ln();
-    approx + T::from_f64(normal_log_cdf(xv) - approx.val())
-}
-
 fn coalesce_hw_terms<T: Real>(mut raw: Vec<HwTerm<T>>) -> Vec<HwTerm<T>> {
     raw.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<HwTerm<T>> = Vec::with_capacity(raw.len());
@@ -151,7 +141,9 @@ fn coalesce_hw_terms<T: Real>(mut raw: Vec<HwTerm<T>>) -> Vec<HwTerm<T>> {
             out.push((t, c, sig));
         }
     }
-    out.retain(|(_, c, _)| c.val() != 0.0 || !c.all_lanes_finite());
+    out.retain(|(_, c, _)| {
+        c.val() != 0.0 || c.has_nonzero_derivative_lanes() || !c.all_lanes_finite()
+    });
     out
 }
 
@@ -164,17 +156,22 @@ fn eval_jamshidian_positive_part<T: Real>(terms: &[HwTerm<T>]) -> Res<T> {
     }
     let (mut fwd_val, mut lin_vol) = (T::zero(), T::zero());
     let (mut max_sig, mut min_sig, mut all_ge, mut all_le) = (0.0_f64, f64::INFINITY, true, true);
-    for &(_, c, s) in terms {
+    let mut first_nz: Option<usize> = None;
+    for (i, &(_, c, s)) in terms.iter().enumerate() {
         ensure!(
             c.all_lanes_finite() && s.all_lanes_finite(),
             NonFin("non-finite Jamshidian term")
         );
         fwd_val += c;
         lin_vol += c * s;
-        max_sig = max_sig.max(s.val());
-        min_sig = min_sig.min(s.val());
-        all_ge &= c.val() >= 0.0;
-        all_le &= c.val() <= 0.0;
+        let cv = c.val();
+        if cv != 0.0 {
+            first_nz.get_or_insert(i);
+            max_sig = max_sig.max(s.val());
+            min_sig = min_sig.min(s.val());
+        }
+        all_ge &= cv >= 0.0;
+        all_le &= cv <= 0.0;
     }
     if all_ge {
         return Ok(fwd_val);
@@ -187,12 +184,17 @@ fn eval_jamshidian_positive_part<T: Real>(terms: &[HwTerm<T>]) -> Res<T> {
         return Ok(bachelier_call_zero_strike(fwd_val, lin_vol.abs()));
     }
 
-    let (s0, s0_v) = (terms[0].2, terms[0].2.val());
+    let i0 = first_nz.unwrap();
+    let (s0, s0_v) = (terms[i0].2, terms[i0].2.val());
     let z_bound = 38.0_f64.min(300.0 / span.max(1e-6));
     let eval_f64 = |z: f64| {
         terms.iter().fold(0.0, |acc, &(_, c, s)| {
+            let cv = c.val();
+            if cv == 0.0 {
+                return acc;
+            }
             let sv = s.val();
-            acc + c.val() * (-(sv - s0_v) * z - 0.5 * (sv * sv - s0_v * s0_v)).exp()
+            acc + cv * (-(sv - s0_v) * z - 0.5 * (sv * sv - s0_v * s0_v)).exp()
         })
     };
     let eval_ad = |z: T| {
@@ -210,9 +212,9 @@ fn eval_jamshidian_positive_part<T: Real>(terms: &[HwTerm<T>]) -> Res<T> {
         try_ift_lift_1d(zs, |zt| eval_ad(zt).0, sl, cv).unwrap_or(zc)
     };
 
-    let c0_v = terms[0].1.val();
-    let mono = (c0_v > 0.0 && terms[1..].iter().all(|(_, c, _)| c.val() <= 0.0))
-        || (c0_v < 0.0 && terms[1..].iter().all(|(_, c, _)| c.val() >= 0.0));
+    let c0_v = terms[i0].1.val();
+    let mono = (c0_v > 0.0 && terms[i0 + 1..].iter().all(|(_, c, _)| c.val() <= 0.0))
+        || (c0_v < 0.0 && terms[i0 + 1..].iter().all(|(_, c, _)| c.val() >= 0.0));
     let mut roots: Vec<(f64, T)> = Vec::new();
     if mono {
         let (rl, rh) = (eval_f64(-z_bound), eval_f64(z_bound));
@@ -732,12 +734,11 @@ struct SwapEnv<'a, T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStruc
 impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Sized>
     SwapEnv<'_, T, D, F>
 {
-    fn terms(&self, t_exp: f64, hw: Option<(T, T)>) -> Res<(Vec<HwTerm<T>>, T, T, T)> {
+    fn terms(&self, t_exp: f64, hw: Option<(T, T)>) -> Res<(Vec<HwTerm<T>>, T, T)> {
         use RpaUnderlyingCashflow::*;
         let sx = hw.map_or(T::zero(), |(a, s)| hw_sigma_x(a, s, t_exp));
         let sig = |tk: f64| hw.map_or(T::zero(), |(a, _)| hw_b(a, tk - t_exp) * sx);
-        let (mut terms, mut fpv, mut ann, mut ann_s) =
-            (Vec::new(), T::zero(), T::zero(), T::zero());
+        let (mut terms, mut ann_terms) = (Vec::new(), Vec::new());
         for leg in self.legs {
             let sgn = if leg.is_payer { -T::one() } else { T::one() };
             for cf in &leg.cashflows {
@@ -762,9 +763,7 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
                         let c = sgn * n * r * af * dfp;
                         let a_cf = n * af * dfp;
                         terms.push((tp, c, sig(tp)));
-                        fpv += c;
-                        ann += a_cf;
-                        ann_s -= sgn * a_cf;
+                        ann_terms.push((tp, -sgn * a_cf));
                     }
                     FloatingCoupon {
                         accrual_start: s,
@@ -788,7 +787,6 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
                             ensure!(fix.all_lanes_finite(), Inv("non-finite floating fixing"));
                             let c = sgn * n * (g * fix + sp) * af * dfp;
                             terms.push((tp, c, sig(tp)));
-                            fpv += c;
                         } else {
                             let (ts, te) = (yf(self.dc, self.as_of, s), yf(self.dc, self.as_of, e));
                             let r = checked_df(self.fwd, ts.max(0.0))?
@@ -797,19 +795,32 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
                             let tse = ts.max(t_exp);
                             terms.push((tse, cs, sig(tse)));
                             terms.push((tp, ce, sig(tp)));
-                            fpv += cs + ce;
                         }
                     }
                     Simple { amount: a, .. } => {
                         ensure!(a.all_lanes_finite(), Inv("non-finite simple cashflow"));
                         let c = sgn * a * dfp;
                         terms.push((tp, c, sig(tp)));
-                        fpv += c;
                     }
                 }
             }
         }
-        Ok((coalesce_hw_terms(terms), fpv, ann, ann_s))
+        let terms = coalesce_hw_terms(terms);
+        let fpv = terms.iter().fold(T::zero(), |acc, &(_, c, _)| acc + c);
+        ann_terms.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut ann_s = T::zero();
+        let mut i = 0;
+        while i < ann_terms.len() {
+            let t0 = ann_terms[i].0;
+            let mut sum_t = ann_terms[i].1;
+            i += 1;
+            while i < ann_terms.len() && (ann_terms[i].0 - t0).abs() <= 1e-12 * t0.abs().max(1.0) {
+                sum_t += ann_terms[i].1;
+                i += 1;
+            }
+            ann_s += sum_t;
+        }
+        Ok((terms, fpv, ann_s))
     }
 
     fn exercise_hw(
@@ -821,40 +832,38 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
         sig: T,
     ) -> Res<T> {
         let t_ex = yf(self.dc, self.as_of, ex.exercise_date);
-        let ls = if ex.is_long { T::one() } else { -T::one() };
-        let reb_zero = ex.rebate.val() == 0.0 && !ex.rebate.has_nonzero_derivative_lanes();
-        if naked && (t_exp > t_ex + 1e-12 || t_ex <= 0.0 || (!ex.is_long && reb_zero)) {
-            return Ok(T::zero());
-        }
-        if (naked && reb_zero) || (!naked && t_exp >= t_ex - 1e-12) {
-            let (mut t, _, _, _) = self.terms(if naked { t_ex } else { t_exp }, Some((a, sig)))?;
-            if naked {
-                t.iter_mut().for_each(|(_, c, _)| *c *= ls);
+        if naked {
+            if t_exp > t_ex + 1e-12 || t_ex <= 0.0 || !ex.is_long {
+                return Ok(T::zero());
             }
+            let (mut t, _, _) = self.terms(t_ex, Some((a, sig)))?;
+            let df_ex = checked_df(self.disc, t_ex)?;
+            t.push((t_ex, ex.rebate * df_ex, T::zero()));
+            return eval_jamshidian_positive_part(&coalesce_hw_terms(t));
+        }
+        if t_exp >= t_ex - 1e-12 {
+            let (t, _, _) = self.terms(t_exp, Some((a, sig)))?;
             return eval_jamshidian_positive_part(&t);
         }
-        let (swap_t, _, _, _) = self.terms(t_exp, Some((a, sig)))?;
-        let (ex_t0, _, _, _) = self.terms(t_ex, Some((a, sig)))?;
+        let ls = if ex.is_long { T::one() } else { -T::one() };
+        let reb_zero = ex.rebate.val() == 0.0 && !ex.rebate.has_nonzero_derivative_lanes();
+        let (swap_t, _, _) = self.terms(t_exp, Some((a, sig)))?;
+        let (ex_t0, _, _) = self.terms(t_ex, Some((a, sig)))?;
         let df_ex = checked_df(self.disc, t_ex)?;
         let (sxe, sxr) = (
             hw_sigma_x(a, sig, t_exp),
             hw_sigma_x(a, sig, (t_ex - t_exp).max(0.0)),
         );
-        let nm = if naked { T::one() } else { -T::one() };
         let eval_z1 = |z1: f64| -> Res<T> {
-            let sv = if naked {
-                T::zero()
-            } else {
-                swap_t.iter().fold(T::zero(), |acc, &(_, c, s)| {
-                    acc + c * (-s * z1 - s * s * 0.5).exp()
-                })
-            };
+            let sv = swap_t.iter().fold(T::zero(), |acc, &(_, c, s)| {
+                acc + c * (-s * z1 - s * s * 0.5).exp()
+            });
             let mut cond = Vec::with_capacity(ex_t0.len() + 1);
             for &(tk, c0, _) in &ex_t0 {
                 let sk = hw_b(a, tk - t_exp) * sxe;
                 cond.push((
                     tk,
-                    ls * nm * c0 * (-sk * z1 - sk * sk * 0.5).exp(),
+                    -ls * c0 * (-sk * z1 - sk * sk * 0.5).exp(),
                     hw_b(a, tk - t_ex) * sxr,
                 ));
             }
@@ -884,15 +893,15 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
         let t_ex = yf(self.dc, self.as_of, ex.exercise_date);
         let te = t_exp.max(0.0);
         if t_exp >= t_ex - 1e-12 {
-            let (_, fpv, ann, _) = self.terms(te, None)?;
+            let (_, fpv, ann_s) = self.terms(te, None)?;
             return Ok(bachelier_call_zero_strike(
                 fpv,
-                ann.abs() * normal_vol * te.sqrt(),
+                ann_s.abs() * normal_vol * te.sqrt(),
             ));
         }
 
-        let (_, fpv_exp, _, a1) = self.terms(te, None)?;
-        let (_, fpv_ex, _, a2) = self.terms(t_ex, None)?;
+        let (_, fpv_exp, a1) = self.terms(te, None)?;
+        let (_, fpv_ex, a2) = self.terms(t_ex, None)?;
         let reb_pv = ex.rebate * checked_df(self.disc, t_ex)?;
         let ls = if ex.is_long { T::one() } else { -T::one() };
         let ls_f = if ex.is_long { 1.0 } else { -1.0 };
@@ -1093,17 +1102,20 @@ where
                                     T::zero()
                                 } else {
                                     let reb_pv = ex.rebate * checked_df(discount, t)?;
-                                    let (_, fpv, ann, _) = env.terms(t, None)?;
+                                    let (_, fpv, ann_s) = env.terms(t, None)?;
                                     bachelier_call_zero_strike(
                                         fpv + reb_pv,
-                                        ann.abs() * normal_vol * t.sqrt(),
+                                        ann_s.abs() * normal_vol * t.sqrt(),
                                     )
                                 }
                             }
                             _ => {
                                 let te = t_exp.max(0.0);
-                                let (_, fpv, ann, _) = env.terms(te, None)?;
-                                bachelier_call_zero_strike(fpv, ann.abs() * normal_vol * te.sqrt())
+                                let (_, fpv, ann_s) = env.terms(te, None)?;
+                                bachelier_call_zero_strike(
+                                    fpv,
+                                    ann_s.abs() * normal_vol * te.sqrt(),
+                                )
                             }
                         }
                     }
@@ -1894,6 +1906,7 @@ impl Default for CboMcConfig {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DatedCboSpec<T: Real = f64> {
     pub as_of: Date,
+    /// Distribution dates through at least the last collateral maturity.
     pub payment_dates: Vec<Date>,
     pub day_counter: DayCounter,
     pub collateral_bonds: Vec<CboCollateralBond<T>>,
@@ -1935,13 +1948,17 @@ pub struct CboWaterfallReport<T: Real = f64> {
     pub ic_breach_frequency: f64,
 }
 
-fn sample_bond_default_time<T: Real>(bond: &CboCollateralBond<T>, target_cum_h: T) -> Option<T> {
+fn sample_bond_default_time_f64<T: Real>(
+    bond: &CboCollateralBond<T>,
+    target_cum_h: f64,
+) -> Option<f64> {
     if let Some(curve) = &bond.survival_curve {
         let (mut rem, mut left) = (target_cum_h, 0.0_f64);
         for (&right, &h) in curve.pillar_times.iter().zip(&curve.hazard_rates) {
-            let seg = h * (right - left);
-            if h.val() > 0.0 && rem.val() <= seg.val() {
-                return Some(T::from_f64(left) + rem / h);
+            let hv = h.val();
+            let seg = hv * (right - left);
+            if hv > 0.0 && rem <= seg {
+                return Some(left + rem / hv);
             }
             rem -= seg;
             left = right;
@@ -1949,36 +1966,25 @@ fn sample_bond_default_time<T: Real>(bond: &CboCollateralBond<T>, target_cum_h: 
         curve
             .hazard_rates
             .last()
-            .filter(|h| h.val() > 0.0)
-            .map(|&h| T::from_f64(left) + rem / h)
+            .map(|h| h.val())
+            .filter(|&hv| hv > 0.0)
+            .map(|hv| left + rem / hv)
     } else if bond.hazard_rate.val() > 0.0 {
-        Some(target_cum_h / bond.hazard_rate)
+        Some(target_cum_h / bond.hazard_rate.val())
     } else {
         None
     }
 }
 
-fn discount_at_ad_time<T: Real, D: YieldTermStructure<T> + ?Sized>(discount: &D, tau: T) -> Res<T> {
-    let t0 = tau.val().max(0.0);
-    let (df0, fwd0) = (
-        checked_df(discount, t0)?,
-        discount.instantaneous_forward(t0),
-    );
-    ensure!(fwd0.all_lanes_finite(), NonFin("non-finite forward rate"));
-    Ok(df0 * (-fwd0 * (tau - T::from_f64(t0))).exp())
-}
-
-fn draw_bucket<T: Real>(bkt: &mut (T, T), claim: T) -> (T, T) {
-    if bkt.0.val() <= 0.0 || claim.val() <= 0.0 {
-        return (T::zero(), T::zero());
+fn draw_cash<T: Real>(bkt: &mut T, claim: T) -> T {
+    if bkt.val() <= 0.0 || claim.val() <= 0.0 {
+        return T::zero();
     }
-    if claim.val() >= bkt.0.val() {
-        std::mem::replace(bkt, (T::zero(), T::zero()))
+    if claim.val() >= bkt.val() {
+        std::mem::replace(bkt, T::zero())
     } else {
-        let p_out = bkt.1 * (claim / bkt.0);
-        bkt.0 -= claim;
-        bkt.1 -= p_out;
-        (claim, p_out)
+        *bkt -= claim;
+        claim
     }
 }
 
@@ -1996,6 +2002,7 @@ fn validate_cbo_spec<T: Real>(spec: &DatedCboSpec<T>, ref_d: Date, cfg: &CboMcCo
             && ok_unit(spec.equity_kicker),
         Inv("invalid CBO specification or MC configuration")
     );
+    let final_date = spec.payment_dates.last().unwrap();
     for b in &spec.collateral_bonds {
         ensure!(
             ok_pos(b.notional)
@@ -2004,7 +2011,7 @@ fn validate_cbo_spec<T: Real>(spec: &DatedCboSpec<T>, ref_d: Date, cfg: &CboMcCo
                 && ok_unit(b.recovery_rate)
                 && b.factor_loading.all_lanes_finite()
                 && b.factor_loading.val().abs() < 1.0
-                && !b.payment_dates.is_empty()
+                && b.payment_dates.last().is_some_and(|d| d <= final_date)
                 && b.payment_dates.len() == b.accrual_fractions.len()
                 && b.payment_dates[0] > spec.as_of
                 && is_inc(&b.payment_dates)
@@ -2029,27 +2036,26 @@ fn validate_cbo_spec<T: Real>(spec: &DatedCboSpec<T>, ref_d: Date, cfg: &CboMcCo
     Ok(())
 }
 
-/// Per-tranche MC accumulators: `[pv, int_pv, prin_pv, loss, pv01, div_pv]` and `pv_sq`.
-#[derive(Clone, Copy)]
-struct TrAcc<T: Real>([T; 6], f64);
+/// Per-tranche totals in order `[pv, int_pv, prin_pv, loss, pv01, div_pv]`.
+type TrancheSums<T> = [T; 6];
 
 fn run_cbo_waterfall_period<T: Real>(
     spec: &DatedCboSpec<T>,
     (dt, df_j, b_not): (f64, T, T),
-    (mut i_b, mut p_b): ((T, T), (T, T)),
-    (bals, p_rates, p_tr): (&mut [T], &mut [T], &mut [TrAcc<T>]),
+    (mut i_cash, mut p_cash): (T, T),
+    (bals, p_rates, p_tr): (&mut [T], &mut [T], &mut [TrancheSums<T>]),
 ) -> (T, T, bool, bool) {
     let n_tr = spec.tranches.len();
-    let mut sr_fee = draw_bucket(&mut i_b, b_not * spec.senior_fee_rate * dt).1;
-    let net_int = i_b.0;
+    let mut sr_fee = draw_cash(&mut i_cash, b_not * spec.senior_fee_rate * dt) * df_j;
+    let net_int = i_cash;
     for k in 0..n_tr {
         p_rates[k] = spec.tranches[k].coupon_rate * dt;
-        p_tr[k].0[4] += bals[k] * dt * df_j;
+        p_tr[k][4] += bals[k] * dt * df_j;
     }
 
     let (mut oc_hit, mut ic_hit) = (false, false);
     for k in 0..n_tr {
-        p_tr[k].0[1] += draw_bucket(&mut i_b, bals[k] * p_rates[k]).1;
+        p_tr[k][1] += draw_cash(&mut i_cash, bals[k] * p_rates[k]) * df_j;
         let tr = &spec.tranches[k];
         if tr.oc_ratio.is_none() && tr.ic_ratio.is_none() {
             continue;
@@ -2081,34 +2087,295 @@ fn run_cbo_waterfall_period<T: Real>(
                 cure = cure.max_val(ex);
             }
         }
-        let mut rem = cure.min_val(i_b.0);
+        let mut rem = cure.min_val(i_cash);
         for l in 0..=k {
-            if rem.val() <= 0.0 || i_b.0.val() <= 0.0 {
+            if rem.val() <= 0.0 || i_cash.val() <= 0.0 {
                 break;
             }
-            let (pf, pp) = draw_bucket(&mut i_b, bals[l].min_val(rem));
+            let pf = draw_cash(&mut i_cash, bals[l].min_val(rem));
+            let pp = pf * df_j;
             bals[l] -= pf;
             rem -= pf;
-            p_tr[l].0[2] += pp;
-            p_tr[l].0[5] += pp;
+            p_tr[l][2] += pp;
+            p_tr[l][5] += pp;
         }
     }
 
     for k in 0..n_tr {
-        let (pf, pp) = draw_bucket(&mut p_b, bals[k]);
+        let pf = draw_cash(&mut p_cash, bals[k]);
         bals[k] -= pf;
-        p_tr[k].0[2] += pp;
+        p_tr[k][2] += pf * df_j;
     }
-    let sub_fee = draw_bucket(&mut i_b, b_not * spec.subordinated_fee_rate * dt).1;
+    let sub_fee = draw_cash(&mut i_cash, b_not * spec.subordinated_fee_rate * dt) * df_j;
     let (x, omx) = (spec.equity_kicker, T::one() - spec.equity_kicker);
-    p_tr[n_tr - 1].0[1] += i_b.1 * omx;
-    p_tr[n_tr - 1].0[2] += p_b.1 * omx;
-    sr_fee += (i_b.1 + p_b.1) * x;
+    let (i_rem_pv, p_rem_pv) = (i_cash * df_j, p_cash * df_j);
+    p_tr[n_tr - 1][1] += i_rem_pv * omx;
+    p_tr[n_tr - 1][2] += p_rem_pv * omx;
+    sr_fee += (i_rem_pv + p_rem_pv) * x;
     (sr_fee, sub_fee, oc_hit, ic_hit)
+}
+
+/// Laplace continued-fraction tail `a(u) = 1 / (u + 2 / (u + 3 / ...))` for `u >= 4.0`.
+/// Gives Mills ratio `M(u) = 1 / (u + a(u))`, inverse Mills ratio `phi(-u)/Phi(-u) = u + a(u)`,
+/// and cancellation-free second derivatives `u * M(u) - 1 = -a(u) * M(u)` and
+/// `(ln Phi)''(-u) = -(u + a(u)) * a(u)`.
+fn mills_cf_tail(u: f64) -> f64 {
+    let mut b = 0.0_f64;
+    let n_terms = if u >= 8.0 { 24 } else { 48 };
+    for k in (2..=n_terms).rev() {
+        b = k as f64 / (u + b);
+    }
+    1.0 / (u + b)
+}
+
+/// Exact `<T: Real>` log standard-normal CDF $\ln \Phi(z)$ with analytic 1st & 2nd jets.
+fn ln_norm_cdf<T: Real>(z: T) -> T {
+    let z0 = z.val();
+    let val = normal_log_cdf(z0);
+    if !z.has_nonzero_derivative_lanes() {
+        return T::from_f64(val);
+    }
+    let (g, h) = if z0 <= -4.0 {
+        let u = -z0;
+        let a = mills_cf_tail(u);
+        let r = u + a;
+        (
+            ScaledJetCoeff::from_f64(r),
+            ScaledJetCoeff::from_f64(-r * a),
+        )
+    } else if z0 <= 0.0 {
+        let r = 1.0 / normal_mills_ratio(-z0);
+        (
+            ScaledJetCoeff::from_f64(r),
+            ScaledJetCoeff::from_f64(-r * (r + z0)),
+        )
+    } else {
+        let log_phi = -0.5 * z0 * z0 - 0.5 * std::f64::consts::TAU.ln();
+        let g = ScaledJetCoeff::from_log_product(1.0 / z0.norm_cdf(), log_phi);
+        let h = -g * (g + ScaledJetCoeff::from_f64(z0));
+        (g, h)
+    };
+    T::lift_jet2(
+        &[z],
+        val,
+        &Jet2Term {
+            grad: [g],
+            hess: [[h]],
+        },
+    )
+}
+
+/// Exact `<T: Real>` normal default threshold $x(H) = \Phi^{-1}(1 - e^{-H})$ for $H > 0$,
+/// using $\Phi(-x) = e^{-H}$ in the upper tail and exact 1st & 2nd jets via `lift_jet2`.
+fn cum_h_to_normal_quantile<T: Real>(h: T) -> T {
+    let h0 = h.val();
+    let x0 = if h0 <= 0.5 {
+        inv_norm_cdf_f64(-(-h0).exp_m1())
+    } else if h0 < 35.0 {
+        -inv_norm_cdf_f64((-h0).exp())
+    } else {
+        let mut y = -(2.0 * h0 - (2.0 * std::f64::consts::TAU * h0).ln())
+            .max(1.0)
+            .sqrt();
+        for _ in 0..4 {
+            let u = -y;
+            y -= (normal_log_cdf(y) + h0) / (u + mills_cf_tail(u));
+        }
+        -y
+    };
+    if !h.has_nonzero_derivative_lanes() {
+        return T::from_f64(x0);
+    }
+    let (g, h2) = if x0 >= 4.0 {
+        let a = mills_cf_tail(x0);
+        let m = 1.0 / (x0 + a);
+        (
+            ScaledJetCoeff::from_f64(m),
+            ScaledJetCoeff::from_f64(-a * m * m),
+        )
+    } else if x0 >= 0.0 {
+        let m = normal_mills_ratio(x0);
+        (
+            ScaledJetCoeff::from_f64(m),
+            ScaledJetCoeff::from_f64(m * (x0 * m - 1.0)),
+        )
+    } else {
+        let log_dx = -h0 + 0.5 * x0 * x0 + 0.5 * std::f64::consts::TAU.ln();
+        let g = ScaledJetCoeff::from_log_product(1.0, log_dx);
+        let h2 = g * (g * x0 - ScaledJetCoeff::from_f64(1.0));
+        (g, h2)
+    };
+    T::lift_jet2(
+        &[h],
+        x0,
+        &Jet2Term {
+            grad: [g],
+            hess: [[h2]],
+        },
+    )
+}
+
+/// Stable log Gaussian interval probability $\ln(\Phi(z_{\text{hi}}) - \Phi(z_{\text{lo}}))$
+/// for finite `z_lo < z_hi`, flipping upper-tail intervals via $\Phi(b) - \Phi(a) = \Phi(-a) - \Phi(-b)$.
+fn ln_phi_interval<T: Real>(z_lo: T, z_hi: T) -> T {
+    let (u, v) = if z_lo.val() + z_hi.val() > 0.0 {
+        (-z_hi, -z_lo)
+    } else {
+        (z_lo, z_hi)
+    };
+    let w = v - u;
+    if w.val() * (1.0 + u.val().abs()) < 1e-5 {
+        let m = (u + v) * 0.5;
+        let m2 = m * m;
+        return w.ln() - m2 * 0.5 - 0.5 * std::f64::consts::TAU.ln()
+            + (m2 - 1.0) * (w * w) * (1.0 / 24.0);
+    }
+    let lu = ln_norm_cdf(u);
+    let lv = ln_norm_cdf(v);
+    let d = lu - lv;
+    if d.val() < -std::f64::consts::LN_2 {
+        lv + (-d.exp()).ln_1p()
+    } else {
+        lv + (-d.exp_m1()).ln()
+    }
+}
+
+fn bond_cum_hazard<T: Real>(bond: &CboCollateralBond<T>, t: f64) -> T {
+    if let Some(curve) = &bond.survival_curve {
+        curve.integrated_hazard(0.0, t)
+    } else {
+        bond.hazard_rate * t
+    }
+}
+
+/// Precomputed per-bond discrete-bucket LRM thresholds (built only for bonds with active AD lanes
+/// on `hazard_rate`, `survival_curve`, or `factor_loading`).
+struct BondLrmPrecomp<T: Real> {
+    crit_times: Vec<f64>,
+    cum_h: Vec<T>,
+    x_over_idio: Vec<Option<T>>,
+    beta_val: f64,
+    beta_over_idio: T,
+}
+
+impl<T: Real> BondLrmPrecomp<T> {
+    fn build(
+        bond: &CboCollateralBond<T>,
+        mat_t: f64,
+        cpns: &[(f64, usize, T)],
+        grid: &[f64],
+    ) -> Option<Self> {
+        let hazard_active = if let Some(curve) = &bond.survival_curve {
+            curve
+                .hazard_rates
+                .iter()
+                .any(Real::has_nonzero_derivative_lanes)
+        } else {
+            bond.hazard_rate.has_nonzero_derivative_lanes()
+        };
+        if !hazard_active && !bond.factor_loading.has_nonzero_derivative_lanes() {
+            return None;
+        }
+        let mut crit_times = Vec::with_capacity(cpns.len() + grid.len());
+        for &(tc, _, _) in cpns {
+            if tc > 0.0 {
+                crit_times.push(tc);
+            }
+        }
+        for &gt in grid.iter().skip(1) {
+            if gt > 0.0 && gt <= mat_t {
+                crit_times.push(gt);
+            }
+        }
+        crit_times.sort_by(f64::total_cmp);
+        crit_times.dedup();
+        if crit_times.is_empty() {
+            return None;
+        }
+        let beta = bond.factor_loading;
+        let inv_idio = T::one() / ((T::one() - beta) * (T::one() + beta)).sqrt();
+        let beta_over_idio = beta * inv_idio;
+        let mut cum_h = Vec::with_capacity(crit_times.len());
+        let mut x_over_idio = Vec::with_capacity(crit_times.len());
+        for &t in &crit_times {
+            let h = bond_cum_hazard(bond, t);
+            let x_scaled = if h.val() > 0.0 && (!T::needs_second_order() || h.val() >= 1e-140) {
+                let x = cum_h_to_normal_quantile(h) * inv_idio;
+                x.all_lanes_finite().then_some(x)
+            } else {
+                None
+            };
+            cum_h.push(h);
+            x_over_idio.push(x_scaled);
+        }
+        Some(Self {
+            crit_times,
+            cum_h,
+            x_over_idio,
+            beta_val: beta.val(),
+            beta_over_idio,
+        })
+    }
+
+    fn bucket_log_prob(&self, tau_v: f64, m_sys: f64) -> Option<T> {
+        let k_len = self.crit_times.len();
+        let idx = self.crit_times.partition_point(|&c| c < tau_v);
+        let shift = self.beta_over_idio * m_sys;
+        if idx == 0 {
+            let x_hi = self.x_over_idio[0]?;
+            Some(ln_norm_cdf(x_hi - shift))
+        } else if idx == k_len {
+            if let Some(x_lo) = self.x_over_idio[k_len - 1] {
+                Some(ln_norm_cdf(-(x_lo - shift)))
+            } else if self.beta_val == 0.0 {
+                Some(-self.cum_h[k_len - 1])
+            } else {
+                Some(T::zero())
+            }
+        } else {
+            let (lo, hi) = (idx - 1, idx);
+            match (self.x_over_idio[lo], self.x_over_idio[hi]) {
+                (Some(x_lo), Some(x_hi)) => {
+                    let (z_lo, z_hi) = (x_lo - shift, x_hi - shift);
+                    if z_hi.val() <= z_lo.val() {
+                        return None;
+                    }
+                    Some(ln_phi_interval(z_lo, z_hi))
+                }
+                (None, Some(x_hi)) => {
+                    let z_hi = x_hi - shift;
+                    let h_lo = self.cum_h[lo];
+                    if self.beta_val == 0.0 && h_lo.has_nonzero_derivative_lanes() {
+                        let lv = ln_norm_cdf(z_hi);
+                        let pv = lv.exp();
+                        if pv.val() > 0.0 {
+                            Some(lv + ((-h_lo).exp_m1() / pv).ln_1p())
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(ln_norm_cdf(z_hi))
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
 }
 
 /// Price a Cashflow CBO via deterministic 1-factor Gaussian copula Monte Carlo with
 /// Senior / Mezzanine / Equity interest, OC/IC diversion, principal, and fee waterfalls.
+///
+/// Cash collected during each period `(grid[j], grid[j+1]]` (coupons, maturing principal,
+/// and default recoveries) is held without intra-period reinvestment and distributed at
+/// waterfall date `grid[j+1]`, so all period-`j` cashflows are discounted at `dfs[j] = P(0, grid[j+1])`.
+/// Default on a coupon or maturity date replaces that day's contractual cash with recovery.
+/// Standard errors account for antithetic pairs and a final unpaired draw.
+///
+/// Sensitivities with respect to rates, coupons, recoveries, fees, and notionals propagate
+/// pathwise; sensitivities with respect to `hazard_rate`, `survival_curve`, and `factor_loading`
+/// use exact discrete-bucket conditional 1-factor Gaussian-copula likelihood-ratio (Hajek)
+/// weights with zero overhead on `f64` and exact algebraic cashflow conservation in all AD lanes.
 pub fn try_price_cbo_waterfall_mc<T, D>(
     spec: &DatedCboSpec<T>,
     discount: &D,
@@ -2131,43 +2398,53 @@ where
             (vec![0.0], Vec::new(), Vec::new(), spec.as_of);
         for &d in &spec.payment_dates {
             let t = yf(dc, spec.as_of, d);
+            let dt = yf(dc, prev_d, d);
+            ensure!(
+                t.is_finite() && t >= *grid.last().unwrap() && dt.is_finite() && dt >= 0.0,
+                Inv("invalid CBO distribution times")
+            );
             grid.push(t);
-            dts.push(yf(dc, prev_d, d));
+            dts.push(dt);
             dfs.push(checked_df(discount, t)?);
             prev_d = d;
         }
 
         let mut pre = Vec::with_capacity(n_bonds);
+        let mut bond_lrm = Vec::with_capacity(n_bonds);
+        let mut use_lrm = false;
         for b in &spec.collateral_bonds {
             let mut cpns = Vec::with_capacity(b.payment_dates.len());
+            let mut prev_t = 0.0;
             for (&d, &a) in b.payment_dates.iter().zip(&b.accrual_fractions) {
-                let (t, amt) = (yf(dc, spec.as_of, d), b.notional * b.coupon_rate * a);
-                cpns.push((
-                    t,
-                    spec.payment_dates.iter().position(|&wd| d <= wd),
-                    amt,
-                    amt * checked_df(discount, t)?,
-                ));
+                let t = yf(dc, spec.as_of, d);
+                let bucket = spec.payment_dates.partition_point(|&wd| wd < d);
+                ensure!(
+                    t >= prev_t && t <= grid[bucket + 1],
+                    Inv("invalid CBO collateral payment times")
+                );
+                cpns.push((t, bucket, b.notional * b.coupon_rate * a));
+                prev_t = t;
             }
-            let (md, mt) = (*b.payment_dates.last().unwrap(), cpns.last().unwrap().0);
-            pre.push((
-                mt,
-                spec.payment_dates.iter().position(|&wd| md <= wd),
-                checked_df(discount, mt)?,
-                cpns,
-                (T::one() - b.factor_loading * b.factor_loading).sqrt(),
-            ));
+            let &(mt, mat_b, _) = cpns.last().unwrap();
+            let beta = b.factor_loading.val();
+            let lrm = BondLrmPrecomp::build(b, mt, &cpns, &grid);
+            use_lrm |= lrm.is_some();
+            bond_lrm.push(lrm);
+            pre.push((mt, mat_b, cpns, (1.0 - beta * beta).sqrt()));
         }
 
         let (rng, n_paths) = (PhiloxRng::new(config.seed), config.num_paths);
-        let (mut sum_pool, mut sum_pool_sq, mut sum_loss) = (T::zero(), 0.0_f64, T::zero());
-        let (mut sum_sr, mut sum_sub, mut oc_n, mut ic_n) = (T::zero(), T::zero(), 0usize, 0usize);
-        let z_acc = TrAcc([T::zero(); 6], 0.0);
-        let (mut tr_acc, mut p_tr) = (vec![z_acc; n_tr], vec![z_acc; n_tr]);
-        let (mut i_bkts, mut p_bkts) = (
-            vec![(T::zero(), T::zero()); n_dates],
-            vec![(T::zero(), T::zero()); n_dates],
-        );
+        let (mut sum_pool, mut sum_loss) = (T::zero(), T::zero());
+        let (mut sum_sr, mut sum_sub, mut sum_w) = (T::zero(), T::zero(), T::zero());
+        let (mut oc_n, mut ic_n) = (0usize, 0usize);
+        let sample_error = |_| NonFin("invalid CBO Monte Carlo statistic");
+        let mut pool_stats = AntitheticStats::new(config.antithetic);
+        let z_acc = [T::zero(); 6];
+        let mut tr_acc: Vec<_> = (0..n_tr)
+            .map(|_| (z_acc, AntitheticStats::new(config.antithetic)))
+            .collect();
+        let mut p_tr = vec![z_acc; n_tr];
+        let (mut i_cash, mut p_cash) = (vec![T::zero(); n_dates], vec![T::zero(); n_dates]);
         let (mut perf, mut bals, mut p_rates) = (
             vec![T::zero(); n_dates],
             vec![T::zero(); n_tr],
@@ -2185,8 +2462,9 @@ where
             };
             let m_sys = sgn * rng.normal4(did, 0)[0];
             let mut path_loss = T::zero();
-            i_bkts.fill((T::zero(), T::zero()));
-            p_bkts.fill((T::zero(), T::zero()));
+            let (mut log_w_delta, mut w_ok) = (T::zero(), true);
+            i_cash.fill(T::zero());
+            p_cash.fill(T::zero());
             perf.fill(T::zero());
 
             let mut z4 = [0.0_f64; 4];
@@ -2195,38 +2473,36 @@ where
                     z4 = rng.normal4(did, 1 + (i / 4) as u32);
                 }
                 let b = &spec.collateral_bonds[i];
-                let (mat_t, mat_b, mat_df, ref cpns, idio) = pre[i];
-                let x_i = b.factor_loading * m_sys + idio * (sgn * z4[i % 4]);
-                let tau_opt = sample_bond_default_time(b, -log_norm_cdf_ad(-x_i));
-                let tau_v = tau_opt.map_or(f64::INFINITY, |t| t.val());
+                let (mat_t, mat_b, ref cpns, idio) = pre[i];
+                let x_i = b.factor_loading.val() * m_sys + idio * (sgn * z4[i % 4]);
+                let tau_v =
+                    sample_bond_default_time_f64(b, -normal_log_cdf(-x_i)).unwrap_or(f64::INFINITY);
+                if let Some(ref lrm) = bond_lrm[i] {
+                    if let Some(ln_p) = lrm.bucket_log_prob(tau_v, m_sys)
+                        && ln_p.all_lanes_finite()
+                    {
+                        log_w_delta += ln_p - T::from_f64(ln_p.val());
+                    } else {
+                        w_ok = false;
+                    }
+                }
 
-                for &(tc, bkt, amt, pv) in cpns {
+                for &(tc, bkt, amt) in cpns {
                     if tc >= tau_v {
                         break;
                     }
-                    if let Some(j) = bkt {
-                        i_bkts[j].0 += amt;
-                        i_bkts[j].1 += pv;
-                    }
+                    i_cash[bkt] += amt;
                 }
+                // Recovery belongs to the first distribution the bond did not survive.
+                let performing = grid[1..].partition_point(|&end| end <= mat_t && end < tau_v);
                 if mat_t < tau_v {
-                    if let Some(j) = mat_b {
-                        p_bkts[j].0 += b.notional;
-                        p_bkts[j].1 += b.notional * mat_df;
-                    }
-                } else if let Some(tau_t) = tau_opt {
+                    p_cash[mat_b] += b.notional;
+                } else if tau_v.is_finite() {
                     path_loss += b.notional * (T::one() - b.recovery_rate);
-                    if let Some(j) = (0..n_dates).find(|&j| tau_v >= grid[j] && tau_v < grid[j + 1])
-                    {
-                        let rec = b.notional * b.recovery_rate;
-                        p_bkts[j].0 += rec;
-                        p_bkts[j].1 += rec * discount_at_ad_time(discount, tau_t)?;
-                    }
+                    p_cash[performing] += b.notional * b.recovery_rate;
                 }
-                for j in 0..n_dates {
-                    if tau_v >= grid[j + 1] && mat_t >= grid[j + 1] - 1e-12 {
-                        perf[j] += b.notional;
-                    }
+                for outstanding in &mut perf[..performing] {
+                    *outstanding += b.notional;
                 }
             }
 
@@ -2236,11 +2512,11 @@ where
             }
             let (mut path_pv, mut p_sr, mut p_sub) = (T::zero(), T::zero(), T::zero());
             for j in 0..n_dates {
-                path_pv += i_bkts[j].1 + p_bkts[j].1;
+                path_pv += (i_cash[j] + p_cash[j]) * dfs[j];
                 let (sf, subf, oh, ih) = run_cbo_waterfall_period(
                     spec,
                     (dts[j], dfs[j], perf[j]),
-                    (i_bkts[j], p_bkts[j]),
+                    (i_cash[j], p_cash[j]),
                     (&mut bals, &mut p_rates, &mut p_tr),
                 );
                 p_sr += sf;
@@ -2248,35 +2524,48 @@ where
                 oc_n += usize::from(oh);
                 ic_n += usize::from(ih);
             }
-            sum_pool += path_pv;
-            sum_pool_sq += path_pv.val() * path_pv.val();
-            sum_loss += path_loss;
-            sum_sr += p_sr;
-            sum_sub += p_sub;
-            for k in 0..n_tr {
-                let (ip, pp) = (p_tr[k].0[1], p_tr[k].0[2]);
-                let pvk = ip + pp;
-                for (a, v) in
-                    tr_acc[k]
-                        .0
-                        .iter_mut()
-                        .zip([pvk, ip, pp, bals[k], p_tr[k].0[4], p_tr[k].0[5]])
-                {
-                    *a += v;
+            let w = if use_lrm && w_ok {
+                let w_cand = log_w_delta.exp();
+                if w_cand.all_lanes_finite() && w_cand.val() > 0.0 {
+                    w_cand
+                } else {
+                    T::one()
                 }
-                tr_acc[k].1 += pvk.val() * pvk.val();
+            } else {
+                T::one()
+            };
+            if use_lrm {
+                sum_w += w;
+                sum_pool += path_pv * w;
+                sum_loss += path_loss * w;
+                sum_sr += p_sr * w;
+                sum_sub += p_sub * w;
+            } else {
+                sum_pool += path_pv;
+                sum_loss += path_loss;
+                sum_sr += p_sr;
+                sum_sub += p_sub;
+            }
+            pool_stats.push(path_pv.val()).map_err(sample_error)?;
+            for k in 0..n_tr {
+                let [_, ip, pp, _, pv01, div_pv] = p_tr[k];
+                let pvk = ip + pp;
+                let (sums, stats) = &mut tr_acc[k];
+                for (a, v) in sums.iter_mut().zip([pvk, ip, pp, bals[k], pv01, div_pv]) {
+                    *a += if use_lrm { v * w } else { v };
+                }
+                stats.push(pvk.val()).map_err(sample_error)?;
             }
         }
 
         let inv_n = 1.0 / n_paths as f64;
-        let se = |m: f64, sq: f64| {
-            if n_paths > 1 {
-                ((sq * inv_n - m * m).max(0.0) / n_paths as f64).sqrt()
-            } else {
-                0.0
-            }
+        let inv_w = if use_lrm {
+            T::one() / sum_w
+        } else {
+            T::from_f64(inv_n)
         };
-        let (pool_pv, sr_pv, sub_pv) = (sum_pool * inv_n, sum_sr * inv_n, sum_sub * inv_n);
+        let norm = |x: T| if use_lrm { x * inv_w } else { x * inv_n };
+        let (pool_pv, sr_pv, sub_pv) = (norm(sum_pool), norm(sum_sr), norm(sum_sub));
         let fee_pv = sr_pv + sub_pv;
         let rf_ann = dts
             .iter()
@@ -2285,9 +2574,9 @@ where
         let rf_par = (rf_ann.val() > 0.0).then(|| (T::one() - *dfs.last().unwrap()) / rf_ann);
 
         let (mut tranches, mut tot_tr) = (Vec::with_capacity(n_tr), T::zero());
-        for (k, acc) in tr_acc.iter().enumerate() {
+        for (k, (sums, stats)) in tr_acc.into_iter().enumerate() {
             let face = spec.tranches[k].face_amount;
-            let [pv, int_pv, prin, loss, pv01, div_pv] = acc.0.map(|x| x * inv_n);
+            let [pv, int_pv, prin, loss, pv01, div_pv] = sums.map(norm);
             let par = (pv01.val() > 0.0).then(|| (face - prin) / pv01);
             tot_tr += pv;
             tranches.push(CboTrancheValuation {
@@ -2301,22 +2590,28 @@ where
                 risky_pv01: pv01,
                 par_coupon_rate: par,
                 fair_spread: par.zip(rf_par).map(|(p, r)| p - r),
-                pv_std_error: se(pv.val(), acc.1),
+                pv_std_error: stats.finish().map_err(sample_error)?.1,
                 oc_ic_diversion_received_pv: div_pv,
             });
         }
 
-        let (cons_err, exp_loss) = ((tot_tr + fee_pv - pool_pv).abs(), sum_loss * inv_n);
+        let (cons_err, exp_loss) = ((tot_tr + fee_pv - pool_pv).abs(), norm(sum_loss));
         ensure!(
             all_ok(&[pool_pv, sr_pv, sub_pv, fee_pv, cons_err, exp_loss])
-                && tranches
-                    .iter()
-                    .all(|t| all_ok(&[t.pv, t.expected_principal_loss])),
+                && tranches.iter().all(|t| all_ok(&[
+                    t.pv,
+                    t.interest_pv,
+                    t.principal_pv,
+                    t.expected_principal_loss,
+                    t.expected_loss_rate,
+                    t.risky_pv01,
+                    t.oc_ic_diversion_received_pv,
+                ])),
             NonFin("non-finite CBO waterfall valuation")
         );
         Ok(CboWaterfallReport {
             collateral_pool_pv: pool_pv,
-            collateral_pool_std_error: se(pool_pv.val(), sum_pool_sq),
+            collateral_pool_std_error: pool_stats.finish().map_err(sample_error)?.1,
             tranches,
             senior_fee_pv: sr_pv,
             subordinated_fee_pv: sub_pv,
@@ -2327,4 +2622,83 @@ where
             ic_breach_frequency: ic_n as f64 / (n_paths * n_dates) as f64,
         })
     })
+}
+
+#[cfg(test)]
+mod lrm_kernel_tests {
+    use super::*;
+    use ql_ad::Dual2;
+
+    #[test]
+    fn lrm_normal_kernels_dual2_match_central_fd_across_tails() {
+        for &z in &[-40.0, -10.0, -4.0, -1.5, 0.0, 1.5, 4.0, 10.0] {
+            let eps = 1e-5;
+            let v = ln_norm_cdf(Dual2::<1>::variable(z, 0));
+            let vp = ln_norm_cdf(Dual2::<1>::variable(z + eps, 0));
+            let vm = ln_norm_cdf(Dual2::<1>::variable(z - eps, 0));
+            let fd1 = (vp.val() - vm.val()) / (2.0 * eps);
+            let fd2 = (vp.d1[0] - vm.d1[0]) / (2.0 * eps);
+            assert!(
+                (v.d1[0] - fd1).abs() <= 1e-7 * fd1.abs().max(1.0),
+                "ln_norm_cdf d1 at z={z}: ad={} vs fd={fd1}",
+                v.d1[0]
+            );
+            assert!(
+                (v.d2[0][0] - fd2).abs() <= 1e-7 * fd2.abs().max(1.0),
+                "ln_norm_cdf d2 at z={z}: ad={} vs fd={fd2}",
+                v.d2[0][0]
+            );
+        }
+
+        for &h in &[1e-6, 0.05, 0.5, 3.0, 20.0, 35.0, 80.0] {
+            let eps = h * 1e-5;
+            let v = cum_h_to_normal_quantile(Dual2::<1>::variable(h, 0));
+            let vp = cum_h_to_normal_quantile(Dual2::<1>::variable(h + eps, 0));
+            let vm = cum_h_to_normal_quantile(Dual2::<1>::variable(h - eps, 0));
+            let fd1 = (vp.val() - vm.val()) / (2.0 * eps);
+            let fd2 = (vp.d1[0] - vm.d1[0]) / (2.0 * eps);
+            assert!(
+                (v.d1[0] - fd1).abs() <= 1e-6 * fd1.abs().max(1.0),
+                "cum_h_to_normal_quantile d1 at h={h}: ad={} vs fd={fd1}",
+                v.d1[0]
+            );
+            assert!(
+                (v.d2[0][0] - fd2).abs() <= 1e-6 * fd2.abs().max(1.0),
+                "cum_h_to_normal_quantile d2 at h={h}: ad={} vs fd={fd2}",
+                v.d2[0][0]
+            );
+        }
+
+        for &(a, b) in &[
+            (-12.5_f64, -12.0),
+            (-2.0, -0.5),
+            (-0.5, 0.5),
+            (12.0, 12.5),
+            (-1.0, -1.0 + 1e-6),
+        ] {
+            let eps = (b - a).min(1.0) * 1e-4;
+            let v = ln_phi_interval(Dual2::<2>::variable(a, 0), Dual2::<2>::variable(b, 1));
+            let f = |x: f64, y: f64| ln_phi_interval(x, y);
+            let fd_a = (f(a + eps, b) - f(a - eps, b)) / (2.0 * eps);
+            let fd_b = (f(a, b + eps) - f(a, b - eps)) / (2.0 * eps);
+            let fd_ab = (f(a + eps, b + eps) - f(a + eps, b - eps) - f(a - eps, b + eps)
+                + f(a - eps, b - eps))
+                / (4.0 * eps * eps);
+            assert!(
+                (v.d1[0] - fd_a).abs() <= 1e-5 * fd_a.abs().max(1.0),
+                "ln_phi_interval d/da at ({a},{b}): ad={} vs fd={fd_a}",
+                v.d1[0]
+            );
+            assert!(
+                (v.d1[1] - fd_b).abs() <= 1e-5 * fd_b.abs().max(1.0),
+                "ln_phi_interval d/db at ({a},{b}): ad={} vs fd={fd_b}",
+                v.d1[1]
+            );
+            assert!(
+                (v.d2[0][1] - fd_ab).abs() <= 1e-3 * fd_ab.abs().max(1.0),
+                "ln_phi_interval d2/(da db) at ({a},{b}): ad={} vs fd={fd_ab}",
+                v.d2[0][1]
+            );
+        }
+    }
 }

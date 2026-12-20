@@ -95,6 +95,79 @@ fn assert_dual_grad_vs_fd<F, G>(
 // =============================================================================
 
 #[test]
+fn worstof_swap_uses_the_requested_sobol_path_prefix() {
+    let start = d(2025, 1, 2);
+    let end = start.add_days(365);
+    let c = Dual::<1>::from_value;
+    let obs = WorstOfSwapObsDate::new(end, end, 1.0, c(1.0), c(0.08), Some(c(1.0)), c(0.02));
+    let swap = DatedWorstOfBasketSwap::new(
+        c(100.0),
+        vec![c(100.0)],
+        vec![obs],
+        false,
+        WorstOfSwapKnockInStyle::European,
+        c(1.0),
+        c(1.0),
+    )
+    .unwrap();
+    let market = WorstOfSwapMarket::from_flat(
+        start,
+        end,
+        DayCounter::Act365Fixed,
+        c(0.0),
+        &[Dual::variable(100.0, 0)],
+        &[c(0.0)],
+        &[c(0.2)],
+        equicorr(1, c(0.0)),
+    )
+    .unwrap();
+    for num_paths in 1..=5 {
+        let cfg = WorstOfSwapMcConfig {
+            num_paths,
+            ..Default::default()
+        };
+        let out = swap.price_qmc(&market, &cfg).unwrap();
+        let mut sobol = SobolGenerator::try_new(1).unwrap();
+        let mut stats = ql_math::sample_moments::AntitheticStats::new(true);
+        let mut z = [0.0];
+        let (mut calls, mut put, mut delta) = (0.0, 0.0, 0.0);
+        for i in 0..num_paths {
+            if i % 2 == 0 {
+                sobol.try_next_normal_point(&mut z).unwrap();
+            } else {
+                z[0] = -z[0];
+            }
+            let perf = (-0.02 + 0.2 * z[0]).exp();
+            let coupon = if perf >= 1.0 {
+                calls += 1.0;
+                8.0
+            } else {
+                delta += perf;
+                0.0
+            };
+            let loss = 100.0 * (1.0 - perf).max(0.0);
+            put += loss;
+            stats.push(coupon - loss - 2.0).unwrap();
+        }
+        let (price, se) = stats.finish().unwrap();
+        let n = num_paths as f64;
+        assert_eq!(out.num_paths, num_paths);
+        assert_close(out.swap_npv.val, price, 1e-12, "swap");
+        assert_close(out.swap_npv.d[0], delta / n, 1e-14, "delta");
+        assert_close(out.structured_leg_npv.val, 8.0 * calls / n, 1e-12, "coupon");
+        assert_close(out.funding_leg_npv.val, 2.0, 1e-12, "funding");
+        assert_close(out.downside_put_npv.val, put / n, 1e-12, "put");
+        assert_close(
+            out.autocall_probabilities[0].val,
+            calls / n,
+            1e-14,
+            "autocall",
+        );
+        assert_close(out.std_error, se, 1e-12, "dispersion");
+    }
+}
+
+#[test]
 fn worstof_swap_d1_vs_d3_monotonicity_and_rho_to_1_convergence() {
     let as_of = d(2025, 1, 2);
     let dc = DayCounter::Act365Fixed;
@@ -502,248 +575,109 @@ fn worstof_swap_telescopic_funding_analytic_single_period_and_memory_ki_ordering
 
 #[test]
 fn worstof_swap_smooth_ad_dual_and_arena_vs_fd() {
-    let as_of = d(2025, 1, 2);
-    let dc = DayCounter::Act365Fixed;
-    let horizon = as_of.add_days(400);
-    let obs_dates = [
-        as_of.add_days(120),
-        as_of.add_days(240),
-        as_of.add_days(360),
-    ];
-
-    let cfg = WorstOfSwapMcConfig {
-        num_paths: 512,
-        antithetic: true,
-        indicator_eps: 0.025,
-        smooth_min_temp: 0.015,
-        ..Default::default()
-    };
-
-    let build_and_price = |s1: f64, s2: f64, v1: f64, v2: f64, rho: f64, cpn: f64| -> f64 {
+    fn price<T: Real>(x: &[T], cfg: &WorstOfSwapMcConfig) -> T {
+        let as_of = d(2025, 1, 2);
+        let dc = DayCounter::Act365Fixed;
         let mut sched = Vec::new();
         let mut prev = as_of;
-        for &obs in &obs_dates {
+        for days in [120, 240, 360] {
+            let obs = as_of.add_days(days);
             let tau = dc.year_fraction(prev, obs, None, None);
             sched.push(WorstOfSwapObsDate::new(
                 obs,
                 obs,
                 tau,
-                0.88,
-                cpn,
-                Some(1.06),
-                0.005,
-            ));
-            prev = obs;
-        }
-        let swap = DatedWorstOfBasketSwap::new(
-            100_000.0,
-            vec![100.0, 100.0],
-            sched,
-            true,
-            WorstOfSwapKnockInStyle::Bermudan,
-            0.78,
-            1.0,
-        )
-        .unwrap();
-        let mkt = WorstOfSwapMarket::from_flat(
-            as_of,
-            horizon,
-            dc.clone(),
-            0.04,
-            &[s1, s2],
-            &[0.01, 0.02],
-            &[v1, v2],
-            equicorr(2, rho),
-        )
-        .unwrap();
-        swap.price_qmc(&mkt, &cfg).unwrap().swap_npv
-    };
-
-    let build_and_price_t = |x: &[Dual<1>]| -> Dual<1> {
-        let mut sched = Vec::new();
-        let mut prev = as_of;
-        for &obs in &obs_dates {
-            let tau = dc.year_fraction(prev, obs, None, None);
-            sched.push(WorstOfSwapObsDate::new(
-                obs,
-                obs,
-                tau,
-                Real::from_f64(0.88),
+                T::from_f64(0.88),
                 x[5],
-                Some(Real::from_f64(1.06)),
-                Real::from_f64(0.005),
+                Some(T::from_f64(1.06)),
+                T::from_f64(0.005),
             ));
             prev = obs;
         }
         let swap = DatedWorstOfBasketSwap::new(
-            Real::from_f64(100_000.0),
-            vec![Real::from_f64(100.0), Real::from_f64(100.0)],
+            T::from_f64(100_000.0),
+            vec![T::from_f64(100.0); 2],
             sched,
             true,
             WorstOfSwapKnockInStyle::Bermudan,
-            Real::from_f64(0.78),
-            Real::one(),
+            T::from_f64(0.78),
+            T::one(),
         )
         .unwrap();
-        let mkt = WorstOfSwapMarket::from_flat(
+        let market = WorstOfSwapMarket::from_flat(
             as_of,
-            horizon,
-            dc.clone(),
-            Real::from_f64(0.04),
-            &[x[0], x[1]],
-            &[Real::from_f64(0.01), Real::from_f64(0.02)],
-            &[x[2], x[3]],
+            as_of.add_days(400),
+            dc,
+            T::from_f64(0.04),
+            &x[..2],
+            &[T::from_f64(0.01), T::from_f64(0.02)],
+            &x[2..4],
             equicorr(2, x[4]),
         )
         .unwrap();
-        swap.price_qmc(&mkt, &cfg).unwrap().swap_npv
-    };
+        swap.price_qmc(&market, cfg).unwrap().swap_npv
+    }
 
     let x0 = [100.0, 98.0, 0.22, 0.27, 0.45, 0.03];
     let steps = [1e-4, 1e-4, 1e-5, 1e-5, 1e-5, 1e-6];
-    assert_dual_grad_vs_fd(
-        &x0,
-        &steps,
-        |p| build_and_price(p[0], p[1], p[2], p[3], p[4], p[5]),
-        build_and_price_t,
-        1e-5,
-        "WorstOfSwap smoothed QMC",
-    );
-
-    // ArenaTape reverse-mode AD check against Dual / central FD.
-    let guard = TapeScope::guard_with_capacity(65_536);
-    let tv: [TapeVar; 6] = core::array::from_fn(|i| TapeScope::with_active(|t| t.variable(x0[i])));
-    let mut sched_tv = Vec::new();
-    let mut prev = as_of;
-    for &obs in &obs_dates {
-        let tau = dc.year_fraction(prev, obs, None, None);
-        sched_tv.push(WorstOfSwapObsDate::new(
-            obs,
-            obs,
-            tau,
-            Real::from_f64(0.88),
-            tv[5],
-            Some(Real::from_f64(1.06)),
-            Real::from_f64(0.005),
-        ));
-        prev = obs;
-    }
-    let swap_tv = DatedWorstOfBasketSwap::new(
-        Real::from_f64(100_000.0),
-        vec![Real::from_f64(100.0), Real::from_f64(100.0)],
-        sched_tv,
-        true,
-        WorstOfSwapKnockInStyle::Bermudan,
-        Real::from_f64(0.78),
-        Real::one(),
-    )
-    .unwrap();
-    let mkt_tv = WorstOfSwapMarket::from_flat(
-        as_of,
-        horizon,
-        dc.clone(),
-        Real::from_f64(0.04),
-        &[tv[0], tv[1]],
-        &[Real::from_f64(0.01), Real::from_f64(0.02)],
-        &[tv[2], tv[3]],
-        equicorr(2, tv[4]),
-    )
-    .unwrap();
-    let out_tv = swap_tv.price_qmc(&mkt_tv, &cfg).unwrap().swap_npv;
-    let mut tape: ArenaTape = guard.stop().unwrap();
-    let adj = tape.gradient_from(out_tv);
-    for i in 0..6 {
-        let mut xp = x0;
-        let mut xm = x0;
-        xp[i] += steps[i];
-        xm[i] -= steps[i];
-        let fd = (build_and_price(xp[0], xp[1], xp[2], xp[3], xp[4], xp[5])
-            - build_and_price(xm[0], xm[1], xm[2], xm[3], xm[4], xm[5]))
-            / (2.0 * steps[i]);
-        assert_close(
-            adj.gradient(tv[i]),
-            fd,
-            1e-5 * fd.abs().max(1.0),
-            &format!("WorstOfSwap ArenaTape grad[{i}] vs FD"),
+    for num_paths in [3, 512] {
+        let cfg = WorstOfSwapMcConfig {
+            num_paths,
+            antithetic: true,
+            indicator_eps: 0.025,
+            smooth_min_temp: 0.015,
+            ..Default::default()
+        };
+        assert_dual_grad_vs_fd(
+            &x0,
+            &steps,
+            |x| price(x, &cfg),
+            |x| price(x, &cfg),
+            1e-5,
+            "WorstOfSwap smoothed QMC",
         );
-    }
-    // Also check smooth regularization convergence to crisp mode as (eps, temp) -> 0.
-    let crisp_cfg = WorstOfSwapMcConfig {
-        num_paths: 1_024,
-        antithetic: true,
-        indicator_eps: 0.0,
-        smooth_min_temp: 0.0,
-        ..Default::default()
-    };
-    let coarse_cfg = WorstOfSwapMcConfig {
-        num_paths: 1_024,
-        antithetic: true,
-        indicator_eps: 0.04,
-        smooth_min_temp: 0.02,
-        ..Default::default()
-    };
-    let tight_cfg = WorstOfSwapMcConfig {
-        num_paths: 1_024,
-        antithetic: true,
-        indicator_eps: 0.002,
-        smooth_min_temp: 0.001,
-        ..Default::default()
-    };
-    let price_with = |c: &WorstOfSwapMcConfig| -> f64 {
-        let mut sched = Vec::new();
-        let mut prev = as_of;
-        for &obs in &obs_dates {
-            let tau = dc.year_fraction(prev, obs, None, None);
-            sched.push(WorstOfSwapObsDate::new(
-                obs,
-                obs,
-                tau,
-                0.88,
-                0.03,
-                Some(1.06),
-                0.005,
-            ));
-            prev = obs;
+        let guard = TapeScope::guard_with_capacity(65_536);
+        let tv: [TapeVar; 6] =
+            core::array::from_fn(|i| TapeScope::with_active(|t| t.variable(x0[i])));
+        let out_tv = price(&tv, &cfg);
+        let mut tape: ArenaTape = guard.stop().unwrap();
+        let adj = tape.gradient_from(out_tv);
+        for i in 0..6 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += steps[i];
+            xm[i] -= steps[i];
+            let fd = (price(&xp, &cfg) - price(&xm, &cfg)) / (2.0 * steps[i]);
+            assert_close(
+                adj.gradient(tv[i]),
+                fd,
+                1e-5 * fd.abs().max(1.0),
+                &format!("WorstOfSwap ArenaTape grad[{i}] vs FD"),
+            );
         }
-        let sw = DatedWorstOfBasketSwap::new(
-            100_000.0,
-            vec![100.0, 100.0],
-            sched,
-            true,
-            WorstOfSwapKnockInStyle::Bermudan,
-            0.78,
-            1.0,
+        tape.clear();
+    }
+
+    let price_with = |indicator_eps, smooth_min_temp| {
+        price(
+            &x0,
+            &WorstOfSwapMcConfig {
+                num_paths: 1_024,
+                antithetic: true,
+                indicator_eps,
+                smooth_min_temp,
+                ..Default::default()
+            },
         )
-        .unwrap();
-        let mkt = WorstOfSwapMarket::from_flat(
-            as_of,
-            horizon,
-            dc.clone(),
-            0.04,
-            &[100.0, 98.0],
-            &[0.01, 0.02],
-            &[0.22, 0.27],
-            equicorr(2, 0.45),
-        )
-        .unwrap();
-        sw.price_qmc(&mkt, c).unwrap().swap_npv
     };
-    let ultra_cfg = WorstOfSwapMcConfig {
-        num_paths: 1_024,
-        antithetic: true,
-        indicator_eps: 1e-7,
-        smooth_min_temp: 1e-7,
-        ..Default::default()
-    };
-    let crisp_val = price_with(&crisp_cfg);
-    let err_coarse = (price_with(&coarse_cfg) - crisp_val).abs();
-    let err_tight = (price_with(&tight_cfg) - crisp_val).abs();
-    let err_ultra = (price_with(&ultra_cfg) - crisp_val).abs();
+    let crisp_val = price_with(0.0, 0.0);
+    let err_coarse = (price_with(0.04, 0.02) - crisp_val).abs();
+    let err_tight = (price_with(0.002, 0.001) - crisp_val).abs();
+    let err_ultra = (price_with(1e-7, 1e-7) - crisp_val).abs();
     assert!(
         err_tight < err_coarse && err_ultra < 1e-2,
         "smooth QMC should converge to crisp mode: coarse={err_coarse}, tight={err_tight}, ultra={err_ultra}"
     );
-    tape.clear();
 }
 
 // =============================================================================

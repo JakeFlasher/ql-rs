@@ -1,9 +1,9 @@
-use ql_ad::Dual;
+use ql_ad::{Dual, Real, TapeScope, TapeVar};
 use ql_mc::{
     BasketPayoffKind, BridgeOrdering, CorrelationRootKind, LsmPolynomialKind,
-    McAmericanBasketAdSpec, McAmericanBasketSpec, MultiAssetPathDriver, PagodaOptionSpec,
-    SobolFamily, calibrate_mc_american_basket_policy, price_mc_american_basket,
-    price_mc_american_basket_ad, price_mc_pagoda_option,
+    McAmericanBasketAdSpec, McAmericanBasketSpec, MultiAssetMcError, MultiAssetPathDriver,
+    PagodaOptionSpec, SobolFamily, calibrate_mc_american_basket_policy, price_mc_american_basket,
+    price_mc_american_basket_ad, price_mc_american_basket_with_policy, price_mc_pagoda_option,
 };
 use ql_vol::black_scholes_price;
 
@@ -56,6 +56,25 @@ fn pagoda_option_matches_cpp_quantlib_cached_value_and_normalized_bounds() {
     let df = (-0.04_f64).exp();
     assert!(res_philox.price >= df * 10.0 * (-0.10) - 1e-12);
     assert!(res_philox.price <= df * 10.0 * 1.0 + 1e-12);
+
+    // Both statistics scale linearly even when squaring a path value would overflow or underflow.
+    for n_paths in [3, 5, 6] {
+        let mut scaled = PagodaOptionSpec {
+            n_paths,
+            ..spec_norm.clone()
+        };
+        let base = price_mc_pagoda_option(&scaled).unwrap();
+        assert!(base.std_error > 0.0);
+        for scale in [2.0_f64.powi(600), 2.0_f64.powi(-600)] {
+            scaled.payoff_style = ql_mc::PagodaPayoffStyle::NormalizedRoofFloor {
+                roof: scale * 10.0,
+                floor: -0.10,
+            };
+            let result = price_mc_pagoda_option(&scaled).unwrap();
+            assert_eq!(result.price / scale, base.price);
+            assert_eq!(result.std_error / scale, base.std_error);
+        }
+    }
 
     spec_norm.driver = MultiAssetPathDriver::SobolBridge {
         family: SobolFamily::JoeKuoD6,
@@ -535,12 +554,8 @@ fn pathwise_frozen_policy_dual_ad_deltas_and_vegas_match_finite_differences() {
     }
 }
 
-#[test]
-fn t0_stopping_is_deterministic_respects_intrinsic_bound_and_never_uses_hindsight() {
-    use ql_mc::price_mc_american_basket_with_policy;
-
-    // 1. Deep-ITM put: t = 0 immediate exercise dominates continuation.
-    let deep_itm_spec = McAmericanBasketSpec {
+fn deep_itm_put() -> McAmericanBasketSpec {
+    McAmericanBasketSpec {
         spots: vec![10.0],
         vols: vec![0.01],
         divs: vec![0.0],
@@ -560,7 +575,163 @@ fn t0_stopping_is_deterministic_respects_intrinsic_bound_and_never_uses_hindsigh
         driver: MultiAssetPathDriver::Philox { antithetic: true },
         seed: 42,
         compute_greeks: true,
+    }
+}
+
+fn single_asset_ad<T: Real>(spec: &McAmericanBasketSpec) -> McAmericanBasketAdSpec<T> {
+    McAmericanBasketAdSpec {
+        spots: vec![T::from_f64(spec.spots[0])],
+        vols: vec![T::from_f64(spec.vols[0])],
+        divs: vec![T::from_f64(spec.divs[0])],
+        rate: T::from_f64(spec.rate),
+        strike: T::from_f64(spec.strike),
+        expiry: T::from_f64(spec.expiry),
+        correlation: spec.correlation.clone(),
+        correlation_root: spec.correlation_root,
+        is_call: spec.is_call,
+        payoff_kind: spec.payoff_kind.clone(),
+        n_steps: spec.n_steps,
+        n_valuation_paths: spec.n_valuation_paths,
+        driver: spec.driver,
+        valuation_seed: spec.seed.wrapping_add(1_000_003),
+        qmc_skip_paths: 0,
+    }
+}
+
+#[test]
+fn basket_means_and_ad_survive_overflowing_totals_but_reject_invalid_paths() {
+    let mut spec = McAmericanBasketSpec {
+        spots: vec![6e307],
+        vols: vec![0.0],
+        rate: 0.05,
+        strike: 1e307,
+        expiry: 1.0,
+        is_call: true,
+        n_valuation_paths: 4,
+        seed: 777,
+        ..deep_itm_put()
     };
+    let rho = spec.strike * (-spec.rate).exp();
+    let expected = spec.spots[0] - rho;
+    for n in [2, 4, 8] {
+        spec.n_calibration_paths = n;
+        let result = price_mc_american_basket(&spec).unwrap();
+        assert!((result.in_sample_price / expected - 1.0).abs() < 1e-14);
+        assert!((result.price / expected - 1.0).abs() < 1e-14);
+        assert_eq!(result.std_error, 0.0);
+        assert!((result.deltas[0] - 1.0).abs() < 1e-14);
+        assert!((result.rho / rho - 1.0).abs() < 1e-14);
+        assert_eq!(result.vegas[0], 0.0);
+    }
+    let policy = calibrate_mc_american_basket_policy(&spec).unwrap();
+    // The primal can fit while a forward derivative overflows its unscaled sum.
+    let mut dual = single_asset_ad::<Dual<1>>(&spec);
+    dual.spots[0].val = 100.0;
+    dual.spots[0].d[0] = 6e307;
+    dual.strike.val = 90.0;
+    let price = price_mc_american_basket_ad(&dual, &policy).unwrap();
+    assert!((price.d[0] / 6e307 - 1.0).abs() < 1e-14);
+    let mut limit = policy.clone();
+    limit.in_sample_continuation = f64::MAX;
+    for count in [3, 11] {
+        dual.rate = Dual::zero();
+        dual.n_valuation_paths = count;
+        dual.spots[0].d[0] = f64::MAX;
+        assert_eq!(
+            price_mc_american_basket_ad(&dual, &limit).unwrap().d[0],
+            f64::MAX
+        );
+        let mut scalar = single_asset_ad::<f64>(&spec);
+        scalar.n_valuation_paths = count;
+        scalar.rate = 0.0;
+        scalar.divs[0] = -std::f64::consts::LN_2;
+        scalar.spots[0] = f64::MAX * 0.5;
+        scalar.strike = 1.0;
+        assert_eq!(price_mc_american_basket_ad(&scalar, &limit), Ok(f64::MAX));
+    }
+
+    let guard = TapeScope::guard();
+    let mut ad = single_asset_ad::<TapeVar>(&spec);
+    ad.rate = TapeScope::with_active(|t| t.input(spec.rate));
+    let value = price_mc_american_basket_ad(&ad, &policy).unwrap();
+    let mut invalid = ad.clone();
+    invalid.rate = ad.rate + 2.0;
+    let before = TapeScope::with_active(|t| t.len());
+    for is_call in [true, false] {
+        invalid.is_call = is_call;
+        assert!(price_mc_american_basket_ad(&invalid, &policy).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    }
+    let tape = guard.stop().unwrap();
+    assert!((value.val() / expected - 1.0).abs() < 1e-14);
+    assert!((tape.gradient_from(value).gradient(ad.rate) / rho - 1.0).abs() < 1e-14);
+    spec.rate = 2.0;
+    for is_call in [true, false] {
+        spec.is_call = is_call;
+        assert!(calibrate_mc_american_basket_policy(&spec).is_err());
+        assert!(price_mc_american_basket_with_policy(&spec, &policy).is_err());
+    }
+}
+
+#[test]
+fn frozen_basket_validates_policy_and_sample_ranges_before_pricing() {
+    let mut spec = McAmericanBasketSpec {
+        n_steps: 2,
+        n_calibration_paths: 8,
+        n_valuation_paths: 3,
+        ..deep_itm_put()
+    };
+    let mut policy = calibrate_mc_american_basket_policy(&spec).unwrap();
+    policy.in_sample_continuation = 100.0;
+    let ad = single_asset_ad::<f64>(&spec);
+    let mut bad = policy.clone();
+    bad.multi_indices[0][0] = usize::MAX;
+    assert!(matches!(
+        price_mc_american_basket_with_policy(&spec, &bad),
+        Err(MultiAssetMcError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        price_mc_american_basket_ad(&ad, &bad),
+        Err(MultiAssetMcError::InvalidInput(_))
+    ));
+    bad.multi_indices[0].clear();
+    assert!(matches!(
+        price_mc_american_basket_ad(&ad, &bad),
+        Err(MultiAssetMcError::DimensionMismatch { .. })
+    ));
+    bad = policy.clone();
+    bad.coeffs[1].pop();
+    assert!(matches!(
+        price_mc_american_basket_with_policy(&spec, &bad),
+        Err(MultiAssetMcError::DimensionMismatch { .. })
+    ));
+    spec.n_calibration_paths = usize::MAX;
+    assert!(matches!(
+        calibrate_mc_american_basket_policy(&spec),
+        Err(MultiAssetMcError::InvalidInput(_))
+    ));
+    spec.driver = MultiAssetPathDriver::SobolBridge {
+        family: SobolFamily::JoeKuoD6,
+        direction_seed: 0,
+        ordering: BridgeOrdering::Steps,
+    };
+    assert!(matches!(
+        price_mc_american_basket_with_policy(&spec, &policy),
+        Err(MultiAssetMcError::SequenceError(_))
+    ));
+    spec.n_calibration_paths = u32::MAX as usize - spec.n_valuation_paths;
+    assert!(price_mc_american_basket_with_policy(&spec, &policy).is_ok());
+    spec.n_calibration_paths += 1;
+    assert!(matches!(
+        price_mc_american_basket_with_policy(&spec, &policy),
+        Err(MultiAssetMcError::SequenceError(_))
+    ));
+}
+
+#[test]
+fn t0_stopping_is_deterministic_respects_intrinsic_bound_and_never_uses_hindsight() {
+    // 1. Deep-ITM put: t = 0 immediate exercise dominates continuation.
+    let deep_itm_spec = deep_itm_put();
     let deep_res = price_mc_american_basket(&deep_itm_spec).unwrap();
     assert!(
         (deep_res.price - 90.0).abs() < 1e-12,

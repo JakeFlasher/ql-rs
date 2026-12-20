@@ -5,7 +5,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::ops::{Mul, Neg};
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use thiserror::Error;
@@ -169,54 +169,40 @@ impl Rounding {
     /// Round a scalar `f64` matching C++ QuantLib `Rounding::operator()` (`ql/math/rounding.cpp`).
     #[inline]
     pub fn round(&self, value: f64) -> f64 {
-        if self.rounding_type == RoundingType::None || !value.is_finite() {
-            return value;
-        }
-        let mult = POW10[usize::from(self.precision)];
-        let neg = value < 0.0;
-        let mut lvalue = value.abs() * mult;
-        if !lvalue.is_finite() {
-            return value;
-        }
-        let mod_val = lvalue.fract();
-        lvalue -= mod_val;
-        let threshold = f64::from(self.digit) / 10.0;
-        match self.rounding_type {
-            RoundingType::None => unreachable!(),
-            RoundingType::Down => {}
-            RoundingType::Up => {
-                if mod_val != 0.0 {
-                    lvalue += 1.0;
-                }
-            }
-            RoundingType::Closest => {
-                if mod_val >= threshold {
-                    lvalue += 1.0;
-                }
-            }
-            RoundingType::Floor => {
-                if !neg && mod_val >= threshold {
-                    lvalue += 1.0;
-                }
-            }
-            RoundingType::Ceiling => {
-                if neg && mod_val >= threshold {
-                    lvalue += 1.0;
-                }
-            }
-        }
-        if neg { -(lvalue / mult) } else { lvalue / mult }
+        self.round_real(value)
     }
 
     /// Apply rounding to an AD-generic `Real` scalar. `None` preserves AD derivatives; active
     /// rounding modes quantize to a piecewise-constant primal step.
     #[inline]
     pub fn round_real<T: Real>(&self, value: T) -> T {
-        if self.rounding_type == RoundingType::None {
-            value
-        } else {
-            T::from_f64(self.round(value.val()))
+        self.rounding_type
+            .round_scaled(value, POW10[usize::from(self.precision)], self.digit)
+    }
+}
+
+impl RoundingType {
+    fn round_scaled<T: Real>(self, value: T, units: f64, digit: u8) -> T {
+        if self == Self::None {
+            return value;
         }
+        let neg = value.val() < 0.0;
+        let scaled = value.val().abs() * units;
+        if !scaled.is_finite() {
+            return T::from_f64(value.val());
+        }
+        let fraction = scaled.fract();
+        let closest = fraction >= f64::from(digit) / 10.0;
+        let increment = match self {
+            Self::None => unreachable!(),
+            Self::Down => false,
+            Self::Up => fraction != 0.0,
+            Self::Closest => closest,
+            Self::Floor => !neg && closest,
+            Self::Ceiling => neg && closest,
+        };
+        let rounded = (scaled.trunc() + f64::from(increment)) / units;
+        T::from_f64(if neg { -rounded } else { rounded })
     }
 }
 
@@ -454,18 +440,14 @@ impl Currency {
         self
     }
 
-    /// Number of decimal places implied by `fractions_per_unit` (e.g. `100 -> 2`, `1 -> 0`, `1000 -> 3`).
+    /// Decimal places needed to display one minor unit, capped at 16.
     #[inline]
     pub fn minor_unit_precision(&self) -> u8 {
-        match self.fractions_per_unit {
-            0 | 1 => 0,
-            10 => 1,
-            100 => 2,
-            1_000 => 3,
-            10_000 => 4,
-            100_000 => 5,
-            n => (f64::from(n).log10().round() as u8).min(16),
-        }
+        let parts = u64::from(self.fractions_per_unit);
+        POW10
+            .iter()
+            .position(|&n| (n as u64).is_multiple_of(parts))
+            .unwrap_or(16) as u8
     }
 
     /// Construct a `Money<T>` amount in this currency.
@@ -598,12 +580,22 @@ impl<T: Real> Money<T> {
     /// (or `currency.rounding()` when the currency already defines a non-`None` rule).
     #[inline]
     pub fn quantize_minor_units(&self, rounding_type: RoundingType) -> Self {
-        let rule = if self.currency.rounding().rounding_type() != RoundingType::None {
-            self.currency.rounding()
-        } else {
-            Rounding::new(self.currency.minor_unit_precision(), rounding_type, 5)
-        };
-        self.round_with(rule)
+        if self.currency.rounding().rounding_type() != RoundingType::None {
+            return self.rounded();
+        }
+        let units = f64::from(self.currency.fractions_per_unit());
+        // Division by a non-decimal subdivision can round across an integer on rescaling.
+        // Only accept the exact round trip, so adjacent values still round directionally.
+        let value = self.value.val();
+        let on_grid = (value * units).round() / units == value;
+        Self {
+            currency: self.currency,
+            value: if on_grid && rounding_type != RoundingType::None {
+                T::from_f64(value)
+            } else {
+                rounding_type.round_scaled(self.value, units, 5)
+            },
+        }
     }
 
     fn ensure_same_currency(&self, rhs: &Self) -> Result<(), CurrencyError> {
@@ -619,13 +611,13 @@ impl<T: Real> Money<T> {
     /// Checked same-currency addition.
     pub fn checked_add(&self, rhs: &Self) -> Result<Self, CurrencyError> {
         self.ensure_same_currency(rhs)?;
-        Self::try_new(self.currency, self.value + rhs.value)
+        TapeScope::rollback_on_err(|| Self::try_new(self.currency, self.value + rhs.value))
     }
 
     /// Checked same-currency subtraction.
     pub fn checked_sub(&self, rhs: &Self) -> Result<Self, CurrencyError> {
         self.ensure_same_currency(rhs)?;
-        Self::try_new(self.currency, self.value - rhs.value)
+        TapeScope::rollback_on_err(|| Self::try_new(self.currency, self.value - rhs.value))
     }
 
     /// Checked scalar multiplication.
@@ -633,7 +625,7 @@ impl<T: Real> Money<T> {
         if !factor.all_lanes_finite() {
             return Err(CurrencyError::NonFiniteAmount);
         }
-        Self::try_new(self.currency, self.value * factor)
+        TapeScope::rollback_on_err(|| Self::try_new(self.currency, self.value * factor))
     }
 
     /// Checked scalar division.
@@ -641,16 +633,20 @@ impl<T: Real> Money<T> {
         if !divisor.all_lanes_finite() || divisor.val() == 0.0 {
             return Err(CurrencyError::DivisionByZero);
         }
-        Self::try_new(self.currency, self.value / divisor)
+        TapeScope::rollback_on_err(|| Self::try_new(self.currency, self.value / divisor))
     }
 
     /// Checked dimensionless ratio of two same-currency amounts (`self / rhs`).
     pub fn checked_ratio(&self, rhs: &Self) -> Result<T, CurrencyError> {
         self.ensure_same_currency(rhs)?;
-        if !rhs.value.all_lanes_finite() || rhs.value.val() == 0.0 {
+        TapeScope::rollback_on_err(|| self.ratio(rhs.value))
+    }
+
+    fn ratio(&self, divisor: T) -> Result<T, CurrencyError> {
+        if !divisor.all_lanes_finite() || divisor.val() == 0.0 {
             return Err(CurrencyError::DivisionByZero);
         }
-        let r = self.value / rhs.value;
+        let r = self.value / divisor;
         r.all_lanes_finite()
             .then_some(r)
             .ok_or(CurrencyError::DivisionByZero)
@@ -677,10 +673,21 @@ impl<T: Real> Money<T> {
         target: Currency,
         book: &ExchangeRateBook<T>,
     ) -> Result<Self, CurrencyError> {
-        if self.currency == target {
-            return Self::try_new(self.currency, self.value);
-        }
-        book.lookup(self.currency, target)?.exchange(self)
+        TapeScope::rollback_on_err(|| self.converted(target, book))
+    }
+
+    // The outer operation owns the tape checkpoint, including any intermediate conversions.
+    fn converted(
+        &self,
+        target: Currency,
+        book: &ExchangeRateBook<T>,
+    ) -> Result<Self, CurrencyError> {
+        let value = if self.currency == target {
+            self.value
+        } else {
+            self.value * book.lookup_inner(self.currency, target)?.rate()
+        };
+        Self::try_new(target, value)
     }
 
     /// Convert to `target` currency via `book` and apply `target.rounding()` (matching QuantLib `convertTo`).
@@ -699,9 +706,7 @@ impl<T: Real> Money<T> {
         target: Currency,
         book: &ExchangeRateBook<T>,
     ) -> Result<Self, CurrencyError> {
-        let lhs_conv = self.convert_to(target, book)?;
-        let rhs_conv = rhs.convert_to(target, book)?;
-        lhs_conv.checked_add(&rhs_conv)
+        self.combine_in(rhs, target, book, |a, b| a + b)
     }
 
     /// Convert both `self` and `rhs` into `target` currency via `book` and subtract `rhs` from `self`.
@@ -711,15 +716,26 @@ impl<T: Real> Money<T> {
         target: Currency,
         book: &ExchangeRateBook<T>,
     ) -> Result<Self, CurrencyError> {
-        let lhs_conv = self.convert_to(target, book)?;
-        let rhs_conv = rhs.convert_to(target, book)?;
-        lhs_conv.checked_sub(&rhs_conv)
+        self.combine_in(rhs, target, book, |a, b| a - b)
+    }
+
+    fn combine_in(
+        &self,
+        rhs: &Self,
+        target: Currency,
+        book: &ExchangeRateBook<T>,
+        combine: impl FnOnce(T, T) -> T,
+    ) -> Result<Self, CurrencyError> {
+        TapeScope::rollback_on_err(|| {
+            let a = self.converted(target, book)?;
+            let b = rhs.converted(target, book)?;
+            Self::try_new(target, combine(a.value, b.value))
+        })
     }
 
     /// Dimensionless cross-currency ratio `self / rhs` evaluated after converting `rhs` into `self.currency()`.
     pub fn ratio_via(&self, rhs: &Self, book: &ExchangeRateBook<T>) -> Result<T, CurrencyError> {
-        let rhs_in_self = rhs.convert_to(self.currency, book)?;
-        self.checked_ratio(&rhs_in_self)
+        TapeScope::rollback_on_err(|| self.ratio(rhs.converted(self.currency, book)?.value))
     }
 
     /// Format quantized to minor units (`"{value:.prec$} {CODE}"`).
@@ -851,12 +867,16 @@ impl<T: Real> ExchangeRate<T> {
 
     /// Reciprocal rate (`1 target = (1 / rate) source`), preserving AD derivatives.
     pub fn inverse(&self) -> Result<Self, CurrencyError> {
+        TapeScope::rollback_on_err(|| self.inverse_inner())
+    }
+
+    fn inverse_inner(&self) -> Result<Self, CurrencyError> {
         let inv = T::one() / self.rate;
         if !inv.all_lanes_finite() || inv.val() <= 0.0 {
             return Err(CurrencyError::InvalidRate);
         }
         let chain = match &self.chain {
-            Some((r1, r2)) => Some((Arc::new(r2.inverse()?), Arc::new(r1.inverse()?))),
+            Some((r1, r2)) => Some((Arc::new(r2.inverse_inner()?), Arc::new(r1.inverse_inner()?))),
             None => None,
         };
         Ok(Self {
@@ -871,6 +891,10 @@ impl<T: Real> ExchangeRate<T> {
     /// Chain two exchange rates sharing an intermediate currency (matching `ql/exchangerate.cpp`),
     /// preserving full `Dual`/`Dual2` AD derivatives.
     pub fn chain(r1: &Self, r2: &Self) -> Result<Self, CurrencyError> {
+        TapeScope::rollback_on_err(|| Self::chain_inner(r1, r2))
+    }
+
+    fn chain_inner(r1: &Self, r2: &Self) -> Result<Self, CurrencyError> {
         let (source, target, rate) = if r1.source == r2.source {
             (r1.target, r2.target, r2.rate / r1.rate)
         } else if r1.source == r2.target {
@@ -904,9 +928,9 @@ impl<T: Real> ExchangeRate<T> {
             return Err(CurrencyError::NonFiniteAmount);
         }
         if amount.currency() == self.source {
-            Money::try_new(self.target, amount.value() * self.rate)
+            TapeScope::rollback_on_err(|| Money::try_new(self.target, amount.value() * self.rate))
         } else if amount.currency() == self.target {
-            Money::try_new(self.source, amount.value() / self.rate)
+            TapeScope::rollback_on_err(|| Money::try_new(self.source, amount.value() / self.rate))
         } else {
             Err(CurrencyError::InapplicableExchangeRate {
                 rate_source: self.source.code().to_owned(),
@@ -963,10 +987,14 @@ impl<T: Real> ExchangeRateBookBuilder<T> {
 
     /// Freeze into an immutable [`ExchangeRateBook`] with pre-sorted deterministic adjacency lists.
     pub fn build(self) -> Result<ExchangeRateBook<T>, CurrencyError> {
+        TapeScope::rollback_on_err(|| self.build_inner())
+    }
+
+    fn build_inner(self) -> Result<ExchangeRateBook<T>, CurrencyError> {
         let mut adjacency: BTreeMap<Currency, Vec<(Currency, ExchangeRate<T>)>> = BTreeMap::new();
         for rate in self.direct_pairs.values() {
             let fwd = ExchangeRate::new(rate.source(), rate.target(), rate.rate())?;
-            let rev = fwd.inverse()?;
+            let rev = fwd.inverse_inner()?;
             adjacency
                 .entry(rate.source())
                 .or_default()
@@ -1057,6 +1085,10 @@ impl<T: Real> ExchangeRateBook<T> {
         source: Currency,
         target: Currency,
     ) -> Result<ExchangeRate<T>, CurrencyError> {
+        TapeScope::rollback_on_err(|| self.direct(source, target))
+    }
+
+    fn direct(&self, source: Currency, target: Currency) -> Result<ExchangeRate<T>, CurrencyError> {
         if source == target {
             return Ok(ExchangeRate::identity(source));
         }
@@ -1070,7 +1102,7 @@ impl<T: Real> ExchangeRateBook<T> {
         if stored.source() == source {
             Ok(stored.clone())
         } else {
-            stored.inverse()
+            stored.inverse_inner()
         }
     }
 
@@ -1094,10 +1126,15 @@ impl<T: Real> ExchangeRateBook<T> {
         source: Currency,
         target: Currency,
     ) -> Result<ExchangeRate<T>, CurrencyError> {
-        if source == target {
-            return Ok(ExchangeRate::identity(source));
-        }
-        if let Ok(direct) = self.lookup_direct(source, target) {
+        TapeScope::rollback_on_err(|| self.lookup_inner(source, target))
+    }
+
+    fn lookup_inner(
+        &self,
+        source: Currency,
+        target: Currency,
+    ) -> Result<ExchangeRate<T>, CurrencyError> {
+        if let Ok(direct) = self.direct(source, target) {
             return Ok(direct);
         }
         let mut visited = BTreeSet::new();
@@ -1129,7 +1166,7 @@ impl<T: Real> ExchangeRateBook<T> {
                     let mut iter = steps.into_iter();
                     let mut acc = iter.next().expect("non-empty BFS path");
                     for edge in iter {
-                        acc = ExchangeRate::chain(&acc, &edge)?;
+                        acc = ExchangeRate::chain_inner(&acc, &edge)?;
                     }
                     return Ok(acc);
                 }

@@ -484,6 +484,36 @@ fn inverse_normal_extreme_composed_jets_and_endpoints() {
 }
 
 #[test]
+fn checked_accumulator_rejects_an_overflowing_barrier_and_restores_the_tape() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_fx::{
+        FxError, WystupFxStructuredProductSpec, try_evaluate_wystup_fx_accumulator_and_dcd,
+    };
+
+    let _guard = TapeScope::guard();
+    let c = TapeVar::from_f64;
+    let spec = WystupFxStructuredProductSpec {
+        spot: TapeScope::with_active(|t| t.input(1.1)),
+        accumulator_strike: c(1.05),
+        knockout_barrier: c(f64::MAX),
+        downside_gearing: c(2.0),
+        domestic_rate: c(0.04),
+        foreign_rate: c(0.02),
+        volatility: c(0.18),
+        fixing_times: vec![c(0.5), c(1.0)],
+        guaranteed_fixings: 2,
+        dcd_conversion_strike: c(1.0),
+        dcd_tenor: c(1.0),
+    };
+    TapeScope::set_mark();
+    assert!(matches!(
+        try_evaluate_wystup_fx_accumulator_and_dcd(&spec),
+        Err(FxError::InvalidQuote)
+    ));
+    assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
+}
+
+#[test]
 fn accumulator_nonlinear_root_annuls_all_mixed_residual_jets() {
     use ql_ad::{Dual2, Real};
     use ql_fx::{

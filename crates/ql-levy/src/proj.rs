@@ -90,6 +90,10 @@ impl<T: Real> LevyModel<T> for BlackScholesLevy<T> {
         Ok(Some(beta.is_finite()))
     }
 
+    fn gaussian_diffusion_vol(&self) -> Option<T> {
+        Some(self.sigma)
+    }
+
     fn martingale_compensator(&self) -> T {
         self.validate_martingale_domain()
             .expect("invalid Black-Scholes Levy volatility");

@@ -506,8 +506,9 @@ fn finalize_cds_legs<S: CdsScalar>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn midpoint_core<S: CdsScalar>(
+fn discrete_cds_core<S: CdsScalar>(
     cds: &DatedCds,
+    integration_step: Option<Period>,
     today: Date,
     settlement_date: Date,
     side: ProtectionSide,
@@ -523,118 +524,10 @@ fn midpoint_core<S: CdsScalar>(
     mut survival_at: impl FnMut(Date) -> Result<S, CreditError>,
     mut default_prob: impl FnMut(Date, Date) -> Result<S, CreditError>,
 ) -> Result<FinalizedCdsTuple<S>, CreditError> {
-    let occurred = |cf: Date, ref_d: Date| {
-        cashflow_has_occurred(
-            cf,
-            ref_d,
-            today,
-            include_settlement_date_flows,
-            include_todays_cash_flows,
-        )
-    };
-
-    let upf_pv01 = if !occurred(cds.cash_settlement(), settlement_date) {
-        Some(discount_at(cds.cash_settlement())?)
-    } else {
-        None
-    };
-    let rebate_df =
-        if cds.rebate_fraction != 0.0 && !occurred(cds.cash_settlement(), settlement_date) {
-            Some(discount_at(cds.cash_settlement())?)
-        } else {
-            None
-        };
-
-    let mut unit_protection_mass = S::s_zero();
-    let mut unit_scheduled = S::s_zero();
-    let mut unit_aod = S::s_zero();
-    let prot_start = cds.protection_start();
-
-    for (i, coupon) in cds.periods.iter().enumerate() {
-        if occurred(coupon.pay, settlement_date) {
-            continue;
-        }
-        if occurred(coupon.pay, prot_start) {
-            continue;
-        }
-
-        let start_date = if i == 0 {
-            prot_start
-        } else {
-            coupon.start.max(prot_start)
-        };
-        let end_date = coupon.end;
-        let effective_start_date = if start_date <= today && today <= end_date {
-            today
-        } else {
-            start_date
-        };
-
-        let s_pay = survival_at(coupon.pay)?;
-        let df_pay = discount_at(coupon.pay)?;
-        unit_scheduled += s_pay * df_pay * coupon.fraction;
-
-        if effective_start_date < end_date {
-            let mid_days =
-                effective_start_date.days() + (end_date.days() - effective_start_date.days()) / 2;
-            let default_date = Date::from_days(mid_days);
-            let p = default_prob(effective_start_date, end_date)?;
-            let df_def = if pays_at_default_time {
-                discount_at(default_date)?
-            } else {
-                df_pay
-            };
-            if settles_accrual {
-                let acc = if pays_at_default_time {
-                    coupon.accrued_fraction(default_date)
-                } else {
-                    coupon.fraction
-                };
-                unit_aod += p * df_def * acc;
-            }
-            unit_protection_mass += p * df_def;
-        }
-    }
-
-    finalize_cds_legs(
-        side,
-        notional,
-        running_spread,
-        upfront,
-        recovery_rate,
-        cds.rebate_fraction,
-        unit_protection_mass,
-        unit_scheduled,
-        unit_aod,
-        upf_pv01,
-        rebate_df,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn integral_core<S: CdsScalar>(
-    cds: &DatedCds,
-    integration_step: Period,
-    today: Date,
-    settlement_date: Date,
-    side: ProtectionSide,
-    notional: f64,
-    running_spread: S,
-    upfront: Option<S>,
-    recovery_rate: S,
-    settles_accrual: bool,
-    pays_at_default_time: bool,
-    include_settlement_date_flows: Option<bool>,
-    include_todays_cash_flows: Option<bool>,
-    mut discount_at: impl FnMut(Date) -> Result<S, CreditError>,
-    mut survival_at: impl FnMut(Date) -> Result<S, CreditError>,
-    mut default_prob: impl FnMut(Date, Date) -> Result<S, CreditError>,
-) -> Result<FinalizedCdsTuple<S>, CreditError> {
-    if integration_step == Period::Days(0)
-        || integration_step == Period::Months(0)
-        || integration_step == Period::Weeks(0)
-        || integration_step == Period::Years(0)
-    {
+    if matches!(
+        integration_step,
+        Some(Period::Days(0) | Period::Months(0) | Period::Weeks(0) | Period::Years(0))
+    ) {
         return Err(CreditError::InvalidInput);
     }
 
@@ -648,17 +541,12 @@ fn integral_core<S: CdsScalar>(
         )
     };
 
-    let upf_pv01 = if !occurred(cds.cash_settlement(), settlement_date) {
-        Some(discount_at(cds.cash_settlement())?)
-    } else {
-        None
-    };
-    let rebate_df =
-        if cds.rebate_fraction != 0.0 && !occurred(cds.cash_settlement(), settlement_date) {
-            Some(discount_at(cds.cash_settlement())?)
-        } else {
-            None
-        };
+    let cash = cds.cash_settlement();
+    let cash_pending = !occurred(cash, settlement_date);
+    let upf_pv01 = cash_pending.then(|| discount_at(cash)).transpose()?;
+    let rebate_df = (cash_pending && cds.rebate_fraction != 0.0)
+        .then(|| discount_at(cash))
+        .transpose()?;
 
     let mut unit_protection_mass = S::s_zero();
     let mut unit_scheduled = S::s_zero();
@@ -666,62 +554,55 @@ fn integral_core<S: CdsScalar>(
     let prot_start = cds.protection_start();
 
     for (i, coupon) in cds.periods.iter().enumerate() {
-        if occurred(coupon.pay, settlement_date) {
-            continue;
-        }
-        if occurred(coupon.pay, prot_start) {
+        if occurred(coupon.pay, settlement_date) || occurred(coupon.pay, prot_start) {
             continue;
         }
 
-        let start_date = if i == 0 {
+        let mut start = if i == 0 {
             prot_start
         } else {
             coupon.start.max(prot_start)
         };
-        let end_date = coupon.end;
-        let effective_start_date = if start_date <= today && today <= end_date {
-            today
-        } else {
-            start_date
-        };
+        if start <= today && today <= coupon.end {
+            start = today;
+        }
 
         let s_pay = survival_at(coupon.pay)?;
         let df_pay = discount_at(coupon.pay)?;
         unit_scheduled += s_pay * df_pay * coupon.fraction;
 
-        if effective_start_date >= end_date {
-            continue;
-        }
-
-        let mut d0 = effective_start_date;
-        let mut d1 = d0.add_period(integration_step, false).min(end_date);
-        if d1 <= d0 {
-            return Err(CreditError::InvalidInput);
-        }
-        while d0 < end_date {
-            let b = if pays_at_default_time {
-                discount_at(d1)?
+        let mut default_discount = |date| {
+            if pays_at_default_time {
+                discount_at(date)
             } else {
-                df_pay
+                Ok(df_pay)
+            }
+        };
+        // Preserve the order of curve queries and recorded operations in each engine.
+        while start < coupon.end {
+            let (end, default_date, dp, df) = if let Some(step) = integration_step {
+                let end = start.add_period(step, false).min(coupon.end);
+                if end <= start {
+                    return Err(CreditError::InvalidInput);
+                }
+                let df = default_discount(end)?;
+                (end, end, default_prob(start, end)?, df)
+            } else {
+                let half_days = start.days().abs_diff(coupon.end.days()) / 2;
+                let mid = start.add_days(half_days as i32);
+                let dp = default_prob(start, coupon.end)?;
+                (coupon.end, mid, dp, default_discount(mid)?)
             };
-            let dp = default_prob(d0, d1)?;
             if settles_accrual {
                 let acc = if pays_at_default_time {
-                    coupon.accrued_fraction(d1)
+                    coupon.accrued_fraction(default_date)
                 } else {
                     coupon.fraction
                 };
-                unit_aod += dp * b * acc;
+                unit_aod += dp * df * acc;
             }
-            unit_protection_mass += dp * b;
-            d0 = d1;
-            if d0 < end_date {
-                let next = d0.add_period(integration_step, false).min(end_date);
-                if next <= d0 {
-                    return Err(CreditError::InvalidInput);
-                }
-                d1 = next;
-            }
+            unit_protection_mass += dp * df;
+            start = end;
         }
     }
 
@@ -832,6 +713,78 @@ fn eval_default_prob_between<T: Real, C: DefaultProbabilityTermStructure<T> + ?S
     Ok(p)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn price_discrete_cds<
+    T: Real,
+    Y: YieldTermStructure<T> + ?Sized,
+    C: DefaultProbabilityTermStructure<T> + ?Sized,
+>(
+    cds: &DatedCds,
+    spec: &DatedCdsPricingSpec<T>,
+    discount: &Y,
+    discount_clock: &DayCounter,
+    credit: &C,
+    credit_clock: &DayCounter,
+    integration_step: Option<Period>,
+    include_settlement_date_flows: Option<bool>,
+    include_todays_cash_flows: Option<bool>,
+) -> Result<DatedCdsEngineResult<T>, CreditError> {
+    TapeScope::rollback_on_err(|| {
+        validate_pricing_spec(spec)?;
+        let settlement_date = discount.reference_date();
+        let (
+            npv,
+            default_leg_npv,
+            coupon_leg_npv,
+            scheduled_premium_npv,
+            accrual_on_default_npv,
+            upfront_npv,
+            accrual_rebate_npv,
+            risky_annuity,
+            clean_annuity,
+            fair_spread,
+            fair_upfront,
+            coupon_leg_bps,
+        ) = discrete_cds_core(
+            cds,
+            integration_step,
+            spec.evaluation_date,
+            settlement_date,
+            spec.side,
+            spec.notional,
+            spec.running_spread,
+            spec.upfront,
+            spec.recovery_rate,
+            spec.settles_accrual,
+            spec.pays_at_default_time,
+            include_settlement_date_flows,
+            include_todays_cash_flows,
+            |d| eval_discount_at(discount, discount_clock, d),
+            |d| eval_survival_at(credit, credit_clock, d),
+            |d1, d2| eval_default_prob_between(credit, credit_clock, d1, d2),
+        )?;
+        let upfront_bps = spec
+            .upfront
+            .filter(|u| u.val() != 0.0)
+            .map(|u| upfront_npv * T::from_f64(1e-4) / u);
+        Ok(DatedCdsEngineResult {
+            npv,
+            default_leg_npv,
+            coupon_leg_npv,
+            scheduled_premium_npv,
+            accrual_on_default_npv,
+            upfront_npv,
+            accrual_rebate_npv,
+            risky_annuity,
+            clean_annuity,
+            fair_spread,
+            fair_upfront,
+            coupon_leg_bps,
+            upfront_bps,
+        })
+    })
+}
+
 /// Mid-point CDS pricing engine (`QuantLib::MidPointCdsEngine` at `156c70ecb` `#3076`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MidPointCdsEngine {
@@ -874,59 +827,17 @@ impl MidPointCdsEngine {
         credit: &C,
         credit_clock: &DayCounter,
     ) -> Result<DatedCdsEngineResult<T>, CreditError> {
-        TapeScope::rollback_on_err(|| {
-            validate_pricing_spec(spec)?;
-            let settlement_date = discount.reference_date();
-            let (
-                npv,
-                default_leg_npv,
-                coupon_leg_npv,
-                scheduled_premium_npv,
-                accrual_on_default_npv,
-                upfront_npv,
-                accrual_rebate_npv,
-                risky_annuity,
-                clean_annuity,
-                fair_spread,
-                fair_upfront,
-                coupon_leg_bps,
-            ) = midpoint_core(
-                cds,
-                spec.evaluation_date,
-                settlement_date,
-                spec.side,
-                spec.notional,
-                spec.running_spread,
-                spec.upfront,
-                spec.recovery_rate,
-                spec.settles_accrual,
-                spec.pays_at_default_time,
-                self.include_settlement_date_flows,
-                self.include_todays_cash_flows,
-                |d| eval_discount_at(discount, discount_clock, d),
-                |d| eval_survival_at(credit, credit_clock, d),
-                |d1, d2| eval_default_prob_between(credit, credit_clock, d1, d2),
-            )?;
-            let upfront_bps = spec
-                .upfront
-                .filter(|u| u.val() != 0.0)
-                .map(|u| upfront_npv * T::from_f64(1e-4) / u);
-            Ok(DatedCdsEngineResult {
-                npv,
-                default_leg_npv,
-                coupon_leg_npv,
-                scheduled_premium_npv,
-                accrual_on_default_npv,
-                upfront_npv,
-                accrual_rebate_npv,
-                risky_annuity,
-                clean_annuity,
-                fair_spread,
-                fair_upfront,
-                coupon_leg_bps,
-                upfront_bps,
-            })
-        })
+        price_discrete_cds(
+            cds,
+            spec,
+            discount,
+            discount_clock,
+            credit,
+            credit_clock,
+            None,
+            self.include_settlement_date_flows,
+            self.include_todays_cash_flows,
+        )
     }
 }
 
@@ -970,60 +881,17 @@ impl IntegralCdsEngine {
         credit: &C,
         credit_clock: &DayCounter,
     ) -> Result<DatedCdsEngineResult<T>, CreditError> {
-        TapeScope::rollback_on_err(|| {
-            validate_pricing_spec(spec)?;
-            let settlement_date = discount.reference_date();
-            let (
-                npv,
-                default_leg_npv,
-                coupon_leg_npv,
-                scheduled_premium_npv,
-                accrual_on_default_npv,
-                upfront_npv,
-                accrual_rebate_npv,
-                risky_annuity,
-                clean_annuity,
-                fair_spread,
-                fair_upfront,
-                coupon_leg_bps,
-            ) = integral_core(
-                cds,
-                self.integration_step,
-                spec.evaluation_date,
-                settlement_date,
-                spec.side,
-                spec.notional,
-                spec.running_spread,
-                spec.upfront,
-                spec.recovery_rate,
-                spec.settles_accrual,
-                spec.pays_at_default_time,
-                self.include_settlement_date_flows,
-                self.include_todays_cash_flows,
-                |d| eval_discount_at(discount, discount_clock, d),
-                |d| eval_survival_at(credit, credit_clock, d),
-                |d1, d2| eval_default_prob_between(credit, credit_clock, d1, d2),
-            )?;
-            let upfront_bps = spec
-                .upfront
-                .filter(|u| u.val() != 0.0)
-                .map(|u| upfront_npv * T::from_f64(1e-4) / u);
-            Ok(DatedCdsEngineResult {
-                npv,
-                default_leg_npv,
-                coupon_leg_npv,
-                scheduled_premium_npv,
-                accrual_on_default_npv,
-                upfront_npv,
-                accrual_rebate_npv,
-                risky_annuity,
-                clean_annuity,
-                fair_spread,
-                fair_upfront,
-                coupon_leg_bps,
-                upfront_bps,
-            })
-        })
+        price_discrete_cds(
+            cds,
+            spec,
+            discount,
+            discount_clock,
+            credit,
+            credit_clock,
+            Some(self.integration_step),
+            self.include_settlement_date_flows,
+            self.include_todays_cash_flows,
+        )
     }
 }
 
@@ -1612,7 +1480,7 @@ fn isda_core<S: CdsScalar>(
         None
     };
 
-    let (_, _, _, _, _, _, _, _, _, fair_spread, fair_upfront, _) = finalize_cds_legs(
+    let (.., fair_spread, fair_upfront, _) = finalize_cds_legs(
         ProtectionSide::Buyer,
         notional,
         running_spread,
@@ -1646,7 +1514,7 @@ fn helper_implied_quote_scalar<S: CdsScalar>(
     pillar_times: &[f64],
     nodes: &[S],
     discount_knots: &[f64],
-    mut discount_date: impl FnMut(Date) -> Result<S, CreditError>,
+    discount_date: impl FnMut(Date) -> Result<S, CreditError>,
     mut discount_time: impl FnMut(f64) -> Result<S, CreditError>,
 ) -> Result<S, CreditError> {
     let include_today = quote_is_upfront.then_some(true);
@@ -1676,48 +1544,30 @@ fn helper_implied_quote_scalar<S: CdsScalar>(
         eval_default_prob_from_nodes(target, pillar_times, nodes, t1, t2)
     };
 
+    let discrete_quotes = |step| {
+        let (.., fair_spread, fair_upfront, _) = discrete_cds_core(
+            cds,
+            step,
+            evaluation_date,
+            settlement_date,
+            ProtectionSide::Buyer,
+            100.0,
+            running_spread,
+            upfront,
+            recovery_rate,
+            settles_accrual,
+            pays_at_default_time,
+            None,
+            include_today,
+            discount_date,
+            surv_at,
+            def_prob,
+        )?;
+        Ok((fair_spread, fair_upfront))
+    };
     let (fair_spread, fair_upfront) = match engine {
-        CdsBootstrapEngine::MidPoint => {
-            let (_, _, _, _, _, _, _, _, _, fs, fu, _) = midpoint_core(
-                cds,
-                evaluation_date,
-                settlement_date,
-                ProtectionSide::Buyer,
-                100.0,
-                running_spread,
-                upfront,
-                recovery_rate,
-                settles_accrual,
-                pays_at_default_time,
-                None,
-                include_today,
-                &mut discount_date,
-                surv_at,
-                def_prob,
-            )?;
-            (fs, fu)
-        }
-        CdsBootstrapEngine::Integral { step } => {
-            let (_, _, _, _, _, _, _, _, _, fs, fu, _) = integral_core(
-                cds,
-                step,
-                evaluation_date,
-                settlement_date,
-                ProtectionSide::Buyer,
-                100.0,
-                running_spread,
-                upfront,
-                recovery_rate,
-                settles_accrual,
-                pays_at_default_time,
-                None,
-                include_today,
-                &mut discount_date,
-                surv_at,
-                def_prob,
-            )?;
-            (fs, fu)
-        }
+        CdsBootstrapEngine::MidPoint => discrete_quotes(None),
+        CdsBootstrapEngine::Integral { step } => discrete_quotes(Some(step)),
         CdsBootstrapEngine::Isda => {
             if !matches!(
                 target,
@@ -1742,9 +1592,9 @@ fn helper_implied_quote_scalar<S: CdsScalar>(
                 pillar_times,
                 &mut discount_time,
                 |t| eval_survival_from_nodes(target, pillar_times, nodes, t),
-            )?
+            )
         }
-    };
+    }?;
 
     if quote_is_upfront {
         fair_upfront.ok_or(CreditError::InvalidInput)

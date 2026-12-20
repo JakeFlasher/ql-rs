@@ -53,6 +53,9 @@ macro_rules! impl_forwarding_yield_term_structure {
     ($c:ident; $($ty:ty),+ $(,)?) => {
         $(
             impl<T: Real, $c: YieldTermStructure<T> + ?Sized> YieldTermStructure<T> for $ty {
+                fn as_discount_curve(&self) -> Option<&crate::DiscountCurve<T>> {
+                    (**self).as_discount_curve()
+                }
                 fn reference_date(&self) -> Date {
                     (**self).reference_date()
                 }
@@ -2136,19 +2139,7 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
     where
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
-        let guard = TapeScope::guard();
-        let vars: Vec<_> = self
-            .spreads
-            .iter()
-            .map(|&s| TapeScope::with_active(|t| t.input(s)))
-            .collect();
-        let out = pricer(&vars);
-        let adj = TapeScope::gradient_from(out);
-        let g_s: Vec<f64> = vars.iter().map(|v| adj.gradient(*v)).collect();
-        let val = out.val;
-        if let Some(mut tape) = guard.stop() {
-            tape.clear();
-        }
+        let (val, g_s) = TapeScope::value_and_gradient(&self.spreads, pricer);
         (val, self.sensitivity.vjp(&g_s))
     }
 
@@ -2157,19 +2148,7 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
         F: Fn(&[TapeVar<f64>]) -> TapeVar<f64>,
     {
         let ift = SpreadEquilibratedIft::try_from_system(self, false)?;
-        let guard = TapeScope::guard();
-        let vars: Vec<_> = self
-            .spreads
-            .iter()
-            .map(|&s| TapeScope::with_active(|t| t.input(s)))
-            .collect();
-        let out = pricer(&vars);
-        let adj = TapeScope::gradient_from(out);
-        let g_s: Vec<f64> = vars.iter().map(|v| adj.gradient(*v)).collect();
-        let val = out.val;
-        if let Some(mut tape) = guard.stop() {
-            tape.clear();
-        }
+        let (val, g_s) = TapeScope::value_and_gradient(&self.spreads, pricer);
         if !val.is_finite() || g_s.iter().any(|x| !x.is_finite()) {
             return Err(BootstrapError::Solver(
                 "non-finite holding value or spread gradient".into(),
@@ -2199,11 +2178,8 @@ impl<C: YieldTermStructure<f64>> CalibratedSpreadCurveSystem<C> {
     {
         let ift = SpreadEquilibratedIft::try_from_system(self, true)?;
         let guard = TapeScope::guard_with_hessian();
-        let vars: Vec<_> = self
-            .spreads
-            .iter()
-            .map(|&s| TapeScope::with_active(|t| t.input(s)))
-            .collect();
+        let vars: Vec<_> =
+            TapeScope::with_active(|t| self.spreads.iter().map(|&v| t.input(v)).collect());
         let out = pricer(&vars);
         let mut tape = guard.stop().expect("active Hessian tape");
         let (val, g_s, h_ss) = tape.value_grad_and_hessian(&out, &vars);

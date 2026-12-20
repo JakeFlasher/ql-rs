@@ -3,7 +3,9 @@
 
 use super::CrossAssetError;
 use crate::HwBondCashflow;
-use crate::hull_white::forward_bond_option::price_gaussian_coupon_bond_option_core;
+use crate::hull_white::{
+    forward_bond_option::price_gaussian_coupon_bond_option_core, zcb_option_from_factors,
+};
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
 use ql_math::ou_moments::decay_ratio;
@@ -632,38 +634,6 @@ impl<T: Real> IrLgm1fParametrization<T> {
             fixed_rate,
             is_payer,
         )
-    }
-}
-
-pub(crate) fn zcb_option_from_factors<T: Real>(
-    pe: T,
-    pm: T,
-    strike: T,
-    sigma_p: T,
-    is_call: bool,
-) -> T {
-    if sigma_p.val() <= 0.0 {
-        let intrinsic = if is_call {
-            pm - strike * pe
-        } else {
-            strike * pe - pm
-        };
-        if intrinsic.val() != 0.0 {
-            return intrinsic.max_val(T::zero());
-        }
-        let kink = (T::one() + intrinsic).powf(f64::NAN) - T::one();
-        if sigma_p.val() == 0.0 {
-            return pm * (sigma_p - sigma_p * sigma_p * sigma_p / 24.0)
-                / std::f64::consts::TAU.sqrt()
-                + kink;
-        }
-        return kink;
-    }
-    let h = ((pm / (pe * strike)).ln() + T::from_f64(0.5) * sigma_p * sigma_p) / sigma_p;
-    if is_call {
-        pm * h.norm_cdf() - strike * pe * (h - sigma_p).norm_cdf()
-    } else {
-        strike * pe * (-h + sigma_p).norm_cdf() - pm * (-h).norm_cdf()
     }
 }
 

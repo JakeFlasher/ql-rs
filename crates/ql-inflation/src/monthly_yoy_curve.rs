@@ -7,7 +7,7 @@ use crate::{
     DatedCpiError, DatedMultiplicativeSeasonality, DatedSeasonalityError, DatedYoyError,
     DatedYoySwapError, SeasonalityMode, cpi_month_start,
 };
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_math::{Interpolator1D, LinearInterpolator};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
@@ -140,30 +140,32 @@ impl<T: Real> MonthlyYoyCurve<T> {
     }
     /// Dates within one fixing month are aliases, not daily interpolated rates.
     pub fn monthly_rate(&self, date: Date) -> Result<T, MonthlyYoyCurveError> {
-        let m = cpi_month_start(date)?;
-        if m < self.terms.base_month
-            || self.terms.extrapolation == MonthlyYoyExtrapolation::Reject
-                && m > *self.dates.last().unwrap()
-        {
-            return Err(MonthlyYoyCurveError::OutOfRange);
-        }
-        let t = self
-            .terms
-            .clock
-            .year_fraction(self.terms.reference_date, m, None, None);
-        if !t.is_finite() {
-            return Err(MonthlyYoyCurveError::InvalidCurve);
-        }
-        let raw = self.rates.eval(T::from_f64(t));
-        if !raw.all_lanes_finite() || raw.val() <= -1. {
-            return Err(MonthlyYoyCurveError::InvalidCurve);
-        }
-        let r = match &self.seasonality {
-            None => raw,
-            Some(s) => s.correct_yoy_rate(raw, self.terms.base_month, m)?,
-        };
-        (r.all_lanes_finite() && r.val() > -1.)
-            .then_some(r)
-            .ok_or(MonthlyYoyCurveError::InvalidCurve)
+        TapeScope::rollback_on_err(|| {
+            let m = cpi_month_start(date)?;
+            if m < self.terms.base_month
+                || self.terms.extrapolation == MonthlyYoyExtrapolation::Reject
+                    && m > *self.dates.last().unwrap()
+            {
+                return Err(MonthlyYoyCurveError::OutOfRange);
+            }
+            let t = self
+                .terms
+                .clock
+                .year_fraction(self.terms.reference_date, m, None, None);
+            if !t.is_finite() {
+                return Err(MonthlyYoyCurveError::InvalidCurve);
+            }
+            let raw = self.rates.eval(T::from_f64(t));
+            if !raw.all_lanes_finite() || raw.val() <= -1. {
+                return Err(MonthlyYoyCurveError::InvalidCurve);
+            }
+            let r = match &self.seasonality {
+                None => raw,
+                Some(s) => s.correct_yoy_rate(raw, self.terms.base_month, m)?,
+            };
+            (r.all_lanes_finite() && r.val() > -1.)
+                .then_some(r)
+                .ok_or(MonthlyYoyCurveError::InvalidCurve)
+        })
     }
 }

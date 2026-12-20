@@ -691,6 +691,289 @@ fn kirk_and_bjerksund_stensland_and_dated_spread_strips_match_quantlib_156c70ecb
 }
 
 #[test]
+fn almost_matching_volatilities_retain_the_atm_spread_and_vega() {
+    type D = Dual2<1>;
+    let f = D::from_value(100.0);
+    let v2 = D::variable(1.0 + 1e-8, 0);
+    let sd = v2.val - 1.0;
+    for opt in [OptionType::Call, OptionType::Put] {
+        let normal = bachelier_spread_option(
+            f,
+            f,
+            D::zero(),
+            D::one(),
+            v2,
+            D::one(),
+            D::one(),
+            1.,
+            1.,
+            opt,
+        )
+        .unwrap();
+        assert_close(normal.val, sd * 0.0_f64.norm_pdf(), 1e-20, "normal spread");
+        assert_close(normal.d1[0], 0.0_f64.norm_pdf(), 1e-13, "normal vega");
+        assert_close(normal.d2[0][0], 0.0, 1e-13, "normal volga");
+        for price in [
+            kirk_spread_option_dated::<D>,
+            bjerksund_stensland_spread_option::<D>,
+        ] {
+            let pv = price(
+                f,
+                f,
+                D::zero(),
+                D::one(),
+                v2,
+                D::one(),
+                D::one(),
+                1.,
+                1.,
+                opt,
+            )
+            .unwrap();
+            let vega = 100.0 * (0.5 * sd).norm_pdf();
+            assert_close(pv.val, sd * vega, 1e-18, "exchange option");
+            assert_close(pv.d1[0], vega, 1e-12, "exchange vega");
+            assert_close(pv.d2[0][0], -sd * vega / 4.0, 1e-13, "exchange volga");
+        }
+    }
+}
+
+#[test]
+fn dated_spread_checks_correlations_and_preserves_a_complete_hedge() {
+    type D = Dual2<1>;
+    let today = Date::EPOCH;
+    let expiry = today.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let idx = EnergyIndex::new(
+        "WTI",
+        "USD",
+        EnergyUnit::Barrel,
+        EnergyPriceDomain::StrictlyPositive,
+    )
+    .unwrap();
+    let bbl = StandardCommodityUnit::Native(EnergyUnit::Barrel);
+    let fwd = DatedCommodityPrices::new(
+        idx.clone(),
+        vec![expiry],
+        vec![D::variable(100.0, 0)],
+        EnergyExtrapolation::Flat,
+    )
+    .unwrap();
+    let disc = FlatForwardCurve::new(today, D::zero());
+    let legs = [0.04, 0.96, -1.0].map(|signed_weight| DatedSpreadLegSpec {
+        index: idx.clone(),
+        signed_weight,
+        basis: None,
+        physical_bridge: CommodityPhysicalBridge::SameDimension,
+        price_fx: EnergyFxTiming::Valuation,
+    });
+    let mut strip = DatedEnergySpreadStripOption::new(
+        legs.to_vec(),
+        "USD",
+        CommodityPhysicalBridge::SameDimension,
+        EnergyFxTiming::Valuation,
+        vec![DatedSpreadStripPeriod {
+            delivery_date: expiry,
+            leg_fixing_dates: vec![expiry; 3],
+            payment_date: expiry,
+            quantity: 1.0,
+            quantity_unit: bbl,
+            strike: CommodityMoneyQuote::new(D::zero(), "USD", bbl).unwrap(),
+            option_type: OptionType::Call,
+        }],
+    )
+    .unwrap();
+    let price_vols =
+        |strip: &DatedEnergySpreadStripOption<D>, model, [r01, r02, r12]: [f64; 3], vols: &[D]| {
+            let markets = strip
+                .legs
+                .iter()
+                .map(|_| EnergyIndexMarket {
+                    history: None,
+                    forward: Some(&fwd),
+                    today: TodayFixing::Forecast,
+                })
+                .collect::<Vec<_>>();
+            strip
+                .price(
+                    today,
+                    "USD",
+                    &markets,
+                    "USD",
+                    &disc,
+                    &dc,
+                    SwapValuationDates::at(today),
+                    today,
+                    &dc,
+                    model,
+                    |i, _, _, _| Ok(vols[i]),
+                    |i, j, _, _| {
+                        Ok(D::from_value(match (i, j) {
+                            (0, 1) => r01,
+                            (0, 2) => r02,
+                            (1, 2) => r12,
+                            _ => unreachable!(),
+                        }))
+                    },
+                    |_| unreachable!(),
+                )
+                .map(|value| value.npv)
+        };
+    let price = |strip: &DatedEnergySpreadStripOption<D>, model, rhos| {
+        price_vols(strip, model, rhos, &[D::from_value(0.2); 3])
+    };
+    for model in [
+        EnergySpreadOptionModel::BjerksundStensland,
+        EnergySpreadOptionModel::Kirk,
+        EnergySpreadOptionModel::Bachelier,
+    ] {
+        assert_eq!(
+            price(&strip, model, [0.9, 0.9, -0.9]),
+            Err(EnergyError::InvalidTerms)
+        );
+        let hedge = price(&strip, model, [1.0; 3]).unwrap();
+        assert_eq!(hedge.val, 0.0);
+        assert_eq!(hedge.d1, [0.0]);
+        assert_eq!(hedge.d2, [[0.0]]);
+        // The first two legs coincide, reducing this to a zero-strike exchange option.
+        for rho in [-1.0, 1.0 - 1e-8] {
+            let pv = price(&strip, model, [1.0, rho, rho]).unwrap();
+            let sd = 0.2 * (2.0 * (1.0 - rho)).sqrt();
+            let (value, delta) = if model == EnergySpreadOptionModel::Bachelier {
+                (sd / std::f64::consts::TAU.sqrt(), 0.0)
+            } else {
+                let delta = 2.0 * (0.5 * sd).norm_cdf() - 1.0;
+                (100.0 * delta, delta)
+            };
+            assert_close(pv.val, value, 2e-10, "exchange option");
+            assert_close(pv.d1[0], delta, 2e-12, "exchange option delta");
+            assert_close(pv.d2[0][0], 0.0, 1e-12, "exchange option gamma");
+        }
+    }
+
+    // At pairwise correlation -1/2, equal normal exposures sum to a constant.
+    let mut atm = strip.periods()[0].clone();
+    atm.strike.amount = D::from_value(300.0);
+    let mut leg = legs[0].clone();
+    leg.signed_weight = 1.0;
+    let balanced = DatedEnergySpreadStripOption::new(
+        vec![leg; 3],
+        "USD",
+        strip.strike_bridge,
+        strip.strike_fx,
+        vec![atm],
+    )
+    .unwrap();
+    let hedge = price_vols(
+        &balanced,
+        EnergySpreadOptionModel::Bachelier,
+        [-0.5; 3],
+        &[D::from_value(0.97); 3],
+    )
+    .unwrap();
+    assert_eq!(hedge.val, 0.0);
+
+    // Two co-moving positive legs give exactly one Black call.
+    let mut period = strip.periods()[0].clone();
+    period.leg_fixing_dates.pop();
+    period.strike.amount = D::from_value(100.0);
+    let basket = DatedEnergySpreadStripOption::new(
+        legs[..2].to_vec(),
+        "USD",
+        strip.strike_bridge,
+        strip.strike_fx,
+        vec![period],
+    )
+    .unwrap();
+    let pv = price(&basket, EnergySpreadOptionModel::Kirk, [1.0; 3]).unwrap();
+    assert_close(
+        pv.val,
+        100.0 * (2.0 * 0.1_f64.norm_cdf() - 1.0),
+        1e-12,
+        "one basket",
+    );
+    assert_close(pv.d1[0], 0.1_f64.norm_cdf(), 1e-12, "one basket delta");
+
+    // A tiny volatile leg can dominate the second moment in either input order.
+    let mut asym = basket.clone();
+    for weight in [1e-10, 1e-12] {
+        let high = D::variable(7.0, 0);
+        let low = D::from_value(0.2);
+        let var = ((high * high).exp_m1() * weight * weight + (low * low).exp_m1())
+            / (1.0 + weight).powi(2);
+        let f = D::variable(100.0, 0) * (1.0 + weight);
+        let reference = ql_vol::black76_undiscounted(
+            f,
+            D::from_value(100.0),
+            var.ln_1p().sqrt(),
+            D::one(),
+            true,
+        );
+        for (weights, vols) in [([weight, 1.0], [high, low]), ([1.0, weight], [low, high])] {
+            for (leg, w) in asym.legs.iter_mut().zip(weights) {
+                leg.signed_weight = w;
+            }
+            let pv = price_vols(&asym, EnergySpreadOptionModel::Kirk, [0.0; 3], &vols).unwrap();
+            assert_close(pv.val, reference.val, 1e-11, "basket");
+            assert_close(pv.d1[0], reference.d1[0], 1e-10, "basket gradient");
+            assert_close(pv.d2[0][0], reference.d2[0][0], 1e-9, "basket Hessian");
+        }
+    }
+    // A zero volatility can still carry sensitivity through covariance with a live leg.
+    let two_leg = |strike| {
+        let mut period = strip.periods()[0].clone();
+        period.leg_fixing_dates.pop();
+        period.strike.amount = D::from_value(strike);
+        let mut positive = legs[0].clone();
+        positive.signed_weight = 1.0;
+        DatedEnergySpreadStripOption::new(
+            vec![positive, legs[2].clone()],
+            "USD",
+            strip.strike_bridge,
+            strip.strike_fx,
+            vec![period],
+        )
+        .unwrap()
+    };
+    let pv = price_vols(
+        &two_leg(0.0),
+        EnergySpreadOptionModel::Bachelier,
+        [0.5; 3],
+        &[D::variable(0.0, 0), D::from_value(0.2)],
+    )
+    .unwrap();
+    assert_close(
+        pv.d1[0],
+        -0.5 * 0.0_f64.norm_pdf(),
+        1e-12,
+        "zero-volatility vega",
+    );
+
+    // A deterministic lognormal leg reduces to a one-asset option even when differentiated.
+    let shifted = two_leg(50.0);
+    for model in [
+        EnergySpreadOptionModel::Kirk,
+        EnergySpreadOptionModel::BjerksundStensland,
+    ] {
+        let price_at = |vol| {
+            price_vols(&shifted, model, [0.5; 3], &[vol, D::from_value(0.6)])
+                .unwrap()
+                .val
+        };
+        assert_eq!(price_at(D::variable(0.0, 0)), price_at(D::zero()));
+    }
+
+    // The leg list is public, but each period retains its original fixing dates.
+    for len in [2, 4] {
+        strip.legs.resize(len, legs[0].clone());
+        assert_eq!(
+            price(&strip, EnergySpreadOptionModel::Kirk, [1.0; 3]),
+            Err(EnergyError::InvalidTerms)
+        );
+    }
+}
+
+#[test]
 fn dated_energy_apo_matches_quantlib_turnbull_wakeman_and_lifecycle_ad() {
     let today = Date::from_ymd(2026, 5, 15).unwrap();
     let dc = DayCounter::Act365Fixed;
@@ -1159,13 +1442,27 @@ fn dated_energy_apo_matches_quantlib_turnbull_wakeman_and_lifecycle_ad() {
     );
     assert_eq!(bad, Err(EnergyError::InvalidTerms));
     assert_eq!(TapeScope::with_active(|t| t.ops.len()), ops_before);
+    let overflow = bjerksund_stensland_spread_option(
+        v,
+        TapeVar::one(),
+        TapeVar::zero(),
+        TapeVar::zero(),
+        TapeVar::zero(),
+        TapeVar::zero(),
+        TapeVar::from_f64(f64::MAX),
+        1.0,
+        1.0,
+        OptionType::Call,
+    );
+    assert_eq!(overflow, Err(EnergyError::InvalidValue));
+    assert_eq!(TapeScope::with_active(|t| t.ops.len()), ops_before);
     let mut stopped = guard.stop().expect("tape");
     stopped.clear();
     drop(stopped);
 }
 
 #[test]
-fn red_team_heat_rate_subdims_small_vol_apo_hessian_psd_and_swap_rollback() {
+fn red_team_heat_rate_subdims_small_vol_apo_hessian_and_swap_rollback() {
     let mwh = StandardCommodityUnit::Native(EnergyUnit::MegawattHour);
     let kwh = StandardCommodityUnit::Native(EnergyUnit::KilowattHour);
     let bbl = StandardCommodityUnit::Native(EnergyUnit::Barrel);
@@ -1375,101 +1672,7 @@ fn red_team_heat_rate_subdims_small_vol_apo_hessian_psd_and_swap_rollback() {
         }
     }
 
-    // 3. 3-leg DatedEnergySpreadStripOption rejects non-PSD correlation triple + rolls back tape!
-    let c1 = DatedCommodityPrices::new(
-        idx.clone(),
-        vec![today, d2],
-        vec![90.0, 92.0],
-        EnergyExtrapolation::Flat,
-    )
-    .unwrap();
-    let disc = FlatForwardCurve::new(today, 0.03);
-    let strip3 = DatedEnergySpreadStripOption::new(
-        vec![
-            DatedSpreadLegSpec {
-                index: idx.clone(),
-                signed_weight: 0.6,
-                basis: None,
-                physical_bridge: CommodityPhysicalBridge::SameDimension,
-                price_fx: EnergyFxTiming::Valuation,
-            },
-            DatedSpreadLegSpec {
-                index: idx.clone(),
-                signed_weight: 0.4,
-                basis: None,
-                physical_bridge: CommodityPhysicalBridge::SameDimension,
-                price_fx: EnergyFxTiming::Valuation,
-            },
-            DatedSpreadLegSpec {
-                index: idx.clone(),
-                signed_weight: -1.0,
-                basis: None,
-                physical_bridge: CommodityPhysicalBridge::SameDimension,
-                price_fx: EnergyFxTiming::Valuation,
-            },
-        ],
-        "USD",
-        CommodityPhysicalBridge::SameDimension,
-        EnergyFxTiming::Valuation,
-        vec![DatedSpreadStripPeriod {
-            delivery_date: d2,
-            leg_fixing_dates: vec![d2, d2, d2],
-            payment_date: d3,
-            quantity: 100.0,
-            quantity_unit: bbl,
-            strike: CommodityMoneyQuote::new(1.0, "USD", bbl).unwrap(),
-            option_type: OptionType::Call,
-        }],
-    )
-    .unwrap();
-    let mkts = [
-        EnergyIndexMarket {
-            history: None,
-            forward: Some(&c1),
-            today: TodayFixing::Forecast,
-        },
-        EnergyIndexMarket {
-            history: None,
-            forward: Some(&c1),
-            today: TodayFixing::Forecast,
-        },
-        EnergyIndexMarket {
-            history: None,
-            forward: Some(&c1),
-            today: TodayFixing::Forecast,
-        },
-    ];
-    for model in [
-        EnergySpreadOptionModel::BjerksundStensland,
-        EnergySpreadOptionModel::Kirk,
-        EnergySpreadOptionModel::Bachelier,
-    ] {
-        // det = 1 + 2*(0.9)*(0.9)*(-0.9) - 3*(0.81) = -2.888 < -1e-12
-        let res = strip3.price(
-            today,
-            "USD",
-            &mkts,
-            "USD",
-            &disc,
-            &dc,
-            val_dates,
-            today,
-            &dc,
-            model,
-            |_, _, _, _| Ok(0.25),
-            |i, j, _, _| {
-                Ok(match (i.min(j), i.max(j)) {
-                    (0, 1) | (0, 2) => 0.90,
-                    (1, 2) => -0.90,
-                    _ => 1.0,
-                })
-            },
-            |_| Ok(1.0),
-        );
-        assert_eq!(res, Err(EnergyError::InvalidTerms));
-    }
-
-    // 4. DatedEnergySwap::price rolls back ArenaTape on mid-evaluation error!
+    // 3. DatedEnergySwap rolls back the tape on a mid-evaluation error.
     let guard = TapeScope::guard_with_capacity(512);
     let px_tv = TapeScope::with_active(|t| t.input(80.0));
     let crv_tv = DatedCommodityPrices::new(

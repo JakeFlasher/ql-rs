@@ -263,6 +263,87 @@ fn stripped_ibor_and_cms_legs_and_sticky_ratchet_payoffs_match_cpp_156c70ecb_ora
 }
 
 #[test]
+fn ratchet_mc_weights_each_draw_and_estimates_error_from_independent_pairs() {
+    let origin = ymd(2024, 6, 14);
+    let fix = ymd(2024, 12, 14);
+    let pay = ymd(2025, 6, 14);
+    let dc = DayCounter::Act365Fixed;
+    let ibor = clean_ibor_6m();
+    let history = IndexFixings::empty(&ibor);
+    let constant = Dual::<1>::from_value;
+    let curve = FlatForwardCurve::new(origin, constant(0.03));
+    let market = IndexMarket {
+        as_of: origin,
+        history: &history,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &dc,
+    };
+    let coupon =
+        IborCoupon::resolve(ibor, fix, pay, pay, dc.clone(), None, Default::default()).unwrap();
+    let tau = coupon.accrual_fraction();
+    let payoff =
+        DoubleStickyRatchetPayoff::ratchet(constant(1.), constant(1.), constant(0.), constant(0.))
+            .unwrap();
+    let leg = DatedStickyRatchetLeg::new(
+        vec![DatedStickyRatchetPeriod {
+            coupon,
+            notional: 1000.,
+            payoff,
+        }],
+        StickyRatchetInitialReset::Rate(Dual::variable(0.03, 0)),
+        StickyRatchetSecondState::SameAsFirst,
+    )
+    .unwrap();
+    let t = dc.year_fraction(origin, fix, None, None);
+    let maturity = dc.year_fraction(origin, pay, None, None);
+    let model = DatedGsrModel::new(
+        origin,
+        dc.clone(),
+        vec![],
+        vec![constant(0.02)],
+        vec![constant(0.)],
+        maturity,
+    )
+    .unwrap();
+    let price = |n| {
+        leg.price_gsr_mc(
+            &model,
+            &market,
+            &curve,
+            &dc,
+            SwapValuationDates::at(origin),
+            n,
+            42,
+        )
+        .unwrap()
+    };
+
+    // At zero reversion under the payment-date measure, 1 + tau * F is lognormal.
+    let vol = 0.02 * t.sqrt() * tau;
+    let scale = 1000. * tau * (-0.03 * maturity).exp();
+    let rng = ql_math::PhiloxRng::new(42);
+    let draws: [f64; 5] = std::array::from_fn(|i| {
+        let z = rng.normal4((i / 2) as u64, 0)[0] * if i % 2 == 0 { 1. } else { -1. };
+        (0.03 * tau - 0.5 * vol * vol + vol * z).exp_m1() / tau
+    });
+    let pv = draws.map(|f| f.max(0.03) * scale);
+    let pair_variance = ((pv[0] + pv[1] - pv[2] - pv[3]) / 2.).powi(2) / 2.;
+    let half_diff_sq = ((pv[0] - pv[1]).powi(2) + (pv[2] - pv[3]).powi(2)) / 8.;
+    for (n, expected_se) in [
+        (5, (9. * pair_variance + half_diff_sq).sqrt() / 5.),
+        (4, (pair_variance / 2.).sqrt()),
+        (2, 0.),
+    ] {
+        let (value, se) = price(n);
+        let floors = draws[..n].iter().filter(|&&f| f < 0.03).count();
+        near(value.val, pv[..n].iter().sum::<f64>() / n as f64, 2e-12);
+        near(value.d[0], floors as f64 * scale / n as f64, 2e-12);
+        near(se, expected_se, 2e-12);
+    }
+}
+
+#[test]
 fn dated_sticky_ratchet_leg_mc_tree_lsmc_and_ad_sensitivities() {
     let ref_date = ymd(2024, 6, 14);
     let dc = DayCounter::Act365Fixed;

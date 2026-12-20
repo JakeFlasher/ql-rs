@@ -18,6 +18,219 @@ fn qmc_sobol_bridge_and_simd_gbm_match_black_scholes() {
 }
 
 #[test]
+fn gbm_partial_batches_weight_each_requested_path_once() {
+    let rng = PhiloxRng::new(42);
+    for n in 1..=33 {
+        let sim = GbmSoaSimulator::new(100.0, 0.2, 0.03, 0.01, 1.0, n, 1, rng.seed);
+        let (price, se) = sim.price_european(100.0, true);
+        let mut payoffs = Vec::new();
+        for i in 0..n {
+            let lane = i % 8;
+            let z = rng.normal4((2 * (i / 16) + lane / 4) as u64, 0)[lane % 4];
+            let signed = if i % 16 < 8 { z } else { -z };
+            payoffs.push(100.0 * (0.2 * signed).exp_m1().max(0.0) * (-0.03_f64).exp());
+        }
+        let mean = payoffs.iter().sum::<f64>() / n as f64;
+        // Independent clusters are complete pairs and any single lanes at the tail.
+        let mut ss = 0.0;
+        for batch in payoffs.chunks(16) {
+            for lane in 0..batch.len().min(8) {
+                let mut delta = batch[lane] - mean;
+                if let Some(negative) = batch.get(lane + 8) {
+                    delta += negative - mean;
+                }
+                ss += delta * delta;
+            }
+        }
+        assert!((price - mean).abs() < 1e-9, "n={n}: {price} vs {mean}");
+        assert!((se - ss.sqrt() / n as f64).abs() < 1e-9, "SE at n={n}");
+    }
+}
+
+#[test]
+fn gbm_dispersion_is_invariant_to_cash_units() {
+    for n in [1, 7, 9, 16, 17, 25, 257] {
+        let price = |s, vol| {
+            GbmSoaSimulator::new(s, vol, 0.03, 0.01, 1.0, n, 1, 42).price_european(s * 0.5, true)
+        };
+        let (pv, se) = price(1.0, 0.2);
+        for s in [100.0, 1e200, 1e-200] {
+            assert_eq!(price(s, 0.0).1, 0.0, "deterministic SE n={n}, s={s}");
+            let (scaled_pv, scaled_se) = price(s, 0.2);
+            assert!((scaled_pv / s - pv).abs() < 1e-12);
+            assert!((scaled_se / s - se).abs() < 1e-12, "SE n={n}, s={s}");
+        }
+    }
+}
+
+fn one_step_call() -> (AmcEngine, ExerciseBoundaryPolicy) {
+    let amc = AmcEngine {
+        n_calibration_paths: 4,
+        n_valuation_paths: 3,
+        n_steps: 1,
+        basis_degree: 0,
+        seed: 42,
+    };
+    let policy = ExerciseBoundaryPolicy {
+        coeffs: Vec::new(),
+        spot_scale: 1.0,
+        in_sample_continuation: f64::INFINITY,
+        is_call: true,
+    };
+    (amc, policy)
+}
+
+#[test]
+fn policy_and_qe_population_errors_are_stable_across_cash_units() {
+    let (amc, policy) = one_step_call();
+    let p = HestonParams {
+        v0: 0.04,
+        kappa: 1.0,
+        theta: 0.04,
+        sigma_v: 0.0,
+        rho: 0.0,
+    };
+    let call = |z: f64| ((-0.02 + 0.2 * z).exp() - 0.9).max(0.0);
+    let paths =
+        std::array::from_fn(|i| call(PhiloxRng::new(amc.seed + 1_000_000).normal4(i as u64, 1)[0]));
+    let pairs = std::array::from_fn(|i| {
+        let z = PhiloxRng::new(amc.seed).normal4(i as u64, 0)[0];
+        0.5 * (call(z) + call(-z))
+    });
+    let check = |samples: [f64; 3], (pv, se): (f64, f64), unit: f64| {
+        let mean = samples.iter().sum::<f64>() / 3.0;
+        let expected = samples
+            .iter()
+            .map(|x| (x - mean).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            / 3.0;
+        assert!((pv / unit - mean).abs() < 1e-12);
+        assert!((se / unit - expected).abs() < 1e-12);
+    };
+    for s in [1.0, 1e200, 1e-200] {
+        let qe = HestonQeSimulator::new(p, s, 0.0, 0.0, 1.0, 3, 1, amc.seed);
+        check(pairs, qe.price_european(s * 0.9, true), s);
+        check(
+            paths,
+            amc.price_with_policy(&policy, s * 0.9, s, 0.2, 0.0, 1.0, true),
+            s,
+        );
+    }
+}
+
+#[test]
+fn representable_prices_and_derivatives_survive_overflowing_cash_totals() {
+    let (amc, policy) = one_step_call();
+    let flat = HestonParams {
+        v0: 0.0,
+        theta: 0.0,
+        kappa: 1.0,
+        sigma_v: 0.0,
+        rho: 0.0,
+    };
+    let s = 1e308;
+    let qe = HestonQeSimulator::new(flat, s, 0.0, 0.0, 1.0, 2, 1, amc.seed);
+    let gbm = GbmSoaSimulator::new(s, 0.0, 0.0, 0.0, 1.0, 2, 1, amc.seed);
+    assert_eq!(qe.price_european(0., true), (s.ln().exp(), 0.));
+    assert_eq!(gbm.price_european_qmc(0., true), s.ln().exp());
+    let asian = price_asian_arithmetic_rqmc(s, 0., 0., 0., 0., &[0.5, 1.], 1., true, 2, 2, 42);
+    assert_eq!(asian, (s.ln().exp(), 0.));
+    let (price, delta, vega, rho, _) = mc_gbm_pathwise_tape(s, 0., 0., 0., 0., 1., 4, 42);
+    assert_eq!((price, delta, vega, rho), (s, 1., 0., 0.));
+    assert_eq!(
+        amc.price_with_policy(&policy, 0., s, 0., 0., 1., true),
+        (s, 0.)
+    );
+    let calibrated = amc.calibrate_policy(1., s, 0., 0., 1., true);
+    assert_eq!(calibrated.in_sample_continuation, s);
+    let c = ql_ad::Dual::<1>::from_value;
+    let spot = ql_ad::Dual::variable(s, 0);
+    let ad = amc.price_with_policy_ad(&policy, spot, c(0.), c(0.), c(0.), c(0.), c(1.));
+    let bounds = amc.andersen_broadie_primal_dual_bounds(
+        &policy,
+        spot,
+        c(0.),
+        c(0.),
+        c(0.),
+        c(0.),
+        c(1.),
+        true,
+        2,
+    );
+    for pv in [
+        ad,
+        bounds.lower_bound,
+        bounds.upper_bound,
+        bounds.point_estimate,
+    ] {
+        assert_eq!((pv.val, pv.d), (s, [1.]));
+    }
+    let single = AmcEngine {
+        n_valuation_paths: 1,
+        ..amc
+    };
+    let tiny = f64::from_bits(1);
+    let bounds =
+        single.andersen_broadie_primal_dual_bounds(&policy, tiny, 0., 0., 0., 0., 1., true, 2);
+    assert_eq!(bounds.lower_bound, tiny);
+}
+
+#[test]
+fn zero_strike_uses_the_constant_continuation_term() {
+    let (mut amc, mut policy) = one_step_call();
+    amc.n_steps = 2;
+    amc.basis_degree = 1;
+    policy.coeffs = vec![vec![], vec![50., 0.]];
+    let expected = 100. * (-0.05_f64).exp();
+    let pv = amc.price_with_policy_and_div(&policy, 0., 100., 0., 0., 0.1, 1., true);
+    assert!((pv.0 - expected).abs() < 1e-12);
+    assert_eq!(pv.1, 0.);
+    assert_eq!(
+        amc.price_with_policy_ad(&policy, 100., 0., 0., 0.1, 0., 1.),
+        pv.0
+    );
+}
+
+#[test]
+fn qmc_error_uses_scramble_means_without_squaring_cash() {
+    for scale in [1.0, 1e-200, 1e200, 1e308] {
+        let mut calls = 0;
+        let (mean, se) = rqmc_estimate_with_stderr(1, 2, 2, 7, |_| {
+            calls += 1;
+            if calls <= 2 { scale } else { 0.0 }
+        });
+        assert_eq!(calls, 4);
+        assert_eq!((mean, se), (0.5 * scale, 0.5 * scale));
+        assert_eq!(
+            rqmc_estimate_with_stderr(1, 2, 2, 7, |_| scale),
+            (scale, 0.)
+        );
+    }
+    let mut calls = 0;
+    let (price, se) = rqmc_estimate_with_stderr(1, 2, 3, 7, |_| {
+        calls += 1;
+        if calls == 1 { f64::NAN } else { 1.0 }
+    });
+    assert_eq!(calls, 6);
+    assert!(price.is_nan() && se.is_nan());
+}
+
+#[test]
+fn heston_qe_simulation_rejects_an_undefined_step_moment() {
+    let p = HestonParams {
+        v0: 0.01,
+        kappa: 0.5,
+        theta: 0.,
+        sigma_v: 0.5,
+        rho: 0.85,
+    };
+    let sim = HestonQeSimulator::new(p, 100., 0., 0., 10., 4, 1, 42);
+    let (price, se) = sim.price_european(0., true);
+    assert!(price.is_nan() && se.is_nan());
+}
+
+#[test]
 fn heston_qe_matches_cos_in_feller_violating_regime() {
     let p = HestonParams {
         v0: 0.04,
@@ -109,6 +322,17 @@ fn amc_policy_pays_at_maturity_when_not_exercised_early() {
     };
     let (value, _) = amc.price_with_policy(&policy, 90.0, 100.0, 0.0, 0.01, 1.0, true);
     assert!((value - (100.0 - 90.0 * (-0.01_f64).exp())).abs() < 1e-12);
+
+    let wrapped = AmcEngine {
+        seed: u64::MAX,
+        ..amc
+    };
+    let z = PhiloxRng::new(999_999).normal4(0, 1)[0];
+    let expected = (100.0 * (-0.01 + 0.2 * z).exp() - 90.0).max(0.0) * (-0.01_f64).exp();
+    let (price, _) = wrapped.price_with_policy(&policy, 90.0, 100.0, 0.2, 0.01, 1.0, true);
+    let ad = wrapped.price_with_policy_ad(&policy, 100.0, 90.0, 0.01, 0.0, 0.2, 1.0);
+    assert!((price - expected).abs() < 1e-12);
+    assert_eq!(price, ad);
 }
 
 #[test]
@@ -252,6 +476,80 @@ fn amc_t0_exercise_empty_coeffs_ad_parity_and_call_policy_flag() {
         "f64={p_f64} vs ad_div={p_ad_div}"
     );
     assert!((p_f64 - p_ad).abs() < 1e-12, "f64={p_f64} vs ad={p_ad}");
+}
+
+#[test]
+fn andersen_broadie_outer_path_weights_and_nested_streams() {
+    use ql_ad::Dual;
+
+    // At zero strike and zero rates the dual process telescopes to the
+    // running sum of conditional-mean deviations from the preceding spot.
+    let policy = ExerciseBoundaryPolicy {
+        coeffs: Vec::new(),
+        spot_scale: 100.0,
+        in_sample_continuation: f64::INFINITY,
+        is_call: true,
+    };
+    for (n_steps, n_paths, n_inner) in [
+        (1usize, 5usize, 2),
+        (1, 1, 2),
+        (2, 2, 3),
+        (4, 6, 3),
+        (1024, 4, 2),
+        (1025, 4, 2),
+    ] {
+        let amc = AmcEngine {
+            n_calibration_paths: 2,
+            n_valuation_paths: n_paths,
+            n_steps,
+            basis_degree: 0,
+            seed: 42,
+        };
+        let c = Dual::<1>::from_value;
+        let result = amc.andersen_broadie_primal_dual_bounds(
+            &policy,
+            Dual::variable(100.0, 0),
+            c(0.0),
+            c(0.0),
+            c(0.0),
+            c(0.2),
+            c(1.0),
+            true,
+            n_inner,
+        );
+        let outer = PhiloxRng::new(amc.seed + 2_000_000);
+        let inner = PhiloxRng::new(amc.seed ^ 0x9e37_79b9_7f4a_7c15);
+        let sigma = 0.2 / (n_steps as f64).sqrt();
+        let drift = -0.5 * sigma * sigma;
+        let mut lo = sample_moments::AntitheticStats::new(true);
+        let mut hi = sample_moments::AntitheticStats::new(true);
+        for p in 0..n_paths {
+            let sign = if p % 2 == 0 { 1.0 } else { -1.0 };
+            let (mut spot, mut dual, mut best) = (100.0, 100.0, 100.0_f64);
+            for k in 1..=n_steps {
+                let stream = (p * n_steps.max(1024) + k) as u64;
+                let z_inner = inner.normal4(stream, 0)[0];
+                let mut expected = (sigma * z_inner).cosh();
+                if n_inner == 3 {
+                    let tail = inner.normal4(stream, 1)[0];
+                    expected = (2.0 * expected + (sigma * tail).exp()) / 3.0;
+                }
+                dual += spot * (drift.exp() * expected - 1.0);
+                best = best.max(dual);
+                let z = outer.normal4((p / 2) as u64, (k - 1) as u32)[0];
+                spot *= (drift + sigma * z * sign).exp();
+            }
+            lo.push(spot).unwrap();
+            hi.push(best).unwrap();
+        }
+        let (lower, lower_se) = lo.finish().unwrap();
+        let (upper, upper_se) = hi.finish().unwrap();
+        assert!((result.lower_bound.val - lower).abs() < 1e-10);
+        assert!((result.lower_bound.d[0] - lower / 100.0).abs() < 1e-12);
+        assert!((result.upper_bound.val - upper.max(lower)).abs() < 1e-10);
+        assert!((result.lower_se - lower_se).abs() < 1e-10);
+        assert!((result.upper_se - upper_se).abs() < 1e-10);
+    }
 }
 
 #[test]

@@ -80,9 +80,10 @@ fn catalog_has_unique_ordered_registration() {
     let unique: std::collections::BTreeSet<_> = registry.iter().map(|f| *f as usize).collect();
     assert_eq!(unique.len(), registry.len());
 }
-fn check_catalog_smoke(index: usize) {
+
+fn check_catalog_smoke(index: usize, scale: usize) {
     let row = ql_benches::harness::with_config_override(0, 1, || {
-        ql_benches::benchmark_suite_registry()[index](1)
+        ql_benches::benchmark_suite_registry()[index](scale)
     });
     assert_eq!(
         row.id.split('_').next().unwrap().parse::<usize>().unwrap(),
@@ -102,7 +103,7 @@ macro_rules! catalog_smokes {
         #[test]
         $(#[cfg_attr(debug_assertions, ignore = $reason)])?
         fn $name() {
-            check_catalog_smoke($index);
+            check_catalog_smoke($index, 1);
         }
     };
     ($($name:ident => $index:expr $(=> $reason:literal)?),* $(,)?) => {
@@ -164,6 +165,11 @@ catalog_smokes! {
     catalog_suite_199 => 198, catalog_suite_200 => 199, catalog_suite_201 => 200, catalog_suite_202 => 201, catalog_suite_203 => 202,
     catalog_suite_204 => 203, catalog_suite_205 => 204, catalog_suite_206 => 205, catalog_suite_207 => 206, catalog_suite_208 => 207,
     catalog_suite_209 => 208, catalog_suite_210 => 209,
+}
+
+#[test]
+fn wide_suite_182_signature_stopping_greeks_match() {
+    check_catalog_smoke(181, 5);
 }
 
 fn run_legacy_ccb_parity(

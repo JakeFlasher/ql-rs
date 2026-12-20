@@ -1,7 +1,7 @@
 //! Dated term-IBOR coupons. Forecast deposits and contractual accruals have
 //! separate dates and clocks. A historical fixing is never shortened for a stub.
 use crate::OvernightMarket;
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::{RateIndex, RateIndexError, YieldTermStructure, forecast_log_growth};
 use ql_time::{BusinessDayConvention, Date, DayCounter, Period, TimeError};
 use std::sync::Arc;
@@ -357,25 +357,25 @@ impl IborCoupon {
         spread: T,
         timing: Option<IborTiming<T>>,
     ) -> Result<IborCouponValue<T>, IborCouponError> {
-        self.validate(market, notional, gearing, spread)?;
-        let (fixing, adjusted_fixing) = self.fixings(market, || timing)?;
-        let rate = gearing.mul_add(adjusted_fixing, spread);
-        let amount = rate * self.accrual * notional;
-        if !rate.all_lanes_finite() || !amount.all_lanes_finite() {
-            return Err(IborCouponError::InvalidValue);
-        }
-        Ok(IborCouponValue {
-            fixing,
-            adjusted_fixing,
-            rate,
-            amount,
+        TapeScope::rollback_on_err(|| {
+            self.validate(market, notional, gearing, spread)?;
+            let (fixing, adjusted_fixing) = self.fixings(market, || timing)?;
+            let rate = gearing.mul_add(adjusted_fixing, spread);
+            let amount = rate * self.accrual * notional;
+            if !rate.all_lanes_finite() || !amount.all_lanes_finite() {
+                return Err(IborCouponError::InvalidValue);
+            }
+            Ok(IborCouponValue {
+                fixing,
+                adjusted_fixing,
+                rate,
+                amount,
+            })
         })
     }
 
-    pub(crate) fn signed_accrual_fraction(
-        &self,
-        date: Date,
-    ) -> Result<Option<f64>, IborCouponError> {
+    /// Signed accrued coupon fraction, including ex-coupon treatment, without fixing lookup.
+    pub fn signed_accrual_fraction(&self, date: Date) -> Result<Option<f64>, IborCouponError> {
         crate::dated_swap_helper::ex_coupon_accrual_fraction(
             date,
             self.start,
@@ -407,15 +407,17 @@ impl IborCoupon {
         spread: T,
         timing: Option<IborTiming<T>>,
     ) -> Result<T, IborCouponError> {
-        self.validate(market, notional, gearing, spread)?;
-        let Some(fraction) = self.signed_accrual_fraction(date)? else {
-            return Ok(T::zero());
-        };
-        let (_, adjusted) = self.fixings(market, || timing)?;
-        let amount = gearing.mul_add(adjusted, spread) * fraction * notional;
-        if !amount.all_lanes_finite() {
-            return Err(IborCouponError::InvalidValue);
-        }
-        Ok(amount)
+        TapeScope::rollback_on_err(|| {
+            self.validate(market, notional, gearing, spread)?;
+            let Some(fraction) = self.signed_accrual_fraction(date)? else {
+                return Ok(T::zero());
+            };
+            let (_, adjusted) = self.fixings(market, || timing)?;
+            let amount = gearing.mul_add(adjusted, spread) * fraction * notional;
+            if !amount.all_lanes_finite() {
+                return Err(IborCouponError::InvalidValue);
+            }
+            Ok(amount)
+        })
     }
 }

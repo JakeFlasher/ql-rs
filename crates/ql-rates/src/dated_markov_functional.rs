@@ -6,14 +6,14 @@
 
 use crate::g2::decay_ratio;
 use crate::{
-    DatedBermudanSwaption, DatedSwapIndex, DatedSwapIndexMarket, DatedSwaptionSettlement,
-    SwapIndexError,
+    CashAnnuityModel, DatedBermudanSwaption, DatedSwapIndex, DatedSwapIndexMarket,
+    DatedSwaptionSettlement, SwapIndexError,
 };
 use nalgebra::{DMatrix, DVector};
 use ql_ad::{Real, try_ift_lift_1d};
 use ql_curves::{
-    CashflowDiscount, DatedCashflowError, RateIndex, RateIndexError, SwapValuationDates,
-    TodayFixing, YieldTermStructure,
+    CashflowDiscount, DatedCashflowError, FixedCouponPeriod, RateIndex, RateIndexError,
+    SwapValuationDates, TodayFixing, YieldTermStructure,
 };
 use ql_instruments::{
     DatedIborError, DatedIborSwap, IndexMarket, OvernightCoupon, OvernightCouponError, SwapType,
@@ -23,7 +23,7 @@ use ql_math::{
     MathError, brent_solve, erfc, inv_norm_cdf, probabilist_gauss_hermite, solve_tridiagonal,
     try_inv_norm_cdf_f64,
 };
-use ql_time::{Date, DayCounter, Period, TimeError};
+use ql_time::{Date, DayCounter, Frequency, Period, TimeError};
 use ql_vol::{
     AdSabrSmile, KahaleError, KahaleSmileConfig, KahaleSmileSection, OptionletError,
     OptionletModel, SmileSectionSlice, black76_undiscounted, sabr_z_over_chi,
@@ -68,6 +68,25 @@ pub enum MarkovFunctionalError {
     Kahale(#[from] KahaleError),
     #[error(transparent)]
     Math(#[from] MathError),
+}
+
+fn validate_strike<T: Real>(strike: T) -> Result<(), MarkovFunctionalError> {
+    strike
+        .all_lanes_finite()
+        .then_some(())
+        .ok_or(MarkovFunctionalError::InvalidInstrument)
+}
+
+fn checked_value<T: Real>(value: T) -> Result<T, MarkovFunctionalError> {
+    value
+        .all_lanes_finite()
+        .then_some(value)
+        .ok_or(MarkovFunctionalError::Numerical)
+}
+
+fn intrinsic<T: Real>(forward: T, strike: T, sign: f64) -> Result<T, MarkovFunctionalError> {
+    // Validate before the zero floor can mask a non-finite value or derivative.
+    Ok(checked_value((forward - strike) * sign)?.max_val(T::zero()))
 }
 
 /// Wing extrapolation rule for Gaussian state-grid payoff and deflated-annuity integrals
@@ -3375,10 +3394,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
             {
                 return Err(MarkovFunctionalError::InvalidClock);
             }
-            let v = self.deflated_zerobond_scalar_unchecked(t, big_t, y);
-            v.all_lanes_finite()
-                .then_some(v)
-                .ok_or(MarkovFunctionalError::Numerical)
+            checked_value(self.deflated_zerobond_scalar_unchecked(t, big_t, y))
         })
     }
 
@@ -3542,7 +3558,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
             )?;
             let zb_end =
                 self.zerobond_at_dates(market.forward, market.curve_clock, obs_date, end_date, y)?;
-            Ok((zb_val / zb_end - T::one()) / dcf)
+            checked_value((zb_val / zb_end - T::one()) / dcf)
         })
     }
 
@@ -3560,8 +3576,12 @@ impl<T: Real> DatedMarkovFunctional<T> {
                 return Err(MarkovFunctionalError::InvalidInstrument);
             };
             let last = resets.last().unwrap();
-            if last.observation.fixing_date < market.as_of {
-                let (plain, _) = coupon.value_with_status(market, 1.0, T::one(), T::zero())?;
+            // At the market date the coupon resolves published fixings and applies
+            // the contractual observation, lookback and lockout conventions.
+            if (obs_date == self.reference_date && obs_date == market.as_of)
+                || last.observation.fixing_date < market.as_of
+            {
+                let plain = coupon.value(market, 1.0, T::one(), T::zero())?;
                 return Ok(plain.effective_index_rate);
             }
             let shift = coupon.convention().observation_shift
@@ -3721,6 +3741,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
             if integration_points < 2 || !std_devs.is_finite() || std_devs <= 0.0 {
                 return Err(MarkovFunctionalError::InvalidSettings);
             }
+            validate_strike(strike)?;
             if expiry < self.reference_date || value_date < expiry || maturity < value_date {
                 return Err(MarkovFunctionalError::InvalidClock);
             }
@@ -3756,7 +3777,9 @@ impl<T: Real> DatedMarkovFunctional<T> {
                     )
                 };
                 let fwd_df = zb_mat / zb_val;
-                p.push(((fwd_df - strike) * sign).max_val(T::zero()) * zb_val / num);
+                p.push(checked_value(
+                    intrinsic(fwd_df, strike, sign)? * zb_val / num,
+                )?);
             }
             let spline = QlMonotonicCubicSpline::new(z_ref, &p, self.settings.monotonic_spline);
             // Bond prices decrease with state `y`: calls are ITM on the left wing (`Some(false)`)
@@ -3768,7 +3791,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
             } else {
                 self.numeraire(0.0, T::zero())
             };
-            Ok(integral * num0)
+            checked_value(integral * num0)
         })
     }
 
@@ -3782,6 +3805,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
         zero_fixing_days: bool,
     ) -> Result<T, MarkovFunctionalError> {
         ql_ad::TapeScope::rollback_on_err(|| {
+            validate_strike(strike)?;
             let Some(swap_idx) = &self.swap_index else {
                 return Err(MarkovFunctionalError::InvalidInstrument);
             };
@@ -3821,14 +3845,14 @@ impl<T: Real> DatedMarkovFunctional<T> {
                 let zb0 = self.zerobond(t_exp, t_start, yi)?;
                 let zb1 = self.zerobond(t_exp, t_end, yi)?;
                 let atm = (zb0 - zb1) / ann;
-                let payoff = ann * ((atm - strike) * sign).max_val(T::zero());
-                p.push(payoff / self.numeraire(t_exp, yi));
+                let payoff = ann * intrinsic(atm, strike, sign)?;
+                p.push(checked_value(payoff / self.numeraire(t_exp, yi))?);
             }
             let spline =
                 QlMonotonicCubicSpline::new(&self.y_grid, &p, self.settings.monotonic_spline);
             let integral =
                 spline.integrate_gaussian(self.settings.payoff_extrapolation, Some(is_payer));
-            Ok(integral * self.numeraire(0.0, T::zero()))
+            checked_value(integral * self.numeraire(0.0, T::zero()))
         })
     }
 
@@ -3841,6 +3865,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
         zero_fixing_days: bool,
     ) -> Result<T, MarkovFunctionalError> {
         ql_ad::TapeScope::rollback_on_err(|| {
+            validate_strike(strike)?;
             let t_exp = self.time_from_reference(expiry)?;
             let value_date = self.ibor_index.value_date(expiry)?;
             let end_date = self.ibor_index.fixing_calendar().try_advance(
@@ -3849,18 +3874,15 @@ impl<T: Real> DatedMarkovFunctional<T> {
                 self.ibor_index.business_day_convention(),
                 self.ibor_index.end_of_month(),
             )?;
-            let dcf_ann = self.ibor_index.day_counter().year_fraction(
+            let dcf = self.ibor_index.day_counter().year_fraction(
                 if zero_fixing_days { expiry } else { value_date },
                 end_date,
                 None,
                 None,
             );
-            let dcf_fwd = self.ibor_index.day_counter().year_fraction(
-                if zero_fixing_days { expiry } else { value_date },
-                end_date,
-                None,
-                None,
-            );
+            if !dcf.is_finite() || dcf <= 0.0 {
+                return Err(MarkovFunctionalError::InvalidInstrument);
+            }
             let t_val = if zero_fixing_days {
                 t_exp
             } else {
@@ -3879,22 +3901,21 @@ impl<T: Real> DatedMarkovFunctional<T> {
             for &yi in &yg {
                 let zb_val = self.zerobond(t_exp, t_val, yi)?;
                 let zb_end = self.zerobond(t_exp, t_end, yi)?;
-                let ann = zb_end * dcf_ann;
-                let fwd = (zb_val - zb_end) / (zb_end * dcf_fwd);
-                p.push(
-                    ann * ((fwd - strike) * sign).max_val(T::zero()) / self.numeraire(t_exp, yi),
-                );
+                let ann = zb_end * dcf;
+                let fwd = (zb_val - zb_end) / ann;
+                let payoff = ann * intrinsic(fwd, strike, sign)?;
+                p.push(checked_value(payoff / self.numeraire(t_exp, yi))?);
             }
             let spline =
                 QlMonotonicCubicSpline::new(&self.y_grid, &p, self.settings.monotonic_spline);
             let integral =
                 spline.integrate_gaussian(self.settings.payoff_extrapolation, Some(is_cap));
-            Ok(integral * self.numeraire(0.0, T::zero()))
+            checked_value(integral * self.numeraire(0.0, T::zero()))
         })
     }
 
-    /// Price a physical or collateralized-cash `DatedEuropeanSwaption<T>` via 1D Gaussian state
-    /// integration (`QuantLib::Gaussian1dSwaptionEngine`).
+    /// Price a physical, collateralized-cash, or par-yield cash-settled `DatedEuropeanSwaption<T>`
+    /// via 1D Gaussian state integration (`QuantLib::Gaussian1dSwaptionEngine`).
     #[allow(clippy::too_many_arguments)]
     pub fn price_european_swaption<
         F: YieldTermStructure<T> + ?Sized,
@@ -3913,8 +3934,19 @@ impl<T: Real> DatedMarkovFunctional<T> {
         std_devs: f64,
     ) -> Result<T, MarkovFunctionalError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            if matches!(settlement, DatedSwaptionSettlement::ParYield(_)) {
-                return Err(MarkovFunctionalError::InvalidInstrument);
+            if let DatedSwaptionSettlement::ParYield(cash_model) = settlement {
+                return self.price_european_par_yield_swaption(
+                    swap,
+                    exercise,
+                    fixed_rate,
+                    spread,
+                    cash_model,
+                    market,
+                    discount,
+                    discount_clock,
+                    integration_points,
+                    std_devs,
+                );
             }
             let swaption = DatedBermudanSwaption::new(
                 swap.clone(),
@@ -3936,6 +3968,151 @@ impl<T: Real> DatedMarkovFunctional<T> {
                 std_devs,
             )
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn price_european_par_yield_swaption<
+        F: YieldTermStructure<T> + ?Sized,
+        D: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        swap: &DatedIborSwap,
+        exercise: Date,
+        fixed_rate: T,
+        spread: T,
+        cash_model: CashAnnuityModel,
+        market: &IndexMarket<'_, F>,
+        discount: &D,
+        discount_clock: &DayCounter,
+        integration_points: usize,
+        std_devs: f64,
+    ) -> Result<T, MarkovFunctionalError> {
+        if integration_points < 2 || !std_devs.is_finite() || std_devs <= 0.0 {
+            return Err(MarkovFunctionalError::InvalidSettings);
+        }
+        if !fixed_rate.all_lanes_finite() || !spread.all_lanes_finite() {
+            return Err(MarkovFunctionalError::InvalidInstrument);
+        }
+        let fixed_frequency = par_yield_fixed_frequency(swap.fixed_tenor())?;
+        let first_swap_fixed = swap
+            .fixed_leg()
+            .first()
+            .ok_or(MarkovFunctionalError::InvalidInstrument)?;
+        let first_swap_float = swap
+            .floating_leg()
+            .first()
+            .ok_or(MarkovFunctionalError::InvalidInstrument)?;
+        if first_swap_fixed.accrual_start < exercise || first_swap_float.accrual_start() < exercise
+        {
+            return Err(MarkovFunctionalError::InvalidInstrument);
+        }
+        if exercise <= self.reference_date {
+            return Ok(T::zero());
+        }
+
+        let active_fixed: Vec<&FixedCouponPeriod> = swap
+            .fixed_leg()
+            .iter()
+            .filter(|f| f.accrual_start >= exercise && f.payment_date > exercise)
+            .collect();
+        let Some(&first_fixed) = active_fixed.first() else {
+            return Err(MarkovFunctionalError::InvalidInstrument);
+        };
+        let active_float: Vec<_> = swap
+            .floating_leg()
+            .iter()
+            .filter(|c| c.accrual_start() >= exercise && c.payment_date() > exercise)
+            .collect();
+        if active_float.is_empty() {
+            return Err(MarkovFunctionalError::InvalidInstrument);
+        }
+        let first_start = first_fixed.accrual_start;
+        let origin_date = match cash_model {
+            CashAnnuityModel::DiscountCurve => first_start,
+            CashAnnuityModel::SwapRate => exercise,
+        };
+        let irr_terms = par_yield_fixed_irr_terms(swap.fixed_clock(), origin_date, &active_fixed)?;
+
+        let t_ex = self.time_from_reference(exercise)?;
+        let custom_z;
+        let z_ref: &[f64] = if integration_points == self.settings.y_grid_points
+            && std_devs.to_bits() == self.settings.y_std_devs.to_bits()
+        {
+            &self.y_grid
+        } else {
+            custom_z = MfStateProcess::<T>::standard_y_grid(std_devs, integration_points);
+            &custom_z
+        };
+        let yg = self
+            .state_process
+            .y_grid(std_devs, integration_points, t_ex, 0.0, T::zero());
+
+        let is_payer = swap.side() == SwapType::Payer;
+        let sign = if is_payer { 1.0 } else { -1.0 };
+        let notional = swap.notional();
+        let mut p = Vec::with_capacity(yg.len());
+
+        for &yi in &yg {
+            let mut fixed_annuity = T::zero();
+            for f in &active_fixed {
+                let zb =
+                    self.zerobond_at_dates(discount, discount_clock, exercise, f.payment_date, yi)?;
+                fixed_annuity += zb * (notional * f.fraction);
+            }
+            let mut float_leg = T::zero();
+            for c in &active_float {
+                let fwd =
+                    self.ibor_forward_rate(c.index(), market, c.fixing_date(), exercise, yi)?;
+                let zb = self.zerobond_at_dates(
+                    discount,
+                    discount_clock,
+                    exercise,
+                    c.payment_date(),
+                    yi,
+                )?;
+                float_leg += (fwd + spread) * (notional * c.accrual_fraction()) * zb;
+            }
+            if !fixed_annuity.all_lanes_finite()
+                || !float_leg.all_lanes_finite()
+                || fixed_annuity.val() <= 0.0
+            {
+                return Err(MarkovFunctionalError::Numerical);
+            }
+
+            let s = float_leg / fixed_annuity;
+            let s_over_nu = s / fixed_frequency;
+            let base = T::one() + s_over_nu;
+            if !s.all_lanes_finite() || !base.all_lanes_finite() || base.val() <= 0.0 {
+                return Err(MarkovFunctionalError::Numerical);
+            }
+            let ln_base = if s_over_nu.val().abs() < 0.5 {
+                s_over_nu.ln_1p()
+            } else {
+                base.ln()
+            };
+            let neg_nu_ln_base = ln_base * (-fixed_frequency);
+            let mut irr_annuity = T::zero();
+            for &(tau, cum_dt) in &irr_terms {
+                irr_annuity += (neg_nu_ln_base * cum_dt).exp() * (notional * tau);
+            }
+            let df_settle = match cash_model {
+                CashAnnuityModel::DiscountCurve => {
+                    self.zerobond_at_dates(discount, discount_clock, exercise, first_start, yi)?
+                }
+                CashAnnuityModel::SwapRate => T::one(),
+            };
+
+            let payoff = df_settle * irr_annuity * intrinsic(s, fixed_rate, sign)?;
+            let num = self.numeraire_at_date(discount, discount_clock, exercise, yi)?;
+            p.push(checked_value(payoff / num)?);
+        }
+
+        let spline = QlMonotonicCubicSpline::new(z_ref, &p, self.settings.monotonic_spline);
+        let integral =
+            spline.integrate_gaussian(self.settings.payoff_extrapolation, Some(is_payer));
+        let num0 =
+            self.numeraire_at_date(discount, discount_clock, self.reference_date, T::zero())?;
+        checked_value(integral * num0)
     }
 
     /// Price a physical `DatedBermudanSwaption<T>` via backward induction over standardized state
@@ -4053,7 +4230,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
                         }
                         let num = self.numeraire_at_date(discount, discount_clock, obs_date, zk)?;
                         let ex_val = (float_npv - fixed_npv) * sign / num;
-                        npv_curr[k] = cont.max_val(ex_val);
+                        npv_curr[k] = checked_value(cont)?.max_val(checked_value(ex_val)?);
                     } else {
                         npv_curr[k] = cont;
                     }
@@ -4065,10 +4242,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
 
             let num0 =
                 self.numeraire_at_date(discount, discount_clock, self.reference_date, T::zero())?;
-            let out = npv_next[0] * num0;
-            out.all_lanes_finite()
-                .then_some(out)
-                .ok_or(MarkovFunctionalError::Numerical)
+            checked_value(npv_next[0] * num0)
         })
     }
 
@@ -4090,6 +4264,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
             if integration_points < 2 || !std_devs.is_finite() || std_devs <= 0.0 {
                 return Err(MarkovFunctionalError::InvalidSettings);
             }
+            validate_strike(strike)?;
             let value_date = index.value_date(fixing_date)?;
             let end_date = index.maturity_date(value_date)?;
             let dcf = index
@@ -4117,7 +4292,7 @@ impl<T: Real> DatedMarkovFunctional<T> {
                     end_date,
                     T::zero(),
                 )?;
-                return Ok(((fwd - strike) * omega).max_val(T::zero()) * dcf * df);
+                return checked_value(intrinsic(fwd, strike, omega)? * dcf * df);
             }
             let z = MfStateProcess::<T>::standard_y_grid(std_devs, integration_points);
             let mut p = Vec::with_capacity(z.len());
@@ -4127,15 +4302,15 @@ impl<T: Real> DatedMarkovFunctional<T> {
                 let df_d =
                     self.zerobond_at_dates(discount, discount_clock, fixing_date, end_date, zt)?;
                 let num = self.numeraire_at_date(discount, discount_clock, fixing_date, zt)?;
-                let payoff = ((fwd - strike) * omega).max_val(T::zero()) * dcf * df_d;
-                p.push(payoff / num);
+                let payoff = intrinsic(fwd, strike, omega)? * dcf * df_d;
+                p.push(checked_value(payoff / num)?);
             }
             let spline = QlMonotonicCubicSpline::new(&z, &p, self.settings.monotonic_spline);
             let integral =
                 spline.integrate_gaussian(self.settings.payoff_extrapolation, Some(is_cap));
             let num0 =
                 self.numeraire_at_date(discount, discount_clock, self.reference_date, T::zero())?;
-            Ok(integral * num0)
+            checked_value(integral * num0)
         })
     }
 }
@@ -4446,6 +4621,61 @@ fn time_pos(origin: Date, clock: &DayCounter, d: Date) -> Result<f64, MarkovFunc
     (t.is_finite() && t > 0.0)
         .then_some(t)
         .ok_or(MarkovFunctionalError::InvalidClock)
+}
+
+fn par_yield_fixed_frequency(period: Period) -> Result<f64, MarkovFunctionalError> {
+    let freq = match period {
+        Period::Days(1) | Period::Frequency(1, Frequency::Daily) => Frequency::Daily,
+        Period::Weeks(1) | Period::Frequency(1, Frequency::Weekly) => Frequency::Weekly,
+        p => match p.months() {
+            1 => Frequency::Monthly,
+            2 => Frequency::Bimonthly,
+            3 => Frequency::Quarterly,
+            4 => Frequency::EveryFourthMonth,
+            6 => Frequency::Semiannual,
+            12 => Frequency::Annual,
+            _ => return Err(MarkovFunctionalError::InvalidInstrument),
+        },
+    };
+    Ok(freq.periods_per_year() as f64)
+}
+
+fn par_yield_fixed_irr_terms(
+    fixed_clock: &DayCounter,
+    origin_date: Date,
+    active_fixed: &[&FixedCouponPeriod],
+) -> Result<Vec<(f64, f64)>, MarkovFunctionalError> {
+    if active_fixed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut last = origin_date;
+    let mut cum_t = 0.0;
+    let mut terms = Vec::with_capacity(active_fixed.len());
+    for f in active_fixed {
+        let pay = f.payment_date;
+        if pay < last {
+            return Err(MarkovFunctionalError::InvalidInstrument);
+        }
+        let dt = if pay == last {
+            0.0
+        } else {
+            let frac = |from, to| {
+                fixed_clock.year_fraction(from, to, Some(f.reference_start), Some(f.reference_end))
+            };
+            if last != f.accrual_start {
+                frac(f.accrual_start, pay) - frac(f.accrual_start, last)
+            } else {
+                frac(last, pay)
+            }
+        };
+        if !dt.is_finite() || dt < 0.0 {
+            return Err(MarkovFunctionalError::InvalidClock);
+        }
+        cum_t += dt;
+        terms.push((f.fraction, cum_t));
+        last = pay;
+    }
+    Ok(terms)
 }
 
 fn make_swaption_schedule_point(

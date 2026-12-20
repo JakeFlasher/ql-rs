@@ -197,6 +197,325 @@ fn unit_forward_cf_martingale_and_bell_even_moments_invariants() {
 }
 
 #[test]
+fn heston_family_cos_deterministic_limits_preserve_order_and_greeks() {
+    type D = Dual2<3>;
+    let c = D::from_value;
+    let cos = CosHestonEngine::default();
+    let s = D::variable(100.0, 0);
+    let ks = [120., 80., 100., 120.].map(|k| D::variable(k, 1));
+    for (expiry, v0, kappa, theta, lambda, rate, div) in [
+        (0., 0.04, 1.5, 0.04, 0.8, 0.05, 0.01),
+        (1., 0., 0., 0.04, 0., 0., 0.),
+        (1., 0., 1.2, 0., 0., 0.05, 0.01),
+    ] {
+        let (t, r, q) = (c(expiry), D::variable(rate, 2), c(div));
+        let h = HestonParams {
+            v0: c(v0),
+            kappa: c(kappa),
+            theta: c(theta),
+            sigma_v: c(0.5),
+            rho: c(-0.65),
+        };
+        let b = BatesParams {
+            heston: h,
+            lambda: c(lambda),
+            mu_j: c(-0.1),
+            sigma_j: c(0.25),
+        };
+        let dh = DoubleHestonParams {
+            factor1: h,
+            factor2: h,
+        };
+        for call in [true, false] {
+            let hp = cos.price_strikes(&h, s, r, q, t, &ks, call);
+            let bp = cos.price_bates_strikes(&b, s, r, q, t, &ks, call);
+            let dp = double_heston_cos_strip_prices(s, &ks, t, r, q, &dh, 160, 12., call);
+            for (i, k) in ks.into_iter().enumerate() {
+                let sign = if call { 1. } else { -1. };
+                let gap = sign * (s.val * (-div * expiry).exp() - k.val * (-rate * expiry).exp());
+                for value in [
+                    hp[i],
+                    bp[i],
+                    dp[i],
+                    cos.price(&h, s, k, r, q, t, call),
+                    cos.price_bates(&b, s, k, r, q, t, call),
+                    double_heston_cos_price(s, k, t, r, q, &dh, 160, 12., call),
+                ] {
+                    assert_eq!(value.val, gap.max(0.));
+                    if gap != 0. {
+                        let active = if gap > 0. { sign } else { 0. };
+                        let dk = -active * (-rate * expiry).exp();
+                        assert_eq!(
+                            value.d1,
+                            [active * (-div * expiry).exp(), dk, -expiry * dk * k.val]
+                        );
+                        assert_eq!(value.d2[1][2], -expiry * dk);
+                        assert_eq!(value.d2[2][2], expiry * expiry * dk * k.val);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn absorbing_cir_ignores_dormant_inputs_but_keeps_live_initial_variance() {
+    type D = Dual<1>;
+    let c = D::from_value;
+    let h = HestonParams {
+        v0: c(0.),
+        kappa: D::variable(1., 0),
+        theta: c(0.),
+        sigma_v: D::variable(0.3, 0),
+        rho: D::variable(-0.5, 0),
+    };
+    let b = BatesParams {
+        heston: h,
+        lambda: c(0.),
+        mu_j: D::variable(-0.1, 0),
+        sigma_j: c(0.25),
+    };
+    let cos = CosHestonEngine::default();
+    let (s, z, t) = (c(100.), c(0.), c(1.));
+    assert!(
+        cos.price(&h, s, s, c(f64::INFINITY), z, t, true)
+            .val
+            .is_nan()
+    );
+    let ks = [95., 100., 105.].map(c);
+    for prices in [
+        cos.price_strikes(&h, s, z, z, t, &ks, true),
+        cos.price_bates_strikes(&b, s, z, z, t, &ks, true),
+    ] {
+        for (price, expected) in prices.iter().zip([5., 0., 0.]) {
+            assert_eq!(price.val, expected);
+            assert_eq!(price.d, [0.]);
+        }
+    }
+    let variance = cos.price(
+        &HestonParams {
+            v0: D::variable(0., 0),
+            ..h
+        },
+        s,
+        s,
+        z,
+        z,
+        t,
+        true,
+    );
+    assert!(variance.all_lanes_finite() && variance.d[0] != 0.);
+}
+
+#[test]
+fn bates_zero_intensity_uses_right_derivatives_at_the_atm_kink() {
+    type D = Dual2<4>;
+    let c = D::from_value;
+    let cos = CosHestonEngine::default();
+    let heston = HestonParams {
+        v0: c(0.),
+        kappa: c(1.),
+        theta: c(0.),
+        sigma_v: c(0.3),
+        rho: c(-0.5),
+    };
+    let (s, r, q, t) = (D::variable(100., 1), D::variable(0., 3), c(0.), c(1.));
+    let ks = [95., 100., 105.].map(|k| D::variable(k, 2));
+    // Independent Black leg derivatives at T=1. For conditional prices C_n,
+    // V' = C0' - C0 + C1 and V'' = C0'' - 2 C0' + C0 + 2 C1' - 2 C1 + C2.
+    for (mu, sd, first, second) in [
+        (-0.1, 0.25, 13.298502582322138, -13.016952704231976),
+        (0.08, 0.12, 10.821191870491901, -16.723166314009532),
+    ] {
+        let b = BatesParams {
+            heston,
+            lambda: D::variable(0., 0),
+            mu_j: c(mu),
+            sigma_j: c(sd),
+        };
+        for call in [true, false] {
+            let strip = cos.price_bates_strikes(&b, s, r, q, t, &ks, call);
+            let scalar = cos.price_bates(&b, s, ks[1], r, q, t, call);
+            let sign = if call { 1. } else { -1. };
+            let delta = if sign * (mu + 0.5 * sd * sd) < 0. {
+                sign
+            } else {
+                0.
+            };
+            for value in [scalar, strip[1]] {
+                assert!(value.all_lanes_finite());
+                assert_eq!(value.val, 0.);
+                assert!((value.d1[0] - first).abs() < 1e-12);
+                assert!((value.d2[0][0] - second).abs() < 1e-12);
+                assert_eq!(value.d1[1..], [delta, -delta, 100. * delta]);
+            }
+            // Discounting these forwards separately moves the gap one ulp in either direction.
+            let q = c(0.01);
+            for r in [c(0.02), c(0.04)] {
+                let f = s.val * (r.val - q.val).exp();
+                let ks = [f.next_down(), f, f.next_up()].map(c);
+                let strip = cos.price_bates_strikes(&b, s, r, q, t, &ks, call);
+                let dq = (-q.val).exp();
+                for value in [strip[1], cos.price_bates(&b, s, ks[1], r, q, t, call)] {
+                    assert_eq!(value.val, 0.);
+                    assert!((value.d1[0] - dq * first).abs() < 1e-12);
+                    assert!((value.d2[0][0] - dq * second).abs() < 1e-12);
+                    assert!((value.d1[1] - dq * delta).abs() < 1e-14);
+                }
+                assert!((strip[0].d1[1] - if call { dq } else { 0. }).abs() < 1e-14);
+                assert!((strip[2].d1[1] - if call { 0. } else { -dq }).abs() < 1e-14);
+            }
+        }
+    }
+    let b = BatesParams {
+        heston,
+        lambda: D::variable(0., 0),
+        mu_j: c(0.),
+        sigma_j: D::variable(0., 1),
+    };
+    for call in [true, false] {
+        let value = cos.price_bates(&b, c(100.), c(100.), q, q, t, call);
+        assert!((value.d2[0][1] - 100. / std::f64::consts::TAU.sqrt()).abs() < 1e-13);
+    }
+}
+
+#[test]
+fn bates_zero_jump_volatility_matches_conditional_poisson_greeks() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let cos = CosHestonEngine::default();
+    let heston = HestonParams {
+        v0: c(0.),
+        theta: c(0.),
+        kappa: c(1.),
+        sigma_v: c(0.3),
+        rho: c(-0.5),
+    };
+    let (s, r, q, t) = (c(100.), c(0.04), c(0.01), c(1.));
+    let f = s.val * (r.val - q.val).exp();
+    let discounted = s.val * (-q.val).exp();
+    for x in [0.01_f64, 0.3, 1., 10., 100.] {
+        let b = BatesParams {
+            heston,
+            lambda: D::variable(x, 0),
+            mu_j: c(0.),
+            sigma_j: D::variable(0., 1),
+        };
+        let mut probability = (-x).exp();
+        let (mut vega, mut mixed) = (0., 0.);
+        for n in 0..300 {
+            let root = (n as f64).sqrt();
+            vega += probability * root;
+            mixed += probability * (((n + 1) as f64).sqrt() - root);
+            probability *= x / (n + 1) as f64;
+        }
+        let scale = discounted / std::f64::consts::TAU.sqrt();
+        for call in [true, false] {
+            let strip = cos.price_bates_strikes(&b, s, r, q, t, &[c(90.), c(f), c(110.)], call);
+            for v in [strip[1], cos.price_bates(&b, s, c(f), r, q, t, call)] {
+                assert_eq!(v.val, 0.);
+                assert!((v.d1[1] - scale * vega).abs() < 1e-11);
+                assert!((v.d2[0][1] - scale * mixed).abs() < 1e-12);
+                assert!((v.d2[1][1] - discounted * x * (-x).exp() * 0.5).abs() < 1e-12);
+            }
+            for v in [strip[0], strip[2]] {
+                assert_eq!(v.d1, [0.; 2]);
+                assert_eq!(v.d2, [[0.; 2]; 2]);
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_strikes_preserve_cos_strip_prices_and_right_derivatives() {
+    type D = Dual2<4>;
+    let c = D::from_value;
+    let cos = CosHestonEngine::default();
+    let h = HestonParams {
+        v0: c(0.04),
+        kappa: c(1.2),
+        theta: c(0.04),
+        sigma_v: c(0.3),
+        rho: c(-0.5),
+    };
+    let b = BatesParams {
+        heston: h,
+        lambda: c(0.3),
+        mu_j: c(-0.1),
+        sigma_j: c(0.25),
+    };
+    let dh = DoubleHestonParams {
+        factor1: h,
+        factor2: h,
+    };
+    let s = D::variable(100., 0);
+    let k = D::variable(0., 1);
+    let (r, q, t) = (D::variable(0.05, 2), D::variable(0.01, 3), c(1.5));
+    let check = |x: D, expected: D| {
+        assert_eq!(x.val, expected.val);
+        assert_eq!(x.d1, expected.d1);
+        assert_eq!(x.d2, expected.d2);
+    };
+    for call in [true, false] {
+        let expected = if call {
+            s * (-q * t).exp() - k * (-r * t).exp()
+        } else {
+            c(0.)
+        };
+        check(cos.price(&h, s, k, r, q, t, call), expected);
+        check(cos.price_bates(&b, s, k, r, q, t, call), expected);
+        let boundary = BatesParams {
+            heston: HestonParams {
+                v0: c(0.),
+                theta: c(0.),
+                ..h
+            },
+            lambda: D::variable(0., 2),
+            ..b
+        };
+        check(cos.price_bates(&boundary, s, k, r, q, t, call), expected);
+        check(
+            double_heston_cos_price(s, k, t, r, q, &dh, 160, 12., call),
+            expected,
+        );
+        let prices = |ks: &[D]| {
+            [
+                cos.price_strikes(&h, s, r, q, t, ks, call),
+                cos.price_bates_strikes(&b, s, r, q, t, ks, call),
+                double_heston_cos_strip_prices(s, ks, t, r, q, &dh, 160, 12., call),
+            ]
+        };
+        let plain = prices(&[c(105.), c(95.)]);
+        let tiny = [1e-4, f64::from_bits(1)].map(|v| D::variable(v, 1));
+        let mixed = prices(&[k, c(105.), k, c(95.), tiny[0], tiny[1]]);
+        for (original, with_zeros) in plain.iter().zip(mixed) {
+            check(with_zeros[0], expected);
+            check(with_zeros[1], original[0]);
+            check(with_zeros[2], expected);
+            check(with_zeros[3], original[1]);
+            for (&value, strike) in with_zeros[4..].iter().zip(tiny) {
+                let parity = s * (-q * t).exp() - strike * (-r * t).exp();
+                check(value, if call { parity } else { c(0.) });
+            }
+        }
+        for strike in tiny {
+            let parity = s * (-q * t).exp() - strike * (-r * t).exp();
+            check(
+                cos.price(&h, s, strike, r, q, t, call),
+                if call { parity } else { c(0.) },
+            );
+        }
+        for price in prices(&[k, k]).into_iter().flatten() {
+            check(price, expected);
+        }
+        // A single remaining strike must use exactly the standalone term count.
+        let (r, t, far) = (c(0.04), c(0.25), c(300.));
+        let strip = cos.price_strikes(&h, s, r, q, t, &[tiny[0], far], call);
+        check(strip[1], cos.price(&h, s, far, r, q, t, call));
+    }
+}
+
+#[test]
 fn extreme_short_maturity_high_sigma_v_contour_and_certified_cos_parity() {
     let spot = 100.0;
     let rate = 0.035;
@@ -388,6 +707,62 @@ fn extreme_short_maturity_high_sigma_v_contour_and_certified_cos_parity() {
             .unwrap_err();
     assert!(matches!(err, ModelsError::CertifiedBoundExceeded { .. }));
     assert!(!err.to_string().is_empty());
+}
+
+#[test]
+fn double_heston_aes_counts_each_requested_path_once() {
+    let factor = HestonParams {
+        v0: 0.02,
+        theta: 0.02,
+        kappa: 1.0,
+        sigma_v: 0.0,
+        rho: 0.0,
+    };
+    let params = DoubleHestonParams {
+        factor1: factor,
+        factor2: factor,
+    };
+    let price = |model, steps, paths, call| {
+        try_simulate_double_heston_aes(model, 100., &[100.], 0.03, 0.01, 1., call, steps, paths, 42)
+    };
+    let mut correlated = params;
+    correlated.factor1.rho = -1.;
+    correlated.factor2.rho = 1.;
+    correlated.factor2.sigma_v = 1e-12;
+    // At constant total variance 0.04, carry exactly offsets the log drift.
+    let rng = ql_math::PhiloxRng::new(42);
+    let spots = [0, 1, 2]
+        .map(|i| 0.2 * rng.normal4(i, 0)[0])
+        .map(|z| [100. * z.exp(), 100. * (-z).exp()]);
+    for n in 2..=6 {
+        let paths = &spots.as_flattened()[..n];
+        for call in [true, false] {
+            let result = price(&params, 1, n, call).unwrap();
+            assert_eq!(price(&correlated, 1, n, call).unwrap(), result);
+            assert!((result.forward - 100. * 0.02_f64.exp()).abs() < 1e-12);
+            let sign = if call { 1. } else { -1. };
+            let payoffs: Vec<_> = paths
+                .iter()
+                .map(|s| (-0.03_f64).exp() * (sign * (s - 100.)).max(0.))
+                .collect();
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / n as f64;
+            assert!((result.terminal_spot_mean - mean(paths)).abs() < 1e-12);
+            assert!((result.prices[0] - mean(&payoffs)).abs() < 1e-12);
+            assert!(result.std_errors[0].is_finite());
+            if let [a, b, c, d, _] = payoffs[..] {
+                let pair_variance = ((a + b) - (c + d)).powi(2) / 8.0;
+                let half_diff_sq = ((a - b).powi(2) + (c - d).powi(2)) / 8.0;
+                let se = (9.0 * pair_variance + half_diff_sq).sqrt() / 5.0;
+                assert!((result.std_errors[0] - se).abs() < 1e-12);
+            }
+        }
+    }
+    for (steps, paths) in [(1, 1), (1, usize::MAX), (usize::MAX, 2)] {
+        assert!(matches!(
+            price(&params, steps, paths, true),
+            Err(ModelsError::InvalidInput(_))
+        ));
+    }
 }
 
 #[test]

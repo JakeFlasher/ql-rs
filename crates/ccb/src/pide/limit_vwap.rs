@@ -1127,74 +1127,14 @@ fn corporate_action_affine(action: &CorporateAction) -> Result<(f64, f64, f64), 
     action
         .validate()
         .map_err(|_| invalid("invalid W15 corporate action"))?;
-    let (a, b, volume) = match action {
-        CorporateAction::Dividend {
-            amount_per_share, ..
-        } if amount_per_share.is_finite() => (1.0, -*amount_per_share, 1.0),
-        CorporateAction::EquityDistribution {
-            cash_dividend_per_share,
-            bonus_share_rate,
-            new_share_rate,
-            new_share_price,
-            ..
-        } if cash_dividend_per_share.is_finite()
-            && bonus_share_rate.is_finite()
-            && new_share_rate.is_finite()
-            && new_share_price.is_finite()
-            && *bonus_share_rate >= 0.0
-            && *new_share_rate >= 0.0 =>
-        {
-            let denominator = 1.0 + *bonus_share_rate + *new_share_rate;
-            (
-                1.0 / denominator,
-                (*new_share_rate * *new_share_price - *cash_dividend_per_share) / denominator,
-                denominator,
-            )
-        }
-        CorporateAction::RightsIssue {
-            subscription_price,
-            rights_ratio,
-            ..
-        } if subscription_price.is_finite() && rights_ratio.is_finite() && *rights_ratio >= 0.0 => {
-            let denominator = 1.0 + *rights_ratio;
-            (
-                1.0 / denominator,
-                *rights_ratio * *subscription_price / denominator,
-                denominator,
-            )
-        }
-        CorporateAction::AdditionalIssue {
-            issue_price,
-            additional_ratio,
-            ..
-        } if issue_price.is_finite()
-            && additional_ratio.is_finite()
-            && *additional_ratio >= 0.0 =>
-        {
-            let denominator = 1.0 + *additional_ratio;
-            (
-                1.0 / denominator,
-                *additional_ratio * *issue_price / denominator,
-                denominator,
-            )
-        }
-        CorporateAction::BonusOrSplit { factor, .. }
-        | CorporateAction::CapitalReduction { factor, .. }
-            if factor.is_finite() && *factor > 0.0 =>
-        {
-            (1.0 / *factor, 0.0, *factor)
-        }
-        // These change the claim, not the equity coordinates. Their cash/strike
-        // operators are applied by apply_corporate_action_lattice.
+    match action {
+        // Claim-only actions use the separate cash and strike operators.
         CorporateAction::PartialRedemption { .. } | CorporateAction::DownwardReset { .. } => {
-            (1.0, 0.0, 1.0)
+            Ok((1.0, 0.0, 1.0))
         }
-        _ => return Err(invalid("invalid W15 corporate action")),
-    };
-    if !a.is_finite() || a <= 0.0 || !b.is_finite() || !volume.is_finite() || volume <= 0.0 {
-        return Err(invalid("invalid W15 corporate-action affine map"));
+        _ => passive_action_affine(action)
+            .ok_or_else(|| invalid("invalid W15 corporate-action affine map")),
     }
-    Ok((a, b, volume))
 }
 
 fn market_zero_rate(market: &ConvertibleMarketSnapshot, t: f64) -> Result<f64, CbPricingError> {

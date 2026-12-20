@@ -11,6 +11,7 @@ use core::simd::prelude::{SimdFloat, SimdPartialEq, SimdPartialOrd};
 use core::simd::{Mask, Select, Simd};
 use std::cell::RefCell;
 use std::fmt;
+use std::marker::PhantomData;
 use std::ops::{Add, AddAssign, Deref, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use std::simd::StdFloat;
 
@@ -320,6 +321,7 @@ impl ActiveSimdTape {
 
 thread_local! {
     static SIMD_ACTIVE: RefCell<Option<ActiveSimdTape>> = const { RefCell::new(None) };
+    static GUARDS: RefCell<super::GuardStack<ActiveSimdTape>> = const { RefCell::new(super::GuardStack::new()) };
 }
 
 fn with_active_ref<R>(f: impl FnOnce(&ActiveSimdTape) -> R) -> Option<R> {
@@ -329,40 +331,58 @@ fn with_active_mut<R>(f: impl FnOnce(&mut ActiveSimdTape) -> R) -> Option<R> {
     SIMD_ACTIVE.with(|cell| cell.borrow_mut().as_mut().map(f))
 }
 
+struct SimdBorrow<'a>(&'a mut Option<ActiveSimdTape>);
+
+impl Drop for SimdBorrow<'_> {
+    fn drop(&mut self) {
+        GUARDS.with_borrow_mut(|stack| {
+            if stack.close_after_borrow {
+                stack.pop(self.0, |_| {});
+            } else if let Some(state) = self.0
+                && state.acc.result.tape_id != 0
+            {
+                state.sync_mark();
+            }
+        });
+    }
+}
+
 /// Thread-local scope controller for 8-lane SIMD reverse-mode tapes ([`ArenaTape<F64x8>`]).
 pub struct SimdTapeScope;
 
-/// RAII guard for an active thread-local 8-lane SIMD tape; restores any enclosing tape on drop.
+/// A thread-local SIMD recording. Closing an outer guard leaves the inner tape active.
+/// Call [`stop`](Self::stop) on the recording thread before moving the tape.
+///
+/// ```compile_fail,E0277
+/// let guard = ql_ad::SimdTapeScope::guard();
+/// std::thread::spawn(move || drop(guard));
+/// ```
+///
+/// ```
+/// let tape = ql_ad::SimdTapeScope::guard().stop().unwrap();
+/// std::thread::spawn(move || drop(tape)).join().unwrap();
+/// ```
 pub struct SimdTapeGuard {
-    previous: Option<ActiveSimdTape>,
-    active: bool,
+    id: Option<u32>,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
 impl SimdTapeGuard {
-    /// End this scope, restore any enclosing SIMD tape, and return the recorded tape.
+    /// Return the tape recorded in this scope, if still present.
+    /// Inside its own `with_active` callback this returns `None` and releases
+    /// the borrowed tape when the callback exits.
     pub fn stop(mut self) -> Option<ArenaTape<F64x8>> {
-        self.active = false;
-        SIMD_ACTIVE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let current = slot.take().map(|state| state.tape);
-            *slot = self.previous.take();
-            current
-        })
+        self.close().map(|state| state.tape)
+    }
+
+    fn close(&mut self) -> Option<ActiveSimdTape> {
+        super::GuardStack::close(&GUARDS, &SIMD_ACTIVE, self.id.take()?, |_| {}, |_| {})
     }
 }
 
 impl Drop for SimdTapeGuard {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        SIMD_ACTIVE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if let Some(state) = slot.as_mut() {
-                state.tape.clear();
-            }
-            *slot = self.previous.take();
-        });
+        self.close();
     }
 }
 
@@ -377,13 +397,7 @@ impl SimdTapeScope {
             tape: ArenaTape::with_capacity(capacity),
             acc: SimdAdjointAccumulator::new(),
         };
-        SIMD_ACTIVE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if let Some(prev) = slot.as_mut() {
-                prev.tape.clear();
-            }
-            *slot = Some(next);
-        });
+        SIMD_ACTIVE.set(Some(next));
     }
     /// Stop recording and return the active 8-lane SIMD tape, if any.
     pub fn stop_recording() -> Option<ArenaTape<F64x8>> {
@@ -399,10 +413,12 @@ impl SimdTapeScope {
             tape: ArenaTape::with_capacity(capacity),
             acc: SimdAdjointAccumulator::new(),
         };
-        let previous = SIMD_ACTIVE.with(|cell| cell.borrow_mut().replace(next));
+        let id = next.tape.tape_id;
+        SIMD_ACTIVE
+            .with_borrow_mut(|slot| GUARDS.with_borrow_mut(|stack| stack.enter(slot, id, next)));
         SimdTapeGuard {
-            previous,
-            active: true,
+            id: Some(id),
+            _thread_bound: PhantomData,
         }
     }
     /// Execute `f` with mutable access to the active [`ArenaTape<F64x8>`].
@@ -413,28 +429,24 @@ impl SimdTapeScope {
     }
     /// Fallible variant of [`Self::with_active`] returning `None` if no SIMD tape is active.
     pub fn try_with_active<R, F: FnOnce(&mut ArenaTape<F64x8>) -> R>(f: F) -> Option<R> {
-        with_active_mut(|state| {
-            let out = f(&mut state.tape);
-            if state.acc.result.tape_id != 0 {
-                state.sync_mark();
-            }
-            out
+        SIMD_ACTIVE.with_borrow_mut(|slot| {
+            let boundary = SimdBorrow(slot);
+            Some(f(&mut boundary.0.as_mut()?.tape))
         })
     }
-    /// Snapshot the active SIMD tape length, mark, and prefix accumulator, run `f`,
-    /// and roll back to the exact snapshot if `f` returns `Err`.
+    /// Restore the mark, accumulator and recorded length on `Err` or unwinding
+    /// if the callback kept the same tape and its recorded prefix.
     pub fn rollback_on_err<R, E, F: FnOnce() -> Result<R, E>>(f: F) -> Result<R, E> {
-        let snapshot = with_active_ref(|state| {
+        let Some((tape_id, len, mark, acc_snapshot)) = with_active_ref(|state| {
             let acc = (!(state.acc.result.adjoints.is_empty() && state.acc.result.tape_id == 0))
                 .then(|| state.acc.clone());
             (state.tape.tape_id, state.tape.len(), state.tape.mark(), acc)
-        });
-        let result = f();
-        if result.is_err()
-            && let Some((tape_id, len, mark, acc_snapshot)) = snapshot
-        {
+        }) else {
+            return f();
+        };
+        super::with_rollback(f, Result::is_err, || {
             let _ = with_active_mut(|state| {
-                if state.tape.tape_id == tape_id {
+                if state.tape.tape_id == tape_id && state.tape.len() >= len {
                     state.tape.truncate_to(len, mark);
                     if let Some(acc) = acc_snapshot {
                         state.acc = acc;
@@ -443,8 +455,7 @@ impl SimdTapeScope {
                     }
                 }
             });
-        }
-        result
+        })
     }
     /// Register a scalar input broadcast across all 8 lanes on the active SIMD tape.
     pub fn input_splat(v: f64) -> TapeVar8 {
@@ -475,6 +486,7 @@ impl SimdTapeScope {
         out: impl Into<TapeVar<F64x8>>,
         seed: F64x8,
     ) -> Result<(), &'static str> {
+        let out = out.into();
         with_active_mut(|state| {
             state.sync_mark();
             state
@@ -521,6 +533,7 @@ impl SimdTapeScope {
     }
     /// Fallible full masked reverse sweep from `output` on the active SIMD tape.
     pub fn try_gradient_from(output: impl Into<TapeVar<F64x8>>) -> Option<SimdAdjointResult> {
+        let output = output.into();
         with_active_ref(|s| s.tape.try_gradient_from(output)).flatten()
     }
     /// Full masked reverse sweep from `output` with custom per-lane `seed`.
@@ -528,6 +541,7 @@ impl SimdTapeScope {
         output: impl Into<TapeVar<F64x8>>,
         seed: F64x8,
     ) -> SimdAdjointResult {
+        let output = output.into();
         with_active_ref(|s| s.tape.try_gradient_from_with_seed(output, seed))
             .flatten()
             .expect("active SIMD tape with valid output")
@@ -670,8 +684,17 @@ fn norm_pdf_simd(x: F64x8) -> F64x8 {
 
 #[inline(always)]
 fn div_wb(num: F64x8, den: F64x8) -> F64x8 {
+    let square = den * den;
+    let normal = square.is_normal();
+    let direct = -num / square;
+    // The partial can be representable even when the square overflows or underflows.
+    let partial = if normal.all() {
+        direct
+    } else {
+        normal.select(direct, -(num / den) / den)
+    };
     let safe_zero = num.simd_eq(ZERO) & den.simd_ne(ZERO) & den.is_finite();
-    safe_zero.select(ZERO, -num / (den * den))
+    safe_zero.select(ZERO, partial)
 }
 
 impl TapeVar8 {

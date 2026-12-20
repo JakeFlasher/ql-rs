@@ -137,24 +137,21 @@ impl Coupon {
         &self,
         date: Date,
         m: &IndexMarket<'_, dyn YieldTermStructure<T> + '_>,
-        gearing: T,
+        gearing: f64,
         spread: T,
     ) -> Result<T, DatedXccyError> {
         Ok(match self {
-            Self::Ibor(c) => {
-                if gearing.val() == 0.0 {
-                    let u0 = c.accrued_amount(date, m, 1.0, T::one(), T::zero())?;
-                    let u1 = c.accrued_amount(date, m, 1.0, T::one(), T::one())?;
-                    let out = gearing * u0 + spread * (u1 - u0);
-                    if !out.all_lanes_finite() {
-                        return Err(DatedXccyError::InvalidValue);
-                    }
-                    out
-                } else {
-                    c.accrued_amount(date, m, 1.0, gearing, spread)?
+            Self::Ibor(c) if gearing == 0.0 => {
+                if c.index() != m.history.index() {
+                    return Err(ql_instruments::IborCouponError::Index(
+                        ql_curves::RateIndexError::WrongHistory,
+                    )
+                    .into());
                 }
+                spread * c.signed_accrual_fraction(date)?.unwrap_or(0.0)
             }
-            Self::Overnight(c) => c.accrued_amount(date, m, 1.0, gearing, spread)?,
+            Self::Ibor(c) => c.accrued_amount(date, m, 1.0, T::from_f64(gearing), spread)?,
+            Self::Overnight(c) => c.accrued_amount(date, m, 1.0, T::from_f64(gearing), spread)?,
         })
     }
 }

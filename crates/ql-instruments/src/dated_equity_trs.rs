@@ -835,11 +835,9 @@ impl DatedEquityTotalReturnSwap {
         let (a, b) =
             ql_ad::TapeScope::rollback_on_err(|| -> Result<(f64, f64), DatedEquityTrsError> {
                 let scalar_res = |m_f64: f64| -> Result<f64, DatedEquityTrsError> {
-                    let res = ql_ad::TapeScope::rollback_on_err(|| {
-                        Err::<std::convert::Infallible, _>(eval_cash(T::from_f64(m_f64)))
-                    })
-                    .unwrap_err();
-                    let v = res?.val() - target_0;
+                    let v = ql_ad::TapeScope::probe(|| {
+                        eval_cash(T::from_f64(m_f64)).map(|cash| cash.val() - target_0)
+                    })?;
                     v.is_finite()
                         .then_some(v)
                         .ok_or(DatedEquityTrsError::InvalidValue)

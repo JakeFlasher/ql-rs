@@ -1,4 +1,4 @@
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::YieldTermStructure;
 use ql_models::HullWhite1F;
 
@@ -49,6 +49,7 @@ pub struct NettingSetSwap {
     pub notional: f64,
     pub fixed_rate: f64,
     pub payment_times: Vec<f64>,
+    /// Checked simulations require one accrual fraction per payment.
     pub accruals: Vec<f64>,
     pub is_payer: bool,
 }
@@ -112,19 +113,19 @@ impl NettingSetSwap {
         r_t: T,
     ) -> T {
         let mut fixed = T::zero();
-        let mut last = None;
         let mut last_zcb = None;
         for (i, &tm) in self.payment_times.iter().enumerate() {
             if tm > t {
                 let zcb = model.zcb_price(curve, t, tm, r_t);
                 fixed += T::from_f64(self.fixed_rate * self.accruals.get(i).copied().unwrap_or(1.))
                     * zcb;
-                last = Some(tm);
                 last_zcb = Some(zcb);
             }
         }
-        let Some(_) = last else { return T::zero() };
-        let floating = T::one() - last_zcb.expect("last payment bond price");
+        let Some(last) = last_zcb else {
+            return T::zero();
+        };
+        let floating = T::one() - last;
         let v = if self.is_payer {
             floating - fixed
         } else {
@@ -140,35 +141,56 @@ pub struct NpvCube<T: Real = f64> {
     pub n_paths: usize,
     pub data: Vec<T>,
 }
+
+/// Allocate a rectangular path buffer with checked element and byte counts.
+pub(crate) fn path_buffer<T: Real>(
+    times: usize,
+    paths: usize,
+    components: usize,
+    initial: T,
+) -> Result<Vec<T>, CubeError> {
+    let len =
+        NpvCube::<T>::data_len(components, times, paths).ok_or(CubeError::DimensionOverflow)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)
+        .map_err(|_| CubeError::DimensionOverflow)?;
+    data.resize(len, initial);
+    Ok(data)
+}
+
+pub(crate) fn valid_exposure_times(times: &[f64]) -> bool {
+    !times.is_empty()
+        && times.iter().all(|t| t.is_finite() && *t >= 0.0)
+        && times.windows(2).all(|w| w[0] < w[1])
+}
+
 impl<T: Real> NpvCube<T> {
-    pub fn new(ns: usize, times: Vec<f64>, paths: usize) -> Self {
-        let nt = times.len();
-        let len = ns
-            .checked_mul(nt)
-            .and_then(|x| x.checked_mul(paths))
-            .expect("NpvCube dimensions overflow");
-        Self {
+    pub(crate) fn data_len(ns: usize, times: usize, paths: usize) -> Option<usize> {
+        ns.checked_mul(times)?.checked_mul(paths)
+    }
+
+    fn allocate(ns: usize, times: Vec<f64>, paths: usize) -> Result<Self, CubeError> {
+        let data = path_buffer(times.len(), paths, ns, T::zero())?;
+        Ok(Self {
             n_netting_sets: ns,
             times,
             n_paths: paths,
-            data: vec![T::zero(); len],
-        }
+            data,
+        })
+    }
+
+    pub fn new(ns: usize, times: Vec<f64>, paths: usize) -> Self {
+        Self::allocate(ns, times, paths).expect("NpvCube dimensions overflow")
     }
 
     pub fn try_new(ns: usize, times: Vec<f64>, paths: usize) -> Result<Self, CubeError> {
         if ns == 0 || paths == 0 {
             return Err(CubeError::InvalidPathCount);
         }
-        if times.is_empty()
-            || times.iter().any(|t| !t.is_finite() || *t < 0.0)
-            || times.windows(2).any(|w| w[1] <= w[0])
-        {
+        if !valid_exposure_times(&times) {
             return Err(CubeError::InvalidTimeGrid);
         }
-        ns.checked_mul(times.len())
-            .and_then(|x| x.checked_mul(paths))
-            .ok_or(CubeError::DimensionOverflow)?;
-        Ok(Self::new(ns, times, paths))
+        Self::allocate(ns, times, paths)
     }
     pub fn get(&self, ns: usize, time: usize, path: usize) -> T {
         assert!(ns < self.n_netting_sets, "netting-set index out of bounds");
@@ -218,18 +240,22 @@ pub fn simulate_hw1f_exposure_cube<T: Real>(
         model,
         curve,
         std::slice::from_ref(&swaps),
-        times,
-        n_paths,
+        NpvCube::new(1, times.to_vec(), n_paths),
         seed,
     )
 }
 
-fn validate_simulation_inputs<T: Real>(
+fn try_simulate_hw1f_sets<T: Real, S: AsRef<[NettingSetSwap]>>(
     model: &HullWhite1F<T>,
-    swaps: &[NettingSetSwap],
+    curve: &impl YieldTermStructure<T>,
+    netting_sets: &[S],
     times: &[f64],
     n_paths: usize,
-) -> Result<(), CubeError> {
+    seed: u64,
+) -> Result<NpvCube<T>, CubeError> {
+    if netting_sets.is_empty() {
+        return Err(CubeError::InvalidPathCount);
+    }
     if !model.a.all_lanes_finite() || !model.sigma.all_lanes_finite() {
         return Err(CubeError::NonFiniteInput("Hull-White parameters".into()));
     }
@@ -238,32 +264,29 @@ fn validate_simulation_inputs<T: Real>(
             "negative Hull-White parameter".into(),
         ));
     }
-    if n_paths == 0
-        || times.is_empty()
-        || times.iter().any(|t| !t.is_finite() || *t < 0.0)
-        || times.windows(2).any(|w| w[1] <= w[0])
-    {
-        return Err(if n_paths == 0 {
-            CubeError::InvalidPathCount
-        } else {
-            CubeError::InvalidTimeGrid
-        });
-    }
-    for swap in swaps {
+    for swap in netting_sets.iter().flat_map(AsRef::as_ref) {
         if !swap.notional.is_finite() || !swap.fixed_rate.is_finite() {
             return Err(CubeError::NonFiniteInput("swap notional/rate".into()));
         }
-        if swap
-            .payment_times
-            .iter()
-            .any(|t| !t.is_finite() || *t < 0.0)
+        if swap.payment_times.len() != swap.accruals.len()
+            || swap
+                .payment_times
+                .iter()
+                .any(|t| !t.is_finite() || *t < 0.0)
             || swap.payment_times.windows(2).any(|w| w[1] <= w[0])
             || swap.accruals.iter().any(|x| !x.is_finite() || *x < 0.0)
         {
             return Err(CubeError::InvalidSwap("payment times/accruals".into()));
         }
     }
-    Ok(())
+    let cube = NpvCube::try_new(netting_sets.len(), times.to_vec(), n_paths)?;
+    TapeScope::rollback_on_err(|| {
+        let cube = simulate_hw1f_netting_sets_cube(model, curve, netting_sets, cube, seed);
+        if cube.data.iter().any(|x| !x.all_lanes_finite()) {
+            return Err(CubeError::NonFiniteInput("simulated cube".into()));
+        }
+        Ok(cube)
+    })
 }
 
 /// Checked constructor for a single-netting-set exposure cube.
@@ -275,12 +298,14 @@ pub fn try_simulate_hw1f_exposure_cube<T: Real>(
     n_paths: usize,
     seed: u64,
 ) -> Result<NpvCube<T>, CubeError> {
-    validate_simulation_inputs(model, swaps, times, n_paths)?;
-    let cube = simulate_hw1f_exposure_cube(model, curve, swaps, times, n_paths, seed);
-    if cube.data.iter().any(|x| !x.all_lanes_finite()) {
-        return Err(CubeError::NonFiniteInput("simulated cube".into()));
-    }
-    Ok(cube)
+    try_simulate_hw1f_sets(
+        model,
+        curve,
+        std::slice::from_ref(&swaps),
+        times,
+        n_paths,
+        seed,
+    )
 }
 
 /// Simulate one or more legally distinct netting sets.  Each `AsRef` item is
@@ -289,11 +314,11 @@ fn simulate_hw1f_netting_sets_cube<T: Real, S: AsRef<[NettingSetSwap]>>(
     model: &HullWhite1F<T>,
     curve: &impl YieldTermStructure<T>,
     netting_sets: &[S],
-    times: &[f64],
-    n_paths: usize,
+    mut c: NpvCube<T>,
     seed: u64,
 ) -> NpvCube<T> {
-    let mut c = NpvCube::new(netting_sets.len(), times.to_vec(), n_paths);
+    let times = &c.times;
+    let n_paths = c.n_paths;
     let rng = ql_mc::PhiloxRng::new(seed);
     let mut step_terms = Vec::with_capacity(times.len());
     let mut prev = 0.0;
@@ -390,7 +415,13 @@ pub fn simulate_hw1f_multi_netting_set_cube<T: Real>(
     n_paths: usize,
     seed: u64,
 ) -> NpvCube<T> {
-    simulate_hw1f_netting_sets_cube(model, curve, netting_sets, times, n_paths, seed)
+    simulate_hw1f_netting_sets_cube(
+        model,
+        curve,
+        netting_sets,
+        NpvCube::new(netting_sets.len(), times.to_vec(), n_paths),
+        seed,
+    )
 }
 
 /// Checked multi-netting-set constructor.  Each inner vector is validated and
@@ -403,19 +434,7 @@ pub fn try_simulate_hw1f_multi_netting_set_cube<T: Real>(
     n_paths: usize,
     seed: u64,
 ) -> Result<NpvCube<T>, CubeError> {
-    if netting_sets.is_empty() {
-        return Err(CubeError::InvalidPathCount);
-    }
-    for set in netting_sets {
-        validate_simulation_inputs(model, set, times, n_paths)?;
-    }
-    NpvCube::<T>::try_new(netting_sets.len(), times.to_vec(), n_paths)?;
-    let cube =
-        simulate_hw1f_multi_netting_set_cube(model, curve, netting_sets, times, n_paths, seed);
-    if cube.data.iter().any(|x| !x.all_lanes_finite()) {
-        return Err(CubeError::NonFiniteInput("simulated cube".into()));
-    }
-    Ok(cube)
+    try_simulate_hw1f_sets(model, curve, netting_sets, times, n_paths, seed)
 }
 
 /// Naming-compatible checked alias for callers that use the internal

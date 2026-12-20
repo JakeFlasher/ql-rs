@@ -1,8 +1,8 @@
 use super::engine_dispatch::{
     bump_borrow, bump_conversion_price, bump_credit, bump_credit_node, bump_recovery,
     claims_settled, dispatch_cb_model, no_risk_request, parallel_credit_down_bump,
-    price_without_risk, recovery_bump_span, shift_contract_with_reference, shift_market,
-    try_price_cb,
+    price_without_risk, recovery_bump_span, roll_lifecycle, shift_market, try_price_cb,
+    try_roll_cb_lifecycle,
 };
 use super::types_and_surrogate::{
     BucketedCreditRiskReport, CbArbitrageBacktestReport, CbArbitrageConfig, CbArbitrageMarketStep,
@@ -534,53 +534,41 @@ pub fn decompose_cb_theta(
     let no_risk_request = no_risk_request(request);
     let base_model_price = price_without_risk(contract, market, &no_risk_request)?;
 
-    let mut frozen_shifted_contract =
-        shift_contract_with_reference(contract, shift_days, Some(market.effective_spot()), false)?;
-    frozen_shifted_contract.state = contract.state.clone();
-    let reference_date = market.valuation_date.add_days(shift_days);
-    let mut frozen_date_market = market.clone();
-    frozen_date_market.valuation_date = reference_date;
-    frozen_date_market.discount_curve.reference_date = reference_date;
-    if let Some(curve) = frozen_date_market.credit_curve.as_mut() {
-        curve.reference_date = reference_date;
-    }
-    if let Some(surface) = frozen_date_market.equity_surface.as_mut() {
-        surface.valuation_date = reference_date;
-    }
-    frozen_date_market
-        .dividends
-        .retain(|dividend| dividend.date > reference_date);
-    let cal_price = price_without_risk(
-        &frozen_shifted_contract,
-        &frozen_date_market,
-        &no_risk_request,
-    )?;
-    let pure_calendar_decay_pnl = cal_price - base_model_price;
-
-    let shifted_market = if claims_settled(&frozen_shifted_contract) {
-        frozen_date_market.clone()
+    let roll = roll_lifecycle(contract, shift_days, Some(market.effective_spot()), false)?;
+    let mut horizon = roll.contract;
+    let (cal_price, roll_price, shifted_model_price) = if claims_settled(&horizon) {
+        (0.0, 0.0, 0.0)
     } else {
-        shift_market(market, shift_days, shift_years)?
-    };
-    let roll_price =
-        price_without_risk(&frozen_shifted_contract, &shifted_market, &no_risk_request)?;
-    let curve_rolldown_pnl = roll_price - cal_price;
-
-    let shifted_contract =
-        shift_contract_with_reference(contract, shift_days, Some(market.effective_spot()), false)?;
-    let shifted_model_price =
-        price_without_risk(&shifted_contract, &shifted_market, &no_risk_request)?;
-    let discrete_event_crossing_pnl = shifted_model_price - roll_price;
-    let mut crossed_event_count = 0usize;
-    let mut crossed_coupon_cash = 0.0;
-    for event in contract.event_book.events.iter().filter(|event| {
-        event.date > contract.valuation_date && event.date <= shifted_contract.valuation_date
-    }) {
-        crossed_event_count += 1;
-        if matches!(event.kind, EventKind::Coupon | EventKind::Redemption) {
-            crossed_coupon_cash += event.cash_amount;
+        let shifted_market = shift_market(market, shift_days, shift_years)?;
+        let shifted = price_without_risk(&horizon, &shifted_market, &no_risk_request)?;
+        // Freeze the opening state only for the two attribution prices.
+        horizon.state = contract.state.clone();
+        let rolled = price_without_risk(&horizon, &shifted_market, &no_risk_request)?;
+        let reference_date = horizon.valuation_date;
+        let mut frozen = market.clone();
+        frozen.valuation_date = reference_date;
+        frozen.discount_curve.reference_date = reference_date;
+        if let Some(curve) = frozen.credit_curve.as_mut() {
+            curve.reference_date = reference_date;
         }
-    }
+        if let Some(surface) = frozen.equity_surface.as_mut() {
+            surface.valuation_date = reference_date;
+        }
+        frozen.dividends.retain(|d| d.date > reference_date);
+        let calendar = price_without_risk(&horizon, &frozen, &no_risk_request)?;
+        (calendar, rolled, shifted)
+    };
+    let pure_calendar_decay_pnl = cal_price - base_model_price;
+    let curve_rolldown_pnl = roll_price - cal_price;
+    let discrete_event_crossing_pnl = shifted_model_price - roll_price;
+    let crossed_event_count = horizon
+        .event_book
+        .events
+        .iter()
+        .filter(|event| {
+            event.date > contract.valuation_date && event.date <= horizon.valuation_date
+        })
+        .count();
     let total_horizon_pnl = shifted_model_price - base_model_price;
     Ok(ThetaDecompositionReport {
         base_model_price,
@@ -591,7 +579,7 @@ pub fn decompose_cb_theta(
         pure_calendar_decay_pnl,
         curve_rolldown_pnl,
         discrete_event_crossing_pnl,
-        crossed_coupon_cash,
+        crossed_coupon_cash: roll.paid_cash,
         crossed_event_count,
     })
 }
@@ -736,12 +724,8 @@ pub fn evaluate_cb_xva_exposure_profile(
         let dt = (time - previous_time).max(0.0);
         previous_time = time;
         let shift_days = (time * 365.0).round() as i32;
-        let horizon_contract = shift_contract_with_reference(
-            contract,
-            shift_days,
-            Some(market.effective_spot()),
-            false,
-        )?;
+        let horizon_contract =
+            roll_lifecycle(contract, shift_days, Some(market.effective_spot()), false)?.contract;
         let settled = claims_settled(&horizon_contract);
         let horizon_market = shift_market(market, shift_days, shift_days as f64 / 365.0)?;
         let exchange_cash = if settled { 0.0 } else { par };
@@ -961,10 +945,9 @@ pub fn simulate_cb_arbitrage_pnl_attribution(
     {
         return Err(CbPricingError::UnsupportedClause("backtest requires supplied lifecycle history for historical actions or rolling clauses".into()));
     }
-    let initial_contract = resolve_contract(spec.clone(), calendar, prev_date, None)?;
-    let mut previous_contract = initial_contract.clone();
+    let mut contract = resolve_contract(spec.clone(), calendar, prev_date, None)?;
     let (mut prev_report, mut prev_greeks) =
-        price_and_extended_cb_greeks(&initial_contract, &prev_market, &pricing_request)?;
+        price_and_extended_cb_greeks(&contract, &prev_market, &pricing_request)?;
     let mut pnl_steps = Vec::with_capacity(steps.len());
     let mut cumulative_hedged_pnl = 0.0;
     let mut cumulative_cb_price_pnl = 0.0;
@@ -993,15 +976,14 @@ pub fn simulate_cb_arbitrage_pnl_attribution(
                 "arbitrage carry inputs must be finite".into(),
             ));
         }
-        let current_contract = shift_contract_with_reference(
-            &previous_contract,
+        contract = try_roll_cb_lifecycle(
+            &contract,
             step.valuation_date - prev_date,
             Some(prev_market.effective_spot()),
-            true,
-        )?;
-        previous_contract = current_contract.clone();
+        )?
+        .contract;
         let (current_report, current_greeks) =
-            price_and_extended_cb_greeks(&current_contract, &step.market, &pricing_request)?;
+            price_and_extended_cb_greeks(&contract, &step.market, &pricing_request)?;
         let dt_days = f64::from(step.valuation_date - prev_date);
         let dt_years = dt_days / 365.0;
         let units = config.notional_units;

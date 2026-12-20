@@ -7,6 +7,7 @@ use ql_ad::{Real, TapeScope, try_ift_lift_1d};
 use ql_curves::{CashflowDiscount, DatedCashflowError, YieldTermStructure};
 use ql_instruments::{BarrierType, OptionType, SwapType};
 use ql_math::ou_moments::decay_ratio;
+use ql_math::sample_moments::AntitheticStats;
 use ql_math::{
     PhiloxRng, gauss_hermite, gauss_jacobi, newton_safe_solve_with_guess, probabilist_gauss_hermite,
 };
@@ -186,29 +187,44 @@ fn digital_std<T: Real>(opt: OptionType, f: T, k: T, sd: T, cash: T) -> Res<T> {
 
 /// PSD lower-triangular Cholesky `L` (`L L^T = C`), zeroing rank-deficient pivots cleanly.
 fn cholesky_psd<T: Real>(cov: &[T], m: usize) -> Res<Vec<T>> {
-    let scale = (0..m)
-        .fold(0.0_f64, |a, i| a.max(cov[i * m + i].val().abs()))
-        .max(1.0);
-    let (zero_tol, neg_tol) = (1e-14 * scale, -1e-10 * scale);
     let mut l = vec![T::zero(); m * m];
     for j in 0..m {
-        let diag = (0..j).fold(cov[j * m + j], |d, p| d - l[j * m + p] * l[j * m + p]);
-        if !diag.all_lanes_finite() || diag.val() < neg_tol {
-            return Err(InvalidMarket("covariance matrix is not PSD"));
+        for i in j..m {
+            let residual = (0..j).fold(cov[i * m + j], |a, p| {
+                (-l[i * m + p]).mul_add(l[j * m + p], a)
+            });
+            if !residual.all_lanes_finite() {
+                return Err(InvalidMarket("covariance matrix is not PSD"));
+            }
+            l[i * m + j] = residual;
         }
-        if diag.val() <= zero_tol {
-            if diag.has_nonzero_derivative_lanes() {
-                return Err(NumericalFailure(
-                    "unidentified AD sensitivity at rank-deficient Cholesky pivot",
-                ));
+        let diag = l[j * m + j];
+        let scale = cov[j * m + j].val().abs();
+        // A zero pivot in a PSD matrix requires a zero residual column.
+        // Scale each tolerance by its marginal variances to retain small volatilities.
+        if diag.val() >= -1e-10 * scale
+            && diag.val() <= 1e-14 * scale
+            && (j + 1..m).all(|i| {
+                l[i * m + j].val().abs() <= 1e-12 * scale.sqrt() * cov[i * m + i].val().abs().sqrt()
+            })
+        {
+            for i in j..m {
+                if l[i * m + j].has_nonzero_derivative_lanes() {
+                    return Err(NumericalFailure(
+                        "unidentified AD sensitivity at rank-deficient Cholesky pivot",
+                    ));
+                }
+                l[i * m + j] = T::zero();
             }
             continue;
+        }
+        if diag.val() <= 0.0 {
+            return Err(InvalidMarket("covariance matrix is not PSD"));
         }
         let ljj = diag.sqrt();
         l[j * m + j] = ljj;
         for i in (j + 1)..m {
-            l[i * m + j] =
-                (0..j).fold(cov[i * m + j], |a, p| a - l[i * m + p] * l[j * m + p]) / ljj;
+            l[i * m + j] /= ljj;
         }
     }
     Ok(l)
@@ -388,6 +404,7 @@ impl<T: Real> CommodityApoModel<T> {
 /// Common-random-number Monte Carlo settings for [`DatedCommodityApo::price_monte_carlo`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommodityApoMcConfig {
+    /// Number of simulated paths, at least two. An odd antithetic count ends with one unpaired draw.
     pub paths: usize,
     pub seed: u64,
     pub antithetic: bool,
@@ -430,6 +447,7 @@ pub struct DatedCommodityApoMcValuation<T: Real = f64> {
     pub expected_average: T,
     pub effective_strike: T,
     pub knock_out_probability: f64,
+    /// The requested count, or zero when no simulation was needed.
     pub paths_evaluated: usize,
 }
 
@@ -608,38 +626,37 @@ fn simulate_apo_mc<T: Real>(
         }
     };
     let n_draws = if cfg.antithetic {
-        cfg.paths / 2
+        cfg.paths.div_ceil(2)
     } else {
         cfg.paths
     };
-    let (mut sum, mut mean_p, mut m2_p, mut ko_hits, mut n_eval) = (T::zero(), 0.0, 0.0, 0, 0);
+    let mut stats = AntitheticStats::new(cfg.antithetic);
+    let sample_error = |_| NumericalFailure("invalid Monte Carlo moments");
+    let (mut sum, mut ko_hits) = (T::zero(), 0);
     for draw in 0..n_draws {
         for (b, chunk) in z_buf.chunks_mut(4).enumerate() {
             chunk.copy_from_slice(&rng.normal4(draw as u64, b as u32)[..chunk.len()]);
         }
         let (p1, k1) = eval(&z_buf, 1.0)?;
-        let (sample, kh, pe) = if cfg.antithetic {
+        stats.push(p1.val()).map_err(sample_error)?;
+        ko_hits += usize::from(k1);
+        // Keep the paired AD reduction order, with half weight for a final singleton.
+        if cfg.antithetic && draw < cfg.paths / 2 {
             let (p2, k2) = eval(&z_buf, -1.0)?;
-            ((p1 + p2) * 0.5, usize::from(k1) + usize::from(k2), 2)
+            stats.push(p2.val()).map_err(sample_error)?;
+            ko_hits += usize::from(k2);
+            sum += (p1 + p2) * 0.5;
         } else {
-            (p1, usize::from(k1), 1)
-        };
-        (ko_hits, n_eval) = (ko_hits + kh, n_eval + pe);
-        sum += sample;
-        let d = sample.val() - mean_p;
-        mean_p += d / (draw + 1) as f64;
-        m2_p += d * (sample.val() - mean_p);
+            sum += if cfg.antithetic { p1 * 0.5 } else { p1 };
+        }
     }
-    let se = if n_draws > 1 {
-        (m2_p / ((n_draws - 1) * n_draws) as f64).sqrt()
-    } else {
-        0.0
-    };
+    let (_, se) = stats.finish().map_err(sample_error)?;
+    let weight = if cfg.antithetic { 0.5 } else { 1.0 };
     Ok((
-        sum / n_draws as f64,
+        sum / (cfg.paths as f64 * weight),
         se,
-        ko_hits as f64 / n_eval as f64,
-        n_eval,
+        ko_hits as f64 / cfg.paths as f64,
+        cfg.paths,
     ))
 }
 
@@ -758,11 +775,11 @@ impl<T: Real> DatedCommodityApo<T> {
         TapeScope::rollback_on_err(|| {
             let z = T::zero();
             let (df, base_k, sp, m1_raw) = self.prepare_apo(as_of, dc, disc, model)?;
-            let k_eff = base_k - sp.accrued;
+            let k_eff = fin(base_k - sp.accrued)?;
             let (unit, m1, m2, sd, eff_vol) = if self.payment_date < as_of {
                 (z, z, z, z, z)
             } else if let Some(u) = self.trivial_unit(&sp)? {
-                (u, m1_raw, m1_raw * m1_raw, z, z)
+                (u, m1_raw, fin(m1_raw * m1_raw)?, z, z)
             } else {
                 if self.barrier.is_some() {
                     return Err(InvalidTerms("live barrier requires price_monte_carlo"));
@@ -792,7 +809,7 @@ impl<T: Real> DatedCommodityApo<T> {
                 accrued_average: sp.accrued,
                 future_first_moment: m1,
                 future_second_moment: m2,
-                expected_average: sp.accrued + m1,
+                expected_average: fin(sp.accrued + m1)?,
                 effective_strike: k_eff,
                 matched_std_dev: sd,
                 effective_vol: eff_vol,
@@ -829,11 +846,11 @@ impl<T: Real> DatedCommodityApo<T> {
             let scale = self.quantity * df;
             Ok(DatedCommodityApoMcValuation {
                 npv: fin(scale * unit)?,
-                std_error: se_u * scale.val(),
+                std_error: fin(se_u * scale.val())?,
                 discount_factor: df,
                 accrued_average: sp.accrued,
-                expected_average: sp.accrued + m1,
-                effective_strike: base_k - sp.accrued,
+                expected_average: fin(sp.accrued + m1)?,
+                effective_strike: fin(base_k - sp.accrued)?,
                 knock_out_probability: ko_p,
                 paths_evaluated: n_paths,
             })
@@ -1020,11 +1037,12 @@ fn cross_leg_corr<T: Real>(
         return Err(NumericalFailure("invalid cross-moment"));
     }
     let raw = rel.ln_1p() / (l1.sd * l2.sd);
-    fin(if raw.val().abs() >= 1.0 {
-        T::from_f64(raw.val().signum())
+    let clamped = if raw.val().abs() > 1.0 {
+        raw + T::from_f64(raw.val().signum() - raw.val())
     } else {
         raw
-    })
+    };
+    fin(clamped)
 }
 
 fn log_a2_plus_k<T: Real>(la2: T, k: T) -> (T, T) {
@@ -1354,8 +1372,8 @@ impl<T: Real> DatedCommoditySpreadOption<T> {
                         resolve_leg(&self.leg2, as_of, dc, s1f)?,
                     );
                     let (a1, a2) = (self.weight1 * r1.accrued, self.weight2 * r2.accrued);
-                    let (mu1, mu2) = (self.weight1 * r1.m1, self.weight2 * r2.m1);
-                    let k_eff = self.strike - a1 + a2;
+                    let (mu1, mu2) = (fin(self.weight1 * r1.m1)?, fin(self.weight2 * r2.m1)?);
+                    let k_eff = fin(self.strike - a1 + a2)?;
                     let rho = cross_leg_corr(&r1, &r2, &self.correlation)?;
                     let (u_gh, u_kirk) = price_bivariate_spread(
                         BivSpread {
@@ -1661,7 +1679,7 @@ impl<T: Real> DatedCommoditySwaption<T> {
                     weight: l.weight,
                     forward_price: l.forward,
                     critical_strike: ks,
-                    total_std_dev: l.nu,
+                    total_std_dev: fin(l.nu)?,
                     option_pv: pv,
                 });
             }

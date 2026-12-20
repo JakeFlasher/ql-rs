@@ -323,6 +323,90 @@ fn closed_form_gamma_matches_damped_fft_to_1e9() {
 }
 
 #[test]
+fn mc_counts_each_path_once_in_prices_legs_triggers_and_errors() {
+    let spec = baseline_gamma_spec([0.03, 10.0, -0.55, 0.09, 0.55, 0.5, 4.2]);
+    let price = |num_paths, antithetic| {
+        simulate_il_cococat_mc(
+            &spec,
+            &CocoCatMcConfig {
+                num_paths,
+                steps_per_year: 4,
+                seed: 0,
+                antithetic,
+            },
+        )
+        .unwrap()
+    };
+    let [one, two, three] = [1, 2, 3].map(|n| price(n, false));
+    let [pair, four, five] = [2, 4, 5].map(|n| price(n, true));
+    assert_eq!(price(1, true), one);
+    assert_eq!(pair.total_price_std_err, 0.0);
+    let fields = |p: ql_fixed_income::CocoCatMcReport| {
+        [
+            p.total_price,
+            p.redemption_survival_pv,
+            p.conversion_equity_pv,
+            p.coupon_stream_pv,
+            p.risk_neutral_trigger_prob,
+        ]
+    };
+    // The fifth draw is the third independent draw, with no inverted partner.
+    for (i, value) in fields(five).into_iter().enumerate() {
+        let last = 3.0 * fields(three)[i] - 2.0 * fields(two)[i];
+        let expected = (4.0 * fields(four)[i] + last) / 5.0;
+        assert!((value - expected).abs() < 1e-12);
+    }
+    assert_eq!(five.risk_neutral_trigger_prob, 3.0 / 5.0);
+
+    let second = 2.0 * two.total_price - one.total_price;
+    let other_pair = 2.0 * four.total_price - pair.total_price;
+    let pair_var = (pair.total_price - other_pair).powi(2) / 2.0;
+    let half_diff_sq =
+        ((one.total_price - pair.total_price).powi(2) + (second - other_pair).powi(2)) / 2.0;
+    let expected_se = (9.0 * pair_var + half_diff_sq).sqrt() / 5.0;
+    assert!((two.total_price_std_err - (one.total_price - second).abs() / 2.0).abs() < 1e-12);
+    assert!((four.total_price_std_err - (pair_var / 2.0).sqrt()).abs() < 1e-12);
+    assert!((five.total_price_std_err - expected_se).abs() < 1e-12);
+}
+
+#[test]
+fn mc_checks_grid_size_and_keeps_large_finite_cashflows_representable() {
+    let mut spec = baseline_gamma_spec([0.03, 10.0, -0.55, 0.09, 0.55, 0.5, 4.2]);
+    let cfg = CocoCatMcConfig {
+        num_paths: 4,
+        steps_per_year: 4,
+        seed: 0,
+        antithetic: true,
+    };
+    for (num_paths, steps_per_year) in [(0, 4), (4, 0), (4, u32::MAX as usize), (4, usize::MAX)] {
+        let invalid = CocoCatMcConfig {
+            num_paths,
+            steps_per_year,
+            ..cfg
+        };
+        assert!(matches!(
+            simulate_il_cococat_mc(&spec, &invalid),
+            Err(CocoCatError::InvalidNumericalConfig(_))
+        ));
+    }
+    spec.coupons = CocoCatCouponSchedule::ZeroCoupon;
+    spec.intensity = CatIntensitySchedule::Constant(1e-12);
+    let base = simulate_il_cococat_mc(&spec, &cfg).unwrap();
+    spec.face_value = f64::MAX;
+    let large = simulate_il_cococat_mc(&spec, &cfg).unwrap();
+    assert_eq!(large.total_price, large.redemption_survival_pv);
+    assert!((large.total_price / f64::MAX - base.total_price / 100.0).abs() < 1e-14);
+    assert!(
+        (large.total_price_std_err / f64::MAX - base.total_price_std_err / 100.0).abs() < 1e-14
+    );
+    spec.coupons = CocoCatCouponSchedule::Continuous { coupon_rate: 2.0 };
+    assert_eq!(
+        simulate_il_cococat_mc(&spec, &cfg),
+        Err(CocoCatError::NonFiniteOutput)
+    );
+}
+
+#[test]
 fn analytical_engine_matches_3factor_monte_carlo_across_severities_correlations_and_nu() {
     let mc_cfg = CocoCatMcConfig {
         num_paths: 50_000,

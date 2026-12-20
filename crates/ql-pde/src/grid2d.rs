@@ -1,3 +1,14 @@
+use crate::PdeError;
+use std::alloc::Layout;
+
+// Check both allocations before constructing an individual mesh axis.
+pub(crate) fn checked_grid_size(nt: usize, nx: usize, ny: usize) -> Result<usize, PdeError> {
+    let size = nx.checked_mul(ny).ok_or(PdeError::InvalidGrid)?;
+    Layout::array::<f64>(size).map_err(|_| PdeError::InvalidGrid)?;
+    Layout::array::<(f64, f64, bool)>(nt).map_err(|_| PdeError::InvalidGrid)?;
+    Ok(size)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SinhGrid1D {
     pub nodes: Vec<f64>,
@@ -16,6 +27,11 @@ impl SinhGrid1D {
         let nodes = (0..n)
             .map(|i| focus + c * (lo + (hi - lo) * i as f64 / (n - 1) as f64).sinh())
             .collect::<Vec<_>>();
+        Self::from_nodes(nodes)
+    }
+
+    pub(crate) fn from_nodes(nodes: Vec<f64>) -> Self {
+        let n = nodes.len();
         let mut x = Self {
             nodes,
             first_minus: vec![0.; n],

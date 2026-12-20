@@ -91,9 +91,30 @@ class RestoreTests(unittest.TestCase):
                     path.unlink()
 
     def test_clone_and_checkout_failures_propagate(self):
-        self.pin(self.first, self.root / "missing upstream")
-        with self.assertRaises(subprocess.CalledProcessError):
-            deps.restore(self.root)
-        self.pin("missing-revision")
-        with self.assertRaises(subprocess.CalledProcessError):
-            deps.restore(self.root)
+        for revision, url in [
+            (self.first, self.root / "missing upstream"),
+            ("missing-revision", self.upstream),
+        ]:
+            with self.subTest(revision=revision):
+                self.pin(revision, url)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    deps.restore(self.root)
+                self.assertFalse(self.path.exists())
+
+        self.pin(self.first)
+        deps.restore(self.root)
+        self.assertEqual(self.git(self.path, "rev-parse", "HEAD"), self.first)
+
+    def test_destination_created_during_checkout_is_preserved_and_validated(self):
+        run = subprocess.run
+
+        def concurrent_checkout(args, **kwargs):
+            result = run(args, **kwargs)
+            if "checkout" in args:
+                self.path.write_text("developer file")
+            return result
+
+        with patch.object(deps.subprocess, "run", side_effect=concurrent_checkout):
+            with self.assertRaisesRegex(ValueError, "refusing"):
+                deps.restore(self.root)
+        self.assertEqual(self.path.read_text(), "developer file")

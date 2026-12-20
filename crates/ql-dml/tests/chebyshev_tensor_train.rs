@@ -1037,6 +1037,36 @@ fn chebyshev_tt_edge_cases_1d_2d_large_cross_zero_validation_and_clamping() {
 }
 
 #[test]
+fn tt_construction_rejects_an_unrepresentable_degree_or_coefficient() {
+    use ql_ad::TapeScope;
+    use ql_dml::ChebyshevTtError;
+
+    let guard = TapeScope::guard();
+    let mut cfg = ChebyshevTtConfig {
+        degree: 3,
+        ..ChebyshevTtConfig::default()
+    };
+    // The linear coefficient exceeds MAX even though all samples fit.
+    let fitted = ChebyshevTensorTrain::<f64>::from_function(&[-1.], &[1.], &cfg, |x| {
+        TapeScope::with_active(|t| t.input(x[0]));
+        f64::MAX.copysign(x[0])
+    });
+    assert_eq!(fitted, Err(ChebyshevTtError::InvalidDomain));
+    assert!(guard.stop().unwrap().is_empty());
+
+    let mut tt = ChebyshevTensorTrain::<f64>::from_function(&[-1.], &[1.], &cfg, |x| x[0]).unwrap();
+    tt.degree = usize::MAX;
+    assert_eq!(tt.evaluate(&[0.]), Err(ChebyshevTtError::DimensionMismatch));
+    for degree in [usize::MAX, usize::MAX / 2] {
+        cfg.degree = degree;
+        assert_eq!(
+            ChebyshevTensorTrain::<f64>::from_function(&[-1.], &[1.], &cfg, |_| unreachable!()),
+            Err(ChebyshevTtError::DimensionMismatch)
+        );
+    }
+}
+
+#[test]
 fn chebyshev_tt_multirank_ad_parity_dual_dual2_and_tapevar_rollback() {
     use ql_ad::{Real, TapeScope, TapeVar};
 

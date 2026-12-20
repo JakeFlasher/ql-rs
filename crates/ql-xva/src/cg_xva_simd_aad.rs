@@ -247,10 +247,10 @@ impl SimdDiscountCache {
         trades: &[CgXvaTradeSpec],
         exposure_times: &[f64],
     ) -> Self {
-        let mut times = Vec::with_capacity(pass1.sim_grid.len() + exposure_times.len() + 32);
+        let mut times = Vec::with_capacity(pass1.grid.times.len() + exposure_times.len() + 32);
         let push = |buf: &mut Vec<f64>, t: f64| buf.push(if t == 0.0 { 0.0 } else { t });
         push(&mut times, 0.0);
-        pass1.sim_grid.iter().for_each(|&t| push(&mut times, t));
+        pass1.grid.times.iter().for_each(|&t| push(&mut times, t));
         exposure_times.iter().for_each(|&t| push(&mut times, t));
         for tr in trades {
             match tr {
@@ -373,7 +373,7 @@ impl SimdCrossAssetPropagator {
         let n_ccy = pass1.cam_f64.num_currencies();
         let mut steps = Vec::with_capacity(prop_f64.num_steps());
         for (k, step_f64) in prop_f64.steps().iter().enumerate() {
-            let (s, t) = (pass1.sim_grid[k], pass1.sim_grid[k + 1]);
+            let (s, t) = (pass1.grid.times[k], pass1.grid.times[k + 1]);
             let mut drift: Vec<TapeVar8> = step_f64
                 .drift
                 .iter()
@@ -795,7 +795,7 @@ fn run_pass2_simd(
     n_simd_chunks: usize,
     pass1: &CgXvaPass1State,
 ) -> Result<SimdPass2Output, CamAmcCubeError> {
-    let (n_sim, nt) = (pass1.sim_grid.len(), exposure_times.len());
+    let (n_sim, nt) = (pass1.grid.times.len(), exposure_times.len());
     let (state_dim, z0_idx) = (pass1.cam_f64.state_dim(), pass1.cam_f64.ir_state_idx(0));
 
     // 1. Prefix recording: market inputs, curves, discount cache, hazards, step propagator, t0 MtM.
@@ -828,7 +828,7 @@ fn run_pass2_simd(
     for (j, &fx_spot) in handles.fx_spots.iter().enumerate() {
         x0_8[pass1.cam_f64.fx_state_idx(j)] = fx_spot.ln();
     }
-    let prop_8 = pass1.prop_f64.as_ref().map(|prop_f64| {
+    let prop_8 = pass1.grid.propagator.as_ref().map(|prop_f64| {
         SimdCrossAssetPropagator::from_f64_propagator(prop_f64, pass1, &curves_8, &df_cache)
     });
 
@@ -850,25 +850,28 @@ fn run_pass2_simd(
     }
 
     let h0_sim: Vec<f64> = pass1
-        .sim_grid
+        .grid
+        .times
         .iter()
         .map(|&t| pass1.cam_f64.ir[0].h(t))
         .collect();
     let half_h2_z0_sim: Vec<f64> = pass1
-        .sim_grid
+        .grid
+        .times
         .iter()
         .zip(&h0_sim)
         .map(|(&t, &ht)| 0.5 * ht * ht * pass1.cam_f64.ir[0].zeta(t))
         .collect();
     let df0_sim: Vec<_> = pass1
-        .sim_grid
+        .grid
+        .times
         .iter()
         .map(|&t| df_cache.get(&curves_8, 0, t))
         .collect();
 
-    let mut step_offsets = Vec::with_capacity(pass1.step_ranks.len());
+    let mut step_offsets = Vec::with_capacity(pass1.grid.step_ranks.len());
     let mut running_off = 0usize;
-    for &rank in &pass1.step_ranks {
+    for &rank in &pass1.grid.step_ranks {
         step_offsets.push(running_off);
         running_off += rank;
     }
@@ -897,7 +900,7 @@ fn run_pass2_simd(
     let (mut curr_8, mut next_8, mut z_8) = (
         vec![TapeVar8::zero(); state_dim],
         vec![TapeVar8::zero(); state_dim],
-        vec![TapeVar8::zero(); pass1.max_rank],
+        vec![TapeVar8::zero(); pass1.grid.max_rank],
     );
     let (mut v_chunk, mut n0_chunk) = (vec![TapeVar8::zero(); nt], vec![TapeVar8::one(); nt]);
     let (mut seeds_cva, mut seeds_tot, mut seeds_t0) = (Vec::new(), Vec::new(), Vec::new());
@@ -913,13 +916,13 @@ fn run_pass2_simd(
         num_chunk[0] = TapeVar8::one();
         if let Some(prop) = &prop_8 {
             curr_8.copy_from_slice(&x0_8);
-            for (k, &rank) in pass1.step_ranks.iter().enumerate() {
+            for (k, &rank) in pass1.grid.step_ranks.iter().enumerate() {
                 let step_off = step_offsets[k];
                 for (r, z_slot) in z_8.iter_mut().enumerate().take(rank) {
                     let mut lanes = [0.0_f64; CG_XVA_SIMD_LANES];
                     for (lane, lane_slot) in lanes.iter_mut().enumerate().take(valid_lanes) {
-                        *lane_slot =
-                            pass1.draws[(base_path + lane) * pass1.total_dim + step_off + r];
+                        *lane_slot = pass1.grid.draws
+                            [(base_path + lane) * pass1.grid.total_dim + step_off + r];
                     }
                     *z_slot = TapeVar8::from_simd(F64x8::from_array(lanes));
                 }
@@ -929,7 +932,7 @@ fn run_pass2_simd(
                     h0_sim[k + 1],
                     half_h2_z0_sim[k + 1],
                     df0_sim[k + 1],
-                    pass1.sim_grid[k + 1],
+                    pass1.grid.times[k + 1],
                     next_8[z0_idx],
                 );
                 std::mem::swap(&mut curr_8, &mut next_8);
@@ -938,7 +941,7 @@ fn run_pass2_simd(
 
         let reset_state = |ccy, ts| {
             lookup_ir_reset_state(
-                &pass1.sim_grid,
+                &pass1.grid.times,
                 &states_chunk,
                 state_dim,
                 &pass1.cam_f64,
@@ -946,7 +949,11 @@ fn run_pass2_simd(
                 ts,
             )
         };
-        for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(&pass1.exp_to_sim).enumerate() {
+        for (m, (&t_m, &sim_k)) in exposure_times
+            .iter()
+            .zip(&pass1.grid.exp_to_sim)
+            .enumerate()
+        {
             n0_chunk[m] = num_chunk[sim_k];
             let st = &states_chunk[sim_k * state_dim..(sim_k + 1) * state_dim];
             let mut v = TapeVar8::zero();

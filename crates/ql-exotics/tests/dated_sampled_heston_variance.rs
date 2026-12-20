@@ -1205,9 +1205,9 @@ fn vol_of_vol_gaussian_limit_seasoned_120_fixings_absorbing_atom_and_gt2_rejecti
         close(fl_ad0.d[0], (fl_p - fl0) / 1e-5, 0.05, "d/d(sigma_v) at 0");
     }
 
-    // 2. 120 already-fixed historical observations + 2 unfinished returns succeeds,
-    //    while 120 historical + 3 unfinished stochastic returns returns UnsupportedDynamics
-    //    (unless strike <= booked QV, where the linear shortcut returns exact cash with 0 evals):
+    // 2. 120 already-fixed historical observations + 2 unfinished returns succeeds analytically,
+    //    and 120 historical + 3 unfinished stochastic returns succeeds via the multi-return CTMC
+    //    engine (while strike <= booked QV takes the exact linear shortcut with 0 evals):
     let mut fix_pairs = Vec::with_capacity(121);
     let mut sched_2 = Vec::with_capacity(123);
     for k in -120..=0 {

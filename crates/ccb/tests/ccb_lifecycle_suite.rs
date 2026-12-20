@@ -365,6 +365,48 @@ fn close(date: Date, spot: f64) -> DailyClose {
     }
 }
 
+fn delivery_policy() -> ConversionDeliveryPolicy {
+    ConversionDeliveryPolicy {
+        dividend_entitlement: PendingDividendEntitlement::NoneBeforeDelivery,
+        default_settlement: PendingDefaultSettlement::Zero,
+        adjust_elected_shares_for_corporate_actions: true,
+    }
+}
+
+#[test]
+fn each_resolved_dividend_changes_terms_once_even_with_a_reused_source() {
+    let m = market(d(1, 3), 20.0, 0.0);
+    let mut cfg = JumpAfvPideConfig::default();
+    cfg.afv.smoothing_width = 0.0;
+    cfg.afv.time_steps = 24;
+    cfg.risk.include_greeks = false;
+    cfg.diagnostics.include_convergence = false;
+    let policy = delivery_policy();
+    for second in [d(1, 7), d(1, 10)] {
+        let mut s = spec(d(1, 12));
+        s.conversion_settlement.price_decimals = 2;
+        for (ex_date, amount_per_share) in [(d(1, 6), 1.0), (second, 2.0)] {
+            s.corporate_actions.push(CorporateAction::Dividend {
+                ex_date,
+                amount_per_share,
+                source_id: "dividend".into(),
+            });
+        }
+        let historical = replay(&s, &[], d(1, 10));
+        let c = resolve(s, d(1, 3));
+        assert_eq!(historical.conversion_price, 7.0);
+        assert_eq!(c.current_conversion_price_on(d(1, 7)), 10.0);
+        assert_eq!(c.try_current_conversion_price_on(d(1, 10)), Ok(7.0));
+        let rolled = try_roll_cb_lifecycle(&c, 7, None).unwrap();
+        assert_eq!(rolled.contract.state.conversion_price, 7.0);
+        assert!((price(&c, 20.0) - 17.0 * historical.conversion_ratio).abs() < 1e-10);
+        let delivery =
+            price_cb_with_conversion_delivery_policy(&c, &m, None, &cfg, &policy).unwrap();
+        // A 100-unit face at strike 7 delivers fourteen shares and two units of cash.
+        assert!((delivery.model_price - (14.0 * 17.0 + 2.0)).abs() < 1e-10);
+    }
+}
+
 #[test]
 fn exchangeable_dividends_share_rules_spot_references_and_serde_defaults() {
     let mut s = spec(d(1, 12));
@@ -1361,6 +1403,10 @@ fn w7_f10_dated_default_preserves_contractual_coupon_and_policy() {
             let c = resolve(s, d(1, 8));
             let r = price_lsmc_cb(&c, &market(d(1, 8), 1.0, 0.0), &w7_config()).unwrap();
             assert_eq!(r.total_price, 40.0 + f64::from(accrued));
+            assert_eq!(
+                try_roll_cb_lifecycle(&c, 2, None).unwrap().paid_cash,
+                r.total_price
+            );
             assert_eq!(r.exercise_summary.prob_default, 1.0);
         }
     }
@@ -1884,6 +1930,10 @@ fn w8_r2_f07_resolved_final_coupon_is_earned_once_and_follows_scenario_tail() {
         let mut cfg = w8_lifecycle_game(&c);
         let m = market(d(1, 3), 5.0, 0.0);
         let cash = if included { 100.0 } else { 101.0 };
+        let principal = try_roll_cb_lifecycle(&c, 1, None).unwrap();
+        assert_eq!(principal.paid_cash, cash - 1.0);
+        let coupon = try_roll_cb_lifecycle(&principal.contract, 1, None).unwrap();
+        assert_eq!(coupon.paid_cash, 1.0);
         assert!(
             (solve_cb_institutional_governance_game(&c, &m, &cfg)
                 .unwrap()
@@ -2221,6 +2271,282 @@ fn w16_independent_call_waivers_preserve_other_owner_history() {
     assert!(c.state.in_call_waiver);
 }
 
+fn empty_lifecycle_history() -> CbHistoricalState<'static> {
+    CbHistoricalState {
+        closes: &[],
+        corporate_actions: &[],
+        observed_at: Timestamp("2024-01-12T16:00:00+08:00".into()),
+        missing_observation_policy: MissingObservationPolicy::Skip,
+    }
+}
+
+#[test]
+fn mandatory_election_stops_bond_cash_and_same_day_default_takes_priority() {
+    for (election, default, accrued, expected) in [
+        (4, None, false, 21.0),
+        (4, Some(d(1, 4)), false, 52.0),
+        (4, Some(d(1, 4)), true, 53.0),
+        (4, Some(d(1, 5)), true, 21.0),
+        (12, None, false, 21.0),
+    ] {
+        let date = d(1, election);
+        let mut s = spec(d(1, 12));
+        s.conversion.window_start = date;
+        s.conversion.mandatory_conversion_date = Some(date);
+        s.default_terms.default_date = default;
+        s.default_terms.accrued_coupon = accrued;
+        s.coupons.push(w7_coupon(date));
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: date,
+                fraction: 0.2,
+                source_id: "partial".into(),
+            });
+        let c = resolve(s, d(1, 3));
+        let at_election = try_roll_cb_lifecycle(&c, date - c.valuation_date, None).unwrap();
+        assert_eq!(at_election.paid_cash, expected);
+        let after = try_roll_cb_lifecycle(&at_election.contract, d(1, 12) - date, None).unwrap();
+        assert_eq!(after.paid_cash, 0.0);
+        let replay =
+            try_roll_cb_lifecycle_with_history(&c, d(1, 12), &empty_lifecycle_history()).unwrap();
+        assert_eq!(replay.paid_cash, expected);
+    }
+}
+
+#[test]
+fn live_roll_cannot_replace_a_pending_mandatory_delivery() {
+    let mut s = spec(d(1, 12));
+    s.conversion.window_start = d(1, 5);
+    s.conversion.mandatory_conversion_date = Some(d(1, 5));
+    s.conversion_settlement.settlement_lag_days = 2;
+    let c = resolve(s.clone(), d(1, 3));
+    let delivery = resolve_conversion_delivery(&c, d(1, 5), 1.0, 20.0, &delivery_policy()).unwrap();
+    assert_eq!(delivery.settlement_date, d(1, 9));
+    assert!(matches!(
+        try_roll_cb_lifecycle(&c, 5, None),
+        Err(CbPricingError::UnsupportedClause(_))
+    ));
+    assert!(matches!(
+        try_roll_cb_lifecycle_with_history(&c, d(1, 8), &empty_lifecycle_history()),
+        Err(CbPricingError::UnsupportedClause(_))
+    ));
+    assert_eq!(try_roll_cb_lifecycle(&c, 6, None).unwrap().paid_cash, 0.0);
+    let mut prepaid = s.clone();
+    prepaid.instrument_class = InstrumentClass::Exchangeable;
+    prepaid
+        .corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: d(1, 4),
+            fraction: 1.0,
+            source_id: "full".into(),
+        });
+    prepaid.coupons.push(w7_coupon(d(1, 4)));
+    prepaid.corporate_actions.push(CorporateAction::Dividend {
+        ex_date: d(1, 5),
+        amount_per_share: 0.5,
+        source_id: "after-payment".into(),
+    });
+    let prepaid = resolve(prepaid, d(1, 3));
+    assert_eq!(
+        try_roll_cb_lifecycle(&prepaid, 2, None).unwrap().paid_cash,
+        101.0
+    );
+    assert_eq!(
+        try_roll_cb_lifecycle_with_history(&prepaid, d(1, 5), &empty_lifecycle_history())
+            .unwrap()
+            .paid_cash,
+        101.0
+    );
+    s.default_terms.default_date = Some(d(1, 5));
+    let defaulted = resolve(s, d(1, 3));
+    assert_eq!(
+        try_roll_cb_lifecycle(&defaulted, 5, None)
+            .unwrap()
+            .paid_cash,
+        40.0
+    );
+}
+
+#[test]
+fn closed_lifecycle_claims_stay_closed_without_bypassing_pricing_checks() {
+    let history = empty_lifecycle_history();
+    for (default, mandatory, recovery, cash) in [
+        (true, false, 0.4, 40.0),
+        (true, false, 0.0, 0.0),
+        (true, true, 0.4, 40.0),
+        (false, true, 0.0, 0.0),
+        (false, false, 0.0, 100.0),
+    ] {
+        let mut s = spec(d(1, 12));
+        s.default_terms.default_date = default.then_some(d(1, 4));
+        s.default_terms.recovery_rate = recovery;
+        s.conversion.window_start = d(1, 4);
+        s.conversion.mandatory_conversion_date = mandatory.then_some(d(1, 4));
+        if !mandatory && !default {
+            s.corporate_actions
+                .push(CorporateAction::PartialRedemption {
+                    effective_date: d(1, 4),
+                    fraction: 1.0,
+                    source_id: "full".into(),
+                });
+        }
+        let c = resolve(s, d(1, 3));
+        for roll in [
+            try_roll_cb_lifecycle(&c, 1, None).unwrap(),
+            try_roll_cb_lifecycle_with_history(&c, d(1, 4), &history).unwrap(),
+        ] {
+            let closed = &roll.contract;
+            assert_eq!(roll.paid_cash, cash);
+            assert_eq!(closed.state.outstanding_principal, 0.0);
+            assert_eq!(closed.state.conversion_ratio, 0.0);
+            assert_eq!(closed.state.event_version, closed.event_book.version);
+            assert_eq!(
+                try_conversion_terms_at(closed, Some(d(1, 12)), true)
+                    .unwrap()
+                    .1,
+                0.0
+            );
+            assert!(!closed.conversion_is_available(d(1, 5)));
+            assert_eq!(price(closed, 5.0), 0.0);
+            let m = market(d(1, 4), 5.0, 0.0);
+            let mut request = CbPricingRequest::default();
+            let report = try_price_cb(closed, &m, &request).unwrap();
+            assert_eq!(report.greeks.theta, 0.0);
+            assert_eq!(
+                (report.model_price, report.bond_floor, report.parity),
+                (0.0, 0.0, 0.0)
+            );
+            request.risk.theta_days = 0.0;
+            assert!(try_price_cb(closed, &m, &request).is_err());
+            request.risk.theta_days = 1.0;
+            request.model = CbModel::TfLattice(TfLatticeConfig {
+                steps_per_year: 0,
+                ..Default::default()
+            });
+            assert!(try_price_cb(closed, &m, &request).is_err());
+            for next in [
+                try_roll_cb_lifecycle(closed, 1, None).unwrap(),
+                try_roll_cb_lifecycle_with_history(closed, d(1, 5), &history).unwrap(),
+            ] {
+                assert_eq!(next.paid_cash, 0.0);
+                assert_eq!(next.contract.state, closed.state);
+                assert_eq!(next.contract.event_book, closed.event_book);
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_valuation_and_unpaid_adjusted_maturity_remain_live() {
+    let mut s = spec(d(1, 12));
+    s.default_terms.default_date = Some(d(1, 4));
+    let raw = resolve(s, d(1, 4));
+    assert_eq!(price(&raw, 5.0), 40.0);
+    let unchanged = try_roll_cb_lifecycle(&raw, 0, None).unwrap();
+    assert_eq!(unchanged.paid_cash, 0.0);
+    assert_eq!(unchanged.contract, raw);
+
+    let mut s = spec(d(1, 6));
+    s.coupons.push(w7_coupon(d(1, 6)));
+    let c = resolve(s, d(1, 3));
+    let weekend = try_roll_cb_lifecycle(&c, 3, None).unwrap();
+    assert_eq!(weekend.paid_cash, 0.0);
+    assert_eq!(price(&weekend.contract, 5.0), 101.0);
+    let monday = try_roll_cb_lifecycle(&weekend.contract, 2, None).unwrap();
+    assert_eq!(monday.paid_cash, 101.0);
+    assert_eq!(monday.contract.state.outstanding_principal, 0.0);
+}
+
+#[test]
+fn lifecycle_reconciles_supplied_partials_and_excludes_paid_root_cash() {
+    let partial = |day, fraction, source: &str| CorporateAction::PartialRedemption {
+        effective_date: d(1, day),
+        fraction,
+        source_id: source.into(),
+    };
+    let mut s = spec(d(1, 12));
+    s.coupons.push(w7_coupon(d(1, 8)));
+    s.corporate_actions.push(partial(6, 0.2, "A"));
+    let c = resolve(s, d(1, 3));
+    let history = empty_lifecycle_history();
+    let direct = try_roll_cb_lifecycle(&c, 5, None).unwrap();
+    assert_eq!(direct.paid_cash, 21.0);
+    assert_cash_value(&direct.contract, 80.0);
+    let same_day = try_roll_cb_lifecycle_with_history(&direct.contract, d(1, 8), &history).unwrap();
+    assert_eq!(same_day.paid_cash, 0.0);
+    assert_cash_value(&same_day.contract, 80.0);
+    let saturday = try_roll_cb_lifecycle(&c, 3, None).unwrap();
+    assert_eq!(saturday.paid_cash, 0.0);
+    for (actions, balance) in [
+        (vec![], 80.0),
+        (vec![partial(6, 0.2, "A")], 80.0),
+        (vec![partial(8, 0.2, "A")], 80.0),
+        (vec![partial(6, 0.3, "B")], 56.0),
+        (vec![partial(8, 0.3, "B")], 56.0),
+    ] {
+        let replay = CbHistoricalState {
+            corporate_actions: &actions,
+            ..history.clone()
+        };
+        let rolled = try_roll_cb_lifecycle_with_history(&c, d(1, 8), &replay).unwrap();
+        let monday =
+            try_roll_cb_lifecycle_with_history(&saturday.contract, d(1, 8), &replay).unwrap();
+        assert_eq!(monday.paid_cash, rolled.paid_cash);
+        assert_eq!(monday.contract.state.outstanding_principal, balance);
+        assert_eq!(rolled.paid_cash, 101.0 - balance);
+        assert_eq!(rolled.contract.state.outstanding_principal, balance);
+        assert_cash_value(&rolled.contract, balance);
+        let again =
+            try_roll_cb_lifecycle_with_history(&rolled.contract, d(1, 9), &history).unwrap();
+        assert_eq!(again.paid_cash, 0.0);
+        assert_eq!(again.contract.state.outstanding_principal, balance);
+    }
+    let conflict = [partial(8, 0.3, "A")];
+    assert!(matches!(
+        try_roll_cb_lifecycle_with_history(
+            &c,
+            d(1, 8),
+            &CbHistoricalState {
+                corporate_actions: &conflict,
+                ..history.clone()
+            }
+        ),
+        Err(CbPricingError::Data(
+            CbDataError::ConflictingObservation { .. }
+        ))
+    ));
+    let closes = [close(d(1, 5), 10.0), close(d(1, 4), 10.0)];
+    assert!(matches!(
+        try_roll_cb_lifecycle_with_history(
+            &c,
+            d(1, 8),
+            &CbHistoricalState {
+                closes: &closes,
+                ..history
+            }
+        ),
+        Err(CbPricingError::Data(CbDataError::NonChronological))
+    ));
+}
+
+#[test]
+fn settled_partial_keeps_exact_conversion_entitlement_after_a_roll() {
+    let mut s = spec(d(1, 12));
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: d(1, 4),
+            fraction: 0.8,
+            source_id: "partial".into(),
+        });
+    let c = resolve(s, d(1, 3));
+    let rolled = try_roll_cb_lifecycle(&c, 2, None).unwrap();
+    assert_eq!(rolled.paid_cash, 80.0);
+    let delivery =
+        resolve_conversion_delivery(&rolled.contract, d(1, 12), 1.0, 20.0, &delivery_policy())
+            .unwrap();
+    assert_eq!((delivery.shares, delivery.fixed_cash), (2.0, 0.0));
+}
+
 #[test]
 fn w17_history_only_partial_redemption_pays_cash_once() {
     let original = resolve(spec(d(2, 1)), d(1, 2));
@@ -2238,21 +2564,317 @@ fn w17_history_only_partial_redemption_pays_cash_once() {
     let rolled = try_roll_cb_lifecycle_with_history(&original, d(1, 10), &history).unwrap();
     assert_eq!(rolled.contract.state.outstanding_principal, 80.0);
     assert_eq!(rolled.paid_cash, 20.0);
+
+    let mut s = spec(d(1, 10));
+    s.default_terms.default_date = Some(d(1, 5));
+    s.default_terms.recovery_rate = 0.4;
+    let defaulted = resolve(s, d(1, 2));
+    let rolled = try_roll_cb_lifecycle_with_history(&defaulted, d(1, 10), &history).unwrap();
+    assert_eq!(rolled.paid_cash, 20.0 + 80.0 * 0.4);
+
+    let mut s = spec(d(1, 10));
+    s.coupons.push(w7_coupon(d(1, 10)));
+    s.maturity_redemption_pct = 110.0;
+    for actions in [vec![], vec![action.clone()]] {
+        s.corporate_actions = actions;
+        for included in [false, true] {
+            s.final_coupon_included_in_redemption = included;
+            let c = resolve(s.clone(), d(1, 2));
+            let rolled = try_roll_cb_lifecycle_with_history(&c, d(1, 10), &history).unwrap();
+            let expected = 20.0 + 88.0 + if included { 0.0 } else { 0.8 };
+            assert!((rolled.paid_cash - expected).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn maturity_redeems_only_the_balance_after_same_day_amortization() {
+    for (effective_date, source) in [(d(1, 6), "redemption"), (d(1, 8), "partial")] {
+        let mut s = spec(d(1, 8));
+        s.maturity_redemption_pct = 110.0;
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date,
+                fraction: 0.25,
+                source_id: source.into(),
+            });
+        let c = resolve(s, d(1, 3));
+        assert_eq!(c.state.principal_schedule, [(d(1, 8), 75.0)]);
+        // The Saturday amortization also settles on Monday. Only 75 carries the premium.
+        assert_eq!(try_roll_cb_lifecycle(&c, 5, None).unwrap().paid_cash, 107.5);
+        assert_eq!(price(&c, 1.0), 107.5);
+        assert_eq!(price(&c, 20.0), 25.0 + 7.5 * 20.0);
+    }
+}
+
+#[test]
+fn scheduled_reset_uses_the_remaining_principal_for_conversion_and_delta() {
+    let m = market(d(1, 3), 20.0, 0.0);
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    for (reset_day, repayment) in [(4, Some(4)), (12, None), (12, Some(4)), (12, Some(12))] {
+        let mut s = spec(d(1, 12));
+        s.resets.push(reset(d(1, reset_day), 5.0, "reset"));
+        if let Some(day) = repayment {
+            s.corporate_actions
+                .push(CorporateAction::PartialRedemption {
+                    effective_date: d(1, day),
+                    fraction: 0.2,
+                    source_id: "partial".into(),
+                });
+        }
+        let c = resolve(s, d(1, 3));
+        let paid = if repayment.is_some() { 20.0 } else { 0.0 };
+        let ratio = (100.0 - paid) / 5.0;
+        let expected = paid + ratio * m.spot;
+        let tf = price_tf_lattice(&c, &m, &TfLatticeConfig::default(), &diagnostics).unwrap();
+        let willow =
+            price_willow_tree_cb(&c, &m, &WillowTreeConfig::default(), &diagnostics).unwrap();
+        let ift = price_afv_pde_with_ift_greeks(
+            &c,
+            &m,
+            &AfvPdeConfig {
+                smoothing_width: 0.0,
+                ..Default::default()
+            },
+            &diagnostics,
+        )
+        .unwrap();
+        let two = price_two_factor_cb(
+            &c,
+            &m,
+            &TwoFactorCbConfig {
+                spot_nodes: 15,
+                rate_states: 3,
+                time_steps: 8,
+                rate_volatility: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for value in [
+            tf.total_price,
+            willow.total_price,
+            ift.pde_result.total_price,
+            two.report.total_price,
+            price(&c, m.spot),
+        ] {
+            assert!((value - expected).abs() < 1e-9, "{value} != {expected}");
+        }
+        assert!((ift.delta - ratio).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn terminal_lattices_use_the_post_action_stock_and_conversion_terms_once() {
+    let date = d(1, 12);
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    for (action, parity) in [
+        (
+            CorporateAction::Dividend {
+                ex_date: date,
+                amount_per_share: 2.0,
+                source_id: "dividend".into(),
+            },
+            225.0,
+        ),
+        (
+            CorporateAction::BonusOrSplit {
+                effective_date: date,
+                factor: 2.0,
+                source_id: "split".into(),
+            },
+            200.0,
+        ),
+        (
+            CorporateAction::DownwardReset {
+                effective_date: date,
+                new_price: 5.0,
+                source_id: "reset".into(),
+            },
+            400.0,
+        ),
+    ] {
+        for fraction in [0.0, 0.2] {
+            let mut s = spec(date);
+            s.corporate_actions.push(action.clone());
+            if fraction > 0.0 {
+                s.corporate_actions
+                    .push(CorporateAction::PartialRedemption {
+                        effective_date: date,
+                        fraction,
+                        source_id: "amortization".into(),
+                    });
+            }
+            let c = resolve(s, d(1, 3));
+            let mut m = market(d(1, 3), 20.0, 0.0);
+            if fraction > 0.0 && matches!(action, CorporateAction::Dividend { .. }) {
+                m.dividends.push(DiscreteDividend { date, amount: 2.0 });
+            }
+            let expected = 100.0 * fraction + (1.0 - fraction) * parity;
+            let tf = price_tf_lattice(&c, &m, &TfLatticeConfig::default(), &diagnostics).unwrap();
+            let willow =
+                price_willow_tree_cb(&c, &m, &WillowTreeConfig::default(), &diagnostics).unwrap();
+            for value in [tf.total_price, willow.total_price] {
+                assert!(
+                    (value - expected).abs() < 1e-9,
+                    "{action:?}: {value} != {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn amortization_matches_each_adjusted_date_even_with_reused_sources() {
+    let mut s = spec(d(1, 12));
+    for (date, fraction) in [(d(1, 6), 0.25), (d(1, 10), 0.5)] {
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: date,
+                fraction,
+                source_id: "redemption".into(),
+            });
+    }
+    let c = resolve(s, d(1, 3));
+    let rolled = try_roll_cb_lifecycle(&c, 7, None).unwrap();
+    assert_eq!(rolled.paid_cash, 62.5);
+    assert_eq!(rolled.contract.state.outstanding_principal, 37.5);
+    assert_eq!(rolled.contract.state.conversion_ratio, 3.75);
+    let expected = 62.5 + 3.75 * 20.0;
+    assert_eq!(price(&c, 20.0), expected);
+    let tf = price_tf_lattice(
+        &c,
+        &market(d(1, 3), 20.0, 0.0),
+        &TfLatticeConfig::default(),
+        &DiagnosticsRequest::default(),
+    )
+    .unwrap();
+    assert_eq!(tf.total_price, expected);
+}
+
+#[test]
+fn full_amortization_does_not_restore_principal_at_maturity() {
+    let mut s = spec(d(1, 12));
+    s.corporate_actions
+        .push(CorporateAction::PartialRedemption {
+            effective_date: d(1, 4),
+            fraction: 1.0,
+            source_id: "amortization".into(),
+        });
+    s.holder_puts
+        .push(common::holder_put(d(1, 4), d(1, 12), 120.0, false, None));
+    let c = resolve(s, d(1, 3));
+    assert!(c.exercise_schedules.is_empty());
+    assert_cash_value(&c, 100.0);
+    let m = market(d(1, 3), 5.0, 0.0);
+    let heston = price_heston_stochastic_vol_cb(&c, &m, &HestonCbConfig::default()).unwrap();
+    let two_factor = price_two_factor_cb(
+        &c,
+        &m,
+        &TwoFactorCbConfig {
+            rate_volatility: 0.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for value in [heston.report.total_price, two_factor.report.total_price] {
+        assert!((value - 100.0).abs() < 1e-7, "{value} != 100");
+    }
+}
+
+#[test]
+fn exercise_applies_to_the_balance_after_the_adjusted_principal_payment() {
+    for (effective_date, date) in [(d(1, 6), d(1, 8)), (d(1, 12), d(1, 12))] {
+        for quote in [80.0, 120.0] {
+            let mut s = spec(d(1, 12));
+            s.corporate_actions
+                .push(CorporateAction::PartialRedemption {
+                    effective_date,
+                    fraction: 0.25,
+                    source_id: "amortization".into(),
+                });
+            if quote < 100.0 {
+                s.issuer_calls
+                    .push(common::issuer_call(date, date, quote, false, None));
+            } else {
+                s.holder_puts
+                    .push(common::holder_put(date, date, quote, false, None));
+            }
+            let c = resolve(s.clone(), d(1, 3));
+            let exercise = c
+                .events_on(date)
+                .iter()
+                .find(|e| e.kind.is_exercise())
+                .unwrap();
+            assert_eq!(exercise.cash_amount, 0.75 * quote);
+            assert_cash_value(&c, 25.0 + 0.75 * quote);
+            s.coupons.push(w7_coupon(date));
+            assert_cash_value(&resolve(s, d(1, 3)), 26.0 + 0.75 * quote);
+        }
+    }
+}
+
+fn assert_cash_value(c: &ResolvedConvertibleBond, expected: f64) {
+    let m = market(c.valuation_date, 5.0, 0.0);
+    let diagnostics = DiagnosticsRequest {
+        include_convergence: false,
+        ..Default::default()
+    };
+    let tf = price_tf_lattice(c, &m, &TfLatticeConfig::default(), &diagnostics).unwrap();
+    let willow = price_willow_tree_cb(c, &m, &WillowTreeConfig::default(), &diagnostics).unwrap();
+    let afv = price_afv_pde(
+        c,
+        &m,
+        &AfvPdeConfig {
+            smoothing_width: 0.0,
+            ..Default::default()
+        },
+        &diagnostics,
+    )
+    .unwrap();
+    let coupled = price_coupled_clause_afv_pde(
+        c,
+        &m,
+        &CoupledClausePdeConfig {
+            spot_nodes: 21,
+            strike_layers: 1,
+            soft_call_buckets: 1,
+            put_buckets: 1,
+            smoothing_width: 1e-10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for value in [
+        price(c, 5.0),
+        tf.total_price,
+        willow.total_price,
+        afv.total_price,
+        coupled.total_price,
+    ] {
+        assert!((value - expected).abs() < 1e-9, "{value} != {expected}");
+    }
 }
 
 #[test]
 fn w16_amortization_default_same_date_uses_cashflow_before_default() {
-    let mut s = spec(d(2, 1));
+    let mut s = spec(d(1, 5));
     s.corporate_actions
         .push(CorporateAction::PartialRedemption {
-            effective_date: d(1, 12),
+            effective_date: d(1, 4),
             fraction: 0.2,
             source_id: "partial".into(),
         });
-    s.default_terms.default_date = Some(d(1, 12));
+    s.default_terms.default_date = Some(d(1, 4));
     s.default_terms.recovery_rate = 0.4;
     let c = resolve(s, d(1, 3));
-    let events = c.events_on(d(1, 12));
+    let events = c.events_on(d(1, 4));
     let default = events
         .iter()
         .find(|e| matches!(e.kind, EventKind::Default))
@@ -2261,7 +2883,81 @@ fn w16_amortization_default_same_date_uses_cashflow_before_default() {
     assert_eq!(default.cash_amount, 32.0);
     assert_eq!(paid.cash_amount, 20.0);
     assert_eq!(default.cash_amount + paid.cash_amount, 52.0);
+    assert_cash_value(&c, 52.0);
+    let rolled = try_roll_cb_lifecycle(&c, 1, None).unwrap();
+    assert_eq!(rolled.paid_cash, 52.0);
+    assert_eq!(
+        try_roll_cb_lifecycle(&rolled.contract, 1, None)
+            .unwrap()
+            .paid_cash,
+        0.0
+    );
+    assert_eq!(try_roll_cb_lifecycle(&c, 2, None).unwrap().paid_cash, 52.0);
+    let history = CbHistoricalState {
+        closes: &[],
+        corporate_actions: &c.spec.spec.corporate_actions,
+        observed_at: Timestamp("2024-01-05T16:00:00+08:00".into()),
+        missing_observation_policy: MissingObservationPolicy::Skip,
+    };
+    let replayed = try_roll_cb_lifecycle_with_history(&c, d(1, 5), &history).unwrap();
+    assert_eq!(replayed.paid_cash, 52.0);
+
+    // The institutional game defaults before payments, on the full outstanding debt.
+    let m = market(d(1, 3), 5.0, 0.0);
+    let game = solve_cb_institutional_governance_game(&c, &m, &w8_lifecycle_game(&c)).unwrap();
+    assert_eq!(game.holder_price_per_unit, 40.0);
 }
+
+#[test]
+fn theta_and_exposure_follow_the_ex_claim_lifecycle() {
+    let m = market(d(1, 3), 5.0, 0.0);
+    let exit = d(1, 4);
+    for (default, mandatory, fraction, cash, live) in [
+        (true, false, 0.2, 52.0, 0.0),
+        (false, true, 0.2, 21.0, 0.0),
+        (false, false, 1.0, 101.0, 0.0),
+        (false, false, 0.2, 21.0, 80.0),
+    ] {
+        let mut s = spec(d(1, 12));
+        s.default_terms.default_date = default.then_some(exit);
+        s.default_terms.accrued_coupon = false;
+        s.conversion.window_start = exit;
+        s.conversion.mandatory_conversion_date = mandatory.then_some(exit);
+        s.coupons.push(w7_coupon(exit));
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: exit,
+                fraction,
+                source_id: "amortization".into(),
+            });
+        let c = resolve(s, m.valuation_date);
+        let mut request = CbPricingRequest::default();
+        for days in [1, 2, 9] {
+            request.risk.theta_days = f64::from(days);
+            let theta = decompose_cb_theta(&c, &m, &request).unwrap();
+            let price = try_price_cb(&c, &m, &request).unwrap();
+            let remaining = if days == 9 { 0.0 } else { live };
+            assert_eq!(theta.shifted_model_price, remaining);
+            assert_eq!(theta.crossed_coupon_cash, cash + live - remaining);
+            assert_eq!(
+                theta.crossed_event_count,
+                2 + usize::from(default || mandatory || live > remaining)
+            );
+            assert_eq!(
+                price.greeks.theta,
+                (remaining - price.model_price) / f64::from(days)
+            );
+            assert_eq!(price.greeks.theta, theta.total_theta_per_day);
+        }
+        if live == 0.0 {
+            let xva = evaluate_cb_xva_exposure_profile(&c, &m, &xva_terms(), 24, 3).unwrap();
+            assert!(xva.profile.iter().all(|p| p.expected_mark_to_market == 0.0
+                && p.expected_positive_exposure == 0.0
+                && p.expected_negative_exposure == 0.0));
+        }
+    }
+}
+
 #[test]
 fn w16_lifecycle_roll_preserves_principal_and_requires_dividend_reference() {
     let mut s = spec(d(2, 1));
@@ -2276,7 +2972,7 @@ fn w16_lifecycle_roll_preserves_principal_and_requires_dividend_reference() {
         CorporateAction::Dividend {
             ex_date: d(1, 5),
             amount_per_share: 1.0,
-            source_id: "dividend".into(),
+            source_id: "partial".into(),
         },
     ];
     let c = resolve(s, d(1, 3));
@@ -2346,14 +3042,7 @@ fn w16_pricing_horizons_use_spot_without_relaxing_lifecycle_history() {
         },
         ..Default::default()
     };
-    let xva_spec = CbXvaCounterpartySpec {
-        counterparty_hazard_rate: 0.02,
-        counterparty_lgd: 0.6,
-        own_hazard_rate: 0.01,
-        own_lgd: 0.6,
-        funding_spread: 0.01,
-        collateral_threshold: 0.0,
-    };
+    let xva_spec = xva_terms();
     for contract in [&cb, &eb] {
         let price = try_price_cb(contract, &m, &request).unwrap();
         let theta = decompose_cb_theta(contract, &m, &request).unwrap();
@@ -2377,6 +3066,17 @@ fn w16_pricing_horizons_use_spot_without_relaxing_lifecycle_history() {
             .iter()
             .all(|v| v.is_finite())
         }));
+    }
+}
+
+fn xva_terms() -> CbXvaCounterpartySpec {
+    CbXvaCounterpartySpec {
+        counterparty_hazard_rate: 0.02,
+        counterparty_lgd: 0.6,
+        own_hazard_rate: 0.01,
+        own_lgd: 0.6,
+        funding_spread: 0.01,
+        collateral_threshold: 0.0,
     }
 }
 

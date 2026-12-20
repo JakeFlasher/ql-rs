@@ -80,6 +80,147 @@ mod credit_suite {
     }
 
     #[test]
+    fn cds_bootstrap_stops_at_each_quoted_maturity_including_short_stubs() {
+        let (d, discount, _) = strip();
+        let quotes = [0.1, 0.9, 1.1].map(|maturity_years| CdsQuote {
+            maturity_years,
+            par_spread: 0.01 + 0.002 * maturity_years,
+        });
+        let calibrated =
+            CalibratedCreditCurve::bootstrap(d, discount.clone(), 0.4, &quotes).unwrap();
+        for (i, times) in [
+            vec![0.1],
+            vec![0.25, 0.5, 0.75, 0.9],
+            vec![0.25, 0.5, 0.75, 1.0, 1.1],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut cds = benchmark(quotes[i]);
+            cds.payment_times = times;
+            cds.accrual_fractions
+                .push(quotes[i].maturity_years - cds.accrual_fractions.len() as f64 * 0.25);
+            let v = IsdaCdsEngine::try_price(&cds, &discount, &calibrated.curve).unwrap();
+            assert!((v.fair_spread - quotes[i].par_spread).abs() < 1e-12);
+            let (_, risk) = calibrated.value_and_par_cs01_portfolio(&[cds], &discount);
+            for (j, value) in risk.into_iter().enumerate() {
+                let expected = if i == j { v.risky_annuity } else { 0.0 };
+                assert!((value - expected).abs() < 1e-12);
+            }
+        }
+    }
+
+    fn direct_portfolio_risk(
+        calibrated: &CalibratedCreditCurve,
+        discount: &DiscountCurve,
+        portfolio: &[CreditDefaultSwap],
+    ) -> (f64, Vec<f64>) {
+        calibrated.value_and_par_cs01(|curve| {
+            let discount_ad = discount.to_ad_curve(
+                &discount
+                    .discounts
+                    .iter()
+                    .map(|&x| ql_ad::TapeVar::from_f64(x))
+                    .collect::<Vec<_>>(),
+            );
+            portfolio
+                .iter()
+                .map(|cds| IsdaCdsEngine::price(cds, &discount_ad, curve).npv)
+                .fold(ql_ad::TapeVar::from_f64(0.0), |a, x| a + x)
+        })
+    }
+
+    #[test]
+    fn cached_cds_portfolio_matches_direct_at_discount_knots_and_exact_coupon_times() {
+        let (d, discount, quotes) = strip();
+        let calibrated = CalibratedCreditCurve::bootstrap(d, discount, 0.4, &quotes).unwrap();
+        let discount = DiscountCurve::new(
+            d,
+            vec![0.7, 2.0],
+            vec![(-0.01_f64).exp(), (-0.41_f64).exp()],
+        );
+        let compare = |portfolio: &[CreditDefaultSwap]| {
+            let (pv, risk) = calibrated.value_and_par_cs01_portfolio(portfolio, &discount);
+            let (expected, direct) = direct_portfolio_risk(&calibrated, &discount, portfolio);
+            assert!((pv - expected).abs() < 1e-13, "{pv} vs {expected}");
+            for (x, y) in risk.into_iter().zip(direct) {
+                assert!((x - y).abs() < 1e-12, "{x} vs {y}");
+            }
+        };
+        let mut trade = benchmark(quotes[0]);
+        trade.payment_times = vec![2.0];
+        trade.accrual_fractions.clear();
+        compare(std::slice::from_ref(&trade));
+        trade.payment_times = vec![0.1, 0.2, 0.3];
+        compare(std::slice::from_ref(&trade));
+        let mut other = trade.clone();
+        other.side = ProtectionSide::Seller;
+        other.accrual_fractions = vec![0.1, 0.12, 0.1];
+        other.payment_times.extend([1.0_f64.next_up(), 2.0]);
+        let mut shifted = other.clone();
+        shifted.payment_times[1] = 0.18;
+        // The schedules meet again at 0.3. Earlier exposure still differs.
+        compare(&[other.clone(), shifted, other, trade.clone()]);
+        trade.accrual_fractions = vec![0.0; 3];
+        compare(std::slice::from_ref(&trade));
+
+        let mut malformed = calibrated;
+        malformed.curve.hazard_rates.clear();
+        malformed.curve.pillar_times.clear();
+        let (pv, risk) = malformed.value_and_par_cs01_portfolio(&[trade], &discount);
+        assert!(pv.is_nan() && risk.iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn cds_invalid_discounts_and_unrepresentable_legs_rewind_the_tape() {
+        use ql_ad::{TapeScope, TapeVar};
+        use ql_curves::FlatForwardCurve;
+        let (d, discount, quotes) = strip();
+        let calibrated = CalibratedCreditCurve::bootstrap(d, discount, 0.4, &quotes).unwrap();
+        for (rate, notional, spread, alpha) in [
+            (1000.0, 1.0, 0.01, 1.0),            // discount underflows to zero
+            (0.0, f64::MAX, 2.0, 1.0),           // coupon coefficient
+            (0.0, f64::MAX, 1.0, 2.0),           // premium leg
+            (-1.0, 1.0, 0.01, f64::MAX),         // risky annuity
+            (0.0, 1.0, 0.01, f64::from_bits(1)), // fair spread
+            (0.0, f64::MAX, 2.0, 0.0),           // legitimate zero annuity
+        ] {
+            let trade = CreditDefaultSwap {
+                notional,
+                running_spread: spread,
+                payment_times: vec![1.0],
+                accrual_fractions: vec![alpha],
+                ..benchmark(quotes[0])
+            };
+            {
+                let _guard = TapeScope::guard();
+                let hazard = TapeScope::with_active(|t| t.input(0.02));
+                let curve = SurvivalProbabilityCurve::new(d, vec![1.0], vec![hazard]);
+                let discount = FlatForwardCurve::new(d, TapeVar::from_f64(rate));
+                let before = TapeScope::with_active(|t| t.len());
+                let error = IsdaCdsEngine::try_price(&trade, &discount, &curve).unwrap_err();
+                assert_eq!(
+                    error,
+                    if alpha == 0.0 {
+                        CreditError::ZeroRiskyAnnuity
+                    } else {
+                        CreditError::InvalidInput
+                    }
+                );
+                assert_eq!(TapeScope::with_active(|t| t.len()), before);
+            }
+            let discount = FlatForwardCurve::new(d, rate);
+            let (pv, risk) = calibrated.value_and_par_cs01_portfolio(&[trade], &discount);
+            if alpha == 0.0 {
+                assert_eq!(pv, 0.0);
+                assert!(risk.iter().all(|v| *v == 0.0));
+            } else {
+                assert!(pv.is_nan() && risk.iter().all(|v| v.is_nan()));
+            }
+        }
+    }
+
+    #[test]
     fn ift_par_cs01_matches_rebootstrap_central_fd() {
         let (d, discount, quotes) = strip();
         let calibrated =
@@ -98,19 +239,9 @@ mod credit_suite {
                 accrual_fractions: vec![0.25; i * 4],
             })
             .collect();
-        let (value, cs01) = calibrated.value_and_par_cs01(|curve| {
-            let discount_ad = discount.to_ad_curve(
-                &discount
-                    .discounts
-                    .iter()
-                    .map(|&x| ql_ad::TapeVar::from_f64(x))
-                    .collect::<Vec<_>>(),
-            );
-            portfolio
-                .iter()
-                .map(|cds| IsdaCdsEngine::price(cds, &discount_ad, curve).npv)
-                .fold(ql_ad::TapeVar::from_f64(0.0), |a, x| a + x)
-        });
+        let (value, cs01) = direct_portfolio_risk(&calibrated, &discount, &portfolio);
+        let (cached, cached_risk) = calibrated.value_and_par_cs01_portfolio(&portfolio, &discount);
+        assert!((cached - value).abs() < 1e-8);
         let direct: f64 = portfolio
             .iter()
             .map(|cds| IsdaCdsEngine::price(cds, &discount, &calibrated.curve).npv)
@@ -135,6 +266,7 @@ mod credit_suite {
                 .map(|x| IsdaCdsEngine::price(x, &discount, &cm).npv)
                 .sum();
             let fd = (vp - vm) / (2.0 * h);
+            assert!((cached_risk[j] - fd).abs() < 1e-5 * fd.abs().max(1.0));
             assert!(
                 (cs01[j] - fd).abs() < 1e-5 * fd.abs().max(1.0),
                 "j={j} ad={} fd={fd}",
@@ -151,16 +283,19 @@ mod credit_suite {
 }
 
 #[test]
-fn bootstrap_quotes_rejects_non_finite_quotes() {
+fn bootstrap_quotes_rejects_invalid_or_unrepresentable_maturities() {
     let date = ql_time::Date::from_ymd(2024, 1, 1).unwrap();
     let discount = ql_curves::DiscountCurve::new(date, vec![1.0], vec![0.98]);
-    let bad = [ql_credit::CdsQuote {
-        maturity_years: f64::NAN,
-        par_spread: 0.01,
-    }];
-    assert!(
-        ql_credit::SurvivalProbabilityCurve::bootstrap_quotes(date, discount, 0.4, &bad).is_err()
-    );
+    for maturity_years in [f64::NAN, f64::MAX] {
+        let bad = [CdsQuote {
+            maturity_years,
+            par_spread: 0.01,
+        }];
+        assert_eq!(
+            SurvivalProbabilityCurve::bootstrap_quotes(date, discount.clone(), 0.4, &bad),
+            Err(CreditError::InvalidInput)
+        );
+    }
 }
 
 #[test]
@@ -831,6 +966,41 @@ fn cds_splits_discount_slope_knot_inside_coupon() {
     let endpoint_only = DiscountCurve::new(as_of, vec![2.0], vec![d2]);
     let naive = IsdaCdsEngine::price(&cds, &endpoint_only, &credit);
     assert!((split.protection_leg_npv - naive.protection_leg_npv).abs() > 1e-4);
+
+    // One unit of cumulative hazard between adjacent representable pillars.
+    let jump = SurvivalProbabilityCurve::new(
+        as_of,
+        vec![1.0, 1.0_f64.next_up(), 2.0],
+        vec![0.0, 1.0 / f64::EPSILON, 0.0],
+    );
+    let flat = DiscountCurve::new(as_of, vec![2.0], vec![1.0]);
+    let value = IsdaCdsEngine::try_price(&cds, &flat, &jump).unwrap();
+    assert!((value.protection_leg_npv - 0.6 * (1.0 - (-1.0_f64).exp())).abs() < 1e-15);
+
+    let dt = f64::EPSILON;
+    let mut stub = CreditDefaultSwap {
+        running_spread: 1.0,
+        recovery_rate: 0.0,
+        payment_times: vec![1.0, 1.0 + dt],
+        accrual_fractions: vec![0.0, dt],
+        ..cds
+    };
+    let value = IsdaCdsEngine::try_price(&stub, &flat, &jump).unwrap();
+    let survival = (-1.0_f64).exp();
+    assert!((value.accrual_on_default_npv / dt - (1.0 - 2.0 * survival)).abs() < 1e-15);
+
+    // At the par rate, the hazard derivative is the final period's risky annuity.
+    stub.running_spread = dt.recip();
+    let calibrated = CalibratedCreditCurve {
+        curve: jump,
+        quotes: vec![],
+        sensitivity: nalgebra::DMatrix::identity(3, 3),
+        discount: flat.clone(),
+        recovery_rate: 0.0,
+    };
+    let (pv, risk) = calibrated.value_and_par_cs01_portfolio(&[stub], &flat);
+    assert!(pv.abs() < 1e-15);
+    assert!((risk[1] / dt - (1.0 - survival)).abs() < 1e-15);
 }
 
 mod credit_repairs {
@@ -1226,15 +1396,19 @@ fn legacy_base_correlation_clamps_unfittable_quotes_with_finite_pricing_parity()
     }
 }
 
+fn flat_annuity(rate: f64, t: f64) -> f64 {
+    if rate == 0.0 {
+        t
+    } else {
+        -(-rate * t).exp_m1() / rate
+    }
+}
+
 #[test]
 fn discounted_credit_annuities_have_the_correct_sign_and_zero_rate_limit() {
     for rate in [-0.03_f64, 0.0, 1e-9, 0.05] {
         let t = 5.0;
-        let expected = if rate == 0.0 {
-            t
-        } else {
-            -(-rate * t).exp_m1() / rate
-        };
+        let expected = flat_annuity(rate, t);
         let clean =
             evaluate_okane_isda_standard_cds_upfront_triangle(&OKaneIsdaStandardCdsUpfrontSpec {
                 notional_amount: 1.0,
@@ -1257,16 +1431,103 @@ fn discounted_credit_annuities_have_the_correct_sign_and_zero_rate_limit() {
             spread_lognormal_vol_sigma: 0.4,
         };
         let report = evaluate_schonbucher_cds_swaption_and_fep(&spec);
-        let fep_kernel = if rate == 0.0 {
-            1.0
-        } else {
-            -(-rate).exp_m1() / rate
-        };
+        let fep_kernel = flat_annuity(rate, 1.0);
         assert!((report.forward_risky_annuity_rpv01 - (-rate).exp() * expected).abs() < 1e-13);
         assert!((report.front_end_protection_pv - 0.012 * fep_kernel).abs() < 1e-14);
         assert!(report.knockout_payer_swaption_bps.is_finite());
         assert!(report.non_knockout_payer_swaption_bps.is_finite());
         assert!(report.risky_put_call_parity_error < 1e-14);
+        let payer = evaluate_schonbucher_jamshidian_survival_measure_payer_cds_swaption(
+            &SchonbucherJamshidianCdsSwaptionSpec {
+                notional_n: 1.0,
+                short_term_hazard_rate_lambda0: spec.hazard_rate_lambda,
+                forward_hazard_rate_lambda_fwd: spec.hazard_rate_lambda,
+                strike_spread_k: spec.strike_spread_k,
+                spread_volatility_sigma_s: spec.spread_lognormal_vol_sigma,
+                recovery_rate_rec: spec.recovery_rate,
+                risk_free_rate_r: spec.risk_free_rate,
+                option_expiry_years_ta: 1.0,
+                cds_maturity_years_tb: 1.0 + t,
+            },
+        );
+        assert!(
+            (payer.forward_risky_annuity_rpv01 - report.forward_risky_annuity_rpv01).abs() < 1e-13
+        );
+        assert!((payer.front_end_protection_pv - report.front_end_protection_pv).abs() < 1e-14);
+
+        let lock = evaluate_okane_brigo_recovery_lock_and_digital_default_swap(
+            &OkaneBrigoRecoveryLockCdsSpec {
+                market_cds_spread_s_mkt: 0.012,
+                conventional_quoting_recovery_r_conv: 0.4,
+                expected_physical_recovery_r_bar: 0.4,
+                recovery_lock_strike_r_lock: 0.5,
+                hazard_recovery_correlation_rho: -0.45,
+                recovery_volatility_sigma_r: 0.0,
+                risk_free_rate_r: rate - 0.02,
+                maturity_years_t: t,
+            },
+        );
+        assert!((lock.digital_default_swap_par_spread - 0.02).abs() < 1e-15);
+        assert!((lock.recovery_lock_swap_present_value - 0.002 * expected).abs() < 1e-15);
+    }
+}
+
+#[test]
+fn at1_coupon_and_clayton_tranche_preserve_signed_rate_sensitivities() {
+    use ql_ad::Dual2;
+    let c = Dual2::<1>::from_value;
+    let t = 5.0;
+    for rate in [-0.03_f64, 0.0, 1e-9, 0.05] {
+        let r = Dual2::variable(rate, 0);
+        let annuity = flat_annuity(rate, t);
+        let coco = evaluate_feds_despiegeleer_at1_coco_dual_trigger(
+            &FedsDeSpiegeleerAt1CocoDualTriggerSpec {
+                notional: c(100.0),
+                coupon_rate: c(0.08),
+                maturity: c(t),
+                risk_free_rate: r,
+                initial_cet1_ratio: c(0.20),
+                mechanical_cet1_trigger: c(0.07),
+                ponv_cet1_trigger: c(0.05),
+                supervisory_ponv_hazard_lambda: c(0.0),
+                asset_volatility: c(0.1),
+                cet1_asset_elasticity: c(0.025),
+                initial_stock_price: c(20.0),
+                conversion_price: c(15.0),
+                floor_stock_price: c(5.0),
+                existing_common_shares: c(100.0),
+                write_down_fraction: c(0.5),
+                is_equity_conversion: true,
+            },
+        );
+        assert!(coco.total_dual_trigger_prob.val < 1e-100);
+        let a = coco.coupon_leg_pv / 8.0;
+        assert!((a.val - annuity).abs() < 1e-13);
+        // Differentiate r A(r) = 1 - exp(-rt) without dividing by the rate.
+        let df = (-rate * t).exp();
+        assert!((a.val + rate * a.d1[0] - t * df).abs() < 1e-13);
+        assert!((2.0 * a.d1[0] + rate * a.d2[0][0] + t * t * df).abs() < 1e-12);
+
+        let tranche = evaluate_schonbucher_archimedean_clayton_copula_cdo_tranche_loss(
+            &SchonbucherClaytonCopulaCdoSpec {
+                pool_hazard_rate_lambda: c(0.022),
+                recovery_rate_r: c(0.40),
+                clayton_dependence_theta: c(0.65),
+                attachment_point_ka: c(0.03),
+                detachment_point_kb: c(0.07),
+                risk_free_rate_r: r,
+                maturity_years_t: c(t),
+            },
+        );
+        let loss = tranche.expected_tranche_loss_fraction.val;
+        let spread = tranche.fair_tranche_par_spread;
+        let expected = df.sqrt() * loss / (annuity * (1.0 - 0.5 * loss));
+        assert!((spread.val - expected).abs() < 1e-14);
+        if rate == 0.0 {
+            assert!((a.d2[0][0] - t.powi(3) / 3.0).abs() < 1e-12);
+            assert!(spread.d1[0].abs() < 1e-14);
+            assert!((spread.d2[0][0] + spread.val * t * t / 12.0).abs() < 1e-13);
+        }
     }
 }
 

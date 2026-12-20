@@ -3,11 +3,12 @@ mod common;
 use common::{Curve, near, ymd};
 use ql_ad::{ArenaTape, Dual, Dual2, Real, TapeScope, TapeVar};
 use ql_curves::{
-    CashflowDiscount, FixingPolicy, FlatForwardCurve, IndexFixings, RateIndex, SwapPayment,
-    SwapValuationDates, YieldTermStructure,
+    CashflowDiscount, Compounding, FixingPolicy, FlatForwardCurve, IndexFixings, InterestRate,
+    RateIndex, SwapPayment, SwapValuationDates, YieldTermStructure,
 };
 use ql_instruments::{
-    DatedIborSwap, DatedIborSwapTerms, IborCouponConvention, IndexMarket, SwapType,
+    DatedIborSwap, DatedIborSwapTerms, IborCouponConvention, IndexMarket, SwapType, YieldCashflow,
+    try_cashflows_npv_at_yield,
 };
 use ql_math::{probabilist_gauss_hermite, quadrature::gauss_legendre};
 use ql_models::HullWhite1F;
@@ -19,8 +20,8 @@ use ql_rates::{
     TenorSwaptionTransport, TenorVolError,
 };
 use ql_time::{
-    BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Period, Schedule,
-    ScheduleBuilder, Thirty360Convention,
+    BitsetCalendar, BusinessDayConvention, Date, DateGenerationRule, DayCounter, Frequency, Period,
+    Schedule, ScheduleBuilder, Thirty360Convention,
 };
 use std::sync::Arc;
 
@@ -130,7 +131,7 @@ struct QuadSwapData {
     t_settle: f64,
     df_d_settle: f64,
     dt_gap: f64,
-    fixed: Vec<(f64, f64, f64)>, // (t_pay, fraction, df_d_pay)
+    fixed: Vec<(f64, f64, f64, f64)>, // (t_pay, fraction, df_d_pay, cum_dt)
     float: Vec<QuadFloatCoupon>,
 }
 
@@ -167,12 +168,38 @@ impl QuadSwapData {
 
         let mut fixed = Vec::new();
         let mut first_start = None;
+        let mut last_pay: Option<Date> = None;
+        let mut cum_dt = 0.0;
         for f in swap.fixed_leg() {
             if f.accrual_start >= exercise {
+                let last = match last_pay {
+                    Some(d) => d,
+                    None => f.accrual_start,
+                };
+                let step = if f.payment_date == last {
+                    0.0
+                } else {
+                    let frac = |from, to| {
+                        swap.fixed_clock().year_fraction(
+                            from,
+                            to,
+                            Some(f.reference_start),
+                            Some(f.reference_end),
+                        )
+                    };
+                    if last != f.accrual_start {
+                        frac(f.accrual_start, f.payment_date) - frac(f.accrual_start, last)
+                    } else {
+                        frac(last, f.payment_date)
+                    }
+                };
+                cum_dt += step;
+                last_pay = Some(f.payment_date);
                 fixed.push((
                     mtime(f.payment_date),
                     f.fraction,
                     disc_d.at(f.payment_date).unwrap(),
+                    cum_dt,
                 ));
                 if first_start.is_none() {
                     first_start = Some((
@@ -239,7 +266,7 @@ impl QuadSwapData {
         zb_forward: impl Fn(f64, f64) -> f64,
     ) -> f64 {
         let mut fixed_annuity = 0.0;
-        for &(tp, frac, df0) in &self.fixed {
+        for &(tp, frac, df0, _) in &self.fixed {
             fixed_annuity += self.notional * frac * zb_discount(tp, df0);
         }
         let mut float_leg = 0.0;
@@ -256,10 +283,10 @@ impl QuadSwapData {
         let s = float_leg / fixed_annuity;
         let base = 1.0 + s / self.nu;
         assert!(base > 0.0, "non-positive IRR base {base} in quadrature");
-        let mut disc = 1.0;
+        let ln_base = (s / self.nu).ln_1p();
         let mut irr_ann = 0.0;
-        for &(_, frac, _) in &self.fixed {
-            disc /= base;
+        for &(_, frac, _, cum_dt) in &self.fixed {
+            let disc = (-self.nu * cum_dt * ln_base).exp();
             irr_ann += self.notional * frac * disc;
         }
         let df_settle = match self.cash_model {
@@ -505,6 +532,110 @@ fn central_fd4_second(f: impl Fn(f64) -> f64, x: f64, h: f64) -> f64 {
 // Acceptance Test 1: 1D HW & 2D G2++ European Cash-Settled IRR Par-Yield FD vs
 // Independent 1D/2D Gauss-Hermite State Quadrature (< 1e-4)
 // =============================================================================
+
+#[test]
+fn fd_swaptions_request_fixings_only_for_live_index_exposure() {
+    type D = Dual<1>;
+    let origin = ymd(2024, 4, 2);
+    let notice = ymd(2024, 4, 3);
+    let delayed = ymd(2024, 10, 3);
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatForwardCurve::new(origin, D::from_value(0.03));
+    let cal = Arc::new(BitsetCalendar::target());
+    let index = target_ibor(6, &cal);
+    let swap = |start| {
+        let schedule = backward_schedule(start, ymd(2025, 10, 3), 6, &cal);
+        let pay = SwapPayment {
+            calendar: &cal,
+            convention: BusinessDayConvention::ModifiedFollowing,
+            lag_business_days: 2,
+        };
+        DatedIborSwap::from_schedules(
+            &schedule,
+            &schedule,
+            DatedIborSwapTerms {
+                side: SwapType::Payer,
+                notional: 1.0,
+                index: index.clone(),
+                fixed_tenor: Period::Months(6),
+                float_tenor: Period::Months(6),
+                fixed_clock: dc.clone(),
+                float_clock: DayCounter::Act360,
+                fixed_payment: pay,
+                float_payment: pay,
+                coupon_convention: IborCouponConvention::default(),
+            },
+        )
+        .unwrap()
+    };
+    let full = swap(notice);
+    let tail = swap(delayed);
+    let first = &full.floating_leg()[0];
+    assert!(first.fixing_date() < origin && first.payment_date() > delayed);
+    let empty = IndexFixings::empty(&index);
+    let history = IndexFixings::try_new(&index, vec![(first.fixing_date(), 0.04)]).unwrap();
+    let hw = HullWhite1F {
+        a: D::from_value(0.03),
+        sigma: D::from_value(0.01),
+    };
+    let g2 = G2PlusPlus {
+        a: hw.a,
+        sigma: hw.sigma,
+        b: D::from_value(0.04),
+        eta: D::from_value(0.01),
+        rho: D::from_value(-0.2),
+    };
+    let fd_hw = FdHullWhiteSwaptionEngine {
+        t_grid: 4,
+        x_grid: 9,
+        ..Default::default()
+    };
+    let fd_g2 = FdG2SwaptionEngine {
+        t_grid: 4,
+        x_grid: 9,
+        y_grid: 9,
+        ..Default::default()
+    };
+    let price = |swap: &DatedIborSwap, effective, gearing, history: &IndexFixings| {
+        let market = IndexMarket {
+            as_of: origin,
+            history,
+            policy: FixingPolicy::default(),
+            forward: &curve,
+            curve_clock: &dc,
+        };
+        let option = DatedBermudanSwaption::new(
+            swap.clone(),
+            vec![HwExerciseRight { notice, effective }],
+            D::from_value(0.01),
+            gearing,
+            D::from_value(0.02),
+        )
+        .unwrap();
+        [
+            fd_hw.price_bermudan(&option, &hw, &market, &curve, &dc, &dc),
+            fd_g2.price_bermudan(&option, &g2, &market, &curve, &dc, &dc),
+        ]
+    };
+    let tail_pv = price(&tail, delayed, D::one(), &empty).map(Result::unwrap);
+    let full_pv = price(&full, delayed, D::one(), &empty).map(Result::unwrap);
+    assert_eq!(full_pv, tail_pv);
+    let passive = price(&full, notice, D::zero(), &empty).map(Result::unwrap);
+    let active = D::variable(0.0, 0);
+    assert!(
+        price(&full, notice, active, &empty)
+            .iter()
+            .all(Result::is_err)
+    );
+    for (p, a) in passive
+        .into_iter()
+        .zip(price(&full, notice, active, &history))
+    {
+        let a = a.unwrap();
+        assert_eq!(p.val, a.val);
+        assert!(p.val > 0.0 && a.d[0] > 0.0);
+    }
+}
 
 #[test]
 fn fd_hw_and_g2_european_par_yield_converge_to_state_quadrature() {
@@ -845,6 +976,7 @@ fn fd_hw_and_g2_par_yield_zero_vol_limit_matches_intrinsic() {
         .unwrap();
 
         // Direct closed-form intrinsic P(0, T_settle) * A_IRR(S_0) * (eta * (S_0 - K))_+
+        // using cumulative fixed-clock step times, matching `DatedEuropeanSwaption::price` at vol=0.
         let swap_val = swap
             .price(
                 &mkt,
@@ -858,11 +990,20 @@ fn fd_hw_and_g2_par_yield_zero_vol_limit_matches_intrinsic() {
             .unwrap();
         let s0 = swap_val.fair_fixed_rate.unwrap();
         let nu = 12.0 / (fixed_tenor.months() as f64);
-        let mut d_irr = 1.0;
+        let ln_base = (s0 / nu).ln_1p();
         let mut a_irr = 0.0;
+        let mut last = swap.fixed_leg()[0].accrual_start;
+        let mut cum_dt = 0.0;
         for f in swap.fixed_leg() {
-            d_irr /= 1.0 + s0 / nu;
-            a_irr += swap.notional() * f.fraction * d_irr;
+            let step = swap.fixed_clock().year_fraction(
+                last,
+                f.payment_date,
+                Some(f.reference_start),
+                Some(f.reference_end),
+            );
+            cum_dt += step;
+            last = f.payment_date;
+            a_irr += swap.notional() * f.fraction * (-nu * cum_dt * ln_base).exp();
         }
         let p0_settle = CashflowDiscount::new(&disc, &dc, origin)
             .unwrap()
@@ -870,6 +1011,16 @@ fn fd_hw_and_g2_par_yield_zero_vol_limit_matches_intrinsic() {
             .unwrap();
         let eta = if side == SwapType::Payer { 1.0 } else { -1.0 };
         let expected = p0_settle * a_irr * (eta * (s0 - strike)).max(0.0);
+        let dated_ref = swaption
+            .price(&mkt, &disc, &dc, origin, &dc, false, |_| {
+                Ok(SwaptionVolQuote {
+                    model: OptionletModel::Normal,
+                    volatility: 0.0,
+                })
+            })
+            .unwrap()
+            .npv;
+        near(expected, dated_ref, 1e-11);
 
         let hw0 = fd_hw
             .price_european(&swaption, &hw_zero, &mkt, &disc, &dc, &dc)
@@ -2231,4 +2382,467 @@ fn tenor_swaption_transport_rejects_mismatched_fixed_vs_floating_payment_lag() {
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     let mut tape: ArenaTape = guard.stop().unwrap();
     tape.clear();
+}
+
+#[test]
+fn fd_par_yield_zero_vol_matches_dated_swaption_act360_and_front_stub() {
+    let origin = ymd(2024, 6, 14);
+    let dc_curve = DayCounter::Act365Fixed;
+    let dc_act360 = DayCounter::Act360;
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let ibor = clean_ibor_6m();
+    let fix = IndexFixings::empty(&ibor);
+    let curve = FlatForwardCurve::new(origin, 0.05_f64);
+    let mkt = IndexMarket {
+        as_of: origin,
+        history: &fix,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &dc_curve,
+    };
+    let hw_zero = HullWhite1F {
+        a: 0.04_f64,
+        sigma: 0.0,
+    };
+    let g2_zero = G2PlusPlus {
+        a: 0.05_f64,
+        sigma: 0.0,
+        b: 0.12,
+        eta: 0.0,
+        rho: -0.5,
+    };
+    let fd_hw = FdHullWhiteSwaptionEngine::new(20, 21, 1, 1e-4, FdSwaptionScheme::CrankNicolson);
+    let fd_g2 = FdG2SwaptionEngine::new(16, 15, 15, 1, 1e-4, FdSwaptionScheme::Hundsdorfer);
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: BusinessDayConvention::Unadjusted,
+        lag_business_days: 0,
+    };
+    let settle = DatedSwaptionSettlement::ParYield(CashAnnuityModel::DiscountCurve);
+
+    // Case 1: 5Y Act360 annual swap (tau_k = 365/360 or 366/360 != 1.0).
+    let ex1 = ymd(2025, 6, 14);
+    let start1 = ymd(2025, 6, 14);
+    let end1 = ymd(2030, 6, 14);
+    let fixed_sched1 = ScheduleBuilder::new(start1, end1, Period::Years(1), cal.clone())
+        .convention(BusinessDayConvention::Unadjusted)
+        .termination_convention(BusinessDayConvention::Unadjusted)
+        .rule(DateGenerationRule::Forward)
+        .try_build()
+        .unwrap();
+    let float_sched1 = ScheduleBuilder::new(start1, end1, Period::Months(6), cal.clone())
+        .convention(BusinessDayConvention::Unadjusted)
+        .termination_convention(BusinessDayConvention::Unadjusted)
+        .rule(DateGenerationRule::Forward)
+        .try_build()
+        .unwrap();
+    let swap1 = DatedIborSwap::from_schedules(
+        &fixed_sched1,
+        &float_sched1,
+        DatedIborSwapTerms {
+            side: SwapType::Payer,
+            notional: 10_000_000.0,
+            index: ibor.clone(),
+            fixed_tenor: Period::Years(1),
+            float_tenor: Period::Months(6),
+            fixed_clock: dc_act360.clone(),
+            float_clock: dc_curve.clone(),
+            fixed_payment: pay,
+            float_payment: pay,
+            coupon_convention: IborCouponConvention::default(),
+        },
+    )
+    .unwrap();
+    let swaption1 = DatedEuropeanSwaption::new(swap1, ex1, 0.03, 0.0, settle).unwrap();
+    let ref1 = swaption1
+        .price(&mkt, &curve, &dc_curve, origin, &dc_curve, false, |_| {
+            Ok(SwaptionVolQuote {
+                model: OptionletModel::Normal,
+                volatility: 0.0,
+            })
+        })
+        .unwrap()
+        .npv;
+    let hw1 = fd_hw
+        .price_european(&swaption1, &hw_zero, &mkt, &curve, &dc_curve, &dc_curve)
+        .unwrap();
+    let g2_1 = fd_g2
+        .price_european(&swaption1, &g2_zero, &mkt, &curve, &dc_curve, &dc_curve)
+        .unwrap();
+    near(hw1, ref1, 1e-8);
+    near(g2_1, ref1, 1e-8);
+
+    // Case 2: Semiannual swap with a 3M front stub (tau_1 ~ 0.25, nu = 2).
+    let ex2 = ymd(2025, 6, 14);
+    let start2 = ymd(2025, 6, 14);
+    let end2 = ymd(2027, 9, 14); // 2Y3M backward => 3M front stub + four 6M coupons
+    let fixed_sched2 = ScheduleBuilder::new(start2, end2, Period::Months(6), cal.clone())
+        .convention(BusinessDayConvention::Unadjusted)
+        .termination_convention(BusinessDayConvention::Unadjusted)
+        .rule(DateGenerationRule::Backward)
+        .try_build()
+        .unwrap();
+    let float_sched2 = ScheduleBuilder::new(start2, end2, Period::Months(6), cal.clone())
+        .convention(BusinessDayConvention::Unadjusted)
+        .termination_convention(BusinessDayConvention::Unadjusted)
+        .rule(DateGenerationRule::Backward)
+        .try_build()
+        .unwrap();
+    let swap2 = DatedIborSwap::from_schedules(
+        &fixed_sched2,
+        &float_sched2,
+        DatedIborSwapTerms {
+            side: SwapType::Payer,
+            notional: 10_000_000.0,
+            index: ibor,
+            fixed_tenor: Period::Months(6),
+            float_tenor: Period::Months(6),
+            fixed_clock: dc_curve.clone(),
+            float_clock: dc_curve.clone(),
+            fixed_payment: pay,
+            float_payment: pay,
+            coupon_convention: IborCouponConvention::default(),
+        },
+    )
+    .unwrap();
+    assert!(swap2.fixed_leg()[0].fraction < 0.30);
+    let swaption2 = DatedEuropeanSwaption::new(swap2, ex2, 0.03, 0.0, settle).unwrap();
+    let ref2 = swaption2
+        .price(&mkt, &curve, &dc_curve, origin, &dc_curve, false, |_| {
+            Ok(SwaptionVolQuote {
+                model: OptionletModel::Normal,
+                volatility: 0.0,
+            })
+        })
+        .unwrap()
+        .npv;
+    let hw2 = fd_hw
+        .price_european(&swaption2, &hw_zero, &mkt, &curve, &dc_curve, &dc_curve)
+        .unwrap();
+    let g2_2 = fd_g2
+        .price_european(&swaption2, &g2_zero, &mkt, &curve, &dc_curve, &dc_curve)
+        .unwrap();
+    near(hw2, ref2, 1e-8);
+    near(g2_2, ref2, 1e-8);
+}
+
+#[test]
+fn tenor_swaption_transport_saturday_maturity_monotone_and_exact_tsr_normalization() {
+    let origin = ymd(2024, 6, 14);
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let ib6 = target_ibor(6, &cal);
+    let ib3 = target_ibor(3, &cal);
+    let h6 = IndexFixings::empty(&ib6);
+    let h3 = IndexFixings::empty(&ib3);
+    let act360 = DayCounter::Act360;
+    let act365 = DayCounter::Act365Fixed;
+    let bond_dc = DayCounter::Thirty360(Thirty360Convention::BondBasis);
+
+    // +50bp IBOR-OIS basis over OIS (6M base at 3.5%, 3M target at 3.3%, OIS discount at 3.0%).
+    let disc = FlatForwardCurve::new(origin, 0.030_f64);
+    let f6 = FlatForwardCurve::new(origin, 0.035_f64);
+    let f3 = FlatForwardCurve::new(origin, 0.033_f64);
+    let m6 = IndexMarket {
+        as_of: origin,
+        history: &h6,
+        policy: FixingPolicy::default(),
+        forward: &f6,
+        curve_clock: &act365,
+    };
+    let m3 = IndexMarket {
+        as_of: origin,
+        history: &h3,
+        policy: FixingPolicy::default(),
+        forward: &f3,
+        curve_clock: &act365,
+    };
+
+    // Exercise on Friday 2025-05-30 -> 2B value date = Tuesday 2025-06-03 -> +3Y = Saturday 2028-06-03.
+    let ex = ymd(2025, 5, 30);
+    let eff = ib6.value_date(ex).unwrap();
+    let sat_maturity = eff.add_months(36, false);
+    assert_eq!(sat_maturity.weekday(), ql_time::Weekday::Saturday);
+    let rolled_maturity = cal
+        .try_adjust(sat_maturity, BusinessDayConvention::ModifiedFollowing)
+        .unwrap();
+    assert_eq!(rolled_maturity.weekday(), ql_time::Weekday::Monday);
+
+    for mode in [
+        TenorBasisSpreadMode::SimpleAdditive,
+        TenorBasisSpreadMode::Continuous,
+    ] {
+        let transport = TenorSwaptionTransport::new(
+            ib6.clone(),
+            ib3.clone(),
+            Period::Years(1),
+            Period::Years(1),
+            bond_dc.clone(),
+            bond_dc.clone(),
+            origin,
+            act365.clone(),
+        )
+        .unwrap()
+        .with_spread_mode(mode)
+        .with_payment_lag(0);
+
+        let sec = transport
+            .section(ex, Period::Years(3), &m6, &m3, &disc, &act360)
+            .unwrap();
+        assert_eq!(sec.effective_date, eff);
+        assert_eq!(sec.maturity_date, sat_maturity);
+
+        // Rebuild the exact base swap used inside `section_for_dates` (unadjusted termination,
+        // ModifiedFollowing payment convention with lag = 0).
+        let mk_sched = |tenor: Period| {
+            ScheduleBuilder::new(eff, sat_maturity, tenor, cal.clone())
+                .convention(BusinessDayConvention::ModifiedFollowing)
+                .termination_convention(BusinessDayConvention::Unadjusted)
+                .rule(DateGenerationRule::Backward)
+                .end_of_month(false)
+                .try_build()
+                .unwrap()
+        };
+        let pay0 = SwapPayment {
+            calendar: &cal,
+            convention: BusinessDayConvention::ModifiedFollowing,
+            lag_business_days: 0,
+        };
+        let base_swap = DatedIborSwap::from_schedules(
+            &mk_sched(Period::Years(1)),
+            &mk_sched(Period::Months(6)),
+            DatedIborSwapTerms {
+                side: SwapType::Payer,
+                notional: 1.0,
+                index: ib6.clone(),
+                fixed_tenor: Period::Years(1),
+                float_tenor: Period::Months(6),
+                fixed_clock: bond_dc.clone(),
+                float_clock: act360.clone(),
+                fixed_payment: pay0,
+                float_payment: pay0,
+                coupon_convention: IborCouponConvention::default(),
+            },
+        )
+        .unwrap();
+        let cfs_base =
+            TenorSwapCashFlows::from_swap(&base_swap, pay0, &m6, &disc, &act360, mode).unwrap();
+
+        // 1. float_times is strictly non-decreasing and end_bond_date rolls to Monday == h_fix.
+        assert!(
+            cfs_base.ibor.float_times.windows(2).all(|w| w[0] <= w[1]),
+            "non-monotone float_times for {mode:?}: {:?}",
+            cfs_base.ibor.float_times
+        );
+        assert_eq!(cfs_base.ibor.float_dates.last(), Some(&rolled_maturity));
+        let h_fix = *cfs_base.fixed_times.last().unwrap();
+        let h_flt = *cfs_base.ibor.float_times.last().unwrap();
+        near(h_flt, h_fix, 1e-15);
+
+        // 2. Exact telescoping PV identity holds on Saturday maturity.
+        let swap_val = base_swap
+            .price(
+                &m6,
+                &disc,
+                &act360,
+                SwapValuationDates::at(origin),
+                0.0,
+                1.0,
+                0.0,
+            )
+            .unwrap();
+        near(
+            cfs_base.ibor.equivalent_pv(&disc, &act360).unwrap(),
+            swap_val.floating_leg_npv,
+            1e-12,
+        );
+
+        // 3. Defining TSR identities around h_fix hold to machine precision.
+        let float_norm: f64 = cfs_base
+            .ibor
+            .float_weights
+            .iter()
+            .zip(&cfs_base.ibor.float_times)
+            .map(|(&w, &t)| w * (sec.u * (h_fix - t) + sec.v))
+            .sum();
+        let fixed_orth: f64 = cfs_base
+            .annuity_weights
+            .iter()
+            .zip(&cfs_base.fixed_times)
+            .map(|(&tau, &t)| tau * (sec.u * (h_fix - t) + sec.v))
+            .sum();
+        near(float_norm, 1.0, 1e-13);
+        near(fixed_orth, 0.0, 1e-13);
+    }
+}
+
+#[test]
+fn fd_par_yield_swap_rate_matches_try_cashflows_npv_at_yield_across_day_counters() {
+    let ref_date = ymd(2025, 6, 16);
+    let dc_curve = DayCounter::Act365Fixed;
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    let ibor_6m = Arc::new(
+        RateIndex::ibor(
+            "Euribor6M",
+            Period::Months(6),
+            cal.clone(),
+            2,
+            BusinessDayConvention::Unadjusted,
+            false,
+            DayCounter::Act360,
+        )
+        .unwrap(),
+    );
+    let fix = IndexFixings::empty(&ibor_6m);
+    let curve = FlatForwardCurve::new(ref_date, 0.08_f64);
+    let mkt = IndexMarket {
+        as_of: ref_date,
+        history: &fix,
+        policy: FixingPolicy::default(),
+        forward: &curve,
+        curve_clock: &dc_curve,
+    };
+
+    let hw_zero = HullWhite1F {
+        a: 0.05_f64,
+        sigma: 0.0,
+    };
+    let g2_zero = G2PlusPlus {
+        a: 0.05_f64,
+        sigma: 0.0,
+        b: 0.12,
+        eta: 0.0,
+        rho: -0.5,
+    };
+    let fd_hw = FdHullWhiteSwaptionEngine::new(24, 21, 1, 1e-4, FdSwaptionScheme::CrankNicolson);
+    let fd_g2 = FdG2SwaptionEngine::new(16, 15, 15, 1, 1e-4, FdSwaptionScheme::Hundsdorfer);
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: BusinessDayConvention::Unadjusted,
+        lag_business_days: 0,
+    };
+
+    let cases = [
+        (
+            DayCounter::Act365FixedCanadian,
+            ymd(2026, 6, 16),
+            ymd(2026, 6, 18),
+            ymd(2028, 6, 18),
+        ),
+        (
+            DayCounter::ActActIsma,
+            ymd(2026, 6, 16),
+            ymd(2026, 6, 18),
+            ymd(2028, 6, 18),
+        ),
+        (
+            DayCounter::Thirty360(Thirty360Convention::BondBasis),
+            ymd(2026, 8, 31),
+            ymd(2026, 9, 2),
+            ymd(2028, 9, 2),
+        ),
+    ];
+
+    for (fixed_dc, ex, eff, mat) in cases {
+        let fixed_sched = ScheduleBuilder::new(eff, mat, Period::Months(6), cal.clone())
+            .convention(BusinessDayConvention::Unadjusted)
+            .termination_convention(BusinessDayConvention::Unadjusted)
+            .rule(DateGenerationRule::Forward)
+            .try_build()
+            .unwrap();
+        let float_sched = ScheduleBuilder::new(eff, mat, Period::Months(6), cal.clone())
+            .convention(BusinessDayConvention::Unadjusted)
+            .termination_convention(BusinessDayConvention::Unadjusted)
+            .rule(DateGenerationRule::Forward)
+            .try_build()
+            .unwrap();
+        let swap = DatedIborSwap::from_schedules(
+            &fixed_sched,
+            &float_sched,
+            DatedIborSwapTerms {
+                side: SwapType::Payer,
+                notional: 1_000_000.0,
+                index: ibor_6m.clone(),
+                fixed_tenor: Period::Months(6),
+                float_tenor: Period::Months(6),
+                fixed_clock: fixed_dc.clone(),
+                float_clock: DayCounter::Act360,
+                fixed_payment: pay,
+                float_payment: pay,
+                coupon_convention: IborCouponConvention::default(),
+            },
+        )
+        .unwrap();
+
+        let s0 = swap
+            .price(
+                &mkt,
+                &curve,
+                &dc_curve,
+                SwapValuationDates::at(ref_date),
+                0.0,
+                1.0,
+                0.0,
+            )
+            .unwrap()
+            .fair_fixed_rate
+            .unwrap();
+        let y = InterestRate::try_new(
+            s0,
+            fixed_dc.clone(),
+            Compounding::Compounded(Frequency::Semiannual),
+        )
+        .unwrap();
+        let flows: Vec<YieldCashflow<f64>> = swap.fixed_unit_leg().collect();
+
+        for cm in [CashAnnuityModel::SwapRate, CashAnnuityModel::DiscountCurve] {
+            let swaption = DatedEuropeanSwaption::new(
+                swap.clone(),
+                ex,
+                0.02,
+                0.0,
+                DatedSwaptionSettlement::ParYield(cm),
+            )
+            .unwrap();
+            let settle_date = match cm {
+                CashAnnuityModel::SwapRate => ex,
+                CashAnnuityModel::DiscountCurve => eff,
+            };
+            let ann =
+                try_cashflows_npv_at_yield(&flows, &y, settle_date, settle_date, false).unwrap();
+            let df_settle =
+                curve.discount_factor(dc_curve.year_fraction(ref_date, settle_date, None, None));
+            let expected = df_settle * ann * (s0 - 0.02);
+
+            let hw_pv = fd_hw
+                .price_european(&swaption, &hw_zero, &mkt, &curve, &dc_curve, &dc_curve)
+                .unwrap();
+            let g2_pv = fd_g2
+                .price_european(&swaption, &g2_zero, &mkt, &curve, &dc_curve, &dc_curve)
+                .unwrap();
+            near(hw_pv, expected, 1e-6);
+            near(g2_pv, expected, 1e-6);
+
+            // Nonzero vol runs cleanly across all three day counters as well.
+            let hw_live = fd_hw
+                .price_european(
+                    &swaption,
+                    &HullWhite1F {
+                        a: 0.05,
+                        sigma: 0.01,
+                    },
+                    &mkt,
+                    &curve,
+                    &dc_curve,
+                    &dc_curve,
+                )
+                .unwrap();
+            assert!(hw_live.is_finite() && hw_live >= expected - 1.0);
+        }
+    }
+
+    assert!(
+        FdSwaptionError::UnsupportedParYieldSettlement
+            .to_string()
+            .contains("supported")
+    );
 }

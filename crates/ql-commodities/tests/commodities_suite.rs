@@ -539,3 +539,118 @@ fn kirk_negative_strike_symmetry_continuity_and_three_leg_small_negative_weight(
     );
     assert!(p_above > p_below);
 }
+
+#[test]
+fn three_leg_positive_basket_kirk_zero_denom_and_apo_zero_vol_dual2_tape() {
+    use ql_ad::{Dual2, Real, TapeScope, TapeVar};
+    use ql_commodities::{
+        CommodityApoSpec, ThreeLegSpreadOptionSpec, kirk_spread_option,
+        price_commodity_apo_moment_matching, price_three_leg_spread_option,
+    };
+    use ql_instruments::OptionType;
+
+    // 1. Positive-weight 3-leg basket (0.5*100 + 0.5*100 + 0 - 90)^+ must NOT negate weight2.
+    let make_basket = |w3: f64| {
+        price_three_leg_spread_option(&ThreeLegSpreadOptionSpec {
+            forward1: 100.0,
+            forward2: 100.0,
+            forward3: 100.0,
+            weight1: 0.5,
+            weight2: 0.5,
+            weight3: w3,
+            strike: 90.0,
+            vol1: 0.20,
+            vol2: 0.20,
+            vol3: 0.20,
+            rho12: 0.5,
+            rho13: 0.5,
+            rho23: 0.5,
+            rate: 0.0,
+            expiry: 1.0,
+            option_type: OptionType::Call,
+        })
+    };
+    let basket_px = make_basket(0.0);
+    // Exact lognormal basket call with F=100, K=90, sigma = sqrt(0.25*0.04 + 0.25*0.04 + 0.25*0.04) = sqrt(0.03).
+    let expected_px = ql_vol::black76_price(100.0, 90.0, 0.03_f64.sqrt(), 1.0, 1.0, true);
+    assert!(
+        (basket_px - expected_px).abs() < 1e-12,
+        "positive 3-leg basket px={basket_px} expected={expected_px}"
+    );
+    assert!(basket_px > 12.0, "basket_px={basket_px}");
+    // Continuous across w3 = -1e-4 with positive w1, w2.
+    let b_below = make_basket(-1.5e-4);
+    let b_above = make_basket(-5.0e-5);
+    assert!(
+        (b_above - b_below).abs() < 0.02,
+        "jump across w3=-1e-4: below={b_below} above={b_above}"
+    );
+
+    // 2. kirk_spread_option with g2 + k == 0 returns exact discounted intrinsic (no 0/0 NaN).
+    let k_zero_den_call =
+        kirk_spread_option(100.0, 0.0, 0.0, 0.2, 0.2, 0.5, 0.02, 1.0, OptionType::Call);
+    let expected_call = 100.0 * (-0.02_f64).exp();
+    assert!(
+        (k_zero_den_call - expected_call).abs() < 1e-13,
+        "got={k_zero_den_call} expected={expected_call}"
+    );
+    let k_zero_den_put =
+        kirk_spread_option(100.0, 0.0, 0.0, 0.2, 0.2, 0.5, 0.02, 1.0, OptionType::Put);
+    assert_eq!(k_zero_den_put, 0.0);
+    // Dual2 lane on f1 stays finite and matches exact discounted delta.
+    let k_d2 = kirk_spread_option(
+        Dual2::<1>::variable(100.0, 0),
+        Dual2::from_value(0.0),
+        Dual2::from_value(0.0),
+        Dual2::from_value(0.2),
+        Dual2::from_value(0.2),
+        Dual2::from_value(0.5),
+        Dual2::from_value(0.02),
+        Dual2::from_value(1.0),
+        OptionType::Call,
+    );
+    assert!(k_d2.all_lanes_finite());
+    assert!((k_d2.val - expected_call).abs() < 1e-13);
+    assert!((k_d2.d1[0] - (-0.02_f64).exp()).abs() < 1e-14);
+    assert!(k_d2.d2[0][0].abs() < 1e-14);
+
+    // 3. price_commodity_apo_moment_matching at vol == 0 on Dual2 and TapeVar has no sqrt(0) NaN/Inf.
+    let apo_d2 = price_commodity_apo_moment_matching(&CommodityApoSpec {
+        forward_prices: vec![Dual2::<1>::from_value(100.0)],
+        fixing_times: vec![1.0],
+        vols: vec![Dual2::variable(0.0, 0)],
+        weights: vec![1.0],
+        decorrelation_decay: Dual2::from_value(0.0),
+        strike: Dual2::from_value(95.0),
+        rate: Dual2::from_value(0.02),
+        pay_time: 1.0,
+        notional: Dual2::from_value(1.0),
+        option_type: OptionType::Call,
+    });
+    assert!(apo_d2.npv.all_lanes_finite());
+    assert!(apo_d2.effective_vol.all_lanes_finite());
+    assert!((apo_d2.npv.val - 5.0 * (-0.02_f64).exp()).abs() < 1e-13);
+    assert_eq!(apo_d2.npv.d1[0], 0.0);
+    assert_eq!(apo_d2.npv.d2[0][0], 0.0);
+
+    let guard = TapeScope::guard();
+    let v_tv = TapeScope::with_active(|t| t.input(0.0));
+    let apo_tv = price_commodity_apo_moment_matching(&CommodityApoSpec {
+        forward_prices: vec![TapeVar::from_f64(100.0)],
+        fixing_times: vec![1.0],
+        vols: vec![v_tv],
+        weights: vec![1.0],
+        decorrelation_decay: TapeVar::from_f64(0.0),
+        strike: TapeVar::from_f64(95.0),
+        rate: TapeVar::from_f64(0.02),
+        pay_time: 1.0,
+        notional: TapeVar::from_f64(1.0),
+        option_type: OptionType::Call,
+    });
+    let grad = TapeScope::gradient_from(apo_tv.npv);
+    let dv = grad.gradient(v_tv);
+    assert!(dv.is_finite() && dv == 0.0, "TapeVar d(npv)/dvol={dv}");
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}

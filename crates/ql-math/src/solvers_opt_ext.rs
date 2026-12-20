@@ -4,7 +4,9 @@
 
 use crate::optimization::{box_wolfe_line_search, dot_slice, projected_grad_inf};
 use crate::philox::PhiloxRng;
-use crate::solvers::{MathError, lift_scaled_root, probe_detached, solve_root_detached};
+use crate::solvers::{
+    MathError, RootBracket, checked_bracket, lift_scaled_root, root_tolerance, solve_root_detached,
+};
 use ql_ad::Real;
 use std::fmt;
 
@@ -20,27 +22,14 @@ pub fn bisection_solve<F: FnMut(f64) -> f64>(
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
-    if !a.is_finite() || !b.is_finite() || !tol.is_finite() || tol < 0.0 {
-        return Err(MathError::NotBracketed);
-    }
-    let fa = f(a);
-    let fb = f(b);
-    if !fa.is_finite() || !fb.is_finite() || (fa > 0.0 && fb > 0.0) || (fa < 0.0 && fb < 0.0) {
-        return Err(MathError::NotBracketed);
-    }
-    if fa == 0.0 {
-        return Ok(a);
-    }
-    if fb == 0.0 {
-        return Ok(b);
-    }
-    let (mut root, mut hi) = if fa < 0.0 { (a, b) } else { (b, a) };
+    let (mut root, mut hi) = match checked_bracket(&mut f, a, b, tol)? {
+        RootBracket::Exact(x) => return Ok(x),
+        RootBracket::OppositeSigns(fa, _) if fa < 0.0 => (a, b),
+        RootBracket::OppositeSigns(..) => (b, a),
+    };
     for _ in 0..max_iter {
-        let half_dx = 0.5 * hi - 0.5 * root;
-        let x_mid = root + half_dx;
-        if !x_mid.is_finite() {
-            return Err(MathError::NotBracketed);
-        }
+        let half_dx = hi.midpoint(-root);
+        let x_mid = root.midpoint(hi);
         let f_mid = f(x_mid);
         if !f_mid.is_finite() {
             return Err(MathError::NonFiniteEvaluation);
@@ -50,12 +39,46 @@ pub fn bisection_solve<F: FnMut(f64) -> f64>(
         } else {
             hi = x_mid;
         }
-        let tol1 = 2.0 * f64::EPSILON * x_mid.abs() + 0.5 * tol;
+        let tol1 = root_tolerance(x_mid, tol);
         if half_dx.abs() <= tol1 || f_mid == 0.0 {
             return Ok(if f_mid == 0.0 { x_mid } else { root });
         }
     }
     Err(MathError::MaxIterations)
+}
+
+// The ratio may underflow before multiplication by a long interval.
+fn weighted_span(span: f64, numerator: f64, denominator: f64) -> f64 {
+    let ratio = numerator / denominator;
+    if ratio == 0.0 {
+        span * numerator / denominator
+    } else {
+        span * ratio
+    }
+}
+
+fn secant_point(x: f64, fx: f64, y: f64, fy: f64) -> Result<f64, MathError> {
+    let denom = fx - fy;
+    if denom == 0.0 {
+        return Err(MathError::Singular);
+    }
+    let (num, den) = if denom.is_finite() {
+        (fx, denom)
+    } else {
+        (0.5 * fx, 0.5 * fx - 0.5 * fy)
+    };
+    let span = y - x;
+    if !span.is_finite() {
+        let weight = num / den;
+        if (0.0..=1.0).contains(&weight) {
+            return Ok(x * (1.0 - weight) + y * weight);
+        }
+    }
+    let step = weighted_span(span, num, den);
+    if !step.is_finite() {
+        return Err(MathError::Singular);
+    }
+    Ok(x + step)
 }
 
 /// Bracketed false-position (regula falsi) 1D solver matching `QuantLib::FalsePosition`
@@ -67,63 +90,41 @@ pub fn false_position_solve<F: FnMut(f64) -> f64>(
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
-    if !a.is_finite() || !b.is_finite() || !tol.is_finite() || tol < 0.0 {
-        return Err(MathError::NotBracketed);
-    }
-    let fa = f(a);
-    let fb = f(b);
-    if !fa.is_finite() || !fb.is_finite() || (fa > 0.0 && fb > 0.0) || (fa < 0.0 && fb < 0.0) {
-        return Err(MathError::NotBracketed);
-    }
-    if fa == 0.0 {
-        return Ok(a);
-    }
-    if fb == 0.0 {
-        return Ok(b);
-    }
-
-    let (mut xl, mut fl, mut xh, mut fh) = if fa < 0.0 {
-        (a, fa, b, fb)
-    } else {
-        (b, fb, a, fa)
+    let (mut xl, mut fl, mut xh, mut fh) = match checked_bracket(&mut f, a, b, tol)? {
+        RootBracket::Exact(x) => return Ok(x),
+        RootBracket::OppositeSigns(fa, fb) if fa < 0.0 => (a, fa, b, fb),
+        RootBracket::OppositeSigns(fa, fb) => (b, fb, a, fa),
     };
-    let mut same_side: i32 = 0;
+    let mut previous_negative = None;
 
     for _ in 0..max_iter {
-        let denom = fl - fh;
-        if denom == 0.0 || !denom.is_finite() {
-            return Err(MathError::Singular);
-        }
-        let weight = fl / denom;
-        let root = xl + (xh - xl) * weight;
-        if !root.is_finite() {
-            return Err(MathError::NotBracketed);
-        }
+        let candidate = secant_point(xl, fl, xh, fh)?;
+        // A step rounded to an endpoint can leave a wide bracket unchanged.
+        let root = if xl.min(xh) < candidate && candidate < xl.max(xh) {
+            candidate
+        } else {
+            xl.midpoint(xh)
+        };
         let f_root = f(root);
         if !f_root.is_finite() {
             return Err(MathError::NonFiniteEvaluation);
         }
-        let del = if f_root < 0.0 {
-            let d = xl - root;
+        if f_root < 0.0 {
             xl = root;
             fl = f_root;
-            if same_side < 0 {
+            if previous_negative == Some(true) {
                 fh *= 0.5;
             }
-            same_side = same_side.min(0) - 1;
-            d
         } else {
-            let d = xh - root;
             xh = root;
             fh = f_root;
-            if same_side > 0 {
+            if previous_negative == Some(false) {
                 fl *= 0.5;
             }
-            same_side = same_side.max(0) + 1;
-            d
-        };
-        let tol1 = 2.0 * f64::EPSILON * root.abs() + 0.5 * tol;
-        if del.abs() <= tol1 || (xh - xl).abs() <= 2.0 * tol1 || f_root == 0.0 {
+        }
+        previous_negative = Some(f_root < 0.0);
+        let tol1 = root_tolerance(root, tol);
+        if (xh - xl).abs() <= 2.0 * tol1 || f_root == 0.0 {
             return Ok(root);
         }
     }
@@ -163,17 +164,11 @@ pub fn secant_solve<F: FnMut(f64) -> f64>(
     };
 
     for _ in 0..max_iter {
-        let denom = f_root - fl;
-        if denom == 0.0 || !denom.is_finite() {
-            return Err(MathError::Singular);
-        }
-        let dx = (xl - root) * (f_root / denom);
-        if !dx.is_finite() {
-            return Err(MathError::Singular);
-        }
+        let previous_span = (root - xl).abs();
+        let next = secant_point(root, f_root, xl, fl)?;
         xl = root;
         fl = f_root;
-        root += dx;
+        root = next;
         if !root.is_finite() {
             return Err(MathError::NonFiniteEvaluation);
         }
@@ -181,9 +176,21 @@ pub fn secant_solve<F: FnMut(f64) -> f64>(
         if !f_root.is_finite() {
             return Err(MathError::NonFiniteEvaluation);
         }
-        let tol1 = 2.0 * f64::EPSILON * root.abs() + 0.5 * tol;
-        if dx.abs() <= tol1 || f_root == 0.0 {
+        if f_root == 0.0 {
             return Ok(root);
+        }
+        // Test the projected correction before rounding the next point. Require
+        // contraction as well as a small displacement, even on a flat residual.
+        if root != xl && f_root.abs() < fl.abs() {
+            let ratio = f_root / fl;
+            let dx = (root - xl).abs();
+            // An expanding same-sign extrapolation still needs another sample
+            // unless the projected correction is already at roundoff.
+            let expanding = ratio.is_sign_positive() && dx > previous_span;
+            let limit = root_tolerance(root, if expanding { 0.0 } else { tol });
+            if weighted_span(dx, f_root, fl).abs() <= dx.min(limit) * (1.0 - ratio) {
+                return Ok(root);
+            }
         }
     }
     Err(MathError::MaxIterations)
@@ -197,30 +204,14 @@ pub fn ridder_solve<F: FnMut(f64) -> f64>(
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
-    if !a.is_finite() || !b.is_finite() || !tol.is_finite() || tol < 0.0 {
-        return Err(MathError::NotBracketed);
-    }
-    let fa = f(a);
-    let fb = f(b);
-    if !fa.is_finite() || !fb.is_finite() || (fa > 0.0 && fb > 0.0) || (fa < 0.0 && fb < 0.0) {
-        return Err(MathError::NotBracketed);
-    }
-    if fa == 0.0 {
-        return Ok(a);
-    }
-    if fb == 0.0 {
-        return Ok(b);
-    }
-
-    let (mut x_min, mut fx_min, mut x_max, mut fx_max) = if a <= b {
-        (a, fa, b, fb)
-    } else {
-        (b, fb, a, fa)
+    let (mut x_min, mut fx_min, mut x_max, mut fx_max) = match checked_bracket(&mut f, a, b, tol)? {
+        RootBracket::Exact(x) => return Ok(x),
+        RootBracket::OppositeSigns(fa, fb) if a <= b => (a, fa, b, fb),
+        RootBracket::OppositeSigns(fa, fb) => (b, fb, a, fa),
     };
-    let mut root = f64::NEG_INFINITY;
 
     for _ in 0..max_iter {
-        let x_mid = 0.5 * x_min + 0.5 * x_max;
+        let x_mid = x_min.midpoint(x_max);
         let fx_mid = f(x_mid);
         if !fx_mid.is_finite() {
             return Err(MathError::NonFiniteEvaluation);
@@ -233,24 +224,18 @@ pub fn ridder_solve<F: FnMut(f64) -> f64>(
         let fl_s = fx_min / scale;
         let fh_s = fx_max / scale;
         let s = (fm_s * fm_s - fl_s * fh_s).sqrt();
-        if s == 0.0 || !s.is_finite() {
-            return if root.is_finite() {
-                Ok(root)
-            } else {
-                Ok(x_mid)
-            };
-        }
         let sign = if fx_min >= fx_max { 1.0 } else { -1.0 };
-        let next_root = x_mid + (x_mid - x_min) * (sign * fm_s / s);
-        if !next_root.is_finite() {
-            return Err(MathError::NonFiniteEvaluation);
-        }
-        let tol1 = 2.0 * f64::EPSILON * next_root.abs() + 0.5 * tol;
-        if (next_root - root).abs() <= tol1 {
-            return Ok(next_root);
-        }
-        root = next_root;
-        let f_root = f(root);
+        // Bisect when the scaled radicand underflows or interpolation stalls.
+        let candidate = if s > 0.0 {
+            x_mid + (x_mid - x_min) * (sign * fm_s / s)
+        } else {
+            x_mid
+        };
+        let (root, f_root) = if x_min < candidate && candidate < x_max && candidate != x_mid {
+            (candidate, f(candidate))
+        } else {
+            (x_mid, fx_mid)
+        };
         if !f_root.is_finite() {
             return Err(MathError::NonFiniteEvaluation);
         }
@@ -278,7 +263,8 @@ pub fn ridder_solve<F: FnMut(f64) -> f64>(
             fx_min = f_root;
         }
 
-        if (0.5 * x_max - 0.5 * x_min).abs() <= 0.5 * tol1 {
+        let tol1 = root_tolerance(root, tol);
+        if x_max - x_min <= tol1 {
             return Ok(root);
         }
     }
@@ -330,23 +316,34 @@ pub fn newton_safe_solve_with_guess<F: FnMut(f64) -> (f64, f64)>(
         return Ok(root);
     }
 
+    let mut bisect_next = false;
     for _ in 0..max_iter {
-        let out_of_bracket = df_root == 0.0
-            || (((root - xh) * df_root - f_root) * ((root - xl) * df_root - f_root) > 0.0);
-        let too_slow = (2.0 * f_root).abs() > (dx_old * df_root).abs();
-        if out_of_bracket || too_slow {
-            dx_old = dx;
-            dx = 0.5 * xh - 0.5 * xl;
-            root = xl + dx;
+        // Compare coordinates directly: a product of two scaled residuals can underflow.
+        let step = f_root / df_root;
+        let candidate = root - step;
+        let tol1 = root_tolerance(root, tol);
+        let (lo, hi) = (xl.min(xh), xl.max(xh));
+        let bisect =
+            bisect_next || step.abs() > 0.5 * dx_old.abs() || !(lo..=hi).contains(&candidate);
+        let verify_step = !bisect && step.abs() <= tol1;
+        dx_old = dx;
+        if bisect {
+            dx = xh.midpoint(-xl);
+            root = xl.midpoint(xh);
+            if dx.abs() <= root_tolerance(root, tol) {
+                return Ok(root);
+            }
         } else {
-            dx_old = dx;
-            dx = f_root / df_root;
-            root -= dx;
+            dx = step;
+            // A steep transition can produce an arbitrarily short step far from a root.
+            // Probe across the tolerance interval, even if the proposal rounds back.
+            root = if verify_step {
+                (root - tol1.copysign(step)).clamp(lo, hi)
+            } else {
+                candidate
+            };
         }
-        let tol1 = 2.0 * f64::EPSILON * root.abs() + 0.5 * tol;
-        if dx.abs() <= tol1 {
-            return Ok(root);
-        }
+        let previous = f_root;
         (f_root, df_root) = f(root);
         if !f_root.is_finite() || !df_root.is_finite() {
             return Err(MathError::NonFiniteEvaluation);
@@ -354,6 +351,10 @@ pub fn newton_safe_solve_with_guess<F: FnMut(f64) -> (f64, f64)>(
         if f_root == 0.0 {
             return Ok(root);
         }
+        if verify_step && f_root.is_sign_positive() != previous.is_sign_positive() {
+            return Ok(candidate);
+        }
+        bisect_next = verify_step;
         if f_root < 0.0 {
             xl = root;
         } else {
@@ -372,7 +373,7 @@ pub fn newton_safe_solve<F: FnMut(f64) -> (f64, f64)>(
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
-    let mid = 0.5 * a + 0.5 * b;
+    let mid = a.midpoint(b);
     newton_safe_solve_with_guess(f, a, b, mid, tol, max_iter)
 }
 
@@ -387,9 +388,9 @@ where
     F: FnMut(T) -> T,
     S: FnOnce(&mut dyn FnMut(f64) -> f64) -> Result<f64, MathError>,
 {
-    let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
-    let result = (|| {
-        let root = solve_root_detached(&mut f, saved, solve_primal)?;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let recording = ql_ad::TapeScope::try_with_active(|_| ()).is_some();
+        let root = solve_root_detached(&mut f, solve_primal)?;
 
         let derivatives =
             |f: &mut F, h_nom: f64, detach_tape: bool| -> Result<(T, f64), MathError> {
@@ -425,13 +426,22 @@ where
                 if x0 == x1 || x1 == x2 || !x0.is_finite() || !x1.is_finite() || !x2.is_finite() {
                     return Err(MathError::NonFiniteEvaluation);
                 }
-                let checkpoint = saved.filter(|_| detach_tape);
-                let f0 = probe_detached(f, x0, checkpoint);
-                let f1 = probe_detached(f, x1, checkpoint);
-                let f2 = probe_detached(f, x2, checkpoint);
-                if !f0.all_lanes_finite() || !f1.all_lanes_finite() || !f2.all_lanes_finite() {
-                    return Err(MathError::NonFiniteEvaluation);
-                }
+                let mut sample = |x| {
+                    let mut checked = || {
+                        let y = f(T::from_f64(x));
+                        y.all_lanes_finite()
+                            .then_some(y)
+                            .ok_or(MathError::NonFiniteEvaluation)
+                    };
+                    if recording && detach_tape {
+                        ql_ad::TapeScope::probe(|| checked().map(|y| T::from_f64(y.val())))
+                    } else {
+                        checked()
+                    }
+                };
+                let f0 = sample(x0)?;
+                let f1 = sample(x1)?;
+                let f2 = sample(x2)?;
                 let left = (f1 - f0) / (x1 - x0);
                 let right = (f2 - f1) / (x2 - x1);
                 let curvature = (right - left) / (x2 - x0);
@@ -458,17 +468,13 @@ where
         if !fxx.is_finite() {
             return Err(MathError::Singular);
         }
-        let fx = if saved.is_some() {
+        let fx = if recording {
             derivatives(&mut f, h, false)?.0
         } else {
             fx_detached
         };
         lift_scaled_root(root, f, fx, fxx)
-    })();
-    if let Some((len, mark)) = saved.filter(|_| result.is_err()) {
-        ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-    }
-    result
+    })
 }
 
 /// Checked AD-lifted bisection solver via [`ql_ad::try_ift_lift_1d`].
@@ -536,32 +542,34 @@ pub fn try_newton_safe_solve_ad<T: Real, F: FnMut(T) -> (T, T)>(
     tol: f64,
     max_iter: usize,
 ) -> Result<T, MathError> {
-    let saved = ql_ad::TapeScope::try_with_active(|t| (t.len(), t.mark()));
-    let result = (|| {
-        let mut nonfinite = false;
-        let root_res = newton_safe_solve(
-            |x| {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let mut probe = |x| {
+            ql_ad::TapeScope::probe(|| {
                 let (v, dv) = f(T::from_f64(x));
-                if let Some((len, mark)) = saved {
-                    ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-                }
                 if v.all_lanes_finite() && dv.all_lanes_finite() {
-                    (v.val(), dv.val())
+                    Ok((v.val(), dv.val()))
                 } else {
+                    Err(MathError::NonFiniteEvaluation)
+                }
+            })
+        };
+        let mut nonfinite = false;
+        let result = newton_safe_solve(
+            |x| {
+                probe(x).unwrap_or_else(|_| {
                     nonfinite = true;
                     (f64::NAN, f64::NAN)
-                }
+                })
             },
             a,
             b,
             tol,
             max_iter,
         );
-        let root = if nonfinite {
+        if nonfinite {
             return Err(MathError::NonFiniteEvaluation);
-        } else {
-            root_res?
-        };
+        }
+        let root = result?;
 
         let lo = a.min(b);
         let hi = a.max(b);
@@ -588,26 +596,8 @@ pub fn try_newton_safe_solve_ad<T: Real, F: FnMut(T) -> (T, T)>(
         if x_minus == x_plus || !x_minus.is_finite() || !x_plus.is_finite() {
             return Err(MathError::NonFiniteEvaluation);
         }
-        let df_m = {
-            let (_, dv) = f(T::from_f64(x_minus));
-            if let Some((len, mark)) = saved {
-                ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-            }
-            if !dv.all_lanes_finite() {
-                return Err(MathError::NonFiniteEvaluation);
-            }
-            dv.val()
-        };
-        let df_p = {
-            let (_, dv) = f(T::from_f64(x_plus));
-            if let Some((len, mark)) = saved {
-                ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-            }
-            if !dv.all_lanes_finite() {
-                return Err(MathError::NonFiniteEvaluation);
-            }
-            dv.val()
-        };
+        let (_, df_m) = probe(x_minus)?;
+        let (_, df_p) = probe(x_plus)?;
         let fxx = (df_p - df_m) / (x_plus - x_minus);
         // Evaluate f_x in T once (recording on reverse tape if active) for exact mixed Hessians.
         let (_, fx) = f(T::from_f64(root));
@@ -615,11 +605,7 @@ pub fn try_newton_safe_solve_ad<T: Real, F: FnMut(T) -> (T, T)>(
             return Err(MathError::NonFiniteEvaluation);
         }
         lift_scaled_root(root, |x| f(x).0, fx, fxx)
-    })();
-    if let Some((len, mark)) = saved.filter(|_| result.is_err()) {
-        ql_ad::TapeScope::try_with_active(|t| t.truncate_to(len, mark));
-    }
-    result
+    })
 }
 
 // ============================================================================

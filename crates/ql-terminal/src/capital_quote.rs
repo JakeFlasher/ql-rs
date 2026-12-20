@@ -210,6 +210,13 @@ impl CapitalQuoteSnapshotV15 {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
+        crate::frtb_quote_common::validate_market(&self.market_binding)?;
+        if self.winning_rank.is_none()
+            || self.proof_status == CapitalMarginSearchStatusV15::InfeasibleGrid
+            || self.cap_status != (true, true, true)
+        {
+            return Err("capital quote requires a feasible winner");
+        }
         if self.as_of != self.market_binding.ref_date
             || !self.alpha.is_finite()
             || self.alpha <= 0.0
@@ -261,6 +268,11 @@ impl CapitalQuoteSnapshotV15 {
             || !near(self.cva_rwa, 12.5 * (self.k_ba_cva + self.k_sa_cva))
             || !near(self.total_rwa, self.k_ccr + self.cva_rwa + self.market_rwa)
             || !near(
+                self.leverage_exposure,
+                self.total_ead + self.market_rwa / 12.5,
+            )
+            || (self.required_capital == 0.0 && self.kva != 0.0)
+            || !near(
                 self.netting_sets.iter().map(|s| s.replacement_cost).sum(),
                 self.total_rc,
             )
@@ -272,11 +284,14 @@ impl CapitalQuoteSnapshotV15 {
                 self.netting_sets.iter().map(|s| s.ccr_rwa).sum(),
                 self.k_ccr,
             )
-        {
-            return Err("invalid capital total identity");
-        }
-        let set_ead = self.netting_sets.iter().map(|set| set.ead).sum::<f64>();
-        if !near(set_ead, self.total_ead)
+            || !near(
+                self.netting_sets.iter().map(|set| set.ead).sum(),
+                self.total_ead,
+            )
+            || !near(
+                self.netting_sets.iter().map(|set| set.cva).sum(),
+                self.k_ba_cva,
+            )
             || !near(
                 self.required_capital,
                 self.total_rwa * self.capital_ratio_requirement,
@@ -285,15 +300,9 @@ impl CapitalQuoteSnapshotV15 {
             return Err("invalid capital total identity");
         }
         if !self.netting_sets.is_empty() {
-            let set_cva: f64 = self.netting_sets.iter().map(|set| set.cva).sum();
             let set_frtb: f64 = self.netting_sets.iter().map(|set| set.frtb).sum();
-            if !near(set_cva, self.k_ba_cva) || !near(set_frtb * 12.5, self.market_rwa) {
-                return Err("invalid capital total identity");
-            }
-        }
-        if !self.netting_sets.is_empty() {
             let set_kva: f64 = self.netting_sets.iter().map(|set| set.kva).sum();
-            if !near(set_kva, self.kva) {
+            if !near(set_frtb * 12.5, self.market_rwa) || !near(set_kva, self.kva) {
                 return Err("invalid capital total identity");
             }
         }
@@ -318,10 +327,8 @@ impl CapitalQuoteSnapshotV15 {
                 return Err("invalid capital netting-set identity");
             }
         }
-        match self.interval_proof {
-            CapitalCertifiedIntervalV15::Finite { lo, hi }
-                if lo.is_finite() && hi.is_finite() && lo <= hi => {}
-            _ => return Err("capital quote interval is uncertified"),
+        if !self.interval_proof.is_certified() {
+            return Err("capital quote interval is uncertified");
         }
         Ok(())
     }

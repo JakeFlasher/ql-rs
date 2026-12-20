@@ -26,7 +26,7 @@
 //! - Unexplained P&L: $\varepsilon = \mathrm{PnL}_{\text{clean}} - (\mathrm{PnL}_{\Delta} + \mathrm{PnL}_{\Gamma}) = O(\|\Delta q\|^3)$.
 
 use nalgebra::{DMatrix, DVector, LU};
-use ql_ad::{Dual, Real, TapeScope};
+use ql_ad::{Dual, Dual2, Real, ScaledJetCoeff, TapeScope};
 use ql_credit::{CreditDefaultSwap, IsdaCdsEngine, ProtectionSide, SurvivalProbabilityCurve};
 use ql_curves::{
     DepositInstrument, DiscountCurve, DiscountedIrsMultiHelper, FraInstrument, IrsSwapInstrument,
@@ -35,6 +35,8 @@ use ql_curves::{
 use ql_instruments::DatedOvernightFutureRateHelper;
 use ql_time::{Date, DayCounter, Frequency};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
 use thiserror::Error;
 
 use crate::{
@@ -140,8 +142,56 @@ impl Default for ParJacobianRegularization {
 // Par Instruments (Rates & Credit CDS)
 // ============================================================================
 
+/// Object-safe par-rate evaluator for custom IR calibration instruments.
+///
+/// Implementing [`Self::par_rate_f64`], [`Self::par_rate_dual1`], and optionally
+/// [`Self::par_rate_dual2`] enables [`ParCurveInstrument::try_par_rate`] to lift exact
+/// primal, first-order (`Dual<N>`, `TapeVar<f64>`), and second-order (`Dual2<N>`,
+/// second-order `TapeVar<f64>`) sensitivities across arbitrary `<T: Real>` scalars.
+pub trait CustomParRateEvaluator: Send + Sync {
+    /// Evaluate the implied par rate in primal `f64`.
+    fn par_rate_f64(&self, curves: &[DiscountCurve<f64>]) -> Result<f64, String>;
+
+    /// Evaluate the implied par rate and exact first-order tangent over `[DiscountCurve<Dual<1>>]`.
+    fn par_rate_dual1(&self, curves: &[DiscountCurve<Dual<1>>]) -> Result<Dual<1>, String>;
+
+    /// Optional exact second-order jet evaluation over `[DiscountCurve<Dual2<2>>]`.
+    /// When `None`, [`ParCurveInstrument::try_par_rate`] computes second partials via
+    /// positive-discount central differences of [`Self::par_rate_dual1`].
+    fn par_rate_dual2(
+        &self,
+        _curves: &[DiscountCurve<Dual2<2>>],
+    ) -> Option<Result<Dual2<2>, String>> {
+        None
+    }
+}
+
+/// Generic `<T: Real>` par-rate kernel that automatically implements [`CustomParRateEvaluator`]
+/// across `f64`, `Dual<1>`, and `Dual2<2>` from a single generic implementation.
+pub trait GenericParRateKernel: Send + Sync {
+    /// Evaluate the implied par rate over generic `<T: Real>` discount curves.
+    fn eval_par_rate<T: Real>(&self, curves: &[DiscountCurve<T>]) -> Result<T, String>;
+}
+
+impl<K: GenericParRateKernel> CustomParRateEvaluator for K {
+    fn par_rate_f64(&self, curves: &[DiscountCurve<f64>]) -> Result<f64, String> {
+        self.eval_par_rate(curves)
+    }
+
+    fn par_rate_dual1(&self, curves: &[DiscountCurve<Dual<1>>]) -> Result<Dual<1>, String> {
+        self.eval_par_rate(curves)
+    }
+
+    fn par_rate_dual2(
+        &self,
+        curves: &[DiscountCurve<Dual2<2>>],
+    ) -> Option<Result<Dual2<2>, String>> {
+        Some(self.eval_par_rate(curves))
+    }
+}
+
 /// Benchmark interest-rate par instrument evaluated on a slice of [`DiscountCurve`]s.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum ParCurveInstrument {
     /// Money-market deposit par rate on `curves[curve_idx]`.
     Deposit {
@@ -209,6 +259,114 @@ pub enum ParCurveInstrument {
         accrual_dc: DayCounter,
         curve_dc: DayCounter,
     },
+    /// Custom IR par-rate instrument backed by a [`CustomParRateEvaluator`] over `[DiscountCurve<T>]`.
+    Custom {
+        tag: u64,
+        pillar_curve_idx: usize,
+        evaluator: Arc<dyn CustomParRateEvaluator>,
+    },
+}
+
+impl fmt::Debug for ParCurveInstrument {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Deposit {
+                curve_idx,
+                start,
+                end,
+                day_counter,
+            } => f
+                .debug_struct("Deposit")
+                .field("curve_idx", curve_idx)
+                .field("start", start)
+                .field("end", end)
+                .field("day_counter", day_counter)
+                .finish(),
+            Self::Fra {
+                curve_idx,
+                fixing_start,
+                fixing_end,
+                day_counter,
+            } => f
+                .debug_struct("Fra")
+                .field("curve_idx", curve_idx)
+                .field("fixing_start", fixing_start)
+                .field("fixing_end", fixing_end)
+                .field("day_counter", day_counter)
+                .finish(),
+            Self::Ois {
+                curve_idx,
+                start,
+                end,
+                frequency,
+                day_counter,
+            } => f
+                .debug_struct("Ois")
+                .field("curve_idx", curve_idx)
+                .field("start", start)
+                .field("end", end)
+                .field("frequency", frequency)
+                .field("day_counter", day_counter)
+                .finish(),
+            Self::Irs {
+                proj_curve_idx,
+                disc_curve_idx,
+                start,
+                end,
+                ..
+            } => f
+                .debug_struct("Irs")
+                .field("proj_curve_idx", proj_curve_idx)
+                .field("disc_curve_idx", disc_curve_idx)
+                .field("start", start)
+                .field("end", end)
+                .finish(),
+            Self::TenorBasis {
+                curve_a,
+                curve_b,
+                disc_curve_idx,
+                start,
+                end,
+                ..
+            } => f
+                .debug_struct("TenorBasis")
+                .field("curve_a", curve_a)
+                .field("curve_b", curve_b)
+                .field("disc_curve_idx", disc_curve_idx)
+                .field("start", start)
+                .field("end", end)
+                .finish(),
+            Self::OvernightFuture { curve_idx, helper } => f
+                .debug_struct("OvernightFuture")
+                .field("curve_idx", curve_idx)
+                .field("helper", helper)
+                .finish(),
+            Self::XccyBasisFloat {
+                disc_curve_idx,
+                proj_curve_idx,
+                start,
+                end,
+                frequency,
+                ..
+            } => f
+                .debug_struct("XccyBasisFloat")
+                .field("disc_curve_idx", disc_curve_idx)
+                .field("proj_curve_idx", proj_curve_idx)
+                .field("start", start)
+                .field("end", end)
+                .field("frequency", frequency)
+                .finish(),
+            Self::Custom {
+                tag,
+                pillar_curve_idx,
+                ..
+            } => f
+                .debug_struct("Custom")
+                .field("tag", tag)
+                .field("pillar_curve_idx", pillar_curve_idx)
+                .finish(),
+        }
+    }
 }
 
 impl PartialEq for ParCurveInstrument {
@@ -367,6 +525,18 @@ impl PartialEq for ParCurveInstrument {
                     && adc1 == adc2
                     && cdc1 == cdc2
             }
+            (
+                Self::Custom {
+                    tag: t1,
+                    pillar_curve_idx: c1,
+                    evaluator: e1,
+                },
+                Self::Custom {
+                    tag: t2,
+                    pillar_curve_idx: c2,
+                    evaluator: e2,
+                },
+            ) => t1 == t2 && c1 == c2 && Arc::ptr_eq(e1, e2),
             _ => false,
         }
     }
@@ -517,6 +687,32 @@ impl ParCurveInstrument {
             frequency,
             accrual_dc,
             curve_dc,
+        }
+    }
+
+    /// Convenience constructor for a custom par-rate instrument backed by a [`CustomParRateEvaluator`].
+    pub fn custom(
+        tag: u64,
+        pillar_curve_idx: usize,
+        evaluator: Arc<dyn CustomParRateEvaluator>,
+    ) -> Self {
+        Self::Custom {
+            tag,
+            pillar_curve_idx,
+            evaluator,
+        }
+    }
+
+    /// Convenience constructor for a custom par-rate instrument backed by a [`GenericParRateKernel`].
+    pub fn from_generic_kernel<K: GenericParRateKernel + 'static>(
+        tag: u64,
+        pillar_curve_idx: usize,
+        kernel: K,
+    ) -> Self {
+        Self::Custom {
+            tag,
+            pillar_curve_idx,
+            evaluator: Arc::new(kernel),
         }
     }
 
@@ -766,6 +962,11 @@ impl ParCurveInstrument {
                     )
                     .par_spread(proj, disc)
                 }
+                Self::Custom {
+                    pillar_curve_idx,
+                    evaluator,
+                    ..
+                } => eval_custom_par_rate(curves, *pillar_curve_idx, evaluator.as_ref())?,
             };
             if !rate.all_lanes_finite() {
                 return Err(ParSensitivityError::NonFiniteValue("par instrument rate"));
@@ -773,6 +974,188 @@ impl ParCurveInstrument {
             Ok(rate)
         })
     }
+}
+
+fn eval_custom_par_rate<T: Real>(
+    curves: &[DiscountCurve<T>],
+    pillar_curve_idx: usize,
+    evaluator: &dyn CustomParRateEvaluator,
+) -> Result<T, ParSensitivityError> {
+    if pillar_curve_idx >= curves.len() {
+        return Err(ParSensitivityError::CurveIndexOutOfRange {
+            curve_idx: pillar_curve_idx,
+            num_curves: curves.len(),
+        });
+    }
+    let mut primal_curves = Vec::with_capacity(curves.len());
+    let mut active_nodes: Vec<(usize, usize, T)> = Vec::new();
+    for (c_idx, curve) in curves.iter().enumerate() {
+        let mut dfs = Vec::with_capacity(curve.discounts.len());
+        for (k, &p) in curve.discounts.iter().enumerate() {
+            if !p.all_lanes_finite() || !p.val().is_finite() || p.val() <= 0.0 {
+                return Err(ParSensitivityError::Curve(
+                    "custom par instrument requires finite positive discount factors".into(),
+                ));
+            }
+            dfs.push(p.val());
+            if p.has_nonzero_derivative_lanes() {
+                active_nodes.push((c_idx, k, p));
+            }
+        }
+        primal_curves.push(curve.to_ad_curve(&dfs));
+    }
+
+    if active_nodes.is_empty() {
+        let val = evaluator
+            .par_rate_f64(&primal_curves)
+            .map_err(ParSensitivityError::InvalidInstrument)?;
+        if !val.is_finite() {
+            return Err(ParSensitivityError::NonFiniteValue("custom par rate"));
+        }
+        return Ok(T::from_f64(val));
+    }
+
+    let mut curves_d1: Vec<DiscountCurve<Dual<1>>> = primal_curves
+        .iter()
+        .map(|c| {
+            c.to_ad_curve(
+                &c.discounts
+                    .iter()
+                    .copied()
+                    .map(Dual::from_value)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+
+    let m = active_nodes.len();
+    let mut grad = vec![0.0_f64; m];
+    let mut primal_val = 0.0_f64;
+    for (a, &(c_a, k_a, _)) in active_nodes.iter().enumerate() {
+        curves_d1[c_a].discounts[k_a].d[0] = 1.0;
+        let res = evaluator
+            .par_rate_dual1(&curves_d1)
+            .map_err(ParSensitivityError::InvalidInstrument)?;
+        curves_d1[c_a].discounts[k_a].d[0] = 0.0;
+        if !res.val.is_finite() || !res.d[0].is_finite() {
+            return Err(ParSensitivityError::NonFiniteValue(
+                "custom par rate derivative",
+            ));
+        }
+        if a == 0 {
+            primal_val = res.val;
+        }
+        grad[a] = res.d[0];
+    }
+
+    let hess = if T::needs_second_order() {
+        let mut h_mat = vec![vec![0.0_f64; m]; m];
+        let mut curves_d2: Vec<DiscountCurve<Dual2<2>>> = primal_curves
+            .iter()
+            .map(|c| {
+                c.to_ad_curve(
+                    &c.discounts
+                        .iter()
+                        .copied()
+                        .map(Dual2::from_value)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let (c0, k0, _) = active_nodes[0];
+        curves_d2[c0].discounts[k0].d1[0] = 1.0;
+        curves_d2[c0].discounts[k0].d1[1] = 1.0;
+        let has_exact_jet2 = match evaluator.par_rate_dual2(&curves_d2) {
+            Some(first) => {
+                let first_res = first.map_err(ParSensitivityError::InvalidInstrument)?;
+                if !first_res.d2[0][1].is_finite() {
+                    return Err(ParSensitivityError::NonFiniteValue(
+                        "custom par rate Hessian",
+                    ));
+                }
+                h_mat[0][0] = first_res.d2[0][1];
+                true
+            }
+            None => false,
+        };
+        curves_d2[c0].discounts[k0].d1 = [0.0, 0.0];
+
+        if has_exact_jet2 {
+            for a in 0..m {
+                let (c_a, k_a, _) = active_nodes[a];
+                curves_d2[c_a].discounts[k_a].d1[0] = 1.0;
+                for b in a..m {
+                    if a == 0 && b == 0 {
+                        continue;
+                    }
+                    let (c_b, k_b, _) = active_nodes[b];
+                    curves_d2[c_b].discounts[k_b].d1[1] = 1.0;
+                    let res = evaluator
+                        .par_rate_dual2(&curves_d2)
+                        .ok_or_else(|| {
+                            ParSensitivityError::InvalidInstrument(
+                                "inconsistent custom par_rate_dual2 availability".into(),
+                            )
+                        })?
+                        .map_err(ParSensitivityError::InvalidInstrument)?;
+                    curves_d2[c_b].discounts[k_b].d1[1] = 0.0;
+                    let hab = res.d2[0][1];
+                    if !hab.is_finite() {
+                        return Err(ParSensitivityError::NonFiniteValue(
+                            "custom par rate Hessian",
+                        ));
+                    }
+                    h_mat[a][b] = hab;
+                    h_mat[b][a] = hab;
+                }
+                curves_d2[c_a].discounts[k_a].d1[0] = 0.0;
+            }
+        } else {
+            for a in 0..m {
+                let (c_a, k_a, _) = active_nodes[a];
+                curves_d1[c_a].discounts[k_a].d[0] = 1.0;
+                for b in a..m {
+                    let (c_b, k_b, _) = active_nodes[b];
+                    let x = primal_curves[c_b].discounts[k_b];
+                    let lo = (x * (1.0 - 1e-6)).min(x.next_down()).max(f64::MIN_POSITIVE);
+                    let hi = (x * (1.0 + 1e-6)).max(x.next_up());
+                    curves_d1[c_b].discounts[k_b].val = lo;
+                    let minus = evaluator
+                        .par_rate_dual1(&curves_d1)
+                        .map_err(ParSensitivityError::InvalidInstrument)?;
+                    curves_d1[c_b].discounts[k_b].val = hi;
+                    let plus = evaluator
+                        .par_rate_dual1(&curves_d1)
+                        .map_err(ParSensitivityError::InvalidInstrument)?;
+                    curves_d1[c_b].discounts[k_b].val = x;
+                    let hab = (plus.d[0] - minus.d[0]) / (hi - lo);
+                    if !hab.is_finite() {
+                        return Err(ParSensitivityError::NonFiniteValue(
+                            "custom par rate FD Hessian",
+                        ));
+                    }
+                    h_mat[a][b] = hab;
+                    h_mat[b][a] = hab;
+                }
+                curves_d1[c_a].discounts[k_a].d[0] = 0.0;
+            }
+        }
+        Some(h_mat)
+    } else {
+        None
+    };
+
+    let active_inputs: Vec<T> = active_nodes.iter().map(|&(_, _, x)| x).collect();
+    Ok(T::lift_jet2_fn(
+        &active_inputs,
+        primal_val,
+        |a| ScaledJetCoeff::from_f64(grad[a]),
+        |a, b| {
+            hess.as_ref().map_or(ScaledJetCoeff::ZERO, |hm| {
+                ScaledJetCoeff::from_f64(hm[a][b])
+            })
+        },
+    ))
 }
 
 /// Credit zero-pillar parameterization for par CDS conversion.

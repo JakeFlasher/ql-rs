@@ -19,6 +19,40 @@ impl From<TimeError> for DatedCashflowError {
     }
 }
 
+/// Elapsed coupon fraction through payment, or the negative remaining fraction
+/// from the ex-coupon date. A zero accrual needs no fixing and returns `None`.
+pub fn ex_coupon_accrual_fraction(
+    date: Date,
+    start: Date,
+    end: Date,
+    payment: Date,
+    ex_coupon: Option<Date>,
+    coupon_dc: &DayCounter,
+    reference: (Date, Date),
+) -> Result<Option<f64>, DatedCashflowError> {
+    if start >= end
+        || payment <= start
+        || reference.0 >= reference.1
+        || ex_coupon.is_some_and(|ex| ex > payment)
+    {
+        return Err(DatedCashflowError::Terms);
+    }
+    if date <= start || date > payment {
+        return Ok(None);
+    }
+    let stop = date.min(end);
+    let is_ex = ex_coupon.is_some_and(|ex| ex <= date);
+    let (a, b) = if is_ex { (stop, end) } else { (start, stop) };
+    if a == b {
+        return Ok(None);
+    }
+    let raw = coupon_dc.year_fraction(a, b, Some(reference.0), Some(reference.1));
+    if !raw.is_finite() || raw < 0. {
+        return Err(DatedCashflowError::Terms);
+    }
+    Ok((raw > 0.).then_some(if is_ex { -raw } else { raw }))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SwapValuationDates {
     pub settlement: Date,

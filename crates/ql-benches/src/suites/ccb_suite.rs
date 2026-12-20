@@ -444,6 +444,12 @@ struct CcbFrontier160Result {
     spot_blocks: Vec<ConvertibleSpotBlockReport<2>>,
 }
 
+pub(crate) fn empty_grid_row(id: &'static str, desc: &'static str, tol: f64) -> ComparisonRow {
+    let mut row = harness::zero_sample_row(id, desc, tol);
+    row.category = "8".into();
+    row
+}
+
 def_ordered_forwarders! {
     benchmark_ccb_multiequity_curvature_and_exact_compression
         => benchmark_ccb_multiequity_curvature_and_exact_compression_ordered,
@@ -455,7 +461,12 @@ pub fn benchmark_ccb_multiequity_curvature_and_exact_compression_ordered(
     scale: usize,
     reversed: bool,
 ) -> ComparisonRow {
+    let id = "160_ccb_multiequity_curvature_and_exact_compression";
+    let desc = "Matched warm W/C/I compression and selected two-equity Hessian: full-report versus score-first exact search";
     let (warmup_iters, samples) = harness::configured_counts(2, 7);
+    if samples == 0 {
+        return empty_grid_row(id, desc, 0.0);
+    }
     let timing = BenchConfig {
         warmup_iters,
         samples,
@@ -768,45 +779,22 @@ pub fn benchmark_ccb_multiequity_curvature_and_exact_compression_ordered(
             phase.elapsed()
         );
     }
-    let measure_base = || {
-        harness::measure_ns(timing, || {
-            black_box(baseline());
-            0.0
-        })
-    };
-    let measure_opt = || {
-        harness::measure_ns(timing, || {
-            black_box(optimized());
-            0.0
-        })
-    };
-    let (base, opt) = if reversed {
-        let opt = measure_opt();
-        (measure_base(), opt)
-    } else {
-        let base = measure_base();
-        (base, measure_opt())
-    };
-    let row = ComparisonRow {
-        id: "160_ccb_multiequity_curvature_and_exact_compression",
-        description: "Matched warm W/C/I compression and selected two-equity Hessian: full-report versus score-first exact search",
-        baseline_median_ns: base.0,
-        baseline_iqr_ns: base.1,
-        sota_median_ns: opt.0,
-        sota_iqr_ns: opt.1,
-        speedup: base.0 / opt.0,
-        max_abs_diff: 0.0,
-        parity_diff: 0.0,
-        parity_ok: true,
-        parity_tol: 0.0,
-        category: "8".into(),
-    };
+    let mut row = harness::run_comparison_ordered(
+        id,
+        desc,
+        timing,
+        0.0,
+        reversed,
+        || black_box(baseline()).compression.objective.unwrap(),
+        || black_box(optimized()).compression.objective.unwrap(),
+    );
+    row.category = "8".into();
     eprintln!(
         "160 reversed={reversed}: baseline {:.3} ms (IQR {:.3}), optimized {:.3} ms (IQR {:.3}), {:.4}x",
-        base.0 / 1e6,
-        base.1 / 1e6,
-        opt.0 / 1e6,
-        opt.1 / 1e6,
+        row.baseline_median_ns / 1e6,
+        row.baseline_iqr_ns / 1e6,
+        row.sota_median_ns / 1e6,
+        row.sota_iqr_ns / 1e6,
         row.speedup
     );
     row
@@ -860,7 +848,12 @@ pub fn benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt_ord
     scale: usize,
     reversed: bool,
 ) -> ComparisonRow {
+    let id = "161_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt";
+    let desc = "Strong shared unit-tape exhaustive versus invocation-local exact memoized compression/hedge grid; joint winner Hessian in both";
     let (warmup_iters, samples) = harness::configured_counts(2, 7);
+    if samples == 0 {
+        return empty_grid_row(id, desc, 0.0);
+    }
     let timing = BenchConfig {
         warmup_iters,
         samples,
@@ -1164,52 +1157,30 @@ pub fn benchmark_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt_ord
     assert_eq!(a.local_set_evaluations, 10125);
     assert_eq!(b.local_set_evaluations, 45);
     assert!(a.feasible_points > 0 && a.feasible_points < 3375);
-    let measure_base = || {
-        harness::measure_ns(timing, || {
-            let r = baseline();
-            black_box(r);
-            if parity { 0.0 } else { f64::NAN }
-        })
-    };
-    let measure_opt = || {
-        harness::measure_ns(timing, || {
-            let r = optimized();
-            black_box(r);
-            0.0
-        })
-    };
-    let (base, opt) = if reversed {
-        let o = measure_opt();
-        (measure_base(), o)
-    } else {
-        let b = measure_base();
-        (b, measure_opt())
-    };
-    let diff = (base.2 - opt.2).abs();
-    let row = ComparisonRow {
-        id: "161_ccb_crossfactor_curvature_and_exact_compression_hedge_coopt",
-        description: "Strong shared unit-tape exhaustive versus invocation-local exact memoized compression/hedge grid; joint winner Hessian in both",
-        baseline_median_ns: base.0,
-        baseline_iqr_ns: base.1,
-        sota_median_ns: opt.0,
-        sota_iqr_ns: opt.1,
-        speedup: base.0 / opt.0,
-        max_abs_diff: diff,
-        parity_diff: diff,
-        parity_ok: parity && diff == 0.0,
-        parity_tol: 0.0,
-        category: "8".into(),
-    };
+    let mut row = harness::run_comparison_ordered(
+        id,
+        desc,
+        timing,
+        0.0,
+        reversed,
+        || black_box(baseline()).objective.unwrap(),
+        || black_box(optimized()).objective.unwrap(),
+    );
+    row.category = "8".into();
+    if !parity {
+        harness::patch_row_parity(&mut row, f64::NAN);
+    }
+    let diff = row.parity_diff;
     eprintln!(
         "161 prep={prep:?} paths={paths} steps={} F=5 candidates=3375 cells={}/{} feasible={} reversed={reversed}: baseline {:.6} ms (IQR {:.6}), optimized {:.6} ms (IQR {:.6}), {:.6}x parity_diff={diff} all_bits={parity}",
         times.len() - 1,
         a.local_set_evaluations,
         b.local_set_evaluations,
         a.feasible_points,
-        base.0 / 1e6,
-        base.1 / 1e6,
-        opt.0 / 1e6,
-        opt.1 / 1e6,
+        row.baseline_median_ns / 1e6,
+        row.baseline_iqr_ns / 1e6,
+        row.sota_median_ns / 1e6,
+        row.sota_iqr_ns / 1e6,
         row.speedup
     );
     row

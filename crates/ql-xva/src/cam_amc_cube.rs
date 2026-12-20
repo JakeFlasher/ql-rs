@@ -8,12 +8,16 @@
 //! onto standardized cross-asset polynomial bases with ridge regularization, then recover
 //! undiscounted domestic horizon MtM via $V(t) = N_0(t, z_0(t)) \cdot \hat{U}(t, X_t)$.
 
-use crate::cube::{CubeError, NettingSetSwap, NpvCube};
-use crate::metrics::{BilateralFundingSpec, BilateralXvaReport, CsaTerms, XvaCloseOutConvention};
+use crate::cube::{CubeError, NettingSetSwap, NpvCube, path_buffer, valid_exposure_times};
+use crate::metrics::{
+    BilateralFundingSpec, BilateralXvaReport, CsaTerms, ExposureSum, XvaCloseOutConvention,
+    exposure_mean,
+};
 use ql_ad::Real;
 use ql_curves::YieldTermStructure;
 use ql_instruments::{ResolvedVanillaSwap, SwapType};
 use ql_math::quadrature::gauss_legendre;
+use ql_math::sample_moments::AntitheticStats;
 use ql_mc::{MAX_SOBOL_DIMENSION, PhiloxRng, QuantLibBurleySobol};
 use ql_models::{
     CrossAssetCurveProvider, CrossAssetError, CrossAssetModel, CrossAssetStepPropagator,
@@ -60,7 +64,7 @@ const TIME_DEDUP_REL_TOL: f64 = 1e-12;
 const TIME_LOOKUP_REL_TOL: f64 = 1e-10;
 
 #[inline]
-fn time_tol(t: f64) -> f64 {
+pub(crate) fn time_tol(t: f64) -> f64 {
     TIME_DEDUP_REL_TOL * (1.0 + t.abs())
 }
 
@@ -523,65 +527,82 @@ pub struct CamAmcCubeOutput<T: Real = f64> {
     pub short_rates: Vec<T>,
     /// Per-netting-set, per-trade $t = 0$ domestic value (exact analytical or out-of-sample AMC).
     pub t0_trade_values: Vec<Vec<T>>,
-    /// Per-netting-set, per-trade $t = 0$ MC standard error (`0.0` for analytical trades).
+    /// Per-trade sampling error conditional on the trained policy, zero for analytical trades.
+    /// Philox uses independent pairs. For a single Sobol scramble this is a
+    /// path-dispersion diagnostic, not an error estimate across scrambles.
     pub t0_trade_mc_std_errors: Vec<Vec<f64>>,
     /// Total $t = 0$ domestic value per netting set.
     pub t0_netting_set_values: Vec<T>,
 }
 
-impl<T: Real> CamAmcCubeOutput<T> {
-    /// Returns an [`NpvCube`] storing undiscounted domestic horizon MtM $V(t_m, X_{t_m})$.
-    pub fn undiscounted_cube(&self) -> NpvCube<T> {
-        match self.value_mode {
-            CamCubeValueMode::UndiscountedDomesticMtm => self.cube.clone(),
-            CamCubeValueMode::NumeraireDeflatedDomestic => {
-                let mut out = NpvCube::new(
-                    self.cube.n_netting_sets,
-                    self.cube.times.clone(),
-                    self.cube.n_paths,
-                );
-                let nt = self.cube.times.len();
-                let np = self.cube.n_paths;
-                for ns in 0..self.cube.n_netting_sets {
-                    for k in 0..nt {
-                        let src = self.cube.time_slice(ns, k);
-                        let dst = out.time_slice_mut(ns, k);
-                        let num = &self.numeraire[k * np..(k + 1) * np];
-                        for p in 0..np {
-                            dst[p] = src[p] * num[p];
-                        }
-                    }
-                }
-                out
+fn convert_cube<T: Real>(cube: &mut NpvCube<T>, numeraires: &[T], target: CamCubeValueMode) {
+    let n = cube.n_paths;
+    for ns in 0..cube.n_netting_sets {
+        for k in 0..cube.times.len() {
+            let num = &numeraires[k * n..(k + 1) * n];
+            for (v, &numeraire) in cube.time_slice_mut(ns, k).iter_mut().zip(num) {
+                *v = match target {
+                    CamCubeValueMode::UndiscountedDomesticMtm => *v * numeraire,
+                    CamCubeValueMode::NumeraireDeflatedDomestic => *v / numeraire,
+                };
             }
         }
     }
+}
 
-    /// Returns an [`NpvCube`] storing numeraire-deflated values $V(t_m, X_{t_m}) / N_0(t_m, z_0(t_m))$.
-    pub fn deflated_cube(&self) -> NpvCube<T> {
-        match self.value_mode {
-            CamCubeValueMode::NumeraireDeflatedDomestic => self.cube.clone(),
-            CamCubeValueMode::UndiscountedDomesticMtm => {
-                let mut out = NpvCube::new(
-                    self.cube.n_netting_sets,
-                    self.cube.times.clone(),
-                    self.cube.n_paths,
-                );
-                let nt = self.cube.times.len();
-                let np = self.cube.n_paths;
-                for ns in 0..self.cube.n_netting_sets {
-                    for k in 0..nt {
-                        let src = self.cube.time_slice(ns, k);
-                        let dst = out.time_slice_mut(ns, k);
-                        let num = &self.numeraire[k * np..(k + 1) * np];
-                        for p in 0..np {
-                            dst[p] = src[p] / num[p];
-                        }
-                    }
-                }
-                out
-            }
+impl<T: Real> CamAmcCubeOutput<T> {
+    fn in_units(&self, target: CamCubeValueMode) -> NpvCube<T> {
+        let mut cube = self.cube.clone();
+        if self.value_mode != target {
+            convert_cube(&mut cube, &self.numeraire, target);
         }
+        cube
+    }
+
+    /// Undiscounted domestic horizon mark to market.
+    pub fn undiscounted_cube(&self) -> NpvCube<T> {
+        self.in_units(CamCubeValueMode::UndiscountedDomesticMtm)
+    }
+
+    /// Domestic mark to market divided by the pathwise numeraire.
+    pub fn deflated_cube(&self) -> NpvCube<T> {
+        self.in_units(CamCubeValueMode::NumeraireDeflatedDomestic)
+    }
+
+    fn validate_exposures(&self) -> Result<(), CamAmcCubeError> {
+        let (nt, np, ns) = (
+            self.cube.times.len(),
+            self.cube.n_paths,
+            self.cube.n_netting_sets,
+        );
+        if nt == 0 || np == 0 || ns == 0 {
+            return Err(CamAmcCubeError::InvalidConfiguration(
+                "exposure cube must have positive netting sets, times, and paths".into(),
+            ));
+        }
+        if nt.checked_mul(np) != Some(self.numeraire.len()) {
+            return Err(CamAmcCubeError::InvalidConfiguration(
+                "numeraire length does not match cube times * n_paths".into(),
+            ));
+        }
+        if NpvCube::<T>::data_len(ns, nt, np) != Some(self.cube.data.len()) {
+            return Err(CamAmcCubeError::InvalidConfiguration(
+                "exposure cube data length does not match dimensions".into(),
+            ));
+        }
+        if !valid_exposure_times(&self.cube.times) {
+            return Err(CamAmcCubeError::Cube(CubeError::InvalidTimeGrid));
+        }
+        if self
+            .numeraire
+            .iter()
+            .any(|n| !n.all_lanes_finite() || n.val() <= 0.0)
+        {
+            return Err(CamAmcCubeError::NonFiniteValue(
+                "domestic numeraire must be finite and strictly positive".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Extracts primal `f64` arrays laid out directly for
@@ -598,6 +619,15 @@ impl<T: Real> CamAmcCubeOutput<T> {
         }
         let nt = self.cube.times.len();
         let np = self.cube.n_paths;
+        self.validate_exposures()?;
+        if self.state_dim == 0
+            || self.short_rates.len() != self.numeraire.len()
+            || self.numeraire.len().checked_mul(self.state_dim) != Some(self.states.len())
+        {
+            return Err(CamAmcCubeError::InvalidConfiguration(
+                "state or short-rate dimensions do not match the exposure cube".into(),
+            ));
+        }
         let states: Vec<f64> = self.states.iter().map(|x| x.val()).collect();
         let short_rates: Vec<f64> = self.short_rates.iter().map(|x| x.val()).collect();
         let mut clean_mtm = Vec::with_capacity(nt * np);
@@ -605,12 +635,23 @@ impl<T: Real> CamAmcCubeOutput<T> {
             let slice = self.cube.time_slice(netting_set_idx, k);
             let num = &self.numeraire[k * np..(k + 1) * np];
             for p in 0..np {
+                if !slice[p].all_lanes_finite() {
+                    return Err(CamAmcCubeError::NonFiniteValue("exposure cube data".into()));
+                }
                 let v = match self.value_mode {
                     CamCubeValueMode::UndiscountedDomesticMtm => slice[p].val(),
                     CamCubeValueMode::NumeraireDeflatedDomestic => slice[p].val() * num[p].val(),
                 };
                 clean_mtm.push(v);
             }
+        }
+        if states
+            .iter()
+            .chain(&short_rates)
+            .chain(&clean_mtm)
+            .any(|v| !v.is_finite())
+        {
+            return Err(CamAmcCubeError::NonFiniteValue("ABSDE inputs".into()));
         }
         Ok(CamAbsdeInputs {
             states,
@@ -780,23 +821,20 @@ impl CrossAssetAmcCubeEngine {
             }
 
             if self.config.value_mode == CamCubeValueMode::NumeraireDeflatedDomestic {
-                for ns in 0..n_ns {
-                    for k in 0..nt {
-                        let slice = cube.time_slice_mut(ns, k);
-                        let num = &numeraire[k * np..(k + 1) * np];
-                        for p in 0..np {
-                            slice[p] /= num[p];
-                        }
-                    }
-                }
+                convert_cube(&mut cube, &numeraire, self.config.value_mode);
             }
 
             if cube.data.iter().any(|v| !v.all_lanes_finite())
-                || numeraire.iter().any(|v| !v.all_lanes_finite())
+                || numeraire
+                    .iter()
+                    .any(|v| !v.all_lanes_finite() || v.val() <= 0.0)
                 || short_rates.iter().any(|v| !v.all_lanes_finite())
+                || states.iter().any(|v| !v.all_lanes_finite())
+                || t0_netting_set_values.iter().any(|v| !v.all_lanes_finite())
             {
                 return Err(CamAmcCubeError::NonFiniteValue(
-                    "simulated exposure cube contains non-finite scalar or AD lanes".into(),
+                    "simulated exposure cube contains non-finite values or nonpositive numeraires"
+                        .into(),
                 ));
             }
 
@@ -834,16 +872,7 @@ pub fn compute_cam_numeraire_xva<T: Real>(
         let np = output.cube.n_paths;
         let n_ns = output.cube.n_netting_sets;
 
-        if nt == 0 || np == 0 || n_ns == 0 {
-            return Err(CamAmcCubeError::InvalidConfiguration(
-                "exposure cube must have positive netting sets, times, and paths".into(),
-            ));
-        }
-        if output.numeraire.len() != nt * np {
-            return Err(CamAmcCubeError::InvalidConfiguration(
-                "numeraire length does not match cube times * n_paths".into(),
-            ));
-        }
+        output.validate_exposures()?;
         if cpty_survival.len() != nt || own_survival.len() != nt {
             return Err(CamAmcCubeError::InvalidConfiguration(
                 "survival curves must match cube.times.len()".into(),
@@ -892,16 +921,6 @@ pub fn compute_cam_numeraire_xva<T: Real>(
                 "CSA terms must be finite with non-negative threshold".into(),
             ));
         }
-        if output
-            .numeraire
-            .iter()
-            .any(|n| !n.all_lanes_finite() || n.val() <= 0.0)
-        {
-            return Err(CamAmcCubeError::NonFiniteValue(
-                "domestic numeraire must be finite and strictly positive".into(),
-            ));
-        }
-
         let inv_np = T::from_f64(1.0 / np as f64);
         let ns_count = T::from_f64(n_ns as f64);
 
@@ -931,16 +950,19 @@ pub fn compute_cam_numeraire_xva<T: Real>(
             let dt = t - prev;
             let num_slice = &output.numeraire[k * np..(k + 1) * np];
 
-            let mut raw_undisc_pos = T::zero();
-            let mut raw_undisc_neg = T::zero();
-            let mut raw_disc_pos = T::zero();
-            let mut raw_disc_neg = T::zero();
-            let mut disc_col_pos = T::zero();
-            let mut disc_col_neg = T::zero();
+            let mut raw_undisc_pos = ExposureSum::new();
+            let mut raw_undisc_neg = ExposureSum::new();
+            let mut raw_disc_pos = ExposureSum::new();
+            let mut raw_disc_neg = ExposureSum::new();
+            let mut disc_col_pos = ExposureSum::new();
+            let mut disc_col_neg = ExposureSum::new();
 
             for (p, &n0) in num_slice.iter().enumerate() {
                 for ns in 0..n_ns {
                     let stored = output.cube.time_slice(ns, k)[p];
+                    if !stored.all_lanes_finite() {
+                        return Err(CamAmcCubeError::NonFiniteValue("exposure cube data".into()));
+                    }
                     let v = match output.value_mode {
                         CamCubeValueMode::UndiscountedDomesticMtm => stored,
                         CamCubeValueMode::NumeraireDeflatedDomestic => stored * n0,
@@ -956,28 +978,42 @@ pub fn compute_cam_numeraire_xva<T: Real>(
                     collateral_x[slot] = x;
 
                     let e0 = v - x;
+                    if !e0.all_lanes_finite() {
+                        return Err(CamAmcCubeError::NonFiniteValue("net exposure".into()));
+                    }
                     let ep = e0.max_val(T::zero());
                     let en = (-e0).max_val(T::zero());
-                    raw_undisc_pos += ep;
-                    raw_undisc_neg += en;
-                    raw_disc_pos += ep / n0;
-                    raw_disc_neg += en / n0;
-                    disc_col_pos += x.max_val(T::zero()) / n0;
-                    disc_col_neg += (-x).max_val(T::zero()) / n0;
+                    raw_undisc_pos.push(ep);
+                    raw_undisc_neg.push(en);
+                    raw_disc_pos.push(ep / n0);
+                    raw_disc_neg.push(en / n0);
+                    disc_col_pos.push(x.max_val(T::zero()) / n0);
+                    disc_col_neg.push((-x).max_val(T::zero()) / n0);
                 }
             }
 
-            undiscounted_epe_profile[k] = raw_undisc_pos * inv_np;
-            undiscounted_ene_profile[k] = raw_undisc_neg * inv_np;
-            discounted_epe_profile[k] = raw_disc_pos * inv_np;
-            discounted_ene_profile[k] = raw_disc_neg * inv_np;
+            undiscounted_epe_profile[k] = raw_undisc_pos.per_path(inv_np, ns_count);
+            undiscounted_ene_profile[k] = raw_undisc_neg.per_path(inv_np, ns_count);
+            discounted_epe_profile[k] = raw_disc_pos.per_path(inv_np, ns_count);
+            discounted_ene_profile[k] = raw_disc_neg.per_path(inv_np, ns_count);
+            if [
+                undiscounted_epe_profile[k],
+                undiscounted_ene_profile[k],
+                discounted_epe_profile[k],
+                discounted_ene_profile[k],
+            ]
+            .iter()
+            .any(|v| !v.all_lanes_finite())
+            {
+                return Err(CamAmcCubeError::NonFiniteValue("exposure profile".into()));
+            }
 
             if dt <= 0.0 {
                 continue;
             }
 
-            disc_col_pos *= inv_np;
-            disc_col_neg *= inv_np;
+            let disc_col_pos = disc_col_pos.per_path(inv_np, ns_count);
+            let disc_col_neg = disc_col_neg.per_path(inv_np, ns_count);
 
             let sc0 = if k == 0 {
                 T::one()
@@ -1020,20 +1056,20 @@ pub fn compute_cam_numeraire_xva<T: Real>(
                     let mut fc = T::zero();
                     let mut fb = T::zero();
                     for _ in 0..8 {
-                        let mut pos = T::zero();
-                        let mut neg = T::zero();
+                        let mut pos = ExposureSum::new();
+                        let mut neg = ExposureSum::new();
                         let u_ns_disc = u_k_disc / ns_count;
                         for (p, &n0) in num_slice.iter().enumerate() {
                             for ns in 0..n_ns {
                                 let slot = p * n_ns + ns;
                                 let e_disc =
                                     (undiscounted_v[slot] - collateral_x[slot]) / n0 - u_ns_disc;
-                                pos += e_disc.max_val(T::zero());
-                                neg += (-e_disc).max_val(T::zero());
+                                pos.push(e_disc.max_val(T::zero()));
+                                neg.push((-e_disc).max_val(T::zero()));
                             }
                         }
-                        pos *= inv_np;
-                        neg *= inv_np;
+                        let pos = pos.per_path(inv_np, ns_count);
+                        let neg = neg.per_path(inv_np, ns_count);
                         cv = cva_mult * pos;
                         dv = dva_mult * neg;
                         fc = fca_mult * pos;
@@ -1173,10 +1209,7 @@ fn validate_engine_inputs<T: Real>(
             "n_paths must be >= 1".into(),
         ));
     }
-    if exposure_times.is_empty()
-        || exposure_times.iter().any(|t| !t.is_finite() || *t < 0.0)
-        || exposure_times.windows(2).any(|w| w[1] <= w[0])
-    {
+    if !valid_exposure_times(exposure_times) {
         return Err(CamAmcCubeError::Cube(CubeError::InvalidTimeGrid));
     }
 
@@ -1209,7 +1242,7 @@ fn validate_engine_inputs<T: Real>(
     Ok(())
 }
 
-fn validate_schedule(
+pub(crate) fn validate_schedule(
     start_time: f64,
     payment_times: &[f64],
     accruals: &[f64],
@@ -1238,6 +1271,41 @@ fn validate_schedule(
         return Err(CamAmcCubeError::InvalidTrade(format!(
             "{label}: accruals must be finite and strictly positive"
         )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_bermudan_schedule(
+    exercise: &[f64],
+    payments: &[f64],
+    accruals: &[f64],
+    starts: Option<&[f64]>,
+    label: &str,
+) -> Result<(), CamAmcCubeError> {
+    // Each engine has already checked its own exercise grid and exercise policy.
+    validate_schedule(exercise[0], payments, accruals, label)?;
+    let last = payments[payments.len() - 1];
+    let too_late = |t| last <= t + time_tol(last);
+    if too_late(exercise[exercise.len() - 1]) {
+        return Err(CamAmcCubeError::InvalidTrade(format!(
+            "{label} last exercise time must precede final payment time"
+        )));
+    }
+    if let Some(starts) = starts {
+        if starts.len() != exercise.len() {
+            return Err(CamAmcCubeError::InvalidTrade(format!(
+                "{label} swap_start_times length must match exercise_times"
+            )));
+        }
+        if exercise
+            .iter()
+            .zip(starts)
+            .any(|(&ex, &st)| !st.is_finite() || st < ex || too_late(st))
+        {
+            return Err(CamAmcCubeError::InvalidTrade(format!(
+                "{label} swap_start_times must satisfy exercise_time <= swap_start < final payment"
+            )));
+        }
     }
     Ok(())
 }
@@ -1408,35 +1476,13 @@ fn validate_trade<T: Real>(
                     "CamAmcBermudanSwaption exercise_half_width must be finite and >= 0".into(),
                 ));
             }
-            validate_schedule(
-                b.exercise_times[0],
+            validate_bermudan_schedule(
+                &b.exercise_times,
                 &b.payment_times,
                 &b.accruals,
+                b.swap_start_times.as_deref(),
                 "CamAmcBermudanSwaption",
             )?;
-            let last_pay = *b.payment_times.last().unwrap();
-            let last_ex = *b.exercise_times.last().unwrap();
-            if last_pay <= last_ex + time_tol(last_pay) {
-                return Err(CamAmcCubeError::InvalidTrade(
-                    "CamAmcBermudanSwaption last exercise time must precede final payment time"
-                        .into(),
-                ));
-            }
-            if let Some(starts) = &b.swap_start_times {
-                if starts.len() != b.exercise_times.len() {
-                    return Err(CamAmcCubeError::InvalidTrade(
-                        "CamAmcBermudanSwaption swap_start_times length must match exercise_times"
-                            .into(),
-                    ));
-                }
-                for (&ex_t, &st_t) in b.exercise_times.iter().zip(starts) {
-                    if !st_t.is_finite() || st_t < ex_t || last_pay <= st_t + time_tol(last_pay) {
-                        return Err(CamAmcCubeError::InvalidTrade(
-                            "CamAmcBermudanSwaption swap_start_times must satisfy exercise_time <= swap_start < final payment".into(),
-                        ));
-                    }
-                }
-            }
         }
         CamNettingTrade::AmcFxTarf(t) => {
             if t.foreign_ccy_idx == 0 || t.foreign_ccy_idx >= n_ccy {
@@ -1663,31 +1709,21 @@ fn validate_dsl_event_discount_times(
     Ok(())
 }
 
+pub(crate) fn nearest_time_index(grid: &[f64], t: f64) -> Option<usize> {
+    let right = grid.partition_point(|&g| g < t);
+    let distance = |i: usize| (grid[i] - t).abs();
+    // An exact tie belongs to the earlier grid point.
+    (right.saturating_sub(1)..(right + 1).min(grid.len()))
+        .min_by(|&i, &j| distance(i).total_cmp(&distance(j)))
+        .filter(|&i| distance(i) <= TIME_LOOKUP_REL_TOL * (1.0 + t.abs()))
+}
+
 fn find_time_index(grid: &[f64], t: f64) -> Result<usize, CamAmcCubeError> {
-    let pos = grid.partition_point(|&g| g < t);
-    let tol = TIME_LOOKUP_REL_TOL * (1.0 + t.abs());
-    let right = (pos < grid.len()).then(|| (pos, (grid[pos] - t).abs()));
-    let left = (pos > 0).then(|| (pos - 1, (grid[pos - 1] - t).abs()));
-    let best = match (left, right) {
-        (Some((li, ld)), Some((ri, rd))) => {
-            if ld <= rd {
-                Some((li, ld))
-            } else {
-                Some((ri, rd))
-            }
-        }
-        (Some(l), None) => Some(l),
-        (None, Some(r)) => Some(r),
-        (None, None) => None,
-    };
-    if let Some((idx, dist)) = best
-        && dist <= tol
-    {
-        return Ok(idx);
-    }
-    Err(CamAmcCubeError::InvalidConfiguration(format!(
-        "time {t} missing from simulation union grid"
-    )))
+    nearest_time_index(grid, t).ok_or_else(|| {
+        CamAmcCubeError::InvalidConfiguration(format!(
+            "time {t} missing from simulation union grid"
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1729,7 +1765,7 @@ impl<T: Real> SimPaths<T> {
     }
 }
 
-fn scramble_seed_u32(seed: u64) -> u32 {
+pub(crate) fn scramble_seed_u32(seed: u64) -> u32 {
     let folded = (seed ^ (seed >> 32)) as u32;
     if folded == 0 { 1 } else { folded }
 }
@@ -1748,8 +1784,8 @@ fn simulate_cam_paths<T: Real>(
     let x0 = cam.initial_state();
     let z0_idx = cam.ir_state_idx(0);
 
-    let mut states = vec![T::zero(); n_times * n_paths * d];
-    let mut numeraires = vec![T::one(); n_times * n_paths];
+    let mut states = path_buffer(n_times, n_paths, d, T::zero())?;
+    let mut numeraires = path_buffer(n_times, n_paths, 1, T::one())?;
 
     // Step 0 (t = 0): all paths start at X(0) with N_0(0, 0) = 1.
     for p in 0..n_paths {
@@ -2756,25 +2792,21 @@ fn cholesky_solve_real<T: Real>(lower: &[T], rhs: &[T], n: usize) -> Vec<T> {
     beta
 }
 
-fn sample_mean_and_se<T: Real>(samples: &[T]) -> (T, f64) {
-    let n = samples.len();
-    if n == 0 {
-        return (T::zero(), 0.0);
+fn sample_mean_and_se<T: Real>(
+    samples: &[T],
+    generator: CamPathGenerator,
+) -> Result<(T, f64), CamAmcCubeError> {
+    let invalid = |_| CamAmcCubeError::NonFiniteValue("AMC payoff statistic".into());
+    let mut stats = AntitheticStats::new(generator == CamPathGenerator::PhiloxAntithetic);
+    for sample in samples {
+        stats.push(sample.val()).map_err(invalid)?;
     }
-    let mean = samples.iter().copied().fold(T::zero(), |a, b| a + b) / T::from_f64(n as f64);
-    if n < 2 {
-        return (mean, 0.0);
+    let (_, se) = stats.finish().map_err(invalid)?;
+    let mean = exposure_mean(samples);
+    if !mean.all_lanes_finite() {
+        return Err(CamAmcCubeError::NonFiniteValue("AMC payoff mean".into()));
     }
-    let m_f = mean.val();
-    let var = samples
-        .iter()
-        .map(|x| {
-            let d = x.val() - m_f;
-            d * d
-        })
-        .sum::<f64>()
-        / (n - 1) as f64;
-    (mean, (var / n as f64).sqrt())
+    Ok((mean, se))
 }
 
 // ---------------------------------------------------------------------------
@@ -3196,7 +3228,7 @@ fn evaluate_bermudan_amc<T: Real>(
         }
     }
 
-    let (t0_mean, t0_se) = sample_mean_and_se(&t0_deflated_payoffs);
+    let (t0_mean, t0_se) = sample_mean_and_se(&t0_deflated_payoffs, config.path_generator)?;
 
     // Populate cube across all exposure dates t_m (pre-exercise option continuation + post-exercise
     // physical underlying swap MtM).
@@ -3407,7 +3439,7 @@ fn evaluate_fx_tarf_amc<T: Real>(
             val_t0_samples[p] += cf_slice[p];
         }
     }
-    let (t0_mean, t0_se) = sample_mean_and_se(&val_t0_samples);
+    let (t0_mean, t0_se) = sample_mean_and_se(&val_t0_samples, config.path_generator)?;
 
     let mut targets_train = vec![T::zero(); n_train];
     for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(cube_to_sim).enumerate() {
@@ -3995,7 +4027,7 @@ fn evaluate_dsl_script_amc<T: Real>(
             val_t0_samples[p] += cf_slice[p];
         }
     }
-    let (t0_mean, t0_se) = sample_mean_and_se(&val_t0_samples);
+    let (t0_mean, t0_se) = sample_mean_and_se(&val_t0_samples, config.path_generator)?;
 
     let mut targets_train = vec![T::zero(); n_train];
     for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(cube_to_sim).enumerate() {

@@ -256,6 +256,14 @@ mod math_suite {
             solve_tridiagonal(&lo, &di, &up, &rhs, &mut out, &mut scratch);
             for i in 0..n {
                 assert!((out_simd[i].to_array()[lane] - out[i]).abs() < 1e-13);
+                let mut row = di[i] * out[i];
+                if i > 0 {
+                    row += lo[i - 1] * out[i - 1];
+                }
+                if i + 1 < n {
+                    row += up[i] * out[i + 1];
+                }
+                assert!((row - rhs[i]).abs() < 1e-13, "lane {lane}, row {i}");
             }
         }
     }
@@ -299,6 +307,19 @@ mod math_suite {
         ));
         assert!(newton_solve(|x| (x - 1.0, 1e-20), 0.0, 1e-8, 4).is_err());
         assert!(halley_solve(|x| (x - 1.0, 1e-20, 0.0), 0.0, 1e-8, 4).is_err());
+    }
+
+    #[test]
+    fn root_solvers_distinguish_stationary_points_and_exact_roots() {
+        for width in [f64::from_bits(1), 1.0, f64::MAX] {
+            assert_eq!(brent_solve(|x| x, width, -width, 0.0, 1), Ok(0.0));
+        }
+        assert_eq!(newton_solve(|x| (x * x, 2.0 * x), 0.0, 0.0, 1), Ok(0.0));
+        assert_eq!(
+            halley_solve(|x| (x * x - 1.0, 2.0 * x, 2.0), 0.0, 1e-12, 10),
+            Err(MathError::Singular)
+        );
+        assert!(halley_solve(|x| (x * x - 1.0, 2.0 * x, 2.0), 1e-20, 1e-12, 1).is_err());
     }
 
     #[test]

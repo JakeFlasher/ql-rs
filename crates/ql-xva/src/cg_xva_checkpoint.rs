@@ -2,14 +2,14 @@
 //! Danskin Bermudan Swaption Pass-2 Adjoint Streaming, and `IftSystemSensitivity`
 //! Par-Quote Pullback.
 
-use crate::cam_amc_cube::{BermudanSettlement, CamAmcCubeError};
+use crate::cam_amc_cube::{BermudanSettlement, CamAmcCubeError, nearest_time_index};
 use crate::cg_xva_sensi::{
-    CgXvaConfig, CgXvaGradientBundle, CgXvaMarketInputs, CgXvaTradeSpec, CgXvaValuation,
-    FittedBermudanPolicy, Q_99, build_curves_and_cam, build_sim_grid, build_tv_market,
-    eval_trade_at, eval_vanilla_swap_at, extract_gradient_bundle_from_adjoints, find_time_idx,
-    fit_single_bermudan_policy, pregenerate_normal_draws, register_tape_inputs, safe_pos_sqrt,
-    simulate_all_paths_f64, time_tol, validate_cg_inputs,
+    CgSimulationGrid, CgXvaConfig, CgXvaGradientBundle, CgXvaMarketInputs, CgXvaTradeSpec,
+    CgXvaValuation, FittedBermudanPolicy, Q_99, build_curves_and_cam, build_tv_market,
+    eval_trade_at, eval_vanilla_swap_at, extract_gradient_bundle_from_adjoints,
+    fit_single_bermudan_policy, register_tape_inputs, safe_pos_sqrt, time_tol, validate_cg_inputs,
 };
+use crate::cube::path_buffer;
 use ql_ad::{ArenaTape, CONST_IDX, IftSystemSensitivity, Real, TapeScope, TapeVar};
 use ql_curves::{YieldTermStructure, ZeroCurve};
 use ql_models::{CrossAssetModel, CrossAssetStepPropagator};
@@ -233,9 +233,7 @@ pub(crate) fn lookup_ir_reset_state<S: Copy, M: Real>(
     ccy: usize,
     ts: f64,
 ) -> Option<S> {
-    find_time_idx(sim_grid, ts)
-        .ok()
-        .map(|rk| states[rk * step_stride + cam.ir_state_idx(ccy)])
+    nearest_time_index(sim_grid, ts).map(|rk| states[rk * step_stride + cam.ir_state_idx(ccy)])
 }
 
 // ---------------------------------------------------------------------------
@@ -342,13 +340,7 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks(
 pub(crate) struct CgXvaPass1State {
     pub(crate) curves_f64: Vec<ZeroCurve<f64>>,
     pub(crate) cam_f64: CrossAssetModel<f64>,
-    pub(crate) sim_grid: Vec<f64>,
-    pub(crate) exp_to_sim: Vec<usize>,
-    pub(crate) prop_f64: Option<CrossAssetStepPropagator<f64>>,
-    pub(crate) step_ranks: Vec<usize>,
-    pub(crate) total_dim: usize,
-    pub(crate) max_rank: usize,
-    pub(crate) draws: Vec<f64>,
+    pub(crate) grid: CgSimulationGrid<f64>,
     pub(crate) berm_policies: Vec<FittedBermudanPolicy>,
     pub(crate) valuation: CgXvaValuation<f64>,
     pub(crate) alpha_cva: Vec<f64>,
@@ -385,18 +377,9 @@ pub(crate) fn run_cg_xva_pass1(
 
     // Pass 1 (pure f64): simulate paths, fit Bermudan LSMC, compute XVA & adjoint weights.
     let (curves_f64, cam_f64) = build_curves_and_cam(market)?;
-    let sim_grid = build_sim_grid(trades, exposure_times);
-    let exp_to_sim: Vec<usize> = exposure_times
-        .iter()
-        .map(|&t| find_time_idx(&sim_grid, t))
-        .collect::<Result<_, _>>()?;
-    let refs_f64: Vec<&dyn YieldTermStructure<f64>> = curves_f64
-        .iter()
-        .map(|c| c as &dyn YieldTermStructure<f64>)
-        .collect();
-    let prop_f64 = (sim_grid.len() >= 2)
-        .then(|| CrossAssetStepPropagator::new(&cam_f64, &refs_f64, &sim_grid))
-        .transpose()?;
+    let grid = CgSimulationGrid::new(config, trades, exposure_times, &cam_f64, &curves_f64)?;
+    let sim_grid = &grid.times;
+    let exp_to_sim = &grid.exp_to_sim;
     let (n_sim, n_paths, nt) = (sim_grid.len(), config.n_paths, exposure_times.len());
     let (state_dim, x0_f64, z0_idx) = (
         cam_f64.state_dim(),
@@ -407,19 +390,8 @@ pub(crate) fn run_cg_xva_pass1(
         .iter()
         .any(|t| matches!(t, CgXvaTradeSpec::BermudanSwaption(_)));
 
-    let step_ranks: Vec<usize> = prop_f64.as_ref().map_or_else(Vec::new, |p| {
-        p.steps().iter().map(|s| s.active_rank).collect()
-    });
-    let total_dim: usize = step_ranks.iter().sum();
-    let max_rank = step_ranks.iter().copied().max().unwrap_or(0);
-    let draws = if prop_f64.is_some() {
-        pregenerate_normal_draws(&step_ranks, n_paths, config.seed, config.path_generator)?
-    } else {
-        Vec::new()
-    };
-
-    let mut v_all = vec![0.0_f64; nt * n_paths];
-    let mut n0_all = vec![1.0_f64; nt * n_paths];
+    let mut v_all = path_buffer(nt, n_paths, 1, 0.0)?;
+    let mut n0_all = path_buffer(nt, n_paths, 1, 1.0)?;
     let mut t0_mtm = 0.0_f64;
     for tr in trades {
         t0_mtm += eval_trade_at(&cam_f64, &curves_f64, tr, 0.0, &x0_f64, |_, _| Some(0.0));
@@ -427,17 +399,7 @@ pub(crate) fn run_cg_xva_pass1(
 
     let mut berm_policies = Vec::new();
     if has_bermudan {
-        let (states_f64, numeraires_f64) = simulate_all_paths_f64(
-            &cam_f64,
-            &curves_f64,
-            prop_f64.as_ref(),
-            &sim_grid,
-            &step_ranks,
-            total_dim,
-            max_rank,
-            &draws,
-            n_paths,
-        );
+        let (states_f64, numeraires_f64) = grid.simulate(&cam_f64, &curves_f64, &x0_f64)?;
         for (idx, tr) in trades.iter().enumerate() {
             if let CgXvaTradeSpec::BermudanSwaption(b) = tr {
                 let (pol, bt0, bgrid) = fit_single_bermudan_policy(
@@ -445,9 +407,9 @@ pub(crate) fn run_cg_xva_pass1(
                     b,
                     &cam_f64,
                     &curves_f64,
-                    &sim_grid,
+                    sim_grid,
                     exposure_times,
-                    &exp_to_sim,
+                    exp_to_sim,
                     n_paths,
                     &states_f64,
                     &numeraires_f64,
@@ -459,13 +421,13 @@ pub(crate) fn run_cg_xva_pass1(
                 berm_policies.push(pol);
             }
         }
-        for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(&exp_to_sim).enumerate() {
+        for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(exp_to_sim).enumerate() {
             for p in 0..n_paths {
                 n0_all[m * n_paths + p] = numeraires_f64[sim_k * n_paths + p];
                 let st = &states_f64[(sim_k * n_paths + p) * state_dim..][..state_dim];
                 let reset_state = |ccy, ts| {
                     lookup_ir_reset_state(
-                        &sim_grid,
+                        sim_grid,
                         &states_f64[p * state_dim..],
                         n_paths * state_dim,
                         &cam_f64,
@@ -484,16 +446,16 @@ pub(crate) fn run_cg_xva_pass1(
         let (mut curr, mut next, mut z_buf) = (
             vec![0.0; state_dim],
             vec![0.0; state_dim],
-            vec![0.0; max_rank],
+            vec![0.0; grid.max_rank],
         );
         for p in 0..n_paths {
             states_p[..state_dim].copy_from_slice(&x0_f64);
             num_p[0] = 1.0;
-            if let Some(prop) = &prop_f64 {
+            if let Some(prop) = &grid.propagator {
                 curr.copy_from_slice(&x0_f64);
-                let mut cursor = p * total_dim;
-                for (k, &rank) in step_ranks.iter().enumerate() {
-                    z_buf[..rank].copy_from_slice(&draws[cursor..cursor + rank]);
+                let mut cursor = p * grid.total_dim;
+                for (k, &rank) in grid.step_ranks.iter().enumerate() {
+                    z_buf[..rank].copy_from_slice(&grid.draws[cursor..cursor + rank]);
                     cursor += rank;
                     prop.step(k).advance(&curr, &z_buf[..rank], &mut next);
                     states_p[(k + 1) * state_dim..(k + 2) * state_dim].copy_from_slice(&next);
@@ -503,8 +465,8 @@ pub(crate) fn run_cg_xva_pass1(
                 }
             }
             let reset_state =
-                |ccy, ts| lookup_ir_reset_state(&sim_grid, &states_p, state_dim, &cam_f64, ccy, ts);
-            for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(&exp_to_sim).enumerate() {
+                |ccy, ts| lookup_ir_reset_state(sim_grid, &states_p, state_dim, &cam_f64, ccy, ts);
+            for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(exp_to_sim).enumerate() {
                 n0_all[m * n_paths + p] = num_p[sim_k];
                 let st = &states_p[sim_k * state_dim..(sim_k + 1) * state_dim];
                 let mut v = 0.0;
@@ -533,6 +495,7 @@ pub(crate) fn run_cg_xva_pass1(
         vec![0.0; nt],
     );
     let (mut d_borrow_tot, mut d_lend_tot, mut d_im_tot) = (0.0, 0.0, 0.0);
+    let (mut t0_berm_cva, mut t0_berm_tot) = (0.0, 0.0);
     let (mut cva, mut dva, mut fca, mut fba, mut mva) = (0.0, 0.0, 0.0, 0.0, 0.0);
     let (mut sc_prev, mut sb_prev, mut prev_t) = (1.0, 1.0, 0.0);
     let mut dv_buf = vec![0.0; n_paths];
@@ -625,6 +588,7 @@ pub(crate) fn run_cg_xva_pass1(
             } else {
                 0.0
             };
+            let is_t0_bucket = t_m <= time_tol(0.0);
             for p in 0..n_paths {
                 let (v, n0) = (v_all[m * n_paths + p], n0_all[m * n_paths + p]);
                 let inv_n0 = inv_np / n0;
@@ -634,18 +598,28 @@ pub(crate) fn run_cg_xva_pass1(
                     _ => (v, 1.0),
                 };
                 if exp > 0.0 {
-                    alpha_cva[m * n_paths + p] += w_cva * d_exp_dv * inv_n0;
+                    let da_cva = w_cva * d_exp_dv * inv_n0;
+                    let da_tot = w_tot_pos * d_exp_dv * inv_n0;
+                    alpha_cva[m * n_paths + p] += da_cva;
                     beta_cva[m * n_paths + p] -= w_cva * (exp / n0) * inv_n0;
-                    alpha_tot[m * n_paths + p] += w_tot_pos * d_exp_dv * inv_n0;
+                    alpha_tot[m * n_paths + p] += da_tot;
                     beta_tot[m * n_paths + p] -= w_tot_pos * (exp / n0) * inv_n0;
+                    if is_t0_bucket {
+                        t0_berm_cva += da_cva;
+                        t0_berm_tot += da_tot;
+                    }
                 } else if exp < 0.0 {
-                    alpha_tot[m * n_paths + p] -= w_tot_neg * d_exp_dv * inv_n0;
+                    let da_tot = -w_tot_neg * d_exp_dv * inv_n0;
+                    alpha_tot[m * n_paths + p] += da_tot;
                     beta_tot[m * n_paths + p] += w_tot_neg * (exp / n0) * inv_n0;
+                    if is_t0_bucket {
+                        t0_berm_tot += da_tot;
+                    }
                 }
                 if mva_coeff != 0.0 {
                     let g = mva_coeff * (dv_buf[p] - mean_dv) - mean_mva_g;
                     alpha_tot[m * n_paths + p] += g;
-                    if m > 0 {
+                    if m > 0 && exp_to_sim[m - 1] != 0 {
                         alpha_tot[(m - 1) * n_paths + p] -= g;
                     }
                 }
@@ -676,9 +650,14 @@ pub(crate) fn run_cg_xva_pass1(
             vec![0.0; n_ex * n_paths],
             vec![0.0; n_ex * n_paths],
         );
+        let t0_wc = t0_berm_cva * inv_np;
+        let t0_wt = t0_berm_tot * inv_np;
         for (p, &tau) in pol.tau_star.iter().enumerate() {
             if let Some(j_star) = tau {
-                w0[j_star * n_paths + p] = inv_np;
+                let idx = j_star * n_paths + p;
+                w0[idx] = inv_np;
+                wc[idx] += t0_wc;
+                wt[idx] += t0_wt;
             }
         }
         for (m, &sim_k) in exp_to_sim.iter().enumerate() {
@@ -734,13 +713,7 @@ pub(crate) fn run_cg_xva_pass1(
     Ok(CgXvaPass1State {
         curves_f64,
         cam_f64,
-        sim_grid,
-        exp_to_sim,
-        prop_f64,
-        step_ranks,
-        total_dim,
-        max_rank,
-        draws,
+        grid,
         berm_policies,
         valuation: CgXvaValuation {
             exposure_times: exposure_times.to_vec(),
@@ -787,15 +760,19 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_ift(
 ) -> Result<CgXvaCheckpointedSensitivityReport, CamAmcCubeError> {
     TapeScope::rollback_on_err(|| {
         let pass1 = run_cg_xva_pass1(config, market, trades, exposure_times, pullback)?;
-        let (n_sim, n_paths, nt) = (pass1.sim_grid.len(), config.n_paths, exposure_times.len());
+        let (n_sim, n_paths, nt) = (pass1.grid.times.len(), config.n_paths, exposure_times.len());
         let (state_dim, z0_idx) = (pass1.cam_f64.state_dim(), pass1.cam_f64.ir_state_idx(0));
         let CgXvaPass1State {
-            sim_grid,
-            exp_to_sim,
-            step_ranks,
-            total_dim,
-            max_rank,
-            draws,
+            grid:
+                CgSimulationGrid {
+                    times: sim_grid,
+                    exp_to_sim,
+                    step_ranks,
+                    total_dim,
+                    max_rank,
+                    draws,
+                    ..
+                },
             berm_policies,
             valuation,
             alpha_cva,

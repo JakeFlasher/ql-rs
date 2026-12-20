@@ -840,32 +840,48 @@ fn edge_cases_validation_nonfinite_lanes_and_tape_rollback() {
         )
         .is_err()
     );
-    assert!(
-        try_price_rbergomi_turbo(
-            100.0,
-            100.0,
-            1.0,
-            0.0,
-            0.0,
-            &ok_params,
-            true,
-            &RbergomiTurboConfig { n_steps: 1, ..cfg }
-        )
-        .is_err()
+    let price = |expiry, n_steps, n_paths| {
+        let edge = RbergomiTurboConfig {
+            n_steps,
+            n_paths,
+            ..cfg
+        };
+        try_price_rbergomi_turbo(100.0, 100.0, expiry, 0.0, 0.0, &ok_params, true, &edge)
+    };
+    for (expiry, steps, paths) in [
+        (1., 1, cfg.n_paths),
+        (1., cfg.n_steps, 1),
+        (0., 2, usize::MAX),
+        (1., 2, usize::MAX - 1),
+        (1., usize::MAX - 1, 2),
+    ] {
+        assert!(matches!(
+            price(expiry, steps, paths),
+            Err(RbergomiTurboError::InvalidInput(_))
+        ));
+    }
+    // At expiry only the rounded path count must fit. No simulation buffers are needed.
+    assert_eq!(
+        price(0., 2, usize::MAX - 2).unwrap().effective_paths,
+        usize::MAX - 1
     );
-    assert!(
-        try_price_rbergomi_turbo(
-            100.0,
-            100.0,
-            1.0,
-            0.0,
-            0.0,
-            &ok_params,
-            true,
-            &RbergomiTurboConfig { n_paths: 1, ..cfg }
-        )
-        .is_err()
-    );
+    assert!(matches!(
+        ok_params.xi0_curve.step_average_variances(1., usize::MAX),
+        Err(RbergomiTurboError::InvalidInput(_))
+    ));
+    #[cfg(target_pointer_width = "64")]
+    {
+        let mut edge = RbergomiTurboConfig {
+            n_steps: u32::MAX as usize + 1,
+            ..cfg
+        };
+        edge.validate().unwrap();
+        edge.n_steps += 1;
+        assert!(matches!(
+            edge.validate(),
+            Err(RbergomiTurboError::InvalidInput(_))
+        ));
+    }
 
     // 4. TapeScope::rollback_on_err zero-leak verification across error paths
     {

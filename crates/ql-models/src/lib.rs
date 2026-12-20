@@ -74,3 +74,6 @@ pub use dejd::*;
 
 pub mod rbergomi_turbo;
 pub use rbergomi_turbo::*;
+
+pub mod signature_vol;
+pub use signature_vol::*;

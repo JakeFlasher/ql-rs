@@ -1,7 +1,6 @@
 use super::checkpoint::checkpoints;
 use super::jet_hessian::{StaticMetadata, metadata, wide_propagate};
 use crate::scalar::WideVal;
-use std::any::TypeId;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -36,48 +35,35 @@ pub(super) fn fresh_tape_id() -> u32 {
     allocate_tape_id(&NEXT_TAPE_ID).expect("tape ID space exhausted")
 }
 
-// Erase only the lifetime bound on a zero-sized type probe, not on any T value.
-// Unlike type_name or layout checks, TypeId distinguishes even same-layout types.
-#[inline(always)]
-fn scalar_is_f64<T>() -> bool {
-    trait ScalarType {
-        fn is_f64(&self) -> bool
-        where
-            Self: 'static;
-    }
-    impl<T> ScalarType for PhantomData<T> {
-        fn is_f64(&self) -> bool
-        where
-            Self: 'static,
-        {
-            TypeId::of::<Self>() == TypeId::of::<PhantomData<f64>>()
-        }
-    }
-    let marker = PhantomData::<T>;
-    let probe: &dyn ScalarType = &marker;
-    // SAFETY: the probe contains no borrowed data and the call only queries type
-    // identity. Erasing lifetimes cannot turn any other type into primitive f64.
-    let probe: &(dyn ScalarType + 'static) = unsafe { std::mem::transmute(probe) };
-    probe.is_f64()
+// Only f64 tapes have wide adjoints and Hessian records. Keep ordinary
+// tapes generic over borrowed scalars and types with the same layout as f64.
+trait F64TapeView: Copy {
+    fn f64_ops(ops: &[OpRecord<Self>]) -> Option<&[OpRecord<f64>]>;
+    fn f64_adjoints(values: &mut [Self]) -> Option<&mut [f64]>;
 }
 
-#[inline(always)]
-pub(super) fn f64_ops<T: Copy>(ops: &[OpRecord<T>]) -> Option<&[OpRecord<f64>]> {
-    if !scalar_is_f64::<T>() {
-        return None;
+impl<T: Copy> F64TapeView for T {
+    #[inline]
+    default fn f64_ops(_: &[OpRecord<T>]) -> Option<&[OpRecord<f64>]> {
+        None
     }
-    // SAFETY: T is exactly f64 (not merely layout-compatible). The shared slice
-    // retains its allocation, element count, alignment and original lifetime.
-    Some(unsafe { std::slice::from_raw_parts(ops.as_ptr().cast(), ops.len()) })
+
+    #[inline]
+    default fn f64_adjoints(_: &mut [T]) -> Option<&mut [f64]> {
+        None
+    }
 }
 
-#[inline(always)]
-fn f64_adjoints<T>(adjoints: &mut [T]) -> Option<&mut [f64]> {
-    if !scalar_is_f64::<T>() {
-        return None;
+impl F64TapeView for f64 {
+    #[inline]
+    fn f64_ops(ops: &[OpRecord<Self>]) -> Option<&[OpRecord<f64>]> {
+        Some(ops)
     }
-    // SAFETY: T is exactly f64. The exclusive borrow and slice bounds are retained.
-    Some(unsafe { std::slice::from_raw_parts_mut(adjoints.as_mut_ptr().cast(), adjoints.len()) })
+
+    #[inline]
+    fn f64_adjoints(values: &mut [Self]) -> Option<&mut [f64]> {
+        Some(values)
+    }
 }
 
 pub(super) type OpKey = (u32, u32, u64, u64);
@@ -86,11 +72,22 @@ pub(super) fn prefix_last_key(ops: &[OpRecord<f64>]) -> OpKey {
     ops.last().map_or((0, 0, 0, 0), OpRecord::key)
 }
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug)]
 pub struct TapeVar<T: Copy = f64> {
     pub val: T,
     pub idx: u32,
     pub tape_id: u32,
+}
+
+impl<T: Copy + Default> Default for TapeVar<T> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            val: T::default(),
+            idx: CONST_IDX,
+            tape_id: 0,
+        }
+    }
 }
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -137,15 +134,8 @@ pub struct AdjointResult {
 }
 impl AdjointResult {
     pub fn gradient(&self, var: TapeVar<f64>) -> f64 {
-        assert!(
-            var.idx == CONST_IDX || var.tape_id == self.tape_id,
-            "cross-tape variable"
-        );
-        if var.idx == CONST_IDX {
-            0.0
-        } else {
-            self.adjoints.get(var.idx as usize).copied().unwrap_or(0.0)
-        }
+        self.try_gradient(var)
+            .unwrap_or_else(|error| panic!("{error}"))
     }
     pub fn try_gradient(&self, var: TapeVar<f64>) -> Result<f64, &'static str> {
         if var.idx != CONST_IDX && var.tape_id != self.tape_id {
@@ -154,7 +144,7 @@ impl AdjointResult {
         Ok(if var.idx == CONST_IDX {
             0.0
         } else {
-            self.adjoints.get(var.idx as usize).copied().unwrap_or(0.0)
+            self.get(var.idx as usize)
         })
     }
     pub fn get(&self, i: usize) -> f64 {
@@ -170,8 +160,27 @@ pub struct ArenaTape<T: Copy = f64> {
     pub tape_id: u32,
 }
 impl<T: Copy> ArenaTape<T> {
+    fn addresses(&self) -> (usize, usize) {
+        (self as *const Self as usize, self.ops.as_ptr() as usize)
+    }
+
     pub(super) fn is_active_scope(&self) -> bool {
-        ACTIVE_TAPE.with(|address| address.get() == self as *const Self as usize)
+        ACTIVE_TAPE.get().0 == self as *const Self as usize
+    }
+
+    fn begin_active_batch(&self, last_key: OpKey, hessian_enabled: bool, slot_id: Option<u32>) {
+        let (tape_ptr, ops_addr) = self.addresses();
+        ACTIVE_TAPE.set((tape_ptr, ops_addr));
+        ACTIVE_FAST.set(ActiveFastState {
+            tape_ptr,
+            tape_id: self.tape_id,
+            ops_addr,
+            ops_len: self.ops.len(),
+            last_key,
+            hessian_enabled,
+            slot_id,
+            staged_hess: Vec::new(),
+        });
     }
 }
 impl<T: Copy> Clone for ArenaTape<T> {
@@ -179,7 +188,7 @@ impl<T: Copy> Clone for ArenaTape<T> {
         OPTIONAL_STATE_PUBLISHED.store(true, Ordering::Release);
         flush_active_fast(self);
         let mut ops = self.ops.clone();
-        if let Some(source) = f64_ops(&self.ops) {
+        if let Some(source) = T::f64_ops(&self.ops) {
             let mut metadata = metadata();
             let source_addr = self.ops.as_ptr() as usize;
             let recover = metadata.checkpoint_recovery(self.tape_id, source_addr, source);
@@ -281,7 +290,7 @@ where
     pub fn set_mark(&mut self) {
         flush_active_fast(self);
         if optional_state_published()
-            && let Some(ops) = f64_ops(&self.ops)
+            && let Some(ops) = T::f64_ops(&self.ops)
         {
             let mut metadata = metadata();
             let address = self.ops.as_ptr() as usize;
@@ -308,9 +317,9 @@ where
     pub fn truncate_to(&mut self, len: usize, mark: usize) {
         flush_active_fast(self);
         self.ops.truncate(len);
-        self.mark = mark;
+        self.mark = mark.min(self.ops.len());
         if optional_state_published()
-            && let Some(ops) = f64_ops(&self.ops)
+            && let Some(ops) = T::f64_ops(&self.ops)
         {
             let mut metadata = metadata();
             let address = self.ops.as_ptr() as usize;
@@ -330,14 +339,21 @@ where
             );
         }
     }
-    /// Clear the tape and release its optional derivative buffers.
+    /// Clear the tape and release its optional derivative buffers. The next
+    /// recording has a new identity so old variables cannot alias new inputs.
     pub fn clear(&mut self) {
+        let next = fresh_tape_id();
+        self.release_recording();
+        self.tape_id = next;
+    }
+
+    fn release_recording(&mut self) {
         flush_active_fast(self);
         if self.is_active_scope() {
             SECOND_ORDER_DEMAND.with(|d| d.set(false));
         }
         if optional_state_published()
-            && let Some(ops) = f64_ops(&self.ops)
+            && let Some(ops) = T::f64_ops(&self.ops)
         {
             let address = self.ops.as_ptr() as usize;
             let has_alloc = self.ops.capacity() > 0;
@@ -389,8 +405,6 @@ where
             checkpoints.clear(self.tape_id, address, has_alloc);
             if metadata.id_chain(self.tape_id).next().is_none() {
                 checkpoints.clear_id(self.tape_id);
-            } else {
-                self.tape_id = fresh_tape_id();
             }
         }
         self.ops = Vec::new();
@@ -401,7 +415,7 @@ where
             return false;
         }
         flush_active_fast(self);
-        let Some(ops) = f64_ops(&self.ops) else {
+        let Some(ops) = T::f64_ops(&self.ops) else {
             return false;
         };
         let mut metadata = metadata();
@@ -415,7 +429,10 @@ where
             .is_some_and(|id| metadata.slots.get(id).hessian_enabled)
     }
     pub(super) fn hessian_enabled_readonly(&self) -> bool {
-        if !optional_state_published() || self.ops.capacity() == 0 || !scalar_is_f64::<T>() {
+        if !optional_state_published()
+            || self.ops.capacity() == 0
+            || T::f64_ops(&self.ops).is_none()
+        {
             return false;
         }
         let meta = metadata();
@@ -515,7 +532,7 @@ where
         } else {
             0
         };
-        if scalar_is_f64::<T>() && had_alloc && self.ops.len() < self.ops.capacity() {
+        if T::f64_ops(&self.ops).is_some() && had_alloc && self.ops.len() < self.ops.capacity() {
             let fast = ACTIVE_FAST.with(|fast| {
                 let mut state = fast.borrow_mut();
                 if !state.matches(self) {
@@ -523,7 +540,7 @@ where
                 }
                 // Capacity was checked before pushing: allocation identity cannot change.
                 self.ops.push(op);
-                let key = f64_ops(&self.ops).unwrap()[idx as usize].key();
+                let key = T::f64_ops(&self.ops).unwrap()[idx as usize].key();
                 if state.hessian_enabled {
                     state.staged_hess.push((key, hessian));
                 }
@@ -545,16 +562,8 @@ where
         if !optional_state_published() {
             self.ops.push(op);
             if self.is_active_scope() {
-                ACTIVE_FAST.with(|fast| {
-                    *fast.borrow_mut() = ActiveFastState {
-                        tape_ptr: self as *const Self as usize,
-                        tape_id: self.tape_id,
-                        ops_addr: self.ops.as_ptr() as usize,
-                        ops_len: self.ops.len(),
-                        last_key: f64_ops(&self.ops).map_or((0, 0, 0, 0), prefix_last_key),
-                        ..ActiveFastState::EMPTY
-                    }
-                });
+                let last_key = T::f64_ops(&self.ops).map_or((0, 0, 0, 0), prefix_last_key);
+                self.begin_active_batch(last_key, false, None);
             }
             return (
                 TapeVar {
@@ -566,7 +575,7 @@ where
             );
         }
         flush_active_fast(self);
-        if let Some(ops) = f64_ops(&self.ops) {
+        if let Some(ops) = T::f64_ops(&self.ops) {
             let mut metadata = metadata();
             let owned = metadata.find(old_address).filter(|&id| {
                 let slot = metadata.slots.get(id);
@@ -603,7 +612,7 @@ where
                     metadata.relocate(id, address);
                 }
             }
-            let key = f64_ops(&self.ops).unwrap()[idx as usize].key();
+            let key = T::f64_ops(&self.ops).unwrap()[idx as usize].key();
             if let Some(id) = source {
                 hessian_enabled = metadata.slots.get(id).hessian_enabled;
                 if hessian_enabled {
@@ -614,18 +623,7 @@ where
                 slot.last_key = key;
             }
             if self.is_active_scope() {
-                ACTIVE_FAST.with(|fast| {
-                    *fast.borrow_mut() = ActiveFastState {
-                        tape_ptr: self as *const Self as usize,
-                        tape_id: self.tape_id,
-                        ops_addr: address,
-                        ops_len: self.ops.len(),
-                        last_key: key,
-                        hessian_enabled,
-                        slot_id: source,
-                        staged_hess: Vec::new(),
-                    };
-                });
+                self.begin_active_batch(key, hessian_enabled, source);
             }
         } else {
             self.ops.push(op);
@@ -653,9 +651,9 @@ where
         if start == end {
             return;
         }
-        if let Some(ops) = f64_ops(&self.ops)
+        if let Some(ops) = T::f64_ops(&self.ops)
             && (optional_state_published() || ops.iter().any(|op| op.jet_uid().is_some()))
-            && let Some(adjoints) = f64_adjoints(adjoints)
+            && let Some(adjoints) = T::f64_adjoints(adjoints)
         {
             let address = self.ops.as_ptr() as usize;
             // A rewind can remove every Jet2 node while its wide prefix seed
@@ -782,18 +780,22 @@ impl ActiveFastState {
             && self.tape_id == tape.tape_id
             && self.ops_addr == tape.ops.as_ptr() as usize
             && self.ops_len == tape.ops.len()
-            && f64_ops(&tape.ops).is_some_and(|ops| self.last_key == prefix_last_key(ops))
+            && T::f64_ops(&tape.ops).is_some_and(|ops| self.last_key == prefix_last_key(ops))
     }
 
     pub(super) fn take_for<T: Copy>(tape: &ArenaTape<T>) -> Option<Self> {
-        ACTIVE_FAST.with(|fast| {
-            let mut state = fast.borrow_mut();
-            // A callback may move the tape itself or reserve its public Vec.
-            // Same-ID clones can also safely flush the active owner's pending batch.
-            (state.tape_ptr != 0
-                && (state.tape_ptr == tape as *const _ as usize || state.tape_id == tape.tape_id))
-                .then(|| std::mem::replace(&mut *state, Self::EMPTY))
-        })
+        ACTIVE_FAST
+            .try_with(|fast| {
+                let mut state = fast.borrow_mut();
+                // A callback may move the tape itself or reserve its public Vec.
+                // Same-ID clones can also safely flush the active owner's pending batch.
+                (state.tape_ptr != 0
+                    && (state.tape_ptr == tape as *const _ as usize
+                        || state.tape_id == tape.tape_id))
+                    .then(|| std::mem::replace(&mut *state, Self::EMPTY))
+            })
+            .ok()
+            .flatten()
     }
 
     pub(super) fn flush(&mut self, metadata: &mut StaticMetadata) -> Option<u32> {
@@ -819,34 +821,61 @@ impl ActiveFastState {
     }
 }
 
-pub(super) fn flush_active_fast<T: Copy>(tape: &ArenaTape<T>) {
-    if let Some(mut state) = ActiveFastState::take_for(tape)
+fn sync_active_fast<T: Copy>(tape: &ArenaTape<T>) -> Option<ActiveFastState> {
+    let mut batch = ActiveFastState::take_for(tape);
+    if let Some(state) = batch.as_mut()
         && state.slot_id.is_some()
     {
         state.flush(&mut metadata());
     }
+    // A callback can reserve or replace the operation buffer before its next
+    // tape operation. Carry its checkpoint across before a same-prefix clone
+    // can supply a different seed. Normal recording growth tracks its own moves.
+    let (owner, previous) = ACTIVE_TAPE.get();
+    let (ptr, address) = tape.addresses();
+    if owner == ptr && address != previous {
+        ACTIVE_TAPE.set((owner, address));
+        if optional_state_published()
+            && tape.ops.capacity() > 0
+            && let Some(ops) = T::f64_ops(&tape.ops)
+        {
+            metadata().relocate_active_buffer(tape.tape_id, previous, ops);
+        }
+    }
+    batch
+}
+
+pub(super) fn flush_active_fast<T: Copy>(tape: &ArenaTape<T>) {
+    sync_active_fast(tape);
 }
 
 // Flush on normal return and unwinding, while the active tape still has its identity.
-struct ActiveFastBoundary<'a>(&'a mut ArenaTape);
+struct ActiveFastBoundary<'a>(&'a mut Option<ArenaTape>);
 
 impl Drop for ActiveFastBoundary<'_> {
     fn drop(&mut self) {
-        let mut demand = false;
-        if let Some(mut state) = ActiveFastState::take_for(self.0) {
-            if state.slot_id.is_some() {
-                state.flush(&mut metadata());
+        if GUARDS.with_borrow_mut(|stack| {
+            if !stack.close_after_borrow {
+                return false;
             }
-            if state.matches(self.0) {
-                demand = state.hessian_enabled;
-                ACTIVE_FAST.with(|fast| *fast.borrow_mut() = state);
-            } else if optional_state_published() && self.0.ops.capacity() > 0 {
-                demand = self.0.hessian_enabled_readonly();
-            }
-        } else if optional_state_published() && self.0.ops.capacity() > 0 {
-            demand = self.0.hessian_enabled_readonly();
+            stack.pop(self.0, ArenaTape::release_recording);
+            active_address(self.0);
+            true
+        }) {
+            return;
         }
-        SECOND_ORDER_DEMAND.with(|d| d.set(demand));
+        let Some(tape) = self.0.as_ref() else {
+            return;
+        };
+        let demand = if let Some(batch) = sync_active_fast(tape).filter(|state| state.matches(tape))
+        {
+            let enabled = batch.hessian_enabled;
+            ACTIVE_FAST.set(batch);
+            enabled
+        } else {
+            tape.hessian_enabled_readonly()
+        };
+        SECOND_ORDER_DEMAND.set(demand);
     }
 }
 
@@ -863,9 +892,9 @@ impl Drop for CheckpointRollbackGuard {
 thread_local! {
     pub(super) static SECOND_ORDER_DEMAND: Cell<bool> = const { Cell::new(true) };
     pub(super) static ACTIVE: RefCell<Option<ArenaTape<f64>>> = const { RefCell::new(None) };
-    // Address identity distinguishes clearing the active tape from clearing one
-    // of its clones; this address is compared only, never dereferenced.
-    static ACTIVE_TAPE: Cell<usize> = const { Cell::new(0) };
+    static GUARDS: RefCell<super::GuardStack<ArenaTape>> = const { RefCell::new(super::GuardStack::new()) };
+    // Active tape and operation buffer addresses are compared only, never dereferenced.
+    static ACTIVE_TAPE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     pub(super) static ACTIVE_FAST: RefCell<ActiveFastState> = const { RefCell::new(ActiveFastState::EMPTY) };
 }
 
@@ -874,56 +903,79 @@ fn active_address(slot: &Option<ArenaTape<f64>>) {
     // authenticated recording batch establishes their mode. No lookup here:
     // checkpoint ownership must be recovered before prefix synchronization.
     SECOND_ORDER_DEMAND.with(|d| d.set(slot.is_none() || optional_state_published()));
-    ACTIVE_TAPE.with(|address| {
-        address.set(slot.as_ref().map_or(0, |tape| tape as *const _ as usize));
-    });
+    ACTIVE_TAPE.set(slot.as_ref().map_or((0, 0), ArenaTape::addresses));
 }
+fn finish_recording(tape: &mut ArenaTape) {
+    if optional_state_published() {
+        metadata().finish(tape);
+    } else {
+        flush_active_fast(tape);
+    }
+}
+
 pub struct TapeScope;
-/// A scoped active tape.  Creating a guard replaces the current active tape;
-/// dropping it restores the previous tape (or leaves recording inactive).
-/// Restoration is performed during unwinding as well, so early returns and
-/// panics cannot leak a tape into unrelated pricing work.
+/// A thread-local recording. Closing the innermost guard restores the previous
+/// live scope, including during unwinding. Closing an outer guard leaves the
+/// inner recording active.
+/// Call [`stop`](Self::stop) on the recording thread before moving the tape.
+///
+/// ```compile_fail,E0277
+/// let guard = ql_ad::TapeScope::guard();
+/// std::thread::spawn(move || drop(guard));
+/// ```
+///
+/// ```
+/// let tape = ql_ad::TapeScope::guard().stop().unwrap();
+/// std::thread::spawn(move || drop(tape)).join().unwrap();
+/// ```
 pub struct TapeGuard {
-    previous: Option<ArenaTape<f64>>,
-    active: bool,
+    id: Option<u32>,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 impl TapeGuard {
-    /// Finish this scope and return the tape recorded by the guard.  The
-    /// previous tape, if any, is restored before returning.
+    /// Return the tape recorded in this scope, if still present.
+    /// Inside its own `with_active` callback this returns `None` and releases
+    /// the borrowed tape when the callback exits.
     pub fn stop(mut self) -> Option<ArenaTape<f64>> {
-        self.active = false;
-        ACTIVE.with(|a| {
-            let mut slot = a.borrow_mut();
-            if let Some(tape) = slot.as_ref() {
-                if optional_state_published() {
-                    metadata().finish(tape);
-                } else {
-                    flush_active_fast(tape);
-                }
-            }
-            let current = slot.take();
-            *slot = self.previous.take();
-            active_address(&slot);
-            current
-        })
+        self.close(finish_recording)
+    }
+
+    fn close(&mut self, finish: fn(&mut ArenaTape)) -> Option<ArenaTape> {
+        super::GuardStack::close(&GUARDS, &ACTIVE, self.id.take()?, finish, active_address)
     }
 }
 impl Drop for TapeGuard {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        ACTIVE.with(|a| {
-            let mut slot = a.borrow_mut();
-            if let Some(tape) = slot.as_mut() {
-                tape.clear();
-            }
-            *slot = self.previous.take();
-            active_address(&slot);
-        });
+        self.close(ArenaTape::release_recording);
     }
 }
 impl TapeScope {
+    /// Evaluate a scalar function once and return its value and gradient in
+    /// input order. The recording is isolated from any surrounding tape.
+    ///
+    /// ```
+    /// use ql_ad::TapeScope;
+    /// let (pv, risk) = TapeScope::value_and_gradient(&[100., 0.95], |x| x[0] * x[1]);
+    /// assert_eq!((pv, risk), (95., vec![0.95, 100.]));
+    /// ```
+    ///
+    /// # Panics
+    /// The callback must keep this recording active and return a constant or
+    /// a variable from this recording.
+    pub fn value_and_gradient(
+        values: &[f64],
+        evaluate: impl FnOnce(&[TapeVar]) -> TapeVar,
+    ) -> (f64, Vec<f64>) {
+        let _scope = Self::guard_with_capacity(values.len());
+        let inputs: Vec<_> = Self::with_active(|t| values.iter().map(|&v| t.input(v)).collect());
+        let output = evaluate(&inputs);
+        let adjoints = Self::gradient_from(output);
+        (
+            output.val,
+            inputs.into_iter().map(|x| adjoints.gradient(x)).collect(),
+        )
+    }
+
     pub fn start_recording() {
         Self::start_recording_with_capacity(0);
     }
@@ -932,7 +984,7 @@ impl TapeScope {
         ACTIVE.with(|a| {
             let mut slot = a.borrow_mut();
             if let Some(previous) = slot.as_mut() {
-                previous.clear();
+                previous.release_recording();
             }
             *slot = Some(tape);
             active_address(&slot);
@@ -942,12 +994,8 @@ impl TapeScope {
     pub fn stop_recording() -> Option<ArenaTape<f64>> {
         ACTIVE.with(|a| {
             let mut slot = a.borrow_mut();
-            if let Some(tape) = slot.as_ref() {
-                if optional_state_published() {
-                    metadata().finish(tape);
-                } else {
-                    flush_active_fast(tape);
-                }
+            if let Some(tape) = slot.as_mut() {
+                finish_recording(tape);
             }
             let tape = slot.take();
             active_address(&slot);
@@ -965,15 +1013,27 @@ impl TapeScope {
             let tape = slot.as_mut()?;
             flush_active_fast(tape);
             SECOND_ORDER_DEMAND.with(|d| d.set(true));
-            let boundary = ActiveFastBoundary(tape);
-            Some(f(boundary.0))
+            let boundary = ActiveFastBoundary(&mut slot);
+            Some(f(boundary.0.as_mut()?))
         })
     }
-    /// Snapshot the active tape length and mark, run `f`, and roll the active
-    /// tape back to the snapshot if `f` returns `Err`.
+    /// Restore the mark, adjoints and recorded length on `Err` or unwinding
+    /// if the callback kept the same tape and its recorded prefix.
     pub fn rollback_on_err<R, E, F: FnOnce() -> Result<R, E>>(f: F) -> Result<R, E> {
+        Self::with_checkpoint(f, Result::is_err)
+    }
+
+    /// Discard trial operations on return or unwinding if the original tape
+    /// and its prefix remain intact.
+    /// Return detached values such as prices or slopes. Variables created in
+    /// the trial are invalid after the recorded prefix is restored.
+    pub fn probe<R>(f: impl FnOnce() -> R) -> R {
+        Self::with_checkpoint(f, |_| true)
+    }
+
+    fn with_checkpoint<R>(f: impl FnOnce() -> R, rollback: impl FnOnce(&R) -> bool) -> R {
         let mut cp_guard = CheckpointRollbackGuard(None);
-        let snapshot = ACTIVE.with(|a| {
+        let Some((tape_id, len, mark)) = ACTIVE.with(|a| {
             let slot = a.borrow();
             let t = slot.as_ref()?;
             let len = t.ops.len();
@@ -984,31 +1044,30 @@ impl TapeScope {
                 cp_guard.0 =
                     checkpoints().snapshot_for_rollback(t.tape_id, address, &t.ops, true, recover);
             }
-            Some((len, mark))
-        });
-        let result = f();
-        if result.is_err()
-            && let Some((len, mark)) = snapshot
-        {
-            let backup = cp_guard.0.take();
+            Some((t.tape_id, len, mark))
+        }) else {
+            return f();
+        };
+        super::with_rollback(f, rollback, || {
             let _ = Self::try_with_active(|t| {
+                if t.tape_id != tape_id || t.len() < len {
+                    return;
+                }
                 t.truncate_to(len, mark);
-                if let Some(cp_id) = backup {
-                    let has_alloc = t.ops.capacity() > 0;
+                if optional_state_published() && t.ops.capacity() > 0 {
+                    // A trial can seed a previously empty prefix accumulator.
+                    let saved = cp_guard.0.take();
                     let address = t.ops.as_ptr() as usize;
-                    checkpoints().restore_snapshot(cp_id, t.tape_id, address, has_alloc);
-                    if has_alloc {
-                        let mut meta = metadata();
-                        if let Some(mid) = meta.find(address)
-                            && meta.slots.get(mid).tape_id == t.tape_id
-                        {
-                            meta.slots.get_mut(mid).checkpoint_absent = false;
-                        }
+                    let mut meta = metadata();
+                    checkpoints().restore_snapshot(saved, t.tape_id, address);
+                    if let Some(mid) = meta.find(address)
+                        && meta.slots.get(mid).tape_id == t.tape_id
+                    {
+                        meta.slots.get_mut(mid).checkpoint_absent = saved.is_none();
                     }
                 }
             });
-        }
-        result
+        })
     }
     pub fn guard() -> TapeGuard {
         Self::guard_with_capacity(0)
@@ -1023,21 +1082,24 @@ impl TapeScope {
         Self::guard_impl(capacity, true)
     }
     fn guard_impl(capacity: usize, hessian: bool) -> TapeGuard {
-        let previous = ACTIVE.with(|a| {
-            let mut slot = a.borrow_mut();
+        let next = ArenaTape::with_capacity(capacity);
+        let id = next.tape_id;
+        ACTIVE.with_borrow_mut(|slot| {
             if let Some(tape) = slot.as_ref() {
                 flush_active_fast(tape);
             }
-            slot.take()
+            GUARDS.with_borrow_mut(|stack| stack.enter(slot, id, next));
+            active_address(slot);
+            SECOND_ORDER_DEMAND.with(|d| d.set(false));
         });
-        Self::start_recording_with_capacity(capacity);
+        let guard = TapeGuard {
+            id: Some(id),
+            _thread_bound: PhantomData,
+        };
         if hessian {
             Self::with_active(ArenaTape::enable_hessian);
         }
-        TapeGuard {
-            previous,
-            active: true,
-        }
+        guard
     }
     pub fn start_recording_with_hessian() {
         Self::start_recording();

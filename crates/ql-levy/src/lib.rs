@@ -5,6 +5,11 @@ pub trait LevyModel<T: Real> {
     fn exponential_moment_is_finite(&self, _beta: f64) -> Result<Option<bool>, &'static str> {
         Ok(None)
     }
+    /// Exact unsquared diffusion volatility $\sigma \ge 0$ for pure-Gaussian models.
+    #[doc(hidden)]
+    fn gaussian_diffusion_vol(&self) -> Option<T> {
+        None
+    }
     fn martingale_compensator(&self) -> T;
     fn char_exponent(&self, u: T) -> (T, T);
     fn char_exponent_shifted(&self, u: T, beta: T) -> (T, T);

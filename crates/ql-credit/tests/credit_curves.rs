@@ -101,6 +101,39 @@ fn spreaded_and_factor_spreaded_hazard_curves_identities_and_guards() {
 }
 
 #[test]
+fn spreaded_hazards_preserve_adjacent_pillars_and_validate_each_interval() {
+    let end = 1.0_f64.next_up();
+    let base = SurvivalProbabilityCurve::new(origin(), vec![1.0, end], vec![0.01, 0.30]);
+    let spread = SpreadedHazardRateCurve::try_new_constant(base.clone(), 0.0).unwrap();
+    let factor = FactorSpreadedHazardRateCurve::try_new_constant(base.clone(), 1.0).unwrap();
+    assert_eq!(spread.as_survival_curve(), &base);
+    assert_eq!(factor.as_survival_curve(), &base);
+
+    // Only the interval (1, end] has a negative transformed hazard.
+    assert_eq!(
+        SpreadedHazardRateCurve::try_new_piecewise(
+            base,
+            vec![1.0, end, 2.0],
+            vec![0.0, -0.31, 0.0],
+        ),
+        Err(CreditError::InvalidInput)
+    );
+}
+
+#[test]
+fn failed_hazard_transforms_rewind_the_tape() {
+    use ql_ad::TapeScope;
+    let _guard = TapeScope::guard();
+    let (hazard, spread) = TapeScope::with_active(|t| (t.input(0.01), t.input(-1.1)));
+    let base = SurvivalProbabilityCurve::new(origin(), vec![1.0], vec![hazard]);
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(SpreadedHazardRateCurve::try_new_constant(base.clone(), spread).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(FactorSpreadedHazardRateCurve::try_new_relative_spread(base, spread).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
 fn interpolated_default_density_curve_backward_flat_and_linear() {
     let d = origin();
 

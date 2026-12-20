@@ -1201,6 +1201,87 @@ fn kupiec_pof_exact_boundaries_and_known_values() {
 }
 
 #[test]
+fn backtest_kupiec_likelihood_is_stable_near_both_probability_limits() {
+    for q in [f64::from_bits(1), 1e-30, 1.0_f64.next_down()] {
+        // Half of the sample breaches, so the fitted likelihood is (1/4)^(N/2).
+        let expected = -100.0 * (4.0_f64.ln() + q.ln() + (-q).ln_1p());
+        let result = kupiec_pof_test(100, 50, q).unwrap();
+        assert!(
+            (result.lr_uc / expected - 1.).abs() < 1e-14,
+            "{q}: {result:?}"
+        );
+        assert_eq!(result.p_value, 0.0);
+    }
+    let all = kupiec_pof_test(100, 100, 1e-30).unwrap();
+    assert!((all.lr_uc / 2e-28 - 1.0).abs() < 1e-14);
+    let near = kupiec_pof_test(1_000_000, 500_001, 0.5).unwrap();
+    assert!((near.lr_uc - 4e-6).abs() < 1e-14);
+}
+
+#[test]
+fn backtest_var_and_es_share_the_same_exceedances_for_every_benchmark() {
+    use BacktestBenchmarkKind::*;
+    let bt = MarketRiskBacktester::new(0.75, 2.).unwrap();
+    for (kind, indices) in [
+        (SimmMargin, &[1, 2, 3][..]),
+        (HistoricalSimulation, &[3][..]),
+    ] {
+        let report = bt
+            .backtest_var_and_es_scalar(&[-10., -11., -12., -13.], 10., 12., kind)
+            .unwrap();
+        assert_eq!(report.exception_indices, indices);
+        let es = report.acerbi_szekely.unwrap();
+        assert_eq!(es.exceptions, indices.len());
+        let sum = if kind == SimmMargin { 3. } else { 13. / 12. };
+        assert!((es.z1.unwrap() - (1. - sum / indices.len() as f64)).abs() < 1e-14);
+        assert!((es.z2 - (1. - sum)).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn backtest_moments_preserve_representable_extreme_cash_scales() {
+    use BacktestBenchmarkKind::*;
+    let bt = MarketRiskBacktester::new(0.75, 0.).unwrap();
+    for kind in [
+        HistoricalSimulation,
+        HistoricalTaylorSensi,
+        ParametricNormal,
+    ] {
+        let moments = bt.benchmark_var_and_es(&[-1e308; 16], kind).unwrap();
+        assert_eq!(moments, (1e308, 1e308));
+    }
+    // At 75% confidence the tail includes the worst loss and half the next tied loss.
+    let tail = bt
+        .benchmark_var_and_es(&[-3., 1., -6., 0., -3., 2.], HistoricalSimulation)
+        .unwrap();
+    assert_eq!(tail, (3., 5.));
+    let tiny = f64::from_bits(1);
+    assert_eq!(
+        bt.benchmark_var_and_es(&[-tiny], HistoricalSimulation)
+            .unwrap(),
+        (tiny, tiny)
+    );
+    let (var, es) = bt
+        .benchmark_var_and_es(&[-1., 1.], ParametricNormal)
+        .unwrap();
+    for scale in [1e-250, 1e200] {
+        let (v, e) = bt
+            .benchmark_var_and_es(&[-scale, scale], ParametricNormal)
+            .unwrap();
+        assert!((v / scale - var).abs() < 1e-14);
+        assert!((e / scale - es).abs() < 1e-14);
+    }
+    assert!(matches!(
+        bt.benchmark_var_and_es(&[-f64::MAX, f64::MAX], ParametricNormal),
+        Err(MarketRiskBacktestError::NonFiniteValue(_))
+    ));
+    let report = bt
+        .backtest_var_scalar(&[0., 0.], f64::MAX, SimmMargin)
+        .unwrap();
+    assert_eq!(report.mean_risk_threshold, f64::MAX);
+}
+
+#[test]
 fn christoffersen_edge_cases_and_clustered_vs_independent_exceptions() {
     // 0 exceptions: finite, LR_ind = 0, LR_cc = LR_uc.
     let zeros = vec![false; 250];

@@ -751,23 +751,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
     }
     let diluted = |ratio: f64| diluted_conversion_ratio(ratio, config.dilution.as_ref());
     let terminal_date = contract.event_grid.dates.last().copied();
-    let terminal_cash = terminal_date
-        .map(|date| {
-            let cash: f64 = contract
-                .events_on(date)
-                .iter()
-                .filter_map(|event| match event.kind {
-                    EventKind::Coupon | EventKind::Redemption => Some(event.cash_amount),
-                    _ => None,
-                })
-                .sum();
-            if cash > 0.0 {
-                cash
-            } else {
-                contract.state.outstanding_principal
-            }
-        })
-        .unwrap_or(contract.state.outstanding_principal);
+    let terminal_cash = crate::resolve::terminal_cash(contract, terminal_date);
     let explicit_mandatory_conversion = terminal_date.is_some_and(|date| {
         contract
             .events_on(date)
@@ -803,17 +787,9 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
         );
     let terminal_base_ratio = conversion_terms_at(contract, terminal_date, true).1;
     let terminal_ratio = diluted(terminal_base_ratio);
-    let terminal_coupon = terminal_date
-        .map(|date| {
-            contract
-                .events_on(date)
-                .iter()
-                .filter_map(|event| {
-                    crate::resolve::is_common_due_cash(contract, event).then_some(event.cash_amount)
-                })
-                .sum::<f64>()
-        })
-        .unwrap_or(0.0);
+    let terminal_coupon = terminal_date.map_or(0.0, |date| {
+        crate::resolve::common_due_cash(contract, contract.events_on(date))
+    });
     let mut values = spots
         .iter()
         .map(|spot| {
@@ -854,7 +830,6 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
     if let Some(date) = terminal_date {
         let terms_before = conversion_terms_at(contract, Some(date), false);
         let terms_after = conversion_terms_at(contract, Some(date), true);
-        let ratio_before = terms_before.1;
         let ratio_after = terms_after.1;
         let diluted_ratio_after = diluted(ratio_after);
         let current_conversion_price_before = terms_before.0;
@@ -1029,7 +1004,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                         )?;
                         if conversion_available && activation > 0.0 {
                             let transformed =
-                                diluted(ratio_before * (current_conversion_price_before / *price))
+                                diluted(ratio_after * (current_conversion_price_after / *price))
                                     * spot;
                             if transformed > value {
                                 let reset_val =
@@ -1369,7 +1344,6 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
             continue;
         }
         let terms_before = conversion_terms_at(contract, Some(conversion_date), date.is_none());
-        let ratio_before = terms_before.1;
         let current_conversion_price_before = terms_before.0;
         let current_conversion_price_after = terms_after.0;
         let conversion_available =
@@ -1555,7 +1529,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                             )?;
                             if activation > 0.0 {
                                 let transformed = diluted(
-                                    ratio_before * (current_conversion_price_before / *price),
+                                    ratio_after * (current_conversion_price_after / *price),
                                 ) * spots[i];
                                 if transformed > value {
                                     let reset_val =
@@ -1602,10 +1576,24 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                 }
             }
             for event in events {
+                if exercise_priority(&event.kind) != exercise_winner {
+                    continue;
+                }
                 match &event.kind {
                     EventKind::IssuerCall {
-                        price, notice_days, ..
-                    } => {
+                        price,
+                        notice_days,
+                        trigger,
+                        ..
+                    } if trigger_is_active(
+                        trigger.as_ref(),
+                        event,
+                        contract,
+                        spots[i],
+                        current_conversion_price_after,
+                        config.future_trigger_mode,
+                    )? =>
+                    {
                         let effective_call = effective_call_ceiling_with_notice(
                             *price,
                             *notice_days,
@@ -1621,15 +1609,14 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
                             obstacle_residual.max((value - effective_call).max(0.0));
                     }
                     EventKind::HolderPut { price, trigger, .. }
-                        if trigger.as_ref().is_none_or(|rule| {
-                            put_trigger_is_active(
-                                Some(rule),
-                                contract,
-                                spots[i],
-                                current_conversion_price_after,
-                                config.future_trigger_mode,
-                            )
-                        }) =>
+                        if trigger_is_active(
+                            trigger.as_ref(),
+                            event,
+                            contract,
+                            spots[i],
+                            current_conversion_price_after,
+                            config.future_trigger_mode,
+                        )? =>
                     {
                         let put_notice = date.map_or(0, |d| put_notice_days_on(contract, d));
                         let effective_put =

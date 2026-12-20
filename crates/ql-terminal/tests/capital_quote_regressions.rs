@@ -159,6 +159,94 @@ fn source_objective_proof_and_attribution_are_checked_before_snapshot() {
 }
 
 #[test]
+fn capital_quotes_require_a_feasible_winner_even_with_a_limited_budget() {
+    let mut source = report();
+    source.status = CapitalMarginSearchStatusV15::BudgetLimitedBestFound;
+    assert!(build(&source).is_ok());
+    source.cap_status.2 = false;
+    assert!(build(&source).is_err());
+}
+
+#[test]
+fn invalid_capital_quotes_cannot_replace_the_installed_snapshot() {
+    let mut desk = DeskWorkstation::new();
+    let valid = snapshot(desk.base_market.clone(), ScenarioKind::Normal);
+    desk.try_install_convertible_capital_quote_snapshot(valid.clone())
+        .unwrap();
+    let mut rejects = |corrupt: fn(&mut CapitalQuoteSnapshotV15)| {
+        let mut bad = valid.clone();
+        corrupt(&mut bad);
+        assert!(bad.validate().is_err());
+        assert!(
+            desk.try_install_convertible_capital_quote_snapshot(bad)
+                .is_err()
+        );
+        assert_eq!(desk.convertible_capital_quote_snapshot(), Some(&valid));
+    };
+    rejects(|q| q.leverage_exposure += 1.0);
+    rejects(|q| q.winning_rank = None);
+    rejects(|q| q.proof_status = CapitalMarginSearchStatusV15::InfeasibleGrid);
+    rejects(|q| q.cap_status.0 = false);
+    rejects(|q| q.cap_status.1 = false);
+    rejects(|q| q.cap_status.2 = false);
+    rejects(|q| q.market_binding.eq_spot = f64::NAN);
+    rejects(|q| {
+        q.capital_ratio_requirement = 0.0;
+        q.required_capital = 0.0;
+    });
+}
+
+#[test]
+fn capital_install_retires_a_stale_desk_panel_only_after_validation() {
+    let mut desk = DeskWorkstation::new();
+    let scenario = ScenarioKind::CreditWideningPlus100Bp;
+    desk.set_scenario(scenario);
+    let original = desk.base_market.clone();
+    let panel = ConvertibleDeskSnapshot::new(
+        original.ref_date,
+        scenario,
+        "AFV",
+        "IFT",
+        ccb::Currency::Cny,
+        1_000.0,
+        1_000_000.0,
+        101.0,
+        1.25,
+        -0.42,
+    );
+    desk.try_install_convertible_desk_snapshot(panel.clone())
+        .unwrap();
+    let first = snapshot(original.clone(), scenario);
+    desk.try_install_convertible_capital_quote_snapshot(first.clone())
+        .unwrap();
+
+    desk.base_market.eq_spot += 1.0;
+    let replacement = snapshot(desk.base_market.clone(), scenario);
+    let mut bad = replacement.clone();
+    bad.winning_rank = None;
+    assert!(
+        desk.try_install_convertible_capital_quote_snapshot(bad)
+            .is_err()
+    );
+    assert!(
+        desk.try_install_convertible_capital_quote_snapshot(first.clone())
+            .is_err()
+    );
+    desk.base_market = original;
+    assert_eq!(desk.convertible_desk_snapshot(), Some(&panel));
+    assert_eq!(desk.convertible_capital_quote_snapshot(), Some(&first));
+
+    desk.base_market = replacement.market_binding.clone();
+    desk.try_install_convertible_capital_quote_snapshot(replacement.clone())
+        .unwrap();
+    assert!(desk.step_tick().convertible_desk_snapshot().is_none());
+    assert_eq!(
+        desk.convertible_capital_quote_snapshot(),
+        Some(&replacement)
+    );
+}
+
+#[test]
 fn market_only_kva_remains_unallocated_without_a_synthetic_csa() {
     let mut r = report();
     r.netting_sets.clear();
@@ -180,6 +268,15 @@ fn market_only_kva_remains_unallocated_without_a_synthetic_csa() {
     let snapshot = build(&r).unwrap();
     assert!(snapshot.netting_sets.is_empty());
     assert_eq!(snapshot.kva, r.kva_charge);
+
+    // Market risk can produce KVA on its own. BA-CVA requires a counterparty.
+    r.ba_cva_capital = 3.0;
+    r.cva_rwa = 12.5 * r.ba_cva_capital;
+    r.required_capital = (r.market_rwa + r.cva_rwa) * r.capital_ratio_requirement;
+    r.scalar_leaf_capital = Some(r.required_capital);
+    r.objective_total = Some(r.required_capital);
+    r.interval_proof = CapitalCertifiedIntervalV15::point(r.required_capital);
+    assert!(build(&r).is_err());
 }
 
 fn near(a: f64, b: f64) -> bool {
@@ -245,22 +342,38 @@ fn multi_csa_cva_frtb_and_kva_are_attributed_and_validate() {
 #[test]
 fn capital_quote_cache_tracks_normal_ticks_and_stressed_scenario_identity() {
     let mut workstation = DeskWorkstation::new();
+    workstation.base_market.heston_params.rho = 0.0;
     let normal = snapshot(workstation.base_market.clone(), ScenarioKind::Normal);
     workstation
-        .try_install_convertible_capital_quote_snapshot_v15(normal)
+        .try_install_convertible_capital_quote_snapshot_v15(normal.clone())
         .expect("install normal capital quote");
-    assert!(
-        workstation
-            .convertible_capital_quote_snapshot_v15()
-            .is_some()
+    workstation.base_market.heston_params.rho = -0.0;
+    assert_eq!(
+        workstation.convertible_capital_quote_snapshot(),
+        Some(&normal)
+    );
+    workstation.base_market.heston_params.rho = f64::MIN_POSITIVE;
+    assert!(workstation.convertible_capital_quote_snapshot().is_none());
+    workstation.base_market.heston_params.rho = 0.0;
+    workstation.base_market.inflation_quotes[0].0.push('X');
+    assert!(workstation.convertible_capital_quote_snapshot().is_none());
+    workstation.base_market.inflation_quotes[0].0.pop();
+    assert_eq!(
+        workstation.convertible_capital_quote_snapshot(),
+        Some(&normal)
     );
 
+    // Cancel the normal spot drift to isolate tick expiry from market changes.
+    workstation.base_market.eq_spot -= 0.0001;
     workstation.step_tick();
     assert!(
         workstation
             .convertible_capital_quote_snapshot_v15()
             .is_none()
     );
+    workstation
+        .try_install_convertible_capital_quote_snapshot_v15(normal)
+        .expect("same market permits a new installation at the new tick");
 
     workstation.set_scenario(ScenarioKind::RatesPlus50Bp);
     let mut stressed_market = workstation.base_market.clone();

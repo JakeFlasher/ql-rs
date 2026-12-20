@@ -271,6 +271,33 @@ fn test1_single_currency_vanilla_swap_matches_hw1f_martingale_zciis_and_numerair
 
     let xva_from_undisc =
         compute_cam_numeraire_xva(&out, None, &cpty_surv, &own_surv, &funding_spec).unwrap();
+    // Both means are representable even when the path totals are not.
+    let mut large = out.clone();
+    large.cube = ql_xva::NpvCube::try_new(1, vec![0., 1.], 3).unwrap();
+    large.numeraire = vec![2.; 6];
+    large.cube.time_slice_mut(0, 0).fill(1e308);
+    large.cube.time_slice_mut(0, 1).fill(-1e308);
+    for close_out in [
+        XvaCloseOutConvention::RiskFree,
+        XvaCloseOutConvention::Replacement,
+    ] {
+        let report = compute_cam_numeraire_xva(
+            &large,
+            None,
+            &[1., 0.98],
+            &[1., 0.99],
+            &BilateralFundingSpec {
+                close_out,
+                ..funding_spec
+            },
+        )
+        .unwrap();
+        assert_eq!(report.undiscounted_epe_profile, [1e308, 0.]);
+        assert_eq!(report.undiscounted_ene_profile, [0., 1e308]);
+        assert_eq!(report.discounted_epe_profile, [5e307, 0.]);
+        assert_eq!(report.discounted_ene_profile, [0., 5e307]);
+        assert!(report.bilateral.total_xva.is_finite());
+    }
     let xva_from_defl = compute_cam_numeraire_xva(
         &out_deflated_mode,
         None,
@@ -596,6 +623,21 @@ fn test3_amc_bermudan_swaption_bounds_jamshidian_and_bilateral_absde_xva() {
         (for_val - euro_for_exact).abs() <= 2.5 * for_se,
         "1-ex foreign AMC ({for_val:.2}) vs Jamshidian ({euro_for_exact:.2}), se={for_se:.2}"
     );
+    // At physical exercise the deflated mark is the path's discounted payoff.
+    // Each positive/negative shock pair contributes one independent observation.
+    let deflated = euro_out.deflated_cube();
+    for (ns, price, error) in [(0, dom_val, dom_se), (1, for_val, for_se)] {
+        let pairs = deflated
+            .time_slice(ns, 2)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[a, b]| a.midpoint(*b))
+            .collect::<Vec<_>>();
+        let (mean, se) = mean_and_se(&pairs);
+        assert!((price - mean).abs() <= 1e-12 * mean.abs());
+        assert!((error - se).abs() <= 1e-12 * se, "{error} vs {se}");
+    }
 
     // 2. Multi-exercise Bermudan: strictly > max European swaption lower bound and matches exact LGM1F reference.
     let ex_times = vec![1.0, 2.0, 3.0, 4.0];
@@ -1108,6 +1150,23 @@ fn test4_amc_fx_tarf_and_dsl_script_dual4_dual2_tapevar_ad_and_rollback() {
     };
     let surv = [TapeVar::from_f64(0.99), TapeVar::from_f64(0.97)];
     assert!(compute_cam_numeraire_xva(&tiny_out, None, &surv, &surv, &bad_spec).is_err());
+    let valid_spec = BilateralFundingSpec {
+        lgd_counterparty: TapeVar::from_f64(0.6),
+        ..bad_spec
+    };
+    let mut broken = tiny_out;
+    broken.cube.n_netting_sets = 2;
+    let second = broken.cube.data.len();
+    broken.cube.data.extend_from_within(..);
+    broken.cube.data[second] = TapeVar::from_f64(f64::NAN);
+    assert!(broken.extract_absde_inputs(0).is_ok());
+    assert!(broken.extract_absde_inputs(1).is_err());
+    assert!(compute_cam_numeraire_xva(&broken, None, &surv, &surv, &valid_spec).is_err());
+    broken.cube.data.pop();
+    assert!(compute_cam_numeraire_xva(&broken, None, &surv, &surv, &valid_spec).is_err());
+    assert!(broken.extract_absde_inputs(0).is_err());
+    broken.cube.n_paths = usize::MAX;
+    assert!(compute_cam_numeraire_xva(&broken, None, &surv, &surv, &valid_spec).is_err());
     assert_eq!(
         TapeScope::with_active(|t| t.ops.len()),
         before_xva_err,
@@ -1875,7 +1934,18 @@ fn test7_bermudan_canonical_grid_index_near_exercise_and_schedule_guards() {
         accruals: vec![10.0, 10.0],
         is_payer: true,
     });
-    let long_out = CrossAssetAmcCubeEngine::new(CamAmcCubeConfig::default().with_paths(32, 32))
+    let too_large =
+        CrossAssetAmcCubeEngine::new(CamAmcCubeConfig::default().with_paths(usize::MAX, 32));
+    assert!(matches!(
+        too_large.simulate_single_netting_set(
+            &cam,
+            &market,
+            std::slice::from_ref(&long_swap),
+            &[10.0, 20.0]
+        ),
+        Err(CamAmcCubeError::Cube(ql_xva::CubeError::DimensionOverflow))
+    ));
+    let mut long_out = CrossAssetAmcCubeEngine::new(CamAmcCubeConfig::default().with_paths(32, 32))
         .simulate_single_netting_set(&cam, &market, &[long_swap], &[10.0, 20.0])
         .unwrap();
     for &v in long_out.cube.time_slice(0, 1) {
@@ -1884,6 +1954,9 @@ fn test7_bermudan_canonical_grid_index_near_exercise_and_schedule_guards() {
             "matured swap at t_m=20.0 with tp=20.0+5e-12 must have zero MtM (no phantom coupon), got {v}"
         );
     }
+
+    long_out.states.pop();
+    assert!(long_out.extract_absde_inputs(0).is_err());
 
     // 4. `extract_absde_inputs` on a `TapeVar<f64>` NumeraireDeflatedDomestic cube pushes ZERO
     //    dead ops onto the active `ArenaTape`.

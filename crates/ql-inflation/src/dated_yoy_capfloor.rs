@@ -298,33 +298,33 @@ impl<T: Real> DatedYoyCapFloor<T> {
         {
             return Err(DatedYoyCapFloorError::InvalidTerms);
         }
-        let refs = yoy.floating_coupon_reference_periods(t.yoy_tenor, yoy.convention)?;
-        let mut lets = Vec::with_capacity(refs.len());
-        for (w, (a, b)) in yoy.dates().windows(2).zip(refs) {
-            let pay = t.yoy_payment.pay(w[1])?;
-            let tau = t.yoy_clock.year_fraction(w[0], w[1], Some(a), Some(b));
-            if pay <= w[0] || !tau.is_finite() || tau <= 0. {
-                return Err(DatedYoyCapFloorError::InvalidTerms);
-            }
-            let obs = YoyObservation::resolve(w[1], t.observation_lag_months, t.interpolation)?;
-            if obs.latest_month() > t.index.cpi_index().availability_month(pay)? {
-                return Err(DatedYoyCapFloorError::InvalidTerms);
-            }
-            let vol_obs =
-                yoy_vol_observation_date(w[1], t.observation_lag_months, t.interpolation)?;
-            lets.push(DatedYoyOptionlet {
-                payment_date: pay,
-                accrual_start: w[0],
-                accrual_end: w[1],
-                accrual_fraction: tau,
-                observation: obs,
-                vol_observation_date: vol_obs,
-                notional: t.notional,
-                gearing: t.gearing,
-                spread: t.spread,
-                strikes: t.strikes,
-            });
-        }
+        let lets = t.index.resolve_coupons(
+            yoy,
+            t.yoy_tenor,
+            &t.yoy_clock,
+            t.yoy_payment,
+            t.observation_lag_months,
+            t.interpolation,
+            DatedYoyCapFloorError::InvalidTerms,
+            |accrual_start, accrual_end, c| {
+                Ok(DatedYoyOptionlet {
+                    payment_date: c.payment_date,
+                    accrual_start,
+                    accrual_end,
+                    accrual_fraction: c.accrual_fraction,
+                    observation: c.observation,
+                    vol_observation_date: yoy_vol_observation_date(
+                        accrual_end,
+                        t.observation_lag_months,
+                        t.interpolation,
+                    )?,
+                    notional: t.notional,
+                    gearing: t.gearing,
+                    spread: t.spread,
+                    strikes: t.strikes,
+                })
+            },
+        )?;
         Self::from_optionlets(t.index, t.interpolation, lets)
     }
 
@@ -702,24 +702,32 @@ impl<T: Real> DatedCappedFlooredYoyLeg<T> {
         yoy: &Schedule,
         t: DatedCappedFlooredYoyLegTerms<'_, T>,
     ) -> Result<Self, DatedYoyCapFloorError> {
-        let refs = yoy.floating_coupon_reference_periods(t.yoy_tenor, yoy.convention)?;
-        let mut coupons = Vec::with_capacity(refs.len());
-        for (w, (a, b)) in yoy.dates().windows(2).zip(refs) {
-            let pay = t.yoy_payment.pay(w[1])?;
-            let tau = t.yoy_clock.year_fraction(w[0], w[1], Some(a), Some(b));
-            if pay <= w[0] || !tau.is_finite() || tau <= 0. {
-                return Err(DatedYoyCapFloorError::InvalidTerms);
-            }
-            let obs = YoyObservation::resolve(w[1], t.observation_lag_months, t.interpolation)?;
-            if obs.latest_month() > t.index.cpi_index().availability_month(pay)? {
-                return Err(DatedYoyCapFloorError::InvalidTerms);
-            }
-            let vol_obs =
-                yoy_vol_observation_date(w[1], t.observation_lag_months, t.interpolation)?;
-            coupons.push(CappedFlooredYoyCoupon::new(
-                pay, w[0], w[1], tau, obs, vol_obs, t.notional, t.gearing, t.spread, t.cap, t.floor,
-            )?);
-        }
+        let coupons = t.index.resolve_coupons(
+            yoy,
+            t.yoy_tenor,
+            &t.yoy_clock,
+            t.yoy_payment,
+            t.observation_lag_months,
+            t.interpolation,
+            DatedYoyCapFloorError::InvalidTerms,
+            |start, end, c| {
+                let vol_obs =
+                    yoy_vol_observation_date(end, t.observation_lag_months, t.interpolation)?;
+                CappedFlooredYoyCoupon::new(
+                    c.payment_date,
+                    start,
+                    end,
+                    c.accrual_fraction,
+                    c.observation,
+                    vol_obs,
+                    t.notional,
+                    t.gearing,
+                    t.spread,
+                    t.cap,
+                    t.floor,
+                )
+            },
+        )?;
         Self::new(t.index, t.interpolation, coupons)
     }
 

@@ -445,6 +445,10 @@ pub trait YieldTermStructure<T: Real = f64>: Send + Sync {
     fn discount_factor(&self, t: f64) -> T;
     fn zero_rate(&self, t: f64) -> T;
     fn instantaneous_forward(&self, t: f64) -> T;
+    /// Expose a concrete discount curve when its nodes fully describe this curve.
+    fn as_discount_curve(&self) -> Option<&DiscountCurve<T>> {
+        None
+    }
     /// Time coordinates at which the integration convention of this curve
     /// changes.  Consumers that integrate a curve together with another
     /// piecewise object can split at these knots without knowing the concrete
@@ -659,6 +663,9 @@ impl<T: Real> YieldTermStructure<T> for DiscountCurveSlice<'_, T> {
 }
 
 impl<T: Real> YieldTermStructure<T> for DiscountCurve<T> {
+    fn as_discount_curve(&self) -> Option<&DiscountCurve<T>> {
+        Some(self)
+    }
     fn reference_date(&self) -> Date {
         self.reference_date
     }

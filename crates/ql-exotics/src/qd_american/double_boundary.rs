@@ -223,6 +223,13 @@ fn qd_plus_db_pair(p: DbParams<f64>, tau: f64, eps: f64) -> Option<(f64, f64)> {
     (bl < bu).then_some((bl, bu))
 }
 
+// Keep the initial guess inside the terminal exercise band even when r and q
+// nearly coincide. The solver's residual tolerances are independent of this pad.
+fn intersection_guess(value: f64, b0: f64, pad: f64) -> f64 {
+    let pad = pad.min(0.25 * (1.0 - b0));
+    value.clamp(b0 * (1.0 + pad), 1.0 - pad)
+}
+
 fn find_qd_plus_intersection(p: DbParams<f64>, eps: f64) -> Option<(f64, f64)> {
     let b0 = p.r / p.q;
     let gap = |tau: f64| -> Option<(f64, f64)> {
@@ -258,7 +265,7 @@ fn find_qd_plus_intersection(p: DbParams<f64>, eps: f64) -> Option<(f64, f64)> {
             break;
         }
     }
-    let (mut b_s, mut t_s) = (b_mid.clamp(b0 * (1.0 + 1e-9), 1.0 - 1e-9), 0.5 * (lo + hi));
+    let (mut b_s, mut t_s) = (intersection_guess(b_mid, b0, 1e-9), 0.5 * (lo + hi));
     for _ in 0..12 {
         let (fu, fl) = qd_plus_2x2(b_s, t_s, p);
         let det = fu.d[0] * fl.d[1] - fu.d[1] * fl.d[0];
@@ -662,7 +669,7 @@ fn init_free_horizon_guess(
     } else {
         fallback
     };
-    let ln_bs = bs0.clamp(b0 * (1.0 + 1e-5), 1.0 - 1e-5).ln();
+    let ln_bs = intersection_guess(bs0, b0, 1e-5).ln();
     let mut y = vec![0.0; 2 * m];
     for i in 1..m {
         let s = cache.tau_frac[i].sqrt();
@@ -730,10 +737,15 @@ fn lift_qd_plus_db_root<T: Real>(root: f64, p: DbParams<T>, tau: T, sign: f64) -
     if !any_ad(&[p.r, p.q, p.vol, tau]) {
         return Ok(T::from_f64(root));
     }
-    let (pf, eps) = (p.f64(), (1e-6 * root).clamp(1e-9, 0.25 * root));
+    let pf = p.f64();
+    // The lower root can be smaller than the absolute step floor near r = 0.
+    let eps = (1e-6 * root).max(1e-9).min(0.25 * root);
+    if eps <= 0.0 {
+        return Err(E::NumericalFailure("unrepresentable QD+ root perturbation"));
+    }
     let (_, dfx) = qd_plus_db_jet(root, pf, tau.val(), sign);
     let fxx = (qd_plus_db_jet(root + eps, pf, tau.val(), sign).1
-        - qd_plus_db_jet((root - eps).max(1e-12), pf, tau.val(), sign).1)
+        - qd_plus_db_jet(root - eps, pf, tau.val(), sign).1)
         / (2.0 * eps);
     let fx_t = (qd_plus_db_residual(T::from_f64(root + eps), p, tau, sign)
         - qd_plus_db_residual(T::from_f64(root - eps), p, tau, sign))

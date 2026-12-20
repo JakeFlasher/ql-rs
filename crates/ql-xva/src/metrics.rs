@@ -525,41 +525,29 @@ pub struct XvaReport<T: Real> {
 /// consumers; the AD-preserving XVA valuation remains available through
 /// `compute_xva`.
 pub fn expected_positive_exposure<T: Real>(cube: &NpvCube<T>) -> Vec<f64> {
-    let n_times = cube.times.len();
-    let paths = cube.n_paths;
-    let mut profile = Vec::with_capacity(n_times);
-    let mut by_path = vec![0.0; paths];
-    for k in 0..n_times {
-        by_path.fill(0.0);
-        for ns_block in cube.data.chunks_exact(n_times * paths) {
-            let slice = &ns_block[k * paths..(k + 1) * paths];
-            for (total, value) in by_path.iter_mut().zip(slice) {
-                *total += value.val().max(0.0);
-            }
-        }
-        let sum: f64 = by_path.iter().sum();
-        profile.push(sum / paths.max(1) as f64);
-    }
-    profile
+    positive_exposure_profile(cube, |values| exposure_mean(values))
 }
 
 /// Empirical potential future exposure by simulation time.
 pub fn potential_future_exposure<T: Real>(cube: &NpvCube<T>, quantile: f64) -> Vec<f64> {
     let q = quantile.clamp(0.0, 1.0);
-    let n_times = cube.times.len();
-    let paths = cube.n_paths;
-    let mut values = Vec::with_capacity(paths);
-    let mut profile = Vec::with_capacity(n_times);
-    for k in 0..n_times {
-        values.clear();
-        values.resize(paths, 0.0);
-        for ns_block in cube.data.chunks_exact(n_times * paths) {
-            let slice = &ns_block[k * paths..(k + 1) * paths];
-            for (total, value) in values.iter_mut().zip(slice) {
+    positive_exposure_profile(cube, |values| empirical_quantile(values, q))
+}
+
+fn positive_exposure_profile<T: Real>(
+    cube: &NpvCube<T>,
+    summarize: impl Fn(&mut [f64]) -> f64,
+) -> Vec<f64> {
+    let mut values = vec![0.0; cube.n_paths];
+    let mut profile = Vec::with_capacity(cube.times.len());
+    for k in 0..cube.times.len() {
+        values.fill(0.0);
+        for ns in 0..cube.n_netting_sets {
+            for (total, value) in values.iter_mut().zip(cube.time_slice(ns, k)) {
                 *total += value.val().max(0.0);
             }
         }
-        profile.push(empirical_quantile(&mut values, q));
+        profile.push(summarize(&mut values));
     }
     profile
 }
@@ -571,6 +559,59 @@ fn empirical_quantile(samples: &mut [f64], q: f64) -> f64 {
     samples.get(idx).copied().unwrap_or(0.0)
 }
 
+// Avoid recording an overflowing sum on an active tape.
+/// Keep the path-ordered sum while it fits. On overflow, switch once to
+/// the running mean and continue with convex updates in half units.
+#[derive(Clone, Copy)]
+pub(crate) struct ExposureSum<T: Real> {
+    value: T,
+    count: usize,
+    averaging: bool,
+}
+
+impl<T: Real> ExposureSum<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            value: T::zero(),
+            count: 0,
+            averaging: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, x: T) {
+        self.count += 1;
+        if !self.averaging {
+            if (self.value.val() + x.val()).is_finite() {
+                let next = self.value + x;
+                if next.all_lanes_finite() {
+                    self.value = next;
+                    return;
+                }
+            }
+            self.value /= T::from_f64((self.count - 1).max(1) as f64);
+            self.averaging = true;
+        }
+        self.value += (x * 0.5 - self.value * 0.5) * (2.0 / self.count as f64);
+    }
+
+    /// Average over paths and sum over legal netting sets.
+    pub(crate) fn per_path(self, inv_paths: T, sets: T) -> T {
+        self.value * if self.averaging { sets } else { inv_paths }
+    }
+}
+
+pub(crate) fn exposure_mean<T: Real>(values: &[T]) -> T {
+    let mut sum = ExposureSum::new();
+    for &v in values {
+        sum.push(v);
+    }
+    if sum.averaging {
+        sum.value
+    } else {
+        sum.value / T::from_f64(values.len().max(1) as f64)
+    }
+}
+
 fn trapezoidal_epe<T: Real>(times: &[f64], ee: &[T]) -> T {
     let Some(&t_last) = times.last() else {
         return T::zero();
@@ -578,16 +619,38 @@ fn trapezoidal_epe<T: Real>(times: &[f64], ee: &[T]) -> T {
     if t_last <= 0.0 || ee.len() != times.len() {
         return T::zero();
     }
-    let mut integral = T::zero();
-    let mut prev_t = 0.0;
-    let mut prev_ee = T::zero();
-    for (&t, &e_t) in times.iter().zip(ee) {
-        let dt = (t - prev_t).max(0.0);
-        integral += (prev_ee + e_t) * (0.5 * dt);
-        prev_t = t;
-        prev_ee = e_t;
+    let segments = times.iter().zip(ee).enumerate().map(|(i, (&t, &end))| {
+        let (prev, start) = if i == 0 {
+            (0., T::zero())
+        } else {
+            (times[i - 1], ee[i - 1])
+        };
+        (t, prev, (t - prev).max(0.0), start, end)
+    });
+    let integral = segments
+        .clone()
+        .try_fold(T::zero(), |area, (_, _, dt, a, b)| {
+            let half_dt = 0.5 * dt;
+            (area.val() + (a.val() + b.val()) * half_dt)
+                .is_finite()
+                .then(|| area + (a + b) * half_dt)
+        });
+    if let Some(area) = integral.filter(Real::all_lanes_finite) {
+        return area / T::from_f64(t_last);
     }
-    integral / T::from_f64(t_last)
+    // Blend segment midpoints by elapsed time, anchoring on the larger weight.
+    let mut mean = T::zero();
+    for (t, prev, dt, a, b) in segments {
+        if dt > 0.0 {
+            let mid = a * 0.5 + b * 0.5;
+            mean = if dt <= prev {
+                mean + (mid * 0.5 - mean * 0.5) * (2.0 * (dt / t))
+            } else {
+                mid + (mean * 0.5 - mid * 0.5) * (2.0 * (prev / t))
+            };
+        }
+    }
+    mean
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -607,8 +670,8 @@ pub fn compute_xva<T: Real>(
     let mut cva = T::zero();
     let mut dva = T::zero();
     let mut fva = T::zero();
-    let mut pos_vals = Vec::with_capacity(cube.n_paths);
-    let mut neg_vals = Vec::with_capacity(cube.n_paths);
+    let mut pos_vals = vec![T::zero(); cube.n_paths];
+    let mut neg_vals = vec![T::zero(); cube.n_paths];
     let mut raw = Vec::with_capacity(cube.n_paths);
     let mut sc0 = T::one();
     let mut sb0 = T::one();
@@ -616,12 +679,10 @@ pub fn compute_xva<T: Real>(
         // Keep positive and negative exposures separate all the way through
         // aggregation.  Summing signed MTMs first would illegally net two
         // distinct legal netting sets (e.g. +10 and -8 -> +2 instead of +10).
-        pos_vals.clear();
-        neg_vals.clear();
-        pos_vals.resize(cube.n_paths, T::zero());
-        neg_vals.resize(cube.n_paths, T::zero());
-        for ns_block in cube.data.chunks_exact(cube.times.len() * cube.n_paths) {
-            let slice = &ns_block[k * cube.n_paths..(k + 1) * cube.n_paths];
+        pos_vals.fill(T::zero());
+        neg_vals.fill(T::zero());
+        for ns in 0..cube.n_netting_sets {
+            let slice = cube.time_slice(ns, k);
             for ((pos, neg), &v) in pos_vals.iter_mut().zip(neg_vals.iter_mut()).zip(slice) {
                 match csa {
                     Some(c) => {
@@ -635,10 +696,8 @@ pub fn compute_xva<T: Real>(
                 }
             }
         }
-        let e = pos_vals.iter().copied().fold(T::zero(), |a, b| a + b)
-            / T::from_f64(cube.n_paths.max(1) as f64);
-        let n = neg_vals.iter().copied().fold(T::zero(), |a, b| a + b)
-            / T::from_f64(cube.n_paths.max(1) as f64);
+        let e = exposure_mean(&pos_vals);
+        let n = exposure_mean(&neg_vals);
         raw.clear();
         raw.extend(pos_vals.iter().map(|x| x.val()));
         ee.push(e);
@@ -667,6 +726,22 @@ pub fn compute_xva<T: Real>(
         dva,
         fva,
     }
+}
+
+fn path_exposure<T: Real>(cube: &NpvCube<T>, k: usize, p: usize, csa: Option<&CsaSpec>) -> (T, T) {
+    let mut po = T::zero();
+    let mut ne = T::zero();
+    for ns in 0..cube.n_netting_sets {
+        let x = cube.time_slice(ns, k)[p];
+        if let Some(c) = csa {
+            po += collateralized_exposure(x, c.threshold_cpty, c.mta);
+            ne -= collateralized_exposure(-x, c.threshold_self, c.mta);
+        } else {
+            po += x.max_val(T::zero());
+            ne += x.min_val(T::zero());
+        }
+    }
+    (po, ne)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -708,31 +783,17 @@ pub fn compute_correlated_first_to_default_bilateral_xva<T: Real>(
         let t = cube.times[k];
         let prev = if k == 0 { 0.0 } else { cube.times[k - 1] };
         let dt = (t - prev).max(0.0);
-        let mut pos = T::zero();
-        let mut neg = T::zero();
+        let mut pos = ExposureSum::new();
+        let mut neg = ExposureSum::new();
         vals.clear();
         for p in 0..cube.n_paths {
-            let mut ep = T::zero();
-            let mut en = T::zero();
-            for ns in 0..cube.n_netting_sets {
-                let x = cube.time_slice(ns, k)[p];
-                ep += if let Some(c) = csa {
-                    collateralized_exposure(x, c.threshold_cpty, c.mta)
-                } else {
-                    x.max_val(T::zero())
-                };
-                en += if let Some(c) = csa {
-                    -collateralized_exposure(-x, c.threshold_self, c.mta)
-                } else {
-                    x.min_val(T::zero())
-                };
-            }
-            pos += ep;
-            neg += en;
+            let (ep, en) = path_exposure(cube, k, p, csa);
+            pos.push(ep);
+            neg.push(en);
             vals.push(ep.val());
         }
-        let ep = pos * inv_paths;
-        let en = neg * inv_paths;
+        let ep = pos.per_path(inv_paths, T::one());
+        let en = neg.per_path(inv_paths, T::one());
         ee.push(ep);
         ene.push(en);
         pfe.push(empirical_quantile(&mut vals, 0.95));
@@ -1042,22 +1103,11 @@ pub fn compute_xva_with_wwr<T: Real>(
         pos.clear();
         neg.clear();
         for p in 0..cube.n_paths {
-            let mut po = T::zero();
-            let mut ne = T::zero();
-            for ns in 0..cube.n_netting_sets {
-                let x = cube.time_slice(ns, k)[p];
-                if let Some(c) = csa {
-                    po += collateralized_exposure(x, c.threshold_cpty, c.mta);
-                    ne -= collateralized_exposure(-x, c.threshold_self, c.mta);
-                } else {
-                    po += x.max_val(T::zero());
-                    ne += x.min_val(T::zero());
-                }
-            }
+            let (po, ne) = path_exposure(cube, k, p, csa);
             pos.push(po);
             neg.push(ne);
         }
-        let mean = pos.iter().copied().fold(T::zero(), |a, x| a + x) / den;
+        let mean = exposure_mean(&pos);
         beta.clear();
         for x in &pos {
             let z = (wwr_sensitivity * (*x - mean))
@@ -1110,7 +1160,7 @@ pub fn compute_xva_with_wwr<T: Real>(
             }
         }
         let e = mean;
-        let n = neg.iter().copied().fold(T::zero(), |a, x| a + x) / den;
+        let n = exposure_mean(&neg);
         raw.clear();
         raw.extend(pos.iter().map(|x| x.val()));
         ee.push(e);
@@ -1396,16 +1446,11 @@ pub fn price_contingent_cds<T: Real>(
     let ns = netting_set_idx.min(cube.n_netting_sets - 1);
     for (k, &t) in cube.times.iter().enumerate() {
         let mut e = T::zero();
-        let slice = cube.time_slice(ns, k);
-        for &v in slice.iter().take(cube.n_paths) {
-            let x = if let Some(c) = csa {
-                c.collateralized_exposure(v)
-            } else {
-                v
-            };
+        for &v in cube.time_slice(ns, k) {
+            let x = csa.map_or(v, |c| c.collateralized_exposure(v));
             e += x.max_val(T::zero());
         }
-        e /= T::from_f64(cube.n_paths.max(1) as f64);
+        e /= T::from_f64(cube.n_paths as f64);
         let q = (-hazard_rate * T::from_f64(t)).exp();
         let df = curve.discount_factor(t);
         prot += df * loss_given_default * e * (prev - q);
@@ -1465,8 +1510,9 @@ pub fn try_price_contingent_cds<T: Real>(
     if cube.data.iter().any(|x| !x.all_lanes_finite()) {
         return Err(ContingentCdsError::NonFiniteInput("cube data".into()));
     }
-    if cube.times.iter().any(|t| !t.is_finite() || *t < 0.0)
-        || cube.times.windows(2).any(|w| w[1] <= w[0])
+    if NpvCube::<T>::data_len(cube.n_netting_sets, cube.times.len(), cube.n_paths)
+        != Some(cube.data.len())
+        || !crate::cube::valid_exposure_times(&cube.times)
     {
         return Err(ContingentCdsError::InvalidTimeGrid);
     }
@@ -1494,39 +1540,23 @@ pub fn try_price_contingent_cds<T: Real>(
     {
         return Err(ContingentCdsError::NonFiniteInput("CSA terms".into()));
     }
-    let mut prot = T::zero();
-    let mut prem = T::zero();
-    let mut prev = T::one();
-    for (k, &t) in cube.times.iter().enumerate() {
-        let mut e = T::zero();
-        for &v in cube
-            .time_slice(netting_set_idx, k)
-            .iter()
-            .take(cube.n_paths)
-        {
-            let x = csa.map_or(v, |c| c.collateralized_exposure(v));
-            e += x.max_val(T::zero());
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let (prot, premium, fair) = price_contingent_cds(
+            cube,
+            netting_set_idx,
+            csa,
+            curve,
+            hazard_rate,
+            loss_given_default,
+            running_spread,
+        );
+        if ![prot, premium, fair].iter().all(|x| x.all_lanes_finite()) {
+            return Err(ContingentCdsError::NonFiniteInput(
+                "contingent CDS output".into(),
+            ));
         }
-        e /= T::from_f64(cube.n_paths as f64);
-        let q = (-hazard_rate * t).exp();
-        let df = curve.discount_factor(t);
-        prot += df * loss_given_default * e * (prev - q);
-        let dt = if k == 0 { t } else { t - cube.times[k - 1] };
-        prem += df * e * (prev + q) * 0.5 * dt;
-        prev = q;
-    }
-    let fair = if prem.val().abs() > 1e-14 {
-        prot / prem
-    } else {
-        T::zero()
-    };
-    let premium = prem * running_spread;
-    if ![prot, premium, fair].iter().all(|x| x.all_lanes_finite()) {
-        return Err(ContingentCdsError::NonFiniteInput(
-            "contingent CDS output".into(),
-        ));
-    }
-    Ok((prot, premium, fair))
+        Ok((prot, premium, fair))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]

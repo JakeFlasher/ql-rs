@@ -3687,6 +3687,53 @@ mod dynamic_jet {
     }
 
     #[test]
+    fn closing_a_guard_in_a_jet_callback_restores_the_outer_recording() {
+        let _outer = TapeScope::guard_with_hessian();
+        let x = TapeScope::with_active(|t| t.input(2.0));
+        let inner = Cell::new(Some(TapeScope::guard()));
+        let y = TapeScope::with_active(|t| t.input(3.0));
+        TapeVar::lift_jet2_fn(
+            &[y],
+            9.0,
+            |_| {
+                assert!(!TapeVar::needs_second_order());
+                drop(inner.take());
+                ScaledJetCoeff::from_f64(6.0)
+            },
+            |_, _| unreachable!(),
+        );
+        assert!(TapeScope::try_gradient_from(y).is_none());
+        assert_eq!(TapeScope::gradient_from(x * x).gradient(x), 4.0);
+    }
+
+    #[test]
+    fn panicking_jet_callbacks_leave_no_partial_operation() {
+        for hessian in [false, true] {
+            let _guard = if hessian {
+                TapeScope::guard_with_hessian()
+            } else {
+                TapeScope::guard()
+            };
+            let x = TapeScope::with_active(|t| t.input(2.0));
+            TapeScope::set_mark();
+            let failed = std::panic::catch_unwind(|| {
+                TapeVar::lift_jet2_fn(
+                    &[x],
+                    4.0,
+                    |_| {
+                        assert!(hessian, "gradient failed");
+                        ScaledJetCoeff::from_f64(4.0)
+                    },
+                    |_, _| panic!("Hessian failed"),
+                )
+            });
+            assert!(failed.is_err());
+            assert_eq!(TapeScope::with_active(|t| (t.len(), t.mark())), (1, 1));
+            assert_eq!(TapeScope::gradient_from(x * x).gradient(x), 4.0);
+        }
+    }
+
+    #[test]
     fn unbounded_contraction_keeps_gradient_curvature_and_hessian_wide() {
         // Each diagonal tile exceeds 1e309; the cross-tile sum is below -2e309.
         // Input curvature contributes another 16 * 2^1023, leaving FINITE.
@@ -3964,6 +4011,99 @@ fn pow_small_base_near_unit_exponent_avoids_second_order_cancellation() {
 }
 
 #[test]
+fn closing_a_suspended_guard_preserves_the_active_tape() {
+    let original = TapeScope::guard();
+    let first = TapeScope::with_active(|t| t.input(1.0));
+    let outer = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(3.0));
+    let square = x * x;
+    let middle = TapeScope::guard();
+    let inner = TapeScope::guard();
+    let y = TapeScope::with_active(|t| t.input(2.0));
+    let mut detached = outer.stop().unwrap();
+    TapeScope::with_active(|_| drop(middle));
+    assert_eq!(detached.tape_id, x.tape_id);
+    let (_, grad, hess) = detached.value_grad_and_hessian(&square, &[x]);
+    assert_eq!((grad[0], hess[0][0]), (6.0, 2.0));
+    detached.clear();
+    assert_eq!(TapeScope::gradient_from(y * y).gradient(y), 4.0);
+    assert_eq!(inner.stop().unwrap().tape_id, y.tape_id);
+    let borrowed = TapeScope::guard();
+    TapeScope::with_active(|t| {
+        assert!(borrowed.stop().is_none());
+        t.input(4.0);
+    });
+    assert_eq!(original.stop().unwrap().tape_id, first.tape_id);
+    assert!(TapeScope::stop_recording().is_none());
+}
+
+#[test]
+fn clearing_a_tape_invalidates_old_variables_even_at_reused_indices() {
+    let guard = TapeScope::guard_with_hessian();
+    let old = TapeScope::with_active(|t| t.input(1.0));
+    TapeScope::set_mark();
+    let result = TapeScope::rollback_on_err(|| {
+        TapeScope::with_active(|t| {
+            t.clear();
+            t.input(2.0);
+            t.input(3.0);
+        });
+        Err::<(), _>("reset")
+    });
+    assert_eq!(result, Err("reset"));
+    let mut tape = guard.stop().unwrap();
+    assert_eq!((tape.len(), tape.mark()), (2, 0));
+    assert!(tape.try_gradient_from(old).is_none());
+    tape.truncate_to(1, 2);
+    assert_eq!(tape.mark(), 1);
+}
+
+#[test]
+fn value_and_gradient_isolates_nested_prices_and_unwinds() {
+    let guard = TapeScope::guard_with_hessian();
+    let outer = TapeScope::with_active(|t| t.input(3.));
+    let constant = TapeScope::value_and_gradient(&[1., 2.], |_| TapeVar::from_f64(7.));
+    assert_eq!(constant, (7., vec![0., 0.]));
+    let result = TapeScope::value_and_gradient(&[3., 2., 3.], |v| v[2] * v[0] + v[1] * v[1]);
+    assert_eq!(result, (13., vec![3., 4., 3.]));
+    assert!(std::panic::catch_unwind(|| TapeScope::value_and_gradient(&[], |_| panic!())).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), 1);
+    let out = outer * outer;
+    let mut tape = guard.stop().unwrap();
+    assert_eq!(
+        tape.value_grad_and_hessian(&out, &[outer]),
+        (9., vec![6.], vec![vec![2.]])
+    );
+    tape.clear();
+}
+
+#[test]
+fn nested_scope_failures_leave_the_right_tape_active() {
+    let _guard = TapeScope::guard();
+    TapeScope::with_active(|t| t.input(1.0));
+    TapeScope::set_mark();
+    let state = || TapeScope::try_with_active(|t| (t.len(), t.mark()));
+    assert!(std::panic::catch_unwind(|| TapeScope::guard_with_capacity(usize::MAX)).is_err());
+    assert_eq!(state(), Some((1, 1)));
+
+    let failed = TapeScope::rollback_on_err(|| {
+        TapeScope::start_recording();
+        TapeScope::with_active(|t| (t.input(2.0), t.input(3.0)));
+        Err::<(), _>("replaced")
+    });
+    assert_eq!(failed, Err("replaced"));
+    assert_eq!(state(), Some((2, 0)));
+
+    TapeScope::set_mark();
+    let failed = TapeScope::rollback_on_err(|| {
+        TapeScope::with_active(ArenaTape::clear);
+        Err::<(), _>("cleared")
+    });
+    assert_eq!(failed, Err("cleared"));
+    assert_eq!(state(), Some((0, 0)));
+}
+
+#[test]
 fn tape_scope_rollback_on_err_restores_len_mark_and_derivatives() {
     assert_eq!(TapeScope::rollback_on_err(|| Ok::<_, &str>(7)), Ok(7));
     assert_eq!(
@@ -3976,6 +4116,30 @@ fn tape_scope_rollback_on_err_restores_len_mark_and_derivatives() {
     let y = x * x;
     TapeScope::set_mark();
     let (saved_len, saved_mark) = TapeScope::with_active(|t| (t.len(), t.mark()));
+
+    let trial = TapeScope::probe(|| {
+        let value = x * y;
+        TapeScope::set_mark();
+        value.val()
+    });
+    assert_eq!(trial, 27.0);
+    assert_eq!(
+        TapeScope::with_active(|t| (t.len(), t.mark())),
+        (saved_len, saved_mark)
+    );
+
+    let failed = std::panic::catch_unwind(|| {
+        TapeScope::rollback_on_err::<(), (), _>(|| {
+            let _ = y * x;
+            TapeScope::set_mark();
+            panic!("valuation failed");
+        })
+    });
+    assert!(failed.is_err());
+    assert_eq!(
+        TapeScope::with_active(|t| (t.len(), t.mark())),
+        (saved_len, saved_mark)
+    );
 
     let err: Result<TapeVar<f64>, &str> = TapeScope::rollback_on_err(|| {
         let z = y.exp();
@@ -4116,6 +4280,70 @@ fn pow_unifies_negative_base_and_zero_base_active_exponent_across_ad_types() {
     let z0_d1 = Dual::<1>::from_f64(0.0).pow(Dual::<1>::variable(0.0, 0));
     assert_eq!(z0_d1.val, 1.0);
     assert!(z0_d1.d[0].is_infinite() && z0_d1.d[0].is_sign_negative());
+}
+
+#[test]
+fn probing_an_empty_checkpoint_discards_trial_adjoints() {
+    let _shared = TAPE_QUARANTINE.read().unwrap();
+    let guard = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(0.0));
+    let y = x * 2.0_f64.powi(600) * 2.0_f64.powi(600);
+    TapeScope::set_mark();
+    let seed = |scale| {
+        TapeScope::with_active(|t| {
+            let term = Jet2Term {
+                grad: [ScaledJetCoeff::from_f64(scale).scale_exp2(-1200)],
+                hess: [[ScaledJetCoeff::ZERO]],
+            };
+            let out = t.record_jet2_terms(&[y], 0.0, &[term]);
+            let mut adjoints = vec![0.0; t.len()];
+            adjoints[out.idx as usize] = 1.0;
+            t.propagate_to_mark(&mut adjoints);
+        });
+    };
+    seed(7.0);
+    TapeScope::rewind_to_mark();
+    let mut sibling = TapeScope::with_active(|t| t.clone());
+    TapeScope::set_mark();
+    // The next operation may need the checkpoint before the callback returns.
+    TapeScope::with_active(|t| {
+        for _ in 0..2 {
+            t.ops = t.ops.clone();
+            t.input(1.0);
+            t.ops.reserve(256);
+            t.rewind_to_mark();
+        }
+    });
+    TapeScope::with_active(|t| t.ops = t.ops.clone());
+    TapeScope::probe(|| seed(1.0));
+    seed(3.0);
+    TapeScope::rewind_to_mark();
+    let failed = std::panic::catch_unwind(|| {
+        TapeScope::probe(|| {
+            seed(2.0);
+            panic!("trial failed");
+        });
+    });
+    assert!(failed.is_err());
+    assert!(TapeScope::with_active(|t| t.len() == t.mark()));
+    TapeScope::with_active(|t| {
+        // A foreign recording may reuse the old allocation before the next push.
+        let mut foreign = ArenaTape::new();
+        let replacement = t.ops.clone();
+        foreign.ops = std::mem::replace(&mut t.ops, replacement);
+        foreign.ops.clear();
+        foreign.input(2.0);
+        t.input(1.0);
+        t.rewind_to_mark();
+        foreign.clear();
+    });
+    let mut tape = guard.stop().unwrap();
+    for (recording, expected) in [(&mut tape, 3.0), (&mut sibling, 7.0)] {
+        let mut adjoints = vec![0.0; recording.len()];
+        recording.propagate_mark_to_start(&mut adjoints);
+        assert_eq!(adjoints[x.idx as usize], expected);
+        recording.clear();
+    }
 }
 
 #[test]

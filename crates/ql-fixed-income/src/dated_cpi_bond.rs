@@ -3,7 +3,7 @@
 mod principal_floor;
 pub use principal_floor::*;
 
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::{
     CashflowDiscount, Compounding, DatedCashflowError, InterestRate, InterestRateError,
     YieldTermStructure,
@@ -70,13 +70,15 @@ impl<T: Real> CpiBondQuote<T> {
     }
     /// Unrounded conversion from a nominal settlement quote to real per 100.
     pub fn to_real(&self, settlement_index_ratio: T) -> Result<Self, DatedCpiBondError> {
-        if !settlement_index_ratio.all_lanes_finite() || settlement_index_ratio.val() <= 0. {
-            return Err(DatedCpiBondError::InvalidValue);
-        }
-        Self::new(
-            self.dirty_per_100 / settlement_index_ratio,
-            self.accrued_per_100 / settlement_index_ratio,
-        )
+        TapeScope::rollback_on_err(|| {
+            if !settlement_index_ratio.all_lanes_finite() || settlement_index_ratio.val() <= 0. {
+                return Err(DatedCpiBondError::InvalidValue);
+            }
+            Self::new(
+                self.dirty_per_100 / settlement_index_ratio,
+                self.accrued_per_100 / settlement_index_ratio,
+            )
+        })
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -195,6 +197,25 @@ impl DatedCpiBond {
                 .last()
                 .is_some_and(|f| f.payment_date > settlement)
     }
+    fn validate_dates(
+        &self,
+        as_of: Date,
+        discount_date: Date,
+        dates: CpiBondDates,
+    ) -> Result<(), DatedCpiBondError> {
+        if dates.book < as_of
+            || dates.book < discount_date
+            || dates.settlement < dates.book
+            || dates.settlement < self.terms.issue_date
+        {
+            return Err(DatedCpiBondError::InvalidTerms);
+        }
+        Ok(())
+    }
+    fn checked_ratio<T: Real>(&self, level: T) -> Option<T> {
+        let ratio = level / self.terms.base_cpi;
+        (ratio.all_lanes_finite() && ratio.val() > 0.).then_some(ratio)
+    }
     pub fn index_ratio<T: Real, E: From<DatedCpiBondError> + From<DatedCpiError>>(
         &self,
         date: Date,
@@ -202,16 +223,32 @@ impl DatedCpiBond {
         h: &MonthlyCpiHistory,
         forecast: impl FnMut(Date) -> Result<T, E>,
     ) -> Result<T, E> {
-        let obs = CpiObservation::resolve(
-            date,
-            self.terms.observation_lag_months,
-            self.terms.interpolation,
-        )?;
-        let v = obs.level(&self.terms.index, as_of, h, forecast)? / self.terms.base_cpi;
-        if !v.all_lanes_finite() || v.val() <= 0. {
-            return Err(DatedCpiBondError::InvalidValue.into());
+        TapeScope::rollback_on_err(|| {
+            let obs = CpiObservation::resolve(
+                date,
+                self.terms.observation_lag_months,
+                self.terms.interpolation,
+            )?;
+            let level = obs.level(&self.terms.index, as_of, h, forecast)?;
+            self.checked_ratio(level)
+                .ok_or_else(|| DatedCpiBondError::InvalidValue.into())
+        })
+    }
+    fn cashflow_factor<T: Real, E: From<DatedCpiBondError> + From<DatedCpiError>>(
+        &self,
+        i: usize,
+        as_of: Date,
+        h: &MonthlyCpiHistory,
+        forecast: impl FnMut(Date) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let level = self.observations[i].level(&self.terms.index, as_of, h, forecast)?;
+        if self.terms.principal == CpiBondPrincipal::GrowthOnly
+            && self.real.cashflows()[i].coupon.is_none()
+        {
+            return Ok((level - self.terms.base_cpi) / self.terms.base_cpi);
         }
-        Ok(v)
+        self.checked_ratio(level)
+            .ok_or_else(|| DatedCpiBondError::InvalidValue.into())
     }
     /// Unconditional single cashflow, without entitlement filtering.
     pub fn cashflow<T: Real, E: From<DatedCpiBondError> + From<DatedCpiError>>(
@@ -221,34 +258,25 @@ impl DatedCpiBond {
         h: &MonthlyCpiHistory,
         forecast: impl FnMut(Date) -> Result<T, E>,
     ) -> Result<YieldCashflow<T>, E> {
-        let f = self
-            .real
-            .cashflows()
-            .get(i)
-            .ok_or(DatedCpiBondError::InvalidTerms)?;
-        let amount = if f.amount == 0. {
-            T::zero()
-        } else {
-            let level = self.observations[i].level(&self.terms.index, as_of, h, forecast)?;
-            let indexed =
-                if f.coupon.is_none() && self.terms.principal == CpiBondPrincipal::GrowthOnly {
-                    (level - self.terms.base_cpi) / self.terms.base_cpi
-                } else {
-                    let ratio = level / self.terms.base_cpi;
-                    if ratio.val() <= 0. {
-                        return Err(DatedCpiBondError::InvalidValue.into());
-                    }
-                    ratio
-                };
-            indexed * f.amount
-        };
-        if !amount.all_lanes_finite() {
-            return Err(DatedCpiBondError::InvalidValue.into());
-        }
-        Ok(YieldCashflow {
-            amount,
-            payment_date: f.payment_date,
-            coupon: f.coupon,
+        TapeScope::rollback_on_err(|| {
+            let f = self
+                .real
+                .cashflows()
+                .get(i)
+                .ok_or(DatedCpiBondError::InvalidTerms)?;
+            let amount = if f.amount == 0. {
+                T::zero()
+            } else {
+                self.cashflow_factor(i, as_of, h, forecast)? * f.amount
+            };
+            if !amount.all_lanes_finite() {
+                return Err(DatedCpiBondError::InvalidValue.into());
+            }
+            Ok(YieldCashflow {
+                amount,
+                payment_date: f.payment_date,
+                coupon: f.coupon,
+            })
         })
     }
     fn accrued<T: Real, E: From<DatedCpiBondError> + From<DatedCpiError>>(
@@ -289,58 +317,55 @@ impl DatedCpiBond {
         dates: CpiBondDates,
         mut forecast: impl FnMut(Date) -> Result<T, E>,
     ) -> Result<DatedCpiBondValue<T>, E> {
-        if dates.book < as_of
-            || dates.book < discount.reference_date()
-            || dates.settlement < dates.book
-            || dates.settlement < self.terms.issue_date
-        {
-            return Err(DatedCpiBondError::InvalidTerms.into());
-        }
-        let (mut book_npv, mut settlement_value) = (T::zero(), T::zero());
-        let (mut book_df, mut settle_df) = (None, None);
-        for (i, &f) in self.real.cashflows().iter().enumerate() {
-            let held = |cut, include| {
-                (f.payment_date > cut || include && f.payment_date == cut) && cum(f.coupon, cut)
-            };
-            let (b, s) = (
-                held(dates.book, dates.include_book_date_cash),
-                held(dates.settlement, false),
-            );
-            if !b && !s {
-                continue;
-            }
-            let amount = self.cashflow(i, as_of, h, &mut forecast)?.amount;
-            for (active, total, cache, nv) in [
-                (b, &mut book_npv, &mut book_df, dates.book),
-                (s, &mut settlement_value, &mut settle_df, dates.settlement),
-            ] {
-                if active {
-                    let df = match cache {
-                        Some(x) => x,
-                        None => cache.insert(
-                            CashflowDiscount::new(discount, discount_clock, nv)
-                                .map_err(DatedCpiBondError::from)?,
-                        ),
-                    };
-                    *total += amount * df.at(f.payment_date).map_err(DatedCpiBondError::from)?;
+        TapeScope::rollback_on_err(|| {
+            self.validate_dates(as_of, discount.reference_date(), dates)?;
+            let (mut book_npv, mut settlement_value) = (T::zero(), T::zero());
+            let (mut book_df, mut settle_df) = (None, None);
+            for (i, &f) in self.real.cashflows().iter().enumerate() {
+                let held = |cut, include| {
+                    (f.payment_date > cut || include && f.payment_date == cut) && cum(f.coupon, cut)
+                };
+                let (b, s) = (
+                    held(dates.book, dates.include_book_date_cash),
+                    held(dates.settlement, false),
+                );
+                if !b && !s {
+                    continue;
+                }
+                let amount = self.cashflow(i, as_of, h, &mut forecast)?.amount;
+                for (active, total, cache, nv) in [
+                    (b, &mut book_npv, &mut book_df, dates.book),
+                    (s, &mut settlement_value, &mut settle_df, dates.settlement),
+                ] {
+                    if active {
+                        let df = match cache {
+                            Some(x) => x,
+                            None => cache.insert(
+                                CashflowDiscount::new(discount, discount_clock, nv)
+                                    .map_err(DatedCpiBondError::from)?,
+                            ),
+                        };
+                        *total +=
+                            amount * df.at(f.payment_date).map_err(DatedCpiBondError::from)?;
+                    }
                 }
             }
-        }
-        if !book_npv.all_lanes_finite() || !settlement_value.all_lanes_finite() {
-            return Err(DatedCpiBondError::InvalidValue.into());
-        }
-        let nominal_quote = if self.tradable(dates.settlement) {
-            Some(CpiBondQuote::new(
-                settlement_value / self.terms.face * 100.,
-                self.accrued(dates.settlement, as_of, h, forecast)?,
-            )?)
-        } else {
-            None
-        };
-        Ok(DatedCpiBondValue {
-            book_npv,
-            settlement_value,
-            nominal_quote,
+            if !book_npv.all_lanes_finite() || !settlement_value.all_lanes_finite() {
+                return Err(DatedCpiBondError::InvalidValue.into());
+            }
+            let nominal_quote = if self.tradable(dates.settlement) {
+                Some(CpiBondQuote::new(
+                    settlement_value / self.terms.face * 100.,
+                    self.accrued(dates.settlement, as_of, h, forecast)?,
+                )?)
+            } else {
+                None
+            };
+            Ok(DatedCpiBondValue {
+                book_npv,
+                settlement_value,
+                nominal_quote,
+            })
         })
     }
     /// Freeze nominal cash at this information date. A detached coupon remains
@@ -352,35 +377,37 @@ impl DatedCpiBond {
         h: &MonthlyCpiHistory,
         mut forecast: impl FnMut(Date) -> Result<T, E>,
     ) -> Result<ProjectedCpiBond<T>, E> {
-        if settlement < as_of {
-            return Err(DatedCpiBondError::InvalidTerms.into());
-        }
-        if !self.tradable(settlement) {
-            return Err(DatedCpiBondError::NotTradable.into());
-        }
-        let mut flows = vec![];
-        for (i, f) in self
-            .real
-            .cashflows()
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.payment_date > settlement)
-        {
-            flows.push(if cum(f.coupon, settlement) {
-                self.cashflow(i, as_of, h, &mut forecast)?
-            } else {
-                YieldCashflow {
-                    payment_date: f.payment_date,
-                    coupon: f.coupon,
-                    amount: T::zero(),
-                }
-            });
-        }
-        Ok(ProjectedCpiBond {
-            flows,
-            settlement,
-            face: self.terms.face,
-            accrued_per_100: self.accrued(settlement, as_of, h, forecast)?,
+        TapeScope::rollback_on_err(|| {
+            if settlement < as_of {
+                return Err(DatedCpiBondError::InvalidTerms.into());
+            }
+            if !self.tradable(settlement) {
+                return Err(DatedCpiBondError::NotTradable.into());
+            }
+            let mut flows = vec![];
+            for (i, f) in self
+                .real
+                .cashflows()
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.payment_date > settlement)
+            {
+                flows.push(if cum(f.coupon, settlement) {
+                    self.cashflow(i, as_of, h, &mut forecast)?
+                } else {
+                    YieldCashflow {
+                        payment_date: f.payment_date,
+                        coupon: f.coupon,
+                        amount: T::zero(),
+                    }
+                });
+            }
+            Ok(ProjectedCpiBond {
+                flows,
+                settlement,
+                face: self.terms.face,
+                accrued_per_100: self.accrued(settlement, as_of, h, forecast)?,
+            })
         })
     }
 }
@@ -409,9 +436,16 @@ impl<T: Real> ProjectedCpiBond<T> {
         &self,
         y: &InterestRate<T>,
     ) -> Result<CpiBondQuote<T>, DatedCpiBondError> {
-        let pv =
-            try_cashflows_npv_at_yield(&self.flows, y, self.settlement, self.settlement, false)?;
-        CpiBondQuote::new(pv / self.face * 100., self.accrued_per_100)
+        TapeScope::rollback_on_err(|| {
+            let pv = try_cashflows_npv_at_yield(
+                &self.flows,
+                y,
+                self.settlement,
+                self.settlement,
+                false,
+            )?;
+            CpiBondQuote::new(pv / self.face * 100., self.accrued_per_100)
+        })
     }
 }
 impl ProjectedCpiBond<f64> {

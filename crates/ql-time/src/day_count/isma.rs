@@ -1,7 +1,7 @@
 //! Actual/Actual ISMA without a coupon schedule and multi-coupon `ActActIcma`
 //! intervals when reference dates are omitted.
 
-use crate::{Date, days_in_month};
+use crate::Date;
 
 fn days(a: Date, b: Date) -> i64 {
     i64::from(b.days()) - i64::from(a.days())
@@ -9,19 +9,6 @@ fn days(a: Date, b: Date) -> i64 {
 
 fn inferred_months(a: Date, b: Date) -> i64 {
     (12 * days(a, b) + 182) / 365
-}
-
-fn month_index(d: Date) -> i64 {
-    let (y, m, _) = d.ymd();
-    12 * i64::from(y) + i64::from(m) - 1
-}
-
-// Notional dates must not silently saturate at the ends of the serial range.
-fn shifted(d: Date, n: i64) -> Option<Date> {
-    let index = month_index(d) + n;
-    let y = i32::try_from(index.div_euclid(12)).ok()?;
-    let m = (index.rem_euclid(12) + 1) as u8;
-    Date::from_ymd(y, m, d.day().min(days_in_month(y, m))).ok()
 }
 
 fn part(a: Date, b: Date, start: Date, end: Date, months: i64) -> f64 {
@@ -34,7 +21,7 @@ fn before(a: Date, b: Date, mut end: Date, mut months: i64) -> Option<f64> {
     let mut value = 0.0;
     let mut anchor = end;
     while end > a {
-        let start = shifted(end, -months)?;
+        let start = end.shift_months(-months, false).ok()?;
         let next_months = inferred_months(start, end);
         let (lo, hi) = (a.max(start), b.min(end));
         if lo < hi {
@@ -73,60 +60,20 @@ pub(super) fn year_fraction(
     calculate(a, b, ref_start.unwrap_or(a), ref_end.unwrap_or(b)).unwrap_or(f64::NAN)
 }
 
-pub(super) fn year_fraction_with_months(
-    a: Date,
-    b: Date,
-    start: Date,
-    end: Date,
-    months: i64,
-) -> Option<f64> {
-    if a == b {
-        return Some(0.0);
-    }
-    if end <= start || end <= a || months <= 0 {
-        return None;
-    }
-    if b <= end {
-        if a >= start {
-            return Some(part(a, b, start, end, months));
-        }
-        let tail = if b > start {
-            part(start, b, start, end, months)
-        } else {
-            0.0
-        };
-        return Some(before(a, b.min(start), start, months)? + tail);
-    }
-    if start > a {
-        return None;
-    }
-    if start == a {
-        let mut periods = (month_index(b) - month_index(start)) / months;
-        let mut last = shifted(start, periods * months)?;
-        if last > b {
-            periods -= 1;
-            last = shifted(start, periods * months)?;
-        }
-        let full = (periods * months) as f64 / 12.0;
-        if last == b {
-            return Some(full);
-        }
-        let next = shifted(start, (periods + 1) * months)?;
-        return Some(full + part(last, b, last, next, months));
-    }
-    let front = part(a, end, start, end, months);
-    let mut periods = (month_index(b) - month_index(end)) / months;
-    let mut last = shifted(end, periods * months)?;
+/// Forward quasi-coupons always roll from one anchor, including after a short month.
+pub(super) fn forward(anchor: Date, b: Date, months: i64, front: f64) -> Option<f64> {
+    let mut periods = (b.month_index() - anchor.month_index()) / months;
+    let mut last = anchor.shift_months(periods * months, false).ok()?;
     if last > b {
         periods -= 1;
-        last = shifted(end, periods * months)?;
+        last = anchor.shift_months(periods * months, false).ok()?;
     }
     let full = front + (periods * months) as f64 / 12.0;
     if last == b {
         return Some(full);
     }
-    let next = shifted(end, (periods + 1) * months)?;
-    Some(full + part(last, b, last, next, months))
+    let next = anchor.shift_months((periods + 1) * months, false).ok()?;
+    Some(full + part(last, b, last, next, inferred_months(last, next)))
 }
 
 fn calculate(a: Date, b: Date, mut start: Date, mut end: Date) -> Option<f64> {
@@ -139,7 +86,7 @@ fn calculate(a: Date, b: Date, mut start: Date, mut end: Date) -> Option<f64> {
     let mut months = inferred_months(start, end);
     if months == 0 {
         start = a;
-        end = shifted(start, 12)?;
+        end = start.shift_months(12, false).ok()?;
         months = 12;
     }
     if b <= end {
@@ -156,18 +103,5 @@ fn calculate(a: Date, b: Date, mut start: Date, mut end: Date) -> Option<f64> {
     if start > a {
         return None;
     }
-    let front = part(a, end, start, end, months);
-    // Anchor every forward quasi-coupon at the original reference end.
-    let mut periods = (month_index(b) - month_index(end)) / months;
-    let mut last = shifted(end, periods * months)?;
-    if last > b {
-        periods -= 1;
-        last = shifted(end, periods * months)?;
-    }
-    let full = front + (periods * months) as f64 / 12.0;
-    if last == b {
-        return Some(full);
-    }
-    let next = shifted(end, (periods + 1) * months)?;
-    Some(full + part(last, b, last, next, inferred_months(last, next)))
+    forward(end, b, months, part(a, end, start, end, months))
 }

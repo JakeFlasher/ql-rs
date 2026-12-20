@@ -459,3 +459,126 @@ fn a_representable_compounding_endpoint_is_not_a_missing_repo_root() {
         }
     }
 }
+
+#[test]
+fn projected_bond_forward_tape_rollback_on_err_zero_leak() {
+    use ql_ad::TapeScope;
+
+    let guard = TapeScope::guard();
+    let f = Forward::try_new(d(10), d(375), Some(d(375))).unwrap();
+    let dc = DayCounter::Act365Fixed;
+    let r_tv = TapeScope::with_active(|t| t.input(0.03));
+    let curve = FlatForwardCurve::new(d(0), r_tv);
+    let spot_px = TapeScope::with_active(|t| t.input(100.0));
+    let strike_px = TapeScope::with_active(|t| t.input(101.0));
+    let cpn_tv = TapeScope::with_active(|t| t.input(2.5));
+
+    // 1. price_multi_curve & price_from_spot_quote fail on UnsupportedRealQuote after spot/marks ops.
+    let mut s = asset(vec![
+        (coupon(180, None), Some(cpn_tv * 1.0)),
+        (
+            principal(500, 140.),
+            Some(TapeScope::with_active(|t| t.input(140.0))),
+        ),
+    ]);
+    s.real = false;
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        f.price_multi_curve(
+            &mut s,
+            BondForwardSide::Long,
+            Q::Real(Clean(strike_px)),
+            &curve,
+            &dc,
+            &curve,
+            &dc,
+            &curve,
+            &dc,
+            None,
+        ),
+        Err(PError::UnsupportedRealQuote)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    assert!(matches!(
+        f.price_from_spot_quote(
+            &mut s,
+            BondForwardSide::Long,
+            Q::Real(Clean(strike_px)),
+            Q::Nominal(Dirty(spot_px)),
+            &curve,
+            &dc,
+            &curve,
+            &dc,
+            None,
+        ),
+        Err(PError::UnsupportedRealQuote)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 2. implied_repo_rate & implied_yield_with_income fail after recording invoice/pv ops.
+    let mut s_repo_empty = asset(vec![]);
+    let tiny_fwd = TapeScope::with_active(|t| t.input(100.0 * 2_f64.powi(-300)));
+    let conv = Compounding::Compounded(ql_time::Frequency::Semiannual);
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        f.implied_repo_rate(
+            &mut s_repo_empty,
+            Q::Nominal(Dirty(spot_px)),
+            Q::BookedCash(tiny_fwd),
+            dc.clone(),
+            conv,
+        ),
+        Err(PError::Forward(Error::NoImpliedRepoRate))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    assert!(matches!(
+        f.implied_yield_with_income(
+            &mut s_repo_empty,
+            Q::Nominal(Dirty(spot_px)),
+            Q::BookedCash(tiny_fwd),
+            &curve,
+            &dc,
+            dc.clone(),
+            conv,
+        ),
+        Err(PError::Forward(Error::NoImpliedRepoRate))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let huge_cpn = TapeScope::with_active(|t| t.input(250.0));
+    let neg_cpn = TapeScope::with_active(|t| t.input(-1.0));
+    let mut s_neg_cpn = asset(vec![(coupon(180, None), Some(neg_cpn))]);
+    let mut s_huge_cpn = asset(vec![(coupon(180, None), Some(huge_cpn))]);
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        f.implied_repo_rate(
+            &mut s_neg_cpn,
+            Q::Nominal(Dirty(spot_px)),
+            Q::Nominal(Dirty(strike_px)),
+            dc.clone(),
+            conv,
+        ),
+        Err(PError::Forward(Error::InvalidRepoTarget))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    assert!(matches!(
+        f.implied_yield_with_income(
+            &mut s_huge_cpn,
+            Q::Nominal(Dirty(spot_px)),
+            Q::Nominal(Dirty(strike_px)),
+            &curve,
+            &dc,
+            dc.clone(),
+            conv,
+        ),
+        Err(PError::Forward(Error::InvalidRepoTarget))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}

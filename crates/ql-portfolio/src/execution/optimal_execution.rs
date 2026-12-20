@@ -1,7 +1,7 @@
 //! Optimal execution schedules, dark-lit routing, predatory trading, and dynamic portfolio execution models.
 
 use crate::allocation::AllocationError;
-use ql_ad::Real;
+use ql_ad::{Real, ScaledJetCoeff, TapeScope};
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CarteaJaimungalAlphaExecutionSpec<T: Real = f64> {
@@ -317,24 +317,46 @@ pub struct MultiAssetExecutionReport<T: Real> {
 pub fn try_multi_asset_almgren_chriss_execution<T: Real>(
     s: &MultiAssetAlmgrenChrissSpec<T>,
 ) -> Result<MultiAssetExecutionReport<T>, AllocationError> {
+    TapeScope::rollback_on_err(|| try_multi_asset_almgren_chriss_execution_inner(s))
+}
+
+fn try_multi_asset_almgren_chriss_execution_inner<T: Real>(
+    s: &MultiAssetAlmgrenChrissSpec<T>,
+) -> Result<MultiAssetExecutionReport<T>, AllocationError> {
     let d = s.initial_inventory.len();
+    let n = s.num_steps;
+    let valid_matrix = |m: &[Vec<T>]| {
+        m.len() == d
+            && m.iter()
+                .all(|row| row.len() == d && row.iter().all(|x| x.all_lanes_finite()))
+    };
     if d == 0
-        || s.num_steps == 0
-        || !s.horizon.val().is_finite()
+        || n == 0
+        || s.initial_inventory.iter().any(|x| !x.all_lanes_finite())
+        || !s.horizon.all_lanes_finite()
         || s.horizon.val() <= 0.0
-        || s.covariance.len() != d
-        || s.temporary_impact.len() != d
-        || s.permanent_impact.len() != d
-        || s.covariance.iter().any(|r| r.len() != d)
-        || s.temporary_impact.iter().any(|r| r.len() != d)
-        || s.permanent_impact.iter().any(|r| r.len() != d)
-        || !s.risk_aversion.val().is_finite()
+        || !valid_matrix(&s.covariance)
+        || !valid_matrix(&s.temporary_impact)
+        || !valid_matrix(&s.permanent_impact)
+        || !s.risk_aversion.all_lanes_finite()
         || s.risk_aversion.val() < 0.0
     {
         return Err(AllocationError::InvalidDimensions);
     }
-    let n = s.num_steps;
+    // The dense solve has m unknowns and an augmented column. Check its size before allocating schedules.
+    let rows = n.checked_add(1).ok_or(AllocationError::InvalidDimensions)?;
+    let m = (n - 1)
+        .checked_mul(d)
+        .ok_or(AllocationError::InvalidDimensions)?;
+    let cells = m
+        .checked_mul(m)
+        .and_then(|v| v.checked_add(m))
+        .ok_or(AllocationError::InvalidDimensions)?;
+    std::alloc::Layout::array::<T>(cells).map_err(|_| AllocationError::InvalidDimensions)?;
     let dt = s.horizon / n as f64;
+    if !dt.all_lanes_finite() || dt.val() <= 0.0 {
+        return Err(AllocationError::InvalidDimensions);
+    }
 
     let mut h_tilde = vec![vec![T::zero(); d]; d];
     let mut g_sym = vec![vec![T::zero(); d]; d];
@@ -351,10 +373,9 @@ pub fn try_multi_asset_almgren_chriss_execution<T: Real>(
             return Err(AllocationError::InvalidDimensions);
         }
     }
-    let mut inv = vec![vec![T::zero(); d]; n + 1];
-    inv[0] = s.initial_inventory.clone();
+    let mut inv = vec![vec![T::zero(); d]; rows];
+    inv[0].copy_from_slice(&s.initial_inventory);
     if n > 1 {
-        let m = (n - 1) * d;
         let mut a = vec![vec![T::zero(); m]; m];
         let mut rhs = vec![T::zero(); m];
         for k in 0..(n - 1) {
@@ -378,10 +399,8 @@ pub fn try_multi_asset_almgren_chriss_execution<T: Real>(
             }
         }
         let sol = crate::allocation::solve_linear_generic(&a, &rhs)?;
-        for k in 1..n {
-            for i in 0..d {
-                inv[k][i] = sol[(k - 1) * d + i];
-            }
+        for (row, holdings) in inv[1..n].iter_mut().zip(sol.chunks_exact(d)) {
+            row.copy_from_slice(holdings);
         }
     }
     let mut trades = vec![vec![T::zero(); d]; n];
@@ -403,22 +422,38 @@ pub fn try_multi_asset_almgren_chriss_execution<T: Real>(
         }
     }
     let mut var = T::zero();
+    let mut terms = Vec::new();
     for row in inv.iter().take(n).skip(1) {
+        // Contract each holding-period quadratic form before rounding near a perfect hedge.
+        terms.clear();
         for i in 0..d {
             for j in 0..d {
-                var += s.covariance[i][j] * row[i] * row[j] * dt;
+                terms.push((
+                    ScaledJetCoeff::from_f64(1.),
+                    [s.covariance[i][j], row[i], row[j], dt],
+                ));
             }
         }
+        var += T::sum_products(&terms);
+    }
+    let utility = cost + s.risk_aversion * var;
+    if var.val() < 0.0
+        || !var.all_lanes_finite()
+        || !cost.all_lanes_finite()
+        || !utility.all_lanes_finite()
+    {
+        return Err(AllocationError::SingularCovariance);
     }
     Ok(MultiAssetExecutionReport {
-        times: (0..=n)
-            .map(|k| (dt * T::from_f64(k as f64)).val())
+        times: (0..n)
+            .map(|k| dt.val() * k as f64)
+            .chain([s.horizon.val()])
             .collect(),
         inventory_schedule: inv,
         trade_schedule: trades,
         expected_cost: cost,
         cost_variance: var,
-        mean_variance_utility: cost + s.risk_aversion * var,
+        mean_variance_utility: utility,
     })
 }
 

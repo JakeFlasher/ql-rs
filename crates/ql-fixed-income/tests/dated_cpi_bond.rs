@@ -259,3 +259,103 @@ fn preissue_settlement_and_leap_month_observations_are_contractual() {
             .is_err()
     );
 }
+
+#[test]
+fn dated_cpi_bond_and_principal_floor_tape_rollback_on_err_zero_leak() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_fixed_income::{CpiFloorLaw, CpiPrincipalFloorError};
+    use ql_vol::OptionletModel;
+
+    let guard = TapeScope::guard();
+    let b = bond(Linear, false, CpiBondPrincipal::Full);
+    let today = d(2024, 6, 4);
+    let h = history(today);
+    let settle = d(2024, 6, 6);
+    let z = TapeScope::with_active(|t| t.input(0.025));
+    let r = TapeScope::with_active(|t| t.input(0.037));
+    let disc = FlatForwardCurve::new(today, r);
+    let dates = CpiBondDates {
+        book: today,
+        settlement: settle,
+        include_book_date_cash: false,
+    };
+
+    // Fail on the 2nd distinct forecast month after the 1st coupon has recorded TapeVar ops.
+    let mut seen_price = 0usize;
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        b.price(today, &h, &disc, &Dc::Act365Fixed, dates, |m| {
+            seen_price += 1;
+            if seen_price >= 2 {
+                Err(E::InvalidValue)
+            } else {
+                level(z, m)
+            }
+        })
+        .is_err()
+    );
+    assert!(seen_price >= 2);
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // project_settlement fails mid-loop after earlier coupon records TapeVar ops.
+    let mut seen_proj = 0usize;
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        b.project_settlement(today, settle, &h, |m| {
+            seen_proj += 1;
+            if seen_proj >= 2 {
+                Err(E::InvalidValue)
+            } else {
+                level(z, m)
+            }
+        })
+        .is_err()
+    );
+    assert!(seen_proj >= 2);
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // price_at_nominal_yield fails on overflow/non-finite after recording discount ops.
+    let projected = b
+        .project_settlement(today, settle, &h, |m| level(z, m))
+        .unwrap();
+    let extreme_y = InterestRate::try_new(
+        TapeScope::with_active(|t| t.input(1e300)),
+        Dc::Act365Fixed,
+        Compounding::Continuous,
+    )
+    .unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(projected.price_at_nominal_yield(&extreme_y).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // principal_floor fails on positive-CPI put bound violation (unit > strike) after unit_price ops.
+    let mean = TapeScope::with_active(|t| t.input(0.01));
+    let vol = TapeScope::with_active(|t| t.input(5.0));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        b.principal_floor(today, &h, &disc, &Dc::Act365Fixed, dates, |_| {
+            Ok(CpiFloorLaw {
+                mean_ratio: mean,
+                total_std_dev: vol,
+                model: OptionletModel::Normal,
+            })
+        }),
+        Err(CpiPrincipalFloorError::InvalidValue)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // cashflow & index_ratio fail on negative forecasted CPI after recording ops.
+    let neg = TapeScope::with_active(|t| t.input(-10.0));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        b.index_ratio(d(2025, 6, 15), today, &h, |_| Ok::<TapeVar<f64>, E>(
+            neg * 1.0
+        ))
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}

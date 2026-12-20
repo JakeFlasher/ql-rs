@@ -4,8 +4,8 @@
 //!   and American exercise over dated swap schedules under constant [`HullWhite1F`] and
 //!   piecewise-parameter [`DatedGsrModel`] (`QuantLib::FdHullWhiteSwaptionEngine`).
 //! - [`FdG2SwaptionEngine`]: 2D Hundsdorfer–Verwer / Douglas / Craig–Sneyd ADI solver with
-//!   optional Rannacher implicit BiCGStab damping steps on 2D `FdmSimpleProcess1dMesher`,
-//!   supporting European and Bermudan dated swaptions under [`G2PlusPlus`]
+//!   optional implicit ADI damping on a 2D `FdmSimpleProcess1dMesher`,
+//!   supporting European, Bermudan, and American dated swaptions under [`G2PlusPlus`]
 //!   (`QuantLib::FdG2SwaptionEngine`).
 
 use crate::g2::decay_ratio;
@@ -27,7 +27,10 @@ use thiserror::Error;
 pub enum FdSwaptionError {
     #[error("invalid swaption exercise, swap schedule, model parameters, or FD grid settings")]
     InvalidTerms,
-    #[error("ParYield cash-settled swaptions are not priced with affine FD swaption engines")]
+    /// Retained for public API compatibility; ParYield cash-settled swaptions are supported.
+    #[error(
+        "ParYield settlement compatibility error (ParYield cash-settled swaptions are supported)"
+    )]
     UnsupportedParYieldSettlement,
     #[error("non-positive cash-settled IRR par-yield domain (1 + S / nu <= 0)")]
     InvalidIrrDomain,
@@ -216,18 +219,21 @@ fn par_yield_payoff<T: Real>(
     cash_model: CashAnnuityModel,
     fixed_annuity: T,
     float_leg: T,
-    active_fixed_fractions: &[f64],
+    active_fixed_irr_terms: &[(f64, f64)],
     df_settle_curve: T,
-    dt_gap: f64,
 ) -> Result<T, FdSwaptionError> {
-    if active_fixed_fractions.is_empty() {
+    if active_fixed_irr_terms.is_empty() {
         return Ok(T::zero());
     }
+    let df_settle = match cash_model {
+        CashAnnuityModel::DiscountCurve => df_settle_curve,
+        CashAnnuityModel::SwapRate => T::one(),
+    };
     if !fixed_annuity.all_lanes_finite()
         || !float_leg.all_lanes_finite()
-        || !df_settle_curve.all_lanes_finite()
+        || !df_settle.all_lanes_finite()
         || fixed_annuity.val() <= 0.0
-        || df_settle_curve.val() <= 0.0
+        || df_settle.val() <= 0.0
     {
         return Err(FdSwaptionError::Numerical);
     }
@@ -240,30 +246,19 @@ fn par_yield_payoff<T: Real>(
     if base.val() <= 0.0 {
         return Err(FdSwaptionError::InvalidIrrDomain);
     }
-    // Evaluate A_IRR(S) = sum_{k=1}^M N * tau_k * (1 + S / nu)^(-k) directly so S -> 0 is
-    // C^infinity smooth without any 0/0 removable singularity.
-    let inv_base = T::one() / base;
-    let mut disc = T::one();
+    // Evaluate A_IRR(S) = sum_{k=1}^M N * tau_k * (1 + S / nu)^(-nu * cum_dt_k) directly via
+    // `ln_1p` near S = 0 so S -> 0 is C^infinity smooth and matches `try_cashflows_npv_at_yield`.
+    let ln_base = if s_over_nu.val().abs() < 0.5 {
+        s_over_nu.ln_1p()
+    } else {
+        base.ln()
+    };
+    let neg_nu_ln_base = ln_base * (-fixed_frequency);
     let mut irr_annuity = T::zero();
-    for &tau in active_fixed_fractions {
-        disc *= inv_base;
+    for &(tau, cum_dt) in active_fixed_irr_terms {
+        let disc = (neg_nu_ln_base * cum_dt).exp();
         irr_annuity += disc * (notional * tau);
     }
-    let df_settle = match cash_model {
-        CashAnnuityModel::DiscountCurve => df_settle_curve,
-        CashAnnuityModel::SwapRate => {
-            if dt_gap <= 0.0 {
-                T::one()
-            } else {
-                let ln_base = if s_over_nu.val().abs() < 0.5 {
-                    s_over_nu.ln_1p()
-                } else {
-                    base.ln()
-                };
-                (ln_base * (-fixed_frequency * dt_gap)).exp()
-            }
-        }
-    };
     let rate_diff = if is_payer {
         s - fixed_rate
     } else {
@@ -278,11 +273,11 @@ fn par_yield_payoff<T: Real>(
 
 /// Pre-resolved swap cashflows for fast exact inner-value evaluation across PDE nodes.
 struct PrecomputedSwapSchedule<T: Real> {
+    settlement: DatedSwaptionSettlement,
     is_payer: bool,
     notional: f64,
     fixed_rate: T,
     gearing: T,
-    spread: T,
     fixed_clock: DayCounter,
     fixed_frequency: Option<f64>,
     fixed_coupons: Vec<PrecomputedFixedCoupon<T>>,
@@ -291,6 +286,9 @@ struct PrecomputedSwapSchedule<T: Real> {
 
 struct PrecomputedFixedCoupon<T: Real> {
     accrual_start: Date,
+    payment_date: Date,
+    reference_start: Date,
+    reference_end: Date,
     t_start: f64,
     t_pay: f64,
     fraction: f64,
@@ -301,15 +299,25 @@ struct PrecomputedFixedCoupon<T: Real> {
 struct PrecomputedFloatCoupon<T: Real> {
     accrual_start: Date,
     t_start: f64,
-    t_val: f64,
-    t_end: f64,
     t_pay: f64,
     accrual_fraction: f64,
+    df_d_pay: T,
+    known_rate: T,
+    forecast: Option<IborForecast<T>>,
+}
+
+struct ActiveCoupons {
+    fixed: Vec<usize>,
+    floating: Vec<usize>,
+    irr_terms: Vec<(f64, f64)>,
+}
+
+struct IborForecast<T: Real> {
+    t_val: f64,
+    t_end: f64,
     index_dcf: f64,
     df_f_val: T,
     df_f_end: T,
-    df_d_pay: T,
-    historical_fixing: Option<f64>,
 }
 
 impl<T: Real> PrecomputedSwapSchedule<T> {
@@ -321,6 +329,7 @@ impl<T: Real> PrecomputedSwapSchedule<T> {
         spread: T,
         settlement: DatedSwaptionSettlement,
         origin: Date,
+        first_effective: Date,
         model_clock: &DayCounter,
         market: &IndexMarket<'_, F>,
         discount: &D,
@@ -345,75 +354,76 @@ impl<T: Real> PrecomputedSwapSchedule<T> {
 
         let mut fixed_coupons = Vec::with_capacity(swap.fixed_leg().len());
         for f in swap.fixed_leg() {
-            if f.payment_date > origin {
-                let (ts, df_d_start) = if f.accrual_start >= origin {
-                    (mtime(f.accrual_start)?, disc_d.at(f.accrual_start)?)
-                } else {
-                    (-1.0, T::one())
-                };
-                let tp = mtime(f.payment_date)?;
+            if f.accrual_start >= first_effective && f.payment_date > first_effective {
                 fixed_coupons.push(PrecomputedFixedCoupon {
                     accrual_start: f.accrual_start,
-                    t_start: ts,
-                    t_pay: tp,
+                    payment_date: f.payment_date,
+                    reference_start: f.reference_start,
+                    reference_end: f.reference_end,
+                    t_start: mtime(f.accrual_start)?,
+                    t_pay: mtime(f.payment_date)?,
                     fraction: f.fraction,
-                    df_d_start,
+                    df_d_start: disc_d.at(f.accrual_start)?,
                     df_d_pay: disc_d.at(f.payment_date)?,
                 });
             }
         }
 
+        let needs_index = gearing.val() != 0.0 || gearing.has_nonzero_derivative_lanes();
         let mut float_coupons = Vec::with_capacity(swap.floating_leg().len());
         for c in swap.floating_leg() {
-            if c.payment_date() <= origin {
+            // A payment lag cannot make a pre-exercise accrual part of the swap tail.
+            if c.accrual_start() < first_effective || c.payment_date() <= first_effective {
                 continue;
             }
-            let hist = c.index().historical_fixing(
+            let mut known_rate = spread;
+            let forecast = if !needs_index {
+                None
+            } else if let Some(h) = c.index().historical_fixing(
                 c.fixing_date(),
                 market.as_of,
                 market.policy,
                 market.history,
-            )?;
-            let ts = if c.accrual_start() >= origin {
-                mtime(c.accrual_start())?
+            )? {
+                known_rate = gearing * h + spread;
+                None
             } else {
-                -1.0
+                let s = c.fixing_value_date();
+                let e = c.fixing_end_date();
+                let index_dcf = c.index().day_counter().year_fraction(s, e, None, None);
+                if !index_dcf.is_finite() || index_dcf <= 0.0 {
+                    return Err(FdSwaptionError::InvalidTerms);
+                }
+                let (t_val, df_f_val) = if s >= origin {
+                    (mtime(s)?, disc_f.at(s)?)
+                } else {
+                    (0.0, T::one())
+                };
+                Some(IborForecast {
+                    t_val,
+                    t_end: mtime(e)?,
+                    index_dcf,
+                    df_f_val,
+                    df_f_end: disc_f.at(e)?,
+                })
             };
-            let s = c.fixing_value_date();
-            let e = c.fixing_end_date();
-            let p = c.payment_date();
-            let index_dcf = c.index().day_counter().year_fraction(s, e, None, None);
-            if !index_dcf.is_finite() || index_dcf <= 0.0 {
-                return Err(FdSwaptionError::InvalidTerms);
-            }
-            let (t_val, df_f_val) = if s >= origin {
-                (mtime(s)?, disc_f.at(s)?)
-            } else {
-                (0.0, T::one())
-            };
-            let t_end = mtime(e)?;
-            let t_pay = mtime(p)?;
             float_coupons.push(PrecomputedFloatCoupon {
                 accrual_start: c.accrual_start(),
-                t_start: ts,
-                t_val,
-                t_end,
-                t_pay,
+                t_start: mtime(c.accrual_start())?,
+                t_pay: mtime(c.payment_date())?,
                 accrual_fraction: c.accrual_fraction(),
-                index_dcf,
-                df_f_val,
-                df_f_end: disc_f.at(e)?,
-                df_d_pay: disc_d.at(p)?,
-                historical_fixing: hist,
+                df_d_pay: disc_d.at(c.payment_date())?,
+                known_rate,
+                forecast,
             });
         }
 
         Ok(Self {
+            settlement,
             is_payer: swap.side() == SwapType::Payer,
             notional: swap.notional(),
             fixed_rate,
             gearing,
-            spread,
             fixed_clock: swap.fixed_clock().clone(),
             fixed_frequency,
             fixed_coupons,
@@ -421,7 +431,12 @@ impl<T: Real> PrecomputedSwapSchedule<T> {
         })
     }
 
-    fn active_indices(&self, t: f64, effective_date: Option<Date>) -> (Vec<usize>, Vec<usize>) {
+    fn active_coupons(
+        &self,
+        t: f64,
+        notice_date: Option<Date>,
+        effective_date: Option<Date>,
+    ) -> Result<ActiveCoupons, FdSwaptionError> {
         let mut active_fixed = Vec::with_capacity(self.fixed_coupons.len());
         for (idx, f) in self.fixed_coupons.iter().enumerate() {
             let active = match effective_date {
@@ -442,68 +457,115 @@ impl<T: Real> PrecomputedSwapSchedule<T> {
                 active_float.push(idx);
             }
         }
-        (active_fixed, active_float)
+        let irr_terms = match self.settlement {
+            DatedSwaptionSettlement::ParYield(cash_model) => {
+                self.active_fixed_irr_terms(t, notice_date, cash_model, &active_fixed)?
+            }
+            _ => Vec::new(),
+        };
+        Ok(ActiveCoupons {
+            fixed: active_fixed,
+            floating: active_float,
+            irr_terms,
+        })
     }
 
-    fn settlement_gap(
+    /// Precompute `(accrual_fraction, cumulative_step_time)` for each active fixed coupon,
+    /// matching `try_cashflows_npv_at_yield` from `first_start` (`DiscountCurve`) or
+    /// `notice_date` (`SwapRate`).
+    fn active_fixed_irr_terms(
         &self,
         t: f64,
         notice_date: Option<Date>,
-        first_fixed: &PrecomputedFixedCoupon<T>,
-    ) -> f64 {
-        if first_fixed.t_start <= t + 1e-12 {
-            return 0.0;
+        cash_model: CashAnnuityModel,
+        active_fixed: &[usize],
+    ) -> Result<Vec<(f64, f64)>, FdSwaptionError> {
+        if active_fixed.is_empty() {
+            return Ok(Vec::new());
         }
-        match notice_date {
-            Some(d) if first_fixed.accrual_start > d => self
-                .fixed_clock
-                .year_fraction(d, first_fixed.accrual_start, None, None)
-                .max(0.0),
-            _ => (first_fixed.t_start - t).max(0.0),
+        let first = &self.fixed_coupons[active_fixed[0]];
+        let (mut last, mut cum_t) = match (cash_model, notice_date) {
+            (CashAnnuityModel::SwapRate, Some(d)) => (d, 0.0),
+            (CashAnnuityModel::SwapRate, None) => (
+                first.accrual_start,
+                if first.t_start > t + 1e-12 {
+                    first.t_start - t
+                } else {
+                    0.0
+                },
+            ),
+            (CashAnnuityModel::DiscountCurve, _) => (first.accrual_start, 0.0),
+        };
+        let mut terms = Vec::with_capacity(active_fixed.len());
+        for &idx in active_fixed {
+            let f = &self.fixed_coupons[idx];
+            let pay = f.payment_date;
+            if pay < last {
+                return Err(FdSwaptionError::InvalidTerms);
+            }
+            let dt = if pay == last {
+                0.0
+            } else {
+                let frac = |from, to| {
+                    self.fixed_clock.year_fraction(
+                        from,
+                        to,
+                        Some(f.reference_start),
+                        Some(f.reference_end),
+                    )
+                };
+                if last != f.accrual_start {
+                    frac(f.accrual_start, pay) - frac(f.accrual_start, last)
+                } else {
+                    frac(last, pay)
+                }
+            };
+            if !dt.is_finite() || dt < 0.0 {
+                return Err(FdSwaptionError::InvalidClock);
+            }
+            cum_t += dt;
+            terms.push((f.fraction, cum_t));
+            last = pay;
         }
+        Ok(terms)
     }
 
-    /// Evaluate the exercise value at `(t, notice_date, effective_date)` given pre-filtered
-    /// active coupon indices and affine bond evaluators `(t_mat, p0_mat) -> P(t, t_mat)`.
-    #[allow(clippy::too_many_arguments)]
+    /// Evaluate the exercise value at `t` given pre-filtered active coupon indices and affine
+    /// bond evaluators `(t_mat, p0_mat) -> P(t, t_mat)`.
     #[inline]
     fn inner_value_with_active(
         &self,
         t: f64,
-        notice_date: Option<Date>,
-        settlement: DatedSwaptionSettlement,
-        active_fixed: &[usize],
-        active_float: &[usize],
-        active_fixed_fractions: &[f64],
+        active: &ActiveCoupons,
         mut zb_discount: impl FnMut(f64, T) -> T,
         mut zb_forward: impl FnMut(f64, T) -> T,
     ) -> Result<T, FdSwaptionError> {
         let mut fixed_annuity = T::zero();
-        for &idx in active_fixed {
+        for &idx in &active.fixed {
             let f = &self.fixed_coupons[idx];
             fixed_annuity += zb_discount(f.t_pay, f.df_d_pay) * (self.notional * f.fraction);
         }
 
         let mut float_leg = T::zero();
-        for &idx in active_float {
+        for &idx in &active.floating {
             let c = &self.float_coupons[idx];
-            let rate = if let Some(h) = c.historical_fixing {
-                self.gearing * h + self.spread
-            } else {
-                let ps = if c.t_val <= t {
+            let rate = if let Some(reset) = &c.forecast {
+                let ps = if reset.t_val <= t {
                     T::one()
                 } else {
-                    zb_forward(c.t_val, c.df_f_val)
+                    zb_forward(reset.t_val, reset.df_f_val)
                 };
-                let pe = zb_forward(c.t_end, c.df_f_end);
-                let ibor = (ps / pe - T::one()) / c.index_dcf;
-                self.gearing * ibor + self.spread
+                let pe = zb_forward(reset.t_end, reset.df_f_end);
+                let ibor = (ps / pe - T::one()) / reset.index_dcf;
+                self.gearing * ibor + c.known_rate
+            } else {
+                c.known_rate
             };
             float_leg +=
                 rate * (self.notional * c.accrual_fraction) * zb_discount(c.t_pay, c.df_d_pay);
         }
 
-        match settlement {
+        match self.settlement {
             DatedSwaptionSettlement::Physical
             | DatedSwaptionSettlement::CollateralizedCashPrice => {
                 let fixed_leg = self.fixed_rate * fixed_annuity;
@@ -519,16 +581,16 @@ impl<T: Real> PrecomputedSwapSchedule<T> {
                 Ok(iv)
             }
             DatedSwaptionSettlement::ParYield(cash_model) => {
-                let Some(&first_idx) = active_fixed.first() else {
+                let Some(&first_idx) = active.fixed.first() else {
                     return Ok(T::zero());
                 };
                 let first = &self.fixed_coupons[first_idx];
-                let df_settle_curve = if first.t_start <= t + 1e-12 {
-                    T::one()
-                } else {
-                    zb_discount(first.t_start, first.df_d_start)
+                let df_settle_curve = match cash_model {
+                    CashAnnuityModel::DiscountCurve if first.t_start > t + 1e-12 => {
+                        zb_discount(first.t_start, first.df_d_start)
+                    }
+                    _ => T::one(),
                 };
-                let dt_gap = self.settlement_gap(t, notice_date, first);
                 let nu = self.fixed_frequency.ok_or(FdSwaptionError::InvalidTerms)?;
                 par_yield_payoff(
                     self.is_payer,
@@ -538,55 +600,49 @@ impl<T: Real> PrecomputedSwapSchedule<T> {
                     cash_model,
                     fixed_annuity,
                     float_leg,
-                    active_fixed_fractions,
+                    &active.irr_terms,
                     df_settle_curve,
-                    dt_gap,
                 )
             }
         }
     }
 
-    /// Evaluate the exercise value at `(t, notice_date, effective_date)` given affine bond
-    /// evaluators `(t_mat, p0_mat) -> P(t, t_mat)` on the discounting and forwarding curves.
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
     fn inner_value(
         &self,
         t: f64,
-        notice_date: Option<Date>,
-        effective_date: Option<Date>,
-        settlement: DatedSwaptionSettlement,
+        notice: Date,
+        effective: Date,
         zb_discount: impl FnMut(f64, T) -> T,
         zb_forward: impl FnMut(f64, T) -> T,
     ) -> Result<T, FdSwaptionError> {
-        let (active_fixed, active_float) = self.active_indices(t, effective_date);
-        let active_fixed_fractions: Vec<f64> = active_fixed
-            .iter()
-            .map(|&idx| self.fixed_coupons[idx].fraction)
-            .collect();
-        self.inner_value_with_active(
-            t,
-            notice_date,
-            settlement,
-            &active_fixed,
-            &active_float,
-            &active_fixed_fractions,
-            zb_discount,
-            zb_forward,
-        )
+        let active = self.active_coupons(t, Some(notice), Some(effective))?;
+        self.inner_value_with_active(t, &active, zb_discount, zb_forward)
     }
+}
+
+fn exercise_discount<T: Real, C: YieldTermStructure<T> + ?Sized>(
+    curve: &C,
+    dated: &CashflowDiscount<'_, T, C>,
+    t: f64,
+    notice: Option<Date>,
+) -> Result<T, FdSwaptionError> {
+    Ok(match notice {
+        Some(d) => dated.at(d)?,
+        None if t <= 0.0 => T::one(),
+        None => curve.discount_factor(t),
+    })
 }
 
 /// Execute QuantLib `FiniteDifferenceModel::rollbackImpl` over `[to, from]` with exact
 /// stopping-time sub-stepping.
-fn rollback_stopping_times<S>(
+fn rollback_stopping_times<T: Real>(
     steps: usize,
     from: f64,
     to: f64,
     stopping_times: &[f64],
-    state: &mut S,
-    mut step_fn: impl FnMut(&mut S, f64, f64) -> Result<(), FdSwaptionError>,
-    mut apply_condition: impl FnMut(&mut S, f64) -> Result<(), FdSwaptionError>,
+    state: &mut [T],
+    mut step_fn: impl FnMut(&mut [T], f64, f64) -> Result<(), FdSwaptionError>,
+    mut apply_condition: impl FnMut(&mut [T], f64) -> Result<(), FdSwaptionError>,
 ) -> Result<(), FdSwaptionError> {
     if steps == 0 || from <= to {
         return Ok(());
@@ -612,16 +668,9 @@ fn rollback_stopping_times<S>(
                 step_fn(state, now, now - st)?;
                 apply_condition(state, st)?;
                 now = st;
-            } else if (st - next).abs() <= 1e-13 && next < now {
-                // Exact hit at `next` handled at end of step
             }
         }
-        if hit {
-            if now > next + 1e-14 {
-                step_fn(state, now, now - next)?;
-                apply_condition(state, next)?;
-            }
-        } else {
+        if !hit || now > next + 1e-14 {
             step_fn(state, now, now - next)?;
             apply_condition(state, next)?;
         }
@@ -978,11 +1027,10 @@ impl FdHullWhiteSwaptionEngine {
             {
                 return Err(FdSwaptionError::InvalidTerms);
             }
-            let (theta, _mu, _) = self.scheme.theta_and_mu()?;
+            let (theta, _, _) = self.scheme.theta_and_mu()?;
 
-            // Resolve exercise dates and maturity
-            let (maturity, stopping_times, bermudan_map, american_start) =
-                resolve_internal_exercise(exercise, origin, model_clock)?;
+            let exercise = resolve_internal_exercise(exercise, origin, model_clock)?;
+            let (maturity, term_notice, term_eff) = exercise.terminal;
 
             let disc_d = CashflowDiscount::new(discount, discount_clock, origin)?;
             let disc_f = CashflowDiscount::new(market.forward, market.curve_clock, origin)?;
@@ -993,63 +1041,17 @@ impl FdHullWhiteSwaptionEngine {
                 spread,
                 settlement,
                 origin,
+                exercise.dates[0].2,
                 model_clock,
                 market,
                 discount,
                 discount_clock,
             )?;
 
-            if maturity == 0.0 {
-                let (_, d_notice, d_eff) = bermudan_map
-                    .last()
-                    .copied()
-                    .unwrap_or((0.0, origin, origin));
-                return sched.inner_value(
-                    0.0,
-                    Some(d_notice),
-                    Some(d_eff),
-                    settlement,
-                    |_tp, df0| df0,
-                    |_tp, df0| df0,
-                );
-            }
-
-            // Exact zero-volatility deterministic limit for European and Bermudan exercise.
-            if model.is_deterministic()
-                && !model.has_zero_vol_with_nonzero_derivatives()
-                && american_start.is_none()
-            {
-                let mut best = T::zero();
-                for &(t_ex, d_notice, d_eff) in &bermudan_map {
-                    let p0_d_t = disc_d.at(d_notice)?;
-                    let p0_f_t = disc_f.at(d_notice)?;
-                    let iv = sched.inner_value(
-                        t_ex,
-                        Some(d_notice),
-                        Some(d_eff),
-                        settlement,
-                        |tp, df0| {
-                            if tp <= t_ex + 1e-12 {
-                                T::one()
-                            } else {
-                                df0 / p0_d_t
-                            }
-                        },
-                        |tp, df0| {
-                            if tp <= t_ex + 1e-12 {
-                                T::one()
-                            } else {
-                                df0 / p0_f_t
-                            }
-                        },
-                    )?;
-                    let pv = p0_d_t * iv;
-                    if !pv.all_lanes_finite() {
-                        return Err(FdSwaptionError::Numerical);
-                    }
-                    best = best.max_val(pv);
-                }
-                return Ok(best);
+            let deterministic =
+                model.is_deterministic() && !model.has_zero_vol_with_nonzero_derivatives();
+            if let Some(price) = exercise.exact_value(&sched, &disc_d, &disc_f, deterministic)? {
+                return Ok(price);
             }
 
             let sd_mat = model.state_variance(maturity).val().max(0.0).sqrt();
@@ -1060,32 +1062,16 @@ impl FdHullWhiteSwaptionEngine {
                                     notice_date: Option<Date>,
                                     effective_date: Option<Date>|
              -> Result<Vec<T>, FdSwaptionError> {
-                let p0_d_t = match notice_date {
-                    Some(d) => disc_d.at(d)?,
-                    None if t <= 0.0 => T::one(),
-                    None => discount.discount_factor(t),
-                };
-                let p0_f_t = match notice_date {
-                    Some(d) => disc_f.at(d)?,
-                    None if t <= 0.0 => T::one(),
-                    None => market.forward.discount_factor(t),
-                };
+                let p0_d_t = exercise_discount(discount, &disc_d, t, notice_date)?;
+                let p0_f_t = exercise_discount(market.forward, &disc_f, t, notice_date)?;
                 let rn_shift = model.expectation_rn(0.0, T::zero(), t);
-                let (active_fixed, active_float) = sched.active_indices(t, effective_date);
-                let active_fixed_fractions: Vec<f64> = active_fixed
-                    .iter()
-                    .map(|&idx| sched.fixed_coupons[idx].fraction)
-                    .collect();
+                let active = sched.active_coupons(t, notice_date, effective_date)?;
                 let mut out = Vec::with_capacity(n);
                 for &x_ou in &mesher.locations {
                     let x_gsr = rn_shift + x_ou;
                     let iv = sched.inner_value_with_active(
                         t,
-                        notice_date,
-                        settlement,
-                        &active_fixed,
-                        &active_float,
-                        &active_fixed_fractions,
+                        &active,
                         |tp, df0| model.zerobond(p0_d_t, df0, t, tp, x_gsr),
                         |tp, df0| model.zerobond(p0_f_t, df0, t, tp, x_gsr),
                     )?;
@@ -1094,11 +1080,7 @@ impl FdHullWhiteSwaptionEngine {
                 Ok(out)
             };
 
-            let (term_notice, term_eff) = bermudan_map
-                .last()
-                .map(|&(_, dn, de)| (Some(dn), Some(de)))
-                .unwrap_or((None, None));
-            let mut rhs = eval_inner_slice(maturity, term_notice, term_eff)?;
+            let mut rhs = eval_inner_slice(maturity, Some(term_notice), Some(term_eff))?;
 
             // Build operator action & tridiagonal solver for [t1, t2]
             let mut lo_buf = vec![T::zero(); n - 1];
@@ -1108,8 +1090,9 @@ impl FdHullWhiteSwaptionEngine {
             let mut out_buf = vec![T::zero(); n];
             let mut scratch = vec![T::zero(); n];
 
-            let mut do_1d_step =
-                |u: &mut Vec<T>, t_now: f64, dt: f64, th: f64| -> Result<(), FdSwaptionError> {
+            let do_1d_step =
+                |u: &mut [T], t_now: f64, dt: f64, implicit: bool| -> Result<(), FdSwaptionError> {
+                    let th = if implicit { 1.0 } else { theta };
                     if dt <= 0.0 {
                         return Ok(());
                     }
@@ -1170,78 +1153,14 @@ impl FdHullWhiteSwaptionEngine {
                     Ok(())
                 };
 
-            let apply_step_cond = |u: &mut Vec<T>, t: f64| -> Result<(), FdSwaptionError> {
-                if let Some(t_am) = american_start {
-                    if t + 1e-12 >= t_am {
-                        let exact = bermudan_map
-                            .iter()
-                            .find(|&&(tk, _, _)| (tk - t).abs() <= 1e-11)
-                            .map(|&(_, dn, de)| (dn, de));
-                        let (dn, de) = match exact {
-                            Some((n, e)) => (Some(n), Some(e)),
-                            None => (None, None),
-                        };
-                        let iv = eval_inner_slice(t, dn, de)?;
-                        for (val, ex) in u.iter_mut().zip(iv) {
-                            *val = val.max_val(ex);
-                        }
-                    }
-                } else if let Some(&(_, dn, de)) = bermudan_map
-                    .iter()
-                    .find(|&&(tk, _, _)| (tk - t).abs() <= 1e-11)
-                {
-                    let iv = eval_inner_slice(t, Some(dn), Some(de))?;
-                    for (val, ex) in u.iter_mut().zip(iv) {
-                        *val = val.max_val(ex);
-                    }
-                }
-                Ok(())
-            };
-
-            let all_steps = self.t_grid + self.damping_steps;
-            let damping_to =
-                maturity - (maturity * (self.damping_steps as f64)) / (all_steps as f64);
-
-            if self.damping_steps > 0 && !matches!(self.scheme, FdSwaptionScheme::ImplicitEuler) {
-                rollback_stopping_times(
-                    self.damping_steps,
-                    maturity,
-                    damping_to,
-                    &stopping_times,
-                    &mut rhs,
-                    |u, now, dt| do_1d_step(u, now, dt, 1.0),
-                    &apply_step_cond,
-                )?;
-                rollback_stopping_times(
-                    self.t_grid,
-                    damping_to,
-                    0.0,
-                    &stopping_times,
-                    &mut rhs,
-                    |u, now, dt| do_1d_step(u, now, dt, theta),
-                    &apply_step_cond,
-                )?;
-            } else {
-                let th_eff = if matches!(self.scheme, FdSwaptionScheme::ImplicitEuler) {
-                    1.0
-                } else {
-                    theta
-                };
-                let n_st = if matches!(self.scheme, FdSwaptionScheme::ImplicitEuler) {
-                    all_steps
-                } else {
-                    self.t_grid
-                };
-                rollback_stopping_times(
-                    n_st,
-                    maturity,
-                    0.0,
-                    &stopping_times,
-                    &mut rhs,
-                    |u, now, dt| do_1d_step(u, now, dt, th_eff),
-                    &apply_step_cond,
-                )?;
-            }
+            exercise.rollback(
+                self.t_grid,
+                self.damping_steps,
+                self.scheme,
+                &mut rhs,
+                do_1d_step,
+                eval_inner_slice,
+            )?;
 
             let spline = NaturalCubicSpline::try_new(mesher.locations, rhs)
                 .map_err(|_| FdSwaptionError::Numerical)?;
@@ -1727,8 +1646,8 @@ impl FdG2SwaptionEngine {
                 return Err(FdSwaptionError::InvalidTerms);
             }
             let (theta, mu, is_hv) = self.scheme.theta_and_mu()?;
-            let (maturity, stopping_times, bermudan_map, american_start) =
-                resolve_internal_exercise(exercise, origin, model_clock)?;
+            let exercise = resolve_internal_exercise(exercise, origin, model_clock)?;
+            let (maturity, term_notice, term_eff) = exercise.terminal;
 
             let disc_d = CashflowDiscount::new(discount, discount_clock, origin)?;
             let disc_f = CashflowDiscount::new(market.forward, market.curve_clock, origin)?;
@@ -1739,64 +1658,19 @@ impl FdG2SwaptionEngine {
                 spread,
                 settlement,
                 origin,
+                exercise.dates[0].2,
                 model_clock,
                 market,
                 discount,
                 discount_clock,
             )?;
 
-            if maturity == 0.0 {
-                let (_, d_notice, d_eff) = bermudan_map
-                    .last()
-                    .copied()
-                    .unwrap_or((0.0, origin, origin));
-                return sched.inner_value(
-                    0.0,
-                    Some(d_notice),
-                    Some(d_eff),
-                    settlement,
-                    |_tp, df0| df0,
-                    |_tp, df0| df0,
-                );
-            }
-
-            // Exact zero-volatility deterministic limit for European and Bermudan exercise.
-            let is_deterministic = model.sigma.val() == 0.0
+            let deterministic = model.sigma.val() == 0.0
                 && model.eta.val() == 0.0
                 && !model.sigma.has_nonzero_derivative_lanes()
                 && !model.eta.has_nonzero_derivative_lanes();
-            if is_deterministic && american_start.is_none() {
-                let mut best = T::zero();
-                for &(t_ex, d_notice, d_eff) in &bermudan_map {
-                    let p0_d_t = disc_d.at(d_notice)?;
-                    let p0_f_t = disc_f.at(d_notice)?;
-                    let iv = sched.inner_value(
-                        t_ex,
-                        Some(d_notice),
-                        Some(d_eff),
-                        settlement,
-                        |tp, df0| {
-                            if tp <= t_ex + 1e-12 {
-                                T::one()
-                            } else {
-                                df0 / p0_d_t
-                            }
-                        },
-                        |tp, df0| {
-                            if tp <= t_ex + 1e-12 {
-                                T::one()
-                            } else {
-                                df0 / p0_f_t
-                            }
-                        },
-                    )?;
-                    let pv = p0_d_t * iv;
-                    if !pv.all_lanes_finite() {
-                        return Err(FdSwaptionError::Numerical);
-                    }
-                    best = best.max_val(pv);
-                }
-                return Ok(best);
+            if let Some(price) = exercise.exact_value(&sched, &disc_d, &disc_f, deterministic)? {
+                return Ok(price);
             }
 
             let sd_x =
@@ -1813,22 +1687,14 @@ impl FdG2SwaptionEngine {
             // Under G2++, P_c(t, T; x, y) = (P_c(0, T) / P_c(0, t)) * exp(0.5*(V(T-t) - V(T) + V(t)) - B_a(T-t)x - B_b(T-t)y).
             // Factoring `A_ratio(t, T) * exp(-B_a x - B_b y)` keeps the inner-value sweep O(nx * ny * n_coupons)
             // without recomputing `v_fn` at every grid point.
-            let eval_inner_2d = |x_locs: &[f64],
-                                 y_locs: &[f64],
-                                 t: f64,
+            let x_locs = x_mesh.locations.clone();
+            let y_locs = y_mesh.locations.clone();
+            let eval_inner_2d = |t: f64,
                                  notice_date: Option<Date>,
                                  effective_date: Option<Date>|
              -> Result<Vec<T>, FdSwaptionError> {
-                let p0_d_t = match notice_date {
-                    Some(d) => disc_d.at(d)?,
-                    None if t <= 0.0 => T::one(),
-                    None => discount.discount_factor(t),
-                };
-                let p0_f_t = match notice_date {
-                    Some(d) => disc_f.at(d)?,
-                    None if t <= 0.0 => T::one(),
-                    None => market.forward.discount_factor(t),
-                };
+                let p0_d_t = exercise_discount(discount, &disc_d, t, notice_date)?;
+                let p0_f_t = exercise_discount(market.forward, &disc_f, t, notice_date)?;
                 let vt = model.v_fn(t);
                 // Cache (v_shift, ba, bb) for all unique horizons needed at `t`
                 let zb_coeff = |tp: f64| -> (T, T, T) {
@@ -1843,13 +1709,10 @@ impl FdG2SwaptionEngine {
                         G2PlusPlus::b_fn(model.b, tau),
                     )
                 };
-                let (active_fixed, active_float) = sched.active_indices(t, effective_date);
-                let active_fixed_fractions: Vec<f64> = active_fixed
-                    .iter()
-                    .map(|&idx| sched.fixed_coupons[idx].fraction)
-                    .collect();
+                let active = sched.active_coupons(t, notice_date, effective_date)?;
 
-                let fix_cache: Vec<_> = active_fixed
+                let fix_cache: Vec<_> = active
+                    .fixed
                     .iter()
                     .map(|&idx| {
                         let f = &sched.fixed_coupons[idx];
@@ -1857,34 +1720,37 @@ impl FdG2SwaptionEngine {
                         (f.fraction, f.df_d_pay / p0_d_t * ae, ba, bb)
                     })
                     .collect();
-                let flt_cache: Vec<_> = active_float
+                let flt_cache: Vec<_> = active
+                    .floating
                     .iter()
                     .map(|&idx| {
                         let c = &sched.float_coupons[idx];
-                        let (ae_s, ba_s, bb_s) = zb_coeff(c.t_val);
-                        let (ae_e, ba_e, bb_e) = zb_coeff(c.t_end);
+                        let forecast = c.forecast.as_ref().map(|reset| {
+                            let (ae_s, ba_s, bb_s) = zb_coeff(reset.t_val);
+                            let (ae_e, ba_e, bb_e) = zb_coeff(reset.t_end);
+                            (
+                                reset,
+                                (reset.df_f_val / p0_f_t * ae_s, ba_s, bb_s),
+                                (reset.df_f_end / p0_f_t * ae_e, ba_e, bb_e),
+                            )
+                        });
                         let (ae_p, ba_p, bb_p) = zb_coeff(c.t_pay);
-                        (
-                            c,
-                            (c.df_f_val / p0_f_t * ae_s, ba_s, bb_s),
-                            (c.df_f_end / p0_f_t * ae_e, ba_e, bb_e),
-                            (c.df_d_pay / p0_d_t * ae_p, ba_p, bb_p),
-                        )
+                        (c, forecast, (c.df_d_pay / p0_d_t * ae_p, ba_p, bb_p))
                     })
                     .collect();
 
-                let par_settle_cache = match (settlement, active_fixed.first()) {
+                let par_settle_cache = match (settlement, active.fixed.first()) {
                     (DatedSwaptionSettlement::ParYield(cash_model), Some(&first_idx)) => {
                         let first = &sched.fixed_coupons[first_idx];
-                        let dt_gap = sched.settlement_gap(t, notice_date, first);
-                        let coeff = if first.t_start <= t + 1e-12 {
-                            None
-                        } else {
-                            let (ae, ba, bb) = zb_coeff(first.t_start);
-                            Some((first.df_d_start / p0_d_t * ae, ba, bb))
+                        let coeff = match cash_model {
+                            CashAnnuityModel::DiscountCurve if first.t_start > t + 1e-12 => {
+                                let (ae, ba, bb) = zb_coeff(first.t_start);
+                                Some((first.df_d_start / p0_d_t * ae, ba, bb))
+                            }
+                            _ => None,
                         };
                         let nu = sched.fixed_frequency.ok_or(FdSwaptionError::InvalidTerms)?;
-                        Some((cash_model, nu, dt_gap, coeff))
+                        Some((cash_model, nu, coeff))
                     }
                     _ => None,
                 };
@@ -1900,19 +1766,21 @@ impl FdG2SwaptionEngine {
                         }
 
                         let mut float_leg = T::zero();
-                        for &(c, (bs, bas, bbs), (be, bae, bbe), (bp, bap, bbp)) in &flt_cache {
+                        for &(c, forecast, (bp, bap, bbp)) in &flt_cache {
                             let zp = bp * (-bap * xi - bbp * yj).exp();
-                            let rate = if let Some(h) = c.historical_fixing {
-                                sched.gearing * h + sched.spread
-                            } else {
-                                let zs = if c.t_val <= t {
-                                    T::one()
+                            let rate =
+                                if let Some((reset, (bs, bas, bbs), (be, bae, bbe))) = forecast {
+                                    let zs = if reset.t_val <= t {
+                                        T::one()
+                                    } else {
+                                        bs * (-bas * xi - bbs * yj).exp()
+                                    };
+                                    let ze = be * (-bae * xi - bbe * yj).exp();
+                                    sched.gearing * ((zs / ze - T::one()) / reset.index_dcf)
+                                        + c.known_rate
                                 } else {
-                                    bs * (-bas * xi - bbs * yj).exp()
+                                    c.known_rate
                                 };
-                                let ze = be * (-bae * xi - bbe * yj).exp();
-                                sched.gearing * ((zs / ze - T::one()) / c.index_dcf) + sched.spread
-                            };
                             float_leg += rate * (sched.notional * c.accrual_fraction) * zp;
                         }
 
@@ -1932,7 +1800,7 @@ impl FdG2SwaptionEngine {
                                 iv
                             }
                             DatedSwaptionSettlement::ParYield(_) => {
-                                if let Some((cash_model, nu, dt_gap, coeff)) = par_settle_cache {
+                                if let Some((cash_model, nu, coeff)) = par_settle_cache {
                                     let df_settle_curve = match coeff {
                                         Some((base, ba, bb)) => base * (-ba * xi - bb * yj).exp(),
                                         None => T::one(),
@@ -1945,9 +1813,8 @@ impl FdG2SwaptionEngine {
                                         cash_model,
                                         fixed_annuity,
                                         float_leg,
-                                        &active_fixed_fractions,
+                                        &active.irr_terms,
                                         df_settle_curve,
-                                        dt_gap,
                                     )?
                                 } else {
                                     T::zero()
@@ -1959,13 +1826,7 @@ impl FdG2SwaptionEngine {
                 Ok(grid_iv)
             };
 
-            let (term_notice, term_eff) = bermudan_map
-                .last()
-                .map(|&(_, dn, de)| (Some(dn), Some(de)))
-                .unwrap_or((None, None));
-            let x_locs = x_mesh.locations.clone();
-            let y_locs = y_mesh.locations.clone();
-            let mut rhs = eval_inner_2d(&x_locs, &y_locs, maturity, term_notice, term_eff)?;
+            let mut rhs = eval_inner_2d(maturity, Some(term_notice), Some(term_eff))?;
             let mut op = FdmG2Operator::new(model, x_mesh, y_mesh);
 
             // Scratch buffers reused across all ADI steps
@@ -1978,27 +1839,21 @@ impl FdG2SwaptionEngine {
             let mut rhs_buf = vec![T::zero(); total];
             let mut diff_buf = vec![T::zero(); total];
 
-            let mut do_adi_step = |a: &mut Vec<T>,
-                                   t_now: f64,
-                                   dt: f64,
-                                   damping: bool|
-             -> Result<(), FdSwaptionError> {
+            let do_adi_step = |a: &mut [T], t_now: f64, dt: f64, implicit: bool| {
                 if dt <= 0.0 {
                     return Ok(());
                 }
                 let t1 = (t_now - dt).max(0.0);
                 op.set_time(model, discount, t1, t_now);
 
-                if damping || matches!(self.scheme, FdSwaptionScheme::ImplicitEuler) {
-                    // L-stable implicit ADI Rannacher step (1st-order Peaceman-Rachford / Douglas theta=1
-                    // followed by 2 fixed-point mixed-derivative Picard sweeps so rho != 0 is implicit too!)
+                if implicit {
+                    // Implicit ADI with one Picard refinement of the mixed derivative.
                     op.apply_mixed(a, &mut tmp1, &mut tmp2);
                     for k in 0..total {
                         rhs_buf[k] = a[k] + tmp2[k] * dt;
                     }
                     op.solve_splitting_x(&rhs_buf, -dt, &mut y_mid);
                     op.solve_splitting_y(&y_mid, -dt, &mut y_stage);
-                    // 1 Picard refinement of mixed derivative at `y_stage`:
                     op.apply_mixed(&y_stage, &mut tmp1, &mut tmp2);
                     for k in 0..total {
                         rhs_buf[k] = a[k] + tmp2[k] * dt;
@@ -2091,73 +1946,14 @@ impl FdG2SwaptionEngine {
                 Ok(())
             };
 
-            let apply_step_cond = |u: &mut Vec<T>, t: f64| -> Result<(), FdSwaptionError> {
-                if let Some(t_am) = american_start {
-                    if t + 1e-12 >= t_am {
-                        let exact = bermudan_map
-                            .iter()
-                            .find(|&&(tk, _, _)| (tk - t).abs() <= 1e-11)
-                            .map(|&(_, dn, de)| (dn, de));
-                        let (dn, de) = match exact {
-                            Some((n, e)) => (Some(n), Some(e)),
-                            None => (None, None),
-                        };
-                        let iv = eval_inner_2d(&x_locs, &y_locs, t, dn, de)?;
-                        for (val, ex) in u.iter_mut().zip(iv) {
-                            *val = val.max_val(ex);
-                        }
-                    }
-                } else if let Some(&(_, dn, de)) = bermudan_map
-                    .iter()
-                    .find(|&&(tk, _, _)| (tk - t).abs() <= 1e-11)
-                {
-                    let iv = eval_inner_2d(&x_locs, &y_locs, t, Some(dn), Some(de))?;
-                    for (val, ex) in u.iter_mut().zip(iv) {
-                        *val = val.max_val(ex);
-                    }
-                }
-                Ok(())
-            };
-
-            let all_steps = self.t_grid + self.damping_steps;
-            let damping_to =
-                maturity - (maturity * (self.damping_steps as f64)) / (all_steps as f64);
-
-            if self.damping_steps > 0 && !matches!(self.scheme, FdSwaptionScheme::ImplicitEuler) {
-                rollback_stopping_times(
-                    self.damping_steps,
-                    maturity,
-                    damping_to,
-                    &stopping_times,
-                    &mut rhs,
-                    |u, now, dt| do_adi_step(u, now, dt, true),
-                    &apply_step_cond,
-                )?;
-                rollback_stopping_times(
-                    self.t_grid,
-                    damping_to,
-                    0.0,
-                    &stopping_times,
-                    &mut rhs,
-                    |u, now, dt| do_adi_step(u, now, dt, false),
-                    &apply_step_cond,
-                )?;
-            } else {
-                let n_st = if matches!(self.scheme, FdSwaptionScheme::ImplicitEuler) {
-                    all_steps
-                } else {
-                    self.t_grid
-                };
-                rollback_stopping_times(
-                    n_st,
-                    maturity,
-                    0.0,
-                    &stopping_times,
-                    &mut rhs,
-                    |u, now, dt| do_adi_step(u, now, dt, false),
-                    &apply_step_cond,
-                )?;
-            }
+            exercise.rollback(
+                self.t_grid,
+                self.damping_steps,
+                self.scheme,
+                &mut rhs,
+                do_adi_step,
+                eval_inner_2d,
+            )?;
 
             // Bicubic natural-spline interpolation at (x, y) = (0.0, 0.0) (`Fdm2DimSolver::interpolateAt(0, 0)`)
             let mut col_at_x0 = Vec::with_capacity(ny);
@@ -2183,7 +1979,110 @@ enum InternalExercise<'a> {
     BermudanRights(&'a [HwExerciseRight]),
 }
 
-type ResolvedFdExercise = (f64, Vec<f64>, Vec<(f64, Date, Date)>, Option<f64>);
+struct ResolvedFdExercise {
+    terminal: (f64, Date, Date),
+    stopping_times: Vec<f64>,
+    dates: Vec<(f64, Date, Date)>,
+    american_start: Option<f64>,
+}
+
+impl ResolvedFdExercise {
+    /// Immediate exercise and the deterministic European/Bermudan limit need no grid.
+    fn exact_value<
+        T: Real,
+        D: YieldTermStructure<T> + ?Sized,
+        F: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        sched: &PrecomputedSwapSchedule<T>,
+        disc_d: &CashflowDiscount<'_, T, D>,
+        disc_f: &CashflowDiscount<'_, T, F>,
+        deterministic: bool,
+    ) -> Result<Option<T>, FdSwaptionError> {
+        let (maturity, notice, effective) = self.terminal;
+        if maturity == 0.0 {
+            let value = sched.inner_value(0.0, notice, effective, |_, df| df, |_, df| df)?;
+            return Ok(Some(value));
+        }
+        if !deterministic || self.american_start.is_some() {
+            return Ok(None);
+        }
+        let mut best = T::zero();
+        for &(t, notice, effective) in &self.dates {
+            let p0_d_t = disc_d.at(notice)?;
+            let p0_f_t = disc_f.at(notice)?;
+            let bond = |tp: f64, df: T, p0_t: T| {
+                if tp <= t + 1e-12 { T::one() } else { df / p0_t }
+            };
+            let iv = sched.inner_value(
+                t,
+                notice,
+                effective,
+                |tp, df| bond(tp, df, p0_d_t),
+                |tp, df| bond(tp, df, p0_f_t),
+            )?;
+            let pv = p0_d_t * iv;
+            if !pv.all_lanes_finite() {
+                return Err(FdSwaptionError::Numerical);
+            }
+            best = best.max_val(pv);
+        }
+        Ok(Some(best))
+    }
+
+    fn rollback<T: Real>(
+        &self,
+        time_steps: usize,
+        damping_steps: usize,
+        scheme: FdSwaptionScheme,
+        values: &mut [T],
+        mut step: impl FnMut(&mut [T], f64, f64, bool) -> Result<(), FdSwaptionError>,
+        intrinsic: impl Fn(f64, Option<Date>, Option<Date>) -> Result<Vec<T>, FdSwaptionError>,
+    ) -> Result<(), FdSwaptionError> {
+        let apply = |values: &mut [T], t: f64| {
+            if self.american_start.is_some_and(|start| t + 1e-12 < start) {
+                return Ok(());
+            }
+            let exact = self
+                .dates
+                .iter()
+                .find(|&&(tk, _, _)| (tk - t).abs() <= 1e-11);
+            let (notice, effective) = match exact {
+                Some(&(_, n, e)) => (Some(n), Some(e)),
+                None if self.american_start.is_some() => (None, None),
+                None => return Ok(()),
+            };
+            for (value, exercise) in values.iter_mut().zip(intrinsic(t, notice, effective)?) {
+                *value = value.max_val(exercise);
+            }
+            Ok(())
+        };
+
+        let mut run = |n, from, to, implicit| {
+            rollback_stopping_times(
+                n,
+                from,
+                to,
+                &self.stopping_times,
+                values,
+                |values, now, dt| step(values, now, dt, implicit),
+                &apply,
+            )
+        };
+        let maturity = self.terminal.0;
+        let all_steps = time_steps
+            .checked_add(damping_steps)
+            .ok_or(FdSwaptionError::InvalidTerms)?;
+        let implicit = matches!(scheme, FdSwaptionScheme::ImplicitEuler);
+        if damping_steps > 0 && !implicit {
+            let split = maturity - maturity * damping_steps as f64 / all_steps as f64;
+            run(damping_steps, maturity, split, true)?;
+            run(time_steps, split, 0.0, false)
+        } else {
+            run(all_steps, maturity, 0.0, implicit)
+        }
+    }
+}
 
 fn resolve_internal_exercise(
     exercise: InternalExercise<'_>,
@@ -2202,58 +2101,61 @@ fn resolve_internal_exercise(
             .then_some(t)
             .ok_or(FdSwaptionError::InvalidClock)
     };
-    match exercise {
-        InternalExercise::Standard(FdSwaptionExercise::European(d)) => {
-            let t = time_fn(*d)?;
-            Ok((t, Vec::new(), vec![(t, *d, *d)], None))
-        }
-        InternalExercise::Standard(FdSwaptionExercise::Bermudan(dates)) => {
-            if dates.is_empty() || dates.windows(2).any(|w| w[0] >= w[1]) {
+    let dates = match exercise {
+        InternalExercise::Standard(FdSwaptionExercise::European(d)) => vec![(time_fn(*d)?, *d, *d)],
+        InternalExercise::Standard(FdSwaptionExercise::Bermudan(ds)) => {
+            if ds.windows(2).any(|w| w[0] >= w[1]) {
                 return Err(FdSwaptionError::InvalidTerms);
             }
-            let mut stops = Vec::with_capacity(dates.len());
-            let mut map = Vec::with_capacity(dates.len());
-            for &d in dates {
-                let t = time_fn(d)?;
-                stops.push(t);
-                map.push((t, d, d));
-            }
-            let mat = *stops.last().unwrap();
-            Ok((mat, stops, map, None))
+            ds.iter()
+                .map(|&d| Ok((time_fn(d)?, d, d)))
+                .collect::<Result<_, FdSwaptionError>>()?
         }
         InternalExercise::Standard(FdSwaptionExercise::American { start, end }) => {
             if end < start {
                 return Err(FdSwaptionError::InvalidTerms);
             }
-            let ts = time_fn(*start)?;
-            let te = time_fn(*end)?;
-            let mut stops = vec![ts, te];
-            stops.dedup_by(|a, b| (*a - *b).abs() <= 1e-14);
-            Ok((
-                te,
-                stops,
-                vec![(ts, *start, *start), (te, *end, *end)],
-                Some(ts),
-            ))
+            vec![
+                (time_fn(*start)?, *start, *start),
+                (time_fn(*end)?, *end, *end),
+            ]
         }
         InternalExercise::BermudanRights(rights) => {
-            if rights.is_empty()
-                || rights.iter().any(|r| r.notice > r.effective)
+            if rights.iter().any(|r| r.notice > r.effective)
                 || rights
                     .windows(2)
                     .any(|w| w[0].notice >= w[1].notice || w[0].effective > w[1].effective)
             {
                 return Err(FdSwaptionError::InvalidTerms);
             }
-            let mut stops = Vec::with_capacity(rights.len());
-            let mut map = Vec::with_capacity(rights.len());
-            for r in rights {
-                let t = time_fn(r.notice)?;
-                stops.push(t);
-                map.push((t, r.notice, r.effective));
-            }
-            let mat = *stops.last().unwrap();
-            Ok((mat, stops, map, None))
+            rights
+                .iter()
+                .map(|r| Ok((time_fn(r.notice)?, r.notice, r.effective)))
+                .collect::<Result<_, FdSwaptionError>>()?
         }
-    }
+    };
+    let terminal = *dates.last().ok_or(FdSwaptionError::InvalidTerms)?;
+    let mut stopping_times = if matches!(
+        exercise,
+        InternalExercise::Standard(FdSwaptionExercise::European(_))
+    ) {
+        Vec::new()
+    } else {
+        dates.iter().map(|&(t, _, _)| t).collect::<Vec<_>>()
+    };
+    let american_start = if matches!(
+        exercise,
+        InternalExercise::Standard(FdSwaptionExercise::American { .. })
+    ) {
+        stopping_times.dedup_by(|a, b| (*a - *b).abs() <= 1e-14);
+        Some(dates[0].0)
+    } else {
+        None
+    };
+    Ok(ResolvedFdExercise {
+        terminal,
+        stopping_times,
+        dates,
+        american_start,
+    })
 }

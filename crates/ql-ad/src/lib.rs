@@ -1,4 +1,4 @@
-#![feature(portable_simd)]
+#![feature(min_specialization, portable_simd)]
 pub mod dual;
 pub mod ift;
 pub mod scalar;

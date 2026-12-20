@@ -7,6 +7,7 @@ use crate::{
     SobolBrownianGenerator, SobolFamily,
 };
 use ql_ad::Real;
+use ql_math::sample_moments::AntitheticStats;
 use ql_models::ql_curves::YieldTermStructure;
 use ql_models::{HestonParams, LocalVolSurface, ModelsError, hw_decay_ratio};
 use ql_time::{Date, DayCounter};
@@ -24,6 +25,32 @@ pub enum HestonSlvMcError {
     Sobol(String),
     #[error("numerical failure during SLV simulation: {0}")]
     Numerical(&'static str),
+}
+
+// Keep the original pairwise reduction and discount order for even runs.
+// An odd run needs the raw payoffs to weight the singleton and estimate its variance.
+fn slv_estimate(
+    n_paths: usize,
+    discount: f64,
+    mut simulate: impl FnMut(u64, bool) -> (f64, Option<f64>),
+) -> Result<(f64, f64), HestonSlvMcError> {
+    let odd = !n_paths.is_multiple_of(2);
+    let mut stats = AntitheticStats::new(odd);
+    let error = |_| HestonSlvMcError::Numerical("non-finite path payoff or SLV estimate");
+    for p in 0..n_paths.div_ceil(2) {
+        let (pos, neg) = simulate(p as u64, p < n_paths / 2);
+        if let Some(neg) = neg
+            && !odd
+        {
+            stats.push(pos.midpoint(neg) * discount).map_err(error)?;
+        } else {
+            stats.push(pos * discount).map_err(error)?;
+            if let Some(neg) = neg {
+                stats.push(neg * discount).map_err(error)?;
+            }
+        }
+    }
+    stats.finish().map_err(error)
 }
 
 /// Random / quasi-random Brownian driver selection for [`HestonSlvMcModel`] calibration.
@@ -742,7 +769,8 @@ impl HestonSlvMcModel {
     }
 
     /// Monte Carlo European Call or Put pricing under the calibrated SLV process
-    /// using antithetic variates; returns `(price, standard_error)`.
+    /// using antithetic pairs and a final unpaired draw for odd counts.
+    /// Returns `(price, standard_error)` with sample dispersion across independent pairs.
     pub fn price_european(
         &self,
         strike: f64,
@@ -770,85 +798,13 @@ impl HestonSlvMcModel {
             return Ok((v, 0.0));
         }
 
-        let grid = self.simulation_grid(expiry_time, &[])?;
-        let m_steps = grid.len() - 1;
-        let mut step_mu_dt = Vec::with_capacity(m_steps);
-        for k in 0..m_steps {
-            let t0 = grid[k];
-            let t1 = grid[k + 1];
-            let mu_dt = (self.q_curve.discount_factor(t1) / self.q_curve.discount_factor(t0)).ln()
-                - (self.r_curve.discount_factor(t1) / self.r_curve.discount_factor(t0)).ln();
-            step_mu_dt.push(mu_dt);
-        }
-
-        let df_end = self.r_curve.discount_factor(expiry_time);
-        let mixed_sigma = self.mixing_factor * self.heston.sigma_v;
-        let rho_compl = (1.0 - self.heston.rho * self.heston.rho).max(0.0).sqrt();
-        let rng = PhiloxRng::new(seed);
-        let n_pairs = n_paths.div_ceil(2);
-
-        let mut sum = 0.0;
-        let mut sum_sq = 0.0;
-        for p in 0..n_pairs {
-            let mut s_pos = self.spot;
-            let mut v_pos = self.heston.v0;
-            let mut s_neg = self.spot;
-            let mut v_neg = self.heston.v0;
-
-            for k in 0..m_steps {
-                let t0 = grid[k];
-                let dt = grid[k + 1] - t0;
-                let z = rng.normal4(p as u64, k as u32);
-                let l_pos = self.leverage.eval(t0, s_pos);
-                let l_neg = self.leverage.eval(t0, s_neg);
-                (s_pos, v_pos) = evolve_slv_step(
-                    s_pos,
-                    v_pos,
-                    l_pos,
-                    step_mu_dt[k],
-                    dt,
-                    self.heston.kappa,
-                    self.heston.theta,
-                    mixed_sigma,
-                    self.heston.rho,
-                    rho_compl,
-                    z[0],
-                    z[1],
-                );
-                (s_neg, v_neg) = evolve_slv_step(
-                    s_neg,
-                    v_neg,
-                    l_neg,
-                    step_mu_dt[k],
-                    dt,
-                    self.heston.kappa,
-                    self.heston.theta,
-                    mixed_sigma,
-                    self.heston.rho,
-                    rho_compl,
-                    -z[0],
-                    -z[1],
-                );
+        self.price_observed(expiry_time, &[], n_paths, seed, |path| {
+            if is_call {
+                (path[0] - strike).max(0.0)
+            } else {
+                (strike - path[0]).max(0.0)
             }
-            let pay_pos = if is_call {
-                (s_pos - strike).max(0.0)
-            } else {
-                (strike - s_pos).max(0.0)
-            };
-            let pay_neg = if is_call {
-                (s_neg - strike).max(0.0)
-            } else {
-                (strike - s_neg).max(0.0)
-            };
-            let pair_val = 0.5 * (pay_pos + pay_neg) * df_end;
-            sum += pair_val;
-            sum_sq += pair_val * pair_val;
-        }
-
-        let n_f = n_pairs as f64;
-        let mean = sum / n_f;
-        let se = ((sum_sq / n_f - mean * mean).max(0.0) / n_f).sqrt();
-        Ok((mean, se))
+        })
     }
 
     pub fn price_european_dated(
@@ -925,7 +881,6 @@ impl HestonSlvMcModel {
         let mixed_sigma = self.mixing_factor * self.heston.sigma_v;
         let rho_compl = (1.0 - self.heston.rho * self.heston.rho).max(0.0).sqrt();
         let rng = PhiloxRng::new(seed);
-        let n_pairs = n_paths.div_ceil(2);
         let ln_b = spec.barrier.ln();
 
         let sim_one = |sign: f64, p_idx: u64| -> f64 {
@@ -984,17 +939,9 @@ impl HestonSlvMcModel {
             val * df_end
         };
 
-        let mut sum = 0.0;
-        let mut sum_sq = 0.0;
-        for p in 0..n_pairs {
-            let pair = 0.5 * (sim_one(1.0, p as u64) + sim_one(-1.0, p as u64));
-            sum += pair;
-            sum_sq += pair * pair;
-        }
-        let n_f = n_pairs as f64;
-        let mean = sum / n_f;
-        let se = ((sum_sq / n_f - mean * mean).max(0.0) / n_f).sqrt();
-        Ok((mean, se))
+        slv_estimate(n_paths, 1.0, |p, paired| {
+            (sim_one(1.0, p), paired.then(|| sim_one(-1.0, p)))
+        })
     }
 
     /// Monte Carlo double-barrier option pricing under the calibrated SLV process.
@@ -1044,7 +991,6 @@ impl HestonSlvMcModel {
         let mixed_sigma = self.mixing_factor * self.heston.sigma_v;
         let rho_compl = (1.0 - self.heston.rho * self.heston.rho).max(0.0).sqrt();
         let rng = PhiloxRng::new(seed);
-        let n_pairs = n_paths.div_ceil(2);
         let ln_lo = spec.lower_barrier.ln();
         let ln_hi = spec.upper_barrier.ln();
 
@@ -1100,17 +1046,9 @@ impl HestonSlvMcModel {
             val * df_end
         };
 
-        let mut sum = 0.0;
-        let mut sum_sq = 0.0;
-        for p in 0..n_pairs {
-            let pair = 0.5 * (sim_one(1.0, p as u64) + sim_one(-1.0, p as u64));
-            sum += pair;
-            sum_sq += pair * pair;
-        }
-        let n_f = n_pairs as f64;
-        let mean = sum / n_f;
-        let se = ((sum_sq / n_f - mean * mean).max(0.0) / n_f).sqrt();
-        Ok((mean, se))
+        slv_estimate(n_paths, 1.0, |p, paired| {
+            (sim_one(1.0, p), paired.then(|| sim_one(-1.0, p)))
+        })
     }
 
     /// Price a general discounted path-dependent payoff $P(0, T) \cdot g(S_{t_1}, \dots, S_{t_m})$
@@ -1144,6 +1082,17 @@ impl HestonSlvMcModel {
                 "observation_times must be strictly separated beyond grid deduplication tolerance",
             ));
         }
+        self.price_observed(expiry_time, observation_times, n_paths, seed, payoff)
+    }
+
+    fn price_observed(
+        &self,
+        expiry_time: f64,
+        observation_times: &[f64],
+        n_paths: usize,
+        seed: u64,
+        payoff: impl Fn(&[f64]) -> f64,
+    ) -> Result<(f64, f64), HestonSlvMcError> {
         let grid = self.simulation_grid(expiry_time, observation_times)?;
         let m_steps = grid.len() - 1;
         let mut step_mu_dt = Vec::with_capacity(m_steps);
@@ -1172,71 +1121,45 @@ impl HestonSlvMcModel {
         let mixed_sigma = self.mixing_factor * self.heston.sigma_v;
         let rho_compl = (1.0 - self.heston.rho * self.heston.rho).max(0.0).sqrt();
         let rng = PhiloxRng::new(seed);
-        let n_pairs = n_paths.div_ceil(2);
-        let mut obs_pos = vec![0.0; observation_times.len()];
-        let mut obs_neg = vec![0.0; observation_times.len()];
+        // A European payoff only needs the terminal spot.
+        if observation_times.is_empty() {
+            obs_at_step[m_steps - 1] = Some(0);
+        }
+        let mut obs_pos = vec![0.0; observation_times.len().max(1)];
+        let mut obs_neg = vec![0.0; obs_pos.len()];
 
-        let mut sum = 0.0;
-        let mut sum_sq = 0.0;
-        for p in 0..n_pairs {
-            let mut s_pos = self.spot;
-            let mut v_pos = self.heston.v0;
-            let mut s_neg = self.spot;
-            let mut v_neg = self.heston.v0;
-
+        slv_estimate(n_paths, df_end, |p, paired| {
+            let mut positive = (self.spot, self.heston.v0);
+            let mut negative = positive;
             for k in 0..m_steps {
                 let t0 = grid[k];
-                let dt = grid[k + 1] - t0;
-                let z = rng.normal4(p as u64, k as u32);
-                let l_pos = self.leverage.eval(t0, s_pos);
-                let l_neg = self.leverage.eval(t0, s_neg);
-                (s_pos, v_pos) = evolve_slv_step(
-                    s_pos,
-                    v_pos,
-                    l_pos,
-                    step_mu_dt[k],
-                    dt,
-                    self.heston.kappa,
-                    self.heston.theta,
-                    mixed_sigma,
-                    self.heston.rho,
-                    rho_compl,
-                    z[0],
-                    z[1],
-                );
-                (s_neg, v_neg) = evolve_slv_step(
-                    s_neg,
-                    v_neg,
-                    l_neg,
-                    step_mu_dt[k],
-                    dt,
-                    self.heston.kappa,
-                    self.heston.theta,
-                    mixed_sigma,
-                    self.heston.rho,
-                    rho_compl,
-                    -z[0],
-                    -z[1],
-                );
+                let z = rng.normal4(p, k as u32);
+                let advance = |(s, v), sign: f64| {
+                    evolve_slv_step(
+                        s,
+                        v,
+                        self.leverage.eval(t0, s),
+                        step_mu_dt[k],
+                        grid[k + 1] - t0,
+                        self.heston.kappa,
+                        self.heston.theta,
+                        mixed_sigma,
+                        self.heston.rho,
+                        rho_compl,
+                        sign * z[0],
+                        sign * z[1],
+                    )
+                };
+                positive = advance(positive, 1.);
+                if paired {
+                    negative = advance(negative, -1.);
+                }
                 if let Some(oi) = obs_at_step[k] {
-                    obs_pos[oi] = s_pos;
-                    obs_neg[oi] = s_neg;
+                    obs_pos[oi] = positive.0;
+                    obs_neg[oi] = negative.0;
                 }
             }
-
-            let pair = 0.5 * (payoff(&obs_pos) + payoff(&obs_neg)) * df_end;
-            if !pair.is_finite() {
-                return Err(HestonSlvMcError::Numerical(
-                    "non-finite path-dependent payoff evaluation",
-                ));
-            }
-            sum += pair;
-            sum_sq += pair * pair;
-        }
-
-        let n_f = n_pairs as f64;
-        let mean = sum / n_f;
-        let se = ((sum_sq / n_f - mean * mean).max(0.0) / n_f).sqrt();
-        Ok((mean, se))
+            (payoff(&obs_pos), paired.then(|| payoff(&obs_neg)))
+        })
     }
 }

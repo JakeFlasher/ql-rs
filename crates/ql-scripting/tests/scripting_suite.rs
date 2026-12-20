@@ -184,6 +184,28 @@ fn checked_gbm_rejects_invalid_parameters() {
 }
 
 #[test]
+fn checked_gbm_requires_an_observed_spot_and_valid_buffer_sizes() {
+    let mut program = BytecodeProgram {
+        ops: vec![OpCode::LoadSpot, OpCode::Pay { discount_time: 1.0 }],
+        times: vec![1.0],
+        num_vars: 0,
+    };
+    assert!(program.validate_typed().is_err());
+    program.ops.insert(0, OpCode::BeginStep { step_idx: 0 });
+
+    let mut engine = ScriptMcEngine {
+        n_paths: 0,
+        seed: 7,
+    };
+    assert!(engine.try_price_gbm(&program, 100., 0., 0., 0.).is_err());
+    assert_eq!(engine.price_gbm(&program, 100., 0., 0., 0.), 100.);
+    engine.n_paths = 1;
+    assert_eq!(engine.try_price_gbm(&program, 100., 0., 0., 0.), Ok(100.));
+    program.num_vars = usize::MAX;
+    assert!(engine.try_price_gbm(&program, 100., 0., 0., 0.).is_err());
+}
+
+#[test]
 fn unchecked_gbm_runs_linear_payoff_with_non_finite_parameters() {
     let program = BytecodeProgram {
         ops: vec![

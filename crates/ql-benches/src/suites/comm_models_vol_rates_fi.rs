@@ -1,12 +1,10 @@
-//! Suites 189--193: commodities, lifted QRH, global eSSVI/MOT, G2 FFT and
-//! path-dependent CMO/OAS.
-use crate::harness::{ComparisonRow, run_single_sample_row as row};
+use crate::harness::{ComparisonRow, repeatability};
 use ql_ad::Real;
 
 pub fn benchmark_commodities_carma_bess_primal_dual_sdp(scale: usize) -> ComparisonRow {
-    row(
+    repeatability!(
         "189_commodities_carma_bess_primal_dual_sdp",
-        "Lévy-CARMA COS and primal-dual BESS storage SDP",
+        "Primal-dual battery storage valuation",
         scale,
         1e-10,
         || {
@@ -26,9 +24,9 @@ pub fn benchmark_commodities_carma_bess_primal_dual_sdp(scale: usize) -> Compari
 }
 
 pub fn benchmark_lifted_qrh_riccati_spx_vix(scale: usize) -> ComparisonRow {
-    row(
+    repeatability!(
         "190_lifted_qrh_riccati_spx_vix",
-        "Lifted QRH Riccati SPX and frozen-basis VIX² COS",
+        "Lifted QRH SPX option pricing",
         scale,
         1e-10,
         || {
@@ -96,9 +94,9 @@ pub fn benchmark_global_essvi_sinkhorn_mot_ift(scale: usize) -> ComparisonRow {
 }
 
 pub fn benchmark_g2_bermudan_fft_conv_cheyette_cir(scale: usize) -> ComparisonRow {
-    row(
+    repeatability!(
         "192_g2_bermudan_fft_conv_cheyette_cir",
-        "Undamped 2D FFT Bermudan CONV and Cheyette-CIR hybrid",
+        "G2 Bermudan FFT pricing",
         scale,
         1e-10,
         || {
@@ -122,9 +120,9 @@ pub fn benchmark_g2_bermudan_fft_conv_cheyette_cir(scale: usize) -> ComparisonRo
 }
 
 pub fn benchmark_mbs_cmo_burnout_rqmc_oas_krd(scale: usize) -> ComparisonRow {
-    row(
+    repeatability!(
         "193_mbs_cmo_burnout_rqmc_oas_krd",
-        "Stanton burnout CMO waterfall OAS and IFT KRD/KRC",
+        "CMO waterfall pricing with burnout and a fixed OAS",
         scale,
         1e-10,
         || {

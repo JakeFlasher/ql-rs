@@ -399,15 +399,13 @@ pub fn margrabe_exchange_option<T: Real>(
     q1_weight: T,
     q2_weight: T,
 ) -> T {
-    let sig = (vol1 * vol1 + vol2 * vol2 - rho * vol1 * vol2 * 2.0)
-        .max_val(T::zero())
-        .sqrt();
-    if sig.val() <= 1e-14 || expiry.val() <= 0.0 {
-        return (-rate * expiry).exp() * (q1_weight * f1 - q2_weight * f2).max_val(T::zero());
-    }
     let a = q1_weight * f1;
     let b = q2_weight * f2;
-    let st = sig * expiry.sqrt();
+    let var = vol1 * vol1 + vol2 * vol2 - rho * vol1 * vol2 * 2.0;
+    if var.val() <= 1e-28 || expiry.val() <= 0.0 || a.val() <= 0.0 || b.val() <= 0.0 {
+        return (-rate * expiry).exp() * (a - b).max_val(T::zero());
+    }
+    let st = (var * expiry).sqrt();
     let d1 = (a / b).ln() / st + st * 0.5;
     let d2 = d1 - st;
     (-rate * expiry).exp() * (a * d1.norm_cdf() - b * d2.norm_cdf())
@@ -434,15 +432,17 @@ pub fn kirk_spread_option<T: Real>(
         (f1, f2, strike, vol1, vol2, option_type)
     };
     let den = g2 + k;
-    let w = g2 / den;
-    let sig = (v1 * v1 + w * w * v2 * v2 - rho * w * v1 * v2 * 2.0)
-        .max_val(T::zero())
-        .sqrt();
-    if sig.val() <= 1e-14 || expiry.val() <= 0.0 {
+    if den.val() <= 0.0 || g1.val() <= 0.0 || expiry.val() <= 0.0 {
         return (-rate * expiry).exp()
             * (if opt.is_call() { g1 - den } else { den - g1 }).max_val(T::zero());
     }
-    let st = sig * expiry.sqrt();
+    let w = g2 / den;
+    let var = v1 * v1 + w * w * v2 * v2 - rho * w * v1 * v2 * 2.0;
+    if var.val() <= 1e-28 {
+        return (-rate * expiry).exp()
+            * (if opt.is_call() { g1 - den } else { den - g1 }).max_val(T::zero());
+    }
+    let st = (var * expiry).sqrt();
     let d1 = (g1 / den).ln() / st + st * 0.5;
     let d2 = d1 - st;
     let s = if opt.is_call() { 1.0 } else { -1.0 };
@@ -496,14 +496,9 @@ pub struct ThreeLegSpreadOptionSpec<T: Real> {
 }
 
 pub fn price_three_leg_spread_option<T: Real>(s: &ThreeLegSpreadOptionSpec<T>) -> T {
-    let w2 = if s.weight1.val() >= 0.0 && s.weight2.val() > 0.0 && s.weight3.val() >= -1e-4 {
-        -s.weight2
-    } else {
-        s.weight2
-    };
     let legs = [
         (s.forward1 * s.weight1, s.vol1),
-        (s.forward2 * w2, s.vol2),
+        (s.forward2 * s.weight2, s.vol2),
         (s.forward3 * s.weight3, s.vol3),
     ];
     let rhos = [
@@ -559,8 +554,16 @@ pub fn price_three_leg_spread_option<T: Real>(s: &ThreeLegSpreadOptionSpec<T>) -
             cov += wi_a * wj_b * c_ij;
         }
     }
-    let sig = (va + vb - cov * 2.0).max_val(T::zero()).sqrt();
-    let st = sig * s.expiry.sqrt();
+    let var = va + vb - cov * 2.0;
+    if var.val() <= 1e-28 {
+        let intrinsic = if s.option_type.is_call() {
+            a - b
+        } else {
+            b - a
+        };
+        return df * intrinsic.max_val(T::zero());
+    }
+    let st = (var * s.expiry).sqrt();
     if st.val() <= 1e-14 {
         let intrinsic = if s.option_type.is_call() {
             a - b
@@ -805,7 +808,11 @@ pub fn price_commodity_apo_moment_matching<T: Real>(
     let v2 = (m2 / (m1 * m1).max_val(T::from_f64(1e-14)))
         .max_val(T::one())
         .ln();
-    let eff_vol = (v2 / s.pay_time).max_val(T::zero()).sqrt();
+    let eff_vol = if v2.val() <= 0.0 {
+        T::zero()
+    } else {
+        (v2 / s.pay_time).sqrt()
+    };
     let df = (-s.rate * s.pay_time).exp();
     let unit = ql_vol::black76_price(
         m1,

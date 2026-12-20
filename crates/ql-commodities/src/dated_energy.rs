@@ -56,6 +56,16 @@ pub enum EnergyFxUse {
     Payment,
     Reporting,
 }
+impl EnergyFxTiming {
+    fn resolve(self, as_of: Date, fixing: Date, payment: Date) -> (Date, EnergyFxUse) {
+        match self {
+            Self::Valuation => (as_of, EnergyFxUse::Valuation),
+            Self::Fixing => (fixing, EnergyFxUse::Fixing),
+            Self::Payment => (payment, EnergyFxUse::Payment),
+        }
+    }
+}
+
 /// Number of target currency units per source unit, for the specified observation/value date.
 #[derive(Clone, Copy, Debug)]
 pub struct EnergyFxQuery<'a> {
@@ -127,38 +137,44 @@ impl EnergyLegPeriod {
             observations,
         })
     }
-    fn normalize(&mut self, start: Date, end: Date) -> Result<(), EnergyError> {
-        let xs = &mut self.observations;
-        if self.payment_date < end
-            || xs.is_empty()
-            || xs
-                .windows(2)
-                .any(|w| w[0].delivery_date >= w[1].delivery_date)
-            || xs.iter().any(|x| {
-                x.delivery_date < start
-                    || x.delivery_date > end
-                    || x.fixing_date > self.payment_date
-                    || !x.weight.is_finite()
-                    || x.weight < 0.
-            })
-        {
-            return Err(EnergyError::InvalidTerms);
-        }
-        let bound = xs.iter().map(|x| x.weight).fold(0., f64::max);
-        if bound == 0. {
-            return Err(EnergyError::InvalidTerms);
-        }
-        let norm = xs.iter().map(|x| x.weight / bound).sum::<f64>();
-        for x in xs {
-            let w = (x.weight / bound) / norm;
-            if w == 0. && x.weight > 0. {
-                return Err(EnergyError::InvalidValue);
-            }
-            x.weight = w;
-        }
-        Ok(())
-    }
 }
+
+fn normalize_observations(
+    start: Date,
+    end: Date,
+    payment_date: Date,
+    xs: &mut [EnergyObservation],
+) -> Result<(), EnergyError> {
+    if payment_date < end
+        || xs.is_empty()
+        || xs
+            .windows(2)
+            .any(|w| w[0].delivery_date >= w[1].delivery_date)
+        || xs.iter().any(|x| {
+            x.delivery_date < start
+                || x.delivery_date > end
+                || x.fixing_date > payment_date
+                || !x.weight.is_finite()
+                || x.weight < 0.
+        })
+    {
+        return Err(EnergyError::InvalidTerms);
+    }
+    let bound = xs.iter().map(|x| x.weight).fold(0., f64::max);
+    if bound == 0. {
+        return Err(EnergyError::InvalidTerms);
+    }
+    let norm = xs.iter().map(|x| x.weight / bound).sum::<f64>();
+    for x in xs {
+        let w = (x.weight / bound) / norm;
+        if w == 0. && x.weight > 0. {
+            return Err(EnergyError::InvalidValue);
+        }
+        x.weight = w;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct EnergyDeliveryPeriod {
     pub start: Date,
@@ -232,8 +248,9 @@ impl<T: Real> DatedEnergySwap<T> {
             if p.start > p.end || !p.quantity.is_finite() || p.quantity <= 0. {
                 return Err(EnergyError::InvalidTerms);
             }
-            p.pay.normalize(p.start, p.end)?;
-            p.receive.normalize(p.start, p.end)?;
+            for leg in [&mut p.pay, &mut p.receive] {
+                normalize_observations(p.start, p.end, leg.payment_date, &mut leg.observations)?;
+            }
             for leg in [&pay, &receive] {
                 if !market::label(&leg.payment_currency) {
                     return Err(EnergyError::InvalidTerms);
@@ -324,11 +341,7 @@ impl<T: Real> DatedEnergySwap<T> {
                         if o.weight == 0. {
                             continue;
                         }
-                        let (fx_date, kind) = match leg.price_fx {
-                            EnergyFxTiming::Valuation => (m.as_of, EnergyFxUse::Valuation),
-                            EnergyFxTiming::Fixing => (o.fixing_date, EnergyFxUse::Fixing),
-                            EnergyFxTiming::Payment => (date, EnergyFxUse::Payment),
-                        };
+                        let (fx_date, kind) = leg.price_fx.resolve(m.as_of, o.fixing_date, date);
                         let mut convert = |price: T, ccy: &str, unit| {
                             let physical = p.unit.units_in(unit)?;
                             let exchange = rate(ccy, &leg.payment_currency, fx_date, kind)?;

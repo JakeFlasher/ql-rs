@@ -126,7 +126,6 @@ struct CoupledClauseGrid {
     put_rule: TriggerRule,
     legal_floor: f64,
     strikes: Vec<f64>,
-    redemptions: Vec<(Date, f64)>,
 }
 
 pub(crate) fn validate_coupled_clause_inputs(
@@ -242,7 +241,6 @@ fn coupled_clause_grid(
     );
     let mut min_scheduled_k = k0;
     let mut max_scheduled_k = k0;
-    let mut redemptions = Vec::new();
     for action in &spec.corporate_actions {
         let date = contract
             .calendar
@@ -251,11 +249,6 @@ fn coupled_clause_grid(
             let k = conversion_terms_at(contract, Some(date), inclusive).0;
             min_scheduled_k = min_scheduled_k.min(k);
             max_scheduled_k = max_scheduled_k.max(k);
-        }
-        if let crate::contract::CorporateAction::PartialRedemption { fraction, .. } = action
-            && date > contract.valuation_date
-        {
-            redemptions.push((date, fraction.clamp(0.0, 1.0)));
         }
     }
     let kmax = k0.max(max_scheduled_k);
@@ -314,7 +307,6 @@ fn coupled_clause_grid(
         put_rule,
         legal_floor,
         strikes,
-        redemptions,
     })
 }
 
@@ -328,7 +320,6 @@ fn coupled_clause_core(
         put_rule,
         legal_floor,
         strikes,
-        redemptions,
     } = coupled_clause_grid(contract, market, config)?;
     let spec = &contract.spec.spec;
     let k0 = contract.state.conversion_price;
@@ -391,25 +382,17 @@ fn coupled_clause_core(
             "spot domain overflows".into(),
         ));
     }
-    let principal = contract.state.outstanding_principal;
-    let terminal_cash: f64 = contract
-        .events_on(terminal_date)
+    // The coupon and amortization are separate from the terminal exercise price.
+    let terminal_cash = crate::resolve::terminal_cash(contract, Some(terminal_date))
+        - crate::resolve::common_due_cash(contract, contract.events_on(terminal_date));
+    let maturity_principal = principal_schedule.at(maturity);
+    let priority = &contract.event_book.conflict_policy.priority;
+    let put_first = priority
         .iter()
-        .filter(|e| matches!(e.kind, EventKind::Coupon | EventKind::Redemption))
-        .map(|e| e.cash_amount)
-        .sum();
-    let terminal_cash = if terminal_cash == 0.0 {
-        principal
-    } else {
-        terminal_cash
-    };
-    let principal_before = |date: Date| {
-        redemptions
+        .position(|p| *p == crate::events::ExerciseConflictPriority::HolderPut)
+        < priority
             .iter()
-            .filter(|(d, _)| *d < date)
-            .fold(principal, |p, (_, fraction)| p * (1.0 - fraction))
-    };
-    let maturity_principal = principal_before(terminal_date);
+            .position(|p| *p == crate::events::ExerciseConflictPriority::IssuerCall);
     let ratio_multiplier = contract.state.conversion_ratio_multiplier();
     let ratio = |k| {
         diluted_conversion_ratio(
@@ -569,191 +552,89 @@ fn coupled_clause_core(
             {
                 continue;
             }
-            let principal_at_step = principal_before(date);
+            let events = contract.events_on(date);
+            let call = events.iter().find_map(|e| match e.kind {
+                EventKind::IssuerCall {
+                    price,
+                    notice_days,
+                    trigger,
+                    ..
+                } => Some((price, notice_days, trigger.is_some())),
+                _ => None,
+            });
+            let put = events.iter().find_map(|e| match e.kind {
+                EventKind::HolderPut { price, trigger, .. } => {
+                    Some((price, put_notice_days_on(contract, date), trigger.is_some()))
+                }
+                _ => None,
+            });
             // Obstacles are functions of the post-observation counter; pull
             // them back to the incoming counter only after projection.
             for l in (0..layers).rev() {
                 for i in 0..m {
                     let strike = strikes[l];
-                    let conv = principal_at_step / spec.face_per_unit * ratio(strike) * spots[i];
-                    let local_sigma = config
-                        .jdcev
-                        .map_or(sigma, |p| p.local_volatility(spots[i], sigma));
-                    let local_hazard = config.jdcev.map_or(h, |p| p.local_hazard(spots[i], h));
-                    let accrued = crate::cashflows::exercise_accrued_amount(
-                        &contract.coupons,
-                        date,
-                        spec.face_per_unit,
-                    );
-                    let winners = (0..states)
-                        .map(|state| {
-                            contract
-                                .event_book
-                                .conflict_policy
-                                .priority
-                                .iter()
-                                .find(|priority| match priority {
-                                    crate::events::ExerciseConflictPriority::IssuerCall => {
-                                        spec.issuer_calls.iter().any(|call| {
-                                            date >= call.start_date
-                                                && date <= call.end_date
-                                                && call
-                                                    .hard_protection_until
-                                                    .is_none_or(|d| date > d)
-                                                && !call.call_waivers.iter().any(|w| {
-                                                    date >= w.start_date && date <= w.end_date
-                                                })
-                                                && (call.trigger.is_none() || state == mc)
-                                                && {
-                                                    let put_value = spec
-                                                        .holder_puts
-                                                        .iter()
-                                                        .filter(|put| {
-                                                            date >= put.start_date
-                                                                && date <= put.end_date
-                                                                && (put.trigger.is_none()
-                                                                    || state == mc + mp)
-                                                        })
-                                                        .map(|put| {
-                                                            (put.price
-                                                                + if put.clean_price {
-                                                                    accrued
-                                                                } else {
-                                                                    0.0
-                                                                })
-                                                                * principal_at_step
-                                                                / spec.face_per_unit
-                                                        })
-                                                        .fold(v[l * states + state][i], f64::max);
-                                                    let call_price = (call.price
-                                                        + if call.clean_price {
-                                                            accrued
-                                                        } else {
-                                                            0.0
-                                                        })
-                                                        * principal_at_step
-                                                        / spec.face_per_unit;
-                                                    effective_call_ceiling_with_notice(
-                                                        call_price,
-                                                        call.notice_days,
-                                                        contract.conversion_is_available(date),
-                                                        principal_at_step / spec.face_per_unit
-                                                            * ratio(strike),
-                                                        spots[i],
-                                                        r,
-                                                        borrow,
-                                                        local_hazard,
-                                                        local_sigma,
-                                                    ) < put_value
-                                                }
-                                        })
-                                    }
-                                    crate::events::ExerciseConflictPriority::HolderPut => {
-                                        spec.holder_puts.iter().any(|put| {
-                                            date >= put.start_date
-                                                && date <= put.end_date
-                                                && (put.trigger.is_none() || state == mc + mp)
-                                        })
-                                    }
-                                    _ => false,
-                                })
-                                .copied()
-                        })
-                        .collect::<Vec<_>>();
-                    for call in &spec.issuer_calls {
-                        if date < call.start_date
-                            || date > call.end_date
-                            || call.hard_protection_until.is_some_and(|d| date <= d)
-                            || call
-                                .call_waivers
-                                .iter()
-                                .any(|w| date >= w.start_date && date <= w.end_date)
-                        {
-                            continue;
-                        }
-                        let call_price = (call.price
-                            + if call.clean_price { accrued } else { 0.0 })
-                            * principal_at_step
-                            / spec.face_per_unit;
-                        let ceiling = effective_call_ceiling_with_notice(
-                            call_price,
-                            call.notice_days,
-                            contract.conversion_is_available(date),
-                            principal_at_step / spec.face_per_unit * ratio(strike),
-                            spots[i],
-                            r,
-                            borrow,
-                            local_hazard,
-                            local_sigma,
-                        );
-                        let eligible: Vec<_> = if call.trigger.is_some() {
-                            vec![mc]
-                        } else {
-                            (0..states).collect()
-                        };
+                    if call.is_some() || put.is_some() {
+                        let convertible = contract.conversion_is_available(date);
+                        let conversion_ratio =
+                            principal_at_step / spec.face_per_unit * ratio(strike);
+                        let local_sigma = config
+                            .jdcev
+                            .map_or(sigma, |p| p.local_volatility(spots[i], sigma));
+                        let local_hazard = config.jdcev.map_or(h, |p| p.local_hazard(spots[i], h));
+                        let call = call.map(|(price, days, triggered)| {
+                            let ceiling = effective_call_ceiling_with_notice(
+                                price,
+                                days,
+                                convertible,
+                                conversion_ratio,
+                                spots[i],
+                                r,
+                                borrow,
+                                local_hazard,
+                                local_sigma,
+                            );
+                            (price, days, triggered, ceiling)
+                        });
+                        let put = put.map(|(price, days, triggered)| {
+                            (
+                                price,
+                                triggered,
+                                effective_put_floor_with_notice(price, days, r, local_hazard),
+                            )
+                        });
                         let neutral_v = v[l * states][i];
                         let neutral_b = b[l * states][i];
-                        for s in eligible {
-                            if winners[s]
-                                != Some(crate::events::ExerciseConflictPriority::IssuerCall)
+                        for state in 0..states {
+                            let index = l * states + state;
+                            let put =
+                                put.filter(|(_, triggered, _)| !triggered || state == mc + mp);
+                            if let Some((price, days, triggered, ceiling)) = call
+                                && (!triggered || state == mc)
+                                && (put.is_none() || !put_first)
+                                && ceiling
+                                    < put.map_or(v[index][i], |(price, ..)| v[index][i].max(price))
                             {
-                                continue;
+                                let p = config.call_exercise_probability_when_active;
+                                let waived_v = if triggered { neutral_v } else { v[index][i] };
+                                let waived_b = if triggered { neutral_b } else { b[index][i] };
+                                let called_bond = call_cash_component(
+                                    v[index][i],
+                                    b[index][i],
+                                    convertible,
+                                    conversion_ratio * spots[i],
+                                    price,
+                                    days,
+                                    ceiling,
+                                );
+                                v[index][i] =
+                                    p * smooth_min(v[index][i], ceiling, config.smoothing_width)
+                                        + (1.0 - p) * waived_v;
+                                b[index][i] = p * called_bond + (1.0 - p) * waived_b;
+                            } else if let Some((_, _, floor)) = put {
+                                b[index][i] = put_cash_component(v[index][i], b[index][i], floor);
+                                v[index][i] =
+                                    smooth_max(v[index][i], floor, config.smoothing_width);
                             }
-                            let index = l * states + s;
-                            let p = config.call_exercise_probability_when_active;
-                            let waived_v = if call.trigger.is_some() {
-                                neutral_v
-                            } else {
-                                v[index][i]
-                            };
-                            let waived_b = if call.trigger.is_some() {
-                                neutral_b
-                            } else {
-                                b[index][i]
-                            };
-                            let called_bond = call_cash_component(
-                                v[index][i],
-                                b[index][i],
-                                contract.conversion_is_available(date),
-                                conv,
-                                call_price,
-                                call.notice_days,
-                                ceiling,
-                            );
-                            v[index][i] =
-                                p * smooth_min(v[index][i], ceiling, config.smoothing_width)
-                                    + (1.0 - p) * waived_v;
-                            b[index][i] = p * called_bond + (1.0 - p) * waived_b;
-                        }
-                    }
-                    for put in &spec.holder_puts {
-                        if date < put.start_date || date > put.end_date {
-                            continue;
-                        }
-                        let put_price = (put.price + if put.clean_price { accrued } else { 0.0 })
-                            * principal_at_step
-                            / spec.face_per_unit;
-                        let put_floor = effective_put_floor_with_notice(
-                            put_price,
-                            put.notice_days,
-                            r,
-                            local_hazard,
-                        );
-                        let eligible: Vec<_> = if put.trigger.is_some() {
-                            vec![mc + mp]
-                        } else {
-                            (0..states).collect()
-                        };
-                        for s in eligible {
-                            if winners[s]
-                                != Some(crate::events::ExerciseConflictPriority::HolderPut)
-                            {
-                                continue;
-                            }
-                            let index = l * states + s;
-                            b[index][i] = put_cash_component(v[index][i], b[index][i], put_floor);
-                            v[index][i] =
-                                smooth_max(v[index][i], put_floor, config.smoothing_width);
                         }
                     }
                     let reset_eligible = spec.resets.iter().any(|reset| {
@@ -944,12 +825,15 @@ fn coupled_clause_core(
                 }
             }
         }
-        // Redemption cash belongs to continuation, not to a pre-redemption conversion.
-        if let Some(date) = event_date.filter(|_| !terminal) {
+        // A holder converting before amortization forfeits its cash payment.
+        if let Some(date) = event_date {
             let cash: f64 = contract
                 .events_on(date)
                 .iter()
-                .filter(|e| matches!(e.kind, EventKind::Redemption))
+                .filter(|e| {
+                    matches!(e.kind, EventKind::Redemption)
+                        && (!terminal || contract.partial_redemption_fraction(e).is_some())
+                })
                 .map(|e| e.cash_amount)
                 .sum();
             for slice in v.iter_mut().chain(b.iter_mut()) {
@@ -959,14 +843,15 @@ fn coupled_clause_core(
             }
         }
         if conversion_available {
+            let before_payment = event_date.map_or(principal_at_step, |date| {
+                principal_schedule.at((date.add_days(-1) - contract.valuation_date) as f64 / 365.0)
+            });
             for (l, strike) in strikes.iter().enumerate() {
                 for state in 0..states {
                     for i in 0..m {
                         let index = l * states + state;
-                        let conversion = event_date.map_or(principal_at_step, principal_before)
-                            / spec.face_per_unit
-                            * ratio(*strike)
-                            * spots[i];
+                        let conversion =
+                            before_payment / spec.face_per_unit * ratio(*strike) * spots[i];
                         if conversion > v[index][i] {
                             b[index][i] = 0.0;
                         }
@@ -976,7 +861,7 @@ fn coupled_clause_core(
                 }
             }
         }
-        if let Some(date) = event_date.filter(|_| !terminal) {
+        if let Some(date) = event_date {
             let coupon: f64 = contract
                 .events_on(date)
                 .iter()

@@ -424,3 +424,100 @@ fn two_legs_exposed_to_the_same_cpi_ratio_cannot_determine_two_nodes() {
         Err(MonthlyZeroError::InvalidLadder)
     ));
 }
+
+#[test]
+fn monthly_zero_curve_and_bootstrap_tape_rollback_on_err_zero_leak() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_inflation::{DatedZciisAdHelper, bootstrap_monthly_zero_curve};
+
+    let guard = TapeScope::guard();
+    let index = MonthlyCpiIndex::uk_rpi();
+    let hist =
+        MonthlyCpiHistory::try_new(&index, vec![(d(2023, 12, 1), 100.), (base_month(), 100.)])
+            .unwrap();
+    let clock = DayCounter::Act365Fixed;
+    let r_tv = TapeScope::with_active(|t| t.input(0.037));
+    let disc = FlatForwardCurve::new(ref_date(), r_tv);
+    let q0 = TapeScope::with_active(|t| t.input(0.0));
+    let q1 = TapeScope::with_active(|t| t.input(0.0));
+    let end = d(2025, 6, 15);
+    let mk_ad = |lag, q, p| {
+        DatedZciisAdHelper::new(
+            trade(
+                ref_date(),
+                end,
+                end,
+                end.add_days(lag),
+                CpiInterpolation::Linear,
+            ),
+            q,
+            p,
+        )
+        .unwrap()
+    };
+
+    // 1. Failing bootstrap_monthly_zero_curve rolls back all PrimalYieldCurve Newton ops.
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        bootstrap_monthly_zero_curve(
+            MonthlyZeroTerms {
+                base_cpi: 100.,
+                ..terms(false)
+            },
+            ref_date(),
+            &hist,
+            &disc,
+            &clock,
+            SwapValuationDates::at(ref_date()),
+            &[
+                mk_ad(0, q0, MonthlyZeroPillar::Dominant),
+                mk_ad(2, q1, MonthlyZeroPillar::LastUsed),
+            ],
+            None,
+        ),
+        Err(MonthlyZeroError::InvalidLadder)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 2. Failing zero_rate & monthly_level (linear extrapolation below -1) roll back interpolator ops.
+    let z0 = TapeScope::with_active(|t| t.input(0.02));
+    let z1 = TapeScope::with_active(|t| t.input(-0.90));
+    let steep = MonthlyZeroCurve::new(
+        terms(false),
+        vec![base_month(), d(2024, 7, 1)],
+        vec![z0, z1],
+    )
+    .unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        steep.zero_rate(d(2026, 1, 1)),
+        Err(MonthlyZeroError::InvalidValue)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(matches!(
+        steep.monthly_level(d(2026, 1, 1)),
+        Err(MonthlyZeroError::InvalidValue)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 3. Failing DatedZciisAdHelper::implied_quote rolls back all ops.
+    let helper = mk_ad(0, TapeVar::from_f64(0.02), MonthlyZeroPillar::Dominant);
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        helper
+            .implied_quote(
+                &steep,
+                ref_date(),
+                &hist,
+                &disc,
+                &clock,
+                SwapValuationDates::at(ref_date()),
+            )
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}

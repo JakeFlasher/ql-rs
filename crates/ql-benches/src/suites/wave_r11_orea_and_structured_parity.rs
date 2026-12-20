@@ -12,8 +12,8 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use crate::harness::{
-    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, patch_row_parity,
-    run_comparison_ordered, zero_sample_row,
+    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, max_abs_diff,
+    patch_row_parity, run_comparison_ordered, zero_sample_row,
 };
 use ql_ad::{Real, TapeScope};
 use ql_credit::{
@@ -524,7 +524,7 @@ pub fn benchmark_crif_simm_v28_portfolio_aggregation_ordered(
     let last_base = RefCell::new(SimmBatchTrace::default());
     let last_sota = RefCell::new(SimmBatchTrace::default());
 
-    let mut row = run_comparison_ordered(
+    let row = run_comparison_ordered(
         id,
         desc,
         BenchConfig {
@@ -579,28 +579,28 @@ pub fn benchmark_crif_simm_v28_portfolio_aggregation_ordered(
         sota.post_im[0]
     );
 
-    let mut max_diff = 0.0_f64;
-    for (a, b) in sota
-        .call_im
-        .iter()
-        .zip(&base.call_im)
-        .chain(sota.post_im.iter().zip(&base.post_im))
-        .chain(
-            sota.product_base_margins
-                .iter()
-                .zip(&base.product_base_margins),
-        )
-        .chain(sota.risk_class_totals.iter().zip(&base.risk_class_totals))
-    {
-        assert_eq!(
-            a.to_bits(),
-            b.to_bits(),
-            "Suite 1 SIMM bit mismatch: {a:.17e} vs {b:.17e}"
-        );
-        max_diff = max_diff.max((a - b).abs());
+    for (label, a, b) in [
+        ("call IM", &base.call_im, &sota.call_im),
+        ("post IM", &base.post_im, &sota.post_im),
+        (
+            "product margin",
+            &base.product_base_margins,
+            &sota.product_base_margins,
+        ),
+        (
+            "risk class",
+            &base.risk_class_totals,
+            &sota.risk_class_totals,
+        ),
+    ] {
+        assert_eq!(a.len(), b.len(), "SIMM {label} count");
+        for (i, (a, b)) in a.iter().zip(b).enumerate() {
+            assert!(
+                a.is_finite() && a.to_bits() == b.to_bits(),
+                "SIMM {label}[{i}] mismatch: {a:.17e} vs {b:.17e}"
+            );
+        }
     }
-
-    patch_row_parity(&mut row, max_diff);
     row
 }
 
@@ -855,25 +855,24 @@ pub fn benchmark_cg_xva_reverse_aad_netting_set_greeks_ordered(
     let fd = last_fd.into_inner();
     let aad = last_aad.into_inner();
     assert!(aad.tape_ops > 0, "AAD sweep must record ArenaTape ops");
-    assert_eq!(fd.cva_grads.len(), aad.cva_grads.len());
-
-    let mut max_diff = (fd.cva - aad.cva)
-        .abs()
-        .max((fd.total_xva - aad.total_xva).abs());
-    assert!(
-        max_diff < 1e-12,
-        "Suite 2 primal CVA/TotalXVA mismatch: {max_diff:.3e}"
+    assert_eq!(fd.cva_grads.len(), fd.total_xva_grads.len());
+    let primal = max_abs_diff(
+        "CVA/Total XVA",
+        &[fd.cva, fd.total_xva],
+        &[aad.cva, aad.total_xva],
     );
-    for i in 0..fd.cva_grads.len() {
-        let dc = (fd.cva_grads[i] - aad.cva_grads[i]).abs();
-        let dt = (fd.total_xva_grads[i] - aad.total_xva_grads[i]).abs();
-        assert!(
-            dc < tol && dt < tol,
-            "Suite 2 grad[{i}] mismatch: dc={dc:.3e}, dt={dt:.3e}"
-        );
-        max_diff = max_diff.max(dc).max(dt);
-    }
-
+    assert!(
+        primal < 1e-12,
+        "Suite 2 primal CVA/Total XVA mismatch: {primal:.3e}"
+    );
+    let max_diff = primal
+        .max(max_abs_diff("CVA Greeks", &fd.cva_grads, &aad.cva_grads))
+        .max(max_abs_diff(
+            "XVA Greeks",
+            &fd.total_xva_grads,
+            &aad.total_xva_grads,
+        ));
+    assert!(max_diff < tol, "Suite 2 gradient mismatch: {max_diff:.3e}");
     patch_row_parity(&mut row, max_diff);
     row
 }
@@ -1145,7 +1144,6 @@ struct PnlParBatchOutput {
     scenario_pnls: Vec<f64>,
     delta_only_pnls: Vec<f64>,
     usd_par_dv01: [f64; 5],
-    par_stress_invariance_err: f64,
 }
 
 impl PnlParBatchOutput {
@@ -1232,7 +1230,6 @@ pub fn benchmark_dag_dual2_pnl_explain_and_par_conversion_ordered(
     let fd_bump = 1e-5_f64;
     let last_base = RefCell::new(PnlParBatchOutput::default());
     let last_sota = RefCell::new(PnlParBatchOutput::default());
-    let last_invariance_err = RefCell::new(0.0_f64);
 
     let mut row = run_comparison_ordered(
         id,
@@ -1277,7 +1274,6 @@ pub fn benchmark_dag_dual2_pnl_explain_and_par_conversion_ordered(
                 scenario_pnls,
                 delta_only_pnls: Vec::new(),
                 usd_par_dv01,
-                par_stress_invariance_err: 0.0,
             };
             let summary = out.summary();
             *last_base.borrow_mut() = out;
@@ -1346,7 +1342,6 @@ pub fn benchmark_dag_dual2_pnl_explain_and_par_conversion_ordered(
                 scenario_pnls: taylor.iter().map(|p| p.total_taylor_pnl).collect(),
                 delta_only_pnls: taylor.iter().map(|p| p.first_order_delta_pnl).collect(),
                 usd_par_dv01,
-                par_stress_invariance_err: 0.0,
             };
             let summary = out.summary();
             *last_sota.borrow_mut() = out;
@@ -1354,47 +1349,45 @@ pub fn benchmark_dag_dual2_pnl_explain_and_par_conversion_ordered(
         },
     );
 
-    // Post-timing first-order P&L invariance verification across all par stress scenarios.
-    {
-        let base_usd_sys = build_usd_dual_curve_system(as_of, &base_usd_quotes);
-        let par_converter = ZeroToParConverter::from_multicurve_system(
-            &base_usd_sys,
-            &usd_par_insts,
-            ParJacobianRegularization::default(),
-        )
-        .expect("USD ZeroToParConverter");
-        let sota_dv01 = last_sota.borrow().usd_par_dv01;
-        let delta_zero_usd = par_converter
-            .convert_par_to_zero(&sota_dv01)
-            .expect("par-to-zero");
-        let mut max_inv = 0.0_f64;
-        for par_sh in &usd_par_shifts {
-            let dz = par_converter
-                .convert_par_stress_to_zero_shifts(par_sh)
-                .expect("par stress");
-            let lhs: f64 = delta_zero_usd.iter().zip(&dz).map(|(&a, &b)| a * b).sum();
-            let rhs: f64 = sota_dv01.iter().zip(par_sh).map(|(&a, &b)| a * b).sum();
-            max_inv = max_inv.max((lhs - rhs).abs());
-        }
-        *last_invariance_err.borrow_mut() = max_inv;
-    }
-    last_sota.borrow_mut().par_stress_invariance_err = *last_invariance_err.borrow();
-
     let base = last_base.into_inner();
     let sota = last_sota.into_inner();
     assert_eq!(base.scenario_pnls.len(), n_scenarios);
 
-    let (mut max_taylor_err, mut max_delta_err) = (0.0_f64, 0.0_f64);
-    for s in 0..n_scenarios {
-        let t_err = (sota.scenario_pnls[s] - base.scenario_pnls[s]).abs();
-        let d_err = (sota.delta_only_pnls[s] - base.scenario_pnls[s]).abs();
-        assert!(
-            t_err < tol,
-            "Suite 3 scenario {s} Taylor diff={t_err:.3e} >= {tol:.3e}"
-        );
-        max_taylor_err = max_taylor_err.max(t_err);
-        max_delta_err = max_delta_err.max(d_err);
+    // Check first-order P&L invariance across all par stresses after timing.
+    let base_usd_sys = build_usd_dual_curve_system(as_of, &base_usd_quotes);
+    let par_converter = ZeroToParConverter::from_multicurve_system(
+        &base_usd_sys,
+        &usd_par_insts,
+        ParJacobianRegularization::default(),
+    )
+    .expect("USD ZeroToParConverter");
+    let delta_zero_usd = par_converter
+        .convert_par_to_zero(&sota.usd_par_dv01)
+        .expect("par-to-zero");
+    let mut max_inv = 0.0_f64;
+    for par_sh in &usd_par_shifts {
+        let dz = par_converter
+            .convert_par_stress_to_zero_shifts(par_sh)
+            .expect("par stress");
+        assert_eq!(delta_zero_usd.len(), dz.len());
+        let lhs: f64 = delta_zero_usd.iter().zip(&dz).map(|(&a, &b)| a * b).sum();
+        let rhs: f64 = sota
+            .usd_par_dv01
+            .iter()
+            .zip(par_sh)
+            .map(|(&a, &b)| a * b)
+            .sum();
+        let err = (lhs - rhs).abs();
+        assert!(err < 1e-11, "Suite 3 P&L invariance failed: {err:.3e}");
+        max_inv = max_inv.max(err);
     }
+
+    let max_taylor_err = max_abs_diff("Taylor P&L", &base.scenario_pnls, &sota.scenario_pnls);
+    let max_delta_err = max_abs_diff("Delta P&L", &base.scenario_pnls, &sota.delta_only_pnls);
+    assert!(
+        max_taylor_err < tol,
+        "Suite 3 Taylor diff={max_taylor_err:.3e} >= {tol:.3e}"
+    );
     assert!(
         max_taylor_err < max_delta_err,
         "Taylor error ({max_taylor_err:.3e}) must improve on first-order Delta ({max_delta_err:.3e})"
@@ -1407,17 +1400,7 @@ pub fn benchmark_dag_dual2_pnl_explain_and_par_conversion_ordered(
         assert!(rel < 1e-5, "Suite 3 USD Par DV01[{k}] rel err={rel:.3e}");
         max_par_err = max_par_err.max(rel);
     }
-    assert!(
-        sota.par_stress_invariance_err < 1e-11,
-        "Suite 3 P&L invariance failed"
-    );
-
-    patch_row_parity(
-        &mut row,
-        max_taylor_err
-            .max(max_par_err)
-            .max(sota.par_stress_invariance_err),
-    );
+    patch_row_parity(&mut row, max_taylor_err.max(max_par_err).max(max_inv));
     row
 }
 
@@ -1594,24 +1577,21 @@ pub fn benchmark_multileg_bermudan_lgm_convolution_vs_fd_ordered(
     );
 
     let (fd, conv) = (last_fd.into_inner(), last_conv.into_inner());
-    assert_eq!(fd.european_npvs.len(), conv.european_npvs.len());
+    let max_diff = max_abs_diff(
+        "Bermudan and underlying",
+        &[fd.npv, fd.underlying_npv],
+        &[conv.npv, conv.underlying_npv],
+    )
+    .max(max_abs_diff(
+        "European NPVs",
+        &fd.european_npvs,
+        &conv.european_npvs,
+    ));
     let max_euro = conv.european_npvs.iter().copied().fold(0.0_f64, f64::max);
     assert!(
         conv.npv > max_euro + 1e-4,
         "Bermudan PV must strictly exceed best European"
     );
-
-    let mut max_diff = (fd.npv - conv.npv)
-        .abs()
-        .max((fd.underlying_npv - conv.underlying_npv).abs());
-    for (i, (&ef, &ec)) in fd.european_npvs.iter().zip(&conv.european_npvs).enumerate() {
-        let diff = (ef - ec).abs();
-        assert!(
-            diff < tol,
-            "Suite 4 European[{i}] diff={diff:.3e} >= {tol:.3e}"
-        );
-        max_diff = max_diff.max(diff);
-    }
     assert!(
         max_diff < tol,
         "Suite 4 Bermudan Conv vs FD max_diff={max_diff:.3e} >= {tol:.3e}"
@@ -1967,21 +1947,17 @@ pub fn benchmark_rpa_analytic_jamshidian_vs_hybrid_mc_ordered(
     );
 
     let (mc, an) = (last_mc.into_inner(), last_analytic.into_inner());
-    assert_eq!(mc.option_pvs.len(), an.option_pvs.len());
     assert!(an.protection_leg_npv > 0.0 && an.fair_fee_rate > 0.0);
-
-    let mut max_diff = (mc.protection_leg_npv - an.protection_leg_npv)
-        .abs()
-        .max((mc.fair_fee_rate - an.fair_fee_rate).abs())
-        .max((mc.npv - an.npv).abs());
-    for (m, (&omc, &oan)) in mc.option_pvs.iter().zip(&an.option_pvs).enumerate() {
-        let d = (omc - oan).abs();
-        assert!(
-            d < tol,
-            "Suite 5 interval[{m}] option PV diff={d:.3e} >= {tol:.3e}"
-        );
-        max_diff = max_diff.max(d);
-    }
+    let max_diff = max_abs_diff(
+        "RPA protection leg, fee and NPV",
+        &[mc.protection_leg_npv, mc.fair_fee_rate, mc.npv],
+        &[an.protection_leg_npv, an.fair_fee_rate, an.npv],
+    )
+    .max(max_abs_diff(
+        "RPA option PVs",
+        &mc.option_pvs,
+        &an.option_pvs,
+    ));
     assert!(
         max_diff < tol,
         "Suite 5 RPA max_diff={max_diff:.3e} >= {tol:.3e}"

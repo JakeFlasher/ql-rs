@@ -88,6 +88,103 @@ fn all_five_1d_solvers_converge_and_handle_zero_derivative_guesses() {
 }
 
 #[test]
+fn root_solvers_require_progress_on_unbalanced_residuals() {
+    for width in [f64::from_bits(1), f64::MAX] {
+        assert_eq!(bisection_solve(|x| x, -width, width, 0.0, 1), Ok(0.0));
+        assert_eq!(false_position_solve(|x| x, -width, width, 0.0, 1), Ok(0.0));
+        assert_eq!(secant_solve(|x| x, width, -width, 0.0, 1), Ok(0.0));
+    }
+    for (a, b) in [(0.0, 100.0), (100.0, 0.0)] {
+        // The first secant step is only 1e-18, yet the residual is still -1.
+        let f = |x: f64| x.powi(10) - 1.0;
+        assert_eq!(secant_solve(f, a, b, 1e-12, 100), Err(MathError::Singular));
+        let root = false_position_solve(f, a, b, 1e-12, 100).unwrap();
+        assert_close(root, 1.0, 1e-12, "Illinois");
+
+        // Ridders' scaled radicand underflows on the first panel.
+        let skewed = |x: f64| (x - 25.0) * 1e-200 + (x - 50.0).max(0.0) * 1e200;
+        assert_eq!(ridder_solve(skewed, a, b, 1e-12, 100), Ok(25.0));
+    }
+}
+
+#[test]
+fn secant_uses_the_last_nonzero_slope_before_rounding_stalls() {
+    for scale in [1.0, 1e-200, 1e200] {
+        let root = secant_solve(|x| scale * (x * x - 7.0), 2.0, 4.0, 1e-12, 100).unwrap();
+        assert_close(root, 7.0_f64.sqrt(), 1e-12, "rounded secant root");
+    }
+    let tiny = secant_solve(|x| x + 1e-20, -1e308, 1e308, 1e-24, 100).unwrap();
+    assert_close(tiny, -1e-20, 1e-24, "underflowing residual ratio");
+    // Both the sampled and projected displacements are tiny on this positive plateau.
+    for amplitude in [1e-14, 0.9] {
+        let positive = |x: f64| 1.0 + amplitude * (1e60 * x).tanh();
+        assert!(secant_solve(positive, 0.0, 1e-60, 1e-12, 100).is_err());
+    }
+}
+
+#[test]
+fn newton_safe_rechecks_tiny_steps_across_a_steep_transition() {
+    for (a, b, scale) in [(-2.0, 2.0, 1e18), (2.0, -2.0, 1e30)] {
+        let f = |x: f64| {
+            assert!((-2.0..=2.0).contains(&x));
+            let t = (scale * x).tanh();
+            (x - 1.0 + 0.1 * t, 1.0 + 0.1 * scale * (1.0 - t * t))
+        };
+        assert_eq!(
+            newton_safe_solve(f, a, b, 1e-12, 1),
+            Err(MathError::MaxIterations)
+        );
+        let root = newton_safe_solve(f, a, b, 1e-12, 100).unwrap();
+        assert_close(root, 0.9, 1e-12, "steep transition");
+        assert!(f(root).0.abs() <= 1e-12);
+    }
+}
+
+#[test]
+fn root_solvers_keep_newton_probes_in_bounds_at_any_residual_scale() {
+    for scale in [1e-200, 1.0, 1e200] {
+        let root = newton_safe_solve_with_guess(
+            |x| {
+                assert!((0.0..=1.0).contains(&x), "out-of-bracket probe: {x}");
+                (
+                    (x.powi(6) - 0.95_f64.powi(6)) * scale,
+                    6.0 * x.powi(5) * scale,
+                )
+            },
+            1.0,
+            0.0,
+            0.8,
+            1e-12,
+            100,
+        )
+        .unwrap();
+        assert_close(root, 0.95, 1e-12, "safeguarded Newton");
+    }
+}
+
+#[test]
+fn rejected_root_probes_do_not_rewind_a_replacement_tape() {
+    let replace_recording = || {
+        TapeScope::start_recording();
+        TapeScope::with_active(|t| (t.input(2.0), t.input(3.0)));
+        f64::NAN
+    };
+    for newton in [false, true] {
+        let guard = TapeScope::guard();
+        TapeScope::with_active(|t| t.input(1.0));
+        TapeScope::set_mark();
+        let solve = if newton {
+            try_newton_safe_solve_ad(|_| (replace_recording(), 1.0), 0.0, 1.0, 1e-8, 10)
+        } else {
+            try_bisection_solve_ad(|_| replace_recording(), 0.0, 1.0, 1e-8, 10)
+        };
+        assert_eq!(solve, Err(MathError::NonFiniteEvaluation));
+        let tape = guard.stop().unwrap();
+        assert_eq!((tape.len(), tape.mark()), (2, 0));
+    }
+}
+
+#[test]
 fn all_five_try_solve_ad_wrappers_lift_exact_dual2_and_reverse_tape_hessians() {
     // Solve q * x^2 - p = 0 => x*(p, q) = sqrt(p / q) at (p, q) = (2.0, 3.0).
     let expected = (Dual2::<2>::variable(2.0, 0) / Dual2::variable(3.0, 1)).sqrt();
@@ -420,6 +517,16 @@ fn monotone_spread_bracketing_and_brent_guards_and_error_propagation() {
     let root =
         solve_monotone_spread_brent(-0.037, 1.0, 100, "no_root", |s| Ok(Some(s - 0.037))).unwrap();
     assert_close(root, 0.037, 1e-15, "monotone spread brent root");
+
+    for sign in [-1.0, 1.0] {
+        let (root, (lo, hi)) =
+            ql_math::solve_monotone_spread_with_bracket(-1.5, sign * 1e308, 100, "no_root", |x| {
+                Ok(Some(sign * x / 1e308 - 1.5))
+            })
+            .unwrap();
+        assert!((lo..=hi).contains(&root));
+        assert_close(root / 1e308, sign * 1.5, 1e-14, "finite endpoint");
+    }
 
     // Fatal Err inside Brent refinement after initial [0.02, 0.04] bracketing must propagate.
     let err = solve_monotone_spread_brent(-0.03, 1.0, 100, "no_root", |s| {

@@ -51,3 +51,6 @@ pub use call_quote_repair::*;
 
 pub mod bass_lv_and_multiperiod_mot;
 pub use bass_lv_and_multiperiod_mot::*;
+
+pub mod joint_spx_vix_mot;
+pub use joint_spx_vix_mot::*;

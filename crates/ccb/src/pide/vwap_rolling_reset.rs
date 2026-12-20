@@ -477,29 +477,19 @@ fn passive_action_affine(action: &CorporateAction) -> Option<(f64, f64, f64)> {
             )
         }
         CorporateAction::RightsIssue {
-            subscription_price,
-            rights_ratio,
+            subscription_price: price,
+            rights_ratio: ratio,
             ..
-        } if subscription_price.is_finite() && rights_ratio.is_finite() && *rights_ratio >= 0.0 => {
-            let denominator = 1.0 + *rights_ratio;
-            (
-                1.0 / denominator,
-                *rights_ratio * *subscription_price / denominator,
-                denominator,
-            )
         }
-        CorporateAction::AdditionalIssue {
-            issue_price,
-            additional_ratio,
+        | CorporateAction::AdditionalIssue {
+            issue_price: price,
+            additional_ratio: ratio,
             ..
-        } if issue_price.is_finite()
-            && additional_ratio.is_finite()
-            && *additional_ratio >= 0.0 =>
-        {
-            let denominator = 1.0 + *additional_ratio;
+        } if price.is_finite() && ratio.is_finite() && *ratio >= 0.0 => {
+            let denominator = 1.0 + *ratio;
             (
                 1.0 / denominator,
-                *additional_ratio * *issue_price / denominator,
+                *ratio * *price / denominator,
                 denominator,
             )
         }
@@ -3026,26 +3016,12 @@ fn post_action_hist(
     let common = if put_claim || context.notice.is_some_and(|claim| claim.start == date) {
         0.0
     } else {
-        events
-            .iter()
-            .filter(|event| {
-                crate::resolve::is_common_due_cash(context.problem.contract, event)
-                    && !(matches!(event.kind, EventKind::Redemption)
-                        && event.source_id == "redemption")
-            })
-            .map(|event| event.cash_amount)
-            .sum::<f64>()
+        crate::resolve::common_due_cash(context.problem.contract, events)
     };
     let redemption = if context.notice.is_some() {
         0.0
     } else {
-        events
-            .iter()
-            .filter(|event| {
-                matches!(event.kind, EventKind::Redemption) && event.source_id == "redemption"
-            })
-            .map(|event| event.cash_amount)
-            .sum::<f64>()
+        crate::resolve::final_redemption_cash(context.problem.contract, events)
     };
     for history in 0..context.legal.count {
         for i in 0..4 * n {
@@ -3233,34 +3209,9 @@ fn terminal_grid(
         problem.contract.spec.spec.maturity_date,
         ql_time::BusinessDayConvention::Following,
     )?;
-    let redemption_events = problem
-        .contract
-        .events_on(maturity)
-        .iter()
-        .filter(|event| {
-            matches!(event.kind, EventKind::Redemption) && event.source_id == "redemption"
-        })
-        .map(|event| event.cash_amount)
-        .sum::<f64>();
-    let redemption = if redemption_events.is_finite() && redemption_events > 0.0 {
-        redemption_events
-    } else {
-        problem.contract.outstanding_principal_after_events_at(
-            (maturity - problem.contract.valuation_date) as f64 / 365.0,
-        )
-    };
+    // post_action_hist initializes every terminal state, including dated default.
     let mut values = vec![vec![jc(0.0); 4 * n]; legal.count];
     let mut cash = values.clone();
-    for row in values.iter_mut().chain(cash.iter_mut()) {
-        for (i, value) in row.iter_mut().enumerate() {
-            let state = i / n;
-            *value = jc(if state == 0 || state == 2 {
-                redemption
-            } else {
-                0.0
-            });
-        }
-    }
     let empty_notices = BTreeMap::new();
     let mut context = HistEventContext {
         problem,
@@ -3506,11 +3457,11 @@ fn historical_accumulations(
     (u, l)
 }
 
-fn tensor_shape(upper: usize, lower: usize, legal: &LegalLayers, n: usize) -> Tensor {
+fn tensor_shape(upper: usize, lower: usize, legal_count: usize, n: usize) -> Tensor {
     (0..upper)
         .map(|_| {
             (0..lower)
-                .map(|_| vec![vec![jc(0.0); 4 * n]; legal.count])
+                .map(|_| vec![vec![jc(0.0); 4 * n]; legal_count])
                 .collect()
         })
         .collect()
@@ -3583,111 +3534,20 @@ fn axis_cell_half(grid: &[f64], q: usize, projection: CbVwapRollingProjection) -
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pull_l_axis(
-    eb: &EbContext<'_>,
-    projection: CbVwapRollingProjection,
-    values: &Tensor,
-    cash: &Tensor,
-    source_grid: &[f64],
-    destination_grid: &[f64],
-    pad: f64,
-    dv: VwapJet,
-    rebase_alpha: f64,
-    rebase_beta: f64,
-    initial: Option<VwapJet>,
-    diag: &mut VwapDiagnostics,
-) -> Result<(Tensor, Tensor), CbPricingError> {
-    let nu = values.len();
-    let n = eb.spots.len();
-    let legal_count = values[0][0].len();
-    let nl = destination_grid.len();
-    let mut out = (0..nu)
-        .map(|_| {
-            (0..nl)
-                .map(|_| vec![vec![jc(0.0); 4 * n]; legal_count])
-                .collect::<Vec<_>>()
-        })
-        .collect::<Tensor>();
-    let mut out_cash = out.clone();
-    let coordinate: Vec<_> = source_grid.iter().map(|x| jc(*x)).collect();
-    let unit = vec![jc(1.0); source_grid.len()];
-    let mut line = vec![jc(0.0); source_grid.len()];
-    let mut line_cash = vec![jc(0.0); source_grid.len()];
-    for u in 0..nu {
-        for q in 0..nl {
-            let half = axis_cell_half(destination_grid, q, projection);
-            for h in 0..legal_count {
-                for i in 0..4 * n {
-                    let state = i / n;
-                    let j = i % n;
-                    let spot = if state < 2 { eb.stock(j) } else { jc(0.0) };
-                    let restated_spot = spot * rebase_alpha + jc(rebase_beta);
-                    let base = initial.unwrap_or_else(|| jc(destination_grid[q]));
-                    let target = base + dv * (0.5 * restated_spot);
-                    let actual_coordinate = interpolate_axis(
-                        source_grid,
-                        pad,
-                        projection,
-                        eb.left.get(),
-                        eb,
-                        &coordinate,
-                        target,
-                        half,
-                    )?;
-                    let residual = (actual_coordinate.val - target.val).abs()
-                        / (1.0 + target.val.abs() + (0.5 * dv.val * restated_spot.val).abs());
-                    diag.accumulator_residual = diag.accumulator_residual.max(residual);
-                    let mass = interpolate_axis(
-                        source_grid,
-                        pad,
-                        projection,
-                        eb.left.get(),
-                        eb,
-                        &unit,
-                        target,
-                        half,
-                    )?;
-                    diag.mass_residual = diag.mass_residual.max((mass.val - 1.0).abs());
-                    for (r, value) in line.iter_mut().enumerate() {
-                        *value = values[u][r][h][i];
-                        line_cash[r] = cash[u][r][h][i];
-                    }
-                    out[u][q][h][i] = interpolate_axis(
-                        source_grid,
-                        pad,
-                        projection,
-                        eb.left.get(),
-                        eb,
-                        &line,
-                        target,
-                        half,
-                    )?;
-                    out_cash[u][q][h][i] = interpolate_axis(
-                        source_grid,
-                        pad,
-                        projection,
-                        eb.left.get(),
-                        eb,
-                        &line_cash,
-                        target,
-                        half,
-                    )?;
-                }
-            }
-        }
-    }
-    Ok((out, out_cash))
+#[derive(Clone, Copy)]
+enum VwapAxis {
+    First19,
+    Last,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pull_u_axis(
+fn pull_axis(
+    axis: VwapAxis,
     eb: &EbContext<'_>,
     projection: CbVwapRollingProjection,
     values: &Tensor,
     cash: &Tensor,
-    source_grid: &[f64],
-    destination_grid: &[f64],
+    grid: &[f64],
     pad: f64,
     dv: VwapJet,
     rebase_alpha: f64,
@@ -3695,81 +3555,63 @@ fn pull_u_axis(
     initial: Option<VwapJet>,
     diag: &mut VwapDiagnostics,
 ) -> Result<(Tensor, Tensor), CbPricingError> {
-    let nl = values[0].len();
+    // At the first future slice the incoming numerator is already known.
+    let destination: &[f64] = if initial.is_some() { &[0.0] } else { grid };
+    let (nu, nl) = match axis {
+        VwapAxis::First19 => (destination.len(), values[0].len()),
+        VwapAxis::Last => (values.len(), destination.len()),
+    };
     let n = eb.spots.len();
     let legal_count = values[0][0].len();
-    let nu = destination_grid.len();
-    let mut out = (0..nu)
-        .map(|_| {
-            (0..nl)
-                .map(|_| vec![vec![jc(0.0); 4 * n]; legal_count])
-                .collect::<Vec<_>>()
-        })
-        .collect::<Tensor>();
+    let mut out = tensor_shape(nu, nl, legal_count, n);
     let mut out_cash = out.clone();
-    let coordinate: Vec<_> = source_grid.iter().map(|x| jc(*x)).collect();
-    let unit = vec![jc(1.0); source_grid.len()];
-    let mut line = vec![jc(0.0); source_grid.len()];
-    let mut line_cash = vec![jc(0.0); source_grid.len()];
-    for q in 0..nu {
-        let half = axis_cell_half(destination_grid, q, projection);
+    let coordinate: Vec<_> = grid.iter().map(|x| jc(*x)).collect();
+    let unit = vec![jc(1.0); grid.len()];
+    let mut line = vec![jc(0.0); grid.len()];
+    let mut line_cash = vec![jc(0.0); grid.len()];
+    for u in 0..nu {
         for l in 0..nl {
+            let q = match axis {
+                VwapAxis::First19 => u,
+                VwapAxis::Last => l,
+            };
+            let half = axis_cell_half(destination, q, projection);
+            let base = initial.unwrap_or_else(|| jc(destination[q]));
             for h in 0..legal_count {
                 for i in 0..4 * n {
                     let state = i / n;
                     let j = i % n;
                     let spot = if state < 2 { eb.stock(j) } else { jc(0.0) };
                     let restated_spot = spot * rebase_alpha + jc(rebase_beta);
-                    let base = initial.unwrap_or_else(|| jc(destination_grid[q]));
                     let target = base + dv * (0.5 * restated_spot);
-                    let actual_coordinate = interpolate_axis(
-                        source_grid,
-                        pad,
-                        projection,
-                        eb.left.get(),
-                        eb,
-                        &coordinate,
-                        target,
-                        half,
-                    )?;
+                    let sample = |line: &[VwapJet]| {
+                        interpolate_axis(
+                            grid,
+                            pad,
+                            projection,
+                            eb.left.get(),
+                            eb,
+                            line,
+                            target,
+                            half,
+                        )
+                    };
+                    let actual_coordinate = sample(&coordinate)?;
                     let residual = (actual_coordinate.val - target.val).abs()
                         / (1.0 + target.val.abs() + (0.5 * dv.val * restated_spot.val).abs());
                     diag.accumulator_residual = diag.accumulator_residual.max(residual);
-                    let mass = interpolate_axis(
-                        source_grid,
-                        pad,
-                        projection,
-                        eb.left.get(),
-                        eb,
-                        &unit,
-                        target,
-                        half,
-                    )?;
+                    let mass = sample(&unit)?;
                     diag.mass_residual = diag.mass_residual.max((mass.val - 1.0).abs());
-                    for (u, value) in line.iter_mut().enumerate() {
-                        *value = values[u][l][h][i];
-                        line_cash[u] = cash[u][l][h][i];
+                    for (r, value) in line.iter_mut().enumerate() {
+                        let (row, col) = match axis {
+                            VwapAxis::First19 => (r, l),
+                            VwapAxis::Last => (u, r),
+                        };
+                        *value = values[row][col][h][i];
+                        line_cash[r] = cash[row][col][h][i];
                     }
-                    out[q][l][h][i] = interpolate_axis(
-                        source_grid,
-                        pad,
-                        projection,
-                        eb.left.get(),
-                        eb,
-                        &line,
-                        target,
-                        half,
-                    )?;
-                    out_cash[q][l][h][i] = interpolate_axis(
-                        source_grid,
-                        pad,
-                        projection,
-                        eb.left.get(),
-                        eb,
-                        &line_cash,
-                        target,
-                        half,
-                    )?;
+                    out[u][l][h][i] = sample(&line)?;
+                    out_cash[u][l][h][i] = sample(&line_cash)?;
                 }
             }
         }
@@ -4014,16 +3856,6 @@ fn stream_fixing_grid(
             app_at_floors.push((v, c));
         }
     }
-    let nu = if let Some(chart) = &pf.numerator19 {
-        chart_nodes(chart).len()
-    } else {
-        1
-    };
-    let nl = if let Some(chart) = &pf.numerator1 {
-        chart_nodes(chart).len()
-    } else {
-        1
-    };
     let u_grid = pf
         .numerator19
         .as_ref()
@@ -4034,7 +3866,8 @@ fn stream_fixing_grid(
         .as_ref()
         .map(chart_nodes)
         .unwrap_or_else(|| vec![hist_l.val]);
-    let mut values = tensor_shape(nu, nl, legal, eb.spots.len());
+    let (nu, nl) = (u_grid.len(), l_grid.len());
+    let mut values = tensor_shape(nu, nl, legal.count, eb.spots.len());
     let mut cash = values.clone();
     let mut reset_current = incoming_at_anchor;
     for uq in 0..nu {
@@ -4198,180 +4031,62 @@ fn stream_fixing_grid(
         }
     }
     tensor_peak(&values, request.len(), diag);
-    let anchor_time = t_anchor;
-    let mut current = anchor_time;
-    let mut first_l = first_future_slice(fixing, 19..20);
-    let first_u = first_future_slice(fixing, 0..19);
-    let l_chart = pf.numerator1.as_ref();
-    if let Some(chart) = l_chart {
-        let grid = chart_nodes(chart);
-        if first_l.is_none() {
-            first_l = Some((19, 0));
-        }
-        for (s, session) in fixing.sessions[19..20].iter().enumerate().rev() {
-            let session_index = s + 19;
-            for (m, slice) in session.future_volume.iter().enumerate().rev() {
-                let dv = volume_jet(fixing, fixing_index, session_index, slice, request);
-                if dv.val == 0.0 {
-                    continue;
-                }
-                let b = slice.end_time;
-                let a = slice.start_time;
-                let (rebase_alpha, rebase_beta, _) =
-                    session_rebase_factors_with_actions(problem.contract, fixing, session.date);
-                reset_current = evolve_tensor(
-                    eb,
-                    problem.contract,
-                    &mut values,
-                    &mut cash,
-                    b,
-                    current,
-                    reset_current,
-                    key,
-                    diag,
-                    request,
-                    &mut context,
-                    cache,
-                    Some(fixing_date(fixing.anchor)),
-                )?;
-                let (mid, mid_cash) = pull_l_axis(
-                    eb,
-                    projection,
-                    &values,
-                    &cash,
-                    &grid,
-                    &grid,
-                    chart.pad,
-                    dv,
-                    rebase_alpha,
-                    rebase_beta,
-                    None,
-                    diag,
-                )?;
-                values = mid;
-                cash = mid_cash;
-                eb.affine.borrow_mut().clear();
-                reset_current = evolve_tensor(
-                    eb,
-                    problem.contract,
-                    &mut values,
-                    &mut cash,
-                    a,
-                    b,
-                    reset_current,
-                    key,
-                    diag,
-                    request,
-                    &mut context,
-                    cache,
-                    Some(fixing_date(fixing.anchor)),
-                )?;
-                let is_first = first_l == Some((session_index, m));
-                let destination = if is_first { vec![0.0] } else { grid.clone() };
-                let initial = if is_first { Some(jc(0.0)) } else { None };
-                let (pre, pre_cash) = pull_l_axis(
-                    eb,
-                    projection,
-                    &values,
-                    &cash,
-                    &grid,
-                    &destination,
-                    chart.pad,
-                    dv,
-                    rebase_alpha,
-                    rebase_beta,
-                    initial,
-                    diag,
-                )?;
-                values = pre;
-                cash = pre_cash;
-                eb.affine.borrow_mut().clear();
-                current = a;
-            }
-        }
-    }
-    let u_chart = pf.numerator19.as_ref();
-    if let Some(chart) = u_chart {
-        let grid = chart_nodes(chart);
-        for session_index in (0..19).rev() {
+    let mut current = t_anchor;
+    // Roll back the last session first. Only the preceding 19 can have a
+    // realized balance when their future volume begins.
+    for (axis, chart, grid, sessions, opening) in [
+        (VwapAxis::Last, &pf.numerator1, &l_grid, 19..20, jc(0.0)),
+        (VwapAxis::First19, &pf.numerator19, &u_grid, 0..19, hist_u),
+    ] {
+        let Some(chart) = chart else { continue };
+        let first = first_future_slice(fixing, sessions.clone());
+        for session_index in sessions.rev() {
             let session = &fixing.sessions[session_index];
             for (m, slice) in session.future_volume.iter().enumerate().rev() {
                 let dv = volume_jet(fixing, fixing_index, session_index, slice, request);
                 if dv.val == 0.0 {
                     continue;
                 }
-                let b = slice.end_time;
-                let a = slice.start_time;
                 let (rebase_alpha, rebase_beta, _) =
                     session_rebase_factors_with_actions(problem.contract, fixing, session.date);
-                reset_current = evolve_tensor(
-                    eb,
-                    problem.contract,
-                    &mut values,
-                    &mut cash,
-                    b,
-                    current,
-                    reset_current,
-                    key,
-                    diag,
-                    request,
-                    &mut context,
-                    cache,
-                    Some(fixing_date(fixing.anchor)),
-                )?;
-                let (mid, mid_cash) = pull_u_axis(
-                    eb,
-                    projection,
-                    &values,
-                    &cash,
-                    &grid,
-                    &grid,
-                    chart.pad,
-                    dv,
-                    rebase_alpha,
-                    rebase_beta,
-                    None,
-                    diag,
-                )?;
-                values = mid;
-                cash = mid_cash;
-                eb.affine.borrow_mut().clear();
-                reset_current = evolve_tensor(
-                    eb,
-                    problem.contract,
-                    &mut values,
-                    &mut cash,
-                    a,
-                    b,
-                    reset_current,
-                    key,
-                    diag,
-                    request,
-                    &mut context,
-                    cache,
-                    Some(fixing_date(fixing.anchor)),
-                )?;
-                let is_first = first_u == Some((session_index, m));
-                let destination = if is_first { vec![0.0] } else { grid.clone() };
-                let initial = if is_first { Some(hist_u) } else { None };
-                let (pre, pre_cash) = pull_u_axis(
-                    eb,
-                    projection,
-                    &values,
-                    &cash,
-                    &grid,
-                    &destination,
-                    chart.pad,
-                    dv,
-                    rebase_alpha,
-                    rebase_beta,
-                    initial,
-                    diag,
-                )?;
-                values = pre;
-                cash = pre_cash;
-                eb.affine.borrow_mut().clear();
-                current = a;
+                let initial = (first == Some((session_index, m))).then_some(opening);
+                // Split the volume increment equally across the two endpoints.
+                for (left, right, seed) in [
+                    (slice.end_time, current, None),
+                    (slice.start_time, slice.end_time, initial),
+                ] {
+                    reset_current = evolve_tensor(
+                        eb,
+                        problem.contract,
+                        &mut values,
+                        &mut cash,
+                        left,
+                        right,
+                        reset_current,
+                        key,
+                        diag,
+                        request,
+                        &mut context,
+                        cache,
+                        Some(anchor_date),
+                    )?;
+                    (values, cash) = pull_axis(
+                        axis,
+                        eb,
+                        projection,
+                        &values,
+                        &cash,
+                        grid,
+                        chart.pad,
+                        dv,
+                        rebase_alpha,
+                        rebase_beta,
+                        seed,
+                        diag,
+                    )?;
+                    eb.affine.borrow_mut().clear();
+                }
+                current = slice.start_time;
             }
         }
     }

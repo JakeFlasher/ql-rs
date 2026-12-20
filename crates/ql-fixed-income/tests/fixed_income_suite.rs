@@ -3144,6 +3144,23 @@ fn adversarial_coco_adi_zero_cross_coefficient_retains_dual() {
 }
 
 #[test]
+fn step_up_one_step_conversion_probability_at_small_volatility() {
+    let mut spec = step_up_spec();
+    spec.spot = spec.face_value;
+    spec.coupon_rates.clear();
+    spec.coupon_times.clear();
+    spec.rate = 0.0;
+    spec.credit_spread = 0.0;
+    spec.maturity = 1.0;
+    for vol in [5e-6, 1e-5, 1.1e-5, 0.1] {
+        spec.vol = vol;
+        // Only the up node converts. With zero carry, p = 1 / (1 + u).
+        let actual = price_step_up_convertible_bond(&spec, 1).conversion_probability;
+        assert!((actual - (1.0 + vol.exp()).recip()).abs() < 5e-16);
+    }
+}
+
+#[test]
 fn step_up_recovery_uses_default_probability_not_discount_decay() {
     let mut spec = step_up_spec();
     spec.spot = 1e-6;

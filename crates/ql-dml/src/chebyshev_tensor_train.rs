@@ -1650,7 +1650,7 @@ fn transform_cores_nodal_to_chebyshev<T: Real>(
     ranks: &[usize],
     dims: &[usize],
     target_n: usize,
-) -> Vec<Vec<T>> {
+) -> Result<Vec<Vec<T>>, ChebyshevTtError> {
     let d = dims.len();
     let mut dct_cache: HashMap<usize, Vec<f64>> = HashMap::new();
     let mut cheb_cores = Vec::with_capacity(d);
@@ -1661,9 +1661,16 @@ fn transform_cores_nodal_to_chebyshev<T: Real>(
         let nk = dims[k];
         let dct = dct_cache.entry(nk).or_insert_with(|| dct_type1_matrix(nk));
         let nodal = &nodal_cores[k];
-        let mut coeffs = vec![T::zero(); r_left * r_right * target_n];
+        let blocks = r_left
+            .checked_mul(r_right)
+            .ok_or(ChebyshevTtError::DimensionMismatch)?;
+        let len = blocks
+            .checked_mul(target_n)
+            .ok_or(ChebyshevTtError::DimensionMismatch)?;
+        std::alloc::Layout::array::<T>(len).map_err(|_| ChebyshevTtError::DimensionMismatch)?;
+        let mut coeffs = vec![T::zero(); len];
 
-        for ab in 0..(r_left * r_right) {
+        for ab in 0..blocks {
             let src_off = ab * nk;
             let dst_off = ab * target_n;
             for c_idx in 0..nk {
@@ -1672,13 +1679,16 @@ fn transform_cores_nodal_to_chebyshev<T: Real>(
                 for j in 0..nk {
                     sum += dct[row + j] * nodal[src_off + j];
                 }
+                if !sum.is_finite() {
+                    return Err(ChebyshevTtError::InvalidDomain);
+                }
                 coeffs[dst_off + c_idx] = T::from_f64(sum);
             }
         }
         cheb_cores.push(coeffs);
     }
 
-    cheb_cores
+    Ok(cheb_cores)
 }
 
 fn validate_domain_bounds(lower: &[f64], upper: &[f64]) -> Result<(), ChebyshevTtError> {
@@ -1775,45 +1785,54 @@ impl<T: Real> ChebyshevTensorTrain<T> {
         }
 
         let d = lower.len();
-        let norm_degrees: Vec<usize> = degrees.iter().map(|&deg| deg.max(1)).collect();
-        let dims: Vec<usize> = norm_degrees.iter().map(|&deg| deg + 1).collect();
-        let max_degree = norm_degrees.iter().copied().max().unwrap_or(1);
-
+        let max_degree = degrees.iter().copied().max().unwrap_or(1).max(1);
+        let width = max_degree
+            .checked_add(1)
+            .ok_or(ChebyshevTtError::DimensionMismatch)?;
+        // Each distinct width needs a square DCT-I matrix.
+        let entries = width
+            .checked_mul(width)
+            .ok_or(ChebyshevTtError::DimensionMismatch)?;
+        std::alloc::Layout::array::<f64>(entries)
+            .map_err(|_| ChebyshevTtError::DimensionMismatch)?;
+        let dims: Vec<_> = degrees.iter().map(|&deg| deg.max(1) + 1).collect();
         let axis_nodes: Vec<Vec<f64>> = (0..d)
             .map(|k| chebyshev_lobatto_axis_nodes(lower[k], upper[k], dims[k]))
             .collect();
 
-        let (nodal_cores, ranks) = if d == 1 {
-            let n0 = dims[0];
-            let mut samples = Vec::with_capacity(n0);
-            for &x0 in &axis_nodes[0] {
-                let y = f(&[x0]);
-                if !y.is_finite() {
-                    return Err(ChebyshevTtError::InvalidDomain);
+        TapeScope::rollback_on_err(|| {
+            let (nodal_cores, ranks) = if d == 1 {
+                let n0 = dims[0];
+                let mut samples = Vec::with_capacity(n0);
+                for &x0 in &axis_nodes[0] {
+                    let y = f(&[x0]);
+                    if !y.is_finite() {
+                        return Err(ChebyshevTtError::InvalidDomain);
+                    }
+                    samples.push(y);
                 }
-                samples.push(y);
-            }
-            (vec![samples], vec![1, 1])
-        } else if d == 2 {
-            let grid_size = dims[0].saturating_mul(dims[1]);
-            if grid_size <= 4096 {
-                build_2d_exact_svd(&axis_nodes, max_rank, tolerance, &f)?
+                (vec![samples], vec![1, 1])
+            } else if d == 2 {
+                let grid_size = dims[0].saturating_mul(dims[1]);
+                if grid_size <= 4096 {
+                    build_2d_exact_svd(&axis_nodes, max_rank, tolerance, &f)?
+                } else {
+                    build_2d_cross(&axis_nodes, max_rank, tolerance, &f)?
+                }
             } else {
-                build_2d_cross(&axis_nodes, max_rank, tolerance, &f)?
-            }
-        } else {
-            build_dmrg_tt_cross(&axis_nodes, max_rank, tolerance, &f)?
-        };
+                build_dmrg_tt_cross(&axis_nodes, max_rank, tolerance, &f)?
+            };
 
-        let cores =
-            transform_cores_nodal_to_chebyshev::<T>(&nodal_cores, &ranks, &dims, max_degree + 1);
+            let cores =
+                transform_cores_nodal_to_chebyshev::<T>(&nodal_cores, &ranks, &dims, width)?;
 
-        Ok(Self {
-            lower: lower.to_vec(),
-            upper: upper.to_vec(),
-            degree: max_degree,
-            ranks,
-            cores,
+            Ok(Self {
+                lower: lower.to_vec(),
+                upper: upper.to_vec(),
+                degree: max_degree,
+                ranks,
+                cores,
+            })
         })
     }
 
@@ -1831,7 +1850,7 @@ impl<T: Real> ChebyshevTensorTrain<T> {
         (x_axis - T::from_f64(mid)) / half
     }
 
-    fn validate_structure_and_inputs(&self, x: &[T]) -> Result<(), ChebyshevTtError> {
+    fn validate_structure_and_inputs(&self, x: &[T]) -> Result<usize, ChebyshevTtError> {
         let d = self.lower.len();
         if d == 0
             || x.len() != d
@@ -1846,7 +1865,10 @@ impl<T: Real> ChebyshevTensorTrain<T> {
         if self.ranks.contains(&0) {
             return Err(ChebyshevTtError::RankDeficient);
         }
-        let n = self.degree + 1;
+        let n = self
+            .degree
+            .checked_add(1)
+            .ok_or(ChebyshevTtError::DimensionMismatch)?;
         for k in 0..d {
             let expected = self.ranks[k]
                 .checked_mul(n)
@@ -1867,15 +1889,14 @@ impl<T: Real> ChebyshevTensorTrain<T> {
         {
             return Err(ChebyshevTtError::InvalidDomain);
         }
-        Ok(())
+        Ok(n)
     }
 
     /// Evaluates the Chebyshev tensor train at `x` via $O(\sum_k r_k r_{k+1} n)$ contractions.
     pub fn evaluate(&self, x: &[T]) -> Result<T, ChebyshevTtError> {
         TapeScope::rollback_on_err(|| {
-            self.validate_structure_and_inputs(x)?;
+            let n = self.validate_structure_and_inputs(x)?;
             let d = x.len();
-            let n = self.degree + 1;
 
             let mut v = vec![T::from_f64(1.0)];
             for (k, &xk) in x.iter().enumerate().take(d) {
@@ -1913,9 +1934,8 @@ impl<T: Real> ChebyshevTensorTrain<T> {
     /// (`cross_gamma[i][j] = cross_gamma[j][i]`) via prefix/suffix TT contractions.
     pub fn eval_value_delta_gamma(&self, x: &[T]) -> Result<TtGreekReport<T>, ChebyshevTtError> {
         TapeScope::rollback_on_err(|| {
-            self.validate_structure_and_inputs(x)?;
+            let n = self.validate_structure_and_inputs(x)?;
             let d = x.len();
-            let n = self.degree + 1;
 
             // Step 1: Contract each core along mode-2 with T_j(u_k), s_k T'_j(u_k), s_k^2 T''_j(u_k).
             let mut m0: Vec<Vec<T>> = Vec::with_capacity(d);

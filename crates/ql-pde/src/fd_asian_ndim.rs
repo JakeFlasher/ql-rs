@@ -10,14 +10,15 @@
 
 use crate::fd_asian_vecer::AsianStrikeType;
 use crate::fd_barriers::{
-    FdBsProcessSpec, MonotoneCubicSpline, build_grid_from_nodes, linear_interp_clamped,
-    uniform_grid_1d,
+    FdBsProcessSpec, MonotoneCubicSpline, apply_dividend, coalesce_dividends, dividend_at,
+    dividend_steps, effective_damping, event_time, fill_bs_operator_for_step, uniform_grid_1d,
 };
 use crate::fd_models_ext::{
     Fd1dScheme, FdExerciseStyle, FdValuation, build_aligned_time_steps, lagrange_2d_x_jet,
+    validate_exercise,
 };
 use crate::fokker_planck_and_slv::{TrBdf2Stepper, TridiagOp1D, interp_quadratic_2d};
-use crate::{AdiScheme, PdeError, SinhGrid1D};
+use crate::{AdiScheme, PdeError, SinhGrid1D, checked_grid_size};
 use ql_instruments::{DatedEquityMarket, OptionType};
 use ql_math::inv_norm_cdf_f64;
 use ql_time::Date;
@@ -118,13 +119,8 @@ impl FdBlackScholesAsianEngine {
         if self.nx < 15 || self.na < 11 || self.nt < 2 {
             return Err(PdeError::InvalidGrid);
         }
-        if let FdExerciseStyle::Bermudan(dates) = &spec.exercise
-            && dates.iter().any(|d| !d.is_finite() || *d < 0.0)
-        {
-            return Err(PdeError::InvalidParameters(
-                "invalid Bermudan exercise dates",
-            ));
-        }
+        let grid_size = checked_grid_size(self.nt, self.nx, self.na)?;
+        validate_exercise(&spec.exercise)?;
 
         let time_tol = 1e-11 * spec.expiry.max(1.0);
         let mut sorted_fixings = Vec::with_capacity(spec.fixing_times.len());
@@ -138,7 +134,10 @@ impl FdBlackScholesAsianEngine {
         }
         sorted_fixings.sort_by(f64::total_cmp);
 
-        let total_fixings = spec.past_fixings + sorted_fixings.len();
+        let total_fixings = spec
+            .past_fixings
+            .checked_add(sorted_fixings.len())
+            .ok_or(PdeError::InvalidParameters("Asian fixing count overflow"))?;
         if total_fixings == 0 {
             return Err(PdeError::InvalidParameters(
                 "discrete Asian option requires at least one fixing",
@@ -161,31 +160,7 @@ impl FdBlackScholesAsianEngine {
             fixing_groups.push((tk, 1, running_count));
         }
 
-        // Coalesce discrete cash dividends in [0, expiry].
-        let mut divs = Vec::new();
-        for &(td, amt) in &spec.cash_dividends {
-            if !td.is_finite() || !amt.is_finite() || amt < 0.0 {
-                return Err(PdeError::InvalidParameters(
-                    "invalid Asian discrete dividend",
-                ));
-            }
-            if amt == 0.0 || td < -time_tol || td > spec.expiry + time_tol {
-                continue;
-            }
-            divs.push((td.clamp(0.0, spec.expiry), amt));
-        }
-        divs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut merged_divs: Vec<(f64, f64)> = Vec::new();
-        for (td, amt) in divs {
-            if let Some(last) = merged_divs.last_mut()
-                && (td - last.0).abs() <= time_tol
-            {
-                last.1 += amt;
-                continue;
-            }
-            merged_divs.push((td, amt));
-        }
-
+        let mut merged_divs = coalesce_dividends(&spec.cash_dividends, spec.expiry)?;
         if spec.expiry == 0.0 {
             let ex_spot = merged_divs
                 .iter()
@@ -288,8 +263,8 @@ impl FdBlackScholesAsianEngine {
         let a_nodes: Vec<f64> = ag.nodes.iter().map(|&y| y.exp()).collect();
 
         // 2. Terminal condition on (x_i, y_j) with cell-averaging along the strike-kink axis.
-        let mut u = vec![0.0; nx * na];
-        let mut intrinsic = vec![0.0; nx * na];
+        let mut u = vec![0.0; grid_size];
+        let mut intrinsic = vec![0.0; grid_size];
         for i in 0..nx {
             let s_i = s_nodes[i];
             for j in 0..na {
@@ -328,134 +303,58 @@ impl FdBlackScholesAsianEngine {
             }
         }
 
-        // Helper for `FdmArithmeticAverageCondition` jump at time `t`:
-        let apply_fixing_at = |t: f64, state: &mut [f64]| {
-            for &(tk, n_times, i_t) in &fixing_groups {
-                if (tk - t).abs() <= time_tol {
-                    let w_old = (i_t - n_times) as f64 / i_t as f64;
-                    let w_new = n_times as f64 / i_t as f64;
-                    let mut row_copy = vec![0.0; na];
-                    for i in 0..nx {
-                        let s_i = s_nodes[i];
-                        row_copy.copy_from_slice(&state[i * na..(i + 1) * na]);
-                        let spline = MonotoneCubicSpline::new(&a_nodes, &row_copy);
-                        for j in 0..na {
-                            let target_a = w_old * a_nodes[j] + w_new * s_i;
-                            state[i * na + j] = eval_extrapolated_average_slice(
-                                &spline,
-                                &a_nodes,
-                                &row_copy,
-                                target_a,
-                                s_i,
-                                spec.strike_type,
-                                spec.option_type,
-                            );
-                        }
-                    }
-                }
-            }
-        };
-
-        // Helper for `FdmDividendHandler` jump at time `t`:
-        let apply_div_at = |t: f64, state: &mut [f64]| {
-            for &(td, amt) in &merged_divs {
-                if (td - t).abs() <= time_tol {
-                    let mut col = vec![0.0; nx];
-                    let mut col_out = vec![0.0; nx];
-                    for j in 0..na {
-                        for i in 0..nx {
-                            col[i] = state[i * na + j];
-                        }
-                        for i in 0..nx {
-                            let target_s = (s_nodes[i] - amt).max(s_nodes[0]);
-                            col_out[i] = linear_interp_clamped(&s_nodes, &col, target_s);
-                        }
-                        for i in 0..nx {
-                            state[i * na + j] = col_out[i];
-                        }
-                    }
-                }
-            }
-        };
-
-        let is_ex_active = |t: f64| -> bool {
-            match &spec.exercise {
-                FdExerciseStyle::European => false,
-                FdExerciseStyle::American => true,
-                FdExerciseStyle::Bermudan(ds) => ds.iter().any(|&d| (d - t).abs() <= time_tol),
-            }
-        };
-
-        let fixings_elapsed_post = |t: f64| -> usize {
-            spec.past_fixings
-                + fixing_groups
-                    .iter()
-                    .filter(|&&(tk, _, _)| tk <= t + time_tol)
-                    .map(|&(_, cnt, _)| cnt)
-                    .sum::<usize>()
-        };
-        let fixings_elapsed_pre = |t: f64| -> usize {
-            spec.past_fixings
-                + fixing_groups
-                    .iter()
-                    .filter(|&&(tk, _, _)| tk < t - time_tol)
-                    .map(|&(_, cnt, _)| cnt)
-                    .sum::<usize>()
-        };
-        let apply_jumps_and_pre_exercise = |t: f64, state: &mut [f64]| {
-            let has_fix = fixing_groups
-                .iter()
-                .any(|&(tk, _, _)| (tk - t).abs() <= time_tol);
-            let has_div = merged_divs
-                .iter()
-                .any(|&(td, _)| (td - t).abs() <= time_tol);
-            if !has_fix && !has_div {
-                return;
-            }
-            let can_pre_ex = is_ex_active(t) && fixings_elapsed_pre(t) > 0;
-            if has_fix {
-                apply_fixing_at(t, state);
-                if can_pre_ex {
-                    for k in 0..state.len() {
-                        state[k] = state[k].max(intrinsic[k]);
-                    }
-                }
-            }
-            if has_div {
-                apply_div_at(t, state);
-                if can_pre_ex {
-                    for k in 0..state.len() {
-                        state[k] = state[k].max(intrinsic[k]);
-                    }
-                }
-            }
-        };
-
-        // Apply terminal fixing and dividend conditions (plus pre-jump exercise if active) at t = expiry.
-        apply_jumps_and_pre_exercise(spec.expiry, &mut u);
-
-        // 3. Build aligned backward time steps including all fixing dates, dividend dates, and curve knots.
         let mut mandatory = spec.process.curve_knots.clone();
-        for &(tk, _, _) in &fixing_groups {
-            if tk > 0.0 && tk < spec.expiry {
-                mandatory.push(tk);
-            }
-        }
-        for &(td, _) in &merged_divs {
-            if td > 0.0 && td < spec.expiry {
-                mandatory.push(td);
-            }
-        }
+        mandatory.extend(fixing_groups.iter().map(|&(t, _, _)| t));
         if let FdExerciseStyle::Bermudan(ds) = &spec.exercise {
             mandatory.extend_from_slice(ds);
         }
-        let damp = match self.scheme {
-            Fd1dScheme::CrankNicolsonRannacher { rannacher_steps } => {
-                self.damping_steps.max(rannacher_steps)
-            }
-            Fd1dScheme::TrBdf2 => self.damping_steps.max(1),
+        let damp = effective_damping(self.scheme, self.damping_steps);
+        let steps = dividend_steps(spec.expiry, self.nt, damp, mandatory, &mut merged_divs);
+        for (t, _, _) in &mut fixing_groups {
+            *t = event_time(*t, spec.expiry, &steps);
+        }
+
+        let is_ex_active = |t: f64| match &spec.exercise {
+            FdExerciseStyle::European => false,
+            FdExerciseStyle::American => true,
+            FdExerciseStyle::Bermudan(ds) => ds.iter().any(|&d| (d - t).abs() <= time_tol),
         };
-        let steps = build_aligned_time_steps(spec.expiry, self.nt, &mandatory, damp);
+        let first = fixing_groups.first().map(|f| f.0);
+        let has_prior_fixing = |t| spec.past_fixings > 0 || first.is_some_and(|tk| tk < t);
+        let apply_jumps_and_pre_exercise = |t: f64, state: &mut [f64]| {
+            let can_pre_ex = has_prior_fixing(t) && is_ex_active(t);
+            // Backward order for coincident events: undo the ex-dividend fixing first.
+            if let Ok(k) = fixing_groups.binary_search_by(|&(tk, _, _)| tk.total_cmp(&t)) {
+                let (_, n_times, i_t) = fixing_groups[k];
+                let w_old = (i_t - n_times) as f64 / i_t as f64;
+                let w_new = n_times as f64 / i_t as f64;
+                let mut row_copy = vec![0.0; na];
+                for i in 0..nx {
+                    let s_i = s_nodes[i];
+                    row_copy.copy_from_slice(&state[i * na..(i + 1) * na]);
+                    let spline = MonotoneCubicSpline::new(&a_nodes, &row_copy);
+                    for j in 0..na {
+                        let target_a = w_old * a_nodes[j] + w_new * s_i;
+                        state[i * na + j] =
+                            eval_extrapolated_average_slice(&spline, &a_nodes, &row_copy, target_a);
+                    }
+                }
+                if can_pre_ex {
+                    for k in 0..state.len() {
+                        state[k] = state[k].max(intrinsic[k]);
+                    }
+                }
+            }
+            if let Some(amt) = dividend_at(&merged_divs, t) {
+                apply_dividend(&s_nodes, state, amt);
+                if can_pre_ex {
+                    for k in 0..state.len() {
+                        state[k] = state[k].max(intrinsic[k]);
+                    }
+                }
+            }
+        };
+        apply_jumps_and_pre_exercise(spec.expiry, &mut u);
 
         let mut op_x = TridiagOp1D::new(nx);
         let mut col = vec![0.0; nx];
@@ -467,49 +366,8 @@ impl FdBlackScholesAsianEngine {
         let mut prev_u = u.clone();
         let mut last_dt = 0.0;
 
-        let ds_lo = s_nodes[1] - s_nodes[0];
-        let ds_hi = s_nodes[nx - 1] - s_nodes[nx - 2];
-
-        let fill_x_op = |op: &mut TridiagOp1D<f64>, t_lo: f64, t_hi: f64| -> Result<(), PdeError> {
-            let r = spec.process.forward_rate_r(t_lo, t_hi);
-            let q = spec.process.forward_rate_q(t_lo, t_hi);
-            let t_mid = 0.5 * (t_lo + t_hi);
-            let base_v = spec.process.forward_variance_rate(t_lo, t_hi);
-            let c0 = (r - q) * s_nodes[0] / ds_lo;
-            op.lower[0] = 0.0;
-            op.diag[0] = -c0 - r;
-            op.upper[0] = c0;
-            for i in 1..nx - 1 {
-                let v_i = if let Some(loc_fn) = &spec.process.local_vol {
-                    let lv = loc_fn(t_mid, s_nodes[i]);
-                    if !lv.is_finite() || lv < 0.0 {
-                        if let Some(ov) = spec.process.illegal_local_vol_overwrite
-                            && ov.is_finite()
-                            && ov >= 0.0
-                        {
-                            ov * ov
-                        } else {
-                            return Err(PdeError::InvalidParameters(
-                                "illegal local volatility in FdBlackScholesAsianEngine",
-                            ));
-                        }
-                    } else {
-                        lv * lv
-                    }
-                } else {
-                    base_v
-                };
-                let half_v = 0.5 * v_i;
-                let mu = r - q - half_v;
-                op.lower[i] = mu * xg.first_minus[i] + half_v * xg.second_minus[i];
-                op.diag[i] = mu * xg.first_zero[i] + half_v * xg.second_zero[i] - r;
-                op.upper[i] = mu * xg.first_plus[i] + half_v * xg.second_plus[i];
-            }
-            let cn = (r - q) * s_nodes[nx - 1] / ds_hi;
-            op.lower[nx - 1] = -cn;
-            op.diag[nx - 1] = cn - r;
-            op.upper[nx - 1] = 0.0;
-            Ok(())
+        let fill_x_op = |op: &mut TridiagOp1D<f64>, t_lo: f64, t_hi: f64| {
+            fill_bs_operator_for_step(op, &xg, &s_nodes, &spec.process, t_lo, t_hi, false, false)
         };
 
         for &(t_from, t_to, is_damp) in &steps {
@@ -568,14 +426,14 @@ impl FdBlackScholesAsianEngine {
             }
 
             // Early exercise at t_to^+ (including any fixing occurring at t_to):
-            if is_ex_active(t_to) && fixings_elapsed_post(t_to) > 0 {
+            if is_ex_active(t_to) && (spec.past_fixings > 0 || first.is_some_and(|tk| tk <= t_to)) {
                 for k in 0..u.len() {
                     u[k] = u[k].max(intrinsic[k]);
                 }
             }
 
             // Apply arithmetic average jump and discrete dividend jump across t_to, re-projecting
-            // pre-jump early exercise whenever `fixings_elapsed_pre(t_to) > 0` and exercise is active.
+            // pre-jump early exercise when the prior average is defined.
             apply_jumps_and_pre_exercise(t_to, &mut u);
         }
 
@@ -587,7 +445,7 @@ impl FdBlackScholesAsianEngine {
         let y0 = avg_init.ln().clamp(ag.nodes[0], ag.nodes[na - 1]);
         let (mut price, dx, dxx) = lagrange_2d_x_jet(&xg.nodes, &ag.nodes, &u, x0, y0);
         let mut prev_price = interp_quadratic_2d(&xg.nodes, &ag.nodes, &prev_u, x0, y0);
-        if is_ex_active(0.0) && fixings_elapsed_pre(0.0) > 0 {
+        if is_ex_active(0.0) && spec.past_fixings > 0 {
             let ex0 = eval_asian_payoff(spec.spot, avg_init, spec.strike_type, spec.option_type);
             price = price.max(ex0);
             prev_price = prev_price.max(ex0);
@@ -664,9 +522,6 @@ fn eval_extrapolated_average_slice(
     a_nodes: &[f64],
     row: &[f64],
     target_a: f64,
-    _s_i: f64,
-    _strike_type: AsianStrikeType,
-    _option_type: OptionType,
 ) -> f64 {
     let n = a_nodes.len();
     if target_a <= a_nodes[0] {
@@ -972,30 +827,15 @@ impl FdNdimBlackScholesVanillaEngine {
             }
             for j in i + 1..d {
                 let rij = spec.correlation[i][j];
-                if !rij.is_finite()
-                    || rij.abs() > 1.0 + 1e-12
-                    || (rij - spec.correlation[j][i]).abs() > 1e-10
-                {
+                if rij.abs() > 1.0 + 1e-12 || (rij - spec.correlation[j][i]).abs() > 1e-10 {
                     return Err(PdeError::NonPsdCorrelation);
                 }
             }
         }
-        let mut corr_flat = vec![0.0; d * d];
-        for i in 0..d {
-            for j in 0..d {
-                corr_flat[i * d + j] = spec.correlation[i][j];
-            }
-        }
-        let _ = jacobi_eigen_descending(&corr_flat, d)?;
+        jacobi_eigen_descending(&spec.correlation.concat(), d)?;
 
         spec.payoff.validate(d)?;
-        if let FdExerciseStyle::Bermudan(dates) = &spec.exercise
-            && dates.iter().any(|dt| !dt.is_finite() || *dt < 0.0)
-        {
-            return Err(PdeError::InvalidParameters(
-                "invalid Bermudan exercise dates",
-            ));
-        }
+        validate_exercise(&spec.exercise)?;
 
         let spots: Vec<f64> = spec.processes.iter().map(|p| p.spot).collect();
         if spec.expiry == 0.0 {
@@ -1021,43 +861,43 @@ impl FdNdimBlackScholesVanillaEngine {
         let sqrt_t = spec.expiry.sqrt();
         let eps = 1e-4;
         let l0 = lambdas[0].max(1e-30);
+        let grid_dims: Vec<usize> = lambdas
+            .iter()
+            .enumerate()
+            .map(|(i, &lambda)| {
+                if lambda <= 1e-16 {
+                    1 // Zero-variance PCA factor.
+                } else if self.x_grids.len() > 1 {
+                    self.x_grids[i]
+                } else {
+                    ((self.x_grids[0] as f64 * (lambda / l0).powf(0.1)) as usize).max(4)
+                }
+            })
+            .collect();
+        // Validate the full row-major shape before allocating any of its axes.
+        let mut strides = vec![1usize; d];
+        let mut total_size = 1usize;
+        for axis in (0..d).rev() {
+            strides[axis] = total_size;
+            total_size = total_size
+                .checked_mul(grid_dims[axis])
+                .ok_or(PdeError::InvalidGrid)?;
+        }
+        checked_grid_size(self.nt, total_size, 1)?;
+
         let mut grids = Vec::with_capacity(d);
-        let mut grid_dims = Vec::with_capacity(d);
-        for i in 0..d {
-            if lambdas[i] <= 1e-16 {
-                // Zero-variance PCA factor does not diffuse; keep single node at x_i = 0.
-                grids.push(SinhGrid1D {
-                    nodes: vec![0.0],
-                    first_minus: vec![0.0],
-                    first_zero: vec![0.0],
-                    first_plus: vec![0.0],
-                    second_minus: vec![0.0],
-                    second_zero: vec![0.0],
-                    second_plus: vec![0.0],
-                });
-                grid_dims.push(1);
+        for (&lambda, &n_grid) in lambdas.iter().zip(&grid_dims) {
+            if n_grid == 1 {
+                grids.push(SinhGrid1D::from_nodes(vec![0.0]));
                 continue;
             }
-            let n_grid = if self.x_grids.len() > 1 {
-                self.x_grids[i]
-            } else {
-                ((self.x_grids[0] as f64 * (lambdas[i] / l0).powf(0.1)) as usize).max(4)
-            };
             let step = (1.0 - 2.0 * eps) / (n_grid - 1) as f64;
-            let scale = 1.3 * lambdas[i].sqrt() * sqrt_t;
+            let scale = 1.3 * lambda.sqrt() * sqrt_t;
             let xs: Vec<f64> = (0..n_grid)
                 .map(|j| scale * inv_norm_cdf_f64(eps + j as f64 * step))
                 .collect();
-            grids.push(build_grid_from_nodes(xs));
-            grid_dims.push(n_grid);
+            grids.push(SinhGrid1D::from_nodes(xs));
         }
-
-        // Row-major layout: index = (((i_0 * dim_1 + i_1) * dim_2 + ...) * dim_{d-1} + i_{d-1}).
-        let mut strides = vec![1usize; d];
-        for axis in (0..d - 1).rev() {
-            strides[axis] = strides[axis + 1] * grid_dims[axis + 1];
-        }
-        let total_size = strides[0] * grid_dims[0];
 
         let log_s0: Vec<f64> = spots.iter().map(|&s| s.ln()).collect();
         let vols2: Vec<f64> = spec.processes.iter().map(|p| p.vol * p.vol).collect();
@@ -1492,6 +1332,9 @@ fn interpolate_ndim_at_origin(grids: &[SinhGrid1D], dims: &[usize], u: &[f64]) -
 /// Cyclic Jacobi symmetric eigensolver for $d \le 4$, sorting eigenvalues descending
 /// $\lambda_0 \ge \lambda_1 \ge \dots \ge \lambda_{d-1} \ge 0$ and returning `(lambdas, Q_row_major)`.
 fn jacobi_eigen_descending(cov: &[f64], d: usize) -> Result<(Vec<f64>, Vec<f64>), PdeError> {
+    if cov.iter().any(|x| !x.is_finite()) {
+        return Err(PdeError::NonPsdCorrelation);
+    }
     let mut a = cov.to_vec();
     let mut q = vec![0.0; d * d];
     for i in 0..d {
@@ -1557,7 +1400,7 @@ fn jacobi_eigen_descending(cov: &[f64], d: usize) -> Result<(Vec<f64>, Vec<f64>)
     let mut q_sorted = vec![0.0; d * d];
     for (new_col, &old_col) in order.iter().enumerate() {
         let raw_ev = a[old_col * d + old_col];
-        if raw_ev < -1e-10 {
+        if !raw_ev.is_finite() || raw_ev < -1e-10 {
             return Err(PdeError::NonPsdCorrelation);
         }
         lambdas.push(raw_ev.max(0.0));

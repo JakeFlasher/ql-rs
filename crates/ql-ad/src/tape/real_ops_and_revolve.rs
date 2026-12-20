@@ -400,12 +400,14 @@ impl Real for TapeVar<f64> {
         if inputs.iter().all(|x| x.idx == CONST_IDX) {
             return Self::from_f64(value);
         }
-        ACTIVE.with(|cell| {
-            cell.borrow_mut()
-                .as_mut()
-                .expect("attempted to operate on TapeVar without an active tape")
-                .record_jet2_fn(inputs, value, grad, hess)
+        // A callback can close the active guard. Use the same borrow boundary
+        // as other user callbacks while preserving the original derivative order.
+        let second_order = Self::needs_second_order();
+        TapeScope::try_with_active(|t| {
+            SECOND_ORDER_DEMAND.with(|d| d.set(second_order));
+            t.record_jet2_fn(inputs, value, grad, hess)
         })
+        .expect("attempted to operate on TapeVar without an active tape")
     }
 
     fn lift_jet2_rational_terms<const M: usize>(

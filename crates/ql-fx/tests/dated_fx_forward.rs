@@ -1,4 +1,4 @@
-use ql_ad::{Dual, Dual2};
+use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
 use ql_curves::{
     DiscountCurve, FlatForwardCurve, SwapValuationDates, YieldTermStructure, ZeroCurve,
 };
@@ -857,5 +857,73 @@ fn dual2_ift_handles_pre_spot_overnight_followed_by_spot_starting_swap() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn dated_fx_forward_and_swap_bootstrap_roll_back_tape_on_err() {
+    let as_of = Date::from_ymd(2024, 5, 15).unwrap();
+    let spot_date = Date::from_ymd(2024, 5, 17).unwrap();
+    let d_1m = Date::from_ymd(2024, 6, 17).unwrap();
+    let d_3m = Date::from_ymd(2024, 8, 19).unwrap();
+    let d_far = Date::from_ymd(2040, 5, 15).unwrap();
+    let dc = Dc::Act365Fixed;
+
+    let guard = TapeScope::guard();
+    let spot_tv = TapeScope::with_active(|t| t.input(1.0845));
+    let r_base_tv = TapeScope::with_active(|t| t.input(0.04));
+    let r_overflow_tv = TapeScope::with_active(|t| t.input(-100.0));
+    let pts_1m_tv = TapeScope::with_active(|t| t.input(0.0015));
+    let pts_bad_tv = TapeScope::with_active(|t| t.input(-2.0));
+
+    let base_curve = FlatForwardCurve::new(as_of, r_base_tv);
+    let overflow_curve = FlatForwardCurve::new(as_of, r_overflow_tv);
+    let fwd = DatedFxForward::new(
+        TapeVar::from_f64(1_000_000.0),
+        Currency::EUR,
+        TapeVar::from_f64(1_086_000.0),
+        Currency::USD,
+        d_far,
+        true,
+    )
+    .unwrap();
+    let bad_market = DatedFxForwardMarket {
+        base_discount: &base_curve,
+        base_discount_clock: &dc,
+        quote_discount: &overflow_curve,
+        quote_discount_clock: &dc,
+        spot_fx: spot_tv,
+        spot_date,
+    };
+    let dates = SwapValuationDates::at(as_of);
+
+    let len_before = TapeScope::with_active(|t| t.len());
+    // 1. DatedFxForward::price overflows on far leg after recording earlier discount ops.
+    assert!(fwd.price(&bad_market, dates, Currency::USD).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    // 2. DatedFxForward::npv_money rolls back on error.
+    assert!(fwd.npv_money(&bad_market, dates, Currency::USD).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    // 3. bootstrap_dated_fx_swap_curve fails on 2nd quote after recording 1st quote's ops.
+    let bad_quotes = [
+        DatedFxSwapQuote::spot_starting(d_1m, pts_1m_tv),
+        DatedFxSwapQuote::spot_starting(d_3m, pts_bad_tv),
+    ];
+    let spec = FxSwapBootstrapSpec {
+        reference_date: as_of,
+        spot_date,
+        spot_fx: spot_tv,
+        collateral_leg: XccyLeg::Base,
+        collateral_curve: &base_curve,
+        collateral_clock: &dc,
+        target_clock: &dc,
+    };
+    assert!(bootstrap_dated_fx_swap_curve(&spec, &bad_quotes).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
     }
 }

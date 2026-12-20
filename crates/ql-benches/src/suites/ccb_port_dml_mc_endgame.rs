@@ -1,11 +1,10 @@
-//! Suites 194--198: CSDC/C-ROSS, WDRO/EVaR, TT-cross, MLMC and Basel Endgame.
-use crate::harness::{ComparisonRow, run_single_sample_row as row};
+use crate::harness::{ComparisonRow, repeatability};
 use ql_ad::Real;
 
 pub fn benchmark_ccb_csdc_repo_mandate_pide_cross2_coopt(scale: usize) -> ComparisonRow {
-    row(
+    repeatability!(
         "194_ccb_csdc_repo_mandate_pide_cross2_coopt",
-        "CSDC repo eligibility/M-matrix PIDE and C-ROSS II hedge recognition",
+        "CSDC pledge eligibility",
         scale,
         1e-12,
         || {
@@ -58,9 +57,9 @@ pub fn benchmark_wdro_evar_conic_kkt_ift(scale: usize) -> ComparisonRow {
 }
 
 pub fn benchmark_chebyshev_tt_cross_differential_greeks(scale: usize) -> ComparisonRow {
-    row(
+    repeatability!(
         "196_chebyshev_tt_cross_differential_greeks",
-        "Pivoted MaxVol Chebyshev TT-cross and differential Greeks",
+        "Chebyshev tensor train construction and evaluation",
         scale,
         1e-10,
         || {
@@ -138,7 +137,7 @@ pub fn benchmark_adaptive_mlmc_rmlmc_antithetic_bridge(scale: usize) -> Comparis
 }
 
 pub fn benchmark_basel_endgame_output_floor_lev_lcr_nsfr(scale: usize) -> ComparisonRow {
-    row(
+    repeatability!(
         "198_basel_endgame_output_floor_lev_lcr_nsfr",
         "Basel III Endgame output floor, leverage, LCR and NSFR",
         scale,

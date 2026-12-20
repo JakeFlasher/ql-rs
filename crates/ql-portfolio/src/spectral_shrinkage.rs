@@ -44,9 +44,11 @@ pub enum ShrinkageMethod {
     /// Quadratic Inverse Shrinkage (Ledoit & Wolf, *JFE* 2022); supports both `p <= n` and `p > n`.
     #[default]
     Qis,
-    /// Linear Inverse Shrinkage / smoothed Stein shrinker (Ledoit & Wolf, *JFE* 2022); requires `p <= n`.
+    /// Linear Inverse Shrinkage / smoothed Stein shrinker (Ledoit & Wolf, *JFE* 2022 §4.3);
+    /// supports both `p <= n` and singular `p > n`.
     Lis,
-    /// Geometric Inverse Shrinkage (Ledoit & Wolf, *JFE* 2022); requires `p <= n`.
+    /// Geometric Inverse Shrinkage (Ledoit & Wolf, *JFE* 2022 §4.3);
+    /// supports both `p <= n` and singular `p > n`.
     Gis,
     /// Analytical Nonlinear Shrinkage with compact-support Epanechnikov kernel
     /// (Ledoit & Wolf, *Ann. Statist.* 2020); supports both `p <= n` and `p > n`.
@@ -146,12 +148,6 @@ fn shrink_sample_covariance_inner<T: Real>(
     }
 
     let n_eff = if spec.demean { n_obs - 1 } else { n_obs };
-    if matches!(spec.method, ShrinkageMethod::Lis | ShrinkageMethod::Gis) && p > n_eff {
-        return Err(SpectralShrinkageError::SingularRatioUnsupported {
-            assets: p,
-            observations: n_obs,
-        });
-    }
 
     let mut mean = vec![T::zero(); p];
     if spec.demean {
@@ -193,7 +189,7 @@ fn shrink_sample_covariance_inner<T: Real>(
         }
     }
 
-    shrink_covariance_matrix_impl(&sample_cov, n_eff, n_obs, spec)
+    shrink_covariance_matrix_impl(&sample_cov, n_eff, spec)
 }
 
 /// Apply analytical nonlinear spectral shrinkage directly to a `p x p` sample covariance matrix
@@ -216,7 +212,7 @@ pub fn shrink_covariance_matrix_with_spec<T: Real>(
     n_eff: usize,
     spec: &SpectralShrinkageSpec<T>,
 ) -> Result<SpectralShrinkageReport<T>, SpectralShrinkageError> {
-    TapeScope::rollback_on_err(|| shrink_covariance_matrix_impl(sample_cov, n_eff, n_eff, spec))
+    TapeScope::rollback_on_err(|| shrink_covariance_matrix_impl(sample_cov, n_eff, spec))
 }
 
 /// Reverse-mode Loewner / Daleckii–Krein vector-Jacobian product `dL / dS` given primal sample
@@ -267,12 +263,6 @@ pub fn loewner_spectral_vjp_with_spec(
         }
         None => (n_eff as f64).powf(-1.0 / 3.0),
     };
-    if matches!(spec.method, ShrinkageMethod::Lis | ShrinkageMethod::Gis) && p > n_eff {
-        return Err(SpectralShrinkageError::SingularRatioUnsupported {
-            assets: p,
-            observations: n_eff,
-        });
-    }
 
     validate_symmetry_f64(sample_cov)?;
 
@@ -286,15 +276,10 @@ pub fn loewner_spectral_vjp_with_spec(
     let (lambda, u) = decompose_symmetric_sorted(sample_cov)?;
     let tau_null = null_threshold(&lambda, p);
     let is_pos: Vec<bool> = lambda.iter().map(|&l| l > tau_null).collect();
+    let lambda_max = spectrum_scale(&lambda);
     let numerical_rank = is_pos.iter().filter(|&&b| b).count();
     if numerical_rank == 0 {
         return Err(SpectralShrinkageError::InvalidDimensions);
-    }
-    if matches!(spec.method, ShrinkageMethod::Lis | ShrinkageMethod::Gis) && numerical_rank < p {
-        return Err(SpectralShrinkageError::SingularRatioUnsupported {
-            assets: p,
-            observations: n_eff,
-        });
     }
     let (delta, jac_lambda, _) =
         evaluate_shrinkage_and_jacobian(&lambda, &is_pos, n_eff, h_f64, spec.method);
@@ -331,7 +316,8 @@ pub fn loewner_spectral_vjp_with_spec(
         }
         s_tilde_bar[i][i] = diag_acc;
         for j in (i + 1)..p {
-            let l1 = loewner_first_divided_diff(i, j, &lambda, &delta, &jac_lambda);
+            let l1 =
+                loewner_first_divided_diff(i, j, &lambda, &is_pos, lambda_max, &delta, &jac_lambda);
             let v = l1 * adj_tilde[i][j];
             s_tilde_bar[i][j] = v;
             s_tilde_bar[j][i] = v;
@@ -365,7 +351,6 @@ pub fn loewner_spectral_vjp_with_spec(
 fn shrink_covariance_matrix_impl<T: Real>(
     sample_cov: &[Vec<T>],
     n_eff: usize,
-    reported_obs: usize,
     spec: &SpectralShrinkageSpec<T>,
 ) -> Result<SpectralShrinkageReport<T>, SpectralShrinkageError> {
     let p = sample_cov.len();
@@ -391,12 +376,6 @@ fn shrink_covariance_matrix_impl<T: Real>(
         }
         None => T::from_f64((n_eff as f64).powf(-1.0 / 3.0)),
     };
-    if matches!(spec.method, ShrinkageMethod::Lis | ShrinkageMethod::Gis) && p > n_eff {
-        return Err(SpectralShrinkageError::SingularRatioUnsupported {
-            assets: p,
-            observations: reported_obs,
-        });
-    }
 
     let mut cov_f64 = vec![vec![0.0_f64; p]; p];
     for i in 0..p {
@@ -431,12 +410,6 @@ fn shrink_covariance_matrix_impl<T: Real>(
     let numerical_rank = is_pos.iter().filter(|&&b| b).count();
     if numerical_rank == 0 {
         return Err(SpectralShrinkageError::InvalidDimensions);
-    }
-    if matches!(spec.method, ShrinkageMethod::Lis | ShrinkageMethod::Gis) && numerical_rank < p {
-        return Err(SpectralShrinkageError::SingularRatioUnsupported {
-            assets: p,
-            observations: reported_obs,
-        });
     }
 
     let h_f64 = h_t.val();
@@ -560,8 +533,11 @@ fn shrink_covariance_matrix_impl<T: Real>(
         h_prec
     });
 
+    let lambda_max = spectrum_scale(&lambda_f64);
     let sigma_tilde = lift_loewner_spectral_matrix(
         &lambda_f64,
+        &is_pos,
+        lambda_max,
         &delta_f64,
         &jac_lambda,
         &jac_h,
@@ -571,6 +547,8 @@ fn shrink_covariance_matrix_impl<T: Real>(
     );
     let omega_tilde = lift_loewner_spectral_matrix(
         &lambda_f64,
+        &is_pos,
+        lambda_max,
         &omega_f64,
         &omega_jac_lambda,
         &omega_jac_h,
@@ -588,12 +566,18 @@ fn shrink_covariance_matrix_impl<T: Real>(
         let mut lam_i = T::from_f64(lambda_f64[i]) + a_mat[i][i];
         if need_hess {
             for k in 0..p {
-                if k != i {
+                if k != i
+                    && !loewner_pair_confluent(
+                        lambda_f64[i],
+                        lambda_f64[k],
+                        is_pos[i],
+                        is_pos[k],
+                        lambda_max,
+                        LOEWNER_SECOND_ORDER_REL_TOL,
+                    )
+                {
                     let diff = lambda_f64[i] - lambda_f64[k];
-                    let tol = 2e-5 * (1.0 + lambda_f64[i].abs() + lambda_f64[k].abs());
-                    if diff.abs() > tol {
-                        lam_i += (a_mat[i][k] * a_mat[i][k]) / diff;
-                    }
+                    lam_i += (a_mat[i][k] * a_mat[i][k]) / diff;
                 }
             }
         }
@@ -647,8 +631,40 @@ struct ShrinkageHessian {
     d2_h: Vec<f64>,
 }
 
+const LOEWNER_FIRST_ORDER_REL_TOL: f64 = 1e-8;
+const LOEWNER_SECOND_ORDER_REL_TOL: f64 = 2e-5;
+
+#[inline]
+fn loewner_pair_confluent(
+    la: f64,
+    lb: f64,
+    pos_a: bool,
+    pos_b: bool,
+    lambda_max: f64,
+    rel_tol: f64,
+) -> bool {
+    if pos_a != pos_b {
+        return false;
+    }
+    let tol = if pos_a {
+        (rel_tol * la.abs().max(lb.abs())).max(64.0 * f64::EPSILON * lambda_max)
+    } else {
+        rel_tol * lambda_max
+    };
+    (la - lb).abs() <= tol
+}
+
+#[inline]
+fn spectrum_scale(lambda: &[f64]) -> f64 {
+    let lmax = lambda.iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
+    if lmax > 0.0 { lmax } else { 1.0 }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn lift_loewner_spectral_matrix<T: Real>(
     lambda: &[f64],
+    is_pos: &[bool],
+    lambda_max: f64,
     g_val: &[f64],
     jac_lambda: &[Vec<f64>],
     jac_h: &[f64],
@@ -663,7 +679,7 @@ fn lift_loewner_spectral_matrix<T: Real>(
     for i in 0..p {
         l1[i][i] = jac_lambda[i][i];
         for j in (i + 1)..p {
-            let v = loewner_first_divided_diff(i, j, lambda, g_val, jac_lambda);
+            let v = loewner_first_divided_diff(i, j, lambda, is_pos, lambda_max, g_val, jac_lambda);
             l1[i][j] = v;
             l1[j][i] = v;
         }
@@ -709,6 +725,9 @@ fn lift_loewner_spectral_matrix<T: Real>(
                     let coeff = loewner_div_diff_or_limit(
                         lambda[k],
                         lambda[m],
+                        is_pos[k],
+                        is_pos[m],
+                        lambda_max,
                         jac_lambda[i][k] - jac_lambda[i][m],
                         0.5 * (hess.d2_lambda[i][k][k] + hess.d2_lambda[i][m][m]
                             - hess.d2_lambda[i][k][m]
@@ -727,6 +746,9 @@ fn lift_loewner_spectral_matrix<T: Real>(
                 let coeff = loewner_div_diff_or_limit(
                     lambda[i],
                     lambda[m],
+                    is_pos[i],
+                    is_pos[m],
+                    lambda_max,
                     (jac_lambda[i][i] - jac_lambda[i][m]) - l1[i][m],
                     0.5 * (hess.d2_lambda[i][i][i]
                         - hess.d2_lambda[i][i][m]
@@ -748,6 +770,9 @@ fn lift_loewner_spectral_matrix<T: Real>(
                 let dl1_dh = loewner_div_diff_or_limit(
                     lambda[i],
                     lambda[j],
+                    is_pos[i],
+                    is_pos[j],
+                    lambda_max,
                     jac_h[i] - jac_h[j],
                     0.5 * ((hess.d2_lambda_h[i][i] - hess.d2_lambda_h[i][j])
                         + (hess.d2_lambda_h[j][j] - hess.d2_lambda_h[j][i])),
@@ -763,6 +788,9 @@ fn lift_loewner_spectral_matrix<T: Real>(
                     let c_diag = loewner_div_diff_or_limit(
                         lambda[i],
                         lambda[j],
+                        is_pos[i],
+                        is_pos[j],
+                        lambda_max,
                         jac_lambda[i][k] - jac_lambda[j][k],
                         0.5 * (hess.d2_lambda[i][i][k] + hess.d2_lambda[j][j][k]
                             - hess.d2_lambda[i][j][k]
@@ -778,6 +806,9 @@ fn lift_loewner_spectral_matrix<T: Real>(
                     loewner_div_diff_or_limit(
                         lambda[u],
                         lambda[v],
+                        is_pos[u],
+                        is_pos[v],
+                        lambda_max,
                         (jac_lambda[u][u] - jac_lambda[v][u]) - l1[u][v],
                         0.5 * (hess.d2_lambda[u][u][u]
                             - hess.d2_lambda[u][u][v]
@@ -799,7 +830,8 @@ fn lift_loewner_spectral_matrix<T: Real>(
                     if k == i || k == j {
                         continue;
                     }
-                    let l2 = loewner_second_divided_diff(i, j, k, lambda, &l1, hess);
+                    let l2 =
+                        loewner_second_divided_diff(i, j, k, lambda, is_pos, lambda_max, &l1, hess);
                     if l2 != 0.0 {
                         off_ij += a_mat[i][k] * a_mat[k][j] * l2;
                     }
@@ -819,61 +851,129 @@ fn loewner_first_divided_diff(
     i: usize,
     j: usize,
     lambda: &[f64],
+    is_pos: &[bool],
+    lambda_max: f64,
     g_val: &[f64],
     jac: &[Vec<f64>],
 ) -> f64 {
-    let diff = lambda[i] - lambda[j];
-    let tol = 1e-8 * (1.0 + lambda[i].abs() + lambda[j].abs());
-    if diff.abs() <= tol {
+    if loewner_pair_confluent(
+        lambda[i],
+        lambda[j],
+        is_pos[i],
+        is_pos[j],
+        lambda_max,
+        LOEWNER_FIRST_ORDER_REL_TOL,
+    ) {
         0.5 * ((jac[i][i] - jac[i][j]) + (jac[j][j] - jac[j][i]))
     } else {
-        (g_val[i] - g_val[j]) / diff
+        (g_val[i] - g_val[j]) / (lambda[i] - lambda[j])
     }
 }
 
 #[inline]
-fn loewner_div_diff_or_limit(la: f64, lb: f64, num: f64, limit: f64) -> f64 {
-    let diff = la - lb;
-    if diff.abs() <= 2e-5 * (1.0 + la.abs() + lb.abs()) {
+fn loewner_div_diff_or_limit(
+    la: f64,
+    lb: f64,
+    pos_a: bool,
+    pos_b: bool,
+    lambda_max: f64,
+    num: f64,
+    limit: f64,
+) -> f64 {
+    if loewner_pair_confluent(
+        la,
+        lb,
+        pos_a,
+        pos_b,
+        lambda_max,
+        LOEWNER_SECOND_ORDER_REL_TOL,
+    ) {
         limit
     } else {
-        num / diff
+        num / (la - lb)
     }
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn loewner_second_divided_diff(
     i: usize,
     j: usize,
     k: usize,
     lambda: &[f64],
+    is_pos: &[bool],
+    lambda_max: f64,
     l1: &[Vec<f64>],
     hess: &ShrinkageHessian,
 ) -> f64 {
     let d_ki = (lambda[k] - lambda[i]).abs();
     let d_kj = (lambda[k] - lambda[j]).abs();
     let d_ij = (lambda[i] - lambda[j]).abs();
-    let scale = 1.0 + lambda[i].abs() + lambda[j].abs() + lambda[k].abs();
-    let tol = 2e-5 * scale;
 
-    if d_kj >= d_ki && d_kj >= d_ij && d_kj > tol {
-        (l1[i][k] - l1[i][j]) / (lambda[k] - lambda[j])
-    } else if d_ki >= d_kj && d_ki >= d_ij && d_ki > tol {
-        (l1[k][j] - l1[i][j]) / (lambda[k] - lambda[i])
-    } else if d_ij > tol {
-        (l1[i][k] - l1[j][k]) / (lambda[i] - lambda[j])
-    } else {
-        // Triple-confluent S_3-equivariant limit at \lambda_i = \lambda_j = \lambda_k.
-        let term_i = 0.5
-            * (hess.d2_lambda[i][i][i] - 2.0 * hess.d2_lambda[i][i][j] - hess.d2_lambda[i][j][j]
-                + 2.0 * hess.d2_lambda[i][j][k]);
-        let term_j = 0.5
-            * (hess.d2_lambda[j][j][j] - 2.0 * hess.d2_lambda[j][j][k] - hess.d2_lambda[j][k][k]
-                + 2.0 * hess.d2_lambda[j][k][i]);
-        let term_k = 0.5
-            * (hess.d2_lambda[k][k][k] - 2.0 * hess.d2_lambda[k][k][i] - hess.d2_lambda[k][i][i]
-                + 2.0 * hess.d2_lambda[k][i][j]);
-        (term_i + term_j + term_k) / 3.0
+    let ok_kj = !loewner_pair_confluent(
+        lambda[k],
+        lambda[j],
+        is_pos[k],
+        is_pos[j],
+        lambda_max,
+        LOEWNER_SECOND_ORDER_REL_TOL,
+    );
+    let ok_ki = !loewner_pair_confluent(
+        lambda[k],
+        lambda[i],
+        is_pos[k],
+        is_pos[i],
+        lambda_max,
+        LOEWNER_SECOND_ORDER_REL_TOL,
+    );
+    let ok_ij = !loewner_pair_confluent(
+        lambda[i],
+        lambda[j],
+        is_pos[i],
+        is_pos[j],
+        lambda_max,
+        LOEWNER_SECOND_ORDER_REL_TOL,
+    );
+
+    // Pick the non-confluent pair with the largest spectral separation to minimize cancellation.
+    let mut best_kind = 0u8;
+    let mut best_dist = -1.0_f64;
+    if ok_kj && d_kj > best_dist {
+        best_dist = d_kj;
+        best_kind = 1;
+    }
+    if ok_ki && d_ki > best_dist {
+        best_dist = d_ki;
+        best_kind = 2;
+    }
+    if ok_ij && d_ij > best_dist {
+        best_kind = 3;
+    }
+
+    match best_kind {
+        1 => (l1[i][k] - l1[i][j]) / (lambda[k] - lambda[j]),
+        2 => (l1[k][j] - l1[i][j]) / (lambda[k] - lambda[i]),
+        3 => (l1[i][k] - l1[j][k]) / (lambda[i] - lambda[j]),
+        _ => {
+            // Triple-confluent S_3-equivariant limit at \lambda_i = \lambda_j = \lambda_k
+            // within the same spectral branch.
+            let term_i = 0.5
+                * (hess.d2_lambda[i][i][i]
+                    - 2.0 * hess.d2_lambda[i][i][j]
+                    - hess.d2_lambda[i][j][j]
+                    + 2.0 * hess.d2_lambda[i][j][k]);
+            let term_j = 0.5
+                * (hess.d2_lambda[j][j][j]
+                    - 2.0 * hess.d2_lambda[j][j][k]
+                    - hess.d2_lambda[j][k][k]
+                    + 2.0 * hess.d2_lambda[j][k][i]);
+            let term_k = 0.5
+                * (hess.d2_lambda[k][k][k]
+                    - 2.0 * hess.d2_lambda[k][k][i]
+                    - hess.d2_lambda[k][i][i]
+                    + 2.0 * hess.d2_lambda[k][i][j]);
+            (term_i + term_j + term_k) / 3.0
+        }
     }
 }
 
@@ -899,32 +999,47 @@ fn shrink_eigenvalues_on_mask<S: Real>(
             let x_pos: Vec<S> = pos_indices.iter().map(|&j| S::one() / lambda[j]).collect();
             let h2 = h * h;
             let shift_const = 1.0 - (r as f64) / n_f;
+            // Ledoit–Péché (2011) Theorem 1.3 & Ledoit–Wolf (2022) §4.3 singular-c shift:
+            // continuous across c = p / n_eff = 1 where both branches vanish.
+            let lis_shift = if r >= n_eff {
+                (p as f64) / n_f - 1.0
+            } else {
+                shift_const
+            };
+            let need_split_raw = matches!(method, ShrinkageMethod::Gis) && r < p;
+            let mut raw_qis = if need_split_raw {
+                Some(vec![S::zero(); p])
+            } else {
+                None
+            };
+            let mut raw_lis = if need_split_raw {
+                Some(vec![S::zero(); p])
+            } else {
+                None
+            };
+
+            let mut psi_lis_pos = if matches!(method, ShrinkageMethod::Lis | ShrinkageMethod::Gis) {
+                Some(vec![S::zero(); pos_indices.len()])
+            } else {
+                None
+            };
+            let mut d_qis_pos = if matches!(method, ShrinkageMethod::Gis) {
+                Some(vec![S::zero(); pos_indices.len()])
+            } else {
+                None
+            };
 
             for (pos_a, &i) in pos_indices.iter().enumerate() {
-                let xi = x_pos[pos_a];
-                let xi2 = xi * xi;
-                let h_xi = h * xi;
-                let denom_reg = h2 * xi2;
-
-                let mut sum_re = S::zero();
-                let mut sum_im = S::zero();
-                for (pos_b, &xj) in x_pos.iter().enumerate() {
-                    if pos_b != pos_a {
-                        let diff = xj - xi;
-                        let den = diff * diff + denom_reg;
-                        sum_re += xj * diff / den;
-                        sum_im += xj * h_xi / den;
-                    } else {
-                        // At j == i: diff == 0, x_i * (h x_i) / (h^2 x_i^2) = 1 / h.
-                        sum_im += S::one() / h;
-                    }
-                }
-
-                // Note: (1 / n_eff) * sum = c * (1 / p) * sum.
-                let re_term = sum_re / n_f + shift_const;
-                let im_term = sum_im / n_f;
-
-                let psi_qis = xi * (re_term * re_term + im_term * im_term);
+                let (psi_qis, psi_lis_opt) = eval_qis_lis_entry(
+                    pos_a,
+                    &x_pos,
+                    h,
+                    h2,
+                    n_f,
+                    shift_const,
+                    lis_shift,
+                    method != ShrinkageMethod::Qis,
+                );
                 let d_qis = S::one() / psi_qis;
 
                 match method {
@@ -932,24 +1047,96 @@ fn shrink_eigenvalues_on_mask<S: Real>(
                         raw[i] = d_qis;
                     }
                     ShrinkageMethod::Lis | ShrinkageMethod::Gis => {
-                        // LIS: \psi_1 = x_i * (1 - c + 2 c H_p(x_i)) = x_i * (shift_const + 2 * sum_re / n_f).
-                        let psi_lis_unclamped = xi * (sum_re * (2.0 / n_f) + shift_const);
-                        // Smooth C^\infty positivity guard active only if c -> 1 pushes \psi_1 near zero.
-                        let floor = xi * 1e-6;
-                        let psi_lis = smooth_positive_floor(psi_lis_unclamped, floor);
-                        let d_lis = S::one() / psi_lis;
-                        raw[i] = if method == ShrinkageMethod::Lis {
-                            d_lis
-                        } else {
-                            (d_lis * d_qis).sqrt()
-                        };
+                        psi_lis_pos.as_mut().expect("allocated for LIS/GIS")[pos_a] =
+                            psi_lis_opt.expect("computed for LIS/GIS");
+                        if let Some(dq) = d_qis_pos.as_mut() {
+                            dq[pos_a] = d_qis;
+                        }
                     }
                     ShrinkageMethod::AnsEpanechnikov => unreachable!(),
                 }
             }
 
+            if let Some(mut psi_lis_vec) = psi_lis_pos {
+                let pos_lambda_f64: Vec<f64> =
+                    pos_indices.iter().map(|&j| lambda[j].val()).collect();
+                let lambda_max_f64 = spectrum_scale(&pos_lambda_f64);
+                let h_f64 = h.val();
+                let force_pool_lis = confluent_pava_pool_mask(
+                    &pos_lambda_f64,
+                    lambda_max_f64,
+                    &psi_lis_vec,
+                    n_f,
+                    h_f64,
+                    shift_const,
+                    lis_shift,
+                    None,
+                );
+                // Ledoit & Wolf (2022) isotonic pooling (PAVA) ensures non-increasing \psi_LIS
+                // (monotone non-decreasing shrunk eigenvalues) while preserving \sum \psi_LIS
+                // and exact <S: Real> sensitivities across pooled blocks.
+                let lis_blocks = pava_nonincreasing(&mut psi_lis_vec, &force_pool_lis);
+                if method == ShrinkageMethod::Lis {
+                    for (pos_a, &i) in pos_indices.iter().enumerate() {
+                        raw[i] = S::one() / psi_lis_vec[pos_a];
+                    }
+                } else {
+                    let dq = d_qis_pos.as_ref().expect("allocated for GIS");
+                    let mut psi_gis_vec: Vec<S> = pos_indices
+                        .iter()
+                        .enumerate()
+                        .map(|(pos_a, _)| (psi_lis_vec[pos_a] / dq[pos_a]).sqrt())
+                        .collect();
+                    let force_pool_gis = confluent_pava_pool_mask(
+                        &pos_lambda_f64,
+                        lambda_max_f64,
+                        &psi_gis_vec,
+                        n_f,
+                        h_f64,
+                        shift_const,
+                        lis_shift,
+                        Some(&lis_blocks),
+                    );
+                    pava_nonincreasing(&mut psi_gis_vec, &force_pool_gis);
+                    for (pos_a, &i) in pos_indices.iter().enumerate() {
+                        if let (Some(rq), Some(rl)) = (raw_qis.as_mut(), raw_lis.as_mut()) {
+                            rq[i] = dq[pos_a];
+                            rl[i] = S::one() / psi_lis_vec[pos_a];
+                        }
+                        raw[i] = S::one() / psi_gis_vec[pos_a];
+                    }
+                }
+            }
+
             if r < p {
-                let d0 = compute_null_raw_eigenvalue(lambda, &pos_indices, &raw, p, n_eff, h);
+                let d0 = match method {
+                    ShrinkageMethod::Qis => {
+                        compute_null_raw_eigenvalue(lambda, &pos_indices, &raw, p, n_eff, h)
+                    }
+                    ShrinkageMethod::Lis => {
+                        compute_null_raw_eigenvalue_lis(lambda, &pos_indices, &raw, p, n_eff, h)
+                    }
+                    ShrinkageMethod::Gis => {
+                        let rq = raw_qis
+                            .as_ref()
+                            .expect("raw_qis populated for GIS when r < p");
+                        let rl = raw_lis
+                            .as_ref()
+                            .expect("raw_lis populated for GIS when r < p");
+                        let d0_qis =
+                            compute_null_raw_eigenvalue(lambda, &pos_indices, rq, p, n_eff, h);
+                        let d0_lis =
+                            compute_null_raw_eigenvalue_lis(lambda, &pos_indices, rl, p, n_eff, h);
+                        let d0_geom = (d0_lis * d0_qis).sqrt();
+                        if p > n_eff && r == n_eff {
+                            let active_gis: Vec<S> = pos_indices.iter().map(|&j| raw[j]).collect();
+                            smooth_reciprocal_min(&active_gis, Some(d0_geom))
+                        } else {
+                            d0_geom
+                        }
+                    }
+                    ShrinkageMethod::AnsEpanechnikov => unreachable!(),
+                };
                 for j in 0..p {
                     if !is_pos[j] {
                         raw[j] = d0;
@@ -1074,11 +1261,236 @@ fn compute_null_raw_eigenvalue<S: Real>(
     }
 }
 
+/// Computes the Stein-loss (`LIS`) null-space shrunk raw eigenvalue for `r < p`.
+///
+/// By Jensen's inequality on the tilted spectral measure `d\tilde{H}(\tau) \propto dH(\tau) / (1 + \tau \underline{m}(0))`,
+/// the Stein-loss nullspace oracle satisfies `\delta_{0,LIS}^* <= min(\delta_{0,QIS}^*, min_{i in P} \delta_{LIS,i})`,
+/// with equality for isotropic `\Sigma = \sigma^2 I_p`. Smooth log-space soft-min preserves
+/// `C^\infty` differentiability, scale equivariance, and permutation symmetry across active modes.
 #[inline]
-fn smooth_positive_floor<S: Real>(x: S, floor: S) -> S {
+fn compute_null_raw_eigenvalue_lis<S: Real>(
+    lambda: &[S],
+    pos_indices: &[usize],
+    raw_lis: &[S],
+    p: usize,
+    n_eff: usize,
+    h: S,
+) -> S {
+    let r = pos_indices.len();
+    let active_raw: Vec<S> = pos_indices.iter().map(|&j| raw_lis[j]).collect();
+    if p > n_eff {
+        let r_f = r as f64;
+        let sum_inv_lam = pos_indices
+            .iter()
+            .fold(S::zero(), |acc, &j| acc + S::one() / lambda[j]);
+        let h2 = h * h;
+        let m_zero = sum_inv_lam / ((S::one() + h2) * r_f);
+        let c_null = ((p - r) as f64) / r_f;
+        let d0_mp = S::one() / (m_zero * c_null);
+        if r < n_eff {
+            let active_cap = smooth_reciprocal_min(&active_raw, None) * 0.9;
+            smooth_reciprocal_min(&[active_cap], Some(d0_mp))
+        } else {
+            smooth_reciprocal_min(&active_raw, Some(d0_mp))
+        }
+    } else {
+        smooth_reciprocal_min(&active_raw, None) * 1e-6
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_qis_lis_entry<S: Real>(
+    pos_a: usize,
+    x_pos: &[S],
+    h: S,
+    h2: S,
+    n_f: f64,
+    shift_const: f64,
+    lis_shift: f64,
+    compute_lis: bool,
+) -> (S, Option<S>) {
+    let xi = x_pos[pos_a];
+    let xi2 = xi * xi;
+    let h_xi = h * xi;
+    let denom_reg = h2 * xi2;
+
+    let mut sum_re = S::zero();
+    let mut sum_im = S::zero();
+    for (pos_b, &xj) in x_pos.iter().enumerate() {
+        if pos_b != pos_a {
+            let diff = xj - xi;
+            let den = diff * diff + denom_reg;
+            sum_re += xj * diff / den;
+            sum_im += xj * h_xi / den;
+        } else {
+            // At j == i: diff == 0, x_i * (h x_i) / (h^2 x_i^2) = 1 / h.
+            sum_im += S::one() / h;
+        }
+    }
+
+    // Note: (1 / n_eff) * sum = c * (1 / p) * sum.
+    let re_term = sum_re / n_f + shift_const;
+    let im_term = sum_im / n_f;
+    let psi_qis = xi * (re_term * re_term + im_term * im_term);
+    let psi_lis = if compute_lis {
+        // LIS: \psi_1 = x_i * (|1 - c| + 2 * sum_re / n_eff), smoothly bounded
+        // below by the Cauchy–Schwarz lower bound \psi_QIS <= \psi_LIS.
+        let psi_lis_unclamped = xi * (sum_re * (2.0 / n_f) + lis_shift);
+        Some(smooth_positive_floor(psi_lis_unclamped, psi_qis, 0.05))
+    } else {
+        None
+    };
+    (psi_qis, psi_lis)
+}
+
+/// Identify adjacent confluent positive eigenvalue pairs whose unpooled local antisymmetric
+/// derivative `d(\psi_r - \psi_l)/d(\lambda_r - \lambda_l)` is strictly positive, so PAVA
+/// pools them consistently with every sorted perturbation `\lambda_l < \lambda_r`.
+#[allow(clippy::too_many_arguments)]
+fn confluent_pava_pool_mask<S: Real>(
+    pos_lambda: &[f64],
+    lambda_max: f64,
+    psi_vals: &[S],
+    n_f: f64,
+    h_f64: f64,
+    shift_const: f64,
+    lis_shift: f64,
+    lis_blocks_for_gis: Option<&[usize]>,
+) -> Vec<bool> {
+    let m = pos_lambda.len();
+    let mut force_pool = vec![false; m];
+    if m < 2 {
+        return force_pool;
+    }
+    let has_confluent = (1..m).any(|k| {
+        loewner_pair_confluent(
+            pos_lambda[k - 1],
+            pos_lambda[k],
+            true,
+            true,
+            lambda_max,
+            LOEWNER_FIRST_ORDER_REL_TOL,
+        )
+    });
+    if !has_confluent {
+        return force_pool;
+    }
+
+    let h_d = Dual::<1>::from_f64(h_f64);
+    let h2_d = h_d * h_d;
+    let mut x_norm: Vec<Dual<1>> = pos_lambda
+        .iter()
+        .map(|&l| Dual::from_f64(lambda_max / l))
+        .collect();
+
+    for k in 1..m {
+        let la = pos_lambda[k - 1];
+        let lb = pos_lambda[k];
+        if !loewner_pair_confluent(la, lb, true, true, lambda_max, LOEWNER_FIRST_ORDER_REL_TOL) {
+            continue;
+        }
+        let va = psi_vals[k - 1].val();
+        let vb = psi_vals[k].val();
+        let v_scale = va.abs().max(vb.abs()).max(f64::MIN_POSITIVE);
+        if va > vb + 64.0 * f64::EPSILON * v_scale {
+            continue;
+        }
+        let l_mid = 0.5 * (la + lb) / lambda_max;
+        let saved_a = x_norm[k - 1];
+        let saved_b = x_norm[k];
+        x_norm[k - 1] = Dual::one()
+            / Dual {
+                val: l_mid,
+                d: [-0.5],
+            };
+        x_norm[k] = Dual::one()
+            / Dual {
+                val: l_mid,
+                d: [0.5],
+            };
+
+        let (qis_a, lis_a) =
+            eval_qis_lis_entry(k - 1, &x_norm, h_d, h2_d, n_f, shift_const, lis_shift, true);
+        let (qis_b, lis_b) =
+            eval_qis_lis_entry(k, &x_norm, h_d, h2_d, n_f, shift_const, lis_shift, true);
+        let lis_a = lis_a.expect("computed");
+        let lis_b = lis_b.expect("computed");
+
+        x_norm[k - 1] = saved_a;
+        x_norm[k] = saved_b;
+
+        let (d_anti, ref_val) = match lis_blocks_for_gis {
+            None => (lis_b.d[0] - lis_a.d[0], lis_a.val.abs() + lis_b.val.abs()),
+            Some(blocks) if blocks[k - 1] == blocks[k] => {
+                // Pooled LIS block is symmetric across (k - 1, k), so GIS monotonicity sign
+                // on the cluster is determined solely by QIS.
+                (qis_b.d[0] - qis_a.d[0], qis_a.val.abs() + qis_b.val.abs())
+            }
+            Some(_) => {
+                let gis_a = (lis_a * qis_a).sqrt();
+                let gis_b = (lis_b * qis_b).sqrt();
+                (gis_b.d[0] - gis_a.d[0], gis_a.val.abs() + gis_b.val.abs())
+            }
+        };
+        if d_anti > 1e-14 * ref_val / l_mid {
+            force_pool[k] = true;
+        }
+    }
+    force_pool
+}
+
+/// Pool-Adjacent-Violators Algorithm (PAVA) projecting `vals` onto the non-increasing cone
+/// `v_0 >= v_1 >= ... >= v_{m-1}` (Ledoit & Wolf, *JFE* 2022 §3–§4) while preserving exact
+/// `<S: Real>` sensitivities through each pooled block average.
+fn pava_nonincreasing<S: Real>(vals: &mut [S], force_pool_with_prev: &[bool]) -> Vec<usize> {
+    let mut blocks: Vec<(usize, usize, S, f64)> = Vec::with_capacity(vals.len());
+    for (idx, &v) in vals.iter().enumerate() {
+        if idx > 0 && force_pool_with_prev[idx] {
+            let b_l = blocks
+                .last_mut()
+                .expect("idx > 0 implies non-empty PAVA block stack");
+            b_l.1 += 1;
+            b_l.2 += v;
+            b_l.3 = b_l.2.val() / (b_l.1 as f64);
+        } else {
+            blocks.push((idx, 1, v, v.val()));
+        }
+        while blocks.len() >= 2 {
+            let n = blocks.len();
+            if blocks[n - 2].3 < blocks[n - 1].3 {
+                let (_, len_r, sum_r, _) = blocks.pop().expect("len >= 2");
+                let b_l = &mut blocks[n - 2];
+                b_l.1 += len_r;
+                b_l.2 += sum_r;
+                b_l.3 = b_l.2.val() / (b_l.1 as f64);
+            } else {
+                break;
+            }
+        }
+    }
+    let mut block_ids = vec![0usize; vals.len()];
+    for (bid, (start, len, sum, _)) in blocks.into_iter().enumerate() {
+        let mean = sum / (len as f64);
+        for k in start..start + len {
+            vals[k] = mean;
+            block_ids[k] = bid;
+        }
+    }
+    block_ids
+}
+
+#[inline]
+fn smooth_positive_floor<S: Real>(x: S, floor: S, rel_eps: f64) -> S {
     let diff = x - floor;
-    let eps = floor * 0.25;
-    floor + (diff + (diff * diff + eps * eps).sqrt()) * 0.5
+    let eps = floor * rel_eps;
+    let rad = (diff * diff + eps * eps).sqrt();
+    let excess = if diff.val() >= 0.0 {
+        (diff + rad) * 0.5
+    } else {
+        (eps * eps * 0.5) / (rad - diff)
+    };
+    floor + excess
 }
 
 /// Smooth C^\infty Epanechnikov density `\kappa(x) = (3 / (4 \sqrt{5})) [1 - x^2 / 5]_+`
@@ -1088,7 +1500,13 @@ fn epanechnikov_kernel<S: Real>(x: S) -> S {
     let coeff = 3.0 / (4.0 * 5.0_f64.sqrt());
     let y = S::one() - (x * x) * 0.2;
     let eps2 = 1e-7;
-    let pos_y = (y + (y * y + eps2).sqrt()) * 0.5;
+    let pos_y = if y.val() >= 0.0 {
+        (y + (y * y + eps2).sqrt()) * 0.5
+    } else if y.val() < -1e6 {
+        S::from_f64(0.25 * eps2) / (-y)
+    } else {
+        S::from_f64(0.5 * eps2) / ((y * y + eps2).sqrt() - y)
+    };
     pos_y * coeff
 }
 
@@ -1320,10 +1738,17 @@ fn evaluate_shrinkage_hessian(
 
 fn validate_symmetry_f64(cov: &[Vec<f64>]) -> Result<(), SpectralShrinkageError> {
     let p = cov.len();
+    let max_entry = cov
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |acc, &x| acc.max(x.abs()));
+    if max_entry == 0.0 {
+        return Ok(());
+    }
+    let tol = 1e-9 * max_entry;
     for i in 0..p {
         for j in (i + 1)..p {
-            let scale = 1.0 + cov[i][i].abs() + cov[j][j].abs();
-            if (cov[i][j] - cov[j][i]).abs() > 1e-9 * scale {
+            if (cov[i][j] - cov[j][i]).abs() > tol {
                 return Err(SpectralShrinkageError::NonSymmetricCovariance);
             }
         }

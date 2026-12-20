@@ -26,7 +26,7 @@ fn parse_cli() -> Result<Option<Cli>, String> {
             }
             "--help" | "-h" => {
                 println!("Usage: ql-benches [--scale N] [--write-report]");
-                println!("  --scale N       repeat each timing workload N times (default: 5)");
+                println!("  --scale N       set repetitions or fixture size by suite (default 5)");
                 println!("  --write-report  write the canonical BENCHMARK_RESULTS.md");
                 return Ok(None);
             }

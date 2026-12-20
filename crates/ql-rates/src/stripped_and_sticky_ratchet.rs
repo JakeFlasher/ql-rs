@@ -17,8 +17,9 @@ use ql_curves::{
     CashflowDiscount, DatedCashflowError, RateIndexError, SwapValuationDates, YieldTermStructure,
 };
 use ql_instruments::{IborCoupon, IborCouponError, IborTiming, IndexMarket};
-use ql_math::{PhiloxRng, probabilist_gauss_hermite};
+use ql_math::{PhiloxRng, probabilist_gauss_hermite, sample_moments::AntitheticStats};
 use ql_time::{Date, DayCounter};
+use std::borrow::Cow;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -941,6 +942,49 @@ pub struct DatedStickyRatchetLeg<T: Real = f64> {
     second_state: StickyRatchetSecondState<T>,
 }
 
+impl<T: Real> DatedStickyRatchetPeriod<T> {
+    fn entitled(&self, dates: SwapValuationDates) -> bool {
+        dates.entitled(self.coupon.payment_date())
+            && self
+                .coupon
+                .ex_coupon_date()
+                .is_none_or(|ex| ex > dates.settlement)
+    }
+}
+
+fn path_shocks(rng: PhiloxRng, path: usize, n: usize) -> impl Iterator<Item = f64> {
+    (0..)
+        .flat_map(move |block| rng.normal4(path as u64, block))
+        .take(n)
+}
+
+struct RatchetSimulation<'a, T: Real, D: ?Sized> {
+    gsr: Cow<'a, DatedGsrModel<T>>,
+    disc_origin: CashflowDiscount<'a, T, D>,
+    npv_scale: T,
+    p0_t_star: T,
+    initial: (T, T),
+    det_npv: T,
+    live: &'a [DatedStickyRatchetPeriod<T>],
+}
+
+impl<T: Real, D: ?Sized> RatchetSimulation<'_, T, D> {
+    fn transitions(&self) -> Result<Vec<(f64, T, T)>, StrippedStickyError> {
+        let mut steps = Vec::with_capacity(self.live.len());
+        let mut prev_t = 0.0;
+        for p in self.live {
+            let t = self.gsr.time_from_reference(p.coupon.fixing_date())?;
+            let (rho, sd) = self
+                .gsr
+                .standardized_transition(prev_t, t)
+                .ok_or(StrippedStickyError::InvalidDates)?;
+            steps.push((t, rho, sd));
+            prev_t = t;
+        }
+        Ok(steps)
+    }
+}
+
 impl<T: Real> DatedStickyRatchetLeg<T> {
     pub fn new(
         periods: Vec<DatedStickyRatchetPeriod<T>>,
@@ -1063,9 +1107,7 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
                 let amount = rate * (p.notional * c.accrual_fraction());
                 (s1, s2) = self.advance_states(s1, s2, rate);
 
-                let entitled = dates.entitled(c.payment_date())
-                    && c.ex_coupon_date().is_none_or(|ex| ex > dates.settlement);
-                let npv = if entitled {
+                let npv = if p.entitled(dates) {
                     amount * disc.at(c.payment_date())?
                 } else {
                     T::zero()
@@ -1089,8 +1131,66 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
         })
     }
 
+    fn prepare_gsr<'a, F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
+        &'a self,
+        model: &'a DatedGsrModel<T>,
+        market: &IndexMarket<'_, F>,
+        discount: &'a D,
+        discount_clock: &'a DayCounter,
+        dates: SwapValuationDates,
+    ) -> Result<RatchetSimulation<'a, T, D>, StrippedStickyError> {
+        let origin = model.reference_date();
+        if discount.reference_date() != origin || !dates.valid(market.as_of, origin) {
+            return Err(StrippedStickyError::InvalidSimulation);
+        }
+        let last_pay = self.periods.last().unwrap().coupon.payment_date();
+        let t_last = model.time_from_reference(last_pay.max(origin))?;
+        let gsr = if t_last > model.forward_measure_time() {
+            Cow::Owned(model.with_forward_measure_time(t_last)?)
+        } else {
+            Cow::Borrowed(model)
+        };
+
+        let disc_npv = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
+        let disc_origin = CashflowDiscount::new(discount, discount_clock, origin)?;
+        let npv_scale = T::one() / disc_origin.at(dates.npv_date)?;
+        let p0_t_star = discount.discount_factor(gsr.forward_measure_time());
+
+        // Past resets always update the state, including coupons no longer owned.
+        let (mut s1, mut s2) = self.resolve_initial_states(market)?;
+        let mut det_npv = T::zero();
+        let mut live = self.periods.as_slice();
+        while let Some((p, rest)) = live.split_first() {
+            if p.coupon.fixing_date() > market.as_of.max(origin) {
+                break;
+            }
+            let fwd = p
+                .coupon
+                .value(market, 1.0, T::one(), T::zero())?
+                .adjusted_fixing;
+            let rate = p.payoff.coupon_rate(fwd, s1, s2);
+            (s1, s2) = self.advance_states(s1, s2, rate);
+            if p.entitled(dates) {
+                det_npv += rate
+                    * (p.notional * p.coupon.accrual_fraction())
+                    * disc_npv.at(p.coupon.payment_date())?;
+            }
+            live = rest;
+        }
+        Ok(RatchetSimulation {
+            gsr,
+            disc_origin,
+            npv_scale,
+            p0_t_star,
+            initial: (s1, s2),
+            det_npv,
+            live,
+        })
+    }
+
     /// Path-dependent Monte Carlo valuation under 1-factor [`DatedGsrModel`] using exact
-    /// $T^*$-forward OU transitions and antithetic variates (`num_paths` total paths, generic over `T: Real`).
+    /// $T^*$-forward OU transitions. Each of the `num_paths` draws has equal weight.
+    /// The standard error accounts for antithetic pairs and an optional final singleton.
     #[allow(clippy::too_many_arguments)]
     pub fn price_gsr_mc<F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
         &self,
@@ -1103,95 +1203,25 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
         seed: u64,
     ) -> Result<(T, f64), StrippedStickyError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            let origin = model.reference_date();
-            if num_paths < 2
-                || discount.reference_date() != origin
-                || !dates.valid(market.as_of, origin)
-            {
+            if num_paths < 2 {
                 return Err(StrippedStickyError::InvalidSimulation);
             }
-            let last_pay = self.periods.last().unwrap().coupon.payment_date();
-            let t_last = model.time_from_reference(last_pay.max(origin))?;
-            let gsr = if t_last > model.forward_measure_time() {
-                model.with_forward_measure_time(t_last)?
-            } else {
-                model.clone()
-            };
-
-            let disc_npv = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-            let disc_origin = CashflowDiscount::new(discount, discount_clock, origin)?;
-            let npv_scale = T::one() / disc_origin.at(dates.npv_date)?;
-            let p0_t_star = discount.discount_factor(gsr.forward_measure_time());
-
-            let (mut s1_0, mut s2_0) = self.resolve_initial_states(market)?;
-            let mut det_npv = T::zero();
-            let mut live_idx = 0;
-
-            while live_idx < self.periods.len() {
-                let p = &self.periods[live_idx];
-                let fix = p.coupon.fixing_date();
-                if fix <= market.as_of || fix <= origin {
-                    let fwd = p
-                        .coupon
-                        .value(market, 1.0, T::one(), T::zero())?
-                        .adjusted_fixing;
-                    let rate = p.payoff.coupon_rate(fwd, s1_0, s2_0);
-                    (s1_0, s2_0) = self.advance_states(s1_0, s2_0, rate);
-                    if dates.entitled(p.coupon.payment_date())
-                        && p.coupon
-                            .ex_coupon_date()
-                            .is_none_or(|ex| ex > dates.settlement)
-                    {
-                        det_npv += rate
-                            * (p.notional * p.coupon.accrual_fraction())
-                            * disc_npv.at(p.coupon.payment_date())?;
-                    }
-                    live_idx += 1;
-                } else {
-                    break;
-                }
+            let sim = self.prepare_gsr(model, market, discount, discount_clock, dates)?;
+            if sim.live.is_empty() {
+                return Ok((sim.det_npv, 0.0));
             }
-
-            let live = &self.periods[live_idx..];
-            if live.is_empty() {
-                return Ok((det_npv, 0.0));
-            }
-
-            // Precompute transition (rho_k, sd_k) across live fixing times
-            let mut fix_times = Vec::with_capacity(live.len());
-            let mut transitions = Vec::with_capacity(live.len());
-            let mut prev_t = 0.0;
-            for p in live {
-                let tf = gsr.time_from_reference(p.coupon.fixing_date())?;
-                let (rho, sd) = gsr
-                    .standardized_transition(prev_t, tf)
-                    .ok_or(StrippedStickyError::InvalidDates)?;
-                fix_times.push(tf);
-                transitions.push((rho, sd));
-                prev_t = tf;
-            }
-
+            let gsr = sim.gsr.as_ref();
+            let transitions = sim.transitions()?;
             let pairs = num_paths.div_ceil(2);
             let rng = PhiloxRng::new(seed);
+            let mut stats = AntitheticStats::new(true);
             let mut sum_pv = T::zero();
-            let mut sum_sq_primal = 0.0_f64;
-
+            let mut shocks = Vec::with_capacity(sim.live.len());
             for pair_i in 0..pairs {
-                let mut shocks = Vec::with_capacity(live.len());
-                let mut k = 0;
-                let mut block = 0_u32;
-                while k < live.len() {
-                    let z4 = rng.normal4(pair_i as u64, block);
-                    block += 1;
-                    for &z in &z4 {
-                        if k < live.len() {
-                            shocks.push(z);
-                            k += 1;
-                        }
-                    }
-                }
+                shocks.clear();
+                shocks.extend(path_shocks(rng, pair_i, sim.live.len()));
 
-                let mut pair_avg = T::zero();
+                let mut pair_sum = T::zero();
                 let signs: &[f64] = if 2 * pair_i + 1 < num_paths {
                     &[1.0, -1.0]
                 } else {
@@ -1199,11 +1229,10 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
                 };
                 for &sgn in signs {
                     let mut z_curr = T::zero();
-                    let mut s1 = s1_0;
-                    let mut s2 = s2_0;
+                    let (mut s1, mut s2) = sim.initial;
                     let mut path_deflated = T::zero();
-                    for (step, p) in live.iter().enumerate() {
-                        let (rho, sd) = transitions[step];
+                    for (step, p) in sim.live.iter().enumerate() {
+                        let (tf, rho, sd) = transitions[step];
                         z_curr = rho * z_curr + sd * (sgn * shocks[step]);
                         let fix = p.coupon.fixing_date();
                         let pay = p.coupon.payment_date();
@@ -1212,32 +1241,28 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
                         let rate = p.payoff.coupon_rate(fwd, s1, s2);
                         (s1, s2) = self.advance_states(s1, s2, rate);
 
-                        if dates.entitled(pay)
-                            && p.coupon
-                                .ex_coupon_date()
-                                .is_none_or(|ex| ex > dates.settlement)
-                        {
+                        if p.entitled(dates) {
                             let zb_pay =
                                 gsr.zerobond_at_dates(discount, discount_clock, fix, pay, z_curr)?;
-                            let p0_fix = disc_origin.at(fix)?;
-                            let num_fix = gsr.numeraire(p0_fix, p0_t_star, fix_times[step], z_curr);
+                            let p0_fix = sim.disc_origin.at(fix)?;
+                            let num_fix = gsr.numeraire(p0_fix, sim.p0_t_star, tf, z_curr);
                             let cash = rate * (p.notional * p.coupon.accrual_fraction());
                             path_deflated += cash * zb_pay / num_fix;
                         }
                     }
-                    let path_pv = path_deflated * p0_t_star * npv_scale;
-                    pair_avg += path_pv;
+                    let path_pv = path_deflated * sim.p0_t_star * sim.npv_scale;
+                    stats
+                        .push(path_pv.val())
+                        .map_err(|_| StrippedStickyError::Numerical)?;
+                    pair_sum += path_pv;
                 }
-                pair_avg = pair_avg / (signs.len() as f64);
-                sum_pv += pair_avg;
-                sum_sq_primal += pair_avg.val() * pair_avg.val();
+                // Accumulate in pair units to preserve the even-path summation order.
+                sum_pv += pair_sum / 2.0;
             }
 
-            let mc_live = sum_pv / (pairs as f64);
-            let mean_p = mc_live.val();
-            let var_p = ((sum_sq_primal / (pairs as f64)) - mean_p * mean_p).max(0.0);
-            let std_err = (var_p / (pairs as f64).max(1.0)).sqrt();
-            let total = det_npv + mc_live;
+            let mc_live = sum_pv / (0.5 * num_paths as f64);
+            let (_, std_err) = stats.finish().map_err(|_| StrippedStickyError::Numerical)?;
+            let total = sim.det_npv + mc_live;
             total
                 .all_lanes_finite()
                 .then_some((total, std_err))
@@ -1266,7 +1291,6 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
             if matches!(self.second_state, StickyRatchetSecondState::TwoPeriodLag(_)) {
                 return Err(StrippedStickyError::InvalidTerms);
             }
-            let origin = model.reference_date();
             if z_grid.points < 3
                 || !z_grid.std_devs.is_finite()
                 || z_grid.std_devs <= 0.0
@@ -1274,58 +1298,15 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
                 || !min_coupon_rate.is_finite()
                 || !max_coupon_rate.is_finite()
                 || min_coupon_rate >= max_coupon_rate
-                || discount.reference_date() != origin
-                || !dates.valid(market.as_of, origin)
             {
                 return Err(StrippedStickyError::InvalidSimulation);
             }
-
-            let last_pay = self.periods.last().unwrap().coupon.payment_date();
-            let t_last = model.time_from_reference(last_pay.max(origin))?;
-            let gsr = if t_last > model.forward_measure_time() {
-                model.with_forward_measure_time(t_last)?
-            } else {
-                model.clone()
-            };
-
-            let disc_npv = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-            let disc_origin = CashflowDiscount::new(discount, discount_clock, origin)?;
-            let npv_scale = T::one() / disc_origin.at(dates.npv_date)?;
-            let p0_t_star = discount.discount_factor(gsr.forward_measure_time());
-
-            let (mut s1_0, mut s2_0) = self.resolve_initial_states(market)?;
-            let mut det_npv = T::zero();
-            let mut live_idx = 0;
-
-            while live_idx < self.periods.len() {
-                let p = &self.periods[live_idx];
-                let fix = p.coupon.fixing_date();
-                if fix <= market.as_of || fix <= origin {
-                    let fwd = p
-                        .coupon
-                        .value(market, 1.0, T::one(), T::zero())?
-                        .adjusted_fixing;
-                    let rate = p.payoff.coupon_rate(fwd, s1_0, s2_0);
-                    (s1_0, s2_0) = self.advance_states(s1_0, s2_0, rate);
-                    if dates.entitled(p.coupon.payment_date())
-                        && p.coupon
-                            .ex_coupon_date()
-                            .is_none_or(|ex| ex > dates.settlement)
-                    {
-                        det_npv += rate
-                            * (p.notional * p.coupon.accrual_fraction())
-                            * disc_npv.at(p.coupon.payment_date())?;
-                    }
-                    live_idx += 1;
-                } else {
-                    break;
-                }
+            let sim = self.prepare_gsr(model, market, discount, discount_clock, dates)?;
+            if sim.live.is_empty() {
+                return Ok(sim.det_npv);
             }
-
-            let live = &self.periods[live_idx..];
-            if live.is_empty() {
-                return Ok(det_npv);
-            }
+            let gsr = sim.gsr.as_ref();
+            let s1_0 = sim.initial.0;
 
             let nz = z_grid.points;
             let z_step = 2.0 * z_grid.std_devs / (nz - 1) as f64;
@@ -1350,15 +1331,12 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
             // at state `z_j` (at fixing `k + 1`) and incoming prior coupon rate `r_nodes[m]`.
             let mut next_surface: Option<(f64, Vec<Vec<T>>)> = None;
 
-            for p in live.iter().rev() {
+            for p in sim.live.iter().rev() {
                 let fix = p.coupon.fixing_date();
                 let pay = p.coupon.payment_date();
                 let tf = gsr.time_from_reference(fix)?;
-                let p0_fix = disc_origin.at(fix)?;
-                let entitled = dates.entitled(pay)
-                    && p.coupon
-                        .ex_coupon_date()
-                        .is_none_or(|ex| ex > dates.settlement);
+                let p0_fix = sim.disc_origin.at(fix)?;
+                let entitled = p.entitled(dates);
 
                 // First roll `next_surface` from `t_{next}` back to `(z_j at tf)` for each `r_nodes[m]`:
                 let cont_at_tf: Vec<Vec<T>> = if let Some((t_next, ref surf_next)) = next_surface {
@@ -1392,7 +1370,7 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
                     fwds.push(gsr.ibor_forward_rate(p.coupon.index(), market, fix, fix, zj)?);
                     if entitled {
                         let zb = gsr.zerobond_at_dates(discount, discount_clock, fix, pay, zj)?;
-                        let num = gsr.numeraire(p0_fix, p0_t_star, tf, zj);
+                        let num = gsr.numeraire(p0_fix, sim.p0_t_star, tf, zj);
                         pay_deflators.push(zb / num * (p.notional * p.coupon.accrual_fraction()));
                     } else {
                         pay_deflators.push(T::zero());
@@ -1459,7 +1437,7 @@ impl<T: Real> DatedStickyRatchetLeg<T> {
                 eval_at_m(idx) * (T::one() - w) + eval_at_m(idx + 1) * w
             };
 
-            let total = det_npv + deflated0 * p0_t_star * npv_scale;
+            let total = sim.det_npv + deflated0 * sim.p0_t_star * sim.npv_scale;
             total
                 .all_lanes_finite()
                 .then_some(total)
@@ -1488,68 +1466,16 @@ impl DatedStickyRatchetLeg<f64> {
         num_paths: usize,
         seed: u64,
     ) -> Result<f64, StrippedStickyError> {
-        let origin = model.reference_date();
-        if num_paths < 16
-            || !cancellation_fee.is_finite()
-            || discount.reference_date() != origin
-            || !dates.valid(market.as_of, origin)
-        {
+        if num_paths < 16 || !cancellation_fee.is_finite() {
             return Err(StrippedStickyError::InvalidSimulation);
         }
-        let last_pay = self.periods.last().unwrap().coupon.payment_date();
-        let t_last = model.time_from_reference(last_pay.max(origin))?;
-        let gsr = if t_last > model.forward_measure_time() {
-            model.with_forward_measure_time(t_last)?
-        } else {
-            model.clone()
-        };
-        let disc_npv = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-        let disc_origin = CashflowDiscount::new(discount, discount_clock, origin)?;
-        let npv_scale = 1.0 / disc_origin.at(dates.npv_date)?;
-        let p0_t_star = discount.discount_factor(gsr.forward_measure_time());
-
-        let (mut s1_0, mut s2_0) = self.resolve_initial_states(market)?;
-        let mut det_npv = 0.0;
-        let mut live_idx = 0;
-        while live_idx < self.periods.len() {
-            let p = &self.periods[live_idx];
-            let fix = p.coupon.fixing_date();
-            if fix <= market.as_of || fix <= origin {
-                let fwd = p.coupon.value(market, 1.0, 1.0, 0.0)?.adjusted_fixing;
-                let rate = p.payoff.coupon_rate(fwd, s1_0, s2_0);
-                (s1_0, s2_0) = self.advance_states(s1_0, s2_0, rate);
-                if dates.entitled(p.coupon.payment_date())
-                    && p.coupon
-                        .ex_coupon_date()
-                        .is_none_or(|ex| ex > dates.settlement)
-                {
-                    det_npv += rate
-                        * (p.notional * p.coupon.accrual_fraction())
-                        * disc_npv.at(p.coupon.payment_date())?;
-                }
-                live_idx += 1;
-            } else {
-                break;
-            }
+        let sim = self.prepare_gsr(model, market, discount, discount_clock, dates)?;
+        if sim.live.is_empty() {
+            return Ok(sim.det_npv);
         }
-        let live = &self.periods[live_idx..];
-        if live.is_empty() {
-            return Ok(det_npv);
-        }
-
-        let n_steps = live.len();
-        let mut fix_times = Vec::with_capacity(n_steps);
-        let mut transitions = Vec::with_capacity(n_steps);
-        let mut prev_t = 0.0;
-        for p in live {
-            let tf = gsr.time_from_reference(p.coupon.fixing_date())?;
-            let (rho, sd) = gsr
-                .standardized_transition(prev_t, tf)
-                .ok_or(StrippedStickyError::InvalidDates)?;
-            fix_times.push(tf);
-            transitions.push((rho, sd));
-            prev_t = tf;
-        }
+        let n_steps = sim.live.len();
+        let gsr = sim.gsr.as_ref();
+        let transitions = sim.transitions()?;
 
         // Forward pass: simulate paths storing `(z_{p, k}, s1_{p, k}, s2_{p, k}, coupon_deflated_{p, k}, fee_deflated_{p, k})`
         let is_two_lag = matches!(self.second_state, StickyRatchetSecondState::TwoPeriodLag(_));
@@ -1566,47 +1492,31 @@ impl DatedStickyRatchetLeg<f64> {
 
         for path in 0..num_paths {
             let mut z_curr = 0.0;
-            let mut s1 = s1_0;
-            let mut s2 = s2_0;
-            let mut step = 0;
-            let mut block = 0_u32;
-            while step < n_steps {
-                let z4 = rng.normal4(path as u64, block);
-                block += 1;
-                for &eps in &z4 {
-                    if step < n_steps {
-                        let (rho, sd) = transitions[step];
-                        z_curr = rho * z_curr + sd * eps;
-                        let p = &live[step];
-                        let fix = p.coupon.fixing_date();
-                        let pay = p.coupon.payment_date();
-                        z_mat[step][path] = z_curr;
-                        s1_mat[step][path] = s1;
-                        if is_two_lag {
-                            s2_mat[step][path] = s2;
-                        }
+            let (mut s1, mut s2) = sim.initial;
+            for (step, eps) in path_shocks(rng, path, n_steps).enumerate() {
+                let (tf, rho, sd) = transitions[step];
+                z_curr = rho * z_curr + sd * eps;
+                let p = &sim.live[step];
+                let fix = p.coupon.fixing_date();
+                let pay = p.coupon.payment_date();
+                z_mat[step][path] = z_curr;
+                s1_mat[step][path] = s1;
+                if is_two_lag {
+                    s2_mat[step][path] = s2;
+                }
 
-                        let fwd =
-                            gsr.ibor_forward_rate(p.coupon.index(), market, fix, fix, z_curr)?;
-                        let rate = p.payoff.coupon_rate(fwd, s1, s2);
-                        (s1, s2) = self.advance_states(s1, s2, rate);
+                let fwd = gsr.ibor_forward_rate(p.coupon.index(), market, fix, fix, z_curr)?;
+                let rate = p.payoff.coupon_rate(fwd, s1, s2);
+                (s1, s2) = self.advance_states(s1, s2, rate);
 
-                        let p0_fix = disc_origin.at(fix)?;
-                        let num_fix = gsr.numeraire(p0_fix, p0_t_star, fix_times[step], z_curr);
-                        fee_deflated[step][path] = cancellation_fee / num_fix;
-                        if dates.entitled(pay)
-                            && p.coupon
-                                .ex_coupon_date()
-                                .is_none_or(|ex| ex > dates.settlement)
-                        {
-                            let zb_pay =
-                                gsr.zerobond_at_dates(discount, discount_clock, fix, pay, z_curr)?;
-                            cf_deflated[step][path] =
-                                rate * (p.notional * p.coupon.accrual_fraction()) * zb_pay
-                                    / num_fix;
-                        }
-                        step += 1;
-                    }
+                let p0_fix = sim.disc_origin.at(fix)?;
+                let num_fix = gsr.numeraire(p0_fix, sim.p0_t_star, tf, z_curr);
+                fee_deflated[step][path] = cancellation_fee / num_fix;
+                if p.entitled(dates) {
+                    let zb_pay =
+                        gsr.zerobond_at_dates(discount, discount_clock, fix, pay, z_curr)?;
+                    cf_deflated[step][path] =
+                        rate * (p.notional * p.coupon.accrual_fraction()) * zb_pay / num_fix;
                 }
             }
         }
@@ -1675,12 +1585,12 @@ impl DatedStickyRatchetLeg<f64> {
             }
         }
 
-        // Value of cancellable leg = E[rem_leg + opt_val] * P(0, T*) * npv_scale
+        // Value of cancellable leg = E[rem_leg + opt_val] * P(0, T*) * sim.npv_scale
         let mean_deflated: f64 = (0..num_paths)
             .map(|p| rem_after[p] + opt_val[p])
             .sum::<f64>()
             / (num_paths as f64);
-        let pv = det_npv + mean_deflated * p0_t_star * npv_scale;
+        let pv = sim.det_npv + mean_deflated * sim.p0_t_star * sim.npv_scale;
         pv.is_finite()
             .then_some(pv)
             .ok_or(StrippedStickyError::Numerical)

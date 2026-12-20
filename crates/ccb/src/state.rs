@@ -605,9 +605,17 @@ impl EventStateKey {
 }
 
 impl ConvertibleState {
+    pub(crate) fn has_no_principal(&self) -> bool {
+        self.outstanding_principal == 0.0 && self.conversion_ratio == 0.0
+    }
+
     /// Preserve independently quoted ratio and price through principal/reset changes.
     pub(crate) fn conversion_ratio_multiplier(&self) -> f64 {
-        self.conversion_ratio / (self.outstanding_principal / self.conversion_price)
+        if self.has_no_principal() {
+            0.0
+        } else {
+            self.conversion_ratio / (self.outstanding_principal / self.conversion_price)
+        }
     }
 
     pub fn initial(spec: &ValidatedContractSpec) -> Self {
@@ -1087,6 +1095,40 @@ pub(crate) fn apply_corporate_action_terms(
     apply_corporate_action_terms_with_spot(spec, conversion_price, conversion_ratio, action, None);
 }
 
+pub(crate) fn apply_dividend_terms(
+    spec: &ValidatedContractSpec,
+    conversion_price: &mut f64,
+    conversion_ratio: &mut f64,
+    amount: f64,
+    cum_dividend_spot: Option<f64>,
+) {
+    if !amount.is_finite() {
+        return;
+    }
+    let face = spec.spec.face_per_unit;
+    let ratio_multiplier = *conversion_ratio / (face / *conversion_price);
+    let adjusted = if matches!(
+        spec.spec.instrument_class,
+        crate::contract::InstrumentClass::Exchangeable
+    ) && spec.spec.conversion.exchangeable_dividend_rule
+        == ExchangeableDividendRule::ProportionalSpot
+    {
+        let spot = cum_dividend_spot
+            .filter(|spot| spot.is_finite() && *spot > 0.0)
+            .unwrap_or(*conversion_price);
+        *conversion_price * (spot - amount).max(0.0) / spot
+    } else {
+        *conversion_price - amount
+    };
+    let floor = anti_dilution_floor(spec);
+    *conversion_price = round_half_up_decimals(
+        adjusted.max(floor),
+        spec.spec.conversion_settlement.price_decimals,
+    )
+    .max(floor);
+    *conversion_ratio = ratio_multiplier * (face / *conversion_price);
+}
+
 pub(crate) fn apply_corporate_action_terms_with_spot(
     spec: &ValidatedContractSpec,
     conversion_price: &mut f64,
@@ -1157,26 +1199,13 @@ pub(crate) fn apply_corporate_action_terms_with_spot(
         }
         CorporateAction::Dividend {
             amount_per_share, ..
-        } if amount_per_share.is_finite() => {
-            let adjusted = if matches!(
-                spec.spec.instrument_class,
-                crate::contract::InstrumentClass::Exchangeable
-            ) && spec.spec.conversion.exchangeable_dividend_rule
-                == ExchangeableDividendRule::ProportionalSpot
-            {
-                let spot = cum_dividend_spot
-                    .filter(|spot| spot.is_finite() && *spot > 0.0)
-                    .unwrap_or(*conversion_price);
-                *conversion_price * (spot - *amount_per_share).max(0.0) / spot
-            } else {
-                *conversion_price - *amount_per_share
-            };
-            *conversion_price =
-                round_half_up_decimals(adjusted.max(anti_dilution_floor(spec)), decimals)
-                    .max(anti_dilution_floor(spec))
-                    .max(f64::MIN_POSITIVE);
-            *conversion_ratio = ratio_multiplier * (face / *conversion_price);
-        }
+        } => apply_dividend_terms(
+            spec,
+            conversion_price,
+            conversion_ratio,
+            *amount_per_share,
+            cum_dividend_spot,
+        ),
         CorporateAction::EquityDistribution {
             cash_dividend_per_share,
             bonus_share_rate,

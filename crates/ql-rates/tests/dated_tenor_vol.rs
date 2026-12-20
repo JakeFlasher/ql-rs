@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Curve, d};
-use ql_ad::{Dual, Dual2, Real};
+use ql_ad::{ArenaTape, Dual, Dual2, Real, TapeScope};
 use ql_curves::{IndexFixings, RateIndex, SwapPayment, SwapValuationDates, YieldTermStructure};
 use ql_instruments::{
     DatedIborSwap, DatedIborSwapTerms, IborCoupon, IborCouponConvention, IndexMarket, SwapType,
@@ -1394,19 +1394,35 @@ fn basis_cashflows_match_level_pv_and_reject_seasoned_amortizing_and_lagged_legs
             (eq_pv - leg_pv).abs() < 1e-13,
             "mode={mode:?}: {eq_pv} vs {leg_pv}"
         );
+        let mut malformed = cfs.ibor;
+        malformed.float_weights.pop();
+        assert!(malformed.equivalent_pv(&disc, &ACT360).is_err());
+        malformed.float_dates.pop();
+        assert!(malformed.equivalent_pv(&disc, &ACT360).is_err());
     }
 
-    // 1. Reject amortizing `[100, 70, 60, 45]` notionals!
-    let amort_err = TenorIborLegCashFlows::resolve(
-        swap_ok.floating_leg(),
-        &[100., 70., 60., 45.],
-        pay0,
-        &mb,
-        &disc,
-        &ACT360,
-        TenorBasisSpreadMode::Continuous,
-    );
-    assert!(matches!(amort_err, Err(TenorVolError::AmortizingNotional)));
+    let resolve = |notionals: &[f64]| {
+        TenorIborLegCashFlows::resolve(
+            swap_ok.floating_leg(),
+            notionals,
+            pay0,
+            &mb,
+            &disc,
+            &ACT360,
+            TenorBasisSpreadMode::Continuous,
+        )
+    };
+    assert!(resolve(&[1e-15; 4]).is_ok());
+    for notionals in [
+        [100., 70., 60., 45.],
+        [1e-15, 1e-15, 0.0, 1e-15],
+        [1e-15, 1e-15, 2e-15, 1e-15],
+    ] {
+        assert!(matches!(
+            resolve(&notionals),
+            Err(TenorVolError::AmortizingNotional)
+        ));
+    }
 
     // 2. Reject mismatched payment lag (`pay0` vs 10B-lagged swap) and accept matching 10B lag!
     let pay10 = SwapPayment {
@@ -1562,4 +1578,845 @@ fn basis_cashflows_match_level_pv_and_reject_seasoned_amortizing_and_lagged_legs
         - eval_vol(Dual::from_value(0.034 - eps)).val)
         / (2. * eps);
     assert!((ad.d[0] - fd).abs() < 1e-9);
+}
+
+#[test]
+fn swaption_transport_strict_mode_cross_calendar_and_distinct_float_bdc_parity() {
+    // Base index on TARGET with ModifiedFollowing vs target index on US Settlement with Following.
+    // Effective 2025-05-30 -> Maturity 2028-05-30 (3Y) straddles US-only holidays (Jul 4, Nov 30/May 31
+    // month-end rolls where Following moves into June while ModifiedFollowing rolls back into May).
+    let cal_target = Arc::new(BitsetCalendar::target());
+    let cal_us = Arc::new(BitsetCalendar::us_settlement());
+
+    let base_idx = Arc::new(
+        RateIndex::ibor(
+            "EUR-3M-TARGET-MF",
+            Period::Months(3),
+            cal_target.clone(),
+            2,
+            BusinessDayConvention::ModifiedFollowing,
+            true,
+            DayCounter::Act360,
+        )
+        .unwrap(),
+    );
+    let targ_idx = Arc::new(
+        RateIndex::ibor(
+            "USD-6M-US-FOL",
+            Period::Months(6),
+            cal_us.clone(),
+            2,
+            BusinessDayConvention::Following,
+            false,
+            DayCounter::Act360,
+        )
+        .unwrap(),
+    );
+
+    let (disc, proj_base, proj_targ) = scenario_curves(0);
+    let hb = IndexFixings::empty(&base_idx);
+    let ht = IndexFixings::empty(&targ_idx);
+    let mb = IndexMarket {
+        as_of: today(),
+        history: &hb,
+        policy: Default::default(),
+        forward: &proj_base,
+        curve_clock: &ACT365,
+    };
+    let mt = IndexMarket {
+        as_of: today(),
+        history: &ht,
+        policy: Default::default(),
+        forward: &proj_targ,
+        curve_clock: &ACT360,
+    };
+
+    // Maturity 2027-05-30 (Sunday) -> Following moves to Tue 2027-06-01 (May 31 is US Memorial Day!),
+    // while TARGET ModifiedFollowing moves to Fri 2027-05-28: guarantees both calendar and BDC divergence.
+    let ex = d(2025, 5, 28);
+    let eff = d(2025, 5, 30);
+    let mat = d(2027, 5, 30);
+
+    let pay_base_flt = SwapPayment {
+        calendar: &cal_target,
+        convention: BusinessDayConvention::ModifiedFollowing,
+        lag_business_days: 0,
+    };
+    let pay_targ_fix = SwapPayment {
+        calendar: &cal_us,
+        convention: BusinessDayConvention::ModifiedFollowing,
+        lag_business_days: 0,
+    };
+    let pay_targ_flt = SwapPayment {
+        calendar: &cal_us,
+        convention: BusinessDayConvention::Following,
+        lag_business_days: 0,
+    };
+
+    let fixed_sched = backward_schedule(eff, mat, 12, &cal_us);
+    let float_sched = backward_schedule(eff, mat, 6, &cal_us);
+    let target_swap = DatedIborSwap::from_schedules(
+        &fixed_sched,
+        &float_sched,
+        DatedIborSwapTerms {
+            side: SwapType::Payer,
+            notional: 1_000_000.0,
+            index: targ_idx.clone(),
+            fixed_tenor: Period::Months(12),
+            float_tenor: Period::Months(6),
+            fixed_clock: DayCounter::Thirty360(Thirty360Convention::BondBasis),
+            float_clock: DayCounter::Act360,
+            fixed_payment: pay_targ_fix,
+            float_payment: pay_targ_flt,
+            coupon_convention: IborCouponConvention::default(),
+        },
+    )
+    .unwrap();
+
+    // Confirm at least one floating coupon payment date differs between TARGET/MF and US/Following.
+    assert!(
+        target_swap
+            .floating_leg()
+            .iter()
+            .any(|c| c.payment_date() != pay_base_flt.pay(c.accrual_end()).unwrap()),
+        "test setup must exercise distinct calendar/BDC floating payment dates"
+    );
+
+    // Strict mode (default: no payment_calendar / payment_convention override, no irregular lags).
+    let transport = TenorSwaptionTransport::new(
+        base_idx.clone(),
+        targ_idx.clone(),
+        Period::Months(12),
+        Period::Months(12),
+        DayCounter::Thirty360(Thirty360Convention::BondBasis),
+        DayCounter::Thirty360(Thirty360Convention::BondBasis),
+        today(),
+        DayCounter::Act365Fixed,
+    )
+    .unwrap();
+
+    let sec = transport
+        .section_for_swap(ex, &target_swap, &mb, &mt, &disc, &ACT360)
+        .unwrap();
+    let tv = target_swap
+        .price(
+            &mt,
+            &disc,
+            &ACT360,
+            SwapValuationDates::at(today()),
+            0.0,
+            1.0,
+            0.0,
+        )
+        .unwrap();
+    let actual_fair = tv.fair_fixed_rate.unwrap();
+    let actual_unit_ann = tv.fixed_annuity / target_swap.notional();
+
+    assert!(
+        (sec.swap_rate_final - actual_fair).abs() < 1e-14,
+        "strict-mode cross-calendar swap_rate_final mismatch: {} vs {}",
+        sec.swap_rate_final,
+        actual_fair
+    );
+    assert!(
+        (sec.final_fixed_annuity - actual_unit_ann).abs() < 1e-14,
+        "strict-mode cross-calendar final_fixed_annuity mismatch: {} vs {}",
+        sec.final_fixed_annuity,
+        actual_unit_ann
+    );
+    assert!(
+        (sec.swap_rate_final - sec.annuity_scaling * sec.swap_rate_target).abs() < 1e-14,
+        "3-swap rate consistency violated: {} vs {}",
+        sec.swap_rate_final,
+        sec.annuity_scaling * sec.swap_rate_target
+    );
+    let kb_atm = sec
+        .base_strike(actual_fair, TenorSwaptionStrikeMode::Exact)
+        .unwrap();
+    assert!((kb_atm - sec.swap_rate_base).abs() < 1e-15);
+
+    // price_swaption at ATM strike agrees exactly with direct Bachelier pricing at transported vol.
+    let sw = DatedEuropeanSwaption::new(
+        target_swap.clone(),
+        ex,
+        actual_fair,
+        0.0,
+        DatedSwaptionSettlement::Physical,
+    )
+    .unwrap();
+    let base_vol_fn = |q: ql_rates::SwaptionVolQuery<f64>| {
+        let t = DayCounter::Act365Fixed.year_fraction(today(), q.exercise, None, None);
+        Ok(SwaptionVolQuote {
+            model: OptionletModel::Normal,
+            volatility: smile_shape(t, q.swap_length, q.strike, 0),
+        })
+    };
+    let priced = transport
+        .price_swaption(
+            &sw,
+            &target_swap,
+            &mb,
+            &mt,
+            &disc,
+            &ACT360,
+            false,
+            base_vol_fn,
+        )
+        .unwrap();
+    let expected_vol = sec
+        .volatility(actual_fair, TenorSwaptionStrikeMode::Exact, base_vol_fn)
+        .unwrap();
+    let expected_npv = tv.fixed_annuity
+        * ql_vol::bachelier_price(
+            actual_fair,
+            actual_fair,
+            expected_vol,
+            sec.expiry_time,
+            1.0,
+            true,
+        );
+    assert!(
+        (priced.npv - expected_npv).abs() < 1e-10,
+        "price_swaption ATM parity mismatch: {} vs {}",
+        priced.npv,
+        expected_npv
+    );
+
+    // Dual AD parity wrt target curve rate on strict-mode cross-calendar section_for_swap.
+    let eval_sf = |a_t: Dual<1>| -> Dual<1> {
+        let d_c = Curve::new(today(), Dual::from_value(0.028), 0.0008);
+        let b_c = Curve::new(today(), Dual::from_value(0.018), 0.0017);
+        let t_c = Curve::new(today(), a_t, 0.0011);
+        let mb_d = IndexMarket {
+            as_of: today(),
+            history: &hb,
+            policy: Default::default(),
+            forward: &b_c,
+            curve_clock: &ACT365,
+        };
+        let mt_d = IndexMarket {
+            as_of: today(),
+            history: &ht,
+            policy: Default::default(),
+            forward: &t_c,
+            curve_clock: &ACT360,
+        };
+        let s = transport
+            .section_for_swap(ex, &target_swap, &mb_d, &mt_d, &d_c, &ACT360)
+            .unwrap();
+        s.swap_rate_final + s.slope * 0.01
+    };
+    let ad = eval_sf(Dual::variable(0.034, 0));
+    let h = 1e-6;
+    let fd = (eval_sf(Dual::from_value(0.034 + h)).val - eval_sf(Dual::from_value(0.034 - h)).val)
+        / (2.0 * h);
+    assert!(
+        (ad.d[0] - fd).abs() < 1e-9,
+        "cross-calendar AD mismatch: {} vs {fd}",
+        ad.d[0]
+    );
+}
+
+#[test]
+fn swaption_transport_endpoint_roll_irregular_lag_and_strict_contractual_schedules() {
+    let as_of = d(2024, 6, 14);
+    let cal_target = Arc::new(BitsetCalendar::target());
+    let cal_us = Arc::new(BitsetCalendar::us_settlement());
+
+    let disc = Curve::new(as_of, 0.028, 0.0008);
+    let proj_base = Curve::new(as_of, 0.018, 0.0017);
+    let proj_targ = Curve::new(as_of, 0.034, 0.0011);
+
+    let base_idx = Arc::new(
+        RateIndex::ibor(
+            "EUR-3M-TARGET-MF",
+            Period::Months(3),
+            cal_target.clone(),
+            2,
+            BusinessDayConvention::ModifiedFollowing,
+            true,
+            DayCounter::Act360,
+        )
+        .unwrap(),
+    );
+    let targ_idx = Arc::new(
+        RateIndex::ibor(
+            "USD-6M-US-FOL",
+            Period::Months(6),
+            cal_us.clone(),
+            2,
+            BusinessDayConvention::Following,
+            false,
+            DayCounter::Act360,
+        )
+        .unwrap(),
+    );
+    let targ_idx_eom = Arc::new(
+        RateIndex::ibor(
+            "USD-6M-US-FOL-EOM",
+            Period::Months(6),
+            cal_us.clone(),
+            2,
+            BusinessDayConvention::Following,
+            true,
+            DayCounter::Act360,
+        )
+        .unwrap(),
+    );
+
+    let hb = IndexFixings::empty(&base_idx);
+    let ht = IndexFixings::empty(&targ_idx);
+    let ht_eom = IndexFixings::empty(&targ_idx_eom);
+    let mb = IndexMarket {
+        as_of,
+        history: &hb,
+        policy: Default::default(),
+        forward: &proj_base,
+        curve_clock: &ACT365,
+    };
+    let mt = IndexMarket {
+        as_of,
+        history: &ht,
+        policy: Default::default(),
+        forward: &proj_targ,
+        curve_clock: &ACT360,
+    };
+    let mt_eom = IndexMarket {
+        as_of,
+        history: &ht_eom,
+        policy: Default::default(),
+        forward: &proj_targ,
+        curve_clock: &ACT360,
+    };
+
+    let bond_dc = DayCounter::Thirty360(Thirty360Convention::BondBasis);
+
+    // 1. +10B float payment lag on 1Y [2025-02-28, 2026-02-28] under with_irregular_payment_lags(true):
+    //    slope must match the exact direct TSR bond-kernel functional in both Continuous and SimpleAdditive.
+    let ex_1y = d(2025, 2, 26);
+    let eff_1y = d(2025, 2, 28);
+    let mat_1y = d(2026, 2, 28);
+    let pay_us_fix0 = SwapPayment {
+        calendar: &cal_us,
+        convention: BusinessDayConvention::ModifiedFollowing,
+        lag_business_days: 0,
+    };
+    let pay_us_flt10 = SwapPayment {
+        calendar: &cal_us,
+        convention: BusinessDayConvention::Following,
+        lag_business_days: 10,
+    };
+    let fixed_1y = backward_schedule(eff_1y, mat_1y, 12, &cal_us);
+    let float_1y = ScheduleBuilder::new(eff_1y, mat_1y, Period::Months(6), cal_us.clone())
+        .convention(BusinessDayConvention::Following)
+        .termination_convention(BusinessDayConvention::Unadjusted)
+        .rule(DateGenerationRule::Backward)
+        .end_of_month(false)
+        .try_build()
+        .unwrap();
+    let swap_lag10 = DatedIborSwap::from_schedules(
+        &fixed_1y,
+        &float_1y,
+        DatedIborSwapTerms {
+            side: SwapType::Payer,
+            notional: 1_000_000.0,
+            index: targ_idx.clone(),
+            fixed_tenor: Period::Months(12),
+            float_tenor: Period::Months(6),
+            fixed_clock: bond_dc.clone(),
+            float_clock: ACT360,
+            fixed_payment: pay_us_fix0,
+            float_payment: pay_us_flt10,
+            coupon_convention: IborCouponConvention::default(),
+        },
+    )
+    .unwrap();
+
+    let pay_base_0 = SwapPayment {
+        calendar: &cal_target,
+        convention: BusinessDayConvention::ModifiedFollowing,
+        lag_business_days: 0,
+    };
+    let base_fixed_1y = backward_schedule(eff_1y, mat_1y, 12, &cal_target);
+    let base_float_1y = ScheduleBuilder::new(eff_1y, mat_1y, Period::Months(3), cal_target.clone())
+        .convention(BusinessDayConvention::ModifiedFollowing)
+        .termination_convention(BusinessDayConvention::Unadjusted)
+        .rule(DateGenerationRule::Backward)
+        .end_of_month(true)
+        .try_build()
+        .unwrap();
+    let base_swap_1y = DatedIborSwap::from_schedules(
+        &base_fixed_1y,
+        &base_float_1y,
+        DatedIborSwapTerms {
+            side: SwapType::Payer,
+            notional: 1.0,
+            index: base_idx.clone(),
+            fixed_tenor: Period::Months(12),
+            float_tenor: Period::Months(3),
+            fixed_clock: bond_dc.clone(),
+            float_clock: ACT360,
+            fixed_payment: pay_base_0,
+            float_payment: pay_base_0,
+            coupon_convention: IborCouponConvention::default(),
+        },
+    )
+    .unwrap();
+
+    for mode in [
+        TenorBasisSpreadMode::Continuous,
+        TenorBasisSpreadMode::SimpleAdditive,
+    ] {
+        let tr_irreg = TenorSwaptionTransport::new(
+            base_idx.clone(),
+            targ_idx.clone(),
+            Period::Months(12),
+            Period::Months(12),
+            bond_dc.clone(),
+            bond_dc.clone(),
+            as_of,
+            ACT365,
+        )
+        .unwrap()
+        .with_spread_mode(mode)
+        .with_irregular_payment_lags(true);
+
+        let sec = tr_irreg
+            .section_for_swap(ex_1y, &swap_lag10, &mb, &mt, &disc, &ACT360)
+            .unwrap();
+
+        let cfs_base =
+            TenorSwapCashFlows::from_swap(&base_swap_1y, pay_base_0, &mb, &disc, &ACT360, mode)
+                .unwrap();
+        let h_fix = *cfs_base.fixed_times.last().unwrap();
+        let unit_n = vec![1.0; swap_lag10.floating_leg().len()];
+        let ibor_targ = TenorIborLegCashFlows::resolve_actual_payments(
+            swap_lag10.floating_leg(),
+            &unit_n,
+            eff_1y,
+            &mt,
+            &disc,
+            &ACT360,
+            mode,
+        )
+        .unwrap();
+        let exact_slope: f64 = ibor_targ
+            .float_weights
+            .iter()
+            .zip(&ibor_targ.float_times)
+            .map(|(&w, &t)| w * (sec.u * (h_fix - t) + sec.v))
+            .sum();
+        assert!(
+            (sec.slope - exact_slope).abs() < 1e-14,
+            "irregular +10B slope mismatch ({mode:?}): got {}, exact TSR kernel {}",
+            sec.slope,
+            exact_slope
+        );
+        assert!(
+            sec.slope > 1.04,
+            "expected +10B maturity duration shift (~1.04+), got {} ({mode:?})",
+            sec.slope
+        );
+    }
+
+    // 2. 0B-lag cross-calendar swap [2025-05-30, 2027-05-30] (Sunday maturity):
+    //    strict mode, irregular mode, and section_for_dates must all agree identically.
+    let ex_2y = d(2025, 5, 28);
+    let eff_2y = d(2025, 5, 30);
+    let mat_2y = d(2027, 5, 30);
+    let pay_us_flt0 = SwapPayment {
+        calendar: &cal_us,
+        convention: BusinessDayConvention::Following,
+        lag_business_days: 0,
+    };
+    let swap_cc = DatedIborSwap::from_schedules(
+        &backward_schedule(eff_2y, mat_2y, 12, &cal_us),
+        &ScheduleBuilder::new(eff_2y, mat_2y, Period::Months(6), cal_us.clone())
+            .convention(BusinessDayConvention::Following)
+            .termination_convention(BusinessDayConvention::Unadjusted)
+            .rule(DateGenerationRule::Backward)
+            .end_of_month(false)
+            .try_build()
+            .unwrap(),
+        DatedIborSwapTerms {
+            side: SwapType::Payer,
+            notional: 1_000_000.0,
+            index: targ_idx.clone(),
+            fixed_tenor: Period::Months(12),
+            float_tenor: Period::Months(6),
+            fixed_clock: bond_dc.clone(),
+            float_clock: ACT360,
+            fixed_payment: pay_us_fix0,
+            float_payment: pay_us_flt0,
+            coupon_convention: IborCouponConvention::default(),
+        },
+    )
+    .unwrap();
+    let tr_strict = TenorSwaptionTransport::new(
+        base_idx.clone(),
+        targ_idx.clone(),
+        Period::Months(12),
+        Period::Months(12),
+        bond_dc.clone(),
+        bond_dc.clone(),
+        as_of,
+        ACT365,
+    )
+    .unwrap();
+    let tr_irreg0 = tr_strict.clone().with_irregular_payment_lags(true);
+    let sec_strict = tr_strict
+        .section_for_swap(ex_2y, &swap_cc, &mb, &mt, &disc, &ACT360)
+        .unwrap();
+    let sec_irreg = tr_irreg0
+        .section_for_swap(ex_2y, &swap_cc, &mb, &mt, &disc, &ACT360)
+        .unwrap();
+    let sec_dates = tr_strict
+        .section_for_dates(ex_2y, eff_2y, mat_2y, &mb, &mt, &disc, &ACT360)
+        .unwrap();
+    assert!((sec_strict.slope - sec_irreg.slope).abs() < 1e-15);
+    assert!((sec_strict.lambda - sec_irreg.lambda).abs() < 1e-15);
+    assert!((sec_strict.swap_rate_final - sec_irreg.swap_rate_final).abs() < 1e-15);
+    assert!((sec_strict.slope - sec_dates.slope).abs() < 1e-14);
+    assert!((sec_strict.swap_rate_final - sec_dates.swap_rate_final).abs() < 1e-14);
+
+    // 3. Strict-mode section_for_swap exact fair rate & ATM price_swaption parity on:
+    //    (a) 2Y EOM swap [2025-02-28, 2027-02-28] on USD-6M (Following, EOM=true), and
+    //    (b) 2Y3M Forward-rule stub swap [2025-05-30, 2027-08-30].
+    let mat_eom = d(2027, 2, 28);
+    let eom_fixed = ScheduleBuilder::new(eff_1y, mat_eom, Period::Months(12), cal_us.clone())
+        .convention(BusinessDayConvention::ModifiedFollowing)
+        .termination_convention(BusinessDayConvention::Unadjusted)
+        .rule(DateGenerationRule::Backward)
+        .end_of_month(false)
+        .try_build()
+        .unwrap();
+    let eom_float = ScheduleBuilder::new(eff_1y, mat_eom, Period::Months(6), cal_us.clone())
+        .convention(BusinessDayConvention::Following)
+        .termination_convention(BusinessDayConvention::Unadjusted)
+        .rule(DateGenerationRule::Backward)
+        .end_of_month(true)
+        .try_build()
+        .unwrap();
+    let swap_eom = DatedIborSwap::from_schedules(
+        &eom_fixed,
+        &eom_float,
+        DatedIborSwapTerms {
+            side: SwapType::Payer,
+            notional: 10_000_000.0,
+            index: targ_idx_eom.clone(),
+            fixed_tenor: Period::Months(12),
+            float_tenor: Period::Months(6),
+            fixed_clock: bond_dc.clone(),
+            float_clock: ACT360,
+            fixed_payment: pay_us_fix0,
+            float_payment: pay_us_flt0,
+            coupon_convention: IborCouponConvention::default(),
+        },
+    )
+    .unwrap();
+    let tr_eom = TenorSwaptionTransport::new(
+        base_idx.clone(),
+        targ_idx_eom.clone(),
+        Period::Months(12),
+        Period::Months(12),
+        bond_dc.clone(),
+        bond_dc.clone(),
+        as_of,
+        ACT365,
+    )
+    .unwrap();
+    let sec_eom_swap = tr_eom
+        .section_for_swap(ex_1y, &swap_eom, &mb, &mt_eom, &disc, &ACT360)
+        .unwrap();
+    let sec_eom_dates = tr_eom
+        .section_for_dates(ex_1y, eff_1y, mat_eom, &mb, &mt_eom, &disc, &ACT360)
+        .unwrap();
+    let tv_eom = swap_eom
+        .price(
+            &mt_eom,
+            &disc,
+            &ACT360,
+            SwapValuationDates::at(as_of),
+            0.0,
+            1.0,
+            0.0,
+        )
+        .unwrap();
+    let fair_eom = tv_eom.fair_fixed_rate.unwrap();
+    assert!((sec_eom_swap.swap_rate_final - fair_eom).abs() < 1e-14);
+    assert!((sec_eom_dates.swap_rate_final - fair_eom).abs() < 1e-14);
+    assert!((sec_eom_swap.slope - sec_eom_dates.slope).abs() < 1e-14);
+    assert!(
+        (sec_eom_swap
+            .base_strike(fair_eom, TenorSwaptionStrikeMode::Exact)
+            .unwrap()
+            - sec_eom_swap.swap_rate_base)
+            .abs()
+            < 1e-15
+    );
+    let sw_eom = DatedEuropeanSwaption::new(
+        swap_eom.clone(),
+        ex_1y,
+        fair_eom,
+        0.0,
+        DatedSwaptionSettlement::Physical,
+    )
+    .unwrap();
+    let skewed_smile = |q: ql_rates::SwaptionVolQuery<f64>| {
+        Ok(SwaptionVolQuote {
+            model: OptionletModel::Normal,
+            volatility: 0.0080 - 0.25 * (q.strike - q.forward),
+        })
+    };
+    let pv_eom = tr_eom
+        .price_swaption(
+            &sw_eom,
+            &swap_eom,
+            &mb,
+            &mt_eom,
+            &disc,
+            &ACT360,
+            false,
+            skewed_smile,
+        )
+        .unwrap()
+        .npv;
+    let vol_eom_atm = sec_eom_swap
+        .volatility(fair_eom, TenorSwaptionStrikeMode::Exact, skewed_smile)
+        .unwrap();
+    let expected_eom_npv = tv_eom.fixed_annuity
+        * ql_vol::bachelier_price(
+            fair_eom,
+            fair_eom,
+            vol_eom_atm,
+            sec_eom_swap.expiry_time,
+            1.0,
+            true,
+        );
+    assert!(
+        (pv_eom - expected_eom_npv).abs() < 1e-10,
+        "2Y EOM ATM price_swaption mismatch: {pv_eom} vs {expected_eom_npv}"
+    );
+
+    // (b) 2Y3M Forward-rule stub swap [2025-05-30, 2027-08-30]:
+    let mat_stub = d(2027, 8, 30);
+    let fwd_fixed = ScheduleBuilder::new(eff_2y, mat_stub, Period::Months(12), cal_us.clone())
+        .convention(BusinessDayConvention::ModifiedFollowing)
+        .termination_convention(BusinessDayConvention::Unadjusted)
+        .rule(DateGenerationRule::Forward)
+        .end_of_month(false)
+        .try_build()
+        .unwrap();
+    let fwd_float = ScheduleBuilder::new(eff_2y, mat_stub, Period::Months(6), cal_us.clone())
+        .convention(BusinessDayConvention::Following)
+        .termination_convention(BusinessDayConvention::Unadjusted)
+        .rule(DateGenerationRule::Forward)
+        .end_of_month(false)
+        .try_build()
+        .unwrap();
+    let swap_fwd_stub = DatedIborSwap::from_schedules(
+        &fwd_fixed,
+        &fwd_float,
+        DatedIborSwapTerms {
+            side: SwapType::Payer,
+            notional: 10_000_000.0,
+            index: targ_idx.clone(),
+            fixed_tenor: Period::Months(12),
+            float_tenor: Period::Months(6),
+            fixed_clock: bond_dc.clone(),
+            float_clock: ACT360,
+            fixed_payment: pay_us_fix0,
+            float_payment: pay_us_flt0,
+            coupon_convention: IborCouponConvention::default(),
+        },
+    )
+    .unwrap();
+    let sec_stub_strict = tr_strict
+        .section_for_swap(ex_2y, &swap_fwd_stub, &mb, &mt, &disc, &ACT360)
+        .unwrap();
+    let sec_stub_irreg = tr_irreg0
+        .section_for_swap(ex_2y, &swap_fwd_stub, &mb, &mt, &disc, &ACT360)
+        .unwrap();
+    let tv_stub = swap_fwd_stub
+        .price(
+            &mt,
+            &disc,
+            &ACT360,
+            SwapValuationDates::at(as_of),
+            0.0,
+            1.0,
+            0.0,
+        )
+        .unwrap();
+    let fair_stub = tv_stub.fair_fixed_rate.unwrap();
+    assert!((sec_stub_strict.swap_rate_final - fair_stub).abs() < 1e-14);
+    assert!(
+        (sec_stub_strict.final_fixed_annuity - tv_stub.fixed_annuity / 10_000_000.0).abs() < 1e-14
+    );
+    assert!(
+        (sec_stub_strict.swap_rate_final
+            - sec_stub_strict.annuity_scaling * sec_stub_strict.swap_rate_target)
+            .abs()
+            < 1e-14
+    );
+    assert!((sec_stub_strict.slope - sec_stub_irreg.slope).abs() < 1e-15);
+    assert!(
+        (sec_stub_strict
+            .base_strike(fair_stub, TenorSwaptionStrikeMode::Exact)
+            .unwrap()
+            - sec_stub_strict.swap_rate_base)
+            .abs()
+            < 1e-15
+    );
+}
+
+#[test]
+fn price_swaption_rejects_mismatched_target_swap_and_to_normal_vol_rolls_back_tape() {
+    let cal = Arc::new(BitsetCalendar::target());
+    let ib = make_ibor(3, 2, &cal);
+    let it = make_ibor(6, 2, &cal);
+    let hb = IndexFixings::empty(&ib);
+    let ht = IndexFixings::empty(&it);
+    let (disc, proj_b, proj_t) = scenario_curves(1);
+    let mb = IndexMarket {
+        as_of: today(),
+        history: &hb,
+        policy: Default::default(),
+        forward: &proj_b,
+        curve_clock: &ACT365,
+    };
+    let mt = IndexMarket {
+        as_of: today(),
+        history: &ht,
+        policy: Default::default(),
+        forward: &proj_t,
+        curve_clock: &ACT360,
+    };
+
+    let transport = TenorSwaptionTransport::new(
+        ib.clone(),
+        it.clone(),
+        Period::Months(6),
+        Period::Months(6),
+        DayCounter::Act360,
+        DayCounter::Act360,
+        today(),
+        DayCounter::Act365Fixed,
+    )
+    .unwrap();
+    let ex_7y = today().add_days(2556);
+    let eff = it.value_date(ex_7y).unwrap();
+    let pay = SwapPayment {
+        calendar: &cal,
+        convention: BusinessDayConvention::ModifiedFollowing,
+        lag_business_days: 0,
+    };
+    let mk_swap = |years: i32, side: SwapType, notional: f64, fixed_dc: DayCounter| {
+        let mat = eff.add_months(12 * years, false);
+        DatedIborSwap::from_schedules(
+            &backward_schedule(eff, mat, 6, &cal),
+            &backward_schedule(eff, mat, 6, &cal),
+            DatedIborSwapTerms {
+                side,
+                notional,
+                index: it.clone(),
+                fixed_tenor: Period::Months(6),
+                float_tenor: Period::Months(6),
+                fixed_clock: fixed_dc,
+                float_clock: DayCounter::Act360,
+                fixed_payment: pay,
+                float_payment: pay,
+                coupon_convention: IborCouponConvention::default(),
+            },
+        )
+        .unwrap()
+    };
+
+    let swap_5y = mk_swap(5, SwapType::Payer, 1e6, DayCounter::Act360);
+    let swaption_5y = DatedEuropeanSwaption::new(
+        swap_5y.clone(),
+        ex_7y,
+        0.053,
+        0.0,
+        DatedSwaptionSettlement::Physical,
+    )
+    .unwrap();
+
+    let mismatched_swaps = [
+        mk_swap(2, SwapType::Payer, 1e6, DayCounter::Act360),
+        mk_swap(5, SwapType::Receiver, 1e6, DayCounter::Act360),
+        mk_swap(5, SwapType::Payer, 2e6, DayCounter::Act360),
+        mk_swap(5, SwapType::Payer, 1e6, DayCounter::Act365Fixed),
+    ];
+    for other_swap in &mismatched_swaps {
+        let err = transport.price_swaption(
+            &swaption_5y,
+            other_swap,
+            &mb,
+            &mt,
+            &disc,
+            &ACT360,
+            false,
+            |_| {
+                Ok(SwaptionVolQuote {
+                    model: OptionletModel::Normal,
+                    volatility: 0.01,
+                })
+            },
+        );
+        assert!(
+            matches!(err, Err(TenorVolError::InvalidIndex)),
+            "expected Err(InvalidIndex) for mismatched target_swap, got {err:?}"
+        );
+    }
+
+    // Verify TapeScope::rollback_on_err on to_normal_annual_vol leaks zero ArenaTape ops.
+    let guard = TapeScope::guard();
+    let f = TapeScope::with_active(|t| t.input(0.03));
+    let k_diff = TapeScope::with_active(|t| t.input(0.05));
+    let k_otm = TapeScope::with_active(|t| t.input(0.95));
+    let v_zero = TapeScope::with_active(|t| t.input(0.0));
+    let v_pos = TapeScope::with_active(|t| t.input(0.20));
+    let shift = TapeScope::with_active(|t| t.input(0.01));
+    let neg_shift = TapeScope::with_active(|t| t.input(-0.02));
+    let len_before = TapeScope::with_active(|t| t.len());
+
+    let e1 = to_normal_annual_vol(
+        f,
+        k_diff,
+        1.0,
+        SwaptionVolQuote {
+            model: OptionletModel::ShiftedLognormal { shift },
+            volatility: v_zero,
+        },
+    );
+    assert!(e1.is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    let e2 = to_normal_annual_vol(
+        f,
+        k_otm,
+        0.01,
+        SwaptionVolQuote {
+            model: OptionletModel::ShiftedLognormal { shift },
+            volatility: v_pos,
+        },
+    );
+    assert!(e2.is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    let e3 = to_normal_annual_vol(
+        f,
+        k_diff,
+        1.0,
+        SwaptionVolQuote {
+            model: OptionletModel::ShiftedLognormal { shift: neg_shift },
+            volatility: v_pos,
+        },
+    );
+    assert!(e3.is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), len_before);
+
+    let mut tape: ArenaTape = guard.stop().unwrap();
+    tape.clear();
 }
