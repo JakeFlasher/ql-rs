@@ -318,18 +318,7 @@ impl<T: Real> SurvivalProbabilityCurve<T> {
         Ok(c)
     }
     pub(crate) fn validate_nodes(&self) -> Result<(), CreditError> {
-        if self.pillar_times.is_empty()
-            || self.pillar_times.len() != self.hazard_rates.len()
-            || !self.pillar_times.iter().all(|t| t.is_finite() && *t > 0.0)
-            || !self.pillar_times.windows(2).all(|w| w[1] > w[0])
-            || self
-                .hazard_rates
-                .iter()
-                .any(|h| !h.all_lanes_finite() || h.val() < 0.0)
-        {
-            return Err(CreditError::InvalidInput);
-        }
-        Ok(())
+        credit_curves::validate_piecewise_pillars(&self.pillar_times, &self.hazard_rates, true)
     }
     pub fn hazard_rate(&self, t: f64) -> T {
         if t.is_nan() {
@@ -348,27 +337,10 @@ impl<T: Real> SurvivalProbabilityCurve<T> {
         if t.is_nan() {
             return T::from_f64(f64::NAN);
         }
-        if t <= 0.0 {
+        if t <= 0.0 || self.pillar_times.is_empty() || self.hazard_rates.is_empty() {
             return T::one();
         }
-        let n_pillars = self.pillar_times.len().min(self.hazard_rates.len());
-        if n_pillars == 0 {
-            return T::one();
-        }
-        let mut acc = T::zero();
-        let mut left = 0.0;
-        for (i, &right) in self.pillar_times[..n_pillars].iter().enumerate() {
-            if t <= right {
-                acc += self.hazard_rates[i] * (t - left);
-                return (-acc).exp();
-            }
-            acc += self.hazard_rates[i] * (right - left);
-            left = right;
-        }
-        if let Some(&tail_rate) = self.hazard_rates.get(n_pillars - 1) {
-            acc += tail_rate * (t - left);
-        }
-        (-acc).exp()
+        (-self.integrated_hazard(0.0, t)).exp()
     }
     pub fn default_probability(&self, t1: f64, t2: f64) -> T {
         if t1.is_nan() || t2.is_nan() {

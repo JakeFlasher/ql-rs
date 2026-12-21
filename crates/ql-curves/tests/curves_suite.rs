@@ -440,6 +440,36 @@ fn short_end_zero_rate_has_the_pillar_quote_jet() {
 }
 
 #[test]
+fn log_linear_zero_rates_and_sensitivities_survive_discount_rounding() {
+    use ql_ad::Dual2;
+    for (unit, first, last, t) in [
+        (1., 1_f64, 1_f64.next_down(), 1.5),
+        (1e-16, 1., 1_f64.next_down(), 1.5e-16),
+        (1., 0.9, 0.8, 10_000.),
+        (1., 1.1, 1.3, 10_000.),
+    ] {
+        let curve = DiscountCurve::new(
+            Date::EPOCH,
+            vec![unit, 2. * unit],
+            vec![Dual2::<1>::from_value(first), Dual2::variable(last, 0)],
+        );
+        // D(t) = first^(1-w) last^w can round to one, zero or infinity.
+        let w = (t - unit) / unit;
+        let z = curve.zero_rate(t);
+        for (got, expected) in [
+            (z.val, -((1. - w) * first.ln() + w * last.ln()) / t),
+            (z.d1[0], -w / (last * t)),
+            (z.d2[0][0], w / (last * last * t)),
+        ] {
+            assert!(
+                (got - expected).abs() <= 1e-14 * expected.abs(),
+                "{got} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rkhs_scaled_live_solve_reuses_quote_rhs_without_frozen_pivots() {
     use ql_ad::Dual2;
     for scale in [1.0, 1e-8, 1e8] {

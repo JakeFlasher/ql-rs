@@ -73,6 +73,17 @@ pub fn price_quanto_option<T: Real>(
 
 pub fn price_complex_chooser<T: Real>(s: &ComplexChooserSpec<T>) -> T {
     let tc = s.choosing_time;
+    if tc.val() <= 0. || s.vol.val() == 0. || s.spot.val() == 0. {
+        // No information arrives before the choice. Compare present values,
+        // including each daughter's own payment date.
+        let value =
+            |k, t, call| black_scholes_price(s.spot, k, s.vol, t, s.rate, s.div_yield, call);
+        return value(s.strike_call, s.call_expiry, true).max_val(value(
+            s.strike_put,
+            s.put_expiry,
+            false,
+        ));
+    }
     let call_tau = (s.call_expiry - tc).max_val(T::from_f64(1e-12));
     let put_tau = (s.put_expiry - tc).max_val(T::from_f64(1e-12));
     let sqrt_call_tau = call_tau.sqrt();
@@ -108,36 +119,14 @@ pub fn price_complex_chooser<T: Real>(s: &ComplexChooserSpec<T>) -> T {
         black_scholes_price(x, s.strike_call, s.vol, call_tau, s.rate, s.div_yield, true)
             - black_scholes_price(x, s.strike_put, s.vol, put_tau, s.rate, s.div_yield, false)
     };
-    let root = match brent_solve(
-        residual_f64,
-        1e-8,
-        s.spot.val() * 20.0 + s.strike_call.val() * 10.0 + s.strike_put.val() * 10.0 + 1.0,
-        1e-12,
-        200,
-    ) {
-        Ok(x) => x,
-        Err(_) => {
-            // Safeguarded Newton fallback using the same exact analytical
-            // delta difference used by the AD lift below.
-            let mut x = s.spot.val().max(1e-8);
-            for _ in 0..64 {
-                let xt = T::from_f64(x);
-                let dc = ((xt / s.strike_call).ln() + drift * call_tau) / (s.vol * sqrt_call_tau);
-                let dp = ((xt / s.strike_put).ln() + drift * put_tau) / (s.vol * sqrt_put_tau);
-                let d = df_q_call_tau * dc.norm_cdf() + df_q_put_tau * (-dp).norm_cdf();
-                if d.val().abs() <= 1e-14 {
-                    break;
-                }
-                let xn = (x - residual_f64(x) / d.val()).max(1e-10);
-                if (xn - x).abs() < 1e-12 {
-                    x = xn;
-                    break;
-                }
-                x = xn;
-            }
-            x
-        }
+    // The discounted strike sum bounds the spot where the call overtakes the put.
+    let upper = (s.strike_call.val() * (-s.rate.val() * call_tau.val()).exp()
+        + s.strike_put.val() * (-s.rate.val() * put_tau.val()).exp())
+        / df_q_call_tau.val();
+    let Ok(fraction) = brent_solve(|w| residual_f64(w * upper), 0., 1., 1e-14, 200) else {
+        return T::from_f64(f64::NAN);
     };
+    let root = fraction * upper;
     let root_t = T::from_f64(root);
     let d1c = ((root_t / s.strike_call).ln() + drift * call_tau) / (s.vol * sqrt_call_tau);
     let d1p = ((root_t / s.strike_put).ln() + drift * put_tau) / (s.vol * sqrt_put_tau);

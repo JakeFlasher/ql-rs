@@ -182,6 +182,61 @@ fn hessian_records_follow_public_truncation_and_ift_rollback() {
 }
 
 #[test]
+fn mul_add_matches_the_fused_primal_with_all_three_inputs_active() {
+    for (x, y, z) in [(-1. / 3., 3., 1.), (f64::MAX, 2., -f64::MAX)] {
+        let expected = x.mul_add(y, z);
+        let a = Dual::<3>::variable(x, 0).mul_add(Dual::variable(y, 1), Dual::variable(z, 2));
+        let b = Dual2::<3>::variable(x, 0).mul_add(Dual2::variable(y, 1), Dual2::variable(z, 2));
+        let _guard = TapeScope::guard_with_hessian_capacity(5);
+        let vars = TapeScope::with_active(|t| [x, y, z].map(|v| t.input(v)));
+        let out = vars[0].mul_add(vars[1], vars[2]);
+        let (_, grad, hess) = TapeScope::with_active(|t| t.value_grad_and_hessian(&out, &vars));
+        assert_eq!([a.val, b.val, out.val], [expected; 3]);
+        assert_eq!(a.d, [y, x, 1.]);
+        assert_eq!(b.d1, a.d);
+        assert_eq!(grad, a.d);
+        assert_eq!(b.d2, [[0., 1., 0.], [1., 0., 0.], [0.; 3]]);
+        assert_eq!(hess, b.d2);
+    }
+    let a = Dual2::<1>::variable(1., 0) * 1e308;
+    let y = a.mul_add(Dual2::from_value(2.), -a);
+    assert_eq!((y.val, y.d1[0]), (1e308, 1e308));
+}
+
+#[test]
+fn elementary_tail_jets_remain_finite_after_primal_saturation() {
+    let _guard = TapeScope::guard_with_hessian();
+    for value in [-20., 18., 20., 100., 360.] {
+        let x = Dual2::<1>::variable(value, 0);
+        let t = TapeScope::with_active(|tape| tape.input(value));
+        let out = t.tanh();
+        let (_, g, h) = TapeScope::with_active(|tape| tape.value_grad_and_hessian(&out, &[t]));
+        let e = (-value.abs()).exp();
+        let slope = (2. * e / (1. + e * e)).powi(2);
+        let d = x.tanh();
+        assert!((d.d1[0] - slope).abs() <= 5e-15 * slope + f64::from_bits(1));
+        assert_eq!(d.d1, Dual::<1>::variable(value, 0).tanh().d);
+        assert_eq!(g, d.d1);
+        assert_eq!(d.d2[0][0], -2. * d.val * d.d1[0]);
+        assert_eq!(h, d.d2);
+    }
+    for value in [1e200, -f64::MAX, f64::MAX] {
+        let x = Dual2::<1>::variable(value, 0);
+        let t = TapeScope::with_active(|tape| tape.input(value));
+        for (f, out) in [
+            (x.norm_pdf(), t.norm_pdf()),
+            (x.erf(), t.erf()),
+            (x.erfc(), t.erfc()),
+        ] {
+            let (_, g, h) = TapeScope::with_active(|tape| tape.value_grad_and_hessian(&out, &[t]));
+            assert_eq!((f.d1, f.d2), ([0.], [[0.]]));
+            assert_eq!(g, f.d1);
+            assert_eq!(h, f.d2);
+        }
+    }
+}
+
+#[test]
 fn tail_safe_erfc_and_normal_cdf_match_scalar() {
     let erfc_scalar = Real::erfc(6.0_f64);
     let erfc_dual = Dual::<1>::from_value(6.0).erfc();
@@ -301,6 +356,30 @@ fn tape_checkpoint_mark_and_rewind() {
     tape.propagate_mark_to_start(&mut mark_adjoints);
     let expected = -(1.0 + 2.0 + 3.0 + 4.0) * 10.0 * (-0.05_f64).exp();
     assert!((mark_adjoints[r.idx as usize] - expected).abs() < 1e-12);
+}
+
+#[test]
+fn a_rewound_parent_cannot_create_a_cycle_or_forward_reference() {
+    use std::panic::catch_unwind;
+    let _guard = TapeScope::guard_with_hessian_capacity(16);
+    let x = TapeScope::with_active(|t| t.input(1.5));
+    TapeScope::set_mark();
+    let first = x + 1.;
+    let second = first * x;
+    TapeScope::rewind_to_mark();
+    assert!(catch_unwind(|| x * first).is_err());
+    assert!(catch_unwind(|| x.mul_add(x, first)).is_err());
+    assert!(catch_unwind(|| second.exp()).is_err());
+    assert!(catch_unwind(|| TapeVar::lift_jet2(&[second], 0., &Jet2Term::zero())).is_err());
+    let c = ScaledJetCoeff::from_f64(1.);
+    assert!(catch_unwind(|| sum_products(&[(c, [x]), (c, [second])])).is_err());
+    let square = x * x;
+    assert_eq!(square.idx, first.idx);
+    assert!(catch_unwind(|| second + square).is_err());
+    let cube = square * x;
+    assert_eq!(cube.idx, second.idx);
+    let (_, g, h) = TapeScope::with_active(|t| t.value_grad_and_hessian(&cube, &[x]));
+    assert_eq!((g[0], h[0][0]), (6.75, 9.));
 }
 
 #[test]
@@ -1467,6 +1546,22 @@ mod tape_metadata_regressions {
                 (4.0, vec![4.0], vec![vec![2.0]])
             );
         }
+    }
+
+    #[test]
+    fn wide_hessian_preserves_requested_intermediates_and_repeated_rows() {
+        let (mut tape, x, square) = recorded(true);
+        let fourth = tape.mul(square, square);
+        let _unused = tape.mul(fourth, x);
+        let vars = [square, tape.constant(0.), x, square];
+        // Differentiate (x² + shift)² at x = 2 and zero intermediate shift.
+        let (value, g, h) = tape.value_grad_and_hessian(&fourth, &vars);
+        assert_eq!(value, 16.);
+        assert_eq!(g, [8., 0., 32., 8.]);
+        assert_eq!(h[0], [2., 0., 8., 2.]);
+        assert_eq!(h[1], [0.; 4]);
+        assert_eq!(h[2], [8., 0., 48., 8.]);
+        assert_eq!(h[3], h[0]);
     }
 
     #[test]
@@ -4420,6 +4515,27 @@ fn rollback_preserves_outer_checkpoint_and_first_order_demand() {
     if let Some(mut t) = g2.stop() {
         t.clear();
     }
+}
+
+#[test]
+fn smooth_min_keeps_the_mean_limit_without_changing_the_hard_min() {
+    let xs = [1., 3.];
+    assert_eq!(try_smooth_min_slice(&xs, 1e18), Some(2.));
+    assert_eq!(smooth_min_slice(&[-1., 1.], 1e18), -0.5e-18);
+    assert_eq!(
+        smooth_min_slice(&xs, 1e-3),
+        1. + 1e-3 * std::f64::consts::LN_2
+    );
+    assert_eq!(smooth_min_slice(&xs, 0.), 1.);
+    let d = [Dual2::<2>::variable(1., 0), Dual2::variable(3., 1)];
+    for tau in [1e15, 1e18, 1e170] {
+        let out = try_smooth_min_slice(&d, tau).unwrap();
+        assert!(out.d1.iter().all(|d| (d - 0.5).abs() < 1e-15));
+        assert!((out.d2[0][1] * tau - 0.25).abs() < 1e-15);
+    }
+    let m = f64::MAX;
+    let scaled = try_smooth_min_slice(&[-m, m, m, m], m).unwrap() / m;
+    assert!((scaled + 1. + ((1. + 3. * (-2_f64).exp()) / 4.).ln()).abs() < 1e-15);
 }
 
 #[test]

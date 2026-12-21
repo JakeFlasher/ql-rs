@@ -80,6 +80,41 @@ fn strict_convertible_api_rejects_bad_terms_without_poisoning_cached_values() {
 }
 
 #[test]
+fn notice_lattice_checks_stock_before_scaling_by_conversion_ratio() {
+    let mut m = market();
+    m.eq_spot = 1e308;
+    let mut t = trade(6);
+    if let PortfolioTrade::ConvertibleBond {
+        conversion_ratio, ..
+    } = &mut t
+    {
+        *conversion_ratio = 1e-300;
+    }
+    assert!(matches!(
+        PortfolioDag::new().try_evaluate_portfolio_typed(&[t], &m),
+        Err(PortfolioError::InvalidConvertibleInput(_))
+    ));
+}
+
+#[test]
+fn near_deterministic_notice_lattice_uses_the_same_crr_probabilities_as_the_pricer() {
+    let mut m = market();
+    m.ois_quotes = [0.; 3];
+    m.fwd_quotes = [0.; 3];
+    m.eq_spot = 50.;
+    let price = |m: &MarketSnapshot| {
+        PortfolioDag::new()
+            .try_evaluate_portfolio_typed(&[trade(6)], m)
+            .unwrap()
+            .total_npv
+    };
+    m.eq_vol = 0.;
+    let reference = price(&m);
+    m.eq_vol = 1e-18;
+    assert!((price(&m) - reference).abs() < 1e-8);
+}
+
+#[test]
 fn parallel_errors_are_returned_in_input_order_and_short_positions_scale_all_risk() {
     let market = market();
     let mut invalid = [trade(99), trade(1)];

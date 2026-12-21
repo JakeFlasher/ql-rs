@@ -3,6 +3,58 @@
 
 use ql_ad::{Jet2Term, Real, ScaledJetCoeff};
 
+/// One OU rollback step on a uniform grid with positive spacing `dx`.
+/// Returns the first successor index and three probabilities in increasing
+/// state order. The successor grid runs from `-limit * dx` to `limit * dx`.
+/// When the requested variance is infeasible on this grid, retain the
+/// reachable conditional mean and use the nearest feasible second moment.
+pub fn trinomial_step<T: Real>(
+    dx: T,
+    decay: T,
+    variance: T,
+    limit: isize,
+) -> impl Fn(T) -> (usize, [T; 3]) {
+    assert!(
+        limit >= 1,
+        "a trinomial step requires three successor nodes"
+    );
+    let dx2 = dx * dx;
+    let two_dx2 = dx2 * 2.;
+    move |x| {
+        let mean = x * decay;
+        let center = ((mean.val() / dx.val()).round() as isize).clamp(1 - limit, limit - 1);
+        let first = (center + limit - 1) as usize;
+        let offset = mean - dx * (center as f64);
+        if offset.val() >= dx.val() {
+            return (first, [T::zero(), T::zero(), T::one()]);
+        }
+        if offset.val() <= -dx.val() {
+            return (first, [T::one(), T::zero(), T::zero()]);
+        }
+        let shift = offset * dx;
+        let second = variance + offset * offset;
+        // Non-negative outer weights require |offset| dx <= E[(X-center)²].
+        // Non-negative middle weight requires E[(X-center)²] <= dx².
+        if second.val() < shift.val().abs() {
+            let p = offset.abs() / dx;
+            let middle = T::one() - p;
+            return if offset.val() < 0. {
+                (first, [p, middle, T::zero()])
+            } else {
+                (first, [T::zero(), middle, p])
+            };
+        }
+        if second.val() > dx2.val() {
+            let p = (T::one() + offset / dx) * 0.5;
+            return (first, [T::one() - p, T::zero(), p]);
+        }
+        let down = (second - shift) / two_dx2;
+        let mid = T::one() - second / dx2;
+        let up = (second + shift) / two_dx2;
+        (first, [down, mid, up])
+    }
+}
+
 // Compile-time Maclaurin coefficients; no factorial work in the hot paths.
 pub const INV_FACTORIAL: [f64; 27] = {
     let mut c = [1.0; 27];
@@ -222,7 +274,7 @@ pub fn decay_moment2<T: Real>(x: T) -> T {
 }
 
 pub fn integrated_decay_square<T: Real>(x: T) -> T {
-    if x.val().abs() <= 1.0 {
+    if x.val().abs() <= 2.0 {
         // Preserve the original power-sum primal, including coefficient rounding.
         let (mut power, mut sum) = (1.0, DECAY_SQUARE_COEFFS[0]);
         for &coefficient in &DECAY_SQUARE_COEFFS[1..] {

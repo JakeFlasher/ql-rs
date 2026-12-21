@@ -2,7 +2,7 @@ use ql_ad::Real;
 use ql_curves::{YieldTermStructure, ZeroSpreadedCurve};
 use ql_inflation::ZeroInflationCurve;
 use ql_math::ou_moments::{annuity, decay_ratio, log_ratio};
-use ql_math::{brent_solve, norm_cdf};
+use ql_math::{brent_solve, norm_cdf, solve_monotone_spread_brent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixedIncomeError {
@@ -352,16 +352,77 @@ pub struct AgencyMbsSpec<T: Real> {
     pub prepayment: PrepaymentModel<T>,
 }
 
-fn smm<T: Real>(model: PrepaymentModel<T>, age: usize) -> T {
-    let cpr = match model {
-        PrepaymentModel::ConstantCpr(x) => x,
-        PrepaymentModel::Psa { psa_multiplier } => {
-            psa_multiplier * 0.06 * (age as f64 / 30.0).min(1.0)
+// Scheduled principal as a fraction of the performing balance is
+// r / ((1 + r)^n - 1). Factor out the growth for positive rates to
+// avoid overflow and retain the smooth zero-rate limit.
+fn scheduled_fraction<T: Real>(wac: T) -> impl Fn(usize) -> T {
+    let r = wac / 12.;
+    let growth = r.ln_1p();
+    let ratio = log_ratio(r);
+    move |remaining| {
+        if remaining == 1 {
+            return T::one();
+        }
+        let n = remaining as f64;
+        let x = growth * n;
+        if x.val() > 0. {
+            (-x).exp() / (decay_ratio(x) * ratio * n)
+        } else {
+            T::one() / (decay_ratio(-x) * ratio * n)
         }
     }
-    .max_val(T::zero())
-    .min_val(T::one());
-    T::one() - (T::one() - cpr).powf(1.0 / 12.0)
+}
+
+fn monthly_mortality<T: Real>(annual: T) -> T {
+    if annual.val() == 1. {
+        return T::one();
+    }
+    -((-annual).ln_1p() / 12.).exp_m1()
+}
+
+// Prepayments apply only to the balance left after scheduled amortization.
+fn monthly_principal<T: Real>(balance: T, fraction: T, smm: T) -> (T, T) {
+    let due = balance * fraction;
+    let remaining = balance - due;
+    if smm.val() == 1. {
+        return (balance, remaining);
+    }
+    let prepaid = remaining * smm;
+    (due + prepaid, prepaid)
+}
+
+fn seasoning_ramp(age: usize, month: usize) -> f64 {
+    (age.saturating_add(month) as f64 / 30.).min(1.)
+}
+
+fn per_unit<T: Real>(amount: T, units: T) -> T {
+    if units.val() == 0. {
+        T::zero()
+    } else {
+        amount / units
+    }
+}
+
+fn agency_cashflows<T: Real>(s: &AgencyMbsSpec<T>) -> impl Iterator<Item = (f64, T, T)> {
+    let scheduled = scheduled_fraction(s.wac);
+    let coupon = s.pass_through_rate / 12.;
+    let mut balance = s.original_balance;
+    (1..=s.term_months).map_while(move |month| {
+        if balance.val() <= 0. {
+            return None;
+        }
+        let cpr = match s.prepayment {
+            PrepaymentModel::ConstantCpr(x) => x,
+            PrepaymentModel::Psa { psa_multiplier } => {
+                psa_multiplier * 0.06 * seasoning_ramp(s.seasoning_months, month)
+            }
+        };
+        let smm = monthly_mortality(cpr.max_val(T::zero()).min_val(T::one()));
+        let (principal, _) = monthly_principal(balance, scheduled(s.term_months - month + 1), smm);
+        let cash = balance * coupon + principal;
+        balance -= principal;
+        Some((month as f64 / 12., principal, cash))
+    })
 }
 
 pub fn price_agency_mbs<T: Real>(
@@ -370,36 +431,17 @@ pub fn price_agency_mbs<T: Real>(
     oas: T,
 ) -> (T, T) {
     if !spec.original_balance.val().is_finite()
-        || spec.original_balance.val() <= 1e-14
+        || spec.original_balance.val() <= 0.
         || spec.term_months == 0
     {
         return (T::zero(), T::zero());
     }
-    let mut balance = spec.original_balance;
     let mut pv = T::zero();
     let mut wal = T::zero();
-    let rw = spec.wac / 12.0;
-    let pass_m = spec.pass_through_rate / 12.0;
-    for m in 1..=spec.term_months {
-        if balance.val() <= 1e-14 {
-            break;
-        }
-        let rem = (spec.term_months - m + 1) as f64;
-        let payment = if rw.val().abs() < 1e-14 {
-            balance / rem
-        } else {
-            balance * rw / (T::one() - (T::one() + rw).powf(-rem))
-        };
-        let scheduled_principal = (payment - balance * rw).min_val(balance);
-        let prepay = smm(spec.prepayment, spec.seasoning_months + m)
-            * (balance - scheduled_principal).max_val(T::zero());
-        let coupon = balance * pass_m;
-        let principal = scheduled_principal + prepay;
-        let t = m as f64 / 12.0;
+    for (t, principal, cash) in agency_cashflows(spec) {
         let df = curve.discount_factor(t) * (-oas * t).exp();
-        pv += (coupon + principal) * df;
-        wal += T::from_f64(t) * principal;
-        balance = (balance - principal).max_val(T::zero());
+        pv += cash * df;
+        wal += principal * t;
     }
     (pv, wal / spec.original_balance)
 }
@@ -440,7 +482,7 @@ fn price_davidson_levin_at<T: Real>(
     dr: T,
 ) -> (T, T, T, T, T) {
     let n = s.remaining_months.max(1);
-    let cg = s.wac_annual / 12.0;
+    let scheduled = scheduled_fraction(s.wac_annual);
     let cn = s.pass_through_coupon_annual / 12.0;
     let rm = s.current_mortgage_rate + dr;
     let yd = (s.discount_rate_annual + dr) / 12.0;
@@ -457,10 +499,8 @@ fn price_davidson_levin_at<T: Real>(
     let dc = s.wac_annual - rm - s.refi_threshold_spread;
     let sig = (T::one() + (-s.refi_slope * dc).exp()).powf(-1.0);
     let burnout_exp = s.burnout_exponent.max_val(T::zero());
-    let denom_notional = s.notional.max_val(T::from_f64(1e-12));
     for m in 1..=n {
-        let age = (s.loan_age_months + m) as f64;
-        let a = T::from_f64((age / 30.0).min(1.0));
+        let a = seasoning_ramp(s.loan_age_months, m);
         let w = if m == 1 {
             T::one()
         } else {
@@ -473,28 +513,18 @@ fn price_davidson_levin_at<T: Real>(
         if m == 1 {
             cpr0 = cpr;
         }
-        let smm = T::one() - (T::one() - cpr).powf(1.0 / 12.0);
-        let rem = (n - m + 1) as f64;
-        let payment = if cg.val().abs() < 1e-14 {
-            p / T::from_f64(rem)
-        } else {
-            let growth = (T::one() + cg).powf(rem);
-            p * cg * growth / (growth - T::one())
-        };
-        let interest = p * cg;
-        let sched = (payment - interest).max_val(T::zero());
-        let prepay = (p - sched).max_val(T::zero()) * smm;
-        let po_cf = sched + prepay;
+        let smm = monthly_mortality(cpr);
+        let (po_cf, _) = monthly_principal(p, scheduled(n - m + 1), smm);
         let io_cf = p * cn;
         let df = (T::one() + yd).powf(-(m as f64));
         io += io_cf * df;
         po += po_cf * df;
         pt += (io_cf + po_cf) * df;
-        wal += T::from_f64(m as f64 / 12.0) * po_cf / denom_notional;
+        wal += po_cf * (m as f64 / 12.);
         p = (p - po_cf).max_val(T::zero());
         b *= T::one() - smm;
     }
-    (io, po, pt, cpr0, wal)
+    (io, po, pt, cpr0, per_unit(wal, s.notional))
 }
 pub fn analyze_davidson_levin_mbs_io_po_strips<T: Real>(
     s: &DavidsonLevinIoPoStripMbsSpec<T>,
@@ -503,9 +533,8 @@ pub fn analyze_davidson_levin_mbs_io_po_strips<T: Real>(
     let z = price_davidson_levin_at(s, T::zero());
     let up = price_davidson_levin_at(s, h);
     let dn = price_davidson_levin_at(s, -h);
-    let dur = |u: T, d: T, v: T| (d - u) / (T::from_f64(2.0) * h * v.max_val(T::from_f64(1e-12)));
-    let conv =
-        |u: T, d: T, v: T| (u - T::from_f64(2.0) * v + d) / (h * h * v.max_val(T::from_f64(1e-12)));
+    let dur = |u: T, d: T, v: T| per_unit(d - u, v) / (h * 2.);
+    let conv = |u: T, d: T, v: T| per_unit((u - v) + (d - v), v) / (h * h);
     let io_d = dur(up.0, dn.0, z.0);
     let po_d = dur(up.1, dn.1, z.1);
     let pt_d = dur(up.2, dn.2, z.2);
@@ -529,29 +558,61 @@ pub fn solve_mbs_oas(
     curve: &impl YieldTermStructure<f64>,
     market_price: f64,
 ) -> Result<f64, FixedIncomeError> {
+    let speed = match spec.prepayment {
+        PrepaymentModel::ConstantCpr(cpr) => cpr,
+        PrepaymentModel::Psa { psa_multiplier } => psa_multiplier,
+    };
     if !market_price.is_finite()
         || market_price <= 0.0
         || !spec.original_balance.is_finite()
-        || spec.original_balance <= 1e-14
+        || spec.original_balance <= 0.
+        || !spec.wac.is_finite()
+        || spec.wac <= -12.
+        || !spec.pass_through_rate.is_finite()
+        || !speed.is_finite()
         || spec.term_months == 0
     {
         return Err(FixedIncomeError::InvalidInput);
     }
-    let f = |x: f64| price_agency_mbs(spec, curve, x).0 - market_price;
-    let (f_lo0, f_hi0) = (f(-0.5), f(0.5));
-    if !f_lo0.is_finite() || !f_hi0.is_finite() {
-        return Err(FixedIncomeError::SolverFailed);
+    let mut schedule = Vec::new();
+    schedule
+        .try_reserve_exact(spec.term_months)
+        .map_err(|_| FixedIncomeError::InvalidInput)?;
+    for (t, _, cash) in agency_cashflows(spec) {
+        let df = curve.discount_factor(t);
+        if !df.is_finite() || df <= 0. {
+            return Err(FixedIncomeError::InvalidInput);
+        }
+        schedule.push((t, cash * df));
     }
-    let (lo, f_lo) = expand_bracket_bound(f, (-0.5, f_lo0), 16, true, |x| {
-        (x > -10.0).then(|| (x * 2.0).max(-10.0))
-    });
-    let (hi, f_hi) = expand_bracket_bound(f, (0.5, f_hi0), 16, false, |x| {
-        (x < 50.0).then(|| (x * 2.0).min(50.0))
-    });
-    if f_lo * f_hi > 0.0 {
-        return Err(FixedIncomeError::SolverFailed);
+    mbs_oas_root(&schedule, market_price)
+}
+
+// Cashflows and base discounts are independent of OAS. Solve only the
+// remaining monotone spread equation, using a dimensionless price residual.
+fn mbs_oas_root<T: Real>(schedule: &[(f64, T)], target: f64) -> Result<f64, FixedIncomeError> {
+    use FixedIncomeError::{InvalidInput, SolverFailed};
+    if schedule
+        .iter()
+        .any(|(_, w)| !w.all_lanes_finite() || w.val() < 0.)
+        || !schedule.iter().any(|(_, w)| w.val() > 0.)
+    {
+        return Err(InvalidInput);
     }
-    brent_solve(f, lo, hi, 1e-13, 200).map_err(|_| FixedIncomeError::SolverFailed)
+    let residual = |spread: f64| {
+        let pv = schedule
+            .iter()
+            .fold(0., |pv, &(t, w)| pv + w.val() * (-spread * t).exp());
+        pv.is_finite().then_some((pv - target) / pv.max(target))
+    };
+    let at_zero = residual(0.).ok_or(SolverFailed)?;
+    let root = solve_monotone_spread_brent(at_zero, at_zero.signum(), 200, SolverFailed, |s| {
+        Ok(residual(s))
+    })?;
+    if residual(root).is_none_or(|r| r.abs() > 1e-12) {
+        return Err(SolverFailed);
+    }
+    Ok(root)
 }
 
 #[derive(Clone, Debug, Copy, PartialEq)]
@@ -596,48 +657,40 @@ pub fn price_specified_pool_mbs<T: Real>(
     let mut tot_prin = T::zero();
     let mut prep = T::zero();
     let mut loss = T::zero();
-    let rw = spec.wac / 12.0;
+    let scheduled = scheduled_fraction(spec.wac);
     let cdr = spec.cdr.max_val(T::zero()).min_val(T::from_f64(0.99));
-    let mdr = T::one() - (T::one() - cdr).powf(1.0 / 12.0);
+    let mdr = monthly_mortality(cdr);
     let cpr_span = spec.cpr_max - spec.cpr_min;
     let one_minus_sev = T::one() - spec.loss_severity;
     for m in 1..=spec.term_months {
-        if bal.val() <= 1e-14 {
+        if bal.val() <= 0. {
             break;
         }
         let t = m as f64 / 12.0;
-        let age = (spec.seasoning_months + m) as f64;
         let r_mtg = curve.zero_rate(t) + spec.primary_secondary_spread;
         let inc = spec.wac - r_mtg;
         let mut cpr = spec.cpr_min
             + cpr_span / (T::one() + (-spec.refi_slope * (inc - spec.refi_inflection)).exp());
-        cpr *= T::from_f64((age / 30.0).min(1.0));
+        cpr *= T::from_f64(seasoning_ramp(spec.seasoning_months, m));
         cpr = cpr.max_val(T::zero()).min_val(T::from_f64(0.99));
-        let smm = T::one() - (T::one() - cpr).powf(1.0 / 12.0);
+        let smm = monthly_mortality(cpr);
         let def = bal * mdr;
         let credit_loss = def * spec.loss_severity;
         let perf = bal - def;
-        let rem = (spec.term_months - m + 1) as f64;
-        let pmt = if rw.val().abs() < 1e-14 {
-            perf / rem
-        } else {
-            perf * rw / (T::one() - (T::one() + rw).powf(-rem))
-        };
-        let sched = (pmt - perf * rw).max_val(T::zero()).min_val(perf);
-        let pre = smm * (perf - sched).max_val(T::zero());
+        let (paid, pre) = monthly_principal(perf, scheduled(spec.term_months - m + 1), smm);
         let coupon = perf * spec.pass_through_rate / 12.0;
-        let prin_cf = sched + pre + one_minus_sev * def;
+        let prin_cf = paid + one_minus_sev * def;
         let cf = coupon + prin_cf;
         pv += cf * curve.discount_factor(t) * (-oas * t).exp();
         wal_num += T::from_f64(t) * prin_cf;
         tot_prin += prin_cf;
         prep += pre;
         loss += credit_loss;
-        bal = (perf - sched - pre).max_val(T::zero());
+        bal = (perf - paid).max_val(T::zero());
     }
     SpecifiedPoolValuation {
         pv,
-        wal: wal_num / tot_prin.max_val(T::from_f64(1e-12)),
+        wal: per_unit(wal_num, tot_prin),
         total_prepaid_principal: prep,
         total_credit_loss: loss,
     }
@@ -665,16 +718,8 @@ pub struct TbaDollarRollReport<T: Real> {
     pub surviving_factor: T,
 }
 pub fn analyze_tba_dollar_roll<T: Real>(s: &TbaDollarRollSpec<T>) -> TbaDollarRollReport<T> {
-    let rem = T::from_f64(s.remaining_months.max(1) as f64);
-    let rw = s.wac / 12.0;
-    let pmt = if rw.val().abs() < 1e-14 {
-        T::one() / rem
-    } else {
-        rw / (T::one() - (T::one() + rw).powf(-rem.val()))
-    };
-    let a_sched = (pmt - rw).max_val(T::zero()).min_val(T::one());
-    let smm = T::one()
-        - (T::one() - s.assumed_cpr.max_val(T::zero()).min_val(T::from_f64(0.99))).powf(1.0 / 12.0);
+    let a_sched = scheduled_fraction(s.wac)(s.remaining_months.max(1));
+    let smm = monthly_mortality(s.assumed_cpr.max_val(T::zero()).min_val(T::from_f64(0.99)));
     let surv = (T::one() - a_sched) * (T::one() - smm);
     let monthly_coupon = s.pass_through_rate / 12.0 * 100.0;
     let i1 = s.front_clean_price + monthly_coupon * s.front_accrued_fraction;
@@ -725,61 +770,66 @@ pub fn price_mbs_with_burnout<T: Real>(
     curve: &impl YieldTermStructure<T>,
     oas: T,
 ) -> (T, T, T) {
-    let (schedule, wal, burnout) = mbs_burnout_schedule(spec, curve);
-    (mbs_oas_jet(&schedule, oas).0, wal, burnout)
+    let Ok(pool) = ql_ad::TapeScope::rollback_on_err(|| mbs_burnout_schedule(spec, curve)) else {
+        let nan = T::from_f64(f64::NAN);
+        return (nan, nan, nan);
+    };
+    (pool.price(oas), pool.wal, pool.terminal_burnout_factor)
 }
 
-fn mbs_oas_jet<T: Real>(schedule: &[(f64, T)], oas: T) -> (T, T, T) {
-    let (mut pv, mut slope, mut curvature) = (T::zero(), T::zero(), T::zero());
-    for &(t, weight) in schedule {
-        let value = weight * (-oas * t).exp();
-        pv += value;
-        slope -= value * t;
-        curvature += value * (t * t);
+struct BurnoutProjection<T> {
+    discounted_cashflows: Vec<(f64, T)>,
+    wal: T,
+    terminal_burnout_factor: T,
+}
+
+impl<T: Real> BurnoutProjection<T> {
+    fn price(&self, oas: T) -> T {
+        self.discounted_cashflows
+            .iter()
+            .fold(T::zero(), |pv, &(t, w)| pv + w * (-oas * t).exp())
     }
-    (pv, slope, curvature)
 }
 
 fn mbs_burnout_schedule<T: Real>(
     spec: &MbsBurnoutOasSpec<T>,
     curve: &impl YieldTermStructure<T>,
-) -> (Vec<(f64, T)>, T, T) {
+) -> Result<BurnoutProjection<T>, FixedIncomeError> {
     let n = spec.term_months.max(1);
     let mut bal = spec.original_balance;
-    let mut schedule = Vec::with_capacity(n);
+    let mut schedule = Vec::new();
+    schedule
+        .try_reserve_exact(n)
+        .map_err(|_| FixedIncomeError::InvalidInput)?;
     let mut prin_time = T::zero();
     let mut prin_total = T::zero();
     let mut cum_burnout = T::zero();
     let mut burnout_factor = T::one();
     let eps = T::from_f64(1e-4);
-    let r_m = spec.wac / 12.0;
-    let ln1p_rm = r_m.ln_1p();
-    let lr_rm = log_ratio(r_m);
+    let scheduled = scheduled_fraction(spec.wac);
     let pass_rate_m = spec.pass_through_rate / 12.0;
 
     for m in 1..=n {
         let t = m as f64 / 12.0;
-        let rem = (n - m + 1) as f64;
-        let pmt_factor = T::one() / (decay_ratio(ln1p_rm * rem) * lr_rm * rem);
-        let sched_rate = (pmt_factor - r_m).max_val(T::zero()).min_val(T::one());
-        let df_base = curve.discount_factor(t).max_val(T::from_f64(1e-12));
-        let z_t = -df_base.ln() / t.max(1e-8);
+        let df_base = curve.discount_factor(t);
+        if !df_base.all_lanes_finite() || df_base.val() <= 0. {
+            return Err(FixedIncomeError::InvalidInput);
+        }
+        let z_t = -df_base.ln() / t;
         let incentive = spec.wac - (z_t + spec.primary_secondary_spread);
         burnout_factor = (-spec.burnout_beta * cum_burnout).exp();
         let refi_arg = (-spec.refi_slope * (incentive - spec.refi_incentive_threshold))
             .max_val(T::from_f64(-40.0))
             .min_val(T::from_f64(40.0));
         let refi_cpr = burnout_factor * spec.max_refi_cpr / (T::one() + refi_arg.exp());
-        let psa_ramp = ((spec.seasoning_months + m) as f64 / 30.0).min(1.0);
+        let psa_ramp = seasoning_ramp(spec.seasoning_months, m);
         let cpr = ((spec.turnover_cpr + refi_cpr) * psa_ramp)
             .max_val(T::zero())
             .min_val(T::from_f64(0.98));
-        let smm = T::one() - ((T::one() - cpr).max_val(T::from_f64(1e-8)).ln() / 12.0).exp();
+        let smm = monthly_mortality(cpr);
 
         let interest_pass = bal * pass_rate_m;
-        let sched_prin = bal * sched_rate;
-        let prepay_prin = (bal - sched_prin) * smm;
-        let total_prin = sched_prin + prepay_prin;
+        let (total_prin, _) = monthly_principal(bal, scheduled(n - m + 1), smm);
         let cf = interest_pass + total_prin;
         schedule.push((t, cf * df_base));
         prin_time += total_prin * t;
@@ -789,8 +839,11 @@ fn mbs_burnout_schedule<T: Real>(
         let pos_inc = crate::smooth_pos(incentive, eps * eps);
         cum_burnout += pos_inc / 12.0;
     }
-    let wal = prin_time / prin_total.max_val(T::from_f64(1e-12));
-    (schedule, wal, burnout_factor)
+    Ok(BurnoutProjection {
+        discounted_cashflows: schedule,
+        wal: per_unit(prin_time, prin_total),
+        terminal_burnout_factor: burnout_factor,
+    })
 }
 
 pub fn analyze_mbs_burnout_oas_ad<T: Real>(
@@ -826,34 +879,28 @@ pub fn try_analyze_mbs_burnout_oas_ad<T: Real>(
         return Err(FixedIncomeError::InvalidInput);
     }
     ql_ad::TapeScope::rollback_on_err(|| {
-        let (schedule, wal, terminal_burnout_factor) = mbs_burnout_schedule(spec, curve);
-        let scalar: Vec<(f64, f64)> = schedule.iter().map(|&(t, w)| (t, w.val())).collect();
+        let pool = mbs_burnout_schedule(spec, curve)?;
         let target = spec.market_price.val();
-        let residual = |oas: f64| mbs_oas_jet(&scalar, oas).0 - target;
-        let (mut lo, mut hi) = (-0.10, 0.25);
-        for _ in 0..32 {
-            if residual(lo) >= 0.0 && residual(hi) <= 0.0 {
-                break;
-            }
-            if residual(lo) < 0.0 {
-                lo *= 2.0;
-            }
-            if residual(hi) > 0.0 {
-                hi *= 2.0;
-            }
+        let oas_root = mbs_oas_root(&pool.discounted_cashflows, target)?;
+        let mut model_price_zero_oas = T::zero();
+        let mut fitted = T::zero();
+        let mut slope = T::zero();
+        let mut curvature = 0.;
+        for &(t, weight) in &pool.discounted_cashflows {
+            model_price_zero_oas += weight;
+            let value = weight * (-oas_root * t).exp();
+            fitted += value;
+            slope -= (value / target) * t;
+            curvature += (value.val() / target) * t * t;
         }
-        let oas_root = brent_solve(residual, lo, hi, 1e-12, 128)
-            .map_err(|_| FixedIncomeError::SolverFailed)?;
-        let (_, f_x, f_xx) = mbs_oas_jet(&schedule, T::from_f64(oas_root));
         let oas = ql_ad::try_ift_lift_1d(
             oas_root,
-            |z| mbs_oas_jet(&schedule, z).0 - spec.market_price,
-            f_x,
-            f_xx.val(),
+            |_| (fitted - spec.market_price) / target,
+            slope,
+            curvature,
         )
         .map_err(|_| FixedIncomeError::SolverFailed)?;
-        let model_price_zero_oas = mbs_oas_jet(&schedule, T::zero()).0;
-        let p_mid_t = mbs_oas_jet(&schedule, oas).0;
+        let p_mid_t = pool.price(oas);
 
         let dy = 1e-4;
         let c_up = ZeroSpreadedCurve::try_continuous(curve, T::from_f64(dy))
@@ -862,15 +909,28 @@ pub fn try_analyze_mbs_burnout_oas_ad<T: Real>(
             .map_err(|_| FixedIncomeError::InvalidInput)?;
         let (p_rate_up, _, _) = price_mbs_with_burnout(spec, &c_up, oas);
         let (p_rate_dn, _, _) = price_mbs_with_burnout(spec, &c_dn, oas);
-        let p_denom = p_mid_t.max_val(T::from_f64(1e-8));
-        let oad = (p_rate_dn - p_rate_up) / (p_denom * (2.0 * dy));
-        let oac = (p_rate_up - p_mid_t * 2.0 + p_rate_dn) / (p_denom * (dy * dy));
+        let oad = (p_rate_dn - p_rate_up) / p_mid_t / (2. * dy);
+        let oac = ((p_rate_up - p_mid_t) + (p_rate_dn - p_mid_t)) / p_mid_t / (dy * dy);
+        if [
+            model_price_zero_oas,
+            pool.wal,
+            pool.terminal_burnout_factor,
+            p_mid_t,
+            oad,
+            oac,
+        ]
+        .iter()
+        .any(|v| !v.all_lanes_finite())
+            || (p_mid_t.val() - target).abs() / target > 1e-12
+        {
+            return Err(FixedIncomeError::SolverFailed);
+        }
 
         Ok(MbsBurnoutOasReport {
             oas,
             model_price_zero_oas,
-            wal,
-            terminal_burnout_factor,
+            wal: pool.wal,
+            terminal_burnout_factor: pool.terminal_burnout_factor,
             option_adjusted_duration: oad,
             option_adjusted_convexity: oac,
         })
@@ -1220,49 +1280,43 @@ pub fn price_cmo_waterfall<T: Real>(
     oas: T,
 ) -> CmoWaterfallValuation<T> {
     let n_m = s.term_months.max(1);
-    let rw = s.wac / 12.0;
+    let scheduled = scheduled_fraction(s.wac);
+    let fractions: Vec<_> = (1..=n_m).rev().map(scheduled).collect();
     let pass_m = s.pass_through_rate / 12.0;
     let sim_pool_prin = |psa_mult: T| -> Vec<T> {
         let mut bal = s.original_balance;
         let mut flows = Vec::with_capacity(n_m);
-        for m in 1..=n_m {
-            let rem = (n_m - m + 1) as f64;
-            let pmt = if rw.val().abs() < 1e-14 {
-                bal / rem
-            } else {
-                bal * rw / (T::one() - (T::one() + rw).powf(-rem))
-            };
-            let sched = (pmt - bal * rw).max_val(T::zero()).min_val(bal);
-            let base_cpr = (0.002 * m as f64).min(0.06);
-            let psa_scale = if psa_mult.val() > 10.0 { 0.01 } else { 1.0 };
+        let psa_scale = if psa_mult.val() > 10.0 { 0.01 } else { 1.0 };
+        for (i, &fraction) in fractions.iter().enumerate() {
+            let base_cpr = (0.002 * (i + 1) as f64).min(0.06);
             let cpr = (psa_mult * (base_cpr * psa_scale))
                 .max_val(T::zero())
                 .min_val(T::from_f64(0.99));
-            let smm = T::one() - (T::one() - cpr).powf(1.0 / 12.0);
-            let pre = smm * (bal - sched).max_val(T::zero());
-            let prin = (sched + pre).min_val(bal);
+            let (prin, _) = monthly_principal(bal, fraction, monthly_mortality(cpr));
             flows.push(prin);
             bal = (bal - prin).max_val(T::zero());
         }
         flows
     };
-    let pac_sched = if let Some((psa_lo, psa_hi)) = s.pac_collar_psa {
-        let f_lo = sim_pool_prin(psa_lo);
-        let f_hi = sim_pool_prin(psa_hi);
-        f_lo.into_iter()
-            .zip(f_hi)
+    let pac_sched = s.pac_collar_psa.map(|(psa_lo, psa_hi)| {
+        sim_pool_prin(psa_lo)
+            .into_iter()
+            .zip(sim_pool_prin(psa_hi))
             .map(|(a, b)| a.min_val(b))
             .collect::<Vec<_>>()
-    } else {
-        vec![T::zero(); n_m]
-    };
+    });
     let pool_prin = sim_pool_prin(s.psa_speed);
     let k_tr = s.tranches.len();
     let mut tr_bal: Vec<T> = s.tranches.iter().map(|t| t.initial_balance).collect();
-    let mut tr_pv = vec![T::zero(); k_tr];
-    let mut tr_wal_num = vec![T::zero(); k_tr];
-    let mut tr_prin_tot = vec![T::zero(); k_tr];
-    let mut tr_int_tot = vec![T::zero(); k_tr];
+    let mut tranches = vec![
+        CmoTrancheValuation {
+            pv: T::zero(),
+            wal: T::zero(),
+            total_principal: T::zero(),
+            total_interest: T::zero(),
+        };
+        k_tr
+    ];
     let mut tr_int_raw = vec![T::zero(); k_tr];
     let mut io_pv = T::zero();
     let mut pool_pv = T::zero();
@@ -1275,78 +1329,65 @@ pub fn price_cmo_waterfall<T: Real>(
         let pool_int = pool_bal * pass_m;
         pool_pv += (p_tot + pool_int) * df;
         pool_wal_num += p_tot * t;
-        tr_int_raw.fill(T::zero());
         let mut tr_int_sum = T::zero();
         for i in 0..k_tr {
             let icf = tr_bal[i] * s.tranches[i].coupon_rate / 12.0;
             tr_int_raw[i] = icf;
             tr_int_sum += icf;
         }
-        let int_scale = if tr_int_sum.val() > pool_int.val() && tr_int_sum.val() > 1e-14 {
+        let int_scale = if tr_int_sum.val() > pool_int.val() && tr_int_sum.val() > 0. {
             pool_int / tr_int_sum
         } else {
             T::one()
         };
         let mut paid_int_sum = T::zero();
-        for i in 0..k_tr {
-            let icf = tr_int_raw[i] * int_scale;
-            tr_int_tot[i] += icf;
-            tr_pv[i] += icf * df;
+        for (tranche, &interest) in tranches.iter_mut().zip(&tr_int_raw) {
+            let icf = interest * int_scale;
+            tranche.total_interest += icf;
+            tranche.pv += icf * df;
             paid_int_sum += icf;
         }
         io_pv += (pool_int - paid_int_sum).max_val(T::zero()) * df;
         let mut rem_p = p_tot;
-        if s.pac_collar_psa.is_some() {
-            let mut rem_target = pac_sched[m - 1];
-            for i in 0..k_tr {
-                if s.tranches[i].is_pac {
-                    let alloc = rem_p.min_val(rem_target).min_val(tr_bal[i]);
-                    tr_bal[i] = (tr_bal[i] - alloc).max_val(T::zero());
+        let mut pay = |i: usize, available: T| {
+            let alloc = available.min_val(tr_bal[i]);
+            tr_bal[i] = (tr_bal[i] - alloc).max_val(T::zero());
+            tranches[i].pv += alloc * df;
+            tranches[i].wal += alloc * t;
+            tranches[i].total_principal += alloc;
+            alloc
+        };
+        if let Some(schedule) = &pac_sched {
+            let mut rem_target = schedule[m - 1];
+            for (i, tranche) in s.tranches.iter().enumerate() {
+                if tranche.is_pac {
+                    let alloc = pay(i, rem_p.min_val(rem_target));
                     rem_p = (rem_p - alloc).max_val(T::zero());
                     rem_target = (rem_target - alloc).max_val(T::zero());
-                    tr_pv[i] += alloc * df;
-                    tr_wal_num[i] += alloc * t;
-                    tr_prin_tot[i] += alloc;
                 }
             }
-            for i in 0..k_tr {
-                if !s.tranches[i].is_pac {
-                    let alloc = rem_p.min_val(tr_bal[i]);
-                    tr_bal[i] = (tr_bal[i] - alloc).max_val(T::zero());
-                    rem_p = (rem_p - alloc).max_val(T::zero());
-                    tr_pv[i] += alloc * df;
-                    tr_wal_num[i] += alloc * t;
-                    tr_prin_tot[i] += alloc;
+            for (i, tranche) in s.tranches.iter().enumerate() {
+                if !tranche.is_pac {
+                    rem_p = (rem_p - pay(i, rem_p)).max_val(T::zero());
                 }
             }
         }
         for i in 0..k_tr {
-            if rem_p.val() <= 1e-14 {
+            if rem_p.val() <= 0. {
                 break;
             }
-            let alloc = rem_p.min_val(tr_bal[i]);
-            tr_bal[i] = (tr_bal[i] - alloc).max_val(T::zero());
-            rem_p = (rem_p - alloc).max_val(T::zero());
-            tr_pv[i] += alloc * df;
-            tr_wal_num[i] += alloc * t;
-            tr_prin_tot[i] += alloc;
+            rem_p = (rem_p - pay(i, rem_p)).max_val(T::zero());
         }
         pool_bal = (pool_bal - p_tot).max_val(T::zero());
     }
-    let mut tranches = Vec::with_capacity(k_tr);
     let mut sum_tr_pv = io_pv;
-    for i in 0..k_tr {
-        sum_tr_pv += tr_pv[i];
-        tranches.push(CmoTrancheValuation {
-            pv: tr_pv[i],
-            wal: tr_wal_num[i] / tr_prin_tot[i].max_val(T::from_f64(1e-12)),
-            total_principal: tr_prin_tot[i],
-            total_interest: tr_int_tot[i],
-        });
+    for tranche in &mut tranches {
+        sum_tr_pv += tranche.pv;
+        tranche.wal = per_unit(tranche.wal, tranche.total_principal);
     }
     CmoWaterfallValuation {
         pool_pv,
-        pool_wal: pool_wal_num / s.original_balance.max_val(T::from_f64(1e-12)),
+        pool_wal: per_unit(pool_wal_num, s.original_balance),
         tranches,
         io_strip_pv: io_pv,
         total_structure_pv: sum_tr_pv,

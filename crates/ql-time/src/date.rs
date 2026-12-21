@@ -81,6 +81,19 @@ pub enum Period {
     Frequency(i32, Frequency),
 }
 impl Period {
+    /// Reverse a positive, recurring coupon tenor without changing its unit.
+    pub(crate) fn backward_tenor(self) -> Option<Self> {
+        match self {
+            Self::Days(n) if n > 0 => Some(Self::Days(-n)),
+            Self::Weeks(n) if n > 0 => Some(Self::Weeks(-n)),
+            Self::Months(n) if n > 0 => Some(Self::Months(-n)),
+            Self::Years(n) if n > 0 => Some(Self::Years(-n)),
+            Self::Frequency(_, Frequency::Once | Frequency::NoFrequency) => None,
+            Self::Frequency(n, f) if n > 0 => Some(Self::Frequency(-n, f)),
+            _ => None,
+        }
+    }
+
     /// Compare civil lengths, not the dates reached after a calendar roll.
     /// Months/years and days/weeks compare exactly within each family. Across
     /// families return None when the possible day counts overlap.

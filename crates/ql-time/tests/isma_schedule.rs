@@ -1,6 +1,6 @@
 use ql_time::{
     BitsetCalendar, BusinessDayConvention::Unadjusted, Date, DayCounter, IsmaSchedule, Period,
-    Schedule, ScheduleBuilder,
+    Schedule, ScheduleBuilder, TimeError,
 };
 use std::sync::Arc;
 fn d(y: i32, m: u8, k: u8) -> Date {
@@ -75,6 +75,25 @@ fn sub_month_period_uses_overlap_start_anniversary() {
         dc.year_fraction(start, d(2020, 3, 12), None, None),
         7. / 366. + 7. / 365.,
     );
+}
+#[test]
+fn inverse_stays_within_the_quasi_coupon_dates() {
+    let start = d(2024, 1, 1);
+    let end = d(2024, 7, 1);
+    let dc = DayCounter::ActActIsmaSchedule(IsmaSchedule::try_from(vec![start, end]).unwrap());
+    // A half year is 182 days here. A 365.25-day estimate overshoots both ends.
+    for (from, to, direction) in [(start, end, 1), (end, start, -1)] {
+        let sign = f64::from(direction);
+        assert_eq!(dc.year_fraction_to_date(from, sign * 0.5), Ok(to));
+        assert_eq!(
+            dc.year_fraction_to_date(from, sign * 1.5 / 364.),
+            Ok(from.add_days(2 * direction))
+        );
+        assert!(matches!(
+            dc.year_fraction_to_date(from, sign * 0.51),
+            Err(TimeError::InvalidDayCount(_))
+        ));
+    }
 }
 #[test]
 fn invalid_dates_and_undefined_frequency_are_not_repaired() {

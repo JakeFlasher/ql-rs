@@ -1943,6 +1943,99 @@ fn swaption_single_period_matches_black76_and_edge_cases() {
 }
 
 #[test]
+fn swaption_zero_loadings_and_separated_gaussian_tails() {
+    let as_of = Date::EPOCH;
+    let expiry = as_of.add_days(365);
+    let later = expiry.add_days(365);
+    let dc = DayCounter::Act365Fixed;
+    let disc = flat_curve(as_of, 0., &dc);
+    let leg = |maturity| CommoditySwaptionPeriod {
+        notional: 1.,
+        futures_maturity: maturity,
+        payment_date: maturity,
+        forward_price: 110.,
+        fixed_price: 100.,
+    };
+    for (periods, kappa, sigma, strike, sd) in [
+        (vec![leg(later)], 0., 80., 100., 80.),
+        (vec![leg(later)], 0., 1e9, 100., 1e9),
+        (vec![leg(later)], 1000., 0.25, 100., 0.),
+        (
+            vec![
+                leg(expiry),
+                CommoditySwaptionPeriod {
+                    notional: 1e18,
+                    fixed_price: 110.,
+                    ..leg(later)
+                },
+            ],
+            1000.,
+            0.25 * 2000_f64.sqrt(),
+            100.,
+            0.25,
+        ),
+        // The second future is deterministic and offsets ten of the first leg's strike.
+        (
+            vec![leg(expiry), leg(later)],
+            1000.,
+            0.25 * 2000_f64.sqrt(),
+            90.,
+            0.25,
+        ),
+    ] {
+        let model = Schwartz1FParams::new(kappa, sigma).unwrap();
+        let mut parity = 0.;
+        for side in [SwapType::Payer, SwapType::Receiver] {
+            let swap = DatedCommoditySwaption::new(expiry, side, periods.clone()).unwrap();
+            let call = side == SwapType::Payer;
+            let expected = black76_undiscounted(110., strike, sd, 1., call);
+            let exact = swap.price_jamshidian(as_of, &dc, &disc, &model).unwrap();
+            let gh = swap
+                .price_gauss_hermite(as_of, &dc, &disc, &model, 64)
+                .unwrap();
+            assert_close(exact.npv, expected, 1e-10, "Jamshidian");
+            assert_close(exact.swap_pv, 110. - strike, 1e-12, "net swap");
+            assert_close(gh, expected, 1e-10, "quadrature");
+            assert_eq!(exact.critical_state_x.is_none(), sd == 0.);
+            if exact.critical_state_x.is_some() {
+                let cost = exact
+                    .components
+                    .iter()
+                    .map(|l| l.weight * l.critical_strike)
+                    .sum();
+                assert_close(cost, exact.fixed_leg_pv, 1e-12, "exercise cost");
+            }
+            parity += if call { exact.npv } else { -exact.npv };
+        }
+        assert_close(parity, 110. - strike, 1e-10, "payer minus receiver");
+    }
+
+    let atm = CommoditySwaptionPeriod {
+        forward_price: 100.,
+        ..leg(expiry)
+    };
+    let swap = DatedCommoditySwaption::new(expiry, SwapType::Payer, vec![atm]).unwrap();
+    let tiny = Schwartz1FParams::new(0., 1e-8).unwrap();
+    let gh = swap
+        .price_gauss_hermite(as_of, &dc, &disc, &tiny, 16)
+        .unwrap();
+    assert_close(
+        gh,
+        1e-6 / std::f64::consts::TAU.sqrt(),
+        1e-10,
+        "near-zero volatility",
+    );
+
+    // A nonzero subnormal loading can put the critical state beyond binary64.
+    let model = Schwartz1FParams::new(744., 40.).unwrap();
+    let swap = DatedCommoditySwaption::new(expiry, SwapType::Payer, vec![leg(later)]).unwrap();
+    assert!(matches!(
+        swap.price_jamshidian(as_of, &dc, &disc, &model),
+        Err(CommodityOptionError::NumericalFailure(_))
+    ));
+}
+
+#[test]
 fn swaption_ad_dual_dual2_tape_ift_and_rollback() {
     let as_of = d(2025, 1, 2);
     let expiry = d(2025, 9, 15);

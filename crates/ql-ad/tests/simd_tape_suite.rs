@@ -155,6 +155,32 @@ fn arithmetic_powi_abs_min_max_bit_exact_lane_parity() {
 }
 
 #[test]
+fn rejected_simd_addend_cannot_alias_the_product_slot() {
+    let _guard = SimdTapeScope::guard_with_capacity(8);
+    let x = SimdTapeScope::input_splat(1.5);
+    SimdTapeScope::set_mark();
+    let stale = x + 1.;
+    SimdTapeScope::rewind_to_mark();
+    assert!(std::panic::catch_unwind(|| x.mul_add(x, stale)).is_err());
+    assert_eq!(SimdTapeScope::with_active(|t| t.len()), 1);
+}
+
+#[test]
+fn saturated_tanh_preserves_small_lane_derivatives() {
+    let _guard = SimdTapeScope::guard();
+    let values = [-373., -20., -18., 0., 2., 19., 100., 360.];
+    let input = SimdTapeScope::input_lanes(F64x8::from_array(values));
+    let output = input.tanh();
+    let slopes = SimdTapeScope::gradient_from(output)
+        .gradient(input)
+        .to_array();
+    for (x, slope) in values.into_iter().zip(slopes) {
+        let expected = x.cosh().recip().powi(2);
+        assert!(slope > 0.0 && (slope - expected).abs() <= 5e-15 * expected + f64::from_bits(1));
+    }
+}
+
+#[test]
 fn nonlinear_transcendental_lane_parity_and_simd_real_trait() {
     // Span all approximation regimes of tanh (|x|<=0.6, mid, >20) and erfc (small, bridge, tail_a, tail_b).
     let x_arr = [-3.2, -1.5, -1.05, -0.35, 0.25, 1.15, 2.1, 4.5];

@@ -484,7 +484,9 @@ impl<T: Real> LgmCallableBondSpec<T> {
                 BadDate("effective >= maturity")
             );
             ensure!(
-                fin_pos(notional) && fin_nonneg(coupon_rate) && frequency.periods_per_year() > 0,
+                fin_pos(notional)
+                    && fin_nonneg(coupon_rate)
+                    && !matches!(frequency, Frequency::Once | Frequency::NoFrequency),
                 BadIn("invalid schedule bond terms")
             );
             let sched = ScheduleBuilder::new(
@@ -526,6 +528,7 @@ impl<T: Real> LgmCallableBondSpec<T> {
         })
     }
 
+    /// The LGM schedule requires coupon entitlement to transfer on payment.
     pub fn from_dated_bond_terms(
         terms: &DatedBondTerms,
         notional: T,
@@ -533,6 +536,10 @@ impl<T: Real> LgmCallableBondSpec<T> {
     ) -> Res<Self> {
         TapeScope::rollback_on_err(|| {
             ensure!(fin_pos(notional), BadIn("notional must be positive"));
+            ensure!(
+                !terms.has_ex_coupons(),
+                BadIn("LGM coupon rows cannot represent ex-coupon dates")
+            );
             let scale = notional / 100.0;
             let coupons = terms
                 .coupons()

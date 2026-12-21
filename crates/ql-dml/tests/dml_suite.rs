@@ -18,6 +18,28 @@ fn pca_and_regression() {
 }
 
 #[test]
+fn pca_covariance_is_translation_invariant_even_between_adjacent_floats() {
+    let fit = |x: f64, center| try_fit_pca(&[vec![x], vec![x + 2.]], center).unwrap();
+    assert_eq!(fit(1e16, true).eigenvalues, fit(0., true).eigenvalues);
+    let second_moment = fit(1., false);
+    assert_eq!(second_moment.mean, [0.]);
+    assert!((second_moment.eigenvalues[0] - 5.).abs() < 1e-14);
+}
+
+#[test]
+fn pca_mean_retains_small_offsets_between_opposite_observations() {
+    for (large, small) in [(1e16, 1.), (1e12, 0.01), (1e150, 1e-200)] {
+        let mut rows = [vec![large], vec![-large], vec![small]];
+        for _ in 0..3 {
+            let pca = try_fit_pca(&rows, true).unwrap();
+            assert_eq!(pca.mean, [small / 3.]);
+            assert!((pca.eigenvalues[0] / (large * large) - 2. / 3.).abs() < 1e-14);
+            rows.rotate_left(1);
+        }
+    }
+}
+
+#[test]
 fn pca_preserves_variation_across_extreme_feature_scales() {
     let pca = fit_classical_pca(&[vec![1e308, -1.0], vec![1e308, 1.0]]);
     assert_eq!(pca.mean, [1e308, 0.0]);
@@ -85,6 +107,19 @@ fn differential_pca_finds_spread_risk_axis() {
 }
 
 #[test]
+fn checked_differential_pca_rejects_nonfinite_pricing_metrics() {
+    let spec = HugeSavineDifferentialPcaSpec {
+        state_samples: vec![vec![2.]],
+        payoff_samples: vec![1e300],
+        aad_gradient_samples: vec![vec![1.]],
+        twin_fd_gradient_samples: vec![vec![1.]],
+        retained_rank: 1,
+        ridge_regularization: 0.01,
+    };
+    assert!(try_evaluate_huge_savine_differential_pca_and_twin_dml(&spec).is_err());
+}
+
+#[test]
 fn differential_pca_clamps_ragged_rows() {
     let spec = HugeSavineDifferentialPcaSpec {
         state_samples: vec![vec![1.0, 2.0], vec![2.0]],
@@ -121,7 +156,7 @@ fn cholesky_ad_matches_fd() {
     let l = cholesky_lower(&c).unwrap();
     let mut lb = vec![vec![0.; 2]; 2];
     lb[1][0] = 1.;
-    lb[0][1] = 42.; // The upper triangle carries no input adjoints.
+    lb[0][1] = f64::NAN; // The upper triangle carries no input adjoints.
     let a = cholesky_adjoint(&c, &lb).unwrap();
     let h = 1e-5;
     let mut up = c.clone();
@@ -136,6 +171,16 @@ fn cholesky_ad_matches_fd() {
     assert!((fd - a[1][0]).abs() < 1e-5);
     assert!(l[0][0] > 0.);
 }
+#[test]
+fn cholesky_rejects_nonfinite_pullbacks_before_zeroing_the_diagonal() {
+    for seed in [f64::NAN, f64::MAX] {
+        let c = [vec![1., 0.99], vec![0.99, 1.]];
+        let adj = [vec![0., 0.], vec![0., seed]];
+        assert!(cholesky_adjoint_typed(&c, &adj).is_err());
+        assert!(cholesky_corr_cega_adjoint_typed(&c, &adj).is_err());
+    }
+}
+
 fn basket_report(
     rho: f64,
     paths: usize,
@@ -303,6 +348,38 @@ fn kernel_ridge_full_report_and_ad_characterization() {
         } else {
             assert!(fields(r).iter().all(|v| v.is_nan()));
         }
+    }
+}
+
+#[test]
+fn cholesky_symmetrization_preserves_large_covariances() {
+    let c = [vec![1.7e308, 1e308], vec![1e308, 1.7e308]];
+    let l = cholesky_lower_generic_typed(&c).unwrap();
+    assert!((l[0][0] * l[1][0] / c[1][0] - 1.).abs() < 1e-14);
+}
+
+#[test]
+fn cholesky_symmetry_uses_pairwise_correlation_scale() {
+    let tiny = [vec![1e-24, 1e-13], vec![-1e-13, 1e-24]];
+    assert!(cholesky_lower_generic_typed(&tiny).is_err());
+    let mixed = [vec![1e30, 0., 0.], vec![0., 1., 0.1], vec![0., -0.1, 1.]];
+    assert!(cholesky_lower_generic_typed(&mixed).is_err());
+}
+
+#[test]
+fn cholesky_symmetrization_preserves_extreme_tangents() {
+    use ql_ad::Dual;
+
+    let one = Dual::from_value(1.);
+    for seed in [1e308, f64::from_bits(1)] {
+        let x = Dual {
+            val: 0.1,
+            d: [seed],
+        };
+        let l = cholesky_lower_generic_typed(&[vec![one, x], vec![x, one]]).unwrap();
+        assert_eq!(l[1][0].d, [seed]);
+        let expected = -0.1 * seed / 0.99_f64.sqrt();
+        assert!((l[1][1].d[0] - expected).abs() <= 1e-14 * expected.abs());
     }
 }
 

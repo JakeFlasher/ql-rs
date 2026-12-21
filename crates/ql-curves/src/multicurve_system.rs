@@ -1110,7 +1110,11 @@ impl MultiCurveSystem {
         helpers: &[H],
         options: &GlobalBootstrapOptions,
     ) -> Result<Self, BootstrapError> {
-        if num_curves == 0 {
+        // Each curve needs a pillar. Check coverage before allocating a
+        // reference date for every requested curve.
+        if num_curves == 0
+            || (num_curves > helpers.len() && options.additional_pillar_times.len() != num_curves)
+        {
             return Err(BootstrapError::InvalidInput);
         }
         let ref_dates = vec![reference_date; num_curves];
@@ -1130,8 +1134,7 @@ impl MultiCurveSystem {
             || !options.accuracy.is_finite()
             || options.accuracy <= 0.0
             || options.max_iterations == 0
-            || !options.armijo_c1.is_finite()
-            || !(0.0..0.5).contains(&options.armijo_c1)
+            || !(0.0 < options.armijo_c1 && options.armijo_c1 < 0.5)
             || !options.forward_smoothness_weight.is_finite()
             || options.forward_smoothness_weight < 0.0
         {

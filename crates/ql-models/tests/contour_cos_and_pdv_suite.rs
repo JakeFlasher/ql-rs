@@ -197,6 +197,262 @@ fn unit_forward_cf_martingale_and_bell_even_moments_invariants() {
 }
 
 #[test]
+fn deterministic_variance_uses_the_actual_integral_even_on_tiny_windows() {
+    type D = Dual2<1>;
+    let c = D::from_value;
+    let spot = D::variable(100., 0);
+    let cos = CosHestonEngine::default();
+    let strikes = [c(100.), c(110.), c(10_000.)];
+    for (v0, theta, kappa, t, variance) in [
+        (0.04, 0.04, 0., 1e-14, 4e-16),
+        (1e-10, 1e-10, 1., 50., 5e-9),
+        // v(0) = 0 and kappa*t = 1e-14. The average variance is
+        // theta*(kappa*t/2 - (kappa*t)^2/6 + ...).
+        (0., 0.04, 1e-10, 1e-4, 2e-20 * (1. - 1e-14 / 3.)),
+    ] {
+        let h = HestonParams {
+            v0: c(v0),
+            theta: c(theta),
+            kappa: c(kappa),
+            rho: c(-0.7),
+            sigma_v: c(0.),
+        };
+        let jumps = BatesParams {
+            heston: h,
+            lambda: c(0.),
+            mu_j: c(-0.1),
+            sigma_j: c(0.25),
+        };
+        let two = DoubleHestonParams {
+            factor1: h,
+            factor2: HestonParams {
+                v0: c(0.),
+                theta: c(0.),
+                ..h
+            },
+        };
+        let t = c(t);
+        for call in [true, false] {
+            let strip = cos.price_strikes(&h, spot, c(0.), c(0.), t, &strikes, call);
+            let contour = try_price_optimal_contour_strip(
+                &h,
+                spot,
+                &strikes,
+                c(0.),
+                c(0.),
+                t,
+                call,
+                &Default::default(),
+            )
+            .unwrap();
+            for (i, k) in strikes.into_iter().enumerate() {
+                let expected =
+                    ql_vol::black76_undiscounted(spot, k, c(variance).sqrt(), c(1.), call);
+                for actual in [
+                    strip[i],
+                    cos.price(&h, spot, k, c(0.), c(0.), t, call),
+                    cos.price_bates(&jumps, spot, k, c(0.), c(0.), t, call),
+                    double_heston_cos_price(spot, k, t, c(0.), c(0.), &two, 160, 12., call),
+                    AnalyticHestonEngine::default()
+                        .try_price(&h, spot, k, c(0.), c(0.), t, call)
+                        .unwrap(),
+                    contour[i],
+                ] {
+                    for (a, e) in [
+                        (actual.val, expected.val),
+                        (actual.d1[0], expected.d1[0]),
+                        (actual.d2[0][0], expected.d2[0][0]),
+                    ] {
+                        assert!(
+                            (a - e).abs() <= 1e-12 * e.abs().max(1e-8),
+                            "{a} vs {e} at {t} and {k}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn short_stochastic_cos_window_resolves_the_atm_price_and_both_tails() {
+    let h = HestonParams {
+        v0: 0.04,
+        theta: 0.04,
+        kappa: 1.5,
+        rho: -0.8,
+        sigma_v: 0.3,
+    };
+    let engine = CosHestonEngine::default();
+    let ks = [1e4, 100., 90., 110.];
+    for t in [1e-14, 1e-10, 1e-6] {
+        for call in [true, false] {
+            let strip = engine.price_strikes(&h, 100., 0., 0., t, &ks, call);
+            for (i, k) in ks.into_iter().enumerate() {
+                let expected = ql_vol::black_scholes_price(100., k, 0.2, t, 0., 0., call);
+                for price in [strip[i], engine.price(&h, 100., k, 0., 0., t, call)] {
+                    assert!(
+                        (price - expected).abs() <= 2e-13 + expected.abs() * t,
+                        "t={t} k={k}: {price} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn angled_contour_preserves_the_perfect_correlation_support_bound() {
+    // At rho=1 and sigma=2*kappa, log(S_T/F) = (V_T - V_0 - kappa*theta*T)/sigma.
+    // The lower support 100*exp(-0.1) lies strictly above the strike.
+    let c = Dual::<2>::from_value;
+    let h = HestonParams {
+        v0: c(0.),
+        theta: c(0.04),
+        kappa: c(0.5),
+        sigma_v: c(1.),
+        rho: c(1.),
+    };
+    let spot = Dual::variable(100., 0);
+    let rate = Dual::variable(0., 1);
+    for call in [true, false] {
+        let pv = try_price_optimal_contour_strip(
+            &h,
+            spot,
+            &[c(90.)],
+            rate,
+            c(0.),
+            c(5.),
+            call,
+            &Default::default(),
+        )
+        .unwrap()[0];
+        let expected = if call {
+            spot - (-rate * 5.).exp() * 90.
+        } else {
+            c(0.)
+        };
+        assert!((pv.val - expected.val).abs() < 1e-9, "{pv:?}");
+        for (v, w) in pv.d.into_iter().zip(expected.d) {
+            assert!((v - w).abs() < 1e-8, "{v} vs {w}");
+        }
+    }
+}
+
+#[test]
+fn contour_prices_strikes_on_both_sides_of_an_absorbing_cir_atom() {
+    let c = Dual::<2>::from_value;
+    let h = HestonParams {
+        v0: c(0.04),
+        theta: c(0.),
+        kappa: c(0.5),
+        sigma_v: c(1.),
+        rho: c(1.),
+    };
+    let prices = try_price_optimal_contour_strip(
+        &h,
+        Dual::variable(100., 0),
+        &[100., 90., 110., 100.].map(c),
+        Dual::variable(0., 1),
+        c(0.),
+        c(5.),
+        true,
+        &Default::default(),
+    )
+    .unwrap();
+    // log(S_T/F) = V_T - 0.04. Poisson mixture of gamma tails for V_T,
+    // with an atom at zero and the share-measure tilt for the asset leg.
+    for (p, (value, delta, rho)) in prices.iter().zip([
+        (3.9073575720242517, 0.04249221579161573, 1.709320035686607),
+        (10., 1., 450.),
+        (3.8749099073709106, 0.042139354475139675, 1.6951277007152854),
+    ]) {
+        assert!((p.val - value).abs() < 1e-10, "{p:?}");
+        assert!((p.d[0] - delta).abs() < 1e-10, "{p:?}");
+        assert!((p.d[1] - rho).abs() < 1e-9, "{p:?}");
+    }
+    assert_eq!(prices[0], prices[3]);
+}
+
+#[test]
+fn checked_fourier_strips_reject_invalid_variance_and_jump_inputs() {
+    let h = HestonParams {
+        v0: 0.04,
+        theta: 0.04,
+        kappa: 1.5,
+        rho: -0.7,
+        sigma_v: 0.3,
+    };
+    let invalid = HestonParams { sigma_v: -0.3, ..h };
+    fn check(model: &impl ComplexUnitLogCharFunc<f64>) {
+        assert!(
+            try_price_optimal_contour_strip(
+                model,
+                100.,
+                &[100.],
+                0.,
+                0.,
+                1.,
+                true,
+                &Default::default()
+            )
+            .is_err()
+        );
+        assert!(
+            try_certified_cos_price_strip(
+                model,
+                100.,
+                &[100.],
+                0.,
+                0.,
+                1.,
+                true,
+                &Default::default()
+            )
+            .is_err()
+        );
+    }
+    check(&invalid);
+    check(&DoubleHestonParams {
+        factor1: h,
+        factor2: invalid,
+    });
+    check(&BatesParams {
+        heston: h,
+        lambda: -0.01,
+        mu_j: 0.,
+        sigma_j: 0.,
+    });
+}
+
+#[test]
+fn analytic_heston_respects_cash_scale_and_reports_nonfinite_results() {
+    let h = HestonParams {
+        v0: 0.04,
+        theta: 0.04,
+        kappa: 1.5,
+        rho: -0.7,
+        sigma_v: 0.3,
+    };
+    let price = |scale, rate| {
+        AnalyticHestonEngine::default().try_price(
+            &h,
+            100. * scale,
+            110. * scale,
+            rate,
+            0.,
+            1.,
+            true,
+        )
+    };
+    let base = price(1., 0.02).unwrap();
+    for scale in [1e-220, 1e220] {
+        assert!((price(scale, 0.02).unwrap() / scale - base).abs() < 1e-10);
+    }
+    assert!(price(1., -1000.).is_err());
+}
+
+#[test]
 fn heston_family_cos_deterministic_limits_preserve_order_and_greeks() {
     type D = Dual2<3>;
     let c = D::from_value;
@@ -513,6 +769,96 @@ fn zero_strikes_preserve_cos_strip_prices_and_right_derivatives() {
         let strip = cos.price_strikes(&h, s, r, q, t, &[tiny[0], far], call);
         check(strip[1], cos.price(&h, s, far, r, q, t, call));
     }
+}
+
+#[test]
+fn checked_strips_handle_extreme_log_moneyness_and_unrepresentable_grids() {
+    let p = HestonParams {
+        v0: 0.04,
+        theta: 0.04,
+        kappa: 1.5,
+        sigma_v: 0.3,
+        rho: -0.7,
+    };
+    let contour = |strike, rate, config| {
+        try_price_optimal_contour_strip(&p, 103., &[strike], rate, 0., 1., true, &config)
+    };
+    let tiny = contour(f64::from_bits(1), 0.02, Default::default()).unwrap();
+    assert!((tiny[0] - 103.).abs() < 1e-12);
+    for config in [
+        OptimalContourConfig {
+            alpha_override: Some(f64::NAN),
+            ..Default::default()
+        },
+        OptimalContourConfig {
+            tan_gamma_override: Some(f64::INFINITY),
+            ..Default::default()
+        },
+        OptimalContourConfig {
+            t_max: f64::MAX,
+            t_min: -f64::MAX,
+            ..Default::default()
+        },
+    ] {
+        assert!(contour(100., 0.02, config).is_err());
+    }
+    let certified = |rate, config| {
+        try_certified_cos_price_strip(&p, 103., &[100.], rate, 0., 1., true, &config)
+    };
+    for rate in [-1000., 1000.] {
+        assert!(contour(100., rate, Default::default()).is_err());
+        assert!(certified(rate, Default::default()).is_err());
+    }
+    assert!(
+        certified(
+            0.02,
+            CertifiedCosConfig {
+                smoothness_order_s: usize::MAX,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn rejected_strip_grids_leave_no_trial_operations_on_the_tape() {
+    use ql_ad::TapeVar;
+    let guard = TapeScope::guard_with_hessian();
+    let spot = TapeScope::with_active(|t| t.input(103.));
+    let c = TapeVar::from_f64;
+    let p = HestonParams {
+        v0: c(0.04),
+        theta: c(0.04),
+        kappa: c(1.5),
+        sigma_v: c(0.3),
+        rho: c(-0.7),
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    let config = CertifiedCosConfig {
+        max_terms: 2,
+        ..Default::default()
+    };
+    assert!(matches!(
+        try_certified_cos_price_strip(&p, spot, &[c(100.)], c(0.02), c(0.), c(1.), true, &config),
+        Err(ModelsError::CertifiedBoundExceeded { .. })
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(
+        try_price_optimal_contour_strip(
+            &p,
+            spot,
+            &[c(100.)],
+            c(1000.),
+            c(0.),
+            c(1.),
+            true,
+            &Default::default(),
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
 }
 
 #[test]

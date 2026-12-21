@@ -485,146 +485,102 @@ impl<'a> DatedGaussianMixture<'a> {
         }
         let mut counts = Vec::with_capacity(strata.len());
         let mut weighted_shifts = Vec::with_capacity(strata.len());
-        type QmcStreamKey = (u8, u8, u32, u8, u32);
         let mut philox_seeds = HashSet::new();
         let mut mt_seeds = HashSet::new();
-        let mut qmc_windows: HashMap<QmcStreamKey, Vec<(u64, u64)>> = HashMap::new();
+        type Window = (std::ops::Range<u32>, crate::SobolFamily, u32);
+        let mut qmc_windows: HashMap<(u32, u8), Vec<Window>> = HashMap::new();
         let qmc_dim = path.normal_count();
-        let mut register_qmc_window = |kind: u8,
-                                       family: crate::SobolFamily,
-                                       direction_seed: u32,
-                                       ordering: crate::BridgeOrdering,
-                                       scramble_seed: u32,
-                                       qmc_skip: u32,
-                                       paths: usize|
-         -> bool {
-            let eff_dir = if qmc_dim <= family.max_tabulated_dimension() {
-                0
-            } else {
-                direction_seed
-            };
-            let start = u64::from(qmc_skip);
-            let end = start + (paths as u64);
-            let slots = qmc_windows
-                .entry((kind, family as u8, eff_dir, ordering as u8, scramble_seed))
-                .or_default();
-            if slots.iter().any(|&(s, e)| start < e && s < end) {
-                return false;
-            }
-            slots.push((start, end));
-            true
-        };
         let mut total_paths: usize = 0;
 
         for &(plan, h) in strata {
-            let n_i = match plan {
-                EquitySamplingPlan::Single(cfg) => {
-                    let iid = matches!(
-                        cfg.driver,
-                        MultiAssetPathDriver::Philox { .. } | MultiAssetPathDriver::Mt19937 { .. }
-                    );
-                    if cfg.paths == 0
-                        || (cfg.paths as u64) > MAX_EXACT_PATHS
-                        || (iid && cfg.qmc_skip != 0)
-                        || (!iid
-                            && (cfg.paths as u128) + u128::from(cfg.qmc_skip)
-                                > u128::from(u32::MAX))
-                    {
-                        return Err(Error::Sampling.into());
-                    }
-                    match cfg.driver {
-                        MultiAssetPathDriver::Philox { antithetic } => {
-                            if (antithetic && !cfg.paths.is_multiple_of(2))
-                                || !philox_seeds.insert(cfg.seed)
-                            {
-                                return Err(Error::Sampling.into());
-                            }
-                        }
-                        MultiAssetPathDriver::Mt19937 { antithetic } => {
-                            if (antithetic && !cfg.paths.is_multiple_of(2))
-                                || !mt_seeds.insert(cfg.seed)
-                            {
-                                return Err(Error::Sampling.into());
-                            }
-                        }
-                        MultiAssetPathDriver::SobolBridge {
-                            family,
-                            direction_seed,
-                            ordering,
-                        } => {
-                            if !register_qmc_window(
-                                0,
-                                family,
-                                direction_seed,
-                                ordering,
-                                0,
-                                cfg.qmc_skip,
-                                cfg.paths,
-                            ) {
-                                return Err(Error::Sampling.into());
-                            }
-                        }
-                        MultiAssetPathDriver::BurleyBridge {
-                            family,
-                            direction_seed,
-                            scramble_seed,
-                            ordering,
-                        } => {
-                            if !register_qmc_window(
-                                1,
-                                family,
-                                direction_seed,
-                                ordering,
-                                scramble_seed.max(1),
-                                cfg.qmc_skip,
-                                cfg.paths,
-                            ) {
-                                return Err(Error::Sampling.into());
-                            }
-                        }
-                    }
-                    cfg.paths
-                }
+            let (cfg, scrambles) = match plan {
+                EquitySamplingPlan::Single(cfg) => (cfg, None),
                 EquitySamplingPlan::Scrambles { per_net, seeds } => {
-                    let MultiAssetPathDriver::BurleyBridge {
-                        family,
-                        direction_seed,
-                        ordering,
-                        ..
-                    } = per_net.driver
-                    else {
-                        return Err(Error::Sampling.into());
-                    };
-                    if per_net.paths == 0
-                        || (per_net.paths as u128) + u128::from(per_net.qmc_skip)
-                            > u128::from(u32::MAX)
+                    if !matches!(per_net.driver, MultiAssetPathDriver::BurleyBridge { .. })
                         || seeds.len() < 2
                     {
                         return Err(Error::Sampling.into());
                     }
-                    let n = per_net
-                        .paths
-                        .checked_mul(seeds.len())
-                        .ok_or(Error::Sampling)?;
-                    if (n as u64) > MAX_EXACT_PATHS {
-                        return Err(Error::Sampling.into());
-                    }
-                    for &s in seeds {
-                        if !register_qmc_window(
-                            1,
-                            family,
-                            direction_seed,
-                            ordering,
-                            s.max(1),
-                            per_net.qmc_skip,
-                            per_net.paths,
-                        ) {
-                            return Err(Error::Sampling.into());
-                        }
-                    }
-                    n
+                    (per_net, Some(seeds))
                 }
             };
+            let n_i = cfg
+                .paths
+                .checked_mul(scrambles.map_or(1, <[u32]>::len))
+                .ok_or(Error::Sampling)?;
+            if n_i == 0 || n_i as u64 > MAX_EXACT_PATHS {
+                return Err(Error::Sampling.into());
+            }
+            match cfg.driver {
+                MultiAssetPathDriver::Philox { antithetic }
+                | MultiAssetPathDriver::Mt19937 { antithetic } => {
+                    let fresh = if matches!(cfg.driver, MultiAssetPathDriver::Philox { .. }) {
+                        philox_seeds.insert(cfg.seed)
+                    } else {
+                        mt_seeds.insert(crate::Mt19937UniformRng::seed_word(cfg.seed))
+                    };
+                    if !fresh || cfg.qmc_skip != 0 || (antithetic && !cfg.paths.is_multiple_of(2)) {
+                        return Err(Error::Sampling.into());
+                    }
+                }
+                MultiAssetPathDriver::SobolBridge {
+                    family,
+                    direction_seed,
+                    ordering,
+                }
+                | MultiAssetPathDriver::BurleyBridge {
+                    family,
+                    direction_seed,
+                    ordering,
+                    ..
+                } => {
+                    cfg.driver
+                        .checked_qmc_skip(cfg.qmc_skip as usize, cfg.paths)
+                        .map_err(|_| Error::Sampling)?;
+                    let window = cfg.qmc_skip..cfg.qmc_skip + cfg.paths as u32;
+                    let dir = if qmc_dim <= family.max_tabulated_dimension() {
+                        0
+                    } else {
+                        direction_seed
+                    };
+                    // A single row or column has just one order. With two factors
+                    // each diagonal visits the second factor then the next step's first.
+                    let order = match (path.assets().len(), path.cells().len(), ordering) {
+                        (1, _, _) | (_, 1, _) | (2, _, crate::BridgeOrdering::Diagonal) => {
+                            crate::BridgeOrdering::Steps
+                        }
+                        _ => ordering,
+                    };
+                    // Seed zero denotes raw Sobol. Burley normalizes zero to one.
+                    let seed = match cfg.driver {
+                        MultiAssetPathDriver::BurleyBridge { scramble_seed, .. } => {
+                            scramble_seed.max(1)
+                        }
+                        _ => 0,
+                    };
+                    for &s in scrambles.unwrap_or(std::slice::from_ref(&seed)) {
+                        let scramble = if seed == 0 { 0 } else { s.max(1) };
+                        let slots = qmc_windows.entry((scramble, order as u8)).or_default();
+                        for (prev, f, d) in slots.iter() {
+                            if prev.end <= window.start || window.end <= prev.start {
+                                continue;
+                            }
+                            // Different families can use the same direction rows at
+                            // this dimension. Compare only ambiguous overlapping nets.
+                            if (*f, *d) == (family, dir)
+                                || matches!(
+                                    (crate::SobolGenerator::try_with_family(qmc_dim, *f, *d),
+                                     crate::SobolGenerator::try_with_family(qmc_dim, family, dir)),
+                                    (Ok(a), Ok(b)) if a == b
+                                )
+                            {
+                                return Err(Error::Sampling.into());
+                            }
+                        }
+                        slots.push((window.clone(), family, dir));
+                    }
+                }
+            }
             total_paths = total_paths.checked_add(n_i).ok_or(Error::Sampling)?;
             if (total_paths as u64) > MAX_EXACT_PATHS {
                 return Err(Error::Sampling.into());
@@ -645,42 +601,18 @@ impl<'a> DatedGaussianMixture<'a> {
                     })
                     .collect();
                 for &(plan, _) in strata {
-                    match plan {
-                        EquitySamplingPlan::Single(cfg) => {
-                            crate::mc_multi_asset_stopping::NormalPathSource::try_new(
-                                cfg.driver,
-                                n_assets,
-                                times.clone(),
-                                cfg.seed,
-                                cfg.qmc_skip,
-                            )
-                            .map_err(Error::from)?;
-                        }
-                        EquitySamplingPlan::Scrambles { per_net, seeds } => {
-                            if let MultiAssetPathDriver::BurleyBridge {
-                                family,
-                                direction_seed,
-                                ordering,
-                                ..
-                            } = per_net.driver
-                            {
-                                let driver = MultiAssetPathDriver::BurleyBridge {
-                                    family,
-                                    direction_seed,
-                                    scramble_seed: seeds[0],
-                                    ordering,
-                                };
-                                crate::mc_multi_asset_stopping::NormalPathSource::try_new(
-                                    driver,
-                                    n_assets,
-                                    times.clone(),
-                                    per_net.seed,
-                                    per_net.qmc_skip,
-                                )
-                                .map_err(Error::from)?;
-                            }
-                        }
-                    }
+                    let cfg = match plan {
+                        EquitySamplingPlan::Single(cfg)
+                        | EquitySamplingPlan::Scrambles { per_net: cfg, .. } => cfg,
+                    };
+                    crate::mc_multi_asset_stopping::NormalPathSource::try_new(
+                        cfg.driver,
+                        n_assets,
+                        times.clone(),
+                        cfg.seed,
+                        cfg.qmc_skip,
+                    )
+                    .map_err(Error::from)?;
                 }
             }
             return path.estimate_scenarios(strata[0].0, cash);

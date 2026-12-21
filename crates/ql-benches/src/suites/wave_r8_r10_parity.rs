@@ -3,13 +3,12 @@
 //! These 5 suites live outside the frozen 210-suite release catalog registry and are
 //! exposed via [`extended_parity_suite_registry`] and [`run_extended_parity_suites`].
 
-use std::cell::RefCell;
 use std::hint::black_box;
 use std::sync::Arc;
 
 use crate::harness::{
-    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, patch_row_parity,
-    run_comparison_ordered, zero_sample_row,
+    BenchConfig, ComparisonRow, def_ordered_forwarders, patch_row_parity, run_comparison_ordered,
+    zero_sample_row,
 };
 use ql_ad::{Dual, Dual2, Real};
 use ql_curves::{
@@ -259,24 +258,20 @@ pub fn benchmark_multicurve_sofr_future_quote_hessian_ift_ordered(
     let id = "r8r10_01_multicurve_sofr_future_quote_hessian_ift";
     let desc = "MultiCurveSystem + DatedOvernightFutureRateHelper quote Hessian: O(Q^2) full FD re-bootstraps vs 1-solve equilibrated IFT + Dual2<2> row-jet";
     let tol = 1e-7;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
     let fx = SofrHessianFixture::new(scale >= 5);
     let q_len = fx.quotes.len();
-    let last_fd = RefCell::new(QuoteRiskOutput::default());
-    let last_ad = RefCell::new(QuoteRiskOutput::default());
+    let mut fd = QuoteRiskOutput::default();
+    let mut ad = QuoteRiskOutput::default();
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -338,7 +333,7 @@ pub fn benchmark_multicurve_sofr_future_quote_hessian_ift_ordered(
 
             let out = QuoteRiskOutput { npv, delta, gamma };
             let summary = out.summary();
-            *last_fd.borrow_mut() = out;
+            fd = out;
             summary
         },
         || {
@@ -361,13 +356,11 @@ pub fn benchmark_multicurve_sofr_future_quote_hessian_ift_ordered(
                 .collect();
             let out = QuoteRiskOutput { npv, delta, gamma };
             let summary = out.summary();
-            *last_ad.borrow_mut() = out;
+            ad = out;
             summary
         },
     );
 
-    let fd = last_fd.into_inner();
-    let ad = last_ad.into_inner();
     let mut max_diff = (fd.npv - ad.npv).abs();
     assert!(
         max_diff < 1e-12,
@@ -885,14 +878,14 @@ pub fn benchmark_markov_functional_andreasen_huge_dk_inflation_ordered(
     let id = "r8r10_02_markov_functional_andreasen_huge_dk_inflation";
     let desc = "DatedMarkovFunctional + AndreasenHugeCalibration + DodgsonKainth CPI: numerical FD bumps vs analytical Dual/Dual2 IFT sensitivities";
     let tol = 1e-5;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
     let fx = MfAhDkFixture::new(scale >= 5);
-    let last_fd = RefCell::new(Vec::<f64>::new());
-    let last_ad = RefCell::new(Vec::<f64>::new());
+    let mut fd = Vec::<f64>::new();
+    let mut ad = Vec::<f64>::new();
 
     let pack_summary = |v: &[f64]| -> f64 {
         let inv_n = 1.0 / (v.len().max(1) as f64);
@@ -905,11 +898,7 @@ pub fn benchmark_markov_functional_andreasen_huge_dk_inflation_ordered(
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -967,7 +956,7 @@ pub fn benchmark_markov_functional_andreasen_huge_dk_inflation_ordered(
             }
 
             let summary = pack_summary(&comps);
-            *last_fd.borrow_mut() = comps;
+            fd = comps;
             summary
         },
         || {
@@ -1009,13 +998,11 @@ pub fn benchmark_markov_functional_andreasen_huge_dk_inflation_ordered(
             comps.extend_from_slice(&dk_ad.d);
 
             let summary = pack_summary(&comps);
-            *last_ad.borrow_mut() = comps;
+            ad = comps;
             summary
         },
     );
 
-    let fd = last_fd.into_inner();
-    let ad = last_ad.into_inner();
     assert_eq!(fd.len(), ad.len());
     // Verify positive Breeden-Litzenberger density on every Andreasen-Huge query
     for q in 0..fx.ah_queries.len() {
@@ -1438,8 +1425,8 @@ pub fn benchmark_cross_asset_cam_amc_exposure_cube_ordered(
     let desc = "CrossAssetAmcCubeEngine (CrossAssetStepPropagator + 2-pass Chebyshev AMC + bilateral XVA): naive path-by-path + nested GH grid vs AMC NpvCube";
     // Tolerance covers stochastic Chebyshev regression residual vs nested exact GH grid (~0.02 on notional 100)
     let tol = 0.08;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -1448,17 +1435,13 @@ pub fn benchmark_cross_asset_cam_amc_exposure_cube_ordered(
     let gh_nodes = gh.nodes().to_vec();
     let gh_weights = gh.weights().to_vec();
 
-    let last_base = RefCell::new(CamCubeBenchOutput::default());
-    let last_sota = RefCell::new(CamCubeBenchOutput::default());
+    let mut base = CamCubeBenchOutput::default();
+    let mut sota = CamCubeBenchOutput::default();
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -1657,7 +1640,7 @@ pub fn benchmark_cross_asset_cam_amc_exposure_cube_ordered(
                 linear_cube_slice_sum: linear_sum / (np as f64),
             };
             let summary = out.summary();
-            *last_base.borrow_mut() = out;
+            base = out;
             summary
         },
         || {
@@ -1692,7 +1675,7 @@ pub fn benchmark_cross_asset_cam_amc_exposure_cube_ordered(
                 linear_cube_slice_sum: 0.0,
             };
             let summary = out.summary();
-            *last_sota.borrow_mut() = out;
+            sota = out;
             summary
         },
     );
@@ -1709,8 +1692,6 @@ pub fn benchmark_cross_asset_cam_amc_exposure_cube_ordered(
     .expect("linear multi-currency cube");
     let lin_sota_sum: f64 = lin_out.cube.data.iter().sum::<f64>() / (fx.n_paths as f64);
 
-    let base = last_base.into_inner();
-    let sota = last_sota.into_inner();
     let lin_diff = (base.linear_cube_slice_sum - lin_sota_sum).abs();
     assert!(
         lin_diff < 1e-10,
@@ -1850,8 +1831,8 @@ pub fn benchmark_savine_dsl_fuzzy_domain_ssa_lowering_ordered(
     let id = "r8r10_04_savine_dsl_fuzzy_domain_ssa_lowering";
     let desc = "Savine DSL multi-event Phoenix note: dynamic AST Dual<8> evaluation vs domain-folded SSA F64x8 SIMD + SoA reverse AAD";
     let tol = 1e-10;
-    let (warmup_iters, samples) = configured_counts(2, 7);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(2, 7);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -1914,18 +1895,14 @@ pub fn benchmark_savine_dsl_fuzzy_domain_ssa_lowering_ordered(
         unpruned_ssa.instruction_count()
     );
 
-    let last_base = RefCell::new(DslPathRiskOutput::default());
-    let last_sota = RefCell::new(DslPathRiskOutput::default());
-    let last_simd = RefCell::new(Vec::<f64>::new());
+    let mut base = DslPathRiskOutput::default();
+    let mut sota = DslPathRiskOutput::default();
+    let mut simd = Vec::<f64>::new();
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -1946,7 +1923,7 @@ pub fn benchmark_savine_dsl_fuzzy_domain_ssa_lowering_ordered(
             }
             let out = DslPathRiskOutput { pvs, grads };
             let summary = out.summary();
-            *last_base.borrow_mut() = out;
+            base = out;
             summary
         },
         || {
@@ -1965,15 +1942,12 @@ pub fn benchmark_savine_dsl_fuzzy_domain_ssa_lowering_ordered(
                 grads: aad_grads,
             };
             let summary = out.summary();
-            *last_simd.borrow_mut() = simd_pvs;
-            *last_sota.borrow_mut() = out;
+            simd = simd_pvs;
+            sota = out;
             summary
         },
     );
 
-    let base = last_base.into_inner();
-    let sota = last_sota.into_inner();
-    let simd = last_simd.into_inner();
     let mut max_diff = 0.0_f64;
     for p in 0..n_paths {
         let pv_err = (base.pvs[p] - sota.pvs[p]).abs();
@@ -2545,8 +2519,8 @@ pub fn benchmark_multicurve_portfolio_dag_incremental_risk_ordered(
     let id = "r8r10_05_multicurve_portfolio_dag_incremental_risk";
     let desc = "MultiCurvePortfolioDag localized single-currency quote ticks: full scratch re-bootstrap + re-valuation vs bit-canonical incremental dirty-group + Rayon dirty-trade DAG";
     let tol = 0.0;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -2591,17 +2565,13 @@ pub fn benchmark_multicurve_portfolio_dag_incremental_risk_ordered(
         .evaluate_portfolio(&trades, &base_snap)
         .expect("initial warm DAG prime succeeds");
 
-    let last_base = RefCell::new(DagTickTrace::default());
-    let last_sota = RefCell::new(DagTickTrace::default());
+    let mut base = DagTickTrace::default();
+    let mut sota = DagTickTrace::default();
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -2623,7 +2593,7 @@ pub fn benchmark_multicurve_portfolio_dag_incremental_risk_ordered(
                 trace.recomputed_trades.push(res.last_trades_recomputed);
             }
             let summary = trace.summary();
-            *last_base.borrow_mut() = trace;
+            base = trace;
             summary
         },
         || {
@@ -2644,13 +2614,11 @@ pub fn benchmark_multicurve_portfolio_dag_incremental_risk_ordered(
                 trace.recomputed_trades.push(res.last_trades_recomputed);
             }
             let summary = trace.summary();
-            *last_sota.borrow_mut() = trace;
+            sota = trace;
             summary
         },
     );
 
-    let base = last_base.into_inner();
-    let sota = last_sota.into_inner();
     assert_eq!(base.npvs.len(), ticks.len());
     assert_eq!(sota.npvs.len(), ticks.len());
 

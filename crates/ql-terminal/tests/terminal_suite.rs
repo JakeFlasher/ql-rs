@@ -78,6 +78,10 @@ fn assert_public_frame(frame: &ql_terminal::WorkstationFrameData, dashboard: &st
         );
     }
     assert!(frame.total_npv.is_finite());
+    assert_eq!(
+        frame.tab_live_metric(TabId::Xva),
+        Some(frame.cva - frame.dva + frame.fva + frame.mva)
+    );
     assert!(frame.eval_micros.is_finite());
     for tab in TabId::ALL {
         let value = frame
@@ -206,6 +210,71 @@ fn public_market_mutation_invalidates_cached_snapshot() {
         second.inflation_par_delta_sum.to_bits(),
         third.inflation_par_delta_sum.to_bits()
     );
+}
+
+#[test]
+fn cached_scenario_reports_replaced_inputs_only_on_the_affected_frame() {
+    let mut desk = DeskWorkstation::new();
+    desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+    let original = desk.step_tick();
+    let vol = desk.base_market.eq_vol;
+    desk.base_market.eq_vol = f64::NAN;
+    let adjusted = desk.step_tick();
+    desk.base_market.eq_vol = vol;
+    let restored = desk.step_tick();
+    assert_eq!(original.total_npv, adjusted.total_npv);
+    for (frame, warning) in [(&original, false), (&adjusted, true), (&restored, false)] {
+        let rendered = desk.render_dashboard(frame, false);
+        assert_eq!(rendered.contains("Market inputs adjusted"), warning);
+    }
+
+    let ref_date = desk.base_market.ref_date;
+    desk.base_market.ref_date.0 = i32::MAX;
+    let adjusted = desk.step_tick();
+    assert_eq!(adjusted.total_npv, original.total_npv);
+    assert_eq!(adjusted.portfolio_warning, Some("Market inputs adjusted"));
+    desk.base_market.ref_date = ref_date;
+
+    // At vanishing volatility the convertible's lattice fails even on default curves.
+    desk.base_market.eq_vol = 1e-4;
+    let stale = desk.step_tick();
+    assert!(
+        !stale
+            .blotter_rows
+            .iter()
+            .any(|(name, _, _)| name == "CONV-TF-BOND-3Y")
+    );
+    assert!(
+        desk.render_dashboard(&stale, false)
+            .contains("Prior portfolio marks")
+    );
+    for (name, id) in [
+        ("IRS 5Y PayFix", 0),
+        ("Heston Call 1Y", 3),
+        ("Autocall Note", 5),
+    ] {
+        let row = stale.blotter_rows.iter().find(|row| row.0 == name).unwrap();
+        assert_eq!(row.1, desk.dag.cached_trade_valuation(id).unwrap().npv);
+    }
+}
+
+#[test]
+fn dashboard_omits_unavailable_model_marks_on_stressed_market_inputs() {
+    let mut desk = DeskWorkstation::new();
+    desk.set_scenario(ScenarioKind::CreditWideningPlus100Bp);
+    desk.base_market.heston_params.sigma_v = 5.;
+    desk.base_market.heston_params.kappa = 1e-4;
+    desk.base_market.heston_params.rho = 0.999;
+    desk.base_market.inflation_quotes[0].1 = -0.9;
+    let frame = desk.step_tick();
+    assert!(frame.blotter_rows.iter().all(|(_, v, _)| v.is_finite()));
+    assert!(
+        TabId::ALL
+            .iter()
+            .all(|&tab| frame.tab_live_metric(tab).is_none_or(f64::is_finite))
+    );
+    let dashboard = desk.render_dashboard(&frame, false);
+    assert!(!dashboard.contains("NaN") && !dashboard.contains("inf"));
 }
 
 #[test]

@@ -1902,6 +1902,15 @@ fn trs_and_repo_tape_rollback_on_err_invariance() {
         historical_rate_fixings: &empty_tv,
     };
 
+    for frequency in [Frequency::Once, Frequency::NoFrequency] {
+        assert_eq!(
+            repo_need_hist_px
+                .clone()
+                .with_compounding(Compounding::Compounded(frequency)),
+            Err(DatedBondTrsRepoError::InvalidInput)
+        );
+    }
+
     assert_eq!(
         repo_need_hist_px.price_discounting(&m_repo_ok).unwrap_err(),
         DatedBondTrsRepoError::MissingBondFixing(d(2025, 12, 18))
@@ -1979,7 +1988,7 @@ fn repo_to_maturity_excludes_redemption_from_manufactured_coupons() {
         10_000.0,
         RepoPurchaseCash::FromCollateralAndHaircut {
             haircut: 0.02,
-            historical_start_dirty_price: None,
+            historical_start_dirty_price: Some(100.0),
         },
         BondRepoRate::Fixed(0.035),
         DayCounter::Act360,
@@ -1990,6 +1999,30 @@ fn repo_to_maturity_excludes_redemption_from_manufactured_coupons() {
     // Redemption principal (100 * 10_000 = 1_000_000) must NOT appear in manufactured_coupons_pv!
     assert!(v_gmra.manufactured_coupons_pv < 300_000.0);
     assert!((v_gmra.forward_bond_clean_price - 100.0).abs() < 5.0);
+
+    // At the close of redemption day, both legs and the collateral have settled.
+    let curve = FlatForwardCurve::new(mat, 0.04);
+    let matured = BondRepoMarket {
+        bond_discount_curve: &curve,
+        repo_discount_curve: &curve,
+        ..mkt
+    };
+    for v in [
+        repo_gmra.price_accrual(&matured),
+        repo_gmra.price_discounting(&matured),
+    ] {
+        let v = v.unwrap();
+        assert_eq!(
+            (
+                v.cash_leg_npv,
+                v.security_leg_npv,
+                v.manufactured_coupons_pv
+            ),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(v.forward_bond_dirty_price, 0.0);
+        assert_eq!(v.implied_repo_rate, None);
+    }
 
     let repo_bsb = repo_gmra.with_pass_through_coupons(false);
     let v_bsb = repo_bsb.price_discounting(&mkt).unwrap();

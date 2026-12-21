@@ -29,6 +29,23 @@ fn stage_one_uses_twelve_month_horizon_and_stage_two_lifetime() {
 }
 
 #[test]
+fn marginal_default_mass_cannot_exceed_one_per_scenario() {
+    let mut spec = Ifrs9EclSpec {
+        scenarios: vec![scenario(vec![0.8, 0.8], 1.0, 100.0)],
+        stage: 2,
+        gross_carrying_amount: 100.0,
+        existing_loss_allowance: 0.0,
+    };
+    assert_eq!(try_evaluate_ifrs9_ecl(&spec), Err(Ifrs9EclError::InvalidPd));
+    // Small rounding discrepancies do not change the supplied masses.
+    spec.scenarios[0].pd = vec![0.5, 0.5 + 1e-12];
+    spec.scenarios[0].probability = 0.5;
+    spec.scenarios.push(spec.scenarios[0].clone());
+    let loss = try_evaluate_ifrs9_ecl(&spec).unwrap().expected_credit_loss;
+    assert_eq!(loss, 50.0 + (0.5 + 1e-12) * 100.0);
+}
+
+#[test]
 fn stage_three_uses_net_carrying_amount_for_interest() {
     let spec = Ifrs9EclSpec {
         scenarios: vec![scenario(vec![0.01, 0.01], 0.4, 100.0)],
@@ -74,22 +91,31 @@ fn significant_increase_trigger_supports_relative_or_absolute_thresholds() {
 
 #[test]
 fn rejects_overflowing_discounted_loss_result() {
-    let s = Ifrs9EclSpec {
-        scenarios: vec![Ifrs9EclScenario {
-            probability: 1.0,
-            period_times: vec![1000.0],
-            pd: vec![1.0],
-            lgd: vec![1.0],
-            ead: vec![1.0],
-            discount_factors: None,
-            effective_interest_rate: -0.999,
-        }],
-        stage: 2,
-        gross_carrying_amount: 1.0,
-        existing_loss_allowance: 0.0,
-    };
-    assert_eq!(
-        try_evaluate_ifrs9_ecl(&s),
-        Err(Ifrs9EclError::NonFiniteResult)
-    );
+    use ql_ad::{Real, TapeScope};
+    fn check<T: Real>(rate: T) {
+        let s = Ifrs9EclSpec {
+            scenarios: vec![Ifrs9EclScenario {
+                probability: T::one(),
+                period_times: vec![T::from_f64(1000.0)],
+                pd: vec![T::one()],
+                lgd: vec![T::one()],
+                ead: vec![T::one()],
+                discount_factors: None,
+                effective_interest_rate: rate,
+            }],
+            stage: 2,
+            gross_carrying_amount: T::one(),
+            existing_loss_allowance: T::zero(),
+        };
+        assert_eq!(
+            try_evaluate_ifrs9_ecl(&s),
+            Err(Ifrs9EclError::NonFiniteResult)
+        );
+    }
+    check(-0.999);
+    let _guard = TapeScope::guard();
+    let rate = TapeScope::with_active(|t| t.input(-0.999));
+    let before = TapeScope::with_active(|t| t.len());
+    check(rate);
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
 }

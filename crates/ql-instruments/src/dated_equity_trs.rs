@@ -949,47 +949,51 @@ impl<T: Real> PerpetualFundingSchedule<T> {
         interpolation: PerpetualFundingInterpolation,
         max_t: f64,
     ) -> Result<Self, DatedEquityTrsError> {
-        if times.is_empty()
-            || times.len() != funding_rates.len()
-            || times.len() != interest_rate_diffs.len()
-            || !max_t.is_finite()
-            || max_t <= 0.0
-            || times.iter().any(|t| !t.is_finite() || *t < 0.0)
-            || times.windows(2).any(|w| w[1] <= w[0])
-            || funding_rates.iter().any(|r| !r.all_lanes_finite())
-            || interest_rate_diffs.iter().any(|d| !d.all_lanes_finite())
-        {
-            return Err(DatedEquityTrsError::InvalidTerms);
-        }
-        if matches!(interpolation, PerpetualFundingInterpolation::CubicSpline) && times.len() < 2 {
-            return Err(DatedEquityTrsError::InvalidTerms);
-        }
-        // Flat extrapolation at max knot must have strictly positive funding rate so the infinite
-        // horizon integral/series converges (`discountingperpetualfuturesengine.cpp` line 86).
-        if funding_rates.last().unwrap().val() <= 0.0 {
-            return Err(DatedEquityTrsError::InvalidTerms);
-        }
-        Ok(Self {
+        let schedule = Self {
             times,
             funding_rates,
             interest_rate_diffs,
             interpolation,
             max_t,
-        })
+        };
+        schedule.validate()?;
+        Ok(schedule)
+    }
+
+    fn validate(&self) -> Result<(), DatedEquityTrsError> {
+        let n = self.times.len();
+        // The flat funding tail requires a strictly positive final rate.
+        if n != self.funding_rates.len()
+            || n != self.interest_rate_diffs.len()
+            || !self.max_t.is_finite()
+            || self.max_t <= 0.0
+            || self.times.iter().any(|t| !t.is_finite() || *t < 0.0)
+            || self.times.windows(2).any(|w| w[1] <= w[0])
+            || self
+                .funding_rates
+                .iter()
+                .chain(&self.interest_rate_diffs)
+                .any(|r| !r.all_lanes_finite())
+            || (self.interpolation == PerpetualFundingInterpolation::CubicSpline && n < 2)
+            || self.funding_rates.last().is_none_or(|r| r.val() <= 0.0)
+        {
+            return Err(DatedEquityTrsError::InvalidTerms);
+        }
+        Ok(())
     }
 }
 
-enum CurveEvaluator<T: Real> {
+enum CurveEvaluator<'a, T: Real> {
     Constant(T),
-    BackwardFlat(Vec<f64>, Vec<T>),
+    BackwardFlat(&'a [f64], &'a [T]),
     Linear(LinearInterpolator<T>),
     Cubic(NaturalCubicSpline<T>, f64, f64, T, T),
 }
 
-impl<T: Real> CurveEvaluator<T> {
+impl<'a, T: Real> CurveEvaluator<'a, T> {
     fn build(
-        times: &[f64],
-        values: &[T],
+        times: &'a [f64],
+        values: &'a [T],
         interp: PerpetualFundingInterpolation,
     ) -> Result<Self, DatedEquityTrsError> {
         if times.len() == 1 {
@@ -997,7 +1001,7 @@ impl<T: Real> CurveEvaluator<T> {
         }
         match interp {
             PerpetualFundingInterpolation::PiecewiseConstant => {
-                Ok(Self::BackwardFlat(times.to_vec(), values.to_vec()))
+                Ok(Self::BackwardFlat(times, values))
             }
             PerpetualFundingInterpolation::Linear => Ok(Self::Linear(
                 LinearInterpolator::try_new(times.to_vec(), values.to_vec())
@@ -1022,16 +1026,7 @@ impl<T: Real> CurveEvaluator<T> {
     fn eval_at(&self, t: f64) -> T {
         match self {
             Self::Constant(v) => *v,
-            Self::BackwardFlat(xs, ys) => {
-                if t <= xs[0] {
-                    ys[0]
-                } else if t >= *xs.last().unwrap() {
-                    *ys.last().unwrap()
-                } else {
-                    let idx = xs.partition_point(|&x| x < t);
-                    ys[idx]
-                }
-            }
+            Self::BackwardFlat(xs, ys) => ys[xs.partition_point(|&x| x < t).min(ys.len() - 1)],
             Self::Linear(lin) => lin.eval(T::from_f64(t)),
             Self::Cubic(sp, x_min, x_max, y_min, y_max) => {
                 if t <= *x_min {
@@ -1043,48 +1038,6 @@ impl<T: Real> CurveEvaluator<T> {
                 }
             }
         }
-    }
-}
-
-fn year_fraction_to_date(
-    dc: &DayCounter,
-    ref_date: Date,
-    t: f64,
-) -> Result<Date, DatedEquityTrsError> {
-    if t == 0.0 {
-        return Ok(ref_date);
-    }
-    let shift1 = (t * 365.25).round() as i64;
-    let mut guess = Date::from_days(
-        i32::try_from(i64::from(ref_date.days()) + shift1).map_err(|_| TimeError::OutOfRange)?,
-    );
-    let mut guess_t = dc.year_fraction(ref_date, guess, None, None);
-    let shift2 = ((t - guess_t) * 365.25).round() as i64;
-    guess = Date::from_days(
-        i32::try_from(i64::from(guess.days()) + shift2).map_err(|_| TimeError::OutOfRange)?,
-    );
-    guess_t = dc.year_fraction(ref_date, guess, None, None);
-    if (guess_t - t).abs() <= 500.0 * f64::EPSILON * (1.0 + t.abs()) {
-        return Ok(guess);
-    }
-    let dir: i32 = if t >= guess_t { 1 } else { -1 };
-    let comp_t = t + (dir as f64) * 500.0 * f64::EPSILON;
-    for _ in 0..400 {
-        let next = Date::from_days(guess.days().checked_add(dir).ok_or(TimeError::OutOfRange)?);
-        let next_t = dc.year_fraction(ref_date, next, None, None);
-        if (dir as f64) * (next_t - comp_t) < 0.0 {
-            guess = next;
-            guess_t = next_t;
-        } else {
-            break;
-        }
-    }
-    let next = Date::from_days(guess.days().checked_add(dir).ok_or(TimeError::OutOfRange)?);
-    let next_t = dc.year_fraction(ref_date, next, None, None);
-    if (next_t - comp_t).abs() < (guess_t - comp_t).abs() {
-        Ok(next)
-    } else {
-        Ok(guess)
     }
 }
 
@@ -1104,6 +1057,34 @@ pub struct DatedPerpetualFutures {
     day_counter: DayCounter,
 }
 
+fn funding_discounts<T: Real>(
+    domestic: &dyn YieldTermStructure<T>,
+    foreign: &dyn YieldTermStructure<T>,
+    t: f64,
+) -> Result<(T, T), DatedEquityTrsError> {
+    let dd = domestic.discount_factor(t);
+    let df = foreign.discount_factor(t);
+    if !dd.all_lanes_finite() || !df.all_lanes_finite() || dd.val() <= 0.0 || df.val() <= 0.0 {
+        return Err(DatedEquityTrsError::InvalidValue);
+    }
+    Ok((dd, df))
+}
+
+// Flat funding tail, with carry expressed over one payment interval.
+// The correction form preserves the zero rate sensitivity when diff = carry.
+fn funding_tail<T: Real>(k: T, diff: T, carry: T) -> Result<T, DatedEquityTrsError> {
+    let spread = k - carry;
+    if !spread.all_lanes_finite() || spread.val() <= 0. {
+        return Err(DatedEquityTrsError::InvalidValue);
+    }
+    let correction = carry - diff;
+    Ok(if correction.val().abs() <= spread.val() * 0.5 {
+        T::one() + correction / spread
+    } else {
+        (k - diff) / spread
+    })
+}
+
 impl DatedPerpetualFutures {
     pub fn try_new(
         payoff_type: PerpetualPayoffType,
@@ -1113,9 +1094,7 @@ impl DatedPerpetualFutures {
         day_counter: DayCounter,
     ) -> Result<Self, DatedEquityTrsError> {
         match funding_interval {
-            PerpetualFundingInterval::Continuous => {}
-            PerpetualFundingInterval::Hours(0) => {}
-            PerpetualFundingInterval::Hours(_) => {}
+            PerpetualFundingInterval::Continuous | PerpetualFundingInterval::Hours(_) => {}
             PerpetualFundingInterval::YearFraction(dt) => {
                 if !dt.is_finite() || dt < 0.0 {
                     return Err(DatedEquityTrsError::InvalidTerms);
@@ -1158,30 +1137,29 @@ impl DatedPerpetualFutures {
         &self,
         ref_date: Date,
         max_t: f64,
-    ) -> Result<Option<Vec<f64>>, DatedEquityTrsError> {
+    ) -> Result<Option<(Vec<f64>, f64)>, DatedEquityTrsError> {
         enum StepKind {
-            Continuous,
             FixedDt(f64),
+            Months(f64),
             CalendarPeriod(Period),
             SubDailyHours(u32),
         }
         let kind = match self.funding_interval {
-            PerpetualFundingInterval::Continuous => StepKind::Continuous,
-            PerpetualFundingInterval::Hours(0) => StepKind::Continuous,
+            PerpetualFundingInterval::Continuous
+            | PerpetualFundingInterval::Hours(0)
+            | PerpetualFundingInterval::YearFraction(0.0) => return Ok(None),
             PerpetualFundingInterval::Hours(h) => StepKind::SubDailyHours(h),
-            PerpetualFundingInterval::YearFraction(0.0) => StepKind::Continuous,
             PerpetualFundingInterval::YearFraction(dt) => StepKind::FixedDt(dt),
             PerpetualFundingInterval::Period(p) => match p {
                 Period::Days(0)
                 | Period::Weeks(0)
                 | Period::Months(0)
                 | Period::Years(0)
-                | Period::Frequency(0, _) => StepKind::Continuous,
+                | Period::Frequency(0, _) => return Ok(None),
                 Period::Years(n) => StepKind::FixedDt(n as f64),
-                Period::Months(n) => StepKind::FixedDt((n as f64) / 12.0),
-                Period::Frequency(n, Frequency::Annual) => StepKind::FixedDt(n as f64),
+                Period::Months(n) => StepKind::Months(f64::from(n)),
                 Period::Frequency(n, f) if f.months() > 0 => {
-                    StepKind::FixedDt((n as f64 * f.months() as f64) / 12.0)
+                    StepKind::Months(f64::from(n) * f64::from(f.months()))
                 }
                 Period::Days(_)
                 | Period::Weeks(_)
@@ -1192,12 +1170,9 @@ impl DatedPerpetualFutures {
             },
         };
 
-        if matches!(kind, StepKind::Continuous) {
-            return Ok(None);
-        }
-
         let mut grid = Vec::new();
         let mut t_grid = 0.0;
+        let mut date = ref_date;
         let max_steps = 500_000_usize;
         while t_grid < max_t {
             if grid.len() >= max_steps {
@@ -1205,25 +1180,28 @@ impl DatedPerpetualFutures {
             }
             grid.push(t_grid);
             match kind {
-                StepKind::Continuous => unreachable!(),
-                StepKind::FixedDt(dt) => {
-                    t_grid += dt;
-                }
+                // Roll from the origin. Repeated additions can cross an inclusive funding knot.
+                StepKind::FixedDt(dt) => t_grid = grid.len() as f64 * dt,
+                StepKind::Months(months) => t_grid = grid.len() as f64 * months / 12.,
                 StepKind::CalendarPeriod(p) => {
-                    let d = year_fraction_to_date(&self.day_counter, ref_date, t_grid)?;
-                    // Match QuantLib Calendar::advance(date, fundingFreq) default Following, false.
-                    let next_d =
-                        self.calendar
-                            .try_advance(d, p, BusinessDayConvention::Following, false)?;
-                    let next_t = self.day_counter.year_fraction(ref_date, next_d, None, None);
+                    // Closed dates can share the next funding date's business time.
+                    date = self.calendar.try_advance(
+                        date,
+                        p,
+                        BusinessDayConvention::Following,
+                        false,
+                    )?;
+                    let next_t = self.day_counter.year_fraction(ref_date, date, None, None);
                     if !next_t.is_finite() || next_t <= t_grid {
                         return Err(DatedEquityTrsError::InvalidTerms);
                     }
                     t_grid = next_t;
                 }
                 StepKind::SubDailyHours(h) => {
-                    let d = year_fraction_to_date(&self.day_counter, ref_date, t_grid)?;
-                    let (y, _, _) = d.ymd();
+                    if t_grid != 0.0 {
+                        date = self.day_counter.year_fraction_to_date(ref_date, t_grid)?;
+                    }
+                    let y = date.year();
                     let jan1 = Date::from_ymd(y, 1, 1)?;
                     let next_jan1 = Date::from_ymd(y + 1, 1, 1)?;
                     let days_in_year = self.day_counter.day_count(jan1, next_jan1) as f64;
@@ -1234,7 +1212,15 @@ impl DatedPerpetualFutures {
                 }
             }
         }
-        Ok(Some(grid))
+        // Extrapolate at the mean observed interval. If only time zero was
+        // sampled, the next contractual funding time still determines the step.
+        let last = grid.len() - 1;
+        let tail_step = if last == 0 {
+            t_grid
+        } else {
+            grid[last] / last as f64
+        };
+        Ok(Some((grid, tail_step)))
     }
 
     /// Fair arbitrage-free perpetual futures price (`DiscountingPerpetualFuturesEngine`).
@@ -1321,13 +1307,47 @@ impl DatedPerpetualFutures {
             return Err(DatedEquityTrsError::InvalidTerms);
         }
 
-        let eff_dom: &dyn YieldTermStructure<T> = match self.payoff_type {
-            PerpetualPayoffType::Linear => &domestic_discount,
-            PerpetualPayoffType::Inverse => &foreign_discount,
-        };
-        let eff_for: &dyn YieldTermStructure<T> = match self.payoff_type {
-            PerpetualPayoffType::Linear => &foreign_discount,
-            PerpetualPayoffType::Inverse => &domestic_discount,
+        schedule.validate()?;
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let factor = self.funding_factor(&domestic_discount, &foreign_discount, schedule)?;
+            if !factor.all_lanes_finite() || factor.val() <= 0.0 {
+                return Err(DatedEquityTrsError::InvalidValue);
+            }
+            let sign = match side {
+                BondForwardSide::Long => 1.0,
+                BondForwardSide::Short => -1.0,
+            };
+            let (fair_price, unit_npv) = match self.payoff_type {
+                PerpetualPayoffType::Linear => {
+                    let fair = spot * factor;
+                    (fair, fair - entry_price)
+                }
+                PerpetualPayoffType::Inverse => {
+                    let fair = spot / factor;
+                    (fair, T::one() / entry_price - T::one() / fair)
+                }
+            };
+            let npv = unit_npv * (quantity * sign);
+            if !fair_price.all_lanes_finite() || !npv.all_lanes_finite() {
+                return Err(DatedEquityTrsError::InvalidValue);
+            }
+            Ok(PerpetualFuturesValuation {
+                fair_price,
+                scaling_factor: factor,
+                npv,
+            })
+        })
+    }
+
+    fn funding_factor<T: Real>(
+        &self,
+        domestic: &dyn YieldTermStructure<T>,
+        foreign: &dyn YieldTermStructure<T>,
+        schedule: &PerpetualFundingSchedule<T>,
+    ) -> Result<T, DatedEquityTrsError> {
+        let (eff_dom, eff_for) = match self.payoff_type {
+            PerpetualPayoffType::Linear => (domestic, foreign),
+            PerpetualPayoffType::Inverse => (foreign, domestic),
         };
 
         let k_interp = CurveEvaluator::build(
@@ -1341,132 +1361,59 @@ impl DatedPerpetualFutures {
             schedule.interpolation,
         )?;
 
-        let ref_date = domestic_discount.reference_date();
-        let factor = if let Some(time_grid) = self.build_discrete_grid(ref_date, schedule.max_t)? {
-            let m = time_grid.len();
-            let mut k_grid: Vec<T> = time_grid.iter().map(|&t| k_interp.eval_at(t)).collect();
-            let mut diff_grid: Vec<T> = time_grid.iter().map(|&t| diff_interp.eval_at(t)).collect();
+        let ref_date = domestic.reference_date();
+        let Some((times, tail_step)) = self.build_discrete_grid(ref_date, schedule.max_t)? else {
+            return self.continuous_factor(eff_dom, eff_for, &k_interp, &diff_interp, schedule);
+        };
 
-            let mut df_dom = Vec::with_capacity(m);
-            let mut df_for = Vec::with_capacity(m);
-            for &t in &time_grid {
-                let dd = if t == 0.0 {
-                    T::one()
-                } else {
-                    eff_dom.discount_factor(t)
-                };
-                let df = if t == 0.0 {
-                    T::one()
-                } else {
-                    eff_for.discount_factor(t)
-                };
-                if !dd.all_lanes_finite()
-                    || !df.all_lanes_finite()
-                    || dd.val() <= 0.0
-                    || df.val() <= 0.0
-                {
-                    return Err(DatedEquityTrsError::InvalidValue);
-                }
-                df_dom.push(dd);
-                df_for.push(df);
-            }
-
-            if self.funding_type == PerpetualFundingType::FundingWithCurrentSpot {
-                let mut ratio = T::one();
-                if m >= 2 {
-                    for i in 0..m - 1 {
-                        ratio = (df_for[i + 1] / df_for[i]) / (df_dom[i + 1] / df_dom[i]);
-                        k_grid[i] *= ratio;
-                        diff_grid[i] *= ratio;
-                    }
-                    k_grid[m - 1] *= ratio;
-                    diff_grid[m - 1] *= ratio;
-                } else {
-                    let next_dt = schedule.max_t;
-                    let dd_next = eff_dom.discount_factor(next_dt);
-                    let df_next = eff_for.discount_factor(next_dt);
-                    ratio = df_next / dd_next;
-                    k_grid[0] *= ratio;
-                    diff_grid[0] *= ratio;
-                }
-            }
-
-            let mut prod = T::one();
-            let mut sum = T::zero();
-            for i in 0..m.saturating_sub(1) {
-                let denom = T::one() + k_grid[i];
-                if !denom.all_lanes_finite() || denom.val() <= 0.0 {
-                    return Err(DatedEquityTrsError::InvalidValue);
-                }
-                prod /= denom;
-                sum += prod * (k_grid[i] - diff_grid[i]) * (df_for[i] / df_dom[i]);
-            }
-
-            let i_last = m - 1;
-            let denom_last = T::one() + k_grid[i_last];
-            if !denom_last.all_lanes_finite() || denom_last.val() <= 0.0 {
-                return Err(DatedEquityTrsError::InvalidValue);
-            }
-            prod /= denom_last;
-
-            let t_last = time_grid[i_last];
-            let dom_fwd_last = eff_dom.instantaneous_forward(t_last);
-            let for_fwd_last = eff_for.instantaneous_forward(t_last);
-            let last_term =
-                prod * (k_grid[i_last] - diff_grid[i_last]) * (df_for[i_last] / df_dom[i_last]);
-            let time_step = if m >= 2 {
-                (time_grid[m - 1] - time_grid[0]) / ((m - 1) as f64)
-            } else {
-                schedule.max_t
-            };
-            let tail_ratio =
-                (-(for_fwd_last - dom_fwd_last) * time_step).exp() / (T::one() + k_grid[i_last]);
-            if !tail_ratio.all_lanes_finite() || tail_ratio.val() >= 1.0 {
-                return Err(DatedEquityTrsError::InvalidValue);
-            }
-            sum + last_term / (T::one() - tail_ratio)
+        // Current-spot funding scales each payment by the next interval's FX carry.
+        // Use the contractual interval if no previous carry is available.
+        let current_spot = self.funding_type == PerpetualFundingType::FundingWithCurrentSpot;
+        let mut carry = if current_spot && times.len() == 1 {
+            let (dd, df) = funding_discounts(eff_dom, eff_for, tail_step)?;
+            df / dd
         } else {
-            self.continuous_factor(eff_dom, eff_for, &k_interp, &diff_interp, schedule)?
+            T::one()
         };
-
-        if !factor.all_lanes_finite() || factor.val() <= 0.0 {
-            return Err(DatedEquityTrsError::InvalidValue);
-        }
-        let fair_price = match self.payoff_type {
-            PerpetualPayoffType::Linear => spot * factor,
-            PerpetualPayoffType::Inverse => spot / factor,
-        };
-        let sign = match side {
-            BondForwardSide::Long => 1.0,
-            BondForwardSide::Short => -1.0,
-        };
-        let npv = match self.payoff_type {
-            PerpetualPayoffType::Linear => (fair_price - entry_price) * (quantity * sign),
-            PerpetualPayoffType::Inverse => {
-                (T::one() / entry_price - T::one() / fair_price) * (quantity * sign)
+        let (mut dd, mut df) = (T::one(), T::one());
+        let mut prod = T::one();
+        let mut sum = T::zero();
+        for (i, &t) in times.iter().enumerate() {
+            let next = times
+                .get(i + 1)
+                .map(|&u| funding_discounts(eff_dom, eff_for, u))
+                .transpose()?;
+            let mut k = k_interp.eval_at(t);
+            let mut diff = diff_interp.eval_at(t);
+            if current_spot {
+                if let Some((next_dd, next_df)) = next {
+                    carry = (next_df / df) / (next_dd / dd);
+                }
+                k *= carry;
+                diff *= carry;
             }
-        };
-
-        if ![fair_price, factor, npv]
-            .iter()
-            .all(|v| v.all_lanes_finite())
-        {
-            return Err(DatedEquityTrsError::InvalidValue);
+            let denom = T::one() + k;
+            if !denom.all_lanes_finite() || denom.val() <= 0.0 {
+                return Err(DatedEquityTrsError::InvalidValue);
+            }
+            if let Some(discounts) = next {
+                prod /= denom;
+                sum += prod * (k - diff) * (df / dd);
+                (dd, df) = discounts;
+            } else {
+                let carry = eff_dom.instantaneous_forward(t) - eff_for.instantaneous_forward(t);
+                sum += prod * funding_tail(k, diff, (carry * tail_step).exp_m1())? * (df / dd);
+            }
         }
-
-        Ok(PerpetualFuturesValuation {
-            fair_price,
-            scaling_factor: factor,
-            npv,
-        })
+        Ok(sum)
     }
 
     fn continuous_factor<T: Real>(
         &self,
         eff_dom: &dyn YieldTermStructure<T>,
         eff_for: &dyn YieldTermStructure<T>,
-        k_interp: &CurveEvaluator<T>,
-        diff_interp: &CurveEvaluator<T>,
+        k_interp: &CurveEvaluator<'_, T>,
+        diff_interp: &CurveEvaluator<'_, T>,
         schedule: &PerpetualFundingSchedule<T>,
     ) -> Result<T, DatedEquityTrsError> {
         let max_t = schedule.max_t;
@@ -1524,15 +1471,7 @@ impl DatedPerpetualFutures {
                 let k_int_at_s = cum_k_int + local_k;
                 let k_s = k_interp.eval_at(s);
                 let diff_s = diff_interp.eval_at(s);
-                let dd = eff_dom.discount_factor(s);
-                let df = eff_for.discount_factor(s);
-                if !dd.all_lanes_finite()
-                    || !df.all_lanes_finite()
-                    || dd.val() <= 0.0
-                    || df.val() <= 0.0
-                {
-                    return Err(DatedEquityTrsError::InvalidValue);
-                }
+                let (dd, df) = funding_discounts(eff_dom, eff_for, s)?;
                 let integrand = (k_s - diff_s) * (-k_int_at_s).exp() * (df / dd);
                 integral += integrand * (wi * half);
             }
@@ -1550,20 +1489,9 @@ impl DatedPerpetualFutures {
         let exp_k_last = (-cum_k_int).exp();
         let dom_fwd_last = eff_dom.instantaneous_forward(max_t);
         let for_fwd_last = eff_for.instantaneous_forward(max_t);
-        let denom = k_last + for_fwd_last - dom_fwd_last;
-        if !denom.all_lanes_finite() || denom.val() <= 0.0 {
-            return Err(DatedEquityTrsError::InvalidValue);
-        }
-        let dd_max = eff_dom.discount_factor(max_t);
-        let df_max = eff_for.discount_factor(max_t);
-        if !dd_max.all_lanes_finite()
-            || !df_max.all_lanes_finite()
-            || dd_max.val() <= 0.0
-            || df_max.val() <= 0.0
-        {
-            return Err(DatedEquityTrsError::InvalidValue);
-        }
-        let tail = (k_last - diff_last) * exp_k_last * (df_max / dd_max) / denom;
+        let tail_factor = funding_tail(k_last, diff_last, dom_fwd_last - for_fwd_last)?;
+        let (dd_max, df_max) = funding_discounts(eff_dom, eff_for, max_t)?;
+        let tail = tail_factor * exp_k_last * (df_max / dd_max);
         Ok(integral + tail)
     }
 }

@@ -515,19 +515,8 @@ fn fold_constant(e: &MultiAssetExpr, cfg: &SsaCompiler) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-pub(crate) fn smooth_barrier(x: f64, threshold: f64, half_width: f64) -> f64 {
-    if half_width <= 0.0 {
-        return if x >= threshold { 1.0 } else { 0.0 };
-    }
-    let u = (x - threshold) / half_width;
-    if u <= -1.0 {
-        0.0
-    } else if u >= 1.0 {
-        1.0
-    } else {
-        (0.5 + 15.0 * u / 16.0 - 5.0 * u * u * u / 8.0 + 3.0 * u * u * u * u * u / 16.0)
-            .clamp(0.0, 1.0)
-    }
+pub(crate) fn smooth_barrier<T: Real>(x: T, threshold: T, half_width: f64) -> T {
+    smooth_step_c2_real(x, threshold, half_width, false)
 }
 
 #[inline]
@@ -1174,6 +1163,30 @@ pub fn simd_sum_f64(xs: &[f64]) -> f64 {
     total
 }
 
+pub(crate) fn checked_simd_reduction(
+    values: &[f64],
+    normalize: impl Fn(f64) -> f64,
+) -> Result<f64, ScriptingCompileError> {
+    let total = normalize(simd_sum_f64(values));
+    if total.is_finite() {
+        return Ok(total);
+    }
+    // Keep lane order and shift only enough binary places to fit every term.
+    let scale = values.len().next_power_of_two() as f64;
+    let scaled: Vec<_> = values.iter().map(|x| x / scale).collect();
+    let total = normalize(simd_sum_f64(&scaled)) * scale;
+    if !total.is_finite() {
+        return Err(ScriptingCompileError::NonFinite("SSA reduction"));
+    }
+    Ok(total)
+}
+
+fn slot_totals(rows: &[Vec<f64>]) -> Result<Vec<f64>, ScriptingCompileError> {
+    rows.iter()
+        .map(|g| checked_simd_reduction(g, std::convert::identity))
+        .collect()
+}
+
 /// Outputs and pathwise sensitivities from [`CompiledMultiAssetScript::eval_amc_lsmc_aad`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct AmcLsmcAadResult {
@@ -1277,8 +1290,8 @@ impl CompiledMultiAssetScript {
         )?;
         let (_y, d_slots) =
             self.eval_f64x8_aad_with_adjoints(asset_slices, &adj.bar_continuation)?;
-        let d_slots_total = d_slots.iter().map(|g| simd_sum_f64(g)).collect();
-        let mean_value = simd_sum_f64(&step.values) / (n_paths as f64);
+        let d_slots_total = slot_totals(&d_slots)?;
+        let mean_value = checked_simd_reduction(&step.values, |sum| sum / n_paths as f64)?;
 
         Ok(AmcLsmcAadResult {
             values: step.values,
@@ -1347,7 +1360,7 @@ pub fn eval_bermudan_lsmc_aad(
     steps.reverse();
 
     let values = steps[0].values.clone();
-    let mean_value = simd_sum_f64(&values) / (n_paths as f64);
+    let mean_value = checked_simd_reduction(&values, |sum| sum / n_paths as f64)?;
 
     // Reverse sweep forward in time from date 0 to maturity m - 1.
     let mut bar_v = vec![1.0 / (n_paths as f64); n_paths];
@@ -1372,7 +1385,7 @@ pub fn eval_bermudan_lsmc_aad(
         let (_h, d_slots) = dates[k]
             .script
             .eval_f64x8_aad_with_adjoints(dates[k].slot_slices, &adj.bar_intrinsic)?;
-        d_slots_total_by_date.push(d_slots.iter().map(|g| simd_sum_f64(g)).collect());
+        d_slots_total_by_date.push(slot_totals(&d_slots)?);
         d_slots_by_date.push(d_slots);
         d_basis_phi_by_date.push(adj.bar_basis_phi);
         d_intrinsic_by_date.push(adj.bar_intrinsic);
@@ -1382,7 +1395,7 @@ pub fn eval_bermudan_lsmc_aad(
     let (_h_mat, d_slots_mat) = dates[m - 1]
         .script
         .eval_f64x8_aad_with_adjoints(dates[m - 1].slot_slices, &bar_v)?;
-    d_slots_total_by_date.push(d_slots_mat.iter().map(|g| simd_sum_f64(g)).collect());
+    d_slots_total_by_date.push(slot_totals(&d_slots_mat)?);
     d_slots_by_date.push(d_slots_mat);
     d_intrinsic_by_date.push(bar_v);
 
@@ -1426,7 +1439,7 @@ pub fn eval_amc_lsmc_step_generic<T: Real>(
             }
             let h = exercise_intrinsic[row];
             let y = continuation_realized[row];
-            let w = smooth_step_c2_real(h - fitted, T::zero(), half_width, false);
+            let w = smooth_barrier(h - fitted, T::zero(), half_width);
             let val = w * h + (T::one() - w) * y;
             if !fitted.all_lanes_finite() || !val.all_lanes_finite() {
                 return Err(ScriptDomainError::CompileError(
@@ -1436,114 +1449,5 @@ pub fn eval_amc_lsmc_step_generic<T: Real>(
             values.push(val);
         }
         Ok(values)
-    })
-}
-
-/// Evaluate an [`SsaProgram`] single-path generically over any AD scalar `<T: Real>`
-/// (`f64`, `Dual<N>`, `Dual2<N>`, `TapeVar<f64>`), guarded by [`TapeScope::rollback_on_err`].
-pub(crate) fn eval_ssa_program_generic<T: Real>(
-    ssa: &SsaProgram,
-    num_assets: usize,
-    spot_slots: usize,
-    total_slots: usize,
-    slot_inputs: &[T],
-) -> Result<T, ScriptDomainError> {
-    TapeScope::rollback_on_err(|| {
-        ssa.validate()?;
-        if ssa.num_assets > total_slots
-            || spot_slots > total_slots
-            || slot_inputs.len() < total_slots
-            || slot_inputs[..total_slots]
-                .iter()
-                .any(|x| !x.all_lanes_finite())
-        {
-            return Err(ScriptDomainError::InvalidEvaluationInput(format!(
-                "slot_inputs must contain at least {total_slots} finite elements"
-            )));
-        }
-        let mut regs = vec![T::zero(); ssa.registers];
-        for (pc, op) in ssa.instructions.iter().enumerate() {
-            match *op {
-                SsaOpcode::Const(v) => regs[pc] = T::from_f64(v),
-                SsaOpcode::Asset(i) => regs[pc] = slot_inputs[i],
-                SsaOpcode::Fixing { asset, fixing } => {
-                    let slot = fixing
-                        .checked_mul(num_assets)
-                        .and_then(|offset| offset.checked_add(asset))
-                        .filter(|&i| asset < num_assets && i < spot_slots)
-                        .ok_or_else(|| {
-                            ScriptingCompileError::InvalidPath("fixing slot out of range".into())
-                        })?;
-                    regs[pc] = slot_inputs[slot];
-                }
-                SsaOpcode::Var(_) => regs[pc] = T::zero(),
-                SsaOpcode::Continuation { dst, .. } => regs[dst as usize] = T::zero(),
-                SsaOpcode::Add { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize] + regs[b as usize];
-                }
-                SsaOpcode::Sub { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize] - regs[b as usize];
-                }
-                SsaOpcode::Mul { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize] * regs[b as usize];
-                }
-                SsaOpcode::Div { dst, a, b } => {
-                    let den = regs[b as usize];
-                    if den.val() == 0.0 {
-                        return Err(ScriptDomainError::InvalidEvaluationInput(
-                            "division by zero during generic SSA evaluation".into(),
-                        ));
-                    }
-                    regs[dst as usize] = regs[a as usize] / den;
-                }
-                SsaOpcode::Max { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize].max_val(regs[b as usize]);
-                }
-                SsaOpcode::Min { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize].min_val(regs[b as usize]);
-                }
-                SsaOpcode::SmoothBarrier {
-                    dst,
-                    x,
-                    threshold,
-                    half_width,
-                } => {
-                    regs[dst as usize] = smooth_step_c2_real(
-                        regs[x as usize],
-                        T::from_f64(threshold),
-                        half_width,
-                        false,
-                    );
-                }
-                SsaOpcode::SmoothStep {
-                    dst,
-                    x,
-                    threshold,
-                    half_width,
-                } => {
-                    regs[dst as usize] = smooth_step_c2_real(
-                        regs[x as usize],
-                        regs[threshold as usize],
-                        half_width,
-                        false,
-                    );
-                }
-                SsaOpcode::Exercise {
-                    dst,
-                    intrinsic,
-                    continuation,
-                    half_width,
-                } => {
-                    let iv = regs[intrinsic as usize];
-                    let cv = regs[continuation as usize];
-                    let w = smooth_step_c2_real(iv - cv, T::zero(), half_width, false);
-                    regs[dst as usize] = w * iv + (T::one() - w) * cv;
-                }
-            }
-        }
-        if regs.iter().any(|x| !x.all_lanes_finite()) {
-            return Err(ScriptingCompileError::NonFinite("SSA generic register").into());
-        }
-        Ok(regs[ssa.outputs[0] as usize])
     })
 }

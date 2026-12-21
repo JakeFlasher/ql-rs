@@ -1,34 +1,11 @@
-use super::canvas::BrailleCanvas;
 use super::*;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+pub(super) const SWAP_5Y_ID: usize = 0;
+pub(super) const HESTON_CALL_ID: usize = 3;
+pub(super) const AUTOCALL_ID: usize = 5;
 pub(super) const CONVERTIBLE_TRADE_ID: usize = 6;
-
-/// Allocation-free dependency key for the calibrated curve system.
-///
-/// Curves only depend on the reference date and the six quoted pillars.  In
-/// particular, equity spot/volatility and inflation labels must not be part of
-/// this key: normal-market ticks intentionally drift spot while leaving the
-/// curve inputs unchanged.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct CurveCacheKey {
-    ref_date: i32,
-    ois_quotes: [u64; 3],
-    fwd_quotes: [u64; 3],
-}
-
-impl CurveCacheKey {
-    #[inline]
-    fn from_market(market: &MarketSnapshot) -> Self {
-        let bits = ql_portfolio::canonical_f64_bits;
-        Self {
-            ref_date: market.ref_date.0,
-            ois_quotes: market.ois_quotes.map(bits),
-            fwd_quotes: market.fwd_quotes.map(bits),
-        }
-    }
-}
 
 /// Allocation-free dependency key for the exposure cube.
 ///
@@ -110,23 +87,46 @@ fn finite_clamp(v: f64, lo: f64, hi: f64, default: f64) -> f64 {
     }
 }
 
-fn sanitize_market_snapshot(s: &mut MarketSnapshot) {
-    for (q, &def) in s.ois_quotes.iter_mut().zip(&DEFAULT_OIS_QUOTES) {
-        *q = finite_clamp(*q, -0.04, 0.50, def);
+fn default_reference_date() -> Date {
+    Date::from_ymd(2024, 1, 1).expect("valid workstation date")
+}
+
+fn sanitize_market_snapshot(s: &mut MarketSnapshot) -> bool {
+    // All maturities through the book's longest swap must be representable.
+    let mut adjusted = s.ref_date > Date::MAX.add_months(-20 * 12, false);
+    if adjusted {
+        s.ref_date = default_reference_date();
     }
-    for (q, &def) in s.fwd_quotes.iter_mut().zip(&DEFAULT_FWD_QUOTES) {
-        *q = finite_clamp(*q, -0.04, 0.50, def);
+    let mut sanitize = |value: &mut f64, lo, hi, default| {
+        let next = finite_clamp(*value, lo, hi, default);
+        adjusted |= next != *value;
+        *value = next;
+    };
+    for (q, def) in s.ois_quotes.iter_mut().zip(DEFAULT_OIS_QUOTES) {
+        sanitize(q, -0.04, 0.50, def);
+    }
+    for (q, def) in s.fwd_quotes.iter_mut().zip(DEFAULT_FWD_QUOTES) {
+        sanitize(q, -0.04, 0.50, def);
     }
     for (_, z) in &mut s.inflation_quotes {
-        *z = finite_clamp(*z, -0.90, 5.0, 0.023);
+        sanitize(z, -0.90, 5.0, 0.023);
     }
-    s.eq_spot = finite_clamp(s.eq_spot, 1e-4, 1e6, 100.0);
-    s.eq_vol = finite_clamp(s.eq_vol, 1e-4, 5.0, 0.2);
-    s.heston_params.v0 = finite_clamp(s.heston_params.v0, 1e-6, 4.0, 0.04);
-    s.heston_params.kappa = finite_clamp(s.heston_params.kappa, 1e-4, 50.0, 1.5);
-    s.heston_params.theta = finite_clamp(s.heston_params.theta, 1e-6, 4.0, 0.04);
-    s.heston_params.sigma_v = finite_clamp(s.heston_params.sigma_v, 1e-4, 5.0, 0.3);
-    s.heston_params.rho = finite_clamp(s.heston_params.rho, -0.999, 0.999, -0.7);
+    sanitize(&mut s.eq_spot, 1e-4, 1e6, 100.0);
+    sanitize(&mut s.eq_vol, 1e-4, 5.0, 0.2);
+    sanitize(&mut s.heston_params.v0, 1e-6, 4.0, 0.04);
+    sanitize(&mut s.heston_params.kappa, 1e-4, 50.0, 1.5);
+    sanitize(&mut s.heston_params.theta, 1e-6, 4.0, 0.04);
+    sanitize(&mut s.heston_params.sigma_v, 1e-4, 5.0, 0.3);
+    sanitize(&mut s.heston_params.rho, -0.999, 0.999, -0.7);
+    adjusted
+}
+
+fn with_default_curves(market: &MarketSnapshot) -> MarketSnapshot {
+    MarketSnapshot {
+        ois_quotes: DEFAULT_OIS_QUOTES,
+        fwd_quotes: DEFAULT_FWD_QUOTES,
+        ..market.clone()
+    }
 }
 
 fn scenario_inflation_quote_bump(market: &MarketSnapshot, scenario: ScenarioKind) -> f64 {
@@ -165,20 +165,12 @@ impl InflationCacheKey {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct MarketCacheEntry {
-    pub(super) scenario: ScenarioKind,
-    pub(super) tick_key: usize,
-    pub(super) base_market: MarketSnapshot,
-    pub(super) market: MarketSnapshot,
-}
-
-#[derive(Clone)]
-pub(super) struct ChartCacheEntry {
-    pub(super) scenario: ScenarioKind,
-    pub(super) mode: ChartMode,
-    pub(super) market: MarketSnapshot,
-    pub(super) canvas: BrailleCanvas,
+struct MarketCacheEntry {
+    scenario: ScenarioKind,
+    tick_key: usize,
+    base_market: MarketSnapshot,
+    market: MarketSnapshot,
+    adjusted: bool,
 }
 
 pub struct DeskWorkstation {
@@ -194,14 +186,12 @@ pub struct DeskWorkstation {
     /// a small deterministic cache rather than rebuilding/cloning it for
     /// every telemetry helper.
     market_cache: RefCell<Option<MarketCacheEntry>>,
-    curve_cache: RefCell<Option<(CurveCacheKey, Arc<ql_curves::CalibratedCurveSystem>)>>,
     credit_metrics_cache: RefCell<Option<(CreditCacheKey, CreditMetricsCacheValue)>>,
     inflation_metrics_cache: RefCell<Option<(InflationCacheKey, InflationMetricsCacheValue)>>,
     inflation_cache: RefCell<Option<(InflationCacheKey, InflationCacheValue)>>,
     exposure_cache: RefCell<Option<(ExposureCacheKey, Arc<ql_xva::NpvCube<f64>>)>>,
     xva_metrics_cache: RefCell<Option<(XvaCacheKey, XvaMetricsCacheValue)>>,
     mva_cache: RefCell<Option<(ExposureCacheKey, f64)>>,
-    pub(super) chart_cache: RefCell<Vec<ChartCacheEntry>>,
     /// Completed telemetry frames keyed by immutable scenario/market state.
     /// A small vector keeps iteration deterministic and avoids hash overhead.
     pub(super) scenario_frame_cache: Vec<WorkstationFrameData>,
@@ -233,11 +223,10 @@ impl DeskWorkstation {
     }
 
     pub fn new() -> Self {
-        let ref_date = Date::from_ymd(2024, 1, 1).expect("valid workstation date");
         let market = MarketSnapshot {
-            ref_date,
-            ois_quotes: [0.02, 0.021, 0.022],
-            fwd_quotes: [0.025, 0.026, 0.027],
+            ref_date: default_reference_date(),
+            ois_quotes: DEFAULT_OIS_QUOTES,
+            fwd_quotes: DEFAULT_FWD_QUOTES,
             inflation_quotes: vec![("CPI".to_string(), 0.023)],
             heston_params: HestonParams {
                 v0: 0.04,
@@ -261,7 +250,7 @@ impl DeskWorkstation {
             ));
         let trades = vec![
             PortfolioTrade::IrsSwap {
-                id: 0,
+                id: SWAP_5Y_ID,
                 notional: 1_000_000.0,
                 fixed_rate: 0.02,
                 maturity_years: 5,
@@ -279,7 +268,7 @@ impl DeskWorkstation {
                 maturity_years: 20,
             },
             PortfolioTrade::HestonEuropeanOption {
-                id: 3,
+                id: HESTON_CALL_ID,
                 strike: 100.0,
                 expiry: 1.0,
                 is_call: true,
@@ -293,7 +282,7 @@ impl DeskWorkstation {
                 notional: 1.0,
             },
             PortfolioTrade::ScriptedNote {
-                id: 5,
+                id: AUTOCALL_ID,
                 program,
                 expiry: 1.0,
             },
@@ -321,14 +310,12 @@ impl DeskWorkstation {
             last_summary: summary,
             tick: 0,
             market_cache: RefCell::new(None),
-            curve_cache: RefCell::new(None),
             credit_metrics_cache: RefCell::new(None),
             inflation_metrics_cache: RefCell::new(None),
             inflation_cache: RefCell::new(None),
             exposure_cache: RefCell::new(None),
             xva_metrics_cache: RefCell::new(None),
             mva_cache: RefCell::new(None),
-            chart_cache: RefCell::new(Vec::new()),
             scenario_frame_cache: Vec::new(),
             convertible_desk_snapshot: None,
             convertible_cross_factor_stress_snapshot: None,
@@ -351,28 +338,28 @@ impl DeskWorkstation {
     pub(super) fn evaluate_scenario_portfolio(
         &mut self,
         market: &MarketSnapshot,
-    ) -> PortfolioRiskSummary {
+    ) -> (PortfolioRiskSummary, Option<&'static str>) {
         let bump = self.scenario_credit_bump();
-        let mut try_eval = |m: &MarketSnapshot| {
-            if bump == 0.0 {
-                self.dag.try_evaluate_portfolio(&self.trades, m)
-            } else {
-                let mut trades = self.trades.clone();
-                for trade in &mut trades {
-                    if let PortfolioTrade::ConvertibleBond { credit_spread, .. } = trade {
-                        *credit_spread += bump;
-                    }
+        let mut bumped;
+        let trades = if bump == 0.0 {
+            &self.trades
+        } else {
+            bumped = self.trades.clone();
+            for trade in &mut bumped {
+                if let PortfolioTrade::ConvertibleBond { credit_spread, .. } = trade {
+                    *credit_spread += bump;
                 }
-                self.dag.try_evaluate_portfolio(&trades, m)
             }
+            &bumped
         };
-        if let Ok(summary) = try_eval(market) {
-            return summary;
+        let mut evaluate = |m: &MarketSnapshot| self.dag.try_evaluate_portfolio_typed(trades, m);
+        if let Ok(summary) = evaluate(market) {
+            (summary, None)
+        } else if let Ok(summary) = evaluate(&with_default_curves(market)) {
+            (summary, Some("Default portfolio curves"))
+        } else {
+            (self.last_summary.clone(), Some("Prior portfolio marks"))
         }
-        let mut fallback = market.clone();
-        fallback.ois_quotes = DEFAULT_OIS_QUOTES;
-        fallback.fwd_quotes = DEFAULT_FWD_QUOTES;
-        try_eval(&fallback).unwrap_or_else(|_| self.last_summary.clone())
     }
 
     fn clear_derived_convertible_proposals(&mut self) {
@@ -849,6 +836,10 @@ impl DeskWorkstation {
         }
     }
     pub(super) fn scenario_market(&self) -> MarketSnapshot {
+        self.scenario_market_with_status().0
+    }
+
+    pub(super) fn scenario_market_with_status(&self) -> (MarketSnapshot, bool) {
         // Normal deliberately follows the tiny intraday spot drift; stressed
         // scenarios are invariant across ticks and therefore use a constant
         // key.  The cache is interior-mutable because most pricing helpers are
@@ -863,10 +854,10 @@ impl DeskWorkstation {
             && entry.tick_key == tick_key
             && ql_portfolio::same_market_snapshot(&entry.base_market, &self.base_market)
         {
-            return entry.market.clone();
+            return (entry.market.clone(), entry.adjusted);
         }
         let mut s = self.base_market.clone();
-        sanitize_market_snapshot(&mut s);
+        let mut adjusted = sanitize_market_snapshot(&mut s);
         match self.scenario {
             ScenarioKind::Normal => s.eq_spot += self.tick as f64 * 0.0001,
             ScenarioKind::RatesPlus50Bp => {
@@ -885,14 +876,15 @@ impl DeskWorkstation {
                 }
             }
         }
-        sanitize_market_snapshot(&mut s);
+        adjusted |= sanitize_market_snapshot(&mut s);
         *self.market_cache.borrow_mut() = Some(MarketCacheEntry {
             scenario: self.scenario,
             tick_key,
             base_market: self.base_market.clone(),
             market: s.clone(),
+            adjusted,
         });
-        s
+        (s, adjusted)
     }
     pub(super) fn credit_metrics(
         &self,
@@ -1059,13 +1051,12 @@ impl DeskWorkstation {
         &self,
         market: &MarketSnapshot,
     ) -> Arc<ql_curves::CalibratedCurveSystem> {
-        let key = CurveCacheKey::from_market(market);
-        get_or_insert_cached(&self.curve_cache, key, || {
-            ql_portfolio::try_build_curve_system(market).unwrap_or_else(|_| {
-                let mut fallback = market.clone();
-                fallback.ois_quotes = DEFAULT_OIS_QUOTES;
-                fallback.fwd_quotes = DEFAULT_FWD_QUOTES;
-                ql_portfolio::build_curve_system(&fallback)
+        self.dag.cached_curve_system(market).unwrap_or_else(|| {
+            ql_portfolio::try_build_curve_system_typed(market).unwrap_or_else(|_| {
+                let fallback = with_default_curves(market);
+                self.dag
+                    .cached_curve_system(&fallback)
+                    .unwrap_or_else(|| ql_portfolio::build_curve_system(&fallback))
             })
         })
     }
@@ -1080,7 +1071,7 @@ impl DeskWorkstation {
         })
     }
 
-    fn hw1f_exposure_setup(
+    pub(super) fn hw1f_exposure_setup(
         market: &MarketSnapshot,
         sigma: f64,
     ) -> (FlatForwardCurve<f64>, HullWhite1F<f64>, NettingSetSwap) {

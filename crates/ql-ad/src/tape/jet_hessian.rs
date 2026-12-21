@@ -138,13 +138,10 @@ impl ArenaTape<f64> {
         terms: &[(ScaledJetCoeff, [TapeVar<f64>; M])],
         value: f64,
     ) -> TapeVar<f64> {
-        assert!(
-            terms
-                .iter()
-                .flat_map(|(_, xs)| xs)
-                .all(|x| x.idx == CONST_IDX || x.tape_id == self.tape_id),
-            "TapeVar belongs to a different tape"
-        );
+        // Check the whole sum before recording can reuse a discarded slot.
+        for x in terms.iter().flat_map(|(_, xs)| xs) {
+            self.check_parent(x);
+        }
         let mut out = self.constant(value);
         for (c, xs) in terms
             .iter()
@@ -272,12 +269,9 @@ impl ArenaTape<f64> {
             return TapeVar::from_f64(value);
         }
         flush_active_fast(self);
-        assert!(
-            inputs
-                .iter()
-                .all(|x| x.idx == CONST_IDX || x.tape_id == self.tape_id),
-            "TapeVar belongs to a different tape"
-        );
+        for x in inputs {
+            self.check_parent(x);
+        }
         // Keep both placeholder weights finite for reflexive derived equality.
         let uid = NEXT_JET2_UID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |uid| {
@@ -442,9 +436,7 @@ impl ArenaTape<f64> {
     }
     pub fn try_gradient_from(&self, output: TapeVar<f64>) -> Option<AdjointResult> {
         flush_active_fast(self);
-        if output.idx != CONST_IDX
-            && (output.tape_id != self.tape_id || (output.idx as usize) >= self.ops.len())
-        {
+        if !self.contains_var(&output) {
             return None;
         }
         let tagged = self.ops.iter().any(|op| op.jet_uid().is_some());
@@ -533,14 +525,12 @@ impl ArenaTape<f64> {
     ) -> (f64, Vec<f64>, Vec<Vec<f64>>) {
         flush_active_fast(self);
         assert!(
-            out.idx == CONST_IDX
-                || (out.tape_id == self.tape_id && (out.idx as usize) < self.ops.len()),
+            self.contains_var(out),
             "TapeVar output belongs to a different tape or out-of-bounds index"
         );
         for var in vars {
             assert!(
-                var.idx == CONST_IDX
-                    || (var.tape_id == self.tape_id && (var.idx as usize) < self.ops.len()),
+                self.contains_var(var),
                 "TapeVar variable belongs to a different tape or out-of-bounds index"
             );
         }
@@ -680,13 +670,19 @@ impl ArenaTape<f64> {
             })
             .collect();
         let mut hessian = vec![vec![0.0; vars.len()]; vars.len()];
-        let mut dot = vec![WideVal::default(); len];
-        let mut dbar = vec![WideVal::default(); len];
+        let keep = vars
+            .iter()
+            .filter(|x| x.idx != CONST_IDX)
+            .map(|x| x.idx as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let mut dot = Vec::with_capacity(len);
+        let mut dbar = Vec::with_capacity(len);
         for (col, var) in vars.iter().enumerate() {
             if var.idx == CONST_IDX {
                 continue;
             }
-            dot.fill(WideVal::default());
+            dot.resize_with(len, WideVal::default);
             dot[var.idx as usize] = WideVal::from_f64(1.0);
             for (k, op) in self.ops.iter().enumerate() {
                 if let Some(node) = op.jet_uid().and_then(|uid| nodes.get(&uid)) {
@@ -703,8 +699,13 @@ impl ArenaTape<f64> {
                     }
                 }
             }
-            dbar.fill(WideVal::default());
+            dbar.clear();
+            dbar.resize_with(len, WideVal::default);
             for (k, op) in self.ops.iter().enumerate().rev() {
+                // Both sweeps use only earlier parents. Release spilled limbs
+                // as we pass them, keeping the requested adjoints for readout.
+                dot.truncate(k);
+                dbar.truncate((k + 1).max(keep));
                 if bar[k].is_zero() && dbar[k].is_zero() {
                     continue;
                 }

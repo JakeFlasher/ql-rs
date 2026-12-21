@@ -121,40 +121,58 @@ fn killed<T: Real>(x: T, h: T, m: T, sd: T) -> Result<T, FxVvBarrierError> {
     }
 }
 
+pub(super) fn touched<T: Real>(s: T, h: T, up: bool) -> bool {
+    if up {
+        s.val() >= h.val()
+    } else {
+        s.val() <= h.val()
+    }
+}
+
 #[derive(Clone, Copy)]
-struct FlatOut<T: Real> {
-    dd: T,
-    df: T,
-    t: f64,
-    k: T,
-    h: T,
-    up: bool,
-    call: bool,
+pub(super) struct FlatOut<T: Real> {
+    pub(super) dd: T,
+    pub(super) df: T,
+    pub(super) t: T,
+    pub(super) k: T,
+    pub(super) h: T,
+    pub(super) up: bool,
+    pub(super) call: bool,
 }
 impl<T: Real> FlatOut<T> {
-    fn touched(self, s: T) -> bool {
-        if self.up {
-            s.val() >= self.h.val()
-        } else {
-            s.val() <= self.h.val()
-        }
+    pub(super) fn unreachable(self) -> bool {
+        self.call == self.up && touched(self.k, self.h, self.up)
     }
-    fn price_and_survival(self, s: T, vol: T) -> Result<(T, T), FxVvBarrierError> {
-        if self.touched(s) {
+    pub(super) fn price_and_survival(self, s: T, vol: T) -> Result<(T, T), FxVvBarrierError> {
+        if touched(s, self.h, self.up) {
             return Ok((T::zero(), T::zero()));
         }
         let eta = if self.up { 1. } else { -1. };
         let ph = if self.call { 1. } else { -1. };
         let sd = vol * self.t.sqrt();
+        if !sd.all_lanes_finite() || sd.val() <= 0. {
+            return Err(FxVvBarrierError::Numerical);
+        }
         let var = sd * sd;
         let drift = log_ratio(self.df, self.dd);
         let h = log_ratio(self.h, s) * eta;
-        let k = log_ratio(self.k, s) * eta;
         let m = (drift - var * 0.5) * eta;
         let survival = killed(h, h, m, sd)?;
-        if self.call == self.up && k.val() >= h.val() {
+        if self.unreachable() {
             return Ok((T::zero(), survival));
         }
+        let m1 = m + var * eta;
+        let stock = s * self.df;
+        let bond = self.k * self.dd;
+        if self.k.val() == 0. {
+            let price = if self.call {
+                stock * killed(h, h, m1, sd)? - bond * survival
+            } else {
+                T::zero()
+            };
+            return Ok((finite(price)?, survival));
+        }
+        let k = log_ratio(self.k, s) * eta;
         let mass = |mu: T, at_h: T| -> Result<T, FxVvBarrierError> {
             if self.call == self.up {
                 Ok(at_h - killed(k, h, mu, sd)?)
@@ -164,9 +182,26 @@ impl<T: Real> FlatOut<T> {
                 killed(k, h, mu, sd)
             }
         };
-        let m1 = m + var * eta;
-        let stock = s * self.df;
-        let bond = self.k * self.dd;
+        if self.call == self.up {
+            // Near the wall the payout is cubic in the gap. Integrate the
+            // payoff and bridge survival directly to avoid subtracting CDFs.
+            let gap = log_ratio(self.h, self.k) * eta;
+            let width = gap / sd;
+            // A narrow panel and a bridge exponent at most two keep the rule smooth.
+            if gap.val() <= 0.125 && width.val() <= 0.125 && h.val() * width.val() <= sd.val() {
+                let (mu, scale) = if self.call { (m1, stock) } else { (m, bond) };
+                let start = (k - mu) / sd;
+                let rate = h / sd * width * 2.;
+                let integrand = |x: T| {
+                    let payoff = -(-gap * x).exp_m1();
+                    let live = -(-rate * (T::one() - x)).exp_m1();
+                    Ok([(start + width * x).norm_pdf() * payoff * live, T::zero()])
+                };
+                let integral = crate::fx_double_barrier::gauss(&integrand, T::zero(), T::one())
+                    .map_err(|_| FxVvBarrierError::Numerical)?;
+                return Ok((finite(scale * width * integral[0])?, survival));
+            }
+        }
         let p0 = mass(m, survival)?;
         let p1 = mass(m1, killed(h, h, m1, sd)?)?;
         let pv = finite((stock.mul_add(p1, -bond * p0)) * ph)?;
@@ -177,6 +212,119 @@ impl<T: Real> FlatOut<T> {
             return Ok((T::zero(), survival));
         }
         Ok((pv, survival))
+    }
+
+    // Condition on log spot at the end of monitoring. Orient the log return
+    // towards the barrier so surviving endpoints have normal coordinate z < wall.
+    pub(super) fn window_price(
+        self,
+        s: T,
+        vol: T,
+        start: T,
+        end: T,
+    ) -> Result<T, FxVvBarrierError> {
+        let eta = if self.up { 1. } else { -1. };
+        let sd = vol * end.sqrt();
+        let carry = log_ratio(self.df, self.dd);
+        let half_var = sd * sd * 0.5;
+        let h = log_ratio(self.h, s) * eta / sd;
+        let wall = h - (carry * (end / self.t) - half_var) * eta / sd;
+        let rem = self.t - end;
+        let fraction = start / end;
+        let duration = (end - start) / end;
+        let bridge_sd = if start.val() > 0. && start.val() < end.val() {
+            (fraction * duration).sqrt()
+        } else {
+            T::zero()
+        };
+        let survival = |z: T| {
+            let gap = wall - z;
+            if start.val() == end.val() {
+                T::one()
+            } else if start.val() == 0. {
+                -(-h * gap * 2.).exp_m1()
+            } else {
+                // Integrate the reflection principle over the conditional
+                // Gaussian at window start, in units of end-time deviation.
+                let x = fraction * gap;
+                killed(x, x, -h * duration, bridge_sd).unwrap_or_else(|_| T::from_f64(f64::NAN))
+            }
+        };
+
+        // Split at the forward strike and resolve narrow layers as the
+        // remaining maturity or monitoring duration approaches zero.
+        if !wall.val().is_finite() {
+            return Err(FxVvBarrierError::Numerical);
+        }
+        let shift = sd * eta;
+        let lower = shift.val().min(0.) - 39.;
+        if wall.val() <= lower {
+            return Ok(T::zero());
+        }
+        let upper = wall.min_val(T::from_f64(shift.val().max(0.) + 39.));
+        let mut cuts = vec![T::from_f64(lower), upper];
+        let mut add = |z: T| {
+            if z.val() > lower && z.val() < upper.val() {
+                cuts.push(z);
+            }
+        };
+        if self.k.val() > 0. {
+            let strike = (log_ratio(self.k, s) - carry + half_var) * eta / sd;
+            if rem.val() > 0. {
+                let width = (rem.val() / end.val()).sqrt() * 8.;
+                for shift in [-width, 0., width] {
+                    add(T::from_f64(strike.val() + shift));
+                }
+            } else {
+                // The payoff kink must move for second derivatives.
+                add(strike);
+            }
+        }
+        add(T::zero());
+        add(T::from_f64(shift.val()));
+        if bridge_sd.val() > 0. {
+            add(T::from_f64(
+                wall.val() - bridge_sd.val() / fraction.val() * 8.,
+            ));
+        }
+        cuts.sort_by(|a, b| a.val().total_cmp(&b.val()));
+        cuts.dedup_by(|a, b| a.val() == b.val());
+        let stock = s * self.df;
+        let bond = self.k * self.dd;
+        let tol = stock.val().max(bond.val()) * 1e-14;
+        let mut pv = T::zero();
+        for pair in cuts.windows(2) {
+            let width = pair[1] - pair[0];
+            let integral = ql_math::gauss_kronrod_integrate_report_with_relative_tol(
+                |x| {
+                    let z = pair[0] + width * x;
+                    // Shift the normal density towards the stock when the
+                    // conditional forward grows. Both exponentials stay bounded.
+                    let tilt = shift * z - half_var;
+                    let value = if tilt.val() > 0. {
+                        black76_price(
+                            stock,
+                            bond * (-tilt).exp(),
+                            vol,
+                            rem,
+                            (z - shift).norm_pdf(),
+                            self.call,
+                        )
+                    } else {
+                        black76_price(stock * tilt.exp(), bond, vol, rem, z.norm_pdf(), self.call)
+                    };
+                    survival(z) * value * width
+                },
+                0.,
+                1.,
+                tol,
+                1e-12,
+                4095,
+            )
+            .map_err(|_| FxVvBarrierError::Numerical)?;
+            pv += integral.value;
+        }
+        finite(pv)
     }
 }
 
@@ -206,14 +354,14 @@ pub fn price_fx_vv_barrier<T: Real>(
         let flat = FlatOut {
             dd,
             df,
-            t,
+            t: T::from_f64(t),
             k: o.strike,
             h: o.barrier,
             up,
             call,
         };
         let (smile, target) = vv_parity_target(a, o.strike, o.side, o.external_vanilla)?;
-        let state = if flat.touched(s) {
+        let state = if touched(s, o.barrier, up) {
             FxBarrierState::AtOrBeyond
         } else if o.already_touched {
             FxBarrierState::PreviouslyHit
@@ -245,8 +393,7 @@ pub fn price_fx_vv_barrier<T: Real>(
         let d0 = (pr(s + ds, v)? - pr(s - ds, v)?) / (ds * 2.);
         let d1 = (pr(s + ds, v + bump)? - pr(s - ds, v + bump)?) / (ds * 2.);
         let greeks = [gv, (d1 - d0) / bump, gg];
-        let unreachable = (up && call && o.strike.val() >= o.barrier.val())
-            || (!up && !call && o.strike.val() <= o.barrier.val());
+        let unreachable = flat.unreachable();
         let (weights, costs, adjust) = vv_pillar_hedge(a, greeks, unreachable)?;
         let raw = finite(surv.mul_add(adjust + (target - smile), base))?;
         let (out, bound) = if unreachable {

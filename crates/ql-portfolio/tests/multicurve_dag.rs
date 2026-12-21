@@ -810,6 +810,111 @@ fn full_portfolio_delta_and_hessian_match_central_finite_differences() {
 }
 
 #[test]
+fn short_dsl_discount_horizons_use_the_first_zero_rate_and_its_risk() {
+    let market = build_two_currency_snapshot();
+    let price = |h| {
+        let mut note = build_full_portfolio(market.ref_date).remove(6);
+        if let MultiCurveTrade::SavineDslNote {
+            horizon_override, ..
+        } = &mut note
+        {
+            *horizon_override = Some(h);
+        }
+        MultiCurvePortfolioDag::new()
+            .evaluate_with_quote_hessian(&[note], &market)
+            .unwrap()
+    };
+    let expected = price(0.01);
+    for h in [1e-16, 1e-308] {
+        let short = price(h);
+        assert_eq!(short.total_npv, expected.total_npv);
+        assert_eq!(short.quote_deltas, expected.quote_deltas);
+        assert_eq!(short.quote_hessian, expected.quote_hessian);
+    }
+}
+
+#[test]
+fn fx_settlement_today_has_no_rate_exposure() {
+    let market = build_two_currency_snapshot();
+    let mut forward = build_full_portfolio(market.ref_date).remove(4);
+    if let MultiCurveTrade::FxForward {
+        maturity_date,
+        curve_dc,
+        ..
+    } = &mut forward
+    {
+        *maturity_date = market.ref_date;
+        *curve_dc = DayCounter::Act360IncludeLast;
+    }
+    let value = MultiCurvePortfolioDag::new()
+        .evaluate_portfolio(&[forward], &market)
+        .unwrap();
+    assert!((value.total_npv - 1.25 * (market.fx_spots[0] - 1.1)).abs() < 1e-14);
+    assert!(
+        value.quote_deltas[..market.risk_factor_layout().total_curve_quotes]
+            .iter()
+            .all(|&x| x == 0.)
+    );
+}
+
+#[test]
+fn malformed_risk_indices_and_path_sizes_fail_before_valuation() {
+    let base = build_two_currency_snapshot();
+    let mut trades = build_full_portfolio(base.ref_date);
+    let mut dag = MultiCurvePortfolioDag::new();
+    dag.evaluate_portfolio(&trades[..1], &base).unwrap();
+    if let MultiCurveTrade::CcLgmFxOption { fx_vol_idx, .. } = &mut trades[5] {
+        *fx_vol_idx = usize::MAX;
+    }
+    if let MultiCurveTrade::SavineDslNote { compiled, .. } = &mut trades[6] {
+        compiled.num_assets = usize::MAX;
+    }
+    for (i, id) in [(5, 6), (6, 7)] {
+        let err = dag.evaluate_portfolio(&trades[i..=6], &base).unwrap_err();
+        assert!(
+            matches!(err, MultiCurvePortfolioError::InvalidTrade { trade_id, .. } if trade_id == id)
+        );
+        assert_eq!(dag.cached_trade_count(), 1);
+        assert!(dag.cached_trade_valuation(1).is_some());
+    }
+}
+
+#[test]
+fn cache_tracks_reordered_contracts_and_only_their_market_dependencies() {
+    let mut market = build_two_currency_snapshot();
+    let mut trades = build_full_portfolio(market.ref_date);
+    let mut dag = MultiCurvePortfolioDag::new();
+    // Unused fixing slots can contain missing data. Their NaN payload is immaterial.
+    if let MultiCurveTrade::SavineDslNote { compiled, .. } = &mut trades[6] {
+        compiled.historical = HistoricalFixings::new(vec![vec![f64::NAN]]);
+    }
+    dag.evaluate_portfolio(&trades, &market).unwrap();
+    trades.reverse();
+    if let MultiCurveTrade::SavineDslNote { compiled, .. } = &mut trades[1] {
+        compiled.historical.values[0][0] = -f64::NAN;
+    }
+    for expected in [0, 1, 2] {
+        if expected == 1 {
+            market.ir_lgm_reversions[1] += 0.01;
+        } else if expected == 2 {
+            if let MultiCurveTrade::SavineDslNote { compiled, .. } = &mut trades[1] {
+                compiled.half_width += 1.0;
+            }
+            if let MultiCurveTrade::FxForward { strike_rate, .. } = &mut trades[3] {
+                *strike_rate += 0.05;
+            }
+        }
+        let hit = dag.evaluate_portfolio(&trades, &market).unwrap();
+        let fresh = MultiCurvePortfolioDag::new()
+            .evaluate_portfolio(&trades, &market)
+            .unwrap();
+        assert_eq!(hit.last_trades_recomputed, expected);
+        assert_eq!(hit.total_npv.to_bits(), fresh.total_npv.to_bits());
+        assert_eq!(hit.quote_deltas, fresh.quote_deltas);
+    }
+}
+
+#[test]
 fn signed_zero_canonical_cache_hit_and_error_handling() {
     let mut base = build_two_currency_snapshot();
     // Set an explicit +0.0 correlation and +0.0 XCCY basis spread to test -0.0 vs +0.0 canonical hits.
@@ -1834,6 +1939,14 @@ fn snapshot_validate_rejects_mismatched_reference_dates_inverted_dates_and_no_fr
         dag.evaluate_portfolio(&trades, &bad_ref_dates),
         Err(MultiCurvePortfolioError::InvalidMarket(_))
     ));
+    let mut oversized = base.clone();
+    oversized.curve_groups[0].reference_dates.clear();
+    oversized.curve_groups[0].num_curves = usize::MAX;
+    assert!(matches!(
+        dag.evaluate_portfolio(&trades, &oversized),
+        Err(MultiCurvePortfolioError::InvalidMarket(_))
+    ));
+    assert!(oversized.same_snapshot(&oversized));
 
     // Helper asserting a mutated instrument fails snapshot.validate() with InvalidMarket.
     let assert_invalid_inst = |inst: MultiCurveInstrument| {

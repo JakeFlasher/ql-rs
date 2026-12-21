@@ -188,6 +188,44 @@ fn effective_base_zero_rate<T: Real, C: YieldTermStructure<T> + ?Sized>(base: &C
     }
 }
 
+fn anchored_discount<T: Real>(curve: &impl YieldTermStructure<T>, t: f64) -> T {
+    if t == 0.0 {
+        T::one()
+    } else {
+        curve.discount_factor(t)
+    }
+}
+
+fn regular_discount<T: Real>(d: T) -> bool {
+    d.val().is_normal() && d.all_lanes_finite()
+}
+
+fn log_discount_at<T: Real>(curve: &impl YieldTermStructure<T>, t: f64, df: T) -> T {
+    // Recover lost range or sensitivities only if the zero rate reproduces the quoted discount.
+    if !regular_discount(df) && df.val() >= 0. {
+        let log_df = -curve.zero_rate(t) * t;
+        if log_df.all_lanes_finite() && log_df.val().exp() == df.val() {
+            return log_df;
+        }
+    }
+    df.ln()
+}
+
+fn log_discount_ratio<T: Real>(
+    curve: &impl YieldTermStructure<T>,
+    start: f64,
+    d0: T,
+    end: f64,
+    d1: T,
+) -> T {
+    if regular_discount(d0) && regular_discount(d1) && (d0.val() - d1.val()).abs() <= 0.5 * d1.val()
+    {
+        ((d0 - d1) / d1).ln_1p()
+    } else {
+        log_discount_at(curve, start, d0) - log_discount_at(curve, end, d1)
+    }
+}
+
 fn merge_knots(a: &[f64], b: &[f64]) -> Vec<f64> {
     let mut knots: Vec<f64> = a
         .iter()
@@ -230,11 +268,7 @@ fn check_compounding_base<T: Real, C: YieldTermStructure<T>>(
             Ok(())
         }
         Compounding::Simple => {
-            let df_b = if t == 0.0 {
-                T::one()
-            } else {
-                base.discount_factor(t)
-            };
+            let df_b = anchored_discount(base, t);
             let denom = T::one() + s * t * df_b;
             if !denom.all_lanes_finite() || denom.val() <= 0.0 {
                 return Err(YieldAdapterError::NonPositiveCompoundingBase);
@@ -329,11 +363,7 @@ fn spreaded_instantaneous_forward<T: Real, C: YieldTermStructure<T>>(
             }
         }
         Compounding::Simple => {
-            let df_b = if t == 0.0 {
-                T::one()
-            } else {
-                base.discount_factor(t)
-            };
+            let df_b = anchored_discount(base, t);
             let denom = T::one() + s * t * df_b;
             if denom.val() <= 0.0 {
                 T::from_f64(f64::NAN)
@@ -380,11 +410,7 @@ impl<T: Real, C: YieldTermStructure<T>> ImpliedYieldCurve<T, C> {
             if !t_ref.is_finite() || t_ref < 0.0 {
                 return Err(YieldAdapterError::NonFiniteInput);
             }
-            let ref_df = if t_ref == 0.0 {
-                T::one()
-            } else {
-                base.discount_factor(t_ref)
-            };
+            let ref_df = anchored_discount(&base, t_ref);
             if !ref_df.all_lanes_finite() || ref_df.val() <= 0.0 {
                 return Err(YieldAdapterError::InvalidBaseDiscount);
             }
@@ -443,19 +469,19 @@ impl_yield_adapter_yts!(
     df: |s, t| if t == 0.0 {
         T::one()
     } else {
-        s.base.discount_factor(s.t_ref + t) / s.ref_df
+        let end = s.t_ref + t;
+        let df = s.base.discount_factor(end);
+        if regular_discount(s.ref_df) && regular_discount(df) {
+            df / s.ref_df
+        } else {
+            (-log_discount_ratio(&s.base, s.t_ref, s.ref_df, end, df)).exp()
+        }
     },
     zero: |s, t| if t.abs() < 1e-14 {
         s.base.instantaneous_forward(s.t_ref)
     } else {
-        let d0 = s.ref_df;
-        let d1 = s.base.discount_factor(s.t_ref + t);
-        let log_growth = if (d0.val() - d1.val()).abs() <= 0.5 * d1.val().abs() {
-            ((d0 - d1) / d1).ln_1p()
-        } else {
-            (d0 / d1).ln()
-        };
-        log_growth / t
+        let end = s.t_ref + t;
+        log_discount_ratio(&s.base, s.t_ref, s.ref_df, end, s.base.discount_factor(end)) / t
     },
     fwd: |s, t| s.base.instantaneous_forward(s.t_ref + t),
 );
@@ -2338,39 +2364,7 @@ impl<C1, C2> SplicedYieldCurve<C1, C2> {
                     actual: curve2.reference_date(),
                 });
             }
-            if !switch_time.is_finite() || switch_time < 0.0 {
-                return Err(YieldAdapterError::InvalidPillarTime);
-            }
-            let d1 = if switch_time == 0.0 {
-                T::one()
-            } else {
-                curve1.discount_factor(switch_time)
-            };
-            let d2 = if switch_time == 0.0 {
-                T::one()
-            } else {
-                curve2.discount_factor(switch_time)
-            };
-            if !d1.all_lanes_finite()
-                || d1.val() <= 0.0
-                || !d2.all_lanes_finite()
-                || d2.val() <= 0.0
-            {
-                return Err(YieldAdapterError::InvalidBaseDiscount);
-            }
-            let knots = build_spliced_knots(
-                curve1.integration_knots(),
-                curve2.integration_knots(),
-                switch_time,
-                0.0,
-            );
-            Ok(Self {
-                curve1,
-                curve2,
-                switch_time,
-                offset: 0.0,
-                knots,
-            })
+            Self::from_times(curve1, curve2, switch_time, 0.0)
         })
     }
 
@@ -2393,44 +2387,44 @@ impl<C1, C2> SplicedYieldCurve<C1, C2> {
             }
             let switch_time = day_counter.year_fraction(ref1, switch_date, None, None);
             let offset = day_counter.year_fraction(ref1, curve2.reference_date(), None, None);
-            if !switch_time.is_finite()
-                || switch_time < 0.0
-                || !offset.is_finite()
-                || switch_time < offset
-            {
-                return Err(YieldAdapterError::InvalidPillarTime);
-            }
-            let d1 = if switch_time == 0.0 {
-                T::one()
-            } else {
-                curve1.discount_factor(switch_time)
-            };
-            let t2_switch = switch_time - offset;
-            let d2 = if t2_switch == 0.0 {
-                T::one()
-            } else {
-                curve2.discount_factor(t2_switch)
-            };
-            if !d1.all_lanes_finite()
-                || d1.val() <= 0.0
-                || !d2.all_lanes_finite()
-                || d2.val() <= 0.0
-            {
-                return Err(YieldAdapterError::InvalidBaseDiscount);
-            }
-            let knots = build_spliced_knots(
-                curve1.integration_knots(),
-                curve2.integration_knots(),
-                switch_time,
-                offset,
-            );
-            Ok(Self {
-                curve1,
-                curve2,
-                switch_time,
-                offset,
-                knots,
-            })
+            Self::from_times(curve1, curve2, switch_time, offset)
+        })
+    }
+
+    fn from_times<T: Real>(
+        curve1: C1,
+        curve2: C2,
+        switch_time: f64,
+        offset: f64,
+    ) -> Result<Self, YieldAdapterError>
+    where
+        C1: YieldTermStructure<T>,
+        C2: YieldTermStructure<T>,
+    {
+        if !switch_time.is_finite()
+            || switch_time < 0.0
+            || !offset.is_finite()
+            || switch_time < offset
+        {
+            return Err(YieldAdapterError::InvalidPillarTime);
+        }
+        let d1 = anchored_discount(&curve1, switch_time);
+        let d2 = anchored_discount(&curve2, switch_time - offset);
+        if !d1.all_lanes_finite() || d1.val() <= 0.0 || !d2.all_lanes_finite() || d2.val() <= 0.0 {
+            return Err(YieldAdapterError::InvalidBaseDiscount);
+        }
+        let knots = build_spliced_knots(
+            curve1.integration_knots(),
+            curve2.integration_knots(),
+            switch_time,
+            offset,
+        );
+        Ok(Self {
+            curve1,
+            curve2,
+            switch_time,
+            offset,
+            knots,
         })
     }
 
@@ -2471,18 +2465,20 @@ where
         if t <= self.switch_time {
             self.curve1.discount_factor(t)
         } else {
-            let d1_s = if self.switch_time == 0.0 {
-                T::one()
-            } else {
-                self.curve1.discount_factor(self.switch_time)
-            };
-            let t2_s = self.switch_time - self.offset;
-            let d2_s = if t2_s == 0.0 {
-                T::one()
-            } else {
-                self.curve2.discount_factor(t2_s)
-            };
-            (d1_s / d2_s) * self.curve2.discount_factor(t - self.offset)
+            let start = self.switch_time - self.offset;
+            let end = t - self.offset;
+            let front = anchored_discount(&self.curve1, self.switch_time);
+            let d0 = anchored_discount(&self.curve2, start);
+            let d1 = self.curve2.discount_factor(end);
+            if regular_discount(front) && regular_discount(d0) && regular_discount(d1) {
+                let scale = front / d0;
+                if regular_discount(scale) {
+                    return scale * d1;
+                }
+            }
+            (log_discount_at(&self.curve1, self.switch_time, front)
+                - log_discount_ratio(&self.curve2, start, d0, end, d1))
+            .exp()
         }
     }
 
@@ -2493,13 +2489,18 @@ where
         if t <= self.switch_time {
             if t == 0.0 && self.switch_time == 0.0 {
                 self.curve2.instantaneous_forward(-self.offset)
-            } else if t.abs() < 1e-14 {
-                effective_base_zero_rate(&self.curve1, t)
             } else {
-                self.curve1.zero_rate(t)
+                effective_base_zero_rate(&self.curve1, t)
             }
         } else {
-            -self.discount_factor(t).ln() / t
+            let start = self.switch_time - self.offset;
+            let end = t - self.offset;
+            let front = anchored_discount(&self.curve1, self.switch_time);
+            let d0 = anchored_discount(&self.curve2, start);
+            let d1 = self.curve2.discount_factor(end);
+            (log_discount_ratio(&self.curve2, start, d0, end, d1)
+                - log_discount_at(&self.curve1, self.switch_time, front))
+                / t
         }
     }
 

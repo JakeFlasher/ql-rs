@@ -8,7 +8,7 @@
 //! $\kappa\tau \to \infty$, while preserving smooth `f64`, `Dual`, `Dual2`, and `TapeVar`
 //! derivatives all the way down to $\sigma_v = 0$ and $\kappa = 0$.
 
-use crate::short_rate::decay_integral_ratio;
+use crate::cos::{gaussian_payoff, log_moneyness};
 use crate::{Complex, HestonParams, ModelsError};
 use ql_ad::Real;
 use ql_math::quadrature::gauss_legendre;
@@ -277,52 +277,34 @@ impl AnalyticHestonEngine {
         is_call: bool,
     ) -> Result<T, ModelsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            if [
-                params.v0,
-                params.kappa,
-                params.theta,
-                params.sigma_v,
-                params.rho,
-                spot,
-                strike,
-                rate,
-                div,
-                expiry,
-            ]
-            .iter()
-            .any(|v| !v.all_lanes_finite())
+            if [spot, strike, rate, div, expiry]
+                .iter()
+                .any(|v| !v.all_lanes_finite())
                 || spot.val() <= 0.0
                 || strike.val() <= 0.0
                 || expiry.val() < 0.0
-                || params.v0.val() < 0.0
-                || params.kappa.val() < 0.0
-                || params.theta.val() < 0.0
-                || params.sigma_v.val() < 0.0
-                || params.rho.val().abs() > 1.0
+                || !params.is_valid()
             {
                 return Err(ModelsError::InvalidInput(
                     "invalid inputs to AnalyticHestonEngine::try_price",
                 ));
             }
-            if expiry.val() == 0.0 {
-                return Ok(if is_call {
-                    (spot - strike).max_val(T::zero())
-                } else {
-                    (strike - spot).max_val(T::zero())
-                });
+            let check = |value: T| {
+                value
+                    .all_lanes_finite()
+                    .then_some(value)
+                    .ok_or(ModelsError::InvalidInput(
+                        "non-finite analytic Heston price or sensitivity",
+                    ))
+            };
+            if let Some(price) = gaussian_payoff(params, spot, rate, div, expiry, is_call) {
+                return check(price(strike));
             }
-            let df_r = (-rate * expiry).exp();
-            let df_q = (-div * expiry).exp();
-            let fwd = spot * df_q / df_r;
-            let mean_var = (params.theta * expiry
-                + (params.v0 - params.theta)
-                    * expiry
-                    * decay_integral_ratio(params.kappa * expiry))
-            .max_val(T::from_f64(1e-14));
-            let bs_vol = (mean_var / expiry).sqrt();
-            let bs_call = df_r * ql_vol::black76_undiscounted(fwd, strike, bs_vol, expiry, true);
-
-            let log_fk = (fwd / strike).ln();
+            let asset = spot * (-div * expiry).exp();
+            let cash = strike * (-rate * expiry).exp();
+            let mean_var = (params.average_variance(expiry) * expiry).max_val(T::from_f64(1e-14));
+            let bs = ql_vol::black76_undiscounted(asset, cash, mean_var.sqrt(), T::one(), is_call);
+            let log_fk = log_moneyness(asset, cash);
             let rule = gauss_legendre(self.quadrature_order.max(32));
             let scale = 12.0 / mean_var.val().sqrt().max(0.05);
             let mut integral = T::zero();
@@ -344,13 +326,9 @@ impl AnalyticHestonEngine {
                 integral += integrand * T::from_f64(weight * jac);
             }
 
-            let call = bs_call
-                + (fwd * strike).sqrt() * df_r * integral / T::from_f64(std::f64::consts::PI);
-            Ok(if is_call {
-                call
-            } else {
-                call - df_r * (fwd - strike)
-            })
+            // Both payoffs have the same Fourier correction. Form the
+            // geometric mean without squaring the cash scale.
+            check(bs + asset.sqrt() * cash.sqrt() * (integral * std::f64::consts::FRAC_1_PI))
         })
     }
 
@@ -404,38 +382,19 @@ impl AnalyticPdfHestonEngine {
         x: T,
     ) -> Result<T, ModelsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            if [
-                params.v0,
-                params.kappa,
-                params.theta,
-                params.sigma_v,
-                params.rho,
-                spot,
-                rate,
-                div,
-                expiry,
-                x,
-            ]
-            .iter()
-            .any(|v| !v.all_lanes_finite())
+            if [spot, rate, div, expiry, x]
+                .iter()
+                .any(|v| !v.all_lanes_finite())
                 || spot.val() <= 0.0
                 || expiry.val() <= 0.0
-                || params.v0.val() < 0.0
-                || params.kappa.val() < 0.0
-                || params.theta.val() < 0.0
-                || params.sigma_v.val() < 0.0
-                || params.rho.val().abs() > 1.0
+                || !params.is_valid()
             {
                 return Err(ModelsError::InvalidInput(
                     "invalid inputs to AnalyticPdfHestonEngine::try_log_spot_pdf",
                 ));
             }
             let x_rel = x - spot.ln() - (rate - div) * expiry;
-            let mean_var = (params.theta * expiry
-                + (params.v0 - params.theta)
-                    * expiry
-                    * decay_integral_ratio(params.kappa * expiry))
-            .max_val(T::from_f64(1e-14));
+            let mean_var = (params.average_variance(expiry) * expiry).max_val(T::from_f64(1e-14));
             let std_dev = mean_var.sqrt();
             // Gaussian control variate for fast, small-sigma-exact Fourier inversion
             let z_norm = (x_rel + mean_var * T::from_f64(0.5)) / std_dev;
@@ -488,39 +447,20 @@ impl AnalyticPdfHestonEngine {
         strike: T,
     ) -> Result<T, ModelsError> {
         ql_ad::TapeScope::rollback_on_err(|| {
-            if [
-                params.v0,
-                params.kappa,
-                params.theta,
-                params.sigma_v,
-                params.rho,
-                spot,
-                rate,
-                div,
-                expiry,
-                strike,
-            ]
-            .iter()
-            .any(|v| !v.all_lanes_finite())
+            if [spot, rate, div, expiry, strike]
+                .iter()
+                .any(|v| !v.all_lanes_finite())
                 || strike.val() <= 0.0
                 || spot.val() <= 0.0
                 || expiry.val() <= 0.0
-                || params.v0.val() < 0.0
-                || params.kappa.val() < 0.0
-                || params.theta.val() < 0.0
-                || params.sigma_v.val() < 0.0
-                || params.rho.val().abs() > 1.0
+                || !params.is_valid()
             {
                 return Err(ModelsError::InvalidInput(
                     "invalid inputs to AnalyticPdfHestonEngine::try_cdf",
                 ));
             }
-            let x_rel = (strike / spot).ln() - (rate - div) * expiry;
-            let mean_var = (params.theta * expiry
-                + (params.v0 - params.theta)
-                    * expiry
-                    * decay_integral_ratio(params.kappa * expiry))
-            .max_val(T::from_f64(1e-14));
+            let x_rel = log_moneyness(strike, spot) - (rate - div) * expiry;
+            let mean_var = (params.average_variance(expiry) * expiry).max_val(T::from_f64(1e-14));
             let std_dev = mean_var.sqrt();
             let gauss_cdf = ((x_rel + mean_var * T::from_f64(0.5)) / std_dev).norm_cdf();
 

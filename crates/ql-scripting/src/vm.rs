@@ -449,6 +449,7 @@ impl ScriptMcEngine {
         let rng = ql_mc::PhiloxRng::new(self.seed);
         let n = self.n_paths.max(1);
         let mut sum = T::zero();
+        let mut path_weight = 0.5;
         let mut vars = Vec::new();
         if CHECKED {
             vars.try_reserve_exact(p.num_vars)
@@ -505,10 +506,23 @@ impl ScriptMcEngine {
                     p.eval_path_impl::<T, CHECKED>(&pos, rate, &mut vars, &mut stack, &discounts)?;
                 let b =
                     p.eval_path_impl::<T, CHECKED>(&neg, rate, &mut vars, &mut stack, &discounts)?;
-                sum += (a + b) * half;
+                let pair = a + b;
+                let term = if pair.all_lanes_finite() {
+                    pair * path_weight
+                } else {
+                    a * path_weight + b * path_weight
+                };
+                let next = sum + term;
+                if !next.all_lanes_finite() && sum.all_lanes_finite() && term.all_lanes_finite() {
+                    // Halve both past and future weights only on overflow.
+                    sum = sum * 0.5 + term * 0.5;
+                    path_weight *= 0.5;
+                } else {
+                    sum = next;
+                }
             }
         }
-        let value = sum / T::from_f64(n as f64);
+        let value = sum / T::from_f64(n as f64 * (2. * path_weight));
         if CHECKED && !value.all_lanes_finite() {
             return Err("non-finite GBM average".into());
         }

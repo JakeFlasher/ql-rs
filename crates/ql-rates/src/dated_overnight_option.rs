@@ -1,6 +1,6 @@
 //! A global strike on the final annualized overnight rate, not on daily fixings.
 use crate::{DatedCapFloorStrike as Strike, OptionletError, OptionletModel};
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::YieldTermStructure;
 use ql_instruments::{
     CashflowDiscount, DatedCashflowError, IndexMarket, OvernightCoupon, OvernightCouponError,
@@ -159,6 +159,15 @@ impl<T: Real> DatedOvernightOption<T> {
         &self,
         market: &IndexMarket<'_, F>,
         vol: OvernightOptionVol<'_, T>,
+        lookup: impl FnMut(Date, T) -> Result<T, OptionletError>,
+    ) -> Result<OvernightOptionCash<T>, OvernightOptionError> {
+        TapeScope::rollback_on_err(|| self.cash_inner(market, vol, lookup))
+    }
+
+    fn cash_inner<F: YieldTermStructure<T> + ?Sized>(
+        &self,
+        market: &IndexMarket<'_, F>,
+        vol: OvernightOptionVol<'_, T>,
         mut lookup: impl FnMut(Date, T) -> Result<T, OptionletError>,
     ) -> Result<OvernightOptionCash<T>, OvernightOptionError> {
         if let Strike::Collar { floor, cap } = self.strikes
@@ -257,15 +266,17 @@ impl<T: Real> DatedOvernightOption<T> {
                 npv: T::zero(),
             });
         }
-        let cash = self.cash(market, vol, lookup)?;
-        let npv = cash.amount
-            * CashflowDiscount::new(discount, discount_clock, dates.npv_date)?.at(pay)?;
-        if !npv.all_lanes_finite() {
-            return Err(OvernightOptionError::InvalidValue);
-        }
-        Ok(OvernightOptionValue {
-            cash: Some(cash),
-            npv,
+        TapeScope::rollback_on_err(|| {
+            let cash = self.cash_inner(market, vol, lookup)?;
+            let npv = cash.amount
+                * CashflowDiscount::new(discount, discount_clock, dates.npv_date)?.at(pay)?;
+            if !npv.all_lanes_finite() {
+                return Err(OvernightOptionError::InvalidValue);
+            }
+            Ok(OvernightOptionValue {
+                cash: Some(cash),
+                npv,
+            })
         })
     }
 }

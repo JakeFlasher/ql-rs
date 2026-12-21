@@ -131,6 +131,26 @@ fn independent_analytical_risky_bond(
 }
 
 #[test]
+fn fixed_schedule_rejects_nonrecurring_frequencies() {
+    for frequency in [Frequency::Once, Frequency::NoFrequency] {
+        assert!(matches!(
+            LgmCallableBondSpec::from_fixed_schedule(
+                d(2025, 1, 2),
+                d(2028, 1, 2),
+                100.0,
+                0.05,
+                frequency,
+                Arc::new(BitsetCalendar::null_calendar()),
+                BusinessDayConvention::Unadjusted,
+                DayCounter::Act365Fixed,
+                vec![],
+            ),
+            Err(LgmCallableBondError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
 fn callable_bond_zero_vol_and_high_strike_analytical_parity() {
     let as_of = d(2025, 1, 2);
     let maturity = d(2030, 1, 2);

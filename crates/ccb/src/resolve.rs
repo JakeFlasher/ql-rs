@@ -146,10 +146,26 @@ impl ResolvedConvertibleBond {
 
     /// Return the precise eligibility reason used by every pricing backend.
     pub fn conversion_eligibility(&self, date: Date) -> ConversionEligibility {
-        if date >= self.valuation_date && self.state.has_no_principal() {
+        // A closed roll retains settled actions in its ledger, but its future
+        // principal schedule is empty. Preserve elections before actual payment.
+        if date < self.valuation_date
+            && self.state.has_no_principal()
+            && self
+                .event_book
+                .events
+                .iter()
+                .take_while(|e| e.date <= date)
+                .any(|event| {
+                    self.partial_redemption_fraction(event) == Some(1.)
+                        && self
+                            .calendar
+                            .adjust(event.date, BusinessDayConvention::Following)
+                            .is_ok_and(|payment| payment <= date)
+                })
+        {
             return ConversionEligibility::OutsideWindow;
         }
-        spec_conversion_eligibility(&self.spec.spec, date)
+        conversion_eligibility_on(&self.spec.spec, &self.state, self.valuation_date, date)
     }
 
     /// Return the conversion price in force on a requested contract date.
@@ -215,8 +231,25 @@ impl ResolvedConvertibleBond {
     }
 }
 
-fn spec_conversion_eligibility(spec: &ConvertibleBondSpec, date: Date) -> ConversionEligibility {
-    if date < spec.conversion.window_start || date > spec.conversion.window_end {
+fn principal_after(state: &ConvertibleState, date: Date) -> f64 {
+    let schedule = &state.principal_schedule;
+    let end = schedule.partition_point(|&(d, _)| d <= date);
+    schedule[..end]
+        .last()
+        .map_or(state.outstanding_principal, |&(_, amount)| amount)
+}
+
+fn conversion_eligibility_on(
+    spec: &ConvertibleBondSpec,
+    state: &ConvertibleState,
+    valuation_date: Date,
+    date: Date,
+) -> ConversionEligibility {
+    // Exercise follows payment. A prior election keeps its own delivery date.
+    if date < spec.conversion.window_start
+        || date > spec.conversion.window_end
+        || (date >= valuation_date && principal_after(state, date) == 0.0)
+    {
         return ConversionEligibility::OutsideWindow;
     }
     if spec.transfer_restrictions.restricted {
@@ -295,12 +328,6 @@ fn resolve_contract_inner(
     }
     let mut coupons =
         resolve_coupons_with_curve_at(&spec, calendar, valuation_date, forward_curve)?;
-    if spec.spec.has_floating_coupon() && forward_curve.is_none() {
-        return Err(CbContractError::UnsupportedClause(
-            "floating coupon fixing/forward curve is not implemented".into(),
-        )
-        .into());
-    }
     let (mut state, trigger_audit) = match historical {
         Some(input) => replay_historical_with_options(&spec, input, valuation_date, record_audit)?,
         None => (ConvertibleState::initial(&spec), Vec::new()),
@@ -312,17 +339,10 @@ fn resolve_contract_inner(
     });
     state.principal_schedule =
         future_principal_schedule(&spec, calendar, valuation_date, state.outstanding_principal)?;
-    let principal_after = |date| {
-        let schedule = &state.principal_schedule;
-        let end = schedule.partition_point(|&(d, _)| d <= date);
-        schedule[..end]
-            .last()
-            .map_or(state.outstanding_principal, |&(_, amount)| amount)
-    };
-    let principal_before = |date: Date| principal_after(date.add_days(-1));
+    let principal_before = |date: Date| principal_after(&state, date.add_days(-1));
     // Exercise follows cashflows. A fully paid balance has no remaining call or put.
     let exercise_price_on = |date, quote, clean| {
-        let principal = principal_after(date);
+        let principal = principal_after(&state, date);
         if principal == 0.0 {
             return None;
         }
@@ -444,10 +464,12 @@ fn resolve_contract_inner(
     let maturity_date =
         calendar.adjust(spec.spec.maturity_date, BusinessDayConvention::Following)?;
     // Same-day amortization pays separately. Only the residual receives the redemption quote.
-    let redemption_cash =
-        maturity_redemption_cash(&spec.spec, &coupons, principal_after(maturity_date), |_| {
-            1.0
-        });
+    let redemption_cash = maturity_redemption_cash(
+        &spec.spec,
+        &coupons,
+        principal_after(&state, maturity_date),
+        |_| 1.0,
+    );
     events.push(ResolvedEvent {
         date: maturity_date,
         phase: EventPhase::Cashflow,
@@ -502,7 +524,7 @@ fn resolve_contract_inner(
     }
     if let Some(default_date) = spec.spec.default_terms.default_date {
         let date = calendar.adjust(default_date, BusinessDayConvention::Following)?;
-        let principal_at_default = principal_after(date);
+        let principal_at_default = principal_after(&state, date);
         events.push(ResolvedEvent {
             date,
             phase: EventPhase::Exercise,
@@ -673,13 +695,16 @@ fn resolve_contract_inner(
         .iter()
         .map(|coupon| coupon.amount.unwrap_or(0.0))
         .collect::<Vec<_>>();
-    let outstanding_principal = payment_dates.iter().copied().map(principal_after).collect();
+    let outstanding_principal = payment_dates
+        .iter()
+        .map(|&date| principal_after(&state, date))
+        .collect();
     let conversion_available = event_grid
         .dates
         .iter()
         .map(|date| {
             matches!(
-                spec_conversion_eligibility(&spec.spec, *date),
+                conversion_eligibility_on(&spec.spec, &state, valuation_date, *date),
                 ConversionEligibility::Available
             )
         })
@@ -1726,22 +1751,10 @@ pub(crate) fn recovery_conservation_error(contract: &ResolvedConvertibleBond) ->
         .filter(|event| event.date >= contract.valuation_date)
         .filter_map(|event| match event.kind {
             EventKind::Default => {
-                // A dated default is ordered after same-date cashflow events
-                // (including a partial redemption).  The resolved principal
-                // schedule stores the post-event balance, so replay through
-                // the default date to recover the notional immediately before
-                // this particular default cash leg.
-                let principal_before = contract
-                    .state
-                    .principal_schedule
-                    .iter()
-                    .filter(|(date, _)| *date <= event.date)
-                    .map(|(_, principal)| *principal)
-                    .next_back()
-                    .unwrap_or(contract.state.outstanding_principal);
+                let principal = principal_after(&contract.state, event.date);
                 Some(
                     (event.cash_amount
-                        - principal_before * contract.spec.spec.default_terms.recovery_rate)
+                        - principal * contract.spec.spec.default_terms.recovery_rate)
                         .abs(),
                 )
             }

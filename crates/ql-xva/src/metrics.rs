@@ -553,13 +553,14 @@ fn positive_exposure_profile<T: Real>(
 }
 
 fn empirical_quantile(samples: &mut [f64], q: f64) -> f64 {
-    samples.sort_by(f64::total_cmp);
-    let max_idx = samples.len().saturating_sub(1);
-    let idx = ((q * max_idx as f64).round() as usize).min(max_idx);
-    samples.get(idx).copied().unwrap_or(0.0)
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let last = samples.len() - 1;
+    let idx = ((q * last as f64).round() as usize).min(last);
+    *samples.select_nth_unstable_by(idx, f64::total_cmp).1
 }
 
-// Avoid recording an overflowing sum on an active tape.
 /// Keep the path-ordered sum while it fits. On overflow, switch once to
 /// the running mean and continue with convex updates in half units.
 #[derive(Clone, Copy)]
@@ -594,6 +595,14 @@ impl<T: Real> ExposureSum<T> {
         self.value += (x * 0.5 - self.value * 0.5) * (2.0 / self.count as f64);
     }
 
+    fn mean(self) -> T {
+        if self.averaging {
+            self.value
+        } else {
+            self.value / T::from_f64(self.count.max(1) as f64)
+        }
+    }
+
     /// Average over paths and sum over legal netting sets.
     pub(crate) fn per_path(self, inv_paths: T, sets: T) -> T {
         self.value * if self.averaging { sets } else { inv_paths }
@@ -605,11 +614,7 @@ pub(crate) fn exposure_mean<T: Real>(values: &[T]) -> T {
     for &v in values {
         sum.push(v);
     }
-    if sum.averaging {
-        sum.value
-    } else {
-        sum.value / T::from_f64(values.len().max(1) as f64)
-    }
+    sum.mean()
 }
 
 fn trapezoidal_epe<T: Real>(times: &[f64], ee: &[T]) -> T {
@@ -684,16 +689,9 @@ pub fn compute_xva<T: Real>(
         for ns in 0..cube.n_netting_sets {
             let slice = cube.time_slice(ns, k);
             for ((pos, neg), &v) in pos_vals.iter_mut().zip(neg_vals.iter_mut()).zip(slice) {
-                match csa {
-                    Some(c) => {
-                        *pos += collateralized_exposure(v, c.threshold_cpty, c.mta);
-                        *neg -= collateralized_exposure(-v, c.threshold_self, c.mta);
-                    }
-                    None => {
-                        *pos += v.max_val(T::zero());
-                        *neg += v.min_val(T::zero());
-                    }
-                }
+                let (positive, negative) = split_exposure(v, csa);
+                *pos += positive;
+                *neg += negative;
             }
         }
         let e = exposure_mean(&pos_vals);
@@ -708,9 +706,10 @@ pub fn compute_xva<T: Real>(
         let df = curve.discount_factor(t);
         let sc = (-hc * t).exp();
         let sb = (-hs * t).exp();
-        cva += lc * e * df * (sc0 - sc) * sb0;
-        dva -= ls * n * df * (sb0 - sb) * sc0;
-        fva += fs * (e + n) * df * sc * sb * T::from_f64(t - prev);
+        let dt = t - prev;
+        cva += lc * e * df * default_mass(sc0, hc * dt) * sb0;
+        dva -= ls * n * df * default_mass(sb0, hs * dt) * sc0;
+        fva += fs * (e + n) * df * sc * sb * T::from_f64(dt);
         sc0 = sc;
         sb0 = sb;
     }
@@ -728,18 +727,28 @@ pub fn compute_xva<T: Real>(
     }
 }
 
+// Subtracting two rounded survival probabilities loses short-interval defaults.
+fn default_mass<T: Real>(survival: T, integrated_hazard: T) -> T {
+    -survival * (-integrated_hazard).exp_m1()
+}
+
+fn split_exposure<T: Real>(value: T, csa: Option<&CsaSpec>) -> (T, T) {
+    match csa {
+        Some(c) => (
+            collateralized_exposure(value, c.threshold_cpty, c.mta),
+            -collateralized_exposure(-value, c.threshold_self, c.mta),
+        ),
+        None => (value.max_val(T::zero()), value.min_val(T::zero())),
+    }
+}
+
 fn path_exposure<T: Real>(cube: &NpvCube<T>, k: usize, p: usize, csa: Option<&CsaSpec>) -> (T, T) {
     let mut po = T::zero();
     let mut ne = T::zero();
     for ns in 0..cube.n_netting_sets {
-        let x = cube.time_slice(ns, k)[p];
-        if let Some(c) = csa {
-            po += collateralized_exposure(x, c.threshold_cpty, c.mta);
-            ne -= collateralized_exposure(-x, c.threshold_self, c.mta);
-        } else {
-            po += x.max_val(T::zero());
-            ne += x.min_val(T::zero());
-        }
+        let (positive, negative) = split_exposure(cube.time_slice(ns, k)[p], csa);
+        po += positive;
+        ne += negative;
     }
     (po, ne)
 }
@@ -1045,7 +1054,7 @@ pub fn compute_kva<T: Real>(
         let t = cube.times[k];
         let prev = if k == 0 { 0.0 } else { cube.times[k - 1] };
         let dt = (t - prev).max(0.0);
-        let mut ee = T::zero();
+        let mut ee = ExposureSum::new();
         for p in 0..cube.n_paths {
             let mut pos = T::zero();
             for ns in 0..cube.n_netting_sets {
@@ -1056,17 +1065,60 @@ pub fn compute_kva<T: Real>(
                     x.max_val(T::zero())
                 };
             }
-            ee += pos;
+            ee.push(pos);
         }
-        ee /= T::from_f64(cube.n_paths.max(1) as f64);
         let addon = add_on_profile
             .and_then(|x| x.get(k).copied())
             .unwrap_or(T::zero());
-        let ead = T::from_f64(1.4) * (ee + addon);
+        let ead = T::from_f64(1.4) * (ee.mean() + addon);
         let capital = T::from_f64(12.5) * cpty_risk_weight * capital_ratio * ead;
         kva += hurdle_rate * curve.discount_factor(t) * (-(hc + hs) * t).exp() * capital * dt;
     }
     kva
+}
+
+// Choose a common integrated hazard u so the survival-weighted average
+// of exp(-u * beta) equals exp(-h). The slowest path bounds the root.
+fn calibrated_wwr_hazard<T: Real>(survival: &[T], beta: &[T], h: T) -> T {
+    let peak = survival.iter().map(|s| s.val()).fold(0., f64::max);
+    if peak == 0.0 {
+        return T::zero();
+    }
+    let min_beta = beta.iter().map(|b| b.val()).fold(f64::INFINITY, f64::min);
+    // Both factors are common to the residual and its derivatives. Keep
+    // the slope representable even when two successive survivals underflow.
+    let scale = peak.max(f64::MIN_POSITIVE).recip();
+    let shift = if h.val() < 0.5 { 0. } else { h.val() * 0.5 };
+    let shifted_exp = |x: T| {
+        if shift == 0. {
+            x.exp_m1()
+        } else {
+            (x + shift).exp()
+        }
+    };
+    let target = shifted_exp(-h);
+    ql_math::brent_solve_ad_analytic(
+        |u| {
+            survival.iter().zip(beta).fold(T::zero(), |sum, (&s, &b)| {
+                sum + (s * scale) * (target - shifted_exp(-u * b))
+            })
+        },
+        |u| {
+            let mut first = T::zero();
+            let mut second = 0.0;
+            for (&s, &b) in survival.iter().zip(beta) {
+                let slope = (s * scale) * b * (-b * u + shift).exp();
+                first += slope;
+                second -= slope.val() * b.val();
+            }
+            (first, second)
+        },
+        0.0,
+        (h.val() / min_beta).next_up(),
+        0.0,
+        160,
+    )
+    .unwrap_or_else(|_| T::from_f64(f64::NAN))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1081,6 +1133,9 @@ pub fn compute_xva_with_wwr<T: Real>(
     fs: T,
     wwr_sensitivity: T,
 ) -> XvaReport<T> {
+    if wwr_sensitivity.val() == 0.0 && !wwr_sensitivity.has_nonzero_derivative_lanes() {
+        return compute_xva(cube, curve, csa, hc, lc, hs, ls, fs);
+    }
     let mut ee = Vec::with_capacity(cube.times.len());
     let mut ene = Vec::with_capacity(cube.times.len());
     let mut pfe = Vec::with_capacity(cube.times.len());
@@ -1091,11 +1146,8 @@ pub fn compute_xva_with_wwr<T: Real>(
     let mut pos = Vec::with_capacity(cube.n_paths);
     let mut neg = Vec::with_capacity(cube.n_paths);
     let mut beta = Vec::with_capacity(cube.n_paths);
-    let mut sc = Vec::with_capacity(cube.n_paths);
     let mut raw = Vec::with_capacity(cube.n_paths);
     let mut sb_prev = T::one();
-    let den = T::from_f64(cube.n_paths.max(1) as f64);
-    let mut prev_target = T::one();
     for k in 0..cube.times.len() {
         let t = cube.times[k];
         let prev = if k == 0 { 0.0 } else { cube.times[k - 1] };
@@ -1107,59 +1159,14 @@ pub fn compute_xva_with_wwr<T: Real>(
             pos.push(po);
             neg.push(ne);
         }
-        let mean = exposure_mean(&pos);
+        let e = exposure_mean(&pos);
         beta.clear();
         for x in &pos {
-            let z = (wwr_sensitivity * (*x - mean))
+            let z = (wwr_sensitivity * (*x - e))
                 .max_val(T::from_f64(-20.0))
                 .min_val(T::from_f64(20.0));
-            beta.push(z.exp() * dt);
+            beta.push(z.exp());
         }
-        sc.clear();
-        let target = (-hc * t).exp();
-        if dt <= 0.0 {
-            sc.extend_from_slice(&sc_prev);
-        } else {
-            let mean_sc = sc_prev
-                .iter()
-                .zip(&beta)
-                .fold(T::zero(), |a, (s, b)| a + *s * *b)
-                / (den * T::from_f64(dt));
-            let mut u_val = (hc.val() * prev_target.val() / mean_sc.val().max(1e-12)).max(1e-12);
-            for _ in 0..6 {
-                let mut g = 0.0;
-                let mut gp = 0.0;
-                for p in 0..cube.n_paths {
-                    let e = (-u_val * beta[p].val()).exp();
-                    g += sc_prev[p].val() * e;
-                    gp -= sc_prev[p].val() * beta[p].val() * e;
-                }
-                g = g / den.val() - target.val();
-                gp /= den.val();
-                if gp.abs() > 1e-14 {
-                    u_val = (u_val - g / gp).max(1e-12);
-                }
-            }
-            let mut u = T::from_f64(u_val);
-            for _ in 0..2 {
-                let mut g = T::zero();
-                let mut gp = T::zero();
-                for p in 0..cube.n_paths {
-                    let e = (-u * beta[p]).exp();
-                    g += sc_prev[p] * e;
-                    gp -= sc_prev[p] * beta[p] * e;
-                }
-                g = g / den - target;
-                gp /= den;
-                if gp.val().abs() > 1e-14 {
-                    u = (u - g / gp).max_val(T::from_f64(1e-12));
-                }
-            }
-            for p in 0..cube.n_paths {
-                sc.push(sc_prev[p] * (-u * beta[p]).exp());
-            }
-        }
-        let e = mean;
         let n = exposure_mean(&neg);
         raw.clear();
         raw.extend(pos.iter().map(|x| x.val()));
@@ -1168,21 +1175,38 @@ pub fn compute_xva_with_wwr<T: Real>(
         pfe.push(empirical_quantile(&mut raw, 0.95));
         let df = curve.discount_factor(t);
         let sb = (-hs * t).exp();
-        let dsb = sb_prev - sb;
-        let mut cva_step = T::zero();
-        let mut dva_step = T::zero();
-        let mut fva_step = T::zero();
+        let dsb = default_mass(sb_prev, hs * dt);
+        let h = hc * dt;
+        let exhausted = (-h.val()).exp() == 0.0;
+        let u = if exhausted {
+            T::zero()
+        } else {
+            calibrated_wwr_hazard(&sc_prev, &beta, h)
+        };
+        let mut cva_step = ExposureSum::new();
+        let mut dva_step = ExposureSum::new();
+        let mut fva_step = ExposureSum::new();
         for p in 0..cube.n_paths {
-            cva_step += pos[p] * (sc_prev[p] - sc[p]);
-            dva_step += neg[p] * dsb * sc_prev[p];
-            fva_step += (pos[p] + neg[p]) * sc[p];
+            let prior = sc_prev[p];
+            let hazard = u * beta[p];
+            let loss = if exhausted {
+                prior
+            } else {
+                default_mass(prior, hazard)
+            };
+            sc_prev[p] = if exhausted {
+                T::zero()
+            } else {
+                prior * (-hazard).exp()
+            };
+            cva_step.push(pos[p] * loss);
+            dva_step.push(neg[p] * dsb * prior);
+            fva_step.push((pos[p] + neg[p]) * sc_prev[p]);
         }
-        cva += lc * df * sb_prev * cva_step / den;
-        dva -= ls * df * dva_step / den;
-        fva += fs * df * sb * fva_step / den * dt;
-        std::mem::swap(&mut sc_prev, &mut sc);
+        cva += lc * df * sb_prev * cva_step.mean();
+        dva -= ls * df * dva_step.mean();
+        fva += fs * df * sb * fva_step.mean() * dt;
         sb_prev = sb;
-        prev_target = target;
     }
     let epe = trapezoidal_epe(&cube.times, &ee);
     XvaReport {
@@ -1440,32 +1464,43 @@ pub fn price_contingent_cds<T: Real>(
     if cube.n_netting_sets == 0 || cube.n_paths == 0 || cube.times.is_empty() {
         return (T::zero(), T::zero(), T::zero());
     }
-    let mut prot = T::zero();
-    let mut prem = T::zero();
-    let mut prev = T::one();
     let ns = netting_set_idx.min(cube.n_netting_sets - 1);
-    for (k, &t) in cube.times.iter().enumerate() {
-        let mut e = T::zero();
+    let mut profile = Vec::with_capacity(cube.times.len());
+    for k in 0..cube.times.len() {
+        let mut exposure = ExposureSum::new();
         for &v in cube.time_slice(ns, k) {
             let x = csa.map_or(v, |c| c.collateralized_exposure(v));
-            e += x.max_val(T::zero());
+            exposure.push(x.max_val(T::zero()));
         }
-        e /= T::from_f64(cube.n_paths as f64);
+        profile.push(exposure.mean());
+    }
+    // A common binary unit cancels out of the fair spread. Restore cash
+    // units only after applying the running spread to the annuity.
+    let peak = profile.iter().map(|e| e.val()).fold(0., f64::max);
+    let unit = if peak == 0. {
+        1.
+    } else {
+        2_f64.powi((peak.log2() as i32).clamp(-1022, 1022))
+    };
+    let mut prot = T::zero();
+    let mut annuity = T::zero();
+    let mut prev = T::one();
+    for (k, (&t, exposure)) in cube.times.iter().zip(profile).enumerate() {
+        let e = exposure * unit.recip();
         let q = (-hazard_rate * T::from_f64(t)).exp();
         let df = curve.discount_factor(t);
-        prot += df * loss_given_default * e * (prev - q);
         let dt = if k == 0 { t } else { t - cube.times[k - 1] };
-        prem += df * e * (prev + q) * 0.5 * T::from_f64(dt);
+        prot += df * loss_given_default * e * default_mass(prev, hazard_rate * dt);
+        annuity += df * e * ((prev + q) * 0.5) * dt;
         prev = q;
     }
-    let annuity = prem;
     let premium = annuity * running_spread;
-    let fair = if annuity.val().abs() > 1e-14 {
+    let fair = if annuity.val() != 0.0 {
         prot / annuity
     } else {
         T::zero()
     };
-    (prot, premium, fair)
+    (prot * unit, premium * unit, fair)
 }
 
 #[derive(Clone, Debug, PartialEq)]

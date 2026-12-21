@@ -1691,17 +1691,41 @@ impl CompiledMultiAssetScript {
         Ok(self.forward_registers(path_spots)?[self.ssa.outputs[0] as usize])
     }
 
-    // Called after scalar or SoA validation, once per path.
+    /// Evaluate one path over an AD scalar, rolling back a failed recording.
+    pub fn eval_path_generic<T: Real>(&self, slot_inputs: &[T]) -> Result<T, ScriptDomainError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let slots = self.validate_slots()?;
+            if slot_inputs.len() < slots
+                || slot_inputs[..slots].iter().any(|x| !x.all_lanes_finite())
+            {
+                return Err(ScriptDomainError::InvalidEvaluationInput(format!(
+                    "slot_inputs must contain at least {slots} finite elements"
+                )));
+            }
+            Ok(self.forward_registers_generic(slot_inputs)?[self.ssa.outputs[0] as usize])
+        })
+    }
+
     fn forward_registers(&self, path_spots: &[f64]) -> Result<Vec<f64>, ScriptingCompileError> {
-        let mut regs = vec![0.0; self.ssa.registers];
+        // The scalar API classifies division by zero as a non-finite register.
+        self.forward_registers_generic(path_spots)
+            .map_err(|_| ScriptingCompileError::NonFinite("SSA register"))
+    }
+
+    // Called after scalar or SoA validation, once per path.
+    fn forward_registers_generic<T: Real>(
+        &self,
+        path_spots: &[T],
+    ) -> Result<Vec<T>, ScriptDomainError> {
+        let mut regs = vec![T::zero(); self.ssa.registers];
         for (pc, op) in self.ssa.instructions.iter().enumerate() {
             match *op {
-                SsaOpcode::Const(v) => regs[pc] = v,
+                SsaOpcode::Const(v) => regs[pc] = T::from_f64(v),
                 SsaOpcode::Asset(i) => regs[pc] = path_spots[i],
                 SsaOpcode::Fixing { asset, fixing } => {
                     regs[pc] = path_spots[self.slot_index(fixing, asset)];
                 }
-                SsaOpcode::Var(_) => regs[pc] = 0.0,
+                SsaOpcode::Var(_) => regs[pc] = T::zero(),
                 SsaOpcode::Add { dst, a, b } => {
                     regs[dst as usize] = regs[a as usize] + regs[b as usize];
                 }
@@ -1712,13 +1736,19 @@ impl CompiledMultiAssetScript {
                     regs[dst as usize] = regs[a as usize] * regs[b as usize];
                 }
                 SsaOpcode::Div { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize] / regs[b as usize];
+                    let den = regs[b as usize];
+                    if den.val() == 0.0 {
+                        return Err(ScriptDomainError::InvalidEvaluationInput(
+                            "division by zero during generic SSA evaluation".into(),
+                        ));
+                    }
+                    regs[dst as usize] = regs[a as usize] / den;
                 }
                 SsaOpcode::Max { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize].max(regs[b as usize]);
+                    regs[dst as usize] = regs[a as usize].max_val(regs[b as usize]);
                 }
                 SsaOpcode::Min { dst, a, b } => {
-                    regs[dst as usize] = regs[a as usize].min(regs[b as usize]);
+                    regs[dst as usize] = regs[a as usize].min_val(regs[b as usize]);
                 }
                 SsaOpcode::SmoothBarrier {
                     dst,
@@ -1726,7 +1756,8 @@ impl CompiledMultiAssetScript {
                     threshold,
                     half_width,
                 } => {
-                    regs[dst as usize] = smooth_barrier(regs[x as usize], threshold, half_width);
+                    regs[dst as usize] =
+                        smooth_barrier(regs[x as usize], T::from_f64(threshold), half_width);
                 }
                 SsaOpcode::SmoothStep {
                     dst,
@@ -1738,7 +1769,7 @@ impl CompiledMultiAssetScript {
                         smooth_barrier(regs[x as usize], regs[threshold as usize], half_width);
                 }
                 SsaOpcode::Continuation { dst, .. } => {
-                    regs[dst as usize] = 0.0;
+                    regs[dst as usize] = T::zero();
                 }
                 SsaOpcode::Exercise {
                     dst,
@@ -1748,13 +1779,13 @@ impl CompiledMultiAssetScript {
                 } => {
                     let iv = regs[intrinsic as usize];
                     let cv = regs[continuation as usize];
-                    let w = smooth_barrier(iv - cv, 0.0, half_width);
-                    regs[dst as usize] = w * iv + (1.0 - w) * cv;
+                    let w = smooth_barrier(iv - cv, T::zero(), half_width);
+                    regs[dst as usize] = w * iv + (T::one() - w) * cv;
                 }
             }
         }
-        if regs.iter().any(|x| !x.is_finite()) {
-            return Err(ScriptingCompileError::NonFinite("SSA register"));
+        if regs.iter().any(|x| !x.all_lanes_finite()) {
+            return Err(ScriptingCompileError::NonFinite("SSA generic register").into());
         }
         Ok(regs)
     }
@@ -1786,25 +1817,13 @@ impl CompiledMultiAssetScript {
     /// Evaluate an SoA batch of paths (`asset_slices.len() >= num_events * num_assets`,
     /// each slice of length `n_paths`) using 8-wide [`F64x8`] SIMD execution.
     pub fn eval_f64x8(&self, asset_slices: &[&[f64]]) -> Result<Vec<f64>, ScriptingCompileError> {
-        let (slots, n_paths) = self.validate_soa(asset_slices)?;
+        let (_, n_paths) = self.validate_soa(asset_slices)?;
         let mut out = vec![0.0; n_paths];
-        let chunks = n_paths / 8;
         let mut simd_regs = vec![F64x8::splat(0.0); self.ssa.registers];
-
-        for chunk in 0..chunks {
-            let base = chunk * 8;
-            self.forward_simd_registers(asset_slices, base, 8, &mut simd_regs)?
-                .copy_to_slice(&mut out[base..base + 8]);
-        }
-
-        if chunks * 8 < n_paths {
-            let mut single_path = vec![0.0; slots];
-            for path_idx in (chunks * 8)..n_paths {
-                for slot in 0..slots {
-                    single_path[slot] = asset_slices[slot][path_idx];
-                }
-                out[path_idx] = self.forward_registers(&single_path)?[self.ssa.outputs[0] as usize];
-            }
+        for (i, chunk) in out.chunks_mut(8).enumerate() {
+            let lanes =
+                self.forward_simd_registers(asset_slices, i * 8, chunk.len(), &mut simd_regs)?;
+            chunk.copy_from_slice(&lanes.to_array()[..chunk.len()]);
         }
 
         Ok(out)
@@ -3060,6 +3079,24 @@ pub struct CompiledDslProgram {
     pub historical: HistoricalFixings,
 }
 
+impl ScriptDslProgram {
+    /// Validate a fuzzy payoff without copying the script or its fixing history.
+    /// Returns the minimum number of assets and currencies, in that order.
+    pub fn validate_fuzzy(
+        &self,
+        half_width: f64,
+        historical: &HistoricalFixings,
+    ) -> Result<(usize, usize), ScriptDomainError> {
+        if !half_width.is_finite() || half_width < 0.0 {
+            return Err(ScriptDomainError::InvalidHalfWidth(half_width));
+        }
+        validate_program_structure(self, historical, false)?;
+        let assets = self.num_assets();
+        checked_slots::<f64>(self.events.len().saturating_mul(assets))?;
+        Ok((assets, checked_slots::<f64>(self.num_currencies())?))
+    }
+}
+
 /// Compile and validate a [`ScriptDslProgram`] for generic `<T: Real>` multi-currency
 /// fuzzy evaluation.
 pub fn compile_dsl_fuzzy(
@@ -3067,13 +3104,7 @@ pub fn compile_dsl_fuzzy(
     half_width: f64,
     historical: HistoricalFixings,
 ) -> Result<CompiledDslProgram, ScriptDomainError> {
-    if !half_width.is_finite() || half_width < 0.0 {
-        return Err(ScriptDomainError::InvalidHalfWidth(half_width));
-    }
-    validate_program_structure(prog, &historical, false)?;
-    let num_assets = prog.num_assets();
-    checked_slots::<f64>(prog.events.len().saturating_mul(num_assets))?;
-    let num_currencies = checked_slots::<f64>(prog.num_currencies())?;
+    let (num_assets, num_currencies) = prog.validate_fuzzy(half_width, &historical)?;
     Ok(CompiledDslProgram {
         program: prog.clone(),
         num_assets,

@@ -27,6 +27,85 @@ fn swap(multi: bool) -> BermudanSwaption {
     }
 }
 
+#[test]
+fn short_positions_preserve_the_holders_exercise_policy() {
+    let rates = [Dual::<1>::variable(0.02, 0), Dual::from_value(0.026)];
+    for multi in [false, true] {
+        let mut s = swap(multi);
+        let long = price(rates, &s, false, 7);
+        s.notional = -s.notional;
+        let short = price(rates, &s, false, 7);
+        assert!(long.val > 0.);
+        assert_eq!(long.val, -short.val);
+        assert_eq!(long.d[0], -short.d[0]);
+    }
+}
+
+#[test]
+fn exercise_requires_live_coupons_and_cannot_reduce_the_holders_value() {
+    let rates = [0.01, 0.06];
+    let mut s = BermudanSwaption {
+        strike: 0.10,
+        exercise_times: vec![1., 2., 3.],
+        swap_times: vec![1., 2., 3., 5., 8.],
+        is_payer: false,
+        ..swap(true)
+    };
+    let pv = |s: &BermudanSwaption| {
+        price_on_grid(rates, s, false, G2ppBermudanSwaptionEngine::new(15, 32))
+    };
+    let multi = pv(&s);
+    for t in [1., 2., 3.] {
+        s.exercise_times = vec![t];
+        assert!(multi >= pv(&s));
+    }
+    s.exercise_times = vec![3., -1., 2., 8., 1., 2.];
+    same_primal(pv(&s), multi);
+    s.exercise_times = vec![-1., 8.];
+    assert_eq!(pv(&s), 0.);
+    s.exercise_times = vec![f64::NAN];
+    assert!(pv(&s).is_nan());
+}
+
+#[test]
+fn immediate_and_deterministic_exercise_use_the_contractual_annuity() {
+    let ois = FlatForwardCurve::new(Date(0), 0.01);
+    let fwd = FlatForwardCurve::new(Date(0), 0.08);
+    let engine = G2ppBermudanSwaptionEngine::new(7, 5);
+    let zero = G2PlusPlus {
+        sigma: 0.,
+        eta: 0.,
+        ..model()
+    };
+    for settlement in [
+        SwaptionSettlement::Physical,
+        SwaptionSettlement::CashParYield,
+    ] {
+        let mut s = BermudanSwaption {
+            settlement,
+            exercise_times: vec![0.],
+            swap_times: vec![1., 2., 3., 5., 8.],
+            ..swap(false)
+        };
+        let expected = european(&s).price_bachelier(&ois, &fwd, 0.);
+        close(
+            engine.price_dual_curve(&model(), &ois, &fwd, &s),
+            expected,
+            1e-8,
+            0.,
+        );
+        s.exercise_times = vec![1., 2., 3.];
+        close(
+            engine.price_dual_curve(&zero, &ois, &fwd, &s),
+            expected,
+            1e-8,
+            0.,
+        );
+        s.exercise_times = vec![-1.];
+        assert_eq!(engine.price_dual_curve(&zero, &ois, &fwd, &s), 0.);
+    }
+}
+
 fn european(s: &BermudanSwaption) -> EuropeanSwaption {
     EuropeanSwaption {
         notional: s.notional,
@@ -351,6 +430,310 @@ fn deferred_start_matches_exchange_option_jets() {
     }
 }
 
+#[test]
+fn earlier_physical_elections_do_not_add_value_for_the_same_deferred_swap() {
+    let rates = [0.03, 0.035];
+    let mut s = swap(false);
+    s.swap_times = vec![1.5, 3.0];
+    for payer in [true, false] {
+        s.is_payer = payer;
+        s.exercise_times = vec![1.];
+        let v = price(rates, &s, false, 5);
+        close(v, one_period_oracle(rates, &s), 0.001, 0.);
+        s.exercise_times = vec![0., 0.25, 0.75, 1.];
+        same_primal(price(rates, &s, false, 5), v);
+    }
+}
+
+#[test]
+fn either_single_factor_reduces_to_the_same_bond_option() {
+    let curve = FlatForwardCurve::new(Date(0), 0.03);
+    let mut s = swap(false);
+    s.swap_times = vec![1., 3.];
+    s.strike = 0.03;
+    let scale = 1. + s.strike * 2.;
+    let m = G2PlusPlus { eta: 0., ..model() };
+    let swapped = G2PlusPlus {
+        a: m.b,
+        b: m.a,
+        sigma: m.eta,
+        eta: m.sigma,
+        rho: m.rho,
+    };
+    for payer in [true, false] {
+        s.is_payer = payer;
+        let expected =
+            s.notional * scale * m.discount_bond_option(&curve, !payer, 1. / scale, 1., 3.);
+        let engine = G2ppBermudanSwaptionEngine::default();
+        for model in [m, swapped] {
+            close(engine.price(&model, &curve, &s), expected, 0.001, 0.);
+        }
+    }
+}
+
+#[test]
+fn inactive_factor_preserves_price_and_the_one_sided_volatility_risk() {
+    let c = Dual2::<1>::from_value;
+    let curve = FlatForwardCurve::new(Date(0), c(0.03));
+    let engine = G2ppBermudanSwaptionEngine::default();
+    for exercises in [1, 2, 3] {
+        let s = BermudanSwaption {
+            strike: 0.03_f64.exp_m1(),
+            exercise_times: (1..=exercises).map(|d| d as f64).collect(),
+            swap_times: (1..=3.max(exercises + 1)).map(|d| d as f64).collect(),
+            ..swap(false)
+        };
+        let price = |sigma, rho| {
+            let m = G2PlusPlus {
+                sigma: Dual2::variable(sigma, 0),
+                eta: c(0.01),
+                rho: c(rho),
+                ..model()
+            };
+            engine.price(&m, &curve, &s)
+        };
+        let h = 1e-7;
+        let v = price(0., -0.8);
+        let up = price(h, -0.8);
+        let up2 = price(2. * h, -0.8);
+        close(v.val, price(0., 0.).val, 1e-8, 0.);
+        let fd = |x: f64, y: f64, z: f64| (4. * (y - x) - (z - x)) / (2. * h);
+        close(v.d1[0], fd(v.val, up.val, up2.val), 0., 1e-6);
+        close(v.d2[0][0], fd(v.d1[0], up.d1[0], up2.d1[0]), 0., 1e-6);
+    }
+}
+
+#[test]
+fn bermudan_price_and_risk_are_invariant_to_factor_labels() {
+    let c = Dual2::<2>::from_value;
+    let m = G2PlusPlus {
+        a: c(0.01),
+        b: c(0.12),
+        sigma: Dual2::variable(0.01, 0),
+        eta: Dual2::variable(0.015, 1),
+        rho: c(0.25),
+    };
+    let flipped = G2PlusPlus {
+        a: m.b,
+        b: m.a,
+        sigma: m.eta,
+        eta: m.sigma,
+        ..m
+    };
+    let curve = FlatForwardCurve::new(Date(0), c(0.03));
+    let engine = G2ppBermudanSwaptionEngine::default();
+    for settlement in [
+        SwaptionSettlement::Physical,
+        SwaptionSettlement::CashParYield,
+    ] {
+        for coupons in [2, 4] {
+            let s = BermudanSwaption {
+                strike: 0.025,
+                settlement,
+                swap_times: (1..=coupons + 1).map(|d| d as f64).collect(),
+                ..swap(true)
+            };
+            let a = engine.price(&m, &curve, &s);
+            let b = engine.price(&flipped, &curve, &s);
+            same_primal(a.val, b.val);
+            assert_eq!(a.d1, b.d1);
+            assert_eq!(a.d2, b.d2);
+        }
+    }
+}
+
+#[test]
+fn opposing_factors_preserve_small_positive_bond_variances() {
+    // Decimal evaluation of the integrated square of the loading difference.
+    for (a, b, t, tau, vol, variance) in [
+        (
+            0.1,
+            0.10000001,
+            2.,
+            0.25,
+            3.817171991554518e-11,
+            1.2841267013230078e-20,
+        ),
+        (
+            0.25,
+            0.25000001,
+            0.1,
+            1.,
+            1.463362290016132e-11,
+            4.86319664479359e-27,
+        ),
+        (
+            0.1,
+            0.100000000001,
+            1.,
+            1.,
+            9.211521888753496e-15,
+            4.476690844970744e-30,
+        ),
+    ] {
+        let m = G2PlusPlus {
+            a,
+            b,
+            sigma: 0.01,
+            eta: 0.01,
+            rho: -1.,
+        };
+        close(m.sigma_p(t, t + tau), vol, 0., 1e-11);
+        close(m.v_fn(t), variance, 0., 1e-11);
+        let curve = FlatForwardCurve::new(Date(0), 0.03);
+        let price = m.discount_bond_option(&curve, true, (-0.03 * tau).exp(), t, t + tau);
+        assert!(price.is_finite() && price > 0.);
+    }
+}
+
+#[test]
+fn opposing_factors_preserve_bond_volatility_curvature() {
+    let c = Dual2::<2>::from_value;
+    let m = G2PlusPlus {
+        a: Dual2::variable(0.01, 0),
+        b: Dual2::variable(0.010000000001, 1),
+        sigma: c(0.01),
+        eta: c(0.01),
+        rho: c(-1.),
+    };
+    let v = m.sigma_p(10., 40.);
+    close(v.d1[0], -15.060398625873114, 1e-12, 0.);
+    close(v.d2[0][0], 357.9261582380107, 1e-11, 0.);
+    close(v.d2[0][1], 1.8893708185152894e-11, 1e-12, 0.);
+    close(v.d2[1][0], v.d2[0][1], 1e-12, 0.);
+}
+
+#[test]
+fn nearly_opposing_factors_retain_two_coupon_swaption_curvature() {
+    let c = Dual2::<1>::from_value;
+    let curve = FlatForwardCurve::new(Date(0), c(0.03));
+    let s = BermudanSwaption {
+        strike: 0.03_f64.exp_m1(),
+        ..swap(false)
+    };
+    let price = |b| {
+        let m = G2PlusPlus {
+            a: c(0.1),
+            b: Dual2::variable(b, 0),
+            sigma: c(0.01),
+            eta: c(0.01),
+            rho: c(-1.),
+        };
+        G2ppBermudanSwaptionEngine::default().price(&m, &curve, &s)
+    };
+    let b = 0.100001;
+    let h = 1e-7;
+    let v = price(b);
+    let fd = (price(b + h).d1[0] - price(b - h).d1[0]) / (2. * h);
+    assert!(v.val > 0. && v.all_lanes_finite());
+    close(v.d2[0][0], fd, 0., 1e-4);
+}
+
+#[test]
+fn highly_correlated_european_reduces_to_a_bond_option() {
+    let m = G2PlusPlus {
+        a: 0.01,
+        b: 0.12,
+        rho: 0.999,
+        ..model()
+    };
+    let curve = FlatForwardCurve::new(Date(0), 0.03);
+    let engine = G2ppBermudanSwaptionEngine::default();
+    let strike = 0.03_f64.exp_m1();
+    for settlement in [
+        SwaptionSettlement::CashParYield,
+        SwaptionSettlement::Physical,
+    ] {
+        for is_payer in [true, false] {
+            let s = BermudanSwaption {
+                strike,
+                settlement,
+                is_payer,
+                swap_times: vec![1., 2.],
+                ..swap(false)
+            };
+            let expected = s.notional
+                * (1. + strike)
+                * m.discount_bond_option(&curve, !is_payer, 1. / (1. + strike), 1., 2.);
+            close(engine.price(&m, &curve, &s), expected, 1e-8, 0.);
+        }
+    }
+}
+
+#[test]
+fn equal_reversions_preserve_the_single_factor_limit() {
+    let curve = FlatForwardCurve::new(Date(0), 0.03);
+    let engine = G2ppBermudanSwaptionEngine::default();
+    for (rho, eta) in [
+        (-1., 0.01),
+        (-1., 0.015),
+        (-0.999_999, 0.01),
+        (0.25, 0.015),
+        (1., 0.015),
+    ] {
+        let m = G2PlusPlus {
+            a: 0.1,
+            b: 0.1,
+            sigma: 0.01,
+            eta,
+            rho,
+        };
+        let one = G2PlusPlus {
+            sigma: ((m.sigma - eta).powi(2) + 2. * m.sigma * eta * (1. + rho)).sqrt(),
+            eta: 0.,
+            rho: 0.,
+            ..m
+        };
+        for multi in [false, true] {
+            let s = BermudanSwaption {
+                strike: 0.03_f64.exp_m1(),
+                ..swap(multi)
+            };
+            let actual = engine.price(&m, &curve, &s);
+            close(actual, engine.price(&one, &curve, &s), 1e-8, 0.);
+            if one.sigma == 0. {
+                close(actual, 0., 1e-8, 0.);
+            }
+        }
+    }
+}
+
+#[test]
+fn equal_reversions_preserve_both_mean_reversion_and_rate_sensitivities() {
+    let variable = Dual::<6>::variable;
+    let d = FlatForwardCurve::new(Date(0), variable(0.03, 0));
+    let s = BermudanSwaption {
+        swap_times: vec![1., 3.],
+        ..swap(false)
+    };
+    let scale = 1. + s.strike * 2.;
+    for rho in [-1., -0.75, 0.25, 1.] {
+        let m = G2PlusPlus {
+            a: variable(0.1, 1),
+            b: variable(0.1, 2),
+            sigma: variable(0.01, 3),
+            eta: variable(0.015, 4),
+            rho: variable(rho, 5),
+        };
+        let expected = m.discount_bond_option(&d, false, 1. / scale, 1., 3.) * (s.notional * scale);
+        let engine = G2ppBermudanSwaptionEngine::default();
+        let actual = engine.price(&m, &d, &s);
+        let scalar = G2PlusPlus {
+            a: 0.1,
+            b: 0.1,
+            sigma: 0.01,
+            eta: 0.015,
+            rho,
+        };
+        let curve = FlatForwardCurve::new(Date(0), 0.03);
+        same_primal(actual.val, engine.price(&scalar, &curve, &s));
+        close(actual.val, expected.val, 1e-3, 0.);
+        for (x, y) in actual.d.into_iter().zip(expected.d) {
+            close(x, y, 1e-5, 1e-7);
+        }
+    }
+}
+
 static NORMAL_RULE_64: OnceLock<Vec<(f64, f64)>> = OnceLock::new();
 // The near-the-money payoff kinks need the finer rule to retain the price tolerance.
 static NORMAL_RULE_256: OnceLock<Vec<(f64, f64)>> = OnceLock::new();
@@ -386,22 +769,26 @@ fn normal_rule(n: usize) -> Vec<(f64, f64)> {
 
 // Direct 2D Gaussian expectation of the floating-minus-fixed cashflows;
 // no coupon regrouping, exercise-boundary solve, or conditional CDF.
-fn quadrature_oracle(rates: [f64; 2], s: &BermudanSwaption, rule: &[(f64, f64)]) -> f64 {
-    let m = model::<f64>();
+fn quadrature_oracle(
+    m: G2PlusPlus<f64>,
+    rates: [f64; 2],
+    s: &BermudanSwaption,
+    rule: &[(f64, f64)],
+) -> f64 {
     let ois = FlatForwardCurve::new(Date(0), rates[0]);
     let t = s.exercise_times[0];
-    let sx = 0.01 * b(0.2, t).sqrt();
-    let sy = 0.015 * b(0.6, t).sqrt();
-    let corr = -0.75 * 0.01 * 0.015 * b(0.4, t) / (sx * sy);
+    let sx = m.sigma * b(2. * m.a, t).sqrt();
+    let sy = m.eta * b(2. * m.b, t).sqrt();
+    let cov = m.rho * m.sigma * m.eta;
+    let cross = b(m.a + m.b, t);
+    let corr = cov * cross / (sx * sy);
     let orthogonal = (1.0 - corr * corr).sqrt();
-    let mx =
-        -(0.0001 * b(0.1, t).powi(2) * 0.5 - 0.75 * 0.01 * 0.015 * (b(0.1, t) - b(0.4, t)) / 0.3);
-    let my =
-        -(0.000225 * b(0.3, t).powi(2) * 0.5 - 0.75 * 0.01 * 0.015 * (b(0.3, t) - b(0.4, t)) / 0.1);
+    let mx = -0.5 * (m.sigma * b(m.a, t)).powi(2) - cov * (b(m.a, t) - cross) / m.b;
+    let my = -0.5 * (m.eta * b(m.b, t)).powi(2) - cov * (b(m.b, t) - cross) / m.a;
     let bonds: Vec<_> = s
         .swap_times
         .iter()
-        .map(|&u| (m.a_factor(&ois, t, u), b(0.1, u - t), b(0.3, u - t)))
+        .map(|&u| (m.a_factor(&ois, t, u), b(m.a, u - t), b(m.b, u - t)))
         .collect();
     let periods: Vec<_> = s
         .swap_times
@@ -414,6 +801,13 @@ fn quadrature_oracle(rates: [f64; 2], s: &BermudanSwaption, rule: &[(f64, f64)])
     let mut integral = 0.0;
     let mut compensation = 0.0;
     let sign = if s.is_payer { 1.0 } else { -1.0 };
+    // At the first exercise the last one-period swaption is an exchange
+    // option on two bonds. Its exact continuation needs no state grid.
+    let last_vol = (s.exercise_times.len() == 2).then(|| {
+        assert_eq!(s.swap_times.len(), 3);
+        assert_eq!(s.exercise_times[1], s.swap_times[1]);
+        m.sigma_p(s.swap_times[1] - t, s.swap_times[2] - t)
+    });
     for &(z, wx) in rule {
         let x = mx + sx * z;
         for &(u, wy) in rule {
@@ -422,20 +816,175 @@ fn quadrature_oracle(rates: [f64; 2], s: &BermudanSwaption, rule: &[(f64, f64)])
                 let (a, ba, bb) = bonds[i];
                 a * (-ba * x - bb * y).exp()
             };
-            let mut p0 = bond(0);
+            let start = bond(0);
+            let mut p0 = start;
             let mut payoff = 0.0;
+            let mut annuity = 0.0;
             for (i, &(ratio, coupon)) in periods.iter().enumerate() {
                 let p1 = bond(i + 1);
                 payoff += ratio * p0 - p1 - coupon * p1;
+                annuity += p1 * (s.swap_times[i + 1] - s.swap_times[i]);
                 p0 = p1;
             }
-            let term = (sign * payoff).max(0.0) * wx * wy - compensation;
+            if s.settlement == SwaptionSettlement::CashParYield {
+                let spread = payoff / annuity;
+                let mut discount = start;
+                payoff = 0.;
+                for w in s.swap_times.windows(2) {
+                    let tau = w[1] - w[0];
+                    discount /= 1. + (spread + s.strike) * tau;
+                    payoff += discount * tau * spread;
+                }
+            }
+            let continuation = last_vol.map_or(0., |vol| {
+                let (basis, coupon) = periods[1];
+                let value = ql_vol::black76_undiscounted(
+                    basis * bond(1),
+                    (1. + coupon) * bond(2),
+                    vol,
+                    1.,
+                    s.is_payer,
+                );
+                match s.settlement {
+                    SwaptionSettlement::Physical => value,
+                    SwaptionSettlement::CashParYield => value / basis,
+                }
+            });
+            let term = (sign * payoff).max(continuation) * wx * wy - compensation;
             let next = integral + term;
             compensation = (next - integral) - term;
             integral = next;
         }
     }
     s.notional * (-rates[0] * t).exp() * integral
+}
+
+#[test]
+fn longer_exercise_schedules_recover_hull_white_price_delta_and_gamma() {
+    use ql_models::HullWhite1F;
+    use ql_rates::Fd1dHullWhiteBermudanEngine;
+
+    // Independent factors with a common reversion combine into a single
+    // 1.5% driver. The finite-difference engine uses a different rollback.
+    let c = Dual2::<1>::from_value;
+    let g2 = G2PlusPlus {
+        a: c(0.1),
+        b: c(0.1),
+        sigma: c(0.009),
+        eta: c(0.012),
+        rho: c(0.),
+    };
+    let hw = HullWhite1F {
+        a: 0.1,
+        sigma: 0.015,
+    };
+    let fd = Fd1dHullWhiteBermudanEngine {
+        state_points: 401,
+        time_steps: 400,
+    };
+    let curve = FlatForwardCurve::new(Date(0), Dual2::variable(0.03, 0));
+    for (count, end, settlement) in [
+        (2, 3, SwaptionSettlement::Physical),
+        (4, 7, SwaptionSettlement::Physical),
+        (10, 11, SwaptionSettlement::CashParYield),
+    ] {
+        let s = BermudanSwaption {
+            notional: 1.,
+            strike: 0.03,
+            exercise_times: (1..=count).map(f64::from).collect(),
+            swap_times: (1..=end).map(f64::from).collect(),
+            settlement,
+            ..swap(false)
+        };
+        let value = G2ppBermudanSwaptionEngine::default().price(&g2, &curve, &s);
+        let reference = |r| fd.price_single_curve(&hw, &FlatForwardCurve::new(Date(0), r), &s);
+        let h = 0.002;
+        let (down, mid, up) = (reference(0.03 - h), reference(0.03), reference(0.03 + h));
+        close(value.val, mid, 1e-5, 0.);
+        close(value.d1[0], (up - down) / (2. * h), 0.003, 0.);
+        close(value.d2[0][0], (up - 2. * mid + down) / (h * h), 0., 0.01);
+    }
+}
+
+#[test]
+fn multiple_rollbacks_keep_the_same_price_when_both_factors_are_seeded() {
+    let s = BermudanSwaption {
+        exercise_times: vec![1., 2., 3.],
+        swap_times: vec![1., 2., 3., 4.],
+        strike: 0.03,
+        ..swap(true)
+    };
+    for grid in [3, 7, 21] {
+        let engine = G2ppBermudanSwaptionEngine::new(grid, 7);
+        let plain = engine.price(&model(), &FlatForwardCurve::new(Date(0), 0.03), &s);
+        let m = G2PlusPlus {
+            sigma: Dual2::<2>::variable(0.01, 0),
+            eta: Dual2::variable(0.015, 1),
+            ..model()
+        };
+        let jet = engine.price(
+            &m,
+            &FlatForwardCurve::new(Date(0), Dual2::from_value(0.03)),
+            &s,
+        );
+        same_primal(jet.val, plain);
+        assert!(jet.all_lanes_finite());
+    }
+}
+
+#[test]
+fn first_exercise_compares_intrinsic_to_the_last_bond_option() {
+    let rates = [0.03, 0.03];
+    let rule = NORMAL_RULE_256.get_or_init(|| normal_rule(256));
+    for settlement in [
+        SwaptionSettlement::Physical,
+        SwaptionSettlement::CashParYield,
+    ] {
+        let s = BermudanSwaption {
+            strike: 0.035,
+            settlement,
+            ..swap(true)
+        };
+        let actual = price_on_grid(rates, &s, false, G2ppBermudanSwaptionEngine::default());
+        close(actual, quadrature_oracle(model(), rates, &s, rule), 35., 0.);
+    }
+}
+
+#[test]
+fn nearly_cancelling_factors_keep_the_exercise_value_small() {
+    let m = G2PlusPlus {
+        a: 0.1,
+        b: 0.100001,
+        sigma: 0.01,
+        eta: 0.01,
+        rho: -0.999999,
+    };
+    let curve = FlatForwardCurve::new(Date(0), 0.03);
+    let s = BermudanSwaption {
+        strike: 0.03_f64.exp_m1(),
+        ..swap(true)
+    };
+    let rule = NORMAL_RULE_256.get_or_init(|| normal_rule(256));
+    let expected = quadrature_oracle(m, [0.03; 2], &s, rule);
+    let actual = G2ppBermudanSwaptionEngine::default().price(&m, &curve, &s);
+    close(actual, expected, 0.3, 0.);
+}
+
+#[test]
+fn cash_settlement_matches_discounted_par_payments() {
+    let s = BermudanSwaption {
+        settlement: SwaptionSettlement::CashParYield,
+        swap_times: vec![1.5, 2.25, 3.5],
+        ..swap(false)
+    };
+    let rates = [0.01, 0.08];
+    let rule = NORMAL_RULE_64.get_or_init(|| normal_rule(64));
+    close(
+        price(rates, &s, false, 32),
+        quadrature_oracle(model(), rates, &s, rule),
+        0.5,
+        0.,
+    );
 }
 
 #[test]
@@ -447,7 +996,7 @@ fn dual_curve_europeans_match_high_order_gaussian_quadrature() {
             s.is_payer = payer;
             close(
                 price(rates, &s, false, 32),
-                quadrature_oracle(rates, &s, rule),
+                quadrature_oracle(model(), rates, &s, rule),
                 0.5,
                 0.0,
             );
@@ -464,7 +1013,7 @@ fn deferred_multi_coupon_matches_high_order_gaussian_quadrature() {
         s.is_payer = payer;
         close(
             price([0.03, 0.035], &s, false, 32),
-            quadrature_oracle([0.03, 0.035], &s, rule),
+            quadrature_oracle(model(), [0.03, 0.035], &s, rule),
             0.5,
             0.0,
         );
@@ -472,18 +1021,76 @@ fn deferred_multi_coupon_matches_high_order_gaussian_quadrature() {
 }
 
 #[test]
-fn negative_coupon_fallback_matches_exact_payoff() {
+fn highly_correlated_coupon_strip_matches_direct_gaussian_integration() {
+    let m = G2PlusPlus {
+        a: 0.1,
+        b: 0.100001,
+        rho: 0.999,
+        ..model()
+    };
+    let curve = FlatForwardCurve::new(Date(0), 0.03);
+    let rule = normal_rule(512);
+    for settlement in [
+        SwaptionSettlement::Physical,
+        SwaptionSettlement::CashParYield,
+    ] {
+        let s = BermudanSwaption {
+            is_payer: false,
+            settlement,
+            swap_times: (0..=5).map(|d| 1.5 + d as f64).collect(),
+            ..swap(false)
+        };
+        let v = G2ppBermudanSwaptionEngine::default().price(&m, &curve, &s);
+        close(v, quadrature_oracle(m, [0.03; 2], &s, &rule), 0.01, 0.);
+    }
+}
+
+#[test]
+fn negative_coupon_matches_exact_payoff() {
     let s = swap(false);
     // 1 + K*tau - exp((r_fwd-r_ois)*tau) < 0 for the first coupon.
     let rates = [0.03, 0.07];
     let rule = NORMAL_RULE_64.get_or_init(|| normal_rule(64));
     close(
         price(rates, &s, false, 32),
-        quadrature_oracle(rates, &s, rule),
+        quadrature_oracle(model(), rates, &s, rule),
         0.5,
         0.0,
     );
     check_backends(rates, &s, false, 5);
+}
+
+#[test]
+fn negative_coupons_with_a_single_boundary_preserve_the_exercise_kink() {
+    let rule = normal_rule(512);
+    for settlement in [
+        SwaptionSettlement::Physical,
+        SwaptionSettlement::CashParYield,
+    ] {
+        let s = BermudanSwaption {
+            strike: 0.,
+            settlement,
+            swap_times: (1..=6).map(|i| i as f64).collect(),
+            ..swap(false)
+        };
+        let rates = [0., 0.005];
+        close(
+            price(rates, &s, false, 5),
+            quadrature_oracle(model(), rates, &s, &rule),
+            0.01,
+            0.,
+        );
+    }
+}
+
+#[test]
+fn overlapping_coupon_loadings_keep_the_direct_integration_fallback() {
+    let s = BermudanSwaption {
+        swap_times: vec![1., 2., 2.25, 4.25],
+        ..swap(false)
+    };
+    // The two intermediate net coupons have opposite signs.
+    check_backends([0.03, 0.0545], &s, false, 5);
 }
 
 #[test]

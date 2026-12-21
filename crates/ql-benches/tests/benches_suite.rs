@@ -2,6 +2,27 @@ use ql_ad::Dual;
 use ql_benches::ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_kalkbrener_obizhaeva_bns_merton_workloads;
 
 #[test]
+fn benchmark_cli_keeps_report_writes_explicit_and_checks_scale() {
+    let parse = |args: &[&str]| {
+        ql_benches::parse_benchmark_cli_args(args.iter().map(|arg| arg.to_string()))
+    };
+    let default = parse(&[]).unwrap().unwrap();
+    assert_eq!((default.scale, default.write_report), (5, false));
+    let custom = parse(&["--scale", "2", "--write-report"]).unwrap().unwrap();
+    assert_eq!((custom.scale, custom.write_report), (2, true));
+    assert_eq!(parse(&["--help"]).unwrap(), None);
+    for args in [
+        &["--scale"][..],
+        &["--scale", "0"],
+        &["--scale", "-1"],
+        &["--write"],
+    ] {
+        assert!(parse(args).is_err());
+    }
+    assert!(parse(&["--scale", &usize::MAX.to_string()]).is_err());
+}
+
+#[test]
 fn cross_domain_workload_has_live_forward_partials() {
     let x = [
         Dual::<4>::variable(0.2, 0),
@@ -67,6 +88,12 @@ fn report_uses_the_central_pair_and_checks_both_parity_fields() {
     let report = format_benchmark_report(&[row.clone(), slower]).unwrap();
     assert!(report.contains("median **2.00x**, mean **2.00x**"));
     assert!(!report.contains("--scale 5"));
+    let large = ComparisonRow {
+        speedup: f64::MAX,
+        ..row.clone()
+    };
+    let report = format_benchmark_report(&[large.clone(), large]).unwrap();
+    assert!(!report.contains("inf"));
     for bad in [f64::NAN, f64::INFINITY, -0.5, 0.251] {
         row.max_abs_diff = bad;
         assert!(format_benchmark_report(std::slice::from_ref(&row)).is_err());
@@ -221,11 +248,13 @@ fn nonfinite_measurements_survive_later_finite_results() {
 }
 
 #[test]
-fn empty_sampling_override_skips_custom_and_single_sample_suites() {
+fn empty_sampling_override_skips_the_full_catalog() {
     let registry = ql_benches::benchmark_suite_registry();
     ql_benches::harness::with_config_override(2, 0, || {
-        for number in (184..=210).chain(151..=163) {
-            let row = registry[number - 1](1);
+        for (i, run) in registry.iter().enumerate() {
+            let number = i + 1;
+            // A disabled capital grid must not even size its fixture.
+            let row = run(if number == 164 { usize::MAX } else { 1 });
             assert!(!row.parity_ok, "{}", row.id);
             assert!(
                 row.parity_diff.is_nan() && row.max_abs_diff.is_nan(),
@@ -233,7 +262,7 @@ fn empty_sampling_override_skips_custom_and_single_sample_suites() {
                 row.id
             );
             assert_eq!(row.speedup, 0.0, "{}", row.id);
-            if (158..=162).contains(&number) {
+            if matches!(number, 158..=162 | 164..=167 | 183) {
                 assert_eq!(row.category, "8", "{}", row.id);
             }
         }

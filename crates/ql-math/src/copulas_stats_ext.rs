@@ -3,6 +3,8 @@
 //! online Welford/Pébay `IncrementalStatistics`, and FFT `autocovariances` / `autocorrelations`
 //! matching QuantLib `ql/math/{copulas,distributions,statistics,autocovariance.hpp}`.
 
+use crate::sample_moments::magnitude_unit;
+use crate::scaled_math::{Dd, dd_add_f64, dd_mul_f64};
 use crate::solvers::{MathError, brent_solve};
 use ql_ad::{Jet2Term, Real, ScaledJetCoeff};
 
@@ -233,19 +235,54 @@ fn loader_bd0(a: f64, x: f64) -> f64 {
     }
 }
 
-/// Scaled gamma edge term $D(a, x) = \frac{x^a e^{-x}}{\Gamma(a + 1)}$ free of exponent
-/// subtraction cancellation for all $a > 0, x > 0$ (including $a = 10^6$).
+// D(a, x) = exp(log_prefactor) / divisor. Keeping the exponent separate
+// lets Bessel series combine two individually unrepresentable factors.
+#[inline]
+fn gamma_edge_parts(a: f64, x: f64) -> (f64, f64) {
+    if a == 0.0 {
+        (-x, 1.0)
+    } else if a < 10.0 {
+        (-x + a * x.ln() - libm::lgamma(a + 1.0), 1.0)
+    } else {
+        (-loader_bd0(a, x) - stirling_error(a), gamma_normalizer(a))
+    }
+}
+
+fn gamma_normalizer(a: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    if a > f64::MAX / tau {
+        tau.sqrt() * a.sqrt()
+    } else {
+        (tau * a).sqrt()
+    }
+}
+
 #[inline]
 fn gamma_edge_d(a: f64, x: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if a < 10.0 {
-        (-x + a * x.ln() - libm::lgamma(a + 1.0)).exp()
+    let (log, divisor) = gamma_edge_parts(a, x);
+    log.exp() / divisor
+}
+
+// The CDF can underflow long before its derivatives. Evaluate the density
+// directly, then use the previous shape near zero to avoid dividing by x.
+fn gamma_density(a: f64, x: f64) -> f64 {
+    if a >= 1.0 {
+        gamma_edge_d(a - 1.0, x)
     } else {
-        let log_pref = -loader_bd0(a, x) - stirling_error(a);
-        log_pref.exp() / (std::f64::consts::TAU * a).sqrt()
+        ((a - 1.0) * x.ln() - x - libm::lgamma(a)).exp()
     }
+}
+
+fn gamma_density_and_dx(a: f64, x: f64) -> (f64, f64) {
+    let density = gamma_density(a, x);
+    let slope = if a == 1.0 {
+        -density
+    } else if x < 0.5 * (a - 1.0) {
+        gamma_density(a - 1.0, x) - density
+    } else {
+        density * ((a - 1.0 - x) / x)
+    };
+    (density, slope)
 }
 
 /// Digamma $\psi(a) = \frac{d}{da}\ln\Gamma(a)$ for $a > 0$.
@@ -277,8 +314,9 @@ pub fn try_incomplete_gamma_pq_f64(a: f64, x: f64) -> Result<(f64, f64), MathErr
         return Ok((1.0, 0.0));
     }
 
-    // Temme (1979) uniform asymptotic expansion for huge shape a > 1e5 near x ~ a.
-    if a > 1.0e5 && (x - a).abs() <= 4.0 * a.sqrt() {
+    // Use Temme's expansion where |mu| <= 1/64. A fixed number of standard
+    // deviations leaves the lower-tail series arbitrarily slow as a grows.
+    if a > 1.0e5 && (x - a).abs() <= a / 64.0 {
         let mu = (x - a) / a;
         // 0.5 * eta^2 = bd0(a, x) / a = mu - ln(1 + mu) = mu^2 * sum_{k=0} (-mu)^k / (k + 2)
         let mut s = 1.0 / 26.0;
@@ -302,8 +340,7 @@ pub fn try_incomplete_gamma_pq_f64(a: f64, x: f64) -> Result<(f64, f64), MathErr
         };
         let z = eta * (0.5 * a).sqrt();
         let erfc_part = 0.5 * libm::erfc(z);
-        let corr =
-            (-0.5 * a * eta * eta).exp() / (std::f64::consts::TAU * a).sqrt() * (c0 + c1 / a);
+        let corr = (-0.5 * a * eta * eta).exp() / gamma_normalizer(a) * (c0 + c1 / a);
         let q = (erfc_part + corr).clamp(0.0, 1.0);
         let p = ((0.5 * libm::erfc(-z)) - corr).clamp(0.0, 1.0);
         return Ok((p, q));
@@ -371,6 +408,23 @@ pub fn try_incomplete_gamma_pq_f64(a: f64, x: f64) -> Result<(f64, f64), MathErr
     }
 }
 
+fn lift_partials<T: Real, const N: usize>(
+    inputs: [T; N],
+    value: f64,
+    grad: [f64; N],
+    hess: [[f64; N]; N],
+) -> T {
+    let term = Jet2Term {
+        grad: grad.map(ScaledJetCoeff::from_f64),
+        hess: hess.map(|row| row.map(ScaledJetCoeff::from_f64)),
+    };
+    T::lift_jet2(&inputs, value, &term)
+}
+
+fn lift_unary<T: Real>(x: T, value: f64, first: f64, second: f64) -> T {
+    lift_partials([x], value, [first], [[second]])
+}
+
 fn lift_incomplete_gamma<T: Real>(a: T, x: T, upper: bool) -> Result<T, MathError> {
     if !a.all_lanes_finite() || !x.all_lanes_finite() {
         return Err(MathError::NonFiniteEvaluation);
@@ -379,40 +433,26 @@ fn lift_incomplete_gamma<T: Real>(a: T, x: T, upper: bool) -> Result<T, MathErro
     let xv = x.val();
     let (p, q) = try_incomplete_gamma_pq_f64(av, xv)?;
     let val = if upper { q } else { p };
+    if !a.has_nonzero_derivative_lanes() && !x.has_nonzero_derivative_lanes() {
+        return Ok(T::from_f64(val));
+    }
     let sgn = if upper { -1.0 } else { 1.0 };
     if xv == 0.0 {
-        if !x.has_nonzero_derivative_lanes() && ql_ad::TapeScope::try_with_active(|_| ()).is_none()
-        {
-            return Ok(T::from_f64(val));
-        }
-        let (dp_dx0, d2p_dx2_0) = if (av - 1.0).abs() <= 1e-15 {
-            (sgn, -sgn)
+        return Ok(if (av - 1.0).abs() <= 1e-15 {
+            lift_unary(x, val, sgn, -sgn)
         } else if (av - 2.0).abs() <= 1e-15 {
-            (0.0, sgn)
+            lift_unary(x, val, 0.0, sgn)
         } else {
-            return Ok(T::from_f64(val));
-        };
-        let mut term = Jet2Term::<2>::zero();
-        term.grad = [
-            ScaledJetCoeff::from_f64(0.0),
-            ScaledJetCoeff::from_f64(dp_dx0),
-        ];
-        term.hess = [
-            [ScaledJetCoeff::from_f64(0.0), ScaledJetCoeff::from_f64(0.0)],
-            [
-                ScaledJetCoeff::from_f64(0.0),
-                ScaledJetCoeff::from_f64(d2p_dx2_0),
-            ],
-        ];
-        return Ok(T::lift_jet2(&[a, x], val, &term));
+            T::from_f64(val)
+        });
     }
-    // dP/dx = (a / x) * D(a, x)
-    let dp_dx = sgn * (av / xv) * gamma_edge_d(av, xv);
-    let d2p_dx2 = dp_dx * ((av - 1.0) / xv - 1.0);
+    let (density, slope) = gamma_density_and_dx(av, xv);
+    let (dp_dx, d2p_dx2) = (sgn * density, sgn * slope);
 
-    let (dp_da, d2p_da2, d2p_dadx) = if a.has_nonzero_derivative_lanes()
-        || ql_ad::TapeScope::try_with_active(|_| ()).is_some()
-    {
+    if !a.has_nonzero_derivative_lanes() {
+        return Ok(lift_unary(x, val, dp_dx, d2p_dx2));
+    }
+    let (dp_da, d2p_da2, d2p_dadx) = {
         let h = 1e-5 * av.max(1e-3);
         let a_m = (av - h).max(0.5 * av);
         let a_p = av + (av - a_m);
@@ -425,26 +465,13 @@ fn lift_incomplete_gamma<T: Real>(a: T, x: T, upper: bool) -> Result<T, MathErro
         let d2a = (vp - 2.0 * val + vm) / (step * step);
         let dadx = dp_dx * (xv.ln() - digamma_pos(av));
         (da, d2a, dadx)
-    } else {
-        (0.0, 0.0, 0.0)
     };
-
-    let mut term = Jet2Term::<2>::zero();
-    term.grad = [
-        ScaledJetCoeff::from_f64(dp_da),
-        ScaledJetCoeff::from_f64(dp_dx),
-    ];
-    term.hess = [
-        [
-            ScaledJetCoeff::from_f64(d2p_da2),
-            ScaledJetCoeff::from_f64(d2p_dadx),
-        ],
-        [
-            ScaledJetCoeff::from_f64(d2p_dadx),
-            ScaledJetCoeff::from_f64(d2p_dx2),
-        ],
-    ];
-    Ok(T::lift_jet2(&[a, x], val, &term))
+    Ok(lift_partials(
+        [a, x],
+        val,
+        [dp_da, dp_dx],
+        [[d2p_da2, d2p_dadx], [d2p_dadx, d2p_dx2]],
+    ))
 }
 
 /// Regularized lower incomplete gamma function $P(a, x) = \frac{1}{\Gamma(a)}\int_0^x t^{a-1}e^{-t}\,dt$
@@ -505,10 +532,13 @@ fn try_inv_chi_square_cdf_f64(p: f64, df: f64) -> Result<f64, MathError> {
         return Err(MathError::NonFiniteEvaluation);
     }
     if !(0.0..1.0).contains(&p) || df <= 0.0 {
-        if p == 0.0 && df > 0.0 {
-            return Ok(0.0);
-        }
         return Err(MathError::NotBracketed);
+    }
+    if p == 0.0 {
+        return Ok(0.0);
+    }
+    if df == 2.0 {
+        return Ok(-2.0 * (-p).ln_1p());
     }
     let a = 0.5 * df;
     // Initial guess: small-x power asymptotic in deep lower tail, Wilson-Hilferty otherwise.
@@ -518,19 +548,25 @@ fn try_inv_chi_square_cdf_f64(p: f64, df: f64) -> Result<f64, MathError> {
         df * wh_term * wh_term * wh_term
     } else {
         let log_y = (p.ln() + libm::lgamma(a + 1.0)) / a;
-        2.0 * log_y.exp().max(f64::MIN_POSITIVE)
+        if log_y < f64::MIN_POSITIVE.ln() {
+            // The higher-order correction is negligible. Round only after scaling.
+            return Ok((log_y + std::f64::consts::LN_2).exp());
+        }
+        2.0 * log_y.exp()
     };
-    x = x.max(f64::MIN_POSITIVE);
 
     // Safeguarded bracketed Halley / log-bisection steps on P(a, x/2) - p = 0.
     let mut lo = 0.0_f64;
     let mut hi = f64::INFINITY;
     let p_scale = p.min(1.0 - p);
     for _ in 0..64 {
+        if !x.is_finite() {
+            return Err(MathError::NonFiniteEvaluation);
+        }
         let y = 0.5 * x;
         let (pv, qv) = try_incomplete_gamma_pq_f64(a, y)?;
         let err = if p <= 0.5 { pv - p } else { (1.0 - p) - qv };
-        if err == 0.0 {
+        if err.abs() <= 4.0 * f64::EPSILON * p_scale {
             return Ok(x);
         }
         if err < 0.0 {
@@ -538,54 +574,38 @@ fn try_inv_chi_square_cdf_f64(p: f64, df: f64) -> Result<f64, MathError> {
         } else {
             hi = hi.min(x);
         }
-        if err.abs() <= 4.0 * f64::EPSILON * p_scale {
-            return Ok(x);
-        }
-        if hi.is_finite() && (hi - lo) <= 8.0 * f64::EPSILON * x.max(lo) {
+        if hi - lo <= 8.0 * f64::EPSILON * x || lo.next_up() >= hi {
             return Ok(x);
         }
 
-        // PDF f(x) = 0.5 * (a / y) * D(a, y) = (a / x) * D(a, y)
-        let pdf = (a / x) * gamma_edge_d(a, y);
-        let x_next = if pdf > 0.0 && pdf.is_finite() {
+        // Far out in a tail, a local step can jump many orders of magnitude
+        // or barely move. Tighten the bracket until the tail scales agree.
+        let pdf = 0.5 * gamma_density(a, y);
+        if err.abs() <= 0.5 * p_scale && pdf > 0.0 && pdf.is_finite() {
             let step_n = err / pdf;
             let ratio = (a - 1.0) / x - 0.5;
             let denom_h = (1.0 - 0.5 * step_n * ratio).clamp(0.25, 4.0);
             let cand = x - step_n / denom_h;
-            if cand > lo && cand < hi && cand.is_finite() {
-                cand
-            } else if hi.is_finite() {
-                if lo > 0.0 && hi > 4.0 * lo {
-                    (lo * hi).sqrt()
-                } else {
-                    0.5 * (lo + hi)
-                }
-            } else {
-                2.0 * x
+            if cand == x {
+                return Ok(x);
             }
-        } else if hi.is_finite() {
-            if lo > 0.0 && hi > 4.0 * lo {
-                (lo * hi).sqrt()
-            } else {
-                0.5 * (lo + hi)
+            if cand > lo && cand < hi {
+                x = cand;
+                continue;
             }
-        } else if err < 0.0 {
-            2.0 * x
-        } else {
-            0.25 * x
-        };
-
-        let dx = (x_next - x).abs();
-        x = x_next.max(f64::MIN_POSITIVE);
-        if dx <= 8.0 * f64::EPSILON * x {
-            return Ok(x);
         }
+        x = if hi.is_infinite() {
+            2.0 * x
+        } else if lo > 0.0 && hi > 4.0 * lo {
+            lo.sqrt() * hi.sqrt()
+        } else {
+            lo.midpoint(hi)
+        };
     }
-
-    Ok(x)
+    Err(MathError::MaxIterations)
 }
 
-/// Inverse central chi-square quantile function $F_{\chi^2_\nu}^{-1}(p)$ with exact AD jet.
+/// Inverse central chi-square quantile with analytic probability and finite-difference shape sensitivities.
 pub fn inv_chi_square_cdf<T: Real>(p: T, df: T) -> T {
     if !p.all_lanes_finite() || !df.all_lanes_finite() || df.val() <= 0.0 {
         return T::from_f64(f64::NAN);
@@ -599,22 +619,31 @@ pub fn inv_chi_square_cdf<T: Real>(p: T, df: T) -> T {
     if p.val() < 0.0 || p.val() > 1.0 {
         return T::from_f64(f64::NAN);
     }
+    // At one degree of freedom x = (π/2) p² + O(p⁴). Keep the jet even
+    // when the quantile rounds to zero and the density cannot be formed.
+    if df.val() == 1.0 && !df.has_nonzero_derivative_lanes() && p.val() < f64::MIN_POSITIVE.sqrt() {
+        return p * (p * std::f64::consts::FRAC_PI_2);
+    }
     let Ok(x_star) = try_inv_chi_square_cdf_f64(p.val(), df.val()) else {
         return T::from_f64(f64::NAN);
     };
+    if !df.has_nonzero_derivative_lanes() && !p.has_nonzero_derivative_lanes() {
+        return T::from_f64(x_star);
+    }
     let a = 0.5 * df.val();
     let y = 0.5 * x_star;
-    let pdf = (a / x_star) * gamma_edge_d(a, y);
+    let pdf = 0.5 * gamma_density(a, y);
     if pdf <= 0.0 || !pdf.is_finite() {
         return T::from_f64(x_star);
     }
     let dx_dp = 1.0 / pdf;
-    let f_prime_over_f = (a - 1.0) / x_star - 0.5;
-    let d2x_dp2 = -f_prime_over_f * dx_dp * dx_dp;
+    let log_density_change = |dx| (a - 1.0) * dx / x_star - 0.5 * dx;
+    let d2x_dp2 = -log_density_change(dx_dp) * dx_dp;
 
-    let (dx_ddf, d2x_ddf2, d2x_dpddf) = if df.has_nonzero_derivative_lanes()
-        || ql_ad::TapeScope::try_with_active(|_| ()).is_some()
-    {
+    if !df.has_nonzero_derivative_lanes() {
+        return lift_unary(p, x_star, dx_dp, d2x_dp2);
+    }
+    let (dx_ddf, d2x_ddf2, d2x_dpddf) = {
         let h = 1e-5 * df.val().max(1e-3);
         let dm = (df.val() - h).max(0.5 * df.val());
         let dp_v = df.val() + (df.val() - dm);
@@ -625,60 +654,35 @@ pub fn inv_chi_square_cdf<T: Real>(p: T, df: T) -> T {
         let d2 = (xp - 2.0 * x_star + xm) / (step * step);
         // d/d(df) (dx/dp) = d/d(df) (1 / f(x(p, df), df)) = -(f_x x_df + f_df) / f^2
         let f_df_over_f = 0.5 * (y.ln() - digamma_pos(a));
-        let dp_ddf = -dx_dp * (f_prime_over_f * d1 + f_df_over_f);
+        let dp_ddf = -dx_dp * (log_density_change(d1) + f_df_over_f);
         (d1, d2, dp_ddf)
-    } else {
-        (0.0, 0.0, 0.0)
     };
-
-    let mut term = Jet2Term::<2>::zero();
-    term.grad = [
-        ScaledJetCoeff::from_f64(dx_dp),
-        ScaledJetCoeff::from_f64(dx_ddf),
-    ];
-    term.hess = [
-        [
-            ScaledJetCoeff::from_f64(d2x_dp2),
-            ScaledJetCoeff::from_f64(d2x_dpddf),
-        ],
-        [
-            ScaledJetCoeff::from_f64(d2x_dpddf),
-            ScaledJetCoeff::from_f64(d2x_ddf2),
-        ],
-    ];
-    T::lift_jet2(&[p, df], x_star, &term)
+    lift_partials(
+        [p, df],
+        x_star,
+        [dx_dp, dx_ddf],
+        [[d2x_dp2, d2x_dpddf], [d2x_dpddf, d2x_ddf2]],
+    )
 }
 
-/// Non-central chi-square density $f_{\chi^{\prime 2}}(x; \nu, \lambda)$ and its $x$-derivative
-/// $\frac{\partial f}{\partial x}(x; \nu, \lambda)$, evaluated via mode-centered Poisson–Gamma
-/// weights with zero underflow across arbitrarily large `ncp` and `x`.
+/// Non-central chi-square density and its x derivative via the Poisson–Gamma mixture.
 fn noncentral_chi_square_pdf_and_dx_f64(x: f64, df: f64, ncp: f64) -> (f64, f64) {
     if x <= 0.0 || !x.is_finite() || df <= 0.0 || ncp < 0.0 {
         return (0.0, 0.0);
     }
     let y = 0.5 * x;
     let a = 0.5 * df;
+    let eval_term = |k: usize| {
+        let (density, slope) = gamma_density_and_dx(a + k as f64, y);
+        (0.5 * density, 0.25 * slope)
+    };
     if ncp == 0.0 {
-        let pdf = (a / x) * gamma_edge_d(a, y);
-        let dpdf = pdf * ((a - 1.0) / x - 0.5);
-        return (pdf, dpdf);
+        return eval_term(0);
     }
     let lam = 0.5 * ncp;
     let k0_f = lam.floor();
     let k0 = k0_f as usize;
-    let w0 = if k0 == 0 {
-        (-lam).exp()
-    } else {
-        gamma_edge_d(k0_f, lam)
-    };
-
-    let eval_term = |k: usize| -> (f64, f64) {
-        let ak = a + k as f64;
-        // g_{df + 2k}(x) = (ak / x) * D(ak, y)
-        let gk = (ak / x) * gamma_edge_d(ak, y);
-        let dgk = gk * ((ak - 1.0) / x - 0.5);
-        (gk, dgk)
-    };
+    let w0 = gamma_edge_d(k0_f, lam);
 
     let (g0, dg0) = eval_term(k0);
     let mut pdf = w0 * g0;
@@ -721,9 +725,11 @@ fn noncentral_chi_square_pdf_and_dx_f64(x: f64, df: f64, ncp: f64) -> (f64, f64)
     (pdf, dpdf)
 }
 
-/// Exact non-central chi-square CDF $F(x; \nu, \lambda)$ in `f64` via Benton–Krishnamoorthy
-/// mode-centered two-sided Poisson–Gamma summation with Chernoff tail bounds and refresh
-/// guards (`QuantLib::NonCentralCumulativeChiSquareDistribution`).
+// Keep the full 24-sigma Poisson window within two million terms per side.
+const SANKARAN_THRESHOLD: f64 = 1.0e10;
+
+/// Non-central chi-square CDF via mode-centered two-sided Poisson–Gamma summation.
+/// Above a noncentrality of 1e10, use the Sankaran approximation.
 pub fn try_noncentral_chi_square_cdf_f64(x: f64, df: f64, ncp: f64) -> Result<f64, MathError> {
     if !x.is_finite() || !df.is_finite() || !ncp.is_finite() {
         return Err(MathError::NonFiniteEvaluation);
@@ -739,6 +745,9 @@ pub fn try_noncentral_chi_square_cdf_f64(x: f64, df: f64, ncp: f64) -> Result<f6
     if ncp == 0.0 {
         return Ok(try_incomplete_gamma_pq_f64(a, y)?.0);
     }
+    if ncp > SANKARAN_THRESHOLD {
+        return Ok(noncentral_chi_square_sankaran_cdf(x, df, ncp));
+    }
 
     // Chernoff upper-tail bound (matching QuantLib `chisquaredistribution.cpp` lines 92-100):
     // When x >> df + ncp, avoid unnecessary work when complementary probability < 1e-16.
@@ -753,19 +762,9 @@ pub fn try_noncentral_chi_square_cdf_f64(x: f64, df: f64, ncp: f64) -> Result<f6
     }
 
     let lam = 0.5 * ncp;
-    // If lam is so huge (> 1e12) that sqrt(lam) > 1e6, Sankaran/Cornish-Fisher normal limit
-    // is accurate to < 1e-11 in O(1) time.
-    if lam > 1.0e12 {
-        return Ok(noncentral_chi_square_sankaran_cdf(x, df, ncp));
-    }
-
     let k0_f = lam.floor();
     let k0 = k0_f as usize;
-    let w0 = if k0 == 0 {
-        (-lam).exp()
-    } else {
-        gamma_edge_d(k0_f, lam)
-    };
+    let w0 = gamma_edge_d(k0_f, lam);
 
     // Choose complementary Q-summation when y >= a + k0 so probabilities near 1 retain full digits
     // and forward recurrence Q_{k+1} = Q_k + G_k is purely additive!
@@ -773,7 +772,7 @@ pub fn try_noncentral_chi_square_cdf_f64(x: f64, df: f64, ncp: f64) -> Result<f6
     let (p0, q0) = try_incomplete_gamma_pq_f64(a + k0_f, y)?;
     let g0 = gamma_edge_d(a + k0_f, y);
 
-    let max_steps = ((24.0 * lam.sqrt() + 500.0) as usize).min(2_000_000);
+    let max_steps = (24.0 * lam.sqrt() + 500.0) as usize;
     let mut sum = w0 * if use_upper_q { q0 } else { p0 };
     let mut w_sum = w0;
 
@@ -889,9 +888,8 @@ pub fn try_noncentral_chi_square_cdf_f64(x: f64, df: f64, ncp: f64) -> Result<f6
     })
 }
 
-/// Non-central chi-square CDF $F_{\chi^{\prime 2}}(x; \text{df}, \text{ncp})$ with exact
-/// first- and second-order AD (`Dual` / `Dual2` / `TapeVar`) sensitivities wrt `(x, df, ncp)`
-/// for exact CEV & CIR pricing (`QuantLib::NonCentralCumulativeChiSquareDistribution`).
+/// Non-central chi-square CDF with AD sensitivities. The Poisson mixture uses
+/// finite differences for degrees of freedom. Above 1e10, differentiate Sankaran directly.
 pub fn noncentral_chi_square_cdf<T: Real>(x: T, df: T, ncp: T) -> T {
     if !x.all_lanes_finite()
         || !df.all_lanes_finite()
@@ -907,6 +905,9 @@ pub fn noncentral_chi_square_cdf<T: Real>(x: T, df: T, ncp: T) -> T {
     let xv = x.val();
     let dfv = df.val();
     let ncpv = ncp.val();
+    if ncpv > SANKARAN_THRESHOLD {
+        return noncentral_chi_square_sankaran_cdf(x, df, ncp);
+    }
     let Ok(val) = try_noncentral_chi_square_cdf_f64(xv, dfv, ncpv) else {
         return T::from_f64(f64::NAN);
     };
@@ -919,25 +920,23 @@ pub fn noncentral_chi_square_cdf<T: Real>(x: T, df: T, ncp: T) -> T {
     // F_ncp_ncp = 0.5 * (f(x; df + 2, ncp) - f(x; df + 4, ncp))
     let need_ad = x.has_nonzero_derivative_lanes()
         || df.has_nonzero_derivative_lanes()
-        || ncp.has_nonzero_derivative_lanes()
-        || ql_ad::TapeScope::try_with_active(|_| ()).is_some();
+        || ncp.has_nonzero_derivative_lanes();
     if !need_ad {
         return T::from_f64(val);
     }
 
-    let (f0, df0_dx) = noncentral_chi_square_pdf_and_dx_f64(xv, dfv, ncpv);
+    let (fx, fxx) = noncentral_chi_square_pdf_and_dx_f64(xv, dfv, ncpv);
+    if !df.has_nonzero_derivative_lanes() && !ncp.has_nonzero_derivative_lanes() {
+        return lift_unary(x, val, fx, fxx);
+    }
     let (f2, _) = noncentral_chi_square_pdf_and_dx_f64(xv, dfv + 2.0, ncpv);
     let (f4, _) = noncentral_chi_square_pdf_and_dx_f64(xv, dfv + 4.0, ncpv);
 
-    let fx = f0;
     let fncp = -f2;
-    let fxx = df0_dx;
-    let fx_ncp = 0.5 * (f2 - f0);
+    let fx_ncp = 0.5 * (f2 - fx);
     let fncp_ncp = 0.5 * (f2 - f4);
 
-    let (fdf, fdf_df, fx_df, fdf_ncp) = if df.has_nonzero_derivative_lanes()
-        || ql_ad::TapeScope::try_with_active(|_| ()).is_some()
-    {
+    let (fdf, fdf_df, fx_df, fdf_ncp) = if df.has_nonzero_derivative_lanes() {
         let h = 1e-5 * dfv.max(1e-3);
         let dm = (dfv - h).max(0.5 * dfv);
         let dp = dfv + (dfv - dm);
@@ -964,30 +963,16 @@ pub fn noncentral_chi_square_cdf<T: Real>(x: T, df: T, ncp: T) -> T {
         (0.0, 0.0, 0.0, 0.0)
     };
 
-    let mut term = Jet2Term::<3>::zero();
-    term.grad = [
-        ScaledJetCoeff::from_f64(fx),
-        ScaledJetCoeff::from_f64(fdf),
-        ScaledJetCoeff::from_f64(fncp),
-    ];
-    term.hess = [
+    lift_partials(
+        [x, df, ncp],
+        val,
+        [fx, fdf, fncp],
         [
-            ScaledJetCoeff::from_f64(fxx),
-            ScaledJetCoeff::from_f64(fx_df),
-            ScaledJetCoeff::from_f64(fx_ncp),
+            [fxx, fx_df, fx_ncp],
+            [fx_df, fdf_df, fdf_ncp],
+            [fx_ncp, fdf_ncp, fncp_ncp],
         ],
-        [
-            ScaledJetCoeff::from_f64(fx_df),
-            ScaledJetCoeff::from_f64(fdf_df),
-            ScaledJetCoeff::from_f64(fdf_ncp),
-        ],
-        [
-            ScaledJetCoeff::from_f64(fx_ncp),
-            ScaledJetCoeff::from_f64(fdf_ncp),
-            ScaledJetCoeff::from_f64(fncp_ncp),
-        ],
-    ];
-    T::lift_jet2(&[x, df, ncp], val, &term)
+    )
 }
 
 /// Sankaran (1963) 3-moment normal power approximation to the non-central chi-square CDF
@@ -1004,14 +989,33 @@ pub fn noncentral_chi_square_sankaran_cdf<T: Real>(x: T, df: T, ncp: T) -> T {
     if x.val() <= 0.0 {
         return T::zero();
     }
-    let sum1 = df + ncp;
-    let sum2 = df + ncp * 2.0;
-    let sum3 = df + ncp * 3.0;
+    // Scale before squaring and subtract the larger term first near the mean.
+    let scale = df.val().max(ncp.val()).max(1.0);
+    let (major, minor) = if df.val() >= ncp.val() {
+        (df, ncp)
+    } else {
+        (ncp, df)
+    };
+    let offset = (x - major) / scale - minor / scale;
+    if scale > SANKARAN_THRESHOLD && offset.val().abs() > 128.0 / scale.sqrt() {
+        return if offset.val() > 0.0 {
+            T::one()
+        } else {
+            T::zero()
+        };
+    }
+    let sum1 = df / scale + ncp / scale;
+    let sum2 = sum1 + ncp / scale;
+    let sum3 = sum2 + ncp / scale;
     let h = T::one() - (sum1 * sum3 * 2.0) / (sum2 * sum2 * 3.0);
-    let p = sum2 / (sum1 * sum1);
+    let p = sum2 / (sum1 * sum1) / scale;
     let m = (h - T::one()) * (T::one() - h * 3.0);
-    let num = (x / sum1).pow(h)
-        - (T::one() + h * p * (h - T::one() - (T::from_f64(2.0) - h) * m * p * 0.5));
+    let power = if offset.val().abs() < 0.5 * sum1.val() {
+        (h * (offset / sum1).ln_1p()).exp_m1()
+    } else {
+        (x / scale / sum1).pow(h) - T::one()
+    };
+    let num = power - h * p * (h - T::one() - (T::from_f64(2.0) - h) * m * p * 0.5);
     let den = h * (p * 2.0).sqrt() * (T::one() + m * p * 0.5);
     (num / den).norm_cdf()
 }
@@ -1063,24 +1067,35 @@ fn log_factorial_u64(k: u64) -> f64 {
     }
 }
 
+// D(k, λ) is the Poisson mass. Use its log derivatives near the mode
+// and adjacent masses near zero, where division by λ would lose the jet.
+fn poisson_mass_jet(k: u64, rate: f64) -> (f64, f64, f64) {
+    let n = k as f64;
+    let mass = gamma_edge_d(n, rate);
+    if k == 0 {
+        return (mass, -mass, mass);
+    }
+    if rate >= 0.5 * n {
+        let score = (n - rate) / rate;
+        return (mass, mass * score, mass * (score * score - n / rate / rate));
+    }
+    let prev = gamma_edge_d(n - 1.0, rate);
+    let prev2 = if k == 1 {
+        0.0
+    } else {
+        gamma_edge_d(n - 2.0, rate)
+    };
+    (mass, prev - mass, prev2 - 2.0 * prev + mass)
+}
+
 /// Poisson probability mass function $P(X = k) = \frac{\lambda^k e^{-\lambda}}{k!}$
 /// (`QuantLib::PoissonDistribution`), generic over `T: Real`.
 pub fn poisson_pmf<T: Real>(k: u64, lambda: T) -> T {
     if !lambda.all_lanes_finite() || lambda.val() < 0.0 {
         return T::from_f64(f64::NAN);
     }
-    match k {
-        0 => (-lambda).exp(),
-        1 => lambda * (-lambda).exp(),
-        2 => lambda * lambda * (-lambda).exp() * 0.5,
-        _ => {
-            if lambda.val() == 0.0 {
-                T::zero()
-            } else {
-                (lambda.ln() * (k as f64) - lambda - T::from_f64(log_factorial_u64(k))).exp()
-            }
-        }
-    }
+    let (mass, first, second) = poisson_mass_jet(k, lambda.val());
+    lift_unary(lambda, mass, first, second)
 }
 
 /// Poisson cumulative distribution function $P(X \le k) = Q(k + 1, \lambda)$
@@ -1089,15 +1104,11 @@ pub fn poisson_cdf<T: Real>(k: u64, lambda: T) -> T {
     if !lambda.all_lanes_finite() || lambda.val() < 0.0 {
         return T::from_f64(f64::NAN);
     }
-    if lambda.val() == 0.0 {
-        return match k {
-            0 => (-lambda).exp(),
-            1 => (-lambda).exp() * (T::one() + lambda),
-            2 => (-lambda).exp() * (T::one() + lambda + lambda * lambda * 0.5),
-            _ => T::one(),
-        };
-    }
-    incomplete_gamma_q(T::from_f64((k + 1) as f64), lambda)
+    let Ok((_, cdf)) = try_incomplete_gamma_pq_f64(k as f64 + 1.0, lambda.val()) else {
+        return T::from_f64(f64::NAN);
+    };
+    let (mass, first, _) = poisson_mass_jet(k, lambda.val());
+    lift_unary(lambda, cdf, -mass, -first)
 }
 
 /// Regularized incomplete beta function $I_x(a, b)$ in `f64` matching `QuantLib::incompleteBetaFunction`.
@@ -1279,40 +1290,12 @@ pub fn binomial_cdf<T: Real>(k: u64, n: u64, p: T) -> T {
     let d1 = -log_deriv.exp();
     let d2 = d1 * ((a - 1.0) / pv - (b - 1.0) / (1.0 - pv));
 
-    let mut term = Jet2Term::<1>::zero();
-    term.grad = [ScaledJetCoeff::from_f64(d1)];
-    term.hess = [[ScaledJetCoeff::from_f64(d2)]];
-    T::lift_jet2(&[p], val, &term)
+    lift_unary(p, val, d1, d2)
 }
 
 // ============================================================================
 // 3. Modified Bessel Functions I_nu(x) & K_nu(x) (`ql/math/modifiedbessel.cpp`)
 // ============================================================================
-
-/// Reciprocal gamma $1 / \Gamma(z)$ valid for ALL real $z \in (-\infty, \infty)$
-/// (including negative non-integers via Euler reflection $-\sin(\pi z)\Gamma(1 - z)/\pi$,
-/// and exact $0$ at non-positive integer poles).
-fn inv_tgamma_real(z: f64) -> f64 {
-    if z <= 0.0 && z == z.floor() {
-        return 0.0;
-    }
-    if z >= 0.5 {
-        (-libm::lgamma(z)).exp()
-    } else {
-        // Gamma(z) * Gamma(1 - z) = pi / sin(pi * z)  =>  1 / Gamma(z) = sin(pi * z) * Gamma(1 - z) / pi
-        let sin_pi_z = (std::f64::consts::PI * z).sin();
-        if sin_pi_z == 0.0 {
-            0.0
-        } else {
-            let log_g = libm::lgamma(1.0 - z);
-            if log_g > 700.0 {
-                sin_pi_z.signum() * f64::INFINITY
-            } else {
-                sin_pi_z * log_g.exp() / std::f64::consts::PI
-            }
-        }
-    }
-}
 
 /// Even Taylor coefficients `c_{2m}` of `1 / Gamma(1 + mu)` for `gamma_2(mu)`.
 const INV_GAMMA_EVEN_COEFFS: [f64; 13] = [
@@ -1348,6 +1331,57 @@ const INV_GAMMA_NEG_ODD_COEFFS: [f64; 13] = [
     1.181_259_301_697_458_8e-16,
 ];
 
+// Direct derivatives of x^(-k-1/2) avoid cancellation between adjacent
+// orders of exp(-x) I_nu(x). Limit the leading correction to four to bound
+// cancellation in the alternating sum.
+fn bessel_i_hankel(nu: f64, x: f64) -> Option<(f64, f64, f64)> {
+    if x < 25.0 || nu > 2.0 * std::f64::consts::SQRT_2 * x.sqrt() {
+        return None;
+    }
+    let mut term = 1.0;
+    let (mut value, mut first, mut second) = (1.0, -0.5, 0.75);
+    for k in 1..40 {
+        let k = k as f64;
+        let odd = 2.0 * k - 1.0;
+        term *= (odd * odd / x - 4.0 * (nu / x) * nu) / (8.0 * k);
+        value += term;
+        first -= (k + 0.5) * term;
+        second += (k + 0.5) * (k + 1.5) * term;
+        if term.abs() * (k + 1.5).powi(2) <= f64::EPSILON * value.abs() {
+            break;
+        }
+    }
+    let scale = 1.0 / (std::f64::consts::TAU.sqrt() * x.sqrt());
+    Some((value * scale, first * scale / x, second * scale / x / x))
+}
+
+// Outside the fixed-order regime the positive series widens as sqrt(x).
+// Use Debye's uniform expansion through 1/hypot(x, nu)^3 for x >= 4096.
+fn bessel_i_uniform<T: Real>(nu: f64, x: T, weighted: bool) -> T {
+    if nu / x.val() > 2.0 {
+        return T::zero(); // Even the unscaled exponential is below exp(-2600).
+    }
+    let z = T::from_f64(nu) / x;
+    let r = (T::one() + z * z).sqrt();
+    let inv = T::one() / r / x;
+    let t = z / r;
+    let u = t * t;
+    let p1 = (T::from_f64(3.) - u * 5.) / 24.;
+    let p2 = ((u * 385. - 462.) * u + 81.) / 1152.;
+    let p3 = (((u * -425425. + 765765.) * u - 369603.) * u + 30375.) / 414720.;
+    let series = T::one() + inv * (p1 + inv * (p2 + inv * p3));
+    // z / (1 + r) = (r - 1) / z, keeping the small scaled exponent.
+    let q = z / (T::one() + r);
+    let a = q - (z + z * q).ln_1p();
+    let exponent = if weighted {
+        a * nu
+    } else {
+        a.mul_add(T::from_f64(nu), x)
+    };
+    let log_scale = (x.ln() + r.ln() + std::f64::consts::TAU.ln()) * 0.5;
+    (exponent - log_scale).exp() * series
+}
+
 fn bessel_i_f64_impl(mut nu: f64, x: f64, exp_weighted: bool) -> Result<f64, MathError> {
     if !nu.is_finite() || x.is_nan() {
         return Err(MathError::NonFiniteEvaluation);
@@ -1368,82 +1402,58 @@ fn bessel_i_f64_impl(mut nu: f64, x: f64, exp_weighted: bool) -> Result<f64, Mat
         };
     }
 
-    if nu < 0.0 && x >= 2.0 {
-        let anu = -nu;
-        let i_pos = bessel_i_f64_impl(anu, x, exp_weighted)?;
-        let sin_term = (std::f64::consts::PI * anu).sin();
-        if sin_term == 0.0 {
-            return Ok(i_pos);
-        }
-        let k_pos = bessel_k_f64_impl(anu, x, exp_weighted)?;
-        return Ok(i_pos + (2.0 / std::f64::consts::PI) * sin_term * k_pos);
+    if nu < 0.0 {
+        // Reflection with argument reduction near negative integer orders.
+        let order = -nu;
+        let n = order.round();
+        let sin = (std::f64::consts::PI * (order - n)).sin();
+        let sin = if n % 2.0 == 0.0 { sin } else { -sin };
+        let i = bessel_i_f64_impl(order, x, exp_weighted)?;
+        let k = bessel_k_f64_impl(order, x, exp_weighted)?;
+        return Ok(i + std::f64::consts::FRAC_2_PI * sin * k);
     }
 
-    let cutoff = 25.0 + 0.5 * nu.abs();
-    if x < cutoff {
-        let half_x = 0.5 * x;
-        let y = half_x * half_x;
-        if nu >= 0.0 {
-            let log_pref =
-                nu * half_x.ln() - libm::lgamma(1.0 + nu) - if exp_weighted { x } else { 0.0 };
-            if log_pref < -745.0 {
-                return Ok(0.0);
-            }
-            let mut sum = 1.0_f64;
-            let mut b_k = 1.0_f64;
-            for k in 1..1000_usize {
-                let denom = k as f64 * (k as f64 + nu);
-                b_k *= y / denom;
-                sum += b_k;
-                if b_k <= sum * f64::EPSILON {
-                    return Ok(log_pref.exp() * sum);
-                }
-            }
-            Err(MathError::MaxIterations)
+    if let Some((scaled, _, _)) = bessel_i_hankel(nu, x) {
+        return Ok(if exp_weighted {
+            scaled
+        } else if x > 700.0 {
+            (x + scaled.ln()).exp()
         } else {
-            let inv_g = inv_tgamma_real(1.0 + nu);
-            let alpha = half_x.powf(nu) * inv_g;
-            let mut sum = alpha;
-            let mut b_k = alpha;
-            for k in 1..1000_usize {
-                let denom = k as f64 * (k as f64 + nu);
-                b_k *= y / denom;
-                sum += b_k;
-                if k as f64 > nu.abs() + 2.0 && b_k.abs() <= sum.abs() * f64::EPSILON {
-                    let w = if exp_weighted { (-x).exp() } else { 1.0 };
-                    return Ok(sum * w);
-                }
-            }
-            Err(MathError::MaxIterations)
-        }
-    } else {
-        // Hankel asymptotic expansion for large x >= 13 + 0.5 * |nu|.
-        let mu = 4.0 * nu * nu;
-        let mut na_k = 1.0;
-        let mut da_k = 1.0;
-        let mut sign = 1.0;
-        let mut s1 = 1.0;
-        let mut prev_abs = f64::INFINITY;
-        for k in 1..40_usize {
-            sign = -sign;
-            let odd = 2.0 * k as f64 - 1.0;
-            na_k *= mu - odd * odd;
-            da_k *= 8.0 * k as f64 * x;
-            let a_k = na_k / da_k;
-            let cur_abs = a_k.abs();
-            if k as f64 > nu.abs() + 2.0 && cur_abs > prev_abs {
-                break;
-            }
-            s1 += sign * a_k;
-            if cur_abs <= f64::EPSILON * s1.abs() {
-                break;
-            }
-            prev_abs = cur_abs;
-        }
-        let pref = 1.0 / (std::f64::consts::TAU * x).sqrt();
-        let w1 = if exp_weighted { 1.0 } else { x.exp() };
-        Ok(pref * w1 * s1)
+            x.exp() * scaled
+        });
     }
+    if x >= 4096.0 {
+        return Ok(bessel_i_uniform(nu, x, exp_weighted));
+    }
+
+    // exp(-x) I_nu(x) = sum_k D(k,x/2) D(k+nu,x/2). Sum relative to
+    // the largest positive term, then restore the requested scaling once.
+    let half = 0.5 * x;
+    if half == 0.0 {
+        return Ok((nu * (x.ln() - std::f64::consts::LN_2) - libm::lgamma(1.0 + nu)).exp());
+    }
+    let mode = (0.5 * (x.hypot(nu) - nu)).floor();
+    let log_mass = |k| {
+        let (log, divisor) = gamma_edge_parts(k, half);
+        log - divisor.ln()
+    };
+    let log_peak = log_mass(mode) + log_mass(mode + nu) + if exp_weighted { 0.0 } else { x };
+    let (mut lower, mut upper, mut sum) = (1.0, 1.0, 1.0);
+    for step in 1..=4096 {
+        let lo = mode - step as f64 + 1.0;
+        let hi = mode + step as f64;
+        if lo > 0.0 {
+            lower *= (lo / half) * ((lo + nu) / half);
+        } else {
+            lower = 0.0;
+        }
+        upper *= (half / hi) * (half / (hi + nu));
+        sum += lower + upper;
+        if lower + upper <= sum * f64::EPSILON {
+            return Ok((log_peak + sum.ln()).exp());
+        }
+    }
+    Err(MathError::MaxIterations)
 }
 
 /// Temme (1975) cancellation-free small-`x` evaluation of `K_{|nu|}(x)` (or
@@ -1466,7 +1476,7 @@ fn bessel_k_temme_small_x(anu: f64, x: f64, exp_weighted: bool) -> f64 {
         gamma1 = gamma1 * mu2 + c;
     }
 
-    let y = (2.0 / x).ln();
+    let y = std::f64::consts::LN_2 - x.ln();
     let sigma = mu * y;
     let pimu_over_sin = if mu.abs() < 1e-4 {
         let pm = std::f64::consts::PI * mu;
@@ -1513,7 +1523,7 @@ fn bessel_k_temme_small_x(anu: f64, x: f64, exp_weighted: bool) -> f64 {
     if n == 0 {
         return km_prev;
     }
-    let mut km_curr = (2.0 / x) * sum_k1 * weight;
+    let mut km_curr = (2.0 * sum_k1 * weight) / x;
     for j in 1..n {
         let km_next = km_prev + (2.0 * (mu + j as f64) / x) * km_curr;
         km_prev = km_curr;
@@ -1607,131 +1617,74 @@ fn bessel_k_f64_impl(nu: f64, x: f64, exp_weighted: bool) -> Result<f64, MathErr
     Ok(bessel_k_temme_small_x(anu, x, exp_weighted))
 }
 
-/// Modified Bessel function of the first kind $I_\nu(x)$ (`QuantLib::modifiedBesselFunction_i`),
-/// generic over `T: Real` with exact closed-form `Dual` / `Dual2` jets wrt $x$.
+#[derive(Clone, Copy, PartialEq)]
+enum BesselKind {
+    I,
+    K,
+}
+
+fn modified_bessel<T: Real>(kind: BesselKind, nu: f64, x: T, weighted: bool) -> T {
+    if !nu.is_finite() || !x.all_lanes_finite() || x.val() < 0.0 {
+        return T::from_f64(f64::NAN);
+    }
+    if kind == BesselKind::K && weighted && x.val() == 0.0 {
+        return T::from_f64(f64::NAN);
+    }
+    let nu = if nu.fract() == 0.0 { nu.abs() } else { nu };
+    if kind == BesselKind::I && weighted {
+        // The reflection term exp(-x) K_|nu|(x) is negligible in these ranges.
+        if let Some((value, first, second)) = bessel_i_hankel(nu.abs(), x.val()) {
+            return lift_unary(x, value, first, second);
+        }
+        if x.val() >= 4096.0 && nu >= -x.val() {
+            return bessel_i_uniform(nu.abs(), x, true);
+        }
+    }
+    let eval = match kind {
+        BesselKind::I => bessel_i_f64_impl,
+        BesselKind::K => bessel_k_f64_impl,
+    };
+    let at = |order| eval(order, x.val(), weighted).unwrap_or(f64::NAN);
+    let value = at(nu);
+    // At zero, only integer I orders have a regular two-sided Taylor series.
+    if !x.has_nonzero_derivative_lanes()
+        || (x.val() == 0.0 && (kind == BesselKind::K || nu.fract() != 0.0))
+    {
+        return T::from_f64(value);
+    }
+    // I' is the average of adjacent orders. K' takes the opposite sign.
+    let avg = at(nu - 1.0).midpoint(at(nu + 1.0));
+    let first = if kind == BesselKind::I { avg } else { -avg };
+    let second = if T::needs_second_order() {
+        value.midpoint(at(nu - 2.0).midpoint(at(nu + 2.0)))
+    } else {
+        0.0
+    };
+    if weighted {
+        lift_unary(x, value, first - value, second - 2.0 * first + value)
+    } else {
+        lift_unary(x, value, first, second)
+    }
+}
+
+/// Modified Bessel function of the first kind $I_\nu(x)$.
 pub fn modified_bessel_i<T: Real>(nu: f64, x: T) -> T {
-    if !nu.is_finite() || !x.all_lanes_finite() || x.val() < 0.0 {
-        return T::from_f64(f64::NAN);
-    }
-    let xv = x.val();
-    let Ok(val) = bessel_i_f64_impl(nu, xv, false) else {
-        return T::from_f64(f64::NAN);
-    };
-    let need_ad =
-        x.has_nonzero_derivative_lanes() || ql_ad::TapeScope::try_with_active(|_| ()).is_some();
-    if !need_ad || xv == 0.0 {
-        return T::from_f64(val);
-    }
-    // Exact recurrence identities:
-    // I_nu'(x) = 0.5 * (I_{nu-1}(x) + I_{nu+1}(x))
-    // I_nu''(x) = 0.25 * (I_{nu-2}(x) + 2*I_nu(x) + I_{nu+2}(x))
-    let im1 = bessel_i_f64_impl(nu - 1.0, xv, false).unwrap_or(f64::NAN);
-    let ip1 = bessel_i_f64_impl(nu + 1.0, xv, false).unwrap_or(f64::NAN);
-    let im2 = bessel_i_f64_impl(nu - 2.0, xv, false).unwrap_or(f64::NAN);
-    let ip2 = bessel_i_f64_impl(nu + 2.0, xv, false).unwrap_or(f64::NAN);
-    let d1 = 0.5 * (im1 + ip1);
-    let d2 = 0.25 * (im2 + 2.0 * val + ip2);
-
-    let mut term = Jet2Term::<1>::zero();
-    term.grad = [ScaledJetCoeff::from_f64(d1)];
-    term.hess = [[ScaledJetCoeff::from_f64(d2)]];
-    T::lift_jet2(&[x], val, &term)
+    modified_bessel(BesselKind::I, nu, x, false)
 }
 
-/// Modified Bessel function of the second kind $K_\nu(x)$ (`QuantLib::modifiedBesselFunction_k`),
-/// generic over `T: Real` with exact closed-form `Dual` / `Dual2` jets wrt $x$.
+/// Modified Bessel function of the second kind $K_\nu(x)$.
 pub fn modified_bessel_k<T: Real>(nu: f64, x: T) -> T {
-    if !nu.is_finite() || !x.all_lanes_finite() || x.val() <= 0.0 {
-        return if x.all_lanes_finite() && x.val() == 0.0 && nu.is_finite() {
-            T::from_f64(f64::INFINITY)
-        } else {
-            T::from_f64(f64::NAN)
-        };
-    }
-    let xv = x.val();
-    let Ok(val) = bessel_k_f64_impl(nu, xv, false) else {
-        return T::from_f64(f64::NAN);
-    };
-    let need_ad =
-        x.has_nonzero_derivative_lanes() || ql_ad::TapeScope::try_with_active(|_| ()).is_some();
-    if !need_ad {
-        return T::from_f64(val);
-    }
-    // Exact recurrence identities:
-    // K_nu'(x) = -0.5 * (K_{nu-1}(x) + K_{nu+1}(x))
-    // K_nu''(x) = 0.25 * (K_{nu-2}(x) + 2*K_nu(x) + K_{nu+2}(x))
-    let km1 = bessel_k_f64_impl(nu - 1.0, xv, false).unwrap_or(f64::NAN);
-    let kp1 = bessel_k_f64_impl(nu + 1.0, xv, false).unwrap_or(f64::NAN);
-    let km2 = bessel_k_f64_impl(nu - 2.0, xv, false).unwrap_or(f64::NAN);
-    let kp2 = bessel_k_f64_impl(nu + 2.0, xv, false).unwrap_or(f64::NAN);
-    let d1 = -0.5 * (km1 + kp1);
-    let d2 = 0.25 * (km2 + 2.0 * val + kp2);
-
-    let mut term = Jet2Term::<1>::zero();
-    term.grad = [ScaledJetCoeff::from_f64(d1)];
-    term.hess = [[ScaledJetCoeff::from_f64(d2)]];
-    T::lift_jet2(&[x], val, &term)
+    modified_bessel(BesselKind::K, nu, x, false)
 }
 
-/// Exponentially weighted modified Bessel function $e^{-x} I_\nu(x)$
-/// (`QuantLib::modifiedBesselFunction_i_exponentiallyWeighted`).
+/// Exponentially weighted modified Bessel function $e^{-x} I_\nu(x)$.
 pub fn modified_bessel_i_exp_weighted<T: Real>(nu: f64, x: T) -> T {
-    if !nu.is_finite() || !x.all_lanes_finite() || x.val() < 0.0 {
-        return T::from_f64(f64::NAN);
-    }
-    let xv = x.val();
-    let Ok(val) = bessel_i_f64_impl(nu, xv, true) else {
-        return T::from_f64(f64::NAN);
-    };
-    let need_ad =
-        x.has_nonzero_derivative_lanes() || ql_ad::TapeScope::try_with_active(|_| ()).is_some();
-    if !need_ad || xv == 0.0 {
-        return T::from_f64(val);
-    }
-    let im1 = bessel_i_f64_impl(nu - 1.0, xv, true).unwrap_or(f64::NAN);
-    let ip1 = bessel_i_f64_impl(nu + 1.0, xv, true).unwrap_or(f64::NAN);
-    let im2 = bessel_i_f64_impl(nu - 2.0, xv, true).unwrap_or(f64::NAN);
-    let ip2 = bessel_i_f64_impl(nu + 2.0, xv, true).unwrap_or(f64::NAN);
-    // d/dx [e^{-x} I_nu] = e^{-x} (I_nu' - I_nu), d^2/dx^2 = e^{-x} (I_nu'' - 2*I_nu' + I_nu)
-    let di = 0.5 * (im1 + ip1);
-    let d2i = 0.25 * (im2 + 2.0 * val + ip2);
-    let d1 = di - val;
-    let d2 = d2i - 2.0 * di + val;
-
-    let mut term = Jet2Term::<1>::zero();
-    term.grad = [ScaledJetCoeff::from_f64(d1)];
-    term.hess = [[ScaledJetCoeff::from_f64(d2)]];
-    T::lift_jet2(&[x], val, &term)
+    modified_bessel(BesselKind::I, nu, x, true)
 }
 
-/// Exponentially weighted modified Bessel function $e^{-x} K_\nu(x)$
-/// (`QuantLib::modifiedBesselFunction_k_exponentiallyWeighted`).
+/// Exponentially weighted modified Bessel function $e^{-x} K_\nu(x)$.
 pub fn modified_bessel_k_exp_weighted<T: Real>(nu: f64, x: T) -> T {
-    if !nu.is_finite() || !x.all_lanes_finite() || x.val() <= 0.0 {
-        return T::from_f64(f64::NAN);
-    }
-    let xv = x.val();
-    let Ok(val) = bessel_k_f64_impl(nu, xv, true) else {
-        return T::from_f64(f64::NAN);
-    };
-    let need_ad =
-        x.has_nonzero_derivative_lanes() || ql_ad::TapeScope::try_with_active(|_| ()).is_some();
-    if !need_ad {
-        return T::from_f64(val);
-    }
-    let km1 = bessel_k_f64_impl(nu - 1.0, xv, true).unwrap_or(f64::NAN);
-    let kp1 = bessel_k_f64_impl(nu + 1.0, xv, true).unwrap_or(f64::NAN);
-    let km2 = bessel_k_f64_impl(nu - 2.0, xv, true).unwrap_or(f64::NAN);
-    let kp2 = bessel_k_f64_impl(nu + 2.0, xv, true).unwrap_or(f64::NAN);
-    let dk = -0.5 * (km1 + kp1);
-    let d2k = 0.25 * (km2 + 2.0 * val + kp2);
-    let d1 = dk - val;
-    let d2 = d2k - 2.0 * dk + val;
-
-    let mut term = Jet2Term::<1>::zero();
-    term.grad = [ScaledJetCoeff::from_f64(d1)];
-    term.hess = [[ScaledJetCoeff::from_f64(d2)]];
-    T::lift_jet2(&[x], val, &term)
+    modified_bessel(BesselKind::K, nu, x, true)
 }
 
 // ============================================================================
@@ -1744,16 +1697,19 @@ pub fn modified_bessel_k_exp_weighted<T: Real>(nu: f64, x: T) -> T {
 pub struct IncrementalStatistics {
     count: usize,
     weight_sum: f64,
-    mean_val: f64,
-    s2: f64,
-    s3: f64,
-    s4: f64,
+    // Weighted central moments per unit weight, in power-of-two units.
+    unit: f64,
+    mean_val: Dd,
+    m2: f64,
+    m3: f64,
+    m4: f64,
     min_val: f64,
     max_val: f64,
     downside_target: f64,
     downside_count: usize,
     downside_weight_sum: f64,
-    downside_s2: f64,
+    downside_unit: f64,
+    downside_m2: f64,
 }
 
 impl Default for IncrementalStatistics {
@@ -1767,16 +1723,18 @@ impl IncrementalStatistics {
         Self {
             count: 0,
             weight_sum: 0.0,
-            mean_val: 0.0,
-            s2: 0.0,
-            s3: 0.0,
-            s4: 0.0,
+            unit: 0.0,
+            mean_val: Dd(0., 0.),
+            m2: 0.0,
+            m3: 0.0,
+            m4: 0.0,
             min_val: f64::INFINITY,
             max_val: f64::NEG_INFINITY,
             downside_target: 0.0,
             downside_count: 0,
             downside_weight_sum: 0.0,
-            downside_s2: 0.0,
+            downside_unit: 0.0,
+            downside_m2: 0.0,
         }
     }
 
@@ -1797,13 +1755,21 @@ impl IncrementalStatistics {
 
     /// Add a sample with non-negative weight (`QuantLib::IncrementalStatistics::add`).
     pub fn add_weighted(&mut self, value: f64, weight: f64) -> Result<(), MathError> {
-        if !value.is_finite() || !weight.is_finite() {
+        if !value.is_finite() || !weight.is_finite() || !self.downside_target.is_finite() {
             return Err(MathError::NonFiniteEvaluation);
         }
         if weight < 0.0 {
             return Err(MathError::NotBracketed);
         }
-        self.count += 1;
+        let w_old = self.weight_sum;
+        let w_new = w_old + weight;
+        if !w_new.is_finite() {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or(MathError::NonFiniteEvaluation)?;
         if value < self.min_val {
             self.min_val = value;
         }
@@ -1812,29 +1778,50 @@ impl IncrementalStatistics {
         }
 
         if weight > 0.0 {
-            let w_old = self.weight_sum;
-            let w_new = w_old + weight;
-            let delta = value - self.mean_val;
-            let delta_w = (weight / w_new) * delta;
-            let term1 = w_old * delta_w;
-
-            // Update 4th, 3rd, 2nd central sums in descending order (Pébay 2008).
-            let delta2 = delta * delta;
-            let ratio_w2 = (w_old * w_old - w_old * weight + weight * weight) / (w_new * w_new);
-            self.s4 += term1 * delta * delta2 * ratio_w2 + 6.0 * delta_w * delta_w * self.s2
-                - 4.0 * delta_w * self.s3;
-            self.s3 += term1 * delta2 * ((w_old - weight) / w_new) - 3.0 * delta_w * self.s2;
-            self.s2 += term1 * delta;
-            self.mean_val += delta_w;
+            let unit = magnitude_unit(value);
+            if unit > self.unit {
+                let ratio = self.unit / unit;
+                self.mean_val = dd_mul_f64(self.mean_val, ratio);
+                self.m2 *= ratio * ratio;
+                self.m3 *= ratio.powi(3);
+                self.m4 *= ratio.powi(4);
+                self.unit = unit;
+            }
+            // Retain a fractional mean update even when the data are only one ULP apart.
+            let x = value / self.unit;
+            let delta = (x - self.mean_val.0) - self.mean_val.1;
+            let (old, new) = (w_old / w_new, weight / w_new);
+            let shift = new * delta;
+            let cross = shift * delta;
+            self.m4 = old
+                * (self.m4 - 4. * shift * self.m3
+                    + 6. * shift * shift * self.m2
+                    + cross * delta * delta * (1. - 3. * new * old));
+            self.m3 = old * (self.m3 - 3. * shift * self.m2 + cross * delta * (old - new));
+            self.m2 = old * (self.m2 + cross);
+            self.mean_val = if weight > w_old {
+                dd_add_f64(Dd(x, 0.), -old * delta)
+            } else {
+                dd_add_f64(self.mean_val, shift)
+            };
             self.weight_sum = w_new;
         }
 
         if value < self.downside_target {
             self.downside_count += 1;
             if weight > 0.0 {
-                let d = value - self.downside_target;
-                self.downside_weight_sum += weight;
-                self.downside_s2 += weight * d * d;
+                let unit = self
+                    .downside_unit
+                    .max(magnitude_unit(value))
+                    .max(magnitude_unit(self.downside_target));
+                let d = value / unit - self.downside_target / unit;
+                let prev = self.downside_weight_sum;
+                self.downside_weight_sum = prev + weight;
+                self.downside_m2 = self.downside_m2
+                    * (self.downside_unit / unit).powi(2)
+                    * (prev / self.downside_weight_sum)
+                    + d * d * (weight / self.downside_weight_sum);
+                self.downside_unit = unit;
             }
         }
         Ok(())
@@ -1875,37 +1862,39 @@ impl IncrementalStatistics {
         if self.count == 0 || self.weight_sum <= 0.0 {
             return Err(MathError::NotBracketed);
         }
-        Ok(self.mean_val)
+        finite_statistic(self.mean_val.to_f64() * self.unit)
     }
 
-    pub fn variance(&self) -> Result<f64, MathError> {
+    fn scaled_variance(&self) -> Result<f64, MathError> {
         if self.count <= 1 || self.weight_sum <= 0.0 {
             return Err(MathError::NotBracketed);
         }
         let n = self.count as f64;
-        Ok((n / (n - 1.0)) * (self.s2 / self.weight_sum))
+        Ok((n / (n - 1.0)) * self.m2)
+    }
+
+    pub fn variance(&self) -> Result<f64, MathError> {
+        finite_statistic(self.scaled_variance()? * self.unit * self.unit)
     }
 
     pub fn standard_deviation(&self) -> Result<f64, MathError> {
-        Ok(self.variance()?.sqrt())
+        finite_statistic(self.scaled_variance()?.sqrt() * self.unit)
     }
 
     pub fn error_estimate(&self) -> Result<f64, MathError> {
-        let var = self.variance()?;
-        Ok((var / self.count as f64).sqrt())
+        finite_statistic((self.scaled_variance()? / self.count as f64).sqrt() * self.unit)
     }
 
     pub fn skewness(&self) -> Result<f64, MathError> {
         if self.count <= 2 || self.weight_sum <= 0.0 {
             return Err(MathError::NotBracketed);
         }
-        let sigma = self.standard_deviation()?;
+        let sigma = self.scaled_variance()?.sqrt();
         if sigma <= 0.0 {
             return Err(MathError::Singular);
         }
         let n = self.count as f64;
-        let m3 = self.s3 / self.weight_sum;
-        Ok((m3 / (sigma * sigma * sigma)) * (n / (n - 1.0)) * (n / (n - 2.0)))
+        finite_statistic((self.m3 / sigma / sigma / sigma) * (n / (n - 1.0)) * (n / (n - 2.0)))
     }
 
     /// Fisher sample excess kurtosis matching `QuantLib::IncrementalStatistics::kurtosis()`.
@@ -1913,16 +1902,14 @@ impl IncrementalStatistics {
         if self.count <= 3 || self.weight_sum <= 0.0 {
             return Err(MathError::NotBracketed);
         }
-        let m2 = self.s2 / self.weight_sum;
-        if m2 <= 0.0 {
+        if self.m2 <= 0.0 {
             return Err(MathError::Singular);
         }
-        let m4 = self.s4 / self.weight_sum;
         let n = self.count as f64;
         let r1 = (n - 1.0) / (n - 2.0);
         let r2 = (n + 1.0) / (n - 3.0);
         let r3 = (n - 1.0) / (n - 3.0);
-        Ok(((m4 / (m2 * m2)) * r2 - 3.0 * r3) * r1)
+        finite_statistic(((self.m4 / self.m2 / self.m2) * r2 - 3.0 * r3) * r1)
     }
 
     /// Alias for [`Self::excess_kurtosis`] matching `QuantLib::IncrementalStatistics::kurtosis`.
@@ -1954,22 +1941,32 @@ impl IncrementalStatistics {
         self.downside_weight_sum
     }
 
-    pub fn downside_variance(&self) -> Result<f64, MathError> {
+    fn scaled_downside_variance(&self) -> Result<f64, MathError> {
         if self.downside_count <= 1 || self.downside_weight_sum <= 0.0 {
             return Err(MathError::NotBracketed);
         }
         let nd = self.downside_count as f64;
-        Ok((nd / (nd - 1.0)) * (self.downside_s2 / self.downside_weight_sum))
+        Ok((nd / (nd - 1.0)) * self.downside_m2)
+    }
+
+    pub fn downside_variance(&self) -> Result<f64, MathError> {
+        finite_statistic(self.scaled_downside_variance()? * self.downside_unit * self.downside_unit)
     }
 
     pub fn downside_deviation(&self) -> Result<f64, MathError> {
-        Ok(self.downside_variance()?.sqrt())
+        finite_statistic(self.scaled_downside_variance()?.sqrt() * self.downside_unit)
     }
 
     /// Downside semi-deviation below the configured target (`0.0` by default).
     pub fn semi_deviation(&self) -> Result<f64, MathError> {
         self.downside_deviation()
     }
+}
+
+fn finite_statistic(x: f64) -> Result<f64, MathError> {
+    x.is_finite()
+        .then_some(x)
+        .ok_or(MathError::NonFiniteEvaluation)
 }
 
 // ============================================================================
@@ -2035,74 +2032,101 @@ fn radix2_fft_in_place(buf: &mut [Cplx]) {
     }
 }
 
-fn double_ft_real(x: &[f64]) -> Vec<f64> {
-    let n_data = x.len();
-    // Match QuantLib FastFourierTransform::min_order(nData) + 1 => >= 2 * next_power_of_two(nData).
-    let m = n_data.next_power_of_two() << 1;
-    let mut buf = vec![Cplx { re: 0.0, im: 0.0 }; m];
-    for (i, &xi) in x.iter().enumerate() {
-        buf[i].re = xi;
+#[derive(Clone, Copy)]
+enum LagStatistic {
+    Product,
+    Covariance,
+    Correlation,
+    Normalized,
+}
+
+// Keep the transform in binary units until the requested normalization. Only
+// a product or covariance needs to restore the squared scale of the observations.
+fn lag_statistics(
+    x: &[f64],
+    max_lag: usize,
+    remove_mean: bool,
+    kind: LagStatistic,
+) -> Result<(f64, Vec<f64>), MathError> {
+    let n = x.len();
+    let correlation = matches!(kind, LagStatistic::Correlation | LagStatistic::Normalized);
+    if max_lag >= n || (correlation && n < 2) {
+        return Err(MathError::NotBracketed);
     }
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(MathError::NonFiniteEvaluation);
+    }
+    let unit = magnitude_unit(x.iter().fold(0.0_f64, |peak, v| peak.max(v.abs())));
+    let size = n.next_power_of_two() * 2;
+    let mut buf = vec![Cplx { re: 0., im: 0. }; size];
+    // Center relative to a nearby observation so a sub-ULP mean offset survives.
+    let origin = if remove_mean
+        && x.iter()
+            .all(|v| v.is_sign_negative() == x[0].is_sign_negative())
+    {
+        x[0] / unit
+    } else {
+        0.
+    };
+    for (z, &v) in buf.iter_mut().zip(x) {
+        z.re = v / unit - origin;
+    }
+    let mean = if remove_mean {
+        let offset = buf[..n]
+            .iter()
+            .fold(Dd(0., 0.), |sum, z| dd_add_f64(sum, z.re))
+            .to_f64()
+            / n as f64;
+        for z in &mut buf[..n] {
+            z.re -= offset;
+        }
+        finite_statistic((origin + offset) * unit)?
+    } else {
+        0.
+    };
     radix2_fft_in_place(&mut buf);
     for z in &mut buf {
-        let norm_sq = z.re * z.re + z.im * z.im;
         *z = Cplx {
-            re: norm_sq,
-            im: 0.0,
+            re: z.re * z.re + z.im * z.im,
+            im: 0.,
         };
     }
     radix2_fft_in_place(&mut buf);
-    let inv_m = 1.0 / m as f64;
-    buf.into_iter().map(|z| z.re * inv_m).collect()
-}
-
-fn remove_mean_vec(x: &[f64]) -> (f64, Vec<f64>) {
-    let mut mean = 0.0_f64;
-    for (idx, &xi) in x.iter().enumerate() {
-        let n = (idx + 1) as f64;
-        mean = (mean * (n - 1.0) + xi) / n;
+    let sum_squares = buf[0].re / size as f64;
+    if correlation && sum_squares <= 0. {
+        return Err(MathError::Singular);
     }
-    let centered = x.iter().map(|&xi| xi - mean).collect();
-    (mean, centered)
+    let mut out = Vec::with_capacity(max_lag + 1);
+    for (k, z) in buf[..=max_lag].iter().enumerate() {
+        let product = z.re / size as f64;
+        let v = match kind {
+            LagStatistic::Product => product * unit * unit,
+            LagStatistic::Covariance => product / (n - k) as f64 * unit * unit,
+            LagStatistic::Correlation if k == 0 => product / (n - 1) as f64 * unit * unit,
+            LagStatistic::Normalized if k == 0 => 1.,
+            _ => product / (sum_squares / n as f64 * (n - k) as f64),
+        };
+        out.push(finite_statistic(v)?);
+    }
+    Ok((mean, out))
 }
 
 /// Non-circular lag inner products $c_k = \sum_{i=0}^{N-1-k} x_i x_{i+k}$ for $k = 0 \dots \text{max\_lag}$
 /// via zero-padded FFT (`QuantLib::convolutions`).
 pub fn convolutions(x: &[f64], max_lag: usize) -> Result<Vec<f64>, MathError> {
-    if x.is_empty() || max_lag >= x.len() {
-        return Err(MathError::NotBracketed);
-    }
-    if x.iter().any(|v| !v.is_finite()) {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-    let ft = double_ft_real(x);
-    Ok(ft[..=max_lag].to_vec())
+    lag_statistics(x, max_lag, false, LagStatistic::Product).map(|(_, values)| values)
 }
 
 /// Unbiased lag autocovariances $\gamma_k = \frac{1}{N - k} \sum_{i=0}^{N-1-k} x_i x_{i+k}$
 /// assuming `x` is already zero-centered (`QuantLib::autocovariances` 3-arg overload).
 pub fn autocovariances_centered(x: &[f64], max_lag: usize) -> Result<Vec<f64>, MathError> {
-    let conv = convolutions(x, max_lag)?;
-    let n = x.len();
-    Ok(conv
-        .into_iter()
-        .enumerate()
-        .map(|(k, ck)| ck / (n - k) as f64)
-        .collect())
+    lag_statistics(x, max_lag, false, LagStatistic::Covariance).map(|(_, values)| values)
 }
 
 /// Sample mean and unbiased lag autocovariances `(mean, acov[0..=max_lag])` via FFT,
 /// matching `QuantLib::autocovariances(begin, end, out, maxLag, reuse)`.
 pub fn autocovariances(x: &[f64], max_lag: usize) -> Result<(f64, Vec<f64>), MathError> {
-    if x.is_empty() || max_lag >= x.len() {
-        return Err(MathError::NotBracketed);
-    }
-    if x.iter().any(|v| !v.is_finite()) {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-    let (mean, centered) = remove_mean_vec(x);
-    let acov = autocovariances_centered(&centered, max_lag)?;
-    Ok((mean, acov))
+    lag_statistics(x, max_lag, true, LagStatistic::Covariance)
 }
 
 /// Unbiased autocorrelations assuming `x` is already zero-centered (`QuantLib::autocorrelations`).
@@ -2111,41 +2135,17 @@ pub fn autocovariances(x: &[f64], max_lag: usize) -> Result<(f64, Vec<f64>), Mat
 /// is the unbiased sample variance $\frac{1}{N - 1}\sum x_i^2$, and elements `1..=max_lag`
 /// are $\gamma_k / \gamma_0$. Use [`normalized_autocorrelations`] when `r[0] == 1.0` is desired.
 pub fn autocorrelations_centered(x: &[f64], max_lag: usize) -> Result<Vec<f64>, MathError> {
-    if x.len() <= 1 || max_lag >= x.len() {
-        return Err(MathError::NotBracketed);
-    }
-    let conv = convolutions(x, max_lag)?;
-    let n = x.len() as f64;
-    let var_biased = conv[0] / n;
-    if var_biased <= 0.0 || !var_biased.is_finite() {
-        return Err(MathError::Singular);
-    }
-    let mut out = Vec::with_capacity(max_lag + 1);
-    out.push(conv[0] / (n - 1.0));
-    for (k, &ck) in conv.iter().enumerate().skip(1) {
-        out.push(ck / (var_biased * (n - k as f64)));
-    }
-    Ok(out)
+    lag_statistics(x, max_lag, false, LagStatistic::Correlation).map(|(_, values)| values)
 }
 
 /// Sample mean and QuantLib-convention unbiased autocorrelations `(mean, acorf[0..=max_lag])`
 /// where `acorf[0]` is the unbiased sample variance and `acorf[k]` ($k \ge 1$) is the lag-$k$
 /// autocorrelation (`QuantLib::autocorrelations`).
 pub fn autocorrelations(x: &[f64], max_lag: usize) -> Result<(f64, Vec<f64>), MathError> {
-    if x.len() <= 1 || max_lag >= x.len() {
-        return Err(MathError::NotBracketed);
-    }
-    if x.iter().any(|v| !v.is_finite()) {
-        return Err(MathError::NonFiniteEvaluation);
-    }
-    let (mean, centered) = remove_mean_vec(x);
-    let acorf = autocorrelations_centered(&centered, max_lag)?;
-    Ok((mean, acorf))
+    lag_statistics(x, max_lag, true, LagStatistic::Correlation)
 }
 
 /// Normalized lag autocorrelations `r[0..=max_lag]` with `r[0] == 1.0` and `r[k] = acov[k] / acov[0]`.
 pub fn normalized_autocorrelations(x: &[f64], max_lag: usize) -> Result<Vec<f64>, MathError> {
-    let (_, mut acorf) = autocorrelations(x, max_lag)?;
-    acorf[0] = 1.0;
-    Ok(acorf)
+    lag_statistics(x, max_lag, true, LagStatistic::Normalized).map(|(_, values)| values)
 }

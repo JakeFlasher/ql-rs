@@ -1,4 +1,4 @@
-use ql_ad::Dual;
+use ql_ad::{Dual, Real, TapeScope, TapeVar};
 use ql_commodities::*;
 use ql_instruments::OptionType;
 
@@ -17,6 +17,10 @@ fn seasonal_curve_and_ift_delta() {
     let cal = CalibratedCommodityCurve::new(vec![1., 2., 3.], vec![80., 82., 85.], s);
     let (base, d) = cal.dp_dfutures(|curve| curve.futures_price(Dual::from_value(2.5)));
     assert!((base - cal.curve().futures_price(2.5)).abs() < 1e-12);
+    let (reverse, grad) =
+        cal.value_and_par_futures_delta(|curve| curve.futures_price(TapeVar::from_f64(2.5)));
+    assert_eq!(reverse, base);
+    assert!(d.iter().zip(grad).all(|(a, b)| (a - b).abs() < 1e-12));
     for j in 0..3 {
         let h = 1e-5;
         let mut up = [80., 82., 85.];
@@ -34,6 +38,58 @@ fn seasonal_curve_and_ift_delta() {
 }
 
 #[test]
+fn current_futures_quotes_drive_both_prices_and_quote_risk() {
+    let seasonal = SeasonalParams {
+        a1: 0.,
+        b1: 0.,
+        a2: 0.,
+        b2: 0.,
+    };
+    let mut cal = CalibratedCommodityCurve::new(vec![1.], vec![100.], seasonal);
+    let check = |cal: &CalibratedCommodityCurve, t: f64, quote: f64, deltas: &[f64]| {
+        let value = cal.curve().futures_price(t);
+        assert!((value - quote).abs() < 1e-12);
+        let forward = cal.dp_dfutures(|curve| curve.futures_price(Dual::from_value(t)));
+        let reverse =
+            cal.value_and_par_futures_delta(|curve| curve.futures_price(TapeVar::from_f64(t)));
+        for (price, risk) in [forward, reverse] {
+            assert!((price - value).abs() < 1e-12);
+            assert_eq!(risk.len(), deltas.len());
+            assert!(risk.iter().zip(deltas).all(|(a, b)| (a - b).abs() < 1e-12));
+        }
+    };
+    cal.market_futures[0] = 120.;
+    check(&cal, 1., 120., &[1.]);
+    cal.times[0] = 0.5;
+    cal.seasonal.a1 = 0.15;
+    check(&cal, 0.5, 120., &[1.]);
+    cal.times.push(1.);
+    cal.market_futures.push(80.);
+    check(&cal, 1., 80., &[0., 1.]);
+}
+
+#[test]
+fn empty_seasonal_curve_still_evaluates_the_pricer_once() {
+    let s = SeasonalParams {
+        a1: 0.02,
+        b1: 0.,
+        a2: 0.,
+        b2: 0.,
+    };
+    let cal = CalibratedCommodityCurve::new(vec![1.], vec![], s);
+    let calls = std::cell::Cell::new(0);
+    let forward = cal.dp_dfutures(|curve| {
+        calls.set(calls.get() + 1);
+        curve.futures_price(Dual::from_value(1.)) + 2.
+    });
+    let reverse =
+        cal.value_and_par_futures_delta(|curve| curve.futures_price(TapeVar::from_f64(1.)) + 2.);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(forward, (cal.curve().futures_price(1.) + 2., vec![]));
+    assert_eq!(forward, reverse);
+}
+
+#[test]
 fn futures_curve_rejects_duplicate_or_unsorted_pillars() {
     let seasonal = SeasonalParams {
         a1: 0.0,
@@ -45,6 +101,14 @@ fn futures_curve_rejects_duplicate_or_unsorted_pillars() {
     assert!(
         CalibratedCommodityCurve::try_new(vec![2.0, 1.0], vec![100.0, 101.0], seasonal,).is_err()
     );
+    for a1 in [f64::NAN, f64::MAX] {
+        let invalid = SeasonalParams {
+            a1,
+            a2: 1e308,
+            ..seasonal
+        };
+        assert!(CalibratedCommodityCurve::try_new(vec![1.], vec![100.], invalid).is_err());
+    }
 }
 
 #[test]
@@ -128,6 +192,199 @@ fn swing_forward_strip_and_storage_dp_are_tree_based() {
     let low = price_gas_storage(&storage, &curve, 1.0, 0.1, 0.02);
     let high = price_gas_storage(&storage, &curve, 1.0, 0.5, 0.02);
     assert!(low.is_finite() && high.is_finite());
+}
+
+#[test]
+fn mandatory_swing_and_take_or_pay_share_the_live_strip() {
+    let curve = CommodityFuturesCurve::new(vec![0., 1e-8, 1.], vec![95., 100., 100.]).unwrap();
+    for (times, count, strip, kappa) in [
+        (vec![1., 1. + 1e-11], 2, 20., 0.2),
+        (vec![1., 1. + f64::EPSILON], 2, 20., 0.2),
+        (vec![2., 1., 1., 1. + 1e-11], 3, 30., 0.2),
+        (vec![-1., 0., 1.], 2, 15., 0.2),
+        (vec![-1.], 0, 0., 0.2),
+        (vec![2.], 1, 10., f64::MAX),
+    ] {
+        let swing = SwingOptionSpec {
+            exercise_times: times.clone(),
+            strike: 90.,
+            unit_volume: 1.,
+            min_exercises: count,
+            max_exercises: 3,
+            is_call: true,
+        };
+        let take = TakeOrPayContractSpec {
+            decision_times: times,
+            strike: 90.,
+            daily_min_qty: 1.,
+            daily_max_qty: 1.,
+            cumulative_min_qty: count as f64,
+            cumulative_max_qty: count as f64,
+            shortfall_penalty_rate: 1.,
+            daily_discretization_steps: 1,
+        };
+        let value = price_take_or_pay_contract(&take, &curve, kappa, 0., 0.);
+        assert!((value.npv - strip).abs() < 1e-10);
+        assert!((value.min_take_swap_npv - strip).abs() < 1e-10);
+        if count > 0 {
+            assert!(price_swing_option(&swing, &curve, kappa, 0., 0., usize::MAX).is_nan());
+        }
+        for steps in [1, 3] {
+            let value = price_swing_option(&swing, &curve, kappa, 0., 0., steps);
+            assert!((value - strip).abs() < 1e-10);
+        }
+    }
+}
+
+#[test]
+fn take_or_pay_cumulative_limit_is_independent_of_quantity_units() {
+    let curve = CommodityFuturesCurve::new(vec![0.5, 1.], vec![120., 130.]).unwrap();
+    for scale in [1., 1e-10, 1e-14, 1e120] {
+        let mut take = TakeOrPayContractSpec {
+            decision_times: vec![0.5, 1.],
+            strike: 100.,
+            daily_min_qty: 0.,
+            daily_max_qty: scale,
+            cumulative_min_qty: scale,
+            cumulative_max_qty: scale,
+            shortfall_penalty_rate: 40.,
+            daily_discretization_steps: 3,
+        };
+        let price = |s: &TakeOrPayContractSpec| {
+            price_take_or_pay_contract(s, &curve, 0.7, 0., 0.).npv / scale
+        };
+        assert!(
+            (price(&take) - 30.).abs() < 1e-12,
+            "{scale} {}",
+            price(&take)
+        );
+        take.strike = 160.;
+        assert!((price(&take) + 30.).abs() < 1e-12);
+        take.daily_min_qty = scale;
+        assert!(price(&take).is_nan());
+        take.cumulative_max_qty = 2. * scale;
+        assert!((price(&take) + 70.).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn irregular_swing_grid_preserves_forward_price_monotonicity() {
+    let times = vec![0.5, 0.6, 1.6];
+    for (f1, f2, f3, is_call) in [(105., 90., 90., true), (90., 100., 95., false)] {
+        let spec = SwingOptionSpec {
+            exercise_times: times.clone(),
+            strike: 100.,
+            unit_volume: 1.,
+            min_exercises: 0,
+            max_exercises: 1,
+            is_call,
+        };
+        let price = |f| {
+            let curve = CommodityFuturesCurve::new(times.clone(), vec![f1, f, f3]).unwrap();
+            price_swing_option(&spec, &curve, 1., 0.1, 0., 1)
+        };
+        let sign = if is_call { 1. } else { -1. };
+        assert!(sign * (price(f2 + 0.01) - price(f2)) >= -1e-12);
+    }
+}
+
+#[test]
+fn storage_time_and_inventory_limits_hold_at_small_scales() {
+    let curve = CommodityFuturesCurve::new(vec![1.], vec![100.]).unwrap();
+    for (times, capacity, rate, expected) in
+        [(vec![1e-9], 1., 2., 2e-7), (vec![0.25, 0.5], 1e-14, 0., 0.)]
+    {
+        let gas = GasStorageSpec {
+            decision_times: times.clone(),
+            max_capacity: capacity,
+            initial_inventory: capacity,
+            max_injection_rate: 0.,
+            max_withdrawal_rate: rate,
+            injection_loss: 0.,
+            withdrawal_loss: 0.,
+            injection_cost: 0.,
+            withdrawal_cost: 0.,
+            inventory_grid_points: 4,
+        };
+        let battery = BessSpec {
+            decision_times: times,
+            energy_capacity_mwh: capacity,
+            initial_soc_mwh: capacity,
+            max_charge_mw: 0.,
+            max_discharge_mw: rate,
+            charge_efficiency: 1.,
+            discharge_efficiency: 1.,
+            cycle_degradation_cost: 0.,
+            ancillary_reserve_rate: 0.,
+            soc_grid_points: 4,
+        };
+        let g = price_gas_storage(&gas, &curve, 0.5, 0., 0.);
+        let b = price_bess_arbitrage_dp(&battery, &curve, 0.5, 0., 0.);
+        for value in [g, b.total_npv, b.intrinsic_npv] {
+            assert!((value - expected).abs() < 1e-18, "{value} vs {expected}");
+        }
+    }
+}
+
+#[test]
+fn zero_volatility_battery_uses_exact_intrinsic_value() {
+    let curve = CommodityFuturesCurve::new(vec![0.25, 0.5], vec![100., 100.]).unwrap();
+    let spec = BessSpec {
+        decision_times: vec![0.25, 0.5],
+        energy_capacity_mwh: 1.,
+        initial_soc_mwh: 1.,
+        max_charge_mw: 4.,
+        max_discharge_mw: 4.,
+        charge_efficiency: 1.,
+        discharge_efficiency: 1.,
+        cycle_degradation_cost: 0.,
+        ancillary_reserve_rate: 0.,
+        soc_grid_points: 4,
+    };
+    let price = price_bess_arbitrage_dp(&spec, &curve, 1., 0., 0.);
+    assert!((price.total_npv - 100.).abs() < 1e-12);
+    assert_eq!(price.intrinsic_npv, price.total_npv);
+    assert_eq!(price.extrinsic_optionality, 0.);
+}
+
+#[test]
+fn rolling_storage_hedge_cannot_sell_rounded_or_reused_inventory() {
+    let mut spec = WarinBaeuerleStorageRollingHedgeSpec {
+        forward_curve: vec![100.],
+        decision_times: vec![1.],
+        max_capacity: 10.,
+        initial_inventory: 0.6,
+        max_injection_step: 0.,
+        max_withdrawal_step: 1.,
+        injection_loss_fraction: 0.,
+        spot_ou_volatility: 0.,
+        spot_ou_mean_reversion: 0.5,
+        discount_rate: 0.,
+    };
+    let value = |s: &WarinBaeuerleStorageRollingHedgeSpec| {
+        evaluate_warin_baeuerle_storage_rolling_hedge(s).static_intrinsic_value
+    };
+    assert!((value(&spec) - 60.).abs() < 1e-12);
+    spec.forward_curve = vec![100.; 5];
+    spec.decision_times = vec![1., 2., 3., 4., 5.];
+    spec.initial_inventory = 1.;
+    spec.max_withdrawal_step = 0.4;
+    assert!((value(&spec) - 100.).abs() < 1e-12);
+    spec.max_withdrawal_step = 0.;
+    assert_eq!(value(&spec), 0.);
+    spec.forward_curve = vec![40., 100.];
+    spec.decision_times = vec![0.5, 1.];
+    spec.initial_inventory = 0.2;
+    spec.max_injection_step = 1.4;
+    spec.max_withdrawal_step = 0.6;
+    // Only 0.4 more units can be sold on the expensive date.
+    assert!((value(&spec) - (60. - 16.)).abs() < 1e-12);
+    spec.forward_curve = vec![-100.];
+    spec.decision_times = vec![1.];
+    spec.injection_loss_fraction = 0.1;
+    spec.initial_inventory = spec.max_capacity;
+    // At full capacity, a crossed spread cannot fund a same-date round trip.
+    assert_eq!(value(&spec), 0.);
 }
 
 #[test]
@@ -370,6 +627,15 @@ fn futures_curve_rejects_nonfinite_ad_lanes_without_panicking() {
         d: [f64::NAN],
     };
     assert!(curve.futures_price(bad_t).val.is_nan());
+    let tiny = Dual::<1>::variable(1e-310, 0);
+    assert!(CommodityFuturesCurve::new_typed(vec![1.], vec![tiny]).is_err());
+
+    let guard = TapeScope::guard();
+    let price = TapeScope::with_active(|t| t.input(80.));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(CommodityFuturesCurve::new_typed(vec![1., f64::MAX], vec![price; 2]).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
 }
 
 #[test]

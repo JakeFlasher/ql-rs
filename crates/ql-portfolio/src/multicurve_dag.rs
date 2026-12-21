@@ -13,10 +13,7 @@ use ql_curves::{
 use ql_instruments::{DatedOvernightFutureRateHelper, OvernightFutureConvexity, SwapType};
 use ql_math::PhiloxRng;
 use ql_models::{AnalyticCcLgmFxOptionEngine, FxBsComponent, IrLgm1fParametrization};
-use ql_scripting::{
-    CompiledDslProgram, DslCond, DslExpr, DslStmt, HistoricalFixings, ScriptDslProgram,
-    compile_dsl_fuzzy, evaluate_compiled_dsl_path,
-};
+use ql_scripting::{CompiledDslProgram, DslStmt, ScriptDslProgram, evaluate_compiled_dsl_path};
 use ql_time::{Date, DayCounter, Frequency, Period};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -56,25 +53,9 @@ fn same_f64_slice(a: &[f64], b: &[f64]) -> bool {
 }
 
 #[inline]
-fn same_opt_f64(a: Option<f64>, b: Option<f64>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => same_f64(x, y),
-        _ => false,
-    }
-}
-
-#[inline]
 fn set_mask_bit(mask: &mut u64, idx: usize) {
     if idx < 64 {
         *mask |= 1u64 << idx;
-    }
-}
-
-#[inline]
-fn push_unique_sorted(vec: &mut Vec<usize>, value: usize) {
-    if let Err(pos) = vec.binary_search(&value) {
-        vec.insert(pos, value);
     }
 }
 
@@ -88,6 +69,21 @@ fn next_coupon_end(prev: Date, end: Date, freq: Frequency) -> Date {
 }
 
 #[inline]
+fn curve_time(dc: &DayCounter, reference: Date, date: Date) -> f64 {
+    // Include-last day counts can accrue one day on a same-day cashflow,
+    // but no discounting elapses on the curve's reference date.
+    if date == reference {
+        0.0
+    } else {
+        dc.year_fraction(reference, date, None, None)
+    }
+}
+
+fn discount_on<T: Real>(curve: &DiscountCurve<T>, dc: &DayCounter, date: Date) -> T {
+    curve.discount_factor(curve_time(dc, curve.reference_date(), date))
+}
+
+#[inline]
 fn project_floating_coupon<T: Real>(
     proj: &DiscountCurve<T>,
     prev: Date,
@@ -96,7 +92,7 @@ fn project_floating_coupon<T: Real>(
     curve_dc: &DayCounter,
 ) -> Option<(T, f64)> {
     let proj_ref = proj.reference_date();
-    let raw_t1 = curve_dc.year_fraction(proj_ref, prev, None, None);
+    let raw_t1 = curve_time(curve_dc, proj_ref, prev);
     let t1 = raw_t1.max(0.0);
     let t2 = curve_dc.year_fraction(proj_ref, next, None, None);
     let dt_proj = t2 - t1;
@@ -180,23 +176,13 @@ impl XccyBasisFloatMultiHelper {
             else {
                 return T::from_f64(f64::NAN);
             };
-            let t_pay = self
-                .curve_dc
-                .year_fraction(disc.reference_date(), next, None, None);
-            let p_disc = disc.discount_factor(t_pay);
+            let p_disc = discount_on(disc, &self.curve_dc, next);
             float_pv += fwd_amt * p_disc;
             annuity += p_disc * tau_acc;
             prev = next;
         }
-        let t_start = self
-            .curve_dc
-            .year_fraction(disc.reference_date(), self.start, None, None)
-            .max(0.0);
-        let t_end = self
-            .curve_dc
-            .year_fraction(disc.reference_date(), self.end, None, None);
-        let p_start = disc.discount_factor(t_start);
-        let p_end = disc.discount_factor(t_end);
+        let p_start = discount_on(disc, &self.curve_dc, self.start);
+        let p_end = discount_on(disc, &self.curve_dc, self.end);
         (p_start - p_end - float_pv) / annuity
     }
 
@@ -815,8 +801,6 @@ impl MultiCurveInstrument {
         quote: f64,
         group: usize,
     ) -> Result<Arc<dyn MultiCurveHelper>, MultiCurvePortfolioError> {
-        self.validate_terms()
-            .map_err(|message| MultiCurvePortfolioError::CurveCalibration { group, message })?;
         match self {
             Self::Deposit {
                 curve_idx,
@@ -1220,20 +1204,21 @@ impl MultiCurveGroupSpec {
         if self.num_curves != other.num_curves {
             return false;
         }
-        let get_ref = |spec: &Self, default_ref: Date, idx: usize| {
-            if spec.reference_dates.is_empty() {
-                default_ref
-            } else {
-                spec.reference_dates[idx]
-            }
-        };
         if (!self.reference_dates.is_empty() && self.reference_dates.len() != self.num_curves)
             || (!other.reference_dates.is_empty()
                 && other.reference_dates.len() != other.num_curves)
         {
             return self.reference_dates == other.reference_dates && ref_a == ref_b;
         }
-        (0..self.num_curves).all(|i| get_ref(self, ref_a, i) == get_ref(other, ref_b, i))
+        match (
+            self.reference_dates.as_slice(),
+            other.reference_dates.as_slice(),
+        ) {
+            ([], []) => self.num_curves == 0 || ref_a == ref_b,
+            ([], b) => b.iter().all(|&date| date == ref_a),
+            (a, []) => a.iter().all(|&date| date == ref_b),
+            (a, b) => a == b,
+        }
     }
 
     fn calibrate(
@@ -1241,31 +1226,7 @@ impl MultiCurveGroupSpec {
         default_ref_date: Date,
         group_idx: usize,
     ) -> Result<CachedCurveGroup, MultiCurvePortfolioError> {
-        if self.num_curves == 0 {
-            return Err(MultiCurvePortfolioError::CurveCalibration {
-                group: group_idx,
-                message: "curve group must contain at least one curve".into(),
-            });
-        }
-        if self.instruments.is_empty() || self.instruments.len() != self.quotes.len() {
-            return Err(MultiCurvePortfolioError::CurveCalibration {
-                group: group_idx,
-                message: "instruments and quotes must be non-empty and equal length".into(),
-            });
-        }
-        if self.quotes.iter().any(|q| !q.is_finite()) {
-            return Err(MultiCurvePortfolioError::CurveCalibration {
-                group: group_idx,
-                message: "curve quotes must be finite".into(),
-            });
-        }
-        if !self.reference_dates.is_empty() && self.reference_dates.len() != self.num_curves {
-            return Err(MultiCurvePortfolioError::CurveCalibration {
-                group: group_idx,
-                message: "reference_dates length must be 0 or equal to num_curves".into(),
-            });
-        }
-
+        // evaluate_internal validates the entire snapshot before any calibration.
         let mut helpers = Vec::with_capacity(self.instruments.len());
         for (inst, &q) in self.instruments.iter().zip(&self.quotes) {
             helpers.push(inst.instantiate(q, group_idx)?);
@@ -1523,6 +1484,13 @@ impl MultiCurveMarketSnapshot {
                     )));
                 }
             }
+            if g.num_curves > g.instruments.len()
+                && g.options.additional_pillar_times.len() != g.num_curves
+            {
+                return Err(MultiCurvePortfolioError::InvalidMarket(format!(
+                    "curve group {g_idx} has too few pillars to cover every curve"
+                )));
+            }
         }
         if self.fx_spots.iter().any(|x| !x.is_finite() || *x <= 0.0) {
             return Err(MultiCurvePortfolioError::InvalidMarket(
@@ -1628,7 +1596,8 @@ pub enum DslScenarioSpec {
     },
 }
 
-/// Exact per-trade bitmask over market risk domains.
+/// Compact view of the first 64 indices in each market risk domain.
+/// Cache invalidation uses every active index, including those outside the mask.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TradeDependencyMask {
     pub curve_groups_mask: u64,
@@ -1638,7 +1607,7 @@ pub struct TradeDependencyMask {
 }
 
 /// Multi-currency derivative trade valued in domestic reporting currency.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum MultiCurveTrade {
     /// Single-currency OIS or multi-curve IRS projecting floating coupons on `proj_curve_idx`
     /// and discounting on `disc_curve_idx`; converted via `fx_spots[fx_idx]` when foreign.
@@ -1765,26 +1734,77 @@ impl MultiCurveTrade {
         }
     }
 
-    /// Compute the exact market-domain dependency mask for this trade under `snapshot`.
+    /// Compute this trade’s market-domain dependency mask under `snapshot`.
     pub fn dependency_mask(&self, snapshot: &MultiCurveMarketSnapshot) -> TradeDependencyMask {
         let active = TradeActiveInputs::from_trade(self);
         active.dependency_mask(snapshot)
     }
 }
 
+// Variant order matches RiskFactorLayout after the curve quotes. Each
+// distinct factor has one tape input, even if several legs reference it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DirectFactor {
+    FxSpot(usize),
+    EqSpot(usize),
+    LgmAlpha(usize),
+    FxVol(usize),
+    EqVol(usize),
+    Correlation(usize),
+}
+
+impl DirectFactor {
+    fn value(self, market: &MultiCurveMarketSnapshot) -> Option<f64> {
+        match self {
+            Self::FxSpot(i) => market.fx_spots.get(i),
+            Self::EqSpot(i) => market.eq_spots.get(i),
+            Self::LgmAlpha(i) => market.ir_lgm_alphas.get(i),
+            Self::FxVol(i) => market.fx_vols.get(i),
+            Self::EqVol(i) => market.eq_vols.get(i),
+            Self::Correlation(i) => market.correlations.get(i),
+        }
+        .copied()
+    }
+
+    fn global_index(self, layout: &RiskFactorLayout) -> Option<usize> {
+        match self {
+            Self::FxSpot(i) if i < layout.num_fx_spots => Some(layout.fx_spot_index(i)),
+            Self::EqSpot(i) if i < layout.num_eq_spots => Some(layout.eq_spot_index(i)),
+            Self::LgmAlpha(i) if i < layout.num_ir_lgm => Some(layout.ir_lgm_alpha_index(i)),
+            Self::FxVol(i) if i < layout.num_fx_vols => Some(layout.fx_vol_index(i)),
+            Self::EqVol(i) if i < layout.num_eq_vols => Some(layout.eq_vol_index(i)),
+            Self::Correlation(i) if i < layout.num_correlations => {
+                Some(layout.correlation_index(i))
+            }
+            _ => None,
+        }
+    }
+
+    fn out_of_range(self, trade_id: usize) -> MultiCurvePortfolioError {
+        let (name, i) = match self {
+            Self::FxSpot(i) => ("fx_index", i),
+            Self::EqSpot(i) => ("eq_index", i),
+            Self::LgmAlpha(i) => ("ir_lgm index", i),
+            Self::FxVol(i) => ("fx_vol index", i),
+            Self::EqVol(i) => ("eq_vol index", i),
+            Self::Correlation(i) => ("correlation index", i),
+        };
+        MultiCurvePortfolioError::InvalidTrade {
+            trade_id,
+            message: format!("{name} {i} out of range"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TradeActiveInputs {
     curve_groups: Vec<usize>,
-    fx_indices: Vec<usize>,
-    eq_indices: Vec<usize>,
-    ir_lgm_indices: Vec<usize>,
-    fx_vol_indices: Vec<usize>,
-    eq_vol_indices: Vec<usize>,
-    corr_indices: Vec<usize>,
+    direct: Vec<DirectFactor>,
 }
 
 impl TradeActiveInputs {
     fn from_trade(trade: &MultiCurveTrade) -> Self {
+        use DirectFactor::*;
         let mut active = Self::default();
         match trade {
             MultiCurveTrade::MultiCurveIrsSwap {
@@ -1792,10 +1812,8 @@ impl TradeActiveInputs {
                 fx_index,
                 ..
             } => {
-                push_unique_sorted(&mut active.curve_groups, *curve_group);
-                if let Some(fx) = *fx_index {
-                    push_unique_sorted(&mut active.fx_indices, fx);
-                }
+                active.curve_groups.push(*curve_group);
+                active.direct.extend(fx_index.map(FxSpot));
             }
             MultiCurveTrade::ConstNotionalXccyFixedFloat {
                 domestic_leg,
@@ -1803,9 +1821,10 @@ impl TradeActiveInputs {
                 fx_index,
                 ..
             } => {
-                push_unique_sorted(&mut active.curve_groups, domestic_leg.curve_group);
-                push_unique_sorted(&mut active.curve_groups, foreign_leg.curve_group);
-                push_unique_sorted(&mut active.fx_indices, *fx_index);
+                active
+                    .curve_groups
+                    .extend([domestic_leg.curve_group, foreign_leg.curve_group]);
+                active.direct.push(FxSpot(*fx_index));
             }
             MultiCurveTrade::FxForward {
                 dom_curve_group,
@@ -1813,9 +1832,10 @@ impl TradeActiveInputs {
                 fx_index,
                 ..
             } => {
-                push_unique_sorted(&mut active.curve_groups, *dom_curve_group);
-                push_unique_sorted(&mut active.curve_groups, *for_curve_group);
-                push_unique_sorted(&mut active.fx_indices, *fx_index);
+                active
+                    .curve_groups
+                    .extend([*dom_curve_group, *for_curve_group]);
+                active.direct.push(FxSpot(*fx_index));
             }
             MultiCurveTrade::CcLgmFxOption {
                 dom_curve_group,
@@ -1829,15 +1849,18 @@ impl TradeActiveInputs {
                 corr_for_fx_idx,
                 ..
             } => {
-                push_unique_sorted(&mut active.curve_groups, *dom_curve_group);
-                push_unique_sorted(&mut active.curve_groups, *for_curve_group);
-                push_unique_sorted(&mut active.fx_indices, *fx_index);
-                push_unique_sorted(&mut active.ir_lgm_indices, *dom_lgm_idx);
-                push_unique_sorted(&mut active.ir_lgm_indices, *for_lgm_idx);
-                push_unique_sorted(&mut active.fx_vol_indices, *fx_vol_idx);
-                push_unique_sorted(&mut active.corr_indices, *corr_dom_for_idx);
-                push_unique_sorted(&mut active.corr_indices, *corr_dom_fx_idx);
-                push_unique_sorted(&mut active.corr_indices, *corr_for_fx_idx);
+                active
+                    .curve_groups
+                    .extend([*dom_curve_group, *for_curve_group]);
+                active.direct.extend([
+                    FxSpot(*fx_index),
+                    LgmAlpha(*dom_lgm_idx),
+                    LgmAlpha(*for_lgm_idx),
+                    FxVol(*fx_vol_idx),
+                    Correlation(*corr_dom_for_idx),
+                    Correlation(*corr_dom_fx_idx),
+                    Correlation(*corr_for_fx_idx),
+                ]);
             }
             MultiCurveTrade::SavineDslNote {
                 currency_curves,
@@ -1845,622 +1868,114 @@ impl TradeActiveInputs {
                 scenario,
                 ..
             } => {
-                for &(g, _) in currency_curves {
-                    push_unique_sorted(&mut active.curve_groups, g);
-                }
-                for fx in currency_fx_indices.iter().flatten() {
-                    push_unique_sorted(&mut active.fx_indices, *fx);
-                }
-                match scenario {
+                active
+                    .curve_groups
+                    .extend(currency_curves.iter().map(|&(g, _)| g));
+                active
+                    .direct
+                    .extend(currency_fx_indices.iter().flatten().copied().map(FxSpot));
+                let equities = match scenario {
                     DslScenarioSpec::GbmMonteCarlo { eq_indices, .. } => {
-                        for &eq in eq_indices {
-                            push_unique_sorted(&mut active.eq_indices, eq);
-                            push_unique_sorted(&mut active.eq_vol_indices, eq);
-                        }
+                        active.direct.extend(eq_indices.iter().copied().map(EqVol));
+                        eq_indices
                     }
-                    DslScenarioSpec::DeterministicScenarios { eq_indices, .. } => {
-                        for &eq in eq_indices {
-                            push_unique_sorted(&mut active.eq_indices, eq);
-                        }
-                    }
-                }
+                    DslScenarioSpec::DeterministicScenarios { eq_indices, .. } => eq_indices,
+                };
+                active.direct.extend(equities.iter().copied().map(EqSpot));
             }
         }
+        active.curve_groups.sort_unstable();
+        active.curve_groups.dedup();
+        active.direct.sort_unstable();
+        active.direct.dedup();
         active
     }
 
     fn dependency_mask(&self, snapshot: &MultiCurveMarketSnapshot) -> TradeDependencyMask {
+        use DirectFactor::*;
         let mut mask = TradeDependencyMask::default();
         for &g in &self.curve_groups {
             set_mask_bit(&mut mask.curve_groups_mask, g);
         }
-        for &fx in &self.fx_indices {
-            set_mask_bit(&mut mask.fx_indices_mask, fx);
-        }
-        for &eq in &self.eq_indices {
-            set_mask_bit(&mut mask.eq_indices_mask, eq);
-        }
-        let n_lgm = snapshot.ir_lgm_alphas.len();
-        let n_fv = snapshot.fx_vols.len();
-        let n_ev = snapshot.eq_vols.len();
-        for &i in &self.ir_lgm_indices {
-            set_mask_bit(&mut mask.vol_mask, i);
-        }
-        for &i in &self.fx_vol_indices {
-            set_mask_bit(&mut mask.vol_mask, n_lgm + i);
-        }
-        for &i in &self.eq_vol_indices {
-            set_mask_bit(&mut mask.vol_mask, n_lgm + n_fv + i);
-        }
-        for &i in &self.corr_indices {
-            set_mask_bit(&mut mask.vol_mask, n_lgm + n_fv + n_ev + i);
+        let fx_start = snapshot.ir_lgm_alphas.len();
+        let eq_start = fx_start + snapshot.fx_vols.len();
+        let corr_start = eq_start + snapshot.eq_vols.len();
+        for &factor in &self.direct {
+            let (field, index) = match factor {
+                FxSpot(i) => (&mut mask.fx_indices_mask, i),
+                EqSpot(i) => (&mut mask.eq_indices_mask, i),
+                LgmAlpha(i) => (&mut mask.vol_mask, i),
+                FxVol(i) => (&mut mask.vol_mask, fx_start.saturating_add(i)),
+                EqVol(i) => (&mut mask.vol_mask, eq_start.saturating_add(i)),
+                Correlation(i) => (&mut mask.vol_mask, corr_start.saturating_add(i)),
+            };
+            set_mask_bit(field, index);
         }
         mask
     }
 
-    fn direct_count(&self) -> usize {
-        self.fx_indices.len()
-            + self.eq_indices.len()
-            + self.ir_lgm_indices.len()
-            + self.fx_vol_indices.len()
-            + self.eq_vol_indices.len()
-            + self.corr_indices.len()
+    fn same_market(&self, a: &MultiCurveMarketSnapshot, b: &MultiCurveMarketSnapshot) -> bool {
+        a.ref_date == b.ref_date
+            && self.curve_groups.iter().all(|&g| a.same_curve_group(b, g))
+            && self.direct.iter().all(|&factor| {
+                // LGM reversions affect the price but have no separate quote delta.
+                let Some((x, y)) = factor.value(a).zip(factor.value(b)) else {
+                    return false;
+                };
+                same_f64(x, y)
+                    && match factor {
+                        DirectFactor::LgmAlpha(i) => {
+                            same_f64(a.ir_lgm_reversions[i], b.ir_lgm_reversions[i])
+                        }
+                        _ => true,
+                    }
+            })
     }
 }
 
-// ============================================================================
-// Allocation-Free Bit-Canonical Trade & Dependency Comparisons
-// ============================================================================
-
-fn same_xccy_leg_kind(a: &XccyLegKind, b: &XccyLegKind) -> bool {
-    match (a, b) {
-        (XccyLegKind::Fixed { fixed_rate: r1 }, XccyLegKind::Fixed { fixed_rate: r2 }) => {
-            same_f64(*r1, *r2)
-        }
-        (
-            XccyLegKind::Floating {
-                proj_curve_idx: p1,
-                spread: s1,
-            },
-            XccyLegKind::Floating {
-                proj_curve_idx: p2,
-                spread: s2,
-            },
-        ) => p1 == p2 && same_f64(*s1, *s2),
-        _ => false,
-    }
-}
-
-fn same_xccy_leg(a: &XccyLegSpec, b: &XccyLegSpec) -> bool {
-    a.curve_group == b.curve_group
-        && a.disc_curve_idx == b.disc_curve_idx
-        && same_f64(a.notional, b.notional)
-        && same_xccy_leg_kind(&a.kind, &b.kind)
-        && a.frequency == b.frequency
-        && a.accrual_dc == b.accrual_dc
-        && a.curve_dc == b.curve_dc
-        && a.exchange_notionals == b.exchange_notionals
-}
-
-fn same_dsl_expr(a: &DslExpr, b: &DslExpr) -> bool {
-    match (a, b) {
-        (DslExpr::Const(x), DslExpr::Const(y)) => same_f64(*x, *y),
-        (DslExpr::Var(x), DslExpr::Var(y)) | (DslExpr::Spot(x), DslExpr::Spot(y)) => x == y,
-        (
-            DslExpr::Fixing {
-                asset: a1,
-                fixing: f1,
-            },
-            DslExpr::Fixing {
-                asset: a2,
-                fixing: f2,
-            },
-        ) => a1 == a2 && f1 == f2,
-        (
-            DslExpr::Hist {
-                asset: a1,
-                time: t1,
-                value: v1,
-            },
-            DslExpr::Hist {
-                asset: a2,
-                time: t2,
-                value: v2,
-            },
-        ) => a1 == a2 && same_f64(*t1, *t2) && same_f64(*v1, *v2),
-        (DslExpr::Neg(x), DslExpr::Neg(y)) => same_dsl_expr(x, y),
-        (DslExpr::Add(a1, b1), DslExpr::Add(a2, b2))
-        | (DslExpr::Sub(a1, b1), DslExpr::Sub(a2, b2))
-        | (DslExpr::Mul(a1, b1), DslExpr::Mul(a2, b2))
-        | (DslExpr::Div(a1, b1), DslExpr::Div(a2, b2))
-        | (DslExpr::Min(a1, b1), DslExpr::Min(a2, b2))
-        | (DslExpr::Max(a1, b1), DslExpr::Max(a2, b2)) => {
-            same_dsl_expr(a1, a2) && same_dsl_expr(b1, b2)
-        }
-        (
-            DslExpr::SmoothStep {
-                x: x1,
-                threshold: t1,
-                half_width: h1,
-            },
-            DslExpr::SmoothStep {
-                x: x2,
-                threshold: t2,
-                half_width: h2,
-            },
-        ) => same_dsl_expr(x1, x2) && same_dsl_expr(t1, t2) && same_f64(*h1, *h2),
-        (
-            DslExpr::Barrier {
-                x: x1,
-                threshold: t1,
-                half_width: h1,
-            },
-            DslExpr::Barrier {
-                x: x2,
-                threshold: t2,
-                half_width: h2,
-            },
-        ) => same_dsl_expr(x1, x2) && same_f64(*t1, *t2) && same_f64(*h1, *h2),
-        _ => false,
-    }
-}
-
-fn same_dsl_cond(a: &DslCond, b: &DslCond) -> bool {
-    match (a, b) {
-        (
-            DslCond::Compare {
-                lhs: l1,
-                op: o1,
-                rhs: r1,
-            },
-            DslCond::Compare {
-                lhs: l2,
-                op: o2,
-                rhs: r2,
-            },
-        ) => o1 == o2 && same_dsl_expr(l1, l2) && same_dsl_expr(r1, r2),
-        (DslCond::And(a1, b1), DslCond::And(a2, b2))
-        | (DslCond::Or(a1, b1), DslCond::Or(a2, b2)) => {
-            same_dsl_cond(a1, a2) && same_dsl_cond(b1, b2)
-        }
-        (DslCond::Not(x), DslCond::Not(y)) => same_dsl_cond(x, y),
-        _ => false,
-    }
-}
-
-fn same_dsl_stmt(a: &DslStmt, b: &DslStmt) -> bool {
-    match (a, b) {
-        (DslStmt::Assign { var: v1, expr: e1 }, DslStmt::Assign { var: v2, expr: e2 }) => {
-            v1 == v2 && same_dsl_expr(e1, e2)
-        }
-        (
-            DslStmt::If {
-                cond: c1,
-                then_body: t1,
-                else_body: e1,
-            },
-            DslStmt::If {
-                cond: c2,
-                then_body: t2,
-                else_body: e2,
-            },
-        ) => {
-            same_dsl_cond(c1, c2)
-                && t1.len() == t2.len()
-                && t1.iter().zip(t2).all(|(x, y)| same_dsl_stmt(x, y))
-                && e1.len() == e2.len()
-                && e1.iter().zip(e2).all(|(x, y)| same_dsl_stmt(x, y))
-        }
-        (
-            DslStmt::Pay {
-                amount: a1,
-                currency_index: c1,
-                discount_time: d1,
-            },
-            DslStmt::Pay {
-                amount: a2,
-                currency_index: c2,
-                discount_time: d2,
-            },
-        ) => c1 == c2 && same_f64(*d1, *d2) && same_dsl_expr(a1, a2),
-        (
-            DslStmt::Autocall {
-                spot_expr: s1,
-                barrier: b1,
-                half_width: h1,
-                redemption: r1,
-                discount_time: d1,
-            },
-            DslStmt::Autocall {
-                spot_expr: s2,
-                barrier: b2,
-                half_width: h2,
-                redemption: r2,
-                discount_time: d2,
-            },
-        ) => {
-            same_f64(*b1, *b2)
-                && same_f64(*h1, *h2)
-                && same_f64(*d1, *d2)
-                && same_dsl_expr(s1, s2)
-                && same_dsl_expr(r1, r2)
-        }
-        _ => false,
-    }
-}
-
-fn same_script_program(a: &ScriptDslProgram, b: &ScriptDslProgram) -> bool {
-    a.vars.len() == b.vars.len()
-        && a.vars
-            .iter()
-            .zip(&b.vars)
-            .all(|(x, y)| x.name == y.name && same_f64(x.initial_value, y.initial_value))
-        && a.events.len() == b.events.len()
-        && a.events.iter().zip(&b.events).all(|(x, y)| {
-            same_f64(x.time, y.time)
-                && x.statements.len() == y.statements.len()
-                && x.statements
-                    .iter()
-                    .zip(&y.statements)
-                    .all(|(s1, s2)| same_dsl_stmt(s1, s2))
-        })
-}
-
-fn same_historical(a: &HistoricalFixings, b: &HistoricalFixings) -> bool {
-    a.values.len() == b.values.len()
-        && a.values
-            .iter()
-            .zip(&b.values)
-            .all(|(x, y)| same_f64_slice(x, y))
-}
-
-fn same_compiled_dsl(a: &CompiledDslProgram, b: &CompiledDslProgram) -> bool {
-    a.num_assets == b.num_assets
-        && a.num_currencies == b.num_currencies
-        && same_f64(a.half_width, b.half_width)
-        && same_historical(&a.historical, &b.historical)
-        && same_script_program(&a.program, &b.program)
-}
-
-fn same_scenario_spec(a: &DslScenarioSpec, b: &DslScenarioSpec) -> bool {
-    match (a, b) {
-        (
-            DslScenarioSpec::GbmMonteCarlo {
-                n_paths: n1,
-                seed: s1,
-                eq_indices: e1,
-                asset_currencies: c1,
-                dividend_yields: d1,
-            },
-            DslScenarioSpec::GbmMonteCarlo {
-                n_paths: n2,
-                seed: s2,
-                eq_indices: e2,
-                asset_currencies: c2,
-                dividend_yields: d2,
-            },
-        ) => n1 == n2 && s1 == s2 && e1 == e2 && c1 == c2 && same_f64_slice(d1, d2),
-        (
-            DslScenarioSpec::DeterministicScenarios {
-                eq_indices: e1,
-                scenarios: sc1,
-            },
-            DslScenarioSpec::DeterministicScenarios {
-                eq_indices: e2,
-                scenarios: sc2,
-            },
-        ) => {
-            e1 == e2
-                && sc1.len() == sc2.len()
-                && sc1
-                    .iter()
-                    .zip(sc2)
-                    .all(|((w1, m1), (w2, m2))| same_f64(*w1, *w2) && same_f64_slice(m1, m2))
-        }
-        _ => false,
-    }
-}
-
+// Validated terms are finite. Unused historical fixing slots can contain NaNs,
+// which are equivalent regardless of their payload.
 fn same_trade(a: &MultiCurveTrade, b: &MultiCurveTrade) -> bool {
     match (a, b) {
         (
-            MultiCurveTrade::MultiCurveIrsSwap {
-                id: i1,
-                curve_group: g1,
-                disc_curve_idx: d1,
-                proj_curve_idx: p1,
-                fx_index: fx1,
-                notional: n1,
-                fixed_rate: r1,
-                start: s1,
-                end: e1,
-                fixed_frequency: ff1,
-                float_frequency: flf1,
-                fixed_dc: fdc1,
-                float_dc: fldc1,
-                curve_dc: cdc1,
-                swap_type: st1,
-            },
-            MultiCurveTrade::MultiCurveIrsSwap {
-                id: i2,
-                curve_group: g2,
-                disc_curve_idx: d2,
-                proj_curve_idx: p2,
-                fx_index: fx2,
-                notional: n2,
-                fixed_rate: r2,
-                start: s2,
-                end: e2,
-                fixed_frequency: ff2,
-                float_frequency: flf2,
-                fixed_dc: fdc2,
-                float_dc: fldc2,
-                curve_dc: cdc2,
-                swap_type: st2,
-            },
-        ) => {
-            i1 == i2
-                && g1 == g2
-                && d1 == d2
-                && p1 == p2
-                && fx1 == fx2
-                && same_f64(*n1, *n2)
-                && same_f64(*r1, *r2)
-                && s1 == s2
-                && e1 == e2
-                && ff1 == ff2
-                && flf1 == flf2
-                && fdc1 == fdc2
-                && fldc1 == fldc2
-                && cdc1 == cdc2
-                && st1 == st2
-        }
-        (
-            MultiCurveTrade::ConstNotionalXccyFixedFloat {
-                id: i1,
-                domestic_leg: dl1,
-                foreign_leg: fl1,
-                fx_index: fx1,
-                start: s1,
-                end: e1,
-                receive_foreign: rf1,
-            },
-            MultiCurveTrade::ConstNotionalXccyFixedFloat {
-                id: i2,
-                domestic_leg: dl2,
-                foreign_leg: fl2,
-                fx_index: fx2,
-                start: s2,
-                end: e2,
-                receive_foreign: rf2,
-            },
-        ) => {
-            i1 == i2
-                && same_xccy_leg(dl1, dl2)
-                && same_xccy_leg(fl1, fl2)
-                && fx1 == fx2
-                && s1 == s2
-                && e1 == e2
-                && rf1 == rf2
-        }
-        (
-            MultiCurveTrade::FxForward {
-                id: i1,
-                dom_curve_group: dg1,
-                dom_disc_curve_idx: dd1,
-                for_curve_group: fg1,
-                for_disc_curve_idx: fd1,
-                fx_index: fx1,
-                foreign_notional: fn1,
-                strike_rate: k1,
-                maturity_date: m1,
-                curve_dc: dc1,
-                long_foreign: lf1,
-            },
-            MultiCurveTrade::FxForward {
-                id: i2,
-                dom_curve_group: dg2,
-                dom_disc_curve_idx: dd2,
-                for_curve_group: fg2,
-                for_disc_curve_idx: fd2,
-                fx_index: fx2,
-                foreign_notional: fn2,
-                strike_rate: k2,
-                maturity_date: m2,
-                curve_dc: dc2,
-                long_foreign: lf2,
-            },
-        ) => {
-            i1 == i2
-                && dg1 == dg2
-                && dd1 == dd2
-                && fg1 == fg2
-                && fd1 == fd2
-                && fx1 == fx2
-                && same_f64(*fn1, *fn2)
-                && same_f64(*k1, *k2)
-                && m1 == m2
-                && dc1 == dc2
-                && lf1 == lf2
-        }
-        (
-            MultiCurveTrade::CcLgmFxOption {
-                id: i1,
-                dom_curve_group: dg1,
-                dom_disc_curve_idx: dd1,
-                for_curve_group: fg1,
-                for_disc_curve_idx: fd1,
-                fx_index: fx1,
-                dom_lgm_idx: dl1,
-                for_lgm_idx: fl1,
-                fx_vol_idx: fv1,
-                corr_dom_for_idx: cdf1,
-                corr_dom_fx_idx: cdx1,
-                corr_for_fx_idx: cfx1,
-                notional: n1,
-                strike: k1,
-                expiry: t1,
-                is_call: c1,
-            },
-            MultiCurveTrade::CcLgmFxOption {
-                id: i2,
-                dom_curve_group: dg2,
-                dom_disc_curve_idx: dd2,
-                for_curve_group: fg2,
-                for_disc_curve_idx: fd2,
-                fx_index: fx2,
-                dom_lgm_idx: dl2,
-                for_lgm_idx: fl2,
-                fx_vol_idx: fv2,
-                corr_dom_for_idx: cdf2,
-                corr_dom_fx_idx: cdx2,
-                corr_for_fx_idx: cfx2,
-                notional: n2,
-                strike: k2,
-                expiry: t2,
-                is_call: c2,
-            },
-        ) => {
-            i1 == i2
-                && dg1 == dg2
-                && dd1 == dd2
-                && fg1 == fg2
-                && fd1 == fd2
-                && fx1 == fx2
-                && dl1 == dl2
-                && fl1 == fl2
-                && fv1 == fv2
-                && cdf1 == cdf2
-                && cdx1 == cdx2
-                && cfx1 == cfx2
-                && same_f64(*n1, *n2)
-                && same_f64(*k1, *k2)
-                && same_f64(*t1, *t2)
-                && c1 == c2
-        }
-        (
             MultiCurveTrade::SavineDslNote {
                 id: i1,
-                compiled: cp1,
+                compiled: c1,
                 currency_curves: cc1,
                 currency_fx_indices: fx1,
                 horizon_override: h1,
                 notional: n1,
-                scenario: sc1,
+                scenario: s1,
             },
             MultiCurveTrade::SavineDslNote {
                 id: i2,
-                compiled: cp2,
+                compiled: c2,
                 currency_curves: cc2,
                 currency_fx_indices: fx2,
                 horizon_override: h2,
                 notional: n2,
-                scenario: sc2,
+                scenario: s2,
             },
         ) => {
             i1 == i2
-                && same_compiled_dsl(cp1, cp2)
                 && cc1 == cc2
                 && fx1 == fx2
-                && same_opt_f64(*h1, *h2)
-                && same_f64(*n1, *n2)
-                && same_scenario_spec(sc1, sc2)
-        }
-        _ => false,
-    }
-}
-
-/// Allocation-free bit-canonical dependency check between two market snapshots for a single trade.
-fn same_market_for_trade(
-    a: &MultiCurveMarketSnapshot,
-    b: &MultiCurveMarketSnapshot,
-    trade: &MultiCurveTrade,
-) -> bool {
-    if a.ref_date != b.ref_date {
-        return false;
-    }
-    let same_slot = |sa: &[f64], sb: &[f64], idx: usize| -> bool {
-        match (sa.get(idx), sb.get(idx)) {
-            (Some(&x), Some(&y)) => same_f64(x, y),
-            _ => false,
-        }
-    };
-    match trade {
-        MultiCurveTrade::MultiCurveIrsSwap {
-            curve_group,
-            fx_index,
-            ..
-        } => {
-            a.same_curve_group(b, *curve_group)
-                && fx_index.is_none_or(|fx| same_slot(&a.fx_spots, &b.fx_spots, fx))
-        }
-        MultiCurveTrade::ConstNotionalXccyFixedFloat {
-            domestic_leg,
-            foreign_leg,
-            fx_index,
-            ..
-        } => {
-            a.same_curve_group(b, domestic_leg.curve_group)
-                && a.same_curve_group(b, foreign_leg.curve_group)
-                && same_slot(&a.fx_spots, &b.fx_spots, *fx_index)
-        }
-        MultiCurveTrade::FxForward {
-            dom_curve_group,
-            for_curve_group,
-            fx_index,
-            ..
-        } => {
-            a.same_curve_group(b, *dom_curve_group)
-                && a.same_curve_group(b, *for_curve_group)
-                && same_slot(&a.fx_spots, &b.fx_spots, *fx_index)
-        }
-        MultiCurveTrade::CcLgmFxOption {
-            dom_curve_group,
-            for_curve_group,
-            fx_index,
-            dom_lgm_idx,
-            for_lgm_idx,
-            fx_vol_idx,
-            corr_dom_for_idx,
-            corr_dom_fx_idx,
-            corr_for_fx_idx,
-            ..
-        } => {
-            a.same_curve_group(b, *dom_curve_group)
-                && a.same_curve_group(b, *for_curve_group)
-                && same_slot(&a.fx_spots, &b.fx_spots, *fx_index)
-                && same_slot(&a.ir_lgm_alphas, &b.ir_lgm_alphas, *dom_lgm_idx)
-                && same_slot(&a.ir_lgm_reversions, &b.ir_lgm_reversions, *dom_lgm_idx)
-                && same_slot(&a.ir_lgm_alphas, &b.ir_lgm_alphas, *for_lgm_idx)
-                && same_slot(&a.ir_lgm_reversions, &b.ir_lgm_reversions, *for_lgm_idx)
-                && same_slot(&a.fx_vols, &b.fx_vols, *fx_vol_idx)
-                && same_slot(&a.correlations, &b.correlations, *corr_dom_for_idx)
-                && same_slot(&a.correlations, &b.correlations, *corr_dom_fx_idx)
-                && same_slot(&a.correlations, &b.correlations, *corr_for_fx_idx)
-        }
-        MultiCurveTrade::SavineDslNote {
-            currency_curves,
-            currency_fx_indices,
-            scenario,
-            ..
-        } => {
-            let curves_ok = currency_curves
-                .iter()
-                .all(|&(g, _)| a.same_curve_group(b, g));
-            let fx_ok = currency_fx_indices
-                .iter()
-                .flatten()
-                .all(|&fx| same_slot(&a.fx_spots, &b.fx_spots, fx));
-            let eq_ok = match scenario {
-                DslScenarioSpec::GbmMonteCarlo { eq_indices, .. } => eq_indices.iter().all(|&eq| {
-                    same_slot(&a.eq_spots, &b.eq_spots, eq) && same_slot(&a.eq_vols, &b.eq_vols, eq)
-                }),
-                DslScenarioSpec::DeterministicScenarios { eq_indices, .. } => eq_indices
+                && h1 == h2
+                && n1 == n2
+                && s1 == s2
+                && c1.num_assets == c2.num_assets
+                && c1.num_currencies == c2.num_currencies
+                && c1.half_width == c2.half_width
+                && c1.program == c2.program
+                && c1.historical.values.len() == c2.historical.values.len()
+                && c1
+                    .historical
+                    .values
                     .iter()
-                    .all(|&eq| same_slot(&a.eq_spots, &b.eq_spots, eq)),
-            };
-            curves_ok && fx_ok && eq_ok
+                    .zip(&c2.historical.values)
+                    .all(|(x, y)| same_f64_slice(x, y))
         }
+        _ => a == b,
     }
 }
 
@@ -2471,22 +1986,18 @@ fn same_market_for_trade(
 struct ActiveMarketView<'a, T: Real> {
     active: &'a TradeActiveInputs,
     curves: &'a [Vec<DiscountCurve<T>>],
-    fx_spots: &'a [T],
-    eq_spots: &'a [T],
-    ir_lgm_alphas: &'a [T],
-    fx_vols: &'a [T],
-    eq_vols: &'a [T],
-    correlations: &'a [T],
+    direct: &'a [T],
+    trade_id: usize,
     snapshot: &'a MultiCurveMarketSnapshot,
 }
 
 impl<T: Real> ActiveMarketView<'_, T> {
     fn curve(
         &self,
-        trade_id: usize,
         group_idx: usize,
         curve_idx: usize,
     ) -> Result<&DiscountCurve<T>, MultiCurvePortfolioError> {
+        let trade_id = self.trade_id;
         let g_pos = self
             .active
             .curve_groups
@@ -2503,82 +2014,18 @@ impl<T: Real> ActiveMarketView<'_, T> {
             })
     }
 
-    fn fx_spot(&self, trade_id: usize, fx_idx: usize) -> Result<T, MultiCurvePortfolioError> {
-        let pos = self.active.fx_indices.binary_search(&fx_idx).map_err(|_| {
-            MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("fx_index {fx_idx} out of range"),
-            }
-        })?;
-        Ok(self.fx_spots[pos])
+    fn input(&self, factor: DirectFactor) -> Result<T, MultiCurvePortfolioError> {
+        self.active
+            .direct
+            .binary_search(&factor)
+            .map(|pos| self.direct[pos])
+            .map_err(|_| factor.out_of_range(self.trade_id))
     }
 
-    fn eq_spot(&self, trade_id: usize, eq_idx: usize) -> Result<T, MultiCurvePortfolioError> {
-        let pos = self.active.eq_indices.binary_search(&eq_idx).map_err(|_| {
-            MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("eq_index {eq_idx} out of range"),
-            }
-        })?;
-        Ok(self.eq_spots[pos])
-    }
-
-    fn ir_lgm_alpha(&self, trade_id: usize, idx: usize) -> Result<T, MultiCurvePortfolioError> {
-        let pos = self
-            .active
-            .ir_lgm_indices
-            .binary_search(&idx)
-            .map_err(|_| MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("ir_lgm index {idx} out of range"),
-            })?;
-        Ok(self.ir_lgm_alphas[pos])
-    }
-
-    fn ir_lgm_reversion(&self, trade_id: usize, idx: usize) -> Result<T, MultiCurvePortfolioError> {
-        self.snapshot
-            .ir_lgm_reversions
-            .get(idx)
-            .copied()
-            .map(T::from_f64)
-            .ok_or_else(|| MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("ir_lgm reversion index {idx} out of range"),
-            })
-    }
-
-    fn fx_vol(&self, trade_id: usize, idx: usize) -> Result<T, MultiCurvePortfolioError> {
-        let pos = self
-            .active
-            .fx_vol_indices
-            .binary_search(&idx)
-            .map_err(|_| MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("fx_vol index {idx} out of range"),
-            })?;
-        Ok(self.fx_vols[pos])
-    }
-
-    fn eq_vol(&self, trade_id: usize, idx: usize) -> Result<T, MultiCurvePortfolioError> {
-        let pos = self
-            .active
-            .eq_vol_indices
-            .binary_search(&idx)
-            .map_err(|_| MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("eq_vol index {idx} out of range"),
-            })?;
-        Ok(self.eq_vols[pos])
-    }
-
-    fn corr(&self, trade_id: usize, idx: usize) -> Result<T, MultiCurvePortfolioError> {
-        let pos = self.active.corr_indices.binary_search(&idx).map_err(|_| {
-            MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("correlation index {idx} out of range"),
-            }
-        })?;
-        Ok(self.correlations[pos])
+    fn lgm(&self, i: usize) -> Result<(T, T), MultiCurvePortfolioError> {
+        let alpha = self.input(DirectFactor::LgmAlpha(i))?;
+        // Snapshot validation pairs every alpha with a reversion.
+        Ok((alpha, T::from_f64(self.snapshot.ir_lgm_reversions[i])))
     }
 }
 
@@ -2631,21 +2078,16 @@ fn eval_xccy_leg<T: Real>(
                 message: "XCCY leg frequency must be valid".into(),
             });
         }
-        let disc = view.curve(trade_id, leg.curve_group, leg.disc_curve_idx)?;
+        let disc = view.curve(leg.curve_group, leg.disc_curve_idx)?;
         let ref_date = disc.reference_date();
         let mut pv = T::zero();
 
         if leg.exchange_notionals {
             if start >= ref_date {
-                let t_start = leg
-                    .curve_dc
-                    .year_fraction(ref_date, start, None, None)
-                    .max(0.0);
-                pv -= disc.discount_factor(t_start) * leg.notional;
+                pv -= discount_on(disc, &leg.curve_dc, start) * leg.notional;
             }
             if end > ref_date {
-                let t_end = leg.curve_dc.year_fraction(ref_date, end, None, None);
-                pv += disc.discount_factor(t_end) * leg.notional;
+                pv += discount_on(disc, &leg.curve_dc, end) * leg.notional;
             }
         }
 
@@ -2662,8 +2104,8 @@ fn eval_xccy_leg<T: Real>(
                     let next = next_coupon_end(prev, end, leg.frequency);
                     if next > ref_date {
                         let tau = leg.accrual_dc.year_fraction(prev, next, None, None);
-                        let t_pay = leg.curve_dc.year_fraction(ref_date, next, None, None);
-                        pv += disc.discount_factor(t_pay) * (leg.notional * fixed_rate * tau);
+                        pv += discount_on(disc, &leg.curve_dc, next)
+                            * (leg.notional * fixed_rate * tau);
                     }
                     prev = next;
                 }
@@ -2678,7 +2120,7 @@ fn eval_xccy_leg<T: Real>(
                         message: "XCCY floating spread must be finite".into(),
                     });
                 }
-                let proj = view.curve(trade_id, leg.curve_group, proj_curve_idx)?;
+                let proj = view.curve(leg.curve_group, proj_curve_idx)?;
                 while prev < end {
                     let next = next_coupon_end(prev, end, leg.frequency);
                     if next > ref_date {
@@ -2695,8 +2137,7 @@ fn eval_xccy_leg<T: Real>(
                                 "XCCY floating coupon end must exceed projection curve reference date"
                                     .into(),
                         })?;
-                        let t_pay = leg.curve_dc.year_fraction(ref_date, next, None, None);
-                        let p_disc = disc.discount_factor(t_pay);
+                        let p_disc = discount_on(disc, &leg.curve_dc, next);
                         pv += p_disc * (fwd_amt + T::from_f64(spread * tau_acc)) * leg.notional;
                     }
                     prev = next;
@@ -2750,8 +2191,8 @@ fn price_trade_generic<T: Real>(
                         message: "invalid IRS swap terms".into(),
                     });
                 }
-                let disc = view.curve(trade_id, *curve_group, *disc_curve_idx)?;
-                let proj = view.curve(trade_id, *curve_group, *proj_curve_idx)?;
+                let disc = view.curve(*curve_group, *disc_curve_idx)?;
+                let proj = view.curve(*curve_group, *proj_curve_idx)?;
                 let ref_date = disc.reference_date();
 
                 let mut fixed_pv = T::zero();
@@ -2760,8 +2201,8 @@ fn price_trade_generic<T: Real>(
                     let next = next_coupon_end(prev, *end, *fixed_frequency);
                     if next > ref_date {
                         let tau = fixed_dc.year_fraction(prev, next, None, None);
-                        let t_pay = curve_dc.year_fraction(ref_date, next, None, None);
-                        fixed_pv += disc.discount_factor(t_pay) * (*notional * *fixed_rate * tau);
+                        fixed_pv +=
+                            discount_on(disc, curve_dc, next) * (*notional * *fixed_rate * tau);
                     }
                     prev = next;
                 }
@@ -2779,8 +2220,7 @@ fn price_trade_generic<T: Real>(
                                         "IRS floating coupon end must exceed projection curve reference date"
                                             .into(),
                                 })?;
-                        let t_pay = curve_dc.year_fraction(ref_date, f_next, None, None);
-                        let p_disc = disc.discount_factor(t_pay);
+                        let p_disc = discount_on(disc, curve_dc, f_next);
                         float_pv += fwd_amt * p_disc * *notional;
                     }
                     f_prev = f_next;
@@ -2792,7 +2232,7 @@ fn price_trade_generic<T: Real>(
                 };
                 match fx_index {
                     None => native,
-                    Some(fx) => native * view.fx_spot(trade_id, *fx)?,
+                    Some(fx) => native * view.input(DirectFactor::FxSpot(*fx))?,
                 }
             }
             MultiCurveTrade::ConstNotionalXccyFixedFloat {
@@ -2812,7 +2252,7 @@ fn price_trade_generic<T: Real>(
                 }
                 let dom_pv = eval_xccy_leg(trade_id, domestic_leg, *start, *end, view)?;
                 let for_pv = eval_xccy_leg(trade_id, foreign_leg, *start, *end, view)?;
-                let fx = view.fx_spot(trade_id, *fx_index)?;
+                let fx = view.input(DirectFactor::FxSpot(*fx_index))?;
                 let for_pv_dom = for_pv * fx;
                 if *receive_foreign {
                     for_pv_dom - dom_pv
@@ -2844,8 +2284,8 @@ fn price_trade_generic<T: Real>(
                             .into(),
                     });
                 }
-                let dom_disc = view.curve(trade_id, *dom_curve_group, *dom_disc_curve_idx)?;
-                let for_disc = view.curve(trade_id, *for_curve_group, *for_disc_curve_idx)?;
+                let dom_disc = view.curve(*dom_curve_group, *dom_disc_curve_idx)?;
+                let for_disc = view.curve(*for_curve_group, *for_disc_curve_idx)?;
                 if *maturity_date < dom_disc.reference_date()
                     || *maturity_date < for_disc.reference_date()
                 {
@@ -2854,13 +2294,9 @@ fn price_trade_generic<T: Real>(
                         message: "FX forward maturity precedes curve reference date".into(),
                     });
                 }
-                let t_dom =
-                    curve_dc.year_fraction(dom_disc.reference_date(), *maturity_date, None, None);
-                let t_for =
-                    curve_dc.year_fraction(for_disc.reference_date(), *maturity_date, None, None);
-                let fx = view.fx_spot(trade_id, *fx_index)?;
-                let p_dom = dom_disc.discount_factor(t_dom);
-                let p_for = for_disc.discount_factor(t_for);
+                let fx = view.input(DirectFactor::FxSpot(*fx_index))?;
+                let p_dom = discount_on(dom_disc, curve_dc, *maturity_date);
+                let p_for = discount_on(for_disc, curve_dc, *maturity_date);
                 let pv_long =
                     fx * p_for * *foreign_notional - p_dom * (*foreign_notional * *strike_rate);
                 if *long_foreign { pv_long } else { -pv_long }
@@ -2896,17 +2332,15 @@ fn price_trade_generic<T: Real>(
                             .into(),
                     });
                 }
-                let dom_disc = view.curve(trade_id, *dom_curve_group, *dom_disc_curve_idx)?;
-                let for_disc = view.curve(trade_id, *for_curve_group, *for_disc_curve_idx)?;
-                let fx_spot = view.fx_spot(trade_id, *fx_index)?;
-                let dom_alpha = view.ir_lgm_alpha(trade_id, *dom_lgm_idx)?;
-                let dom_rev = view.ir_lgm_reversion(trade_id, *dom_lgm_idx)?;
-                let for_alpha = view.ir_lgm_alpha(trade_id, *for_lgm_idx)?;
-                let for_rev = view.ir_lgm_reversion(trade_id, *for_lgm_idx)?;
-                let fx_vol = view.fx_vol(trade_id, *fx_vol_idx)?;
-                let rho_df = view.corr(trade_id, *corr_dom_for_idx)?;
-                let rho_dx = view.corr(trade_id, *corr_dom_fx_idx)?;
-                let rho_fx = view.corr(trade_id, *corr_for_fx_idx)?;
+                let dom_disc = view.curve(*dom_curve_group, *dom_disc_curve_idx)?;
+                let for_disc = view.curve(*for_curve_group, *for_disc_curve_idx)?;
+                let fx_spot = view.input(DirectFactor::FxSpot(*fx_index))?;
+                let (dom_alpha, dom_rev) = view.lgm(*dom_lgm_idx)?;
+                let (for_alpha, for_rev) = view.lgm(*for_lgm_idx)?;
+                let fx_vol = view.input(DirectFactor::FxVol(*fx_vol_idx))?;
+                let rho_df = view.input(DirectFactor::Correlation(*corr_dom_for_idx))?;
+                let rho_dx = view.input(DirectFactor::Correlation(*corr_dom_fx_idx))?;
+                let rho_fx = view.input(DirectFactor::Correlation(*corr_for_fx_idx))?;
 
                 let ir_dom = IrLgm1fParametrization::from_lgm_constant(dom_rev, dom_alpha)
                     .map_err(|e| MultiCurvePortfolioError::Valuation {
@@ -2955,27 +2389,19 @@ fn price_trade_generic<T: Real>(
                     });
                 }
                 let num_ccy = compiled.num_currencies;
-                if num_ccy == 0
-                    || num_ccy < compiled.program.num_currencies()
-                    || compiled.num_assets < compiled.program.num_assets()
-                    || !compiled.half_width.is_finite()
-                    || compiled.half_width < 0.0
-                {
+                let (required_assets, required_ccy) = compiled
+                    .program
+                    .validate_fuzzy(compiled.half_width, &compiled.historical)
+                    .map_err(|e| MultiCurvePortfolioError::InvalidTrade {
+                        trade_id,
+                        message: format!("invalid SavineDslNote program structure: {e}"),
+                    })?;
+                if num_ccy < required_ccy || compiled.num_assets < required_assets {
                     return Err(MultiCurvePortfolioError::InvalidTrade {
                         trade_id,
-                        message: "invalid SavineDslNote compiled program dimensions or half_width"
-                            .into(),
+                        message: "invalid SavineDslNote compiled program dimensions".into(),
                     });
                 }
-                compile_dsl_fuzzy(
-                    &compiled.program,
-                    compiled.half_width,
-                    compiled.historical.clone(),
-                )
-                .map_err(|e| MultiCurvePortfolioError::InvalidTrade {
-                    trade_id,
-                    message: format!("invalid SavineDslNote program structure: {e}"),
-                })?;
                 if currency_curves.len() != num_ccy || currency_fx_indices.len() != num_ccy {
                     return Err(MultiCurvePortfolioError::InvalidTrade {
                         trade_id,
@@ -3011,26 +2437,40 @@ fn price_trade_generic<T: Real>(
                 let mut fx_vec = Vec::with_capacity(num_ccy);
                 for c in 0..num_ccy {
                     let (g, c_idx) = currency_curves[c];
-                    let disc = view.curve(trade_id, g, c_idx)?;
-                    let df = disc.discount_factor(horizon);
-                    if !df.all_lanes_finite() || df.val() <= 0.0 {
+                    let disc = view.curve(g, c_idx)?;
+                    let rate = disc.zero_rate(horizon);
+                    if !rate.all_lanes_finite() {
                         return Err(MultiCurvePortfolioError::Valuation {
                             trade_id,
-                            message: format!("non-positive discount factor for currency {c}"),
+                            message: format!("non-finite zero rate for currency {c}"),
                         });
                     }
-                    discount_rates.push(-df.ln() / horizon);
+                    discount_rates.push(rate);
                     let fx_c = match currency_fx_indices[c] {
                         None => T::one(),
-                        Some(fx_idx) => view.fx_spot(trade_id, fx_idx)?,
+                        Some(fx_idx) => view.input(DirectFactor::FxSpot(fx_idx))?,
                     };
                     fx_vec.push(fx_c);
                 }
 
                 let num_events = compiled.program.events.len();
                 let num_assets = compiled.num_assets;
-                let slots = num_events * num_assets;
+                let slots = num_events
+                    .checked_mul(num_assets)
+                    .filter(|&n| std::alloc::Layout::array::<T>(n).is_ok())
+                    .ok_or_else(|| MultiCurvePortfolioError::InvalidTrade {
+                        trade_id,
+                        message: "SavineDslNote path size out of range".into(),
+                    })?;
 
+                let evaluate = |path: &[T], kind: &str| {
+                    evaluate_compiled_dsl_path(compiled, path, &discount_rates, &fx_vec)
+                        .map(|report| report.domestic_total)
+                        .map_err(|e| MultiCurvePortfolioError::Valuation {
+                            trade_id,
+                            message: format!("DSL {kind} evaluation failed: {e}"),
+                        })
+                };
                 let avg_payoff = match scenario {
                     DslScenarioSpec::GbmMonteCarlo {
                         n_paths,
@@ -3063,8 +2503,8 @@ fn price_trade_generic<T: Real>(
                         let mut spots0 = Vec::with_capacity(num_assets);
                         let mut vols = Vec::with_capacity(num_assets);
                         for &eq_idx in eq_indices {
-                            spots0.push(view.eq_spot(trade_id, eq_idx)?);
-                            vols.push(view.eq_vol(trade_id, eq_idx)?);
+                            spots0.push(view.input(DirectFactor::EqSpot(eq_idx))?);
+                            vols.push(view.input(DirectFactor::EqVol(eq_idx))?);
                         }
 
                         // Precompute step drifts and vol*sqrt(dt) per (event, asset).
@@ -3108,28 +2548,8 @@ fn price_trade_generic<T: Real>(
                                     neg_path[slot] = cur_neg[a];
                                 }
                             }
-                            let v_pos = evaluate_compiled_dsl_path(
-                                compiled,
-                                &pos_path,
-                                &discount_rates,
-                                &fx_vec,
-                            )
-                            .map_err(|e| MultiCurvePortfolioError::Valuation {
-                                trade_id,
-                                message: format!("DSL path evaluation failed: {e}"),
-                            })?
-                            .domestic_total;
-                            let v_neg = evaluate_compiled_dsl_path(
-                                compiled,
-                                &neg_path,
-                                &discount_rates,
-                                &fx_vec,
-                            )
-                            .map_err(|e| MultiCurvePortfolioError::Valuation {
-                                trade_id,
-                                message: format!("DSL path evaluation failed: {e}"),
-                            })?
-                            .domestic_total;
+                            let v_pos = evaluate(&pos_path, "path")?;
+                            let v_neg = evaluate(&neg_path, "path")?;
                             sum += (v_pos + v_neg) * half;
                         }
                         sum / T::from_f64(*n_paths as f64)
@@ -3147,7 +2567,7 @@ fn price_trade_generic<T: Real>(
                         }
                         let mut spots0 = Vec::with_capacity(num_assets);
                         for &eq_idx in eq_indices {
-                            spots0.push(view.eq_spot(trade_id, eq_idx)?);
+                            spots0.push(view.input(DirectFactor::EqSpot(eq_idx))?);
                         }
                         let mut path_buf = vec![T::zero(); slots];
                         let mut total = T::zero();
@@ -3168,17 +2588,7 @@ fn price_trade_generic<T: Real>(
                                     path_buf[slot] = s0 * mults[slot];
                                 }
                             }
-                            let val = evaluate_compiled_dsl_path(
-                                compiled,
-                                &path_buf,
-                                &discount_rates,
-                                &fx_vec,
-                            )
-                            .map_err(|e| MultiCurvePortfolioError::Valuation {
-                                trade_id,
-                                message: format!("DSL scenario evaluation failed: {e}"),
-                            })?
-                            .domestic_total;
+                            let val = evaluate(&path_buf, "scenario")?;
                             total += val * *weight;
                         }
                         total
@@ -3245,16 +2655,7 @@ pub struct MultiCurvePortfolioHessianSummary {
     pub total_trades_recomputed: usize,
 }
 
-#[derive(Clone)]
-struct CachedGroupEntry {
-    ref_date: Date,
-    spec: MultiCurveGroupSpec,
-    calibrated: Arc<CachedCurveGroup>,
-}
-
-#[derive(Clone)]
 struct CompactTradeResult {
-    id: usize,
     npv: f64,
     active: TradeActiveInputs,
     group_quote_lens: Vec<usize>,
@@ -3264,8 +2665,6 @@ struct CompactTradeResult {
 
 struct CachedTradeEntry {
     trade: MultiCurveTrade,
-    market: Arc<MultiCurveMarketSnapshot>,
-    mask: TradeDependencyMask,
     result: CompactTradeResult,
 }
 
@@ -3277,8 +2676,10 @@ struct CachedTradeEntry {
 /// deterministic input order.
 #[derive(Default)]
 pub struct MultiCurvePortfolioDag {
-    cached_groups: Vec<Option<CachedGroupEntry>>,
-    trade_cache: Vec<CachedTradeEntry>,
+    // Every retained trade is valid on the last successfully evaluated market.
+    market: Option<MultiCurveMarketSnapshot>,
+    cached_groups: Vec<Arc<CachedCurveGroup>>,
+    trade_cache: BTreeMap<usize, CachedTradeEntry>,
     last_curve_groups_rebuilt: usize,
     last_trades_recomputed: usize,
     total_curve_groups_rebuilt: usize,
@@ -3307,10 +2708,7 @@ impl MultiCurvePortfolioDag {
     }
 
     pub fn cached_curve_group(&self, group_idx: usize) -> Option<&CachedCurveGroup> {
-        self.cached_groups
-            .get(group_idx)
-            .and_then(|slot| slot.as_ref())
-            .map(|entry| entry.calibrated.as_ref())
+        self.cached_groups.get(group_idx).map(Arc::as_ref)
     }
 
     pub fn cached_trade_count(&self) -> usize {
@@ -3318,18 +2716,13 @@ impl MultiCurvePortfolioDag {
     }
 
     pub fn cached_trade_valuation(&self, id: usize) -> Option<MultiCurveTradeValuation> {
-        self.trade_cache
-            .binary_search_by_key(&id, |entry| entry.result.id)
-            .ok()
-            .map(|idx| {
-                let entry = &self.trade_cache[idx];
-                MultiCurveTradeValuation {
-                    id: entry.result.id,
-                    npv: entry.result.npv,
-                    mask: entry.mask,
-                    has_hessian: entry.result.local_quote_hessian.is_some(),
-                }
-            })
+        let result = &self.trade_cache.get(&id)?.result;
+        Some(MultiCurveTradeValuation {
+            id,
+            npv: result.npv,
+            mask: result.active.dependency_mask(self.market.as_ref()?),
+            has_hessian: result.local_quote_hessian.is_some(),
+        })
     }
 
     /// Clear cached trade valuations while preserving calibrated curve groups.
@@ -3339,6 +2732,7 @@ impl MultiCurvePortfolioDag {
 
     /// Clear all cached curve groups and trade valuations.
     pub fn clear_all_caches(&mut self) {
+        self.market = None;
         self.cached_groups.clear();
         self.trade_cache.clear();
     }
@@ -3389,91 +2783,62 @@ impl MultiCurvePortfolioDag {
         }
         snapshot.validate()?;
 
-        // 1. Identify dirty curve groups via allocation-free bit-canonical comparison,
-        //    and calibrate only dirty groups in parallel.
+        let previous = self.market.as_ref();
+        let same_snapshot = previous.is_some_and(|m| m.same_snapshot(snapshot));
         let n_groups = snapshot.curve_groups.len();
-        let dirty_group_indices: Vec<usize> = (0..n_groups)
+        let dirty_groups: Vec<_> = (0..n_groups)
             .filter(|&g| {
-                self.cached_groups
-                    .get(g)
-                    .and_then(|slot| slot.as_ref())
-                    .is_none_or(|cached| {
-                        !same_group_spec(
-                            cached.ref_date,
-                            &cached.spec,
-                            snapshot.ref_date,
-                            &snapshot.curve_groups[g],
-                        )
-                    })
+                !same_snapshot && previous.is_none_or(|m| !m.same_curve_group(snapshot, g))
             })
             .collect();
 
-        let calibrated_dirty: Vec<(usize, Arc<CachedCurveGroup>)> = dirty_group_indices
+        // Stage calibrations and trades. Collect parallel results in caller order
+        // so simultaneous failures report the first failing input.
+        let calibrated: Vec<_> = dirty_groups
             .par_iter()
-            .map(|&g| {
-                snapshot.curve_groups[g]
-                    .calibrate(snapshot.ref_date, g)
-                    .map(|cal| (g, Arc::new(cal)))
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .collect::<Result<_, _>>()?;
-
-        let dirty_group_map: BTreeMap<usize, Arc<CachedCurveGroup>> =
-            calibrated_dirty.iter().cloned().collect();
-
-        let mut active_groups: Vec<Arc<CachedCurveGroup>> = Vec::with_capacity(n_groups);
-        for g in 0..n_groups {
-            if let Some(cal) = dirty_group_map.get(&g) {
-                active_groups.push(Arc::clone(cal));
-            } else if let Some(Some(cached)) = self.cached_groups.get(g) {
-                active_groups.push(Arc::clone(&cached.calibrated));
+            .map(|&g| snapshot.curve_groups[g].calibrate(snapshot.ref_date, g))
+            .collect();
+        let mut active_groups = self.cached_groups.clone();
+        active_groups.truncate(n_groups);
+        for (&g, result) in dirty_groups.iter().zip(calibrated) {
+            let group = Arc::new(result?);
+            if let Some(slot) = active_groups.get_mut(g) {
+                *slot = group;
             } else {
-                return Err(MultiCurvePortfolioError::CacheUnavailable);
+                // All new groups are dirty and arrive in ascending order.
+                active_groups.push(group);
             }
         }
 
-        // 2. Identify dirty trades (clean trades skip valuation completely when their
-        //    bit-canonical market dependencies match and Hessian availability suffices).
-        let dirty_trades: Vec<&MultiCurveTrade> = trades
+        let dirty_trades: Vec<_> = trades
             .iter()
-            .filter(|t| {
-                let id = t.id();
-                self.trade_cache
-                    .binary_search_by_key(&id, |entry| entry.result.id)
-                    .map_or(true, |idx| {
-                        let entry = &self.trade_cache[idx];
-                        (with_hessian && entry.result.local_quote_hessian.is_none())
-                            || !same_trade(&entry.trade, t)
-                            || !same_market_for_trade(&entry.market, snapshot, t)
-                    })
+            .filter(|trade| {
+                self.trade_cache.get(&trade.id()).is_none_or(|entry| {
+                    (with_hessian && entry.result.local_quote_hessian.is_none())
+                        || !same_trade(&entry.trade, trade)
+                        || (!same_snapshot
+                            && previous
+                                .is_none_or(|m| !entry.result.active.same_market(m, snapshot)))
+                })
             })
             .collect();
 
-        // 3. Evaluate dirty trades in parallel via `rayon`.
-        let computed_dirty: Vec<(MultiCurveTrade, TradeDependencyMask, CompactTradeResult)> =
-            dirty_trades
-                .par_iter()
-                .map(|&trade| {
-                    let mask = trade.dependency_mask(snapshot);
-                    let res = evaluate_trade_sensitivities(
-                        trade,
-                        snapshot,
-                        &active_groups,
-                        with_hessian,
-                    )?;
-                    Ok((trade.clone(), mask, res))
-                })
-                .collect::<Vec<Result<_, MultiCurvePortfolioError>>>()
-                .into_iter()
-                .collect::<Result<_, _>>()?;
-
-        // 4. Stage ordered portfolio results and aggregate deterministically BEFORE
-        //    committing cache updates (keeping prior caches intact on overflow).
-        let dirty_result_map: BTreeMap<usize, &CompactTradeResult> = computed_dirty
-            .iter()
-            .map(|(_, _, res)| (res.id, res))
-            .collect();
+        let updates: BTreeMap<_, _> = dirty_trades
+            .par_iter()
+            .map(|&trade| {
+                let result =
+                    evaluate_trade_sensitivities(trade, snapshot, &active_groups, with_hessian)?;
+                Ok((
+                    trade.id(),
+                    CachedTradeEntry {
+                        trade: trade.clone(),
+                        result,
+                    },
+                ))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect::<Result<_, MultiCurvePortfolioError>>()?;
 
         let layout = snapshot.risk_factor_layout();
         let total_factors = layout.total_factors;
@@ -3488,17 +2853,11 @@ impl MultiCurvePortfolioDag {
 
         for trade in trades {
             let id = trade.id();
-            let res = if let Some(&fresh) = dirty_result_map.get(&id) {
-                fresh
-            } else if let Ok(idx) = self
-                .trade_cache
-                .binary_search_by_key(&id, |entry| entry.result.id)
-            {
-                &self.trade_cache[idx].result
-            } else {
-                return Err(MultiCurvePortfolioError::CacheUnavailable);
-            };
-
+            let res = &updates
+                .get(&id)
+                .or_else(|| self.trade_cache.get(&id))
+                .ok_or(MultiCurvePortfolioError::CacheUnavailable)?
+                .result;
             let next_npv = total_npv + res.npv;
             if !next_npv.is_finite() {
                 return Err(MultiCurvePortfolioError::Numerical(
@@ -3550,46 +2909,15 @@ impl MultiCurvePortfolioDag {
             }
         }
 
-        // 5. Commit curve-group and trade caches cleanly.
-        self.cached_groups.resize_with(n_groups, || None);
-        for (g, calibrated) in calibrated_dirty {
-            self.cached_groups[g] = Some(CachedGroupEntry {
-                ref_date: snapshot.ref_date,
-                spec: snapshot.curve_groups[g].clone(),
-                calibrated,
-            });
+        // Only commit after every aggregate has passed the finite-value checks.
+        if !same_snapshot {
+            self.market = Some(snapshot.clone());
+            self.cached_groups = active_groups;
         }
-
-        self.trade_cache
-            .retain(|entry| seen_ids.contains(&entry.result.id));
-        if !computed_dirty.is_empty() {
-            let shared_market = Arc::new(snapshot.clone());
-            for (trade, mask, result) in computed_dirty {
-                let entry = CachedTradeEntry {
-                    trade,
-                    market: Arc::clone(&shared_market),
-                    mask,
-                    result,
-                };
-                if let Some(existing) = self
-                    .trade_cache
-                    .iter_mut()
-                    .find(|cached| cached.result.id == entry.result.id)
-                {
-                    *existing = entry;
-                } else {
-                    self.trade_cache.push(entry);
-                }
-            }
-            self.trade_cache
-                .sort_unstable_by_key(|entry| entry.result.id);
-        }
-        for entry in &mut self.trade_cache {
-            entry.mask = entry.result.active.dependency_mask(snapshot);
-        }
-
-        let groups_rebuilt = dirty_group_indices.len();
-        let trades_recomputed = dirty_trades.len();
+        let groups_rebuilt = dirty_groups.len();
+        let trades_recomputed = updates.len();
+        self.trade_cache.retain(|id, _| seen_ids.contains(id));
+        self.trade_cache.extend(updates);
         self.last_curve_groups_rebuilt = groups_rebuilt;
         self.last_trades_recomputed = trades_recomputed;
         self.total_curve_groups_rebuilt += groups_rebuilt;
@@ -3628,106 +2956,12 @@ fn build_local_to_global_map(
         }
         out.extend(range);
     }
-    for &fx in &active.fx_indices {
-        if fx >= layout.num_fx_spots {
-            return Err(MultiCurvePortfolioError::CacheUnavailable);
-        }
-        out.push(layout.fx_spot_index(fx));
-    }
-    for &eq in &active.eq_indices {
-        if eq >= layout.num_eq_spots {
-            return Err(MultiCurvePortfolioError::CacheUnavailable);
-        }
-        out.push(layout.eq_spot_index(eq));
-    }
-    for &i in &active.ir_lgm_indices {
-        if i >= layout.num_ir_lgm {
-            return Err(MultiCurvePortfolioError::CacheUnavailable);
-        }
-        out.push(layout.ir_lgm_alpha_index(i));
-    }
-    for &i in &active.fx_vol_indices {
-        if i >= layout.num_fx_vols {
-            return Err(MultiCurvePortfolioError::CacheUnavailable);
-        }
-        out.push(layout.fx_vol_index(i));
-    }
-    for &i in &active.eq_vol_indices {
-        if i >= layout.num_eq_vols {
-            return Err(MultiCurvePortfolioError::CacheUnavailable);
-        }
-        out.push(layout.eq_vol_index(i));
-    }
-    for &i in &active.corr_indices {
-        if i >= layout.num_correlations {
-            return Err(MultiCurvePortfolioError::CacheUnavailable);
-        }
-        out.push(layout.correlation_index(i));
-    }
-    Ok(())
-}
-
-fn validate_active_indices(
-    trade_id: usize,
-    active: &TradeActiveInputs,
-    snapshot: &MultiCurveMarketSnapshot,
-    groups: &[Arc<CachedCurveGroup>],
-) -> Result<(), MultiCurvePortfolioError> {
-    for &g in &active.curve_groups {
-        if g >= groups.len() {
-            return Err(MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("curve group {g} out of range (have {})", groups.len()),
-            });
-        }
-    }
-    for &fx in &active.fx_indices {
-        if fx >= snapshot.fx_spots.len() {
-            return Err(MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("fx_index {fx} out of range"),
-            });
-        }
-    }
-    for &eq in &active.eq_indices {
-        if eq >= snapshot.eq_spots.len() {
-            return Err(MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("eq_index {eq} out of range"),
-            });
-        }
-    }
-    for &i in &active.ir_lgm_indices {
-        if i >= snapshot.ir_lgm_alphas.len() {
-            return Err(MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("ir_lgm index {i} out of range"),
-            });
-        }
-    }
-    for &i in &active.fx_vol_indices {
-        if i >= snapshot.fx_vols.len() {
-            return Err(MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("fx_vol index {i} out of range"),
-            });
-        }
-    }
-    for &i in &active.eq_vol_indices {
-        if i >= snapshot.eq_vols.len() {
-            return Err(MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("eq_vol index {i} out of range"),
-            });
-        }
-    }
-    for &i in &active.corr_indices {
-        if i >= snapshot.correlations.len() {
-            return Err(MultiCurvePortfolioError::InvalidTrade {
-                trade_id,
-                message: format!("correlation index {i} out of range"),
-            });
-        }
+    for &factor in &active.direct {
+        out.push(
+            factor
+                .global_index(layout)
+                .ok_or(MultiCurvePortfolioError::CacheUnavailable)?,
+        );
     }
     Ok(())
 }
@@ -3742,7 +2976,6 @@ fn evaluate_trade_sensitivities(
 ) -> Result<CompactTradeResult, MultiCurvePortfolioError> {
     let trade_id = trade.id();
     let active = TradeActiveInputs::from_trade(trade);
-    validate_active_indices(trade_id, &active, snapshot, groups)?;
 
     let mut group_param_offsets = Vec::with_capacity(active.curve_groups.len() + 1);
     let mut group_quote_offsets = Vec::with_capacity(active.curve_groups.len() + 1);
@@ -3752,7 +2985,13 @@ fn evaluate_trade_sensitivities(
     group_param_offsets.push(0);
     group_quote_offsets.push(0);
     for &g in &active.curve_groups {
-        let sys = &groups[g].system;
+        let group = groups
+            .get(g)
+            .ok_or_else(|| MultiCurvePortfolioError::InvalidTrade {
+                trade_id,
+                message: format!("curve group {g} out of range (have {})", groups.len()),
+            })?;
+        let sys = &group.system;
         p_cursor += sys.parameters.len();
         q_cursor += sys.quotes.len();
         group_param_offsets.push(p_cursor);
@@ -3761,104 +3000,55 @@ fn evaluate_trade_sensitivities(
     }
     let n_curve_vars = p_cursor;
     let n_curve_quotes = q_cursor;
-    let n_direct_vars = active.direct_count();
+    let n_direct_vars = active.direct.len();
     let total_tape_vars = n_curve_vars + n_direct_vars;
     let local_quote_dim = n_curve_quotes + n_direct_vars;
 
-    // Record trade valuation on a thread-local ArenaTape and always clear the tape.
-    let guard = if with_hessian {
-        TapeScope::guard_with_hessian()
-    } else {
-        TapeScope::guard()
-    };
-
-    let eval_result =
-        (|| -> Result<(TapeVar<f64>, Vec<TapeVar<f64>>), MultiCurvePortfolioError> {
-            let mut tape_vars = Vec::with_capacity(total_tape_vars);
-            let mut ad_curves = Vec::with_capacity(active.curve_groups.len());
-            for &g in &active.curve_groups {
-                let sys = &groups[g].system;
-                let start = tape_vars.len();
-                for &x in &sys.parameters {
-                    tape_vars.push(TapeScope::with_active(|t| t.input(x)));
+    // The guard restores the caller's tape on every exit.
+    let (value, raw_grad, raw_hess_opt) = {
+        let _scope = if with_hessian {
+            TapeScope::guard_with_hessian_capacity(total_tape_vars)
+        } else {
+            TapeScope::guard_with_capacity(total_tape_vars)
+        };
+        let mut vars = Vec::with_capacity(total_tape_vars);
+        let mut curves = Vec::with_capacity(active.curve_groups.len());
+        for &g in &active.curve_groups {
+            let sys = &groups[g].system;
+            let start = vars.len();
+            TapeScope::with_active(|t| vars.extend(sys.parameters.iter().map(|&x| t.input(x))));
+            curves.push(sys.split_ad_curves(&vars[start..]).map_err(|e| {
+                MultiCurvePortfolioError::CurveCalibration {
+                    group: g,
+                    message: e.to_string(),
                 }
-                let group_curves = sys.split_ad_curves(&tape_vars[start..]).map_err(|e| {
-                    MultiCurvePortfolioError::CurveCalibration {
-                        group: g,
-                        message: e.to_string(),
-                    }
-                })?;
-                ad_curves.push(group_curves);
-            }
-
-            let fx_start = tape_vars.len();
-            for &fx in &active.fx_indices {
-                tape_vars.push(TapeScope::with_active(|t| t.input(snapshot.fx_spots[fx])));
-            }
-            let eq_start = tape_vars.len();
-            for &eq in &active.eq_indices {
-                tape_vars.push(TapeScope::with_active(|t| t.input(snapshot.eq_spots[eq])));
-            }
-            let lgm_start = tape_vars.len();
-            for &i in &active.ir_lgm_indices {
-                tape_vars.push(TapeScope::with_active(|t| {
-                    t.input(snapshot.ir_lgm_alphas[i])
-                }));
-            }
-            let fv_start = tape_vars.len();
-            for &i in &active.fx_vol_indices {
-                tape_vars.push(TapeScope::with_active(|t| t.input(snapshot.fx_vols[i])));
-            }
-            let ev_start = tape_vars.len();
-            for &i in &active.eq_vol_indices {
-                tape_vars.push(TapeScope::with_active(|t| t.input(snapshot.eq_vols[i])));
-            }
-            let corr_start = tape_vars.len();
-            for &i in &active.corr_indices {
-                tape_vars.push(TapeScope::with_active(|t| {
-                    t.input(snapshot.correlations[i])
-                }));
-            }
-
-            let view = ActiveMarketView {
-                active: &active,
-                curves: &ad_curves,
-                fx_spots: &tape_vars[fx_start..eq_start],
-                eq_spots: &tape_vars[eq_start..lgm_start],
-                ir_lgm_alphas: &tape_vars[lgm_start..fv_start],
-                fx_vols: &tape_vars[fv_start..ev_start],
-                eq_vols: &tape_vars[ev_start..corr_start],
-                correlations: &tape_vars[corr_start..],
-                snapshot,
-            };
-            let out = price_trade_generic(trade, &view)?;
-            Ok((out, tape_vars))
-        })();
-
-    let (value, raw_grad, raw_hess_opt) = match eval_result {
-        Ok((out, tape_vars)) => {
-            if with_hessian {
-                let mut tape = guard
-                    .stop()
-                    .ok_or(MultiCurvePortfolioError::CacheUnavailable)?;
-                let (val, grad, hess) = tape.value_grad_and_hessian(&out, &tape_vars);
-                tape.clear();
-                (val, grad, Some(hess))
-            } else {
-                let adj = TapeScope::gradient_from(out);
-                let grad: Vec<f64> = tape_vars.iter().map(|v| adj.gradient(*v)).collect();
-                let val = out.val;
-                if let Some(mut tape) = guard.stop() {
-                    tape.clear();
-                }
-                (val, grad, None)
-            }
+            })?);
         }
-        Err(err) => {
-            if let Some(mut tape) = guard.stop() {
-                tape.clear();
+        TapeScope::with_active(|t| {
+            for &factor in &active.direct {
+                let x = factor
+                    .value(snapshot)
+                    .ok_or_else(|| factor.out_of_range(trade_id))?;
+                vars.push(t.input(x));
             }
-            return Err(err);
+            Ok::<_, MultiCurvePortfolioError>(())
+        })?;
+        let view = ActiveMarketView {
+            active: &active,
+            curves: &curves,
+            direct: &vars[n_curve_vars..],
+            trade_id,
+            snapshot,
+        };
+        let out = price_trade_generic(trade, &view)?;
+        if with_hessian {
+            let (value, grad, hess) =
+                TapeScope::with_active(|t| t.value_grad_and_hessian(&out, &vars));
+            (value, grad, Some(hess))
+        } else {
+            let adj = TapeScope::gradient_from(out);
+            let grad = vars.iter().map(|&v| adj.gradient(v)).collect();
+            (out.val, grad, None)
         }
     };
 
@@ -3978,7 +3168,6 @@ fn evaluate_trade_sensitivities(
     };
 
     Ok(CompactTradeResult {
-        id: trade_id,
         npv: value,
         active,
         group_quote_lens,

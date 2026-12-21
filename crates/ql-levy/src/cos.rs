@@ -118,22 +118,11 @@ pub fn try_cos_levy_price_strip<T: Real, M: LevyModel<T>>(
             return Err(QlError::InvalidArgument("invalid COS cumulants"));
         }
         let width = T::from_f64(12.0) * (c2 + c4.max_val(T::zero()).sqrt()).sqrt();
+        let gaussian = |sigma| {
+            crate::fft::gaussian_strip(spot, strikes, rate, div_yield, expiry, option_type, sigma)
+        };
         if width.val() < 1e-12 {
-            let forward = spot * ((rate - div_yield) * expiry).exp();
-            let discount = (-rate * expiry).exp();
-            if !forward.all_lanes_finite() || !discount.all_lanes_finite() {
-                return Err(QlError::InvalidArgument(
-                    "non-finite COS forward or discount",
-                ));
-            }
-            let prices: Vec<T> = strikes
-                .iter()
-                .map(|&k| discount * crate::intrinsic_value(forward, k, option_type))
-                .collect();
-            if prices.iter().any(|p| !p.all_lanes_finite()) {
-                return Err(QlError::InvalidArgument("non-finite COS price"));
-            }
-            return Ok(prices);
+            return gaussian(model.gaussian_diffusion_vol().unwrap_or(T::zero()));
         }
         // One grid covers every strike-shifted density and the exercise boundary.
         // Moving endpoints stay in T so the discretization has consistent Greeks.
@@ -158,6 +147,12 @@ pub fn try_cos_levy_price_strip<T: Real, M: LevyModel<T>>(
             .is_none_or(|work| work > 16_777_216)
         {
             return Err(QlError::InvalidArgument("COS strip work limit exceeded"));
+        }
+        // The COS put coefficient subtracts terms down to order variance.
+        if c2.val() <= f64::EPSILON.sqrt()
+            && let Some(sigma) = model.gaussian_diffusion_vol()
+        {
+            return gaussian(sigma);
         }
         let drift = rate - div_yield + model.martingale_compensator();
         if !drift.all_lanes_finite() {

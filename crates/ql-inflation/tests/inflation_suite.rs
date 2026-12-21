@@ -405,6 +405,67 @@ fn yoy_inflation_cap_floor_collar_parity_and_dual_greeks() {
 }
 
 #[test]
+fn jy_cap_floor_limits_preserve_cash_and_spread_risk() {
+    let d = Dual::<1>::from_value;
+    let discount = FlatForwardCurve::new(Date::EPOCH, d(0.));
+    let inflation = ZeroInflationCurve::new(Date::EPOCH, 100., vec![1.], vec![d(0.)], None);
+    let mut params = JarrowYildirimParams {
+        a_nom: d(0.1),
+        a_real: d(0.1),
+        sigma_nom: d(0.),
+        sigma_real: d(0.),
+        sigma_cpi: d(0.),
+        rho_nom_real: d(0.),
+        rho_nom_cpi: d(0.),
+        rho_real_cpi: d(0.),
+    };
+    for sigma in [0., 1e-10] {
+        params.sigma_cpi = d(sigma);
+        let prices = [true, false].map(|is_cap| {
+            let option = ZciisCapFloorSpec {
+                notional: d(1e9),
+                maturity_years: 1.,
+                strike_annual_rate: Dual::variable(0., 0),
+                target_month: None,
+                is_cap,
+            };
+            let v = price_zciis_capfloor_jarrow_yildirim(&option, &discount, &inflation, &params);
+            // ATM unit-forward Black prices start at sigma / sqrt(2 pi).
+            assert!((v.npv.val - 1e9 * sigma / std::f64::consts::TAU.sqrt()).abs() < 1e-14);
+            assert!(v.npv.all_lanes_finite());
+            v.npv
+        });
+        assert!(((prices[0] - prices[1]).d[0] / 1e9 + 1.).abs() < 1e-14);
+    }
+    // The coupon exceeds the strike for every positive CPI ratio.
+    for sigma in [0., 0.25] {
+        params.sigma_cpi = d(sigma);
+        let price = |kind, gearing, spread| {
+            let option = YoYInflationCapFloor {
+                notional: d(100.),
+                maturity_years: 1,
+                cap_rate: Some(d(0.01)),
+                floor_rate: Some(d(0.01)),
+                gearing: d(gearing),
+                spread: Dual::variable(spread, 0),
+                cap_floor_type: kind,
+            };
+            price_yoy_capfloor_jarrow_yildirim(&option, &discount, &inflation, &params).0
+        };
+        let cap = price(YoYInflationCapFloorType::Cap, 0.01, 0.03);
+        let floor = price(YoYInflationCapFloorType::Floor, 0.01, 0.03);
+        assert_eq!(floor.val, 0.);
+        assert!((cap.val - floor.val - 2.).abs() < 1e-14);
+        assert_eq!((cap - floor).d, [100.]);
+        for gearing in [0., 1.] {
+            let collar = price(YoYInflationCapFloorType::Collar, gearing, 0.01);
+            assert_eq!(collar.val, 0.);
+            assert!((collar.d[0] - 100.).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
 fn jy_zero_reversion_moments_and_observation_domains() {
     use ql_inflation::{JarrowYildirimParams, ZeroInflationCurve, jarrow_yildirim_yoy_moments};
     let p = JarrowYildirimParams {

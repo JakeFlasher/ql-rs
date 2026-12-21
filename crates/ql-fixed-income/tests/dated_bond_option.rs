@@ -225,6 +225,198 @@ fn dated_bond_option_put_call_parity_and_clean_dirty_strike_equivalence() {
 }
 
 #[test]
+fn ex_coupon_delivery_keeps_principal_and_signed_accrual() {
+    let (bond, terms, ex) = ex_coupon_bond();
+    let dc = DayCounter::Act365Fixed;
+    let curve = FlatForwardCurve::new(ex.add_days(-2), 0.0);
+    let vol = BondOptionVolQuote::ForwardPriceNormal { vol: 0.0 };
+    for (date, dirty) in [
+        (ex.add_days(-1), 105.0),
+        (ex, 100.0),
+        (ex.add_days(1), 100.0),
+    ] {
+        let accrued = bond.accrued_per_100(date).unwrap();
+        let option = DatedBondOption::try_new(
+            terms.clone(),
+            date,
+            date,
+            100.0,
+            BondOptionStrikeType::DirtyPrice,
+            true,
+            100.0,
+        )
+        .unwrap()
+        .price(&curve, &dc, vol, 0.0)
+        .unwrap();
+        assert_eq!(option.forward_dirty_price, dirty);
+        close(
+            option.settlement_accrued_per_100,
+            accrued,
+            1e-13,
+            "option accrual",
+        );
+        assert_eq!(option.npv, dirty - 100.0);
+
+        let entry = BondFutureDeliverable::try_new(1, terms.clone(), 1.0).unwrap();
+        let future = DatedBondFutureOption::try_new(vec![entry], date, date, 100.0, true, 100.0)
+            .unwrap()
+            .price(&curve, &dc, vol, 0.0)
+            .unwrap();
+        assert_eq!(future.ctd_forward_dirty_price, dirty);
+        close(
+            future.ctd_delivery_accrued_per_100,
+            accrued,
+            1e-13,
+            "futures accrual",
+        );
+    }
+    // The LGM coupon representation has no detachment date.
+    assert!(
+        ql_fixed_income::LgmCallableBondSpec::from_dated_bond_terms(&terms, 100.0, vec![]).is_err()
+    );
+}
+
+fn ex_coupon_bond() -> (DatedFixedBond, DatedBondTerms, Date) {
+    let start = d(2025, 1, 1);
+    let maturity = start.add_days(365);
+    let ex = maturity.add_days(-5);
+    let dc = DayCounter::Act365Fixed;
+    let coupons = [start, maturity].map(|end| DatedFixedCoupon {
+        accrual_start: end.add_days(-365),
+        accrual_end: end,
+        reference_start: end.add_days(-365),
+        reference_end: end,
+        payment_date: end,
+        ex_coupon_date: (end == maturity).then_some(ex),
+        notional: 200.0,
+        rate: InterestRate::try_new(0.05, dc.clone(), Compounding::Simple).unwrap(),
+    });
+    let bond = DatedFixedBond::try_new(
+        coupons[0].accrual_start,
+        coupons.into(),
+        vec![DatedPrincipal {
+            payment_date: maturity,
+            face_repaid: 200.0,
+            amount: 200.0,
+        }],
+    )
+    .unwrap();
+    let terms =
+        DatedBondTerms::try_from_dated_fixed_bond(&bond, start, dc, Compounding::Continuous)
+            .unwrap();
+    (bond, terms, ex)
+}
+
+#[test]
+fn repo_and_trs_own_income_by_detachment_and_discount_at_payment() {
+    use ql_fixed_income::{
+        BondCreditParams, BondRepoMarket, BondRepoRate, BondTrsFundingLeg, BondTrsFundingNotional,
+        BondTrsFundingRate, BondTrsMarket, BondTrsPriceConvention, DatedBondRepo, DatedBondTrs,
+        RepoPurchaseCash,
+    };
+    let (_, terms, ex) = ex_coupon_bond();
+    let maturity = terms.redemption_date();
+    let dc = DayCounter::Act365Fixed;
+    let history = std::collections::BTreeMap::new();
+    for (start, as_of, end, coupon) in [
+        (ex.add_days(-1), ex.add_days(-1), ex, 5.0),
+        (ex, ex, maturity, 0.0),
+        (ex.add_days(-1), ex, ex.add_days(2), 5.0),
+        (ex.add_days(-1), ex, ex, 5.0),
+    ] {
+        let curve = FlatForwardCurve::new(as_of, 0.04);
+        let df = (-0.04 * (maturity - as_of) as f64 / 365.0).exp();
+        let repo = DatedBondRepo::try_new(
+            terms.clone(),
+            start,
+            end,
+            1.0,
+            RepoPurchaseCash::Explicit(100.0),
+            BondRepoRate::Fixed(0.03),
+            dc.clone(),
+            true,
+        )
+        .unwrap();
+        let v = repo
+            .price_discounting(&BondRepoMarket {
+                bond_discount_curve: &curve,
+                bond_curve_dc: &dc,
+                repo_discount_curve: &curve,
+                repo_curve_dc: &dc,
+                ois_discount_curve: None,
+                floating_projection_curve: None,
+                historical_rate_fixings: &history,
+            })
+            .unwrap();
+        close(
+            v.manufactured_coupons_pv,
+            coupon * df,
+            1e-13,
+            "retained coupon",
+        );
+        close(
+            v.forward_bond_dirty_price,
+            100.0 * (-0.04 * (maturity - end) as f64 / 365.0).exp(),
+            1e-12,
+            "delivery principal",
+        );
+        if as_of == end {
+            close(
+                v.net_npv,
+                coupon * df,
+                1e-13,
+                "unpaid claim after repo return",
+            );
+        }
+
+        let funding = BondTrsFundingLeg::from_valuation_schedule(
+            &[start, end],
+            &[end],
+            BondTrsFundingRate::Fixed { fixed_rate: 0.0 },
+            0.0,
+            1.0,
+            dc.clone(),
+            BondTrsFundingNotional::Fixed(100.0),
+        )
+        .unwrap();
+        let trs = DatedBondTrs::try_new(
+            terms.clone(),
+            Arc::new(BitsetCalendar::null_calendar()),
+            100.0,
+            Some(ql_fixed_income::BondTrsPriceQuote::Dirty(100.0)),
+            BondTrsPriceConvention::Dirty,
+            vec![start, end],
+            vec![end],
+            false,
+            false,
+            funding,
+        )
+        .unwrap();
+        let v = trs
+            .price(&BondTrsMarket {
+                bond_discount_curve: &curve,
+                bond_curve_dc: &dc,
+                bond_income_curve: None,
+                funding_discount_curve: &curve,
+                funding_discount_dc: &dc,
+                funding_projection_curve: None,
+                credit: BondCreditParams::default_free(),
+                fx: None,
+                historical_bond_prices: &history,
+                historical_funding_fixings: &history,
+            })
+            .unwrap();
+        let redemption = if end == maturity { 100.0 } else { 0.0 };
+        close(
+            v.bond_cashflows_npv,
+            (coupon + redemption) * df,
+            1e-12,
+            "TRS pass-through",
+        );
+    }
+}
+
+#[test]
 fn yield_vol_and_price_vol_agree_in_small_volatility_limit() {
     let as_of = d(2026, 2, 18);
     let expiry = d(2027, 2, 18);

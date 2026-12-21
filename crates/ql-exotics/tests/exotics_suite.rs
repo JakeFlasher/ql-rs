@@ -3385,6 +3385,7 @@ mod barrier_rebate_regressions {
 }
 
 mod basket_rainbow_suite {
+    use ql_ad::Dual;
     use ql_exotics::{DengLiZhouSpreadBasketEngine, RainbowKind, StulzRainbowEngine};
     use ql_vol::black_scholes_price;
 
@@ -3425,6 +3426,84 @@ mod basket_rainbow_suite {
             )
             .is_finite()
         );
+    }
+
+    #[test]
+    fn rainbow_expiry_deterministic_assets_and_nonpositive_strikes() {
+        use RainbowKind::*;
+        let prices = |k, v1, v2, rho, t| {
+            [CallOnMin, CallOnMax, PutOnMin, PutOnMax].map(|kind| {
+                StulzRainbowEngine::price(100., 100., k, 0.03, 0.03, 0.03, v1, v2, rho, t, kind)
+            })
+        };
+        assert_eq!(prices(100., 0.2, 0.3, 0.5, 0.), [0.; 4]);
+        assert_eq!(prices(100., 0., 0., 0.5, 1.), [0.; 4]);
+        let vanilla = black_scholes_price(100., 100., 0.2, 1., 0.03, 0.03, true);
+        for (v1, v2, rho, expected) in [
+            (0., 0.2, 0.5, [0., vanilla, vanilla, 0.]),
+            (0.2, 0., 0.5, [0., vanilla, vanilla, 0.]),
+            (0.2, 0.2, 1., [vanilla; 4]),
+        ] {
+            for (p, e) in prices(100., v1, v2, rho, 1.).into_iter().zip(expected) {
+                assert!((p - e).abs() < 1e-12);
+            }
+        }
+        let zero = prices(0., 0.2, 0.3, 0.5, 1.);
+        let negative = prices(-5., 0.2, 0.3, 0.5, 1.);
+        for i in 0..2 {
+            assert!((negative[i] - zero[i] - 5. * (-0.03_f64).exp()).abs() < 1e-12);
+            assert_eq!(negative[i + 2], 0.);
+        }
+        for (rho, v2) in [
+            (-1., 0.05),
+            ((-1_f64).next_up(), 0.16),
+            (1_f64.next_down(), 0.03),
+        ] {
+            let min = StulzRainbowEngine::price(
+                110., 105., 100., 0., 0., 0., 0.01, v2, rho, 1., CallOnMin,
+            );
+            let cap = black_scholes_price(105., 100., v2, 1., 0., 0., true);
+            assert!((0. ..=cap + 1e-12).contains(&min));
+        }
+        let almost_identical = |kind| {
+            StulzRainbowEngine::price(
+                100.,
+                100.,
+                100.,
+                0.03,
+                0.01,
+                0.01,
+                0.1,
+                0.1,
+                1_f64.next_down(),
+                1.,
+                kind,
+            )
+        };
+        assert!(almost_identical(PutOnMin) >= almost_identical(PutOnMax));
+        assert!(almost_identical(CallOnMin) <= almost_identical(CallOnMax));
+    }
+
+    #[test]
+    fn deterministic_rainbow_leg_retains_exchange_vega() {
+        let c = Dual::<1>::from_value;
+        let p = StulzRainbowEngine::price(
+            c(100.),
+            c(100.),
+            c(90.),
+            c(0.),
+            c(0.),
+            c(0.),
+            Dual::variable(0., 0),
+            c(0.2),
+            c(0.5),
+            c(1.),
+            RainbowKind::CallOnMin,
+        );
+        let vanilla = |k| black_scholes_price(100., k, 0.2, 1., 0., 0., true);
+        assert!((p.val - (vanilla(90.) - vanilla(100.))).abs() < 1e-12);
+        let expected = 0.5 * 100. * (-0.005_f64).exp() / std::f64::consts::TAU.sqrt();
+        assert!((p.d[0] - expected).abs() < 1e-12);
     }
 }
 
@@ -3585,6 +3664,43 @@ mod double_barrier_and_compound_suite {
         };
         let expected = price_simple_chooser(100.0, 100.0, 0.03, 0.01, 0.20, 1.0, 0.5);
         assert!((price_complex_chooser(&complex) - expected).abs() < 1e-10);
+        let normalized = |spot| {
+            price_complex_chooser(&ComplexChooserSpec {
+                spot,
+                strike_call: 0.918 * spot,
+                strike_put: 1.122 * spot,
+                choosing_time: 0.1,
+                call_expiry: 1.25,
+                put_expiry: 1.5,
+                ..complex
+            }) / spot
+        };
+        assert!((normalized(1e-12) - normalized(100.)).abs() < 1e-12);
+        for (tc, vol, kp, tp) in [
+            (0., 0.2, 100., 1.),
+            (0.5, 0., 100., 1.),
+            (0., 0.2, 110., 2.),
+        ] {
+            let s = ComplexChooserSpec {
+                choosing_time: tc,
+                vol,
+                strike_put: kp,
+                put_expiry: tp,
+                rate: 0.01,
+                ..complex
+            };
+            let call = black_scholes_price(
+                s.spot,
+                s.strike_call,
+                vol,
+                s.call_expiry,
+                s.rate,
+                s.div_yield,
+                true,
+            );
+            let put = black_scholes_price(s.spot, kp, vol, tp, s.rate, s.div_yield, false);
+            assert!((price_complex_chooser(&s) - call.max(put)).abs() < 1e-12);
+        }
     }
 
     #[test]
@@ -3661,7 +3777,7 @@ mod double_barrier_and_compound_suite {
 }
 
 mod exotics_suite {
-    use ql_ad::Dual;
+    use ql_ad::{Dual, Real};
     use ql_exotics::*;
     use ql_instruments::OptionType;
     use ql_vol::black_scholes_price;
@@ -3721,10 +3837,11 @@ mod exotics_suite {
         assert!(g > 0. && a > g);
         let v = heston_analytical_fair_variance(0.09, 1., 0.04, 1.);
         assert!(v > 0.04 && v < 0.09);
+        let small = heston_integrated_variance_var(0.04, 1e-8, 0.04, 0.3, 1.0);
+        assert!((small - 0.04 * 0.3 * 0.3 / 3.).abs() < 1e-11);
     }
     #[test]
     fn barrier_dual_greeks_live() {
-        use ql_ad::Real;
         let s = spec(BarrierType::DownOut, true, 110.);
         check_ad_vs_fd!(
             [s.spot, s.vol, s.rate, s.div_yield, s.expiry],
@@ -3797,34 +3914,237 @@ mod exotics_suite {
         assert!(volatility_swap_convexity_adjustment(0.04, 0.0001) < 0.2);
     }
 
+    fn swap_strip<T: Real>(spot: T, cut: T, vols: [T; 3]) -> GammaSwapAndVarOptionSpec<T> {
+        GammaSwapAndVarOptionSpec {
+            spot,
+            rate: T::from_f64(0.04),
+            div_yield: T::from_f64(0.015),
+            expiry: T::from_f64(1.25),
+            cut_strike: cut,
+            variance_strike: T::from_f64(0.04),
+            quotes: [80., 100., 120.]
+                .into_iter()
+                .zip(vols)
+                .map(|(k, implied_vol)| VarianceSwapStrikeQuote {
+                    strike: T::from_f64(k),
+                    implied_vol,
+                })
+                .collect(),
+            heston: ql_models::HestonParams {
+                v0: T::from_f64(0.04),
+                kappa: T::one(),
+                theta: T::from_f64(0.04),
+                sigma_v: T::from_f64(0.3),
+                rho: T::zero(),
+            },
+            is_variance_call: true,
+        }
+    }
+
+    fn corridor<T: Real>(s: &GammaSwapAndVarOptionSpec<T>, lo: T, hi: T) -> T {
+        replicate_corridor_variance_swap_fair_strike(
+            s.spot,
+            s.rate,
+            s.div_yield,
+            s.expiry,
+            s.cut_strike,
+            lo,
+            hi,
+            &s.quotes,
+        )
+        .0
+    }
+
     #[test]
-    fn variance_and_corridor_replication() {
-        let quotes = (0..21)
-            .map(|i| VarianceSwapStrikeQuote {
-                strike: 60.0 + i as f64 * 4.0,
-                implied_vol: 0.2,
-            })
-            .collect::<Vec<_>>();
-        let base = replicate_variance_swap_fair_strike(100.0, 0.02, 0.0, 1.0, 100.0, &quotes);
-        let wide = replicate_corridor_variance_swap_fair_strike(
-            100.0, 0.02, 0.0, 1.0, 100.0, 1e-4, 1e4, &quotes,
+    fn variance_and_gamma_strips_preserve_flat_and_zero_volatility() {
+        for vol in [0., 0.2] {
+            for cut in [60., 88., 100., 115., 150.] {
+                let spec = swap_strip(100., cut, [vol; 3]);
+                let report = price_gamma_swap_and_variance_option(&spec);
+                assert!((report.fair_variance_strike - vol * vol).abs() < 1e-14);
+                assert!((report.fair_gamma_swap_strike - vol * vol).abs() < 1e-14);
+                assert!((corridor(&spec, 0., 1e6) - report.fair_variance_strike).abs() < 1e-14);
+                let parts = corridor(&spec, 70., 100.) + corridor(&spec, 100., 140.);
+                assert!((parts - corridor(&spec, 70., 140.)).abs() < 1e-12);
+            }
+        }
+        let quotes = swap_strip(100., 100., [0.2; 3]).quotes;
+        let (left, _) = replicate_corridor_variance_swap_fair_strike(
+            100., 0., 0., 1e-24, 100., 0., 100., &quotes,
         );
-        assert!((base.0 - wide.0).abs() < 1e-10);
-        let small = heston_integrated_variance_var(0.04, 1e-8, 0.04, 0.3, 1.0);
-        assert!(small.is_finite() && small >= 0.0);
-        let left = replicate_corridor_variance_swap_fair_strike(
-            100.0, 0.02, 0.0, 1.0, 100.0, 70.0, 100.0, &quotes,
-        )
-        .0;
-        let right = replicate_corridor_variance_swap_fair_strike(
-            100.0, 0.02, 0.0, 1.0, 100.0, 100.0, 140.0, &quotes,
-        )
-        .0;
-        let all = replicate_corridor_variance_swap_fair_strike(
-            100.0, 0.02, 0.0, 1.0, 100.0, 70.0, 140.0, &quotes,
-        )
-        .0;
-        assert!((left + right - all).abs() < 1e-8);
+        assert!((left - 0.02).abs() < 1e-14);
+    }
+
+    #[test]
+    fn heston_variance_moment_curvatures_match_integrated_variance_weights() {
+        type D = ql_ad::Dual2<1>;
+        let c = D::from_value;
+        let rule = ql_math::quadrature::gauss_legendre(16);
+        let points = || {
+            rule.nodes()
+                .iter()
+                .zip(rule.weights())
+                .map(|(&x, &w)| (0.5 * (1. + x), 0.5 * w))
+        };
+        for kappa in [0., 1e-6, 1e-3, 0.5, 0.5001, 2.] {
+            let k = D::variable(kappa, 0);
+            let (mut mean, mut variance) = (c(0.), c(0.));
+            for (s, w) in points() {
+                let expected_v = c(0.04) + (-k * s).exp() * 0.05;
+                let remaining = 1. - s;
+                let exposure = points().fold(c(0.), |b, (x, p)| {
+                    b + (-k * (remaining * x)).exp() * (remaining * p)
+                });
+                mean += expected_v * w;
+                variance += expected_v * exposure * exposure * w;
+            }
+            let m = heston_analytical_fair_variance(c(0.09), k, c(0.04), c(1.));
+            let v = heston_integrated_variance_var(c(0.09), k, c(0.04), c(1.), c(1.));
+            for (got, reference) in [(m, mean), (v, variance)] {
+                assert!((got.val - reference.val).abs() < 1e-13);
+                assert!((got.d1[0] - reference.d1[0]).abs() < 1e-13);
+                assert!(
+                    (got.d2[0][0] - reference.d2[0][0]).abs() < 1e-13,
+                    "kappa={kappa}, {got:?} vs {reference:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deterministic_variance_option_has_only_intrinsic_and_right_vega() {
+        let c = Dual::<1>::from_value;
+        let mut s = swap_strip(c(100.), c(100.), [c(0.2); 3]);
+        s.heston.kappa = c(0.);
+        s.heston.sigma_v = Dual::variable(0., 0);
+        let discount = (-s.rate.val * s.expiry.val).exp();
+        let right_vega = discount * (0.04 * s.expiry.val / (3. * std::f64::consts::TAU)).sqrt();
+        for call in [true, false] {
+            s.is_variance_call = call;
+            s.variance_strike = c(0.04);
+            let report = price_gamma_swap_and_variance_option(&s);
+            assert_eq!(report.std_realized_variance.val, 0.);
+            assert_eq!(report.variance_option_price.val, 0.);
+            assert!((report.variance_option_price.d[0] - right_vega).abs() < 1e-14);
+            s.variance_strike = c(if call { 0.03 } else { 0.05 });
+            let price = price_gamma_swap_and_variance_option(&s).variance_option_price;
+            assert!((price.val - discount * 0.01).abs() < 1e-14);
+            assert_eq!(price.d[0], 0.);
+        }
+    }
+
+    #[test]
+    fn corridor_bound_deltas_equal_signed_option_premiums_at_smile_knots() {
+        let c = Dual::<2>::from_value;
+        let s = swap_strip(c(100.), c(100.), [c(0.31), c(0.22), c(0.19)]);
+        for i in 0..2 {
+            let lo = s.quotes[i].strike.val;
+            let hi = s.quotes[i + 1].strike.val;
+            let value = corridor(&s, Dual::variable(lo, 0), Dual::variable(hi, 1));
+            for (j, sign) in [-1., 1.].into_iter().enumerate() {
+                let q = s.quotes[i + j];
+                let k = q.strike.val;
+                let t = s.expiry.val;
+                let f = s.spot.val * ((s.rate.val - s.div_yield.val) * t).exp();
+                let premium = ql_vol::black76_undiscounted(f, k, q.implied_vol.val, t, k >= f);
+                let expected = sign * 2. * premium / (t * k * k);
+                assert!((value.d[j] - expected).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn smile_strips_match_direct_discounted_option_quadrature() {
+        for expiry in [1.25, 1e-5] {
+            let s = GammaSwapAndVarOptionSpec {
+                expiry,
+                ..swap_strip(100., 100., [0.31, 0.22, 0.19])
+            };
+            let f = s.spot * ((s.rate - s.div_yield) * s.expiry).exp();
+            // Integrate OTM premiums in log strikes scaled by sqrt(T) to resolve short expiries.
+            let integrate = |bounds: &[f64], gamma: bool| {
+                let z = |k: f64| ((k / f).ln() / expiry.sqrt()).clamp(-4., 4.);
+                let integrand = |u: f64| {
+                    let k = f * (u * expiry.sqrt()).exp();
+                    let m = (k - 100.).clamp(-20., 20.);
+                    let vol = 0.22 - m * if m < 0. { 0.0045 } else { 0.0015 };
+                    let price =
+                        black_scholes_price(s.spot, k, vol, s.expiry, s.rate, s.div_yield, k >= f);
+                    price / if gamma { f } else { k }
+                };
+                let sum: f64 = bounds
+                    .windows(2)
+                    .map(|p| {
+                        ql_math::gauss_kronrod_integrate(integrand, z(p[0]), z(p[1]), 1e-13, 4096)
+                            .unwrap()
+                    })
+                    .sum();
+                sum * 2. * (s.rate * s.expiry).exp() / expiry.sqrt()
+            };
+            let all = [0.01, 80., 100., f, 120., 1000.];
+            let variance = integrate(&all, false);
+            let gamma = integrate(&all, true);
+            for cut in [55., 95., 115., 165.] {
+                let strip = GammaSwapAndVarOptionSpec {
+                    cut_strike: cut,
+                    ..s.clone()
+                };
+                let report = price_gamma_swap_and_variance_option(&strip);
+                assert!((report.fair_variance_strike - variance).abs() < 1e-10);
+                assert!((report.fair_gamma_swap_strike - gamma).abs() < 1e-10);
+                let value = |a, b| corridor(&strip, a, b);
+                for bounds in [[55., 80., 93.], [107., 120., 150.]] {
+                    assert!(
+                        (value(bounds[0], bounds[2]) - integrate(&bounds, false)).abs() < 1e-10
+                    );
+                }
+                assert!((value(55., 93.) + value(93., 150.) - value(55., 150.)).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn steep_linear_smile_is_invariant_to_redundant_quotes() {
+        let price = |panels: usize| {
+            let mut s = swap_strip(51., 51., [0.2; 3]);
+            s.expiry = 0.1;
+            s.rate = 0.;
+            s.div_yield = 0.;
+            s.quotes = (0..=panels)
+                .map(|i| {
+                    let u = i as f64 / panels as f64;
+                    VarianceSwapStrikeQuote {
+                        strike: 50. + 100. * u,
+                        implied_vol: 0.01 + 0.39 * u,
+                    }
+                })
+                .collect();
+            let r = price_gamma_swap_and_variance_option(&s);
+            [
+                r.fair_variance_strike,
+                r.fair_gamma_swap_strike,
+                corridor(&s, 50.5, 65.),
+            ]
+        };
+        for (coarse, refined) in price(1).into_iter().zip(price(100)) {
+            assert!((coarse - refined).abs() < 1e-10, "{coarse} vs {refined}");
+        }
+    }
+
+    #[test]
+    fn strip_risk_keeps_independent_flat_quote_derivatives() {
+        check_ad_vs_fd!(
+            [100., 0.2, 0.2, 0.2],
+            [1e-4; 4],
+            |p| {
+                let s = swap_strip(p[0], Real::from_f64(95.), [p[1], p[2], p[3]]);
+                let report = price_gamma_swap_and_variance_option(&s);
+                report.fair_gamma_swap_strike + report.fair_variance_strike
+            },
+            1e-7,
+            1e-5,
+            "variance and gamma strip"
+        );
     }
 
     fn autocallable_spec() -> WorstOfAutocallableSpec<f64> {

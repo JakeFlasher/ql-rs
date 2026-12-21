@@ -51,6 +51,27 @@ fn dupire_preserves_total_variance_parameter_jets() {
 }
 
 #[test]
+fn dupire_does_not_square_a_tiny_total_variance() {
+    let c = Dual2::<1>::from_value;
+    let w = c(1e-200);
+    for slope in [0., 0.25] {
+        let relative = Dual2::variable(slope, 0);
+        let vol = dupire_local_vol_from_total_variance_derivatives(
+            w,
+            c(0.04),
+            c(0.5),
+            w * relative,
+            c(0.),
+        )
+        .unwrap();
+        let expected = c(0.2) / (c(1.) - relative * 0.25);
+        assert!((vol.val - expected.val).abs() < 1e-14);
+        assert!((vol.d1[0] - expected.d1[0]).abs() < 1e-14);
+        assert!((vol.d2[0][0] - expected.d2[0][0]).abs() < 1e-14);
+    }
+}
+
+#[test]
 fn dupire_rejects_invalid_variances_and_density() {
     let evaluate = |x: [f64; 5]| {
         dupire_local_vol_from_total_variance_derivatives(x[0], x[1], x[2], x[3], x[4])

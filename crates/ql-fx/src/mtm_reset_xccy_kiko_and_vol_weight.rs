@@ -5,6 +5,7 @@
 //! and calendar/event FX volatility time weighting (`QuantExt::FxVolatilityTimeWeighting`).
 
 use crate::black_delta::log_ratio;
+use crate::vv_barrier::{FlatOut, touched};
 use crate::{FxDoubleBarrier, FxOptionSide};
 use ql_ad::{Dual, Dual2, Real, TapeScope, try_ift_lift_1d};
 use ql_curves::{DiscountCurve, DiscountCurveSlice, TodayFixing, YieldTermStructure};
@@ -1318,38 +1319,6 @@ pub struct FxKikoValuation<T: Real = f64> {
     pub double_knock_in_price: T,
 }
 
-fn kiko_log_mills<T: Real>(x: T) -> T {
-    let mut den = x;
-    for n in (1..=24).rev() {
-        den = x + T::from_f64(n as f64) / den;
-    }
-    -den.ln()
-}
-
-fn kiko_killed<T: Real>(x: T, h: T, m: T, sd: T) -> Result<T, FxKikoError> {
-    let (z, zh) = ((x - m) / sd, h / sd);
-    let (zi, cdf) = (z - zh * 2.0, z.norm_cdf());
-    let lr = if zi.val() < -8.0 {
-        let e = zh * ((x - h) / sd) * 2.0;
-        if z.val() < -8.0 {
-            e + kiko_log_mills(-zi) - kiko_log_mills(-z)
-        } else {
-            e + kiko_log_mills(-zi) - z * z * 0.5 - 0.5 * std::f64::consts::TAU.ln() - cdf.ln()
-        }
-    } else {
-        zh * (m / sd) * 2.0 + zi.norm_cdf().ln() - cdf.ln()
-    };
-    if lr.val() > 64.0 * f64::EPSILON || lr.val().is_nan() {
-        return Err(FxKikoError::Numerical);
-    }
-    let v = cdf * (-lr.min_val(T::zero()).exp_m1());
-    if v.all_lanes_finite() && (0.0..=1.0 + 1e-13).contains(&v.val()) {
-        Ok(v.max_val(T::zero()).min_val(T::one()))
-    } else {
-        Err(FxKikoError::Numerical)
-    }
-}
-
 const GL16_HALF: [(f64, f64); 8] = [
     (0.095_012_509_837_637_44, 0.189_450_610_455_068_5),
     (0.281_603_550_779_258_9, 0.182_603_415_044_923_58),
@@ -1378,7 +1347,7 @@ impl<T: Real> KikoKernel<T> {
         df: T,
         is_up: bool,
     ) -> Result<T, FxKikoError> {
-        if (is_up && spot.val() >= barrier.val()) || (!is_up && spot.val() <= barrier.val()) {
+        if touched(spot, barrier, is_up) {
             return Ok(T::zero());
         }
         if time.val() <= 0.0 {
@@ -1389,41 +1358,18 @@ impl<T: Real> KikoKernel<T> {
             }
             .max_val(T::zero()));
         }
-        let (eta, phi) = (
-            if is_up { 1.0 } else { -1.0 },
-            if self.is_call { 1.0 } else { -1.0 },
-        );
-        let sd = self.vol * time.sqrt();
-        if !sd.all_lanes_finite() || sd.val() <= 0.0 {
-            return Err(FxKikoError::Numerical);
-        }
-        let (var, carry) = (sd * sd, log_ratio(df, dd));
-        let (h, k) = (
-            log_ratio(barrier, spot) * eta,
-            log_ratio(self.strike, spot) * eta,
-        );
-        if self.is_call == is_up && k.val() >= h.val() {
-            return Ok(T::zero());
-        }
-        let m0 = (carry - var * 0.5) * eta;
-        let m1 = m0 + var * eta;
-        let (s0, s1) = (kiko_killed(h, h, m0, sd)?, kiko_killed(h, h, m1, sd)?);
-        let mass = |mu: T, at_h: T| -> Result<T, FxKikoError> {
-            if self.is_call == is_up {
-                Ok(at_h - kiko_killed(k, h, mu, sd)?)
-            } else if k.val() >= h.val() {
-                Ok(at_h)
-            } else {
-                kiko_killed(k, h, mu, sd)
-            }
+        let flat = FlatOut {
+            dd,
+            df,
+            t: time,
+            k: self.strike,
+            h: barrier,
+            up: is_up,
+            call: self.is_call,
         };
-        let (p0, p1) = (mass(m0, s0)?, mass(m1, s1)?);
-        let (stock, bond) = (spot * df, self.strike * dd);
-        let pv = stock.mul_add(p1, -bond * p0) * phi;
-        if !pv.all_lanes_finite() || pv.val() < -64.0 * f64::EPSILON * (stock.val() + bond.val()) {
-            return Err(FxKikoError::Numerical);
-        }
-        Ok(pv.max_val(T::zero()))
+        flat.price_and_survival(spot, self.vol)
+            .map(|(price, _)| price)
+            .map_err(|_| FxKikoError::Numerical)
     }
 
     /// Strong-Markov reflection-density quadrature for first-hit `b1` followed by survival
@@ -1440,7 +1386,7 @@ impl<T: Real> KikoKernel<T> {
         explicit_is_up_2: Option<bool>,
     ) -> Result<T, FxKikoError> {
         let is_up_2 = explicit_is_up_2.unwrap_or_else(|| b2.val() > b1.val());
-        if (is_up_2 && b1.val() >= b2.val()) || (!is_up_2 && b1.val() <= b2.val()) {
+        if touched(b1, b2, is_up_2) {
             return Ok(T::zero());
         }
         let eta1 = if b1.val() > spot.val() { 1.0 } else { -1.0 };
@@ -1634,16 +1580,9 @@ impl<T: Real> DatedFxKikoBarrierOption<T> {
             Some((k_i, k_o)) => (k_i, k_o),
             None => (ki.val() > s.val(), ko.val() > s.val()),
         };
-        let (spot_hit_ki, spot_hit_ko) = match explicit_dirs {
-            Some(_) => (
-                (ki_up && s.val() >= ki.val()) || (!ki_up && s.val() <= ki.val()),
-                (ko_up && s.val() >= ko.val()) || (!ko_up && s.val() <= ko.val()),
-            ),
-            None => (s.val() == ki.val(), s.val() == ko.val()),
-        };
         let (hit_ki, hit_ko) = (
-            self.already_knocked_in || spot_hit_ki,
-            self.already_knocked_out || spot_hit_ko,
+            self.already_knocked_in || touched(s, ki, ki_up),
+            self.already_knocked_out || touched(s, ko, ko_up),
         );
         let opposite = s.val() > lower.val() && s.val() < upper.val();
         let (d_ki, d_ko) = ((ki.val() - s.val()).abs(), (ko.val() - s.val()).abs());

@@ -1,5 +1,4 @@
-use crate::DoubleHestonParams;
-use crate::{BatesParams, Complex, HestonParams};
+use crate::{BatesParams, Complex, ComplexUnitLogCharFunc, DoubleHestonParams, HestonParams};
 use ql_ad::Real;
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CosHestonEngine {
@@ -15,32 +14,20 @@ impl Default for CosHestonEngine {
     }
 }
 
-fn passive_zero<T: Real>(x: T) -> bool {
+pub(crate) fn passive_zero<T: Real>(x: T) -> bool {
     x.val() == 0.0 && !x.has_nonzero_derivative_lanes()
 }
 
 // If v0 and the constant drift kappa*theta vanish identically, the CIR process
 // stays at zero regardless of the vol-of-vol and correlation.
-fn zero_variance<T: Real>(p: &HestonParams<T>) -> bool {
-    passive_zero(p.v0)
-        && (passive_zero(p.kappa) || passive_zero(p.theta))
-        && p.kappa.val() >= 0.0
-        && p.theta.val() >= 0.0
-        && p.sigma_v.val() >= 0.0
-        && p.rho.val().abs() <= 1.0
-        && [p.v0, p.kappa, p.theta, p.sigma_v, p.rho]
-            .iter()
-            .all(Real::all_lanes_finite)
+pub(crate) fn zero_variance<T: Real>(p: &HestonParams<T>) -> bool {
+    passive_zero(p.v0) && (passive_zero(p.kappa) || passive_zero(p.theta)) && p.is_valid()
 }
 
 fn deterministic_bates<T: Real>(p: &BatesParams<T>) -> bool {
     zero_variance(&p.heston)
         && (p.lambda.val() == 0.0 || (passive_zero(p.mu_j) && p.sigma_j.val() == 0.0))
-        && p.lambda.val() >= 0.0
-        && p.sigma_j.val() >= 0.0
-        && [p.lambda, p.mu_j, p.sigma_j]
-            .iter()
-            .all(Real::all_lanes_finite)
+        && p.has_valid_parameters()
 }
 
 fn intrinsic<T: Real>(spot: T, strike: T, is_call: bool) -> T {
@@ -69,19 +56,27 @@ fn discounted_inputs<T: Real>(spot: T, rate: T, div: T, expiry: T) -> (T, T) {
     }
 }
 
-fn deterministic_strip<T: Real>(
+pub(crate) fn gaussian_payoff<T: Real>(
+    model: &impl ComplexUnitLogCharFunc<T>,
     spot: T,
-    strikes: &[T],
     rate: T,
     div: T,
     expiry: T,
     is_call: bool,
-) -> Vec<T> {
+) -> Option<impl Fn(T) -> T> {
+    let sd = if expiry.val() == 0. {
+        T::zero()
+    } else {
+        model.gaussian_total_variance(expiry)?.sqrt()
+    };
     let (s, df) = discounted_inputs(spot, rate, div, expiry);
-    strikes
-        .iter()
-        .map(|&k| intrinsic(s, k * df, is_call))
-        .collect()
+    Some(move |k: T| {
+        if sd.val() == 0. || k.val() <= 0. || s.val() <= 0. {
+            intrinsic(s, k * df, is_call)
+        } else {
+            ql_vol::black76_undiscounted(s, k * df, sd, T::one(), is_call)
+        }
+    })
 }
 
 // For N ~ Poisson(x), E√N = x E[1/√(N+1)]. The Gaussian integral for the
@@ -202,6 +197,19 @@ fn cir_cumulants_params<T: Real>(v0: T, theta: T, sigma_v: T, kappa: T, rho: T, 
     (mean_var, c2)
 }
 
+fn return_window<T: Real>(mean: T, variance: T, c4: T, l_trunc: f64) -> (T, T) {
+    // Keep the true time scale down to the deterministic boundary.
+    let var = if variance.val() > 0. {
+        variance
+    } else {
+        T::from_f64(1e-12)
+    };
+    let c4_proxy = var * var * 0.25;
+    let c4_mag = (c4 * c4 + c4_proxy * c4_proxy).sqrt();
+    let width = T::from_f64(l_trunc) * (var + c4_mag.sqrt()).sqrt();
+    (mean - width, mean + width)
+}
+
 fn double_heston_cos_window<T: Real>(
     params: &DoubleHestonParams<T>,
     rate: T,
@@ -209,7 +217,7 @@ fn double_heston_cos_window<T: Real>(
     expiry: T,
     l_trunc: f64,
 ) -> (T, T) {
-    let t = expiry.max_val(T::from_f64(1e-8));
+    let t = expiry;
     let (mv1, c2_1) = cir_cumulants_params(
         params.factor1.v0,
         params.factor1.theta,
@@ -243,12 +251,8 @@ fn double_heston_cos_window<T: Real>(
         params.factor2.rho,
         t,
     );
-    let var = c2.max_val(T::from_f64(1e-12));
-    let c4_proxy = var * var * 0.25;
-    let c4_mag = (c4 * c4 + c4_proxy * c4_proxy).sqrt();
     let c1 = (rate - div) * t - mean_var * 0.5;
-    let w = T::from_f64(l_trunc) * (var + c4_mag.sqrt()).sqrt();
-    (c1 - w, c1 + w)
+    return_window(c1, c2, c4, l_trunc)
 }
 
 fn bates_jump_cumulants<T: Real>(p: &BatesParams<T>, expiry: T) -> (T, T, T) {
@@ -262,16 +266,24 @@ fn bates_jump_cumulants<T: Real>(p: &BatesParams<T>, expiry: T) -> (T, T, T) {
     (c2_jump, c1_jump, c4_jump)
 }
 
-pub(crate) fn cos_put_vk<T: Real>(a: T, b: T, a_exp: T, width: T, n: usize, om: T) -> T {
+// Integral of (1 - exp(x)) cos(om * (x-a)) on [a,0]. Combine the
+// two antiderivatives before division for narrow return windows.
+fn cos_put_vk<T: Real>(a: T, exp_m1: T, width: T, n: usize, om: T) -> T {
     if a.val() >= 0.0 {
         return T::zero();
     }
-    let upper = b.min_val(T::zero());
-    let angle = om * (upper - a);
-    let sin = angle.sin();
-    let psi = if n == 0 { upper - a } else { sin / om };
-    let chi = (upper.exp() * (angle.cos() + om * sin) - a_exp) / (T::one() + om * om);
-    T::from_f64(2.0) / width * (-chi + psi)
+    let integral = if n == 0 {
+        if a.val() > -0.5 {
+            a * a * ql_math::ou_moments::decay_moment2(-a)
+        } else {
+            exp_m1 - a
+        }
+    } else {
+        let angle = -om * a;
+        let s = (angle * 0.5).sin();
+        (exp_m1 + s * s * 2. + angle.sin() / om) / (T::one() + om * om)
+    };
+    T::from_f64(2.) / width * integral
 }
 
 #[derive(Clone, Copy)]
@@ -280,22 +292,26 @@ pub(crate) enum CosStripTermLimit {
     Clamp(usize),
 }
 
-// A put has zero coefficients when log(S/K) + window.0 >= 0. Such strikes
-// need only parity and must not widen the expansion for the rest of a strip.
-fn cos_parity_range<T: Real>(spot: T, window: (T, T)) -> std::ops::RangeInclusive<f64> {
-    let lower = if spot.val() > 0.0
+// Outside the return window one payoff is identically zero. Use parity
+// without widening the expansion or reducing resolution for other strikes.
+fn cos_parity<T: Real>(spot: T, window: (T, T)) -> impl Fn(f64) -> bool {
+    let (lower, upper) = if spot.val() > 0.0
         && window.0.val() < window.1.val()
         && window.0.all_lanes_finite()
         && window.1.all_lanes_finite()
     {
-        (spot.val().ln() + window.0.val()).exp()
+        let log_spot = spot.val().ln();
+        (
+            (log_spot + window.0.val()).exp(),
+            (log_spot + window.1.val()).exp(),
+        )
     } else {
-        0.0
+        (0., f64::INFINITY)
     };
-    0.0..=lower
+    move |strike| strike >= 0. && (strike <= lower || strike >= upper)
 }
 
-fn log_moneyness<T: Real>(spot: T, strike: T) -> T {
+pub(crate) fn log_moneyness<T: Real>(spot: T, strike: T) -> T {
     if (spot.val() / strike.val()).is_normal() {
         (spot / strike).ln()
     } else {
@@ -314,19 +330,19 @@ pub(crate) fn cos_price_single_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T
     df_q: T,
     is_call: bool,
 ) -> T {
-    if cos_parity_range(spot, window).contains(&strike.val()) {
+    if cos_parity(spot, window)(strike.val()) {
         // Retain the right strike derivative, -df_r for a call and zero for a put.
         return intrinsic(spot * df_q, strike * df_r, is_call);
     }
     let x0 = log_moneyness(spot, strike);
     let (a, b) = (window.0 + x0, window.1 + x0);
     let width = b - a;
-    let a_exp = a.exp();
+    let exp_m1 = a.exp_m1();
     let mut put = T::zero();
     for n in 0..n_terms {
         let om = T::from_f64(n as f64 * std::f64::consts::PI) / width;
         let ph_n = cf(Complex::from_real(om));
-        let vk = cos_put_vk(a, b, a_exp, width, n, om);
+        let vk = cos_put_vk(a, exp_m1, width, n, om);
         let phase = Complex::new(T::zero(), om * (x0 - a)).exp();
         let term = (ph_n * phase).re * vk;
         put += if n == 0 { term * 0.5 } else { term };
@@ -355,13 +371,14 @@ pub(crate) fn cos_price_strip_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T>
     if strikes.is_empty() {
         return Vec::new();
     }
-    let parity = cos_parity_range(spot, window);
-    let mut regular = strikes
-        .iter()
-        .copied()
-        .filter(|k| !parity.contains(&k.val()));
+    let parity = cos_parity(spot, window);
+    let mut regular = strikes.iter().copied().filter(|k| !parity(k.val()));
     let Some(first) = regular.next() else {
-        return deterministic_strip(spot, strikes, rate, div, expiry, is_call);
+        let (s, df) = discounted_inputs(spot, rate, div, expiry);
+        return strikes
+            .iter()
+            .map(|&k| intrinsic(s, k * df, is_call))
+            .collect();
     };
     let mut count = 1;
     let mut min_x0 = log_moneyness(spot, first);
@@ -401,12 +418,12 @@ pub(crate) fn cos_price_strip_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T>
         }
         CosStripTermLimit::Clamp(max_terms) => (required as usize).max(n_terms).min(max_terms),
     };
-    let a_exp = a.exp();
+    let exp_m1 = a.exp_m1();
     let mut terms = Vec::with_capacity(n_terms);
     for n in 0..n_terms {
         let om = T::from_f64(n as f64 * std::f64::consts::PI) / width;
         let ph_n = cf(Complex::from_real(om));
-        let vk = cos_put_vk(a, b, a_exp, width, n, om);
+        let vk = cos_put_vk(a, exp_m1, width, n, om);
         terms.push((om, ph_n, vk));
     }
     let df_r = (-rate * expiry).exp();
@@ -415,7 +432,7 @@ pub(crate) fn cos_price_strip_kernel<T: Real, F: FnMut(Complex<T>) -> Complex<T>
     strikes
         .iter()
         .map(|&strike| {
-            if parity.contains(&strike.val()) {
+            if parity(strike.val()) {
                 return intrinsic(spot_df_q, strike * df_r, is_call);
             }
             let x0 = log_moneyness(spot, strike);
@@ -468,17 +485,13 @@ impl CosHestonEngine {
         jump_drift: T,
         jump_c4: T,
     ) -> (T, T) {
-        let t = expiry.max_val(T::from_f64(1e-8));
+        let t = expiry;
         let (mean_var, c2) = cir_cumulants_params(v0, theta, sigma_v, kappa, rho, t);
         let c4 =
             crate::contour_and_certified_cos::heston_exact_c4(v0, theta, sigma_v, kappa, rho, t)
                 + jump_c4;
-        let var = (c2 + jump_variance).max_val(T::from_f64(1e-12));
-        let c4_proxy = var * var * 0.25;
-        let c4_mag = (c4 * c4 + c4_proxy * c4_proxy).sqrt();
         let c1 = (rate - div) * t - mean_var * 0.5 + jump_drift;
-        let w = T::from_f64(self.l_trunc) * (var + c4_mag.sqrt()).sqrt();
-        (c1 - w, c1 + w)
+        return_window(c1, c2 + jump_variance, c4, self.l_trunc)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -492,9 +505,8 @@ impl CosHestonEngine {
         expiry: T,
         is_call: bool,
     ) -> T {
-        if expiry.val() > 0.0 && zero_variance(p) {
-            let (s, df) = discounted_inputs(spot, rate, div, expiry);
-            return intrinsic(s, strike * df, is_call);
+        if let Some(price) = gaussian_payoff(p, spot, rate, div, expiry, is_call) {
+            return price(strike);
         }
         self.price_single_impl_with_c4(
             |u| p.char_func_unit_spot(u, rate, div, expiry),
@@ -536,6 +548,9 @@ impl CosHestonEngine {
         if expiry.val() > 0.0 && deterministic_bates(p) {
             return bates_boundary(p, spot, rate, div, expiry, is_call)(strike);
         }
+        if let Some(price) = gaussian_payoff(p, spot, rate, div, expiry, is_call) {
+            return price(strike);
+        }
         let (jump_variance, jump_drift, jump_c4) = bates_jump_cumulants(p, expiry);
         self.price_single_impl_with_c4(
             |u| p.char_func_unit_spot(u, rate, div, expiry),
@@ -566,8 +581,8 @@ impl CosHestonEngine {
         strikes: &[T],
         is_call: bool,
     ) -> Vec<T> {
-        if expiry.val() > 0.0 && zero_variance(p) {
-            return deterministic_strip(spot, strikes, rate, div, expiry, is_call);
+        if let Some(price) = gaussian_payoff(p, spot, rate, div, expiry, is_call) {
+            return strikes.iter().copied().map(price).collect();
         }
         self.price_impl(
             |u| p.char_func_unit_spot(u, rate, div, expiry),
@@ -602,6 +617,9 @@ impl CosHestonEngine {
                 .copied()
                 .map(bates_boundary(p, spot, rate, div, expiry, is_call))
                 .collect();
+        }
+        if let Some(price) = gaussian_payoff(p, spot, rate, div, expiry, is_call) {
+            return strikes.iter().copied().map(price).collect();
         }
         let (jump_variance, jump_drift, jump_c4) = bates_jump_cumulants(p, expiry);
         self.price_impl_with_c4(
@@ -713,7 +731,10 @@ impl CosHestonEngine {
         jump_c4: T,
     ) -> Vec<T> {
         if expiry.val() == 0.0 {
-            return deterministic_strip(spot, strikes, rate, div, expiry, is_call);
+            return strikes
+                .iter()
+                .map(|&k| intrinsic(spot, k, is_call))
+                .collect();
         }
         if strikes.len() == 1 {
             return vec![self.price_single_impl_with_c4(
@@ -863,11 +884,8 @@ pub fn double_heston_cos_price<T: Real>(
     l_trunc: f64,
     is_call: bool,
 ) -> T {
-    if expiry.val() == 0.0
-        || (expiry.val() > 0.0 && zero_variance(&params.factor1) && zero_variance(&params.factor2))
-    {
-        let (s, df) = discounted_inputs(spot, rate, div, expiry);
-        return intrinsic(s, strike * df, is_call);
+    if let Some(price) = gaussian_payoff(params, spot, rate, div, expiry, is_call) {
+        return price(strike);
     }
     let window = double_heston_cos_window(params, rate, div, expiry, l_trunc);
     let df_r = (-rate * expiry).exp();
@@ -896,10 +914,8 @@ pub fn double_heston_cos_strip_prices<T: Real>(
     l_trunc: f64,
     is_call: bool,
 ) -> Vec<T> {
-    if expiry.val() == 0.0
-        || (expiry.val() > 0.0 && zero_variance(&params.factor1) && zero_variance(&params.factor2))
-    {
-        return deterministic_strip(spot, strikes, rate, div, expiry, is_call);
+    if let Some(price) = gaussian_payoff(params, spot, rate, div, expiry, is_call) {
+        return strikes.iter().copied().map(price).collect();
     }
     let window = double_heston_cos_window(params, rate, div, expiry, l_trunc);
     cos_price_strip_kernel(

@@ -1,33 +1,8 @@
 use ql_ad::Real;
 use ql_math::ou_moments::{decay_moment2, decay_ratio, integrated_decay_square};
-use ql_math::{checked_small_solve, norm_cdf};
+use ql_math::{checked_small_solve, norm_cdf, solve_tridiagonal};
 use ql_models::HestonParams;
 use ql_vol::black_scholes_price;
-
-fn solve_tridiag<T: Real>(
-    lower: &[T],
-    diag: &[T],
-    upper: &[T],
-    rhs: &[T],
-    out: &mut [T],
-    scratch: &mut [T],
-) {
-    let n = diag.len();
-    assert!(n > 0 && out.len() >= n && scratch.len() >= n);
-    scratch[0] = if n > 1 { upper[0] / diag[0] } else { T::zero() };
-    out[0] = rhs[0] / diag[0];
-    for i in 1..n {
-        // The directional sweeps store `lower[i]` on the row-i edge (the
-        // slot lower[0] is unused), so consume that same row-aligned layout
-        // here.  This differs from ql_math's compact n-1 representation.
-        let den = diag[i] - lower[i] * scratch[i - 1];
-        scratch[i] = if i + 1 < n { upper[i] / den } else { T::zero() };
-        out[i] = (rhs[i] - lower[i] * out[i - 1]) / den;
-    }
-    for i in (0..n.saturating_sub(1)).rev() {
-        out[i] -= scratch[i] * out[i + 1];
-    }
-}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AdiScheme {
@@ -1191,11 +1166,17 @@ pub fn solve_rannacher_crank_nicolson_sinh_pde<T: Real>(
             rhs[k] = old[j] + h * (T::one() - th) * l_old;
         }
         // Move only the two implicit boundary couplings to the right hand side.
-        if nint > 0 {
-            rhs[0] += th * h * lower[1] * bl_new;
-            rhs[nint - 1] += th * h * upper[nx - 2] * br_new;
-        }
-        solve_tridiag(&lo, &di, &up, &rhs, &mut interior, &mut tri_scratch);
+        rhs[0] += th * h * lower[1] * bl_new;
+        rhs[nint - 1] += th * h * upper[nx - 2] * br_new;
+        // The first lower and last upper entries couple to the boundaries.
+        solve_tridiagonal(
+            &lo[1..],
+            &di,
+            &up[..nint - 1],
+            &rhs,
+            &mut interior,
+            &mut tri_scratch,
+        );
         out[0] = bl_new;
         out[nx - 1] = br_new;
         out[1..(nint + 1)].copy_from_slice(&interior[..nint]);

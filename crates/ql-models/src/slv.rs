@@ -209,12 +209,7 @@ pub struct CalibratedSlvModel<T: Real> {
 }
 impl<T: Real> CalibratedSlvModel<T> {
     pub fn validate(&self) -> Result<(), &'static str> {
-        let h = &self.heston;
-        if [h.v0, h.kappa, h.theta, h.sigma_v]
-            .iter()
-            .any(|v| !v.all_lanes_finite() || v.val() < 0.0)
-            || !h.rho.all_lanes_finite()
-            || !(-1.0..=1.0).contains(&h.rho.val())
+        if !self.heston.is_valid()
             || !self.mixing_fraction.all_lanes_finite()
             || !(0.0..=1.0).contains(&self.mixing_fraction.val())
         {

@@ -1524,14 +1524,11 @@ fn validate_trade<T: Real>(
             for ev in &d.compiled.program.events {
                 validate_dsl_event_discount_times(ev.time, &ev.statements)?;
             }
-            let validated = ql_scripting::compile_dsl_fuzzy(
-                &d.compiled.program,
-                d.compiled.half_width,
-                d.compiled.historical.clone(),
-            )?;
-            let req_ccy = validated.num_currencies.max(1);
-            let req_assets = validated.num_assets;
-            if d.compiled.num_currencies == 0 || d.compiled.num_currencies < req_ccy {
+            let (req_assets, req_ccy) = d
+                .compiled
+                .program
+                .validate_fuzzy(d.compiled.half_width, &d.compiled.historical)?;
+            if d.compiled.num_currencies < req_ccy {
                 return Err(CamAmcCubeError::InvalidTrade(format!(
                     "CamAmcDslScript compiled.num_currencies {} must be >= {req_ccy}",
                     d.compiled.num_currencies

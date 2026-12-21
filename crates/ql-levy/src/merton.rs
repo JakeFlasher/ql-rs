@@ -23,22 +23,25 @@ impl<T: Real> LevyModel<T> for MertonJumpDiffusion<T> {
         self.validate_martingale_domain()
             .expect("invalid Merton martingale domain");
         -self.sigma * self.sigma * 0.5
-            - self.lambda_j * ((self.mu_j + self.delta_j * self.delta_j * 0.5).exp() - 1.0)
+            - self.lambda_j * (self.mu_j + self.delta_j * self.delta_j * 0.5).exp_m1()
     }
     fn char_exponent(&self, u: T) -> (T, T) {
-        let q = self.delta_j * self.delta_j;
-        let e = (-q * u * u * 0.5).exp();
-        let ang = u * self.mu_j;
-        let re = -self.sigma * self.sigma * u * u * 0.5 + self.lambda_j * (e * ang.cos() - 1.0);
-        let im = self.lambda_j * e * ang.sin();
-        (re, im)
+        self.char_exponent_shifted(u, T::zero())
     }
     fn char_exponent_shifted(&self, u: T, beta: T) -> (T, T) {
         let q = self.delta_j * self.delta_j;
         let b2_u2 = beta * beta - u * u;
-        let e = (beta * self.mu_j + q * b2_u2 * 0.5).exp();
+        let log_amp = beta * self.mu_j + q * b2_u2 * 0.5;
         let ang = u * (self.mu_j + q * beta);
-        let re = self.sigma * self.sigma * b2_u2 * 0.5 + self.lambda_j * (e * ang.cos() - 1.0);
+        let e = log_amp.exp();
+        // Resolve exp(log_amp) cos(ang) - 1 for small jumps.
+        let jump = if log_amp.val().abs() < 0.5 && ang.val().abs() < 0.5 {
+            let s = (ang * 0.5).sin();
+            log_amp.exp_m1() - e * s * s * 2.
+        } else {
+            e * ang.cos() - 1.
+        };
+        let re = self.sigma * self.sigma * b2_u2 * 0.5 + self.lambda_j * jump;
         let im = self.sigma * self.sigma * u * beta + self.lambda_j * e * ang.sin();
         (re, im)
     }
@@ -230,10 +233,11 @@ impl<T: Real> MertonJumpDiffusion<T> {
                 }
                 return Ok(intrinsic);
             }
-            let jump_moment = (self.mu_j + self.delta_j * self.delta_j * 0.5).exp();
+            let log_moment = self.mu_j + self.delta_j * self.delta_j * 0.5;
+            let jump_moment = log_moment.exp();
             let mean = self.lambda_j * expiry;
             let variance = self.sigma * self.sigma * expiry;
-            let log_drift = (rate - div - self.lambda_j * (jump_moment - 1.0)) * expiry;
+            let log_drift = (rate - div - self.lambda_j * log_moment.exp_m1()) * expiry;
             let log_forward = (spot / strike).ln() + log_drift;
             let sign = if kind.is_call() { 1.0 } else { -1.0 };
             let probability = |n: usize, stock: bool| {

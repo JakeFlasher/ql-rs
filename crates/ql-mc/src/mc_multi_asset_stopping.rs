@@ -2,6 +2,7 @@
 //! with two-stage out-of-sample valuation and pathwise frozen-policy `Dual` AD sensitivities,
 //! plus multi-asset roofed/floored Asian portfolio performance (`MCPagodaEngine`).
 
+use crate::paths::PayoffSum;
 use crate::sample_moments::{AntitheticStats, MonteCarloMoments};
 use crate::{
     BridgeOrdering, BridgeUnits, BrownianSequence, Mt19937UniformRng, PhiloxRng,
@@ -419,18 +420,25 @@ fn eval_1d_poly(kind: LsmPolynomialKind, deg: usize, x: f64) -> f64 {
 /// (matching `QuantLib::LsmBasisSystem::multiPathBasisSystem`).
 pub fn enumerate_multi_indices(dim: usize, max_degree: usize) -> Vec<Vec<usize>> {
     let mut result = vec![vec![0usize; dim]];
-    let mut current_level = vec![vec![0usize; dim]];
-    for _deg in 1..=max_degree {
-        let mut next_level = std::collections::BTreeSet::new();
-        for i in 0..dim {
-            for tup in &current_level {
-                let mut next = tup.clone();
-                next[i] += 1;
-                next_level.insert(next);
+    let mut start = 0;
+    for _ in 0..max_degree {
+        let end = result.len();
+        if start == end {
+            break;
+        }
+        // Each child has one parent, obtained by decrementing its rightmost
+        // nonzero exponent. Emit children in lexicographic order.
+        for parent in start..end {
+            for axis in (0..dim).rev() {
+                let mut child = result[parent].clone();
+                child[axis] += 1;
+                result.push(child);
+                if result[parent][axis] != 0 {
+                    break;
+                }
             }
         }
-        current_level = next_level.into_iter().collect();
-        result.extend(current_level.iter().cloned());
+        start = end;
     }
     result
 }
@@ -462,16 +470,25 @@ fn basket_aggregate_ad<T: Real>(kind: &BasketPayoffKind, spots: &[T]) -> T {
         BasketPayoffKind::Weighted(w) => {
             let mut acc = T::zero();
             for (&s, &wi) in spots.iter().zip(w) {
+                if !(acc.val() + s.val() * wi).is_finite() {
+                    // Opposing legs can cancel even if a single leg overflows.
+                    let terms: Vec<_> = spots
+                        .iter()
+                        .zip(w)
+                        .map(|(&s, &weight)| (ql_ad::ScaledJetCoeff::from_f64(weight), [s]))
+                        .collect();
+                    return ql_ad::sum_products(&terms);
+                }
                 acc += s * wi;
             }
             acc
         }
         BasketPayoffKind::EqualWeight => {
-            let mut acc = T::zero();
+            let mut acc = PayoffSum::new();
             for &s in spots {
-                acc += s;
+                acc.add(s);
             }
-            acc / (spots.len() as f64)
+            acc.finish(|total| total / (spots.len() as f64))
         }
         BasketPayoffKind::Spread => spots[0] - spots[1],
         BasketPayoffKind::MinOf => {
@@ -507,13 +524,11 @@ fn basket_intrinsic_ad<T: Real>(
     spots: &[T],
     strike: T,
     is_call: bool,
-) -> T {
+) -> Result<T, MultiAssetMcError> {
     let agg = basket_aggregate_ad(kind, spots);
-    if is_call {
-        (agg - strike).max_val(T::zero())
-    } else {
-        (strike - agg).max_val(T::zero())
-    }
+    let exercise = if is_call { agg - strike } else { strike - agg };
+    check_path_value(exercise)?;
+    Ok(exercise.max_val(T::zero()))
 }
 
 pub(crate) fn check_basis_size(
@@ -561,7 +576,11 @@ pub(crate) fn validate_frozen_basis(
     }
     for tuple in indices {
         check_dimension(d, tuple.len(), "frozen policy multi_index")?;
-        if tuple.iter().any(|&exp| exp > degree) {
+        if tuple
+            .iter()
+            .try_fold(degree, |left, &exp| left.checked_sub(exp))
+            .is_none()
+        {
             return Err(MultiAssetMcError::InvalidInput(
                 "frozen policy multi_index degree exceeds basis_degree".into(),
             ));
@@ -1094,7 +1113,7 @@ pub fn calibrate_mc_american_basket_policy(
             let s_term = &states[(p * n_steps + (n_steps - 1)) * d..(p * n_steps + n_steps) * d];
             basket_intrinsic_ad(&spec.payoff_kind, s_term, spec.strike, spec.is_call)
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     let mut itm_paths: Vec<(usize, f64)> = Vec::with_capacity(n_cal);
     for j in (1..n_steps).rev() {
@@ -1104,7 +1123,7 @@ pub fn calibrate_mc_american_basket_policy(
         itm_paths.clear();
         for p in 0..n_cal {
             let s_j = &states[(p * n_steps + (j - 1)) * d..(p * n_steps + j) * d];
-            let ex = basket_intrinsic_ad(&spec.payoff_kind, s_j, spec.strike, spec.is_call);
+            let ex = basket_intrinsic_ad(&spec.payoff_kind, s_j, spec.strike, spec.is_call)?;
             if ex > 0.0 {
                 itm_paths.push((p, ex));
             }
@@ -1145,7 +1164,7 @@ pub fn calibrate_mc_american_basket_policy(
         }
         in_sample = moments.sample_mean()? * df_step;
     }
-    let immediate = basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
+    let immediate = basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call)?;
     policy.in_sample_continuation = in_sample;
     policy.in_sample_price = in_sample.max(immediate);
     policy.validate(d, n_steps)?;
@@ -1170,8 +1189,7 @@ pub fn price_mc_american_basket_with_policy(
     let sqrt_dt = dt.sqrt();
     let corr_root = correlation_factor_matrix(&spec.correlation, spec.correlation_root)?;
 
-    let immediate = basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
-    check_path_value(immediate)?;
+    let immediate = basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call)?;
     if immediate > 0.0 && immediate >= policy.in_sample_continuation {
         let (deltas, vegas, rho) = if spec.compute_greeks {
             compute_dual_greeks_chunked(spec, policy, qmc_skip)?
@@ -1232,7 +1250,7 @@ pub fn price_mc_american_basket_with_policy(
                 cur_s[i] *= (drifts[i] + vol_sqrt_dts[i] * dz).exp();
                 check_path_value(cur_s[i])?;
             }
-            let ex = basket_intrinsic_ad(&spec.payoff_kind, &cur_s, spec.strike, spec.is_call);
+            let ex = basket_intrinsic_ad(&spec.payoff_kind, &cur_s, spec.strike, spec.is_call)?;
             if j < n_steps && ex > 0.0 {
                 if let Some(cont) = policy.continuation_value(j, &cur_s, ex, &mut basis_scratch)
                     && ex > cont
@@ -1327,8 +1345,7 @@ pub fn price_mc_american_basket_ad<T: Real>(
         }
 
         let immediate =
-            basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call);
-        check_path_value(immediate)?;
+            basket_intrinsic_ad(&spec.payoff_kind, &spec.spots, spec.strike, spec.is_call)?;
         if immediate.val() > 0.0 && immediate.val() >= policy.in_sample_continuation {
             return Ok(immediate);
         }
@@ -1377,7 +1394,7 @@ pub fn price_mc_american_basket_ad<T: Real>(
                     cur_primal[i] = cur_s[i].val();
                 }
                 let ex_ad =
-                    basket_intrinsic_ad(&spec.payoff_kind, &cur_s, spec.strike, spec.is_call);
+                    basket_intrinsic_ad(&spec.payoff_kind, &cur_s, spec.strike, spec.is_call)?;
                 let ex_val = ex_ad.val();
                 if j < n_steps && ex_val > 0.0 {
                     if let Some(cont) =
@@ -1739,14 +1756,26 @@ pub fn price_mc_pagoda_option(
         for step in 0..m {
             let z_step = &z_buf[step * d..(step + 1) * d];
             for i in 0..d {
+                if weights[i] == 0.0 {
+                    continue;
+                }
                 let mut dz = 0.0;
                 for (col, &lij) in corr_root[i].iter().enumerate() {
                     dz += lij * z_step[col];
                 }
-                // S_i(t_k) / S_i(t_{k-1}) - 1.0 = exp(drift + vol * dz) - 1.0
-                let ret = (step_drifts[step][i] + step_vols[step][i] * dz).exp() - 1.0;
+                let log_return = step_drifts[step][i] + step_vols[step][i] * dz;
+                let ret = if log_return.abs() < f64::EPSILON.sqrt() {
+                    log_return.exp_m1()
+                } else {
+                    log_return.exp() - 1.0
+                };
                 perf += weights[i] * ret;
             }
+        }
+        if !perf.is_finite() {
+            return Err(MultiAssetMcError::InvalidInput(
+                "non-finite Pagoda performance".into(),
+            ));
         }
         let path_pv = match spec.payoff_style {
             PagodaPayoffStyle::QuantLib {

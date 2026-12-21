@@ -1,6 +1,11 @@
 //! Mean and sampling error of independent Monte Carlo replicates.
 use thiserror::Error;
 
+/// Power-of-two unit for a finite observation, including zero and subnormals.
+pub(crate) fn magnitude_unit(x: f64) -> f64 {
+    f64::from_bits(x.abs().to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum SampleError {
     #[error("sample must be finite")]
@@ -27,8 +32,7 @@ impl MonteCarloMoments {
             return Err(SampleError::NonFinite);
         }
         let next = self.count.checked_add(1).ok_or(SampleError::Numerical)?;
-        let unit =
-            f64::from_bits(x.abs().to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE);
+        let unit = magnitude_unit(x);
         if unit > self.unit {
             let ratio = self.unit / unit;
             self.mean *= ratio;

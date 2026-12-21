@@ -87,6 +87,71 @@ fn assert_fd_hessian<const N: usize>(
 }
 
 #[test]
+fn implied_and_spliced_zero_rates_stay_finite_beyond_discount_range() {
+    let start = Date::EPOCH;
+    let switch = start.add_days(730);
+    let front = FlatForwardCurve::new(start, Dual2::<1>::from_value(0.01));
+    for (r, t) in [
+        (-0.05, 14_000.),
+        (0.05, 14_880.),
+        (-0.05, 20_000.),
+        (0.05, 20_000.),
+    ] {
+        let tail = FlatForwardCurve::new(start.add_days(365), Dual2::<1>::variable(r, 0));
+        let implied = ImpliedYieldCurve::try_new(&tail, switch, DayCounter::Act365Fixed).unwrap();
+        let spliced = ql_curves::SplicedYieldCurve::try_from_switch_date(
+            &front,
+            &tail,
+            switch,
+            &DayCounter::Act365Fixed,
+        )
+        .unwrap();
+        for (rate, expected, slope) in [
+            (implied.zero_rate(t), r, 1.),
+            (
+                spliced.zero_rate(t),
+                (0.02 + (t - 2.) * r) / t,
+                (t - 2.) / t,
+            ),
+        ] {
+            assert!((rate.val - expected).abs() < 1e-14);
+            assert!((rate.d1[0] - slope).abs() < 1e-14);
+            assert!(rate.d2[0][0].abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn implied_and_spliced_discounts_cancel_extreme_common_carry() {
+    let start = Date::EPOCH;
+    let flat = FlatForwardCurve::new(start, Dual2::from_value(0.));
+    let tail = FlatForwardCurve::new(start, Dual2::<1>::variable(710., 0));
+    let implied =
+        ImpliedYieldCurve::try_new(&tail, start.add_days(365), DayCounter::Act365Fixed).unwrap();
+    let spliced = ql_curves::SplicedYieldCurve::try_new(&flat, &tail, 1.).unwrap();
+    // Both endpoints can have subnormal discounts even when the ratio is ordinary.
+    for dt in [0.001_f64, 0.05] {
+        let expected = (-710. * dt).exp();
+        for df in [
+            implied.discount_factor(dt),
+            spliced.discount_factor(1. + dt),
+        ] {
+            assert!((df.val / expected - 1.).abs() < 5e-13);
+            assert!((df.d1[0] / expected + dt).abs() < 5e-13);
+            assert!((df.d2[0][0] / expected - dt * dt).abs() < 5e-13);
+        }
+    }
+    // Both discounts are normal here but the reciprocal's Hessian overflows.
+    let tail = FlatForwardCurve::new(start, Dual2::<1>::variable(0.05, 0));
+    let spliced = ql_curves::SplicedYieldCurve::try_new(&flat, &tail, 14_100.).unwrap();
+    let df = spliced.discount_factor(14_101.);
+    let expected = (-0.05_f64).exp();
+    assert!((df.val - expected).abs() < 1e-12);
+    assert!((df.d1[0] + expected).abs() < 1e-10);
+    assert!((df.d2[0][0] - expected).abs() < 1e-7);
+}
+
+#[test]
 fn implied_yield_curve_matches_cpp_quantlib_and_dual2() {
     let ref_date = d(2024, 6, 9);
     let base = sample_zero_curve(ref_date, 0.0_f64);

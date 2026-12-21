@@ -1149,4 +1149,289 @@ fn piecewise_surface_dw_dt_respects_allow_extrapolation_false() {
         surf.total_variance_at_log_moneyness(t_max + 0.25, 0.0)
             .is_err()
     );
+    let before = SurfaceDate::from_ymd(2026, 1, 14).unwrap();
+    assert!(surf.black_variance_on_date(before, 100.).is_err());
+    assert!(surf.black_vol_on_date(before, 100.).is_err());
+    for dates in [[ref_date, d2], [d2, d1], [d1, d1]] {
+        assert!(
+            PiecewiseBlackVarianceSurface::from_dated_grid(
+                ref_date,
+                &dates,
+                100.,
+                &[100.; 2],
+                &[100.],
+                &[vec![0.2; 2]],
+                cfg,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn piecewise_black_surface_requires_unshifted_quotes() {
+    use ql_vol::{InterpolatedBlackSmileSlice, SmileSectionSlice};
+    let strikes = vec![0.005, 0.01, 0.02];
+    let vols = vec![0.2; 3];
+    let section = |shift| {
+        Arc::new(
+            InterpolatedBlackSmileSlice::try_new(0.01, 1., shift, strikes.clone(), &vols).unwrap(),
+        )
+    };
+    let build = |slice| {
+        PiecewiseBlackVarianceSurface::from_smile_sections(
+            0.01,
+            &[1.],
+            vec![slice],
+            Default::default(),
+        )
+    };
+    let control = section(0.);
+    let price = control.option_price(0.01, true, 1.);
+    assert_eq!(
+        build(control).unwrap().call_price(1., 0.01, 1.).unwrap(),
+        price
+    );
+    let shifted = section(0.03);
+    assert_close(
+        shifted.option_price(0.01, true, 1.),
+        4. * price,
+        1e-14,
+        "shifted ATM price",
+    );
+    assert!(matches!(
+        build(shifted),
+        Err(PiecewiseSurfaceError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        PiecewiseBlackVarianceSurface::from_kahale_slices(
+            0.01,
+            &[1.],
+            &[0.01],
+            &[strikes],
+            &[vols],
+            KahaleSmileConfig::default().with_shift(0.03),
+            true,
+        ),
+        Err(PiecewiseSurfaceError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn external_smiles_honor_the_same_butterfly_check_as_grid_quotes() {
+    use ql_vol::InterpolatedBlackSmileSlice;
+
+    let build = |check| {
+        let section = InterpolatedBlackSmileSlice::try_new(
+            100.,
+            1.,
+            0.,
+            vec![80., 100., 120.],
+            &[0.2, 0.05, 1.],
+        )
+        .unwrap();
+        PiecewiseBlackVarianceSurface::from_smile_sections(
+            100.,
+            &[1.],
+            vec![Arc::new(section)],
+            PiecewiseSurfaceConfig::default().with_butterfly_check(check),
+        )
+    };
+    let unchecked = build(false).unwrap();
+    assert!(
+        unchecked.call_price(1., 120., 1.).unwrap() > unchecked.call_price(1., 100., 1.).unwrap()
+    );
+    assert!(matches!(
+        build(true),
+        Err(PiecewiseSurfaceError::ButterflyArbitrage { .. })
+    ));
+}
+
+#[test]
+fn piecewise_surface_at_a_quoted_tenor_only_needs_that_smile() {
+    let c = Dual::<1>::from_value;
+    let surface = PiecewiseBlackVarianceSurface::from_tenor_slices(
+        c(100.),
+        &[c(1.), c(2.), c(3.)],
+        &[c(100.); 3],
+        &[
+            vec![c(80.), c(120.)],
+            vec![c(80.), c(120.)],
+            vec![c(95.), c(105.)],
+        ],
+        &[vec![c(0.2); 2], vec![c(0.2); 2], vec![c(0.21); 2]],
+        PiecewiseSurfaceConfig::default().with_extrapolation(false),
+    )
+    .unwrap();
+    assert_close(
+        surface.black_variance(c(2.), c(120.)).unwrap().val,
+        0.08,
+        1e-14,
+        "quoted variance",
+    );
+    assert_close(
+        surface.black_vol(c(2.), c(120.)).unwrap().val,
+        0.2,
+        1e-14,
+        "quoted vol",
+    );
+    assert!(surface.call_price(c(2.), c(120.), c(0.97)).is_ok());
+    assert!(surface.black_variance(c(2.01), c(120.)).is_err());
+    assert!(surface.dw_dt(c(2.), c(120.)).is_err());
+    let t = Dual::variable(2., 0);
+    assert!(surface.black_variance(t, c(120.)).is_err());
+    let w = surface.black_variance(t, c(100.)).unwrap();
+    assert_close(w.d[0], 3. * 0.21 * 0.21 - 0.08, 1e-14, "time sensitivity");
+}
+
+#[test]
+fn piecewise_surface_checks_two_strike_spreads_at_every_scale() {
+    for config in [
+        PiecewiseSurfaceConfig::default(),
+        PiecewiseSurfaceConfig::quantlib_grid_default(),
+    ] {
+        for f in [1e-14, 100., 1e110] {
+            let build = |vols: [f64; 2], cfg| {
+                PiecewiseBlackVarianceSurface::from_tenor_slices(
+                    f,
+                    &[1.],
+                    &[f],
+                    &[vec![0.9 * f, 1.1 * f]],
+                    &[vols.to_vec()],
+                    cfg,
+                )
+            };
+            for vols in [[0.2, 0.2], [0.21, 0.2]] {
+                let surface = build(vols, config).unwrap();
+                let call = surface.call_price(1., f, 0.97).unwrap();
+                let put = surface.put_price(1., f, 0.97).unwrap();
+                assert!(call > 0. && (call - put).abs() <= f * 1e-14);
+            }
+            assert!(matches!(
+                build([0.01, 1.5], config),
+                Err(PiecewiseSurfaceError::ButterflyArbitrage { .. })
+            ));
+            assert!(build([0.01, 1.5], config.with_butterfly_check(false)).is_ok());
+        }
+    }
+}
+
+#[test]
+fn piecewise_dupire_preserves_the_short_time_smile_slope() {
+    let surface = PiecewiseBlackVarianceSurface::make_from_grid(
+        100.,
+        &[1.],
+        &[100.],
+        &[90., 110.],
+        &[vec![0.21], vec![0.20]],
+        Default::default(),
+    )
+    .unwrap();
+    let y = 0.05_f64;
+    let strike = 100. * y.exp();
+    let w = surface.black_variance(1., strike).unwrap();
+    let slope = (0.20 * 0.20 - 0.21 * 0.21) / (110_f64 / 90.).ln();
+    let expected = w.sqrt() / (1. - y * slope / (2. * w));
+    assert_close(
+        surface.dupire_local_vol(1e-200, strike).unwrap(),
+        expected,
+        1e-14,
+        "Dupire limit",
+    );
+}
+
+#[test]
+fn piecewise_surface_rejects_bad_tolerance_shape_and_nonfinite_queries() {
+    let cfg = PiecewiseSurfaceConfig::default();
+    for tolerance in [f64::NAN, f64::INFINITY, -0.1] {
+        let config = PiecewiseSurfaceConfig {
+            arbitrage_tolerance: tolerance,
+            ..cfg
+        };
+        assert!(matches!(
+            PiecewiseBlackVarianceSurface::make_from_grid(
+                100.,
+                &[1., 2.],
+                &[100.; 2],
+                &[100.],
+                &[vec![0.5, 0.1]],
+                config,
+            ),
+            Err(PiecewiseSurfaceError::InvalidInput(_))
+        ));
+    }
+    let grid = |vols: &[Vec<f64>]| {
+        PiecewiseBlackVarianceSurface::make_from_grid(100., &[1.], &[200.], &[100.], vols, cfg)
+    };
+    assert!(grid(&[]).is_err());
+    assert!(grid(&[vec![0.2, 0.2]]).is_err());
+    assert!(grid(&[vec![f64::MAX]]).is_err());
+    let surface = grid(&[vec![0.2]]).unwrap();
+    assert_eq!(surface.black_vol(0., 50.).unwrap(), 0.2);
+    assert_eq!(surface.call_price(0., 95., 0.9).unwrap(), 4.5);
+    assert!(surface.forward_at(1024.).is_err());
+    assert!(surface.call_price(0., -50., 1.).is_err());
+    for discount in [0., -1., f64::NAN] {
+        assert!(surface.put_price(1., 100., discount).is_err());
+        assert!(surface.call_price(1., 100., discount).is_err());
+    }
+    assert!(surface.call_price(1., 100., f64::MAX).is_err());
+    assert!(
+        surface.slices()[0]
+            .variance_at_log_moneyness(f64::NAN, true)
+            .is_err()
+    );
+    let long = PiecewiseBlackVarianceSurface::make_from_grid(
+        100.,
+        &[1e200],
+        &[100.],
+        &[100.],
+        &[vec![0.2]],
+        cfg,
+    )
+    .unwrap();
+    for t in [1e-200, 1e200] {
+        assert_close(
+            long.black_variance(t, 100.).unwrap() / t,
+            0.04,
+            1e-14,
+            "annual variance",
+        );
+    }
+}
+
+#[test]
+fn piecewise_surface_errors_restore_the_tape_and_preserve_successful_quote_risk() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard_with_capacity(2048);
+    let c = TapeVar::<f64>::from_f64;
+    let vol = TapeScope::with_active(|t| t.input(0.2));
+    let size = || TapeScope::with_active(|t| t.len());
+    let build = |next| {
+        PiecewiseBlackVarianceSurface::make_from_grid(
+            c(100.),
+            &[c(1.), c(2.)],
+            &[c(101.), c(102.)],
+            &[c(95.), c(105.)],
+            &[vec![vol, next], vec![vol, next]],
+            PiecewiseSurfaceConfig::default().with_extrapolation(false),
+        )
+    };
+    let before = size();
+    assert!(matches!(
+        build(c(0.08)),
+        Err(PiecewiseSurfaceError::CalendarArbitrage { .. })
+    ));
+    assert_eq!(size(), before);
+    let surface = build(vol).unwrap();
+    let before = size();
+    assert!(surface.call_price(c(1.5), c(180.), c(1.)).is_err());
+    assert_eq!(size(), before);
+    let w = surface.black_variance(c(1.5), c(100.)).unwrap();
+    assert_close(
+        TapeScope::gradient_from(w).gradient(vol),
+        0.6,
+        1e-13,
+        "surface vega",
+    );
 }

@@ -1,5 +1,11 @@
 use ql_ad::Real;
-use ql_vol::black_scholes_price;
+use ql_math::{
+    ou_moments::{
+        decay_moment2, decay_ratio, integrated_b_product, integrated_decay_square, log_ratio,
+    },
+    quadrature::gauss_legendre,
+};
+use ql_vol::black76_price;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VarianceSwapStrikeQuote<T: Real> {
@@ -7,6 +13,175 @@ pub struct VarianceSwapStrikeQuote<T: Real> {
     pub implied_vol: T,
 }
 
+// Under flat Black volatility the full variance strip equals σ². Evaluate
+// the OTM wing directly and take its complement only for the larger side.
+fn flat_tail<T: Real>(f: T, k: T, vol: T, expiry: T, upper: bool) -> T {
+    let std = vol * expiry.sqrt();
+    let call = k.val() >= f.val();
+    let wing = if std.val() == 0. && k.val() == f.val() {
+        vol * vol * 0.5
+    } else if k.val() <= 0. || k.val().is_infinite() || std.val() == 0. {
+        T::zero()
+    } else {
+        let side = if call { 1. } else { -1. };
+        let m = if (f.val() - k.val()).abs() < 0.5 * k.val() {
+            ((f - k) / k).ln_1p()
+        } else {
+            (f / k).ln()
+        };
+        let u = m / std;
+        let d2 = u - std * 0.5;
+        let probability = (d2 * side).norm_cdf();
+        if std.val() < 0.01 && u.val().abs() <= 40. {
+            // Integrate the CDF difference after removing its leading density.
+            // This avoids subtracting two O(std) terms before dividing by time.
+            let rule = gauss_legendre(16);
+            let mut correction = T::zero();
+            for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let t = (1. + x) * 0.5;
+                let log_ratio = (m + std * std * (0.5 * t)) * (1. - t);
+                correction += log_ratio.exp_m1() * (0.5 * w);
+            }
+            let boundary = (u * u * decay_moment2(-m) + 0.5) * probability;
+            (boundary + d2.norm_pdf() * side * (correction / std)) * (vol * vol * 2.)
+        } else {
+            let boundary = f / k * ((d2 + std) * side).norm_cdf() - probability;
+            (boundary - std * (d2 * probability + d2.norm_pdf() * side)) * 2. / expiry
+        }
+    };
+    if call == upper {
+        wing
+    } else {
+        vol * vol - wing
+    }
+}
+
+fn boundary_vol<T: Real>(quotes: &[VarianceSwapStrikeQuote<T>], k: T, lower: bool) -> T {
+    // At knots use the slope inside the corridor, as in the clipped panel.
+    let i = quotes
+        .partition_point(|q| q.strike.val() < k.val() || (lower && q.strike.val() == k.val()));
+    if i == 0 {
+        return quotes[0].implied_vol;
+    }
+    let a = quotes[i - 1];
+    let Some(b) = quotes.get(i) else {
+        return a.implied_vol;
+    };
+    a.implied_vol + (b.implied_vol - a.implied_vol) * ((k - a.strike) / (b.strike - a.strike))
+}
+
+// Integrate by parts along the piecewise-linear smile. The annualized flat
+// upper tail has vol derivative 2σ Φ(d₂) for weight 1/K², 2σ Φ(d₁) for 1/(KF).
+// The lower tail uses the opposite CDF. Flat extrapolation adds no slope terms.
+fn replicate_strip<T: Real>(
+    forward: T,
+    expiry: T,
+    cut: T,
+    quotes: &[VarianceSwapStrikeQuote<T>],
+    corridor: Option<(T, T)>,
+    with_gamma: bool,
+) -> (T, T) {
+    if quotes.len() < 2 || expiry.val() <= 0. {
+        return (T::zero(), T::zero());
+    }
+    // Parity cancels the choice of cut. Use a quoted strike so each panel
+    // needs just one wing, even when the requested cut falls between quotes.
+    let idx = quotes
+        .partition_point(|q| q.strike.val() < cut.val())
+        .min(quotes.len() - 1);
+    let pivot = quotes[idx];
+    let mut split = pivot.strike;
+    let mut variance = pivot.implied_vol * pivot.implied_vol;
+    let mut gamma = variance;
+    if let Some((lo, hi)) = corridor {
+        let v_lo = boundary_vol(quotes, lo, true);
+        let v_hi = boundary_vol(quotes, hi, false);
+        let left = |upper| flat_tail(forward, lo, v_lo, expiry, upper);
+        let right = |upper| flat_tail(forward, hi, v_hi, expiry, upper);
+        // Avoid subtracting two large complementary tails in a one-sided corridor.
+        if hi.val() <= forward.val() {
+            split = hi;
+        } else if lo.val() >= forward.val() {
+            split = lo;
+        }
+        variance = if hi.val() <= split.val() {
+            right(false) - left(false)
+        } else if lo.val() >= split.val() {
+            left(true) - right(true)
+        } else {
+            variance - left(false) - right(true)
+        };
+    }
+
+    let root_t = expiry.sqrt();
+    let standard = gauss_legendre(16);
+    let steep = std::cell::LazyCell::new(|| gauss_legendre(64));
+    for pair in quotes.windows(2) {
+        let (p, q) = (pair[0], pair[1]);
+        let dv = q.implied_vol - p.implied_vol;
+        if dv.val() == 0. && !dv.has_nonzero_derivative_lanes() {
+            continue;
+        }
+        let (lo, hi) = match corridor {
+            Some((a, b)) => (a.max_val(p.strike), b.min_val(q.strike)),
+            None => (p.strike, q.strike),
+        };
+        if hi.val() <= lo.val() {
+            continue;
+        }
+        let side = if lo.val() < split.val() { -1. } else { 1. };
+        let width = q.strike - p.strike;
+        // The transition near the forward can be much narrower than the wings.
+        let high = p.implied_vol.val().max(q.implied_vol.val());
+        let rule = if dv.val().abs() > 0.5 * high {
+            &*steep
+        } else {
+            &standard
+        };
+        let u = ((forward.val() - p.strike.val()) / width.val()).clamp(0., 1.);
+        let local = 2. * root_t.val() * (p.implied_vol.val() + u * dv.val());
+        let spread = 8. * root_t.val() * high;
+        let clip = |k: T| lo.max_val(hi.min_val(k));
+        let bounds = [
+            lo,
+            clip(forward * (-spread).exp()),
+            clip(forward * (-local).exp()),
+            clip(forward),
+            clip(forward * local.exp()),
+            clip(forward * spread.exp()),
+            hi,
+        ];
+        for panel in bounds.windows(2) {
+            let (a, b) = (panel[0], panel[1]);
+            if b.val() <= a.val() {
+                continue;
+            }
+            let change = dv * ((b - a) / width) * side;
+            for (&x, &w) in rule.nodes().iter().zip(rule.weights()) {
+                let k = a + (b - a) * (0.5 * (1. + x));
+                let vol = p.implied_vol + dv * ((k - p.strike) / width);
+                let std = vol * root_t;
+                let weight = change * vol * w;
+                if std.val() == 0. {
+                    if (forward.val() - k.val()) * side > 0. {
+                        variance += weight;
+                        gamma += weight;
+                    }
+                    continue;
+                }
+                let m = (forward / k).ln() / std;
+                variance += weight * ((m - std * 0.5) * side).norm_cdf();
+                if with_gamma {
+                    gamma += weight * ((m + std * 0.5) * side).norm_cdf();
+                }
+            }
+        }
+    }
+    (variance, gamma)
+}
+
+/// Annual variance and volatility from a linear strike smile with flat wings.
+/// Put-call parity makes the value independent of the chosen cut strike.
 pub fn replicate_variance_swap_fair_strike<T: Real>(
     spot: T,
     rate: T,
@@ -15,78 +190,8 @@ pub fn replicate_variance_swap_fair_strike<T: Real>(
     cut_strike: T,
     quotes: &[VarianceSwapStrikeQuote<T>],
 ) -> (T, T) {
-    if quotes.len() < 2 || expiry.val() <= 0.0 {
-        return (T::zero(), T::zero());
-    }
     let forward = spot * ((rate - div_yield) * expiry).exp();
-    // Changing the put/call split from the forward to `cut_strike` adds the
-    // parity integral over the interval between them.  The log-contract
-    // correction therefore enters with the opposite sign to that parity
-    // contribution.
-    let drift = T::one() - forward / cut_strike + (forward / cut_strike).ln();
-    // Refine each market interval once with a midpoint (piecewise-linear
-    // implied-vol interpolation).  This is still the prescribed trapezoidal
-    // rule, applied on a denser grid, and avoids a material bias when a quoted
-    // strike lies far from the forward.
-    let mut option_sum = T::zero();
-    let first = &quotes[0];
-    let mut prev_integrand = black_scholes_price(
-        spot,
-        first.strike,
-        first.implied_vol,
-        expiry,
-        rate,
-        div_yield,
-        first.strike.val() >= cut_strike.val(),
-    ) / (first.strike * first.strike);
-    for q in quotes.windows(2) {
-        let k0 = q[0].strike;
-        let k1 = q[1].strike;
-        let km = (k0 + k1) * 0.5;
-        let vm = (q[0].implied_vol + q[1].implied_vol) * 0.5;
-        let mid_price = black_scholes_price(
-            spot,
-            km,
-            vm,
-            expiry,
-            rate,
-            div_yield,
-            km.val() >= cut_strike.val(),
-        );
-        let next_integrand = black_scholes_price(
-            spot,
-            k1,
-            q[1].implied_vol,
-            expiry,
-            rate,
-            div_yield,
-            k1.val() >= cut_strike.val(),
-        ) / (k1 * k1);
-        option_sum +=
-            (k1 - k0) * (prev_integrand + mid_price * 2.0 / (km * km) + next_integrand) * 0.25;
-        prev_integrand = next_integrand;
-    }
-    // Analytic log-contract tails under the endpoint Black volatilities.
-    // These are the omitted (0,K0) put and (Kmax,infinity) call integrals.
-    let k0 = quotes[0].strike;
-    let kn = quotes[quotes.len() - 1].strike;
-    let sig0 = quotes[0].implied_vol;
-    let sign = expiry.sqrt();
-    let v0 = sig0 * sign;
-    let d10 = ((forward / k0).ln() + v0 * v0 * 0.5) / v0;
-    let d20 = d10 - v0;
-    let cdf_neg_d20 = (-d20).norm_cdf();
-    let cdf_neg_d10 = (-d10).norm_cdf();
-    let put_tail =
-        forward / k0 * cdf_neg_d10 - cdf_neg_d20 + v0 * ((-d20) * cdf_neg_d20 + d20.norm_pdf());
-    let signn = quotes[quotes.len() - 1].implied_vol * sign;
-    let d1n = ((forward / kn).ln() + signn * signn * 0.5) / signn;
-    let d2n = d1n - signn;
-    let cdf_d1n = d1n.norm_cdf();
-    let cdf_d2n = d2n.norm_cdf();
-    let call_tail = forward / kn * cdf_d1n - cdf_d2n - signn * (d2n * cdf_d2n + d2n.norm_pdf());
-    let variance = (drift + put_tail + call_tail + (rate * expiry).exp() * option_sum)
-        * (T::from_f64(2.0) / expiry);
+    let (variance, _) = replicate_strip(forward, expiry, cut_strike, quotes, None, false);
     (variance, variance.max_val(T::zero()).sqrt())
 }
 
@@ -103,10 +208,10 @@ pub fn variance_swap_npv<T: Real>(
 
 pub fn heston_analytical_fair_variance<T: Real>(v0: T, kappa: T, theta: T, expiry: T) -> T {
     let u = kappa * expiry;
-    if u.val().abs() < 1e-6 {
-        v0 - (v0 - theta) * u * 0.5 + (v0 - theta) * u * u / 6.0
+    if u.val().abs() <= 0.5 {
+        v0 + (theta - v0) * (u * decay_moment2(u))
     } else {
-        theta + (v0 - theta) * (T::one() - (-u).exp()) / u
+        theta + (v0 - theta) * decay_ratio(u)
     }
 }
 
@@ -126,22 +231,15 @@ pub fn heston_integrated_variance_var<T: Real>(
         return T::zero();
     }
     let u = kappa * expiry;
-    let value = if u.val().abs() < 1e-3 {
-        sigma_v
-            * sigma_v
-            * expiry
-            * ((v0 - theta)
-                * (T::from_f64(1.0 / 3.0) - u / 3.0 + u * u * 11.0 / 60.0
-                    - u * u * u * 13.0 / 180.0)
-                + theta
-                    * (T::from_f64(1.0 / 3.0) - u / 4.0 + u * u * 7.0 / 60.0 - u * u * u / 24.0))
+    // The initial variance contributes exp(-u) times the product of the
+    // decays for u and -u. Use its bounded form away from zero.
+    let initial = if u.val().abs() <= 0.5 {
+        (-u).exp() * integrated_b_product(u, -u, 1.)
     } else {
-        let ek = (-u).exp();
-        let e2 = ek * ek;
-        sigma_v * sigma_v / (kappa * kappa * kappa * expiry * expiry)
-            * ((v0 - theta) * (T::one() - u * 2.0 * ek - e2)
-                + theta * 0.5 * (u * 2.0 - 3.0 + ek * 4.0 - e2))
+        (decay_ratio(u * 2.) - (-u).exp()) * 2. / u / u
     };
+    let value =
+        sigma_v * sigma_v * expiry * ((v0 - theta) * initial + theta * integrated_decay_square(u));
     value.max_val(T::zero())
 }
 pub fn heston_volatility_swap_fair_strike<T: Real>(
@@ -176,92 +274,18 @@ pub fn replicate_corridor_variance_swap_fair_strike<T: Real>(
     upper_barrier: T,
     quotes: &[VarianceSwapStrikeQuote<T>],
 ) -> (T, T) {
-    if quotes.len() < 2 || expiry.val() <= 0.0 || lower_barrier.val() >= upper_barrier.val() {
+    if lower_barrier.val() >= upper_barrier.val() {
         return (T::zero(), T::zero());
     }
     let forward = spot * ((rate - div_yield) * expiry).exp();
-    let lo = lower_barrier.max_val(T::from_f64(1e-14));
-    let hi = upper_barrier.max_val(lo + T::from_f64(1e-14));
-    let ftilde = forward.max_val(lo).min_val(hi);
-    let kctilde = cut_strike.max_val(lo).min_val(hi);
-    let drift = ftilde * (T::one() / ftilde - T::one() / kctilde) - (kctilde / ftilde).ln();
-    let mut integral = T::zero();
-    let mut tail_integral = T::zero();
-    let vol_at = |k: T, k0: T, k1: T, v0: T, v1: T| {
-        let w = ((k - k0) / (k1 - k0)).max_val(T::zero()).min_val(T::one());
-        v0 + (v1 - v0) * w
-    };
-    let integrand = |k: T, vol: T, is_call: bool| {
-        black_scholes_price(spot, k, vol, expiry, rate, div_yield, is_call) / (k * k)
-    };
-    for q in quotes.windows(2) {
-        let k0 = q[0].strike;
-        let k1 = q[1].strike;
-        let a = k0.max_val(lo);
-        let b = k1.min_val(hi);
-        if b.val() <= a.val() {
-            continue;
-        }
-        let mut cuts = [a, b, kctilde];
-        let mut cut_len = 2;
-        if cut_strike.val() > a.val() && cut_strike.val() < b.val() {
-            cut_len = 3;
-        }
-        cuts[..cut_len].sort_by(|x, y| x.val().total_cmp(&y.val()));
-        let mut x0 = cuts[0];
-        let mut integrand_x0 = {
-            let v0 = vol_at(x0, k0, k1, q[0].implied_vol, q[1].implied_vol);
-            integrand(x0, v0, x0.val() >= kctilde.val())
-        };
-        for ab in cuts[..cut_len].windows(2) {
-            let x1 = ab[1];
-            let xm = (x0 + x1) * 0.5;
-            let vm = vol_at(xm, k0, k1, q[0].implied_vol, q[1].implied_vol);
-            let v1 = vol_at(x1, k0, k1, q[0].implied_vol, q[1].implied_vol);
-            let integrand_xm = integrand(xm, vm, xm.val() >= kctilde.val());
-            let integrand_x1 = integrand(x1, v1, x1.val() >= kctilde.val());
-            integral += (x1 - x0) * (integrand_x0 + integrand_xm * 2.0 + integrand_x1) * 0.25;
-            x0 = x1;
-            integrand_x0 = integrand_x1;
-        }
-    }
-    let sign = expiry.sqrt();
-    let put_tail = |k: T, vol: T| {
-        let vv = vol * sign;
-        if vv.val() <= 1e-14 {
-            return T::zero();
-        }
-        let d1 = ((forward / k).ln() + vv * vv * 0.5) / vv;
-        let d2 = d1 - vv;
-        forward / k * (-d1).norm_cdf() - (-d2).norm_cdf()
-            + vv * ((-d2) * (-d2).norm_cdf() + d2.norm_pdf())
-    };
-    let call_tail = |k: T, vol: T| {
-        let vv = vol * sign;
-        if vv.val() <= 1e-14 {
-            return T::zero();
-        }
-        let d1 = ((forward / k).ln() + vv * vv * 0.5) / vv;
-        let d2 = d1 - vv;
-        forward / k * d1.norm_cdf() - d2.norm_cdf() - vv * (d2 * d2.norm_cdf() + d2.norm_pdf())
-    };
-    if lo.val() < quotes[0].strike.val() {
-        let end = quotes[0].strike.min_val(hi);
-        if end.val() > lo.val() {
-            tail_integral +=
-                put_tail(end, quotes[0].implied_vol) - put_tail(lo, quotes[0].implied_vol);
-        }
-    }
-    let kn = quotes[quotes.len() - 1].strike;
-    if hi.val() > kn.val() {
-        let begin = kn.max_val(lo);
-        if hi.val() > begin.val() {
-            tail_integral += call_tail(begin, quotes[quotes.len() - 1].implied_vol)
-                - call_tail(hi, quotes[quotes.len() - 1].implied_vol);
-        }
-    }
-    let variance =
-        (drift + tail_integral + (rate * expiry).exp() * integral) * (T::from_f64(2.0) / expiry);
+    let (variance, _) = replicate_strip(
+        forward,
+        expiry,
+        cut_strike,
+        quotes,
+        Some((lower_barrier, upper_barrier)),
+        false,
+    );
     (variance, variance.max_val(T::zero()).sqrt())
 }
 
@@ -291,182 +315,37 @@ pub struct GammaSwapAndVarOptionReport<T: Real> {
 pub fn price_gamma_swap_and_variance_option<T: Real>(
     spec: &GammaSwapAndVarOptionSpec<T>,
 ) -> GammaSwapAndVarOptionReport<T> {
-    let (fair_var, _) = replicate_variance_swap_fair_strike(
-        spec.spot,
-        spec.rate,
-        spec.div_yield,
+    let forward = spec.spot * ((spec.rate - spec.div_yield) * spec.expiry).exp();
+    let (fair_var, gamma) = replicate_strip(
+        forward,
         spec.expiry,
         spec.cut_strike,
         &spec.quotes,
+        None,
+        true,
     );
-    let t = spec.expiry.max_val(T::from_f64(1e-8));
-    let exp_rt = (spec.rate * t).exp();
-    let forward = spec.spot * ((spec.rate - spec.div_yield) * t).exp();
-    let inv_f = T::one() / forward;
-    // Neuberger (1994) / Carr-Lee (2010): Gamma Swap weights OTM options by 1 / (K * F) with analytic lognormal tails
-    let mut gamma_strip = T::zero();
-    let mut gamma_strip_flat0 = T::zero();
-    let mut vs_strip_flat0 = T::zero();
-    if spec.quotes.len() >= 2 {
-        let v_ref = spec.quotes[spec.quotes.len() / 2].implied_vol;
-        let first = &spec.quotes[0];
-        let mut p0 = black_scholes_price(
-            spec.spot,
-            first.strike,
-            first.implied_vol,
-            t,
-            spec.rate,
-            spec.div_yield,
-            first.strike.val() >= spec.cut_strike.val(),
-        );
-        let mut p0_f = black_scholes_price(
-            spec.spot,
-            first.strike,
-            v_ref,
-            t,
-            spec.rate,
-            spec.div_yield,
-            first.strike.val() >= spec.cut_strike.val(),
-        );
-        for w in spec.quotes.windows(2) {
-            let k0 = w[0].strike;
-            let k1 = w[1].strike;
-            let km = (k0 + k1) * 0.5;
-            let vm = (w[0].implied_vol + w[1].implied_vol) * 0.5;
-            let pm = black_scholes_price(
-                spec.spot,
-                km,
-                vm,
-                t,
-                spec.rate,
-                spec.div_yield,
-                km.val() >= spec.cut_strike.val(),
-            );
-            let p1 = black_scholes_price(
-                spec.spot,
-                k1,
-                w[1].implied_vol,
-                t,
-                spec.rate,
-                spec.div_yield,
-                k1.val() >= spec.cut_strike.val(),
-            );
-            gamma_strip +=
-                (k1 - k0) * (p0 / k0 * inv_f + pm * 2.0 / km * inv_f + p1 / k1 * inv_f) * 0.25;
-
-            let pm_f = black_scholes_price(
-                spec.spot,
-                km,
-                v_ref,
-                t,
-                spec.rate,
-                spec.div_yield,
-                km.val() >= spec.cut_strike.val(),
-            );
-            let p1_f = black_scholes_price(
-                spec.spot,
-                k1,
-                v_ref,
-                t,
-                spec.rate,
-                spec.div_yield,
-                k1.val() >= spec.cut_strike.val(),
-            );
-            vs_strip_flat0 +=
-                (k1 - k0) * (p0_f / (k0 * k0) + pm_f * 2.0 / (km * km) + p1_f / (k1 * k1)) * 0.25;
-            gamma_strip_flat0 += (k1 - k0)
-                * (p0_f / k0 * inv_f + pm_f * 2.0 / km * inv_f + p1_f / k1 * inv_f)
-                * 0.25;
-            p0 = p1;
-            p0_f = p1_f;
-        }
-    }
-    let gs_drift = T::one() - spec.cut_strike / forward + (spec.cut_strike / forward).ln();
-    let (gs_put_tail, gs_call_tail, quad_bias_corr) = if spec.quotes.len() >= 2 {
-        let k0 = spec.quotes[0].strike;
-        let kn = spec.quotes[spec.quotes.len() - 1].strike;
-        let ln_f_k0 = (forward / k0).ln();
-        let ln_f_kn = (forward / kn).ln();
-        let sqrt_t = t.sqrt();
-        let v0 = (spec.quotes[0].implied_vol * sqrt_t).max_val(T::from_f64(1e-12));
-        let d10 = (ln_f_k0 + v0 * v0 * 0.5) / v0;
-        let d20 = d10 - v0;
-        let cdf_neg_d20 = (-d20).norm_cdf();
-        let cdf_neg_d10 = (-d10).norm_cdf();
-        let pt =
-            k0 * inv_f * cdf_neg_d20 - cdf_neg_d10 - v0 * (d10.norm_pdf() + (-d10) * cdf_neg_d10);
-
-        let vn =
-            (spec.quotes[spec.quotes.len() - 1].implied_vol * sqrt_t).max_val(T::from_f64(1e-12));
-        let d1n = (ln_f_kn + vn * vn * 0.5) / vn;
-        let d2n = d1n - vn;
-        let cdf_d2n = d2n.norm_cdf();
-        let cdf_d1n = d1n.norm_cdf();
-        let ct = kn * inv_f * cdf_d2n - cdf_d1n + vn * (d1n.norm_pdf() + d1n * cdf_d1n);
-
-        let v_ref = spec.quotes[spec.quotes.len() / 2].implied_vol;
-        let vr = (v_ref * sqrt_t).max_val(T::from_f64(1e-12));
-        let d10_r = (ln_f_k0 + vr * vr * 0.5) / vr;
-        let d20_r = d10_r - vr;
-        let neg_d20_r_cdf = (-d20_r).norm_cdf();
-        let neg_d10_r_cdf = (-d10_r).norm_cdf();
-        let d10_r_pdf = d10_r.norm_pdf();
-        let d20_r_pdf = d20_r.norm_pdf();
-        let pt_r = k0 * inv_f * neg_d20_r_cdf
-            - neg_d10_r_cdf
-            - vr * (d10_r_pdf + (-d10_r) * neg_d10_r_cdf);
-        let vs_pt_r = forward / k0 * neg_d10_r_cdf - neg_d20_r_cdf
-            + vr * ((-d20_r) * neg_d20_r_cdf + d20_r_pdf);
-
-        let d1n_r = (ln_f_kn + vr * vr * 0.5) / vr;
-        let d2n_r = d1n_r - vr;
-        let d1n_r_cdf = d1n_r.norm_cdf();
-        let d2n_r_cdf = d2n_r.norm_cdf();
-        let d1n_r_pdf = d1n_r.norm_pdf();
-        let d2n_r_pdf = d2n_r.norm_pdf();
-        let ct_r = kn * inv_f * d2n_r_cdf - d1n_r_cdf + vr * (d1n_r_pdf + d1n_r * d1n_r_cdf);
-        let vs_ct_r = forward / kn * d1n_r_cdf - d2n_r_cdf - vr * (d2n_r * d2n_r_cdf + d2n_r_pdf);
-
-        let vs_drift = T::one() - forward / spec.cut_strike + (forward / spec.cut_strike).ln();
-        let flat_gs =
-            (gs_drift + pt_r + ct_r + exp_rt * gamma_strip_flat0) * (T::from_f64(2.0) / t);
-        let flat_vs =
-            (vs_drift + vs_pt_r + vs_ct_r + exp_rt * vs_strip_flat0) * (T::from_f64(2.0) / t);
-        (pt, ct, flat_vs - flat_gs)
-    } else {
-        (T::zero(), T::zero(), T::zero())
-    };
-    let fair_gamma = ((gs_drift + gs_put_tail + gs_call_tail + exp_rt * gamma_strip)
-        * (T::from_f64(2.0) / t)
-        + quad_bias_corr)
-        .max_val(T::zero());
+    let fair_gamma = gamma.max_val(T::zero());
     let skew_spread = fair_var - fair_gamma;
-
-    let mean_rv =
-        heston_analytical_fair_variance(spec.heston.v0, spec.heston.kappa, spec.heston.theta, t)
-            .max_val(T::from_f64(1e-12));
-    let var_rv = heston_integrated_variance_var(
-        spec.heston.v0,
-        spec.heston.kappa,
-        spec.heston.theta,
-        spec.heston.sigma_v,
-        t,
-    )
-    .max_val(T::from_f64(1e-16));
-    let std_rv = var_rv.sqrt();
-    let sigma_ln = (T::one() + var_rv / (mean_rv * mean_rv))
-        .max_val(T::from_f64(1.0 + 1e-12))
-        .ln()
-        .sqrt();
-    let kv = spec.variance_strike.max_val(T::from_f64(1e-10));
-    let d1 = ((mean_rv / kv).ln() + sigma_ln * sigma_ln * 0.5) / sigma_ln;
-    let d2 = d1 - sigma_ln;
-    let df = (-spec.rate * t).exp();
-    let var_opt = if spec.is_variance_call {
-        df * (mean_rv * d1.norm_cdf() - kv * d2.norm_cdf())
+    let t = spec.expiry.max_val(T::zero());
+    let h = spec.heston;
+    let mean_rv = heston_analytical_fair_variance(h.v0, h.kappa, h.theta, t);
+    // Factor out vol of variance to retain its ATM right derivative at zero.
+    let unit_var = heston_integrated_variance_var(h.v0, h.kappa, h.theta, T::one(), t);
+    let std_rv = h.sigma_v.abs() * unit_var.sqrt();
+    let sigma_ln = if mean_rv.val() == 0. {
+        T::zero()
     } else {
-        df * (kv * (-d2).norm_cdf() - mean_rv * (-d1).norm_cdf())
+        let cv = std_rv / mean_rv;
+        cv * log_ratio(cv * cv).sqrt()
     };
+    let var_opt = black76_price(
+        mean_rv,
+        spec.variance_strike,
+        sigma_ln,
+        T::one(),
+        (-spec.rate * t).exp(),
+        spec.is_variance_call,
+    );
 
     GammaSwapAndVarOptionReport {
         fair_variance_strike: fair_var,

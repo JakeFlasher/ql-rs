@@ -905,13 +905,25 @@ fn stratified_mixture_validates_plans_independence_and_deterministic_paths() {
         ),
         Err(EquityPathError::Sampling)
     );
-    assert_eq!(
+    for (a, b) in [(42, 42), (42, (1 << 32) + 42), (0, 5489)] {
+        assert_eq!(Mt19937UniformRng::new(a), Mt19937UniformRng::new(b));
+        assert_eq!(
+            DatedGaussianMixture::estimate_stratified(
+                &m,
+                &[(p_mt(4, a, true), &[0.]), (p_mt(4, b, false), &[1.])],
+                |_| -> Result<_, EquityPathError> { panic!("sampled a duplicate MT stream") },
+            ),
+            Err(EquityPathError::Sampling)
+        );
+    }
+    // Only the literal zero selects the MT default. A nonzero seed may mask to word zero.
+    assert!(
         DatedGaussianMixture::estimate_stratified(
             &m,
-            &[(p_mt(4, 42, true), &[0.]), (p_mt(4, 42, true), &[1.])],
+            &[(p_mt(4, 0, true), &[0.]), (p_mt(4, 1 << 32, true), &[1.])],
             zero_cash,
-        ),
-        Err(EquityPathError::Sampling)
+        )
+        .is_ok()
     );
     // Scramble seed 0 aliases 1 via s.max(1).
     assert_eq!(
@@ -1005,6 +1017,59 @@ fn stratified_mixture_validates_plans_independence_and_deterministic_paths() {
             independent_samples: None,
         }
     );
+}
+
+#[test]
+fn stratified_qmc_stream_checks_match_the_generated_normals() {
+    let net = |family, ordering, scramble_seed, qmc_skip| EquityPathSampling {
+        paths: 8,
+        driver: MultiAssetPathDriver::BurleyBridge {
+            family,
+            ordering,
+            direction_seed: 3,
+            scramble_seed,
+        },
+        seed: 0,
+        qmc_skip,
+    };
+    let check = |m: &DatedLognormalPath, a, b, identical| {
+        let draws = |cfg: EquityPathSampling| {
+            let mut out = Vec::new();
+            m.estimate_with_normals(cfg, |_, z| {
+                out.extend_from_slice(z);
+                Ok::<_, EquityPathError>([0.])
+            })
+            .unwrap();
+            out
+        };
+        assert_eq!(draws(a) == draws(b), identical);
+        let h = vec![0.; m.normal_count()];
+        let mut calls = 0;
+        let result =
+            DatedGaussianMixture::estimate_stratified(m, &[(a.into(), &h), (b.into(), &h)], |_| {
+                calls += 1;
+                Ok::<_, EquityPathError>(1.)
+            });
+        if identical {
+            assert_eq!(result, Err(EquityPathError::Sampling));
+            assert_eq!(calls, 0);
+        } else {
+            assert_eq!(result.unwrap().paths, a.paths + b.paths);
+            assert_eq!(calls, a.paths + b.paths);
+        }
+    };
+    use BridgeOrdering::{Diagonal, Factors, Steps};
+    use SobolFamily::{JoeKuoD6, SobolLevitan, SobolLevitanLemieux};
+    let a = net(SobolLevitan, Steps, 0, 0);
+    let one = model(&[1.], 0., 1, false);
+    check(&one, a, net(JoeKuoD6, Factors, 1, 0), true);
+    check(&one, a, net(SobolLevitan, Steps, 5489, 0), false);
+    check(&one, a, net(SobolLevitan, Steps, 1, 8), false);
+    let two = model(&[1., 1.], 0., 2, false);
+    check(&two, a, net(SobolLevitanLemieux, Steps, 1, 0), true);
+    check(&two, a, net(SobolLevitan, Diagonal, 1, 0), true);
+    check(&two, a, net(SobolLevitan, Factors, 1, 0), false);
+    check(&two, a, net(JoeKuoD6, Steps, 1, 0), false);
 }
 
 #[test]

@@ -83,6 +83,7 @@ pub(crate) fn validate_delivery_policy(
 
 /// Elect on the post-action side. Fractional shares settle as residual
 /// principal cash at the election strike; position rounding is done only here.
+/// For a past election, use the frozen claim with [`price_resolved_conversion_delivery`].
 pub fn resolve_conversion_delivery(
     contract: &ResolvedConvertibleBond,
     election_date: Date,
@@ -90,6 +91,9 @@ pub fn resolve_conversion_delivery(
     election_spot: f64,
     policy: &ConversionDeliveryPolicy,
 ) -> Result<ResolvedConversionDelivery, CbPricingError> {
+    if election_date < contract.valuation_date {
+        return Err(invalid("a past election requires its frozen delivery"));
+    }
     resolve_delivery_election(
         contract,
         election_date,

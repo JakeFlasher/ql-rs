@@ -698,14 +698,14 @@ pub(crate) fn coalesce_dividends(
         if amt == 0.0 || td < -tol || td > expiry + tol {
             continue;
         }
-        let t_clamped = td.clamp(0.0, expiry);
+        let t_clamped = if td <= 0. { 0. } else { td.min(expiry) };
         filtered.push((t_clamped, amt));
     }
     filtered.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut merged: Vec<(f64, f64)> = Vec::with_capacity(filtered.len());
     for (t, amt) in filtered {
         if let Some(last) = merged.last_mut()
-            && (last.0 - t).abs() <= tol
+            && last.0 == t
         {
             last.1 += amt;
             if !last.1.is_finite() {
@@ -716,17 +716,6 @@ pub(crate) fn coalesce_dividends(
         merged.push((t, amt));
     }
     Ok(merged)
-}
-
-// Mandatory times can be merged with a nearly coincident mesh knot. Select one
-// rollback date per event so neither a nearby step nor a damping half-step repeats it.
-pub(crate) fn event_time(t: f64, expiry: f64, steps: &[(f64, f64, bool)]) -> f64 {
-    let i = steps.partition_point(|&(_, end, _)| end > t);
-    let hi = if i == 0 { expiry } else { steps[i - 1].1 };
-    match steps.get(i) {
-        Some(&(_, lo, _)) if t - lo < hi - t => lo,
-        _ => hi,
-    }
 }
 
 pub(crate) fn effective_damping(scheme: Fd1dScheme, steps: usize) -> usize {
@@ -741,14 +730,10 @@ pub(crate) fn dividend_steps(
     nt: usize,
     damping: usize,
     mut mandatory: Vec<f64>,
-    dividends: &mut [(f64, f64)],
+    dividends: &[(f64, f64)],
 ) -> Vec<(f64, f64, bool)> {
     mandatory.extend(dividends.iter().map(|&(t, _)| t));
-    let steps = build_aligned_time_steps(expiry, nt, &mandatory, damping);
-    for (t, _) in dividends {
-        *t = event_time(*t, expiry, &steps);
-    }
-    steps
+    build_aligned_time_steps(expiry, nt, &mandatory, damping)
 }
 
 pub(crate) fn dividend_at(dividends: &[(f64, f64)], t: f64) -> Option<f64> {
@@ -1036,11 +1021,9 @@ fn is_exercise_active_at(
     t: f64,
     expiry: f64,
 ) -> bool {
-    let tol = 1e-10 * expiry.max(1.0);
     match exercise {
-        FdExerciseStyle::European => false,
-        FdExerciseStyle::American => t + tol >= american_start && t <= expiry + tol,
-        FdExerciseStyle::Bermudan(dates) => dates.iter().any(|&d| (d - t).abs() <= tol),
+        FdExerciseStyle::American => t >= american_start && t <= expiry,
+        _ => exercise.is_active(t),
     }
 }
 
@@ -1107,7 +1090,7 @@ impl FdBlackScholesBarrierEngine {
         process: &FdBsProcessSpec,
         exercise: &FdExerciseStyle,
         american_start: f64,
-        dividends: &mut [(f64, f64)],
+        dividends: &[(f64, f64)],
     ) -> Vec<(f64, f64, bool)> {
         let mut mandatory = process.curve_knots.clone();
         match exercise {
@@ -1150,7 +1133,7 @@ impl FdBlackScholesBarrierEngine {
         }
         validate_bs_grid(self.nt, self.nx)?;
         validate_exercise(exercise)?;
-        let mut divs = coalesce_dividends(cash_dividends, expiry)?;
+        let divs = coalesce_dividends(cash_dividends, expiry)?;
         if expiry == 0.0 {
             let ex_spot = divs
                 .iter()
@@ -1187,13 +1170,7 @@ impl FdBlackScholesBarrierEngine {
             1,
         );
 
-        let steps = self.time_steps(
-            expiry,
-            process,
-            exercise,
-            american_exercise_start,
-            &mut divs,
-        );
+        let steps = self.time_steps(expiry, process, exercise, american_exercise_start, &divs);
         // Apply maturity dividend jump if one occurs right at t = expiry.
         if let Some(amt) = dividend_at(&divs, expiry) {
             apply_dividend(&s_nodes, &mut u, amt);
@@ -1534,7 +1511,7 @@ impl FdBlackScholesBarrierEngine {
         expiry: f64,
         exercise: &FdExerciseStyle,
         american_start: f64,
-        mut divs: Vec<(f64, f64)>,
+        divs: Vec<(f64, f64)>,
         process: &FdBsProcessSpec,
     ) -> Result<FdValuation, PdeError> {
         let grid = build_bs_mesher(
@@ -1614,7 +1591,7 @@ impl FdBlackScholesBarrierEngine {
             u[nx - 1] = ko_boundary_at(bhi, expiry);
         }
 
-        let steps = self.time_steps(expiry, process, exercise, american_start, &mut divs);
+        let steps = self.time_steps(expiry, process, exercise, american_start, &divs);
         if let Some(amt) = dividend_at(&divs, expiry) {
             apply_ko_div_jump(expiry, expiry, amt, &mut u);
         }
@@ -1700,11 +1677,11 @@ impl FdBlackScholesBarrierEngine {
         expiry: f64,
         exercise: &FdExerciseStyle,
         american_start: f64,
-        mut divs: Vec<(f64, f64)>,
+        divs: Vec<(f64, f64)>,
         process: &FdBsProcessSpec,
     ) -> Result<FdValuation, PdeError> {
         // Shared time steps across Pass 1 (active vanilla) and Pass 2 (inactive knock-in).
-        let steps = self.time_steps(expiry, process, exercise, american_start, &mut divs);
+        let steps = self.time_steps(expiry, process, exercise, american_start, &divs);
 
         // Pass 1: Active dividend-adjusted vanilla option on widened mesher covering
         // both barriers and post-dividend shifted spots `barrier_lo - D`.
@@ -2141,7 +2118,7 @@ impl FdBlackScholesRebateEngine {
     ) -> Result<FdValuation, PdeError> {
         validate_rebate(spot, strike, barrier_lo, barrier_hi, rebate, expiry)?;
         validate_bs_grid(self.nt, self.nx)?;
-        let mut divs = coalesce_dividends(cash_dividends, expiry)?;
+        let divs = coalesce_dividends(cash_dividends, expiry)?;
         let df_t = process.discount_r(expiry);
         let (hit_val_at, survival_payoff) = self.mode.payoffs(rebate, rebate_timing, |t| {
             df_t / process.discount_r(t).max(1e-300)
@@ -2183,7 +2160,7 @@ impl FdBlackScholesRebateEngine {
             self.nt,
             effective_damping(self.scheme, self.damping_steps),
             process.curve_knots.clone(),
-            &mut divs,
+            &divs,
         );
 
         if let Some(amt) = dividend_at(&divs, expiry) {
@@ -2461,7 +2438,7 @@ fn solve_heston_2d_core(
     bc_hi_fn: Option<&dyn Fn(f64) -> f64>,
     terminal: HestonTerminalPayoff,
     expiry: f64,
-    mut divs: Vec<(f64, f64)>,
+    divs: Vec<(f64, f64)>,
     model: &FdHestonModelSpec,
     nt: usize,
     nx_req: usize,
@@ -2554,7 +2531,7 @@ fn solve_heston_2d_core(
         u[(nx - 1) * nv..].fill(bhi(expiry));
     }
 
-    let steps = dividend_steps(expiry, nt, damping_steps, Vec::new(), &mut divs);
+    let steps = dividend_steps(expiry, nt, damping_steps, Vec::new(), &divs);
     let apply_div_2d = |t_div: f64, t_bc: f64, state: &mut [f64]| {
         if let Some(amt) = dividend_at(&divs, t_div) {
             apply_dividend(&s_nodes, state, amt);

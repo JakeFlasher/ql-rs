@@ -3,9 +3,12 @@
 //! European & Early-Exercise), paired with `FdBlackScholesAsianEngine` for early-exercise
 //! fixed-strike arithmetic Asians.
 
-use crate::fd_models_ext::{Fd1dScheme, FdExerciseStyle, lagrange_1d_jet};
+use crate::fd_models_ext::{
+    Fd1dScheme, FdExerciseStyle, black_log_operator, build_aligned_time_steps, lagrange_1d_jet,
+    validate_exercise,
+};
 use crate::fokker_planck_and_slv::{TrBdf2Stepper, TridiagOp1D};
-use crate::{PdeError, SinhGrid1D};
+use crate::{PdeError, SinhGrid1D, checked_grid_size};
 
 /// Averaging schedule for arithmetic Asian options (continuous window or discrete fixings,
 /// supporting both newly started and seasoned in-progress averages).
@@ -116,6 +119,20 @@ struct ParsedMeasure {
 }
 
 impl ParsedMeasure {
+    fn time_steps(
+        &self,
+        spec: &VecerAsianSpec,
+        nt: usize,
+        damping_steps: usize,
+    ) -> Vec<(f64, f64, bool)> {
+        let mut knots: Vec<_> = self.discrete_future.iter().map(|&(t, _)| t).collect();
+        if let Some((start, end, _)) = self.continuous_future {
+            knots.extend([start, end]);
+        }
+        knots.extend_from_slice(spec.exercise.bermudan_dates());
+        build_aligned_time_steps(spec.expiry, nt, &knots, damping_steps)
+    }
+
     fn from_spec(spec: &VecerAsianSpec) -> Result<Self, PdeError> {
         match &spec.averaging {
             AsianAveragingSchedule::Continuous {
@@ -185,7 +202,9 @@ impl ParsedMeasure {
                         "running_accumulator > 0 requires past_fixings > 0",
                     ));
                 }
-                let total_n = past_fixings + fixing_times.len();
+                let total_n = past_fixings
+                    .checked_add(fixing_times.len())
+                    .ok_or(PdeError::InvalidParameters("Asian fixing count overflow"))?;
                 if total_n == 0 {
                     return Err(PdeError::InvalidParameters(
                         "discrete Asian requires at least one fixing",
@@ -206,29 +225,25 @@ impl ParsedMeasure {
                 let mut fut = Vec::with_capacity(fixing_times.len());
                 for &tk in fixing_times {
                     let t_clamped = tk.clamp(0.0, spec.expiry);
-                    if t_clamped <= 1e-14 {
+                    if t_clamped == 0. {
                         w_zero += w_each;
                     } else {
                         fut.push((t_clamped, w_each));
                     }
                 }
                 fut.sort_by(|a, b| a.0.total_cmp(&b.0));
-                // Merge duplicate timestamps if any.
-                let mut merged: Vec<(f64, f64)> = Vec::with_capacity(fut.len());
-                for (t, w) in fut {
-                    if let Some(last) = merged.last_mut()
-                        && (t - last.0).abs() <= 1e-13
-                    {
-                        last.1 += w;
-                        continue;
+                fut.dedup_by(|(t, w), (previous, weight)| {
+                    if t != previous {
+                        return false;
                     }
-                    merged.push((t, w));
-                }
+                    *weight += *w;
+                    true
+                });
                 Ok(Self {
                     a_past,
                     w_past,
                     w_zero,
-                    discrete_future: merged,
+                    discrete_future: fut,
                     continuous_future: None,
                 })
             }
@@ -239,17 +254,6 @@ impl ParsedMeasure {
     /// for $t \in [0, T]$. Note that for discrete fixings $\alpha(t)$ is right-continuous
     /// (`include_at_t = false` evaluates $\alpha(t^+)$; `include_at_t = true` evaluates $\alpha(t^-)$).
     fn alpha(&self, t: f64, expiry: f64, rate: f64, div: f64, include_at_t: bool) -> f64 {
-        if t >= expiry {
-            return if include_at_t {
-                self.discrete_future
-                    .iter()
-                    .filter(|&&(tk, _)| (tk - expiry).abs() <= 1e-13)
-                    .map(|&(_, wk)| wk)
-                    .sum()
-            } else {
-                0.0
-            };
-        }
         let mut sum = 0.0;
         if let Some((t_a, t_b, dens)) = self.continuous_future
             && t < t_b
@@ -263,12 +267,7 @@ impl ParsedMeasure {
             sum += dens * pref * len * exprel_f64(carry * len);
         }
         for &(tk, wk) in &self.discrete_future {
-            let take = if include_at_t {
-                tk >= t - 1e-13
-            } else {
-                tk > t + 1e-13
-            };
-            if take {
+            if tk > t || (include_at_t && tk == t) {
                 sum += wk * (-div * (tk - t) - rate * (expiry - tk)).exp();
             }
         }
@@ -284,7 +283,7 @@ impl ParsedMeasure {
             w += dens * (t.min(t_b) - t_a);
         }
         for &(tk, wk) in &self.discrete_future {
-            if tk <= t + 1e-13 {
+            if tk <= t {
                 w += wk;
             }
         }
@@ -331,13 +330,8 @@ pub fn price_vecer_asian(spec: &VecerAsianSpec) -> Result<VecerAsianResult, PdeE
     if spec.nz < 21 || spec.nt < 4 {
         return Err(PdeError::InvalidGrid);
     }
-    if let FdExerciseStyle::Bermudan(dates) = &spec.exercise
-        && dates.iter().any(|d| !d.is_finite() || *d < 0.0)
-    {
-        return Err(PdeError::InvalidParameters(
-            "invalid Bermudan exercise dates",
-        ));
-    }
+    checked_grid_size(spec.nt, spec.nz, 1)?;
+    validate_exercise(&spec.exercise)?;
 
     let measure = ParsedMeasure::from_spec(spec)?;
     let expected_avg = measure.expected_average(spec.spot, spec.expiry, spec.rate, spec.div);
@@ -376,13 +370,18 @@ pub fn price_vecer_asian(spec: &VecerAsianSpec) -> Result<VecerAsianResult, PdeE
         && !matches!(spec.exercise, FdExerciseStyle::European)
         && strike > 0.0
     {
-        return price_early_exercise_fixed_strike_2d(spec, &measure, expected_avg);
+        return price_early_exercise_fixed_strike_2d(spec, measure, expected_avg);
     }
 
     // -------------------------------------------------------------------------
     // Exact 1-Dimensional Večer (2001, 2002) PDE in Z_t = X_t / S_t:
     //   -du/dt = div * Z * u_Z + 0.5 * sigma^2 * (Z - alpha(t))^2 * u_ZZ - div * u
     // -------------------------------------------------------------------------
+    let damp = match spec.scheme {
+        Fd1dScheme::TrBdf2 => 0,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps } => rannacher_steps.max(1),
+    };
+    let steps = measure.time_steps(spec, spec.nt, damp);
     let df_r = (-spec.rate * spec.expiry).exp();
     let alpha0 = measure.alpha(0.0, spec.expiry, spec.rate, spec.div, false);
     let alpha_tilde0 = alpha0 + df_r * measure.w_zero;
@@ -479,44 +478,11 @@ pub fn price_vecer_asian(spec: &VecerAsianSpec) -> Result<VecerAsianResult, PdeE
         }
     }
 
-    // Mandatory time-grid knots: all discrete fixing dates, continuous window endpoints, and Bermudan dates!
-    let mut knots = Vec::new();
-    for &(tk, _) in &measure.discrete_future {
-        if tk > 0.0 && tk < spec.expiry {
-            knots.push(tk);
-        }
-    }
-    if let Some((t_a, t_b, _)) = measure.continuous_future {
-        if t_a > 0.0 && t_a < spec.expiry {
-            knots.push(t_a);
-        }
-        if t_b > 0.0 && t_b < spec.expiry {
-            knots.push(t_b);
-        }
-    }
-    if let FdExerciseStyle::Bermudan(dates) = &spec.exercise {
-        for &d in dates {
-            if d > 0.0 && d < spec.expiry {
-                knots.push(d);
-            }
-        }
-    }
-
-    // TR-BDF2 is L-stable 2nd-order so needs zero first-order Backward Euler damping steps.
-    let damp = match spec.scheme {
-        Fd1dScheme::TrBdf2 => 0,
-        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps } => rannacher_steps.max(1),
-    };
-    let steps = build_vecer_steps(spec.expiry, spec.nt, &knots, damp);
-
     let dz_lo = z_nodes[1] - z_nodes[0];
     let dz_hi = z_nodes[nz - 1] - z_nodes[nz - 2];
     let half_sig2 = 0.5 * spec.sigma * spec.sigma;
 
-    // On each sub-interval (t_to, t_from) strictly between knots, alpha(t) is C^infty smooth!
-    // Use include_at_t = false inside (t_to, t_from) because for t in (t_to, t_from),
-    // any discrete fixing at t_from has t_from > t (so IS included when t < t_from), whereas at
-    // the right endpoint t = t_from^- (approaching t_from from below!) t_from IS still in (t, T]!
+    // Inside a backward step, include a fixing at t_from and exclude one at t_to.
     let build_vecer_op = |t_phys: f64, include_at_right_knot: bool, op: &mut TridiagOp1D<f64>| {
         let alpha_t = measure.alpha(
             t_phys,
@@ -566,61 +532,38 @@ pub fn price_vecer_asian(spec: &VecerAsianSpec) -> Result<VecerAsianResult, PdeE
         } else {
             match spec.scheme {
                 Fd1dScheme::TrBdf2 => {
-                    // Backward step tau: 0 -> h maps to physical time t(tau) = t_from - tau on (t_to, t_from),
-                    // where fixings strictly inside (t_to, T] are active (excluding t_to itself).
                     trbdf2.step_1d_with(&mut u, 0.0, h, |tau_sub, op_sub| {
                         let t_eval = (t_from - tau_sub).clamp(t_to, t_from);
-                        if (t_eval - t_from).abs() <= 1e-14 {
-                            // Limit as t -> t_from^-: probe inside (t_to, t_from) at t_from - 1e-12*h
-                            build_vecer_op(t_from - 1e-9 * h, false, op_sub);
-                        } else if (t_eval - t_to).abs() <= 1e-14 {
-                            // Limit as t -> t_to^+: probe inside (t_to, t_from) at t_to + 1e-12*h
-                            build_vecer_op(t_to + 1e-9 * h, false, op_sub);
-                        } else {
-                            build_vecer_op(t_eval, false, op_sub);
-                        }
+                        build_vecer_op(t_eval, tau_sub == 0.0, op_sub);
                     })?;
                 }
                 Fd1dScheme::CrankNicolsonRannacher { .. } => {
-                    build_vecer_op(t_from - 1e-9 * h, false, &mut op);
+                    build_vecer_op(t_from, true, &mut op);
                     op.apply_into(&u, &mut lu);
                     for i in 0..nz {
                         rhs[i] = u[i] + 0.5 * h * lu[i];
                     }
-                    build_vecer_op(t_to + 1e-9 * h, false, &mut op);
+                    build_vecer_op(t_to, false, &mut op);
                     op.solve_implicit(&rhs, 0.5 * h, false, &mut next_u, &mut c_scratch);
                     std::mem::swap(&mut u, &mut next_u);
                 }
             }
         }
 
-        // Exact 1D early-exercise obstacle for AverageStrike Asian options!
-        // Recall at time t_to, accumulated average A_{t_to} = S_{t_to} * exp(r*(T - t_to)) * (Z - alpha(t_to^+)),
-        // so running average A_bar = A_{t_to} / W_{t_to}, and (S - kappa * A_bar)^+ / S = (1 - kappa * A_bar / S)^+!
-        if let AsianStrikeType::AverageStrike { strike_gearing } = spec.strike_type {
-            let ex_active = match &spec.exercise {
-                FdExerciseStyle::European => false,
-                FdExerciseStyle::American => true,
-                FdExerciseStyle::Bermudan(dates) => dates
-                    .iter()
-                    .any(|&d| (d - t_to).abs() <= 1e-10 * spec.expiry.max(1.0)),
-            };
-            if ex_active {
-                let w_t = measure.elapsed_weight(t_to);
-                if w_t > 1e-12 {
-                    let alpha_plus = measure.alpha(t_to, spec.expiry, spec.rate, spec.div, false);
-                    let scale = (spec.rate * (spec.expiry - t_to)).exp() / w_t;
-                    for i in 0..nz {
-                        let a_over_s = scale * (z_nodes[i] - alpha_plus);
-                        if a_over_s >= 0.0 {
-                            let obs = if spec.is_call {
-                                (1.0 - strike_gearing * a_over_s).max(0.0)
-                            } else {
-                                (strike_gearing * a_over_s - 1.0).max(0.0)
-                            };
-                            u[i] = u[i].max(obs);
-                        }
-                    }
+        // Exercise uses the running average including any fixing at t_to.
+        if matches!(spec.strike_type, AsianStrikeType::AverageStrike { .. })
+            && spec.exercise.is_active(t_to)
+        {
+            let w_t = measure.elapsed_weight(t_to);
+            if w_t <= 1e-12 {
+                continue;
+            }
+            let alpha_plus = measure.alpha(t_to, spec.expiry, spec.rate, spec.div, false);
+            let scale = (spec.rate * (spec.expiry - t_to)).exp() / w_t;
+            for i in 0..nz {
+                let a_over_s = scale * (z_nodes[i] - alpha_plus);
+                if a_over_s >= 0.0 {
+                    u[i] = u[i].max(term_payoff(a_over_s));
                 }
             }
         }
@@ -646,59 +589,6 @@ pub fn price_fd_black_scholes_asian(spec: &VecerAsianSpec) -> Result<VecerAsianR
     price_vecer_asian(spec)
 }
 
-fn build_vecer_steps(
-    expiry: f64,
-    nt: usize,
-    knots_in: &[f64],
-    damp: usize,
-) -> Vec<(f64, f64, bool)> {
-    let mut knots = Vec::with_capacity(nt + knots_in.len() + 2);
-    knots.push(0.0);
-    knots.push(expiry);
-    let base_dt = expiry / nt.max(1) as f64;
-    for k in 1..nt {
-        knots.push(k as f64 * base_dt);
-    }
-    for &t in knots_in {
-        if t.is_finite() && t > 0.0 && t < expiry {
-            knots.push(t);
-        }
-    }
-    knots.sort_by(f64::total_cmp);
-    knots.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * expiry.max(1.0));
-
-    let mut refined = Vec::with_capacity(knots.len() + 4);
-    refined.push(0.0);
-    for w in knots.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let gap = b - a;
-        let sub = ((gap / base_dt) - 1e-9).ceil().max(1.0) as usize;
-        for s in 1..=sub {
-            refined.push(if s == sub {
-                b
-            } else {
-                a + (s as f64 / sub as f64) * gap
-            });
-        }
-    }
-
-    let n_int = refined.len() - 1;
-    let d_steps = damp.min(n_int);
-    let mut out = Vec::with_capacity(n_int + d_steps);
-    for idx in (0..n_int).rev() {
-        let lo = refined[idx];
-        let hi = refined[idx + 1];
-        if idx >= n_int - d_steps {
-            let mid = 0.5 * (lo + hi);
-            out.push((hi, mid, true));
-            out.push((mid, lo, true));
-        } else {
-            out.push((hi, lo, false));
-        }
-    }
-    out
-}
-
 // -----------------------------------------------------------------------------
 // Exact 2D (x = ln S, A) PDE Solver (`FdBlackScholesAsianEngine`) for
 // Bermudan / American Fixed-Strike Arithmetic Asian Options
@@ -706,7 +596,7 @@ fn build_vecer_steps(
 
 fn price_early_exercise_fixed_strike_2d(
     spec: &VecerAsianSpec,
-    measure: &ParsedMeasure,
+    measure: ParsedMeasure,
     expected_avg: f64,
 ) -> Result<VecerAsianResult, PdeError> {
     let AsianStrikeType::AveragePrice { strike } = spec.strike_type else {
@@ -714,7 +604,7 @@ fn price_early_exercise_fixed_strike_2d(
     };
     let nx = spec.nz.clamp(61, 161);
     let na = spec.nz.clamp(61, 161);
-    let nt = spec.nt.max(60);
+    let steps = measure.time_steps(spec, spec.nt.max(60), 2);
 
     let x0 = spec.spot.ln();
     let xk = strike.max(spec.spot * 0.25).ln();
@@ -737,63 +627,30 @@ fn price_early_exercise_fixed_strike_2d(
         na,
         a_min,
         a_max,
-        strike.clamp(a_min + 1e-6, a_max - 1e-6),
-        (0.1 * strike).max(1e-3),
+        strike,
+        (0.1 * strike).max(f64::MIN_POSITIVE),
     );
     let a_nodes = &ag.nodes;
 
-    let mut u = vec![0.0; nx * na];
-    for j in 0..na {
-        let pay = if spec.is_call {
-            (a_nodes[j] - strike).max(0.0)
-        } else {
-            (strike - a_nodes[j]).max(0.0)
-        };
-        for i in 0..nx {
-            u[i * na + j] = pay;
-        }
-    }
-
-    // Build 1D Black-Scholes operator in x:
-    let ds_lo = s_nodes[1] - s_nodes[0];
-    let ds_hi = s_nodes[nx - 1] - s_nodes[nx - 2];
-    let half_v = 0.5 * spec.sigma * spec.sigma;
-    let mu = spec.rate - spec.div - half_v;
-    let mut op_x = TridiagOp1D::new(nx);
-    let c0 = (spec.rate - spec.div) * s_nodes[0] / ds_lo;
-    op_x.diag[0] = -c0 - spec.rate;
-    op_x.upper[0] = c0;
-    for i in 1..nx - 1 {
-        op_x.lower[i] = mu * xg.first_minus[i] + half_v * xg.second_minus[i];
-        op_x.diag[i] = mu * xg.first_zero[i] + half_v * xg.second_zero[i] - spec.rate;
-        op_x.upper[i] = mu * xg.first_plus[i] + half_v * xg.second_plus[i];
-    }
-    let cn = (spec.rate - spec.div) * s_nodes[nx - 1] / ds_hi;
-    op_x.lower[nx - 1] = -cn;
-    op_x.diag[nx - 1] = cn - spec.rate;
-
-    let mut knots = Vec::new();
-    for &(tk, _) in &measure.discrete_future {
-        if tk > 0.0 && tk < spec.expiry {
-            knots.push(tk);
-        }
-    }
-    if let Some((t_a, t_b, _)) = measure.continuous_future {
-        if t_a > 0.0 && t_a < spec.expiry {
-            knots.push(t_a);
-        }
-        if t_b > 0.0 && t_b < spec.expiry {
-            knots.push(t_b);
-        }
-    }
-    if let FdExerciseStyle::Bermudan(dates) = &spec.exercise {
-        for &d in dates {
-            if d > 0.0 && d < spec.expiry {
-                knots.push(d);
+    let intrinsic: Vec<_> = a_nodes
+        .iter()
+        .map(|&a| {
+            if spec.is_call {
+                (a - strike).max(0.0)
+            } else {
+                (strike - a).max(0.0)
             }
-        }
-    }
-    let steps = build_vecer_steps(spec.expiry, nt, &knots, 2);
+        })
+        .collect();
+    let mut u = intrinsic.repeat(nx);
+    let op_x = black_log_operator(
+        &xg,
+        &s_nodes,
+        spec.rate,
+        spec.div,
+        0.5 * spec.sigma * spec.sigma,
+    );
+
     let trbdf2 = TrBdf2Stepper::default();
 
     let interp_a = |row: &[f64], target_a: f64| -> f64 {
@@ -814,37 +671,36 @@ fn price_early_exercise_fixed_strike_2d(
         lagrange_1d_jet(a_nodes, row, target_a).0
     };
 
-    // Check if there is a discrete fixing right at t = expiry:
-    let apply_discrete_jump_at = |t_knot: f64, state: &mut [f64]| {
-        for &(tk, wk) in &measure.discrete_future {
-            if (tk - t_knot).abs() <= 1e-11 * spec.expiry.max(1.0) {
-                let w_after = measure.elapsed_weight(tk);
-                let w_before = (w_after - wk).max(0.0);
-                let mut new_row = vec![0.0; na];
-                for i in 0..nx {
-                    let s_i = s_nodes[i];
-                    let row = &state[i * na..(i + 1) * na];
-                    for j in 0..na {
-                        let a_after = if w_before <= 1e-14 {
-                            s_i
-                        } else {
-                            (w_before * a_nodes[j] + wk * s_i) / w_after
-                        };
-                        new_row[j] = interp_a(row, a_after);
-                    }
-                    state[i * na..(i + 1) * na].copy_from_slice(&new_row);
+    let update_average =
+        |state: &mut [f64], row_tmp: &mut [f64], w_before: f64, dw: f64, w_after: f64| {
+            for (&s, row) in s_nodes.iter().zip(state.chunks_exact_mut(na)) {
+                for j in 0..na {
+                    let a_after = if w_before <= 1e-14 {
+                        s
+                    } else {
+                        (w_before * a_nodes[j] + dw * s) / w_after
+                    };
+                    row_tmp[j] = interp_a(row, a_after);
                 }
+                row.copy_from_slice(row_tmp);
             }
+        };
+    let apply_discrete_jump_at = |t_knot: f64, state: &mut [f64], row_tmp: &mut [f64]| {
+        if let Ok(i) = measure
+            .discrete_future
+            .binary_search_by(|(t, _)| t.total_cmp(&t_knot))
+        {
+            let wk = measure.discrete_future[i].1;
+            let w_after = measure.elapsed_weight(t_knot);
+            update_average(state, row_tmp, (w_after - wk).max(0.0), wk, w_after);
         }
     };
-
-    // At t = expiry, apply jump condition if expiry is a discrete fixing date!
-    apply_discrete_jump_at(spec.expiry, &mut u);
+    let mut row_tmp = vec![0.0; na];
+    apply_discrete_jump_at(spec.expiry, &mut u, &mut row_tmp);
 
     let mut col = vec![0.0; nx];
     let mut col_next = vec![0.0; nx];
     let mut c_scratch = vec![0.0; nx];
-    let mut row_tmp = vec![0.0; na];
 
     for &(t_from, t_to, is_damp) in &steps {
         let h = t_from - t_to;
@@ -858,19 +714,7 @@ fn price_early_exercise_fixed_strike_2d(
                 let w_before = measure.elapsed_weight(seg_lo);
                 let w_after = w_before + dw;
                 if w_after > 1e-14 {
-                    for i in 0..nx {
-                        let s_i = s_nodes[i];
-                        let row = &u[i * na..(i + 1) * na];
-                        for j in 0..na {
-                            let a_after = if w_before <= 1e-14 {
-                                s_i
-                            } else {
-                                (w_before * a_nodes[j] + dw * s_i) / w_after
-                            };
-                            row_tmp[j] = interp_a(row, a_after);
-                        }
-                        u[i * na..(i + 1) * na].copy_from_slice(&row_tmp);
-                    }
+                    update_average(&mut u, &mut row_tmp, w_before, dw, w_after);
                 }
             }
         }
@@ -892,29 +736,17 @@ fn price_early_exercise_fixed_strike_2d(
         }
 
         // Apply early exercise at t_to^+ (when running average includes any fixing at t_to):
-        let ex_active = match &spec.exercise {
-            FdExerciseStyle::European => false,
-            FdExerciseStyle::American => true,
-            FdExerciseStyle::Bermudan(dates) => dates
-                .iter()
-                .any(|&d| (d - t_to).abs() <= 1e-10 * spec.expiry.max(1.0)),
-        };
-        if ex_active && measure.elapsed_weight(t_to) > 1e-12 {
-            for j in 0..na {
-                let obs = if spec.is_call {
-                    (a_nodes[j] - strike).max(0.0)
-                } else {
-                    (strike - a_nodes[j]).max(0.0)
-                };
-                for i in 0..nx {
-                    u[i * na + j] = u[i * na + j].max(obs);
+        if spec.exercise.is_active(t_to) && measure.elapsed_weight(t_to) > 1e-12 {
+            for row in u.chunks_exact_mut(na) {
+                for (value, &obs) in row.iter_mut().zip(&intrinsic) {
+                    *value = value.max(obs);
                 }
             }
         }
 
         // Apply discrete fixing jump across t_to (from t_to^+ to t_to^-):
-        if t_to > 1e-13 {
-            apply_discrete_jump_at(t_to, &mut u);
+        if t_to > 0. {
+            apply_discrete_jump_at(t_to, &mut u, &mut row_tmp);
         }
     }
 

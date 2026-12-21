@@ -383,20 +383,19 @@ pub fn benchmark_lex_large_exposures(scale: usize) -> ComparisonRow {
 }
 
 pub fn benchmark_srp31_checked_irrbb(scale: usize) -> ComparisonRow {
-    let baseline = || {
-        let spec = ql_curves::BcbsD368SixScenarioIrrbbSpec {
-            bucket_midpoints_years: vec![0.5, 2.0, 5.0],
-            asset_repricing_cashflows: vec![20.0, 35.0, 50.0],
-            liability_repricing_cashflows: vec![12.0, 20.0, 25.0],
-            baseline_zero_rates: vec![0.02, 0.025, 0.03],
-            parallel_shock_bps: 200.0,
-            short_shock_bps: 300.0,
-            long_shock_bps: 225.0,
-            decay_tau_years: 4.0,
-            tier1_capital: 100.0,
-            pass_through_deposit_beta: 0.6,
-        };
-        let report = ql_curves::evaluate_bcbs_d368_six_scenario_irrbb(&spec);
+    let spec = || ql_curves::BcbsD368SixScenarioIrrbbSpec {
+        bucket_midpoints_years: vec![0.5, 2.0, 5.0],
+        asset_repricing_cashflows: vec![20.0, 35.0, 50.0],
+        liability_repricing_cashflows: vec![12.0, 20.0, 25.0],
+        baseline_zero_rates: vec![0.02, 0.025, 0.03],
+        parallel_shock_bps: 200.0,
+        short_shock_bps: 300.0,
+        long_shock_bps: 225.0,
+        decay_tau_years: 4.0,
+        tier1_capital: 100.0,
+        pass_through_deposit_beta: 0.6,
+    };
+    let total = |report: ql_curves::BcbsD368SixScenarioIrrbbReport| {
         report.baseline_eve
             + report.scenario_delta_eves.iter().copied().sum::<f64>()
             + report.worst_case_delta_eveloss
@@ -406,33 +405,10 @@ pub fn benchmark_srp31_checked_irrbb(scale: usize) -> ComparisonRow {
             + report.flattener_delta_eve
             + report.supervisory_outlier_ratio_tier1
     };
+    let baseline = || total(ql_curves::evaluate_bcbs_d368_six_scenario_irrbb(&spec()));
     let sota = || {
-        let spec = ql_curves::BcbsD368SixScenarioIrrbbSpec {
-            bucket_midpoints_years: vec![0.5, 2.0, 5.0],
-            asset_repricing_cashflows: vec![20.0, 35.0, 50.0],
-            liability_repricing_cashflows: vec![12.0, 20.0, 25.0],
-            baseline_zero_rates: vec![0.02, 0.025, 0.03],
-            parallel_shock_bps: 200.0,
-            short_shock_bps: 300.0,
-            long_shock_bps: 225.0,
-            decay_tau_years: 4.0,
-            tier1_capital: 100.0,
-            pass_through_deposit_beta: 0.6,
-        };
-        let report = ql_curves::try_evaluate_bcbs_d368_six_scenario_irrbb(&spec).unwrap();
-        report.scenario_report.baseline_eve
-            + report
-                .scenario_report
-                .scenario_delta_eves
-                .iter()
-                .copied()
-                .sum::<f64>()
-            + report.scenario_report.worst_case_delta_eveloss
-            + report.scenario_report.parallel_up_delta_nii_1y
-            + report.scenario_report.parallel_down_delta_nii_1y
-            + report.scenario_report.steepener_delta_eve
-            + report.scenario_report.flattener_delta_eve
-            + report.scenario_report.supervisory_outlier_ratio_tier1
+        let checked = ql_curves::try_evaluate_bcbs_d368_six_scenario_irrbb(&spec()).unwrap();
+        total(checked.scenario_report)
     };
     run_single_sample_pair(
         "209_srp31_checked_irrbb",

@@ -893,6 +893,15 @@ fn floating_coupon_resolution_rejects_malformed_curves_and_clamps_past_fixings()
     }];
     let terms = terms.validate().unwrap();
     let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut paid = terms.spec.clone();
+    paid.coupons[0].end_date = d(1, 5);
+    paid.coupons[0].payment_date = d(1, 5);
+    assert!(matches!(
+        resolve_contract(paid.validate().unwrap(), &calendar, d(1, 8), None),
+        Err(CbPricingError::Contract(
+            CbContractError::UnsupportedClause(_)
+        ))
+    ));
     for curve in [
         ForwardRateCurve {
             times: vec![],
@@ -2786,6 +2795,80 @@ fn full_amortization_does_not_restore_principal_at_maturity() {
     for value in [heston.report.total_price, two_factor.report.total_price] {
         assert!((value - 100.0).abs() < 1e-7, "{value} != 100");
     }
+}
+
+fn convertible_with_saturday_repayment() -> ResolvedConvertibleBond {
+    let mut s = spec(d(1, 12));
+    s.conversion.window_start = d(1, 3);
+    s.conversion_settlement.settlement_lag_days = 2;
+    for (date, fraction) in [(d(1, 4), 0.2), (d(1, 6), 1.0)] {
+        s.corporate_actions
+            .push(CorporateAction::PartialRedemption {
+                effective_date: date,
+                fraction,
+                source_id: "amortization".into(),
+            });
+    }
+    resolve(s, d(1, 3))
+}
+
+#[test]
+fn conversion_ends_on_full_payment_and_preserves_earlier_elections() {
+    let c = convertible_with_saturday_repayment();
+    // Saturday's repayment settles Monday. Friday's delivery is already fixed.
+    let delivery = resolve_conversion_delivery(&c, d(1, 5), 1.0, 20.0, &delivery_policy()).unwrap();
+    assert_eq!((delivery.shares, delivery.settlement_date), (8.0, d(1, 9)));
+    let rolled = try_roll_cb_lifecycle(&c, 2, None).unwrap();
+    for contract in [&c, &rolled.contract] {
+        assert!(contract.conversion_is_available(d(1, 4)));
+        assert!(!contract.conversion_is_available(d(1, 8)));
+        assert!(contract.conversion_settlement_date(d(1, 12)).is_err());
+        for (&date, &available) in contract
+            .mandatory_dates()
+            .iter()
+            .zip(&contract.conversion_available)
+        {
+            assert_eq!(available, date < d(1, 8));
+        }
+    }
+    // Both lifecycle routes remember Monday's payment after the next roll.
+    for roll in [
+        try_roll_cb_lifecycle(&c, 6, None).unwrap(),
+        try_roll_cb_lifecycle_with_history(&c, d(1, 9), &empty_lifecycle_history()).unwrap(),
+    ] {
+        assert!(roll.contract.conversion_is_available(d(1, 5)));
+        assert!(roll.contract.conversion_is_available(d(1, 6)));
+        assert!(!roll.contract.conversion_is_available(d(1, 8)));
+        assert!(roll.contract.conversion_settlement_date(d(1, 8)).is_err());
+    }
+}
+
+#[test]
+fn conversion_replay_uses_the_frozen_delivery_after_a_roll() {
+    let c = convertible_with_saturday_repayment();
+    let policy = delivery_policy();
+    let delivery = resolve_conversion_delivery(&c, d(1, 5), 1., 20., &policy).unwrap();
+    let after_partial = try_roll_cb_lifecycle(&c, 2, None).unwrap().contract;
+    assert!(resolve_conversion_delivery(&after_partial, d(1, 3), 1., 20., &policy).is_err());
+    for (day, expected) in [(8, 160.), (9, 0.)] {
+        let rolled = try_roll_cb_lifecycle(&c, day - 3, None).unwrap().contract;
+        assert!(resolve_conversion_delivery(&rolled, d(1, 5), 1., 20., &policy).is_err());
+        let (price, _) = price_resolved_conversion_delivery(
+            &rolled,
+            &market(rolled.valuation_date, 20., 0.),
+            &delivery,
+            None,
+            &JumpAfvPideConfig::default(),
+            &policy,
+            &[],
+        )
+        .unwrap();
+        assert!((price - expected).abs() < 1e-10);
+    }
+    // Resolving a fresh contract without a history starts from its original face.
+    let direct = resolve_contract(c.spec.clone(), &c.calendar, d(1, 9), None).unwrap();
+    assert_eq!(direct.state.outstanding_principal, 100.);
+    assert!(direct.conversion_is_available(d(1, 9)));
 }
 
 #[test]

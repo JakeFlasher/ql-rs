@@ -7,12 +7,10 @@ use crate::domain_passes::{
     lower_to_compiled_multi_asset, simd_smooth_barrier,
 };
 use crate::parser::{DslStmt, ScriptDslProgram};
-use crate::ssa_soa_amc::{
-    ScriptingCompileError, SsaOpcode, eval_ssa_program_generic, simd_sum_f64,
-};
+use crate::ssa_soa_amc::{ScriptingCompileError, SsaOpcode, checked_simd_reduction};
 use core::simd::Select;
 use core::simd::prelude::{SimdFloat, SimdPartialEq, SimdPartialOrd};
-use ql_ad::{F64x8, Real};
+use ql_ad::F64x8;
 use std::collections::HashSet;
 
 #[inline]
@@ -137,6 +135,10 @@ pub enum FxRateSpec {
 }
 
 impl FxRateSpec {
+    fn needs_slot(&self, currency: usize) -> bool {
+        currency != 0 || !matches!(self, Self::Static(1.0))
+    }
+
     #[inline]
     pub fn default_spot(&self) -> f64 {
         match *self {
@@ -301,7 +303,7 @@ impl MultiCurrencySlotLayout {
 
     #[inline]
     pub fn total_slot_count(&self) -> usize {
-        self.spot_slot_count + self.extra_slot_count()
+        self.spot_slot_count.saturating_add(self.extra_slot_count())
     }
 
     pub fn df_slot_index(&self, currency_index: usize, discount_time: f64) -> Option<usize> {
@@ -326,6 +328,44 @@ impl MultiCurrencySlotLayout {
         self.fx_slots
             .iter()
             .any(|s| s.currency_index == currency_index && s.event_idx.is_some())
+    }
+
+    // Both AAD entry points use the bound discount factors. A scalar path
+    // supplies one-element rows, while a batch supplies one row per slot.
+    fn currency_grads<Row: AsRef<[f64]> + AsMut<[f64]> + Clone>(
+        &self,
+        grads: &[Row],
+        zero: Row,
+    ) -> Result<(Vec<Row>, Vec<Row>), ScriptingCompileError> {
+        let mut rates = vec![zero.clone(); self.num_currencies];
+        let mut fx = vec![zero; self.num_currencies];
+        for s in &self.df_slots {
+            let dst = rates[s.currency_index].as_mut();
+            let scale = -s.discount_time * s.default_df;
+            for (out, &g) in dst.iter_mut().zip(grads[s.slot].as_ref()) {
+                *out += if scale.is_normal() || s.discount_time == 0. {
+                    g * scale
+                } else {
+                    let t = ql_ad::ScaledJetCoeff::from_f64(-s.discount_time);
+                    ql_ad::sum_products(&[(t, [s.default_df, g])])
+                };
+            }
+        }
+        for s in &self.fx_slots {
+            let dst = fx[s.currency_index].as_mut();
+            for (out, &g) in dst.iter_mut().zip(grads[s.slot].as_ref()) {
+                *out += g;
+            }
+        }
+        if rates
+            .iter()
+            .chain(&fx)
+            .flat_map(AsRef::as_ref)
+            .any(|g| !g.is_finite())
+        {
+            return Err(ScriptingCompileError::NonFinite("currency gradient"));
+        }
+        Ok((rates, fx))
     }
 }
 
@@ -438,9 +478,10 @@ impl SlotCollector {
         }
     }
 
-    fn push_fx(&mut self, ev_opt: Option<usize>, ccy: usize) {
-        if self.fx_seen.insert((ev_opt, ccy)) {
-            self.fx_keys.push((ev_opt, ccy));
+    fn push_fx(&mut self, event: usize, ccy: usize, spec: &FxRateSpec) {
+        let key = (spec.is_pathwise().then_some(event), ccy);
+        if spec.needs_slot(ccy) && self.fx_seen.insert(key) {
+            self.fx_keys.push(key);
         }
     }
 
@@ -467,9 +508,7 @@ impl SlotCollector {
                         )));
                     }
                     let fx_spec = &env.fx_specs[ccy];
-                    if ccy != 0 || fx_spec.is_pathwise() || fx_spec.default_spot() != 1.0 {
-                        self.push_fx(fx_spec.is_pathwise().then_some(event_idx), ccy);
-                    }
+                    self.push_fx(event_idx, ccy, fx_spec);
                     if ccy != 0
                         && fx_spec.is_pathwise()
                         && env.pathwise_fx_discounting == PathwiseFxDiscounting::DomesticAtEventDate
@@ -489,10 +528,7 @@ impl SlotCollector {
                 }
                 DslStmt::Autocall { discount_time, .. } => {
                     self.push_df(0, *discount_time);
-                    let fx0 = &env.fx_specs[0];
-                    if fx0.is_pathwise() || fx0.default_spot() != 1.0 {
-                        self.push_fx(fx0.is_pathwise().then_some(event_idx), 0);
-                    }
+                    self.push_fx(event_idx, 0, &env.fx_specs[0]);
                 }
                 DslStmt::If {
                     then_body,
@@ -548,9 +584,36 @@ impl CompiledMultiAssetScript {
     }
 
     fn resolve_mc_defaults(
+        &self,
         layout: &MultiCurrencySlotLayout,
         env: Option<&MultiCurrencyLoweringEnv>,
     ) -> Result<(Vec<f64>, Vec<f64>), ScriptDomainError> {
+        // Assembly and adjoint unpacking both rely on contiguous spot, DF and FX blocks.
+        if layout.num_currencies == 0
+            || std::alloc::Layout::array::<Vec<f64>>(layout.num_currencies).is_err()
+            || layout.spot_slot_count != self.num_spot_slots()
+            || layout.df_slot_offset != layout.spot_slot_count
+            || layout.fx_slot_offset != layout.df_slot_offset + layout.df_slots.len()
+            || layout.df_slots.iter().enumerate().any(|(i, s)| {
+                s.slot != layout.df_slot_offset + i
+                    || s.currency_index >= layout.num_currencies
+                    || !s.discount_time.is_finite()
+                    || s.discount_time < 0.
+                    || !s.default_df.is_finite()
+                    || s.default_df <= 0.
+            })
+            || layout.fx_slots.iter().enumerate().any(|(i, s)| {
+                s.slot != layout.fx_slot_offset + i
+                    || s.currency_index >= layout.num_currencies
+                    || s.event_idx.is_some_and(|event| event >= self.num_events)
+                    || !s.default_fx.is_finite()
+                    || s.default_fx <= 0.
+            })
+        {
+            return Err(ScriptDomainError::InvalidEvaluationInput(
+                "inconsistent multi-currency slot layout".into(),
+            ));
+        }
         if let Some(e) = env {
             e.validate()?;
             if e.num_currencies() < layout.num_currencies {
@@ -559,6 +622,23 @@ impl CompiledMultiAssetScript {
                     e.num_currencies(),
                     layout.num_currencies
                 )));
+            }
+            // Domestic unit conversion was folded away during lowering.
+            let missing_base = e.fx_specs[0].needs_slot(0)
+                && layout.df_slots.iter().any(|s| s.currency_index == 0)
+                && !layout.fx_slots.iter().any(|s| s.currency_index == 0);
+            if missing_base
+                || layout.fx_slots.iter().any(|slot| {
+                    let pathwise = slot.event_idx.is_some();
+                    pathwise != e.fx_specs[slot.currency_index].is_pathwise()
+                        || pathwise
+                            && slot.currency_index != 0
+                            && layout.pathwise_fx_discounting != e.pathwise_fx_discounting
+                })
+            {
+                return Err(ScriptDomainError::InvalidEvaluationInput(
+                    "changed FX bindings or discounting require recompiling the script".into(),
+                ));
             }
         }
         let mut dfs = Vec::with_capacity(layout.df_slots.len());
@@ -599,7 +679,7 @@ impl CompiledMultiAssetScript {
             }
             return Ok(spot_path.to_vec());
         };
-        let (dfs, default_fxs) = Self::resolve_mc_defaults(layout, env)?;
+        let (dfs, default_fxs) = self.resolve_mc_defaults(layout, env)?;
         let mut inputs = Vec::with_capacity(layout.total_slot_count());
         inputs.extend_from_slice(spot_path);
         inputs.extend_from_slice(&dfs);
@@ -644,7 +724,7 @@ impl CompiledMultiAssetScript {
             }
             return Ok(spot_slices.iter().map(|s| s.to_vec()).collect());
         };
-        let (dfs, default_fxs) = Self::resolve_mc_defaults(layout, env)?;
+        let (dfs, default_fxs) = self.resolve_mc_defaults(layout, env)?;
         let mut out = Vec::with_capacity(layout.total_slot_count());
         out.extend(spot_slices.iter().map(|s| s.to_vec()));
         out.extend(dfs.into_iter().map(|df| vec![df; n_paths]));
@@ -723,27 +803,17 @@ impl CompiledMultiAssetScript {
     ) -> Result<MultiCurrencyPathAadResult, ScriptDomainError> {
         let layout = self.require_mc_layout()?;
         let inputs = self.assemble_path_inputs(spot_path, fx_overrides)?;
-        let (pv, grads) = self.eval_path_aad(&inputs)?;
-        let spot_grads = grads[..layout.spot_slot_count].to_vec();
-        let df_grads = grads[layout.df_slot_offset..layout.fx_slot_offset].to_vec();
-        let fx_grads = grads[layout.fx_slot_offset..layout.total_slot_count()].to_vec();
-
-        let mut zero_rate_grads = vec![0.0; layout.num_currencies];
-        for (idx, df_slot) in layout.df_slots.iter().enumerate() {
-            zero_rate_grads[df_slot.currency_index] +=
-                df_grads[idx] * (-df_slot.discount_time * inputs[df_slot.slot]);
-        }
-        let mut fx_currency_grads = vec![0.0; layout.num_currencies];
-        for (idx, fx_slot) in layout.fx_slots.iter().enumerate() {
-            fx_currency_grads[fx_slot.currency_index] += fx_grads[idx];
-        }
+        let (pv, mut spot_grads) = self.eval_path_aad(&inputs)?;
+        let (rates, fx) = layout.currency_grads(spot_grads.as_chunks::<1>().0, [0.])?;
+        let fx_grads = spot_grads.split_off(layout.fx_slot_offset);
+        let df_grads = spot_grads.split_off(layout.df_slot_offset);
         Ok(MultiCurrencyPathAadResult {
             pv,
             spot_grads,
             df_grads,
-            zero_rate_grads,
+            zero_rate_grads: rates.into_flattened(),
             fx_grads,
-            fx_currency_grads,
+            fx_currency_grads: fx.into_flattened(),
         })
     }
 
@@ -756,29 +826,13 @@ impl CompiledMultiAssetScript {
         let layout = self.require_mc_layout()?;
         let inputs = self.assemble_soa_inputs(spot_slices, fx_slices)?;
         let refs: Vec<&[f64]> = inputs.iter().map(Vec::as_slice).collect();
-        let (pvs, grads) = self.eval_f64x8_aad(&refs)?;
+        let (pvs, mut spot_grads) = self.eval_f64x8_aad(&refs)?;
         let n_paths = pvs.len();
-        let mean_pv = simd_sum_f64(&pvs) / (n_paths as f64);
-
-        let spot_grads = grads[..layout.spot_slot_count].to_vec();
-        let df_grads = grads[layout.df_slot_offset..layout.fx_slot_offset].to_vec();
-        let fx_grads = grads[layout.fx_slot_offset..layout.total_slot_count()].to_vec();
-
-        let mut zero_rate_grads = vec![vec![0.0; n_paths]; layout.num_currencies];
-        for (idx, df_slot) in layout.df_slots.iter().enumerate() {
-            let df_vals = &inputs[df_slot.slot];
-            let dst = &mut zero_rate_grads[df_slot.currency_index];
-            for p in 0..n_paths {
-                dst[p] += df_grads[idx][p] * (-df_slot.discount_time * df_vals[p]);
-            }
-        }
-        let mut fx_currency_grads = vec![vec![0.0; n_paths]; layout.num_currencies];
-        for (idx, fx_slot) in layout.fx_slots.iter().enumerate() {
-            let dst = &mut fx_currency_grads[fx_slot.currency_index];
-            for p in 0..n_paths {
-                dst[p] += fx_grads[idx][p];
-            }
-        }
+        let mean_pv = checked_simd_reduction(&pvs, |sum| sum / n_paths as f64)?;
+        let (zero_rate_grads, fx_currency_grads) =
+            layout.currency_grads(&spot_grads, vec![0.; n_paths])?;
+        let fx_grads = spot_grads.split_off(layout.fx_slot_offset);
+        let df_grads = spot_grads.split_off(layout.df_slot_offset);
         Ok(MultiCurrencySoaAadResult {
             pvs,
             mean_pv,
@@ -818,9 +872,13 @@ impl CompiledMultiAssetScript {
     ) -> Result<SimdSoaAadSummary, ScriptingCompileError> {
         let (pvs, grads) = self.eval_f64x8_aad(asset_slices)?;
         let inv_n = 1.0 / (pvs.len() as f64);
+        let normalize = |sum| sum * inv_n;
         Ok(SimdSoaAadSummary {
-            mean_pv: simd_sum_f64(&pvs) * inv_n,
-            mean_slot_grads: grads.iter().map(|g| simd_sum_f64(g) * inv_n).collect(),
+            mean_pv: checked_simd_reduction(&pvs, normalize)?,
+            mean_slot_grads: grads
+                .iter()
+                .map(|g| checked_simd_reduction(g, normalize))
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -1105,17 +1163,5 @@ impl CompiledMultiAssetScript {
             base += lane_count;
         }
         Ok((pvs, grads_by_slot))
-    }
-
-    /// Generic `<T: Real>` bridge for single-path SSA evaluation (`f64`, `Dual<N>`, `Dual2<N>`,
-    /// `TapeVar<f64>`) guarded by [`ql_ad::TapeScope::rollback_on_err`].
-    pub fn eval_path_generic<T: Real>(&self, slot_inputs: &[T]) -> Result<T, ScriptDomainError> {
-        eval_ssa_program_generic(
-            &self.ssa,
-            self.num_assets,
-            self.num_spot_slots(),
-            self.num_slots(),
-            slot_inputs,
-        )
     }
 }

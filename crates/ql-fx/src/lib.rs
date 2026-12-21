@@ -33,6 +33,7 @@ pub mod sabr_fx_smile;
 pub use sabr_fx_smile::*;
 pub mod vv_barrier;
 pub use vv_barrier::*;
+use vv_barrier::{FlatOut, touched};
 pub mod vv_double_barrier;
 pub use vv_double_barrier::*;
 
@@ -250,6 +251,15 @@ pub fn evaluate_castagna_full_vanna_volga_hedge_and_barrier<T: Real>(
         .expect("valid, nonsingular FX vanna-volga hedge")
 }
 
+// Keep the legacy fallback only for nonpositive quotes or extrapolations.
+fn barrier_volatility<T: Real>(vol: T) -> T {
+    if vol.val() <= 0. {
+        T::from_f64(1e-8)
+    } else {
+        vol
+    }
+}
+
 /// Checked vanna-volga hedge; singular Greek systems are not priced.
 pub fn try_evaluate_castagna_full_vanna_volga_hedge_and_barrier<T: Real>(
     s: &CastagnaFullVannaVolgaHedgeSpec<T>,
@@ -272,12 +282,21 @@ pub fn try_evaluate_castagna_full_vanna_volga_hedge_and_barrier<T: Real>(
         {
             return Err("invalid FX vanna-volga inputs");
         }
-        let t = s.expiry.max_val(T::from_f64(1e-12));
+        let t = if s.expiry.val() <= 0. {
+            T::from_f64(1e-12)
+        } else {
+            s.expiry
+        };
         let st = t.sqrt();
         let f = s.spot * ((s.r_dom - s.r_for) * t).exp();
-        let v1 = (s.atm_vol + s.bf_25d - T::from_f64(0.5) * s.rr_25d).max_val(T::from_f64(1e-8));
-        let v2 = s.atm_vol.max_val(T::from_f64(1e-8));
-        let v3 = (s.atm_vol + s.bf_25d + T::from_f64(0.5) * s.rr_25d).max_val(T::from_f64(1e-8));
+        let quote = FxSmileQuote {
+            atm_vol: s.atm_vol,
+            rr_25d: s.rr_25d,
+            bf_25d: s.bf_25d,
+        };
+        let v1 = barrier_volatility(quote.vol_25d_put());
+        let v2 = barrier_volatility(quote.atm_vol);
+        let v3 = barrier_volatility(quote.vol_25d_call());
         let v2_st = v2 * st;
         let half_v2_sq_t = T::from_f64(0.5) * v2 * v2 * t;
         let df_for = (-s.r_for * t).exp();
@@ -287,7 +306,7 @@ pub fn try_evaluate_castagna_full_vanna_volga_hedge_and_barrier<T: Real>(
         let k1 = f * (-alpha * v1 * st + T::from_f64(0.5) * v1 * v1 * t).exp();
         let k3 = f * (alpha * v3 * st + T::from_f64(0.5) * v3 * v3 * t).exp();
         let greeks = |k: T| {
-            let d1 = ((f / k).ln() + half_v2_sq_t) / v2_st;
+            let d1 = fx_d1(f, k, v2_st);
             let d2 = d1 - v2_st;
             let vg = s.spot * df_for * d1.norm_pdf() * st;
             (vg, -vg * d2 / (s.spot * v2_st), vg * d1 * d2 / v2)
@@ -321,32 +340,31 @@ pub fn try_evaluate_castagna_full_vanna_volga_hedge_and_barrier<T: Real>(
         let rr = T::from_f64(0.5) * (dc3 - dc1);
         let rr_cost = (x[2] - x[0]) * rr;
         let bf_cost = (x[2] + x[0]) * bf;
-        let smile = FxVannaVolgaSmile::new(
-            s.spot,
-            s.r_dom,
-            s.r_for,
+        let flat = FlatOut {
+            dd: (-s.r_dom * t).exp(),
+            df: df_for,
             t,
-            FxSmileQuote {
-                atm_vol: v2,
-                rr_25d: s.rr_25d,
-                bf_25d: s.bf_25d,
-            },
-        );
-        let base_ko = smile.flat_knock_out(
-            s.target_strike,
-            s.knockout_barrier,
-            v2,
-            s.is_up_and_out,
-            s.is_call,
-        );
-        let p_hit = smile.flat_one_touch(s.knockout_barrier, v2, s.is_up_and_out, false);
-        let surv = (T::one() - p_hit).max_val(T::zero()).min_val(T::one());
-        let abs_log_bk = (s.knockout_barrier / s.spot).ln().abs();
-        let hit = (abs_log_bk / (v2 * st + abs_log_bk))
-            .max_val(T::zero())
-            .min_val(T::one());
-        let ratio = T::one() / (T::one() + v2 * st / abs_log_bk.max_val(T::from_f64(1e-12)));
-        let att = hit + (T::one() - hit) * ratio * s.unwind_attenuation_factor;
+            k: s.target_strike,
+            h: s.knockout_barrier,
+            up: s.is_up_and_out,
+            call: s.is_call,
+        };
+        let (base_ko, surv) = flat
+            .price_and_survival(s.spot, v2)
+            .map_err(|_| "non-finite FX vanna-volga valuation")?;
+        let hit = touched(s.spot, flat.h, flat.up);
+        let ratio = if hit {
+            T::zero()
+        } else {
+            let distance = black_delta::log_ratio(flat.h, s.spot).abs();
+            distance / (v2_st + distance)
+        };
+        let knockout = if hit || flat.unreachable() {
+            T::zero()
+        } else {
+            let att = ratio + (T::one() - ratio) * ratio * s.unwind_attenuation_factor;
+            (base_ko + att * (x[0] * dc1 + x[2] * dc3)).max_val(T::zero())
+        };
         let report = CastagnaFullVannaVolgaHedgeReport {
             pillar_strikes: [k1, k2, k3],
             exact_vv_hedge_weights: x,
@@ -357,8 +375,7 @@ pub fn try_evaluate_castagna_full_vanna_volga_hedge_and_barrier<T: Real>(
             exact_vv_vanilla_price: cbase + rr_cost + bf_cost,
             barrier_survival_probability: surv,
             expected_conditional_hit_time_ratio: ratio,
-            castagna_vv_knockout_price: (base_ko + att * (x[0] * dc1 + x[2] * dc3))
-                .max_val(T::zero()),
+            castagna_vv_knockout_price: knockout,
         };
         if [
             report.greek_matching_max_residual,
@@ -472,14 +489,14 @@ pub fn garman_kohlhagen_price<T: Real>(
         // ignore the carry over a positive expiry.
         return df * (if is_call { f - strike } else { strike - f }).max_val(T::zero());
     }
-    let s = vol * expiry.sqrt();
-    let d1 = ((f / strike).ln() + vol * vol * expiry * 0.5) / s;
-    let d2 = d1 - s;
-    let sign = if is_call { 1. } else { -1. };
-    // The option orientation multiplies the whole Black payoff; the
-    // notionals retain their signs to preserve put-call parity.
-    let sign_t = T::from_f64(sign);
-    df * sign_t * (f * (sign_t * d1).norm_cdf() - strike * (sign_t * d2).norm_cdf())
+    if spot.val() < 0. || strike.val() < 0. {
+        return T::from_f64(f64::NAN);
+    }
+    ql_vol::black76_price(f, strike, vol, expiry, df, is_call)
+}
+
+fn fx_d1<T: Real>(forward: T, strike: T, total_vol: T) -> T {
+    black_delta::log_ratio(forward, strike) / total_vol + total_vol * 0.5
 }
 #[inline]
 pub fn garman_kohlhagen_spot_delta<T: Real>(
@@ -495,11 +512,8 @@ pub fn garman_kohlhagen_spot_delta<T: Real>(
         let (moneyness, carry) = if expiry.val() <= 0.0 {
             (spot.val() - strike.val(), T::one())
         } else {
-            let carry = (-r_for * expiry).exp();
-            (
-                (spot * carry - strike * (-r_dom * expiry).exp()).val(),
-                carry,
-            )
+            let forward = spot.val() * ((r_dom.val() - r_for.val()) * expiry.val()).exp();
+            (forward - strike.val(), (-r_for * expiry).exp())
         };
         // The deterministic payoff has no classical delta at exact ATM.
         if moneyness == 0.0 {
@@ -515,8 +529,7 @@ pub fn garman_kohlhagen_spot_delta<T: Real>(
     }
     let f = spot * ((r_dom - r_for) * expiry).exp();
     let sign_t = T::from_f64(if is_call { 1.0 } else { -1.0 });
-    let s = vol * expiry.sqrt();
-    let d1 = ((f / strike).ln() + vol * vol * expiry * 0.5) / s;
+    let d1 = fx_d1(f, strike, vol * expiry.sqrt());
     sign_t * (-r_for * expiry).exp() * (sign_t * d1).norm_cdf()
 }
 #[inline]
@@ -540,8 +553,7 @@ pub fn garman_kohlhagen_vega<T: Real>(
         };
     }
     let sqrt_t = expiry.sqrt();
-    let s = vol * sqrt_t;
-    let d1 = ((f / strike).ln() + vol * vol * expiry * 0.5) / s;
+    let d1 = fx_d1(f, strike, vol * sqrt_t);
     (-r_dom * expiry).exp() * f * d1.norm_pdf() * sqrt_t
 }
 /// Checked inverse normal with analytic, scale-separated first and second jets.
@@ -638,94 +650,93 @@ impl<T: Real> FxVannaVolgaSmile<T> {
         let x3 = self.k3.val().ln();
         (x2 - x1).abs() <= 1e-14 || (x3 - x2).abs() <= 1e-14 || (x3 - x1).abs() <= 1e-14
     }
-    fn weights(&self, k: T) -> (T, T, T) {
-        if self.has_degenerate_pillars() || k.val() <= 0.0 || !k.val().is_finite() {
-            return (T::zero(), T::one(), T::zero());
-        }
+    fn can_interpolate(&self, k: T) -> bool {
+        k.val().is_finite() && k.val() > 0. && !self.has_degenerate_pillars() && !self.flat_smile()
+    }
+
+    fn wing_weights(&self) -> impl Fn(T) -> (T, T) {
         let x1 = self.k1.ln();
         let x2 = self.k2.ln();
         let x3 = self.k3.ln();
-        let x = k.ln();
-        let l1 = (x2 - x) * (x3 - x) / ((x2 - x1) * (x3 - x1));
-        let l2 = (x - x1) * (x3 - x) / ((x2 - x1) * (x3 - x2));
-        let l3 = (x - x1) * (x - x2) / ((x3 - x1) * (x3 - x2));
-        (l1, l2, l3)
+        let d1 = (x2 - x1) * (x3 - x1);
+        let d3 = (x3 - x1) * (x3 - x2);
+        move |k| {
+            let x = k.ln();
+            ((x2 - x) * (x3 - x) / d1, (x - x1) * (x - x2) / d3)
+        }
     }
+
     pub fn implied_vol_first_order(&self, k: T) -> T {
-        let (a, b, c) = self.weights(k);
-        a * self.sigma1 + b * self.sigma2 + c * self.sigma3
-    }
-    pub fn implied_vol(&self, k: T) -> T {
-        if self.has_degenerate_pillars() || k.val() <= 0.0 || !k.val().is_finite() {
+        if !self.can_interpolate(k) {
             return self.sigma2;
         }
-        let (l1, l2, l3) = self.weights(k);
-        let first = l1 * self.sigma1 + l2 * self.sigma2 + l3 * self.sigma3;
+        let (a, c) = self.wing_weights()(k);
+        self.sigma2 + a * (self.sigma1 - self.sigma2) + c * (self.sigma3 - self.sigma2)
+    }
+
+    // Reuse the ATM-volatility Greeks across the strike and both slope bumps.
+    fn smile_interpolator(&self) -> impl Fn(T) -> T {
+        let weights = self.wing_weights();
         let forward = self.spot * ((self.r_dom - self.r_for) * self.expiry).exp();
-        let sqrt_t = self.expiry.sqrt();
-        let half_s2_sq_t = self.sigma2 * self.sigma2 * self.expiry * T::from_f64(0.5);
-        let d12 = |strike: T, sigma: T| {
-            let s = sigma * sqrt_t;
-            let d1 = ((forward / strike).ln() + half_s2_sq_t) / s;
-            (d1, d1 - s)
+        let st = self.sigma2 * self.expiry.sqrt();
+        let dprod = move |strike: T| {
+            let d1 = fx_d1(forward, strike, st);
+            d1 * (d1 - st)
         };
-        let (d1, d2) = d12(k, self.sigma2);
-        // Castagna--Mercurio's second-order correction is expressed in
-        // vega/volga units at the ATM volatility.  Using the pillar
-        // volatilities here breaks the exact interpolation property and
-        // requires non-differentiable special cases at the pillars.
-        let (d1p, d2p) = d12(self.k1, self.sigma2);
-        let (d1c, d2c) = d12(self.k3, self.sigma2);
-        let dprod = d1 * d2;
         let ds1 = self.sigma1 - self.sigma2;
         let ds3 = self.sigma3 - self.sigma2;
-        let d2corr = l1 * d1p * d2p * (ds1 * ds1) + l3 * d1c * d2c * (ds3 * ds3);
-        let num = self.sigma2 * (first - self.sigma2) * 2.0 + d2corr;
-        // Rationalising the Castagna--Mercurio root removes the removable
-        // singularity at d1*d2=0 while retaining all AD lanes.
-        let rad = (self.sigma2 * self.sigma2 + dprod * num)
-            .max_val(T::from_f64(1e-16))
-            .sqrt();
-        self.sigma2 + num / (self.sigma2 + rad)
+        let correction1 = dprod(self.k1) * (ds1 * ds1);
+        let correction3 = dprod(self.k3) * (ds3 * ds3);
+        let s2_sq = self.sigma2 * self.sigma2;
+        move |strike| {
+            let (l1, l3) = weights(strike);
+            let shift = l1 * ds1 + l3 * ds3;
+            let correction = l1 * correction1 + l3 * correction3;
+            let num = self.sigma2 * shift * 2. + correction;
+            // Rationalize the Castagna–Mercurio root to stay regular at d1*d2 = 0.
+            let disc = s2_sq + dprod(strike) * num;
+            let rad = if disc.val() <= 0. {
+                T::from_f64(1e-8)
+            } else {
+                disc.sqrt()
+            };
+            self.sigma2 + num / (self.sigma2 + rad)
+        }
+    }
+
+    pub fn implied_vol(&self, k: T) -> T {
+        if !self.can_interpolate(k) {
+            return self.sigma2;
+        }
+        self.smile_interpolator()(k)
     }
     pub fn price_vanna_volga(&self, k: T, is_call: bool) -> T {
-        let base = garman_kohlhagen_price(
-            self.spot,
-            k,
-            self.sigma2,
-            self.expiry,
-            self.r_dom,
-            self.r_for,
-            is_call,
-        );
-        if self.has_degenerate_pillars() || k.val() <= 0.0 || !k.val().is_finite() {
+        let price = |k, vol| {
+            garman_kohlhagen_price(
+                self.spot,
+                k,
+                vol,
+                self.expiry,
+                self.r_dom,
+                self.r_for,
+                is_call,
+            )
+        };
+        let base = price(k, self.sigma2);
+        if !self.can_interpolate(k) {
             return base;
         }
-        let (a, _, c) = self.weights(k);
-        let v = garman_kohlhagen_vega(
-            self.spot,
-            k,
-            self.sigma2,
-            self.expiry,
-            self.r_dom,
-            self.r_for,
-        );
-        let v1 = garman_kohlhagen_vega(
-            self.spot,
-            self.k1,
-            self.sigma2,
-            self.expiry,
-            self.r_dom,
-            self.r_for,
-        );
-        let v3 = garman_kohlhagen_vega(
-            self.spot,
-            self.k3,
-            self.sigma2,
-            self.expiry,
-            self.r_dom,
-            self.r_for,
-        );
+        let vega = |k| {
+            garman_kohlhagen_vega(
+                self.spot,
+                k,
+                self.sigma2,
+                self.expiry,
+                self.r_dom,
+                self.r_for,
+            )
+        };
+        let (v, v1, v3) = (vega(k), vega(self.k1), vega(self.k3));
         if !v.val().is_finite()
             || !v1.val().is_finite()
             || !v3.val().is_finite()
@@ -734,180 +745,94 @@ impl<T: Real> FxVannaVolgaSmile<T> {
         {
             return base;
         }
-        base + v / v1
-            * a
-            * (garman_kohlhagen_price(
-                self.spot,
-                self.k1,
-                self.sigma1,
-                self.expiry,
-                self.r_dom,
-                self.r_for,
-                is_call,
-            ) - garman_kohlhagen_price(
-                self.spot,
-                self.k1,
-                self.sigma2,
-                self.expiry,
-                self.r_dom,
-                self.r_for,
-                is_call,
-            ))
-            + v / v3
-                * c
-                * (garman_kohlhagen_price(
-                    self.spot,
-                    self.k3,
-                    self.sigma3,
-                    self.expiry,
-                    self.r_dom,
-                    self.r_for,
-                    is_call,
-                ) - garman_kohlhagen_price(
-                    self.spot,
-                    self.k3,
-                    self.sigma2,
-                    self.expiry,
-                    self.r_dom,
-                    self.r_for,
-                    is_call,
-                ))
+        let (a, c) = self.wing_weights()(k);
+        base + v / v1 * a * (price(self.k1, self.sigma1) - price(self.k1, self.sigma2))
+            + v / v3 * c * (price(self.k3, self.sigma3) - price(self.k3, self.sigma2))
     }
 
     pub fn implied_vol_and_strike_slope(&self, k: T) -> (T, T) {
-        if self.has_degenerate_pillars() || k.val() <= 0.0 || !k.val().is_finite() {
+        if !self.can_interpolate(k) {
             return (self.sigma2, T::zero());
         }
-        let h = T::from_f64(1e-5) * k.max_val(T::from_f64(1e-4));
-        let x1 = self.k1.ln();
-        let x2 = self.k2.ln();
-        let x3 = self.k3.ln();
-        let denom1 = (x2 - x1) * (x3 - x1);
-        let denom2 = (x2 - x1) * (x3 - x2);
-        let denom3 = (x3 - x1) * (x3 - x2);
-        let forward = self.spot * ((self.r_dom - self.r_for) * self.expiry).exp();
-        let sqrt_t = self.expiry.sqrt();
-        let half_s2_sq_t = self.sigma2 * self.sigma2 * self.expiry * T::from_f64(0.5);
-        let s2 = self.sigma2 * sqrt_t;
-        let d1p = ((forward / self.k1).ln() + half_s2_sq_t) / s2;
-        let d2p = d1p - s2;
-        let d1c = ((forward / self.k3).ln() + half_s2_sq_t) / s2;
-        let d2c = d1c - s2;
-        let ds1 = self.sigma1 - self.sigma2;
-        let ds3 = self.sigma3 - self.sigma2;
-        let d1p_d2p_ds1_sq = d1p * d2p * (ds1 * ds1);
-        let d1c_d2c_ds3_sq = d1c * d2c * (ds3 * ds3);
-        let s2_sq = self.sigma2 * self.sigma2;
-        let implied_at = |strike: T| {
-            let x = strike.ln();
-            let l1 = (x2 - x) * (x3 - x) / denom1;
-            let l2 = (x - x1) * (x3 - x) / denom2;
-            let l3 = (x - x1) * (x - x2) / denom3;
-            let first = l1 * self.sigma1 + l2 * self.sigma2 + l3 * self.sigma3;
-            let d1 = ((forward / strike).ln() + half_s2_sq_t) / s2;
-            let dprod = d1 * (d1 - s2);
-            let d2corr = l1 * d1p_d2p_ds1_sq + l3 * d1c_d2c_ds3_sq;
-            let num = self.sigma2 * (first - self.sigma2) * 2.0 + d2corr;
-            let rad = (s2_sq + dprod * num).max_val(T::from_f64(1e-16)).sqrt();
-            self.sigma2 + num / (self.sigma2 + rad)
-        };
-        let sig = implied_at(k);
+        let implied_at = self.smile_interpolator();
+        let h = k * 1e-5;
         let slope = (implied_at(k + h) - implied_at(k - h)) / (h * 2.0);
-        (sig, slope)
+        (implied_at(k), slope)
     }
     pub fn price_digital_cash_dom(&self, strike: T, is_call: bool) -> T {
         let (sig, dsig) = self.implied_vol_and_strike_slope(strike);
-        let st = sig * self.expiry.sqrt();
         let df_dom = (-self.r_dom * self.expiry).exp();
-        if st.val() <= 1e-14 {
-            return df_dom
-                * if is_call {
-                    T::from_f64((self.spot.val() > strike.val()) as i32 as f64)
-                } else {
-                    T::from_f64((self.spot.val() <= strike.val()) as i32 as f64)
-                };
-        }
         let f = self.spot * ((self.r_dom - self.r_for) * self.expiry).exp();
-        let d1 = ((f / strike).ln() + sig * sig * self.expiry * 0.5) / st;
+        let st = sig * self.expiry.sqrt();
+        if st.val() <= 0. {
+            return if (f.val() > strike.val()) == is_call {
+                df_dom
+            } else {
+                T::zero()
+            };
+        }
+        let d1 = fx_d1(f, strike, st);
         let d2 = d1 - st;
         let base = df_dom * d2.norm_cdf();
         let v = garman_kohlhagen_vega(self.spot, strike, sig, self.expiry, self.r_dom, self.r_for);
-        let call = (base - v * dsig).max_val(T::zero());
+        let call = (base - v * dsig).max_val(T::zero()).min_val(df_dom);
         if is_call { call } else { df_dom - call }
     }
-    fn flat_one_touch(&self, barrier: T, sig: T, is_up_and_in: bool, rebate_at_expiry: bool) -> T {
-        let df = (-self.r_dom * self.expiry).exp();
-        if (is_up_and_in && self.spot.val() >= barrier.val())
-            || (!is_up_and_in && self.spot.val() <= barrier.val())
-        {
-            return if rebate_at_expiry { df } else { T::one() };
+    // With no diffusion the spot follows a monotone exponential path.
+    fn deterministic_hit_time(&self, barrier: T, up: bool) -> Option<T> {
+        if touched(self.spot, barrier, up) {
+            return Some(T::zero());
         }
-        let sv = sig.max_val(T::from_f64(1e-8));
-        let st = sv * self.expiry.max_val(T::from_f64(1e-12)).sqrt();
-        let sv2 = sv * sv;
-        let b_over_s = barrier / self.spot;
-        let log_b_over_s = b_over_s.ln();
-        let mu = (self.r_dom - self.r_for - sv2 * 0.5) / sv2;
-        let mu_plus_1_st = (mu + 1.0) * st;
-        let eta = if is_up_and_in { -1.0 } else { 1.0 };
-        let eta_t = T::from_f64(eta);
-        if rebate_at_expiry {
-            let x2 = -log_b_over_s / st + mu_plus_1_st;
-            let y2 = log_b_over_s / st + mu_plus_1_st;
-            df * ((-eta_t * (x2 - st)).norm_cdf()
-                + b_over_s.pow(mu * 2.0) * (eta_t * (y2 - st)).norm_cdf())
-        } else {
-            let lam = (mu * mu + self.r_dom * 2.0 / sv2).max_val(T::zero()).sqrt();
-            let z = log_b_over_s / st + lam * st;
-            b_over_s.pow(mu + lam) * (eta_t * z).norm_cdf()
-                + b_over_s.pow(mu - lam) * (eta_t * (z - lam * st * 2.0)).norm_cdf()
-        }
+        let carry = self.r_dom - self.r_for;
+        let forward = self.spot * (carry * self.expiry).exp();
+        (self.expiry.val() > 0. && touched(forward, barrier, up))
+            .then(|| black_delta::log_ratio(barrier, self.spot) / carry)
     }
+    fn flat_smile(&self) -> bool {
+        [self.sigma1, self.sigma3].into_iter().all(|v| {
+            v.val() == self.sigma2.val() && !(v - self.sigma2).has_nonzero_derivative_lanes()
+        })
+    }
+
     pub fn price_one_touch(&self, barrier: T, is_up_and_in: bool, rebate_at_expiry: bool) -> T {
-        let sig = self.sigma2.max_val(T::from_f64(1e-8));
-        let base = self.flat_one_touch(barrier, sig, is_up_and_in, rebate_at_expiry);
-        let hit = if rebate_at_expiry {
-            self.flat_one_touch(barrier, sig, is_up_and_in, false)
-        } else {
-            base
-        };
-        let surv = (T::one() - hit).max_val(T::zero());
-        let sm = self.implied_vol(barrier).max_val(T::from_f64(1e-8));
-        let smile = self.flat_one_touch(barrier, sm, is_up_and_in, rebate_at_expiry);
-        (base + surv * (smile - base)).max_val(T::zero())
-    }
-    fn flat_double_no_touch(&self, lower: T, upper: T, sig: T) -> T {
-        if lower.val() >= upper.val()
-            || self.spot.val() <= lower.val()
-            || self.spot.val() >= upper.val()
+        if self.expiry.val() <= 0.
+            || self.sigma2.val() <= 0.
+            || touched(self.spot, barrier, is_up_and_in)
         {
-            return T::zero();
+            return match self.deterministic_hit_time(barrier, is_up_and_in) {
+                None => T::zero(),
+                Some(t) => (-self.r_dom * if rebate_at_expiry { self.expiry } else { t }).exp(),
+            };
         }
-        let sv = sig.max_val(T::from_f64(1e-8));
-        let st = sv * self.expiry.max_val(T::from_f64(1e-12)).sqrt();
-        let x0 = (self.spot / lower).ln();
-        let w = (upper / lower).ln();
-        let nu = self.r_dom - self.r_for - sv * sv * 0.5;
-        let inv_sv2 = T::one() / (sv * sv);
-        let inv_st = T::one() / st;
-        let nu_exp = nu * self.expiry;
-        let two_x0 = x0 * 2.0;
-        let mut sum = T::zero();
-        for n in -4..=4 {
-            let nf = n as f64;
-            let sh = w * (2.0 * nf);
-            let e1 = (nu * sh * inv_sv2).min_val(T::from_f64(50.0)).exp();
-            let p1 = ((w - x0 - sh - nu_exp) * inv_st).norm_cdf()
-                - ((-x0 - sh - nu_exp) * inv_st).norm_cdf();
-            let e2 = (nu * (sh - two_x0) * inv_sv2)
-                .min_val(T::from_f64(50.0))
-                .exp();
-            let p2 = ((w + x0 - sh - nu_exp) * inv_st).norm_cdf()
-                - ((x0 - sh - nu_exp) * inv_st).norm_cdf();
-            sum += e1 * p1 - e2 * p2;
+        let ld = -self.r_dom * self.expiry;
+        let gap = black_delta::log_ratio(barrier, self.spot).abs();
+        let eta = if is_up_and_in { -1. } else { 1. };
+        let flat = |sig: T| {
+            let sd = sig * self.expiry.sqrt();
+            let drift = ((self.r_dom - self.r_for) * self.expiry - sd * sd * 0.5) * eta;
+            fx_first_exit::flux(gap / sd, None, drift / sd, ld, (gap + drift) / sd)
+        };
+        let cash = |[p, at_hit]: [T; 2]| {
+            if rebate_at_expiry {
+                ld.exp() * p
+            } else {
+                at_hit
+            }
+        };
+        let Ok(atm) = flat(self.sigma2) else {
+            return T::from_f64(f64::NAN);
+        };
+        let base = cash(atm);
+        if self.flat_smile() {
+            return base;
         }
-        ((-self.r_dom * self.expiry).exp() * sum).max_val(T::zero())
+        let Ok(smile) = flat(barrier_volatility(self.implied_vol(barrier))) else {
+            return T::from_f64(f64::NAN);
+        };
+        let surv = (T::one() - atm[0]).max_val(T::zero());
+        (base + surv * (cash(smile) - base)).max_val(T::zero())
     }
+
     pub fn price_double_no_touch(&self, lower: T, upper: T) -> T {
         if lower.val() >= upper.val()
             || self.spot.val() <= lower.val()
@@ -915,66 +840,34 @@ impl<T: Real> FxVannaVolgaSmile<T> {
         {
             return T::zero();
         }
-        let sig = self.sigma2.max_val(T::from_f64(1e-8));
-        let base = self.flat_double_no_touch(lower, upper, sig);
-        let sm = (self.implied_vol(lower) + self.implied_vol(upper)) * 0.5;
-        let surv = (base * (self.r_dom * self.expiry).exp())
-            .max_val(T::zero())
-            .min_val(T::one());
-        let eff = (sig + surv * (sm - sig)).max_val(T::from_f64(1e-8));
-        self.flat_double_no_touch(lower, upper, eff)
-    }
-    fn flat_knock_out(
-        &self,
-        strike: T,
-        barrier: T,
-        sig: T,
-        is_up_and_out: bool,
-        is_call: bool,
-    ) -> T {
-        if (is_up_and_out && self.spot.val() >= barrier.val())
-            || (!is_up_and_out && self.spot.val() <= barrier.val())
-        {
-            return T::zero();
+        let df = (-self.r_dom * self.expiry).exp();
+        let carry = (self.r_dom - self.r_for) * self.expiry;
+        if self.expiry.val() <= 0. || self.sigma2.val() <= 0. {
+            let f = self.spot * carry.exp();
+            return if f.val() <= lower.val() || f.val() >= upper.val() {
+                T::zero()
+            } else {
+                df
+            };
         }
-        let sv = sig.max_val(T::from_f64(1e-8));
-        let st = sv * self.expiry.max_val(T::from_f64(1e-12)).sqrt();
-        let sv2 = sv * sv;
-        let mu = (self.r_dom - self.r_for - sv2 * 0.5) / sv2;
-        let b_over_s = barrier / self.spot;
-        let log_b_over_s = b_over_s.ln();
-        let mu_plus_1_st = (mu + 1.0) * st;
-        let phi = if is_call { 1.0 } else { -1.0 };
-        let eta = if is_up_and_out { -1.0 } else { 1.0 };
-        let phi_t = T::from_f64(phi);
-        let eta_t = T::from_f64(eta);
-        let dfd = (-self.r_dom * self.expiry).exp();
-        let dff = (-self.r_for * self.expiry).exp();
-        let spot_leg = phi_t * self.spot * dff;
-        let strike_leg = phi_t * strike * dfd;
-        let x1 = (self.spot / strike).ln() / st + mu_plus_1_st;
-        let x2 = -log_b_over_s / st + mu_plus_1_st;
-        let y1 = (barrier * barrier / (self.spot * strike)).ln() / st + mu_plus_1_st;
-        let y2 = log_b_over_s / st + mu_plus_1_st;
-        let hs = b_over_s.pow(mu * 2.0);
-        let hs2 = hs * b_over_s * b_over_s;
-        let a = spot_leg * (phi_t * x1).norm_cdf() - strike_leg * (phi_t * (x1 - st)).norm_cdf();
-        let b = spot_leg * (phi_t * x2).norm_cdf() - strike_leg * (phi_t * (x2 - st)).norm_cdf();
-        let c = spot_leg * hs2 * (eta_t * y1).norm_cdf()
-            - strike_leg * hs * (eta_t * (y1 - st)).norm_cdf();
-        let d = spot_leg * hs2 * (eta_t * y2).norm_cdf()
-            - strike_leg * hs * (eta_t * (y2 - st)).norm_cdf();
-        let val = match (is_up_and_out, is_call, strike.val() > barrier.val()) {
-            (false, true, true) => a - c,
-            (false, true, false) => b - d,
-            (true, true, true) => T::zero(),
-            (true, true, false) => a - b + c - d,
-            (false, false, true) => a - b + c - d,
-            (false, false, false) => T::zero(),
-            (true, false, true) => b - d,
-            (true, false, false) => a - c,
+        let survival = |vol: T| {
+            fx_double_barrier::cash_probabilities(
+                self.spot,
+                lower,
+                upper,
+                vol * self.expiry.sqrt(),
+                carry,
+            )
+            .map(|pair| pair[0])
+            .unwrap_or_else(|_| T::from_f64(f64::NAN))
         };
-        val.max_val(T::zero())
+        let surv = survival(self.sigma2);
+        if self.flat_smile() || !surv.all_lanes_finite() {
+            return df * surv;
+        }
+        let sm = (self.implied_vol(lower) + self.implied_vol(upper)) * 0.5;
+        let eff = barrier_volatility(self.sigma2 + surv * (sm - self.sigma2));
+        df * survival(eff)
     }
     pub fn price_knock_out_barrier(
         &self,
@@ -983,17 +876,45 @@ impl<T: Real> FxVannaVolgaSmile<T> {
         is_up_and_out: bool,
         is_call: bool,
     ) -> T {
-        if (is_up_and_out && self.spot.val() >= barrier.val())
-            || (!is_up_and_out && self.spot.val() <= barrier.val())
-        {
+        if self.expiry.val() <= 0. || self.sigma2.val() <= 0. {
+            if self
+                .deterministic_hit_time(barrier, is_up_and_out)
+                .is_some()
+            {
+                return T::zero();
+            }
+            return garman_kohlhagen_price(
+                self.spot,
+                strike,
+                self.sigma2,
+                self.expiry,
+                self.r_dom,
+                self.r_for,
+                is_call,
+            );
+        }
+        let flat = FlatOut {
+            dd: (-self.r_dom * self.expiry).exp(),
+            df: (-self.r_for * self.expiry).exp(),
+            t: self.expiry,
+            k: strike,
+            h: barrier,
+            up: is_up_and_out,
+            call: is_call,
+        };
+        if touched(self.spot, barrier, is_up_and_out) || flat.unreachable() {
             return T::zero();
         }
-        let sig = self.sigma2.max_val(T::from_f64(1e-8));
-        let base = self.flat_knock_out(strike, barrier, sig, is_up_and_out, is_call);
-        let hit = self.flat_one_touch(barrier, sig, is_up_and_out, false);
-        let surv = (T::one() - hit).max_val(T::zero());
-        let sm = self.implied_vol(strike).max_val(T::from_f64(1e-8));
-        let smile = self.flat_knock_out(strike, barrier, sm, is_up_and_out, is_call);
+        let Ok((base, surv)) = flat.price_and_survival(self.spot, self.sigma2) else {
+            return T::from_f64(f64::NAN);
+        };
+        if self.flat_smile() {
+            return base;
+        }
+        let vol = barrier_volatility(self.implied_vol(strike));
+        let Ok((smile, _)) = flat.price_and_survival(self.spot, vol) else {
+            return T::from_f64(f64::NAN);
+        };
         (base + surv * (smile - base)).max_val(T::zero())
     }
 }
@@ -1030,39 +951,64 @@ pub struct FxKikoOptionSpec<T: Real = f64> {
     pub lower_is_ko_upper_is_ki: bool,
 }
 
+/// Independent continuous triggers. Paths surviving the knockout pay only
+/// if they have touched the other wall at least once by expiry.
 pub fn price_fx_kiko_option<T: Real>(s: &FxKikoOptionSpec<T>) -> T {
-    let quote = FxSmileQuote {
-        atm_vol: s.vol,
-        rr_25d: T::zero(),
-        bf_25d: T::zero(),
-    };
-    let smile = FxVannaVolgaSmile::new(s.spot, s.r_dom, s.r_for, s.expiry, quote);
-    let do_l = smile.price_knock_out_barrier(s.strike, s.lower_barrier, false, s.is_call);
-    let uo_u = smile.price_knock_out_barrier(s.strike, s.upper_barrier, true, s.is_call);
-    let van = garman_kohlhagen_price(
-        s.spot, s.strike, s.vol, s.expiry, s.r_dom, s.r_for, s.is_call,
-    )
-    .max_val(T::from_f64(1e-12));
-    // Double-knock-out (DKO) via Ikeda-Kunitomo survival probability reflection product
-    let dnt_prob = (price_fx_double_no_touch(
-        s.spot,
-        s.lower_barrier,
-        s.upper_barrier,
-        s.vol,
-        s.expiry,
-        s.r_dom,
-        s.r_for,
-    ) * (s.r_dom * s.expiry).exp())
-    .max_val(T::zero())
-    .min_val(T::one());
-    let single_ko_min = do_l.min_val(uo_u);
-    let dko = (do_l * uo_u / van * (T::from_f64(0.5) + dnt_prob * 0.5))
-        .min_val(single_ko_min)
-        .max_val(T::zero());
-    if s.lower_is_ko_upper_is_ki {
-        (do_l - dko).max_val(T::zero())
+    let up = !s.lower_is_ko_upper_is_ki;
+    let (ko, ki) = if up {
+        (s.upper_barrier, s.lower_barrier)
     } else {
-        (uo_u - dko).max_val(T::zero())
+        (s.lower_barrier, s.upper_barrier)
+    };
+    if touched(s.spot, ko, up) {
+        return T::zero();
+    }
+    let knocked_in = touched(s.spot, ki, !up);
+    if s.expiry.val() <= 0. || s.vol.val() <= 0. {
+        let f = s.spot * ((s.r_dom - s.r_for) * s.expiry.max_val(T::zero())).exp();
+        return if touched(f, ko, up) || (!knocked_in && !touched(f, ki, !up)) {
+            T::zero()
+        } else {
+            garman_kohlhagen_price(
+                s.spot, s.strike, s.vol, s.expiry, s.r_dom, s.r_for, s.is_call,
+            )
+        };
+    }
+    let out = FlatOut {
+        dd: (-s.r_dom * s.expiry).exp(),
+        df: (-s.r_for * s.expiry).exp(),
+        t: s.expiry,
+        k: s.strike,
+        h: ko,
+        up,
+        call: s.is_call,
+    };
+    let Ok((single, _)) = out.price_and_survival(s.spot, s.vol) else {
+        return T::from_f64(f64::NAN);
+    };
+    if knocked_in || out.unreachable() {
+        return single;
+    }
+    let double = FxDoubleBarrier {
+        side: if s.is_call {
+            FxOptionSide::Call
+        } else {
+            FxOptionSide::Put
+        },
+        spot: s.spot,
+        strike: s.strike,
+        lower: s.lower_barrier,
+        upper: s.upper_barrier,
+        // Time-change to one year so the total deviation carries expiry risk.
+        time: 1.,
+        volatility: s.vol * s.expiry.sqrt(),
+        domestic_df: out.dd,
+        foreign_df: out.df,
+        previously_touched: false,
+    };
+    match double.price() {
+        Ok(v) => (single - v.knock_out).max_val(T::zero()),
+        Err(_) => T::from_f64(f64::NAN),
     }
 }
 
@@ -1081,23 +1027,51 @@ pub struct FxWindowBarrierSpec<T: Real = f64> {
     pub is_call: bool,
 }
 
+/// A continuous zero-rebate knockout monitored over the clipped, inclusive
+/// interval. A zero-width interval is one observation. Returns NaN if the
+/// conditional valuation cannot be resolved.
 pub fn price_fx_window_barrier_option<T: Real>(s: &FxWindowBarrierSpec<T>) -> T {
-    let t_exp = s.expiry.max_val(T::from_f64(1e-12));
-    let van = garman_kohlhagen_price(s.spot, s.strike, s.vol, t_exp, s.r_dom, s.r_for, s.is_call);
-    let q = FxSmileQuote {
-        atm_vol: s.vol,
-        rr_25d: T::zero(),
-        bf_25d: T::zero(),
-    };
-    let smile = FxVannaVolgaSmile::new(s.spot, s.r_dom, s.r_for, t_exp, q);
-    let full = smile.price_knock_out_barrier(s.strike, s.barrier, s.is_up_and_out, s.is_call);
-    let t1 = s.window_start.max_val(T::zero()).min_val(t_exp);
-    let t2 = s.window_end.max_val(t1).min_val(t_exp);
-    let w = (t2 - t1) / t_exp;
-    // Heynen & Kat (1994) terminal-to-window correlation \rho_w = \sqrt{t_2 / T}
-    let rho_w = (t2 / t_exp).max_val(T::zero()).sqrt();
-    let w_eff = w * (T::from_f64(0.5) * (T::one() + rho_w));
-    van + (full - van) * w_eff
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let t = s.expiry.max_val(T::zero());
+        let start = s.window_start.max_val(T::zero()).min_val(t);
+        let end = s.window_end.max_val(start).min_val(t);
+        if start.val() == 0. && touched(s.spot, s.barrier, s.is_up_and_out) {
+            return Ok(T::zero());
+        }
+        if end.val() == 0. || s.vol.val() <= 0. || s.spot.val() == 0. || s.barrier.val() <= 0. {
+            let hit = |u: T| {
+                touched(
+                    s.spot * ((s.r_dom - s.r_for) * u).exp(),
+                    s.barrier,
+                    s.is_up_and_out,
+                )
+            };
+            return Ok(if hit(start) || hit(end) {
+                T::zero()
+            } else {
+                garman_kohlhagen_price(s.spot, s.strike, s.vol, t, s.r_dom, s.r_for, s.is_call)
+            });
+        }
+        let flat = FlatOut {
+            dd: (-s.r_dom * t).exp(),
+            df: (-s.r_for * t).exp(),
+            t,
+            k: s.strike,
+            h: s.barrier,
+            up: s.is_up_and_out,
+            call: s.is_call,
+        };
+        if end.val() == t.val() {
+            if flat.unreachable() {
+                return Ok(T::zero());
+            }
+            if start.val() == 0. {
+                return flat.price_and_survival(s.spot, s.vol).map(|p| p.0);
+            }
+        }
+        flat.window_price(s.spot, s.vol, start, end)
+    })
+    .unwrap_or_else(|_| T::from_f64(f64::NAN))
 }
 
 #[derive(Clone, Debug)]

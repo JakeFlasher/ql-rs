@@ -1465,6 +1465,8 @@ struct SwaptionPrep<T: Real> {
     v_x: T,
     sqrt_v_x: T,
     fixed_pv: T,
+    // A future with zero loading offsets the exercise cost in every state.
+    live_fixed_pv: T,
     float_pv: T,
     swap_pv: T,
 }
@@ -1491,15 +1493,18 @@ fn lse_shifted<T: Real>(l: &[T], b: &[T], x: T) -> (T, T, f64) {
 
 /// Solve the unique critical Schwartz-1F state $x^*$ via safeguarded Newton + 1D IFT lift.
 fn solve_critical_state_ift<T: Real>(p: &SwaptionPrep<T>) -> Res<T> {
-    let betas: Vec<T> = p.legs.iter().map(|l| l.beta).collect();
-    let l_ad: Vec<T> = p
-        .legs
-        .iter()
-        .map(|l| (l.weight * l.forward).ln() - l.beta * l.beta * p.v_x * 0.5)
-        .collect();
+    let mut betas = Vec::with_capacity(p.legs.len());
+    let mut l_ad = Vec::with_capacity(p.legs.len());
+    for l in p.legs.iter().filter(|l| l.beta.val() > 0.) {
+        betas.push(l.beta);
+        l_ad.push(fin(
+            (l.weight * l.forward).ln() - l.beta * l.beta * p.v_x * 0.5
+        )?);
+    }
     let lf: Vec<f64> = l_ad.iter().map(|x| x.val()).collect();
     let bf: Vec<f64> = betas.iter().map(|x| x.val()).collect();
-    let (log_c, log_cf) = (p.fixed_pv.ln(), p.fixed_pv.val().ln());
+    let log_c = fin(p.live_fixed_pv.ln())?;
+    let log_cf = log_c.val();
 
     let (l0, b_bar, _) = lse_shifted(&lf, &bf, 0.0);
     let (b_min, b_max) = bf.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), &b| {
@@ -1509,26 +1514,24 @@ fn solve_critical_state_ift<T: Real>(p: &SwaptionPrep<T>) -> Res<T> {
     let (a, b) = (delta / b_max, delta / b_min);
     let pad = 1e-11 * (1.0 + a.abs().max(b.abs()));
     let (x_lo, x_hi) = (a.min(b) - pad, a.max(b) + pad);
+    let guess = delta / b_bar;
+    if !x_lo.is_finite() || !x_hi.is_finite() || !guess.is_finite() {
+        return Err(NumericalFailure("non-finite swaption root bracket"));
+    }
 
     let h_dh = |x: f64| {
         let (v, dv, _) = lse_shifted(&lf, &bf, x);
         (v - log_cf, dv)
     };
-    let mut x_star = newton_safe_solve_with_guess(
-        h_dh,
-        x_lo,
-        x_hi,
-        (delta / b_bar).clamp(x_lo, x_hi),
-        1e-15,
-        64,
-    )
-    .map_err(|_| NumericalFailure("swaption Newton failed"))?;
+    let mut x_star =
+        newton_safe_solve_with_guess(h_dh, x_lo, x_hi, guess.clamp(x_lo, x_hi), 1e-15, 64)
+            .map_err(|_| NumericalFailure("swaption Newton failed"))?;
     for _ in 0..3 {
         let (h, dh) = h_dh(x_star);
         if h.abs() <= 4.0 * f64::EPSILON * (1.0 + log_cf.abs()) {
             break;
         }
-        x_star -= h / dh;
+        x_star = fin(x_star - h / dh)?;
     }
     let (_, hp, h2) = lse_shifted(&l_ad, &betas, T::from_f64(x_star));
     let f_ift = |x: T| lse_shifted(&l_ad, &betas, x).0 - log_c;
@@ -1580,6 +1583,7 @@ impl<T: Real> DatedCommoditySwaption<T> {
                 v_x: z,
                 sqrt_v_x: z,
                 fixed_pv: z,
+                live_fixed_pv: z,
                 float_pv: z,
                 swap_pv: z,
             });
@@ -1589,7 +1593,7 @@ impl<T: Real> DatedCommoditySwaption<T> {
         let v_x = model.state_variance(t_e)?;
         let sqrt_v_x = sqrt_pos(v_x);
         let mut legs = Vec::with_capacity(self.periods.len());
-        let (mut fixed_pv, mut float_pv) = (z, z);
+        let (mut fixed_pv, mut float_pv, mut live_fixed_pv, mut swap_pv) = (z, z, z, z);
         for p in &self.periods {
             let weight = p.notional * disc.at(p.payment_date)?;
             let beta = model.futures_loading(t_e, yf_nonneg(dc, as_of, p.futures_maturity)?)?;
@@ -1599,16 +1603,23 @@ impl<T: Real> DatedCommoditySwaption<T> {
                 beta,
                 nu: beta * sqrt_v_x,
             });
-            fixed_pv += weight * p.fixed_price;
+            // Net deterministic periods before summing so a large offsetting
+            // pair cannot erase the strike on a smaller live period.
+            let fixed = weight * p.fixed_price;
+            let spread = weight * (p.forward_price - p.fixed_price);
+            fixed_pv += fixed;
             float_pv += weight * p.forward_price;
+            live_fixed_pv += if beta.val() == 0. { -spread } else { fixed };
+            swap_pv += spread;
         }
         Ok(SwaptionPrep {
             legs,
             v_x,
             sqrt_v_x,
             fixed_pv: fin(fixed_pv)?,
+            live_fixed_pv: fin(live_fixed_pv)?,
             float_pv: fin(float_pv)?,
-            swap_pv: fin(float_pv - fixed_pv)?,
+            swap_pv: fin(swap_pv)?,
         })
     }
 
@@ -1622,9 +1633,9 @@ impl<T: Real> DatedCommoditySwaption<T> {
 
     fn trivial_npv(&self, p: &SwaptionPrep<T>) -> Option<T> {
         let opt = self.opt_type();
-        if p.fixed_pv.val() <= 0.0 {
+        if p.live_fixed_pv.val() <= 0.0 {
             Some(if opt.is_call() { p.swap_pv } else { T::zero() })
-        } else if p.v_x.val() <= 0.0 {
+        } else if p.v_x.val() <= 0.0 || p.legs.iter().all(|l| l.beta.val() == 0.) {
             Some(intrinsic(opt, p.swap_pv))
         } else {
             None
@@ -1643,45 +1654,50 @@ impl<T: Real> DatedCommoditySwaption<T> {
             let z = T::zero();
             let prep = self.prepare(as_of, dc, disc, model)?;
             let opt = self.opt_type();
-            let (mut npv, cx, cz, use_k) = if let Some(v) = self.trivial_npv(&prep) {
-                (v, None, None, false)
+            let (mut npv, cx, cz) = if let Some(v) = self.trivial_npv(&prep) {
+                (v, None, None)
             } else {
                 let x_star = solve_critical_state_ift(&prep)?;
                 let z_star = fin(x_star / prep.sqrt_v_x)?;
-                let extreme = z_star.val().abs() > 38.0
-                    && prep
-                        .legs
-                        .iter()
-                        .all(|l| (z_star.val() - l.nu.val()).abs() > 38.0);
-                let v = if !extreme {
-                    z
-                } else {
-                    match (opt.is_call(), z_star.val() < 0.0) {
-                        (true, true) => prep.swap_pv,
-                        (false, false) => -prep.swap_pv,
-                        _ => z,
-                    }
-                };
-                (v, Some(x_star), Some(z_star), !extreme)
+                (z, Some(x_star), Some(z_star))
             };
             let mut components = Vec::with_capacity(prep.legs.len());
+            let mut exercise_cost = z;
             for (i, l) in prep.legs.iter().enumerate() {
-                let (ks, pv) = if let (true, Some(x_star)) = (use_k, cx) {
-                    let k = l.forward * (l.beta * x_star - l.beta * l.beta * prep.v_x * 0.5).exp();
-                    let p = l.weight * black_std(opt, l.forward, k, l.nu);
-                    npv += p;
-                    (fin(k)?, fin(p)?)
+                let critical_strike = if let Some(x_star) = cx {
+                    let k = fin(
+                        l.forward * (l.beta * x_star - l.beta * l.beta * prep.v_x * 0.5).exp()
+                    )?;
+                    if l.beta.val() > 0. {
+                        exercise_cost += l.weight * k;
+                    }
+                    k
                 } else {
-                    (self.periods[i].fixed_price, z)
+                    self.periods[i].fixed_price
                 };
                 components.push(CommoditySwaptionComponent {
                     period: i,
                     weight: l.weight,
                     forward_price: l.forward,
-                    critical_strike: ks,
+                    critical_strike,
                     total_std_dev: fin(l.nu)?,
-                    option_pv: pv,
+                    option_pv: z,
                 });
+            }
+            if cx.is_some() {
+                // Large, nearly cancelling log terms can lose the common strike scale.
+                // At the exercise boundary the weighted strikes must fund the fixed leg.
+                let scale = fin(prep.live_fixed_pv / fin(exercise_cost)?)?;
+                for (component, leg) in components.iter_mut().zip(&prep.legs) {
+                    if leg.beta.val() == 0. {
+                        continue;
+                    }
+                    component.critical_strike = fin(component.critical_strike * scale)?;
+                    component.option_pv =
+                        fin(leg.weight
+                            * black_std(opt, leg.forward, component.critical_strike, leg.nu))?;
+                    npv += component.option_pv;
+                }
             }
             Ok(DatedCommoditySwaptionValuation {
                 npv: fin(npv)?,
@@ -1695,8 +1711,8 @@ impl<T: Real> DatedCommoditySwaption<T> {
         })
     }
 
-    /// Independent 1D Gauss–Hermite state-space integration of the exact Schwartz-1F swap payoff
-    /// (cross-validates [`Self::price_jamshidian`] to `< 1e-13` for `gh_order = 64`).
+    /// Gauss–Hermite integration of the Schwartz-1F payoff using the same exercise
+    /// boundary as [`Self::price_jamshidian`]. Check convergence by increasing the order.
     pub fn price_gauss_hermite(
         &self,
         as_of: Date,
@@ -1713,30 +1729,47 @@ impl<T: Real> DatedCommoditySwaption<T> {
             if let Some(npv) = self.trivial_npv(&prep) {
                 return fin(npv);
             }
-            let z_star = solve_critical_state_ift(&prep)? / prep.sqrt_v_x;
+            let z_star = fin(solve_critical_state_ift(&prep)? / prep.sqrt_v_x)?;
             let rule = gauss_hermite(gh_order, 0.5).map_err(|_| NumericalFailure("GH(0.5)"))?;
-            let (inv, payer_tail) = (1.0 / TAU.sqrt(), z_star.val() >= 0.0);
-            let sgn = if payer_tail { 1.0 } else { -1.0 };
-            let exp_s = |e: T| if e.val() > -700.0 { e.exp() } else { T::zero() };
-            let mut otm = T::zero();
-            for (&y, &w) in rule.nodes().iter().zip(rule.weights()) {
-                if y <= 0.0 {
-                    continue;
+            // Normalize at the origin so reflection is continuous even at low order.
+            let nodes: Vec<_> = rule
+                .nodes()
+                .iter()
+                .zip(rule.weights())
+                .map(|(&y, &w)| {
+                    let z = HALF_LINE_GH_SCALE * y * y;
+                    (z, w * (y * y - z * z * 0.5).exp())
+                })
+                .collect();
+            let mass = nodes.iter().map(|&(_, w)| w).sum::<f64>() * 2.;
+            // Each futures term tilts the normal by its own total volatility.
+            // Integrate the smaller tail so a distant peak cannot fall beyond the nodes.
+            let upper_tail = |edge: T| {
+                let reflect = edge.val() < 0.;
+                let a = if reflect { -edge } else { edge };
+                let mut sum = T::zero();
+                for &(z, w) in &nodes {
+                    if w > 0. && a.val() < 39. {
+                        sum += (-a * (a * 0.5 + z)).exp() * w;
+                    }
                 }
-                let y2 = y * y;
-                let z = z_star + (sgn * HALF_LINE_GH_SCALE * y2);
-                let mut val = -prep.fixed_pv * exp_s(T::from_f64(y2) - z * z * 0.5) * sgn;
-                for l in &prep.legs {
-                    let d = z - l.nu;
-                    val += l.weight * l.forward * exp_s(T::from_f64(y2) - d * d * 0.5) * sgn;
-                }
-                otm += val * (2.0 * w * HALF_LINE_GH_SCALE * inv);
+                let tail = sum / mass;
+                if reflect { T::one() - tail } else { tail }
+            };
+            let sign = opt_sign(self.opt_type());
+            let mut value = -prep.live_fixed_pv * upper_tail(z_star * sign);
+            for l in prep.legs.iter().filter(|l| l.beta.val() > 0.) {
+                value += l.weight * l.forward * upper_tail((z_star - l.nu) * sign);
             }
-            fin(match (self.opt_type().is_call(), payer_tail) {
-                (true, true) | (false, false) => otm,
-                (false, true) => otm - prep.swap_pv,
-                (true, false) => otm + prep.swap_pv,
-            })
+            let npv = fin(value * sign)?;
+            let lower = intrinsic(self.opt_type(), prep.swap_pv);
+            let tol = 64. * f64::EPSILON * prep.live_fixed_pv.val().max(prep.swap_pv.val().abs());
+            if npv.val() < lower.val() - tol {
+                return Err(NumericalFailure(
+                    "swaption quadrature below intrinsic value",
+                ));
+            }
+            Ok(if npv.val() < lower.val() { lower } else { npv })
         })
     }
 }

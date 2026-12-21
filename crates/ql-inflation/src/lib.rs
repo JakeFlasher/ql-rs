@@ -880,6 +880,24 @@ pub fn jarrow_yildirim_yoy_moments<T: Real>(
     };
     (conv, var)
 }
+
+fn jy_total_vol<T: Real>(variance: T) -> T {
+    // At a deterministic fixing the sqrt derivative is singular.
+    if variance.val() == 0. {
+        T::zero()
+    } else {
+        variance.sqrt()
+    }
+}
+
+fn jy_optionlet<T: Real>(forward: T, strike: T, gap: T, std_dev: T, cap: bool) -> T {
+    // A centered derivative at a deterministic tie preserves cap-floor parity.
+    if (forward.val() == 0. || std_dev.val() == 0.) && gap.val() == 0. {
+        return gap * if cap { 0.5 } else { -0.5 };
+    }
+    ql_vol::black76_with_difference(forward, strike, gap, std_dev, T::one(), cap)
+}
+
 pub fn price_yoy_capfloor_jarrow_yildirim<T: Real>(
     instrument: &YoYInflationCapFloor<T>,
     discount: &impl YieldTermStructure<T>,
@@ -908,27 +926,17 @@ pub fn price_yoy_capfloor_jarrow_yildirim<T: Real>(
         let gross = ratio * conv.exp();
         fwds.push(gross - 1.0);
         let df = discount.discount_factor(t1);
-        let st = var.sqrt();
-        let price_let = |k_rate: T, omega: f64| {
-            let omega_t = T::from_f64(omega);
-            if g.val().abs() < 1e-14 {
-                return (omega_t * (instrument.spread - k_rate)).max_val(T::zero());
-            }
-            let strike = ((k_rate - instrument.spread) / g + 1.0).max_val(T::from_f64(1e-8));
-            let unit = if st.val() <= 1e-14 {
-                (omega_t * (gross - strike)).max_val(T::zero())
-            } else {
-                let d1 = ((gross / strike).ln() + var * 0.5) / st;
-                let d2 = d1 - st;
-                omega_t * (gross * (omega_t * d1).norm_cdf() - strike * (omega_t * d2).norm_cdf())
-            };
-            g * unit
+        let st = jy_total_vol(var);
+        let price_let = |k: T, cap| {
+            // Scale the gross CPI ratio instead of dividing the strike by gearing.
+            let net = k - instrument.spread;
+            jy_optionlet(g * gross, g + net, g.mul_add(gross - 1., -net), st, cap)
         };
         if let Some(k) = instrument.cap_rate {
-            cap_npv += instrument.notional * df * price_let(k, 1.0);
+            cap_npv += instrument.notional * df * price_let(k, true);
         }
         if let Some(k) = instrument.floor_rate {
-            floor_npv += instrument.notional * df * price_let(k, -1.0);
+            floor_npv += instrument.notional * df * price_let(k, false);
         }
     }
     let npv = match instrument.cap_floor_type {
@@ -1293,14 +1301,13 @@ pub fn price_zciis_capfloor_jarrow_yildirim<T: Real>(
     let ln_one_plus_k_t = one_plus_k.ln() * t;
     let k_tot = ln_one_plus_k_t.exp();
     let (_, var_cpi) = jarrow_yildirim_yoy_moments(params, 0.0, t);
-    let std = var_cpi.max_val(T::from_f64(1e-16)).sqrt();
-    let d1 = ((f_ratio / k_tot).ln() + var_cpi * 0.5) / std;
-    let d2 = d1 - std;
-    let undiscounted = if spec.is_cap {
-        f_ratio * d1.norm_cdf() - k_tot * d2.norm_cdf()
-    } else {
-        k_tot * (-d2).norm_cdf() - f_ratio * (-d1).norm_cdf()
-    };
+    let undiscounted = jy_optionlet(
+        f_ratio,
+        k_tot,
+        f_ratio - k_tot,
+        jy_total_vol(var_cpi),
+        spec.is_cap,
+    );
     let imp_ann = (ln_f_ratio / t).exp() - T::one();
     ZciisCapFloorValuation {
         npv: spec.notional * df * undiscounted,

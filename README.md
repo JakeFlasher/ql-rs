@@ -26,6 +26,8 @@ are optional.
 To inspect the desk workstation, print one plain-text frame. Replace
 `--dump-frame` with `--snapshot` for five market scenarios or `--frames 10`
 for ten ticks. Omit `--plain` for ANSI rendering.
+The frame flags adjusted inputs, default curves and prior portfolio marks.
+Unavailable tab metrics display as `n/a`.
 
 ```sh
 cargo run --release --locked -p ql-terminal -- --dump-frame --plain

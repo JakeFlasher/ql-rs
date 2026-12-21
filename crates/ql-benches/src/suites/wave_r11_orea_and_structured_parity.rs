@@ -6,14 +6,13 @@
 //! These 5 suites extend [`crate::extended_parity_suite_registry`] from 5 to 10 suites
 //! while leaving the frozen 210-suite [`crate::benchmark_suite_registry`] untouched.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::sync::Arc;
 
 use crate::harness::{
-    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, max_abs_diff,
-    patch_row_parity, run_comparison_ordered, zero_sample_row,
+    BenchConfig, ComparisonRow, def_ordered_forwarders, max_abs_diff, patch_row_parity,
+    run_comparison_ordered, zero_sample_row,
 };
 use ql_ad::{Real, TapeScope};
 use ql_credit::{
@@ -496,8 +495,8 @@ pub fn benchmark_crif_simm_v28_portfolio_aggregation_ordered(
     let id = "r11_01_crif_simm_v28_portfolio_aggregation";
     let desc = "ISDA SIMM v2.8 multi-risk-class CRIF aggregation: repeated raw per-trade bucket reconstruction vs pre-bucketed canonical netted CRIF";
     let tol = 1e-12;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -521,17 +520,13 @@ pub fn benchmark_crif_simm_v28_portfolio_aggregation_ordered(
         ]
     };
 
-    let last_base = RefCell::new(SimmBatchTrace::default());
-    let last_sota = RefCell::new(SimmBatchTrace::default());
+    let mut base = SimmBatchTrace::default();
+    let mut sota = SimmBatchTrace::default();
 
     let row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -547,7 +542,7 @@ pub fn benchmark_crif_simm_v28_portfolio_aggregation_ordered(
                 trace.record(&rep.call, &rep.post);
             }
             let summary = trace.summary();
-            *last_base.borrow_mut() = trace;
+            base = trace;
             summary
         },
         || {
@@ -563,13 +558,11 @@ pub fn benchmark_crif_simm_v28_portfolio_aggregation_ordered(
                 trace.record(&rep.call, &rep.post);
             }
             let summary = trace.summary();
-            *last_sota.borrow_mut() = trace;
+            sota = trace;
             summary
         },
     );
 
-    let base = last_base.into_inner();
-    let sota = last_sota.into_inner();
     assert_eq!(base.call_im.len(), overlays.len());
     assert_eq!(sota.call_im.len(), overlays.len());
     assert!(
@@ -754,8 +747,8 @@ pub fn benchmark_cg_xva_reverse_aad_netting_set_greeks_ordered(
     let id = "r11_02_cg_xva_reverse_aad_netting_set_greeks";
     let desc = "CgXvaEngine netting-set CVA & Total-XVA Greeks: 2*N central-FD MC bump-and-revalue vs single-pass ArenaTape reverse-mode AAD";
     let tol = 1e-4;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -770,17 +763,13 @@ pub fn benchmark_cg_xva_reverse_aad_netting_set_greeks_ordered(
     );
     let h = 1e-6_f64;
 
-    let last_fd = RefCell::new(CgXvaGreeksOutput::default());
-    let last_aad = RefCell::new(CgXvaGreeksOutput::default());
+    let mut fd = CgXvaGreeksOutput::default();
+    let mut aad = CgXvaGreeksOutput::default();
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -832,7 +821,7 @@ pub fn benchmark_cg_xva_reverse_aad_netting_set_greeks_ordered(
                 tape_ops: 0,
             };
             let summary = out.summary();
-            *last_fd.borrow_mut() = out;
+            fd = out;
             summary
         },
         || {
@@ -847,13 +836,11 @@ pub fn benchmark_cg_xva_reverse_aad_netting_set_greeks_ordered(
                 tape_ops: rep.tape_ops,
             };
             let summary = out.summary();
-            *last_aad.borrow_mut() = out;
+            aad = out;
             summary
         },
     );
 
-    let fd = last_fd.into_inner();
-    let aad = last_aad.into_inner();
     assert!(aad.tape_ops > 0, "AAD sweep must record ArenaTape ops");
     assert_eq!(fd.cva_grads.len(), fd.total_xva_grads.len());
     let primal = max_abs_diff(
@@ -1161,8 +1148,8 @@ pub fn benchmark_dag_dual2_pnl_explain_and_par_conversion_ordered(
     let id = "r11_03_dag_dual2_pnl_explain_and_par_conversion";
     let desc = "Historical scenario P&L + Par DV01: full-reval multi-curve re-bootstrap per scenario vs cached Dual2 Hessian Taylor + ZeroToParConverter";
     let tol = 5e-4;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -1228,17 +1215,13 @@ pub fn benchmark_dag_dual2_pnl_explain_and_par_conversion_ordered(
 
     let pnl_engine = PnlExplainEngine::new();
     let fd_bump = 1e-5_f64;
-    let last_base = RefCell::new(PnlParBatchOutput::default());
-    let last_sota = RefCell::new(PnlParBatchOutput::default());
+    let mut last_base = PnlParBatchOutput::default();
+    let mut sota = PnlParBatchOutput::default();
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -1276,7 +1259,7 @@ pub fn benchmark_dag_dual2_pnl_explain_and_par_conversion_ordered(
                 usd_par_dv01,
             };
             let summary = out.summary();
-            *last_base.borrow_mut() = out;
+            last_base = out;
             summary
         },
         || {
@@ -1344,13 +1327,12 @@ pub fn benchmark_dag_dual2_pnl_explain_and_par_conversion_ordered(
                 usd_par_dv01,
             };
             let summary = out.summary();
-            *last_sota.borrow_mut() = out;
+            sota = out;
             summary
         },
     );
 
-    let base = last_base.into_inner();
-    let sota = last_sota.into_inner();
+    let base = last_base;
     assert_eq!(base.scenario_pnls.len(), n_scenarios);
 
     // Check first-order P&L invariance across all par stresses after timing.
@@ -1517,8 +1499,8 @@ pub fn benchmark_multileg_bermudan_lgm_convolution_vs_fd_ordered(
     let id = "r11_04_multileg_bermudan_lgm_convolution_vs_fd";
     let desc = "DatedMultiLegOption 3-leg Bermudan: fine Crank-Nicolson Rannacher LgmFdSolver PDE rollback vs single-step Hagan LgmConvolutionSolver";
     let tol = 5e-4;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -1537,17 +1519,13 @@ pub fn benchmark_multileg_bermudan_lgm_convolution_vs_fd_ordered(
     )
     .expect("Hagan convolution solver");
 
-    let last_fd = RefCell::new(BermudanValuationTrace::default());
-    let last_conv = RefCell::new(BermudanValuationTrace::default());
+    let mut fd = BermudanValuationTrace::default();
+    let mut conv = BermudanValuationTrace::default();
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -1555,7 +1533,7 @@ pub fn benchmark_multileg_bermudan_lgm_convolution_vs_fd_ordered(
                 .price(black_box(&opt), as_of, &lgm, &disc, &fwd, &dc)
                 .expect("FD Bermudan");
             let npv = v.npv;
-            *last_fd.borrow_mut() = BermudanValuationTrace {
+            fd = BermudanValuationTrace {
                 npv: v.npv,
                 underlying_npv: v.underlying_npv,
                 european_npvs: v.european_npvs,
@@ -1567,7 +1545,7 @@ pub fn benchmark_multileg_bermudan_lgm_convolution_vs_fd_ordered(
                 .price(black_box(&opt), as_of, &lgm, &disc, &fwd, &dc)
                 .expect("Conv Bermudan");
             let npv = v.npv;
-            *last_conv.borrow_mut() = BermudanValuationTrace {
+            conv = BermudanValuationTrace {
                 npv: v.npv,
                 underlying_npv: v.underlying_npv,
                 european_npvs: v.european_npvs,
@@ -1576,7 +1554,6 @@ pub fn benchmark_multileg_bermudan_lgm_convolution_vs_fd_ordered(
         },
     );
 
-    let (fd, conv) = (last_fd.into_inner(), last_conv.into_inner());
     let max_diff = max_abs_diff(
         "Bermudan and underlying",
         &[fd.npv, fd.underlying_npv],
@@ -1849,8 +1826,8 @@ pub fn benchmark_rpa_analytic_jamshidian_vs_hybrid_mc_ordered(
     let id = "r11_05_rpa_analytic_jamshidian_vs_hybrid_mc";
     let desc = "RiskParticipationAgreement dual-curve Hull-White 1F: pathwise survival-weighted HW Monte Carlo vs analytic Jamshidian option representation";
     let tol = 5e-4;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let timing = BenchConfig::one_per_sample(1, 5);
+    if timing.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -1902,17 +1879,13 @@ pub fn benchmark_rpa_analytic_jamshidian_vs_hybrid_mc_ordered(
     .expect("dual-curve swap RPA");
 
     let n_paths = if wide { 32_768usize } else { 16_384usize };
-    let last_mc = RefCell::new(RpaCompareTrace::default());
-    let last_analytic = RefCell::new(RpaCompareTrace::default());
+    let mut mc = RpaCompareTrace::default();
+    let mut an = RpaCompareTrace::default();
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        timing,
         tol,
         reversed,
         || {
@@ -1928,7 +1901,7 @@ pub fn benchmark_rpa_analytic_jamshidian_vs_hybrid_mc_ordered(
                 0x2026_1105,
             );
             let summary = out.summary();
-            *last_mc.borrow_mut() = out;
+            mc = out;
             summary
         },
         || {
@@ -1941,12 +1914,11 @@ pub fn benchmark_rpa_analytic_jamshidian_vs_hybrid_mc_ordered(
                 option_pvs: v.option_pvs,
             };
             let summary = out.summary();
-            *last_analytic.borrow_mut() = out;
+            an = out;
             summary
         },
     );
 
-    let (mc, an) = (last_mc.into_inner(), last_analytic.into_inner());
     assert!(an.protection_leg_npv > 0.0 && an.fair_fee_rate > 0.0);
     let max_diff = max_abs_diff(
         "RPA protection leg, fee and NPV",

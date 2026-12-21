@@ -6,7 +6,9 @@
 use crate::dated_bond_option::{DatedBondOptionError, DatedBondTerms, DatedFixedBondSpec};
 use ql_ad::{Real, TapeScope};
 use ql_curves::{Compounding, YieldTermStructure};
-use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period, TimeError};
+use ql_time::{
+    BitsetCalendar, BusinessDayConvention, Date, DayCounter, Frequency, Period, TimeError,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -119,7 +121,9 @@ fn bond_accrued_per_100(bond: &DatedBondTerms, settle: Date) -> Res<f64> {
 fn validate_repo_compounding(cmp: Compounding) -> Res<()> {
     match cmp {
         Compounding::Simple | Compounding::Continuous => Ok(()),
-        Compounding::Compounded(f) if f.periods_per_year() > 0 => Ok(()),
+        Compounding::Compounded(f) if !matches!(f, Frequency::Once | Frequency::NoFrequency) => {
+            Ok(())
+        }
         _ => Err(E::InvalidInput),
     }
 }
@@ -1007,7 +1011,7 @@ impl DiscountingBondTrsEngine {
         // 2. Bond cashflows pass-through sub-leg (QuantExt leg #1)
         let last_val = *trs.valuation_dates.last().ok_or(E::InvalidDates)?;
         let mut bond_cfs_pv = T::zero();
-        for (cf_date, amt) in collect_bond_cashflows_in_window(&trs.bond, settles[0], last_settle) {
+        for (detach, cf_date, amt) in trs.bond.cashflows_in_window(settles[0], last_settle) {
             let imm_pay = || {
                 advance_bdays(
                     &trs.bond_calendar,
@@ -1022,7 +1026,7 @@ impl DiscountingBondTrsEngine {
             } else {
                 let idx = settles
                     .windows(2)
-                    .position(|w| cf_date > w[0] && cf_date <= w[1])
+                    .position(|w| detach > w[0] && detach <= w[1])
                     .ok_or(E::InvalidDates)?;
                 match (idx..trs.payment_dates.len()).find(|&j| trs.payment_dates[j] >= cf_date) {
                     Some(j) => (trs.payment_dates[j], trs.valuation_dates[j + 1]),
@@ -1131,25 +1135,6 @@ impl DiscountingBondTrsEngine {
     }
 }
 
-fn collect_bond_cashflows_in_window(
-    bond: &DatedBondTerms,
-    start_excl: Date,
-    end_incl: Date,
-) -> Vec<(Date, f64)> {
-    let mut events: Vec<(Date, f64)> = bond
-        .coupons()
-        .iter()
-        .filter(|c| {
-            c.payment_date > start_excl && c.payment_date <= end_incl && c.coupon_per_100 > 0.0
-        })
-        .map(|c| (c.payment_date, c.coupon_per_100))
-        .collect();
-    if bond.redemption_date() > start_excl && bond.redemption_date() <= end_incl {
-        events.push((bond.redemption_date(), bond.redemption_per_100()));
-    }
-    events
-}
-
 fn collect_recovery_intervals(
     bond: &DatedBondTerms,
     win_start: Date,
@@ -1221,7 +1206,7 @@ fn trs_unconditional_bond_dirty_price<T: Real>(
     )?;
 
     let mut pv_post = T::zero();
-    for (cf_date, amt) in collect_bond_cashflows_in_window(bond, settle, bond.redemption_date()) {
+    for (_, cf_date, amt) in bond.cashflows_in_window(settle, bond.redemption_date()) {
         pv_post += credit.effective_bond_df(bc, cf_date)?
             * credit.effective_survival(cf_date, as_of, bc.1)?
             * amt;
@@ -1527,6 +1512,22 @@ define_repo_engine!(
     false
 );
 
+fn repo_coupon_income<T: Real>(
+    bond: &DatedBondTerms,
+    start: Date,
+    end: Date,
+    repo_curve: CurveRef<'_, T>,
+) -> Res<T> {
+    let as_of = repo_curve.0.reference_date();
+    let mut income = T::zero();
+    for (detach, c) in bond.coupon_claims() {
+        if start < detach && detach <= end && c.payment_date > as_of && c.coupon_per_100 > 0.0 {
+            income += df_at(repo_curve, c.payment_date)? * c.coupon_per_100;
+        }
+    }
+    Ok(income)
+}
+
 fn repo_spot_and_forward_dirty<T: Real>(
     bond: &DatedBondTerms,
     delivery: Date,
@@ -1539,17 +1540,16 @@ fn repo_spot_and_forward_dirty<T: Real>(
         delivery >= as_of && delivery <= bond.redemption_date(),
         E::InvalidDates,
     )?;
+    if as_of == bond.redemption_date() {
+        // Today's redemption and final coupon are already settled.
+        return Ok((T::zero(), T::zero(), T::zero()));
+    }
 
     let mut spot_dirty = T::zero();
-    for (cf_date, amt) in collect_bond_cashflows_in_window(bond, as_of, bond.redemption_date()) {
+    for (_, cf_date, amt) in bond.cashflows_in_window(as_of, bond.redemption_date()) {
         spot_dirty += df_at(bc, cf_date)? * amt;
     }
-    let mut income_pv = T::zero();
-    for c in bond.coupons() {
-        if c.payment_date > as_of && c.payment_date <= delivery && c.coupon_per_100 > 0.0 {
-            income_pv += df_at(rc, c.payment_date)? * c.coupon_per_100;
-        }
-    }
+    let income_pv = repo_coupon_income(bond, as_of, delivery, rc)?;
     let fwd_dirty = (spot_dirty - income_pv) / df_at(rc, delivery)?;
     check_finite(&[spot_dirty, income_pv, fwd_dirty])?;
     ensure(fwd_dirty.val() > 0.0, E::InvalidInput)?;
@@ -1609,20 +1609,18 @@ fn price_bond_repo_core<T: Real>(
 
     let yf = |a, b| repo.repo_day_counter.year_fraction(a, b, None, None);
     let eff_start = repo.start_date.max(as_of);
-    let mfg_inc = if is_exp {
-        T::zero()
-    } else if is_fwd {
-        inc_end - inc_start
-    } else {
-        inc_end
-    };
     let mfg_pv = if repo.pass_through_coupons {
-        repo.security_multiplier * mfg_inc
+        let mut income = inc_end - inc_start;
+        if repo.start_date < as_of && repo.bond.has_ex_coupons() {
+            // A detached coupon can still be outstanding after the bond is returned.
+            income += repo_coupon_income(&repo.bond, repo.start_date, as_of, rc)?;
+        }
+        repo.security_multiplier * income
     } else {
         T::zero()
     };
     let sec_npv = if is_exp {
-        T::zero()
+        mfg_pv * (-mult)
     } else {
         let end_pv = repo.security_multiplier * fwd_dirty * df_end + mfg_pv;
         let net_c = if is_fwd {

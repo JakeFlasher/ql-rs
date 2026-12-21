@@ -335,24 +335,32 @@ pub fn year_fraction_to_date(
             "Business252 calendar has no open days",
         ));
     }
-    let search_by_day = fixed.is_some() || matches!(day_counter, DayCounter::Business252(_));
+    let bounded = matches!(day_counter, DayCounter::ActActIsmaSchedule(_));
+    let search_by_day =
+        bounded || fixed.is_some() || matches!(day_counter, DayCounter::Business252(_));
     let fraction = |d| day_counter.year_fraction(reference_date, d, None, None);
     let mut guess_date = reference_date;
     let mut guess_time = 0.0;
     for _ in 0..2 {
         let days = (t - guess_time) * 365.25;
-        guess_date = if search_by_day {
+        let candidate = if search_by_day {
             // The estimate can overshoot a reachable date near either serial limit.
             Date::from_days((f64::from(guess_date.days()) + days.round()) as i32)
         } else {
             checked_add_days_f64(guess_date, days)?
         };
-        guess_time = fraction(guess_date);
-        if !guess_time.is_finite() {
+        let time = fraction(candidate);
+        if !time.is_finite() {
+            // An estimate can cross a schedule boundary even for a valid target.
+            if bounded {
+                break;
+            }
             return Err(TimeError::InvalidDayCount(
                 "day counter cannot evaluate year fraction without reference period",
             ));
         }
+        guess_date = candidate;
+        guess_time = time;
     }
 
     if ql_close_enough(guess_time, t) {
@@ -374,7 +382,13 @@ pub fn year_fraction_to_date(
 
     let next_date = if search_by_day {
         // A monotone clock permits a rank search, including over long closures.
-        match guess_date.first_matching_day(dir, |d| dir_f * (fraction(d) - comp_t) >= 0.0) {
+        // The schedule clock is strictly increasing up to its first undefined day.
+        // Use the actual target there so the last valid date can close the bracket.
+        let threshold = if bounded { t } else { comp_t };
+        match guess_date.first_matching_day(dir, |d| {
+            let time = fraction(d);
+            !time.is_finite() || dir_f * (time - threshold) >= 0.0
+        }) {
             Ok(next) => next,
             Err(error) => {
                 let edge = Date::from_days(if dir > 0 { i32::MAX } else { i32::MIN });

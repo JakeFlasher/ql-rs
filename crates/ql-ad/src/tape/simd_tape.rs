@@ -283,9 +283,7 @@ impl ArenaTape<F64x8> {
         seed: F64x8,
     ) -> Option<SimdAdjointResult> {
         let output = output.into();
-        if output.idx != CONST_IDX
-            && (output.tape_id != self.tape_id || (output.idx as usize) >= self.ops.len())
-        {
+        if !self.contains_var(&output) {
             return None;
         }
         let mut adjoints = vec![ZERO; self.ops.len()];
@@ -593,7 +591,7 @@ fn simd_powu(mut base: F64x8, mut exp: u32) -> F64x8 {
 /// Pure-SIMD `tanh` (`<= 2 ULP`): odd `[9/8]` Padé approximant for `|x| <= 0.6`,
 /// `(1 - exp(-2|x|)) / (1 + exp(-2|x|))` on `(0.6, 20)`, saturating to `+-1.0` beyond `20`.
 #[inline(always)]
-fn simd_tanh(x: F64x8) -> F64x8 {
+fn simd_tanh(x: F64x8) -> (F64x8, F64x8) {
     #[rustfmt::skip]
     const P: [f64; 5] = [1.0, 7.0 / 51.0, 1.0 / 255.0, 2.0 / 69_615.0, 1.0 / 34_459_425.0];
     #[rustfmt::skip]
@@ -602,14 +600,22 @@ fn simd_tanh(x: F64x8) -> F64x8 {
     let ax = x.abs();
     let z = ax * ax;
     let small = x * simd_horner(z, &P) / simd_horner(z, &Q);
-    let e = <F64x8 as SimdReal>::exp(F64x8::splat(-2.0) * ax.simd_min(F64x8::splat(20.0)));
+    let e = <F64x8 as SimdReal>::exp(F64x8::splat(-2.0) * ax);
     let mag = ax
         .simd_ge(F64x8::splat(20.0))
         .select(ONE, (ONE - e) / (ONE + e));
     let finite = ax
         .simd_le(F64x8::splat(0.6))
         .select(small, x.is_sign_negative().select(-mag, mag));
-    nan.select(F64x8::splat(f64::NAN), finite)
+    let value = nan.select(F64x8::splat(f64::NAN), finite);
+    // Reuse the exponential until squaring it first would lose subnormal slopes.
+    let mut slope = F64x8::splat(4.0) * e / ((ONE + e) * (ONE + e));
+    let tail = ax.simd_gt(F64x8::splat(350.0));
+    if tail.any() {
+        let sech = F64x8::splat(2.0) * <F64x8 as SimdReal>::exp(-ax);
+        slope = tail.select(sech * sech, slope);
+    }
+    (value, slope)
 }
 
 /// Pure-SIMD FDLIBM rational `erfc` (`<= 2 ULP` across normal binary64 inputs).
@@ -740,6 +746,10 @@ impl TapeVar8 {
     }
     /// Lane-wise `self * a + b`.
     pub fn mul_add(self, a: Self, b: Self) -> Self {
+        if b.idx != CONST_IDX {
+            with_active_ref(|s| s.tape.check_parent(&b.0))
+                .expect("attempted to operate on TapeVar8 without an active SIMD tape");
+        }
         self * a + b
     }
     /// Lane-wise exponential `exp(x)`.
@@ -794,8 +804,8 @@ impl TapeVar8 {
     }
     /// Lane-wise hyperbolic tangent `tanh(x)`.
     pub fn tanh(self) -> Self {
-        let g = simd_tanh(self.0.val);
-        active_unary(self, g, ONE - g * g)
+        let (g, slope) = simd_tanh(self.0.val);
+        active_unary(self, g, slope)
     }
     /// Lane-wise complementary error function `erfc(x)`.
     pub fn erfc(self) -> Self {

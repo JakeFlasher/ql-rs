@@ -2,12 +2,11 @@
 //! Volterra propagator & spectral GLFT execution, discontinuous LRM/Gamma DML,
 //! and primal-dual path-signature optimal stopping benchmarks.
 
-use std::cell::RefCell;
 use std::hint::black_box;
 
 use crate::harness::{
-    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, max_abs_diff,
-    patch_row_parity, run_comparison_ordered, zero_sample_row,
+    BenchConfig, ComparisonRow, def_ordered_forwarders, max_abs_diff, patch_row_parity,
+    run_comparison_ordered, zero_sample_row,
 };
 use ql_ad::{Dual, Dual2, Real};
 use ql_dml::{
@@ -155,31 +154,27 @@ pub fn benchmark_qis_spectral_shrinkage_loewner_ad_ordered(
     let id = "178_qis_spectral_shrinkage_loewner_ad";
     let desc = "Ledoit-Wolf QIS spectral covariance shrinkage adjoint: p(p+1)/2 symmetric FD eigensolves vs single-eigensolve Loewner VJP";
     let tol = 1e-4;
-    let (warmup_iters, samples) = configured_counts(2, 7);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(2, 7);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
     let (p, n_eff) = if scale >= 5 { (24, 56) } else { (10, 24) };
     let fx = build_suite_178_fixture(p, n_eff);
-    let last_fd = RefCell::new(Vec::new());
-    let last_vjp = RefCell::new(Vec::new());
+    let mut last_fd = Vec::new();
+    let mut last_vjp = Vec::new();
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
             let s_in = black_box(&fx.sample_cov);
             let g_fd = eval_suite_178_baseline_grad(&fx, s_in);
             let summary = frobenius_sym_dot(&fx.probe_weights, &g_fd);
-            *last_fd.borrow_mut() = g_fd;
+            last_fd = g_fd;
             summary
         },
         || {
@@ -188,18 +183,16 @@ pub fn benchmark_qis_spectral_shrinkage_loewner_ad_ordered(
             let g_vjp = loewner_spectral_vjp(s_in, fx.n_eff, ShrinkageMethod::Qis, adj_in)
                 .expect("Suite 178 Loewner VJP");
             let summary = frobenius_sym_dot(&fx.probe_weights, &g_vjp);
-            *last_vjp.borrow_mut() = g_vjp;
+            last_vjp = g_vjp;
             summary
         },
     );
 
-    let g_fd = last_fd.into_inner();
-    let g_vjp = last_vjp.into_inner();
+    assert_eq!((last_fd.len(), last_vjp.len()), (p, p));
     let mut max_entry_diff = 0.0_f64;
-    for i in 0..p {
-        for j in 0..p {
-            max_entry_diff = max_entry_diff.max((g_fd[i][j] - g_vjp[i][j]).abs());
-        }
+    for (fd, vjp) in last_fd.iter().zip(&last_vjp) {
+        assert_eq!(fd.len(), p);
+        max_entry_diff = max_entry_diff.max(max_abs_diff("QIS gradient", fd, vjp));
     }
     assert!(
         max_entry_diff <= tol,
@@ -394,8 +387,7 @@ fn eval_suite_179_objective<T: Real, const P: usize>(fx: &Suite179Fixture, theta
 fn run_suite_179_typed<const P: usize>(
     fx: &Suite179Fixture,
     theta0: [f64; P],
-    warmup_iters: usize,
-    samples: usize,
+    cfg: BenchConfig,
     reversed: bool,
 ) -> ComparisonRow {
     let id = "179_schur_nco_bridge_kkt_ift";
@@ -436,41 +428,34 @@ fn run_suite_179_typed<const P: usize>(
         acc
     };
 
-    let last_fd = RefCell::new((0.0, [0.0; P], [0.0; P]));
-    let last_ad = RefCell::new((0.0, [0.0; P], [0.0; P]));
+    let mut last_fd = (0.0, [0.0; P], [0.0; P]);
+    let mut last_ad = (0.0, [0.0; P], [0.0; P]);
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
             let (v, g, d2) = eval_fd(black_box(theta0));
             let s = pack_scalar(v, &g, &d2);
-            *last_fd.borrow_mut() = (v, g, d2);
+            last_fd = (v, g, d2);
             s
         },
         || {
             let (v, g, d2) = eval_ad(black_box(theta0));
             let s = pack_scalar(v, &g, &d2);
-            *last_ad.borrow_mut() = (v, g, d2);
+            last_ad = (v, g, d2);
             s
         },
     );
 
-    let (f_fd, g_fd, h2_fd) = last_fd.into_inner();
-    let (f_ad, g_ad, h2_ad) = last_ad.into_inner();
-    let mut max_comp_diff = (f_fd - f_ad).abs();
-    for r in 0..P {
-        max_comp_diff = max_comp_diff
-            .max((g_fd[r] - g_ad[r]).abs())
-            .max((h2_fd[r] - h2_ad[r]).abs());
-    }
+    let (f_fd, g_fd, h2_fd) = last_fd;
+    let (f_ad, g_ad, h2_ad) = last_ad;
+    let max_comp_diff = max_abs_diff(id, &[f_fd], &[f_ad])
+        .max(max_abs_diff(id, &g_fd, &g_ad))
+        .max(max_abs_diff(id, &h2_fd, &h2_ad));
     assert!(
         max_comp_diff <= tol,
         "Suite 179 component parity failed: max_comp_diff={max_comp_diff:.3e}"
@@ -483,19 +468,19 @@ pub fn benchmark_schur_nco_bridge_kkt_ift_ordered(scale: usize, reversed: bool) 
     let id = "179_schur_nco_bridge_kkt_ift";
     let desc = "Vecchia knot NCO + multi-period convex allocation 1st/2nd risk: (2P+1) bumped IPM re-solves vs Dual2 active-face KKT IFT";
     let tol = 1e-4;
-    let (warmup_iters, samples) = configured_counts(2, 7);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(2, 7);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
     if scale >= 5 {
         let fx = build_suite_179_fixture(16, 4, 4);
         let theta0 = [0.05, -0.03, 0.08, -0.04, 0.06, -0.02, 0.04, 0.03];
-        run_suite_179_typed::<8>(&fx, theta0, warmup_iters, samples, reversed)
+        run_suite_179_typed::<8>(&fx, theta0, cfg, reversed)
     } else {
         let fx = build_suite_179_fixture(6, 3, 2);
         let theta0 = [0.05, -0.03, 0.08];
-        run_suite_179_typed::<3>(&fx, theta0, warmup_iters, samples, reversed)
+        run_suite_179_typed::<3>(&fx, theta0, cfg, reversed)
     }
 }
 
@@ -686,8 +671,7 @@ fn solve_glft_cole_hopf_rk4(spec: &GlftSpectralSpec<f64>, steps: usize) -> (f64,
 fn run_suite_180_typed<const P: usize>(
     fx: &Suite180Fixture,
     theta0: [f64; P],
-    warmup_iters: usize,
-    samples: usize,
+    cfg: BenchConfig,
     reversed: bool,
 ) -> ComparisonRow {
     let id = "180_volterra_propagator_spectral_glft";
@@ -772,42 +756,34 @@ fn run_suite_180_typed<const P: usize>(
         acc
     };
 
-    let last_fd = RefCell::new((0.0, [0.0; P], [[0.0; P]; P]));
-    let last_ad = RefCell::new((0.0, [0.0; P], [[0.0; P]; P]));
+    let mut last_fd = (0.0, [0.0; P], [[0.0; P]; P]);
+    let mut last_ad = (0.0, [0.0; P], [[0.0; P]; P]);
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
             let (v, g, h2) = eval_fd(black_box(theta0));
             let s = pack_scalar(v, &g, &h2);
-            *last_fd.borrow_mut() = (v, g, h2);
+            last_fd = (v, g, h2);
             s
         },
         || {
             let (v, g, h2) = eval_ad(black_box(theta0));
             let s = pack_scalar(v, &g, &h2);
-            *last_ad.borrow_mut() = (v, g, h2);
+            last_ad = (v, g, h2);
             s
         },
     );
 
-    let (f_fd, g_fd, h2_fd) = last_fd.into_inner();
-    let (f_ad, g_ad, h2_ad) = last_ad.into_inner();
-    let mut max_comp_diff = (f_fd - f_ad).abs();
-    for r in 0..P {
-        max_comp_diff = max_comp_diff.max((g_fd[r] - g_ad[r]).abs());
-        for s in 0..P {
-            max_comp_diff = max_comp_diff.max((h2_fd[r][s] - h2_ad[r][s]).abs());
-        }
-    }
+    let (f_fd, g_fd, h2_fd) = last_fd;
+    let (f_ad, g_ad, h2_ad) = last_ad;
+    let max_comp_diff = max_abs_diff(id, &[f_fd], &[f_ad])
+        .max(max_abs_diff(id, &g_fd, &g_ad))
+        .max(max_abs_diff(id, h2_fd.as_flattened(), h2_ad.as_flattened()));
     assert!(
         max_comp_diff <= tol,
         "Suite 180 component parity failed: max_comp_diff={max_comp_diff:.3e}"
@@ -823,19 +799,19 @@ pub fn benchmark_volterra_propagator_spectral_glft_ordered(
     let id = "180_volterra_propagator_spectral_glft";
     let desc = "Multi-asset Volterra cross-impact propagator + GLFT market making full gradient/Hessian: bumped LU/RK4 vs Dual2 IFT + spectral Daletskii-Krein";
     let tol = 1e-4;
-    let (warmup_iters, samples) = configured_counts(2, 7);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(2, 7);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
     if scale >= 5 {
         let fx = build_suite_180_fixture(true);
         let theta0 = [0.06, -0.04, 0.05, 0.03, -0.02, 0.04];
-        run_suite_180_typed::<6>(&fx, theta0, warmup_iters, samples, reversed)
+        run_suite_180_typed::<6>(&fx, theta0, cfg, reversed)
     } else {
         let fx = build_suite_180_fixture(false);
         let theta0 = [0.06, -0.04, 0.05];
-        run_suite_180_typed::<3>(&fx, theta0, warmup_iters, samples, reversed)
+        run_suite_180_typed::<3>(&fx, theta0, cfg, reversed)
     }
 }
 
@@ -1254,8 +1230,8 @@ pub fn benchmark_discontinuous_lrm_gamma_dml_ordered(
     let id = "181_discontinuous_lrm_gamma_dml";
     let desc = "Discontinuous basket digital LRM + tri-objective TwinNet/Chebyshev Gamma DML: O(M*r^3) LOO + bumped FD vs Sherman-Morrison LOO + 3-pass analytical AD";
     let tol = 1e-5;
-    let (warmup_iters, samples) = configured_counts(2, 7);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(2, 7);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -1269,35 +1245,31 @@ pub fn benchmark_discontinuous_lrm_gamma_dml_ordered(
         loss + 0.1 * grad_proj + poly
     };
 
-    let last_b = RefCell::new((0.0, Vec::new(), 0.0));
-    let last_s = RefCell::new((0.0, Vec::new(), 0.0));
+    let mut last_b = (0.0, Vec::new(), 0.0);
+    let mut last_s = (0.0, Vec::new(), 0.0);
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
             let (l, g, p) = eval_suite_181_baseline(&fx, black_box(&fx.theta0));
             let s = pack(l, &g, p);
-            *last_b.borrow_mut() = (l, g, p);
+            last_b = (l, g, p);
             s
         },
         || {
             let (l, g, p) = eval_suite_181_sota(&fx, black_box(&fx.theta0));
             let s = pack(l, &g, p);
-            *last_s.borrow_mut() = (l, g, p);
+            last_s = (l, g, p);
             s
         },
     );
 
-    let (loss_b, grad_b, poly_b) = last_b.into_inner();
-    let (loss_s, grad_s, poly_s) = last_s.into_inner();
+    let (loss_b, grad_b, poly_b) = last_b;
+    let (loss_s, grad_s, poly_s) = last_s;
     let max_comp_diff = max_abs_diff("DML loss", &[loss_b, poly_b], &[loss_s, poly_s])
         .max(max_abs_diff("DML gradient", &grad_b, &grad_s));
     assert!(
@@ -1521,8 +1493,8 @@ pub fn benchmark_signature_primal_dual_stopping_ordered(
     let id = "182_signature_primal_dual_stopping";
     let desc = "Path-signature Bermudan primal-dual stopping + Greeks: O(L^2*D) prefix sigs + bumped FD vs O(L*D) Chen step_signature + single-pass Dual<4> Envelope AD";
     let tol = 5e-3;
-    let (warmup_iters, samples) = configured_counts(2, 7);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(2, 7);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -1532,35 +1504,29 @@ pub fn benchmark_signature_primal_dual_stopping_ordered(
         arr[0] * 0.05 + arr[1] + arr[2] + 1.2 * arr[3] + 1.5 * arr[4] + 1.7 * arr[5] + 1.3 * arr[6]
     };
 
-    let last_b = RefCell::new([0.0; 7]);
-    let last_s = RefCell::new([0.0; 7]);
+    let mut comp_b = [0.0; 7];
+    let mut comp_s = [0.0; 7];
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
             let out = eval_suite_182_baseline(&fx, black_box(params0));
             let s = pack(&out);
-            *last_b.borrow_mut() = out;
+            comp_b = out;
             s
         },
         || {
             let out = eval_suite_182_sota(&fx, black_box(params0));
             let s = pack(&out);
-            *last_s.borrow_mut() = out;
+            comp_s = out;
             s
         },
     );
 
-    let comp_b = last_b.into_inner();
-    let comp_s = last_s.into_inner();
     assert!(
         comp_s[2] + 1e-9 >= comp_s[1],
         "Suite 182 dual upper bound ({}) must dominate primal lower bound ({})",

@@ -500,15 +500,8 @@ impl HestonSlvMcModel {
     {
         if !spot.is_finite()
             || spot <= 0.0
-            || !heston.v0.is_finite()
+            || !heston.is_valid()
             || heston.v0 <= 0.0
-            || !heston.kappa.is_finite()
-            || heston.kappa < 0.0
-            || !heston.theta.is_finite()
-            || heston.theta < 0.0
-            || !heston.sigma_v.is_finite()
-            || heston.sigma_v < 0.0
-            || !heston.rho.is_finite()
             || heston.rho.abs() >= 1.0
             || !config.mixing_factor.is_finite()
             || config.mixing_factor < 0.0

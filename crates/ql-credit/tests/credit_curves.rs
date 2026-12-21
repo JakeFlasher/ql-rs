@@ -134,6 +134,140 @@ fn failed_hazard_transforms_rewind_the_tape() {
 }
 
 #[test]
+fn failed_density_construction_and_extrapolation_rewind_the_tape() {
+    use ql_ad::TapeScope;
+    let _guard = TapeScope::guard();
+    let density = TapeScope::with_active(|t| t.input(0.4));
+    let curve = |end| {
+        InterpolatedDefaultDensityCurve::try_new(
+            origin(),
+            vec![end],
+            vec![density],
+            DefaultDensityInterpolation::Linear,
+        )
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(curve(3.0).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let valid = curve(2.0).unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(valid.try_survival_probability(3.0).is_err());
+    assert!(
+        valid
+            .conditional_default_probability(1.0, 3.0)
+            .val()
+            .is_nan()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn small_default_masses_survive_large_earlier_losses() {
+    use DefaultDensityInterpolation::{BackwardFlat, Linear};
+    type D = Dual2<1>;
+    let tiny = D::variable(1e-20, 0);
+    for (scheme, survival, area) in [(BackwardFlat, 0.5, 5.25), (Linear, 0.25, 4.6875)] {
+        let curve = InterpolatedDefaultDensityCurve::try_new(
+            origin(),
+            vec![1.0, 2.0, 3.0],
+            vec![D::from_value(0.5), tiny, tiny * 3.0],
+            scheme,
+        )
+        .unwrap();
+        let p = curve.default_probability(2.25, 4.0);
+        near(p.val, area * tiny.val, 1e-35);
+        near(p.d1[0], area, 1e-15);
+        assert_eq!(curve.default_probability(4.0, 2.25), -p);
+        near(
+            curve.conditional_default_probability(2.25, 4.0).val,
+            p.val / survival,
+            1e-35,
+        );
+        assert_eq!(curve.default_density(2.0), tiny);
+    }
+}
+
+#[test]
+fn density_prefixes_retain_the_remaining_survival_near_exhaustion() {
+    use DefaultDensityInterpolation::{BackwardFlat, Linear};
+    use ql_ad::{TapeScope, TapeVar};
+    fn curve<T: Real>(
+        scheme: DefaultDensityInterpolation,
+        end: usize,
+        tiny: T,
+    ) -> Result<InterpolatedDefaultDensityCurve<T>, CreditError> {
+        let first = 1. - f64::EPSILON / 2.;
+        let (start, high) = if scheme == Linear {
+            (0, 2. * first)
+        } else {
+            (1, first)
+        };
+        let mut densities = vec![tiny; end + 1 - start];
+        densities[0] = T::from_f64(high);
+        InterpolatedDefaultDensityCurve::try_new(
+            origin(),
+            (start..=end).map(|i| i as f64).collect(),
+            densities,
+            scheme,
+        )
+    }
+
+    let _guard = TapeScope::guard_with_hessian();
+    for (scheme, first_weight) in [(BackwardFlat, 0.), (Linear, 0.5)] {
+        let scale = TapeScope::with_active(|t| t.input(1.));
+        let tiny: TapeVar = scale * 4e-17;
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(curve(scheme, 7, tiny).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let valid = curve(scheme, 3, tiny).unwrap();
+        let x = Dual2::<1>::variable(1., 0) * 4e-17;
+        let start = Dual2::from_value(f64::EPSILON / 2.) - x * first_weight;
+        let expected = x * 2. / start;
+        let got = valid.conditional_default_probability(1., 3.);
+        let (_, g, h) = TapeScope::with_active(|t| t.value_grad_and_hessian(&got, &[scale]));
+        near(got.val, expected.val, 1e-15);
+        near(g[0], expected.d1[0], 1e-14);
+        near(h[0][0], expected.d2[0][0], 1e-14);
+        for t in [1., 1.5, 2., 3., 3.1] {
+            near(
+                valid.try_survival_probability(t).unwrap().val,
+                start.val - (t - 1.) * x.val,
+                3e-32,
+            );
+        }
+        near(valid.max_survivable_time(), 1. + start.val / x.val, 1e-14);
+        assert!(valid.try_survival_probability(4.).is_err());
+    }
+}
+
+#[test]
+fn linear_density_keeps_the_positive_remainder_within_a_period() {
+    for remaining in [f64::EPSILON / 2., f64::EPSILON] {
+        let first = 1. - remaining;
+        let tiny = Dual2::<1>::variable(1., 0) * (remaining * 0.995 / 1.5);
+        let curve = InterpolatedDefaultDensityCurve::try_new(
+            origin(),
+            vec![0., 1., 2.],
+            vec![Dual2::from_value(2. * first), tiny, tiny],
+            DefaultDensityInterpolation::Linear,
+        )
+        .unwrap();
+        for t in [0.4245600626628431, 0.49, 0.5, 0.51, 0.9999999930816903] {
+            let tail = first * (1. - t) * (1. - t) + tiny * (0.5 * (1. - t) * (1. + t));
+            let survival = remaining - tiny * 0.5 + tail;
+            let expected = (tail + tiny) / survival;
+            let actual = curve.conditional_default_probability(t, 2.);
+            near(curve.survival_probability(t).val / survival.val, 1., 2e-15);
+            assert!(actual.val <= 1.);
+            near(actual.val, expected.val, 1e-14);
+            near(actual.d1[0], expected.d1[0], 1e-14);
+            near(actual.d2[0][0], expected.d2[0][0], 1e-13);
+        }
+    }
+}
+
+#[test]
 fn interpolated_default_density_curve_backward_flat_and_linear() {
     let d = origin();
 

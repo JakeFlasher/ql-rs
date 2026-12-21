@@ -219,6 +219,9 @@ mod rates_suite {
             })
             .collect::<Vec<_>>();
         let strip = CalibratedCapletVolCurve::bootstrap_bachelier(&d, &f, &quotes).unwrap();
+        assert_eq!(strip.caplet_vols[0], 1e-6);
+        assert!(strip.ift_jacobian.iter().all(|row| row[0] == 0.));
+        assert!(CalibratedCapletVolCurve::try_bootstrap_bachelier(&d, &f, &quotes).is_err());
         for (c, q) in &quotes {
             let lhs = c.price_bachelier(&d, &f, &strip.caplet_vols);
             let rhs = c.price_bachelier(&d, &f, &vec![*q; c.caplets.len()]);
@@ -262,6 +265,123 @@ mod rates_suite {
             assert!((cs01[j] - fd).abs() < 1e-4, "j={j} ift={} fd={fd}", cs01[j]);
         }
     }
+
+    #[test]
+    fn caplet_strip_preserves_short_expiries() {
+        let c = DiscountCurve::new(Date::EPOCH, vec![1.], vec![1.]);
+        let cap = IborCapFloor::from_schedule(1e6, 0., &[1e-6, 0.25], true);
+        assert_eq!(cap.caplets[0].fixing_time, 1e-6);
+        for vol in [0.01, 1e-14] {
+            let atm = 1e6 * (0.25 - 1e-6) * vol * 1e-3 / std::f64::consts::TAU.sqrt();
+            assert!((cap.price_bachelier(&c, &c, &[vol]) / atm - 1.).abs() < 1e-14);
+            let strip =
+                CalibratedCapletVolCurve::try_bootstrap_bachelier(&c, &c, &[(cap.clone(), vol)])
+                    .unwrap();
+            assert!((strip.caplet_vols[0] / vol - 1.).abs() < 1e-10);
+        }
+    }
+
+    #[test]
+    fn caplet_strip_rejects_unidentifiable_additions_and_overflowing_quote_risk() {
+        let c = DiscountCurve::new(Date::EPOCH, vec![1.], vec![1.]);
+        let first = (IborCapFloor::from_schedule(1e6, 0., &[0.5, 1.], true), 0.01);
+        let mut next = IborCapFloor::from_schedule(1e6, 0., &[0.5, 1., 1.5], true);
+        next.caplets[1].fixing_time = 0.;
+        assert!(
+            CalibratedCapletVolCurve::bootstrap_bachelier_typed(
+                &c,
+                &c,
+                &[first.clone(), (next.clone(), 0.02)],
+            )
+            .is_err()
+        );
+        next.caplets[1].fixing_time = 1.;
+        next.caplets[1].notional = 1e-306;
+        assert!(
+            CalibratedCapletVolCurve::bootstrap_bachelier_typed(&c, &c, &[first, (next, 0.01)],)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn shifted_black_caplets_keep_tiny_prices_and_right_volatility_risk() {
+        let unit = Dual::<1>::from_value(1.);
+        let curve = DiscountCurve::new(Date::EPOCH, vec![1.], vec![unit]);
+        for is_cap in [true, false] {
+            let leg = IborCapFloor::from_schedule(1e6, 0., &[0.5, 1.], is_cap);
+            for sigma in [0., 1e-14, 0.2] {
+                let price =
+                    leg.price_shifted_black76(&curve, &curve, &[Dual::variable(sigma, 0)], 1.);
+                let h = 0.5 * sigma * 0.5_f64.sqrt();
+                let expected = 5e5
+                    * if sigma < 1e-12 {
+                        2. * h * 0_f64.norm_pdf()
+                    } else {
+                        2. * h.norm_cdf() - 1.
+                    };
+                assert!((price.val - expected).abs() <= 1e-13 * expected);
+                assert!((price.d[0] - 5e5 * 0.5_f64.sqrt() * h.norm_pdf()).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn caplet_strip_recovers_a_premium_below_one_ulp_of_the_prefix() {
+        let c = DiscountCurve::new(Date::EPOCH, vec![1.], vec![1.]);
+        for strike in [0., -0.06] {
+            let first = IborCapFloor::from_schedule(1e6, strike, &[0.5, 1.], true);
+            let mut next = IborCapFloor::from_schedule(1e6, strike, &[0.5, 1., 1.5], true);
+            next.caplets[1].notional = 1e-12;
+            next.caplets[1].strike = 0.;
+            let quotes = [(first, 0.01), (next, 0.01)];
+            let strip = CalibratedCapletVolCurve::try_bootstrap_bachelier(&c, &c, &quotes).unwrap();
+            assert!(strip.caplet_vols.iter().all(|v| (v - 0.01).abs() < 1e-12));
+        }
+    }
+
+    #[test]
+    fn nested_floor_strip_has_only_adjacent_quote_risk() {
+        let (d, f) = curve();
+        let times = [0.25, 0.5, 1., 1.5, 2.];
+        let mut quotes: Vec<_> = [0.01, 0.0105, 0.011, 0.012]
+            .into_iter()
+            .enumerate()
+            .map(|(i, vol)| {
+                (
+                    IborCapFloor::from_schedule(1e6, 0.02, &times[..i + 2], false),
+                    vol,
+                )
+            })
+            .collect();
+        let fit = |quotes: &[_]| {
+            CalibratedCapletVolCurve::try_bootstrap_bachelier(&d, &f, quotes).unwrap()
+        };
+        let strip = fit(&quotes);
+        for (i, (floor, quote)) in quotes.iter().enumerate() {
+            let pv = floor.price_bachelier(&d, &f, &strip.caplet_vols);
+            let target = floor.price_bachelier(&d, &f, &[*quote; 4]);
+            assert!((pv - target).abs() < 1e-9 * target);
+            assert!(
+                strip.ift_jacobian[i][..i.saturating_sub(1)]
+                    .iter()
+                    .all(|&x| x == 0.)
+            );
+        }
+        let h = 1e-7;
+        for j in 0..quotes.len() {
+            let flat = quotes[j].1;
+            quotes[j].1 = flat + h;
+            let up = fit(&quotes);
+            quotes[j].1 = flat - h;
+            let down = fit(&quotes);
+            quotes[j].1 = flat;
+            for i in 0..quotes.len() {
+                let fd = (up.caplet_vols[i] - down.caplet_vols[i]) / (2. * h);
+                assert!((strip.ift_jacobian[i][j] - fd).abs() < 1e-6);
+            }
+        }
+    }
+
     #[test]
     fn swaption_settlement_and_sabr_ad() {
         let (d, f) = curve();
@@ -427,14 +547,58 @@ mod rates_suite {
                 is_payer,
                 settlement: SwaptionSettlement::Physical,
             };
-            let tree =
-                HullWhiteBermudanTreeEngine { steps: 60 }.price_single_curve(&model, &curve, &s);
+            let tree = HullWhiteBermudanTreeEngine { steps: 60 };
             let fd = Fd1dHullWhiteBermudanEngine {
                 time_steps: 60,
                 state_points: 101,
+            };
+            let prices = |s| {
+                [
+                    tree.price_single_curve(&model, &curve, s),
+                    fd.price_single_curve(&model, &curve, s),
+                ]
+            };
+            let long = prices(&s);
+            assert!(long.iter().all(|v| v.is_finite() && *v > 0.));
+            let short = BermudanSwaption {
+                notional: -1.,
+                ..s.clone()
+            };
+            assert_eq!(long, prices(&short).map(|p| -p));
+        }
+    }
+
+    #[test]
+    fn bermudan_immediate_and_tiny_exercise_keep_the_underlying_swap() {
+        let curve = FlatForwardCurve::new(Date(0), 0.02);
+        let model = HullWhite1F {
+            a: 0.05,
+            sigma: 0.01,
+        };
+        let tree = HullWhiteBermudanTreeEngine { steps: 6 };
+        let fd = Fd1dHullWhiteBermudanEngine {
+            time_steps: 6,
+            state_points: 51,
+        };
+        for expiry in [0., 1e-14] {
+            let s = BermudanSwaption {
+                notional: 100.,
+                strike: 0.,
+                exercise_times: vec![expiry],
+                swap_times: vec![expiry, 1.],
+                is_payer: true,
+                settlement: SwaptionSettlement::Physical,
+            };
+            let expected = 100. * ((-0.02_f64 * expiry).exp() - (-0.02_f64).exp());
+            for value in [
+                tree.price_single_curve(&model, &curve, &s),
+                fd.price_single_curve(&model, &curve, &s),
+            ] {
+                assert!(
+                    (value - expected).abs() < 1e-11,
+                    "{expiry}: {value} vs {expected}"
+                );
             }
-            .price_single_curve(&model, &curve, &s);
-            assert!(tree.is_finite() && fd.is_finite() && tree >= 0.0 && fd >= 0.0);
         }
     }
 

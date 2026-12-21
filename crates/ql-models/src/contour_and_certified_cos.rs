@@ -2,6 +2,7 @@
 //! certified forward-centered COS pricing, and Kalicanin Dimitrov Double-Heston
 //! almost-exact simulation (`AES`).
 
+use crate::cos::{gaussian_payoff, log_moneyness, passive_zero, zero_variance};
 use crate::{BatesParams, Complex, DoubleHestonParams, HestonParams};
 use ql_ad::Real;
 use ql_math::sample_moments::{AntitheticStats, MonteCarloMoments};
@@ -189,112 +190,6 @@ pub fn bell_central_even_moments_from_cumulants<T: Real>(cumulants: &[T; 8]) -> 
     [mu[4], mu[6], mu[8]]
 }
 
-#[inline]
-fn complex_expm1<T: Real>(w: Complex<T>) -> Complex<T> {
-    let half_im = w.im * 0.5;
-    let sin_half = half_im.sin();
-    let re = w.re.exp_m1() * w.im.cos() - sin_half * sin_half * 2.0;
-    let im = w.re.exp() * w.im.sin();
-    Complex::new(re, im)
-}
-
-fn heston_ln_cf_unit_forward<T: Real>(p: &HestonParams<T>, z: Complex<T>, tau: T) -> Complex<T> {
-    if tau.val() <= 0.0 {
-        return Complex::zero();
-    }
-    let i = Complex::i();
-    let u2iu = z * z + i * z;
-    let sig_abs = p.sigma_v.val().abs();
-    let z_norm = z.re.val().hypot(z.im.val());
-    if sig_abs == 0.0
-        || (sig_abs < 1e-11 && sig_abs * z_norm <= 1e-2)
-        || (!p.sigma_v.has_nonzero_derivative_lanes()
-            && sig_abs <= 1e-6
-            && sig_abs * z_norm <= 1e-2)
-    {
-        let (d, c) = crate::heston_small_sigma_step(
-            p.kappa,
-            p.theta,
-            p.sigma_v,
-            p.rho,
-            tau,
-            z,
-            Complex::zero(),
-        );
-        return d * p.v0 + c;
-    }
-
-    let xi = Complex::from_real(p.kappa) - i * p.rho * p.sigma_v * z;
-    let sig2 = p.sigma_v * p.sigma_v;
-    let d2 = xi * xi + Complex::from_real(sig2) * u2iu;
-    let z_dt2 = d2 * tau * tau;
-
-    if xi.re.val().hypot(xi.im.val()) * tau.val().abs() < 0.1
-        && u2iu.re.val().hypot(u2iu.im.val()) * (sig2 * tau * tau).val().abs() < 0.01
-    {
-        let mut b = [Complex::zero(); 18];
-        b[1] = -u2iu * (tau * 0.5);
-        for n in 1..17 {
-            let mut square = Complex::zero();
-            for j in 1..n {
-                square = square + b[j] * b[n - j];
-            }
-            b[n + 1] = (square * (sig2 * 0.5) - xi * b[n]) * (tau / (n + 1) as f64);
-        }
-        let (mut terminal, mut integral) = (Complex::zero(), Complex::zero());
-        for (n, coeff) in b.into_iter().enumerate().skip(1) {
-            terminal = terminal + coeff;
-            integral = integral + coeff / T::from_f64((n + 1) as f64);
-        }
-        return terminal * p.v0 + integral * (p.kappa * p.theta * tau);
-    }
-
-    if z_dt2.re.val().hypot(z_dt2.im.val()) < 1e-10 {
-        let one = Complex::one();
-        let sinhc = one
-            + z_dt2
-                * (one / T::from_f64(24.0)
-                    + z_dt2 * (one / T::from_f64(1920.0) + z_dt2 / T::from_f64(322560.0)));
-        let cosh = one
-            + z_dt2
-                * (one / T::from_f64(8.0)
-                    + z_dt2 * (one / T::from_f64(384.0) + z_dt2 / T::from_f64(46080.0)));
-        let psi_minus = sinhc * tau;
-        let psi_plus = cosh + xi * psi_minus * T::from_f64(0.5);
-        let a = (xi * tau - psi_plus.ln() * T::from_f64(2.0)) * (p.kappa * p.theta / sig2);
-        let b = -u2iu * psi_minus / (psi_plus * T::from_f64(2.0));
-        return a + b * p.v0;
-    }
-
-    let d = d2.sqrt();
-    let dot = xi.re.val() * d.re.val() + xi.im.val() * d.im.val();
-    let r_over_sig2 = if dot > 0.0 {
-        -u2iu / (xi + d)
-    } else {
-        (xi - d) / sig2
-    };
-    let r = r_over_sig2 * sig2;
-    let y = complex_expm1(-d * tau) / (d * T::from_f64(2.0));
-    let ry = r * y;
-    let one_minus_ry = Complex::one() - ry;
-    let a = if ry.re.val().hypot(ry.im.val()) < 0.01 {
-        let mut log_ratio = Complex::one();
-        let mut power = Complex::one();
-        for n in 1..=14 {
-            power = power * ry;
-            log_ratio = log_ratio + power / T::from_f64((n + 1) as f64);
-        }
-        r_over_sig2
-            * (Complex::from_real(tau) + y * log_ratio * T::from_f64(2.0))
-            * (p.kappa * p.theta)
-    } else {
-        Complex::from_real(p.kappa * p.theta / sig2)
-            * (r * tau - one_minus_ry.ln() * T::from_f64(2.0))
-    };
-    let b = (u2iu * y) / one_minus_ry;
-    a + b * p.v0
-}
-
 fn heston_mgf_log_poly9<T: Real>(p: &HestonParams<T>, tau: T) -> TaylorPoly9<T> {
     if tau.val() <= 0.0 {
         return TaylorPoly9::zero();
@@ -422,6 +317,18 @@ pub(crate) fn heston_exact_c4<T: Real>(v0: T, theta: T, sigma_v: T, kappa: T, rh
 /// Branch-cut-free unit-forward log-return characteristic function
 /// `\phi(z) = E[exp(i * z * ln(S_T / F))]` satisfying `\phi(0) = \phi(-i) = 1`.
 pub trait ComplexUnitLogCharFunc<T: Real> {
+    /// Validate model inputs before a checked strip evaluates its transform.
+    /// Models validated at construction may use the default.
+    fn has_valid_parameters(&self) -> bool {
+        true
+    }
+
+    /// Total variance when log returns and all active sensitivities are
+    /// exactly Gaussian. Leave this unset for stochastic variance or jumps.
+    fn gaussian_total_variance(&self, _expiry: T) -> Option<T> {
+        None
+    }
+
     /// Principal branch-cut-free log characteristic function `\ln \phi(z)`.
     fn ln_char_func_unit_forward(&self, z: Complex<T>, expiry: T) -> Complex<T>;
 
@@ -430,15 +337,17 @@ pub trait ComplexUnitLogCharFunc<T: Real> {
         self.ln_char_func_unit_forward(z, expiry).exp()
     }
 
-    /// Primal-only `f64` log characteristic function used to choose fixed contour/COS
-    /// hyperparameters without recording redundant AD operations.
+    /// Primal log characteristic function for contour and grid selection.
     fn primal_ln_char_func_unit_forward(&self, z: Complex<f64>, expiry: f64) -> Complex<f64> {
-        let c = self.ln_char_func_unit_forward(Complex::from_f64(z.re, z.im), T::from_f64(expiry));
-        Complex::new(c.re.val(), c.im.val())
+        ql_ad::TapeScope::probe(|| {
+            let c =
+                self.ln_char_func_unit_forward(Complex::from_f64(z.re, z.im), T::from_f64(expiry));
+            Complex::new(c.re.val(), c.im.val())
+        })
     }
 
-    /// Primal `Dual<1>` directional log characteristic function `Re \ln\phi(-i \alpha)` for
-    /// exact derivative-based saddle-point root-finding free of `\sqrt{\varepsilon}` noise.
+    /// Directional derivative of `Re ln phi(-i alpha)` for the saddle point.
+    /// The default uses a fourth-order central difference.
     fn primal_ln_cf_neg_imag_dual1(&self, alpha: ql_ad::Dual<1>, expiry: f64) -> ql_ad::Dual<1> {
         let h = 1e-6;
         let a0 = alpha.val;
@@ -505,8 +414,27 @@ pub trait ComplexUnitLogCharFunc<T: Real> {
 }
 
 impl<T: Real> ComplexUnitLogCharFunc<T> for HestonParams<T> {
+    fn has_valid_parameters(&self) -> bool {
+        self.is_valid()
+    }
+
+    fn gaussian_total_variance(&self, expiry: T) -> Option<T> {
+        if zero_variance(self) {
+            return Some(T::zero());
+        }
+        if !passive_zero(self.sigma_v) || !self.is_valid() {
+            return None;
+        }
+        let v = expiry * self.average_variance(expiry);
+        (v.val() > 0.).then_some(v)
+    }
+
     fn ln_char_func_unit_forward(&self, z: Complex<T>, expiry: T) -> Complex<T> {
-        heston_ln_cf_unit_forward(self, z, expiry)
+        if expiry.val() <= 0. {
+            Complex::zero()
+        } else {
+            self.log_char_func(z, expiry, Complex::zero())
+        }
     }
 
     fn primal_ln_char_func_unit_forward(&self, z: Complex<f64>, expiry: f64) -> Complex<f64> {
@@ -517,7 +445,7 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for HestonParams<T> {
             sigma_v: self.sigma_v.val(),
             rho: self.rho.val(),
         };
-        heston_ln_cf_unit_forward(&p0, z, expiry)
+        p0.ln_char_func_unit_forward(z, expiry)
     }
 
     fn log_return_cumulants_8(&self, expiry: T) -> [T; 8] {
@@ -525,8 +453,7 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for HestonParams<T> {
     }
 
     fn control_variate_variance(&self, expiry: T) -> T {
-        let decay = crate::short_rate::decay_integral_ratio(self.kappa * expiry);
-        (self.theta + (self.v0 - self.theta) * decay).max_val(T::from_f64(1e-8))
+        self.average_variance(expiry).max_val(T::from_f64(1e-8))
     }
 
     fn primal_contour_angle_params(&self, expiry: f64) -> Option<(f64, f64, f64)> {
@@ -541,6 +468,17 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for HestonParams<T> {
 }
 
 impl<T: Real> ComplexUnitLogCharFunc<T> for DoubleHestonParams<T> {
+    fn has_valid_parameters(&self) -> bool {
+        self.factor1.is_valid() && self.factor2.is_valid()
+    }
+
+    fn gaussian_total_variance(&self, expiry: T) -> Option<T> {
+        Some(
+            self.factor1.gaussian_total_variance(expiry)?
+                + self.factor2.gaussian_total_variance(expiry)?,
+        )
+    }
+
     fn ln_char_func_unit_forward(&self, z: Complex<T>, expiry: T) -> Complex<T> {
         self.factor1.ln_char_func_unit_forward(z, expiry)
             + self.factor2.ln_char_func_unit_forward(z, expiry)
@@ -584,6 +522,25 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for DoubleHestonParams<T> {
 }
 
 impl<T: Real> ComplexUnitLogCharFunc<T> for BatesParams<T> {
+    fn has_valid_parameters(&self) -> bool {
+        self.heston.is_valid()
+            && self.lambda.val() >= 0.
+            && self.sigma_j.val() >= 0.
+            && [self.lambda, self.mu_j, self.sigma_j]
+                .iter()
+                .all(Real::all_lanes_finite)
+    }
+
+    fn gaussian_total_variance(&self, expiry: T) -> Option<T> {
+        if (passive_zero(self.lambda) || (passive_zero(self.mu_j) && passive_zero(self.sigma_j)))
+            && self.has_valid_parameters()
+        {
+            self.heston.gaussian_total_variance(expiry)
+        } else {
+            None
+        }
+    }
+
     fn ln_char_func_unit_forward(&self, z: Complex<T>, expiry: T) -> Complex<T> {
         let i = Complex::i();
         let half_sig_j2 = self.sigma_j * self.sigma_j * 0.5;
@@ -638,11 +595,12 @@ impl<T: Real> ComplexUnitLogCharFunc<T> for BatesParams<T> {
 /// Configuration for [`price_optimal_contour_strip`] and [`try_price_optimal_contour_strip`].
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct OptimalContourConfig {
-    /// Number of double-exponential `ExpSinh` quadrature nodes (default: `129`).
+    /// Requested `ExpSinh` nodes. The adaptive grid uses 1,025 to 4,097 nodes.
     pub n_quad: usize,
-    /// Lower truncation bound in the `t` domain of `u(t) = s * exp(pi/2 * sinh(t))` (default: `-4.0`).
+    /// Lower bound for `u(t) = s * exp(pi/2 * sinh(t))`.
     pub t_min: f64,
-    /// Upper truncation bound in the `t` domain of `u(t) = s * exp(pi/2 * sinh(t))` (default: `3.2`).
+    /// Upper bound. The default pair `(-4, 3.2)` selects automatic scaling
+    /// and an effective upper bound of 1.55.
     pub t_max: f64,
     /// Optional override for contour shift `\alpha` in `z(u) = u(1 + i \tan\gamma) - i\alpha`.
     pub alpha_override: Option<f64>,
@@ -708,23 +666,16 @@ fn select_primal_alpha_and_tan_gamma<T: Real, M: ComplexUnitLogCharFunc<T>>(
 
     let tan_gamma = if let Some(tg) = config.tan_gamma_override {
         tg
-    } else if (k_max < -1e-6 || k_min > 1e-6)
-        && let Some((v_int, sigma_eff, rho_eff)) = model.primal_contour_angle_params(expiry_0)
-    {
-        // One-sided strike strip: apply Andersen-Lake's rule with safe asymptotic decay check.
-        let freq = -k_mid;
-        let r_al = rho_eff - sigma_eff * freq / v_int.max(1e-12);
-        if r_al * freq < 0.0 {
-            let raw_tg = (std::f64::consts::PI / 12.0).tan() * freq.signum();
-            let c_inf_0 = v_int / sigma_eff * (1.0 - rho_eff * rho_eff).max(0.0).sqrt();
-            let c_inf_g =
-                v_int / sigma_eff * ((1.0 - rho_eff * rho_eff).max(0.0).sqrt() + rho_eff * raw_tg);
-            let worst_k_term = (k_min * raw_tg).max(k_max * raw_tg);
-            if c_inf_g - worst_k_term >= 0.5 * c_inf_0 {
-                raw_tg
-            } else {
-                0.0
-            }
+    } else if let Some((v_int, sigma, rho)) = model.primal_contour_angle_params(expiry_0) {
+        // The large-frequency phase is proportional to k + rho*v_int/sigma.
+        // With perfect correlation the horizontal contour can lose all decay,
+        // even at the forward. Tilt away from this phase for the whole strip.
+        let pivot = -rho * v_int / sigma;
+        let slope = (std::f64::consts::PI / 12.).tan();
+        if k_max < pivot && (k_max < -1e-6 || rho.abs() == 1.) {
+            slope
+        } else if k_min > pivot && (k_min > 1e-6 || rho.abs() == 1.) {
+            -slope
         } else {
             0.0
         }
@@ -735,13 +686,48 @@ fn select_primal_alpha_and_tan_gamma<T: Real, M: ComplexUnitLogCharFunc<T>>(
     (alpha, tan_gamma)
 }
 
+fn strip_forward_and_discount<T: Real>(
+    model: &impl ComplexUnitLogCharFunc<T>,
+    spot: T,
+    strikes: &[T],
+    rate: T,
+    div: T,
+    expiry: T,
+) -> Result<(T, T), ModelsError> {
+    if !model.has_valid_parameters() {
+        return Err(ModelsError::InvalidInput(
+            "invalid characteristic function parameters",
+        ));
+    }
+    if ![spot, rate, div, expiry].iter().all(Real::all_lanes_finite)
+        || spot.val() <= 0.0
+        || expiry.val() <= 0.0
+        || strikes
+            .iter()
+            .any(|k| !k.all_lanes_finite() || k.val() <= 0.0)
+    {
+        return Err(ModelsError::InvalidInput(
+            "positive finite spot, strikes and expiry and finite rates required",
+        ));
+    }
+    let fwd = spot * ((rate - div) * expiry).exp();
+    let df = (-rate * expiry).exp();
+    if [fwd, df]
+        .iter()
+        .any(|x| !x.all_lanes_finite() || x.val() <= 0.)
+    {
+        return Err(ModelsError::InvalidInput(
+            "unrepresentable forward or discount factor",
+        ));
+    }
+    Ok((fwd, df))
+}
+
 /// Checked Andersen-Lake optimal angled-contour `ExpSinh` European option strip pricer.
 ///
-/// Subtracts the Black-Scholes control variate `\phi_cv(z) = exp(-0.5 * v_cv * T * (z^2 + i*z))`
-/// to cancel the `z = 0` and `z = -i` poles identically, integrates along
-/// `z(u) = u * (1 + i * tan_gamma) - i * alpha` via `u(t) = s * exp(pi/2 * sinh(t))`,
-/// holds primal `(alpha, tan_gamma)` and quadrature nodes fixed during AD so `Dual`, `Dual2`,
-/// and `TapeVar` remain `C^\infty`, and shares `\phi(z(u_q))` across all strikes.
+/// A Black control variate cancels the poles at `0` and `-i`. AD holds the
+/// contour and quadrature nodes fixed. Strikes share transform evaluations
+/// unless perfect correlation requires individual contour directions.
 #[allow(clippy::too_many_arguments)]
 pub fn try_price_optimal_contour_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
     model: &M,
@@ -757,40 +743,64 @@ pub fn try_price_optimal_contour_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
         if strikes.is_empty() {
             return Ok(Vec::new());
         }
-        if ![spot, rate, div, expiry]
-            .iter()
-            .all(|x| x.all_lanes_finite())
-            || spot.val() <= 0.0
-            || expiry.val() <= 0.0
-            || strikes
-                .iter()
-                .any(|k| !k.all_lanes_finite() || k.val() <= 0.0)
-            || config.n_quad < 8
-            || !config.t_min.is_finite()
-            || !config.t_max.is_finite()
+        if config.n_quad < 8
+            || !(config.t_max - config.t_min).is_finite()
             || config.t_max <= config.t_min
+            || config.alpha_override.is_some_and(|x| !x.is_finite())
+            || config.tan_gamma_override.is_some_and(|x| !x.is_finite())
         {
-            return Err(ModelsError::InvalidInput(
-                "positive finite spot/strikes/expiry and valid OptimalContourConfig required",
-            ));
+            return Err(ModelsError::InvalidInput("invalid contour configuration"));
         }
-
-        let spot_0 = spot.val();
-        let rate_0 = rate.val();
-        let div_0 = div.val();
+        let (fwd, df_r) = strip_forward_and_discount(model, spot, strikes, rate, div, expiry)?;
+        let check = |price: T| {
+            price
+                .all_lanes_finite()
+                .then_some(price)
+                .ok_or(ModelsError::InvalidInput(
+                    "non-finite contour price or sensitivity",
+                ))
+        };
+        if let Some(price) = gaussian_payoff(model, spot, rate, div, expiry, is_call) {
+            return strikes.iter().copied().map(price).map(check).collect();
+        }
         let expiry_0 = expiry.val();
-        let fwd_0 = spot_0 * ((rate_0 - div_0) * expiry_0).exp();
+        let fwd_0 = fwd.val();
 
-        let mut k_min = (strikes[0].val() / fwd_0).ln();
+        let mut k_min = log_moneyness(strikes[0].val(), fwd_0);
         let mut k_max = k_min;
         for s in &strikes[1..] {
-            let kj = (s.val() / fwd_0).ln();
+            let kj = log_moneyness(s.val(), fwd_0);
             k_min = k_min.min(kj);
             k_max = k_max.max(kj);
         }
 
         let (alpha_0, tan_gamma_0) =
             select_primal_alpha_and_tan_gamma(model, expiry_0, k_min, k_max, config);
+        if strikes.len() > 1
+            && tan_gamma_0 == 0.
+            && config.tan_gamma_override.is_none()
+            && model
+                .primal_contour_angle_params(expiry_0)
+                .is_some_and(|(_, _, rho)| rho.abs() == 1.)
+        {
+            // Strikes on opposite sides of the phase change need opposite tilts.
+            return strikes
+                .iter()
+                .map(|strike| {
+                    try_price_optimal_contour_strip(
+                        model,
+                        spot,
+                        std::slice::from_ref(strike),
+                        rate,
+                        div,
+                        expiry,
+                        is_call,
+                        config,
+                    )
+                    .map(|prices| prices[0])
+                })
+                .collect();
+        }
 
         let v_cv = model.control_variate_variance(expiry);
         let half_vcv_t = v_cv * expiry * 0.5;
@@ -818,12 +828,12 @@ pub fn try_price_optimal_contour_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
             u_hi *= 2.0;
         }
 
-        // Anchor `ExpSinh` scale `s = u_hi / 8` so `t in [-3.8, 1.55]` spans `[6e-16 * s, 34 * s]`,
-        // driving even second-order frequency-weighted Greek tails (`u^4 |\phi|`) below `1e-50`.
+        // Keep the lower frequency near zero even for large u_hi, where
+        // omitting a small interval can move the price below intrinsic.
         let use_default_window =
             (config.t_min - (-4.0)).abs() < 1e-12 && (config.t_max - 3.2).abs() < 1e-12;
         let (t_lo, t_hi, scale_0) = if use_default_window {
-            (-3.8_f64, 1.55_f64, (u_hi / 8.0).max(0.5))
+            (config.t_min, 1.55_f64, (u_hi / 8.0).max(0.5))
         } else {
             let raw_s = (0.5 / (0.5 * v_cv.val().max(1e-12) * expiry_0).sqrt()).clamp(0.1, 1e5);
             let s = 2.0_f64.powi(raw_s.log2().round() as i32);
@@ -831,7 +841,7 @@ pub fn try_price_optimal_contour_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
         };
         let osc_nodes = (((t_hi - t_lo) * t_hi.cosh() * (scale_0 * 34.5) * k_abs_max * 4.0).ceil()
             as usize)
-            .max(1024)
+            .clamp(1024, 4096)
             .next_power_of_two()
             + 1;
         let n_q = config.n_quad.max(osc_nodes).min(4097);
@@ -840,7 +850,7 @@ pub fn try_price_optimal_contour_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
         let i_cpx = Complex::<T>::i();
 
         // Evaluate shared characteristic function difference once per active quadrature node.
-        let mut shared_nodes: Vec<(f64, f64, Complex<T>)> = Vec::with_capacity(n_q);
+        let mut shared_nodes = Vec::with_capacity(n_q);
         for q in 0..n_q {
             let t_q = t_lo + h_step * q as f64;
             let sinh_t = t_q.sinh();
@@ -857,39 +867,47 @@ pub fn try_price_optimal_contour_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
             let q_0 = z_0 * z_0 + Complex::new(0.0, 1.0) * z_0;
             let ln_cv_0 = -half_vcv_t_0 * q_0.re;
             let ln_phi_0 = model.primal_ln_char_func_unit_forward(z_0, expiry_0).re;
-            // Skip far-tail nodes where both integrands have decayed below 1e-295 on primal values.
-            if ln_cv_0 < -680.0 && ln_phi_0 < -680.0 {
+            // On an angled contour the transform can grow while the strike
+            // phase decays. Transfer their common real scale before taking exp.
+            let gain = (k_min * z_0.im).max(k_max * z_0.im);
+            let shift = ln_cv_0.max(ln_phi_0);
+            if shift + gain < -680.0 {
                 continue;
             }
 
             let z_t = Complex::from_f64(z_0.re, z_0.im);
             let z_plus_i = z_t + i_cpx;
             let q_t = z_t * z_plus_i;
-            let phi_cv = (-q_t * half_vcv_t).exp();
-            let phi_mod = model.char_func_unit_forward(z_t, expiry);
+            let scale = T::from_f64(shift);
+            let phi_cv = (-q_t * half_vcv_t - scale).exp();
+            let phi_mod = (model.ln_char_func_unit_forward(z_t, expiry) - scale).exp();
             let kernel = (phi_cv - phi_mod) * slope_cpx / q_t * T::from_f64(weight_q);
-            shared_nodes.push((z_0.re, z_0.im, kernel));
+            shared_nodes.push((z_0.re, z_0.im, shift, kernel));
         }
 
-        let fwd = spot * ((rate - div) * expiry).exp();
-        let df_r = (-rate * expiry).exp();
+        if shared_nodes.is_empty() {
+            return Err(ModelsError::InvalidInput("empty contour quadrature"));
+        }
         let inv_pi = T::from_f64(std::f64::consts::FRAC_1_PI);
 
         let mut out = Vec::with_capacity(strikes.len());
         for &strike in strikes {
-            let bs_cv =
-                ql_vol::black_scholes_price(spot, strike, vol_cv, expiry, rate, div, is_call);
-            let k_log = (strike / fwd).ln();
+            let bs_cv = ql_vol::black76_price(fwd, strike, vol_cv, expiry, df_r, is_call);
+            let k_log = log_moneyness(strike, fwd);
             let mut integral = T::zero();
-            for &(z_re, z_im, kernel) in &shared_nodes {
+            let mut correction = T::zero();
+            for &(z_re, z_im, shift, kernel) in &shared_nodes {
                 // exp(-i * z * k) = exp((z_im - i * z_re) * k)
-                let exp_re = (k_log * z_im).exp();
+                let exp_re = (k_log * z_im + shift).exp();
                 let phase_arg = -k_log * z_re;
                 let phase = Complex::new(exp_re * phase_arg.cos(), exp_re * phase_arg.sin());
-                integral += (phase * kernel).re;
+                let term = (phase * kernel).re - correction;
+                let next = integral + term;
+                correction = (next - integral) - term;
+                integral = next;
             }
             let price = bs_cv + df_r * strike * inv_pi * integral;
-            out.push(price);
+            out.push(check(price)?);
         }
         Ok(out)
     })
@@ -989,8 +1007,11 @@ fn compute_primal_series_bound_b<T: Real, M: ComplexUnitLogCharFunc<T>>(
         let ln_phi = model
             .primal_ln_char_func_unit_forward(Complex::new(u, 0.0), expiry_0)
             .re;
-        if !ln_phi.is_finite() || ln_phi < -680.0 {
+        if ln_phi < -680.0 {
             continue;
+        }
+        if !ln_phi.is_finite() {
+            return f64::INFINITY;
         }
         let log_integrand = (power as f64) * u.ln() + ln_phi;
         if log_integrand > 680.0 {
@@ -1073,49 +1094,46 @@ pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
     config: &CertifiedCosConfig,
 ) -> Result<(Vec<T>, CertifiedCosDiagnostics), ModelsError> {
     ql_ad::TapeScope::rollback_on_err(|| {
-        if ![spot, rate, div, expiry]
-            .iter()
-            .all(|x| x.all_lanes_finite())
-            || spot.val() <= 0.0
-            || expiry.val() <= 0.0
-            || strikes
-                .iter()
-                .any(|k| !k.all_lanes_finite() || k.val() <= 0.0)
-            || !matches!(config.moment_order, 4 | 6 | 8)
+        if !matches!(config.moment_order, 4 | 6 | 8)
             || !config.eps_trunc.is_finite()
             || config.eps_trunc <= 0.0
             || !config.eps_series.is_finite()
             || config.eps_series <= 0.0
-            || config.smoothness_order_s == 0
+            || !(1..=(i32::MAX - 3) as usize).contains(&config.smoothness_order_s)
             || config.max_terms < 2
         {
             return Err(ModelsError::InvalidInput(
-                "positive finite spot/strikes/expiry and positive COS tolerances required",
+                "invalid certified COS configuration",
             ));
         }
 
+        let (fwd, df_r) = strip_forward_and_discount(model, spot, strikes, rate, div, expiry)?;
         let expiry_0 = expiry.val();
-        let spot_0 = spot.val();
-        let rate_0 = rate.val();
-        let div_0 = div.val();
-        let df_0 = (-rate_0 * expiry_0).exp();
-        let fwd_0 = spot_0 * ((rate_0 - div_0) * expiry_0).exp();
+        let df_0 = df_r.val();
+        let fwd_0 = fwd.val();
         let k_max_0 = strikes
             .iter()
             .map(|k| k.val())
             .fold(fwd_0, f64::max)
             .max(1e-12);
 
-        let cumulants_t = model.log_return_cumulants_8(expiry);
-        let mu1_0 = cumulants_t[0].val();
-        let c2_0 = cumulants_t[1].val().max(1e-16);
-        let mu_2n_t = model.central_even_moment(config.moment_order, expiry)?;
-        let mu_2n_0 = mu_2n_t.val().max(1e-30);
-        if !mu1_0.is_finite() || !mu_2n_0.is_finite() {
+        // Grid selection is primal. Keep its temporary operations off the pricing tape.
+        let (mu1_0, c2_0, moment) = ql_ad::TapeScope::probe(|| {
+            let cumulants = model.log_return_cumulants_8(expiry);
+            let moment = model.central_even_moment(config.moment_order, expiry)?;
+            Ok::<_, ModelsError>((cumulants[0].val(), cumulants[1].val(), moment.val()))
+        })?;
+        if !mu1_0.is_finite()
+            || !c2_0.is_finite()
+            || c2_0 < 0.
+            || !moment.is_finite()
+            || moment < 0.
+        {
             return Err(ModelsError::InvalidInput(
-                "non-finite cumulants or central moments in certified COS",
+                "invalid cumulants or central moments in certified COS",
             ));
         }
+        let mu_2n_0 = moment.max(1e-30);
 
         let order_f = config.moment_order as f64;
         let l_markov = (2.0 * k_max_0 * df_0 * mu_2n_0 / config.eps_trunc).powf(1.0 / order_f);
@@ -1123,48 +1141,46 @@ pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
         let b_0 = mu1_0 + l_markov;
         let width_0 = b_0 - a_0;
         let inv_width_0 = 1.0 / width_0;
+        if !inv_width_0.is_finite() || inv_width_0 <= 0. {
+            return Err(ModelsError::InvalidInput(
+                "unrepresentable certified COS interval",
+            ));
+        }
 
         let s = config.smoothness_order_s;
         let b_bound = compute_primal_series_bound_b(model, expiry_0, c2_0, s);
+        let exceeded = |required_terms| ModelsError::CertifiedBoundExceeded {
+            required_terms,
+            max_terms: config.max_terms,
+            truncation_l: l_markov,
+            series_bound_b: b_bound,
+        };
         if !b_bound.is_finite() || b_bound <= 0.0 {
-            return Err(ModelsError::CertifiedBoundExceeded {
-                required_terms: usize::MAX,
-                max_terms: config.max_terms,
-                truncation_l: l_markov,
-                series_bound_b: b_bound,
-            });
+            return Err(exceeded(usize::MAX));
         }
 
         // Series error bound:
         // E_series(N) <= 4 * D * max(F, K_max) * (b - a)^{s + 3} * B_{s + 1} / ((s + 2) * pi^{s + 3} * (N - 1)^{s + 2}).
-        let scale_k = fwd_0.max(k_max_0);
         let s_plus_2 = (s + 2) as f64;
         let s_plus_3 = (s + 3) as i32;
         let ratio_pi = width_0 / std::f64::consts::PI;
-        let numerator = 4.0 * df_0 * scale_k * ratio_pi.powi(s_plus_3) * b_bound;
+        let numerator = 4.0 * df_0 * k_max_0 * ratio_pi.powi(s_plus_3) * b_bound;
         let denom = s_plus_2 * config.eps_series;
         let n_minus_1_f = (numerator / denom).powf(1.0 / s_plus_2).ceil();
         if !n_minus_1_f.is_finite() || n_minus_1_f >= (usize::MAX - 2) as f64 {
-            return Err(ModelsError::CertifiedBoundExceeded {
-                required_terms: usize::MAX,
-                max_terms: config.max_terms,
-                truncation_l: l_markov,
-                series_bound_b: b_bound,
-            });
+            return Err(exceeded(usize::MAX));
         }
         let n_terms = ((n_minus_1_f as usize) + 1).max(16);
         if n_terms > config.max_terms {
-            return Err(ModelsError::CertifiedBoundExceeded {
-                required_terms: n_terms,
-                max_terms: config.max_terms,
-                truncation_l: l_markov,
-                series_bound_b: b_bound,
-            });
+            return Err(exceeded(n_terms));
         }
 
         let cert_trunc_err =
             2.0 * k_max_0 * df_0 * mu_2n_0 / l_markov.powi(config.moment_order as i32);
         let cert_series_err = numerator / (s_plus_2 * ((n_terms - 1) as f64).powi((s + 2) as i32));
+        if !cert_trunc_err.is_finite() || !cert_series_err.is_finite() {
+            return Err(exceeded(usize::MAX));
+        }
         let diagnostics = CertifiedCosDiagnostics {
             truncation_l: l_markov,
             a: a_0,
@@ -1182,7 +1198,10 @@ pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
         }
 
         // Precompute strike-shared cosine expansion coefficients A_k = Re[phi(eta_k) * exp(-i * eta_k * a)].
-        let mut a_coeffs = Vec::with_capacity(n_terms);
+        let mut a_coeffs = Vec::new();
+        a_coeffs.try_reserve_exact(n_terms).map_err(|_| {
+            ModelsError::InvalidInput("certified COS coefficient array is too large")
+        })?;
         a_coeffs.push(T::one()); // phi(0) == 1 identically.
         for k_idx in 1..n_terms {
             let eta_k = k_idx as f64 * std::f64::consts::PI * inv_width_0;
@@ -1192,12 +1211,9 @@ pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
             a_coeffs.push((phi_k * phase).re);
         }
 
-        let df_r = (-rate * expiry).exp();
-        let fwd = spot * ((rate - div) * expiry).exp();
-
         let mut prices = Vec::with_capacity(strikes.len());
         for &strike in strikes {
-            let z = (strike / fwd).ln();
+            let z = log_moneyness(strike, fwd);
             let put = if z.val() <= a_0 {
                 T::zero()
             } else if z.val() >= b_0 {
@@ -1212,11 +1228,17 @@ pub fn try_certified_cos_price_strip<T: Real, M: ComplexUnitLogCharFunc<T>>(
                 }
                 df_r * sum
             };
-            if is_call {
-                prices.push(put + df_r * (fwd - strike));
+            let price = if is_call {
+                put + df_r * (fwd - strike)
             } else {
-                prices.push(put);
+                put
+            };
+            if !price.all_lanes_finite() {
+                return Err(ModelsError::InvalidInput(
+                    "non-finite certified COS price or sensitivity",
+                ));
             }
+            prices.push(price);
         }
 
         Ok((prices, diagnostics))
@@ -1465,27 +1487,10 @@ pub fn try_simulate_double_heston_aes(
     n_paths: usize,
     seed: u64,
 ) -> Result<DoubleHestonAesStripResult, ModelsError> {
-    let check_factor = |f: &HestonParams<f64>| -> bool {
-        [f.v0, f.kappa, f.theta, f.sigma_v, f.rho]
-            .iter()
-            .all(|x| x.is_finite())
-            && f.v0 >= 0.0
-            && f.kappa >= 0.0
-            && f.theta >= 0.0
-            && f.sigma_v >= 0.0
-            && (-1.0..=1.0).contains(&f.rho)
-    };
-    if ![spot, rate, div, expiry].iter().all(|x| x.is_finite())
-        || spot <= 0.0
-        || expiry <= 0.0
-        || !check_factor(&params.factor1)
-        || !check_factor(&params.factor2)
-        || strikes.iter().any(|k| !k.is_finite() || *k <= 0.0)
-        || n_steps == 0
-        || n_paths < 2
-    {
+    let (forward, df_r) = strip_forward_and_discount(params, spot, strikes, rate, div, expiry)?;
+    if n_steps == 0 || n_paths < 2 {
         return Err(ModelsError::InvalidInput(
-            "valid DoubleHestonParams, positive spot/strikes/expiry, n_steps >= 1, and n_paths >= 2 required",
+            "valid DoubleHestonParams, n_steps >= 1 and n_paths >= 2 required",
         ));
     }
 
@@ -1504,10 +1509,6 @@ pub fn try_simulate_double_heston_aes(
     }
     let numerical = ModelsError::InvalidInput("non-finite Double-Heston AES statistic");
     let sample_error = |_| numerical.clone();
-    let forward = spot * ((rate - div) * expiry).exp();
-    if !forward.is_finite() {
-        return Err(numerical);
-    }
     if strikes.is_empty() {
         return Ok(DoubleHestonAesStripResult {
             prices: Vec::new(),
@@ -1524,8 +1525,6 @@ pub fn try_simulate_double_heston_aes(
     let omr2 = (1.0 - f2.rho * f2.rho).max(0.0);
     let log_s0 = spot.ln();
     let carry_dt = (rate - div) * dt;
-    let df_r = (-rate * expiry).exp();
-
     // Pair antithetic orthogonal spot innovations on each exact CIR variance trajectory.
     let mut prices = vec![0.0; strikes.len()];
     let mut stats: Vec<_> = strikes.iter().map(|_| AntitheticStats::new(true)).collect();

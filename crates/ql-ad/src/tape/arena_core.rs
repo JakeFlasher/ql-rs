@@ -160,6 +160,19 @@ pub struct ArenaTape<T: Copy = f64> {
     pub tape_id: u32,
 }
 impl<T: Copy> ArenaTape<T> {
+    #[inline]
+    pub(super) fn contains_var(&self, var: &TapeVar<T>) -> bool {
+        var.idx == CONST_IDX || (var.tape_id == self.tape_id && (var.idx as usize) < self.ops.len())
+    }
+
+    #[inline]
+    pub(super) fn check_parent(&self, var: &TapeVar<T>) {
+        assert!(
+            self.contains_var(var),
+            "TapeVar belongs to a different tape or out-of-bounds index"
+        );
+    }
+
     fn addresses(&self) -> (usize, usize) {
         (self as *const Self as usize, self.ops.as_ptr() as usize)
     }
@@ -310,6 +323,8 @@ where
         }
         self.mark = self.ops.len();
     }
+    /// Discard the suffix. Drop its variables before recording again, since
+    /// an index reused on the same tape cannot distinguish an old variable.
     pub fn rewind_to_mark(&mut self) {
         self.truncate_to(self.mark, self.mark);
     }
@@ -497,11 +512,8 @@ where
         weights: [T; 2],
         hessian: [f64; 3],
     ) -> TapeVar<T> {
-        assert!(
-            (a.idx == CONST_IDX || a.tape_id == self.tape_id)
-                && (b.idx == CONST_IDX || b.tape_id == self.tape_id),
-            "TapeVar belongs to a different tape"
-        );
+        self.check_parent(&a);
+        self.check_parent(&b);
         self.push_op(
             OpRecord {
                 lhs: a.idx,

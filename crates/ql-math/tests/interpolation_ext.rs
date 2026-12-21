@@ -1,4 +1,4 @@
-use ql_ad::{Dual, Dual2};
+use ql_ad::Dual2;
 use ql_math::{
     BackwardFlatInterpolator, BicubicSplineInterpolator, BilinearInterpolator,
     ChebyshevInterpolator, ChebyshevPointsKind, ForwardFlatInterpolator, InterpolationError,
@@ -228,6 +228,111 @@ fn kernel_interpolator_1d_gaussian_and_quartic_match_quantlib_and_dual2() {
 }
 
 #[test]
+fn narrow_kernels_preserve_midpoint_weights_and_empty_support_rules() {
+    let mid = Dual2::<2>::variable(0.5, 0);
+    for bandwidth in [0.015, 0.01, 1e-5, 1e-154] {
+        let kernel = Kernel1DKind::Gaussian { bandwidth };
+        for exact in [false, true] {
+            let fit = KernelInterpolator1D::try_new_with_mode(
+                vec![0., 1.],
+                vec![Dual2::from_value(1.), Dual2::variable(3., 1)],
+                kernel,
+                exact,
+                1e-7,
+            )
+            .unwrap();
+            // The right weight is logistic((z - 1/2) / h²).
+            let value = fit.eval(mid);
+            let slope = fit.derivative(mid);
+            assert_eq!(value.val, 2.);
+            assert_eq!(value.d1[1], 0.5);
+            assert_eq!(value.d2[0][0], 0.);
+            assert_eq!(slope.d1[0], 0.);
+            let h2 = bandwidth * bandwidth;
+            assert_close(value.d1[0] * h2, 0.5, 1e-15, "Gaussian slope");
+            assert_close(value.d2[0][1] * h2, 0.25, 1e-15, "mixed slope");
+            assert_close(slope.val * h2, 0.5, 1e-15, "explicit slope");
+            assert_close(slope.d1[1] * h2, 0.25, 1e-15, "explicit mixed slope");
+        }
+    }
+    let grid = KernelInterpolator1D::try_new_regression(
+        vec![-1., 0., 1., 2.],
+        [5., 1., 3., 4.].map(Dual2::from_value).to_vec(),
+        Kernel1DKind::Gaussian { bandwidth: 1e-5 },
+    )
+    .unwrap();
+    assert_eq!(grid.eval(mid).d2[0][0], 0.);
+    let wide = KernelInterpolator1D::try_new_regression(
+        vec![-1e308, 1e308],
+        vec![1., 3.],
+        Kernel1DKind::Gaussian { bandwidth: 1e308 },
+    )
+    .unwrap();
+    assert_eq!(wide.eval(0.), 2.);
+    assert_close(wide.derivative(0.) * 1e308, 1., 1e-15, "wide Gaussian");
+    let narrow = KernelInterpolator1D::try_new_regression(
+        vec![0., 1.],
+        vec![1., 3.],
+        Kernel1DKind::Gaussian { bandwidth: 1e-154 },
+    )
+    .unwrap();
+    assert_close(
+        narrow.derivative(0.5) * 1e-308,
+        0.5,
+        1e-15,
+        "narrow Gaussian",
+    );
+    let sharp = KernelInterpolator1D::try_new_regression(
+        vec![-1., 1.],
+        vec![Dual2::<1>::from_value(1.), Dual2::from_value(3.)],
+        Kernel1DKind::Gaussian { bandwidth: 1e-10 },
+    )
+    .unwrap();
+    for (z, expected) in [(-1e-17, 1.), (1e-17, 3.)] {
+        let query = Dual2::variable(z, 0);
+        assert_eq!(sharp.eval(query).val, expected);
+        assert_eq!(sharp.derivative(query).val, 0.);
+    }
+    let constant = KernelInterpolator1D::try_new_regression(
+        vec![0., 1.],
+        vec![1e308; 2],
+        Kernel1DKind::Gaussian { bandwidth: 0.5 },
+    )
+    .unwrap();
+    assert_eq!((constant.eval(0.5), constant.derivative(0.5)), (1e308, 0.));
+    let compact = Kernel1DKind::Quartic { bandwidth: 0.1 };
+    for kernel in [compact, Kernel1DKind::Gaussian { bandwidth: 0.01 }] {
+        for exact in [false, true] {
+            let mixed = KernelInterpolator1D::try_new_with_mode(
+                vec![0., 1.],
+                vec![1e-20, 1e308],
+                kernel,
+                exact,
+                1e-7,
+            )
+            .unwrap();
+            assert_eq!(mixed.eval(0.), 1e-20);
+        }
+    }
+    let fit =
+        KernelInterpolator1D::try_new_regression(vec![0., 1.], vec![1., 3.], compact).unwrap();
+    assert_eq!(
+        (fit.eval(0.5), fit.derivative(0.5), fit.eval(0.6)),
+        (1., 0., 3.)
+    );
+    assert!(matches!(
+        KernelInterpolator1D::try_new_with_mode(
+            vec![0., 1.],
+            vec![1., 3.],
+            compact,
+            true,
+            f64::NAN
+        ),
+        Err(InterpolationError::InvalidParameter)
+    ));
+}
+
+#[test]
 fn bilinear_and_bicubic_spline_2d_match_quantlib_oracle_and_dual2_hessians() {
     let gx: Vec<f64> = vec![0.0, 1.0, 2.5, 4.0];
     let gy: Vec<f64> = vec![0.5, 1.5, 3.0, 5.0];
@@ -332,5 +437,4 @@ fn bilinear_and_bicubic_spline_2d_match_quantlib_oracle_and_dual2_hessians() {
         BilinearInterpolator::<f64>::try_new(vec![0.0], vec![0.0, 1.0], vec![vec![1.0, 2.0]]),
         Err(InterpolationError::TooFewNodes)
     );
-    let _ = Dual::<1>::variable(1.0, 0);
 }

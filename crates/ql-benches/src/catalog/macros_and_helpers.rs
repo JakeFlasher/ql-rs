@@ -1,4 +1,7 @@
-use crate::harness::{BenchConfig, ComparisonRow, configured_counts, run_comparison};
+use crate::harness::{
+    BenchConfig, ComparisonRow, checked_max_error, configured_counts, patch_row_parity,
+    run_comparison,
+};
 use ql_ad::Dual;
 use ql_time::Date;
 
@@ -12,7 +15,7 @@ pub(super) fn config(scale: usize) -> BenchConfig {
         iters_per_sample: if samples <= 3 {
             scale.max(1)
         } else {
-            scale.max(1) * 8
+            scale.max(1).saturating_mul(8)
         },
     }
 }
@@ -33,49 +36,7 @@ pub(super) fn dual4_variables(values: [f64; 4]) -> [Dual<4>; 4] {
     std::array::from_fn(|i| Dual::variable(values[i], i))
 }
 
-pub(super) fn run_dual4_array_comparison<const M: usize, FScalar, FDual>(
-    label: (&'static str, &'static str),
-    scale: usize,
-    tol: f64,
-    x0: [f64; 4],
-    h: f64,
-    scalar_fn: FScalar,
-    dual_fn: FDual,
-) -> ComparisonRow
-where
-    FScalar: Fn([f64; 4]) -> [f64; M],
-    FDual: Fn([f64; 4]) -> [Dual<4>; M],
-{
-    let (id, description) = label;
-    let baseline = || {
-        let f = |x: [f64; 4]| {
-            scalar_fn(std::hint::black_box(x))
-                .iter()
-                .copied()
-                .sum::<f64>()
-        };
-        let mut z = f(x0);
-        for i in 0..4 {
-            let mut u = x0;
-            let mut d = x0;
-            u[i] += h;
-            d[i] -= h;
-            z += (f(u) - f(d)) / (2.0 * h);
-        }
-        z
-    };
-    let sota = || {
-        let values = std::hint::black_box(x0);
-        dual_fn(values)
-            .iter()
-            .map(|v| v.val + v.d.iter().sum::<f64>())
-            .sum::<f64>()
-    };
-    // Batch sub-microsecond kernels equally on both sides to amortize timer noise.
-    run_comparison(id, description, batched_config(scale), tol, baseline, sota)
-}
-
-pub(super) fn run_dual4_scalar_comparison<FScalar, FDual>(
+pub(super) fn run_dual4_comparison<const M: usize, FScalar, FDual>(
     label: (&'static str, &'static str),
     size_and_tolerance: (usize, f64),
     x0: [f64; 4],
@@ -85,40 +46,66 @@ pub(super) fn run_dual4_scalar_comparison<FScalar, FDual>(
     dual_fn: FDual,
 ) -> ComparisonRow
 where
-    FScalar: Fn([f64; 4]) -> f64,
-    FDual: Fn([f64; 4]) -> Dual<4>,
+    FScalar: Fn([f64; 4]) -> [f64; M],
+    FDual: Fn([f64; 4]) -> [Dual<4>; M],
 {
     let (id, description) = label;
     let (scale, tol) = size_and_tolerance;
-    let baseline = || {
-        let eval = |x: [f64; 4]| {
-            if use_black_box {
-                scalar_fn(std::hint::black_box(x))
-            } else {
-                scalar_fn(x)
-            }
-        };
-        let mut z = eval(x0);
-        for i in 0..4 {
-            let mut u = x0;
-            let mut d = x0;
-            u[i] += h;
-            d[i] -= h;
-            z += (eval(u) - eval(d)) / (2.0 * h);
+    let input = |x| {
+        if use_black_box {
+            std::hint::black_box(x)
+        } else {
+            x
         }
-        z
+    };
+    let scalar = |x| scalar_fn(input(x));
+    let dual = || dual_fn(input(x0));
+    let bumps = || {
+        x0.into_iter().enumerate().map(|(lane, x)| {
+            let mut up = x0;
+            let mut down = x0;
+            up[lane] = x + h;
+            down[lane] = x - h;
+            (lane, scalar(up), scalar(down))
+        })
+    };
+
+    let baseline = || {
+        let mut value = scalar(x0).iter().sum::<f64>();
+        for (_, up, down) in bumps() {
+            value += (up.iter().sum::<f64>() - down.iter().sum::<f64>()) / (2. * h);
+        }
+        value
     };
     let sota = || {
-        let values = if use_black_box {
-            std::hint::black_box(x0)
-        } else {
-            x0
-        };
-        let out = dual_fn(values);
-        out.val + out.d.iter().sum::<f64>()
+        dual()
+            .iter()
+            .map(|v| v.val + v.d.iter().sum::<f64>())
+            .sum::<f64>()
     };
-    // Batch sub-microsecond kernels equally on both sides to amortize timer noise.
-    run_comparison(id, description, batched_config(scale), tol, baseline, sota)
+    let cfg = batched_config(scale);
+    let mut row = run_comparison(id, description, cfg, tol, baseline, sota);
+    if cfg.samples == 0 {
+        return row;
+    }
+
+    // Keep component checks outside the timed checksum, where signs can cancel.
+    let ad = dual();
+    let mut error = checked_max_error(
+        id,
+        scalar(x0).iter().zip(&ad).map(|(&x, y)| (x - y.val).abs()),
+    );
+    for (lane, up, down) in bumps() {
+        error = error.max(checked_max_error(
+            id,
+            (0..M).map(|j| {
+                let fd = (up[j] - down[j]) / (2. * h);
+                (fd - ad[j].d[lane]).abs()
+            }),
+        ));
+    }
+    patch_row_parity(&mut row, error);
+    row
 }
 
 macro_rules! def_dual4_benchmark {
@@ -144,14 +131,14 @@ macro_rules! def_dual4_benchmark {
     ) => {
         /// Compares forward-mode AD against central finite differences.
         pub fn $bench_fn(scale: usize) -> $crate::harness::ComparisonRow {
-            super::macros_and_helpers::run_dual4_scalar_comparison(
+            super::macros_and_helpers::run_dual4_comparison(
                 ($id, $desc),
                 (scale, $tol),
                 $x0,
                 $h,
                 $use_black_box,
-                $workloads,
-                |x| $workloads(super::macros_and_helpers::dual4_variables(x)),
+                |x| [$workloads(x)],
+                |x| [$workloads(super::macros_and_helpers::dual4_variables(x))],
             )
         }
     };
@@ -175,12 +162,12 @@ macro_rules! def_dual4_benchmark {
     ) => {
         /// Compares forward-mode AD against central finite differences.
         pub fn $bench_fn(scale: usize) -> $crate::harness::ComparisonRow {
-            super::macros_and_helpers::run_dual4_array_comparison::<$m, _, _>(
+            super::macros_and_helpers::run_dual4_comparison::<$m, _, _>(
                 ($id, $desc),
-                scale,
-                $tol,
+                (scale, $tol),
                 $x0,
                 $h,
+                true,
                 $workloads,
                 |x| $workloads(super::macros_and_helpers::dual4_variables(x)),
             )

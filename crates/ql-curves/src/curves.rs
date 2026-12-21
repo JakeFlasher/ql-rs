@@ -180,41 +180,76 @@ pub fn evaluate_bcbs_d368_six_scenario_irrbb<T: Real>(
         .min(s.liability_repricing_cashflows.len())
         .min(s.baseline_zero_rates.len());
     assert!(n > 0, "IRRBB requires at least one bucket");
-    let tau = s.decay_tau_years.max_val(T::from_f64(1e-8));
+    // Only unchecked calls can supply a nonpositive decay time or zero capital.
+    let positive_or = |x: T, fallback| {
+        if x.val() > 0.0 {
+            x
+        } else {
+            T::from_f64(fallback)
+        }
+    };
+    let tau = positive_or(s.decay_tau_years, 1e-8);
+    let capital = positive_or(s.tier1_capital.abs(), 1e-12);
     let beta = s.pass_through_deposit_beta;
     let mut base = T::zero();
     let mut net_1y = T::zero();
-    let rp = s.parallel_shock_bps * T::from_f64(1e-4);
-    let rs = s.short_shock_bps * T::from_f64(1e-4);
-    let rl = s.long_shock_bps * T::from_f64(1e-4);
-    let mut eves = [T::zero(); 6];
+    let rp = s.parallel_shock_bps * 1e-4;
+    let rs = s.short_shock_bps * 1e-4;
+    let rl = s.long_shock_bps * 1e-4;
+    let mut deltas = [T::zero(); 6];
     for i in 0..n {
         let t = s.bucket_midpoints_years[i];
-        // Smooth short-bucket indicator.  Keeping this in the AD domain is
-        // important: bucket times are calibration variables in the IRRBB
-        // Jacobian and a hard one-year gate would erase their sensitivities.
-        let w_1y = T::one() / (T::one() + (T::from_f64(20.0) * (t - T::one())).exp());
-        let dep = T::one() - beta * w_1y;
-        let cf = s.asset_repricing_cashflows[i] - dep * s.liability_repricing_cashflows[i];
-        base += cf * (-s.baseline_zero_rates[i] * t).exp();
-        net_1y += w_1y
-            * (T::one() - t)
-            * (s.asset_repricing_cashflows[i] - beta * s.liability_repricing_cashflows[i]);
-        let sh = (-t / tau).exp();
-        let lh = T::one() - sh;
-        for (scenario, eve) in eves.iter_mut().enumerate() {
-            let shock = match scenario {
-                0 => rp,
-                1 => -rp,
-                2 => -T::from_f64(0.65) * rs * sh + T::from_f64(0.90) * rl * lh,
-                3 => T::from_f64(0.80) * rs * sh - T::from_f64(0.60) * rl * lh,
-                4 => rs * sh,
-                _ => -rs * sh,
-            };
-            *eve += cf * (-(s.baseline_zero_rates[i] + shock) * t).exp();
+        let asset = s.asset_repricing_cashflows[i];
+        let liability = s.liability_repricing_cashflows[i];
+        let rate = s.baseline_zero_rates[i];
+
+        // The smooth one-year weight is short²/(short² + long²). Split
+        // the exponential across both factors to keep long buckets finite.
+        let z = (t - 1.0) * 10.0;
+        let (short, long) = if z.val() > 0.0 {
+            ((-z).exp(), T::one())
+        } else {
+            (T::one(), z.exp())
+        };
+        let norm = short * short + long * long;
+        let weight = short / norm;
+        let cf = if (asset.val() - liability.val()).abs() <= 0.5 * liability.val().abs() {
+            // Net matched cashflows before adding the small deposit adjustment.
+            weight.mul_add(short * (beta * liability), asset - liability)
+        } else {
+            let deposit = ((T::one() - beta) * short * short + long * long) / norm;
+            (-deposit).mul_add(liability, asset)
+        };
+        let present = cf * (-rate * t).exp();
+        base += present;
+        net_1y += weight * (T::one() - t) * (short * (-beta).mul_add(liability, asset));
+
+        let (short_shock, long_shock) = if t.val() / tau.val() == f64::INFINITY {
+            // At this limit the short shock and its sensitivities vanish.
+            (T::zero(), rl)
+        } else {
+            let decay = -t / tau;
+            (rs * decay.exp(), -rl * decay.exp_m1())
+        };
+        let shocks = [
+            rp,
+            -rp,
+            long_shock * 0.90 - short_shock * 0.65,
+            short_shock * 0.80 - long_shock * 0.60,
+            short_shock,
+            -short_shock,
+        ];
+        for (delta, shock) in deltas.iter_mut().zip(shocks) {
+            // Difference each cashflow from the larger discount factor.
+            // This preserves small shocks and keeps expm1 bounded.
+            let step = shock * t;
+            if step.val() < 0.0 {
+                *delta -= cf * (-(rate + shock) * t).exp() * step.exp_m1();
+            } else {
+                *delta += present * (-step).exp_m1();
+            }
         }
     }
-    let deltas = eves.map(|eve| eve - base);
     let mut worst_loss = T::zero();
     let mut worst_idx = 0;
     for (i, d) in deltas.iter().enumerate() {
@@ -233,8 +268,7 @@ pub fn evaluate_bcbs_d368_six_scenario_irrbb<T: Real>(
         parallel_down_delta_nii_1y: -rp * net_1y,
         steepener_delta_eve: deltas[2],
         flattener_delta_eve: deltas[3],
-        supervisory_outlier_ratio_tier1: worst_loss
-            / s.tier1_capital.abs().max_val(T::from_f64(1e-12)),
+        supervisory_outlier_ratio_tier1: worst_loss / capital,
     }
 }
 fn calibrate_rkhs<T: Real>(
@@ -550,6 +584,10 @@ impl<T: Real> DiscountCurve<T> {
         assert_eq!(node_vars.len(), self.times.len());
         DiscountCurve::new(self.reference_date, self.times.clone(), node_vars.to_vec())
     }
+
+    fn as_slice(&self) -> DiscountCurveSlice<'_, T> {
+        DiscountCurveSlice::new(self.reference_date, &self.times, &self.discounts)
+    }
 }
 
 /// Borrowed discount-curve view used by calibration residuals.  It keeps the
@@ -569,6 +607,32 @@ impl<'a, T: Real> DiscountCurveSlice<'a, T> {
             discounts,
         }
     }
+
+    fn nodes(&self) -> (&[f64], &[T]) {
+        let n = self.times.len().min(self.discounts.len());
+        (&self.times[..n], &self.discounts[..n])
+    }
+
+    // Keep interpolation in log space even when the discount rounds to one or zero.
+    fn log_discount(&self, t: f64) -> T {
+        let (times, discounts) = self.nodes();
+        let n = times.len();
+        if n == 0 {
+            return T::zero();
+        }
+        if n == 1 || t <= times[0] {
+            return discounts[0].ln() * T::from_f64(t / times[0]);
+        }
+        if t >= times[n - 1] {
+            let last = discounts[n - 1].ln();
+            let slope = (last - discounts[n - 2].ln()) / (times[n - 1] - times[n - 2]);
+            return last + slope * T::from_f64(t - times[n - 1]);
+        }
+        let i = times.partition_point(|x| *x <= t).saturating_sub(1);
+        let l = discounts[i].ln();
+        let r = discounts[i + 1].ln();
+        l + (r - l) * ((t - times[i]) / (times[i + 1] - times[i]))
+    }
 }
 impl<T: Real> YieldTermStructure<T> for DiscountCurveSlice<'_, T> {
     fn reference_date(&self) -> Date {
@@ -581,34 +645,7 @@ impl<T: Real> YieldTermStructure<T> for DiscountCurveSlice<'_, T> {
         if t <= 0.0 {
             return T::one();
         }
-        let n = self.times.len().min(self.discounts.len());
-        let times = &self.times[..n];
-        let discounts = &self.discounts[..n];
-        let Some(last_time) = times.last().copied() else {
-            return T::one();
-        };
-        let Some(&first_time) = times.first() else {
-            return T::one();
-        };
-        let Some(&first_discount) = discounts.first() else {
-            return T::one();
-        };
-        if t <= first_time {
-            let w = t / first_time;
-            return (first_discount.ln() * T::from_f64(w)).exp();
-        }
-        if t >= last_time {
-            if n == 1 {
-                return (discounts[0].ln() * T::from_f64(t / times[0])).exp();
-            }
-            let slope =
-                (discounts[n - 1].ln() - discounts[n - 2].ln()) / (times[n - 1] - times[n - 2]);
-            return (discounts[n - 1].ln() + slope * T::from_f64(t - times[n - 1])).exp();
-        }
-        let i = times.partition_point(|x| *x <= t).saturating_sub(1);
-        let l = discounts[i].ln();
-        let r = discounts[i + 1].ln();
-        (l + (r - l) * ((t - times[i]) / (times[i + 1] - times[i]))).exp()
+        self.log_discount(t).exp()
     }
     fn zero_rate(&self, t: f64) -> T {
         if t.is_nan() {
@@ -623,38 +660,28 @@ impl<T: Real> YieldTermStructure<T> for DiscountCurveSlice<'_, T> {
         {
             return -discount.ln() / self.times[0];
         }
-        if t.abs() < 1e-14 {
+        if t <= 0.0 {
             return T::zero();
         }
-        -self.discount_factor(t).ln() / t
+        -self.log_discount(t) / t
     }
     fn instantaneous_forward(&self, t: f64) -> T {
         if t.is_nan() {
             return T::from_f64(f64::NAN);
         }
-        let n = self.times.len().min(self.discounts.len());
-        let times = &self.times[..n];
-        let discounts = &self.discounts[..n];
-        let Some(last_time) = times.last().copied() else {
+        let (times, discounts) = self.nodes();
+        let n = times.len();
+        if n == 0 {
             return T::zero();
-        };
-        let Some(&first_time) = times.first() else {
-            return T::zero();
-        };
-        let Some(&first_discount) = discounts.first() else {
-            return T::zero();
-        };
-        if n == 1 {
-            return -first_discount.ln() / first_time;
         }
-        if t <= first_time {
-            return -first_discount.ln() / first_time;
+        if n == 1 || t <= times[0] {
+            return -discounts[0].ln() / times[0];
         }
-        if t >= last_time {
-            return -(discounts[n - 1].ln() - discounts[n - 2].ln())
-                / (times[n - 1] - times[n - 2]);
-        }
-        let i = times.partition_point(|x| *x <= t).saturating_sub(1);
+        let i = if t >= times[n - 1] {
+            n - 2
+        } else {
+            times.partition_point(|x| *x <= t).saturating_sub(1)
+        };
         -(discounts[i + 1].ln() - discounts[i].ln()) / (times[i + 1] - times[i])
     }
     fn integration_knots(&self) -> &[f64] {
@@ -670,18 +697,13 @@ impl<T: Real> YieldTermStructure<T> for DiscountCurve<T> {
         self.reference_date
     }
     fn discount_factor(&self, t: f64) -> T {
-        if t.is_nan() {
-            return T::from_f64(f64::NAN);
-        }
-        DiscountCurveSlice::new(self.reference_date, &self.times, &self.discounts)
-            .discount_factor(t)
+        self.as_slice().discount_factor(t)
     }
     fn zero_rate(&self, t: f64) -> T {
-        DiscountCurveSlice::new(self.reference_date, &self.times, &self.discounts).zero_rate(t)
+        self.as_slice().zero_rate(t)
     }
     fn instantaneous_forward(&self, t: f64) -> T {
-        DiscountCurveSlice::new(self.reference_date, &self.times, &self.discounts)
-            .instantaneous_forward(t)
+        self.as_slice().instantaneous_forward(t)
     }
     fn integration_knots(&self) -> &[f64] {
         &self.times

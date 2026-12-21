@@ -10,7 +10,7 @@ use crate::fokker_planck_and_slv::{
     AdiStep2D, AdiWorkspace2D, CevRnd, RiskNeutralDensity, SquareRootCirRnd, TrBdf2Stepper,
     TridiagOp1D, gamma_p, interp_quadratic_2d, nc_chi2_cdf,
 };
-use crate::{AdiScheme, PdeError, SinhGrid1D};
+use crate::{AdiScheme, PdeError, SinhGrid1D, checked_grid_size};
 use ql_math::{bivariate_normal_cdf, inv_norm_cdf_f64, probabilist_gauss_hermite};
 use ql_models::BatesParams;
 use ql_vol::{black_scholes_price, black76_price};
@@ -19,9 +19,26 @@ use ql_vol::{black_scholes_price, black76_price};
 #[derive(Clone, Debug, PartialEq)]
 pub enum FdExerciseStyle {
     European,
-    /// Sorted or unsorted exercise times $t_k \in (0, T]$.
+    /// Sorted or unsorted exercise times in [0, T].
     Bermudan(Vec<f64>),
     American,
+}
+
+impl FdExerciseStyle {
+    pub(crate) fn bermudan_dates(&self) -> &[f64] {
+        match self {
+            Self::Bermudan(dates) => dates,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn is_active(&self, t: f64) -> bool {
+        matches!(self, Self::American) || self.bermudan_dates().contains(&t)
+    }
+
+    fn time_steps(&self, expiry: f64, nt: usize, damping_steps: usize) -> Vec<(f64, f64, bool)> {
+        build_aligned_time_steps(expiry, nt, self.bermudan_dates(), damping_steps)
+    }
 }
 
 /// Time-stepping scheme for 1D PDE engines (`FdCEV`, `FdShout`, Večer Asian).
@@ -43,81 +60,71 @@ pub struct FdValuation {
     pub theta: f64,
 }
 
+impl FdValuation {
+    fn intrinsic(spot: f64, strike: f64, is_call: bool) -> Self {
+        let sign = if is_call { 1. } else { -1. };
+        let price = (sign * (spot - strike)).max(0.);
+        Self {
+            price,
+            delta: if price > 0. { sign } else { 0. },
+            gamma: 0.,
+            theta: 0.,
+        }
+    }
+}
+
 pub(crate) fn build_aligned_time_steps(
     expiry: f64,
     nt: usize,
     mandatory_times: &[f64],
     damping_steps: usize,
 ) -> Vec<(f64, f64, bool)> {
-    // Returns backward steps (t_from, t_to, is_damping) with t_from > t_to in physical time [0, expiry].
-    let mut knots = Vec::with_capacity(nt + mandatory_times.len() + 2);
-    knots.push(0.0);
+    // Keep every distinct contractual time. Snap only nearby uniform grid
+    // nodes, so a fixing, dividend or exercise always applies exactly once.
+    let nt = nt.max(1);
+    let mut knots = Vec::with_capacity(nt + mandatory_times.len() + 1);
+    let dt = expiry / nt as f64;
+    knots.extend((0..nt).map(|i| i as f64 * dt));
     knots.push(expiry);
-    let base_dt = expiry / nt.max(1) as f64;
-    for k in 1..nt {
-        knots.push(k as f64 * base_dt);
-    }
     for &t in mandatory_times {
-        if t.is_finite() && t > 0.0 && t < expiry {
+        if t > 0. && t < expiry {
+            let i = (t / expiry * nt as f64).round() as usize;
+            if i > 0 && i < nt && (knots[i] - t).abs() <= 1e-12 * expiry {
+                knots[i] = t;
+            }
             knots.push(t);
         }
     }
     knots.sort_by(f64::total_cmp);
-    knots.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * expiry.max(1.0));
+    knots.dedup();
 
-    // Subdivide any gap larger than base_dt * 1.0001 and split the final `damping_steps` intervals near T.
-    let mut refined = Vec::with_capacity(knots.len());
-    refined.push(0.0);
-    for w in knots.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let gap = b - a;
-        let sub = ((gap / base_dt) - 1e-9).ceil().max(1.0) as usize;
-        for s in 1..=sub {
-            refined.push(if s == sub {
-                b
-            } else {
-                a + (s as f64 / sub as f64) * gap
-            });
-        }
-    }
-
-    let n_int = refined.len() - 1;
-    let damp = damping_steps.min(n_int);
-    let mut backward = Vec::with_capacity(n_int + damp);
-    for idx in (0..n_int).rev() {
-        let t_lo = refined[idx];
-        let t_hi = refined[idx + 1];
-        if idx >= n_int - damp {
-            let t_mid = 0.5 * (t_lo + t_hi);
-            backward.push((t_hi, t_mid, true));
-            backward.push((t_mid, t_lo, true));
+    let intervals = knots.len() - 1;
+    let mut backward = Vec::with_capacity(intervals + damping_steps.min(intervals));
+    for (i, pair) in knots.windows(2).rev().enumerate() {
+        let (lo, hi) = (pair[0], pair[1]);
+        let damp = i < damping_steps;
+        let mid = lo.midpoint(hi);
+        if damp && lo < mid && mid < hi {
+            backward.push((hi, mid, true));
+            backward.push((mid, lo, true));
         } else {
-            backward.push((t_hi, t_lo, false));
+            backward.push((hi, lo, damp));
         }
     }
     backward
 }
 
 pub(crate) fn validate_exercise(exercise: &FdExerciseStyle) -> Result<(), PdeError> {
-    if let FdExerciseStyle::Bermudan(dates) = exercise
-        && dates.iter().any(|d| !d.is_finite() || *d < 0.0)
+    if exercise
+        .bermudan_dates()
+        .iter()
+        .any(|d| !d.is_finite() || *d < 0.0)
     {
         return Err(PdeError::InvalidParameters(
             "invalid Bermudan exercise dates",
         ));
     }
     Ok(())
-}
-
-fn is_exercise_active(exercise: &FdExerciseStyle, t_phys: f64, expiry: f64) -> bool {
-    match exercise {
-        FdExerciseStyle::European => false,
-        FdExerciseStyle::American => true,
-        FdExerciseStyle::Bermudan(dates) => {
-            let tol = 1e-10 * expiry.max(1.0);
-            dates.iter().any(|&d| (d - t_phys).abs() <= tol)
-        }
-    }
 }
 
 pub(crate) fn build_spot_cell_averaged_payoff(
@@ -142,12 +149,12 @@ pub(crate) fn build_spot_cell_averaged_payoff(
             let (sl, sr, w) = if symmetric {
                 let h = (s - spot_nodes[i - 1])
                     .min(spot_nodes[i + 1] - s)
-                    .max(1e-14);
+                    .max(f64::MIN_POSITIVE);
                 (s - 0.5 * h, s + 0.5 * h, h)
             } else {
                 let sl = 0.5 * (spot_nodes[i - 1] + s);
                 let sr = 0.5 * (s + spot_nodes[i + 1]);
-                (sl, sr, (sr - sl).max(1e-14))
+                (sl, sr, (sr - sl).max(f64::MIN_POSITIVE))
             };
             if is_call {
                 let a = sl.max(strike);
@@ -527,25 +534,10 @@ pub fn price_fd_cev_vanilla(spec: &FdCevVanillaSpec) -> Result<FdValuation, PdeE
     if spec.nx < 15 || spec.nt < 2 {
         return Err(PdeError::InvalidGrid);
     }
+    checked_grid_size(spec.nt, spec.nx, 1)?;
     validate_exercise(&spec.exercise)?;
     if spec.expiry == 0.0 {
-        let p = if spec.is_call {
-            (spec.f0 - spec.strike).max(0.0)
-        } else {
-            (spec.strike - spec.f0).max(0.0)
-        };
-        return Ok(FdValuation {
-            price: p,
-            delta: if spec.is_call {
-                if spec.f0 > spec.strike { 1.0 } else { 0.0 }
-            } else if spec.f0 < spec.strike {
-                -1.0
-            } else {
-                0.0
-            },
-            gamma: 0.0,
-            theta: 0.0,
-        });
+        return Ok(FdValuation::intrinsic(spec.f0, spec.strike, spec.is_call));
     }
 
     let f0_eff = spec.f0 * (spec.carry_rate * spec.expiry).exp().max(1.0);
@@ -558,22 +550,21 @@ pub fn price_fd_cev_vanilla(spec: &FdCevVanillaSpec) -> Result<FdValuation, PdeE
         .max(spec.strike * 2.5)
         .max(spec.f0 + 6.0 * local_sd);
     let m0 = rnd.mass_at_zero(spec.expiry);
+    let floor = if spec.beta < 0.0 {
+        1e-7_f64.min(0.25 * spec.f0.min(spec.strike))
+    } else {
+        0.0
+    };
     let f_min = if m0 > eps {
-        if spec.beta < 0.0 { 1e-7 } else { 0.0 }
+        floor
     } else {
         (rnd.invcdf(eps, spec.expiry) / 1.25)
             .min(spec.f0 * 0.25)
             .min(spec.strike * 0.25)
-            .max(if spec.beta < 0.0 { 1e-7 } else { 0.0 })
+            .max(floor)
     };
-    let c_scale = (0.08 * spec.strike.max(spec.f0)).max(1e-4);
-    let grid = SinhGrid1D::new(
-        spec.nx,
-        f_min,
-        f_max,
-        spec.strike.clamp(f_min + 1e-6, f_max - 1e-6),
-        c_scale,
-    );
+    let c_scale = (0.08 * spec.strike.max(spec.f0)).max(f64::MIN_POSITIVE);
+    let grid = SinhGrid1D::new(spec.nx, f_min, f_max, spec.strike, c_scale);
     let f_nodes = &grid.nodes;
     let nx = f_nodes.len();
 
@@ -581,12 +572,9 @@ pub fn price_fd_cev_vanilla(spec: &FdCevVanillaSpec) -> Result<FdValuation, PdeE
     let (mut u, intrinsic) =
         build_spot_cell_averaged_payoff(f_nodes, spec.strike, spec.is_call, false);
 
-    let mandatory: &[f64] = match &spec.exercise {
-        FdExerciseStyle::Bermudan(d) => d.as_slice(),
-        _ => &[],
-    };
-    let steps =
-        build_aligned_time_steps(spec.expiry, spec.nt, mandatory, damp_steps_1d(spec.scheme));
+    let steps = spec
+        .exercise
+        .time_steps(spec.expiry, spec.nt, damp_steps_1d(spec.scheme));
 
     let upper_bc = |tau: f64| -> f64 {
         let t_rem = tau.max(1e-8);
@@ -631,7 +619,7 @@ pub fn price_fd_cev_vanilla(spec: &FdCevVanillaSpec) -> Result<FdValuation, PdeE
 
     let mut op = TridiagOp1D::new(nx);
     for i in 1..nx - 1 {
-        let f = f_nodes[i].max(1e-12);
+        let f = f_nodes[i].max(f64::MIN_POSITIVE);
         let diff = 0.5 * spec.alpha * spec.alpha * f.powf(2.0 * spec.beta);
         let mu = spec.carry_rate * f;
         op.lower[i] = mu * grid.first_minus[i] + diff * grid.second_minus[i];
@@ -647,7 +635,7 @@ pub fn price_fd_cev_vanilla(spec: &FdCevVanillaSpec) -> Result<FdValuation, PdeE
         spec.scheme,
         Some(&bc),
         |t_to, u_slice| {
-            if is_exercise_active(&spec.exercise, t_to, spec.expiry) {
+            if spec.exercise.is_active(t_to) {
                 for i in 0..nx {
                     u_slice[i] = u_slice[i].max(intrinsic[i]);
                 }
@@ -749,19 +737,10 @@ pub fn price_fd_cir_vanilla(spec: &FdCirVanillaSpec) -> Result<FdValuation, PdeE
     if spec.nx < 11 || spec.nr < 5 || spec.nt < 2 {
         return Err(PdeError::InvalidGrid);
     }
+    let n2 = checked_grid_size(spec.nt, spec.nx, spec.nr)?;
     validate_exercise(&spec.exercise)?;
     if spec.expiry == 0.0 {
-        let p = if spec.is_call {
-            (spec.spot - spec.strike).max(0.0)
-        } else {
-            (spec.strike - spec.spot).max(0.0)
-        };
-        return Ok(FdValuation {
-            price: p,
-            delta: 0.0,
-            gamma: 0.0,
-            theta: 0.0,
-        });
+        return Ok(FdValuation::intrinsic(spec.spot, spec.strike, spec.is_call));
     }
 
     let x0 = spec.spot.ln();
@@ -799,11 +778,9 @@ pub fn price_fd_cir_vanilla(spec: &FdCirVanillaSpec) -> Result<FdValuation, PdeE
     let (mut u, intrinsic) =
         build_log_spot_cell_averaged_payoff(&xg.nodes, &spot_nodes, spec.strike, spec.is_call, nr);
 
-    let mandatory: &[f64] = match &spec.exercise {
-        FdExerciseStyle::Bermudan(d) => d.as_slice(),
-        _ => &[],
-    };
-    let steps = build_aligned_time_steps(spec.expiry, spec.nt, mandatory, spec.rannacher_steps);
+    let steps = spec
+        .exercise
+        .time_steps(spec.expiry, spec.nt, spec.rannacher_steps);
     let ds_low = spot_nodes[1] - spot_nodes[0];
     let ds_high = spot_nodes[nx - 1] - spot_nodes[nx - 2];
     let op_r =
@@ -905,7 +882,6 @@ pub fn price_fd_cir_vanilla(spec: &FdCirVanillaSpec) -> Result<FdValuation, PdeE
         }
     };
 
-    let n2 = nx * nr;
     let mut adi = AdiWorkspace2D::new(n2);
     let mut prev_u = u.clone();
     let mut last_dt = 1.0;
@@ -930,7 +906,7 @@ pub fn price_fd_cir_vanilla(spec: &FdCirVanillaSpec) -> Result<FdValuation, PdeE
             |_, rhs, out, s| sweep_r(rhs, out, s),
         );
 
-        if is_exercise_active(&spec.exercise, t_to, spec.expiry) {
+        if spec.exercise.is_active(t_to) {
             for i in 0..nx {
                 let ex = intrinsic[i];
                 for j in 0..nr {
@@ -1027,19 +1003,10 @@ pub fn price_fd_sabr_vanilla(spec: &FdSabrVanillaSpec) -> Result<FdValuation, Pd
     if spec.nf < 15 || spec.na < 3 || spec.nt < 2 {
         return Err(PdeError::InvalidGrid);
     }
+    let n2 = checked_grid_size(spec.nt, spec.nf, spec.na)?;
     validate_exercise(&spec.exercise)?;
     if spec.expiry == 0.0 {
-        let p = if spec.is_call {
-            (spec.f0 - spec.strike).max(0.0)
-        } else {
-            (spec.strike - spec.f0).max(0.0)
-        };
-        return Ok(FdValuation {
-            price: p,
-            delta: 0.0,
-            gamma: 0.0,
-            theta: 0.0,
-        });
+        return Ok(FdValuation::intrinsic(spec.f0, spec.strike, spec.is_call));
     }
 
     // Match QuantLib FdSabrVanillaEngine mesher bounds via CEVRNDCalculator at upperAlpha.
@@ -1061,8 +1028,8 @@ pub fn price_fd_sabr_vanilla(spec: &FdSabrVanillaSpec) -> Result<FdValuation, Pd
         spec.nf,
         f_min,
         f_max,
-        spec.strike.clamp(f_min + 1e-6, f_max - 1e-6),
-        (0.04 * spec.strike.max(spec.f0)).max(1e-4),
+        spec.strike,
+        (0.04 * spec.strike.max(spec.f0)).max(f64::MIN_POSITIVE),
     );
 
     let y0_center = spec.alpha.ln();
@@ -1092,16 +1059,14 @@ pub fn price_fd_sabr_vanilla(spec: &FdSabrVanillaSpec) -> Result<FdValuation, Pd
     // Symmetric F-space cell-averaged terminal payoff around strike (exact forward put-call parity!).
     let (pay_1d, intrinsic) =
         build_spot_cell_averaged_payoff(&fg.nodes, spec.strike, spec.is_call, true);
-    let mut u = vec![0.0; nf * na];
+    let mut u = vec![0.0; n2];
     for (i, &pay) in pay_1d.iter().enumerate() {
         u[i * na..(i + 1) * na].fill(pay);
     }
 
-    let mandatory: &[f64] = match &spec.exercise {
-        FdExerciseStyle::Bermudan(d) => d.as_slice(),
-        _ => &[],
-    };
-    let steps = build_aligned_time_steps(spec.expiry, spec.nt, mandatory, spec.rannacher_steps);
+    let steps = spec
+        .exercise
+        .time_steps(spec.expiry, spec.nt, spec.rannacher_steps);
     let half_r = 0.5 * spec.rate;
     let half_nu2 = 0.5 * spec.nu * spec.nu;
     let mu_y = -half_nu2;
@@ -1234,7 +1199,6 @@ pub fn price_fd_sabr_vanilla(spec: &FdSabrVanillaSpec) -> Result<FdValuation, Pd
         }
     };
 
-    let n2 = nf * na;
     let mut adi = AdiWorkspace2D::new(n2);
     let mut prev_u = u.clone();
     let mut last_dt = 1.0;
@@ -1275,7 +1239,7 @@ pub fn price_fd_sabr_vanilla(spec: &FdSabrVanillaSpec) -> Result<FdValuation, Pd
             |_, rhs, out, s| sweep_y(rhs, out, s, bc),
         );
 
-        if is_exercise_active(&spec.exercise, t_to, spec.expiry) {
+        if spec.exercise.is_active(t_to) {
             for i in 0..nf {
                 let ex = intrinsic[i];
                 for j in 0..na {
@@ -1392,21 +1356,24 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
     if spec.nx < 15 || spec.nv < 5 || spec.nt < 2 {
         return Err(PdeError::InvalidGrid);
     }
+    let n2 = checked_grid_size(spec.nt, spec.nx, spec.nv)?;
     validate_exercise(&spec.exercise)?;
     if spec.expiry == 0.0 {
-        let p = if spec.is_call {
-            (spec.spot - spec.strike).max(0.0)
-        } else {
-            (spec.strike - spec.spot).max(0.0)
-        };
-        return Ok(FdValuation {
-            price: p,
-            delta: 0.0,
-            gamma: 0.0,
-            theta: 0.0,
-        });
+        return Ok(FdValuation::intrinsic(spec.spot, spec.strike, spec.is_call));
     }
 
+    struct JumpSample {
+        shifted_x: f64,
+        idx_lo: usize,
+        weight_hi: f64,
+        in_grid: i8, // -1 below, 0 inside, +1 above
+        quad_w: f64,
+    }
+    let gh_len = spec.gh_order.max(8);
+    let jump_count = spec.nx.checked_mul(gh_len).ok_or(PdeError::InvalidGrid)?;
+    std::alloc::Layout::array::<JumpSample>(jump_count).map_err(|_| PdeError::InvalidGrid)?;
+    let gh = probabilist_gauss_hermite(gh_len)
+        .map_err(|_| PdeError::SolverFailed("Bates Gauss-Hermite quadrature"))?;
     let m_jump = (spec.params.mu_j + 0.5 * spec.params.sigma_j * spec.params.sigma_j).exp_m1();
     let eff_div = spec.div + spec.params.lambda * m_jump;
 
@@ -1436,17 +1403,8 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
     let (mut u, intrinsic) =
         build_log_spot_cell_averaged_payoff(&xg.nodes, &spot_nodes, spec.strike, spec.is_call, nv);
 
-    let gh = probabilist_gauss_hermite(spec.gh_order.max(8))
-        .expect("probabilist Gauss-Hermite quadrature order >= 8 is valid");
-    // Precompute shifted log-spot locations and interpolation brackets for every (i, k_gh)!
-    struct JumpSample {
-        shifted_x: f64,
-        idx_lo: usize,
-        weight_hi: f64,
-        in_grid: i8, // -1 below, 0 inside, +1 above
-        quad_w: f64,
-    }
-    let mut jump_table = Vec::with_capacity(nx * gh.nodes().len());
+    // Precompute interpolation brackets for each shifted log-spot.
+    let mut jump_table = Vec::with_capacity(jump_count);
     for i in 0..nx {
         for (&zk, &wk) in gh.nodes().iter().zip(gh.weights().iter()) {
             let sx = xg.nodes[i] + spec.params.mu_j + spec.params.sigma_j * zk;
@@ -1483,7 +1441,6 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
             }
         }
     }
-    let gh_len = gh.nodes().len();
     let american = matches!(spec.exercise, FdExerciseStyle::American);
 
     let eval_jump_integral = |state: &[f64], tau: f64, j_out: &mut [f64]| {
@@ -1636,12 +1593,9 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
         }
     };
 
-    let mandatory: &[f64] = match &spec.exercise {
-        FdExerciseStyle::Bermudan(d) => d.as_slice(),
-        _ => &[],
-    };
-    let steps = build_aligned_time_steps(spec.expiry, spec.nt, mandatory, spec.rannacher_steps);
-    let n2 = nx * nv;
+    let steps = spec
+        .exercise
+        .time_steps(spec.expiry, spec.nt, spec.rannacher_steps);
     let mut a0 = vec![0.0; n2];
     let mut a1 = vec![0.0; n2];
     let mut a2 = vec![0.0; n2];
@@ -1717,7 +1671,7 @@ pub fn price_fd_bates_vanilla(spec: &FdBatesVanillaSpec) -> Result<FdValuation, 
         }
         sweep_v(&tmp, &mut y2, th * h, bc);
 
-        let ex_active = is_exercise_active(&spec.exercise, t_to, spec.expiry);
+        let ex_active = spec.exercise.is_active(t_to);
         if ex_active {
             for i in 1..nx - 1 {
                 let ex = intrinsic[i];
@@ -2130,6 +2084,7 @@ pub fn price_fd_2d_black_scholes(spec: &Fd2dBlackScholesSpec) -> Result<FdValuat
     if spec.nx1 < 11 || spec.nx2 < 11 || spec.nt < 2 {
         return Err(PdeError::InvalidGrid);
     }
+    let n2 = checked_grid_size(spec.nt, spec.nx1, spec.nx2)?;
     spec.payoff.validate()?;
     validate_exercise(&spec.exercise)?;
     if spec.expiry == 0.0 {
@@ -2161,8 +2116,8 @@ pub fn price_fd_2d_black_scholes(spec: &Fd2dBlackScholesSpec) -> Result<FdValuat
 
     // Symmetric S-space 4-point Gauss-Legendre 2D cell-averaging (smooths kinks with zero exp(x) Jensen bias!).
     let gl2 = [-0.5 / 3.0_f64.sqrt(), 0.5 / 3.0_f64.sqrt()];
-    let mut u = vec![0.0; nx1 * nx2];
-    let mut intrinsic = vec![0.0; nx1 * nx2];
+    let mut u = vec![0.0; n2];
+    let mut intrinsic = vec![0.0; n2];
     for i in 0..nx1 {
         let hs1 = if i == 0 || i == nx1 - 1 {
             0.0
@@ -2310,12 +2265,9 @@ pub fn price_fd_2d_black_scholes(spec: &Fd2dBlackScholesSpec) -> Result<FdValuat
         }
     };
 
-    let mandatory: &[f64] = match &spec.exercise {
-        FdExerciseStyle::Bermudan(d) => d.as_slice(),
-        _ => &[],
-    };
-    let steps = build_aligned_time_steps(spec.expiry, spec.nt, mandatory, spec.rannacher_steps);
-    let n2 = nx1 * nx2;
+    let steps = spec
+        .exercise
+        .time_steps(spec.expiry, spec.nt, spec.rannacher_steps);
     let mut adi = AdiWorkspace2D::new(n2);
     let mut prev_u = u.clone();
     let mut last_dt = 1.0;
@@ -2340,7 +2292,7 @@ pub fn price_fd_2d_black_scholes(spec: &Fd2dBlackScholesSpec) -> Result<FdValuat
             |_, rhs, out, s| sweep_2(rhs, out, s),
         );
 
-        if is_exercise_active(&spec.exercise, t_to, spec.expiry) {
+        if spec.exercise.is_active(t_to) {
             for k in 0..n2 {
                 u[k] = u[k].max(intrinsic[k]);
             }
@@ -2445,6 +2397,7 @@ pub fn price_fd_black_scholes_shout(spec: &FdShoutSpec) -> Result<FdValuation, P
     if spec.nx < 15 || spec.nt < 2 {
         return Err(PdeError::InvalidGrid);
     }
+    checked_grid_size(spec.nt, spec.nx, 1)?;
     validate_exercise(&spec.exercise)?;
 
     // Escrowed dividend adjustment matching QuantLib EscrowedDividendAdjustment:
@@ -2461,12 +2414,8 @@ pub fn price_fd_black_scholes_shout(spec: &FdShoutSpec) -> Result<FdValuation, P
     let div_adj_at = |t: f64, include_eq: bool| -> f64 {
         let mut adj = 0.0;
         for &(td, amt) in &spec.cash_dividends {
-            let cond = if include_eq {
-                td >= t - 1e-12
-            } else {
-                td > t + 1e-12
-            };
-            if cond && td <= spec.expiry + 1e-12 {
+            let cond = if include_eq { td >= t } else { td > t };
+            if cond && td <= spec.expiry {
                 adj -= amt * (-(spec.rate - spec.div) * (td - t)).exp();
             }
         }
@@ -2481,17 +2430,7 @@ pub fn price_fd_black_scholes_shout(spec: &FdShoutSpec) -> Result<FdValuation, P
     }
 
     if spec.expiry == 0.0 {
-        let p = if spec.is_call {
-            (spec.spot - spec.strike).max(0.0)
-        } else {
-            (spec.strike - spec.spot).max(0.0)
-        };
-        return Ok(FdValuation {
-            price: p,
-            delta: 0.0,
-            gamma: 0.0,
-            theta: 0.0,
-        });
+        return Ok(FdValuation::intrinsic(spec.spot, spec.strike, spec.is_call));
     }
 
     let x0 = s0_diffused.ln();
@@ -2537,10 +2476,7 @@ pub fn price_fd_black_scholes_shout(spec: &FdShoutSpec) -> Result<FdValuation, P
         u[i] = shout_inner(s_nodes[i], spec.expiry, false);
     }
 
-    let mut mandatory = Vec::new();
-    if let FdExerciseStyle::Bermudan(d) = &spec.exercise {
-        mandatory.extend_from_slice(d);
-    }
+    let mut mandatory = spec.exercise.bermudan_dates().to_vec();
     for &(td, _) in &spec.cash_dividends {
         if td > 0.0 && td < spec.expiry {
             mandatory.push(td);
@@ -2565,12 +2501,9 @@ pub fn price_fd_black_scholes_shout(spec: &FdShoutSpec) -> Result<FdValuation, P
         spec.scheme,
         None,
         |t_to, u_slice| {
-            if is_exercise_active(&spec.exercise, t_to, spec.expiry) {
+            if spec.exercise.is_active(t_to) {
                 // Check both ex-dividend (t_to^+) and cum-dividend (t_to^-) if t_to coincides with a cash dividend!
-                let is_div_knot = spec
-                    .cash_dividends
-                    .iter()
-                    .any(|&(td, _)| (td - t_to).abs() <= 1e-10 * spec.expiry.max(1.0));
+                let is_div_knot = spec.cash_dividends.iter().any(|&(td, _)| td == t_to);
                 for i in 0..nx {
                     let mut obs = shout_inner(s_nodes[i], t_to, true);
                     if is_div_knot {

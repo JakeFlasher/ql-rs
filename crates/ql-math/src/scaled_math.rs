@@ -1,6 +1,6 @@
 //! Scaled double-double log and exponential functions for sensitive cash and probability differences.
 use ql_ad::ScaledJetCoeff;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Dd(pub(crate) f64, pub(crate) f64);
 
 impl Dd {

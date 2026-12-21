@@ -412,19 +412,6 @@ fn cmp_words(a: &[u64], b: &[u64]) -> core::cmp::Ordering {
         .then_with(|| a.iter().rev().cmp(b.iter().rev()))
 }
 
-fn add_words(a: &mut Vec<u64>, b: &[u64]) {
-    a.resize(a.len().max(b.len()), 0);
-    let mut carry = 0_u128;
-    for (i, word) in a.iter_mut().enumerate() {
-        let sum = u128::from(*word) + u128::from(b.get(i).copied().unwrap_or(0)) + carry;
-        *word = sum as u64;
-        carry = sum >> 64;
-    }
-    if carry != 0 {
-        a.push(carry as u64);
-    }
-}
-
 // The caller has established a >= b.
 fn sub_words(a: &mut Vec<u64>, b: &[u64]) {
     let mut borrow = false;
@@ -742,38 +729,26 @@ impl WideVal {
         if m == 0.0 || self.special != 0.0 {
             return;
         }
-        let mut q = normalized(m, e);
-        if self.len == 0 {
+        // The expansion is already sorted. Insert the new limb and recheck
+        // only pairs affected by a carry or cancellation. A half-ULP can
+        // stay separate so the final rounder can use its sticky bits.
+        let q = normalized(m, e);
+        if self
+            .limbs()
+            .last()
+            .is_none_or(|tail| tail.1.saturating_sub(q.1) > 54)
+        {
             self.push(q);
             return;
         }
-        let old_len = self.len;
-        self.push((0.0, 0));
-        let buf = self.limbs_mut();
-        let mut write = old_len + 1;
-        // Each survivor lands after the unread prefix, already in descending order.
-        for i in (0..old_len).rev() {
-            let (s, err) = wide_two_sum(q, buf[i]);
-            if err.0 != 0.0 {
-                write -= 1;
-                buf[write] = err;
-            }
-            q = s;
+        let len = self.len;
+        let mut last = self.limbs().partition_point(|&(_, exp)| exp > q.1);
+        self.push(q);
+        if last < len {
+            self.limbs_mut()[last..].rotate_right(1);
         }
-        if q.0 != 0.0 {
-            write -= 1;
-            buf[write] = q;
-        }
-        let new_len = old_len + 1 - write;
-        if write > 0 && new_len > 0 {
-            buf.copy_within(write..old_len + 1, 0);
-        }
-        self.truncate(new_len);
-        // GrowExpansion can leave adjacent errors closer after a carry or
-        // cancellation. Rebalance those pairs, revisiting the preceding pair
-        // whenever its neighbour changes. Keep exact half-ULPs for the rounder.
-        let mut i = 0;
-        while i + 1 < self.len {
+        let mut i = last.saturating_sub(1);
+        while i <= last && i + 1 < self.len {
             let a = self.limbs()[i];
             let b = self.limbs()[i + 1];
             let gap = i128::from(a.1) - i128::from(b.1);
@@ -782,6 +757,7 @@ impl WideVal {
                 continue;
             }
             let (s, err) = wide_two_sum(a, b);
+            last = last.max(i + 1);
             self.limbs_mut()[i] = s;
             self.limbs_mut()[i + 1] = err;
             if err.0 == 0.0 {
@@ -918,6 +894,9 @@ impl WideVal {
         if !w.is_finite() || self.special != 0.0 {
             return Self::from_f64(self.sign_or_special() * w);
         }
+        if w == 1.0 {
+            return self.clone();
+        }
         let mut result = self.mul_coeff_numerator(ScaledJetCoeff::from_f64(w));
         if !dyadic && result.len != 0 {
             result.set_denom(self.denom.clone());
@@ -934,6 +913,33 @@ impl WideVal {
         result
     }
 
+    // A dense expansion can use the same integer multiplication as the
+    // denominator. Retain the sparse representation for large exponent gaps.
+    fn word_base(&self) -> Option<i64> {
+        let p = self.limbs().last()?.1.checked_sub(53)?;
+        let bits = self.limbs()[0].1.checked_sub(p)?;
+        (bits <= 2 * i64::from(u64::BITS) * self.len as i64).then_some(p)
+    }
+
+    fn dense_product(&self, other: &Self) -> Option<Self> {
+        let p = self.word_base()?;
+        let q = other.word_base()?;
+        let base = p.checked_add(q)?;
+        let (x, ex) = self.limbs()[0];
+        let (y, ey) = other.limbs()[0];
+        // Leave room for both 32-bit halves of the high word.
+        ex.checked_add(ey)?.checked_add(64)?;
+        let sign = (x * y).signum();
+        let words = mul_words(&self.integer_words(p).0, &other.integer_words(q).0);
+        let mut result = Self::default();
+        for (i, &word) in words.iter().enumerate().rev() {
+            let e = base + 64 * i as i64;
+            result.add_atom(sign * (word >> 32) as f64, e + 32);
+            result.add_atom(sign * f64::from(word as u32), e);
+        }
+        Some(result)
+    }
+
     fn mul_numerators(&self, other: &Self) -> Self {
         let mut result = Self::default();
         if self.is_zero() || other.is_zero() {
@@ -941,6 +947,12 @@ impl WideVal {
         }
         if self.special != 0.0 || other.special != 0.0 {
             return Self::from_f64(self.sign_or_special() * other.sign_or_special());
+        }
+        if self.len.max(other.len) > self.inline.len()
+            && self.len.min(other.len) > 1
+            && let Some(product) = self.dense_product(other)
+        {
+            return product;
         }
         for &a in self.limbs() {
             for &b in other.limbs() {
@@ -1008,10 +1020,6 @@ impl WideVal {
     }
 
     pub(crate) fn add_assign(&mut self, other: &Self) {
-        if self.denom.is_one() && other.denom.is_one() {
-            self.add_numerator(other);
-            return;
-        }
         if other.special != 0.0 {
             self.add_special(other.special);
             return;
@@ -1024,9 +1032,8 @@ impl WideVal {
             return;
         }
         if self.denom == other.denom {
-            let denom = self.denom.clone();
             self.add_numerator(other);
-            self.set_denom(denom);
+            self.set_denom(other.denom.clone());
             return;
         }
         let gcd = self.denom.gcd(&other.denom);
@@ -1111,6 +1118,29 @@ impl WideVal {
         0
     }
 
+    fn integer_words(&self, p: i64) -> (Vec<u64>, i8) {
+        let bits = (self.limbs()[0].1 - p) as usize;
+        let mut words = vec![0_u64; (bits + 1).div_ceil(64)];
+        let tau = self.split_integer(p, |sig, shift, positive| {
+            // A 53-bit significand spans at most two words. An arithmetic
+            // shift propagates either a carry or a borrow to the next word.
+            let term = i128::from(sig) << (shift % 64);
+            let mut carry = if positive { term } else { -term };
+            for word in &mut words[shift / 64..] {
+                carry += i128::from(*word);
+                *word = carry as u64;
+                carry >>= 64;
+                if carry == 0 {
+                    break;
+                }
+            }
+            // The leading limb dominates every prefix.
+            debug_assert_eq!(carry, 0);
+        });
+        trim_words(&mut words);
+        (words, tau)
+    }
+
     fn to_rational_f64(&self) -> f64 {
         if self.special != 0.0 {
             return self.special;
@@ -1140,16 +1170,7 @@ impl WideVal {
             let integer = integer as u128;
             ((integer / d) as u64, !integer.is_multiple_of(d), tau)
         } else {
-            let mut integer = Vec::new();
-            let tau = self.split_integer(p, |sig, shift, positive| {
-                let term = shl_words(&[sig], shift);
-                // The positive leading limb dominates every subsequent prefix.
-                if positive {
-                    add_words(&mut integer, &term);
-                } else {
-                    sub_words(&mut integer, &term);
-                }
-            });
+            let (mut integer, tau) = self.integer_words(p);
             let mut inline = [0; 2];
             let d = self.denom.words(&mut inline);
             let mut quotient = 0_u64;
@@ -1440,6 +1461,7 @@ pub trait Real:
     fn tanh(self) -> Self;
     fn powf(self, p: f64) -> Self;
     fn pow(self, p: Self) -> Self;
+    /// Evaluate the primal as a fused multiply-add, retaining product and sum derivatives.
     fn mul_add(self, a: Self, b: Self) -> Self;
     fn erf(self) -> Self;
     fn erfc(self) -> Self {
@@ -1508,13 +1530,42 @@ pub fn smooth_min_slice<T: Real>(xs: &[T], temperature: f64) -> T {
     if temperature <= 1e-12 || xs.len() == 1 {
         return m;
     }
+    let n = xs.len() as f64;
+    // At |x|/τ <= ε, the next cumulant is below roundoff in the variance
+    // correction. Divide once to retain curvature even if 1/τ² underflows.
+    if xs
+        .iter()
+        .all(|x| x.val().abs() <= f64::EPSILON * temperature)
+    {
+        let mean = xs.iter().copied().fold(T::zero(), |a, x| a + x) / n;
+        let scaled_variance = xs.iter().fold(T::zero(), |a, &x| {
+            let d = x - mean;
+            a + d * (d / temperature)
+        }) / n;
+        return mean - scaled_variance * 0.5;
+    }
     let tau = T::from_f64(temperature);
-    let sum = xs
+    // At high temperatures exp(z) can round to one for every observation.
+    let close = xs.iter().all(|x| x.val() - m.val() <= 0.5 * temperature);
+    let mean = xs
         .iter()
         .copied()
-        .map(|x| (-(x - m) / tau).exp())
-        .fold(T::zero(), |a, x| a + x);
-    m - tau * (sum / xs.len() as f64).ln()
+        .map(|x| {
+            let z = if (x.val() - m.val()).is_infinite() {
+                m / tau - x / tau
+            } else {
+                -(x - m) / tau
+            };
+            if close { z.exp_m1() } else { z.exp() }
+        })
+        .fold(T::zero(), |a, x| a + x)
+        / n;
+    let log_mean = if close { mean.ln_1p() } else { mean.ln() };
+    if (temperature * log_mean.val()).is_infinite() {
+        (-tau).mul_add(log_mean, m)
+    } else {
+        m - tau * log_mean
+    }
 }
 
 /// Fallible service-boundary variant of [`smooth_min_slice`].
@@ -1527,23 +1578,8 @@ pub fn try_smooth_min_slice<T: Real>(xs: &[T], temperature: f64) -> Option<T> {
         {
             return Err(());
         }
-        let first = xs[0];
-        let m = xs.iter().copied().skip(1).fold(first, |a, b| a.min_val(b));
-        if temperature <= 1e-12 || xs.len() == 1 {
-            return Ok(m);
-        }
-        let tau = T::from_f64(temperature);
-        let sum = xs
-            .iter()
-            .copied()
-            .map(|x| (-(x - m) / tau).exp())
-            .fold(T::zero(), |a, x| a + x);
-        let out = m - tau * (sum / xs.len() as f64).ln();
-        if out.all_lanes_finite() {
-            Ok(out)
-        } else {
-            Err(())
-        }
+        let out = smooth_min_slice(xs, temperature);
+        out.all_lanes_finite().then_some(out).ok_or(())
     })
     .ok()
 }
@@ -2007,6 +2043,33 @@ mod wide_tests {
         }
         assert!(value.is_zero());
         assert_eq!(value.overflow.capacity(), capacity);
+    }
+
+    #[test]
+    fn geometric_sum_cancels_across_spilled_limbs() {
+        // (1-r) sum_{i=0}^{36} r^i = 1-r^37. Insert out of order and
+        // cancel the leading one before checking the last term.
+        for shift in [52, 53, 54, 128, 300] {
+            let [negative, positive] = [-1.0_f64, 1.0].map(|sign| {
+                let mut sum = WideVal::default();
+                for i in 0..37 {
+                    let k = (17 * i) % 37;
+                    sum.add_atom(sign.powi(k), -i64::from(k) * shift);
+                }
+                let mut factor = WideVal::from_f64(1.);
+                factor.add_atom(-sign, -shift);
+                let mut tail = sum.mul_wide(&factor);
+                tail.add_f64(-1.);
+                assert_eq!(tail.limbs(), &[(-sign * 0.5, 1 - 37 * shift)]);
+                sum
+            });
+            // S(r) S(-r) (1-r²) = 1-r^74 exercises two long factors.
+            let mut factor = WideVal::from_f64(1.);
+            factor.add_atom(-1., -2 * shift);
+            let mut tail = positive.mul_wide(&negative).mul_wide(&factor);
+            tail.add_f64(-1.);
+            assert_eq!(tail.limbs(), &[(-0.5, 1 - 74 * shift)]);
+        }
     }
 
     #[test]

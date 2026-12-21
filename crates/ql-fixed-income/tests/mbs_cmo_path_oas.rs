@@ -19,19 +19,79 @@ fn fixture() -> MbsPathOasSpec<f64> {
 fn cmo_cashflows_and_principal_are_conserved() {
     let r = try_price_mbs_cmo_path_oas(&fixture()).unwrap();
     assert!(r.price.is_finite() && r.price > 0.0);
-    assert!(r.principal_conservation_error.is_finite());
-    assert!(
-        (r.tranche_principal.iter().sum::<f64>() + r.principal_conservation_error.abs())
-            <= 1_000_000.0 + 1e-6
+    let error = (r.tranche_principal.iter().sum::<f64>() - 1_000_000.0).abs();
+    assert_eq!(r.principal_conservation_error, error);
+    assert!(error < 1e-8);
+
+    let mut s = MbsPathOasSpec {
+        principal: 100.0,
+        coupon: 0.0,
+        periods: 1,
+        dt: 0.5,
+        base_rate: 0.0,
+        volatility: 0.0,
+        tranche_targets: vec![100.0, 100.0],
+        classes: vec![CmoClass::InterestOnly, CmoClass::PrincipalOnly],
+        oas: 0.0,
+        ..fixture()
+    };
+    let bullet = try_price_mbs_cmo_path_oas(&s).unwrap();
+    assert_eq!(bullet.cashflows, [100.0]);
+    assert_eq!(bullet.price, 100.0);
+    assert_eq!(bullet.tranche_principal, [0.0, 100.0]);
+    s.tranche_targets = vec![100.0, 50.0, 25.0];
+    s.classes = vec![CmoClass::InterestOnly, CmoClass::Pac, CmoClass::Support];
+    assert_eq!(
+        try_price_mbs_cmo_path_oas(&s).unwrap().tranche_principal,
+        [0.0, 75.0, 25.0]
     );
+
+    // At zero rates, 9% prepays and the remaining 91 is due at maturity.
+    s.periods = 2;
+    s.coupon = 0.04;
+    s.tranche_targets.clear();
+    s.classes.clear();
+    let pool = try_price_mbs_cmo_path_oas(&s).unwrap();
+    assert!((pool.cashflows[0] - 11.0).abs() < 1e-13);
+    assert!((pool.cashflows[1] - 92.82).abs() < 1e-13);
+    assert_eq!(pool.tranche_principal, [100.0]);
 }
 
 #[test]
 fn oas_solver_reprices_target() {
     let s = fixture();
     let target = try_price_mbs_cmo_path_oas(&s).unwrap().price;
-    let r = solve_mbs_cmo_oas(&s, target).unwrap();
+    let r = solve_mbs_cmo_oas(&MbsPathOasSpec { oas: -0.03, ..s }, target).unwrap();
     assert!((r.price - target).abs() < 1e-8);
+    assert!((r.oas - 0.001).abs() < 1e-13);
+}
+
+#[test]
+fn one_payment_oas_and_quote_risk_are_independent_of_cash_units() {
+    use ql_ad::Dual2;
+    let c = Dual2::<1>::from_value;
+    for face in [1e-20, 1.0, 1e12] {
+        let s = MbsPathOasSpec {
+            principal: c(face),
+            coupon: c(0.0),
+            periods: 1,
+            dt: c(2.0),
+            base_rate: c(0.03),
+            volatility: c(0.0),
+            burnout: c(0.0),
+            tranche_targets: vec![],
+            classes: vec![],
+            oas: c(0.1),
+        };
+        for quote in [0.8, 1.1] {
+            let target = Dual2::variable(quote, 0) * face;
+            let r = solve_mbs_cmo_oas(&s, target).unwrap();
+            assert!((r.price.val / face - quote).abs() < 1e-13);
+            assert!((r.oas.val + quote.ln() / 2.0 + 0.03).abs() < 1e-13);
+            assert!((r.oas.d1[0] + 0.5 / quote).abs() < 1e-13);
+            assert!((r.oas.d2[0][0] - 0.5 / (quote * quote)).abs() < 1e-13);
+        }
+    }
 }
 
 #[test]
@@ -39,6 +99,16 @@ fn invalid_mbs_terms_are_rejected() {
     let mut s = fixture();
     s.principal = -1.0;
     assert!(try_price_mbs_cmo_path_oas(&s).is_err());
+    let mut s = fixture();
+    s.tranche_targets[0] = -1.0;
+    assert!(try_price_mbs_cmo_path_oas(&s).is_err());
+    s.tranche_targets.remove(0);
+    assert!(try_price_mbs_cmo_path_oas(&s).is_err());
+    s.classes = vec![CmoClass::InterestOnly];
+    assert!(try_price_mbs_cmo_path_oas(&s).is_err());
+    let mut oversized = fixture();
+    oversized.periods = usize::MAX;
+    assert!(try_price_mbs_cmo_path_oas(&oversized).is_err());
 
     use ql_ad::{Dual, Real, TapeScope, TapeVar};
     let s_nan = MbsPathOasSpec {
@@ -157,6 +227,9 @@ fn solve_mbs_cmo_oas_propagates_ift_derivatives_and_rejects_unsolvable_targets()
     assert!(solve_mbs_cmo_oas(&base, -10.0).is_err());
     let mut zero_prin = base.clone();
     zero_prin.principal = 0.0;
+    let zero = try_price_mbs_cmo_path_oas(&zero_prin).unwrap();
+    assert_eq!(zero.price, 0.0);
+    assert_eq!(zero.tranche_principal, [0.0, 0.0]);
     assert_eq!(
         solve_mbs_cmo_oas(&zero_prin, 10.0),
         Err(MbsPathOasError::SolverFailed)

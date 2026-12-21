@@ -27,18 +27,9 @@ pub struct Schedule {
 impl Schedule {
     /// Fixed-leg reference periods roll the irregular endpoint using the schedule EOM rule.
     pub fn coupon_reference_periods(&self, tenor: Period) -> Result<Vec<(Date, Date)>, TimeError> {
-        let backward = match tenor {
-            Period::Days(n) if n > 0 => Period::Days(-n),
-            Period::Weeks(n) if n > 0 => Period::Weeks(-n),
-            Period::Months(n) if n > 0 => Period::Months(-n),
-            Period::Years(n) if n > 0 => Period::Years(-n),
-            Period::Frequency(n, f)
-                if n > 0 && !matches!(f, Frequency::Once | Frequency::NoFrequency) =>
-            {
-                Period::Frequency(-n, f)
-            }
-            _ => return Err(TimeError::InvalidSchedule("invalid reference tenor")),
-        };
+        let backward = tenor
+            .backward_tenor()
+            .ok_or(TimeError::InvalidSchedule("invalid reference tenor"))?;
         self.reference_periods(false, |d, first| {
             self.calendar.try_advance(
                 d,

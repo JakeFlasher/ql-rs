@@ -275,6 +275,255 @@ fn incomplete_gamma_central_and_noncentral_chi_square_match_quantlib_and_dual2()
 }
 
 #[test]
+fn gamma_cdf_jets_survive_underflow_and_subnormal_arguments() {
+    for x in [1e-200, 1e-310] {
+        let arg = Dual2::<1>::variable(x, 0);
+        // Q(1,x) = exp(-x) and P'(2,x) = x exp(-x).
+        let q = incomplete_gamma_q(Dual2::from_value(1.), arg);
+        assert_eq!((q.d1[0], q.d2[0][0]), (-1., 1.));
+        let p = incomplete_gamma_p(Dual2::from_value(2.), arg);
+        assert_eq!((p.val, p.d2[0][0]), (0., 1.));
+        assert_close(p.d1[0] / x, 1., 1e-13, "gamma tail slope");
+
+        // With df=2 and ncp=1 the density begins exp(-1/2) (1/2 - x/8).
+        let cdf = noncentral_chi_square_cdf(arg, Dual2::from_value(2.), Dual2::from_value(1.));
+        let weight = (-0.5_f64).exp();
+        assert_close(cdf.d1[0], weight / 2., 1e-15, "noncentral tail slope");
+        assert_close(
+            cdf.d2[0][0],
+            -weight / 8.,
+            1e-15,
+            "noncentral tail curvature",
+        );
+    }
+}
+
+#[test]
+fn chi_square_extreme_tails_and_large_noncentrality() {
+    for p in [1e-12, 1e-6, 0.01] {
+        for df in [0.5, 1., 2., 3.5, 20., 200.] {
+            let shape = Dual2::<1>::from_value(df);
+            let q = inv_chi_square_cdf(Dual2::variable(p, 0), shape);
+            let cdf = chi_square_cdf(q, shape);
+            assert_close(cdf.val / p, 1., 1e-12, "small probability");
+            assert_close(cdf.d1[0], 1., 1e-14, "inverse slope");
+            assert_close(cdf.d2[0][0] * p, 0., 1e-12, "inverse scaled curvature");
+        }
+    }
+    // Independent roots of the Poisson upper tail for even degrees of freedom.
+    for (p, df, expected) in [
+        (1e-100, 200., 7.901_597_617_080_129),
+        (1e-300, 500., 12.064_381_876_567_975),
+    ] {
+        let x = inv_chi_square_cdf(p, df);
+        assert_close(x, expected, 5e-14, "chi-square lower tail");
+        assert_close(chi_square_cdf(x, df) / p, 1., 1e-12, "relative CDF");
+    }
+    let p = 1e-310;
+    let tail = inv_chi_square_cdf(Dual2::<1>::variable(p, 0), Dual2::from_value(2.));
+    assert_eq!((tail.val / p, tail.d1[0], tail.d2[0][0]), (2., 2., 2.));
+    for p in [1e-155, 1e-310] {
+        let q = inv_chi_square_cdf(Dual2::<1>::variable(p, 0), Dual2::from_value(1.));
+        assert_eq!(q.val, p * (std::f64::consts::FRAC_PI_2 * p));
+        assert_close(q.d1[0] / p, std::f64::consts::PI, 1e-13, "small χ² slope");
+        assert_close(
+            q.d2[0][0],
+            std::f64::consts::PI,
+            1e-13,
+            "small χ² curvature",
+        );
+    }
+
+    // With one degree of freedom X = (Z + sqrt(ncp))^2.
+    for ncp in [1e12, 2e12, 1e40, 1e300] {
+        let cdf = noncentral_chi_square_cdf(
+            Dual2::<1>::variable(ncp, 0),
+            Dual2::from_value(1.),
+            Dual2::from_value(ncp),
+        );
+        assert_close(cdf.val, 0.5, 1e-14, "noncentral median");
+        let pdf_at_zero = std::f64::consts::TAU.sqrt().recip();
+        assert_close(
+            cdf.d1[0] * (2. * ncp.sqrt()),
+            pdf_at_zero,
+            1e-14,
+            "scaled density",
+        );
+        assert!(cdf.all_lanes_finite());
+        assert_eq!(noncentral_chi_square_cdf(1., 1., ncp), 0.);
+        assert_eq!(noncentral_chi_square_cdf(f64::MAX, 1., ncp), 1.);
+    }
+}
+
+#[test]
+fn large_gamma_tails_outside_four_standard_deviations_are_resolved() {
+    // Independent integration of the density in standard-deviation units.
+    let a: f64 = 1e12;
+    for (z, lower, upper) in [
+        (5., 2.866_396_783_250_204e-7, 2.866_634_658_372_596e-7),
+        (
+            12.,
+            1.775_459_287_850_324_6e-33,
+            1.777_505_507_114_341_6e-33,
+        ),
+    ] {
+        let x = a - z * a.sqrt();
+        assert_close(
+            incomplete_gamma_p(a, x) / lower,
+            1.,
+            1e-12,
+            "gamma lower tail",
+        );
+        assert_close(
+            incomplete_gamma_q(a, a + z * a.sqrt()) / upper,
+            1.,
+            1e-12,
+            "gamma upper tail",
+        );
+        assert_close(
+            inv_chi_square_cdf(lower, 2. * a) / (2. * x),
+            1.,
+            2e-15,
+            "large chi square",
+        );
+    }
+    let x = Dual2::<1>::variable(1e308, 0);
+    let p = incomplete_gamma_p(Dual2::from_value(x.val), x);
+    assert_close(
+        p.d1[0] * x.val.sqrt(),
+        1. / std::f64::consts::TAU.sqrt(),
+        1e-14,
+        "central density",
+    );
+}
+
+#[test]
+fn poisson_masses_keep_zero_jets_and_representable_tails() {
+    assert_eq!(poisson_cdf(u64::MAX, 1.), 1.);
+    assert_eq!(poisson_pmf(2, 1e200), 0.);
+    assert!(poisson_pmf(2, 750.) > 0.);
+    let k = 1_000_000_000_000_000_000;
+    let at_mode = poisson_pmf(k, Dual2::<1>::variable(k as f64, 0));
+    assert_close(
+        at_mode.val * (std::f64::consts::TAU * k as f64).sqrt(),
+        1.,
+        1e-14,
+        "central Poisson mass",
+    );
+    assert_eq!(at_mode.d1[0], 0.);
+    assert_close(
+        at_mode.d2[0][0] / at_mode.val * k as f64,
+        -1.,
+        1e-14,
+        "curvature",
+    );
+    for rate in [0., 1e-200, 1e-310] {
+        let x = Dual2::<1>::variable(rate, 0);
+        assert_eq!(poisson_pmf(1, x).d1[0], 1.);
+        assert_eq!(poisson_pmf(2, x).d2[0][0], 1.);
+        assert_eq!(poisson_cdf(0, x).d1[0], -1.);
+        assert_eq!(poisson_cdf(1, x).d2[0][0], -1.);
+    }
+}
+
+#[test]
+fn bessel_i_origin_and_transition_jets() {
+    let zero = Dual2::<1>::variable(0., 0);
+    for (nu, value, first, second) in [
+        (0., 1., 0., 0.5),
+        (1., 0., 0.5, 0.),
+        (-1., 0., 0.5, 0.),
+        (2., 0., 0., 0.25),
+    ] {
+        let i = modified_bessel_i(nu, zero);
+        assert_eq!((i.val, i.d1[0], i.d2[0][0]), (value, first, second));
+        let w = modified_bessel_i_exp_weighted(nu, zero);
+        assert_eq!(w.d1[0], first - value);
+        assert_eq!(w.d2[0][0], second - 2. * first + value);
+    }
+
+    // High-precision exp(-x) I_nu(x) jets on both sides of the expansion switch.
+    let check = |nu, x, value, first, second| {
+        let w = modified_bessel_i_exp_weighted(nu, Dual2::<1>::variable(x, 0));
+        for (v, r) in [(w.val, value), (w.d1[0], first), (w.d2[0][0], second)] {
+            assert_close(v / r, 1., 5e-11, "scaled Bessel jet");
+        }
+    };
+    // I_{-1/2}(x) = sqrt(2 / (π x)) cosh(x).
+    let x = 1e8;
+    let w = 1. / (std::f64::consts::TAU * x).sqrt();
+    check(-0.5, x, w, -0.5 * w / x, 0.75 * w / x / x);
+    check(
+        20.,
+        49.9999,
+        1.049620108486e-3,
+        7.179446753849e-5,
+        1.922617662561e-6,
+    );
+    check(
+        20.,
+        50.,
+        1.049627287943e-3,
+        7.179465979975e-5,
+        1.922607516498e-6,
+    );
+    check(
+        50.,
+        50.,
+        3.404398250334e-12,
+        1.393217265692e-12,
+        5.220114086297e-13,
+    );
+    check(
+        100.5,
+        100.,
+        1.108912885485e-22,
+        4.605011881643e-23,
+        1.833332200972e-23,
+    );
+    check(
+        200.,
+        4096.,
+        4.724188546457e-5,
+        5.052972674735e-8,
+        2.797876813730e-11,
+    );
+    check(
+        25000.,
+        1e8,
+        1.752830052689e-6,
+        4.601178855306e-14,
+        1.999321787989e-22,
+    );
+    check(
+        30000.,
+        1e8,
+        4.431848467336e-7,
+        1.772739361451e-14,
+        3.323886267405e-22,
+    );
+    let small = 1e-310;
+    assert_close(
+        modified_bessel_k(0.5, small) * small.sqrt(),
+        std::f64::consts::FRAC_PI_2.sqrt(),
+        1e-13,
+        "K half order",
+    );
+    for (nu, x, value) in [
+        (0., 710., 3.345334558619656e306),
+        (1200., 800., 51.86934383202861),
+        (6144., 4096., 3.780_875_813_563_093e16),
+    ] {
+        assert_close(
+            modified_bessel_i(nu, x) / value,
+            1.,
+            1e-11,
+            "unscaled Bessel",
+        );
+    }
+}
+
+#[test]
 fn poisson_binomial_and_modified_bessel_match_quantlib_suites_and_ad() {
     // 1. Poisson & Binomial vs QuantLib 2bcbddf C++ oracle + exact PMF summation identity.
     assert_close(
@@ -444,6 +693,66 @@ fn poisson_binomial_and_modified_bessel_match_quantlib_suites_and_ad() {
 }
 
 #[test]
+fn statistics_ignore_common_weight_scale_and_detect_constant_series() {
+    for weight in [1e-200, 1e200] {
+        let mut stats = IncrementalStatistics::new();
+        stats
+            .add_weighted_sequence(&[1., 2., 3., 4.], &[weight; 4])
+            .unwrap();
+        assert_close(stats.kurtosis().unwrap(), -1.2, 1e-14, "scaled weights");
+    }
+    assert_eq!(
+        normalized_autocorrelations(&[1.1; 24], 2),
+        Err(ql_math::MathError::Singular)
+    );
+    let (_, cov) = autocovariances(&[1e16, 1e16 + 2.], 1).unwrap();
+    assert_eq!(cov, [1., -1.]);
+    let mut stats = IncrementalStatistics::new();
+    stats.add_weighted(1.0, f64::MAX).unwrap();
+    let before = stats.clone();
+    assert!(stats.add_weighted(2.0, f64::MAX).is_err());
+    assert_eq!(stats, before);
+}
+
+#[test]
+fn weighted_moments_and_normalized_lags_preserve_scale_and_small_spreads() {
+    let mut shifted = IncrementalStatistics::new();
+    shifted.add_sequence(&[1e16, 1e16 + 2., 1e16 + 4.]).unwrap();
+    assert_eq!(shifted.variance().unwrap(), 4.);
+    assert_eq!(shifted.skewness().unwrap(), 0.);
+
+    let data = [-2., -1., 1., 2.];
+    let lags = normalized_autocorrelations(&data, 3).unwrap();
+    for scale in [1e-200, 1e-100, 1e100, 1e200] {
+        let values = data.map(|x| x * scale);
+        let mut stats = IncrementalStatistics::new();
+        stats.add_weighted_sequence(&values, &[scale; 4]).unwrap();
+        assert_close(stats.mean().unwrap() / scale, 0., 1e-14, "scaled mean");
+        assert_close(
+            stats.standard_deviation().unwrap() / scale,
+            (10_f64 / 3.).sqrt(),
+            1e-14,
+            "scaled stdev",
+        );
+        assert_close(
+            stats.downside_deviation().unwrap() / scale,
+            5_f64.sqrt(),
+            1e-14,
+            "scaled downside",
+        );
+        assert_close(stats.skewness().unwrap(), 0., 1e-14, "scaled skew");
+        assert_close(stats.kurtosis().unwrap(), -3.3, 1e-13, "scaled kurtosis");
+        for (lag, expected) in normalized_autocorrelations(&values, 3)
+            .unwrap()
+            .iter()
+            .zip(&lags)
+        {
+            assert_close(*lag, *expected, 1e-13, "scaled correlation");
+        }
+    }
+}
+
+#[test]
 fn incremental_statistics_and_autocovariances_match_quantlib_suites() {
     // 1. Unweighted dataset from QuantLib test-suite/stats.cpp.
     let data = [3.0, 4.0, 5.0, 2.0, 3.0, 4.0, 5.0, 6.0, 4.0, 7.0];
@@ -582,7 +891,7 @@ fn incremental_statistics_and_autocovariances_match_quantlib_suites() {
 
 #[test]
 fn temme_large_a_incomplete_gamma_and_boundary_ad_jets() {
-    // Temme uniform asymptotic regime (a > 1e5, |x - a| <= 4*sqrt(a)) vs exact a = 99_999 series/CF recurrence:
+    // Temme uniform asymptotic regime vs exact a = 99_999 series/CF recurrence.
     // P(a + 1, x) = P(a, x) - x^a e^{-x} / Gamma(a + 1).
     let a = 100_005.0_f64;
     let x = 98_898.0_f64;

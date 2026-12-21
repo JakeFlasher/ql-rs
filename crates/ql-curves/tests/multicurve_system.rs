@@ -538,6 +538,14 @@ fn global_bootstrap_options_smoothness_weights_and_red_team_guards() {
     let d2 = DepositInstrument::new(today, today.add_days(180), 0.02, dc.clone());
     let a1 = SingleCurveMultiAdapter::from_ref(0, &d1);
     let a2 = SingleCurveMultiAdapter::from_ref(0, &d2);
+    assert!(MultiCurveSystem::from_helpers(today, usize::MAX, &[&a1]).is_err());
+    for armijo_c1 in [0., 0.5, f64::NAN] {
+        let options = GlobalBootstrapOptions {
+            armijo_c1,
+            ..Default::default()
+        };
+        assert!(MultiCurveSystem::from_helpers_with_options(today, 1, &[&a1], &options).is_err());
+    }
     let opts_ls = GlobalBootstrapOptions {
         instrument_weights: vec![0.1, 0.9],
         allow_least_squares: true,

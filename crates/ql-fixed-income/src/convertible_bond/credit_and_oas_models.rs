@@ -2,8 +2,8 @@
 //! callable-puttable game, LYON, convertible arbitrage, and pledged exchangeable bond models.
 
 use super::tf_and_afv_pde::{
-    ConvertibleBondSpec, NoticePeriodConvertibleSpec, annuity, assert_nonnegative,
-    coupon_step_table, crr_step, tf_step_discounts, validate_notice_spec, validated_crr_step,
+    ConvertibleBondSpec, annuity, assert_nonnegative, check_live_bond, coupon_step_table, crr_step,
+    tf_step_discounts, validated_crr_step,
 };
 use ql_ad::Real;
 use ql_math::norm_cdf;
@@ -1229,13 +1229,7 @@ fn pledge_tree<T: Real>(
     spec: &ExchangeableBondPledgeTreeSpec<T>,
     steps: usize,
 ) -> PledgeTree<'_, T> {
-    validate_notice_spec(&NoticePeriodConvertibleSpec {
-        bond: spec.bond.clone(),
-        notice_period: T::zero(),
-        soft_call_trigger_spot: spec.bond.spot,
-        dividend_time: None,
-        dividend_amount: T::zero(),
-    });
+    check_live_bond(&spec.bond).expect("invalid pledged bond");
     assert_nonnegative(
         [spec.pledged_shares, spec.escrow_cash, spec.dividend_amount],
         "collateral and dividends must be non-negative",

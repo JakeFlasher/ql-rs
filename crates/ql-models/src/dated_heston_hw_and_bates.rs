@@ -467,22 +467,10 @@ impl<T: Real> DatedAnalyticHestonHullWhite<T> {
     }
 
     pub fn validate(&self) -> Result<(), ModelsError> {
-        if [
-            self.heston.v0,
-            self.heston.kappa,
-            self.heston.theta,
-            self.heston.sigma_v,
-            self.heston.rho,
-            self.hw_a,
-            self.rho_xr,
-        ]
-        .iter()
-        .any(|v| !v.all_lanes_finite())
-            || self.heston.v0.val() < 0.0
-            || self.heston.kappa.val() < 0.0
-            || self.heston.theta.val() < 0.0
-            || self.heston.sigma_v.val() < 0.0
-            || self.heston.rho.val().abs() > 1.0
+        if [self.hw_a, self.rho_xr]
+            .iter()
+            .any(|v| !v.all_lanes_finite())
+            || !self.heston.is_valid()
             || self.hw_a.val() < 0.0
             || self.rho_xr.val().abs() > 1.0
             || (self.heston.rho.val().powi(2) + self.rho_xr.val().powi(2) > 1.0 + 1e-12)
@@ -1114,24 +1102,10 @@ impl<T: Real> BatesDoubleExpModel<T> {
     }
 
     pub fn validate(&self) -> Result<(), ModelsError> {
-        if [
-            self.heston.v0,
-            self.heston.kappa,
-            self.heston.theta,
-            self.heston.sigma_v,
-            self.heston.rho,
-            self.lambda,
-            self.p_up,
-            self.eta_up,
-            self.eta_down,
-        ]
-        .iter()
-        .any(|x| !x.all_lanes_finite())
-            || self.heston.v0.val() < 0.0
-            || self.heston.kappa.val() < 0.0
-            || self.heston.theta.val() < 0.0
-            || self.heston.sigma_v.val() < 0.0
-            || self.heston.rho.val().abs() > 1.0
+        if [self.lambda, self.p_up, self.eta_up, self.eta_down]
+            .iter()
+            .any(|x| !x.all_lanes_finite())
+            || !self.heston.is_valid()
             || self.lambda.val() < 0.0
             || !(0.0..=1.0).contains(&self.p_up.val())
             || self.eta_up.val() <= 1.0
@@ -1397,22 +1371,10 @@ impl<T: Real> BatesDetJumpModel<T> {
     }
 
     pub fn validate(&self) -> Result<(), ModelsError> {
-        if [
-            self.heston.v0,
-            self.heston.kappa,
-            self.heston.theta,
-            self.heston.sigma_v,
-            self.heston.rho,
-            self.mu_j,
-            self.sigma_j,
-        ]
-        .iter()
-        .any(|x| !x.all_lanes_finite())
-            || self.heston.v0.val() < 0.0
-            || self.heston.kappa.val() < 0.0
-            || self.heston.theta.val() < 0.0
-            || self.heston.sigma_v.val() < 0.0
-            || self.heston.rho.val().abs() > 1.0
+        if [self.mu_j, self.sigma_j]
+            .iter()
+            .any(|x| !x.all_lanes_finite())
+            || !self.heston.is_valid()
             || self.sigma_j.val() < 0.0
         {
             return Err(ModelsError::InvalidInput(

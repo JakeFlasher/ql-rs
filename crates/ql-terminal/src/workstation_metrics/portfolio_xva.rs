@@ -4,7 +4,7 @@ use super::helpers::*;
 use crate::canvas::{BrailleCanvas, pad_visible, visible_width};
 use crate::live_metrics::{monotone_convex_clark_saccr_rvol_cartea_live_metric, range2, range3};
 use crate::prelude::*;
-use crate::workstation::{CONVERTIBLE_TRADE_ID, ChartCacheEntry};
+use crate::workstation::{AUTOCALL_ID, CONVERTIBLE_TRADE_ID, HESTON_CALL_ID, SWAP_5Y_ID};
 use crate::{
     ChartMode, DeskWorkstation, MarketSnapshot, ScenarioKind, TabId, WorkstationFrameData,
     render_sparkline,
@@ -2641,20 +2641,27 @@ impl DeskWorkstation {
 
     pub fn step_tick(&mut self) -> WorkstationFrameData {
         self.tick += 1;
-        let market = self.scenario_market();
+        let (market, adjusted) = self.scenario_market_with_status();
         let convertible_desk_snapshot = self.active_convertible_desk_snapshot(&market);
         let start = Instant::now();
-        let summary = self.evaluate_scenario_portfolio(&market);
+        let (summary, fallback) = self.evaluate_scenario_portfolio(&market);
+        let portfolio_warning = fallback.or(adjusted.then_some("Market inputs adjusted"));
         let elapsed = start.elapsed().as_secs_f64() * 1e6;
         // Normal simulations use the tick as their seed even when spot repeats.
+        // A fallback mark can depend on the previous tick, even under stress.
         let is_stress = self.scenario != ScenarioKind::Normal;
-        if is_stress
-            && let Some(cached) = self.scenario_frame_cache.iter().find(|entry| {
+        let cacheable = is_stress && fallback.is_none();
+        if cacheable
+            && let Some(idx) = self.scenario_frame_cache.iter().position(|entry| {
                 entry.scenario == self.scenario
                     && ql_portfolio::same_market_snapshot(&entry.market, &market)
             })
         {
-            let mut frame = cached.clone();
+            if self.scenario_frame_cache[idx].chart.0 != self.chart_mode {
+                self.scenario_frame_cache[idx].chart = self.capture_chart(&market);
+            }
+            let mut frame = self.scenario_frame_cache[idx].clone();
+            frame.portfolio_warning = portfolio_warning;
             frame.tick = self.tick;
             frame.chart_mode = self.chart_mode;
             frame.eval_micros = elapsed;
@@ -2664,7 +2671,6 @@ impl DeskWorkstation {
             frame.convertible_desk_snapshot = convertible_desk_snapshot.clone();
             frame.convertible_snapshot = convertible_desk_snapshot;
             self.last_summary = summary;
-            self.refresh_chart(&frame);
             return frame;
         }
         let (credit_raw, jtd, _, cds_npv) = self.credit_metrics(&market, self.scenario);
@@ -3028,46 +3034,16 @@ impl DeskWorkstation {
             .iter()
             .map(|(label, value)| (label.clone(), *value * 1e-4))
             .collect();
-        let irs_npv = if let (Some(ois), Some(fwd)) =
-            (active_curves.curves.first(), active_curves.curves.get(1))
-        {
-            let spec = VanillaSwapSpec {
-                effective_date: market.ref_date,
-                termination_date: market.ref_date.add_months(60, false),
-                notional: 1_000_000.0,
-                fixed_rate_or_coupon: 0.02,
-                fixed_tenor: Period::Years(1),
-                float_tenor: Period::Years(1),
-                calendar: Arc::new(BitsetCalendar::weekend_only()),
-                bdc: BusinessDayConvention::Unadjusted,
-                fixed_dc: DayCounter::Act365Fixed,
-                float_dc: DayCounter::Act365Fixed,
-                swap_type: SwapType::Payer,
-            };
-            spec.resolve(market.ref_date).npv(ois, fwd)
-        } else {
-            0.0
+        // A fallback frame must use the same marks as the book summary.
+        let mark = |id| {
+            self.dag
+                .cached_trade_valuation(id)
+                .map_or(f64::NAN, |v| v.npv)
         };
-        let heston_npv = ql_models::heston_cos_price(
-            market.eq_spot,
-            100.0,
-            1.0,
-            rate,
-            0.0,
-            &market.heston_params,
-            128,
-            10.0,
-            true,
-        );
-        let script_npv = match self.trades.get(5) {
-            Some(PortfolioTrade::ScriptedNote { program, .. }) => ql_scripting::ScriptMcEngine {
-                n_paths: 1024,
-                seed: 42,
-            }
-            .price_gbm(program, market.eq_spot, market.eq_vol, rate, 0.0)
-            .val(),
-            _ => 0.0,
-        };
+        let irs_npv = mark(SWAP_5Y_ID);
+        let heston_npv = mark(HESTON_CALL_ID);
+        let script_npv = mark(AUTOCALL_ID);
+        let convertible_npv = mark(CONVERTIBLE_TRADE_ID);
         let (_, inflation_curve) = self.inflation_calibration(&market, self.scenario);
         let zciis = ZeroCouponInflationSwap {
             notional: 1_000_000.0,
@@ -3127,7 +3103,7 @@ impl DeskWorkstation {
             call_price: None,
             put_price: None,
         };
-        let (conv_npv, _) = price_convertible_bond_tf(&conv_spec, 48);
+        let tf_price = ql_fixed_income::try_price_convertible_bond_tf(&conv_spec, 48);
         let rfr_spec = RfrCapletSpec {
             notional: 1_000_000.0,
             forward_rate: 0.045,
@@ -4439,15 +4415,23 @@ impl DeskWorkstation {
             + oas_shrinkage;
         let krd_lpi_coco_bergomi2f_cgmy_gueant_meucci_metric =
             Self::krd_lpi_coco_bergomi2f_cgmy_gueant_meucci_live_metric(&market, credit_bump);
-        let blotter_rows = vec![
+        let mut blotter_rows = vec![
             ("IRS 5Y PayFix".to_string(), irs_npv, "IFT".to_string()),
-            ("Heston Call 1Y".to_string(), heston_npv, "COS".to_string()),
+            (
+                "Heston Call 1Y".to_string(),
+                heston_npv,
+                "COS/contour".to_string(),
+            ),
             (
                 "RoughHest H=.1".to_string(),
                 rough_npv,
                 "Lift 8-Fac".to_string(),
             ),
-            ("Autocall Note".to_string(), script_npv, "AAD".to_string()),
+            (
+                "Autocall Note".to_string(),
+                script_npv,
+                "Dual<2>".to_string(),
+            ),
             ("CDS 5Y BuyProt".to_string(), cds_npv, "IFT".to_string()),
             (
                 "ZCIIS 5Y CPI".to_string(),
@@ -4471,11 +4455,11 @@ impl DeskWorkstation {
             ),
             ("G2++ Swaption".to_string(), g2_npv, "G2 Quad".to_string()),
             ("LEVY-VG-COS-1Y".to_string(), levy_npv, "COS VG".to_string()),
-            (
-                "CONV-TF-BOND-3Y".to_string(),
-                conv_npv.val(),
-                "TF + ASB".to_string(),
-            ),
+        ];
+        if let Ok((price, _)) = tf_price {
+            blotter_rows.push(("CONV-TF-BOND-3Y".into(), price, "TF + ASB".into()));
+        }
+        blotter_rows.extend([
             (
                 "SOFR RFR SABR 1Y".to_string(),
                 rfr_npv,
@@ -4510,12 +4494,11 @@ impl DeskWorkstation {
             ),
             (
                 "CONV-5Y-SHOUT".to_string(),
-                self.dag
-                    .cached_trade_valuation(CONVERTIBLE_TRADE_ID)
-                    .map_or(0.0, |v| v.npv),
+                convertible_npv,
                 "Dual<2> + curve IFT".to_string(),
             ),
-        ];
+        ]);
+        blotter_rows.retain(|(_, price, _)| price.is_finite());
         // Cache presentation-independent tab metrics in the frame snapshot.
         // Rendering must not rerun pricing or portfolio optimization engines.
         let american_hybrid_metric =
@@ -4554,6 +4537,8 @@ impl DeskWorkstation {
                 tick: self.tick,
                 scenario: self.scenario,
                 chart_mode: self.chart_mode,
+                chart: self.capture_chart(&market),
+                portfolio_warning,
                 market,
                 eval_micros: elapsed,
                 dag_recomputed_trades: summary.last_trade_recomputes,
@@ -4600,8 +4585,7 @@ impl DeskWorkstation {
             }
         );
         self.last_summary = summary;
-        self.refresh_chart(&frame);
-        if is_stress {
+        if cacheable {
             if self.scenario_frame_cache.len() >= 16 {
                 self.scenario_frame_cache.remove(0);
             }
@@ -4708,14 +4692,8 @@ impl DeskWorkstation {
                 let epe = expected_positive_exposure(&cube);
                 let pfe = potential_future_exposure(&cube, 0.975);
                 let dim = {
-                    let d = market.ref_date;
-                    let active = market;
-                    let curve = FlatForwardCurve::new(d, active.ois_quotes[0]);
-                    let model = HullWhite1F {
-                        a: 0.05,
-                        sigma: 0.01 + 0.25 * active.eq_vol,
-                    };
-                    let swap = Self::workstation_netting_set_swap(active.ois_quotes[1]);
+                    let (curve, model, swap) =
+                        Self::hw1f_exposure_setup(market, 0.01 + 0.25 * market.eq_vol);
                     ql_xva::compute_chebyshev_dim_and_mva(
                         &model,
                         &curve,
@@ -4737,55 +4715,19 @@ impl DeskWorkstation {
         canvas
     }
 
-    /// Compute a chart only when the scenario, mode, or market snapshot
-    /// changes.  Rendering consumes this immutable canvas and never invokes a
-    /// pricing engine.
-    fn refresh_chart(&self, frame: &WorkstationFrameData) {
-        let _ = self.cached_chart(frame);
-    }
-
-    fn cached_chart(&self, frame: &WorkstationFrameData) -> BrailleCanvas {
-        let mode = frame.chart_mode;
-        if let Some(canvas) = self
-            .chart_cache
-            .borrow()
-            .iter()
-            .rev()
-            .find(|entry| {
-                entry.scenario == frame.scenario
-                    && entry.mode == mode
-                    && ql_portfolio::same_market_snapshot(&entry.market, &frame.market)
-            })
-            .map(|entry| entry.canvas.clone())
-        {
-            return canvas;
-        }
-
-        // A frame can outlive the bounded chart ring.  Recompute its exact
-        // market/mode canvas on demand rather than returning a blank plot.
-        let canvas = self.chart_for_market(&frame.market, frame.scenario, mode);
-        let mut cache = self.chart_cache.borrow_mut();
-        if let Some(existing) = cache.iter().rev().find(|entry| {
-            entry.scenario == frame.scenario
-                && entry.mode == mode
-                && ql_portfolio::same_market_snapshot(&entry.market, &frame.market)
-        }) {
-            return existing.canvas.clone();
-        }
-        if cache.len() >= 16 {
-            cache.remove(0);
-        }
-        cache.push(ChartCacheEntry {
-            scenario: frame.scenario,
-            mode,
-            market: frame.market.clone(),
-            canvas: canvas.clone(),
-        });
-        canvas
+    fn capture_chart(&self, market: &MarketSnapshot) -> (ChartMode, Arc<BrailleCanvas>) {
+        let chart = self.chart_for_market(market, self.scenario, self.chart_mode);
+        (self.chart_mode, Arc::new(chart))
     }
 
     pub fn render_dashboard(&self, frame: &WorkstationFrameData, ansi_color: bool) -> String {
-        let chart_lines = self.cached_chart(frame).render_lines(ansi_color);
+        // A captured frame owns its chart. Only an explicit mode change needs a new plot.
+        let chart_lines = if frame.chart_mode == frame.chart.0 {
+            frame.chart.1.render_lines(ansi_color)
+        } else {
+            self.chart_for_market(&frame.market, frame.scenario, frame.chart_mode)
+                .render_lines(ansi_color)
+        };
         let mut left_top = Vec::with_capacity(10);
         left_top.push("1. BOOK SUMMARY, XVA & ISDA SIMM".to_string());
         left_top.push(format!(
@@ -4807,13 +4749,17 @@ impl DeskWorkstation {
         ));
         left_top.push(format!("ISDA SIMM IM: {:>14.2}", frame.simm_initial_margin));
         left_top.push(format!("Jump-to-default: {:>12.2}", frame.jump_to_default));
-        let cached = frame
-            .dag_total_trades
-            .saturating_sub(frame.dag_recomputed_trades);
-        left_top.push(format!(
-            "DAG cache hit: {cached}/{}",
-            frame.dag_total_trades
-        ));
+        if let Some(warning) = frame.portfolio_warning {
+            left_top.push(format!("Warning: {warning}"));
+        } else {
+            let cached = frame
+                .dag_total_trades
+                .saturating_sub(frame.dag_recomputed_trades);
+            left_top.push(format!(
+                "DAG cache hit: {cached}/{}",
+                frame.dag_total_trades
+            ));
+        }
         left_top.push(format!(
             "Eval: {:>8.0} µs  Mode: {}",
             frame.eval_micros,

@@ -1,8 +1,53 @@
 use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
 use ql_math::ou_moments::{
     annuity, decay_moment2, decay_ratio, exponential_b, integrated_b_product,
-    integrated_decay_square, log_ratio,
+    integrated_decay_square, log_ratio, trinomial_step,
 };
+
+#[test]
+fn trinomial_probabilities_preserve_the_mean_on_irregular_steps() {
+    for limit in 1..=4 {
+        for decay in [0., 0.6, 0.82, 0.95, 1.] {
+            for variance in [0., 0.001, 0.25, 1. / 3.] {
+                let transition = trinomial_step(1., decay, variance, limit);
+                for j in -limit..=limit {
+                    let (first, [down, mid, up]) = transition(j as f64);
+                    assert!(first + 2 <= 2 * limit as usize);
+                    assert!([down, mid, up].iter().all(|p| (0.0..=1.0).contains(p)));
+                    close(down + mid + up, 1.);
+                    let center = first as f64 + 1. - limit as f64;
+                    let mean = j as f64 * decay;
+                    assert!((center + (up - down) - mean).abs() < 1e-14);
+                    let offset = mean - center;
+                    let expected = (variance + offset * offset).clamp(offset.abs(), 1.);
+                    assert!((down + up - expected).abs() < 1e-14);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn trinomial_moments_retain_volatility_and_decay_derivatives() {
+    let dx = Dual2::from_value(0.25);
+    for (a, vol) in [(0.8, 0.12), (1., 0.)] {
+        let decay = Dual2::<2>::variable(a, 0);
+        let sigma = Dual2::variable(vol, 1);
+        let variance = sigma * sigma;
+        let (first, weights) = trinomial_step(dx, decay, variance, 3)(dx);
+        let states = [0, 1, 2].map(|i| dx * ((first + i) as f64 - 3.));
+        let moment = |power| {
+            weights
+                .iter()
+                .zip(states)
+                .fold(Dual2::from_value(0.), |s, (&p, x)| {
+                    s + p * if power == 1 { x } else { x * x }
+                })
+        };
+        close_jet(moment(1), dx * decay, 1e-13, 1e-13);
+        close_jet(moment(2), variance + dx * dx * decay * decay, 1e-13, 1e-13);
+    }
+}
 
 fn close(actual: f64, expected: f64) {
     assert!(
@@ -444,7 +489,11 @@ fn local_lifts_and_large_argument_quotients_keep_extreme_seed_scale() {
 fn integrated_decay_square_c2_joins_and_accuracy() {
     for (center, reference) in [
         (
-            -1.0_f64,
+            -2.0_f64,
+            [2.0026203523388526, -2.098574200902089, 2.5026203523388526],
+        ),
+        (
+            -1.0,
             [0.7579643925472347, -0.6785992643708558, 0.7221665994346672],
         ),
         (0.0, [1.0 / 3.0, -0.25, 7.0 / 30.0]),
@@ -454,6 +503,14 @@ fn integrated_decay_square_c2_joins_and_accuracy() {
                 0.1680912407245783,
                 -0.10469732128000685,
                 0.08472479920223053,
+            ],
+        ),
+        (
+            2.0,
+            [
+                0.09518909337860729,
+                -0.04932800601597233,
+                0.03445528906697569,
             ],
         ),
     ] {

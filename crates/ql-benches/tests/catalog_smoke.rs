@@ -18,6 +18,9 @@ fn check_partials<const M: usize>(
     dual: impl Fn([Dual<4>; 4]) -> [Dual<4>; M],
 ) {
     let h = 1e-5;
+    let row = ql_benches::harness::with_config_override(0, 1, || {
+        ql_benches::benchmark_suite_registry()[suite as usize - 1](1)
+    });
     for offset in -10..=10 {
         let x: [f64; 4] =
             std::array::from_fn(|i| x0[i] + f64::from(offset) * 0.0007 * (i + 1) as f64);
@@ -33,12 +36,19 @@ fn check_partials<const M: usize>(
             for output in 0..M {
                 let ad_partial = ad[output].d[lane];
                 let fd_partial = (up[output] - down[output]) / (2.0 * h);
+                let error = (ad_partial - fd_partial).abs();
                 assert!(
-                    ad_partial.is_finite()
-                        && fd_partial.is_finite()
-                        && (ad_partial - fd_partial).abs() <= 1e-7,
+                    ad_partial.is_finite() && fd_partial.is_finite() && error <= 1e-7,
                     "suite {suite}, x={x:?}, output {output}, lane {lane}: AD={ad_partial}, FD={fd_partial}"
                 );
+                // At the benchmark input, opposite errors can cancel in the checksum.
+                if offset == 0 {
+                    assert!(
+                        row.max_abs_diff >= error,
+                        "suite {suite}, output {output}, lane {lane}: {error} exceeds reported {}",
+                        row.max_abs_diff
+                    );
+                }
             }
         }
     }

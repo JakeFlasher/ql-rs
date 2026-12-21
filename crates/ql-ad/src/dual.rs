@@ -4,16 +4,56 @@ use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAss
 use std::cmp::Ordering;
 
 #[inline(always)]
-fn erf0(x: f64) -> f64 {
-    libm::erf(x)
-}
-#[inline(always)]
-fn cdf0(x: f64) -> f64 {
+pub(crate) fn cdf0(x: f64) -> f64 {
     0.5 * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2)
 }
 #[inline(always)]
-fn pdf0(x: f64) -> f64 {
+pub(crate) fn pdf0(x: f64) -> f64 {
     (-0.5 * x * x).exp() / (2.0 * std::f64::consts::PI).sqrt()
+}
+
+#[inline]
+pub(crate) fn tanh_with_slope(x: f64) -> (f64, f64) {
+    let value = x.tanh();
+    // The primal can round to ±1 long before the slope underflows.
+    let slope = if x.abs() < 2.0 {
+        1.0 - value * value
+    } else {
+        x.cosh().recip().powi(2)
+    };
+    (value, slope)
+}
+
+#[inline]
+pub(crate) fn erf_partials(x: f64) -> (f64, f64) {
+    let first = 2.0 / std::f64::consts::PI.sqrt() * (-x * x).exp();
+    (first, -2.0 * (x * first))
+}
+
+#[inline]
+pub(crate) fn normal_pdf_jet(x: f64) -> (f64, f64, f64) {
+    let p = pdf0(x);
+    let second = if p == 0.0 && x.is_finite() {
+        0.0
+    } else {
+        (x * x - 1.0) * p
+    };
+    (p, -x * p, second)
+}
+
+#[inline]
+fn mul_add_lanes<T: Real>(x: T, a: T, b: T) -> T {
+    let result = x * a + b;
+    if result.all_lanes_finite()
+        || !x.all_lanes_finite()
+        || !a.all_lanes_finite()
+        || !b.all_lanes_finite()
+    {
+        return result;
+    }
+    // Contract the complete jet if a product overflowed before cancellation.
+    let one = ScaledJetCoeff::from_f64(1.0);
+    T::sum_products(&[(one, [x, a]), (one, [b, T::one()])])
 }
 
 #[inline(always)]
@@ -929,8 +969,8 @@ impl<const N: usize> Real for Dual<N> {
     }
     #[inline(always)]
     fn tanh(self) -> Self {
-        let g = self.val.tanh();
-        self.unary(g, 1.0 - g * g)
+        let (g, slope) = tanh_with_slope(self.val);
+        self.unary(g, slope)
     }
     #[inline(always)]
     fn powf(self, p: f64) -> Self {
@@ -1047,21 +1087,18 @@ impl<const N: usize> Real for Dual<N> {
     }
     #[inline(always)]
     fn mul_add(self, a: Self, b: Self) -> Self {
-        self * a + b
+        Self {
+            val: self.val.mul_add(a.val, b.val),
+            ..mul_add_lanes(self, a, b)
+        }
     }
     #[inline(always)]
     fn erf(self) -> Self {
-        self.unary(
-            erf0(self.val),
-            2.0 / std::f64::consts::PI.sqrt() * (-self.val * self.val).exp(),
-        )
+        self.unary(libm::erf(self.val), erf_partials(self.val).0)
     }
     #[inline(always)]
     fn erfc(self) -> Self {
-        self.unary(
-            libm::erfc(self.val),
-            -2.0 / std::f64::consts::PI.sqrt() * (-self.val * self.val).exp(),
-        )
+        self.unary(libm::erfc(self.val), -erf_partials(self.val).0)
     }
     #[inline(always)]
     fn norm_cdf(self) -> Self {
@@ -1724,9 +1761,8 @@ impl<const N: usize> Real for Dual2<N> {
         self.unary(c, self.val.sinh(), c)
     }
     fn tanh(self) -> Self {
-        let g = self.val.tanh();
-        let sech2 = 1.0 - g * g;
-        self.unary(g, sech2, -2.0 * g * sech2)
+        let (g, slope) = tanh_with_slope(self.val);
+        self.unary(g, slope, -2.0 * g * slope)
     }
     fn powf(self, p: f64) -> Self {
         if p == 0.0 {
@@ -1910,31 +1946,26 @@ impl<const N: usize> Real for Dual2<N> {
         (p * self.ln()).exp()
     }
     fn mul_add(self, a: Self, b: Self) -> Self {
-        self * a + b
+        Self {
+            val: self.val.mul_add(a.val, b.val),
+            ..mul_add_lanes(self, a, b)
+        }
     }
     fn erf(self) -> Self {
-        let e = (-self.val * self.val).exp();
-        self.unary(
-            erf0(self.val),
-            2.0 / std::f64::consts::PI.sqrt() * e,
-            -4.0 * self.val / std::f64::consts::PI.sqrt() * e,
-        )
+        let (first, second) = erf_partials(self.val);
+        self.unary(libm::erf(self.val), first, second)
     }
     fn erfc(self) -> Self {
-        let e = (-self.val * self.val).exp();
-        self.unary(
-            libm::erfc(self.val),
-            -2.0 / std::f64::consts::PI.sqrt() * e,
-            4.0 * self.val / std::f64::consts::PI.sqrt() * e,
-        )
+        let (first, second) = erf_partials(self.val);
+        self.unary(libm::erfc(self.val), -first, -second)
     }
     fn norm_cdf(self) -> Self {
         let p = pdf0(self.val);
         self.unary(cdf0(self.val), p, -self.val * p)
     }
     fn norm_pdf(self) -> Self {
-        let p = pdf0(self.val);
-        self.unary(p, -self.val * p, (self.val * self.val - 1.0) * p)
+        let (p, first, second) = normal_pdf_jet(self.val);
+        self.unary(p, first, second)
     }
     fn min_val(self, o: Self) -> Self {
         if self.val <= o.val { self } else { o }

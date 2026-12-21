@@ -447,6 +447,125 @@ mod portfolio_suite {
     }
 
     #[test]
+    fn failed_repricing_keeps_the_last_successful_curves_and_marks() {
+        let market = snapshot();
+        let trades = trades();
+        let mut dag = PortfolioDag::new();
+        let first = dag.try_evaluate_portfolio_typed(&trades, &market).unwrap();
+        let mut shifted = market.clone();
+        shifted.ois_quotes[0] += 0.001;
+        let mut bad = trades.clone();
+        if let PortfolioTrade::ScriptedNote { expiry, .. } = &mut bad[4] {
+            *expiry = f64::NAN;
+        }
+        for uncached in [false, true] {
+            let result = if uncached {
+                dag.try_evaluate_portfolio_uncached_typed(&bad, &shifted)
+            } else {
+                dag.try_evaluate_portfolio_typed(&bad, &shifted)
+            };
+            assert!(result.is_err());
+            assert_eq!(dag.cached_trade_count(), trades.len());
+            let repeat = dag.try_evaluate_portfolio_typed(&trades, &market).unwrap();
+            assert_eq!(repeat.total_npv, first.total_npv);
+            assert_eq!((repeat.curve_recomputes, repeat.trade_recomputes), (0, 0));
+        }
+    }
+
+    #[test]
+    fn skewed_heston_marks_and_delta_agree_with_a_resolved_cos_series() {
+        use ql_curves::YieldTermStructure;
+
+        let mut m = super::common::default_convertible_market();
+        m.heston_params.rho = -0.95;
+        let curve = ql_portfolio::try_build_curve_system_typed(&m).unwrap();
+        for (strike, expiry, kappa, sigma) in [
+            (125., 1., 1.5, 0.7),
+            (150., 5., 0.5, 1.),
+            // A short COS series can also give plausible prices and deltas.
+            (120., 5., 0.5, 1.),
+            (200., 20., 0.5, 1.),
+        ] {
+            m.heston_params.kappa = kappa;
+            m.heston_params.sigma_v = sigma;
+            let rate = curve.curves[0].zero_rate(expiry);
+            for is_call in [true, false] {
+                let trade = PortfolioTrade::HestonEuropeanOption {
+                    id: 1,
+                    strike,
+                    expiry,
+                    is_call,
+                    notional: 1.,
+                };
+                let value = PortfolioDag::new()
+                    .try_evaluate_portfolio_typed(&[trade], &m)
+                    .unwrap();
+                let price = |spot| {
+                    ql_models::heston_cos_price(
+                        spot,
+                        strike,
+                        expiry,
+                        rate,
+                        0.,
+                        &m.heston_params,
+                        4096,
+                        10.,
+                        is_call,
+                    )
+                };
+                let reference = price(m.eq_spot);
+                let h = 1e-4;
+                let delta = (price(m.eq_spot + h) - price(m.eq_spot - h)) / (2. * h);
+                assert!(
+                    (value.total_npv - reference).abs() < 1e-7,
+                    "{} vs {reference}",
+                    value.total_npv
+                );
+                assert!(
+                    (value.total_eq_delta - delta).abs() < 1e-7,
+                    "{} vs {delta}",
+                    value.total_eq_delta
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equity_quote_risk_matches_independent_spot_and_curve_bumps() {
+        let market = snapshot();
+        for trade in trades().into_iter().skip(2) {
+            let price = |s: &MarketSnapshot| {
+                PortfolioDag::new()
+                    .try_evaluate_portfolio_typed(std::slice::from_ref(&trade), s)
+                    .unwrap()
+            };
+            let risk = price(&market);
+            for i in 0..=3 {
+                let bump = |size| {
+                    let mut m = market.clone();
+                    if i == 3 {
+                        m.eq_spot += size;
+                    } else {
+                        m.ois_quotes[i] += size;
+                    }
+                    price(&m).total_npv
+                };
+                let (h, delta) = if i == 3 {
+                    (1e-4, risk.total_eq_delta)
+                } else {
+                    (1e-6, risk.total_par_dv01[i])
+                };
+                let fd = (bump(h) - bump(-h)) / (2. * h);
+                assert!(
+                    (delta - fd).abs() < 1e-6 * (1. + fd.abs()),
+                    "{} {i}: {delta} vs {fd}",
+                    trade.id()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn cache_state_transitions_match_uncached_caller_order() {
         let mut market = snapshot();
         let mut ts = trades();
@@ -616,6 +735,54 @@ mod portfolio_suite {
         }
     }
     #[test]
+    fn equity_trades_use_the_curve_clock_even_for_short_expiries() {
+        let mut m = snapshot();
+        m.heston_params.v0 = 0.;
+        m.heston_params.theta = 0.;
+        m.eq_vol = 0.;
+        let expiry = 5e-8;
+        let strike = 80.;
+        let trades = [
+            PortfolioTrade::HestonEuropeanOption {
+                id: 1,
+                strike,
+                expiry,
+                is_call: true,
+                notional: 1.,
+            },
+            PortfolioTrade::ScriptedNote {
+                id: 2,
+                program: BytecodeProgram::compile(&ScriptedProduct::asian_call(
+                    vec![expiry],
+                    strike,
+                    1.,
+                )),
+                expiry,
+            },
+        ];
+        let pv = |m: &MarketSnapshot| {
+            use ql_curves::YieldTermStructure;
+            let curve = ql_portfolio::try_build_curve_system_typed(m).unwrap();
+            m.eq_spot - strike * curve.curves[0].discount_factor(expiry)
+        };
+        let expected = pv(&m);
+        let mut dag = PortfolioDag::new();
+        dag.try_evaluate_portfolio_typed(&trades, &m).unwrap();
+        let bump = 1e-4;
+        let mut shifted = m.clone();
+        shifted.ois_quotes[0] += bump;
+        let up = pv(&shifted);
+        shifted.ois_quotes[0] -= 2. * bump;
+        let risk = (up - pv(&shifted)) / (2. * bump);
+        for id in [1, 2] {
+            let v = dag.cached_trade_valuation(id).unwrap();
+            assert!((v.npv - expected).abs() < 1e-10, "{v:?} vs {expected}");
+            assert!((v.eq_delta - 1.).abs() < 1e-12);
+            assert!((v.par_dv01[0] - risk).abs() < 1e-9);
+        }
+    }
+
+    #[test]
     fn market_context_typed_named_and_ad_views_share_curves() {
         let ctx = snapshot().to_market_context();
         let discount = ctx.discount("UsdSofr").expect("discount alias");
@@ -653,6 +820,99 @@ mod portfolio_suite {
         curve.ois_quotes[0] += 1e-4;
         let third = dag.evaluate_portfolio(&curve, std::slice::from_ref(&trade));
         assert!(third.last_trade_recomputes > 0);
+        let mut short = trade.clone();
+        if let PortfolioTrade::BermudanSwaption { id, notional, .. } = &mut short {
+            *id += 1;
+            *notional = -*notional;
+        }
+        let net = dag.evaluate_portfolio(&curve, &[trade, short]);
+        assert_eq!(net.total_npv, 0.0);
+        assert!(net.total_par_dv01.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn portfolio_curves_require_every_quoted_maturity_to_fit() {
+        let mut m = snapshot();
+        m.ref_date = ql_time::Date::MAX.add_days(-3 * 365);
+        assert!(matches!(
+            m.try_to_market_context_typed(),
+            Err(ql_portfolio::PortfolioError::CurveCalibration(_))
+        ));
+    }
+
+    #[test]
+    fn checked_trades_validate_the_model_they_use() {
+        let trades = trades();
+        let mut dag = PortfolioDag::new();
+        for (i, update) in [
+            (
+                2,
+                (|s: &mut MarketSnapshot| s.heston_params.rho = 1.2) as fn(&mut MarketSnapshot),
+            ),
+            (2, |s| s.heston_params.theta = -0.02),
+            (2, |s| s.heston_params.v0 = -0.1),
+            (2, |s| s.heston_params.sigma_v = -0.1),
+            (2, |s| s.heston_params.kappa = f64::NAN),
+            (4, |s| s.eq_vol = -0.2),
+            (4, |s| s.eq_spot = -100.),
+        ] {
+            let mut s = snapshot();
+            update(&mut s);
+            dag.try_evaluate_portfolio_typed(&trades[..1], &s).unwrap();
+            assert!(
+                dag.try_evaluate_portfolio_typed(&trades[i..=i], &s)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn checked_trades_reject_invalid_maturities_and_masked_script_errors() {
+        use ql_scripting::OpCode::*;
+        let m = snapshot();
+        let mut bad = trades();
+        for trade in &mut bad {
+            match trade {
+                PortfolioTrade::IrsSwap { maturity_years, .. } => *maturity_years = 0,
+                PortfolioTrade::HestonEuropeanOption { expiry, .. }
+                | PortfolioTrade::ScriptedNote { expiry, .. } => *expiry = -1.,
+                _ => unreachable!(),
+            }
+        }
+        bad.push(PortfolioTrade::ScriptedNote {
+            id: 6,
+            expiry: 1.,
+            program: BytecodeProgram {
+                num_vars: 0,
+                times: vec![1.],
+                ops: vec![
+                    BeginStep { step_idx: 0 },
+                    LoadConst(1.),
+                    LoadConst(0.),
+                    Div,
+                    LoadConst(10.),
+                    Min,
+                    Pay { discount_time: 1. },
+                ],
+            },
+        });
+        for (exercise_years, hw_sigma) in [(vec![], 0.01), (vec![5], 0.01), (vec![1], -0.01)] {
+            bad.push(PortfolioTrade::BermudanSwaption {
+                id: 7,
+                notional: 1.,
+                fixed_rate: 0.02,
+                exercise_years,
+                maturity_years: 5,
+                is_payer: true,
+                hw_a: 0.03,
+                hw_sigma,
+            });
+        }
+        for trade in bad {
+            let id = trade.id();
+            let result = PortfolioDag::new().try_evaluate_portfolio_typed(&[trade], &m);
+            assert!(result.is_err(), "trade {id} returned {result:?}");
+        }
     }
 
     #[test]

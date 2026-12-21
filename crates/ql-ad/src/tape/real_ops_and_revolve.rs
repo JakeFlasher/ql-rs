@@ -1,9 +1,21 @@
-use super::arena_core::{ACTIVE, CONST_IDX, SECOND_ORDER_DEMAND, TapeScope, TapeVar};
-use crate::dual::{atan_jet2, pow_nonpositive_base_partials, sqrt_jet2};
+use super::arena_core::{ACTIVE, ArenaTape, CONST_IDX, SECOND_ORDER_DEMAND, TapeScope, TapeVar};
+use crate::dual::{
+    atan_jet2, cdf0, erf_partials, normal_pdf_jet, pdf0, pow_nonpositive_base_partials, sqrt_jet2,
+    tanh_with_slope,
+};
 use crate::scalar::{Jet2Term, RationalJet2Term, Real, ScaledJetCoeff};
 use std::cell::Cell;
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+
+#[inline(always)]
+fn record(f: impl FnOnce(&mut ArenaTape) -> TapeVar) -> TapeVar {
+    ACTIVE.with_borrow_mut(|slot| {
+        f(slot
+            .as_mut()
+            .expect("attempted to operate on TapeVar without an active tape"))
+    })
+}
 
 #[inline(always)]
 fn active_binary(a: TapeVar<f64>, b: TapeVar<f64>, v: f64, wa: f64, wb: f64) -> TapeVar<f64> {
@@ -19,25 +31,9 @@ fn active_binary_with_hessian(
     hessian: [f64; 3],
 ) -> TapeVar<f64> {
     if a.idx == CONST_IDX && b.idx == CONST_IDX {
-        return TapeVar {
-            val: v,
-            idx: CONST_IDX,
-            tape_id: 0,
-        };
+        return TapeVar::from_f64(v);
     }
-    ACTIVE.with(|cell| {
-        if let Some(t) = cell.borrow_mut().as_mut() {
-            t.record_binary_with_hessian(a, b, v, wa, wb, hessian)
-        } else if a.idx != CONST_IDX || b.idx != CONST_IDX {
-            panic!("attempted to operate on TapeVar without an active tape")
-        } else {
-            TapeVar {
-                val: v,
-                idx: CONST_IDX,
-                tape_id: 0,
-            }
-        }
-    })
+    record(|t| t.record_binary_with_hessian(a, b, v, wa, wb, hessian))
 }
 #[inline(always)]
 fn active_unary(a: TapeVar<f64>, v: f64, w: f64) -> TapeVar<f64> {
@@ -46,19 +42,9 @@ fn active_unary(a: TapeVar<f64>, v: f64, w: f64) -> TapeVar<f64> {
 #[inline(always)]
 fn active_unary_with_hessian(a: TapeVar<f64>, v: f64, w: f64, h_ll: f64) -> TapeVar<f64> {
     if a.idx == CONST_IDX {
-        return TapeVar {
-            val: v,
-            idx: CONST_IDX,
-            tape_id: 0,
-        };
+        return TapeVar::from_f64(v);
     }
-    ACTIVE.with(|cell| {
-        if let Some(t) = cell.borrow_mut().as_mut() {
-            t.record_unary_with_hessian(a, v, w, h_ll)
-        } else {
-            panic!("attempted to operate on TapeVar without an active tape")
-        }
-    })
+    record(|t| t.record_unary_with_hessian(a, v, w, h_ll))
 }
 
 #[inline]
@@ -418,12 +404,7 @@ impl Real for TapeVar<f64> {
         if inputs.iter().all(|x| x.idx == CONST_IDX) {
             return Self::from_f64(value);
         }
-        ACTIVE.with(|cell| {
-            cell.borrow_mut()
-                .as_mut()
-                .expect("attempted to operate on TapeVar without an active tape")
-                .record_jet2_rational_terms(inputs, value, terms)
-        })
+        record(|t| t.record_jet2_rational_terms(inputs, value, terms))
     }
 
     fn lift_jet2_terms<const M: usize>(
@@ -434,12 +415,7 @@ impl Real for TapeVar<f64> {
         if inputs.iter().all(|x| x.idx == CONST_IDX) {
             return Self::from_f64(value);
         }
-        ACTIVE.with(|cell| {
-            cell.borrow_mut()
-                .as_mut()
-                .expect("attempted to operate on TapeVar without an active tape")
-                .record_jet2_terms(inputs, value, terms)
-        })
+        record(|t| t.record_jet2_terms(inputs, value, terms))
     }
 
     fn from_f64(v: f64) -> Self {
@@ -544,9 +520,8 @@ impl Real for TapeVar<f64> {
         active_unary_with_hessian(self, self.val.cosh(), self.val.sinh(), self.val.cosh())
     }
     fn tanh(self) -> Self {
-        let g = self.val.tanh();
-        let w = 1.0 - g * g;
-        active_unary_with_hessian(self, g, w, -2.0 * g * w)
+        let (g, slope) = tanh_with_slope(self.val);
+        active_unary_with_hessian(self, g, slope, -2.0 * g * slope)
     }
     fn powf(self, p: f64) -> Self {
         if p == 0.0 {
@@ -672,28 +647,32 @@ impl Real for TapeVar<f64> {
         (p * self.ln()).exp()
     }
     fn mul_add(self, a: Self, b: Self) -> Self {
-        self * a + b
+        let value = self.val.mul_add(a.val, b.val);
+        if self.idx == CONST_IDX && a.idx == CONST_IDX {
+            return active_binary(self * a, b, value, 1.0, 1.0);
+        }
+        record(|t| {
+            // Validate before the product can reuse a discarded addend's slot.
+            t.check_parent(&b);
+            let product = t.mul(self, a);
+            t.record_binary(product, b, value, 1.0, 1.0)
+        })
     }
     fn erf(self) -> Self {
-        let g = (2.0 / std::f64::consts::PI.sqrt()) * (-self.val * self.val).exp();
-        active_unary_with_hessian(self, libm::erf(self.val), g, -2.0 * self.val * g)
+        let (first, second) = erf_partials(self.val);
+        active_unary_with_hessian(self, libm::erf(self.val), first, second)
     }
     fn erfc(self) -> Self {
-        let g = (2.0 / std::f64::consts::PI.sqrt()) * (-self.val * self.val).exp();
-        active_unary_with_hessian(self, libm::erfc(self.val), -g, 2.0 * self.val * g)
+        let (first, second) = erf_partials(self.val);
+        active_unary_with_hessian(self, libm::erfc(self.val), -first, -second)
     }
     fn norm_cdf(self) -> Self {
-        let phi = (-0.5 * self.val * self.val).exp() / (2.0 * std::f64::consts::PI).sqrt();
-        active_unary_with_hessian(
-            self,
-            0.5 * libm::erfc(-self.val * std::f64::consts::FRAC_1_SQRT_2),
-            phi,
-            -self.val * phi,
-        )
+        let phi = pdf0(self.val);
+        active_unary_with_hessian(self, cdf0(self.val), phi, -self.val * phi)
     }
     fn norm_pdf(self) -> Self {
-        let p = (-0.5 * self.val * self.val).exp() / (2.0 * std::f64::consts::PI).sqrt();
-        active_unary_with_hessian(self, p, -self.val * p, (self.val * self.val - 1.0) * p)
+        let (p, first, second) = normal_pdf_jet(self.val);
+        active_unary_with_hessian(self, p, first, second)
     }
     fn min_val(self, o: Self) -> Self {
         if self.val <= o.val { self } else { o }

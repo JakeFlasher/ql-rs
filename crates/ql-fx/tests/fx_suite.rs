@@ -26,6 +26,350 @@ mod fx_suite {
     }
 
     #[test]
+    fn digital_and_barrier_cash_follow_deterministic_carry() {
+        let flat = FxSmileQuote {
+            atm_vol: 0.,
+            rr_25d: 0.,
+            bf_25d: 0.,
+        };
+        for (rd, rf) in [(0.05_f64, 0.), (0., 0.05)] {
+            let sm = FxVannaVolgaSmile::new(1., rd, rf, 1., flat);
+            let f = (rd - rf).exp();
+            for k in [1.0_f64.midpoint(f), f] {
+                let call = sm.price_digital_cash_dom(k, true);
+                let put = sm.price_digital_cash_dom(k, false);
+                assert_eq!(call, if f > k { (-rd).exp() } else { 0. });
+                assert_eq!(call + put, (-rd).exp());
+            }
+            for atm_vol in [0., 1e-6] {
+                let sm = FxVannaVolgaSmile::new(1., rd, rf, 1., FxSmileQuote { atm_vol, ..flat });
+                let up = rd > rf;
+                let hit = f.sqrt();
+                let miss = f * f;
+                assert!((sm.price_one_touch(hit, up, false) - (-0.5 * rd).exp()).abs() < 1e-10);
+                assert!((sm.price_one_touch(hit, up, true) - (-rd).exp()).abs() < 1e-12);
+                assert_eq!(sm.price_one_touch(miss, up, true), 0.);
+                assert_eq!(sm.price_knock_out_barrier(1., hit, up, up), 0.);
+                let untouched = sm.price_knock_out_barrier(1., miss, up, up);
+                assert!((untouched - (-rd).exp() * (f - 1.).abs()).abs() < 1e-14);
+            }
+        }
+        let tiny = FxVannaVolgaSmile::new(
+            1.,
+            0.,
+            0.,
+            1.,
+            FxSmileQuote {
+                atm_vol: 1e-15,
+                ..flat
+            },
+        );
+        assert!((tiny.price_digital_cash_dom(1., true) - 0.5).abs() < 1e-14);
+    }
+
+    #[test]
+    fn touch_cash_with_negative_rates_and_tight_corridors() {
+        let flat = FxSmileQuote {
+            atm_vol: 0.2,
+            rr_25d: 0.,
+            bf_25d: 0.,
+        };
+        let sm = FxVannaVolgaSmile::new(1., -0.02, -0.04, 1., flat);
+        // Integrate exp(.02*t) * a * phi(a/sqrt(t)) / t^(3/2), a = ln(1.2)/.2.
+        assert!((sm.price_one_touch(1.2, true, false) - 0.3655822970765651).abs() < 1e-12);
+        // Symmetric log barriers and zero drift. The second nonzero term is below 1e-120.
+        let h = 0.04_f64;
+        let sm = FxVannaVolgaSmile::new(1., 0.03, 0.01, 1., flat);
+        let lambda = std::f64::consts::PI * 0.2 / (2. * h);
+        let expected = 4. / std::f64::consts::PI * (-0.03 - 0.5 * lambda * lambda).exp();
+        let value = sm.price_double_no_touch((-h).exp(), h.exp());
+        assert!((value / expected - 1.).abs() < 1e-11);
+    }
+
+    #[test]
+    fn smile_digitals_are_bounded_and_independent_of_quote_scale() {
+        let q = FxSmileQuote {
+            rr_25d: 0.03,
+            ..quote()
+        };
+        let digital = |s, k, call| {
+            FxVannaVolgaSmile::new(s, 0.03, 0.01, 1., q).price_digital_cash_dom(k, call)
+        };
+        for k in [0.8, 1.] {
+            let call = digital(1., k, true);
+            let put = digital(1., k, false);
+            assert!(call >= 0. && put >= 0.);
+            assert!((call + put - (-0.03_f64).exp()).abs() < 1e-14);
+            assert!((digital(1e-12, k * 1e-12, true) - call).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn narrow_barrier_prices_agree_with_active_wing_quotes() {
+        fn prices<T: ql_ad::Real>(sigma: f64, bf: T) -> [T; 3] {
+            let d = T::from_f64;
+            let smile = FxVannaVolgaSmile::new(
+                d(1.),
+                d(0.),
+                d(0.),
+                d(1.),
+                FxSmileQuote {
+                    atm_vol: d(sigma),
+                    rr_25d: d(0.),
+                    bf_25d: bf,
+                },
+            );
+            let upper = d(1. + 1e-10);
+            [
+                smile.price_one_touch(upper, true, true),
+                smile.price_double_no_touch(d(1. - 1e-10), upper),
+                smile.price_knock_out_barrier(d(1.), upper, true, true),
+            ]
+        }
+        let cash = prices(1e-10, 0.);
+        let risk = prices(1e-10, Dual::<1>::variable(0., 0));
+        for (price, jet) in cash.into_iter().zip(risk) {
+            assert!(price.is_finite() && jet.d[0].is_finite());
+            assert!((price - jet.val).abs() < 1e-14);
+        }
+        assert!((cash[1] - 0.37077750548465926).abs() < 1e-12);
+        // With strike at spot the leading cubic term gains another factor of h.
+        let sigma = 1e-8;
+        let z = (1_f64 + 1e-10).ln() / sigma;
+        let limit = sigma * z.powi(4) / (3. * std::f64::consts::TAU.sqrt());
+        assert!((prices(sigma, 0.)[2] / limit - 1.).abs() < 1e-4);
+    }
+
+    #[test]
+    fn knockout_cash_vanishes_cubically_as_strike_approaches_the_wall() {
+        let sigma = 0.2;
+        let smile = FxVannaVolgaSmile::new(
+            1.,
+            0.03,
+            0.01,
+            1.,
+            FxSmileQuote {
+                atm_vol: sigma,
+                rr_25d: 0.,
+                bf_25d: 0.,
+            },
+        );
+        for (up, wall) in [(true, 1.2_f64), (false, 0.8)] {
+            let h = wall.ln().abs();
+            let density = (-0.5 * (h / sigma).powi(2)).exp() / std::f64::consts::TAU.sqrt();
+            for gap in [1e-7, 1e-8, 1e-9] {
+                let k = if up { wall - gap } else { wall + gap };
+                let width = ((wall - k) / k).ln_1p().abs();
+                // The payoff and the killed density vanish linearly at opposite edges.
+                let limit = (-0.03_f64).exp() * wall * density * h * (width / sigma).powi(3) / 3.;
+                let pv = smile.price_knock_out_barrier(k, wall, up, up);
+                assert!(
+                    (pv / limit - 1.).abs() < 1e-6,
+                    "wall={wall}, gap={gap}, pv={pv}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simultaneous_kiko_and_double_out_recover_the_single_out() {
+        fn kiko<T: ql_ad::Real>(expiry: T, is_call: bool, lower_ko: bool) -> T {
+            let d = T::from_f64;
+            price_fx_kiko_option(&FxKikoOptionSpec {
+                spot: d(1.),
+                strike: d(1.),
+                lower_barrier: d(0.8),
+                upper_barrier: d(1.2),
+                vol: d(0.2),
+                expiry,
+                r_dom: d(0.03),
+                r_for: d(0.01),
+                is_call,
+                lower_is_ko_upper_is_ki: lower_ko,
+            })
+        }
+        let flat = FxVannaVolgaSmile::new(
+            1.,
+            0.03,
+            0.01,
+            1.,
+            FxSmileQuote {
+                atm_vol: 0.2,
+                rr_25d: 0.,
+                bf_25d: 0.,
+            },
+        );
+        for is_call in [true, false] {
+            let double = FxDoubleBarrier {
+                side: if is_call {
+                    FxOptionSide::Call
+                } else {
+                    FxOptionSide::Put
+                },
+                spot: 1.,
+                strike: 1.,
+                lower: 0.8,
+                upper: 1.2,
+                time: 1.,
+                domestic_df: (-0.03_f64).exp(),
+                foreign_df: (-0.01_f64).exp(),
+                volatility: 0.2,
+                previously_touched: false,
+            }
+            .price()
+            .unwrap()
+            .knock_out;
+            for (lower_ko, wall) in [(true, 0.8), (false, 1.2)] {
+                let single = flat.price_knock_out_barrier(1., wall, !lower_ko, is_call);
+                let x = kiko(Dual::<1>::variable(1., 0), is_call, lower_ko);
+                assert!((x.val + double - single).abs() < 1e-13);
+                let h = 1e-5;
+                let fd =
+                    (kiko(1. + h, is_call, lower_ko) - kiko(1. - h, is_call, lower_ko)) / (2. * h);
+                assert!((x.d[0] - fd).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn window_recognizes_known_touches_on_the_monitored_path() {
+        for (rd, rf) in [(0.1_f64, 0.), (0., 0.1)] {
+            let up = rd > rf;
+            let price = |start, end, vol, barrier| {
+                price_fx_window_barrier_option(&FxWindowBarrierSpec {
+                    spot: 1.,
+                    strike: 1.,
+                    barrier,
+                    vol,
+                    expiry: 1.,
+                    r_dom: rd,
+                    r_for: rf,
+                    window_start: start,
+                    window_end: end,
+                    is_up_and_out: up,
+                    is_call: up,
+                })
+            };
+            let vanilla = ((-rf).exp() - (-rd).exp()).abs();
+            let wall = ((rd - rf) * 0.8).exp();
+            assert!((price(-1., 0.5, 0., wall) - vanilla).abs() < 1e-14);
+            assert_eq!(price(0.5, 0.8, 0., wall), 0.);
+            assert_eq!(price(0.9, 2., 0., wall), 0.);
+            assert_eq!(price(0., 0.5, 0.2, 1.), 0.);
+        }
+    }
+
+    #[test]
+    fn a_window_including_expiry_excludes_payoffs_beyond_the_wall() {
+        for up in [false, true] {
+            for start in [0., 0.4, 1.] {
+                let wall = if up { 1.1 } else { 0.9 };
+                let s = FxWindowBarrierSpec {
+                    spot: 1.,
+                    strike: wall,
+                    barrier: wall,
+                    vol: 0.2,
+                    expiry: 1.,
+                    r_dom: 0.03,
+                    r_for: 0.01,
+                    window_start: start,
+                    window_end: 1.,
+                    is_up_and_out: up,
+                    is_call: up,
+                };
+                assert_eq!(price_fx_window_barrier_option(&s), 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn window_price_respects_the_observation_times_and_moving_boundary() {
+        fn value<T: ql_ad::Real>(start: T, end: T, call: bool) -> T {
+            let d = T::from_f64;
+            price_fx_window_barrier_option(&FxWindowBarrierSpec {
+                spot: d(100.),
+                strike: d(100.),
+                barrier: d(125.),
+                vol: d(0.2),
+                expiry: d(1.),
+                r_dom: d(0.03),
+                r_for: d(0.01),
+                window_start: start,
+                window_end: end,
+                is_up_and_out: true,
+                is_call: call,
+            })
+        }
+        // Independent integration over both endpoint normals with conditional
+        // bridge survival 1 - exp(-2 log(H/S1) log(H/S2) / (vol² dt)).
+        for (start, end, call, expected) in [
+            (0., 0.5, true, 5.794503557397833),
+            (0.5, 0.5, true, 6.910530757150592),
+            (0.1, 0.8, true, 3.326533647456419),
+            (0.1, 0.8, false, 6.785657503803097),
+        ] {
+            assert!((value(start, end, call) - expected).abs() < 1e-11);
+        }
+        let ad = value(Dual::<2>::variable(0.1, 0), Dual::variable(0.8, 1), true);
+        let h = 1e-5;
+        for (i, a, b) in [(0, h, 0.), (1, 0., h)] {
+            let up = value(0.1 + a, 0.8 + b, true);
+            let down = value(0.1 - a, 0.8 - b, true);
+            assert!((ad.d[i] - (up - down) / (2. * h)).abs() < 1e-8);
+        }
+        let s = FxWindowBarrierSpec {
+            spot: 100.,
+            strike: 100.,
+            barrier: 85.,
+            vol: 40.,
+            expiry: 1.,
+            r_dom: 0.03,
+            r_for: 0.01,
+            window_start: 1.,
+            window_end: 1.,
+            is_up_and_out: false,
+            is_call: true,
+        };
+        // Every in-the-money path survives this terminal observation.
+        let vanilla = garman_kohlhagen_price(100., 100., 40., 1., 0.03, 0.01, true);
+        assert!((price_fx_window_barrier_option(&s) - vanilla).abs() < 1e-10);
+    }
+
+    #[test]
+    fn flat_barrier_expiry_and_butterfly_risk_match_repricing() {
+        fn prices<T: ql_ad::Real>(t: T, bf: T) -> [T; 4] {
+            let d = T::from_f64;
+            let sm = FxVannaVolgaSmile::new(
+                d(1.1),
+                d(0.03),
+                d(0.01),
+                t,
+                FxSmileQuote {
+                    atm_vol: d(0.2),
+                    rr_25d: d(0.),
+                    bf_25d: bf,
+                },
+            );
+            [
+                sm.price_knock_out_barrier(d(1.15), d(1.4), true, true),
+                sm.price_one_touch(d(1.4), true, true),
+                sm.price_one_touch(d(1.4), true, false),
+                sm.price_double_no_touch(d(0.9), d(1.4)),
+            ]
+        }
+        let ad = prices(Dual::<2>::variable(1., 0), Dual::variable(0., 1));
+        let h = 1e-6;
+        for (i, dt, db) in [(0, h, 0.), (1, 0., h)] {
+            let up = prices(1. + dt, db);
+            let dn = prices(1. - dt, -db);
+            for j in 0..ad.len() {
+                let fd = (up[j] - dn[j]) / (2. * h);
+                assert!((ad[j].d[i] - fd).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
     fn vanna_volga_dual3_quote_sensitivities_match_fd() {
         let base = quote();
         let strikes = [85.0, 95.0, 100.0, 110.0, 125.0];
@@ -256,7 +600,47 @@ mod xccs_suite {
 
 mod deterministic_delta {
     use ql_ad::{Dual, Dual2};
-    use ql_fx::{garman_kohlhagen_price, garman_kohlhagen_spot_delta};
+    use ql_fx::{garman_kohlhagen_price, garman_kohlhagen_spot_delta, garman_kohlhagen_vega};
+
+    #[test]
+    fn carried_atm_kink_and_small_positive_volatility_share_the_same_forward() {
+        let (rd, rf) = (0.03_f64, 0.01_f64);
+        let f = (rd - rf).exp();
+        for is_call in [true, false] {
+            let delta = garman_kohlhagen_spot_delta(1., f, 0., 1., rd, rf, is_call);
+            assert!(delta.is_nan());
+            let sigma = 1e-16;
+            let price = garman_kohlhagen_price(1., f, sigma, 1., rd, rf, is_call);
+            let limit = (-rf).exp() * sigma / std::f64::consts::TAU.sqrt();
+            assert!((price / limit - 1.).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn near_atm_greeks_keep_the_full_strike_gap() {
+        let spot = 1.5_f64;
+        let k = spot.next_up();
+        let sigma = (k - spot) / k;
+        let vega = garman_kohlhagen_vega(spot, k, sigma, 1., 0., 0.);
+        let expected = spot * (-0.5_f64).exp() / std::f64::consts::TAU.sqrt();
+        assert!((vega - expected).abs() < 1e-14);
+        let delta = garman_kohlhagen_spot_delta(spot, k, sigma, 1., 0., 0., true);
+        let smile = ql_fx::FxVannaVolgaSmile::new(
+            spot,
+            0.,
+            0.,
+            1.,
+            ql_fx::FxSmileQuote {
+                atm_vol: sigma,
+                rr_25d: 0.,
+                bf_25d: 0.,
+            },
+        );
+        // d1 and d2 both tend to -1 along this sequence.
+        for value in [delta, smile.price_digital_cash_dom(k, true)] {
+            assert!((value - 0.15865525393145705).abs() < 1e-14);
+        }
+    }
 
     #[test]
     fn fx_deterministic_delta_matches_price_and_parity() {
@@ -566,15 +950,8 @@ fn accumulator_nonlinear_root_annuls_all_mixed_residual_jets() {
     }
 }
 
-#[test]
-fn checked_vanna_volga_hedge_rejects_singular_and_zero_spot() {
-    use ql_fx::{
-        CastagnaFullVannaVolgaHedgeSpec, evaluate_castagna_full_vanna_volga_hedge_and_barrier,
-        try_evaluate_castagna_full_vanna_volga_hedge_and_barrier,
-    };
-    use ql_math::inv_norm_cdf;
-
-    let base_spec = || CastagnaFullVannaVolgaHedgeSpec {
+fn castagna_spec() -> ql_fx::CastagnaFullVannaVolgaHedgeSpec {
+    ql_fx::CastagnaFullVannaVolgaHedgeSpec {
         spot: 1.1,
         r_dom: 0.03,
         r_for: 0.0,
@@ -587,9 +964,72 @@ fn checked_vanna_volga_hedge_rejects_singular_and_zero_spot() {
         unwind_attenuation_factor: 0.5,
         is_up_and_out: true,
         is_call: true,
-    };
+    }
+}
 
-    let mut s = base_spec();
+#[test]
+fn castagna_knock_out_respects_support_and_undiscounted_survival() {
+    use ql_fx::try_evaluate_castagna_full_vanna_volga_hedge_and_barrier as price;
+    let mut s = castagna_spec();
+    s.r_for = 0.01;
+    s.rr_25d = 0.;
+    // Zero log drift gives the reflection-principle probability in either direction.
+    for (up, strike, live, unreachable, touched) in
+        [(true, 1.25, 1.4, 1.2, 1.09), (false, 0.95, 0.8, 1.0, 1.11)]
+    {
+        s.is_up_and_out = up;
+        s.is_call = up;
+        s.target_strike = strike;
+        s.knockout_barrier = live;
+        let h = (live / s.spot).ln().abs();
+        let expected = 2. * ql_math::norm_cdf(h / s.atm_vol) - 1.;
+        assert!((price(&s).unwrap().barrier_survival_probability - expected).abs() < 1e-14);
+        for b in [unreachable, strike, touched, s.spot] {
+            s.knockout_barrier = b;
+            let v = price(&s).unwrap();
+            assert_eq!(v.castagna_vv_knockout_price, 0.);
+            if b == touched || b == s.spot {
+                assert_eq!(v.barrier_survival_probability, 0.);
+                assert_eq!(v.expected_conditional_hit_time_ratio, 0.);
+            }
+        }
+    }
+}
+
+#[test]
+fn castagna_preserves_a_small_positive_total_volatility() {
+    let sd = 1e-10;
+    let wall = 1_f64 + sd;
+    let z = wall.ln() / sd;
+    let survival = ql_math::norm_cdf(z + 0.5 * sd) - ql_math::norm_cdf(-z + 0.5 * sd) / wall;
+    for (atm_vol, expiry) in [(sd, 1.), (0.1, 1e-18)] {
+        let spec = ql_fx::CastagnaFullVannaVolgaHedgeSpec {
+            spot: 1.,
+            target_strike: 1.,
+            knockout_barrier: wall,
+            r_dom: 0.,
+            r_for: 0.,
+            atm_vol,
+            expiry,
+            rr_25d: 0.,
+            bf_25d: 0.,
+            ..castagna_spec()
+        };
+        let v = ql_fx::try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(&spec).unwrap();
+        assert!((v.barrier_survival_probability - survival).abs() < 1e-13);
+        assert!((v.exact_vv_vanilla_price / sd - 1. / std::f64::consts::TAU.sqrt()).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn checked_vanna_volga_hedge_rejects_singular_and_zero_spot() {
+    use ql_fx::{
+        evaluate_castagna_full_vanna_volga_hedge_and_barrier,
+        try_evaluate_castagna_full_vanna_volga_hedge_and_barrier,
+    };
+    use ql_math::inv_norm_cdf;
+
+    let mut s = castagna_spec();
     let alpha = -inv_norm_cdf(0.25_f64);
     let v3 = 0.5;
     let v1 = v3 + 2.0 * alpha;
@@ -599,14 +1039,15 @@ fn checked_vanna_volga_hedge_rejects_singular_and_zero_spot() {
         try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(&s).unwrap_err(),
         "singular or ill-conditioned FX vanna-volga hedge",
     );
-    s = base_spec();
+    s = castagna_spec();
     s.spot = 0.0;
     assert!(try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(&s).is_err());
-    let checked = try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(&base_spec()).unwrap();
+    let checked =
+        try_evaluate_castagna_full_vanna_volga_hedge_and_barrier(&castagna_spec()).unwrap();
     assert!(checked.greek_matching_max_residual < 1e-12);
     assert_eq!(
         checked.castagna_vv_knockout_price,
-        evaluate_castagna_full_vanna_volga_hedge_and_barrier(&base_spec())
+        evaluate_castagna_full_vanna_volga_hedge_and_barrier(&castagna_spec())
             .castagna_vv_knockout_price,
     );
 }

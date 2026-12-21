@@ -38,9 +38,6 @@ use crate::suites::portfolio_dml_mc::{
 use crate::suites::qccp_clearing_frtb_bnb::benchmark_qccp_clearing_frtb_bnb_v17;
 use crate::suites::regulatory_ecl::*;
 use crate::suites::sa_cva_collateral_bnb::benchmark_sa_cva_collateral_bnb_v16;
-use ql_credit::SurvivalProbabilityCurve;
-use ql_fx::FxVannaVolgaSmile;
-use ql_inflation::ZeroInflationCurve;
 
 /// Ordered suite registry shared by the full runner and bounded smoke tests.
 pub fn benchmark_suite_registry() -> &'static [fn(usize) -> ComparisonRow] {
@@ -259,14 +256,6 @@ pub fn benchmark_suite_registry() -> &'static [fn(usize) -> ComparisonRow] {
 }
 
 pub fn run_all_benchmarks(scale: usize) -> Vec<ComparisonRow> {
-    // Keep all quantitative engine dependencies linked into the full benchmark
-    // binary, including engines used by the parity harness.
-    let _ = ql_math::inv_norm_cdf(0.5);
-    let _ = std::mem::size_of::<ql_pde::Fd2dHestonEngine>();
-    let _ = std::mem::size_of::<ql_xva::NpvCube<f64>>();
-    let _ = std::mem::size_of::<SurvivalProbabilityCurve<f64>>();
-    let _ = std::mem::size_of::<ZeroInflationCurve<f64>>();
-    let _ = std::mem::size_of::<FxVannaVolgaSmile<f64>>();
     benchmark_suite_registry()
         .iter()
         .map(|run| run(scale))

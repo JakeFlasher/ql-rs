@@ -8,12 +8,11 @@
 //! These 5 suites extend [`crate::extended_parity_suite_registry`] from 10 to 15 suites
 //! while leaving the frozen 210-suite [`crate::benchmark_suite_registry`] untouched.
 
-use std::cell::RefCell;
 use std::hint::black_box;
 
 use crate::harness::{
-    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, patch_row_parity,
-    run_comparison_ordered, zero_sample_row,
+    BenchConfig, ComparisonRow, def_ordered_forwarders, patch_row_parity, run_comparison_ordered,
+    zero_sample_row,
 };
 use ql_ad::{ArenaTape, Dual, Real, TapeScope, TapeVar};
 use ql_commodities::{
@@ -363,8 +362,8 @@ pub fn benchmark_kls_sabr_pde_density_vs_fine_fd_ordered(
     let id = "r12_01_kls_sabr_pde_density_vs_fine_fd";
     let desc = "KlsSabrPdeDensity two-stage Lawson-Swayne tridiagonal strip valuation across multi-strike smile slices vs fine-substep implicit reference PDE + Carr-Madan zero-arbitrage";
     let tol = 1e-4;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -414,18 +413,12 @@ pub fn benchmark_kls_sabr_pde_density_vs_fine_fd_ordered(
         n_std_dev: 5.5,
     };
 
-    let (last_base, last_sota) = (
-        RefCell::new(KlsBenchTrace::default()),
-        RefCell::new(KlsBenchTrace::default()),
-    );
+    let mut base = KlsBenchTrace::default();
+    let mut sota = KlsBenchTrace::default();
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -441,7 +434,7 @@ pub fn benchmark_kls_sabr_pde_density_vs_fine_fd_ordered(
             (trace.all_marginal_arb_free, trace.calendar_surface_arb_free) =
                 check_kls_carr_madan(sl, ks, &trace.calls, &cal_expiries, f0, vol_kind);
             let summary = trace.summary();
-            *last_base.borrow_mut() = trace;
+            base = trace;
             summary
         },
         || {
@@ -461,12 +454,11 @@ pub fn benchmark_kls_sabr_pde_density_vs_fine_fd_ordered(
             (trace.all_marginal_arb_free, trace.calendar_surface_arb_free) =
                 check_kls_carr_madan(sl, ks, &trace.calls, &cal_expiries, f0, vol_kind);
             let summary = trace.summary();
-            *last_sota.borrow_mut() = trace;
+            sota = trace;
             summary
         },
     );
 
-    let (base, sota) = (last_base.into_inner(), last_sota.into_inner());
     assert!(
         sota.all_marginal_arb_free && base.all_marginal_arb_free,
         "Carr-Madan marginal arbitrage detected on KLS slices"
@@ -610,8 +602,8 @@ pub fn benchmark_cirpp_jamshidian_cds_option_vs_pathwise_mc_ordered(
     let id = "r12_02_cirpp_jamshidian_cds_option_vs_pathwise_mc";
     let desc = "CrCirppComponent exact Brigo-Mercurio Jamshidian CDS options + InfJyComponent ZCIIS/YoY analytic convexity vs pathwise Andersen-QE & JY CRN antithetic Monte Carlo";
     let tol = 6e-4;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -642,18 +634,12 @@ pub fn benchmark_cirpp_jamshidian_cds_option_vs_pathwise_mc_ordered(
         (5_000usize, 20usize, 14_000usize)
     };
 
-    let (last_mc, last_an) = (
-        RefCell::new(CirppJyTrace::default()),
-        RefCell::new(CirppJyTrace::default()),
-    );
+    let mut mc = CirppJyTrace::default();
+    let mut an = CirppJyTrace::default();
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -743,7 +729,7 @@ pub fn benchmark_cirpp_jamshidian_cds_option_vs_pathwise_mc_ordered(
                 jy_zc_floor: s_zf * inv_jp,
             };
             let summary = trace.summary();
-            *last_mc.borrow_mut() = trace;
+            mc = trace;
             summary
         },
         || {
@@ -799,12 +785,11 @@ pub fn benchmark_cirpp_jamshidian_cds_option_vs_pathwise_mc_ordered(
                     .expect("ZC flr"),
             };
             let summary = trace.summary();
-            *last_an.borrow_mut() = trace;
+            an = trace;
             summary
         },
     );
 
-    let (mc, an) = (last_mc.into_inner(), last_an.into_inner());
     for (j, &k) in strikes.iter().enumerate() {
         let cds = CdsContract {
             spread: k,
@@ -1074,8 +1059,8 @@ pub fn benchmark_regression_dim_and_mva_vs_nested_var_ordered(
     let id = "r12_03_regression_dim_and_mva_vs_nested_var";
     let desc = "RegressionDimCalculator vectorized two-stage polynomial ridge conditional variance + MVA vs per-path nested empirical sub-simulation VaR across netting-set grids";
     let tol = 1.5e-2;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -1083,19 +1068,13 @@ pub fn benchmark_regression_dim_and_mva_vs_nested_var_ordered(
     let fx = DimNettingFixture::new(wide);
     let (confidence, m_inner) = (0.99_f64, if wide { 640usize } else { 512usize });
     let (n_paths, nt) = (fx.default_cube.n_paths, fx.times.len());
-    let (last_nested, last_reg) = (
-        RefCell::new(DimMvaTrace::default()),
-        RefCell::new(DimMvaTrace::default()),
-    );
+    let mut last_nested = DimMvaTrace::default();
+    let mut reg = DimMvaTrace::default();
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -1184,7 +1163,7 @@ pub fn benchmark_regression_dim_and_mva_vs_nested_var_ordered(
                 dim_reduced_epe: adj.expected_positive_exposure,
             };
             let summary = trace.summary();
-            *last_nested.borrow_mut() = trace;
+            last_nested = trace;
             summary
         },
         || {
@@ -1217,12 +1196,12 @@ pub fn benchmark_regression_dim_and_mva_vs_nested_var_ordered(
                 dim_reduced_epe: adj.expected_positive_exposure,
             };
             let summary = trace.summary();
-            *last_reg.borrow_mut() = trace;
+            reg = trace;
             summary
         },
     );
 
-    let (nested, reg) = (last_nested.into_inner(), last_reg.into_inner());
+    let nested = last_nested;
     let mut max_diff = (reg.mva - nested.mva).abs();
     assert!(
         reg.mva > 0.0 && max_diff / nested.mva.max(1e-12) < 0.035,
@@ -1443,8 +1422,8 @@ pub fn benchmark_commodity_apo_and_jamshidian_swaption_parity_ordered(
     let id = "r12_04_commodity_apo_and_jamshidian_swaption_parity";
     let desc = "DatedCommodityApo Turnbull-Wakeman + DatedCommoditySwaption Jamshidian decomposition vs Schwartz-1F CRN Monte Carlo and Gauss-Hermite state integration";
     let tol = 3.0e-3;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -1457,19 +1436,13 @@ pub fn benchmark_commodity_apo_and_jamshidian_swaption_parity_ordered(
         antithetic: true,
     };
     let gh_order = if wide { 128 } else { 96 };
-    let (last_base, last_sota) = (
-        RefCell::new(CommodityParityTrace::default()),
-        RefCell::new(CommodityParityTrace::default()),
-    );
+    let mut base = CommodityParityTrace::default();
+    let mut sota = CommodityParityTrace::default();
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -1495,7 +1468,7 @@ pub fn benchmark_commodity_apo_and_jamshidian_swaption_parity_ordered(
                 ..Default::default()
             };
             let summary = trace.summary();
-            *last_base.borrow_mut() = trace;
+            base = trace;
             summary
         },
         || {
@@ -1534,12 +1507,11 @@ pub fn benchmark_commodity_apo_and_jamshidian_swaption_parity_ordered(
                 swaption_crit_check: sw_crit,
             };
             let summary = trace.summary();
-            *last_sota.borrow_mut() = trace;
+            sota = trace;
             summary
         },
     );
 
-    let (base, sota) = (last_base.into_inner(), last_sota.into_inner());
     let mut max_diff = 0.0_f64;
     for (c_i, p_i) in [(0usize, 1usize), (2usize, 3usize)] {
         let vc = fx.apos[c_i]
@@ -1653,8 +1625,8 @@ pub fn benchmark_tarf_2d_markov_grid_aad_vs_fd_mc_ordered(
     let id = "r12_05_tarf_2d_markov_grid_aad_vs_fd_mc";
     let desc = "DatedTarf 2D (S, A) Markov bicubic-spline grid AD Greeks (Dual & ArenaTape AAD) vs central-FD bump-and-revalue CRN Monte Carlo";
     let tol = 3.5e-2;
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return zero_sample_row(id, desc, tol);
     }
 
@@ -1685,19 +1657,13 @@ pub fn benchmark_tarf_2d_markov_grid_aad_vs_fd_mc_ordered(
         barrier_smoothing_eps: 0.0,
     };
     let (h_s, h_v, h_r, h_c) = (0.015, 0.005, 0.0025, 0.005);
-    let (last_mc, last_ad) = (
-        RefCell::new(TarfGreeksTrace::default()),
-        RefCell::new(TarfGreeksTrace::default()),
-    );
+    let mut mc = TarfGreeksTrace::default();
+    let mut ad = TarfGreeksTrace::default();
 
     let mut row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         reversed,
         || {
@@ -1724,7 +1690,7 @@ pub fn benchmark_tarf_2d_markov_grid_aad_vs_fd_mc_ordered(
                 tape_ops: 0,
             };
             let summary = trace.summary();
-            *last_mc.borrow_mut() = trace;
+            mc = trace;
             summary
         },
         || {
@@ -1748,7 +1714,7 @@ pub fn benchmark_tarf_2d_markov_grid_aad_vs_fd_mc_ordered(
                 tape_ops: 0,
             };
             let summary = trace.summary();
-            *last_ad.borrow_mut() = trace;
+            ad = trace;
             summary
         },
     );
@@ -1777,7 +1743,6 @@ pub fn benchmark_tarf_2d_markov_grid_aad_vs_fd_mc_ordered(
         tr
     };
 
-    let (mc, ad) = (last_mc.into_inner(), last_ad.into_inner());
     assert!(aad.tape_ops > 0, "TARF ArenaTape AAD must record ops");
     for (lbl, a, b) in [
         ("primal", ad.price, aad.price),

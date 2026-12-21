@@ -489,37 +489,35 @@ pub fn cholesky_lower_generic<T: Real>(c: &[Vec<T>]) -> Result<Vec<Vec<T>>, Stri
         if n == 0 || c.iter().any(|r| r.len() != n) {
             return Err("non-square matrix".into());
         }
-        let mut max_diag = 0.0_f64;
+        let mut scales = Vec::with_capacity(n);
         for (i, row) in c.iter().enumerate() {
             if !row[i].all_lanes_finite() {
                 return Err("matrix contains non-finite entries".into());
             }
-            max_diag = max_diag.max(row[i].val().abs());
+            if row[i].val() <= 0.0 {
+                return Err("matrix is not positive definite".into());
+            }
+            scales.push(row[i].val().sqrt());
         }
-        let sym_tol = 1e-11 * (1.0 + max_diag);
-        // Enforce symmetry explicitly before factoring the lower triangle so
-        // asymmetric inputs cannot yield inconsistent sensitivities.
+        // Check each covariance in correlation units before symmetrizing.
         for i in 0..n {
             for j in (i + 1)..n {
                 if !c[i][j].all_lanes_finite()
                     || !c[j][i].all_lanes_finite()
-                    || (c[i][j].val() - c[j][i].val()).abs() > sym_tol
+                    || (c[i][j].val() - c[j][i].val()).abs() > 1e-11 * scales[i] * scales[j]
                 {
                     return Err("matrix must be symmetric".into());
                 }
             }
         }
-        if (0..n).any(|i| c[i][i].val() <= 0.0) {
-            return Err("matrix is not positive definite".into());
-        }
-        let scales: Vec<f64> = (0..n).map(|i| c[i][i].val().sqrt()).collect();
+        let half = ql_ad::ScaledJetCoeff::from_f64(0.5);
         let mut l = vec![vec![T::zero(); n]; n];
         for i in 0..n {
             for j in 0..=i {
-                let entry = if j < i {
-                    (c[i][j] + c[j][i]) * 0.5
-                } else {
+                let entry = if i == j {
                     c[i][i]
+                } else {
+                    T::sum_products(&[(half, [c[i][j]]), (half, [c[j][i]])])
                 };
                 let mut sum = entry / scales[i] / scales[j];
                 for k in 0..j {
@@ -596,6 +594,9 @@ pub fn cholesky_adjoint(c: &[Vec<f64>], inbar: &[Vec<f64>]) -> Result<Vec<Vec<f6
     }
     let mut bar = inbar.to_vec();
     cholesky_pullback(&l, &mut bar);
+    if bar.iter().flatten().any(|x| !x.is_finite()) {
+        return Err("non-finite Cholesky adjoint".into());
+    }
     Ok(bar)
 }
 

@@ -1,10 +1,4 @@
-use ql_benches::{publish_benchmarks, run_all_benchmarks};
-
-fn main() {
-    // Cargo supplies its own benchmark arguments; retain the permissive adapter.
-    let write = std::env::args().skip(1).any(|arg| arg == "--write-report");
-    if let Err(error) = publish_benchmarks(&run_all_benchmarks(5), write) {
-        eprintln!("error: {error}");
-        std::process::exit(1);
-    }
+fn main() -> std::process::ExitCode {
+    // Cargo appends its own --bench flag to the requested arguments.
+    ql_benches::run_benchmark_cli(std::env::args().skip(1).filter(|arg| arg != "--bench"))
 }

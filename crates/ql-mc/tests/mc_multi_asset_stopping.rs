@@ -2,8 +2,9 @@ use ql_ad::{Dual, Real, TapeScope, TapeVar};
 use ql_mc::{
     BasketPayoffKind, BridgeOrdering, CorrelationRootKind, LsmPolynomialKind,
     McAmericanBasketAdSpec, McAmericanBasketSpec, MultiAssetMcError, MultiAssetPathDriver,
-    PagodaOptionSpec, SobolFamily, calibrate_mc_american_basket_policy, price_mc_american_basket,
-    price_mc_american_basket_ad, price_mc_american_basket_with_policy, price_mc_pagoda_option,
+    PagodaOptionSpec, SobolFamily, calibrate_mc_american_basket_policy, enumerate_multi_indices,
+    price_mc_american_basket, price_mc_american_basket_ad, price_mc_american_basket_with_policy,
+    price_mc_pagoda_option,
 };
 use ql_vol::black_scholes_price;
 
@@ -88,6 +89,28 @@ fn pagoda_option_matches_cpp_quantlib_cached_value_and_normalized_bounds() {
         res_philox.price,
         res_sobol.price
     );
+}
+
+#[test]
+fn pagoda_preserves_tiny_returns_and_does_not_cap_invalid_performance() {
+    let mut spec = PagodaOptionSpec::normalized(
+        vec![100.],
+        vec![0.],
+        vec![-1e-16],
+        0.,
+        vec![vec![1.]],
+        vec![1.],
+        vec![1e16],
+        10.,
+        0.,
+        2,
+        1,
+    );
+    assert_eq!(price_mc_pagoda_option(&spec).unwrap().price, 10.);
+    spec.divs[0] = -1000.;
+    assert!(price_mc_pagoda_option(&spec).is_err());
+    spec.weights = Some(vec![0.]);
+    assert_eq!(price_mc_pagoda_option(&spec).unwrap().price, 0.);
 }
 
 #[test]
@@ -596,6 +619,60 @@ fn single_asset_ad<T: Real>(spec: &McAmericanBasketSpec) -> McAmericanBasketAdSp
         valuation_seed: spec.seed.wrapping_add(1_000_003),
         qmc_skip_paths: 0,
     }
+}
+
+#[test]
+fn basket_payoffs_and_greeks_survive_overflow_before_the_intrinsic_floor() {
+    let mut spec = McAmericanBasketSpec {
+        spots: vec![1e308; 2],
+        vols: vec![0.; 2],
+        divs: vec![0.; 2],
+        rate: 0.,
+        expiry: 1.,
+        correlation: vec![vec![1., 0.], vec![0., 1.]],
+        payoff_kind: BasketPayoffKind::Weighted(vec![2., -2.]),
+        n_calibration_paths: 2,
+        n_valuation_paths: 2,
+        ..deep_itm_put()
+    };
+    let put = price_mc_american_basket(&spec).unwrap();
+    assert_eq!(put.price, spec.strike);
+    assert_eq!(put.deltas, [-2., 2.]);
+    spec.payoff_kind = BasketPayoffKind::Weighted(vec![2., 2.]);
+    assert!(price_mc_american_basket(&spec).is_err());
+
+    spec.payoff_kind = BasketPayoffKind::EqualWeight;
+    spec.is_call = true;
+    spec.strike = 1e307;
+    let call = price_mc_american_basket(&spec).unwrap();
+    assert_eq!(call.price, 1e308 - spec.strike);
+    assert_eq!(call.deltas, [0.5; 2]);
+}
+
+#[test]
+fn frozen_basket_uses_graded_lexicographic_order_and_total_degree() {
+    let mut expected = Vec::new();
+    for degree in 0..=5 {
+        for i in 0..=degree {
+            for j in 0..=degree - i {
+                expected.push(vec![i, j, degree - i - j]);
+            }
+        }
+    }
+    assert_eq!(enumerate_multi_indices(3, 5), expected);
+    let spec = McAmericanBasketSpec {
+        spots: vec![10.; 2],
+        vols: vec![0.; 2],
+        divs: vec![0.; 2],
+        correlation: vec![vec![1., 0.], vec![0., 1.]],
+        basis_degree: 1,
+        n_calibration_paths: 2,
+        n_valuation_paths: 2,
+        ..deep_itm_put()
+    };
+    let mut policy = calibrate_mc_american_basket_policy(&spec).unwrap();
+    policy.multi_indices[0] = vec![1, 1];
+    assert!(price_mc_american_basket_with_policy(&spec, &policy).is_err());
 }
 
 #[test]

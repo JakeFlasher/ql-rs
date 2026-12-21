@@ -298,6 +298,169 @@ fn multi_currency_ssa_parity_vs_evaluate_compiled_dsl_path_and_sensitivities() {
 }
 
 #[test]
+fn repricing_requires_compatible_fx_bindings() {
+    let prog = parse_script_dsl("event 1 { pay_ccy(100, 1, 1); }").unwrap();
+    let spot = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0.05, 0.01], &[1., 1.2]).unwrap();
+    let pathwise = spot.clone().with_pathwise_fx(1).unwrap();
+    let direct = pathwise
+        .clone()
+        .with_pathwise_fx_discounting(PathwiseFxDiscounting::ForeignCurveDirect);
+    for (original, changed) in [(&spot, &pathwise), (&pathwise, &spot), (&pathwise, &direct)] {
+        let script =
+            lower_to_compiled_multi_currency(&prog, &ScriptLoweringConfig::default(), original)
+                .unwrap();
+        assert!(
+            script
+                .assemble_path_inputs_with_env(&[100.], changed, None)
+                .is_err()
+        );
+        assert!(
+            script
+                .assemble_soa_inputs_with_env(&[&[100.; 9]], changed, None)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn omitted_unit_fx_requires_recompilation_if_the_binding_changes() {
+    let prog = parse_script_dsl("event 1 { pay(100, 1); }").unwrap();
+    let base = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0.], &[1.]).unwrap();
+    let changed = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0.], &[1.5]).unwrap();
+    let compile = |env| {
+        lower_to_compiled_multi_currency(&prog, &ScriptLoweringConfig::default(), env).unwrap()
+    };
+    let script = compile(&base);
+    assert_eq!(script.eval_multi_ccy_path(&[100.], None).unwrap(), 100.);
+    assert_eq!(
+        compile(&changed)
+            .eval_multi_ccy_path(&[100.], None)
+            .unwrap(),
+        150.
+    );
+    for env in [changed, base.with_pathwise_fx(0).unwrap()] {
+        assert!(
+            script
+                .assemble_path_inputs_with_env(&[100.], &env, None)
+                .is_err()
+        );
+        assert!(
+            script
+                .assemble_soa_inputs_with_env(&[&[100.; 9]], &env, None)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn structured_aad_rejects_unrepresentable_rate_and_fx_totals() {
+    let env = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0., 0.], &[1., 0.1])
+        .unwrap()
+        .with_pathwise_fx(1)
+        .unwrap();
+    for source in [
+        "event 2 { pay(spot(0), 2); }",
+        "event 1 { pay_ccy(spot(0), 1, 1); } event 2 { pay_ccy(spot(0), 1, 2); }",
+    ] {
+        let prog = parse_script_dsl(source).unwrap();
+        let script =
+            lower_to_compiled_multi_currency(&prog, &ScriptLoweringConfig::default(), &env)
+                .unwrap();
+        let path = vec![1e308; script.num_spot_slots()];
+        assert!(script.eval_multi_ccy_path(&path, None).unwrap().is_finite());
+        assert!(script.eval_multi_ccy_path_aad(&path, None).is_err());
+        let slices = vec![&[1e308; 9][..]; path.len()];
+        assert!(script.eval_multi_ccy_soa_aad(&slices, None).is_err());
+    }
+}
+
+#[test]
+fn finite_path_and_gradient_means_survive_overflowing_sums() {
+    let prog = parse_script_dsl("event 1 { pay(spot(0), 1); }").unwrap();
+    let env = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0.], &[1.]).unwrap();
+    let script =
+        lower_to_compiled_multi_currency(&prog, &ScriptLoweringConfig::default(), &env).unwrap();
+    for n in [2, 8, 17] {
+        let spots = vec![1e308; n];
+        let result = script.eval_multi_ccy_soa_aad(&[&spots], None).unwrap();
+        assert_eq!(result.mean_pv, 1e308);
+        let dfs = vec![1.; n];
+        let raw = script.eval_f64x8_aad_mean(&[&spots, &dfs]).unwrap();
+        assert_eq!(raw.mean_pv, 1e308);
+        assert_eq!(raw.mean_slot_grads, [1., 1e308]);
+    }
+    let signed = [1e308, 1e308, -1e308, -1e308, 1e-200];
+    let result = script.eval_multi_ccy_soa_aad(&[&signed], None).unwrap();
+    assert_eq!(result.mean_pv, signed[4] / 5.);
+}
+
+#[test]
+fn finite_rate_gradient_survives_an_overflowing_discount_derivative() {
+    let prog = parse_script_dsl("event 2 { pay(spot(0), 2); }").unwrap();
+    let env = MultiCurrencyLoweringEnv::from_curves_and_static_fx(
+        vec![CurrencyDiscountCurve::LogLinearDfs {
+            times: vec![2.],
+            dfs: vec![1e308],
+        }],
+        &[1.],
+    )
+    .unwrap();
+    let script =
+        lower_to_compiled_multi_currency(&prog, &ScriptLoweringConfig::default(), &env).unwrap();
+    let path = script.eval_multi_ccy_path_aad(&[1e-308], None).unwrap();
+    assert_eq!(path.zero_rate_grads[0], -2. * path.pv);
+    let batch = script
+        .eval_multi_ccy_soa_aad(&[&[1e-308; 9]], None)
+        .unwrap();
+    assert_eq!(batch.zero_rate_grads[0], [path.zero_rate_grads[0]; 9]);
+}
+
+#[test]
+fn amc_means_and_adjoint_totals_must_be_finite() {
+    let prog = parse_script_dsl("event 1 { pay(spot(0), 1); }").unwrap();
+    let script = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap();
+    let mode = AmcAadMode::FrozenPolicyDanskin;
+    let large = [1e308; 2];
+    let slots = [&[2.; 2][..]];
+    let basis = [1.; 2];
+    let totals =
+        script.eval_amc_lsmc_aad_with_adjoints(&slots, &[0.; 2], &basis, 1, 1., &large, mode);
+    assert!(matches!(totals, Err(ScriptingCompileError::NonFinite(_))));
+    let step = script
+        .eval_amc_lsmc_aad(&slots, &large, &basis, 1, 1., mode)
+        .unwrap();
+    assert_eq!(step.mean_value, large[0]);
+    let first = [&large[..]];
+    let dates = [&first, &slots].map(|slot_slices| BermudanExerciseSlice {
+        script: &script,
+        slot_slices,
+        basis_phi: &basis,
+        n_basis: 1,
+    });
+    let book = eval_bermudan_lsmc_aad(&dates, 1., 0., mode).unwrap();
+    assert_eq!(book.mean_value, large[0]);
+}
+
+#[test]
+fn malformed_currency_slots_return_errors_before_unpacking_adjoints() {
+    let prog = parse_script_dsl("event 1 { pay_ccy(100, 1, 1); }").unwrap();
+    let env = MultiCurrencyLoweringEnv::from_flat_rates_and_fx(&[0.05, 0.01], &[1., 1.2]).unwrap();
+    let script =
+        lower_to_compiled_multi_currency(&prog, &ScriptLoweringConfig::default(), &env).unwrap();
+    for mutate in [
+        |l: &mut MultiCurrencySlotLayout| l.df_slots[0].currency_index = 2,
+        |l: &mut MultiCurrencySlotLayout| l.fx_slots[0].slot = 0,
+        |l: &mut MultiCurrencySlotLayout| l.fx_slot_offset = usize::MAX,
+        |l: &mut MultiCurrencySlotLayout| l.spot_slot_count = usize::MAX,
+    ] {
+        let mut bad = script.clone();
+        mutate(bad.multi_currency.as_mut().unwrap());
+        assert!(bad.eval_multi_ccy_path_aad(&[100.], None).is_err());
+        assert!(bad.eval_multi_ccy_soa_aad(&[&[100.; 9]], None).is_err());
+    }
+}
+
+#[test]
 fn eval_f64x8_aad_matches_scalar_eval_soa_aad_across_all_tail_sizes() {
     let prog = multi_ccy_test_program();
     let hw = 20.0;

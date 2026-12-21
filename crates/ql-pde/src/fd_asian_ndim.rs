@@ -11,7 +11,7 @@
 use crate::fd_asian_vecer::AsianStrikeType;
 use crate::fd_barriers::{
     FdBsProcessSpec, MonotoneCubicSpline, apply_dividend, coalesce_dividends, dividend_at,
-    dividend_steps, effective_damping, event_time, fill_bs_operator_for_step, uniform_grid_1d,
+    dividend_steps, effective_damping, fill_bs_operator_for_step, uniform_grid_1d,
 };
 use crate::fd_models_ext::{
     Fd1dScheme, FdExerciseStyle, FdValuation, build_aligned_time_steps, lagrange_2d_x_jet,
@@ -130,7 +130,7 @@ impl FdBlackScholesAsianEngine {
                     "Asian fixing time outside [0, expiry]",
                 ));
             }
-            sorted_fixings.push(tk.clamp(0.0, spec.expiry));
+            sorted_fixings.push(if tk <= 0. { 0. } else { tk.min(spec.expiry) });
         }
         sorted_fixings.sort_by(f64::total_cmp);
 
@@ -149,7 +149,7 @@ impl FdBlackScholesAsianEngine {
         let mut running_count = spec.past_fixings;
         for tk in sorted_fixings {
             if let Some(last) = fixing_groups.last_mut()
-                && (tk - last.0).abs() <= time_tol
+                && tk == last.0
             {
                 last.1 += 1;
                 running_count += 1;
@@ -160,7 +160,7 @@ impl FdBlackScholesAsianEngine {
             fixing_groups.push((tk, 1, running_count));
         }
 
-        let mut merged_divs = coalesce_dividends(&spec.cash_dividends, spec.expiry)?;
+        let merged_divs = coalesce_dividends(&spec.cash_dividends, spec.expiry)?;
         if spec.expiry == 0.0 {
             let ex_spot = merged_divs
                 .iter()
@@ -169,12 +169,7 @@ impl FdBlackScholesAsianEngine {
             let a_final =
                 (spec.running_accumulator + n_now as f64 * ex_spot) / total_fixings as f64;
             let mut p = eval_asian_payoff(ex_spot, a_final, spec.strike_type, spec.option_type);
-            let ex_0 = match &spec.exercise {
-                FdExerciseStyle::European => false,
-                FdExerciseStyle::American => true,
-                FdExerciseStyle::Bermudan(ds) => ds.iter().any(|&d| d.abs() <= time_tol),
-            };
-            if ex_0 && spec.past_fixings > 0 {
+            if spec.exercise.is_active(0.) && spec.past_fixings > 0 {
                 let avg_pre = spec.running_accumulator / spec.past_fixings as f64;
                 p = p.max(eval_asian_payoff(
                     spec.spot,
@@ -305,24 +300,13 @@ impl FdBlackScholesAsianEngine {
 
         let mut mandatory = spec.process.curve_knots.clone();
         mandatory.extend(fixing_groups.iter().map(|&(t, _, _)| t));
-        if let FdExerciseStyle::Bermudan(ds) = &spec.exercise {
-            mandatory.extend_from_slice(ds);
-        }
+        mandatory.extend_from_slice(spec.exercise.bermudan_dates());
         let damp = effective_damping(self.scheme, self.damping_steps);
-        let steps = dividend_steps(spec.expiry, self.nt, damp, mandatory, &mut merged_divs);
-        for (t, _, _) in &mut fixing_groups {
-            *t = event_time(*t, spec.expiry, &steps);
-        }
-
-        let is_ex_active = |t: f64| match &spec.exercise {
-            FdExerciseStyle::European => false,
-            FdExerciseStyle::American => true,
-            FdExerciseStyle::Bermudan(ds) => ds.iter().any(|&d| (d - t).abs() <= time_tol),
-        };
+        let steps = dividend_steps(spec.expiry, self.nt, damp, mandatory, &merged_divs);
         let first = fixing_groups.first().map(|f| f.0);
         let has_prior_fixing = |t| spec.past_fixings > 0 || first.is_some_and(|tk| tk < t);
         let apply_jumps_and_pre_exercise = |t: f64, state: &mut [f64]| {
-            let can_pre_ex = has_prior_fixing(t) && is_ex_active(t);
+            let can_pre_ex = has_prior_fixing(t) && spec.exercise.is_active(t);
             // Backward order for coincident events: undo the ex-dividend fixing first.
             if let Ok(k) = fixing_groups.binary_search_by(|&(tk, _, _)| tk.total_cmp(&t)) {
                 let (_, n_times, i_t) = fixing_groups[k];
@@ -426,7 +410,9 @@ impl FdBlackScholesAsianEngine {
             }
 
             // Early exercise at t_to^+ (including any fixing occurring at t_to):
-            if is_ex_active(t_to) && (spec.past_fixings > 0 || first.is_some_and(|tk| tk <= t_to)) {
+            if spec.exercise.is_active(t_to)
+                && (spec.past_fixings > 0 || first.is_some_and(|tk| tk <= t_to))
+            {
                 for k in 0..u.len() {
                     u[k] = u[k].max(intrinsic[k]);
                 }
@@ -445,7 +431,7 @@ impl FdBlackScholesAsianEngine {
         let y0 = avg_init.ln().clamp(ag.nodes[0], ag.nodes[na - 1]);
         let (mut price, dx, dxx) = lagrange_2d_x_jet(&xg.nodes, &ag.nodes, &u, x0, y0);
         let mut prev_price = interp_quadratic_2d(&xg.nodes, &ag.nodes, &prev_u, x0, y0);
-        if is_ex_active(0.0) && spec.past_fixings > 0 {
+        if spec.exercise.is_active(0.0) && spec.past_fixings > 0 {
             let ex0 = eval_asian_payoff(spec.spot, avg_init, spec.strike_type, spec.option_type);
             price = price.max(ex0);
             prev_price = prev_price.max(ex0);
@@ -957,12 +943,12 @@ impl FdNdimBlackScholesVanillaEngine {
             ops.push(Some(op));
         }
 
-        let mandatory: &[f64] = match &spec.exercise {
-            FdExerciseStyle::Bermudan(ds) => ds.as_slice(),
-            _ => &[],
-        };
-        let steps = build_aligned_time_steps(spec.expiry, self.nt, mandatory, self.damping_steps);
-        let time_tol = 1e-10 * spec.expiry.max(1.0);
+        let steps = build_aligned_time_steps(
+            spec.expiry,
+            self.nt,
+            spec.exercise.bermudan_dates(),
+            self.damping_steps,
+        );
 
         let max_axis_n = grid_dims.iter().copied().max().unwrap_or(1);
 
@@ -1135,19 +1121,10 @@ impl FdNdimBlackScholesVanillaEngine {
                     }
                 }
 
-                if !is_european {
-                    let ex_active = match &spec.exercise {
-                        FdExerciseStyle::European => false,
-                        FdExerciseStyle::American => true,
-                        FdExerciseStyle::Bermudan(ds) => {
-                            ds.iter().any(|&dt| (dt - t_to).abs() <= time_tol)
-                        }
-                    };
-                    if ex_active {
-                        eval_payoff_grid(log_s_base, t_to, &mut obs_buf);
-                        for k in 0..total_size {
-                            u[k] = u[k].max(obs_buf[k]);
-                        }
+                if spec.exercise.is_active(t_to) {
+                    eval_payoff_grid(log_s_base, t_to, &mut obs_buf);
+                    for k in 0..total_size {
+                        u[k] = u[k].max(obs_buf[k]);
                     }
                 }
             }

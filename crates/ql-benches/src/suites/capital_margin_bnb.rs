@@ -1,8 +1,6 @@
 //! Suite 164: cross-currency SA-CCR capital and certified interval BnB.
 
-use crate::harness::{
-    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, run_comparison_ordered,
-};
+use crate::harness::{BenchConfig, ComparisonRow, def_ordered_forwarders, run_comparison_ordered};
 use ql_portfolio::{
     CapitalCertifiedIntervalV15, CapitalMarginBnbSpecV15, CapitalMarginDecisionV15,
     PreparedCapitalMarginGridV15, XcyCurrencyV15, cross_currency_forward_v15,
@@ -194,12 +192,19 @@ fn spec_for(rank: usize) -> SaCcrCapitalV15Spec<f64> {
     }
 }
 
+pub(crate) fn decision_count(scale: usize) -> Option<usize> {
+    let count = scale.max(1).checked_mul(96)?;
+    std::alloc::Layout::array::<CapitalMarginDecisionV15>(count).ok()?;
+    std::alloc::Layout::array::<SaCcrCapitalV15Spec<f64>>(count).ok()?;
+    Some(count)
+}
+
 fn fixture(scale: usize) -> Fixture {
     let parity_forward =
         cross_currency_forward_v15(7.2, 0.97, 0.98, 0.001, 1.0).expect("Suite 164 parity fixture");
     assert!(parity_forward.is_finite() && parity_forward > 0.0);
 
-    let count = 96usize.saturating_mul(scale.max(1));
+    let count = decision_count(scale).expect("capital grid size out of range");
     let target = count / 2;
     let mut decisions = Vec::with_capacity(count);
     let mut capital_specs = Vec::with_capacity(count);
@@ -244,16 +249,13 @@ def_ordered_forwarders! {
 }
 
 pub fn benchmark_capital_margin_bnb_v15_ordered(scale: usize, reversed: bool) -> ComparisonRow {
-    let fixture = fixture(scale.max(1));
-    assert_eq!(
-        fixture.problem.capital_specs.len(),
-        fixture.problem.decisions.len()
-    );
-    let cfg = BenchConfig {
-        warmup_iters: configured_counts(2, 7).0,
-        samples: configured_counts(2, 7).1,
-        iters_per_sample: 1,
-    };
+    let id = "164_xcy_curve_quote_sa_ccr_capital_bnb_v15";
+    let desc = "Prepared CNY/CNH/HKD/USD SA-CCR/BA-CVA and market-capital proxies with outward-rounded interval BnB";
+    let cfg = BenchConfig::one_per_sample(2, 7);
+    if cfg.samples == 0 {
+        return super::ccb_suite::empty_grid_row(id, desc, 0.0);
+    }
+    let fixture = fixture(scale);
     let exhaustive_check =
         solve_capital_margin_exhaustive_prepared_v15(&fixture.problem, &fixture.prepared)
             .expect("Suite 164 exhaustive fixture");
@@ -298,15 +300,7 @@ pub fn benchmark_capital_margin_bnb_v15_ordered(scale: usize, reversed: bool) ->
         std::hint::black_box(&report);
         report.objective_total.unwrap_or(f64::NAN)
     };
-    let mut row = run_comparison_ordered(
-        "164_xcy_curve_quote_sa_ccr_capital_bnb_v15",
-        "Prepared CNY/CNH/HKD/USD SA-CCR/BA-CVA and market-capital proxies with outward-rounded interval BnB",
-        cfg,
-        0.0,
-        reversed,
-        baseline,
-        optimized,
-    );
+    let mut row = run_comparison_ordered(id, desc, cfg, 0.0, reversed, baseline, optimized);
     row.category = "8".into();
     row
 }

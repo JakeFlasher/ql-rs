@@ -6,13 +6,12 @@
 //!
 //! Extends [`crate::extended_parity_suite_registry`] from 15 to 20 suites (210-suite registry untouched).
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::sync::Arc;
 
 use crate::harness::{
-    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, patch_row_parity,
+    BenchConfig, ComparisonRow, def_ordered_forwarders, max_abs_diff, patch_row_parity,
     run_comparison_ordered, zero_sample_row,
 };
 use ql_ad::{ArenaTape, Dual, Real, TapeScope, TapeVar, try_ift_lift_1d};
@@ -107,7 +106,7 @@ fn max_rel_diff(sota: &[f64], base: &[f64], lim: f64, tag: &str) -> f64 {
     md
 }
 
-fn bench_pair<B: Default, S: Default>(
+fn bench_pair<B, S>(
     id: &'static str,
     desc: &'static str,
     tol: f64,
@@ -115,33 +114,29 @@ fn bench_pair<B: Default, S: Default>(
     base: impl Fn() -> (B, f64),
     sota: impl Fn() -> (S, f64),
 ) -> Option<(ComparisonRow, B, S)> {
-    let (warmup_iters, samples) = configured_counts(1, 5);
-    if samples == 0 {
+    let cfg = BenchConfig::one_per_sample(1, 5);
+    if cfg.samples == 0 {
         return None;
     }
-    let (lb, ls) = (RefCell::new(B::default()), RefCell::new(S::default()));
+    let (mut lb, mut ls) = (None, None);
     let row = run_comparison_ordered(
         id,
         desc,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: 1,
-        },
+        cfg,
         tol,
         rev,
         || {
             let (t, s) = base();
-            *lb.borrow_mut() = t;
+            lb = Some(t);
             s
         },
         || {
             let (t, s) = sota();
-            *ls.borrow_mut() = t;
+            ls = Some(t);
             s
         },
     );
-    Some((row, lb.into_inner(), ls.into_inner()))
+    Some((row, lb?, ls?))
 }
 
 struct PhiloxStream(PhiloxRng, u64, [f64; 4], usize);
@@ -1195,11 +1190,9 @@ pub fn benchmark_option_stripper_apo_surface_and_basis_curve_parity_ordered(
     assert!((lft.d[0] - 1.0 / vg).abs() < 1e-12);
 
     let mut max_diff = max_rel_diff(&sota.1, &base.1, 1e-6, "Suite 3 sens");
-    assert_eq!(sota.0.len(), base.0.len(), "stripped volatility count");
-    for (&sv, &bv) in sota.0.iter().zip(&base.0) {
-        assert!((sv - bv).abs() < 1e-11);
-        max_diff = max_diff.max((sv - bv).abs());
-    }
+    let vol_error = max_abs_diff("stripped volatility", &sota.0, &base.0);
+    assert!(vol_error < 1e-11);
+    max_diff = max_diff.max(vol_error);
     let acr = (sota.2[0] - base.2[0]).abs() / fx.forwards[2];
     let apr = (sota.2[1] - base.2[1]).abs() / fx.forwards[2];
     assert!(acr < tol && apr < tol && (sota.2[2] - base.2[2]).abs() < 1e-12);
@@ -1549,16 +1542,13 @@ pub fn benchmark_mtm_reset_xccy_kiko_and_vol_weight_parity_ordered(
         return zero_sample_row(id, desc, tol);
     };
 
-    let mut max_diff = (sota.0 - base.0).abs();
-    assert!(max_diff < 1e-12 && (sota.2 - base.2).abs() < 1e-14);
-    for (&sv, &bv) in sota.1.iter().zip(&base.1) {
-        assert!((sv - bv).abs() < 1e-7);
-        max_diff = max_diff.max((sv - bv).abs());
-    }
-    for (&sv, &bv) in sota.3.iter().zip(&base.3) {
-        assert!((sv - bv).abs() < 1e-8);
-        max_diff = max_diff.max((sv - bv).abs());
-    }
+    let base_error = (sota.0 - base.0).abs();
+    let vol_error = (sota.2 - base.2).abs();
+    assert!(base_error < 1e-12 && vol_error < 1e-14);
+    let curve_error = max_abs_diff(id, &sota.1, &base.1);
+    let risk_error = max_abs_diff(id, &sota.3, &base.3);
+    assert!(curve_error < 1e-7 && risk_error < 1e-8);
+    let mut max_diff = base_error.max(vol_error).max(curve_error).max(risk_error);
     for i in 0..3 {
         let d = (sota.4[i] - base.4[i]).abs();
         assert!(d < tol, "Suite 4 KIKO[{i}] diff={d:.3e} >= {tol:.3e}");

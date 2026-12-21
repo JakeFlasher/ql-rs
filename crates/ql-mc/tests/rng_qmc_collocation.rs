@@ -590,6 +590,109 @@ fn mt19937_xoshiro256_and_ziggurat_match_cpp_quantlib_bit_for_bit() {
 }
 
 #[test]
+fn rounding_the_top_uniform_bin_keeps_normal_draws_in_the_upper_tail() {
+    let rng = || Xoshiro256StarStarRng::from_state(0, 0x4fc7_1c71_c71c_71c7, 0, 0).unwrap();
+    assert_eq!(rng().next_u64(), u64::MAX);
+    assert_eq!(rng().next_f64(), 1.0_f64.next_down());
+    assert!(rng().next_normal() > 8.);
+
+    // The base-2 radical inverse is 1 - 2^-54, which rounds to 1.
+    let mut halton = HaltonSequence::new(1);
+    halton.seek((1_u64 << 54) - 2);
+    let mut draw = [0.];
+    halton.try_next_normal_point(&mut draw).unwrap();
+    assert!(draw[0].is_finite() && draw[0] > 8.);
+    for (shift, expected) in [
+        (0.5_f64.next_down(), 1.0_f64.next_down()),
+        (0.5, 0.),
+        (0.5_f64.next_up(), f64::EPSILON / 2.),
+    ] {
+        let mut shifted = HaltonSequence::try_with_shifts(1, vec![0], vec![shift]).unwrap();
+        shifted.try_next_point(&mut draw).unwrap();
+        assert_eq!(draw, [expected]);
+    }
+    // Both the inverse itself and its shifted sum may round onto the wrap.
+    let gap = f64::EPSILON / 4.;
+    for (shift, expected) in [
+        (gap / 2., 1.0_f64.next_down()),
+        (gap, 0.),
+        (1.0_f64.next_down(), 1. - f64::EPSILON),
+    ] {
+        let shifted = HaltonSequence::try_with_shifts(1, vec![0], vec![shift]).unwrap();
+        shifted.point_at((1 << 54) - 1, &mut draw).unwrap();
+        assert_eq!(draw, [expected]);
+    }
+}
+
+#[test]
+fn qmc_constructors_reject_unrepresentable_dimensions() {
+    assert_eq!(
+        StochasticCollocationInvCdf::try_new(inv_norm_cdf_f64, usize::MAX),
+        Err(QmcError::InvalidDimension)
+    );
+    assert_eq!(
+        HaltonSequence::try_new(usize::MAX),
+        Err(QmcError::InvalidDimension)
+    );
+    assert_eq!(
+        FaureSequence::try_new(usize::MAX),
+        Err(QmcError::InvalidDimension)
+    );
+}
+
+#[test]
+fn collocation_checks_both_supplied_tails() {
+    for (hi, lo) in [(0.9, f64::NAN), (0.9, 0.), (0.9, 0.5), (1., 0.1)] {
+        assert_eq!(
+            StochasticCollocationInvCdf::try_with_tail_bounds(
+                inv_norm_cdf_f64,
+                5,
+                Some(hi),
+                Some(lo)
+            ),
+            Err(QmcError::InvalidState)
+        );
+    }
+    let fit =
+        |low| StochasticCollocationInvCdf::try_with_tail_bounds(|u| u, 5, Some(0.9), low).unwrap();
+    assert_eq!(fit(Some(1e-20)), fit(None));
+    assert_eq!(fit(None).values()[4], 0.9);
+}
+
+#[test]
+fn collocation_keeps_representable_lower_tail_probabilities() {
+    for low in [1e-20, 1e-200, f64::from_bits(1)] {
+        let sc =
+            StochasticCollocationInvCdf::try_with_tail_bounds(|u| u, 5, None, Some(low)).unwrap();
+        assert_eq!(sc.values()[0], low);
+        assert!(sc.values().iter().all(|&u| u > 0. && u < 1.));
+        let second = norm_cdf(sc.nodes()[1] / sc.sigma());
+        assert_eq!(sc.values()[1], second);
+    }
+}
+
+#[test]
+fn normal_collocation_preserves_identity_and_its_jets_near_nodes() {
+    let sc = StochasticCollocationInvCdf::new(inv_norm_cdf_f64, 5);
+    for &node in sc.nodes() {
+        for dx in [
+            0.,
+            f64::EPSILON,
+            20. * f64::EPSILON,
+            -64. * f64::EPSILON,
+            1e-10,
+        ] {
+            let z = node + dx * node.abs().max(1.);
+            let y = sc.eval_ad(Dual2::<1>::variable(z, 0));
+            assert!((sc.value(z) - z).abs() < 1e-12);
+            assert!((sc.derivative(z) - 1.).abs() < 1e-12);
+            assert!((y.d1[0] - 1.).abs() < 1e-12);
+            assert!(y.d2[0][0].abs() < 1e-11);
+        }
+    }
+}
+
+#[test]
 fn stochastic_collocation_invcdf_matches_cpp_quantlib_and_moments() {
     let inv_lognormal = |u: f64| (0.5 * inv_norm_cdf_f64(u)).exp();
 

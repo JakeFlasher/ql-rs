@@ -168,6 +168,7 @@ fn compiled_layout_mismatches_return_errors_across_evaluators() {
         parse_script_dsl("event 1 { pay(spot(1), 1); } event 2 { pay(spot(), 2); }").unwrap();
     let mut ssa = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap();
     let mut fuzzy = compile_dsl_fuzzy(&prog, 0., HistoricalFixings::default()).unwrap();
+    assert_eq!(prog.validate_fuzzy(0., &fuzzy.historical).unwrap(), (2, 1));
     let slices: [&[f64]; 2] = [&[1.; 8], &[2.; 8]];
     for assets in [1, usize::MAX] {
         ssa.num_assets = assets;
@@ -1164,6 +1165,28 @@ fn tape_scope_rollback_on_err_restores_clean_arena_tape() {
             assert!((hess[i][j] - expected.d2[i][j]).abs() < 1e-13);
         }
     }
+}
+
+#[test]
+fn rounded_barrier_selects_the_same_cashflow_in_scalar_simd_and_tail_lanes() {
+    // At 0.2804 the Hermite value rounds one ULP above the hard threshold.
+    let prog = parse_script_dsl(
+        "event 1 {
+            if (barrier(spot(), 0, 1) > 0.7494211219150146) { pay(spot(), 1); }
+            else { pay(10, 1); }
+        }",
+    )
+    .unwrap();
+    let script = lower_to_compiled_multi_asset(&prog, &ScriptLoweringConfig::default()).unwrap();
+    let x = 0.2804;
+    let batch = &[&[x; 9][..]];
+    assert_eq!(script.eval_path_generic(&[x]).unwrap(), x);
+    assert_eq!(script.eval_path(&[x]).unwrap(), x);
+    assert_eq!(script.eval_path_aad(&[x]).unwrap(), (x, vec![1.]));
+    assert_eq!(script.eval_f64x8(batch).unwrap(), [x; 9]);
+    let expected = (vec![x; 9], vec![vec![1.; 9]]);
+    assert_eq!(script.eval_soa_aad(batch).unwrap(), expected);
+    assert_eq!(script.eval_f64x8_aad(batch).unwrap(), expected);
 }
 
 #[test]

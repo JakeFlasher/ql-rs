@@ -18,6 +18,44 @@ pub struct ConvertibleBondSpec<T: Real> {
     pub call_price: Option<T>,
     pub put_price: Option<T>,
 }
+
+fn check_bond<T: Real>(s: &ConvertibleBondSpec<T>) -> Result<(), ConvertibleBondError> {
+    if !s.maturity.all_lanes_finite()
+        || s.coupon_times.iter().any(|t| !t.all_lanes_finite())
+        || !s.spot.all_lanes_finite()
+        || s.spot.val() <= 0.0
+        || [s.rate, s.div_yield].iter().any(|x| !x.all_lanes_finite())
+        || [
+            s.face_value,
+            s.conversion_ratio,
+            s.coupon_rate,
+            s.credit_spread,
+            s.vol,
+        ]
+        .into_iter()
+        .chain(s.call_price)
+        .chain(s.put_price)
+        .any(|x| !x.all_lanes_finite() || x.val() < 0.0)
+    {
+        return Err(ConvertibleBondError::InvalidInput(
+            "invalid financial terms",
+        ));
+    }
+    check_coupon_times(s.coupon_times.iter().map(|t| t.val()), s.maturity.val())
+}
+
+pub(super) fn check_live_bond<T: Real>(
+    s: &ConvertibleBondSpec<T>,
+) -> Result<(), ConvertibleBondError> {
+    check_bond(s)?;
+    if s.maturity.val() == 0. || s.face_value.val() == 0. || s.conversion_ratio.val() == 0. {
+        return Err(ConvertibleBondError::InvalidInput(
+            "positive maturity, principal and conversion ratio required",
+        ));
+    }
+    Ok(())
+}
+
 /// TF lattice with clean call/put strikes; conversion forfeits the current coupon.
 /// Refines inadmissible CRR grids; panics if more than 4096 steps are required.
 pub fn price_convertible_bond_tf<T: Real>(s: &ConvertibleBondSpec<T>, steps: usize) -> (T, T) {
@@ -29,31 +67,9 @@ pub fn try_price_convertible_bond_tf<T: Real>(
     steps: usize,
 ) -> Result<(T, T), ConvertibleBondError> {
     ql_ad::TapeScope::rollback_on_err(|| {
-        if !s.maturity.all_lanes_finite() || s.coupon_times.iter().any(|t| !t.all_lanes_finite()) {
-            return Err(ConvertibleBondError::InvalidInput(
-                "non-finite maturity or coupon times",
-            ));
-        }
-        check_coupon_times(s.coupon_times.iter().map(|t| t.val()), s.maturity.val())?;
-        if !s.spot.all_lanes_finite()
-            || s.spot.val() <= 0.0
-            || [s.rate, s.div_yield].iter().any(|x| !x.all_lanes_finite())
-            || [
-                s.face_value,
-                s.conversion_ratio,
-                s.coupon_rate,
-                s.credit_spread,
-                s.vol,
-            ]
-            .into_iter()
-            .chain(s.call_price)
-            .chain(s.put_price)
-            .any(|x| !x.all_lanes_finite() || x.val() < 0.0)
-            || (s.maturity.val() > 0.0 && !(1..=4096).contains(&steps))
-        {
-            return Err(ConvertibleBondError::InvalidInput(
-                "TF financial inputs or step count",
-            ));
+        check_bond(s)?;
+        if s.maturity.val() > 0.0 && !(1..=4096).contains(&steps) {
+            return Err(ConvertibleBondError::InvalidInput("TF step count"));
         }
         if s.maturity.val() == 0.0 {
             let [value, cash] = tf_redemption(s.conversion_ratio * s.spot, s.face_value);
@@ -710,12 +726,20 @@ pub(super) fn crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {
 }
 
 pub(crate) fn validated_crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) {
+    try_crr_step(carry, vol, dt).expect("invalid CRR grid")
+}
+
+fn try_crr_step<T: Real>(carry: T, vol: T, dt: T) -> Result<(T, T, T), ConvertibleBondError> {
     let (up, down, p) = crr_step(carry, vol, dt);
-    assert!(
-        p.val().is_finite() && (0.0..=1.0).contains(&p.val()),
-        "CRR probability outside [0, 1]; refine the time grid"
-    );
-    (up, down, p)
+    if ![up, down, p].iter().all(Real::all_lanes_finite) || up.val() <= 0. || down.val() <= 0. {
+        return Err(ConvertibleBondError::NonFiniteValue);
+    }
+    if !(0.0..=1.0).contains(&p.val()) {
+        return Err(ConvertibleBondError::InvalidInput(
+            "CRR probability outside [0, 1], refine the time grid",
+        ));
+    }
+    Ok((up, down, p))
 }
 
 pub(crate) fn tf_step_discounts<T: Real>(rate: T, spread: T, dt: T) -> (T, T) {
@@ -834,45 +858,35 @@ pub struct NoticePeriodConvertibleReport<T: Real = f64> {
     pub early_conversion_premium: T,
 }
 
-pub(super) fn validate_notice_spec<T: Real>(spec: &NoticePeriodConvertibleSpec<T>) {
+fn check_notice_spec<T: Real>(
+    spec: &NoticePeriodConvertibleSpec<T>,
+) -> Result<(), ConvertibleBondError> {
     let b = &spec.bond;
-    assert_positive(
-        [
-            b.spot,
-            b.face_value,
-            b.maturity,
-            b.conversion_ratio,
-            spec.soft_call_trigger_spot,
-        ],
-        "spot, principal, maturity, conversion ratio and trigger must be positive",
-    );
-    assert_finite([b.rate, b.div_yield], "rates must be finite");
-    assert_nonnegative(
-        [
-            b.credit_spread,
-            b.vol,
-            b.coupon_rate,
-            spec.notice_period,
-            spec.dividend_amount,
-        ],
-        "spread, volatility, coupon, notice period and dividend must be non-negative",
-    );
-    assert_nonnegative(
-        [b.call_price, b.put_price].into_iter().flatten(),
-        "exercise prices must be finite and non-negative",
-    );
-    validate_coupon_times(&b.coupon_times, b.maturity);
-    if let Some(time) = spec.dividend_time {
-        assert!(
-            time.val().is_finite() && time.val() > 0.0 && time.val() < b.maturity.val(),
-            "dividend date must lie inside maturity"
-        );
-    } else {
-        assert!(
-            spec.dividend_amount.val() == 0.0,
-            "dividend amount requires a date"
-        );
+    check_live_bond(b)?;
+    if !spec.soft_call_trigger_spot.all_lanes_finite()
+        || spec.soft_call_trigger_spot.val() <= 0.
+        || [spec.notice_period, spec.dividend_amount]
+            .iter()
+            .any(|x| !x.all_lanes_finite() || x.val() < 0.)
+        || match spec.dividend_time {
+            Some(t) => !t.all_lanes_finite() || t.val() <= 0. || t.val() >= b.maturity.val(),
+            None => spec.dividend_amount.val() != 0.,
+        }
+    {
+        return Err(ConvertibleBondError::InvalidInput(
+            "invalid trigger, notice period or dividend",
+        ));
     }
+    // A cap or exercise decision can mask overflow in the unexercised claim.
+    let cash = b.face_value.val() * (1. + b.coupon_rate.val() * b.maturity.val())
+        + b.call_price.unwrap_or_else(T::zero).val()
+        + b.put_price.unwrap_or_else(T::zero).val();
+    if !(cash * (b.rate.val().abs() * b.maturity.val()).exp()).is_finite()
+        || !((b.rate.val().abs() + b.credit_spread.val()) * b.maturity.val()).is_finite()
+    {
+        return Err(ConvertibleBondError::NonFiniteValue);
+    }
+    Ok(())
 }
 
 fn notice_conversion<T: Real>(spot: T, ratio: T, continuation: (T, T)) -> (T, T) {
@@ -882,47 +896,6 @@ fn notice_conversion<T: Real>(spot: T, ratio: T, continuation: (T, T)) -> (T, T)
     } else {
         continuation
     }
-}
-
-/// Roll back a dividend-free segment, retaining the TF cash component.
-fn notice_segment<T: Real>(
-    spec: &NoticePeriodConvertibleSpec<T>,
-    spot: T,
-    start: T,
-    end: T,
-    steps: usize,
-    terminal: &mut dyn FnMut(T, T) -> (T, T),
-    exercise: &mut dyn FnMut(T, T, (T, T)) -> (T, T),
-) -> (T, T) {
-    let b = &spec.bond;
-    let dt = (end - start) / steps as f64;
-    let (u, d, p) = validated_crr_step(b.rate - b.div_yield, b.vol, dt);
-    let q = T::one() - p;
-    let (rf, credit) = tf_step_discounts(b.rate, b.credit_spread, dt);
-    let coupons = notice_segment_coupons(b, start, end, steps);
-    let mut v = vec![(T::zero(), T::zero()); steps + 1];
-    for (j, value) in v.iter_mut().enumerate() {
-        let s = spot * u.powf((steps - j) as f64) * d.powf(j as f64);
-        *value = terminal(s, coupons[steps]);
-    }
-    for k in (0..steps).rev() {
-        for j in 0..=k {
-            let cash = credit * (p * v[j].1 + q * v[j + 1].1);
-            let equity = rf * (p * (v[j].0 - v[j].1) + q * (v[j + 1].0 - v[j + 1].1));
-            let s = spot * u.powf((k - j) as f64) * d.powf(j as f64);
-            let value = exercise(
-                s,
-                start + dt * k as f64,
-                (cash + equity + coupons[k], cash + coupons[k]),
-            );
-            assert!(
-                value.0.val().is_finite() && value.1.val().is_finite(),
-                "non-finite notice lattice value"
-            );
-            v[j] = value;
-        }
-    }
-    v[0]
 }
 
 // A notice payoff is piecewise affine in spot. Roll its total/cash coefficients
@@ -992,8 +965,14 @@ impl<T: Real> NoticeSurface<T> {
         self.pieces = pieces;
     }
 
-    fn rollback(&mut self, b: &ConvertibleBondSpec<T>, dt: T, coupons: &[T], american: bool) {
-        let (u, d, p) = validated_crr_step(b.rate - b.div_yield, b.vol, dt);
+    fn rollback(
+        &mut self,
+        b: &ConvertibleBondSpec<T>,
+        dt: T,
+        coupons: &[T],
+        american: bool,
+    ) -> Result<(), ConvertibleBondError> {
+        let (u, d, p) = try_crr_step(b.rate - b.div_yield, b.vol, dt)?;
         let q = T::one() - p;
         let (rf, credit) = tf_step_discounts(b.rate, b.credit_spread, dt);
         for &coupon in coupons.iter().rev() {
@@ -1040,6 +1019,7 @@ impl<T: Real> NoticeSurface<T> {
             self.pieces = pieces;
             self.coupon_and_conversion(coupon, b.conversion_ratio, american);
         }
+        Ok(())
     }
 }
 
@@ -1068,7 +1048,7 @@ fn notice_surface<T: Real>(
     duration: T,
     steps: usize,
     american: bool,
-) -> NoticeSurface<T> {
+) -> Result<NoticeSurface<T>, ConvertibleBondError> {
     let b = &spec.bond;
     let call = b.call_price.expect("notice requires a call price");
     let end = start + duration;
@@ -1077,7 +1057,7 @@ fn notice_surface<T: Real>(
         .filter(|t| t.val() > start.val() + 1e-12 && t.val() <= end.val() + 1e-12);
     let stop = split.unwrap_or(end);
     let mut surface = if split.is_some() {
-        let mut after = notice_surface(spec, stop, end - stop, steps, american);
+        let mut after = notice_surface(spec, stop, end - stop, steps, american)?;
         let at_zero = after.at(T::zero());
         for piece in &mut after.pieces {
             piece.lower += spec.dividend_amount;
@@ -1104,7 +1084,7 @@ fn notice_surface<T: Real>(
     };
     if duration.val() <= 1e-12 {
         surface.coupon_and_conversion(T::zero(), b.conversion_ratio, true);
-        return surface;
+        return Ok(surface);
     }
     let coupons = notice_segment_coupons(b, start, stop, steps);
     surface.coupon_and_conversion(
@@ -1119,20 +1099,20 @@ fn notice_surface<T: Real>(
     } else {
         duration
     };
-    surface.rollback(b, length / steps as f64, &coupons[..steps], american);
-    surface
+    surface.rollback(b, length / steps as f64, &coupons[..steps], american)?;
+    Ok(surface)
 }
 
-type NoticeCache<T> =
-    std::cell::RefCell<std::collections::BTreeMap<Vec<u64>, std::rc::Rc<NoticeSurface<T>>>>;
+type NoticeCache<T> = std::collections::BTreeMap<Vec<u64>, NoticeSurface<T>>;
 
-fn cached_notice_surface<T: Real>(
+fn cached_notice_surface<'a, T: Real>(
     spec: &NoticePeriodConvertibleSpec<T>,
     time: T,
     steps: usize,
     american: bool,
-    cache: &NoticeCache<T>,
-) -> std::rc::Rc<NoticeSurface<T>> {
+    cache: &'a mut NoticeCache<T>,
+) -> Result<&'a NoticeSurface<T>, ConvertibleBondError> {
+    use std::collections::btree_map::Entry;
     let remaining = spec.bond.maturity - time;
     let duration = spec.notice_period.min_val(remaining);
     let end = time + duration;
@@ -1159,12 +1139,12 @@ fn cached_notice_surface<T: Real>(
             }
         }
     }
-    if let Some(surface) = cache.borrow().get(&key) {
-        return surface.clone();
-    }
-    let surface = std::rc::Rc::new(notice_surface(spec, time, duration, steps, american));
-    cache.borrow_mut().insert(key, surface.clone());
-    surface
+    Ok(match cache.entry(key) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            entry.insert(notice_surface(spec, time, duration, steps, american)?)
+        }
+    })
 }
 
 fn notice_main<T: Real>(
@@ -1174,16 +1154,30 @@ fn notice_main<T: Real>(
     main_steps: usize,
     notice_steps: usize,
     american_notice: bool,
-    cache: &NoticeCache<T>,
-) -> (T, T) {
+    cache: &mut NoticeCache<T>,
+) -> Result<(T, T), ConvertibleBondError> {
     let b = &spec.bond;
     let split = spec.dividend_time.filter(|t| t.val() > start.val() + 1e-12);
     let end = split.unwrap_or(b.maturity);
     let steps = (((end - start) / b.maturity).val() * main_steps as f64)
         .ceil()
         .max(1.0) as usize;
-    let mut terminal = |s: T, coupon: T| {
-        let mut value = if split.is_some() {
+    let dt = (end - start) / steps as f64;
+    let (u, d, p) = try_crr_step(b.rate - b.div_yield, b.vol, dt)?;
+    let q = T::one() - p;
+    let (rf, credit) = tf_step_discounts(b.rate, b.credit_spread, dt);
+    let coupons = notice_segment_coupons(b, start, end, steps);
+    let powers: Vec<_> = (0..=steps)
+        .map(|k| (u.powf(k as f64), d.powf(k as f64)))
+        .collect();
+    let stock = |k: usize, j: usize| spot * powers[k - j].0 * powers[j].1;
+    let mut values = Vec::with_capacity(steps + 1);
+    for j in 0..=steps {
+        let s = stock(steps, j);
+        if !s.all_lanes_finite() {
+            return Err(ConvertibleBondError::NonFiniteValue);
+        }
+        let (total, cash) = if split.is_some() {
             notice_main(
                 spec,
                 (s - spec.dividend_amount).max_val(T::zero()),
@@ -1192,37 +1186,61 @@ fn notice_main<T: Real>(
                 notice_steps,
                 american_notice,
                 cache,
-            )
+            )?
         } else {
             (b.face_value, b.face_value)
         };
-        value.0 += coupon;
-        value.1 += coupon;
-        notice_conversion(s, b.conversion_ratio, value)
-    };
-    let mut prepared: Option<(T, std::rc::Rc<NoticeSurface<T>>)> = None;
-    let mut exercise = |s: T, time: T, mut value: (T, T)| {
-        if b.call_price.is_some() && s.val() >= spec.soft_call_trigger_spot.val() {
-            if prepared
-                .as_ref()
-                .is_none_or(|(at, _)| at.val() != time.val())
-            {
-                prepared = Some((
-                    time,
-                    cached_notice_surface(spec, time, notice_steps, american_notice, cache),
-                ));
-            }
-            let ceiling = prepared.as_ref().unwrap().1.at(s);
-            if ceiling.0.val() < value.0.val() {
-                value = ceiling;
-            }
+        let value = notice_conversion(
+            s,
+            b.conversion_ratio,
+            (total + coupons[steps], cash + coupons[steps]),
+        );
+        if !value.0.all_lanes_finite() || !value.1.all_lanes_finite() {
+            return Err(ConvertibleBondError::NonFiniteValue);
         }
-        if let Some(put) = b.put_price.filter(|put| put.val() > value.0.val()) {
-            value = (put, put);
+        values.push(value);
+    }
+    for k in (0..steps).rev() {
+        // The all-up node has the highest stock. Borrow one surface for the
+        // entire date only when a call can be triggered.
+        let trigger = spec.soft_call_trigger_spot.val();
+        let surface = if b.call_price.is_some() && stock(k, 0).val() >= trigger {
+            Some(cached_notice_surface(
+                spec,
+                start + dt * k as f64,
+                notice_steps,
+                american_notice,
+                cache,
+            )?)
+        } else {
+            None
+        };
+        for j in 0..=k {
+            let s = stock(k, j);
+            let cash = credit * (p * values[j].1 + q * values[j + 1].1);
+            let equity =
+                rf * (p * (values[j].0 - values[j].1) + q * (values[j + 1].0 - values[j + 1].1));
+            let mut value = (cash + equity + coupons[k], cash + coupons[k]);
+            if let Some(surface) = surface.filter(|_| s.val() >= trigger) {
+                let ceiling = surface.at(s);
+                if !ceiling.0.all_lanes_finite() || !ceiling.1.all_lanes_finite() {
+                    return Err(ConvertibleBondError::NonFiniteValue);
+                }
+                if ceiling.0.val() < value.0.val() {
+                    value = ceiling;
+                }
+            }
+            if let Some(put) = b.put_price.filter(|put| put.val() > value.0.val()) {
+                value = (put, put);
+            }
+            let value = notice_conversion(s, b.conversion_ratio, value);
+            if !value.0.all_lanes_finite() || !value.1.all_lanes_finite() {
+                return Err(ConvertibleBondError::NonFiniteValue);
+            }
+            values[j] = value;
         }
-        notice_conversion(s, b.conversion_ratio, value)
-    };
-    notice_segment(spec, spot, start, end, steps, &mut terminal, &mut exercise)
+    }
+    Ok(values[0])
 }
 
 /// Price only the American notice contract, without the European diagnostic solve.
@@ -1231,20 +1249,39 @@ pub fn price_convertible_bond_with_notice<T: Real>(
     main_steps: usize,
     notice_substeps: usize,
 ) -> (T, T) {
-    validate_notice_spec(spec);
-    assert!(
-        main_steps > 0 && notice_substeps > 0,
-        "tree steps must be positive"
-    );
-    notice_main(
-        spec,
-        spec.bond.spot,
-        T::zero(),
-        main_steps,
-        notice_substeps,
-        true,
-        &NoticeCache::default(),
-    )
+    try_price_convertible_bond_with_notice(spec, main_steps, notice_substeps)
+        .expect("invalid notice-period convertible")
+}
+
+/// Checked notice-period pricing. Both grids must admit CRR probabilities in [0, 1].
+pub fn try_price_convertible_bond_with_notice<T: Real>(
+    spec: &NoticePeriodConvertibleSpec<T>,
+    main_steps: usize,
+    notice_substeps: usize,
+) -> Result<(T, T), ConvertibleBondError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        check_notice_spec(spec)?;
+        if main_steps == 0
+            || notice_substeps == 0
+            || std::alloc::Layout::array::<(T, T)>(
+                main_steps.max(notice_substeps).saturating_add(1),
+            )
+            .is_err()
+        {
+            return Err(ConvertibleBondError::InvalidInput(
+                "invalid notice grid size",
+            ));
+        }
+        notice_main(
+            spec,
+            spec.bond.spot,
+            T::zero(),
+            main_steps,
+            notice_substeps,
+            true,
+            &mut NoticeCache::default(),
+        )
+    })
 }
 
 /// American notice-period conversion tree with an exact-date cash-dividend jump.
@@ -1264,8 +1301,9 @@ pub fn price_convertible_bond_with_notice_shout<T: Real>(
         main_steps,
         notice_substeps,
         false,
-        &NoticeCache::default(),
+        &mut NoticeCache::default(),
     )
+    .expect("invalid European notice lattice")
     .0;
     NoticePeriodConvertibleReport {
         total_price,
@@ -1323,7 +1361,7 @@ pub(super) fn tf_discount<T: Real>(expected: [T; 2], coupon: T, rf: T, risky: T)
 pub enum ConvertibleBondError {
     #[error("invalid convertible input: {0}")]
     InvalidInput(&'static str),
-    #[error("non-finite convertible PIDE coefficients or value")]
+    #[error("non-finite convertible coefficients or value")]
     NonFiniteValue,
 }
 

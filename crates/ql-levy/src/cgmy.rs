@@ -517,55 +517,19 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
     })
 }
 
-/// Scalars whose stored forward-AD coefficients can all be checked. `Real`
-/// exposes only the primal, so this additive API leaves generic callers intact.
+/// Scalars supported by the checked CGMY coefficient API.
 pub trait CgmyCheckedScalar: Real {
-    fn coefficients_are_finite(self) -> bool;
-    fn coefficients_are_zero(self) -> bool;
-}
-impl CgmyCheckedScalar for f64 {
-    fn coefficients_are_finite(self) -> bool {
-        self.is_finite()
-    }
-    fn coefficients_are_zero(self) -> bool {
-        self == 0.0
-    }
-}
-impl<const N: usize> CgmyCheckedScalar for ql_ad::Dual<N> {
-    fn coefficients_are_finite(self) -> bool {
-        self.val.is_finite() && self.d.iter().all(|x| x.is_finite())
-    }
-    fn coefficients_are_zero(self) -> bool {
-        self.val == 0.0 && self.d.iter().all(|&x| x == 0.0)
-    }
-}
-impl<const N: usize> CgmyCheckedScalar for ql_ad::Dual2<N> {
-    fn coefficients_are_finite(self) -> bool {
-        self.val.is_finite()
-            && self
-                .d1
-                .iter()
-                .chain(self.d2.iter().flatten())
-                .all(|x| x.is_finite())
-    }
-    fn coefficients_are_zero(self) -> bool {
-        self.val == 0.0
-            && self
-                .d1
-                .iter()
-                .chain(self.d2.iter().flatten())
-                .all(|&x| x == 0.0)
-    }
-}
-
-impl CgmyCheckedScalar for ql_ad::TapeVar<f64> {
     fn coefficients_are_finite(self) -> bool {
         self.all_lanes_finite()
     }
     fn coefficients_are_zero(self) -> bool {
-        !self.has_nonzero_derivative_lanes() && self.val() == 0.0
+        self.val() == 0.0 && !self.has_nonzero_derivative_lanes()
     }
 }
+impl CgmyCheckedScalar for f64 {}
+impl<const N: usize> CgmyCheckedScalar for ql_ad::Dual<N> {}
+impl<const N: usize> CgmyCheckedScalar for ql_ad::Dual2<N> {}
+impl CgmyCheckedScalar for ql_ad::TapeVar<f64> {}
 
 /// Reject non-finite input/output derivative lanes, including cutoff curvature
 /// overflow even when the scalar variance remains representable.

@@ -415,31 +415,41 @@ fn integrate<T: Real>(
     cuts.sort_by(|a, b| a.val().total_cmp(&b.val()));
     cuts.dedup_by(|a, b| a.val() == b.val());
     let mut sum = [T::zero(); 2];
-    let f = |z: T| -> Result<[T; 2], FxDoubleBarrierError> {
-        let fraction = match zk {
-            Some((k, true)) => -((k - z) * sd).exp_m1(),
-            Some((k, false)) => -((z - k) * sd).exp_m1(),
-            None => T::one(),
-        };
-        let mass = z.norm_pdf() * fraction;
-        let p = bridge.probabilities(z - zl, zh - z)?;
-        Ok([p[0] * mass, p[1] * mass])
-    };
     for c in cuts.windows(2) {
         let (a, b) = (c[0], c[1]);
-        let mid = (a.val() + b.val()) * 0.5;
-        if zk.is_some_and(|(k, call)| if call { mid < k.val() } else { mid > k.val() }) {
+        if zk.is_some_and(|(k, call)| {
+            if call {
+                b.val() <= k.val()
+            } else {
+                a.val() >= k.val()
+            }
+        }) {
             continue;
         }
-        if option.is_none() && (mid < zl.val() || mid > zh.val()) {
+        if option.is_none() && (b.val() <= zl.val() || a.val() >= zh.val()) {
             sum[1] += if a.val() > 0. {
                 (-a).norm_cdf() - (-b).norm_cdf()
             } else {
                 b.norm_cdf() - a.norm_cdf()
             };
         } else {
-            let coarse = gauss(&f, a, b)?;
-            let v = refine(&f, a, b, coarse, 0)?;
+            // Measure distances from the panel edges to resolve thin layers
+            // without subtracting nearly equal normal coordinates.
+            let span = b - a;
+            let f = |x: T| -> Result<[T; 2], FxDoubleBarrierError> {
+                let from_a = span * x;
+                let from_b = span * (T::one() - x);
+                let fraction = match zk {
+                    Some((k, true)) => -(((k - a) - from_a) * sd).exp_m1(),
+                    Some((k, false)) => -(((b - k) - from_b) * sd).exp_m1(),
+                    None => T::one(),
+                };
+                let mass = (a + from_a).norm_pdf() * fraction * span;
+                let p = bridge.probabilities((a - zl) + from_a, (zh - b) + from_b)?;
+                Ok([p[0] * mass, p[1] * mass])
+            };
+            let coarse = gauss(&f, T::zero(), T::one())?;
+            let v = refine(&f, T::zero(), T::one(), coarse, 0)?;
             sum[0] += v[0];
             sum[1] += v[1];
         }

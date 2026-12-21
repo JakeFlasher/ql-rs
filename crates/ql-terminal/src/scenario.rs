@@ -597,10 +597,10 @@ macro_rules! define_workstation_frame_data {
             pub tick: usize,
             pub scenario: ScenarioKind,
             pub chart_mode: ChartMode,
-            /// Immutable market snapshot used to evaluate and render this frame.
-            /// Keeping it with the frame prevents chart-cache lookups from selecting
-            /// a canvas for a different tick after entries are evicted.
+            /// Display-only substitutions used to obtain this portfolio mark.
+            pub portfolio_warning: Option<&'static str>,
             pub(crate) market: ql_portfolio::MarketSnapshot,
+            pub(crate) chart: (ChartMode, std::sync::Arc<crate::BrailleCanvas>),
             pub eval_micros: f64,
             pub dag_recomputed_trades: usize,
             pub dag_total_trades: usize,
@@ -635,7 +635,7 @@ macro_rules! define_workstation_frame_data {
                     .or(self.convertible_snapshot.as_ref())
             }
 
-            /// Returns the cached value associated with a logical dashboard tab.
+            /// Returns the cached value, or None when the model has no finite mark.
             ///
             /// Base tabs expose a representative book-level value; specialized tabs
             /// expose the exact metric computed during [`crate::DeskWorkstation::step_tick`].
@@ -650,7 +650,8 @@ macro_rules! define_workstation_frame_data {
                     TabId::Fx => Some(self.fx_spot_delta),
                     TabId::Equities => Some(self.eq_delta),
                     TabId::Volatility => Some(self.eq_vega),
-                    TabId::Xva => Some(self.cva + self.dva + self.fva + self.mva),
+                    // The exposure engine reports DVA as a positive benefit.
+                    TabId::Xva => Some(self.cva - self.dva + self.fva + self.mva),
                     TabId::Portfolio => Some(self.total_npv),
                     TabId::Exotics => Some(self.vix_parisian_robust_metric),
                     TabId::Commodities => Some(self.mtmxccs_colva_zabr_weather_enb_metric),
@@ -660,7 +661,7 @@ macro_rules! define_workstation_frame_data {
                     TabId::Analytics => Some(self.frtb_cvar_execution_metric),
                     TabId::Blotter => self.blotter_rows.first().map(|(_, value, _)| *value),
                     $(TabId::$spec_var => Some(self.$field),)*
-                }
+                }.filter(|value| value.is_finite())
             }
         }
     };

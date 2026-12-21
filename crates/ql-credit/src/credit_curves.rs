@@ -38,7 +38,7 @@ impl<T: Real> DefaultProbabilityTermStructure<T> for SurvivalProbabilityCurve<T>
     }
 }
 
-fn validate_piecewise_pillars<T: Real>(
+pub(super) fn validate_piecewise_pillars<T: Real>(
     pillar_times: &[f64],
     values: &[T],
     require_nonneg: bool,
@@ -359,6 +359,48 @@ pub enum DefaultDensityInterpolation {
     Linear,
 }
 
+// Keep the low bits separate until after subtraction from one. The correction
+// is only for rounding: the sum already carries every density derivative.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DefaultMass<T> {
+    sum: T,
+    correction: f64,
+}
+
+impl<T: Real> DefaultMass<T> {
+    fn zero() -> Self {
+        Self {
+            sum: T::zero(),
+            correction: 0.,
+        }
+    }
+
+    fn add(&mut self, amount: T) {
+        let a = self.sum.val();
+        let b = amount.val();
+        self.sum += amount;
+        let total = self.sum.val();
+        self.correction += if a.abs() >= b.abs() {
+            (a - total) + b
+        } else {
+            (b - total) + a
+        };
+    }
+
+    fn remaining(self) -> f64 {
+        (1. - self.sum.val()) - self.correction
+    }
+
+    fn check(self) -> Result<Self, CreditError> {
+        let s = self.remaining();
+        if self.sum.all_lanes_finite() && s > 0. && s <= 1. {
+            Ok(self)
+        } else {
+            Err(CreditError::InvalidInput)
+        }
+    }
+}
+
 /// Unconditional default-density curve `p(t) = -S'(t)` with exact survival
 /// `S(t) = 1 - \int_0^t p(u) du \in (0, 1]`.
 #[derive(Clone, Debug, PartialEq)]
@@ -369,7 +411,7 @@ pub struct InterpolatedDefaultDensityCurve<T: Real = f64> {
     densities: Vec<T>,
     interpolation: DefaultDensityInterpolation,
     /// Exact cumulative default probability `\int_0^{t_i} p(u) du` at each node `i`.
-    cumulative_masses: Vec<T>,
+    cumulative_masses: Vec<DefaultMass<T>>,
 }
 
 impl<T: Real> InterpolatedDefaultDensityCurve<T> {
@@ -378,60 +420,39 @@ impl<T: Real> InterpolatedDefaultDensityCurve<T> {
     /// and nonnegative unconditional default densities whose integral to `t_n` is `< 1`.
     pub fn try_new(
         reference_date: Date,
-        times: Vec<f64>,
-        densities: Vec<T>,
+        mut times: Vec<f64>,
+        mut densities: Vec<T>,
         interpolation: DefaultDensityInterpolation,
     ) -> Result<Self, CreditError> {
-        if times.is_empty()
-            || times.len() != densities.len()
-            || times.iter().any(|t| !t.is_finite() || *t < 0.0)
-            || !times.windows(2).all(|w| w[1] > w[0])
-            || densities
-                .iter()
-                .any(|d| !d.all_lanes_finite() || d.val() < 0.0)
-        {
-            return Err(CreditError::InvalidInput);
-        }
-        let (full_times, full_densities) = if times[0] == 0.0 {
-            if times.len() < 2 {
+        if times.first() == Some(&0.0) {
+            if densities
+                .first()
+                .is_none_or(|d| !d.all_lanes_finite() || d.val() < 0.0)
+            {
                 return Err(CreditError::InvalidInput);
             }
-            (times, densities)
+            validate_piecewise_pillars(&times[1..], &densities[1..], true)?;
         } else {
-            let mut ts = Vec::with_capacity(times.len() + 1);
-            let mut ds = Vec::with_capacity(densities.len() + 1);
-            ts.push(0.0);
-            ts.extend_from_slice(&times);
-            ds.push(densities[0]);
-            ds.extend_from_slice(&densities);
-            (ts, ds)
-        };
-
-        let m = full_times.len();
-        let mut cumulative_masses = Vec::with_capacity(m);
-        let mut acc = T::zero();
-        cumulative_masses.push(acc);
-        for i in 1..m {
-            let dt = full_times[i] - full_times[i - 1];
-            let seg = match interpolation {
-                DefaultDensityInterpolation::BackwardFlat => full_densities[i] * dt,
-                DefaultDensityInterpolation::Linear => {
-                    (full_densities[i - 1] + full_densities[i]) * (0.5 * dt)
-                }
-            };
-            acc += seg;
-            if !acc.all_lanes_finite() || acc.val() < 0.0 || acc.val() >= 1.0 {
-                return Err(CreditError::InvalidInput);
-            }
-            cumulative_masses.push(acc);
+            validate_piecewise_pillars(&times, &densities, true)?;
+            times.insert(0, 0.0);
+            densities.insert(0, densities[0]);
         }
-
-        Ok(Self {
-            reference_date,
-            times: full_times,
-            densities: full_densities,
-            interpolation,
-            cumulative_masses,
+        TapeScope::rollback_on_err(|| {
+            let mut curve = Self {
+                reference_date,
+                cumulative_masses: Vec::with_capacity(times.len()),
+                times,
+                densities,
+                interpolation,
+            };
+            let mut mass = DefaultMass::zero();
+            curve.cumulative_masses.push(mass);
+            for i in 1..curve.times.len() {
+                let (a, b) = (curve.times[i - 1], curve.times[i]);
+                curve.integrate_segment(&mut mass, i, a, b);
+                curve.cumulative_masses.push(mass.check()?);
+            }
+            Ok(curve)
         })
     }
 
@@ -489,7 +510,7 @@ impl<T: Real> InterpolatedDefaultDensityCurve<T> {
         if p_tail == 0.0 {
             f64::INFINITY
         } else {
-            let rem = 1.0 - self.cumulative_masses[last].val();
+            let rem = self.cumulative_masses[last].remaining();
             self.times[last] + rem / p_tail
         }
     }
@@ -502,60 +523,74 @@ impl<T: Real> InterpolatedDefaultDensityCurve<T> {
         if t == 0.0 {
             return self.densities[0];
         }
-        let last = self.times.len() - 1;
-        if t >= self.times[last] {
-            return self.densities[last];
+        let i = self.times.partition_point(|&x| x < t);
+        let [(left, wl), (right, wr)] = self.density_weights(i, t, t);
+        if wr == 0. {
+            left
+        } else {
+            left * wl + right * wr
         }
-        // Find segment `i >= 1` with `times[i - 1] < t <= times[i]`.
-        let i = self.times.partition_point(|&x| x < t).clamp(1, last);
-        match self.interpolation {
-            DefaultDensityInterpolation::BackwardFlat => self.densities[i],
-            DefaultDensityInterpolation::Linear => {
-                let t0 = self.times[i - 1];
-                let t1 = self.times[i];
-                let w = (t - t0) / (t1 - t0);
-                self.densities[i - 1] + (self.densities[i] - self.densities[i - 1]) * w
+    }
+
+    // Both interpolants integrate exactly at the interval midpoint. Average the
+    // weights instead of rounding that midpoint onto an adjacent pillar.
+    fn density_weights(&self, i: usize, lo: f64, hi: f64) -> [(T, f64); 2] {
+        if i == self.times.len() {
+            return [(self.densities[i - 1], 1.), (T::zero(), 0.)];
+        }
+        if self.interpolation == DefaultDensityInterpolation::BackwardFlat
+            || (lo == hi && lo == self.times[i])
+        {
+            return [(self.densities[i], 1.), (T::zero(), 0.)];
+        }
+        let (a, b) = (self.times[i - 1], self.times[i]);
+        let weight = |x: f64, y: f64| (x / (b - a)).midpoint(y / (b - a));
+        [
+            (self.densities[i - 1], weight(b - lo, b - hi)),
+            (self.densities[i], weight(lo - a, hi - a)),
+        ]
+    }
+
+    fn integrate_segment(&self, mass: &mut DefaultMass<T>, i: usize, from: f64, to: f64) {
+        for (density, weight) in self.density_weights(i, from, to) {
+            if weight > 0. {
+                mass.add(density * ((to - from) * weight));
             }
         }
     }
 
-    fn cumulative_default_integral(&self, t: f64) -> T {
-        if t <= 0.0 {
-            return T::zero();
+    fn cumulative_mass(&self, t: f64) -> Result<DefaultMass<T>, CreditError> {
+        if !t.is_finite() || t < 0.0 {
+            return Err(CreditError::InvalidInput);
         }
-        let last = self.times.len() - 1;
-        if t >= self.times[last] {
-            return self.cumulative_masses[last] + self.densities[last] * (t - self.times[last]);
-        }
-        let i = self.times.partition_point(|&x| x < t).clamp(1, last);
-        let t0 = self.times[i - 1];
-        let dt = t - t0;
-        let seg = match self.interpolation {
-            DefaultDensityInterpolation::BackwardFlat => self.densities[i] * dt,
-            DefaultDensityInterpolation::Linear => {
-                let t1 = self.times[i];
-                let slope = (self.densities[i] - self.densities[i - 1]) / (t1 - t0);
-                (self.densities[i - 1] + slope * (0.5 * dt)) * dt
+        TapeScope::rollback_on_err(|| {
+            let i = self.times.partition_point(|&x| x <= t);
+            // Integrate from the nearer endpoint. Near exhaustion it is
+            // safer to add the short remaining interval to survival at right.
+            let node = if self
+                .times
+                .get(i)
+                .is_some_and(|&right| right - t < t - self.times[i - 1])
+            {
+                i
+            } else {
+                i - 1
+            };
+            let start = self.times[node];
+            let mut mass = self.cumulative_masses[node];
+            if t != start {
+                self.integrate_segment(&mut mass, i, start, t);
             }
-        };
-        self.cumulative_masses[i - 1] + seg
+            mass.check()
+        })
     }
 
     /// Checked survival probability `S(t) = 1 - \int_0^t p(u) du \in (0, 1]`.
     /// Rejects negative times or extrapolation beyond [`Self::max_survivable_time`] where
     /// flat tail density would violate `S(t) > 0`.
     pub fn try_survival_probability(&self, t: f64) -> Result<T, CreditError> {
-        if !t.is_finite() || t < 0.0 {
-            return Err(CreditError::InvalidInput);
-        }
-        if t == 0.0 {
-            return Ok(T::one());
-        }
-        let s = T::one() - self.cumulative_default_integral(t);
-        if !s.all_lanes_finite() || s.val() <= 0.0 || s.val() > 1.0 {
-            return Err(CreditError::InvalidInput);
-        }
-        Ok(s)
+        let mass = self.cumulative_mass(t)?;
+        Ok((T::one() - mass.sum) - mass.correction)
     }
 
     /// Exact survival probability `S(t) = 1 - \int_0^t p(u) du \in (0, 1]` on valid times
@@ -593,12 +628,30 @@ impl<T: Real> InterpolatedDefaultDensityCurve<T> {
         if lo == hi {
             return T::zero();
         }
-        let s_hi = self.survival_probability(hi);
-        if !s_hi.all_lanes_finite() {
-            return T::from_f64(f64::NAN);
-        }
-        let diff = self.cumulative_default_integral(hi) - self.cumulative_default_integral(lo);
-        if t1 > t2 { -diff } else { diff }
+        let mass = if lo == 0.0 {
+            let Ok(mass) = self.cumulative_mass(hi) else {
+                return T::from_f64(f64::NAN);
+            };
+            mass
+        } else {
+            if hi > self.max_time() && !TapeScope::probe(|| self.cumulative_mass(hi).is_ok()) {
+                return T::from_f64(f64::NAN);
+            }
+            // Integrate only the requested interval. Subtracting two cumulative
+            // masses can erase all default risk in a low-density period.
+            let mut mass = DefaultMass::zero();
+            let mut left = lo;
+            let mut i = self.times.partition_point(|&x| x <= left);
+            while left < hi {
+                let right = self.times.get(i).copied().unwrap_or(hi).min(hi);
+                self.integrate_segment(&mut mass, i, left, right);
+                left = right;
+                i += 1;
+            }
+            mass
+        };
+        let p = mass.sum + mass.correction;
+        if t1 > t2 { -p } else { p }
     }
 
     /// Conditional probability of default in `(lo, hi]` given survival at `lo`.
@@ -609,12 +662,18 @@ impl<T: Real> InterpolatedDefaultDensityCurve<T> {
         if hi == lo {
             return T::zero();
         }
-        let s_lo = self.survival_probability(lo);
-        let s_hi = self.survival_probability(hi);
-        if !s_lo.all_lanes_finite() || !s_hi.all_lanes_finite() || s_lo.val() <= 0.0 {
+        let mass = self.default_probability(lo, hi);
+        if !mass.all_lanes_finite() {
             return T::from_f64(f64::NAN);
         }
-        (self.cumulative_default_integral(hi) - self.cumulative_default_integral(lo)) / s_lo
+        let survival = self.survival_probability(lo);
+        // Use the smaller of the two conditional probabilities. This keeps
+        // near-certain default bounded even when the interval rounds upward.
+        if mass.val() > 0.5 * survival.val() {
+            T::one() - self.survival_probability(hi) / survival
+        } else {
+            mass / survival
+        }
     }
 }
 

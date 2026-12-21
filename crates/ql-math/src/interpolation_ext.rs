@@ -550,6 +550,16 @@ pub enum Kernel1DKind {
     Quartic { bandwidth: f64 },
 }
 
+// Subtract a centered midpoint across zero. Within one sign, keep a half
+// gap measured from a node so adjacent large endpoints stay distinct.
+fn midpoint_offset<T: Real>(z: T, a: f64, b: f64) -> T {
+    if a.is_sign_negative() != b.is_sign_negative() {
+        z - a.midpoint(b)
+    } else {
+        (z - a) - b.midpoint(-a)
+    }
+}
+
 impl Kernel1DKind {
     #[inline]
     pub fn bandwidth(self) -> f64 {
@@ -558,48 +568,39 @@ impl Kernel1DKind {
         }
     }
 
-    #[inline]
-    fn eval_f64(self, d: f64) -> f64 {
+    // Return the weight and its derivative in bandwidth units.
+    fn weight<T: Real>(self, z: T, node: f64, anchor: f64, derivative: bool) -> (T, T) {
         match self {
             Self::Gaussian { bandwidth } => {
-                let s = d / bandwidth;
-                (-0.5 * s * s).exp()
-            }
-            Self::Quartic { bandwidth } => {
-                let s = d / bandwidth;
-                let s2 = s * s;
-                if s2 >= 1.0 {
-                    0.0
-                } else {
-                    let t = 1.0 - s2;
-                    0.9375 * t * t
+                // Divide every weight by the nearest node's weight. The log ratio
+                // is affine in z and the normalized denominator is at least one.
+                if node == anchor {
+                    return (T::one(), T::zero());
                 }
-            }
-        }
-    }
-
-    #[inline]
-    fn eval_and_deriv<T: Real>(self, d: T) -> (T, T) {
-        match self {
-            Self::Gaussian { bandwidth } => {
-                let inv_h = 1.0 / bandwidth;
-                let s = d * inv_h;
-                let k = (-s * s * 0.5).exp();
-                let dk = -k * s * inv_h;
+                let half_gap = node.midpoint(-anchor);
+                let slope = (half_gap / bandwidth) * 2.0;
+                let offset = midpoint_offset(z, anchor, node);
+                let k = if offset.val() == 0.0 && !offset.has_nonzero_derivative_lanes() {
+                    T::one()
+                } else {
+                    (offset / bandwidth * slope).exp()
+                };
+                let dk = if derivative && k.val() != 0.0 {
+                    k * slope
+                } else {
+                    T::zero()
+                };
                 (k, dk)
             }
             Self::Quartic { bandwidth } => {
-                let inv_h = 1.0 / bandwidth;
-                let s = d * inv_h;
+                let s = (z - node) / bandwidth;
                 let s2 = s * s;
                 if s2.val() >= 1.0 {
-                    (T::zero(), T::zero())
-                } else {
-                    let t = T::one() - s2;
-                    let k = t * t * 0.9375;
-                    let dk = -t * s * (3.75 * inv_h);
-                    (k, dk)
+                    return (T::zero(), T::zero());
                 }
+                let t = T::one() - s2;
+                let dk = if derivative { -t * s * 3.75 } else { T::zero() };
+                (t * t * 0.9375, dk)
             }
         }
     }
@@ -669,11 +670,15 @@ impl<T: Real> KernelInterpolator1D<T> {
             });
         }
 
+        if !inv_tol.is_finite() || inv_tol <= 0.0 {
+            return Err(InterpolationError::InvalidParameter);
+        }
+
         let mut m = DMatrix::<f64>::zeros(n, n);
         for row in 0..n {
             let mut gamma = 0.0;
             for col in 0..n {
-                let kv = kernel.eval_f64(x[row] - x[col]);
+                let kv = kernel.weight(x[row], x[col], x[row], false).0;
                 m[(row, col)] = kv;
                 gamma += kv;
             }
@@ -690,19 +695,11 @@ impl<T: Real> KernelInterpolator1D<T> {
         let qr = m.clone().qr();
         let inv_m = match qr.try_inverse() {
             Some(inv) => inv,
-            None => {
-                let svd = m.clone().svd(true, true);
-                let mut cols = Vec::with_capacity(n * n);
-                for j in 0..n {
-                    let mut e = DVector::<f64>::zeros(n);
-                    e[j] = 1.0;
-                    let sol = svd
-                        .solve(&e, 1e-12)
-                        .map_err(|_| InterpolationError::NonFiniteNode)?;
-                    cols.extend(sol.iter().copied());
-                }
-                DMatrix::from_column_slice(n, n, &cols)
-            }
+            None => m
+                .clone()
+                .svd(true, true)
+                .pseudo_inverse(1e-12)
+                .map_err(|_| InterpolationError::NonFiniteNode)?,
         };
 
         let y_primal = DVector::from_iterator(n, y.iter().map(|v| v.val()));
@@ -730,58 +727,81 @@ impl<T: Real> KernelInterpolator1D<T> {
             exact_node_fit: true,
         })
     }
-}
 
-impl<T: Real> Interpolator1D<T> for KernelInterpolator1D<T> {
-    fn eval(&self, z: T) -> T {
+    fn interpolate(&self, z: T, derivative: bool) -> T {
         if !z.all_lanes_finite() {
             return T::from_f64(f64::NAN);
         }
-        let n = self.x.len();
-        let mut num = T::zero();
-        let mut den = T::zero();
-        for i in 0..n {
-            let (k, _) = self.kernel.eval_and_deriv(z - T::from_f64(self.x[i]));
-            num += self.alpha[i] * k;
-            den += k;
-        }
-        if den.val() <= 0.0 {
-            if z.val() <= self.x[0] {
-                return self.y[0];
-            } else if z.val() >= self.x[n - 1] {
-                return self.y[n - 1];
+        let i = locate(&self.x, z.val());
+        let (a, b) = (self.x[i], self.x[i + 1]);
+        let offset = midpoint_offset(z.val(), a, b);
+        let nearest = if offset <= 0.0 { i } else { i + 1 };
+        if offset == 0.0
+            && z.has_nonzero_derivative_lanes()
+            && let Kernel1DKind::Gaussian { bandwidth } = self.kernel
+        {
+            // When only a tied pair contributes, their normalized weights are
+            // (1 ± tanh(u))/2. This retains exact zero curvature at the tie.
+            let absent = |node| self.kernel.weight(z.val(), node, a, false).0 == 0.0;
+            if (i == 0 || absent(self.x[i - 1])) && (i + 2 == self.x.len() || absent(self.x[i + 2]))
+            {
+                let rate = b.midpoint(-a) / bandwidth;
+                let t = (midpoint_offset(z, a, b) / bandwidth * rate).tanh();
+                let left = self.alpha[i] * 0.5;
+                let right = self.alpha[i + 1] * 0.5;
+                return if derivative {
+                    (right - left) * (T::one() - t * t) * (rate / bandwidth)
+                } else {
+                    left + right + (right - left) * t
+                };
             }
-            let idx = locate(&self.x, z.val());
-            return if (z.val() - self.x[idx]).abs() <= (self.x[idx + 1] - z.val()).abs() {
-                self.y[idx]
-            } else {
-                self.y[idx + 1]
-            };
         }
-        num / den
-    }
-
-    fn derivative(&self, z: T) -> T {
-        if !z.all_lanes_finite() {
-            return T::from_f64(f64::NAN);
-        }
-        let n = self.x.len();
+        let mut scale = None;
         let mut num = T::zero();
         let mut den = T::zero();
         let mut dnum = T::zero();
         let mut dden = T::zero();
-        for i in 0..n {
-            let (k, dk) = self.kernel.eval_and_deriv(z - T::from_f64(self.x[i]));
-            num += self.alpha[i] * k;
+        for (&node, &alpha) in self.x.iter().zip(&self.alpha) {
+            let (k, dk) = self.kernel.weight(z, node, self.x[nearest], derivative);
+            // Only contributing marks can overflow a sum. Scaling for an
+            // out-of-support mark could erase the small marks in support.
+            if scale.is_none() && k.val() != 0.0 && alpha.val().abs() > f64::MAX.sqrt() {
+                let s = alpha.val().abs();
+                num = num / s;
+                dnum = dnum / s;
+                scale = Some(s);
+            }
+            let alpha = scale.map_or(alpha, |s| alpha / s);
+            num += alpha * k;
             den += k;
-            dnum += self.alpha[i] * dk;
-            dden += dk;
+            if derivative {
+                dnum += alpha * dk;
+                dden += dk;
+            }
         }
         if den.val() <= 0.0 {
-            T::zero()
-        } else {
-            (dnum * den - num * dden) / (den * den)
+            return if derivative {
+                T::zero()
+            } else {
+                self.y[nearest]
+            };
         }
+        let value = if derivative {
+            (dnum - num / den * dden) / den / self.kernel.bandwidth()
+        } else {
+            num / den
+        };
+        scale.map_or(value, |s| value * s)
+    }
+}
+
+impl<T: Real> Interpolator1D<T> for KernelInterpolator1D<T> {
+    fn eval(&self, z: T) -> T {
+        self.interpolate(z, false)
+    }
+
+    fn derivative(&self, z: T) -> T {
+        self.interpolate(z, true)
     }
 }
 

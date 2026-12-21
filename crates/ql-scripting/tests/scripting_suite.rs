@@ -206,6 +206,56 @@ fn checked_gbm_requires_an_observed_spot_and_valid_buffer_sizes() {
 }
 
 #[test]
+fn gbm_antithetic_average_preserves_large_finite_cash_and_risk() {
+    let program = BytecodeProgram {
+        ops: vec![
+            OpCode::BeginStep { step_idx: 0 },
+            OpCode::LoadSpot,
+            OpCode::Pay { discount_time: 0. },
+        ],
+        times: vec![0.],
+        num_vars: 0,
+    };
+    let c = Dual2::<1>::from_value;
+    for n_paths in [1, 9, 1024] {
+        let engine = ScriptMcEngine { n_paths, seed: 7 };
+        for cash in [1.0, 1e307, 1e308, f64::MAX] {
+            let mut spot = c(cash);
+            spot.d1[0] = 1e308;
+            spot.d2[0][0] = -1e308;
+            let value = engine
+                .try_price_gbm(&program, spot, c(0.), c(0.), c(0.))
+                .unwrap();
+            for (v, w) in [
+                (value.val, cash),
+                (value.d1[0], 1e308),
+                (value.d2[0][0], -1e308),
+            ] {
+                assert!((v / w - 1.).abs() < 3e-14, "{v} vs {w}");
+            }
+            assert!((engine.price_gbm(&program, cash, 0., 0., 0.) / cash - 1.).abs() < 3e-14);
+        }
+    }
+    let guard = TapeScope::guard_with_hessian();
+    let spot = TapeScope::with_active(|t| t.input(1e308));
+    let zero = TapeVar::zero();
+    let engine = ScriptMcEngine {
+        n_paths: 9,
+        seed: 7,
+    };
+    let value = engine
+        .try_price_gbm(&program, spot, zero, zero, zero)
+        .unwrap();
+    let (price, gradient, hessian) = guard
+        .stop()
+        .unwrap()
+        .value_grad_and_hessian(&value, &[spot]);
+    assert!((price / 1e308 - 1.).abs() < 1e-14);
+    assert!((gradient[0] - 1.).abs() < 1e-14);
+    assert_eq!(hessian[0][0], 0.);
+}
+
+#[test]
 fn unchecked_gbm_runs_linear_payoff_with_non_finite_parameters() {
     let program = BytecodeProgram {
         ops: vec![

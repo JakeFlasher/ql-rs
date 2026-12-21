@@ -119,6 +119,8 @@ impl From<FixedRateBondSpec> for DatedFixedBondSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DatedBondTerms {
     coupons: Vec<DatedBondCouponRow>,
+    // Keep contractual accrual and detachment rules only when they affect ownership.
+    ex_coupon_source: Option<Arc<DatedFixedBond>>,
     redemption_date: Date,
     redemption_per_100: f64,
     coupon_dc: DayCounter,
@@ -173,6 +175,7 @@ impl DatedBondTerms {
         }
         Ok(Self {
             coupons,
+            ex_coupon_source: None,
             redemption_date,
             redemption_per_100,
             coupon_dc,
@@ -216,8 +219,7 @@ impl DatedBondTerms {
         {
             return Err(DatedBondOptionError::InvalidInput);
         }
-        let m = spec.frequency.periods_per_year();
-        if m == 0 {
+        if matches!(spec.frequency, Frequency::Once | Frequency::NoFrequency) {
             return Err(DatedBondOptionError::InvalidInput);
         }
         let sched = ScheduleBuilder::new(
@@ -259,6 +261,8 @@ impl DatedBondTerms {
         )
     }
 
+    /// Convert remaining cash per 100 outstanding face. Keep unpaid coupons
+    /// until the actual delivery date determines which ones the buyer owns.
     pub fn try_from_dated_fixed_bond(
         bond: &DatedFixedBond,
         reference_settlement: Date,
@@ -272,50 +276,80 @@ impl DatedBondTerms {
             return Err(DatedBondOptionError::InvalidInput);
         }
         let principals = bond.principal_payments();
-        let active_principals: Vec<_> = principals
-            .iter()
-            .filter(|p| p.payment_date > reference_settlement)
-            .collect();
-        if active_principals.len() != 1 {
+        let first = principals.partition_point(|p| p.payment_date <= reference_settlement);
+        let [redemption] = &principals[first..] else {
             return Err(DatedBondOptionError::InvalidInput);
-        }
-        let redemption_date = active_principals[0].payment_date;
-        let redemption_per_100 = (active_principals[0].amount / face) * 100.0;
-        let mut coupons = Vec::new();
-        for c in bond.fixed_coupons() {
-            if c.payment_date <= reference_settlement {
-                continue;
-            }
-            let yf = c.rate.day_counter().year_fraction(
-                c.accrual_start,
-                c.accrual_end,
-                Some(c.reference_start),
-                Some(c.reference_end),
-            );
-            let simple = c
-                .rate
-                .equivalent_rate(Compounding::Simple, yf)
-                .map_err(|_| DatedBondOptionError::InvalidInput)?
-                .rate();
-            let amt_100 = ((c.notional * simple * yf) / face) * 100.0;
-            coupons.push(DatedBondCouponRow {
+        };
+        let fixed = bond.fixed_coupons();
+        let active = &fixed[fixed.partition_point(|c| c.payment_date <= reference_settlement)..];
+        let flows = bond
+            .cashflows()
+            .iter()
+            .filter(|f| f.coupon.is_some() && f.payment_date > reference_settlement);
+        let coupons = active
+            .iter()
+            .zip(flows)
+            .map(|(c, flow)| DatedBondCouponRow {
                 accrual_start: c.accrual_start,
                 accrual_end: c.accrual_end,
                 payment_date: c.payment_date,
-                coupon_per_100: amt_100,
-            });
-        }
-        Self::try_new(
+                coupon_per_100: (flow.amount / face) * 100.0,
+            })
+            .collect();
+        let mut terms = Self::try_new(
             coupons,
-            redemption_date,
-            redemption_per_100,
+            redemption.payment_date,
+            (redemption.amount / face) * 100.0,
             coupon_dc,
             yield_compounding,
-        )
+        )?;
+        if active
+            .iter()
+            .any(|c| c.ex_coupon_date.is_some_and(|ex| ex < c.payment_date))
+        {
+            terms.ex_coupon_source = Some(Arc::new(bond.clone()));
+        }
+        Ok(terms)
     }
 
     pub fn coupons(&self) -> &[DatedBondCouponRow] {
         &self.coupons
+    }
+
+    pub(super) fn has_ex_coupons(&self) -> bool {
+        self.ex_coupon_source.is_some()
+    }
+
+    pub(super) fn coupon_claims(&self) -> impl Iterator<Item = (Date, &DatedBondCouponRow)> {
+        let source = self.ex_coupon_source.as_ref().map_or(&[][..], |bond| {
+            let rows = bond.fixed_coupons();
+            &rows[rows.len() - self.coupons.len()..]
+        });
+        self.coupons.iter().enumerate().map(move |(i, c)| {
+            let detach = source
+                .get(i)
+                .and_then(|row| row.ex_coupon_date)
+                .unwrap_or(c.payment_date);
+            (detach, c)
+        })
+    }
+
+    /// (Entitlement cutoff, payment date, cash per 100) in payment order.
+    pub(super) fn cashflows_in_window(
+        &self,
+        start: Date,
+        end: Date,
+    ) -> impl Iterator<Item = (Date, Date, f64)> {
+        let coupons = self
+            .coupon_claims()
+            .filter(move |(detach, c)| start < *detach && *detach <= end && c.coupon_per_100 > 0.0)
+            .map(|(detach, c)| (detach, c.payment_date, c.coupon_per_100));
+        let date = self.redemption_date;
+        coupons.chain((start < date && date <= end).then_some((
+            date,
+            date,
+            self.redemption_per_100,
+        )))
     }
 
     pub fn redemption_date(&self) -> Date {
@@ -338,6 +372,11 @@ impl DatedBondTerms {
     pub fn accrued_per_100(&self, settlement_date: Date) -> Result<f64, DatedBondOptionError> {
         if settlement_date >= self.redemption_date {
             return Err(DatedBondOptionError::InvalidDates);
+        }
+        if let Some(bond) = &self.ex_coupon_source {
+            return bond
+                .accrued_per_100(settlement_date)
+                .map_err(|_| DatedBondOptionError::InvalidInput);
         }
         let mut ai = 0.0;
         for c in &self.coupons {
@@ -376,24 +415,15 @@ impl DatedBondTerms {
             return Err(DatedBondOptionError::InvalidDates);
         }
         let mut out = Vec::with_capacity(self.coupons.len() + 1);
-        for c in &self.coupons {
-            if c.payment_date > settlement_date && c.coupon_per_100 > 0.0 {
-                let tau = self
-                    .coupon_dc
-                    .year_fraction(settlement_date, c.payment_date, None, None);
-                if !tau.is_finite() || tau <= 0.0 {
-                    return Err(DatedBondOptionError::InvalidDates);
-                }
-                out.push((c.payment_date, tau, c.coupon_per_100));
+        for (_, pay, amount) in self.cashflows_in_window(settlement_date, self.redemption_date) {
+            let tau = self
+                .coupon_dc
+                .year_fraction(settlement_date, pay, None, None);
+            if !tau.is_finite() || tau <= 0.0 {
+                return Err(DatedBondOptionError::InvalidDates);
             }
+            out.push((pay, tau, amount));
         }
-        let tau_red =
-            self.coupon_dc
-                .year_fraction(settlement_date, self.redemption_date, None, None);
-        if !tau_red.is_finite() || tau_red <= 0.0 {
-            return Err(DatedBondOptionError::InvalidDates);
-        }
-        out.push((self.redemption_date, tau_red, self.redemption_per_100));
         Ok(out)
     }
 

@@ -391,6 +391,146 @@ fn equity_index_and_trs_match_cpp_quantlib_pass_through_and_dual2_ad() {
 }
 
 #[test]
+fn perpetual_daily_funding_keeps_the_business_date_across_weekends() {
+    let friday = d(2024, 1, 5);
+    let cal = Arc::new(BitsetCalendar::weekend_only());
+    let daily = DatedPerpetualFutures::try_new(
+        PerpetualPayoffType::Linear,
+        PerpetualFundingType::FundingWithPreviousSpot,
+        PerpetualFundingInterval::Period(Period::Days(1)),
+        cal.clone(),
+        DayCounter::Business252(cal),
+    )
+    .unwrap();
+    let curve = FlatForwardCurve::new(friday, 0.03);
+    let mut schedule = PerpetualFundingSchedule::constant(0.01, 0.).unwrap();
+    schedule.max_t = 4. / 252.;
+    // Saturday, Sunday and Monday have the same business time. The next fixing is Tuesday.
+    close(
+        daily.fair_price(100., &curve, &curve, &schedule).unwrap(),
+        100.,
+        1e-12,
+    );
+}
+
+#[test]
+fn perpetual_funding_applies_the_quoted_rate_through_each_inclusive_knot() {
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let cal = Arc::new(BitsetCalendar::null_calendar());
+    for (interval, knot, count) in [
+        (
+            PerpetualFundingInterval::Period(Period::Months(1)),
+            11. / 12.,
+            12,
+        ),
+        (
+            PerpetualFundingInterval::Period(Period::Frequency(1, Frequency::Monthly)),
+            2.75,
+            34,
+        ),
+        (PerpetualFundingInterval::YearFraction(0.1), 1.5, 16),
+    ] {
+        let contract = DatedPerpetualFutures::try_new(
+            PerpetualPayoffType::Linear,
+            PerpetualFundingType::FundingWithPreviousSpot,
+            interval,
+            cal.clone(),
+            DayCounter::Act365Fixed,
+        )
+        .unwrap();
+        let schedule = PerpetualFundingSchedule::try_new(
+            vec![knot, 3.],
+            vec![0.1, 0.1],
+            vec![0.04, 0.01],
+            PerpetualFundingInterpolation::PiecewiseConstant,
+            4.,
+        )
+        .unwrap();
+        // The two constant regions have perpetual values 60 and 90.
+        close(
+            contract
+                .fair_price(100., &curve, &curve, &schedule)
+                .unwrap(),
+            60. + 30. * 1.1_f64.powi(-count),
+            1e-12,
+        );
+    }
+}
+
+#[test]
+fn matched_curves_cancel_the_funding_tail_even_for_tiny_rates() {
+    let curve = FlatForwardCurve::new(Date::EPOCH, Dual2::<1>::from_value(0.035));
+    for interval in [
+        PerpetualFundingInterval::YearFraction(0.25),
+        PerpetualFundingInterval::Continuous,
+    ] {
+        let contract = DatedPerpetualFutures::try_new(
+            PerpetualPayoffType::Linear,
+            PerpetualFundingType::FundingWithPreviousSpot,
+            interval,
+            Arc::new(BitsetCalendar::null_calendar()),
+            DayCounter::Act365Fixed,
+        )
+        .unwrap();
+        for rate in [1e-3, 1e-14, 1e-100, 1e-320] {
+            let mut schedule =
+                PerpetualFundingSchedule::constant(Dual2::variable(rate, 0), Dual2::zero())
+                    .unwrap();
+            schedule.max_t = 1.;
+            let price = contract
+                .fair_price(Dual2::from_value(100.), &curve, &curve, &schedule)
+                .unwrap();
+            close(price.val, 100., 1e-12);
+            close(price.d1[0], 0., 1e-12);
+            close(price.d2[0][0], 0., 1e-12);
+        }
+    }
+}
+
+#[test]
+fn perpetual_revalidates_the_schedule_and_rolls_back_failed_pricing() {
+    use ql_ad::{TapeScope, TapeVar};
+    let _guard = TapeScope::guard();
+    let rate = TapeScope::with_active(|t| t.input(0.01));
+    let curve = FlatForwardCurve::new(Date::EPOCH, TapeVar::from_f64(0.03));
+    let contract = DatedPerpetualFutures::try_new(
+        PerpetualPayoffType::Linear,
+        PerpetualFundingType::FundingWithPreviousSpot,
+        PerpetualFundingInterval::YearFraction(0.25),
+        Arc::new(BitsetCalendar::null_calendar()),
+        DayCounter::Act365Fixed,
+    )
+    .unwrap();
+    let mut schedule = PerpetualFundingSchedule::constant(rate, TapeVar::from_f64(0.02)).unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    let price = |s: &PerpetualFundingSchedule<TapeVar>| {
+        contract.fair_price(TapeVar::from_f64(100.), &curve, &curve, s)
+    };
+    schedule.max_t = 1.;
+    assert_eq!(price(&schedule), Err(DatedEquityTrsError::InvalidValue));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    schedule.max_t = 0.;
+    assert_eq!(price(&schedule), Err(DatedEquityTrsError::InvalidTerms));
+    schedule.max_t = 1.;
+    schedule.funding_rates.clear();
+    assert_eq!(price(&schedule), Err(DatedEquityTrsError::InvalidTerms));
+
+    // Reuse the same active quote at both knots after the failed trials.
+    // Equal discount curves give fair = spot * (1 - diff / rate).
+    let valid = PerpetualFundingSchedule::try_new(
+        vec![0., 1.],
+        vec![rate; 2],
+        vec![TapeVar::from_f64(0.005); 2],
+        PerpetualFundingInterpolation::Linear,
+        1.,
+    )
+    .unwrap();
+    let fair = price(&valid).unwrap();
+    close(fair.val(), 50., 1e-11);
+    close(TapeScope::gradient_from(fair).gradient(rate), 5_000., 1e-9);
+}
+
+#[test]
 fn perpetual_futures_matches_cpp_quantlib_ahj_closed_form_and_dual2_ad() {
     // Matches C++ QuantLib 2bcbddf [PERPETUALFUTURES] oracle & Ackerer-Hugonnier-Jermann (2024):
     let today = d(2025, 1, 15);
@@ -400,6 +540,8 @@ fn perpetual_futures_matches_cpp_quantlib_ahj_closed_form_and_dual2_ad() {
     let fgn = FlatForwardCurve::with_day_counter(today, 0.02, dc.clone());
 
     let sched_3m = PerpetualFundingSchedule::constant(0.01, 0.005).unwrap();
+    let mut early_tail = sched_3m.clone();
+    early_tail.max_t = 0.1;
     for (pt, ft, expected_cpp) in [
         (
             PerpetualPayoffType::Linear,
@@ -434,10 +576,17 @@ fn perpetual_futures_matches_cpp_quantlib_ahj_closed_form_and_dual2_ad() {
         // Matches C++ QuantLib within ~1e-7 (C++ uses dt=1e-4 FD forwardRate in tail, whereas
         // Rust uses exact analytical instantaneous_forward).
         close(fp, expected_cpp, 1e-6);
+        // Starting the geometric tail before the first payment keeps the quarterly tenor.
+        close(
+            pf.fair_price(10_000.0, &dom, &fgn, &early_tail).unwrap(),
+            fp,
+            1e-8,
+        );
         if pt == PerpetualPayoffType::Linear && ft == PerpetualFundingType::FundingWithPreviousSpot
         {
             // Exact infinite geometric series: 10000 * (0.005 / 1.01) / (1 - exp(0.02 * 0.25) / 1.01)
-            let exact_geom = 10_000.0 * (0.005 / 1.01) / (1.0 - (0.02_f64 * 0.25).exp() / 1.01);
+            // Evaluated in 60-digit decimal before rounding the result to f64.
+            let exact_geom = 10_025.104_584_997_943;
             close(fp, exact_geom, 1e-10);
         }
     }

@@ -2,7 +2,7 @@ use ql_models::{BatesParams, CosHestonEngine, HestonParams};
 use ql_pde::{
     AdiScheme, AsianAveragingSchedule, AsianStrikeType, Basket2dPayoff, Fd1dScheme,
     Fd2dBlackScholesSpec, FdBatesVanillaSpec, FdCevVanillaSpec, FdCirVanillaSpec, FdExerciseStyle,
-    FdSabrVanillaSpec, FdShoutSpec, VecerAsianSpec, analytic_2d_max_rainbow,
+    FdSabrVanillaSpec, FdShoutSpec, PdeError, VecerAsianSpec, analytic_2d_max_rainbow,
     analytic_2d_min_rainbow, analytic_cev_vanilla, analytic_margrabe_exchange,
     price_fd_2d_black_scholes, price_fd_bates_vanilla, price_fd_black_scholes_asian,
     price_fd_black_scholes_shout, price_fd_cev_vanilla, price_fd_cir_vanilla,
@@ -11,6 +11,262 @@ use ql_pde::{
 use ql_vol::{
     TwoAssetIntegration, TwoAssetLaw, TwoAssetModel, black_scholes_price, implied_black_vol,
 };
+
+#[test]
+fn fd_engines_reject_unrepresentable_grids_and_fixing_counts() {
+    let large = usize::MAX;
+    for result in [
+        price_fd_cev_vanilla(&FdCevVanillaSpec {
+            nx: large,
+            ..Default::default()
+        }),
+        price_fd_cir_vanilla(&FdCirVanillaSpec {
+            nr: large,
+            ..Default::default()
+        }),
+        price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+            nf: large,
+            ..Default::default()
+        }),
+        price_fd_bates_vanilla(&FdBatesVanillaSpec {
+            nv: large,
+            ..Default::default()
+        }),
+        price_fd_bates_vanilla(&FdBatesVanillaSpec {
+            gh_order: large,
+            ..Default::default()
+        }),
+        price_fd_2d_black_scholes(&Fd2dBlackScholesSpec {
+            nx2: large,
+            ..Default::default()
+        }),
+        price_fd_black_scholes_shout(&FdShoutSpec {
+            nt: large,
+            ..Default::default()
+        }),
+    ] {
+        assert_eq!(result, Err(PdeError::InvalidGrid));
+    }
+    assert_eq!(
+        price_vecer_asian(&VecerAsianSpec {
+            nz: large,
+            ..Default::default()
+        }),
+        Err(PdeError::InvalidGrid)
+    );
+    assert!(matches!(
+        price_vecer_asian(&VecerAsianSpec {
+            averaging: AsianAveragingSchedule::Discrete {
+                fixing_times: vec![0.5],
+                running_accumulator: 100.0,
+                past_fixings: large,
+            },
+            ..Default::default()
+        }),
+        Err(PdeError::InvalidParameters(_))
+    ));
+}
+
+#[test]
+fn fd_vanilla_deltas_at_expiry_match_signed_intrinsic() {
+    for (strike, is_call, delta) in [(90., true, 1.), (110., false, -1.), (100., true, 0.)] {
+        let expected = price_fd_cev_vanilla(&FdCevVanillaSpec {
+            f0: 100.,
+            strike,
+            is_call,
+            expiry: 0.,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(expected.delta, delta);
+        for value in [
+            price_fd_cir_vanilla(&FdCirVanillaSpec {
+                spot: 100.,
+                strike,
+                is_call,
+                expiry: 0.,
+                ..Default::default()
+            }),
+            price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+                f0: 100.,
+                strike,
+                is_call,
+                expiry: 0.,
+                ..Default::default()
+            }),
+            price_fd_bates_vanilla(&FdBatesVanillaSpec {
+                spot: 100.,
+                strike,
+                is_call,
+                expiry: 0.,
+                ..Default::default()
+            }),
+            price_fd_black_scholes_shout(&FdShoutSpec {
+                spot: 100.,
+                strike,
+                is_call,
+                expiry: 0.,
+                ..Default::default()
+            }),
+        ] {
+            assert_eq!(value, Ok(expected));
+        }
+    }
+}
+
+#[test]
+fn fd_prices_scale_with_the_units_of_spot_and_strike() {
+    let normalized_prices = |spot| {
+        let cev = price_fd_cev_vanilla(&FdCevVanillaSpec {
+            f0: spot,
+            strike: spot,
+            beta: 1.0,
+            nx: 81,
+            nt: 40,
+            ..Default::default()
+        })
+        .unwrap();
+        let sabr = price_fd_sabr_vanilla(&FdSabrVanillaSpec {
+            f0: spot,
+            strike: spot,
+            beta: 1.0,
+            alpha: 0.25,
+            nu: 0.0,
+            nf: 81,
+            na: 11,
+            nt: 40,
+            ..Default::default()
+        })
+        .unwrap();
+        let asian = price_vecer_asian(&VecerAsianSpec {
+            spot,
+            strike_type: AsianStrikeType::AveragePrice { strike: spot },
+            exercise: FdExerciseStyle::American,
+            nz: 61,
+            nt: 60,
+            ..Default::default()
+        })
+        .unwrap();
+        [cev.price / spot, sabr.price / spot, asian.price / spot]
+    };
+    for (small, reference) in normalized_prices(1e-15)
+        .into_iter()
+        .zip(normalized_prices(100.0))
+    {
+        assert!(
+            reference > 0.0 && (small - reference).abs() < 1e-10,
+            "{small} vs {reference}"
+        );
+    }
+}
+
+#[test]
+fn vecer_uses_each_fixing_once_near_a_grid_knot() {
+    let near_today = price_vecer_asian(&VecerAsianSpec {
+        rate: 0.,
+        nz: 61,
+        nt: 60,
+        averaging: AsianAveragingSchedule::Discrete {
+            fixing_times: vec![4e-14, 1.],
+            running_accumulator: 0.,
+            past_fixings: 0,
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(near_today.expected_average, 100.);
+    for exercise in [
+        FdExerciseStyle::European,
+        FdExerciseStyle::Bermudan(vec![1.0]),
+    ] {
+        let price = |offset| {
+            price_vecer_asian(&VecerAsianSpec {
+                rate: 0.02,
+                sigma: 0.2,
+                nz: 61,
+                nt: 60,
+                exercise: exercise.clone(),
+                averaging: AsianAveragingSchedule::Discrete {
+                    fixing_times: vec![0.5 + offset, 1.0],
+                    running_accumulator: 130.0,
+                    past_fixings: 1,
+                },
+                ..Default::default()
+            })
+            .unwrap()
+            .price
+        };
+        let reference = price(0.0);
+        for offset in [5e-13, 5e-12] {
+            let actual = price(offset);
+            assert!(
+                (actual - reference).abs() < 1e-7,
+                "{exercise:?} {actual} vs {reference}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bermudan_exercise_cannot_see_a_later_asian_fixing() {
+    let price = |exercise| {
+        price_vecer_asian(&VecerAsianSpec {
+            rate: 0.1,
+            sigma: 0.2,
+            is_call: false,
+            nz: 61,
+            nt: 60,
+            strike_type: AsianStrikeType::AveragePrice { strike: 120. },
+            exercise: FdExerciseStyle::Bermudan(vec![exercise]),
+            averaging: AsianAveragingSchedule::Discrete {
+                fixing_times: vec![0.5, 1.],
+                running_accumulator: 0.,
+                past_fixings: 0,
+            },
+            ..Default::default()
+        })
+        .unwrap()
+        .price
+    };
+    let before = price(0.5 - 1e-8);
+    let at = price(0.5);
+    assert!(at > before + 1.);
+    for gap in [1e-11, 5e-13, f64::EPSILON] {
+        assert!((price(0.5 - gap) - before).abs() < 1e-7);
+        assert!((price(0.5 + gap) - at).abs() < 1e-7);
+    }
+}
+
+#[test]
+fn vecer_single_fixing_on_a_short_step_matches_black_scholes() {
+    let expiry = 1.0 / 365.0;
+    for scheme in [
+        Fd1dScheme::TrBdf2,
+        Fd1dScheme::CrankNicolsonRannacher { rannacher_steps: 2 },
+    ] {
+        for fixing in [0.5 * expiry, expiry] {
+            let spec = VecerAsianSpec {
+                rate: 0.0,
+                expiry,
+                scheme,
+                nz: 501,
+                nt: 120,
+                averaging: AsianAveragingSchedule::Discrete {
+                    fixing_times: vec![fixing],
+                    running_accumulator: 0.0,
+                    past_fixings: 0,
+                },
+                ..Default::default()
+            };
+            let price = price_vecer_asian(&spec).unwrap().price;
+            let exact = black_scholes_price(spec.spot, 100.0, spec.sigma, fixing, 0.0, 0.0, true);
+            assert!(
+                (price - exact).abs() < 1e-4,
+                "{scheme:?} fixing={fixing}, {price} vs {exact}"
+            );
+        }
+    }
+}
 
 #[test]
 fn fd_cev_matches_analytic_cev_and_bsm_and_respects_early_exercise() {

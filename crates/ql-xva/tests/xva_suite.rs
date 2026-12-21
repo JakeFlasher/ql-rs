@@ -567,6 +567,96 @@ fn sa_ccr_empty_classes_and_forward_starting_ir() {
 }
 
 #[test]
+fn default_increments_and_fair_spreads_survive_small_scales() {
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let mut cube = NpvCube::new(1, vec![1.], 2);
+    for hazard in [1e-20_f64, 0.02] {
+        let loss = -(-hazard).exp_m1();
+        let fair = 0.6 * loss / (1.0 - 0.5 * loss);
+        for exposure in [1., 1e-25, 1e308] {
+            cube.data.fill(exposure);
+            let (protection, _, spread) =
+                try_price_contingent_cds(&cube, 0, None, &curve, hazard, 0.6, 0.01).unwrap();
+            let report = xva_f64(&cube, &curve, hazard, 0.0, 0.0);
+            for value in [report.cva, protection] {
+                assert!((value / (0.6 * loss * exposure) - 1.).abs() < 1e-14);
+            }
+            assert!((spread / fair - 1.).abs() < 1e-14);
+        }
+    }
+    // Both cash legs may be tiny, or an unscaled annuity may overflow,
+    // without changing the fair spread.
+    for (time, hazard, exposure) in [(1., 1e-200_f64, 1e-200), (5., 0.02, 1e308)] {
+        cube.times[0] = time;
+        cube.data.fill(exposure);
+        let (protection, premium, fair) =
+            try_price_contingent_cds(&cube, 0, None, &curve, hazard, 0.6, 0.02).unwrap();
+        let loss = -(-hazard * time).exp_m1();
+        let annuity = (1. - 0.5 * loss) * time;
+        assert_eq!(protection, 0.6 * loss * exposure);
+        assert!((premium / (0.02 * annuity * exposure) - 1.).abs() < 1e-14);
+        assert!((fair / (0.6 * loss / annuity) - 1.).abs() < 1e-14);
+    }
+}
+
+#[test]
+fn wrong_way_calibration_preserves_the_survival_curve_at_extreme_loadings() {
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let mut cube = NpvCube::new(1, vec![1.], 2);
+    cube.data.copy_from_slice(&[1., 3.]);
+    let value = |hazard, loading| {
+        ql_xva::compute_xva_with_wwr(&cube, &curve, None, hazard, 1., 0., 0., 1., loading)
+    };
+    assert_eq!(value(0., 100.).cva, 0.);
+    // At a marginal survival of 1/4, one path has effectively defaulted
+    // and the surviving path has a conditional survival probability of 1/2.
+    for (loading, funding) in [(100., 0.25), (-100., 0.75)] {
+        let result = value(4.0_f64.ln(), loading);
+        assert!((result.fva - funding).abs() < 1e-13);
+        assert!((result.cva - (2. - funding)).abs() < 1e-13);
+    }
+
+    let mut cube = NpvCube::new(1, vec![1., 2.], 2);
+    cube.data.fill(1.);
+    for hazard in [400., 720., 800.] {
+        let report =
+            ql_xva::compute_xva_with_wwr(&cube, &curve, None, hazard, 1., 0.01, 1., 1., 1.);
+        assert_eq!(report.cva, 1.);
+        assert_eq!(report.fva, (-hazard).exp() * (-0.01_f64).exp());
+    }
+}
+
+#[test]
+fn wrong_way_calibration_propagates_mixed_risk_at_zero_loading() {
+    use ql_ad::Dual2;
+    type D = Dual2<2>;
+    let curve = FlatForwardCurve::new(Date::EPOCH, D::zero());
+    let mut cube = NpvCube::new(1, vec![1.], 2);
+    cube.data.copy_from_slice(&[D::one(), D::from_value(3.)]);
+    // The paths have mean 2 and variance 1. At zero loading the calibration
+    // removes the mean, so the loading derivative is h exp(-h) times variance.
+    for h in [0., 0.25, 1.] {
+        let cva = ql_xva::compute_xva_with_wwr(
+            &cube,
+            &curve,
+            None,
+            D::variable(h, 0),
+            D::one(),
+            D::zero(),
+            D::zero(),
+            D::zero(),
+            D::variable(0., 1),
+        )
+        .cva;
+        let s = (-h).exp();
+        assert!((cva.d1[0] - 2. * s).abs() < 1e-13);
+        assert!((cva.d1[1] - h * s).abs() < 1e-13);
+        assert!((cva.d2[0][1] - (1. - h) * s).abs() < 1e-13);
+        assert!(cva.d2[1][1].abs() < 1e-13);
+    }
+}
+
+#[test]
 fn wwr_zero_preserves_ad_and_epe() {
     use ql_ad::Dual;
     let mut cube = NpvCube::<Dual<2>>::new(1, vec![0.0, 1.0, 2.0], 2);

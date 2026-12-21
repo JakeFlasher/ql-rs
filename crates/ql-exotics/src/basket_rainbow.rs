@@ -1,7 +1,7 @@
 #![allow(clippy::excessive_precision)]
 use ql_ad::Real;
 use ql_math::bivariate_normal_cdf;
-use ql_vol::black_scholes_price;
+use ql_vol::{black_scholes_price, black76_undiscounted};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RainbowKind {
@@ -27,78 +27,86 @@ impl StulzRainbowEngine {
         t: T,
         kind: RainbowKind,
     ) -> T {
-        let sqrt_t = t.sqrt();
-        let df_q1 = (-q1 * t).exp();
-        let df_q2 = (-q2 * t).exp();
-        let df_r = (-r * t).exp();
-        if k.val() <= 0.0 {
-            return match kind {
-                RainbowKind::CallOnMin => {
-                    Self::expected_min(s1, s2, q1, q2, v1, v2, rho, t, sqrt_t, df_q1, df_q2)
-                }
-                RainbowKind::CallOnMax => {
-                    s1 * df_q1 + s2 * df_q2
-                        - Self::expected_min(s1, s2, q1, q2, v1, v2, rho, t, sqrt_t, df_q1, df_q2)
-                }
-                RainbowKind::PutOnMin | RainbowKind::PutOnMax => T::zero(),
+        use RainbowKind::*;
+        let call = matches!(kind, CallOnMin | CallOnMax);
+        let on_min = matches!(kind, CallOnMin | PutOnMin);
+        let a = s1 * (-q1 * t).exp();
+        let b = s2 * (-q2 * t).exp();
+        let strike = k * (-r * t).exp();
+        let dv = v1 - v2;
+        let variance = dv * dv + (T::one() - rho) * v1 * v2 * 2.;
+        if t.val() <= 0. || variance.val() == 0. {
+            // With a deterministic asset ratio the ordering is known.
+            let (asset, vol) = if (a.val() <= b.val()) == on_min {
+                (a, v1)
+            } else {
+                (b, v2)
+            };
+            return black76_undiscounted(asset, strike, vol, t, call);
+        }
+
+        let sig = variance.sqrt();
+        let first_fixed = v1.val() == 0. || s1.val() == 0.;
+        if first_fixed || v2.val() == 0. || s2.val() == 0. {
+            // A call on the minimum or put on the maximum is a capped vanilla.
+            // Use exchange volatility at the cap to retain risk in the fixed leg.
+            let (fixed, other, vol) = if first_fixed { (a, b, v2) } else { (b, a, v1) };
+            let cash = if call { fixed - strike } else { strike - fixed };
+            let vanilla = || black76_undiscounted(other, strike, vol, t, call);
+            let capped = call == on_min;
+            if cash.val() <= 0. {
+                return if capped { T::zero() } else { vanilla() };
+            }
+            let exchange = black76_undiscounted(other, fixed, sig, t, call);
+            return if capped {
+                vanilla() - exchange
+            } else {
+                cash + exchange
             };
         }
-        // Stulz (1982) image formula for a call on the minimum.
-        let variance = (v1 * v1 + v2 * v2 - rho * v1 * v2 * 2.0).max_val(T::from_f64(1e-16));
-        let sig = variance.sqrt();
-        let sig_t = (variance * t).sqrt().max_val(T::from_f64(1e-8));
+
+        let sig_t = (variance * t).sqrt();
         let d = ((s1 / s2).ln() + (q2 - q1 + variance * 0.5) * t) / sig_t;
+        let expected = || {
+            let min = a * (-d).norm_cdf() + b * (d - sig_t).norm_cdf();
+            if on_min { min } else { a + b - min }
+        };
+        if k.val() <= 0. {
+            return if call { expected() - strike } else { T::zero() };
+        }
+
+        // Stulz (1982) call on the minimum and min/max parity.
+        let sqrt_t = t.sqrt();
         let st1 = v1 * sqrt_t;
         let st2 = v2 * sqrt_t;
         let y1 = ((s1 / k).ln() + (r - q1 + v1 * v1 * 0.5) * t) / st1;
         let y2 = ((s2 / k).ln() + (r - q2 + v2 * v2 * 0.5) * t) / st2;
-        let rho1 = (v1 - rho * v2) / sig;
-        let rho2 = (v2 - rho * v1) / sig;
-        let cmin = s1 * df_q1 * bivariate_normal_cdf(y1, -d, -rho1)
-            + s2 * df_q2 * bivariate_normal_cdf(y2, d - sig_t, -rho2)
-            - k * df_r * bivariate_normal_cdf(y1 - st1, y2 - st2, rho);
-        match kind {
-            RainbowKind::CallOnMin => cmin,
-            RainbowKind::CallOnMax => {
-                let c1 = black_scholes_price(s1, k, v1, t, r, q1, true);
-                let c2 = black_scholes_price(s2, k, v2, t, r, q2, true);
-                c1 + c2 - cmin
+        // A projected correlation can round one ulp outside the unit interval.
+        let projected = |loading: T| {
+            let ratio = loading / sig;
+            if rho.val().abs() == 1. || ratio.val().abs() >= 1. {
+                T::from_f64(ratio.val().signum())
+            } else {
+                ratio
             }
-            RainbowKind::PutOnMin => {
-                let emin = Self::expected_min(s1, s2, q1, q2, v1, v2, rho, t, sqrt_t, df_q1, df_q2);
-                cmin - emin + k * df_r
-            }
-            RainbowKind::PutOnMax => {
-                let c1 = black_scholes_price(s1, k, v1, t, r, q1, true);
-                let c2 = black_scholes_price(s2, k, v2, t, r, q2, true);
-                let cmax = c1 + c2 - cmin;
-                let emin = Self::expected_min(s1, s2, q1, q2, v1, v2, rho, t, sqrt_t, df_q1, df_q2);
-                let emax = s1 * df_q1 + s2 * df_q2 - emin;
-                cmax - emax + k * df_r
-            }
+        };
+        let rho1 = projected((-rho).mul_add(v2, v1));
+        let rho2 = projected((-rho).mul_add(v1, v2));
+        let cmin = a * bivariate_normal_cdf(y1, -d, -rho1)
+            + b * bivariate_normal_cdf(y2, d - sig_t, -rho2)
+            - strike * bivariate_normal_cdf(y1 - st1, y2 - st2, rho);
+        let value = if on_min {
+            cmin
+        } else {
+            black_scholes_price(s1, k, v1, t, r, q1, true)
+                + black_scholes_price(s2, k, v2, t, r, q2, true)
+                - cmin
+        };
+        if call {
+            value
+        } else {
+            value - expected() + strike
         }
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn expected_min<T: Real>(
-        s1: T,
-        s2: T,
-        q1: T,
-        q2: T,
-        v1: T,
-        v2: T,
-        rho: T,
-        t: T,
-        sqrt_t: T,
-        df_q1: T,
-        df_q2: T,
-    ) -> T {
-        let var = (v1 * v1 + v2 * v2 - rho * 2.0 * v1 * v2).max_val(T::from_f64(1e-14));
-        let st = var.sqrt() * sqrt_t;
-        if st.val() < 1e-8 {
-            return (s1 * df_q1).min_val(s2 * df_q2);
-        }
-        let d = ((s1 / s2).ln() + (q2 - q1 + var * 0.5) * t) / st;
-        s1 * df_q1 * (-d).norm_cdf() + s2 * df_q2 * (d - st).norm_cdf()
     }
 }
 

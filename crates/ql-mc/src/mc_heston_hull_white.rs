@@ -237,10 +237,9 @@ impl McHestonHullWhiteEngine {
         let h = &self.heston;
         if !spot.is_finite()
             || spot <= 0.0
-            || [self.hw_a, h.v0, h.kappa, h.theta, h.sigma_v]
-                .iter()
-                .any(|&v| !v.is_finite() || v < 0.0)
-            || !(-1.0..=1.0).contains(&h.rho)
+            || !self.hw_a.is_finite()
+            || self.hw_a < 0.0
+            || !h.is_valid()
             || (h.rho - self.correlations.rho_sv).abs() > 1e-12
         {
             return Err(McHestonHullWhiteError::InvalidInput(

@@ -31,7 +31,11 @@ pub struct CommodityFuturesCurve<T: Real> {
     pub seasonal: SeasonalParams<T>,
 }
 impl<T: Real> CommodityFuturesCurve<T> {
-    fn validate_pillars(times: &[T], market_futures: &[T]) -> Result<(), CommodityError> {
+    fn try_from_pillars(
+        times: Vec<T>,
+        market_futures: &[T],
+        seasonal: SeasonalParams<T>,
+    ) -> Result<Self, CommodityError> {
         if times.is_empty() || times.len() != market_futures.len() {
             return Err(CommodityError::InvalidInput(
                 "futures pillars must be non-empty and have matching lengths".into(),
@@ -49,37 +53,47 @@ impl<T: Real> CommodityFuturesCurve<T> {
                 "futures pillar times must be strictly increasing".into(),
             ));
         }
-        Ok(())
+        if ![seasonal.a1, seasonal.b1, seasonal.a2, seasonal.b2]
+            .iter()
+            .all(Real::all_lanes_finite)
+        {
+            return Err(CommodityError::InvalidInput(
+                "non-finite seasonality".into(),
+            ));
+        }
+        TapeScope::rollback_on_err(|| {
+            let mut log_base_forwards = Vec::with_capacity(times.len());
+            for (&t, &f) in times.iter().zip(market_futures) {
+                let base = f.ln() - seasonal.factor(t);
+                if !base.all_lanes_finite() {
+                    return Err(CommodityError::InvalidInput(
+                        "non-finite deseasonalized log forward".into(),
+                    ));
+                }
+                log_base_forwards.push(base);
+            }
+            Ok(Self {
+                times,
+                log_base_forwards,
+                seasonal,
+            })
+        })
     }
 
-    /// Construct a curve from futures pillars with a flat (zero) seasonal
-    /// component.  The convenience constructor keeps storage/arbitrage
-    /// callers concise while `from_futures_pillars` remains available for
-    /// calibrated seasonal curves.
+    /// Futures curve with zero seasonality.
     pub fn new(times: Vec<f64>, market_futures: Vec<T>) -> Result<Self, String> {
-        TapeScope::rollback_on_err(|| {
-            if times.is_empty()
-                || times.len() != market_futures.len()
-                || times.iter().any(|&t| !t.is_finite() || t < 0.0)
-                || times.windows(2).any(|w| w[1] <= w[0])
-                || market_futures
-                    .iter()
-                    .any(|f| !f.all_lanes_finite() || f.val() <= 0.0)
-            {
-                return Err("invalid futures curve pillars".to_string());
-            }
-            let times_t = times.into_iter().map(T::from_f64).collect::<Vec<_>>();
-            Ok(Self::from_futures_pillars(
-                times_t,
-                &market_futures,
-                SeasonalParams {
-                    a1: T::zero(),
-                    b1: T::zero(),
-                    a2: T::zero(),
-                    b2: T::zero(),
-                },
-            ))
-        })
+        let zero = T::zero();
+        Self::try_from_pillars(
+            times.into_iter().map(T::from_f64).collect(),
+            &market_futures,
+            SeasonalParams {
+                a1: zero,
+                b1: zero,
+                a2: zero,
+                b2: zero,
+            },
+        )
+        .map_err(|_| "invalid futures curve pillars".to_owned())
     }
 
     pub fn new_typed(times: Vec<f64>, market_futures: Vec<T>) -> Result<Self, CommodityError> {
@@ -95,20 +109,15 @@ impl<T: Real> CommodityFuturesCurve<T> {
         // retained pillars; an empty curve represents a pure seasonal shell.
         let n = times.len().min(market_futures.len());
         times.truncate(n);
-        if n != 0 {
-            Self::validate_pillars(&times, &market_futures[..n])
-                .expect("valid strictly increasing futures pillars");
+        if n == 0 {
+            return Self {
+                times,
+                log_base_forwards: Vec::new(),
+                seasonal,
+            };
         }
-        let log_base_forwards = times
-            .iter()
-            .zip(&market_futures[..n])
-            .map(|(t, f)| f.ln() - seasonal.factor(*t))
-            .collect();
-        Self {
-            times,
-            log_base_forwards,
-            seasonal,
-        }
+        Self::try_from_pillars(times, &market_futures[..n], seasonal)
+            .expect("valid strictly increasing futures pillars")
     }
     pub fn futures_price(&self, t: T) -> T {
         if !t.all_lanes_finite() {
@@ -161,6 +170,7 @@ impl<T: Real> CommodityFuturesCurve<T> {
 pub struct CalibratedCommodityCurve {
     pub times: Vec<f64>,
     pub market_futures: Vec<f64>,
+    /// Calibration snapshot. Pricing and risk rebuild from the current public inputs.
     pub log_base_forwards: Vec<f64>,
     pub seasonal: SeasonalParams<f64>,
 }
@@ -170,16 +180,11 @@ impl CalibratedCommodityCurve {
         market_futures: Vec<f64>,
         seasonal: SeasonalParams<f64>,
     ) -> Result<Self, CommodityError> {
-        CommodityFuturesCurve::<f64>::validate_pillars(&times, &market_futures)?;
-        let log_base_forwards = times
-            .iter()
-            .zip(&market_futures)
-            .map(|(&t, &f)| f.ln() - seasonal.factor(t))
-            .collect();
+        let curve = CommodityFuturesCurve::try_from_pillars(times, &market_futures, seasonal)?;
         Ok(Self {
-            times,
+            times: curve.times,
             market_futures,
-            log_base_forwards,
+            log_base_forwards: curve.log_base_forwards,
             seasonal,
         })
     }
@@ -208,44 +213,35 @@ impl CalibratedCommodityCurve {
             self.seasonal,
         )
     }
+    fn lifted_curve<T: Real>(&self, log_base_forwards: Vec<T>) -> CommodityFuturesCurve<T> {
+        CommodityFuturesCurve {
+            times: self.times[..log_base_forwards.len()]
+                .iter()
+                .copied()
+                .map(T::from_f64)
+                .collect(),
+            log_base_forwards,
+            seasonal: SeasonalParams {
+                a1: T::from_f64(self.seasonal.a1),
+                b1: T::from_f64(self.seasonal.b1),
+                a2: T::from_f64(self.seasonal.a2),
+                b2: T::from_f64(self.seasonal.b2),
+            },
+        }
+    }
+
     pub fn dp_dfutures<F>(&self, pricer: F) -> (f64, Vec<f64>)
     where
         F: Fn(&CommodityFuturesCurve<Dual<1>>) -> Dual<1>,
     {
-        let n = self
-            .times
-            .len()
-            .min(self.market_futures.len())
-            .min(self.log_base_forwards.len());
-        if n == 0 {
-            return (0.0, Vec::new());
+        let state = self.curve().log_base_forwards;
+        let mut curve = self.lifted_curve(state.iter().copied().map(Dual::from_value).collect());
+        if state.is_empty() {
+            return (pricer(&curve).val, Vec::new());
         }
-        let mut out = Vec::with_capacity(n);
-        let times = self
-            .times
-            .iter()
-            .take(n)
-            .map(|&x| Dual::from_value(x))
-            .collect::<Vec<_>>();
-        let theta = self
-            .log_base_forwards
-            .iter()
-            .take(n)
-            .map(|&x| Dual::from_value(x))
-            .collect::<Vec<_>>();
-        let seasonal = SeasonalParams {
-            a1: Dual::from_value(self.seasonal.a1),
-            b1: Dual::from_value(self.seasonal.b1),
-            a2: Dual::from_value(self.seasonal.a2),
-            b2: Dual::from_value(self.seasonal.b2),
-        };
-        let mut curve = CommodityFuturesCurve {
-            times,
-            log_base_forwards: theta,
-            seasonal,
-        };
+        let mut out = Vec::with_capacity(state.len());
         let mut value = 0.0;
-        for j in 0..n {
+        for j in 0..state.len() {
             curve.log_base_forwards[j].d[0] = 1.0;
             let result = pricer(&curve);
             if j == 0 {
@@ -265,21 +261,11 @@ impl CalibratedCommodityCurve {
     where
         F: FnOnce(&CommodityFuturesCurve<TapeVar<f64>>) -> TapeVar<f64>,
     {
-        let (value, mut deltas) = TapeScope::value_and_gradient(&self.log_base_forwards, |vars| {
-            let curve = CommodityFuturesCurve {
-                times: self.times.iter().map(|&x| TapeVar::from_f64(x)).collect(),
-                log_base_forwards: vars.to_vec(),
-                seasonal: SeasonalParams {
-                    a1: TapeVar::from_f64(self.seasonal.a1),
-                    b1: TapeVar::from_f64(self.seasonal.b1),
-                    a2: TapeVar::from_f64(self.seasonal.a2),
-                    b2: TapeVar::from_f64(self.seasonal.b2),
-                },
-            };
-            pricer(&curve)
-        });
-        for (j, delta) in deltas.iter_mut().enumerate() {
-            *delta /= self.market_futures[j];
+        let state = self.curve().log_base_forwards;
+        let (value, mut deltas) =
+            TapeScope::value_and_gradient(&state, |vars| pricer(&self.lifted_curve(vars.to_vec())));
+        for (delta, quote) in deltas.iter_mut().zip(&self.market_futures) {
+            *delta /= quote;
         }
         (value, deltas)
     }

@@ -729,6 +729,31 @@ fn notice_bond<T: Real>(spot: T) -> ConvertibleBondSpec<T> {
 }
 
 #[test]
+fn failed_notice_countdown_restores_the_callers_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    let guard = TapeScope::guard_with_hessian();
+    let spot = TapeScope::with_active(|tape| tape.input(12.));
+    let mut bond = notice_bond(spot);
+    bond.rate = TapeVar::from_f64(0.3);
+    let spec = NoticePeriodConvertibleSpec {
+        bond,
+        notice_period: TapeVar::from_f64(0.8),
+        soft_call_trigger_spot: TapeVar::from_f64(11.),
+        dividend_time: None,
+        dividend_amount: TapeVar::zero(),
+    };
+    let before = TapeScope::with_active(|tape| tape.len());
+    // The main grid is admissible. A single step over the full notice is not.
+    for (main, substeps) in [(12, 1), (12, 0), (usize::MAX, 1), (1, usize::MAX)] {
+        assert!(try_price_convertible_bond_with_notice(&spec, main, substeps).is_err());
+        assert_eq!(TapeScope::with_active(|tape| tape.len()), before);
+    }
+    let (price, _) = try_price_convertible_bond_with_notice(&spec, 12, 4).unwrap();
+    assert!(price.val() >= 120. - 1e-10);
+    let _ = guard.stop();
+}
+
+#[test]
 fn notice_shout_pre_dividend_protection_and_zero_notice_limit() {
     let spec = NoticePeriodConvertibleSpec {
         bond: notice_bond(12.0),
@@ -4348,31 +4373,235 @@ fn nss_loading_crossover_jets_match_integrated_forward() {
 }
 
 #[test]
+fn monthly_mortgages_repay_the_last_balance_at_any_scale() {
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    for (face, wac) in [
+        (100., 1.25e-13),
+        (100., 1.21e-13),
+        (1e-13, 0.),
+        (1e-20, 0.05),
+    ] {
+        let s = AgencyMbsSpec {
+            original_balance: face,
+            wac,
+            pass_through_rate: 0.,
+            term_months: 1,
+            seasoning_months: 0,
+            prepayment: PrepaymentModel::ConstantCpr(0.),
+        };
+        let (price, wal) = price_agency_mbs(&s, &curve, 0.);
+        assert_eq!(price, face);
+        assert!((wal - 1. / 12.).abs() < 1e-15);
+        assert!(solve_mbs_oas(&s, &curve, face).unwrap().abs() < 1e-13);
+        let strip = analyze_davidson_levin_mbs_io_po_strips(&DavidsonLevinIoPoStripMbsSpec {
+            notional: face,
+            wac_annual: wac,
+            pass_through_coupon_annual: 0.,
+            current_mortgage_rate: 0.,
+            discount_rate_annual: 0.,
+            remaining_months: 1,
+            loan_age_months: 0,
+            turnover_base_cpr: 0.,
+            max_refi_cpr: 0.,
+            refi_slope: 0.,
+            refi_threshold_spread: 0.,
+            burnout_exponent: 0.,
+            rate_bump_bps: 1.,
+        });
+        assert_eq!(strip.po_strip_price, face);
+        assert_eq!(strip.strip_replication_error, 0.);
+        assert!((strip.weighted_average_life_years - wal).abs() < 1e-15);
+        assert!((strip.po_effective_duration - wal).abs() < 1e-10);
+        let pool = price_specified_pool_mbs(
+            &SpecifiedPoolMbsSpec {
+                original_balance: face,
+                wac,
+                pass_through_rate: 0.,
+                term_months: 1,
+                seasoning_months: 0,
+                cpr_min: 0.1,
+                cpr_max: 0.1,
+                refi_slope: 0.,
+                refi_inflection: 0.,
+                primary_secondary_spread: 0.,
+                cdr: 0.12,
+                loss_severity: 0.5,
+            },
+            &curve,
+            0.,
+        );
+        assert!(((pool.pv + pool.total_credit_loss) / face - 1.).abs() < 1e-15);
+        assert_eq!(pool.total_prepaid_principal, 0.);
+        assert!((pool.wal - wal).abs() < 1e-15);
+    }
+}
+
+#[test]
+fn monthly_mortgage_paydown_is_smooth_at_zero_wac() {
+    type D = Dual2<2>;
+    let c = D::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(0.));
+    let wac = D::variable(0., 0);
+    let cpr = D::variable(0.06, 1);
+    let s = AgencyMbsSpec {
+        original_balance: c(1.),
+        wac,
+        pass_through_rate: c(0.),
+        term_months: 2,
+        seasoning_months: 0,
+        prepayment: PrepaymentModel::ConstantCpr(cpr),
+    };
+    // The first scheduled installment returns 1/(2 + monthly WAC) of principal.
+    let survivor = (D::one() - 1. / (wac / 12. + 2.)) * (D::one() - cpr).powf(1. / 12.);
+    let (price, wal) = price_agency_mbs(&s, &curve, c(0.));
+    assert_dual2_jets_close(price, c(1.), [1e-14; 3], false);
+    assert_dual2_jets_close(wal, (D::one() + survivor) / 12., [1e-14; 3], false);
+    let roll = analyze_tba_dollar_roll(&TbaDollarRollSpec {
+        front_clean_price: c(100.),
+        back_clean_price: c(100.),
+        wac,
+        pass_through_rate: c(0.),
+        remaining_months: 2,
+        front_accrued_fraction: 0.,
+        back_accrued_fraction: 0.,
+        roll_period_years: 1. / 12.,
+        assumed_cpr: cpr,
+        repo_rate: c(0.),
+    });
+    assert_dual2_jets_close(roll.surviving_factor, survivor, [1e-14; 3], false);
+}
+
+#[test]
+fn monthly_principal_matches_geometric_weights_at_extreme_rates() {
+    let c = Dual2::<1>::from_value;
+    let curve = FlatForwardCurve::new(Date::EPOCH, c(1.));
+    for wac in [12., -10.8] {
+        let s = AgencyMbsSpec {
+            original_balance: c(1.),
+            wac: Dual2::variable(wac, 0),
+            pass_through_rate: c(0.),
+            term_months: 360,
+            seasoning_months: 0,
+            prepayment: PrepaymentModel::ConstantCpr(c(0.)),
+        };
+        // With level payments, each principal payment grows by 1 + monthly WAC.
+        let (mut weight, mut sum, mut pv) = (c(1.), c(0.), c(0.));
+        for month in 1..=s.term_months {
+            sum += weight;
+            pv += weight * curve.discount_factor(month as f64 / 12.);
+            weight *= s.wac / 12. + 1.;
+        }
+        let (actual, _) = price_agency_mbs(&s, &curve, c(0.));
+        assert_dual2_jets_close(actual / (pv / sum), c(1.), [1e-12, 1e-11, 1e-9], false);
+    }
+}
+
+#[test]
+fn monthly_cmo_preserves_pac_priority_and_pool_value() {
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.03);
+    for face in [100., 1e-13, 1e-20] {
+        let mut s = CmoWaterfallSpec {
+            original_balance: face,
+            wac: 0.,
+            pass_through_rate: 0.,
+            term_months: 2,
+            psa_speed: 200.,
+            pac_collar_psa: Some((0., 400.)),
+            tranches: vec![
+                CmoTrancheSpec {
+                    initial_balance: face * 0.4,
+                    coupon_rate: 0.01,
+                    is_pac: false,
+                },
+                CmoTrancheSpec {
+                    initial_balance: face * 0.6,
+                    coupon_rate: 0.01,
+                    is_pac: true,
+                },
+            ],
+        };
+        let first = 1. - 0.5 * (1. - 0.004_f64).powf(1. / 12.);
+        let value = |a: f64, b: f64| {
+            a * curve.discount_factor(1. / 12.) + b * curve.discount_factor(2. / 12.)
+        };
+        for collar in [Some((0., 400.)), None] {
+            s.pac_collar_psa = collar;
+            let r = price_cmo_waterfall(&s, &curve, 0.);
+            let senior = if collar.is_some() { 0.5 } else { first - 0.4 };
+            assert!((r.tranches[1].pv / face - value(senior, 0.6 - senior)).abs() < 1e-14);
+            assert!((r.total_structure_pv / face - value(first, 1. - first)).abs() < 1e-14);
+            assert!(((r.pool_pv - r.total_structure_pv) / face).abs() < 1e-14);
+            assert!((r.pool_wal - (2. - first) / 12.).abs() < 1e-14);
+        }
+    }
+}
+
+fn zero_prepayment_mbs<T: Real>(
+    face: T,
+    market_price: T,
+    term_months: usize,
+) -> MbsBurnoutOasSpec<T> {
+    MbsBurnoutOasSpec {
+        market_price,
+        original_balance: face,
+        wac: T::zero(),
+        pass_through_rate: T::zero(),
+        term_months,
+        seasoning_months: 0,
+        turnover_cpr: T::zero(),
+        max_refi_cpr: T::zero(),
+        refi_slope: T::one(),
+        refi_incentive_threshold: T::zero(),
+        burnout_beta: T::zero(),
+        primary_secondary_spread: T::zero(),
+    }
+}
+
+#[test]
+fn monthly_mortgage_oas_preserves_units_and_rejects_bad_inputs() {
+    use ql_ad::{TapeScope, TapeVar};
+    let curve = FlatForwardCurve::new(Date::EPOCH, 0.);
+    let agency = AgencyMbsSpec {
+        original_balance: 100.,
+        wac: f64::NAN,
+        pass_through_rate: 0.,
+        term_months: 1,
+        seasoning_months: 0,
+        prepayment: PrepaymentModel::ConstantCpr(0.),
+    };
+    assert_eq!(
+        solve_mbs_oas(&agency, &curve, 100.),
+        Err(FixedIncomeError::InvalidInput)
+    );
+    for (face, rate) in [(100., 0.03), (1e-20, 0.03), (100., 360.)] {
+        let curve = FlatForwardCurve::new(Date::EPOCH, rate);
+        let s = zero_prepayment_mbs(face, face * curve.discount_factor(1. / 12.), 1);
+        let r = try_analyze_mbs_burnout_oas_ad(&s, &curve).unwrap();
+        assert!(r.oas.abs() < 1e-12);
+        assert!((r.wal - 1. / 12.).abs() < 1e-14);
+        assert!((r.option_adjusted_duration - r.wal).abs() < 1e-10);
+        assert!((r.option_adjusted_convexity - r.wal * r.wal).abs() < 1e-6);
+    }
+    let huge = zero_prepayment_mbs(100., 100., usize::MAX);
+    assert!(try_analyze_mbs_burnout_oas_ad(&huge, &curve).is_err());
+    let _guard = TapeScope::guard();
+    let rate = TapeScope::with_active(|t| t.input(5000.));
+    let s = zero_prepayment_mbs(TapeVar::one(), TapeVar::one(), 2);
+    let before = TapeScope::with_active(|t| t.len());
+    let curve = FlatForwardCurve::new(Date::EPOCH, rate);
+    assert!(try_analyze_mbs_burnout_oas_ad(&s, &curve).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
 fn zero_rate_amortization_and_mbs_oas_mixed_lift() {
-    use ql_ad::{Dual2, Real};
-    use ql_curves::FlatForwardCurve;
-    use ql_fixed_income::{MbsBurnoutOasSpec, analyze_mbs_burnout_oas_ad, sinking_notionals};
-    use ql_time::Date;
     type D = Dual2<1>;
     let c = D::from_value;
     let balances = sinking_notionals(2, D::variable(0.0, 0), 1, c(100.0));
     assert_eq!(balances[1].val, 50.0);
     assert!((balances[1].d1[0] - 25.0).abs() < 1e-13);
     assert!((balances[1].d2[0][0] + 25.0).abs() < 1e-12);
-    let s = MbsBurnoutOasSpec {
-        market_price: D::variable(95.0, 0),
-        original_balance: c(100.0),
-        wac: c(0.0),
-        pass_through_rate: c(0.0),
-        term_months: 2,
-        seasoning_months: 0,
-        turnover_cpr: c(0.0),
-        max_refi_cpr: c(0.0),
-        refi_slope: c(1.0),
-        refi_incentive_threshold: c(0.0),
-        burnout_beta: c(0.0),
-        primary_secondary_spread: c(0.0),
-    };
+    let s = zero_prepayment_mbs(c(100.), D::variable(95., 0), 2);
     let curve = FlatForwardCurve::new(Date(0), c(0.02));
     let got = analyze_mbs_burnout_oas_ad(&s, &curve).oas;
     let z = ((c(1.0) + s.market_price * 0.08).sqrt() - 1.0) * 0.5;
@@ -4384,42 +4613,21 @@ fn zero_rate_amortization_and_mbs_oas_mixed_lift() {
 
 #[test]
 fn hoisted_mbs_schedule_matches_level_payment_cashflows() {
-    use ql_ad::{Dual2, Real};
-    use ql_curves::{FlatForwardCurve, YieldTermStructure};
-    use ql_fixed_income::{MbsBurnoutOasSpec, price_mbs_with_burnout};
-    use ql_time::Date;
     type D = Dual2<2>;
     let c = D::from_value;
-    let assert_jet = |got: D, expected: D, tol: f64| {
-        for (a, b) in std::iter::once(got.val)
-            .chain(got.d1)
-            .chain(got.d2.into_iter().flatten())
-            .zip(
-                std::iter::once(expected.val)
-                    .chain(expected.d1)
-                    .chain(expected.d2.into_iter().flatten()),
-            )
-        {
-            assert!(
-                (a - b).abs() < tol * b.abs().max(1.0),
-                "{got:?} vs {expected:?}"
-            );
-        }
-    };
     for wac in [0.0, 0.06] {
         let spec = MbsBurnoutOasSpec {
-            market_price: c(95.0),
-            original_balance: c(100.0),
             wac: D::variable(wac, 0),
             pass_through_rate: c(0.04),
-            term_months: 360,
+            ..zero_prepayment_mbs(c(100.), c(95.), 360)
+        };
+        let agency = AgencyMbsSpec {
+            original_balance: spec.original_balance,
+            wac: spec.wac,
+            pass_through_rate: spec.pass_through_rate,
+            term_months: spec.term_months,
             seasoning_months: 0,
-            turnover_cpr: c(0.0),
-            max_refi_cpr: c(0.0),
-            refi_slope: c(1.0),
-            refi_incentive_threshold: c(0.0),
-            burnout_beta: c(0.0),
-            primary_secondary_spread: c(0.0),
+            prepayment: PrepaymentModel::ConstantCpr(c(0.)),
         };
         let curve = FlatForwardCurve::new(Date(0), D::variable(0.02, 1));
         let r = spec.wac / 12.0;
@@ -4448,8 +4656,15 @@ fn hoisted_mbs_schedule_matches_level_payment_cashflows() {
                 principal_time += principal * t;
                 balance -= principal;
             }
-            assert_jet(pv, expected_pv, 5e-10);
-            assert_jet(wal, principal_time / spec.original_balance, 5e-10);
+            for (p, life) in [(pv, wal), price_agency_mbs(&agency, &curve, c(oas))] {
+                assert_dual2_jets_close(p, expected_pv, [5e-10; 3], true);
+                assert_dual2_jets_close(
+                    life,
+                    principal_time / spec.original_balance,
+                    [5e-10; 3],
+                    true,
+                );
+            }
             assert_eq!(burnout, D::one());
         }
     }

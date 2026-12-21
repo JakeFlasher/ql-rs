@@ -18,45 +18,43 @@ pub fn try_fit_pca(mat: &[Vec<f64>], center: bool) -> Result<PcaDecomposition, D
     if d == 0 || d > (isize::MAX as usize / size_of::<f64>()).isqrt() {
         return Err(DmlError::InvalidInput("invalid PCA dimensions".into()));
     }
-    let mut scales = vec![0.0_f64; d];
+    // Choose the point in each column's range nearest zero. A local origin
+    // retains small variations, while mixed signs need no translation.
+    let mut origin = if center { mat[0].clone() } else { vec![0.; d] };
     for row in mat {
         if row.len() != d || row.iter().any(|v| !v.is_finite()) {
             return Err(DmlError::InvalidInput(
                 "PCA observations must have equal finite dimensions".into(),
             ));
         }
-        for (scale, value) in scales.iter_mut().zip(row) {
-            *scale = scale.max(value.abs());
+        for (o, &x) in origin.iter_mut().zip(row) {
+            *o = 0.0_f64.clamp(o.min(x), o.max(x));
         }
     }
 
-    // Keep the common scale when squared deviations fit. For extreme
-    // columns, subtract a local origin first to retain small variations.
-    let common = scales.iter().copied().fold(0.0, f64::max);
-    let mut origin = vec![0.0; d];
+    let mut scales = vec![0.0_f64; d];
     let mut mean = vec![0.0; d];
     for j in 0..d {
-        if (common * common).is_normal()
-            && scales[j] / common >= f64::MIN_POSITIVE.sqrt() / f64::EPSILON
-        {
-            scales[j] = common;
-        } else if center {
-            origin[j] = mat[0][j];
-            scales[j] = mat
-                .iter()
-                .map(|x| (x[j] - origin[j]).abs())
-                .fold(0.0, f64::max);
+        // Compensate before scaling so opposite observations can cancel
+        // without rounding away an intervening small value.
+        let (mut sum, mut correction) = (0.0_f64, 0.0);
+        for row in mat {
+            let x = row[j] - origin[j];
+            scales[j] = scales[j].max(x.abs());
+            if center {
+                let next = sum + x;
+                correction += if sum.abs() >= x.abs() {
+                    (sum - next) + x
+                } else {
+                    (x - next) + sum
+                };
+                sum = next;
+            }
         }
         if scales[j] == 0.0 {
             scales[j] = 1.0;
         }
-        if center {
-            let sum = mat
-                .iter()
-                .map(|x| (x[j] - origin[j]) / scales[j])
-                .sum::<f64>();
-            mean[j] = (sum / m as f64) * scales[j];
-        }
+        mean[j] = (sum + correction) / m as f64;
     }
 
     let mut c = DMatrix::<f64>::zeros(d, d);
@@ -355,7 +353,6 @@ pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
     for x in eval_d.iter().skip(rank) {
         diff_mse += *x;
     }
-    let trunc_bound = diff_mse;
     let mut standard_mse = T::zero();
     let mut twin_mse = T::zero();
     let mut proj_diff_mse = T::zero();
@@ -411,18 +408,18 @@ pub fn evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
         standard_mse += eps * eps;
         twin_mse += et * et;
     }
-    let diff_rmse = (proj_diff_mse / T::from_f64(n.max(1) as f64)).sqrt();
-    let std_rmse = (standard_mse / T::from_f64(n.max(1) as f64)).sqrt();
-    let twin_rmse = (twin_mse / T::from_f64(n.max(1) as f64)).sqrt();
+    let rmse = |sum: T| (sum / T::from_f64(n as f64)).sqrt();
+    let diff_rmse = rmse(proj_diff_mse);
+    let std_rmse = rmse(standard_mse);
     HugeSavineDifferentialPcaReport {
         diff_pca_eigenvalues: eval_d,
         standard_pca_eigenvalues: eval_s,
         diff_pca_explained_relevance_ratio: diff_sum / total_d,
         standard_pca_captured_relevance_ratio: std_cap / total_d,
-        truncation_gradient_mse_bound: trunc_bound,
+        truncation_gradient_mse_bound: diff_mse,
         diff_pca_projected_pricing_rmse: diff_rmse,
         standard_pca_projected_pricing_rmse: std_rmse,
-        twin_difference_dml_pricing_rmse: twin_rmse,
+        twin_difference_dml_pricing_rmse: rmse(twin_mse),
         relevance_compression_gain_ratio: std_rmse / diff_rmse.max_val(T::from_f64(1e-12)),
     }
 }
@@ -466,6 +463,20 @@ pub fn try_evaluate_huge_savine_differential_pca_and_twin_dml<T: ql_ad::Real>(
             {
                 return Err("non-finite or repeated PCA eigenvalues");
             }
+        }
+        if [
+            report.diff_pca_explained_relevance_ratio,
+            report.standard_pca_captured_relevance_ratio,
+            report.truncation_gradient_mse_bound,
+            report.diff_pca_projected_pricing_rmse,
+            report.standard_pca_projected_pricing_rmse,
+            report.twin_difference_dml_pricing_rmse,
+            report.relevance_compression_gain_ratio,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
+        {
+            return Err("non-finite differential PCA metrics");
         }
         Ok(report)
     })

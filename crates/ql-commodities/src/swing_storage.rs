@@ -24,6 +24,8 @@ pub struct WarinBaeuerleStorageRollingHedgeReport<T: Real = f64> {
     pub warin_delta_hedged_pnl_variance: T,
     pub hedge_variance_reduction_ratio: T,
 }
+/// Rolling intrinsic approximation using five common Gaussian shocks.
+/// Deltas are the per-date regression hedge ratios.
 pub fn evaluate_warin_baeuerle_storage_rolling_hedge<T: Real>(
     s: &WarinBaeuerleStorageRollingHedgeSpec<T>,
 ) -> WarinBaeuerleStorageRollingHedgeReport<T> {
@@ -42,24 +44,13 @@ pub fn evaluate_warin_baeuerle_storage_rolling_hedge<T: Real>(
         0.01125741132772069,
     ];
     let n = s.forward_curve.len();
-    let cap = s.max_capacity.max_val(T::from_f64(1e-8));
-    let inv_step = cap / T::from_f64(10.0);
-    let init_idx = (s.initial_inventory / inv_step)
-        .val()
-        .round()
-        .clamp(0.0, 10.0) as usize;
-    let tau = T::from_f64(0.05);
-    let one_plus_loss = T::one() + s.injection_loss_fraction;
-    let one_minus_loss = T::one() - s.injection_loss_fraction;
-    let w_gh5: [T; 5] = W_GH5.map(T::from_f64);
-    let grid_actions: [(T, T, usize, usize); 11] = std::array::from_fn(|g| {
-        let inv = T::from_f64(g as f64) * inv_step;
-        let inj = s.max_injection_step.min_val((cap - inv).max_val(T::zero()));
-        let wd = s.max_withdrawal_step.min_val(inv.max_val(T::zero()));
-        let gi = ((inv + inj) / inv_step).val().round().clamp(0.0, 10.0) as usize;
-        let gw = ((inv - wd) / inv_step).val().round().clamp(0.0, 10.0) as usize;
-        (inj, wd, gi, gw)
-    });
+    let cap = s.max_capacity.max_val(T::zero());
+    let initial = s.initial_inventory.max_val(T::zero()).min_val(cap);
+    let inject = s.max_injection_step.max_val(T::zero()).min_val(cap);
+    let withdraw = s.max_withdrawal_step.max_val(T::zero()).min_val(cap);
+    let buy_rate = T::one() + s.injection_loss_fraction;
+    let sell_rate = T::one() - s.injection_loss_fraction;
+    let w_gh5 = W_GH5.map(T::from_f64);
     let dfs: Vec<T> = (0..n)
         .map(|i| {
             let t = s.decision_times.get(i).copied().unwrap_or(T::zero());
@@ -72,36 +63,77 @@ pub fn evaluate_warin_baeuerle_storage_rolling_hedge<T: Real>(
             (-s.discount_rate * dt).exp()
         })
         .collect();
-    let softmax = |vals: &[T]| -> T {
-        let m = vals
+    let run_dp = |spots: &[T]| {
+        let mut path = vec![T::zero(); n];
+        if spots
             .iter()
-            .map(|v| v.val())
-            .fold(f64::NEG_INFINITY, f64::max);
-        let mm = T::from_f64(m);
-        let sum = vals
-            .iter()
-            .fold(T::zero(), |acc, &v| acc + ((v - mm) / tau).exp());
-        mm + tau * sum.ln()
-    };
-    let run_dp = |spots: &[T]| -> (T, Vec<T>) {
-        let mut next = [T::zero(); 11];
-        let mut initial_path = vec![T::zero(); n];
-        for i in (0..n).rev() {
-            let mut cur = [T::zero(); 11];
-            let df = dfs[i];
-            for g in 0..11 {
-                let (inj, wd, gi, gw) = grid_actions[g];
-                let hold = df * next[g];
-                let inject = df * (next[gi] - spots[i] * inj * one_plus_loss);
-                let withdraw = df * (next[gw] + spots[i] * wd * one_minus_loss);
-                cur[g] = softmax(&[hold, inject, withdraw]);
+            .all(|p| p.val() * s.injection_loss_fraction.val() >= 0.)
+        {
+            // For buy >= sell the value is concave in inventory. Each segment
+            // stores a marginal price and volume, in descending price order.
+            let mut segments = vec![(T::zero(), cap)];
+            let mut empty = T::zero();
+            for i in (0..n).rev() {
+                let buy = spots[i] * buy_rate;
+                let sell = spots[i] * sell_rate;
+                for (price, volume) in [(buy, inject), (sell, withdraw)] {
+                    if volume.val() > 0. {
+                        let at = segments.partition_point(|(p, _)| p.val() > price.val());
+                        segments.insert(at, (price, volume));
+                    }
+                }
+                // Fill from empty using the highest marginal values. Remaining
+                // segments price the inventory already on hand, up to capacity.
+                let mut fill = inject;
+                let mut room = cap;
+                let mut stock = initial;
+                let mut held = T::zero();
+                segments.retain_mut(|(price, volume)| {
+                    let bought = fill.min_val(*volume);
+                    empty += (*price - buy) * bought;
+                    fill -= bought;
+                    *volume = (*volume - bought).min_val(room);
+                    if volume.val() <= 0. {
+                        return false;
+                    }
+                    room -= *volume;
+                    let used = stock.min_val(*volume);
+                    held += *price * used;
+                    stock -= used;
+                    *price *= dfs[i];
+                    true
+                });
+                empty *= dfs[i];
+                path[i] = empty + held * dfs[i];
             }
-            initial_path[i] = cur[init_idx];
-            next = cur;
+            return path;
         }
-        (next[init_idx], initial_path)
+
+        // Negative prices with physical losses can reverse the bid and ask.
+        // Use the inventory grid to exclude simultaneous injection and withdrawal.
+        let dv = cap / 10.;
+        let mut next = [T::zero(); 11];
+        let mut held = T::zero();
+        for i in (0..n).rev() {
+            let buy = spots[i] * buy_rate;
+            let sell = spots[i] * sell_rate;
+            let best = |inv: T| {
+                let lo = (inv - withdraw).max_val(T::zero());
+                let hi = (inv + inject).min_val(cap);
+                storage_value(&next, dv, inv, (lo, hi), (buy, sell), T::zero())
+            };
+            // Include holding the actual initial inventory between dates,
+            // even if it is not a node of the continuation grid.
+            held = dfs[i] * held.max_val(best(initial));
+            path[i] = held;
+            next = std::array::from_fn(|g| dfs[i] * best(dv * g as f64));
+        }
+        path
     };
-    let (static_value, _) = run_dp(&s.forward_curve);
+    let static_value = run_dp(&s.forward_curve)
+        .first()
+        .copied()
+        .unwrap_or(T::zero());
     let mut spot_nodes = Vec::<[T; 5]>::with_capacity(n);
     let mut value_nodes = vec![[T::zero(); 5]; n];
     let kappa = s.spot_ou_mean_reversion;
@@ -128,35 +160,35 @@ pub fn evaluate_warin_baeuerle_storage_rolling_hedge<T: Real>(
         for i in 0..n {
             spots[i] = spot_nodes[i][q];
         }
-        let (_, path) = run_dp(&spots);
+        let path = run_dp(&spots);
         for i in 0..n {
             value_nodes[i][q] = path[i];
         }
     }
-    let stochastic_total = if n == 0 {
-        static_value
-    } else {
-        (0..5).fold(T::zero(), |acc, q| acc + w_gh5[q] * value_nodes[0][q])
-    };
+    let mean =
+        |row: &[T; 5]| row[2] + (0..5).fold(T::zero(), |a, q| a + w_gh5[q] * (row[q] - row[2]));
+    let stochastic_total = value_nodes.first().map_or(T::zero(), mean);
     let mut deltas = vec![T::zero(); n];
     let mut unhedged = T::zero();
     let mut hedged = T::zero();
     for i in 0..n {
-        let mean_v = (0..5).fold(T::zero(), |a, q| a + w_gh5[q] * value_nodes[i][q]);
-        let mean_s = (0..5).fold(T::zero(), |a, q| a + w_gh5[q] * spot_nodes[i][q]);
+        let mean_v = mean(&value_nodes[i]);
+        let mean_s = mean(&spot_nodes[i]);
         let cov = (0..5).fold(T::zero(), |a, q| {
             a + w_gh5[q] * (value_nodes[i][q] - mean_v) * (spot_nodes[i][q] - mean_s)
         });
         let var_s = (0..5).fold(T::zero(), |a, q| {
             a + w_gh5[q] * (spot_nodes[i][q] - mean_s) * (spot_nodes[i][q] - mean_s)
         });
-        deltas[i] = cov / var_s.max_val(T::from_f64(1e-12));
+        if var_s.val() > 0. {
+            deltas[i] = cov / var_s;
+        }
         let var_v = (0..5).fold(T::zero(), |a, q| {
             a + w_gh5[q] * (value_nodes[i][q] - mean_v) * (value_nodes[i][q] - mean_v)
         });
         let var_h = (0..5).fold(T::zero(), |a, q| {
-            let r = value_nodes[i][q] - deltas[i] * (spot_nodes[i][q] - s.forward_curve[i]);
-            a + w_gh5[q] * (r - mean_v) * (r - mean_v)
+            let r = (value_nodes[i][q] - mean_v) - deltas[i] * (spot_nodes[i][q] - mean_s);
+            a + w_gh5[q] * r * r
         });
         unhedged += var_v;
         hedged += var_h;
@@ -169,7 +201,11 @@ pub fn evaluate_warin_baeuerle_storage_rolling_hedge<T: Real>(
         forward_pillar_deltas: deltas,
         unhedged_pnl_variance: unhedged,
         warin_delta_hedged_pnl_variance: hedged,
-        hedge_variance_reduction_ratio: T::one() - hedged / unhedged.max_val(T::from_f64(1e-12)),
+        hedge_variance_reduction_ratio: if unhedged.val() > 0. {
+            T::one() - hedged / unhedged
+        } else {
+            T::one()
+        },
     }
 }
 
@@ -197,13 +233,10 @@ pub struct GasStorageSpec<T: Real> {
     pub inventory_grid_points: usize,
 }
 
-#[derive(Clone, Debug)]
 struct OuTree<T: Real> {
     times: Vec<f64>,
     dx: T,
-    states: Vec<Vec<T>>,
-    probs: Vec<Vec<T>>,
-    j_bounds: Vec<isize>,
+    inv_mean: Vec<T>,
     kappa: T,
     sigma: T,
     j_max: isize,
@@ -211,180 +244,158 @@ struct OuTree<T: Real> {
 }
 
 fn ou_var<T: Real>(kappa: T, sigma: T, dt: f64) -> T {
-    let dt_t = T::from_f64(dt);
-    let u = kappa * dt_t;
-    if u.val().abs() < 1e-6 {
-        sigma
-            * sigma
-            * (dt_t - kappa * dt_t * dt_t + kappa * kappa * dt_t * dt_t * dt_t * (2.0 / 3.0))
-    } else {
-        sigma * sigma * (T::one() - (-kappa * 2.0 * dt_t).exp()) / (kappa * 2.0)
-    }
+    sigma * sigma * (ql_math::ou_moments::decay_ratio(kappa * dt * 2.0) * dt)
 }
 
-fn make_times(raw: &[f64], steps_per_interval: usize) -> Vec<f64> {
-    if raw.is_empty() {
-        return vec![0.0];
-    }
-    let mut sorted = raw.to_vec();
+// Assign exercise ranks as nodes are created. A later tolerance search can
+// merge distinct decisions or select a nearby intermediate tree step.
+fn decision_grid(raw: &[f64], steps_per_interval: usize) -> Option<(Vec<f64>, Vec<Option<usize>>)> {
+    let mut sorted: Vec<_> = raw
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite() && *t >= 0.)
+        .collect();
     sorted.sort_by(f64::total_cmp);
-    sorted.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+    sorted.dedup();
     let mut times = vec![0.0];
+    let mut ranks = vec![None];
     let mut prev = 0.0;
     let n = steps_per_interval.max(1);
-    for &end in &sorted {
-        if end <= prev + 1e-14 {
+    let intervals = sorted.len() - usize::from(sorted.first() == Some(&0.));
+    let extra = intervals.checked_mul(n)?;
+    times.try_reserve_exact(extra).ok()?;
+    ranks.try_reserve_exact(extra).ok()?;
+    for (rank, end) in sorted.into_iter().enumerate() {
+        if end == 0. {
+            ranks[0] = Some(rank);
             continue;
         }
-        for i in 1..=n {
-            times.push(prev + (end - prev) * i as f64 / n as f64);
+        for i in 1..n {
+            let t = prev + (end - prev) * i as f64 / n as f64;
+            if t > *times.last().unwrap() && t < end {
+                times.push(t);
+                ranks.push(None);
+            }
         }
+        times.push(end);
+        ranks.push(Some(rank));
         prev = end;
     }
-    times
+    Some((times, ranks))
 }
 
-fn build_tree<T: Real>(times: Vec<f64>, kappa: T, sigma: T) -> OuTree<T> {
-    let max_dt = times
-        .windows(2)
-        .map(|w| (w[1] - w[0]).max(0.0))
-        .fold(0.0, f64::max)
-        .max(1e-12);
-    let dx = (ou_var(kappa, sigma, max_dt) * 3.0)
-        .max_val(T::from_f64(1e-16))
-        .sqrt()
-        .max_val(T::from_f64(1e-8));
-    let j_max = if kappa.val() * max_dt > 1e-4 {
-        (0.184 / (kappa.val() * max_dt)).ceil() as isize
-    } else {
-        (times.len() - 1).max(1) as isize
-    };
-    let mut j_bounds = Vec::with_capacity(times.len());
-    let mut states: Vec<Vec<T>> = Vec::with_capacity(times.len());
-    let mut probs: Vec<Vec<T>> = Vec::with_capacity(times.len());
-    for m in 0..times.len() {
-        let jb = (m as isize).min(j_max);
-        j_bounds.push(jb);
-        states.push((-jb..=jb).map(|j| dx * T::from_f64(j as f64)).collect());
-        probs.push(vec![T::zero(); (2 * jb + 1) as usize]);
+type Transition<T> = (usize, [T; 3]);
+
+fn continuation<T: Real>((first, [down, mid, up]): Transition<T>, values: &[T]) -> T {
+    down * values[first] + mid * values[first + 1] + up * values[first + 2]
+}
+
+impl<T: Real> OuTree<T> {
+    fn new(times: Vec<f64>, ranks: &[Option<usize>], kappa: T, sigma: T) -> Self {
+        let max_dt = times
+            .windows(2)
+            .map(|w| (w[1] - w[0]).max(0.0))
+            .fold(0.0, f64::max)
+            .max(1e-12);
+        let dx = (ou_var(kappa, sigma, max_dt) * 3.0)
+            .max_val(T::from_f64(1e-16))
+            .sqrt();
+        let n = (times.len() - 1) as isize;
+        let j_max = if kappa.val() * max_dt > 1e-4 {
+            // Even when kappa * max_dt overflows, the stencil needs both neighbours.
+            n.min((0.184 / (kappa.val() * max_dt)).ceil().max(1.) as isize)
+        } else {
+            n
+        };
+        let mut tree = Self {
+            dx,
+            kappa,
+            sigma,
+            j_max,
+            state_exp: (-j_max..=j_max).map(|j| (dx * j as f64).exp()).collect(),
+            inv_mean: vec![T::one(); times.len()],
+            times,
+        };
+        // Only the normalizer at each decision is needed on rollback.
+        let mut current = vec![T::one()];
+        let mut next = Vec::new();
+        for m in 0..tree.times.len() - 1 {
+            next.clear();
+            next.resize(tree.width(m + 1), T::zero());
+            let transition = tree.step(m);
+            for (i, &q) in current.iter().enumerate() {
+                if q.val() == 0. && !q.has_nonzero_derivative_lanes() {
+                    continue;
+                }
+                let (start, weights) = transition(i);
+                for (slot, p) in next[start..start + 3].iter_mut().zip(weights) {
+                    *slot += q * p;
+                }
+            }
+            if ranks[m + 1].is_some() {
+                let mean = next
+                    .iter()
+                    .zip(tree.states(m + 1))
+                    .fold(T::zero(), |a, (&p, &x)| a + p * x);
+                tree.inv_mean[m + 1] = T::one() / mean;
+            }
+            std::mem::swap(&mut current, &mut next);
+        }
+        tree
     }
-    probs[0][0] = T::one();
-    let dx2 = dx * dx;
-    for m in 0..times.len().saturating_sub(1) {
-        let dt = (times[m + 1] - times[m]).max(1e-12);
-        let v = ou_var(kappa, sigma, dt);
-        let decay = (-kappa * T::from_f64(dt)).exp();
-        let jbn = j_bounds[m + 1];
-        let (current, next) = probs.split_at_mut(m + 1);
-        let current = &current[m];
-        let next = &mut next[0];
-        for (idx, &q) in current.iter().enumerate() {
-            if q.val() == 0.0 {
-                continue;
-            }
-            let x = states[m][idx];
-            let mu = x * decay;
-            let k = ((mu / dx).val().round() as isize).clamp(-jbn + 1, jbn - 1);
-            let e = mu - dx * T::from_f64(k as f64);
-            let pd = (v + e * e - e * dx) / (dx2 * 2.0);
-            let pm = T::one() - (v + e * e) / dx2;
-            let pu = (v + e * e + e * dx) / (dx2 * 2.0);
-            for (node, prob) in [(k - 1, q * pd), (k, q * pm), (k + 1, q * pu)] {
-                let ii = (node + jbn).clamp(0, 2 * jbn) as usize;
-                next[ii] += prob;
-            }
+
+    fn bound(&self, m: usize) -> isize {
+        self.j_max.min(m as isize)
+    }
+
+    fn width(&self, m: usize) -> usize {
+        (2 * self.bound(m) + 1) as usize
+    }
+
+    fn states(&self, m: usize) -> &[T] {
+        let start = (self.j_max - self.bound(m)) as usize;
+        &self.state_exp[start..start + self.width(m)]
+    }
+
+    fn step(&self, m: usize) -> impl Fn(usize) -> Transition<T> + use<T> {
+        let dx = self.dx;
+        let bound = self.bound(m);
+        let dt = self.times[m + 1] - self.times[m];
+        let step = ql_math::ou_moments::trinomial_step(
+            dx,
+            (-self.kappa * dt).exp(),
+            ou_var(self.kappa, self.sigma, dt),
+            self.bound(m + 1),
+        );
+        move |i| step(dx * (i as isize - bound) as f64)
+    }
+
+    fn transitions(&self, m: usize, out: &mut [Transition<T>]) -> f64 {
+        let step = self.step(m);
+        for (i, slot) in out[..self.width(m)].iter_mut().enumerate() {
+            *slot = step(i);
+        }
+        self.times[m + 1] - self.times[m]
+    }
+
+    fn spots(&self, curve: &CommodityFuturesCurve<T>, m: usize, out: &mut [T]) {
+        let fwd = curve.futures_price(T::from_f64(self.times[m]));
+        for (slot, &x) in out.iter_mut().zip(self.states(m)) {
+            *slot = fwd * x * self.inv_mean[m];
         }
     }
-    let state_exp = (-j_max..=j_max)
-        .map(|j| (dx * T::from_f64(j as f64)).exp())
-        .collect();
-    OuTree {
-        times,
-        dx,
-        states,
-        probs,
-        j_bounds,
-        kappa,
-        sigma,
-        j_max,
-        state_exp,
-    }
-}
 
-type Transition<T> = (isize, T, T, T, T);
-
-struct TransitionParams<T: Real> {
-    dt: f64,
-    v: T,
-    decay: T,
-    dx2: T,
-    two_dx2: T,
-}
-
-fn transition_with_params<T: Real>(
-    tree: &OuTree<T>,
-    m: usize,
-    j: isize,
-    params: TransitionParams<T>,
-) -> Transition<T> {
-    let TransitionParams {
-        dt,
-        v,
-        decay,
-        dx2,
-        two_dx2,
-    } = params;
-    let mu = tree.dx * T::from_f64(j as f64) * decay;
-    let jbn = tree.j_bounds[m + 1];
-    let k = ((mu / tree.dx).val().round() as isize).clamp(-jbn + 1, jbn - 1);
-    let e = mu - tree.dx * T::from_f64(k as f64);
-    let pd = (v + e * e - e * tree.dx) / two_dx2;
-    let pm = T::one() - (v + e * e) / dx2;
-    let pu = (v + e * e + e * tree.dx) / two_dx2;
-    (k, pd, pm, pu, T::from_f64(dt))
-}
-
-fn step_transitions_into<T: Real>(tree: &OuTree<T>, m: usize, out: &mut [Transition<T>]) {
-    let jb = tree.j_bounds[m];
-    let dt = (tree.times[m + 1] - tree.times[m]).max(1e-12);
-    let v = ou_var(tree.kappa, tree.sigma, dt);
-    let decay = (-tree.kappa * T::from_f64(dt)).exp();
-    let dx2 = tree.dx * tree.dx;
-    let two_dx2 = dx2 * 2.0;
-    for (idx, j) in (-jb..=jb).enumerate() {
-        out[idx] = transition_with_params(
-            tree,
-            m,
-            j,
-            TransitionParams {
-                dt,
-                v,
-                decay,
-                dx2,
-                two_dx2,
-            },
-        );
-    }
-}
-
-fn node_spots_into<T: Real>(
-    tree: &OuTree<T>,
-    curve: &CommodityFuturesCurve<T>,
-    m: usize,
-    out: &mut [T],
-) {
-    let fwd = curve.futures_price(T::from_f64(tree.times[m].max(1e-8)));
-    let den = tree.probs[m]
-        .iter()
-        .enumerate()
-        .fold(T::zero(), |a, (idx, p)| {
-            a + *p * tree.state_exp[(idx as isize - tree.j_bounds[m] + tree.j_max) as usize]
-        })
-        .max_val(T::from_f64(1e-14));
-    let inv_den = T::one() / den;
-    for (idx, (slot, _)) in out.iter_mut().zip(&tree.states[m]).enumerate() {
-        *slot =
-            fwd * tree.state_exp[(idx as isize - tree.j_bounds[m] + tree.j_max) as usize] * inv_den;
+    fn value_layers(&self, max_units: usize) -> Option<[Vec<T>; 2]> {
+        let size = max_units
+            .checked_add(1)?
+            .checked_mul(self.state_exp.len())?;
+        let layer = || {
+            let mut values = Vec::new();
+            values.try_reserve_exact(size).ok()?;
+            values.resize(size, T::zero());
+            Some(values)
+        };
+        Some([layer()?, layer()?])
     }
 }
 
@@ -396,95 +407,51 @@ pub fn price_swing_option<T: Real>(
     rate: T,
     steps_per_interval: usize,
 ) -> T {
-    if spec.exercise_times.is_empty() {
+    let Some((times, ex_rank)) = decision_grid(&spec.exercise_times, steps_per_interval) else {
+        return T::from_f64(f64::NAN);
+    };
+    let count = ex_rank.iter().flatten().count();
+    if count == 0 || spec.max_exercises == 0 {
         return T::zero();
     }
-    let mut exercise_times = spec.exercise_times.clone();
-    exercise_times.sort_by(f64::total_cmp);
-    exercise_times.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
-    if exercise_times.is_empty() {
-        return T::zero();
-    }
-    let times = make_times(&exercise_times, steps_per_interval);
-    let tree = build_tree(times, kappa, sigma);
-    let mut ex_rank = vec![None; tree.times.len()];
-    for (r, t) in exercise_times.iter().enumerate() {
-        if let Some(m) = tree.times.iter().position(|x| (*x - *t).abs() < 1e-10) {
-            ex_rank[m] = Some(r);
-        }
-    }
-    let n = tree.times.len().saturating_sub(1);
-    let umax = spec.max_exercises.min(exercise_times.len());
-    let max_width = tree
-        .j_bounds
-        .iter()
-        .map(|bound| (2 * bound + 1) as usize)
-        .max()
-        .unwrap_or(1);
-    let mut values = vec![T::zero(); (umax + 1) * max_width];
-    let mut next = vec![T::zero(); (umax + 1) * max_width];
-    let mut transitions = vec![(0isize, T::zero(), T::zero(), T::zero(), T::zero()); max_width];
-    let mut spots = vec![T::zero(); max_width];
-    node_spots_into(&tree, curve, n, &mut spots);
-    let final_remaining = 1usize;
-    for u in 0..=umax {
-        for (idx, spot) in spots
-            .iter()
-            .enumerate()
-            .take((2 * tree.j_bounds[n] + 1) as usize)
-        {
-            if u == umax {
-                continue;
-            }
-            let cf = spec.unit_volume
-                * if spec.is_call {
-                    *spot - spec.strike
-                } else {
-                    spec.strike - *spot
-                };
-            values[u * max_width + idx] = if u + final_remaining <= spec.min_exercises {
-                cf
-            } else {
-                T::zero().max_val(cf)
-            };
-        }
-    }
-    for m in (0..n).rev() {
-        let jb = tree.j_bounds[m];
-        let jbn = tree.j_bounds[m + 1];
-        next.fill(T::zero());
-        step_transitions_into(&tree, m, &mut transitions);
-        let dt = transitions.first().map(|x| x.4).unwrap_or(T::zero());
-        let df = (-rate * dt).exp();
-        for u in 0..=umax {
-            for j in -jb..=jb {
-                let idx = (j + jb) as usize;
-                let (k, pd, pm, pu, _) = transitions[idx];
-                let val =
-                    |node: isize| values[u * max_width + (node + jbn).clamp(0, 2 * jbn) as usize];
-                next[u * max_width + idx] = df * (pd * val(k - 1) + pm * val(k) + pu * val(k + 1));
+    let tree = OuTree::new(times, &ex_rank, kappa, sigma);
+    let umax = spec.max_exercises.min(count);
+    let width = tree.state_exp.len();
+    let Some([mut values, mut next]) = tree.value_layers(umax) else {
+        return T::from_f64(f64::NAN);
+    };
+    let mut transitions = vec![(0, [T::zero(); 3]); width];
+    let mut spots = vec![T::zero(); width];
+    for (m, &rank) in ex_rank.iter().enumerate().rev() {
+        let nodes = tree.width(m);
+        if m + 1 < tree.times.len() {
+            let dt = tree.transitions(m, &mut transitions);
+            let df = (-rate * dt).exp();
+            for u in 0..umax {
+                let base = u * width;
+                for i in 0..nodes {
+                    next[base + i] = df * continuation(transitions[i], &values[base..]);
+                }
             }
         }
-        if let Some(rank) = ex_rank[m] {
-            node_spots_into(&tree, curve, m, &mut spots);
-            let remaining = exercise_times.len() - rank;
-            for u in 0..=umax {
-                for j in -jb..=jb {
-                    let idx = (j + jb) as usize;
-                    let cf = spec.unit_volume
-                        * if spec.is_call {
-                            spots[idx] - spec.strike
-                        } else {
-                            spec.strike - spots[idx]
-                        };
-                    if u == umax {
-                        continue;
-                    }
-                    let take = cf + next[(u + 1) * max_width + idx];
-                    next[u * max_width + idx] = if u + remaining <= spec.min_exercises {
+        if let Some(rank) = rank {
+            tree.spots(curve, m, &mut spots);
+            let remaining = count - rank;
+            for (i, &spot) in spots[..nodes].iter().enumerate() {
+                let cash = spec.unit_volume
+                    * if spec.is_call {
+                        spot - spec.strike
+                    } else {
+                        spec.strike - spot
+                    };
+                // Ascending usage keeps the continuation after taking untouched.
+                for u in 0..umax {
+                    let k = u * width + i;
+                    let take = cash + next[k + width];
+                    next[k] = if u + remaining <= spec.min_exercises {
                         take
                     } else {
-                        next[u * max_width + idx].max_val(take)
+                        next[k].max_val(take)
                     };
                 }
             }
@@ -494,18 +461,144 @@ pub fn price_swing_option<T: Real>(
     values[0]
 }
 
-fn interpolate<T: Real>(values: &[T], x: f64, dv: f64) -> T {
-    if x <= 0.0 {
+fn interpolate<Q: Real, T: Real + std::ops::Mul<Q, Output = T>>(values: &[T], x: Q, dv: Q) -> T {
+    if x.val() <= 0. {
         return values[0];
     }
     let g = values.len() - 1;
-    if x >= g as f64 * dv {
+    if x.val() >= g as f64 * dv.val() {
         return values[g];
     }
     let z = x / dv;
-    let i = z.floor() as usize;
+    let i = (z.val().floor() as usize).min(g - 1);
     let w = z - i as f64;
-    values[i] * (1.0 - w) + values[i + 1] * w
+    values[i] * (Q::one() - w) + values[i + 1] * w
+}
+
+// Cash and interpolated continuation are affine between the current inventory,
+// grid nodes and rate limits. Quantities can be fixed or active AD inputs.
+fn storage_value<Q: Real, T: Real + std::ops::Mul<Q, Output = T>>(
+    continuation: &[T],
+    dv: Q,
+    inv: Q,
+    (lo, hi): (Q, Q),
+    (buy, sell): (T, T),
+    reserve: T,
+) -> T {
+    let value_at = |target: Q, future: T| {
+        let shift = target - inv;
+        let cash = if shift.val() > 0. {
+            -buy * shift
+        } else if shift.val() < 0. {
+            sell * (-shift)
+        } else {
+            T::zero()
+        };
+        cash + reserve + future
+    };
+    let mut best = T::from_f64(f64::NEG_INFINITY);
+    for (i, &future) in continuation.iter().enumerate() {
+        let target = dv * i as f64;
+        if lo.val() <= target.val() && target.val() <= hi.val() {
+            best = best.max_val(value_at(target, future));
+        }
+    }
+    for target in [lo, hi] {
+        best = best.max_val(value_at(target, interpolate(continuation, target, dv)));
+    }
+    best
+}
+
+// Gas and battery storage share the same inventory constraint. The contract
+// supplies the buy and sell cash per unit moved and the reserve payment.
+struct StorageGrid<'a, T> {
+    times: &'a [f64],
+    capacity: f64,
+    initial: f64,
+    max_in: f64,
+    max_out: f64,
+    points: usize,
+    reserve_rate: T,
+}
+
+impl<T: Real> StorageGrid<'_, T> {
+    fn price(
+        &self,
+        curve: &CommodityFuturesCurve<T>,
+        kappa: T,
+        sigma: T,
+        rate: T,
+        unit_prices: impl Fn(T) -> (T, T),
+    ) -> T {
+        if self.times.is_empty() || self.capacity <= 0. {
+            return T::zero();
+        }
+        let Some((times, decision)) = decision_grid(self.times, 1) else {
+            return T::from_f64(f64::NAN);
+        };
+        let n = times.len() - 1;
+        if n == 0 {
+            return T::zero();
+        }
+        let tree = OuTree::new(times, &decision, kappa, sigma);
+        let width = tree.state_exp.len();
+        let g = self.points.max(2);
+        let dv = self.capacity / g as f64;
+        if !dv.is_finite() || dv <= 0. {
+            return T::from_f64(f64::NAN);
+        }
+        let Some([mut values, mut next]) = tree.value_layers(g) else {
+            return T::from_f64(f64::NAN);
+        };
+        let mut continuation = vec![T::zero(); g + 1];
+        let mut spots = vec![T::zero(); width];
+        let mut transitions = vec![(0, [T::zero(); 3]); width];
+
+        // At the last decision only a withdrawal can monetize inventory.
+        let last_dt = tree.times[n] - tree.times[n - 1];
+        tree.spots(curve, n, &mut spots);
+        for (&spot, row) in spots.iter().zip(values.chunks_exact_mut(g + 1)) {
+            let (_, sell) = unit_prices(spot);
+            for (i, value) in row.iter_mut().enumerate() {
+                let quantity = (i as f64 * dv).min(self.max_out * last_dt);
+                *value = T::zero().max_val(sell * quantity);
+            }
+        }
+        for m in (0..n).rev() {
+            let dt = tree.transitions(m, &mut transitions);
+            let df = (-rate * dt).exp();
+            if decision[m].is_some() {
+                tree.spots(curve, m, &mut spots);
+            }
+            for j in 0..tree.width(m) {
+                let (first, [pd, pm, pu]) = transitions[j];
+                let mid = (first + 1) * (g + 1);
+                for (i, out) in continuation.iter_mut().enumerate() {
+                    let center = mid + i;
+                    *out = df
+                        * (pd * values[center - (g + 1)]
+                            + pm * values[center]
+                            + pu * values[center + g + 1]);
+                }
+                let row = &mut next[j * (g + 1)..(j + 1) * (g + 1)];
+                if decision[m].is_none() {
+                    row.copy_from_slice(&continuation);
+                    continue;
+                }
+                let (buy, sell) = unit_prices(spots[j]);
+                for (i, out) in row.iter_mut().enumerate() {
+                    let inv = i as f64 * dv;
+                    let lo = (inv - self.max_out * dt).max(0.);
+                    let hi = (inv + self.max_in * dt).min(self.capacity);
+                    let headroom = inv.min(self.capacity - inv).max(0.);
+                    let reserve = self.reserve_rate * (headroom * dt);
+                    *out = storage_value(&continuation, dv, inv, (lo, hi), (buy, sell), reserve);
+                }
+            }
+            std::mem::swap(&mut values, &mut next);
+        }
+        interpolate(&values[..=g], self.initial.clamp(0., self.capacity), dv)
+    }
 }
 
 pub fn price_gas_storage<T: Real>(
@@ -515,124 +608,21 @@ pub fn price_gas_storage<T: Real>(
     sigma: T,
     rate: T,
 ) -> T {
-    if spec.decision_times.is_empty() || spec.max_capacity <= 0.0 {
-        return T::zero();
-    }
-    let times = make_times(&spec.decision_times, 1);
-    let tree = build_tree(times, kappa, sigma);
-    let g = spec.inventory_grid_points.max(2);
-    let dv = spec.max_capacity / g as f64;
-    let n = tree.times.len().saturating_sub(1);
-    let max_width = tree
-        .j_bounds
-        .iter()
-        .map(|bound| (2 * bound + 1) as usize)
-        .max()
-        .unwrap_or(1);
-    let mut values = vec![T::zero(); (g + 1) * max_width];
-    let mut next = vec![T::zero(); (g + 1) * max_width];
-    let mut cont_by_j = vec![T::zero(); max_width * (g + 1)];
-    let mut spots = vec![T::zero(); max_width];
-    let mut initial_values = vec![T::zero(); g + 1];
-    let mut transitions = vec![(0isize, T::zero(), T::zero(), T::zero(), T::zero()); max_width];
-    let mut decision = vec![false; tree.times.len()];
-    for t in &spec.decision_times {
-        if let Some(m) = tree.times.iter().position(|x| (*x - *t).abs() < 1e-10) {
-            decision[m] = true;
-        }
-    }
-    if n > 0 && decision[n] {
-        let dt_n = (tree.times[n] - tree.times[n - 1]).max(1e-12);
-        node_spots_into(&tree, curve, n, &mut spots);
-        for gi in 0..=g {
-            let inv = gi as f64 * dv;
-            let max_withdraw = inv.min(spec.max_withdrawal_rate * dt_n);
-            for (idx, spot) in spots
-                .iter()
-                .enumerate()
-                .take((2 * tree.j_bounds[n] + 1) as usize)
-            {
-                let withdraw_cash = ((T::one() - spec.withdrawal_loss) * *spot
-                    - spec.withdrawal_cost)
-                    * max_withdraw;
-                values[gi * max_width + idx] = T::zero().max_val(withdraw_cash);
-            }
-        }
-    }
-    for m in (0..tree.times.len().saturating_sub(1)).rev() {
-        let jb = tree.j_bounds[m];
-        let jbn = tree.j_bounds[m + 1];
-        let width = (2 * jb + 1) as usize;
-        if decision[m] {
-            node_spots_into(&tree, curve, m, &mut spots);
-        }
-        next.fill(T::zero());
-        let dt = (tree.times[m + 1] - tree.times[m]).max(1e-12);
-        let df = (-rate * dt).exp();
-        step_transitions_into(&tree, m, &mut transitions);
-        for j in -jb..=jb {
-            let idx = (j + jb) as usize;
-            let (k, pd, pm, pu, _) = transitions[idx];
-            for gp in 0..=g {
-                let val =
-                    |node: isize| values[gp * max_width + (node + jbn).clamp(0, 2 * jbn) as usize];
-                cont_by_j[idx * (g + 1) + gp] =
-                    df * (pd * val(k - 1) + pm * val(k) + pu * val(k + 1));
-            }
-        }
-        for gi in 0..=g {
-            if !decision[m] {
-                for idx in 0..width {
-                    next[gi * max_width + idx] = cont_by_j[idx * (g + 1) + gi];
-                }
-                continue;
-            }
-            let inv = gi as f64 * dv;
-            let lo = (inv - spec.max_withdrawal_rate * dt).max(0.0);
-            let hi = (inv + spec.max_injection_rate * dt).min(spec.max_capacity);
-            for j in -jb..=jb {
-                let idx = (j + jb) as usize;
-                let cont = &cont_by_j[idx * (g + 1)..(idx + 1) * (g + 1)];
-                let buy_unit = (T::one() + spec.injection_loss) * spots[idx] + spec.injection_cost;
-                let sell_unit =
-                    (T::one() - spec.withdrawal_loss) * spots[idx] - spec.withdrawal_cost;
-                let mut best = T::from_f64(-1e100);
-                for (gp, cont_value) in cont.iter().enumerate().take(g + 1) {
-                    let vp = gp as f64 * dv;
-                    if vp + 1e-12 < lo || vp - 1e-12 > hi {
-                        continue;
-                    }
-                    let dvv = vp - inv;
-                    let cash = if dvv > 0.0 {
-                        -buy_unit * dvv
-                    } else if dvv < 0.0 {
-                        sell_unit * (-dvv)
-                    } else {
-                        T::zero()
-                    };
-                    best = best.max_val(cash + *cont_value);
-                }
-                for vp in [lo, hi] {
-                    let dvv = vp - inv;
-                    let cash = if dvv > 0.0 {
-                        -buy_unit * dvv
-                    } else if dvv < 0.0 {
-                        sell_unit * (-dvv)
-                    } else {
-                        T::zero()
-                    };
-                    best = best.max_val(cash + interpolate(cont, vp, dv));
-                }
-                next[gi * max_width + idx] = best;
-            }
-        }
-        std::mem::swap(&mut values, &mut next);
-    }
-    let initial = spec.initial_inventory.clamp(0.0, spec.max_capacity);
-    for (gi, slot) in initial_values.iter_mut().enumerate() {
-        *slot = values[gi * max_width];
-    }
-    interpolate(&initial_values, initial, dv)
+    let grid = StorageGrid {
+        times: &spec.decision_times,
+        capacity: spec.max_capacity,
+        initial: spec.initial_inventory,
+        max_in: spec.max_injection_rate,
+        max_out: spec.max_withdrawal_rate,
+        points: spec.inventory_grid_points,
+        reserve_rate: T::zero(),
+    };
+    grid.price(curve, kappa, sigma, rate, |spot| {
+        (
+            (T::one() + spec.injection_loss) * spot + spec.injection_cost,
+            (T::one() - spec.withdrawal_loss) * spot - spec.withdrawal_cost,
+        )
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -653,6 +643,10 @@ pub struct TakeOrPayValuation<T: Real> {
     pub min_take_swap_npv: T,
     pub swing_optionality_value: T,
 }
+
+/// Daily minima are mandatory. The cumulative minimum incurs a shortfall
+/// penalty and the cumulative maximum is a hard cap. An infeasible cap or
+/// unrepresentable discretization produces a non-finite valuation.
 pub fn price_take_or_pay_contract<T: Real>(
     spec: &TakeOrPayContractSpec<T>,
     curve: &CommodityFuturesCurve<T>,
@@ -660,125 +654,83 @@ pub fn price_take_or_pay_contract<T: Real>(
     sigma: T,
     rate: T,
 ) -> TakeOrPayValuation<T> {
-    if spec.decision_times.is_empty() || spec.daily_max_qty < spec.daily_min_qty {
-        return TakeOrPayValuation {
-            npv: T::zero(),
-            min_take_swap_npv: T::zero(),
-            swing_optionality_value: T::zero(),
-        };
-    }
-    let mut decision_times = spec.decision_times.clone();
-    decision_times.sort_by(f64::total_cmp);
-    decision_times.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
-    decision_times.retain(|&t| t >= 0.0);
-    if decision_times.is_empty() {
-        return TakeOrPayValuation {
-            npv: T::zero(),
-            min_take_swap_npv: T::zero(),
-            swing_optionality_value: T::zero(),
-        };
-    }
-    let times = make_times(&decision_times, 1);
-    let tree = build_tree(times, kappa, sigma);
-    let mut dec_rank = vec![None; tree.times.len()];
-    for (r, &t) in decision_times.iter().enumerate() {
-        if let Some(m) = tree.times.iter().position(|x| (*x - t).abs() < 1e-10) {
-            dec_rank[m] = Some(r);
-        }
-    }
-    let n_dec = decision_times.len();
-    let m_steps = tree.times.len();
-    let dq_span = (spec.daily_max_qty - spec.daily_min_qty).max(0.0);
-    let l_sub = spec.daily_discretization_steps.max(1);
-    let dq = if dq_span <= 1e-12 {
-        1.0
-    } else {
-        dq_span / (l_sub as f64)
+    let flat = |x| TakeOrPayValuation {
+        npv: x,
+        min_take_swap_npv: x,
+        swing_optionality_value: x,
     };
-    let max_width = tree
-        .j_bounds
-        .iter()
-        .map(|bound| (2 * bound + 1) as usize)
-        .max()
-        .unwrap_or(1);
-    let max_units = if dq_span <= 1e-12 { 0 } else { n_dec * l_sub };
-    let n_last = m_steps.saturating_sub(1);
-    let mut values = vec![T::zero(); (max_units + 1) * max_width];
-    let mut next = vec![T::zero(); (max_units + 1) * max_width];
-    let mut spots = vec![T::zero(); max_width];
-    let mut transitions = vec![(0isize, T::zero(), T::zero(), T::zero(), T::zero()); max_width];
-
-    if dec_rank[n_last].is_some() {
-        node_spots_into(&tree, curve, n_last, &mut spots);
+    let invalid = || flat(T::from_f64(f64::NAN));
+    let Some((times, dec_rank)) = decision_grid(&spec.decision_times, 1) else {
+        return invalid();
+    };
+    let n_dec = dec_rank.iter().flatten().count();
+    if n_dec == 0 || spec.daily_max_qty < spec.daily_min_qty {
+        return flat(T::zero());
     }
-    let prev_dec_last = n_dec.saturating_sub(1);
-    let max_u_last = if dq_span <= 1e-12 {
+
+    // Reserve all daily minima up front. The state counts only optional units,
+    // so the cumulative limit also holds after the remaining mandatory takes.
+    let mandatory = n_dec as f64 * spec.daily_min_qty;
+    let room = spec.cumulative_max_qty - mandatory;
+    let roundoff = 4. * f64::EPSILON * mandatory.abs().max(spec.cumulative_max_qty.abs());
+    let span = spec.daily_max_qty - spec.daily_min_qty;
+    let steps = if span == 0. {
         0
     } else {
-        prev_dec_last * l_sub
+        spec.daily_discretization_steps.max(1)
     };
-    for u in 0..=max_u_last {
-        let q_cum_before = (prev_dec_last as f64) * spec.daily_min_qty + (u as f64) * dq;
-        for (idx, &spot) in spots
-            .iter()
-            .enumerate()
-            .take((2 * tree.j_bounds[n_last] + 1) as usize)
-        {
-            let mut best = T::from_f64(-1e100);
-            let max_step = if dq_span <= 1e-12 { 0 } else { l_sub };
-            for step_u in 0..=max_step {
-                let q_take = spec.daily_min_qty + (step_u as f64) * dq;
-                let q_tot = q_cum_before + q_take;
-                if q_tot > spec.cumulative_max_qty + 1e-9 {
-                    continue;
-                }
-                let shortfall = (spec.cumulative_min_qty - q_tot).max(0.0);
-                let val = (spot - spec.strike) * q_take - spec.shortfall_penalty_rate * shortfall;
-                best = best.max_val(val);
-            }
-            values[u * max_width + idx] = best;
-        }
+    let dq = span / steps.max(1) as f64;
+    if room.is_nan() || room < -roundoff || !dq.is_finite() || (steps > 0 && dq == 0.) {
+        return invalid();
     }
-
-    for m in (0..n_last).rev() {
-        let jb = tree.j_bounds[m];
-        let jbn = tree.j_bounds[m + 1];
-        next.fill(T::zero());
-        step_transitions_into(&tree, m, &mut transitions);
-        let dt = transitions.first().map(|x| x.4).unwrap_or(T::zero());
-        let df = (-rate * dt).exp();
-        if let Some(r) = dec_rank[m] {
-            node_spots_into(&tree, curve, m, &mut spots);
-            let max_u_m = if dq_span <= 1e-12 { 0 } else { r * l_sub };
-            for u in 0..=max_u_m {
-                let q_cum_before = (r as f64) * spec.daily_min_qty + (u as f64) * dq;
-                for j in -jb..=jb {
-                    let idx = (j + jb) as usize;
-                    let (k, pd, pm, pu, _) = transitions[idx];
-                    let mut best = T::from_f64(-1e100);
-                    let max_step = if dq_span <= 1e-12 { 0 } else { l_sub };
-                    for step_u in 0..=max_step {
-                        let q_take = spec.daily_min_qty + (step_u as f64) * dq;
-                        if q_cum_before + q_take > spec.cumulative_max_qty + 1e-9 {
-                            continue;
-                        }
-                        let u_next = (u + step_u).min(max_units);
-                        let val_n = |node: isize| {
-                            values[u_next * max_width + (node + jbn).clamp(0, 2 * jbn) as usize]
-                        };
-                        let cont = df * (pd * val_n(k - 1) + pm * val_n(k) + pu * val_n(k + 1));
-                        let total = (spots[idx] - spec.strike) * q_take + cont;
-                        best = best.max_val(total);
-                    }
-                    next[u * max_width + idx] = best;
-                }
-            }
+    let Some(units) = n_dec.checked_mul(steps) else {
+        return invalid();
+    };
+    let cap = if steps == 0 {
+        0
+    } else {
+        units.min(((room + roundoff) / dq) as usize)
+    };
+    let tree = OuTree::new(times, &dec_rank, kappa, sigma);
+    let last = tree.times.len() - 1;
+    let width = tree.state_exp.len();
+    let Some([mut values, mut next]) = tree.value_layers(cap) else {
+        return invalid();
+    };
+    let mut spots = vec![T::zero(); width];
+    let mut transitions = vec![(0, [T::zero(); 3]); width];
+    for (m, &rank) in dec_rank.iter().enumerate().rev() {
+        let df = if m == last {
+            T::one()
         } else {
-            for j in -jb..=jb {
-                let idx = (j + jb) as usize;
-                let (k, pd, pm, pu, _) = transitions[idx];
-                let val_n = |node: isize| values[(node + jbn).clamp(0, 2 * jbn) as usize];
-                next[idx] = df * (pd * val_n(k - 1) + pm * val_n(k) + pu * val_n(k + 1));
+            (-rate * tree.transitions(m, &mut transitions)).exp()
+        };
+        let Some(rank) = rank else {
+            // With one step per interval only the initial time can lack a decision.
+            values[0] = df * continuation(transitions[0], &values);
+            break;
+        };
+        tree.spots(curve, m, &mut spots);
+        for u in 0..=cap.min(rank * steps) {
+            for i in 0..tree.width(m) {
+                let spread = spots[i] - spec.strike;
+                let value_at = |add: usize| {
+                    let used = u + add;
+                    let take = spec.daily_min_qty + add as f64 * dq;
+                    let cash = spread * take;
+                    if m == last {
+                        let total = mandatory + used as f64 * dq;
+                        let shortfall = (spec.cumulative_min_qty - total).max(0.);
+                        cash - spec.shortfall_penalty_rate * shortfall
+                    } else {
+                        cash + df * continuation(transitions[i], &values[used * width..])
+                    }
+                };
+                let mut best = value_at(0);
+                for add in 1..=steps.min(cap - u) {
+                    best = best.max_val(value_at(add));
+                }
+                next[u * width + i] = best;
             }
         }
         std::mem::swap(&mut values, &mut next);
@@ -787,7 +739,10 @@ pub fn price_take_or_pay_contract<T: Real>(
     let min_per_step =
         (spec.cumulative_min_qty / (n_dec as f64)).clamp(spec.daily_min_qty, spec.daily_max_qty);
     let mut swap_npv = T::zero();
-    for &t in &decision_times {
+    for (&t, rank) in tree.times.iter().zip(dec_rank) {
+        if rank.is_none() {
+            continue;
+        }
         let df = (-rate * t).exp();
         let fwd = curve.futures_price(T::from_f64(t));
         swap_npv += df * (fwd - spec.strike) * min_per_step;
@@ -820,141 +775,8 @@ pub struct BessValuation<T: Real> {
     pub intrinsic_npv: T,
     pub extrinsic_optionality: T,
 }
-fn solve_bess_tree<T: Real>(
-    spec: &BessSpec<T>,
-    curve: &CommodityFuturesCurve<T>,
-    kappa: T,
-    sigma: T,
-    rate: T,
-) -> T {
-    if spec.decision_times.is_empty() || spec.energy_capacity_mwh <= 0.0 {
-        return T::zero();
-    }
-    let times = make_times(&spec.decision_times, 1);
-    let tree = build_tree(times, kappa, sigma);
-    let mut decision = vec![false; tree.times.len()];
-    for &t in &spec.decision_times {
-        if let Some(m) = tree.times.iter().position(|x| (*x - t).abs() < 1e-10) {
-            decision[m] = true;
-        }
-    }
-    let g = spec.soc_grid_points.max(2);
-    let de = spec.energy_capacity_mwh / (g as f64);
-    let n = tree.times.len().saturating_sub(1);
-    let max_width = tree
-        .j_bounds
-        .iter()
-        .map(|bound| (2 * bound + 1) as usize)
-        .max()
-        .unwrap_or(1);
-    let mut values = vec![T::zero(); (g + 1) * max_width];
-    let mut next = vec![T::zero(); (g + 1) * max_width];
-    let mut cont_by_j = vec![T::zero(); max_width * (g + 1)];
-    let mut spots = vec![T::zero(); max_width];
-    let mut transitions = vec![(0isize, T::zero(), T::zero(), T::zero(), T::zero()); max_width];
-    let eta_c = spec
-        .charge_efficiency
-        .max_val(T::from_f64(0.1))
-        .min_val(T::one());
-    let eta_d = spec
-        .discharge_efficiency
-        .max_val(T::from_f64(0.1))
-        .min_val(T::one());
-
-    if n > 0 && decision[n] {
-        let dt_n = (tree.times[n] - tree.times[n - 1]).max(1e-6);
-        node_spots_into(&tree, curve, n, &mut spots);
-        for gi in 0..=g {
-            let soc = (gi as f64) * de;
-            let max_dis = soc.min(spec.max_discharge_mw * dt_n);
-            for (idx, &spot) in spots
-                .iter()
-                .enumerate()
-                .take((2 * tree.j_bounds[n] + 1) as usize)
-            {
-                let cash = (eta_d * spot - spec.cycle_degradation_cost) * max_dis;
-                values[gi * max_width + idx] = cash.max_val(T::zero());
-            }
-        }
-    }
-
-    for m in (0..n).rev() {
-        let jb = tree.j_bounds[m];
-        let jbn = tree.j_bounds[m + 1];
-        next.fill(T::zero());
-        step_transitions_into(&tree, m, &mut transitions);
-        let dt = transitions.first().map(|x| x.4).unwrap_or(T::zero());
-        let dt_val = dt.val().max(1e-6);
-        let df = (-rate * dt).exp();
-        for j in -jb..=jb {
-            let idx = (j + jb) as usize;
-            let (k, pd, pm, pu, _) = transitions[idx];
-            for gp in 0..=g {
-                let val =
-                    |node: isize| values[gp * max_width + (node + jbn).clamp(0, 2 * jbn) as usize];
-                cont_by_j[idx * (g + 1) + gp] =
-                    df * (pd * val(k - 1) + pm * val(k) + pu * val(k + 1));
-            }
-        }
-        if decision[m] {
-            node_spots_into(&tree, curve, m, &mut spots);
-        }
-        for gi in 0..=g {
-            let soc = (gi as f64) * de;
-            let headroom = soc.min(spec.energy_capacity_mwh - soc).max(0.0);
-            let lo = (soc - spec.max_discharge_mw * dt_val).max(0.0);
-            let hi = (soc + spec.max_charge_mw * dt_val).min(spec.energy_capacity_mwh);
-            let anc = spec.ancillary_reserve_rate * (headroom * dt_val);
-            for j in -jb..=jb {
-                let idx = (j + jb) as usize;
-                if !decision[m] {
-                    next[gi * max_width + idx] = cont_by_j[idx * (g + 1) + gi];
-                    continue;
-                }
-                let cont = &cont_by_j[idx * (g + 1)..(idx + 1) * (g + 1)];
-                let charge_unit = spots[idx] / eta_c + spec.cycle_degradation_cost;
-                let dis_unit = eta_d * spots[idx] - spec.cycle_degradation_cost;
-                let mut best = T::from_f64(-1e100);
-                for (gp, continuation) in cont.iter().enumerate() {
-                    let soc_next = (gp as f64) * de;
-                    if soc_next + 1e-12 < lo || soc_next - 1e-12 > hi {
-                        continue;
-                    }
-                    let d_soc = soc_next - soc;
-                    let cash = if d_soc > 0.0 {
-                        -charge_unit * d_soc
-                    } else if d_soc < 0.0 {
-                        dis_unit * (-d_soc)
-                    } else {
-                        T::zero()
-                    };
-                    best = best.max_val(cash + anc + *continuation);
-                }
-                for soc_next in [lo, hi] {
-                    let d_soc = soc_next - soc;
-                    let cash = if d_soc > 0.0 {
-                        -charge_unit * d_soc
-                    } else if d_soc < 0.0 {
-                        dis_unit * (-d_soc)
-                    } else {
-                        T::zero()
-                    };
-                    let cont_value = interpolate(cont, soc_next, de);
-                    best = best.max_val(cash + anc + cont_value);
-                }
-                next[gi * max_width + idx] = best;
-            }
-        }
-        std::mem::swap(&mut values, &mut next);
-    }
-    let init_soc = spec.initial_soc_mwh.clamp(0.0, spec.energy_capacity_mwh);
-    let mut initial_values = vec![T::zero(); g + 1];
-    for gi in 0..=g {
-        initial_values[gi] = values[gi * max_width];
-    }
-    interpolate(&initial_values, init_soc, de)
-}
-
+/// Decision times and power limits use the same clock. Supply hours for MW,
+/// or scale power to MWh per model year when using year fractions.
 pub fn price_bess_arbitrage_dp<T: Real>(
     spec: &BessSpec<T>,
     power_curve: &CommodityFuturesCurve<T>,
@@ -962,8 +784,30 @@ pub fn price_bess_arbitrage_dp<T: Real>(
     sigma: T,
     rate: T,
 ) -> BessValuation<T> {
-    let total = solve_bess_tree(spec, power_curve, kappa, sigma, rate);
-    let intrinsic = solve_bess_tree(spec, power_curve, kappa, T::from_f64(1e-6), rate);
+    let grid = StorageGrid {
+        times: &spec.decision_times,
+        capacity: spec.energy_capacity_mwh,
+        initial: spec.initial_soc_mwh,
+        max_in: spec.max_charge_mw,
+        max_out: spec.max_discharge_mw,
+        points: spec.soc_grid_points,
+        reserve_rate: spec.ancillary_reserve_rate,
+    };
+    let efficiency = |x: T| x.max_val(T::from_f64(0.1)).min_val(T::one());
+    let charge = efficiency(spec.charge_efficiency);
+    let discharge = efficiency(spec.discharge_efficiency);
+    let prices = |spot: T| {
+        (
+            spot / charge + spec.cycle_degradation_cost,
+            discharge * spot - spec.cycle_degradation_cost,
+        )
+    };
+    let total = grid.price(power_curve, kappa, sigma, rate, prices);
+    let intrinsic = if sigma.val() == 0. && !sigma.has_nonzero_derivative_lanes() {
+        total
+    } else {
+        grid.price(power_curve, kappa, T::zero(), rate, prices)
+    };
     BessValuation {
         total_npv: total,
         intrinsic_npv: intrinsic,

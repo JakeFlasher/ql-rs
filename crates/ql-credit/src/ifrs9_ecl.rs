@@ -17,7 +17,7 @@ pub struct Ifrs9EclScenario<T = f64> {
     pub probability: T,
     /// End time (in years) of each period, strictly increasing and positive.
     pub period_times: Vec<T>,
-    /// Marginal probability of default in each period.
+    /// Marginal default probabilities, summing to at most one per scenario.
     pub pd: Vec<T>,
     /// Loss-given-default in each period, in `[0, 1]`.
     pub lgd: Vec<T>,
@@ -74,7 +74,7 @@ pub enum Ifrs9EclError {
     InvalidTermStructureLength,
     #[error("period times must be finite, positive, and strictly increasing")]
     InvalidPeriodTimes,
-    #[error("PDs must be finite and lie in [0, 1]")]
+    #[error("marginal PDs must be finite, lie in [0, 1] and sum to at most one")]
     InvalidPd,
     #[error("LGDs must be finite and lie in [0, 1]")]
     InvalidLgd,
@@ -112,16 +112,18 @@ fn validate_scenario<T: Real>(s: &Ifrs9EclScenario<T>) -> Result<(), Ifrs9EclErr
         return Err(Ifrs9EclError::InvalidTermStructureLength);
     }
     let mut previous = 0.0;
+    let mut cumulative_pd = 0.0;
     for (i, &time) in s.period_times.iter().enumerate() {
         let t = time.val();
-        if !finite(time) || t <= 0.0 || (i > 0 && t <= previous) {
+        if !finite(time) || t <= previous {
             return Err(Ifrs9EclError::InvalidPeriodTimes);
         }
         previous = t;
         let pd = s.pd[i];
         let lgd = s.lgd[i];
         let ead = s.ead[i];
-        if !finite(pd) || !(0.0..=1.0).contains(&pd.val()) {
+        cumulative_pd += pd.val();
+        if !finite(pd) || !(0.0..=1.0).contains(&pd.val()) || cumulative_pd > 1.0 + EPS {
             return Err(Ifrs9EclError::InvalidPd);
         }
         if !finite(lgd) || !(0.0..=1.0).contains(&lgd.val()) {
@@ -144,6 +146,10 @@ fn validate_scenario<T: Real>(s: &Ifrs9EclScenario<T>) -> Result<(), Ifrs9EclErr
 pub fn try_evaluate_ifrs9_ecl<T: Real>(
     spec: &Ifrs9EclSpec<T>,
 ) -> Result<Ifrs9EclReport<T>, Ifrs9EclError> {
+    ql_ad::TapeScope::rollback_on_err(|| evaluate(spec))
+}
+
+fn evaluate<T: Real>(spec: &Ifrs9EclSpec<T>) -> Result<Ifrs9EclReport<T>, Ifrs9EclError> {
     if !matches!(spec.stage, 1..=3) {
         return Err(Ifrs9EclError::InvalidStage);
     }

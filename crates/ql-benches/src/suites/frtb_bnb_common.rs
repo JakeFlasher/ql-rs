@@ -251,20 +251,20 @@ macro_rules! def_bnb_category8_entrypoints {
         }
 
         fn measured<const Q: usize>(
-            spec: $spec_ty<Q>,
+            wide: bool,
             reversed: bool,
         ) -> $crate::harness::ComparisonRow {
+            let cfg = $crate::harness::BenchConfig::one_per_sample(2, 7);
+            if cfg.samples == 0 {
+                return $crate::suites::ccb_suite::empty_grid_row($id, $desc, 0.0);
+            }
+            let spec = fixture::<Q>(wide);
             let p = $prepare(&spec).expect($prep_msg);
             verify_pre_timing_parity(&p);
-            let (warmup_iters, samples) = $crate::harness::configured_counts(2, 7);
             let mut row = $crate::harness::run_comparison_ordered(
                 $id,
                 $desc,
-                $crate::harness::BenchConfig {
-                    warmup_iters,
-                    samples,
-                    iters_per_sample: 1,
-                },
+                cfg,
                 0.0,
                 reversed,
                 || {
@@ -290,9 +290,9 @@ macro_rules! def_bnb_category8_entrypoints {
 
         pub fn $ordered_fn(scale: usize, reversed: bool) -> $crate::harness::ComparisonRow {
             if scale >= 5 {
-                measured(fixture::<24>(true), reversed)
+                measured::<24>(true, reversed)
             } else {
-                measured(fixture::<4>(false), reversed)
+                measured::<4>(false, reversed)
             }
         }
 

@@ -12,6 +12,17 @@ pub struct BenchConfig {
     pub iters_per_sample: usize,
 }
 
+impl BenchConfig {
+    pub(crate) fn one_per_sample(warmup_iters: usize, samples: usize) -> Self {
+        let (warmup_iters, samples) = configured_counts(warmup_iters, samples);
+        Self {
+            warmup_iters,
+            samples,
+            iters_per_sample: 1,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComparisonRow {
     pub id: &'static str,
@@ -336,7 +347,13 @@ pub fn format_benchmark_report(rows: &[ComparisonRow]) -> Result<String, String>
     } else {
         speedups.sort_by(f64::total_cmp);
         let n = speedups.len();
-        let mean = speedups.iter().sum::<f64>() / n as f64;
+        let sum = speedups.iter().sum::<f64>();
+        let mean = if sum.is_finite() {
+            sum / n as f64
+        } else {
+            let max = speedups[n - 1];
+            max * (speedups.iter().map(|x| x / max).sum::<f64>() / n as f64)
+        };
         format!(
             "Speedups range from **{:.2}x** to **{:.2}x** (median **{:.2}x**, mean **{mean:.2}x**, n = {n}).",
             speedups[0],

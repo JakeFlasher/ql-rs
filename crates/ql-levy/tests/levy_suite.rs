@@ -6,6 +6,55 @@ use ql_levy::{
 use ql_vol::black_scholes_price;
 
 #[test]
+fn narrow_gaussian_strips_preserve_price_and_right_vega() {
+    use ql_levy::{
+        BlackScholesLevy, lewis_levy_price_strip, try_carr_madan_fft_levy_price_strip,
+        try_cos_levy_price,
+    };
+    let c = Dual::<1>::from_value;
+    for kind in [OptionType::Call, OptionType::Put] {
+        for sigma in [0., 1e-14, 1e-12, 1e-8, 1e-5] {
+            let m = BlackScholesLevy {
+                sigma: Dual::variable(sigma, 0),
+            };
+            let s = c(100.);
+            let k = [s];
+            let vega = 100. * (-sigma * sigma / 8.).exp() / std::f64::consts::TAU.sqrt();
+            let expected = 100. * sigma * (1. - sigma * sigma / 24.) / std::f64::consts::TAU.sqrt();
+            for value in [
+                try_cos_levy_price(&m, s, s, c(0.), c(0.), c(1.), kind, 256).unwrap(),
+                try_carr_madan_fft_levy_price_strip(&m, s, &k, c(0.), c(0.), c(1.), kind, 11, 1.5)
+                    .unwrap()[0],
+                lewis_levy_price_strip(&m, s, &k, c(0.), c(0.), c(1.), kind, 256)[0],
+            ] {
+                assert!((value.val - expected).abs() < 1e-16, "{sigma}: {value:?}");
+                assert!((value.d[0] - vega).abs() < 1e-12, "{sigma}: {value:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn small_merton_jumps_recover_diffusion_with_the_same_variance() {
+    for (mu_j, delta_j) in [(0., 1e-8), (1e-8, 0.)] {
+        let m = MertonJumpDiffusion {
+            sigma: 0.1,
+            lambda_j: 1e14,
+            mu_j,
+            delta_j,
+        };
+        let (c1, c2, _) = m.cumulants(0., 0., 1.);
+        assert!((c1 + 0.01).abs() < 5e-10, "{c1}");
+        assert!((c2 - 0.02).abs() < 1e-14);
+        assert!((m.char_exponent(1.).0 + 0.01).abs() < 1e-14);
+        assert!((m.char_exponent_shifted(0., 1.).0 + m.martingale_compensator()).abs() < 1e-14);
+        let price = cos_levy_price(&m, 100., 100., 0., 0., 1., OptionType::Call, 256);
+        let expected = black_scholes_price(100., 100., c2.sqrt(), 1., 0., 0., true);
+        assert!((price - expected).abs() < 1e-7, "{price} vs {expected}");
+    }
+}
+
+#[test]
 fn merton_cos_matches_poisson_series() {
     let m = MertonJumpDiffusion {
         sigma: 0.2,

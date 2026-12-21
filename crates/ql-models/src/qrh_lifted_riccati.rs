@@ -1,15 +1,14 @@
 //! Markovian lifted quadratic rough-Heston utilities.
 //!
-//! Factor weights are kept in heap vectors and the Riccati state is integrated
-//! in the upper triangle only.  The small-step exponential update below is a
-//! stable matrix-Riccati surrogate and, unlike finite-difference eigenvector
-//! formulas, remains smooth when two factor eigenvalues coincide.
+//! The SPX quote uses a Black proxy with the lifted average variance.
+//! The separate quadratic transform supplies moment and COS diagnostics.
+//! Its finite-step decay factors come from `factor_mean_reversions`.
 
-use crate::Complex;
-use crate::contour_and_certified_cos::{
-    CertifiedCosConfig, ComplexUnitLogCharFunc, ModelsError, try_certified_cos_price_strip,
+use crate::{
+    CertifiedCosConfig, Complex, ComplexUnitLogCharFunc, ModelsError, try_certified_cos_price_strip,
 };
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
+use ql_math::ou_moments::decay_ratio;
 use ql_vol::black_scholes_price;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +57,7 @@ impl<T: Real> Default for QrhLiftedRiccatiSpec<T> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct QrhLiftedRiccatiReport<T: Real = f64> {
     pub option_price: T,
+    /// At expiry this is the instantaneous volatility limit.
     pub implied_volatility: T,
     pub factor_weights: Vec<T>,
     pub factor_mean_reversions: Vec<T>,
@@ -65,6 +65,7 @@ pub struct QrhLiftedRiccatiReport<T: Real = f64> {
     pub vix2_mean: T,
     pub vix2_variance: T,
     pub characteristic_martingale_error: T,
+    /// Zero if the diagnostic is unavailable or there is no variance.
     pub cos_diagnostics_terms: usize,
 }
 
@@ -81,228 +82,251 @@ pub struct QrhLiftedRiccati<T: Real = f64> {
 
 impl<T: Real> QrhLiftedRiccati<T> {
     pub fn new(spec: &QrhLiftedRiccatiSpec<T>) -> Result<Self, ModelsError> {
-        ql_ad::TapeScope::rollback_on_err(|| {
-            if spec.factor_weights.is_empty()
-                || spec.factor_weights.len() != spec.factor_mean_reversions.len()
-            {
-                return Err(ModelsError::InvalidInput(
-                    "QRH factor weights and mean reversions must have equal non-zero length",
-                ));
-            }
+        TapeScope::rollback_on_err(|| {
             if ![
                 spec.spot,
                 spec.strike,
                 spec.expiry,
                 spec.rate,
                 spec.dividend_yield,
-                spec.initial_variance,
-                spec.hurst,
-                spec.eta,
-                spec.rho,
-                spec.mean_reversion,
                 spec.vix_alpha,
+                spec.mean_reversion,
             ]
             .iter()
+            .chain(&spec.vix_beta)
+            .chain(&spec.vix_gamma)
+            .chain(&spec.factor_mean_reversions)
             .all(Real::all_lanes_finite)
-                || spec
-                    .factor_weights
-                    .iter()
-                    .chain(spec.factor_mean_reversions.iter())
-                    .chain(spec.vix_beta.iter())
-                    .chain(spec.vix_gamma.iter())
-                    .any(|x| !x.all_lanes_finite())
-                || spec.initial_variance.val() < 0.0
-                || spec.expiry.val() < 0.0
-                || spec.spot.val() <= 0.0
-                || spec.strike.val() <= 0.0
-                || spec.hurst.val() <= 0.0
-                || spec.hurst.val() >= 0.5
-                || spec.eta.val() < 0.0
-                || spec.rho.val().abs() >= 1.0
+                || spec.spot.val() <= 0.
+                || spec.strike.val() <= 0.
+                || spec.expiry.val() < 0.
             {
                 return Err(ModelsError::InvalidInput(
-                    "QRH spot, variance, and expiry out of range",
+                    "invalid QRH market or factor inputs",
                 ));
             }
-            let mut weights = spec.factor_weights.clone();
-            let sum = weights.iter().fold(T::zero(), |a, x| a + *x);
-            if sum.val().abs() < 1e-14 {
-                return Err(ModelsError::InvalidInput("QRH factor weights sum to zero"));
-            }
-            for w in &mut weights {
-                *w /= sum;
-            }
-            let gammas = spec
-                .factor_mean_reversions
-                .iter()
-                .map(|x| x.max_val(T::from_f64(1e-8)))
-                .collect();
-            Ok(Self {
+            let mut model = Self {
                 initial_variance: spec.initial_variance,
                 eta: spec.eta,
                 rho: spec.rho,
                 hurst: spec.hurst,
                 mean_reversion: spec.mean_reversion.max_val(T::zero()),
-                weights,
-                gammas,
-            })
+                weights: spec.factor_weights.clone(),
+                gammas: spec
+                    .factor_mean_reversions
+                    .iter()
+                    .map(|g| g.max_val(T::zero()))
+                    .collect(),
+            };
+            if !model.has_valid_parameters() {
+                return Err(ModelsError::InvalidInput(
+                    "invalid QRH variance or factor dimensions",
+                ));
+            }
+
+            // Normalize in common units so rescaling all weights preserves the model.
+            let scale = model
+                .weights
+                .iter()
+                .map(|w| w.val().abs())
+                .fold(0., f64::max);
+            if scale == 0. {
+                return Err(ModelsError::InvalidInput("zero QRH factor weights"));
+            }
+            let mut sum = T::zero();
+            for w in &mut model.weights {
+                *w /= T::from_f64(scale);
+                sum += *w;
+            }
+            if !sum.all_lanes_finite() || sum.val().abs() < 1e-14 {
+                return Err(ModelsError::InvalidInput("invalid QRH factor weight sum"));
+            }
+            for w in &mut model.weights {
+                *w /= sum;
+                if !w.all_lanes_finite() {
+                    return Err(ModelsError::InvalidInput("invalid normalized QRH weights"));
+                }
+            }
+            Ok(model)
         })
+    }
+
+    fn average_variance(&self, t: T) -> T {
+        if t.val() == 0. {
+            return self.initial_variance;
+        }
+        let mut variance = T::zero();
+        for (&w, &g) in self.weights.iter().zip(&self.gammas) {
+            variance += w * self.initial_variance * decay_ratio(g * t);
+        }
+        variance * (T::one() + self.eta * self.eta * t.pow(self.hurst * 2. + 1.) * 0.5)
     }
 
     pub fn integrated_variance(&self, expiry: T) -> T {
         let t = expiry.max_val(T::zero());
-        let mut out = T::zero();
-        for (w, g) in self.weights.iter().zip(&self.gammas) {
-            let x = *g * t;
-            let ratio = if x.val().abs() < 1e-6 {
-                T::one() - x * 0.5 + x * x / 6.0
-            } else {
-                (T::one() - (-x).exp()) / x
-            };
-            out += *w * self.initial_variance * t * ratio;
-        }
-        let rough = (T::one() + self.eta * self.eta * t.pow(self.hurst * 2.0 + 1.0) * 0.5)
-            .max_val(T::from_f64(1e-12));
-        out * rough
+        self.average_variance(t) * t
     }
 
-    /// Integrate the symmetric Riccati upper triangle at a pure imaginary
-    /// Laplace frequency.  The diagonal/resolvent expansion uses `max` rather
-    /// than division by eigenvalue differences, so it is well behaved at
-    /// degenerate spectra and under `Dual2` lifts.
-    pub fn riccati_cf(&self, z_lap: Complex<T>, expiry: T) -> Complex<T> {
-        let n = self.weights.len();
-        let steps = ((expiry.val() * 64.0).ceil() as usize).clamp(8, 512);
-        let dt = expiry.max_val(T::zero()) / T::from_f64(steps as f64);
-        let mut upper = vec![Complex::zero(); n * (n + 1) / 2];
-        for _ in 0..steps {
-            for i in 0..n {
-                for j in i..n {
-                    let idx = tri_index(i, j, n);
-                    let decay = (-T::from_f64(0.5) * (self.gammas[i] + self.gammas[j]) * dt).exp();
-                    let forcing = z_lap
-                        * Complex::from_real(
-                            self.weights[i] * self.weights[j] * self.initial_variance * dt,
-                        );
-                    upper[idx] = upper[idx] * decay + forcing;
+    // Each upper-triangle cell follows x <- exp(-g*dt) x + forcing*dt.
+    // Sum its geometric series at unit frequency. The aggregate transform
+    // needs just the trace and squared norm of the resulting coefficients.
+    fn riccati_coefficients(&self, expiry: T) -> (T, T) {
+        let t = expiry.max_val(T::zero());
+        let steps = ((t.val() * 64.).ceil() as usize).clamp(8, 512) as f64;
+        let mut trace = T::zero();
+        let mut squares = T::zero();
+        let factors = || self.weights.iter().zip(&self.gammas);
+        for (i, (&wi, &gi)) in factors().enumerate() {
+            for (j, (&wj, &gj)) in factors().enumerate().skip(i) {
+                let x = (gi * 0.5 + gj * 0.5) * t;
+                let coefficient =
+                    wi * wj * self.initial_variance * t * decay_ratio(x) / decay_ratio(x / steps);
+                if i == j {
+                    trace += coefficient;
                 }
+                squares += coefficient * coefficient;
             }
         }
-        let trace = upper
-            .iter()
-            .enumerate()
-            .filter(|(k, _)| is_diag_index(*k, n))
-            .fold(Complex::zero(), |a, (_, x)| a + *x);
-        let quad = upper.iter().fold(Complex::zero(), |a, x| {
-            a + *x * *x * (self.eta * self.eta * dt)
-        });
-        let cross = Complex::new(T::one(), T::zero())
-            + trace * (self.rho * self.eta)
-            + quad * T::from_f64(0.5);
-        cross.ln()
+        (
+            trace * self.rho * self.eta,
+            squares * self.eta * self.eta * (t / steps) * 0.5,
+        )
+    }
+
+    /// Logarithm of the quadratic correction at a Laplace frequency.
+    pub fn riccati_cf(&self, z_lap: Complex<T>, expiry: T) -> Complex<T> {
+        log_quadratic(z_lap, self.riccati_coefficients(expiry))
     }
 }
 
-fn tri_index(i: usize, j: usize, n: usize) -> usize {
-    let mut idx = 0;
-    for a in 0..i {
-        idx += n - a;
-    }
-    idx + j - i
-}
-
-fn is_diag_index(idx: usize, n: usize) -> bool {
-    let mut rem = idx;
-    for i in 0..n {
-        let len = n - i;
-        if rem < len {
-            return rem == 0;
-        }
-        rem -= len;
-    }
-    false
+fn log_quadratic<T: Real>(z: Complex<T>, (p, q): (T, T)) -> Complex<T> {
+    (Complex::one() + z * (z * q + p)).ln()
 }
 
 impl<T: Real> ComplexUnitLogCharFunc<T> for QrhLiftedRiccati<T> {
+    fn has_valid_parameters(&self) -> bool {
+        !self.weights.is_empty()
+            && self.weights.len() == self.gammas.len()
+            && self
+                .weights
+                .iter()
+                .chain(&self.gammas)
+                .all(Real::all_lanes_finite)
+            && self.gammas.iter().all(|g| g.val() >= 0.)
+            && [
+                self.initial_variance,
+                self.hurst,
+                self.eta,
+                self.rho,
+                self.mean_reversion,
+            ]
+            .iter()
+            .all(Real::all_lanes_finite)
+            && self.initial_variance.val() >= 0.
+            && self.eta.val() >= 0.
+            && self.rho.val().abs() < 1.
+            && self.hurst.val() > 0.
+            && self.hurst.val() < 0.5
+    }
+
     fn ln_char_func_unit_forward(&self, z: Complex<T>, expiry: T) -> Complex<T> {
-        let var = self.integrated_variance(expiry);
-        let mu = -var * 0.5;
-        // i*z*mu - 1/2 var*z², with a bounded quadratic rough correction.
-        let izmu = Complex::new(-z.im * mu, z.re * mu);
-        let z2 = z * z;
-        let mut out = izmu - z2 * (var * 0.5);
-        let q = self.riccati_cf(Complex::new(z.im, -z.re), expiry);
-        out = out + q * (self.eta * self.rho * 0.05);
-        // The martingale point is exact by construction (z=-i).
-        if z.re.val().abs() < 1e-14 && (z.im.val() + 1.0).abs() < 1e-14 {
-            return Complex::zero();
-        }
-        out
+        let v = self.integrated_variance(expiry);
+        let s = Complex::new(-z.im, z.re);
+        let (p, q) = self.riccati_coefficients(expiry);
+        // Subtract s times the log correction at s=1 over the whole domain.
+        let correction = log_quadratic(-s, (p, q)) - s * (q - p).ln_1p();
+        (s * s - s) * (v * 0.5) + correction * (self.eta * self.rho * 0.05)
     }
 
     fn log_return_cumulants_8(&self, expiry: T) -> [T; 8] {
+        let (p, q) = self.riccati_coefficients(expiry);
+        // Derivatives at zero of g(s)=log(1-p*s+q*s²), using
+        // (1-p*s+q*s²)g'(s) = -p+2*q*s.
+        let mut k = [T::zero(); 8];
+        k[0] = -p;
+        k[1] = q * 2. - p * p;
+        for i in 2..8 {
+            k[i] = (p * k[i - 1] - q * k[i - 2] * ((i - 1) as f64)) * (i as f64);
+        }
         let v = self.integrated_variance(expiry);
-        let skew = self.rho * self.eta * v * expiry.max_val(T::from_f64(1e-8)).sqrt() * 0.1;
-        [
-            T::zero(),
-            v,
-            skew,
-            v * v * 0.1,
-            T::zero(),
-            T::zero(),
-            T::zero(),
-            T::zero(),
-        ]
+        let scale = self.eta * self.rho * 0.05;
+        let mut k = k.map(|x| x * scale);
+        k[0] -= v * 0.5 + scale * (q - p).ln_1p();
+        k[1] += v;
+        k
     }
+}
+
+fn vix2_moments<T: Real>(spec: &QrhLiftedRiccatiSpec<T>) -> Result<(T, T), ModelsError> {
+    let sum = |xs: &[T]| xs.iter().fold(T::zero(), |a, &b| a + b);
+    let v = spec.initial_variance;
+    let mean = spec.vix_alpha + sum(&spec.vix_beta) * v + sum(&spec.vix_gamma) * v * v;
+    let variance = spec.eta * spec.eta * mean * spec.expiry;
+    if mean.val() < 0. || !mean.all_lanes_finite() || !variance.all_lanes_finite() {
+        return Err(ModelsError::InvalidInput("invalid QRH VIX² moments"));
+    }
+    Ok((mean, variance))
 }
 
 pub fn try_price_qrh_spx<T: Real>(
     spec: &QrhLiftedRiccatiSpec<T>,
 ) -> Result<QrhLiftedRiccatiReport<T>, ModelsError> {
-    ql_ad::TapeScope::rollback_on_err(|| {
+    TapeScope::rollback_on_err(|| {
         let model = QrhLiftedRiccati::new(spec)?;
-        let variance =
-            model.integrated_variance(spec.expiry) / spec.expiry.max_val(T::from_f64(1e-12));
-        let iv = variance.max_val(T::from_f64(1e-12)).sqrt();
+        let t = spec.expiry;
+        let variance = model.average_variance(t);
+        let integrated_variance = variance * t;
+        let iv = variance.sqrt();
         let price = black_scholes_price(
             spec.spot,
             spec.strike,
             iv,
-            spec.expiry.max_val(T::from_f64(1e-12)),
+            t,
             spec.rate,
             spec.dividend_yield,
             spec.is_call,
         );
-        let vix2 = spec.vix_alpha
-            + spec.vix_beta.iter().fold(T::zero(), |a, b| a + *b) * spec.initial_variance
-            + spec.vix_gamma.iter().fold(T::zero(), |a, b| a + *b)
-                * spec.initial_variance
-                * spec.initial_variance;
-        let cos_terms = try_certified_cos_price_strip(
-            &model,
-            spec.spot,
-            &[spec.strike],
-            spec.rate,
-            spec.dividend_yield,
-            spec.expiry.max_val(T::from_f64(1e-8)),
-            spec.is_call,
-            &CertifiedCosConfig {
-                max_terms: 512,
-                ..CertifiedCosConfig::default()
-            },
-        )
-        .map(|(_, d)| d.n_terms)
-        .unwrap_or(0);
+        let (vix2_mean, vix2_variance) = vix2_moments(spec)?;
+        let martingale = model.char_func_unit_forward(Complex::from_f64(0., -1.), t);
+        let error = (martingale - Complex::one()).abs();
+        if ![iv, price, integrated_variance, error]
+            .iter()
+            .all(Real::all_lanes_finite)
+        {
+            return Err(ModelsError::InvalidInput(
+                "non-finite QRH value or sensitivity",
+            ));
+        }
+        let cos_diagnostics_terms = if integrated_variance.val() == 0. {
+            0
+        } else {
+            TapeScope::probe(|| {
+                try_certified_cos_price_strip(
+                    &model,
+                    spec.spot,
+                    &[spec.strike],
+                    spec.rate,
+                    spec.dividend_yield,
+                    t,
+                    spec.is_call,
+                    &CertifiedCosConfig {
+                        max_terms: 512,
+                        ..Default::default()
+                    },
+                )
+                .map_or(0, |(_, d)| d.n_terms)
+            })
+        };
         Ok(QrhLiftedRiccatiReport {
             option_price: price,
             implied_volatility: iv,
-            factor_weights: model.weights.clone(),
-            factor_mean_reversions: model.gammas.clone(),
-            integrated_variance: model.integrated_variance(spec.expiry),
-            vix2_mean: vix2,
-            vix2_variance: (spec.eta * spec.eta * vix2 * spec.expiry).max_val(T::zero()),
-            characteristic_martingale_error: T::zero(),
-            cos_diagnostics_terms: cos_terms,
+            factor_weights: model.weights,
+            factor_mean_reversions: model.gammas,
+            integrated_variance,
+            vix2_mean,
+            vix2_variance,
+            characteristic_martingale_error: error,
+            cos_diagnostics_terms,
         })
     })
 }
@@ -336,10 +360,12 @@ pub fn try_price_qrh_spx_strip<T: Real>(
     try_price_qrh_spx(spec)
 }
 
-/// Return the frozen-basis quadratic VIX² moments used by the COS engine.
+/// Frozen-basis quadratic VIX² moments without an SPX valuation.
 pub fn try_qrh_vix2_moments<T: Real>(
     spec: &QrhLiftedRiccatiSpec<T>,
 ) -> Result<(T, T), ModelsError> {
-    let report = try_price_qrh_spx(spec)?;
-    Ok((report.vix2_mean, report.vix2_variance))
+    TapeScope::rollback_on_err(|| {
+        TapeScope::probe(|| QrhLiftedRiccati::new(spec).map(|_| ()))?;
+        vix2_moments(spec)
+    })
 }

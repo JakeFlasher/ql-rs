@@ -26,36 +26,59 @@ pub struct IborCapFloor {
 }
 
 #[derive(Clone, Copy)]
-struct BachelierCapletPrecompute<T: Real> {
-    fwd_rate: T,
+struct CapletTerms<'a, T: Real> {
+    caplet: &'a CapFloorLet,
+    forward: T,
     weight_df: T,
-    sqrt_fixing: f64,
 }
 
-#[inline]
-fn bachelier_caplet_unit<T: Real>(fwd_rate: T, strike: f64, st: T, omega: f64) -> T {
-    if st.val().abs() <= 1e-14 {
-        return (T::from_f64(omega) * (fwd_rate - strike)).max_val(T::zero());
+impl<'a, T: Real> CapletTerms<'a, T> {
+    fn new(
+        c: &'a CapFloorLet,
+        ois: &impl YieldTermStructure<T>,
+        fwd: &impl YieldTermStructure<T>,
+    ) -> Self {
+        Self {
+            caplet: c,
+            forward: (fwd.discount_factor(c.start_time) / fwd.discount_factor(c.end_time)
+                - T::one())
+                / c.accrual,
+            weight_df: T::from_f64(c.notional * c.accrual) * ois.discount_factor(c.pay_time),
+        }
     }
-    let d = (fwd_rate - strike) / st;
-    T::from_f64(omega) * (fwd_rate - strike) * (T::from_f64(omega) * d).norm_cdf()
-        + st * d.norm_pdf()
+
+    fn bachelier(self, vol: T) -> T {
+        self.bachelier_side(vol, self.caplet.is_cap)
+    }
+
+    fn bachelier_side(self, vol: T, is_cap: bool) -> T {
+        ql_vol::bachelier_price(
+            self.forward,
+            T::from_f64(self.caplet.strike),
+            vol,
+            T::from_f64(self.caplet.fixing_time),
+            self.weight_df,
+            is_cap,
+        )
+    }
 }
 
-#[inline]
-fn bachelier_caplet_precompute<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
-    c: &CapFloorLet,
-    ois: &D,
-    fwd: &F,
-) -> BachelierCapletPrecompute<T> {
-    let tau = c.accrual;
-    let fwd_rate =
-        (fwd.discount_factor(c.start_time) / fwd.discount_factor(c.end_time) - T::one()) / tau;
-    let weight_df = T::from_f64(c.notional * c.accrual) * ois.discount_factor(c.pay_time);
-    BachelierCapletPrecompute {
-        fwd_rate,
-        weight_df,
-        sqrt_fixing: c.fixing_time.sqrt(),
+impl CapletTerms<'_, f64> {
+    fn time_value(self, vol: f64) -> f64 {
+        self.bachelier_side(vol, self.forward <= self.caplet.strike)
+    }
+
+    fn vega(self, vol: f64) -> f64 {
+        let sqrt_fixing = self.caplet.fixing_time.sqrt();
+        let st = vol * sqrt_fixing;
+        let weight = self.weight_df * sqrt_fixing;
+        if st != 0. {
+            weight * ((self.forward - self.caplet.strike) / st).norm_pdf()
+        } else if self.forward == self.caplet.strike {
+            weight / std::f64::consts::TAU.sqrt()
+        } else {
+            0.
+        }
     }
 }
 
@@ -80,16 +103,12 @@ struct StickyRatchetStepTerms<T: Real> {
 impl IborCapFloor {
     pub fn from_schedule(notional: f64, strike: f64, period_times: &[f64], is_cap: bool) -> Self {
         let mut caplets = Vec::with_capacity(period_times.len().saturating_sub(1));
-        for (j, w) in period_times.windows(2).enumerate() {
+        for w in period_times.windows(2) {
             let tau = (w[1] - w[0]).max(1e-12);
             caplets.push(CapFloorLet {
                 notional,
                 strike,
-                fixing_time: if j == 0 && w[0] > 0.0 {
-                    w[0].max(1e-4)
-                } else {
-                    w[0]
-                },
+                fixing_time: w[0],
                 start_time: w[0],
                 end_time: w[1],
                 pay_time: w[1],
@@ -109,12 +128,8 @@ impl IborCapFloor {
             .iter()
             .enumerate()
             .fold(T::zero(), |sum, (j, c)| {
-                let precomputed = bachelier_caplet_precompute(c, ois, fwd);
                 let vol = vols.get(j).copied().unwrap_or_else(T::zero);
-                let st = vol * T::from_f64(precomputed.sqrt_fixing);
-                let omega = if c.is_cap { 1.0 } else { -1.0 };
-                let unit = bachelier_caplet_unit(precomputed.fwd_rate, c.strike, st, omega);
-                sum + precomputed.weight_df * unit
+                sum + CapletTerms::new(c, ois, fwd).bachelier(vol)
             })
     }
     pub fn price_shifted_black76<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
@@ -128,26 +143,16 @@ impl IborCapFloor {
             .iter()
             .enumerate()
             .fold(T::zero(), |sum, (j, c)| {
-                let tau = c.accrual;
-                let f = (fwd.discount_factor(c.start_time) / fwd.discount_factor(c.end_time)
-                    - T::one())
-                    / tau;
-                let v = vols.get(j).copied().unwrap_or_else(T::zero);
-                let ft = f + shift;
-                let kt = T::from_f64(c.strike + shift);
-                let st = v * T::from_f64(c.fixing_time.sqrt());
-                let omega = if c.is_cap { 1.0 } else { -1.0 };
-                let weight_df =
-                    T::from_f64(c.notional * c.accrual) * ois.discount_factor(c.pay_time);
-                let omega_t = T::from_f64(omega);
-                if st.val().abs() <= 1e-14 || ft.val() <= 0.0 || kt.val() <= 0.0 {
-                    return sum + weight_df * (omega_t * (f - c.strike)).max_val(T::zero());
-                }
-                let d1 = ((ft / kt).ln() + T::from_f64(0.5) * st * st) / st;
-                let d2 = d1 - st;
-                let unit =
-                    omega_t * (ft * (omega_t * d1).norm_cdf() - kt * (omega_t * d2).norm_cdf());
-                sum + weight_df * unit
+                let terms = CapletTerms::new(c, ois, fwd);
+                let unit = ql_vol::black76_with_difference(
+                    terms.forward + shift,
+                    T::from_f64(c.strike + shift),
+                    terms.forward - c.strike,
+                    vols.get(j).copied().unwrap_or_else(T::zero),
+                    T::from_f64(c.fixing_time),
+                    c.is_cap,
+                );
+                sum + terms.weight_df * unit
             })
     }
 }
@@ -166,133 +171,104 @@ impl CalibratedCapletVolCurve {
         if quotes.is_empty() {
             return Err("empty quote strip".into());
         }
-        if quotes.iter().any(|(cap, _)| cap.caplets.is_empty()) {
-            return Err("empty cap/floor quote".into());
-        }
+        let m = quotes.len();
+        let mut terms = Vec::with_capacity(m);
         for (i, (cap, vol)) in quotes.iter().enumerate() {
+            let (c, prefix) = cap.caplets.split_last().ok_or("empty cap/floor quote")?;
             if !vol.is_finite()
                 || *vol < 0.0
-                || cap.caplets.len() != i + 1
-                || (i > 0 && cap.caplets[..i] != quotes[i - 1].0.caplets[..])
-                || cap.caplets.iter().any(|c| {
-                    ![
-                        c.notional,
-                        c.strike,
-                        c.fixing_time,
-                        c.start_time,
-                        c.end_time,
-                        c.pay_time,
-                        c.accrual,
-                    ]
-                    .iter()
-                    .all(|x| x.is_finite())
-                        || c.notional <= 0.0
-                        || c.fixing_time < 0.0
-                        || c.start_time < c.fixing_time
-                        || c.end_time <= c.start_time
-                        || c.pay_time < c.end_time
-                        || c.accrual <= 0.0
-                })
+                || prefix.len() != i
+                || (i > 0 && (c.fixing_time == 0. || prefix != quotes[i - 1].0.caplets))
+                || ![
+                    c.notional,
+                    c.strike,
+                    c.fixing_time,
+                    c.start_time,
+                    c.end_time,
+                    c.pay_time,
+                    c.accrual,
+                ]
+                .iter()
+                .all(|x| x.is_finite())
+                || c.notional <= 0.0
+                || c.fixing_time < 0.0
+                || c.start_time < c.fixing_time
+                || c.end_time <= c.start_time
+                || c.pay_time < c.end_time
+                || c.accrual <= 0.0
             {
                 return Err("each finite nested quote must add one identifiable caplet".into());
             }
+            terms.push(CapletTerms::new(c, ois, fwd));
         }
-        let m = quotes.len();
-        let mut vols = vec![0.01; m];
-        let mut trial = vols.clone();
-        let max_caplets = quotes
-            .iter()
-            .map(|(cap, _)| cap.caplets.len())
-            .max()
-            .unwrap_or(0);
-        let mut flat_vols = vec![0.0; max_caplets];
-        for i in 0..m {
-            let (cap, flat) = (&quotes[i].0, quotes[i].1);
-            let len = cap.caplets.len();
-            flat_vols[..len].fill(flat);
-            let fv = cap.price_bachelier(ois, fwd, &flat_vols[..len]);
-            // These three quantities are invariant across the Brent
-            // evaluations for this pillar.  Keeping the term arithmetic in
-            // caplet order preserves the original IEEE-754 recurrence while
-            // avoiding repeated curve lookups and square roots.
-            let caplet_terms: Vec<BachelierCapletPrecompute<f64>> = cap
-                .caplets
-                .iter()
-                .map(|c| bachelier_caplet_precompute(c, ois, fwd))
-                .collect();
-            let mut f = |x: f64| {
-                trial[i] = x;
-                let mut pv = 0.0;
-                for (j, c) in cap.caplets.iter().enumerate() {
-                    let precomputed = caplet_terms[j];
-                    let vol = trial.get(j).copied().unwrap_or(0.0);
-                    let st = vol * precomputed.sqrt_fixing;
-                    let omega = if c.is_cap { 1.0 } else { -1.0 };
-                    let unit = bachelier_caplet_unit(precomputed.fwd_rate, c.strike, st, omega);
-                    pv += precomputed.weight_df * unit;
-                }
-                pv - fv
-            };
-            let mut hi = 0.10_f64.max(flat);
-            let f0 = f(0.0);
-            for _ in 0..64 {
-                if f0 * f(hi) <= 0.0 {
-                    break;
-                }
-                hi *= 2.0;
+
+        let mut vols = Vec::with_capacity(m);
+        let mut ift = vec![vec![0.; m]; m];
+        let mut fitted_prefix = 0.;
+        let mut previous_vega = 0.;
+        for (i, &(_, flat)) in quotes.iter().enumerate() {
+            let mut target = 0.;
+            let mut quote_vega = 0.;
+            for term in &terms[..=i] {
+                target += term.bachelier(flat);
+                quote_vega += term.vega(flat);
             }
-            vols[i] = if cap.caplets[i].fixing_time == 0.0 {
+            if !target.is_finite() || !quote_vega.is_finite() {
+                return Err("non-finite cap/floor quote value or vega".into());
+            }
+
+            // Nested legs have identical prefixes. Only the new caplet varies during Brent.
+            let pillar = terms[i];
+            let vol = if pillar.caplet.fixing_time == 0. {
                 // Legacy deterministic first caplet has no quote-volatility risk.
                 1e-6
             } else {
-                brent_solve(&mut f, 0.0, hi, 1e-12, 200).map_err(|e| format!("{e}"))?
-            };
-            trial[i] = vols[i];
-        }
-        let mut j = vec![vec![0.; m]; m];
-        let mut s = vec![0.; m];
-        for (row, (cap, flat)) in quotes.iter().enumerate() {
-            for (col, caplet) in cap.caplets.iter().enumerate() {
-                let terms = bachelier_caplet_precompute(caplet, ois, fwd);
-                let vega = |vol: f64| {
-                    let st = vol * terms.sqrt_fixing;
-                    if st == 0.0 {
-                        if terms.fwd_rate == caplet.strike {
-                            terms.weight_df * terms.sqrt_fixing / std::f64::consts::TAU.sqrt()
-                        } else {
-                            0.0
+                // If the cumulative premium hides the marginal time value, difference
+                // the preceding OTM prices before adding the current OTM price.
+                let extrinsic = target - (fitted_prefix + pillar.bachelier(0.));
+                let marginal = (extrinsic.abs() <= f64::EPSILON.sqrt() * target.abs()).then(|| {
+                    let mut change = 0.;
+                    if i > 0 {
+                        let previous = quotes[i - 1].1;
+                        for term in &terms[..i] {
+                            change += term.time_value(flat) - term.time_value(previous);
                         }
-                    } else {
-                        terms.weight_df
-                            * terms.sqrt_fixing
-                            * ((terms.fwd_rate - caplet.strike) / st).norm_pdf()
                     }
+                    pillar.time_value(flat) + change
+                });
+                let residual = |sigma| match marginal {
+                    Some(value) => pillar.time_value(sigma) - value,
+                    None => fitted_prefix + pillar.bachelier(sigma) - target,
                 };
-                j[row][col] = vega(vols[col]);
-                s[row] += vega(*flat);
-            }
-            if !j[row][row].is_finite()
-                || (j[row][row] <= 0.0 && cap.caplets[row].fixing_time > 0.0)
-            {
-                return Err("unidentifiable caplet volatility".into());
-            }
-        }
-        let mut ift = vec![vec![0.; m]; m];
-        for col in 0..m {
-            for row in col..m {
-                let diag = j[row][row];
-                if diag != 0.0 {
-                    let mut rhs = if row == col { s[row] } else { 0.0 };
-                    for k in col..row {
-                        rhs -= j[row][k] * ift[k][col];
+                let mut hi = 0.10_f64.max(flat);
+                for _ in 0..64 {
+                    if residual(hi) >= 0. {
+                        break;
                     }
-                    // F_i = V_i(sigma) - V_i^flat(Sigma_i), hence
-                    // ∂F/∂Sigma_i = -s_i.  The IFT map is
-                    // -J^{-1}F_Sigma = +J^{-1}s, so the triangular solve
-                    // uses the positive right-hand side here.
-                    ift[row][col] = rhs / diag;
+                    hi *= 2.;
                 }
-            }
+                // Use Brent's relative term alone when the absolute tolerance can hide the root.
+                const TOL: f64 = 1e-12;
+                let tol = if residual(TOL) >= 0. { 0. } else { TOL };
+                let sigma = brent_solve(residual, 0., hi, tol, 200).map_err(|e| e.to_string())?;
+                let vega = pillar.vega(sigma);
+                if !vega.is_finite() || vega <= 0. {
+                    return Err("unidentifiable caplet volatility".into());
+                }
+
+                // Each caplet premium is the difference of two adjacent flat-vol premiums.
+                ift[i][i] = quote_vega / vega;
+                if i > 0 && previous_vega != 0. {
+                    ift[i][i - 1] = -previous_vega / vega;
+                }
+                if ift[i].iter().any(|x| !x.is_finite()) {
+                    return Err("non-finite caplet volatility sensitivity".into());
+                }
+                sigma
+            };
+            vols.push(vol);
+            fitted_prefix += pillar.bachelier(vol);
+            previous_vega = quote_vega;
         }
         Ok(Self {
             caplet_vols: vols,
@@ -327,23 +303,14 @@ impl CalibratedCapletVolCurve {
         &self,
         pricer: F,
     ) -> (f64, Vec<f64>) {
-        let guard = TapeScope::guard_with_capacity(self.caplet_vols.len() * 64);
-        let vars: Vec<_> = self
-            .caplet_vols
-            .iter()
-            .map(|&x| TapeScope::with_active(|t| t.input(x)))
-            .collect();
-        let out = pricer(&vars);
-        let adj = TapeScope::gradient_from(out);
-        let _ = guard.stop();
+        let (value, gradient) = TapeScope::value_and_gradient(&self.caplet_vols, pricer);
         let mut q = vec![0.; self.ift_jacobian.len()];
-        for (j, v) in vars.iter().enumerate() {
-            let g = adj.gradient(*v);
-            for k in 0..=j.min(q.len().saturating_sub(1)) {
-                q[k] += g * self.ift_jacobian[j][k];
+        for (j, g) in gradient.into_iter().enumerate() {
+            for (k, v) in q.iter_mut().take(j + 1).enumerate() {
+                *v += g * self.ift_jacobian[j][k];
             }
         }
-        (out.val, q)
+        (value, q)
     }
 }
 pub type CapletVolStripper = CalibratedCapletVolCurve;

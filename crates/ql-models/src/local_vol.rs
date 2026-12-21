@@ -16,9 +16,10 @@ pub fn dupire_local_vol_from_total_variance_derivatives<T: Real>(
         if w.val() <= 0.0 || w_t.val() < 0.0 {
             return Err("Dupire requires positive total variance and nonnegative time slope");
         }
-        let denom = T::one() - y / w * w_y
-            + (T::from_f64(-0.25) - T::one() / w + y * y / (w * w)) * w_y * w_y * 0.25
-            + w_yy * 0.5;
+        // Form the relative slope before squaring to avoid underflow in w².
+        let relative = w_y / w;
+        let level = T::one() - y * relative * 0.5;
+        let denom = level * level - w_y * (relative + w_y * 0.25) * 0.25 + w_yy * 0.5;
         if !denom.all_lanes_finite() || denom.val() <= 0.0 {
             return Err("Dupire denominator must be finite and positive");
         }

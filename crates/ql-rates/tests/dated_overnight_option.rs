@@ -19,6 +19,61 @@ fn coupon(i: &Arc<RateIndex>, conv: OvernightConvention) -> OvernightCoupon {
     OvernightCoupon::resolve(i.clone(), d(7, 1), d(7, 12), d(7, 15), Dc::Act360, conv).unwrap()
 }
 #[test]
+fn failed_vol_lookup_and_discounting_discard_their_tape_nodes() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_rates::{OptionletError, OvernightOptionError};
+    let _guard = TapeScope::guard();
+    let rate = TapeScope::with_active(|t| t.input(0.045));
+    let today = d(6, 21);
+    let curve = FlatForwardCurve::new(today, rate);
+    let idx = Arc::new(RateIndex::sofr());
+    let market = IndexMarket {
+        as_of: today,
+        policy: Default::default(),
+        history: &IndexFixings::empty(&idx),
+        forward: &curve,
+        curve_clock: &Dc::Act360,
+    };
+    let op = DatedOvernightOption::new(
+        coupon(&idx, Default::default()),
+        1e6,
+        TapeVar::one(),
+        TapeVar::zero(),
+        Strike::Cap(TapeVar::from_f64(0.045)),
+        Naked,
+    )
+    .unwrap();
+    let vol = OvernightOptionVol {
+        model: OptionletModel::Normal,
+        input: Effective,
+        reference_date: today,
+        clock: &Dc::Act365Fixed,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        op.cash(&market, vol, |_, _| Err(OptionletError::Numerical)),
+        Err(OvernightOptionError::Optionlet(OptionletError::Numerical)),
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let price = |clock: &Dc| {
+        op.price(
+            &market,
+            &curve,
+            clock,
+            SwapValuationDates::at(today),
+            vol,
+            |_, _| Ok(TapeVar::from_f64(0.012)),
+        )
+    };
+    assert!(matches!(
+        price(&Dc::Act365FixedCanadian),
+        Err(OvernightOptionError::Discount(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(TapeScope::gradient_from(price(&Dc::Act365Fixed).unwrap().npv).gradient(rate) > 0.);
+}
+
+#[test]
 fn term_smile_date_and_independent_forward_vega_and_discount_risk() {
     let idx = Arc::new(RateIndex::sofr());
     let c = coupon(&idx, Default::default());

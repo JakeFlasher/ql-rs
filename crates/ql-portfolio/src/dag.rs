@@ -1,9 +1,10 @@
 use ql_ad::{Dual, Real, TapeVar};
 use ql_curves::{
-    DiscountCurve, DiscountCurveId, ForwardIndexId, MarketContext, YieldTermStructure,
+    CalibratedCurveSystem, DiscountCurve, DiscountCurveId, DiscountCurveSlice, ForwardIndexId,
+    MarketContext, YieldTermStructure,
 };
 use ql_instruments::{SwapType, VanillaSwapSpec};
-use ql_models::{HestonParams, heston_cos_price};
+use ql_models::{HestonParams, heston_cos_price, try_price_optimal_contour_strip};
 use ql_rates::{BermudanSwaption, HullWhiteBermudanTreeEngine, SwaptionSettlement};
 use ql_scripting::BytecodeProgram;
 use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Frequency, Period};
@@ -133,44 +134,27 @@ impl MarketSnapshot {
         }
     }
 
-    /// Materialize the snapshot in the shared market-context representation
-    /// used by portfolio and pricing services.
-    pub fn to_market_context(&self) -> MarketContext<f64> {
-        let (ois_curve, fwd_curve) = if let Ok(system) = try_build_curve_system(self) {
-            (system.curves[0].clone(), system.curves[1].clone())
-        } else {
-            let times = TENORS.to_vec();
-            let fallback_ois = self
-                .ois_quotes
-                .iter()
-                .zip(times.iter())
-                .map(|(&r, &t)| (-r * t).exp())
-                .collect();
-            let fallback_fwd = self
-                .fwd_quotes
-                .iter()
-                .zip(times.iter())
-                .map(|(&r, &t)| (-r * t).exp())
-                .collect();
-            (
-                DiscountCurve::new(self.ref_date, times.clone(), fallback_ois),
-                DiscountCurve::new(self.ref_date, times, fallback_fwd),
-            )
-        };
+    fn market_context(&self, ois: DiscountCurve, forward: DiscountCurve) -> MarketContext<f64> {
         MarketContext::new()
             .with_reference_date(self.ref_date)
-            .with_discount_curve(DiscountCurveId::USD_SOFR, ois_curve)
-            .with_forward_curve(ForwardIndexId::USD_SOFR, fwd_curve)
+            .with_discount_curve(DiscountCurveId::USD_SOFR, ois)
+            .with_forward_curve(ForwardIndexId::USD_SOFR, forward)
             .with_spot("EQ", self.eq_spot)
             .with_vol("EQ", self.eq_vol)
     }
 
-    /// Materialize the snapshot without the dashboard fallback path.
-    ///
-    /// Services that use the context for valuation should prefer this method:
-    /// malformed quotes or a failed curve calibration are returned instead of
-    /// being silently replaced by exponential discount curves. The existing
-    /// [`Self::to_market_context`] method remains the best-effort UI adapter.
+    /// Display adapter with exponential curves if the quoted swaps cannot be calibrated.
+    pub fn to_market_context(&self) -> MarketContext<f64> {
+        self.try_to_market_context_typed().unwrap_or_else(|_| {
+            let fallback = |quotes: [f64; 3]| {
+                let dfs = quotes.into_iter().zip(TENORS).map(|(r, t)| (-r * t).exp());
+                DiscountCurve::new(self.ref_date, TENORS.to_vec(), dfs.collect())
+            };
+            self.market_context(fallback(self.ois_quotes), fallback(self.fwd_quotes))
+        })
+    }
+
+    /// Materialize a calibrated market context and report failures as text.
     pub fn try_to_market_context(&self) -> Result<MarketContext<f64>, String> {
         self.try_to_market_context_typed()
             .map_err(|error| error.to_string())
@@ -179,12 +163,7 @@ impl MarketSnapshot {
     /// Strict typed variant of [`Self::try_to_market_context`].
     pub fn try_to_market_context_typed(&self) -> Result<MarketContext<f64>, PortfolioError> {
         let system = try_build_curve_system_typed(self)?;
-        Ok(MarketContext::new()
-            .with_reference_date(self.ref_date)
-            .with_discount_curve(DiscountCurveId::USD_SOFR, system.curves[0].clone())
-            .with_forward_curve(ForwardIndexId::USD_SOFR, system.curves[1].clone())
-            .with_spot("EQ", self.eq_spot)
-            .with_vol("EQ", self.eq_vol))
+        Ok(self.market_context(system.curves[0].clone(), system.curves[1].clone()))
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -195,6 +174,8 @@ pub enum PortfolioTrade {
         fixed_rate: f64,
         maturity_years: usize,
     },
+    /// COS mark with contour repricing if the price or sensitivities fail
+    /// bounds or change materially under series refinement.
     HestonEuropeanOption {
         id: usize,
         strike: f64,
@@ -232,14 +213,16 @@ pub enum PortfolioTrade {
     },
 }
 
-#[inline]
-fn trade_id(trade: &PortfolioTrade) -> usize {
-    match trade {
-        PortfolioTrade::IrsSwap { id, .. }
-        | PortfolioTrade::HestonEuropeanOption { id, .. }
-        | PortfolioTrade::ScriptedNote { id, .. }
-        | PortfolioTrade::BermudanSwaption { id, .. }
-        | PortfolioTrade::ConvertibleBond { id, .. } => *id,
+impl PortfolioTrade {
+    /// Identifier used for valuation and cache lookups.
+    pub fn id(&self) -> usize {
+        match self {
+            Self::IrsSwap { id, .. }
+            | Self::HestonEuropeanOption { id, .. }
+            | Self::ScriptedNote { id, .. }
+            | Self::BermudanSwaption { id, .. }
+            | Self::ConvertibleBond { id, .. } => *id,
+        }
     }
 }
 
@@ -269,16 +252,14 @@ pub struct PortfolioRiskSummary {
 /// graph.  The three pillars are deliberately the contractual 1Y/2Y/5Y
 /// maturities represented by the snapshot quote arrays (rather than array
 /// indices interpreted as years).
-pub fn build_curve_system(s: &MarketSnapshot) -> Arc<ql_curves::CalibratedCurveSystem> {
+pub fn build_curve_system(s: &MarketSnapshot) -> Arc<CalibratedCurveSystem> {
     try_build_curve_system(s).expect("curve calibration")
 }
 
 /// Fallible form of [`build_curve_system`].  Portfolio services should use
 /// this form so malformed quotes are reported to the caller instead of being
 /// converted into a panic (or, worse, an unconverged valuation).
-pub fn try_build_curve_system(
-    s: &MarketSnapshot,
-) -> Result<Arc<ql_curves::CalibratedCurveSystem>, String> {
+pub fn try_build_curve_system(s: &MarketSnapshot) -> Result<Arc<CalibratedCurveSystem>, String> {
     try_build_curve_system_typed(s).map_err(|error| error.to_string())
 }
 
@@ -288,26 +269,31 @@ pub fn try_build_curve_system(
 /// callers that already expose textual diagnostics.
 pub fn try_build_curve_system_typed(
     s: &MarketSnapshot,
-) -> Result<Arc<ql_curves::CalibratedCurveSystem>, PortfolioError> {
+) -> Result<Arc<CalibratedCurveSystem>, PortfolioError> {
     let reference_date = s.ref_date;
-    let mut ois = Vec::with_capacity(3);
-    let mut fwd = Vec::with_capacity(3);
-    for (years, quote) in TENORS.into_iter().zip(s.ois_quotes) {
-        let end = reference_date.add_months(12 * years as i32, false);
+    let calendar = BitsetCalendar::null_calendar();
+    let mut ois = Vec::with_capacity(TENORS.len());
+    let mut fwd = Vec::with_capacity(TENORS.len());
+    for (i, years) in TENORS.into_iter().enumerate() {
+        let end = calendar
+            .try_advance(
+                reference_date,
+                Period::Years(years as i32),
+                BusinessDayConvention::Unadjusted,
+                false,
+            )
+            .map_err(|e| PortfolioError::CurveCalibration(format!("{years}Y maturity: {e}")))?;
         ois.push(ql_curves::OisSwapInstrument {
             start: reference_date,
             end,
-            fixed_rate: quote,
+            fixed_rate: s.ois_quotes[i],
             frequency: Frequency::Annual,
             day_counter: DayCounter::Act365Fixed,
         });
-    }
-    for (years, quote) in TENORS.into_iter().zip(s.fwd_quotes) {
-        let end = reference_date.add_months(12 * years as i32, false);
         fwd.push(ql_curves::IrsSwapInstrument {
             start: reference_date,
             end,
-            fixed_rate: quote,
+            fixed_rate: s.fwd_quotes[i],
             frequency: Frequency::Annual,
             day_counter: DayCounter::Act365Fixed,
         });
@@ -316,7 +302,7 @@ pub fn try_build_curve_system_typed(
         .iter()
         .map(|helper| helper as &dyn ql_curves::SingleCurveHelper)
         .collect();
-    ql_curves::CalibratedCurveSystem::from_multicurve_helpers(reference_date, &ois_refs, &fwd)
+    CalibratedCurveSystem::from_multicurve_helpers(reference_date, &ois_refs, &fwd)
         .map(Arc::new)
         .map_err(|e| PortfolioError::CurveCalibration(format!("curve calibration failed: {e:?}")))
 }
@@ -342,37 +328,95 @@ impl PartialEq for CachedTradeValuation {
     }
 }
 
-fn heston_price<T: Real>(
+fn curve_views<'a>(
+    system: &'a CalibratedCurveSystem,
+    parameters: &'a [TapeVar],
+) -> [DiscountCurveSlice<'a, TapeVar>; 2] {
+    let (ois, fwd) = parameters.split_at(system.ois_pillars);
+    let [discount, forward] = [&system.curves[0], &system.curves[1]];
+    [
+        DiscountCurveSlice::new(discount.reference_date, &discount.times, ois),
+        DiscountCurveSlice::new(forward.reference_date, &forward.times, fwd),
+    ]
+}
+
+fn heston_price(
     params: HestonParams<f64>,
-    spot: T,
+    spot: Dual<2>,
     strike: f64,
     expiry: f64,
-    rate: T,
+    rate: Dual<2>,
     is_call: bool,
-) -> T {
+) -> Option<Dual<2>> {
     let params = HestonParams {
-        v0: T::from_f64(params.v0),
-        kappa: T::from_f64(params.kappa),
-        theta: T::from_f64(params.theta),
-        sigma_v: T::from_f64(params.sigma_v),
-        rho: T::from_f64(params.rho),
+        v0: Dual::from_f64(params.v0),
+        kappa: Dual::from_f64(params.kappa),
+        theta: Dual::from_f64(params.theta),
+        sigma_v: Dual::from_f64(params.sigma_v),
+        rho: Dual::from_f64(params.rho),
     };
-    heston_cos_price(
-        spot,
-        T::from_f64(strike),
-        T::from_f64(expiry),
-        rate,
-        T::zero(),
+    let discounted_strike = strike * (-rate.val * expiry).exp();
+    let (long, short, sign) = if is_call {
+        (spot.val, discounted_strike, 1.)
+    } else {
+        (discounted_strike, spot.val, -1.)
+    };
+    let within_bounds = |price: &Dual<2>| {
+        let eps = 64. * f64::EPSILON;
+        price.all_lanes_finite()
+            && price.val >= (long - short).max(0.) - eps * long
+            && price.val <= long * (1. + eps)
+            && (-eps..=1. + eps).contains(&(sign * price.d[0]))
+    };
+    let strike = Dual::from_f64(strike);
+    let expiry = Dual::from_f64(expiry);
+    let cos = |terms, width| {
+        heston_cos_price(
+            spot,
+            strike,
+            expiry,
+            rate,
+            Dual::zero(),
+            &params,
+            terms,
+            width,
+            is_call,
+        )
+    };
+    // Vary both the interval and frequency cutoff. An unresolved series
+    // can still give a plausible price while missing most of the delta.
+    let coarse = cos(160, 10.);
+    if within_bounds(&coarse) {
+        let fine = cos(256, 12.);
+        let gap = fine - coarse;
+        let tol = spot.val * 1e-8;
+        if within_bounds(&fine)
+            && gap.val.abs() <= tol
+            && gap.d[0].abs() <= 1e-8
+            && gap.d[1].abs() <= tol * expiry.val.max(1.)
+        {
+            return Some(fine);
+        }
+    }
+    // Reprice the whole dual so risk stays consistent with PV.
+    try_price_optimal_contour_strip(
         &params,
-        128,
-        10.0,
+        spot,
+        &[strike],
+        rate,
+        Dual::zero(),
+        expiry,
         is_call,
+        &Default::default(),
     )
+    .ok()?
+    .pop()
+    .filter(within_bounds)
 }
 
 #[derive(Default)]
 pub struct PortfolioDag {
-    cached_curves: Option<(CurveCacheFingerprint, Arc<ql_curves::CalibratedCurveSystem>)>,
+    cached_curves: Option<(CurveCacheFingerprint, Arc<CalibratedCurveSystem>)>,
     curve_recomputes: usize,
     cache: BTreeMap<usize, CachedTradeValuation>,
     trade_recomputes: usize,
@@ -408,9 +452,6 @@ impl PortfolioDag {
         s: &MarketSnapshot,
         trades: &[PortfolioTrade],
     ) -> PortfolioRiskSummary {
-        // Keep the original infallible API for callers that have already
-        // validated their market snapshot.  New services should call
-        // `try_evaluate_portfolio`, which returns a typed error instead.
         self.try_evaluate_portfolio(trades, s)
             .unwrap_or_else(|e| panic!("portfolio evaluation failed: {e}"))
     }
@@ -438,40 +479,43 @@ impl PortfolioDag {
         trades: &[PortfolioTrade],
         s: &MarketSnapshot,
     ) -> Result<PortfolioRiskSummary, PortfolioError> {
+        self.evaluate_internal(trades, s, true)
+    }
+
+    fn evaluate_internal(
+        &mut self,
+        trades: &[PortfolioTrade],
+        s: &MarketSnapshot,
+        reuse: bool,
+    ) -> Result<PortfolioRiskSummary, PortfolioError> {
         let mut ids = BTreeSet::new();
         for trade in trades {
-            let id = trade_id(trade);
+            let id = trade.id();
             if !ids.insert(id) {
                 return Err(PortfolioError::DuplicateTradeId(id));
             }
         }
-        // Reset per-call counters before evaluating this portfolio. Lifetime
-        // totals remain monotone and update only when work is performed.
-        self.trade_recomputes = 0;
-        self.curve_recomputes = 0;
-        let curve_fingerprint = s.curve_fingerprint();
-        let curve_cache_valid = self
-            .cached_curves
-            .as_ref()
-            .is_some_and(|(fingerprint, _)| *fingerprint == curve_fingerprint);
-        if !curve_cache_valid {
+        let cached = if reuse {
+            self.cached_curve_system(s)
+        } else {
+            None
+        };
+        let curve_recomputes = usize::from(cached.is_none());
+        let curves = if let Some(curves) = cached {
+            curves
+        } else {
             let curves = try_build_curve_system_typed(s)?;
-            self.cached_curves = Some((curve_fingerprint, curves));
-            self.curve_recomputes += 1;
             self.total_curve_recomputes += 1;
-        }
-        let curves = &self
-            .cached_curves
-            .as_ref()
-            .ok_or(PortfolioError::CacheUnavailable)?
-            .1;
+            curves
+        };
         // Cached contractual terms are finite, so derived equality also handles signed zero.
         let dirty: Vec<_> = trades
             .iter()
             .filter(|t| {
-                self.cache.get(&trade_id(t)).is_none_or(|entry| {
-                    entry.trade != **t || !same_market_for_trade(&entry.market, s, t)
-                })
+                !reuse
+                    || self.cache.get(&t.id()).is_none_or(|entry| {
+                        entry.trade != **t || !same_market_for_trade(&entry.market, s, t)
+                    })
             })
             .collect();
         // Collect before propagating errors to preserve caller order across workers.
@@ -479,7 +523,7 @@ impl PortfolioDag {
         if !dirty.is_empty() {
             let values: Vec<_> = dirty
                 .par_iter()
-                .map(|t| Self::value_trade(t, s, curves))
+                .map(|t| Self::value_trade(t, s, &curves))
                 .collect();
             let market = Arc::new(s.clone());
             for (trade, value) in dirty.into_iter().zip(values) {
@@ -499,7 +543,7 @@ impl PortfolioDag {
         let mut total_par_dv01 = Vec::new();
         // Sum in portfolio order and keep the live trade cache intact on overflow.
         for trade in trades {
-            let id = trade_id(trade);
+            let id = trade.id();
             let valuation = &updates
                 .get(&id)
                 .or_else(|| self.cache.get(&id))
@@ -532,7 +576,10 @@ impl PortfolioDag {
                 total_par_dv01[bucket] = next;
             }
         }
+        // Publish curves and marks together only after the whole book succeeds.
+        self.curve_recomputes = curve_recomputes;
         self.trade_recomputes = updates.len();
+        self.cached_curves = Some((s.curve_fingerprint(), curves));
         self.cache.retain(|id, _| ids.contains(id));
         self.cache.extend(updates);
         self.total_trade_recomputes += self.trade_recomputes;
@@ -586,8 +633,16 @@ impl PortfolioDag {
         trades: &[PortfolioTrade],
         s: &MarketSnapshot,
     ) -> Result<PortfolioRiskSummary, PortfolioError> {
-        self.clear_all_caches();
-        self.try_evaluate_portfolio_typed(trades, s)
+        self.evaluate_internal(trades, s, false)
+    }
+
+    /// Share the last successful calibration if its date and curve quotes match.
+    pub fn cached_curve_system(
+        &self,
+        market: &MarketSnapshot,
+    ) -> Option<Arc<CalibratedCurveSystem>> {
+        let (key, curves) = self.cached_curves.as_ref()?;
+        (*key == market.curve_fingerprint()).then(|| Arc::clone(curves))
     }
 
     /// Number of currently cached (live) trade valuations.
@@ -603,23 +658,31 @@ impl PortfolioDag {
     fn value_trade(
         t: &PortfolioTrade,
         s: &MarketSnapshot,
-        curves: &ql_curves::CalibratedCurveSystem,
+        curves: &CalibratedCurveSystem,
     ) -> Result<TradeValuation, PortfolioError> {
         let invalid =
-            |reason: &str| PortfolioError::Numerical(format!("trade {}: {reason}", trade_id(t)));
-        let ois = |params: &[TapeVar]| {
-            DiscountCurve::new(
-                s.ref_date,
-                curves.curves[0].times.clone(),
-                params[..curves.ois_pillars].to_vec(),
+            |reason: &str| PortfolioError::Numerical(format!("trade {}: {reason}", t.id()));
+        // Equity pricers depend on the curve through one continuous zero rate.
+        // Price once with spot and rate tangents, then map the rate risk to quotes.
+        let equity_inputs = |expiry: f64| {
+            let (rate, risk) = curves
+                .value_and_par_dv01(|params| curve_views(curves, params)[0].zero_rate(expiry));
+            (
+                Dual::<2>::variable(s.eq_spot, 0),
+                Dual::<2>::variable(rate, 1),
+                risk,
             )
         };
-        let fwd = |params: &[TapeVar]| {
-            DiscountCurve::new(
-                s.ref_date,
-                curves.curves[1].times.clone(),
-                params[curves.ois_pillars..].to_vec(),
-            )
+        let equity_value = |price: Dual<2>, mut par_dv01: Vec<f64>| {
+            for quote in &mut par_dv01 {
+                *quote *= price.d[1];
+            }
+            TradeValuation {
+                id: t.id(),
+                npv: price.val,
+                eq_delta: price.d[0],
+                par_dv01,
+            }
         };
         Ok(match t {
             PortfolioTrade::IrsSwap {
@@ -628,8 +691,8 @@ impl PortfolioDag {
                 fixed_rate,
                 maturity_years,
             } => {
-                if !notional.is_finite() || !fixed_rate.is_finite() {
-                    return Err(invalid("non-finite IRS terms"));
+                if !notional.is_finite() || !fixed_rate.is_finite() || *maturity_years == 0 {
+                    return Err(invalid("IRS requires finite terms and a positive maturity"));
                 }
                 let years = i32::try_from(*maturity_years)
                     .map_err(|_| invalid("IRS maturity out of range"))?;
@@ -654,8 +717,10 @@ impl PortfolioDag {
                 let resolved = spec
                     .try_resolve(s.ref_date)
                     .map_err(|err| invalid(&err.to_string()))?;
-                let (npv, dv) =
-                    curves.value_and_par_dv01(|params| resolved.npv(&ois(params), &fwd(params)));
+                let (npv, dv) = curves.value_and_par_dv01(|params| {
+                    let [ois, fwd] = curve_views(curves, params);
+                    resolved.npv(&ois, &fwd)
+                });
                 TradeValuation {
                     id: *id,
                     npv,
@@ -676,9 +741,11 @@ impl PortfolioDag {
                 if !notional.is_finite()
                     || !fixed_rate.is_finite()
                     || *maturity_years > (Date::MAX.year() - s.ref_date.year()) as usize
-                    || exercise_years.iter().any(|year| year > maturity_years)
+                    || exercise_years.is_empty()
+                    || exercise_years.iter().any(|year| year >= maturity_years)
                     || !(*hw_a * *maturity_years as f64).is_finite()
                     || !hw_sigma.is_finite()
+                    || *hw_sigma < 0.0
                 {
                     return Err(invalid("Bermudan schedule or model out of range"));
                 }
@@ -691,13 +758,14 @@ impl PortfolioDag {
                     settlement: SwaptionSettlement::Physical,
                 };
                 let (npv, dv) = curves.value_and_par_dv01(|params| {
+                    let [ois, fwd] = curve_views(curves, params);
                     HullWhiteBermudanTreeEngine { steps: 60 }.price(
                         &ql_models::HullWhite1F {
                             a: TapeVar::from_f64(*hw_a),
                             sigma: TapeVar::from_f64(*hw_sigma),
                         },
-                        &ois(params),
-                        &fwd(params),
+                        &ois,
+                        &fwd,
                         &swap,
                     )
                 });
@@ -709,42 +777,27 @@ impl PortfolioDag {
                 }
             }
             PortfolioTrade::HestonEuropeanOption {
-                id,
                 strike,
                 expiry,
                 is_call,
                 notional,
+                ..
             } => {
-                if !strike.is_finite() || !expiry.is_finite() || !notional.is_finite() {
-                    return Err(invalid("non-finite Heston option terms"));
+                if !strike.is_finite()
+                    || *strike < 0.0
+                    || !expiry.is_finite()
+                    || *expiry < 0.0
+                    || !notional.is_finite()
+                    || !s.eq_spot.is_finite()
+                    || s.eq_spot <= 0.0
+                    || !s.heston_params.is_valid()
+                {
+                    return Err(invalid("invalid Heston option terms or market"));
                 }
-                let expiry_safe = (*expiry).max(1e-6);
-                let (npv, par_dv01) = curves.value_and_par_dv01(|params| {
-                    let r = -ois(params).discount_factor(*expiry).ln() / expiry_safe;
-                    heston_price(
-                        s.heston_params,
-                        TapeVar::from_f64(s.eq_spot),
-                        *strike,
-                        *expiry,
-                        r,
-                        *is_call,
-                    ) * *notional
-                });
-                let r = -curves.curves[0].discount_factor(*expiry).ln() / expiry_safe;
-                let price = heston_price(
-                    s.heston_params,
-                    Dual::<1>::variable(s.eq_spot, 0),
-                    *strike,
-                    *expiry,
-                    Dual::from_value(r),
-                    *is_call,
-                );
-                TradeValuation {
-                    id: *id,
-                    npv,
-                    par_dv01,
-                    eq_delta: *notional * price.d[0],
-                }
+                let (spot, rate, risk) = equity_inputs(*expiry);
+                let price = heston_price(s.heston_params, spot, *strike, *expiry, rate, *is_call)
+                    .ok_or_else(|| invalid("invalid Heston price or sensitivity"))?;
+                equity_value(price * *notional, risk)
             }
             PortfolioTrade::ConvertibleBond {
                 id,
@@ -759,67 +812,20 @@ impl PortfolioDag {
             } => {
                 use ql_fixed_income::{
                     ConvertibleBondSpec, NoticePeriodConvertibleSpec,
-                    price_convertible_bond_with_notice,
+                    try_price_convertible_bond_with_notice,
                 };
 
                 let invalid = |message: &str| {
                     PortfolioError::InvalidConvertibleInput(format!("trade {id}: {message}"))
                 };
-                if !notional.is_finite()
-                    || !s.eq_spot.is_finite()
-                    || s.eq_spot <= 0.0
-                    || !conversion_ratio.is_finite()
-                    || *conversion_ratio <= 0.0
-                    || !(130.0 / conversion_ratio).is_finite()
-                    || [*coupon_rate, *credit_spread, s.eq_vol]
-                        .into_iter()
-                        .chain(call_price.iter().copied())
-                        .chain(put_price.iter().copied())
-                        .any(|x| !x.is_finite() || x < 0.0)
-                    || !(1..=4096).contains(steps)
-                {
-                    return Err(invalid("non-finite or out-of-domain terms/market"));
+                if !notional.is_finite() || !(1..=4096).contains(steps) {
+                    return Err(invalid("invalid notional or step count"));
                 }
                 let maturity = TENORS[(*maturity_tenor_idx).min(TENORS.len() - 1)];
-                let (zero_rate, zero_rate_dv01) = curves.value_and_par_dv01(|params| {
-                    -ois(params).discount_factor(maturity).ln() / maturity
-                });
-                let dt = maturity / *steps as f64;
-                let growth = (zero_rate * dt).exp();
-                let up = (s.eq_vol * dt.sqrt()).exp();
-                let probability = (growth - 1.0 / up) / (up - 1.0 / up);
-                let notice_dt = (30.0_f64 / 365.0).min(dt) / *steps as f64;
-                let notice_up = (s.eq_vol * notice_dt.sqrt()).exp();
-                let notice_probability = ((zero_rate * notice_dt).exp() - 1.0 / notice_up)
-                    / (notice_up - 1.0 / notice_up);
-                let cash_bound = (100.0 * (1.0 + coupon_rate * maturity)
-                    + call_price.unwrap_or(0.0)
-                    + put_price.unwrap_or(0.0))
-                    * (zero_rate.abs() * maturity).exp();
-                if !zero_rate.is_finite()
-                    || !growth.is_finite()
-                    || (s.eq_vol > 0.0
-                        && (!(0.0..=1.0).contains(&probability)
-                            || (call_price.is_some()
-                                && !(0.0..=1.0).contains(&notice_probability))))
-                    || !(s.eq_spot
-                        * conversion_ratio
-                        * (s.eq_vol
-                            * ((maturity * *steps as f64).sqrt()
-                                + (30.0 / 365.0 * *steps as f64).sqrt())
-                            + zero_rate.abs() * maturity)
-                            .exp())
-                    .is_finite()
-                    || !cash_bound.is_finite()
-                    || !((zero_rate.abs() + credit_spread) * maturity).is_finite()
-                {
-                    return Err(invalid(
-                        "non-finite lattice or CRR arbitrage; refine the grid",
-                    ));
-                }
+                let (spot, rate, risk) = equity_inputs(maturity);
                 let spec = NoticePeriodConvertibleSpec {
                     bond: ConvertibleBondSpec {
-                        spot: Dual::<2>::variable(s.eq_spot, 0),
+                        spot,
                         conversion_ratio: Dual::from_value(*conversion_ratio),
                         face_value: Dual::from_value(100.0),
                         coupon_rate: Dual::from_value(*coupon_rate),
@@ -827,7 +833,7 @@ impl PortfolioDag {
                             .map(|year| Dual::from_value(year as f64))
                             .collect(),
                         maturity: Dual::from_value(maturity),
-                        rate: Dual::variable(zero_rate, 1),
+                        rate,
                         div_yield: Dual::zero(),
                         credit_spread: Dual::from_value(*credit_spread),
                         vol: Dual::from_value(s.eq_vol),
@@ -839,64 +845,42 @@ impl PortfolioDag {
                     dividend_time: None,
                     dividend_amount: Dual::zero(),
                 };
-                let price = price_convertible_bond_with_notice(&spec, *steps, *steps).0
+                let price = try_price_convertible_bond_with_notice(&spec, *steps, *steps)
+                    .map_err(|err| invalid(&err.to_string()))?
+                    .0
                     * (*notional / 100.0);
-                let par_dv01: Vec<_> = zero_rate_dv01.iter().map(|dz| dz * price.d[1]).collect();
-                if !price.val.is_finite() || price.d.iter().chain(&par_dv01).any(|x| !x.is_finite())
-                {
+                let valuation = equity_value(price, risk);
+                if !price.all_lanes_finite() || valuation.par_dv01.iter().any(|x| !x.is_finite()) {
                     return Err(invalid("valuation or scaled risk overflow"));
                 }
-                TradeValuation {
-                    id: *id,
-                    npv: price.val,
-                    // Curve risk is derivative per unit quote, not per basis point.
-                    par_dv01,
-                    eq_delta: price.d[0],
-                }
+                valuation
             }
             PortfolioTrade::ScriptedNote {
-                id,
-                program,
-                expiry,
+                program, expiry, ..
             } => {
-                if !expiry.is_finite() {
-                    return Err(invalid("non-finite scripted note expiry"));
-                }
-                program.validate().map_err(|err| invalid(&err))?;
-                if std::alloc::Layout::array::<TapeVar>(program.num_vars).is_err()
-                    || std::alloc::Layout::array::<Dual<1>>(program.num_vars).is_err()
+                if !expiry.is_finite() || *expiry < 0.0 || !s.eq_spot.is_finite() || s.eq_spot <= 0.
                 {
-                    return Err(invalid("script variable buffer out of range"));
+                    return Err(invalid("invalid scripted note expiry or spot"));
                 }
                 let engine = ql_scripting::ScriptMcEngine {
                     n_paths: 1024,
                     seed: 42,
                 };
-                let expiry_safe = (*expiry).max(1e-6);
-                let (npv, par_dv01) = curves.value_and_par_dv01(|params| {
-                    let r = -ois(params).discount_factor(*expiry).ln() / expiry_safe;
-                    engine.price_gbm(
-                        program,
-                        TapeVar::from_f64(s.eq_spot),
-                        TapeVar::from_f64(s.eq_vol),
-                        r,
-                        TapeVar::zero(),
-                    )
-                });
-                let r = -curves.curves[0].discount_factor(*expiry).ln() / expiry_safe;
-                let price = engine.price_gbm(
-                    program,
-                    Dual::<1>::variable(s.eq_spot, 0),
-                    Dual::from_value(s.eq_vol),
-                    Dual::from_value(r),
-                    Dual::zero(),
-                );
-                TradeValuation {
-                    id: *id,
-                    npv,
-                    par_dv01,
-                    eq_delta: price.d[0],
-                }
+                let (spot, rate, risk) = equity_inputs(*expiry);
+                let vol = Dual::from_value(s.eq_vol);
+                let price = if s.eq_vol.is_nan() {
+                    // Legacy snapshots treat NaN volatility payloads as one cache key.
+                    program.validate().map_err(|err| invalid(&err))?;
+                    if std::alloc::Layout::array::<Dual<2>>(program.num_vars).is_err() {
+                        return Err(invalid("script variable buffer out of range"));
+                    }
+                    engine.price_gbm(program, spot, vol, rate, Dual::zero())
+                } else {
+                    engine
+                        .try_price_gbm(program, spot, vol, rate, Dual::zero())
+                        .map_err(|err| invalid(&err.to_string()))?
+                };
+                equity_value(price, risk)
             }
         })
     }

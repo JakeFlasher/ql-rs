@@ -39,10 +39,14 @@ impl CommodityPhysicalBridge {
         }
         let litres_per_bbl = StandardCommodityUnit::Native(super::EnergyUnit::Barrel)
             .units_in(StandardCommodityUnit::Native(super::EnergyUnit::Litre))?;
-        let kg_per_mt = 1_000.0;
-        Ok(Self::DensityKgPerLitre(
-            kg_per_mt / (bbl_per_mt * litres_per_bbl),
-        ))
+        let litres_per_mt = bbl_per_mt * litres_per_bbl;
+        let bridge = Self::DensityKgPerLitre(if litres_per_mt.is_finite() {
+            1_000. / litres_per_mt
+        } else {
+            (1_000. / litres_per_bbl) / bbl_per_mt
+        });
+        bridge.validate()?;
+        Ok(bridge)
     }
 
     /// Construct a mass-volume density bridge from petroleum API gravity (`SG = 141.5 / (131.5 + API)`, water `0.999016 kg/L` at 60F).
@@ -114,14 +118,12 @@ impl CommodityPhysicalBridge {
             if (sd_src, sd_tgt) == (sd_fuel, sd_out) {
                 let to_fuel = source.units_in(fuel_unit)?;
                 let from_out = output_unit.units_in(target)?;
-                let v = (to_fuel / fuel_per_output) * from_out;
-                return v.is_finite().then_some(v).ok_or(EnergyError::InvalidValue);
+                return bridge_units(to_fuel, from_out, |x| x / fuel_per_output);
             }
             if (sd_src, sd_tgt) == (sd_out, sd_fuel) {
                 let to_out = source.units_in(output_unit)?;
                 let from_fuel = fuel_unit.units_in(target)?;
-                let v = to_out * fuel_per_output * from_fuel;
-                return v.is_finite().then_some(v).ok_or(EnergyError::InvalidValue);
+                return bridge_units(to_out, from_fuel, |x| x * fuel_per_output);
             }
             if sd_src == sd_tgt {
                 return source.units_in(target);
@@ -137,12 +139,10 @@ impl CommodityPhysicalBridge {
                 let litre = StandardCommodityUnit::Native(super::EnergyUnit::Litre);
                 let kg = StandardCommodityUnit::Kilogram;
                 if let (Ok(to_l), Ok(from_kg)) = (source.units_in(litre), kg.units_in(target)) {
-                    let v = to_l * rho * from_kg;
-                    return v.is_finite().then_some(v).ok_or(EnergyError::InvalidValue);
+                    return bridge_units(to_l, from_kg, |x| x * rho);
                 }
                 if let (Ok(to_kg), Ok(from_l)) = (source.units_in(kg), litre.units_in(target)) {
-                    let v = (to_kg / rho) * from_l;
-                    return v.is_finite().then_some(v).ok_or(EnergyError::InvalidValue);
+                    return bridge_units(to_kg, from_l, |x| x / rho);
                 }
                 Err(EnergyError::IncompatibleUnits)
             }
@@ -157,6 +157,23 @@ impl CommodityPhysicalBridge {
     ) -> Result<f64, EnergyError> {
         self.units_in(period_unit, quoted_unit)
     }
+}
+
+fn bridge_units(
+    source: f64,
+    target: f64,
+    convert: impl Fn(f64) -> f64,
+) -> Result<f64, EnergyError> {
+    let intermediate = convert(source);
+    // Apply the target scale first if the intermediate quantity is out of range.
+    let result = if intermediate.is_normal() {
+        intermediate * target
+    } else {
+        convert(source * target)
+    };
+    (result.is_finite() && result > 0.)
+        .then_some(result)
+        .ok_or(EnergyError::InvalidValue)
 }
 
 #[inline]

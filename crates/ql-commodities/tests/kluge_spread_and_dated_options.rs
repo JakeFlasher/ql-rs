@@ -1462,6 +1462,16 @@ fn dated_energy_apo_matches_quantlib_turnbull_wakeman_and_lifecycle_ad() {
 }
 
 #[test]
+fn physical_density_keeps_representable_conversions_and_rejects_overflow() {
+    let mt = EnergyUnit::MetricTonne.into();
+    let bbl = EnergyUnit::Barrel.into();
+    let density = CommodityPhysicalBridge::barrels_per_metric_tonne(f64::MAX).unwrap();
+    assert_eq!(density.units_in(mt, bbl).unwrap(), f64::MAX);
+    assert!((density.units_in(bbl, mt).unwrap() * f64::MAX - 1.).abs() < 1e-15);
+    assert!(CommodityPhysicalBridge::barrels_per_metric_tonne(1e-310).is_err());
+}
+
+#[test]
 fn red_team_heat_rate_subdims_small_vol_apo_hessian_and_swap_rollback() {
     let mwh = StandardCommodityUnit::Native(EnergyUnit::MegawattHour);
     let kwh = StandardCommodityUnit::Native(EnergyUnit::KilowattHour);

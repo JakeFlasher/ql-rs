@@ -42,6 +42,18 @@ pub(crate) fn cir_riccati_integrals<T: Real>(x: T) -> [T; 6] {
     }
 }
 
+#[inline]
+fn complex_expm1<T: Real>(w: Complex<T>) -> Complex<T> {
+    if w.re.val() < -0.5 {
+        return w.exp() - Complex::one();
+    }
+    let half_im = w.im * 0.5;
+    let sin_half = half_im.sin();
+    let re = w.re.exp_m1() * w.im.cos() - sin_half * sin_half * 2.0;
+    let im = w.re.exp() * w.im.sin();
+    Complex::new(re, im)
+}
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct HestonParams<T: Real> {
     pub v0: T,
@@ -51,6 +63,29 @@ pub struct HestonParams<T: Real> {
     pub rho: T,
 }
 impl<T: Real> HestonParams<T> {
+    pub(crate) fn average_variance(&self, expiry: T) -> T {
+        use ql_math::ou_moments::{decay_moment2, decay_ratio};
+        let x = self.kappa * expiry;
+        let initial_weight = decay_ratio(x);
+        // 1 - initial_weight loses the entire drift for small kappa * expiry.
+        let drift_weight = if x.val().abs() < 0.5 {
+            x * decay_moment2(x)
+        } else {
+            T::one() - initial_weight
+        };
+        self.v0 * initial_weight + self.theta * drift_weight
+    }
+
+    /// Parameter domain for Heston pricing, including zero variance and
+    /// attainable variance boundaries. The Feller condition is optional.
+    pub fn is_valid(&self) -> bool {
+        [self.v0, self.kappa, self.theta, self.sigma_v]
+            .iter()
+            .all(|x| x.all_lanes_finite() && x.val() >= 0.0)
+            && self.rho.all_lanes_finite()
+            && self.rho.val().abs() <= 1.0
+    }
+
     pub fn feller_ratio(&self) -> T {
         if self.sigma_v.val().abs() < 1e-14 {
             T::from_f64(f64::INFINITY)
@@ -62,6 +97,12 @@ impl<T: Real> HestonParams<T> {
         self.feller_ratio().val() >= 1.
     }
     pub fn char_func_unit_spot(&self, u: Complex<T>, rate: T, div: T, tau: T) -> Complex<T> {
+        let drift = Complex::i() * u * (rate - div) * tau;
+        self.log_char_func(u, tau, drift).exp()
+    }
+
+    // The spot and unit-forward characteristic functions differ only by carry.
+    pub(crate) fn log_char_func(&self, u: Complex<T>, tau: T, drift: Complex<T>) -> Complex<T> {
         let i = Complex::i();
         let sig_abs = self.sigma_v.val().abs();
         let u_norm = u.re.val().hypot(u.im.val());
@@ -80,7 +121,7 @@ impl<T: Real> HestonParams<T> {
                 u,
                 Complex::zero(),
             );
-            return (i * u * (rate - div) * tau + d * self.v0 + c).exp();
+            return drift + d * self.v0 + c;
         }
         // Andersen--Lake cancellation-free form with the Little Heston Trap
         // logarithm.  Rationalising xi-d avoids catastrophic cancellation for
@@ -88,7 +129,15 @@ impl<T: Real> HestonParams<T> {
         let xi = Complex::from_real(self.kappa) - i * self.rho * self.sigma_v * u;
         let sig2 = self.sigma_v * self.sigma_v;
         let u2iu = u * u + i * u;
-        let d2 = xi * xi + Complex::from_real(sig2) * u2iu;
+        // At high frequencies and near perfect correlation the quadratic
+        // terms nearly cancel. Keep 1-rho² explicit there.
+        let d2 = if self.rho.val().abs() > 0.9 && u_norm > 2. {
+            let quadratic = sig2 * (T::one() - self.rho) * (T::one() + self.rho);
+            let linear = self.sigma_v * (self.sigma_v - self.kappa * self.rho * 2.);
+            u * u * quadratic + i * u * linear + self.kappa * self.kappa
+        } else {
+            xi * xi + Complex::from_real(sig2) * u2iu
+        };
         let z = d2 * tau * tau;
         if xi.re.val().hypot(xi.im.val()) * tau.val().abs() < 0.1
             && u2iu.re.val().hypot(u2iu.im.val()) * (sig2 * tau * tau).val().abs() < 0.01
@@ -110,10 +159,7 @@ impl<T: Real> HestonParams<T> {
                 terminal = terminal + coefficient;
                 integral = integral + coefficient / T::from_f64((n + 1) as f64);
             }
-            return (i * u * (rate - div) * tau
-                + terminal * self.v0
-                + integral * (self.kappa * self.theta * tau))
-                .exp();
+            return drift + terminal * self.v0 + integral * (self.kappa * self.theta * tau);
         }
         if z.re.val().hypot(z.im.val()) < 1e-10 {
             // Entire functions of d² retain frequency jets at d=0, unlike
@@ -130,7 +176,7 @@ impl<T: Real> HestonParams<T> {
             let a =
                 (xi * tau - psi_plus.ln() * T::from_f64(2.0)) * (self.kappa * self.theta / sig2);
             let b = -u2iu * psi_minus / (psi_plus * T::from_f64(2.0));
-            return (i * u * (rate - div) * tau + a + b * self.v0).exp();
+            return drift + a + b * self.v0;
         }
         let d = d2.sqrt();
         let dot = xi.re.val() * d.re.val() + xi.im.val() * d.im.val();
@@ -140,16 +186,15 @@ impl<T: Real> HestonParams<T> {
             (xi - d) / sig2
         };
         let r = r_over_sig2 * sig2;
-        let ed = (-d * tau).exp();
-        let y = (ed - Complex::one()) / (d * T::from_f64(2.0));
-        let one_minus_ry = Complex::one() - r * y;
+        let y = complex_expm1(-d * tau) / (d * T::from_f64(2.0));
         let ry = r * y;
+        let one_minus_ry = Complex::one() - ry;
         let a = if ry.re.val().hypot(ry.im.val()) < 0.01 {
             // Factor sigma² before the logarithm to avoid cancellation and
             // singular quotient jets just outside the perturbation branch.
             let mut log_ratio = Complex::one();
             let mut power = Complex::one();
-            for n in 1..=10 {
+            for n in 1..=14 {
                 power = power * ry;
                 log_ratio = log_ratio + power / T::from_f64((n + 1) as f64);
             }
@@ -161,7 +206,7 @@ impl<T: Real> HestonParams<T> {
                 * (r * tau - one_minus_ry.ln() * T::from_f64(2.0))
         };
         let b = (u2iu * y) / one_minus_ry;
-        (i * u * (rate - div) * tau + a + b * self.v0).exp()
+        drift + a + b * self.v0
     }
 }
 

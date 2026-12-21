@@ -21,6 +21,37 @@ impl std::fmt::Display for QlError {
 }
 impl std::error::Error for QlError {}
 
+// Pure diffusion can retain a right vega even when its variance is exactly zero.
+pub(crate) fn gaussian_strip<T: Real>(
+    spot: T,
+    strikes: &[T],
+    rate: T,
+    div: T,
+    expiry: T,
+    kind: OptionType,
+    sigma: T,
+) -> Result<Vec<T>, QlError> {
+    let forward = spot * ((rate - div) * expiry).exp();
+    let discount = (-rate * expiry).exp();
+    if !forward.all_lanes_finite()
+        || !discount.all_lanes_finite()
+        || !sigma.all_lanes_finite()
+        || sigma.val() < 0.
+    {
+        return Err(QlError::InvalidArgument("invalid Gaussian strip inputs"));
+    }
+    strikes
+        .iter()
+        .map(|&k| {
+            let value = ql_vol::black76_price(forward, k, sigma, expiry, discount, kind.is_call());
+            value
+                .all_lanes_finite()
+                .then_some(value)
+                .ok_or(QlError::InvalidArgument("non-finite Gaussian strip price"))
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn lewis_levy_price_strip<T: Real, M: LevyModel<T>>(
     model: &M,
@@ -46,6 +77,12 @@ pub fn lewis_levy_price_strip<T: Real, M: LevyModel<T>>(
     }
     let n = n_quad.max(128);
     let (_, c2, _) = model.cumulants(rate, div_yield, expiry);
+    if c2.val() <= f64::EPSILON.sqrt()
+        && let Some(sigma) = model.gaussian_diffusion_vol()
+    {
+        return gaussian_strip(spot, strikes, rate, div_yield, expiry, option_type, sigma)
+            .expect("invalid Lewis Gaussian strip");
+    }
     let c_u = if c2.val().is_finite() {
         (1.0 / c2.val().max(1e-12).sqrt()).clamp(0.5, 1e5)
     } else {
@@ -383,6 +420,12 @@ pub(crate) fn try_carr_madan_on_grid<T: Real, M: LevyModel<T>>(
             return Err(QlError::InvalidArgument(
                 "non-finite discounted spot or strike",
             ));
+        }
+        // The last Gaussian frequency must resolve the tail below exp(-18).
+        if let Some(sigma) = model.gaussian_diffusion_vol()
+            && sigma.val() * expiry.val().sqrt() * (n - 1) as f64 * eta < 6.
+        {
+            return gaussian_strip(spot, strikes, rate, div_yield, expiry, option_type, sigma);
         }
         let mut buf = vec![(T::zero(), T::zero()); n];
         for (j, slot) in buf.iter_mut().enumerate() {

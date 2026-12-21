@@ -132,8 +132,8 @@ impl<T: Real> FxFirstExit<T> {
             let (a, b) = (finite(a / sd)?, finite(b / sd)?);
             let [survival, total] = cash_probabilities(s, l, h, sd, carry)?;
             let mut sides = [
-                flux(a, b, mu, dd.ln(), end[0])?,
-                flux(b, a, -mu, dd.ln(), end[1])?,
+                flux(a, Some(b), mu, dd.ln(), end[0])?,
+                flux(b, Some(a), -mu, dd.ln(), end[1])?,
             ];
             let sum = sides[0][0] + sides[1][0];
             if !sum.all_lanes_finite()
@@ -175,14 +175,14 @@ impl<T: Real> FxFirstExit<T> {
 }
 
 // Normalize the full remaining maturity to one and the volatility to one.
-// a,b are distances in total standard deviations; mu is drift away from this
-// wall per total standard deviation. Integrate flux on z=log(sqrt(time)).
-fn flux<T: Real>(a: T, b: T, mu: T, ld: T, end: T) -> Result<[T; 2], E> {
-    let w = finite(a + b)?;
-    let wa = w.val();
-    if a.val() <= 0. || b.val() <= 0. {
+// a and the optional opposite wall are distances in total standard deviations.
+// mu is drift away from this wall. Integrate flux on z=log(sqrt(time)).
+pub(super) fn flux<T: Real>(a: T, b: Option<T>, mu: T, ld: T, end: T) -> Result<[T; 2], E> {
+    if a.val() <= 0. || b.is_some_and(|b| b.val() <= 0.) {
         return Err(E::Numerical);
     }
+    let width = b.map(|b| finite(a + b)).transpose()?;
+    let image = |u| b.map_or(Ok(T::one()), |b| image_ratio(a, b, u));
     let threshold = (2. * (760. + ld.val().max(0.))).sqrt();
     let la = a.val().ln();
     let m = mu.val().abs();
@@ -208,7 +208,7 @@ fn flux<T: Real>(a: T, b: T, mu: T, ld: T, end: T) -> Result<[T; 2], E> {
             let v = q / scale;
             let rr = finite(scale * (T::one() + v * v).sqrt())?;
             let u = finite((a / (rr + q)) * 2.)?;
-            let g = image_ratio(a, b, u)?;
+            let g = image(u)?;
             let weight = ((T::one() + q / rr) * g).ln() - 0.5 * (2. * PI).ln() - q * q * 0.5;
             Ok([
                 finite(weight.exp())?,
@@ -231,7 +231,9 @@ fn flux<T: Real>(a: T, b: T, mu: T, ld: T, end: T) -> Result<[T; 2], E> {
             cuts.push(x)
         }
     };
-    add(wa.ln() - 0.5 * 8f64.ln());
+    if let Some(w) = width {
+        add(w.val().ln() - 0.5 * 8f64.ln());
+    }
     // Resolve a narrow ballistic first-passage peak in addition to diffusive
     // time scales; chopping log-time uniformly alone can miss all its mass.
     if m > 0. {
@@ -250,16 +252,17 @@ fn flux<T: Real>(a: T, b: T, mu: T, ld: T, end: T) -> Result<[T; 2], E> {
     cuts.dedup();
     let f = |z: T| -> Result<[T; 2], E> {
         let u = z.exp();
-        let uow = u / w;
+        let uow = width.map_or(T::zero(), |w| u / w);
         if uow.val() > 25. {
             return Ok([T::zero(); 2]);
         } // spectral exp(-π²u²/2w²) dominates even the largest finite DF
         let au = a / u;
         let tilt = au + mu * u;
         let log_base = if uow.val() * uow.val() <= 0.125 {
-            let g = image_ratio(a, b, u)?;
+            let g = image(u)?;
             finite((au * (2. / (2. * PI).sqrt())).ln() + g.ln() - tilt * tilt * 0.5)?
         } else {
+            let (b, w) = b.zip(width).ok_or(E::Numerical)?;
             let lambda = uow * uow * (0.5 * PI * PI);
             let angle = a.min_val(b) / w * PI;
             let (sn, cs) = (
