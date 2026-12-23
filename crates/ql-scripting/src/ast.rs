@@ -119,26 +119,31 @@ impl ScriptedProduct {
         }
         if let Some(last) = st.last_mut() {
             let t = last.time;
-            let put_loss = Expr::Sub(Box::new(Expr::Const(put)), Box::new(Expr::Spot));
-            // Outside the fuzzy band this is exactly max(put - spot, 0).
-            // Inside the band it keeps the terminal payoff differentiable,
-            // which is essential for pathwise fuzzy AAD.
-            let smooth_put_loss = Expr::Mul(
-                Box::new(put_loss.clone()),
-                Box::new(Expr::SmoothStep {
-                    x: Box::new(put_loss),
-                    threshold: Box::new(Expr::Const(0.0)),
-                    half_width: w,
-                }),
-            );
-            last.statements.push(Stmt::Pay {
-                amount: Expr::Sub(
+            let amount = if put <= 0.0 {
+                Expr::Const(n)
+            } else {
+                let put_loss = Expr::Sub(Box::new(Expr::Const(put)), Box::new(Expr::Spot));
+                // Outside the fuzzy band this is exactly max(put - spot, 0).
+                // Inside the band it keeps the terminal payoff differentiable,
+                // which is essential for pathwise fuzzy AAD.
+                let smooth_put_loss = Expr::Mul(
+                    Box::new(put_loss.clone()),
+                    Box::new(Expr::SmoothStep {
+                        x: Box::new(put_loss),
+                        threshold: Box::new(Expr::Const(0.0)),
+                        half_width: w,
+                    }),
+                );
+                Expr::Sub(
                     Box::new(Expr::Const(n)),
                     Box::new(Expr::Mul(
                         Box::new(Expr::Const(n / put)),
                         Box::new(smooth_put_loss),
                     )),
-                ),
+                )
+            };
+            last.statements.push(Stmt::Pay {
+                amount,
                 discount_time: t,
             });
         }

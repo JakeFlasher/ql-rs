@@ -887,19 +887,20 @@ fn amc_backward(
     let mut ranks = vec![];
     let mut rank_change = [false; 9];
     let default = crate::pide::pending_default_date(problem.c)?;
-    let mut recovery = ds(
+    let base_recovery = ds(
         problem
             .m
             .credit_recovery
             .unwrap_or(problem.c.spec.spec.default_terms.recovery_rate),
         DeliveryAmcRiskParameter::MarketRecovery,
     );
-    if problem.c.spec.spec.credit_support.secured
-        || problem.c.spec.spec.credit_support.guarantor.is_some()
-    {
-        recovery = dc(0.25) + recovery * 0.75;
-    }
-    recovery = recovery * crate::resolve::default_cash_recovery_fraction(problem.c);
+    let recovery = crate::resolve::effective_recovery_rate_jet(
+        base_recovery,
+        problem.c.spec.spec.credit_support.secured
+            || problem.c.spec.spec.credit_support.guarantor.is_some(),
+        problem.c.spec.spec.credit_support.recovery_rate,
+    )
+    .0 * crate::resolve::default_cash_recovery_fraction(problem.c);
     let z = ds(
         problem.spreads.liquidity_oas,
         DeliveryAmcRiskParameter::LiquidityOas,

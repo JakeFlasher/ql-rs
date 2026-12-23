@@ -6,7 +6,7 @@
 //! and constant-memory prefix checkpointing ([`SimdAdjointAccumulator`]).
 
 use super::arena_core::{ArenaTape, CONST_IDX, TapeVar};
-use crate::scalar::{F64x8, SimdReal};
+use crate::scalar::{F64x8, SimdReal, simd_erfc_exact};
 use core::simd::prelude::{SimdFloat, SimdPartialEq, SimdPartialOrd};
 use core::simd::{Mask, Select, Simd};
 use std::cell::RefCell;
@@ -385,21 +385,42 @@ impl Drop for SimdTapeGuard {
 }
 
 impl SimdTapeScope {
-    /// Start recording on a fresh active 8-lane SIMD tape.
+    /// Replace the active 8-lane SIMD recording in the current scope with a fresh tape.
+    ///
+    /// Outer suspended [`SimdTapeGuard`] scopes remain preserved on the guard stack
+    /// and are restored when the enclosing guard closes. Panics if called while the
+    /// active SIMD tape is borrowed inside [`Self::with_active`].
     pub fn start_recording() {
         Self::start_recording_with_capacity(0);
     }
-    /// Start recording on a fresh active 8-lane SIMD tape with preallocated op capacity.
+    /// Replace the active 8-lane SIMD recording in the current scope with a fresh tape
+    /// of preallocated `capacity`.
+    ///
+    /// Outer suspended [`SimdTapeGuard`] scopes remain preserved on the guard stack
+    /// and are restored when the enclosing guard closes. Panics if called while the
+    /// active SIMD tape is borrowed inside [`Self::with_active`].
     pub fn start_recording_with_capacity(capacity: usize) {
         let next = ActiveSimdTape {
             tape: ArenaTape::with_capacity(capacity),
             acc: SimdAdjointAccumulator::new(),
         };
-        SIMD_ACTIVE.set(Some(next));
+        SIMD_ACTIVE.with(|cell| {
+            let mut slot = cell.try_borrow_mut().expect(
+                "cannot call SimdTapeScope::start_recording while the active SIMD tape is borrowed inside SimdTapeScope::with_active",
+            );
+            *slot = Some(next);
+        });
     }
-    /// Stop recording and return the active 8-lane SIMD tape, if any.
+    /// Stop and return the active 8-lane SIMD tape in the current scope, if any.
+    ///
+    /// Panics if called while the active SIMD tape is borrowed inside [`Self::with_active`].
     pub fn stop_recording() -> Option<ArenaTape<F64x8>> {
-        SIMD_ACTIVE.with(|cell| cell.borrow_mut().take().map(|state| state.tape))
+        SIMD_ACTIVE.with(|cell| {
+            let mut slot = cell.try_borrow_mut().expect(
+                "cannot call SimdTapeScope::stop_recording while the active SIMD tape is borrowed inside SimdTapeScope::with_active",
+            );
+            slot.take().map(|state| state.tape)
+        })
     }
     /// Create a scoped RAII guard activating a fresh 8-lane SIMD tape.
     pub fn guard() -> SimdTapeGuard {
@@ -616,59 +637,6 @@ fn simd_tanh(x: F64x8) -> (F64x8, F64x8) {
         slope = tail.select(sech * sech, slope);
     }
     (value, slope)
-}
-
-/// Pure-SIMD FDLIBM rational `erfc` (`<= 2 ULP` across normal binary64 inputs).
-#[inline(always)]
-fn simd_erfc_exact(x: F64x8) -> F64x8 {
-    const ERX: f64 = 0.8450629115104675;
-    #[rustfmt::skip]
-    const PP: [f64; 5] = [0.12837916709551256, -0.3250421072470015, -0.02848174957559851, -0.005770270296489442, -2.3763016656650163e-5];
-    #[rustfmt::skip]
-    const QQ: [f64; 6] = [1.0, 0.39791722395915535, 0.0650222499887673, 0.005081306281875766, 0.00013249473800432164, -3.960228278775368e-6];
-    #[rustfmt::skip]
-    const PA: [f64; 7] = [-0.0023621185607526594, 0.41485611868374833, -0.3722078760357013, 0.31834661990116175, -0.11089469428239668, 0.035478304325618236, -0.002166375594868791];
-    #[rustfmt::skip]
-    const QA: [f64; 7] = [1.0, 0.10642088040084423, 0.540397917702171, 0.07182865441419627, 0.12617121980876164, 0.01363708391202905, 0.011984499846799107];
-    #[rustfmt::skip]
-    const RA: [f64; 8] = [-0.009864944034847148, -0.6938585727071818, -10.558626225323291, -62.375332450326006, -162.39666946257347, -184.60509290671104, -81.2874355063066, -9.814329344169145];
-    #[rustfmt::skip]
-    const SA: [f64; 9] = [1.0, 19.651271667439257, 137.65775414351904, 434.56587747522923, 645.3872717332679, 429.00814002756783, 108.63500554177944, 6.570249770319282, -0.0604244152148581];
-    #[rustfmt::skip]
-    const RB: [f64; 7] = [-0.0098649429247001, -0.799283237680523, -17.757954917754752, -160.63638485582192, -637.5664433683896, -1025.0951316110772, -483.5191916086514];
-    #[rustfmt::skip]
-    const SB: [f64; 8] = [1.0, 30.33806074348246, 325.7925129965739, 1536.729586084437, 3199.8582195085955, 2553.0504064331644, 474.52854120695537, -22.44095244658582];
-
-    let nan = x.simd_ne(x);
-    let pos_inf = x.simd_eq(F64x8::splat(f64::INFINITY));
-    let neg_inf = x.simd_eq(F64x8::splat(f64::NEG_INFINITY));
-    let ax = x.abs();
-    let z2 = ax * ax;
-
-    let small = ONE - (x + x * simd_horner(z2, &PP) / simd_horner(z2, &QQ));
-    let s = ax - ONE;
-    let bridge = (ONE - F64x8::splat(ERX)) - simd_horner(s, &PA) / simd_horner(s, &QA);
-
-    let tail_ax = ax.simd_clamp(F64x8::splat(1.25), F64x8::splat(28.0));
-    let inv = ONE / (tail_ax * tail_ax);
-    let ratio = inv.simd_lt(F64x8::splat(0.1225)).select(
-        simd_horner(inv, &RB) / simd_horner(inv, &SB),
-        simd_horner(inv, &RA) / simd_horner(inv, &SA),
-    );
-    let z = F64x8::from_bits(tail_ax.to_bits() & Simd::<u64, 8>::splat(0xffff_ffff_0000_0000));
-    let exp_hi = <F64x8 as SimdReal>::exp(-z * z - F64x8::splat(0.5625));
-    let exp_lo = <F64x8 as SimdReal>::exp((z - tail_ax) * (z + tail_ax) + ratio);
-    let tail = ax
-        .simd_ge(F64x8::splat(28.0))
-        .select(ZERO, (exp_hi * exp_lo) / tail_ax);
-
-    let outer_pos = ax.simd_lt(F64x8::splat(1.25)).select(bridge, tail);
-    let outer = x
-        .simd_ge(ZERO)
-        .select(outer_pos, F64x8::splat(2.0) - outer_pos);
-    let finite = ax.simd_lt(F64x8::splat(0.84375)).select(small, outer);
-    let special = pos_inf.select(ZERO, neg_inf.select(F64x8::splat(2.0), finite));
-    nan.select(F64x8::splat(f64::NAN), special)
 }
 
 #[inline(always)]

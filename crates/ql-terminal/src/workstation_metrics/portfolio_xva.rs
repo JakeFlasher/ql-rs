@@ -4501,12 +4501,6 @@ impl DeskWorkstation {
         blotter_rows.retain(|(_, price, _)| price.is_finite());
         // Cache presentation-independent tab metrics in the frame snapshot.
         // Rendering must not rerun pricing or portfolio optimization engines.
-        let american_hybrid_metric =
-            BaroneAdesiWhaleyEngine::price(100.0, 100.0, 0.03, 0.01, 0.2, 1.0, true);
-        let bl_risk_parity_weights =
-            equal_risk_contribution_weights(&[vec![0.04, 0.01], vec![0.01, 0.09]]);
-        let bl_risk_parity_metric =
-            bl_risk_parity_weights.iter().sum::<f64>() / bl_risk_parity_weights.len().max(1) as f64;
         let mut telemetry_market = market.clone();
         for q in &mut telemetry_market.ois_quotes {
             *q = q.clamp(1e-4, 0.20);
@@ -4515,6 +4509,39 @@ impl DeskWorkstation {
             *q = q.clamp(1e-4, 0.20);
         }
         telemetry_market.eq_vol = telemetry_market.eq_vol.clamp(1e-4, 2.5);
+        let vol_scale = (market.heston_params.v0 / self.base_market.heston_params.v0.max(1e-6))
+            .max(1e-4)
+            .sqrt();
+        let american_vol = (telemetry_market.eq_vol * vol_scale).clamp(1e-4, 2.5);
+        let hybrid_rate = (rate + credit_bump).clamp(1e-4, 0.50);
+        let american_hybrid_metric = BaroneAdesiWhaleyEngine::price(
+            market.eq_spot,
+            100.0,
+            hybrid_rate,
+            0.01,
+            american_vol,
+            1.0,
+            true,
+        );
+        let eq_var = (american_vol * american_vol).max(1e-6);
+        let rate_stress = (rate - 0.02).abs();
+        let credit_rate_vol = (0.30 + 2.0 * rate_stress + 5.0 * credit_bump.abs()).clamp(0.05, 2.5);
+        let fi_var = credit_rate_vol * credit_rate_vol;
+        let cov_12 = 0.25 * american_vol * credit_rate_vol;
+        let risk_parity_cov = [vec![eq_var, cov_12], vec![cov_12, fi_var]];
+        let bl_risk_parity_weights = equal_risk_contribution_weights(&risk_parity_cov);
+        let bl_risk_parity_var = bl_risk_parity_weights
+            .iter()
+            .enumerate()
+            .map(|(i, &wi)| {
+                bl_risk_parity_weights
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &wj)| wi * risk_parity_cov[i][j] * wj)
+                    .sum::<f64>()
+            })
+            .sum::<f64>();
+        let bl_risk_parity_metric = bl_risk_parity_var.max(0.0).sqrt();
         let eval = |f: fn(&MarketSnapshot, f64) -> f64| f(&telemetry_market, credit_bump);
         macro_rules! build_workstation_frame {
             (

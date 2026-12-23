@@ -1,6 +1,6 @@
 # C++ QuantLib and ORE architecture: contracts and trade-offs
 
-Design comparisons with [QuantLib at 156c70ecb](https://github.com/lballabio/QuantLib/tree/156c70ecb), Open Source Risk Engine (`ORE` / `QuantExt` / `OREAnalytics`), and OpenGamma `Strata`.
+Design comparisons with [QuantLib at bf35b19a](https://github.com/lballabio/QuantLib/tree/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b), Open Source Risk Engine (`ORE` / `QuantExt` / `OREAnalytics`), and OpenGamma `Strata`.
 
 ## Domain structure worth retaining
 
@@ -41,14 +41,14 @@ multi-leg notice periods, and bond TRS/repo settlement lags).
 
 ## State and dispatch
 
-- [Observable/LazyObject](https://github.com/lballabio/QuantLib/tree/2bcbddf312d9f783f26e7cad76c14dcd6f06f6e8/ql/patterns)
+- [Observable/LazyObject](https://github.com/lballabio/QuantLib/tree/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b/ql/patterns)
   supports lazy recalculation and notifications. Updates can invalidate a graph
   of dependent objects; cost depends on graph shape and observer configuration.
-- [Instrument and engine interfaces](https://github.com/lballabio/QuantLib/blob/2bcbddf312d9f783f26e7cad76c14dcd6f06f6e8/ql/instrument.hpp)
+- [Instrument and engine interfaces](https://github.com/lballabio/QuantLib/blob/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b/ql/instrument.hpp)
   include cached results and runtime argument/result checks. A const valuation
   interface need not imply absence of internal mutation. Sharing mutable
   engines across threads requires attention to ownership and build settings.
-- [Settings](https://github.com/lballabio/QuantLib/blob/2bcbddf312d9f783f26e7cad76c14dcd6f06f6e8/ql/settings.hpp)
+- [Settings](https://github.com/lballabio/QuantLib/blob/bf35b19a4f3ffdfa2dcb2f0b48a82ef8a675371b/ql/settings.hpp)
   and fixing repositories provide ambient context. Explicit valuation dates
   and market snapshots make scenario and exposure calculations easier to isolate.
 - The central `Real` alias and virtual interfaces differ from per-kernel scalar
@@ -61,7 +61,7 @@ multi-leg notice periods, and bond TRS/repo settlement lags).
   ownership. Keeping every Rust `src/*.rs` file modularized below 5,000 lines
   across focused domain submodules (including `tape/*`, `calibration/*`,
   `risk/*`, `cdo/*`, `barrier/*`, `cliquet_extensible/*`, `convertible_bond/*`,
-  `equity/*`, `allocation/*`, `risk_measures/*`, `afv/*`,
+  `mbs_and_cpi/*`, `equity/*`, `allocation/*`, `risk_measures/*`, `afv/*`,
   `clause_redemption_reset/*`, and `relative_value/*`, alongside
   collateral/WWR, execution, and econometrics modules) preserves clear module
   boundaries, while fallible `<T: Real>` kernels guard active AD tape state

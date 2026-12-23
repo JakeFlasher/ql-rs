@@ -499,6 +499,7 @@ struct RawAfxContext<'a> {
     roots: [f64; 3],
     recovery: f64,
     supported: bool,
+    support_recovery: f64,
     steps: std::cell::Cell<usize>,
     work: std::cell::Cell<usize>,
     peak: std::cell::Cell<usize>,
@@ -1061,15 +1062,15 @@ impl DeliveryTransport for RawAfxContext<'_> {
         } else {
             jc(0.0)
         };
-        let rec = self.seed(
-            m.credit_recovery.unwrap_or(self.recovery),
-            HybridDeliveryRiskParameter::MarketRecovery,
-        );
-        let rec = if self.supported {
-            jc(0.25) + rec * 0.75
-        } else {
-            rec
-        };
+        let rec = crate::resolve::effective_recovery_rate_jet(
+            self.seed(
+                m.credit_recovery.unwrap_or(self.recovery),
+                HybridDeliveryRiskParameter::MarketRecovery,
+            ),
+            self.supported,
+            self.support_recovery,
+        )
+        .0;
         let df = (-(rd + h + z) * (r - l)).exp();
         let source = h * rec * principal * jet_annuity(rd + h + z, r - l);
         let mut value = vec![jc(0.0); v.len()];
@@ -1256,6 +1257,7 @@ pub fn price_ah_raw_afx_delivery_with_tangents(
         recovery: c.spec.spec.default_terms.recovery_rate,
         supported: c.spec.spec.credit_support.secured
             || c.spec.spec.credit_support.guarantor.is_some(),
+        support_recovery: c.spec.spec.credit_support.recovery_rate,
         steps: std::cell::Cell::new(0),
         work: std::cell::Cell::new(0),
         peak: std::cell::Cell::new(cells),

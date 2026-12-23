@@ -162,17 +162,7 @@ fn lower_convertible_market(
     } else {
         market.borrow_rate(0.5 * maturity).unwrap_or(0.0)
     };
-    let base_recovery = market
-        .credit_recovery
-        .unwrap_or(contract.spec.spec.default_terms.recovery_rate)
-        .clamp(0.0, 1.0);
-    let recovery_rate = if contract.spec.spec.credit_support.secured
-        || contract.spec.spec.credit_support.guarantor.is_some()
-    {
-        (base_recovery + 0.25 * (1.0 - base_recovery)).clamp(0.0, 1.0)
-    } else {
-        base_recovery
-    };
+    let recovery_rate = contract.effective_recovery_rate(market);
     Ok(LoweredConvertibleMarket {
         spot,
         vol,
@@ -187,7 +177,6 @@ fn lower_convertible_market(
 /// the generic fixed-income step-up convertible engine.  This adapter keeps
 /// the contract resolver as the single source of truth for dated cashflows
 /// while exposing the scalar parameters consumed by the generic AD kernel.
-#[allow(clippy::too_many_arguments)]
 pub fn to_ql_step_up_convertible_spec(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,
@@ -349,7 +338,6 @@ pub fn to_ql_afv_convertible_spec(
 
 /// Price a lowered contract with the generic step-up lattice and return its
 /// value together with six forward-mode AD sensitivities.
-#[allow(clippy::too_many_arguments)]
 pub fn price_with_ql_step_up_ad_bridge(
     contract: &ResolvedConvertibleBond,
     market: &ConvertibleMarketSnapshot,

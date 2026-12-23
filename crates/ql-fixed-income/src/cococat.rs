@@ -454,24 +454,7 @@ static TANH_SINH_01: LazyLock<Vec<TanhSinhNode>> = LazyLock::new(|| {
     nodes
 });
 
-static LOG_FACTORIAL: LazyLock<Vec<f64>> = LazyLock::new(|| {
-    let mut table = vec![0.0; 2048];
-    for n in 1..table.len() {
-        table[n] = table[n - 1] + (n as f64).ln();
-    }
-    table
-});
-
-#[inline]
-fn log_factorial(n: usize) -> f64 {
-    if let Some(&v) = LOG_FACTORIAL.get(n) {
-        v
-    } else {
-        let x = (n as f64) + 1.0;
-        // Stirling expansion with Bernoulli corrections to < 1e-16 for n >= 2048.
-        (x - 0.5) * x.ln() - x + 0.5 * TAU.ln() + 1.0 / (12.0 * x) - 1.0 / (360.0 * x * x * x)
-    }
-}
+use crate::cat_bond::log_factorial;
 
 /// Closed-form zero-coupon bond price `P(r_0, tau, theta_r, sigma_r)` in the Longstaff (1989)
 /// Double-Square-Root (`DSR`) short-rate model (Burnecki et al. 2018, Eq. 15):

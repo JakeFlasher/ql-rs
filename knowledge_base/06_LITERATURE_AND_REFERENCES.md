@@ -236,7 +236,7 @@ The engines also follow Black (1976), Heston (1993), Merton (1976), Kou (2002), 
 - Večer, *A New PDE Approach for Pricing Arithmetic Average Asian Options* (2001, 2002) — One-dimensional auxiliary-state PDE for continuous and discrete arithmetic Asian options (fixed/floating strike, newly started/seasoned, European/American) implemented in `ql-pde::fd_asian_vecer`.
 - Grzelak, Witteveen, Suárez-Taboada & Oosterlee, *The Stochastic Collocation Monte Carlo Sampler* (2019) — Gauss–Hermite barycentric Lagrange inverse-CDF mapping (`StochasticCollocationInvCdf`) implemented in `ql-mc::rng_qmc_ext`.
 - Kluge, *Pricing Swing Options and other Electricity Derivatives* (2006) & Geman & Roncoroni, *Understanding the Fine Structure of Electricity Prices* (2006) — Mean-reverting seasonal OU + exponential spikes (`ExtOuWithJumpsParams`, `GemanRoncoroniParams`), finite-difference PIDE storage/swing engines, and Virtual Power Plant (`VPP`) dynamic programming implemented in `ql-commodities`.
-- Credit Suisse First Boston, *CreditRisk+* (1997) & Martin, Thompson & Browne, *Taking to the Saddle* (2001) — Exact Poisson–Gamma sector recurrence (`CreditRiskPlus`) and cumulant-generating saddlepoint portfolio loss (`SaddlePointLossModel`) implemented in `ql-credit::portfolio_loss_ext`.
+- Credit Suisse First Boston, *CreditRisk+* (1997) & Martin, Thompson & Browne, *Taking to the Saddle* (2001) — Exact Poisson–Gamma sector recurrence (`CreditRiskPlus`) and cumulant-generating saddlepoint portfolio loss (`SaddlePointLossModel`) implemented in `ql-credit::{credit_risk_plus, saddlepoint_loss}`.
 
 ## Statutory, accounting, statistical, climate, crypto, systemic-concentration, credit and IRRBB references
 

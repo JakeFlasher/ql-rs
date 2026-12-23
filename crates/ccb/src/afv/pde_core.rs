@@ -762,17 +762,7 @@ fn price_afv_pde_core_impl<const N: usize, const B: usize>(
     let terminal_conversion_allowed = terminal_date
         .is_some_and(|date| contract.conversion_is_available(date))
         || mandatory_conversion;
-    let base_recovery = market
-        .credit_recovery
-        .unwrap_or(contract.spec.spec.default_terms.recovery_rate)
-        .clamp(0.0, 1.0);
-    let recovery = if contract.spec.spec.credit_support.secured
-        || contract.spec.spec.credit_support.guarantor.is_some()
-    {
-        (base_recovery + 0.25 * (1.0 - base_recovery)).clamp(0.0, 1.0)
-    } else {
-        base_recovery
-    };
+    let recovery = contract.effective_recovery_rate(market);
     let equity_loss = contract.spec.spec.default_terms.equity_loss.clamp(0.0, 1.0);
     let default_policy = contract.spec.spec.default_terms.policy;
     let use_node_local_operator = custom_log_grid.is_some()

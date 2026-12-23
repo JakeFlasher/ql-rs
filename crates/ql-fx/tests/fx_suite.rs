@@ -1268,3 +1268,540 @@ fn vanna_volga_smile_degenerate_and_long_dated_em_regimes_are_finite() {
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
 }
+
+#[test]
+fn tarf_exact_cap_knocks_out_before_crash_ad_parity_and_checked_rollback() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    use ql_fx::{
+        FxTarfCapConvention, FxTarfError, FxTarfSpec, price_fx_tarf_mc_ad, try_price_fx_tarf_mc_ad,
+    };
+
+    // (a) Low-vol 2-fixing path: fixing-1 gain (~0.2592) > target_profit (0.10),
+    // fixing-2 crashes deeply (~0.370 vs strike 1.0, leveraged loss ~1.26).
+    let eps = 1e-4;
+    let two_fix = FxTarfSpec {
+        notional: 1.0,
+        spot: 1.50,
+        strike: 1.0,
+        r_dom: 0.0,
+        r_for: 0.35,
+        vol: 1e-6,
+        fixing_times: vec![0.5, 4.0],
+        target_profit: 0.10,
+        downside_leverage: 2.0,
+        is_exporter_call: true,
+        cap_convention: FxTarfCapConvention::ExactCap,
+        smoothing_eps: eps,
+    };
+    let v_exact = try_price_fx_tarf_mc_ad(&two_fix, 64, 17).unwrap();
+    assert!(
+        (v_exact.npv - 0.10).abs() < eps,
+        "ExactCap failed to knock out before fixing-2 crash: npv={}",
+        v_exact.npv
+    );
+    assert!(
+        (v_exact.expected_accumulated_profit - 0.10).abs() < eps,
+        "accumulated profit={}",
+        v_exact.expected_accumulated_profit
+    );
+    assert!(
+        (v_exact.expected_knockout_time - 0.5).abs() < eps,
+        "expected knockout time={}",
+        v_exact.expected_knockout_time
+    );
+
+    // FullCouponAtKnockOut pays full fixing-1 gain (~0.25918) and knocks out before fixing-2 crash.
+    let two_fix_full = FxTarfSpec {
+        cap_convention: FxTarfCapConvention::FullCouponAtKnockOut,
+        ..two_fix.clone()
+    };
+    let v_full = try_price_fx_tarf_mc_ad(&two_fix_full, 64, 17).unwrap();
+    let expected_gain1 = 1.50 * (-0.35_f64 * 0.5).exp() - 1.0;
+    assert!((v_full.npv - expected_gain1).abs() < eps);
+    assert!((v_full.expected_accumulated_profit - expected_gain1).abs() < eps);
+    assert!((v_full.expected_knockout_time - 0.5).abs() < eps);
+
+    // 3-fixing partial accumulation: fixing 1 accumulates ~0.1424 (< 0.16),
+    // fixing 2 crosses 0.16 (raw ~0.1865), fixing 3 crashes deeply and incurs < O(eps) loss.
+    let three_fix = FxTarfSpec {
+        notional: 1.0,
+        spot: 1.25,
+        strike: 1.0,
+        r_dom: 0.0,
+        r_for: 0.18,
+        vol: 1e-6,
+        fixing_times: vec![0.5, 1.0, 5.0],
+        target_profit: 0.16,
+        downside_leverage: 2.0,
+        is_exporter_call: true,
+        cap_convention: FxTarfCapConvention::ExactCap,
+        smoothing_eps: eps,
+    };
+    let v3 = try_price_fx_tarf_mc_ad(&three_fix, 64, 17).unwrap();
+    assert!((v3.npv - 0.16).abs() < eps, "3-fix npv={}", v3.npv);
+    assert!((v3.expected_accumulated_profit - 0.16).abs() < eps);
+    assert!((v3.expected_knockout_time - 1.0).abs() < eps);
+
+    // (b) Dual<4> and ArenaTape AD match CRN central FD for both cap conventions.
+    for conv in [
+        FxTarfCapConvention::ExactCap,
+        FxTarfCapConvention::FullCouponAtKnockOut,
+    ] {
+        let mk_f64 = |x: [f64; 4]| FxTarfSpec {
+            notional: 10.0,
+            spot: x[0],
+            strike: 1.0,
+            r_dom: x[1],
+            r_for: 0.01,
+            vol: x[2],
+            fixing_times: vec![0.25, 0.5, 0.75, 1.0, 1.25, 1.5],
+            target_profit: x[3],
+            downside_leverage: 1.5,
+            is_exporter_call: true,
+            cap_convention: conv,
+            smoothing_eps: 1e-3,
+        };
+        let x0 = [1.05, 0.02, 0.12, 0.15];
+        let spec_d = FxTarfSpec {
+            notional: Dual::<4>::from_value(10.0),
+            spot: Dual::variable(x0[0], 0),
+            strike: Dual::from_value(1.0),
+            r_dom: Dual::variable(x0[1], 1),
+            r_for: Dual::from_value(0.01),
+            vol: Dual::variable(x0[2], 2),
+            fixing_times: vec![0.25, 0.5, 0.75, 1.0, 1.25, 1.5],
+            target_profit: Dual::variable(x0[3], 3),
+            downside_leverage: Dual::from_value(1.5),
+            is_exporter_call: true,
+            cap_convention: conv,
+            smoothing_eps: 1e-3,
+        };
+        let d_val = try_price_fx_tarf_mc_ad(&spec_d, 256, 7).unwrap();
+
+        let guard = TapeScope::guard();
+        let vars = TapeScope::with_active(|t| {
+            [
+                t.input(x0[0]),
+                t.input(x0[1]),
+                t.input(x0[2]),
+                t.input(x0[3]),
+            ]
+        });
+        let spec_tv = FxTarfSpec {
+            notional: TapeVar::from_f64(10.0),
+            spot: vars[0],
+            strike: TapeVar::from_f64(1.0),
+            r_dom: vars[1],
+            r_for: TapeVar::from_f64(0.01),
+            vol: vars[2],
+            fixing_times: vec![0.25, 0.5, 0.75, 1.0, 1.25, 1.5],
+            target_profit: vars[3],
+            downside_leverage: TapeVar::from_f64(1.5),
+            is_exporter_call: true,
+            cap_convention: conv,
+            smoothing_eps: 1e-3,
+        };
+        let tv_val = try_price_fx_tarf_mc_ad(&spec_tv, 256, 7).unwrap();
+        let tape = guard.stop().expect("active tape");
+        let grad = tape.gradient_from(tv_val.npv);
+
+        let h = 1e-6;
+        for i in 0..4 {
+            let mut up = x0;
+            let mut dn = x0;
+            up[i] += h;
+            dn[i] -= h;
+            let fd = (price_fx_tarf_mc_ad(&mk_f64(up), 256, 7).npv
+                - price_fx_tarf_mc_ad(&mk_f64(dn), 256, 7).npv)
+                / (2.0 * h);
+            assert!(
+                (d_val.npv.d[i] - fd).abs() < 1e-5 * (1.0 + fd.abs()),
+                "conv={conv:?} lane {i}: dual={} fd={fd}",
+                d_val.npv.d[i]
+            );
+            assert!(
+                (grad.gradient(vars[i]) - d_val.npv.d[i]).abs() < 1e-11,
+                "conv={conv:?} lane {i}: tape={} dual={}",
+                grad.gradient(vars[i]),
+                d_val.npv.d[i]
+            );
+        }
+    }
+
+    // (c) Checked boundary rejects invalid inputs and rolls back ArenaTape cleanly.
+    assert!(matches!(
+        try_price_fx_tarf_mc_ad(&two_fix, 0, 7),
+        Err(FxTarfError::InvalidInput(_))
+    ));
+    let mut bad_spot = two_fix.clone();
+    bad_spot.spot = 0.0;
+    assert!(try_price_fx_tarf_mc_ad(&bad_spot, 16, 7).is_err());
+    let mut bad_strike = two_fix.clone();
+    bad_strike.strike = -1.0;
+    assert!(try_price_fx_tarf_mc_ad(&bad_strike, 16, 7).is_err());
+    let mut bad_tp = two_fix.clone();
+    bad_tp.target_profit = 0.0;
+    assert!(try_price_fx_tarf_mc_ad(&bad_tp, 16, 7).is_err());
+    let mut bad_vol = two_fix.clone();
+    bad_vol.vol = -0.05;
+    assert!(try_price_fx_tarf_mc_ad(&bad_vol, 16, 7).is_err());
+    let mut bad_lev = two_fix.clone();
+    bad_lev.downside_leverage = -0.1;
+    assert!(try_price_fx_tarf_mc_ad(&bad_lev, 16, 7).is_err());
+    let mut bad_eps = two_fix.clone();
+    bad_eps.smoothing_eps = -1e-4;
+    assert!(try_price_fx_tarf_mc_ad(&bad_eps, 16, 7).is_err());
+    for bad_times in [
+        vec![],
+        vec![0.0, 1.0],
+        vec![-0.5, 1.0],
+        vec![1.0, 0.5],
+        vec![0.5, 0.5],
+    ] {
+        let mut s = two_fix.clone();
+        s.fixing_times = bad_times;
+        assert!(try_price_fx_tarf_mc_ad(&s, 16, 7).is_err());
+    }
+    let bad_nan_lane = FxTarfSpec {
+        notional: Dual::<1>::from_value(1.0),
+        spot: Dual {
+            val: 1.1,
+            d: [f64::NAN],
+        },
+        strike: Dual::from_value(1.0),
+        r_dom: Dual::from_value(0.02),
+        r_for: Dual::from_value(0.01),
+        vol: Dual::from_value(0.1),
+        fixing_times: vec![0.5, 1.0],
+        target_profit: Dual::from_value(0.1),
+        downside_leverage: Dual::from_value(2.0),
+        is_exporter_call: true,
+        cap_convention: FxTarfCapConvention::ExactCap,
+        smoothing_eps: 1e-4,
+    };
+    assert!(try_price_fx_tarf_mc_ad(&bad_nan_lane, 16, 7).is_err());
+
+    let guard = TapeScope::guard();
+    let spot_tv = TapeScope::with_active(|t| t.input(1.1));
+    let before = TapeScope::with_active(|t| t.len());
+    let overflow_spec = FxTarfSpec {
+        notional: TapeVar::from_f64(1e308),
+        spot: spot_tv,
+        strike: TapeVar::from_f64(1.0),
+        r_dom: TapeVar::from_f64(-1000.0),
+        r_for: TapeVar::from_f64(0.0),
+        vol: TapeVar::from_f64(0.2),
+        fixing_times: vec![1.0, 2.0],
+        target_profit: TapeVar::from_f64(0.5),
+        downside_leverage: TapeVar::from_f64(1.0),
+        is_exporter_call: true,
+        cap_convention: FxTarfCapConvention::ExactCap,
+        smoothing_eps: 1e-4,
+    };
+    assert!(matches!(
+        try_price_fx_tarf_mc_ad(&overflow_spec, 16, 7),
+        Err(FxTarfError::NonFiniteOutput)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}
+
+#[test]
+fn vanna_volga_analytic_strike_slope_exact_for_dual_dual2_and_tape() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_fx::{FxSmileQuote, FxVannaVolgaSmile};
+
+    let quote_f64 = FxSmileQuote {
+        atm_vol: 0.14,
+        rr_25d: -0.025,
+        bf_25d: 0.008,
+    };
+    let smile_f64 = FxVannaVolgaSmile::new(1.10, 0.03, 0.01, 1.0, quote_f64);
+    for &k in &[0.92, 1.05, 1.12, 1.28] {
+        let (vol, slope) = smile_f64.implied_vol_and_strike_slope(k);
+        assert!((vol - smile_f64.implied_vol(k)).abs() < 1e-15);
+
+        // Exact d(implied_vol)/dk via Dual<1> agrees with analytic slope to machine precision.
+        let smile_d = FxVannaVolgaSmile::new(
+            Dual::<1>::from_value(1.10),
+            Dual::from_value(0.03),
+            Dual::from_value(0.01),
+            Dual::from_value(1.0),
+            FxSmileQuote {
+                atm_vol: Dual::from_value(quote_f64.atm_vol),
+                rr_25d: Dual::from_value(quote_f64.rr_25d),
+                bf_25d: Dual::from_value(quote_f64.bf_25d),
+            },
+        );
+        let iv_d = smile_d.implied_vol(Dual::variable(k, 0));
+        assert!(
+            (slope - iv_d.d[0]).abs() < 1e-13,
+            "k={k}: analytic slope={slope} vs exact Dual={}",
+            iv_d.d[0]
+        );
+    }
+
+    // Dual2<2> second derivatives of (vol, slope) wrt (strike, rr_25d) and TapeVar match exact values.
+    let k0 = 1.04;
+    let smile_d2 = FxVannaVolgaSmile::new(
+        Dual2::<2>::from_value(1.10),
+        Dual2::from_value(0.03),
+        Dual2::from_value(0.01),
+        Dual2::from_value(1.0),
+        FxSmileQuote {
+            atm_vol: Dual2::from_value(quote_f64.atm_vol),
+            rr_25d: Dual2::variable(quote_f64.rr_25d, 1),
+            bf_25d: Dual2::from_value(quote_f64.bf_25d),
+        },
+    );
+    let (v_d2, s_d2) = smile_d2.implied_vol_and_strike_slope(Dual2::variable(k0, 0));
+    // d(vol)/dk == slope, d^2(vol)/dk^2 == d(slope)/dk, d^2(vol)/(dk drr) == d(slope)/drr!
+    assert!((v_d2.d1[0] - s_d2.val).abs() < 1e-14);
+    assert!((v_d2.d2[0][0] - s_d2.d1[0]).abs() < 1e-13);
+    assert!((v_d2.d2[0][1] - s_d2.d1[1]).abs() < 1e-13);
+
+    // Check d^2(slope)/dk^2 and d^2(slope)/(dk drr) via central FD of analytic slope.
+    let hk = 1e-5;
+    let hr = 1e-5;
+    let slope_at = |k: f64, rr: f64| {
+        FxVannaVolgaSmile::new(
+            1.10,
+            0.03,
+            0.01,
+            1.0,
+            FxSmileQuote {
+                rr_25d: rr,
+                ..quote_f64
+            },
+        )
+        .implied_vol_and_strike_slope(k)
+        .1
+    };
+    let s0 = slope_at(k0, quote_f64.rr_25d);
+    let fd_kk = (slope_at(k0 + hk, quote_f64.rr_25d) - 2.0 * s0
+        + slope_at(k0 - hk, quote_f64.rr_25d))
+        / (hk * hk);
+    let fd_kr = (slope_at(k0 + hk, quote_f64.rr_25d + hr)
+        - slope_at(k0 + hk, quote_f64.rr_25d - hr)
+        - slope_at(k0 - hk, quote_f64.rr_25d + hr)
+        + slope_at(k0 - hk, quote_f64.rr_25d - hr))
+        / (4.0 * hk * hr);
+    assert!((s_d2.d2[0][0] - fd_kk).abs() < 1e-5);
+    assert!((s_d2.d2[0][1] - fd_kr).abs() < 1e-5);
+
+    // ArenaTape matches Dual2 first derivatives to machine precision.
+    let guard = TapeScope::guard();
+    let (k_tv, rr_tv) = TapeScope::with_active(|t| (t.input(k0), t.input(quote_f64.rr_25d)));
+    let smile_tv = FxVannaVolgaSmile::new(
+        TapeVar::from_f64(1.10),
+        TapeVar::from_f64(0.03),
+        TapeVar::from_f64(0.01),
+        TapeVar::from_f64(1.0),
+        FxSmileQuote {
+            atm_vol: TapeVar::from_f64(quote_f64.atm_vol),
+            rr_25d: rr_tv,
+            bf_25d: TapeVar::from_f64(quote_f64.bf_25d),
+        },
+    );
+    let (_, s_tv) = smile_tv.implied_vol_and_strike_slope(k_tv);
+    let tape = guard.stop().expect("active tape");
+    let grad = tape.gradient_from(s_tv);
+    assert!((grad.gradient(k_tv) - s_d2.d1[0]).abs() < 1e-13);
+    assert!((grad.gradient(rr_tv) - s_d2.d1[1]).abs() < 1e-13);
+}
+
+#[test]
+fn prdc_checked_ko_gating_principal_ad_and_tape_rollback() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    use ql_fx::{PrdcError, PrdcNoteSpec, price_prdc_note_hybrid, try_price_prdc_note_hybrid};
+
+    let base = PrdcNoteSpec {
+        notional: 100.0,
+        spot_fx: 150.0,
+        r_dom: 0.02,
+        r_for: 0.04,
+        a_dom: 0.05,
+        sigma_dom: 0.008,
+        a_for: 0.08,
+        sigma_for: 0.01,
+        sigma_fx: 0.12,
+        rho_fx_dom: 0.3,
+        rho_fx_for: -0.2,
+        rho_dom_for: 0.25,
+        coupon_times: vec![1.0, 2.0, 3.0],
+        foreign_gearing: 0.15,
+        domestic_gearing: 0.10,
+        coupon_cap: 0.08,
+        fx_knockout_barrier: Some(180.0),
+    };
+
+    // 1. Pre-coupon KO gating when h_ko <= spot_fx: coupon 1 is NOT paid.
+    for h_ko in [150.0, 140.0] {
+        let knocked = PrdcNoteSpec {
+            fx_knockout_barrier: Some(h_ko),
+            ..base.clone()
+        };
+        let legacy = price_prdc_note_hybrid(&knocked);
+        assert_eq!(legacy.npv, 0.0);
+        assert_eq!(legacy.expected_coupon_pv, 0.0);
+        assert_eq!(legacy.survival_probability, 0.0);
+
+        let checked_no_p = try_price_prdc_note_hybrid(&knocked, false).unwrap();
+        assert_eq!(checked_no_p.npv, 0.0);
+        assert_eq!(checked_no_p.expected_coupon_pv, 0.0);
+        assert_eq!(checked_no_p.survival_probability, 0.0);
+
+        let checked_with_p = try_price_prdc_note_hybrid(&knocked, true).unwrap();
+        assert_eq!(checked_with_p.npv, 100.0);
+        assert_eq!(checked_with_p.expected_coupon_pv, 0.0);
+        assert_eq!(checked_with_p.survival_probability, 0.0);
+    }
+
+    // 2. Principal PV without KO equals notional * exp(-r_dom * t_last),
+    //    and with live KO is strictly between terminal and first-date discounted par.
+    let no_ko = PrdcNoteSpec {
+        fx_knockout_barrier: None,
+        ..base.clone()
+    };
+    let v_no_ko = try_price_prdc_note_hybrid(&no_ko, true).unwrap();
+    let expected_par = 100.0 * (-0.02_f64 * 3.0).exp();
+    assert!((v_no_ko.npv - v_no_ko.expected_coupon_pv - expected_par).abs() < 1e-12);
+    assert_eq!(v_no_ko.survival_probability, 1.0);
+
+    let v_live = try_price_prdc_note_hybrid(&base, true).unwrap();
+    let v_live_no_p = try_price_prdc_note_hybrid(&base, false).unwrap();
+    let prin_live = v_live.npv - v_live.expected_coupon_pv;
+    assert!((v_live.expected_coupon_pv - v_live_no_p.npv).abs() < 1e-13);
+    assert!(prin_live > expected_par && prin_live < 100.0 * (-0.02_f64).exp());
+    assert!(v_live.expected_coupon_pv < v_no_ko.expected_coupon_pv);
+
+    // 3. Dual<3> and ArenaTape AD match central FD.
+    let eval_f64 = |s: f64, sig_fx: f64, rd: f64, incl: bool| {
+        try_price_prdc_note_hybrid(
+            &PrdcNoteSpec {
+                spot_fx: s,
+                sigma_fx: sig_fx,
+                r_dom: rd,
+                ..base.clone()
+            },
+            incl,
+        )
+        .unwrap()
+        .npv
+    };
+    for incl in [false, true] {
+        let d_spec = PrdcNoteSpec {
+            notional: Dual::<3>::from_value(100.0),
+            spot_fx: Dual::variable(150.0, 0),
+            r_dom: Dual::variable(0.02, 2),
+            r_for: Dual::from_value(0.04),
+            a_dom: Dual::from_value(0.05),
+            sigma_dom: Dual::from_value(0.008),
+            a_for: Dual::from_value(0.08),
+            sigma_for: Dual::from_value(0.01),
+            sigma_fx: Dual::variable(0.12, 1),
+            rho_fx_dom: Dual::from_value(0.3),
+            rho_fx_for: Dual::from_value(-0.2),
+            rho_dom_for: Dual::from_value(0.25),
+            coupon_times: vec![1.0, 2.0, 3.0],
+            foreign_gearing: Dual::from_value(0.15),
+            domestic_gearing: Dual::from_value(0.10),
+            coupon_cap: Dual::from_value(0.08),
+            fx_knockout_barrier: Some(Dual::from_value(180.0)),
+        };
+        let d_val = try_price_prdc_note_hybrid(&d_spec, incl).unwrap();
+
+        let guard = TapeScope::guard();
+        let (s_tv, sf_tv, rd_tv) =
+            TapeScope::with_active(|t| (t.input(150.0), t.input(0.12), t.input(0.02)));
+        let tv_spec = PrdcNoteSpec {
+            notional: TapeVar::from_f64(100.0),
+            spot_fx: s_tv,
+            r_dom: rd_tv,
+            r_for: TapeVar::from_f64(0.04),
+            a_dom: TapeVar::from_f64(0.05),
+            sigma_dom: TapeVar::from_f64(0.008),
+            a_for: TapeVar::from_f64(0.08),
+            sigma_for: TapeVar::from_f64(0.01),
+            sigma_fx: sf_tv,
+            rho_fx_dom: TapeVar::from_f64(0.3),
+            rho_fx_for: TapeVar::from_f64(-0.2),
+            rho_dom_for: TapeVar::from_f64(0.25),
+            coupon_times: vec![1.0, 2.0, 3.0],
+            foreign_gearing: TapeVar::from_f64(0.15),
+            domestic_gearing: TapeVar::from_f64(0.10),
+            coupon_cap: TapeVar::from_f64(0.08),
+            fx_knockout_barrier: Some(TapeVar::from_f64(180.0)),
+        };
+        let tv_val = try_price_prdc_note_hybrid(&tv_spec, incl).unwrap();
+        let tape = guard.stop().expect("active tape");
+        let grad = tape.gradient_from(tv_val.npv);
+
+        let hs = 1e-4;
+        let hv = 1e-5;
+        let hr = 1e-5;
+        let fd_s = (eval_f64(150.0 + hs, 0.12, 0.02, incl)
+            - eval_f64(150.0 - hs, 0.12, 0.02, incl))
+            / (2.0 * hs);
+        let fd_v = (eval_f64(150.0, 0.12 + hv, 0.02, incl)
+            - eval_f64(150.0, 0.12 - hv, 0.02, incl))
+            / (2.0 * hv);
+        let fd_r = (eval_f64(150.0, 0.12, 0.02 + hr, incl)
+            - eval_f64(150.0, 0.12, 0.02 - hr, incl))
+            / (2.0 * hr);
+        assert!((d_val.npv.d[0] - fd_s).abs() < 1e-6);
+        assert!((d_val.npv.d[1] - fd_v).abs() < 1e-5);
+        assert!((d_val.npv.d[2] - fd_r).abs() < 1e-5);
+        assert!((grad.gradient(s_tv) - d_val.npv.d[0]).abs() < 1e-11);
+        assert!((grad.gradient(sf_tv) - d_val.npv.d[1]).abs() < 1e-10);
+        assert!((grad.gradient(rd_tv) - d_val.npv.d[2]).abs() < 1e-9);
+    }
+
+    // 4. Input validation and ArenaTape rollback on Err.
+    let mut bad = base.clone();
+    bad.spot_fx = 0.0;
+    assert!(matches!(
+        try_price_prdc_note_hybrid(&bad, false),
+        Err(PrdcError::InvalidInput(_))
+    ));
+    let mut bad_corr = base.clone();
+    bad_corr.rho_fx_dom = 0.9;
+    bad_corr.rho_fx_for = 0.9;
+    bad_corr.rho_dom_for = -0.9;
+    assert!(try_price_prdc_note_hybrid(&bad_corr, false).is_err());
+    let mut bad_times = base.clone();
+    bad_times.coupon_times = vec![2.0, 1.0];
+    assert!(try_price_prdc_note_hybrid(&bad_times, false).is_err());
+    let mut bad_ko = base.clone();
+    bad_ko.fx_knockout_barrier = Some(-10.0);
+    assert!(try_price_prdc_note_hybrid(&bad_ko, false).is_err());
+
+    let guard = TapeScope::guard();
+    let s_tv = TapeScope::with_active(|t| t.input(150.0));
+    let before = TapeScope::with_active(|t| t.len());
+    let overflow_spec = PrdcNoteSpec {
+        notional: TapeVar::from_f64(1e308),
+        spot_fx: s_tv,
+        r_dom: TapeVar::from_f64(-1000.0),
+        r_for: TapeVar::from_f64(0.04),
+        a_dom: TapeVar::from_f64(0.05),
+        sigma_dom: TapeVar::from_f64(0.008),
+        a_for: TapeVar::from_f64(0.08),
+        sigma_for: TapeVar::from_f64(0.01),
+        sigma_fx: TapeVar::from_f64(0.12),
+        rho_fx_dom: TapeVar::from_f64(0.3),
+        rho_fx_for: TapeVar::from_f64(-0.2),
+        rho_dom_for: TapeVar::from_f64(0.25),
+        coupon_times: vec![1.0, 2.0],
+        foreign_gearing: TapeVar::from_f64(0.15),
+        domestic_gearing: TapeVar::from_f64(0.10),
+        coupon_cap: TapeVar::from_f64(0.08),
+        fx_knockout_barrier: None,
+    };
+    assert!(matches!(
+        try_price_prdc_note_hybrid(&overflow_spec, true),
+        Err(PrdcError::NonFiniteOutput)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

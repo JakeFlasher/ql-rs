@@ -234,3 +234,78 @@ fn ssa_program_multi_asset_eval_path_validation_amc_and_fixings() {
         amc_out
     );
 }
+
+#[test]
+fn structural_cse_deduplicates_equivalent_expressions_with_deterministic_stream() {
+    use MultiAssetExpr::*;
+
+    // 1. Canonical equivalence across Spot/Asset(0), Const/Constant, -0.0/+0.0, and folded constants.
+    let e_a = Spot + Const(2.0);
+    let e_b = Asset(0) + (Constant(1.0) + Const(1.0));
+    let e_zero_pos = Const(0.0);
+    let e_zero_neg = Const(-0.0);
+    let compiled = SsaCompiler::default()
+        .compile(&[e_a, e_b, e_zero_pos, e_zero_neg])
+        .unwrap();
+    assert_eq!(compiled.outputs[0], compiled.outputs[1]);
+    assert_eq!(compiled.outputs[2], compiled.outputs[3]);
+    assert_eq!(
+        compiled.instructions,
+        vec![
+            SsaOpcode::Asset(0),
+            SsaOpcode::Const(2.0),
+            SsaOpcode::Add { dst: 2, a: 0, b: 1 },
+            SsaOpcode::Const(0.0),
+        ]
+    );
+
+    // 2. Constant folding still succeeds inside a 1-register budget without emitting dead operands.
+    let folded = SsaCompiler::new(1)
+        .compile_one(&(Const(2.0) * Const(3.0) + Const(4.0)))
+        .unwrap();
+    assert_eq!(folded.instructions, vec![SsaOpcode::Const(10.0)]);
+    assert_eq!(folded.outputs, vec![0]);
+
+    // 3. Repeated complex subexpressions with Barrier and SmoothStep deduplicate deterministically.
+    let core = (Asset(0) - Asset(1)).max(Const(0.0));
+    let b1 = core.clone().barrier(5.0, 0.5);
+    let b2 = (Spot - Asset(1)).max(Constant(-0.0)).barrier(5.0, 0.5);
+    let s1 = SmoothStep {
+        x: Box::new(core.clone()),
+        threshold: Box::new(Asset(1)),
+        half_width: 1.0,
+    };
+    let s2 = SmoothStep {
+        x: Box::new(core),
+        threshold: Box::new(Asset(1)),
+        half_width: 1.0,
+    };
+    let expr = (b1 * s1) + (b2 * s2);
+    let p1 = SsaCompiler::default().compile_one(&expr).unwrap();
+    let p2 = SsaCompiler::default().compile_one(&expr).unwrap();
+    assert_eq!(p1, p2, "compiled SSA stream must be deterministic");
+    // Only one SmoothBarrier and one SmoothStep instruction should be emitted.
+    assert_eq!(
+        p1.instructions
+            .iter()
+            .filter(|op| matches!(op, SsaOpcode::SmoothBarrier { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        p1.instructions
+            .iter()
+            .filter(|op| matches!(op, SsaOpcode::SmoothStep { .. }))
+            .count(),
+        1
+    );
+    let soa = p1
+        .eval_soa(&[&[10.0, 12.0, 4.0], &[3.0, 8.0, 6.0]], &[], None)
+        .unwrap();
+    for i in 0..3 {
+        let a0 = [10.0, 12.0, 4.0][i];
+        let a1 = [3.0, 8.0, 6.0][i];
+        let scalar = p1.eval_path(&[a0, a1], &[]).unwrap()[0];
+        assert!((soa[0][i] - scalar).abs() < 1e-14);
+    }
+}

@@ -684,3 +684,126 @@ fn heston_qe_simulator_is_accurate_in_low_variance_regime() {
         "low-variance Heston QE price={price:.6e} +/- {se:.3e} vs exact={exact:.6e}"
     );
 }
+
+#[test]
+fn amc_otm_calibrated_policy_reprices_across_spots_with_exact_ad_greeks() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+
+    let amc = AmcEngine {
+        n_calibration_paths: 16_384,
+        n_valuation_paths: 32_768,
+        n_steps: 24,
+        basis_degree: 2,
+        seed: 42,
+    };
+    let (strike, vol, rate, div, expiry) = (100.0, 0.22, 0.05, 0.0, 1.0);
+    // Calibrate at OTM spot_train = 110.0 so policy.in_sample_continuation (~3.4) < intrinsic(96.0) = 4.0.
+    let policy = amc.calibrate_policy(strike, 110.0, vol, rate, expiry, false);
+    assert!(
+        policy.in_sample_continuation < 4.0,
+        "expected OTM training continuation < 4.0, got {}",
+        policy.in_sample_continuation
+    );
+
+    let pde = Fd1dBlackScholesEngine::new(200, 200);
+    for spot in [85.0, 96.0, 100.0, 110.0] {
+        let (price, se) = amc.price_with_policy(&policy, strike, spot, vol, rate, expiry, false);
+        let pde_ref = pde.price_american_ad(spot, strike, expiry, vol, rate, OptionType::Put);
+        let intrinsic = (strike - spot).max(0.0);
+
+        assert!(
+            (price - pde_ref).abs() < 4.0 * se + 0.15,
+            "spot={spot}: amc={price} +/- {se} vs pde={pde_ref}"
+        );
+        if spot == 96.0 {
+            assert!(
+                price > intrinsic + 3.0,
+                "spot=96.0 must continue above intrinsic 4.0, got {price}"
+            );
+        }
+
+        // Dual<2> and ArenaTape AD match CRN central FD for Delta and Vega.
+        let ad = amc.price_with_policy_ad(
+            &policy,
+            Dual::<2>::variable(spot, 0),
+            Dual::from_f64(strike),
+            Dual::from_f64(rate),
+            Dual::from_f64(div),
+            Dual::variable(vol, 1),
+            Dual::from_f64(expiry),
+        );
+        let guard = TapeScope::guard();
+        let (s_tv, v_tv) = TapeScope::with_active(|t| (t.input(spot), t.input(vol)));
+        let tv = amc.price_with_policy_ad(
+            &policy,
+            s_tv,
+            TapeVar::from_f64(strike),
+            TapeVar::from_f64(rate),
+            TapeVar::from_f64(div),
+            v_tv,
+            TapeVar::from_f64(expiry),
+        );
+        let tape = guard.stop().expect("active tape");
+        let grad = tape.gradient_from(tv);
+
+        assert!((ad.val - price).abs() < 1e-12);
+        assert!((tv.val() - price).abs() < 1e-12);
+        assert!((grad.gradient(s_tv) - ad.d[0]).abs() < 1e-10);
+        assert!((grad.gradient(v_tv) - ad.d[1]).abs() < 1e-10);
+
+        // Use a macro CRN bump so discrete stopping-boundary flips average out
+        // cleanly, and cross-check against the PDE reference Delta/Vega.
+        let hs = 0.25;
+        let hv = 5e-3;
+        let fd_delta = (amc
+            .price_with_policy(&policy, strike, spot + hs, vol, rate, expiry, false)
+            .0
+            - amc
+                .price_with_policy(&policy, strike, spot - hs, vol, rate, expiry, false)
+                .0)
+            / (2.0 * hs);
+        let fd_vega = (amc
+            .price_with_policy(&policy, strike, spot, vol + hv, rate, expiry, false)
+            .0
+            - amc
+                .price_with_policy(&policy, strike, spot, vol - hv, rate, expiry, false)
+                .0)
+            / (2.0 * hv);
+        let pde_delta =
+            (pde.price_american_ad(spot + 0.1, strike, expiry, vol, rate, OptionType::Put)
+                - pde.price_american_ad(spot - 0.1, strike, expiry, vol, rate, OptionType::Put))
+                / 0.2;
+        let pde_vega =
+            (pde.price_american_ad(spot, strike, expiry, vol + 1e-3, rate, OptionType::Put)
+                - pde.price_american_ad(spot, strike, expiry, vol - 1e-3, rate, OptionType::Put))
+                / 2e-3;
+        assert!(
+            (ad.d[0] - fd_delta).abs() < 3e-2,
+            "spot={spot}: delta ad={} vs crn_fd={fd_delta} (pde={pde_delta})",
+            ad.d[0]
+        );
+        assert!(
+            (ad.d[0] - pde_delta).abs() < 5e-2,
+            "spot={spot}: delta ad={} vs pde={pde_delta}",
+            ad.d[0]
+        );
+        assert!(
+            (ad.d[1] - fd_vega).abs() < 1.5,
+            "spot={spot}: vega ad={} vs crn_fd={fd_vega} (pde={pde_vega})",
+            ad.d[1]
+        );
+        assert!(
+            (ad.d[1] - pde_vega).abs() < 2.0,
+            "spot={spot}: vega ad={} vs pde={pde_vega}",
+            ad.d[1]
+        );
+        if spot == 96.0 {
+            assert!(
+                ad.d[0] > -0.75 && ad.d[0] < -0.35,
+                "spot=96.0 delta={}",
+                ad.d[0]
+            );
+            assert!(ad.d[1] > 15.0, "spot=96.0 vega={}", ad.d[1]);
+        }
+    }
+}

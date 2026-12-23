@@ -455,6 +455,9 @@ impl<T: Real> ZeroInflationCurve<T> {
         }
     }
     fn z(&self, t: f64) -> T {
+        if t.is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         let n = self.pillar_times.len().min(self.zero_rates.len());
         if n == 0 {
             return T::zero();
@@ -480,6 +483,9 @@ impl<T: Real> ZeroInflationCurve<T> {
         }
     }
     pub fn forward_cpi(&self, t: f64, target_month: Option<u8>) -> T {
+        if !t.is_finite() {
+            return T::from_f64(f64::NAN);
+        }
         let mut out = T::from_f64(self.base_cpi)
             * (T::one() + self.z(t))
                 .ln()
@@ -1157,13 +1163,24 @@ pub fn price_zciis_swaption<T: Real>(
     let z = ratio.powf(1.0 / tm) - T::one();
     let one_p_z = T::one() + z;
     let dz = z - spec.strike_rate;
-    let comp_factor = if dz.val().abs() > 1e-7 {
-        (one_p_z.powf(tm) - (T::one() + spec.strike_rate).powf(tm)) / dz
-    } else {
-        let p_tm_m2 = one_p_z.powf(tm - 2.0);
-        let p_tm_m1 = p_tm_m2 * one_p_z;
-        T::from_f64(tm) * p_tm_m1 - T::from_f64(0.5 * tm * (tm - 1.0)) * p_tm_m2 * dz
-    };
+    let comp_factor =
+        if one_p_z.val() > 0.0 && (dz.val() / one_p_z.val()).abs() * tm.abs().max(1.0) <= 0.05 {
+            // Binomial series of ((1+z)^m - (1+k)^m) / (z-k) = (1+z)^(m-1) * sum_{j>=0} c_j u^j,
+            // avoiding O(eps / dz^3) Dual2 cancellation near ATM.
+            let u = dz / one_p_z;
+            let mut coeffs = [0.0_f64; 12];
+            coeffs[0] = tm;
+            for j in 1..coeffs.len() {
+                coeffs[j] = -coeffs[j - 1] * (tm - j as f64) / (j as f64 + 1.0);
+            }
+            let mut poly = T::from_f64(coeffs[coeffs.len() - 1]);
+            for &c in coeffs[..coeffs.len() - 1].iter().rev() {
+                poly = poly * u + c;
+            }
+            one_p_z.powf(tm - 1.0) * poly
+        } else {
+            (one_p_z.powf(tm) - (T::one() + spec.strike_rate).powf(tm)) / dz
+        };
     let ann = spec.notional * comp_factor * discount.discount_factor(tm);
     (
         yoy_optionlet(

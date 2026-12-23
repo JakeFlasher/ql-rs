@@ -37,6 +37,7 @@ pub use suites::regulatory_ecl::*;
 pub use suites::sa_cva_collateral_bnb::*;
 pub use suites::wave_r8_r10_parity::*;
 pub use suites::wave_r11_orea_and_structured_parity::*;
+pub use suites::wave_r14_simd_sota_parity::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BenchmarkCli {

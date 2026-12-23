@@ -229,6 +229,106 @@ impl ResolvedConvertibleBond {
             )
             .with_conversion_context(&self.spec.spec)
     }
+
+    /// Effective continuous-default recovery rate in `[0, 1]`, unifying
+    /// `market.credit_recovery`, `default_terms.recovery_rate`, and
+    /// `credit_support` across all pricing engines.
+    pub fn effective_recovery_rate(
+        &self,
+        market: &crate::market::ConvertibleMarketSnapshot,
+    ) -> f64 {
+        effective_recovery_rate(&self.spec.spec, market)
+    }
+}
+
+/// Resolve the effective continuous-default recovery rate in `[0, 1]` from
+/// `default_terms`, optional `market.credit_recovery`, and `credit_support`.
+///
+/// Resolution rules:
+/// 1. `base = market.credit_recovery.unwrap_or(spec.default_terms.recovery_rate).clamp(0.0, 1.0)`.
+/// 2. If `spec.credit_support.secured || spec.credit_support.guarantor.is_some()`:
+///    - Compute the secured/guaranteed uplift `uplifted = (base + 0.25 * (1.0 - base)).clamp(0.0, 1.0)`.
+///    - If `spec.credit_support.recovery_rate > 0.0`, enforce it as a collateral/guarantee
+///      recovery floor: `uplifted.max(spec.credit_support.recovery_rate.clamp(0.0, 1.0))`.
+///    - Otherwise return `uplifted`.
+/// 3. Otherwise (unsecured and unguaranteed), return `base`.
+pub fn effective_recovery_rate(
+    spec: &ConvertibleBondSpec,
+    market: &crate::market::ConvertibleMarketSnapshot,
+) -> f64 {
+    let base = market
+        .credit_recovery
+        .unwrap_or(spec.default_terms.recovery_rate)
+        .clamp(0.0, 1.0);
+    effective_recovery_rate_from_base(
+        base,
+        spec.credit_support.secured || spec.credit_support.guarantor.is_some(),
+        spec.credit_support.recovery_rate,
+    )
+}
+
+pub(crate) fn effective_recovery_rate_from_base(
+    base_recovery: f64,
+    has_credit_support: bool,
+    credit_support_recovery: f64,
+) -> f64 {
+    let base = base_recovery.clamp(0.0, 1.0);
+    if has_credit_support {
+        let uplifted = (base + 0.25 * (1.0 - base)).clamp(0.0, 1.0);
+        if credit_support_recovery > 0.0 {
+            uplifted.max(credit_support_recovery.clamp(0.0, 1.0))
+        } else {
+            uplifted
+        }
+    } else {
+        base
+    }
+}
+
+/// Forward-tangent counterpart to [`effective_recovery_rate`].
+///
+/// Returns `(effective_recovery, hit_kink)` where `hit_kink` is true when the
+/// base recovery lies on a domain clamp boundary (`<= 0` or `>= 1`) or at the
+/// tie between the secured uplift and an explicit `credit_support.recovery_rate` floor.
+pub(crate) fn effective_recovery_rate_jet<const N: usize>(
+    base_recovery: ql_ad::Dual<N>,
+    has_credit_support: bool,
+    credit_support_recovery: f64,
+) -> (ql_ad::Dual<N>, bool) {
+    let clamped_base = if base_recovery.val < 0.0 {
+        ql_ad::Dual::from_value(0.0)
+    } else if base_recovery.val > 1.0 {
+        ql_ad::Dual::from_value(1.0)
+    } else {
+        base_recovery
+    };
+    let mut hit_kink = base_recovery.val <= 0.0 || base_recovery.val >= 1.0;
+    if !has_credit_support {
+        return (clamped_base, hit_kink);
+    }
+    let uplifted = clamped_base * 0.75 + 0.25;
+    let uplifted = if uplifted.val < 0.0 {
+        hit_kink = true;
+        ql_ad::Dual::from_value(0.0)
+    } else if uplifted.val > 1.0 {
+        hit_kink = true;
+        ql_ad::Dual::from_value(1.0)
+    } else {
+        if uplifted.val == 0.0 || uplifted.val == 1.0 {
+            hit_kink = true;
+        }
+        uplifted
+    };
+    let floor = credit_support_recovery.clamp(0.0, 1.0);
+    if floor > 0.0 {
+        if (floor - uplifted.val).abs() <= 64.0 * f64::EPSILON {
+            hit_kink = true;
+        }
+        if floor > uplifted.val {
+            return (ql_ad::Dual::from_value(floor), hit_kink);
+        }
+    }
+    (uplifted, hit_kink)
 }
 
 fn principal_after(state: &ConvertibleState, date: Date) -> f64 {
@@ -1646,7 +1746,6 @@ pub(crate) fn diluted_conversion_ratio(ratio: f64, dilution: Option<&DilutionTer
 
 // A notice option premium is not immediate equity settlement. Preserve the
 // continuation cash component unless the issuer actually exercises the cap.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn call_cash_component<T: ql_ad::Real>(
     value: T,
     bond: T,

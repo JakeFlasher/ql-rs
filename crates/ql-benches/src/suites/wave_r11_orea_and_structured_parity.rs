@@ -1,10 +1,10 @@
-//! Extended R11 statistical timing and hard numerical-parity benchmark suites
+//! Extended statistical timing and hard numerical-parity benchmark suites
 //! covering OREAnalytics CRIF ISDA SIMM v2.8, computation-graph reverse-mode AAD XVA,
 //! cached `Dual2` Taylor P&L explain + Zero-to-Par conversion, multi-leg Bermudan LGM
 //! convolution vs Crank–Nicolson FD, and analytic Jamshidian vs pathwise MC RPA.
 //!
-//! These 5 suites extend [`crate::extended_parity_suite_registry`] from 5 to 10 suites
-//! while leaving the frozen 210-suite [`crate::benchmark_suite_registry`] untouched.
+//! Registered in [`crate::extended_parity_suite_registry`] separately from the
+//! frozen 210-suite [`crate::benchmark_suite_registry`].
 
 use std::collections::BTreeMap;
 use std::hint::black_box;

@@ -5414,3 +5414,220 @@ fn autocallable_small_spot_scale_invariance_fd_no_cliff_and_tape_rollback() {
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
 }
+
+#[test]
+fn autocallable_checked_typed_boundaries_validation_and_tape_rollback() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    use ql_exotics::{
+        AutocallableError, WorstOfAutocallableSpec, price_worst_of_autocallable_aad_typed,
+        price_worst_of_autocallable_reverse_aad_with_diagnostics,
+        price_worst_of_autocallable_typed, try_price_worst_of_autocallable_aad_typed,
+        try_price_worst_of_autocallable_reverse_aad_with_diagnostics,
+        try_price_worst_of_autocallable_typed,
+    };
+
+    let base = WorstOfAutocallableSpec {
+        notional: 100.0,
+        spots: vec![100.0, 95.0],
+        vols: vec![0.20, 0.25],
+        divs: vec![0.01, 0.0],
+        rate: 0.03,
+        correlation: vec![vec![1.0, 0.4], vec![0.4, 1.0]],
+        observation_times: vec![0.5, 1.0],
+        autocall_barriers: vec![1.05, 1.00],
+        redemption_bonuses: vec![0.0, 0.0],
+        coupon_barriers: vec![0.80, 0.80],
+        coupon_rates: vec![0.02, 0.02],
+        memory_coupon: true,
+        knock_in_barrier: 0.65,
+        put_strike: 1.0,
+        observe_ki_all_dates: true,
+        smoothing_half_width: 0.02,
+        smooth_min_temp: 0.01,
+    };
+
+    // Valid inputs match legacy typed entry points identically.
+    let p_ok = try_price_worst_of_autocallable_typed(&base, 64, 11).unwrap();
+    assert_eq!(
+        p_ok,
+        price_worst_of_autocallable_typed(&base, 64, 11).unwrap()
+    );
+    let aad_ok = try_price_worst_of_autocallable_aad_typed(&base, 64, 4, 11).unwrap();
+    assert_eq!(
+        aad_ok,
+        price_worst_of_autocallable_aad_typed(&base, 64, 4, 11).unwrap()
+    );
+    let rev_ok =
+        try_price_worst_of_autocallable_reverse_aad_with_diagnostics(&base, 64, 4, 11).unwrap();
+    assert_eq!(
+        rev_ok,
+        price_worst_of_autocallable_reverse_aad_with_diagnostics(&base, 64, 4, 11).unwrap()
+    );
+
+    // Invalid paths == 0 and bins == 0.
+    assert!(matches!(
+        try_price_worst_of_autocallable_typed(&base, 0, 11),
+        Err(AutocallableError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        try_price_worst_of_autocallable_aad_typed(&base, 0, 4, 11),
+        Err(AutocallableError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        try_price_worst_of_autocallable_aad_typed(&base, 64, 0, 11),
+        Err(AutocallableError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        try_price_worst_of_autocallable_reverse_aad_with_diagnostics(&base, 0, 4, 11),
+        Err(AutocallableError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        try_price_worst_of_autocallable_reverse_aad_with_diagnostics(&base, 64, 0, 11),
+        Err(AutocallableError::InvalidInput(_))
+    ));
+
+    // Invalid economic/matrix inputs rejected by all three checked typed entry points.
+    let mut bad_cases: Vec<WorstOfAutocallableSpec<f64>> = Vec::new();
+    let mut c = base.clone();
+    c.spots[0] = -10.0;
+    bad_cases.push(c);
+    let mut c = base.clone();
+    c.spots[1] = 0.0;
+    bad_cases.push(c);
+    let mut c = base.clone();
+    c.vols[0] = -0.1;
+    bad_cases.push(c);
+    let mut c = base.clone();
+    c.observation_times = vec![1.0, 0.5];
+    bad_cases.push(c);
+    let mut c = base.clone();
+    c.observation_times = vec![0.5, 0.5];
+    bad_cases.push(c);
+    let mut c = base.clone();
+    c.observation_times = vec![0.0, 1.0];
+    bad_cases.push(c);
+    let mut c = base.clone();
+    c.correlation[0][0] = 0.99;
+    bad_cases.push(c);
+    let mut c = base.clone();
+    c.correlation[0][1] = 0.2;
+    c.correlation[1][0] = 0.5;
+    bad_cases.push(c);
+    let mut c = base.clone();
+    c.correlation[0][1] = 1.0;
+    c.correlation[1][0] = 1.0;
+    bad_cases.push(c);
+
+    for bad in &bad_cases {
+        assert!(matches!(
+            try_price_worst_of_autocallable_typed(bad, 32, 11),
+            Err(AutocallableError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            try_price_worst_of_autocallable_aad_typed(bad, 32, 2, 11),
+            Err(AutocallableError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            try_price_worst_of_autocallable_reverse_aad_with_diagnostics(bad, 32, 2, 11),
+            Err(AutocallableError::InvalidInput(_))
+        ));
+    }
+
+    // Non-finite Dual tangent lanes rejected.
+    let bad_dual = WorstOfAutocallableSpec {
+        notional: Dual::<1>::from_value(100.0),
+        spots: vec![
+            Dual {
+                val: 100.0,
+                d: [f64::NAN],
+            },
+            Dual::from_value(95.0),
+        ],
+        vols: vec![Dual::from_value(0.20), Dual::from_value(0.25)],
+        divs: vec![Dual::from_value(0.01), Dual::from_value(0.0)],
+        rate: Dual::from_value(0.03),
+        correlation: vec![
+            vec![Dual::one(), Dual::from_value(0.4)],
+            vec![Dual::from_value(0.4), Dual::one()],
+        ],
+        observation_times: vec![0.5, 1.0],
+        autocall_barriers: vec![Dual::from_value(1.05), Dual::from_value(1.0)],
+        redemption_bonuses: vec![Dual::zero(), Dual::zero()],
+        coupon_barriers: vec![Dual::from_value(0.8), Dual::from_value(0.8)],
+        coupon_rates: vec![Dual::from_value(0.02), Dual::from_value(0.02)],
+        memory_coupon: true,
+        knock_in_barrier: Dual::from_value(0.65),
+        put_strike: Dual::one(),
+        observe_ki_all_dates: true,
+        smoothing_half_width: 0.02,
+        smooth_min_temp: 0.01,
+    };
+    assert!(matches!(
+        try_price_worst_of_autocallable_typed(&bad_dual, 16, 11),
+        Err(AutocallableError::InvalidInput(_))
+    ));
+
+    // Zero ArenaTape growth on Err (both late Cholesky failure and non-finite output overflow).
+    let guard = TapeScope::guard();
+    let (s0, s1, s2, r01) =
+        TapeScope::with_active(|t| (t.input(100.0), t.input(100.0), t.input(100.0), t.input(0.9)));
+    let before = TapeScope::with_active(|t| t.len());
+    let bad_spd = WorstOfAutocallableSpec {
+        notional: TapeVar::from_f64(100.0),
+        spots: vec![s0, s1, s2],
+        vols: vec![TapeVar::from_f64(0.2); 3],
+        divs: vec![TapeVar::zero(); 3],
+        rate: TapeVar::from_f64(0.02),
+        correlation: vec![
+            vec![TapeVar::one(), r01, r01],
+            vec![r01, TapeVar::one(), TapeVar::from_f64(-0.9)],
+            vec![r01, TapeVar::from_f64(-0.9), TapeVar::one()],
+        ],
+        observation_times: vec![1.0],
+        autocall_barriers: vec![TapeVar::from_f64(1.05)],
+        redemption_bonuses: vec![TapeVar::zero()],
+        coupon_barriers: vec![TapeVar::from_f64(0.8)],
+        coupon_rates: vec![TapeVar::from_f64(0.02)],
+        memory_coupon: false,
+        knock_in_barrier: TapeVar::from_f64(0.6),
+        put_strike: TapeVar::one(),
+        observe_ki_all_dates: false,
+        smoothing_half_width: 0.02,
+        smooth_min_temp: 0.01,
+    };
+    assert!(matches!(
+        try_price_worst_of_autocallable_typed(&bad_spd, 16, 7),
+        Err(AutocallableError::InvalidInput(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let overflow_spec = WorstOfAutocallableSpec {
+        notional: TapeVar::from_f64(1e308),
+        spots: vec![s0],
+        vols: vec![TapeVar::from_f64(0.2)],
+        divs: vec![TapeVar::zero()],
+        rate: TapeVar::from_f64(-1000.0),
+        correlation: vec![vec![TapeVar::one()]],
+        observation_times: vec![1.0],
+        autocall_barriers: vec![TapeVar::from_f64(1.05)],
+        redemption_bonuses: vec![TapeVar::zero()],
+        coupon_barriers: vec![TapeVar::from_f64(0.8)],
+        coupon_rates: vec![TapeVar::from_f64(0.02)],
+        memory_coupon: false,
+        knock_in_barrier: TapeVar::from_f64(0.6),
+        put_strike: TapeVar::one(),
+        observe_ki_all_dates: false,
+        smoothing_half_width: 0.02,
+        smooth_min_temp: 0.01,
+    };
+    assert!(matches!(
+        try_price_worst_of_autocallable_typed(&overflow_spec, 16, 7),
+        Err(AutocallableError::InvalidInput(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // Reverse AAD checked entry point also leaves active outer tape untouched on Err.
+    assert!(try_price_worst_of_autocallable_reverse_aad_with_diagnostics(&base, 16, 0, 7).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

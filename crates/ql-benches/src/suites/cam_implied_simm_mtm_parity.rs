@@ -1,10 +1,11 @@
-//! Extended R13 statistical timing and hard numerical/AD parity benchmark suites (R13-01..05):
-//! CAM implied term structures, LGM-EQ, and DEJD PDE/FP; dynamic SIMM V2.8, SA-CVA CRIF, SMRC,
+//! Extended statistical timing and hard numerical/AD parity benchmark suites covering
+//! CAM implied term structures, LGM-EQ, and DEJD PDE/FP; dynamic SIMM v2.8, SA-CVA CRIF, SMRC,
 //! and multi-state Euler/AD; option surface stripper Halley/IFT, commodity APO, and average basis;
-//! MtM-reset xccy AD-IFT bootstrap, FX KIKO, and vol time weighting; and LGM callable bond IFT,
+//! MtM-reset XCCY AD-IFT bootstrap, FX KIKO, and vol time weighting; and LGM callable bond IFT,
 //! knock-out swap, rate digital, strike-resettable, and FVA.
 //!
-//! Extends [`crate::extended_parity_suite_registry`] from 15 to 20 suites (210-suite registry untouched).
+//! Registered in [`crate::extended_parity_suite_registry`] separately from the
+//! frozen 210-suite [`crate::benchmark_suite_registry`].
 
 use std::collections::BTreeMap;
 use std::hint::black_box;

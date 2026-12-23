@@ -2,6 +2,10 @@
 //! error certification, dynamic pathwise 6-class ISDA SIMM `MVA` with zero-to-par Jacobian
 //! pullback, and EU CRR Art. 105 / EBA RTS prudent valuation `AVA`.
 
+use crate::cam_amc_cube::{
+    CamAmcBasisKind, dense_cholesky_factor, dense_cholesky_solve, eval_poly_1d,
+    generate_multi_indices,
+};
 use crate::{SimmBucket, compute_isda_simm, compute_isda_simm_6_risk_classes};
 use ql_ad::{Real, TapeScope};
 use ql_math::{
@@ -60,60 +64,6 @@ fn ensure_real_slice_finite<T: Real>(slice: &[T], label: &str) -> Result<(), Abs
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Self-contained pure-Rust Cholesky, Hermite polynomial basis, and IRLS solvers
-// ---------------------------------------------------------------------------
-
-fn generate_total_degree_multi_indices(
-    dim: usize,
-    max_degree: usize,
-    active_coord: &[bool],
-) -> Vec<Vec<usize>> {
-    let mut result = Vec::new();
-    let mut current = vec![0_usize; dim];
-    fn recurse(
-        coord: usize,
-        dim: usize,
-        rem_deg: usize,
-        active_coord: &[bool],
-        current: &mut Vec<usize>,
-        out: &mut Vec<Vec<usize>>,
-    ) {
-        if coord == dim {
-            out.push(current.clone());
-            return;
-        }
-        let max_d = if active_coord[coord] { rem_deg } else { 0 };
-        for d in 0..=max_d {
-            current[coord] = d;
-            recurse(coord + 1, dim, rem_deg - d, active_coord, current, out);
-        }
-        current[coord] = 0;
-    }
-    recurse(0, dim, max_degree, active_coord, &mut current, &mut result);
-    result
-}
-
-/// Evaluates orthonormalized probabilists' Hermite polynomials `He_n(z) / sqrt(n!)` for `0..=deg`.
-fn eval_normalized_hermite_1d(z: f64, max_deg: usize, out: &mut [f64]) {
-    out[0] = 1.0;
-    if max_deg == 0 {
-        return;
-    }
-    out[1] = z;
-    let mut he_prev2 = 1.0;
-    let mut he_prev1 = z;
-    let mut fact = 1.0;
-    for (n, slot) in out.iter_mut().enumerate().take(max_deg + 1).skip(2) {
-        let n_f = n as f64;
-        let he_n = z * he_prev1 - (n_f - 1.0) * he_prev2;
-        fact *= n_f;
-        *slot = he_n / fact.sqrt();
-        he_prev2 = he_prev1;
-        he_prev1 = he_n;
-    }
-}
-
 struct StandardizedHermiteBasis {
     means: Vec<f64>,
     stds: Vec<f64>,
@@ -158,7 +108,7 @@ impl StandardizedHermiteBasis {
                 active[j] = false;
             }
         }
-        let multi_indices = generate_total_degree_multi_indices(state_dim, max_degree, &active);
+        let multi_indices = generate_multi_indices(state_dim, max_degree, &active);
         Self {
             means,
             stds,
@@ -181,9 +131,10 @@ impl StandardizedHermiteBasis {
             let row = &states_slice[p * d..(p + 1) * d];
             for j in 0..d {
                 let z = (row[j] - self.means[j]) / self.stds[j];
-                eval_normalized_hermite_1d(
+                eval_poly_1d(
                     z,
                     self.max_degree,
+                    CamAmcBasisKind::Hermite,
                     &mut herm_1d[j * (self.max_degree + 1)..(j + 1) * (self.max_degree + 1)],
                 );
             }
@@ -203,46 +154,11 @@ impl StandardizedHermiteBasis {
 }
 
 fn cholesky_factorize(a: &[f64], n: usize) -> Result<Vec<f64>, AbsdeSimmXvaError> {
-    let mut lower = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = a[i * n + j];
-            for m in 0..j {
-                sum -= lower[i * n + m] * lower[j * n + m];
-            }
-            if i == j {
-                if !sum.is_finite() || sum <= 1e-15 {
-                    return Err(AbsdeSimmXvaError::SingularRegressionBasis(format!(
-                        "non-positive Cholesky pivot {sum:.3e} at basis index {i}"
-                    )));
-                }
-                lower[i * n + i] = sum.sqrt();
-            } else {
-                lower[i * n + j] = sum / lower[j * n + j];
-            }
-        }
-    }
-    Ok(lower)
-}
-
-fn cholesky_solve(lower: &[f64], rhs: &[f64], n: usize) -> Vec<f64> {
-    let mut y = vec![0.0; n];
-    for i in 0..n {
-        let mut s = rhs[i];
-        for j in 0..i {
-            s -= lower[i * n + j] * y[j];
-        }
-        y[i] = s / lower[i * n + i];
-    }
-    let mut beta = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut s = y[i];
-        for j in (i + 1)..n {
-            s -= lower[j * n + i] * beta[j];
-        }
-        beta[i] = s / lower[i * n + i];
-    }
-    beta
+    dense_cholesky_factor(a, n, 1e-15).map_err(|(i, sum)| {
+        AbsdeSimmXvaError::SingularRegressionBasis(format!(
+            "non-positive Cholesky pivot {sum:.3e} at basis index {i}"
+        ))
+    })
 }
 
 fn build_gram_cholesky(
@@ -294,7 +210,7 @@ fn project_with_cholesky(
     for r in &mut rhs {
         *r *= inv_p;
     }
-    let beta = cholesky_solve(gram_lower, &rhs, nb);
+    let beta = dense_cholesky_solve(gram_lower, &rhs, nb);
     eval_linear_model(design, &beta, n_paths, nb)
 }
 
@@ -380,7 +296,7 @@ fn irls_pinball_quantile_regression(
             }
         }
         let lower = cholesky_factorize(&w_gram, nb)?;
-        let next_beta = cholesky_solve(&lower, &rhs, nb);
+        let next_beta = dense_cholesky_solve(&lower, &rhs, nb);
         let max_step = beta
             .iter()
             .zip(&next_beta)
@@ -452,7 +368,7 @@ pub fn fit_hermite_ridge_regression(
     for r in &mut rhs {
         *r *= inv_p;
     }
-    let beta = cholesky_solve(&lower, &rhs, nb);
+    let beta = dense_cholesky_solve(&lower, &rhs, nb);
     let design_eval = basis.eval_design_matrix(states_eval, n_eval);
     Ok(eval_linear_model(&design_eval, &beta, n_eval, nb))
 }

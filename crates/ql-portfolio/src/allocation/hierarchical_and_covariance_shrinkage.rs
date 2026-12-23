@@ -73,86 +73,88 @@ pub(crate) fn correlation_profile_distances<T: Real>(cov: &[Vec<T>]) -> Vec<Vec<
 pub fn try_hierarchical_risk_parity<T: Real>(
     cov: &[Vec<T>],
 ) -> Result<HierarchicalRiskParityResult<T>, AllocationError> {
-    hrp_validate(cov)?;
-    let n = cov.len();
-    let euclid_d = correlation_profile_distances(cov);
-    let mut clusters: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
-    let dist = |a: &[usize], b: &[usize]| {
-        let mut out = f64::INFINITY;
-        for &i in a {
-            for &j in b {
-                out = out.min(euclid_d[i][j]);
-            }
-        }
-        out
-    };
-    while clusters.len() > 1 {
-        let mut best = (0usize, 1usize, f64::INFINITY);
-        for i in 0..clusters.len() {
-            for j in i + 1..clusters.len() {
-                let d = dist(&clusters[i], &clusters[j]);
-                if d < best.2 {
-                    best = (i, j, d);
+    TapeScope::rollback_on_err(|| {
+        hrp_validate(cov)?;
+        let n = cov.len();
+        let euclid_d = correlation_profile_distances(cov);
+        let mut clusters: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+        let dist = |a: &[usize], b: &[usize]| {
+            let mut out = f64::INFINITY;
+            for &i in a {
+                for &j in b {
+                    out = out.min(euclid_d[i][j]);
                 }
             }
-        }
-        let right = clusters.remove(best.1);
-        let mut left = clusters.remove(best.0);
-        left.extend(right);
-        clusters.push(left);
-    }
-    let order = clusters.pop().unwrap_or_default();
-    let seriated_order = order.clone();
-    let diag_scale = (0..n).map(|i| cov[i][i].val()).fold(0.0_f64, f64::max);
-    let mut weights = vec![T::one(); n];
-    let mut active = vec![order];
-    while let Some(l) = active.pop() {
-        if l.len() < 2 {
-            continue;
-        }
-        let m = l.len() / 2;
-        let (a, b) = (l[..m].to_vec(), l[m..].to_vec());
-        let variance = |c: &[usize]| {
-            let mut inv = T::zero();
-            for &i in c {
-                inv += T::from_f64(diag_scale) / cov[i][i];
-            }
-            let mut v = T::zero();
-            for &i in c {
-                let w_i = (T::from_f64(diag_scale) / cov[i][i]) / inv;
-                for &j in c {
-                    let w_j = (T::from_f64(diag_scale) / cov[j][j]) / inv;
-                    v += w_i * (cov[i][j] / diag_scale) * w_j;
+            out
+        };
+        while clusters.len() > 1 {
+            let mut best = (0usize, 1usize, f64::INFINITY);
+            for i in 0..clusters.len() {
+                for j in i + 1..clusters.len() {
+                    let d = dist(&clusters[i], &clusters[j]);
+                    if d < best.2 {
+                        best = (i, j, d);
+                    }
                 }
             }
-            v
-        };
-        let va = variance(&a);
-        let vb = variance(&b);
-        let den = va + vb;
-        let (alpha_a, alpha_b) = if den.val() > 0.0 {
-            (vb / den, va / den)
-        } else {
-            (T::from_f64(0.5), T::from_f64(0.5))
-        };
-        for &i in &a {
-            weights[i] *= alpha_a;
+            let right = clusters.remove(best.1);
+            let mut left = clusters.remove(best.0);
+            left.extend(right);
+            clusters.push(left);
         }
-        for &i in &b {
-            weights[i] *= alpha_b;
+        let order = clusters.pop().unwrap_or_default();
+        let seriated_order = order.clone();
+        let diag_scale = (0..n).map(|i| cov[i][i].val()).fold(0.0_f64, f64::max);
+        let mut weights = vec![T::one(); n];
+        let mut active = vec![order];
+        while let Some(l) = active.pop() {
+            if l.len() < 2 {
+                continue;
+            }
+            let m = l.len() / 2;
+            let (a, b) = (l[..m].to_vec(), l[m..].to_vec());
+            let variance = |c: &[usize]| {
+                let mut inv = T::zero();
+                for &i in c {
+                    inv += T::from_f64(diag_scale) / cov[i][i];
+                }
+                let mut v = T::zero();
+                for &i in c {
+                    let w_i = (T::from_f64(diag_scale) / cov[i][i]) / inv;
+                    for &j in c {
+                        let w_j = (T::from_f64(diag_scale) / cov[j][j]) / inv;
+                        v += w_i * (cov[i][j] / diag_scale) * w_j;
+                    }
+                }
+                v
+            };
+            let va = variance(&a);
+            let vb = variance(&b);
+            let den = va + vb;
+            let (alpha_a, alpha_b) = if den.val() > 0.0 {
+                (vb / den, va / den)
+            } else {
+                (T::from_f64(0.5), T::from_f64(0.5))
+            };
+            for &i in &a {
+                weights[i] *= alpha_a;
+            }
+            for &i in &b {
+                weights[i] *= alpha_b;
+            }
+            active.push(a);
+            active.push(b);
         }
-        active.push(a);
-        active.push(b);
-    }
-    let sum = weights.iter().copied().fold(T::zero(), |x, y| x + y);
-    if sum.val() > 0.0 {
-        for w in &mut weights {
-            *w /= sum;
+        let sum = weights.iter().copied().fold(T::zero(), |x, y| x + y);
+        if sum.val() > 0.0 {
+            for w in &mut weights {
+                *w /= sum;
+            }
         }
-    }
-    Ok(HierarchicalRiskParityResult {
-        weights,
-        seriated_order,
+        Ok(HierarchicalRiskParityResult {
+            weights,
+            seriated_order,
+        })
     })
 }
 
@@ -794,93 +796,97 @@ fn jacobi_eigen_spd<T: Real>(a_in: &[Vec<T>]) -> (Vec<T>, Vec<Vec<T>>) {
 pub fn try_solve_principal_component_risk_parity<T: Real>(
     spec: &FactorEigenRiskParitySpec<T>,
 ) -> Result<FactorEigenRiskParityReport<T>, AllocationError> {
-    let n = spec.covariance.len();
-    if n == 0
-        || spec.factor_risk_budgets.len() != n
-        || spec.covariance.iter().any(|r| r.len() != n)
-        || spec
+    TapeScope::rollback_on_err(|| {
+        let n = spec.covariance.len();
+        if n == 0
+            || spec.factor_risk_budgets.len() != n
+            || spec.covariance.iter().any(|r| r.len() != n)
+            || spec
+                .factor_risk_budgets
+                .iter()
+                .any(|b| !b.val().is_finite() || b.val() <= 0.0)
+        {
+            return Err(AllocationError::InvalidDimensions);
+        }
+        let b_sum = spec
             .factor_risk_budgets
             .iter()
-            .any(|b| !b.val().is_finite() || b.val() <= 0.0)
-    {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    let b_sum = spec
-        .factor_risk_budgets
-        .iter()
-        .fold(T::zero(), |acc, &b| acc + b)
-        .max_val(T::from_f64(1e-12));
-    let budgets: Vec<T> = spec
-        .factor_risk_budgets
-        .iter()
-        .map(|&b| b / b_sum)
-        .collect();
+            .fold(T::zero(), |acc, &b| acc + b)
+            .max_val(T::from_f64(1e-12));
+        let budgets: Vec<T> = spec
+            .factor_risk_budgets
+            .iter()
+            .map(|&b| b / b_sum)
+            .collect();
 
-    let (evals, evecs) = jacobi_eigen_spd(&spec.covariance);
+        let (evals, evecs) = jacobi_eigen_spd(&spec.covariance);
 
-    // Closed-form eigen-factor risk budgeting exposures w_tilde_k = sqrt(b_k / lambda_k)
-    let w_tilde_raw: Vec<T> = (0..n)
-        .map(|k| (budgets[k] / evals[k]).max_val(T::from_f64(1e-14)).sqrt())
-        .collect();
-    let mut w_raw = vec![T::zero(); n];
-    for i in 0..n {
-        let mut s = T::zero();
-        for k in 0..n {
-            s += evecs[i][k] * w_tilde_raw[k];
+        // Closed-form eigen-factor risk budgeting exposures w_tilde_k = sqrt(b_k / lambda_k)
+        let w_tilde_raw: Vec<T> = (0..n)
+            .map(|k| (budgets[k] / evals[k]).max_val(T::from_f64(1e-14)).sqrt())
+            .collect();
+        let mut w_raw = vec![T::zero(); n];
+        for i in 0..n {
+            let mut s = T::zero();
+            for k in 0..n {
+                s += evecs[i][k] * w_tilde_raw[k];
+            }
+            w_raw[i] = s;
         }
-        w_raw[i] = s;
-    }
-    let raw_sum = w_raw.iter().fold(T::zero(), |acc, &x| acc + x);
-    let weights: Vec<T> = if raw_sum.val().abs() > 1e-8 {
-        w_raw.into_iter().map(|x| x / raw_sum).collect()
-    } else {
-        vec![T::from_f64(1.0 / n as f64); n]
-    };
+        let raw_sum = w_raw.iter().fold(T::zero(), |acc, &x| acc + x);
+        let weights: Vec<T> = if raw_sum.val().abs() > 1e-8 {
+            w_raw.into_iter().map(|x| x / raw_sum).collect()
+        } else {
+            vec![T::from_f64(1.0 / n as f64); n]
+        };
 
-    let factor_exposures: Vec<T> = (0..n)
-        .map(|k| (0..n).fold(T::zero(), |acc, i| acc + evecs[i][k] * weights[i]))
-        .collect();
-    let factor_vars: Vec<T> = (0..n)
-        .map(|k| (evals[k] * factor_exposures[k] * factor_exposures[k]).max_val(T::from_f64(1e-16)))
-        .collect();
-    let tot_var = factor_vars
-        .iter()
-        .fold(T::zero(), |acc, &v| acc + v)
-        .max_val(T::from_f64(1e-14));
-    let factor_variance_shares: Vec<T> = factor_vars.iter().map(|&v| v / tot_var).collect();
-    let entropy = factor_variance_shares.iter().fold(T::zero(), |acc, &p| {
-        acc - p * p.max_val(T::from_f64(1e-14)).ln()
-    });
-    let enb = entropy.exp();
-
-    // Equal-weight portfolio PCA ENB for comparison
-    let ew = T::from_f64(1.0 / n as f64);
-    let ew_vars: Vec<T> = (0..n)
-        .map(|k| {
-            let exp_k = (0..n).fold(T::zero(), |acc, i| acc + evecs[i][k] * ew);
-            (evals[k] * exp_k * exp_k).max_val(T::from_f64(1e-16))
-        })
-        .collect();
-    let ew_tot = ew_vars
-        .iter()
-        .fold(T::zero(), |acc, &v| acc + v)
-        .max_val(T::from_f64(1e-14));
-    let ew_enb = ew_vars
-        .iter()
-        .map(|&v| v / ew_tot)
-        .fold(T::zero(), |acc, p| {
+        let factor_exposures: Vec<T> = (0..n)
+            .map(|k| (0..n).fold(T::zero(), |acc, i| acc + evecs[i][k] * weights[i]))
+            .collect();
+        let factor_vars: Vec<T> = (0..n)
+            .map(|k| {
+                (evals[k] * factor_exposures[k] * factor_exposures[k]).max_val(T::from_f64(1e-16))
+            })
+            .collect();
+        let tot_var = factor_vars
+            .iter()
+            .fold(T::zero(), |acc, &v| acc + v)
+            .max_val(T::from_f64(1e-14));
+        let factor_variance_shares: Vec<T> = factor_vars.iter().map(|&v| v / tot_var).collect();
+        let entropy = factor_variance_shares.iter().fold(T::zero(), |acc, &p| {
             acc - p * p.max_val(T::from_f64(1e-14)).ln()
-        })
-        .exp();
+        });
+        let enb = entropy.exp();
 
-    Ok(FactorEigenRiskParityReport {
-        weights,
-        eigenvalues: evals,
-        factor_exposures,
-        factor_variance_shares,
-        effective_number_of_pca_bets: enb,
-        equal_weight_pca_enb: ew_enb,
-        portfolio_volatility: tot_var.sqrt(),
+        // Equal-weight portfolio PCA ENB for comparison
+        let ew = T::from_f64(1.0 / n as f64);
+        let ew_vars: Vec<T> = (0..n)
+            .map(|k| {
+                let exp_k = (0..n).fold(T::zero(), |acc, i| acc + evecs[i][k] * ew);
+                (evals[k] * exp_k * exp_k).max_val(T::from_f64(1e-16))
+            })
+            .collect();
+        let ew_tot = ew_vars
+            .iter()
+            .fold(T::zero(), |acc, &v| acc + v)
+            .max_val(T::from_f64(1e-14));
+        let ew_enb = ew_vars
+            .iter()
+            .map(|&v| v / ew_tot)
+            .fold(T::zero(), |acc, p| {
+                acc - p * p.max_val(T::from_f64(1e-14)).ln()
+            })
+            .exp();
+
+        Ok(FactorEigenRiskParityReport {
+            weights,
+            eigenvalues: evals,
+            factor_exposures,
+            factor_variance_shares,
+            effective_number_of_pca_bets: enb,
+            equal_weight_pca_enb: ew_enb,
+            portfolio_volatility: tot_var.sqrt(),
+        })
     })
 }
 

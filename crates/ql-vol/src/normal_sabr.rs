@@ -22,84 +22,7 @@ fn lift_x_jet<T: Real>(x: T, value: f64, slope: f64, curvature: f64) -> T {
     }
 }
 
-fn local_decay_series<T: Real>(x: T, coefficients: &[f64]) -> T {
-    let x0 = x.val();
-    let first_order = T::needs_second_order() || x.has_nonzero_derivative_lanes();
-    let (mut value, mut slope, mut curvature) = (0.0, 0.0, 0.0);
-    for &c in coefficients.iter().rev() {
-        if T::needs_second_order() {
-            curvature = curvature * x0 + 2.0 * slope;
-        }
-        if first_order {
-            slope = slope * x0 + value;
-        }
-        value = value * x0 + c;
-    }
-    lift_x_jet(x, value, slope, curvature)
-}
-
-const INTEGRATED_DECAY_SQUARE_SERIES: [f64; 37] = [
-    0.3333333333333333,
-    -0.25,
-    0.11666666666666667,
-    -0.041666666666666664,
-    0.012301587301587301,
-    -0.003125,
-    0.0006999559082892416,
-    -0.00014054232804232804,
-    2.5603254769921436e-05,
-    -4.2713844797178134e-06,
-    6.574572546794769e-07,
-    -9.394540644540644e-08,
-    1.2527583625467223e-08,
-    -1.5660435427300506e-09,
-    1.8424603970627936e-10,
-    -2.0472094573725967e-11,
-    2.1549737648205952e-12,
-    -2.1549819854558418e-13,
-    2.052367710260443e-14,
-    -1.865790606867772e-15,
-    1.622427388301662e-16,
-    -1.3520231459322325e-17,
-    1.0816186456847918e-18,
-    -8.320143924263804e-20,
-    6.163069757202541e-21,
-    -4.402192749313886e-22,
-    3.0359950221467433e-23,
-    -2.0239966889711374e-24,
-    1.3058043178975e-25,
-    -8.161276994460157e-27,
-    4.946228483794271e-28,
-    -2.909546167615238e-29,
-    1.662597810259402e-30,
-    -9.236654501978767e-32,
-    4.9927862174311293e-33,
-    -2.6277822197388337e-34,
-    1.347580625516899e-35,
-];
-
-// E(-x) = integral_0^1 exp(-x u) du, including both jets at zero.
-pub(crate) fn decay_ratio<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.5 {
-        local_decay_series(x, &HESTON_X_SERIES[0][..25])
-    } else {
-        -(-x).exp_m1() / x
-    }
-}
-pub(crate) fn decay_moment2<T: Real>(x: T) -> T {
-    if x.val().abs() <= 0.5 {
-        local_decay_series(x, &HESTON_X_SERIES[11][..25])
-    } else {
-        (T::one() + (-x).exp_m1() / x) / x
-    }
-}
-pub(crate) fn integrated_decay_square<T: Real>(x: T) -> T {
-    if x.val().abs() <= 1.0 {
-        local_decay_series(x, &INTEGRATED_DECAY_SQUARE_SERIES)
-    } else {
-        ((T::one() + (-x).exp_m1() * 2.0 / x - (-x * 2.0).exp_m1() / (x * 2.0)) / x) / x
-    }
-}
+pub(crate) use ql_math::ou_moments::{decay_moment2, decay_ratio, integrated_decay_square};
 
 // Hagan, Kumar, Lesniewski & Woodward (2002, Wilmott, Eq. A.67a) & Bartlett (2006, Wilmott,
 // "Hedging Under SABR Model") Normal (Bachelier) SABR Implied Volatility & Bartlett Minimum-Variance Delta Engine.
@@ -162,25 +85,31 @@ fn bartlett_vol_and_partials<T: Real>(
     )
 }
 
-pub fn evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks<T: Real>(
-    spec: &HaganBartlettNormalSabrGreeksSpec<T>,
-) -> HaganBartlettNormalSabrGreeksReport<T> {
-    let f = spec.forward_rate_f.max_val(T::from_f64(1e-3));
-    let k = spec.strike_rate_k.max_val(T::from_f64(1e-3));
-    let alpha = spec.sabr_alpha.max_val(T::from_f64(1e-4));
-    let beta = spec
-        .sabr_beta
-        .max_val(T::from_f64(0.01))
-        .min_val(T::from_f64(0.99));
-    let rho = spec
-        .sabr_rho
-        .max_val(T::from_f64(-0.95))
-        .min_val(T::from_f64(0.95));
-    let nu = spec.sabr_nu.max_val(T::from_f64(0.01));
-    let t = spec.option_expiry_t.max_val(T::from_f64(0.05));
-    let df = spec.ois_discount_factor_df.max_val(T::from_f64(0.05));
+fn bartlett_vol_and_partials_beta0<T: Real>(
+    f: T,
+    k: T,
+    alpha: T,
+    rho: T,
+    nu: T,
+    t: T,
+) -> (T, T, T) {
+    let diff = f - k;
+    let z = nu / alpha * diff;
+    let (zc, zc_z) = crate::sabr::normal_sabr_z_over_chi_slope(z, rho);
+    let term3 = (T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0;
+    let corr = T::one() + term3 * t;
+    (alpha * zc * corr, nu * zc_z * corr, (zc - zc_z * z) * corr)
+}
 
-    let (sig_n, dsig_df, dsig_dalpha) = bartlett_vol_and_partials(f, k, alpha, beta, rho, nu, t);
+fn bartlett_greeks_report_from_partials<T: Real>(
+    spec: &HaganBartlettNormalSabrGreeksSpec<T>,
+    pure_normal: bool,
+    (sig_n, dsig_df, dsig_dalpha): (T, T, T),
+) -> HaganBartlettNormalSabrGreeksReport<T> {
+    let f = spec.forward_rate_f;
+    let k = spec.strike_rate_k;
+    let t = spec.option_expiry_t;
+    let df = spec.ois_discount_factor_df;
     let sqrt_t = t.sqrt();
     let std_n = sig_n * sqrt_t;
     let d = (f - k) / std_n;
@@ -192,8 +121,14 @@ pub fn evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks<T: Real>(
     let vega_n = df * sqrt_t * pdf_d;
 
     let hagan_delta = flat_delta + vega_n * dsig_df;
-    // Bartlett (2006) minimum-variance delta adds the correlated alpha-projection (rho * nu / F^beta) * dsigma_N / dalpha:
-    let bartlett_corr = vega_n * (rho * nu / f.pow(beta)) * dsig_dalpha;
+    // Bartlett (2006) minimum-variance delta adds the correlated alpha-projection
+    // (rho * nu / F^beta) * dsigma_N / dalpha (reducing to rho * nu * dsigma_N / dalpha at beta = 0).
+    let alpha_scale = if pure_normal {
+        spec.sabr_rho * spec.sabr_nu
+    } else {
+        spec.sabr_rho * spec.sabr_nu / f.pow(spec.sabr_beta)
+    };
+    let bartlett_corr = vega_n * alpha_scale * dsig_dalpha;
     let bartlett_delta = hagan_delta + bartlett_corr;
 
     HaganBartlettNormalSabrGreeksReport {
@@ -205,6 +140,105 @@ pub fn evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks<T: Real>(
         bartlett_minimum_variance_delta: bartlett_delta,
         bachelier_normal_vega: vega_n,
     }
+}
+
+/// Checked, unclamped Hagan (2002) & Bartlett (2006) Normal SABR implied volatility
+/// and minimum-variance Greeks, rolling back any active AD tape on error.
+///
+/// Admits negative and zero forwards/strikes when `sabr_beta == 0` (without non-zero
+/// `sabr_beta` derivative lanes) and positive sub-unity forwards/strikes for any
+/// `sabr_beta` in `[0, 1]`.
+pub fn try_evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks<T: Real>(
+    spec: &HaganBartlettNormalSabrGreeksSpec<T>,
+) -> Result<HaganBartlettNormalSabrGreeksReport<T>, crate::VolError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let f = spec.forward_rate_f;
+        let k = spec.strike_rate_k;
+        let alpha = spec.sabr_alpha;
+        let beta = spec.sabr_beta;
+        let rho = spec.sabr_rho;
+        let nu = spec.sabr_nu;
+        let t = spec.option_expiry_t;
+        let df = spec.ois_discount_factor_df;
+
+        if ![f, k, alpha, beta, rho, nu, t, df]
+            .iter()
+            .all(Real::all_lanes_finite)
+        {
+            return Err(crate::VolError::InvalidInput);
+        }
+        if alpha.val() <= 0.0
+            || !(0.0..=1.0).contains(&beta.val())
+            || rho.val().abs() >= 1.0
+            || nu.val() < 0.0
+            || t.val() <= 0.0
+            || df.val() <= 0.0
+        {
+            return Err(crate::VolError::InvalidInput);
+        }
+
+        let pure_normal = beta.val() == 0.0 && !beta.has_nonzero_derivative_lanes();
+        if !pure_normal && (f.val() <= 0.0 || k.val() <= 0.0) {
+            return Err(crate::VolError::InvalidInput);
+        }
+
+        let partials = if pure_normal {
+            bartlett_vol_and_partials_beta0(f, k, alpha, rho, nu, t)
+        } else {
+            bartlett_vol_and_partials(f, k, alpha, beta, rho, nu, t)
+        };
+        if !partials.0.all_lanes_finite() || partials.0.val() <= 0.0 {
+            return Err(crate::VolError::InvalidInput);
+        }
+
+        let report = bartlett_greeks_report_from_partials(spec, pure_normal, partials);
+        if ![
+            report.hagan_normal_implied_volatility,
+            report.bachelier_call_option_price,
+            report.bachelier_flat_smile_delta,
+            report.classic_hagan_sabr_delta,
+            report.bartlett_vanna_volga_delta_correction,
+            report.bartlett_minimum_variance_delta,
+            report.bachelier_normal_vega,
+        ]
+        .iter()
+        .all(Real::all_lanes_finite)
+        {
+            return Err(crate::VolError::InvalidInput);
+        }
+        Ok(report)
+    })
+}
+
+pub fn evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks<T: Real>(
+    spec: &HaganBartlettNormalSabrGreeksSpec<T>,
+) -> HaganBartlettNormalSabrGreeksReport<T> {
+    let clamped = HaganBartlettNormalSabrGreeksSpec {
+        forward_rate_f: spec.forward_rate_f.max_val(T::from_f64(1e-3)),
+        strike_rate_k: spec.strike_rate_k.max_val(T::from_f64(1e-3)),
+        sabr_alpha: spec.sabr_alpha.max_val(T::from_f64(1e-4)),
+        sabr_beta: spec
+            .sabr_beta
+            .max_val(T::from_f64(0.01))
+            .min_val(T::from_f64(0.99)),
+        sabr_rho: spec
+            .sabr_rho
+            .max_val(T::from_f64(-0.95))
+            .min_val(T::from_f64(0.95)),
+        sabr_nu: spec.sabr_nu.max_val(T::from_f64(0.01)),
+        option_expiry_t: spec.option_expiry_t.max_val(T::from_f64(0.05)),
+        ois_discount_factor_df: spec.ois_discount_factor_df.max_val(T::from_f64(0.05)),
+    };
+    let partials = bartlett_vol_and_partials(
+        clamped.forward_rate_f,
+        clamped.strike_rate_k,
+        clamped.sabr_alpha,
+        clamped.sabr_beta,
+        clamped.sabr_rho,
+        clamped.sabr_nu,
+        clamped.option_expiry_t,
+    );
+    bartlett_greeks_report_from_partials(&clamped, false, partials)
 }
 // Gatheral (2006, The Volatility Surface, Ch. 3) & Carr-Wu (2016, J. Financial Economics,
 // "Analyzing Volatility Risk and Risk Premium in Option Contracts") Near-Expiry Proportional

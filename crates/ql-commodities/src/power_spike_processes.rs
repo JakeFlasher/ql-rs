@@ -8,12 +8,6 @@ use crate::CommodityError;
 use ql_math::ou_moments::{decay_moment2, decay_ratio, log_ratio};
 use ql_math::quadrature::gauss_legendre;
 
-/// Smooth evaluation of `(1 - exp(-x)) / x` for all finite `x`, avoiding `0/0` near zero.
-#[inline]
-pub(crate) fn decay_ratio_f64(x: f64) -> f64 {
-    decay_ratio(x)
-}
-
 /// Deterministic SplitMix64 uniform generator in `(0, 1)` (strictly open interval).
 #[inline]
 pub(crate) fn next_u64_splitmix(state: &mut u64) -> u64 {
@@ -186,7 +180,7 @@ impl ExtendedOuParams {
         if dt <= 0.0 {
             return 0.0;
         }
-        self.sigma * self.sigma * dt * decay_ratio_f64(2.0 * self.kappa * dt)
+        self.sigma * self.sigma * dt * decay_ratio(2.0 * self.kappa * dt)
     }
 
     #[inline]
@@ -202,13 +196,11 @@ impl ExtendedOuParams {
         let ex = (-k).exp();
         let base = u0 * ex;
         let forcing = match self.discretization {
-            ExtendedOuDiscretization::MidPoint => {
-                self.level_at(t0 + 0.5 * dt) * k * decay_ratio_f64(k)
-            }
+            ExtendedOuDiscretization::MidPoint => self.level_at(t0 + 0.5 * dt) * k * decay_ratio(k),
             ExtendedOuDiscretization::Trapezoidal => {
                 let bu = self.level_at(t0);
                 let bt = self.level_at(t0 + dt);
-                bu * k * decay_ratio_f64(k) + (bt - bu) * k * decay_moment2(k)
+                bu * k * decay_ratio(k) + (bt - bu) * k * decay_moment2(k)
             }
             ExtendedOuDiscretization::GaussLobatto => {
                 let rule = gauss_legendre(16);
@@ -364,7 +356,7 @@ impl ExtOuWithJumpsParams {
         }
         let q = u / (self.eta - u);
         let bt = self.beta * t;
-        let d = decay_ratio_f64(bt);
+        let d = decay_ratio(bt);
         let z = bt * q * d;
         Ok(self.jump_intensity * t * q * d * log_ratio(z))
     }
@@ -432,11 +424,11 @@ impl ExtOuWithJumpsParams {
         let k1 = shape_f_t
             + ou.expectation(0.0, self.x0, t)
             + (-self.beta * t).exp() * self.y0
-            + self.jump_intensity * t * inv_eta * decay_ratio_f64(self.beta * t);
+            + self.jump_intensity * t * inv_eta * decay_ratio(self.beta * t);
         let k2 = ou.variance(t)
-            + 2.0 * self.jump_intensity * t * inv_eta2 * decay_ratio_f64(2.0 * self.beta * t);
-        let k3 = 6.0 * self.jump_intensity * t * inv_eta3 * decay_ratio_f64(3.0 * self.beta * t);
-        let k4 = 24.0 * self.jump_intensity * t * inv_eta4 * decay_ratio_f64(4.0 * self.beta * t);
+            + 2.0 * self.jump_intensity * t * inv_eta2 * decay_ratio(2.0 * self.beta * t);
+        let k3 = 6.0 * self.jump_intensity * t * inv_eta3 * decay_ratio(3.0 * self.beta * t);
+        let k4 = 24.0 * self.jump_intensity * t * inv_eta4 * decay_ratio(4.0 * self.beta * t);
 
         let std_dev = k2.max(0.0).sqrt();
         let (skewness, excess_kurtosis) = if std_dev > 0.0 {
@@ -481,7 +473,7 @@ impl ExtOuWithJumpsParams {
             // where Re(1 + z) = (eta^2 + omega^2 * exp(-beta*t)) / (eta^2 + omega^2) > 0 strictly.
             let denom = self.eta * self.eta + omega * omega;
             let bt = self.beta * t;
-            let d = decay_ratio_f64(bt);
+            let d = decay_ratio(bt);
             if bt <= 1e-6 {
                 // Smooth small-(beta*t) expansion: (1/beta)*ln(1 + bt * w) where w = i*omega*d/(eta - i*omega)
                 let w_re = -omega * omega * d / denom;
@@ -666,7 +658,7 @@ impl KlugeExtOuParams {
             * self.power.sigma
             * self.gas.sigma
             * dt
-            * decay_ratio_f64((self.power.alpha + self.gas.kappa) * dt)
+            * decay_ratio((self.power.alpha + self.gas.kappa) * dt)
     }
 
     /// Exact discrete-step correlation between `X_{t+dt}` and `U_{t+dt}` for arbitrary `dt >= 0`.
@@ -675,9 +667,9 @@ impl KlugeExtOuParams {
         if dt <= 0.0 || self.power.sigma == 0.0 || self.gas.sigma == 0.0 {
             return self.rho;
         }
-        let d_sum = decay_ratio_f64((self.power.alpha + self.gas.kappa) * dt);
-        let d_x = decay_ratio_f64(2.0 * self.power.alpha * dt);
-        let d_u = decay_ratio_f64(2.0 * self.gas.kappa * dt);
+        let d_sum = decay_ratio((self.power.alpha + self.gas.kappa) * dt);
+        let d_x = decay_ratio(2.0 * self.power.alpha * dt);
+        let d_u = decay_ratio(2.0 * self.gas.kappa * dt);
         let denom = (d_x * d_u).sqrt();
         if denom <= 0.0 {
             self.rho
@@ -930,7 +922,7 @@ impl GemanRoncoroniParams {
             return 0.0;
         }
         let sig = self.diffusion(t0);
-        sig * (dt * decay_ratio_f64(2.0 * self.theta1 * dt)).sqrt()
+        sig * (dt * decay_ratio(2.0 * self.theta1 * dt)).sqrt()
     }
 
     /// Seasonal spike arrival intensity `lambda(t) in [0, theta2]`.

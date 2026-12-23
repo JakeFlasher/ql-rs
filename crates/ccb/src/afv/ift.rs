@@ -339,11 +339,12 @@ impl<'a, const N: usize> Model<'a, N> {
             .credit_recovery
             .unwrap_or(spec.default_terms.recovery_rate);
         let r = bounded(self.seed(base, 4), 0.0, 1.0);
-        if spec.credit_support.secured || spec.credit_support.guarantor.is_some() {
-            r * 0.75 + 0.25
-        } else {
-            r
-        }
+        crate::resolve::effective_recovery_rate_jet(
+            r,
+            spec.credit_support.secured || spec.credit_support.guarantor.is_some(),
+            spec.credit_support.recovery_rate,
+        )
+        .0
     }
     fn diluted(&self, ratio: Jet<N>) -> Jet<N> {
         use crate::contract::DilutionMode;

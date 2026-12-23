@@ -22,6 +22,7 @@ pub enum DayCounter {
     Act366,
     /// Actual/366 including the last day (`(d2 - d1 + 1) / 366`).
     Act366IncludeLast,
+    /// Actual/365L (ISDA 2006 §4.16(i) / ICMA `(d1, d2]`): divisor is `366` iff `d1 < Feb 29 <= d2`.
     Act365Leap,
     ActActIsda,
     ActActIcma {
@@ -487,8 +488,8 @@ fn act365_l(a: Date, b: Date) -> f64 {
     while y <= yb {
         if Date::is_leap_year(y)
             && let Ok(feb29) = Date::from_ymd(y, 2, 29)
-            && feb29 >= a
-            && feb29 < b
+            && feb29 > a
+            && feb29 <= b
         {
             return days / 366.0;
         }

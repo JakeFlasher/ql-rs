@@ -3108,18 +3108,41 @@ pub fn price_w15_limit_vwap_with_diagnostics(
         None => 0.0,
     };
     let jump_intensity = market_seed(intensity, JumpRiskParameter::JumpIntensity);
-    let recovery = scalar_seed(
+    let base_recovery = problem
+        .market
+        .credit_recovery
+        .unwrap_or(problem.contract.spec.spec.default_terms.recovery_rate);
+    if !base_recovery.is_finite() || !(0.0..=1.0).contains(&base_recovery) {
+        return Err(invalid("invalid W15 pricing coefficients"));
+    }
+    let base_recovery_jet = scalar_seed(base_recovery, request.parameters, |p| {
+        matches!(
+            p,
+            CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Market(
+                JumpRiskParameter::Recovery
+            ))
+        )
+    });
+    let (effective_recovery, recovery_kink) = crate::resolve::effective_recovery_rate_jet(
+        base_recovery_jet,
+        problem.contract.spec.spec.credit_support.secured
+            || problem
+                .contract
+                .spec
+                .spec
+                .credit_support
+                .guarantor
+                .is_some(),
         problem.contract.spec.spec.credit_support.recovery_rate,
-        request.parameters,
-        |p| {
-            matches!(
-                p,
-                CbVwapRollingResetRiskParameter::Rolling(CbRollingDeliveryRiskParameter::Market(
-                    JumpRiskParameter::Recovery
-                ))
-            )
-        },
-    ) * principal;
+    );
+    if recovery_kink {
+        for lane in 0..grid.active_lanes {
+            if base_recovery_jet.d[lane] != 0.0 {
+                diag.clamp_kinks[lane] = true;
+            }
+        }
+    }
+    let recovery = effective_recovery * principal;
     if [sigma, rate, borrow, hazard, oas, jump_intensity, recovery]
         .iter()
         .any(|x| !jet_finite(*x))

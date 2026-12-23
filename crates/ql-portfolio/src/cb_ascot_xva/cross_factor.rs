@@ -1509,7 +1509,6 @@ impl ConvertibleCompressionHedgeReport {
     }
 }
 
-#[allow(clippy::collapsible_if)]
 pub fn prepare_convertible_compression_and_hedge_grid<'a, const F: usize>(
     scenes: &'a [ConvertibleCompressionHedgeScenario<'a, F>],
     request: &ConvertibleCompressionHedgeRequest<'_>,
@@ -1695,15 +1694,15 @@ pub fn prepare_convertible_compression_and_hedge_grid<'a, const F: usize>(
                 "nonlinear grid gamma constraints require explicit candidate curvature",
             ));
         }
-        if let ConvertibleStressLimitMetric::PostedIm { time } = l.metric {
-            if selected.iter().any(|s| {
+        if let ConvertibleStressLimitMetric::PostedIm { time } = l.metric
+            && selected.iter().any(|s| {
                 !s.owner.config.horizon_times[..s.owner.config.exposure_horizon_count]
                     .contains(&time)
-            }) {
-                return Err(netting_input(
-                    "IM limit requires explicit native observation",
-                ));
-            }
+            })
+        {
+            return Err(netting_input(
+                "IM limit requires explicit native observation",
+            ));
         }
     }
     Ok(PreparedConvertibleCompressionHedgeGrid {

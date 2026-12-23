@@ -98,92 +98,96 @@ pub fn solve_bouchaud_webster_square_root_and_propagator_execution<T: Real>(
 pub fn try_solve_bouchaud_webster_execution_v16<T: Real>(
     s: &BouchaudWebsterPropagatorImpactSpec<T>,
 ) -> Result<BouchaudWebsterPropagatorImpactReport<T>, &'static str> {
-    let inputs = [
-        s.metaorder_size_q,
-        s.daily_volume_vd,
-        s.daily_volatility_sigma,
-        s.y_prefactor,
-        s.propagator_exponent_beta,
-        s.propagator_scale_g0,
-        s.regularization_tau0,
-        s.temporary_impact_eta,
-        s.risk_aversion_lambda,
-        s.horizon,
-    ];
-    if inputs.iter().any(|x| !x.all_lanes_finite())
-        || s.num_slices < 2
-        || s.metaorder_size_q.val() < 0.0
-        || s.daily_volume_vd.val() <= 0.0
-        || s.horizon.val() <= 0.0
-        || s.regularization_tau0.val() <= 0.0
-        || !(0.0..1.0).contains(&s.propagator_exponent_beta.val())
-        || [
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let inputs = [
+            s.metaorder_size_q,
+            s.daily_volume_vd,
             s.daily_volatility_sigma,
             s.y_prefactor,
+            s.propagator_exponent_beta,
             s.propagator_scale_g0,
+            s.regularization_tau0,
             s.temporary_impact_eta,
             s.risk_aversion_lambda,
+            s.horizon,
+        ];
+        if inputs.iter().any(|x| !x.all_lanes_finite())
+            || s.num_slices < 2
+            || s.metaorder_size_q.val() < 0.0
+            || s.daily_volume_vd.val() <= 0.0
+            || s.horizon.val() <= 0.0
+            || s.regularization_tau0.val() <= 0.0
+            || !(0.0..1.0).contains(&s.propagator_exponent_beta.val())
+            || [
+                s.daily_volatility_sigma,
+                s.y_prefactor,
+                s.propagator_scale_g0,
+                s.temporary_impact_eta,
+                s.risk_aversion_lambda,
+            ]
+            .iter()
+            .any(|x| x.val() < 0.0)
+        {
+            return Err("invalid propagator input");
+        }
+        let n = s.num_slices;
+        let dt = s.horizon / n as f64;
+        let rows: Vec<Vec<T>> = (0..n)
+            .map(|i| {
+                (0..n)
+                    .map(|j| {
+                        s.propagator_scale_g0
+                            * (T::from_f64(i.abs_diff(j) as f64) * dt + s.regularization_tau0)
+                                .pow(-s.propagator_exponent_beta)
+                            + if i == j {
+                                s.temporary_impact_eta * 2.0
+                            } else {
+                                T::zero()
+                            }
+                            + s.risk_aversion_lambda
+                                * dt
+                                * ((i.min(j) + 1).min(n - i.max(j)) as f64)
+                    })
+                    .collect()
+            })
+            .collect();
+        let q = crate::allocation::checked_dense_solve(&rows, &vec![T::one(); n])?;
+        let sum = q.iter().copied().fold(T::zero(), |a, b| a + b);
+        if !sum.all_lanes_finite() || sum.val() <= 0.0 {
+            return Err("invalid propagator normalization");
+        }
+        let mut report = solve_bouchaud_webster_square_root_and_propagator_execution(s);
+        if report
+            .optimal_u_shaped_trades
+            .iter()
+            .zip(&q)
+            .any(|(actual, raw)| {
+                actual.val().to_bits() != (*raw * (s.metaorder_size_q / sum)).val().to_bits()
+            })
+        {
+            return Err("propagator optimum required a numerical TWAP fallback");
+        }
+
+        report.optimal_propagator_cost *= T::from_f64(0.5);
+        report.twap_propagator_cost *= T::from_f64(0.5);
+        report.propagator_cost_savings_vs_twap *= T::from_f64(0.5);
+        if [
+            report.square_root_peak_impact,
+            report.twap_average_execution_impact,
+            report.post_trade_impact_at_2t,
+            report.post_trade_decay_ratio_at_2t,
+            report.optimal_propagator_cost,
+            report.twap_propagator_cost,
+            report.propagator_cost_savings_vs_twap,
         ]
         .iter()
-        .any(|x| x.val() < 0.0)
-    {
-        return Err("invalid propagator input");
-    }
-    let n = s.num_slices;
-    let dt = s.horizon / n as f64;
-    let rows: Vec<Vec<T>> = (0..n)
-        .map(|i| {
-            (0..n)
-                .map(|j| {
-                    s.propagator_scale_g0
-                        * (T::from_f64(i.abs_diff(j) as f64) * dt + s.regularization_tau0)
-                            .pow(-s.propagator_exponent_beta)
-                        + if i == j {
-                            s.temporary_impact_eta * 2.0
-                        } else {
-                            T::zero()
-                        }
-                        + s.risk_aversion_lambda * dt * ((i.min(j) + 1).min(n - i.max(j)) as f64)
-                })
-                .collect()
-        })
-        .collect();
-    let q = crate::allocation::checked_dense_solve(&rows, &vec![T::one(); n])?;
-    let sum = q.iter().copied().fold(T::zero(), |a, b| a + b);
-    if !sum.all_lanes_finite() || sum.val() <= 0.0 {
-        return Err("invalid propagator normalization");
-    }
-    let mut report = solve_bouchaud_webster_square_root_and_propagator_execution(s);
-    if report
-        .optimal_u_shaped_trades
-        .iter()
-        .zip(&q)
-        .any(|(actual, raw)| {
-            actual.val().to_bits() != (*raw * (s.metaorder_size_q / sum)).val().to_bits()
-        })
-    {
-        return Err("propagator optimum required a numerical TWAP fallback");
-    }
-
-    report.optimal_propagator_cost *= T::from_f64(0.5);
-    report.twap_propagator_cost *= T::from_f64(0.5);
-    report.propagator_cost_savings_vs_twap *= T::from_f64(0.5);
-    if [
-        report.square_root_peak_impact,
-        report.twap_average_execution_impact,
-        report.post_trade_impact_at_2t,
-        report.post_trade_decay_ratio_at_2t,
-        report.optimal_propagator_cost,
-        report.twap_propagator_cost,
-        report.propagator_cost_savings_vs_twap,
-    ]
-    .iter()
-    .chain(&report.optimal_u_shaped_trades)
-    .any(|x| !x.all_lanes_finite())
-    {
-        return Err("non-finite propagator output");
-    }
-    Ok(report)
+        .chain(&report.optimal_u_shaped_trades)
+        .any(|x| !x.all_lanes_finite())
+        {
+            return Err("non-finite propagator output");
+        }
+        Ok(report)
+    })
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -1827,18 +1831,20 @@ pub fn evaluate_obizhaeva_wang_transient_impact<S: Real>(
 pub fn try_evaluate_obizhaeva_wang_transient_impact_v16<S: Real>(
     spec: &ObizhaevaWangTransientImpactSpec<S>,
 ) -> Result<ObizhaevaWangTransientImpactMetrics<S>, &'static str> {
-    spec.validate()?;
-    let out = evaluate_obizhaeva_wang_transient_impact(spec);
-    if [
-        out.execution_cost,
-        out.temporary_impact,
-        out.permanent_impact_cost,
-        out.optimal_rate,
-    ]
-    .iter()
-    .any(|x| !x.all_lanes_finite())
-    {
-        return Err("non-finite transient impact output");
-    }
-    Ok(out)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        spec.validate()?;
+        let out = evaluate_obizhaeva_wang_transient_impact(spec);
+        if [
+            out.execution_cost,
+            out.temporary_impact,
+            out.permanent_impact_cost,
+            out.optimal_rate,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
+        {
+            return Err("non-finite transient impact output");
+        }
+        Ok(out)
+    })
 }

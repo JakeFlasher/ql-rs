@@ -653,7 +653,10 @@ fn safe_w15_contract() -> ResolvedConvertibleBond {
         }],
         make_whole: None,
         corporate_actions: vec![],
-        default_terms: DefaultTerms::default(),
+        default_terms: DefaultTerms {
+            recovery_rate: 0.0,
+            ..Default::default()
+        },
         maturity_redemption_pct: 100.0,
         final_coupon_included_in_redemption: false,
     };

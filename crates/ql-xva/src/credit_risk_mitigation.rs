@@ -145,118 +145,120 @@ fn maturity_adjustment<T: Real>(
 pub fn try_evaluate_credit_risk_mitigation<T: Real>(
     s: &CreditRiskMitigationSpec<T>,
 ) -> Result<CreditRiskMitigationReport<T>, CreditRiskMitigationError> {
-    amount(s.exposure_amount, "exposure_amount")?;
-    amount(s.exposure_risk_weight, "exposure_risk_weight")?;
-    amount(s.collateral_amount, "collateral_amount")?;
-    amount(s.collateral_risk_weight, "collateral_risk_weight")?;
-    amount(s.guarantee_amount, "guarantee_amount")?;
-    amount(s.guarantor_risk_weight, "guarantor_risk_weight")?;
-    amount(s.simple_risk_weight_floor, "simple_risk_weight_floor")?;
-    amount(s.capital_ratio, "capital_ratio")?;
-    for (value, name) in [
-        (s.exposure_haircut, "exposure_haircut"),
-        (s.protection_haircut, "protection_haircut"),
-        (s.currency_mismatch_haircut, "currency_mismatch_haircut"),
-    ] {
-        haircut(value, name)?;
-    }
-    // Validate maturity domains before applying method-specific mismatch rules
-    // so malformed inputs produce the same typed error for every method.
-    if s.exposure_maturity_years.val() <= 0.0
-        || s.protection_maturity_years.val() < 0.0
-        || s.original_protection_maturity_years.val() < 0.0
-    {
-        return Err(CreditRiskMitigationError::InvalidMaturity);
-    }
-    if matches!(s.method, CrmMethod::SimpleCollateral)
-        && s.protection_maturity_years.val() < s.exposure_maturity_years.val()
-    {
-        return Err(CreditRiskMitigationError::SimpleMaturityMismatch);
-    }
-    let protection = match s.method {
-        CrmMethod::SimpleCollateral | CrmMethod::ComprehensiveCollateral => s.collateral_amount,
-        CrmMethod::Guarantee => s.guarantee_amount,
-    };
-    if protection.val() <= 0.0 && s.exposure_amount.val() > 0.0 {
-        return Err(CreditRiskMitigationError::MissingProtection);
-    }
-    let adjustment = maturity_adjustment(s)?;
-    let (post_crm, protected, unsecured, protected_rw) = match s.method {
-        CrmMethod::SimpleCollateral => {
-            let collateralised = s.exposure_amount.min_val(s.collateral_amount);
-            let floor = if s.allow_zero_simple_floor {
-                T::zero()
-            } else {
-                s.simple_risk_weight_floor
-            };
-            (
-                s.exposure_amount,
-                collateralised,
-                s.exposure_amount - collateralised,
-                s.collateral_risk_weight.max_val(floor),
-            )
+    ql_ad::TapeScope::rollback_on_err(|| {
+        amount(s.exposure_amount, "exposure_amount")?;
+        amount(s.exposure_risk_weight, "exposure_risk_weight")?;
+        amount(s.collateral_amount, "collateral_amount")?;
+        amount(s.collateral_risk_weight, "collateral_risk_weight")?;
+        amount(s.guarantee_amount, "guarantee_amount")?;
+        amount(s.guarantor_risk_weight, "guarantor_risk_weight")?;
+        amount(s.simple_risk_weight_floor, "simple_risk_weight_floor")?;
+        amount(s.capital_ratio, "capital_ratio")?;
+        for (value, name) in [
+            (s.exposure_haircut, "exposure_haircut"),
+            (s.protection_haircut, "protection_haircut"),
+            (s.currency_mismatch_haircut, "currency_mismatch_haircut"),
+        ] {
+            haircut(value, name)?;
         }
-        CrmMethod::ComprehensiveCollateral => {
-            let adjusted_exposure = s.exposure_amount * (T::one() + s.exposure_haircut);
-            let adjusted_collateral = s.collateral_amount
-                * adjustment
-                * (T::one() - s.protection_haircut - s.currency_mismatch_haircut)
-                    .max_val(T::zero());
-            let post = (adjusted_exposure - adjusted_collateral).max_val(T::zero());
-            (
-                post,
-                (s.exposure_amount - post).max_val(T::zero()),
-                post,
-                s.exposure_risk_weight,
-            )
+        // Validate maturity domains before applying method-specific mismatch rules
+        // so malformed inputs produce the same typed error for every method.
+        if s.exposure_maturity_years.val() <= 0.0
+            || s.protection_maturity_years.val() < 0.0
+            || s.original_protection_maturity_years.val() < 0.0
+        {
+            return Err(CreditRiskMitigationError::InvalidMaturity);
         }
-        CrmMethod::Guarantee => {
-            let adjusted = s.guarantee_amount
-                * adjustment
-                * (T::one() - s.protection_haircut - s.currency_mismatch_haircut)
-                    .max_val(T::zero());
-            let covered = s.exposure_amount.min_val(adjusted);
-            (
-                s.exposure_amount,
-                covered,
-                s.exposure_amount - covered,
-                s.guarantor_risk_weight,
-            )
+        if matches!(s.method, CrmMethod::SimpleCollateral)
+            && s.protection_maturity_years.val() < s.exposure_maturity_years.val()
+        {
+            return Err(CreditRiskMitigationError::SimpleMaturityMismatch);
         }
-    };
-    let rwa = match s.method {
-        CrmMethod::SimpleCollateral => {
-            protected * protected_rw + unsecured * s.exposure_risk_weight
+        let protection = match s.method {
+            CrmMethod::SimpleCollateral | CrmMethod::ComprehensiveCollateral => s.collateral_amount,
+            CrmMethod::Guarantee => s.guarantee_amount,
+        };
+        if protection.val() <= 0.0 && s.exposure_amount.val() > 0.0 {
+            return Err(CreditRiskMitigationError::MissingProtection);
         }
-        CrmMethod::ComprehensiveCollateral => post_crm * s.exposure_risk_weight,
-        CrmMethod::Guarantee => protected * protected_rw + unsecured * s.exposure_risk_weight,
-    };
-    let report = CreditRiskMitigationReport {
-        unadjusted_exposure: s.exposure_amount,
-        post_crm_exposure: post_crm,
-        protected_amount: protected,
-        unsecured_amount: unsecured,
-        maturity_adjustment: adjustment,
-        protected_risk_weight: protected_rw,
-        risk_weighted_assets: rwa,
-        capital_requirement: rwa * s.capital_ratio,
-    };
-    if [
-        report.unadjusted_exposure,
-        report.post_crm_exposure,
-        report.protected_amount,
-        report.unsecured_amount,
-        report.maturity_adjustment,
-        report.protected_risk_weight,
-        report.risk_weighted_assets,
-        report.capital_requirement,
-    ]
-    .iter()
-    .any(|value| !value.all_lanes_finite())
-    {
-        return Err(CreditRiskMitigationError::NonFiniteResult);
-    }
-    Ok(report)
+        let adjustment = maturity_adjustment(s)?;
+        let (post_crm, protected, unsecured, protected_rw) = match s.method {
+            CrmMethod::SimpleCollateral => {
+                let collateralised = s.exposure_amount.min_val(s.collateral_amount);
+                let floor = if s.allow_zero_simple_floor {
+                    T::zero()
+                } else {
+                    s.simple_risk_weight_floor
+                };
+                (
+                    s.exposure_amount,
+                    collateralised,
+                    s.exposure_amount - collateralised,
+                    s.collateral_risk_weight.max_val(floor),
+                )
+            }
+            CrmMethod::ComprehensiveCollateral => {
+                let adjusted_exposure = s.exposure_amount * (T::one() + s.exposure_haircut);
+                let adjusted_collateral = s.collateral_amount
+                    * adjustment
+                    * (T::one() - s.protection_haircut - s.currency_mismatch_haircut)
+                        .max_val(T::zero());
+                let post = (adjusted_exposure - adjusted_collateral).max_val(T::zero());
+                (
+                    post,
+                    (s.exposure_amount - post).max_val(T::zero()),
+                    post,
+                    s.exposure_risk_weight,
+                )
+            }
+            CrmMethod::Guarantee => {
+                let adjusted = s.guarantee_amount
+                    * adjustment
+                    * (T::one() - s.protection_haircut - s.currency_mismatch_haircut)
+                        .max_val(T::zero());
+                let covered = s.exposure_amount.min_val(adjusted);
+                (
+                    s.exposure_amount,
+                    covered,
+                    s.exposure_amount - covered,
+                    s.guarantor_risk_weight,
+                )
+            }
+        };
+        let rwa = match s.method {
+            CrmMethod::SimpleCollateral => {
+                protected * protected_rw + unsecured * s.exposure_risk_weight
+            }
+            CrmMethod::ComprehensiveCollateral => post_crm * s.exposure_risk_weight,
+            CrmMethod::Guarantee => protected * protected_rw + unsecured * s.exposure_risk_weight,
+        };
+        let report = CreditRiskMitigationReport {
+            unadjusted_exposure: s.exposure_amount,
+            post_crm_exposure: post_crm,
+            protected_amount: protected,
+            unsecured_amount: unsecured,
+            maturity_adjustment: adjustment,
+            protected_risk_weight: protected_rw,
+            risk_weighted_assets: rwa,
+            capital_requirement: rwa * s.capital_ratio,
+        };
+        if [
+            report.unadjusted_exposure,
+            report.post_crm_exposure,
+            report.protected_amount,
+            report.unsecured_amount,
+            report.maturity_adjustment,
+            report.protected_risk_weight,
+            report.risk_weighted_assets,
+            report.capital_requirement,
+        ]
+        .iter()
+        .any(|value| !value.all_lanes_finite())
+        {
+            return Err(CreditRiskMitigationError::NonFiniteResult);
+        }
+        Ok(report)
+    })
 }
 
 pub fn evaluate_credit_risk_mitigation<T: Real>(

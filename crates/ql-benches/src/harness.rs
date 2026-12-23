@@ -138,7 +138,8 @@ where
     B: FnMut() -> f64,
     S: FnMut() -> f64,
 {
-    let (warmup_iters, samples) = configured_counts(0, 1);
+    let default_samples = scale.clamp(1, 5);
+    let (warmup_iters, samples) = configured_counts(1, default_samples);
     run_comparison(
         id,
         description,

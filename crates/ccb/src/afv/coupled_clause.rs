@@ -444,14 +444,7 @@ fn coupled_clause_core(
     let cc = counter(call_rule, mc);
     let cp = counter(put_rule, mp);
     let initial = if cp > 0 { mc + cp } else { cc };
-    let raw_recovery = market
-        .credit_recovery
-        .unwrap_or(spec.default_terms.recovery_rate);
-    let recovery = if spec.credit_support.secured || spec.credit_support.guarantor.is_some() {
-        0.25 + 0.75 * raw_recovery
-    } else {
-        raw_recovery
-    };
+    let recovery = contract.effective_recovery_rate(market);
     let mut lower = vec![0.0; m];
     let mut diagonal = vec![0.0; m];
     let mut upper = vec![0.0; m];

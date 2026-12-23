@@ -1,7 +1,11 @@
-//! Extended R8–R10 statistical timing and hard numerical-parity benchmark suites.
+//! Extended statistical timing and hard numerical-parity benchmark suites covering
+//! multi-curve SOFR quote-Hessian IFT, Markov-functional / Andreasen–Huge / Dodgson–Kainth
+//! inflation, cross-asset CAM AMC exposure cubes, Savine DSL lowering, and multi-curve
+//! portfolio DAG incremental risk.
 //!
-//! These 5 suites live outside the frozen 210-suite release catalog registry and are
-//! exposed via [`extended_parity_suite_registry`] and [`run_extended_parity_suites`].
+//! Exposed with the full extended parity catalog via [`extended_parity_suite_registry`]
+//! and [`run_extended_parity_suites`], separate from the frozen 210-suite
+//! [`crate::benchmark_suite_registry`].
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -2690,8 +2694,15 @@ use super::wave_r11_orea_and_structured_parity::{
     benchmark_multileg_bermudan_lgm_convolution_vs_fd,
     benchmark_rpa_analytic_jamshidian_vs_hybrid_mc,
 };
+use super::wave_r14_simd_sota_parity::{
+    benchmark_cg_xva_simd_checkpoint_ift_parity,
+    benchmark_fhs_ccp_margin_and_absde_simm_mva_parity,
+    benchmark_hawkes_sv_cheyette_spike_hike_and_factor_levy_parity,
+    benchmark_rbergomi_sigvol_bass_and_spx_vix_mot_parity,
+    benchmark_simd_lsmc_mlmc_sig_hedging_and_queue_lob_parity,
+};
 
-static EXTENDED_PARITY_SUITES: [fn(usize) -> ComparisonRow; 20] = [
+static EXTENDED_PARITY_SUITES: [fn(usize) -> ComparisonRow; 25] = [
     benchmark_multicurve_sofr_future_quote_hessian_ift,
     benchmark_markov_functional_andreasen_huge_dk_inflation,
     benchmark_cross_asset_cam_amc_exposure_cube,
@@ -2712,15 +2723,20 @@ static EXTENDED_PARITY_SUITES: [fn(usize) -> ComparisonRow; 20] = [
     benchmark_option_stripper_apo_surface_and_basis_curve_parity,
     benchmark_mtm_reset_xccy_kiko_and_vol_weight_parity,
     benchmark_lgm_callable_ko_swap_digital_and_worstof_fva_parity,
+    benchmark_cg_xva_simd_checkpoint_ift_parity,
+    benchmark_fhs_ccp_margin_and_absde_simm_mva_parity,
+    benchmark_rbergomi_sigvol_bass_and_spx_vix_mot_parity,
+    benchmark_hawkes_sv_cheyette_spike_hike_and_factor_levy_parity,
+    benchmark_simd_lsmc_mlmc_sig_hedging_and_queue_lob_parity,
 ];
 
-/// Extended R8–R13 statistical timing and hard numerical-parity benchmark registry.
+/// Extended statistical timing and hard numerical-parity benchmark registry.
 /// Intentionally separate from the frozen 210-suite [`crate::benchmark_suite_registry`].
 pub fn extended_parity_suite_registry() -> &'static [fn(usize) -> ComparisonRow] {
     &EXTENDED_PARITY_SUITES
 }
 
-/// Run all 20 extended R8–R13 timing & hard numerical-parity suites at `scale`.
+/// Run all 25 extended timing and hard numerical-parity suites at `scale`.
 pub fn run_extended_parity_suites(scale: usize) -> Vec<ComparisonRow> {
     EXTENDED_PARITY_SUITES.iter().map(|f| f(scale)).collect()
 }

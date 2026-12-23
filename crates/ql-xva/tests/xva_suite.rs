@@ -3761,3 +3761,1247 @@ fn saccr_inconsistent_entity_metadata_and_xva_tape_rollback() {
     );
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
 }
+
+#[test]
+fn gregory_netting_set_fva_sign_euler_homogeneity_and_ad() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_xva::{GregoryNettingSetAllocationSpec, allocate_gregory_netting_set_xva};
+
+    // (a) Pure negative-MtM liability yields a negative FVA (funding benefit)
+    // and exact antisymmetry against an equal positive-MtM asset.
+    let liab_spec = GregoryNettingSetAllocationSpec {
+        trade_weights: vec![1.0],
+        trade_expected_mtms: vec![-100.0],
+        trade_exposure_vols: vec![15.0],
+        correlation_matrix: vec![vec![1.0]],
+        collateral_fraction: 0.2,
+        horizon: 4.0,
+        num_steps: 8,
+        risk_free_rate: 0.03,
+        cpty_hazard_rate: 0.0,
+        cpty_lgd: 0.6,
+        own_hazard_rate: 0.0,
+        own_lgd: 0.6,
+        funding_spread: 0.015,
+        colva_spread: 0.0,
+    };
+    let liab = allocate_gregory_netting_set_xva(&liab_spec);
+    assert!(
+        liab.netted_total_xva < 0.0 && liab.euler_allocated_fva[0] < 0.0,
+        "pure liability must produce negative FVA (funding benefit), got {:?}",
+        liab
+    );
+    // Exact analytical FVA = sum_k wf_k * (epe_k - ene_k) = sum_k wf_k * m_k.
+    let mut analytical_liab_fva = 0.0;
+    let a = 1.0 - liab_spec.collateral_fraction;
+    for k in 1..=liab_spec.num_steps {
+        let t = liab_spec.horizon * k as f64 / liab_spec.num_steps as f64;
+        let sk = (t * (1.0 - 0.5 * t / liab_spec.horizon)).sqrt();
+        let wt = (liab_spec.horizon / liab_spec.num_steps as f64)
+            * (-liab_spec.risk_free_rate * t).exp();
+        let wf = wt * liab_spec.funding_spread;
+        analytical_liab_fva += wf * (a * -100.0 * sk);
+    }
+    assert!((liab.netted_total_xva - analytical_liab_fva).abs() < 1e-12);
+    assert!((liab.euler_allocated_fva[0] - analytical_liab_fva).abs() < 1e-12);
+    assert!((liab.standalone_total_xva - liab.netted_total_xva).abs() < 1e-12);
+    assert!(
+        (liab.netting_factor - 1.0).abs() < 1e-12,
+        "negative standalone XVA must not clamp denominator to +1e-12: got {}",
+        liab.netting_factor
+    );
+
+    let mut asset_spec = liab_spec.clone();
+    asset_spec.trade_expected_mtms = vec![100.0];
+    let asset = allocate_gregory_netting_set_xva(&asset_spec);
+    assert!(asset.netted_total_xva > 0.0);
+    assert!((asset.netted_total_xva + liab.netted_total_xva).abs() < 1e-12);
+    assert!((asset.euler_allocated_fva[0] + liab.euler_allocated_fva[0]).abs() < 1e-12);
+
+    // (b) Multi-trade asymmetric netting set: Euler homogeneity across CVA/DVA/FVA/Total.
+    let build_spec = |m0: f64, m1: f64, sf: f64, v0: f64| GregoryNettingSetAllocationSpec {
+        trade_weights: vec![1.5, 0.8, 1.2],
+        trade_expected_mtms: vec![m0, m1, 25.0],
+        trade_exposure_vols: vec![v0, 22.0, 10.0],
+        correlation_matrix: vec![
+            vec![1.0, 0.35, -0.2],
+            vec![0.35, 1.0, 0.15],
+            vec![-0.2, 0.15, 1.0],
+        ],
+        collateral_fraction: 0.25,
+        horizon: 5.0,
+        num_steps: 10,
+        risk_free_rate: 0.03,
+        cpty_hazard_rate: 0.025,
+        cpty_lgd: 0.6,
+        own_hazard_rate: 0.015,
+        own_lgd: 0.5,
+        funding_spread: sf,
+        colva_spread: 0.003,
+    };
+    let s = build_spec(80.0, -140.0, 0.012, 15.0);
+    let rep = allocate_gregory_netting_set_xva(&s);
+    let sum_total: f64 = rep.euler_allocated_total_xva.iter().sum();
+    let sum_fva: f64 = rep.euler_allocated_fva.iter().sum();
+    let sum_parts: f64 = rep.euler_allocated_cva.iter().sum::<f64>()
+        + rep.euler_allocated_dva.iter().sum::<f64>()
+        + sum_fva;
+    assert!((sum_total - rep.netted_total_xva).abs() < 1e-12);
+    assert!((sum_parts - rep.netted_total_xva).abs() < 1e-12);
+
+    // Exact analytical FVA sum = sum_k wf_k * (a * mu * sk), negative because mu = 120 - 112 + 30 = +38 > 0.
+    // Check both positive and negative net expected MtM cases.
+    let a = 1.0 - s.collateral_fraction;
+    let mu: f64 = s
+        .trade_weights
+        .iter()
+        .zip(&s.trade_expected_mtms)
+        .map(|(w, m)| w * m)
+        .sum();
+    let mut exact_fva = 0.0;
+    for k in 1..=s.num_steps {
+        let t = s.horizon * k as f64 / s.num_steps as f64;
+        let sk = (t * (1.0 - 0.5 * t / s.horizon)).sqrt();
+        let wt = (s.horizon / s.num_steps as f64)
+            * (-(s.risk_free_rate + s.cpty_hazard_rate + s.own_hazard_rate) * t).exp();
+        let wf = wt * s.funding_spread + wt * s.colva_spread * s.collateral_fraction / a;
+        exact_fva += wf * (a * mu * sk);
+    }
+    assert!((sum_fva - exact_fva).abs() < 1e-12);
+    // Negative-MtM trade (index 1, m1 = -140) must receive a negative FVA allocation.
+    assert!(rep.euler_allocated_fva[1] < 0.0);
+
+    // Standalone total equals sum of single-trade netted totals.
+    let mut stand_check = 0.0;
+    for i in 0..3 {
+        let mut single = s.clone();
+        single.trade_weights = vec![0.0; 3];
+        single.trade_weights[i] = s.trade_weights[i];
+        stand_check += allocate_gregory_netting_set_xva(&single).netted_total_xva;
+    }
+    assert!((rep.standalone_total_xva - stand_check).abs() < 1e-12);
+
+    // (c) Dual and TapeVar AD match central finite differences.
+    let eval_t = |x: [Dual<4>; 4]| {
+        allocate_gregory_netting_set_xva(&GregoryNettingSetAllocationSpec {
+            trade_weights: vec![
+                Dual::from_value(1.5),
+                Dual::from_value(0.8),
+                Dual::from_value(1.2),
+            ],
+            trade_expected_mtms: vec![x[0], x[1], Dual::from_value(25.0)],
+            trade_exposure_vols: vec![x[3], Dual::from_value(22.0), Dual::from_value(10.0)],
+            correlation_matrix: vec![
+                vec![
+                    Dual::from_value(1.0),
+                    Dual::from_value(0.35),
+                    Dual::from_value(-0.2),
+                ],
+                vec![
+                    Dual::from_value(0.35),
+                    Dual::from_value(1.0),
+                    Dual::from_value(0.15),
+                ],
+                vec![
+                    Dual::from_value(-0.2),
+                    Dual::from_value(0.15),
+                    Dual::from_value(1.0),
+                ],
+            ],
+            collateral_fraction: Dual::from_value(0.25),
+            horizon: 5.0,
+            num_steps: 10,
+            risk_free_rate: Dual::from_value(0.03),
+            cpty_hazard_rate: Dual::from_value(0.025),
+            cpty_lgd: Dual::from_value(0.6),
+            own_hazard_rate: Dual::from_value(0.015),
+            own_lgd: Dual::from_value(0.5),
+            funding_spread: x[2],
+            colva_spread: Dual::from_value(0.003),
+        })
+    };
+    let base_x = [80.0, -140.0, 0.012, 15.0];
+    let dual_rep = eval_t([
+        Dual::variable(base_x[0], 0),
+        Dual::variable(base_x[1], 1),
+        Dual::variable(base_x[2], 2),
+        Dual::variable(base_x[3], 3),
+    ]);
+    let h = 1e-6;
+    for j in 0..4 {
+        let mut xp = base_x;
+        let mut xm = base_x;
+        xp[j] += h;
+        xm[j] -= h;
+        let rp = allocate_gregory_netting_set_xva(&build_spec(xp[0], xp[1], xp[2], xp[3]));
+        let rm = allocate_gregory_netting_set_xva(&build_spec(xm[0], xm[1], xm[2], xm[3]));
+        let fd_total = (rp.netted_total_xva - rm.netted_total_xva) / (2.0 * h);
+        let fd_fva1 = (rp.euler_allocated_fva[1] - rm.euler_allocated_fva[1]) / (2.0 * h);
+        let fd_stand = (rp.standalone_total_xva - rm.standalone_total_xva) / (2.0 * h);
+        let fd_inc0 = (rp.incremental_xva_by_trade[0] - rm.incremental_xva_by_trade[0]) / (2.0 * h);
+        assert!((dual_rep.netted_total_xva.d[j] - fd_total).abs() < 1e-6 * (1.0 + fd_total.abs()));
+        assert!(
+            (dual_rep.euler_allocated_fva[1].d[j] - fd_fva1).abs() < 1e-6 * (1.0 + fd_fva1.abs())
+        );
+        assert!(
+            (dual_rep.standalone_total_xva.d[j] - fd_stand).abs() < 1e-6 * (1.0 + fd_stand.abs())
+        );
+        assert!(
+            (dual_rep.incremental_xva_by_trade[0].d[j] - fd_inc0).abs()
+                < 1e-6 * (1.0 + fd_inc0.abs())
+        );
+    }
+
+    let _guard = TapeScope::guard();
+    let tv_x = TapeScope::with_active(|t| {
+        [
+            t.input(base_x[0]),
+            t.input(base_x[1]),
+            t.input(base_x[2]),
+            t.input(base_x[3]),
+        ]
+    });
+    let tv_rep = allocate_gregory_netting_set_xva(&GregoryNettingSetAllocationSpec {
+        trade_weights: vec![
+            TapeVar::from_f64(1.5),
+            TapeVar::from_f64(0.8),
+            TapeVar::from_f64(1.2),
+        ],
+        trade_expected_mtms: vec![tv_x[0], tv_x[1], TapeVar::from_f64(25.0)],
+        trade_exposure_vols: vec![tv_x[3], TapeVar::from_f64(22.0), TapeVar::from_f64(10.0)],
+        correlation_matrix: vec![
+            vec![
+                TapeVar::from_f64(1.0),
+                TapeVar::from_f64(0.35),
+                TapeVar::from_f64(-0.2),
+            ],
+            vec![
+                TapeVar::from_f64(0.35),
+                TapeVar::from_f64(1.0),
+                TapeVar::from_f64(0.15),
+            ],
+            vec![
+                TapeVar::from_f64(-0.2),
+                TapeVar::from_f64(0.15),
+                TapeVar::from_f64(1.0),
+            ],
+        ],
+        collateral_fraction: TapeVar::from_f64(0.25),
+        horizon: 5.0,
+        num_steps: 10,
+        risk_free_rate: TapeVar::from_f64(0.03),
+        cpty_hazard_rate: TapeVar::from_f64(0.025),
+        cpty_lgd: TapeVar::from_f64(0.6),
+        own_hazard_rate: TapeVar::from_f64(0.015),
+        own_lgd: TapeVar::from_f64(0.5),
+        funding_spread: tv_x[2],
+        colva_spread: TapeVar::from_f64(0.003),
+    });
+    let adj_total = TapeScope::gradient_from(tv_rep.netted_total_xva);
+    let adj_fva1 = TapeScope::gradient_from(tv_rep.euler_allocated_fva[1]);
+    let adj_stand = TapeScope::gradient_from(tv_rep.standalone_total_xva);
+    for j in 0..4 {
+        assert!((adj_total.gradient(tv_x[j]) - dual_rep.netted_total_xva.d[j]).abs() < 1e-11);
+        assert!((adj_fva1.gradient(tv_x[j]) - dual_rep.euler_allocated_fva[1].d[j]).abs() < 1e-11);
+        assert!((adj_stand.gradient(tv_x[j]) - dual_rep.standalone_total_xva.d[j]).abs() < 1e-11);
+    }
+}
+
+#[test]
+fn bilateral_xva_multi_netting_set_independence_and_ad() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_xva::{BilateralFundingSpec, CsaTerms, XvaCloseOutConvention, compute_bilateral_xva};
+
+    let times = vec![0.5, 1.0, 2.0];
+    let ois_dfs = [0.985, 0.965, 0.925];
+    let cpty_surv = [0.98, 0.955, 0.90];
+    let own_surv = [0.99, 0.975, 0.94];
+
+    // Netting set 0: deeply positive exposures (positive XVA u_0 > 0).
+    let ns0_vals = [
+        [120.0, 150.0, 90.0],
+        [110.0, 140.0, 85.0],
+        [95.0, 130.0, 75.0],
+    ];
+    // Netting set 1: deeply negative exposures (negative XVA u_1 < 0).
+    let ns1_vals = [
+        [-180.0, -130.0, -90.0],
+        [-160.0, -110.0, -70.0],
+        [-140.0, -95.0, -60.0],
+    ];
+
+    let mut cube0 = NpvCube::new(1, times.clone(), 3);
+    let mut cube1 = NpvCube::new(1, times.clone(), 3);
+    let mut combined = NpvCube::new(2, times.clone(), 3);
+    for k in 0..3 {
+        for p in 0..3 {
+            cube0.set(0, k, p, ns0_vals[k][p]);
+            cube1.set(0, k, p, ns1_vals[k][p]);
+            combined.set(0, k, p, ns0_vals[k][p]);
+            combined.set(1, k, p, ns1_vals[k][p]);
+        }
+    }
+
+    let csa_terms = CsaTerms {
+        collateral: 10.0,
+        threshold: 25.0,
+    };
+    for close_out in [
+        XvaCloseOutConvention::RiskFree,
+        XvaCloseOutConvention::Replacement,
+    ] {
+        for csa in [None, Some(&csa_terms)] {
+            let spec = BilateralFundingSpec {
+                lgd_counterparty: 0.6,
+                lgd_own: 0.55,
+                funding_borrow_spread: 0.015,
+                funding_lend_spread: 0.008,
+                collateral_pay_spread: 0.003,
+                collateral_rec_spread: 0.002,
+                close_out,
+            };
+            let r0 = compute_bilateral_xva(&cube0, csa, &ois_dfs, &cpty_surv, &own_surv, &spec);
+            let r1 = compute_bilateral_xva(&cube1, csa, &ois_dfs, &cpty_surv, &own_surv, &spec);
+            let r_both =
+                compute_bilateral_xva(&combined, csa, &ois_dfs, &cpty_surv, &own_surv, &spec);
+            assert!(r0.total_xva > 0.0 && r1.total_xva < 0.0);
+            assert!((r_both.cva - (r0.cva + r1.cva)).abs() < 1e-12);
+            assert!((r_both.dva - (r0.dva + r1.dva)).abs() < 1e-12);
+            assert!((r_both.fca - (r0.fca + r1.fca)).abs() < 1e-12);
+            assert!((r_both.fba - (r0.fba + r1.fba)).abs() < 1e-12);
+            assert!((r_both.colva - (r0.colva + r1.colva)).abs() < 1e-12);
+            assert!((r_both.total_xva - (r0.total_xva + r1.total_xva)).abs() < 1e-12);
+            assert_eq!(
+                r_both.fixed_point_iterations,
+                r0.fixed_point_iterations + r1.fixed_point_iterations
+            );
+        }
+    }
+
+    // AD parity: Dual<4> and ArenaTape (TapeVar) vs central finite differences
+    // on the 2-netting-set Replacement close-out with CSA.
+    let eval_ad = |x: [Dual<4>; 4]| {
+        let mut c = NpvCube::new(2, times.clone(), 3);
+        for k in 0..3 {
+            for p in 0..3 {
+                c.set(0, k, p, x[0] * ns0_vals[k][p]);
+                c.set(1, k, p, x[1] * ns1_vals[k][p]);
+            }
+        }
+        let csa = CsaTerms {
+            collateral: Dual::from_value(10.0),
+            threshold: Dual::from_value(25.0),
+        };
+        let dfs = ois_dfs.map(Dual::from_value);
+        let cs = [
+            Dual::from_value(cpty_surv[0]),
+            Dual::from_value(cpty_surv[1]),
+            x[3],
+        ];
+        let os = own_surv.map(Dual::from_value);
+        let spec = BilateralFundingSpec {
+            lgd_counterparty: Dual::from_value(0.6),
+            lgd_own: Dual::from_value(0.55),
+            funding_borrow_spread: x[2],
+            funding_lend_spread: Dual::from_value(0.008),
+            collateral_pay_spread: Dual::from_value(0.003),
+            collateral_rec_spread: Dual::from_value(0.002),
+            close_out: XvaCloseOutConvention::Replacement,
+        };
+        compute_bilateral_xva(&c, Some(&csa), &dfs, &cs, &os, &spec)
+    };
+    let eval_f64 = |x: [f64; 4]| {
+        let mut c = NpvCube::new(2, times.clone(), 3);
+        for k in 0..3 {
+            for p in 0..3 {
+                c.set(0, k, p, x[0] * ns0_vals[k][p]);
+                c.set(1, k, p, x[1] * ns1_vals[k][p]);
+            }
+        }
+        let cs = [cpty_surv[0], cpty_surv[1], x[3]];
+        let spec = BilateralFundingSpec {
+            lgd_counterparty: 0.6,
+            lgd_own: 0.55,
+            funding_borrow_spread: x[2],
+            funding_lend_spread: 0.008,
+            collateral_pay_spread: 0.003,
+            collateral_rec_spread: 0.002,
+            close_out: XvaCloseOutConvention::Replacement,
+        };
+        compute_bilateral_xva(&c, Some(&csa_terms), &ois_dfs, &cs, &own_surv, &spec)
+    };
+    let base = [1.0, 1.0, 0.015, cpty_surv[2]];
+    let d_rep = eval_ad([
+        Dual::variable(base[0], 0),
+        Dual::variable(base[1], 1),
+        Dual::variable(base[2], 2),
+        Dual::variable(base[3], 3),
+    ]);
+    let h = 1e-6;
+    for j in 0..4 {
+        let mut xp = base;
+        let mut xm = base;
+        xp[j] += h;
+        xm[j] -= h;
+        let rp = eval_f64(xp);
+        let rm = eval_f64(xm);
+        for (ad_g, p_val, m_val) in [
+            (d_rep.cva.d[j], rp.cva, rm.cva),
+            (d_rep.dva.d[j], rp.dva, rm.dva),
+            (d_rep.fca.d[j], rp.fca, rm.fca),
+            (d_rep.fba.d[j], rp.fba, rm.fba),
+            (d_rep.colva.d[j], rp.colva, rm.colva),
+            (d_rep.total_xva.d[j], rp.total_xva, rm.total_xva),
+        ] {
+            let fd = (p_val - m_val) / (2.0 * h);
+            assert!(
+                (ad_g - fd).abs() < 1e-6 * (1.0 + fd.abs()),
+                "lane {j}: ad={ad_g} vs fd={fd}"
+            );
+        }
+    }
+
+    let _guard = TapeScope::guard();
+    let tv_x = TapeScope::with_active(|t| {
+        [
+            t.input(base[0]),
+            t.input(base[1]),
+            t.input(base[2]),
+            t.input(base[3]),
+        ]
+    });
+    let mut tv_cube = NpvCube::new(2, times.clone(), 3);
+    for k in 0..3 {
+        for p in 0..3 {
+            tv_cube.set(0, k, p, tv_x[0] * ns0_vals[k][p]);
+            tv_cube.set(1, k, p, tv_x[1] * ns1_vals[k][p]);
+        }
+    }
+    let tv_csa = CsaTerms {
+        collateral: TapeVar::from_f64(10.0),
+        threshold: TapeVar::from_f64(25.0),
+    };
+    let tv_dfs = ois_dfs.map(TapeVar::from_f64);
+    let tv_cs = [
+        TapeVar::from_f64(cpty_surv[0]),
+        TapeVar::from_f64(cpty_surv[1]),
+        tv_x[3],
+    ];
+    let tv_os = own_surv.map(TapeVar::from_f64);
+    let tv_spec = BilateralFundingSpec {
+        lgd_counterparty: TapeVar::from_f64(0.6),
+        lgd_own: TapeVar::from_f64(0.55),
+        funding_borrow_spread: tv_x[2],
+        funding_lend_spread: TapeVar::from_f64(0.008),
+        collateral_pay_spread: TapeVar::from_f64(0.003),
+        collateral_rec_spread: TapeVar::from_f64(0.002),
+        close_out: XvaCloseOutConvention::Replacement,
+    };
+    let tv_rep = compute_bilateral_xva(&tv_cube, Some(&tv_csa), &tv_dfs, &tv_cs, &tv_os, &tv_spec);
+    let adj_total = TapeScope::gradient_from(tv_rep.total_xva);
+    let adj_cva = TapeScope::gradient_from(tv_rep.cva);
+    let adj_dva = TapeScope::gradient_from(tv_rep.dva);
+    for j in 0..4 {
+        assert!((adj_total.gradient(tv_x[j]) - d_rep.total_xva.d[j]).abs() < 1e-11);
+        assert!((adj_cva.gradient(tv_x[j]) - d_rep.cva.d[j]).abs() < 1e-11);
+        assert!((adj_dva.gradient(tv_x[j]) - d_rep.dva.d[j]).abs() < 1e-11);
+    }
+}
+
+#[test]
+fn checked_xva_apis_rollback_tape_on_error() {
+    use ql_ad::TapeScope;
+    use ql_xva::{
+        AlbaneseCrepeyZeronBalanceSheetXvaSpec, BcbsD424OutputFloorAndSmaOpRiskSpec,
+        BrigoPallaviciniCtdCollateralXvaSpec, CreditExposure, CreditExposureClass,
+        CreditRiskMitigationSpec, CrmMethod, CryptoassetExposure, CryptoassetGroup,
+        CryptoassetSpec, FrtbDrcBucket, FrtbDrcCreditQuality, FrtbDrcInstrumentKind,
+        FrtbDrcObligor, FrtbDrcPosition, FrtbDrcPositionV16, FrtbDrcRegulatoryProfile,
+        FrtbDrcSeniority, FrtbDrcSpec, FrtbImaSpec, FrtbRiskClass, FrtbSaSpec, FrtbSbmBucket,
+        FrtbSbmRegulatoryProfile, FrtbSbmRiskClass, FrtbSbmSpec, FrtbSensitivityBucket,
+        GregoryBilateralSimmVsCcpMvaSpec, GregorySaCvaEulerNettingSpec, QccpAccountEad,
+        QccpDefaultFund, QccpRegulatoryProfile, QccpSpec, QccpSubAccountIdentity,
+        StandardizedCreditRiskSpec, try_compute_brigo_pallavicini_ctd_collateral_and_closeout_xva,
+        try_compute_frtb_drc, try_compute_frtb_drc_v16, try_compute_frtb_ima, try_compute_frtb_sa,
+        try_compute_frtb_sa_complete, try_compute_frtb_sa_v16, try_compute_frtb_sbm,
+        try_compute_frtb_sbm_qccp, try_compute_isda_simm, try_compute_isda_simm_6_risk_classes,
+        try_compute_qccp, try_evaluate_albanese_crepey_zeron_balance_sheet_xva,
+        try_evaluate_bcbs_d424_output_floor_and_sma_op_risk, try_evaluate_credit_risk_mitigation,
+        try_evaluate_cryptoasset_exposures, try_evaluate_gregory_bilateral_simm_vs_ccp_mva,
+        try_evaluate_gregory_sa_cva_and_euler_netting_allocation,
+        try_evaluate_standardized_credit_risk, try_simulate_hw1f_netting_sets_cube,
+    };
+
+    let _guard = TapeScope::guard();
+    let tv_one = TapeScope::with_active(|t| t.input(1.0));
+    let tv_two = TapeScope::with_active(|t| t.input(2.0));
+    let tv_zero = TapeScope::with_active(|t| t.input(0.0));
+    let tv_ten = TapeScope::with_active(|t| t.input(10.0));
+    let tv_max = TapeScope::with_active(|t| t.input(f64::MAX));
+    let tv_half = TapeScope::with_active(|t| t.input(0.5));
+    let tv_small = TapeScope::with_active(|t| t.input(0.05));
+    // Record a live prefix operation so `before > 0`.
+    let _prefix = tv_one + tv_two;
+
+    // 1. simm.rs
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_isda_simm_6_risk_classes(&[tv_max; 6]).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    let valid_bucket = SimmBucket {
+        sensitivities: vec![tv_ten],
+        risk_weights: vec![1.0],
+        intra_corr: vec![vec![1.0]],
+        concentration_threshold: 5.0,
+    };
+    let bad_bucket = SimmBucket {
+        sensitivities: vec![tv_max, tv_max],
+        risk_weights: vec![1.0, 1.0],
+        intra_corr: vec![vec![1.0, 0.5], vec![0.5, 1.0]],
+        concentration_threshold: 1.0,
+    };
+    assert!(
+        try_compute_isda_simm(
+            &[valid_bucket, bad_bucket],
+            &[vec![1.0, 0.2], vec![0.2, 1.0]],
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_evaluate_gregory_bilateral_simm_vs_ccp_mva(&GregoryBilateralSimmVsCcpMvaSpec {
+            portfolio_annual_volatility: tv_max,
+            bilateral_mpor_years: tv_one,
+            ccp_mpor_years: tv_one,
+            im_funding_spread: tv_two,
+            cpty_hazard_rate: tv_small,
+            cpty_lgd: tv_half,
+            risk_free_rate: tv_small,
+            maturity_years: tv_two,
+            exposure_decay_kappa: tv_small,
+            ccp_default_fund_contribution: tv_ten,
+            capital_hurdle_rate: tv_small,
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 2. frtb.rs (and frtb_drc / frtb_sbm_qccp)
+    let overflow_frtb_sa = FrtbSaSpec {
+        buckets: vec![FrtbSensitivityBucket {
+            risk_class: FrtbRiskClass::Equity,
+            bucket_id: 1,
+            delta_sensitivities: vec![tv_max, tv_max],
+            delta_risk_weights: vec![1.0, 1.0],
+            vega_sensitivities: vec![],
+            vega_risk_weights: vec![],
+            curvature_up_pnl: vec![tv_zero, tv_zero],
+            curvature_down_pnl: vec![tv_zero, tv_zero],
+            curvature_shock_weights: vec![0.0, 0.0],
+            intra_bucket_corr: vec![vec![1.0, 0.5], vec![0.5, 1.0]],
+        }],
+        inter_bucket_corr: vec![],
+        drc_obligors: vec![],
+        exotic_residual_notionals: vec![],
+        other_residual_notionals: vec![],
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_frtb_sa(&overflow_frtb_sa).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_frtb_sa_v16(&overflow_frtb_sa).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_compute_frtb_ima(&FrtbImaSpec {
+            position_weights: vec![tv_two, tv_one],
+            horizon_scenario_pnls: [
+                vec![vec![tv_one, tv_ten], vec![tv_max, tv_max]],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            ],
+            confidence: 0.5,
+            ses_addon: tv_zero,
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_evaluate_bcbs_d424_output_floor_and_sma_op_risk(&BcbsD424OutputFloorAndSmaOpRiskSpec {
+            irb_credit_rwa: tv_zero,
+            ima_market_rwa: tv_zero,
+            standardized_credit_rwa: tv_zero,
+            standardized_market_rwa: tv_zero,
+            standardized_cva_rwa: tv_zero,
+            output_floor_multiplier: tv_half,
+            interest_lease_dividend_component: tv_zero,
+            services_component: tv_zero,
+            financial_component: tv_zero,
+            average_annual_operational_loss: tv_zero,
+            cet1_capital: tv_one,
+            at1_and_tier2_capital: tv_zero,
+            eligible_tlac_senior_debt: tv_zero,
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_compute_frtb_drc_v16(&[
+            FrtbDrcPositionV16 {
+                position_id: "p1".into(),
+                obligor_id: "ob1".into(),
+                seniority: "senior".into(),
+                eligible_netting_set_id: Some("ns1".into()),
+                exposure: FrtbDrcObligor {
+                    bucket_id: 1,
+                    notional: tv_ten,
+                    mark_to_market_pnl: tv_one,
+                    lgd: 0.6,
+                    maturity: 1.0,
+                    default_risk_weight: 0.05,
+                },
+            },
+            FrtbDrcPositionV16 {
+                position_id: "p2".into(),
+                obligor_id: "ob1".into(),
+                seniority: "senior".into(),
+                eligible_netting_set_id: Some("ns1".into()),
+                exposure: FrtbDrcObligor {
+                    bucket_id: 2, // inconsistent netting metadata after p1 pushed ops
+                    notional: tv_ten,
+                    mark_to_market_pnl: tv_one,
+                    lgd: 0.6,
+                    maturity: 1.0,
+                    default_risk_weight: 0.05,
+                },
+            },
+        ])
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let overflow_sbm = FrtbSbmSpec {
+        profile: FrtbSbmRegulatoryProfile::BaselMar21,
+        buckets: vec![FrtbSbmBucket {
+            risk_class: FrtbSbmRiskClass::Equity,
+            bucket_id: 1,
+            delta_sensitivities: vec![tv_max, tv_max],
+            delta_risk_weights: vec![1.0, 1.0],
+            vega_sensitivities: vec![],
+            vega_risk_weights: vec![],
+            curvature_up_pnl: vec![tv_zero, tv_zero],
+            curvature_down_pnl: vec![tv_zero, tv_zero],
+            curvature_shock_weights: vec![0.0, 0.0],
+            intra_bucket_corr: vec![tv_one, tv_half, tv_half, tv_one],
+        }],
+        inter_bucket_corr: vec![],
+        exotic_residual_notionals: vec![],
+        other_residual_notionals: vec![],
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_frtb_sbm(&overflow_sbm).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let overflow_qccp = QccpSpec {
+        profile: QccpRegulatoryProfile::BaselCre54,
+        accounts: vec![QccpAccountEad {
+            account_id: "acc1".into(),
+            member_id: "m1".into(),
+            identity: QccpSubAccountIdentity::House,
+            ead: tv_max,
+            client_protection: None,
+        }],
+        default_funds: vec![QccpDefaultFund {
+            member_id: "m1".into(),
+            member_prefunded: tv_max,
+            ccp_own_prefunded: tv_one,
+        }],
+        non_qccp_cap: None,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_qccp(&overflow_qccp).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_frtb_sbm_qccp(&overflow_sbm, Some(&overflow_qccp)).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let overflow_drc = FrtbDrcSpec {
+        profile: FrtbDrcRegulatoryProfile::BaselMar22,
+        positions: vec![FrtbDrcPosition {
+            position_id: "p1".into(),
+            obligor_id: "ob1".into(),
+            bucket: FrtbDrcBucket::Corporates,
+            credit_quality: FrtbDrcCreditQuality::Aaa,
+            sovereign_zero_rw_exempt: false,
+            maturity_years: 1.0,
+            instrument: FrtbDrcInstrumentKind::CreditOrDebt {
+                is_long: true,
+                seniority: FrtbDrcSeniority::SeniorDebt,
+                face_notional: tv_max,
+                mtm_pnl: tv_max,
+            },
+        }],
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_compute_frtb_drc(&overflow_drc).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_compute_frtb_sa_complete(&overflow_sbm, &overflow_drc, Some(&overflow_qccp)).is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 3. credit_risk_standardized.rs
+    let before = TapeScope::with_active(|t| t.len());
+    let mut e1 = CreditExposure::new(CreditExposureClass::Corporate, tv_ten);
+    e1.collateral = tv_two;
+    e1.collateral_haircut = tv_small;
+    let mut e2 = CreditExposure::new(CreditExposureClass::Corporate, tv_max);
+    e2.specific_provisions = tv_zero;
+    assert!(
+        try_evaluate_standardized_credit_risk(&StandardizedCreditRiskSpec {
+            exposures: vec![e1, e2],
+            capital_ratio: tv_two,
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 4. credit_risk_mitigation.rs
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_evaluate_credit_risk_mitigation(&CreditRiskMitigationSpec {
+            method: CrmMethod::ComprehensiveCollateral,
+            exposure_amount: tv_max,
+            exposure_risk_weight: tv_two,
+            collateral_amount: tv_ten,
+            collateral_risk_weight: tv_zero,
+            guarantee_amount: tv_zero,
+            guarantor_risk_weight: tv_zero,
+            exposure_haircut: tv_small,
+            protection_haircut: tv_small,
+            currency_mismatch_haircut: tv_zero,
+            exposure_maturity_years: tv_two,
+            protection_maturity_years: tv_two,
+            original_protection_maturity_years: tv_two,
+            simple_risk_weight_floor: tv_small,
+            allow_zero_simple_floor: false,
+            capital_ratio: tv_small,
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 5. cryptoasset_exposures.rs
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_evaluate_cryptoasset_exposures(&CryptoassetSpec {
+            tier1_capital: tv_ten,
+            group2a_supervisory_factor: tv_small,
+            group2a_option_volatility: tv_one,
+            sa_ccr_alpha: tv_one,
+            group2a_risk_weight: tv_one,
+            total_capital_ratio: tv_small,
+            group2_soft_limit: tv_small,
+            group2_hard_limit: tv_half,
+            exposures: vec![
+                CryptoassetExposure {
+                    group: CryptoassetGroup::Group2a,
+                    long_exposure: tv_one,
+                    short_exposure: tv_zero,
+                    adjusted_notional: tv_ten,
+                    replacement_cost: tv_one,
+                    maturity_factor: tv_half,
+                    hqla_eligible: false,
+                },
+                CryptoassetExposure {
+                    group: CryptoassetGroup::Group2a,
+                    long_exposure: tv_one,
+                    short_exposure: tv_zero,
+                    adjusted_notional: tv_ten,
+                    replacement_cost: tv_one,
+                    maturity_factor: tv_two, // invalid > 1 after first exposure pushed tape ops
+                    hqla_eligible: false,
+                },
+            ],
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 6. cube.rs
+    let ref_date = Date::from_ymd(2024, 1, 1).unwrap();
+    let tv_curve = FlatForwardCurve::new(ref_date, tv_small);
+    let tv_model = HullWhite1F {
+        a: tv_small,
+        sigma: tv_small,
+    };
+    let overflow_swap = NettingSetSwap {
+        notional: 1e308,
+        fixed_rate: 1e20,
+        payment_times: vec![1.0, 2.0],
+        accruals: vec![1.0, 1.0],
+        is_payer: true,
+    };
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_simulate_hw1f_exposure_cube(
+            &tv_model,
+            &tv_curve,
+            std::slice::from_ref(&overflow_swap),
+            &[0.5, 1.0],
+            4,
+            7,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_simulate_hw1f_multi_netting_set_cube(
+            &tv_model,
+            &tv_curve,
+            &[vec![overflow_swap.clone()]],
+            &[0.5, 1.0],
+            4,
+            7,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_simulate_hw1f_netting_sets_cube(
+            &tv_model,
+            &tv_curve,
+            &[vec![overflow_swap]],
+            &[0.5, 1.0],
+            4,
+            7,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 7. Additional checked <T: Real> APIs in chebyshev.rs, margin_clearing_capital.rs, metrics.rs
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_evaluate_albanese_crepey_zeron_balance_sheet_xva(
+            &AlbaneseCrepeyZeronBalanceSheetXvaSpec {
+                maturity: tv_two,
+                risk_free_rate: tv_small,
+                cpty_hazard_rate: tv_small,
+                cpty_recovery: tv_half,
+                bank_hazard_rate: tv_small,
+                bank_recovery: tv_half,
+                bank_liquidity_basis: tv_small,
+                im_funding_spread: tv_small,
+                shareholder_hurdle_rate: tv_small,
+                base_unmargined_epe: tv_max,
+                base_ene: tv_ten,
+                simm_delta_weight: tv_max,
+                simm_vega_weight: tv_one,
+                simm_delta_vega_corr: tv_zero,
+                regulatory_capital_ratio: tv_small,
+                num_time_steps: 4,
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_evaluate_gregory_sa_cva_and_euler_netting_allocation(&GregorySaCvaEulerNettingSpec {
+            cva_delta_sensitivities: [tv_max, tv_max],
+            cva_hedge_sensitivities: [tv_zero, tv_zero],
+            delta_risk_weights: [tv_two, tv_two],
+            intra_bucket_corr_rho: tv_half,
+            cva_vega_sensitivity: tv_one,
+            vega_risk_weight: tv_one,
+            subportfolio_exposures: [tv_one, tv_one, tv_one],
+            exposure_corr_3x3: [
+                [tv_one, tv_zero, tv_zero],
+                [tv_zero, tv_one, tv_zero],
+                [tv_zero, tv_zero, tv_one],
+            ],
+            cpty_hazard_rate: tv_small,
+            cpty_lgd: tv_half,
+            horizon_years: tv_one,
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_compute_brigo_pallavicini_ctd_collateral_and_closeout_xva(
+            &BrigoPallaviciniCtdCollateralXvaSpec {
+                notional_mtm: tv_max,
+                maturity: tv_two,
+                base_ois_rate: tv_small,
+                csa_spread_ccy1: tv_small,
+                csa_spread_ccy2: tv_small,
+                csa_spread_ccy3: tv_small,
+                csa_mean_reversion: tv_half,
+                csa_vol_ccy1: tv_small,
+                csa_vol_ccy2: tv_small,
+                csa_vol_ccy3: tv_small,
+                csa_correlation: tv_zero,
+                cpty_hazard_rate: tv_small,
+                cpty_lgd: tv_half,
+                own_hazard_rate: tv_small,
+                own_lgd: tv_half,
+                exposure_volatility: tv_max,
+                num_steps: 4,
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let tv_tiny = TapeScope::with_active(|t| t.input(1e-300));
+    let tv_lo = TapeScope::with_active(|t| t.input(0.2));
+    let tv_hi = TapeScope::with_active(|t| t.input(0.5));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(ql_xva::compute_sec_tranche_k_ssfa(tv_tiny, tv_tiny, tv_lo, tv_hi).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+}
+
+#[test]
+fn replacement_closeout_zero_primal_fixed_point_converges_ad_derivatives_and_empty_paths() {
+    use ql_ad::{Dual, TapeScope, TapeVar};
+    use ql_xva::{BilateralFundingSpec, NpvCube, XvaCloseOutConvention, compute_bilateral_xva};
+
+    // 1. Zero-path cube early return must not record tape ops or iterations.
+    let zero_paths = NpvCube::<f64>::new(2, vec![1.0], 0);
+    let spec_f64 = BilateralFundingSpec {
+        lgd_counterparty: 0.6,
+        lgd_own: 0.6,
+        funding_borrow_spread: 0.10,
+        funding_lend_spread: 0.10,
+        collateral_pay_spread: 0.0,
+        collateral_rec_spread: 0.0,
+        close_out: XvaCloseOutConvention::Replacement,
+    };
+    let z = compute_bilateral_xva(&zero_paths, None, &[1.0], &[1.0], &[1.0], &spec_f64);
+    assert_eq!(z.fixed_point_iterations, 0);
+    assert_eq!(z.total_xva, 0.0);
+
+    // 2. Symmetric V = [+100, -100], s_b = s_l = 0.10 => primal u* = 0, but exact
+    // fixed point u*(s_b) = 50*(s_b - s_l)/(1 + 0.5*(s_b + s_l)) has du*/ds_b = 50/1.10.
+    let mut cube_d = NpvCube::new(1, vec![1.0], 2);
+    cube_d.set(0, 0, 0, Dual::<1>::from_value(100.0));
+    cube_d.set(0, 0, 1, Dual::<1>::from_value(-100.0));
+    let spec_d = BilateralFundingSpec {
+        lgd_counterparty: Dual::from_value(0.0),
+        lgd_own: Dual::from_value(0.0),
+        funding_borrow_spread: Dual::variable(0.10, 0),
+        funding_lend_spread: Dual::from_value(0.10),
+        collateral_pay_spread: Dual::from_value(0.0),
+        collateral_rec_spread: Dual::from_value(0.0),
+        close_out: XvaCloseOutConvention::Replacement,
+    };
+    let rep_d = compute_bilateral_xva(
+        &cube_d,
+        None,
+        &[Dual::from_value(1.0)],
+        &[Dual::from_value(1.0)],
+        &[Dual::from_value(1.0)],
+        &spec_d,
+    );
+    let expected_du_dsb = 50.0 / 1.10;
+    let expected_dfba_dsb = 0.05 * expected_du_dsb;
+    assert!(rep_d.total_xva.val.abs() < 1e-12);
+    assert!(
+        (rep_d.total_xva.d[0] - expected_du_dsb).abs() < 1e-9,
+        "Dual d(total_xva)/d(s_b) mismatch: got {}, expected {}",
+        rep_d.total_xva.d[0],
+        expected_du_dsb
+    );
+    assert!(
+        (rep_d.fba.d[0] - expected_dfba_dsb).abs() < 1e-9,
+        "Dual d(fba)/d(s_b) mismatch: got {}, expected {}",
+        rep_d.fba.d[0],
+        expected_dfba_dsb
+    );
+
+    let (tv_val, tv_grad) = TapeScope::value_and_gradient(&[0.10], |xs| {
+        let mut cube_t = NpvCube::new(1, vec![1.0], 2);
+        cube_t.set(0, 0, 0, TapeVar::from_f64(100.0));
+        cube_t.set(0, 0, 1, TapeVar::from_f64(-100.0));
+        let spec_t = BilateralFundingSpec {
+            lgd_counterparty: TapeVar::zero(),
+            lgd_own: TapeVar::zero(),
+            funding_borrow_spread: xs[0],
+            funding_lend_spread: TapeVar::from_f64(0.10),
+            collateral_pay_spread: TapeVar::zero(),
+            collateral_rec_spread: TapeVar::zero(),
+            close_out: XvaCloseOutConvention::Replacement,
+        };
+        compute_bilateral_xva(
+            &cube_t,
+            None,
+            &[TapeVar::one()],
+            &[TapeVar::one()],
+            &[TapeVar::one()],
+            &spec_t,
+        )
+        .total_xva
+    });
+    assert!(tv_val.abs() < 1e-12);
+    assert!((tv_grad[0] - expected_du_dsb).abs() < 1e-9);
+}
+
+#[test]
+fn gregory_single_trade_zero_vol_netting_factor_and_incremental_xva() {
+    use ql_xva::{GregoryNettingSetAllocationSpec, allocate_gregory_netting_set_xva};
+
+    for collateral_fraction in [0.0, 0.25] {
+        for mtm in [0.0, 100.0, -75.0] {
+            let spec = GregoryNettingSetAllocationSpec {
+                trade_weights: vec![1.0],
+                trade_expected_mtms: vec![mtm],
+                trade_exposure_vols: vec![0.0],
+                correlation_matrix: vec![vec![1.0]],
+                collateral_fraction,
+                horizon: 5.0,
+                num_steps: 10,
+                risk_free_rate: 0.03,
+                cpty_hazard_rate: 0.02,
+                cpty_lgd: 0.6,
+                own_hazard_rate: 0.01,
+                own_lgd: 0.5,
+                funding_spread: 0.01,
+                colva_spread: 0.002,
+            };
+            let rep = allocate_gregory_netting_set_xva(&spec);
+            assert!(
+                (rep.netted_total_xva - rep.standalone_total_xva).abs() < 1e-15,
+                "coll={collateral_fraction}, mtm={mtm}: netted={} vs standalone={}",
+                rep.netted_total_xva,
+                rep.standalone_total_xva
+            );
+            assert!(
+                (rep.netting_factor - 1.0).abs() < 1e-12,
+                "coll={collateral_fraction}, mtm={mtm}: expected netting_factor == 1.0, got {}",
+                rep.netting_factor
+            );
+            assert!(
+                (rep.incremental_xva_by_trade[0] - rep.netted_total_xva).abs() < 1e-15,
+                "coll={collateral_fraction}, mtm={mtm}: incremental[0]={} vs netted={}",
+                rep.incremental_xva_by_trade[0],
+                rep.netted_total_xva
+            );
+            assert!(rep.netting_benefit < 1e-14);
+        }
+    }
+
+    let spec2 = GregoryNettingSetAllocationSpec {
+        trade_weights: vec![1.0, 0.0],
+        trade_expected_mtms: vec![0.0, 50.0],
+        trade_exposure_vols: vec![0.0, 10.0],
+        correlation_matrix: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+        collateral_fraction: 0.0,
+        horizon: 5.0,
+        num_steps: 10,
+        risk_free_rate: 0.03,
+        cpty_hazard_rate: 0.02,
+        cpty_lgd: 0.6,
+        own_hazard_rate: 0.01,
+        own_lgd: 0.5,
+        funding_spread: 0.01,
+        colva_spread: 0.002,
+    };
+    let rep2 = allocate_gregory_netting_set_xva(&spec2);
+    assert!((rep2.netting_factor - 1.0).abs() < 1e-12);
+    assert!((rep2.incremental_xva_by_trade[0] - rep2.netted_total_xva).abs() < 1e-15);
+    assert!(rep2.incremental_xva_by_trade[1].abs() < 1e-15);
+}
+
+#[test]
+fn replacement_closeout_semismooth_newton_ad_parity() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope};
+    use ql_xva::{BilateralFundingSpec, NpvCube, XvaCloseOutConvention, compute_bilateral_xva};
+
+    // 1. Symmetric s_b = s_l = 0.10 counterexample: exact 1st & 2nd derivatives.
+    let eval_sym = |sb: f64| {
+        let mut cube = NpvCube::new(1, vec![1.0], 2);
+        cube.set(0, 0, 0, 100.0);
+        cube.set(0, 0, 1, -100.0);
+        let spec = BilateralFundingSpec {
+            lgd_counterparty: 0.0,
+            lgd_own: 0.0,
+            funding_borrow_spread: sb,
+            funding_lend_spread: 0.10,
+            collateral_pay_spread: 0.0,
+            collateral_rec_spread: 0.0,
+            close_out: XvaCloseOutConvention::Replacement,
+        };
+        compute_bilateral_xva(&cube, None, &[1.0], &[1.0], &[1.0], &spec)
+    };
+    let h_sym = 1e-3;
+    let fd_sym_total = (-eval_sym(0.10 + 2.0 * h_sym).total_xva
+        + 8.0 * eval_sym(0.10 + h_sym).total_xva
+        - 8.0 * eval_sym(0.10 - h_sym).total_xva
+        + eval_sym(0.10 - 2.0 * h_sym).total_xva)
+        / (12.0 * h_sym);
+    let expected_d1 = 50.0 / 1.10;
+    let expected_d2 = -50.0 / (1.10 * 1.10);
+
+    let mut cube_d2 = NpvCube::new(1, vec![1.0], 2);
+    cube_d2.set(0, 0, 0, Dual2::<1>::from_value(100.0));
+    cube_d2.set(0, 0, 1, Dual2::<1>::from_value(-100.0));
+    let rep_d2 = compute_bilateral_xva(
+        &cube_d2,
+        None,
+        &[Dual2::from_value(1.0)],
+        &[Dual2::from_value(1.0)],
+        &[Dual2::from_value(1.0)],
+        &BilateralFundingSpec {
+            lgd_counterparty: Dual2::from_value(0.0),
+            lgd_own: Dual2::from_value(0.0),
+            funding_borrow_spread: Dual2::variable(0.10, 0),
+            funding_lend_spread: Dual2::from_value(0.10),
+            collateral_pay_spread: Dual2::from_value(0.0),
+            collateral_rec_spread: Dual2::from_value(0.0),
+            close_out: XvaCloseOutConvention::Replacement,
+        },
+    );
+    assert!(rep_d2.total_xva.val.abs() < 1e-14);
+    assert!((rep_d2.total_xva.d1[0] - expected_d1).abs() < 1e-13);
+    assert!((rep_d2.total_xva.d1[0] - fd_sym_total).abs() < 1e-11);
+    assert!((rep_d2.total_xva.d2[0][0] - expected_d2).abs() < 1e-12);
+    assert!((rep_d2.fba.d1[0] - 0.05 * expected_d1).abs() < 1e-13);
+    assert!((rep_d2.fba.d2[0][0] - 0.05 * expected_d2).abs() < 1e-12);
+
+    // 2. Coarse 5Y stressed step (dt = 5.0, S_C = 0.60, s_b = 0.04):
+    // Dual, Dual2 (1st & 2nd order), and ArenaTape match central FD to < 1e-11.
+    let eval_stressed = |sb: f64, sc: f64, v0: f64| {
+        let mut cube = NpvCube::new(1, vec![5.0], 4);
+        cube.set(0, 0, 0, v0);
+        cube.set(0, 0, 1, 0.25);
+        cube.set(0, 0, 2, -0.30);
+        cube.set(0, 0, 3, -0.90);
+        let spec = BilateralFundingSpec {
+            lgd_counterparty: 0.60,
+            lgd_own: 0.60,
+            funding_borrow_spread: sb,
+            funding_lend_spread: 0.02,
+            collateral_pay_spread: 0.002,
+            collateral_rec_spread: 0.001,
+            close_out: XvaCloseOutConvention::Replacement,
+        };
+        compute_bilateral_xva(&cube, None, &[0.85], &[sc], &[0.85], &spec)
+    };
+    fn run_stressed<T: Real>(sb: T, sc: T, v0: T) -> ql_xva::BilateralXvaReport<T> {
+        let mut cube = NpvCube::new(1, vec![5.0], 4);
+        cube.set(0, 0, 0, v0);
+        cube.set(0, 0, 1, T::from_f64(0.25));
+        cube.set(0, 0, 2, T::from_f64(-0.30));
+        cube.set(0, 0, 3, T::from_f64(-0.90));
+        let spec = BilateralFundingSpec {
+            lgd_counterparty: T::from_f64(0.60),
+            lgd_own: T::from_f64(0.60),
+            funding_borrow_spread: sb,
+            funding_lend_spread: T::from_f64(0.02),
+            collateral_pay_spread: T::from_f64(0.002),
+            collateral_rec_spread: T::from_f64(0.001),
+            close_out: XvaCloseOutConvention::Replacement,
+        };
+        compute_bilateral_xva(
+            &cube,
+            None,
+            &[T::from_f64(0.85)],
+            &[sc],
+            &[T::from_f64(0.85)],
+            &spec,
+        )
+    }
+
+    let base = [0.04, 0.60, 1.20];
+    let rep_f64 = eval_stressed(base[0], base[1], base[2]);
+    let rep_d1 = run_stressed(
+        Dual::<3>::variable(base[0], 0),
+        Dual::<3>::variable(base[1], 1),
+        Dual::<3>::variable(base[2], 2),
+    );
+    let rep_d2 = run_stressed(
+        Dual2::<3>::variable(base[0], 0),
+        Dual2::<3>::variable(base[1], 1),
+        Dual2::<3>::variable(base[2], 2),
+    );
+    let (tv_val, tv_grad) =
+        TapeScope::value_and_gradient(&base, |xs| run_stressed(xs[0], xs[1], xs[2]).total_xva);
+
+    assert!((rep_d1.total_xva.val - rep_f64.total_xva).abs() < 1e-14);
+    assert!((rep_d2.total_xva.val - rep_f64.total_xva).abs() < 1e-14);
+    assert!((tv_val - rep_f64.total_xva).abs() < 1e-14);
+
+    let h = 2e-6;
+    for j in 0..3 {
+        let mut xp = base;
+        let mut xm = base;
+        xp[j] += h;
+        xm[j] -= h;
+        let fd = (eval_stressed(xp[0], xp[1], xp[2]).total_xva
+            - eval_stressed(xm[0], xm[1], xm[2]).total_xva)
+            / (xp[j] - xm[j]);
+        assert!(
+            (rep_d1.total_xva.d[j] - fd).abs() < 1e-11,
+            "Dual lane {j}: ad={} vs fd={fd}",
+            rep_d1.total_xva.d[j]
+        );
+        assert!(
+            (rep_d2.total_xva.d1[j] - fd).abs() < 1e-11,
+            "Dual2 d1 lane {j}: ad={} vs fd={fd}",
+            rep_d2.total_xva.d1[j]
+        );
+        assert!(
+            (tv_grad[j] - fd).abs() < 1e-11,
+            "TapeVar lane {j}: ad={} vs fd={fd}",
+            tv_grad[j]
+        );
+        assert!((rep_d1.total_xva.d[j] - rep_d2.total_xva.d1[j]).abs() < 1e-14);
+        assert!((tv_grad[j] - rep_d1.total_xva.d[j]).abs() < 1e-14);
+
+        // Verify Dual2 Hessian against central FD of Dual first derivatives.
+        let gp = run_stressed(
+            Dual::<3>::variable(xp[0], 0),
+            Dual::<3>::variable(xp[1], 1),
+            Dual::<3>::variable(xp[2], 2),
+        )
+        .total_xva
+        .d;
+        let gm = run_stressed(
+            Dual::<3>::variable(xm[0], 0),
+            Dual::<3>::variable(xm[1], 1),
+            Dual::<3>::variable(xm[2], 2),
+        )
+        .total_xva
+        .d;
+        for i in 0..3 {
+            let fd2 = (gp[i] - gm[i]) / (xp[j] - xm[j]);
+            assert!(
+                (rep_d2.total_xva.d2[i][j] - fd2).abs() < 1e-10,
+                "Dual2 d2[{i}][{j}]: ad={} vs fd2={fd2}",
+                rep_d2.total_xva.d2[i][j]
+            );
+        }
+    }
+}

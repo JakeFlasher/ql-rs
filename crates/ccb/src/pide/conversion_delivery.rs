@@ -2257,17 +2257,19 @@ impl DeliveryEngine<'_> {
                         .flat_volatility,
                     1,
                 );
-                let mut recovery = jet(
+                let base_recovery = jet(
                     self.market
                         .credit_recovery
                         .unwrap_or(self.contract.spec.spec.default_terms.recovery_rate),
                     4,
                 );
-                if self.contract.spec.spec.credit_support.secured
-                    || self.contract.spec.spec.credit_support.guarantor.is_some()
-                {
-                    recovery = jc(0.25) + recovery * 0.75;
-                }
+                let recovery = crate::resolve::effective_recovery_rate_jet(
+                    base_recovery,
+                    self.contract.spec.spec.credit_support.secured
+                        || self.contract.spec.spec.credit_support.guarantor.is_some(),
+                    self.contract.spec.spec.credit_support.recovery_rate,
+                )
+                .0;
                 let principal = notice.filter(|cl| cl.put).map_or_else(
                     || self.contract.outstanding_principal_after_events_at(left),
                     |cl| cl.price,
@@ -2361,7 +2363,6 @@ pub struct DeliverySpreads {
     pub include_pending_share_oas: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn delivery_law(
     model: CcbJumpModel,
     market: &ConvertibleMarketSnapshot,

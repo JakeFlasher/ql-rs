@@ -78,15 +78,6 @@ fn get_or_insert_cached<K: PartialEq, V: Clone>(
 const DEFAULT_OIS_QUOTES: [f64; 3] = [0.02, 0.021, 0.022];
 const DEFAULT_FWD_QUOTES: [f64; 3] = [0.025, 0.026, 0.027];
 
-#[inline]
-fn finite_clamp(v: f64, lo: f64, hi: f64, default: f64) -> f64 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        default
-    }
-}
-
 fn default_reference_date() -> Date {
     Date::from_ymd(2024, 1, 1).expect("valid workstation date")
 }

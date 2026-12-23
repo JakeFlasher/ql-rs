@@ -1043,7 +1043,7 @@ fn joint_validate(cfg: &DualCbEbConfigV11, s: &DualCbEbStateV11) -> Result<(), C
         }
         inst_unique(d.source_lots.iter().map(|(id, _)| id.as_str()))?;
         if matches!(d.kind, JointDeliveryKindV11::CbNewIssue) {
-            // The only V11 reset becomes effective after the configured meeting.
+            // The configured strike reset becomes effective only after the meeting.
             let admissible = [cfg.initial.cb_strike_fen, s.cb_strike_fen];
             let valid = admissible.into_iter().any(|k| {
                 k > 0

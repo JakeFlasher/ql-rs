@@ -58,7 +58,15 @@ impl<T: Real> LinearTsrCmsPricer<T> {
     fn otm_psi(&self, s: T, k: T, tf: f64, vol: T) -> T {
         self.psi(s, k, tf, vol, k.val() >= s.val())
     }
-    fn integrate_otm_psi<F: Fn(T) -> T>(&self, s: T, tfix: f64, lo: T, hi: T, smile: &F) -> T {
+    fn eval_otm_psi_integral<F: Fn(T) -> T>(
+        &self,
+        s: T,
+        tfix: f64,
+        lo: T,
+        hi: T,
+        smile: &F,
+        check_smile: bool,
+    ) -> Result<T, crate::CmsError> {
         let half_span = (hi - lo) * 0.5;
         let mut integral = T::zero();
         let rule = gauss_legendre(32);
@@ -67,9 +75,62 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         for q in 0..32 {
             let z = 0.5 * (nodes[q] + 1.0);
             let k = lo + (hi - lo) * z;
-            integral += self.otm_psi(s, k, tfix, smile(k)) * half_span * weights[q];
+            let vol = smile(k);
+            if check_smile && (!vol.all_lanes_finite() || vol.val() < 0.0) {
+                return Err(crate::CmsError::InvalidSmile);
+            }
+            integral += self.otm_psi(s, k, tfix, vol) * half_span * weights[q];
         }
-        integral
+        if check_smile && !integral.all_lanes_finite() {
+            return Err(crate::CmsError::InvalidValue);
+        }
+        Ok(integral)
+    }
+    fn eval_cms_optionlet_with_params<F: Fn(T) -> T>(
+        &self,
+        params: (T, T, T, T, T),
+        tfix: f64,
+        strike: T,
+        is_caplet: bool,
+        smile: &F,
+        check_smile: bool,
+    ) -> Result<T, crate::CmsError> {
+        let (s, a, aa, bb, _) = params;
+        let vol_s = smile(s);
+        if check_smile && (!vol_s.all_lanes_finite() || vol_s.val() < 0.0) {
+            return Err(crate::CmsError::InvalidSmile);
+        }
+        let width = vol_s * tfix.sqrt() * 6.;
+        let (lo, hi, intrinsic) = if is_caplet {
+            (
+                strike,
+                (s + width).max_val(strike),
+                (s - strike).max_val(T::zero()),
+            )
+        } else {
+            (
+                (s - width).min_val(strike),
+                strike,
+                (strike - s).max_val(T::zero()),
+            )
+        };
+        let vol_k = smile(strike);
+        if check_smile && (!vol_k.all_lanes_finite() || vol_k.val() < 0.0) {
+            return Err(crate::CmsError::InvalidSmile);
+        }
+        let integral = self.eval_otm_psi_integral(s, tfix, lo, hi, smile, check_smile)?;
+        let singular =
+            intrinsic * (aa * s + bb) + (aa * strike + bb) * self.otm_psi(s, strike, tfix, vol_k);
+        let conv_term = T::from_f64(2.) * aa * integral;
+        let price = a * if is_caplet {
+            singular + conv_term
+        } else {
+            singular - conv_term
+        };
+        if check_smile && !price.all_lanes_finite() {
+            return Err(crate::CmsError::InvalidValue);
+        }
+        Ok(price)
     }
     pub fn cms_caplet_price<C: YieldTermStructure<T>>(
         &self,
@@ -81,24 +142,8 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         smile: impl Fn(T) -> T,
     ) -> T {
         let params = self.params(curve, tfix, tpay, times);
-        self.cms_caplet_price_with_params(params, tfix, strike, smile)
-    }
-    fn cms_caplet_price_with_params<F: Fn(T) -> T>(
-        &self,
-        params: (T, T, T, T, T),
-        tfix: f64,
-        strike: T,
-        smile: F,
-    ) -> T {
-        let (s, a, aa, bb, _) = params;
-        let vol = smile(s);
-        let width = vol * tfix.sqrt() * 6.;
-        let lo = strike;
-        let hi = (s + width).max_val(strike);
-        let integral = self.integrate_otm_psi(s, tfix, lo, hi, &smile);
-        let singular = (s - strike).max_val(T::zero()) * (aa * s + bb)
-            + (aa * strike + bb) * self.otm_psi(s, strike, tfix, smile(strike));
-        a * (singular + T::from_f64(2.) * aa * integral)
+        self.eval_cms_optionlet_with_params(params, tfix, strike, true, &smile, false)
+            .unwrap_or_else(|_| unreachable!())
     }
     pub fn cms_floorlet_price<C: YieldTermStructure<T>>(
         &self,
@@ -110,24 +155,8 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         smile: impl Fn(T) -> T,
     ) -> T {
         let params = self.params(curve, tfix, tpay, times);
-        self.cms_floorlet_price_with_params(params, tfix, strike, smile)
-    }
-    fn cms_floorlet_price_with_params<F: Fn(T) -> T>(
-        &self,
-        params: (T, T, T, T, T),
-        tfix: f64,
-        strike: T,
-        smile: F,
-    ) -> T {
-        let (s, a, aa, bb, _) = params;
-        let vol = smile(s);
-        let width = vol * tfix.sqrt() * 6.;
-        let lo = (s - width).min_val(strike);
-        let hi = strike;
-        let integral = self.integrate_otm_psi(s, tfix, lo, hi, &smile);
-        let singular = (strike - s).max_val(T::zero()) * (aa * s + bb)
-            + (aa * strike + bb) * self.otm_psi(s, strike, tfix, smile(strike));
-        a * (singular - T::from_f64(2.) * aa * integral)
+        self.eval_cms_optionlet_with_params(params, tfix, strike, false, &smile, false)
+            .unwrap_or_else(|_| unreachable!())
     }
     pub fn cms_swaplet_rate<C: YieldTermStructure<T>>(
         &self,
@@ -140,9 +169,139 @@ impl<T: Real> LinearTsrCmsPricer<T> {
         let params = self.params(curve, tfix, tpay, times);
         let s = params.0;
         let df_pay = params.4;
-        let cap = self.cms_caplet_price_with_params(params, tfix, s, &smile);
-        let floor = self.cms_floorlet_price_with_params(params, tfix, s, &smile);
+        let cap = self
+            .eval_cms_optionlet_with_params(params, tfix, s, true, &smile, false)
+            .unwrap_or_else(|_| unreachable!());
+        let floor = self
+            .eval_cms_optionlet_with_params(params, tfix, s, false, &smile, false)
+            .unwrap_or_else(|_| unreachable!());
         s + (cap - floor) / df_pay
+    }
+
+    fn try_params_dual_curve<D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
+        &self,
+        discount_curve: &D,
+        forward_curve: &F,
+        tfix: f64,
+        tpay: f64,
+        times: &[f64],
+    ) -> Result<(T, T, T, T, T), crate::CmsError> {
+        if !self.mean_reversion.all_lanes_finite() || self.mean_reversion.val() < 0.0 {
+            return Err(crate::CmsError::InvalidValue);
+        }
+        if !tfix.is_finite()
+            || tfix < 0.0
+            || !tpay.is_finite()
+            || tpay < tfix
+            || times.len() < 2
+            || !times.iter().all(|t| t.is_finite() && *t >= 0.0)
+            || times[0] < tfix
+            || !times.windows(2).all(|w| w[1] > w[0])
+        {
+            return Err(crate::CmsError::InvalidDates);
+        }
+        let mut a = T::zero();
+        let mut float_pv = T::zero();
+        let mut gx = T::zero();
+        let mut df_last = T::zero();
+        let mut g_last = T::zero();
+        for w in times.windows(2) {
+            let tau = w[1] - w[0];
+            let df_disc = discount_curve.discount_factor(w[1]);
+            let df_f0 = forward_curve.discount_factor(w[0]);
+            let df_f1 = forward_curve.discount_factor(w[1]);
+            if ![df_disc, df_f0, df_f1]
+                .iter()
+                .all(|x| x.all_lanes_finite() && x.val() > 0.0)
+            {
+                return Err(crate::CmsError::InvalidValue);
+            }
+            let fwd_ratio = df_f0 / df_f1 - T::one();
+            let g2 = self.g(tfix, w[1]);
+            a += T::from_f64(tau) * df_disc;
+            float_pv += fwd_ratio * df_disc;
+            gx += T::from_f64(tau) * df_disc * g2;
+            df_last = df_disc;
+            g_last = g2;
+        }
+        let df_pay = discount_curve.discount_factor(tpay);
+        if !df_pay.all_lanes_finite() || df_pay.val() <= 0.0 {
+            return Err(crate::CmsError::InvalidValue);
+        }
+        if !a.all_lanes_finite() || a.val() <= 0.0 || !float_pv.all_lanes_finite() {
+            return Err(crate::CmsError::InvalidValue);
+        }
+        let s = float_pv / a;
+        let gamma = gx / a;
+        let denom = df_last * g_last + s * a * gamma;
+        if !s.all_lanes_finite()
+            || !gamma.all_lanes_finite()
+            || !denom.all_lanes_finite()
+            || denom.val() == 0.0
+        {
+            return Err(crate::CmsError::InvalidValue);
+        }
+        let aa = df_pay * (gamma - self.g(tfix, tpay)) / denom;
+        let bb = df_pay / a - aa * s;
+        if !aa.all_lanes_finite() || !bb.all_lanes_finite() {
+            return Err(crate::CmsError::InvalidValue);
+        }
+        Ok((s, a, aa, bb, df_pay))
+    }
+
+    /// Dual-curve Linear TSR convexity-adjusted CMS swaplet rate using separate OIS discounting
+    /// (`discount_curve`) and multi-curve floating-leg projection (`forward_curve`).
+    pub fn convexity_adjusted_rate_dual_curve<
+        D: YieldTermStructure<T>,
+        F: YieldTermStructure<T>,
+    >(
+        &self,
+        discount_curve: &D,
+        forward_curve: &F,
+        tfix: f64,
+        tpay: f64,
+        times: &[f64],
+        smile: impl Fn(T) -> T,
+    ) -> T {
+        self.try_convexity_adjusted_rate_dual_curve(
+            discount_curve,
+            forward_curve,
+            tfix,
+            tpay,
+            times,
+            smile,
+        )
+        .expect("valid dual-curve CMS swaplet inputs")
+    }
+
+    /// Checked dual-curve Linear TSR convexity-adjusted CMS swaplet rate, rolling back any active
+    /// AD tape on error.
+    pub fn try_convexity_adjusted_rate_dual_curve<
+        D: YieldTermStructure<T>,
+        F: YieldTermStructure<T>,
+    >(
+        &self,
+        discount_curve: &D,
+        forward_curve: &F,
+        tfix: f64,
+        tpay: f64,
+        times: &[f64],
+        smile: impl Fn(T) -> T,
+    ) -> Result<T, crate::CmsError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let params =
+                self.try_params_dual_curve(discount_curve, forward_curve, tfix, tpay, times)?;
+            let s = params.0;
+            let df_pay = params.4;
+            let cap = self.eval_cms_optionlet_with_params(params, tfix, s, true, &smile, true)?;
+            let floor =
+                self.eval_cms_optionlet_with_params(params, tfix, s, false, &smile, true)?;
+            let rate = s + (cap - floor) / df_pay;
+            if !rate.all_lanes_finite() {
+                return Err(crate::CmsError::InvalidValue);
+            }
+            Ok(rate)
+        })
     }
 }
 
@@ -229,14 +388,7 @@ pub fn price_markov_functional_1f<T: Real>(
 
     let g_hw = |t1: f64, t2: f64| -> T {
         let tau = (t2 - t1).max(0.0);
-        let kt = spec.mean_reversion * tau;
-        if kt.val().abs() < 1e-5 {
-            let t = T::from_f64(tau);
-            t - spec.mean_reversion * (t * t * 0.5)
-                + spec.mean_reversion * spec.mean_reversion * (t * t * t / 6.0)
-        } else {
-            -(-kt).exp_m1() / spec.mean_reversion
-        }
+        crate::g2::decay_ratio(spec.mean_reversion * tau) * tau
     };
     let g_tn = g_hw(te, last_t);
     let sig_x = spec.atm_normal_vol * te.sqrt();

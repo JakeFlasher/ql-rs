@@ -17,11 +17,18 @@ lane count and is distinct from a two-direction hyper-dual representation.
 [The tape implementation](../crates/ql-ad/src/tape.rs) uses indexed arena data
 and a thread-local active recording scope with guards, alongside an 8-lane
 portable-SIMD tape (`ArenaTape<F64x8>`, `TapeVar8`, `SimdTapeScope`,
-`SimdAdjointAccumulator`). Marks/rewinds support repeated path work, and
+`SimdAdjointAccumulator`). `TapeScope::start_recording` and
+`SimdTapeScope::start_recording` replace only the active scope while preserving
+suspended outer `TapeGuard`/`SimdTapeGuard` frames on the guard stack.
+Marks/rewinds support repeated path work, and
 `TapeScope::rollback_on_err` / `SimdTapeScope::rollback_on_err` restore the
 active tape length whenever a fallible kernel returns `Err`, preventing leaked
-nodes across error paths. In `ql-xva`, `CgXvaEngine` provides full-tape
-(`cg_xva_sensi`), prefix-checkpointed $O(1\text{-path})$ (`cg_xva_checkpoint`,
+nodes across error paths. Portable-SIMD lanes share a unified pure-SIMD FDLIBM
+rational `simd_erfc` (`simd_erfc_exact`, $\le 2\text{ ULP}$ across normal and
+subnormal binary64 inputs) across `Simd<f64, N>` and `TapeVar8`, paired with
+Cody–Waite / degree-13 Estrin `simd_exp` structured as $1 + (r + r^2 P(r))$ to
+preserve small-$r$ accuracy without scalar fallback. In `ql-xva`, `CgXvaEngine`
+provides full-tape (`cg_xva_sensi`), prefix-checkpointed $O(1\text{-path})$ (`cg_xva_checkpoint`,
 with Danskin Bermudan LSMC and `IftSystemSensitivity` par-quote pullbacks), and
 8-lane SIMD prefix-checkpointed (`cg_xva_simd_aad`) reverse-mode AAD for
 bilateral CVA, DVA, FCA, FBA, and MVA with respect to multi-currency zero
@@ -552,6 +559,29 @@ tail-shape misspecification beyond the tested confidence level.
 
 ## Additional model families
 
+- Multivariate probability, matrix exponential, and AAA rational approximation
+  (`ql-math::mvn_expm_aaa`): `mvn_rectangle_cdf` and `mvt_rectangle_cdf` use
+  exact univariate/bivariate kernels for $d \le 2$ and Genz (1992)
+  separation-of-variables randomized Halton QMC for $d \ge 3$, switching to the
+  complementary upper-tail form $\Phi(-a)-\Phi(-b)$ whenever $a > 0$ to avoid
+  $1-1$ cancellation and preserve tail AD derivatives; `AaaRationalApproximant::fit`
+  runs greedy Loewner-SVD barycentric fitting bounded to `rem.len() >= m` and
+  restricts full-node barycentric Lagrange fallback to small grids ($n \le 12$
+  or when no rational candidate exists) to prevent Runge blow-up; `expm_real`
+  evaluates scaling-and-squaring `[13/13]` Padé with primal-anchored linear
+  refinement generically over `<T: Real>` (alongside block-triangular
+  `expm_frechet1`/`expm_frechet2`).
+- Survival-damped Vanna–Volga single-barrier jets (`ql-fx::vv_barrier`):
+  propagates an exact truncated 2D Taylor quotient-ring jet `BarrierJet<T>`
+  modulo $\langle ds^2, ds\,dv^2, dv^3 \rangle$ over `<T: Real>` to obtain exact
+  $(\partial_S, \partial_\sigma, \partial_{S\sigma}, \partial_{\sigma\sigma})$
+  sensitivities across `f64`, `Dual`, `Dual2`, and `TapeVar` without
+  finite-difference bump noise.
+- JLT credit-migration matrix exponentials (`ql-credit`): evaluates
+  $\exp(Qt)$ via norm-adaptive scaling-and-squaring `[6/6]` Padé
+  (`pade66_expm_into`), choosing $s \ge 4$ so $\|Qt/2^s\|_\infty \le \tfrac{1}{2}$
+  to preserve machine precision and row-sum stochasticity across long horizons
+  and stiff generators.
 - SLV particle calibration approximates
   \(L(t,S)=\sigma_{Dup}(t,S)/\sqrt{\mathbb E[V_t\mid S_t=S]}\).
   Kernel bandwidth, finite particles and martingale projection introduce

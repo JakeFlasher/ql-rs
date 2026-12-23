@@ -204,7 +204,9 @@ pub fn evaluate_brigo_mercurio_rebonato_swaption_and_cms<T: Real>(
     let n = s.accrual_taus.len();
     let mut a = T::zero();
     let mut sw = T::zero();
+    let mut tau_sum = T::zero();
     for i in 0..n {
+        tau_sum += s.accrual_taus[i];
         a += s.accrual_taus[i] * s.discount_factors[i];
         sw += s.accrual_taus[i] * s.discount_factors[i] * s.forward_rates[i];
     }
@@ -240,13 +242,14 @@ pub fn evaluate_brigo_mercurio_rebonato_swaption_and_cms<T: Real>(
     let x = sw.max_val(T::from_f64(1e-8));
     let one = T::one();
     let nf = T::from_f64(n as f64);
-    let u = one + x;
+    let tau = (tau_sum / nf).max_val(T::from_f64(1e-8));
+    let u = one + tau * x;
     let p_neg_n = u.powf(-(n as f64));
     let p_neg_n1 = p_neg_n / u;
     let p_neg_n2 = p_neg_n1 / u;
     let g = (one - p_neg_n) / x;
-    let gp = (nf * p_neg_n1) / x - g / x;
-    let gpp = -(nf * (nf + one) * p_neg_n2) / x - T::from_f64(2.0) * gp / x;
+    let gp = (nf * tau * p_neg_n1 - g) / x;
+    let gpp = -(nf * (nf + one) * tau * tau * p_neg_n2) / x - T::from_f64(2.0) * gp / x;
     let ratio = -(gpp / gp);
     let adj = T::from_f64(0.5) * x * x * ratio * ((vol * vol * s.option_expiry).exp() - one);
     let cms = x + adj;

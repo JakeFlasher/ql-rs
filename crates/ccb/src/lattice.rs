@@ -889,17 +889,7 @@ pub fn price_tf_lattice(
     } else {
         Vec::new()
     };
-    let base_recovery = market
-        .credit_recovery
-        .unwrap_or(contract.spec.spec.default_terms.recovery_rate)
-        .clamp(0.0, 1.0);
-    let recovery = if contract.spec.spec.credit_support.secured
-        || contract.spec.spec.credit_support.guarantor.is_some()
-    {
-        (base_recovery + 0.25 * (1.0 - base_recovery)).clamp(0.0, 1.0)
-    } else {
-        base_recovery
-    };
+    let recovery = contract.effective_recovery_rate(market);
     let equity_loss = contract.spec.spec.default_terms.equity_loss.clamp(0.0, 1.0);
     let default_policy = contract.spec.spec.default_terms.policy;
     let use_node_local_credit = use_smile
@@ -2265,17 +2255,7 @@ pub fn price_willow_tree_cb(
     };
     let terminal_hazard = market.hazard_rate(maturity).max(0.0);
 
-    let base_recovery = market
-        .credit_recovery
-        .unwrap_or(contract.spec.spec.default_terms.recovery_rate)
-        .clamp(0.0, 1.0);
-    let recovery = if contract.spec.spec.credit_support.secured
-        || contract.spec.spec.credit_support.guarantor.is_some()
-    {
-        (base_recovery + 0.25 * (1.0 - base_recovery)).clamp(0.0, 1.0)
-    } else {
-        base_recovery
-    };
+    let recovery = contract.effective_recovery_rate(market);
     let equity_loss = contract.spec.spec.default_terms.equity_loss.clamp(0.0, 1.0);
     let default_policy = contract.spec.spec.default_terms.policy;
 
@@ -3250,7 +3230,6 @@ impl LayerValue {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn persistent_event_lattice(
     c: &ResolvedConvertibleBond,
     m: &ConvertibleMarketSnapshot,
@@ -3318,15 +3297,7 @@ fn persistent_event_lattice(
         }
         Ok(out)
     };
-    let base_recovery = m
-        .credit_recovery
-        .unwrap_or(c.spec.spec.default_terms.recovery_rate);
-    let recovery =
-        if c.spec.spec.credit_support.secured || c.spec.spec.credit_support.guarantor.is_some() {
-            base_recovery + 0.25 * (1.0 - base_recovery)
-        } else {
-            base_recovery
-        };
+    let recovery = c.effective_recovery_rate(m);
     let equity_loss = c.spec.spec.default_terms.equity_loss;
     let local_credit = cfg.use_volatility_smile && m.equity_smile.is_some()
         || cfg.jdcev.is_some()

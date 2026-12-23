@@ -5,7 +5,8 @@
 //! 1. ISDA CRIF SIMM (`SimmVersion::V2_8`) vs BCBS-IOSCO regulatory IM Schedule comparison.
 //! 2. Pathwise CSA collateral account simulation (`simulate_collateral_account_from_trade_cubes`)
 //!    and Pykhtin-Rosen Euler netting-set XVA allocation (`try_allocate_netting_set_xva`).
-//! 3. Computation-graph reverse-mode AAD XVA Greeks (`CgXvaEngine::try_compute_cg_xva_aad_greeks`).
+//! 3. 8-lane SIMD prefix-checkpointed computation-graph reverse-mode AAD XVA Greeks
+//!    (`CgXvaEngine::try_compute_cg_xva_simd_aad_greeks`).
 //! 4. Multi-curve portfolio DAG (`MultiCurvePortfolioDag`), full-reval vs second-order Taylor
 //!    P&L Explain (`PnlExplainEngine::explain_clean`), exact zero-to-par conversion
 //!    (`ZeroToParConverter`), and Basel/Kupiec/Christoffersen/Acerbi-Szekely market-risk
@@ -869,8 +870,17 @@ impl InstitutionalOreaDesk {
             self.im_funding_spread,
             col_cfg.threshold_call,
         );
-        let cg_xva_report = CgXvaEngine::new(self.cg_config.clone())
-            .try_compute_cg_xva_aad_greeks(&cg_mkt, &cg_trades, &self.exposure_times)?;
+        let cg_simd = CgXvaEngine::new(self.cg_config.clone()).try_compute_cg_xva_simd_aad_greeks(
+            &cg_mkt,
+            &cg_trades,
+            &self.exposure_times,
+        )?;
+        let cg_xva_report = CgXvaSensitivityReport {
+            valuation: cg_simd.valuation,
+            cva_gradients: cg_simd.cva_gradients,
+            total_xva_gradients: cg_simd.total_xva_gradients,
+            tape_ops: cg_simd.diagnostics.peak_tape_ops,
+        };
 
         let structured_quotes = evaluate_structured_quotes(
             market.ref_date,

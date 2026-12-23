@@ -897,3 +897,47 @@ pub fn try_price_worst_of_autocallable_aad(
     }
     Ok(report)
 }
+
+/// Strict typed counterpart of [`price_worst_of_autocallable`] with tape rollback on error.
+pub fn try_price_worst_of_autocallable_typed<T: Real>(
+    s: &WorstOfAutocallableSpec<T>,
+    paths: usize,
+    seed: u64,
+) -> Result<T, AutocallableError> {
+    try_price_worst_of_autocallable(s, paths, seed).map_err(AutocallableError::InvalidInput)
+}
+
+/// Strict typed counterpart of [`price_worst_of_autocallable_aad`].
+pub fn try_price_worst_of_autocallable_aad_typed(
+    s: &WorstOfAutocallableSpec<f64>,
+    paths: usize,
+    bins: usize,
+    seed: u64,
+) -> Result<AutocallableRiskReport, AutocallableError> {
+    try_price_worst_of_autocallable_aad(s, paths, bins, seed)
+        .map_err(AutocallableError::InvalidInput)
+}
+
+/// Strict checked counterpart of [`price_worst_of_autocallable_reverse_aad_with_diagnostics`].
+pub fn try_price_worst_of_autocallable_reverse_aad_with_diagnostics(
+    s: &WorstOfAutocallableSpec<f64>,
+    paths: usize,
+    bins: usize,
+    seed: u64,
+) -> Result<AutocallableReverseAadDiagnostics, AutocallableError> {
+    TapeScope::rollback_on_err(|| {
+        validate_checked_autocallable(s, paths).map_err(AutocallableError::InvalidInput)?;
+        if bins == 0 {
+            return Err(AutocallableError::InvalidInput(
+                "positive bin count required".into(),
+            ));
+        }
+        let diag = price_worst_of_autocallable_reverse_aad_with_diagnostics(s, paths, bins, seed)?;
+        if !diag.report.all_finite() {
+            return Err(AutocallableError::InvalidInput(
+                "non-finite autocallable reverse-AAD output".into(),
+            ));
+        }
+        Ok(diag)
+    })
+}

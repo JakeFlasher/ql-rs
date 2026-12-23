@@ -1571,3 +1571,275 @@ fn calibrated_sabr_and_svi_second_order_quote_ift_matches_central_fd() {
         }
     }
 }
+
+#[test]
+fn try_normal_sabr_vol_and_unclamped_bartlett_greeks_negative_fx_ad_and_rollback() {
+    use ql_ad::{Dual2, Real, TapeScope, TapeVar};
+    use ql_vol::VolError;
+    use ql_vol::normal_sabr::{
+        HaganBartlettNormalSabrGreeksSpec,
+        evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks,
+        try_evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks,
+    };
+    use ql_vol::sabr::{normal_sabr_vol, try_normal_sabr_vol};
+
+    // 1. try_normal_sabr_vol valid parity (positive, negative beta=0, sub-unity FX)
+    let v_neg = try_normal_sabr_vol(-0.005, -0.002, 2.0, 0.0065, 0.0, -0.25, 0.45).unwrap();
+    let v_neg_legacy = normal_sabr_vol(-0.005, -0.002, 2.0, 0.0065, 0.0, -0.25, 0.45);
+    assert!((v_neg - v_neg_legacy).abs() < 1e-15 && v_neg > 0.0);
+
+    let v_fx = try_normal_sabr_vol(0.65, 0.62, 1.5, 0.09, 0.5, -0.35, 0.40).unwrap();
+    let v_fx_legacy = normal_sabr_vol(0.65, 0.62, 1.5, 0.09, 0.5, -0.35, 0.40);
+    assert!((v_fx - v_fx_legacy).abs() < 1e-15 && v_fx > 0.0);
+
+    // 2. try_normal_sabr_vol invalid rejections
+    assert_eq!(
+        try_normal_sabr_vol(0.03, 0.03, 1.0, 0.0, 0.5, 0.0, 0.3),
+        Err(VolError::InvalidInput)
+    );
+    assert_eq!(
+        try_normal_sabr_vol(0.03, 0.03, 1.0, -0.01, 0.5, 0.0, 0.3),
+        Err(VolError::InvalidInput)
+    );
+    assert_eq!(
+        try_normal_sabr_vol(0.03, 0.03, 1.0, 0.02, 0.5, 0.0, -0.1),
+        Err(VolError::InvalidInput)
+    );
+    assert_eq!(
+        try_normal_sabr_vol(0.03, 0.03, 1.0, 0.02, 0.5, 1.0, 0.3),
+        Err(VolError::InvalidInput)
+    );
+    assert_eq!(
+        try_normal_sabr_vol(0.03, 0.03, 1.0, 0.02, 0.5, -1.0, 0.3),
+        Err(VolError::InvalidInput)
+    );
+    assert_eq!(
+        try_normal_sabr_vol(0.03, 0.03, -0.1, 0.02, 0.5, 0.0, 0.3),
+        Err(VolError::InvalidInput)
+    );
+    assert_eq!(
+        try_normal_sabr_vol(-0.005, 0.01, 1.0, 0.02, 0.5, 0.0, 0.3),
+        Err(VolError::InvalidInput)
+    );
+    assert_eq!(
+        try_normal_sabr_vol(
+            Dual2 {
+                val: 0.03,
+                d1: [f64::NAN],
+                d2: [[0.0]]
+            },
+            Dual2::from_value(0.03),
+            Dual2::from_value(1.0),
+            Dual2::from_value(0.02),
+            Dual2::from_value(0.5),
+            Dual2::from_value(0.0),
+            Dual2::from_value(0.3),
+        ),
+        Err(VolError::InvalidInput)
+    );
+
+    // 3. Unclamped Bartlett Normal SABR Greeks for negative rates (F = -0.005, beta = 0)
+    //    and zero-midpoint (F = -0.005, K = +0.005, beta = 0)
+    for strike_k in [-0.002, 0.005] {
+        type D2 = Dual2<2>;
+        let c = D2::from_value;
+        let spec_neg = HaganBartlettNormalSabrGreeksSpec {
+            forward_rate_f: D2::variable(-0.005, 0),
+            strike_rate_k: c(strike_k),
+            sabr_alpha: D2::variable(0.0065, 1),
+            sabr_beta: c(0.0),
+            sabr_rho: c(-0.30),
+            sabr_nu: c(0.45),
+            option_expiry_t: c(2.0),
+            ois_discount_factor_df: c(0.98),
+        };
+        let rep = try_evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks(&spec_neg)
+            .expect("negative-rate beta=0 Bartlett Greeks must succeed");
+        let vol_ref = try_normal_sabr_vol(-0.005, strike_k, 2.0, 0.0065, 0.0, -0.30, 0.45).unwrap();
+        assert!((rep.hagan_normal_implied_volatility.val - vol_ref).abs() < 1e-14);
+        assert!(
+            (rep.bachelier_call_option_price.d1[0] - rep.classic_hagan_sabr_delta.val).abs()
+                < 1e-13
+        );
+        for i in 0..2 {
+            assert!(
+                (rep.bachelier_call_option_price.d2[0][i] - rep.classic_hagan_sabr_delta.d1[i])
+                    .abs()
+                    < 1e-11
+            );
+        }
+        let dcall_dalpha =
+            rep.bartlett_vanna_volga_delta_correction / (spec_neg.sabr_rho * spec_neg.sabr_nu);
+        assert!((rep.bachelier_call_option_price.d1[1] - dcall_dalpha.val).abs() < 1e-13);
+
+        // ArenaTape parity on negative rates
+        let guard = TapeScope::guard_with_hessian();
+        let [f_tv, a_tv] = TapeScope::with_active(|t| [t.input(-0.005), t.input(0.0065)]);
+        let rep_tv = try_evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks(
+            &HaganBartlettNormalSabrGreeksSpec {
+                forward_rate_f: f_tv,
+                strike_rate_k: TapeVar::from_f64(strike_k),
+                sabr_alpha: a_tv,
+                sabr_beta: TapeVar::from_f64(0.0),
+                sabr_rho: TapeVar::from_f64(-0.30),
+                sabr_nu: TapeVar::from_f64(0.45),
+                option_expiry_t: TapeVar::from_f64(2.0),
+                ois_discount_factor_df: TapeVar::from_f64(0.98),
+            },
+        )
+        .unwrap();
+        let tape = guard.stop().unwrap();
+        let (val_tv, grad_tv, hess_tv) =
+            tape.value_grad_and_hessian(&rep_tv.bachelier_call_option_price, &[f_tv, a_tv]);
+        assert!((val_tv - rep.bachelier_call_option_price.val).abs() < 1e-15);
+        for i in 0..2 {
+            assert!((grad_tv[i] - rep.bachelier_call_option_price.d1[i]).abs() < 1e-12);
+            for j in 0..2 {
+                assert!((hess_tv[i][j] - rep.bachelier_call_option_price.d2[i][j]).abs() < 1e-10);
+            }
+        }
+    }
+
+    // 4. Unclamped Bartlett Normal SABR Greeks for sub-unity FX (F = 0.65, beta = 0.5)
+    {
+        type D2 = Dual2<2>;
+        let c = D2::from_value;
+        let spec_fx = HaganBartlettNormalSabrGreeksSpec {
+            forward_rate_f: D2::variable(0.65, 0),
+            strike_rate_k: c(0.62),
+            sabr_alpha: D2::variable(0.09, 1),
+            sabr_beta: c(0.5),
+            sabr_rho: c(-0.35),
+            sabr_nu: c(0.40),
+            option_expiry_t: c(1.0),
+            ois_discount_factor_df: c(0.97),
+        };
+        let rep = try_evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks(&spec_fx)
+            .expect("sub-unity FX Bartlett Greeks must succeed");
+        let legacy = evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks(&spec_fx);
+        assert!(
+            (rep.bachelier_call_option_price.val - legacy.bachelier_call_option_price.val).abs()
+                < 1e-15
+        );
+        assert!(
+            (rep.bachelier_call_option_price.d1[0] - rep.classic_hagan_sabr_delta.val).abs()
+                < 1e-12
+        );
+        let alpha_delta = rep.bartlett_vanna_volga_delta_correction
+            / (spec_fx.sabr_rho * spec_fx.sabr_nu / spec_fx.forward_rate_f.pow(spec_fx.sabr_beta));
+        assert!((rep.bachelier_call_option_price.d1[1] - alpha_delta.val).abs() < 1e-12);
+
+        let guard = TapeScope::guard_with_hessian();
+        let [f_tv, a_tv] = TapeScope::with_active(|t| [t.input(0.65), t.input(0.09)]);
+        let rep_tv = try_evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks(
+            &HaganBartlettNormalSabrGreeksSpec {
+                forward_rate_f: f_tv,
+                strike_rate_k: TapeVar::from_f64(0.62),
+                sabr_alpha: a_tv,
+                sabr_beta: TapeVar::from_f64(0.5),
+                sabr_rho: TapeVar::from_f64(-0.35),
+                sabr_nu: TapeVar::from_f64(0.40),
+                option_expiry_t: TapeVar::from_f64(1.0),
+                ois_discount_factor_df: TapeVar::from_f64(0.97),
+            },
+        )
+        .unwrap();
+        let tape = guard.stop().unwrap();
+        let (_, grad_tv, hess_tv) =
+            tape.value_grad_and_hessian(&rep_tv.bachelier_call_option_price, &[f_tv, a_tv]);
+        for i in 0..2 {
+            assert!((grad_tv[i] - rep.bachelier_call_option_price.d1[i]).abs() < 1e-12);
+            for j in 0..2 {
+                assert!((hess_tv[i][j] - rep.bachelier_call_option_price.d2[i][j]).abs() < 1e-10);
+            }
+        }
+    }
+
+    // 5. TapeScope::rollback_on_err leaves active tape length unchanged on invalid inputs
+    {
+        let guard = TapeScope::guard();
+        let f_tv = TapeScope::with_active(|t| t.input(0.03));
+        let alpha_tv = TapeScope::with_active(|t| t.input(0.02));
+        let bad_nu = TapeScope::with_active(|t| t.input(-0.1));
+        let bad_rho = TapeScope::with_active(|t| t.input(1.0));
+        let before = TapeScope::with_active(|t| t.len());
+
+        assert_eq!(
+            try_normal_sabr_vol(
+                f_tv,
+                TapeVar::from_f64(0.03),
+                TapeVar::from_f64(1.0),
+                alpha_tv,
+                TapeVar::from_f64(0.5),
+                TapeVar::from_f64(-0.2),
+                bad_nu,
+            ),
+            Err(VolError::InvalidInput)
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        assert_eq!(
+            try_normal_sabr_vol(
+                f_tv,
+                TapeVar::from_f64(0.03),
+                TapeVar::from_f64(1.0),
+                alpha_tv,
+                TapeVar::from_f64(0.5),
+                bad_rho,
+                TapeVar::from_f64(0.3),
+            ),
+            Err(VolError::InvalidInput)
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        assert_eq!(
+            try_evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks(
+                &HaganBartlettNormalSabrGreeksSpec {
+                    forward_rate_f: f_tv,
+                    strike_rate_k: TapeVar::from_f64(0.03),
+                    sabr_alpha: alpha_tv,
+                    sabr_beta: TapeVar::from_f64(0.5),
+                    sabr_rho: bad_rho,
+                    sabr_nu: TapeVar::from_f64(0.3),
+                    option_expiry_t: TapeVar::from_f64(1.0),
+                    ois_discount_factor_df: TapeVar::from_f64(0.97),
+                },
+            ),
+            Err(VolError::InvalidInput)
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        assert_eq!(
+            try_evaluate_hagan_bartlett_normal_sabr_minimum_variance_greeks(
+                &HaganBartlettNormalSabrGreeksSpec {
+                    forward_rate_f: TapeVar::from_f64(-0.005),
+                    strike_rate_k: TapeVar::from_f64(0.01),
+                    sabr_alpha: alpha_tv,
+                    sabr_beta: TapeVar::from_f64(0.5),
+                    sabr_rho: TapeVar::from_f64(-0.2),
+                    sabr_nu: bad_nu,
+                    option_expiry_t: TapeVar::from_f64(1.0),
+                    ois_discount_factor_df: TapeVar::from_f64(0.97),
+                },
+            ),
+            Err(VolError::InvalidInput)
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+        drop(guard.stop());
+    }
+}
+
+#[test]
+fn gamma_real_reflection_handles_half_integers_and_negative_poles() {
+    assert!((gamma_real(0.25_f64) - 3.625_609_908_221_908_3).abs() < 1e-12);
+    assert!((gamma_real(-0.5_f64) + 2.0 * std::f64::consts::PI.sqrt()).abs() < 1e-12);
+    let g_dual = gamma_real(Dual::<1>::variable(0.25, 0));
+    let h = 1e-6;
+    let fd = (gamma_real(0.25 + h) - gamma_real(0.25 - h)) / (2.0 * h);
+    assert!((g_dual.d[0] - fd).abs() < 1e-8);
+
+    for pole in [-1.0_f64, -2.0, -20.0, f64::NEG_INFINITY] {
+        assert!(gamma_real(pole).is_nan());
+        assert!(!gamma_real(Dual::<1>::variable(pole, 0)).all_lanes_finite());
+    }
+}

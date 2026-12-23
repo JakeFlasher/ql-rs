@@ -1,12 +1,12 @@
-//! Extended R12 statistical timing and hard numerical-parity benchmark suites covering:
+//! Extended statistical timing and hard numerical-parity benchmark suites covering:
 //! 1. Kienitz–Lawson–Swayne shifted-SABR 1D PDE density vs fine-substep implicit FD + Carr–Madan
 //! 2. Brigo–Mercurio / Jamshidian CIR++ single-name CDS options & JY ZCIIS/YoY convexity vs CRN MC
 //! 3. Vectorized two-stage polynomial ridge Regression DIM + MVA vs nested sub-simulation VaR
 //! 4. Commodity APO Turnbull–Wakeman + Schwartz-1F Jamshidian Swaption vs MC / Gauss–Hermite
 //! 5. Dated TARF 2D $(S, A)$ Markov bicubic-spline AD Greeks vs CRN central-FD Monte Carlo
 //!
-//! These 5 suites extend [`crate::extended_parity_suite_registry`] from 10 to 15 suites
-//! while leaving the frozen 210-suite [`crate::benchmark_suite_registry`] untouched.
+//! Registered in [`crate::extended_parity_suite_registry`] separately from the
+//! frozen 210-suite [`crate::benchmark_suite_registry`].
 
 use std::hint::black_box;
 

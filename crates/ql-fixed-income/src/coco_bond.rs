@@ -1,10 +1,59 @@
 use crate::convertible_bond::{
-    ConvertibleBondError, TridiagonalFactors, assert_finite, assert_nonnegative, assert_positive,
-    check_coupon_times, coupon_step_table, diffusion_stencil, tf_step_discounts,
-    validate_coupon_times, validated_crr_step,
+    ConvertibleBondError, TridiagonalFactors, check_coupon_times, coupon_step_table,
+    diffusion_stencil, tf_step_discounts, try_crr_step,
 };
 use ql_ad::Real;
 use ql_vol::black_scholes_price;
+
+/// Typed errors returned by checked CoCo bond and bail-in capital waterfall pricers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CocoBondError {
+    #[error("invalid CoCo bond input: {0}")]
+    InvalidInput(&'static str),
+    #[error("invalid CoCo numerical grid: {0}")]
+    InvalidGrid(&'static str),
+    #[error("non-finite CoCo bond value or AD derivative lane")]
+    NonFinite,
+}
+
+fn require_positive_coco<T: Real>(
+    values: impl IntoIterator<Item = T>,
+    message: &'static str,
+) -> Result<(), CocoBondError> {
+    for v in values {
+        if !v.all_lanes_finite() {
+            return Err(CocoBondError::NonFinite);
+        }
+        if v.val() <= 0.0 {
+            return Err(CocoBondError::InvalidInput(message));
+        }
+    }
+    Ok(())
+}
+
+fn require_nonnegative_coco<T: Real>(
+    values: impl IntoIterator<Item = T>,
+    message: &'static str,
+) -> Result<(), CocoBondError> {
+    for v in values {
+        if !v.all_lanes_finite() {
+            return Err(CocoBondError::NonFinite);
+        }
+        if v.val() < 0.0 {
+            return Err(CocoBondError::InvalidInput(message));
+        }
+    }
+    Ok(())
+}
+
+fn require_finite_coco<T: Real>(values: impl IntoIterator<Item = T>) -> Result<(), CocoBondError> {
+    for v in values {
+        if !v.all_lanes_finite() {
+            return Err(CocoBondError::NonFinite);
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Copy, PartialEq)]
 pub struct AcharyaFedsBankRunAndCocoSpec<T: Real = f64> {
@@ -121,24 +170,8 @@ fn hit_probability<T: Real>(
     ell: T,
     exp_factor: T,
 ) -> T {
-    if s.trigger_barrier.val() <= 0.0 {
-        return T::zero();
-    }
-    if s.spot.val() <= s.trigger_barrier.val() {
-        return T::one();
-    }
-    if t <= 0.0 {
-        return T::zero();
-    }
-    if s.eq_vol.val() <= 1e-14 {
-        return if (s.spot * (drift * t).exp()).val() <= s.trigger_barrier.val() {
-            T::one()
-        } else {
-            T::zero()
-        };
-    }
     let drift_t = if stock_weight { drift + sig2 } else { drift };
-    let exp_factor_t = if stock_weight {
+    let exp_factor_t = if stock_weight && s.eq_vol.val() > 1e-12 {
         (T::from_f64(2.0) * drift_t * ell / sig2).exp()
     } else {
         exp_factor
@@ -196,7 +229,7 @@ pub fn try_price_coco_bond_ds<T: Real>(
         let sig2 = s.eq_vol * s.eq_vol;
         let drift = s.rate - s.div_yield - sig2 * T::from_f64(0.5);
         let hit_params_valid =
-            s.trigger_barrier.val() > 0.0 && s.spot.val() > 0.0 && s.eq_vol.val() > 1e-14;
+            s.trigger_barrier.val() > 0.0 && s.spot.val() > 0.0 && s.eq_vol.val() > 1e-12;
         let ell = if hit_params_valid {
             (s.trigger_barrier / s.spot).ln()
         } else {
@@ -549,77 +582,100 @@ pub fn price_coupled_coco_mandatory_lattice<T: Real>(
     spec: &CoupledCoCoMandatoryLatticeSpec<T>,
     steps: usize,
 ) -> CoupledCoCoMandatoryLatticeReport<T> {
-    assert!(steps > 0, "steps must be positive");
-    validate_coupled_coco(spec);
-    let n = steps;
-    let dt = spec.maturity / n as f64;
-    let (up, down, p) = validated_crr_step(spec.rate - spec.div_yield, spec.vol, dt);
-    let q = T::one() - p;
-    let (_, discount) = tf_step_discounts(spec.rate, spec.credit_spread, dt);
-    let coupons = coupled_coco_coupons(spec, n);
-    let mut up_pows = vec![T::one(); n + 1];
-    let mut down_pows = vec![T::one(); n + 1];
-    for i in 1..=n {
-        up_pows[i] = up_pows[i - 1] * up;
-        down_pows[i] = down_pows[i - 1] * down;
-    }
-    // Columns: paid coupons, cancelled coupons, trigger payoff, terminal payoff,
-    // undiscounted trigger probability.
-    let mut values = vec![[T::zero(); 5]; n + 1];
-    for k in (0..=n).rev() {
-        let time = dt * k as f64;
-        for j in 0..=k {
-            let spot = spec.spot * up_pows[k - j] * down_pows[j];
-            let capital = spec.initial_cet1_ratio
-                * (spec.cet1_equity_beta * (spot / spec.spot).ln() + spec.cet1_drift * time).exp();
-            let triggered = spec.ponv_declared || capital.val() <= spec.cet1_trigger.val();
-            let mut node = [T::zero(); 5];
-            if triggered {
-                node[2] = coupled_coco_trigger_payoff(spec, spot);
-                node[4] = T::one();
-            } else {
-                if k == n {
-                    node[3] = coupled_coco_terminal_payoff(spec, spot);
-                } else {
-                    for (column, value) in node.iter_mut().enumerate() {
-                        *value = p * values[j][column] + q * values[j + 1][column];
-                        if column != 4 {
-                            *value *= discount;
-                        }
-                    }
-                }
-                if capital.val() < spec.mda_threshold.val() {
-                    node[1] += coupons[k];
-                } else {
-                    node[0] += coupons[k];
-                }
-            }
-            assert!(
-                node.iter().all(|v| v.val().is_finite()),
-                "non-finite CoCo lattice value"
-            );
-            values[j] = node;
-        }
-    }
-    let [
-        coupon_pv,
-        cancelled_coupon_pv,
-        trigger_settlement_pv,
-        terminal_conversion_pv,
-        trigger_probability,
-    ] = values[0];
-    CoupledCoCoMandatoryLatticeReport {
-        total_price: coupon_pv + trigger_settlement_pv + terminal_conversion_pv,
-        coupon_pv,
-        cancelled_coupon_pv,
-        trigger_settlement_pv,
-        terminal_conversion_pv,
-        trigger_probability,
-    }
+    try_price_coupled_coco_mandatory_lattice(spec, steps)
+        .expect("invalid coupled CoCo mandatory lattice")
 }
 
-fn validate_coupled_coco<T: Real>(spec: &CoupledCoCoMandatoryLatticeSpec<T>) {
-    assert_positive(
+/// Checked recombining equity/CET1 lattice, rolling back any active AD tape on error.
+pub fn try_price_coupled_coco_mandatory_lattice<T: Real>(
+    spec: &CoupledCoCoMandatoryLatticeSpec<T>,
+    steps: usize,
+) -> Result<CoupledCoCoMandatoryLatticeReport<T>, CocoBondError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if steps == 0 {
+            return Err(CocoBondError::InvalidGrid("steps must be positive"));
+        }
+        try_validate_coupled_coco(spec)?;
+        let n = steps;
+        let dt = spec.maturity / n as f64;
+        let (up, down, p) =
+            try_crr_step(spec.rate - spec.div_yield, spec.vol, dt).map_err(|e| match e {
+                ConvertibleBondError::InvalidInput(msg) => CocoBondError::InvalidGrid(msg),
+                ConvertibleBondError::NonFiniteValue => CocoBondError::NonFinite,
+            })?;
+        let q = T::one() - p;
+        let (_, discount) = tf_step_discounts(spec.rate, spec.credit_spread, dt);
+        let coupons = try_coupled_coco_coupons(spec, n)?;
+        let mut up_pows = vec![T::one(); n + 1];
+        let mut down_pows = vec![T::one(); n + 1];
+        for i in 1..=n {
+            up_pows[i] = up_pows[i - 1] * up;
+            down_pows[i] = down_pows[i - 1] * down;
+        }
+        // Columns: paid coupons, cancelled coupons, trigger payoff, terminal payoff,
+        // undiscounted trigger probability.
+        let mut values = vec![[T::zero(); 5]; n + 1];
+        for k in (0..=n).rev() {
+            let time = dt * k as f64;
+            for j in 0..=k {
+                let spot = spec.spot * up_pows[k - j] * down_pows[j];
+                let capital = spec.initial_cet1_ratio
+                    * (spec.cet1_equity_beta * (spot / spec.spot).ln() + spec.cet1_drift * time)
+                        .exp();
+                let triggered = spec.ponv_declared || capital.val() <= spec.cet1_trigger.val();
+                let mut node = [T::zero(); 5];
+                if triggered {
+                    node[2] = coupled_coco_trigger_payoff(spec, spot);
+                    node[4] = T::one();
+                } else {
+                    if k == n {
+                        node[3] = coupled_coco_terminal_payoff(spec, spot);
+                    } else {
+                        for (column, value) in node.iter_mut().enumerate() {
+                            *value = p * values[j][column] + q * values[j + 1][column];
+                            if column != 4 {
+                                *value *= discount;
+                            }
+                        }
+                    }
+                    if capital.val() < spec.mda_threshold.val() {
+                        node[1] += coupons[k];
+                    } else {
+                        node[0] += coupons[k];
+                    }
+                }
+                if !node.iter().all(Real::all_lanes_finite) {
+                    return Err(CocoBondError::NonFinite);
+                }
+                values[j] = node;
+            }
+        }
+        let [
+            coupon_pv,
+            cancelled_coupon_pv,
+            trigger_settlement_pv,
+            terminal_conversion_pv,
+            trigger_probability,
+        ] = values[0];
+        let total_price = coupon_pv + trigger_settlement_pv + terminal_conversion_pv;
+        if !total_price.all_lanes_finite() {
+            return Err(CocoBondError::NonFinite);
+        }
+        Ok(CoupledCoCoMandatoryLatticeReport {
+            total_price,
+            coupon_pv,
+            cancelled_coupon_pv,
+            trigger_settlement_pv,
+            terminal_conversion_pv,
+            trigger_probability,
+        })
+    })
+}
+
+fn try_validate_coupled_coco<T: Real>(
+    spec: &CoupledCoCoMandatoryLatticeSpec<T>,
+) -> Result<(), CocoBondError> {
+    require_positive_coco(
         [
             spec.spot,
             spec.face_value,
@@ -629,12 +685,9 @@ fn validate_coupled_coco<T: Real>(spec: &CoupledCoCoMandatoryLatticeSpec<T>) {
             spec.initial_cet1_ratio,
         ],
         "spot, principal, maturity, strikes and initial CET1 must be positive",
-    );
-    assert_finite(
-        [spec.rate, spec.div_yield, spec.cet1_drift],
-        "rates must be finite",
-    );
-    assert_nonnegative(
+    )?;
+    require_finite_coco([spec.rate, spec.div_yield, spec.cet1_drift])?;
+    require_nonnegative_coco(
         [
             spec.vol,
             spec.credit_spread,
@@ -644,25 +697,40 @@ fn validate_coupled_coco<T: Real>(spec: &CoupledCoCoMandatoryLatticeSpec<T>) {
             spec.cet1_trigger,
         ],
         "volatility, spread, coupon and capital parameters must be non-negative",
-    );
-    assert!(
-        spec.lower_strike.val() <= spec.upper_strike.val(),
-        "mandatory strikes must be ordered"
-    );
-    assert!(
-        spec.cet1_trigger.val() <= spec.mda_threshold.val(),
-        "MDA threshold must not be below the absorption trigger"
-    );
-    match spec.trigger_payoff {
-        CocoTriggerPayoff::WriteDown { recovery_fraction } => assert!(
-            recovery_fraction.val().is_finite() && (0.0..=1.0).contains(&recovery_fraction.val()),
-            "write-down recovery must be in [0, 1]"
-        ),
-        CocoTriggerPayoff::EquityConversion { conversion_price } => assert!(
-            conversion_price.val().is_finite() && conversion_price.val() > 0.0,
-            "conversion floor must be positive"
-        ),
+    )?;
+    if spec.lower_strike.val() > spec.upper_strike.val() {
+        return Err(CocoBondError::InvalidInput(
+            "mandatory strikes must be ordered",
+        ));
     }
+    if spec.cet1_trigger.val() > spec.mda_threshold.val() {
+        return Err(CocoBondError::InvalidInput(
+            "MDA threshold must not be below the absorption trigger",
+        ));
+    }
+    match spec.trigger_payoff {
+        CocoTriggerPayoff::WriteDown { recovery_fraction } => {
+            if !recovery_fraction.all_lanes_finite() {
+                return Err(CocoBondError::NonFinite);
+            }
+            if !(0.0..=1.0).contains(&recovery_fraction.val()) {
+                return Err(CocoBondError::InvalidInput(
+                    "write-down recovery must be in [0, 1]",
+                ));
+            }
+        }
+        CocoTriggerPayoff::EquityConversion { conversion_price } => {
+            if !conversion_price.all_lanes_finite() {
+                return Err(CocoBondError::NonFinite);
+            }
+            if conversion_price.val() <= 0.0 {
+                return Err(CocoBondError::InvalidInput(
+                    "conversion floor must be positive",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -707,7 +775,12 @@ struct CocoAdi<T: Real> {
     absorbing: bool,
 }
 impl<T: Real> CocoAdi<T> {
-    fn build_x_factors(x: &[[T; 3]], discount: T, h: T, discounted: bool) -> TridiagonalFactors<T> {
+    fn try_build_x_factors(
+        x: &[[T; 3]],
+        discount: T,
+        h: T,
+        discounted: bool,
+    ) -> Result<TridiagonalFactors<T>, CocoBondError> {
         let len = x.len();
         let disc_term = if discounted {
             discount * 0.5
@@ -722,16 +795,19 @@ impl<T: Real> CocoAdi<T> {
             diag.push(T::one() - h * (a[1] - disc_term));
             upper.push(-h * a[2]);
         }
-        TridiagonalFactors::new(lower, diag, upper)
+        TridiagonalFactors::try_new(lower, diag, upper).map_err(|e| match e {
+            ConvertibleBondError::InvalidInput(msg) => CocoBondError::InvalidGrid(msg),
+            ConvertibleBondError::NonFiniteValue => CocoBondError::NonFinite,
+        })
     }
 
-    fn build_y_factors(
+    fn try_build_y_factors(
         y: &[[T; 3]],
         discount: T,
         h: T,
         absorbing: bool,
         discounted: bool,
-    ) -> TridiagonalFactors<T> {
+    ) -> Result<TridiagonalFactors<T>, CocoBondError> {
         let len = y.len();
         let disc_term = if discounted {
             discount * 0.5
@@ -752,7 +828,10 @@ impl<T: Real> CocoAdi<T> {
                 upper.push(-h * a[2]);
             }
         }
-        TridiagonalFactors::new(lower, diag, upper)
+        TridiagonalFactors::try_new(lower, diag, upper).map_err(|e| match e {
+            ConvertibleBondError::InvalidInput(msg) => CocoBondError::InvalidGrid(msg),
+            ConvertibleBondError::NonFiniteValue => CocoBondError::NonFinite,
+        })
     }
 
     fn pin(&self, u: &mut [[T; 5]]) {
@@ -871,205 +950,247 @@ pub fn price_coupled_coco_mandatory_adi_pde<T: Real>(
     spec: &CoupledCoCoMandatoryLatticeSpec<T>,
     config: &CoupledCoCoMandatoryPdeConfig<T>,
 ) -> CoupledCoCoMandatoryLatticeReport<T> {
-    validate_coupled_coco(spec);
-    assert!(
-        config.spot_nodes >= 7 && config.cet1_nodes >= 5 && config.time_steps >= 2,
-        "invalid PDE grid"
-    );
-    assert_nonnegative(
-        [
-            config.cet1_idiosyncratic_vol,
-            config.cet1_mean_reversion_speed,
-        ],
-        "invalid CET1 dynamics",
-    );
-    assert!(config.cet1_long_run_ratio.val().is_finite() && config.cet1_long_run_ratio.val() > 0.0);
-    assert!(config.spot_std_devs.is_finite() && config.spot_std_devs >= 2.0);
-    assert!(config.cet1_upper_multiple.is_finite() && config.cet1_upper_multiple > 1.05);
-    let dt = spec.maturity / config.time_steps as f64;
-    let coupons = coupled_coco_coupons(spec, config.time_steps);
-    let payoff = |spot| coupled_coco_trigger_payoff(spec, spot);
-    let report = |v: [T; 5]| CoupledCoCoMandatoryLatticeReport {
-        total_price: v[0] + v[2] + v[3],
-        coupon_pv: v[0],
-        cancelled_coupon_pv: v[1],
-        trigger_settlement_pv: v[2],
-        terminal_conversion_pv: v[3],
-        trigger_probability: v[4],
-    };
-    if spec.ponv_declared || spec.initial_cet1_ratio.val() <= spec.cet1_trigger.val() {
-        return report([T::zero(), T::zero(), payoff(spec.spot), T::zero(), T::one()]);
-    }
-    let nx = config.spot_nodes;
-    let ny = config.cet1_nodes;
-    let variance = spec.vol * spec.vol;
-    let drift = spec.rate - spec.div_yield - variance * 0.5;
-    let abs_drift = if drift.val() < 0.0 { -drift } else { drift };
-    let xmax = (spec.vol * spec.maturity.sqrt() * config.spot_std_devs + abs_drift * spec.maturity)
-        .max_val(T::from_f64(0.5));
-    let yvariance = spec.cet1_equity_beta * spec.cet1_equity_beta * variance
-        + config.cet1_idiosyncratic_vol * config.cet1_idiosyncratic_vol;
-    let absorbing = spec.cet1_trigger.val() > 0.0;
-    // With no trigger, center a nonabsorbing log-capital mesh on current CET1.
-    let y0 = if absorbing {
-        (spec.initial_cet1_ratio / spec.cet1_trigger).ln()
-    } else {
-        let diffusion = if yvariance.val() > 0.0 {
-            (yvariance * spec.maturity).sqrt() * config.spot_std_devs
-        } else {
-            T::zero()
-        };
-        let capital_drift = spec.cet1_equity_beta * drift + spec.cet1_drift;
-        let absolute = if capital_drift.val() < 0.0 {
-            -capital_drift
-        } else {
-            capital_drift
-        };
-        (diffusion + absolute * spec.maturity).max_val(T::from_f64(0.5))
-    };
-    let target = y0 + (config.cet1_long_run_ratio / spec.initial_cet1_ratio).ln();
-    let ymax = if absorbing {
-        (y0 + T::from_f64(0.5)).max_val(
-            (spec.initial_cet1_ratio / spec.cet1_trigger * config.cet1_upper_multiple)
-                .max_val(T::from_f64(2.0))
-                .ln(),
-        )
-    } else {
-        y0 * 2.0
-    };
-    let dx = xmax * 2.0 / (nx - 1) as f64;
-    let dy = ymax / (ny - 1) as f64;
-    let mut x = vec![diffusion_stencil(variance, drift, dx); nx];
-    let lower_inward = drift.max_val(T::zero()) / dx;
-    let upper_inward = (-drift).max_val(T::zero()) / dx;
-    x[0] = [T::zero(), -lower_inward, lower_inward];
-    x[nx - 1] = [upper_inward, -upper_inward, T::zero()];
-    let mut y = Vec::with_capacity(ny);
-    for j in 0..ny {
-        let mu = spec.cet1_equity_beta * drift
-            + spec.cet1_drift
-            + config.cet1_mean_reversion_speed * (target - dy * j as f64);
-        y.push(if j == ny - 1 {
-            let inward = (-mu).max_val(T::zero()) / dy;
-            [inward, -inward, T::zero()]
-        } else if j == 0 {
-            let inward = mu.max_val(T::zero()) / dy;
-            [T::zero(), -inward, inward]
-        } else {
-            diffusion_stencil(yvariance, mu, dy)
-        });
-    }
-    let spots: Vec<T> = (0..nx)
-        .map(|i| spec.spot * (-xmax + dx * i as f64).exp())
-        .collect();
-    let discount = spec.rate + spec.credit_spread;
-    let half_dt = dt * 0.5;
-    let x_disc = CocoAdi::build_x_factors(&x, discount, half_dt, true);
-    let x_prob = CocoAdi::build_x_factors(&x, discount, half_dt, false);
-    let y_disc = CocoAdi::build_y_factors(&y, discount, half_dt, absorbing, true);
-    let y_prob = CocoAdi::build_y_factors(&y, discount, half_dt, absorbing, false);
-    let adi = CocoAdi {
-        nx,
-        ny,
-        x,
-        y,
-        x_disc,
-        x_prob,
-        y_disc,
-        y_prob,
-        cross: spec.cet1_equity_beta * variance / (dx * dy) * 0.25,
-        discount,
-        boundary: spots
-            .iter()
-            .map(|&s| [T::zero(), T::zero(), payoff(s), T::zero(), T::one()])
-            .collect(),
-        absorbing,
-    };
-    let mut u = vec![[T::zero(); 5]; nx * ny];
-    let mut a0 = vec![[T::zero(); 5]; nx * ny];
-    let mut a1 = vec![[T::zero(); 5]; nx * ny];
-    let mut a2 = vec![[T::zero(); 5]; nx * ny];
-    let mut predictor = vec![[T::zero(); 5]; nx * ny];
-    let mut first = vec![[T::zero(); 5]; nx * ny];
-    let mut next = vec![[T::zero(); 5]; nx * ny];
-    let mut corrected = vec![[T::zero(); 5]; nx * ny];
-    let mut solution = vec![T::zero(); nx.max(ny)];
-    let add_coupon = |u: &mut [[T; 5]], coupon: T| {
-        for i in 0..nx {
-            for j in 0..ny {
-                if absorbing && j == 0 {
-                    continue;
-                }
-                let capital = spec.initial_cet1_ratio * (dy * j as f64 - y0).exp();
-                let m = if capital.val() < spec.mda_threshold.val() {
-                    1
-                } else {
-                    0
-                };
-                u[i * ny + j][m] += coupon;
-            }
-        }
-    };
-    for i in 0..nx {
-        for j in 0..ny {
-            u[i * ny + j][3] = coupled_coco_terminal_payoff(spec, spots[i]);
-        }
-    }
-    adi.pin(&mut u);
-    add_coupon(&mut u, coupons[config.time_steps]);
-    for k in (0..config.time_steps).rev() {
-        // Predictor followed by the two directional solves. Each solve subtracts
-        // theta * dt * A_j(u), using the same old state in both CS passes.
-        adi.apply_into(&u, 0, &mut a0);
-        adi.apply_into(&u, 1, &mut a1);
-        adi.apply_into(&u, 2, &mut a2);
-        predictor.copy_from_slice(&u);
-        for n in 0..u.len() {
-            for m in 0..5 {
-                predictor[n][m] += dt * (a0[n][m] + a1[n][m] + a2[n][m]);
-            }
-        }
-        adi.pin(&mut predictor);
-        adi.sweep_into(&predictor, &a1, half_dt, 1, &mut solution, &mut first);
-        adi.sweep_into(&first, &a2, half_dt, 2, &mut solution, &mut next);
-        // A zero primal cross coefficient can still carry an AD derivative.
-        adi.apply_into(&next, 0, &mut corrected);
-        for n in 0..u.len() {
-            for m in 0..5 {
-                predictor[n][m] += half_dt * (corrected[n][m] - a0[n][m]);
-            }
-        }
-        adi.pin(&mut predictor);
-        adi.sweep_into(&predictor, &a1, half_dt, 1, &mut solution, &mut first);
-        adi.sweep_into(&first, &a2, half_dt, 2, &mut solution, &mut next);
-        add_coupon(&mut next, coupons[k]);
-        std::mem::swap(&mut u, &mut next);
-    }
-    let ix = (nx - 1) / 2;
-    let wx = T::from_f64((nx - 1) as f64 * 0.5 - ix as f64);
-    let jy = ((y0 / dy).val().floor() as usize).min(ny - 2);
-    let wy = y0 / dy - T::from_f64(jy as f64);
-    let v = std::array::from_fn(|m| {
-        let at = |i: usize| u[i * ny + jy][m] * (T::one() - wy) + u[i * ny + jy + 1][m] * wy;
-        at(ix) * (T::one() - wx) + at(ix + 1) * wx
-    });
-    assert!(
-        v.iter().all(|v| v.val().is_finite()),
-        "non-finite CoCo PDE value"
-    );
-    report(v)
+    try_price_coupled_coco_mandatory_adi_pde(spec, config)
+        .expect("invalid coupled CoCo mandatory ADI PDE")
 }
 
-fn coupled_coco_coupons<T: Real>(spec: &CoupledCoCoMandatoryLatticeSpec<T>, n: usize) -> Vec<T> {
-    validate_coupon_times(&spec.coupon_times, spec.maturity);
-    coupon_step_table(
+/// Checked continuously monitored log-spot/log-CET1 Craig–Sneyd solver (theta = 1/2),
+/// rolling back any active AD tape on error.
+pub fn try_price_coupled_coco_mandatory_adi_pde<T: Real>(
+    spec: &CoupledCoCoMandatoryLatticeSpec<T>,
+    config: &CoupledCoCoMandatoryPdeConfig<T>,
+) -> Result<CoupledCoCoMandatoryLatticeReport<T>, CocoBondError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        try_validate_coupled_coco(spec)?;
+        if config.spot_nodes < 7 || config.cet1_nodes < 5 || config.time_steps < 2 {
+            return Err(CocoBondError::InvalidGrid(
+                "spot_nodes >= 7, cet1_nodes >= 5 and time_steps >= 2 required",
+            ));
+        }
+        require_nonnegative_coco(
+            [
+                config.cet1_idiosyncratic_vol,
+                config.cet1_mean_reversion_speed,
+            ],
+            "CET1 idiosyncratic vol and mean-reversion speed must be non-negative",
+        )?;
+        require_positive_coco(
+            [config.cet1_long_run_ratio],
+            "CET1 long-run ratio must be positive",
+        )?;
+        if !config.spot_std_devs.is_finite() || !config.cet1_upper_multiple.is_finite() {
+            return Err(CocoBondError::NonFinite);
+        }
+        if config.spot_std_devs < 2.0 {
+            return Err(CocoBondError::InvalidGrid("spot_std_devs must be >= 2.0"));
+        }
+        if config.cet1_upper_multiple <= 1.05 {
+            return Err(CocoBondError::InvalidGrid(
+                "cet1_upper_multiple must be > 1.05",
+            ));
+        }
+        let dt = spec.maturity / config.time_steps as f64;
+        let coupons = try_coupled_coco_coupons(spec, config.time_steps)?;
+        let payoff = |spot| coupled_coco_trigger_payoff(spec, spot);
+        let build_report =
+            |v: [T; 5]| -> Result<CoupledCoCoMandatoryLatticeReport<T>, CocoBondError> {
+                let total_price = v[0] + v[2] + v[3];
+                if !v.iter().all(Real::all_lanes_finite) || !total_price.all_lanes_finite() {
+                    return Err(CocoBondError::NonFinite);
+                }
+                Ok(CoupledCoCoMandatoryLatticeReport {
+                    total_price,
+                    coupon_pv: v[0],
+                    cancelled_coupon_pv: v[1],
+                    trigger_settlement_pv: v[2],
+                    terminal_conversion_pv: v[3],
+                    trigger_probability: v[4],
+                })
+            };
+        if spec.ponv_declared || spec.initial_cet1_ratio.val() <= spec.cet1_trigger.val() {
+            return build_report([T::zero(), T::zero(), payoff(spec.spot), T::zero(), T::one()]);
+        }
+        let nx = config.spot_nodes;
+        let ny = config.cet1_nodes;
+        let variance = spec.vol * spec.vol;
+        let drift = spec.rate - spec.div_yield - variance * 0.5;
+        let abs_drift = if drift.val() < 0.0 { -drift } else { drift };
+        let xmax = (spec.vol * spec.maturity.sqrt() * config.spot_std_devs
+            + abs_drift * spec.maturity)
+            .max_val(T::from_f64(0.5));
+        let yvariance = spec.cet1_equity_beta * spec.cet1_equity_beta * variance
+            + config.cet1_idiosyncratic_vol * config.cet1_idiosyncratic_vol;
+        let absorbing = spec.cet1_trigger.val() > 0.0;
+        // With no trigger, center a nonabsorbing log-capital mesh on current CET1.
+        let y0 = if absorbing {
+            (spec.initial_cet1_ratio / spec.cet1_trigger).ln()
+        } else {
+            let diffusion = if yvariance.val() > 0.0 {
+                (yvariance * spec.maturity).sqrt() * config.spot_std_devs
+            } else {
+                T::zero()
+            };
+            let capital_drift = spec.cet1_equity_beta * drift + spec.cet1_drift;
+            let absolute = if capital_drift.val() < 0.0 {
+                -capital_drift
+            } else {
+                capital_drift
+            };
+            (diffusion + absolute * spec.maturity).max_val(T::from_f64(0.5))
+        };
+        let target = y0 + (config.cet1_long_run_ratio / spec.initial_cet1_ratio).ln();
+        let ymax = if absorbing {
+            (y0 + T::from_f64(0.5)).max_val(
+                (spec.initial_cet1_ratio / spec.cet1_trigger * config.cet1_upper_multiple)
+                    .max_val(T::from_f64(2.0))
+                    .ln(),
+            )
+        } else {
+            y0 * 2.0
+        };
+        let dx = xmax * 2.0 / (nx - 1) as f64;
+        let dy = ymax / (ny - 1) as f64;
+        let mut x = vec![diffusion_stencil(variance, drift, dx); nx];
+        let lower_inward = drift.max_val(T::zero()) / dx;
+        let upper_inward = (-drift).max_val(T::zero()) / dx;
+        x[0] = [T::zero(), -lower_inward, lower_inward];
+        x[nx - 1] = [upper_inward, -upper_inward, T::zero()];
+        let mut y = Vec::with_capacity(ny);
+        for j in 0..ny {
+            let mu = spec.cet1_equity_beta * drift
+                + spec.cet1_drift
+                + config.cet1_mean_reversion_speed * (target - dy * j as f64);
+            y.push(if j == ny - 1 {
+                let inward = (-mu).max_val(T::zero()) / dy;
+                [inward, -inward, T::zero()]
+            } else if j == 0 {
+                let inward = mu.max_val(T::zero()) / dy;
+                [T::zero(), -inward, inward]
+            } else {
+                diffusion_stencil(yvariance, mu, dy)
+            });
+        }
+        let spots: Vec<T> = (0..nx)
+            .map(|i| spec.spot * (-xmax + dx * i as f64).exp())
+            .collect();
+        let discount = spec.rate + spec.credit_spread;
+        let half_dt = dt * 0.5;
+        let x_disc = CocoAdi::try_build_x_factors(&x, discount, half_dt, true)?;
+        let x_prob = CocoAdi::try_build_x_factors(&x, discount, half_dt, false)?;
+        let y_disc = CocoAdi::try_build_y_factors(&y, discount, half_dt, absorbing, true)?;
+        let y_prob = CocoAdi::try_build_y_factors(&y, discount, half_dt, absorbing, false)?;
+        let adi = CocoAdi {
+            nx,
+            ny,
+            x,
+            y,
+            x_disc,
+            x_prob,
+            y_disc,
+            y_prob,
+            cross: spec.cet1_equity_beta * variance / (dx * dy) * 0.25,
+            discount,
+            boundary: spots
+                .iter()
+                .map(|&s| [T::zero(), T::zero(), payoff(s), T::zero(), T::one()])
+                .collect(),
+            absorbing,
+        };
+        let mut u = vec![[T::zero(); 5]; nx * ny];
+        let mut a0 = vec![[T::zero(); 5]; nx * ny];
+        let mut a1 = vec![[T::zero(); 5]; nx * ny];
+        let mut a2 = vec![[T::zero(); 5]; nx * ny];
+        let mut predictor = vec![[T::zero(); 5]; nx * ny];
+        let mut first = vec![[T::zero(); 5]; nx * ny];
+        let mut next = vec![[T::zero(); 5]; nx * ny];
+        let mut corrected = vec![[T::zero(); 5]; nx * ny];
+        let mut solution = vec![T::zero(); nx.max(ny)];
+        let add_coupon = |u: &mut [[T; 5]], coupon: T| {
+            for i in 0..nx {
+                for j in 0..ny {
+                    if absorbing && j == 0 {
+                        continue;
+                    }
+                    let capital = spec.initial_cet1_ratio * (dy * j as f64 - y0).exp();
+                    let m = if capital.val() < spec.mda_threshold.val() {
+                        1
+                    } else {
+                        0
+                    };
+                    u[i * ny + j][m] += coupon;
+                }
+            }
+        };
+        for i in 0..nx {
+            for j in 0..ny {
+                u[i * ny + j][3] = coupled_coco_terminal_payoff(spec, spots[i]);
+            }
+        }
+        adi.pin(&mut u);
+        add_coupon(&mut u, coupons[config.time_steps]);
+        for k in (0..config.time_steps).rev() {
+            // Predictor followed by the two directional solves. Each solve subtracts
+            // theta * dt * A_j(u), using the same old state in both CS passes.
+            adi.apply_into(&u, 0, &mut a0);
+            adi.apply_into(&u, 1, &mut a1);
+            adi.apply_into(&u, 2, &mut a2);
+            predictor.copy_from_slice(&u);
+            for n in 0..u.len() {
+                for m in 0..5 {
+                    predictor[n][m] += dt * (a0[n][m] + a1[n][m] + a2[n][m]);
+                }
+            }
+            adi.pin(&mut predictor);
+            adi.sweep_into(&predictor, &a1, half_dt, 1, &mut solution, &mut first);
+            adi.sweep_into(&first, &a2, half_dt, 2, &mut solution, &mut next);
+            // A zero primal cross coefficient can still carry an AD derivative.
+            adi.apply_into(&next, 0, &mut corrected);
+            for n in 0..u.len() {
+                for m in 0..5 {
+                    predictor[n][m] += half_dt * (corrected[n][m] - a0[n][m]);
+                }
+            }
+            adi.pin(&mut predictor);
+            adi.sweep_into(&predictor, &a1, half_dt, 1, &mut solution, &mut first);
+            adi.sweep_into(&first, &a2, half_dt, 2, &mut solution, &mut next);
+            add_coupon(&mut next, coupons[k]);
+            std::mem::swap(&mut u, &mut next);
+        }
+        let ix = (nx - 1) / 2;
+        let wx = T::from_f64((nx - 1) as f64 * 0.5 - ix as f64);
+        let jy = ((y0 / dy).val().floor() as usize).min(ny - 2);
+        let wy = y0 / dy - T::from_f64(jy as f64);
+        let v = std::array::from_fn(|m| {
+            let at = |i: usize| u[i * ny + jy][m] * (T::one() - wy) + u[i * ny + jy + 1][m] * wy;
+            at(ix) * (T::one() - wx) + at(ix + 1) * wx
+        });
+        build_report(v)
+    })
+}
+
+fn try_coupled_coco_coupons<T: Real>(
+    spec: &CoupledCoCoMandatoryLatticeSpec<T>,
+    n: usize,
+) -> Result<Vec<T>, CocoBondError> {
+    if spec.coupon_times.iter().any(|t| !t.all_lanes_finite()) {
+        return Err(CocoBondError::NonFinite);
+    }
+    check_coupon_times(
+        spec.coupon_times.iter().map(|t| t.val()),
+        spec.maturity.val(),
+    )
+    .map_err(|e| match e {
+        ConvertibleBondError::InvalidInput(msg) => CocoBondError::InvalidInput(msg),
+        ConvertibleBondError::NonFiniteValue => CocoBondError::NonFinite,
+    })?;
+    Ok(coupon_step_table(
         spec.coupon_times
             .iter()
             .map(|&time| (time, spec.coupon_rate)),
         spec.face_value,
         spec.maturity / n as f64,
         n,
-    )
+    ))
 }
 
 fn coupled_coco_trigger_payoff<T: Real>(spec: &CoupledCoCoMandatoryLatticeSpec<T>, spot: T) -> T {
@@ -1149,92 +1270,116 @@ pub fn price_bail_in_capital_waterfall<T: Real>(
     spec: &BailInCapitalWaterfallSpec<T>,
     steps: usize,
 ) -> BailInCapitalWaterfallReport<T> {
-    assert!((1..=200).contains(&steps), "steps must be in 1..=200");
-    assert_positive(
-        [
-            spec.initial_cet1_ratio,
-            spec.cet1_vol,
-            spec.risk_weighted_assets,
-            spec.maturity,
-            spec.at1_notional,
-            spec.tier2_notional,
-            spec.senior_mrel_notional,
-            spec.ponv_trigger,
-            spec.at1_trigger,
-            spec.mda_threshold,
-        ],
-        "positive finite capital input required",
-    );
-    assert!(
-        spec.ponv_trigger.val() < spec.at1_trigger.val()
-            && spec.at1_trigger.val() <= spec.mda_threshold.val(),
-        "triggers must satisfy PONV < AT1 <= MDA"
-    );
-    assert_finite(
-        [spec.cet1_drift, spec.rate],
-        "finite drift and rate required",
-    );
-    assert_nonnegative(
-        [
-            spec.credit_spread,
-            spec.at1_coupon_rate,
-            spec.tier2_coupon_rate,
-            spec.senior_mrel_coupon_rate,
-        ],
-        "nonnegative finite coupon or spread required",
-    );
-    for value in [
-        spec.at1_recapitalization_efficiency,
-        spec.at1_equity_dilution_share,
-        spec.resolution_deadweight_loss_fraction,
-    ] {
-        assert!(
-            (0.0..=1.0).contains(&value.val()),
-            "fraction must be in [0, 1]"
-        );
-    }
-    let jump = spec.at1_recapitalization_efficiency * spec.at1_notional / spec.risk_weighted_assets;
-    // Use the same grid for the actual and zero-efficiency solves: shielding
-    // must not be an artefact of changing the interpolation grid.
-    let upper = (spec.initial_cet1_ratio * 3.0)
-        .max_val(spec.initial_cet1_ratio + jump * 2.0)
-        .max_val(spec.at1_trigger * 3.0);
-    let log_spacing = (upper / spec.ponv_trigger).ln() / 80.0;
-    assert!(
-        log_spacing.val().is_finite() && log_spacing.val() > 0.0,
-        "invalid CET1 grid range"
-    );
-    let capitals: Vec<T> = (0..81)
-        .map(|m| spec.ponv_trigger * (log_spacing * m as f64).exp())
-        .collect();
-    let value = bail_in_waterfall_value(
-        spec,
-        steps,
-        &capitals,
-        log_spacing,
-        spec.at1_recapitalization_efficiency,
-    );
-    let baseline = bail_in_waterfall_value(spec, steps, &capitals, log_spacing, T::zero());
-    let [
-        at1_value,
-        tier2_value,
-        senior_mrel_value,
-        common_equity_value,
-        deadweight_loss_pv,
-        at1_trigger_probability,
-        ponv_trigger_probability,
-    ] = value;
-    BailInCapitalWaterfallReport {
-        at1_value,
-        tier2_value,
-        senior_mrel_value,
-        common_equity_value,
-        deadweight_loss_pv,
-        total_capital_value: at1_value + tier2_value + senior_mrel_value + common_equity_value,
-        at1_trigger_probability,
-        ponv_trigger_probability,
-        tier2_shielding_uplift_from_at1: tier2_value - baseline[1],
-    }
+    try_price_bail_in_capital_waterfall(spec, steps).expect("invalid bail-in capital waterfall")
+}
+
+/// Checked coupled pre-/post-AT1 bail-in capital waterfall pricer, rolling back any active
+/// AD tape on error.
+pub fn try_price_bail_in_capital_waterfall<T: Real>(
+    spec: &BailInCapitalWaterfallSpec<T>,
+    steps: usize,
+) -> Result<BailInCapitalWaterfallReport<T>, CocoBondError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !(1..=200).contains(&steps) {
+            return Err(CocoBondError::InvalidGrid("steps must be in 1..=200"));
+        }
+        require_positive_coco(
+            [
+                spec.initial_cet1_ratio,
+                spec.cet1_vol,
+                spec.risk_weighted_assets,
+                spec.maturity,
+                spec.at1_notional,
+                spec.tier2_notional,
+                spec.senior_mrel_notional,
+                spec.ponv_trigger,
+                spec.at1_trigger,
+                spec.mda_threshold,
+            ],
+            "positive finite capital input required",
+        )?;
+        if !(spec.ponv_trigger.val() < spec.at1_trigger.val()
+            && spec.at1_trigger.val() <= spec.mda_threshold.val())
+        {
+            return Err(CocoBondError::InvalidInput(
+                "triggers must satisfy PONV < AT1 <= MDA",
+            ));
+        }
+        require_finite_coco([spec.cet1_drift, spec.rate])?;
+        require_nonnegative_coco(
+            [
+                spec.credit_spread,
+                spec.at1_coupon_rate,
+                spec.tier2_coupon_rate,
+                spec.senior_mrel_coupon_rate,
+            ],
+            "nonnegative finite coupon or spread required",
+        )?;
+        for value in [
+            spec.at1_recapitalization_efficiency,
+            spec.at1_equity_dilution_share,
+            spec.resolution_deadweight_loss_fraction,
+        ] {
+            if !value.all_lanes_finite() {
+                return Err(CocoBondError::NonFinite);
+            }
+            if !(0.0..=1.0).contains(&value.val()) {
+                return Err(CocoBondError::InvalidInput("fraction must be in [0, 1]"));
+            }
+        }
+        let jump =
+            spec.at1_recapitalization_efficiency * spec.at1_notional / spec.risk_weighted_assets;
+        // Use the same grid for the actual and zero-efficiency solves: shielding
+        // must not be an artefact of changing the interpolation grid.
+        let upper = (spec.initial_cet1_ratio * 3.0)
+            .max_val(spec.initial_cet1_ratio + jump * 2.0)
+            .max_val(spec.at1_trigger * 3.0);
+        let log_spacing = (upper / spec.ponv_trigger).ln() / 80.0;
+        if !log_spacing.all_lanes_finite() {
+            return Err(CocoBondError::NonFinite);
+        }
+        if log_spacing.val() <= 0.0 {
+            return Err(CocoBondError::InvalidGrid("invalid CET1 grid range"));
+        }
+        let capitals: Vec<T> = (0..81)
+            .map(|m| spec.ponv_trigger * (log_spacing * m as f64).exp())
+            .collect();
+        let value = try_bail_in_waterfall_value(
+            spec,
+            steps,
+            &capitals,
+            log_spacing,
+            spec.at1_recapitalization_efficiency,
+        )?;
+        let baseline = try_bail_in_waterfall_value(spec, steps, &capitals, log_spacing, T::zero())?;
+        let [
+            at1_value,
+            tier2_value,
+            senior_mrel_value,
+            common_equity_value,
+            deadweight_loss_pv,
+            at1_trigger_probability,
+            ponv_trigger_probability,
+        ] = value;
+        let total_capital_value = at1_value + tier2_value + senior_mrel_value + common_equity_value;
+        let tier2_shielding_uplift_from_at1 = tier2_value - baseline[1];
+        if !total_capital_value.all_lanes_finite()
+            || !tier2_shielding_uplift_from_at1.all_lanes_finite()
+        {
+            return Err(CocoBondError::NonFinite);
+        }
+        Ok(BailInCapitalWaterfallReport {
+            at1_value,
+            tier2_value,
+            senior_mrel_value,
+            common_equity_value,
+            deadweight_loss_pv,
+            total_capital_value,
+            at1_trigger_probability,
+            ponv_trigger_probability,
+            tier2_shielding_uplift_from_at1,
+        })
+    })
 }
 
 fn bail_in_resolution<T: Real>(spec: &BailInCapitalWaterfallSpec<T>, capital: T) -> [T; 5] {
@@ -1277,13 +1422,13 @@ fn bail_in_grid_value<T: Real, const N: usize>(
     std::array::from_fn(|m| (T::one() - weight) * values[index][m] + weight * values[index + 1][m])
 }
 
-fn bail_in_waterfall_value<T: Real>(
+fn try_bail_in_waterfall_value<T: Real>(
     spec: &BailInCapitalWaterfallSpec<T>,
     steps: usize,
     capitals: &[T],
     log_spacing: T,
     efficiency: T,
-) -> [T; 7] {
+) -> Result<[T; 7], CocoBondError> {
     let dt = spec.maturity / steps as f64;
     let root_dt = dt.sqrt();
     let up = (spec.cet1_vol * root_dt).exp();
@@ -1400,11 +1545,10 @@ fn bail_in_waterfall_value<T: Real>(
             // Observe the actual initial ratio, rather than smearing a trigger
             // across its two neighbouring grid nodes.
             let root = node(spec.initial_cet1_ratio);
-            assert!(
-                root.iter().all(|v| v.val().is_finite()),
-                "non-finite bail-in waterfall value"
-            );
-            return root;
+            if !root.iter().all(Real::all_lanes_finite) {
+                return Err(CocoBondError::NonFinite);
+            }
+            return Ok(root);
         }
         for (m, &capital) in capitals.iter().enumerate() {
             alive[m] = node(capital);
@@ -1412,5 +1556,5 @@ fn bail_in_waterfall_value<T: Real>(
         std::mem::swap(&mut post, &mut post_next);
         std::mem::swap(&mut alive, &mut alive_next);
     }
-    unreachable!("positive number of steps validated by caller")
+    Err(CocoBondError::InvalidGrid("steps must be in 1..=200"))
 }

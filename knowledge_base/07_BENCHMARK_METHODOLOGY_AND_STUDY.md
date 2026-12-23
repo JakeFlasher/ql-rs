@@ -2,7 +2,9 @@
 
 The [catalogue](../crates/ql-benches/src/catalog.rs) defines 210 ordered
 workloads. The [scorecard](../crates/ql-benches/BENCHMARK_RESULTS.md) records
-the results of the last published run, which included all 210 timing ratios.
+the results of the last published `--scale 5` run, with speedup ratios for the
+197 distinct-implementation comparisons and repeatability timings for the
+remaining 13 workloads.
 
 ## Measurements
 
@@ -36,7 +38,7 @@ time a combined checksum, then compare each output and its four derivatives
 outside the timed loop. The reported difference includes the largest component
 error. Crate tests cover individual identities, limiting cases and sensitivities.
 
-The default tests include the 20 extended parity workloads. Run the 15
+The default tests include the 25 extended parity workloads. Run the 20
 hardware-dependent speedup thresholds on an idle machine with one test
 thread. Each threshold uses a warmup and five samples.
 

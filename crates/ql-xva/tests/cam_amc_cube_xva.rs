@@ -2240,3 +2240,485 @@ fn test8_dsl_compiled_program_structural_validation() {
         .unwrap_err();
     assert!(matches!(err, CamAmcCubeError::ScriptDomain(_)));
 }
+
+#[test]
+fn test9_multi_netting_set_numeraire_xva_replacement_additivity_and_ad() {
+    let ref_date = Date::from_ymd(2025, 1, 2).unwrap();
+    let dom_curve = FlatForwardCurve::new(ref_date, 0.045);
+    let ir_dom = IrLgm1fParametrization::from_hull_white_constant(0.05, 0.012).unwrap();
+    let cam = CrossAssetModel::try_ir_fx(
+        vec![ir_dom],
+        vec![],
+        CrossAssetModel::identity_correlation(1),
+    )
+    .unwrap();
+    let market = CamMarketData::from_ir_curves(vec![&dom_curve]);
+
+    // Netting set 0: deeply in-the-money payer swap (positive MtM, positive XVA).
+    let ns0_trade = CamNettingTrade::VanillaSwap(CamVanillaSwap {
+        ccy_idx: 0,
+        notional: 1_000_000.0,
+        fixed_rate: 0.010,
+        start_time: 0.0,
+        payment_times: vec![1.0, 2.0, 3.0, 4.0],
+        accruals: vec![1.0; 4],
+        is_payer: true,
+    });
+    // Netting set 1: deeply out-of-the-money payer swap (negative MtM, negative XVA).
+    let ns1_trade = CamNettingTrade::VanillaSwap(CamVanillaSwap {
+        ccy_idx: 0,
+        notional: 1_000_000.0,
+        fixed_rate: 0.095,
+        start_time: 0.0,
+        payment_times: vec![1.0, 2.0, 3.0, 4.0],
+        accruals: vec![1.0; 4],
+        is_payer: true,
+    });
+    let grid = vec![0.0, 0.5, 1.0, 2.0, 3.0];
+    let cpty_surv: Vec<f64> = grid.iter().map(|&t| (-0.03 * t).exp()).collect();
+    let own_surv: Vec<f64> = grid.iter().map(|&t| (-0.02 * t).exp()).collect();
+    let csa_terms = CsaTerms {
+        collateral: 5_000.0,
+        threshold: 25_000.0,
+    };
+
+    for value_mode in [
+        CamCubeValueMode::UndiscountedDomesticMtm,
+        CamCubeValueMode::NumeraireDeflatedDomestic,
+    ] {
+        let cfg = CamAmcCubeConfig::default()
+            .with_paths(256, 64)
+            .with_seeds(9101, 9102)
+            .with_value_mode(value_mode);
+        let eng = CrossAssetAmcCubeEngine::new(cfg);
+        let out0 = eng
+            .simulate_single_netting_set(&cam, &market, std::slice::from_ref(&ns0_trade), &grid)
+            .unwrap();
+        let out1 = eng
+            .simulate_single_netting_set(&cam, &market, std::slice::from_ref(&ns1_trade), &grid)
+            .unwrap();
+        let out_both = eng
+            .simulate_cube(
+                &cam,
+                &market,
+                &[vec![ns0_trade.clone()], vec![ns1_trade.clone()]],
+                &grid,
+            )
+            .unwrap();
+
+        for close_out in [
+            XvaCloseOutConvention::RiskFree,
+            XvaCloseOutConvention::Replacement,
+        ] {
+            for csa in [None, Some(&csa_terms)] {
+                let spec = BilateralFundingSpec {
+                    lgd_counterparty: 0.60,
+                    lgd_own: 0.55,
+                    funding_borrow_spread: 0.015,
+                    funding_lend_spread: 0.008,
+                    collateral_pay_spread: 0.003,
+                    collateral_rec_spread: 0.002,
+                    close_out,
+                };
+                let r0 =
+                    compute_cam_numeraire_xva(&out0, csa, &cpty_surv, &own_surv, &spec).unwrap();
+                let r1 =
+                    compute_cam_numeraire_xva(&out1, csa, &cpty_surv, &own_surv, &spec).unwrap();
+                let rb = compute_cam_numeraire_xva(&out_both, csa, &cpty_surv, &own_surv, &spec)
+                    .unwrap();
+
+                assert!(
+                    r0.bilateral.total_xva > 0.0 && r1.bilateral.total_xva < 0.0,
+                    "expected opposite-sign netting sets: r0={} r1={}",
+                    r0.bilateral.total_xva,
+                    r1.bilateral.total_xva
+                );
+                assert!((rb.bilateral.cva - (r0.bilateral.cva + r1.bilateral.cva)).abs() < 1e-11);
+                assert!((rb.bilateral.dva - (r0.bilateral.dva + r1.bilateral.dva)).abs() < 1e-11);
+                assert!((rb.bilateral.fca - (r0.bilateral.fca + r1.bilateral.fca)).abs() < 1e-11);
+                assert!((rb.bilateral.fba - (r0.bilateral.fba + r1.bilateral.fba)).abs() < 1e-11);
+                assert!(
+                    (rb.bilateral.colva - (r0.bilateral.colva + r1.bilateral.colva)).abs() < 1e-11
+                );
+                assert!(
+                    (rb.bilateral.total_xva - (r0.bilateral.total_xva + r1.bilateral.total_xva))
+                        .abs()
+                        < 1e-11
+                );
+                assert_eq!(
+                    rb.bilateral.fixed_point_iterations,
+                    r0.bilateral.fixed_point_iterations + r1.bilateral.fixed_point_iterations
+                );
+                for k in 0..grid.len() {
+                    assert!(
+                        (rb.discounted_epe_profile[k]
+                            - (r0.discounted_epe_profile[k] + r1.discounted_epe_profile[k]))
+                            .abs()
+                            < 1e-11
+                    );
+                    assert!(
+                        (rb.discounted_ene_profile[k]
+                            - (r0.discounted_ene_profile[k] + r1.discounted_ene_profile[k]))
+                            .abs()
+                            < 1e-11
+                    );
+                    assert!(
+                        (rb.undiscounted_epe_profile[k]
+                            - (r0.undiscounted_epe_profile[k] + r1.undiscounted_epe_profile[k]))
+                            .abs()
+                            < 1e-11
+                    );
+                    assert!(
+                        (rb.undiscounted_ene_profile[k]
+                            - (r0.undiscounted_ene_profile[k] + r1.undiscounted_ene_profile[k]))
+                            .abs()
+                            < 1e-11
+                    );
+                }
+            }
+        }
+    }
+
+    // Deterministic domestic rates (sigma = 0): 2-NS Replacement close-out with CSA must agree
+    // between compute_cam_numeraire_xva and compute_bilateral_xva to machine precision.
+    let det_cam = CrossAssetModel::try_ir_fx(
+        vec![IrLgm1fParametrization::from_hull_white_constant(0.05, 0.0).unwrap()],
+        vec![],
+        CrossAssetModel::identity_correlation(1),
+    )
+    .unwrap();
+    let det_out = CrossAssetAmcCubeEngine::new(
+        CamAmcCubeConfig::default()
+            .with_paths(64, 32)
+            .with_seeds(9201, 9202),
+    )
+    .simulate_cube(
+        &det_cam,
+        &market,
+        &[vec![ns0_trade], vec![ns1_trade]],
+        &grid,
+    )
+    .unwrap();
+    let ois_dfs: Vec<f64> = grid.iter().map(|&t| dom_curve.discount_factor(t)).collect();
+    let rep_spec = BilateralFundingSpec {
+        lgd_counterparty: 0.60,
+        lgd_own: 0.55,
+        funding_borrow_spread: 0.015,
+        funding_lend_spread: 0.008,
+        collateral_pay_spread: 0.003,
+        collateral_rec_spread: 0.002,
+        close_out: XvaCloseOutConvention::Replacement,
+    };
+    let det_num =
+        compute_cam_numeraire_xva(&det_out, Some(&csa_terms), &cpty_surv, &own_surv, &rep_spec)
+            .unwrap();
+    let det_bilat = compute_bilateral_xva(
+        &det_out.cube,
+        Some(&csa_terms),
+        &ois_dfs,
+        &cpty_surv,
+        &own_surv,
+        &rep_spec,
+    );
+    assert!((det_num.bilateral.cva - det_bilat.cva).abs() < 1e-10);
+    assert!((det_num.bilateral.dva - det_bilat.dva).abs() < 1e-10);
+    assert!((det_num.bilateral.fca - det_bilat.fca).abs() < 1e-10);
+    assert!((det_num.bilateral.fba - det_bilat.fba).abs() < 1e-10);
+    assert!((det_num.bilateral.colva - det_bilat.colva).abs() < 1e-10);
+    assert!((det_num.bilateral.total_xva - det_bilat.total_xva).abs() < 1e-10);
+
+    // Dual<2> and ArenaTape (TapeVar) AD parity vs central finite differences on 2-NS Replacement.
+    let eval_f64 = |borrow: f64, lend: f64| {
+        let spec = BilateralFundingSpec {
+            funding_borrow_spread: borrow,
+            funding_lend_spread: lend,
+            ..rep_spec
+        };
+        compute_cam_numeraire_xva(&det_out, Some(&csa_terms), &cpty_surv, &own_surv, &spec)
+            .unwrap()
+            .bilateral
+            .total_xva
+    };
+    let h = 1e-6;
+    let fd_borrow = (eval_f64(0.015 + h, 0.008) - eval_f64(0.015 - h, 0.008)) / (2.0 * h);
+    let fd_lend = (eval_f64(0.015, 0.008 + h) - eval_f64(0.015, 0.008 - h)) / (2.0 * h);
+
+    let lift_output = |f: fn(f64) -> Dual<2>| ql_xva::CamAmcCubeOutput {
+        cube: ql_xva::NpvCube {
+            n_netting_sets: det_out.cube.n_netting_sets,
+            times: det_out.cube.times.clone(),
+            n_paths: det_out.cube.n_paths,
+            data: det_out.cube.data.iter().copied().map(f).collect(),
+        },
+        value_mode: det_out.value_mode,
+        state_dim: det_out.state_dim,
+        numeraire: det_out.numeraire.iter().copied().map(f).collect(),
+        states: det_out.states.iter().copied().map(f).collect(),
+        short_rates: det_out.short_rates.iter().copied().map(f).collect(),
+        t0_trade_values: det_out
+            .t0_trade_values
+            .iter()
+            .map(|r| r.iter().copied().map(f).collect())
+            .collect(),
+        t0_trade_mc_std_errors: det_out.t0_trade_mc_std_errors.clone(),
+        t0_netting_set_values: det_out
+            .t0_netting_set_values
+            .iter()
+            .copied()
+            .map(f)
+            .collect(),
+    };
+    let d_out = lift_output(Dual::<2>::from_value);
+    let d_csa = CsaTerms {
+        collateral: Dual::from_value(csa_terms.collateral),
+        threshold: Dual::from_value(csa_terms.threshold),
+    };
+    let d_cs: Vec<Dual<2>> = cpty_surv.iter().copied().map(Dual::from_value).collect();
+    let d_os: Vec<Dual<2>> = own_surv.iter().copied().map(Dual::from_value).collect();
+    let d_spec = BilateralFundingSpec {
+        lgd_counterparty: Dual::from_value(0.60),
+        lgd_own: Dual::from_value(0.55),
+        funding_borrow_spread: Dual::variable(0.015, 0),
+        funding_lend_spread: Dual::variable(0.008, 1),
+        collateral_pay_spread: Dual::from_value(0.003),
+        collateral_rec_spread: Dual::from_value(0.002),
+        close_out: XvaCloseOutConvention::Replacement,
+    };
+    let d_rep = compute_cam_numeraire_xva(&d_out, Some(&d_csa), &d_cs, &d_os, &d_spec).unwrap();
+    assert!((d_rep.bilateral.total_xva.d[0] - fd_borrow).abs() < 1e-5 * (1.0 + fd_borrow.abs()));
+    assert!((d_rep.bilateral.total_xva.d[1] - fd_lend).abs() < 1e-5 * (1.0 + fd_lend.abs()));
+
+    let _guard = TapeScope::guard();
+    let tv_borrow = TapeScope::with_active(|t| t.input(0.015));
+    let tv_lend = TapeScope::with_active(|t| t.input(0.008));
+    let tv_out = ql_xva::CamAmcCubeOutput {
+        cube: ql_xva::NpvCube {
+            n_netting_sets: det_out.cube.n_netting_sets,
+            times: det_out.cube.times.clone(),
+            n_paths: det_out.cube.n_paths,
+            data: det_out
+                .cube
+                .data
+                .iter()
+                .copied()
+                .map(TapeVar::from_f64)
+                .collect(),
+        },
+        value_mode: det_out.value_mode,
+        state_dim: det_out.state_dim,
+        numeraire: det_out
+            .numeraire
+            .iter()
+            .copied()
+            .map(TapeVar::from_f64)
+            .collect(),
+        states: det_out
+            .states
+            .iter()
+            .copied()
+            .map(TapeVar::from_f64)
+            .collect(),
+        short_rates: det_out
+            .short_rates
+            .iter()
+            .copied()
+            .map(TapeVar::from_f64)
+            .collect(),
+        t0_trade_values: det_out
+            .t0_trade_values
+            .iter()
+            .map(|r| r.iter().copied().map(TapeVar::from_f64).collect())
+            .collect(),
+        t0_trade_mc_std_errors: det_out.t0_trade_mc_std_errors.clone(),
+        t0_netting_set_values: det_out
+            .t0_netting_set_values
+            .iter()
+            .copied()
+            .map(TapeVar::from_f64)
+            .collect(),
+    };
+    let tv_csa = CsaTerms {
+        collateral: TapeVar::from_f64(csa_terms.collateral),
+        threshold: TapeVar::from_f64(csa_terms.threshold),
+    };
+    let tv_cs: Vec<TapeVar> = cpty_surv.iter().copied().map(TapeVar::from_f64).collect();
+    let tv_os: Vec<TapeVar> = own_surv.iter().copied().map(TapeVar::from_f64).collect();
+    let tv_spec = BilateralFundingSpec {
+        lgd_counterparty: TapeVar::from_f64(0.60),
+        lgd_own: TapeVar::from_f64(0.55),
+        funding_borrow_spread: tv_borrow,
+        funding_lend_spread: tv_lend,
+        collateral_pay_spread: TapeVar::from_f64(0.003),
+        collateral_rec_spread: TapeVar::from_f64(0.002),
+        close_out: XvaCloseOutConvention::Replacement,
+    };
+    let tv_rep =
+        compute_cam_numeraire_xva(&tv_out, Some(&tv_csa), &tv_cs, &tv_os, &tv_spec).unwrap();
+    let adj = TapeScope::gradient_from(tv_rep.bilateral.total_xva);
+    assert!((adj.gradient(tv_borrow) - d_rep.bilateral.total_xva.d[0]).abs() < 1e-10);
+    assert!((adj.gradient(tv_lend) - d_rep.bilateral.total_xva.d[1]).abs() < 1e-10);
+}
+
+#[test]
+fn cam_numeraire_replacement_semismooth_newton_ad_parity() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope};
+
+    fn make_output<T: Real>(t: f64, vals: &[T], numeraire: &[T]) -> ql_xva::CamAmcCubeOutput<T> {
+        let n_paths = vals.len();
+        let mut cube = ql_xva::NpvCube::new(1, vec![t], n_paths);
+        for (p, &v) in vals.iter().enumerate() {
+            cube.set(0, 0, p, v);
+        }
+        ql_xva::CamAmcCubeOutput {
+            cube,
+            value_mode: CamCubeValueMode::UndiscountedDomesticMtm,
+            state_dim: 1,
+            numeraire: numeraire.to_vec(),
+            states: vec![T::zero(); n_paths],
+            short_rates: vec![T::zero(); n_paths],
+            t0_trade_values: vec![vec![T::zero()]],
+            t0_trade_mc_std_errors: vec![vec![0.0]],
+            t0_netting_set_values: vec![T::zero()],
+        }
+    }
+
+    // 1. Symmetric s_b = s_l = 0.10 counterexample: exact 1st & 2nd derivatives.
+    fn run_sym<T: Real>(sb: T) -> ql_xva::CamNumeraireXvaReport<T> {
+        let out = make_output(
+            1.0,
+            &[T::from_f64(100.0), T::from_f64(-100.0)],
+            &[T::one(), T::one()],
+        );
+        let spec = BilateralFundingSpec {
+            lgd_counterparty: T::zero(),
+            lgd_own: T::zero(),
+            funding_borrow_spread: sb,
+            funding_lend_spread: T::from_f64(0.10),
+            collateral_pay_spread: T::zero(),
+            collateral_rec_spread: T::zero(),
+            close_out: XvaCloseOutConvention::Replacement,
+        };
+        compute_cam_numeraire_xva(&out, None, &[T::one()], &[T::one()], &spec).unwrap()
+    }
+    let h_sym = 1e-3;
+    let fd_sym = (-run_sym(0.10 + 2.0 * h_sym).bilateral.total_xva
+        + 8.0 * run_sym(0.10 + h_sym).bilateral.total_xva
+        - 8.0 * run_sym(0.10 - h_sym).bilateral.total_xva
+        + run_sym(0.10 - 2.0 * h_sym).bilateral.total_xva)
+        / (12.0 * h_sym);
+    let expected_d1 = 50.0 / 1.10;
+    let expected_d2 = -50.0 / (1.10 * 1.10);
+    let sym_d1 = run_sym(Dual::<1>::variable(0.10, 0));
+    let sym_d2 = run_sym(Dual2::<1>::variable(0.10, 0));
+    let (sym_tv_val, sym_tv_grad) =
+        TapeScope::value_and_gradient(&[0.10], |xs| run_sym(xs[0]).bilateral.total_xva);
+    assert!(sym_d1.bilateral.total_xva.val.abs() < 1e-14);
+    assert!((sym_d1.bilateral.total_xva.d[0] - expected_d1).abs() < 1e-13);
+    assert!((sym_d1.bilateral.total_xva.d[0] - fd_sym).abs() < 1e-11);
+    assert!((sym_d2.bilateral.total_xva.d1[0] - expected_d1).abs() < 1e-13);
+    assert!((sym_d2.bilateral.total_xva.d2[0][0] - expected_d2).abs() < 1e-12);
+    assert!(sym_tv_val.abs() < 1e-14);
+    assert!((sym_tv_grad[0] - expected_d1).abs() < 1e-13);
+
+    // 2. Coarse 5Y stressed step (dt = 5.0, S_C = 0.60, s_b = 0.04) with stochastic numeraire.
+    fn run_stressed<T: Real>(sb: T, sc: T, v0: T) -> ql_xva::CamNumeraireXvaReport<T> {
+        let out = make_output(
+            5.0,
+            &[
+                v0,
+                T::from_f64(0.25),
+                T::from_f64(-0.30),
+                T::from_f64(-0.90),
+            ],
+            &[
+                T::from_f64(1.05),
+                T::from_f64(1.15),
+                T::from_f64(0.95),
+                T::from_f64(1.25),
+            ],
+        );
+        let spec = BilateralFundingSpec {
+            lgd_counterparty: T::from_f64(0.60),
+            lgd_own: T::from_f64(0.60),
+            funding_borrow_spread: sb,
+            funding_lend_spread: T::from_f64(0.02),
+            collateral_pay_spread: T::from_f64(0.002),
+            collateral_rec_spread: T::from_f64(0.001),
+            close_out: XvaCloseOutConvention::Replacement,
+        };
+        compute_cam_numeraire_xva(&out, None, &[sc], &[T::from_f64(0.85)], &spec).unwrap()
+    }
+
+    let base = [0.04, 0.60, 1.20];
+    let rep_f64 = run_stressed(base[0], base[1], base[2]);
+    let rep_d1 = run_stressed(
+        Dual::<3>::variable(base[0], 0),
+        Dual::<3>::variable(base[1], 1),
+        Dual::<3>::variable(base[2], 2),
+    );
+    let rep_d2 = run_stressed(
+        Dual2::<3>::variable(base[0], 0),
+        Dual2::<3>::variable(base[1], 1),
+        Dual2::<3>::variable(base[2], 2),
+    );
+    let (tv_val, tv_grad) = TapeScope::value_and_gradient(&base, |xs| {
+        run_stressed(xs[0], xs[1], xs[2]).bilateral.total_xva
+    });
+
+    assert!((rep_d1.bilateral.total_xva.val - rep_f64.bilateral.total_xva).abs() < 1e-14);
+    assert!((rep_d2.bilateral.total_xva.val - rep_f64.bilateral.total_xva).abs() < 1e-14);
+    assert!((tv_val - rep_f64.bilateral.total_xva).abs() < 1e-14);
+
+    let h = 2e-6;
+    for j in 0..3 {
+        let mut xp = base;
+        let mut xm = base;
+        xp[j] += h;
+        xm[j] -= h;
+        let fd = (run_stressed(xp[0], xp[1], xp[2]).bilateral.total_xva
+            - run_stressed(xm[0], xm[1], xm[2]).bilateral.total_xva)
+            / (xp[j] - xm[j]);
+        assert!(
+            (rep_d1.bilateral.total_xva.d[j] - fd).abs() < 1e-11,
+            "Dual lane {j}: ad={} vs fd={fd}",
+            rep_d1.bilateral.total_xva.d[j]
+        );
+        assert!(
+            (rep_d2.bilateral.total_xva.d1[j] - fd).abs() < 1e-11,
+            "Dual2 d1 lane {j}: ad={} vs fd={fd}",
+            rep_d2.bilateral.total_xva.d1[j]
+        );
+        assert!(
+            (tv_grad[j] - fd).abs() < 1e-11,
+            "TapeVar lane {j}: ad={} vs fd={fd}",
+            tv_grad[j]
+        );
+        assert!((rep_d1.bilateral.total_xva.d[j] - rep_d2.bilateral.total_xva.d1[j]).abs() < 1e-14);
+        assert!((tv_grad[j] - rep_d1.bilateral.total_xva.d[j]).abs() < 1e-14);
+
+        let gp = run_stressed(
+            Dual::<3>::variable(xp[0], 0),
+            Dual::<3>::variable(xp[1], 1),
+            Dual::<3>::variable(xp[2], 2),
+        )
+        .bilateral
+        .total_xva
+        .d;
+        let gm = run_stressed(
+            Dual::<3>::variable(xm[0], 0),
+            Dual::<3>::variable(xm[1], 1),
+            Dual::<3>::variable(xm[2], 2),
+        )
+        .bilateral
+        .total_xva
+        .d;
+        for i in 0..3 {
+            let fd2 = (gp[i] - gm[i]) / (xp[j] - xm[j]);
+            assert!(
+                (rep_d2.bilateral.total_xva.d2[i][j] - fd2).abs() < 1e-10,
+                "Dual2 d2[{i}][{j}]: ad={} vs fd2={fd2}",
+                rep_d2.bilateral.total_xva.d2[i][j]
+            );
+        }
+    }
+}

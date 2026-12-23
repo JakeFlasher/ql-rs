@@ -3274,3 +3274,103 @@ fn bates_high_skew_otm_monotonicity_and_pure_jump_merton_parity() {
     assert!((bates_ad.bates_svj_call_price.d[0] - merton_ad.d[0]).abs() < 1e-13);
     assert!((bates_ad.bates_svj_call_price.d[1] - merton_ad.d[1]).abs() < 1e-13);
 }
+
+#[test]
+fn cgmy_validate_martingale_domain_rejects_nonfinite_ad_lanes() {
+    use ql_levy::{CgmyFractionalFftAndPideSpec, try_evaluate_cgmy_fractional_fft_and_pide};
+
+    let base = CgmyProcess {
+        sigma: Dual::<1>::from_value(0.1),
+        c: Dual::from_value(0.4),
+        g: Dual::from_value(5.0),
+        m: Dual::from_value(10.0),
+        y: Dual::from_value(0.5),
+    };
+    assert!(base.validate_martingale_domain().is_ok());
+
+    for bad_lane in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for field in 0..5 {
+            let mut p = base;
+            match field {
+                0 => {
+                    p.sigma = Dual {
+                        val: 0.1,
+                        d: [bad_lane],
+                    }
+                }
+                1 => {
+                    p.c = Dual {
+                        val: 0.4,
+                        d: [bad_lane],
+                    }
+                }
+                2 => {
+                    p.g = Dual {
+                        val: 5.0,
+                        d: [bad_lane],
+                    }
+                }
+                3 => {
+                    p.m = Dual {
+                        val: 10.0,
+                        d: [bad_lane],
+                    }
+                }
+                _ => {
+                    p.y = Dual {
+                        val: 0.5,
+                        d: [bad_lane],
+                    }
+                }
+            }
+            assert!(
+                p.validate_martingale_domain().is_err(),
+                "CGMY must reject non-finite tangent lane {bad_lane} on field {field}"
+            );
+            let spec = CgmyFractionalFftAndPideSpec {
+                process: p,
+                spot: Dual::from_value(100.0),
+                strikes: vec![Dual::from_value(100.0)],
+                risk_free_rate: Dual::from_value(0.02),
+                dividend_yield: Dual::from_value(0.01),
+                expiry: Dual::from_value(1.0),
+                damping_alpha: 1.5,
+                fourier_step_eta: 0.25,
+                log_strike_step_lambda: 0.05,
+                small_jump_cutoff_eps: Dual::from_value(0.05),
+            };
+            assert!(try_evaluate_cgmy_fractional_fft_and_pide(&spec).is_err());
+        }
+    }
+
+    // Also reject non-finite tangent lane on small_jump_cutoff_eps and Dual2 curvature lane.
+    let bad_eps_spec = CgmyFractionalFftAndPideSpec {
+        process: base,
+        spot: Dual::from_value(100.0),
+        strikes: vec![Dual::from_value(100.0)],
+        risk_free_rate: Dual::from_value(0.02),
+        dividend_yield: Dual::from_value(0.01),
+        expiry: Dual::from_value(1.0),
+        damping_alpha: 1.5,
+        fourier_step_eta: 0.25,
+        log_strike_step_lambda: 0.05,
+        small_jump_cutoff_eps: Dual {
+            val: 0.05,
+            d: [f64::NAN],
+        },
+    };
+    assert!(try_evaluate_cgmy_fractional_fft_and_pide(&bad_eps_spec).is_err());
+
+    let bad_d2 = CgmyProcess {
+        sigma: Dual2::<1>::from_value(0.1),
+        c: Dual2::from_value(0.4),
+        g: Dual2::from_value(5.0),
+        m: Dual2::from_value(10.0),
+        y: Dual2 {
+            val: 0.5,
+            d1: [0.0],
+            d2: [[f64::NAN]],
+        },
+    };
+    assert!(bad_d2.validate_martingale_domain().is_err());
+}

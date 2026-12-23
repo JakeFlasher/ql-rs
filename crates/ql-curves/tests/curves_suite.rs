@@ -959,3 +959,224 @@ fn hagan_west_flat_dual2_ameliorate_slopes_and_multicurve_eom_parity() {
         "actual_spread={actual_spread} expected_spread={expected_spread}"
     );
 }
+
+#[test]
+fn brigo_mercurio_rebonato_hagan_convexity_uses_period_accrual_tau_and_ad() {
+    use ql_ad::{Dual2, Real, TapeScope, TapeVar};
+
+    let build_spec =
+        |n: usize, tau: f64, rate: f64, vol: f64| -> BrigoMercurioRebonatoCmsSpec<f64> {
+            let mut fixing_tenors = Vec::with_capacity(n);
+            let mut accrual_taus = Vec::with_capacity(n);
+            let mut forward_rates = Vec::with_capacity(n);
+            let mut discount_factors = Vec::with_capacity(n);
+            let mut forward_vols = Vec::with_capacity(n);
+            for i in 0..n {
+                let t_start = 1.0 + i as f64 * tau;
+                let t_end = t_start + tau;
+                fixing_tenors.push(t_start);
+                accrual_taus.push(tau);
+                forward_rates.push(rate);
+                discount_factors.push((-rate * t_end).exp());
+                forward_vols.push(vol);
+            }
+            BrigoMercurioRebonatoCmsSpec {
+                fixing_tenors,
+                accrual_taus,
+                forward_rates,
+                discount_factors,
+                forward_vols,
+                corr_decay_beta: 0.1,
+                option_expiry: 1.0,
+                swaption_strike: rate,
+            }
+        };
+
+    let analytic_ratio = |n: usize, tau: f64, x: f64| -> f64 {
+        let nf = n as f64;
+        let u = 1.0 + tau * x;
+        let p_neg_n = u.powf(-nf);
+        let p_neg_n1 = p_neg_n / u;
+        let p_neg_n2 = p_neg_n1 / u;
+        let g = (1.0 - p_neg_n) / x;
+        let gp = (nf * tau * p_neg_n1 - g) / x;
+        let gpp = -(nf * (nf + 1.0) * tau * tau * p_neg_n2) / x - 2.0 * gp / x;
+        -(gpp / gp)
+    };
+
+    // (a) Exact continuity at tau = 1.0 against the original annual formula (1 - (1+x)^(-n))/x.
+    let annual_5y =
+        evaluate_brigo_mercurio_rebonato_swaption_and_cms(&build_spec(5, 1.0, 0.04, 0.22));
+    let expected_annual_ratio = analytic_ratio(5, 1.0, annual_5y.forward_swap_rate);
+    assert!(
+        (annual_5y.hagan_annuity_convexity_ratio - expected_annual_ratio).abs() < 1e-13,
+        "annual ratio={} vs expected={}",
+        annual_5y.hagan_annuity_convexity_ratio,
+        expected_annual_ratio
+    );
+
+    // (b) 5Y swap across quarterly (n=20, tau=0.25), semiannual (n=10, tau=0.5), annual (n=5, tau=1.0)
+    // yields consistent ~5Y Hagan convexity ratios (3.5..4.6), NOT 4x inflated (~13-14 for 20Y).
+    let semi_5y =
+        evaluate_brigo_mercurio_rebonato_swaption_and_cms(&build_spec(10, 0.5, 0.04, 0.22));
+    let qtr_5y =
+        evaluate_brigo_mercurio_rebonato_swaption_and_cms(&build_spec(20, 0.25, 0.04, 0.22));
+    let expected_semi_ratio = analytic_ratio(10, 0.5, semi_5y.forward_swap_rate);
+    let expected_qtr_ratio = analytic_ratio(20, 0.25, qtr_5y.forward_swap_rate);
+    assert!((semi_5y.hagan_annuity_convexity_ratio - expected_semi_ratio).abs() < 1e-13);
+    assert!((qtr_5y.hagan_annuity_convexity_ratio - expected_qtr_ratio).abs() < 1e-13);
+    assert!(
+        qtr_5y.hagan_annuity_convexity_ratio > 3.0
+            && qtr_5y.hagan_annuity_convexity_ratio < semi_5y.hagan_annuity_convexity_ratio
+            && semi_5y.hagan_annuity_convexity_ratio < annual_5y.hagan_annuity_convexity_ratio
+            && annual_5y.hagan_annuity_convexity_ratio < 5.0,
+        "5Y ratios qtr={} semi={} annual={}",
+        qtr_5y.hagan_annuity_convexity_ratio,
+        semi_5y.hagan_annuity_convexity_ratio,
+        annual_5y.hagan_annuity_convexity_ratio
+    );
+    // Sanity check that the old 20Y bug (~11-15) is gone and convexity adjustments match 5Y magnitude.
+    assert!(
+        (qtr_5y.cms_convexity_adjustment_bps / annual_5y.cms_convexity_adjustment_bps - 0.8).abs()
+            < 0.15,
+        "qtr_adj={} bps vs annual_adj={} bps",
+        qtr_5y.cms_convexity_adjustment_bps,
+        annual_5y.cms_convexity_adjustment_bps
+    );
+
+    // (c) Dual2 and ArenaTape AD parity vs central FD on quarterly 5Y swap (seeding rate & vol).
+    let eval_generic = |rate: f64, vol: f64| {
+        evaluate_brigo_mercurio_rebonato_swaption_and_cms(&build_spec(20, 0.25, rate, vol))
+    };
+    let eval_ad = |rate: Dual2<2>, vol: Dual2<2>| {
+        let tau = Dual2::from_value(0.25);
+        let n = 20usize;
+        let fixing_tenors = (0..n)
+            .map(|i| Dual2::from_value(1.0 + i as f64 * 0.25))
+            .collect();
+        let accrual_taus = vec![tau; n];
+        let forward_rates = vec![rate; n];
+        let discount_factors = (0..n)
+            .map(|i| (-rate * Dual2::from_value(1.25 + i as f64 * 0.25)).exp())
+            .collect();
+        let forward_vols = vec![vol; n];
+        evaluate_brigo_mercurio_rebonato_swaption_and_cms(&BrigoMercurioRebonatoCmsSpec {
+            fixing_tenors,
+            accrual_taus,
+            forward_rates,
+            discount_factors,
+            forward_vols,
+            corr_decay_beta: Dual2::from_value(0.1),
+            option_expiry: Dual2::from_value(1.0),
+            swaption_strike: Dual2::from_value(0.04),
+        })
+    };
+    let (r0, v0) = (0.04, 0.22);
+    let rep_d2 = eval_ad(Dual2::variable(r0, 0), Dual2::variable(v0, 1));
+    let h1 = 1e-5;
+    let h2 = 1e-3;
+    let r_mid = eval_generic(r0, v0);
+    let rp1_r = eval_generic(r0 + h1, v0);
+    let rm1_r = eval_generic(r0 - h1, v0);
+    let rp1_v = eval_generic(r0, v0 + h1);
+    let rm1_v = eval_generic(r0, v0 - h1);
+    let rp2_r = eval_generic(r0 + h2, v0);
+    let rm2_r = eval_generic(r0 - h2, v0);
+    let rp2_v = eval_generic(r0, v0 + h2);
+    let rm2_v = eval_generic(r0, v0 - h2);
+
+    let check_fd = |label: &str,
+                    ad: Dual2<2>,
+                    f0: f64,
+                    fp1r: f64,
+                    fm1r: f64,
+                    fp1v: f64,
+                    fm1v: f64,
+                    fp2r: f64,
+                    fm2r: f64,
+                    fp2v: f64,
+                    fm2v: f64| {
+        let d1_r = (fp1r - fm1r) / (2.0 * h1);
+        let d2_rr = (fp2r - 2.0 * f0 + fm2r) / (h2 * h2);
+        let d1_v = (fp1v - fm1v) / (2.0 * h1);
+        let d2_vv = (fp2v - 2.0 * f0 + fm2v) / (h2 * h2);
+        assert!(
+            (ad.d1[0] - d1_r).abs() < 1e-6 * (1.0 + d1_r.abs()),
+            "{label} d1_r: ad={} fd={}",
+            ad.d1[0],
+            d1_r
+        );
+        assert!(
+            (ad.d2[0][0] - d2_rr).abs() < 1e-4 * (1.0 + d2_rr.abs()),
+            "{label} d2_rr: ad={} fd={}",
+            ad.d2[0][0],
+            d2_rr
+        );
+        assert!(
+            (ad.d1[1] - d1_v).abs() < 1e-6 * (1.0 + d1_v.abs()),
+            "{label} d1_v: ad={} fd={}",
+            ad.d1[1],
+            d1_v
+        );
+        assert!(
+            (ad.d2[1][1] - d2_vv).abs() < 1e-4 * (1.0 + d2_vv.abs()),
+            "{label} d2_vv: ad={} fd={}",
+            ad.d2[1][1],
+            d2_vv
+        );
+    };
+    check_fd(
+        "ratio",
+        rep_d2.hagan_annuity_convexity_ratio,
+        r_mid.hagan_annuity_convexity_ratio,
+        rp1_r.hagan_annuity_convexity_ratio,
+        rm1_r.hagan_annuity_convexity_ratio,
+        rp1_v.hagan_annuity_convexity_ratio,
+        rm1_v.hagan_annuity_convexity_ratio,
+        rp2_r.hagan_annuity_convexity_ratio,
+        rm2_r.hagan_annuity_convexity_ratio,
+        rp2_v.hagan_annuity_convexity_ratio,
+        rm2_v.hagan_annuity_convexity_ratio,
+    );
+    check_fd(
+        "cms_rate",
+        rep_d2.convexity_adjusted_cms_rate,
+        r_mid.convexity_adjusted_cms_rate,
+        rp1_r.convexity_adjusted_cms_rate,
+        rm1_r.convexity_adjusted_cms_rate,
+        rp1_v.convexity_adjusted_cms_rate,
+        rm1_v.convexity_adjusted_cms_rate,
+        rp2_r.convexity_adjusted_cms_rate,
+        rm2_r.convexity_adjusted_cms_rate,
+        rp2_v.convexity_adjusted_cms_rate,
+        rm2_v.convexity_adjusted_cms_rate,
+    );
+
+    let guard = TapeScope::guard_with_hessian();
+    let [r_tv, v_tv] = TapeScope::with_active(|t| [t.input(r0), t.input(v0)]);
+    let tau_tv = TapeVar::from_f64(0.25);
+    let rep_tv = evaluate_brigo_mercurio_rebonato_swaption_and_cms(&BrigoMercurioRebonatoCmsSpec {
+        fixing_tenors: (0..20)
+            .map(|i| TapeVar::from_f64(1.0 + i as f64 * 0.25))
+            .collect(),
+        accrual_taus: vec![tau_tv; 20],
+        forward_rates: vec![r_tv; 20],
+        discount_factors: (0..20)
+            .map(|i| (-r_tv * TapeVar::from_f64(1.25 + i as f64 * 0.25)).exp())
+            .collect(),
+        forward_vols: vec![v_tv; 20],
+        corr_decay_beta: TapeVar::from_f64(0.1),
+        option_expiry: TapeVar::from_f64(1.0),
+        swaption_strike: TapeVar::from_f64(0.04),
+    });
+    let tape = guard.stop().unwrap();
+    let (val_tv, grad_tv, hess_tv) =
+        tape.value_grad_and_hessian(&rep_tv.convexity_adjusted_cms_rate, &[r_tv, v_tv]);
+    assert!((val_tv - rep_d2.convexity_adjusted_cms_rate.val).abs() < 1e-14);
+    for i in 0..2 {
+        assert!((grad_tv[i] - rep_d2.convexity_adjusted_cms_rate.d1[i]).abs() < 1e-11);
+        for j in 0..2 {
+            assert!((hess_tv[i][j] - rep_d2.convexity_adjusted_cms_rate.d2[i][j]).abs() < 1e-9);
+        }
+    }
+}

@@ -1205,66 +1205,68 @@ pub struct BalanceSheetXvaDiagnosticsV16<T: Real> {
 pub fn try_evaluate_albanese_crepey_zeron_balance_sheet_xva<T: Real>(
     s: &AlbaneseCrepeyZeronBalanceSheetXvaSpec<T>,
 ) -> Result<BalanceSheetXvaDiagnosticsV16<T>, crate::SaCvaErrorV16> {
-    use crate::SaCvaErrorV16 as E;
-    let values = [
-        s.maturity,
-        s.risk_free_rate,
-        s.cpty_hazard_rate,
-        s.cpty_recovery,
-        s.bank_hazard_rate,
-        s.bank_recovery,
-        s.bank_liquidity_basis,
-        s.im_funding_spread,
-        s.shareholder_hurdle_rate,
-        s.base_unmargined_epe,
-        s.base_ene,
-        s.simm_delta_weight,
-        s.simm_vega_weight,
-        s.simm_delta_vega_corr,
-        s.regulatory_capital_ratio,
-    ];
-    if values.iter().any(|x| !x.all_lanes_finite()) {
-        return Err(E::NonFinite("balance-sheet input".into()));
-    }
-    if s.maturity.val() <= 0.0
-        || s.simm_delta_vega_corr.val().abs() > 1.0
-        || [
+    ql_ad::TapeScope::rollback_on_err(|| {
+        use crate::SaCvaErrorV16 as E;
+        let values = [
+            s.maturity,
+            s.risk_free_rate,
             s.cpty_hazard_rate,
+            s.cpty_recovery,
             s.bank_hazard_rate,
+            s.bank_recovery,
+            s.bank_liquidity_basis,
+            s.im_funding_spread,
+            s.shareholder_hurdle_rate,
             s.base_unmargined_epe,
+            s.base_ene,
             s.simm_delta_weight,
             s.simm_vega_weight,
+            s.simm_delta_vega_corr,
             s.regulatory_capital_ratio,
-        ]
-        .iter()
-        .any(|x| x.val() < 0.0)
-        || [s.cpty_recovery, s.bank_recovery]
+        ];
+        if values.iter().any(|x| !x.all_lanes_finite()) {
+            return Err(E::NonFinite("balance-sheet input".into()));
+        }
+        if s.maturity.val() <= 0.0
+            || s.simm_delta_vega_corr.val().abs() > 1.0
+            || [
+                s.cpty_hazard_rate,
+                s.bank_hazard_rate,
+                s.base_unmargined_epe,
+                s.simm_delta_weight,
+                s.simm_vega_weight,
+                s.regulatory_capital_ratio,
+            ]
             .iter()
-            .any(|x| !(0.0..=1.0).contains(&x.val()))
-    {
-        return Err(E::InvalidParameter("balance-sheet domain".into()));
-    }
-    let report = evaluate_albanese_crepey_zeron_balance_sheet_xva(s);
-    let outputs = [
-        report.chebyshev_expected_initial_margin_t0,
-        report.chebyshev_peak_initial_margin,
-        report.ftd_cva,
-        report.ftd_dva,
-        report.naive_fva,
-        report.shareholder_fva_capital_deducted,
-        report.mva_chebyshev_simm,
-        report.kva_retained_earnings,
-        report.double_counting_overlap_eliminated,
-        report.shareholder_funds_transfer_price_ava,
-        report.balance_sheet_wealth_transfer_to_creditors,
-    ];
-    if outputs.iter().any(|x| !x.all_lanes_finite()) {
-        return Err(E::Numerical("balance-sheet output".into()));
-    }
-    let non_differentiable = report.chebyshev_expected_initial_margin_t0.val() == 0.0
-        || report.chebyshev_peak_initial_margin.val() == 0.0;
-    Ok(BalanceSheetXvaDiagnosticsV16 {
-        report,
-        non_differentiable,
+            .any(|x| x.val() < 0.0)
+            || [s.cpty_recovery, s.bank_recovery]
+                .iter()
+                .any(|x| !(0.0..=1.0).contains(&x.val()))
+        {
+            return Err(E::InvalidParameter("balance-sheet domain".into()));
+        }
+        let report = evaluate_albanese_crepey_zeron_balance_sheet_xva(s);
+        let outputs = [
+            report.chebyshev_expected_initial_margin_t0,
+            report.chebyshev_peak_initial_margin,
+            report.ftd_cva,
+            report.ftd_dva,
+            report.naive_fva,
+            report.shareholder_fva_capital_deducted,
+            report.mva_chebyshev_simm,
+            report.kva_retained_earnings,
+            report.double_counting_overlap_eliminated,
+            report.shareholder_funds_transfer_price_ava,
+            report.balance_sheet_wealth_transfer_to_creditors,
+        ];
+        if outputs.iter().any(|x| !x.all_lanes_finite()) {
+            return Err(E::Numerical("balance-sheet output".into()));
+        }
+        let non_differentiable = report.chebyshev_expected_initial_margin_t0.val() == 0.0
+            || report.chebyshev_peak_initial_margin.val() == 0.0;
+        Ok(BalanceSheetXvaDiagnosticsV16 {
+            report,
+            non_differentiable,
+        })
     })
 }

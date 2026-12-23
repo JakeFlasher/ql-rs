@@ -145,148 +145,151 @@ fn nonnegative<T: Real>(x: T, name: &'static str) -> Result<(), CryptoassetError
 pub fn try_evaluate_cryptoasset_exposures<T: Real>(
     spec: &CryptoassetSpec<T>,
 ) -> Result<CryptoassetReport<T>, CryptoassetError> {
-    nonnegative(spec.tier1_capital, "tier1_capital")?;
-    if spec.tier1_capital.val() <= 0.0 {
-        return Err(CryptoassetError::ZeroTier1Capital);
-    }
-    for (value, name) in [
-        (
-            spec.group2a_supervisory_factor,
-            "group2a_supervisory_factor",
-        ),
-        (spec.group2a_option_volatility, "group2a_option_volatility"),
-        (spec.sa_ccr_alpha, "sa_ccr_alpha"),
-        (spec.group2a_risk_weight, "group2a_risk_weight"),
-        (spec.total_capital_ratio, "total_capital_ratio"),
-        (spec.group2_soft_limit, "group2_soft_limit"),
-        (spec.group2_hard_limit, "group2_hard_limit"),
-    ] {
-        nonnegative(value, name)?;
-    }
-    if spec.group2a_supervisory_factor.val() <= 0.0
-        || spec.group2a_option_volatility.val() <= 0.0
-        || spec.sa_ccr_alpha.val() <= 0.0
-        || spec.group2a_risk_weight.val() <= 0.0
-        || spec.total_capital_ratio.val() <= 0.0
-    {
-        return Err(CryptoassetError::InvalidParameter("positive parameter"));
-    }
-    if spec.group2_soft_limit.val() >= spec.group2_hard_limit.val()
-        || spec.group2_hard_limit.val() > 1.0
-    {
-        return Err(CryptoassetError::InvalidLimits);
-    }
+    ql_ad::TapeScope::rollback_on_err(|| {
+        nonnegative(spec.tier1_capital, "tier1_capital")?;
+        if spec.tier1_capital.val() <= 0.0 {
+            return Err(CryptoassetError::ZeroTier1Capital);
+        }
+        for (value, name) in [
+            (
+                spec.group2a_supervisory_factor,
+                "group2a_supervisory_factor",
+            ),
+            (spec.group2a_option_volatility, "group2a_option_volatility"),
+            (spec.sa_ccr_alpha, "sa_ccr_alpha"),
+            (spec.group2a_risk_weight, "group2a_risk_weight"),
+            (spec.total_capital_ratio, "total_capital_ratio"),
+            (spec.group2_soft_limit, "group2_soft_limit"),
+            (spec.group2_hard_limit, "group2_hard_limit"),
+        ] {
+            nonnegative(value, name)?;
+        }
+        if spec.group2a_supervisory_factor.val() <= 0.0
+            || spec.group2a_option_volatility.val() <= 0.0
+            || spec.sa_ccr_alpha.val() <= 0.0
+            || spec.group2a_risk_weight.val() <= 0.0
+            || spec.total_capital_ratio.val() <= 0.0
+        {
+            return Err(CryptoassetError::InvalidParameter("positive parameter"));
+        }
+        if spec.group2_soft_limit.val() >= spec.group2_hard_limit.val()
+            || spec.group2_hard_limit.val() > 1.0
+        {
+            return Err(CryptoassetError::InvalidLimits);
+        }
 
-    let mut group1a_exposure = T::zero();
-    let mut group1b_exposure = T::zero();
-    let mut group2a_exposure = T::zero();
-    let mut group2b_exposure = T::zero();
-    let mut group2a_pfe_add_on = T::zero();
-    let mut group2a_ead = T::zero();
-    let mut group2a_rwa = T::zero();
-    let mut group2b_rwa = T::zero();
-    let mut group1a_hqla_value = T::zero();
-    let mut group1_non_hqla_value = T::zero();
+        let mut group1a_exposure = T::zero();
+        let mut group1b_exposure = T::zero();
+        let mut group2a_exposure = T::zero();
+        let mut group2b_exposure = T::zero();
+        let mut group2a_pfe_add_on = T::zero();
+        let mut group2a_ead = T::zero();
+        let mut group2a_rwa = T::zero();
+        let mut group2b_rwa = T::zero();
+        let mut group1a_hqla_value = T::zero();
+        let mut group1_non_hqla_value = T::zero();
 
-    for exposure in &spec.exposures {
-        nonnegative(exposure.long_exposure, "long_exposure")?;
-        nonnegative(exposure.short_exposure, "short_exposure")?;
-        let gross = exposure.long_exposure.max_val(exposure.short_exposure);
-        match exposure.group {
-            CryptoassetGroup::Group1a => {
-                group1a_exposure += gross;
-                if exposure.hqla_eligible {
-                    group1a_hqla_value += exposure.long_exposure;
-                } else {
+        for exposure in &spec.exposures {
+            nonnegative(exposure.long_exposure, "long_exposure")?;
+            nonnegative(exposure.short_exposure, "short_exposure")?;
+            let gross = exposure.long_exposure.max_val(exposure.short_exposure);
+            match exposure.group {
+                CryptoassetGroup::Group1a => {
+                    group1a_exposure += gross;
+                    if exposure.hqla_eligible {
+                        group1a_hqla_value += exposure.long_exposure;
+                    } else {
+                        group1_non_hqla_value += gross;
+                    }
+                }
+                CryptoassetGroup::Group1b => {
+                    group1b_exposure += gross;
                     group1_non_hqla_value += gross;
                 }
-            }
-            CryptoassetGroup::Group1b => {
-                group1b_exposure += gross;
-                group1_non_hqla_value += gross;
-            }
-            CryptoassetGroup::Group2a => {
-                nonnegative(exposure.adjusted_notional, "adjusted_notional")?;
-                nonnegative(exposure.replacement_cost, "replacement_cost")?;
-                nonnegative(exposure.maturity_factor, "maturity_factor")?;
-                if exposure.maturity_factor.val() <= 0.0 || exposure.maturity_factor.val() > 1.0 {
-                    return Err(CryptoassetError::InvalidParameter("maturity_factor"));
+                CryptoassetGroup::Group2a => {
+                    nonnegative(exposure.adjusted_notional, "adjusted_notional")?;
+                    nonnegative(exposure.replacement_cost, "replacement_cost")?;
+                    nonnegative(exposure.maturity_factor, "maturity_factor")?;
+                    if exposure.maturity_factor.val() <= 0.0 || exposure.maturity_factor.val() > 1.0
+                    {
+                        return Err(CryptoassetError::InvalidParameter("maturity_factor"));
+                    }
+                    group2a_exposure += gross;
+                    let pfe = spec.group2a_supervisory_factor
+                        * spec.group2a_option_volatility
+                        * exposure.adjusted_notional
+                        * exposure.maturity_factor;
+                    let ead = spec.sa_ccr_alpha * (exposure.replacement_cost + pfe);
+                    group2a_pfe_add_on += pfe;
+                    group2a_ead += ead;
+                    group2a_rwa += ead * spec.group2a_risk_weight;
                 }
-                group2a_exposure += gross;
-                let pfe = spec.group2a_supervisory_factor
-                    * spec.group2a_option_volatility
-                    * exposure.adjusted_notional
-                    * exposure.maturity_factor;
-                let ead = spec.sa_ccr_alpha * (exposure.replacement_cost + pfe);
-                group2a_pfe_add_on += pfe;
-                group2a_ead += ead;
-                group2a_rwa += ead * spec.group2a_risk_weight;
-            }
-            CryptoassetGroup::Group2b => {
-                group2b_exposure += gross;
-                group2b_rwa += gross * GROUP2B_RISK_WEIGHT;
+                CryptoassetGroup::Group2b => {
+                    group2b_exposure += gross;
+                    group2b_rwa += gross * GROUP2B_RISK_WEIGHT;
+                }
             }
         }
-    }
-    let group2_exposure = group2a_exposure + group2b_exposure;
-    let soft_limit = spec.tier1_capital * spec.group2_soft_limit;
-    let hard_limit = spec.tier1_capital * spec.group2_hard_limit;
-    // SCO60.118 applies Group 2b treatment to exposure above the 1%
-    // threshold until the breach is restored. Allocate the threshold first
-    // to Group 2b exposure, then apply the incremental 1250% uplift to the
-    // remaining Group 2a excess. This is an aggregate proxy; callers should
-    // aggregate each cryptoasset before supplying exposure lines.
-    let group2a_allowance = (soft_limit - group2b_exposure).max_val(T::zero());
-    let group2a_soft_limit_excess = (group2a_exposure - group2a_allowance).max_val(T::zero());
-    let group2a_soft_limit_excess_rwa =
-        (T::from_f64(GROUP2B_RISK_WEIGHT) - spec.group2a_risk_weight).max_val(T::zero())
-            * group2a_soft_limit_excess;
-    let total_rwa = group2a_rwa + group2b_rwa + group2a_soft_limit_excess_rwa;
-    let report = CryptoassetReport {
-        group1a_exposure,
-        group1b_exposure,
-        group2a_exposure,
-        group2b_exposure,
-        group2_exposure,
-        group2_soft_limit: soft_limit,
-        group2_hard_limit: hard_limit,
-        group2_soft_limit_breached: group2_exposure > soft_limit,
-        group2_hard_limit_breached: group2_exposure > hard_limit,
-        group2a_pfe_add_on,
-        group2a_ead,
-        group2a_rwa,
-        group2a_soft_limit_excess,
-        group2a_soft_limit_excess_rwa,
-        group2b_rwa,
-        total_rwa,
-        minimum_total_capital: total_rwa * spec.total_capital_ratio,
-        group1a_hqla_value,
-        group1_non_hqla_value,
-    };
-    let outputs = [
-        report.group1a_exposure,
-        report.group1b_exposure,
-        report.group2a_exposure,
-        report.group2b_exposure,
-        report.group2_exposure,
-        report.group2_soft_limit,
-        report.group2_hard_limit,
-        report.group2a_pfe_add_on,
-        report.group2a_ead,
-        report.group2a_rwa,
-        report.group2a_soft_limit_excess,
-        report.group2a_soft_limit_excess_rwa,
-        report.group2b_rwa,
-        report.total_rwa,
-        report.minimum_total_capital,
-        report.group1a_hqla_value,
-        report.group1_non_hqla_value,
-    ];
-    if outputs.iter().copied().all(finite) {
-        Ok(report)
-    } else {
-        Err(CryptoassetError::NonFiniteResult)
-    }
+        let group2_exposure = group2a_exposure + group2b_exposure;
+        let soft_limit = spec.tier1_capital * spec.group2_soft_limit;
+        let hard_limit = spec.tier1_capital * spec.group2_hard_limit;
+        // SCO60.118 applies Group 2b treatment to exposure above the 1%
+        // threshold until the breach is restored. Allocate the threshold first
+        // to Group 2b exposure, then apply the incremental 1250% uplift to the
+        // remaining Group 2a excess. This is an aggregate proxy; callers should
+        // aggregate each cryptoasset before supplying exposure lines.
+        let group2a_allowance = (soft_limit - group2b_exposure).max_val(T::zero());
+        let group2a_soft_limit_excess = (group2a_exposure - group2a_allowance).max_val(T::zero());
+        let group2a_soft_limit_excess_rwa =
+            (T::from_f64(GROUP2B_RISK_WEIGHT) - spec.group2a_risk_weight).max_val(T::zero())
+                * group2a_soft_limit_excess;
+        let total_rwa = group2a_rwa + group2b_rwa + group2a_soft_limit_excess_rwa;
+        let report = CryptoassetReport {
+            group1a_exposure,
+            group1b_exposure,
+            group2a_exposure,
+            group2b_exposure,
+            group2_exposure,
+            group2_soft_limit: soft_limit,
+            group2_hard_limit: hard_limit,
+            group2_soft_limit_breached: group2_exposure > soft_limit,
+            group2_hard_limit_breached: group2_exposure > hard_limit,
+            group2a_pfe_add_on,
+            group2a_ead,
+            group2a_rwa,
+            group2a_soft_limit_excess,
+            group2a_soft_limit_excess_rwa,
+            group2b_rwa,
+            total_rwa,
+            minimum_total_capital: total_rwa * spec.total_capital_ratio,
+            group1a_hqla_value,
+            group1_non_hqla_value,
+        };
+        let outputs = [
+            report.group1a_exposure,
+            report.group1b_exposure,
+            report.group2a_exposure,
+            report.group2b_exposure,
+            report.group2_exposure,
+            report.group2_soft_limit,
+            report.group2_hard_limit,
+            report.group2a_pfe_add_on,
+            report.group2a_ead,
+            report.group2a_rwa,
+            report.group2a_soft_limit_excess,
+            report.group2a_soft_limit_excess_rwa,
+            report.group2b_rwa,
+            report.total_rwa,
+            report.minimum_total_capital,
+            report.group1a_hqla_value,
+            report.group1_non_hqla_value,
+        ];
+        if outputs.iter().copied().all(finite) {
+            Ok(report)
+        } else {
+            Err(CryptoassetError::NonFiniteResult)
+        }
+    })
 }
 
 /// Infallible wrapper for callers that already satisfy the typed contract.

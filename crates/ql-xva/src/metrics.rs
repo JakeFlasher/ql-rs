@@ -40,7 +40,6 @@ pub fn compute_albanese_crepey_mpor_and_balance_sheet_xva<T: Real>(
     let n = s.exposure_times.len();
     let mut cls = Vec::with_capacity(n);
     let mut sty = Vec::with_capacity(n);
-    let smooth_pos = |x: T| T::from_f64(0.5) * (x + (x * x + T::from_f64(1e-12)).sqrt());
     let sqrt_mpor = s.mpor_years.max_val(T::from_f64(1e-8)).sqrt();
     for i in 0..n {
         let sig = (s
@@ -194,7 +193,7 @@ pub fn compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
     let mut mus = Vec::with_capacity(n);
     for k in 0..n {
         let t = T::from_f64(k as f64 + 0.5) * dt;
-        if degenerate || s.maturity.val() == 0.0 {
+        if degenerate {
             mus.push(maxs);
             integ += maxs * dt;
             continue;
@@ -227,8 +226,7 @@ pub fn compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
     let ctd = (intrinsic - stochastic).max_val(T::zero());
     let pickup = (mus.iter().copied().fold(T::zero(), |a, x| a + x) / n as f64 - maxs) * 1e4;
     let mut cva = T::zero();
-    let mut theta_next = T::zero();
-    let mut theta = T::zero();
+    let mut rep = T::zero();
     let step_decay = (-(s.base_ois_rate + s.cpty_hazard_rate + s.own_hazard_rate) * dt).exp();
     for kk in (0..n).rev() {
         let t = T::from_f64(kk as f64 + 0.5) * dt;
@@ -242,19 +240,17 @@ pub fn compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
         cva += disc_surv
             * (s.cpty_hazard_rate * s.cpty_lgd * ep - s.own_hazard_rate * s.own_lgd * en)
             * dt;
-        let mut th = theta_next;
+        let mut th = rep;
         for _ in 0..6 {
             let mm = s.notional_mtm - th;
             let epp = crate::bachelier_pos_mean(mm, sig);
             let enn = epp - mm;
-            th = theta_next * step_decay
+            th = rep * step_decay
                 + (s.cpty_hazard_rate * s.cpty_lgd * epp - s.own_hazard_rate * s.own_lgd * enn)
                     * dt;
         }
-        theta = th;
-        theta_next = th;
+        rep = th;
     }
-    let rep = theta;
     BrigoPallaviciniCtdCollateralXvaReport {
         single_ccy1_discount_factor: d1,
         intrinsic_max_csa_discount_factor: intrinsic,
@@ -318,10 +314,6 @@ pub fn allocate_gregory_netting_set_xva<T: Real>(
         };
     }
     let a = (T::one() - s.collateral_fraction).max_val(T::from_f64(1e-12));
-    let mut mu = T::zero();
-    for i in 0..n {
-        mu += s.trade_weights[i] * s.trade_expected_mtms[i];
-    }
     let mut cva = T::zero();
     let mut dva = T::zero();
     let mut fva = T::zero();
@@ -329,22 +321,8 @@ pub fn allocate_gregory_netting_set_xva<T: Real>(
     let mut ad = vec![T::zero(); n];
     let mut af = vec![T::zero(); n];
     let mut cross = vec![T::zero(); n];
-    for i in 0..n {
-        for j in 0..n {
-            cross[i] += s.trade_weights[j]
-                * s.correlation_matrix
-                    .get(i)
-                    .and_then(|r| r.get(j))
-                    .copied()
-                    .unwrap_or(T::zero())
-                * s.trade_exposure_vols[i]
-                * s.trade_exposure_vols[j];
-        }
-    }
-    let var = (0..n)
-        .fold(T::zero(), |acc, i| acc + s.trade_weights[i] * cross[i])
-        .max_val(T::from_f64(1e-16));
-    let base_sig = (a * a * var).max_val(T::from_f64(1e-14)).sqrt();
+    let (mu, raw_var) = gregory_moments(s, &s.trade_weights[..n], Some(&mut cross));
+    let base_sig = gregory_base_sig(a, raw_var);
     let steps = s.num_steps.max(1);
     let step_factors: Vec<(T, T, T, T)> = (1..=steps)
         .map(|k| {
@@ -371,7 +349,7 @@ pub fn allocate_gregory_netting_set_xva<T: Real>(
         let ene = -m * cdf_neg + sig * pdf_d;
         cva += wc * epe;
         dva += wd * ene;
-        fva += wf * (epe + ene);
+        fva += wf * (epe - ene);
         for i in 0..n {
             let drift_term = s.trade_weights[i] * a * s.trade_expected_mtms[i] * sk;
             let risk = s.trade_weights[i] * cross[i] * risk_factor;
@@ -379,15 +357,14 @@ pub fn allocate_gregory_netting_set_xva<T: Real>(
             let dva_i = -drift_term * cdf_neg + risk;
             ac[i] += wc * cva_i;
             ad[i] += wd * dva_i;
-            af[i] += wf * (cva_i + dva_i);
+            af[i] += wf * (cva_i - dva_i);
         }
     }
     let total = cva + dva + fva;
     let mut weights = vec![T::zero(); n];
     let mut stand = T::zero();
     for i in 0..n {
-        if s.trade_weights[i].val() == 0.0 {
-            stand += T::zero();
+        if s.trade_weights[i].val() == 0.0 && !s.trade_weights[i].has_nonzero_derivative_lanes() {
             continue;
         }
         let mu_i = s.trade_weights[i] * s.trade_expected_mtms[i];
@@ -397,29 +374,38 @@ pub fn allocate_gregory_netting_set_xva<T: Real>(
             .and_then(|row| row.get(i))
             .copied()
             .unwrap_or(T::zero());
-        let var_i = (s.trade_weights[i]
+        let var_i = s.trade_weights[i]
             * s.trade_weights[i]
             * corr_ii
             * s.trade_exposure_vols[i]
-            * s.trade_exposure_vols[i])
-            .max_val(T::from_f64(1e-16));
-        stand += allocate_gregory_netting_set_xva_from_moments(s, mu_i, var_i, &step_factors);
+            * s.trade_exposure_vols[i];
+        stand += allocate_gregory_netting_set_xva_from_moments(a, mu_i, var_i, &step_factors);
     }
     let alloc_total: Vec<T> = (0..n).map(|i| ac[i] + ad[i] + af[i]).collect();
     let mut inc = Vec::with_capacity(n);
     for i in 0..n {
         weights.copy_from_slice(&s.trade_weights[..n]);
         weights[i] = T::zero();
-        let (mu_w, var_w) = gregory_moments(s, &weights);
-        inc.push(
-            total - allocate_gregory_netting_set_xva_from_moments(s, mu_w, var_w, &step_factors),
-        );
+        let remainder = if weights
+            .iter()
+            .all(|w| w.val() == 0.0 && !w.has_nonzero_derivative_lanes())
+        {
+            T::zero()
+        } else {
+            let (mu_w, var_w) = gregory_moments(s, &weights, None);
+            allocate_gregory_netting_set_xva_from_moments(a, mu_w, var_w, &step_factors)
+        };
+        inc.push(total - remainder);
     }
     GregoryNettingSetAllocationReport {
         netted_total_xva: total,
         standalone_total_xva: stand,
         netting_benefit: (stand - total).max_val(T::zero()),
-        netting_factor: total / stand.max_val(T::from_f64(1e-12)),
+        netting_factor: if stand.val().abs() <= 1e-12 {
+            T::zero()
+        } else {
+            total / stand
+        },
         euler_allocated_cva: ac,
         euler_allocated_dva: ad,
         euler_allocated_fva: af,
@@ -427,7 +413,19 @@ pub fn allocate_gregory_netting_set_xva<T: Real>(
         incremental_xva_by_trade: inc,
     }
 }
-fn gregory_moments<T: Real>(s: &GregoryNettingSetAllocationSpec<T>, weights: &[T]) -> (T, T) {
+
+#[inline]
+fn gregory_base_sig<T: Real>(a: T, var: T) -> T {
+    (a * a * var.max_val(T::from_f64(1e-16)))
+        .max_val(T::from_f64(1e-14))
+        .sqrt()
+}
+
+fn gregory_moments<T: Real>(
+    s: &GregoryNettingSetAllocationSpec<T>,
+    weights: &[T],
+    mut cross_out: Option<&mut [T]>,
+) -> (T, T) {
     let n = weights
         .len()
         .min(s.trade_expected_mtms.len())
@@ -436,9 +434,9 @@ fn gregory_moments<T: Real>(s: &GregoryNettingSetAllocationSpec<T>, weights: &[T
     let mut var = T::zero();
     for i in 0..n {
         mu += weights[i] * s.trade_expected_mtms[i];
+        let mut row_cov = T::zero();
         for j in 0..n {
-            var += weights[i]
-                * weights[j]
+            row_cov += weights[j]
                 * s.correlation_matrix
                     .get(i)
                     .and_then(|row| row.get(j))
@@ -447,18 +445,21 @@ fn gregory_moments<T: Real>(s: &GregoryNettingSetAllocationSpec<T>, weights: &[T
                 * s.trade_exposure_vols[i]
                 * s.trade_exposure_vols[j];
         }
+        if let Some(cross) = cross_out.as_deref_mut() {
+            cross[i] = row_cov;
+        }
+        var += weights[i] * row_cov;
     }
     (mu, var)
 }
 
 fn allocate_gregory_netting_set_xva_from_moments<T: Real>(
-    s: &GregoryNettingSetAllocationSpec<T>,
+    a: T,
     mu: T,
     var: T,
     step_factors: &[(T, T, T, T)],
 ) -> T {
-    let a = (T::one() - s.collateral_fraction).max_val(T::from_f64(1e-12));
-    let base_sig = (a * a * var).sqrt();
+    let base_sig = gregory_base_sig(a, var);
     let mut x = T::zero();
     for &(sk, wc, wd, wf) in step_factors {
         let m = a * mu * sk;
@@ -468,7 +469,7 @@ fn allocate_gregory_netting_set_xva_from_moments<T: Real>(
         let cdf_pos = d.norm_cdf();
         let e = m * cdf_pos + sig * pdf_d;
         let en = -m * (T::one() - cdf_pos) + sig * pdf_d;
-        x += wc * e + wd * en + wf * (e + en);
+        x += wc * e + wd * en + wf * (e - en);
     }
     x
 }
@@ -1258,16 +1259,30 @@ pub fn compute_bilateral_xva<T: Real>(
     own_survival: &[T],
     spec: &BilateralFundingSpec<T>,
 ) -> BilateralXvaReport<T> {
+    if cube.n_netting_sets == 0 || cube.n_paths == 0 || cube.times.is_empty() {
+        return BilateralXvaReport {
+            cva: T::zero(),
+            dva: T::zero(),
+            fca: T::zero(),
+            fba: T::zero(),
+            colva: T::zero(),
+            total_xva: T::zero(),
+            fixed_point_iterations: 0,
+        };
+    }
     let mut cva = T::zero();
     let mut dva = T::zero();
     let mut fca = T::zero();
     let mut fba = T::zero();
     let mut colva = T::zero();
-    let mut u_cont = T::zero();
     let mut iterations = 0;
-    let den = T::from_f64(cube.n_paths.max(1) as f64);
-    let ns_count = T::from_f64(cube.n_netting_sets.max(1) as f64);
-    let mut collateral_x = vec![T::zero(); cube.n_paths * cube.n_netting_sets];
+    let den = T::from_f64(cube.n_paths as f64);
+    let max_iter = match spec.close_out {
+        XvaCloseOutConvention::RiskFree => 1,
+        XvaCloseOutConvention::Replacement => 32,
+    };
+    let is_replacement = matches!(spec.close_out, XvaCloseOutConvention::Replacement);
+    let mut step_params = Vec::with_capacity(cube.times.len());
     for k in (0..cube.times.len()).rev() {
         let t = cube.times[k];
         let prev = if k == 0 { 0.0 } else { cube.times[k - 1] };
@@ -1276,6 +1291,11 @@ pub fn compute_bilateral_xva<T: Real>(
             continue;
         }
         let df = ois_dfs.get(k).copied().unwrap_or(T::one());
+        let df_safe = if is_replacement {
+            df.max_val(T::from_f64(1e-12))
+        } else {
+            df
+        };
         let sc0 = if k == 0 {
             T::one()
         } else {
@@ -1288,82 +1308,112 @@ pub fn compute_bilateral_xva<T: Real>(
             own_survival.get(k - 1).copied().unwrap_or(T::one())
         };
         let sb = own_survival.get(k).copied().unwrap_or(sb0);
-        let max_iter = match spec.close_out {
-            XvaCloseOutConvention::RiskFree => 1,
-            XvaCloseOutConvention::Replacement => 8,
-        };
-        let mut u_k = match spec.close_out {
-            XvaCloseOutConvention::RiskFree => T::zero(),
-            XvaCloseOutConvention::Replacement => u_cont / df.max_val(T::from_f64(1e-12)),
-        };
-        let mut cv = T::zero();
-        let mut dv = T::zero();
-        let mut fc = T::zero();
-        let mut fb = T::zero();
-        let mut collateral_pos = T::zero();
-        let mut collateral_neg = T::zero();
-        for p in 0..cube.n_paths {
-            for ns in 0..cube.n_netting_sets {
-                let v = cube.time_slice(ns, k)[p];
-                let x = if let Some(c) = csa {
-                    c.collateral + (v - c.collateral - c.threshold).max_val(T::zero())
-                        - (-v + c.collateral - c.threshold).max_val(T::zero())
-                } else {
-                    T::zero()
-                };
-                collateral_x[p * cube.n_netting_sets + ns] = x;
-                collateral_pos += x.max_val(T::zero());
-                collateral_neg += (-x).max_val(T::zero());
-            }
-        }
-        collateral_pos /= den;
-        collateral_neg /= den;
         let dt_t = T::from_f64(dt);
         let df_sc_sb_dt = df * sc * sb * dt_t;
         let cva_mult = spec.lgd_counterparty * df * sb0 * (sc0 - sc);
         let dva_mult = spec.lgd_own * df * sc0 * (sb0 - sb);
         let fca_mult = spec.funding_borrow_spread * df_sc_sb_dt;
         let fba_mult = spec.funding_lend_spread * df_sc_sb_dt;
-        let co = (spec.collateral_pay_spread * collateral_pos
-            + spec.collateral_rec_spread * collateral_neg)
-            * df_sc_sb_dt;
-        for _ in 0..max_iter {
-            let mut pos = T::zero();
-            let mut neg = T::zero();
-
-            let u_ns = u_k / ns_count;
+        step_params.push((
+            k,
+            df_safe,
+            df_sc_sb_dt,
+            cva_mult,
+            dva_mult,
+            fca_mult,
+            fba_mult,
+        ));
+    }
+    let mut collateral_x = vec![T::zero(); cube.n_paths];
+    // Solve each legally separate netting set independently so one netting
+    // set's replacement close-out value never contaminates another.
+    for ns in 0..cube.n_netting_sets {
+        let mut cva_ns = T::zero();
+        let mut dva_ns = T::zero();
+        let mut fca_ns = T::zero();
+        let mut fba_ns = T::zero();
+        let mut colva_ns = T::zero();
+        let mut u_cont_ns = T::zero();
+        for &(k, df_safe, df_sc_sb_dt, cva_mult, dva_mult, fca_mult, fba_mult) in &step_params {
+            let slice = cube.time_slice(ns, k);
+            let mut collateral_pos = T::zero();
+            let mut collateral_neg = T::zero();
             for p in 0..cube.n_paths {
-                for ns in 0..cube.n_netting_sets {
-                    let v = cube.time_slice(ns, k)[p];
-                    let x = collateral_x[p * cube.n_netting_sets + ns];
-                    let e = v - u_ns - x;
+                let v = slice[p];
+                let x = if let Some(c) = csa {
+                    c.collateral + (v - c.collateral - c.threshold).max_val(T::zero())
+                        - (-v + c.collateral - c.threshold).max_val(T::zero())
+                } else {
+                    T::zero()
+                };
+                collateral_x[p] = x;
+                collateral_pos += x.max_val(T::zero());
+                collateral_neg += (-x).max_val(T::zero());
+            }
+            collateral_pos /= den;
+            collateral_neg /= den;
+            let co = (spec.collateral_pay_spread * collateral_pos
+                + spec.collateral_rec_spread * collateral_neg)
+                * df_sc_sb_dt;
+            let mut u_k = if is_replacement {
+                u_cont_ns / df_safe
+            } else {
+                T::zero()
+            };
+            let mut cv = T::zero();
+            let mut dv = T::zero();
+            let mut fc = T::zero();
+            let mut fb = T::zero();
+            let mut primal_converged = false;
+            for _ in 0..max_iter {
+                let mut pos = T::zero();
+                let mut neg = T::zero();
+                let mut n_pos = 0usize;
+                let mut n_neg = 0usize;
+                for p in 0..cube.n_paths {
+                    let e = slice[p] - u_k - collateral_x[p];
+                    let e_val = e.val();
+                    if e_val > 0.0 {
+                        n_pos += 1;
+                    } else if e_val < 0.0 {
+                        n_neg += 1;
+                    }
                     pos += e.max_val(T::zero());
                     neg += (-e).max_val(T::zero());
                 }
-            }
-            pos /= den;
-            neg /= den;
-            cv = cva_mult * pos;
-            dv = dva_mult * neg;
-            fc = fca_mult * pos;
-            fb = fba_mult * neg;
-            if matches!(spec.close_out, XvaCloseOutConvention::Replacement) {
-                let step_xva = cv - dv + fc - fb + co;
-                let next_u = (u_cont + step_xva) / df.max_val(T::from_f64(1e-12));
-                iterations += 1;
-                if (next_u - u_k).abs().val() < 1e-12 {
-                    u_k = next_u;
-                    break;
+                pos /= den;
+                neg /= den;
+                cv = cva_mult * pos;
+                dv = dva_mult * neg;
+                fc = fca_mult * pos;
+                fb = fba_mult * neg;
+                if is_replacement {
+                    let step_xva = cv - dv + fc - fb + co;
+                    let next_u = (u_cont_ns + step_xva) / df_safe;
+                    let g_prime = -((cva_mult + fca_mult) * T::from_f64(n_pos as f64)
+                        + (dva_mult + fba_mult) * T::from_f64(n_neg as f64))
+                        / (den * df_safe);
+                    iterations += 1;
+                    let (u_new, done) =
+                        replacement_newton_step(u_k, next_u, g_prime, &mut primal_converged);
+                    u_k = u_new;
+                    if done {
+                        break;
+                    }
                 }
-                u_k = next_u;
             }
+            u_cont_ns += cv - dv + fc - fb + co;
+            cva_ns += cv;
+            dva_ns += dv;
+            fca_ns += fc;
+            fba_ns += fb;
+            colva_ns += co;
         }
-        u_cont += cv - dv + fc - fb + co;
-        cva += cv;
-        dva += dv;
-        fca += fc;
-        fba += fb;
-        colva += co;
+        cva += cva_ns;
+        dva += dva_ns;
+        fca += fca_ns;
+        fba += fba_ns;
+        colva += colva_ns;
     }
     let total = cva - dva + fca - fba + colva;
     BilateralXvaReport {
@@ -1375,6 +1425,42 @@ pub fn compute_bilateral_xva<T: Real>(
         total_xva: total,
         fixed_point_iterations: iterations,
     }
+}
+
+/// One 1D semismooth Newton step for the replacement close-out fixed point $u = g(u)$
+/// with Clarke generalized derivative `g_prime`. Falls back to Picard `next_u` if
+/// `1 - g_prime` is near-singular.
+#[inline]
+pub(crate) fn replacement_newton_step<T: Real>(
+    u_k: T,
+    next_u: T,
+    g_prime: T,
+    primal_converged: &mut bool,
+) -> (T, bool) {
+    let denom = T::one() - g_prime;
+    let used_newton = denom.val().abs() > 1e-12;
+    let u_new = if used_newton {
+        u_k - (u_k - next_u) / denom
+    } else {
+        next_u
+    };
+    let residual = next_u - u_k;
+    let step = u_new - u_k;
+    let tol = 1e-12 * (1.0 + u_k.abs().val().max(next_u.abs().val()));
+    if residual.abs().val() < tol && step.abs().val() < tol {
+        let ad_active = residual.has_nonzero_derivative_lanes()
+            || step.has_nonzero_derivative_lanes()
+            || u_new.has_nonzero_derivative_lanes();
+        if !ad_active || (used_newton && *primal_converged) {
+            return (u_new, true);
+        }
+        if used_newton {
+            *primal_converged = true;
+        }
+    } else {
+        *primal_converged = false;
+    }
+    (u_new, false)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -2017,59 +2103,63 @@ pub fn evaluate_crepey_bielecki_brigo_marshall_olkin_xva<T: Real>(
 pub fn try_compute_brigo_pallavicini_ctd_collateral_and_closeout_xva<T: Real>(
     s: &BrigoPallaviciniCtdCollateralXvaSpec<T>,
 ) -> Result<BrigoPallaviciniCtdCollateralXvaReport<T>, crate::SaCvaErrorV16> {
-    use crate::SaCvaErrorV16 as E;
-    let values = [
-        s.notional_mtm,
-        s.maturity,
-        s.base_ois_rate,
-        s.csa_spread_ccy1,
-        s.csa_spread_ccy2,
-        s.csa_spread_ccy3,
-        s.csa_mean_reversion,
-        s.csa_vol_ccy1,
-        s.csa_vol_ccy2,
-        s.csa_vol_ccy3,
-        s.csa_correlation,
-        s.cpty_hazard_rate,
-        s.cpty_lgd,
-        s.own_hazard_rate,
-        s.own_lgd,
-        s.exposure_volatility,
-    ];
-    if values.iter().any(|x| !x.all_lanes_finite()) {
-        return Err(E::NonFinite("CTD input".into()));
-    }
-    if [
-        s.maturity,
-        s.csa_vol_ccy1,
-        s.csa_vol_ccy2,
-        s.csa_vol_ccy3,
-        s.cpty_hazard_rate,
-        s.own_hazard_rate,
-        s.exposure_volatility,
-    ]
-    .iter()
-    .any(|x| x.val() < 0.0)
-        || !(-0.5..=1.0).contains(&s.csa_correlation.val())
-        || [s.cpty_lgd, s.own_lgd]
-            .iter()
-            .any(|x| !(0.0..=1.0).contains(&x.val()))
-    {
-        return Err(E::InvalidParameter("CTD domain".into()));
-    }
-    let report = compute_brigo_pallavicini_ctd_collateral_and_closeout_xva(s);
-    let outputs = [
-        report.single_ccy1_discount_factor,
-        report.intrinsic_max_csa_discount_factor,
-        report.ctd_stochastic_csa_discount_factor,
-        report.ctd_collateral_switch_option_value,
-        report.effective_ctd_spread_pickup_bps,
-        report.risk_free_closeout_bcva,
-        report.replacement_cost_closeout_bcva,
-        report.closeout_contagion_spread_impact,
-    ];
-    if outputs.iter().any(|x| !x.all_lanes_finite()) || outputs[..4].iter().any(|x| x.val() < 0.0) {
-        return Err(E::Numerical("CTD output".into()));
-    }
-    Ok(report)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        use crate::SaCvaErrorV16 as E;
+        let values = [
+            s.notional_mtm,
+            s.maturity,
+            s.base_ois_rate,
+            s.csa_spread_ccy1,
+            s.csa_spread_ccy2,
+            s.csa_spread_ccy3,
+            s.csa_mean_reversion,
+            s.csa_vol_ccy1,
+            s.csa_vol_ccy2,
+            s.csa_vol_ccy3,
+            s.csa_correlation,
+            s.cpty_hazard_rate,
+            s.cpty_lgd,
+            s.own_hazard_rate,
+            s.own_lgd,
+            s.exposure_volatility,
+        ];
+        if values.iter().any(|x| !x.all_lanes_finite()) {
+            return Err(E::NonFinite("CTD input".into()));
+        }
+        if [
+            s.maturity,
+            s.csa_vol_ccy1,
+            s.csa_vol_ccy2,
+            s.csa_vol_ccy3,
+            s.cpty_hazard_rate,
+            s.own_hazard_rate,
+            s.exposure_volatility,
+        ]
+        .iter()
+        .any(|x| x.val() < 0.0)
+            || !(-0.5..=1.0).contains(&s.csa_correlation.val())
+            || [s.cpty_lgd, s.own_lgd]
+                .iter()
+                .any(|x| !(0.0..=1.0).contains(&x.val()))
+        {
+            return Err(E::InvalidParameter("CTD domain".into()));
+        }
+        let report = compute_brigo_pallavicini_ctd_collateral_and_closeout_xva(s);
+        let outputs = [
+            report.single_ccy1_discount_factor,
+            report.intrinsic_max_csa_discount_factor,
+            report.ctd_stochastic_csa_discount_factor,
+            report.ctd_collateral_switch_option_value,
+            report.effective_ctd_spread_pickup_bps,
+            report.risk_free_closeout_bcva,
+            report.replacement_cost_closeout_bcva,
+            report.closeout_contagion_spread_impact,
+        ];
+        if outputs.iter().any(|x| !x.all_lanes_finite())
+            || outputs[..4].iter().any(|x| x.val() < 0.0)
+        {
+            return Err(E::Numerical("CTD output".into()));
+        }
+        Ok(report)
+    })
 }

@@ -1901,106 +1901,109 @@ pub struct GregorySaCvaEulerDiagnosticsV16<T: Real> {
 pub fn try_evaluate_gregory_sa_cva_and_euler_netting_allocation<T: Real>(
     s: &GregorySaCvaEulerNettingSpec<T>,
 ) -> Result<GregorySaCvaEulerDiagnosticsV16<T>, crate::SaCvaErrorV16> {
-    use crate::SaCvaErrorV16 as E;
-    let scalar = [
-        s.intra_bucket_corr_rho,
-        s.cva_vega_sensitivity,
-        s.vega_risk_weight,
-        s.cpty_hazard_rate,
-        s.cpty_lgd,
-        s.horizon_years,
-    ];
-    if scalar
-        .iter()
-        .chain(&s.cva_delta_sensitivities)
-        .chain(&s.cva_hedge_sensitivities)
-        .chain(&s.delta_risk_weights)
-        .chain(&s.subportfolio_exposures)
-        .chain(s.exposure_corr_3x3.iter().flatten())
-        .any(|x| !x.all_lanes_finite())
-    {
-        return Err(E::NonFinite("CVA/Euler inputs".into()));
-    }
-    if s.intra_bucket_corr_rho.val().abs() > 1.0
-        || [
-            s.delta_risk_weights[0],
-            s.delta_risk_weights[1],
+    ql_ad::TapeScope::rollback_on_err(|| {
+        use crate::SaCvaErrorV16 as E;
+        let scalar = [
+            s.intra_bucket_corr_rho,
+            s.cva_vega_sensitivity,
             s.vega_risk_weight,
             s.cpty_hazard_rate,
             s.cpty_lgd,
             s.horizon_years,
-        ]
-        .iter()
-        .any(|x| x.val() < 0.0)
-        || s.cpty_lgd.val() > 1.0
-    {
-        return Err(E::InvalidParameter("CVA/Euler domain".into()));
-    }
-    let matrix = s
-        .exposure_corr_3x3
-        .iter()
-        .map(|row| row.iter().map(|x| x.val()).collect())
-        .collect::<Vec<_>>();
-    crate::frtb::psd_symmetric(&matrix, "exposure correlation")
-        .map_err(|e| E::InvalidParameter(e.to_string()))?;
-    let h =
-        std::array::from_fn::<_, 2, _>(|i| s.delta_risk_weights[i] * s.cva_hedge_sensitivities[i]);
-    let w = std::array::from_fn::<_, 2, _>(|i| {
-        s.delta_risk_weights[i] * (s.cva_delta_sensitivities[i] - s.cva_hedge_sensitivities[i])
-    });
-    let (kd, dk) = crate::sa_cva::norm_v16(&[w[0], w[1], h[0] * 0.1, h[1] * 0.1], |i, j| {
-        if i == j {
-            T::one()
-        } else if i < 2 && j < 2 {
-            s.intra_bucket_corr_rho
-        } else {
-            T::zero()
-        }
-    })?;
-    let (kv, vk) =
-        crate::sa_cva::norm_v16(&[s.vega_risk_weight * s.cva_vega_sensitivity], |_, _| {
-            T::one()
-        })?;
-    let (e_net, ek) =
-        crate::sa_cva::norm_v16(&s.subportfolio_exposures, |i, j| s.exposure_corr_3x3[i][j])?;
-    let alpha = s.cpty_lgd * (-(-s.cpty_hazard_rate * s.horizon_years).exp_m1());
-    let euler = std::array::from_fn(|i| {
-        if e_net.val() == 0.0 {
-            T::zero()
-        } else {
-            let row = s.exposure_corr_3x3[i]
-                .iter()
-                .zip(&s.subportfolio_exposures)
-                .fold(T::zero(), |a, (&r, &x)| a + r * x);
-            alpha * s.subportfolio_exposures[i] * (row / e_net)
-        }
-    });
-    let cva = alpha * e_net;
-    let standalone = alpha
-        * s.subportfolio_exposures
+        ];
+        if scalar
             .iter()
-            .copied()
-            .fold(T::zero(), |a, x| a + x);
-    let error = cva - euler.iter().copied().fold(T::zero(), |a, x| a + x);
-    let report = GregorySaCvaEulerNettingReport {
-        sa_cva_delta_capital: kd,
-        sa_cva_vega_capital: kv,
-        total_sa_cva_capital: kd + kv,
-        standalone_cva_sum: standalone,
-        netted_portfolio_cva: cva,
-        netting_cva_reduction_benefit: standalone - cva,
-        euler_allocated_cva: euler,
-        netting_set_euler_allocation_error: error.abs(),
-    };
-    if [kd + kv, standalone, cva, standalone - cva, error]
-        .iter()
-        .chain(&euler)
-        .any(|x| !x.all_lanes_finite())
-    {
-        return Err(E::Numerical("CVA/Euler output".into()));
-    }
-    Ok(GregorySaCvaEulerDiagnosticsV16 {
-        report,
-        non_differentiable: dk || vk || ek,
+            .chain(&s.cva_delta_sensitivities)
+            .chain(&s.cva_hedge_sensitivities)
+            .chain(&s.delta_risk_weights)
+            .chain(&s.subportfolio_exposures)
+            .chain(s.exposure_corr_3x3.iter().flatten())
+            .any(|x| !x.all_lanes_finite())
+        {
+            return Err(E::NonFinite("CVA/Euler inputs".into()));
+        }
+        if s.intra_bucket_corr_rho.val().abs() > 1.0
+            || [
+                s.delta_risk_weights[0],
+                s.delta_risk_weights[1],
+                s.vega_risk_weight,
+                s.cpty_hazard_rate,
+                s.cpty_lgd,
+                s.horizon_years,
+            ]
+            .iter()
+            .any(|x| x.val() < 0.0)
+            || s.cpty_lgd.val() > 1.0
+        {
+            return Err(E::InvalidParameter("CVA/Euler domain".into()));
+        }
+        let matrix = s
+            .exposure_corr_3x3
+            .iter()
+            .map(|row| row.iter().map(|x| x.val()).collect())
+            .collect::<Vec<_>>();
+        crate::frtb::psd_symmetric(&matrix, "exposure correlation")
+            .map_err(|e| E::InvalidParameter(e.to_string()))?;
+        let h = std::array::from_fn::<_, 2, _>(|i| {
+            s.delta_risk_weights[i] * s.cva_hedge_sensitivities[i]
+        });
+        let w = std::array::from_fn::<_, 2, _>(|i| {
+            s.delta_risk_weights[i] * (s.cva_delta_sensitivities[i] - s.cva_hedge_sensitivities[i])
+        });
+        let (kd, dk) = crate::sa_cva::norm_v16(&[w[0], w[1], h[0] * 0.1, h[1] * 0.1], |i, j| {
+            if i == j {
+                T::one()
+            } else if i < 2 && j < 2 {
+                s.intra_bucket_corr_rho
+            } else {
+                T::zero()
+            }
+        })?;
+        let (kv, vk) =
+            crate::sa_cva::norm_v16(&[s.vega_risk_weight * s.cva_vega_sensitivity], |_, _| {
+                T::one()
+            })?;
+        let (e_net, ek) =
+            crate::sa_cva::norm_v16(&s.subportfolio_exposures, |i, j| s.exposure_corr_3x3[i][j])?;
+        let alpha = s.cpty_lgd * (-(-s.cpty_hazard_rate * s.horizon_years).exp_m1());
+        let euler = std::array::from_fn(|i| {
+            if e_net.val() == 0.0 {
+                T::zero()
+            } else {
+                let row = s.exposure_corr_3x3[i]
+                    .iter()
+                    .zip(&s.subportfolio_exposures)
+                    .fold(T::zero(), |a, (&r, &x)| a + r * x);
+                alpha * s.subportfolio_exposures[i] * (row / e_net)
+            }
+        });
+        let cva = alpha * e_net;
+        let standalone = alpha
+            * s.subportfolio_exposures
+                .iter()
+                .copied()
+                .fold(T::zero(), |a, x| a + x);
+        let error = cva - euler.iter().copied().fold(T::zero(), |a, x| a + x);
+        let report = GregorySaCvaEulerNettingReport {
+            sa_cva_delta_capital: kd,
+            sa_cva_vega_capital: kv,
+            total_sa_cva_capital: kd + kv,
+            standalone_cva_sum: standalone,
+            netted_portfolio_cva: cva,
+            netting_cva_reduction_benefit: standalone - cva,
+            euler_allocated_cva: euler,
+            netting_set_euler_allocation_error: error.abs(),
+        };
+        if [kd + kv, standalone, cva, standalone - cva, error]
+            .iter()
+            .chain(&euler)
+            .any(|x| !x.all_lanes_finite())
+        {
+            return Err(E::Numerical("CVA/Euler output".into()));
+        }
+        Ok(GregorySaCvaEulerDiagnosticsV16 {
+            report,
+            non_differentiable: dk || vk || ek,
+        })
     })
 }

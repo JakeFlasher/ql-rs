@@ -259,8 +259,10 @@ fn validate_frtb_sa<T: Real>(s: &FrtbSaSpec<T>) -> Result<(), FrtbSaError> {
 /// Checked FRTB-SA evaluator.  Unlike the legacy compatibility function, no
 /// vector is truncated and no missing correlation entry is silently replaced.
 pub fn try_compute_frtb_sa<T: Real>(s: &FrtbSaSpec<T>) -> Result<FrtbSaReport<T>, FrtbSaError> {
-    validate_frtb_sa(s)?;
-    checked_frtb_report(compute_frtb_sa(s))
+    ql_ad::TapeScope::rollback_on_err(|| {
+        validate_frtb_sa(s)?;
+        checked_frtb_report(compute_frtb_sa(s))
+    })
 }
 
 fn checked_frtb_report<T: Real>(report: FrtbSaReport<T>) -> Result<FrtbSaReport<T>, FrtbSaError> {
@@ -774,12 +776,14 @@ pub struct FrtbSaDiagnosticsV16<T: Real> {
 pub fn try_compute_frtb_sa_v16<T: Real>(
     s: &FrtbSaSpec<T>,
 ) -> Result<FrtbSaDiagnosticsV16<T>, FrtbSaError> {
-    validate_frtb_sa(s)?;
-    let mut non_differentiable = false;
-    let report = checked_frtb_report(compute_frtb_sa_inner(s, &mut non_differentiable))?;
-    Ok(FrtbSaDiagnosticsV16 {
-        report,
-        non_differentiable,
+    ql_ad::TapeScope::rollback_on_err(|| {
+        validate_frtb_sa(s)?;
+        let mut non_differentiable = false;
+        let report = checked_frtb_report(compute_frtb_sa_inner(s, &mut non_differentiable))?;
+        Ok(FrtbSaDiagnosticsV16 {
+            report,
+            non_differentiable,
+        })
     })
 }
 
@@ -794,66 +798,68 @@ pub struct FrtbImaDiagnosticsV16<T: Real> {
 pub fn try_compute_frtb_ima<T: Real>(
     s: &FrtbImaSpec<T>,
 ) -> Result<FrtbImaDiagnosticsV16<T>, FrtbSaError> {
-    validate_vec(&s.position_weights, "IMA weights")?;
-    validate_vec(&[s.ses_addon], "SES add-on")?;
-    if !s.confidence.is_finite()
-        || s.confidence <= 0.0
-        || s.confidence >= 1.0
-        || s.ses_addon.val() < 0.0
-    {
-        return Err(FrtbSaError::InvalidParameter(
-            "IMA confidence/add-on".into(),
-        ));
-    }
-    let mut nondiff = false;
-    for rows in &s.horizon_scenario_pnls {
-        let mut pnls = Vec::with_capacity(rows.len());
-        for row in rows {
-            if row.len() != s.position_weights.len() {
-                return Err(FrtbSaError::InvalidDimension("IMA row".into()));
-            }
-            validate_vec(row, "IMA scenarios")?;
-            let pnl = row
-                .iter()
-                .zip(&s.position_weights)
-                .fold(T::zero(), |a, (&x, &w)| a + x * w);
-            validate_vec(&[pnl], "IMA scenario P&L")?;
-            pnls.push(pnl.val());
-        }
-        pnls.sort_by(f64::total_cmp);
-        let tail = (1.0 - s.confidence) * pnls.len() as f64;
-        if !rows.is_empty() && tail == 0.0 {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        validate_vec(&s.position_weights, "IMA weights")?;
+        validate_vec(&[s.ses_addon], "SES add-on")?;
+        if !s.confidence.is_finite()
+            || s.confidence <= 0.0
+            || s.confidence >= 1.0
+            || s.ses_addon.val() < 0.0
+        {
             return Err(FrtbSaError::InvalidParameter(
-                "unrepresentable IMA tail".into(),
+                "IMA confidence/add-on".into(),
             ));
         }
-        let i = tail.floor() as usize;
-        if i > 0 && i < pnls.len() && pnls[i - 1] == pnls[i] {
-            nondiff = true;
+        let mut nondiff = false;
+        for rows in &s.horizon_scenario_pnls {
+            let mut pnls = Vec::with_capacity(rows.len());
+            for row in rows {
+                if row.len() != s.position_weights.len() {
+                    return Err(FrtbSaError::InvalidDimension("IMA row".into()));
+                }
+                validate_vec(row, "IMA scenarios")?;
+                let pnl = row
+                    .iter()
+                    .zip(&s.position_weights)
+                    .fold(T::zero(), |a, (&x, &w)| a + x * w);
+                validate_vec(&[pnl], "IMA scenario P&L")?;
+                pnls.push(pnl.val());
+            }
+            pnls.sort_by(f64::total_cmp);
+            let tail = (1.0 - s.confidence) * pnls.len() as f64;
+            if !rows.is_empty() && tail == 0.0 {
+                return Err(FrtbSaError::InvalidParameter(
+                    "unrepresentable IMA tail".into(),
+                ));
+            }
+            let i = tail.floor() as usize;
+            if i > 0 && i < pnls.len() && pnls[i - 1] == pnls[i] {
+                nondiff = true;
+            }
+            if tail.fract() > 0.0 && i + 1 < pnls.len() && pnls[i] == pnls[i + 1] {
+                nondiff = true;
+            }
         }
-        if tail.fract() > 0.0 && i + 1 < pnls.len() && pnls[i] == pnls[i + 1] {
-            nondiff = true;
+        let report = compute_frtb_ima(s);
+        validate_vec(&report.horizon_es, "IMA ES")?;
+        validate_vec(
+            &[report.liquidity_adjusted_es, report.total_ima_capital],
+            "IMA capital",
+        )?;
+        if report
+            .marginal_es
+            .iter()
+            .chain(&report.euler_component_es)
+            .any(|x| !x.is_finite())
+        {
+            return Err(FrtbSaError::NonFiniteInput("IMA allocation".into()));
         }
-    }
-    let report = compute_frtb_ima(s);
-    validate_vec(&report.horizon_es, "IMA ES")?;
-    validate_vec(
-        &[report.liquidity_adjusted_es, report.total_ima_capital],
-        "IMA capital",
-    )?;
-    if report
-        .marginal_es
-        .iter()
-        .chain(&report.euler_component_es)
-        .any(|x| !x.is_finite())
-    {
-        return Err(FrtbSaError::NonFiniteInput("IMA allocation".into()));
-    }
-    nondiff |= report.liquidity_adjusted_es.val() == 0.0
-        && s.horizon_scenario_pnls.iter().any(|x| !x.is_empty());
-    Ok(FrtbImaDiagnosticsV16 {
-        report,
-        non_differentiable: nondiff,
+        nondiff |= report.liquidity_adjusted_es.val() == 0.0
+            && s.horizon_scenario_pnls.iter().any(|x| !x.is_empty());
+        Ok(FrtbImaDiagnosticsV16 {
+            report,
+            non_differentiable: nondiff,
+        })
     })
 }
 
@@ -868,100 +874,102 @@ pub struct BcbsD424DiagnosticsV16<T: Real> {
 pub fn try_evaluate_bcbs_d424_output_floor_and_sma_op_risk<T: Real>(
     s: &BcbsD424OutputFloorAndSmaOpRiskSpec<T>,
 ) -> Result<BcbsD424DiagnosticsV16<T>, FrtbSaError> {
-    let inputs = [
-        s.irb_credit_rwa,
-        s.ima_market_rwa,
-        s.standardized_credit_rwa,
-        s.standardized_market_rwa,
-        s.standardized_cva_rwa,
-        s.output_floor_multiplier,
-        s.interest_lease_dividend_component,
-        s.services_component,
-        s.financial_component,
-        s.average_annual_operational_loss,
-        s.cet1_capital,
-        s.at1_and_tier2_capital,
-        s.eligible_tlac_senior_debt,
-    ];
-    validate_vec(&inputs, "SMA inputs")?;
-    if inputs.iter().any(|x| x.val() < 0.0) || s.output_floor_multiplier.val() > 1.0 {
-        return Err(FrtbSaError::InvalidParameter(
-            "SMA nonnegative inputs/floor".into(),
-        ));
-    }
-    let bi = s.interest_lease_dividend_component + s.services_component + s.financial_component;
-    let bic = bi.min_val(T::one()) * 0.12
-        + (bi - T::one())
-            .max_val(T::zero())
-            .min_val(T::from_f64(29.0))
-            * 0.15
-        + (bi - 30.0).max_val(T::zero()) * 0.18;
-    if bic.val() == 0.0 && s.average_annual_operational_loss.val() > 0.0 {
-        return Err(FrtbSaError::InvalidParameter(
-            "loss with zero business indicator".into(),
-        ));
-    }
-    let mut nondiff = bi.val() == 0.0 || bi.val() == 1.0 || bi.val() == 30.0;
-    let ilm = if bic.val() == 0.0 {
-        T::one()
-    } else {
-        let ratio = s.average_annual_operational_loss * 15.0 / bic;
-        let power = if ratio.val() == 0.0 {
-            nondiff = true;
-            T::zero()
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let inputs = [
+            s.irb_credit_rwa,
+            s.ima_market_rwa,
+            s.standardized_credit_rwa,
+            s.standardized_market_rwa,
+            s.standardized_cva_rwa,
+            s.output_floor_multiplier,
+            s.interest_lease_dividend_component,
+            s.services_component,
+            s.financial_component,
+            s.average_annual_operational_loss,
+            s.cet1_capital,
+            s.at1_and_tier2_capital,
+            s.eligible_tlac_senior_debt,
+        ];
+        validate_vec(&inputs, "SMA inputs")?;
+        if inputs.iter().any(|x| x.val() < 0.0) || s.output_floor_multiplier.val() > 1.0 {
+            return Err(FrtbSaError::InvalidParameter(
+                "SMA nonnegative inputs/floor".into(),
+            ));
+        }
+        let bi = s.interest_lease_dividend_component + s.services_component + s.financial_component;
+        let bic = bi.min_val(T::one()) * 0.12
+            + (bi - T::one())
+                .max_val(T::zero())
+                .min_val(T::from_f64(29.0))
+                * 0.15
+            + (bi - 30.0).max_val(T::zero()) * 0.18;
+        if bic.val() == 0.0 && s.average_annual_operational_loss.val() > 0.0 {
+            return Err(FrtbSaError::InvalidParameter(
+                "loss with zero business indicator".into(),
+            ));
+        }
+        let mut nondiff = bi.val() == 0.0 || bi.val() == 1.0 || bi.val() == 30.0;
+        let ilm = if bic.val() == 0.0 {
+            T::one()
         } else {
-            ratio.powf(0.8)
+            let ratio = s.average_annual_operational_loss * 15.0 / bic;
+            let power = if ratio.val() == 0.0 {
+                nondiff = true;
+                T::zero()
+            } else {
+                ratio.powf(0.8)
+            };
+            (T::from_f64(std::f64::consts::E - 1.0) + power).ln()
         };
-        (T::from_f64(std::f64::consts::E - 1.0) + power).ln()
-    };
-    let capital = bic * ilm;
-    let op_rwa = capital * 12.5;
-    let unfloored = s.irb_credit_rwa + s.ima_market_rwa + op_rwa;
-    let standardized =
-        s.standardized_credit_rwa + s.standardized_market_rwa + s.standardized_cva_rwa + op_rwa;
-    let floor = standardized * s.output_floor_multiplier;
-    nondiff |= unfloored.val() == floor.val();
-    let floored = unfloored.max_val(floor);
-    if floored.val() <= 0.0 {
-        return Err(FrtbSaError::InvalidParameter(
-            "zero total RWA: ratios undefined".into(),
-        ));
-    }
-    let report = BcbsD424OutputFloorAndSmaOpRiskReport {
-        business_indicator_bi: bi,
-        business_indicator_component_bic: bic,
-        internal_loss_multiplier_ilm: ilm,
-        sma_operational_risk_capital: capital,
-        sma_operational_risk_rwa: op_rwa,
-        unfloored_total_rwa: unfloored,
-        standardized_total_rwa: standardized,
-        floored_total_rwa: floored,
-        output_floor_rwa_add_on: floored - unfloored,
-        floored_cet1_ratio: s.cet1_capital / floored,
-        tlac_to_floored_rwa_ratio: (s.cet1_capital
-            + s.at1_and_tier2_capital
-            + s.eligible_tlac_senior_debt)
-            / floored,
-    };
-    validate_vec(
-        &[
-            bi,
-            bic,
-            ilm,
-            capital,
-            op_rwa,
-            unfloored,
-            standardized,
-            floored,
-            report.output_floor_rwa_add_on,
-            report.floored_cet1_ratio,
-            report.tlac_to_floored_rwa_ratio,
-        ],
-        "SMA output",
-    )?;
-    Ok(BcbsD424DiagnosticsV16 {
-        report,
-        non_differentiable: nondiff,
+        let capital = bic * ilm;
+        let op_rwa = capital * 12.5;
+        let unfloored = s.irb_credit_rwa + s.ima_market_rwa + op_rwa;
+        let standardized =
+            s.standardized_credit_rwa + s.standardized_market_rwa + s.standardized_cva_rwa + op_rwa;
+        let floor = standardized * s.output_floor_multiplier;
+        nondiff |= unfloored.val() == floor.val();
+        let floored = unfloored.max_val(floor);
+        if floored.val() <= 0.0 {
+            return Err(FrtbSaError::InvalidParameter(
+                "zero total RWA: ratios undefined".into(),
+            ));
+        }
+        let report = BcbsD424OutputFloorAndSmaOpRiskReport {
+            business_indicator_bi: bi,
+            business_indicator_component_bic: bic,
+            internal_loss_multiplier_ilm: ilm,
+            sma_operational_risk_capital: capital,
+            sma_operational_risk_rwa: op_rwa,
+            unfloored_total_rwa: unfloored,
+            standardized_total_rwa: standardized,
+            floored_total_rwa: floored,
+            output_floor_rwa_add_on: floored - unfloored,
+            floored_cet1_ratio: s.cet1_capital / floored,
+            tlac_to_floored_rwa_ratio: (s.cet1_capital
+                + s.at1_and_tier2_capital
+                + s.eligible_tlac_senior_debt)
+                / floored,
+        };
+        validate_vec(
+            &[
+                bi,
+                bic,
+                ilm,
+                capital,
+                op_rwa,
+                unfloored,
+                standardized,
+                floored,
+                report.output_floor_rwa_add_on,
+                report.floored_cet1_ratio,
+                report.tlac_to_floored_rwa_ratio,
+            ],
+            "SMA output",
+        )?;
+        Ok(BcbsD424DiagnosticsV16 {
+            report,
+            non_differentiable: nondiff,
+        })
     })
 }
 
@@ -985,80 +993,83 @@ pub struct FrtbDrcDiagnosticsV16<T: Real> {
 pub fn try_compute_frtb_drc_v16<T: Real>(
     positions: &[FrtbDrcPositionV16<T>],
 ) -> Result<FrtbDrcDiagnosticsV16<T>, FrtbSaError> {
-    let mut ids = std::collections::BTreeSet::new();
-    let mut groups = std::collections::BTreeMap::new();
-    let mut nondiff = false;
-    for p in positions {
-        if p.position_id.trim().is_empty()
-            || !ids.insert(&p.position_id)
-            || p.obligor_id.trim().is_empty()
-            || p.seniority.trim().is_empty()
-            || p.eligible_netting_set_id
-                .as_ref()
-                .is_some_and(|x| x.trim().is_empty())
-        {
-            return Err(FrtbSaError::InvalidParameter("DRC identifiers".into()));
-        }
-        let x = p.exposure;
-        validate_vec(&[x.notional, x.mark_to_market_pnl], "JTD inputs")?;
-        if !x.lgd.is_finite()
-            || !(0.0..=1.0).contains(&x.lgd)
-            || !x.maturity.is_finite()
-            || x.maturity < 0.0
-            || !x.default_risk_weight.is_finite()
-            || x.default_risk_weight < 0.0
-        {
-            return Err(FrtbSaError::InvalidParameter("JTD parameters".into()));
-        }
-        let raw = x.notional * x.lgd + x.mark_to_market_pnl;
-        validate_vec(&[raw], "JTD")?;
-        nondiff |= raw.val() == 0.0;
-        let signed = if x.notional.val() >= 0.0 {
-            raw.max_val(T::zero())
-        } else {
-            raw.min_val(T::zero())
-        } * x.maturity.clamp(0.25, 1.0);
-        let key = (
-            &p.obligor_id,
-            &p.seniority,
-            p.eligible_netting_set_id.as_ref(),
-            if p.eligible_netting_set_id.is_none() {
-                Some(&p.position_id)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let mut ids = std::collections::BTreeSet::new();
+        let mut groups = std::collections::BTreeMap::new();
+        let mut nondiff = false;
+        for p in positions {
+            if p.position_id.trim().is_empty()
+                || !ids.insert(&p.position_id)
+                || p.obligor_id.trim().is_empty()
+                || p.seniority.trim().is_empty()
+                || p.eligible_netting_set_id
+                    .as_ref()
+                    .is_some_and(|x| x.trim().is_empty())
+            {
+                return Err(FrtbSaError::InvalidParameter("DRC identifiers".into()));
+            }
+            let x = p.exposure;
+            validate_vec(&[x.notional, x.mark_to_market_pnl], "JTD inputs")?;
+            if !x.lgd.is_finite()
+                || !(0.0..=1.0).contains(&x.lgd)
+                || !x.maturity.is_finite()
+                || x.maturity < 0.0
+                || !x.default_risk_weight.is_finite()
+                || x.default_risk_weight < 0.0
+            {
+                return Err(FrtbSaError::InvalidParameter("JTD parameters".into()));
+            }
+            let raw = x.notional * x.lgd + x.mark_to_market_pnl;
+            validate_vec(&[raw], "JTD")?;
+            nondiff |= raw.val() == 0.0;
+            let signed = if x.notional.val() >= 0.0 {
+                raw.max_val(T::zero())
             } else {
-                None
-            },
-        );
-        let entry = groups
-            .entry(key)
-            .or_insert((T::zero(), x.bucket_id, x.default_risk_weight));
-        if entry.1 != x.bucket_id || entry.2 != x.default_risk_weight {
-            return Err(FrtbSaError::InvalidParameter(
-                "inconsistent netting metadata".into(),
-            ));
+                raw.min_val(T::zero())
+            } * x.maturity.clamp(0.25, 1.0);
+            let key = (
+                &p.obligor_id,
+                &p.seniority,
+                p.eligible_netting_set_id.as_ref(),
+                if p.eligible_netting_set_id.is_none() {
+                    Some(&p.position_id)
+                } else {
+                    None
+                },
+            );
+            let entry =
+                groups
+                    .entry(key)
+                    .or_insert((T::zero(), x.bucket_id, x.default_risk_weight));
+            if entry.1 != x.bucket_id || entry.2 != x.default_risk_weight {
+                return Err(FrtbSaError::InvalidParameter(
+                    "inconsistent netting metadata".into(),
+                ));
+            }
+            entry.0 += signed;
         }
-        entry.0 += signed;
-    }
-    let mut obligors = Vec::new();
-    for (_, (net, bucket_id, rw)) in groups {
-        nondiff |= net.val() == 0.0;
-        obligors.push(FrtbDrcObligor {
-            bucket_id,
-            notional: net,
-            mark_to_market_pnl: T::zero(),
-            lgd: 1.0,
-            maturity: 1.0,
-            default_risk_weight: rw,
-        });
-    }
-    let report = try_compute_frtb_sa(&FrtbSaSpec {
-        buckets: vec![],
-        inter_bucket_corr: vec![],
-        drc_obligors: obligors,
-        exotic_residual_notionals: vec![],
-        other_residual_notionals: vec![],
-    })?;
-    Ok(FrtbDrcDiagnosticsV16 {
-        capital: report.drc_charge,
-        non_differentiable: nondiff,
+        let mut obligors = Vec::new();
+        for (_, (net, bucket_id, rw)) in groups {
+            nondiff |= net.val() == 0.0;
+            obligors.push(FrtbDrcObligor {
+                bucket_id,
+                notional: net,
+                mark_to_market_pnl: T::zero(),
+                lgd: 1.0,
+                maturity: 1.0,
+                default_risk_weight: rw,
+            });
+        }
+        let report = try_compute_frtb_sa(&FrtbSaSpec {
+            buckets: vec![],
+            inter_bucket_corr: vec![],
+            drc_obligors: obligors,
+            exotic_residual_notionals: vec![],
+            other_residual_notionals: vec![],
+        })?;
+        Ok(FrtbDrcDiagnosticsV16 {
+            capital: report.drc_charge,
+            non_differentiable: nondiff,
+        })
     })
 }

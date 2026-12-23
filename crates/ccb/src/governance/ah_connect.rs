@@ -1,7 +1,7 @@
 //! A/H dual-listed and Stock Connect governance state machine.
 //!
 //! The module keeps exchange lines, route calendars, currencies and custody
-//! claims distinct.  It deliberately uses the exact-rational V11 game engine;
+//! claims distinct.  It deliberately uses the exact-rational game engine;
 //! no floating point quantity participates in an admission or allocation rule.
 use super::*;
 use crate::contract::Venue;

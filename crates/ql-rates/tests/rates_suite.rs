@@ -4826,3 +4826,369 @@ fn g2_twist_swaption_rolls_back_tape_on_negative_strike_error() {
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
 }
+
+#[test]
+fn european_swaption_checked_pricing_contracts_and_tape_rollback() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    use ql_curves::{DiscountCurve, FlatForwardCurve};
+    use ql_rates::{EuropeanSwaption, EuropeanSwaptionError, SwaptionSettlement};
+    use ql_time::Date;
+
+    let ois = FlatForwardCurve::new(Date::EPOCH, 0.03);
+    let fwd = FlatForwardCurve::new(Date::EPOCH, 0.035);
+    let base = EuropeanSwaption {
+        notional: 1_000_000.0,
+        strike: 0.032,
+        expiry: 1.0,
+        swap_times: vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        is_payer: true,
+        settlement: SwaptionSettlement::Physical,
+    };
+
+    // 1. Exact parity with legacy price_* on valid Physical & CashParYield contracts
+    for settlement in [
+        SwaptionSettlement::Physical,
+        SwaptionSettlement::CashParYield,
+    ] {
+        for is_payer in [true, false] {
+            let sw = EuropeanSwaption {
+                settlement,
+                is_payer,
+                ..base.clone()
+            };
+            let pb = sw.try_price_bachelier(&ois, &fwd, 0.0085).unwrap();
+            assert!((pb - sw.price_bachelier(&ois, &fwd, 0.0085)).abs() < 1e-12);
+
+            let ps = sw
+                .try_price_shifted_black76(&ois, &fwd, 0.22, 0.02)
+                .unwrap();
+            assert!((ps - sw.price_shifted_black76(&ois, &fwd, 0.22, 0.02)).abs() < 1e-12);
+
+            let psabr = sw
+                .try_price_sabr_bachelier(&ois, &fwd, 0.0085, 0.5, -0.25, 0.35)
+                .unwrap();
+            assert!(
+                (psabr - sw.price_sabr_bachelier(&ois, &fwd, 0.0085, 0.5, -0.25, 0.35)).abs()
+                    < 1e-12
+            );
+        }
+    }
+
+    // 2. Reject non-positive maturity, annuity/schedule, vols, shifted F/K <= 0, CashParYield 1 + s*tau <= 0
+    let zero_exp = EuropeanSwaption {
+        expiry: 0.0,
+        ..base.clone()
+    };
+    assert!(matches!(
+        zero_exp.try_price_bachelier(&ois, &fwd, 0.01),
+        Err(EuropeanSwaptionError::InvalidContract(_))
+    ));
+    let neg_exp = EuropeanSwaption {
+        expiry: -0.5,
+        ..base.clone()
+    };
+    assert!(matches!(
+        neg_exp.try_price_shifted_black76(&ois, &fwd, 0.2, 0.02),
+        Err(EuropeanSwaptionError::InvalidContract(_))
+    ));
+    let short_sched = EuropeanSwaption {
+        swap_times: vec![1.0],
+        ..base.clone()
+    };
+    assert!(matches!(
+        short_sched.try_price_bachelier(&ois, &fwd, 0.01),
+        Err(EuropeanSwaptionError::InvalidContract(_))
+    ));
+    let early_swap = EuropeanSwaption {
+        swap_times: vec![0.5, 1.5, 2.5, 3.5],
+        ..base.clone()
+    };
+    assert!(matches!(
+        early_swap.try_price_bachelier(&ois, &fwd, 0.01),
+        Err(EuropeanSwaptionError::InvalidContract(_))
+    ));
+    assert!(matches!(
+        early_swap.try_price_shifted_black76(&ois, &fwd, 0.2, 0.02),
+        Err(EuropeanSwaptionError::InvalidContract(_))
+    ));
+    assert!(matches!(
+        early_swap.try_price_sabr_bachelier(&ois, &fwd, 0.01, 0.5, -0.2, 0.3),
+        Err(EuropeanSwaptionError::InvalidContract(_))
+    ));
+    assert!(matches!(
+        base.try_price_bachelier(&ois, &fwd, 0.0),
+        Err(EuropeanSwaptionError::InvalidVolatility(_))
+    ));
+    assert!(matches!(
+        base.try_price_bachelier(&ois, &fwd, -0.01),
+        Err(EuropeanSwaptionError::InvalidVolatility(_))
+    ));
+    assert!(matches!(
+        base.try_price_shifted_black76(&ois, &fwd, 0.0, 0.02),
+        Err(EuropeanSwaptionError::InvalidVolatility(_))
+    ));
+    assert!(matches!(
+        base.try_price_shifted_black76(&ois, &fwd, 0.2, -0.05),
+        Err(EuropeanSwaptionError::InvalidContract(_))
+    ));
+    assert!(matches!(
+        base.try_price_sabr_bachelier(&ois, &fwd, 0.0, 0.5, -0.2, 0.3),
+        Err(EuropeanSwaptionError::InvalidVolatility(_))
+    ));
+    assert!(matches!(
+        base.try_price_sabr_bachelier(&ois, &fwd, 0.01, 0.5, 1.0, 0.3),
+        Err(EuropeanSwaptionError::InvalidVolatility(_))
+    ));
+
+    // CashParYield with unequal periods and steep negative forward rates so 1 + s*tau <= 0
+    let neg_fwd = DiscountCurve::new(Date::EPOCH, vec![1.0, 1.5, 5.5], vec![1.0, 10.0, 100.0]);
+    let cash_bad = EuropeanSwaption {
+        swap_times: vec![1.0, 1.5, 5.5],
+        settlement: SwaptionSettlement::CashParYield,
+        ..base.clone()
+    };
+    assert!(matches!(
+        cash_bad.try_price_bachelier(&ois, &neg_fwd, 0.01),
+        Err(EuropeanSwaptionError::InvalidCurve(_))
+    ));
+
+    // Non-finite AD lane rejected cleanly
+    let nan_vol = Dual {
+        val: 0.01,
+        d: [f64::NAN],
+    };
+    let ois_d = FlatForwardCurve::new(Date::EPOCH, Dual::<1>::from_value(0.03));
+    let fwd_d = FlatForwardCurve::new(Date::EPOCH, Dual::<1>::from_value(0.035));
+    assert_eq!(
+        base.try_price_bachelier(&ois_d, &fwd_d, nan_vol),
+        Err(EuropeanSwaptionError::NonFinite)
+    );
+
+    // 3. TapeScope::rollback_on_err leaves active tape untouched on Err across all 3 methods
+    let guard = TapeScope::guard();
+    let r_ois = TapeScope::with_active(|t| t.input(0.03));
+    let r_fwd = TapeScope::with_active(|t| t.input(0.035));
+    let ois_tv = FlatForwardCurve::new(Date::EPOCH, r_ois);
+    let fwd_tv = FlatForwardCurve::new(Date::EPOCH, r_fwd);
+    let neg_fwd_tv = DiscountCurve::new(
+        Date::EPOCH,
+        vec![1.0, 1.5, 5.5],
+        vec![
+            TapeVar::from_f64(1.0),
+            TapeVar::from_f64(10.0),
+            TapeVar::from_f64(100.0),
+        ],
+    );
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        early_swap
+            .try_price_bachelier(&ois_tv, &fwd_tv, TapeVar::from_f64(0.01))
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(
+        cash_bad
+            .try_price_bachelier(&ois_tv, &neg_fwd_tv, TapeVar::from_f64(0.01))
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(
+        base.try_price_shifted_black76(&ois_tv, &fwd_tv, TapeVar::from_f64(0.2), -0.05)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(
+        base.try_price_sabr_bachelier(
+            &ois_tv,
+            &fwd_tv,
+            TapeVar::from_f64(0.01),
+            0.5,
+            TapeVar::from_f64(-0.2),
+            TapeVar::from_f64(-0.1),
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}
+
+#[test]
+fn linear_tsr_cms_dual_curve_single_curve_reduction_basis_and_ad() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    use ql_curves::FlatForwardCurve;
+    use ql_rates::{CmsError, LinearTsrCmsPricer};
+    use ql_time::Date;
+
+    let times = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let ois = FlatForwardCurve::new(Date::EPOCH, 0.03);
+    let fwd_hi = FlatForwardCurve::new(Date::EPOCH, 0.0325); // +25 bps positive tenor basis
+    let fwd_lo = FlatForwardCurve::new(Date::EPOCH, 0.0275); // -25 bps negative tenor basis
+
+    // 1. Single-curve reduction (discount == forward) matches cms_swaplet_rate to < 1e-13
+    for mr in [0.0, 0.03] {
+        let pricer = LinearTsrCmsPricer { mean_reversion: mr };
+        for tpay in [1.0, 1.25] {
+            let smile = |k: f64| 0.0085 + 0.04 * (k - 0.03).powi(2);
+            let single = pricer.cms_swaplet_rate(&ois, 1.0, tpay, &times, smile);
+            let dual_c =
+                pricer.convexity_adjusted_rate_dual_curve(&ois, &ois, 1.0, tpay, &times, smile);
+            let checked = pricer
+                .try_convexity_adjusted_rate_dual_curve(&ois, &ois, 1.0, tpay, &times, smile)
+                .unwrap();
+            assert!(
+                (dual_c - single).abs() < 1e-13,
+                "single-curve mismatch mr={mr} tpay={tpay}: dual={dual_c} single={single}"
+            );
+            assert!((checked - dual_c).abs() < 1e-15);
+        }
+    }
+
+    // 2. Tenor basis shifts dual-curve CMS rate in the expected direction
+    let pricer = LinearTsrCmsPricer {
+        mean_reversion: 0.03,
+    };
+    let flat_smile = |_: f64| 0.0085;
+    let r_single = pricer.cms_swaplet_rate(&ois, 1.0, 1.0, &times, flat_smile);
+    let r_pos_basis = pricer
+        .try_convexity_adjusted_rate_dual_curve(&ois, &fwd_hi, 1.0, 1.0, &times, flat_smile)
+        .unwrap();
+    let r_neg_basis = pricer
+        .try_convexity_adjusted_rate_dual_curve(&ois, &fwd_lo, 1.0, 1.0, &times, flat_smile)
+        .unwrap();
+    assert!(
+        r_pos_basis > r_single + 0.0020 && r_pos_basis < r_single + 0.0030,
+        "positive 25bps basis shift: single={r_single} pos={r_pos_basis}"
+    );
+    assert!(
+        r_neg_basis < r_single - 0.0020 && r_neg_basis > r_single - 0.0030,
+        "negative 25bps basis shift: single={r_single} neg={r_neg_basis}"
+    );
+
+    // 3. Dual and TapeVar AD match central FD across (mean_reversion, ois_rate, fwd_rate)
+    let eval_f64 = |mr: f64, r_d: f64, r_f: f64| {
+        let d_c = FlatForwardCurve::new(Date::EPOCH, r_d);
+        let f_c = FlatForwardCurve::new(Date::EPOCH, r_f);
+        LinearTsrCmsPricer { mean_reversion: mr }
+            .try_convexity_adjusted_rate_dual_curve(&d_c, &f_c, 1.0, 1.25, &times, |_| 0.0085)
+            .unwrap()
+    };
+    let (mr0, rd0, rf0) = (0.03, 0.03, 0.0325);
+    let ad_dual = LinearTsrCmsPricer {
+        mean_reversion: Dual::<3>::variable(mr0, 0),
+    }
+    .try_convexity_adjusted_rate_dual_curve(
+        &FlatForwardCurve::new(Date::EPOCH, Dual::<3>::variable(rd0, 1)),
+        &FlatForwardCurve::new(Date::EPOCH, Dual::<3>::variable(rf0, 2)),
+        1.0,
+        1.25,
+        &times,
+        |_| Dual::from_value(0.0085),
+    )
+    .unwrap();
+    let h = 1e-6;
+    let fd = [
+        (eval_f64(mr0 + h, rd0, rf0) - eval_f64(mr0 - h, rd0, rf0)) / (2.0 * h),
+        (eval_f64(mr0, rd0 + h, rf0) - eval_f64(mr0, rd0 - h, rf0)) / (2.0 * h),
+        (eval_f64(mr0, rd0, rf0 + h) - eval_f64(mr0, rd0, rf0 - h)) / (2.0 * h),
+    ];
+    for i in 0..3 {
+        assert!(
+            (ad_dual.d[i] - fd[i]).abs() < 1e-7 * (1.0 + fd[i].abs()),
+            "Dual d[{i}]={} vs fd={}",
+            ad_dual.d[i],
+            fd[i]
+        );
+    }
+
+    let guard = TapeScope::guard_with_hessian();
+    let [mr_tv, rd_tv, rf_tv] =
+        TapeScope::with_active(|t| [t.input(mr0), t.input(rd0), t.input(rf0)]);
+    let ad_tv = LinearTsrCmsPricer {
+        mean_reversion: mr_tv,
+    }
+    .try_convexity_adjusted_rate_dual_curve(
+        &FlatForwardCurve::new(Date::EPOCH, rd_tv),
+        &FlatForwardCurve::new(Date::EPOCH, rf_tv),
+        1.0,
+        1.25,
+        &times,
+        |_| TapeVar::from_f64(0.0085),
+    )
+    .unwrap();
+    let tape = guard.stop().unwrap();
+    let (val_tv, grad_tv, _) = tape.value_grad_and_hessian(&ad_tv, &[mr_tv, rd_tv, rf_tv]);
+    assert!((val_tv - ad_dual.val).abs() < 1e-14);
+    for i in 0..3 {
+        assert!(
+            (grad_tv[i] - ad_dual.d[i]).abs() < 1e-10,
+            "TapeVar grad[{i}]={} vs Dual={}",
+            grad_tv[i],
+            ad_dual.d[i]
+        );
+    }
+
+    // 4. Checked errors and TapeScope::rollback_on_err
+    let guard_err = TapeScope::guard();
+    let [mr_ok, rd_ok, rf_ok] =
+        TapeScope::with_active(|t| [t.input(0.03), t.input(0.03), t.input(0.0325)]);
+    let d_tv = FlatForwardCurve::new(Date::EPOCH, rd_ok);
+    let f_tv = FlatForwardCurve::new(Date::EPOCH, rf_ok);
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        LinearTsrCmsPricer {
+            mean_reversion: mr_ok
+        }
+        .try_convexity_adjusted_rate_dual_curve(&d_tv, &f_tv, 1.0, 1.0, &times, |_| {
+            TapeVar::from_f64(-0.01)
+        },),
+        Err(CmsError::InvalidSmile)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(matches!(
+        LinearTsrCmsPricer {
+            mean_reversion: mr_ok
+        }
+        .try_convexity_adjusted_rate_dual_curve(&d_tv, &f_tv, 1.0, 1.0, &[1.0], |_| {
+            TapeVar::from_f64(0.01)
+        },),
+        Err(CmsError::InvalidDates)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    // Reject tpay < tfix and times[0] < tfix with CmsError::InvalidDates and clean tape rollback.
+    assert!(matches!(
+        LinearTsrCmsPricer {
+            mean_reversion: mr_ok
+        }
+        .try_convexity_adjusted_rate_dual_curve(&d_tv, &f_tv, 1.0, 0.5, &times, |_| {
+            TapeVar::from_f64(0.01)
+        },),
+        Err(CmsError::InvalidDates)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(matches!(
+        LinearTsrCmsPricer {
+            mean_reversion: mr_ok
+        }
+        .try_convexity_adjusted_rate_dual_curve(
+            &d_tv,
+            &f_tv,
+            1.0,
+            1.0,
+            &[0.5, 1.5, 2.5, 3.5],
+            |_| TapeVar::from_f64(0.01),
+        ),
+        Err(CmsError::InvalidDates)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(matches!(
+        LinearTsrCmsPricer {
+            mean_reversion: TapeVar::from_f64(-0.01)
+        }
+        .try_convexity_adjusted_rate_dual_curve(&d_tv, &f_tv, 1.0, 1.0, &times, |_| {
+            TapeVar::from_f64(0.01)
+        },),
+        Err(CmsError::InvalidValue)
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard_err.stop());
+}

@@ -764,7 +764,6 @@ impl<T: Real> DatedKnockOutSwap<T> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn price_lgm1f<D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Sized>(
         &self,
         as_of: Date,
@@ -788,7 +787,6 @@ impl<T: Real> DatedKnockOutSwap<T> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn price_ko_lgm1f<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Sized>(
     swap: &DatedKnockOutSwap<T>,
     as_of: Date,

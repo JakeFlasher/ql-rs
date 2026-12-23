@@ -823,7 +823,6 @@ impl FdHullWhiteSwaptionEngine {
 
     /// Price a [`DatedBermudanSwaption`] with explicit [`DatedSwaptionSettlement`] under
     /// piecewise-parameter [`DatedGsrModel`].
-    #[allow(clippy::too_many_arguments)]
     pub fn price_bermudan_gsr_with_settlement<
         T: Real,
         F: YieldTermStructure<T> + ?Sized,
@@ -1434,7 +1433,6 @@ impl Default for FdG2SwaptionEngine {
 }
 
 impl FdG2SwaptionEngine {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         t_grid: usize,
         x_grid: usize,

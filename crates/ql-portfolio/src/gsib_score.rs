@@ -111,46 +111,48 @@ fn category_score<T: Real>(
 pub fn try_evaluate_gsib_score<T: Real>(
     spec: &GsibScoreSpec<T>,
 ) -> Result<GsibScoreReport<T>, GsibScoreError> {
-    let (size, _) = category_score(&spec.size, "size", None)?;
-    let (cross_jurisdictional, _) = category_score(
-        &spec.cross_jurisdictional_activity,
-        "cross_jurisdictional_activity",
-        None,
-    )?;
-    let (interconnectedness, _) =
-        category_score(&spec.interconnectedness, "interconnectedness", None)?;
-    let (substitutability, substitutability_capped) = category_score(
-        &spec.substitutability,
-        "substitutability",
-        Some(SUBSTITUTABILITY_CAP),
-    )?;
-    let (complexity, _) = category_score(&spec.complexity, "complexity", None)?;
-    let category_scores_bps = [
-        size,
-        cross_jurisdictional,
-        interconnectedness,
-        substitutability,
-        complexity,
-    ];
-    let overall_score_bps = category_scores_bps
-        .iter()
-        .copied()
-        .fold(T::zero(), |sum, score| sum + score * CATEGORY_WEIGHT);
-    if !overall_score_bps.all_lanes_finite() {
-        return Err(GsibScoreError::NonFiniteResult);
-    }
-    let is_gsib = overall_score_bps.val() >= GSIB_CUTOFF;
-    let bucket = if is_gsib {
-        Some(((overall_score_bps.val() - GSIB_CUTOFF) / BUCKET_WIDTH).floor() as u32 + 1)
-    } else {
-        None
-    };
-    Ok(GsibScoreReport {
-        category_scores_bps,
-        overall_score_bps,
-        substitutability_capped,
-        is_gsib,
-        bucket,
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let (size, _) = category_score(&spec.size, "size", None)?;
+        let (cross_jurisdictional, _) = category_score(
+            &spec.cross_jurisdictional_activity,
+            "cross_jurisdictional_activity",
+            None,
+        )?;
+        let (interconnectedness, _) =
+            category_score(&spec.interconnectedness, "interconnectedness", None)?;
+        let (substitutability, substitutability_capped) = category_score(
+            &spec.substitutability,
+            "substitutability",
+            Some(SUBSTITUTABILITY_CAP),
+        )?;
+        let (complexity, _) = category_score(&spec.complexity, "complexity", None)?;
+        let category_scores_bps = [
+            size,
+            cross_jurisdictional,
+            interconnectedness,
+            substitutability,
+            complexity,
+        ];
+        let overall_score_bps = category_scores_bps
+            .iter()
+            .copied()
+            .fold(T::zero(), |sum, score| sum + score * CATEGORY_WEIGHT);
+        if !overall_score_bps.all_lanes_finite() {
+            return Err(GsibScoreError::NonFiniteResult);
+        }
+        let is_gsib = overall_score_bps.val() >= GSIB_CUTOFF;
+        let bucket = if is_gsib {
+            Some(((overall_score_bps.val() - GSIB_CUTOFF) / BUCKET_WIDTH).floor() as u32 + 1)
+        } else {
+            None
+        };
+        Ok(GsibScoreReport {
+            category_scores_bps,
+            overall_score_bps,
+            substitutability_capped,
+            is_gsib,
+            bucket,
+        })
     })
 }
 

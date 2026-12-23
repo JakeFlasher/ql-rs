@@ -284,10 +284,16 @@ impl EbContext<'_> {
     pub(super) fn live_recovery(&self, recovery: f64) -> JumpJet {
         let r = self.seed(recovery, EbTwoNameRiskParameter::LiveCashRecovery);
         if self.rolling_law.is_some() {
-            let supported = self.contract.spec.spec.credit_support.secured
-                || self.contract.spec.spec.credit_support.guarantor.is_some();
-            (if supported { jc(0.25) + r * 0.75 } else { r })
-                * crate::resolve::default_cash_recovery_fraction(self.contract)
+            let support = &self.contract.spec.spec.credit_support;
+            let (effective, hit_kink) = crate::resolve::effective_recovery_rate_jet(
+                r,
+                support.secured || support.guarantor.is_some(),
+                support.recovery_rate,
+            );
+            if hit_kink {
+                self.mark(r);
+            }
+            effective * crate::resolve::default_cash_recovery_fraction(self.contract)
         } else {
             r
         }

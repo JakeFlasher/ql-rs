@@ -181,7 +181,6 @@ impl ConvertibleDeskSnapshot {
         Ok(())
     }
 
-    #[allow(clippy::collapsible_if)]
     pub fn with_netting_set_xva(
         mut self,
         report: std::sync::Arc<ql_portfolio::ConvertibleNettingSetXvaReport>,
@@ -192,19 +191,17 @@ impl ConvertibleDeskSnapshot {
         if !(self.total_cash_pv - report.total_xva()).is_finite() {
             return Err("netting all-in desk value overflow");
         }
-        if let Some(bindings) = &self.netting_trade_bindings {
-            if !report.trade_cva_contributions.is_empty()
-                && (bindings.len() != report.trade_cva_contributions.len()
-                    || bindings
-                        .iter()
-                        .zip(&report.trade_cva_contributions)
-                        .any(|(a, b)| {
-                            a.trade_id != b.trade_id
-                                || a.signed_face_notional != b.signed_face_notional
-                        }))
-            {
-                return Err("netting trade identities do not match the bound book");
-            }
+        if let Some(bindings) = &self.netting_trade_bindings
+            && !report.trade_cva_contributions.is_empty()
+            && (bindings.len() != report.trade_cva_contributions.len()
+                || bindings
+                    .iter()
+                    .zip(&report.trade_cva_contributions)
+                    .any(|(a, b)| {
+                        a.trade_id != b.trade_id || a.signed_face_notional != b.signed_face_notional
+                    }))
+        {
+            return Err("netting trade identities do not match the bound book");
         }
         let near = |a: f64, b: f64| {
             a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0)
@@ -957,7 +954,6 @@ pub struct ConvertibleCrossFactorStressDeskSnapshot {
     pub compression_hedge: Option<std::sync::Arc<ql_portfolio::ConvertibleCompressionHedgeReport>>,
 }
 impl ConvertibleCrossFactorStressDeskSnapshot {
-    #[allow(clippy::collapsible_if)]
     pub fn validate(&self) -> Result<(), &'static str> {
         self.snapshot.validate()?;
         let h = &self.market_binding.heston_params;
@@ -1006,8 +1002,8 @@ impl ConvertibleCrossFactorStressDeskSnapshot {
                 return Err("curvature requires the bound legal netting set");
             }
         }
-        if let Some(r) = &self.spot_block {
-            if self
+        if let Some(r) = &self.spot_block
+            && (self
                 .snapshot
                 .netting_set_xva
                 .as_ref()
@@ -1021,10 +1017,9 @@ impl ConvertibleCrossFactorStressDeskSnapshot {
                         c.derivative
                             .is_some_and(|v| v.components().iter().any(|x| !x.is_finite()))
                     })
-                })
-            {
-                return Err("invalid or unbound spot block");
-            }
+                }))
+        {
+            return Err("invalid or unbound spot block");
         }
         if let Some(r) = &self.compression {
             r.validate().map_err(|_| "invalid compression proposal")?;
@@ -1043,10 +1038,10 @@ impl ConvertibleCrossFactorStressDeskSnapshot {
             for winner in &r.winner {
                 check(winner)?;
             }
-            if let Some(curvature) = &self.curvature {
-                if !r.winner.iter().any(|w| w == curvature.as_ref()) {
-                    return Err("displayed curvature differs from selected proposal");
-                }
+            if let Some(curvature) = &self.curvature
+                && !r.winner.iter().any(|w| w == curvature.as_ref())
+            {
+                return Err("displayed curvature differs from selected proposal");
             }
         }
         Ok(())

@@ -231,81 +231,83 @@ fn log_gamma_positive_v16<T: Real>(mut x: T) -> T {
 pub fn try_evaluate_engle_russell_acd_v16<T: Real>(
     s: &EngleRussellAcdTradeDurationSpec<T>,
 ) -> Result<EngleRussellAcdTradeDurationReport<T>, &'static str> {
-    let values = [
-        s.omega,
-        s.alpha,
-        s.beta,
-        s.weibull_shape_gamma,
-        s.initial_expected_duration,
-        s.elapsed_time_since_last_trade,
-        s.base_price_impact_bps,
-        s.duration_impact_elasticity,
-    ];
-    if values
-        .iter()
-        .chain(&s.inter_trade_durations)
-        .any(|x| !x.all_lanes_finite())
-        || [
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let values = [
             s.omega,
+            s.alpha,
+            s.beta,
             s.weibull_shape_gamma,
             s.initial_expected_duration,
             s.elapsed_time_since_last_trade,
+            s.base_price_impact_bps,
+            s.duration_impact_elasticity,
+        ];
+        if values
+            .iter()
+            .chain(&s.inter_trade_durations)
+            .any(|x| !x.all_lanes_finite())
+            || [
+                s.omega,
+                s.weibull_shape_gamma,
+                s.initial_expected_duration,
+                s.elapsed_time_since_last_trade,
+            ]
+            .iter()
+            .any(|x| x.val() <= 0.0)
+            || s.inter_trade_durations.iter().any(|x| x.val() <= 0.0)
+            || s.alpha.val() < 0.0
+            || s.beta.val() < 0.0
+            || (s.alpha + s.beta).val() >= 1.0
+            || s.base_price_impact_bps.val() < 0.0
+        {
+            return Err("invalid ACD input");
+        }
+        let mut report = evaluate_engle_russell_acd_trade_duration_and_hazard(s);
+        let mut prev = s.initial_expected_duration;
+        report.eacd_log_likelihood = T::zero();
+        for (i, &x) in s.inter_trade_durations.iter().enumerate() {
+            let p = s.omega
+                + s.alpha
+                    * if i == 0 {
+                        s.initial_expected_duration
+                    } else {
+                        s.inter_trade_durations[i - 1]
+                    }
+                + s.beta * prev;
+            report.conditional_durations_psi[i] = p;
+            report.standardized_durations[i] = x / p;
+            report.eacd_log_likelihood += -p.ln() - x / p;
+            prev = p;
+        }
+        let next = s.omega
+            + s.alpha
+                * s.inter_trade_durations
+                    .last()
+                    .copied()
+                    .unwrap_or(s.initial_expected_duration)
+            + s.beta * prev;
+        let g = s.weibull_shape_gamma;
+        let log_phi = next.ln() - log_gamma_positive_v16(T::one() + T::one() / g);
+        report.next_expected_duration_psi_n1 = next;
+        report.unconditional_mean_duration = s.omega / (T::one() - s.alpha - s.beta);
+        report.wacd_instantaneous_hazard_rate = (g.ln() - log_phi
+            + (g - T::one()) * (s.elapsed_time_since_last_trade.ln() - log_phi))
+            .exp();
+        report.duration_adjusted_price_impact_bps = s.base_price_impact_bps
+            * (next / s.elapsed_time_since_last_trade).pow(s.duration_impact_elasticity);
+        if [
+            report.wacd_instantaneous_hazard_rate,
+            report.unconditional_mean_duration,
+            report.eacd_log_likelihood,
+            report.duration_adjusted_price_impact_bps,
         ]
         .iter()
-        .any(|x| x.val() <= 0.0)
-        || s.inter_trade_durations.iter().any(|x| x.val() <= 0.0)
-        || s.alpha.val() < 0.0
-        || s.beta.val() < 0.0
-        || (s.alpha + s.beta).val() >= 1.0
-        || s.base_price_impact_bps.val() < 0.0
-    {
-        return Err("invalid ACD input");
-    }
-    let mut report = evaluate_engle_russell_acd_trade_duration_and_hazard(s);
-    let mut prev = s.initial_expected_duration;
-    report.eacd_log_likelihood = T::zero();
-    for (i, &x) in s.inter_trade_durations.iter().enumerate() {
-        let p = s.omega
-            + s.alpha
-                * if i == 0 {
-                    s.initial_expected_duration
-                } else {
-                    s.inter_trade_durations[i - 1]
-                }
-            + s.beta * prev;
-        report.conditional_durations_psi[i] = p;
-        report.standardized_durations[i] = x / p;
-        report.eacd_log_likelihood += -p.ln() - x / p;
-        prev = p;
-    }
-    let next = s.omega
-        + s.alpha
-            * s.inter_trade_durations
-                .last()
-                .copied()
-                .unwrap_or(s.initial_expected_duration)
-        + s.beta * prev;
-    let g = s.weibull_shape_gamma;
-    let log_phi = next.ln() - log_gamma_positive_v16(T::one() + T::one() / g);
-    report.next_expected_duration_psi_n1 = next;
-    report.unconditional_mean_duration = s.omega / (T::one() - s.alpha - s.beta);
-    report.wacd_instantaneous_hazard_rate = (g.ln() - log_phi
-        + (g - T::one()) * (s.elapsed_time_since_last_trade.ln() - log_phi))
-        .exp();
-    report.duration_adjusted_price_impact_bps = s.base_price_impact_bps
-        * (next / s.elapsed_time_since_last_trade).pow(s.duration_impact_elasticity);
-    if [
-        report.wacd_instantaneous_hazard_rate,
-        report.unconditional_mean_duration,
-        report.eacd_log_likelihood,
-        report.duration_adjusted_price_impact_bps,
-    ]
-    .iter()
-    .any(|x| !x.all_lanes_finite())
-    {
-        return Err("non-finite ACD output");
-    }
-    Ok(report)
+        .any(|x| !x.all_lanes_finite())
+        {
+            return Err("non-finite ACD output");
+        }
+        Ok(report)
+    })
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]

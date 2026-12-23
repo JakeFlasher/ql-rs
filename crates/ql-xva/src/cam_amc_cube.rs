@@ -774,6 +774,7 @@ impl CrossAssetAmcCubeEngine {
             let mut t0_trade_values = Vec::with_capacity(n_ns);
             let mut t0_trade_mc_std_errors = Vec::with_capacity(n_ns);
             let mut t0_netting_set_values = Vec::with_capacity(n_ns);
+            let x0 = cam.initial_state();
 
             for (ns_idx, trades) in netting_sets.iter().enumerate() {
                 let mut ns_t0_vals = Vec::with_capacity(trades.len());
@@ -786,6 +787,7 @@ impl CrossAssetAmcCubeEngine {
                         ns_idx,
                         cam,
                         market,
+                        &x0,
                         &self.config,
                         exposure_times,
                         &cube_to_sim,
@@ -922,24 +924,13 @@ pub fn compute_cam_numeraire_xva<T: Real>(
             ));
         }
         let inv_np = T::from_f64(1.0 / np as f64);
-        let ns_count = T::from_f64(n_ns as f64);
 
         let mut discounted_epe_profile = vec![T::zero(); nt];
         let mut discounted_ene_profile = vec![T::zero(); nt];
         let mut undiscounted_epe_profile = vec![T::zero(); nt];
         let mut undiscounted_ene_profile = vec![T::zero(); nt];
 
-        let mut cva = T::zero();
-        let mut dva = T::zero();
-        let mut fca = T::zero();
-        let mut fba = T::zero();
-        let mut colva = T::zero();
-        let mut u_cont = T::zero();
-        let mut iterations = 0usize;
-
-        let mut collateral_x = vec![T::zero(); np * n_ns];
-        let mut undiscounted_v = vec![T::zero(); np * n_ns];
-
+        let mut step_params = Vec::with_capacity(nt);
         for k in (0..nt).rev() {
             let t = output.cube.times[k];
             let prev = if k == 0 {
@@ -948,18 +939,66 @@ pub fn compute_cam_numeraire_xva<T: Real>(
                 output.cube.times[k - 1]
             };
             let dt = t - prev;
-            let num_slice = &output.numeraire[k * np..(k + 1) * np];
+            let mults = if dt <= 0.0 {
+                None
+            } else {
+                let sc0 = if k == 0 {
+                    T::one()
+                } else {
+                    cpty_survival[k - 1]
+                };
+                let sc = cpty_survival[k];
+                let sb0 = if k == 0 {
+                    T::one()
+                } else {
+                    own_survival[k - 1]
+                };
+                let sb = own_survival[k];
+                let dt_t = T::from_f64(dt);
 
-            let mut raw_undisc_pos = ExposureSum::new();
-            let mut raw_undisc_neg = ExposureSum::new();
-            let mut raw_disc_pos = ExposureSum::new();
-            let mut raw_disc_neg = ExposureSum::new();
-            let mut disc_col_pos = ExposureSum::new();
-            let mut disc_col_neg = ExposureSum::new();
+                let cva_mult = spec.lgd_counterparty * sb0 * (sc0 - sc);
+                let dva_mult = spec.lgd_own * sc0 * (sb0 - sb);
+                let sc_sb_dt = sc * sb * dt_t;
+                let fca_mult = spec.funding_borrow_spread * sc_sb_dt;
+                let fba_mult = spec.funding_lend_spread * sc_sb_dt;
+                Some((sc_sb_dt, cva_mult, dva_mult, fca_mult, fba_mult))
+            };
+            step_params.push((k, mults));
+        }
 
-            for (p, &n0) in num_slice.iter().enumerate() {
-                for ns in 0..n_ns {
-                    let stored = output.cube.time_slice(ns, k)[p];
+        let mut cva = T::zero();
+        let mut dva = T::zero();
+        let mut fca = T::zero();
+        let mut fba = T::zero();
+        let mut colva = T::zero();
+        let mut iterations = 0usize;
+
+        let mut collateral_x = vec![T::zero(); np];
+        let mut undiscounted_v = vec![T::zero(); np];
+
+        // Solve each legally separate netting set independently so one netting
+        // set's replacement close-out value never contaminates another.
+        for ns in 0..n_ns {
+            let mut cva_ns = T::zero();
+            let mut dva_ns = T::zero();
+            let mut fca_ns = T::zero();
+            let mut fba_ns = T::zero();
+            let mut colva_ns = T::zero();
+            let mut u_cont_ns = T::zero();
+
+            for &(k, mults) in &step_params {
+                let num_slice = &output.numeraire[k * np..(k + 1) * np];
+                let cube_slice = output.cube.time_slice(ns, k);
+
+                let mut raw_undisc_pos = ExposureSum::new();
+                let mut raw_undisc_neg = ExposureSum::new();
+                let mut raw_disc_pos = ExposureSum::new();
+                let mut raw_disc_neg = ExposureSum::new();
+                let mut disc_col_pos = ExposureSum::new();
+                let mut disc_col_neg = ExposureSum::new();
+
+                for (p, &n0) in num_slice.iter().enumerate() {
+                    let stored = cube_slice[p];
                     if !stored.all_lanes_finite() {
                         return Err(CamAmcCubeError::NonFiniteValue("exposure cube data".into()));
                     }
@@ -973,9 +1012,8 @@ pub fn compute_cam_numeraire_xva<T: Real>(
                     } else {
                         T::zero()
                     };
-                    let slot = p * n_ns + ns;
-                    undiscounted_v[slot] = v;
-                    collateral_x[slot] = x;
+                    undiscounted_v[p] = v;
+                    collateral_x[p] = x;
 
                     let e0 = v - x;
                     if !e0.all_lanes_finite() {
@@ -990,112 +1028,114 @@ pub fn compute_cam_numeraire_xva<T: Real>(
                     disc_col_pos.push(x.max_val(T::zero()) / n0);
                     disc_col_neg.push((-x).max_val(T::zero()) / n0);
                 }
-            }
 
-            undiscounted_epe_profile[k] = raw_undisc_pos.per_path(inv_np, ns_count);
-            undiscounted_ene_profile[k] = raw_undisc_neg.per_path(inv_np, ns_count);
-            discounted_epe_profile[k] = raw_disc_pos.per_path(inv_np, ns_count);
-            discounted_ene_profile[k] = raw_disc_neg.per_path(inv_np, ns_count);
-            if [
-                undiscounted_epe_profile[k],
-                undiscounted_ene_profile[k],
-                discounted_epe_profile[k],
-                discounted_ene_profile[k],
-            ]
-            .iter()
-            .any(|v| !v.all_lanes_finite())
-            {
-                return Err(CamAmcCubeError::NonFiniteValue("exposure profile".into()));
-            }
-
-            if dt <= 0.0 {
-                continue;
-            }
-
-            let disc_col_pos = disc_col_pos.per_path(inv_np, ns_count);
-            let disc_col_neg = disc_col_neg.per_path(inv_np, ns_count);
-
-            let sc0 = if k == 0 {
-                T::one()
-            } else {
-                cpty_survival[k - 1]
-            };
-            let sc = cpty_survival[k];
-            let sb0 = if k == 0 {
-                T::one()
-            } else {
-                own_survival[k - 1]
-            };
-            let sb = own_survival[k];
-            let dt_t = T::from_f64(dt);
-
-            let cva_mult = spec.lgd_counterparty * sb0 * (sc0 - sc);
-            let dva_mult = spec.lgd_own * sc0 * (sb0 - sb);
-            let sc_sb_dt = sc * sb * dt_t;
-            let fca_mult = spec.funding_borrow_spread * sc_sb_dt;
-            let fba_mult = spec.funding_lend_spread * sc_sb_dt;
-            let co = (spec.collateral_pay_spread * disc_col_pos
-                + spec.collateral_rec_spread * disc_col_neg)
-                * sc_sb_dt;
-
-            let (cv, dv, fc, fb) = match spec.close_out {
-                XvaCloseOutConvention::RiskFree => {
-                    let pos = discounted_epe_profile[k];
-                    let neg = discounted_ene_profile[k];
-                    (
-                        cva_mult * pos,
-                        dva_mult * neg,
-                        fca_mult * pos,
-                        fba_mult * neg,
-                    )
+                let undisc_epe_ns = raw_undisc_pos.per_path(inv_np, T::one());
+                let undisc_ene_ns = raw_undisc_neg.per_path(inv_np, T::one());
+                let disc_epe_ns = raw_disc_pos.per_path(inv_np, T::one());
+                let disc_ene_ns = raw_disc_neg.per_path(inv_np, T::one());
+                undiscounted_epe_profile[k] += undisc_epe_ns;
+                undiscounted_ene_profile[k] += undisc_ene_ns;
+                discounted_epe_profile[k] += disc_epe_ns;
+                discounted_ene_profile[k] += disc_ene_ns;
+                if [
+                    undiscounted_epe_profile[k],
+                    undiscounted_ene_profile[k],
+                    discounted_epe_profile[k],
+                    discounted_ene_profile[k],
+                ]
+                .iter()
+                .any(|v| !v.all_lanes_finite())
+                {
+                    return Err(CamAmcCubeError::NonFiniteValue("exposure profile".into()));
                 }
-                XvaCloseOutConvention::Replacement => {
-                    let mut u_k_disc = u_cont;
-                    let mut cv = T::zero();
-                    let mut dv = T::zero();
-                    let mut fc = T::zero();
-                    let mut fb = T::zero();
-                    for _ in 0..8 {
-                        let mut pos = ExposureSum::new();
-                        let mut neg = ExposureSum::new();
-                        let u_ns_disc = u_k_disc / ns_count;
-                        for (p, &n0) in num_slice.iter().enumerate() {
-                            for ns in 0..n_ns {
-                                let slot = p * n_ns + ns;
-                                let e_disc =
-                                    (undiscounted_v[slot] - collateral_x[slot]) / n0 - u_ns_disc;
+
+                let Some((sc_sb_dt, cva_mult, dva_mult, fca_mult, fba_mult)) = mults else {
+                    continue;
+                };
+
+                let disc_col_pos_ns = disc_col_pos.per_path(inv_np, T::one());
+                let disc_col_neg_ns = disc_col_neg.per_path(inv_np, T::one());
+                let co = (spec.collateral_pay_spread * disc_col_pos_ns
+                    + spec.collateral_rec_spread * disc_col_neg_ns)
+                    * sc_sb_dt;
+
+                let (cv, dv, fc, fb) = match spec.close_out {
+                    XvaCloseOutConvention::RiskFree => (
+                        cva_mult * disc_epe_ns,
+                        dva_mult * disc_ene_ns,
+                        fca_mult * disc_epe_ns,
+                        fba_mult * disc_ene_ns,
+                    ),
+                    XvaCloseOutConvention::Replacement => {
+                        let mut u_k_disc = u_cont_ns;
+                        let mut cv = T::zero();
+                        let mut dv = T::zero();
+                        let mut fc = T::zero();
+                        let mut fb = T::zero();
+                        let mut primal_converged = false;
+                        for _ in 0..32 {
+                            let mut pos = ExposureSum::new();
+                            let mut neg = ExposureSum::new();
+                            let mut n_pos = 0usize;
+                            let mut n_neg = 0usize;
+                            for (p, &n0) in num_slice.iter().enumerate() {
+                                let e_disc = (undiscounted_v[p] - collateral_x[p]) / n0 - u_k_disc;
+                                let e_val = e_disc.val();
+                                if e_val > 0.0 {
+                                    n_pos += 1;
+                                } else if e_val < 0.0 {
+                                    n_neg += 1;
+                                }
                                 pos.push(e_disc.max_val(T::zero()));
                                 neg.push((-e_disc).max_val(T::zero()));
                             }
+                            let pos = pos.per_path(inv_np, T::one());
+                            let neg = neg.per_path(inv_np, T::one());
+                            cv = cva_mult * pos;
+                            dv = dva_mult * neg;
+                            fc = fca_mult * pos;
+                            fb = fba_mult * neg;
+                            let step_xva = cv - dv + fc - fb + co;
+                            let next_u = u_cont_ns + step_xva;
+                            let g_prime = -((cva_mult + fca_mult) * T::from_f64(n_pos as f64)
+                                + (dva_mult + fba_mult) * T::from_f64(n_neg as f64))
+                                * inv_np;
+                            iterations += 1;
+                            let (u_new, done) = crate::metrics::replacement_newton_step(
+                                u_k_disc,
+                                next_u,
+                                g_prime,
+                                &mut primal_converged,
+                            );
+                            u_k_disc = u_new;
+                            if done {
+                                break;
+                            }
                         }
-                        let pos = pos.per_path(inv_np, ns_count);
-                        let neg = neg.per_path(inv_np, ns_count);
-                        cv = cva_mult * pos;
-                        dv = dva_mult * neg;
-                        fc = fca_mult * pos;
-                        fb = fba_mult * neg;
-                        let step_xva = cv - dv + fc - fb + co;
-                        let next_u = u_cont + step_xva;
-                        iterations += 1;
-                        if (next_u - u_k_disc).abs().val() < 1e-12 {
-                            break;
-                        }
-                        u_k_disc = next_u;
+                        (cv, dv, fc, fb)
                     }
-                    (cv, dv, fc, fb)
-                }
-            };
+                };
 
-            u_cont += cv - dv + fc - fb + co;
-            cva += cv;
-            dva += dv;
-            fca += fc;
-            fba += fb;
-            colva += co;
+                u_cont_ns += cv - dv + fc - fb + co;
+                cva_ns += cv;
+                dva_ns += dv;
+                fca_ns += fc;
+                fba_ns += fb;
+                colva_ns += co;
+            }
+
+            cva += cva_ns;
+            dva += dva_ns;
+            fca += fca_ns;
+            fba += fba_ns;
+            colva += colva_ns;
         }
 
         let total_xva = cva - dva + fca - fba + colva;
-        if !total_xva.all_lanes_finite() {
+        if [cva, dva, fca, fba, colva, total_xva]
+            .iter()
+            .any(|v| !v.all_lanes_finite())
+        {
             return Err(CamAmcCubeError::NonFiniteValue(
                 "non-finite numeraire XVA output".into(),
             ));
@@ -1119,6 +1159,69 @@ pub fn compute_cam_numeraire_xva<T: Real>(
     })
 }
 
+enum AnalyticalTradeRef<'a, T: Real> {
+    VanillaSwap(&'a CamVanillaSwap<T>),
+    FxForward(&'a CamFxForward<T>),
+    ConstNotionalXccy(&'a CamConstNotionalXccyFixedFloat<T>),
+    FxResetSwap(&'a CamFxResetSwap<T>),
+    ZeroCouponInflationSwap(&'a CamZeroCouponInflationSwap<T>),
+}
+
+impl<'a, T: Real> AnalyticalTradeRef<'a, T> {
+    fn from_trade(trade: &'a CamNettingTrade<T>) -> Option<Self> {
+        match trade {
+            CamNettingTrade::VanillaSwap(s) => Some(Self::VanillaSwap(s)),
+            CamNettingTrade::FxForward(f) => Some(Self::FxForward(f)),
+            CamNettingTrade::ConstNotionalXccy(x) => Some(Self::ConstNotionalXccy(x)),
+            CamNettingTrade::FxResetSwap(x) => Some(Self::FxResetSwap(x)),
+            CamNettingTrade::ZeroCouponInflationSwap(z) => Some(Self::ZeroCouponInflationSwap(z)),
+            CamNettingTrade::AmcBermudanSwaption(_)
+            | CamNettingTrade::AmcFxTarf(_)
+            | CamNettingTrade::AmcDslScript(_) => None,
+        }
+    }
+}
+
+fn eval_analytical_t0_value<T: Real>(
+    cam: &CrossAssetModel<T>,
+    market: &CamMarketData<'_, T>,
+    trade: AnalyticalTradeRef<'_, T>,
+    x0: &[T],
+) -> Result<T, CamAmcCubeError> {
+    let val = match trade {
+        AnalyticalTradeRef::VanillaSwap(s) => {
+            eval_vanilla_swap_at(cam, market, s, 0.0, x0, |_| Some(T::zero()))
+        }
+        AnalyticalTradeRef::FxForward(f) => eval_fx_forward_at(cam, market, f, 0.0, x0),
+        AnalyticalTradeRef::ConstNotionalXccy(x) => {
+            eval_const_notional_xccy_at(cam, market, x, 0.0, x0, |_, _| Some(T::zero()))
+        }
+        AnalyticalTradeRef::FxResetSwap(x) => {
+            let conv = precompute_fx_reset_convexity_at(cam, x, 0.0);
+            eval_fx_reset_swap_at(
+                cam,
+                market,
+                x,
+                0.0,
+                x0,
+                &conv,
+                |_| Some((T::zero(), cam.fx[x.foreign_ccy_idx - 1].spot0())),
+                |_| Some(T::zero()),
+            )
+        }
+        AnalyticalTradeRef::ZeroCouponInflationSwap(z) => {
+            let base_factor = precompute_zciis_base_factor(cam, market, z, 0.0)?;
+            eval_zciis_at(cam, market, z, 0.0, x0, base_factor)
+        }
+    };
+    if !val.all_lanes_finite() {
+        return Err(CamAmcCubeError::NonFiniteValue(
+            "analytical t=0 value is non-finite".into(),
+        ));
+    }
+    Ok(val)
+}
+
 /// Evaluates the exact analytical $t = 0$ domestic present value of an analytical
 /// [`CamNettingTrade`], returning `Ok(None)` for AMC trades.
 pub fn analytical_t0_trade_value<T: Real>(
@@ -1134,51 +1237,11 @@ pub fn analytical_t0_trade_value<T: Real>(
             ));
         }
         validate_trade(cam, market, trade)?;
-        let x0 = cam.initial_state();
-        let val = match trade {
-            CamNettingTrade::VanillaSwap(s) => {
-                Some(eval_vanilla_swap_at(cam, market, s, 0.0, &x0, |_| {
-                    Some(T::zero())
-                }))
-            }
-            CamNettingTrade::FxForward(f) => Some(eval_fx_forward_at(cam, market, f, 0.0, &x0)),
-            CamNettingTrade::ConstNotionalXccy(x) => Some(eval_const_notional_xccy_at(
-                cam,
-                market,
-                x,
-                0.0,
-                &x0,
-                |_, _| Some(T::zero()),
-            )),
-            CamNettingTrade::FxResetSwap(x) => {
-                let conv = precompute_fx_reset_convexity_at(cam, x, 0.0);
-                Some(eval_fx_reset_swap_at(
-                    cam,
-                    market,
-                    x,
-                    0.0,
-                    &x0,
-                    &conv,
-                    |_| Some((T::zero(), cam.fx[x.foreign_ccy_idx - 1].spot0())),
-                    |_| Some(T::zero()),
-                ))
-            }
-            CamNettingTrade::ZeroCouponInflationSwap(z) => {
-                let base_factor = precompute_zciis_base_factor(cam, market, z, 0.0)?;
-                Some(eval_zciis_at(cam, market, z, 0.0, &x0, base_factor))
-            }
-            CamNettingTrade::AmcBermudanSwaption(_)
-            | CamNettingTrade::AmcFxTarf(_)
-            | CamNettingTrade::AmcDslScript(_) => None,
+        let Some(analytical) = AnalyticalTradeRef::from_trade(trade) else {
+            return Ok(None);
         };
-        if let Some(v) = val
-            && !v.all_lanes_finite()
-        {
-            return Err(CamAmcCubeError::NonFiniteValue(
-                "analytical t=0 value is non-finite".into(),
-            ));
-        }
-        Ok(val)
+        let x0 = cam.initial_state();
+        eval_analytical_t0_value(cam, market, analytical, &x0).map(Some)
     })
 }
 
@@ -1923,7 +1986,7 @@ fn simulate_cam_paths<T: Real>(
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn fx_spot_for_ccy<T: Real>(cam: &CrossAssetModel<T>, state: &[T], ccy_idx: usize) -> T {
+pub(crate) fn fx_spot_for_ccy<T: Real>(cam: &CrossAssetModel<T>, state: &[T], ccy_idx: usize) -> T {
     if ccy_idx == 0 {
         T::one()
     } else {
@@ -2484,7 +2547,11 @@ fn smooth_step_c2<T: Real>(x: T, threshold: T, half_width: f64) -> T {
     }
 }
 
-fn generate_multi_indices(dim: usize, max_degree: usize, active: &[bool]) -> Vec<Vec<usize>> {
+pub(crate) fn generate_multi_indices(
+    dim: usize,
+    max_degree: usize,
+    active: &[bool],
+) -> Vec<Vec<usize>> {
     let mut out = Vec::new();
     let mut current = vec![0usize; dim];
     fn recurse(
@@ -2510,7 +2577,7 @@ fn generate_multi_indices(dim: usize, max_degree: usize, active: &[bool]) -> Vec
     out
 }
 
-fn eval_poly_1d<T: Real>(z: T, max_deg: usize, kind: CamAmcBasisKind, out: &mut [T]) {
+pub(crate) fn eval_poly_1d<T: Real>(z: T, max_deg: usize, kind: CamAmcBasisKind, out: &mut [T]) {
     out[0] = T::one();
     if max_deg == 0 {
         return;
@@ -2675,15 +2742,20 @@ impl<T: Real> FittedRegression<T> {
         // Factorize (G + lambda * D) via Cholesky with deterministic fallback ridge escalation
         // only if collinear features yield a non-positive pivot.
         let base_ridge = ridge_lambda.max(1e-12);
+        let mut reg_gram = vec![T::zero(); nb * nb];
         let mut lower_opt = None;
         for scale in [1.0, 1e2, 1e4, 1e6] {
             let attempt = ql_ad::TapeScope::rollback_on_err(|| {
-                let mut reg_gram = gram.clone();
+                reg_gram.copy_from_slice(&gram);
                 let lam = T::from_f64(base_ridge * scale);
                 for i in 1..nb {
                     reg_gram[i * nb + i] += lam;
                 }
-                cholesky_factor_real(&reg_gram, nb)
+                dense_cholesky_factor(&reg_gram, nb, 1e-18).map_err(|(i, p)| {
+                    CamAmcCubeError::SingularRegression(format!(
+                        "non-positive Cholesky pivot {p:.3e} at index {i}"
+                    ))
+                })
             });
             if let Ok(lower) = attempt {
                 lower_opt = Some(lower);
@@ -2695,7 +2767,7 @@ impl<T: Real> FittedRegression<T> {
                 "Gram matrix remained non-positive-definite after ridge regularization".into(),
             )
         })?;
-        let beta = cholesky_solve_real(&lower, &rhs, nb);
+        let beta = dense_cholesky_solve(&lower, &rhs, nb);
 
         Ok(Self {
             means,
@@ -2745,7 +2817,14 @@ impl<T: Real> FittedRegression<T> {
     }
 }
 
-fn cholesky_factor_real<T: Real>(a: &[T], n: usize) -> Result<Vec<T>, CamAmcCubeError> {
+/// Dense row-major lower-triangular Cholesky factorization $A = L L^\top$.
+/// Returns `Err((pivot_index, pivot_value))` if a diagonal pivot is non-finite
+/// or at most `min_pivot`.
+pub(crate) fn dense_cholesky_factor<T: Real>(
+    a: &[T],
+    n: usize,
+    min_pivot: f64,
+) -> Result<Vec<T>, (usize, f64)> {
     let mut lower = vec![T::zero(); n * n];
     for i in 0..n {
         for j in 0..=i {
@@ -2754,11 +2833,8 @@ fn cholesky_factor_real<T: Real>(a: &[T], n: usize) -> Result<Vec<T>, CamAmcCube
                 sum -= lower[i * n + m] * lower[j * n + m];
             }
             if i == j {
-                if !sum.all_lanes_finite() || sum.val() <= 1e-18 {
-                    return Err(CamAmcCubeError::SingularRegression(format!(
-                        "non-positive Cholesky pivot {:.3e} at index {i}",
-                        sum.val()
-                    )));
+                if !sum.all_lanes_finite() || sum.val() <= min_pivot {
+                    return Err((i, sum.val()));
                 }
                 lower[i * n + i] = sum.sqrt();
             } else {
@@ -2769,24 +2845,41 @@ fn cholesky_factor_real<T: Real>(a: &[T], n: usize) -> Result<Vec<T>, CamAmcCube
     Ok(lower)
 }
 
-fn cholesky_solve_real<T: Real>(lower: &[T], rhs: &[T], n: usize) -> Vec<T> {
+#[inline]
+fn dense_cholesky_solve_with<T: Real>(
+    n: usize,
+    rhs: &[T],
+    entry: impl Fn(usize, usize) -> T,
+) -> Vec<T> {
     let mut y = vec![T::zero(); n];
     for i in 0..n {
         let mut s = rhs[i];
-        for j in 0..i {
-            s -= lower[i * n + j] * y[j];
+        for (j, &yj) in y.iter().enumerate().take(i) {
+            s -= entry(i, j) * yj;
         }
-        y[i] = s / lower[i * n + i];
+        y[i] = s / entry(i, i);
     }
     let mut beta = vec![T::zero(); n];
     for i in (0..n).rev() {
         let mut s = y[i];
-        for j in (i + 1)..n {
-            s -= lower[j * n + i] * beta[j];
+        for (j, &bj) in beta.iter().enumerate().skip(i + 1) {
+            s -= entry(j, i) * bj;
         }
-        beta[i] = s / lower[i * n + i];
+        beta[i] = s / entry(i, i);
     }
     beta
+}
+
+pub(crate) fn dense_cholesky_solve<T: Real>(lower: &[T], rhs: &[T], n: usize) -> Vec<T> {
+    dense_cholesky_solve_with(n, rhs, |i, j| lower[i * n + j])
+}
+
+pub(crate) fn dense_cholesky_solve_f64_lower<T: Real>(
+    lower: &[f64],
+    rhs: &[T],
+    n: usize,
+) -> Vec<T> {
+    dense_cholesky_solve_with(n, rhs, |i, j| T::from_f64(lower[i * n + j]))
 }
 
 fn sample_mean_and_se<T: Real>(
@@ -2816,6 +2909,7 @@ fn evaluate_trade_into_cube<T: Real>(
     ns_idx: usize,
     cam: &CrossAssetModel<T>,
     market: &CamMarketData<'_, T>,
+    x0: &[T],
     config: &CamAmcCubeConfig,
     exposure_times: &[f64],
     cube_to_sim: &[usize],
@@ -2825,7 +2919,8 @@ fn evaluate_trade_into_cube<T: Real>(
 ) -> Result<(T, f64), CamAmcCubeError> {
     match trade {
         CamNettingTrade::VanillaSwap(swap) => {
-            let t0 = analytical_t0_trade_value(cam, market, trade)?.unwrap();
+            let t0 =
+                eval_analytical_t0_value(cam, market, AnalyticalTradeRef::VanillaSwap(swap), x0)?;
             let np = val_paths.n_paths;
             let z_idx = cam.ir_state_idx(swap.ccy_idx);
             for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(cube_to_sim).enumerate() {
@@ -2846,7 +2941,7 @@ fn evaluate_trade_into_cube<T: Real>(
             Ok((t0, 0.0))
         }
         CamNettingTrade::FxForward(fwd) => {
-            let t0 = analytical_t0_trade_value(cam, market, trade)?.unwrap();
+            let t0 = eval_analytical_t0_value(cam, market, AnalyticalTradeRef::FxForward(fwd), x0)?;
             let np = val_paths.n_paths;
             for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(cube_to_sim).enumerate() {
                 let slice = cube.time_slice_mut(ns_idx, m);
@@ -2857,7 +2952,12 @@ fn evaluate_trade_into_cube<T: Real>(
             Ok((t0, 0.0))
         }
         CamNettingTrade::ConstNotionalXccy(xccy) => {
-            let t0 = analytical_t0_trade_value(cam, market, trade)?.unwrap();
+            let t0 = eval_analytical_t0_value(
+                cam,
+                market,
+                AnalyticalTradeRef::ConstNotionalXccy(xccy),
+                x0,
+            )?;
             let np = val_paths.n_paths;
             for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(cube_to_sim).enumerate() {
                 let first_reset_sim = first_active_reset_sim_idx(
@@ -2877,7 +2977,8 @@ fn evaluate_trade_into_cube<T: Real>(
             Ok((t0, 0.0))
         }
         CamNettingTrade::FxResetSwap(xccy) => {
-            let t0 = analytical_t0_trade_value(cam, market, trade)?.unwrap();
+            let t0 =
+                eval_analytical_t0_value(cam, market, AnalyticalTradeRef::FxResetSwap(xccy), x0)?;
             let np = val_paths.n_paths;
             let z0_idx = cam.ir_state_idx(0);
             let zf_idx = cam.ir_state_idx(xccy.foreign_ccy_idx);
@@ -2913,7 +3014,12 @@ fn evaluate_trade_into_cube<T: Real>(
             Ok((t0, 0.0))
         }
         CamNettingTrade::ZeroCouponInflationSwap(zciis) => {
-            let t0 = analytical_t0_trade_value(cam, market, trade)?.unwrap();
+            let t0 = eval_analytical_t0_value(
+                cam,
+                market,
+                AnalyticalTradeRef::ZeroCouponInflationSwap(zciis),
+                x0,
+            )?;
             let np = val_paths.n_paths;
             for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(cube_to_sim).enumerate() {
                 let base_factor = precompute_zciis_base_factor(cam, market, zciis, t_m)?;
@@ -3799,7 +3905,6 @@ fn eval_dsl_binding<T: Real>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn trace_dsl_paths<T: Real>(
     dsl: &CamAmcDslScript<T>,
     probes: &[DslPrefixProbe],

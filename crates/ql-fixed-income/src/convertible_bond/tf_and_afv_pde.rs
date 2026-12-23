@@ -226,22 +226,34 @@ pub(crate) struct TridiagonalFactors<T: Real> {
 }
 
 impl<T: Real> TridiagonalFactors<T> {
-    pub(crate) fn new(lower: Vec<T>, mut pivots: Vec<T>, mut upper: Vec<T>) -> Self {
+    pub(crate) fn new(lower: Vec<T>, pivots: Vec<T>, upper: Vec<T>) -> Self {
+        Self::try_new(lower, pivots, upper).expect("singular tridiagonal sweep")
+    }
+
+    pub(crate) fn try_new(
+        lower: Vec<T>,
+        mut pivots: Vec<T>,
+        mut upper: Vec<T>,
+    ) -> Result<Self, ConvertibleBondError> {
         for i in 0..pivots.len() {
             if i > 0 {
                 pivots[i] -= lower[i] * upper[i - 1];
             }
-            assert!(
-                pivots[i].val().is_finite() && pivots[i].val().abs() > 1e-14,
-                "singular tridiagonal sweep"
-            );
+            if !pivots[i].all_lanes_finite() {
+                return Err(ConvertibleBondError::NonFiniteValue);
+            }
+            if pivots[i].val().abs() <= 1e-14 {
+                return Err(ConvertibleBondError::InvalidInput(
+                    "singular tridiagonal sweep",
+                ));
+            }
             upper[i] /= pivots[i];
         }
-        Self {
+        Ok(Self {
             lower,
             pivots,
             upper,
-        }
+        })
     }
 
     pub(crate) fn solve(&self, rhs: &mut [T]) {
@@ -729,7 +741,11 @@ pub(crate) fn validated_crr_step<T: Real>(carry: T, vol: T, dt: T) -> (T, T, T) 
     try_crr_step(carry, vol, dt).expect("invalid CRR grid")
 }
 
-fn try_crr_step<T: Real>(carry: T, vol: T, dt: T) -> Result<(T, T, T), ConvertibleBondError> {
+pub(crate) fn try_crr_step<T: Real>(
+    carry: T,
+    vol: T,
+    dt: T,
+) -> Result<(T, T, T), ConvertibleBondError> {
     let (up, down, p) = crr_step(carry, vol, dt);
     if ![up, down, p].iter().all(Real::all_lanes_finite) || up.val() <= 0. || down.val() <= 0. {
         return Err(ConvertibleBondError::NonFiniteValue);
@@ -789,11 +805,6 @@ pub(crate) fn ex_coupon_accrued_interest<T: Real>(
         }
     }
     accrued
-}
-
-pub(crate) fn validate_coupon_times<T: Real>(times: &[T], maturity: T) {
-    check_coupon_times(times.iter().map(|t| t.val()), maturity.val())
-        .expect("invalid coupon schedule");
 }
 
 pub(crate) fn check_coupon_times(

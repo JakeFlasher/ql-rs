@@ -333,77 +333,79 @@ pub fn try_effective_number_of_bets_minimum_torsion<T: Real>(
     weights: &[T],
     cov: &[Vec<T>],
 ) -> Result<MinimumTorsionEnbReport<T>, String> {
-    let n = weights.len();
-    if n == 0
-        || cov.len() != n
-        || cov.iter().any(|r| r.len() != n)
-        || weights.iter().any(|x| !x.val().is_finite())
-        || cov.iter().flatten().any(|x| !x.val().is_finite())
-    {
-        return Err("invalid dimensions".into());
-    }
-    let mut sig = Vec::with_capacity(n);
-    for (i, row) in cov.iter().enumerate().take(n) {
-        if row[i].val() <= 0.0 {
-            return Err("non-positive diagonal variance".into());
+    TapeScope::rollback_on_err(|| {
+        let n = weights.len();
+        if n == 0
+            || cov.len() != n
+            || cov.iter().any(|r| r.len() != n)
+            || weights.iter().any(|x| !x.val().is_finite())
+            || cov.iter().flatten().any(|x| !x.val().is_finite())
+        {
+            return Err("invalid dimensions".into());
         }
-        sig.push(row[i].sqrt());
-    }
-    let mut y_mat = vec![vec![T::zero(); n]; n];
-    let mut z_mat = vec![vec![T::zero(); n]; n];
-    for i in 0..n {
-        z_mat[i][i] = T::one();
-        for j in 0..n {
-            y_mat[i][j] = if i == j {
-                T::one()
-            } else {
-                (cov[i][j] / (sig[i] * sig[j]))
-                    .max_val(T::from_f64(-0.999))
-                    .min_val(T::from_f64(0.999))
-            };
+        let mut sig = Vec::with_capacity(n);
+        for (i, row) in cov.iter().enumerate().take(n) {
+            if row[i].val() <= 0.0 {
+                return Err("non-positive diagonal variance".into());
+            }
+            sig.push(row[i].sqrt());
         }
-    }
-    // 8-step Denman-Beavers quadratic iteration for C^{1/2} (y_mat) and C^{-1/2} (z_mat)
-    let mut y_inv = vec![vec![T::zero(); n]; n];
-    let mut z_inv = vec![vec![T::zero(); n]; n];
-    let mut scratch_a = vec![vec![T::zero(); n]; n];
-    let mut scratch_inv = vec![vec![T::zero(); n]; n];
-    for _ in 0..8 {
-        invert_square_matrix_into(&y_mat, &mut scratch_a, &mut scratch_inv, &mut y_inv)?;
-        invert_square_matrix_into(&z_mat, &mut scratch_a, &mut scratch_inv, &mut z_inv)?;
+        let mut y_mat = vec![vec![T::zero(); n]; n];
+        let mut z_mat = vec![vec![T::zero(); n]; n];
         for i in 0..n {
+            z_mat[i][i] = T::one();
             for j in 0..n {
-                y_mat[i][j] = (y_mat[i][j] + z_inv[i][j]) * 0.5;
-                z_mat[i][j] = (z_mat[i][j] + y_inv[i][j]) * 0.5;
+                y_mat[i][j] = if i == j {
+                    T::one()
+                } else {
+                    (cov[i][j] / (sig[i] * sig[j]))
+                        .max_val(T::from_f64(-0.999))
+                        .min_val(T::from_f64(0.999))
+                };
             }
         }
-    }
-    // Uncorrelated Riccati / minimum-torsion bet exposures b_i = \sum_j C^{1/2}_{ij} \sigma_j w_j
-    let mut v = Vec::with_capacity(n);
-    let mut total = T::zero();
-    for row in y_mat.iter().take(n) {
-        let mut b_i = T::zero();
-        for j in 0..n {
-            b_i += row[j] * sig[j] * weights[j];
+        // 8-step Denman-Beavers quadratic iteration for C^{1/2} (y_mat) and C^{-1/2} (z_mat)
+        let mut y_inv = vec![vec![T::zero(); n]; n];
+        let mut z_inv = vec![vec![T::zero(); n]; n];
+        let mut scratch_a = vec![vec![T::zero(); n]; n];
+        let mut scratch_inv = vec![vec![T::zero(); n]; n];
+        for _ in 0..8 {
+            invert_square_matrix_into(&y_mat, &mut scratch_a, &mut scratch_inv, &mut y_inv)?;
+            invert_square_matrix_into(&z_mat, &mut scratch_a, &mut scratch_inv, &mut z_inv)?;
+            for i in 0..n {
+                for j in 0..n {
+                    y_mat[i][j] = (y_mat[i][j] + z_inv[i][j]) * 0.5;
+                    z_mat[i][j] = (z_mat[i][j] + y_inv[i][j]) * 0.5;
+                }
+            }
         }
-        let v_i = b_i * b_i;
-        v.push(v_i);
-        total += v_i;
-    }
-    let total_safe = total.max_val(T::from_f64(1e-30));
-    let p: Vec<T> = v.iter().map(|&x| x / total_safe).collect();
-    let ent = p
-        .iter()
-        .map(|&x| {
-            let q = x.max_val(T::from_f64(1e-16));
-            -q * q.ln()
+        // Uncorrelated Riccati / minimum-torsion bet exposures b_i = \sum_j C^{1/2}_{ij} \sigma_j w_j
+        let mut v = Vec::with_capacity(n);
+        let mut total = T::zero();
+        for row in y_mat.iter().take(n) {
+            let mut b_i = T::zero();
+            for j in 0..n {
+                b_i += row[j] * sig[j] * weights[j];
+            }
+            let v_i = b_i * b_i;
+            v.push(v_i);
+            total += v_i;
+        }
+        let total_safe = total.max_val(T::from_f64(1e-30));
+        let p: Vec<T> = v.iter().map(|&x| x / total_safe).collect();
+        let ent = p
+            .iter()
+            .map(|&x| {
+                let q = x.max_val(T::from_f64(1e-16));
+                -q * q.ln()
+            })
+            .fold(T::zero(), |a, b| a + b);
+        Ok(MinimumTorsionEnbReport {
+            enb: ent.exp(),
+            risk_contributions: v,
+            probabilities: p,
+            portfolio_variance: total,
         })
-        .fold(T::zero(), |a, b| a + b);
-    Ok(MinimumTorsionEnbReport {
-        enb: ent.exp(),
-        risk_contributions: v,
-        probabilities: p,
-        portfolio_variance: total,
     })
 }
 

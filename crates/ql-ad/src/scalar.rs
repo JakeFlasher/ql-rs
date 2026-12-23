@@ -1732,17 +1732,15 @@ fn simd_exp<const N: usize>(x: Simd<f64, N>) -> Simd<f64, N> {
 
     let r2 = r * r;
     let r4 = r2 * r2;
-    let p01 = Simd::splat(1.0) + r;
     let p23 = Simd::splat(0.5) + r * Simd::splat(1.0 / 6.0);
     let p45 = Simd::splat(1.0 / 24.0) + r * Simd::splat(1.0 / 120.0);
     let p67 = Simd::splat(1.0 / 720.0) + r * Simd::splat(1.0 / 5_040.0);
     let p89 = Simd::splat(1.0 / 40_320.0) + r * Simd::splat(1.0 / 362_880.0);
     let p10_11 = Simd::splat(1.0 / 3_628_800.0) + r * Simd::splat(1.0 / 39_916_800.0);
     let p12_13 = Simd::splat(1.0 / 479_001_600.0) + r * Simd::splat(1.0 / 6_227_020_800.0);
-    let p03 = p01 + r2 * p23;
     let p47 = p45 + r2 * p67;
     let p8_11 = p89 + r2 * p10_11;
-    let p = p03 + r4 * (p47 + r4 * (p8_11 + r4 * p12_13));
+    let p = Simd::splat(1.0) + (r + r2 * (p23 + r2 * (p47 + r4 * (p8_11 + r4 * p12_13))));
 
     let k_i: Simd<i64, N> = k.cast();
     let k1 = k_i.simd_clamp(Simd::splat(-512), Simd::splat(512));
@@ -1774,130 +1772,57 @@ fn simd_horner<const N: usize>(x: Simd<f64, N>, c: &[f64]) -> Simd<f64, N> {
     }
     y
 }
+/// Pure-SIMD FDLIBM rational `erfc` (`<= 2 ULP` across normal and subnormal binary64 inputs).
 #[inline(always)]
-fn simd_erfc<const N: usize>(x: Simd<f64, N>) -> Simd<f64, N> {
+pub(crate) fn simd_erfc_exact<const N: usize>(x: Simd<f64, N>) -> Simd<f64, N> {
+    const ERX: f64 = 0.8450629115104675;
+    #[rustfmt::skip]
+    const PP: [f64; 5] = [0.12837916709551256, -0.3250421072470015, -0.02848174957559851, -0.005770270296489442, -2.3763016656650163e-5];
+    #[rustfmt::skip]
+    const QQ: [f64; 6] = [1.0, 0.39791722395915535, 0.0650222499887673, 0.005081306281875766, 0.00013249473800432164, -3.960228278775368e-6];
+    #[rustfmt::skip]
+    const PA: [f64; 7] = [-0.0023621185607526594, 0.41485611868374833, -0.3722078760357013, 0.31834661990116175, -0.11089469428239668, 0.035478304325618236, -0.002166375594868791];
+    #[rustfmt::skip]
+    const QA: [f64; 7] = [1.0, 0.10642088040084423, 0.540397917702171, 0.07182865441419627, 0.12617121980876164, 0.01363708391202905, 0.011984499846799107];
+    #[rustfmt::skip]
+    const RA: [f64; 8] = [-0.009864944034847148, -0.6938585727071818, -10.558626225323291, -62.375332450326006, -162.39666946257347, -184.60509290671104, -81.2874355063066, -9.814329344169145];
+    #[rustfmt::skip]
+    const SA: [f64; 9] = [1.0, 19.651271667439257, 137.65775414351904, 434.56587747522923, 645.3872717332679, 429.00814002756783, 108.63500554177944, 6.570249770319282, -0.0604244152148581];
+    #[rustfmt::skip]
+    const RB: [f64; 7] = [-0.0098649429247001, -0.799283237680523, -17.757954917754752, -160.63638485582192, -637.5664433683896, -1025.0951316110772, -483.5191916086514];
+    #[rustfmt::skip]
+    const SB: [f64; 8] = [1.0, 30.33806074348246, 325.7925129965739, 1536.729586084437, 3199.8582195085955, 2553.0504064331644, 474.52854120695537, -22.44095244658582];
+
+    let zero = Simd::splat(0.0);
+    let one = Simd::splat(1.0);
+    let two = Simd::splat(2.0);
     let nan = x.simd_ne(x);
     let pos_inf = x.simd_eq(Simd::splat(f64::INFINITY));
     let neg_inf = x.simd_eq(Simd::splat(f64::NEG_INFINITY));
-    let one = Simd::splat(1.0);
     let ax = x.abs();
     let z2 = ax * ax;
-    let pp = [
-        0.12837916709551256,
-        -0.3250421072470015,
-        -0.02848174957559851,
-        -0.005770270296489442,
-        -0.000023763016656650164,
-    ];
-    let qq = [
-        1.0,
-        0.39791722395915535,
-        0.065_022_249_988_767_3,
-        0.005081306281875766,
-        0.00013249473800432164,
-        -0.000003960228278775368,
-    ];
-    let small = one - (ax + ax * simd_horner(z2, &pp) / simd_horner(z2, &qq));
-    let pa = [
-        -0.0023621185607526594,
-        0.4148561188374833,
-        -0.3722078760357013,
-        0.31834661990116175,
-        -0.11089469428239668,
-        0.035478304325618236,
-        -0.002166375594868791,
-    ];
-    let qa = [
-        1.0,
-        0.10642088040084423,
-        0.540_397_917_702_171,
-        0.07182865441419627,
-        0.12617121980876164,
-        0.01363708391202905,
-        0.011984499846799107,
-    ];
-    let u = ax - one;
-    let bridge_ratio = simd_horner(u, &pa) / simd_horner(u, &qa);
-    let erx = Simd::splat(0.8450629115104675);
-    let bridge = (one - erx) - bridge_ratio;
-    let ra = [
-        -0.009864944034847148,
-        -0.6938585727071818,
-        -10.558626225323291,
-        -62.375332450326006,
-        -162.39666946257347,
-        -184.60509290671104,
-        -81.287_435_506_306_6,
-        -9.814329344169145,
-    ];
-    let sa = [
-        1.0,
-        19.651271667439257,
-        137.65775414351904,
-        434.5658774752293,
-        645.3872717332679,
-        429.00814002756783,
-        108.63505504177944,
-        6.570249770319282,
-        -0.0604244152148581,
-    ];
-    let rb = [
-        -0.0098649429247001,
-        -0.799283237680523,
-        -17.757954917754752,
-        -160.63638485582192,
-        -637.5664433683896,
-        -1025.0951316110772,
-        -483.5191916086514,
-    ];
-    let sb = [
-        1.0,
-        30.338_060_743_482_46,
-        325.7925129965739,
-        1536.729586084437,
-        3199.8582195085955,
-        2553.0504064331646,
-        474.5285412069554,
-        -22.440_952_446_585_82,
-    ];
-    // These coefficients are the degree-11 Remez minimax fit of the
-    // fdlibm rational residual
-    // log(erfc(x)*x)+x²+9/16-R(1/x²)/S(1/x²) on x∈[1.25,2.857].
-    // They are a deterministic approximation of the published kernel's
-    // rounding residual, not market/calibration parameters.
-    let corr = [
-        -1.9000371979225443e-11,
-        7.03768581043996e-10,
-        -1.1379779345644426e-8,
-        1.0561639615575003e-7,
-        -6.173226844384003e-7,
-        2.3211138692573116e-6,
-        -6.451121796284795e-6,
-        1.2902829470055048e-5,
-        -1.7815371460817803e-5,
-        1.605490905557381e-5,
-        -8.489631122838015e-6,
-        1.9974387305665365e-6,
-    ];
-    let inv = one / z2;
+
+    let small = one - (x + x * simd_horner(z2, &PP) / simd_horner(z2, &QQ));
+    let s = ax - one;
+    let bridge = (one - Simd::splat(ERX)) - simd_horner(s, &PA) / simd_horner(s, &QA);
+
+    let tail_ax = ax.simd_clamp(Simd::splat(1.25), Simd::splat(28.0));
+    let inv = one / (tail_ax * tail_ax);
     let ratio = inv.simd_lt(Simd::splat(0.1225)).select(
-        simd_horner(inv, &rb) / simd_horner(inv, &sb),
-        simd_horner(inv, &ra) / simd_horner(inv, &sa) + simd_horner(inv, &corr),
+        simd_horner(inv, &RB) / simd_horner(inv, &SB),
+        simd_horner(inv, &RA) / simd_horner(inv, &SA),
     );
-    let finite_ax = ax.simd_lt(Simd::splat(28.0)).select(ax, Simd::splat(28.0));
-    let z = Simd::from_bits(finite_ax.to_bits() & Simd::<u64, N>::splat(0xffff_ffff_0000_0000));
-    let tail_raw =
-        simd_exp(-z * z - Simd::splat(0.5625) + (z - finite_ax) * (z + finite_ax) + ratio)
-            / finite_ax;
+    let z = Simd::from_bits(tail_ax.to_bits() & Simd::<u64, N>::splat(0xffff_ffff_0000_0000));
+    let exp_hi = simd_exp(-z * z - Simd::splat(0.5625));
+    let exp_lo = simd_exp((z - tail_ax) * (z + tail_ax) + ratio);
     let tail = ax
         .simd_ge(Simd::splat(28.0))
-        .select(Simd::splat(0.0), tail_raw);
-    let mid = ax.simd_lt(Simd::splat(0.84375)).select(small, bridge);
-    let positive = ax.simd_lt(Simd::splat(1.25)).select(mid, tail);
-    let finite = x
-        .simd_ge(Simd::splat(0.0))
-        .select(positive, Simd::splat(2.0) - positive);
-    let special = pos_inf.select(Simd::splat(0.0), neg_inf.select(Simd::splat(2.0), finite));
+        .select(zero, (exp_hi * exp_lo) / tail_ax);
+
+    let outer_pos = ax.simd_lt(Simd::splat(1.25)).select(bridge, tail);
+    let outer = x.simd_ge(zero).select(outer_pos, two - outer_pos);
+    let finite = ax.simd_lt(Simd::splat(0.84375)).select(small, outer);
+    let special = pos_inf.select(zero, neg_inf.select(two, finite));
     nan.select(Simd::splat(f64::NAN), special)
 }
 macro_rules! impl_simd_real {
@@ -1917,11 +1842,12 @@ macro_rules! impl_simd_real {
             }
             #[inline(always)]
             fn norm_cdf(self) -> Self {
-                Simd::splat(0.5) * simd_erfc(-self * Simd::splat(std::f64::consts::FRAC_1_SQRT_2))
+                Simd::splat(0.5)
+                    * simd_erfc_exact(-self * Simd::splat(std::f64::consts::FRAC_1_SQRT_2))
             }
             #[inline(always)]
             fn erfc(self) -> Self {
-                simd_erfc(self)
+                simd_erfc_exact(self)
             }
             #[inline(always)]
             fn norm_pdf(self) -> Self {

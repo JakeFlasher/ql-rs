@@ -452,3 +452,901 @@ fn aaa_logspace_weights_zero_weight_nodes_student_t_tail_and_bivariate_t_neg_rho
         );
     }
 }
+
+#[test]
+fn aaa_genuine_loewner_svd_runge_tan_constant_tol_and_ad_derivatives() {
+    use ql_ad::{Dual, Dual2, TapeScope};
+    use ql_math::AaaRationalApproximant;
+
+    // 1. tol validation & constant function handling.
+    let z_small = [-1.0, 0.0, 1.0, 2.0];
+    assert_eq!(
+        AaaRationalApproximant::fit(&z_small, &[1.0; 4], -1e-6, 4),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+    assert_eq!(
+        AaaRationalApproximant::fit(&z_small, &[1.0; 4], f64::NAN, 4),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+    assert_eq!(
+        AaaRationalApproximant::fit(&z_small, &[1.0; 4], f64::INFINITY, 4),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+    for c in [0.0_f64, 3.25] {
+        let approx = AaaRationalApproximant::fit(&z_small, &[c; 4], 1e-12, 4).unwrap();
+        assert_eq!(approx.support_z.len(), 1);
+        let y_d2 = approx.evaluate(Dual2::<1>::variable(0.37, 0));
+        assert_eq!(y_d2.val, c);
+        assert_eq!(y_d2.d1[0], 0.0);
+        assert_eq!(y_d2.d2[0][0], 0.0);
+    }
+
+    // 2. Runge function f(x) = 1 / (1 + 25 x^2) on [-1, 1]: max_err < 1e-12 at max_degree <= 16.
+    let n_grid = 201_usize;
+    let z: Vec<f64> = (0..n_grid)
+        .map(|i| -1.0 + 2.0 * (i as f64) / ((n_grid - 1) as f64))
+        .collect();
+    let f_runge: Vec<f64> = z.iter().map(|&x| 1.0 / (1.0 + 25.0 * x * x)).collect();
+    let runge_aaa = AaaRationalApproximant::fit(&z, &f_runge, 1e-13, 16).unwrap();
+    assert!(
+        runge_aaa.support_z.len() <= 17,
+        "Runge support count {} exceeded max_degree + 1",
+        runge_aaa.support_z.len()
+    );
+    let mut max_runge_err = 0.0_f64;
+    for i in 0..=1000 {
+        let x = -1.0 + 2.0 * (i as f64) / 1000.0;
+        let exact = 1.0 / (1.0 + 25.0 * x * x);
+        max_runge_err = max_runge_err.max((runge_aaa.eval_f64(x) - exact).abs());
+    }
+    assert!(
+        max_runge_err < 1e-12,
+        "Runge dense max_err = {max_runge_err:.3e}"
+    );
+
+    // 3. tan(pi * x / 4) on [-1.5, 1.5] (nearby poles at x = +-2): max_err < 1e-12 and tol stops early.
+    let z_tan: Vec<f64> = (0..n_grid)
+        .map(|i| -1.5 + 3.0 * (i as f64) / ((n_grid - 1) as f64))
+        .collect();
+    let f_tan: Vec<f64> = z_tan
+        .iter()
+        .map(|&x| (std::f64::consts::FRAC_PI_4 * x).tan())
+        .collect();
+    let tan_tight = AaaRationalApproximant::fit(&z_tan, &f_tan, 1e-13, 16).unwrap();
+    let tan_coarse = AaaRationalApproximant::fit(&z_tan, &f_tan, 1e-3, 16).unwrap();
+    assert!(
+        tan_coarse.support_z.len() < tan_tight.support_z.len(),
+        "coarser tol should stop earlier: {} vs {}",
+        tan_coarse.support_z.len(),
+        tan_tight.support_z.len()
+    );
+    let mut max_tan_err = 0.0_f64;
+    for i in 0..=1000 {
+        let x = -1.5 + 3.0 * (i as f64) / 1000.0;
+        let exact = (std::f64::consts::FRAC_PI_4 * x).tan();
+        max_tan_err = max_tan_err.max((tan_tight.eval_f64(x) - exact).abs());
+    }
+    assert!(
+        max_tan_err < 1e-12,
+        "tan(pi*x/4) dense max_err = {max_tan_err:.3e}"
+    );
+    // Genuine rational AAA recovers the nearby poles at x = +-2 beyond the [-1.5, 1.5] sample grid.
+    for &x_extrap in &[-1.85_f64, 1.85] {
+        let exact = (std::f64::consts::FRAC_PI_4 * x_extrap).tan();
+        let got = tan_tight.eval_f64(x_extrap);
+        assert!(
+            (got - exact).abs() / exact.abs() < 1e-8,
+            "tan pole extrapolation at x={x_extrap}: got {got:.12}, exact {exact:.12}"
+        );
+    }
+
+    // 4. Dual, Dual2, and ArenaTape derivative parity on Runge and tan(pi*x/4).
+    for &x0 in &[-0.73, -0.2, 0.0, 0.41, 0.88] {
+        let denom = 1.0 + 25.0 * x0 * x0;
+        let exact_val = 1.0 / denom;
+        let exact_d1 = -50.0 * x0 / (denom * denom);
+        let exact_d2 = (3750.0 * x0 * x0 - 50.0) / (denom * denom * denom);
+
+        let d1 = runge_aaa.evaluate(Dual::<1>::variable(x0, 0));
+        let d2 = runge_aaa.evaluate(Dual2::<1>::variable(x0, 0));
+        let (tv_val, tv_grad) = TapeScope::value_and_gradient(&[x0], |v| runge_aaa.evaluate(v[0]));
+
+        assert!((d1.val - exact_val).abs() < 1e-12);
+        assert!((d1.d[0] - exact_d1).abs() < 1e-10);
+        assert!((d2.val - exact_val).abs() < 1e-12);
+        assert!((d2.d1[0] - exact_d1).abs() < 1e-10);
+        assert!((d2.d2[0][0] - exact_d2).abs() < 1e-8);
+        assert!((tv_val - exact_val).abs() < 1e-12);
+        assert!((tv_grad[0] - exact_d1).abs() < 1e-10);
+    }
+
+    for &x0 in &[-1.2, -0.35, 0.6, 1.35] {
+        let a = std::f64::consts::FRAC_PI_4;
+        let t = (a * x0).tan();
+        let sec2 = 1.0 + t * t;
+        let exact_d1 = a * sec2;
+        let exact_d2 = 2.0 * a * a * t * sec2;
+
+        let d1 = tan_tight.evaluate(Dual::<1>::variable(x0, 0));
+        let d2 = tan_tight.evaluate(Dual2::<1>::variable(x0, 0));
+        let (tv_val, tv_grad) = TapeScope::value_and_gradient(&[x0], |v| tan_tight.evaluate(v[0]));
+
+        assert!((d1.val - t).abs() < 1e-11);
+        assert!((d1.d[0] - exact_d1).abs() < 1e-9);
+        assert!((d2.d1[0] - exact_d1).abs() < 1e-9);
+        assert!((d2.d2[0][0] - exact_d2).abs() < 1e-7);
+        assert!((tv_val - t).abs() < 1e-11);
+        assert!((tv_grad[0] - exact_d1).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn genz_sov_mvn_and_mvt_3d_4d_5d_probabilities_exact_ad_gradients_and_error_rollback() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_math::{bivariate_normal_cdf, bivariate_normal_pdf, norm_pdf, tanh_sinh_integrate};
+
+    let cfg = MvnQmcConfig::with_samples(4_096);
+
+    // 1. Diagonal MVN (d = 3, 4, 5): exact probability, exact bound/correlation gradients & Hessian.
+    for d in [3_usize, 4, 5] {
+        let uppers_f64: Vec<f64> = (0..d).map(|i| -0.3 + 0.35 * (i as f64)).collect();
+        let lowers_f64 = vec![f64::NEG_INFINITY; d];
+        let eye = DMatrix::<f64>::identity(d, d);
+        let p = mvn_rectangle_cdf(&lowers_f64, &uppers_f64, &eye, &cfg).unwrap();
+        let exact_p: f64 = uppers_f64.iter().map(|&b| norm_cdf(b)).product();
+        assert!(
+            (p - exact_p).abs() < 1e-12,
+            "d={d} diagonal MVN: got {p:.15}, exact {exact_p:.15}"
+        );
+
+        // Dual2 wrt upper[0], upper[1], and rho_{0,1} at rho = 0 (Plackett identity!).
+        let mut lo_d2 = vec![Dual2::<3>::from_value(f64::NEG_INFINITY); d];
+        let mut hi_d2: Vec<Dual2<3>> = uppers_f64
+            .iter()
+            .map(|&b| Dual2::<3>::from_value(b))
+            .collect();
+        hi_d2[0] = Dual2::<3>::variable(uppers_f64[0], 0);
+        hi_d2[1] = Dual2::<3>::variable(uppers_f64[1], 1);
+        let mut corr_d2 = DMatrix::from_fn(d, d, |i, j| {
+            if i == j {
+                Dual2::<3>::one()
+            } else {
+                Dual2::<3>::zero()
+            }
+        });
+        let rho01 = Dual2::<3>::variable(0.0, 2);
+        corr_d2[(0, 1)] = rho01;
+        corr_d2[(1, 0)] = rho01;
+        lo_d2[0] = Dual2::<3>::from_value(f64::NEG_INFINITY);
+        let jet = mvn_rectangle_cdf(&lo_d2, &hi_d2, &corr_d2, &cfg).unwrap();
+
+        let rest_0: f64 = (1..d).map(|k| norm_cdf(uppers_f64[k])).product();
+        let rest_1: f64 = (0..d)
+            .filter(|&k| k != 1)
+            .map(|k| norm_cdf(uppers_f64[k]))
+            .product();
+        let rest_01: f64 = (2..d).map(|k| norm_cdf(uppers_f64[k])).product();
+
+        let exact_db0 = norm_pdf(uppers_f64[0]) * rest_0;
+        let exact_db1 = norm_pdf(uppers_f64[1]) * rest_1;
+        let exact_drho01 = norm_pdf(uppers_f64[0]) * norm_pdf(uppers_f64[1]) * rest_01;
+        let exact_d2_b0b0 = -uppers_f64[0] * exact_db0;
+        let exact_d2_b0b1 = exact_drho01;
+
+        assert!((jet.val - exact_p).abs() < 1e-12);
+        assert!(
+            (jet.d1[0] - exact_db0).abs() < 1e-12,
+            "d={d} db0: got {} vs {exact_db0}",
+            jet.d1[0]
+        );
+        assert!(
+            (jet.d1[1] - exact_db1).abs() < 1e-12,
+            "d={d} db1: got {} vs {exact_db1}",
+            jet.d1[1]
+        );
+        assert!(
+            (jet.d1[2] - exact_drho01).abs() < 1e-3,
+            "d={d} Plackett drho01 at rho=0: got {} vs {exact_drho01}",
+            jet.d1[2]
+        );
+        assert!(
+            (jet.d2[0][0] - exact_d2_b0b0).abs() < 1e-11,
+            "d={d} d2/db0^2: got {} vs {exact_d2_b0b0}",
+            jet.d2[0][0]
+        );
+        assert!(
+            (jet.d2[0][1] - exact_d2_b0b1).abs() < 1e-11,
+            "d={d} d2/db0db1: got {} vs {exact_d2_b0b1}",
+            jet.d2[0][1]
+        );
+    }
+
+    // 2. Equicorrelated MVN (d = 3, 4, 5): probability vs exact 1D Gaussian factor quadrature.
+    let rho = 0.45_f64;
+    for d in [3_usize, 4, 5] {
+        let uppers: Vec<f64> = (0..d).map(|i| 0.2 + 0.25 * (i as f64)).collect();
+        let lowers = vec![f64::NEG_INFINITY; d];
+        let corr = DMatrix::from_fn(d, d, |i, j| if i == j { 1.0 } else { rho });
+        let p = mvn_rectangle_cdf(&lowers, &uppers, &corr, &cfg).unwrap();
+
+        let s_rho = rho.sqrt();
+        let s_comp = (1.0 - rho).sqrt();
+        let exact_1d = tanh_sinh_integrate(
+            |z| {
+                let prod: f64 = uppers
+                    .iter()
+                    .map(|&b| norm_cdf((b - s_rho * z) / s_comp))
+                    .product();
+                norm_pdf(z) * prod
+            },
+            -10.0,
+            10.0,
+            1e-12,
+            9,
+        )
+        .unwrap();
+        assert!(
+            (p - exact_1d).abs() < 5e-4,
+            "d={d} equicorrelated MVN: got {p:.6}, exact {exact_1d:.6}"
+        );
+    }
+
+    // 3. Correlated 3D MVN exact analytical gradients wrt all upper bounds b_i and correlations rho_ij
+    //    verified across Dual, Dual2, and ArenaTape!
+    let b = [0.6_f64, -0.2, 0.9];
+    let r01 = 0.5_f64;
+    let r02 = 0.3_f64;
+    let r12 = -0.25_f64;
+    let r_mat = [[1.0, r01, r02], [r01, 1.0, r12], [r02, r12, 1.0]];
+
+    // Exact dPhi_3 / db_i = phi(b_i) * Phi_2(b_{-i | i}; R_{-i | i}).
+    let mut exact_db = [0.0_f64; 3];
+    for i in 0..3 {
+        let others: Vec<usize> = (0..3).filter(|&k| k != i).collect();
+        let (j, k) = (others[0], others[1]);
+        let sj = (1.0 - r_mat[j][i] * r_mat[j][i]).sqrt();
+        let sk = (1.0 - r_mat[k][i] * r_mat[k][i]).sqrt();
+        let bj_cond = (b[j] - r_mat[j][i] * b[i]) / sj;
+        let bk_cond = (b[k] - r_mat[k][i] * b[i]) / sk;
+        let rho_jk_cond = (r_mat[j][k] - r_mat[j][i] * r_mat[k][i]) / (sj * sk);
+        exact_db[i] = norm_pdf(b[i]) * bivariate_normal_cdf(bj_cond, bk_cond, rho_jk_cond);
+    }
+
+    // Exact Plackett dPhi_3 / drho_{ij} = phi_2(b_i, b_j; rho_{ij}) * Phi(b_{k | i, j}).
+    let plackett_3d = |i: usize, j: usize, k: usize| -> f64 {
+        let rij = r_mat[i][j];
+        let rik = r_mat[i][k];
+        let rjk = r_mat[j][k];
+        let denom = 1.0 - rij * rij;
+        let mu_k = ((rik - rij * rjk) * b[i] + (rjk - rij * rik) * b[j]) / denom;
+        let var_k = 1.0 - (rik * rik + rjk * rjk - 2.0 * rij * rik * rjk) / denom;
+        bivariate_normal_pdf(b[i], b[j], rij) * norm_cdf((b[k] - mu_k) / var_k.sqrt())
+    };
+    let exact_drho = [
+        plackett_3d(0, 1, 2),
+        plackett_3d(0, 2, 1),
+        plackett_3d(1, 2, 0),
+    ];
+
+    // Dual<6> evaluation.
+    let lo_d = [Dual::<6>::from_value(f64::NEG_INFINITY); 3];
+    let hi_d = [
+        Dual::<6>::variable(b[0], 0),
+        Dual::<6>::variable(b[1], 1),
+        Dual::<6>::variable(b[2], 2),
+    ];
+    let d_r01 = Dual::<6>::variable(r01, 3);
+    let d_r02 = Dual::<6>::variable(r02, 4);
+    let d_r12 = Dual::<6>::variable(r12, 5);
+    let corr_d = DMatrix::from_row_slice(
+        3,
+        3,
+        &[
+            Dual::<6>::one(),
+            d_r01,
+            d_r02,
+            d_r01,
+            Dual::<6>::one(),
+            d_r12,
+            d_r02,
+            d_r12,
+            Dual::<6>::one(),
+        ],
+    );
+    let res_d = mvn_rectangle_cdf(&lo_d, &hi_d, &corr_d, &cfg).unwrap();
+
+    // Dual2<6> evaluation.
+    let lo_d2 = [Dual2::<6>::from_value(f64::NEG_INFINITY); 3];
+    let hi_d2 = [
+        Dual2::<6>::variable(b[0], 0),
+        Dual2::<6>::variable(b[1], 1),
+        Dual2::<6>::variable(b[2], 2),
+    ];
+    let d2_r01 = Dual2::<6>::variable(r01, 3);
+    let d2_r02 = Dual2::<6>::variable(r02, 4);
+    let d2_r12 = Dual2::<6>::variable(r12, 5);
+    let corr_d2 = DMatrix::from_row_slice(
+        3,
+        3,
+        &[
+            Dual2::<6>::one(),
+            d2_r01,
+            d2_r02,
+            d2_r01,
+            Dual2::<6>::one(),
+            d2_r12,
+            d2_r02,
+            d2_r12,
+            Dual2::<6>::one(),
+        ],
+    );
+    let res_d2 = mvn_rectangle_cdf(&lo_d2, &hi_d2, &corr_d2, &cfg).unwrap();
+
+    // ArenaTape (TapeVar) evaluation.
+    let (tv_val, tv_grad) =
+        TapeScope::value_and_gradient(&[b[0], b[1], b[2], r01, r02, r12], |v| {
+            let lo_tv = [TapeVar::from_f64(f64::NEG_INFINITY); 3];
+            let hi_tv = [v[0], v[1], v[2]];
+            let corr_tv = DMatrix::from_row_slice(
+                3,
+                3,
+                &[
+                    TapeVar::one(),
+                    v[3],
+                    v[4],
+                    v[3],
+                    TapeVar::one(),
+                    v[5],
+                    v[4],
+                    v[5],
+                    TapeVar::one(),
+                ],
+            );
+            mvn_rectangle_cdf(&lo_tv, &hi_tv, &corr_tv, &cfg).unwrap()
+        });
+
+    assert!((res_d.val - tv_val).abs() < 1e-14);
+    assert!((res_d2.val - tv_val).abs() < 1e-14);
+    for i in 0..3 {
+        assert!(
+            (res_d.d[i] - exact_db[i]).abs() < 1e-3,
+            "3D MVN Dual db[{i}]: got {} vs exact {}",
+            res_d.d[i],
+            exact_db[i]
+        );
+        assert!((res_d.d[i] - res_d2.d1[i]).abs() < 1e-13);
+        assert!((res_d.d[i] - tv_grad[i]).abs() < 1e-13);
+    }
+    for k in 0..3 {
+        assert!(
+            (res_d.d[3 + k] - exact_drho[k]).abs() < 1e-3,
+            "3D MVN Dual drho[{k}]: got {} vs exact {}",
+            res_d.d[3 + k],
+            exact_drho[k]
+        );
+        assert!((res_d.d[3 + k] - res_d2.d1[3 + k]).abs() < 1e-13);
+        assert!((res_d.d[3 + k] - tv_grad[3 + k]).abs() < 1e-13);
+    }
+
+    // 4. Student-t (d = 3, 4, 5): exact 3D Schläfli orthant formula & correlation derivatives
+    //    (exact for all elliptical laws, independent of nu) + Dual/Dual2/ArenaTape parity.
+    let nu = 5.0_f64;
+    let exact_orthant =
+        0.125 + (r01.asin() + r02.asin() + r12.asin()) / (4.0 * std::f64::consts::PI);
+    let exact_orthant_drho = [
+        1.0 / (4.0 * std::f64::consts::PI * (1.0 - r01 * r01).sqrt()),
+        1.0 / (4.0 * std::f64::consts::PI * (1.0 - r02 * r02).sqrt()),
+        1.0 / (4.0 * std::f64::consts::PI * (1.0 - r12 * r12).sqrt()),
+    ];
+    let zero_hi_d2 = [
+        Dual2::<6>::variable(0.0, 0),
+        Dual2::<6>::variable(0.0, 1),
+        Dual2::<6>::variable(0.0, 2),
+    ];
+    let mvt_orth = mvt_rectangle_cdf(&lo_d2, &zero_hi_d2, &corr_d2, nu, &cfg).unwrap();
+    assert!(
+        (mvt_orth.val - exact_orthant).abs() < 1.5e-3,
+        "3D MVT orthant: got {} vs exact {exact_orthant}",
+        mvt_orth.val
+    );
+    for k in 0..3 {
+        assert!(
+            (mvt_orth.d1[3 + k] - exact_orthant_drho[k]).abs() < 2e-3,
+            "3D MVT orthant drho[{k}]: got {} vs exact {}",
+            mvt_orth.d1[3 + k],
+            exact_orthant_drho[k]
+        );
+    }
+
+    // Non-zero 3D MVT Dual/Dual2/ArenaTape parity + central FD parity on the same SOV kernel.
+    let mvt_d = mvt_rectangle_cdf(&lo_d, &hi_d, &corr_d, nu, &cfg).unwrap();
+    let mvt_d2 = mvt_rectangle_cdf(&lo_d2, &hi_d2, &corr_d2, nu, &cfg).unwrap();
+    let (mvt_tv_val, mvt_tv_grad) =
+        TapeScope::value_and_gradient(&[b[0], b[1], b[2], r01, r02, r12], |v| {
+            let lo_tv = [TapeVar::from_f64(f64::NEG_INFINITY); 3];
+            let hi_tv = [v[0], v[1], v[2]];
+            let corr_tv = DMatrix::from_row_slice(
+                3,
+                3,
+                &[
+                    TapeVar::one(),
+                    v[3],
+                    v[4],
+                    v[3],
+                    TapeVar::one(),
+                    v[5],
+                    v[4],
+                    v[5],
+                    TapeVar::one(),
+                ],
+            );
+            mvt_rectangle_cdf(&lo_tv, &hi_tv, &corr_tv, nu, &cfg).unwrap()
+        });
+    assert!((mvt_d.val - mvt_tv_val).abs() < 1e-14);
+    assert!((mvt_d2.val - mvt_tv_val).abs() < 1e-14);
+    let eps = 1e-6;
+    let params = [b[0], b[1], b[2], r01, r02, r12];
+    let eval_mvt_f64 = |p: &[f64; 6]| -> f64 {
+        let lo = [f64::NEG_INFINITY; 3];
+        let hi = [p[0], p[1], p[2]];
+        let c = DMatrix::from_row_slice(3, 3, &[1.0, p[3], p[4], p[3], 1.0, p[5], p[4], p[5], 1.0]);
+        mvt_rectangle_cdf(&lo, &hi, &c, nu, &cfg).unwrap()
+    };
+    for i in 0..6 {
+        let mut p_plus = params;
+        let mut p_minus = params;
+        p_plus[i] += eps;
+        p_minus[i] -= eps;
+        let fd = (eval_mvt_f64(&p_plus) - eval_mvt_f64(&p_minus)) / (2.0 * eps);
+        assert!(
+            (mvt_d.d[i] - fd).abs() < 1e-7,
+            "3D MVT Dual vs FD [{i}]: {} vs {fd}",
+            mvt_d.d[i]
+        );
+        assert!((mvt_d.d[i] - mvt_d2.d1[i]).abs() < 1e-13);
+        assert!((mvt_d.d[i] - mvt_tv_grad[i]).abs() < 1e-13);
+        let fd2 = (eval_mvt_f64(&p_plus) - 2.0 * mvt_d.val + eval_mvt_f64(&p_minus)) / (eps * eps);
+        assert!(
+            (mvt_d2.d2[i][i] - fd2).abs() < 5e-4,
+            "3D MVT Dual2 d2[{i},{i}] vs FD: {} vs {fd2}",
+            mvt_d2.d2[i][i]
+        );
+    }
+
+    // 4D and 5D Student-t large-nu limit matches MVN.
+    for d in [4_usize, 5] {
+        let lo = vec![f64::NEG_INFINITY; d];
+        let hi: Vec<f64> = (0..d).map(|i| 0.3 + 0.2 * (i as f64)).collect();
+        let corr = DMatrix::from_fn(d, d, |i, j| if i == j { 1.0 } else { 0.35 });
+        let p_mvn = mvn_rectangle_cdf(&lo, &hi, &corr, &cfg).unwrap();
+        let p_mvt_inf = mvt_rectangle_cdf(&lo, &hi, &corr, 1e6, &cfg).unwrap();
+        assert!(
+            (p_mvn - p_mvt_inf).abs() < 1e-3,
+            "d={d} MVT(nu=1e6) vs MVN: {p_mvt_inf} vs {p_mvn}"
+        );
+    }
+
+    // Two-sided strictly positive rectangle (exercises upper-tail complement branch a_k > 0)
+    // verified against central FD for Dual, Dual2, and ArenaTape.
+    {
+        let lo_pos = [0.5_f64, 0.4, 0.3];
+        let hi_pos = [1.8_f64, 1.6, 1.5];
+        let lo_d = [
+            Dual::<4>::variable(lo_pos[0], 0),
+            Dual::<4>::from_value(lo_pos[1]),
+            Dual::<4>::from_value(lo_pos[2]),
+        ];
+        let hi_d = [
+            Dual::<4>::variable(hi_pos[0], 1),
+            Dual::<4>::variable(hi_pos[1], 2),
+            Dual::<4>::from_value(hi_pos[2]),
+        ];
+        let dr = Dual::<4>::variable(0.35, 3);
+        let c_d = DMatrix::from_row_slice(
+            3,
+            3,
+            &[
+                Dual::<4>::one(),
+                dr,
+                Dual::<4>::from_value(0.2),
+                dr,
+                Dual::<4>::one(),
+                Dual::<4>::from_value(0.1),
+                Dual::<4>::from_value(0.2),
+                Dual::<4>::from_value(0.1),
+                Dual::<4>::one(),
+            ],
+        );
+        let pos_mvn = mvn_rectangle_cdf(&lo_d, &hi_d, &c_d, &cfg).unwrap();
+        let (tv_val, tv_grad) =
+            TapeScope::value_and_gradient(&[lo_pos[0], hi_pos[0], hi_pos[1], 0.35], |v| {
+                let lo_t = [
+                    v[0],
+                    TapeVar::from_f64(lo_pos[1]),
+                    TapeVar::from_f64(lo_pos[2]),
+                ];
+                let hi_t = [v[1], v[2], TapeVar::from_f64(hi_pos[2])];
+                let c_t = DMatrix::from_row_slice(
+                    3,
+                    3,
+                    &[
+                        TapeVar::one(),
+                        v[3],
+                        TapeVar::from_f64(0.2),
+                        v[3],
+                        TapeVar::one(),
+                        TapeVar::from_f64(0.1),
+                        TapeVar::from_f64(0.2),
+                        TapeVar::from_f64(0.1),
+                        TapeVar::one(),
+                    ],
+                );
+                mvn_rectangle_cdf(&lo_t, &hi_t, &c_t, &cfg).unwrap()
+            });
+        assert!((pos_mvn.val - tv_val).abs() < 1e-14);
+        let p0 = [lo_pos[0], hi_pos[0], hi_pos[1], 0.35];
+        let eval_pos = |p: &[f64; 4]| -> f64 {
+            let lo = [p[0], lo_pos[1], lo_pos[2]];
+            let hi = [p[1], p[2], hi_pos[2]];
+            let c = DMatrix::from_row_slice(3, 3, &[1.0, p[3], 0.2, p[3], 1.0, 0.1, 0.2, 0.1, 1.0]);
+            mvn_rectangle_cdf(&lo, &hi, &c, &cfg).unwrap()
+        };
+        for i in 0..4 {
+            let mut pp = p0;
+            let mut pm = p0;
+            pp[i] += 1e-6;
+            pm[i] -= 1e-6;
+            let fd = (eval_pos(&pp) - eval_pos(&pm)) / 2e-6;
+            assert!((pos_mvn.d[i] - fd).abs() < 1e-7);
+            assert!((pos_mvn.d[i] - tv_grad[i]).abs() < 1e-13);
+        }
+    }
+
+    // 5. Zero tape growth on Err for d >= 3 (non-SPD Cholesky failure, bad bounds, bad nu).
+    let _guard = TapeScope::guard();
+    let tv_a = TapeScope::with_active(|t| t.input(-0.5));
+    let tv_b = TapeScope::with_active(|t| t.input(0.5));
+    let tv_r = TapeScope::with_active(|t| t.input(0.9));
+    let tv_r_neg = TapeScope::with_active(|t| t.input(-0.9));
+    // Pairwise |rho| < 1 passes entry checks, but 3x3 matrix is indefinite (fails Cholesky!).
+    let non_spd_3 = DMatrix::from_row_slice(
+        3,
+        3,
+        &[
+            TapeVar::one(),
+            tv_r,
+            tv_r,
+            tv_r,
+            TapeVar::one(),
+            tv_r_neg,
+            tv_r,
+            tv_r_neg,
+            TapeVar::one(),
+        ],
+    );
+    let snap = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        mvn_rectangle_cdf(&[tv_a, tv_a, tv_a], &[tv_b, tv_b, tv_b], &non_spd_3, &cfg),
+        Err(MvnExpmAaaError::NonSpdCorrelation)
+    );
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        snap,
+        "mvn_rectangle_cdf must roll back tape on Cholesky Err"
+    );
+    assert_eq!(
+        mvt_rectangle_cdf(
+            &[tv_a, tv_a, tv_a],
+            &[tv_b, tv_b, tv_b],
+            &non_spd_3,
+            4.0,
+            &cfg
+        ),
+        Err(MvnExpmAaaError::NonSpdCorrelation)
+    );
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        snap,
+        "mvt_rectangle_cdf must roll back tape on Cholesky Err"
+    );
+    let eye3_tv = DMatrix::from_fn(3, 3, |i, j| {
+        if i == j {
+            TapeVar::one()
+        } else {
+            TapeVar::zero()
+        }
+    });
+    assert_eq!(
+        mvn_rectangle_cdf(&[tv_b, tv_a, tv_a], &[tv_a, tv_b, tv_b], &eye3_tv, &cfg),
+        Err(MvnExpmAaaError::InvalidBounds)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+    assert_eq!(
+        mvt_rectangle_cdf(
+            &[tv_a, tv_a, tv_a],
+            &[tv_b, tv_b, tv_b],
+            &eye3_tv,
+            -2.0,
+            &cfg
+        ),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+}
+
+#[test]
+fn aaa_no_runge_fallback_subnormal_weight_nan_prop_and_mvt_small_nu_frechet() {
+    use ql_ad::Dual;
+    use ql_math::{AaaRationalApproximant, MvnQmcConfig, mvt_rectangle_cdf, student_t_cdf};
+
+    // 1. Large-grid non-smooth |x|: AaaRationalApproximant::new must keep the best
+    // AAA rational fit instead of falling back to a degree-(n-1) Lagrange polynomial.
+    let n = 25;
+    let z: Vec<f64> = (0..n)
+        .map(|i| -1.0 + 2.0 * (i as f64) / ((n - 1) as f64))
+        .collect();
+    let f: Vec<f64> = z.iter().map(|x| x.abs()).collect();
+    let approx = AaaRationalApproximant::new(&z, &f).expect("AAA new on |x|");
+    let dense_err = (0..=400)
+        .map(|i| {
+            let x = -1.0 + 2.0 * (i as f64) / 400.0;
+            (approx.evaluate(x) - x.abs()).abs()
+        })
+        .fold(0.0_f64, f64::max);
+    assert!(
+        dense_err < 0.02,
+        "AAA new on |x| must not trigger Runge blow-up: dense_err={dense_err}"
+    );
+
+    // 2. Subnormal support weight must not overflow w_j / w_k to 0 * inf = NaN at z_k.
+    let subnormal = AaaRationalApproximant::try_new(
+        vec![0.0, 1.0, 2.0],
+        vec![1.5, 2.5, 3.5],
+        vec![1e-310, 1.0, -1.0],
+    )
+    .expect("subnormal weight AAA");
+    let at_support = subnormal.evaluate(0.0_f64);
+    assert!(at_support.is_finite());
+    assert!((at_support - 1.5).abs() < 1e-14);
+
+    // 3. Single-support constant approximant must propagate NaN in primal and AD lanes.
+    let constant = AaaRationalApproximant::new(&[0.0, 1.0, 2.0], &[3.0, 3.0, 3.0]).unwrap();
+    assert!(constant.evaluate(f64::NAN).is_nan());
+    let nan_lane = constant.evaluate(Dual {
+        val: 0.5,
+        d: [f64::NAN],
+    });
+    assert!(nan_lane.d[0].is_nan());
+
+    // 4. Small-nu MVT radial scale underflow (chi2 == 0.0) must respect 1D Frechet upper bound.
+    let nu = 0.002;
+    let bound = 1e12;
+    let p1 = student_t_cdf(bound, nu).unwrap() - student_t_cdf(-bound, nu).unwrap();
+    let eye3 = DMatrix::identity(3, 3);
+    let cfg = MvnQmcConfig {
+        samples: 4096,
+        max_samples: 4096,
+        seed: 7,
+        ..MvnQmcConfig::default()
+    };
+    let p3 = mvt_rectangle_cdf(&[-bound; 3], &[bound; 3], &eye3, nu, &cfg).unwrap();
+    assert!(
+        p3 <= p1 + 5e-3,
+        "small-nu MVT must satisfy Frechet bound P3 <= P1: P3={p3}, P1={p1}"
+    );
+}
+
+#[test]
+fn aaa_overflow_svd_guard_wide_clustered_weight_scaling_and_mvt_1d_upper_tail() {
+    use ql_ad::{Dual, Dual2, Real};
+    use ql_math::{AaaRationalApproximant, MvnExpmAaaError, MvnQmcConfig};
+
+    // (a) Overflowing divided differences must break cleanly without hanging in SVD,
+    // and huge f values (~1e308) must not overflow f_mean.
+    let z_div_ovf = [0.0, 1e-200, 1.0, 2.0, 3.0, 4.0];
+    let f_div_ovf = [0.0, 1e150, 0.0, 0.0, 0.0, 0.0];
+    let fit_deg3 = AaaRationalApproximant::fit(&z_div_ovf, &f_div_ovf, 1e-12, 3)
+        .expect("overflowing Loewner entries must fall back cleanly without hanging");
+    assert!(fit_deg3.eval_f64(1.0).is_finite());
+    let fit_full = AaaRationalApproximant::fit(&z_div_ovf, &f_div_ovf, 1e-12, 5)
+        .expect("small-grid overflowing Loewner must return cleanly");
+    assert!(fit_full.eval_f64(1e-200).is_finite());
+    // Force index 0 into `rem` while index 1 is in `support_idx`, directly producing
+    // (f[0] - f[1]) / (z[0] - z[1]) = +inf in the Loewner matrix.
+    let f_loewner_inf = [0.0, 1e150, -1e150, 0.0, 0.0, 0.0];
+    let fit_inf = AaaRationalApproximant::fit(&z_div_ovf, &f_loewner_inf, 1e-12, 3)
+        .expect("infinite Loewner entry must break cleanly to best without SVD hang");
+    assert!(fit_inf.eval_f64(1.0).is_finite());
+
+    let mut z_big_ovf = vec![0.0, 1e-200];
+    z_big_ovf.extend((1..=14).map(|k| k as f64));
+    let mut f_big_ovf = vec![0.0; z_big_ovf.len()];
+    f_big_ovf[1] = 1e150;
+    f_big_ovf[2] = -1e150;
+    let fit_big = AaaRationalApproximant::fit(&z_big_ovf, &f_big_ovf, 1e-12, 10)
+        .expect("n > 12 overflowing Loewner must fall back to best cleanly");
+    assert!(fit_big.eval_f64(2.0).is_finite());
+
+    let f_huge = [1e308, 1e308, 1e308, 1.5e308];
+    let z_huge = [-1.0, 0.0, 1.0, 2.0];
+    let fit_huge = AaaRationalApproximant::fit(&z_huge, &f_huge, 1e-12, 3)
+        .expect("huge f values must not overflow f_mean");
+    assert!(fit_huge.weights.iter().all(|w| w.is_finite()));
+    assert!(((fit_huge.eval_f64(2.0) - 1.5e308) / 1.5e308).abs() < 1e-12);
+
+    // (b) Wide [-1e308, 0.0, 1e308] grid (half-difference Lagrange weights) and
+    // clustered n = 10 grid (never discard superior AAA best when Lagrange drops nodes).
+    let z_wide = [-1e308, 0.0, 1e308];
+    let f_wide_even = [1.0, 0.0, 1.0];
+    let aaa_wide_even = AaaRationalApproximant::new(&z_wide, &f_wide_even)
+        .expect("wide [-1e308, 0, 1e308] even grid");
+    assert!(
+        aaa_wide_even
+            .weights
+            .iter()
+            .all(|w| w.is_finite() && *w != 0.0)
+    );
+    for (&zi, &fi) in z_wide.iter().zip(&f_wide_even) {
+        assert!((aaa_wide_even.eval_f64(zi) - fi).abs() < 1e-12);
+    }
+    let wide_dual = aaa_wide_even.evaluate(Dual::<1>::variable(0.0, 0));
+    assert!(wide_dual.all_lanes_finite() && wide_dual.val.abs() < 1e-12);
+
+    let f_wide_lin = [-1e308, 0.0, 1e308];
+    let aaa_wide_lin = AaaRationalApproximant::new(&z_wide, &f_wide_lin)
+        .expect("wide [-1e308, 0, 1e308] linear grid");
+    for (&zi, &fi) in z_wide.iter().zip(&f_wide_lin) {
+        assert_eq!(aaa_wide_lin.eval_f64(zi), fi);
+    }
+    let wide_lin_d = aaa_wide_lin.evaluate(Dual::<1>::variable(1e308, 0));
+    assert!(wide_lin_d.all_lanes_finite());
+    assert_eq!(wide_lin_d.val, 1e308);
+    assert!((wide_lin_d.d[0] - 1.0).abs() < 1e-12);
+
+    // Clustered n = 10 grid: 5 nodes spaced by 1e-100 near 0 and 5 nodes on [0.2, 1.0].
+    // Full Lagrange underflows weights at the 5 far nodes to 0.0 (exp(-921) = 0),
+    // extrapolating the cluster tangent 11*x to err > 10.5 at x = 1.0; fit() must retain
+    // AAA's superior `best`.
+    let z_clust = [0.0, 1e-100, 2e-100, 3e-100, 4e-100, 0.2, 0.4, 0.6, 0.8, 1.0];
+    let f_clust: Vec<f64> = z_clust.iter().map(|&x| (10.0 * x).sin() + x).collect();
+    let aaa_clust = AaaRationalApproximant::new(&z_clust, &f_clust)
+        .expect("clustered n=10 grid must retain superior AAA fit");
+    let max_clust_err = z_clust
+        .iter()
+        .zip(&f_clust)
+        .map(|(&zi, &fi)| (aaa_clust.eval_f64(zi) - fi).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_clust_err < 1.0,
+        "clustered n=10 fit discarded superior AAA best: max_err={max_clust_err}"
+    );
+    assert!((aaa_clust.eval_f64(1.0) - f_clust[9]).abs() < 1.0);
+
+    // (c) Exact power-of-two weight normalization in try_new and struct-literal evaluate:
+    // r(x) = (1/x + 3/(x-1)) / (1/x + 1/(x-1)) = (4x - 1) / (2x - 1), r'(x) = -2 / (2x - 1)^2.
+    for scale in [1e305_f64, 1e-310_f64, f64::from_bits(1)] {
+        let from_try_new =
+            AaaRationalApproximant::try_new(vec![0.0, 1.0], vec![1.0, 3.0], vec![scale, scale])
+                .expect("try_new must rescale extreme weights");
+        let max_w = from_try_new
+            .weights
+            .iter()
+            .map(|w| w.abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            (0.5..1.0).contains(&max_w),
+            "normalized max |w| = {max_w} not in [0.5, 1.0) for scale={scale:e}"
+        );
+        let from_literal = AaaRationalApproximant {
+            support_z: vec![0.0, 1.0],
+            support_f: vec![1.0, 3.0],
+            weights: vec![scale, scale],
+        };
+        for &approx in &[&from_try_new, &from_literal] {
+            for &x in &[0.0_f64, 0.25, 2.0] {
+                let exact_v = (4.0 * x - 1.0) / (2.0 * x - 1.0);
+                let exact_d = -2.0 / ((2.0 * x - 1.0) * (2.0 * x - 1.0));
+                let v = approx.eval_f64(x);
+                assert!(
+                    (v - exact_v).abs() < 1e-13,
+                    "scale={scale:e} x={x}: got {v}, expected {exact_v}"
+                );
+                let d = approx.evaluate(Dual::<1>::variable(x, 0));
+                assert!(
+                    d.all_lanes_finite(),
+                    "non-finite Dual for scale={scale:e} x={x}"
+                );
+                assert!(
+                    (d.val - exact_v).abs() < 1e-13 && (d.d[0] - exact_d).abs() < 1e-12,
+                    "scale={scale:e} x={x}: Dual=({}, {}), expected=({exact_v}, {exact_d})",
+                    d.val,
+                    d.d[0]
+                );
+            }
+        }
+    }
+
+    // (d) mvt_rectangle_cdf d == 1 upper-tail symmetry flip eliminates 1 - 1 = 0 cancellation.
+    let eye1 = DMatrix::from_element(1, 1, 1.0);
+    let eye1_d = DMatrix::from_element(1, 1, Dual::<1>::from_value(1.0));
+    let cfg = MvnQmcConfig::default();
+    for nu in [1.0_f64, 5.0, 10.0] {
+        let p = mvt_rectangle_cdf(&[1e5], &[f64::INFINITY], &eye1, nu, &cfg).unwrap();
+        let expected = student_t_cdf(-1e5_f64, nu).unwrap();
+        assert!(
+            p > 0.0 && ((p - expected) / expected).abs() < 1e-14,
+            "1D MVT upper tail nu={nu}: got {p:e}, expected {expected:e}"
+        );
+        let p_dual = mvt_rectangle_cdf(
+            &[Dual::<1>::variable(1e5, 0)],
+            &[Dual::<1>::from_value(f64::INFINITY)],
+            &eye1_d,
+            nu,
+            &cfg,
+        )
+        .unwrap();
+        let expected_d = student_t_cdf(-Dual::<1>::variable(1e5, 0), nu).unwrap();
+        assert!(p_dual.all_lanes_finite());
+        assert!(((p_dual.val - expected) / expected).abs() < 1e-14);
+        assert!(
+            p_dual.d[0] < 0.0 && ((p_dual.d[0] - expected_d.d[0]) / expected_d.d[0]).abs() < 1e-14,
+            "1D MVT upper tail derivative nu={nu}: got {:e}, expected {:e}",
+            p_dual.d[0],
+            expected_d.d[0]
+        );
+    }
+    let p_interval = mvt_rectangle_cdf(&[1e5], &[2e5], &eye1, 5.0, &cfg).unwrap();
+    let expected_interval =
+        student_t_cdf(-1e5_f64, 5.0).unwrap() - student_t_cdf(-2e5_f64, 5.0).unwrap();
+    assert!(
+        p_interval > 0.0 && ((p_interval - expected_interval) / expected_interval).abs() < 1e-14
+    );
+
+    // Infinite bounds with finite zero derivative lanes stay valid, while non-finite
+    // derivative lanes on infinite bounds are rejected.
+    let valid_inf = mvn_rectangle_cdf(
+        &[Dual::<1>::from_value(f64::NEG_INFINITY)],
+        &[Dual::<1>::variable(0.5, 0)],
+        &eye1_d,
+        &cfg,
+    )
+    .unwrap();
+    assert!((valid_inf.val - norm_cdf(0.5_f64)).abs() < 1e-14);
+    let bad_neg_inf = Dual {
+        val: f64::NEG_INFINITY,
+        d: [f64::NAN],
+    };
+    let bad_pos_inf = Dual {
+        val: f64::INFINITY,
+        d: [f64::INFINITY],
+    };
+    assert_eq!(
+        mvn_rectangle_cdf(&[bad_neg_inf], &[Dual::<1>::from_value(0.5)], &eye1_d, &cfg),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+    assert_eq!(
+        mvt_rectangle_cdf(
+            &[Dual::<1>::from_value(-0.5)],
+            &[bad_pos_inf],
+            &eye1_d,
+            5.0,
+            &cfg
+        ),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+    let eye1_d2 = DMatrix::from_element(1, 1, Dual2::<1>::from_value(1.0));
+    let bad_d2_inf = Dual2 {
+        val: f64::NEG_INFINITY,
+        d1: [0.0],
+        d2: [[f64::NAN]],
+    };
+    assert_eq!(
+        mvn_rectangle_cdf(
+            &[bad_d2_inf],
+            &[Dual2::<1>::from_value(0.5)],
+            &eye1_d2,
+            &cfg
+        ),
+        Err(MvnExpmAaaError::NonFiniteInput)
+    );
+}

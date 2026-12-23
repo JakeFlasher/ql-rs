@@ -11,7 +11,9 @@ pub(crate) use crate::cam_amc_cube::time_tol;
 use crate::cam_amc_cube::{
     BermudanSettlement, CamAmcBasisKind, CamAmcBermudanSwaption, CamAmcCubeError,
     CamConstNotionalXccyFixedFloat, CamFxForward, CamPathGenerator, CamVanillaSwap, XccyLegKind,
-    nearest_time_index, scramble_seed_u32, validate_bermudan_schedule, validate_schedule,
+    dense_cholesky_factor, dense_cholesky_solve_f64_lower, eval_poly_1d, fx_spot_for_ccy,
+    generate_multi_indices, nearest_time_index, scramble_seed_u32, validate_bermudan_schedule,
+    validate_schedule,
 };
 use crate::cg_xva_checkpoint::{
     CgXvaCheckpointedSensitivityReport, CgXvaParPullback,
@@ -728,15 +730,6 @@ fn pregenerate_normal_draws(
 // ---------------------------------------------------------------------------
 // Analytical Trade Pricing on CAM States under Q^{N_0}
 // ---------------------------------------------------------------------------
-
-#[inline]
-fn fx_spot_for_ccy<T: Real>(cam: &CrossAssetModel<T>, state: &[T], ccy_idx: usize) -> T {
-    if ccy_idx == 0 {
-        T::one()
-    } else {
-        state[cam.fx_state_idx(ccy_idx - 1)].exp()
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 fn eval_floating_leg_unit_pv<T: Real>(
@@ -1459,104 +1452,6 @@ fn bermudan_feature_indices<T: Real>(cam: &CrossAssetModel<T>, ccy_idx: usize) -
     }
 }
 
-fn generate_multi_indices(dim: usize, max_degree: usize, active: &[bool]) -> Vec<Vec<usize>> {
-    fn rec(c: usize, rem: usize, active: &[bool], cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
-        if c == active.len() {
-            out.push(cur.clone());
-            return;
-        }
-        let lim = if active[c] { rem } else { 0 };
-        for d in 0..=lim {
-            cur[c] = d;
-            rec(c + 1, rem - d, active, cur, out);
-        }
-        cur[c] = 0;
-    }
-    let (mut cur, mut out) = (vec![0usize; dim], Vec::new());
-    rec(0, max_degree, active, &mut cur, &mut out);
-    out
-}
-
-fn eval_poly_1d_f64(z: f64, max_deg: usize, kind: CamAmcBasisKind, out: &mut [f64]) {
-    out[0] = 1.0;
-    if max_deg == 0 {
-        return;
-    }
-    match kind {
-        CamAmcBasisKind::Monomial => {
-            let mut pow = 1.0;
-            for slot in out.iter_mut().take(max_deg + 1).skip(1) {
-                pow *= z;
-                *slot = pow;
-            }
-        }
-        CamAmcBasisKind::Chebyshev => {
-            let u = 0.5 * z;
-            out[1] = u;
-            let (mut p2, mut p1, two_u) = (1.0, u, 2.0 * u);
-            for slot in out.iter_mut().take(max_deg + 1).skip(2) {
-                let tn = two_u * p1 - p2;
-                *slot = tn;
-                p2 = p1;
-                p1 = tn;
-            }
-        }
-        CamAmcBasisKind::Hermite => {
-            out[1] = z;
-            let (mut p2, mut p1, mut fact) = (1.0, z, 1.0_f64);
-            for (n, slot) in out.iter_mut().enumerate().take(max_deg + 1).skip(2) {
-                let nf = n as f64;
-                let hn = z * p1 - (nf - 1.0) * p2;
-                fact *= nf;
-                *slot = hn / fact.sqrt();
-                p2 = p1;
-                p1 = hn;
-            }
-        }
-    }
-}
-
-fn cholesky_factor_f64(mat: &[f64], n: usize) -> Option<Vec<f64>> {
-    let mut lower = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = mat[i * n + j];
-            for k in 0..j {
-                sum -= lower[i * n + k] * lower[j * n + k];
-            }
-            if i == j {
-                if !sum.is_finite() || sum <= 1e-18 {
-                    return None;
-                }
-                lower[i * n + i] = sum.sqrt();
-            } else {
-                lower[i * n + j] = sum / lower[j * n + j];
-            }
-        }
-    }
-    Some(lower)
-}
-
-fn cholesky_solve_generic<T: Real>(lower: &[f64], rhs: &[T], n: usize) -> Vec<T> {
-    let mut y = vec![T::zero(); n];
-    for i in 0..n {
-        let mut s = rhs[i];
-        for k in 0..i {
-            s -= T::from_f64(lower[i * n + k]) * y[k];
-        }
-        y[i] = s / T::from_f64(lower[i * n + i]);
-    }
-    let mut x = vec![T::zero(); n];
-    for i in (0..n).rev() {
-        let mut s = y[i];
-        for k in (i + 1)..n {
-            s -= T::from_f64(lower[k * n + i]) * x[k];
-        }
-        x[i] = s / T::from_f64(lower[i * n + i]);
-    }
-    x
-}
-
 /// Symmetric standardized polynomial ridge-projection operator
 /// $\Pi = \frac{1}{P} \Psi (\frac{1}{P} \Psi^\top \Psi + \lambda D)^{-1} \Psi^\top$.
 #[derive(Clone, Debug)]
@@ -1618,7 +1513,7 @@ impl PrimalBasisProjection {
             for (j, &idx) in feat_indices.iter().enumerate() {
                 let sl = &mut poly_1d[j * stride..(j + 1) * stride];
                 if active[j] {
-                    eval_poly_1d_f64(
+                    eval_poly_1d(
                         (states_f64[off + idx] - means[j]) / stds[j],
                         max_degree,
                         kind,
@@ -1653,14 +1548,15 @@ impl PrimalBasisProjection {
         }
 
         let base_ridge = ridge_lambda.max(1e-12);
+        let mut rg = vec![0.0; nb * nb];
         let lower = [1.0, 1e2, 1e4, 1e6]
             .into_iter()
             .find_map(|scale| {
-                let mut rg = gram.clone();
+                rg.copy_from_slice(&gram);
                 for i in 1..nb {
                     rg[i * nb + i] += base_ridge * scale;
                 }
-                cholesky_factor_f64(&rg, nb)
+                dense_cholesky_factor(&rg, nb, 1e-18).ok()
             })
             .ok_or_else(|| {
                 CamAmcCubeError::SingularRegression(
@@ -1687,7 +1583,7 @@ impl PrimalBasisProjection {
         for r in &mut rhs {
             *r *= inv_p;
         }
-        let beta = cholesky_solve_generic(&self.lower, &rhs, self.nb);
+        let beta = dense_cholesky_solve_f64_lower(&self.lower, &rhs, self.nb);
         let mut out = vec![T::zero(); self.n_paths];
         for (p, slot) in out.iter_mut().enumerate().take(self.n_paths) {
             let row = &self.psi[p * self.nb..(p + 1) * self.nb];

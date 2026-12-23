@@ -5,6 +5,18 @@ use ql_math::solve_tridiagonal;
 fn normal_sabr_vol<T: Real>(f: T, k: T, expiry: f64, alpha: T, beta: f64, rho: T, nu: T) -> T {
     ql_vol::sabr::normal_sabr_vol(f, k, T::from_f64(expiry), alpha, T::from_f64(beta), rho, nu)
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EuropeanSwaptionError {
+    #[error("invalid swaption contract specification: {0}")]
+    InvalidContract(&'static str),
+    #[error("invalid swaption volatility or SABR parameter: {0}")]
+    InvalidVolatility(&'static str),
+    #[error("invalid discount or forward curve value: {0}")]
+    InvalidCurve(&'static str),
+    #[error("non-finite swaption valuation or AD derivative lane")]
+    NonFinite,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SwaptionSettlement {
     Physical,
@@ -37,45 +49,8 @@ impl EuropeanSwaption {
         if self.swap_times.len() < 2 {
             return (T::zero(), T::zero(), T::zero());
         }
-        let mut a = T::zero();
-        let mut num = T::zero();
-        for w in self.swap_times.windows(2) {
-            let tau = w[1] - w[0];
-            let ff = (fwd.discount_factor(w[0]) / fwd.discount_factor(w[1]) - T::one()) / tau;
-            let df = ois.discount_factor(w[1]);
-            a += T::from_f64(tau) * df;
-            num += T::from_f64(tau) * ff * df;
-        }
-        assert!(
-            a.all_lanes_finite() && a.val() > 0.0 && num.all_lanes_finite(),
-            "swaption requires finite forwards and a positive annuity"
-        );
-        let s = num / a;
-        assert!(s.all_lanes_finite(), "swaption forward must be finite");
-        let ann = match self.settlement {
-            SwaptionSettlement::Physical => a,
-            SwaptionSettlement::CashParYield => {
-                let mut df = ois.discount_factor(self.swap_times[0]);
-                assert!(
-                    df.all_lanes_finite() && df.val() > 0.0,
-                    "invalid cash discount factor"
-                );
-                let mut x = T::zero();
-                for w in self.swap_times.windows(2) {
-                    let tau = w[1] - w[0];
-                    let denominator = T::one() + s * tau;
-                    assert!(
-                        denominator.all_lanes_finite() && denominator.val() > 0.0,
-                        "cash annuity requires positive finite period denominators"
-                    );
-                    df /= denominator;
-                    x += df * tau;
-                }
-                assert!(x.all_lanes_finite(), "cash annuity must be finite");
-                x
-            }
-        };
-        (s, ann, num)
+        self.forward_annuity_core(ois, fwd)
+            .expect("swaption requires finite forwards and a positive annuity")
     }
     pub fn price_bachelier<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
         &self,
@@ -156,26 +131,7 @@ impl EuropeanSwaption {
             }
             return T::from_f64(self.notional) * a * intrinsic;
         }
-        if s.val() == self.strike && st.val() <= 1e-12 {
-            let delta = s - self.strike;
-            let om = if self.is_payer { 1.0 } else { -1.0 };
-            let inv_sqrt_2pi = (2.0 * std::f64::consts::PI).sqrt().recip();
-            let st2 = st * st;
-            let erf_series = T::one() - st2 / 24.0;
-            let v0 = k * st * inv_sqrt_2pi * erf_series;
-            let d_v = T::from_f64(0.5 * om) + st * (0.5 * inv_sqrt_2pi) * erf_series;
-            let gamma_term = delta
-                * (delta / (k * st))
-                * ((-T::from_f64(0.125) * st2).exp() * (0.5 * inv_sqrt_2pi));
-            return T::from_f64(self.notional) * a * (v0 + delta * d_v + gamma_term);
-        }
-        let d1 = ((f / k).ln() + T::from_f64(0.5) * st * st) / st;
-        let d2 = d1 - st;
-        let om = if self.is_payer { 1.0 } else { -1.0 };
-        T::from_f64(self.notional)
-            * a
-            * (T::from_f64(om)
-                * (f * (T::from_f64(om) * d1).norm_cdf() - k * (T::from_f64(om) * d2).norm_cdf()))
+        self.shifted_black76_from_forward_annuity(s, a, f, k, st)
     }
     pub fn price_sabr_bachelier<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
         &self,
@@ -197,6 +153,276 @@ impl EuropeanSwaption {
             nu,
         );
         self.price_bachelier(ois, fwd, vol)
+    }
+
+    fn forward_annuity_core<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
+        &self,
+        ois: &D,
+        fwd: &F,
+    ) -> Result<(T, T, T), EuropeanSwaptionError> {
+        let mut a = T::zero();
+        let mut num = T::zero();
+        for w in self.swap_times.windows(2) {
+            let tau = w[1] - w[0];
+            let df_f0 = fwd.discount_factor(w[0]);
+            let df_f1 = fwd.discount_factor(w[1]);
+            let df_ois = ois.discount_factor(w[1]);
+            if ![df_f0, df_f1, df_ois].iter().all(Real::all_lanes_finite) {
+                return Err(EuropeanSwaptionError::NonFinite);
+            }
+            if df_f0.val() <= 0.0 || df_f1.val() <= 0.0 || df_ois.val() <= 0.0 {
+                return Err(EuropeanSwaptionError::InvalidCurve(
+                    "discount and forward curve discount factors must be positive",
+                ));
+            }
+            let ff = (df_f0 / df_f1 - T::one()) / tau;
+            a += T::from_f64(tau) * df_ois;
+            num += T::from_f64(tau) * ff * df_ois;
+        }
+        if !a.all_lanes_finite() || !num.all_lanes_finite() {
+            return Err(EuropeanSwaptionError::NonFinite);
+        }
+        if a.val() <= 0.0 {
+            return Err(EuropeanSwaptionError::InvalidCurve(
+                "swaption annuity must be positive",
+            ));
+        }
+        let s = num / a;
+        if !s.all_lanes_finite() {
+            return Err(EuropeanSwaptionError::NonFinite);
+        }
+        let ann = match self.settlement {
+            SwaptionSettlement::Physical => a,
+            SwaptionSettlement::CashParYield => {
+                let mut df = ois.discount_factor(self.swap_times[0]);
+                if !df.all_lanes_finite() {
+                    return Err(EuropeanSwaptionError::NonFinite);
+                }
+                if df.val() <= 0.0 {
+                    return Err(EuropeanSwaptionError::InvalidCurve(
+                        "cash settlement start discount factor must be positive",
+                    ));
+                }
+                let mut x = T::zero();
+                for w in self.swap_times.windows(2) {
+                    let tau = w[1] - w[0];
+                    let denominator = T::one() + s * tau;
+                    if !denominator.all_lanes_finite() {
+                        return Err(EuropeanSwaptionError::NonFinite);
+                    }
+                    if denominator.val() <= 0.0 {
+                        return Err(EuropeanSwaptionError::InvalidCurve(
+                            "cash par-yield denominator 1 + s*tau must be positive",
+                        ));
+                    }
+                    df /= denominator;
+                    x += df * tau;
+                }
+                if !x.all_lanes_finite() {
+                    return Err(EuropeanSwaptionError::NonFinite);
+                }
+                if x.val() <= 0.0 {
+                    return Err(EuropeanSwaptionError::InvalidCurve(
+                        "cash par-yield annuity must be positive",
+                    ));
+                }
+                x
+            }
+        };
+        Ok((s, ann, num))
+    }
+
+    fn try_forward_annuity<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
+        &self,
+        ois: &D,
+        fwd: &F,
+    ) -> Result<(T, T, T), EuropeanSwaptionError> {
+        if !self.notional.is_finite() || !self.strike.is_finite() {
+            return Err(EuropeanSwaptionError::InvalidContract(
+                "notional and strike must be finite",
+            ));
+        }
+        if !self.expiry.is_finite() || self.expiry <= 0.0 {
+            return Err(EuropeanSwaptionError::InvalidContract(
+                "expiry must be finite and positive",
+            ));
+        }
+        if self.swap_times.len() < 2
+            || !self.swap_times.iter().all(|t| t.is_finite() && *t >= 0.0)
+            || self.swap_times[0] < self.expiry
+            || !self.swap_times.windows(2).all(|w| w[1] > w[0])
+        {
+            return Err(EuropeanSwaptionError::InvalidContract(
+                "swap dates must contain at least two finite, strictly increasing times on or after expiry",
+            ));
+        }
+        self.forward_annuity_core(ois, fwd)
+    }
+
+    fn shifted_black76_from_forward_annuity<T: Real>(&self, s: T, a: T, f: T, k: T, st: T) -> T {
+        let om = if self.is_payer { 1.0 } else { -1.0 };
+        if s.val() == self.strike && st.val() <= 1e-12 {
+            let delta = s - self.strike;
+            let inv_sqrt_2pi = (2.0 * std::f64::consts::PI).sqrt().recip();
+            let st2 = st * st;
+            let erf_series = T::one() - st2 / 24.0;
+            let v0 = k * st * inv_sqrt_2pi * erf_series;
+            let d_v = T::from_f64(0.5 * om) + st * (0.5 * inv_sqrt_2pi) * erf_series;
+            let gamma_term = delta
+                * (delta / (k * st))
+                * ((-T::from_f64(0.125) * st2).exp() * (0.5 * inv_sqrt_2pi));
+            T::from_f64(self.notional) * a * (v0 + delta * d_v + gamma_term)
+        } else {
+            let d1 = ((f / k).ln() + T::from_f64(0.5) * st * st) / st;
+            let d2 = d1 - st;
+            T::from_f64(self.notional)
+                * a
+                * (T::from_f64(om)
+                    * (f * (T::from_f64(om) * d1).norm_cdf()
+                        - k * (T::from_f64(om) * d2).norm_cdf()))
+        }
+    }
+
+    fn bachelier_from_forward_annuity<T: Real>(
+        &self,
+        s: T,
+        a: T,
+        normal_vol: T,
+    ) -> Result<T, EuropeanSwaptionError> {
+        if !normal_vol.all_lanes_finite() {
+            return Err(EuropeanSwaptionError::NonFinite);
+        }
+        if normal_vol.val() <= 0.0 {
+            return Err(EuropeanSwaptionError::InvalidVolatility(
+                "normal volatility must be positive",
+            ));
+        }
+        let st = normal_vol * self.expiry.sqrt();
+        if !st.all_lanes_finite() {
+            return Err(EuropeanSwaptionError::NonFinite);
+        }
+        if st.val() <= 0.0 {
+            return Err(EuropeanSwaptionError::InvalidVolatility(
+                "volatility times sqrt(expiry) must be positive",
+            ));
+        }
+        let om = if self.is_payer { 1.0 } else { -1.0 };
+        let d = (s - self.strike) / st;
+        let price = T::from_f64(self.notional)
+            * a
+            * (T::from_f64(om) * (s - self.strike) * (T::from_f64(om) * d).norm_cdf()
+                + st * d.norm_pdf());
+        if !price.all_lanes_finite() {
+            return Err(EuropeanSwaptionError::NonFinite);
+        }
+        Ok(price)
+    }
+
+    /// Checked Bachelier swaption valuation, rolling back any active AD tape on error.
+    pub fn try_price_bachelier<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
+        &self,
+        ois: &D,
+        fwd: &F,
+        normal_vol: T,
+    ) -> Result<T, EuropeanSwaptionError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !normal_vol.all_lanes_finite() {
+                return Err(EuropeanSwaptionError::NonFinite);
+            }
+            if normal_vol.val() <= 0.0 {
+                return Err(EuropeanSwaptionError::InvalidVolatility(
+                    "normal volatility must be positive",
+                ));
+            }
+            let (s, a, _) = self.try_forward_annuity(ois, fwd)?;
+            self.bachelier_from_forward_annuity(s, a, normal_vol)
+        })
+    }
+
+    /// Checked shifted Black-76 swaption valuation, rolling back any active AD tape on error.
+    pub fn try_price_shifted_black76<
+        T: Real,
+        D: YieldTermStructure<T>,
+        F: YieldTermStructure<T>,
+    >(
+        &self,
+        ois: &D,
+        fwd: &F,
+        vol: T,
+        shift: f64,
+    ) -> Result<T, EuropeanSwaptionError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !vol.all_lanes_finite() || !shift.is_finite() {
+                return Err(EuropeanSwaptionError::NonFinite);
+            }
+            if vol.val() <= 0.0 {
+                return Err(EuropeanSwaptionError::InvalidVolatility(
+                    "shifted Black-76 volatility must be positive",
+                ));
+            }
+            let (s, a, _) = self.try_forward_annuity(ois, fwd)?;
+            let f = s + shift;
+            let k = T::from_f64(self.strike + shift);
+            if !f.all_lanes_finite() || !k.all_lanes_finite() {
+                return Err(EuropeanSwaptionError::NonFinite);
+            }
+            if f.val() <= 0.0 || k.val() <= 0.0 {
+                return Err(EuropeanSwaptionError::InvalidContract(
+                    "shifted forward and strike must be positive",
+                ));
+            }
+            let st = vol * self.expiry.sqrt();
+            if !st.all_lanes_finite() {
+                return Err(EuropeanSwaptionError::NonFinite);
+            }
+            if st.val() <= 0.0 {
+                return Err(EuropeanSwaptionError::InvalidVolatility(
+                    "volatility times sqrt(expiry) must be positive",
+                ));
+            }
+            let price = self.shifted_black76_from_forward_annuity(s, a, f, k, st);
+            if !price.all_lanes_finite() {
+                return Err(EuropeanSwaptionError::NonFinite);
+            }
+            Ok(price)
+        })
+    }
+
+    /// Checked normal-SABR Bachelier swaption valuation, rolling back any active AD tape on error.
+    pub fn try_price_sabr_bachelier<T: Real, D: YieldTermStructure<T>, F: YieldTermStructure<T>>(
+        &self,
+        ois: &D,
+        fwd: &F,
+        alpha: T,
+        beta: f64,
+        rho: T,
+        nu: T,
+    ) -> Result<T, EuropeanSwaptionError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if !alpha.all_lanes_finite()
+                || !beta.is_finite()
+                || !rho.all_lanes_finite()
+                || !nu.all_lanes_finite()
+            {
+                return Err(EuropeanSwaptionError::NonFinite);
+            }
+            let (s, a, _) = self.try_forward_annuity(ois, fwd)?;
+            let vol = ql_vol::sabr::try_normal_sabr_vol(
+                s,
+                T::from_f64(self.strike),
+                T::from_f64(self.expiry),
+                alpha,
+                T::from_f64(beta),
+                rho,
+                nu,
+            )
+            .map_err(|_| {
+                EuropeanSwaptionError::InvalidVolatility(
+                    "invalid SABR parameters or implied normal volatility",
+                )
+            })?;
+            self.bachelier_from_forward_annuity(s, a, vol)
+        })
     }
 }
 

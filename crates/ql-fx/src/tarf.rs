@@ -1,5 +1,14 @@
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_mc::PhiloxRng;
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum FxTarfError {
+    #[error("invalid FX TARF input: {0}")]
+    InvalidInput(&'static str),
+    #[error("non-finite FX TARF output")]
+    NonFiniteOutput,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FxTarfCapConvention {
@@ -28,6 +37,75 @@ pub struct FxTarfValuation<T: Real> {
     pub expected_accumulated_profit: T,
 }
 
+/// Checked AD-compatible Monte Carlo FX TARF pricer with tape rollback on error.
+pub fn try_price_fx_tarf_mc_ad<T: Real>(
+    spec: &FxTarfSpec<T>,
+    n_paths: usize,
+    seed: u64,
+) -> Result<FxTarfValuation<T>, FxTarfError> {
+    TapeScope::rollback_on_err(|| {
+        if n_paths == 0 {
+            return Err(FxTarfError::InvalidInput("n_paths must be positive"));
+        }
+        if [
+            spec.notional,
+            spec.spot,
+            spec.strike,
+            spec.r_dom,
+            spec.r_for,
+            spec.vol,
+            spec.target_profit,
+            spec.downside_leverage,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
+        {
+            return Err(FxTarfError::InvalidInput(
+                "TARF parameters must have finite AD lanes",
+            ));
+        }
+        if !spec.smoothing_eps.is_finite() || spec.smoothing_eps < 0.0 {
+            return Err(FxTarfError::InvalidInput(
+                "smoothing_eps must be finite and non-negative",
+            ));
+        }
+        if spec.notional.val() < 0.0
+            || spec.spot.val() <= 0.0
+            || spec.strike.val() <= 0.0
+            || spec.target_profit.val() <= 0.0
+            || spec.vol.val() < 0.0
+            || spec.downside_leverage.val() < 0.0
+        {
+            return Err(FxTarfError::InvalidInput(
+                "TARF requires positive spot/strike/target_profit and non-negative notional/vol/leverage",
+            ));
+        }
+        if spec.fixing_times.is_empty()
+            || spec
+                .fixing_times
+                .iter()
+                .any(|&t| !t.is_finite() || t <= 0.0)
+            || spec.fixing_times.windows(2).any(|w| w[1] <= w[0])
+        {
+            return Err(FxTarfError::InvalidInput(
+                "fixing_times must be non-empty, finite, positive, and strictly increasing",
+            ));
+        }
+        let val = price_fx_tarf_mc_ad(spec, n_paths, seed);
+        if ![
+            val.npv,
+            val.expected_knockout_time,
+            val.expected_accumulated_profit,
+        ]
+        .iter()
+        .all(|x| x.all_lanes_finite())
+        {
+            return Err(FxTarfError::NonFiniteOutput);
+        }
+        Ok(val)
+    })
+}
+
 pub fn price_fx_tarf_mc_ad<T: Real>(
     spec: &FxTarfSpec<T>,
     n_paths: usize,
@@ -42,7 +120,34 @@ pub fn price_fx_tarf_mc_ad<T: Real>(
     }
     let rng = PhiloxRng::new(seed);
     let eps = T::from_f64(spec.smoothing_eps.max(1e-6));
-    let eps_sq = eps * eps;
+    // Cancellation-free C^\infty softplus w * ln(1 + exp(u / w)) and its exact
+    // derivative sigmoid 1 / (1 + exp(-u / w)), with exponential tail decay and
+    // 6x smaller third-derivative curvature than algebraic sqrt smoothing.
+    let softplus = |u: T| {
+        let t = u / eps;
+        if t.val() > 40.0 {
+            u
+        } else if t.val() < -40.0 {
+            T::zero()
+        } else if t.val() >= 0.0 {
+            u + eps * (-t).exp().ln_1p()
+        } else {
+            eps * t.exp().ln_1p()
+        }
+    };
+    let sigmoid = |u: T| {
+        let t = u / eps;
+        if t.val() > 40.0 {
+            T::one()
+        } else if t.val() < -40.0 {
+            T::zero()
+        } else if t.val() >= 0.0 {
+            T::one() / (T::one() + (-t).exp())
+        } else {
+            let e = t.exp();
+            e / (T::one() + e)
+        }
+    };
     let base_drift = spec.r_dom - spec.r_for - spec.vol * spec.vol * 0.5;
     let eta = T::from_f64(if spec.is_exporter_call { 1.0 } else { -1.0 });
     let mut dt_vec = vec![0.0; spec.fixing_times.len()];
@@ -65,36 +170,31 @@ pub fn price_fx_tarf_mc_ad<T: Real>(
         let sign = if p % 2 == 0 { 1.0 } else { -1.0 };
         let pair = (p / 2) as u64;
         let mut spot = spec.spot;
-        let mut acc = T::zero();
+        let mut acc_raw = T::zero();
+        let mut acc_capped = T::zero();
         let mut path_pv = T::zero();
         let mut knocked = T::zero();
         for (m, _) in spec.fixing_times.iter().enumerate() {
             let z = rng.normal4(pair, m as u32)[0] * sign;
             spot *= (drift_dt_vec[m] + spec.vol * T::from_f64(sqrt_dt_vec[m] * z)).exp();
             let x = eta * (spot - spec.strike);
-            let root = (x * x + eps_sq).sqrt();
-            let gain = (x + root - eps).max_val(T::zero()) * 0.5;
-            let loss = (-x + root - eps).max_val(T::zero()) * 0.5;
-            let room = spec.target_profit - acc;
-            let room_root = (room * room + eps_sq).sqrt();
-            let alive = (T::one() + room / room_root) * 0.5;
-            let positive_room = (room + room_root - eps).max_val(T::zero()) * 0.5;
+            let gain = softplus(x);
+            let loss = softplus(-x);
+            let room = spec.target_profit - acc_raw;
+            let alive = sigmoid(room);
             let capped = match spec.cap_convention {
-                FxTarfCapConvention::ExactCap => {
-                    let d = positive_room - gain;
-                    let excess = (d + (d * d + eps_sq).sqrt()) * 0.5;
-                    alive * (positive_room - excess).max_val(T::zero())
-                }
+                FxTarfCapConvention::ExactCap => softplus(room) - softplus(room - gain),
                 FxTarfCapConvention::FullCouponAtKnockOut => alive * gain,
             };
             let cf = spec.notional * df_vec[m] * (capped - alive * spec.downside_leverage * loss);
             path_pv += cf;
-            acc += capped;
+            acc_raw += gain;
+            acc_capped += capped;
             knocked += alive * T::from_f64(dt_vec[m]);
         }
         pv += path_pv;
         kt += knocked;
-        ap += acc;
+        ap += acc_capped;
     }
     let inv = T::from_f64(1.0 / n_paths as f64);
     FxTarfValuation {

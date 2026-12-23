@@ -318,9 +318,47 @@ pub fn compile_multi_asset(
     SsaCompiler::default().compile(expressions)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SsaKey {
+    Const(u64),
+    Asset(usize),
+    Fixing {
+        asset: usize,
+        fixing: usize,
+    },
+    Var(usize),
+    Add(u16, u16),
+    Sub(u16, u16),
+    Mul(u16, u16),
+    Div(u16, u16),
+    Max(u16, u16),
+    Min(u16, u16),
+    SmoothBarrier {
+        x: u16,
+        threshold: u64,
+        half_width: u64,
+    },
+    SmoothStep {
+        x: u16,
+        threshold: u16,
+        half_width: u64,
+    },
+}
+
+#[inline]
+fn canonical_f64_bits(x: f64) -> u64 {
+    if x == 0.0 {
+        0.0_f64.to_bits()
+    } else if x.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        x.to_bits()
+    }
+}
+
 struct CompileState {
     instructions: Vec<SsaOpcode>,
-    memo: HashMap<String, u16>,
+    memo: HashMap<SsaKey, u16>,
     limit: usize,
     num_assets: usize,
     num_vars: usize,
@@ -328,12 +366,14 @@ struct CompileState {
 }
 
 impl CompileState {
-    fn key(e: &MultiAssetExpr) -> String {
-        // Debug representation is stable for the enum and avoids requiring a
-        // hash implementation on recursively boxed expressions.
-        format!("{e:?}")
-    }
-    fn push(&mut self, make: impl FnOnce(u16) -> SsaOpcode) -> Result<u16, ScriptingCompileError> {
+    fn intern(
+        &mut self,
+        key: SsaKey,
+        make: impl FnOnce(u16) -> SsaOpcode,
+    ) -> Result<u16, ScriptingCompileError> {
+        if let Some(&r) = self.memo.get(&key) {
+            return Ok(r);
+        }
         let next = self.instructions.len();
         if next >= self.limit {
             return Err(ScriptingCompileError::RegisterOverflow {
@@ -343,34 +383,33 @@ impl CompileState {
         }
         let dst = next as u16;
         self.instructions.push(make(dst));
+        self.memo.insert(key, dst);
         Ok(dst)
     }
+
     fn emit(
         &mut self,
         e: &MultiAssetExpr,
         cfg: &SsaCompiler,
     ) -> Result<u16, ScriptingCompileError> {
-        let key = Self::key(e);
-        if let Some(&r) = self.memo.get(&key) {
-            return Ok(r);
-        }
         // Fold a known subtree into one register before emitting its operands.
         if let Some(value) = fold_constant(e, cfg) {
-            let r = self.push(|_| SsaOpcode::Const(value))?;
-            self.memo.insert(key, r);
-            return Ok(r);
+            let value = if value == 0.0 { 0.0 } else { value };
+            return self.intern(SsaKey::Const(canonical_f64_bits(value)), |_| {
+                SsaOpcode::Const(value)
+            });
         }
-        let r = match e {
+        match e {
             MultiAssetExpr::Const(_) | MultiAssetExpr::Constant(_) => {
-                return Err(ScriptingCompileError::NonFinite("constant"));
+                Err(ScriptingCompileError::NonFinite("constant"))
             }
             MultiAssetExpr::Spot => {
                 self.num_assets = self.num_assets.max(1);
-                self.push(|_| SsaOpcode::Asset(0))?
+                self.intern(SsaKey::Asset(0), |_| SsaOpcode::Asset(0))
             }
             MultiAssetExpr::Asset(i) => {
                 self.num_assets = self.num_assets.max(slot_count(*i)?);
-                self.push(|_| SsaOpcode::Asset(*i))?
+                self.intern(SsaKey::Asset(*i), |_| SsaOpcode::Asset(*i))
             }
             MultiAssetExpr::Fixing { asset, fixing } => {
                 if cfg.historical.get(*asset, *fixing).is_some() {
@@ -379,10 +418,16 @@ impl CompileState {
                 }
                 self.num_assets = self.num_assets.max(slot_count(*asset)?);
                 self.fixing_count = self.fixing_count.max(slot_count(*fixing)?);
-                self.push(|_| SsaOpcode::Fixing {
-                    asset: *asset,
-                    fixing: *fixing,
-                })?
+                self.intern(
+                    SsaKey::Fixing {
+                        asset: *asset,
+                        fixing: *fixing,
+                    },
+                    |_| SsaOpcode::Fixing {
+                        asset: *asset,
+                        fixing: *fixing,
+                    },
+                )
             }
             MultiAssetExpr::Historical { asset, time, value } => {
                 if !time.is_finite() || !value.is_finite() {
@@ -390,30 +435,54 @@ impl CompileState {
                 }
                 // Future observations use the live asset.
                 self.num_assets = self.num_assets.max(slot_count(*asset)?);
-                self.push(|_| SsaOpcode::Asset(*asset))?
+                self.intern(SsaKey::Asset(*asset), |_| SsaOpcode::Asset(*asset))
             }
             MultiAssetExpr::Var(i) => {
                 self.num_vars = self.num_vars.max(slot_count(*i)?);
-                self.push(|_| SsaOpcode::Var(*i))?
+                self.intern(SsaKey::Var(*i), |_| SsaOpcode::Var(*i))
             }
-            MultiAssetExpr::Add(a, b) => {
-                self.bin(a, b, |dst, a, b| SsaOpcode::Add { dst, a, b }, cfg)?
-            }
-            MultiAssetExpr::Sub(a, b) => {
-                self.bin(a, b, |dst, a, b| SsaOpcode::Sub { dst, a, b }, cfg)?
-            }
-            MultiAssetExpr::Mul(a, b) => {
-                self.bin(a, b, |dst, a, b| SsaOpcode::Mul { dst, a, b }, cfg)?
-            }
-            MultiAssetExpr::Div(a, b) => {
-                self.bin(a, b, |dst, a, b| SsaOpcode::Div { dst, a, b }, cfg)?
-            }
-            MultiAssetExpr::Max(a, b) => {
-                self.bin(a, b, |dst, a, b| SsaOpcode::Max { dst, a, b }, cfg)?
-            }
-            MultiAssetExpr::Min(a, b) => {
-                self.bin(a, b, |dst, a, b| SsaOpcode::Min { dst, a, b }, cfg)?
-            }
+            MultiAssetExpr::Add(a, b) => self.bin(
+                a,
+                b,
+                SsaKey::Add,
+                |dst, a, b| SsaOpcode::Add { dst, a, b },
+                cfg,
+            ),
+            MultiAssetExpr::Sub(a, b) => self.bin(
+                a,
+                b,
+                SsaKey::Sub,
+                |dst, a, b| SsaOpcode::Sub { dst, a, b },
+                cfg,
+            ),
+            MultiAssetExpr::Mul(a, b) => self.bin(
+                a,
+                b,
+                SsaKey::Mul,
+                |dst, a, b| SsaOpcode::Mul { dst, a, b },
+                cfg,
+            ),
+            MultiAssetExpr::Div(a, b) => self.bin(
+                a,
+                b,
+                SsaKey::Div,
+                |dst, a, b| SsaOpcode::Div { dst, a, b },
+                cfg,
+            ),
+            MultiAssetExpr::Max(a, b) => self.bin(
+                a,
+                b,
+                SsaKey::Max,
+                |dst, a, b| SsaOpcode::Max { dst, a, b },
+                cfg,
+            ),
+            MultiAssetExpr::Min(a, b) => self.bin(
+                a,
+                b,
+                SsaKey::Min,
+                |dst, a, b| SsaOpcode::Min { dst, a, b },
+                cfg,
+            ),
             MultiAssetExpr::Barrier {
                 x,
                 threshold,
@@ -425,12 +494,21 @@ impl CompileState {
                     ));
                 }
                 let x = self.emit(x, cfg)?;
-                self.push(|dst| SsaOpcode::SmoothBarrier {
-                    dst,
-                    x,
-                    threshold: *threshold,
-                    half_width: *half_width,
-                })?
+                let threshold = if *threshold == 0.0 { 0.0 } else { *threshold };
+                let half_width = if *half_width == 0.0 { 0.0 } else { *half_width };
+                self.intern(
+                    SsaKey::SmoothBarrier {
+                        x,
+                        threshold: canonical_f64_bits(threshold),
+                        half_width: canonical_f64_bits(half_width),
+                    },
+                    |dst| SsaOpcode::SmoothBarrier {
+                        dst,
+                        x,
+                        threshold,
+                        half_width,
+                    },
+                )
             }
             MultiAssetExpr::SmoothStep {
                 x,
@@ -442,30 +520,38 @@ impl CompileState {
                 }
                 let x = self.emit(x, cfg)?;
                 let th = self.emit(threshold, cfg)?;
-                self.push(|dst| SsaOpcode::SmoothStep {
-                    dst,
-                    x,
-                    threshold: th,
-                    half_width: *half_width,
-                })?
+                let half_width = if *half_width == 0.0 { 0.0 } else { *half_width };
+                self.intern(
+                    SsaKey::SmoothStep {
+                        x,
+                        threshold: th,
+                        half_width: canonical_f64_bits(half_width),
+                    },
+                    |dst| SsaOpcode::SmoothStep {
+                        dst,
+                        x,
+                        threshold: th,
+                        half_width,
+                    },
+                )
             }
-        };
-        self.memo.insert(key, r);
-        Ok(r)
+        }
     }
-    fn bin<F>(
+    fn bin<K, F>(
         &mut self,
         a: &MultiAssetExpr,
         b: &MultiAssetExpr,
+        key: K,
         op: F,
         cfg: &SsaCompiler,
     ) -> Result<u16, ScriptingCompileError>
     where
+        K: FnOnce(u16, u16) -> SsaKey,
         F: FnOnce(u16, u16, u16) -> SsaOpcode,
     {
         let ra = self.emit(a, cfg)?;
         let rb = self.emit(b, cfg)?;
-        self.push(|dst| op(dst, ra, rb))
+        self.intern(key(ra, rb), |dst| op(dst, ra, rb))
     }
 }
 

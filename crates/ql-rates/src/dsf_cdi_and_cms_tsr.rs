@@ -94,10 +94,13 @@ fn checked_df<T: Real>(
     t: f64,
     label: &'static str,
 ) -> Result<T, DsfCdiCmsError> {
-    req_dates(t.is_finite() && t >= 0.0, label)?;
-    let df = curve.discount_factor(t);
-    req_num(df.all_lanes_finite() && df.val() > 0.0, label)?;
-    Ok(df)
+    crate::checked_discount_factor(
+        curve,
+        t,
+        label,
+        DsfCdiCmsError::InvalidDates,
+        DsfCdiCmsError::Numerical,
+    )
 }
 
 #[inline]

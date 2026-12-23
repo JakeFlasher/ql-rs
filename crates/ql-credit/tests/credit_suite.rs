@@ -164,11 +164,24 @@ mod credit_suite {
         trade.accrual_fractions = vec![0.0; 3];
         compare(std::slice::from_ref(&trade));
 
+        let mut truncated = calibrated.clone();
+        truncated.curve.hazard_rates.pop();
+        truncated.curve.pillar_times.pop();
+        let (pv_trunc, risk_trunc) = truncated.value_and_par_cs01(|c| c.survival_probability(1.0));
+        assert!(pv_trunc.is_nan());
+        assert_eq!(risk_trunc.len(), truncated.sensitivity.ncols());
+        assert!(risk_trunc.iter().all(|v| v.is_nan()));
+
         let mut malformed = calibrated;
         malformed.curve.hazard_rates.clear();
         malformed.curve.pillar_times.clear();
         let (pv, risk) = malformed.value_and_par_cs01_portfolio(&[trade], &discount);
         assert!(pv.is_nan() && risk.iter().all(|v| v.is_nan()));
+        let (pv_direct, risk_direct) =
+            malformed.value_and_par_cs01(|c| c.survival_probability(1.0));
+        assert!(pv_direct.is_nan());
+        assert_eq!(risk_direct.len(), malformed.sensitivity.ncols());
+        assert!(risk_direct.iter().all(|v| v.is_nan()));
     }
 
     #[test]
@@ -1561,4 +1574,191 @@ fn zero_spread_black_limits_keep_finite_second_order_jets() {
         assert_eq!(receiver.d2, expected.d2);
         assert_eq!(report.risky_put_call_parity_error.val, 0.0);
     }
+}
+
+#[test]
+fn jlt_rating_migration_credit_large_norm_stochasticity_and_ad_parity() {
+    use ql_ad::{Dual, Real, TapeScope};
+
+    fn make_credit_spec<T: Real>(
+        scale: T,
+        recovery: T,
+        horizon: f64,
+        payment_times: Vec<f64>,
+    ) -> JltRatingMigrationSpec<T> {
+        let z = T::zero();
+        let row0 = [
+            T::from_f64(-0.60),
+            T::from_f64(0.40),
+            T::from_f64(0.15),
+            T::from_f64(0.05),
+        ];
+        let row1 = [
+            T::from_f64(0.05),
+            T::from_f64(-1.00),
+            T::from_f64(0.75),
+            T::from_f64(0.20),
+        ];
+        let row2 = [z, T::from_f64(0.10), T::from_f64(-2.00), T::from_f64(1.90)];
+        let row3 = [z; 4];
+        JltRatingMigrationSpec {
+            generator_matrix: vec![row0.to_vec(), row1.to_vec(), row2.to_vec(), row3.to_vec()],
+            risk_premium_multipliers: vec![scale, T::one(), T::one(), T::one()],
+            initial_rating_index: 0,
+            horizon_years: horizon,
+            payment_times,
+            base_coupon_rate: T::from_f64(0.05),
+            downgrade_step_up_spreads: vec![z, T::from_f64(0.005), T::from_f64(0.02), z],
+            recovery_rate: recovery,
+            risk_free_rate: T::from_f64(0.03),
+        }
+    }
+
+    // 1. Standard and large-norm horizons (||Q * t||_inf = 4.0, 40.0, 100.0):
+    // row 2 has ||row||_1 = 4.0, so horizon = 10.0 gives ||Q * t||_inf = 40.0.
+    for horizon in [1.0, 10.0, 25.0] {
+        let spec = make_credit_spec(1.2, 0.4, horizon, vec![horizon * 0.5, horizon]);
+        let val = evaluate_jlt_rating_migration_credit(&spec);
+        let row_sum: f64 = val.transition_probabilities.iter().sum();
+        assert!(
+            (row_sum - 1.0).abs() < 1e-13,
+            "horizon={horizon}: row_sum={row_sum}"
+        );
+        assert!(
+            val.transition_probabilities
+                .iter()
+                .all(|&p| p.is_finite() && (-1e-14..=1.0 + 1e-14).contains(&p)),
+            "horizon={horizon}: probs={:?}",
+            val.transition_probabilities
+        );
+        assert!(val.step_up_bond_price.is_finite() && val.step_up_bond_price > 0.0);
+
+        // Must match the 4x4 Padé engine row-for-row on identical generators.
+        let crcva =
+            try_evaluate_jlt_rating_migration_and_crcva(&JarrowLandoTurnbullRatingMigrationSpec {
+                initial_rating_index: 0,
+                physical_generator_4x4: [
+                    [-0.60, 0.40, 0.15, 0.05],
+                    [0.05, -1.00, 0.75, 0.20],
+                    [0.0, 0.10, -2.00, 1.90],
+                    [0.0; 4],
+                ],
+                risk_premium_multipliers: [1.2, 1.0, 1.0],
+                recovery_rate: 0.4,
+                risk_free_rate: 0.03,
+                maturity: horizon,
+                base_coupon_rate: 0.05,
+                hy_downgrade_stepup_spread: 0.02,
+                counterparty_epe_notional: 1.0,
+            })
+            .unwrap();
+        for j in 0..4 {
+            assert!(
+                (val.transition_probabilities[j] - crcva.transition_matrix_at_maturity[0][j]).abs()
+                    < 1e-13,
+                "horizon={horizon} col={j}: credit={} vs crcva={}",
+                val.transition_probabilities[j],
+                crcva.transition_matrix_at_maturity[0][j]
+            );
+        }
+    }
+
+    // 2. Dual and TapeVar AD parity vs central FD at both standard and ||Q*t|| = 40.0.
+    let eps = 1e-6;
+    for horizon in [1.0, 10.0] {
+        let payments = vec![horizon * 0.5, horizon];
+        let d_spec = make_credit_spec(
+            Dual::<2>::variable(1.2, 0),
+            Dual::<2>::variable(0.4, 1),
+            horizon,
+            payments.clone(),
+        );
+        let d_val = evaluate_jlt_rating_migration_credit(&d_spec);
+        let p_s_up = evaluate_jlt_rating_migration_credit(&make_credit_spec(
+            1.2 + eps,
+            0.4,
+            horizon,
+            payments.clone(),
+        ))
+        .step_up_bond_price;
+        let p_s_dn = evaluate_jlt_rating_migration_credit(&make_credit_spec(
+            1.2 - eps,
+            0.4,
+            horizon,
+            payments.clone(),
+        ))
+        .step_up_bond_price;
+        let p_r_up = evaluate_jlt_rating_migration_credit(&make_credit_spec(
+            1.2,
+            0.4 + eps,
+            horizon,
+            payments.clone(),
+        ))
+        .step_up_bond_price;
+        let p_r_dn = evaluate_jlt_rating_migration_credit(&make_credit_spec(
+            1.2,
+            0.4 - eps,
+            horizon,
+            payments.clone(),
+        ))
+        .step_up_bond_price;
+        let fd_scale = (p_s_up - p_s_dn) / (2.0 * eps);
+        let fd_rec = (p_r_up - p_r_dn) / (2.0 * eps);
+        assert!(
+            (d_val.step_up_bond_price.d[0] - fd_scale).abs() < 1e-7 * (1.0 + fd_scale.abs()),
+            "horizon={horizon} dual d/d(scale): {} vs fd={fd_scale}",
+            d_val.step_up_bond_price.d[0]
+        );
+        assert!(
+            (d_val.step_up_bond_price.d[1] - fd_rec).abs() < 1e-7 * (1.0 + fd_rec.abs()),
+            "horizon={horizon} dual d/d(rec): {} vs fd={fd_rec}",
+            d_val.step_up_bond_price.d[1]
+        );
+
+        // Reverse-mode TapeVar parity.
+        let guard = TapeScope::guard_with_capacity(65_536);
+        let tv_scale = TapeScope::with_active(|t| t.input(1.2));
+        let tv_rec = TapeScope::with_active(|t| t.input(0.4));
+        let tv_val = evaluate_jlt_rating_migration_credit(&make_credit_spec(
+            tv_scale, tv_rec, horizon, payments,
+        ));
+        let tape = guard.stop().expect("active tape");
+        let adj = tape.gradient_from(tv_val.step_up_bond_price);
+        let grad = [adj.gradient(tv_scale), adj.gradient(tv_rec)];
+        assert!(
+            (tv_val.step_up_bond_price.val() - d_val.step_up_bond_price.val).abs() < 1e-13,
+            "horizon={horizon} tape primal mismatch"
+        );
+        assert!(
+            (grad[0] - d_val.step_up_bond_price.d[0]).abs() < 1e-12,
+            "horizon={horizon} tape d/d(scale)={} vs dual={}",
+            grad[0],
+            d_val.step_up_bond_price.d[0]
+        );
+        assert!(
+            (grad[1] - d_val.step_up_bond_price.d[1]).abs() < 1e-12,
+            "horizon={horizon} tape d/d(rec)={} vs dual={}",
+            grad[1],
+            d_val.step_up_bond_price.d[1]
+        );
+    }
+
+    // 3. Degenerate/non-finite inputs must not panic in the shared Padé linear solver.
+    let nan_crcva =
+        evaluate_jlt_rating_migration_and_crcva(&JarrowLandoTurnbullRatingMigrationSpec {
+            initial_rating_index: 0,
+            physical_generator_4x4: [[-0.1, f64::NAN, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]],
+            risk_premium_multipliers: [1.0; 3],
+            recovery_rate: 0.4,
+            risk_free_rate: 0.03,
+            maturity: 1.0,
+            base_coupon_rate: 0.05,
+            hy_downgrade_stepup_spread: 0.01,
+            counterparty_epe_notional: 1.0,
+        });
+    assert!(nan_crcva.transition_matrix_at_maturity[0][0].is_nan());
+    let mut nan_credit = make_credit_spec(1.0, 0.4, 1.0, vec![1.0]);
+    nan_credit.generator_matrix[0][1] = f64::INFINITY;
+    let nan_val = evaluate_jlt_rating_migration_credit(&nan_credit);
+    assert!(nan_val.transition_probabilities[0].is_nan());
 }

@@ -236,13 +236,10 @@ fn nonlinear_transcendental_lane_parity_and_simd_real_trait() {
     }
     let simd_raw = generic_simd_kernel(F64x8::from_array(x_arr), F64x8::from_array(y_arr));
     let tape_out = generic_simd_kernel(x, y);
-    // Note: F64x8::norm_cdf in scalar.rs has ~1e-11 bridge residual, so check < 1e-10 vs raw F64x8
-    // and < 1e-15 vs exact scalar libm reference.
-    assert_lane_parity(
+    assert_lane_bit_exact(
         "SimdReal generic vs raw F64x8",
         tape_out.to_array(),
         simd_raw.to_array(),
-        1e-10,
     );
     let (gen_ref, _) = scalar_eval(&[x_arr, y_arr], |v| {
         v[0].select_ge_zero(
@@ -772,4 +769,210 @@ fn simd_tape_scope_rollback_on_err_nested_and_top_level_zero_leak() {
     let y_sm = def_simd + x_sm * 2.0;
     let g_sm = SimdTapeScope::gradient_from(y_sm);
     assert_eq!(g_sm.reduce_lanes_to_f64(x_sm.idx), 16.0);
+}
+
+#[test]
+fn simd_erfc_and_norm_cdf_bit_exact_parity_and_2ulp_bound_across_tails() {
+    fn ulp_distance(a: f64, b: f64) -> u64 {
+        if a == b {
+            return 0;
+        }
+        assert!(
+            a.is_finite() && b.is_finite() && a.is_sign_positive() == b.is_sign_positive(),
+            "incomparable values: a={a:.17e}, b={b:.17e}"
+        );
+        a.to_bits().abs_diff(b.to_bits())
+    }
+
+    let mut samples = Vec::new();
+    // Dense sweep across [-38.0, 38.0] covering all FDLIBM regimes and subnormal tails.
+    for i in -760..=760 {
+        samples.push(f64::from(i) * 0.05);
+    }
+    // Fine sweep across bridge [0.84, 1.26] and tail_a [1.25, 2.86].
+    for i in 0..=400 {
+        let v = 0.84 + f64::from(i) * 0.0051;
+        samples.push(v);
+        samples.push(-v);
+    }
+    // Dense sweep across subnormal tail |x| in [26.55, 27.29] and boundary transitions.
+    for i in 0..=740 {
+        let v = 26.55 + f64::from(i) * 0.001;
+        samples.push(v);
+        samples.push(-v);
+    }
+    samples.extend_from_slice(&[
+        -0.0,
+        0.0,
+        1e-16,
+        -1e-16,
+        0.84375,
+        -0.84375,
+        1.25,
+        -1.25,
+        2.857,
+        -2.857,
+        26.54,
+        26.55,
+        26.87,
+        27.2,
+        27.29,
+        28.0,
+        -28.0,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NAN,
+    ]);
+    while samples.len() % 8 != 0 {
+        samples.push(0.0);
+    }
+
+    let _guard = SimdTapeScope::guard();
+    let mut max_erfc_ulp = 0_u64;
+    let mut max_cdf_ulp = 0_u64;
+
+    for &arr in samples.as_chunks::<8>().0 {
+        let raw = F64x8::from_array(arr);
+        let tv = SimdTapeScope::input_lanes(raw);
+
+        let raw_erfc = <F64x8 as SimdReal>::erfc(raw);
+        let tv_erfc = tv.erfc().val();
+        let raw_cdf = <F64x8 as SimdReal>::norm_cdf(raw);
+        let tv_cdf = tv.norm_cdf().val();
+
+        for lane in 0..8 {
+            let x = arr[lane];
+            if x.is_nan() {
+                assert!(raw_erfc[lane].is_nan() && tv_erfc[lane].is_nan());
+                assert!(raw_cdf[lane].is_nan() && tv_cdf[lane].is_nan());
+                continue;
+            }
+            assert_eq!(
+                tv_erfc[lane].to_bits(),
+                raw_erfc[lane].to_bits(),
+                "TapeVar8 vs F64x8 erfc bit mismatch at x={x}"
+            );
+            assert_eq!(
+                tv_cdf[lane].to_bits(),
+                raw_cdf[lane].to_bits(),
+                "TapeVar8 vs F64x8 norm_cdf bit mismatch at x={x}"
+            );
+            if x.is_finite() {
+                let ref_erfc = libm::erfc(x);
+                let ref_cdf = 0.5 * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2);
+                let u_erfc = ulp_distance(raw_erfc[lane], ref_erfc);
+                let u_cdf = ulp_distance(raw_cdf[lane], ref_cdf);
+                max_erfc_ulp = max_erfc_ulp.max(u_erfc);
+                max_cdf_ulp = max_cdf_ulp.max(u_cdf);
+                assert!(
+                    u_erfc <= 2,
+                    "erfc ULP={u_erfc} > 2 at x={x}: got={:.17e}, libm={ref_erfc:.17e}",
+                    raw_erfc[lane]
+                );
+                assert!(
+                    u_cdf <= 2,
+                    "norm_cdf ULP={u_cdf} > 2 at x={x}: got={:.17e}, libm={ref_cdf:.17e}",
+                    raw_cdf[lane]
+                );
+            } else {
+                assert_eq!(raw_erfc[lane], libm::erfc(x));
+                assert_eq!(
+                    raw_cdf[lane],
+                    0.5 * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2)
+                );
+            }
+        }
+    }
+    assert!(max_erfc_ulp <= 2 && max_cdf_ulp <= 2);
+}
+
+#[test]
+fn simd_start_recording_inside_nested_guard_preserves_outer_guards_and_matches_scalar_scope() {
+    let outer = SimdTapeScope::guard();
+    let x = SimdTapeScope::input_splat(3.0);
+    let x2 = x * x;
+    SimdTapeScope::set_mark();
+    SimdTapeScope::propagate_to_mark(x * 2.0);
+    SimdTapeScope::rewind_to_mark();
+    let outer_id = x.tape_id;
+    let outer_len = SimdTapeScope::with_active(|t| t.len());
+
+    // OOM guard creation leaves the active outer guard intact.
+    assert!(std::panic::catch_unwind(|| SimdTapeScope::guard_with_capacity(usize::MAX)).is_err());
+    assert_eq!(
+        SimdTapeScope::with_active(|t| (t.tape_id, t.len(), t.mark())),
+        (outer_id, outer_len, outer_len)
+    );
+
+    // Inner guard calling start_recording/rollback_on_err preserves outer suspended guard.
+    {
+        let inner = SimdTapeScope::guard();
+        let _y = SimdTapeScope::input_splat(1.0);
+        let failed = SimdTapeScope::rollback_on_err(|| {
+            SimdTapeScope::start_recording_with_capacity(8);
+            let _ = (
+                SimdTapeScope::input_splat(2.0),
+                SimdTapeScope::input_splat(3.0),
+            );
+            Err::<(), _>("replaced")
+        });
+        assert_eq!(failed, Err("replaced"));
+        assert_eq!(SimdTapeScope::with_active(|t| (t.len(), t.mark())), (2, 0));
+        let replaced = inner.stop().unwrap();
+        assert_ne!(replaced.tape_id, outer_id);
+        assert_eq!((replaced.len(), replaced.mark()), (2, 0));
+    }
+
+    // Outer tape, mark, and accumulated prefix adjoints are restored intact.
+    assert_eq!(
+        SimdTapeScope::with_active(|t| (t.tape_id, t.len(), t.mark())),
+        (outer_id, outer_len, outer_len)
+    );
+
+    // Unwinding after inner start_recording still restores the outer guard.
+    let unwound = std::panic::catch_unwind(|| {
+        let _inner = SimdTapeScope::guard();
+        SimdTapeScope::start_recording();
+        let _ = SimdTapeScope::input_splat(7.0);
+        panic!("inner failure after replacement");
+    });
+    assert!(unwound.is_err());
+    assert_eq!(SimdTapeScope::with_active(|t| t.tape_id), outer_id);
+
+    // Closing a suspended outer guard while an inner guard replaced its own tape returns the
+    // outer tape without disturbing the inner replacement.
+    {
+        let inner = SimdTapeScope::guard();
+        SimdTapeScope::start_recording();
+        let w = SimdTapeScope::input_splat(5.0);
+        let outer_tape = outer.stop().unwrap();
+        assert_eq!(outer_tape.tape_id, outer_id);
+        assert_eq!(outer_tape.gradient_from(x2).gradient_sum(x), 48.0);
+        assert_eq!(SimdTapeScope::with_active(|t| t.tape_id), w.tape_id);
+        drop(inner);
+    }
+    assert!(SimdTapeScope::stop_recording().is_none());
+
+    // Reentrant start_recording / stop_recording inside with_active panics cleanly without
+    // corrupting the active SIMD tape.
+    let guard = SimdTapeScope::guard();
+    let keep = SimdTapeScope::input_splat(4.0);
+    let reentrant_start = std::panic::catch_unwind(|| {
+        SimdTapeScope::with_active(|_| {
+            SimdTapeScope::start_recording();
+        });
+    });
+    assert!(reentrant_start.is_err());
+    let reentrant_stop = std::panic::catch_unwind(|| {
+        SimdTapeScope::with_active(|_| {
+            let _ = SimdTapeScope::stop_recording();
+        });
+    });
+    assert!(reentrant_stop.is_err());
+    assert_eq!(
+        SimdTapeScope::gradient_from(keep * keep).gradient_sum(keep),
+        64.0
+    );
+    assert_eq!(guard.stop().unwrap().tape_id, keep.tape_id);
+    assert!(SimdTapeScope::stop_recording().is_none());
 }

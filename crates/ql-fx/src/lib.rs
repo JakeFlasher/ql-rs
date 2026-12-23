@@ -674,41 +674,8 @@ impl<T: Real> FxVannaVolgaSmile<T> {
         self.sigma2 + a * (self.sigma1 - self.sigma2) + c * (self.sigma3 - self.sigma2)
     }
 
-    // Reuse the ATM-volatility Greeks across the strike and both slope bumps.
-    fn smile_interpolator(&self) -> impl Fn(T) -> T {
-        let weights = self.wing_weights();
-        let forward = self.spot * ((self.r_dom - self.r_for) * self.expiry).exp();
-        let st = self.sigma2 * self.expiry.sqrt();
-        let dprod = move |strike: T| {
-            let d1 = fx_d1(forward, strike, st);
-            d1 * (d1 - st)
-        };
-        let ds1 = self.sigma1 - self.sigma2;
-        let ds3 = self.sigma3 - self.sigma2;
-        let correction1 = dprod(self.k1) * (ds1 * ds1);
-        let correction3 = dprod(self.k3) * (ds3 * ds3);
-        let s2_sq = self.sigma2 * self.sigma2;
-        move |strike| {
-            let (l1, l3) = weights(strike);
-            let shift = l1 * ds1 + l3 * ds3;
-            let correction = l1 * correction1 + l3 * correction3;
-            let num = self.sigma2 * shift * 2. + correction;
-            // Rationalize the Castagna–Mercurio root to stay regular at d1*d2 = 0.
-            let disc = s2_sq + dprod(strike) * num;
-            let rad = if disc.val() <= 0. {
-                T::from_f64(1e-8)
-            } else {
-                disc.sqrt()
-            };
-            self.sigma2 + num / (self.sigma2 + rad)
-        }
-    }
-
     pub fn implied_vol(&self, k: T) -> T {
-        if !self.can_interpolate(k) {
-            return self.sigma2;
-        }
-        self.smile_interpolator()(k)
+        self.implied_vol_and_strike_slope(k).0
     }
     pub fn price_vanna_volga(&self, k: T, is_call: bool) -> T {
         let price = |k, vol| {
@@ -754,10 +721,56 @@ impl<T: Real> FxVannaVolgaSmile<T> {
         if !self.can_interpolate(k) {
             return (self.sigma2, T::zero());
         }
-        let implied_at = self.smile_interpolator();
-        let h = k * 1e-5;
-        let slope = (implied_at(k + h) - implied_at(k - h)) / (h * 2.0);
-        (implied_at(k), slope)
+        // Scale-invariant log-strike differences and their exact d/d(ln K) derivatives.
+        let dx1 = black_delta::log_ratio(k, self.k1);
+        let dx2 = black_delta::log_ratio(k, self.k2);
+        let dx3 = black_delta::log_ratio(k, self.k3);
+        let d12 = black_delta::log_ratio(self.k2, self.k1);
+        let d13 = black_delta::log_ratio(self.k3, self.k1);
+        let d23 = black_delta::log_ratio(self.k3, self.k2);
+        let den1 = d12 * d13;
+        let den3 = d13 * d23;
+        let l1 = (dx2 * dx3) / den1;
+        let l3 = (dx1 * dx2) / den3;
+        let dl1_dx = (dx2 + dx3) / den1;
+        let dl3_dx = (dx1 + dx2) / den3;
+
+        let forward = self.spot * ((self.r_dom - self.r_for) * self.expiry).exp();
+        let st = self.sigma2 * self.expiry.sqrt();
+        let dprod_at = |strike: T| {
+            let d1 = fx_d1(forward, strike, st);
+            d1 * (d1 - st)
+        };
+        let ds1 = self.sigma1 - self.sigma2;
+        let ds3 = self.sigma3 - self.sigma2;
+        let correction1 = dprod_at(self.k1) * (ds1 * ds1);
+        let correction3 = dprod_at(self.k3) * (ds3 * ds3);
+
+        let shift = l1 * ds1 + l3 * ds3;
+        let dshift_dx = dl1_dx * ds1 + dl3_dx * ds3;
+        let correction = l1 * correction1 + l3 * correction3;
+        let dcorrection_dx = dl1_dx * correction1 + dl3_dx * correction3;
+        let num = self.sigma2 * shift * 2.0 + correction;
+        let dnum_dx = self.sigma2 * dshift_dx * 2.0 + dcorrection_dx;
+
+        let d1_k = fx_d1(forward, k, st);
+        let d2_k = d1_k - st;
+        let p = d1_k * d2_k;
+        let dp_dx = -(d1_k + d2_k) / st;
+
+        let s2_sq = self.sigma2 * self.sigma2;
+        let disc = s2_sq + p * num;
+        let ddisc_dx = dp_dx * num + p * dnum_dx;
+        let (rad, drad_dx) = if disc.val() <= 0.0 {
+            (T::from_f64(1e-8), T::zero())
+        } else {
+            let r = disc.sqrt();
+            (r, ddisc_dx / (r * 2.0))
+        };
+        let den = self.sigma2 + rad;
+        let vol = self.sigma2 + num / den;
+        let dvol_dx = (dnum_dx * den - num * drad_dx) / (den * den);
+        (vol, dvol_dx / k)
     }
     pub fn price_digital_cash_dom(&self, strike: T, is_call: bool) -> T {
         let (sig, dsig) = self.implied_vol_and_strike_slope(strike);
@@ -1102,15 +1115,31 @@ pub struct PrdcValuation<T: Real> {
     pub expected_coupon_pv: T,
 }
 
-pub fn price_prdc_note_hybrid<T: Real>(s: &PrdcNoteSpec<T>) -> PrdcValuation<T> {
-    if s.coupon_times.is_empty() || s.spot_fx.val() <= 0.0 {
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PrdcError {
+    #[error("invalid PRDC input: {0}")]
+    InvalidInput(&'static str),
+    #[error("non-finite PRDC output")]
+    NonFiniteOutput,
+}
+
+fn prdc_eval_core<T: Real>(s: &PrdcNoteSpec<T>, include_principal: bool) -> PrdcValuation<T> {
+    if let Some(h_ko) = s.fx_knockout_barrier
+        && h_ko.val() <= s.spot_fx.val()
+    {
+        let principal = if include_principal {
+            s.notional
+        } else {
+            T::zero()
+        };
         return PrdcValuation {
-            npv: T::zero(),
-            survival_probability: T::one(),
+            npv: principal,
+            survival_probability: T::zero(),
             expected_coupon_pv: T::zero(),
         };
     }
     let mut coupon_pv = T::zero();
+    let mut principal_pv = T::zero();
     let mut surv = T::one();
     let mut prev_t = 0.0;
     let gf = s.foreign_gearing.max_val(T::from_f64(1e-8));
@@ -1139,6 +1168,22 @@ pub fn price_prdc_note_hybrid<T: Real>(s: &PrdcNoteSpec<T>) -> PrdcValuation<T> 
             - cov_dom_for * integrated_b_product(s.a_dom, s.a_for, tk);
         let sig_eff = (var_fx.max_val(T::from_f64(1e-12)) / tk).sqrt();
         let sqrt_tk = tk.sqrt();
+        let prev_surv = surv;
+        if let Some(h_ko) = s.fx_knockout_barrier {
+            let fwd_fx = s.spot_fx * ((s.r_dom - s.r_for) * tk).exp();
+            let st = (sig_eff * sqrt_tk).max_val(T::from_f64(1e-8));
+            let var_t = st * st;
+            let h_eff = h_ko * (st * (tau / tk).sqrt() * 0.5826).exp();
+            let b = (h_eff / s.spot_fx).ln();
+            let mu_t = (fwd_fx / s.spot_fx).ln() - var_t * 0.5;
+            let d1 = (b - mu_t) / st;
+            let d2 = (-b - mu_t) / st;
+            let exp_arg = (mu_t * b * 2.0 / var_t).min_val(T::from_f64(50.0));
+            let p_no_hit = (d1.norm_cdf() - exp_arg.exp() * d2.norm_cdf())
+                .max_val(T::from_f64(1e-8))
+                .min_val(T::one());
+            surv = surv.min_val(p_no_hit);
+        }
         let c1 = garman_kohlhagen_price(
             s.spot_fx,
             k1,
@@ -1159,32 +1204,105 @@ pub fn price_prdc_note_hybrid<T: Real>(s: &PrdcNoteSpec<T>) -> PrdcValuation<T> 
         );
         let step_pv = notional_gf_over_s * tau * (c1 - c2).max_val(T::zero()) * surv;
         coupon_pv += step_pv;
-        if let Some(h_ko) = s.fx_knockout_barrier {
-            if h_ko.val() <= s.spot_fx.val() {
-                surv = T::from_f64(1e-8);
-            } else {
-                let fwd_fx = s.spot_fx * ((s.r_dom - s.r_for) * tk).exp();
-                let st = (sig_eff * sqrt_tk).max_val(T::from_f64(1e-8));
-                let var_t = st * st;
-                let h_eff = h_ko * (st * (tau / tk).sqrt() * 0.5826).exp();
-                let b = (h_eff / s.spot_fx).ln();
-                let mu_t = (fwd_fx / s.spot_fx).ln() - var_t * 0.5;
-                let d1 = (b - mu_t) / st;
-                let d2 = (-b - mu_t) / st;
-                let exp_arg = (mu_t * b * 2.0 / var_t).min_val(T::from_f64(50.0));
-                let p_no_hit = (d1.norm_cdf() - exp_arg.exp() * d2.norm_cdf())
-                    .max_val(T::from_f64(1e-8))
-                    .min_val(T::one());
-                surv = surv.min_val(p_no_hit);
-            }
+        if include_principal {
+            let ko_prob = prev_surv - surv;
+            principal_pv += s.notional * (-s.r_dom * T::from_f64(tk)).exp() * ko_prob;
         }
         prev_t = tk;
     }
+    if include_principal && prev_t > 0.0 {
+        principal_pv += s.notional * (-s.r_dom * T::from_f64(prev_t)).exp() * surv;
+    }
     PrdcValuation {
-        npv: coupon_pv,
+        npv: coupon_pv + principal_pv,
         survival_probability: surv,
         expected_coupon_pv: coupon_pv,
     }
+}
+
+/// Checked 3-factor hybrid PRDC note pricer with pre-coupon KO gating, optional
+/// par principal redemption, and `ArenaTape` rollback on error.
+pub fn try_price_prdc_note_hybrid<T: Real>(
+    s: &PrdcNoteSpec<T>,
+    include_principal: bool,
+) -> Result<PrdcValuation<T>, PrdcError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let scalars_finite = [
+            s.notional,
+            s.spot_fx,
+            s.r_dom,
+            s.r_for,
+            s.a_dom,
+            s.sigma_dom,
+            s.a_for,
+            s.sigma_for,
+            s.sigma_fx,
+            s.rho_fx_dom,
+            s.rho_fx_for,
+            s.rho_dom_for,
+            s.foreign_gearing,
+            s.domestic_gearing,
+            s.coupon_cap,
+        ]
+        .iter()
+        .all(|x| x.all_lanes_finite())
+            && s.fx_knockout_barrier
+                .is_none_or(|h| h.all_lanes_finite() && h.val() > 0.0);
+        if !scalars_finite {
+            return Err(PrdcError::InvalidInput(
+                "PRDC parameters must have finite AD lanes and positive KO barrier",
+            ));
+        }
+        if s.notional.val() < 0.0
+            || s.spot_fx.val() <= 0.0
+            || s.a_dom.val() < 0.0
+            || s.a_for.val() < 0.0
+            || s.sigma_dom.val() < 0.0
+            || s.sigma_for.val() < 0.0
+            || s.sigma_fx.val() < 0.0
+            || s.foreign_gearing.val() <= 0.0
+            || s.domestic_gearing.val() < 0.0
+            || s.coupon_cap.val() < 0.0
+        {
+            return Err(PrdcError::InvalidInput(
+                "PRDC requires positive spot_fx/foreign_gearing and non-negative notional/vols/mean-reversions/domestic_gearing/cap",
+            ));
+        }
+        let (rsd, rsf, rdf) = (s.rho_fx_dom.val(), s.rho_fx_for.val(), s.rho_dom_for.val());
+        let det = 1.0 + 2.0 * rsd * rsf * rdf - rsd * rsd - rsf * rsf - rdf * rdf;
+        if rsd.abs() > 1.0 || rsf.abs() > 1.0 || rdf.abs() > 1.0 || det < -1e-12 {
+            return Err(PrdcError::InvalidInput(
+                "PRDC 3-factor correlation matrix must be positive semidefinite",
+            ));
+        }
+        if s.coupon_times.is_empty()
+            || s.coupon_times.iter().any(|&t| !t.is_finite() || t <= 0.0)
+            || s.coupon_times.windows(2).any(|w| w[1] <= w[0])
+        {
+            return Err(PrdcError::InvalidInput(
+                "coupon_times must be non-empty, finite, positive, and strictly increasing",
+            ));
+        }
+        let val = prdc_eval_core(s, include_principal);
+        if ![val.npv, val.survival_probability, val.expected_coupon_pv]
+            .iter()
+            .all(|x| x.all_lanes_finite())
+        {
+            return Err(PrdcError::NonFiniteOutput);
+        }
+        Ok(val)
+    })
+}
+
+pub fn price_prdc_note_hybrid<T: Real>(s: &PrdcNoteSpec<T>) -> PrdcValuation<T> {
+    if s.coupon_times.is_empty() || s.spot_fx.val() <= 0.0 {
+        return PrdcValuation {
+            npv: T::zero(),
+            survival_probability: T::one(),
+            expected_coupon_pv: T::zero(),
+        };
+    }
+    prdc_eval_core(s, false)
 }
 
 pub mod smile_and_vanna_volga;

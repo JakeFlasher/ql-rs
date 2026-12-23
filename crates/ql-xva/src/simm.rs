@@ -1106,11 +1106,13 @@ pub struct SimmDiagnosticsV16<T: Real> {
 pub fn try_compute_isda_simm_6_risk_classes<T: Real>(
     class_margins: &[T; 6],
 ) -> Result<SimmDiagnosticsV16<T>, crate::SaCvaErrorV16> {
-    let (margin, non_differentiable) =
-        crate::sa_cva::norm_v16(class_margins, |i, j| T::from_f64(SIMM_PSI[i][j]))?;
-    Ok(SimmDiagnosticsV16 {
-        margin,
-        non_differentiable,
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let (margin, non_differentiable) =
+            crate::sa_cva::norm_v16(class_margins, |i, j| T::from_f64(SIMM_PSI[i][j]))?;
+        Ok(SimmDiagnosticsV16 {
+            margin,
+            non_differentiable,
+        })
     })
 }
 
@@ -1119,94 +1121,96 @@ pub fn try_compute_isda_simm<T: Real>(
     buckets: &[SimmBucket<T>],
     corr: &[Vec<f64>],
 ) -> Result<SimmDiagnosticsV16<T>, crate::SaCvaErrorV16> {
-    use crate::SaCvaErrorV16 as E;
-    if corr.len() != buckets.len() {
-        return Err(E::InvalidDimension);
-    }
-    crate::frtb::psd_symmetric(corr, "SIMM outer")
-        .map_err(|e| E::InvalidParameter(e.to_string()))?;
-    let mut ks = Vec::new();
-    let mut sums = Vec::new();
-    let mut kink = false;
-    for b in buckets {
-        let n = b.sensitivities.len();
-        if b.risk_weights.len() != n || b.intra_corr.len() != n {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        use crate::SaCvaErrorV16 as E;
+        if corr.len() != buckets.len() {
             return Err(E::InvalidDimension);
         }
-        crate::frtb::psd_symmetric(&b.intra_corr, "SIMM bucket")
+        crate::frtb::psd_symmetric(corr, "SIMM outer")
             .map_err(|e| E::InvalidParameter(e.to_string()))?;
-        if !b.concentration_threshold.is_finite()
-            || b.concentration_threshold <= 0.0
-            || b.risk_weights.iter().any(|x| !x.is_finite() || *x < 0.0)
-        {
-            return Err(E::InvalidParameter("SIMM parameters".into()));
+        let mut ks = Vec::new();
+        let mut sums = Vec::new();
+        let mut kink = false;
+        for b in buckets {
+            let n = b.sensitivities.len();
+            if b.risk_weights.len() != n || b.intra_corr.len() != n {
+                return Err(E::InvalidDimension);
+            }
+            crate::frtb::psd_symmetric(&b.intra_corr, "SIMM bucket")
+                .map_err(|e| E::InvalidParameter(e.to_string()))?;
+            if !b.concentration_threshold.is_finite()
+                || b.concentration_threshold <= 0.0
+                || b.risk_weights.iter().any(|x| !x.is_finite() || *x < 0.0)
+            {
+                return Err(E::InvalidParameter("SIMM parameters".into()));
+            }
+            if b.sensitivities.iter().any(|x| !x.all_lanes_finite()) {
+                return Err(E::NonFinite("SIMM sensitivity".into()));
+            }
+            let ratios: Vec<_> = b
+                .sensitivities
+                .iter()
+                .map(|&s| {
+                    let ratio = s.abs() / b.concentration_threshold;
+                    kink |= ratio.val() == 1.0;
+                    if ratio.val() > 1.0 {
+                        ratio.sqrt()
+                    } else {
+                        T::one()
+                    }
+                })
+                .collect();
+            let weighted: Vec<_> = b
+                .sensitivities
+                .iter()
+                .zip(&b.risk_weights)
+                .zip(&ratios)
+                .map(|((&s, &rw), &r)| s * r * rw)
+                .collect();
+            let (k, kink_b) = crate::sa_cva::norm_v16(&weighted, |i, j| {
+                T::from_f64(b.intra_corr[i][j]) * ratios[i].min_val(ratios[j])
+                    / ratios[i].max_val(ratios[j])
+            })?;
+            kink |= kink_b;
+            kink |= (0..n).any(|i| {
+                (i + 1..n).any(|j| {
+                    b.intra_corr[i][j] != 0.0
+                        && weighted[i].val() != 0.0
+                        && weighted[j].val() != 0.0
+                        && ratios[i].val() > 1.0
+                        && ratios[i].val() == ratios[j].val()
+                })
+            });
+            let sum = weighted.iter().copied().fold(T::zero(), |a, x| a + x);
+            if !sum.all_lanes_finite() {
+                return Err(E::Numerical("SIMM sum".into()));
+            }
+            kink |= n > 1 && sum.val().abs() == k.val();
+            ks.push(k);
+            sums.push(sum.max_val(-k).min_val(k));
         }
-        if b.sensitivities.iter().any(|x| !x.all_lanes_finite()) {
-            return Err(E::NonFinite("SIMM sensitivity".into()));
-        }
-        let ratios: Vec<_> = b
-            .sensitivities
-            .iter()
-            .map(|&s| {
-                let ratio = s.abs() / b.concentration_threshold;
-                kink |= ratio.val() == 1.0;
-                if ratio.val() > 1.0 {
-                    ratio.sqrt()
+        let n = ks.len();
+        let margin = crate::sa_cva::quadratic_norm_v16(
+            2 * n,
+            |i| if i < n { ks[i] } else { sums[i - n] },
+            |i, j| {
+                T::from_f64(if i < n && i == j {
+                    1.0
+                } else if i >= n && j >= n && i != j {
+                    corr[i - n][j - n]
                 } else {
-                    T::one()
-                }
-            })
-            .collect();
-        let weighted: Vec<_> = b
-            .sensitivities
-            .iter()
-            .zip(&b.risk_weights)
-            .zip(&ratios)
-            .map(|((&s, &rw), &r)| s * r * rw)
-            .collect();
-        let (k, kink_b) = crate::sa_cva::norm_v16(&weighted, |i, j| {
-            T::from_f64(b.intra_corr[i][j]) * ratios[i].min_val(ratios[j])
-                / ratios[i].max_val(ratios[j])
-        })?;
-        kink |= kink_b;
-        kink |= (0..n).any(|i| {
-            (i + 1..n).any(|j| {
-                b.intra_corr[i][j] != 0.0
-                    && weighted[i].val() != 0.0
-                    && weighted[j].val() != 0.0
-                    && ratios[i].val() > 1.0
-                    && ratios[i].val() == ratios[j].val()
-            })
-        });
-        let sum = weighted.iter().copied().fold(T::zero(), |a, x| a + x);
-        if !sum.all_lanes_finite() {
-            return Err(E::Numerical("SIMM sum".into()));
+                    0.0
+                })
+            },
+        )?;
+        kink |= margin.val() == 0.0 && n != 0;
+        if !margin.all_lanes_finite() {
+            return Err(E::Numerical("SIMM norm".into()));
         }
-        kink |= n > 1 && sum.val().abs() == k.val();
-        ks.push(k);
-        sums.push(sum.max_val(-k).min_val(k));
-    }
-    let n = ks.len();
-    let margin = crate::sa_cva::quadratic_norm_v16(
-        2 * n,
-        |i| if i < n { ks[i] } else { sums[i - n] },
-        |i, j| {
-            T::from_f64(if i < n && i == j {
-                1.0
-            } else if i >= n && j >= n && i != j {
-                corr[i - n][j - n]
-            } else {
-                0.0
-            })
-        },
-    )?;
-    kink |= margin.val() == 0.0 && n != 0;
-    if !margin.all_lanes_finite() {
-        return Err(E::Numerical("SIMM norm".into()));
-    }
-    Ok(SimmDiagnosticsV16 {
-        margin,
-        non_differentiable: kink,
+        Ok(SimmDiagnosticsV16 {
+            margin,
+            non_differentiable: kink,
+        })
     })
 }
 
@@ -1214,84 +1218,86 @@ pub fn try_compute_isda_simm<T: Real>(
 pub fn try_evaluate_gregory_bilateral_simm_vs_ccp_mva<T: Real>(
     spec: &GregoryBilateralSimmVsCcpMvaSpec<T>,
 ) -> Result<GregoryBilateralSimmVsCcpMvaReport<T>, crate::SaCvaErrorV16> {
-    use crate::SaCvaErrorV16 as E;
-    let nonnegative = [
-        spec.portfolio_annual_volatility,
-        spec.bilateral_mpor_years,
-        spec.ccp_mpor_years,
-        spec.cpty_hazard_rate,
-        spec.cpty_lgd,
-        spec.maturity_years,
-        spec.ccp_default_fund_contribution,
-        spec.capital_hurdle_rate,
-    ];
-    let signed = [
-        spec.risk_free_rate,
-        spec.exposure_decay_kappa,
-        spec.im_funding_spread,
-    ];
-    if nonnegative
+    ql_ad::TapeScope::rollback_on_err(|| {
+        use crate::SaCvaErrorV16 as E;
+        let nonnegative = [
+            spec.portfolio_annual_volatility,
+            spec.bilateral_mpor_years,
+            spec.ccp_mpor_years,
+            spec.cpty_hazard_rate,
+            spec.cpty_lgd,
+            spec.maturity_years,
+            spec.ccp_default_fund_contribution,
+            spec.capital_hurdle_rate,
+        ];
+        let signed = [
+            spec.risk_free_rate,
+            spec.exposure_decay_kappa,
+            spec.im_funding_spread,
+        ];
+        if nonnegative
+            .iter()
+            .chain(&signed)
+            .any(|x| !x.all_lanes_finite())
+        {
+            return Err(E::NonFinite("MVA inputs".into()));
+        }
+        if nonnegative.iter().any(|x| x.val() < 0.0)
+            || spec.ccp_mpor_years.val() == 0.0
+            || spec.cpty_lgd.val() > 1.0
+        {
+            return Err(E::InvalidParameter("MVA domain".into()));
+        }
+        let sqrt_b = if spec.bilateral_mpor_years.val() == 0.0 {
+            T::zero()
+        } else {
+            spec.bilateral_mpor_years.sqrt()
+        };
+        let sqrt_c = spec.ccp_mpor_years.sqrt();
+        let im_b = spec.portfolio_annual_volatility * sqrt_b * 2.326_347_874_040_840_8;
+        let im_c = spec.portfolio_annual_volatility * sqrt_c * 2.326_347_874_040_840_8;
+        let ann = crate::try_discounted_annuity_v16(
+            spec.risk_free_rate + spec.cpty_hazard_rate + spec.exposure_decay_kappa,
+            spec.maturity_years,
+        )?;
+        let mva_b = spec.im_funding_spread * im_b * ann;
+        let mva_c = spec.im_funding_spread * im_c * ann;
+        let residual = spec.cpty_lgd
+            * spec.cpty_hazard_rate
+            * spec.portfolio_annual_volatility
+            * sqrt_b
+            * 0.398_942_280_401_432_7
+            * ann;
+        let kva = spec.capital_hurdle_rate * spec.ccp_default_fund_contribution * ann;
+        let report = GregoryBilateralSimmVsCcpMvaReport {
+            bilateral_simm_initial_margin: im_b,
+            ccp_initial_margin: im_c,
+            mpor_sqrt_scaling_ratio: sqrt_b / sqrt_c,
+            bilateral_mva_charge: mva_b,
+            bilateral_residual_mpor_cva: residual,
+            total_bilateral_uncleared_xva: mva_b + residual,
+            ccp_mva_charge: mva_c,
+            ccp_default_fund_kva: kva,
+            total_ccp_cleared_xva: mva_c + kva,
+            central_clearing_xva_savings: mva_b + residual - mva_c - kva,
+        };
+        if [
+            im_b,
+            im_c,
+            report.mpor_sqrt_scaling_ratio,
+            mva_b,
+            residual,
+            report.total_bilateral_uncleared_xva,
+            mva_c,
+            kva,
+            report.total_ccp_cleared_xva,
+            report.central_clearing_xva_savings,
+        ]
         .iter()
-        .chain(&signed)
         .any(|x| !x.all_lanes_finite())
-    {
-        return Err(E::NonFinite("MVA inputs".into()));
-    }
-    if nonnegative.iter().any(|x| x.val() < 0.0)
-        || spec.ccp_mpor_years.val() == 0.0
-        || spec.cpty_lgd.val() > 1.0
-    {
-        return Err(E::InvalidParameter("MVA domain".into()));
-    }
-    let sqrt_b = if spec.bilateral_mpor_years.val() == 0.0 {
-        T::zero()
-    } else {
-        spec.bilateral_mpor_years.sqrt()
-    };
-    let sqrt_c = spec.ccp_mpor_years.sqrt();
-    let im_b = spec.portfolio_annual_volatility * sqrt_b * 2.326_347_874_040_840_8;
-    let im_c = spec.portfolio_annual_volatility * sqrt_c * 2.326_347_874_040_840_8;
-    let ann = crate::try_discounted_annuity_v16(
-        spec.risk_free_rate + spec.cpty_hazard_rate + spec.exposure_decay_kappa,
-        spec.maturity_years,
-    )?;
-    let mva_b = spec.im_funding_spread * im_b * ann;
-    let mva_c = spec.im_funding_spread * im_c * ann;
-    let residual = spec.cpty_lgd
-        * spec.cpty_hazard_rate
-        * spec.portfolio_annual_volatility
-        * sqrt_b
-        * 0.398_942_280_401_432_7
-        * ann;
-    let kva = spec.capital_hurdle_rate * spec.ccp_default_fund_contribution * ann;
-    let report = GregoryBilateralSimmVsCcpMvaReport {
-        bilateral_simm_initial_margin: im_b,
-        ccp_initial_margin: im_c,
-        mpor_sqrt_scaling_ratio: sqrt_b / sqrt_c,
-        bilateral_mva_charge: mva_b,
-        bilateral_residual_mpor_cva: residual,
-        total_bilateral_uncleared_xva: mva_b + residual,
-        ccp_mva_charge: mva_c,
-        ccp_default_fund_kva: kva,
-        total_ccp_cleared_xva: mva_c + kva,
-        central_clearing_xva_savings: mva_b + residual - mva_c - kva,
-    };
-    if [
-        im_b,
-        im_c,
-        report.mpor_sqrt_scaling_ratio,
-        mva_b,
-        residual,
-        report.total_bilateral_uncleared_xva,
-        mva_c,
-        kva,
-        report.total_ccp_cleared_xva,
-        report.central_clearing_xva_savings,
-    ]
-    .iter()
-    .any(|x| !x.all_lanes_finite())
-    {
-        return Err(E::Numerical("MVA output".into()));
-    }
-    Ok(report)
+        {
+            return Err(E::Numerical("MVA output".into()));
+        }
+        Ok(report)
+    })
 }

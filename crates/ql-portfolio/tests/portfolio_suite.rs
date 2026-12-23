@@ -3966,7 +3966,7 @@ mod dag_convertible_suite {
     }
 
     #[test]
-    fn convertible_term_changes_invalidate_cache_and_maturity_clamps() {
+    fn convertible_term_changes_invalidate_cache_and_reject_invalid_maturity() {
         let market = market();
         let original = convertible();
         let mut dag = PortfolioDag::new();
@@ -4021,25 +4021,26 @@ mod dag_convertible_suite {
                 "reverse invalidation for field {field}"
             );
         }
-        let mut clamped = original.clone();
+        let mut out_of_range = original.clone();
         if let PortfolioTrade::ConvertibleBond {
             maturity_tenor_idx, ..
-        } = &mut clamped
+        } = &mut out_of_range
         {
             *maturity_tenor_idx = usize::MAX;
         }
-        let mut orig_dag = PortfolioDag::new();
-        orig_dag
+        let mut fresh_dag = PortfolioDag::new();
+        fresh_dag
+            .try_evaluate_portfolio_typed(std::slice::from_ref(&original), &market)
+            .unwrap();
+        let mut expected_dag = PortfolioDag::new();
+        expected_dag
             .try_evaluate_portfolio_typed(&[original], &market)
             .unwrap();
-        let mut clamp_dag = PortfolioDag::new();
-        clamp_dag
-            .try_evaluate_portfolio_typed(&[clamped], &market)
-            .unwrap();
-        assert_eq!(
-            orig_dag.cached_trade_valuation(6),
-            clamp_dag.cached_trade_valuation(6)
-        );
+        assert!(matches!(
+            fresh_dag.try_evaluate_portfolio_typed(&[out_of_range], &market),
+            Err(ql_portfolio::PortfolioError::InvalidConvertibleInput(_))
+        ));
+        assert!(fresh_dag == expected_dag);
     }
 
     #[test]
@@ -4898,5 +4899,246 @@ mod risk_and_execution_hardening_suite {
             assert!((grad_obj[0] - obj_d2.d1[0]).abs() < 1e-11);
             assert!((hess_obj[0][0] - obj_d2.d2[0][0]).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn checked_portfolio_apis_rollback_tape_on_error() {
+        use ql_portfolio::{
+            AlmgrenChrissSpec, BouchaudWebsterPropagatorImpactSpec, ClimateDisclosureExposure,
+            ClimateDisclosureSpec, ClimateExposure, ClimateScenario, ClimateStressSpec,
+            DarkLitRoutingSpec, EngleRussellAcdTradeDurationSpec, FactorEigenRiskParitySpec,
+            GsibIndicator, GsibScoreSpec, ObizhaevaWangSpec, ObizhaevaWangTransientImpactSpec,
+            try_almgren_chriss_execution, try_effective_number_of_bets_minimum_torsion,
+            try_evaluate_climate_disclosure, try_evaluate_climate_stress,
+            try_evaluate_engle_russell_acd_v16, try_evaluate_gsib_score,
+            try_evaluate_obizhaeva_wang_transient_impact_v16, try_hierarchical_risk_parity,
+            try_obizhaeva_wang_execution, try_optimal_dark_lit_execution,
+            try_solve_bouchaud_webster_execution_v16, try_solve_principal_component_risk_parity,
+        };
+
+        let _guard = TapeScope::guard();
+        let tv_zero = TapeScope::with_active(|t| t.input(0.0));
+        let tv_one = TapeScope::with_active(|t| t.input(1.0));
+        let tv_two = TapeScope::with_active(|t| t.input(2.0));
+        let tv_half = TapeScope::with_active(|t| t.input(0.5));
+        let tv_small = TapeScope::with_active(|t| t.input(0.1));
+        let tv_ten = TapeScope::with_active(|t| t.input(10.0));
+        let tv_max = TapeScope::with_active(|t| t.input(f64::MAX));
+        let _prefix = tv_one + tv_two;
+
+        // 1. climate_disclosure.rs (exposure 0 pushes tape ops before exposure 1 fails)
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_evaluate_climate_disclosure(&ClimateDisclosureSpec {
+                exposures: vec![
+                    ClimateDisclosureExposure {
+                        sector: "energy".into(),
+                        exposure: tv_ten,
+                        enterprise_value: Some(tv_ten),
+                        scope1_emissions: Some(tv_one),
+                        scope2_emissions: Some(tv_one),
+                        scope3_emissions: Some(tv_one),
+                        revenue: Some(tv_ten),
+                        physical_risk_score: tv_half,
+                        transition_risk_score: tv_half,
+                    },
+                    ClimateDisclosureExposure {
+                        sector: "utilities".into(),
+                        exposure: tv_ten,
+                        enterprise_value: None,
+                        scope1_emissions: None,
+                        scope2_emissions: None,
+                        scope3_emissions: None,
+                        revenue: None,
+                        physical_risk_score: tv_two, // invalid > 1
+                        transition_risk_score: tv_half,
+                    },
+                ],
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // 2. climate_scenario.rs (scenario 0 pushes tape ops, scenario 1 overflows)
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_evaluate_climate_stress(&ClimateStressSpec {
+                exposures: vec![ClimateExposure {
+                    notional: tv_ten,
+                    physical_loss_sensitivity: tv_small,
+                    transition_loss_sensitivity: tv_small,
+                    physical_liquidity_sensitivity: tv_small,
+                    transition_liquidity_sensitivity: tv_small,
+                }],
+                scenarios: vec![
+                    ClimateScenario {
+                        name: "ok".into(),
+                        horizon_years: tv_one,
+                        physical_shock: tv_small,
+                        transition_shock: tv_small,
+                        liquidity_shock: tv_small,
+                    },
+                    ClimateScenario {
+                        name: "overflow".into(),
+                        horizon_years: tv_two,
+                        physical_shock: tv_max,
+                        transition_shock: tv_max,
+                        liquidity_shock: tv_small,
+                    },
+                ],
+                initial_capital: tv_ten,
+                risk_weighted_assets: tv_ten,
+                initial_liquidity_buffer: tv_ten,
+                baseline_liquidity_outflows: tv_one,
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // 3. gsib_score.rs (first categories push tape ops before complexity fails)
+        let ok_ind = vec![GsibIndicator {
+            bank_amount: tv_one,
+            sample_total: tv_ten,
+            category_weight: tv_one,
+        }];
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_evaluate_gsib_score(&GsibScoreSpec {
+                size: ok_ind.clone(),
+                cross_jurisdictional_activity: ok_ind.clone(),
+                interconnectedness: ok_ind.clone(),
+                substitutability: ok_ind,
+                complexity: vec![],
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // 4. hierarchical_and_covariance_shrinkage.rs
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_hierarchical_risk_parity(&[vec![tv_one, tv_two], vec![tv_two, tv_one]]).is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_solve_principal_component_risk_parity(&FactorEigenRiskParitySpec {
+                covariance: vec![vec![tv_one]],
+                factor_risk_budgets: vec![tv_zero],
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // 5. attribution_and_capital_allocation.rs (row 0 pushes sqrt before row 1 fails)
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_effective_number_of_bets_minimum_torsion(
+                &[tv_half, tv_half],
+                &[vec![tv_one, tv_zero], vec![tv_zero, tv_zero]],
+            )
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // 6. optimal_execution.rs
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_almgren_chriss_execution(&AlmgrenChrissSpec {
+                initial_inventory: tv_ten,
+                horizon: tv_zero,
+                num_steps: 4,
+                volatility: tv_small,
+                temporary_impact: tv_small,
+                permanent_impact: tv_small,
+                risk_aversion: tv_small,
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_obizhaeva_wang_execution(&ObizhaevaWangSpec {
+                initial_inventory: tv_ten,
+                trade_times: vec![0.0],
+                volatility: tv_small,
+                transient_impact: tv_small,
+                resilience_speed: tv_one,
+                temporary_impact: tv_small,
+                risk_aversion: tv_small,
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_optimal_dark_lit_execution(&DarkLitRoutingSpec {
+                initial_inventory: tv_ten,
+                horizon: tv_zero,
+                num_steps: 4,
+                volatility: tv_small,
+                lit_temporary_impact: tv_small,
+                lit_permanent_impact: tv_small,
+                dark_fill_intensity: tv_small,
+                risk_aversion: tv_small,
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // 7. microstructure_and_discovery.rs (full loop runs before output overflow)
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_evaluate_engle_russell_acd_v16(&EngleRussellAcdTradeDurationSpec {
+                inter_trade_durations: vec![tv_one, tv_two],
+                omega: tv_one,
+                alpha: tv_small,
+                beta: tv_small,
+                weibull_shape_gamma: tv_one,
+                initial_expected_duration: tv_one,
+                elapsed_time_since_last_trade: tv_small,
+                base_price_impact_bps: tv_max,
+                duration_impact_elasticity: tv_two,
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // 8. transient_impact_and_blocks.rs (both functions compute tape ops before overflow)
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_solve_bouchaud_webster_execution_v16(&BouchaudWebsterPropagatorImpactSpec {
+                metaorder_size_q: tv_max,
+                daily_volume_vd: tv_one,
+                daily_volatility_sigma: tv_small,
+                y_prefactor: tv_one,
+                propagator_exponent_beta: tv_half,
+                propagator_scale_g0: tv_one,
+                regularization_tau0: tv_small,
+                temporary_impact_eta: tv_small,
+                risk_aversion_lambda: tv_small,
+                horizon: tv_one,
+                num_slices: 3,
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            try_evaluate_obizhaeva_wang_transient_impact_v16(&ObizhaevaWangTransientImpactSpec {
+                order_size: tv_max,
+                volatility: tv_two,
+                liquidity: tv_two,
+                resilience: tv_one,
+                horizon: tv_one,
+                permanent_impact: tv_two,
+            })
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
     }
 }

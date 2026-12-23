@@ -129,120 +129,123 @@ fn report_finite<T: Real>(report: &ClimateScenarioReport<T>) -> bool {
 pub fn try_evaluate_climate_stress<T: Real>(
     spec: &ClimateStressSpec<T>,
 ) -> Result<ClimateStressReport<T>, ClimateStressError> {
-    if spec.exposures.is_empty() {
-        return Err(ClimateStressError::EmptyExposures);
-    }
-    if spec.scenarios.is_empty() {
-        return Err(ClimateStressError::EmptyScenarios);
-    }
-    validate_nonnegative(spec.initial_capital, "initial_capital")?;
-    validate_positive(spec.risk_weighted_assets, "risk_weighted_assets")?;
-    validate_nonnegative(spec.initial_liquidity_buffer, "initial_liquidity_buffer")?;
-    validate_positive(
-        spec.baseline_liquidity_outflows,
-        "baseline_liquidity_outflows",
-    )?;
-    for exposure in &spec.exposures {
-        for (value, name) in [
-            (exposure.notional, "notional"),
-            (
-                exposure.physical_loss_sensitivity,
-                "physical_loss_sensitivity",
-            ),
-            (
-                exposure.transition_loss_sensitivity,
-                "transition_loss_sensitivity",
-            ),
-            (
-                exposure.physical_liquidity_sensitivity,
-                "physical_liquidity_sensitivity",
-            ),
-            (
-                exposure.transition_liquidity_sensitivity,
-                "transition_liquidity_sensitivity",
-            ),
-        ] {
-            validate_nonnegative(value, name)?;
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if spec.exposures.is_empty() {
+            return Err(ClimateStressError::EmptyExposures);
         }
-    }
-    for scenario in &spec.scenarios {
-        validate_positive(scenario.horizon_years, "horizon_years")?;
-        validate_nonnegative(scenario.physical_shock, "physical_shock")?;
-        validate_nonnegative(scenario.transition_shock, "transition_shock")?;
-        validate_nonnegative(scenario.liquidity_shock, "liquidity_shock")?;
-    }
-
-    let mut reports = Vec::with_capacity(spec.scenarios.len());
-    for scenario in &spec.scenarios {
-        let mut physical_loss = T::zero();
-        let mut transition_loss = T::zero();
-        let mut liquidity_impact = T::zero();
+        if spec.scenarios.is_empty() {
+            return Err(ClimateStressError::EmptyScenarios);
+        }
+        validate_nonnegative(spec.initial_capital, "initial_capital")?;
+        validate_positive(spec.risk_weighted_assets, "risk_weighted_assets")?;
+        validate_nonnegative(spec.initial_liquidity_buffer, "initial_liquidity_buffer")?;
+        validate_positive(
+            spec.baseline_liquidity_outflows,
+            "baseline_liquidity_outflows",
+        )?;
         for exposure in &spec.exposures {
-            physical_loss += exposure.notional
-                * exposure.physical_loss_sensitivity
-                * scenario.physical_shock
-                * scenario.horizon_years;
-            transition_loss += exposure.notional
-                * exposure.transition_loss_sensitivity
-                * scenario.transition_shock
-                * scenario.horizon_years;
-            liquidity_impact += exposure.notional
-                * (exposure.physical_liquidity_sensitivity * scenario.physical_shock
-                    + exposure.transition_liquidity_sensitivity * scenario.transition_shock)
-                * scenario.horizon_years;
+            for (value, name) in [
+                (exposure.notional, "notional"),
+                (
+                    exposure.physical_loss_sensitivity,
+                    "physical_loss_sensitivity",
+                ),
+                (
+                    exposure.transition_loss_sensitivity,
+                    "transition_loss_sensitivity",
+                ),
+                (
+                    exposure.physical_liquidity_sensitivity,
+                    "physical_liquidity_sensitivity",
+                ),
+                (
+                    exposure.transition_liquidity_sensitivity,
+                    "transition_liquidity_sensitivity",
+                ),
+            ] {
+                validate_nonnegative(value, name)?;
+            }
         }
-        let total_loss = physical_loss + transition_loss;
-        let stressed_capital = spec.initial_capital - total_loss;
-        let stressed_capital_ratio = stressed_capital / spec.risk_weighted_assets;
-        let stressed_liquidity_outflows = spec.baseline_liquidity_outflows
-            * (T::one() + scenario.liquidity_shock)
-            + liquidity_impact;
-        let stressed_liquidity_ratio = spec.initial_liquidity_buffer / stressed_liquidity_outflows;
-        let report = ClimateScenarioReport {
-            name: scenario.name.clone(),
-            horizon_years: scenario.horizon_years,
-            physical_loss,
-            transition_loss,
-            total_loss,
-            stressed_capital,
-            stressed_capital_ratio,
-            liquidity_impact,
-            stressed_liquidity_outflows,
-            stressed_liquidity_ratio,
+        for scenario in &spec.scenarios {
+            validate_positive(scenario.horizon_years, "horizon_years")?;
+            validate_nonnegative(scenario.physical_shock, "physical_shock")?;
+            validate_nonnegative(scenario.transition_shock, "transition_shock")?;
+            validate_nonnegative(scenario.liquidity_shock, "liquidity_shock")?;
+        }
+
+        let mut reports = Vec::with_capacity(spec.scenarios.len());
+        for scenario in &spec.scenarios {
+            let mut physical_loss = T::zero();
+            let mut transition_loss = T::zero();
+            let mut liquidity_impact = T::zero();
+            for exposure in &spec.exposures {
+                physical_loss += exposure.notional
+                    * exposure.physical_loss_sensitivity
+                    * scenario.physical_shock
+                    * scenario.horizon_years;
+                transition_loss += exposure.notional
+                    * exposure.transition_loss_sensitivity
+                    * scenario.transition_shock
+                    * scenario.horizon_years;
+                liquidity_impact += exposure.notional
+                    * (exposure.physical_liquidity_sensitivity * scenario.physical_shock
+                        + exposure.transition_liquidity_sensitivity * scenario.transition_shock)
+                    * scenario.horizon_years;
+            }
+            let total_loss = physical_loss + transition_loss;
+            let stressed_capital = spec.initial_capital - total_loss;
+            let stressed_capital_ratio = stressed_capital / spec.risk_weighted_assets;
+            let stressed_liquidity_outflows = spec.baseline_liquidity_outflows
+                * (T::one() + scenario.liquidity_shock)
+                + liquidity_impact;
+            let stressed_liquidity_ratio =
+                spec.initial_liquidity_buffer / stressed_liquidity_outflows;
+            let report = ClimateScenarioReport {
+                name: scenario.name.clone(),
+                horizon_years: scenario.horizon_years,
+                physical_loss,
+                transition_loss,
+                total_loss,
+                stressed_capital,
+                stressed_capital_ratio,
+                liquidity_impact,
+                stressed_liquidity_outflows,
+                stressed_liquidity_ratio,
+            };
+            if !report_finite(&report) {
+                return Err(ClimateStressError::NonFiniteResult);
+            }
+            reports.push(report);
+        }
+
+        let mut worst_capital_scenario = 0;
+        let mut worst_liquidity_scenario = 0;
+        for i in 1..reports.len() {
+            if reports[i].stressed_capital_ratio.val()
+                < reports[worst_capital_scenario].stressed_capital_ratio.val()
+            {
+                worst_capital_scenario = i;
+            }
+            if reports[i].stressed_liquidity_ratio.val()
+                < reports[worst_liquidity_scenario]
+                    .stressed_liquidity_ratio
+                    .val()
+            {
+                worst_liquidity_scenario = i;
+            }
+        }
+        let report = ClimateStressReport {
+            worst_capital_ratio: reports[worst_capital_scenario].stressed_capital_ratio,
+            worst_liquidity_ratio: reports[worst_liquidity_scenario].stressed_liquidity_ratio,
+            scenarios: reports,
+            worst_capital_scenario,
+            worst_liquidity_scenario,
         };
-        if !report_finite(&report) {
+        if !finite(&report.worst_capital_ratio) || !finite(&report.worst_liquidity_ratio) {
             return Err(ClimateStressError::NonFiniteResult);
         }
-        reports.push(report);
-    }
-
-    let mut worst_capital_scenario = 0;
-    let mut worst_liquidity_scenario = 0;
-    for i in 1..reports.len() {
-        if reports[i].stressed_capital_ratio.val()
-            < reports[worst_capital_scenario].stressed_capital_ratio.val()
-        {
-            worst_capital_scenario = i;
-        }
-        if reports[i].stressed_liquidity_ratio.val()
-            < reports[worst_liquidity_scenario]
-                .stressed_liquidity_ratio
-                .val()
-        {
-            worst_liquidity_scenario = i;
-        }
-    }
-    let report = ClimateStressReport {
-        worst_capital_ratio: reports[worst_capital_scenario].stressed_capital_ratio,
-        worst_liquidity_ratio: reports[worst_liquidity_scenario].stressed_liquidity_ratio,
-        scenarios: reports,
-        worst_capital_scenario,
-        worst_liquidity_scenario,
-    };
-    if !finite(&report.worst_capital_ratio) || !finite(&report.worst_liquidity_ratio) {
-        return Err(ClimateStressError::NonFiniteResult);
-    }
-    Ok(report)
+        Ok(report)
+    })
 }
 
 /// Convenience wrapper for callers that already satisfy the typed contract.

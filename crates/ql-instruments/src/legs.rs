@@ -144,7 +144,7 @@ impl ResolvedCouponLeg {
             .filter(move |&i| settlement.is_none_or(|d| self.payment_dates[i] > d))
     }
     pub fn npv_fixed_leg<T: Real>(&self, discount: &impl YieldTermStructure<T>) -> T {
-        self.fixed_pv(discount, None)
+        self.fixed_pv(discount, Some(discount.reference_date()))
     }
     pub(crate) fn fixed_pv<T: Real>(
         &self,
@@ -164,7 +164,7 @@ impl ResolvedCouponLeg {
         discount: &impl YieldTermStructure<T>,
         forward: &impl YieldTermStructure<T>,
     ) -> T {
-        self.floating_pv(discount, forward, None, true)
+        self.floating_pv(discount, forward, Some(discount.reference_date()), true)
     }
     pub(crate) fn floating_pv<T: Real>(
         &self,
@@ -207,9 +207,14 @@ impl ResolvedCouponLeg {
     pub fn npv_fixed_leg_simd(&self, discount: &impl YieldTermStructure<f64>) -> f64 {
         use core::simd::Simd;
         use core::simd::prelude::SimdFloat;
-        let mut total = Simd::<f64, 8>::splat(0.0);
-        let mut i = 0;
         let n = self.cashflow_len();
+        let ref_date = discount.reference_date();
+        let dates = &self.payment_dates[..n];
+        if !dates.windows(2).all(|w| w[0] <= w[1]) {
+            return self.fixed_pv(discount, Some(ref_date));
+        }
+        let mut i = dates.partition_point(|&d| d <= ref_date);
+        let mut total = Simd::<f64, 8>::splat(0.0);
         while i + 8 <= n {
             let notionals = Simd::<f64, 8>::from_slice(&self.notionals[i..i + 8]);
             let year_fractions = Simd::<f64, 8>::from_slice(&self.year_fractions[i..i + 8]);

@@ -16,8 +16,8 @@
 //!    [`DatedAccumulator`] + [`DatedTarf`] 2D Markov grid, [`DatedIndexCdsOption`] FEP +
 //!    [`decompose_credit_index_sensitivities`], and [`DatedAverageOis`] + [`DatedFixedBmaSwap`].
 
-use crate::ScenarioKind;
 use crate::prelude::*;
+use crate::{ScenarioKind, finite_clamp};
 use std::error::Error;
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
@@ -70,13 +70,6 @@ impl_from_err!(
 
 fn ensure(ok: bool, msg: &'static str) -> Result<(), CrossAssetDimTarfError> {
     if ok { Ok(()) } else { Err(msg.into()) }
-}
-fn finite_clamp(x: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
-    if x.is_finite() {
-        x.clamp(lo, hi)
-    } else {
-        fallback
-    }
 }
 fn peak(xs: &[f64]) -> f64 {
     xs.iter().copied().fold(0.0, f64::max)

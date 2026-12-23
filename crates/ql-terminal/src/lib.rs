@@ -1,4 +1,5 @@
-//! Terminal dashboard and umbrella SDK, including opt-in, proposal-only convertible stress snapshots.
+//! Terminal dashboard, standalone `--desk` / `--scenario` CLI renderers, and umbrella SDK,
+//! including opt-in, proposal-only convertible stress snapshots.
 
 pub mod prelude;
 
@@ -26,11 +27,13 @@ pub use capital_quote::*;
 /// Usage text for the terminal executable.  Keeping this as data makes the
 /// public parser pure and lets callers decide where (or whether) to display it.
 pub const TERMINAL_CLI_USAGE: &str = concat!(
-    "Usage: ql-terminal [--plain] [--dump-frame] [--snapshot] [--frames N]\n",
-    "  --plain       disable ANSI colors and alternate-screen control codes\n",
-    "  --dump-frame  render one snapshot for machine capture\n",
-    "  --snapshot    render all built-in scenarios once\n",
-    "  --frames N    render N interactive frames",
+    "Usage: ql-terminal [--plain] [--dump-frame] [--snapshot] [--frames N] [--desk NAME] [--scenario NAME]\n",
+    "  --plain           disable ANSI colors and alternate-screen control codes\n",
+    "  --dump-frame      render one snapshot for machine capture\n",
+    "  --snapshot        render all built-in scenarios once\n",
+    "  --frames N        render N interactive frames\n",
+    "  --desk NAME       render a standalone desk (orea|dim-tarf|cam-simm|xva-quote|frtb-qccp|frtb-drc|frtb-ctp-ima|sa-cva)\n",
+    "  --scenario NAME   select scenario (normal|vol-spike|curve-inversion|credit-blowout|stagflation)",
 );
 
 /// Parsed command-line options for the `ql-terminal` executable.
@@ -40,7 +43,12 @@ pub struct TerminalCli {
     pub snapshot: bool,
     pub dump_frame: bool,
     pub frames: Option<usize>,
+    pub desk: Option<DeskKind>,
+    pub scenario: Option<ScenarioKind>,
 }
+
+/// Backwards-compatible alias for [`TerminalCli`].
+pub type TerminalCliArgs = TerminalCli;
 
 /// Parse command-line arguments for the terminal executable.
 ///
@@ -54,6 +62,8 @@ where
     let mut snapshot = false;
     let mut dump_frame = false;
     let mut frames = None;
+    let mut desk = None;
+    let mut scenario = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -70,6 +80,18 @@ where
                         .map_err(|_| format!("invalid --frames value: {value}"))?,
                 );
             }
+            "--desk" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--desk requires a desk name".to_owned())?;
+                desk = Some(DeskKind::parse(&value)?);
+            }
+            "--scenario" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--scenario requires a scenario name".to_owned())?;
+                scenario = Some(parse_scenario_cli_arg(&value)?);
+            }
             "--help" | "-h" => {
                 return Ok(None);
             }
@@ -81,6 +103,8 @@ where
         snapshot,
         dump_frame,
         frames,
+        desk,
+        scenario,
     }))
 }
 
@@ -90,6 +114,15 @@ where
 use prelude::*;
 
 const BRAILLE_DOTS: [[u32; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+
+#[inline]
+pub(crate) fn finite_clamp(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
 
 pub mod sa_cva_quote;
 #[doc(hidden)]
@@ -112,3 +145,5 @@ pub mod cross_asset_dim_tarf_desk;
 pub use cross_asset_dim_tarf_desk::*;
 pub mod cam_implied_simm_mtm_desk;
 pub use cam_implied_simm_mtm_desk::*;
+pub mod desk_cli;
+pub use desk_cli::*;

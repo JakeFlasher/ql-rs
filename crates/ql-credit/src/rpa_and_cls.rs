@@ -2129,7 +2129,7 @@ fn mills_cf_tail(u: f64) -> f64 {
 }
 
 /// Exact `<T: Real>` log standard-normal CDF $\ln \Phi(z)$ with analytic 1st & 2nd jets.
-fn ln_norm_cdf<T: Real>(z: T) -> T {
+pub(crate) fn ln_norm_cdf<T: Real>(z: T) -> T {
     let z0 = z.val();
     let val = normal_log_cdf(z0);
     if !z.has_nonzero_derivative_lanes() {
@@ -2167,7 +2167,7 @@ fn ln_norm_cdf<T: Real>(z: T) -> T {
 
 /// Exact `<T: Real>` normal default threshold $x(H) = \Phi^{-1}(1 - e^{-H})$ for $H > 0$,
 /// using $\Phi(-x) = e^{-H}$ in the upper tail and exact 1st & 2nd jets via `lift_jet2`.
-fn cum_h_to_normal_quantile<T: Real>(h: T) -> T {
+pub(crate) fn cum_h_to_normal_quantile<T: Real>(h: T) -> T {
     let h0 = h.val();
     let x0 = if h0 <= 0.5 {
         inv_norm_cdf_f64(-(-h0).exp_m1())
@@ -2217,7 +2217,7 @@ fn cum_h_to_normal_quantile<T: Real>(h: T) -> T {
 
 /// Stable log Gaussian interval probability $\ln(\Phi(z_{\text{hi}}) - \Phi(z_{\text{lo}}))$
 /// for finite `z_lo < z_hi`, flipping upper-tail intervals via $\Phi(b) - \Phi(a) = \Phi(-a) - \Phi(-b)$.
-fn ln_phi_interval<T: Real>(z_lo: T, z_hi: T) -> T {
+pub(crate) fn ln_phi_interval<T: Real>(z_lo: T, z_hi: T) -> T {
     let (u, v) = if z_lo.val() + z_hi.val() > 0.0 {
         (-z_hi, -z_lo)
     } else {
@@ -2622,83 +2622,4 @@ where
             ic_breach_frequency: ic_n as f64 / (n_paths * n_dates) as f64,
         })
     })
-}
-
-#[cfg(test)]
-mod lrm_kernel_tests {
-    use super::*;
-    use ql_ad::Dual2;
-
-    #[test]
-    fn lrm_normal_kernels_dual2_match_central_fd_across_tails() {
-        for &z in &[-40.0, -10.0, -4.0, -1.5, 0.0, 1.5, 4.0, 10.0] {
-            let eps = 1e-5;
-            let v = ln_norm_cdf(Dual2::<1>::variable(z, 0));
-            let vp = ln_norm_cdf(Dual2::<1>::variable(z + eps, 0));
-            let vm = ln_norm_cdf(Dual2::<1>::variable(z - eps, 0));
-            let fd1 = (vp.val() - vm.val()) / (2.0 * eps);
-            let fd2 = (vp.d1[0] - vm.d1[0]) / (2.0 * eps);
-            assert!(
-                (v.d1[0] - fd1).abs() <= 1e-7 * fd1.abs().max(1.0),
-                "ln_norm_cdf d1 at z={z}: ad={} vs fd={fd1}",
-                v.d1[0]
-            );
-            assert!(
-                (v.d2[0][0] - fd2).abs() <= 1e-7 * fd2.abs().max(1.0),
-                "ln_norm_cdf d2 at z={z}: ad={} vs fd={fd2}",
-                v.d2[0][0]
-            );
-        }
-
-        for &h in &[1e-6, 0.05, 0.5, 3.0, 20.0, 35.0, 80.0] {
-            let eps = h * 1e-5;
-            let v = cum_h_to_normal_quantile(Dual2::<1>::variable(h, 0));
-            let vp = cum_h_to_normal_quantile(Dual2::<1>::variable(h + eps, 0));
-            let vm = cum_h_to_normal_quantile(Dual2::<1>::variable(h - eps, 0));
-            let fd1 = (vp.val() - vm.val()) / (2.0 * eps);
-            let fd2 = (vp.d1[0] - vm.d1[0]) / (2.0 * eps);
-            assert!(
-                (v.d1[0] - fd1).abs() <= 1e-6 * fd1.abs().max(1.0),
-                "cum_h_to_normal_quantile d1 at h={h}: ad={} vs fd={fd1}",
-                v.d1[0]
-            );
-            assert!(
-                (v.d2[0][0] - fd2).abs() <= 1e-6 * fd2.abs().max(1.0),
-                "cum_h_to_normal_quantile d2 at h={h}: ad={} vs fd={fd2}",
-                v.d2[0][0]
-            );
-        }
-
-        for &(a, b) in &[
-            (-12.5_f64, -12.0),
-            (-2.0, -0.5),
-            (-0.5, 0.5),
-            (12.0, 12.5),
-            (-1.0, -1.0 + 1e-6),
-        ] {
-            let eps = (b - a).min(1.0) * 1e-4;
-            let v = ln_phi_interval(Dual2::<2>::variable(a, 0), Dual2::<2>::variable(b, 1));
-            let f = |x: f64, y: f64| ln_phi_interval(x, y);
-            let fd_a = (f(a + eps, b) - f(a - eps, b)) / (2.0 * eps);
-            let fd_b = (f(a, b + eps) - f(a, b - eps)) / (2.0 * eps);
-            let fd_ab = (f(a + eps, b + eps) - f(a + eps, b - eps) - f(a - eps, b + eps)
-                + f(a - eps, b - eps))
-                / (4.0 * eps * eps);
-            assert!(
-                (v.d1[0] - fd_a).abs() <= 1e-5 * fd_a.abs().max(1.0),
-                "ln_phi_interval d/da at ({a},{b}): ad={} vs fd={fd_a}",
-                v.d1[0]
-            );
-            assert!(
-                (v.d1[1] - fd_b).abs() <= 1e-5 * fd_b.abs().max(1.0),
-                "ln_phi_interval d/db at ({a},{b}): ad={} vs fd={fd_b}",
-                v.d1[1]
-            );
-            assert!(
-                (v.d2[0][1] - fd_ab).abs() <= 1e-3 * fd_ab.abs().max(1.0),
-                "ln_phi_interval d2/(da db) at ({a},{b}): ad={} vs fd={fd_ab}",
-                v.d2[0][1]
-            );
-        }
-    }
 }

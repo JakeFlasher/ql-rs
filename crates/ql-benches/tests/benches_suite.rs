@@ -677,3 +677,22 @@ fn compact_suites_173_to_177_pass_symmetric_parity() {
         }
     }
 }
+
+#[test]
+fn single_sample_pair_uses_warmup_and_multi_sample_iqr_at_higher_scale() {
+    use ql_benches::{benchmark_mvncdf_plackett_expm_frechet_aaa, harness::with_config_override};
+
+    let row_scale_1 = benchmark_mvncdf_plackett_expm_frechet_aaa(1);
+    assert!(row_scale_1.parity_ok);
+    assert!(row_scale_1.baseline_median_ns > 0.0 && row_scale_1.sota_median_ns > 0.0);
+    assert_eq!(row_scale_1.baseline_iqr_ns, 0.0);
+
+    let row_scale_3 = benchmark_mvncdf_plackett_expm_frechet_aaa(3);
+    assert!(row_scale_3.parity_ok);
+    assert!(row_scale_3.baseline_median_ns > 0.0 && row_scale_3.sota_median_ns > 0.0);
+    assert!(row_scale_3.baseline_iqr_ns.is_finite() && row_scale_3.baseline_iqr_ns >= 0.0);
+    assert!(row_scale_3.sota_iqr_ns.is_finite() && row_scale_3.sota_iqr_ns >= 0.0);
+
+    let row_override = with_config_override(0, 0, || benchmark_mvncdf_plackett_expm_frechet_aaa(5));
+    assert!(!row_override.parity_ok && row_override.parity_diff.is_nan());
+}

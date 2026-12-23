@@ -1497,11 +1497,12 @@ fn supported_w15(
     domain: &[BondHaltQueueCoordinate],
 ) -> Result<(), Error> {
     let p = view.problem;
+    p.market.validate_for_pricing().map_err(CcbError::from)?;
     let spec = &p.contract.spec.spec;
     // The committed backend does not support a general coupled liquidation
     // mandate. This adapter certifies only a flat, recovery-free cash claim.
     if p.jumps.is_some()
-        || spec.credit_support.recovery_rate != 0.0
+        || p.contract.effective_recovery_rate(p.market) != 0.0
         || !spec.issuer_calls.is_empty()
         || !spec.holder_puts.is_empty()
         || !spec.corporate_actions.is_empty()
@@ -1523,7 +1524,6 @@ fn supported_w15(
     {
         return Err(Error::Unsupported("committed W15 adapter requires an inactive-conversion, ineffective-reset, recovery-free cash claim; queue/delivery/notice economics require another evaluator".into()));
     }
-    p.market.validate_for_pricing().map_err(CcbError::from)?;
     let rate = -p.market.discount_factor(1.0).ln();
     for (&t, &df) in p
         .market

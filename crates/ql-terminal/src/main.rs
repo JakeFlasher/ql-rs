@@ -1,7 +1,17 @@
-use ql_terminal::{DeskWorkstation, ScenarioKind, TERMINAL_CLI_USAGE, parse_terminal_cli_args};
+use ql_terminal::{
+    DeskWorkstation, ScenarioKind, TERMINAL_CLI_USAGE, parse_terminal_cli_args, render_desk_frame,
+};
 use std::io::{self, Write};
 use std::thread;
 use std::time::Duration;
+
+const ALL_SCENARIOS: [ScenarioKind; 5] = [
+    ScenarioKind::Normal,
+    ScenarioKind::RatesPlus50Bp,
+    ScenarioKind::EquityCrashMinus15Pct,
+    ScenarioKind::CreditWideningPlus100Bp,
+    ScenarioKind::StagflationPlus150Bp,
+];
 
 struct AlternateScreen;
 impl AlternateScreen {
@@ -30,15 +40,31 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Some(desk) = cli.desk {
+        let scenarios: Vec<ScenarioKind> = if cli.snapshot {
+            ALL_SCENARIOS.to_vec()
+        } else {
+            vec![cli.scenario.unwrap_or(ScenarioKind::Normal)]
+        };
+        for scenario in scenarios {
+            match render_desk_frame(desk, scenario, cli.plain) {
+                Ok(rendered) => {
+                    if io::stdout().write_all(rendered.as_bytes()).is_err() {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    eprintln!("error rendering desk `{}`: {error}", desk.as_str());
+                    std::process::exit(1);
+                }
+            }
+        }
+        let _ = io::stdout().flush();
+        return;
+    }
     let mut ws = DeskWorkstation::new();
     if cli.snapshot {
-        for scenario in [
-            ScenarioKind::Normal,
-            ScenarioKind::RatesPlus50Bp,
-            ScenarioKind::EquityCrashMinus15Pct,
-            ScenarioKind::CreditWideningPlus100Bp,
-            ScenarioKind::StagflationPlus150Bp,
-        ] {
+        for scenario in ALL_SCENARIOS {
             ws.set_scenario(scenario);
             let frame = ws.step_tick();
             let rendered = ws.render_dashboard(&frame, !cli.plain);
@@ -47,6 +73,9 @@ fn main() {
             }
         }
         return;
+    }
+    if let Some(scenario) = cli.scenario {
+        ws.set_scenario(scenario);
     }
     let n = if cli.dump_frame {
         1

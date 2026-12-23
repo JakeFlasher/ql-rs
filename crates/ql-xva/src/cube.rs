@@ -30,19 +30,7 @@ impl std::fmt::Display for CubeError {
 impl std::error::Error for CubeError {}
 
 pub(crate) fn hw_variance_factor<T: Real>(a: T, t: T) -> T {
-    // g(a,t) = (1-exp(-2 a t))/(2 a).  The Taylor branch keeps the
-    // derivatives of the zero mean-reversion limit in the AD scalar.
-    let x = a.val() * t.val();
-    if x.abs() < 1e-6 {
-        let t2 = t * t;
-        let t3 = t2 * t;
-        let t4 = t3 * t;
-        let t5 = t4 * t;
-        t - a * t2 + a * a * t3 * (2.0 / 3.0) - a * a * a * t4 / 3.0
-            + a * a * a * a * t5 * (2.0 / 15.0)
-    } else {
-        -(-a * (t * 2.0)).exp_m1() / (a * 2.0)
-    }
+    t * ql_math::ou_moments::decay_ratio(a * (t * 2.0))
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct NettingSetSwap {
@@ -253,34 +241,34 @@ fn try_simulate_hw1f_sets<T: Real, S: AsRef<[NettingSetSwap]>>(
     n_paths: usize,
     seed: u64,
 ) -> Result<NpvCube<T>, CubeError> {
-    if netting_sets.is_empty() {
-        return Err(CubeError::InvalidPathCount);
-    }
-    if !model.a.all_lanes_finite() || !model.sigma.all_lanes_finite() {
-        return Err(CubeError::NonFiniteInput("Hull-White parameters".into()));
-    }
-    if model.a.val() < 0.0 || model.sigma.val() < 0.0 {
-        return Err(CubeError::InvalidParameter(
-            "negative Hull-White parameter".into(),
-        ));
-    }
-    for swap in netting_sets.iter().flat_map(AsRef::as_ref) {
-        if !swap.notional.is_finite() || !swap.fixed_rate.is_finite() {
-            return Err(CubeError::NonFiniteInput("swap notional/rate".into()));
-        }
-        if swap.payment_times.len() != swap.accruals.len()
-            || swap
-                .payment_times
-                .iter()
-                .any(|t| !t.is_finite() || *t < 0.0)
-            || swap.payment_times.windows(2).any(|w| w[1] <= w[0])
-            || swap.accruals.iter().any(|x| !x.is_finite() || *x < 0.0)
-        {
-            return Err(CubeError::InvalidSwap("payment times/accruals".into()));
-        }
-    }
-    let cube = NpvCube::try_new(netting_sets.len(), times.to_vec(), n_paths)?;
     TapeScope::rollback_on_err(|| {
+        if netting_sets.is_empty() {
+            return Err(CubeError::InvalidPathCount);
+        }
+        if !model.a.all_lanes_finite() || !model.sigma.all_lanes_finite() {
+            return Err(CubeError::NonFiniteInput("Hull-White parameters".into()));
+        }
+        if model.a.val() < 0.0 || model.sigma.val() < 0.0 {
+            return Err(CubeError::InvalidParameter(
+                "negative Hull-White parameter".into(),
+            ));
+        }
+        for swap in netting_sets.iter().flat_map(AsRef::as_ref) {
+            if !swap.notional.is_finite() || !swap.fixed_rate.is_finite() {
+                return Err(CubeError::NonFiniteInput("swap notional/rate".into()));
+            }
+            if swap.payment_times.len() != swap.accruals.len()
+                || swap
+                    .payment_times
+                    .iter()
+                    .any(|t| !t.is_finite() || *t < 0.0)
+                || swap.payment_times.windows(2).any(|w| w[1] <= w[0])
+                || swap.accruals.iter().any(|x| !x.is_finite() || *x < 0.0)
+            {
+                return Err(CubeError::InvalidSwap("payment times/accruals".into()));
+            }
+        }
+        let cube = NpvCube::try_new(netting_sets.len(), times.to_vec(), n_paths)?;
         let cube = simulate_hw1f_netting_sets_cube(model, curve, netting_sets, cube, seed);
         if cube.data.iter().any(|x| !x.all_lanes_finite()) {
             return Err(CubeError::NonFiniteInput("simulated cube".into()));

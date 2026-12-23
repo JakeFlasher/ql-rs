@@ -34,8 +34,8 @@ pub struct BourgeyGatheralBergomiGuyonSmileReport<T: Real = f64> {
 
 #[doc(hidden)]
 pub fn gamma_real<T: Real>(z: T) -> T {
-    // Lanczos approximation, evaluated entirely in the scalar/AD domain.
-    let coeff = [
+    // Lanczos approximation with Euler reflection, evaluated entirely in the scalar/AD domain.
+    const COEFF: [f64; 9] = [
         0.9999999999998099,
         676.5203681218851,
         -1259.1392167224028,
@@ -46,14 +46,21 @@ pub fn gamma_real<T: Real>(z: T) -> T {
         9.984369578019572e-6,
         1.5056327351493116e-7,
     ];
-    let zz = z.max_val(T::from_f64(0.400001));
-    let mut x = T::from_f64(coeff[0]);
-    for (i, c) in coeff.iter().enumerate().skip(1) {
-        x += T::from_f64(*c) / (zz + T::from_f64(i as f64) - T::one());
+    if z.val() < 0.5 {
+        if z.val() < 0.0 && z.val() == z.val().trunc() {
+            return T::from_f64(f64::NAN);
+        }
+        let pi = T::from_f64(std::f64::consts::PI);
+        pi / ((pi * z).sin() * gamma_real(T::one() - z))
+    } else {
+        let zz = z - 1.0;
+        let mut x = T::from_f64(COEFF[0]);
+        for (i, &c) in COEFF.iter().enumerate().skip(1) {
+            x += T::from_f64(c) / (zz + i as f64);
+        }
+        let q = zz + 7.5;
+        T::from_f64((2.0 * std::f64::consts::PI).sqrt()) * q.pow(zz + 0.5) * (-q).exp() * x
     }
-    let g = T::from_f64(7.0);
-    let q = zz + g - T::from_f64(0.5);
-    T::from_f64(2.0 * std::f64::consts::PI).sqrt() * q.pow(zz - T::from_f64(0.5)) * (-q).exp() * x
 }
 
 pub fn evaluate_bourgey_gatheral_bergomi_guyon_expansion<T: Real>(

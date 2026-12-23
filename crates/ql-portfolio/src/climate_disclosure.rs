@@ -133,140 +133,142 @@ fn complete_data<T: Real>(
 pub fn try_evaluate_climate_disclosure<T: Real>(
     spec: &ClimateDisclosureSpec<T>,
 ) -> Result<ClimateDisclosureReport<T>, ClimateDisclosureError> {
-    if spec.exposures.is_empty() {
-        return Err(ClimateDisclosureError::EmptyExposures);
-    }
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if spec.exposures.is_empty() {
+            return Err(ClimateDisclosureError::EmptyExposures);
+        }
 
-    let mut total_exposure = T::zero();
-    let mut covered_exposure = T::zero();
-    let mut financed_scope1 = T::zero();
-    let mut financed_scope2 = T::zero();
-    let mut financed_scope3 = T::zero();
-    let mut weighted_intensity = T::zero();
-    let mut weighted_physical = T::zero();
-    let mut weighted_transition = T::zero();
-    let mut sectors: BTreeMap<String, (T, T, T, T, T)> = BTreeMap::new();
+        let mut total_exposure = T::zero();
+        let mut covered_exposure = T::zero();
+        let mut financed_scope1 = T::zero();
+        let mut financed_scope2 = T::zero();
+        let mut financed_scope3 = T::zero();
+        let mut weighted_intensity = T::zero();
+        let mut weighted_physical = T::zero();
+        let mut weighted_transition = T::zero();
+        let mut sectors: BTreeMap<String, (T, T, T, T, T)> = BTreeMap::new();
 
-    for exposure in &spec.exposures {
-        validate_amount(exposure.exposure, "exposure")?;
-        if !exposure.physical_risk_score.all_lanes_finite()
-            || !(0.0..=1.0).contains(&exposure.physical_risk_score.val())
+        for exposure in &spec.exposures {
+            validate_amount(exposure.exposure, "exposure")?;
+            if !exposure.physical_risk_score.all_lanes_finite()
+                || !(0.0..=1.0).contains(&exposure.physical_risk_score.val())
+            {
+                return Err(ClimateDisclosureError::InvalidRiskScore(
+                    "physical_risk_score",
+                ));
+            }
+            if !exposure.transition_risk_score.all_lanes_finite()
+                || !(0.0..=1.0).contains(&exposure.transition_risk_score.val())
+            {
+                return Err(ClimateDisclosureError::InvalidRiskScore(
+                    "transition_risk_score",
+                ));
+            }
+            validate_optional(exposure.enterprise_value, "enterprise_value")?;
+            validate_optional(exposure.scope1_emissions, "scope1_emissions")?;
+            validate_optional(exposure.scope2_emissions, "scope2_emissions")?;
+            validate_optional(exposure.scope3_emissions, "scope3_emissions")?;
+            validate_optional(exposure.revenue, "revenue")?;
+            let data = complete_data(exposure)?;
+
+            total_exposure += exposure.exposure;
+            weighted_physical += exposure.exposure * exposure.physical_risk_score;
+            weighted_transition += exposure.exposure * exposure.transition_risk_score;
+            let sector = sectors.entry(exposure.sector.clone()).or_insert((
+                T::zero(),
+                T::zero(),
+                T::zero(),
+                T::zero(),
+                T::zero(),
+            ));
+            sector.0 += exposure.exposure;
+            sector.3 += exposure.exposure * exposure.physical_risk_score;
+            sector.4 += exposure.exposure * exposure.transition_risk_score;
+
+            if let Some((enterprise_value, scope1, scope2, scope3, revenue)) = data {
+                let attribution = exposure.exposure / enterprise_value;
+                let f1 = attribution * scope1;
+                let f2 = attribution * scope2;
+                let f3 = attribution * scope3;
+                financed_scope1 += f1;
+                financed_scope2 += f2;
+                financed_scope3 += f3;
+                covered_exposure += exposure.exposure;
+                weighted_intensity += exposure.exposure * (scope1 + scope2) / revenue;
+                sector.1 += f1 + f2 + f3;
+            }
+        }
+        if total_exposure.val() <= 0.0 {
+            return Err(ClimateDisclosureError::ZeroDenominator);
+        }
+        let total_emissions = financed_scope1 + financed_scope2 + financed_scope3;
+        let mut sector_reports = Vec::with_capacity(sectors.len());
+        let mut largest_sector_index = 0;
+        for (index, (name, (exposure, emissions, _, physical, transition))) in
+            sectors.into_iter().enumerate()
         {
-            return Err(ClimateDisclosureError::InvalidRiskScore(
-                "physical_risk_score",
+            if exposure.val()
+                > sector_reports
+                    .get(largest_sector_index)
+                    .map(|(_, report): &(String, ClimateSectorReport<T>)| report.exposure.val())
+                    .unwrap_or(-1.0)
+            {
+                largest_sector_index = index;
+            }
+            sector_reports.push((
+                name,
+                ClimateSectorReport {
+                    exposure,
+                    exposure_share: exposure / total_exposure,
+                    financed_emissions: emissions,
+                    physical_risk: physical / exposure.max_val(T::from_f64(1e-300)),
+                    transition_risk: transition / exposure.max_val(T::from_f64(1e-300)),
+                },
             ));
         }
-        if !exposure.transition_risk_score.all_lanes_finite()
-            || !(0.0..=1.0).contains(&exposure.transition_risk_score.val())
-        {
-            return Err(ClimateDisclosureError::InvalidRiskScore(
-                "transition_risk_score",
-            ));
+        let report = ClimateDisclosureReport {
+            total_exposure,
+            emissions_coverage_ratio: covered_exposure / total_exposure,
+            financed_scope1_emissions: financed_scope1,
+            financed_scope2_emissions: financed_scope2,
+            financed_scope3_emissions: financed_scope3,
+            financed_emissions: total_emissions,
+            weighted_average_carbon_intensity: weighted_intensity / total_exposure,
+            weighted_physical_risk: weighted_physical / total_exposure,
+            weighted_transition_risk: weighted_transition / total_exposure,
+            sectors: sector_reports,
+            largest_sector_index,
+        };
+        let finite = [
+            report.total_exposure,
+            report.emissions_coverage_ratio,
+            report.financed_scope1_emissions,
+            report.financed_scope2_emissions,
+            report.financed_scope3_emissions,
+            report.financed_emissions,
+            report.weighted_average_carbon_intensity,
+            report.weighted_physical_risk,
+            report.weighted_transition_risk,
+        ]
+        .iter()
+        .all(|x| x.all_lanes_finite())
+            && report.sectors.iter().all(|(_, sector)| {
+                [
+                    sector.exposure,
+                    sector.exposure_share,
+                    sector.financed_emissions,
+                    sector.physical_risk,
+                    sector.transition_risk,
+                ]
+                .iter()
+                .all(|x| x.all_lanes_finite())
+            });
+        if finite {
+            Ok(report)
+        } else {
+            Err(ClimateDisclosureError::NonFiniteResult)
         }
-        validate_optional(exposure.enterprise_value, "enterprise_value")?;
-        validate_optional(exposure.scope1_emissions, "scope1_emissions")?;
-        validate_optional(exposure.scope2_emissions, "scope2_emissions")?;
-        validate_optional(exposure.scope3_emissions, "scope3_emissions")?;
-        validate_optional(exposure.revenue, "revenue")?;
-        let data = complete_data(exposure)?;
-
-        total_exposure += exposure.exposure;
-        weighted_physical += exposure.exposure * exposure.physical_risk_score;
-        weighted_transition += exposure.exposure * exposure.transition_risk_score;
-        let sector = sectors.entry(exposure.sector.clone()).or_insert((
-            T::zero(),
-            T::zero(),
-            T::zero(),
-            T::zero(),
-            T::zero(),
-        ));
-        sector.0 += exposure.exposure;
-        sector.3 += exposure.exposure * exposure.physical_risk_score;
-        sector.4 += exposure.exposure * exposure.transition_risk_score;
-
-        if let Some((enterprise_value, scope1, scope2, scope3, revenue)) = data {
-            let attribution = exposure.exposure / enterprise_value;
-            let f1 = attribution * scope1;
-            let f2 = attribution * scope2;
-            let f3 = attribution * scope3;
-            financed_scope1 += f1;
-            financed_scope2 += f2;
-            financed_scope3 += f3;
-            covered_exposure += exposure.exposure;
-            weighted_intensity += exposure.exposure * (scope1 + scope2) / revenue;
-            sector.1 += f1 + f2 + f3;
-        }
-    }
-    if total_exposure.val() <= 0.0 {
-        return Err(ClimateDisclosureError::ZeroDenominator);
-    }
-    let total_emissions = financed_scope1 + financed_scope2 + financed_scope3;
-    let mut sector_reports = Vec::with_capacity(sectors.len());
-    let mut largest_sector_index = 0;
-    for (index, (name, (exposure, emissions, _, physical, transition))) in
-        sectors.into_iter().enumerate()
-    {
-        if exposure.val()
-            > sector_reports
-                .get(largest_sector_index)
-                .map(|(_, report): &(String, ClimateSectorReport<T>)| report.exposure.val())
-                .unwrap_or(-1.0)
-        {
-            largest_sector_index = index;
-        }
-        sector_reports.push((
-            name,
-            ClimateSectorReport {
-                exposure,
-                exposure_share: exposure / total_exposure,
-                financed_emissions: emissions,
-                physical_risk: physical / exposure.max_val(T::from_f64(1e-300)),
-                transition_risk: transition / exposure.max_val(T::from_f64(1e-300)),
-            },
-        ));
-    }
-    let report = ClimateDisclosureReport {
-        total_exposure,
-        emissions_coverage_ratio: covered_exposure / total_exposure,
-        financed_scope1_emissions: financed_scope1,
-        financed_scope2_emissions: financed_scope2,
-        financed_scope3_emissions: financed_scope3,
-        financed_emissions: total_emissions,
-        weighted_average_carbon_intensity: weighted_intensity / total_exposure,
-        weighted_physical_risk: weighted_physical / total_exposure,
-        weighted_transition_risk: weighted_transition / total_exposure,
-        sectors: sector_reports,
-        largest_sector_index,
-    };
-    let finite = [
-        report.total_exposure,
-        report.emissions_coverage_ratio,
-        report.financed_scope1_emissions,
-        report.financed_scope2_emissions,
-        report.financed_scope3_emissions,
-        report.financed_emissions,
-        report.weighted_average_carbon_intensity,
-        report.weighted_physical_risk,
-        report.weighted_transition_risk,
-    ]
-    .iter()
-    .all(|x| x.all_lanes_finite())
-        && report.sectors.iter().all(|(_, sector)| {
-            [
-                sector.exposure,
-                sector.exposure_share,
-                sector.financed_emissions,
-                sector.physical_risk,
-                sector.transition_risk,
-            ]
-            .iter()
-            .all(|x| x.all_lanes_finite())
-        });
-    if finite {
-        Ok(report)
-    } else {
-        Err(ClimateDisclosureError::NonFiniteResult)
-    }
+    })
 }
 
 pub fn evaluate_climate_disclosure<T: Real>(

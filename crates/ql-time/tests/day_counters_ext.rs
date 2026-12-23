@@ -303,6 +303,7 @@ fn year_fraction_to_date_bulk_roundtrip_rounding_and_errors() {
     let brazil = Arc::new(BitsetCalendar::brazil_settlement());
     let dcs = [
         DayCounter::Act365Fixed,
+        DayCounter::Act365Leap,
         DayCounter::Act365NoLeap,
         DayCounter::Act360,
         DayCounter::Act360IncludeLast,
@@ -383,4 +384,65 @@ fn year_fraction_to_date_bulk_roundtrip_rounding_and_errors() {
         year_fraction_to_date(&DayCounter::Act365FixedCanadian, d1, 0.5),
         Err(TimeError::InvalidDayCount(_))
     ));
+}
+
+#[test]
+fn act365_leap_feb29_bounds_monotonicity_and_roundtrip() {
+    let dc = DayCounter::Act365Leap;
+
+    // ISDA 2006 §4.16(i) / ICMA half-open (a, b] inclusion of Feb 29.
+    let cases = [
+        (d(2024, 2, 28), d(2024, 2, 29), 1.0 / 366.0),
+        (d(2024, 2, 29), d(2024, 3, 1), 1.0 / 365.0),
+        (d(2023, 2, 28), d(2024, 2, 28), 365.0 / 365.0),
+        (d(2023, 2, 28), d(2024, 2, 29), 366.0 / 366.0),
+        (d(2023, 2, 28), d(2024, 3, 1), 367.0 / 366.0),
+        (d(2023, 2, 28), d(2024, 3, 2), 368.0 / 366.0),
+        (d(2024, 2, 29), d(2025, 2, 28), 365.0 / 365.0),
+        (d(2024, 2, 29), d(2025, 3, 1), 366.0 / 365.0),
+    ];
+    for (a, b, expected) in cases {
+        let got = dc.year_fraction(a, b, None, None);
+        assert!(
+            (got - expected).abs() <= 1e-15,
+            "{a}..{b}: got {got:.17}, expected {expected:.17}"
+        );
+        assert_eq!(dc.year_fraction(b, a, None, None), -got);
+    }
+
+    // Monotonicity and year_fraction_to_date round-trip across leap boundaries.
+    for (start, end) in [
+        (d(2023, 2, 28), d(2024, 3, 2)),
+        (d(2024, 2, 29), d(2025, 3, 1)),
+        (d(2024, 2, 28), d(2024, 2, 29)),
+        (d(2024, 2, 29), d(2024, 3, 1)),
+    ] {
+        let mut prev = 0.0;
+        for serial in start.days()..=end.days() {
+            let cur = Date::from_days(serial);
+            let t = dc.year_fraction(start, cur, None, None);
+            assert!(
+                t >= prev,
+                "Act365Leap decreased at {start}..{cur}: {t:.17} < {prev:.17}"
+            );
+            prev = t;
+            let inv = dc.year_fraction_to_date(start, t).unwrap();
+            let t_inv = dc.year_fraction(start, inv, None, None);
+            assert!(
+                (t - t_inv).abs() <= 42.0 * f64::EPSILON * t.abs().max(1.0),
+                "Act365Leap roundtrip {start}..{cur} (inv={inv}): {t:.17} vs {t_inv:.17}"
+            );
+        }
+    }
+
+    // Exact single-day inversion on both sides of Feb 29.
+    for (start, end) in [
+        (d(2024, 2, 28), d(2024, 2, 29)),
+        (d(2024, 2, 29), d(2024, 3, 1)),
+    ] {
+        let t = dc.year_fraction(start, end, None, None);
+        assert_eq!(dc.year_fraction_to_date(start, t), Ok(end));
+        let t_rev = dc.year_fraction(end, start, None, None);
+        assert_eq!(dc.year_fraction_to_date(end, t_rev), Ok(start));
+    }
 }

@@ -123,9 +123,9 @@ impl<T: Real> CallableFixedRateBond<T> {
             })
     }
 
-    /// Forward clean price, yield and modified duration of the remaining
-    /// bond cashflows at an exercise date under a flat yield `rate`.
-    fn forward_bond_data(&self, exercise: T, rate: T) -> (T, T, T) {
+    /// Forward dirty price, accrued interest, yield and modified duration of the
+    /// remaining bond cashflows at an exercise date under a flat yield `rate`.
+    fn forward_bond_data(&self, exercise: T, rate: T) -> (T, T, T, T) {
         let mut price0 = T::zero();
         let mut weighted = T::zero();
         if self.maturity.val() >= exercise.val() - 1e-12 {
@@ -154,18 +154,19 @@ impl<T: Real> CallableFixedRateBond<T> {
                 .enumerate()
                 .map(|(i, &t)| (t, self.coupon_amount(i))),
         );
-        (price0 - accrued, rate, duration)
+        (price0, accrued, rate, duration)
     }
     pub fn black_callable_bond_price(&self, rate: T, yield_vol: T) -> T {
         let p0 = self.straight_bond_npv(rate);
         let mut call_value = T::zero();
         let mut put_value = T::zero();
         for c in &self.schedule {
-            let (forward, y_fwd, duration) = self.forward_bond_data(c.exercise_time, rate);
+            let (dirty_forward, accrued, y_fwd, duration) =
+                self.forward_bond_data(c.exercise_time, rate);
             let sigma_p = yield_vol * duration * y_fwd.abs();
             let option = black76_price(
-                forward,
-                c.clean_strike,
+                dirty_forward,
+                c.clean_strike + accrued,
                 sigma_p,
                 c.exercise_time,
                 (-rate * c.exercise_time).exp(),

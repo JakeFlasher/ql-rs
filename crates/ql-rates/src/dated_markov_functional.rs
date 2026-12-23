@@ -3702,7 +3702,6 @@ impl<T: Real> DatedMarkovFunctional<T> {
     }
 
     /// Zero-coupon bond call/put option (`Gaussian1dModel::zerobondOption`).
-    #[allow(clippy::too_many_arguments)]
     pub fn zerobond_option<C: YieldTermStructure<T> + ?Sized>(
         &self,
         expiry: Date,
@@ -4117,7 +4116,6 @@ impl<T: Real> DatedMarkovFunctional<T> {
 
     /// Price a physical `DatedBermudanSwaption<T>` via backward induction over standardized state
     /// grids, matching `QuantLib::Gaussian1dSwaptionEngine`.
-    #[allow(clippy::too_many_arguments)]
     pub fn price_bermudan_swaption<
         F: YieldTermStructure<T> + ?Sized,
         D: YieldTermStructure<T> + ?Sized,

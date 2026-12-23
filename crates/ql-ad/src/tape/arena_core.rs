@@ -988,13 +988,26 @@ impl TapeScope {
         )
     }
 
+    /// Replace the active recording in the current scope with a fresh tape.
+    ///
+    /// Outer suspended [`TapeGuard`] scopes remain preserved on the guard stack
+    /// and are restored when the enclosing guard closes. Panics if called while
+    /// the active tape is borrowed inside [`Self::with_active`].
     pub fn start_recording() {
         Self::start_recording_with_capacity(0);
     }
+    /// Replace the active recording in the current scope with a fresh tape of
+    /// preallocated `capacity`.
+    ///
+    /// Outer suspended [`TapeGuard`] scopes remain preserved on the guard stack
+    /// and are restored when the enclosing guard closes. Panics if called while
+    /// the active tape is borrowed inside [`Self::with_active`].
     pub fn start_recording_with_capacity(capacity: usize) {
         let tape = ArenaTape::with_capacity(capacity);
         ACTIVE.with(|a| {
-            let mut slot = a.borrow_mut();
+            let mut slot = a.try_borrow_mut().expect(
+                "cannot call TapeScope::start_recording while the active tape is borrowed inside TapeScope::with_active",
+            );
             if let Some(previous) = slot.as_mut() {
                 previous.release_recording();
             }
@@ -1003,9 +1016,14 @@ impl TapeScope {
             SECOND_ORDER_DEMAND.with(|d| d.set(false));
         });
     }
+    /// Stop and return the active recording in the current scope, if any.
+    ///
+    /// Panics if called while the active tape is borrowed inside [`Self::with_active`].
     pub fn stop_recording() -> Option<ArenaTape<f64>> {
         ACTIVE.with(|a| {
-            let mut slot = a.borrow_mut();
+            let mut slot = a.try_borrow_mut().expect(
+                "cannot call TapeScope::stop_recording while the active tape is borrowed inside TapeScope::with_active",
+            );
             if let Some(tape) = slot.as_mut() {
                 finish_recording(tape);
             }

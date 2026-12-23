@@ -30,14 +30,14 @@ type Jet1<T> = crate::jet::Jet1<T, false>;
 // ---------------------------------------------------------------------------
 
 #[derive(Copy, Clone, Debug, PartialEq)]
-struct Cplx<T: Real> {
-    re: T,
-    im: T,
+pub(crate) struct Cplx<T: Real> {
+    pub(crate) re: T,
+    pub(crate) im: T,
 }
 
 impl<T: Real> Cplx<T> {
     #[inline]
-    fn zero() -> Self {
+    pub(crate) fn zero() -> Self {
         Self {
             re: T::zero(),
             im: T::zero(),
@@ -45,7 +45,7 @@ impl<T: Real> Cplx<T> {
     }
 
     #[inline]
-    fn one() -> Self {
+    pub(crate) fn one() -> Self {
         Self {
             re: T::one(),
             im: T::zero(),
@@ -53,17 +53,17 @@ impl<T: Real> Cplx<T> {
     }
 
     #[inline]
-    fn from_real(re: T) -> Self {
+    pub(crate) fn from_real(re: T) -> Self {
         Self { re, im: T::zero() }
     }
 
     #[inline]
-    fn new(re: T, im: T) -> Self {
+    pub(crate) fn new(re: T, im: T) -> Self {
         Self { re, im }
     }
 
     #[inline]
-    fn add(self, rhs: Self) -> Self {
+    pub(crate) fn add(self, rhs: Self) -> Self {
         Self {
             re: self.re + rhs.re,
             im: self.im + rhs.im,
@@ -71,7 +71,7 @@ impl<T: Real> Cplx<T> {
     }
 
     #[inline]
-    fn sub(self, rhs: Self) -> Self {
+    pub(crate) fn sub(self, rhs: Self) -> Self {
         Self {
             re: self.re - rhs.re,
             im: self.im - rhs.im,
@@ -79,7 +79,7 @@ impl<T: Real> Cplx<T> {
     }
 
     #[inline]
-    fn mul(self, rhs: Self) -> Self {
+    pub(crate) fn mul(self, rhs: Self) -> Self {
         Self {
             re: self.re * rhs.re - self.im * rhs.im,
             im: self.re * rhs.im + self.im * rhs.re,
@@ -87,7 +87,7 @@ impl<T: Real> Cplx<T> {
     }
 
     #[inline]
-    fn scale(self, s: T) -> Self {
+    pub(crate) fn scale(self, s: T) -> Self {
         Self {
             re: self.re * s,
             im: self.im * s,
@@ -95,7 +95,7 @@ impl<T: Real> Cplx<T> {
     }
 
     #[inline]
-    fn scale_f64(self, s: f64) -> Self {
+    pub(crate) fn scale_f64(self, s: f64) -> Self {
         Self {
             re: self.re * s,
             im: self.im * s,
@@ -103,19 +103,19 @@ impl<T: Real> Cplx<T> {
     }
 
     #[inline]
-    fn norm_sq(self) -> T {
+    pub(crate) fn norm_sq(self) -> T {
         self.re * self.re + self.im * self.im
     }
 
     #[inline]
-    fn primal_norm_sq(self) -> f64 {
+    pub(crate) fn primal_norm_sq(self) -> f64 {
         let r = self.re.val();
         let i = self.im.val();
         r * r + i * i
     }
 
     #[inline]
-    fn div(self, rhs: Self) -> Self {
+    pub(crate) fn div(self, rhs: Self) -> Self {
         let den = rhs.norm_sq();
         Self {
             re: (self.re * rhs.re + self.im * rhs.im) / den,
@@ -124,7 +124,7 @@ impl<T: Real> Cplx<T> {
     }
 
     #[inline]
-    fn exp(self) -> Self {
+    pub(crate) fn exp(self) -> Self {
         let r = self.re.exp();
         Self {
             re: r * self.im.cos(),
@@ -134,7 +134,7 @@ impl<T: Real> Cplx<T> {
 
     /// Evaluates `exp(self) - 1` without cancellation near `0`.
     #[inline]
-    fn expm1(self) -> Self {
+    pub(crate) fn expm1(self) -> Self {
         if self.primal_norm_sq() <= 0.04 {
             let mut p = Self::one();
             for k in (2..=18).rev() {
@@ -148,7 +148,7 @@ impl<T: Real> Cplx<T> {
 
     /// Principal square root on `C \ (-inf, 0]` (`re > 0` or `im != 0`), smooth across `im = 0`.
     #[inline]
-    fn sqrt_cut_plane(self) -> Self {
+    pub(crate) fn sqrt_cut_plane(self) -> Self {
         let r = self.norm_sq().sqrt();
         let w_re = ((r + self.re) * 0.5).sqrt();
         let w_im = self.im / (w_re * 2.0);
@@ -157,7 +157,7 @@ impl<T: Real> Cplx<T> {
 
     /// Principal square root with `Re >= 0` across `C \ {0}`, avoiding cancellation for `Re < 0`.
     #[inline]
-    fn sqrt_right_half(self) -> Self {
+    pub(crate) fn sqrt_right_half(self) -> Self {
         let r = self.norm_sq().sqrt();
         if self.re.val() >= 0.0 {
             let w_re = ((r + self.re) * 0.5).sqrt();
@@ -173,7 +173,7 @@ impl<T: Real> Cplx<T> {
 
     /// Principal logarithm on `C \ (-inf, 0]` via half-angle `atan`.
     #[inline]
-    fn ln_cut_plane(self) -> Self {
+    pub(crate) fn ln_cut_plane(self) -> Self {
         let r2 = self.norm_sq();
         let r = r2.sqrt();
         let arg = (self.im / (r + self.re)).atan() * 2.0;
@@ -186,7 +186,7 @@ impl<T: Real> Cplx<T> {
 
 /// Evaluates `(1 - exp(-z)) / z` on `C` with an 18-term Maclaurin series near `z = 0`.
 #[inline]
-fn cplx_decay_ratio<T: Real>(z: Cplx<T>) -> Cplx<T> {
+pub(crate) fn cplx_decay_ratio<T: Real>(z: Cplx<T>) -> Cplx<T> {
     if z.primal_norm_sq() <= 0.04 {
         let mut p = Cplx::one();
         for k in (2..=18).rev() {
@@ -200,7 +200,7 @@ fn cplx_decay_ratio<T: Real>(z: Cplx<T>) -> Cplx<T> {
 
 /// Evaluates `ln(1 + w) / w` on `C \ (-inf, -1]` with a 16-term Maclaurin series near `w = 0`.
 #[inline]
-fn cplx_log1p_over_x<T: Real>(w: Cplx<T>) -> Cplx<T> {
+pub(crate) fn cplx_log1p_over_x<T: Real>(w: Cplx<T>) -> Cplx<T> {
     if w.primal_norm_sq() <= 1e-4 {
         let mut p = Cplx::from_real(T::from_f64(-1.0 / 16.0));
         for k in (1..16).rev() {

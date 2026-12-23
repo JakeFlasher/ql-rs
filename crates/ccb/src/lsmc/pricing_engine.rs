@@ -401,17 +401,7 @@ pub(super) fn price_lsmc_cb_internal(
         })
         .collect::<Vec<_>>();
     let auto_reset_floor = auto_reset_floor(contract);
-    let base_recovery = market
-        .credit_recovery
-        .unwrap_or(contract.spec.spec.default_terms.recovery_rate)
-        .clamp(0.0, 1.0);
-    let recovery_rate = if contract.spec.spec.credit_support.secured
-        || contract.spec.spec.credit_support.guarantor.is_some()
-    {
-        (base_recovery + 0.25 * (1.0 - base_recovery)).clamp(0.0, 1.0)
-    } else {
-        base_recovery
-    };
+    let recovery_rate = contract.effective_recovery_rate(market);
     let equity_loss = dynamics.map_or(
         contract.spec.spec.default_terms.equity_loss.clamp(0.0, 1.0),
         LsmcDynamics::equity_loss,

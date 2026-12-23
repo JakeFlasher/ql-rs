@@ -1,7 +1,7 @@
 use crate::LevyModel;
 use ql_ad::Real;
 use ql_instruments::OptionType;
-use ql_vol::black_scholes_price;
+use ql_vol::{black_scholes_price, gamma_real};
 
 const GL8_NODES: [f64; 8] = [
     -0.9602898564975363,
@@ -36,7 +36,7 @@ impl<T: Real> CgmyProcess<T> {
     pub fn validate_martingale_domain(&self) -> Result<(), &'static str> {
         if [self.sigma, self.c, self.g, self.m, self.y]
             .iter()
-            .any(|x| !x.val().is_finite())
+            .any(|x| !x.all_lanes_finite())
         {
             return Err("CGMY parameters must be finite");
         }
@@ -54,46 +54,15 @@ impl<T: Real> CgmyProcess<T> {
         Ok(())
     }
 
-    /// Lanczos gamma approximation evaluated in the AD scalar type.  CGMY
-    /// uses Gamma(2-Y)/(Y(Y-1)); keeping the approximation in `T` preserves
-    /// curvature Greeks with respect to `Y` instead of lifting a finite
-    /// difference constant from f64.
-    fn gamma_lanczos(z: T) -> T {
-        const C: [f64; 9] = [
-            0.9999999999998099,
-            676.5203681218851,
-            -1259.1392167224028,
-            771.3234287776531,
-            -176.6150291621406,
-            12.507343278686905,
-            -0.13857109526572012,
-            9.984369578019572e-6,
-            1.5056327351493116e-7,
-        ];
-        // All production CGMY calibrations have 0 < Y < 2, hence 2-Y > 0;
-        // the reflection branch is retained for a well-defined generic API.
-        if z.val() < 0.5 {
-            let pi = T::from_f64(std::f64::consts::PI);
-            pi / ((pi * z).sin() * Self::gamma_lanczos(T::one() - z))
-        } else {
-            let zz = z - 1.0;
-            let mut x = T::from_f64(C[0]);
-            for (i, &ci) in C.iter().enumerate().skip(1) {
-                x += T::from_f64(ci) / (zz + i as f64);
-            }
-            let t = zz + 7.5;
-            T::from_f64((2.0 * std::f64::consts::PI).sqrt()) * t.pow(zz + 0.5) * (-t).exp() * x
-        }
-    }
     fn gamma_neg_y(&self) -> T {
-        Self::gamma_lanczos(T::from_f64(2.0) - self.y) / (self.y * (self.y - 1.0))
+        gamma_real(T::from_f64(2.0) - self.y) / (self.y * (self.y - 1.0))
     }
 
     // C * integral_0^eps z^(p-1) exp(-a*z) dz, p=2-Y in (0,2).
     fn small_jump_integral(&self, a: T, eps: T, factor: T) -> Result<T, crate::QlError> {
         let p = T::from_f64(2.0) - self.y;
         let x = a * eps;
-        if !x.val().is_finite() {
+        if !x.all_lanes_finite() {
             return Err(crate::QlError::InvalidArgument(
                 "unrepresentable CGMY tempering scale",
             ));
@@ -125,7 +94,7 @@ impl<T: Real> CgmyProcess<T> {
             for depth in [32, 64, 128, 256] {
                 let next = fraction(depth);
                 if (next.val() - previous.val()).abs() <= 2e-16 * next.val().abs() {
-                    let full = self.c * (-p * a.ln()).exp() * Self::gamma_lanczos(p);
+                    let full = self.c * (-p * a.ln()).exp() * gamma_real(p);
                     return Ok(full - factor * p * (-x).exp() * next);
                 }
                 previous = next;
@@ -187,7 +156,7 @@ impl<T: Real> LevyModel<T> for CgmyProcess<T> {
             let (gr, gi) = increment(gb, u);
             let m0 = self.m * self.expm1_over_y_minus_one(self.m.ln(), T::zero()).0;
             let g0 = self.g * self.expm1_over_y_minus_one(self.g.ln(), T::zero()).0;
-            let scale = self.c * Self::gamma_lanczos(T::from_f64(2.0) - self.y) / self.y;
+            let scale = self.c * gamma_real(T::from_f64(2.0) - self.y) / self.y;
             return (
                 self.sigma * self.sigma * (beta * beta - u * u) * 0.5
                     + scale * ((mr - m0) + (gr - g0)),
@@ -214,7 +183,7 @@ impl<T: Real> LevyModel<T> for CgmyProcess<T> {
         (re, im)
     }
     fn cumulants(&self, r: T, q: T, t: T) -> (T, T, T) {
-        let gy = Self::gamma_lanczos(T::from_f64(2.0) - self.y);
+        let gy = gamma_real(T::from_f64(2.0) - self.y);
         let om = self.martingale_compensator();
         let delta = self.y - 1.0;
         let mean_factor = if delta.val().abs() < 1e-3 {
@@ -303,7 +272,7 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
             || s.fourier_step_eta <= 0.0
             || !s.log_strike_step_lambda.is_finite()
             || s.log_strike_step_lambda <= 0.0
-            || !s.small_jump_cutoff_eps.val().is_finite()
+            || !s.small_jump_cutoff_eps.all_lanes_finite()
             || s.small_jump_cutoff_eps.val() <= 0.0
             || s.small_jump_cutoff_eps.val() > 3.0
         {
@@ -336,7 +305,7 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
         )?;
         let p = &s.process;
         let two_m_y = T::from_f64(2.0) - p.y;
-        let gy = CgmyProcess::<T>::gamma_lanczos(two_m_y);
+        let gy = gamma_real(two_m_y);
         // Unit-time cumulants are the stationary rates, without dividing by T.
         let (kappa1, kappa2, kappa4) = p.cumulants(s.risk_free_rate, s.dividend_yield, T::one());
         let (c1, c2, c4) = (kappa1 * s.expiry, kappa2 * s.expiry, kappa4 * s.expiry);
@@ -361,7 +330,7 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
         let c_eps_factor = p.c * eps.pow(two_m_y) / two_m_y;
         // A positive jump intensity has strictly positive small-jump variance.
         // Finiteness alone does not detect loss of this quantity to underflow.
-        if !c_eps_factor.val().is_finite() || (p.c.val() > 0.0 && c_eps_factor.val() == 0.0) {
+        if !c_eps_factor.all_lanes_finite() || (p.c.val() > 0.0 && c_eps_factor.val() == 0.0) {
             return Err(crate::QlError::InvalidArgument(
                 "unrepresentable CGMY small-jump variance",
             ));
@@ -506,7 +475,7 @@ pub fn try_evaluate_cgmy_fractional_fft_and_pide<T: Real>(
             small_jump_diffusion_variance: sj,
             pide_nonlocal_jump_generator_atm: non,
         };
-        if report.outputs().any(|x| !x.val().is_finite())
+        if report.outputs().any(|x| !x.all_lanes_finite())
             || (p.c.val() > 0.0 && report.small_jump_diffusion_variance.val() == 0.0)
         {
             return Err(crate::QlError::InvalidArgument(

@@ -137,49 +137,51 @@ pub struct OptimalExecutionReport<T: Real> {
 pub fn try_almgren_chriss_execution<T: Real>(
     s: &AlmgrenChrissSpec<T>,
 ) -> Result<OptimalExecutionReport<T>, AllocationError> {
-    if s.num_steps == 0 || s.horizon.val() <= 0. || s.temporary_impact.val() <= 0. {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    let n = s.num_steps;
-    let dt = s.horizon / T::from_f64(n as f64);
-    let eta_tilde =
-        (s.temporary_impact - s.permanent_impact * dt * 0.5).max_val(T::from_f64(1e-12));
-    let q = s.risk_aversion * s.volatility * s.volatility * dt * dt / eta_tilde;
-    let u = T::one() + q * 0.5;
-    let kappa = (u + (u * u - T::one()).max_val(T::zero()).sqrt()).ln() / dt;
-    let inv_sinh_kh = T::one() / (kappa * s.horizon).sinh();
-    let mut times = Vec::with_capacity(n + 1);
-    let mut inv = Vec::with_capacity(n + 1);
-    for i in 0..=n {
-        let t = dt * T::from_f64(i as f64);
-        times.push(t.val());
-        let x = if q.val().abs() < 1e-10 {
-            s.initial_inventory * (1. - i as f64 / n as f64)
-        } else {
-            s.initial_inventory * (kappa * (s.horizon - t)).sinh() * inv_sinh_kh
-        };
-        inv.push(x)
-    }
-    let trades = (1..=n).map(|i| inv[i - 1] - inv[i]).collect::<Vec<_>>();
-    let mut cost = s.permanent_impact * s.initial_inventory * s.initial_inventory * 0.5;
-    let mut sum = T::zero();
-    for x in &trades {
-        sum += *x * *x;
-    }
-    cost -= s.permanent_impact * sum * 0.5;
-    cost += s.temporary_impact / dt * sum;
-    let mut var = T::zero();
-    for x in inv.iter().take(n).skip(1) {
-        var += *x * *x;
-    }
-    var *= s.volatility * s.volatility * dt;
-    Ok(OptimalExecutionReport {
-        times,
-        inventory_schedule: inv,
-        trade_schedule: trades,
-        expected_cost: cost,
-        cost_variance: var,
-        mean_variance_utility: cost + s.risk_aversion * var,
+    TapeScope::rollback_on_err(|| {
+        if s.num_steps == 0 || s.horizon.val() <= 0. || s.temporary_impact.val() <= 0. {
+            return Err(AllocationError::InvalidDimensions);
+        }
+        let n = s.num_steps;
+        let dt = s.horizon / T::from_f64(n as f64);
+        let eta_tilde =
+            (s.temporary_impact - s.permanent_impact * dt * 0.5).max_val(T::from_f64(1e-12));
+        let q = s.risk_aversion * s.volatility * s.volatility * dt * dt / eta_tilde;
+        let u = T::one() + q * 0.5;
+        let kappa = (u + (u * u - T::one()).max_val(T::zero()).sqrt()).ln() / dt;
+        let inv_sinh_kh = T::one() / (kappa * s.horizon).sinh();
+        let mut times = Vec::with_capacity(n + 1);
+        let mut inv = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let t = dt * T::from_f64(i as f64);
+            times.push(t.val());
+            let x = if q.val().abs() < 1e-10 {
+                s.initial_inventory * (1. - i as f64 / n as f64)
+            } else {
+                s.initial_inventory * (kappa * (s.horizon - t)).sinh() * inv_sinh_kh
+            };
+            inv.push(x)
+        }
+        let trades = (1..=n).map(|i| inv[i - 1] - inv[i]).collect::<Vec<_>>();
+        let mut cost = s.permanent_impact * s.initial_inventory * s.initial_inventory * 0.5;
+        let mut sum = T::zero();
+        for x in &trades {
+            sum += *x * *x;
+        }
+        cost -= s.permanent_impact * sum * 0.5;
+        cost += s.temporary_impact / dt * sum;
+        let mut var = T::zero();
+        for x in inv.iter().take(n).skip(1) {
+            var += *x * *x;
+        }
+        var *= s.volatility * s.volatility * dt;
+        Ok(OptimalExecutionReport {
+            times,
+            inventory_schedule: inv,
+            trade_schedule: trades,
+            expected_cost: cost,
+            cost_variance: var,
+            mean_variance_utility: cost + s.risk_aversion * var,
+        })
     })
 }
 
@@ -190,102 +192,104 @@ pub fn almgren_chriss_execution<T: Real>(s: &AlmgrenChrissSpec<T>) -> OptimalExe
 pub fn try_obizhaeva_wang_execution<T: Real>(
     s: &ObizhaevaWangSpec<T>,
 ) -> Result<OptimalExecutionReport<T>, AllocationError> {
-    let n = s.trade_times.len();
-    if n < 2
-        || s.trade_times.windows(2).any(|w| w[1] <= w[0])
-        || s.resilience_speed.val() <= 0.0
-        || s.transient_impact.val() < 0.0
-        || s.temporary_impact.val() < 0.0
-    {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    let m = n - 1;
-    let t0 = s.trade_times[0];
-    let volatility_sq = s.volatility * s.volatility;
-    let mut ker_mat = vec![T::zero(); m * m];
-    for i in 0..m {
-        for j in 0..=i {
-            let dt_ij = T::from_f64((s.trade_times[i] - s.trade_times[j]).abs());
-            let ker = s.transient_impact * (-s.resilience_speed * dt_ij).exp();
-            ker_mat[i * m + j] = ker;
-            ker_mat[j * m + i] = ker;
+    TapeScope::rollback_on_err(|| {
+        let n = s.trade_times.len();
+        if n < 2
+            || s.trade_times.windows(2).any(|w| w[1] <= w[0])
+            || s.resilience_speed.val() <= 0.0
+            || s.transient_impact.val() < 0.0
+            || s.temporary_impact.val() < 0.0
+        {
+            return Err(AllocationError::InvalidDimensions);
         }
-    }
-    let mut a = vec![vec![T::zero(); m]; m];
-    let mut b = vec![T::one(); m];
-    for i in 0..m {
-        for j in 0..m {
-            let ker = ker_mat[i * m + j];
-            let t_cov = T::from_f64(s.trade_times[i.min(j)] - t0);
-            let mut h_ij = ker + s.risk_aversion * volatility_sq * t_cov * 2.0;
-            if i == j {
-                h_ij += s.temporary_impact * 2.0 + T::from_f64(1e-10);
-            }
-            a[i][j] = h_ij;
-        }
-    }
-    for k in 0..m {
-        let mut piv = k;
-        for r in (k + 1)..m {
-            if a[r][k].abs().val() > a[piv][k].abs().val() {
-                piv = r;
+        let m = n - 1;
+        let t0 = s.trade_times[0];
+        let volatility_sq = s.volatility * s.volatility;
+        let mut ker_mat = vec![T::zero(); m * m];
+        for i in 0..m {
+            for j in 0..=i {
+                let dt_ij = T::from_f64((s.trade_times[i] - s.trade_times[j]).abs());
+                let ker = s.transient_impact * (-s.resilience_speed * dt_ij).exp();
+                ker_mat[i * m + j] = ker;
+                ker_mat[j * m + i] = ker;
             }
         }
-        a.swap(k, piv);
-        b.swap(k, piv);
-        let diag = a[k][k];
-        for r in (k + 1)..m {
-            let f = a[r][k] / diag;
-            b[r] = b[r] - f * b[k];
-            for c in k..m {
-                let akc = a[k][c];
-                a[r][c] -= f * akc;
+        let mut a = vec![vec![T::zero(); m]; m];
+        let mut b = vec![T::one(); m];
+        for i in 0..m {
+            for j in 0..m {
+                let ker = ker_mat[i * m + j];
+                let t_cov = T::from_f64(s.trade_times[i.min(j)] - t0);
+                let mut h_ij = ker + s.risk_aversion * volatility_sq * t_cov * 2.0;
+                if i == j {
+                    h_ij += s.temporary_impact * 2.0 + T::from_f64(1e-10);
+                }
+                a[i][j] = h_ij;
             }
         }
-    }
-    let mut y = vec![T::zero(); m];
-    for i in (0..m).rev() {
-        let mut sum = b[i];
-        for j in (i + 1)..m {
-            sum -= a[i][j] * y[j];
+        for k in 0..m {
+            let mut piv = k;
+            for r in (k + 1)..m {
+                if a[r][k].abs().val() > a[piv][k].abs().val() {
+                    piv = r;
+                }
+            }
+            a.swap(k, piv);
+            b.swap(k, piv);
+            let diag = a[k][k];
+            for r in (k + 1)..m {
+                let f = a[r][k] / diag;
+                b[r] = b[r] - f * b[k];
+                for c in k..m {
+                    let akc = a[k][c];
+                    a[r][c] -= f * akc;
+                }
+            }
         }
-        y[i] = sum / a[i][i];
-    }
-    let y_sum = y
-        .iter()
-        .copied()
-        .fold(T::zero(), |acc, z| acc + z)
-        .max_val(T::from_f64(1e-12));
-    let trades: Vec<T> = y
-        .into_iter()
-        .map(|yi| s.initial_inventory * yi / y_sum)
-        .collect();
-    let mut inv = Vec::with_capacity(n);
-    let mut left = s.initial_inventory;
-    inv.push(left);
-    for x in &trades {
-        left -= *x;
+        let mut y = vec![T::zero(); m];
+        for i in (0..m).rev() {
+            let mut sum = b[i];
+            for j in (i + 1)..m {
+                sum -= a[i][j] * y[j];
+            }
+            y[i] = sum / a[i][i];
+        }
+        let y_sum = y
+            .iter()
+            .copied()
+            .fold(T::zero(), |acc, z| acc + z)
+            .max_val(T::from_f64(1e-12));
+        let trades: Vec<T> = y
+            .into_iter()
+            .map(|yi| s.initial_inventory * yi / y_sum)
+            .collect();
+        let mut inv = Vec::with_capacity(n);
+        let mut left = s.initial_inventory;
         inv.push(left);
-    }
-    let mut cost = T::zero();
-    for i in 0..m {
-        cost += s.temporary_impact * trades[i] * trades[i];
-        for j in 0..m {
-            cost += ker_mat[i * m + j] * trades[i] * trades[j] * 0.5;
+        for x in &trades {
+            left -= *x;
+            inv.push(left);
         }
-    }
-    let mut var = T::zero();
-    for k in 0..m {
-        let dt_k = T::from_f64(s.trade_times[k + 1] - s.trade_times[k]);
-        var += volatility_sq * dt_k * inv[k + 1] * inv[k + 1];
-    }
-    Ok(OptimalExecutionReport {
-        times: s.trade_times.clone(),
-        inventory_schedule: inv,
-        trade_schedule: trades,
-        expected_cost: cost,
-        cost_variance: var,
-        mean_variance_utility: cost + s.risk_aversion * var,
+        let mut cost = T::zero();
+        for i in 0..m {
+            cost += s.temporary_impact * trades[i] * trades[i];
+            for j in 0..m {
+                cost += ker_mat[i * m + j] * trades[i] * trades[j] * 0.5;
+            }
+        }
+        let mut var = T::zero();
+        for k in 0..m {
+            let dt_k = T::from_f64(s.trade_times[k + 1] - s.trade_times[k]);
+            var += volatility_sq * dt_k * inv[k + 1] * inv[k + 1];
+        }
+        Ok(OptimalExecutionReport {
+            times: s.trade_times.clone(),
+            inventory_schedule: inv,
+            trade_schedule: trades,
+            expected_cost: cost,
+            cost_variance: var,
+            mean_variance_utility: cost + s.risk_aversion * var,
+        })
     })
 }
 
@@ -488,92 +492,94 @@ pub struct DarkLitRoutingReport<T: Real> {
 pub fn try_optimal_dark_lit_execution<T: Real>(
     s: &DarkLitRoutingSpec<T>,
 ) -> Result<DarkLitRoutingReport<T>, AllocationError> {
-    if s.num_steps == 0
-        || !s.initial_inventory.val().is_finite()
-        || !s.horizon.val().is_finite()
-        || s.horizon.val() <= 0.0
-        || !s.volatility.val().is_finite()
-        || s.volatility.val() < 0.0
-        || !s.lit_temporary_impact.val().is_finite()
-        || s.lit_temporary_impact.val() <= 0.0
-        || !s.lit_permanent_impact.val().is_finite()
-        || !s.dark_fill_intensity.val().is_finite()
-        || s.dark_fill_intensity.val() < 0.0
-        || !s.risk_aversion.val().is_finite()
-        || s.risk_aversion.val() < 0.0
-    {
-        return Err(AllocationError::InvalidDimensions);
-    }
-    let n = s.num_steps;
-    let t_cap = s.horizon;
-    let eta = s.lit_temporary_impact;
-    let theta = s.dark_fill_intensity;
-    let phi = s.risk_aversion * s.volatility * s.volatility;
-    let half_theta = theta * 0.5;
-    let gamma = (half_theta * half_theta + phi / eta)
-        .max_val(T::from_f64(1e-16))
-        .sqrt();
-    let gt = gamma * t_cap;
-    let sh_gt = (gt.exp() - (-gt).exp()) * T::from_f64(0.5);
-    let gamma_sq = gamma * gamma;
-    let t_cap_sq = t_cap * t_cap;
-    let inv_t_cap = T::one() / t_cap;
+    TapeScope::rollback_on_err(|| {
+        if s.num_steps == 0
+            || !s.initial_inventory.val().is_finite()
+            || !s.horizon.val().is_finite()
+            || s.horizon.val() <= 0.0
+            || !s.volatility.val().is_finite()
+            || s.volatility.val() < 0.0
+            || !s.lit_temporary_impact.val().is_finite()
+            || s.lit_temporary_impact.val() <= 0.0
+            || !s.lit_permanent_impact.val().is_finite()
+            || !s.dark_fill_intensity.val().is_finite()
+            || s.dark_fill_intensity.val() < 0.0
+            || !s.risk_aversion.val().is_finite()
+            || s.risk_aversion.val() < 0.0
+        {
+            return Err(AllocationError::InvalidDimensions);
+        }
+        let n = s.num_steps;
+        let t_cap = s.horizon;
+        let eta = s.lit_temporary_impact;
+        let theta = s.dark_fill_intensity;
+        let phi = s.risk_aversion * s.volatility * s.volatility;
+        let half_theta = theta * 0.5;
+        let gamma = (half_theta * half_theta + phi / eta)
+            .max_val(T::from_f64(1e-16))
+            .sqrt();
+        let gt = gamma * t_cap;
+        let sh_gt = (gt.exp() - (-gt).exp()) * T::from_f64(0.5);
+        let gamma_sq = gamma * gamma;
+        let t_cap_sq = t_cap * t_cap;
+        let inv_t_cap = T::one() / t_cap;
 
-    let mut times = Vec::with_capacity(n + 1);
-    let mut pre_fill = Vec::with_capacity(n + 1);
-    let mut exp_inv = Vec::with_capacity(n + 1);
-    let mut lit_rate = Vec::with_capacity(n + 1);
-    let mut dark_orders = Vec::with_capacity(n + 1);
+        let mut times = Vec::with_capacity(n + 1);
+        let mut pre_fill = Vec::with_capacity(n + 1);
+        let mut exp_inv = Vec::with_capacity(n + 1);
+        let mut lit_rate = Vec::with_capacity(n + 1);
+        let mut dark_orders = Vec::with_capacity(n + 1);
 
-    for k in 0..=n {
-        let frac = (k as f64) / (n as f64);
-        let t_f64 = s.horizon.val() * frac;
-        times.push(t_f64);
-        let t = t_cap * frac;
-        let rem = t_cap * (1.0 - frac);
-        let (ratio_sinh, rate_factor) = if gt.val().abs() < 1e-4 {
-            let r_s =
-                T::from_f64(1.0 - frac) * (T::one() + gamma_sq * (rem * rem - t_cap_sq) / 6.0);
-            let r_v = inv_t_cap * (T::one() + gamma_sq * (rem * rem * 3.0 - t_cap_sq) / 6.0)
-                - half_theta * r_s;
-            (r_s, r_v)
+        for k in 0..=n {
+            let frac = (k as f64) / (n as f64);
+            let t_f64 = s.horizon.val() * frac;
+            times.push(t_f64);
+            let t = t_cap * frac;
+            let rem = t_cap * (1.0 - frac);
+            let (ratio_sinh, rate_factor) = if gt.val().abs() < 1e-4 {
+                let r_s =
+                    T::from_f64(1.0 - frac) * (T::one() + gamma_sq * (rem * rem - t_cap_sq) / 6.0);
+                let r_v = inv_t_cap * (T::one() + gamma_sq * (rem * rem * 3.0 - t_cap_sq) / 6.0)
+                    - half_theta * r_s;
+                (r_s, r_v)
+            } else {
+                let g_rem = gamma * rem;
+                let eg = g_rem.exp();
+                let emg = (-g_rem).exp();
+                let sh_rem = (eg - emg) * T::from_f64(0.5);
+                let ch_rem = (eg + emg) * T::from_f64(0.5);
+                let r_s = sh_rem / sh_gt;
+                let r_v = (gamma * ch_rem - half_theta * sh_rem) / sh_gt;
+                (r_s, r_v)
+            };
+            let exp_ht = (half_theta * t).exp();
+            let x_pre = s.initial_inventory * exp_ht * ratio_sinh;
+            let x_exp = s.initial_inventory * (-half_theta * t).exp() * ratio_sinh;
+            let v_lit = s.initial_inventory * exp_ht * rate_factor;
+            pre_fill.push(x_pre);
+            exp_inv.push(x_exp);
+            lit_rate.push(v_lit);
+            dark_orders.push(x_pre);
+        }
+
+        let coth_term = if gt.val().abs() < 1e-4 {
+            (T::one() / t_cap) * (T::one() + gt * gt / 3.0 - gt * gt * gt * gt / 45.0)
         } else {
-            let g_rem = gamma * rem;
-            let eg = g_rem.exp();
-            let emg = (-g_rem).exp();
-            let sh_rem = (eg - emg) * T::from_f64(0.5);
-            let ch_rem = (eg + emg) * T::from_f64(0.5);
-            let r_s = sh_rem / sh_gt;
-            let r_v = (gamma * ch_rem - half_theta * sh_rem) / sh_gt;
-            (r_s, r_v)
+            let e2 = (gt * 2.0).exp();
+            gamma * (e2 + T::one()) / (e2 - T::one())
         };
-        let exp_ht = (half_theta * t).exp();
-        let x_pre = s.initial_inventory * exp_ht * ratio_sinh;
-        let x_exp = s.initial_inventory * (-half_theta * t).exp() * ratio_sinh;
-        let v_lit = s.initial_inventory * exp_ht * rate_factor;
-        pre_fill.push(x_pre);
-        exp_inv.push(x_exp);
-        lit_rate.push(v_lit);
-        dark_orders.push(x_pre);
-    }
+        let perm_cost = s.lit_permanent_impact * s.initial_inventory * s.initial_inventory * 0.5;
+        let expected_total_cost =
+            eta * s.initial_inventory * s.initial_inventory * (coth_term - half_theta) + perm_cost;
 
-    let coth_term = if gt.val().abs() < 1e-4 {
-        (T::one() / t_cap) * (T::one() + gt * gt / 3.0 - gt * gt * gt * gt / 45.0)
-    } else {
-        let e2 = (gt * 2.0).exp();
-        gamma * (e2 + T::one()) / (e2 - T::one())
-    };
-    let perm_cost = s.lit_permanent_impact * s.initial_inventory * s.initial_inventory * 0.5;
-    let expected_total_cost =
-        eta * s.initial_inventory * s.initial_inventory * (coth_term - half_theta) + perm_cost;
-
-    Ok(DarkLitRoutingReport {
-        times,
-        pre_fill_inventory_schedule: pre_fill,
-        expected_inventory_schedule: exp_inv,
-        lit_trading_rate_schedule: lit_rate,
-        dark_pool_order_schedule: dark_orders,
-        expected_total_cost,
+        Ok(DarkLitRoutingReport {
+            times,
+            pre_fill_inventory_schedule: pre_fill,
+            expected_inventory_schedule: exp_inv,
+            lit_trading_rate_schedule: lit_rate,
+            dark_pool_order_schedule: dark_orders,
+            expected_total_cost,
+        })
     })
 }
 

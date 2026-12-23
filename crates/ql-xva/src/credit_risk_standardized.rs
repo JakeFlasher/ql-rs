@@ -258,54 +258,56 @@ fn base_risk_weight<T: Real>(e: &CreditExposure<T>) -> Result<T, StandardizedCre
 pub fn try_evaluate_standardized_credit_risk<T: Real>(
     spec: &StandardizedCreditRiskSpec<T>,
 ) -> Result<StandardizedCreditRiskReport<T>, StandardizedCreditRiskError> {
-    if !spec.capital_ratio.all_lanes_finite() || spec.capital_ratio.val() < 0.0 {
-        return Err(StandardizedCreditRiskError::InvalidCapitalRatio);
-    }
-    let mut reports = Vec::with_capacity(spec.exposures.len());
-    let mut total = T::zero();
-    let mut rwa = T::zero();
-    for e in &spec.exposures {
-        validate_amount(e.amount, "amount")?;
-        validate_amount(e.specific_provisions, "specific_provisions")?;
-        validate_amount(e.collateral, "collateral")?;
-        if !e.collateral_haircut.all_lanes_finite()
-            || !(0.0..=1.0).contains(&e.collateral_haircut.val())
-        {
-            return Err(StandardizedCreditRiskError::InvalidInput(
-                "collateral_haircut",
-            ));
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !spec.capital_ratio.all_lanes_finite() || spec.capital_ratio.val() < 0.0 {
+            return Err(StandardizedCreditRiskError::InvalidCapitalRatio);
         }
-        if e.specific_provisions > e.amount {
-            return Err(StandardizedCreditRiskError::InvalidInput(
-                "specific_provisions",
-            ));
+        let mut reports = Vec::with_capacity(spec.exposures.len());
+        let mut total = T::zero();
+        let mut rwa = T::zero();
+        for e in &spec.exposures {
+            validate_amount(e.amount, "amount")?;
+            validate_amount(e.specific_provisions, "specific_provisions")?;
+            validate_amount(e.collateral, "collateral")?;
+            if !e.collateral_haircut.all_lanes_finite()
+                || !(0.0..=1.0).contains(&e.collateral_haircut.val())
+            {
+                return Err(StandardizedCreditRiskError::InvalidInput(
+                    "collateral_haircut",
+                ));
+            }
+            if e.specific_provisions > e.amount {
+                return Err(StandardizedCreditRiskError::InvalidInput(
+                    "specific_provisions",
+                ));
+            }
+            let weight = base_risk_weight(e)?;
+            let provision_adjusted = (e.amount - e.specific_provisions).max_val(T::zero());
+            let collateral_value = e.collateral * (T::one() - e.collateral_haircut);
+            let adjusted = (provision_adjusted - collateral_value).max_val(T::zero());
+            let exposure_rwa = adjusted * weight;
+            total += provision_adjusted;
+            rwa += exposure_rwa;
+            reports.push(CreditExposureReport {
+                class: e.class,
+                risk_weight: weight,
+                gross_exposure: e.amount,
+                provision_adjusted_exposure: provision_adjusted,
+                collateral_adjusted_exposure: adjusted,
+                risk_weighted_assets: exposure_rwa,
+            });
         }
-        let weight = base_risk_weight(e)?;
-        let provision_adjusted = (e.amount - e.specific_provisions).max_val(T::zero());
-        let collateral_value = e.collateral * (T::one() - e.collateral_haircut);
-        let adjusted = (provision_adjusted - collateral_value).max_val(T::zero());
-        let exposure_rwa = adjusted * weight;
-        total += provision_adjusted;
-        rwa += exposure_rwa;
-        reports.push(CreditExposureReport {
-            class: e.class,
-            risk_weight: weight,
-            gross_exposure: e.amount,
-            provision_adjusted_exposure: provision_adjusted,
-            collateral_adjusted_exposure: adjusted,
-            risk_weighted_assets: exposure_rwa,
-        });
-    }
-    let capital = rwa * spec.capital_ratio;
-    if [total, rwa, capital].iter().any(|x| !x.all_lanes_finite()) {
-        return Err(StandardizedCreditRiskError::NonFiniteResult);
-    }
-    Ok(StandardizedCreditRiskReport {
-        exposures: reports,
-        total_exposure: total,
-        total_risk_weighted_assets: rwa,
-        capital_requirement: capital,
-        capital_ratio: spec.capital_ratio,
+        let capital = rwa * spec.capital_ratio;
+        if [total, rwa, capital].iter().any(|x| !x.all_lanes_finite()) {
+            return Err(StandardizedCreditRiskError::NonFiniteResult);
+        }
+        Ok(StandardizedCreditRiskReport {
+            exposures: reports,
+            total_exposure: total,
+            total_risk_weighted_assets: rwa,
+            capital_requirement: capital,
+            capital_ratio: spec.capital_ratio,
+        })
     })
 }
 

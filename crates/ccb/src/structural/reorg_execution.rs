@@ -2598,7 +2598,7 @@ pub fn verify_cb_eb_reorg_execution_deviation_v12(
     )
 }
 
-/// Explicit source split; aggregate V11 receipts alone cannot identify a mixed history.
+/// Explicit source split; aggregate prior receipts alone cannot identify a mixed history.
 #[derive(Clone, Debug)]
 pub struct ReorgPriorReceiptSplitV12 {
     pub claim_id: String,

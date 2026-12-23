@@ -5,8 +5,8 @@
 //! scenario-sensitive, headless-printable workstation ([`CamImpliedSimmMtmDesk`] /
 //! [`CamImpliedSimmMtmSnapshot`]) powering Tab `#153`.
 
-use crate::ScenarioKind;
 use crate::prelude::*;
+use crate::{ScenarioKind, finite_clamp};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Write as _};
@@ -54,13 +54,6 @@ type DeskResult<T> = Result<T, CamImpliedSimmMtmError>;
 
 fn ensure(ok: bool, msg: &'static str) -> DeskResult<()> {
     if ok { Ok(()) } else { Err(msg.into()) }
-}
-fn finite_clamp(x: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
-    if x.is_finite() {
-        x.clamp(lo, hi)
-    } else {
-        fallback
-    }
 }
 macro_rules! all_ok { ($($c:expr);+ $(;)?) => { true $(&& ($c))+ }; }
 macro_rules! all_fin { ($($x:expr);+ $(;)?) => { true $(&& $x.is_finite())+ }; }

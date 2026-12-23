@@ -24,13 +24,16 @@ and incomplete clones. The other research checkouts, `books/` and `papers/`
 are optional.
 
 To inspect the desk workstation, print one plain-text frame. Replace
-`--dump-frame` with `--snapshot` for five market scenarios or `--frames 10`
-for ten ticks. Omit `--plain` for ANSI rendering.
+`--dump-frame` with `--snapshot` for five market scenarios, `--frames 10`
+for ten ticks, `--scenario <name>` to select a scenario directly, or
+`--desk <name>` to render a standalone specialized desk. Omit `--plain` for
+ANSI rendering.
 The frame flags adjusted inputs, default curves and prior portfolio marks.
 Unavailable tab metrics display as `n/a`.
 
 ```sh
 cargo run --release --locked -p ql-terminal -- --dump-frame --plain
+cargo run --release --locked -p ql-terminal -- --desk orea --plain
 ```
 
 ## Find a crate
@@ -87,7 +90,7 @@ differences checks the derivative of the implemented formula. See the
 
 The harness runs 210 ordered workloads. Thirteen repeat the same calculation
 to check repeatability and are excluded from speedup summaries. A separate
-registry covers 20 additional parity checks. See the
+registry covers 25 additional parity checks. See the
 [methodology](knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md) and
 [generated scorecard](crates/ql-benches/BENCHMARK_RESULTS.md).
 

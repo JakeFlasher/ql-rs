@@ -33507,3 +33507,139 @@ fn option_adjusted_spread_dual2_mixed_partial_and_tapevar_zero_brent_trace() {
         tape.clear();
     }
 }
+
+#[test]
+fn resolved_coupon_leg_excludes_settled_coupons_and_simd_matches_scalar() {
+    use ql_curves::FlatForwardCurve;
+    use ql_instruments::{SwapType, VanillaSwapSpec};
+    use ql_time::{BitsetCalendar, BusinessDayConvention, Date, DayCounter, Period};
+    use std::sync::Arc;
+
+    let cal = Arc::new(BitsetCalendar::target());
+    let effective = Date::from_ymd(2024, 1, 1).unwrap();
+    let termination = Date::from_ymd(2034, 1, 1).unwrap();
+    let base_spec = VanillaSwapSpec {
+        effective_date: effective,
+        termination_date: termination,
+        notional: 1_000_000.0,
+        fixed_rate_or_coupon: 0.04,
+        fixed_tenor: Period::Months(6),
+        float_tenor: Period::Months(3),
+        calendar: cal,
+        bdc: BusinessDayConvention::ModifiedFollowing,
+        fixed_dc: DayCounter::Thirty360Us,
+        float_dc: DayCounter::Act360,
+        swap_type: SwapType::Payer,
+    };
+
+    // Resolve once at effective to pick an exact historical payment date as valuation date.
+    let probe = base_spec.clone().resolve(effective);
+    let settled_boundary = probe.fixed_leg.payment_dates[4];
+    assert!(settled_boundary > effective && settled_boundary < termination);
+
+    for side in [SwapType::Payer, SwapType::Receiver] {
+        let mut spec = base_spec.clone();
+        spec.swap_type = side;
+        let resolved = spec.resolve(settled_boundary);
+        let d = FlatForwardCurve::new(settled_boundary, 0.035);
+        let f = FlatForwardCurve::new(settled_boundary, 0.042);
+
+        let fixed_npv = resolved.fixed_leg.npv_fixed_leg(&d);
+        let fixed_simd = resolved.fixed_leg.npv_fixed_leg_simd(&d);
+        let float_npv = resolved.floating_leg.npv_floating_leg(&d, &f);
+        let swap_npv = resolved.npv(&d, &f);
+
+        // At least 5 fixed coupons are settled (including payment_date == reference_date),
+        // and > 8 remain so both the 8-lane SIMD loop and scalar tail execute.
+        let remaining = resolved
+            .fixed_leg
+            .payment_dates
+            .iter()
+            .filter(|&&dt| dt > settled_boundary)
+            .count();
+        assert!(remaining > 8 && remaining < resolved.fixed_leg.len());
+
+        let expected_swap = match side {
+            SwapType::Payer => float_npv - fixed_npv,
+            SwapType::Receiver => fixed_npv - float_npv,
+        };
+        assert!(
+            (expected_swap - swap_npv).abs() < 1e-9,
+            "side={side:?}: legs={expected_swap} vs swap={swap_npv}"
+        );
+        assert!(
+            (fixed_simd - fixed_npv).abs() < 1e-9,
+            "side={side:?}: simd={fixed_simd} vs scalar={fixed_npv}"
+        );
+
+        // Unsorted payment_dates edge case: interleave settled and future coupons.
+        let mut unsorted = resolved.fixed_leg.clone();
+        let n = unsorted.len();
+        let perm: Vec<usize> = (0..n)
+            .map(|k| if k % 2 == 0 { k / 2 } else { n - 1 - k / 2 })
+            .collect();
+        unsorted.payment_dates = perm
+            .iter()
+            .map(|&i| resolved.fixed_leg.payment_dates[i])
+            .collect();
+        unsorted.accrual_start_dates = perm
+            .iter()
+            .map(|&i| resolved.fixed_leg.accrual_start_dates[i])
+            .collect();
+        unsorted.accrual_end_dates = perm
+            .iter()
+            .map(|&i| resolved.fixed_leg.accrual_end_dates[i])
+            .collect();
+        unsorted.fixing_dates = perm
+            .iter()
+            .map(|&i| resolved.fixed_leg.fixing_dates[i])
+            .collect();
+        unsorted.year_fractions = perm
+            .iter()
+            .map(|&i| resolved.fixed_leg.year_fractions[i])
+            .collect();
+        unsorted.notionals = perm
+            .iter()
+            .map(|&i| resolved.fixed_leg.notionals[i])
+            .collect();
+        unsorted.rates_or_spreads = perm
+            .iter()
+            .map(|&i| resolved.fixed_leg.rates_or_spreads[i])
+            .collect();
+        unsorted.gearings = perm
+            .iter()
+            .map(|&i| resolved.fixed_leg.gearings[i])
+            .collect();
+        unsorted.payment_times = perm
+            .iter()
+            .map(|&i| resolved.fixed_leg.payment_times[i])
+            .collect();
+        unsorted.accrual_start_times = perm
+            .iter()
+            .map(|&i| resolved.fixed_leg.accrual_start_times[i])
+            .collect();
+        unsorted.accrual_end_times = perm
+            .iter()
+            .map(|&i| resolved.fixed_leg.accrual_end_times[i])
+            .collect();
+        assert!(!unsorted.payment_dates.windows(2).all(|w| w[0] <= w[1]));
+        assert!(
+            (unsorted.npv_fixed_leg_simd(&d) - fixed_npv).abs() < 1e-9,
+            "unsorted SIMD mismatch"
+        );
+        assert!(
+            (unsorted.npv_fixed_leg(&d) - fixed_npv).abs() < 1e-9,
+            "unsorted scalar mismatch"
+        );
+    }
+
+    // Fully matured swap: all coupons settled -> zero PV on all paths.
+    let past_maturity = Date::from_ymd(2035, 1, 1).unwrap();
+    let matured = base_spec.resolve(past_maturity);
+    let d_end = FlatForwardCurve::new(past_maturity, 0.035);
+    let f_end = FlatForwardCurve::new(past_maturity, 0.042);
+    assert_eq!(matured.fixed_leg.npv_fixed_leg(&d_end), 0.0);
+    assert_eq!(matured.fixed_leg.npv_fixed_leg_simd(&d_end), 0.0);
+    assert_eq!(matured.floating_leg.npv_floating_leg(&d_end, &f_end), 0.0);
+    assert_eq!(matured.npv(&d_end, &f_end), 0.0);
+}

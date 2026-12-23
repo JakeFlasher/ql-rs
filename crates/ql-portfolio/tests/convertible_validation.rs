@@ -1053,3 +1053,150 @@ fn netting_book_adapter_preserves_units_and_rejects_mismatched_rows() {
         Err(ConvertibleBookError::InvalidPosition { index: 0, .. })
     ));
 }
+
+#[test]
+fn portfolio_dag_failed_eval_after_curve_change_is_fully_atomic() {
+    let market_a = market();
+    let valid_cb = trade(6);
+    let mut dag = PortfolioDag::new();
+    let base = dag
+        .try_evaluate_portfolio_typed(std::slice::from_ref(&valid_cb), &market_a)
+        .unwrap();
+    assert_eq!(base.total_curve_recomputes, 1);
+
+    let mut dag_before = PortfolioDag::new();
+    dag_before
+        .try_evaluate_portfolio_typed(std::slice::from_ref(&valid_cb), &market_a)
+        .unwrap();
+    assert!(dag == dag_before);
+
+    // Shift curve quotes so curve calibration must recompute and succeed before
+    // trade pricing fails.
+    let mut market_b = market_a.clone();
+    market_b.ois_quotes[0] += 0.0025;
+    market_b.ois_quotes[1] += 0.0025;
+    market_b.ois_quotes[2] += 0.0025;
+
+    // 1. Failed trade valuation after curve recompute leaves PortfolioDag identical.
+    let mut invalid_cb = valid_cb.clone();
+    if let PortfolioTrade::ConvertibleBond {
+        conversion_ratio, ..
+    } = &mut invalid_cb
+    {
+        *conversion_ratio = 0.0;
+    }
+    assert!(matches!(
+        dag.try_evaluate_portfolio_typed(&[invalid_cb], &market_b),
+        Err(PortfolioError::InvalidConvertibleInput(_))
+    ));
+    assert!(dag == dag_before);
+    assert_eq!(
+        dag.total_curve_recomputes,
+        dag_before.total_curve_recomputes
+    );
+
+    // 2. Failed aggregation overflow after curve recompute leaves PortfolioDag identical.
+    let mut huge_a = trade(10);
+    let mut huge_b = trade(11);
+    for huge in [&mut huge_a, &mut huge_b] {
+        if let PortfolioTrade::ConvertibleBond {
+            notional,
+            maturity_tenor_idx,
+            coupon_rate,
+            credit_spread,
+            call_price,
+            put_price,
+            steps,
+            ..
+        } = huge
+        {
+            *notional = 1e308;
+            *maturity_tenor_idx = 0;
+            *coupon_rate = 0.0;
+            *credit_spread = 0.0;
+            *call_price = None;
+            *put_price = None;
+            *steps = 1;
+        }
+    }
+    assert!(matches!(
+        dag.try_evaluate_portfolio_typed(&[huge_a.clone(), huge_b.clone()], &market_b),
+        Err(PortfolioError::Numerical(_))
+    ));
+    assert!(dag == dag_before);
+
+    // 3. Uncached failed evaluation after curve recompute also leaves PortfolioDag identical.
+    assert!(matches!(
+        dag.try_evaluate_portfolio_uncached_typed(&[huge_a, huge_b], &market_b),
+        Err(PortfolioError::Numerical(_))
+    ));
+    assert!(dag == dag_before);
+
+    // 4. Subsequent valid evaluation on market_b matches uncached valuation and
+    // increments total_curve_recomputes by exactly 1.
+    let after = dag
+        .try_evaluate_portfolio_typed(std::slice::from_ref(&valid_cb), &market_b)
+        .unwrap();
+    let oracle = PortfolioDag::new()
+        .try_evaluate_portfolio_uncached_typed(std::slice::from_ref(&valid_cb), &market_b)
+        .unwrap();
+    assert_eq!(after.curve_recomputes, 1);
+    assert_eq!(
+        after.total_curve_recomputes,
+        dag_before.total_curve_recomputes + 1
+    );
+    assert_eq!(after.total_npv, oracle.total_npv);
+    assert_eq!(after.total_eq_delta, oracle.total_eq_delta);
+    assert_eq!(after.total_par_dv01, oracle.total_par_dv01);
+}
+
+#[test]
+fn convertible_rejects_out_of_range_maturity_and_nonpositive_conversion_ratio() {
+    let m = market();
+    let valid = trade(6);
+    let mut dag = PortfolioDag::new();
+    dag.try_evaluate_portfolio_typed(std::slice::from_ref(&valid), &m)
+        .unwrap();
+    let mut dag_before = PortfolioDag::new();
+    dag_before
+        .try_evaluate_portfolio_typed(std::slice::from_ref(&valid), &m)
+        .unwrap();
+
+    for bad_idx in [3usize, 4, usize::MAX] {
+        let mut invalid = valid.clone();
+        if let PortfolioTrade::ConvertibleBond {
+            maturity_tenor_idx, ..
+        } = &mut invalid
+        {
+            *maturity_tenor_idx = bad_idx;
+        }
+        assert!(matches!(
+            dag.try_evaluate_portfolio_typed(&[invalid], &m),
+            Err(PortfolioError::InvalidConvertibleInput(_))
+        ));
+        assert!(dag == dag_before);
+    }
+
+    for bad_ratio in [
+        0.0,
+        -0.0,
+        -1.0,
+        -10.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let mut invalid = valid.clone();
+        if let PortfolioTrade::ConvertibleBond {
+            conversion_ratio, ..
+        } = &mut invalid
+        {
+            *conversion_ratio = bad_ratio;
+        }
+        assert!(matches!(
+            dag.try_evaluate_portfolio_typed(&[invalid], &m),
+            Err(PortfolioError::InvalidConvertibleInput(_))
+        ));
+        assert!(dag == dag_before);
+    }
+}

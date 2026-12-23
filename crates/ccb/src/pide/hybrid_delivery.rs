@@ -157,6 +157,7 @@ struct HybridContext<'a> {
     peak: std::cell::Cell<usize>,
     recovery_base: f64,
     supported_credit: bool,
+    support_recovery: f64,
     homogeneous: bool,
     bases: std::cell::RefCell<std::collections::BTreeMap<(Date, usize), HybridPendingBasis>>,
 }
@@ -460,15 +461,15 @@ impl HybridContext<'_> {
         } else {
             jc(0.0)
         };
-        let recovery = self.seed(
-            m.credit_recovery.unwrap_or(self.recovery_base),
-            MarketRecovery,
-        );
-        let recovery = if self.supported_credit {
-            jc(0.25) + recovery * 0.75
-        } else {
-            recovery
-        };
+        let recovery = crate::resolve::effective_recovery_rate_jet(
+            self.seed(
+                m.credit_recovery.unwrap_or(self.recovery_base),
+                MarketRecovery,
+            ),
+            self.supported_credit,
+            self.support_recovery,
+        )
+        .0;
         let forward = drift.map(|d| (d * dt).exp());
         let discount = (-(rd + h + z) * dt).exp();
         let source = h * recovery * principal * jet_annuity(rd + h + z, dt);
@@ -1285,6 +1286,7 @@ pub fn price_cross_currency_ccb_with_delivery_and_tangents(
         recovery_base: c.spec.spec.default_terms.recovery_rate,
         supported_credit: c.spec.spec.credit_support.secured
             || c.spec.spec.credit_support.guarantor.is_some(),
+        support_recovery: c.spec.spec.credit_support.recovery_rate,
         homogeneous: c.spec.spec.coupons.is_empty()
             && c.spec.spec.corporate_actions.is_empty()
             && c.spec.spec.issuer_calls.is_empty()
@@ -1416,6 +1418,7 @@ pub fn price_ah_dual_listed_cb_with_delivery_and_tangents(
         recovery_base: c.spec.spec.default_terms.recovery_rate,
         supported_credit: c.spec.spec.credit_support.secured
             || c.spec.spec.credit_support.guarantor.is_some(),
+        support_recovery: c.spec.spec.credit_support.recovery_rate,
         homogeneous: (config.choice == AhDualConversionChoice::AOnly
             || (config
                 .h_conversion_terms

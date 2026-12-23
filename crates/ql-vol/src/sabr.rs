@@ -89,6 +89,35 @@ pub(crate) fn normal_sabr_z_over_chi_slope<T: Real>(z: T, rho: T) -> (T, T) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn normal_sabr_vol_kernel<T: Real>(
+    f: T,
+    k: T,
+    expiry: T,
+    alpha: T,
+    beta: T,
+    rho: T,
+    nu: T,
+    pure_normal: bool,
+) -> T {
+    let inverse_chord = if pure_normal {
+        T::one()
+    } else {
+        inverse_cev_chord(f, k, beta)
+    };
+    let z = nu / alpha * (f - k) * inverse_chord;
+    let vol_of_vol_corr = (T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0;
+    let corr = if pure_normal {
+        vol_of_vol_corr
+    } else {
+        let mid = (f * k).pow((T::one() - beta) * 0.5);
+        -(beta * (T::from_f64(2.0) - beta)) * alpha * alpha / (mid * mid * 24.0)
+            + rho * beta * nu * alpha / (mid * 4.0)
+            + vol_of_vol_corr
+    };
+    alpha / inverse_chord * normal_sabr_z_over_chi(z, rho) * (T::one() + expiry * corr)
+}
+
 /// Hagan normal SABR using the exact CEV chord and smooth ATM/nu=0 limits.
 /// Nonpositive forwards/strikes are admitted for constant beta = 0 only.
 pub fn normal_sabr_vol<T: Real>(f: T, k: T, expiry: T, alpha: T, beta: T, rho: T, nu: T) -> T {
@@ -108,25 +137,49 @@ pub fn normal_sabr_vol<T: Real>(f: T, k: T, expiry: T, alpha: T, beta: T, rho: T
     } else {
         rho
     };
-    let normal_boundary = beta.val() == 0.0
-        && !beta.has_nonzero_derivative_lanes()
-        && (f.val() <= 0.0 || k.val() <= 0.0);
-    let inverse_chord = if normal_boundary {
-        T::one()
-    } else {
-        inverse_cev_chord(f, k, beta)
-    };
-    let z = nu / alpha * (f - k) * inverse_chord;
-    let vol_of_vol_corr = (T::from_f64(2.0) - rho * rho * 3.0) * nu * nu / 24.0;
-    let corr = if normal_boundary {
-        vol_of_vol_corr
-    } else {
-        let mid = (f * k).pow((T::one() - beta) * 0.5);
-        -(beta * (T::from_f64(2.0) - beta)) * alpha * alpha / (mid * mid * 24.0)
-            + rho * beta * nu * alpha / (mid * 4.0)
-            + vol_of_vol_corr
-    };
-    alpha / inverse_chord * normal_sabr_z_over_chi(z, rho) * (T::one() + expiry * corr)
+    let pure_normal = beta.val() == 0.0 && !beta.has_nonzero_derivative_lanes();
+    normal_sabr_vol_kernel(f, k, expiry, alpha, beta, rho, nu, pure_normal)
+}
+
+/// Checked Hagan normal SABR implied volatility, rolling back any active AD tape on error.
+///
+/// Rejects non-finite lanes, `alpha <= 0`, `nu < 0`, `|rho| >= 1`, `expiry < 0`,
+/// `beta` outside `[0, 1]`, or non-positive forwards/strikes when `beta` is non-zero
+/// (or carries non-zero derivative lanes).
+pub fn try_normal_sabr_vol<T: Real>(
+    f: T,
+    k: T,
+    expiry: T,
+    alpha: T,
+    beta: T,
+    rho: T,
+    nu: T,
+) -> Result<T, crate::VolError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if ![f, k, expiry, alpha, beta, rho, nu]
+            .iter()
+            .all(Real::all_lanes_finite)
+        {
+            return Err(crate::VolError::InvalidInput);
+        }
+        if alpha.val() <= 0.0
+            || nu.val() < 0.0
+            || rho.val().abs() >= 1.0
+            || expiry.val() < 0.0
+            || !(0.0..=1.0).contains(&beta.val())
+        {
+            return Err(crate::VolError::InvalidInput);
+        }
+        let pure_normal = beta.val() == 0.0 && !beta.has_nonzero_derivative_lanes();
+        if !pure_normal && (f.val() <= 0.0 || k.val() <= 0.0) {
+            return Err(crate::VolError::InvalidInput);
+        }
+        let vol = normal_sabr_vol_kernel(f, k, expiry, alpha, beta, rho, nu, pure_normal);
+        if !vol.all_lanes_finite() || vol.val() <= 0.0 {
+            return Err(crate::VolError::InvalidInput);
+        }
+        Ok(vol)
+    })
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]

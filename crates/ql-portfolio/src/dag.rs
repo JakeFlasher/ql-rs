@@ -504,9 +504,7 @@ impl PortfolioDag {
         let curves = if let Some(curves) = cached {
             curves
         } else {
-            let curves = try_build_curve_system_typed(s)?;
-            self.total_curve_recomputes += 1;
-            curves
+            try_build_curve_system_typed(s)?
         };
         // Cached contractual terms are finite, so derived equality also handles signed zero.
         let dirty: Vec<_> = trades
@@ -582,6 +580,7 @@ impl PortfolioDag {
         self.cached_curves = Some((s.curve_fingerprint(), curves));
         self.cache.retain(|id, _| ids.contains(id));
         self.cache.extend(updates);
+        self.total_curve_recomputes += self.curve_recomputes;
         self.total_trade_recomputes += self.trade_recomputes;
         Ok(PortfolioRiskSummary {
             total_npv,
@@ -821,7 +820,13 @@ impl PortfolioDag {
                 if !notional.is_finite() || !(1..=4096).contains(steps) {
                     return Err(invalid("invalid notional or step count"));
                 }
-                let maturity = TENORS[(*maturity_tenor_idx).min(TENORS.len() - 1)];
+                if *maturity_tenor_idx >= TENORS.len() {
+                    return Err(invalid("maturity tenor index out of range"));
+                }
+                if !conversion_ratio.is_finite() || *conversion_ratio <= 0.0 {
+                    return Err(invalid("invalid conversion ratio"));
+                }
+                let maturity = TENORS[*maturity_tenor_idx];
                 let (spot, rate, risk) = equity_inputs(maturity);
                 let spec = NoticePeriodConvertibleSpec {
                     bond: ConvertibleBondSpec {

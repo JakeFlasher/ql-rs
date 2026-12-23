@@ -989,43 +989,45 @@ pub fn xcy_scheduled_discount_v16<T: Real>(
     discount_curve: usize,
     date: Date,
 ) -> Result<T, XcyCurveQuoteErrorV15> {
-    use ql_curves::YieldTermStructure;
-    if date < spec.calibration.as_of {
-        return Err(XcyCurveQuoteErrorV15::InvalidInput(
-            "discount date precedes valuation".into(),
-        ));
-    }
-    let block = spec
-        .calibration
-        .curves
-        .iter()
-        .filter(|b| {
-            !matches!(
+    ql_ad::TapeScope::rollback_on_err(|| {
+        use ql_curves::YieldTermStructure;
+        if date < spec.calibration.as_of {
+            return Err(XcyCurveQuoteErrorV15::InvalidInput(
+                "discount date precedes valuation".into(),
+            ));
+        }
+        let block = spec
+            .calibration
+            .curves
+            .iter()
+            .filter(|b| {
+                !matches!(
+                    b.role,
+                    super::curve_quote::ConvertibleCurveRoleV14::Credit { .. }
+                )
+            })
+            .nth(discount_curve);
+        if !block.is_some_and(|b| {
+            matches!(
                 b.role,
-                super::curve_quote::ConvertibleCurveRoleV14::Credit { .. }
+                super::curve_quote::ConvertibleCurveRoleV14::Discount
             )
-        })
-        .nth(discount_curve);
-    if !block.is_some_and(|b| {
-        matches!(
-            b.role,
-            super::curve_quote::ConvertibleCurveRoleV14::Discount
-        )
-    }) {
-        return Err(XcyCurveQuoteErrorV15::InvalidInput(
-            "not a bound discount curve".into(),
-        ));
-    }
-    let curve = curves
-        .discount_and_projection
-        .get(discount_curve)
-        .ok_or_else(|| XcyCurveQuoteErrorV15::InvalidInput("missing discount curve".into()))?;
-    let t = (i64::from(date.days()) - i64::from(spec.calibration.as_of.days())) as f64 / 365.0;
-    let value = curve.discount_factor(t);
-    if !value.all_lanes_finite() || value.val() <= 0.0 {
-        return Err(XcyCurveQuoteErrorV15::NonFiniteParity);
-    }
-    Ok(value)
+        }) {
+            return Err(XcyCurveQuoteErrorV15::InvalidInput(
+                "not a bound discount curve".into(),
+            ));
+        }
+        let curve = curves
+            .discount_and_projection
+            .get(discount_curve)
+            .ok_or_else(|| XcyCurveQuoteErrorV15::InvalidInput("missing discount curve".into()))?;
+        let t = (i64::from(date.days()) - i64::from(spec.calibration.as_of.days())) as f64 / 365.0;
+        let value = curve.discount_factor(t);
+        if !value.all_lanes_finite() || value.val() <= 0.0 {
+            return Err(XcyCurveQuoteErrorV15::NonFiniteParity);
+        }
+        Ok(value)
+    })
 }
 
 pub use self::{

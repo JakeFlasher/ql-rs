@@ -359,14 +359,6 @@ pub(super) fn ang_piazzesi_bergomi_gordy_pykhtin_kunitomo_gibson_bauer_bekaert_k
         + 0.09 * merton.equity_premium
 }
 
-fn finite_clamp(value: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
-    if value.is_finite() {
-        value.clamp(lo, hi)
-    } else {
-        fallback
-    }
-}
-
 pub(super) fn multicurve_hessian_markov1f_ah_treasury_dk_live_metric(
     m: &MarketSnapshot,
     credit_bump: f64,
@@ -1459,7 +1451,7 @@ pub(super) fn orea_simm_crif_cg_xva_pnl_backtest_structured_desk_live_metric(
         csa_threshold: Some(10_000.0),
     };
     let cg_term = CgXvaEngine::new(CgXvaConfig::default().with_paths(16).with_seed(1512))
-        .try_compute_cg_xva_aad_greeks(
+        .try_compute_cg_xva_simd_aad_greeks(
             &cg_mkt,
             &[
                 CgXvaTradeSpec::VanillaSwap(swap_spec),

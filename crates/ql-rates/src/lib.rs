@@ -124,6 +124,24 @@ pub(crate) fn positive_period_months(p: ql_time::Period) -> Option<i32> {
     m.filter(|&n| n >= 1)
 }
 
+#[inline]
+pub(crate) fn checked_discount_factor<T: ql_ad::Real, E>(
+    curve: &(impl ql_curves::YieldTermStructure<T> + ?Sized),
+    t: f64,
+    label: &'static str,
+    on_date: fn(&'static str) -> E,
+    on_num: fn(&'static str) -> E,
+) -> Result<T, E> {
+    if !t.is_finite() || t < 0.0 {
+        return Err(on_date(label));
+    }
+    let df = curve.discount_factor(t);
+    if !df.all_lanes_finite() || df.val() <= 0.0 {
+        return Err(on_num(label));
+    }
+    Ok(df)
+}
+
 pub mod dated_treasury_quality;
 pub use dated_treasury_quality::*;
 

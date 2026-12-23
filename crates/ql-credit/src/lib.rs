@@ -53,42 +53,180 @@ pub(crate) fn matmul_fixed<T: Real, const N: usize>(
         std::array::from_fn(|j| (0..N).fold(T::zero(), |sum, k| sum + a[i][k] * b[k][j]))
     })
 }
-fn solve4m<T: Real>(mut a: [[T; 4]; 4], mut b: [[T; 4]; 4]) -> [[T; 4]; 4] {
-    for i in 0..4 {
+fn solve_linear_flat<T: Real>(a: &mut [T], b: &mut [T], m: usize) -> bool {
+    for i in 0..m {
         let mut p = i;
-        for r in i + 1..4 {
-            if a[r][i].abs().val() > a[p][i].abs().val() {
+        let mut max_abs = a[i * m + i].val().abs();
+        for r in (i + 1)..m {
+            let cand = a[r * m + i].val().abs();
+            if cand > max_abs {
+                max_abs = cand;
                 p = r;
             }
         }
-        a.swap(i, p);
-        b.swap(i, p);
-        let d = a[i][i];
-        assert!(
-            d.val().is_finite() && d.val() != 0.0,
-            "singular Padé denominator"
-        );
-        for value in a[i][i..].iter_mut() {
-            *value /= d;
+        if !max_abs.is_finite() || max_abs == 0.0 || !(1.0 / max_abs).is_finite() {
+            return false;
         }
-        for value in b[i].iter_mut() {
-            *value /= d;
+        if p != i {
+            for c in 0..m {
+                a.swap(i * m + c, p * m + c);
+                b.swap(i * m + c, p * m + c);
+            }
         }
-        let pivot_a = a[i];
-        let pivot_b = b[i];
-        for (r, (a_row, b_row)) in a.iter_mut().zip(b.iter_mut()).enumerate() {
+        let d = a[i * m + i];
+        if !d.val().is_finite() || d.val() == 0.0 {
+            return false;
+        }
+        for c in i..m {
+            a[i * m + c] /= d;
+        }
+        for c in 0..m {
+            b[i * m + c] /= d;
+        }
+        for r in 0..m {
             if r != i {
-                let f = a_row[i];
-                for (a_value, pivot_value) in a_row[i..].iter_mut().zip(pivot_a[i..].iter()) {
-                    *a_value -= f * *pivot_value;
+                let f = a[r * m + i];
+                for c in i..m {
+                    let piv = a[i * m + c];
+                    a[r * m + c] -= f * piv;
                 }
-                for (b_value, pivot_value) in b_row.iter_mut().zip(pivot_b.iter()) {
-                    *b_value -= f * *pivot_value;
+                for c in 0..m {
+                    let piv = b[i * m + c];
+                    b[r * m + c] -= f * piv;
                 }
             }
         }
     }
-    b
+    true
+}
+
+/// Norm-adaptive scaling-and-squaring `[6/6]` Padé matrix exponential `exp(Q * t)`
+/// into flat row-major `out` (`m * m`), using scratch `work` of length `>= 6 * m * m`.
+///
+/// Chooses `s >= 4` so `||Q * t / 2^s||_infinity <= 1/2`, preserving machine-precision
+/// accuracy and row-sum stochasticity across arbitrary horizons without panicking on
+/// degenerate or non-finite pivots.
+fn pade66_expm_into<T: Real>(q: &[T], m: usize, t: T, out: &mut [T], work: &mut [T]) -> bool {
+    let len = m * m;
+    debug_assert_eq!(q.len(), len);
+    debug_assert_eq!(out.len(), len);
+    debug_assert!(work.len() >= 6 * len);
+
+    let max_q = q.iter().map(|x| x.val().abs()).fold(0.0_f64, |acc, v| {
+        if acc.is_nan() || v.is_nan() {
+            f64::NAN
+        } else {
+            acc.max(v)
+        }
+    });
+    if !max_q.is_finite() || !t.val().is_finite() {
+        out.fill(T::from_f64(f64::NAN));
+        return false;
+    }
+    let norm_scaled = if max_q == 0.0 {
+        0.0
+    } else {
+        (0..m)
+            .map(|i| {
+                q[i * m..(i + 1) * m]
+                    .iter()
+                    .map(|x| x.val().abs() / max_q)
+                    .sum::<f64>()
+            })
+            .fold(0.0_f64, f64::max)
+    };
+    // Keep the established four squarings in the ordinary domain; the [6/6]
+    // Padé approximation is evaluated only within ||A||_infinity <= 1/2.
+    let squarings = if max_q == 0.0 || t.val() == 0.0 {
+        4
+    } else {
+        (max_q.log2() + norm_scaled.log2() + t.val().abs().log2() + 1.0)
+            .ceil()
+            .max(4.0) as i32
+    };
+
+    let (a, rest) = work.split_at_mut(len);
+    let (a2, rest) = rest.split_at_mut(len);
+    let (a4, rest) = rest.split_at_mut(len);
+    let (a6, rest) = rest.split_at_mut(len);
+    let (vm, vp) = rest.split_at_mut(len);
+    let vp = &mut vp[..len];
+
+    if squarings <= 1022 && t.val().abs() / 2.0_f64.powi(squarings) >= f64::MIN_POSITIVE {
+        let scale = t / T::from_f64(2.0_f64.powi(squarings));
+        for k in 0..len {
+            a[k] = q[k] * scale;
+        }
+    } else {
+        let q_shift = squarings.min(max_q.log2().max(0.0) as i32);
+        let down = |mut x: T, mut shift: i32| {
+            while shift > 0 {
+                let part = shift.min(1022);
+                x = x / 2.0_f64.powi(part);
+                shift -= part;
+            }
+            x
+        };
+        let time = down(t, squarings - q_shift);
+        for k in 0..len {
+            a[k] = down(q[k], q_shift) * time;
+        }
+    }
+
+    mat_mul_flat(a, a, a2, m);
+    mat_mul_flat(a2, a2, a4, m);
+    mat_mul_flat(a4, a2, a6, m);
+
+    let c0 = T::one();
+    let c1 = T::from_f64(0.5);
+    let c2 = T::from_f64(5.0 / 44.0);
+    let c3 = T::from_f64(1.0 / 66.0);
+    let c4 = T::from_f64(1.0 / 792.0);
+    let c5 = T::from_f64(1.0 / 15840.0);
+    let c6 = T::from_f64(1.0 / 665280.0);
+
+    for i in 0..m {
+        for j in 0..m {
+            let idx = i * m + j;
+            let id = if i == j { T::one() } else { T::zero() };
+            vp[idx] = c1 * id + c3 * a2[idx] + c5 * a4[idx];
+        }
+    }
+    mat_mul_flat(a, vp, out, m);
+
+    for i in 0..m {
+        for j in 0..m {
+            let idx = i * m + j;
+            let id = if i == j { T::one() } else { T::zero() };
+            let v = c0 * id + c2 * a2[idx] + c4 * a4[idx] + c6 * a6[idx];
+            let u = out[idx];
+            vm[idx] = v - u;
+            vp[idx] = v + u;
+        }
+    }
+
+    if !solve_linear_flat(vm, vp, m) {
+        out.fill(T::from_f64(f64::NAN));
+        return false;
+    }
+
+    out.copy_from_slice(vp);
+    for _ in 0..squarings {
+        mat_mul_flat(out, out, a, m);
+        out.copy_from_slice(a);
+    }
+    true
+}
+
+fn pade66_expm_4x4<T: Real>(q: &[[T; 4]; 4], t: T) -> [[T; 4]; 4] {
+    let mut q_flat = [T::zero(); 16];
+    for i in 0..4 {
+        q_flat[i * 4..(i + 1) * 4].copy_from_slice(&q[i]);
+    }
+    let mut out = [T::zero(); 16];
+    let mut work = [T::zero(); 6 * 16];
+    pade66_expm_into(&q_flat, 4, t, &mut out, &mut work);
+    std::array::from_fn(|i| std::array::from_fn(|j| out[i * 4 + j]))
 }
 /// Validate a finite conservative physical generator before valuation.
 pub fn try_evaluate_jlt_rating_migration_and_crcva<T: Real>(
@@ -176,70 +314,7 @@ pub fn evaluate_jlt_rating_migration_and_crcva<T: Real>(
         }
         q[i][i] = -sm;
     }
-    let max_q = q
-        .iter()
-        .flatten()
-        .map(|x| x.val().abs())
-        .fold(0.0, f64::max);
-    let norm_scaled = if max_q == 0.0 {
-        0.0
-    } else {
-        q.iter()
-            .map(|row| row.iter().map(|x| x.val().abs() / max_q).sum::<f64>())
-            .fold(0.0, f64::max)
-    };
-    // Keep the established four squarings in the ordinary domain; the [6/6]
-    // Padé approximation is used only within ||A||_infinity <= 1/2.
-    let squarings = if max_q == 0.0 || s.maturity.val() == 0.0 {
-        4
-    } else {
-        (max_q.log2() + norm_scaled.log2() + s.maturity.val().abs().log2() + 1.0)
-            .ceil()
-            .max(4.0) as i32
-    };
-    let a: [[T; 4]; 4] = if squarings <= 1022
-        && s.maturity.val().abs() / 2.0_f64.powi(squarings) >= f64::MIN_POSITIVE
-    {
-        let scale = s.maturity / T::from_f64(2.0_f64.powi(squarings));
-        std::array::from_fn(|i| std::array::from_fn(|j| q[i][j] * scale))
-    } else {
-        let q_shift = squarings.min(max_q.log2().max(0.0) as i32);
-        let down = |mut x: T, mut shift: i32| {
-            while shift > 0 {
-                let part = shift.min(1022);
-                x = x / 2.0_f64.powi(part);
-                shift -= part;
-            }
-            x
-        };
-        let time = down(s.maturity, squarings - q_shift);
-        std::array::from_fn(|i| std::array::from_fn(|j| down(q[i][j], q_shift) * time))
-    };
-    let id: [[T; 4]; 4] =
-        std::array::from_fn(|i| std::array::from_fn(|j| if i == j { T::one() } else { T::zero() }));
-    let a2 = matmul_fixed(&a, &a);
-    let a4 = matmul_fixed(&a2, &a2);
-    let a6 = matmul_fixed(&a4, &a2);
-    let c0 = T::one();
-    let c1 = T::from_f64(0.5);
-    let c2 = T::from_f64(5.0 / 44.0);
-    let c3 = T::from_f64(1.0 / 66.0);
-    let c4 = T::from_f64(1.0 / 792.0);
-    let c5 = T::from_f64(1.0 / 15840.0);
-    let c6 = T::from_f64(1.0 / 665280.0);
-    let poly: [[T; 4]; 4] = std::array::from_fn(|i| {
-        std::array::from_fn(|j| c1 * id[i][j] + c3 * a2[i][j] + c5 * a4[i][j])
-    });
-    let v: [[T; 4]; 4] = std::array::from_fn(|i| {
-        std::array::from_fn(|j| c0 * id[i][j] + c2 * a2[i][j] + c4 * a4[i][j] + c6 * a6[i][j])
-    });
-    let u = matmul_fixed(&a, &poly);
-    let vm: [[T; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| v[i][j] - u[i][j]));
-    let vp: [[T; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|j| v[i][j] + u[i][j]));
-    let mut p = solve4m(vm, vp);
-    for _ in 0..squarings {
-        p = matmul_fixed(&p, &p);
-    }
+    let p = pade66_expm_4x4(&q, s.maturity);
     let mut err = T::zero();
     for row in &p {
         let rs = row
@@ -827,6 +902,9 @@ impl CalibratedCreditCurve {
     where
         F: FnOnce(&SurvivalProbabilityCurve<TapeVar<f64>>) -> TapeVar<f64>,
     {
+        if self.sensitivity.nrows() != self.curve.hazard_rates.len() {
+            return (f64::NAN, vec![f64::NAN; self.sensitivity.ncols()]);
+        }
         let guard = TapeScope::guard_with_capacity(16_384);
         let vars: Vec<_> = self
             .curve
@@ -1052,42 +1130,6 @@ fn mat_mul_flat<T: Real>(a: &[T], b: &[T], out: &mut [T], m: usize) {
     }
 }
 
-fn jlt_matrix_exp_into<T: Real>(
-    q_tilde: &[Vec<T>],
-    t: f64,
-    out: &mut [T],
-    a: &mut [T],
-    term: &mut [T],
-    mul: &mut [T],
-) {
-    let m = q_tilde.len();
-    let scale = 16.0_f64;
-    let dt = t.max(0.0) / scale;
-    for i in 0..m {
-        for j in 0..m {
-            a[i * m + j] = q_tilde[i][j] * dt;
-            out[i * m + j] = if i == j { T::one() } else { T::zero() };
-        }
-    }
-    term.copy_from_slice(out);
-    for deg in 1..=8 {
-        mat_mul_flat(term, a, mul, m);
-        term.copy_from_slice(mul);
-        let inv_k = 1.0 / deg as f64;
-        for i in 0..m {
-            for j in 0..m {
-                let idx = i * m + j;
-                term[idx] *= T::from_f64(inv_k);
-                out[idx] += term[idx];
-            }
-        }
-    }
-    for _ in 0..4 {
-        mat_mul_flat(out, out, mul, m);
-        out.copy_from_slice(mul);
-    }
-}
-
 pub fn evaluate_jlt_rating_migration_credit<T: Real>(
     spec: &JltRatingMigrationSpec<T>,
 ) -> JltMigrationValuation<T> {
@@ -1108,33 +1150,30 @@ pub fn evaluate_jlt_rating_migration_credit<T: Real>(
             implied_credit_spread: T::zero(),
         };
     }
-    let mut q_tilde = vec![vec![T::zero(); m]; m];
+    let matrix_len = m * m;
+    let mut q_tilde = vec![T::zero(); matrix_len];
     for i in 0..(m - 1) {
         let pi_i = spec.risk_premium_multipliers[i].max_val(T::zero());
         let mut row_sum = T::zero();
         for j in 0..m {
             if i != j {
                 let q_ij = spec.generator_matrix[i][j].max_val(T::zero()) * pi_i;
-                q_tilde[i][j] = q_ij;
+                q_tilde[i * m + j] = q_ij;
                 row_sum += q_ij;
             }
         }
-        q_tilde[i][i] = -row_sum;
+        q_tilde[i * m + i] = -row_sum;
     }
 
     let i0 = spec.initial_rating_index;
-    let matrix_len = m * m;
-    let mut matrix_a = vec![T::zero(); matrix_len];
-    let mut matrix_term = vec![T::zero(); matrix_len];
-    let mut matrix_mul = vec![T::zero(); matrix_len];
     let mut matrix_out = vec![T::zero(); matrix_len];
-    jlt_matrix_exp_into(
+    let mut work = vec![T::zero(); 6 * matrix_len];
+    pade66_expm_into(
         &q_tilde,
-        spec.horizon_years.max(1e-6),
+        m,
+        T::from_f64(spec.horizon_years.max(1e-6)),
         &mut matrix_out,
-        &mut matrix_a,
-        &mut matrix_term,
-        &mut matrix_mul,
+        &mut work,
     );
     let row_h: Vec<T> = matrix_out[i0 * m..(i0 + 1) * m].to_vec();
     let p_def_h = row_h[m - 1]
@@ -1152,13 +1191,12 @@ pub fn evaluate_jlt_rating_migration_credit<T: Real>(
     let mut prev_def = T::zero();
     for (idx, &t) in spec.payment_times.iter().enumerate() {
         let dt = (t - prev_t).max(1e-6);
-        jlt_matrix_exp_into(
+        pade66_expm_into(
             &q_tilde,
-            t,
+            m,
+            T::from_f64(t.max(0.0)),
             &mut matrix_out,
-            &mut matrix_a,
-            &mut matrix_term,
-            &mut matrix_mul,
+            &mut work,
         );
         let row_start = i0 * m;
         let def_t = matrix_out[row_start + m - 1];
@@ -1667,3 +1705,20 @@ pub use index_cds_and_decomposition::*;
 
 pub mod hawkes_dynamic_contagion;
 pub use hawkes_dynamic_contagion::*;
+
+#[doc(hidden)]
+pub mod __internal_test_hooks {
+    use ql_ad::Real;
+
+    pub fn ln_norm_cdf<T: Real>(z: T) -> T {
+        crate::rpa_and_cls::ln_norm_cdf(z)
+    }
+
+    pub fn cum_h_to_normal_quantile<T: Real>(h: T) -> T {
+        crate::rpa_and_cls::cum_h_to_normal_quantile(h)
+    }
+
+    pub fn ln_phi_interval<T: Real>(z_lo: T, z_hi: T) -> T {
+        crate::rpa_and_cls::ln_phi_interval(z_lo, z_hi)
+    }
+}

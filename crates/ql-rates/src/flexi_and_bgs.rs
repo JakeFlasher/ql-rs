@@ -283,7 +283,6 @@ impl<T: Real> DatedFlexiSwap<T> {
 
     /// Convenience constructor when fixed and floating legs share a common period `schedule`
     /// with uniform `fixed_rate`, unit gearing, and zero spread.
-    #[allow(clippy::too_many_arguments)]
     pub fn from_schedule(
         schedule: &Schedule,
         side: SwapType,
@@ -481,7 +480,6 @@ fn deterministic_periods_npv<
 
 /// Conditional unit-notional period-$i$ swaplet value at `obs_date` and standardized state `z`
 /// (in currency units at `obs_date`, NOT divided by numeraire).
-#[allow(clippy::too_many_arguments)]
 fn period_unit_npv_at<
     T: Real,
     F: YieldTermStructure<T> + ?Sized,
@@ -2263,7 +2261,6 @@ impl<T: Real> DatedBalanceGuaranteedSwap<T> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn from_schedules(
         fixed_schedule: &Schedule,
         floating_schedule: &Schedule,

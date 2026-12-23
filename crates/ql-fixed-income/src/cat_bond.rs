@@ -74,7 +74,7 @@ static LOG_FACTORIAL: LazyLock<Vec<f64>> = LazyLock::new(|| {
 const POISSON_LOG_SWITCH: f64 = 60.0;
 
 #[inline]
-fn log_factorial(n: usize) -> f64 {
+pub(crate) fn log_factorial(n: usize) -> f64 {
     if let Some(&v) = LOG_FACTORIAL.get(n) {
         v
     } else {

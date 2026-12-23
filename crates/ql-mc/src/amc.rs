@@ -200,12 +200,16 @@ impl AmcEngine {
         is_call: bool,
     ) -> (f64, f64) {
         let immediate = intrinsic(spot, strike, is_call);
-        if immediate > 0.0 && immediate >= policy.in_sample_continuation {
+        let (cont_val, cont_se) = population_estimate(
+            self.discounted_payoffs(policy, spot, strike, rate, div, vol, expiry, is_call),
+        );
+        if policy.in_sample_continuation != f64::INFINITY
+            && immediate > 0.0
+            && immediate >= cont_val
+        {
             return (immediate, 0.0);
         }
-        population_estimate(
-            self.discounted_payoffs(policy, spot, strike, rate, div, vol, expiry, is_call),
-        )
+        (cont_val, cont_se)
     }
 
     /// Pathwise AD valuation with a frozen exercise policy.  The stopping
@@ -247,9 +251,6 @@ impl AmcEngine {
         is_call: bool,
     ) -> T {
         let immediate = intrinsic(spot, strike, is_call);
-        if immediate.val() > 0.0 && immediate.val() >= policy.in_sample_continuation {
-            return immediate;
-        }
         let payoffs =
             self.discounted_payoffs(policy, spot, strike, rate, div, vol, expiry, is_call);
         let n = payoffs.len();
@@ -257,7 +258,14 @@ impl AmcEngine {
         for payoff in payoffs {
             sum.add(payoff);
         }
-        sum.finish(|total| total / n as f64)
+        let cont_val = sum.finish(|total| total / n as f64);
+        if policy.in_sample_continuation != f64::INFINITY
+            && immediate.val() > 0.0
+            && immediate.val() >= cont_val.val()
+        {
+            return immediate;
+        }
+        cont_val
     }
 
     #[allow(clippy::too_many_arguments)]

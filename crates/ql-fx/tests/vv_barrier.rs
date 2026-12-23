@@ -36,8 +36,8 @@ fn opt<T: Real>(up: bool, call: bool) -> FxVvBarrier<T> {
 
 #[test]
 fn compiled_barrier_pairs_and_independent_anchor_bump() {
-    // Pinned QuantLib strike-vol roundtrip has a small vanilla repricing residual.
-    // Knock-in/out add exactly to the chosen premium, not always to its VanillaPrice inspector.
+    // Exact analytic flat barrier Greeks eliminate QuantLib's ~7.5e-6 1bp forward-FD bias
+    // while preserving parity, survival probability, and hedge consistency to machine precision.
     for (conv, up, call, adapt, wanted_out, wanted_in) in [
         (
             FxDeltaConvention::Spot,
@@ -71,8 +71,8 @@ fn compiled_barrier_pairs_and_independent_anchor_bump() {
             ..opt(up, call)
         };
         let v = price_fx_vv_barrier(&a, o).unwrap();
-        near(v.knock_out / 1e6, wanted_out, 2e-7);
-        near(v.knock_in / 1e6, wanted_in, 2e-7);
+        near(v.knock_out / 1e6, wanted_out, 1e-5);
+        near(v.knock_in / 1e6, wanted_in, 1e-5);
         near((v.knock_in + v.knock_out) / 1e6, v.parity_target, 2e-15);
         near(
             v.survival_probability,
@@ -170,16 +170,15 @@ fn flat_vols_reduce_to_killed_diffusion_and_hedge_replication() {
             let h = v.hedge.unwrap();
             assert_eq!(h.undamped_correction, 0.);
             let p = |s, v| bridge(up, call, o.barrier, o.strike, s, v).1;
-            let dv = 0.0001;
-            let ds = 1.11 * 0.0001;
-            let vega = |v| (p(1.11, v + dv) - p(1.11, v)) / dv;
+            let dv = 1e-5;
+            let ds = 1.11 * 1e-5;
+            let vega_c = (p(1.11, 0.16 + dv) - p(1.11, 0.16 - dv)) / (2. * dv);
             let delta = |v| (p(1.11 + ds, v) - p(1.11 - ds, v)) / (2. * ds);
-            for (g, expected) in h.barrier_greeks.into_iter().zip([
-                vega(0.16),
-                (delta(0.16 + dv) - delta(0.16)) / dv,
-                (vega(0.16 + dv) - vega(0.16)) / dv,
-            ]) {
-                near(g, expected, 4e-6);
+            let vanna_c = (delta(0.16 + dv) - delta(0.16 - dv)) / (2. * dv);
+            let volga_c =
+                (p(1.11, 0.16 + dv) - 2. * p(1.11, 0.16) + p(1.11, 0.16 - dv)) / (dv * dv);
+            for (g, expected) in h.barrier_greeks.into_iter().zip([vega_c, vanna_c, volga_c]) {
+                near(g, expected, 2e-5);
             }
 
             let mut hedged = [0.; 3];
@@ -354,4 +353,147 @@ fn vv_barrier_rolls_back_arena_tape_on_err() {
     assert!(matches!(res, Err(FxVvBarrierError::SingularHedge)));
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
+}
+
+#[test]
+fn vv_barrier_exact_jet_ad_dual_dual2_tape_and_near_barrier_stability() {
+    use ql_ad::{Dual2, TapeScope, TapeVar};
+
+    let make_anchors = |s: f64, v_atm: f64, v_put: f64| {
+        FxVvAnchors::new(
+            s,
+            (-0.04_f64).exp(),
+            (-0.015_f64).exp(),
+            1.0,
+            [v_put, v_atm, 0.15],
+            [FxDeltaConvention::Spot; 3],
+            FxAtmConvention::DeltaNeutral,
+        )
+        .unwrap()
+    };
+    let o_f64 = opt::<f64>(false, true);
+    let eval_f64 = |s: f64, v_atm: f64, v_put: f64| {
+        price_fx_vv_barrier(&make_anchors(s, v_atm, v_put), o_f64)
+            .unwrap()
+            .knock_out
+    };
+
+    // Dual<3> first derivatives match central FD accurately.
+    let a_d1 = FxVvAnchors::new(
+        Dual::<3>::variable(1.11, 0),
+        Dual::from_value((-0.04_f64).exp()),
+        Dual::from_value((-0.015_f64).exp()),
+        1.0,
+        [
+            Dual::variable(0.195, 2),
+            Dual::variable(0.16, 1),
+            Dual::from_value(0.15),
+        ],
+        [FxDeltaConvention::Spot; 3],
+        FxAtmConvention::DeltaNeutral,
+    )
+    .unwrap();
+    let v_d1 = price_fx_vv_barrier(&a_d1, opt(false, true)).unwrap();
+
+    // Dual2<2> first AND second derivatives in (spot, atm_vol) have no FD stencil corruption.
+    let a_d2 = FxVvAnchors::new(
+        Dual2::<2>::variable(1.11, 0),
+        Dual2::from_value((-0.04_f64).exp()),
+        Dual2::from_value((-0.015_f64).exp()),
+        1.0,
+        [
+            Dual2::from_value(0.195),
+            Dual2::variable(0.16, 1),
+            Dual2::from_value(0.15),
+        ],
+        [FxDeltaConvention::Spot; 3],
+        FxAtmConvention::DeltaNeutral,
+    )
+    .unwrap();
+    let v_d2 = price_fx_vv_barrier(&a_d2, opt(false, true)).unwrap();
+
+    // ArenaTape reverse mode matches Dual<3> to machine precision.
+    let guard = TapeScope::guard();
+    let (s_tv, va_tv, vp_tv) =
+        TapeScope::with_active(|t| (t.input(1.11), t.input(0.16), t.input(0.195)));
+    let a_tv = FxVvAnchors::new(
+        s_tv,
+        TapeVar::from_f64((-0.04_f64).exp()),
+        TapeVar::from_f64((-0.015_f64).exp()),
+        1.0,
+        [vp_tv, va_tv, TapeVar::from_f64(0.15)],
+        [FxDeltaConvention::Spot; 3],
+        FxAtmConvention::DeltaNeutral,
+    )
+    .unwrap();
+    let v_tv = price_fx_vv_barrier(&a_tv, opt(false, true)).unwrap();
+    let tape = guard.stop().expect("active tape");
+    let grad = tape.gradient_from(v_tv.knock_out);
+
+    let p0 = eval_f64(1.11, 0.16, 0.195);
+    near(v_d1.knock_out.val, p0, 1e-15);
+    near(v_d2.knock_out.val, p0, 1e-15);
+    near(v_tv.knock_out.val(), p0, 1e-15);
+    near(v_d1.knock_out.d[0], v_d2.knock_out.d1[0], 1e-13);
+    near(v_d1.knock_out.d[1], v_d2.knock_out.d1[1], 1e-13);
+    near(grad.gradient(s_tv), v_d1.knock_out.d[0], 1e-12);
+    near(grad.gradient(va_tv), v_d1.knock_out.d[1], 1e-12);
+    near(grad.gradient(vp_tv), v_d1.knock_out.d[2], 1e-12);
+
+    // Check first and second derivatives against central FD of exact pricer.
+    let hs = 1e-5;
+    let hv = 1e-5;
+    let fd_s = (eval_f64(1.11 + hs, 0.16, 0.195) - eval_f64(1.11 - hs, 0.16, 0.195)) / (2.0 * hs);
+    let fd_va = (eval_f64(1.11, 0.16 + hv, 0.195) - eval_f64(1.11, 0.16 - hv, 0.195)) / (2.0 * hv);
+    let fd_vp = (eval_f64(1.11, 0.16, 0.195 + hv) - eval_f64(1.11, 0.16, 0.195 - hv)) / (2.0 * hv);
+    let fd_ss = (eval_f64(1.11 + hs, 0.16, 0.195) - 2.0 * p0 + eval_f64(1.11 - hs, 0.16, 0.195))
+        / (hs * hs);
+    let fd_vv = (eval_f64(1.11, 0.16 + hv, 0.195) - 2.0 * p0 + eval_f64(1.11, 0.16 - hv, 0.195))
+        / (hv * hv);
+    let fd_sv = (eval_f64(1.11 + hs, 0.16 + hv, 0.195)
+        - eval_f64(1.11 + hs, 0.16 - hv, 0.195)
+        - eval_f64(1.11 - hs, 0.16 + hv, 0.195)
+        + eval_f64(1.11 - hs, 0.16 - hv, 0.195))
+        / (4.0 * hs * hv);
+    near(v_d1.knock_out.d[0], fd_s, 1e-8);
+    near(v_d1.knock_out.d[1], fd_va, 1e-8);
+    near(v_d1.knock_out.d[2], fd_vp, 1e-8);
+    near(v_d2.knock_out.d2[0][0], fd_ss, 1e-5);
+    near(v_d2.knock_out.d2[1][1], fd_vv, 1e-5);
+    near(v_d2.knock_out.d2[0][1], fd_sv, 1e-5);
+
+    // Near-barrier spot (within 2e-5 of barrier, well inside the old 1e-4 FD bump):
+    // exact jet stays strictly inside the live region with accurate spot sensitivity.
+    fn near_opt<T: Real>(s_t: T, near_bar: f64) -> FxVvBarrierValue<T> {
+        price_fx_vv_barrier(
+            &FxVvAnchors::new(
+                s_t,
+                T::from_f64((-0.04_f64).exp()),
+                T::from_f64((-0.015_f64).exp()),
+                1.0,
+                [T::from_f64(0.195), T::from_f64(0.16), T::from_f64(0.15)],
+                [FxDeltaConvention::Spot; 3],
+                FxAtmConvention::DeltaNeutral,
+            )
+            .unwrap(),
+            FxVvBarrier {
+                strike: T::from_f64(1.05),
+                barrier: T::from_f64(near_bar),
+                direction: FxBarrierDirection::Up,
+                side: FxOptionSide::Put,
+                already_touched: false,
+                foreign_notional: 1.0,
+                external_vanilla: None,
+            },
+        )
+        .unwrap()
+    }
+    let near_bar = 1.11 * (1.0 + 2e-5);
+    let nb_ad = near_opt(Dual::<1>::variable(1.11, 0), near_bar);
+    let h_nb = 1e-7;
+    let nb_fd = (near_opt(1.11 + h_nb, near_bar).knock_out
+        - near_opt(1.11 - h_nb, near_bar).knock_out)
+        / (2.0 * h_nb);
+    assert!(nb_ad.knock_out.val.is_finite() && nb_ad.knock_out.d[0].is_finite());
+    near(nb_ad.knock_out.d[0], nb_fd, 1e-5);
 }

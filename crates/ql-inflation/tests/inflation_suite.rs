@@ -746,4 +746,168 @@ mod checked_bootstrap_tests {
             tape.clear();
         }
     }
+
+    #[test]
+    fn zero_inflation_curve_nonfinite_time_returns_nan_without_panicking() {
+        let base = Date::from_ymd(2025, 1, 15).unwrap();
+        let seasonality = MultiplicativeSeasonality::new([
+            1.01,
+            1.0 / 1.01,
+            1.02,
+            1.0 / 1.02,
+            1.005,
+            1.0 / 1.005,
+            0.995,
+            1.0 / 0.995,
+            1.015,
+            1.0 / 1.015,
+            0.99,
+            1.0 / 0.99,
+        ])
+        .unwrap();
+        for seas in [None, Some(seasonality)] {
+            let curve = ZeroInflationCurve::new(
+                base,
+                100.0,
+                vec![1.0, 2.0, 5.0, 10.0],
+                vec![0.02, 0.022, 0.025, 0.026],
+                seas,
+            );
+            for t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(curve.forward_cpi(t, None).is_nan());
+                assert!(curve.forward_cpi(t, Some(6)).is_nan());
+            }
+        }
+        let ad_curve = ZeroInflationCurve::new(
+            base,
+            100.0,
+            vec![1.0, 5.0],
+            vec![Dual::<1>::variable(0.02, 0), Dual::<1>::from_value(0.025)],
+            None,
+        );
+        assert!(ad_curve.forward_cpi(f64::NAN, None).val.is_nan());
+    }
+
+    #[test]
+    fn zciis_swaption_dual2_atm_gamma_continuous_across_branch_threshold() {
+        use ql_inflation::{YoYOptionletModel, ZciisSwaptionSpec, price_zciis_swaption};
+
+        let base = Date::from_ymd(2025, 1, 15).unwrap();
+        let z0 = 0.025_f64;
+        let te = 2.0_f64;
+        let vol = 0.008_f64;
+
+        for tm in [5.0_f64, 5.5_f64] {
+            let eval_d2 =
+                |z_rate: f64, strike: f64, vol: f64, model: YoYOptionletModel, is_payer: bool| {
+                    let disc = FlatForwardCurve::new(base, Dual2::<2>::from_value(0.03));
+                    let infl = ZeroInflationCurve::new(
+                        base,
+                        100.0,
+                        vec![1.0, tm],
+                        vec![Dual2::<2>::from_value(z0), Dual2::<2>::variable(z_rate, 0)],
+                        None,
+                    );
+                    let spec = ZciisSwaptionSpec {
+                        option_expiry_years: te,
+                        swap_maturity_years: tm,
+                        strike_rate: Dual2::<2>::variable(strike, 1),
+                        notional: Dual2::<2>::from_value(1_000_000.0),
+                        is_payer,
+                        target_month: None,
+                    };
+                    price_zciis_swaption(&spec, &disc, &infl, Dual2::<2>::from_value(vol), model).0
+                };
+
+            let eval_f64 =
+                |z_rate: f64, strike: f64, vol: f64, model: YoYOptionletModel, is_payer: bool| {
+                    let disc = FlatForwardCurve::new(base, 0.03);
+                    let infl =
+                        ZeroInflationCurve::new(base, 100.0, vec![1.0, tm], vec![z0, z_rate], None);
+                    let spec = ZciisSwaptionSpec {
+                        option_expiry_years: te,
+                        swap_maturity_years: tm,
+                        strike_rate: strike,
+                        notional: 1_000_000.0,
+                        is_payer,
+                        target_month: None,
+                    };
+                    price_zciis_swaption(&spec, &disc, &infl, vol, model).0
+                };
+
+            for (model, model_vol) in [
+                (YoYOptionletModel::Bachelier, vol),
+                (YoYOptionletModel::UnitDisplacedBlack, 0.01),
+                (YoYOptionletModel::Black, 0.20),
+            ] {
+                for is_payer in [true, false] {
+                    let atm = eval_d2(z0, z0, model_vol, model, is_payer);
+                    let out_pos = eval_d2(z0, z0 + 2e-7, model_vol, model, is_payer);
+                    let out_neg = eval_d2(z0, z0 - 2e-7, model_vol, model, is_payer);
+
+                    // Smooth continuity across dz = 0 and |dz| = 2e-7 for gradient and full 2x2 Hessian.
+                    for i in 0..2 {
+                        let mid_d1 = 0.5 * (out_pos.d1[i] + out_neg.d1[i]);
+                        assert!(
+                            (atm.d1[i] - mid_d1).abs() < 1e-6 * (1.0 + mid_d1.abs()),
+                            "tm={tm} d1[{i}] jump ({model:?}, payer={is_payer}): atm={} vs mid={mid_d1}",
+                            atm.d1[i]
+                        );
+                        for j in 0..2 {
+                            let mid_d2 = 0.5 * (out_pos.d2[i][j] + out_neg.d2[i][j]);
+                            assert!(
+                                (atm.d2[i][j] - mid_d2).abs() < 1e-5 * (1.0 + mid_d2.abs()),
+                                "tm={tm} d2[{i}][{j}] jump ({model:?}, payer={is_payer}): atm={} vs pos={} neg={}",
+                                atm.d2[i][j],
+                                out_pos.d2[i][j],
+                                out_neg.d2[i][j]
+                            );
+                        }
+                    }
+
+                    // Smooth continuity across the series/quotient branch boundary (|dz/(1+z)|*tm = 0.05).
+                    let boundary_dz = 0.05 * (1.0 + z0) / tm;
+                    let inside = eval_d2(z0, z0 + boundary_dz * 0.9999, model_vol, model, is_payer);
+                    let outside =
+                        eval_d2(z0, z0 + boundary_dz * 1.0001, model_vol, model, is_payer);
+                    for i in 0..2 {
+                        for j in 0..2 {
+                            assert!(
+                                (inside.d2[i][j] - outside.d2[i][j]).abs()
+                                    < 1e-2 * (1.0 + inside.d2[i][j].abs()),
+                                "tm={tm} boundary d2[{i}][{j}] jump ({model:?}, payer={is_payer}): in={} out={}",
+                                inside.d2[i][j],
+                                outside.d2[i][j]
+                            );
+                        }
+                    }
+
+                    // Independent central FD verification of ATM second derivatives (h = 1e-4).
+                    let h = 1e-4;
+                    let f0 = eval_f64(z0, z0, model_vol, model, is_payer);
+                    let fd_zz = (eval_f64(z0 + h, z0, model_vol, model, is_payer) - 2.0 * f0
+                        + eval_f64(z0 - h, z0, model_vol, model, is_payer))
+                        / (h * h);
+                    let fd_kk = (eval_f64(z0, z0 + h, model_vol, model, is_payer) - 2.0 * f0
+                        + eval_f64(z0, z0 - h, model_vol, model, is_payer))
+                        / (h * h);
+                    let fd_zk = (eval_f64(z0 + h, z0 + h, model_vol, model, is_payer)
+                        - eval_f64(z0 + h, z0 - h, model_vol, model, is_payer)
+                        - eval_f64(z0 - h, z0 + h, model_vol, model, is_payer)
+                        + eval_f64(z0 - h, z0 - h, model_vol, model, is_payer))
+                        / (4.0 * h * h);
+                    for (name, got, fd) in [
+                        ("zz", atm.d2[0][0], fd_zz),
+                        ("kk", atm.d2[1][1], fd_kk),
+                        ("zk", atm.d2[0][1], fd_zk),
+                    ] {
+                        assert!(
+                            (got - fd).abs() < 1e-3 * (1.0 + fd.abs()),
+                            "tm={tm} ATM Hessian {name} ({model:?}, payer={is_payer}): got={got} vs fd={fd}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

@@ -434,3 +434,84 @@ fn ql_scripting_vm_rolls_back_tape_on_runtime_div_by_zero_and_rejects_negative_w
         t.clear();
     }
 }
+
+#[test]
+fn autocallable_principal_protected_put_zero_is_finite_and_ad_smooth() {
+    for put in [0.0, -10.0] {
+        let product =
+            ScriptedProduct::autocallable(vec![0.5, 1.0], 105.0, 95.0, 0.04, 100.0, put, 2.0);
+        let program =
+            BytecodeProgram::try_compile(&product).expect("principal-protected autocallable valid");
+
+        // Deterministic deep-OTM path: no coupons, no autocall, full principal returned at T=1.
+        let det_engine = ScriptMcEngine {
+            n_paths: 4,
+            seed: 11,
+        };
+        let det_price = det_engine
+            .try_price_gbm(&program, 50.0, 0.0, 0.03, 0.0)
+            .expect("finite deterministic price");
+        let expected_principal_pv = 100.0 * (-0.03_f64).exp();
+        assert!(
+            (det_price - expected_principal_pv).abs() < 1e-12,
+            "put={put}: got {det_price}, expected {expected_principal_pv}"
+        );
+
+        // Stochastic MC with forward Dual and reverse TapeVar AD parity vs central FD.
+        let engine = ScriptMcEngine {
+            n_paths: 1_024,
+            seed: 19,
+        };
+        let dual = engine
+            .try_price_gbm(
+                &program,
+                Dual::<2>::variable(100.0, 0),
+                Dual::<2>::variable(0.20, 1),
+                Dual::from_value(0.03),
+                Dual::from_value(0.0),
+            )
+            .expect("finite Dual price");
+        assert!(dual.all_lanes_finite());
+
+        let h = 1e-4;
+        let spot_fd = (engine
+            .try_price_gbm(&program, 100.0 + h, 0.20, 0.03, 0.0)
+            .unwrap()
+            - engine
+                .try_price_gbm(&program, 100.0 - h, 0.20, 0.03, 0.0)
+                .unwrap())
+            / (2.0 * h);
+        let vol_fd = (engine
+            .try_price_gbm(&program, 100.0, 0.20 + h, 0.03, 0.0)
+            .unwrap()
+            - engine
+                .try_price_gbm(&program, 100.0, 0.20 - h, 0.03, 0.0)
+                .unwrap())
+            / (2.0 * h);
+        assert!(
+            (dual.d[0] - spot_fd).abs() < 1e-4,
+            "put={put}: spot dual={} vs fd={spot_fd}",
+            dual.d[0]
+        );
+        assert!(
+            (dual.d[1] - vol_fd).abs() < 1e-4,
+            "put={put}: vol dual={} vs fd={vol_fd}",
+            dual.d[1]
+        );
+
+        let guard = TapeScope::guard_with_capacity(262_144);
+        let s_tv = TapeScope::with_active(|t| t.input(100.0));
+        let v_tv = TapeScope::with_active(|t| t.input(0.20));
+        let r_tv = TapeVar::from_f64(0.03);
+        let q_tv = TapeVar::zero();
+        let tv_price = engine
+            .try_price_gbm(&program, s_tv, v_tv, r_tv, q_tv)
+            .expect("finite TapeVar price");
+        let tape = guard.stop().expect("active tape");
+        let adj = tape.gradient_from(tv_price);
+        let grad = [adj.gradient(s_tv), adj.gradient(v_tv)];
+        assert!((tv_price.val() - dual.val).abs() < 1e-12);
+        assert!((grad[0] - dual.d[0]).abs() < 1e-10);
+        assert!((grad[1] - dual.d[1]).abs() < 1e-10);
+    }
+}

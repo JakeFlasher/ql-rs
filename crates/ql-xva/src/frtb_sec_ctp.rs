@@ -258,61 +258,68 @@ pub fn compute_sec_tranche_k_ssfa<T: Real>(
     attachment: T,
     detachment: T,
 ) -> Result<T, FrtbSecCtpError> {
-    if !k_pool.all_lanes_finite()
-        || !supervisory_p.all_lanes_finite()
-        || !attachment.all_lanes_finite()
-        || !detachment.all_lanes_finite()
-    {
-        return Err(FrtbSecCtpError::NonFiniteInput(
-            "K_SSFA inputs must be finite across all lanes".into(),
-        ));
-    }
-    let a_val = attachment.val();
-    let d_val = detachment.val();
-    if a_val < 0.0 || d_val > 1.0 || a_val >= d_val {
-        return Err(FrtbSecCtpError::InvalidTrancheBounds(format!(
-            "expected 0 <= A < D <= 1, got A={a_val}, D={d_val}"
-        )));
-    }
-    if k_pool.val() <= 0.0 {
-        return Err(FrtbSecCtpError::InvalidSupervisoryParameter(format!(
-            "pool capital K must be positive, got {}",
-            k_pool.val()
-        )));
-    }
-    if supervisory_p.val() <= 0.0 {
-        return Err(FrtbSecCtpError::InvalidSupervisoryParameter(format!(
-            "supervisory p must be positive, got {}",
-            supervisory_p.val()
-        )));
-    }
+    TapeScope::rollback_on_err(|| {
+        if !k_pool.all_lanes_finite()
+            || !supervisory_p.all_lanes_finite()
+            || !attachment.all_lanes_finite()
+            || !detachment.all_lanes_finite()
+        {
+            return Err(FrtbSecCtpError::NonFiniteInput(
+                "K_SSFA inputs must be finite across all lanes".into(),
+            ));
+        }
+        let a_val = attachment.val();
+        let d_val = detachment.val();
+        if a_val < 0.0 || d_val > 1.0 || a_val >= d_val {
+            return Err(FrtbSecCtpError::InvalidTrancheBounds(format!(
+                "expected 0 <= A < D <= 1, got A={a_val}, D={d_val}"
+            )));
+        }
+        if k_pool.val() <= 0.0 {
+            return Err(FrtbSecCtpError::InvalidSupervisoryParameter(format!(
+                "pool capital K must be positive, got {}",
+                k_pool.val()
+            )));
+        }
+        if supervisory_p.val() <= 0.0 {
+            return Err(FrtbSecCtpError::InvalidSupervisoryParameter(format!(
+                "supervisory p must be positive, got {}",
+                supervisory_p.val()
+            )));
+        }
 
-    if d_val <= k_pool.val() {
-        return Ok(T::one());
-    }
+        if d_val <= k_pool.val() {
+            return Ok(T::one());
+        }
 
-    let a_exp = -T::one() / (supervisory_p * k_pool);
-    let out = if a_val >= k_pool.val() {
-        let l = attachment - k_pool;
-        let span = detachment - attachment;
-        let z = a_exp * span;
-        (a_exp * l).exp() * phi1_exp(z)
-    } else {
-        let u = detachment - k_pool;
-        let z = a_exp * u;
-        let k_upper = phi1_exp(z);
-        let thickness = detachment - attachment;
-        let below = exact_quotient(k_pool - attachment, thickness);
-        let above = exact_quotient(u, thickness);
-        below + above * k_upper
-    };
+        let a_exp = -T::one() / (supervisory_p * k_pool);
+        if !a_exp.all_lanes_finite() {
+            return Err(FrtbSecCtpError::NonFiniteInput(
+                "non-finite K_SSFA exponential scale".into(),
+            ));
+        }
+        let out = if a_val >= k_pool.val() {
+            let l = attachment - k_pool;
+            let span = detachment - attachment;
+            let z = a_exp * span;
+            (a_exp * l).exp() * phi1_exp(z)
+        } else {
+            let u = detachment - k_pool;
+            let z = a_exp * u;
+            let k_upper = phi1_exp(z);
+            let thickness = detachment - attachment;
+            let below = exact_quotient(k_pool - attachment, thickness);
+            let above = exact_quotient(u, thickness);
+            below + above * k_upper
+        };
 
-    if !out.all_lanes_finite() {
-        return Err(FrtbSecCtpError::NonFiniteInput(
-            "non-finite K_SSFA output".into(),
-        ));
-    }
-    Ok(out)
+        if !out.all_lanes_finite() {
+            return Err(FrtbSecCtpError::NonFiniteInput(
+                "non-finite K_SSFA output".into(),
+            ));
+        }
+        Ok(out)
+    })
 }
 
 /// Computes the statutory `SEC-IRBA` supervisory parameter `p` (`CRE44.16–17`, `CRE44.28`).

@@ -2,9 +2,332 @@
 //! zero-rebate FX barrier, under terminal-DF-equivalent constant carry.
 use crate::black_delta::log_ratio;
 use crate::{FxDeltaError, FxOptionSide, FxVvAnchors, solve3_fx_checked};
+use core::fmt::{Display, Formatter};
+use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use ql_ad::Real;
 use ql_vol::black76_price;
 use thiserror::Error;
+
+/// Exact truncated 2D Taylor jet in `(ds, dv)` over `<T: Real>` modulo
+/// `<ds^2, ds*dv^2, dv^3>`, storing `(v, dv/ds, dv/dv, d^2v/(ds dv), d^2v/dv^2)`.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+struct BarrierJet<T: Real> {
+    v: T,
+    ds: T,
+    dv: T,
+    dsv: T,
+    dvv: T,
+}
+
+impl<T: Real> BarrierJet<T> {
+    #[inline]
+    fn constant(v: T) -> Self {
+        Self {
+            v,
+            ds: T::zero(),
+            dv: T::zero(),
+            dsv: T::zero(),
+            dvv: T::zero(),
+        }
+    }
+    #[inline]
+    fn var_s(v: T) -> Self {
+        Self {
+            v,
+            ds: T::one(),
+            dv: T::zero(),
+            dsv: T::zero(),
+            dvv: T::zero(),
+        }
+    }
+    #[inline]
+    fn var_v(v: T) -> Self {
+        Self {
+            v,
+            ds: T::zero(),
+            dv: T::one(),
+            dsv: T::zero(),
+            dvv: T::zero(),
+        }
+    }
+    #[inline]
+    fn unary(self, f0: T, f1: T, f2: T) -> Self {
+        Self {
+            v: f0,
+            ds: f1 * self.ds,
+            dv: f1 * self.dv,
+            dsv: f1 * self.dsv + f2 * self.ds * self.dv,
+            dvv: f1 * self.dvv + f2 * self.dv * self.dv,
+        }
+    }
+    #[inline]
+    fn recip(self) -> Self {
+        let r = T::one() / self.v;
+        let r2 = r * r;
+        self.unary(r, -r2, r2 * r * 2.0)
+    }
+}
+
+impl<T: Real> PartialOrd for BarrierJet<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        self.v.partial_cmp(&other.v)
+    }
+}
+impl<T: Real> Display for BarrierJet<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        Display::fmt(&self.v, f)
+    }
+}
+impl<T: Real> Neg for BarrierJet<T> {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self {
+            v: -self.v,
+            ds: -self.ds,
+            dv: -self.dv,
+            dsv: -self.dsv,
+            dvv: -self.dvv,
+        }
+    }
+}
+impl<T: Real> Add for BarrierJet<T> {
+    type Output = Self;
+    fn add(self, r: Self) -> Self {
+        Self {
+            v: self.v + r.v,
+            ds: self.ds + r.ds,
+            dv: self.dv + r.dv,
+            dsv: self.dsv + r.dsv,
+            dvv: self.dvv + r.dvv,
+        }
+    }
+}
+impl<T: Real> Sub for BarrierJet<T> {
+    type Output = Self;
+    fn sub(self, r: Self) -> Self {
+        Self {
+            v: self.v - r.v,
+            ds: self.ds - r.ds,
+            dv: self.dv - r.dv,
+            dsv: self.dsv - r.dsv,
+            dvv: self.dvv - r.dvv,
+        }
+    }
+}
+impl<T: Real> Mul for BarrierJet<T> {
+    type Output = Self;
+    fn mul(self, r: Self) -> Self {
+        Self {
+            v: self.v * r.v,
+            ds: self.ds * r.v + self.v * r.ds,
+            dv: self.dv * r.v + self.v * r.dv,
+            dsv: self.dsv * r.v + self.ds * r.dv + self.dv * r.ds + self.v * r.dsv,
+            dvv: self.dvv * r.v + self.dv * r.dv * 2.0 + self.v * r.dvv,
+        }
+    }
+}
+impl<T: Real> Div for BarrierJet<T> {
+    type Output = Self;
+    fn div(self, r: Self) -> Self {
+        let mut out = self * r.recip();
+        out.v = self.v / r.v;
+        out
+    }
+}
+impl<T: Real> Add<f64> for BarrierJet<T> {
+    type Output = Self;
+    fn add(self, r: f64) -> Self {
+        Self {
+            v: self.v + r,
+            ..self
+        }
+    }
+}
+impl<T: Real> Sub<f64> for BarrierJet<T> {
+    type Output = Self;
+    fn sub(self, r: f64) -> Self {
+        Self {
+            v: self.v - r,
+            ..self
+        }
+    }
+}
+impl<T: Real> Mul<f64> for BarrierJet<T> {
+    type Output = Self;
+    fn mul(self, r: f64) -> Self {
+        Self {
+            v: self.v * r,
+            ds: self.ds * r,
+            dv: self.dv * r,
+            dsv: self.dsv * r,
+            dvv: self.dvv * r,
+        }
+    }
+}
+impl<T: Real> Div<f64> for BarrierJet<T> {
+    type Output = Self;
+    fn div(self, r: f64) -> Self {
+        Self {
+            v: self.v / r,
+            ds: self.ds / r,
+            dv: self.dv / r,
+            dsv: self.dsv / r,
+            dvv: self.dvv / r,
+        }
+    }
+}
+impl<T: Real> AddAssign for BarrierJet<T> {
+    fn add_assign(&mut self, r: Self) {
+        *self = *self + r;
+    }
+}
+impl<T: Real> SubAssign for BarrierJet<T> {
+    fn sub_assign(&mut self, r: Self) {
+        *self = *self - r;
+    }
+}
+impl<T: Real> MulAssign for BarrierJet<T> {
+    fn mul_assign(&mut self, r: Self) {
+        *self = *self * r;
+    }
+}
+impl<T: Real> DivAssign for BarrierJet<T> {
+    fn div_assign(&mut self, r: Self) {
+        *self = *self / r;
+    }
+}
+
+impl<T: Real> Real for BarrierJet<T> {
+    fn from_f64(v: f64) -> Self {
+        Self::constant(T::from_f64(v))
+    }
+    fn val(self) -> f64 {
+        self.v.val()
+    }
+    fn all_lanes_finite(&self) -> bool {
+        self.v.all_lanes_finite()
+            && self.ds.all_lanes_finite()
+            && self.dv.all_lanes_finite()
+            && self.dsv.all_lanes_finite()
+            && self.dvv.all_lanes_finite()
+    }
+    fn has_nonzero_derivative_lanes(&self) -> bool {
+        self.v.has_nonzero_derivative_lanes()
+            || self.ds.val() != 0.0
+            || self.dv.val() != 0.0
+            || self.dsv.val() != 0.0
+            || self.dvv.val() != 0.0
+            || self.ds.has_nonzero_derivative_lanes()
+            || self.dv.has_nonzero_derivative_lanes()
+            || self.dsv.has_nonzero_derivative_lanes()
+            || self.dvv.has_nonzero_derivative_lanes()
+    }
+    fn abs(self) -> Self {
+        if self.v.val() >= 0.0 { self } else { -self }
+    }
+    fn sqrt(self) -> Self {
+        let r = self.v.sqrt();
+        let d1 = T::from_f64(0.5) / r;
+        let d2 = -d1 / (self.v * 2.0);
+        self.unary(r, d1, d2)
+    }
+    fn exp(self) -> Self {
+        let e = self.v.exp();
+        self.unary(e, e, e)
+    }
+    fn exp_m1(self) -> Self {
+        let e0 = self.v.exp_m1();
+        let e1 = self.v.exp();
+        self.unary(e0, e1, e1)
+    }
+    fn ln(self) -> Self {
+        let inv = T::one() / self.v;
+        self.unary(self.v.ln(), inv, -inv * inv)
+    }
+    fn ln_1p(self) -> Self {
+        let inv = T::one() / (T::one() + self.v);
+        self.unary(self.v.ln_1p(), inv, -inv * inv)
+    }
+    fn sin(self) -> Self {
+        let (s, c) = (self.v.sin(), self.v.cos());
+        self.unary(s, c, -s)
+    }
+    fn cos(self) -> Self {
+        let (s, c) = (self.v.sin(), self.v.cos());
+        self.unary(c, -s, -c)
+    }
+    fn tan(self) -> Self {
+        let t = self.v.tan();
+        let sec2 = T::one() + t * t;
+        self.unary(t, sec2, sec2 * t * 2.0)
+    }
+    fn atan(self) -> Self {
+        let d = T::one() + self.v * self.v;
+        let inv = T::one() / d;
+        self.unary(self.v.atan(), inv, -self.v * inv * inv * 2.0)
+    }
+    fn sinh(self) -> Self {
+        let (s, c) = (self.v.sinh(), self.v.cosh());
+        self.unary(s, c, s)
+    }
+    fn cosh(self) -> Self {
+        let (s, c) = (self.v.sinh(), self.v.cosh());
+        self.unary(c, s, c)
+    }
+    fn tanh(self) -> Self {
+        let t = self.v.tanh();
+        let sech2 = T::one() - t * t;
+        self.unary(t, sech2, -sech2 * t * 2.0)
+    }
+    fn powf(self, p: f64) -> Self {
+        let f0 = self.v.powf(p);
+        let f1 = if p == 0.0 {
+            T::zero()
+        } else {
+            self.v.powf(p - 1.0) * p
+        };
+        let f2 = if p == 0.0 || p == 1.0 {
+            T::zero()
+        } else {
+            self.v.powf(p - 2.0) * (p * (p - 1.0))
+        };
+        self.unary(f0, f1, f2)
+    }
+    fn pow(self, p: Self) -> Self {
+        (p * self.ln()).exp()
+    }
+    fn mul_add(self, a: Self, b: Self) -> Self {
+        let mut out = self * a + b;
+        out.v = self.v.mul_add(a.v, b.v);
+        out
+    }
+    fn erf(self) -> Self {
+        let c = T::from_f64(2.0 / std::f64::consts::PI.sqrt()) * (-self.v * self.v).exp();
+        self.unary(self.v.erf(), c, -self.v * c * 2.0)
+    }
+    fn norm_cdf(self) -> Self {
+        let p = self.v.norm_pdf();
+        self.unary(self.v.norm_cdf(), p, -self.v * p)
+    }
+    fn norm_pdf(self) -> Self {
+        let p = self.v.norm_pdf();
+        self.unary(p, -self.v * p, (self.v * self.v - T::one()) * p)
+    }
+    fn min_val(self, other: Self) -> Self {
+        if self.v.val() <= other.v.val() {
+            self
+        } else {
+            other
+        }
+    }
+    fn max_val(self, other: Self) -> Self {
+        if self.v.val() >= other.v.val() {
+            self
+        } else {
+            other
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FxBarrierDirection {
@@ -328,11 +651,11 @@ impl<T: Real> FlatOut<T> {
     }
 }
 
-/// Assemble the QuantLib-style flat-Greek VV hedge. The barrier's volatility
-/// Greeks use annual-vol forward bumps of 1bp; vanna bumps the centered spot
-/// delta (±1bp relative) by 1bp annual vol. A bumped spot that crosses knocks out.
-/// Pillar strikes stay fixed *inside* the hedge calculation. Across market
-/// repricings the caller may regenerate them from the chosen FX delta conventions.
+/// Assemble the survival-damped flat-Greek VV hedge using exact analytic
+/// barrier sensitivities `(vega, vanna, volga)` propagated in 2D order-2 jet
+/// arithmetic over `<T: Real>`. Pillar strikes stay fixed *inside* the hedge
+/// calculation; across market repricings the caller may regenerate them from
+/// the chosen FX delta conventions.
 pub fn price_fx_vv_barrier<T: Real>(
     a: &FxVvAnchors<T>,
     o: FxVvBarrier<T>,
@@ -383,16 +706,20 @@ pub fn price_fx_vv_barrier<T: Real>(
         if state != FxBarrierState::Live {
             return result(T::zero(), T::zero(), None);
         }
-        let (base, surv) = flat.price_and_survival(s, v)?;
-        let bump = 1e-4;
-        let ds = s * bump;
-        let pr = |spot, sigma| flat.price_and_survival(spot, sigma).map(|(p, _)| p);
-        let up1 = pr(s, v + bump)?;
-        let gv = (up1 - base) / bump;
-        let gg = ((pr(s, v + 2. * bump)? - up1) / bump - gv) / bump;
-        let d0 = (pr(s + ds, v)? - pr(s - ds, v)?) / (ds * 2.);
-        let d1 = (pr(s + ds, v + bump)? - pr(s - ds, v + bump)?) / (ds * 2.);
-        let greeks = [gv, (d1 - d0) / bump, gg];
+        let flat_jet = FlatOut {
+            dd: BarrierJet::constant(dd),
+            df: BarrierJet::constant(df),
+            t: BarrierJet::constant(T::from_f64(t)),
+            k: BarrierJet::constant(o.strike),
+            h: BarrierJet::constant(o.barrier),
+            up,
+            call,
+        };
+        let (price_jet, surv_jet) =
+            flat_jet.price_and_survival(BarrierJet::var_s(s), BarrierJet::var_v(v))?;
+        let base = price_jet.v;
+        let surv = surv_jet.v;
+        let greeks = [price_jet.dv, price_jet.dsv, price_jet.dvv];
         let unreachable = flat.unreachable();
         let (weights, costs, adjust) = vv_pillar_hedge(a, greeks, unreachable)?;
         let raw = finite(surv.mul_add(adjust + (target - smile), base))?;

@@ -425,17 +425,7 @@ fn heston_core_price(
     let inv_dx2 = inv_dx * inv_dx;
     let equity_loss = contract.spec.spec.default_terms.equity_loss.clamp(0.0, 1.0);
     let default_policy = contract.spec.spec.default_terms.policy;
-    let recovery_base = market
-        .credit_recovery
-        .unwrap_or(contract.spec.spec.default_terms.recovery_rate)
-        .clamp(0.0, 1.0);
-    let recovery = if contract.spec.spec.credit_support.secured
-        || contract.spec.spec.credit_support.guarantor.is_some()
-    {
-        (recovery_base + 0.25 * (1.0 - recovery_base)).clamp(0.0, 1.0)
-    } else {
-        recovery_base
-    };
+    let recovery = contract.effective_recovery_rate(market);
 
     for step in (0..times.len() - 1).rev() {
         let dt = dt_values[step];

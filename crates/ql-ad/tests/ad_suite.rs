@@ -4199,6 +4199,81 @@ fn nested_scope_failures_leave_the_right_tape_active() {
 }
 
 #[test]
+fn start_recording_inside_nested_guard_preserves_outer_suspended_guards_and_rejects_reentrant_borrow()
+ {
+    let outer = TapeScope::guard_with_hessian();
+    let x = TapeScope::with_active(|t| t.input(3.0));
+    let x2 = x * x;
+    TapeScope::set_mark();
+    let outer_id = x.tape_id;
+    let outer_len = TapeScope::with_active(|t| t.len());
+
+    // Inner guard calls start_recording/stop_recording; outer suspended guard stays intact.
+    {
+        let inner = TapeScope::guard();
+        let _y = TapeScope::with_active(|t| t.input(1.0));
+        TapeScope::start_recording_with_capacity(8);
+        let z = TapeScope::with_active(|t| t.input(5.0));
+        assert_ne!(z.tape_id, outer_id);
+        let out_z = z * 4.0;
+        assert_eq!(TapeScope::gradient_from(out_z).gradient(z), 4.0);
+        let replaced = inner.stop().unwrap();
+        assert_eq!(replaced.tape_id, z.tape_id);
+    }
+
+    // Outer guard and its Hessian metadata are restored intact.
+    assert_eq!(
+        TapeScope::with_active(|t| (t.tape_id, t.len(), t.mark())),
+        (outer_id, outer_len, outer_len)
+    );
+
+    // Unwinding after inner start_recording still restores the outer suspended guard.
+    let unwound = std::panic::catch_unwind(|| {
+        let _inner = TapeScope::guard();
+        TapeScope::start_recording();
+        let _ = TapeScope::with_active(|t| t.input(7.0));
+        panic!("inner failure after replacement");
+    });
+    assert!(unwound.is_err());
+    assert_eq!(TapeScope::with_active(|t| t.tape_id), outer_id);
+
+    // Closing a suspended outer guard while an inner guard replaced its own tape returns the
+    // outer tape without disturbing the inner replacement.
+    {
+        let inner = TapeScope::guard();
+        TapeScope::start_recording();
+        let w = TapeScope::with_active(|t| t.input(2.0));
+        let outer_tape = outer.stop().unwrap();
+        assert_eq!(outer_tape.tape_id, outer_id);
+        let (val, grad, hess) = outer_tape.value_grad_and_hessian(&x2, &[x]);
+        assert_eq!((val, grad[0], hess[0][0]), (9.0, 6.0, 2.0));
+        assert_eq!(TapeScope::with_active(|t| t.tape_id), w.tape_id);
+        drop(inner);
+    }
+    assert!(TapeScope::stop_recording().is_none());
+
+    // Reentrant start_recording / stop_recording inside with_active panics cleanly without
+    // corrupting the active tape.
+    let guard = TapeScope::guard();
+    let keep = TapeScope::with_active(|t| t.input(4.0));
+    let reentrant_start = std::panic::catch_unwind(|| {
+        TapeScope::with_active(|_| {
+            TapeScope::start_recording();
+        });
+    });
+    assert!(reentrant_start.is_err());
+    let reentrant_stop = std::panic::catch_unwind(|| {
+        TapeScope::with_active(|_| {
+            let _ = TapeScope::stop_recording();
+        });
+    });
+    assert!(reentrant_stop.is_err());
+    assert_eq!(TapeScope::gradient_from(keep * keep).gradient(keep), 8.0);
+    assert_eq!(guard.stop().unwrap().tape_id, keep.tape_id);
+    assert!(TapeScope::stop_recording().is_none());
+}
+
+#[test]
 fn tape_scope_rollback_on_err_restores_len_mark_and_derivatives() {
     assert_eq!(TapeScope::rollback_on_err(|| Ok::<_, &str>(7)), Ok(7));
     assert_eq!(

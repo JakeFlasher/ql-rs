@@ -1980,3 +1980,318 @@ fn non_exchange_cash_event_does_not_shorten_the_next_stock_session() {
     assert!((base.dirty_value - split.dirty_value).abs() < 1e-9);
     assert!((base.cash_component - split.cash_component).abs() < 1e-11);
 }
+
+#[test]
+fn effective_recovery_rate_unifies_lattice_afv_lsmc_and_limit_vwap() {
+    use ccb::{
+        AfvPdeConfig, ConversionSuspension, DiagnosticsRequest, LsmcConfig, TfLatticeConfig,
+        price_afv_pde, price_lsmc_cb, price_tf_lattice,
+    };
+
+    let as_of = valuation();
+    let maturity = as_of.add_days(9); // 2024-01-12 (Friday trading day)
+    let t = 9.0_f64 / 365.0;
+    let hazard = 2.0_f64;
+
+    let build_case =
+        |default_recovery: f64, market_recovery: Option<f64>, credit_support: CreditSupport| {
+            let mut fixture = W15FixtureData::new(100.0, 0.0, 0.0);
+            let mut spec = fixture.contract.spec.spec.clone();
+            spec.maturity_date = maturity;
+            spec.conversion.window_end = maturity;
+            spec.conversion.suspension_windows = vec![ConversionSuspension {
+                start_date: as_of,
+                end_date: maturity,
+            }];
+            spec.resets[0].effective_date = as_of.add_days(5);
+            spec.default_terms.recovery_rate = default_recovery;
+            spec.credit_support = credit_support;
+            let calendar = fixture.contract.calendar.clone();
+            fixture.contract =
+                ccb::resolve_contract(spec.validate().expect("valid spec"), &calendar, as_of, None)
+                    .expect("resolved contract");
+            fixture.market = w15_market(100.0, 0.0, 0.0);
+            fixture.market.credit_curve = Some(ql_credit::SurvivalProbabilityCurve::new(
+                as_of,
+                vec![1.0],
+                vec![hazard],
+            ));
+            fixture.market.credit_recovery = market_recovery;
+            fixture
+        };
+
+    let cases = [
+        (
+            "unsecured_default_terms_ignoring_zero_support",
+            0.35,
+            None,
+            CreditSupport {
+                guarantor: None,
+                secured: false,
+                recovery_rate: 0.0,
+            },
+            0.35,
+        ),
+        (
+            "unsecured_market_override_ignoring_high_support",
+            0.35,
+            Some(0.20),
+            CreditSupport {
+                guarantor: None,
+                secured: false,
+                recovery_rate: 0.85,
+            },
+            0.20,
+        ),
+        (
+            "secured_without_explicit_override_zero_support",
+            0.40,
+            Some(0.40),
+            CreditSupport {
+                guarantor: None,
+                secured: true,
+                recovery_rate: 0.0,
+            },
+            0.55,
+        ),
+        (
+            "secured_default_support_uses_uplift",
+            0.40,
+            Some(0.40),
+            CreditSupport {
+                secured: true,
+                ..CreditSupport::default()
+            },
+            0.55,
+        ),
+        (
+            "guaranteed_without_explicit_override",
+            0.40,
+            Some(0.40),
+            CreditSupport {
+                guarantor: Some("GuarantorCo".into()),
+                secured: false,
+                recovery_rate: 0.0,
+            },
+            0.55,
+        ),
+        (
+            "secured_with_explicit_collateral_floor",
+            0.40,
+            Some(0.40),
+            CreditSupport {
+                guarantor: None,
+                secured: true,
+                recovery_rate: 0.80,
+            },
+            0.80,
+        ),
+    ];
+
+    let diag = DiagnosticsRequest {
+        include_convergence: false,
+        ..DiagnosticsRequest::default()
+    };
+    let tf_cfg = TfLatticeConfig {
+        steps_per_year: 365,
+        max_steps: 200,
+        include_convergence: false,
+        enable_extended_clauses: true,
+        ..TfLatticeConfig::default()
+    };
+    let afv_cfg = AfvPdeConfig {
+        spot_nodes: 21,
+        time_steps: 200,
+        smoothing_width: 0.0,
+        enable_extended_clauses: true,
+        ..AfvPdeConfig::default()
+    };
+    let lsmc_cfg = LsmcConfig {
+        num_paths: 2_048,
+        steps_per_year: 365,
+        enable_extended_clauses: true,
+        ..LsmcConfig::default()
+    };
+
+    // Baseline zero-recovery LSMC price on the exact same seed & paths so we can
+    // verify the exact recovery rate used by LSMC without Monte Carlo sampling noise.
+    let zero_fixture = build_case(
+        0.0,
+        Some(0.0),
+        CreditSupport {
+            guarantor: None,
+            secured: false,
+            recovery_rate: 0.0,
+        },
+    );
+    let mut zero_bond_spec = zero_fixture.contract.spec.spec.clone();
+    zero_bond_spec.resets.clear();
+    let zero_bond_contract = ccb::resolve_contract(
+        zero_bond_spec.validate().expect("valid zero bond spec"),
+        &zero_fixture.contract.calendar,
+        as_of,
+        None,
+    )
+    .expect("resolved zero bond contract");
+    let lsmc_zero = price_lsmc_cb(&zero_bond_contract, &zero_fixture.market, &lsmc_cfg)
+        .expect("LSMC zero-recovery baseline")
+        .total_price;
+    assert!(
+        lsmc_zero < 99.0,
+        "baseline must have positive defaulted paths: lsmc_zero={lsmc_zero}"
+    );
+
+    for (label, default_r, market_r, support, expected_r) in cases {
+        let fixture = build_case(default_r, market_r, support);
+        assert!(
+            (fixture.contract.effective_recovery_rate(&fixture.market) - expected_r).abs() < 1e-12,
+            "{label}: resolved recovery mismatch"
+        );
+        let expected_price =
+            100.0 * ((-hazard * t).exp() + expected_r * (1.0 - (-hazard * t).exp()));
+
+        // Pure bond without reset for Lattice / AFV / LSMC comparison.
+        let mut bond_spec = fixture.contract.spec.spec.clone();
+        bond_spec.resets.clear();
+        let bond_contract = ccb::resolve_contract(
+            bond_spec.validate().expect("valid bond spec"),
+            &fixture.contract.calendar,
+            as_of,
+            None,
+        )
+        .expect("resolved bond contract");
+
+        let tf_price = price_tf_lattice(&bond_contract, &fixture.market, &tf_cfg, &diag)
+            .expect("TF lattice price")
+            .total_price;
+        let afv_price = price_afv_pde(&bond_contract, &fixture.market, &afv_cfg, &diag)
+            .expect("AFV PDE price")
+            .total_price;
+        let lsmc_res =
+            price_lsmc_cb(&bond_contract, &fixture.market, &lsmc_cfg).expect("LSMC price");
+        let lsmc_price = lsmc_res.total_price;
+        let lsmc_implied_r = (lsmc_price - lsmc_zero) / (100.0 - lsmc_zero);
+
+        let mut fixing = fixture.fixing(0.0);
+        fixing.effective_date = as_of.add_days(5);
+        fixing.approval = CbVwapRollingResetApproval::Deterministic { approved: false };
+        let problem = fixture.problem(&fixing);
+        let w15_price = compact_price(&problem, &[]).0.dirty_value;
+
+        for (engine, price) in [
+            ("tf_lattice", tf_price),
+            ("afv_pde", afv_price),
+            ("limit_vwap", w15_price),
+        ] {
+            assert!(
+                (price - expected_price).abs() < 1e-3,
+                "{label} [{engine}]: got {price}, expected {expected_price}"
+            );
+        }
+        assert!(
+            (lsmc_implied_r - expected_r).abs() < 1e-10,
+            "{label} [lsmc implied recovery]: got {lsmc_implied_r}, expected {expected_r}"
+        );
+        let p_def = 1.0 - (-hazard * t).exp();
+        let lsmc_se =
+            100.0 * (1.0 - expected_r) * (p_def * (1.0 - p_def) / lsmc_cfg.num_paths as f64).sqrt();
+        assert!(
+            (lsmc_price - expected_price).abs() <= 4.0 * lsmc_se.max(1e-3),
+            "{label} [lsmc]: got {lsmc_price}, expected {expected_price}, se={lsmc_se}"
+        );
+        assert!(
+            (tf_price - w15_price).abs() < 1e-6,
+            "{label}: tf={tf_price} vs limit_vwap={w15_price}"
+        );
+    }
+}
+
+#[test]
+fn limit_vwap_recovery_tangent_matches_central_fd_across_credit_support_modes() {
+    use ccb::ConversionSuspension;
+
+    let as_of = valuation();
+    let maturity = as_of.add_days(9); // 2024-01-12 (Friday trading day)
+    let t = 9.0_f64 / 365.0;
+    let hazard = 2.0_f64;
+    let base_r = 0.40;
+    let h = 1e-4;
+    let expected_dv_dr = 100.0 * (1.0 - (-hazard * t).exp());
+
+    for (label, support, expected_slope) in [
+        (
+            "unsecured",
+            CreditSupport {
+                guarantor: None,
+                secured: false,
+                recovery_rate: 0.0,
+            },
+            1.0,
+        ),
+        (
+            "secured_uplift",
+            CreditSupport {
+                guarantor: None,
+                secured: true,
+                recovery_rate: 0.0,
+            },
+            0.75,
+        ),
+        (
+            "secured_binding_floor",
+            CreditSupport {
+                guarantor: None,
+                secured: true,
+                recovery_rate: 0.80,
+            },
+            0.0,
+        ),
+    ] {
+        let eval = |market_r: f64, params: &[CbVwapRollingResetRiskParameter]| {
+            let mut fixture = W15FixtureData::new(100.0, 0.0, 0.0);
+            let mut spec = fixture.contract.spec.spec.clone();
+            spec.maturity_date = maturity;
+            spec.conversion.window_end = maturity;
+            spec.conversion.suspension_windows = vec![ConversionSuspension {
+                start_date: as_of,
+                end_date: maturity,
+            }];
+            spec.resets[0].effective_date = as_of.add_days(5);
+            spec.credit_support = support.clone();
+            let calendar = fixture.contract.calendar.clone();
+            fixture.contract =
+                ccb::resolve_contract(spec.validate().expect("valid spec"), &calendar, as_of, None)
+                    .expect("resolved");
+            fixture.market = w15_market(100.0, 0.0, 0.0);
+            fixture.market.credit_curve = Some(ql_credit::SurvivalProbabilityCurve::new(
+                as_of,
+                vec![1.0],
+                vec![hazard],
+            ));
+            fixture.market.credit_recovery = Some(market_r);
+            let mut fixing = fixture.fixing(0.0);
+            fixing.effective_date = as_of.add_days(5);
+            fixing.approval = CbVwapRollingResetApproval::Deterministic { approved: false };
+            compact_price(&fixture.problem(&fixing), params).0
+        };
+
+        let param = CbVwapRollingResetRiskParameter::Rolling(
+            CbRollingDeliveryRiskParameter::Market(JumpRiskParameter::Recovery),
+        );
+        let report = eval(base_r, &[param]);
+        let sens = &report.sensitivities[0];
+        assert_eq!(
+            sens.status,
+            DeliveryDerivativeStatus::SmoothBranch,
+            "{label}"
+        );
+        let tangent = sens.dirty_value.expect("smooth recovery tangent");
+        let fd =
+            (eval(base_r + h, &[]).dirty_value - eval(base_r - h, &[]).dirty_value) / (2.0 * h);
+        let analytic = expected_dv_dr * expected_slope;
+        assert!(
+            (tangent - fd).abs() < 1e-8 && (tangent - analytic).abs() < 1e-8,
+            "{label}: tangent={tangent}, fd={fd}, analytic={analytic}"
+        );
+    }
+}

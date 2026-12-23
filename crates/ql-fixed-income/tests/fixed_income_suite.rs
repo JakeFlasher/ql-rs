@@ -4277,6 +4277,173 @@ fn callable_black_maturity_exercise_includes_only_residual_principal() {
 }
 
 #[test]
+fn callable_black_dirty_forward_vol_scaling_high_rates_and_ad() {
+    use ql_vol::black76_price;
+
+    // 1. Mid-coupon call and put parity against Black-76 on (P_dirty, K_clean + A, sigma_p_dirty)
+    let rate = 0.06_f64;
+    let yield_vol = 0.35_f64;
+    let exercise = 2.8_f64;
+    let coupon_times = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+    let accrued = 8.0_f64; // 10% annual coupon accrued for 0.8y
+    let mut dirty_fwd = 100.0 * (-rate * (5.0 - exercise)).exp();
+    let mut weighted = (5.0 - exercise) * dirty_fwd;
+    for &t in &[3.0_f64, 4.0, 5.0] {
+        let tau = t - exercise;
+        let pv = 10.0 * (-rate * tau).exp();
+        dirty_fwd += pv;
+        weighted += tau * pv;
+    }
+    let clean_fwd = dirty_fwd - accrued;
+    let duration = weighted / dirty_fwd;
+    let sigma_p = yield_vol * duration * rate.abs();
+    let df_ex = (-rate * exercise).exp();
+
+    for is_call in [true, false] {
+        for clean_strike in [clean_fwd, clean_fwd + 4.0] {
+            let bond = CallableFixedRateBond {
+                face_amount: 100.0,
+                coupon_rate: 0.10,
+                coupon_times: coupon_times.clone(),
+                maturity: 5.0,
+                schedule: vec![BondCallability {
+                    exercise_time: exercise,
+                    clean_strike,
+                    is_call,
+                }],
+            };
+            let opt_dirty = black76_price(
+                dirty_fwd,
+                clean_strike + accrued,
+                sigma_p,
+                exercise,
+                df_ex,
+                is_call,
+            );
+            let opt_clean_bug = black76_price(
+                dirty_fwd - accrued,
+                clean_strike,
+                sigma_p,
+                exercise,
+                df_ex,
+                is_call,
+            );
+            assert!(
+                (opt_dirty - opt_clean_bug).abs() > 0.1,
+                "mid-coupon dirty vs clean vol scaling should differ materially: dirty={opt_dirty} clean={opt_clean_bug}"
+            );
+            let expected = if is_call {
+                bond.straight_bond_npv(rate) - opt_dirty
+            } else {
+                bond.straight_bond_npv(rate) + opt_dirty
+            };
+            let got = bond.black_callable_bond_price(rate, yield_vol);
+            assert!(
+                (got - expected).abs() < 1e-12,
+                "is_call={is_call} K={clean_strike}: got={got} expected={expected}"
+            );
+        }
+    }
+
+    // 2. High-rate regime where P_clean < 0 < P_dirty must price cleanly and positively
+    let hi_rate = 8.0_f64;
+    let hi_ex = 1.8_f64;
+    let hi_accrued = 36.0_f64; // 20% * 2y coupon = 40, accrued 1.8/2.0 = 36
+    let hi_dirty = 140.0 * (-hi_rate * 0.2).exp();
+    assert!(
+        hi_dirty > 0.0 && hi_dirty - hi_accrued < 0.0,
+        "expected P_clean < 0 < P_dirty, got dirty={hi_dirty}, accrued={hi_accrued}"
+    );
+    let hi_dur = 0.2_f64;
+    let hi_sigma_p = yield_vol * hi_dur * hi_rate;
+    let hi_df = (-hi_rate * hi_ex).exp();
+    for is_call in [true, false] {
+        let clean_strike = 10.0;
+        let bond = CallableFixedRateBond {
+            face_amount: 100.0,
+            coupon_rate: 0.20,
+            coupon_times: vec![2.0],
+            maturity: 2.0,
+            schedule: vec![BondCallability {
+                exercise_time: hi_ex,
+                clean_strike,
+                is_call,
+            }],
+        };
+        let got = bond.black_callable_bond_price(hi_rate, yield_vol);
+        let opt = black76_price(
+            hi_dirty,
+            clean_strike + hi_accrued,
+            hi_sigma_p,
+            hi_ex,
+            hi_df,
+            is_call,
+        );
+        let expected = if is_call {
+            bond.straight_bond_npv(hi_rate) - opt
+        } else {
+            bond.straight_bond_npv(hi_rate) + opt
+        };
+        assert!(got.is_finite() && got > 0.0, "is_call={is_call}: got={got}");
+        assert!(
+            (got - expected).abs() < 1e-12,
+            "high-rate is_call={is_call}: got={got} expected={expected}"
+        );
+    }
+
+    // 3. Dual<3> AD parity wrt (rate, yield_vol, clean_strike) vs analytic Black-76 and central FD
+    type D3 = Dual<3>;
+    let k0 = 115.0_f64;
+    for is_call in [true, false] {
+        let r_ad = D3::variable(rate, 0);
+        let v_ad = D3::variable(yield_vol, 1);
+        let k_ad = D3::variable(k0, 2);
+        let bond_ad = CallableFixedRateBond {
+            face_amount: D3::from_value(100.0),
+            coupon_rate: D3::from_value(0.10),
+            coupon_times: coupon_times.iter().map(|&t| D3::from_value(t)).collect(),
+            maturity: D3::from_value(5.0),
+            schedule: vec![BondCallability {
+                exercise_time: D3::from_value(exercise),
+                clean_strike: k_ad,
+                is_call,
+            }],
+        };
+        let ad = bond_ad.black_callable_bond_price(r_ad, v_ad);
+
+        let eval = |r: f64, v: f64, k: f64| {
+            CallableFixedRateBond {
+                face_amount: 100.0,
+                coupon_rate: 0.10,
+                coupon_times: coupon_times.clone(),
+                maturity: 5.0,
+                schedule: vec![BondCallability {
+                    exercise_time: exercise,
+                    clean_strike: k,
+                    is_call,
+                }],
+            }
+            .black_callable_bond_price(r, v)
+        };
+        let h = 1e-6;
+        let fd = [
+            (eval(rate + h, yield_vol, k0) - eval(rate - h, yield_vol, k0)) / (2.0 * h),
+            (eval(rate, yield_vol + h, k0) - eval(rate, yield_vol - h, k0)) / (2.0 * h),
+            (eval(rate, yield_vol, k0 + h) - eval(rate, yield_vol, k0 - h)) / (2.0 * h),
+        ];
+        assert!((ad.val - eval(rate, yield_vol, k0)).abs() < 1e-12);
+        for i in 0..3 {
+            assert!(
+                (ad.d[i] - fd[i]).abs() < 1e-6 * (1.0 + fd[i].abs()),
+                "is_call={is_call} d[{i}]={} vs fd={}",
+                ad.d[i],
+                fd[i]
+            );
+        }
+    }
+}
+
+#[test]
 fn nss_zero_time_right_jets_and_parameter_time_mixed_derivatives() {
     type D = Dual2<7>;
     let curve = NelsonSiegelSvensson {
@@ -5193,5 +5360,162 @@ mod cat_bond_z_spread_tests {
         assert!(try_price_convertible_bond_tf(&tf_err, 8).is_err());
         assert_eq!(TapeScope::with_active(|t| t.len()), before);
         let _ = guard.stop();
+    }
+
+    #[test]
+    fn checked_coco_lattice_adi_pde_and_bail_in_errors_parity_and_tape_rollback() {
+        use ql_ad::{Dual, Real, TapeScope, TapeVar};
+        use ql_fixed_income::{
+            BailInCapitalWaterfallSpec, CocoBondError, CocoTriggerPayoff,
+            CoupledCoCoMandatoryLatticeSpec, CoupledCoCoMandatoryPdeConfig,
+            price_bail_in_capital_waterfall, price_coupled_coco_mandatory_adi_pde,
+            price_coupled_coco_mandatory_lattice, try_price_bail_in_capital_waterfall,
+            try_price_coupled_coco_mandatory_adi_pde, try_price_coupled_coco_mandatory_lattice,
+        };
+
+        // 1. Exact parity with legacy wrappers on valid inputs
+        let lat_spec = super::coupled_coco_spec(10.0);
+        let lat_checked = try_price_coupled_coco_mandatory_lattice(&lat_spec, 32).unwrap();
+        let lat_legacy = price_coupled_coco_mandatory_lattice(&lat_spec, 32);
+        assert_eq!(lat_checked, lat_legacy);
+
+        let pde_cfg = super::coco_pde_config(0.15);
+        let pde_checked = try_price_coupled_coco_mandatory_adi_pde(&lat_spec, &pde_cfg).unwrap();
+        let pde_legacy = price_coupled_coco_mandatory_adi_pde(&lat_spec, &pde_cfg);
+        assert_eq!(pde_checked, pde_legacy);
+
+        let bi_spec = super::bail_in_spec(0.08, 0.65);
+        let bi_checked = try_price_bail_in_capital_waterfall(&bi_spec, 40).unwrap();
+        let bi_legacy = price_bail_in_capital_waterfall(&bi_spec, 40);
+        assert_eq!(bi_checked, bi_legacy);
+
+        // 2. Typed Err returns (no panics!) on invalid grids, inputs, and non-finite AD lanes
+        assert!(matches!(
+            try_price_coupled_coco_mandatory_lattice(&lat_spec, 0),
+            Err(CocoBondError::InvalidGrid(_))
+        ));
+        let mut bad_lat = lat_spec.clone();
+        bad_lat.lower_strike = bad_lat.upper_strike + 1.0;
+        assert!(matches!(
+            try_price_coupled_coco_mandatory_lattice(&bad_lat, 16),
+            Err(CocoBondError::InvalidInput(_))
+        ));
+        let mut arb_lat = lat_spec.clone();
+        arb_lat.rate = 5.0;
+        arb_lat.vol = 0.01;
+        assert!(matches!(
+            try_price_coupled_coco_mandatory_lattice(&arb_lat, 2),
+            Err(CocoBondError::InvalidGrid(_))
+        ));
+        let mut bad_payoff = lat_spec.clone();
+        bad_payoff.trigger_payoff = CocoTriggerPayoff::WriteDown {
+            recovery_fraction: 1.2,
+        };
+        assert!(matches!(
+            try_price_coupled_coco_mandatory_lattice(&bad_payoff, 16),
+            Err(CocoBondError::InvalidInput(_))
+        ));
+
+        let mut bad_cfg = pde_cfg;
+        bad_cfg.spot_nodes = 6;
+        assert!(matches!(
+            try_price_coupled_coco_mandatory_adi_pde(&lat_spec, &bad_cfg),
+            Err(CocoBondError::InvalidGrid(_))
+        ));
+        let mut bad_coupons = lat_spec.clone();
+        bad_coupons.coupon_times = vec![0.5, 0.4];
+        bad_coupons.ponv_declared = true;
+        assert!(matches!(
+            try_price_coupled_coco_mandatory_adi_pde(&bad_coupons, &pde_cfg),
+            Err(CocoBondError::InvalidInput(_))
+        ));
+
+        assert!(matches!(
+            try_price_bail_in_capital_waterfall(&bi_spec, 0),
+            Err(CocoBondError::InvalidGrid(_))
+        ));
+        assert!(matches!(
+            try_price_bail_in_capital_waterfall(&bi_spec, 201),
+            Err(CocoBondError::InvalidGrid(_))
+        ));
+        let mut bad_bi = bi_spec.clone();
+        bad_bi.ponv_trigger = bad_bi.at1_trigger;
+        assert!(matches!(
+            try_price_bail_in_capital_waterfall(&bad_bi, 10),
+            Err(CocoBondError::InvalidInput(_))
+        ));
+        let mut bad_bi_frac = bi_spec.clone();
+        bad_bi_frac.at1_recapitalization_efficiency = 1.1;
+        assert!(matches!(
+            try_price_bail_in_capital_waterfall(&bad_bi_frac, 10),
+            Err(CocoBondError::InvalidInput(_))
+        ));
+
+        // Non-finite AD derivative lane rejected with NonFinite
+        let mut nan_lat: CoupledCoCoMandatoryLatticeSpec<Dual<1>> =
+            super::coupled_coco_spec(Dual::from_value(10.0));
+        nan_lat.spot = Dual {
+            val: 10.0,
+            d: [f64::NAN],
+        };
+        assert_eq!(
+            try_price_coupled_coco_mandatory_lattice(&nan_lat, 8),
+            Err(CocoBondError::NonFinite)
+        );
+        let pde_cfg_d: CoupledCoCoMandatoryPdeConfig<Dual<1>> =
+            super::coco_pde_config(Dual::from_value(0.15));
+        assert_eq!(
+            try_price_coupled_coco_mandatory_adi_pde(&nan_lat, &pde_cfg_d),
+            Err(CocoBondError::NonFinite)
+        );
+        let mut nan_bi: BailInCapitalWaterfallSpec<Dual<1>> =
+            super::bail_in_spec(Dual::from_value(0.08), Dual::from_value(0.65));
+        nan_bi.cet1_drift = Dual {
+            val: 0.0,
+            d: [f64::INFINITY],
+        };
+        assert_eq!(
+            try_price_bail_in_capital_waterfall(&nan_bi, 8),
+            Err(CocoBondError::NonFinite)
+        );
+
+        // 3. TapeScope::rollback_on_err verifies zero tape growth on Err for all 3 pricers
+        let guard = TapeScope::guard();
+        let spot_tv = TapeScope::with_active(|t| t.input(10.0));
+        let rate_hi_tv = TapeScope::with_active(|t| t.input(5.0));
+        let cap_tv = TapeScope::with_active(|t| t.input(0.08));
+        let eff_bad_tv = TapeScope::with_active(|t| t.input(1.2));
+        let before = TapeScope::with_active(|t| t.len());
+
+        // Lattice fails mid-way at CRR arbitrage check after computing rate - div_yield and dt
+        let mut lat_tv: CoupledCoCoMandatoryLatticeSpec<TapeVar> =
+            super::coupled_coco_spec(spot_tv);
+        lat_tv.rate = rate_hi_tv;
+        lat_tv.vol = TapeVar::from_f64(0.01);
+        assert!(matches!(
+            try_price_coupled_coco_mandatory_lattice(&lat_tv, 2),
+            Err(CocoBondError::InvalidGrid(_))
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // ADI PDE fails at coupon schedule validation after computing dt = maturity / time_steps
+        let mut pde_tv: CoupledCoCoMandatoryLatticeSpec<TapeVar> =
+            super::coupled_coco_spec(spot_tv);
+        pde_tv.coupon_times = vec![TapeVar::from_f64(0.6), TapeVar::from_f64(0.4)];
+        let pde_cfg_tv = super::coco_pde_config(TapeVar::from_f64(0.15));
+        assert!(matches!(
+            try_price_coupled_coco_mandatory_adi_pde(&pde_tv, &pde_cfg_tv),
+            Err(CocoBondError::InvalidInput(_))
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // Bail-in waterfall fails at invalid efficiency fraction
+        let bi_tv = super::bail_in_spec(cap_tv, eff_bad_tv);
+        assert!(matches!(
+            try_price_bail_in_capital_waterfall(&bi_tv, 10),
+            Err(CocoBondError::InvalidInput(_))
+        ));
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+        drop(guard.stop());
     }
 }

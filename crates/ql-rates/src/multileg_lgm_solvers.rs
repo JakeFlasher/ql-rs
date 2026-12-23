@@ -443,15 +443,6 @@ fn req_dates(ok: bool, msg: &'static str) -> Result<(), MultiLegLgmError> {
     }
 }
 
-#[inline]
-fn req_num(ok: bool, msg: &'static str) -> Result<(), MultiLegLgmError> {
-    if ok {
-        Ok(())
-    } else {
-        Err(MultiLegLgmError::Numerical(msg))
-    }
-}
-
 fn forward_schedule(
     start: Date,
     end: Date,
@@ -464,18 +455,6 @@ fn forward_schedule(
         .termination_convention(conv)
         .rule(DateGenerationRule::Forward)
         .try_build()?)
-}
-
-#[inline]
-fn checked_df<T: Real>(
-    curve: &(impl YieldTermStructure<T> + ?Sized),
-    t: f64,
-    label: &'static str,
-) -> Result<T, MultiLegLgmError> {
-    req_dates(t.is_finite() && t >= 0.0, label)?;
-    let df = curve.discount_factor(t);
-    req_num(df.all_lanes_finite() && df.val() > 0.0, label)?;
-    Ok(df)
 }
 
 #[inline]
@@ -860,16 +839,40 @@ fn run_multileg_backward_induction<
     }
     let t_asof_d = time_from_date(d_ref, as_of, clock)?;
     let t_asof_f = time_from_date(f_ref, as_of, clock)?;
-    let df_d_asof = checked_df(discount_curve, t_asof_d, "discount df at as_of")?;
-    let df_f_asof = checked_df(forward_curve, t_asof_f, "forward df at as_of")?;
+    let df_d_asof = crate::checked_discount_factor(
+        discount_curve,
+        t_asof_d,
+        "discount df at as_of",
+        MultiLegLgmError::InvalidDates,
+        MultiLegLgmError::Numerical,
+    )?;
+    let df_f_asof = crate::checked_discount_factor(
+        forward_curve,
+        t_asof_f,
+        "forward df at as_of",
+        MultiLegLgmError::InvalidDates,
+        MultiLegLgmError::Numerical,
+    )?;
 
     let df_d = |d: Date| -> Result<T, MultiLegLgmError> {
         let t = time_from_date(d_ref, d, clock)?;
-        Ok(checked_df(discount_curve, t, "discount curve df")? / df_d_asof)
+        Ok(crate::checked_discount_factor(
+            discount_curve,
+            t,
+            "discount curve df",
+            MultiLegLgmError::InvalidDates,
+            MultiLegLgmError::Numerical,
+        )? / df_d_asof)
     };
     let df_f = |d: Date| -> Result<T, MultiLegLgmError> {
         let t = time_from_date(f_ref, d, clock)?;
-        Ok(checked_df(forward_curve, t, "forward curve df")? / df_f_asof)
+        Ok(crate::checked_discount_factor(
+            forward_curve,
+            t,
+            "forward curve df",
+            MultiLegLgmError::InvalidDates,
+            MultiLegLgmError::Numerical,
+        )? / df_f_asof)
     };
 
     let notice = option.notice_period.as_ref();

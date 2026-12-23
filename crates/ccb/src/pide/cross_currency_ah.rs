@@ -849,14 +849,7 @@ fn pair_price(
     let n = grid.times.len() - 1;
     let mut future = Vec::<f64>::new();
     let mut future_b = Vec::<f64>::new();
-    let recovery = market
-        .credit_recovery
-        .unwrap_or(spec.default_terms.recovery_rate);
-    let recovery = if spec.credit_support.secured || spec.credit_support.guarantor.is_some() {
-        0.25 + 0.75 * recovery
-    } else {
-        recovery
-    };
+    let recovery = contract.effective_recovery_rate(market);
     for step in (0..=n).rev() {
         let t = grid.times[step];
         let ss = &grid.primary[step];
