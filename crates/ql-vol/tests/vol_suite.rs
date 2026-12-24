@@ -722,35 +722,46 @@ fn bachelier_deterministic_kink_keeps_right_vega_jets() {
     let c = D::from_value;
     let mut residual = 0.0_f64;
     for call in [true, false] {
+        // vol == 0.0 at positive-time ATM retains the fixed-ATM right-volatility derivative
+        // and marks delta/gamma NaN (matching bachelier_price and black76_greeks).
+        let got = bachelier_greeks(100.0, 100.0, 0.0, 2.0, 0.97, call);
+        assert!(got.1.is_nan() && got.2.is_nan());
+        let vega = 0.97 * (2.0 / std::f64::consts::TAU).sqrt();
+        residual = residual.max((got.3 - vega).abs());
+        let got = bachelier_greeks(
+            c(100.0),
+            c(100.0),
+            c(0.0),
+            D::variable(2.0, 0),
+            D::variable(0.97, 1),
+            call,
+        );
+        assert!(got.1.val.is_nan() && got.2.val.is_nan());
+        residual = residual.max((got.3.d1[0] - vega / 4.0).abs());
+        residual = residual.max((got.3.d1[1] - vega / 0.97).abs());
+        residual = residual.max((got.3.d2[0][0] + vega / 16.0).abs());
+        residual = residual.max((got.3.d2[0][1] - vega / (4.0 * 0.97)).abs());
+        let d = Dual::<1>::from_value;
+        let first = bachelier_greeks(
+            d(100.0),
+            d(100.0),
+            d(0.0),
+            Dual::variable(2.0, 0),
+            d(0.97),
+            call,
+        );
+        assert!(first.1.val.is_nan() && first.2.val.is_nan());
+        residual = residual.max((first.3.d[0] - vega / 4.0).abs());
+
+        // Negative vol does NOT trigger the vol==0 ATM kink (consistent with bachelier_price
+        // and black76_greeks): delta is intrinsic ATM (±0.5 * discount), gamma = 0, vega = 0.
+        let neg = bachelier_greeks(100.0, 100.0, -0.1, 2.0, 0.97, call);
+        assert_eq!(neg.0, 0.0);
+        assert_eq!(neg.1, if call { 0.485 } else { -0.485 });
+        assert_eq!(neg.2, 0.0);
+        assert_eq!(neg.3, 0.0);
+
         for vol in [-0.1, 0.0] {
-            let got = bachelier_greeks(100.0, 100.0, vol, 2.0, 0.97, call);
-            assert!(got.1.is_nan() && got.2.is_nan());
-            let vega = 0.97 * (2.0 / std::f64::consts::TAU).sqrt();
-            residual = residual.max((got.3 - vega).abs());
-            let got = bachelier_greeks(
-                c(100.0),
-                c(100.0),
-                c(vol),
-                D::variable(2.0, 0),
-                D::variable(0.97, 1),
-                call,
-            );
-            assert!(got.1.val.is_nan() && got.2.val.is_nan());
-            residual = residual.max((got.3.d1[0] - vega / 4.0).abs());
-            residual = residual.max((got.3.d1[1] - vega / 0.97).abs());
-            residual = residual.max((got.3.d2[0][0] + vega / 16.0).abs());
-            residual = residual.max((got.3.d2[0][1] - vega / (4.0 * 0.97)).abs());
-            let d = Dual::<1>::from_value;
-            let first = bachelier_greeks(
-                d(100.0),
-                d(100.0),
-                d(vol),
-                Dual::variable(2.0, 0),
-                d(0.97),
-                call,
-            );
-            assert!(first.1.val.is_nan() && first.2.val.is_nan());
-            residual = residual.max((first.3.d[0] - vega / 4.0).abs());
             for f in [90.0, 110.0] {
                 let off = bachelier_greeks(f, 100.0, vol, 2.0, 0.97, call);
                 assert_eq!(
@@ -1831,7 +1842,7 @@ fn try_normal_sabr_vol_and_unclamped_bartlett_greeks_negative_fx_ad_and_rollback
 
 #[test]
 fn gamma_real_reflection_handles_half_integers_and_negative_poles() {
-    assert!((gamma_real(0.25_f64) - 3.625_609_908_221_908_3).abs() < 1e-12);
+    assert!((gamma_real(0.25_f64) - 3.625_609_908_221_908).abs() < 1e-12);
     assert!((gamma_real(-0.5_f64) + 2.0 * std::f64::consts::PI.sqrt()).abs() < 1e-12);
     let g_dual = gamma_real(Dual::<1>::variable(0.25, 0));
     let h = 1e-6;
@@ -1842,4 +1853,28 @@ fn gamma_real_reflection_handles_half_integers_and_negative_poles() {
         assert!(gamma_real(pole).is_nan());
         assert!(!gamma_real(Dual::<1>::variable(pole, 0)).all_lanes_finite());
     }
+}
+
+#[test]
+fn try_heston_log_return_cumulants_rolls_back_tape_on_overflow() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_vol::normal_sabr::try_heston_log_return_cumulants;
+
+    let guard = TapeScope::guard_with_capacity(4096);
+    let v = TapeScope::with_active(|t| t.input(1e300));
+    let k = TapeScope::with_active(|t| t.input(0.5));
+    let theta = TapeScope::with_active(|t| t.input(1e300));
+    let sigma = TapeScope::with_active(|t| t.input(1e100));
+    let rho = TapeScope::with_active(|t| t.input(-0.5));
+    let t_exp = TapeScope::with_active(|t| t.input(1.0));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(try_heston_log_return_cumulants(v, k, theta, sigma, rho, t_exp).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    // Input-validation failure also preserves tape.
+    assert!(
+        try_heston_log_return_cumulants(v, TapeVar::from_f64(-1.0), theta, sigma, rho, t_exp)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
 }

@@ -3458,3 +3458,68 @@ fn regression_r6_deep_itm_low_vol_put_call_parity_and_seam_smoothness() {
         assert_eq!(TapeScope::with_active(|t| t.ops.len()), before);
     }
 }
+
+#[test]
+fn heat_kernel_small_tau_dual2_has_zero_blowup() {
+    let slices_d1 = vec![
+        BassMarginalSlice::Essvi {
+            expiry: Dual::<1>::from_f64(0.5),
+            theta: Dual::<1>::from_f64(0.025),
+            rho: Dual::<1>::from_f64(-0.40),
+            psi: Dual::<1>::from_f64(0.16),
+        },
+        BassMarginalSlice::Essvi {
+            expiry: Dual::<1>::from_f64(1.0),
+            theta: Dual::<1>::from_f64(0.065),
+            rho: Dual::<1>::from_f64(-0.35),
+            psi: Dual::<1>::from_f64(0.26),
+        },
+    ];
+    let slices_d2 = vec![
+        BassMarginalSlice::Essvi {
+            expiry: Dual2::<1>::from_f64(0.5),
+            theta: Dual2::<1>::from_f64(0.025),
+            rho: Dual2::<1>::from_f64(-0.40),
+            psi: Dual2::<1>::from_f64(0.16),
+        },
+        BassMarginalSlice::Essvi {
+            expiry: Dual2::<1>::from_f64(1.0),
+            theta: Dual2::<1>::from_f64(0.065),
+            rho: Dual2::<1>::from_f64(-0.35),
+            psi: Dual2::<1>::from_f64(0.26),
+        },
+    ];
+    let cfg = BassCalibrationConfig::default();
+    let surf_d1 =
+        BassLocalVolSurface::calibrate(Dual::<1>::from_f64(100.0), &slices_d1, &cfg).unwrap();
+    let surf_d2 =
+        BassLocalVolSurface::calibrate(Dual2::<1>::from_f64(100.0), &slices_d2, &cfg).unwrap();
+
+    // Compare Dual2 d/dt and d^2/dt^2 as tau = T - t -> 0+ against micro-step Dual<1> FD.
+    let spot = 92.0_f64;
+    let h_d1 = 1e-6_f64;
+    let d1_0 = surf_d1
+        .local_vol(Dual::variable(1.0, 0), Dual::from_f64(spot))
+        .unwrap();
+    let d1_m = surf_d1
+        .local_vol(Dual::variable(1.0 - h_d1, 0), Dual::from_f64(spot))
+        .unwrap();
+    let lv_fd_d1 = d1_0.d[0];
+    let lv_fd_d2 = (d1_0.d[0] - d1_m.d[0]) / h_d1;
+
+    for &tau in &[1e-8_f64, 1e-12_f64, 1e-16_f64, 1e-23_f64, 0.0_f64] {
+        let t_d2 = Dual2::<1>::variable(1.0 - tau, 0);
+        let lv = surf_d2.local_vol(t_d2, Dual2::from_f64(spot)).unwrap();
+        assert!(lv.all_lanes_finite(), "non-finite local_vol at tau={tau}");
+        assert!(
+            (lv.d1[0] - lv_fd_d1).abs() < 1e-5 * (1.0 + lv_fd_d1.abs()),
+            "lv tau={tau}: d1={} vs {lv_fd_d1}",
+            lv.d1[0]
+        );
+        assert!(
+            (lv.d2[0][0] - lv_fd_d2).abs() < 1e-3 * (1.0 + lv_fd_d2.abs()),
+            "lv tau={tau}: d2={} vs {lv_fd_d2}",
+            lv.d2[0][0]
+        );
+    }
+}

@@ -675,10 +675,18 @@ impl Real for TapeVar<f64> {
         active_unary_with_hessian(self, p, first, second)
     }
     fn min_val(self, o: Self) -> Self {
-        if self.val <= o.val { self } else { o }
+        if o.val.is_nan() || self.val <= o.val {
+            self
+        } else {
+            o
+        }
     }
     fn max_val(self, o: Self) -> Self {
-        if self.val >= o.val { self } else { o }
+        if o.val.is_nan() || self.val >= o.val {
+            self
+        } else {
+            o
+        }
     }
 }
 

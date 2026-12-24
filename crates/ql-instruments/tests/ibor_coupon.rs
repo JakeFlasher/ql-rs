@@ -285,3 +285,92 @@ fn invalid_resolution_and_nonfinite_inputs_are_rejected() {
     assert!(c.value(&m, 1e6, 0., 0.).is_err());
     assert!(c.accrued_amount(a, &m, 1., 1., f64::NAN).is_err());
 }
+
+#[test]
+fn zero_day_lag_at_par_telescopes_across_holiday_ends() {
+    use ql_curves::YieldTermStructure;
+    use ql_time::BitsetCalendar;
+
+    let cal = Arc::new(BitsetCalendar::uk_settlement());
+    let gbp_3m = Arc::new(
+        RateIndex::ibor(
+            "GBP-LIBOR-3M",
+            Period::Months(3),
+            cal.clone(),
+            0,
+            Bdc::ModifiedFollowing,
+            false,
+            Dc::Act365Fixed,
+        )
+        .unwrap(),
+    );
+    // 2024-08-26 is UK Summer Bank Holiday (Monday), 2024-08-24 is Saturday.
+    let d0 = d(2024, 5, 24);
+    let holiday_end = d(2024, 8, 26);
+    assert!(!cal.is_business_day(holiday_end));
+    let d2 = d(2024, 11, 26);
+
+    for fixing_convention in [Bdc::Preceding, Bdc::Following] {
+        let conv = IborCouponConvention {
+            fixing_days: None, // uses index's 0-day lag
+            fixing_convention,
+            in_arrears: false,
+            forecast: AtPar,
+        };
+        let c1 = IborCoupon::resolve(
+            gbp_3m.clone(),
+            d0,
+            holiday_end,
+            holiday_end,
+            Dc::Act365Fixed,
+            None,
+            conv,
+        )
+        .unwrap();
+        let c2 = IborCoupon::resolve(
+            gbp_3m.clone(),
+            holiday_end,
+            d2,
+            d2,
+            Dc::Act365Fixed,
+            None,
+            conv,
+        )
+        .unwrap();
+        assert_eq!(
+            c1.fixing_end_date(),
+            c2.fixing_value_date(),
+            "fixing_convention={fixing_convention:?} must telescope across holiday end"
+        );
+        let expected_mid = if fixing_convention == Bdc::Preceding {
+            d(2024, 8, 23)
+        } else {
+            d(2024, 8, 27)
+        };
+        assert_eq!(c1.fixing_end_date(), expected_mid);
+
+        // Verify exact par telescoping when accrual matches index deposit span on a flat curve.
+        let now = d(2024, 5, 1);
+        let yc = FlatForwardCurve::new(now, 0.045);
+        let h = IndexFixings::empty(&gbp_3m);
+        let m = OvernightMarket {
+            as_of: now,
+            policy: FixingPolicy::default(),
+            history: &h,
+            forward: &yc,
+            curve_clock: &Dc::Act365Fixed,
+        };
+        let v1 = c1.value(&m, 1.0, 1.0, 0.0).unwrap();
+        let v2 = c2.value(&m, 1.0, 1.0, 0.0).unwrap();
+        let df = |dt: Date| yc.discount_factor(Dc::Act365Fixed.year_fraction(now, dt, None, None));
+        // Each AtPar deposit fixing equals (DF(v_i) / DF(end_i) - 1) / tau_i.
+        let tau1 =
+            Dc::Act365Fixed.year_fraction(c1.fixing_value_date(), c1.fixing_end_date(), None, None);
+        let tau2 =
+            Dc::Act365Fixed.year_fraction(c2.fixing_value_date(), c2.fixing_end_date(), None, None);
+        let pv_telescoped = v1.fixing * tau1 * df(c1.fixing_end_date())
+            + v2.fixing * tau2 * df(c2.fixing_end_date());
+        let expected_pv = df(c1.fixing_value_date()) - df(c2.fixing_end_date());
+        near(pv_telescoped, expected_pv, 1e-13);
+    }
+}

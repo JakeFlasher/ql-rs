@@ -4660,3 +4660,80 @@ fn ql_ad_fallible_kernels_rollback_active_tape_on_error_and_reject_bad_smoothing
         t.clear();
     }
 }
+
+#[test]
+fn real_min_max_match_ieee754_nan_symmetry_across_all_scalar_types() {
+    let pairs = [
+        (0.0_f64, f64::NAN),
+        (f64::NAN, 0.0_f64),
+        (-3.5, f64::NAN),
+        (f64::NAN, -3.5),
+        (f64::NAN, f64::NAN),
+        (0.0, 2.5),
+        (2.5, 0.0),
+    ];
+
+    for (a, b) in pairs {
+        let min_ref = a.min(b);
+        let max_ref = a.max(b);
+        let check_val = |label: &str, got: f64, expected: f64| {
+            if expected.is_nan() {
+                assert!(got.is_nan(), "{label} ({a}, {b}): expected NaN, got {got}");
+            } else {
+                assert_eq!(got, expected, "{label} ({a}, {b})");
+            }
+        };
+
+        // f64
+        check_val("f64::min_val", a.min_val(b), min_ref);
+        check_val("f64::max_val", a.max_val(b), max_ref);
+
+        // Dual<2>
+        let da = Dual::<2>::variable(a, 0);
+        let db = Dual::<2>::variable(b, 1);
+        let dmin = da.min_val(db);
+        let dmax = da.max_val(db);
+        check_val("Dual::min_val", dmin.val, min_ref);
+        check_val("Dual::max_val", dmax.val, max_ref);
+        if a.is_finite() && b.is_nan() {
+            assert_eq!(dmin.d, [1.0, 0.0]);
+            assert_eq!(dmax.d, [1.0, 0.0]);
+        } else if a.is_nan() && b.is_finite() {
+            assert_eq!(dmin.d, [0.0, 1.0]);
+            assert_eq!(dmax.d, [0.0, 1.0]);
+        }
+
+        // Dual2<2>
+        let d2a = Dual2::<2>::variable(a, 0);
+        let d2b = Dual2::<2>::variable(b, 1);
+        let d2min = d2a.min_val(d2b);
+        let d2max = d2a.max_val(d2b);
+        check_val("Dual2::min_val", d2min.val, min_ref);
+        check_val("Dual2::max_val", d2max.val, max_ref);
+        if a.is_finite() && b.is_nan() {
+            assert_eq!(d2min.d1, [1.0, 0.0]);
+            assert_eq!(d2max.d1, [1.0, 0.0]);
+        } else if a.is_nan() && b.is_finite() {
+            assert_eq!(d2min.d1, [0.0, 1.0]);
+            assert_eq!(d2max.d1, [0.0, 1.0]);
+        }
+
+        // TapeVar<f64>
+        let _guard = TapeScope::guard();
+        let ta = TapeScope::with_active(|t| t.input(a));
+        let tb = TapeScope::with_active(|t| t.input(b));
+        let tmin = ta.min_val(tb);
+        let tmax = ta.max_val(tb);
+        check_val("TapeVar::min_val", tmin.val, min_ref);
+        check_val("TapeVar::max_val", tmax.val, max_ref);
+        let g_min = TapeScope::gradient_from(tmin);
+        let g_max = TapeScope::gradient_from(tmax);
+        if a.is_finite() && b.is_nan() {
+            assert_eq!((g_min.gradient(ta), g_min.gradient(tb)), (1.0, 0.0));
+            assert_eq!((g_max.gradient(ta), g_max.gradient(tb)), (1.0, 0.0));
+        } else if a.is_nan() && b.is_finite() {
+            assert_eq!((g_min.gradient(ta), g_min.gradient(tb)), (0.0, 1.0));
+            assert_eq!((g_max.gradient(ta), g_max.gradient(tb)), (0.0, 1.0));
+        }
+    }
+}

@@ -107,7 +107,8 @@ fn cli_parser_supports_desk_and_scenario_selectors_with_backward_compat() {
     let all_scenarios = [
         ("normal", ScenarioKind::Normal),
         ("vol-spike", ScenarioKind::EquityCrashMinus15Pct),
-        ("curve-inversion", ScenarioKind::RatesPlus50Bp),
+        ("curve-inversion", ScenarioKind::CurveInversion),
+        ("rates-plus-50bp", ScenarioKind::RatesPlus50Bp),
         ("credit-blowout", ScenarioKind::CreditWideningPlus100Bp),
         ("stagflation", ScenarioKind::StagflationPlus150Bp),
     ];
@@ -232,4 +233,90 @@ fn binary_supports_desk_and_scenario_flags_end_to_end() {
     assert!(stdout_desk.contains("SCENARIO: CREDIT +100BP"));
     assert!(stdout_desk.is_ascii());
     assert!(!stdout_desk.contains("NaN") && !stdout_desk.contains("inf"));
+}
+
+#[test]
+fn curve_inversion_vol_spike_active_ois_curves_and_ois_1y_label_regressions() {
+    // 1. CurveInversion applies an authentic inversion twist (+100bp 1Y / +40bp 2Y / -25bp 5Y),
+    // distinct from RatesPlus50Bp.
+    let mut ws = DeskWorkstation::new();
+    let base_ois = ws.base_market.ois_quotes;
+    let base_fwd = ws.base_market.fwd_quotes;
+    ws.set_scenario(ScenarioKind::CurveInversion);
+    let inv_frame = ws.step_tick();
+    assert_eq!(inv_frame.scenario, ScenarioKind::CurveInversion);
+    assert!((inv_frame.market().ois_quotes[0] - (base_ois[0] + 0.0100)).abs() < 1e-12);
+    assert!((inv_frame.market().ois_quotes[1] - (base_ois[1] + 0.0040)).abs() < 1e-12);
+    assert!((inv_frame.market().ois_quotes[2] - (base_ois[2] - 0.0025)).abs() < 1e-12);
+    assert!((inv_frame.market().fwd_quotes[0] - (base_fwd[0] + 0.0100)).abs() < 1e-12);
+    assert!((inv_frame.market().fwd_quotes[1] - (base_fwd[1] + 0.0040)).abs() < 1e-12);
+    assert!((inv_frame.market().fwd_quotes[2] - (base_fwd[2] - 0.0025)).abs() < 1e-12);
+    assert!(inv_frame.market().ois_quotes[0] > inv_frame.market().ois_quotes[1]);
+    assert!(inv_frame.market().ois_quotes[1] > inv_frame.market().ois_quotes[2]);
+
+    ws.set_scenario(ScenarioKind::RatesPlus50Bp);
+    let parallel_frame = ws.step_tick();
+    assert_ne!(
+        inv_frame.market().ois_quotes,
+        parallel_frame.market().ois_quotes
+    );
+    assert!((inv_frame.total_npv - parallel_frame.total_npv).abs() > 1.0);
+
+    // Every standalone desk renders a finite, non-empty frame under CurveInversion.
+    for desk in DeskKind::ALL {
+        let rendered = render_desk_frame(desk, ScenarioKind::CurveInversion, true)
+            .unwrap_or_else(|e| panic!("desk {} failed under CurveInversion: {e}", desk.as_str()));
+        assert!(!rendered.trim().is_empty());
+        assert!(!contains_nonfinite_token(&rendered));
+    }
+
+    // 2. --scenario vol-spike (EquityCrashMinus15Pct) scales eq_vol by sqrt(1.5) consistently with v0 *= 1.5.
+    let mut vol_ws = DeskWorkstation::new();
+    let base_eq_vol = vol_ws.base_market.eq_vol;
+    let base_v0 = vol_ws.base_market.heston_params.v0;
+    vol_ws.set_scenario(ScenarioKind::EquityCrashMinus15Pct);
+    let vol_frame = vol_ws.step_tick();
+    assert!((vol_frame.market().heston_params.v0 - base_v0 * 1.5).abs() < 1e-12);
+    assert!((vol_frame.market().eq_vol - base_eq_vol * 1.5_f64.sqrt()).abs() < 1e-12);
+
+    // 3. credit_metrics and inflation_metrics respond to the active bootstrapped OIS discount curve
+    // (no longer hardcoded to flat 2%).
+    let mut ois_ws = DeskWorkstation::new();
+    let f_low = ois_ws.step_tick();
+    ois_ws.base_market.ois_quotes = [0.06, 0.065, 0.07];
+    let f_high = ois_ws.step_tick();
+    assert!(
+        (f_low.credit_cs01_buckets[3].1 - f_high.credit_cs01_buckets[3].1).abs() > 1.0,
+        "5Y credit CS01 should depend on active OIS discount curve (low={}, high={})",
+        f_low.credit_cs01_buckets[3].1,
+        f_high.credit_cs01_buckets[3].1
+    );
+    assert!(
+        (f_low.inflation_par_delta_sum - f_high.inflation_par_delta_sum).abs() > 1e-2,
+        "inflation delta should depend on active OIS discount curve"
+    );
+
+    // Extreme inflation quote triggers fallback/clamped quotes and records a warning in portfolio_warning.
+    let mut fb_ws = DeskWorkstation::new();
+    fb_ws.base_market.inflation_quotes = vec![("CPI".into(), 5.0)];
+    let fb_frame = fb_ws.step_tick();
+    assert_eq!(
+        fb_frame.portfolio_warning,
+        Some("Fallback market quotes used"),
+        "expected fallback quote warning in portfolio_warning"
+    );
+
+    // 4. cli_frtb_context labels market.ois_quotes[0] (1Y tenor) as "ois-1y", not "ois-2y".
+    let ctx = ql_terminal::cli_frtb_context(
+        inv_frame.market(),
+        ScenarioKind::CurveInversion,
+        "CNY",
+        "v17.0",
+    );
+    assert_eq!(ctx.quotes[0].id, "ois-1y");
+    assert_eq!(
+        ctx.quotes[0].raw_value.to_bits(),
+        inv_frame.market().ois_quotes[0].to_bits()
+    );
+    assert_eq!(ctx.quotes[1].id, "eq-vol");
 }

@@ -13,7 +13,10 @@ use ql_curves::{
 use ql_instruments::{DatedOvernightFutureRateHelper, OvernightFutureConvexity, SwapType};
 use ql_math::PhiloxRng;
 use ql_models::{AnalyticCcLgmFxOptionEngine, FxBsComponent, IrLgm1fParametrization};
-use ql_scripting::{CompiledDslProgram, DslStmt, ScriptDslProgram, evaluate_compiled_dsl_path};
+use ql_scripting::{
+    CompiledDslProgram, DslStmt, ScriptDomainError, ScriptDslProgram,
+    evaluate_compiled_dsl_path_with_df,
+};
 use ql_time::{Date, DayCounter, Frequency, Period};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -2032,9 +2035,9 @@ impl<T: Real> ActiveMarketView<'_, T> {
 fn dsl_stmt_max_discount_time(stmt: &DslStmt) -> f64 {
     match stmt {
         DslStmt::Assign { .. } => 0.0,
-        DslStmt::Pay { discount_time, .. } | DslStmt::Autocall { discount_time, .. } => {
-            *discount_time
-        }
+        DslStmt::Pay { discount_time, .. }
+        | DslStmt::Autocall { discount_time, .. }
+        | DslStmt::Exercise { discount_time, .. } => *discount_time,
         DslStmt::If {
             then_body,
             else_body,
@@ -2422,7 +2425,7 @@ fn price_trade_generic<T: Real>(
                         message: "foreign currencies (c >= 1) must specify Some(fx_idx)".into(),
                     });
                 }
-                let horizon = match *horizon_override {
+                let _horizon = match *horizon_override {
                     Some(h) if h.is_finite() && h > 0.0 => h,
                     Some(_) => {
                         return Err(MultiCurvePortfolioError::InvalidTrade {
@@ -2433,23 +2436,22 @@ fn price_trade_generic<T: Real>(
                     None => dsl_natural_horizon(&compiled.program),
                 };
 
-                let mut discount_rates = Vec::with_capacity(num_ccy);
+                let mut disc_curves = Vec::with_capacity(num_ccy);
                 let mut fx_vec = Vec::with_capacity(num_ccy);
                 for c in 0..num_ccy {
                     let (g, c_idx) = currency_curves[c];
                     let disc = view.curve(g, c_idx)?;
-                    let rate = disc.zero_rate(horizon);
-                    if !rate.all_lanes_finite() {
-                        return Err(MultiCurvePortfolioError::Valuation {
-                            trade_id,
-                            message: format!("non-finite zero rate for currency {c}"),
-                        });
-                    }
-                    discount_rates.push(rate);
+                    disc_curves.push(disc);
                     let fx_c = match currency_fx_indices[c] {
                         None => T::one(),
                         Some(fx_idx) => view.input(DirectFactor::FxSpot(fx_idx))?,
                     };
+                    if !fx_c.all_lanes_finite() || fx_c.val() <= 0.0 {
+                        return Err(MultiCurvePortfolioError::Valuation {
+                            trade_id,
+                            message: format!("invalid FX spot for currency {c}"),
+                        });
+                    }
                     fx_vec.push(fx_c);
                 }
 
@@ -2464,8 +2466,7 @@ fn price_trade_generic<T: Real>(
                     })?;
 
                 let evaluate = |path: &[T], kind: &str| {
-                    evaluate_compiled_dsl_path(compiled, path, &discount_rates, &fx_vec)
-                        .map(|report| report.domestic_total)
+                    evaluate_compiled_dsl_path_with_curves(compiled, path, &disc_curves, &fx_vec)
                         .map_err(|e| MultiCurvePortfolioError::Valuation {
                             trade_id,
                             message: format!("DSL {kind} evaluation failed: {e}"),
@@ -2507,7 +2508,8 @@ fn price_trade_generic<T: Real>(
                             vols.push(view.input(DirectFactor::EqVol(eq_idx))?);
                         }
 
-                        // Precompute step drifts and vol*sqrt(dt) per (event, asset).
+                        // Precompute step drifts from exact interval forward carry
+                        // ln(P(0, t_{k-1}) / P(0, t_k)) / dt and vol*sqrt(dt) per (event, asset).
                         let half = T::from_f64(0.5);
                         let mut step_drift = Vec::with_capacity(slots);
                         let mut step_vol = Vec::with_capacity(slots);
@@ -2516,11 +2518,39 @@ fn price_trade_generic<T: Real>(
                             let dt = (ev.time - prev_t).max(0.0);
                             let sqrt_dt = dt.sqrt();
                             for a in 0..num_assets {
-                                let r = discount_rates[asset_currencies[a]];
+                                let c = asset_currencies[a];
                                 let q = dividend_yields.get(a).copied().unwrap_or(0.0);
                                 let sig = vols[a];
-                                step_drift.push(((r - q - half * sig * sig) * dt).exp());
-                                step_vol.push(sig * sqrt_dt);
+                                if dt == 0.0 {
+                                    step_drift.push(T::one());
+                                    step_vol.push(T::zero());
+                                } else {
+                                    let p_prev = if prev_t == 0.0 {
+                                        T::one()
+                                    } else {
+                                        disc_curves[c].discount_factor(prev_t)
+                                    };
+                                    let p_curr = disc_curves[c].discount_factor(ev.time);
+                                    if !p_prev.all_lanes_finite()
+                                        || !p_curr.all_lanes_finite()
+                                        || p_prev.val() <= 0.0
+                                        || p_curr.val() <= 0.0
+                                    {
+                                        return Err(MultiCurvePortfolioError::Valuation {
+                                            trade_id,
+                                            message: format!(
+                                                "invalid discount factor on curve {c} over [{prev_t}, {}]",
+                                                ev.time
+                                            ),
+                                        });
+                                    }
+                                    let fwd_carry = p_prev / p_curr;
+                                    step_drift.push(
+                                        fwd_carry
+                                            * ((-T::from_f64(q) - half * sig * sig) * dt).exp(),
+                                    );
+                                    step_vol.push(sig * sqrt_dt);
+                                }
                             }
                             prev_t = ev.time;
                         }
@@ -3174,4 +3204,27 @@ fn evaluate_trade_sensitivities(
         local_quote_deltas,
         local_quote_hessian,
     })
+}
+
+/// Evaluates a compiled Savine DSL path using exact per-event curve discount factors
+/// $P_c(0, t_{\text{pay}})$ rather than collapsing each currency curve to one terminal zero rate.
+fn evaluate_compiled_dsl_path_with_curves<T: Real>(
+    compiled: &CompiledDslProgram,
+    path_spots: &[T],
+    curves: &[&DiscountCurve<T>],
+    fx_spots: &[T],
+) -> Result<T, ScriptDomainError> {
+    let res = evaluate_compiled_dsl_path_with_df(compiled, path_spots, fx_spots, |ccy, dt| {
+        if dt == 0.0 {
+            return Ok(T::one());
+        }
+        let df = curves[ccy].discount_factor(dt);
+        if !df.all_lanes_finite() || df.val() <= 0.0 {
+            return Err(ScriptDomainError::InvalidEvaluationInput(format!(
+                "non-finite or non-positive discount factor for currency {ccy} at t={dt}"
+            )));
+        }
+        Ok(df)
+    })?;
+    Ok(res.domestic_total)
 }

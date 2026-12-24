@@ -1821,3 +1821,180 @@ fn hull_white_swaption_jamshidian_extreme_rstar_and_tape_rollback() {
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
 }
+
+#[test]
+fn bergomi_zero_correlation_ssr_is_finite_and_mc_rolls_back_tape() {
+    use ql_ad::{Dual2, Real, TapeScope, TapeVar};
+    use ql_models::{
+        Bergomi2FParams, BergomiForwardStartAndVarStripSpec,
+        evaluate_bergomi_forward_start_and_var_strip, try_bergomi_2f_mc_price,
+    };
+
+    // rho_s1 == 0 && rho_s2 == 0 previously produced 0.0 / 0.0 = NaN in SSR.
+    let spec_zero_corr = BergomiForwardStartAndVarStripSpec {
+        params: Bergomi2FParams {
+            xi0: 0.04,
+            omega: 1.4,
+            theta: 0.35,
+            k1: 4.0,
+            k2: 0.3,
+            rho12: 0.5,
+            rho_s1: 0.0,
+            rho_s2: 0.0,
+        },
+        xi_long_run: 0.045,
+        xi_curve_decay: 1.0,
+        forward_start_t1: 0.5,
+        expiry_t2: 1.5,
+        log_moneyness_k: 0.0,
+    };
+    let rep = evaluate_bergomi_forward_start_and_var_strip(&spec_zero_corr);
+    assert!(
+        rep.bergomi_skew_stickiness_ratio_ssr.is_finite()
+            && (1.0..=2.0).contains(&rep.bergomi_skew_stickiness_ratio_ssr),
+        "expected finite SSR in [1, 2], got {}",
+        rep.bergomi_skew_stickiness_ratio_ssr
+    );
+    // Matches symmetric rho_s1 = rho_s2 = -1e-7 limit closely.
+    let mut spec_eps = spec_zero_corr;
+    spec_eps.params.rho_s1 = -1e-7;
+    spec_eps.params.rho_s2 = -1e-7;
+    let rep_eps = evaluate_bergomi_forward_start_and_var_strip(&spec_eps);
+    assert!(
+        (rep.bergomi_skew_stickiness_ratio_ssr - rep_eps.bergomi_skew_stickiness_ratio_ssr).abs()
+            < 1e-12
+    );
+
+    // Dual2 lanes remain finite at rho_s1 = rho_s2 = 0.
+    let spec_d2 = BergomiForwardStartAndVarStripSpec {
+        params: Bergomi2FParams {
+            xi0: Dual2::<1>::from_value(0.04),
+            omega: Dual2::from_value(1.4),
+            theta: Dual2::from_value(0.35),
+            k1: Dual2::variable(4.0, 0),
+            k2: Dual2::from_value(0.3),
+            rho12: Dual2::from_value(0.5),
+            rho_s1: Dual2::from_value(0.0),
+            rho_s2: Dual2::from_value(0.0),
+        },
+        xi_long_run: Dual2::from_value(0.045),
+        xi_curve_decay: Dual2::from_value(1.0),
+        forward_start_t1: Dual2::from_value(0.5),
+        expiry_t2: Dual2::from_value(1.5),
+        log_moneyness_k: Dual2::from_value(0.0),
+    };
+    let rep_d2 = evaluate_bergomi_forward_start_and_var_strip(&spec_d2);
+    assert!(rep_d2.bergomi_skew_stickiness_ratio_ssr.all_lanes_finite());
+
+    // try_bergomi_2f_mc_price rolls back TapeVar nodes when MC overflows to non-finite output.
+    let guard = TapeScope::guard_with_capacity(8192);
+    let spot = TapeScope::with_active(|t| t.input(100.0));
+    let rate_bad = TapeScope::with_active(|t| t.input(-1000.0));
+    let before = TapeScope::with_active(|t| t.len());
+    let p_ok = Bergomi2FParams {
+        xi0: TapeVar::from_f64(0.04),
+        omega: TapeVar::from_f64(1.4),
+        theta: TapeVar::from_f64(0.35),
+        k1: TapeVar::from_f64(4.0),
+        k2: TapeVar::from_f64(0.3),
+        rho12: TapeVar::from_f64(0.5),
+        rho_s1: TapeVar::from_f64(-0.6),
+        rho_s2: TapeVar::from_f64(-0.4),
+    };
+    assert!(
+        try_bergomi_2f_mc_price(
+            &p_ok,
+            (
+                spot,
+                TapeVar::from_f64(100.0),
+                rate_bad,
+                TapeVar::from_f64(0.0),
+                TapeVar::from_f64(1.0),
+            ),
+            4,
+            8,
+            true,
+            42,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}
+
+#[test]
+fn damodaran_rd_capitalization_validation_and_tape_rollback() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_models::{
+        DamodaranRdCapitalizationRealOptionSpec,
+        try_evaluate_damodaran_rd_capitalization_and_patent_real_option,
+    };
+
+    let valid = DamodaranRdCapitalizationRealOptionSpec {
+        reported_ebit: 120.0,
+        reported_invested_capital: 800.0,
+        effective_tax_rate: 0.25,
+        current_rd_expense: 50.0,
+        historical_rd_expenses: vec![45.0, 40.0, 35.0],
+        patent_project_pv: 200.0,
+        patent_development_cost: 180.0,
+        patent_life_years: 5.0,
+        project_volatility: 0.35,
+        risk_free_rate: 0.04,
+        abandonment_salvage_value: 60.0,
+    };
+    assert!(try_evaluate_damodaran_rd_capitalization_and_patent_real_option(&valid).is_ok());
+
+    // Invalid domain fields must be rejected cleanly.
+    for mut bad in [
+        valid.clone(),
+        valid.clone(),
+        valid.clone(),
+        valid.clone(),
+        valid.clone(),
+        valid.clone(),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(idx, mut s)| {
+        match idx {
+            0 => s.patent_life_years = 0.0,
+            1 => s.patent_project_pv = -10.0,
+            2 => s.patent_development_cost = 0.0,
+            3 => s.project_volatility = 0.0,
+            4 => s.reported_invested_capital = 0.0,
+            5 => s.risk_free_rate = f64::NAN,
+            _ => unreachable!(),
+        }
+        s
+    }) {
+        assert!(try_evaluate_damodaran_rd_capitalization_and_patent_real_option(&bad).is_err());
+        bad.reported_ebit = f64::INFINITY;
+        assert!(try_evaluate_damodaran_rd_capitalization_and_patent_real_option(&bad).is_err());
+    }
+
+    // Zero adjusted_invested_capital causes output division by zero -> Err + TapeScope rollback!
+    let guard = TapeScope::guard_with_capacity(4096);
+    let ebit_tv = TapeScope::with_active(|t| t.input(120.0));
+    let ic_tv = TapeScope::with_active(|t| t.input(-50.0));
+    let rd_tv = TapeScope::with_active(|t| t.input(50.0));
+    let before = TapeScope::with_active(|t| t.len());
+    let spec_zero_adj_ic = DamodaranRdCapitalizationRealOptionSpec {
+        reported_ebit: ebit_tv,
+        reported_invested_capital: ic_tv,
+        effective_tax_rate: TapeVar::from_f64(0.25),
+        current_rd_expense: rd_tv,
+        historical_rd_expenses: vec![TapeVar::from_f64(0.0)],
+        patent_project_pv: TapeVar::from_f64(200.0),
+        patent_development_cost: TapeVar::from_f64(180.0),
+        patent_life_years: TapeVar::from_f64(5.0),
+        project_volatility: TapeVar::from_f64(0.35),
+        risk_free_rate: TapeVar::from_f64(0.04),
+        abandonment_salvage_value: TapeVar::from_f64(60.0),
+    };
+    assert!(
+        try_evaluate_damodaran_rd_capitalization_and_patent_real_option(&spec_zero_adj_ic).is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

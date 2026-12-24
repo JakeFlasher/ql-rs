@@ -290,3 +290,107 @@ fn generalized_hull_white_reproduces_discounts_for_hw_and_black_karasinski_and_m
     let opt_d = tree_d.zcb_option(12, 24, Dual::from_value(0.96), true);
     assert!(opt_d.val > 0.0 && opt_d.d[0] < 0.0);
 }
+
+#[test]
+fn cir_and_extended_cir_bond_option_validation_and_tape_rollback() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+
+    let cir = CirShortRateParams::new(0.03, 0.3, 0.04, 0.1);
+    let ecir = ExtendedCirModel::new(0.03, 0.3, 0.04, 0.1);
+    let curve = FlatForwardCurve::new(Date(0), 0.035);
+
+    // Mismatched cashflow lengths return Err instead of panicking.
+    assert!(price_cir_bond_option(&cir, 1.0, &[2.0, 3.0], &[1.04], 0.98, true).is_err());
+    assert!(
+        ecir.coupon_bond_option(&curve, 1.0, &[2.0, 3.0], &[1.04], 0.98, true)
+            .is_err()
+    );
+
+    // Non-positive strikes and negative expiry return Err instead of panicking.
+    for bad_strike in [0.0, -0.5, f64::NAN, f64::INFINITY] {
+        assert!(
+            price_cir_bond_option(&cir, 1.0, &[2.0, 3.0], &[0.04, 1.04], bad_strike, true).is_err()
+        );
+        assert!(
+            ecir.coupon_bond_option(&curve, 1.0, &[2.0, 3.0], &[0.04, 1.04], bad_strike, true)
+                .is_err()
+        );
+    }
+    assert!(price_cir_bond_option(&cir, -0.1, &[2.0], &[1.04], 0.98, true).is_err());
+    assert!(
+        ecir.coupon_bond_option(&curve, -0.1, &[2.0], &[1.04], 0.98, true)
+            .is_err()
+    );
+
+    // Non-finite Dual tangent lane on cashflows / strikes / model parameters returns Err.
+    let mut bad_amt = Dual::<1>::variable(1.04, 0);
+    bad_amt.d[0] = f64::NAN;
+    let cir_d = CirShortRateParams::new(
+        Dual::<1>::from_value(0.03),
+        Dual::from_value(0.3),
+        Dual::from_value(0.04),
+        Dual::from_value(0.1),
+    );
+    let ecir_d = ExtendedCirModel::from_cir(cir_d);
+    let curve_d = FlatForwardCurve::new(Date(0), Dual::<1>::from_value(0.035));
+    assert!(
+        price_cir_bond_option(
+            &cir_d,
+            1.0,
+            &[2.0],
+            &[bad_amt],
+            Dual::from_value(0.95),
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        ecir_d
+            .coupon_bond_option(
+                &curve_d,
+                1.0,
+                &[2.0],
+                &[bad_amt],
+                Dual::from_value(0.95),
+                true,
+            )
+            .is_err()
+    );
+
+    // Failed Jamshidian bracket on TapeVar must roll back ALL ArenaTape nodes cleanly.
+    // Very tiny strike (1e-300) requires r* > 1e6 where bracket fails after recording ops.
+    let guard = TapeScope::guard_with_capacity(4096);
+    let r0_tv = TapeScope::with_active(|t| t.input(0.03));
+    let sig_tv = TapeScope::with_active(|t| t.input(0.10));
+    let strike_tv = TapeScope::with_active(|t| t.input(1e-300));
+    let cir_tv = CirShortRateParams::new(
+        r0_tv,
+        TapeVar::from_f64(0.3),
+        TapeVar::from_f64(0.04),
+        sig_tv,
+    );
+    let ecir_tv = ExtendedCirModel::from_cir(cir_tv);
+    let curve_tv = FlatForwardCurve::new(Date(0), TapeVar::from_f64(0.035));
+    let cf_tv = [TapeVar::from_f64(0.04), TapeVar::from_f64(1.04)];
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(price_cir_bond_option(&cir_tv, 1.0, &[2.0, 3.0], &cf_tv, strike_tv, true).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(
+        ecir_tv
+            .coupon_bond_option(&curve_tv, 1.0, &[2.0, 3.0], &cf_tv, strike_tv, true)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    // Valid TapeVar call still works cleanly on the same tape.
+    let ok = price_cir_bond_option(
+        &cir_tv,
+        1.0,
+        &[2.0, 3.0],
+        &cf_tv,
+        TapeVar::from_f64(0.95),
+        true,
+    )
+    .unwrap();
+    assert!(ok.all_lanes_finite() && ok.val() > 0.0);
+    drop(guard.stop());
+}

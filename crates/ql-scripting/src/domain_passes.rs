@@ -26,6 +26,8 @@ pub enum ScriptDomainError {
     MissingAssetDomain { asset: usize, available: usize },
     #[error("division by interval [{lo}, {hi}] straddling 0.0")]
     DivisionByZeroInterval { lo: f64, hi: f64 },
+    #[error("domain violation for `{op}` on interval [{lo}, {hi}]")]
+    DomainViolation { op: &'static str, lo: f64, hi: f64 },
     #[error("interval arithmetic overflowed to non-finite bounds")]
     NonFiniteInterval,
     #[error("invalid fuzzy half-width {0}: must be finite and non-negative")]
@@ -217,6 +219,118 @@ impl IntervalBounds {
         Self {
             lo: normalize_zero(self.lo.max(rhs.lo)),
             hi: normalize_zero(self.hi.max(rhs.hi)),
+        }
+    }
+
+    /// Outward IEEE-754 enclosure of `ln(x)`, requiring `x > 0` across the interval.
+    pub fn checked_ln(self) -> Result<Self, ScriptDomainError> {
+        if self.lo <= 0.0 {
+            return Err(ScriptDomainError::DomainViolation {
+                op: "ln",
+                lo: self.lo,
+                hi: self.hi,
+            });
+        }
+        let lo = if self.lo == 1.0 {
+            0.0
+        } else {
+            self.lo.ln().next_down().next_down()
+        };
+        let hi = if self.hi == 1.0 {
+            0.0
+        } else {
+            self.hi.ln().next_up().next_up()
+        };
+        if !lo.is_finite() || !hi.is_finite() {
+            return Err(ScriptDomainError::NonFiniteInterval);
+        }
+        Ok(Self {
+            lo: normalize_zero(lo),
+            hi: normalize_zero(hi),
+        })
+    }
+
+    /// Outward IEEE-754 enclosure of `exp(x)`.
+    pub fn checked_exp(self) -> Result<Self, ScriptDomainError> {
+        let lo = if self.lo == 0.0 {
+            1.0
+        } else {
+            self.lo.exp().next_down().next_down().max(0.0)
+        };
+        let hi = if self.hi == 0.0 {
+            1.0
+        } else {
+            let e = self.hi.exp();
+            if !e.is_finite() {
+                return Err(ScriptDomainError::NonFiniteInterval);
+            }
+            e.next_up().next_up()
+        };
+        if !lo.is_finite() || !hi.is_finite() {
+            return Err(ScriptDomainError::NonFiniteInterval);
+        }
+        Ok(Self {
+            lo: normalize_zero(lo),
+            hi: normalize_zero(hi),
+        })
+    }
+
+    /// Exact outward IEEE-754 enclosure of `sqrt(x)`, requiring `x >= 0` across the interval.
+    pub fn checked_sqrt(self) -> Result<Self, ScriptDomainError> {
+        if self.lo < 0.0 {
+            return Err(ScriptDomainError::DomainViolation {
+                op: "sqrt",
+                lo: self.lo,
+                hi: self.hi,
+            });
+        }
+        // Scale tiny positive inputs (including subnormals and normal values near MIN_POSITIVE)
+        // before computing the FMA residual `s^2 - x`, whose magnitude `~2^-53 * x` would
+        // otherwise underflow to `±0.0` below `2^-969`.
+        const TINY_THRESHOLD: f64 = f64::from_bits(0x0360_0000_0000_0000); // 2^-969
+        const SCALE_X: f64 = f64::from_bits(0x47f0_0000_0000_0000); // 2^128
+        const SCALE_S: f64 = f64::from_bits(0x43f0_0000_0000_0000); // 2^64
+        let residual = |s: f64, x: f64| -> f64 {
+            if x > 0.0 && x < TINY_THRESHOLD {
+                let s_sc = s * SCALE_S;
+                s_sc.mul_add(s_sc, -(x * SCALE_X))
+            } else {
+                s.mul_add(s, -x)
+            }
+        };
+        let s_lo = self.lo.sqrt();
+        let lo = if residual(s_lo, self.lo) > 0.0 {
+            s_lo.next_down().max(0.0)
+        } else {
+            s_lo
+        };
+        let s_hi = self.hi.sqrt();
+        let hi = if residual(s_hi, self.hi) < 0.0 {
+            s_hi.next_up()
+        } else {
+            s_hi
+        };
+        if !lo.is_finite() || !hi.is_finite() {
+            return Err(ScriptDomainError::NonFiniteInterval);
+        }
+        Ok(Self {
+            lo: normalize_zero(lo),
+            hi: normalize_zero(hi),
+        })
+    }
+
+    /// Exact interval enclosure of `|x|`.
+    #[inline]
+    pub fn checked_abs(self) -> Self {
+        if self.lo >= 0.0 {
+            self
+        } else if self.hi <= 0.0 {
+            self.checked_neg()
+        } else {
+            Self {
+                lo: 0.0,
+                hi: normalize_zero((-self.lo).max(self.hi)),
+            }
         }
     }
 
@@ -690,6 +804,7 @@ fn run_domain_and_fold_pass(
     let mut conditions = Vec::new();
     let mut eliminated_branches = 0usize;
     let mut folded_events = Vec::with_capacity(if emit_folded { prog.events.len() } else { 0 });
+    let event_times: Vec<f64> = prog.events.iter().map(|e| e.time).collect();
 
     for (event_idx, ev) in prog.events.iter().enumerate() {
         state.spots.clone_from(&base_spots);
@@ -697,6 +812,7 @@ fn run_domain_and_fold_pass(
         let stmts = analyze_and_fold_block(
             &ev.statements,
             event_idx,
+            &event_times,
             prog.vars.len(),
             env,
             &mut state,
@@ -745,6 +861,37 @@ fn first_missing_asset(prog: &ScriptDslProgram, available: usize) -> Option<usiz
     None
 }
 
+fn resolve_hist_event_index(
+    event_times: &[f64],
+    event_idx: usize,
+    asset: usize,
+    time: f64,
+) -> Result<usize, ScriptDomainError> {
+    let ev_time = event_times[event_idx];
+    let tol = 1e-12 * (1.0 + time.abs().max(ev_time.abs()));
+    if time > ev_time + tol {
+        return Err(ScriptDomainError::InvalidFixingReference {
+            asset,
+            fixing: event_idx,
+            reason: format!(
+                "hist({asset}, {time}, ...) references future time beyond current event time {ev_time}"
+            ),
+        });
+    }
+    for (k, &tk) in event_times.iter().enumerate().take(event_idx + 1) {
+        if (tk - time).abs() <= tol {
+            return Ok(k);
+        }
+    }
+    Err(ScriptDomainError::InvalidFixingReference {
+        asset,
+        fixing: event_idx,
+        reason: format!(
+            "hist({asset}, {time}, ...) does not match any observation event time <= {ev_time}"
+        ),
+    })
+}
+
 fn stmt_first_missing_asset(st: &DslStmt, available: usize) -> Option<usize> {
     match st {
         DslStmt::Assign { expr, .. } | DslStmt::Pay { amount: expr, .. } => {
@@ -756,6 +903,12 @@ fn stmt_first_missing_asset(st: &DslStmt, available: usize) -> Option<usize> {
             ..
         } => expr_first_missing_asset(spot_expr, available)
             .or_else(|| expr_first_missing_asset(redemption, available)),
+        DslStmt::Exercise { payoff, basis, .. } => expr_first_missing_asset(payoff, available)
+            .or_else(|| {
+                basis
+                    .iter()
+                    .find_map(|b| expr_first_missing_asset(b, available))
+            }),
         DslStmt::If {
             cond,
             then_body,
@@ -784,7 +937,12 @@ fn expr_first_missing_asset(expr: &DslExpr, available: usize) -> Option<usize> {
         DslExpr::Const(_) | DslExpr::Var(_) => None,
         DslExpr::Spot(a) | DslExpr::Fixing { asset: a, .. } => (*a >= available).then_some(*a),
         DslExpr::Hist { asset, time, .. } => (*time > 0.0 && *asset >= available).then_some(*asset),
-        DslExpr::Neg(x) | DslExpr::Barrier { x, .. } => expr_first_missing_asset(x, available),
+        DslExpr::Neg(x)
+        | DslExpr::Ln(x)
+        | DslExpr::Exp(x)
+        | DslExpr::Sqrt(x)
+        | DslExpr::Abs(x)
+        | DslExpr::Barrier { x, .. } => expr_first_missing_asset(x, available),
         DslExpr::Add(a, b)
         | DslExpr::Sub(a, b)
         | DslExpr::Mul(a, b)
@@ -795,6 +953,13 @@ fn expr_first_missing_asset(expr: &DslExpr, available: usize) -> Option<usize> {
             x: a, threshold: b, ..
         } => expr_first_missing_asset(a, available)
             .or_else(|| expr_first_missing_asset(b, available)),
+        DslExpr::CondExp { expr, basis } => {
+            expr_first_missing_asset(expr, available).or_else(|| {
+                basis
+                    .iter()
+                    .find_map(|b| expr_first_missing_asset(b, available))
+            })
+        }
     }
 }
 
@@ -802,6 +967,7 @@ fn expr_first_missing_asset(expr: &DslExpr, available: usize) -> Option<usize> {
 fn analyze_and_fold_block(
     stmts: &[DslStmt],
     event_idx: usize,
+    event_times: &[f64],
     num_vars: usize,
     env: &ScriptDomainEnv,
     state: &mut AbstractState,
@@ -819,7 +985,7 @@ fn analyze_and_fold_block(
                         num_vars,
                     });
                 }
-                let val_bounds = eval_expr_bounds(expr, event_idx, env, state)?;
+                let val_bounds = eval_expr_bounds(expr, event_idx, event_times, env, state)?;
                 state.vars[*var] = val_bounds;
                 if emit_folded {
                     out.push(stmt.clone());
@@ -830,7 +996,7 @@ fn analyze_and_fold_block(
                 currency_index,
                 ..
             } => {
-                let amt_bounds = eval_expr_bounds(amount, event_idx, env, state)?;
+                let amt_bounds = eval_expr_bounds(amount, event_idx, event_times, env, state)?;
                 let contrib = state.alive.checked_mul(amt_bounds)?;
                 state.payoffs[*currency_index] =
                     state.payoffs[*currency_index].checked_add(contrib)?;
@@ -845,10 +1011,10 @@ fn analyze_and_fold_block(
                 redemption,
                 ..
             } => {
-                let x_bounds = eval_expr_bounds(spot_expr, event_idx, env, state)?;
+                let x_bounds = eval_expr_bounds(spot_expr, event_idx, event_times, env, state)?;
                 let thr_bounds = IntervalBounds::point(*barrier)?;
                 let w_bounds = x_bounds.smooth_step_bounds(thr_bounds, *half_width)?;
-                let red_bounds = eval_expr_bounds(redemption, event_idx, env, state)?;
+                let red_bounds = eval_expr_bounds(redemption, event_idx, event_times, env, state)?;
                 let contrib = state.alive.checked_mul(w_bounds)?.checked_mul(red_bounds)?;
                 state.payoffs[0] = state.payoffs[0].checked_add(contrib)?;
                 let one = IntervalBounds { lo: 1.0, hi: 1.0 };
@@ -858,12 +1024,31 @@ fn analyze_and_fold_block(
                     out.push(stmt.clone());
                 }
             }
+            DslStmt::Exercise {
+                payoff,
+                currency_index,
+                basis,
+                ..
+            } => {
+                let pay_bounds = eval_expr_bounds(payoff, event_idx, event_times, env, state)?;
+                for b in basis {
+                    let _ = eval_expr_bounds(b, event_idx, event_times, env, state)?;
+                }
+                let unit = IntervalBounds { lo: 0.0, hi: 1.0 };
+                let contrib = state.alive.checked_mul(unit)?.checked_mul(pay_bounds)?;
+                state.payoffs[*currency_index] =
+                    state.payoffs[*currency_index].checked_add(contrib)?;
+                state.alive = state.alive.checked_mul(unit)?;
+                if emit_folded {
+                    out.push(stmt.clone());
+                }
+            }
             DslStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                let cond_info = eval_cond_bounds(cond, event_idx, env, state)?;
+                let cond_info = eval_cond_bounds(cond, event_idx, event_times, env, state)?;
                 let condition_index = conditions.len();
                 conditions.push(ConditionAnalysis {
                     event_index: event_idx,
@@ -872,6 +1057,7 @@ fn analyze_and_fold_block(
                 });
 
                 let saved_spots = state.spots.clone();
+                let saved_history = state.fixing_history.clone();
                 match cond_info.status {
                     ConditionStatus::AlwaysTrue => {
                         *eliminated_branches += 1;
@@ -880,12 +1066,14 @@ fn analyze_and_fold_block(
                             true,
                             env.default_half_width,
                             event_idx,
+                            event_times,
                             env,
                             state,
                         );
                         let folded_then = analyze_and_fold_block(
                             then_body,
                             event_idx,
+                            event_times,
                             num_vars,
                             env,
                             state,
@@ -894,6 +1082,7 @@ fn analyze_and_fold_block(
                             emit_folded,
                         )?;
                         state.spots = saved_spots;
+                        state.fixing_history = saved_history;
                         if emit_folded {
                             out.extend(folded_then);
                         }
@@ -905,12 +1094,14 @@ fn analyze_and_fold_block(
                             false,
                             env.default_half_width,
                             event_idx,
+                            event_times,
                             env,
                             state,
                         );
                         let folded_else = analyze_and_fold_block(
                             else_body,
                             event_idx,
+                            event_times,
                             num_vars,
                             env,
                             state,
@@ -919,6 +1110,7 @@ fn analyze_and_fold_block(
                             emit_folded,
                         )?;
                         state.spots = saved_spots;
+                        state.fixing_history = saved_history;
                         if emit_folded {
                             out.extend(folded_else);
                         }
@@ -930,12 +1122,14 @@ fn analyze_and_fold_block(
                             true,
                             env.default_half_width,
                             event_idx,
+                            event_times,
                             env,
                             &mut then_state,
                         );
                         let folded_then = analyze_and_fold_block(
                             then_body,
                             event_idx,
+                            event_times,
                             num_vars,
                             env,
                             &mut then_state,
@@ -950,12 +1144,14 @@ fn analyze_and_fold_block(
                             false,
                             env.default_half_width,
                             event_idx,
+                            event_times,
                             env,
                             &mut else_state,
                         );
                         let folded_else = analyze_and_fold_block(
                             else_body,
                             event_idx,
+                            event_times,
                             num_vars,
                             env,
                             &mut else_state,
@@ -966,6 +1162,7 @@ fn analyze_and_fold_block(
 
                         then_state.join_with(&else_state);
                         then_state.spots = saved_spots;
+                        then_state.fixing_history = saved_history;
                         *state = then_state;
 
                         if emit_folded {
@@ -986,6 +1183,7 @@ fn analyze_and_fold_block(
 fn eval_expr_bounds(
     expr: &DslExpr,
     event_idx: usize,
+    event_times: &[f64],
     env: &ScriptDomainEnv,
     state: &AbstractState,
 ) -> Result<IntervalBounds, ScriptDomainError> {
@@ -1046,45 +1244,66 @@ fn eval_expr_bounds(
             if *time <= 0.0 {
                 IntervalBounds::point(*value)
             } else {
-                state
-                    .spots
-                    .get(*asset)
-                    .copied()
-                    .ok_or(ScriptDomainError::MissingAssetDomain {
-                        asset: *asset,
-                        available: state.spots.len(),
-                    })
+                let hist_idx = resolve_hist_event_index(event_times, event_idx, *asset, *time)?;
+                if hist_idx == event_idx {
+                    state
+                        .spots
+                        .get(*asset)
+                        .copied()
+                        .ok_or(ScriptDomainError::MissingAssetDomain {
+                            asset: *asset,
+                            available: state.spots.len(),
+                        })
+                } else {
+                    state
+                        .fixing_history
+                        .get(hist_idx)
+                        .and_then(|row| row.get(*asset))
+                        .copied()
+                        .ok_or(ScriptDomainError::MissingAssetDomain {
+                            asset: *asset,
+                            available: state.spots.len(),
+                        })
+                }
             }
         }
-        DslExpr::Neg(x) => Ok(eval_expr_bounds(x, event_idx, env, state)?.checked_neg()),
+        DslExpr::Neg(x) => {
+            Ok(eval_expr_bounds(x, event_idx, event_times, env, state)?.checked_neg())
+        }
+        DslExpr::Ln(x) => eval_expr_bounds(x, event_idx, event_times, env, state)?.checked_ln(),
+        DslExpr::Exp(x) => eval_expr_bounds(x, event_idx, event_times, env, state)?.checked_exp(),
+        DslExpr::Sqrt(x) => eval_expr_bounds(x, event_idx, event_times, env, state)?.checked_sqrt(),
+        DslExpr::Abs(x) => {
+            Ok(eval_expr_bounds(x, event_idx, event_times, env, state)?.checked_abs())
+        }
         DslExpr::Add(a, b) => {
-            let la = eval_expr_bounds(a, event_idx, env, state)?;
-            let lb = eval_expr_bounds(b, event_idx, env, state)?;
+            let la = eval_expr_bounds(a, event_idx, event_times, env, state)?;
+            let lb = eval_expr_bounds(b, event_idx, event_times, env, state)?;
             la.checked_add(lb)
         }
         DslExpr::Sub(a, b) => {
-            let la = eval_expr_bounds(a, event_idx, env, state)?;
-            let lb = eval_expr_bounds(b, event_idx, env, state)?;
+            let la = eval_expr_bounds(a, event_idx, event_times, env, state)?;
+            let lb = eval_expr_bounds(b, event_idx, event_times, env, state)?;
             la.checked_sub(lb)
         }
         DslExpr::Mul(a, b) => {
-            let la = eval_expr_bounds(a, event_idx, env, state)?;
-            let lb = eval_expr_bounds(b, event_idx, env, state)?;
+            let la = eval_expr_bounds(a, event_idx, event_times, env, state)?;
+            let lb = eval_expr_bounds(b, event_idx, event_times, env, state)?;
             la.checked_mul(lb)
         }
         DslExpr::Div(a, b) => {
-            let la = eval_expr_bounds(a, event_idx, env, state)?;
-            let lb = eval_expr_bounds(b, event_idx, env, state)?;
+            let la = eval_expr_bounds(a, event_idx, event_times, env, state)?;
+            let lb = eval_expr_bounds(b, event_idx, event_times, env, state)?;
             la.checked_div(lb)
         }
         DslExpr::Min(a, b) => {
-            let la = eval_expr_bounds(a, event_idx, env, state)?;
-            let lb = eval_expr_bounds(b, event_idx, env, state)?;
+            let la = eval_expr_bounds(a, event_idx, event_times, env, state)?;
+            let lb = eval_expr_bounds(b, event_idx, event_times, env, state)?;
             Ok(la.min_bounds(lb))
         }
         DslExpr::Max(a, b) => {
-            let la = eval_expr_bounds(a, event_idx, env, state)?;
-            let lb = eval_expr_bounds(b, event_idx, env, state)?;
+            let la = eval_expr_bounds(a, event_idx, event_times, env, state)?;
+            let lb = eval_expr_bounds(b, event_idx, event_times, env, state)?;
             Ok(la.max_bounds(lb))
         }
         DslExpr::SmoothStep {
@@ -1092,8 +1311,8 @@ fn eval_expr_bounds(
             threshold,
             half_width,
         } => {
-            let lx = eval_expr_bounds(x, event_idx, env, state)?;
-            let lt = eval_expr_bounds(threshold, event_idx, env, state)?;
+            let lx = eval_expr_bounds(x, event_idx, event_times, env, state)?;
+            let lt = eval_expr_bounds(threshold, event_idx, event_times, env, state)?;
             lx.smooth_step_bounds(lt, *half_width)
         }
         DslExpr::Barrier {
@@ -1101,9 +1320,16 @@ fn eval_expr_bounds(
             threshold,
             half_width,
         } => {
-            let lx = eval_expr_bounds(x, event_idx, env, state)?;
+            let lx = eval_expr_bounds(x, event_idx, event_times, env, state)?;
             let lt = IntervalBounds::point(*threshold)?;
             lx.smooth_step_bounds(lt, *half_width)
+        }
+        DslExpr::CondExp { expr, basis } => {
+            for b in basis {
+                let _ = eval_expr_bounds(b, event_idx, event_times, env, state)?;
+            }
+            // Monotonicity of conditional expectation preserves the convex interval hull.
+            eval_expr_bounds(expr, event_idx, event_times, env, state)
         }
     }
 }
@@ -1111,14 +1337,15 @@ fn eval_expr_bounds(
 fn eval_cond_bounds(
     cond: &DslCond,
     event_idx: usize,
+    event_times: &[f64],
     env: &ScriptDomainEnv,
     state: &AbstractState,
 ) -> Result<CondEvalInfo, ScriptDomainError> {
     let hw = env.default_half_width.max(0.0);
     match cond {
         DslCond::Compare { lhs, op, rhs } => {
-            let l = eval_expr_bounds(lhs, event_idx, env, state)?;
-            let r = eval_expr_bounds(rhs, event_idx, env, state)?;
+            let l = eval_expr_bounds(lhs, event_idx, event_times, env, state)?;
+            let r = eval_expr_bounds(rhs, event_idx, event_times, env, state)?;
             let (margin, strict) = match op {
                 CmpOp::Gt => (l.checked_sub(r)?, true),
                 CmpOp::Ge => (l.checked_sub(r)?, false),
@@ -1166,7 +1393,7 @@ fn eval_cond_bounds(
             })
         }
         DslCond::Not(inner) => {
-            let c = eval_cond_bounds(inner, event_idx, env, state)?;
+            let c = eval_cond_bounds(inner, event_idx, event_times, env, state)?;
             let neg_margin = c.margin.checked_neg();
             let (status, simplified) = match c.status {
                 ConditionStatus::AlwaysTrue => (ConditionStatus::AlwaysFalse, None),
@@ -1186,8 +1413,8 @@ fn eval_cond_bounds(
             })
         }
         DslCond::And(a, b) => {
-            let ca = eval_cond_bounds(a, event_idx, env, state)?;
-            let cb = eval_cond_bounds(b, event_idx, env, state)?;
+            let ca = eval_cond_bounds(a, event_idx, event_times, env, state)?;
+            let cb = eval_cond_bounds(b, event_idx, event_times, env, state)?;
             let margin = ca.margin.min_bounds(cb.margin);
             let (status, simplified) = if ca.status == ConditionStatus::AlwaysFalse
                 || cb.status == ConditionStatus::AlwaysFalse
@@ -1232,8 +1459,8 @@ fn eval_cond_bounds(
             })
         }
         DslCond::Or(a, b) => {
-            let ca = eval_cond_bounds(a, event_idx, env, state)?;
-            let cb = eval_cond_bounds(b, event_idx, env, state)?;
+            let ca = eval_cond_bounds(a, event_idx, event_times, env, state)?;
+            let cb = eval_cond_bounds(b, event_idx, event_times, env, state)?;
             let margin = ca.margin.max_bounds(cb.margin);
             let (status, simplified) = if ca.status == ConditionStatus::AlwaysTrue
                 || cb.status == ConditionStatus::AlwaysTrue
@@ -1280,31 +1507,33 @@ fn eval_cond_bounds(
     }
 }
 
-/// Refine variable and spot bounds inside a `then` (`when_true = true`) or `else`
-/// (`when_true = false`) branch by accounting for the fuzzy transition width `half_width`.
+/// Refine variable, current spot, and historical fixing bounds inside a `then`
+/// (`when_true = true`) or `else` (`when_true = false`) branch.
+#[allow(clippy::too_many_arguments)]
 fn refine_state_for_cond(
     cond: &DslCond,
     when_true: bool,
     half_width: f64,
     event_idx: usize,
+    event_times: &[f64],
     env: &ScriptDomainEnv,
     state: &mut AbstractState,
 ) {
     let hw = half_width.max(0.0);
     match cond {
         DslCond::Not(inner) => {
-            refine_state_for_cond(inner, !when_true, hw, event_idx, env, state);
+            refine_state_for_cond(inner, !when_true, hw, event_idx, event_times, env, state);
         }
         DslCond::And(a, b) => {
             if when_true {
-                refine_state_for_cond(a, true, hw, event_idx, env, state);
-                refine_state_for_cond(b, true, hw, event_idx, env, state);
+                refine_state_for_cond(a, true, hw, event_idx, event_times, env, state);
+                refine_state_for_cond(b, true, hw, event_idx, event_times, env, state);
             }
         }
         DslCond::Or(a, b) => {
             if !when_true {
-                refine_state_for_cond(a, false, hw, event_idx, env, state);
-                refine_state_for_cond(b, false, hw, event_idx, env, state);
+                refine_state_for_cond(a, false, hw, event_idx, event_times, env, state);
+                refine_state_for_cond(b, false, hw, event_idx, event_times, env, state);
             }
         }
         DslCond::Compare { lhs, op, rhs } => {
@@ -1312,24 +1541,40 @@ fn refine_state_for_cond(
                 (CmpOp::Gt | CmpOp::Ge, true) | (CmpOp::Lt | CmpOp::Le, false) => true,
                 (CmpOp::Lt | CmpOp::Le, true) | (CmpOp::Gt | CmpOp::Ge, false) => false,
             };
-            if let Ok(rhs_b) = eval_expr_bounds(rhs, event_idx, env, state) {
+            if let Ok(rhs_b) = eval_expr_bounds(rhs, event_idx, event_times, env, state) {
                 let c = if effective_ge {
                     add_down(rhs_b.lo, -hw)
                 } else {
                     add_up(rhs_b.hi, hw)
                 };
                 if c.is_finite() {
-                    apply_target_refinement(lhs, c, effective_ge, event_idx, env, state);
+                    apply_target_refinement(
+                        lhs,
+                        c,
+                        effective_ge,
+                        event_idx,
+                        event_times,
+                        env,
+                        state,
+                    );
                 }
             }
-            if let Ok(lhs_b) = eval_expr_bounds(lhs, event_idx, env, state) {
+            if let Ok(lhs_b) = eval_expr_bounds(lhs, event_idx, event_times, env, state) {
                 let c = if !effective_ge {
                     add_down(lhs_b.lo, -hw)
                 } else {
                     add_up(lhs_b.hi, hw)
                 };
                 if c.is_finite() {
-                    apply_target_refinement(rhs, c, !effective_ge, event_idx, env, state);
+                    apply_target_refinement(
+                        rhs,
+                        c,
+                        !effective_ge,
+                        event_idx,
+                        event_times,
+                        env,
+                        state,
+                    );
                 }
             }
         }
@@ -1344,6 +1589,10 @@ fn eval_const_bounds(expr: &DslExpr, historical: &HistoricalFixings) -> Option<I
             .and_then(|v| IntervalBounds::point(v).ok()),
         DslExpr::Hist { time, value, .. } if *time <= 0.0 => IntervalBounds::point(*value).ok(),
         DslExpr::Neg(x) => Some(eval_const_bounds(x, historical)?.checked_neg()),
+        DslExpr::Ln(x) => eval_const_bounds(x, historical)?.checked_ln().ok(),
+        DslExpr::Exp(x) => eval_const_bounds(x, historical)?.checked_exp().ok(),
+        DslExpr::Sqrt(x) => eval_const_bounds(x, historical)?.checked_sqrt().ok(),
+        DslExpr::Abs(x) => Some(eval_const_bounds(x, historical)?.checked_abs()),
         DslExpr::Add(a, b) => eval_const_bounds(a, historical)?
             .checked_add(eval_const_bounds(b, historical)?)
             .ok(),
@@ -1421,6 +1670,7 @@ fn apply_target_refinement(
     c: f64,
     is_lower: bool,
     event_idx: usize,
+    event_times: &[f64],
     env: &ScriptDomainEnv,
     state: &mut AbstractState,
 ) {
@@ -1428,31 +1678,102 @@ fn apply_target_refinement(
         return;
     }
     match target {
-        DslExpr::Spot(a) => apply_interval_bound(state.spots.get_mut(*a), c, is_lower),
+        DslExpr::Spot(a) => {
+            apply_interval_bound(state.spots.get_mut(*a), c, is_lower);
+            apply_interval_bound(
+                state
+                    .fixing_history
+                    .get_mut(event_idx)
+                    .and_then(|row| row.get_mut(*a)),
+                c,
+                is_lower,
+            );
+        }
         DslExpr::Var(v) => apply_interval_bound(state.vars.get_mut(*v), c, is_lower),
         DslExpr::Fixing { asset, fixing }
-            if *fixing == event_idx && env.historical.get(*asset, *fixing).is_none() =>
+            if *fixing <= event_idx && env.historical.get(*asset, *fixing).is_none() =>
         {
-            apply_interval_bound(state.spots.get_mut(*asset), c, is_lower);
+            apply_interval_bound(
+                state
+                    .fixing_history
+                    .get_mut(*fixing)
+                    .and_then(|row| row.get_mut(*asset)),
+                c,
+                is_lower,
+            );
+            if *fixing == event_idx {
+                apply_interval_bound(state.spots.get_mut(*asset), c, is_lower);
+            }
         }
         DslExpr::Hist { asset, time, .. } if *time > 0.0 => {
-            apply_interval_bound(state.spots.get_mut(*asset), c, is_lower);
+            if let Ok(k) = resolve_hist_event_index(event_times, event_idx, *asset, *time) {
+                apply_interval_bound(
+                    state
+                        .fixing_history
+                        .get_mut(k)
+                        .and_then(|row| row.get_mut(*asset)),
+                    c,
+                    is_lower,
+                );
+                if k == event_idx {
+                    apply_interval_bound(state.spots.get_mut(*asset), c, is_lower);
+                }
+            }
         }
         DslExpr::Neg(inner) => {
-            apply_target_refinement(inner, -c, !is_lower, event_idx, env, state);
+            apply_target_refinement(inner, -c, !is_lower, event_idx, event_times, env, state);
+        }
+        DslExpr::Ln(inner) => {
+            let bound = if is_lower {
+                c.exp().next_down().next_down().max(0.0)
+            } else {
+                let e = c.exp();
+                if e.is_finite() {
+                    e.next_up().next_up()
+                } else {
+                    f64::INFINITY
+                }
+            };
+            if bound.is_finite() {
+                apply_target_refinement(inner, bound, is_lower, event_idx, event_times, env, state);
+            }
+        }
+        DslExpr::Exp(inner) if c > 0.0 => {
+            let bound = if is_lower {
+                c.ln().next_down().next_down()
+            } else {
+                c.ln().next_up().next_up()
+            };
+            if bound.is_finite() {
+                apply_target_refinement(inner, bound, is_lower, event_idx, event_times, env, state);
+            }
+        }
+        DslExpr::Sqrt(inner) if c >= 0.0 => {
+            let bound = if is_lower {
+                mul_down(c, c)
+            } else {
+                mul_up(c, c)
+            };
+            if bound.is_finite() {
+                apply_target_refinement(inner, bound, is_lower, event_idx, event_times, env, state);
+            }
+        }
+        DslExpr::Abs(inner) if !is_lower && c >= 0.0 => {
+            apply_target_refinement(inner, -c, true, event_idx, event_times, env, state);
+            apply_target_refinement(inner, c, false, event_idx, event_times, env, state);
         }
         DslExpr::Add(a, b) => {
             let kb = eval_const_bounds(b, &env.historical)
-                .or_else(|| eval_expr_bounds(b, event_idx, env, state).ok());
+                .or_else(|| eval_expr_bounds(b, event_idx, event_times, env, state).ok());
             let ka = eval_const_bounds(a, &env.historical)
-                .or_else(|| eval_expr_bounds(a, event_idx, env, state).ok());
+                .or_else(|| eval_expr_bounds(a, event_idx, event_times, env, state).ok());
             if let Some(kb) = kb {
                 let next_c = if is_lower {
                     add_down(c, -kb.hi)
                 } else {
                     add_up(c, -kb.lo)
                 };
-                apply_target_refinement(a, next_c, is_lower, event_idx, env, state);
+                apply_target_refinement(a, next_c, is_lower, event_idx, event_times, env, state);
             }
             if let Some(ka) = ka {
                 let next_c = if is_lower {
@@ -1460,21 +1781,21 @@ fn apply_target_refinement(
                 } else {
                     add_up(c, -ka.lo)
                 };
-                apply_target_refinement(b, next_c, is_lower, event_idx, env, state);
+                apply_target_refinement(b, next_c, is_lower, event_idx, event_times, env, state);
             }
         }
         DslExpr::Sub(a, b) => {
             let kb = eval_const_bounds(b, &env.historical)
-                .or_else(|| eval_expr_bounds(b, event_idx, env, state).ok());
+                .or_else(|| eval_expr_bounds(b, event_idx, event_times, env, state).ok());
             let ka = eval_const_bounds(a, &env.historical)
-                .or_else(|| eval_expr_bounds(a, event_idx, env, state).ok());
+                .or_else(|| eval_expr_bounds(a, event_idx, event_times, env, state).ok());
             if let Some(kb) = kb {
                 let next_c = if is_lower {
                     add_down(c, kb.lo)
                 } else {
                     add_up(c, kb.hi)
                 };
-                apply_target_refinement(a, next_c, is_lower, event_idx, env, state);
+                apply_target_refinement(a, next_c, is_lower, event_idx, event_times, env, state);
             }
             if let Some(ka) = ka {
                 let next_c = if is_lower {
@@ -1482,34 +1803,58 @@ fn apply_target_refinement(
                 } else {
                     add_down(ka.lo, -c)
                 };
-                apply_target_refinement(b, next_c, !is_lower, event_idx, env, state);
+                apply_target_refinement(b, next_c, !is_lower, event_idx, event_times, env, state);
             }
         }
         DslExpr::Mul(a, b) => {
             if let Some(kb) = eval_const_bounds(b, &env.historical)
                 && let Some((next_c, next_is_lower)) = invert_mul_bound(c, kb, is_lower)
             {
-                apply_target_refinement(a, next_c, next_is_lower, event_idx, env, state);
+                apply_target_refinement(
+                    a,
+                    next_c,
+                    next_is_lower,
+                    event_idx,
+                    event_times,
+                    env,
+                    state,
+                );
             } else if let Some(ka) = eval_const_bounds(a, &env.historical)
                 && let Some((next_c, next_is_lower)) = invert_mul_bound(c, ka, is_lower)
             {
-                apply_target_refinement(b, next_c, next_is_lower, event_idx, env, state);
+                apply_target_refinement(
+                    b,
+                    next_c,
+                    next_is_lower,
+                    event_idx,
+                    event_times,
+                    env,
+                    state,
+                );
             }
         }
         DslExpr::Div(a, b) => {
             if let Some(kb) = eval_const_bounds(b, &env.historical)
                 && let Some((next_c, next_is_lower)) = invert_div_bound(c, kb, is_lower)
             {
-                apply_target_refinement(a, next_c, next_is_lower, event_idx, env, state);
+                apply_target_refinement(
+                    a,
+                    next_c,
+                    next_is_lower,
+                    event_idx,
+                    event_times,
+                    env,
+                    state,
+                );
             }
         }
         DslExpr::Min(a, b) if is_lower => {
-            apply_target_refinement(a, c, true, event_idx, env, state);
-            apply_target_refinement(b, c, true, event_idx, env, state);
+            apply_target_refinement(a, c, true, event_idx, event_times, env, state);
+            apply_target_refinement(b, c, true, event_idx, event_times, env, state);
         }
         DslExpr::Max(a, b) if !is_lower => {
-            apply_target_refinement(a, c, false, event_idx, env, state);
-            apply_target_refinement(b, c, false, event_idx, env, state);
+            apply_target_refinement(a, c, false, event_idx, event_times, env, state);
+            apply_target_refinement(b, c, false, event_idx, event_times, env, state);
         }
         _ => {}
     }
@@ -1610,6 +1955,34 @@ impl ScriptLoweringConfig {
     }
 }
 
+/// Target specification of a compiled LSMC regression node lowered from
+/// `DslExpr::CondExp` (`DirectReg`) or `DslStmt::Exercise` (`ExerciseFuture`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmcTargetKind {
+    /// Direct conditional expectation `E(target_reg | basis_regs)`.
+    DirectReg(u16),
+    /// Continuation value of all discounted future cashflows after an early-exercise
+    /// decision, normalized by survival entering the exercise point.
+    ExerciseFuture {
+        pv_before_reg: u16,
+        alive_before_reg: u16,
+        exercise_payoff_reg: u16,
+        weight_reg: u16,
+    },
+}
+
+/// Metadata for a single LSMC regression node (`SsaOpcode::Continuation`) inside a
+/// [`CompiledMultiAssetScript`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompiledAmcNode {
+    pub id: u16,
+    pub event_idx: usize,
+    pub dst_reg: u16,
+    pub basis_regs: Vec<u16>,
+    pub target_kind: AmcTargetKind,
+    pub half_width: f64,
+}
+
 /// Static SSA-lowered multi-asset script backed by [`SsaProgram`], supporting
 /// 8-lane `F64x8` SIMD batch evaluation, zero-tape reverse-sweep AAD, and AMC LSMC.
 #[derive(Clone, Debug, PartialEq)]
@@ -1621,9 +1994,19 @@ pub struct CompiledMultiAssetScript {
     pub half_width: f64,
     pub discount_rate: f64,
     pub multi_currency: Option<MultiCurrencySlotLayout>,
+    pub amc_nodes: Vec<CompiledAmcNode>,
 }
 
 impl CompiledMultiAssetScript {
+    #[inline]
+    pub fn has_amc_nodes(&self) -> bool {
+        !self.amc_nodes.is_empty()
+    }
+
+    #[inline]
+    pub fn amc_node_count(&self) -> usize {
+        self.amc_nodes.len()
+    }
     #[inline]
     pub fn instruction_count(&self) -> usize {
         self.ssa.instructions.len()
@@ -1750,6 +2133,30 @@ impl CompiledMultiAssetScript {
                 SsaOpcode::Min { dst, a, b } => {
                     regs[dst as usize] = regs[a as usize].min_val(regs[b as usize]);
                 }
+                SsaOpcode::Ln { dst, x } => {
+                    let vx = regs[x as usize];
+                    if vx.val() <= 0.0 {
+                        return Err(ScriptDomainError::InvalidEvaluationInput(
+                            "ln of non-positive value during generic SSA evaluation".into(),
+                        ));
+                    }
+                    regs[dst as usize] = vx.ln();
+                }
+                SsaOpcode::Exp { dst, x } => {
+                    regs[dst as usize] = regs[x as usize].exp();
+                }
+                SsaOpcode::Sqrt { dst, x } => {
+                    let vx = regs[x as usize];
+                    if vx.val() < 0.0 {
+                        return Err(ScriptDomainError::InvalidEvaluationInput(
+                            "sqrt of negative value during generic SSA evaluation".into(),
+                        ));
+                    }
+                    regs[dst as usize] = vx.sqrt();
+                }
+                SsaOpcode::Abs { dst, x } => {
+                    regs[dst as usize] = regs[x as usize].abs();
+                }
                 SsaOpcode::SmoothBarrier {
                     dst,
                     x,
@@ -1769,6 +2176,12 @@ impl CompiledMultiAssetScript {
                         smooth_barrier(regs[x as usize], regs[threshold as usize], half_width);
                 }
                 SsaOpcode::Continuation { dst, .. } => {
+                    if !self.amc_nodes.is_empty() {
+                        return Err(ScriptDomainError::InvalidEvaluationInput(
+                            "Continuation/Exercise SSA opcodes require batch LSMC evaluation via eval_amc_cg_aad"
+                                .into(),
+                        ));
+                    }
                     regs[dst as usize] = T::zero();
                 }
                 SsaOpcode::Exercise {
@@ -1928,6 +2341,47 @@ impl CompiledMultiAssetScript {
                         bar_regs[b as usize] += bar;
                     }
                 }
+                SsaOpcode::Ln { dst, x } => {
+                    let bar = bar_regs[dst as usize];
+                    if bar == 0.0 {
+                        continue;
+                    }
+                    let rx = regs[x as usize];
+                    if rx <= 0.0 {
+                        return Err(ScriptingCompileError::NonFinite("ln reverse gradient"));
+                    }
+                    bar_regs[x as usize] += bar / rx;
+                }
+                SsaOpcode::Exp { dst, x } => {
+                    let bar = bar_regs[dst as usize];
+                    if bar == 0.0 {
+                        continue;
+                    }
+                    bar_regs[x as usize] += bar * regs[dst as usize];
+                }
+                SsaOpcode::Sqrt { dst, x } => {
+                    let bar = bar_regs[dst as usize];
+                    if bar == 0.0 {
+                        continue;
+                    }
+                    let r = regs[dst as usize];
+                    if r <= 0.0 {
+                        return Err(ScriptingCompileError::NonFinite("sqrt reverse gradient"));
+                    }
+                    bar_regs[x as usize] += bar * (0.5 / r);
+                }
+                SsaOpcode::Abs { dst, x } => {
+                    let bar = bar_regs[dst as usize];
+                    if bar == 0.0 {
+                        continue;
+                    }
+                    let rx = regs[x as usize];
+                    if rx > 0.0 {
+                        bar_regs[x as usize] += bar;
+                    } else if rx < 0.0 {
+                        bar_regs[x as usize] -= bar;
+                    }
+                }
                 SsaOpcode::SmoothBarrier {
                     dst,
                     x,
@@ -2057,6 +2511,10 @@ enum SsaMemoKey {
     Div(u16, u16),
     Max(u16, u16),
     Min(u16, u16),
+    Ln(u16),
+    Exp(u16),
+    Sqrt(u16),
+    Abs(u16),
     SmoothBarrier { x: u16, thr_bits: u64, hw_bits: u64 },
     SmoothStep { x: u16, thr: u16, hw_bits: u64 },
 }
@@ -2233,6 +2691,100 @@ impl SsaBuilder {
         let reg = self.push_op(SsaOpcode::Min { dst, a, b }, None)?;
         self.memo.insert(key, reg);
         Ok(reg)
+    }
+
+    fn emit_ln(&mut self, x: u16) -> Result<u16, ScriptingCompileError> {
+        if let Some(vx) = self.const_of(x)
+            && vx > 0.0
+        {
+            return self.emit_const(vx.ln());
+        }
+        let key = SsaMemoKey::Ln(x);
+        if let Some(&reg) = self.memo.get(&key) {
+            return Ok(reg);
+        }
+        let dst = self.instructions.len() as u16;
+        let reg = self.push_op(SsaOpcode::Ln { dst, x }, None)?;
+        self.memo.insert(key, reg);
+        Ok(reg)
+    }
+
+    fn emit_exp(&mut self, x: u16) -> Result<u16, ScriptingCompileError> {
+        if let Some(vx) = self.const_of(x) {
+            let e = vx.exp();
+            if e.is_finite() {
+                return self.emit_const(e);
+            }
+        }
+        let key = SsaMemoKey::Exp(x);
+        if let Some(&reg) = self.memo.get(&key) {
+            return Ok(reg);
+        }
+        let dst = self.instructions.len() as u16;
+        let reg = self.push_op(SsaOpcode::Exp { dst, x }, None)?;
+        self.memo.insert(key, reg);
+        Ok(reg)
+    }
+
+    fn emit_sqrt(&mut self, x: u16) -> Result<u16, ScriptingCompileError> {
+        if let Some(vx) = self.const_of(x)
+            && vx >= 0.0
+        {
+            return self.emit_const(vx.sqrt());
+        }
+        let key = SsaMemoKey::Sqrt(x);
+        if let Some(&reg) = self.memo.get(&key) {
+            return Ok(reg);
+        }
+        let dst = self.instructions.len() as u16;
+        let reg = self.push_op(SsaOpcode::Sqrt { dst, x }, None)?;
+        self.memo.insert(key, reg);
+        Ok(reg)
+    }
+
+    fn emit_abs(&mut self, x: u16) -> Result<u16, ScriptingCompileError> {
+        if let Some(vx) = self.const_of(x) {
+            return self.emit_const(vx.abs());
+        }
+        let key = SsaMemoKey::Abs(x);
+        if let Some(&reg) = self.memo.get(&key) {
+            return Ok(reg);
+        }
+        let dst = self.instructions.len() as u16;
+        let reg = self.push_op(SsaOpcode::Abs { dst, x }, None)?;
+        self.memo.insert(key, reg);
+        Ok(reg)
+    }
+
+    fn emit_continuation(&mut self, id: u16) -> Result<u16, ScriptingCompileError> {
+        let dst = self.instructions.len() as u16;
+        self.push_op(
+            SsaOpcode::Continuation {
+                dst,
+                continuation: id,
+            },
+            None,
+        )
+    }
+
+    fn emit_unique_smooth_barrier(
+        &mut self,
+        x: u16,
+        threshold: f64,
+        half_width: f64,
+    ) -> Result<u16, ScriptingCompileError> {
+        let thr = normalize_zero(threshold);
+        let hw = normalize_zero(half_width);
+        let dst = self.instructions.len() as u16;
+        self.push_op(
+            SsaOpcode::SmoothBarrier {
+                dst,
+                x,
+                threshold: thr,
+                half_width: hw,
+            },
+            None,
+        )
     }
 
     fn emit_smooth_barrier(
@@ -2440,17 +2992,22 @@ pub fn lower_to_compiled_multi_asset(
         branch_margin: None,
         half_width: cfg.half_width,
     };
+    let event_times: Vec<f64> = prog.events.iter().map(|e| e.time).collect();
+    let mut amc_nodes = Vec::new();
 
     for (event_idx, ev) in prog.events.iter().enumerate() {
         let event_pv = lower_block_to_ssa(
             &ev.statements,
             event_idx,
-            ev.time,
+            &event_times,
+            total_pv,
             num_assets,
             cfg,
             mc_layout.as_ref(),
+            false,
             &mut builder,
             &mut state,
+            &mut amc_nodes,
         )?;
         total_pv = builder.emit_add(total_pv, event_pv)?;
     }
@@ -2472,12 +3029,13 @@ pub fn lower_to_compiled_multi_asset(
 
     Ok(CompiledMultiAssetScript {
         ssa,
-        event_times: prog.events.iter().map(|e| e.time).collect(),
+        event_times,
         num_assets,
         num_events,
         half_width: cfg.half_width,
         discount_rate: cfg.discount_rate,
         multi_currency: mc_layout,
+        amc_nodes,
     })
 }
 
@@ -2577,18 +3135,31 @@ fn emit_cashflow_discount_and_fx(
 fn lower_block_to_ssa(
     stmts: &[DslStmt],
     event_idx: usize,
-    event_time: f64,
+    event_times: &[f64],
+    prior_total_pv: u16,
     num_assets: usize,
     cfg: &ScriptLoweringConfig,
     mc_layout: Option<&MultiCurrencySlotLayout>,
+    in_if_branch: bool,
     builder: &mut SsaBuilder,
     state: &mut SsaLoweringState,
+    amc_nodes: &mut Vec<CompiledAmcNode>,
 ) -> Result<u16, ScriptDomainError> {
+    let event_time = event_times[event_idx];
     let mut block_pv = builder.emit_const(0.0)?;
     for stmt in stmts {
         match stmt {
             DslStmt::Assign { var, expr } => {
-                let val = lower_expr_to_ssa(expr, event_idx, num_assets, cfg, builder, state)?;
+                let val = lower_expr_to_ssa(
+                    expr,
+                    event_idx,
+                    event_times,
+                    num_assets,
+                    cfg,
+                    builder,
+                    state,
+                    amc_nodes,
+                )?;
                 state.vars[*var] = val;
             }
             DslStmt::Pay {
@@ -2596,7 +3167,16 @@ fn lower_block_to_ssa(
                 currency_index,
                 discount_time,
             } => {
-                let amt = lower_expr_to_ssa(amount, event_idx, num_assets, cfg, builder, state)?;
+                let amt = lower_expr_to_ssa(
+                    amount,
+                    event_idx,
+                    event_times,
+                    num_assets,
+                    cfg,
+                    builder,
+                    state,
+                    amc_nodes,
+                )?;
                 let disc_amt = emit_cashflow_discount_and_fx(
                     amt,
                     state,
@@ -2618,10 +3198,27 @@ fn lower_block_to_ssa(
                 redemption,
                 discount_time,
             } => {
-                let x = lower_expr_to_ssa(spot_expr, event_idx, num_assets, cfg, builder, state)?;
+                let x = lower_expr_to_ssa(
+                    spot_expr,
+                    event_idx,
+                    event_times,
+                    num_assets,
+                    cfg,
+                    builder,
+                    state,
+                    amc_nodes,
+                )?;
                 let w_ac = builder.emit_smooth_barrier(x, *barrier, *half_width)?;
-                let red =
-                    lower_expr_to_ssa(redemption, event_idx, num_assets, cfg, builder, state)?;
+                let red = lower_expr_to_ssa(
+                    redemption,
+                    event_idx,
+                    event_times,
+                    num_assets,
+                    cfg,
+                    builder,
+                    state,
+                    amc_nodes,
+                )?;
                 let red_df = emit_cashflow_discount_and_fx(
                     red,
                     state,
@@ -2641,23 +3238,127 @@ fn lower_block_to_ssa(
                 let survive = builder.emit_sub(one, w_ac)?;
                 state.alive = builder.emit_mul(state.alive, survive)?;
             }
+            DslStmt::Exercise {
+                payoff,
+                currency_index,
+                discount_time,
+                half_width,
+                basis,
+            } => {
+                if in_if_branch {
+                    return Err(ScriptDomainError::InvalidEvaluationInput(
+                        "DslStmt::Exercise cannot be nested inside DslStmt::If".into(),
+                    ));
+                }
+                let pv_before_reg = builder.emit_add(prior_total_pv, block_pv)?;
+                let alive_before_reg = state.alive;
+                let raw_payoff = lower_expr_to_ssa(
+                    payoff,
+                    event_idx,
+                    event_times,
+                    num_assets,
+                    cfg,
+                    builder,
+                    state,
+                    amc_nodes,
+                )?;
+                let h_reg = emit_cashflow_discount_and_fx(
+                    raw_payoff,
+                    state,
+                    event_idx,
+                    event_time,
+                    *currency_index,
+                    *discount_time,
+                    cfg,
+                    mc_layout,
+                    builder,
+                )?;
+                let mut basis_regs = Vec::with_capacity(basis.len().max(3));
+                if basis.is_empty() {
+                    let c1 = builder.emit_const(1.0)?;
+                    let s0 = builder.emit_asset(event_idx * num_assets)?;
+                    let s0_sq = builder.emit_mul(s0, s0)?;
+                    basis_regs.push(c1);
+                    basis_regs.push(s0);
+                    basis_regs.push(s0_sq);
+                } else {
+                    for b_expr in basis {
+                        basis_regs.push(lower_expr_to_ssa(
+                            b_expr,
+                            event_idx,
+                            event_times,
+                            num_assets,
+                            cfg,
+                            builder,
+                            state,
+                            amc_nodes,
+                        )?);
+                    }
+                }
+                let id = u16::try_from(amc_nodes.len()).map_err(|_| {
+                    ScriptDomainError::InvalidEvaluationInput(
+                        "too many AMC regression nodes in script".into(),
+                    )
+                })?;
+                let c_hat_reg = builder.emit_continuation(id)?;
+                let eff_hw = if *half_width > 0.0 {
+                    *half_width
+                } else {
+                    cfg.half_width
+                };
+                let diff_reg = builder.emit_sub(h_reg, c_hat_reg)?;
+                let w_reg = builder.emit_unique_smooth_barrier(diff_reg, 0.0, eff_hw)?;
+                amc_nodes.push(CompiledAmcNode {
+                    id,
+                    event_idx,
+                    dst_reg: c_hat_reg,
+                    basis_regs,
+                    target_kind: AmcTargetKind::ExerciseFuture {
+                        pv_before_reg,
+                        alive_before_reg,
+                        exercise_payoff_reg: h_reg,
+                        weight_reg: w_reg,
+                    },
+                    half_width: eff_hw,
+                });
+
+                let trig_pay = builder.emit_mul(w_reg, h_reg)?;
+                let weighted = builder.emit_mul(state.alive, trig_pay)?;
+                block_pv = state.add(builder, block_pv, weighted)?;
+
+                let one = builder.emit_const(1.0)?;
+                let survive = builder.emit_sub(one, w_reg)?;
+                state.alive = builder.emit_mul(state.alive, survive)?;
+            }
             DslStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                let SsaCondition { weight, margin } =
-                    lower_cond_to_ssa(cond, event_idx, num_assets, cfg, builder, state)?;
+                let SsaCondition { weight, margin } = lower_cond_to_ssa(
+                    cond,
+                    event_idx,
+                    event_times,
+                    num_assets,
+                    cfg,
+                    builder,
+                    state,
+                    amc_nodes,
+                )?;
+                let cur_total = builder.emit_add(prior_total_pv, block_pv)?;
                 let mut then_state = state.branch(builder, margin)?;
                 let pv_then = lower_block_to_ssa(
                     then_body,
                     event_idx,
-                    event_time,
+                    event_times,
+                    cur_total,
                     num_assets,
                     cfg,
                     mc_layout,
+                    true,
                     builder,
                     &mut then_state,
+                    amc_nodes,
                 )?;
 
                 let opposite = state.opposite_margin(builder, margin)?;
@@ -2665,12 +3366,15 @@ fn lower_block_to_ssa(
                 let pv_else = lower_block_to_ssa(
                     else_body,
                     event_idx,
-                    event_time,
+                    event_times,
+                    cur_total,
                     num_assets,
                     cfg,
                     mc_layout,
+                    true,
                     builder,
                     &mut else_state,
+                    amc_nodes,
                 )?;
 
                 for (i, var) in state.vars.iter_mut().enumerate() {
@@ -2693,19 +3397,40 @@ struct SsaCondition {
     margin: u16,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_cond_to_ssa(
     cond: &DslCond,
     event_idx: usize,
+    event_times: &[f64],
     num_assets: usize,
     cfg: &ScriptLoweringConfig,
     builder: &mut SsaBuilder,
     state: &SsaLoweringState,
+    amc_nodes: &mut Vec<CompiledAmcNode>,
 ) -> Result<SsaCondition, ScriptDomainError> {
     let hw = cfg.half_width;
     match cond {
         DslCond::Compare { lhs, op, rhs } => {
-            let l = lower_expr_to_ssa(lhs, event_idx, num_assets, cfg, builder, state)?;
-            let r = lower_expr_to_ssa(rhs, event_idx, num_assets, cfg, builder, state)?;
+            let l = lower_expr_to_ssa(
+                lhs,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            let r = lower_expr_to_ssa(
+                rhs,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
             let (x, threshold) = match op {
                 CmpOp::Gt | CmpOp::Ge => (l, r),
                 CmpOp::Lt | CmpOp::Le => (r, l),
@@ -2730,7 +3455,16 @@ fn lower_cond_to_ssa(
             })
         }
         DslCond::Not(inner) => {
-            let c = lower_cond_to_ssa(inner, event_idx, num_assets, cfg, builder, state)?;
+            let c = lower_cond_to_ssa(
+                inner,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
             let one = builder.emit_const(1.0)?;
             Ok(SsaCondition {
                 weight: builder.emit_sub(one, c.weight)?,
@@ -2738,8 +3472,26 @@ fn lower_cond_to_ssa(
             })
         }
         DslCond::And(a, b) | DslCond::Or(a, b) => {
-            let a = lower_cond_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
-            let b = lower_cond_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
+            let a = lower_cond_to_ssa(
+                a,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            let b = lower_cond_to_ssa(
+                b,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
             let conjunction = matches!(cond, DslCond::And(..));
             let margin = if conjunction {
                 builder.emit_min(a.margin, b.margin)?
@@ -2762,13 +3514,16 @@ fn lower_cond_to_ssa(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_expr_to_ssa(
     expr: &DslExpr,
     event_idx: usize,
+    event_times: &[f64],
     num_assets: usize,
     cfg: &ScriptLoweringConfig,
     builder: &mut SsaBuilder,
     state: &SsaLoweringState,
+    amc_nodes: &mut Vec<CompiledAmcNode>,
 ) -> Result<u16, ScriptDomainError> {
     match expr {
         DslExpr::Const(v) => Ok(builder.emit_const(*v)?),
@@ -2785,28 +3540,147 @@ fn lower_expr_to_ssa(
             if *time <= 0.0 {
                 Ok(builder.emit_const(*value)?)
             } else {
-                Ok(builder.emit_asset(event_idx * num_assets + *asset)?)
+                let hist_idx = resolve_hist_event_index(event_times, event_idx, *asset, *time)?;
+                Ok(builder.emit_asset(hist_idx * num_assets + *asset)?)
             }
         }
         DslExpr::Neg(x) => {
-            let rx = lower_expr_to_ssa(x, event_idx, num_assets, cfg, builder, state)?;
+            let rx = lower_expr_to_ssa(
+                x,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
             let zero = builder.emit_const(0.0)?;
             Ok(builder.emit_sub(zero, rx)?)
         }
+        DslExpr::Ln(x) => {
+            let rx = lower_expr_to_ssa(
+                x,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            let rx = state.operand(builder, rx, 1.0)?;
+            Ok(builder.emit_ln(rx)?)
+        }
+        DslExpr::Exp(x) => {
+            let rx = lower_expr_to_ssa(
+                x,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            let rx = state.operand(builder, rx, 0.0)?;
+            Ok(builder.emit_exp(rx)?)
+        }
+        DslExpr::Sqrt(x) => {
+            let rx = lower_expr_to_ssa(
+                x,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            let rx = state.operand(builder, rx, 1.0)?;
+            Ok(builder.emit_sqrt(rx)?)
+        }
+        DslExpr::Abs(x) => {
+            let rx = lower_expr_to_ssa(
+                x,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            Ok(builder.emit_abs(rx)?)
+        }
         DslExpr::Add(a, b) => {
-            let ra = lower_expr_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
-            let rb = lower_expr_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
+            let ra = lower_expr_to_ssa(
+                a,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            let rb = lower_expr_to_ssa(
+                b,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
             Ok(state.add(builder, ra, rb)?)
         }
         DslExpr::Sub(a, b) => {
-            let ra = lower_expr_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
-            let rb = lower_expr_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
+            let ra = lower_expr_to_ssa(
+                a,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            let rb = lower_expr_to_ssa(
+                b,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
             let ra = state.sum_operand(builder, ra, rb)?;
             Ok(builder.emit_sub(ra, rb)?)
         }
         DslExpr::Mul(a, b) => {
-            let ra = lower_expr_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
-            let rb = lower_expr_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
+            let ra = lower_expr_to_ssa(
+                a,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            let rb = lower_expr_to_ssa(
+                b,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
             let ra = if [ra, rb]
                 .into_iter()
                 .any(|r| builder.const_of(r).is_some_and(|v| v.abs() <= 1.0))
@@ -2818,19 +3692,73 @@ fn lower_expr_to_ssa(
             Ok(builder.emit_mul(ra, rb)?)
         }
         DslExpr::Div(a, b) => {
-            let ra = lower_expr_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
-            let rb = lower_expr_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
+            let ra = lower_expr_to_ssa(
+                a,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            let rb = lower_expr_to_ssa(
+                b,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
             let rb = state.operand(builder, rb, 1.0)?;
             Ok(builder.emit_div(ra, rb)?)
         }
         DslExpr::Min(a, b) => {
-            let ra = lower_expr_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
-            let rb = lower_expr_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
+            let ra = lower_expr_to_ssa(
+                a,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            let rb = lower_expr_to_ssa(
+                b,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
             Ok(builder.emit_min(ra, rb)?)
         }
         DslExpr::Max(a, b) => {
-            let ra = lower_expr_to_ssa(a, event_idx, num_assets, cfg, builder, state)?;
-            let rb = lower_expr_to_ssa(b, event_idx, num_assets, cfg, builder, state)?;
+            let ra = lower_expr_to_ssa(
+                a,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            let rb = lower_expr_to_ssa(
+                b,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
             Ok(builder.emit_max(ra, rb)?)
         }
         DslExpr::SmoothStep {
@@ -2838,8 +3766,26 @@ fn lower_expr_to_ssa(
             threshold,
             half_width,
         } => {
-            let rx = lower_expr_to_ssa(x, event_idx, num_assets, cfg, builder, state)?;
-            let rt = lower_expr_to_ssa(threshold, event_idx, num_assets, cfg, builder, state)?;
+            let rx = lower_expr_to_ssa(
+                x,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            let rt = lower_expr_to_ssa(
+                threshold,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
             Ok(builder.emit_smooth_step(rx, rt, *half_width)?)
         }
         DslExpr::Barrier {
@@ -2847,8 +3793,57 @@ fn lower_expr_to_ssa(
             threshold,
             half_width,
         } => {
-            let rx = lower_expr_to_ssa(x, event_idx, num_assets, cfg, builder, state)?;
+            let rx = lower_expr_to_ssa(
+                x,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
             Ok(builder.emit_smooth_barrier(rx, *threshold, *half_width)?)
+        }
+        DslExpr::CondExp { expr, basis } => {
+            let target_reg = lower_expr_to_ssa(
+                expr,
+                event_idx,
+                event_times,
+                num_assets,
+                cfg,
+                builder,
+                state,
+                amc_nodes,
+            )?;
+            let mut basis_regs = Vec::with_capacity(basis.len());
+            for b_expr in basis {
+                basis_regs.push(lower_expr_to_ssa(
+                    b_expr,
+                    event_idx,
+                    event_times,
+                    num_assets,
+                    cfg,
+                    builder,
+                    state,
+                    amc_nodes,
+                )?);
+            }
+            let id = u16::try_from(amc_nodes.len()).map_err(|_| {
+                ScriptDomainError::InvalidEvaluationInput(
+                    "too many AMC regression nodes in script".into(),
+                )
+            })?;
+            let dst = builder.emit_continuation(id)?;
+            amc_nodes.push(CompiledAmcNode {
+                id,
+                event_idx,
+                dst_reg: dst,
+                basis_regs,
+                target_kind: AmcTargetKind::DirectReg(target_reg),
+                half_width: 0.0,
+            });
+            Ok(dst)
         }
     }
 }
@@ -2873,6 +3868,7 @@ fn validate_program_structure(
         }
     }
     let mut prev_time: Option<f64> = None;
+    let event_times: Vec<f64> = prog.events.iter().map(|e| e.time).collect();
     for (event_idx, ev) in prog.events.iter().enumerate() {
         if !ev.time.is_finite() || ev.time < 0.0 {
             return Err(ScriptDomainError::InvalidEvaluationInput(format!(
@@ -2890,7 +3886,14 @@ fn validate_program_structure(
         }
         prev_time = Some(ev.time);
         for st in &ev.statements {
-            validate_stmt_structure(st, event_idx, num_vars, historical, single_currency_only)?;
+            validate_stmt_structure(
+                st,
+                event_idx,
+                &event_times,
+                num_vars,
+                historical,
+                single_currency_only,
+            )?;
         }
     }
     Ok(())
@@ -2899,6 +3902,7 @@ fn validate_program_structure(
 fn validate_stmt_structure(
     st: &DslStmt,
     event_idx: usize,
+    event_times: &[f64],
     num_vars: usize,
     historical: &HistoricalFixings,
     single_currency_only: bool,
@@ -2911,7 +3915,7 @@ fn validate_stmt_structure(
                     num_vars,
                 });
             }
-            validate_expr_structure(expr, event_idx, num_vars, historical)
+            validate_expr_structure(expr, event_idx, event_times, num_vars, historical)
         }
         DslStmt::Pay {
             amount,
@@ -2928,7 +3932,7 @@ fn validate_stmt_structure(
                     "pay discount_time must be finite and non-negative".into(),
                 ));
             }
-            validate_expr_structure(amount, event_idx, num_vars, historical)
+            validate_expr_structure(amount, event_idx, event_times, num_vars, historical)
         }
         DslStmt::Autocall {
             spot_expr,
@@ -2948,17 +3952,51 @@ fn validate_stmt_structure(
                         .into(),
                 ));
             }
-            validate_expr_structure(spot_expr, event_idx, num_vars, historical)?;
-            validate_expr_structure(redemption, event_idx, num_vars, historical)
+            validate_expr_structure(spot_expr, event_idx, event_times, num_vars, historical)?;
+            validate_expr_structure(redemption, event_idx, event_times, num_vars, historical)
+        }
+        DslStmt::Exercise {
+            payoff,
+            currency_index,
+            discount_time,
+            half_width,
+            basis,
+        } => {
+            if single_currency_only && *currency_index != 0 {
+                return Err(ScriptDomainError::MultiCurrencyUnsupportedInSsa {
+                    currency_index: *currency_index,
+                });
+            }
+            if !discount_time.is_finite()
+                || *discount_time < 0.0
+                || !half_width.is_finite()
+                || *half_width < 0.0
+            {
+                return Err(ScriptDomainError::InvalidEvaluationInput(
+                    "exercise discount_time and half_width must be finite and non-negative".into(),
+                ));
+            }
+            validate_expr_structure(payoff, event_idx, event_times, num_vars, historical)?;
+            for b in basis {
+                validate_expr_structure(b, event_idx, event_times, num_vars, historical)?;
+            }
+            Ok(())
         }
         DslStmt::If {
             cond,
             then_body,
             else_body,
         } => {
-            validate_cond_structure(cond, event_idx, num_vars, historical)?;
+            validate_cond_structure(cond, event_idx, event_times, num_vars, historical)?;
             for s in then_body.iter().chain(else_body.iter()) {
-                validate_stmt_structure(s, event_idx, num_vars, historical, single_currency_only)?;
+                validate_stmt_structure(
+                    s,
+                    event_idx,
+                    event_times,
+                    num_vars,
+                    historical,
+                    single_currency_only,
+                )?;
             }
             Ok(())
         }
@@ -2968,25 +4006,27 @@ fn validate_stmt_structure(
 fn validate_cond_structure(
     cond: &DslCond,
     event_idx: usize,
+    event_times: &[f64],
     num_vars: usize,
     historical: &HistoricalFixings,
 ) -> Result<(), ScriptDomainError> {
     match cond {
         DslCond::Compare { lhs, rhs, .. } => {
-            validate_expr_structure(lhs, event_idx, num_vars, historical)?;
-            validate_expr_structure(rhs, event_idx, num_vars, historical)
+            validate_expr_structure(lhs, event_idx, event_times, num_vars, historical)?;
+            validate_expr_structure(rhs, event_idx, event_times, num_vars, historical)
         }
         DslCond::And(a, b) | DslCond::Or(a, b) => {
-            validate_cond_structure(a, event_idx, num_vars, historical)?;
-            validate_cond_structure(b, event_idx, num_vars, historical)
+            validate_cond_structure(a, event_idx, event_times, num_vars, historical)?;
+            validate_cond_structure(b, event_idx, event_times, num_vars, historical)
         }
-        DslCond::Not(c) => validate_cond_structure(c, event_idx, num_vars, historical),
+        DslCond::Not(c) => validate_cond_structure(c, event_idx, event_times, num_vars, historical),
     }
 }
 
 fn validate_expr_structure(
     expr: &DslExpr,
     event_idx: usize,
+    event_times: &[f64],
     num_vars: usize,
     historical: &HistoricalFixings,
 ) -> Result<(), ScriptDomainError> {
@@ -3021,23 +4061,28 @@ fn validate_expr_structure(
             }
             Ok(())
         }
-        DslExpr::Hist { time, value, .. } => {
+        DslExpr::Hist { asset, time, value } => {
             if !time.is_finite() || !value.is_finite() {
                 return Err(ScriptDomainError::InvalidEvaluationInput(
                     "non-finite historical fixing parameter".into(),
                 ));
             }
+            if *time > 0.0 {
+                let _ = resolve_hist_event_index(event_times, event_idx, *asset, *time)?;
+            }
             Ok(())
         }
-        DslExpr::Neg(x) => validate_expr_structure(x, event_idx, num_vars, historical),
+        DslExpr::Neg(x) | DslExpr::Ln(x) | DslExpr::Exp(x) | DslExpr::Sqrt(x) | DslExpr::Abs(x) => {
+            validate_expr_structure(x, event_idx, event_times, num_vars, historical)
+        }
         DslExpr::Add(a, b)
         | DslExpr::Sub(a, b)
         | DslExpr::Mul(a, b)
         | DslExpr::Div(a, b)
         | DslExpr::Min(a, b)
         | DslExpr::Max(a, b) => {
-            validate_expr_structure(a, event_idx, num_vars, historical)?;
-            validate_expr_structure(b, event_idx, num_vars, historical)
+            validate_expr_structure(a, event_idx, event_times, num_vars, historical)?;
+            validate_expr_structure(b, event_idx, event_times, num_vars, historical)
         }
         DslExpr::SmoothStep {
             x,
@@ -3047,8 +4092,8 @@ fn validate_expr_structure(
             if !half_width.is_finite() || *half_width < 0.0 {
                 return Err(ScriptDomainError::InvalidHalfWidth(*half_width));
             }
-            validate_expr_structure(x, event_idx, num_vars, historical)?;
-            validate_expr_structure(threshold, event_idx, num_vars, historical)
+            validate_expr_structure(x, event_idx, event_times, num_vars, historical)?;
+            validate_expr_structure(threshold, event_idx, event_times, num_vars, historical)
         }
         DslExpr::Barrier {
             x,
@@ -3063,7 +4108,19 @@ fn validate_expr_structure(
             if !half_width.is_finite() || *half_width < 0.0 {
                 return Err(ScriptDomainError::InvalidHalfWidth(*half_width));
             }
-            validate_expr_structure(x, event_idx, num_vars, historical)
+            validate_expr_structure(x, event_idx, event_times, num_vars, historical)
+        }
+        DslExpr::CondExp { expr, basis } => {
+            if basis.is_empty() {
+                return Err(ScriptDomainError::InvalidEvaluationInput(
+                    "CondExp E(expr | basis...) requires at least one basis expression".into(),
+                ));
+            }
+            validate_expr_structure(expr, event_idx, event_times, num_vars, historical)?;
+            for b in basis {
+                validate_expr_structure(b, event_idx, event_times, num_vars, historical)?;
+            }
+            Ok(())
         }
     }
 }
@@ -3136,18 +4193,18 @@ struct GenericEvalState<T> {
 }
 
 /// Evaluate a fuzzy-compiled multi-currency DSL script over any AD scalar `<T: Real>`
-/// (`f64`, `Dual<N>`, `Dual2<N>`, `TapeVar<f64>`).
-///
-/// - `path_spots`: event-major slice `path_spots[event_idx * num_assets + asset_idx]`.
-/// - `discount_rates`: per-currency continuous discount rates (or `&[]` for zero rates).
-/// - `fx_spots`: domestic value per unit of currency `c` (`fx_spots[0]` is domestic scale,
-///   typically `1.0`; `&[]` is accepted when `num_currencies == 1`).
-pub fn evaluate_compiled_dsl_path<T: Real>(
+/// (`f64`, `Dual<N>`, `Dual2<N>`, `TapeVar<f64>`), using a caller-supplied discount-factor
+/// oracle `df_fn(currency_index, discount_time)`.
+pub fn evaluate_compiled_dsl_path_with_df<T, F>(
     compiled: &CompiledDslProgram,
     path_spots: &[T],
-    discount_rates: &[T],
     fx_spots: &[T],
-) -> Result<DslPathEvalResult<T>, ScriptDomainError> {
+    df_fn: F,
+) -> Result<DslPathEvalResult<T>, ScriptDomainError>
+where
+    T: Real,
+    F: Fn(usize, f64) -> Result<T, ScriptDomainError>,
+{
     ql_ad::TapeScope::rollback_on_err(|| {
         let num_events = compiled.program.events.len();
         let num_assets = compiled.num_assets;
@@ -3168,24 +4225,6 @@ pub fn evaluate_compiled_dsl_path<T: Real>(
             return Err(ScriptDomainError::InvalidEvaluationInput(
                 "non-finite path_spots input".into(),
             ));
-        }
-
-        if !discount_rates.is_empty() {
-            if discount_rates.len() < num_ccy {
-                return Err(ScriptDomainError::InvalidEvaluationInput(format!(
-                    "discount_rates has {} entries, requires at least {}",
-                    discount_rates.len(),
-                    num_ccy
-                )));
-            }
-            if discount_rates[..num_ccy]
-                .iter()
-                .any(|r| !r.all_lanes_finite())
-            {
-                return Err(ScriptDomainError::InvalidEvaluationInput(
-                    "non-finite discount_rates input".into(),
-                ));
-            }
         }
 
         if fx_spots.is_empty() {
@@ -3229,7 +4268,7 @@ pub fn evaluate_compiled_dsl_path<T: Real>(
                 event_idx,
                 compiled,
                 path_spots,
-                discount_rates,
+                &df_fn,
                 &mut state,
             )?;
             for (dst, add) in per_currency_pv.iter_mut().zip(block_pv) {
@@ -3264,6 +4303,44 @@ pub fn evaluate_compiled_dsl_path<T: Real>(
     })
 }
 
+/// Evaluate a fuzzy-compiled multi-currency DSL script over any AD scalar `<T: Real>`
+/// (`f64`, `Dual<N>`, `Dual2<N>`, `TapeVar<f64>`).
+///
+/// - `path_spots`: event-major slice `path_spots[event_idx * num_assets + asset_idx]`.
+/// - `discount_rates`: per-currency continuous discount rates (or `&[]` for zero rates).
+/// - `fx_spots`: domestic value per unit of currency `c` (`fx_spots[0]` is domestic scale,
+///   typically `1.0`; `&[]` is accepted when `num_currencies == 1`).
+pub fn evaluate_compiled_dsl_path<T: Real>(
+    compiled: &CompiledDslProgram,
+    path_spots: &[T],
+    discount_rates: &[T],
+    fx_spots: &[T],
+) -> Result<DslPathEvalResult<T>, ScriptDomainError> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let num_ccy = checked_slots::<T>(compiled.num_currencies)?;
+        if !discount_rates.is_empty() {
+            if discount_rates.len() < num_ccy {
+                return Err(ScriptDomainError::InvalidEvaluationInput(format!(
+                    "discount_rates has {} entries, requires at least {}",
+                    discount_rates.len(),
+                    num_ccy
+                )));
+            }
+            if discount_rates[..num_ccy]
+                .iter()
+                .any(|r| !r.all_lanes_finite())
+            {
+                return Err(ScriptDomainError::InvalidEvaluationInput(
+                    "non-finite discount_rates input".into(),
+                ));
+            }
+        }
+        evaluate_compiled_dsl_path_with_df(compiled, path_spots, fx_spots, |ccy, dt| {
+            Ok(discount_factor_for_ccy(discount_rates, ccy, dt))
+        })
+    })
+}
+
 /// Convenience generic `<T: Real>` evaluator that compiles and evaluates a
 /// [`ScriptDslProgram`] in one step with full active-tape rollback protection.
 pub fn evaluate_dsl_generic<T: Real>(
@@ -3281,14 +4358,18 @@ pub fn evaluate_dsl_generic<T: Real>(
     })
 }
 
-fn eval_generic_block<T: Real>(
+fn eval_generic_block<T, F>(
     stmts: &[DslStmt],
     event_idx: usize,
     compiled: &CompiledDslProgram,
     path_spots: &[T],
-    discount_rates: &[T],
+    df_fn: &F,
     state: &mut GenericEvalState<T>,
-) -> Result<Vec<T>, ScriptDomainError> {
+) -> Result<Vec<T>, ScriptDomainError>
+where
+    T: Real,
+    F: Fn(usize, f64) -> Result<T, ScriptDomainError>,
+{
     let num_ccy = compiled.num_currencies;
     let mut block_pv = vec![T::zero(); num_ccy];
 
@@ -3316,7 +4397,7 @@ fn eval_generic_block<T: Real>(
                     ));
                 }
                 let amt = eval_generic_expr(amount, event_idx, compiled, path_spots, &state.vars)?;
-                let df = discount_factor_for_ccy(discount_rates, *currency_index, *discount_time);
+                let df = df_fn(*currency_index, *discount_time)?;
                 let contrib = state.alive * amt * df;
                 if !contrib.all_lanes_finite() {
                     return Err(ScriptDomainError::InvalidEvaluationInput(
@@ -3336,7 +4417,7 @@ fn eval_generic_block<T: Real>(
                 let w_ac = smooth_step_c2_real(x, T::from_f64(*barrier), *half_width, false);
                 let red =
                     eval_generic_expr(redemption, event_idx, compiled, path_spots, &state.vars)?;
-                let df = discount_factor_for_ccy(discount_rates, 0, *discount_time);
+                let df = df_fn(0, *discount_time)?;
                 let contrib = state.alive * w_ac * red * df;
                 if !contrib.all_lanes_finite() {
                     return Err(ScriptDomainError::InvalidEvaluationInput(
@@ -3345,6 +4426,12 @@ fn eval_generic_block<T: Real>(
                 }
                 block_pv[0] += contrib;
                 state.alive *= T::one() - w_ac;
+            }
+            DslStmt::Exercise { .. } => {
+                return Err(ScriptDomainError::InvalidEvaluationInput(
+                    "DslStmt::Exercise requires batch LSMC evaluation via CompiledMultiAssetScript::eval_amc_cg_aad"
+                        .into(),
+                ));
             }
             DslStmt::If {
                 cond,
@@ -3356,12 +4443,7 @@ fn eval_generic_block<T: Real>(
                 match truth {
                     FuzzyTruth::One => {
                         let pv_then = eval_generic_block(
-                            then_body,
-                            event_idx,
-                            compiled,
-                            path_spots,
-                            discount_rates,
-                            state,
+                            then_body, event_idx, compiled, path_spots, df_fn, state,
                         )?;
                         for (dst, add) in block_pv.iter_mut().zip(pv_then) {
                             *dst += add;
@@ -3369,12 +4451,7 @@ fn eval_generic_block<T: Real>(
                     }
                     FuzzyTruth::Zero => {
                         let pv_else = eval_generic_block(
-                            else_body,
-                            event_idx,
-                            compiled,
-                            path_spots,
-                            discount_rates,
-                            state,
+                            else_body, event_idx, compiled, path_spots, df_fn, state,
                         )?;
                         for (dst, add) in block_pv.iter_mut().zip(pv_else) {
                             *dst += add;
@@ -3387,7 +4464,7 @@ fn eval_generic_block<T: Real>(
                             event_idx,
                             compiled,
                             path_spots,
-                            discount_rates,
+                            df_fn,
                             &mut then_state,
                         )?;
 
@@ -3397,7 +4474,7 @@ fn eval_generic_block<T: Real>(
                             event_idx,
                             compiled,
                             path_spots,
-                            discount_rates,
+                            df_fn,
                             &mut else_state,
                         )?;
 
@@ -3432,14 +4509,14 @@ fn block_modifies_var(stmts: &[DslStmt], target_var: usize) -> bool {
             else_body,
             ..
         } => block_modifies_var(then_body, target_var) || block_modifies_var(else_body, target_var),
-        DslStmt::Pay { .. } | DslStmt::Autocall { .. } => false,
+        DslStmt::Pay { .. } | DslStmt::Autocall { .. } | DslStmt::Exercise { .. } => false,
     })
 }
 
 #[inline]
 fn block_has_autocall(stmts: &[DslStmt]) -> bool {
     stmts.iter().any(|st| match st {
-        DslStmt::Autocall { .. } => true,
+        DslStmt::Autocall { .. } | DslStmt::Exercise { .. } => true,
         DslStmt::If {
             then_body,
             else_body,
@@ -3573,10 +4650,39 @@ fn eval_generic_expr<T: Real>(
             if *time <= 0.0 {
                 T::from_f64(*value)
             } else {
-                spot(event_idx, *asset)?
+                let event_times: Vec<f64> =
+                    compiled.program.events.iter().map(|e| e.time).collect();
+                let hist_idx = resolve_hist_event_index(&event_times, event_idx, *asset, *time)?;
+                spot(hist_idx, *asset)?
             }
         }
         DslExpr::Neg(x) => -eval_generic_expr(x, event_idx, compiled, path_spots, vars)?,
+        DslExpr::Ln(x) => {
+            let vx = eval_generic_expr(x, event_idx, compiled, path_spots, vars)?;
+            if vx.val() <= 0.0 {
+                return Err(ScriptDomainError::InvalidEvaluationInput(
+                    "ln of non-positive value during path evaluation".into(),
+                ));
+            }
+            vx.ln()
+        }
+        DslExpr::Exp(x) => eval_generic_expr(x, event_idx, compiled, path_spots, vars)?.exp(),
+        DslExpr::Sqrt(x) => {
+            let vx = eval_generic_expr(x, event_idx, compiled, path_spots, vars)?;
+            if vx.val() < 0.0 {
+                return Err(ScriptDomainError::InvalidEvaluationInput(
+                    "sqrt of negative value during path evaluation".into(),
+                ));
+            }
+            vx.sqrt()
+        }
+        DslExpr::Abs(x) => eval_generic_expr(x, event_idx, compiled, path_spots, vars)?.abs(),
+        DslExpr::CondExp { .. } => {
+            return Err(ScriptDomainError::InvalidEvaluationInput(
+                "DslExpr::CondExp requires batch LSMC evaluation via CompiledMultiAssetScript::eval_amc_cg_aad"
+                    .into(),
+            ));
+        }
         DslExpr::Add(a, b) => {
             eval_generic_expr(a, event_idx, compiled, path_spots, vars)?
                 + eval_generic_expr(b, event_idx, compiled, path_spots, vars)?

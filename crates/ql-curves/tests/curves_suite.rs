@@ -1180,3 +1180,120 @@ fn brigo_mercurio_rebonato_hagan_convexity_uses_period_accrual_tau_and_ad() {
         }
     }
 }
+
+#[test]
+fn monotone_convex_try_with_options_and_singular_ad_and_ang_piazzesi_finite_lanes() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    let ref_date = Date::from_ymd(2025, 1, 2).unwrap();
+
+    // 1. Checked MonotoneConvexZeroCurve::try_with_options parity & validation + tape rollback.
+    let ok_curve = MonotoneConvexZeroCurve::try_with_options(
+        ref_date,
+        vec![1.0, 2.0, 5.0],
+        vec![0.03, 0.035, 0.04],
+        true,
+        true,
+    )
+    .unwrap();
+    let legacy = MonotoneConvexZeroCurve::with_options(
+        ref_date,
+        vec![1.0, 2.0, 5.0],
+        vec![0.03, 0.035, 0.04],
+        true,
+        true,
+    );
+    assert_eq!(ok_curve, legacy);
+
+    assert_eq!(
+        MonotoneConvexZeroCurve::try_with_options(ref_date, vec![], Vec::<f64>::new(), true, false),
+        Err(CurveError::Empty)
+    );
+    assert_eq!(
+        MonotoneConvexZeroCurve::try_with_options(
+            ref_date,
+            vec![1.0, 1.0],
+            vec![0.03, 0.04],
+            true,
+            false
+        ),
+        Err(CurveError::NonIncreasingTimes)
+    );
+    assert_eq!(
+        MonotoneConvexZeroCurve::try_with_options(
+            ref_date,
+            vec![1.0],
+            vec![Dual::<1> {
+                val: 0.03,
+                d: [f64::NAN],
+            }],
+            true,
+            false
+        ),
+        Err(CurveError::NonFiniteValue)
+    );
+
+    let guard = TapeScope::guard();
+    let r_bad = TapeScope::with_active(|t| t.input(f64::NAN));
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        MonotoneConvexZeroCurve::try_with_options(
+            ref_date,
+            vec![1.0, 2.0],
+            vec![TapeVar::from_f64(0.03), r_bad],
+            true,
+            false,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
+
+    // 2. Hagan-West bootstrap whose final Jacobian is non-invertible (non-finite entries -> j_inv
+    // is None) must return an explicit singular Jacobian error when AD derivative lanes are active
+    // instead of silently dropping AD derivatives to zero, and must roll back any active tape.
+    let singular_spec = HaganWestMonotoneConvexBootstrapSpec {
+        reference_date: ref_date,
+        pillar_times: vec![1.0, 2.0, 3.0],
+        par_swap_quotes: vec![
+            Dual::<1>::variable(0.0, 0),
+            Dual::from_value(0.0),
+            Dual::from_value(1e308),
+        ],
+        payment_frequency_per_year: 1,
+        enforce_positivity: true,
+        ameliorate_slopes: false,
+        query_time: 1.5,
+    };
+    let err = try_bootstrap_hagan_west_monotone_convex_curve(&singular_spec).unwrap_err();
+    assert!(err.contains("singular"), "unexpected error: {err}");
+
+    let guard = TapeScope::guard();
+    let q0_tv = TapeScope::with_active(|t| t.input(0.0));
+    let before = TapeScope::with_active(|t| t.len());
+    let singular_tv = HaganWestMonotoneConvexBootstrapSpec {
+        reference_date: ref_date,
+        pillar_times: vec![1.0, 2.0, 3.0],
+        par_swap_quotes: vec![q0_tv, TapeVar::from_f64(0.0), TapeVar::from_f64(1e308)],
+        payment_frequency_per_year: 1,
+        enforce_positivity: true,
+        ameliorate_slopes: false,
+        query_time: 1.5,
+    };
+    assert!(try_bootstrap_hagan_west_monotone_convex_curve(&singular_tv).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
+
+    // 3. AngPiazzesiMacroAffineYieldSpec::validate checks all AD derivative lanes.
+    let ap_nan_lane = AngPiazzesiMacroAffineYieldSpec {
+        short_rate: Dual::<1> {
+            val: 0.03,
+            d: [f64::NAN],
+        },
+        inflation: Dual::from_value(0.02),
+        output_gap: Dual::from_value(0.01),
+        risk_aversion: Dual::from_value(2.0),
+        maturity: Dual::from_value(5.0),
+        liquidity_premium: Dual::from_value(0.005),
+    };
+    assert!(ap_nan_lane.validate().is_err());
+}

@@ -4,7 +4,7 @@ use super::{
     DatedEtlSurface, DatedSyntheticTranche, EtlPillar, TrancheError, TrancheGrid, TrancheHistory,
     TrancheLossLaw,
 };
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::{SwapValuationDates, YieldTermStructure};
 use ql_time::{Date, DayCounter};
 use thiserror::Error;
@@ -259,192 +259,194 @@ impl<T: Real> DatedTrancheMarket<T> {
         grid: TrancheGrid<'_>,
         settings: TrancheCalibrationSettings,
     ) -> Result<TrancheMarketFit<T>, TrancheMarketError> {
-        use TrancheMarketError as E;
-        if !settings.upfront_tolerance.is_finite()
-            || settings.upfront_tolerance < 0.
-            || !(self.max_loss > 0. && self.max_loss <= 1.)
-        {
-            return Err(E::Input(TrancheError::Domain));
-        }
-        if !dates.valid(self.reference_date, discount.reference_date()) {
-            return Err(E::Input(TrancheError::Date));
-        }
-        let first = self.pillars.first().ok_or(E::Input(TrancheError::Shape))?;
-        let n = first.tranches.len();
-        if n == 0 || self.pillars.iter().any(|p| p.tranches.len() != n) {
-            return Err(E::Input(TrancheError::Shape));
-        }
-        let strikes: Vec<_> = std::iter::once(0.)
-            .chain(first.tranches.iter().map(|t| t.terms().detachment.val()))
-            .collect();
-        if strikes[n] != self.max_loss {
-            return Err(E::Input(TrancheError::Shape));
-        }
-        for (h, p) in self.pillars.iter().enumerate() {
-            for (j, t) in p.tranches.iter().enumerate() {
-                let x = t.terms();
-                if x.attachment.val() != strikes[j]
-                    || x.detachment.val() != strikes[j + 1]
-                    || x.attachment.has_nonzero_derivative_lanes()
-                    || x.detachment.has_nonzero_derivative_lanes()
-                    || x.protection_start < self.reference_date
-                    || x.protection_end != p.date
-                    || t.periods()[0].accrual_start < self.reference_date
-                    || t.periods().last().unwrap().accrual_end != p.date
-                    || !dates.entitled(x.upfront_date)
-                {
-                    return Err(E::InvalidQuote {
-                        pillar: h,
-                        layer: j,
-                    });
+        TapeScope::rollback_on_err(|| {
+            use TrancheMarketError as E;
+            if !settings.upfront_tolerance.is_finite()
+                || settings.upfront_tolerance < 0.
+                || !(self.max_loss > 0. && self.max_loss <= 1.)
+            {
+                return Err(E::Input(TrancheError::Domain));
+            }
+            if !dates.valid(self.reference_date, discount.reference_date()) {
+                return Err(E::Input(TrancheError::Date));
+            }
+            let first = self.pillars.first().ok_or(E::Input(TrancheError::Shape))?;
+            let n = first.tranches.len();
+            if n == 0 || self.pillars.iter().any(|p| p.tranches.len() != n) {
+                return Err(E::Input(TrancheError::Shape));
+            }
+            let strikes: Vec<_> = std::iter::once(0.)
+                .chain(first.tranches.iter().map(|t| t.terms().detachment.val()))
+                .collect();
+            if strikes[n] != self.max_loss {
+                return Err(E::Input(TrancheError::Shape));
+            }
+            for (h, p) in self.pillars.iter().enumerate() {
+                for (j, t) in p.tranches.iter().enumerate() {
+                    let x = t.terms();
+                    if x.attachment.val() != strikes[j]
+                        || x.detachment.val() != strikes[j + 1]
+                        || x.attachment.has_nonzero_derivative_lanes()
+                        || x.detachment.has_nonzero_derivative_lanes()
+                        || x.protection_start < self.reference_date
+                        || x.protection_end != p.date
+                        || t.periods()[0].accrual_start < self.reference_date
+                        || t.periods().last().unwrap().accrual_end != p.date
+                        || !dates.entitled(x.upfront_date)
+                    {
+                        return Err(E::InvalidQuote {
+                            pillar: h,
+                            layer: j,
+                        });
+                    }
                 }
             }
-        }
-        let anchors = self
-            .pillars
-            .iter()
-            .map(|p| EtlPillar {
-                date: p.date,
-                index_loss: p.index_loss,
-                detachments: vec![],
-                base_losses: vec![],
-            })
-            .collect();
-        let clock = DatedEtlSurface::new(
-            self.reference_date,
-            self.max_loss,
-            anchors,
-            &self.index_clock,
-        )
-        .map_err(E::Input)?;
-        let history =
-            TrancheHistory::new(self.reference_date, T::one(), vec![]).map_err(E::Input)?;
-        let mut trade_prices = 0;
-        let mut fair = |h: usize, j: usize, law: &dyn TrancheLossLaw<T>| {
-            if trade_prices == settings.max_trade_prices {
-                return Err(E::Budget);
-            }
-            trade_prices += 1;
-            self.pillars[h].tranches[j]
-                .price(&history, law, discount, discount_clock, dates, grid)
-                .map_err(|source| E::Trade {
-                    pillar: h,
-                    layer: j,
-                    source,
-                })?
-                .fair_upfront_fraction
-                .ok_or(E::InvalidQuote {
-                    pillar: h,
-                    layer: j,
-                })
-        };
-
-        let mut fitted: Vec<Vec<T>> = Vec::with_capacity(self.pillars.len());
-        let mut pillars = Vec::with_capacity(self.pillars.len());
-        let mut previous_mean = T::zero();
-        for (h, p) in self.pillars.iter().enumerate() {
-            let flat = previous_mean.val() == p.index_loss.val();
-            if flat && (p.index_loss - previous_mean).has_nonzero_derivative_lanes() {
-                return Err(E::Input(TrancheError::UndefinedRisk));
-            }
-            let full = p.index_loss.val() == self.max_loss;
-            if full && p.index_loss.has_nonzero_derivative_lanes() {
-                return Err(E::Input(TrancheError::UndefinedRisk));
-            }
-            let prior = fitted.last().cloned().unwrap_or_else(|| vec![T::zero(); n]);
-            let mut levels = Vec::with_capacity(n);
-            let mut missing = false;
-            for (j, t) in p.tranches.iter().enumerate() {
-                let (a, d) = (strikes[j], strikes[j + 1]);
-                let low = prior[j];
-                let high = T::from_f64(d - a);
-                levels.push(if full {
-                    Some(high)
-                } else if flat || low.val() == high.val() {
-                    Some(low)
-                } else if j + 1 == n && !missing {
-                    None
-                } else {
-                    let trial = |current| LayerTrial {
-                        clock: &clock,
-                        previous: &fitted,
-                        current,
-                        band: j,
-                        strikes: (a, d),
-                    };
-                    let u0 = fair(h, j, &trial(low))?;
-                    let u1 = fair(h, j, &trial(high))?;
-                    let target = t.terms().upfront_fraction;
-                    let den = u1 - u0;
-                    if den.val() == 0. {
-                        if (target - u0).val().abs() > settings.upfront_tolerance {
-                            return Err(E::Unattainable {
-                                pillar: h,
-                                layer: j,
-                            });
-                        }
-                        // Pivot to the normally redundant senior equation.
-                        missing = true;
-                        None
-                    } else {
-                        let x = if (target - u0).val().abs() <= (target - u1).val().abs() {
-                            (high - low).mul_add((target - u0) / den, low)
-                        } else {
-                            (high - low).mul_add((target - u1) / den, high)
-                        };
-                        Some(bounded(x, low, high, high.val(), h, j)?)
-                    }
-                });
-            }
-            let layers = complete(levels, &prior, &strikes, p.index_loss, h)?;
-            let mut base = T::zero();
-            let bases = layers[..n - 1]
+            let anchors = self
+                .pillars
                 .iter()
-                .map(|&v| {
-                    base += v;
-                    base
+                .map(|p| EtlPillar {
+                    date: p.date,
+                    index_loss: p.index_loss,
+                    detachments: vec![],
+                    base_losses: vec![],
                 })
                 .collect();
-            pillars.push(EtlPillar {
-                date: p.date,
-                index_loss: p.index_loss,
-                detachments: strikes[1..n].to_vec(),
-                base_losses: bases,
-            });
-            fitted.push(layers);
-            previous_mean = p.index_loss;
-        }
-        let surface = DatedEtlSurface::new(
-            self.reference_date,
-            self.max_loss,
-            pillars,
-            &self.index_clock,
-        )
-        .map_err(E::Surface)?;
-        let mut upfront_residuals = Vec::with_capacity(fitted.len());
-        for (h, p) in self.pillars.iter().enumerate() {
-            let mut residuals = Vec::with_capacity(n);
-            for (j, t) in p.tranches.iter().enumerate() {
-                let m = t.terms();
-                fitted[h][j] = surface
-                    .expected_layer_loss(p.date, m.attachment, m.detachment)
-                    .map_err(E::Surface)?;
-                let error = fair(h, j, &surface)? - m.upfront_fraction;
-                if !error.all_lanes_finite() || error.val().abs() > settings.upfront_tolerance {
-                    return Err(E::Repricing {
+            let clock = DatedEtlSurface::new(
+                self.reference_date,
+                self.max_loss,
+                anchors,
+                &self.index_clock,
+            )
+            .map_err(E::Input)?;
+            let history =
+                TrancheHistory::new(self.reference_date, T::one(), vec![]).map_err(E::Input)?;
+            let mut trade_prices = 0;
+            let mut fair = |h: usize, j: usize, law: &dyn TrancheLossLaw<T>| {
+                if trade_prices == settings.max_trade_prices {
+                    return Err(E::Budget);
+                }
+                trade_prices += 1;
+                self.pillars[h].tranches[j]
+                    .price(&history, law, discount, discount_clock, dates, grid)
+                    .map_err(|source| E::Trade {
                         pillar: h,
                         layer: j,
+                        source,
+                    })?
+                    .fair_upfront_fraction
+                    .ok_or(E::InvalidQuote {
+                        pillar: h,
+                        layer: j,
+                    })
+            };
+
+            let mut fitted: Vec<Vec<T>> = Vec::with_capacity(self.pillars.len());
+            let mut pillars = Vec::with_capacity(self.pillars.len());
+            let mut previous_mean = T::zero();
+            for (h, p) in self.pillars.iter().enumerate() {
+                let flat = previous_mean.val() == p.index_loss.val();
+                if flat && (p.index_loss - previous_mean).has_nonzero_derivative_lanes() {
+                    return Err(E::Input(TrancheError::UndefinedRisk));
+                }
+                let full = p.index_loss.val() == self.max_loss;
+                if full && p.index_loss.has_nonzero_derivative_lanes() {
+                    return Err(E::Input(TrancheError::UndefinedRisk));
+                }
+                let prior = fitted.last().cloned().unwrap_or_else(|| vec![T::zero(); n]);
+                let mut levels = Vec::with_capacity(n);
+                let mut missing = false;
+                for (j, t) in p.tranches.iter().enumerate() {
+                    let (a, d) = (strikes[j], strikes[j + 1]);
+                    let low = prior[j];
+                    let high = T::from_f64(d - a);
+                    levels.push(if full {
+                        Some(high)
+                    } else if flat || low.val() == high.val() {
+                        Some(low)
+                    } else if j + 1 == n && !missing {
+                        None
+                    } else {
+                        let trial = |current| LayerTrial {
+                            clock: &clock,
+                            previous: &fitted,
+                            current,
+                            band: j,
+                            strikes: (a, d),
+                        };
+                        let u0 = fair(h, j, &trial(low))?;
+                        let u1 = fair(h, j, &trial(high))?;
+                        let target = t.terms().upfront_fraction;
+                        let den = u1 - u0;
+                        if den.val() == 0. {
+                            if (target - u0).val().abs() > settings.upfront_tolerance {
+                                return Err(E::Unattainable {
+                                    pillar: h,
+                                    layer: j,
+                                });
+                            }
+                            // Pivot to the normally redundant senior equation.
+                            missing = true;
+                            None
+                        } else {
+                            let x = if (target - u0).val().abs() <= (target - u1).val().abs() {
+                                (high - low).mul_add((target - u0) / den, low)
+                            } else {
+                                (high - low).mul_add((target - u1) / den, high)
+                            };
+                            Some(bounded(x, low, high, high.val(), h, j)?)
+                        }
                     });
                 }
-                residuals.push(error);
+                let layers = complete(levels, &prior, &strikes, p.index_loss, h)?;
+                let mut base = T::zero();
+                let bases = layers[..n - 1]
+                    .iter()
+                    .map(|&v| {
+                        base += v;
+                        base
+                    })
+                    .collect();
+                pillars.push(EtlPillar {
+                    date: p.date,
+                    index_loss: p.index_loss,
+                    detachments: strikes[1..n].to_vec(),
+                    base_losses: bases,
+                });
+                fitted.push(layers);
+                previous_mean = p.index_loss;
             }
-            upfront_residuals.push(residuals);
-        }
-        Ok(TrancheMarketFit {
-            surface,
-            layer_losses: fitted,
-            upfront_residuals,
-            trade_prices,
+            let surface = DatedEtlSurface::new(
+                self.reference_date,
+                self.max_loss,
+                pillars,
+                &self.index_clock,
+            )
+            .map_err(E::Surface)?;
+            let mut upfront_residuals = Vec::with_capacity(fitted.len());
+            for (h, p) in self.pillars.iter().enumerate() {
+                let mut residuals = Vec::with_capacity(n);
+                for (j, t) in p.tranches.iter().enumerate() {
+                    let m = t.terms();
+                    fitted[h][j] = surface
+                        .expected_layer_loss(p.date, m.attachment, m.detachment)
+                        .map_err(E::Surface)?;
+                    let error = fair(h, j, &surface)? - m.upfront_fraction;
+                    if !error.all_lanes_finite() || error.val().abs() > settings.upfront_tolerance {
+                        return Err(E::Repricing {
+                            pillar: h,
+                            layer: j,
+                        });
+                    }
+                    residuals.push(error);
+                }
+                upfront_residuals.push(residuals);
+            }
+            Ok(TrancheMarketFit {
+                surface,
+                layer_losses: fitted,
+                upfront_residuals,
+                trade_prices,
+            })
         })
     }
 }

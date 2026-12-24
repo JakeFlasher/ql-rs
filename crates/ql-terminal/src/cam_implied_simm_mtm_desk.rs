@@ -1655,6 +1655,10 @@ fn scenario_params_for(s: ScenarioKind) -> ScenarioParams {
             0.021, 0.0125, 1.06, 0.0092, -0.0021, 0.0048, 0.26, -0.22, 0.45, 75.5, 0.29, -1.25,
             1.4, 1.08,
         ],
+        CurveInversion => [
+            0.0225, 0.0132, 1.12, 0.0098, -0.0023, 0.0051, 0.27, -0.24, 0.47, 73.0, 0.30, -1.45,
+            1.5, 1.14,
+        ],
         EquityCrashMinus15Pct => [
             0.0255, 0.0145, 1.35, 0.0115, -0.0026, 0.0056, 0.3, -0.35, 0.54, 67.0, 0.36, -2.1, 1.8,
             1.3,
@@ -1679,11 +1683,38 @@ fn apply_scenario_shock(
     let (dr, eq_s, eq_v, fx_s, fx_v, ir_a, fx_va) = match s {
         Normal => (0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0),
         RatesPlus50Bp => (0.005, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0),
+        CurveInversion => (0.0, 0.98, 1.08, 1.01, 1.06, 1.08, 0.0),
         EquityCrashMinus15Pct => (0.0, 0.85, 1.35, 0.97, 1.22, 1.15, 0.0),
         CreditWideningPlus100Bp => (0.0, 0.97, 1.10, 0.99, 1.08, 1.06, 0.015),
         StagflationPlus150Bp => (0.01, 0.92, 1.25, 0.94, 1.25, 1.20, 0.0),
     };
-    if dr != 0.0 {
+    if s == CurveInversion {
+        let as_of = m.ref_date;
+        for g in &mut m.curve_groups {
+            for (inst, q) in g.instruments.iter().zip(&mut g.quotes) {
+                let shift = |end: Date| {
+                    let yrs = (end - as_of) as f64 / 365.0;
+                    if yrs <= 1.25 {
+                        0.0100
+                    } else if yrs <= 2.5 {
+                        0.0040
+                    } else {
+                        -0.0025
+                    }
+                };
+                match inst {
+                    I::Deposit { end, .. }
+                    | I::Fra {
+                        fixing_end: end, ..
+                    }
+                    | I::OisSwap { end, .. }
+                    | I::DiscountedIrs { end, .. } => *q += shift(*end),
+                    I::OvernightFuture { .. } => *q -= 1.0,
+                    _ => {}
+                }
+            }
+        }
+    } else if dr != 0.0 {
         for g in &mut m.curve_groups {
             for (inst, q) in g.instruments.iter().zip(&mut g.quotes) {
                 match inst {

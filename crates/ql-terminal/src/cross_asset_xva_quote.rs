@@ -677,6 +677,35 @@ impl CrossAssetXvaWorkstation {
             ScenarioKind::RatesPlus50Bp => {
                 shift_curve_quotes(&mut m, 0.0050, 0.0);
             }
+            ScenarioKind::CurveInversion => {
+                let as_of = m.ref_date;
+                for g in &mut m.curve_groups {
+                    for (inst, q) in g.instruments.iter().zip(g.quotes.iter_mut()) {
+                        let shift = |end: Date| {
+                            let yrs = (end - as_of) as f64 / 365.0;
+                            if yrs <= 1.25 {
+                                0.0100
+                            } else if yrs <= 2.5 {
+                                0.0040
+                            } else {
+                                -0.0025
+                            }
+                        };
+                        match inst {
+                            MultiCurveInstrument::Deposit { end, .. }
+                            | MultiCurveInstrument::Fra {
+                                fixing_end: end, ..
+                            }
+                            | MultiCurveInstrument::OisSwap { end, .. }
+                            | MultiCurveInstrument::DiscountedIrs { end, .. } => *q += shift(*end),
+                            MultiCurveInstrument::OvernightFuture { .. } => *q -= 1.0,
+                            MultiCurveInstrument::XccyBasisFloat { .. }
+                            | MultiCurveInstrument::TenorBasis { .. }
+                            | MultiCurveInstrument::Custom { .. } => {}
+                        }
+                    }
+                }
+            }
             ScenarioKind::EquityCrashMinus15Pct => {
                 for s in &mut m.eq_spots {
                     *s *= 0.85;

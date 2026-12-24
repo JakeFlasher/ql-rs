@@ -452,4 +452,71 @@ fn scaled_participation_does_not_change_fair_rates_or_require_full_pool_times_le
         normal.fair_upfront_fraction.unwrap(),
         1e-15,
     );
+
+    // TapeScope rollback on error in DatedSyntheticTranche::from_periods and price.
+    let guard = ql_ad::TapeScope::guard_with_capacity(8_192);
+    let tv = |x: f64| ql_ad::TapeScope::with_active(|t| t.input(x));
+    let bad_a = tv(0.6);
+    let bad_d = tv(0.4);
+    let before_new = ql_ad::TapeScope::with_active(|t| t.len());
+    assert!(
+        DatedSyntheticTranche::from_periods(
+            vec![period(0, 90, 93)],
+            DayCounter::Act360,
+            SyntheticTrancheTerms {
+                attachment: bad_a,
+                detachment: bad_d,
+                participation: ql_ad::TapeVar::from_f64(1.0),
+                side: ProtectionSide::Buyer,
+                protection_start: day(0),
+                protection_end: day(90),
+                running_spread: ql_ad::TapeVar::from_f64(0.02),
+                upfront_fraction: ql_ad::TapeVar::from_f64(0.01),
+                upfront_date: day(3),
+                accrual_on_default: false,
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before_new);
+
+    let ok_tr = DatedSyntheticTranche::from_periods(
+        vec![period(0, 90, 93)],
+        DayCounter::Act360,
+        SyntheticTrancheTerms {
+            attachment: ql_ad::TapeVar::from_f64(0.0),
+            detachment: ql_ad::TapeVar::from_f64(0.4),
+            participation: ql_ad::TapeVar::from_f64(1.0),
+            side: ProtectionSide::Buyer,
+            protection_start: day(0),
+            protection_end: day(90),
+            running_spread: tv(0.02),
+            upfront_fraction: tv(0.01),
+            upfront_date: day(3),
+            accrual_on_default: false,
+        },
+    )
+    .unwrap();
+    let bad_law = Jump {
+        reference: day(0),
+        hit: day(10),
+        loss: tv(0.55),
+    };
+    let disc_tv = FlatForwardCurve::new(day(0), tv(0.02));
+    let hist_tv = TrancheHistory::new(day(0), tv(100.0), vec![]).unwrap();
+    let before_price = ql_ad::TapeScope::with_active(|t| t.len());
+    assert!(
+        ok_tr
+            .price(
+                &hist_tv,
+                &bad_law,
+                &disc_tv,
+                &DayCounter::Act365Fixed,
+                dates(0),
+                Default::default(),
+            )
+            .is_err()
+    );
+    assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before_price);
+    let _ = guard.stop();
 }

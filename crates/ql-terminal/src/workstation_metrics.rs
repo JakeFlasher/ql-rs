@@ -14,10 +14,12 @@
 //! - `macro_econometrics`: monetary-policy rules, FOMC path/announcement factors,
 //!   survey expectations, and affine/VARMA/Kalman/VECM term-structure econometrics.
 //! - `portfolio_xva`: portfolio allocation, LOB/market-making execution, XVA/ColVA
-//!   and IRRBB telemetry, `step_tick` frame assembly, Braille charts, and dashboard
+//!   and IRRBB telemetry.
+//! - `frame_and_dashboard`: `step_tick` frame assembly, Braille charts, and dashboard
 //!   frame rendering.
 
 mod commodities_fx_inflation;
+mod frame_and_dashboard;
 mod helpers;
 mod macro_econometrics;
 mod portfolio_xva;

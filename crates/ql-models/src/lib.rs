@@ -44,6 +44,9 @@ pub use pdv_four_factor::*;
 pub mod qrh_lifted_riccati;
 pub use qrh_lifted_riccati::*;
 
+pub mod qrh_matrix_riccati;
+pub use qrh_matrix_riccati::*;
+
 pub mod ptd_heston_and_asian;
 pub use ptd_heston_and_asian::*;
 pub mod heston_return_moments;

@@ -1114,72 +1114,74 @@ pub fn price_dated_asw_spread_option<T: Real, D: YieldTermStructure<T> + ?Sized>
     discount_clock: &DayCounter,
     opt: &DatedAswSpreadOption<T>,
 ) -> Result<DatedAswSpreadOptionValue<T>, DatedAswError> {
-    if floating_leg.is_empty()
-        || !opt.notional.is_finite()
-        || opt.notional <= 0.0
-        || !opt.market_spread.all_lanes_finite()
-        || !opt.strike_spread.all_lanes_finite()
-        || !opt.spread_volatility.all_lanes_finite()
-        || opt.spread_volatility.val() < 0.0
-    {
-        return Err(DatedAswError::InvalidTerms);
-    }
-    let origin = discount.reference_date();
-    if opt.expiry <= origin {
-        return Ok(DatedAswSpreadOptionValue {
-            npv: T::zero(),
-            unit_annuity: T::zero(),
-            annuity: T::zero(),
-            expiry_time: 0.0,
-            std_dev: T::zero(),
-        });
-    }
-    let disc = CashflowDiscount::new(discount, discount_clock, origin)?;
-    let mut unit_annuity = T::zero();
-    for c in floating_leg {
-        let keep = if opt.remaining_only {
-            c.payment_date() > opt.expiry && c.ex_coupon_date().is_none_or(|ex| ex > opt.expiry)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if floating_leg.is_empty()
+            || !opt.notional.is_finite()
+            || opt.notional <= 0.0
+            || !opt.market_spread.all_lanes_finite()
+            || !opt.strike_spread.all_lanes_finite()
+            || !opt.spread_volatility.all_lanes_finite()
+            || opt.spread_volatility.val() < 0.0
+        {
+            return Err(DatedAswError::InvalidTerms);
+        }
+        let origin = discount.reference_date();
+        if opt.expiry <= origin {
+            return Ok(DatedAswSpreadOptionValue {
+                npv: T::zero(),
+                unit_annuity: T::zero(),
+                annuity: T::zero(),
+                expiry_time: 0.0,
+                std_dev: T::zero(),
+            });
+        }
+        let disc = CashflowDiscount::new(discount, discount_clock, origin)?;
+        let mut unit_annuity = T::zero();
+        for c in floating_leg {
+            let keep = if opt.remaining_only {
+                c.payment_date() > opt.expiry && c.ex_coupon_date().is_none_or(|ex| ex > opt.expiry)
+            } else {
+                c.payment_date() > origin && c.ex_coupon_date().is_none_or(|ex| ex > origin)
+            };
+            if keep {
+                unit_annuity += disc.at(c.payment_date())? * c.accrual_fraction();
+            }
+        }
+        if !unit_annuity.all_lanes_finite() || unit_annuity.val() <= 0.0 {
+            return Err(DatedAswError::InvalidTerms);
+        }
+        let annuity = unit_annuity * opt.notional;
+        let expiry_time = discount_clock.year_fraction(origin, opt.expiry, None, None);
+        if !expiry_time.is_finite() || expiry_time <= 0.0 {
+            return Err(DatedAswError::InvalidTerms);
+        }
+        let sqrt_t = expiry_time.sqrt();
+        let std_dev = opt.spread_volatility * sqrt_t;
+        let diff = if opt.fixed_payer {
+            opt.market_spread - opt.strike_spread
         } else {
-            c.payment_date() > origin && c.ex_coupon_date().is_none_or(|ex| ex > origin)
+            opt.strike_spread - opt.market_spread
         };
-        if keep {
-            unit_annuity += disc.at(c.payment_date())? * c.accrual_fraction();
-        }
-    }
-    if !unit_annuity.all_lanes_finite() || unit_annuity.val() <= 0.0 {
-        return Err(DatedAswError::InvalidTerms);
-    }
-    let annuity = unit_annuity * opt.notional;
-    let expiry_time = DayCounter::Act365Fixed.year_fraction(origin, opt.expiry, None, None);
-    if !expiry_time.is_finite() || expiry_time <= 0.0 {
-        return Err(DatedAswError::InvalidTerms);
-    }
-    let sqrt_t = expiry_time.sqrt();
-    let std_dev = opt.spread_volatility * sqrt_t;
-    let diff = if opt.fixed_payer {
-        opt.market_spread - opt.strike_spread
-    } else {
-        opt.strike_spread - opt.market_spread
-    };
-    let unit_option = if std_dev.val() == 0.0 {
-        if diff.val() == 0.0 && !diff.has_nonzero_derivative_lanes() {
-            std_dev * FRAC_1_SQRT_2PI
+        let unit_option = if std_dev.val() == 0.0 {
+            if diff.val() == 0.0 && !diff.has_nonzero_derivative_lanes() {
+                std_dev * FRAC_1_SQRT_2PI
+            } else {
+                diff.max_val(T::zero())
+            }
         } else {
-            diff.max_val(T::zero())
+            let z = diff / std_dev;
+            diff * z.norm_cdf() + std_dev * z.norm_pdf()
+        };
+        let npv = annuity * unit_option;
+        if !npv.all_lanes_finite() || npv.val() < 0.0 {
+            return Err(DatedAswError::InvalidValue);
         }
-    } else {
-        let z = diff / std_dev;
-        diff * z.norm_cdf() + std_dev * z.norm_pdf()
-    };
-    let npv = annuity * unit_option;
-    if !npv.all_lanes_finite() || npv.val() < 0.0 {
-        return Err(DatedAswError::InvalidValue);
-    }
-    Ok(DatedAswSpreadOptionValue {
-        npv,
-        unit_annuity,
-        annuity,
-        expiry_time,
-        std_dev,
+        Ok(DatedAswSpreadOptionValue {
+            npv,
+            unit_annuity,
+            annuity,
+            expiry_time,
+            std_dev,
+        })
     })
 }

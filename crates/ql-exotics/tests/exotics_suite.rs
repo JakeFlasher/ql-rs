@@ -5631,3 +5631,137 @@ fn autocallable_checked_typed_boundaries_validation_and_tape_rollback() {
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
 }
+
+#[test]
+fn everest_option_multi_scale_spot_homogeneity_guards_and_ad() {
+    use ql_ad::{Dual, Real};
+    use ql_exotics::{EverestOptionSpec, price_everest_option_mc_ad};
+
+    // Everest relative performance is S_i(T) / S_i(0), so initial price scale of each
+    // asset MUST NOT affect the option value (`[100, 200, 50]` == `[100, 100, 100]` == `[1, 1000, 0.01]`).
+    let mk = |spots: Vec<f64>| EverestOptionSpec {
+        spots,
+        vols: vec![0.20, 0.25, 0.30],
+        correlation: 0.40,
+        rate: 0.03,
+        expiry: 2.0,
+        strike: 0.0,
+        notional: 100.0,
+        tau_temp: 0.01,
+    };
+    let unit = price_everest_option_mc_ad(&mk(vec![100.0, 100.0, 100.0]), 512);
+    let multi = price_everest_option_mc_ad(&mk(vec![100.0, 200.0, 50.0]), 512);
+    let extreme = price_everest_option_mc_ad(&mk(vec![1.0, 1000.0, 0.01]), 512);
+    assert!(unit > 0.0 && unit < 100.0);
+    assert!(
+        (unit - multi).abs() < 1e-13,
+        "Everest spot scale leak: unit={unit} multi={multi}"
+    );
+    assert!(
+        (unit - extreme).abs() < 1e-13,
+        "Everest extreme scale leak: unit={unit} extreme={extreme}"
+    );
+
+    // Non-positive spot in any asset returns 0.0 safely (no div-by-zero / NaN).
+    assert_eq!(
+        price_everest_option_mc_ad(&mk(vec![100.0, 0.0, 50.0]), 64),
+        0.0
+    );
+    assert_eq!(
+        price_everest_option_mc_ad(&mk(vec![100.0, -5.0, 50.0]), 64),
+        0.0
+    );
+
+    // Dual AD: d(price)/d(spot_i) == 0 (scale invariance), d(price)/d(vol_0) < 0 (worst-of short vega),
+    // matching central FD.
+    let eval_v0 = |v0: f64| {
+        price_everest_option_mc_ad(
+            &EverestOptionSpec {
+                spots: vec![100.0, 200.0, 50.0],
+                vols: vec![v0, 0.25, 0.30],
+                correlation: 0.40,
+                rate: 0.03,
+                expiry: 2.0,
+                strike: 0.0,
+                notional: 100.0,
+                tau_temp: 0.01,
+            },
+            256,
+        )
+    };
+    let ad = price_everest_option_mc_ad(
+        &EverestOptionSpec {
+            spots: vec![
+                Dual::<3>::variable(100.0, 0),
+                Dual::variable(200.0, 1),
+                Dual::from_value(50.0),
+            ],
+            vols: vec![
+                Dual::variable(0.20, 2),
+                Dual::from_value(0.25),
+                Dual::from_value(0.30),
+            ],
+            correlation: Dual::from_value(0.40),
+            rate: Dual::from_value(0.03),
+            expiry: Dual::from_value(2.0),
+            strike: Dual::from_value(0.0),
+            notional: Dual::from_value(100.0),
+            tau_temp: Dual::from_value(0.01),
+        },
+        256,
+    );
+    assert!(ad.all_lanes_finite());
+    assert!(
+        ad.d[0].abs() < 1e-13,
+        "spot_0 sensitivity should be 0, got {}",
+        ad.d[0]
+    );
+    assert!(
+        ad.d[1].abs() < 1e-13,
+        "spot_1 sensitivity should be 0, got {}",
+        ad.d[1]
+    );
+    let h = 1e-6;
+    let fd_v0 = (eval_v0(0.20 + h) - eval_v0(0.20 - h)) / (2.0 * h);
+    assert!((ad.d[2] - fd_v0).abs() < 1e-6);
+}
+
+#[test]
+fn timer_option_checked_rolls_back_arena_tape_on_err() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_exotics::{TimerOptionSpec, try_price_timer_option_analytic};
+    use ql_models::HestonParams;
+
+    let guard = TapeScope::guard();
+    let (s_tv, v0_tv) = TapeScope::with_active(|t| (t.input(100.0), t.input(0.04)));
+    let before = TapeScope::with_active(|t| t.len());
+
+    // 1. Trigger a late solver/output failure (Put with huge negative rate overflows K * exp(-r*T)
+    //    to +inf after recording intermediate Brent/IFT tape nodes) -> Err AND full rollback.
+    let overflow_spec = TimerOptionSpec {
+        spot: s_tv,
+        strike: TapeVar::from_f64(100.0),
+        rate: TapeVar::from_f64(-1000.0),
+        div_yield: TapeVar::zero(),
+        variance_budget: TapeVar::from_f64(0.04),
+        is_call: false,
+    };
+    let h_ok = HestonParams {
+        v0: v0_tv,
+        kappa: TapeVar::from_f64(2.0),
+        theta: TapeVar::from_f64(0.04),
+        sigma_v: TapeVar::from_f64(0.3),
+        rho: TapeVar::from_f64(-0.5),
+    };
+    assert!(try_price_timer_option_analytic(&overflow_spec, &h_ok).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // 2. Also reject non-positive variance budget without leaving nodes on tape.
+    let bad_budget = TimerOptionSpec {
+        variance_budget: TapeVar::from_f64(-0.01),
+        ..overflow_spec
+    };
+    assert!(try_price_timer_option_analytic(&bad_budget, &h_ok).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

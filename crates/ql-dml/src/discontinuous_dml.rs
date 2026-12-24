@@ -3108,61 +3108,88 @@ impl GammaDiffPolynomialRegressor {
         &self,
         x: &[T],
     ) -> Result<BasisJet2<T>, DiscontinuousDmlError> {
-        let d = self.input_dim;
-        if x.len() != d || x.iter().any(|v| !v.all_lanes_finite()) {
-            return Err(DiscontinuousDmlError::InvalidInput(
-                "state dimension mismatch or non-finite AD lane in GammaDiffPolynomialRegressor"
-                    .to_string(),
-            ));
-        }
-        let k_len = self.multi_indices.len();
-        let mut b0_1d = Vec::with_capacity(d);
-        let mut b1_1d = Vec::with_capacity(d);
-        let mut b2_1d = Vec::with_capacity(d);
-        for r in 0..d {
-            let u = (x[r] - self.mean[r]) / self.scale[r];
-            let (v0, v1, v2) = self.basis.eval_1d_jet2(u, self.degree);
-            b0_1d.push(v0);
-            b1_1d.push(v1);
-            b2_1d.push(v2);
-        }
-
-        let mut phi0 = vec![T::zero(); k_len];
-        let mut phi1 = vec![vec![T::zero(); k_len]; d];
-        let mut phi2 = vec![vec![vec![T::zero(); k_len]; d]; d];
-
-        for (k, alpha) in self.multi_indices.iter().enumerate() {
-            let mut val = T::one();
-            for r in 0..d {
-                val *= b0_1d[r][alpha[r]];
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let d = self.input_dim;
+            if d == 0
+                || x.len() != d
+                || self.mean.len() != d
+                || self.scale.len() != d
+                || self.mean.iter().any(|m| !m.is_finite())
+                || self.scale.iter().any(|s| !s.is_finite() || *s <= 0.0)
+                || x.iter().any(|v| !v.all_lanes_finite())
+                || self
+                    .multi_indices
+                    .iter()
+                    .any(|alpha| alpha.len() != d || alpha.iter().any(|&a| a > self.degree))
+            {
+                return Err(DiscontinuousDmlError::InvalidInput(
+                    "invalid regressor dimensions, scaling, or non-finite AD lane in GammaDiffPolynomialRegressor"
+                        .to_string(),
+                ));
             }
-            phi0[k] = val;
+            let k_len = self.multi_indices.len();
+            let mut b0_1d = Vec::with_capacity(d);
+            let mut b1_1d = Vec::with_capacity(d);
+            let mut b2_1d = Vec::with_capacity(d);
+            for r in 0..d {
+                let u = (x[r] - self.mean[r]) / self.scale[r];
+                let (v0, v1, v2) = self.basis.eval_1d_jet2(u, self.degree);
+                b0_1d.push(v0);
+                b1_1d.push(v1);
+                b2_1d.push(v2);
+            }
 
-            for j in 0..d {
-                let mut prod_other = T::one();
+            let mut phi0 = vec![T::zero(); k_len];
+            let mut phi1 = vec![vec![T::zero(); k_len]; d];
+            let mut phi2 = vec![vec![vec![T::zero(); k_len]; d]; d];
+
+            for (k, alpha) in self.multi_indices.iter().enumerate() {
+                let mut val = T::one();
                 for r in 0..d {
-                    if r != j {
-                        prod_other *= b0_1d[r][alpha[r]];
-                    }
+                    val *= b0_1d[r][alpha[r]];
                 }
-                phi1[j][k] = b1_1d[j][alpha[j]] * prod_other / self.scale[j];
-                phi2[j][j][k] = b2_1d[j][alpha[j]] * prod_other / (self.scale[j] * self.scale[j]);
+                phi0[k] = val;
 
-                for l in (j + 1)..d {
-                    let mut prod_rem = T::one();
+                for j in 0..d {
+                    let mut prod_other = T::one();
                     for r in 0..d {
-                        if r != j && r != l {
-                            prod_rem *= b0_1d[r][alpha[r]];
+                        if r != j {
+                            prod_other *= b0_1d[r][alpha[r]];
                         }
                     }
-                    let cross = b1_1d[j][alpha[j]] * b1_1d[l][alpha[l]] * prod_rem
-                        / (self.scale[j] * self.scale[l]);
-                    phi2[j][l][k] = cross;
-                    phi2[l][j][k] = cross;
+                    phi1[j][k] = b1_1d[j][alpha[j]] * prod_other / self.scale[j];
+                    phi2[j][j][k] =
+                        b2_1d[j][alpha[j]] * prod_other / (self.scale[j] * self.scale[j]);
+
+                    for l in (j + 1)..d {
+                        let mut prod_rem = T::one();
+                        for r in 0..d {
+                            if r != j && r != l {
+                                prod_rem *= b0_1d[r][alpha[r]];
+                            }
+                        }
+                        let cross = b1_1d[j][alpha[j]] * b1_1d[l][alpha[l]] * prod_rem
+                            / (self.scale[j] * self.scale[l]);
+                        phi2[j][l][k] = cross;
+                        phi2[l][j][k] = cross;
+                    }
                 }
             }
-        }
-        Ok((phi0, phi1, phi2))
+            if phi0.iter().any(|v| !v.all_lanes_finite())
+                || phi1.iter().flatten().any(|v| !v.all_lanes_finite())
+                || phi2
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .any(|v| !v.all_lanes_finite())
+            {
+                return Err(DiscontinuousDmlError::InvalidInput(
+                    "non-finite basis jet output or AD derivative lane in GammaDiffPolynomialRegressor"
+                        .to_string(),
+                ));
+            }
+            Ok((phi0, phi1, phi2))
+        })
     }
 
     /// Fits a [`GammaDiffPolynomialRegressor`] via exact single-Cholesky solution of
@@ -3334,6 +3361,14 @@ impl GammaDiffPolynomialRegressor {
         x: &[T],
     ) -> Result<ValueDeltaGamma<T>, DiscontinuousDmlError> {
         ql_ad::TapeScope::rollback_on_err(|| {
+            if self.coefficients.len() != self.multi_indices.len()
+                || self.coefficients.iter().any(|c| !c.is_finite())
+            {
+                return Err(DiscontinuousDmlError::InvalidInput(
+                    "coefficient length mismatch or non-finite coefficient in GammaDiffPolynomialRegressor"
+                        .to_string(),
+                ));
+            }
             let (phi0, phi1, phi2) = self.evaluate_basis_jet2(x)?;
             let d = self.input_dim;
             let k_len = self.coefficients.len();

@@ -3349,3 +3349,324 @@ fn triangular_cross_smile_extreme_forward_strike_ratio_across_ad_types() {
         );
     }
 }
+
+#[test]
+fn ndf_lag_convexity_inverse_usd_matches_3f_gaussian_mc_duality_and_ad() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_fx::{NdfSettlementLagSpec, try_ndf_lag_convexity_forward};
+
+    let f0 = 7.25_f64;
+    let tf = 1.5_f64;
+    let ts = 2.5_f64;
+    let sig_s = 0.22_f64;
+    let sig_d = 0.035_f64;
+    let sig_f = 0.045_f64;
+    let a_d = 0.12_f64;
+    let a_f = 0.28_f64;
+    let rho_sd = 0.35_f64;
+    let rho_sf = -0.45_f64;
+    let rho_df = 0.25_f64;
+
+    let inv_spec = NdfSettlementLagSpec {
+        delivery_forward: f0,
+        fixing_time: tf,
+        settlement_time: ts,
+        spot_volatility: sig_s,
+        domestic_volatility: sig_d,
+        foreign_volatility: sig_f,
+        domestic_mean_reversion: a_d,
+        foreign_mean_reversion: a_f,
+        correlation_spot_domestic: rho_sd,
+        correlation_spot_foreign: rho_sf,
+        correlation_domestic_foreign: rho_df,
+        inverse_usd_settlement: true,
+    };
+    let std_spec = NdfSettlementLagSpec {
+        inverse_usd_settlement: false,
+        ..inv_spec
+    };
+    let rep_inv = try_ndf_lag_convexity_forward(&inv_spec).unwrap();
+    let rep_std = try_ndf_lag_convexity_forward(&std_spec).unwrap();
+
+    // 1. Exact measure-inversion duality:
+    //    K_inv(F, d, f, rho_Sd, rho_Sf, rho_df) * K_std(1/F, f, d, -rho_Sf, -rho_Sd, rho_df) == 1.
+    let dual_std = try_ndf_lag_convexity_forward(&NdfSettlementLagSpec {
+        delivery_forward: 1.0 / f0,
+        fixing_time: tf,
+        settlement_time: ts,
+        spot_volatility: sig_s,
+        domestic_volatility: sig_f,
+        foreign_volatility: sig_d,
+        domestic_mean_reversion: a_f,
+        foreign_mean_reversion: a_d,
+        correlation_spot_domestic: -rho_sf,
+        correlation_spot_foreign: -rho_sd,
+        correlation_domestic_foreign: rho_df,
+        inverse_usd_settlement: false,
+    })
+    .unwrap();
+    assert!(
+        (rep_inv.lag_forward * dual_std.lag_forward - 1.0).abs() < 1e-14,
+        "duality mismatch: {} * {} = {}",
+        rep_inv.lag_forward,
+        dual_std.lag_forward,
+        rep_inv.lag_forward * dual_std.lag_forward
+    );
+    // Inverse-settled NDF must actually depend on foreign rate vol/correlation, unlike standard.
+    assert!(
+        (rep_inv.convexity_factor - rep_std.convexity_factor).abs() > 1e-3,
+        "inv={} std={}",
+        rep_inv.convexity_factor,
+        rep_std.convexity_factor
+    );
+
+    // 2. Independent 3F Gaussian Hull-White + GBM Monte Carlo under Q_f and Q_d.
+    //    Under Q_f, K_inv / F(0, T_f) = (E[e^{-I_f - B_f X_f}] / E[e^{-I_f - B_f X_f} / S_T])
+    //                                 / (E[e^{-I_f}]           / E[e^{-I_f} / S_T]),
+    //    where I_f = int_0^{T_f} x_f(u) du, I_d = int_0^{T_f} x_d(u) du,
+    //    and log(S_T / S_0) = const + I_d - I_f + sig_S W_S(T_f).
+    //    Similarly under Q_d, K_std / F(0, T_f) = (E[e^{-I_d - B_d X_d} S_T] / E[e^{-I_d - B_d X_d}])
+    //                                           / (E[e^{-I_d} S_T]           / E[e^{-I_d}]).
+    let lag = ts - tf;
+    let bf_lag = (1.0 - (-a_f * lag).exp()) / a_f;
+    let bd_lag = (1.0 - (-a_d * lag).exp()) / a_d;
+    let n_steps = 64usize;
+    let dt = tf / n_steps as f64;
+    let sqrt_dt = dt.sqrt();
+    // Cholesky of correlation matrix for (W_S, W_d, W_f).
+    let l10 = rho_sd;
+    let l11 = (1.0 - l10 * l10).sqrt();
+    let l20 = rho_sf;
+    let l21 = (rho_df - l10 * l20) / l11;
+    let l22 = (1.0 - l20 * l20 - l21 * l21).sqrt();
+
+    let mut rng_state = 0x5EED_CAFE_1234_9876_u64;
+    let mut next_uniform = || -> f64 {
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((rng_state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        u.clamp(1e-15, 1.0 - 1e-15)
+    };
+    let mut next_normal_pair = || -> (f64, f64) {
+        let u1 = next_uniform();
+        let u2 = next_uniform();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let th = std::f64::consts::TAU * u2;
+        (r * th.cos(), r * th.sin())
+    };
+
+    let n_pairs = 40_000usize;
+    let mut sum_inv_num_lag = 0.0;
+    let mut sum_inv_den_lag = 0.0;
+    let mut sum_inv_num_0 = 0.0;
+    let mut sum_inv_den_0 = 0.0;
+    let mut sum_std_num_lag = 0.0;
+    let mut sum_std_den_lag = 0.0;
+    let mut sum_std_num_0 = 0.0;
+    let mut sum_std_den_0 = 0.0;
+
+    let decay_d = (-a_d * dt).exp();
+    let decay_f = (-a_f * dt).exp();
+    let mut zs = vec![0.0_f64; n_steps];
+    let mut zd = vec![0.0_f64; n_steps];
+    let mut zf = vec![0.0_f64; n_steps];
+
+    for _ in 0..n_pairs {
+        for k in 0..n_steps {
+            let (g0, g1) = next_normal_pair();
+            let (g2, _) = next_normal_pair();
+            zs[k] = g0;
+            zd[k] = l10 * g0 + l11 * g1;
+            zf[k] = l20 * g0 + l21 * g1 + l22 * g2;
+        }
+        for sign in [1.0_f64, -1.0_f64] {
+            let mut xd = 0.0;
+            let mut xf = 0.0;
+            let mut int_d = 0.0;
+            let mut int_f = 0.0;
+            let mut ws = 0.0;
+            for k in 0..n_steps {
+                let xd_next = xd * decay_d + sig_d * sqrt_dt * sign * zd[k];
+                let xf_next = xf * decay_f + sig_f * sqrt_dt * sign * zf[k];
+                int_d += 0.5 * (xd + xd_next) * dt;
+                int_f += 0.5 * (xf + xf_next) * dt;
+                ws += sqrt_dt * sign * zs[k];
+                xd = xd_next;
+                xf = xf_next;
+            }
+            let log_s = int_d - int_f + sig_s * ws;
+            // Inverse-settled ratio under Q_f (deterministic drifts cancel in ratio):
+            let w_f0 = (-int_f).exp();
+            let w_fl = (-int_f - bf_lag * xf).exp();
+            let inv_s = (-log_s).exp();
+            sum_inv_num_lag += w_fl;
+            sum_inv_den_lag += w_fl * inv_s;
+            sum_inv_num_0 += w_f0;
+            sum_inv_den_0 += w_f0 * inv_s;
+
+            // Standard-settled ratio under Q_d:
+            let w_d0 = (-int_d).exp();
+            let w_dl = (-int_d - bd_lag * xd).exp();
+            let s_val = log_s.exp();
+            sum_std_num_lag += w_dl * s_val;
+            sum_std_den_lag += w_dl;
+            sum_std_num_0 += w_d0 * s_val;
+            sum_std_den_0 += w_d0;
+        }
+    }
+    let mc_inv_factor = (sum_inv_num_lag / sum_inv_den_lag) / (sum_inv_num_0 / sum_inv_den_0);
+    let mc_std_factor = (sum_std_num_lag / sum_std_den_lag) / (sum_std_num_0 / sum_std_den_0);
+    assert!(
+        (rep_inv.convexity_factor - mc_inv_factor).abs() < 4e-4,
+        "inverse NDF factor={} vs 3F MC={mc_inv_factor}",
+        rep_inv.convexity_factor
+    );
+    assert!(
+        (rep_std.convexity_factor - mc_std_factor).abs() < 4e-4,
+        "standard NDF factor={} vs 3F MC={mc_std_factor}",
+        rep_std.convexity_factor
+    );
+
+    // 3. Dual<6>, Dual2<3>, and TapeVar AD parity wrt all inverse-settlement drivers.
+    let eval_p = |p: [f64; 6]| {
+        try_ndf_lag_convexity_forward(&NdfSettlementLagSpec {
+            delivery_forward: f0,
+            fixing_time: p[0],
+            settlement_time: p[1],
+            spot_volatility: sig_s,
+            domestic_volatility: sig_d,
+            foreign_volatility: p[2],
+            domestic_mean_reversion: a_d,
+            foreign_mean_reversion: p[3],
+            correlation_spot_domestic: rho_sd,
+            correlation_spot_foreign: p[4],
+            correlation_domestic_foreign: p[5],
+            inverse_usd_settlement: true,
+        })
+        .unwrap()
+        .lag_forward
+    };
+    let p0 = [tf, ts, sig_f, a_f, rho_sf, rho_df];
+    let d1_rep = try_ndf_lag_convexity_forward(&NdfSettlementLagSpec {
+        delivery_forward: Dual::<6>::from_value(f0),
+        fixing_time: Dual::variable(tf, 0),
+        settlement_time: Dual::variable(ts, 1),
+        spot_volatility: Dual::from_value(sig_s),
+        domestic_volatility: Dual::from_value(sig_d),
+        foreign_volatility: Dual::variable(sig_f, 2),
+        domestic_mean_reversion: Dual::from_value(a_d),
+        foreign_mean_reversion: Dual::variable(a_f, 3),
+        correlation_spot_domestic: Dual::from_value(rho_sd),
+        correlation_spot_foreign: Dual::variable(rho_sf, 4),
+        correlation_domestic_foreign: Dual::variable(rho_df, 5),
+        inverse_usd_settlement: true,
+    })
+    .unwrap();
+    let h = 1e-6;
+    for i in 0..6 {
+        let mut up = p0;
+        let mut dn = p0;
+        up[i] += h;
+        dn[i] -= h;
+        let fd = (eval_p(up) - eval_p(dn)) / (2.0 * h);
+        assert!(
+            (d1_rep.lag_forward.d[i] - fd).abs() < 1e-8,
+            "Dual[{i}]={} vs fd={fd}",
+            d1_rep.lag_forward.d[i]
+        );
+    }
+
+    // Dual2<3> Hessian in (fixing_time, foreign_volatility, correlation_spot_foreign).
+    let d2_rep = try_ndf_lag_convexity_forward(&NdfSettlementLagSpec {
+        delivery_forward: Dual2::<3>::from_value(f0),
+        fixing_time: Dual2::variable(tf, 0),
+        settlement_time: Dual2::from_value(ts),
+        spot_volatility: Dual2::from_value(sig_s),
+        domestic_volatility: Dual2::from_value(sig_d),
+        foreign_volatility: Dual2::variable(sig_f, 1),
+        domestic_mean_reversion: Dual2::from_value(a_d),
+        foreign_mean_reversion: Dual2::from_value(a_f),
+        correlation_spot_domestic: Dual2::from_value(rho_sd),
+        correlation_spot_foreign: Dual2::variable(rho_sf, 2),
+        correlation_domestic_foreign: Dual2::from_value(rho_df),
+        inverse_usd_settlement: true,
+    })
+    .unwrap();
+    let idx_map = [0usize, 2, 4];
+    let h2 = 1e-4;
+    let base_v = eval_p(p0);
+    for a in 0..3 {
+        assert!((d2_rep.lag_forward.d1[a] - d1_rep.lag_forward.d[idx_map[a]]).abs() < 1e-13);
+        let mut up = p0;
+        let mut dn = p0;
+        up[idx_map[a]] += h2;
+        dn[idx_map[a]] -= h2;
+        let fd_aa = (eval_p(up) - 2.0 * base_v + eval_p(dn)) / (h2 * h2);
+        assert!(
+            (d2_rep.lag_forward.d2[a][a] - fd_aa).abs() < 1e-5,
+            "Dual2[{a}][{a}]={} vs fd={fd_aa}",
+            d2_rep.lag_forward.d2[a][a]
+        );
+        for b in (a + 1)..3 {
+            let (mut pp, mut pm, mut mp, mut mm) = (p0, p0, p0, p0);
+            pp[idx_map[a]] += h2;
+            pp[idx_map[b]] += h2;
+            pm[idx_map[a]] += h2;
+            pm[idx_map[b]] -= h2;
+            mp[idx_map[a]] -= h2;
+            mp[idx_map[b]] += h2;
+            mm[idx_map[a]] -= h2;
+            mm[idx_map[b]] -= h2;
+            let fd_ab = (eval_p(pp) - eval_p(pm) - eval_p(mp) + eval_p(mm)) / (4.0 * h2 * h2);
+            assert!(
+                (d2_rep.lag_forward.d2[a][b] - fd_ab).abs() < 1e-5,
+                "Dual2[{a}][{b}]={} vs fd={fd_ab}",
+                d2_rep.lag_forward.d2[a][b]
+            );
+        }
+    }
+
+    // TapeVar reverse mode + rollback on invalid correlation matrix.
+    let guard = TapeScope::guard();
+    let tv_in: [TapeVar; 6] = TapeScope::with_active(|t| std::array::from_fn(|i| t.input(p0[i])));
+    let tv_rep = try_ndf_lag_convexity_forward(&NdfSettlementLagSpec {
+        delivery_forward: TapeVar::from_f64(f0),
+        fixing_time: tv_in[0],
+        settlement_time: tv_in[1],
+        spot_volatility: TapeVar::from_f64(sig_s),
+        domestic_volatility: TapeVar::from_f64(sig_d),
+        foreign_volatility: tv_in[2],
+        domestic_mean_reversion: TapeVar::from_f64(a_d),
+        foreign_mean_reversion: tv_in[3],
+        correlation_spot_domestic: TapeVar::from_f64(rho_sd),
+        correlation_spot_foreign: tv_in[4],
+        correlation_domestic_foreign: tv_in[5],
+        inverse_usd_settlement: true,
+    })
+    .unwrap();
+    let grad = TapeScope::gradient_from(tv_rep.lag_forward);
+    for i in 0..6 {
+        assert!((grad.gradient(tv_in[i]) - d1_rep.lag_forward.d[i]).abs() < 1e-12);
+    }
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_ndf_lag_convexity_forward(&NdfSettlementLagSpec {
+            delivery_forward: TapeVar::from_f64(f0),
+            fixing_time: tv_in[0],
+            settlement_time: TapeVar::from_f64(0.5), // < fixing_time -> Err
+            spot_volatility: TapeVar::from_f64(sig_s),
+            domestic_volatility: TapeVar::from_f64(sig_d),
+            foreign_volatility: tv_in[2],
+            domestic_mean_reversion: TapeVar::from_f64(a_d),
+            foreign_mean_reversion: tv_in[3],
+            correlation_spot_domestic: TapeVar::from_f64(rho_sd),
+            correlation_spot_foreign: tv_in[4],
+            correlation_domestic_foreign: tv_in[5],
+            inverse_usd_settlement: true,
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

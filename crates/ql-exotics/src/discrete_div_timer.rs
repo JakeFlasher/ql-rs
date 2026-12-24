@@ -475,40 +475,44 @@ pub fn try_price_timer_option_analytic<T: Real>(
     s: &TimerOptionSpec<T>,
     h: &HestonParams<T>,
 ) -> Result<TimerOptionValuation<T>, &'static str> {
-    if [
-        s.spot,
-        s.strike,
-        s.rate,
-        s.div_yield,
-        s.variance_budget,
-        h.v0,
-        h.kappa,
-        h.theta,
-        h.sigma_v,
-        h.rho,
-    ]
-    .iter()
-    .any(|x| !x.all_lanes_finite())
-        || s.spot.val() <= 0.0
-        || s.strike.val() <= 0.0
-        || s.variance_budget.val() <= 0.0
-        || h.v0.val() <= 0.0
-        || h.theta.val() <= 0.0
-        || h.kappa.val() < 0.0
-        || h.sigma_v.val() < 0.0
-        || h.rho.val().abs() > 1.0
-        || (h.sigma_v.val() > 0.0 && h.kappa.val() < 1e-4)
-    {
-        return Err("unsupported timer approximation inputs");
-    }
-    let r = price_timer_option_analytic(s, h);
-    let t = r.effective_expiry.val();
-    let mean = (h.theta.val() + (h.v0.val() - h.theta.val()) * decay_ratio(h.kappa.val() * t)) * t;
-    if !r.npv.all_lanes_finite()
-        || !r.effective_expiry.all_lanes_finite()
-        || (mean - s.variance_budget.val()).abs() > 1e-11 * s.variance_budget.val()
-    {
-        return Err("unconverged or non-finite timer approximation");
-    }
-    Ok(r)
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if [
+            s.spot,
+            s.strike,
+            s.rate,
+            s.div_yield,
+            s.variance_budget,
+            h.v0,
+            h.kappa,
+            h.theta,
+            h.sigma_v,
+            h.rho,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
+            || s.spot.val() <= 0.0
+            || s.strike.val() <= 0.0
+            || s.variance_budget.val() <= 0.0
+            || h.v0.val() <= 0.0
+            || h.theta.val() <= 0.0
+            || h.kappa.val() < 0.0
+            || h.sigma_v.val() < 0.0
+            || h.rho.val().abs() > 1.0
+            || (h.sigma_v.val() > 0.0 && h.kappa.val() < 1e-4)
+        {
+            return Err("unsupported timer approximation inputs");
+        }
+        let r = price_timer_option_analytic(s, h);
+        let t = r.effective_expiry.val();
+        let mean =
+            (h.theta.val() + (h.v0.val() - h.theta.val()) * decay_ratio(h.kappa.val() * t)) * t;
+        if !r.npv.all_lanes_finite()
+            || !r.effective_expiry.all_lanes_finite()
+            || !r.variance_budget.all_lanes_finite()
+            || (mean - s.variance_budget.val()).abs() > 1e-11 * s.variance_budget.val()
+        {
+            return Err("unconverged or non-finite timer approximation");
+        }
+        Ok(r)
+    })
 }

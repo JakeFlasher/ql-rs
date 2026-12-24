@@ -1,7 +1,7 @@
 //! Plain in-advance stub coupons selecting one or two actual index deposits.
 //! At-par forecasts and timing/optionlet adjustments are not used here.
 use crate::{IborCouponValue, IndexMarket};
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::{RateIndex, RateIndexError, YieldTermStructure};
 use ql_time::{BusinessDayConvention, Date, DayCounter, Period, TimeError};
 use std::sync::Arc;
@@ -202,47 +202,50 @@ impl StubIborCoupon {
         gearing: T,
         spread: T,
     ) -> Result<IborCouponValue<T>, StubIborError> {
-        if !notional.is_finite()
-            || notional < 0.
-            || !gearing.all_lanes_finite()
-            || gearing.val() == 0.
-            || !spread.all_lanes_finite()
-        {
-            return Err(StubIborError::InvalidValue);
-        }
-        if markets.len() != self.components.len()
-            || markets
-                .iter()
-                .any(|m| m.as_of != markets[0].as_of || m.policy != markets[0].policy)
-        {
-            return Err(StubIborError::InvalidMarkets);
-        }
-        let mut fixing = T::zero();
-        for c in &self.components {
-            let m = markets
-                .iter()
-                .find(|m| m.history.index() == &*c.index)
-                .ok_or(StubIborError::InvalidMarkets)?;
-            let observed = c.index.fixing(
-                self.fixing,
-                m.as_of,
-                m.policy,
-                m.history,
-                m.forward,
-                m.curve_clock,
-            )?;
-            fixing = observed.mul_add(T::from_f64(c.weight), fixing);
-        }
-        let rate = gearing.mul_add(fixing, spread);
-        let amount = rate * self.accrual * notional;
-        if !fixing.all_lanes_finite() || !rate.all_lanes_finite() || !amount.all_lanes_finite() {
-            return Err(StubIborError::InvalidValue);
-        }
-        Ok(IborCouponValue {
-            fixing,
-            adjusted_fixing: fixing,
-            rate,
-            amount,
+        TapeScope::rollback_on_err(|| {
+            if !notional.is_finite()
+                || notional < 0.
+                || !gearing.all_lanes_finite()
+                || gearing.val() == 0.
+                || !spread.all_lanes_finite()
+            {
+                return Err(StubIborError::InvalidValue);
+            }
+            if markets.len() != self.components.len()
+                || markets
+                    .iter()
+                    .any(|m| m.as_of != markets[0].as_of || m.policy != markets[0].policy)
+            {
+                return Err(StubIborError::InvalidMarkets);
+            }
+            let mut fixing = T::zero();
+            for c in &self.components {
+                let m = markets
+                    .iter()
+                    .find(|m| m.history.index() == &*c.index)
+                    .ok_or(StubIborError::InvalidMarkets)?;
+                let observed = c.index.fixing(
+                    self.fixing,
+                    m.as_of,
+                    m.policy,
+                    m.history,
+                    m.forward,
+                    m.curve_clock,
+                )?;
+                fixing = observed.mul_add(T::from_f64(c.weight), fixing);
+            }
+            let rate = gearing.mul_add(fixing, spread);
+            let amount = rate * self.accrual * notional;
+            if !fixing.all_lanes_finite() || !rate.all_lanes_finite() || !amount.all_lanes_finite()
+            {
+                return Err(StubIborError::InvalidValue);
+            }
+            Ok(IborCouponValue {
+                fixing,
+                adjusted_fixing: fixing,
+                rate,
+                amount,
+            })
         })
     }
 }

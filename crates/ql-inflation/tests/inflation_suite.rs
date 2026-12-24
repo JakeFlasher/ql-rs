@@ -911,3 +911,103 @@ mod checked_bootstrap_tests {
         }
     }
 }
+
+#[test]
+fn yoy_black_zero_deflation_floor_is_continuous_and_exact() {
+    let base = Date::from_ymd(2025, 1, 1).unwrap();
+    let discount = FlatForwardCurve::new(base, 0.03);
+    let inflation = ZeroInflationCurve::new(
+        base,
+        100.0,
+        vec![1.0, 2.0, 3.0, 5.0],
+        vec![0.022, 0.024, 0.025, 0.026],
+        None,
+    );
+    let make = |k: f64, kind: YoYInflationCapFloorType| YoYInflationCapFloor {
+        notional: 1_000_000.0,
+        maturity_years: 5,
+        cap_rate: Some(k),
+        floor_rate: Some(k),
+        gearing: 1.0,
+        spread: 0.0,
+        cap_floor_type: kind,
+    };
+
+    // Exact 0% deflation floor under Black lognormal model with F > 0 is identically zero.
+    let vol = 0.25;
+    let floor_0 = price_yoy_inflation_capfloor(
+        &make(0.0, YoYInflationCapFloorType::Floor),
+        &discount,
+        &inflation,
+        vol,
+        YoYOptionletModel::Black,
+    );
+    assert_eq!(floor_0, 0.0);
+
+    // Continuity as K -> 0+: no discontinuity jump at K = 0.
+    let floor_tiny = price_yoy_inflation_capfloor(
+        &make(1e-6, YoYInflationCapFloorType::Floor),
+        &discount,
+        &inflation,
+        vol,
+        YoYOptionletModel::Black,
+    );
+    assert!(
+        (0.0..1e-10).contains(&floor_tiny),
+        "floor_tiny={floor_tiny}"
+    );
+
+    // Cap at K = 0% and K = -1% satisfies exact lognormal limit DF * (F - K) and put-call parity.
+    for k in [0.0, -0.01] {
+        let cap = price_yoy_inflation_capfloor(
+            &make(k, YoYInflationCapFloorType::Cap),
+            &discount,
+            &inflation,
+            vol,
+            YoYOptionletModel::Black,
+        );
+        let floor = price_yoy_inflation_capfloor(
+            &make(k, YoYInflationCapFloorType::Floor),
+            &discount,
+            &inflation,
+            vol,
+            YoYOptionletModel::Black,
+        );
+        let swap = YearOnYearInflationSwap {
+            notional: 1_000_000.0,
+            fixed_rate: k,
+            maturity_years: 5,
+            pay_fixed: true,
+        }
+        .npv(&discount, &inflation);
+        assert_eq!(floor, 0.0);
+        assert!((cap - swap).abs() < 1e-9, "k={k}: cap={cap} swap={swap}");
+    }
+
+    // AD Dual sensitivities at K = 0%: zero vega for both floor and cap.
+    let ad_disc = FlatForwardCurve::new(base, Dual::<1>::from_value(0.03));
+    let ad_infl = ZeroInflationCurve::new(
+        base,
+        100.0,
+        vec![1.0, 2.0],
+        vec![Dual::from_value(0.025), Dual::from_value(0.026)],
+        None,
+    );
+    let ad_floor = price_yoy_inflation_capfloor(
+        &YoYInflationCapFloor {
+            notional: Dual::from_value(1.0),
+            maturity_years: 2,
+            cap_rate: Some(Dual::from_value(0.0)),
+            floor_rate: Some(Dual::from_value(0.0)),
+            gearing: Dual::from_value(1.0),
+            spread: Dual::from_value(0.0),
+            cap_floor_type: YoYInflationCapFloorType::Floor,
+        },
+        &ad_disc,
+        &ad_infl,
+        Dual::<1>::variable(0.25, 0),
+        YoYOptionletModel::Black,
+    );
+    assert_eq!(ad_floor.val, 0.0);
+    assert_eq!(ad_floor.d[0], 0.0);
+}

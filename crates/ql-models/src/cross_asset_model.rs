@@ -10,6 +10,7 @@ pub mod implied_ts_and_lgm_eq;
 pub mod inf_cr;
 pub mod jy_and_cirpp;
 pub mod lgm1f;
+mod lgm_swaption_vega_par;
 
 pub use calibration::*;
 pub use com_implied_and_engine::*;
@@ -18,6 +19,7 @@ pub use fx_vega_par::*;
 pub use implied_ts_and_lgm_eq::*;
 pub use inf_cr::*;
 pub use jy_and_cirpp::*;
+pub use lgm_swaption_vega_par::*;
 pub use lgm1f::*;
 
 use crate::HwBondOptionError;

@@ -43,6 +43,174 @@ mod cms_spread_suite {
         );
         assert!(pv > 0.0);
     }
+
+    #[test]
+    fn cms_spread_shifted_convexity_normal_vol_and_negative_gearing() {
+        use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+
+        // 1. Shifted zero-rate convexity: swap_rate1 = 0 with shift1 = 0.03 has nonzero convexity
+        // matching exact -A'(0)/A(0) = tenor / 2.
+        let mut s_zero = spec();
+        s_zero.swap_rate1 = 0.0;
+        s_zero.shift1 = 0.03;
+        s_zero.vol1 = 0.25;
+        s_zero.fixing_time = 2.0;
+        s_zero.payment_time = 2.0;
+        s_zero.swap_tenor1 = 10.0;
+        s_zero.gearing2 = 0.0;
+        s_zero.mean_reversion = 0.0;
+        let (adj_fwd, _) = LognormalCmsSpreadPricer::coupon_rate_and_pv(&s_zero);
+        let expected_conv = 0.03_f64.powi(2) * 0.25_f64.powi(2) * 2.0 * 5.0;
+        assert!(
+            (adj_fwd - expected_conv).abs() < 1e-13,
+            "adj_fwd={adj_fwd} expected={expected_conv}"
+        );
+
+        // Payment delay (T_p > T_f) reduces CMS convexity adjustment by -Delta t (for a = 0).
+        let mut s_delayed = s_zero;
+        s_delayed.payment_time = 3.0; // dt = 1.0 -> factor = 5.0 - 1.0 = 4.0
+        let (adj_delayed, _) = LognormalCmsSpreadPricer::coupon_rate_and_pv(&s_delayed);
+        let expected_delayed = 0.03_f64.powi(2) * 0.25_f64.powi(2) * 2.0 * 4.0;
+        assert!(
+            (adj_delayed - expected_delayed).abs() < 1e-13,
+            "adj_delayed={adj_delayed} expected={expected_delayed}"
+        );
+        assert!(adj_delayed < adj_fwd);
+
+        // 2. Normal spread option parity & small-vol consistency with shifted-lognormal quadrature.
+        let s = spec();
+        let (fwd, _) = LognormalCmsSpreadPricer::coupon_rate_and_pv(&s);
+        for k in [-0.01, 0.0, 0.01, fwd, 0.03] {
+            let bc = LognormalCmsSpreadPricer::bachelier_spread_option_pv(&s, k, true);
+            let bf = LognormalCmsSpreadPricer::bachelier_spread_option_pv(&s, k, false);
+            assert!(
+                (bc - bf - s.discount_df * s.accrual_factor * (fwd - k)).abs() < 1e-13,
+                "normal parity failed at k={k}"
+            );
+        }
+        let mut s_small = s;
+        s_small.vol1 = 0.05;
+        s_small.vol2 = 0.05;
+        let (fwd_sm, _) = LognormalCmsSpreadPricer::coupon_rate_and_pv(&s_small);
+        let logn_atm = LognormalCmsSpreadPricer::caplet_pv(&s_small, fwd_sm);
+        let bach_atm = LognormalCmsSpreadPricer::bachelier_spread_option_pv(&s_small, fwd_sm, true);
+        assert!(
+            (logn_atm - bach_atm).abs() < 5e-3 * logn_atm,
+            "small-vol ATM lognormal={logn_atm} vs bachelier={bach_atm}"
+        );
+
+        // 3. Negative gearing1 < 0 maps cleanly to shifted Black put (no NaN) and satisfies
+        // exact sign-flip duality: caplet(-g1, -g2, -spread, -K) == floorlet(g1, g2, spread, K).
+        let mut s_pos = spec();
+        s_pos.shift1 = 0.02;
+        s_pos.shift2 = 0.02;
+        s_pos.spread = 0.005;
+        s_pos.mean_reversion = 0.05;
+        let mut s_neg = s_pos;
+        s_neg.gearing1 = -s_pos.gearing1;
+        s_neg.gearing2 = -s_pos.gearing2;
+        s_neg.spread = -s_pos.spread;
+        for k in [-0.01, 0.0, 0.015, 0.03] {
+            let cap_neg = LognormalCmsSpreadPricer::caplet_pv(&s_neg, -k);
+            let flr_pos = LognormalCmsSpreadPricer::floorlet_pv(&s_pos, k);
+            assert!(cap_neg.is_finite() && cap_neg >= 0.0);
+            assert!(
+                (cap_neg - flr_pos).abs() < 1e-12,
+                "k={k}: cap_neg={cap_neg} vs flr_pos={flr_pos}"
+            );
+        }
+        // AD Dual/Dual2/TapeVar check for negative gearing1.
+        let s_neg_d1 = CmsSpreadSpec {
+            fixing_time: Dual::<1>::from_value(s_neg.fixing_time),
+            payment_time: Dual::from_value(s_neg.payment_time),
+            accrual_factor: Dual::from_value(s_neg.accrual_factor),
+            discount_df: Dual::from_value(s_neg.discount_df),
+            gearing1: Dual::from_value(s_neg.gearing1),
+            gearing2: Dual::from_value(s_neg.gearing2),
+            spread: Dual::from_value(s_neg.spread),
+            swap_rate1: Dual::variable(s_neg.swap_rate1, 0),
+            swap_rate2: Dual::from_value(s_neg.swap_rate2),
+            vol1: Dual::from_value(s_neg.vol1),
+            vol2: Dual::from_value(s_neg.vol2),
+            rho: Dual::from_value(s_neg.rho),
+            shift1: Dual::from_value(s_neg.shift1),
+            shift2: Dual::from_value(s_neg.shift2),
+            mean_reversion: Dual::from_value(s_neg.mean_reversion),
+            annuity1: Dual::from_value(s_neg.annuity1),
+            annuity2: Dual::from_value(s_neg.annuity2),
+            swap_tenor1: s_neg.swap_tenor1,
+            swap_tenor2: s_neg.swap_tenor2,
+        };
+        let ad_cap = LognormalCmsSpreadPricer::caplet_pv(&s_neg_d1, Dual::from_value(-0.015));
+        let h = 1e-6;
+        let mut s_up = s_neg;
+        s_up.swap_rate1 += h;
+        let mut s_dn = s_neg;
+        s_dn.swap_rate1 -= h;
+        let fd = (LognormalCmsSpreadPricer::caplet_pv(&s_up, -0.015)
+            - LognormalCmsSpreadPricer::caplet_pv(&s_dn, -0.015))
+            / (2.0 * h);
+        assert!(ad_cap.all_lanes_finite());
+        assert!(
+            (ad_cap.d[0] - fd).abs() < 1e-7,
+            "AD {} vs FD {fd}",
+            ad_cap.d[0]
+        );
+
+        let guard = TapeScope::guard();
+        let r1_tv = TapeScope::with_active(|t| t.input(s_neg.swap_rate1));
+        let s_neg_tv = CmsSpreadSpec {
+            fixing_time: TapeVar::from_f64(s_neg.fixing_time),
+            payment_time: TapeVar::from_f64(s_neg.payment_time),
+            accrual_factor: TapeVar::from_f64(s_neg.accrual_factor),
+            discount_df: TapeVar::from_f64(s_neg.discount_df),
+            gearing1: TapeVar::from_f64(s_neg.gearing1),
+            gearing2: TapeVar::from_f64(s_neg.gearing2),
+            spread: TapeVar::from_f64(s_neg.spread),
+            swap_rate1: r1_tv,
+            swap_rate2: TapeVar::from_f64(s_neg.swap_rate2),
+            vol1: TapeVar::from_f64(s_neg.vol1),
+            vol2: TapeVar::from_f64(s_neg.vol2),
+            rho: TapeVar::from_f64(s_neg.rho),
+            shift1: TapeVar::from_f64(s_neg.shift1),
+            shift2: TapeVar::from_f64(s_neg.shift2),
+            mean_reversion: TapeVar::from_f64(s_neg.mean_reversion),
+            annuity1: TapeVar::from_f64(s_neg.annuity1),
+            annuity2: TapeVar::from_f64(s_neg.annuity2),
+            swap_tenor1: s_neg.swap_tenor1,
+            swap_tenor2: s_neg.swap_tenor2,
+        };
+        let tv_cap = LognormalCmsSpreadPricer::caplet_pv(&s_neg_tv, TapeVar::from_f64(-0.015));
+        let g = TapeScope::gradient_from(tv_cap).gradient(r1_tv);
+        assert!((g - fd).abs() < 1e-7);
+        let _ = guard.stop();
+
+        let _d2_check = LognormalCmsSpreadPricer::caplet_pv(
+            &CmsSpreadSpec {
+                fixing_time: Dual2::<1>::from_value(s_neg.fixing_time),
+                payment_time: Dual2::from_value(s_neg.payment_time),
+                accrual_factor: Dual2::from_value(s_neg.accrual_factor),
+                discount_df: Dual2::from_value(s_neg.discount_df),
+                gearing1: Dual2::from_value(s_neg.gearing1),
+                gearing2: Dual2::from_value(s_neg.gearing2),
+                spread: Dual2::from_value(s_neg.spread),
+                swap_rate1: Dual2::variable(s_neg.swap_rate1, 0),
+                swap_rate2: Dual2::from_value(s_neg.swap_rate2),
+                vol1: Dual2::from_value(s_neg.vol1),
+                vol2: Dual2::from_value(s_neg.vol2),
+                rho: Dual2::from_value(s_neg.rho),
+                shift1: Dual2::from_value(s_neg.shift1),
+                shift2: Dual2::from_value(s_neg.shift2),
+                mean_reversion: Dual2::from_value(s_neg.mean_reversion),
+                annuity1: Dual2::from_value(s_neg.annuity1),
+                annuity2: Dual2::from_value(s_neg.annuity2),
+                swap_tenor1: s_neg.swap_tenor1,
+                swap_tenor2: s_neg.swap_tenor2,
+            },
+            Dual2::from_value(-0.015),
+        );
+        assert!(_d2_check.all_lanes_finite());
+    }
 }
 
 mod rates_suite {
@@ -696,6 +864,204 @@ mod rfr_suite {
         assert!((left.alpha_hat - right.alpha_hat).abs() < 1e-11);
         assert!((left.rho_hat - right.rho_hat).abs() < 1e-11);
         assert!((left.nu_hat - right.nu_hat).abs() < 1e-11);
+    }
+
+    #[test]
+    fn turfus_willems_rfr_in_arrears_smile_matches_willems_shrinkage_skew_and_ad() {
+        use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+
+        // 1. Exact Willems (2020) vol-of-vol shrinkage at t1 = 0, rho = 0: nu_hat = sqrt(3/7) * nu.
+        let nu = 0.50;
+        let spec0 = TurfusWillemsRfrInArrearsSmileSpec {
+            accrual_start_t1: 0.0,
+            accrual_end_t2: 0.25,
+            forward_rfr_rate: 0.04,
+            strike_rate: 0.04,
+            discount_factor_t2: 0.99,
+            sabr_alpha: 0.05,
+            sabr_beta: 1.0,
+            sabr_rho: 0.0,
+            sabr_nu: nu,
+            hull_white_mean_reversion: 0.0,
+            notional: 1_000_000.0,
+        };
+        let rep0 = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(&spec0);
+        let expected_nu_hat = (3.0_f64 / 7.0).sqrt() * nu;
+        assert!(
+            (rep0.willems_effective_vol_of_vol - expected_nu_hat).abs() < 1e-13,
+            "nu_hat={} expected={expected_nu_hat}",
+            rep0.willems_effective_vol_of_vol
+        );
+        assert!(rep0.willems_effective_vol_of_vol < nu);
+
+        // 2. At kappa = 0 and ATM, matches willems_backward_sabr_implied_vol identically;
+        // ATM skew includes both Willems rho_hat/nu_hat shrinkage and CEV backbone.
+        let spec_cev = TurfusWillemsRfrInArrearsSmileSpec {
+            accrual_start_t1: 0.5,
+            accrual_end_t2: 1.0,
+            forward_rfr_rate: 0.04,
+            strike_rate: 0.04,
+            discount_factor_t2: 0.96,
+            sabr_alpha: 0.04,
+            sabr_beta: 0.5,
+            sabr_rho: -0.35,
+            sabr_nu: 0.45,
+            hull_white_mean_reversion: 0.0,
+            notional: 1_000_000.0,
+        };
+        let rep_cev = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(&spec_cev);
+        let ref_vol =
+            willems_backward_sabr_implied_vol(0.04, 0.04, 0.5, 1.0, 0.04, 0.5, -0.35, 0.45, 1.0);
+        assert!(
+            (rep_cev.in_arrears_implied_vol - ref_vol).abs() < 1e-12,
+            "in_vol={} ref_vol={ref_vol}",
+            rep_cev.in_arrears_implied_vol
+        );
+        // Verify CEV backbone contribution: with rho = 0, beta = 0.5, atm_skew is strictly negative
+        // and matches finite-difference d(sigma)/dK at small expiry.
+        let spec_backbone = TurfusWillemsRfrInArrearsSmileSpec {
+            accrual_start_t1: 0.0,
+            accrual_end_t2: 0.01,
+            sabr_rho: -0.3,
+            ..spec_cev
+        };
+        let rep_bb = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(&spec_backbone);
+        let hk = 1e-6;
+        let v_up = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(
+            &TurfusWillemsRfrInArrearsSmileSpec {
+                strike_rate: spec_backbone.strike_rate + hk,
+                ..spec_backbone
+            },
+        )
+        .in_arrears_implied_vol;
+        let v_dn = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(
+            &TurfusWillemsRfrInArrearsSmileSpec {
+                strike_rate: spec_backbone.strike_rate - hk,
+                ..spec_backbone
+            },
+        )
+        .in_arrears_implied_vol;
+        let fd_skew = (v_up - v_dn) / (2.0 * hk);
+        assert!(
+            (rep_bb.in_arrears_atm_skew - fd_skew).abs() < 2e-3 * fd_skew.abs().max(1.0),
+            "atm_skew={} vs fd_skew={fd_skew}",
+            rep_bb.in_arrears_atm_skew
+        );
+
+        // 3. Dual / Dual2 / TapeVar AD parity wrt sabr_nu and forward_rfr_rate.
+        let base = TurfusWillemsRfrInArrearsSmileSpec {
+            accrual_start_t1: 0.25,
+            accrual_end_t2: 0.75,
+            forward_rfr_rate: 0.035,
+            strike_rate: 0.03,
+            discount_factor_t2: 0.97,
+            sabr_alpha: 0.035,
+            sabr_beta: 0.5,
+            sabr_rho: -0.25,
+            sabr_nu: 0.40,
+            hull_white_mean_reversion: 0.08,
+            notional: 1_000_000.0,
+        };
+        let rep_d2 = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(
+            &TurfusWillemsRfrInArrearsSmileSpec {
+                accrual_start_t1: Dual2::<2>::from_value(base.accrual_start_t1),
+                accrual_end_t2: Dual2::from_value(base.accrual_end_t2),
+                forward_rfr_rate: Dual2::variable(base.forward_rfr_rate, 0),
+                strike_rate: Dual2::from_value(base.strike_rate),
+                discount_factor_t2: Dual2::from_value(base.discount_factor_t2),
+                sabr_alpha: Dual2::from_value(base.sabr_alpha),
+                sabr_beta: Dual2::from_value(base.sabr_beta),
+                sabr_rho: Dual2::from_value(base.sabr_rho),
+                sabr_nu: Dual2::variable(base.sabr_nu, 1),
+                hull_white_mean_reversion: Dual2::from_value(base.hull_white_mean_reversion),
+                notional: Dual2::from_value(base.notional),
+            },
+        );
+        let hf = 1e-6;
+        let hn = 1e-5;
+        let pv_f_up = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(
+            &TurfusWillemsRfrInArrearsSmileSpec {
+                forward_rfr_rate: base.forward_rfr_rate + hf,
+                ..base
+            },
+        )
+        .in_arrears_caplet_pv;
+        let pv_f_dn = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(
+            &TurfusWillemsRfrInArrearsSmileSpec {
+                forward_rfr_rate: base.forward_rfr_rate - hf,
+                ..base
+            },
+        )
+        .in_arrears_caplet_pv;
+        let pv_n_up = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(
+            &TurfusWillemsRfrInArrearsSmileSpec {
+                sabr_nu: base.sabr_nu + hn,
+                ..base
+            },
+        )
+        .in_arrears_caplet_pv;
+        let pv_n_dn = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(
+            &TurfusWillemsRfrInArrearsSmileSpec {
+                sabr_nu: base.sabr_nu - hn,
+                ..base
+            },
+        )
+        .in_arrears_caplet_pv;
+        let fd_f = (pv_f_up - pv_f_dn) / (2.0 * hf);
+        let fd_n = (pv_n_up - pv_n_dn) / (2.0 * hn);
+        assert!(
+            (rep_d2.in_arrears_caplet_pv.d1[0] - fd_f).abs() < 1e-4 * fd_f.abs().max(1.0),
+            "dPV/dF ad={} fd={fd_f}",
+            rep_d2.in_arrears_caplet_pv.d1[0]
+        );
+        assert!(
+            (rep_d2.in_arrears_caplet_pv.d1[1] - fd_n).abs() < 1e-4 * fd_n.abs().max(1.0),
+            "dPV/dnu ad={} fd={fd_n}",
+            rep_d2.in_arrears_caplet_pv.d1[1]
+        );
+        assert!(rep_d2.in_arrears_caplet_pv.all_lanes_finite());
+
+        let rep_d1 = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(
+            &TurfusWillemsRfrInArrearsSmileSpec {
+                accrual_start_t1: Dual::<1>::from_value(base.accrual_start_t1),
+                accrual_end_t2: Dual::from_value(base.accrual_end_t2),
+                forward_rfr_rate: Dual::variable(base.forward_rfr_rate, 0),
+                strike_rate: Dual::from_value(base.strike_rate),
+                discount_factor_t2: Dual::from_value(base.discount_factor_t2),
+                sabr_alpha: Dual::from_value(base.sabr_alpha),
+                sabr_beta: Dual::from_value(base.sabr_beta),
+                sabr_rho: Dual::from_value(base.sabr_rho),
+                sabr_nu: Dual::from_value(base.sabr_nu),
+                hull_white_mean_reversion: Dual::from_value(base.hull_white_mean_reversion),
+                notional: Dual::from_value(base.notional),
+            },
+        );
+        assert!(
+            (rep_d1.in_arrears_caplet_pv.d[0] - rep_d2.in_arrears_caplet_pv.d1[0]).abs() < 1e-9
+        );
+
+        let guard = TapeScope::guard();
+        let [f_tv, n_tv] =
+            TapeScope::with_active(|t| [t.input(base.forward_rfr_rate), t.input(base.sabr_nu)]);
+        let rep_tv = evaluate_turfus_willems_rfr_in_arrears_caplet_smile(
+            &TurfusWillemsRfrInArrearsSmileSpec {
+                accrual_start_t1: TapeVar::from_f64(base.accrual_start_t1),
+                accrual_end_t2: TapeVar::from_f64(base.accrual_end_t2),
+                forward_rfr_rate: f_tv,
+                strike_rate: TapeVar::from_f64(base.strike_rate),
+                discount_factor_t2: TapeVar::from_f64(base.discount_factor_t2),
+                sabr_alpha: TapeVar::from_f64(base.sabr_alpha),
+                sabr_beta: TapeVar::from_f64(base.sabr_beta),
+                sabr_rho: TapeVar::from_f64(base.sabr_rho),
+                sabr_nu: n_tv,
+                hull_white_mean_reversion: TapeVar::from_f64(base.hull_white_mean_reversion),
+                notional: TapeVar::from_f64(base.notional),
+            },
+        );
+        let grad = TapeScope::gradient_from(rep_tv.in_arrears_caplet_pv);
+        assert!((grad.gradient(f_tv) - rep_d2.in_arrears_caplet_pv.d1[0]).abs() < 1e-8);
+        assert!((grad.gradient(n_tv) - rep_d2.in_arrears_caplet_pv.d1[1]).abs() < 1e-8);
+        let _ = guard.stop();
     }
 
     #[test]

@@ -1111,11 +1111,19 @@ impl<const N: usize> Real for Dual<N> {
     }
     #[inline(always)]
     fn min_val(self, o: Self) -> Self {
-        if self.val <= o.val { self } else { o }
+        if o.val.is_nan() || self.val <= o.val {
+            self
+        } else {
+            o
+        }
     }
     #[inline(always)]
     fn max_val(self, o: Self) -> Self {
-        if self.val >= o.val { self } else { o }
+        if o.val.is_nan() || self.val >= o.val {
+            self
+        } else {
+            o
+        }
     }
 }
 
@@ -1968,10 +1976,18 @@ impl<const N: usize> Real for Dual2<N> {
         self.unary(p, first, second)
     }
     fn min_val(self, o: Self) -> Self {
-        if self.val <= o.val { self } else { o }
+        if o.val.is_nan() || self.val <= o.val {
+            self
+        } else {
+            o
+        }
     }
     fn max_val(self, o: Self) -> Self {
-        if self.val >= o.val { self } else { o }
+        if o.val.is_nan() || self.val >= o.val {
+            self
+        } else {
+            o
+        }
     }
 }
 

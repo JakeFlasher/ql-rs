@@ -177,3 +177,41 @@ fn negative_rate_american_engines_respect_no_arbitrage_duality_and_ad() {
     assert!(p_star.is_finite() && p_star > 0.0 && p_star <= 100.0);
     assert!((p_star * s_q_neg - 10_000.0).abs() < 1e-8);
 }
+
+#[test]
+fn american_implied_vol_rolls_back_tape_on_error() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_instruments::{american_implied_vol, american_implied_vol_typed};
+
+    let guard = TapeScope::guard();
+    let spot = TapeScope::with_active(|t| t.input(100.0));
+    let target = TapeScope::with_active(|t| t.input(0.5)); // below intrinsic for ITM put K=120
+    let before = TapeScope::with_active(|t| t.len());
+    assert!(
+        american_implied_vol(
+            target,
+            spot,
+            TapeVar::from_f64(120.0),
+            TapeVar::from_f64(0.03),
+            TapeVar::from_f64(0.0),
+            TapeVar::from_f64(1.0),
+            false,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(
+        american_implied_vol_typed(
+            target,
+            spot,
+            TapeVar::from_f64(120.0),
+            TapeVar::from_f64(0.03),
+            TapeVar::from_f64(0.0),
+            TapeVar::from_f64(1.0),
+            false,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
+}

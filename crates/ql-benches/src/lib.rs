@@ -43,6 +43,7 @@ pub use suites::wave_r14_simd_sota_parity::*;
 pub struct BenchmarkCli {
     pub scale: usize,
     pub write_report: bool,
+    pub extended: bool,
 }
 
 pub fn parse_benchmark_cli_args(
@@ -50,10 +51,12 @@ pub fn parse_benchmark_cli_args(
 ) -> Result<Option<BenchmarkCli>, String> {
     let mut scale = 5;
     let mut write_report = false;
+    let mut extended = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--write-report" => write_report = true,
+            "--extended" => extended = true,
             "--scale" => {
                 let value = args
                     .next()
@@ -75,18 +78,20 @@ pub fn parse_benchmark_cli_args(
     Ok(Some(BenchmarkCli {
         scale,
         write_report,
+        extended,
     }))
 }
 
 /// Shared entry point for the binary and the Cargo benchmark.
 pub fn run_benchmark_cli(args: impl IntoIterator<Item = String>) -> std::process::ExitCode {
     use std::process::ExitCode;
-    const USAGE: &str = "Usage: ql-benches [--scale N] [--write-report]";
+    const USAGE: &str = "Usage: ql-benches [--scale N] [--extended] [--write-report]";
     let cli = match parse_benchmark_cli_args(args) {
         Ok(Some(cli)) => cli,
         Ok(None) => {
             println!("{USAGE}");
             println!("  --scale N       set repetitions or fixture size by suite (default 5)");
+            println!("  --extended      run the 25 extended SOTA parity suites");
             println!("  --write-report  write the canonical BENCHMARK_RESULTS.md");
             return ExitCode::SUCCESS;
         }
@@ -95,7 +100,18 @@ pub fn run_benchmark_cli(args: impl IntoIterator<Item = String>) -> std::process
             return ExitCode::from(2);
         }
     };
-    if let Err(error) = publish_benchmarks(&run_all_benchmarks(cli.scale), cli.write_report) {
+    if cli.extended && cli.write_report {
+        eprintln!(
+            "error: --extended cannot be combined with --write-report (BENCHMARK_RESULTS.md tracks the canonical 210-suite catalog)\n{USAGE}"
+        );
+        return ExitCode::from(2);
+    }
+    let rows = if cli.extended {
+        run_extended_parity_suites(cli.scale)
+    } else {
+        run_all_benchmarks(cli.scale)
+    };
+    if let Err(error) = publish_benchmarks(&rows, cli.write_report) {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
     }

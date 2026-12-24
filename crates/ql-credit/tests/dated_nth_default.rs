@@ -296,4 +296,67 @@ fn heterogeneous_protection_follows_interior_hazard_knots_not_the_payment_freque
         * (lgds[0] * curves[0].default_probability(0., 1.)
             + lgds[1] * curves[1].default_probability(0., 1.));
     near(sum, unconditional, 2e-6);
+
+    // TapeScope rollback on error in DatedNthDefault::price_with_model.
+    let guard = ql_ad::TapeScope::guard_with_capacity(8_192);
+    let h_tv = ql_ad::TapeScope::with_active(|t| t.input(0.05));
+    let r_tv = ql_ad::TapeScope::with_active(|t| t.input(0.40));
+    let n_tv = ql_ad::TapeScope::with_active(|t| t.input(1e6));
+    let trade_tv = DatedNthDefault::new(
+        &ScheduleBuilder::new(
+            start,
+            start.add_days(365),
+            Period::Months(3),
+            Arc::new(c.clone()),
+        )
+        .convention(B::Following)
+        .termination_convention(B::Following)
+        .try_build()
+        .unwrap(),
+        Period::Months(3),
+        Dc::Act365Fixed,
+        pay(&c),
+        RankCreditTerms {
+            rank: 1,
+            side: ProtectionSide::Buyer,
+            notional: n_tv,
+            running_spread: ql_ad::TapeVar::from_f64(0.01),
+            upfront_fraction: ql_ad::TapeVar::from_f64(0.0),
+            upfront_date: start,
+            accrual_on_default: false,
+        },
+    )
+    .unwrap();
+    let surv_tv = SurvivalProbabilityCurve::new(start, vec![2.0], vec![h_tv]);
+    let disc_tv = FlatForwardCurve::new(start, ql_ad::TapeVar::from_f64(0.02));
+    let bad_law = FactorCopulaFamily::Clayton {
+        theta: ql_ad::TapeVar::from_f64(-1.0),
+    };
+    let name_tv = [RankName {
+        status: RankNameStatus::Alive {
+            curve: &surv_tv,
+            clock: &Dc::Act365Fixed,
+        },
+        recovery: r_tv,
+        claim_multiplier: ql_ad::TapeVar::from_f64(1.0),
+    }];
+    let before = ql_ad::TapeScope::with_active(|t| t.len());
+    assert!(
+        trade_tv
+            .price(
+                &name_tv,
+                RankCreditMarket {
+                    as_of: start,
+                    dates: SwapValuationDates::at(start),
+                    discount_clock: &Dc::Act365Fixed,
+                    surviving_copula: &bad_law,
+                    max_step_days: 30,
+                    default_payment: pay(&c),
+                },
+                &disc_tv,
+            )
+            .is_err()
+    );
+    assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
 }

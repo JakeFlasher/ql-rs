@@ -1,6 +1,7 @@
 use crate::calendar::ChinaExchangeCalendar;
 use crate::cashflows::{
-    ForwardRateCurve, ResolvedCoupon, exercise_accrued_amount, resolve_coupons_with_curve_at,
+    ForwardRateCurve, HistoricalFixingTable, ResolvedCoupon, exercise_accrued_amount,
+    resolve_coupons_with_curve_at, resolve_coupons_with_fixings_at,
 };
 use crate::contract::{
     ConversionEligibility, ConvertibleBondSpec, CorporateAction, DilutionTerms, InstrumentClass,
@@ -374,7 +375,16 @@ pub fn resolve_contract(
     valuation_date: Date,
     historical: Option<&CbHistoricalState<'_>>,
 ) -> Result<ResolvedConvertibleBond, CbPricingError> {
-    resolve_contract_inner(spec, calendar, valuation_date, historical, None, false)
+    resolve_contract_inner(
+        spec,
+        calendar,
+        valuation_date,
+        historical,
+        None,
+        None,
+        true,
+        false,
+    )
 }
 
 pub fn resolve_contract_with_forward_curve(
@@ -390,6 +400,31 @@ pub fn resolve_contract_with_forward_curve(
         valuation_date,
         historical,
         Some(forward_curve),
+        None,
+        true,
+        false,
+    )
+}
+
+/// Resolve a contract with strict checked historical floating-index fixings.
+/// Past floating resets (`fixing_date < valuation_date`) are looked up in
+/// `historical_fixings` and never silently overwritten by `forward_curve`.
+pub fn resolve_contract_with_floating_fixings(
+    spec: ValidatedContractSpec,
+    calendar: &ChinaExchangeCalendar,
+    valuation_date: Date,
+    historical: Option<&CbHistoricalState<'_>>,
+    forward_curve: Option<&ForwardRateCurve>,
+    historical_fixings: Option<&HistoricalFixingTable>,
+) -> Result<ResolvedConvertibleBond, CbPricingError> {
+    resolve_contract_inner(
+        spec,
+        calendar,
+        valuation_date,
+        historical,
+        forward_curve,
+        historical_fixings,
+        false,
         false,
     )
 }
@@ -403,15 +438,27 @@ pub fn resolve_contract_with_audit(
     valuation_date: Date,
     historical: Option<&CbHistoricalState<'_>>,
 ) -> Result<ResolvedConvertibleBond, CbPricingError> {
-    resolve_contract_inner(spec, calendar, valuation_date, historical, None, true)
+    resolve_contract_inner(
+        spec,
+        calendar,
+        valuation_date,
+        historical,
+        None,
+        None,
+        true,
+        true,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_contract_inner(
     spec: ValidatedContractSpec,
     calendar: &ChinaExchangeCalendar,
     valuation_date: Date,
     historical: Option<&CbHistoricalState<'_>>,
     forward_curve: Option<&ForwardRateCurve>,
+    historical_fixings: Option<&HistoricalFixingTable>,
+    allow_legacy_past_spot_clamp: bool,
     record_audit: bool,
 ) -> Result<ResolvedConvertibleBond, CbPricingError> {
     if valuation_date < spec.spec.issue_date || valuation_date > spec.spec.maturity_date {
@@ -426,8 +473,17 @@ fn resolve_contract_inner(
         )
         .into());
     }
-    let mut coupons =
-        resolve_coupons_with_curve_at(&spec, calendar, valuation_date, forward_curve)?;
+    let mut coupons = if allow_legacy_past_spot_clamp && historical_fixings.is_none() {
+        resolve_coupons_with_curve_at(&spec, calendar, valuation_date, forward_curve)?
+    } else {
+        resolve_coupons_with_fixings_at(
+            &spec,
+            calendar,
+            valuation_date,
+            forward_curve,
+            historical_fixings,
+        )?
+    };
     let (mut state, trigger_audit) = match historical {
         Some(input) => replay_historical_with_options(&spec, input, valuation_date, record_audit)?,
         None => (ConvertibleState::initial(&spec), Vec::new()),

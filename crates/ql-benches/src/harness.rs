@@ -154,6 +154,114 @@ where
     )
 }
 
+pub(crate) fn batched_config(scale: usize) -> BenchConfig {
+    let (warmup_iters, samples) = configured_counts(1, 3);
+    let effective_scale = if samples == 1 {
+        scale.max(1)
+    } else {
+        scale.max(1).saturating_mul(128)
+    };
+    BenchConfig {
+        warmup_iters,
+        samples,
+        iters_per_sample: if samples <= 3 {
+            effective_scale
+        } else {
+            effective_scale.saturating_mul(8)
+        },
+    }
+}
+
+/// Compare N-parameter central finite differences (2N + 1 scalar evaluations)
+/// against single-pass `Dual<N>` forward AD, hoisting specs via `FnMut`,
+/// preventing constant folding with `black_box`, and checking every output and
+/// partial derivative componentwise via `patch_row_parity`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_dual_fd_comparison<const N: usize, const M: usize, FScalar, FDual>(
+    id: &'static str,
+    description: &'static str,
+    cfg: BenchConfig,
+    tol: f64,
+    x0: [f64; N],
+    h: [f64; N],
+    mut scalar_eval: FScalar,
+    mut dual_eval: FDual,
+) -> ComparisonRow
+where
+    FScalar: FnMut([f64; N]) -> [f64; M],
+    FDual: FnMut([ql_ad::Dual<N>; N]) -> [ql_ad::Dual<N>; M],
+{
+    let mut row = {
+        let mut baseline = || {
+            let x = black_box(x0);
+            let step = black_box(h);
+            let base = scalar_eval(x);
+            let mut acc = base.iter().sum::<f64>();
+            for lane in 0..N {
+                let mut up = x;
+                let mut dn = x;
+                up[lane] += step[lane];
+                dn[lane] -= step[lane];
+                let vu = scalar_eval(up);
+                let vd = scalar_eval(dn);
+                let inv = 0.5 / step[lane];
+                for j in 0..M {
+                    acc += (vu[j] - vd[j]) * inv;
+                }
+            }
+            acc
+        };
+        let mut sota = || {
+            let x = black_box(x0);
+            let xd: [ql_ad::Dual<N>; N] =
+                std::array::from_fn(|i| ql_ad::Dual::<N>::variable(x[i], i));
+            let out = dual_eval(xd);
+            let mut acc = 0.0;
+            for v in &out {
+                acc += v.val;
+                for &d in &v.d {
+                    acc += d;
+                }
+            }
+            acc
+        };
+        run_comparison(id, description, cfg, tol, &mut baseline, &mut sota)
+    };
+    if cfg.samples == 0 || cfg.iters_per_sample == 0 {
+        return row;
+    }
+
+    // Componentwise parity check outside the timed loop across all M outputs
+    // and all M * N partial derivatives.
+    let base = scalar_eval(x0);
+    let xd: [ql_ad::Dual<N>; N] = std::array::from_fn(|i| ql_ad::Dual::<N>::variable(x0[i], i));
+    let ad = dual_eval(xd);
+    let mut max_err = checked_max_error(id, base.iter().zip(&ad).map(|(&b, a)| (b - a.val).abs()));
+    for lane in 0..N {
+        let mut up = x0;
+        let mut dn = x0;
+        up[lane] += h[lane];
+        dn[lane] -= h[lane];
+        let vu = scalar_eval(up);
+        let vd = scalar_eval(dn);
+        let inv = 0.5 / h[lane];
+        let lane_err = checked_max_error(
+            id,
+            (0..M).map(|j| {
+                let fd = (vu[j] - vd[j]) * inv;
+                (fd - ad[j].d[lane]).abs()
+            }),
+        );
+        max_err = max_err.max(lane_err);
+    }
+    assert!(
+        max_err <= tol,
+        "benchmark {id} componentwise AD vs FD parity failed: max_err={max_err:.3e}, tol={tol:.3e}"
+    );
+    patch_row_parity(&mut row, max_err);
+    row
+}
+
 // Keep the marker and the repeated workload together, including on empty rows.
 macro_rules! repeatability {
     (@prefix) => { "Repeatability only · " };

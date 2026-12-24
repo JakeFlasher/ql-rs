@@ -14,6 +14,12 @@ pub use mbs_and_cpi::*;
 pub use nss::*;
 pub mod mbs_cmo_path_oas;
 pub use mbs_cmo_path_oas::*;
+pub mod mbs_cmo_stochastic;
+pub use mbs_cmo_stochastic::{
+    StochasticCmoReport, StochasticCmoTrancheKind, StochasticCmoTrancheReport,
+    StochasticCmoTrancheSpec, StochasticMbsCmoError, StochasticMbsCmoSpec,
+    solve_stochastic_cmo_tranche_oas, try_price_stochastic_cmo_waterfall,
+};
 
 pub mod dated_cpi_bond;
 pub use dated_cpi_bond::*;

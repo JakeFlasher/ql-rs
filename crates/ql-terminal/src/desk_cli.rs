@@ -76,9 +76,8 @@ pub fn parse_scenario_cli_arg(raw: &str) -> Result<ScenarioKind, String> {
         "vol-spike" | "vol_spike" | "vol-shock" | "equity-crash" => {
             Ok(ScenarioKind::EquityCrashMinus15Pct)
         }
-        "curve-inversion" | "curve_inversion" | "rates-plus-50bp" | "rates" => {
-            Ok(ScenarioKind::RatesPlus50Bp)
-        }
+        "curve-inversion" | "curve_inversion" => Ok(ScenarioKind::CurveInversion),
+        "rates-plus-50bp" | "rates" => Ok(ScenarioKind::RatesPlus50Bp),
         "credit-blowout" | "credit_blowout" | "credit-widening" | "credit" => {
             Ok(ScenarioKind::CreditWideningPlus100Bp)
         }
@@ -137,6 +136,7 @@ fn scenario_sensitivity_scale(scenario: ScenarioKind) -> f64 {
     match scenario {
         ScenarioKind::Normal => 1.00,
         ScenarioKind::RatesPlus50Bp => 1.15,
+        ScenarioKind::CurveInversion => 1.20,
         ScenarioKind::EquityCrashMinus15Pct => 1.35,
         ScenarioKind::CreditWideningPlus100Bp => 1.25,
         ScenarioKind::StagflationPlus150Bp => 1.45,
@@ -191,7 +191,8 @@ fn cli_qccp_spec(scale: f64) -> QccpSpec<f64> {
     }
 }
 
-fn cli_frtb_context(
+/// Build the canonical CLI FRTB quote context for `market` and `scenario`.
+pub fn cli_frtb_context(
     market: &MarketSnapshot,
     scenario: ScenarioKind,
     currency: &str,
@@ -204,7 +205,7 @@ fn cli_frtb_context(
         parameter_version: parameter_version.into(),
         quotes: vec![
             QccpClearingQuoteCoordinate {
-                id: "ois-2y".into(),
+                id: "ois-1y".into(),
                 raw_value: market.ois_quotes[0],
                 unit: 0.01,
                 display_bump: 1.0e-4,

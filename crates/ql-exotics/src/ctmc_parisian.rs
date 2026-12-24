@@ -8,7 +8,7 @@
 //! conditional American optimal-stopping coupling of Liu, Yang & Zhang
 //! (`arXiv:2503.11053`, Theorem 3.1).
 
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_instruments::OptionType;
 use thiserror::Error;
 
@@ -2370,6 +2370,12 @@ fn solve_single_dense<T: Real>(
 pub fn price_ctmc_parisian<T: Real>(
     spec: &CtmcParisianSpec<T>,
 ) -> Result<CtmcParisianReport<T>, CtmcParisianError> {
+    TapeScope::rollback_on_err(|| price_ctmc_parisian_inner(spec))
+}
+
+fn price_ctmc_parisian_inner<T: Real>(
+    spec: &CtmcParisianSpec<T>,
+) -> Result<CtmcParisianReport<T>, CtmcParisianError> {
     check_positive(spec.spot, "spot")?;
     check_positive(spec.strike, "strike")?;
     check_positive(spec.barrier, "barrier")?;
@@ -2482,6 +2488,13 @@ pub fn price_ctmc_parisian<T: Real>(
         knock_out_price
     };
 
+    if ![price, knock_in_price, knock_out_price, ctmc_european_price]
+        .iter()
+        .all(Real::all_lanes_finite)
+    {
+        return Err(CtmcParisianError::SingularLinearSystem);
+    }
+
     Ok(CtmcParisianReport {
         price,
         knock_in_price,
@@ -2515,55 +2528,72 @@ fn excursion_mesh_step_f64<T: Real>(spec: &CtmcParisianSpec<T>) -> f64 {
 pub fn price_ctmc_parisian_richardson<T: Real>(
     spec: &CtmcParisianSpec<T>,
 ) -> Result<CtmcParisianReport<T>, CtmcParisianError> {
-    let coarse = price_ctmc_parisian(spec)?;
-    let fine_solver = match spec.solver_mode {
-        CtmcSolverMode::TridiagonalSchur { resolvent_steps } => CtmcSolverMode::TridiagonalSchur {
-            resolvent_steps: resolvent_steps * 2,
-        },
-        CtmcSolverMode::Auto if spec.dynamics.is_pure_diffusion() => {
-            CtmcSolverMode::TridiagonalSchur {
-                resolvent_steps: 96,
+    TapeScope::rollback_on_err(|| {
+        let coarse = price_ctmc_parisian_inner(spec)?;
+        let fine_solver = match spec.solver_mode {
+            CtmcSolverMode::TridiagonalSchur { resolvent_steps } => {
+                CtmcSolverMode::TridiagonalSchur {
+                    resolvent_steps: resolvent_steps * 2,
+                }
             }
+            CtmcSolverMode::Auto if spec.dynamics.is_pure_diffusion() => {
+                CtmcSolverMode::TridiagonalSchur {
+                    resolvent_steps: 96,
+                }
+            }
+            other => other,
+        };
+        let fine_spec = CtmcParisianSpec {
+            grid_states: spec.grid_states * 2,
+            solver_mode: fine_solver,
+            ..*spec
+        };
+        let fine = price_ctmc_parisian_inner(&fine_spec)?;
+
+        let h_c = excursion_mesh_step_f64(spec);
+        let h_f = excursion_mesh_step_f64(&fine_spec);
+        let r = (h_c / h_f).max(1.25);
+        let r2 = r * r;
+        let w_fine = r2 / (r2 - 1.0);
+        let w_coarse = 1.0 - w_fine;
+
+        let ctmc_european_price =
+            fine.ctmc_european_price * w_fine + coarse.ctmc_european_price * w_coarse;
+        let knock_in_price = fine.knock_in_price * w_fine + coarse.knock_in_price * w_coarse;
+        let knock_out_price = fine.knock_out_price * w_fine + coarse.knock_out_price * w_coarse;
+        let price = if spec.side.is_knock_in() {
+            knock_in_price
+        } else {
+            knock_out_price
+        };
+
+        if ![price, knock_in_price, knock_out_price, ctmc_european_price]
+            .iter()
+            .all(Real::all_lanes_finite)
+        {
+            return Err(CtmcParisianError::SingularLinearSystem);
         }
-        other => other,
-    };
-    let fine_spec = CtmcParisianSpec {
-        grid_states: spec.grid_states * 2,
-        solver_mode: fine_solver,
-        ..*spec
-    };
-    let fine = price_ctmc_parisian(&fine_spec)?;
 
-    let h_c = excursion_mesh_step_f64(spec);
-    let h_f = excursion_mesh_step_f64(&fine_spec);
-    let r = (h_c / h_f).max(1.25);
-    let r2 = r * r;
-    let w_fine = r2 / (r2 - 1.0);
-    let w_coarse = 1.0 - w_fine;
-
-    let ctmc_european_price =
-        fine.ctmc_european_price * w_fine + coarse.ctmc_european_price * w_coarse;
-    let knock_in_price = fine.knock_in_price * w_fine + coarse.knock_in_price * w_coarse;
-    let knock_out_price = fine.knock_out_price * w_fine + coarse.knock_out_price * w_coarse;
-    let price = if spec.side.is_knock_in() {
-        knock_in_price
-    } else {
-        knock_out_price
-    };
-
-    Ok(CtmcParisianReport {
-        price,
-        knock_in_price,
-        knock_out_price,
-        ctmc_european_price,
-        grid_states: fine.grid_states,
-        used_schur_reduction: fine.used_schur_reduction,
+        Ok(CtmcParisianReport {
+            price,
+            knock_in_price,
+            knock_out_price,
+            ctmc_european_price,
+            grid_states: fine.grid_states,
+            used_schur_reduction: fine.used_schur_reduction,
+        })
     })
 }
 
 /// Prices a two-sided Double Parisian option ($\tau_{L, D_1}^- \wedge \tau_{U, D_2}^+$)
 /// following Zhang & Li (`arXiv:2107.06605`, Appendix A.1).
 pub fn price_ctmc_double_parisian<T: Real>(
+    spec: &CtmcDoubleParisianSpec<T>,
+) -> Result<CtmcParisianReport<T>, CtmcParisianError> {
+    TapeScope::rollback_on_err(|| price_ctmc_double_parisian_inner(spec))
+}
+
+fn price_ctmc_double_parisian_inner<T: Real>(
     spec: &CtmcDoubleParisianSpec<T>,
 ) -> Result<CtmcParisianReport<T>, CtmcParisianError> {
     check_positive(spec.spot, "spot")?;
@@ -3002,6 +3032,13 @@ pub fn price_ctmc_double_parisian<T: Real>(
         CtmcDoubleParisianSide::KnockOut => knock_out_price,
     };
 
+    if ![price, knock_in_price, knock_out_price, ctmc_european_price]
+        .iter()
+        .all(Real::all_lanes_finite)
+    {
+        return Err(CtmcParisianError::SingularLinearSystem);
+    }
+
     Ok(CtmcParisianReport {
         price,
         knock_in_price,
@@ -3406,6 +3443,12 @@ fn eep_laplace_vector<T: Real>(
 pub fn price_ctmc_american_parisian<T: Real>(
     spec: &CtmcAmericanParisianSpec<T>,
 ) -> Result<CtmcAmericanParisianReport<T>, CtmcParisianError> {
+    TapeScope::rollback_on_err(|| price_ctmc_american_parisian_inner(spec))
+}
+
+fn price_ctmc_american_parisian_inner<T: Real>(
+    spec: &CtmcAmericanParisianSpec<T>,
+) -> Result<CtmcAmericanParisianReport<T>, CtmcParisianError> {
     if !spec.side.is_knock_in() {
         return Err(CtmcParisianError::InvalidParameter {
             field: "side",
@@ -3616,6 +3659,18 @@ pub fn price_ctmc_american_parisian<T: Real>(
     };
     let vanilla_american_price = eval_with_weights(&van_am_spatial, w_start, &w_lag);
     let price = european_parisian_price + early_exercise_premium;
+
+    if ![
+        price,
+        european_parisian_price,
+        vanilla_american_price,
+        early_exercise_premium,
+    ]
+    .iter()
+    .all(Real::all_lanes_finite)
+    {
+        return Err(CtmcParisianError::SingularLinearSystem);
+    }
 
     Ok(CtmcAmericanParisianReport {
         price,

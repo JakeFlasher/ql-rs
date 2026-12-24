@@ -2102,3 +2102,121 @@ fn snapshot_validate_rejects_mismatched_reference_dates_inverted_dates_and_no_fr
         curve_dc: dc,
     });
 }
+
+#[test]
+fn savine_dsl_note_sloped_and_inverted_curve_bucketed_dv01_and_cross_gamma_match_fd() {
+    let mut market = build_two_currency_snapshot();
+    // Create a steeply inverted USD OIS term structure across 1M/3M futures + 1Y/2Y OIS.
+    market.curve_groups[0].quotes[0] = 94.00; // 1M fut ~ 6.00%
+    market.curve_groups[0].quotes[1] = 94.50; // 3M fut ~ 5.50%
+    market.curve_groups[0].quotes[2] = 0.048; // 1Y OIS = 4.80%
+    market.curve_groups[0].quotes[3] = 0.032; // 2Y OIS = 3.20%
+
+    // Multi-date DSL script paying equity-linked cashflows at 0.25Y, 1.0Y, and 2.0Y.
+    let src = r#"
+        event 0.25 {
+            pay(10.0 + 0.25 * (spot(0) - 90.0) * smooth_step(spot(0), 95.0, 8.0), 0.25);
+        }
+        event 1.0 {
+            pay(25.0 + 0.40 * (spot(0) - 92.0) * smooth_step(spot(0), 98.0, 8.0), 1.0);
+        }
+        event 2.0 {
+            pay(100.0 + 0.60 * (spot(0) - 95.0) * smooth_step(spot(0), 102.0, 8.0), 2.0);
+        }
+    "#;
+    let ast = parse_script_dsl(src).unwrap();
+    let compiled = compile_dsl_fuzzy(&ast, 8.0, HistoricalFixings::default()).unwrap();
+
+    let gbm_note = MultiCurveTrade::SavineDslNote {
+        id: 101,
+        compiled: compiled.clone(),
+        currency_curves: vec![(0, 0)],
+        currency_fx_indices: vec![None],
+        horizon_override: None,
+        notional: 1_000.0,
+        scenario: DslScenarioSpec::GbmMonteCarlo {
+            n_paths: 16,
+            seed: 4242,
+            eq_indices: vec![0],
+            asset_currencies: vec![0],
+            dividend_yields: vec![0.01],
+        },
+    };
+    let det_note = MultiCurveTrade::SavineDslNote {
+        id: 102,
+        compiled,
+        currency_curves: vec![(0, 0)],
+        currency_fx_indices: vec![None],
+        horizon_override: None,
+        notional: 1_000.0,
+        scenario: DslScenarioSpec::DeterministicScenarios {
+            eq_indices: vec![0],
+            scenarios: vec![(0.5, vec![0.95, 1.02, 1.08]), (0.5, vec![1.05, 1.10, 1.18])],
+        },
+    };
+
+    let layout = market.risk_factor_layout();
+    let eq0_idx = layout.eq_spot_offset;
+    for note in [&gbm_note, &det_note] {
+        let res = MultiCurvePortfolioDag::new()
+            .evaluate_with_quote_hessian(std::slice::from_ref(note), &market)
+            .unwrap();
+
+        // Short (1M/3M futures), intermediate (1Y OIS), and terminal (2Y OIS) pillars must ALL be live.
+        for q_idx in 0..4 {
+            assert!(
+                res.quote_deltas[q_idx].abs() > 1e-1,
+                "trade {} expected non-zero USD OIS pillar {q_idx} delta on inverted curve, got {}",
+                note.id(),
+                res.quote_deltas[q_idx]
+            );
+            let h = if q_idx < 2 { 1e-4 } else { 1e-6 };
+            let mut up = market.clone();
+            let mut dn = market.clone();
+            up.curve_groups[0].quotes[q_idx] += h;
+            dn.curve_groups[0].quotes[q_idx] -= h;
+            let pv_up = MultiCurvePortfolioDag::new()
+                .evaluate_with_quote_hessian(std::slice::from_ref(note), &up)
+                .unwrap()
+                .total_npv;
+            let pv_dn = MultiCurvePortfolioDag::new()
+                .evaluate_with_quote_hessian(std::slice::from_ref(note), &dn)
+                .unwrap()
+                .total_npv;
+            let fd = (pv_up - pv_dn) / (2.0 * h);
+            let ad = res.quote_deltas[q_idx];
+            assert!(
+                (ad - fd).abs() <= 1e-5 * fd.abs().max(1.0),
+                "trade {} pillar {q_idx} delta mismatch: ad={ad:.12e}, fd={fd:.12e}",
+                note.id()
+            );
+        }
+
+        // Cross-gamma between 1Y OIS (pillar 2) and EQ0 spot must be non-zero and match 4-corner FD.
+        let h_r = 1e-5;
+        let h_s = 1e-3;
+        let eval_at = |dr: f64, ds: f64| {
+            let mut m = market.clone();
+            m.curve_groups[0].quotes[2] += dr;
+            m.eq_spots[0] += ds;
+            MultiCurvePortfolioDag::new()
+                .evaluate_with_quote_hessian(std::slice::from_ref(note), &m)
+                .unwrap()
+                .total_npv
+        };
+        let fd_cross = (eval_at(h_r, h_s) - eval_at(h_r, -h_s) - eval_at(-h_r, h_s)
+            + eval_at(-h_r, -h_s))
+            / (4.0 * h_r * h_s);
+        let ad_cross = res.quote_hessian[(2, eq0_idx)];
+        assert!(
+            ad_cross.abs() > 1e-2,
+            "trade {} expected non-zero (1Y OIS, EQ0) cross-gamma, got {ad_cross:.6e}",
+            note.id()
+        );
+        assert!(
+            (ad_cross - fd_cross).abs() <= 1e-4 * fd_cross.abs().max(1.0),
+            "trade {} cross-gamma mismatch: ad={ad_cross:.12e}, fd={fd_cross:.12e}",
+            note.id()
+        );
+    }
+}

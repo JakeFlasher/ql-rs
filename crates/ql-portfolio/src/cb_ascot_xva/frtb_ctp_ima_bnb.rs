@@ -1344,14 +1344,14 @@ pub fn prepare_frtb_ctp_ima_bnb<const Q: usize>(
 // ============================================================================
 
 #[derive(Clone, Copy, Debug)]
-struct GridIndices {
-    r: usize,
-    c: usize,
-    d: usize,
-    n: usize,
-    h: usize,
-    a: usize,
-    f: usize,
+pub(super) struct GridIndices {
+    pub(super) r: usize,
+    pub(super) c: usize,
+    pub(super) d: usize,
+    pub(super) n: usize,
+    pub(super) h: usize,
+    pub(super) a: usize,
+    pub(super) f: usize,
 }
 
 #[inline]
@@ -2296,14 +2296,14 @@ fn lift_scalar_to_dual_winner<const Q: usize>(
 // ============================================================================
 
 #[derive(Clone, Debug)]
-struct BoxRange {
-    r: Range<usize>,
-    c: Range<usize>,
-    d: Range<usize>,
-    n: Range<usize>,
-    h: Range<usize>,
-    a: Range<usize>,
-    f: Range<usize>,
+pub(super) struct BoxRange {
+    pub(super) r: Range<usize>,
+    pub(super) c: Range<usize>,
+    pub(super) d: Range<usize>,
+    pub(super) n: Range<usize>,
+    pub(super) h: Range<usize>,
+    pub(super) a: Range<usize>,
+    pub(super) f: Range<usize>,
 }
 
 impl BoxRange {
@@ -2461,16 +2461,14 @@ struct ImaDnBaseEnclosure {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SubtreeBounds {
-    reg_cap_lo: f64,
-    #[cfg(test)]
-    reg_cap_hi: f64,
-    obj_lo: f64,
-    #[cfg(test)]
-    obj_hi: f64,
+pub(super) struct SubtreeBounds {
+    pub(super) reg_cap_lo: f64,
+    pub(super) reg_cap_hi: f64,
+    pub(super) obj_lo: f64,
+    pub(super) obj_hi: f64,
 }
 
-struct BnbScratch {
+pub(super) struct BnbScratch {
     qccp: IvScratch,
     loss_intervals: Vec<(f64, f64)>,
     ctp_box_cache: BTreeMap<(usize, usize), (Iv, Iv)>,
@@ -2479,7 +2477,7 @@ struct BnbScratch {
 }
 
 impl BnbScratch {
-    fn new(q: usize) -> Self {
+    pub(super) fn new(q: usize) -> Self {
         Self {
             qccp: IvScratch::new(q),
             loss_intervals: Vec::with_capacity(64),
@@ -2928,7 +2926,7 @@ fn iv_eval_ima_acr_on_box<const Q: usize>(
     }
 }
 
-fn iv_eval_box<const Q: usize>(
+pub(super) fn iv_eval_box<const Q: usize>(
     p: &PreparedFrtbCtpImaBnb<Q>,
     b: &BoxRange,
     scratch: &mut BnbScratch,
@@ -3013,19 +3011,31 @@ fn iv_eval_box<const Q: usize>(
                 hi: rc_hi,
             },
             Iv::Finite { lo: o_lo, hi: o_hi },
-        ) => {
-            #[cfg(not(test))]
-            let _ = (rc_hi, o_hi);
-            Ok(Some(SubtreeBounds {
-                reg_cap_lo: rc_lo.next_down(),
-                #[cfg(test)]
-                reg_cap_hi: rc_hi.next_up(),
-                obj_lo: o_lo.next_down(),
-                #[cfg(test)]
-                obj_hi: o_hi.next_up(),
-            }))
-        }
+        ) => Ok(Some(SubtreeBounds {
+            reg_cap_lo: rc_lo.next_down(),
+            reg_cap_hi: rc_hi.next_up(),
+            obj_lo: o_lo.next_down(),
+            obj_hi: o_hi.next_up(),
+        })),
         _ => Ok(None),
+    }
+}
+
+pub(super) fn prepared_axes<const Q: usize>(p: &PreparedFrtbCtpImaBnb<Q>) -> &FrtbCtpImaBnbAxes {
+    &p.axes
+}
+
+pub(super) fn check_leaf_scalar_totals<const Q: usize>(
+    p: &PreparedFrtbCtpImaBnb<Q>,
+    idx: GridIndices,
+    scratch: &mut BnbScratch,
+) -> Result<Option<(f64, f64)>, FrtbCtpImaBnbError> {
+    match check_leaf_scalar(p, idx, &mut scratch.imcc_leaf_cache)? {
+        ScalarLeafOutcome::Feasible(boxed) => {
+            let (numbers, _) = *boxed;
+            Ok(Some((numbers.total_regulatory_capital, numbers.objective)))
+        }
+        ScalarLeafOutcome::CapInfeasible { .. } => Ok(None),
     }
 }
 
@@ -3654,307 +3664,4 @@ pub fn compare_frtb_ctp_ima_reports<const Q: usize>(
         parity_diff: max_diff,
         financial_bits_equal: bits && max_diff == 0.0,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cb_ascot_xva::qccp_clearing_frtb_bnb::QccpClearingQuoteCoordinate;
-    use ql_time::Date;
-    use ql_xva::{
-        FrtbCtpBucketSensitivityDelta, FrtbSecSbmBucket, FrtbSecSbmFactorMeta, QccpAccountEad,
-        QccpClientProtection, QccpDefaultFund, QccpRegulatoryProfile, QccpSubAccountIdentity,
-        build_csr_sec_intra_corr_matrix, csr_sec_ctp_default_risk_weight,
-    };
-
-    #[test]
-    fn subtree_interval_bounds_enclose_every_leaf_across_sub_boxes() {
-        let num_trades = 4;
-        let s_count = 24;
-        let risk_class_blocks: [[[Vec<Vec<f64>>; 3]; 5]; 5] = std::array::from_fn(|rc| {
-            std::array::from_fn(|lh| {
-                std::array::from_fn(|pr| {
-                    (0..s_count)
-                        .map(|s| {
-                            (0..num_trades)
-                                .map(|m| {
-                                    let phase =
-                                        (s as f64) * 0.29 + (rc + lh + pr + m) as f64 * 0.41;
-                                    (1.5 + 0.3 * (m as f64)) * phase.sin()
-                                        + if s < 3 { 2.2 + 0.2 * (rc as f64) } else { -0.1 }
-                                })
-                                .collect()
-                        })
-                        .collect()
-                })
-            })
-        });
-
-        let factors = vec![
-            FrtbSecSbmFactorMeta {
-                tranche_attachment: 0.0,
-                tranche_detachment: 0.03,
-                name_id: "CDX.IG".into(),
-                tenor_years: 5.0,
-                curve_id: "CDX.IG.5Y".into(),
-            },
-            FrtbSecSbmFactorMeta {
-                tranche_attachment: 0.0,
-                tranche_detachment: 1.0,
-                name_id: "CDX.IG".into(),
-                tenor_years: 5.0,
-                curve_id: "CDX.IG.5Y".into(),
-            },
-        ];
-        let rw1 = csr_sec_ctp_default_risk_weight(1).unwrap();
-        let corr = build_csr_sec_intra_corr_matrix(FrtbSecSbmRiskClass::CsrSecCtp, &factors);
-
-        let spec = FrtbCtpImaBnbSpec::<2> {
-            context: QccpClearingFrtbContext {
-                as_of: Date::from_ymd(2026, 4, 10).unwrap(),
-                scenario_tag: "Medium".into(),
-                reporting_currency: "USD".into(),
-                parameter_version: "mar21-mar22-mar33-cre54".into(),
-                quotes: vec![
-                    QccpClearingQuoteCoordinate {
-                        id: "ctp-ig-spread".into(),
-                        raw_value: 0.008,
-                        unit: 0.0001,
-                        display_bump: 1.0,
-                    },
-                    QccpClearingQuoteCoordinate {
-                        id: "ima-eq-vol".into(),
-                        raw_value: 0.015,
-                        unit: 0.0001,
-                        display_bump: 1.0,
-                    },
-                ],
-            },
-            ctp_drc: FrtbCtpDrcSpec {
-                positions: vec![FrtbCtpPosition {
-                    position_id: "tr-eq-0-3".into(),
-                    bucket_id: 1,
-                    pool_id: "CDX.IG".into(),
-                    maturity_years: 1.0,
-                    instrument: FrtbCtpInstrumentKind::Tranche {
-                        is_long: true,
-                        attachment: 0.0,
-                        detachment: 0.03,
-                        pool_notional: 100.0,
-                        market_value: 18.0,
-                        approach: SecTrancheCapitalApproach::SecSa {
-                            k_sa: 0.04,
-                            delinquent_ratio_w: 0.0,
-                            is_senior: false,
-                            is_stc: false,
-                            is_resecuritization: false,
-                        },
-                    },
-                }],
-            },
-            ctp_sbm: FrtbSecSbmSpec {
-                risk_class: FrtbSecSbmRiskClass::CsrSecCtp,
-                buckets: vec![FrtbSecSbmBucket {
-                    bucket_id: 1,
-                    delta_sensitivities: vec![60.0, 20.0],
-                    delta_risk_weights: vec![rw1, rw1],
-                    vega_sensitivities: vec![4.0, 2.0],
-                    vega_risk_weights: vec![0.35, 0.35],
-                    curvature_up_pnl: vec![-1.8, -0.6],
-                    curvature_down_pnl: vec![-2.6, -0.9],
-                    curvature_shock_weights: vec![rw1, rw1],
-                    intra_bucket_corr: corr,
-                    vega_intra_bucket_corr: None,
-                }],
-                custom_inter_bucket_corr: None,
-            },
-            ctp_hedges: vec![FrtbCtpHedgeLotSpec {
-                hedge_id: "idx-short".into(),
-                unit_drc_positions: vec![FrtbCtpPosition {
-                    position_id: "idx-h".into(),
-                    bucket_id: 1,
-                    pool_id: "CDX.IG".into(),
-                    maturity_years: 1.0,
-                    instrument: FrtbCtpInstrumentKind::UntranchedIndex {
-                        is_long: false,
-                        index_notional: 50.0,
-                        mtm_pnl: 0.0,
-                        lgd: 0.60,
-                        default_risk_weight: 0.02,
-                    },
-                }],
-                unit_sbm_deltas: vec![FrtbCtpBucketSensitivityDelta {
-                    bucket_id: 1,
-                    delta_per_lot: vec![-15.0, -25.0],
-                    vega_per_lot: vec![-1.0, -0.5],
-                    curvature_up_pnl_per_lot: vec![0.4, 0.2],
-                    curvature_down_pnl_per_lot: vec![0.6, 0.3],
-                }],
-            }],
-            ctp_hedge_unit_costs: vec![0.35],
-            num_trades,
-            risk_class_blocks,
-            desks: vec![
-                FrtbImaDeskSpec {
-                    desk_id: "rates-green".into(),
-                    plat_zone: PlatZone::Green,
-                    standalone_sa_capital: 42.0,
-                    drc_ima_contribution: 3.5,
-                    trade_indices: vec![0, 1],
-                },
-                FrtbImaDeskSpec {
-                    desk_id: "credit-amber".into(),
-                    plat_zone: PlatZone::Amber,
-                    standalone_sa_capital: 35.0,
-                    drc_ima_contribution: 2.5,
-                    trade_indices: vec![2],
-                },
-                FrtbImaDeskSpec {
-                    desk_id: "exotics-red".into(),
-                    plat_zone: PlatZone::Red,
-                    standalone_sa_capital: 12.0,
-                    drc_ima_contribution: 1.5,
-                    trade_indices: vec![3],
-                },
-            ],
-            nmrf_options: vec![FrtbNmrfVendorOption {
-                bucket_id: "nmrf-cms-basis".into(),
-                contribution: TradeNmrfContribution::NonIdiosyncratic(vec![4.0, 2.0, 3.0, 1.0]),
-                modellable_imcc_impact_scale: 0.20,
-                vendor_subscription_cost: 1.25,
-            }],
-            bank_wide_var_99_exceptions: 5,
-            prior_59_days_imcc_ses: None,
-            qccp: QccpSpec {
-                profile: QccpRegulatoryProfile::BaselCre54,
-                accounts: vec![
-                    QccpAccountEad {
-                        account_id: "house".into(),
-                        member_id: "cm-1".into(),
-                        identity: QccpSubAccountIdentity::House,
-                        ead: 90.0,
-                        client_protection: None,
-                    },
-                    QccpAccountEad {
-                        account_id: "client".into(),
-                        member_id: "cm-1".into(),
-                        identity: QccpSubAccountIdentity::Client,
-                        ead: 70.0,
-                        client_protection: Some(QccpClientProtection::Protected),
-                    },
-                ],
-                default_funds: vec![QccpDefaultFund {
-                    member_id: "cm-1".into(),
-                    member_prefunded: 15.0,
-                    ccp_own_prefunded: 25.0,
-                }],
-                non_qccp_cap: None,
-            },
-            axes: FrtbCtpImaBnbAxes {
-                routes: vec![
-                    QccpClearingFrtbRoute::Bilateral,
-                    QccpClearingFrtbRoute::Qccp,
-                ],
-                ctp_hedge_lots: vec![vec![0.0], vec![1.0]],
-                desk_ima_masks: vec![0b000, 0b001, 0b011],
-                nmrf_subscription_masks: vec![0b0, 0b1],
-                quote_hedges: vec![vec![0.0, 0.0], vec![0.01, -0.005]],
-                client_account_routes: vec![None, Some(1)],
-                default_fund_routes: vec![0],
-            },
-            capital_cap: None,
-        };
-
-        let p = prepare_frtb_ctp_ima_bnb(&spec).unwrap();
-        let mut scratch = BnbScratch::new(2);
-        let mut checked = 0usize;
-
-        for r0 in 0..p.axes.routes.len() {
-            for r1 in (r0 + 1)..=p.axes.routes.len() {
-                for c0 in 0..p.axes.ctp_hedge_lots.len() {
-                    for c1 in (c0 + 1)..=p.axes.ctp_hedge_lots.len() {
-                        for d0 in 0..p.axes.desk_ima_masks.len() {
-                            for d1 in (d0 + 1)..=p.axes.desk_ima_masks.len() {
-                                for n0 in 0..p.axes.nmrf_subscription_masks.len() {
-                                    for n1 in (n0 + 1)..=p.axes.nmrf_subscription_masks.len() {
-                                        let bx = BoxRange {
-                                            r: r0..r1,
-                                            c: c0..c1,
-                                            d: d0..d1,
-                                            n: n0..n1,
-                                            h: 0..p.axes.quote_hedges.len(),
-                                            a: 0..p.axes.client_account_routes.len(),
-                                            f: 0..1,
-                                        };
-                                        let bounds =
-                                            iv_eval_box(&p, &bx, &mut scratch).unwrap().unwrap();
-                                        checked += 1;
-                                        for r in r0..r1 {
-                                            for c in c0..c1 {
-                                                for d in d0..d1 {
-                                                    for n in n0..n1 {
-                                                        for h in 0..p.axes.quote_hedges.len() {
-                                                            for a in 0..p
-                                                                .axes
-                                                                .client_account_routes
-                                                                .len()
-                                                            {
-                                                                let idx = GridIndices {
-                                                                    r,
-                                                                    c,
-                                                                    d,
-                                                                    n,
-                                                                    h,
-                                                                    a,
-                                                                    f: 0,
-                                                                };
-                                                                if let ScalarLeafOutcome::Feasible(
-                                                                    boxed,
-                                                                ) = check_leaf_scalar(
-                                                                    &p,
-                                                                    idx,
-                                                                    &mut scratch.imcc_leaf_cache,
-                                                                )
-                                                                .unwrap()
-                                                                {
-                                                                    let (numbers, _) = *boxed;
-                                                                    assert!(
-                                                                        bounds.reg_cap_lo
-                                                                            <= numbers
-                                                                                .total_regulatory_capital
-                                                                            && numbers
-                                                                                .total_regulatory_capital
-                                                                                <= bounds.reg_cap_hi,
-                                                                        "reg_cap={} outside [{}, {}]",
-                                                                        numbers.total_regulatory_capital,
-                                                                        bounds.reg_cap_lo,
-                                                                        bounds.reg_cap_hi
-                                                                    );
-                                                                    assert!(
-                                                                        bounds.obj_lo
-                                                                            <= numbers.objective
-                                                                            && numbers.objective
-                                                                                <= bounds.obj_hi,
-                                                                        "obj={} outside [{}, {}]",
-                                                                        numbers.objective,
-                                                                        bounds.obj_lo,
-                                                                        bounds.obj_hi
-                                                                    );
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        assert!(checked > 100);
-    }
 }

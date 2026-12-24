@@ -212,6 +212,9 @@ impl<T: Real> FlatForwardInterpolator<T> {
 }
 impl<T: Real> Interpolator1D<T> for FlatForwardInterpolator<T> {
     fn eval(&self, z: T) -> T {
+        if z.val().is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         let n = self.x.len().min(self.log_y.len());
         if n < 2 {
             return self.log_y.first().copied().unwrap_or_else(T::zero).exp();
@@ -285,6 +288,9 @@ impl<T: Real> MonotoneCubicInterpolator<T> {
 }
 impl<T: Real> Interpolator1D<T> for MonotoneCubicInterpolator<T> {
     fn eval(&self, z: T) -> T {
+        if z.val().is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         let n = self.x.len().min(self.y.len()).min(self.slopes.len());
         if n < 2 {
             return self.y.first().copied().unwrap_or_else(T::zero);
@@ -304,6 +310,9 @@ impl<T: Real> Interpolator1D<T> for MonotoneCubicInterpolator<T> {
         h00 * y[i] + h10 * (slopes[i] * h) + h01 * y[i + 1] + h11 * (slopes[i + 1] * h)
     }
     fn derivative(&self, z: T) -> T {
+        if z.val().is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         let n = self.x.len().min(self.y.len()).min(self.slopes.len());
         if n < 2 {
             return T::zero();
@@ -341,6 +350,9 @@ impl<T: Real> NaturalCubicSpline<T> {
 }
 impl<T: Real> Interpolator1D<T> for NaturalCubicSpline<T> {
     fn eval(&self, z: T) -> T {
+        if z.val().is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         let n = self.x.len().min(self.y.len()).min(self.second.len());
         if n < 2 {
             return self.y.first().copied().unwrap_or_else(T::zero);
@@ -357,6 +369,9 @@ impl<T: Real> Interpolator1D<T> for NaturalCubicSpline<T> {
             + ((a * a * a - a) * second[i] + (b * b * b - b) * second[i + 1]) * (h * h / 6.0)
     }
     fn derivative(&self, z: T) -> T {
+        if z.val().is_nan() {
+            return T::from_f64(f64::NAN);
+        }
         let n = self.x.len().min(self.y.len()).min(self.second.len());
         if n < 2 {
             return T::zero();

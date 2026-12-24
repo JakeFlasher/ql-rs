@@ -3800,7 +3800,7 @@ mod checked_numerical_repairs_v16 {
 mod dag_convertible_suite {
     use super::common::{default_convertible_market as market, default_convertible_trade};
     use ql_ad::Real;
-    use ql_curves::{DiscountCurve, YieldTermStructure};
+    use ql_curves::YieldTermStructure;
     use ql_fixed_income::{
         ConvertibleBondSpec, NoticePeriodConvertibleSpec, price_convertible_bond_with_notice,
     };
@@ -3844,73 +3844,161 @@ mod dag_convertible_suite {
     fn convertible_value_and_risk_match_full_ad_and_repricing() {
         let market = market();
         let trade = convertible();
-        let curves = build_curve_system(&market);
-        let mut dag = PortfolioDag::new();
-        dag.try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &market)
+
+        // 1. On an identically flat zero OIS curve (all P(0, t) = 1), per-step curve
+        // discounting must match the constant-rate notice-period convertible pricer
+        // to machine precision.
+        let mut flat_market = market.clone();
+        flat_market.ois_quotes = [0.0, 0.0, 0.0];
+        let flat_curves = build_curve_system(&flat_market);
+        let mut flat_dag = PortfolioDag::new();
+        flat_dag
+            .try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &flat_market)
             .unwrap();
-        let value = dag.cached_trade_valuation(6).unwrap().clone();
-        assert_eq!(value.id, 6);
-        assert!(value.npv > 5_000_000.0);
-        assert!(value.eq_delta > 0.0);
-        assert_eq!(value.par_dv01.len(), 6);
-        assert!(value.par_dv01[..3].iter().any(|x| x.abs() > 1.0));
-        assert!(value.par_dv01[3..].iter().all(|x| x.abs() < 1e-8));
-
-        let (pv, risk) = curves.value_and_par_dv01(|params| {
-            let ois = DiscountCurve::new(
-                market.ref_date,
-                curves.curves[0].times.clone(),
-                params[..curves.ois_pillars].to_vec(),
-            );
-            let rate = -ois.discount_factor(5.0).ln() / 5.0;
-            price_convertible_bond_with_notice(
-                &notice_spec(ql_ad::TapeVar::from_f64(market.eq_spot), rate),
-                24,
-                24,
-            )
-            .0 * 50_000.0
-        });
-        assert_close(value.npv, pv, 1e-12);
-        for (actual, expected) in value.par_dv01.iter().zip(risk) {
-            assert_close(*actual, expected, 1e-10);
-        }
-
-        let rate = -curves.curves[0].discount_factor(5.0).ln() / 5.0;
+        let flat_value = flat_dag.cached_trade_valuation(6).unwrap().clone();
+        let flat_rate = -flat_curves.curves[0].discount_factor(5.0).ln() / 5.0;
         let spot_bump = 1e-3;
-        let price = |spot| {
-            price_convertible_bond_with_notice(&notice_spec(spot, rate), 24, 24).0 * 50_000.0
+        let flat_price = |spot| {
+            price_convertible_bond_with_notice(&notice_spec(spot, flat_rate), 24, 24).0 * 50_000.0
         };
-        assert_close(value.npv, price(market.eq_spot), 1e-12);
+        assert_close(flat_value.npv, flat_price(flat_market.eq_spot), 1e-12);
         assert_close(
-            value.eq_delta,
-            (price(market.eq_spot + spot_bump) - price(market.eq_spot - spot_bump))
+            flat_value.eq_delta,
+            (flat_price(flat_market.eq_spot + spot_bump)
+                - flat_price(flat_market.eq_spot - spot_bump))
                 / (2.0 * spot_bump),
             1e-7,
         );
-        for pillar in 0..6 {
-            let mut up = market.clone();
-            let mut down = market.clone();
-            let bump = 1e-6;
-            if pillar < 3 {
-                up.ois_quotes[pillar] += bump;
-                down.ois_quotes[pillar] -= bump;
-            } else {
-                up.fwd_quotes[pillar - 3] += bump;
-                down.fwd_quotes[pillar - 3] -= bump;
+
+        // 2. On sloped and inverted OIS curves, every intermediate OIS pillar (1Y, 2Y, 5Y)
+        // must carry non-zero exact bucketed DV01 matching bump-and-reprice central FD,
+        // and the PV must differ from the flat terminal-rate collapse.
+        let mut inverted_market = market.clone();
+        inverted_market.ois_quotes = [0.055, 0.042, 0.025];
+        for case_market in [&market, &inverted_market] {
+            let mut dag = PortfolioDag::new();
+            dag.try_evaluate_portfolio_typed(std::slice::from_ref(&trade), case_market)
+                .unwrap();
+            let value = dag.cached_trade_valuation(6).unwrap().clone();
+            assert_eq!(value.id, 6);
+            assert!(value.npv > 4_000_000.0);
+            assert!(value.eq_delta > 0.0);
+            assert_eq!(value.par_dv01.len(), 6);
+            for (pillar, &dv01) in value.par_dv01.iter().enumerate().take(3) {
+                assert!(
+                    dv01.abs() > 1.0,
+                    "expected non-zero OIS pillar {pillar} DV01 on sloped/inverted curve, got {dv01}"
+                );
             }
-            let up_pv = PortfolioDag::new()
-                .try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &up)
+            assert!(value.par_dv01[3..].iter().all(|x| x.abs() < 1e-8));
+
+            let curves = build_curve_system(case_market);
+            let collapsed_rate = -curves.curves[0].discount_factor(5.0).ln() / 5.0;
+            let collapsed_pv = price_convertible_bond_with_notice(
+                &notice_spec(case_market.eq_spot, collapsed_rate),
+                24,
+                24,
+            )
+            .0 * 50_000.0;
+            assert!(
+                (value.npv - collapsed_pv).abs() > 100.0,
+                "term-structure convertible PV {} should differ from collapsed terminal-rate PV {}",
+                value.npv,
+                collapsed_pv
+            );
+
+            let mut up_spot = case_market.clone();
+            let mut dn_spot = case_market.clone();
+            up_spot.eq_spot += spot_bump;
+            dn_spot.eq_spot -= spot_bump;
+            let spot_up = PortfolioDag::new()
+                .try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &up_spot)
                 .unwrap()
                 .total_npv;
-            let down_pv = PortfolioDag::new()
-                .try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &down)
+            let spot_dn = PortfolioDag::new()
+                .try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &dn_spot)
                 .unwrap()
                 .total_npv;
             assert_close(
-                value.par_dv01[pillar],
-                (up_pv - down_pv) / (2.0 * bump),
-                1e-4,
+                value.eq_delta,
+                (spot_up - spot_dn) / (2.0 * spot_bump),
+                1e-7,
             );
+
+            for pillar in 0..6 {
+                let mut up = case_market.clone();
+                let mut down = case_market.clone();
+                let bump = 1e-6;
+                if pillar < 3 {
+                    up.ois_quotes[pillar] += bump;
+                    down.ois_quotes[pillar] -= bump;
+                } else {
+                    up.fwd_quotes[pillar - 3] += bump;
+                    down.fwd_quotes[pillar - 3] -= bump;
+                }
+                let up_pv = PortfolioDag::new()
+                    .try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &up)
+                    .unwrap()
+                    .total_npv;
+                let down_pv = PortfolioDag::new()
+                    .try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &down)
+                    .unwrap()
+                    .total_npv;
+                assert_close(
+                    value.par_dv01[pillar],
+                    (up_pv - down_pv) / (2.0 * bump),
+                    1e-4,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scripted_note_sloped_and_inverted_curve_bucketed_dv01_matches_fd() {
+        let mut inverted = market();
+        inverted.ois_quotes = [0.055, 0.042, 0.022];
+        let program =
+            ql_scripting::BytecodeProgram::compile(&ql_scripting::ScriptedProduct::autocallable(
+                vec![0.5, 1.0, 2.0, 3.5, 5.0],
+                115.0,
+                85.0,
+                0.05,
+                100.0,
+                75.0,
+                100_000.0,
+            ));
+        let trade = PortfolioTrade::ScriptedNote {
+            id: 77,
+            program,
+            expiry: 5.0,
+        };
+        let mut dag = PortfolioDag::new();
+        dag.try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &inverted)
+            .unwrap();
+        let val = dag.cached_trade_valuation(77).unwrap().clone();
+        assert_eq!(val.par_dv01.len(), 6);
+        for (pillar, &dv01) in val.par_dv01.iter().enumerate().take(3) {
+            assert!(
+                dv01.abs() > 1.0,
+                "expected non-zero OIS pillar {pillar} DV01 on inverted curve for ScriptedNote, got {dv01}"
+            );
+        }
+        assert!(val.par_dv01[3..].iter().all(|x| x.abs() < 1e-8));
+        let bump = 1e-6;
+        for pillar in 0..3 {
+            let mut up = inverted.clone();
+            let mut dn = inverted.clone();
+            up.ois_quotes[pillar] += bump;
+            dn.ois_quotes[pillar] -= bump;
+            let pv_up = PortfolioDag::new()
+                .try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &up)
+                .unwrap()
+                .total_npv;
+            let pv_dn = PortfolioDag::new()
+                .try_evaluate_portfolio_typed(std::slice::from_ref(&trade), &dn)
+                .unwrap()
+                .total_npv;
+            assert_close(val.par_dv01[pillar], (pv_up - pv_dn) / (2.0 * bump), 1e-5);
         }
     }
 
@@ -5140,5 +5228,67 @@ mod risk_and_execution_hardening_suite {
             .is_err()
         );
         assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        // 9. P1 safety guards: non-panicking Hill/Pickands, Potters-Bouchaud RIE, and EVaR.
+        let bad_hill = ql_portfolio::EmbrechtsHillPickandsSubexponentialSpec {
+            loss_samples: vec![1.0, 2.0, 3.0],
+            tail_order_k: 2,
+            extreme_tail_prob: 0.01,
+            portfolio_positions_count: 4,
+        };
+        let hill_zero =
+            ql_portfolio::evaluate_embrechts_hill_pickands_and_subexponential_tail(&bad_hill);
+        assert_eq!(hill_zero.hill_xi_tail_index, 0.0);
+        let overflow_hill = ql_portfolio::EmbrechtsHillPickandsSubexponentialSpec {
+            loss_samples: vec![1.0, 2.0, 3.0, 4.0],
+            tail_order_k: usize::MAX,
+            extreme_tail_prob: 0.01,
+            portfolio_positions_count: 1,
+        };
+        assert_eq!(
+            ql_portfolio::evaluate_embrechts_hill_pickands_and_subexponential_tail(&overflow_hill)
+                .weissman_extreme_var,
+            0.0
+        );
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            ql_portfolio::try_evaluate_embrechts_hill_pickands_and_subexponential_tail(
+                &ql_portfolio::EmbrechtsHillPickandsSubexponentialSpec {
+                    loss_samples: vec![tv_one, tv_two],
+                    tail_order_k: 1,
+                    extreme_tail_prob: tv_small,
+                    portfolio_positions_count: 2,
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        let empty_rie = ql_portfolio::PottersBouchaudStieltjesRieSpec::<f64> {
+            sample_eigenvalues: Vec::new(),
+            aspect_ratio_q: 0.4,
+            stieltjes_bandwidth_eta: 0.25,
+        };
+        assert!(
+            ql_portfolio::evaluate_potters_bouchaud_stieltjes_rie_shrinkage(&empty_rie)
+                .rie_shrunk_eigenvalues
+                .is_empty()
+        );
+        let before = TapeScope::with_active(|t| t.len());
+        assert!(
+            ql_portfolio::try_evaluate_potters_bouchaud_stieltjes_rie_shrinkage(
+                &ql_portfolio::PottersBouchaudStieltjesRieSpec {
+                    sample_eigenvalues: vec![tv_one, tv_zero],
+                    aspect_ratio_q: tv_half,
+                    stieltjes_bandwidth_eta: tv_small,
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+        assert!(ql_portfolio::entropic_value_at_risk::<f64>(&[], 0.95).is_nan());
+        assert!(ql_portfolio::entropic_value_at_risk(&[-0.02, 0.01], 0.5).is_nan());
+        assert!(ql_portfolio::entropic_value_at_risk(&[-0.02, 0.01], 1.0).is_nan());
     }
 }

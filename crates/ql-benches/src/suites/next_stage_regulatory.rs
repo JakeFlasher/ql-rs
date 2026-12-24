@@ -1,80 +1,66 @@
 //! Suites 203--210: capital buffers, DCC-GARCH, climate, credit and IRRBB.
+//! Each suite hoists all specification allocations outside the timed closures
+//! and compares 6-parameter central finite differences against single-pass
+//! `Dual<6>` AD with componentwise parity checks across all outputs and lanes.
 
-use crate::harness::{ComparisonRow, run_single_sample_pair};
+use crate::harness::{ComparisonRow, batched_config, run_dual_fd_comparison};
+use ql_ad::{Dual, Real};
 
 pub fn benchmark_basel_capital_buffers(scale: usize) -> ComparisonRow {
-    let baseline = || {
-        let cet1: f64 = 7.5 / 100.0;
-        let tier1: f64 = 8.0 / 100.0;
-        let total: f64 = 10.0 / 100.0;
-        let leverage: f64 = 8.0 / 250.0;
-        let bank_buffer: f64 = 0.025 + 0.02 + 0.01;
-        let cet1_requirement: f64 = 0.045 + bank_buffer;
-        let leverage_requirement: f64 = 0.03 + 0.02 * 0.5;
-        let excess = (cet1 - 0.045).max(0.0);
-        let conservation = if excess > bank_buffer {
-            0.0
-        } else if excess <= bank_buffer / 4.0 {
-            1.0
-        } else if excess <= bank_buffer / 2.0 {
-            0.8
-        } else if excess <= bank_buffer * 0.75 {
-            0.6
-        } else {
-            0.4
-        };
-        cet1 + tier1
-            + total
-            + leverage
-            + cet1_requirement
-            + leverage_requirement
-            + (cet1_requirement - cet1).max(0.0)
-            + (0.06 - tier1).max(0.0)
-            + (0.08 - total).max(0.0)
-            + (leverage_requirement - leverage).max(0.0)
-            + conservation
-            + (1.0 - conservation) * 4.0
-    };
-    let sota = || {
-        let report = ql_xva::try_evaluate_capital_buffers(&ql_xva::CapitalBufferSpec {
-            cet1_capital: 7.5,
-            tier1_capital: 8.0,
-            total_capital: 10.0,
-            risk_weighted_assets: 100.0,
-            leverage_exposure: 250.0,
-            countercyclical_buffer: 0.0,
-            gsib_buffer: 0.02,
-            dsib_buffer: 0.01,
-            pillar2_buffer: 0.0,
-            distributable_earnings: 4.0,
-            capital_conservation_buffer: 0.025,
-        })
-        .unwrap();
-        report.cet1_ratio
-            + report.tier1_ratio
-            + report.total_capital_ratio
-            + report.leverage_ratio
-            + report.cet1_buffer_requirement
-            + report.leverage_buffer_requirement
-            + report.cet1_shortfall
-            + report.tier1_shortfall
-            + report.total_capital_shortfall
-            + report.leverage_shortfall
-            + report.conservation_ratio
-            + report.maximum_distribution
-    };
-    run_single_sample_pair(
+    fn make_spec<T: Real>() -> ql_xva::CapitalBufferSpec<T> {
+        let c = T::from_f64;
+        ql_xva::CapitalBufferSpec {
+            cet1_capital: c(8.2),
+            tier1_capital: c(9.5),
+            total_capital: c(11.8),
+            risk_weighted_assets: c(100.0),
+            leverage_exposure: c(250.0),
+            countercyclical_buffer: c(0.0),
+            gsib_buffer: c(0.02),
+            dsib_buffer: c(0.01),
+            pillar2_buffer: c(0.0),
+            distributable_earnings: c(4.0),
+            capital_conservation_buffer: c(0.025),
+        }
+    }
+    fn eval<T: Real>(spec: &mut ql_xva::CapitalBufferSpec<T>, x: [T; 6]) -> [T; 8] {
+        spec.cet1_capital = x[0];
+        spec.tier1_capital = x[1];
+        spec.total_capital = x[2];
+        spec.risk_weighted_assets = x[3];
+        spec.leverage_exposure = x[4];
+        spec.gsib_buffer = x[5];
+        let r = ql_xva::try_evaluate_capital_buffers(spec).unwrap();
+        [
+            r.cet1_ratio,
+            r.tier1_ratio,
+            r.total_capital_ratio,
+            r.leverage_ratio,
+            r.cet1_buffer_requirement,
+            r.leverage_buffer_requirement,
+            r.cet1_shortfall,
+            r.leverage_shortfall,
+        ]
+    }
+
+    let mut spec_f64 = make_spec::<f64>();
+    let mut spec_ad = make_spec::<Dual<6>>();
+    let x0 = [8.2, 9.5, 11.8, 100.0, 250.0, 0.02];
+    let h = [1e-5, 1e-5, 1e-5, 1e-4, 1e-4, 1e-6];
+    run_dual_fd_comparison(
         "203_basel_capital_buffers",
-        "Basel RBC30/LEV40 minimum ratios, buffers and conservation ranges",
-        scale,
-        1e-12,
-        baseline,
-        sota,
+        "Basel RBC30/LEV40 buffers 6-param central FD vs single-pass Dual<6> AD",
+        batched_config(scale),
+        1e-7,
+        x0,
+        h,
+        |x| eval(&mut spec_f64, x),
+        |x| eval(&mut spec_ad, x),
     )
 }
 
 pub fn benchmark_dcc_garch_forecast(scale: usize) -> ComparisonRow {
-    let returns = [
+    const RETURNS: [[f64; 2]; 12] = [
         [0.010, 0.008],
         [-0.020, -0.012],
         [0.015, 0.020],
@@ -83,425 +69,448 @@ pub fn benchmark_dcc_garch_forecast(scale: usize) -> ComparisonRow {
         [-0.009, -0.006],
         [0.004, 0.007],
         [0.012, 0.010],
+        [-0.014, -0.009],
+        [0.008, 0.011],
+        [-0.003, -0.005],
+        [0.009, 0.006],
     ];
-    let baseline = || {
-        let n = returns.len();
-        let means = [
-            returns.iter().map(|r| r[0]).sum::<f64>() / n as f64,
-            returns.iter().map(|r| r[1]).sum::<f64>() / n as f64,
-        ];
-        let omega: [f64; 2] = [0.0001, 0.0002];
-        let alpha: [f64; 2] = [0.08, 0.12];
-        let beta: [f64; 2] = [0.88, 0.82];
-        let mut h = [
-            omega[0] / (1.0 - alpha[0] - beta[0]),
-            omega[1] / (1.0 - alpha[1] - beta[1]),
-        ];
-        let mut previous = [0.0; 2];
-        let mut z = [[0.0; 2]; 8];
-        for (t, row) in returns.iter().enumerate() {
-            for i in 0..2 {
-                let e = row[i] - means[i];
-                if t > 0 {
-                    h[i] = omega[i] + alpha[i] * previous[i] * previous[i] + beta[i] * h[i];
-                }
-                z[t][i] = e / h[i].sqrt();
-                previous[i] = e;
-            }
+    fn make_spec<T: Real>() -> ql_dml::DccGarchSpec<T> {
+        let c = T::from_f64;
+        ql_dml::DccGarchSpec {
+            returns: RETURNS.iter().map(|r| vec![c(r[0]), c(r[1])]).collect(),
+            omega: vec![c(0.0001), c(0.0002)],
+            alpha: vec![c(0.08), c(0.12)],
+            beta: vec![c(0.88), c(0.82)],
+            dcc_alpha: c(0.04),
+            dcc_beta: c(0.92),
+            portfolio_weights: vec![c(0.6), c(0.4)],
         }
-        let mut qbar = [[0.0; 2]; 2];
-        for row in &z {
-            for i in 0..2 {
-                for j in 0..2 {
-                    qbar[i][j] += row[i] * row[j] / n as f64;
-                }
-            }
-        }
-        let mut q = qbar;
-        for row in &z {
-            for i in 0..2 {
-                for j in 0..2 {
-                    q[i][j] = 0.04 * row[i] * row[j] + 0.92 * q[i][j] + 0.04 * qbar[i][j];
-                }
-            }
-        }
-        let rho = q[0][1] / (q[0][0] * q[1][1]).sqrt();
-        let fh = [
-            omega[0] + alpha[0] * previous[0] * previous[0] + beta[0] * h[0],
-            omega[1] + alpha[1] * previous[1] * previous[1] + beta[1] * h[1],
-        ];
-        let covariance = rho * (fh[0] * fh[1]).sqrt();
-        0.6 * 0.6 * fh[0] + 0.4 * 0.4 * fh[1] + 2.0 * 0.6 * 0.4 * covariance
-    };
-    let sota = || {
-        ql_dml::try_evaluate_dcc_garch(&ql_dml::DccGarchSpec {
-            returns: returns.iter().map(|r| r.to_vec()).collect(),
-            omega: vec![0.0001, 0.0002],
-            alpha: vec![0.08, 0.12],
-            beta: vec![0.88, 0.82],
-            dcc_alpha: 0.04,
-            dcc_beta: 0.92,
-            portfolio_weights: vec![0.6, 0.4],
-        })
-        .unwrap()
-        .portfolio_variance
-    };
-    run_single_sample_pair(
+    }
+    fn eval<T: Real>(spec: &mut ql_dml::DccGarchSpec<T>, x: [T; 6]) -> [T; 5] {
+        spec.omega[0] = x[0];
+        spec.alpha[0] = x[1];
+        spec.beta[0] = x[2];
+        spec.dcc_alpha = x[3];
+        spec.dcc_beta = x[4];
+        spec.portfolio_weights[0] = x[5];
+        let r = ql_dml::try_evaluate_dcc_garch(spec).unwrap();
+        [
+            r.forecast_variances[0],
+            r.forecast_variances[1],
+            r.correlations[1],
+            r.portfolio_variance,
+            r.portfolio_volatility,
+        ]
+    }
+
+    let mut spec_f64 = make_spec::<f64>();
+    let mut spec_ad = make_spec::<Dual<6>>();
+    let x0 = [0.0001, 0.08, 0.88, 0.04, 0.92, 0.6];
+    let h = [2e-8, 1e-7, 1e-7, 1e-7, 1e-7, 1e-7];
+    run_dual_fd_comparison(
         "204_dcc_garch_forecast",
-        "Engle two-stage DCC-GARCH covariance and portfolio forecast",
-        scale,
-        1e-14,
-        baseline,
-        sota,
+        "Engle DCC-GARCH forecast 6-param central FD vs single-pass Dual<6> AD",
+        batched_config(scale),
+        1e-6,
+        x0,
+        h,
+        |x| eval(&mut spec_f64, x),
+        |x| eval(&mut spec_ad, x),
     )
 }
 
 pub fn benchmark_rma60_climate_stress(scale: usize) -> ComparisonRow {
-    let baseline = || {
-        let physical_loss = 100.0 * 0.10 * 0.10 * 2.0;
-        let transition_loss = 100.0 * 0.20 * 0.20 * 2.0;
-        let total_loss = physical_loss + transition_loss;
-        let capital_ratio = (20.0 - total_loss) / 100.0;
-        let liquidity_impact = 100.0 * (0.05 * 0.10 + 0.10 * 0.20) * 2.0;
-        let stressed_outflows = 40.0 * (1.0 + 0.25) + liquidity_impact;
-        let liquidity_ratio = 80.0 / stressed_outflows;
-        physical_loss
-            + transition_loss
-            + total_loss
-            + capital_ratio
-            + liquidity_impact
-            + stressed_outflows
-            + liquidity_ratio
-    };
-    let sota = || {
-        let report = ql_portfolio::try_evaluate_climate_stress(&ql_portfolio::ClimateStressSpec {
-            exposures: vec![ql_portfolio::ClimateExposure {
-                notional: 100.0,
-                physical_loss_sensitivity: 0.10,
-                transition_loss_sensitivity: 0.20,
-                physical_liquidity_sensitivity: 0.05,
-                transition_liquidity_sensitivity: 0.10,
-            }],
-            scenarios: vec![ql_portfolio::ClimateScenario {
-                name: "orderly".into(),
-                horizon_years: 2.0,
-                physical_shock: 0.10,
-                transition_shock: 0.20,
-                liquidity_shock: 0.25,
-            }],
-            initial_capital: 20.0,
-            risk_weighted_assets: 100.0,
-            initial_liquidity_buffer: 80.0,
-            baseline_liquidity_outflows: 40.0,
-        })
-        .unwrap()
-        .scenarios[0]
-            .clone();
-        report.physical_loss
-            + report.transition_loss
-            + report.total_loss
-            + report.stressed_capital_ratio
-            + report.liquidity_impact
-            + report.stressed_liquidity_outflows
-            + report.stressed_liquidity_ratio
-    };
-    run_single_sample_pair(
+    fn make_spec<T: Real>() -> ql_portfolio::ClimateStressSpec<T> {
+        let c = T::from_f64;
+        ql_portfolio::ClimateStressSpec {
+            exposures: vec![
+                ql_portfolio::ClimateExposure {
+                    notional: c(100.0),
+                    physical_loss_sensitivity: c(0.10),
+                    transition_loss_sensitivity: c(0.20),
+                    physical_liquidity_sensitivity: c(0.05),
+                    transition_liquidity_sensitivity: c(0.10),
+                },
+                ql_portfolio::ClimateExposure {
+                    notional: c(60.0),
+                    physical_loss_sensitivity: c(0.15),
+                    transition_loss_sensitivity: c(0.12),
+                    physical_liquidity_sensitivity: c(0.08),
+                    transition_liquidity_sensitivity: c(0.06),
+                },
+            ],
+            scenarios: vec![
+                ql_portfolio::ClimateScenario {
+                    name: "orderly".into(),
+                    horizon_years: c(2.0),
+                    physical_shock: c(0.10),
+                    transition_shock: c(0.20),
+                    liquidity_shock: c(0.25),
+                },
+                ql_portfolio::ClimateScenario {
+                    name: "disorderly".into(),
+                    horizon_years: c(3.0),
+                    physical_shock: c(0.18),
+                    transition_shock: c(0.32),
+                    liquidity_shock: c(0.35),
+                },
+            ],
+            initial_capital: c(30.0),
+            risk_weighted_assets: c(120.0),
+            initial_liquidity_buffer: c(95.0),
+            baseline_liquidity_outflows: c(40.0),
+        }
+    }
+    fn eval<T: Real>(spec: &mut ql_portfolio::ClimateStressSpec<T>, x: [T; 6]) -> [T; 6] {
+        spec.exposures[0].notional = x[0];
+        spec.exposures[1].notional = x[1];
+        spec.scenarios[0].physical_shock = x[2];
+        spec.scenarios[0].transition_shock = x[3];
+        spec.scenarios[1].transition_shock = x[4];
+        spec.initial_capital = x[5];
+        let r = ql_portfolio::try_evaluate_climate_stress(spec).unwrap();
+        [
+            r.scenarios[0].total_loss,
+            r.scenarios[0].stressed_capital_ratio,
+            r.scenarios[0].stressed_liquidity_ratio,
+            r.scenarios[1].total_loss,
+            r.worst_capital_ratio,
+            r.worst_liquidity_ratio,
+        ]
+    }
+
+    let mut spec_f64 = make_spec::<f64>();
+    let mut spec_ad = make_spec::<Dual<6>>();
+    let x0 = [100.0, 60.0, 0.10, 0.20, 0.32, 30.0];
+    let h = [1e-4, 1e-4, 1e-6, 1e-6, 1e-6, 1e-4];
+    run_dual_fd_comparison(
         "205_rma60_climate_stress",
-        "Basel RMA60 physical/transition scenario capital and liquidity stress",
-        scale,
-        1e-12,
-        baseline,
-        sota,
+        "Basel RMA60 climate stress 6-param central FD vs single-pass Dual<6> AD",
+        batched_config(scale),
+        1e-7,
+        x0,
+        h,
+        |x| eval(&mut spec_f64, x),
+        |x| eval(&mut spec_ad, x),
     )
 }
 
 pub fn benchmark_sco60_cryptoasset_exposures(scale: usize) -> ComparisonRow {
-    let baseline = || {
-        let group2a_exposure: f64 = 1.5;
-        let group2b_exposure: f64 = 3.0;
-        let pfe = 0.32 * 1.20 * 10.0 * 0.5;
-        let ead = 1.4 * (0.5 + pfe);
-        let group2a_rwa = ead;
-        let group2b_rwa = group2b_exposure * 12.5;
-        let excess_exposure = (group2a_exposure - (1.0 - group2b_exposure).max(0.0)).max(0.0);
-        let excess_rwa = excess_exposure * (12.5 - 1.0);
-        let total_rwa = group2a_rwa + group2b_rwa + excess_rwa;
-        group2a_exposure
-            + group2b_exposure
-            + 1.0
-            + 2.0
-            + pfe
-            + ead
-            + group2a_rwa
-            + excess_exposure
-            + excess_rwa
-            + group2b_rwa
-            + total_rwa
-            + total_rwa * 0.08
-            + 12.0
-    };
-    let sota = || {
-        let report = ql_xva::try_evaluate_cryptoasset_exposures(&ql_xva::CryptoassetSpec {
-            tier1_capital: 100.0,
+    fn make_spec<T: Real>() -> ql_xva::CryptoassetSpec<T> {
+        let c = T::from_f64;
+        ql_xva::CryptoassetSpec {
+            tier1_capital: c(100.0),
             exposures: vec![
                 ql_xva::CryptoassetExposure {
                     group: ql_xva::CryptoassetGroup::Group1a,
-                    long_exposure: 12.0,
-                    short_exposure: 0.0,
-                    adjusted_notional: 0.0,
-                    replacement_cost: 0.0,
-                    maturity_factor: 1.0,
+                    long_exposure: c(12.0),
+                    short_exposure: T::zero(),
+                    adjusted_notional: T::zero(),
+                    replacement_cost: T::zero(),
+                    maturity_factor: T::one(),
                     hqla_eligible: true,
                 },
                 ql_xva::CryptoassetExposure {
                     group: ql_xva::CryptoassetGroup::Group2a,
-                    long_exposure: 1.5,
-                    short_exposure: 0.0,
-                    adjusted_notional: 10.0,
-                    replacement_cost: 0.5,
-                    maturity_factor: 0.5,
+                    long_exposure: c(1.5),
+                    short_exposure: T::zero(),
+                    adjusted_notional: c(10.0),
+                    replacement_cost: c(0.5),
+                    maturity_factor: c(0.5),
                     hqla_eligible: false,
                 },
                 ql_xva::CryptoassetExposure {
                     group: ql_xva::CryptoassetGroup::Group2b,
-                    long_exposure: 3.0,
-                    short_exposure: 1.0,
-                    adjusted_notional: 0.0,
-                    replacement_cost: 0.0,
-                    maturity_factor: 1.0,
+                    long_exposure: c(1.6),
+                    short_exposure: c(0.8),
+                    adjusted_notional: T::zero(),
+                    replacement_cost: T::zero(),
+                    maturity_factor: T::one(),
                     hqla_eligible: false,
                 },
             ],
             ..ql_xva::CryptoassetSpec::default()
-        })
-        .unwrap();
-        report.group2a_exposure
-            + report.group2b_exposure
-            + report.group2_soft_limit
-            + report.group2_hard_limit
-            + report.group2a_pfe_add_on
-            + report.group2a_ead
-            + report.group2a_rwa
-            + report.group2a_soft_limit_excess
-            + report.group2a_soft_limit_excess_rwa
-            + report.group2b_rwa
-            + report.total_rwa
-            + report.minimum_total_capital
-            + report.group1a_hqla_value
-    };
-    run_single_sample_pair(
+        }
+    }
+    fn eval<T: Real>(spec: &mut ql_xva::CryptoassetSpec<T>, x: [T; 6]) -> [T; 7] {
+        spec.tier1_capital = x[0];
+        spec.exposures[0].long_exposure = x[1];
+        spec.exposures[1].long_exposure = x[2];
+        spec.exposures[1].adjusted_notional = x[3];
+        spec.exposures[1].replacement_cost = x[4];
+        spec.exposures[2].long_exposure = x[5];
+        let r = ql_xva::try_evaluate_cryptoasset_exposures(spec).unwrap();
+        [
+            r.group2a_pfe_add_on,
+            r.group2a_ead,
+            r.group2a_rwa,
+            r.group2a_soft_limit_excess_rwa,
+            r.group2b_rwa,
+            r.total_rwa,
+            r.minimum_total_capital,
+        ]
+    }
+
+    let mut spec_f64 = make_spec::<f64>();
+    let mut spec_ad = make_spec::<Dual<6>>();
+    let x0 = [100.0, 12.0, 1.5, 10.0, 0.5, 1.6];
+    let h = [1e-4, 1e-5, 1e-5, 1e-5, 1e-5, 1e-5];
+    run_dual_fd_comparison(
         "206_sco60_cryptoasset_exposures",
-        "Basel SCO60 Group 2 limits, SA-CCR crypto add-on and 1250% treatment",
-        scale,
-        1e-12,
-        baseline,
-        sota,
+        "Basel SCO60 cryptoasset exposures 6-param central FD vs single-pass Dual<6> AD",
+        batched_config(scale),
+        1e-7,
+        x0,
+        h,
+        |x| eval(&mut spec_f64, x),
+        |x| eval(&mut spec_ad, x),
     )
 }
 
 pub fn benchmark_sco40_gsib_score(scale: usize) -> ComparisonRow {
-    let baseline = || {
-        let category = 0.03 / 1.0 * 10_000.0;
-        category * 5.0 + category + 1.0 + 2.0
-    };
-    let sota = || {
-        let indicator = |amount| ql_portfolio::GsibIndicator {
-            bank_amount: amount,
-            sample_total: 1.0,
-            category_weight: 1.0,
+    fn make_spec<T: Real>() -> ql_portfolio::GsibScoreSpec<T> {
+        let ind = |bank: f64, total: f64, w: f64| ql_portfolio::GsibIndicator {
+            bank_amount: T::from_f64(bank),
+            sample_total: T::from_f64(total),
+            category_weight: T::from_f64(w),
         };
-        let report = ql_portfolio::try_evaluate_gsib_score(&ql_portfolio::GsibScoreSpec {
-            size: vec![indicator(0.03)],
-            cross_jurisdictional_activity: vec![indicator(0.03)],
-            interconnectedness: vec![indicator(0.03)],
-            substitutability: vec![indicator(0.03)],
-            complexity: vec![indicator(0.03)],
-        })
-        .unwrap();
-        report.category_scores_bps.iter().copied().sum::<f64>()
-            + report.overall_score_bps
-            + f64::from(report.is_gsib)
-            + f64::from(report.bucket.unwrap_or_default())
-    };
-    run_single_sample_pair(
+        ql_portfolio::GsibScoreSpec {
+            size: vec![ind(0.032, 1.0, 1.0)],
+            cross_jurisdictional_activity: vec![ind(0.028, 1.0, 0.5), ind(0.024, 1.0, 0.5)],
+            interconnectedness: vec![ind(0.030, 1.0, 0.5), ind(0.026, 1.0, 0.5)],
+            substitutability: vec![ind(0.025, 1.0, 0.5), ind(0.021, 1.0, 0.5)],
+            complexity: vec![ind(0.035, 1.0, 0.5), ind(0.029, 1.0, 0.5)],
+        }
+    }
+    fn eval<T: Real>(spec: &mut ql_portfolio::GsibScoreSpec<T>, x: [T; 6]) -> [T; 6] {
+        // Scale outputs from bps to decimal ratios (1e-4) so values and partials are O(1).
+        let inv_bps = T::from_f64(1.0e-4);
+        spec.size[0].bank_amount = x[0];
+        spec.cross_jurisdictional_activity[0].bank_amount = x[1];
+        spec.interconnectedness[0].bank_amount = x[2];
+        spec.substitutability[0].bank_amount = x[3];
+        spec.complexity[0].bank_amount = x[4];
+        spec.size[0].sample_total = x[5];
+        let r = ql_portfolio::try_evaluate_gsib_score(spec).unwrap();
+        [
+            r.category_scores_bps[0] * inv_bps,
+            r.category_scores_bps[1] * inv_bps,
+            r.category_scores_bps[2] * inv_bps,
+            r.category_scores_bps[3] * inv_bps,
+            r.category_scores_bps[4] * inv_bps,
+            r.overall_score_bps * inv_bps,
+        ]
+    }
+
+    let mut spec_f64 = make_spec::<f64>();
+    let mut spec_ad = make_spec::<Dual<6>>();
+    let x0 = [0.032, 0.028, 0.030, 0.025, 0.035, 1.0];
+    let h = [1e-6; 6];
+    run_dual_fd_comparison(
         "207_sco40_gsib_score",
-        "Basel SCO40 normalized G-SIB systemic score and bucket",
-        scale,
-        1e-12,
-        baseline,
-        sota,
+        "Basel SCO40 G-SIB score 6-param central FD vs single-pass Dual<6> AD",
+        batched_config(scale),
+        1e-7,
+        x0,
+        h,
+        |x| eval(&mut spec_f64, x),
+        |x| eval(&mut spec_ad, x),
     )
 }
 
 pub fn benchmark_lex_large_exposures(scale: usize) -> ComparisonRow {
-    let baseline = || {
-        let corp = 26.0 + 30.0 + 0.26 + 0.25 + 25.0 - 1.0 + 3.0;
-        let gsib = 16.0 + 16.0 + 0.16 + 0.15 + 15.0 - 1.0 + 3.0;
-        corp + gsib
-    };
-    let sota = || {
-        let report = ql_xva::try_evaluate_large_exposures(&ql_xva::LargeExposureSpec {
-            tier1_capital: 100.0,
+    fn make_spec<T: Real>() -> ql_xva::LargeExposureSpec<T> {
+        let c = T::from_f64;
+        ql_xva::LargeExposureSpec {
+            tier1_capital: c(100.0),
             reporting_bank_is_gsib: true,
             lines: vec![
                 ql_xva::LargeExposureLine {
-                    counterparty_id: "corp".into(),
-                    exposure_value: 26.0,
-                    pre_mitigation_exposure: 30.0,
+                    counterparty_id: "corp-a".into(),
+                    exposure_value: c(14.0),
+                    pre_mitigation_exposure: c(17.0),
                     counterparty_is_gsib: false,
                 },
                 ql_xva::LargeExposureLine {
-                    counterparty_id: "gsib".into(),
-                    exposure_value: 16.0,
-                    pre_mitigation_exposure: 16.0,
+                    counterparty_id: "corp-a".into(),
+                    exposure_value: c(12.0),
+                    pre_mitigation_exposure: c(13.0),
+                    counterparty_is_gsib: false,
+                },
+                ql_xva::LargeExposureLine {
+                    counterparty_id: "gsib-b".into(),
+                    exposure_value: c(16.0),
+                    pre_mitigation_exposure: c(16.0),
                     counterparty_is_gsib: true,
+                },
+                ql_xva::LargeExposureLine {
+                    counterparty_id: "corp-c".into(),
+                    exposure_value: c(18.0),
+                    pre_mitigation_exposure: c(20.0),
+                    counterparty_is_gsib: false,
                 },
             ],
             ..ql_xva::LargeExposureSpec::default()
-        })
-        .unwrap();
-        report.entries.iter().fold(0.0, |sum, entry| {
-            sum + entry.exposure_value
-                + entry.pre_mitigation_exposure
-                + entry.exposure_ratio
-                + entry.applicable_limit_ratio
-                + entry.limit_amount
-                + entry.headroom
-                + f64::from(entry.is_large_exposure)
-                + f64::from(entry.requires_reporting)
-                + f64::from(entry.limit_breached)
-        }) + f64::from(report.largest_exposure_index.unwrap_or_default() as u32)
-    };
-    run_single_sample_pair(
+        }
+    }
+    fn eval<T: Real>(spec: &mut ql_xva::LargeExposureSpec<T>, x: [T; 6]) -> [T; 6] {
+        spec.tier1_capital = x[0];
+        spec.lines[0].exposure_value = x[1];
+        spec.lines[1].exposure_value = x[2];
+        spec.lines[2].exposure_value = x[3];
+        spec.lines[3].exposure_value = x[4];
+        spec.general_limit_ratio = x[5];
+        let r = ql_xva::try_evaluate_large_exposures(spec).unwrap();
+        [
+            r.entries[0].exposure_ratio,
+            r.entries[0].headroom,
+            r.entries[1].exposure_ratio,
+            r.entries[1].headroom,
+            r.entries[2].exposure_ratio,
+            r.entries[2].headroom,
+        ]
+    }
+
+    let mut spec_f64 = make_spec::<f64>();
+    let mut spec_ad = make_spec::<Dual<6>>();
+    let x0 = [100.0, 14.0, 12.0, 16.0, 18.0, 0.25];
+    let h = [1e-4, 1e-5, 1e-5, 1e-5, 1e-5, 1e-6];
+    run_dual_fd_comparison(
         "208_lex_large_exposures",
-        "Basel LEX20/LEX40 counterparty aggregation, thresholds and headroom",
-        scale,
-        1e-12,
-        baseline,
-        sota,
+        "Basel LEX20/LEX40 large exposures 6-param central FD vs single-pass Dual<6> AD",
+        batched_config(scale),
+        1e-7,
+        x0,
+        h,
+        |x| eval(&mut spec_f64, x),
+        |x| eval(&mut spec_ad, x),
     )
 }
 
 pub fn benchmark_srp31_checked_irrbb(scale: usize) -> ComparisonRow {
-    let spec = || ql_curves::BcbsD368SixScenarioIrrbbSpec {
-        bucket_midpoints_years: vec![0.5, 2.0, 5.0],
-        asset_repricing_cashflows: vec![20.0, 35.0, 50.0],
-        liability_repricing_cashflows: vec![12.0, 20.0, 25.0],
-        baseline_zero_rates: vec![0.02, 0.025, 0.03],
-        parallel_shock_bps: 200.0,
-        short_shock_bps: 300.0,
-        long_shock_bps: 225.0,
-        decay_tau_years: 4.0,
-        tier1_capital: 100.0,
-        pass_through_deposit_beta: 0.6,
-    };
-    let total = |report: ql_curves::BcbsD368SixScenarioIrrbbReport| {
-        report.baseline_eve
-            + report.scenario_delta_eves.iter().copied().sum::<f64>()
-            + report.worst_case_delta_eveloss
-            + report.parallel_up_delta_nii_1y
-            + report.parallel_down_delta_nii_1y
-            + report.steepener_delta_eve
-            + report.flattener_delta_eve
-            + report.supervisory_outlier_ratio_tier1
-    };
-    let baseline = || total(ql_curves::evaluate_bcbs_d368_six_scenario_irrbb(&spec()));
-    let sota = || {
-        let checked = ql_curves::try_evaluate_bcbs_d368_six_scenario_irrbb(&spec()).unwrap();
-        total(checked.scenario_report)
-    };
-    run_single_sample_pair(
+    fn make_spec<T: Real>() -> ql_curves::BcbsD368SixScenarioIrrbbSpec<T> {
+        let c = T::from_f64;
+        ql_curves::BcbsD368SixScenarioIrrbbSpec {
+            bucket_midpoints_years: vec![c(0.5), c(1.5), c(3.0), c(5.0), c(10.0)],
+            asset_repricing_cashflows: vec![c(20.0), c(30.0), c(40.0), c(50.0), c(35.0)],
+            liability_repricing_cashflows: vec![c(12.0), c(18.0), c(22.0), c(25.0), c(15.0)],
+            baseline_zero_rates: vec![c(0.020), c(0.023), c(0.026), c(0.029), c(0.032)],
+            parallel_shock_bps: c(200.0),
+            short_shock_bps: c(300.0),
+            long_shock_bps: c(225.0),
+            decay_tau_years: c(4.0),
+            tier1_capital: c(100.0),
+            pass_through_deposit_beta: c(0.6),
+        }
+    }
+    fn eval<T: Real>(spec: &mut ql_curves::BcbsD368SixScenarioIrrbbSpec<T>, x: [T; 6]) -> [T; 6] {
+        spec.baseline_zero_rates[0] = x[0];
+        spec.baseline_zero_rates[2] = x[1];
+        spec.baseline_zero_rates[4] = x[2];
+        spec.parallel_shock_bps = x[3];
+        spec.decay_tau_years = x[4];
+        spec.pass_through_deposit_beta = x[5];
+        let r = ql_curves::try_evaluate_bcbs_d368_six_scenario_irrbb(spec)
+            .unwrap()
+            .scenario_report;
+        [
+            r.baseline_eve,
+            r.worst_case_delta_eveloss,
+            r.parallel_up_delta_nii_1y,
+            r.steepener_delta_eve,
+            r.flattener_delta_eve,
+            r.supervisory_outlier_ratio_tier1,
+        ]
+    }
+
+    let mut spec_f64 = make_spec::<f64>();
+    let mut spec_ad = make_spec::<Dual<6>>();
+    let x0 = [0.020, 0.026, 0.032, 200.0, 4.0, 0.6];
+    let h = [1e-6, 1e-6, 1e-6, 1e-3, 1e-5, 1e-6];
+    run_dual_fd_comparison(
         "209_srp31_checked_irrbb",
-        "Basel SRP31 six-scenario EVE/two-scenario NII checked IRRBB",
-        scale,
-        1e-12,
-        baseline,
-        sota,
+        "Basel SRP31 checked IRRBB 6-param central FD vs single-pass Dual<6> AD",
+        batched_config(scale),
+        1e-6,
+        x0,
+        h,
+        |x| eval(&mut spec_f64, x),
+        |x| eval(&mut spec_ad, x),
     )
 }
 
 pub fn benchmark_bis_climate_disclosure(scale: usize) -> ComparisonRow {
-    let baseline = || {
-        let total_exposure = 150.0;
-        let financed_scope1 = 100.0 / 200.0 * 20.0;
-        let financed_scope2 = 100.0 / 200.0 * 10.0;
-        let financed_scope3 = 100.0 / 200.0 * 30.0;
-        let financed_emissions = financed_scope1 + financed_scope2 + financed_scope3;
-        let coverage = 100.0 / total_exposure;
-        let waci = 100.0 * ((20.0 + 10.0) / 100.0) / total_exposure;
-        financed_emissions
-            + financed_scope1
-            + financed_scope2
-            + financed_scope3
-            + coverage
-            + waci
-            + 0.4
-            + 0.6
-            + total_exposure
-            + 100.0
-            + 100.0 / 150.0
-            + financed_emissions
-            + 0.4
-            + 0.6
-            + 50.0
-            + 50.0 / 150.0
-            + 0.4
-            + 0.6
-    };
-    let sota = || {
-        let uncovered = ql_portfolio::ClimateDisclosureExposure {
-            sector: "utilities".into(),
-            exposure: 50.0,
-            enterprise_value: None,
-            scope1_emissions: None,
-            scope2_emissions: None,
-            scope3_emissions: None,
-            revenue: None,
-            physical_risk_score: 0.4,
-            transition_risk_score: 0.6,
-        };
-        let report =
-            ql_portfolio::try_evaluate_climate_disclosure(&ql_portfolio::ClimateDisclosureSpec {
-                exposures: vec![
-                    ql_portfolio::ClimateDisclosureExposure {
-                        sector: "energy".into(),
-                        exposure: 100.0,
-                        enterprise_value: Some(200.0),
-                        scope1_emissions: Some(20.0),
-                        scope2_emissions: Some(10.0),
-                        scope3_emissions: Some(30.0),
-                        revenue: Some(100.0),
-                        physical_risk_score: 0.4,
-                        transition_risk_score: 0.6,
-                    },
-                    uncovered,
-                ],
-            })
-            .unwrap();
-        report.total_exposure
-            + report.emissions_coverage_ratio
-            + report.financed_scope1_emissions
-            + report.financed_scope2_emissions
-            + report.financed_scope3_emissions
-            + report.financed_emissions
-            + report.weighted_average_carbon_intensity
-            + report.weighted_physical_risk
-            + report.weighted_transition_risk
-            + report.sectors.iter().fold(0.0, |sum, (_, sector)| {
-                sum + sector.exposure
-                    + sector.exposure_share
-                    + sector.financed_emissions
-                    + sector.physical_risk
-                    + sector.transition_risk
-            })
-            + report.largest_sector_index as f64
-    };
-    run_single_sample_pair(
+    fn make_spec<T: Real>() -> ql_portfolio::ClimateDisclosureSpec<T> {
+        let c = T::from_f64;
+        ql_portfolio::ClimateDisclosureSpec {
+            exposures: vec![
+                ql_portfolio::ClimateDisclosureExposure {
+                    sector: "energy".into(),
+                    exposure: c(100.0),
+                    enterprise_value: Some(c(200.0)),
+                    scope1_emissions: Some(c(20.0)),
+                    scope2_emissions: Some(c(10.0)),
+                    scope3_emissions: Some(c(30.0)),
+                    revenue: Some(c(100.0)),
+                    physical_risk_score: c(0.4),
+                    transition_risk_score: c(0.6),
+                },
+                ql_portfolio::ClimateDisclosureExposure {
+                    sector: "industrials".into(),
+                    exposure: c(75.0),
+                    enterprise_value: Some(c(250.0)),
+                    scope1_emissions: Some(c(15.0)),
+                    scope2_emissions: Some(c(8.0)),
+                    scope3_emissions: Some(c(25.0)),
+                    revenue: Some(c(120.0)),
+                    physical_risk_score: c(0.35),
+                    transition_risk_score: c(0.55),
+                },
+                ql_portfolio::ClimateDisclosureExposure {
+                    sector: "utilities".into(),
+                    exposure: c(50.0),
+                    enterprise_value: None,
+                    scope1_emissions: None,
+                    scope2_emissions: None,
+                    scope3_emissions: None,
+                    revenue: None,
+                    physical_risk_score: c(0.45),
+                    transition_risk_score: c(0.50),
+                },
+            ],
+        }
+    }
+    fn eval<T: Real>(spec: &mut ql_portfolio::ClimateDisclosureSpec<T>, x: [T; 6]) -> [T; 7] {
+        spec.exposures[0].exposure = x[0];
+        spec.exposures[0].enterprise_value = Some(x[1]);
+        spec.exposures[0].scope1_emissions = Some(x[2]);
+        spec.exposures[0].revenue = Some(x[3]);
+        spec.exposures[1].exposure = x[4];
+        spec.exposures[2].exposure = x[5];
+        let r = ql_portfolio::try_evaluate_climate_disclosure(spec).unwrap();
+        [
+            r.total_exposure,
+            r.emissions_coverage_ratio,
+            r.financed_scope1_emissions,
+            r.financed_emissions,
+            r.weighted_average_carbon_intensity,
+            r.weighted_physical_risk,
+            r.weighted_transition_risk,
+        ]
+    }
+
+    let mut spec_f64 = make_spec::<f64>();
+    let mut spec_ad = make_spec::<Dual<6>>();
+    let x0 = [100.0, 200.0, 20.0, 100.0, 75.0, 50.0];
+    let h = [1e-4, 1e-4, 1e-5, 1e-4, 1e-4, 1e-4];
+    run_dual_fd_comparison(
         "210_bis_climate_disclosure",
-        "Basel voluntary climate disclosure financed-emissions and risk indicators",
-        scale,
-        1e-12,
-        baseline,
-        sota,
+        "Basel climate disclosure 6-param central FD vs single-pass Dual<6> AD",
+        batched_config(scale),
+        1e-7,
+        x0,
+        h,
+        |x| eval(&mut spec_f64, x),
+        |x| eval(&mut spec_ad, x),
     )
 }

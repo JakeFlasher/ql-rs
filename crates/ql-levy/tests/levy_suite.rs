@@ -3374,3 +3374,313 @@ fn cgmy_validate_martingale_domain_rejects_nonfinite_ad_lanes() {
     };
     assert!(bad_d2.validate_martingale_domain().is_err());
 }
+
+#[test]
+fn levy_fallible_apis_reject_nonfinite_ad_lanes_and_rollback_tape() {
+    use ql_ad::{TapeScope, TapeVar};
+    use ql_levy::{
+        BlackScholesLevy, ContTankovBatesSvjPideSpec, CtmcSvHestonBatesParams,
+        OccupationContractKind, ProjAsianSpec, ProjBarrierSide, ProjOccupationSpec,
+        ProjSplineOrder, price_aproj_arithmetic_asian, price_ctmc_proj_sv_arithmetic_asian,
+        price_proj_geometric_asian, price_proj_occupation, project_levy_transition_density,
+        try_carr_madan_fft_levy_price_strip, try_cos_levy_price, try_cos_levy_price_strip,
+        try_evaluate_cont_tankov_bates_svj_characteristic_and_pide,
+    };
+
+    let mut bad_spot = Dual::<1>::variable(100.0, 0);
+    bad_spot.d[0] = f64::NAN;
+    let bs_d = BlackScholesLevy {
+        sigma: Dual::<1>::from_value(0.2),
+    };
+    let k_d = Dual::<1>::from_value(100.0);
+    let r_d = Dual::<1>::from_value(0.02);
+    let q_d = Dual::<1>::from_value(0.0);
+    let t_d = Dual::<1>::from_value(1.0);
+    assert!(try_cos_levy_price(&bs_d, bad_spot, k_d, r_d, q_d, t_d, OptionType::Call, 64).is_err());
+    assert!(
+        try_carr_madan_fft_levy_price_strip(
+            &bs_d,
+            bad_spot,
+            &[k_d],
+            r_d,
+            q_d,
+            t_d,
+            OptionType::Call,
+            8,
+            1.5,
+        )
+        .is_err()
+    );
+    let merton_d = MertonJumpDiffusion {
+        sigma: Dual::<1>::from_value(0.2),
+        lambda_j: Dual::<1>::from_value(0.5),
+        mu_j: Dual::<1>::from_value(-0.05),
+        delta_j: Dual::<1>::from_value(0.1),
+    };
+    assert!(
+        merton_d
+            .try_merton_series_price(bad_spot, k_d, r_d, q_d, t_d, OptionType::Call, 64)
+            .is_err()
+    );
+    let mut bad_sigma = Dual::<1>::from_value(0.2);
+    bad_sigma.d[0] = f64::INFINITY;
+    assert!(
+        project_levy_transition_density(
+            &BlackScholesLevy { sigma: bad_sigma },
+            r_d,
+            q_d,
+            t_d,
+            6,
+            ProjSplineOrder::Cubic,
+        )
+        .is_err()
+    );
+
+    // TapeVar late-failure rollback checks across COS, FFT, Merton/Bates, and PROJ.
+    let guard = TapeScope::guard_with_capacity(4096);
+    let s_tv = TapeScope::with_active(|t| t.input(100.0));
+    let k_tv = TapeScope::with_active(|t| t.input(100.0));
+    let r_tv = TapeScope::with_active(|t| t.input(0.02));
+    let q_tv = TapeScope::with_active(|t| t.input(0.0));
+    let t_tv = TapeScope::with_active(|t| t.input(1.0));
+    let sig_tv = TapeScope::with_active(|t| t.input(0.2));
+    let bs_tv = BlackScholesLevy { sigma: sig_tv };
+
+    let snap = TapeScope::with_active(|t| t.len());
+    assert!(
+        try_cos_levy_price_strip(
+            &bs_tv,
+            s_tv,
+            &[TapeVar::from_f64(1e-100), TapeVar::from_f64(1e100)],
+            r_tv,
+            q_tv,
+            t_tv,
+            OptionType::Call,
+            1024,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+
+    assert!(
+        try_carr_madan_fft_levy_price_strip(
+            &bs_tv,
+            s_tv,
+            &[TapeVar::from_f64(1e200)],
+            r_tv,
+            q_tv,
+            t_tv,
+            OptionType::Call,
+            8,
+            1.5,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+
+    let merton_tv = MertonJumpDiffusion {
+        sigma: sig_tv,
+        lambda_j: TapeVar::from_f64(2.0),
+        mu_j: TapeVar::from_f64(-0.05),
+        delta_j: TapeVar::from_f64(0.1),
+    };
+    assert!(
+        merton_tv
+            .try_merton_series_price(s_tv, k_tv, r_tv, q_tv, t_tv, OptionType::Call, 1)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+
+    let bates_bad = ContTankovBatesSvjPideSpec {
+        spot: s_tv,
+        strike: k_tv,
+        maturity: t_tv,
+        risk_free_rate: r_tv,
+        dividend_yield: q_tv,
+        v0: TapeVar::from_f64(0.04),
+        kappa: TapeVar::from_f64(1.5),
+        theta: TapeVar::from_f64(0.04),
+        sigma_v: TapeVar::from_f64(0.3),
+        rho: TapeVar::from_f64(-0.5),
+        jump_intensity_lambda: TapeVar::from_f64(0.5),
+        jump_mean_mu_j: TapeVar::from_f64(1000.0),
+        jump_std_sigma_j: sig_tv,
+    };
+    assert!(try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&bates_bad).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+
+    let zero_bs = BlackScholesLevy {
+        sigma: TapeScope::with_active(|t| t.input(0.0)),
+    };
+    let snap_proj = TapeScope::with_active(|t| t.len());
+    assert!(
+        project_levy_transition_density(&zero_bs, r_tv, q_tv, t_tv, 6, ProjSplineOrder::Cubic)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_proj);
+    let occ_spec = ProjOccupationSpec {
+        spot: s_tv,
+        strike: k_tv,
+        barrier: TapeVar::from_f64(90.0),
+        rate: r_tv,
+        div_yield: q_tv,
+        expiry: t_tv,
+        option_type: OptionType::Call,
+        barrier_side: ProjBarrierSide::Down,
+        contract_kind: OccupationContractKind::FadeOut,
+        knock_in: false,
+        monitoring_dates: 4,
+        grid_power: 6,
+        spline_order: ProjSplineOrder::Cubic,
+    };
+    assert!(price_proj_occupation(&zero_bs, &occ_spec).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_proj);
+    let asian_spec = ProjAsianSpec {
+        spot: s_tv,
+        strike: k_tv,
+        rate: r_tv,
+        div_yield: q_tv,
+        expiry: t_tv,
+        option_type: OptionType::Call,
+        monitoring_dates: 4,
+        grid_power: 6,
+        include_spot_in_average: false,
+    };
+    assert!(price_aproj_arithmetic_asian(&zero_bs, &asian_spec).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_proj);
+    assert!(price_proj_geometric_asian(&zero_bs, &asian_spec).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_proj);
+    let sv_bad = CtmcSvHestonBatesParams::heston(
+        TapeVar::from_f64(0.04),
+        TapeVar::from_f64(1.5),
+        TapeVar::from_f64(0.04),
+        TapeVar::from_f64(0.3),
+        TapeVar::from_f64(1.0),
+        8,
+    );
+    assert!(price_ctmc_proj_sv_arithmetic_asian(&sv_bad, &asian_spec).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap_proj);
+
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}
+
+#[test]
+fn short_time_and_tiny_kappa_richardson_converge_strictly_below_1e_minus_15() {
+    use ql_levy::{
+        ContTankovBatesSvjPideSpec, try_evaluate_cont_tankov_bates_svj_characteristic_and_pide,
+    };
+
+    let rk4_cumulants = |s: &ContTankovBatesSvjPideSpec<f64>, steps: usize| -> [f64; 4] {
+        let rhs = |state: [f64; 8]| {
+            let mut out = [0.0; 8];
+            for n in 0..4 {
+                out[n] = -s.kappa * state[n];
+                if n == 0 {
+                    out[n] -= 0.5;
+                }
+                if n == 1 {
+                    out[n] += 0.5;
+                }
+                if n > 0 {
+                    out[n] += s.rho * s.sigma_v * state[n - 1];
+                    for j in 0..n {
+                        out[n] += s.sigma_v * s.sigma_v * state[j] * state[n - 1 - j] * 0.5;
+                    }
+                }
+                out[n + 4] = s.kappa * s.theta * state[n];
+            }
+            out
+        };
+        let dt = s.maturity / steps as f64;
+        let mut state = [0.0; 8];
+        let mut comp = [0.0; 8];
+        for _ in 0..steps {
+            let a = rhs(state);
+            let b = rhs(std::array::from_fn(|i| state[i] + dt * a[i] * 0.5));
+            let c = rhs(std::array::from_fn(|i| state[i] + dt * b[i] * 0.5));
+            let d = rhs(std::array::from_fn(|i| state[i] + dt * c[i]));
+            for i in 0..8 {
+                let inc = dt * (a[i] + b[i] * 2.0 + c[i] * 2.0 + d[i]) / 6.0 - comp[i];
+                let next = state[i] + inc;
+                comp[i] = (next - state[i]) - inc;
+                state[i] = next;
+            }
+        }
+        std::array::from_fn(|i| (state[i + 4] + s.v0 * state[i]) * [1.0, 2.0, 6.0, 24.0][i])
+    };
+
+    for (maturity, kappa, sigma_v, rho) in [
+        (0.005, 1.0, 0.3, -0.7),
+        (0.25, 1e-14, 0.3, -0.7),
+        (1.0, 0.0, 0.3, -0.7),
+        (2.0, 0.0, 0.8, 0.0),
+    ] {
+        let s = ContTankovBatesSvjPideSpec {
+            spot: 100.0,
+            strike: 100.0,
+            maturity,
+            risk_free_rate: 0.02,
+            dividend_yield: 0.0,
+            v0: 0.04,
+            kappa,
+            theta: 0.06,
+            sigma_v,
+            rho,
+            jump_intensity_lambda: 0.0,
+            jump_mean_mu_j: 0.0,
+            jump_std_sigma_j: 0.0,
+        };
+        let report = try_evaluate_cont_tankov_bates_svj_characteristic_and_pide(&s).unwrap();
+        let actual = [
+            report.cumulant_c1_mean - (s.risk_free_rate - s.dividend_yield) * s.maturity,
+            report.cumulant_c2_variance,
+            report.cumulant_c3_skewness_term,
+            report.cumulant_c4_excess_kurtosis_term,
+        ];
+        let mut coarse = rk4_cumulants(&s, 16);
+        let mut steps = 32;
+        loop {
+            let fine = rk4_cumulants(&s, steps);
+            let extrapolated: [f64; 4] =
+                std::array::from_fn(|i| fine[i] + (fine[i] - coarse[i]) / 15.0);
+            if (0..4).all(|i| {
+                let tolerance = 1e-15 * (1.0 + extrapolated[i].abs());
+                (fine[i] - coarse[i]).abs() < tolerance
+                    && ((fine[i] - coarse[i]) / 15.0).abs() < tolerance
+            }) {
+                for (a, e) in actual.iter().zip(extrapolated) {
+                    assert!((a - e).abs() < 1e-15 * (1.0 + e.abs()));
+                }
+                break;
+            }
+            coarse = fine;
+            steps *= 2;
+            assert!(steps <= 32_768);
+        }
+        let reference = if kappa <= 1e-14 {
+            let t = maturity;
+            let v = s.sigma_v;
+            let r = s.rho;
+            [
+                -0.5 * t,
+                t - 0.5 * r * v * t.powi(2) + v.powi(2) * t.powi(3) / 12.0,
+                1.5 * r * v * t.powi(2) - 0.5 * v.powi(2) * (1.0 + r * r) * t.powi(3)
+                    + 0.25 * r * v.powi(3) * t.powi(4)
+                    - v.powi(4) * t.powi(5) / 40.0,
+                v.powi(2) * (1.0 + 2.0 * r * r) * t.powi(3)
+                    - 0.5 * r * v.powi(3) * (r * r + 4.0) * t.powi(4)
+                    + v.powi(4) * (11.0 * r * r + 6.0) * t.powi(5) / 20.0
+                    - 17.0 * r * v.powi(5) * t.powi(6) / 120.0
+                    + 17.0 * v.powi(6) * t.powi(7) / 1680.0,
+            ]
+            .map(|x| x * s.v0)
+        } else {
+            rk4_cumulants(&s, 2048)
+        };
+        for (a, r_val) in actual.iter().zip(reference) {
+            assert!((a - r_val).abs() < 1e-15 * (1.0 + r_val.abs()));
+        }
+    }
+}

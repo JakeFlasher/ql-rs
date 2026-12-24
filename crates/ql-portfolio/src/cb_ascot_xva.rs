@@ -91,70 +91,512 @@ pub mod upfront_novation;
 pub use upfront_novation as upfront_novation_v14;
 pub use upfront_novation::*;
 
-#[cfg(test)]
-mod margin_jet_tests {
-    use super::margin_and_incremental::polynomial_ascot_jet;
+#[doc(hidden)]
+pub mod __test_support {
     use super::*;
-    #[test]
-    fn ascot_regression_uses_the_actual_rate_basis_and_all_mixed_entries() {
-        let coefficients =
-            AscotBasis::from_row_slice(&[10.0, 2.0, 3.0, 4.0, 0.5, 0.7, 0.9, 1.1, 1.3, 1.7]);
-        let basis = |q: [f64; 3]| {
-            let [x, z, y] = [q[0], 10.0 * q[1], q[2]];
-            AscotBasis::from_row_slice(&[1.0, x, z, y, x * x, z * z, y * y, x * z, x * y, z * y])
-        };
-        let q = [0.2, 0.03, -0.1];
-        let jet = polynomial_ascot_jet(&coefficients, &basis(q));
-        for (a, b) in jet
-            .hessian_upper
-            .into_iter()
-            .zip([1.0, 11.0, 1.3, 140.0, 17.0, 1.8])
-        {
-            assert!((a - b).abs() < 1e-13);
-        }
-        for i in 0..3 {
-            for h in [1e-4, 5e-5, 2e-4] {
-                let mut up = q;
-                let mut dn = q;
-                up[i] += h;
-                dn[i] -= h;
-                let fd = (hybrid_continuation(&coefficients, &basis(up)).unwrap()
-                    - hybrid_continuation(&coefficients, &basis(dn)).unwrap())
-                    / (2.0 * h);
-                assert!((fd - jet.gradient[i]).abs() < 1e-9);
-            }
-        }
-        assert_eq!(
-            polynomial_ascot_jet(&(-coefficients), &basis(q)),
-            ccb::ChebyshevJet3D::default()
-        );
+    use std::collections::BTreeMap;
+    use std::ops::Range;
+
+    pub type AscotBasis = super::ascot_core::AscotBasis;
+
+    pub fn hybrid_continuation(
+        coeff: &AscotBasis,
+        basis: &AscotBasis,
+    ) -> Result<f64, AscotXvaError> {
+        super::ascot_core::hybrid_continuation(coeff, basis)
     }
-}
 
-#[cfg(test)]
-mod canonical_clock_tests {
-    use super::predeal_and_routing::cluster_times;
+    pub fn polynomial_ascot_jet(coeff: &AscotBasis, basis: &AscotBasis) -> ccb::ChebyshevJet3D {
+        super::margin_and_incremental::polynomial_ascot_jet(coeff, basis)
+    }
 
-    #[test]
-    fn clusters_use_native_representatives_and_keep_nontransitive_aliases() {
-        let call = 219.0 / 365.0;
-        let expiry = 73.0 / 365.0 + 146.0 / 365.0;
-        let future = expiry + 1e-9;
-        for order in [[call, expiry, future], [future, expiry, call]] {
-            let (times, aliases) = cluster_times(order.to_vec(), &[call]);
-            assert_eq!(times, [call, future]);
-            assert_eq!(aliases[&expiry.to_bits()], aliases[&call.to_bits()]);
-            assert_ne!(aliases[&future.to_bits()], aliases[&call.to_bits()]);
+    pub fn cluster_times(times: Vec<f64>, preferred: &[f64]) -> (Vec<f64>, BTreeMap<u64, usize>) {
+        super::predeal_and_routing::cluster_times(times, preferred)
+    }
+
+    pub fn contract_dual2(
+        jet: ccb::ChebyshevJet3DOrder3,
+        q: [ql_ad::Dual2<3>; 3],
+    ) -> (ql_ad::Dual2<3>, [ql_ad::Dual2<3>; 3]) {
+        super::cross_factor::contract(jet, q)
+    }
+
+    pub struct QuoteBest {
+        pub rank: usize,
+        pub indices: Vec<usize>,
+        pub objective: f64,
+        pub compressed: f64,
+        pub novated: f64,
+        pub fees: f64,
+        pub limits: Vec<f64>,
+    }
+
+    pub fn quote_improves(
+        objective: f64,
+        compressed: f64,
+        novated: f64,
+        rank: usize,
+        b: &QuoteBest,
+    ) -> bool {
+        let inner = super::quote_novation::QuoteBest {
+            rank: b.rank,
+            indices: b.indices.clone(),
+            objective: b.objective,
+            compressed: b.compressed,
+            novated: b.novated,
+            fees: b.fees,
+            limits: b.limits.clone(),
+        };
+        super::quote_novation::quote_improves(objective, compressed, novated, rank, &inner)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct SaInterval(pub CapitalCertifiedIntervalV15);
+
+    impl SaInterval {
+        pub fn point(x: f64) -> Self {
+            Self(super::sa_cva_collateral_bnb::I::point(x).0)
         }
-        let a = 0.6;
-        let b = a + 4.0 * f64::EPSILON;
-        let c = a + 8.0 * f64::EPSILON;
-        let (times, aliases) = cluster_times(vec![c, b, a], &[b]);
-        assert_eq!(times, [b, c]);
-        assert_eq!(aliases[&a.to_bits()], 0);
-        assert_eq!(aliases[&c.to_bits()], 1);
-        let (times, aliases) = cluster_times(vec![-0.0, 0.0], &[0.0]);
-        assert_eq!(times[0].to_bits(), 0.0_f64.to_bits());
-        assert_eq!(aliases[&(-0.0_f64).to_bits()], aliases[&0.0_f64.to_bits()]);
+        pub fn raw(a: f64, b: f64) -> Self {
+            Self(super::sa_cva_collateral_bnb::I::raw(a, b).0)
+        }
+        pub fn ends(self) -> Option<(f64, f64)> {
+            super::sa_cva_collateral_bnb::I(self.0).ends()
+        }
+        pub fn hull(self, rhs: Self) -> Self {
+            Self(
+                super::sa_cva_collateral_bnb::I(self.0)
+                    .hull(super::sa_cva_collateral_bnb::I(rhs.0))
+                    .0,
+            )
+        }
+        pub fn abs(self) -> Self {
+            Self(super::sa_cva_collateral_bnb::I(self.0).abs().0)
+        }
+        pub fn positive(self) -> Self {
+            Self(super::sa_cva_collateral_bnb::I(self.0).positive().0)
+        }
+        pub fn sqrt(self) -> Self {
+            Self(super::sa_cva_collateral_bnb::I(self.0).sqrt().0)
+        }
+        pub fn sqr(self) -> Self {
+            Self(super::sa_cva_collateral_bnb::I(self.0).sqr().0)
+        }
+    }
+
+    impl std::ops::Add for SaInterval {
+        type Output = Self;
+        fn add(self, rhs: Self) -> Self {
+            Self(
+                (super::sa_cva_collateral_bnb::I(self.0) + super::sa_cva_collateral_bnb::I(rhs.0))
+                    .0,
+            )
+        }
+    }
+    impl std::ops::Sub for SaInterval {
+        type Output = Self;
+        fn sub(self, rhs: Self) -> Self {
+            Self(
+                (super::sa_cva_collateral_bnb::I(self.0) - super::sa_cva_collateral_bnb::I(rhs.0))
+                    .0,
+            )
+        }
+    }
+    impl std::ops::Mul for SaInterval {
+        type Output = Self;
+        fn mul(self, rhs: Self) -> Self {
+            Self(
+                (super::sa_cva_collateral_bnb::I(self.0) * super::sa_cva_collateral_bnb::I(rhs.0))
+                    .0,
+            )
+        }
+    }
+    impl std::ops::Div for SaInterval {
+        type Output = Self;
+        fn div(self, rhs: Self) -> Self {
+            Self(
+                (super::sa_cva_collateral_bnb::I(self.0) / super::sa_cva_collateral_bnb::I(rhs.0))
+                    .0,
+            )
+        }
+    }
+
+    pub struct SaIntervalWorkspace(super::sa_cva_collateral_bnb::SaIntervalWorkspace);
+    impl SaIntervalWorkspace {
+        pub fn new(p: &ql_xva::PreparedSaCvaV16) -> Self {
+            Self(super::sa_cva_collateral_bnb::SaIntervalWorkspace::new(p))
+        }
+    }
+
+    pub fn sa_interval(
+        p: &ql_xva::PreparedSaCvaV16,
+        cva: &[SaInterval],
+        hedges: &[SaInterval],
+        w: &mut SaIntervalWorkspace,
+    ) -> SaInterval {
+        let cva_i: Vec<_> = cva
+            .iter()
+            .map(|x| super::sa_cva_collateral_bnb::I(x.0))
+            .collect();
+        let hedges_i: Vec<_> = hedges
+            .iter()
+            .map(|x| super::sa_cva_collateral_bnb::I(x.0))
+            .collect();
+        SaInterval(super::sa_cva_collateral_bnb::sa_interval(p, &cva_i, &hedges_i, &mut w.0).0)
+    }
+
+    pub fn sa_cva_tie_cmp(
+        a: &SaCvaDecisionV16,
+        av: f64,
+        b: &SaCvaDecisionV16,
+        bv: f64,
+    ) -> std::cmp::Ordering {
+        super::sa_cva_collateral_bnb::tie_cmp(a, av, b, bv)
+    }
+
+    pub struct DrcIvScratch(super::qccp_clearing_frtb_bnb::IvScratch);
+    impl DrcIvScratch {
+        pub fn new(q: usize) -> Self {
+            Self(super::qccp_clearing_frtb_bnb::IvScratch::new(q))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct DrcBlockCoords {
+        pub route_idx: usize,
+        pub book_idx: usize,
+        pub lot_idx: usize,
+        pub overlay_idx: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct DrcSubtreeBounds {
+        pub route_cap_lo: f64,
+        pub route_cap_hi: f64,
+        pub obj_lo: f64,
+        pub obj_hi: f64,
+    }
+
+    pub fn drc_prepared_axes<const Q: usize>(
+        p: &PreparedFrtbDrcClearingBnb<Q>,
+    ) -> &FrtbDrcClearingAxes {
+        super::frtb_drc_clearing_bnb::prepared_axes(p)
+    }
+
+    pub fn drc_iv_eval_subtree<const Q: usize>(
+        p: &PreparedFrtbDrcClearingBnb<Q>,
+        block: DrcBlockCoords,
+        h_range: Range<usize>,
+        a_range: Range<usize>,
+        f_range: Range<usize>,
+        scratch: &mut DrcIvScratch,
+    ) -> Option<DrcSubtreeBounds> {
+        let b = super::frtb_drc_clearing_bnb::BlockCoords {
+            route_idx: block.route_idx,
+            book_idx: block.book_idx,
+            lot_idx: block.lot_idx,
+            overlay_idx: block.overlay_idx,
+        };
+        super::frtb_drc_clearing_bnb::iv_eval_subtree(
+            p,
+            b,
+            h_range,
+            a_range,
+            f_range,
+            &mut scratch.0,
+        )
+        .map(|sb| DrcSubtreeBounds {
+            route_cap_lo: sb.route_cap_lo,
+            route_cap_hi: sb.route_cap_hi,
+            obj_lo: sb.obj_lo,
+            obj_hi: sb.obj_hi,
+        })
+    }
+
+    pub fn drc_eval_leaf_scalar<const Q: usize>(
+        p: &PreparedFrtbDrcClearingBnb<Q>,
+        block: DrcBlockCoords,
+        hedge: usize,
+        account: usize,
+        fund: usize,
+    ) -> Result<(f64, f64), FrtbDrcClearingBnbError> {
+        let b = super::frtb_drc_clearing_bnb::BlockCoords {
+            route_idx: block.route_idx,
+            book_idx: block.book_idx,
+            lot_idx: block.lot_idx,
+            overlay_idx: block.overlay_idx,
+        };
+        let rank = super::frtb_drc_clearing_bnb::encode_indices(p, b, hedge, account, fund);
+        let dec = super::frtb_drc_clearing_bnb::decode(p, rank);
+        super::frtb_drc_clearing_bnb::eval_leaf_route_and_objective_scalar(p, &dec)
+    }
+
+    pub struct CtpImaBnbScratch(super::frtb_ctp_ima_bnb::BnbScratch);
+    impl CtpImaBnbScratch {
+        pub fn new(q: usize) -> Self {
+            Self(super::frtb_ctp_ima_bnb::BnbScratch::new(q))
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct CtpImaBoxRange {
+        pub r: Range<usize>,
+        pub c: Range<usize>,
+        pub d: Range<usize>,
+        pub n: Range<usize>,
+        pub h: Range<usize>,
+        pub a: Range<usize>,
+        pub f: Range<usize>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct CtpImaGridIndices {
+        pub r: usize,
+        pub c: usize,
+        pub d: usize,
+        pub n: usize,
+        pub h: usize,
+        pub a: usize,
+        pub f: usize,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct CtpImaSubtreeBounds {
+        pub reg_cap_lo: f64,
+        pub reg_cap_hi: f64,
+        pub obj_lo: f64,
+        pub obj_hi: f64,
+    }
+
+    pub fn ctp_ima_prepared_axes<const Q: usize>(
+        p: &PreparedFrtbCtpImaBnb<Q>,
+    ) -> &FrtbCtpImaBnbAxes {
+        super::frtb_ctp_ima_bnb::prepared_axes(p)
+    }
+
+    pub fn ctp_ima_iv_eval_box<const Q: usize>(
+        p: &PreparedFrtbCtpImaBnb<Q>,
+        bx: &CtpImaBoxRange,
+        scratch: &mut CtpImaBnbScratch,
+    ) -> Result<Option<CtpImaSubtreeBounds>, FrtbCtpImaBnbError> {
+        let inner = super::frtb_ctp_ima_bnb::BoxRange {
+            r: bx.r.clone(),
+            c: bx.c.clone(),
+            d: bx.d.clone(),
+            n: bx.n.clone(),
+            h: bx.h.clone(),
+            a: bx.a.clone(),
+            f: bx.f.clone(),
+        };
+        Ok(
+            super::frtb_ctp_ima_bnb::iv_eval_box(p, &inner, &mut scratch.0)?.map(|sb| {
+                CtpImaSubtreeBounds {
+                    reg_cap_lo: sb.reg_cap_lo,
+                    reg_cap_hi: sb.reg_cap_hi,
+                    obj_lo: sb.obj_lo,
+                    obj_hi: sb.obj_hi,
+                }
+            }),
+        )
+    }
+
+    pub fn ctp_ima_check_leaf_scalar_totals<const Q: usize>(
+        p: &PreparedFrtbCtpImaBnb<Q>,
+        idx: CtpImaGridIndices,
+        scratch: &mut CtpImaBnbScratch,
+    ) -> Result<Option<(f64, f64)>, FrtbCtpImaBnbError> {
+        let inner = super::frtb_ctp_ima_bnb::GridIndices {
+            r: idx.r,
+            c: idx.c,
+            d: idx.d,
+            n: idx.n,
+            h: idx.h,
+            a: idx.a,
+            f: idx.f,
+        };
+        super::frtb_ctp_ima_bnb::check_leaf_scalar_totals(p, inner, &mut scratch.0)
+    }
+
+    // Capital Margin B&B internal test helpers.
+    pub fn cap_endpoint_bounds(
+        lower: [Option<f64>; 4],
+        upper: [Option<f64>; 4],
+    ) -> CapitalCertifiedIntervalV15 {
+        super::capital_margin_bnb::endpoint_bounds(lower, upper)
+    }
+    pub fn cap_mul_outward_down(x: f64, y: f64) -> Option<f64> {
+        super::capital_margin_bnb::mul_outward_down(x, y)
+    }
+    pub fn cap_mul_outward_up(x: f64, y: f64) -> Option<f64> {
+        super::capital_margin_bnb::mul_outward_up(x, y)
+    }
+    pub fn cap_div_outward_down(x: f64, y: f64) -> Option<f64> {
+        super::capital_margin_bnb::div_outward_down(x, y)
+    }
+    pub fn cap_div_outward_up(x: f64, y: f64) -> Option<f64> {
+        super::capital_margin_bnb::div_outward_up(x, y)
+    }
+    pub fn cap_hull_f64<const VALIDATED: bool>(values: &[f64]) -> CapitalCertifiedIntervalV15 {
+        super::capital_margin_bnb::hull_f64::<VALIDATED>(values)
+    }
+    pub fn cap_equal_bits(a: &[f64], b: &[f64]) -> bool {
+        super::capital_margin_bnb::equal_bits(a, b)
+    }
+    pub fn cap_set_financials(
+        set: &ql_xva::sa_ccr_capital::SaCcrNettingSetReportV15<f64>,
+    ) -> [f64; 8] {
+        super::capital_margin_bnb::set_financials(set)
+    }
+    pub fn cap_decode_option_kind_v15(
+        bits: u8,
+    ) -> Option<ql_xva::sa_ccr_capital::SaCcrOptionKindV15> {
+        super::capital_margin_bnb::decode_option_kind_v15(bits)
+    }
+    pub fn cap_scalar_option_delta(
+        kind: u8,
+        sign: f64,
+        vol: f64,
+        tau: f64,
+        forward: f64,
+        strike: f64,
+    ) -> f64 {
+        super::capital_margin_bnb::scalar_option_delta(kind, sign, vol, tau, forward, strike)
+    }
+    pub fn cap_source_binding_reader_bytes_match(expected: &[u8], values: &[u8]) -> bool {
+        super::capital_margin_bnb::source_binding_reader_bytes_match(expected, values)
+    }
+    pub fn cap_prepared_source_words_len(p: &PreparedCapitalMarginGridV15) -> usize {
+        p.source_words_len()
+    }
+    pub fn cap_prepared_source_bytes_len(p: &PreparedCapitalMarginGridV15) -> usize {
+        p.source_bytes_len()
+    }
+    pub fn cap_prepared_source_word_flipped_matches(
+        p: &PreparedCapitalMarginGridV15,
+        index: usize,
+        spec: &CapitalMarginBnbSpecV15,
+    ) -> bool {
+        p.source_word_flipped_matches(index, spec)
+    }
+    pub fn cap_prepared_source_byte_flipped_matches(
+        p: &PreparedCapitalMarginGridV15,
+        index: usize,
+        spec: &CapitalMarginBnbSpecV15,
+    ) -> bool {
+        p.source_byte_flipped_matches(index, spec)
+    }
+    pub fn cap_prepared_check_binding(
+        p: &PreparedCapitalMarginGridV15,
+        spec: &CapitalMarginBnbSpecV15,
+    ) -> Result<(), CapitalMarginErrorV15> {
+        p.check_binding(spec)
+    }
+    pub struct CapBoxBounds {
+        pub required_capital: CapitalCertifiedIntervalV15,
+        pub per_csa_capital: Vec<CapitalCertifiedIntervalV15>,
+        pub cap_infeasible: bool,
+    }
+    pub struct CapSubrangeBounds {
+        pub capital: CapitalCertifiedIntervalV15,
+        pub objective: CapitalCertifiedIntervalV15,
+        pub cap_infeasible: bool,
+    }
+    pub fn cap_prepared_subrange_bounds(
+        p: &PreparedCapitalMarginGridV15,
+        start: usize,
+        end: usize,
+    ) -> CapSubrangeBounds {
+        let b = p.subrange_bounds(start, end);
+        CapSubrangeBounds {
+            capital: b.capital,
+            objective: b.objective,
+            cap_infeasible: b.cap_infeasible,
+        }
+    }
+    pub fn cap_prepared_box_bounds(
+        p: &PreparedCapitalMarginGridV15,
+        start: usize,
+        end: usize,
+        need_per_csa: bool,
+    ) -> Option<CapBoxBounds> {
+        p.box_bounds(start, end, need_per_csa)
+            .map(|b| CapBoxBounds {
+                required_capital: b.required_capital,
+                per_csa_capital: b.per_csa_capital,
+                cap_infeasible: b.cap_infeasible,
+            })
+    }
+    pub fn cap_prepared_grids_len(p: &PreparedCapitalMarginGridV15) -> usize {
+        p.grids_for_test().len()
+    }
+    pub fn cap_prepared_all_grids_singleton(p: &PreparedCapitalMarginGridV15) -> bool {
+        p.grids_for_test().iter().all(|g| g.candidates == 1)
+    }
+    pub fn cap_prepared_grid_eval_at(
+        p: &PreparedCapitalMarginGridV15,
+        rank: usize,
+    ) -> Result<
+        (
+            ql_xva::sa_ccr_capital::SaCcrCapitalV15Report<f64>,
+            (f64, bool),
+        ),
+        CapitalMarginErrorV15,
+    > {
+        let (grid, cand) = p.grid_at(rank);
+        Ok((grid.evaluate(cand)?, grid.evaluate_candidate_fast(cand)?))
+    }
+    pub fn cap_prepared_grid0_eval(
+        p: &PreparedCapitalMarginGridV15,
+        index: usize,
+    ) -> Result<ql_xva::sa_ccr_capital::SaCcrCapitalV15Report<f64>, CapitalMarginErrorV15> {
+        p.grids_for_test()[0].evaluate(index)
+    }
+
+    pub struct CapCompiledGrid(super::capital_margin_bnb::CompiledCapitalGridV15);
+    impl CapCompiledGrid {
+        pub fn compile(specs: &[ql_xva::sa_ccr_capital::SaCcrCapitalV15Spec<f64>]) -> Option<Self> {
+            super::capital_margin_bnb::CompiledCapitalGridV15::compile(specs).map(Self)
+        }
+        pub fn evaluate(
+            &self,
+            index: usize,
+        ) -> Result<ql_xva::sa_ccr_capital::SaCcrCapitalV15Report<f64>, CapitalMarginErrorV15>
+        {
+            self.0.evaluate(index)
+        }
+        pub fn evaluate_candidate_fast(
+            &self,
+            index: usize,
+        ) -> Result<(f64, bool), CapitalMarginErrorV15> {
+            self.0.evaluate_candidate_fast(index)
+        }
+        pub fn box_bounds_range(
+            &self,
+            start: usize,
+            end: usize,
+            need_per_csa: bool,
+        ) -> Option<CapBoxBounds> {
+            self.0
+                .box_bounds_range(start, end, need_per_csa)
+                .map(|b| CapBoxBounds {
+                    required_capital: b.required_capital,
+                    per_csa_capital: b.per_csa_capital,
+                    cap_infeasible: b.cap_infeasible,
+                })
+        }
+        pub fn trade_notional_at(&self, set_idx: usize, trade_idx: usize, rank: usize) -> f64 {
+            let offset = self.0.netting_sets[set_idx].trades[trade_idx].input_offset;
+            self.0.values::<1>(offset, rank)[0]
+        }
+        pub fn trade0_delta_interval(
+            &self,
+            start: usize,
+            end: usize,
+            tau: CapitalCertifiedIntervalV15,
+        ) -> CapitalCertifiedIntervalV15 {
+            let trade = &self.0.netting_sets[0].trades[0];
+            let mask = self.0.option_kind_mask(trade, start, end);
+            self.0.trade_delta_interval(trade, start, end, tau, mask)
+        }
     }
 }

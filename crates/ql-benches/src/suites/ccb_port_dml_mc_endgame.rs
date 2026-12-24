@@ -25,34 +25,66 @@ pub fn benchmark_ccb_csdc_repo_mandate_pide_cross2_coopt(scale: usize) -> Compar
 }
 
 pub fn benchmark_wdro_evar_conic_kkt_ift(scale: usize) -> ComparisonRow {
-    fn evar<T: Real>(alpha: T) -> T {
+    fn make_spec<T: Real>() -> ql_portfolio::WdroEvarSpec<T> {
         let c = T::from_f64;
-        ql_portfolio::solve_wdro_evar(&ql_portfolio::WdroEvarSpec {
+        ql_portfolio::WdroEvarSpec {
             scenarios: vec![
-                vec![c(0.01), c(-0.02)],
-                vec![c(-0.01), c(0.03)],
-                vec![c(0.02), c(0.01)],
+                vec![c(-0.18), c(0.05), c(0.02)],
+                vec![c(0.06), c(-0.22), c(0.04)],
+                vec![c(0.04), c(0.03), c(-0.15)],
+                vec![c(0.10), c(0.09), c(0.08)],
             ],
-            probabilities: vec![c(0.2), c(0.3), c(0.5)],
-            alpha,
-            radius: c(0.01),
-            risk_aversion: T::one(),
+            probabilities: vec![c(0.20), c(0.25), c(0.25), c(0.30)],
+            alpha: c(0.60),
+            radius: c(0.02),
+            risk_aversion: c(1.5),
             budget: T::one(),
-            lower_bounds: vec![T::zero(); 2],
-            upper_bounds: vec![T::one(); 2],
-            max_iterations: 4,
-        })
-        .unwrap()
-        .evar
+            lower_bounds: vec![T::zero(); 3],
+            upper_bounds: vec![T::one(); 3],
+            max_iterations: 256,
+        }
     }
-    let h = 1e-5;
-    crate::harness::run_single_sample_pair(
+    fn eval<T: Real>(spec: &mut ql_portfolio::WdroEvarSpec<T>, x: [T; 6]) -> [T; 5] {
+        spec.alpha = x[0];
+        spec.radius = x[1];
+        spec.risk_aversion = x[2];
+        spec.scenarios[0][0] = x[3];
+        spec.scenarios[1][1] = x[4];
+        spec.scenarios[2][2] = x[5];
+        let r = ql_portfolio::solve_wdro_evar(spec).unwrap();
+        assert!(
+            r.duality_gap.val() < 1e-10,
+            "WDRO-EVaR KKT IFT benchmark must converge (got duality_gap={})",
+            r.duality_gap.val()
+        );
+        [
+            r.evar,
+            r.robust_mean,
+            r.weights[0],
+            r.weights[1],
+            r.weights[2],
+        ]
+    }
+
+    let mut spec_f64 = make_spec::<f64>();
+    let mut spec_ad = make_spec::<ql_ad::Dual<6>>();
+    let x0 = [0.60, 0.02, 1.5, -0.18, -0.22, -0.15];
+    let h = [1e-6; 6];
+    let (warmup_iters, samples) = crate::harness::configured_counts(1, scale.clamp(1, 5));
+    let cfg = crate::harness::BenchConfig {
+        warmup_iters,
+        samples,
+        iters_per_sample: scale.max(1),
+    };
+    crate::harness::run_dual_fd_comparison(
         "195_wdro_evar_conic_kkt_ift",
-        "Weighted Wasserstein EVaR confidence sensitivity via centered differences and AD",
-        scale,
-        1e-10,
-        || (evar(0.4 + h) - evar(0.4 - h)) / (2. * h),
-        || evar(ql_ad::Dual::<1>::variable(0.4, 0)).d[0],
+        "WDRO-EVaR conic KKT IFT 6-param central FD vs single-pass Dual<6> AD",
+        cfg,
+        1e-7,
+        x0,
+        h,
+        |x| eval(&mut spec_f64, x),
+        |x| eval(&mut spec_ad, x),
     )
 }
 

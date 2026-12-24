@@ -434,18 +434,62 @@ pub fn evaluate_ljungqvist_sargent_mccall_bellman_search<T: Real>(
     }
 }
 
-/// Checked R&D capitalization; historical amortization requires a nonempty history.
+/// Checked R&D capitalization; validates all financial inputs, finite AD lanes, and rolls back
+/// any partial reverse-AD tape allocations on error.
 pub fn try_evaluate_damodaran_rd_capitalization_and_patent_real_option<T: Real>(
     s: &DamodaranRdCapitalizationRealOptionSpec<T>,
 ) -> Result<DamodaranRdCapitalizationRealOptionReport<T>, &'static str> {
-    if s.historical_rd_expenses.is_empty()
-        || s.historical_rd_expenses
-            .iter()
-            .any(|x| !x.all_lanes_finite())
-    {
-        return Err("finite nonempty R&D history required");
-    }
-    Ok(evaluate_damodaran_rd_capitalization_and_patent_real_option(
-        s,
-    ))
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if s.historical_rd_expenses.is_empty()
+            || s.historical_rd_expenses
+                .iter()
+                .any(|x| !x.all_lanes_finite())
+        {
+            return Err("finite nonempty R&D history required");
+        }
+        if ![
+            s.reported_ebit,
+            s.reported_invested_capital,
+            s.effective_tax_rate,
+            s.current_rd_expense,
+            s.patent_project_pv,
+            s.patent_development_cost,
+            s.patent_life_years,
+            s.project_volatility,
+            s.risk_free_rate,
+            s.abandonment_salvage_value,
+        ]
+        .iter()
+        .all(Real::all_lanes_finite)
+        {
+            return Err("finite R&D capitalization and patent option inputs required");
+        }
+        if s.patent_life_years.val() <= 0.0
+            || s.patent_project_pv.val() <= 0.0
+            || s.patent_development_cost.val() <= 0.0
+            || s.project_volatility.val() <= 0.0
+            || s.reported_invested_capital.val() == 0.0
+        {
+            return Err("invalid R&D capitalization or patent option domain inputs");
+        }
+        let report = evaluate_damodaran_rd_capitalization_and_patent_real_option(s);
+        if ![
+            report.unamortized_research_asset,
+            report.current_rd_amortization,
+            report.adjusted_operating_ebit,
+            report.adjusted_invested_capital,
+            report.reported_after_tax_roic,
+            report.rd_adjusted_after_tax_roic,
+            report.delay_cost_dividend_yield,
+            report.patent_commercialization_option_value,
+            report.abandonment_put_option_value,
+            report.total_strategic_expanded_npv,
+        ]
+        .iter()
+        .all(Real::all_lanes_finite)
+        {
+            return Err("non-finite R&D capitalization or patent option output");
+        }
+        Ok(report)
+    })
 }

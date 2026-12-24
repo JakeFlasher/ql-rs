@@ -964,9 +964,14 @@ fn yoy_optionlet<T: Real>(
 ) -> T {
     match model {
         YoYOptionletModel::Black => {
-            // Black is undefined for non-positive inflation forwards/strikes;
-            // use the continuous Bachelier extension in that regime.
-            if f.val() <= 0.0 || k.val() <= 0.0 {
+            if f.val() > 0.0 && k.val() <= 0.0 {
+                // Under lognormal Black dynamics I_T > 0 a.s. when F > 0, so
+                // any strike K <= 0 (including the 0% deflation floor) hits the
+                // exact lognormal limit: cap = DF * (F - K), floor = 0.
+                if cap { df * (f - k) } else { T::zero() }
+            } else if f.val() <= 0.0 {
+                // Black is undefined for non-positive forwards; fall back to
+                // the Bachelier extension in that regime.
                 bachelier_price(f, k, sigma, t, df, cap)
             } else {
                 black76_price(f, k, sigma, t, df, cap)
@@ -975,7 +980,9 @@ fn yoy_optionlet<T: Real>(
         YoYOptionletModel::UnitDisplacedBlack => {
             let fd = f + T::one();
             let kd = k + T::one();
-            if fd.val() <= 0.0 || kd.val() <= 0.0 {
+            if fd.val() > 0.0 && kd.val() <= 0.0 {
+                if cap { df * (f - k) } else { T::zero() }
+            } else if fd.val() <= 0.0 {
                 bachelier_price(f, k, sigma, t, df, cap)
             } else {
                 black76_price(fd, kd, sigma, t, df, cap)

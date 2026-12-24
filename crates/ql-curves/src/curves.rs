@@ -1002,6 +1002,14 @@ pub fn hagan_west_4region_g_and_int<T: Real>(g0: T, g1: T, x: T) -> (T, T) {
 pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
     spec: &HaganWestMonotoneConvexBootstrapSpec<T>,
 ) -> HaganWestMonotoneConvexReport<T> {
+    bootstrap_hagan_west_monotone_convex_curve_impl(spec, false)
+        .expect("unchecked Hagan-West bootstrap does not fail on singular AD Jacobian")
+}
+
+fn bootstrap_hagan_west_monotone_convex_curve_impl<T: Real>(
+    spec: &HaganWestMonotoneConvexBootstrapSpec<T>,
+    fail_on_singular_ad: bool,
+) -> Result<HaganWestMonotoneConvexReport<T>, String> {
     assert_eq!(spec.pillar_times.len(), spec.par_swap_quotes.len());
     assert!(!spec.pillar_times.is_empty());
     let n = spec.pillar_times.len();
@@ -1156,10 +1164,23 @@ pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
         &r_f64,
         freq,
     );
-    let j_inv = final_jac
-        .lu()
-        .try_inverse()
-        .filter(|inv| inv.iter().all(|v| v.is_finite()));
+    let j_inv = if final_jac.iter().all(|v| v.is_finite()) {
+        final_jac
+            .lu()
+            .try_inverse()
+            .filter(|inv| inv.iter().all(|v| v.is_finite()))
+    } else {
+        None
+    };
+    let has_active_derivatives = spec
+        .par_swap_quotes
+        .iter()
+        .any(Real::has_nonzero_derivative_lanes);
+    if fail_on_singular_ad && j_inv.is_none() && has_active_derivatives {
+        return Err(
+            "Hagan-West bootstrap Jacobian is singular; cannot lift AD sensitivities".into(),
+        );
+    }
     let mut rates: Vec<T> = r_f64.iter().map(|&r| T::from_f64(r)).collect();
     let mut ad_curve = MonotoneConvexZeroCurve::with_options(
         spec.reference_date,
@@ -1219,7 +1240,7 @@ pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
         .map(|w| (w[1] - w[0]) * (w[1] - w[0]))
         .fold(T::zero(), |a, b| a + b))
     .sqrt();
-    HaganWestMonotoneConvexReport {
+    Ok(HaganWestMonotoneConvexReport {
         query_discount_factor: ad_curve.discount_factor(spec.query_time),
         query_instantaneous_forward: ad_curve.instantaneous_forward(spec.query_time),
         discrete_forwards: ad_curve.discrete_forwards.clone(),
@@ -1229,7 +1250,7 @@ pub fn bootstrap_hagan_west_monotone_convex_curve<T: Real>(
         min_instantaneous_forward: minf,
         forward_roughness_l2: rough,
         max_par_swap_residual: maxr,
-    }
+    })
 }
 
 /// Fallible service-boundary adapter for the Hagan--West bootstrap.
@@ -1265,7 +1286,7 @@ pub fn try_bootstrap_hagan_west_monotone_convex_curve<T: Real>(
         {
             return Err("par swap quotes must be finite and greater than -1".into());
         }
-        let report = bootstrap_hagan_west_monotone_convex_curve(spec);
+        let report = bootstrap_hagan_west_monotone_convex_curve_impl(spec, true)?;
         if !report.max_par_swap_residual.all_lanes_finite()
             || report.max_par_swap_residual.val() > 1e-10
         {
@@ -1323,6 +1344,36 @@ impl<T: Real> MonotoneConvexZeroCurve<T> {
         };
         curve.recompute_forwards();
         curve
+    }
+    /// Checked constructor validating node ordering, lengths, and finiteness of
+    /// all input and derived AD lanes, rolling back any active tape on error.
+    pub fn try_with_options(
+        reference_date: Date,
+        times: Vec<f64>,
+        zero_rates: Vec<T>,
+        enforce_positivity: bool,
+        ameliorate_slopes: bool,
+    ) -> Result<Self, CurveError> {
+        TapeScope::rollback_on_err(|| {
+            validate_curve_nodes(&times, &zero_rates)?;
+            let n_rates = zero_rates.len();
+            let mut curve = Self {
+                reference_date,
+                times,
+                zero_rates,
+                discrete_forwards: vec![T::zero(); n_rates],
+                nodal_forwards: vec![T::zero(); n_rates + 1],
+                enforce_positivity,
+                ameliorate_slopes,
+            };
+            curve.recompute_forwards();
+            if !curve.discrete_forwards.iter().all(Real::all_lanes_finite)
+                || !curve.nodal_forwards.iter().all(Real::all_lanes_finite)
+            {
+                return Err(CurveError::NonFiniteValue);
+            }
+            Ok(curve)
+        })
     }
     /// Rebuild the interpolation forwards while reusing all existing storage.
     /// Bootstrap Newton sweeps call this repeatedly; no vectors are allocated

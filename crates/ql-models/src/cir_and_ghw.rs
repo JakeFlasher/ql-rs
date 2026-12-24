@@ -80,28 +80,35 @@ fn jamshidian_cir_bond_option<T: Real>(
     if active.is_empty() {
         return Ok(T::zero());
     }
+    if !p_exp.all_lanes_finite() || !pv_flows.all_lanes_finite() {
+        return Err(MathError::NonFiniteEvaluation);
+    }
     if expiry < 1e-14 || sigma.val().abs() < 1e-12 {
-        return Ok(option_payoff(pv_flows, strike * p_exp, is_call));
+        let out = option_payoff(pv_flows, strike * p_exp, is_call);
+        return out
+            .all_lanes_finite()
+            .then_some(out)
+            .ok_or(MathError::NonFiniteEvaluation);
     }
 
     let max_bond_price: T = active
         .iter()
         .map(|&(_, ci, ai, _)| ci * ai)
         .fold(T::zero(), |acc, x| acc + x);
-
-    if strike.val() <= 0.0 {
-        return Ok(if is_call {
-            pv_flows - strike * p_exp
-        } else {
-            T::zero()
-        });
+    if !max_bond_price.all_lanes_finite() {
+        return Err(MathError::NonFiniteEvaluation);
     }
+
     if strike.val() >= max_bond_price.val() {
-        return Ok(if is_call {
+        let out = if is_call {
             T::zero()
         } else {
             (strike * p_exp - pv_flows).max_val(T::zero())
-        });
+        };
+        return out
+            .all_lanes_finite()
+            .then_some(out)
+            .ok_or(MathError::NonFiniteEvaluation);
     }
 
     let f = |r: T| -> T {
@@ -113,7 +120,14 @@ fn jamshidian_cir_bond_option<T: Real>(
     };
 
     let mut hi = 0.25_f64;
-    while f(T::from_f64(hi)).val() > 0.0 && hi < 1e6 {
+    loop {
+        let f_hi = f(T::from_f64(hi)).val();
+        if !f_hi.is_finite() {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        if f_hi <= 0.0 || hi >= 1e6 {
+            break;
+        }
         hi *= 2.0;
     }
 
@@ -129,10 +143,19 @@ fn jamshidian_cir_bond_option<T: Real>(
     };
 
     let r_star = brent_solve_ad_analytic(f, derivatives, 0.0, hi, 1e-13, 200)?;
+    if !r_star.all_lanes_finite() {
+        return Err(MathError::NonFiniteEvaluation);
+    }
     let mut total = T::zero();
     for &(ti, ci, ai, bi) in active {
         let ki = ai * (-bi * r_star).exp();
+        if !ki.all_lanes_finite() || ki.val() <= 0.0 {
+            return Err(MathError::NonFiniteEvaluation);
+        }
         total += ci * price_zcb_opt(ti, ki);
+    }
+    if !total.all_lanes_finite() {
+        return Err(MathError::NonFiniteEvaluation);
     }
     Ok(total)
 }
@@ -359,36 +382,49 @@ pub fn price_cir_bond_option<T: Real>(
     strike: T,
     is_call: bool,
 ) -> Result<T, MathError> {
-    assert_eq!(
-        cashflow_times.len(),
-        cashflow_amounts.len(),
-        "cashflow_times and cashflow_amounts must have equal length"
-    );
-    let active: Vec<(f64, T, T, T)> = cashflow_times
-        .iter()
-        .zip(cashflow_amounts.iter())
-        .filter(|&(&ti, ci)| ti > expiry && ci.val() > 0.0)
-        .map(|(&ti, &ci)| {
-            let (ai, bi) = params.zcb_affine_coeffs(expiry, ti);
-            (ti, ci, ai, bi)
-        })
-        .collect();
-    let p_exp = params.discount_factor(expiry);
-    let pv_flows: T = active
-        .iter()
-        .map(|&(ti, ci, _, _)| ci * params.discount_factor(ti))
-        .fold(T::zero(), |acc, x| acc + x);
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if cashflow_times.len() != cashflow_amounts.len() {
+            return Err(MathError::NotBracketed);
+        }
+        if !expiry.is_finite()
+            || ![params.r0, params.kappa, params.theta, params.sigma, strike]
+                .iter()
+                .all(Real::all_lanes_finite)
+            || cashflow_times.iter().any(|t| !t.is_finite())
+            || cashflow_amounts.iter().any(|c| !c.all_lanes_finite())
+        {
+            return Err(MathError::NonFiniteEvaluation);
+        }
+        if expiry < 0.0 || strike.val() <= 0.0 {
+            return Err(MathError::NotBracketed);
+        }
+        let mut active = Vec::with_capacity(cashflow_times.len());
+        for (&ti, &ci) in cashflow_times.iter().zip(cashflow_amounts.iter()) {
+            if ti > expiry && ci.val() > 0.0 {
+                let (ai, bi) = params.zcb_affine_coeffs(expiry, ti);
+                if !ai.all_lanes_finite() || !bi.all_lanes_finite() {
+                    return Err(MathError::NonFiniteEvaluation);
+                }
+                active.push((ti, ci, ai, bi));
+            }
+        }
+        let p_exp = params.discount_factor(expiry);
+        let pv_flows: T = active
+            .iter()
+            .map(|&(ti, ci, _, _)| ci * params.discount_factor(ti))
+            .fold(T::zero(), |acc, x| acc + x);
 
-    jamshidian_cir_bond_option(
-        &active,
-        p_exp,
-        pv_flows,
-        expiry,
-        params.sigma,
-        strike,
-        is_call,
-        |ti, ki| params.zcb_call_put(expiry, ti, ki, is_call),
-    )
+        jamshidian_cir_bond_option(
+            &active,
+            p_exp,
+            pv_flows,
+            expiry,
+            params.sigma,
+            strike,
+            is_call,
+            |ti, ki| params.zcb_call_put(expiry, ti, ki, is_call),
+        )
+    })
 }
 
 // =============================================================================
@@ -521,39 +557,68 @@ impl<T: Real> ExtendedCirModel<T> {
         strike: T,
         is_call: bool,
     ) -> Result<T, MathError> {
-        assert_eq!(cashflow_times.len(), cashflow_amounts.len());
-        let base = self.base_cir();
-        let p_t = curve.discount_factor(expiry);
-        let p_t_cir = base.discount_factor(expiry);
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if cashflow_times.len() != cashflow_amounts.len() {
+                return Err(MathError::NotBracketed);
+            }
+            if !expiry.is_finite()
+                || ![self.x0, self.kappa, self.theta, self.sigma, strike]
+                    .iter()
+                    .all(Real::all_lanes_finite)
+                || cashflow_times.iter().any(|t| !t.is_finite())
+                || cashflow_amounts.iter().any(|c| !c.all_lanes_finite())
+            {
+                return Err(MathError::NonFiniteEvaluation);
+            }
+            if expiry < 0.0 || strike.val() <= 0.0 {
+                return Err(MathError::NotBracketed);
+            }
+            let base = self.base_cir();
+            let p_t = curve.discount_factor(expiry);
+            let p_t_cir = base.discount_factor(expiry);
+            if !p_t.all_lanes_finite()
+                || p_t.val() <= 0.0
+                || !p_t_cir.all_lanes_finite()
+                || p_t_cir.val() <= 0.0
+            {
+                return Err(MathError::NonFiniteEvaluation);
+            }
 
-        // P^{ECIR}(t_E, t_i; phi(t_E) + x) = a_tilde_i * exp(-B(t_E, t_i) * x) for x >= 0
-        let active: Vec<(f64, T, T, T)> = cashflow_times
-            .iter()
-            .zip(cashflow_amounts.iter())
-            .filter(|&(&ti, ci)| ti > expiry && ci.val() > 0.0)
-            .map(|(&ti, &ci)| {
-                let p_i = curve.discount_factor(ti);
-                let p_i_cir = base.discount_factor(ti);
-                let (a_i, b_i) = base.zcb_affine_coeffs(expiry, ti);
-                let a_tilde = a_i * (p_i * p_t_cir) / (p_t * p_i_cir);
-                (ti, ci, a_tilde, b_i)
-            })
-            .collect();
-        let pv_flows: T = active
-            .iter()
-            .map(|&(ti, ci, _, _)| ci * curve.discount_factor(ti))
-            .fold(T::zero(), |acc, x| acc + x);
+            // P^{ECIR}(t_E, t_i; phi(t_E) + x) = a_tilde_i * exp(-B(t_E, t_i) * x) for x >= 0
+            let mut active = Vec::with_capacity(cashflow_times.len());
+            let mut pv_flows = T::zero();
+            for (&ti, &ci) in cashflow_times.iter().zip(cashflow_amounts.iter()) {
+                if ti > expiry && ci.val() > 0.0 {
+                    let p_i = curve.discount_factor(ti);
+                    let p_i_cir = base.discount_factor(ti);
+                    if !p_i.all_lanes_finite()
+                        || p_i.val() <= 0.0
+                        || !p_i_cir.all_lanes_finite()
+                        || p_i_cir.val() <= 0.0
+                    {
+                        return Err(MathError::NonFiniteEvaluation);
+                    }
+                    let (a_i, b_i) = base.zcb_affine_coeffs(expiry, ti);
+                    let a_tilde = a_i * (p_i * p_t_cir) / (p_t * p_i_cir);
+                    if !a_tilde.all_lanes_finite() || !b_i.all_lanes_finite() {
+                        return Err(MathError::NonFiniteEvaluation);
+                    }
+                    active.push((ti, ci, a_tilde, b_i));
+                    pv_flows += ci * p_i;
+                }
+            }
 
-        jamshidian_cir_bond_option(
-            &active,
-            p_t,
-            pv_flows,
-            expiry,
-            self.sigma,
-            strike,
-            is_call,
-            |ti, ki| self.zcb_call_put(curve, expiry, ti, ki, is_call),
-        )
+            jamshidian_cir_bond_option(
+                &active,
+                p_t,
+                pv_flows,
+                expiry,
+                self.sigma,
+                strike,
+                is_call,
+                |ti, ki| self.zcb_call_put(curve, expiry, ti, ki, is_call),
+            )
+        })
     }
 }
 

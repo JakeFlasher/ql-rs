@@ -306,6 +306,24 @@ impl<T: Real> DatedFloatFloatSwap<T> {
         discount_clock: &DayCounter,
         dates: SwapValuationDates,
     ) -> Result<(T, T, T, Option<T>, Option<T>), DatedNonstandardSwaptionError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.price_plain_inner(market1, market2, discount, discount_clock, dates)
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn price_plain_inner<
+        F1: YieldTermStructure<T>,
+        F2: YieldTermStructure<T>,
+        D: YieldTermStructure<T>,
+    >(
+        &self,
+        market1: &IndexMarket<'_, F1>,
+        market2: &IndexMarket<'_, F2>,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+    ) -> Result<(T, T, T, Option<T>, Option<T>), DatedNonstandardSwaptionError> {
         if !dates.valid(market1.as_of, discount.reference_date()) || market1.as_of != market2.as_of
         {
             return Err(DatedNonstandardSwaptionError::InvalidClock);
@@ -656,6 +674,30 @@ impl<T: Real> DatedFloatFloatSwaption<T> {
     /// conditional on standardized state `y_state`, matching `Gaussian1dFloatFloatSwaptionEngine::npvs`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn npvs_at(
+        &self,
+        model: &DatedGsrModel<T>,
+        market: &FloatFloatMarket<'_, T>,
+        grid: GsrSwaptionGrid,
+        expiry_origin: Date,
+        y_state: T,
+        include_exercise_on_origin: bool,
+        compute_probs: bool,
+    ) -> Result<DatedFloatFloatSwaptionValue<T>, DatedNonstandardSwaptionError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.npvs_at_inner(
+                model,
+                market,
+                grid,
+                expiry_origin,
+                y_state,
+                include_exercise_on_origin,
+                compute_probs,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn npvs_at_inner(
         &self,
         model: &DatedGsrModel<T>,
         market: &FloatFloatMarket<'_, T>,

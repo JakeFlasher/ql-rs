@@ -4,6 +4,7 @@ use crate::TabId;
 pub enum ScenarioKind {
     Normal,
     RatesPlus50Bp,
+    CurveInversion,
     EquityCrashMinus15Pct,
     CreditWideningPlus100Bp,
     StagflationPlus150Bp,
@@ -18,7 +19,8 @@ impl ScenarioKind {
     pub fn next(self) -> Self {
         match self {
             Self::Normal => Self::RatesPlus50Bp,
-            Self::RatesPlus50Bp => Self::EquityCrashMinus15Pct,
+            Self::RatesPlus50Bp => Self::CurveInversion,
+            Self::CurveInversion => Self::EquityCrashMinus15Pct,
             Self::EquityCrashMinus15Pct => Self::CreditWideningPlus100Bp,
             Self::CreditWideningPlus100Bp => Self::StagflationPlus150Bp,
             Self::StagflationPlus150Bp => Self::Normal,
@@ -28,6 +30,7 @@ impl ScenarioKind {
         match self {
             Self::Normal => "NORMAL",
             Self::RatesPlus50Bp => "RATES +50BP",
+            Self::CurveInversion => "CURVE INVERSION",
             Self::EquityCrashMinus15Pct => "EQUITY -15%",
             Self::CreditWideningPlus100Bp => "CREDIT +100BP",
             Self::StagflationPlus150Bp => "STAGFLATION +150BP",
@@ -626,6 +629,11 @@ macro_rules! define_workstation_frame_data {
         }
 
         impl WorkstationFrameData {
+            /// Read-only view of the scenario-shocked market snapshot captured in this frame.
+            pub fn market(&self) -> &ql_portfolio::MarketSnapshot {
+                &self.market
+            }
+
             pub fn convertible_desk_snapshot(&self) -> Option<&ConvertibleDeskSnapshot> {
                 self.convertible_desk_snapshot
                     .as_ref()

@@ -401,6 +401,20 @@ impl Fd2dAmericanHestonLcpEngine {
         expiry: T,
         is_call: bool,
     ) -> Result<T, PdeError> {
+        self.price_with_diagnostics(p, strike, expiry, is_call)
+            .map(|report| report.price)
+    }
+
+    /// Price an American Heston option using genuine Ikonen–Toivanen (2004, 2009)
+    /// Lagrange-multiplier operator-splitting LCP integrated into 2D Heston ADI time stepping,
+    /// returning the price together with multiplier positivity and complementarity diagnostics.
+    pub fn price_with_diagnostics<T: Real>(
+        &self,
+        p: &HestonPdeParams<T>,
+        strike: T,
+        expiry: T,
+        is_call: bool,
+    ) -> Result<crate::adi::AmericanHestonLcpReport<T>, PdeError> {
         TapeScope::rollback_on_err(|| {
             if self.nx < 3
                 || self.nv < 3
@@ -418,17 +432,6 @@ impl Fd2dAmericanHestonLcpEngine {
             {
                 return Err(PdeError::InvalidParameters("strike/expiry"));
             }
-            let intrinsic = if is_call {
-                (p.spot - strike).max_val(T::zero())
-            } else {
-                (strike - p.spot).max_val(T::zero())
-            };
-            if expiry.val() == 0.0 {
-                if !intrinsic.all_lanes_finite() {
-                    return Err(PdeError::SolverFailed("non-finite American Heston price"));
-                }
-                return Ok(intrinsic);
-            }
             let hp = HestonParams {
                 v0: p.v0,
                 kappa: p.kappa,
@@ -443,12 +446,12 @@ impl Fd2dAmericanHestonLcpEngine {
                 theta: 0.5,
                 scheme: crate::adi::AdiScheme::ModifiedCraigSneyd,
             };
-            let value = engine.price_american(&hp, p.spot, strike, p.r, p.q, expiry, is_call);
-            let out = value.max_val(intrinsic);
-            if !out.all_lanes_finite() {
-                return Err(PdeError::SolverFailed("non-finite American Heston price"));
-            }
-            Ok(out)
+            engine.solve_american_ikonen_toivanen(
+                &hp,
+                (p.spot, strike, p.r, p.q, expiry),
+                is_call,
+                self.penalty_delta,
+            )
         })
     }
     pub fn price_put<T: Real>(

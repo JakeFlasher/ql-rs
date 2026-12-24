@@ -2722,3 +2722,51 @@ fn cam_numeraire_replacement_semismooth_newton_ad_parity() {
         }
     }
 }
+
+#[test]
+fn cam_amc_dsl_script_rejects_inline_exercise_and_cond_exp_up_front() {
+    let ref_date = Date::from_ymd(2025, 1, 2).unwrap();
+    let dom_c = FlatForwardCurve::new(ref_date, 0.03);
+    let for_c = FlatForwardCurve::new(ref_date, 0.04);
+    let ir0 = IrLgm1fParametrization::from_hull_white_constant(0.05, 0.01).unwrap();
+    let ir1 = IrLgm1fParametrization::from_hull_white_constant(0.03, 0.01).unwrap();
+    let fx1 = FxBsComponent::constant(1.10, 0.12).unwrap();
+    let cam = CrossAssetModel::try_new(
+        vec![ir0, ir1],
+        vec![fx1],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        CrossAssetModel::identity_correlation(3),
+    )
+    .unwrap();
+    let market = CamMarketData::from_ir_curves(vec![&dom_c, &for_c]);
+    let eng = CrossAssetAmcCubeEngine::new(CamAmcCubeConfig {
+        n_paths: 16,
+        n_train_paths: 16,
+        ..Default::default()
+    });
+    for (label, src) in [
+        (
+            "Exercise",
+            "event 0.5 { exercise(10.0, 0.5 | 1.0); } event 1.0 { pay(20.0, 1.0); }",
+        ),
+        (
+            "CondExp",
+            "event 0.5 { if spot() < 0.0 { pay(E(spot() | 1.0), 0.5); } } event 1.0 { pay(1.0, 1.0); }",
+        ),
+    ] {
+        let prog = parse_script_dsl(src).unwrap();
+        let compiled = compile_dsl_fuzzy(&prog, 0.0, HistoricalFixings::default()).unwrap();
+        let trade = CamNettingTrade::AmcDslScript(CamAmcDslScript::new(
+            compiled,
+            vec![CamDslAssetBinding::Fx(0)],
+        ));
+        let err = eng.simulate_single_netting_set(&cam, &market, &[trade], &[0.5, 1.0]);
+        assert!(
+            matches!(err, Err(CamAmcCubeError::InvalidTrade(_))),
+            "{label} should fail up-front with InvalidTrade, got {err:?}"
+        );
+    }
+}

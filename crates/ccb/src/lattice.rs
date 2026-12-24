@@ -39,6 +39,35 @@ pub trait DeterministicTreeStrategy {
     fn label(&self) -> &'static str;
     fn transition_probability(&self, rate: f64, sigma: f64, dt: f64) -> f64;
     fn node_spot(&self, spot: f64, sigma: f64, time: f64, step: usize, up: usize) -> f64;
+
+    /// Rate-aware node spot `S(time, up)` incorporating risk-neutral drift `rate`
+    /// for tree families whose node geometry depends on carry (`JarrowRudd`,
+    /// `Trigeorgis`, `Tian`).
+    fn node_spot_with_rate(
+        &self,
+        spot: f64,
+        rate: f64,
+        sigma: f64,
+        time: f64,
+        step: usize,
+        up: usize,
+    ) -> f64 {
+        let _ = rate;
+        self.node_spot(spot, sigma, time, step, up)
+    }
+
+    /// One-step `(up_factor, down_factor, up_probability)` consistent with
+    /// [`Self::node_spot_with_rate`].
+    fn step_parameters(&self, rate: f64, sigma: f64, dt: f64) -> (f64, f64, f64) {
+        if sigma <= 1e-12 || dt <= 0.0 {
+            let growth = (rate * dt.max(0.0)).exp();
+            return (growth, growth, 0.5);
+        }
+        let down = self.node_spot_with_rate(1.0, rate, sigma, dt, 1, 0);
+        let up = self.node_spot_with_rate(1.0, rate, sigma, dt, 1, 1);
+        let p = (((rate * dt).exp() - down) / (up - down)).clamp(0.0, 1.0);
+        (up, down, p)
+    }
 }
 
 impl DeterministicTreeStrategy for TfTreeStrategy {
@@ -62,28 +91,51 @@ impl DeterministicTreeStrategy for TfTreeStrategy {
     }
 
     fn node_spot(&self, spot: f64, sigma: f64, time: f64, step: usize, up: usize) -> f64 {
+        self.node_spot_with_rate(spot, 0.0, sigma, time, step, up)
+    }
+
+    fn node_spot_with_rate(
+        &self,
+        spot: f64,
+        rate: f64,
+        sigma: f64,
+        time: f64,
+        step: usize,
+        up: usize,
+    ) -> f64 {
+        let adjusted = spot.max(1e-12);
+        if step == 0 {
+            return adjusted;
+        }
+        let dt = (time / step as f64).max(0.0);
+        if sigma <= 1e-12 {
+            return match self {
+                Self::JarrowRudd | Self::Tian => adjusted * (rate * time).exp(),
+                Self::TsiveriotisFernandesBinomial | Self::CoxRossRubinstein | Self::Trigeorgis => {
+                    adjusted
+                }
+            };
+        }
         match self {
-            Self::TsiveriotisFernandesBinomial | Self::CoxRossRubinstein | Self::Trigeorgis => {
-                if sigma <= 1e-12 {
-                    return spot;
-                }
-                let per_step_time = if step == 0 {
-                    0.0
-                } else {
-                    (time / step as f64).max(0.0)
-                };
-                spot * ((2.0 * up as f64 - step as f64) * sigma * per_step_time.sqrt()).exp()
+            Self::TsiveriotisFernandesBinomial | Self::CoxRossRubinstein => {
+                adjusted * ((2.0 * up as f64 - step as f64) * sigma * dt.sqrt()).exp()
             }
-            Self::JarrowRudd => node_spot(spot, sigma, time, step, up),
+            Self::Trigeorgis => {
+                // Trigeorgis (1991): log-space step dx = sqrt(sigma^2 * dt + nu^2 * dt^2).
+                let nu = rate - 0.5 * sigma * sigma;
+                let dx = (sigma * sigma * dt + nu * nu * dt * dt).sqrt();
+                adjusted * ((2.0 * up as f64 - step as f64) * dx).exp()
+            }
+            Self::JarrowRudd => jarrow_rudd_node_spot(adjusted, rate, sigma, time, step, up),
             Self::Tian => {
-                if sigma <= 1e-12 || step == 0 {
-                    return spot;
-                }
-                let dt = (time / step as f64).max(0.0);
+                // Tian (1993): exact 1st/2nd/3rd moment matching with asymmetric u, d.
+                let m = (rate * dt).exp();
                 let v = (sigma * sigma * dt).exp();
                 let disc = ((v - 1.0) * (v + 3.0)).max(0.0).sqrt();
-                let up_tian = 0.5 * (v + 1.0 + disc);
-                spot * up_tian.powf(2.0 * up as f64 - step as f64)
+                let up_tian = 0.5 * m * v * (v + 1.0 + disc);
+                let down_tian = 0.5 * m * v * (v + 1.0 - disc);
+                let down_count = step.saturating_sub(up) as f64;
+                adjusted * (up as f64 * up_tian.ln() + down_count * down_tian.ln()).exp()
             }
         }
     }
@@ -318,6 +370,7 @@ struct LatticeGeometry {
     spot: f64,
     times: Vec<f64>,
     carries: Vec<f64>,
+    avg_carry: f64,
     centers: Vec<f64>,
     spacing: Option<f64>,
     widths: Vec<usize>,
@@ -345,12 +398,26 @@ impl LatticeGeometry {
                 || ((carry - 0.5 * sigma * sigma) * dt).abs() > 0.9 * sigma * dt.sqrt();
         }
         let spacing = (irregular && sigma > 1e-8).then_some(sigma * (3.0 * max_dt).sqrt());
+        let total_time =
+            times.last().copied().unwrap_or(0.0) - times.first().copied().unwrap_or(0.0);
+        let avg_carry = if total_time > 0.0 {
+            carries
+                .iter()
+                .zip(times.windows(2))
+                .map(|(&c, w)| c * (w[1] - w[0]))
+                .sum::<f64>()
+                / total_time
+        } else {
+            0.0
+        };
         let mut centers = vec![0.0; times.len()];
         for k in 0..carries.len() {
             let drift = if sigma <= 1e-8 {
                 carries[k]
             } else if spacing.is_some() {
                 carries[k] - 0.5 * sigma * sigma
+            } else if matches!(strategy, TfTreeStrategy::JarrowRudd | TfTreeStrategy::Tian) {
+                carries[k]
             } else {
                 0.0
             };
@@ -362,6 +429,7 @@ impl LatticeGeometry {
             spot,
             times: times.to_vec(),
             carries,
+            avg_carry,
             centers,
             spacing,
             widths: Vec::new(),
@@ -398,8 +466,28 @@ impl LatticeGeometry {
         } else if self.sigma <= 1e-8 {
             self.spot * self.centers[step].exp()
         } else {
-            self.strategy
-                .node_spot(self.spot, self.sigma, self.times[step], step, node)
+            match self.strategy {
+                TfTreeStrategy::JarrowRudd | TfTreeStrategy::Tian => self.strategy.node_spot(
+                    self.spot * self.centers[step].exp(),
+                    self.sigma,
+                    self.times[step],
+                    step,
+                    node,
+                ),
+                TfTreeStrategy::Trigeorgis => self.strategy.node_spot_with_rate(
+                    self.spot,
+                    self.avg_carry,
+                    self.sigma,
+                    self.times[step],
+                    step,
+                    node,
+                ),
+                TfTreeStrategy::TsiveriotisFernandesBinomial
+                | TfTreeStrategy::CoxRossRubinstein => {
+                    self.strategy
+                        .node_spot(self.spot, self.sigma, self.times[step], step, node)
+                }
+            }
         }
     }
 
@@ -456,8 +544,6 @@ impl LatticeGeometry {
         } else {
             let p = if self.sigma <= 1e-8 {
                 0.5
-            } else if sigma == self.sigma {
-                self.strategy.transition_probability(carry, sigma, dt)
             } else {
                 let spot = self.spot(step, node);
                 let down = self.spot(step + 1, node) / spot;
@@ -1649,19 +1735,26 @@ fn build_time_grid(
     times
 }
 
-fn node_spot(spot: f64, sigma: f64, time: f64, step: usize, up: usize) -> f64 {
+fn jarrow_rudd_node_spot(
+    spot: f64,
+    rate: f64,
+    sigma: f64,
+    time: f64,
+    step: usize,
+    up: usize,
+) -> f64 {
     let adjusted = spot.max(1e-12);
     if sigma <= 1e-12 {
-        return adjusted;
+        return adjusted * (rate * time).exp();
     }
-    // Jarrow--Rudd centering is paired with its exponential-matching probability.
+    // Jarrow--Rudd (1983) drift-centered geometry: nu = rate - 0.5 * sigma^2.
     let per_step_time = if step == 0 {
         0.0
     } else {
         (time / step as f64).max(0.0)
     };
     let log_move = (2.0 * up as f64 - step as f64) * sigma * per_step_time.sqrt();
-    adjusted * (-0.5 * sigma * sigma * time + log_move).exp()
+    adjusted * ((rate - 0.5 * sigma * sigma) * time + log_move).exp()
 }
 
 fn dividend_adjustments(

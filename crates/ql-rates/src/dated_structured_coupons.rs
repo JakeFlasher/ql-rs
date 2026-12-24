@@ -584,6 +584,20 @@ impl<T: Real> DatedDigitalIborCoupon<T> {
         vol_reference: Date,
         vol_clock: &DayCounter,
         quanto: Option<&QuantoRateAdjustment<T>>,
+        vol_lookup: impl FnMut(Date, T) -> Result<T, OptionletError>,
+    ) -> Result<DatedDigitalCouponCash<T>, StructuredCouponError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.cash_with_quanto_inner(market, model, vol_reference, vol_clock, quanto, vol_lookup)
+        })
+    }
+
+    fn cash_with_quanto_inner<F: YieldTermStructure<T> + ?Sized>(
+        &self,
+        market: &IndexMarket<'_, F>,
+        model: OptionletModel<T>,
+        vol_reference: Date,
+        vol_clock: &DayCounter,
+        quanto: Option<&QuantoRateAdjustment<T>>,
         mut vol_lookup: impl FnMut(Date, T) -> Result<T, OptionletError>,
     ) -> Result<DatedDigitalCouponCash<T>, StructuredCouponError> {
         if let Some(q) = quanto {
@@ -694,17 +708,19 @@ impl<T: Real> DatedDigitalIborCoupon<T> {
         vol_clock: &DayCounter,
         vol_lookup: impl FnMut(Date, T) -> Result<T, OptionletError>,
     ) -> Result<DatedDigitalCouponValue<T>, StructuredCouponError> {
-        let (cash, npv) = discount_entitled_cash(
-            market.as_of,
-            self.coupon.payment_date(),
-            self.coupon.ex_coupon_date(),
-            discount,
-            discount_clock,
-            dates,
-            || self.cash(market, model, vol_reference, vol_clock, vol_lookup),
-            |c| c.amount,
-        )?;
-        Ok(DatedDigitalCouponValue { cash, npv })
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let (cash, npv) = discount_entitled_cash(
+                market.as_of,
+                self.coupon.payment_date(),
+                self.coupon.ex_coupon_date(),
+                discount,
+                discount_clock,
+                dates,
+                || self.cash(market, model, vol_reference, vol_clock, vol_lookup),
+                |c| c.amount,
+            )?;
+            Ok(DatedDigitalCouponValue { cash, npv })
+        })
     }
 }
 
@@ -766,6 +782,18 @@ impl<T: Real> DatedDigitalCmsCoupon<T> {
     }
 
     pub fn cash_with_quanto(
+        &self,
+        market: &DatedSwapIndexMarket<'_, T>,
+        pricer: CmsMarginalPricer<'_, T>,
+        quanto: Option<&QuantoRateAdjustment<T>>,
+        lookup: impl FnMut(SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
+    ) -> Result<DatedDigitalCouponCash<T>, StructuredCouponError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.cash_with_quanto_inner(market, pricer, quanto, lookup)
+        })
+    }
+
+    fn cash_with_quanto_inner(
         &self,
         market: &DatedSwapIndexMarket<'_, T>,
         pricer: CmsMarginalPricer<'_, T>,
@@ -921,17 +949,19 @@ impl<T: Real> DatedDigitalCmsCoupon<T> {
         pricer: CmsMarginalPricer<'_, T>,
         lookup: impl FnMut(SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
     ) -> Result<DatedDigitalCouponValue<T>, StructuredCouponError> {
-        let (cash, npv) = discount_entitled_cash(
-            market.ibor.as_of,
-            self.payment_date(),
-            self.base_terms.ex_coupon,
-            discount,
-            discount_clock,
-            dates,
-            || self.cash(market, pricer, lookup),
-            |c| c.amount,
-        )?;
-        Ok(DatedDigitalCouponValue { cash, npv })
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let (cash, npv) = discount_entitled_cash(
+                market.ibor.as_of,
+                self.payment_date(),
+                self.base_terms.ex_coupon,
+                discount,
+                discount_clock,
+                dates,
+                || self.cash(market, pricer, lookup),
+                |c| c.amount,
+            )?;
+            Ok(DatedDigitalCouponValue { cash, npv })
+        })
     }
 }
 
@@ -1237,6 +1267,19 @@ impl<T: Real> DatedRangeAccrualCoupon<T> {
         model: OptionletModel<T>,
         vol_reference: Date,
         vol_clock: &DayCounter,
+        vol_lookup: impl FnMut(Date, T) -> Result<T, OptionletError>,
+    ) -> Result<DatedRangeAccrualCash<T>, StructuredCouponError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.cash_inner(market, model, vol_reference, vol_clock, vol_lookup)
+        })
+    }
+
+    fn cash_inner<F: YieldTermStructure<T> + ?Sized>(
+        &self,
+        market: &IndexMarket<'_, F>,
+        model: OptionletModel<T>,
+        vol_reference: Date,
+        vol_clock: &DayCounter,
         mut vol_lookup: impl FnMut(Date, T) -> Result<T, OptionletError>,
     ) -> Result<DatedRangeAccrualCash<T>, StructuredCouponError> {
         let period_ref_rate = if matches!(self.payoff, RangeAccrualPayoff::PeriodFloater { .. }) {
@@ -1383,17 +1426,19 @@ impl<T: Real> DatedRangeAccrualCoupon<T> {
         vol_clock: &DayCounter,
         vol_lookup: impl FnMut(Date, T) -> Result<T, OptionletError>,
     ) -> Result<DatedRangeAccrualValue<T>, StructuredCouponError> {
-        let (cash, npv) = discount_entitled_cash(
-            market.as_of,
-            self.payment,
-            self.ex_coupon,
-            discount,
-            discount_clock,
-            dates,
-            || self.cash(market, model, vol_reference, vol_clock, vol_lookup),
-            |c| c.amount,
-        )?;
-        Ok(DatedRangeAccrualValue { cash, npv })
+        ql_ad::TapeScope::rollback_on_err(|| {
+            let (cash, npv) = discount_entitled_cash(
+                market.as_of,
+                self.payment,
+                self.ex_coupon,
+                discount,
+                discount_clock,
+                dates,
+                || self.cash(market, model, vol_reference, vol_clock, vol_lookup),
+                |c| c.amount,
+            )?;
+            Ok(DatedRangeAccrualValue { cash, npv })
+        })
     }
 }
 
@@ -1515,32 +1560,36 @@ impl<T: Real> QuantoRateAdjustment<T> {
         expiry_time: f64,
         model: OptionletModel<T>,
     ) -> Result<T, StructuredCouponError> {
-        self.validate()?;
-        if !forward.all_lanes_finite()
-            || !rate_volatility.all_lanes_finite()
-            || rate_volatility.val() < 0.0
-            || !expiry_time.is_finite()
-            || expiry_time < 0.0
-        {
-            return Err(StructuredCouponError::InvalidTerms);
-        }
-        if expiry_time == 0.0 {
-            return Ok(forward);
-        }
-        let integrated_drift = self.drift_rate(rate_volatility) * expiry_time;
-        let out = match model {
-            OptionletModel::Normal => forward + integrated_drift,
-            OptionletModel::ShiftedLognormal { shift } => {
-                if !shift.all_lanes_finite() || shift.val() < 0.0 || (forward + shift).val() <= 0.0
-                {
-                    return Err(StructuredCouponError::InvalidTerms);
-                }
-                (forward + shift) * integrated_drift.exp() - shift
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.validate()?;
+            if !forward.all_lanes_finite()
+                || !rate_volatility.all_lanes_finite()
+                || rate_volatility.val() < 0.0
+                || !expiry_time.is_finite()
+                || expiry_time < 0.0
+            {
+                return Err(StructuredCouponError::InvalidTerms);
             }
-        };
-        out.all_lanes_finite()
-            .then_some(out)
-            .ok_or(StructuredCouponError::InvalidValue)
+            if expiry_time == 0.0 {
+                return Ok(forward);
+            }
+            let integrated_drift = self.drift_rate(rate_volatility) * expiry_time;
+            let out = match model {
+                OptionletModel::Normal => forward + integrated_drift,
+                OptionletModel::ShiftedLognormal { shift } => {
+                    if !shift.all_lanes_finite()
+                        || shift.val() < 0.0
+                        || (forward + shift).val() <= 0.0
+                    {
+                        return Err(StructuredCouponError::InvalidTerms);
+                    }
+                    (forward + shift) * integrated_drift.exp() - shift
+                }
+            };
+            out.all_lanes_finite()
+                .then_some(out)
+                .ok_or(StructuredCouponError::InvalidValue)
+        })
     }
 
     /// Value a foreign-currency IBOR coupon (plain or capped/floored, covered or naked) paid in
@@ -1548,6 +1597,47 @@ impl<T: Real> QuantoRateAdjustment<T> {
     /// covariance and resolve from `foreign_market` without volatility lookup.
     #[allow(clippy::too_many_arguments)]
     pub fn price_ibor_coupon<
+        F: YieldTermStructure<T> + ?Sized,
+        D: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        coupon: &IborCoupon,
+        notional: f64,
+        gearing: T,
+        spread: T,
+        strikes: Option<(DatedCapFloorStrike<T>, bool)>, // (strikes, naked_option)
+        timing: Option<IborTiming<T>>,
+        foreign_market: &IndexMarket<'_, F>,
+        domestic_discount: &D,
+        domestic_clock: &DayCounter,
+        dates: SwapValuationDates,
+        model: OptionletModel<T>,
+        vol_reference: Date,
+        vol_clock: &DayCounter,
+        rate_vol_lookup: impl FnMut(Date, T) -> Result<T, OptionletError>,
+    ) -> Result<QuantoCouponValue<T>, StructuredCouponError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.price_ibor_coupon_inner(
+                coupon,
+                notional,
+                gearing,
+                spread,
+                strikes,
+                timing,
+                foreign_market,
+                domestic_discount,
+                domestic_clock,
+                dates,
+                model,
+                vol_reference,
+                vol_clock,
+                rate_vol_lookup,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn price_ibor_coupon_inner<
         F: YieldTermStructure<T> + ?Sized,
         D: YieldTermStructure<T> + ?Sized,
     >(
@@ -1663,6 +1753,36 @@ impl<T: Real> QuantoRateAdjustment<T> {
     /// domestic currency on `domestic_discount`.
     #[allow(clippy::too_many_arguments)]
     pub fn price_cms_coupon<D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        cms_coupon: &DatedCmsCoupon<T>,
+        notional: f64,
+        gearing: T,
+        spread: T,
+        foreign_market: &DatedSwapIndexMarket<'_, T>,
+        domestic_discount: &D,
+        domestic_clock: &DayCounter,
+        dates: SwapValuationDates,
+        pricer: CmsMarginalPricer<'_, T>,
+        lookup: impl FnMut(SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, CmsError>,
+    ) -> Result<QuantoCouponValue<T>, StructuredCouponError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.price_cms_coupon_inner(
+                cms_coupon,
+                notional,
+                gearing,
+                spread,
+                foreign_market,
+                domestic_discount,
+                domestic_clock,
+                dates,
+                pricer,
+                lookup,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn price_cms_coupon_inner<D: YieldTermStructure<T> + ?Sized>(
         &self,
         cms_coupon: &DatedCmsCoupon<T>,
         notional: f64,

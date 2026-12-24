@@ -1195,3 +1195,132 @@ fn chebyshev_tt_multirank_ad_parity_dual_dual2_and_tapevar_rollback() {
     assert_eq!(collar_rep.value.d[0], 0.0);
     assert_eq!(collar_rep.delta[0].val, 0.0);
 }
+
+#[test]
+fn chebyshev_tt_direct_generic_contraction_matches_to_scalar_across_all_ad_types() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+
+    let f = |x: &[f64]| {
+        (0.4 * x[0] - 0.3 * x[1] + 0.25 * x[2]).exp() + x[0] * x[1] * x[2] - 0.5 * x[1] * x[1]
+    };
+    let tt = ChebyshevTensorTrain::<f64>::from_function(
+        &[-0.8, -0.7, -0.9],
+        &[0.9, 0.8, 0.7],
+        &ChebyshevTtConfig {
+            degree: 7,
+            max_rank: 10,
+            tolerance: 1e-12,
+        },
+        f,
+    )
+    .unwrap();
+    let pt = [0.19, -0.27, 0.41];
+
+    // 1. f64 bit-exact parity
+    let direct_v = tt.evaluate_generic(&pt).unwrap();
+    let ref_v = tt.to_scalar::<f64>().evaluate(&pt).unwrap();
+    assert_eq!(direct_v.to_bits(), ref_v.to_bits());
+    let direct_r = tt.eval_value_delta_gamma_generic(&pt).unwrap();
+    let ref_r = tt.to_scalar::<f64>().eval_value_delta_gamma(&pt).unwrap();
+    assert_eq!(direct_r.value.to_bits(), ref_r.value.to_bits());
+    for i in 0..3 {
+        assert_eq!(direct_r.delta[i].to_bits(), ref_r.delta[i].to_bits());
+        for j in 0..3 {
+            assert_eq!(
+                direct_r.cross_gamma[i][j].to_bits(),
+                ref_r.cross_gamma[i][j].to_bits()
+            );
+        }
+    }
+
+    // 2. Dual<3> parity
+    let x_d1 = [
+        Dual::<3>::variable(pt[0], 0),
+        Dual::<3>::variable(pt[1], 1),
+        Dual::<3>::variable(pt[2], 2),
+    ];
+    let v_d1_dir = tt.evaluate_generic(&x_d1).unwrap();
+    let v_d1_ref = tt.to_scalar::<Dual<3>>().evaluate(&x_d1).unwrap();
+    assert!((v_d1_dir.val - v_d1_ref.val).abs() < 1e-14);
+    for i in 0..3 {
+        assert!((v_d1_dir.d[i] - v_d1_ref.d[i]).abs() < 1e-14);
+    }
+    let r_d1_dir = tt.eval_value_delta_gamma_generic(&x_d1).unwrap();
+    let r_d1_ref = tt
+        .to_scalar::<Dual<3>>()
+        .eval_value_delta_gamma(&x_d1)
+        .unwrap();
+    assert!((r_d1_dir.value.val - r_d1_ref.value.val).abs() < 1e-14);
+    for i in 0..3 {
+        assert!((r_d1_dir.delta[i].val - r_d1_ref.delta[i].val).abs() < 1e-14);
+        for j in 0..3 {
+            assert!((r_d1_dir.delta[i].d[j] - r_d1_ref.delta[i].d[j]).abs() < 1e-14);
+            assert!(
+                (r_d1_dir.cross_gamma[i][j].val - r_d1_ref.cross_gamma[i][j].val).abs() < 1e-14
+            );
+        }
+    }
+
+    // 3. Dual2<3> parity
+    let x_d2 = [
+        Dual2::<3>::variable(pt[0], 0),
+        Dual2::<3>::variable(pt[1], 1),
+        Dual2::<3>::variable(pt[2], 2),
+    ];
+    let v_d2_dir = tt.evaluate_generic(&x_d2).unwrap();
+    let v_d2_ref = tt.to_scalar::<Dual2<3>>().evaluate(&x_d2).unwrap();
+    assert!((v_d2_dir.val - v_d2_ref.val).abs() < 1e-14);
+    for i in 0..3 {
+        assert!((v_d2_dir.d1[i] - v_d2_ref.d1[i]).abs() < 1e-14);
+        for j in 0..3 {
+            assert!((v_d2_dir.d2[i][j] - v_d2_ref.d2[i][j]).abs() < 1e-14);
+        }
+    }
+    let r_d2_dir = tt.eval_value_delta_gamma_generic(&x_d2).unwrap();
+    let r_d2_ref = tt
+        .to_scalar::<Dual2<3>>()
+        .eval_value_delta_gamma(&x_d2)
+        .unwrap();
+    for i in 0..3 {
+        assert!((r_d2_dir.delta[i].val - r_d2_ref.delta[i].val).abs() < 1e-14);
+        for j in 0..3 {
+            assert!((r_d2_dir.delta[i].d1[j] - r_d2_ref.delta[i].d1[j]).abs() < 1e-14);
+        }
+    }
+
+    // 4. TapeVar reverse-mode AAD parity & rollback on error
+    let guard = TapeScope::guard_with_capacity(65_536);
+    let x_tv: Vec<TapeVar<f64>> =
+        TapeScope::with_active(|t| pt.iter().map(|&v| t.variable(v)).collect());
+    let v_tv_dir = tt.evaluate_generic(&x_tv).unwrap();
+    let adj_v = TapeScope::gradient_from(v_tv_dir);
+    assert!((v_tv_dir.val - ref_r.value).abs() < 1e-14);
+    for i in 0..3 {
+        assert!((adj_v.gradient(x_tv[i]) - ref_r.delta[i]).abs() < 1e-14);
+    }
+
+    let r_tv_dir = tt.eval_value_delta_gamma_generic(&x_tv).unwrap();
+    for i in 0..3 {
+        assert!((r_tv_dir.delta[i].val - ref_r.delta[i]).abs() < 1e-14);
+        let adj_di = TapeScope::gradient_from(r_tv_dir.delta[i]);
+        for j in 0..3 {
+            assert!((adj_di.gradient(x_tv[j]) - ref_r.cross_gamma[i][j]).abs() < 1e-13);
+        }
+    }
+
+    // Rollback check when direct generic evaluation fails on poisoned core or non-finite input.
+    let snap = TapeScope::with_active(|t| t.len());
+    let mut bad_tt = tt.clone();
+    bad_tt.cores[1][0] = f64::NAN;
+    assert!(bad_tt.evaluate_generic(&x_tv).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+    assert!(bad_tt.eval_value_delta_gamma_generic(&x_tv).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+
+    let bad_x = [x_tv[0], TapeVar::from_f64(f64::INFINITY), x_tv[2]];
+    assert!(tt.evaluate_generic(&bad_x).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+    if let Some(mut t) = guard.stop() {
+        t.clear();
+    }
+}

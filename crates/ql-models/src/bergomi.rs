@@ -132,11 +132,30 @@ pub fn evaluate_bergomi_forward_start_and_var_strip<T: Real>(
     let fs_iv = fs_raw;
     let fi_1 = crate::short_rate::decay_integral_ratio(s.params.k1 * tau);
     let fi_2 = crate::short_rate::decay_integral_ratio(s.params.k2 * tau);
-    let denominator = w1 * s.params.rho_s1 * bg_i2(s.params.k1, tau)
-        + w2 * s.params.rho_s2 * bg_i2(s.params.k2, tau);
-    let ssr_raw =
-        (w1 * s.params.rho_s1 * fi_1 * fi_1 + w2 * s.params.rho_s2 * fi_2 * fi_2) * tau * tau
-            / denominator;
+    let i2_1 = bg_i2(s.params.k1, tau);
+    let i2_2 = bg_i2(s.params.k2, tau);
+    let numerator =
+        (w1 * s.params.rho_s1 * fi_1 * fi_1 + w2 * s.params.rho_s2 * fi_2 * fi_2) * tau * tau;
+    let denominator = w1 * s.params.rho_s1 * i2_1 + w2 * s.params.rho_s2 * i2_2;
+    let denom_scale =
+        (w1.val().abs() * i2_1.val().abs() + w2.val().abs() * i2_2.val().abs()).max(1e-30);
+    let ssr_raw = if denominator.val().abs() <= 1e-15 * denom_scale {
+        if numerator.val().abs() <= 1e-15 * denom_scale {
+            // Symmetric zero-correlation limit rho_s1 = rho_s2 -> 0 avoids 0/0 NaN.
+            let w_denom = w1 * i2_1 + w2 * i2_2;
+            if w_denom.val().abs() > 1e-30 {
+                (w1 * fi_1 * fi_1 + w2 * fi_2 * fi_2) * tau * tau / w_denom
+            } else {
+                T::one()
+            }
+        } else if numerator.val() > 0.0 {
+            T::from_f64(2.0)
+        } else {
+            T::one()
+        }
+    } else {
+        numerator / denominator
+    };
     let ssr = ssr_raw.max_val(T::one()).min_val(T::from_f64(2.0));
     BergomiForwardStartAndVarStripReport {
         spot_start_implied_vol: spot_iv,
@@ -308,46 +327,48 @@ pub fn try_bergomi_2f_mc_price<T: Real>(
     is_call: bool,
     seed: u64,
 ) -> Result<T, &'static str> {
-    let (spot, strike, rate, div, expiry) = market;
-    if [
-        spot, strike, rate, div, expiry, p.xi0, p.omega, p.theta, p.k1, p.k2, p.rho12, p.rho_s1,
-        p.rho_s2,
-    ]
-    .iter()
-    .any(|x| !x.all_lanes_finite())
-        || spot.val() <= 0.0
-        || strike.val() <= 0.0
-        || expiry.val() <= 0.0
-        || p.xi0.val() <= 0.0
-        || [p.rho12, p.rho_s1, p.rho_s2]
-            .iter()
-            .any(|x| x.val().abs() > 1.0)
-        || n_steps == 0
-        || n_paths == 0
-        || n_steps.checked_mul(n_paths).is_none_or(|n| n > 100_000_000)
-    {
-        return Err("invalid Bergomi simulation inputs");
-    }
-    let dt = expiry.val() / n_steps as f64;
-    let v1 = bg_j(p.k1.val() * 2.0, dt);
-    let c12 = p.rho12.val() * bg_j(p.k1.val() + p.k2.val(), dt);
-    let l11 = v1.sqrt();
-    let l21 = c12 / l11;
-    let l22 = (bg_j(p.k2.val() * 2.0, dt) - l21 * l21).sqrt();
-    let l31 = p.rho_s1.val() * bg_j(p.k1.val(), dt) / l11;
-    let l32 = (p.rho_s2.val() * bg_j(p.k2.val(), dt) - l31 * l21) / l22;
-    let remainder = dt - l31 * l31 - l32 * l32;
-    if ![l11, l22, remainder]
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let (spot, strike, rate, div, expiry) = market;
+        if [
+            spot, strike, rate, div, expiry, p.xi0, p.omega, p.theta, p.k1, p.k2, p.rho12,
+            p.rho_s1, p.rho_s2,
+        ]
         .iter()
-        .all(|x| x.is_finite() && *x > 0.0)
-    {
-        return Err("singular or indefinite Bergomi innovation covariance");
-    }
-    let price = bergomi_2f_mc_price(
-        p, spot, strike, rate, div, expiry, n_steps, n_paths, is_call, seed,
-    );
-    if !price.all_lanes_finite() {
-        return Err("non-finite Bergomi simulation");
-    }
-    Ok(price)
+        .any(|x| !x.all_lanes_finite())
+            || spot.val() <= 0.0
+            || strike.val() <= 0.0
+            || expiry.val() <= 0.0
+            || p.xi0.val() <= 0.0
+            || [p.rho12, p.rho_s1, p.rho_s2]
+                .iter()
+                .any(|x| x.val().abs() > 1.0)
+            || n_steps == 0
+            || n_paths == 0
+            || n_steps.checked_mul(n_paths).is_none_or(|n| n > 100_000_000)
+        {
+            return Err("invalid Bergomi simulation inputs");
+        }
+        let dt = expiry.val() / n_steps as f64;
+        let v1 = bg_j(p.k1.val() * 2.0, dt);
+        let c12 = p.rho12.val() * bg_j(p.k1.val() + p.k2.val(), dt);
+        let l11 = v1.sqrt();
+        let l21 = c12 / l11;
+        let l22 = (bg_j(p.k2.val() * 2.0, dt) - l21 * l21).sqrt();
+        let l31 = p.rho_s1.val() * bg_j(p.k1.val(), dt) / l11;
+        let l32 = (p.rho_s2.val() * bg_j(p.k2.val(), dt) - l31 * l21) / l22;
+        let remainder = dt - l31 * l31 - l32 * l32;
+        if ![l11, l22, remainder]
+            .iter()
+            .all(|x| x.is_finite() && *x > 0.0)
+        {
+            return Err("singular or indefinite Bergomi innovation covariance");
+        }
+        let price = bergomi_2f_mc_price(
+            p, spot, strike, rate, div, expiry, n_steps, n_paths, is_call, seed,
+        );
+        if !price.all_lanes_finite() {
+            return Err("non-finite Bergomi simulation");
+        }
+        Ok(price)
+    })
 }

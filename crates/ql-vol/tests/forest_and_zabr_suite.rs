@@ -1304,5 +1304,60 @@ fn forest_magic_strike_and_zabr_rollback_arena_tape_on_err() {
         .is_err()
     );
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // evaluate_forest_total_variance / evaluate_forest_implied_vol / magic_strike_fixed_point_map
+    // must rollback TapeVar ops on late overflow / non-finite outputs.
+    let table = ForestPolynomialTable::order_6();
+    let bergomi_tv = Bergomi2FDiamondModel {
+        xi0: TapeVar::from_f64(0.04),
+        omega: TapeVar::from_f64(1e60),
+        theta: TapeVar::from_f64(0.5),
+        k1: TapeVar::from_f64(2.0),
+        k2: TapeVar::from_f64(0.2),
+        rho12: TapeVar::from_f64(0.5),
+        rho_s1: rho,
+        rho_s2: rho,
+    };
+    assert!(
+        evaluate_forest_total_variance(&bergomi_tv, exp, &[TapeVar::from_f64(1e80)], 4, table)
+            .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // Order-1 negative skew at large positive log-moneyness yields negative total variance
+    // after recording tape nodes, exercising evaluate_forest_implied_vol's rollback_on_err.
+    assert!(
+        evaluate_forest_implied_vol(
+            &Bergomi2FDiamondModel {
+                xi0: TapeVar::from_f64(0.04),
+                omega: TapeVar::from_f64(5.0),
+                theta: TapeVar::from_f64(0.5),
+                k1: TapeVar::from_f64(2.0),
+                k2: TapeVar::from_f64(0.2),
+                rho12: TapeVar::from_f64(0.5),
+                rho_s1: rho,
+                rho_s2: rho,
+            },
+            exp,
+            &[TapeVar::from_f64(5.0)],
+            1,
+            table,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let x_tiny = TapeVar::from_f64(1e-200) + alpha * TapeVar::zero();
+    let before_magic = TapeScope::with_active(|t| t.len());
+    assert!(
+        magic_strike_fixed_point_map(
+            x_tiny,
+            &|k: TapeVar<f64>| alpha * alpha + k * TapeVar::from_f64(1e200),
+            MagicSwapKind::VarianceSwap,
+            5,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before_magic);
     drop(guard.stop());
 }

@@ -1,6 +1,6 @@
 use super::{TrancheError, TrancheHistory, TrancheLossLaw, finite};
 use crate::ProtectionSide;
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::{
     CashflowDiscount, FixedCouponPeriod, SwapPayment, SwapValuationDates, YieldTermStructure,
 };
@@ -111,44 +111,46 @@ impl<T: Real> DatedSyntheticTranche<T> {
         accrual_clock: DayCounter,
         terms: SyntheticTrancheTerms<T>,
     ) -> Result<Self> {
-        if periods.is_empty() {
-            return Err(TrancheError::Shape);
-        }
-        if terms.protection_start > terms.protection_end
-            || periods
-                .windows(2)
-                .any(|p| p[0].accrual_end > p[1].accrual_start)
-            || periods.iter().any(|p| {
-                p.accrual_start >= p.accrual_end
-                    || p.accrual_end > p.payment_date
-                    || p.reference_start >= p.reference_end
-                    || !(p.fraction.is_finite() && p.fraction > 0.)
+        TapeScope::rollback_on_err(|| {
+            if periods.is_empty() {
+                return Err(TrancheError::Shape);
+            }
+            if terms.protection_start > terms.protection_end
+                || periods
+                    .windows(2)
+                    .any(|p| p[0].accrual_end > p[1].accrual_start)
+                || periods.iter().any(|p| {
+                    p.accrual_start >= p.accrual_end
+                        || p.accrual_end > p.payment_date
+                        || p.reference_start >= p.reference_end
+                        || !(p.fraction.is_finite() && p.fraction > 0.)
+                })
+            {
+                return Err(TrancheError::Date);
+            }
+            let a = terms.attachment;
+            let d = terms.detachment;
+            if ![
+                a,
+                d,
+                terms.participation,
+                terms.running_spread,
+                terms.upfront_fraction,
+            ]
+            .iter()
+            .all(|v| v.all_lanes_finite())
+                || a.val() < 0.
+                || d.val() > 1.
+                || d.val() <= a.val()
+                || terms.participation.val() <= 0.
+            {
+                return Err(TrancheError::Domain);
+            }
+            Ok(Self {
+                periods,
+                accrual_clock,
+                terms,
             })
-        {
-            return Err(TrancheError::Date);
-        }
-        let a = terms.attachment;
-        let d = terms.detachment;
-        if ![
-            a,
-            d,
-            terms.participation,
-            terms.running_spread,
-            terms.upfront_fraction,
-        ]
-        .iter()
-        .all(|v| v.all_lanes_finite())
-            || a.val() < 0.
-            || d.val() > 1.
-            || d.val() <= a.val()
-            || terms.participation.val() <= 0.
-        {
-            return Err(TrancheError::Domain);
-        }
-        Ok(Self {
-            periods,
-            accrual_clock,
-            terms,
         })
     }
 
@@ -172,218 +174,221 @@ impl<T: Real> DatedSyntheticTranche<T> {
         dates: SwapValuationDates,
         grid: TrancheGrid<'_>,
     ) -> Result<DatedTrancheValue<T>> {
-        let t = history.as_of();
-        if law.reference_date() != t || !dates.valid(t, discount.reference_date()) {
-            return Err(TrancheError::Date);
-        }
-        if grid.max_step_days == Some(0) {
-            return Err(TrancheError::Domain);
-        }
-        let tr = self.terms;
-        let a = tr.attachment;
-        let d = tr.detachment;
-        let width = d - a;
-        let scale = history.pool_notional() * tr.participation;
-        let cash = |x: T| {
-            finite(if scale.val().is_normal() && scale.all_lanes_finite() {
-                scale * x
-            } else {
-                (history.pool_notional() * x) * tr.participation
-            })
-        };
-        let original = cash(width)?;
-        let (lo, hi) = history.residual_strikes(t, a, d)?;
-        let balance = remaining_width(width, lo, hi);
-        let mut losses = FutureLoss {
-            date: t,
-            law,
-            lo,
-            hi,
-            balance,
-            values: BTreeMap::new(),
-        };
-        let discount = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
-        let start = Date::from_days(tr.protection_start.days().saturating_sub(1));
-        // Settlement filters the already-specified installment cash dates. It must
-        // never introduce a new installment or restart the coupon's day grid.
-        let installment_knots: BTreeSet<_> = grid.knots.iter().copied().collect();
-        let mut knots = installment_knots.clone();
-        knots.extend([t, dates.settlement, start, tr.protection_end]);
-        for p in &self.periods {
-            knots.extend([p.accrual_start, p.accrual_end, p.payment_date]);
-        }
-
-        if tr.accrual_on_default && grid.premium == TranchePremiumTiming::CellEnd {
+        TapeScope::rollback_on_err(|| {
+            let t = history.as_of();
+            if law.reference_date() != t || !dates.valid(t, discount.reference_date()) {
+                return Err(TrancheError::Date);
+            }
+            if grid.max_step_days == Some(0) {
+                return Err(TrancheError::Domain);
+            }
+            let tr = self.terms;
+            let a = tr.attachment;
+            let d = tr.detachment;
+            let width = d - a;
+            let scale = history.pool_notional() * tr.participation;
+            let cash = |x: T| {
+                finite(if scale.val().is_normal() && scale.all_lanes_finite() {
+                    scale * x
+                } else {
+                    (history.pool_notional() * x) * tr.participation
+                })
+            };
+            let original = cash(width)?;
+            let (lo, hi) = history.residual_strikes(t, a, d)?;
+            let balance = remaining_width(width, lo, hi);
+            let mut losses = FutureLoss {
+                date: t,
+                law,
+                lo,
+                hi,
+                balance,
+                values: BTreeMap::new(),
+            };
+            let discount = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?;
+            let start = Date::from_days(tr.protection_start.days().saturating_sub(1));
+            // Settlement filters the already-specified installment cash dates. It must
+            // never introduce a new installment or restart the coupon's day grid.
+            let installment_knots: BTreeSet<_> = grid.knots.iter().copied().collect();
+            let mut knots = installment_knots.clone();
+            knots.extend([t, dates.settlement, start, tr.protection_end]);
             for p in &self.periods {
-                if p.accrual_end > t && p.accrual_start < tr.protection_end {
-                    visit_cells(
+                knots.extend([p.accrual_start, p.accrual_end, p.payment_date]);
+            }
+
+            if tr.accrual_on_default && grid.premium == TranchePremiumTiming::CellEnd {
+                for p in &self.periods {
+                    if p.accrual_end > t && p.accrual_start < tr.protection_end {
+                        visit_cells(
+                            p.accrual_start,
+                            p.accrual_end,
+                            &installment_knots,
+                            grid.max_step_days,
+                            |_, r| {
+                                if r > t && r < tr.protection_end {
+                                    knots.insert(r);
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    }
+                }
+            }
+            let (mut known, mut projected, mut scheduled, mut accrual) =
+                (T::zero(), T::zero(), T::zero(), T::zero());
+            for (i, e) in history.events().iter().enumerate() {
+                if e.event < tr.protection_start
+                    || e.event > tr.protection_end
+                    || !dates.entitled(e.settlement)
+                {
+                    continue;
+                }
+                let alloc = history.event_allocation(i, a, d)?;
+                let claim = discount.at(e.settlement)? * alloc;
+                known += claim;
+                if tr.accrual_on_default
+                    && let Some(p) = self.period_containing(e.event)
+                {
+                    let begin = if grid.premium == TranchePremiumTiming::CellEnd {
+                        previous_cell_start(
+                            p.accrual_start,
+                            e.event,
+                            &installment_knots,
+                            grid.max_step_days,
+                        )
+                    } else {
+                        p.accrual_start
+                    };
+                    accrual += claim * (self.accrued(p, e.event)? - self.accrued(p, begin)?);
+                }
+            }
+            if tr.protection_end > t && balance.val() > 0. {
+                visit_cells(
+                    t.max(start),
+                    tr.protection_end,
+                    &knots,
+                    grid.max_step_days,
+                    |l, r| {
+                        let event = match grid.protection {
+                            TrancheProtectionTiming::DayMidpoint => {
+                                let days = i64::from(r.days()) - i64::from(l.days());
+                                Date::from_days((i64::from(l.days()) + (days / 2).max(1)) as i32)
+                            }
+                            TrancheProtectionTiming::CellEnd => r,
+                        };
+                        if !dates.entitled(event) {
+                            return Ok(());
+                        }
+                        let before = losses.at(l)?;
+                        let increment = losses.at(r)? - before;
+                        let claim = discount.at(event)? * increment;
+                        projected += claim;
+                        if tr.accrual_on_default
+                            && let Some(p) = self.period_containing(r)
+                        {
+                            let begin = if grid.premium == TranchePremiumTiming::CellEnd {
+                                previous_cell_start(
+                                    p.accrual_start,
+                                    event,
+                                    &installment_knots,
+                                    grid.max_step_days,
+                                )
+                            } else {
+                                p.accrual_start
+                            };
+                            accrual +=
+                                claim * (self.accrued(p, event)? - self.accrued(p, begin)?);
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+            let mut outstanding = |date: Date| -> Result<T> {
+                if date < t {
+                    let (l, h) = history.residual_strikes(date, a, d)?;
+                    Ok(remaining_width(width, l, h))
+                } else {
+                    Ok(balance - losses.at(date)?)
+                }
+            };
+            for p in &self.periods {
+                if !dates.entitled(p.payment_date) {
+                    continue;
+                }
+                match grid.premium {
+                    TranchePremiumTiming::Scheduled => {
+                        scheduled +=
+                            discount.at(p.payment_date)? * outstanding(p.accrual_end)? * p.fraction;
+                    }
+                    TranchePremiumTiming::CellEnd => visit_cells(
                         p.accrual_start,
                         p.accrual_end,
                         &installment_knots,
                         grid.max_step_days,
-                        |_, r| {
-                            if r > t && r < tr.protection_end {
-                                knots.insert(r);
+                        |l, r| {
+                            let pay = if r == p.accrual_end {
+                                p.payment_date
+                            } else {
+                                r
+                            };
+                            if dates.entitled(pay) {
+                                let fraction = self.accrued(p, r)? - self.accrued(p, l)?;
+                                if fraction < 0. {
+                                    return Err(TrancheError::Date);
+                                }
+                                scheduled += discount.at(pay)? * outstanding(r)? * fraction;
                             }
                             Ok(())
                         },
-                    )?;
+                    )?,
                 }
             }
-        }
-        let (mut known, mut projected, mut scheduled, mut accrual) =
-            (T::zero(), T::zero(), T::zero(), T::zero());
-        for (i, e) in history.events().iter().enumerate() {
-            if e.event < tr.protection_start
-                || e.event > tr.protection_end
-                || !dates.entitled(e.settlement)
-            {
-                continue;
-            }
-            let alloc = history.event_allocation(i, a, d)?;
-            let claim = discount.at(e.settlement)? * alloc;
-            known += claim;
-            if tr.accrual_on_default
-                && let Some(p) = self.period_containing(e.event)
-            {
-                let begin = if grid.premium == TranchePremiumTiming::CellEnd {
-                    previous_cell_start(
-                        p.accrual_start,
-                        e.event,
-                        &installment_knots,
-                        grid.max_step_days,
-                    )
-                } else {
-                    p.accrual_start
-                };
-                accrual += claim * (self.accrued(p, e.event)? - self.accrued(p, begin)?);
-            }
-        }
-        if tr.protection_end > t && balance.val() > 0. {
-            visit_cells(
-                t.max(start),
-                tr.protection_end,
-                &knots,
-                grid.max_step_days,
-                |l, r| {
-                    let event = match grid.protection {
-                        TrancheProtectionTiming::DayMidpoint => {
-                            let days = i64::from(r.days()) - i64::from(l.days());
-                            Date::from_days((i64::from(l.days()) + (days / 2).max(1)) as i32)
-                        }
-                        TrancheProtectionTiming::CellEnd => r,
-                    };
-                    if !dates.entitled(event) {
-                        return Ok(());
-                    }
-                    let before = losses.at(l)?;
-                    let increment = losses.at(r)? - before;
-                    let claim = discount.at(event)? * increment;
-                    projected += claim;
-                    if tr.accrual_on_default
-                        && let Some(p) = self.period_containing(r)
-                    {
-                        let begin = if grid.premium == TranchePremiumTiming::CellEnd {
-                            previous_cell_start(
-                                p.accrual_start,
-                                event,
-                                &installment_knots,
-                                grid.max_step_days,
-                            )
-                        } else {
-                            p.accrual_start
-                        };
-                        accrual += claim * (self.accrued(p, event)? - self.accrued(p, begin)?);
-                    }
-                    Ok(())
-                },
-            )?;
-        }
-        let mut outstanding = |date: Date| -> Result<T> {
-            if date < t {
-                let (l, h) = history.residual_strikes(date, a, d)?;
-                Ok(remaining_width(width, l, h))
+            let upfront_df = if dates.entitled(tr.upfront_date) {
+                Some(discount.at(tr.upfront_date)?)
             } else {
-                Ok(balance - losses.at(date)?)
-            }
-        };
-        for p in &self.periods {
-            if !dates.entitled(p.payment_date) {
-                continue;
-            }
-            match grid.premium {
-                TranchePremiumTiming::Scheduled => {
-                    scheduled +=
-                        discount.at(p.payment_date)? * outstanding(p.accrual_end)? * p.fraction;
-                }
-                TranchePremiumTiming::CellEnd => visit_cells(
-                    p.accrual_start,
-                    p.accrual_end,
-                    &installment_knots,
-                    grid.max_step_days,
-                    |l, r| {
-                        let pay = if r == p.accrual_end {
-                            p.payment_date
-                        } else {
-                            r
-                        };
-                        if dates.entitled(pay) {
-                            let fraction = self.accrued(p, r)? - self.accrued(p, l)?;
-                            if fraction < 0. {
-                                return Err(TrancheError::Date);
-                            }
-                            scheduled += discount.at(pay)? * outstanding(r)? * fraction;
-                        }
-                        Ok(())
-                    },
-                )?,
-            }
-        }
-        let upfront_df = if dates.entitled(tr.upfront_date) {
-            Some(discount.at(tr.upfront_date)?)
-        } else {
-            None
-        };
-        let upfront_base = upfront_df.map_or(T::zero(), |df| width * df);
-        let unit_fee = finite(upfront_base * tr.upfront_fraction)?;
-        let unit_protection = finite(known + projected)?;
-        let unit_annuity = finite(scheduled + accrual)?;
-        let before_fee = finite((-tr.running_spread).mul_add(unit_annuity, unit_protection))?;
-        let net = cash((-tr.upfront_fraction).mul_add(upfront_base, before_fee))?;
-        // Fair quotes are scale-free; extremely small notionals do not make
-        // an otherwise identifiable, entitled cash leg disappear.
-        let fair_running_spread = if unit_annuity.val() > 0. {
-            Some(finite((unit_protection - unit_fee) / unit_annuity)?)
-        } else {
-            None
-        };
-        let fair_upfront_fraction = upfront_df
-            .map(|df| {
-                finite(if upfront_base.val().is_normal() {
-                    before_fee / upfront_base
-                } else {
-                    (before_fee / width) / df
+                None
+            };
+            let upfront_base = upfront_df.map_or(T::zero(), |df| width * df);
+            let unit_fee = finite(upfront_base * tr.upfront_fraction)?;
+            let unit_protection = finite(known + projected)?;
+            let unit_annuity = finite(scheduled + accrual)?;
+            let before_fee = finite((-tr.running_spread).mul_add(unit_annuity, unit_protection))?;
+            let net = cash((-tr.upfront_fraction).mul_add(upfront_base, before_fee))?;
+            // Fair quotes are scale-free; extremely small notionals do not make
+            // an otherwise identifiable, entitled cash leg disappear.
+            let fair_running_spread = if unit_annuity.val() > 0. {
+                Some(finite((unit_protection - unit_fee) / unit_annuity)?)
+            } else {
+                None
+            };
+            let fair_upfront_fraction = upfront_df
+                .map(|df| {
+                    finite(if upfront_base.val().is_normal() {
+                        before_fee / upfront_base
+                    } else {
+                        (before_fee / width) / df
+                    })
                 })
+                .transpose()?;
+            Ok(DatedTrancheValue {
+                npv: if tr.side == ProtectionSide::Buyer {
+                    net
+                } else {
+                    -net
+                },
+                original_notional: original,
+                remaining_notional: cash(balance)?,
+                known_protection_pv: cash(known)?,
+                projected_protection_pv: cash(projected)?,
+                scheduled_annuity: cash(scheduled)?,
+                default_accrual_annuity: cash(accrual)?,
+                risky_annuity: cash(unit_annuity)?,
+                scheduled_premium_pv: cash(scheduled * tr.running_spread)?,
+                accrual_on_default_pv: cash(accrual * tr.running_spread)?,
+                upfront_pv: cash(unit_fee)?,
+                fair_running_spread,
+                fair_upfront_fraction,
             })
-            .transpose()?;
-        Ok(DatedTrancheValue {
-            npv: if tr.side == ProtectionSide::Buyer {
-                net
-            } else {
-                -net
-            },
-            original_notional: original,
-            remaining_notional: cash(balance)?,
-            known_protection_pv: cash(known)?,
-            projected_protection_pv: cash(projected)?,
-            scheduled_annuity: cash(scheduled)?,
-            default_accrual_annuity: cash(accrual)?,
-            risky_annuity: cash(unit_annuity)?,
-            scheduled_premium_pv: cash(scheduled * tr.running_spread)?,
-            accrual_on_default_pv: cash(accrual * tr.running_spread)?,
-            upfront_pv: cash(unit_fee)?,
-            fair_running_spread,
-            fair_upfront_fraction,
         })
     }
 

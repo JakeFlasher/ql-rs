@@ -5,7 +5,7 @@ use crate::{
     BespokeCopulaError, DatedSpotRankPanel, FactorCopulaFamily, MoRankSettlement, ProtectionSide,
     RankDefaultModel, SpotRankTie, SurvivalProbabilityCurve, bespoke_copula::RankPath,
 };
-use ql_ad::{Real, ScaledJetCoeff as Scaled};
+use ql_ad::{Real, ScaledJetCoeff as Scaled, TapeScope};
 use ql_curves::{
     CashflowDiscount, DatedCashflowError, FixedCouponPeriod, SwapPayment, SwapValuationDates,
     YieldTermStructure,
@@ -103,28 +103,30 @@ impl<T: Real> DatedNthDefault<T> {
         payment: SwapPayment<'_>,
         terms: RankCreditTerms<T>,
     ) -> Result<Self, DatedNthError> {
-        if terms.rank == 0
-            || !terms.notional.all_lanes_finite()
-            || terms.notional.val() <= 0.
-            || !terms.running_spread.all_lanes_finite()
-            || !terms.upfront_fraction.all_lanes_finite()
-        {
-            return Err(DatedNthError::InvalidTerms);
-        }
-        let periods = payment.fixed_accruals(schedule, tenor, &accrual_clock)?;
-        if periods.is_empty()
-            || periods.iter().any(|p| {
-                p.accrual_end > p.payment_date
-                    || p.accrual_start >= p.accrual_end
-                    || !(p.fraction.is_finite() && p.fraction > 0.)
+        TapeScope::rollback_on_err(|| {
+            if terms.rank == 0
+                || !terms.notional.all_lanes_finite()
+                || terms.notional.val() <= 0.
+                || !terms.running_spread.all_lanes_finite()
+                || !terms.upfront_fraction.all_lanes_finite()
+            {
+                return Err(DatedNthError::InvalidTerms);
+            }
+            let periods = payment.fixed_accruals(schedule, tenor, &accrual_clock)?;
+            if periods.is_empty()
+                || periods.iter().any(|p| {
+                    p.accrual_end > p.payment_date
+                        || p.accrual_start >= p.accrual_end
+                        || !(p.fraction.is_finite() && p.fraction > 0.)
+                })
+            {
+                return Err(DatedNthError::InvalidTerms);
+            }
+            Ok(Self {
+                periods,
+                accrual_clock,
+                terms,
             })
-        {
-            return Err(DatedNthError::InvalidTerms);
-        }
-        Ok(Self {
-            periods,
-            accrual_clock,
-            terms,
         })
     }
     pub fn periods(&self) -> &[FixedCouponPeriod] {
@@ -165,136 +167,138 @@ impl<T: Real> DatedNthDefault<T> {
         discount: &D,
         model: RankDefaultModel,
     ) -> Result<DatedNthValue<T>, DatedNthError> {
-        use DatedNthError::InvalidTerms;
-        let t = self.terms;
-        if t.rank > names.len() || !m.dates.valid(m.as_of, discount.reference_date()) {
-            return Err(InvalidTerms);
-        }
-        let mut events = Vec::new();
-        let mut alive = Vec::new();
-        for n in names {
-            if !n.recovery.all_lanes_finite()
-                || !(0. ..=1.).contains(&n.recovery.val())
-                || !n.claim_multiplier.all_lanes_finite()
-                || n.claim_multiplier.val() < 0.
+        TapeScope::rollback_on_err(|| {
+            use DatedNthError::InvalidTerms;
+            let t = self.terms;
+            if t.rank > names.len() || !m.dates.valid(m.as_of, discount.reference_date()) {
+                return Err(InvalidTerms);
+            }
+            let mut events = Vec::new();
+            let mut alive = Vec::new();
+            for n in names {
+                if !n.recovery.all_lanes_finite()
+                    || !(0. ..=1.).contains(&n.recovery.val())
+                    || !n.claim_multiplier.all_lanes_finite()
+                    || n.claim_multiplier.val() < 0.
+                {
+                    return Err(InvalidTerms);
+                }
+                let loss = n.claim_multiplier * (T::one() - n.recovery);
+                match n.status {
+                    RankNameStatus::Alive { curve, clock } => alive.push((curve, clock, loss)),
+                    RankNameStatus::Defaulted {
+                        event,
+                        order,
+                        settlement,
+                    } => {
+                        if event > m.as_of || settlement < event {
+                            return Err(InvalidTerms);
+                        }
+                        events.push((event, order, settlement, loss));
+                    }
+                }
+            }
+            events.sort_by_key(|v| (v.0, v.1));
+            if events
+                .windows(2)
+                .any(|w| w[0].0 == w[1].0 && w[0].1 == w[1].1)
             {
                 return Err(InvalidTerms);
             }
-            let loss = n.claim_multiplier * (T::one() - n.recovery);
-            match n.status {
-                RankNameStatus::Alive { curve, clock } => alive.push((curve, clock, loss)),
-                RankNameStatus::Defaulted {
-                    event,
-                    order,
-                    settlement,
-                } => {
-                    if event > m.as_of || settlement < event {
+            let mut cash = RankCash::new(self, discount, m.discount_clock, m.dates)?;
+            let maturity = self.periods.last().expect("validated schedule").accrual_end;
+            let mut prob = T::zero();
+            if let Some(&(hit, _, settlement, loss)) = events.get(t.rank - 1) {
+                prob = cash.observed_hit(hit, settlement, loss)?.0;
+            } else {
+                let mut cursor = m.as_of;
+                let mut path = None;
+                let mut origins = Vec::new();
+                if maturity > m.as_of {
+                    if m.max_step_days == 0 {
                         return Err(InvalidTerms);
                     }
-                    events.push((event, order, settlement, loss));
-                }
-            }
-        }
-        events.sort_by_key(|v| (v.0, v.1));
-        if events
-            .windows(2)
-            .any(|w| w[0].0 == w[1].0 && w[0].1 == w[1].1)
-        {
-            return Err(InvalidTerms);
-        }
-        let mut cash = RankCash::new(self, discount, m.discount_clock, m.dates)?;
-        let maturity = self.periods.last().expect("validated schedule").accrual_end;
-        let mut prob = T::zero();
-        if let Some(&(hit, _, settlement, loss)) = events.get(t.rank - 1) {
-            prob = cash.observed_hit(hit, settlement, loss)?.0;
-        } else {
-            let mut cursor = m.as_of;
-            let mut path = None;
-            let mut origins = Vec::new();
-            if maturity > m.as_of {
-                if m.max_step_days == 0 {
-                    return Err(InvalidTerms);
-                }
-                for (c, clock, _) in &alive {
-                    c.validate_nodes().map_err(|_| InvalidTerms)?;
-                    let base = clock.year_fraction(c.reference_date, m.as_of, None, None);
-                    if m.as_of < c.reference_date || !base.is_finite() || base < 0. {
-                        return Err(InvalidTerms);
-                    }
-                    origins.push(base);
-                }
-                path = Some(RankPath::new(
-                    t.rank - events.len(),
-                    m.surviving_copula,
-                    alive.iter().map(|x| x.2).collect(),
-                    model,
-                )?);
-            }
-            for p in &self.periods {
-                if p.accrual_end <= m.as_of {
-                    cash.coupon(p, T::one())?;
-                    continue;
-                }
-                let law = path.as_mut().ok_or(InvalidTerms)?;
-                let mut advance = |from: Date, to: Date| -> Result<_, DatedNthError> {
-                    let times = alive
-                        .iter()
-                        .map(|(c, dc, _)| {
-                            (
-                                dc.year_fraction(c.reference_date, from, None, None),
-                                dc.year_fraction(c.reference_date, to, None, None),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    let mut cuts = Vec::new();
-                    for ((c, _, _), &(l, h)) in alive.iter().zip(&times) {
-                        if !l.is_finite() || !h.is_finite() || l < 0. || h < l {
+                    for (c, clock, _) in &alive {
+                        c.validate_nodes().map_err(|_| InvalidTerms)?;
+                        let base = clock.year_fraction(c.reference_date, m.as_of, None, None);
+                        if m.as_of < c.reference_date || !base.is_finite() || base < 0. {
                             return Err(InvalidTerms);
                         }
-                        if h > l {
-                            for &knot in &c.pillar_times {
-                                if l < knot && knot < h {
-                                    cuts.push((knot - l) / (h - l));
+                        origins.push(base);
+                    }
+                    path = Some(RankPath::new(
+                        t.rank - events.len(),
+                        m.surviving_copula,
+                        alive.iter().map(|x| x.2).collect(),
+                        model,
+                    )?);
+                }
+                for p in &self.periods {
+                    if p.accrual_end <= m.as_of {
+                        cash.coupon(p, T::one())?;
+                        continue;
+                    }
+                    let law = path.as_mut().ok_or(InvalidTerms)?;
+                    let mut advance = |from: Date, to: Date| -> Result<_, DatedNthError> {
+                        let times = alive
+                            .iter()
+                            .map(|(c, dc, _)| {
+                                (
+                                    dc.year_fraction(c.reference_date, from, None, None),
+                                    dc.year_fraction(c.reference_date, to, None, None),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        let mut cuts = Vec::new();
+                        for ((c, _, _), &(l, h)) in alive.iter().zip(&times) {
+                            if !l.is_finite() || !h.is_finite() || l < 0. || h < l {
+                                return Err(InvalidTerms);
+                            }
+                            if h > l {
+                                for &knot in &c.pillar_times {
+                                    if l < knot && knot < h {
+                                        cuts.push((knot - l) / (h - l));
+                                    }
                                 }
                             }
                         }
+                        Ok(law.advance_partitioned(cuts, |u| {
+                            Ok(alive
+                                .iter()
+                                .zip(&origins)
+                                .zip(&times)
+                                .map(|(((c, _, _), &origin), &(l, h))| {
+                                    c.conditional_default_probability(
+                                        origin,
+                                        if u == 1. { h } else { (h - l).mul_add(u, l) },
+                                    )
+                                })
+                                .collect())
+                        })?)
+                    };
+                    if cursor < p.accrual_start {
+                        advance(cursor, p.accrual_start)?;
+                        cursor = p.accrual_start;
                     }
-                    Ok(law.advance_partitioned(cuts, |u| {
-                        Ok(alive
-                            .iter()
-                            .zip(&origins)
-                            .zip(&times)
-                            .map(|(((c, _, _), &origin), &(l, h))| {
-                                c.conditional_default_probability(
-                                    origin,
-                                    if u == 1. { h } else { (h - l).mul_add(u, l) },
-                                )
-                            })
-                            .collect())
-                    })?)
-                };
-                if cursor < p.accrual_start {
-                    advance(cursor, p.accrual_start)?;
-                    cursor = p.accrual_start;
-                }
-                while cursor < p.accrual_end {
-                    let remaining = i64::from(p.accrual_end.days()) - i64::from(cursor.days());
-                    let dt = remaining
-                        .min(i64::from(m.max_step_days))
-                        .min(i64::from(i32::MAX)) as i32;
-                    let end = cursor.add_days(dt);
-                    let step = advance(cursor, end)?;
-                    let pay = m.default_payment.pay(end)?;
-                    cash.hit(p, end, pay, step.increment, step.loss)?;
-                    if end == p.accrual_end {
-                        cash.coupon(p, step.survival)?;
+                    while cursor < p.accrual_end {
+                        let remaining = i64::from(p.accrual_end.days()) - i64::from(cursor.days());
+                        let dt = remaining
+                            .min(i64::from(m.max_step_days))
+                            .min(i64::from(i32::MAX)) as i32;
+                        let end = cursor.add_days(dt);
+                        let step = advance(cursor, end)?;
+                        let pay = m.default_payment.pay(end)?;
+                        cash.hit(p, end, pay, step.increment, step.loss)?;
+                        if end == p.accrual_end {
+                            cash.coupon(p, step.survival)?;
+                        }
+                        prob = step.tail;
+                        cursor = end;
                     }
-                    prob = step.tail;
-                    cursor = end;
                 }
             }
-        }
-        cash.finish(prob)
+            cash.finish(prob)
+        })
     }
 }
 

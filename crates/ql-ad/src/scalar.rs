@@ -1772,14 +1772,15 @@ fn simd_horner<const N: usize>(x: Simd<f64, N>, c: &[f64]) -> Simd<f64, N> {
     }
     y
 }
+#[rustfmt::skip]
+const ERF_PP: [f64; 5] = [0.12837916709551256, -0.3250421072470015, -0.02848174957559851, -0.005770270296489442, -2.3763016656650163e-5];
+#[rustfmt::skip]
+const ERF_QQ: [f64; 6] = [1.0, 0.39791722395915535, 0.0650222499887673, 0.005081306281875766, 0.00013249473800432164, -3.960228278775368e-6];
+
 /// Pure-SIMD FDLIBM rational `erfc` (`<= 2 ULP` across normal and subnormal binary64 inputs).
 #[inline(always)]
 pub(crate) fn simd_erfc_exact<const N: usize>(x: Simd<f64, N>) -> Simd<f64, N> {
     const ERX: f64 = 0.8450629115104675;
-    #[rustfmt::skip]
-    const PP: [f64; 5] = [0.12837916709551256, -0.3250421072470015, -0.02848174957559851, -0.005770270296489442, -2.3763016656650163e-5];
-    #[rustfmt::skip]
-    const QQ: [f64; 6] = [1.0, 0.39791722395915535, 0.0650222499887673, 0.005081306281875766, 0.00013249473800432164, -3.960228278775368e-6];
     #[rustfmt::skip]
     const PA: [f64; 7] = [-0.0023621185607526594, 0.41485611868374833, -0.3722078760357013, 0.31834661990116175, -0.11089469428239668, 0.035478304325618236, -0.002166375594868791];
     #[rustfmt::skip]
@@ -1802,7 +1803,7 @@ pub(crate) fn simd_erfc_exact<const N: usize>(x: Simd<f64, N>) -> Simd<f64, N> {
     let ax = x.abs();
     let z2 = ax * ax;
 
-    let small = one - (x + x * simd_horner(z2, &PP) / simd_horner(z2, &QQ));
+    let small = one - (x + x * simd_horner(z2, &ERF_PP) / simd_horner(z2, &ERF_QQ));
     let s = ax - one;
     let bridge = (one - Simd::splat(ERX)) - simd_horner(s, &PA) / simd_horner(s, &QA);
 
@@ -1824,6 +1825,20 @@ pub(crate) fn simd_erfc_exact<const N: usize>(x: Simd<f64, N>) -> Simd<f64, N> {
     let finite = ax.simd_lt(Simd::splat(0.84375)).select(small, outer);
     let special = pos_inf.select(zero, neg_inf.select(two, finite));
     nan.select(Simd::splat(f64::NAN), special)
+}
+
+/// Pure-SIMD FDLIBM rational `erf` (`<= 2 ULP` across normal and subnormal binary64 inputs).
+#[inline(always)]
+pub(crate) fn simd_erf_exact<const N: usize>(x: Simd<f64, N>) -> Simd<f64, N> {
+    let one = Simd::splat(1.0);
+    let nan = x.simd_ne(x);
+    let ax = x.abs();
+    let z2 = ax * ax;
+    let small = x + x * simd_horner(z2, &ERF_PP) / simd_horner(z2, &ERF_QQ);
+    let tail_mag = one - simd_erfc_exact(ax);
+    let tail = x.is_sign_negative().select(-tail_mag, tail_mag);
+    let finite = ax.simd_lt(Simd::splat(0.84375)).select(small, tail);
+    nan.select(Simd::splat(f64::NAN), finite)
 }
 macro_rules! impl_simd_real {
     ($lanes:literal) => {

@@ -920,3 +920,109 @@ fn three_leg_positive_basket_kirk_zero_denom_and_apo_zero_vol_dual2_tape() {
         tape.clear();
     }
 }
+
+#[test]
+fn schwartz_smith_active_clamp_ift_zeroes_clamped_sensitivity_and_matches_fd() {
+    use ql_commodities::{CalibratedSchwartzSmith2F, SchwartzSmith2F};
+
+    // Generate 6 quotes from a model whose correlation `rho = 0.995 + 1e-8` lies strictly
+    // beyond the upper box clamp `0.995`. The constrained optimizer pins `rho == 0.995`
+    // identically (active inequality constraint with residual well below tolerance), and
+    // stays pinned at `0.995` across small ±h quote bumps.
+    let truth = SchwartzSmith2F {
+        chi0: 0.12,
+        xi0: 4.10,
+        kappa: 1.40,
+        sigma_chi: 0.32,
+        mu_xi: 0.01,
+        sigma_xi: 0.18,
+        rho: 0.995 + 1e-7,
+    };
+    let fut_times = [0.25, 1.0, 3.0];
+    let opt_times = [0.5, 1.0, 1.5];
+    let opt_mats = [0.75, 1.5, 3.0];
+    let fut_quotes: Vec<f64> = fut_times.iter().map(|&t| truth.futures_price(t)).collect();
+    let var_quotes: Vec<f64> = opt_times
+        .iter()
+        .zip(opt_mats)
+        .map(|(&to, tf)| truth.log_futures_variance(to, tf))
+        .collect();
+
+    let init = SchwartzSmith2F {
+        chi0: 0.10,
+        xi0: 4.05,
+        kappa: 1.30,
+        sigma_chi: 0.30,
+        mu_xi: 0.01,
+        sigma_xi: 0.17,
+        rho: 0.95,
+    };
+
+    let cal = CalibratedSchwartzSmith2F::calibrate(
+        &fut_times,
+        &fut_quotes,
+        &opt_times,
+        &opt_mats,
+        &var_quotes,
+        init,
+    )
+    .unwrap();
+    assert!(
+        (cal.model.rho - 0.995).abs() < 1e-12,
+        "expected rho actively clamped at 0.995, got {}",
+        cal.model.rho
+    );
+
+    // Active-set KKT projection must emit identically zero sensitivity for clamped rho (index 5).
+    let d_rho_dq = cal.sensitivity.vjp(&[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+    for (j, &g) in d_rho_dq.iter().enumerate() {
+        assert_eq!(
+            g, 0.0,
+            "clamped rho sensitivity to quote {j} must be 0, got {g}"
+        );
+    }
+
+    // Active-set reduced IFT delta for held-out futures maturity t = 2.0 matches
+    // bump-and-recalibrate central FD while rho stays pinned on the clamp!
+    let (f2, delta_q) = cal.futures_price_and_quote_delta(2.0);
+    assert!(f2.is_finite() && delta_q.iter().all(|x| x.is_finite()));
+    let h = 1e-8;
+    let mut checked_bumps = 0usize;
+    for j in 0..fut_quotes.len() {
+        let mut f_up = fut_quotes.clone();
+        f_up[j] += h;
+        let mut f_dn = fut_quotes.clone();
+        f_dn[j] -= h;
+        let cu = CalibratedSchwartzSmith2F::calibrate(
+            &fut_times,
+            &f_up,
+            &opt_times,
+            &opt_mats,
+            &var_quotes,
+            cal.model,
+        )
+        .unwrap();
+        let cd = CalibratedSchwartzSmith2F::calibrate(
+            &fut_times,
+            &f_dn,
+            &opt_times,
+            &opt_mats,
+            &var_quotes,
+            cal.model,
+        )
+        .unwrap();
+        if cu.model.rho >= 0.995 - 1e-12 && cd.model.rho >= 0.995 - 1e-12 {
+            let fd = (cu.futures_price(2.0) - cd.futures_price(2.0)) / (2.0 * h);
+            assert!(
+                (delta_q[j] - fd).abs() < 2e-2 * fd.abs().max(1.0),
+                "futures quote {j}: IFT={} vs fd={fd}",
+                delta_q[j]
+            );
+            checked_bumps += 1;
+        }
+    }
+    assert!(
+        checked_bumps >= 2,
+        "expected clamped FD bumps to stay pinned at 0.995"
+    );
+}

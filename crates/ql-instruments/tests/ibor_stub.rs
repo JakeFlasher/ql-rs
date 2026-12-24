@@ -252,4 +252,43 @@ fn maturity_selection_tie_endpoints_unbracketed_and_conventions() {
         ),
         Err(StubIborError::ValueDateMismatch)
     );
+
+    // TapeScope rollback when StubIborCoupon::value fails mid-evaluation.
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_curves::{FixingPolicy, FlatForwardCurve, IndexFixings};
+    use ql_instruments::IndexMarket;
+
+    let stub = resolve(&candidates, d(3, 12), Interpolated).unwrap();
+    let guard = TapeScope::guard();
+    let r = TapeScope::with_active(|t| t.input(0.035));
+    let before = TapeScope::with_active(|t| t.len());
+    let yc = FlatForwardCurve::new(d(1, 2), r);
+    let h_short = IndexFixings::empty(&s.index);
+    let h_long = IndexFixings::empty(&l.index);
+    let mkts = [
+        IndexMarket {
+            as_of: d(1, 2),
+            policy: FixingPolicy::default(),
+            history: &h_short,
+            forward: &yc,
+            curve_clock: &Dc::Act365Fixed,
+        },
+        IndexMarket {
+            as_of: d(1, 2),
+            policy: FixingPolicy::default(),
+            history: &h_long,
+            forward: &yc,
+            curve_clock: &Dc::Act365Fixed,
+        },
+    ];
+    // Overflow gearing causes nonfinite amount after reading forward curve tape ops.
+    let err = stub.value(
+        &mkts,
+        1e308,
+        TapeVar::from_f64(1e10),
+        TapeVar::from_f64(0.0),
+    );
+    assert!(err.is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
 }

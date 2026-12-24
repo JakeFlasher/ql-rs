@@ -11,7 +11,7 @@
 //! - Heynen & Kat (1994) two-asset outside barrier (`AnalyticTwoAssetBarrierEngine`).
 
 use crate::digital_american::exp_power_times_norm_cdf;
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_instruments::{BarrierType, OptionType};
 use ql_math::bivariate_normal_cdf;
 use ql_vol::black_scholes_price;
@@ -43,6 +43,15 @@ pub struct SoftBarrierSpec<T: Real = f64> {
     pub div_yield: T,
     pub vol: T,
     pub expiry: T,
+}
+
+#[inline]
+fn clamp_nonneg_finite<T: Real>(x: T) -> T {
+    if x.all_lanes_finite() {
+        x.max_val(T::zero())
+    } else {
+        x
+    }
 }
 
 #[inline]
@@ -321,6 +330,20 @@ fn soft_untriggered_band_knock_in<T: Real>(
 pub fn price_analytic_soft_barrier<T: Real>(
     spec: &SoftBarrierSpec<T>,
 ) -> Result<T, AnalyticBarrierExtError> {
+    TapeScope::rollback_on_err(|| {
+        let out = price_analytic_soft_barrier_inner(spec)?;
+        if !out.all_lanes_finite() {
+            return Err(AnalyticBarrierExtError::InvalidInput(
+                "non-finite soft-barrier output",
+            ));
+        }
+        Ok(out)
+    })
+}
+
+fn price_analytic_soft_barrier_inner<T: Real>(
+    spec: &SoftBarrierSpec<T>,
+) -> Result<T, AnalyticBarrierExtError> {
     let inputs = [
         spec.spot,
         spec.strike,
@@ -367,7 +390,7 @@ pub fn price_analytic_soft_barrier<T: Real>(
     );
     let is_knock_in = matches!(spec.barrier_type, BarrierType::DownIn | BarrierType::UpIn);
 
-    let vanilla = black_scholes_price(
+    let vanilla = clamp_nonneg_finite(black_scholes_price(
         s,
         x,
         spec.vol,
@@ -375,8 +398,7 @@ pub fn price_analytic_soft_barrier<T: Real>(
         spec.rate,
         spec.div_yield,
         spec.option_type.is_call(),
-    )
-    .max_val(T::zero());
+    ));
 
     if (is_down && s.val() <= l.val()) || (!is_down && s.val() >= u.val()) {
         return Ok(if is_knock_in { vanilla } else { T::zero() });
@@ -458,9 +480,9 @@ pub fn price_analytic_soft_barrier<T: Real>(
     };
 
     if is_knock_in {
-        Ok(knock_in_val.max_val(T::zero()))
+        Ok(clamp_nonneg_finite(knock_in_val))
     } else {
-        Ok((vanilla - knock_in_val).max_val(T::zero()))
+        Ok(clamp_nonneg_finite(vanilla - knock_in_val))
     }
 }
 
@@ -499,14 +521,30 @@ pub struct PartialTimeBarrierSpec<T: Real = f64> {
 #[inline]
 fn safe_power_times_bvn<T: Real>(log_power: T, a: T, b: T, rho: T) -> T {
     let m = bivariate_normal_cdf(a, b, rho);
-    if m.val() == 0.0 && !m.has_nonzero_derivative_lanes() {
+    if m.val() <= 0.0 {
+        if log_power.val() < 300.0 && m.has_nonzero_derivative_lanes() {
+            let out = log_power.exp() * m;
+            if out.all_lanes_finite() {
+                return out;
+            }
+        }
         return T::zero();
     }
-    if log_power.val() < 500.0 {
-        log_power.exp() * m
+    if log_power.val() < -745.0 {
+        return T::zero();
+    }
+    if log_power.val() < 300.0 {
+        return log_power.exp() * m;
+    }
+    // Scale m into [1, 2) by an exact power of two so Dual2::ln() never underflows m^2 -> 0.
+    let k = (-m.val().log2().floor() as i32).clamp(0, 1022);
+    let scale = f64::from_bits(((1023 + k) as u64) << 52);
+    let m_scaled = m * scale;
+    let total_log = log_power - (k as f64) * std::f64::consts::LN_2 + m_scaled.ln();
+    if total_log.val() < -745.0 {
+        T::zero()
     } else {
-        // Bound: M(a, b, rho) <= min(Phi(a), Phi(b)); if m > 0, log(m) is finite.
-        (log_power + m.ln()).exp()
+        total_log.exp()
     }
 }
 
@@ -521,7 +559,7 @@ fn single_barrier_call_out<T: Real>(
     vol: T,
     t: T,
 ) -> T {
-    let vanilla = black_scholes_price(s, x, vol, t, r, q, true).max_val(T::zero());
+    let vanilla = clamp_nonneg_finite(black_scholes_price(s, x, vol, t, r, q, true));
     if (is_down && s.val() <= h.val()) || (!is_down && s.val() >= h.val()) {
         return T::zero();
     }
@@ -560,7 +598,7 @@ fn single_barrier_call_out<T: Real>(
     } else {
         vanilla - b_term() + c_term(-1.0) - d_term(-1.0)
     };
-    out.max_val(T::zero())
+    clamp_nonneg_finite(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -576,7 +614,7 @@ fn partial_time_call_core<T: Real>(
     q: T,
     vol: T,
 ) -> T {
-    let vanilla = black_scholes_price(s, x, vol, t2, r, q, true).max_val(T::zero());
+    let vanilla = clamp_nonneg_finite(black_scholes_price(s, x, vol, t2, r, q, true));
     let is_down = matches!(barrier_type, BarrierType::DownIn | BarrierType::DownOut);
     let is_knock_in = matches!(barrier_type, BarrierType::DownIn | BarrierType::UpIn);
 
@@ -598,7 +636,7 @@ fn partial_time_call_core<T: Real>(
                     single_barrier_call_out(s.val() > h.val(), s, x, h, r, q, vol, t2)
                 };
                 return if is_knock_in {
-                    (vanilla - out).max_val(T::zero())
+                    clamp_nonneg_finite(vanilla - out)
                 } else {
                     out
                 };
@@ -608,7 +646,7 @@ fn partial_time_call_core<T: Real>(
             if t1.val() <= f64::EPSILON {
                 let out = single_barrier_call_out(is_down, s, x, h, r, q, vol, t2);
                 return if is_knock_in {
-                    (vanilla - out).max_val(T::zero())
+                    clamp_nonneg_finite(vanilla - out)
                 } else {
                     out
                 };
@@ -716,9 +754,9 @@ fn partial_time_call_core<T: Real>(
         }
     };
 
-    let ko = knock_out.max_val(T::zero());
+    let ko = clamp_nonneg_finite(knock_out);
     if is_knock_in {
-        (vanilla - ko).max_val(T::zero())
+        clamp_nonneg_finite(vanilla - ko)
     } else {
         ko
     }
@@ -726,6 +764,20 @@ fn partial_time_call_core<T: Real>(
 
 /// Prices a Heynen & Kat (1994) partial-time barrier option (`AnalyticPartialTimeBarrierOptionEngine`).
 pub fn price_partial_time_barrier<T: Real>(
+    spec: &PartialTimeBarrierSpec<T>,
+) -> Result<T, AnalyticBarrierExtError> {
+    TapeScope::rollback_on_err(|| {
+        let out = price_partial_time_barrier_inner(spec)?;
+        if !out.all_lanes_finite() {
+            return Err(AnalyticBarrierExtError::InvalidInput(
+                "non-finite partial-time barrier output",
+            ));
+        }
+        Ok(out)
+    })
+}
+
+fn price_partial_time_barrier_inner<T: Real>(
     spec: &PartialTimeBarrierSpec<T>,
 ) -> Result<T, AnalyticBarrierExtError> {
     let inputs = [
@@ -826,6 +878,20 @@ pub struct TwoAssetBarrierSpec<T: Real = f64> {
 pub fn price_two_asset_barrier<T: Real>(
     spec: &TwoAssetBarrierSpec<T>,
 ) -> Result<T, AnalyticBarrierExtError> {
+    TapeScope::rollback_on_err(|| {
+        let out = price_two_asset_barrier_inner(spec)?;
+        if !out.all_lanes_finite() {
+            return Err(AnalyticBarrierExtError::InvalidInput(
+                "non-finite two-asset barrier output",
+            ));
+        }
+        Ok(out)
+    })
+}
+
+fn price_two_asset_barrier_inner<T: Real>(
+    spec: &TwoAssetBarrierSpec<T>,
+) -> Result<T, AnalyticBarrierExtError> {
     let inputs = [
         spec.spot1,
         spec.spot2,
@@ -869,7 +935,7 @@ pub fn price_two_asset_barrier<T: Real>(
         BarrierType::DownIn | BarrierType::DownOut
     );
     let is_knock_in = matches!(spec.barrier_type, BarrierType::DownIn | BarrierType::UpIn);
-    let vanilla = black_scholes_price(
+    let vanilla = clamp_nonneg_finite(black_scholes_price(
         spec.spot1,
         spec.strike,
         spec.vol1,
@@ -877,8 +943,7 @@ pub fn price_two_asset_barrier<T: Real>(
         spec.rate,
         spec.div_yield1,
         spec.option_type.is_call(),
-    )
-    .max_val(T::zero());
+    ));
 
     if (is_down && spec.spot2.val() <= spec.barrier.val())
         || (!is_down && spec.spot2.val() >= spec.barrier.val())
@@ -939,9 +1004,9 @@ pub fn price_two_asset_barrier<T: Real>(
         * (bivariate_normal_cdf(d2 * eta, e2 * phi, corr_arg)
             - safe_power_times_bvn(log_pow2, d4 * eta, e4 * phi, corr_arg));
 
-    let knock_out = ((term_s - term_x) * eta).max_val(T::zero());
+    let knock_out = clamp_nonneg_finite((term_s - term_x) * eta);
     if is_knock_in {
-        Ok((vanilla - knock_out).max_val(T::zero()))
+        Ok(clamp_nonneg_finite(vanilla - knock_out))
     } else {
         Ok(knock_out)
     }

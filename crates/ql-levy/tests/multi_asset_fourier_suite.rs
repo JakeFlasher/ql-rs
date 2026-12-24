@@ -5507,3 +5507,180 @@ fn non_collinear_tiny_vol_cv_hessian_symmetry_and_zero_vol_fallbacks() {
         );
     }
 }
+
+#[test]
+fn single_factor_gaussian_all_strike_signs_and_tangency_exact() {
+    let r = 0.03;
+    let q = [0.01, 0.02];
+    let t = 1.0;
+    let cfg = HurdZhouQuadConfig::default();
+
+    // K = 0 matches Margrabe across comonotonic (s1 < s2, s1 > s2, s1 == s2) and anti-comonotonic.
+    for &(sig1, sig2, rho) in &[
+        (0.20, 0.30, 1.0),
+        (0.30, 0.20, 1.0),
+        (0.25, 0.25, 1.0),
+        (0.20, 0.30, -1.0),
+    ] {
+        let model = FactorLevyProcess2D::single_factor(
+            BlackScholesLevy { sigma: 1.0 },
+            [sig1, rho * sig2],
+            [
+                BlackScholesLevy { sigma: 0.0 },
+                BlackScholesLevy { sigma: 0.0 },
+            ],
+            r,
+            q,
+        )
+        .unwrap();
+        for kind in [OptionType::Call, OptionType::Put] {
+            let got = price_exchange_levy_margrabe(&model, 100.0, 95.0, 1.0, 1.0, t, kind).unwrap();
+            let exact = margrabe_black_scholes_price(
+                100.0, 95.0, 1.0, 1.0, sig1, sig2, rho, q[0], q[1], t, kind,
+            )
+            .unwrap();
+            assert!(
+                (got - exact).abs() < 1e-13,
+                "K=0 mismatch (sig1={sig1}, sig2={sig2}, rho={rho}, {kind:?}): got={got}, exact={exact}"
+            );
+        }
+    }
+
+    // Positive-strike spread symmetry & put-call parity for single-factor comonotonic and
+    // anti-comonotonic Gaussian processes via price_spread_hurd_zhou.
+    for &(sig1, sig2, rho, k_pos) in &[
+        (0.20, 0.30, 1.0, 5.0),
+        (0.30, 0.20, 1.0, 5.0),
+        (0.30, 0.20, 1.0, 17.0),
+        (0.25, 0.25, 1.0, 5.0),
+        (0.20, 0.30, -1.0, 5.0),
+    ] {
+        let model = FactorLevyProcess2D::single_factor(
+            BlackScholesLevy { sigma: 1.0 },
+            [sig1, rho * sig2],
+            [
+                BlackScholesLevy { sigma: 0.0 },
+                BlackScholesLevy { sigma: 0.0 },
+            ],
+            r,
+            q,
+        )
+        .unwrap();
+        let call_spec = SpreadOptionSpec {
+            spot1: 100.0,
+            spot2: 95.0,
+            weight1: 1.0,
+            weight2: 1.0,
+            strike: k_pos,
+            expiry: t,
+            option_type: OptionType::Call,
+        };
+        let put_spec = SpreadOptionSpec {
+            option_type: OptionType::Put,
+            ..call_spec
+        };
+        let c = price_spread_hurd_zhou(&model, &call_spec, &cfg).unwrap();
+        let p = price_spread_hurd_zhou(&model, &put_spec, &cfg).unwrap();
+        let parity = 100.0 * (-q[0] * t).exp() - 95.0 * (-q[1] * t).exp() - k_pos * (-r * t).exp();
+        assert!(
+            ((c - p) - parity).abs() < 1e-12,
+            "single-factor parity failed (sig1={sig1}, sig2={sig2}, rho={rho}, K={k_pos})"
+        );
+    }
+
+    // Near-tangency GL16 band Dual2 check (0 < s1 < s2, K just below g_max):
+    // F1 = 102.020134, F2 = 95.954766, g_max + K ~ 17.6119; K = 17.4 gives tiny r_max < 0.01.
+    let k_near = 17.4;
+    let model_f = FactorLevyProcess2D::single_factor(
+        BlackScholesLevy { sigma: 1.0 },
+        [0.20, 0.30],
+        [
+            BlackScholesLevy { sigma: 0.0 },
+            BlackScholesLevy { sigma: 0.0 },
+        ],
+        r,
+        q,
+    )
+    .unwrap();
+    let eval_f = |k_val: f64| -> f64 {
+        let sp = SpreadOptionSpec {
+            spot1: 100.0,
+            spot2: 95.0,
+            weight1: 1.0,
+            weight2: 1.0,
+            strike: k_val,
+            expiry: t,
+            option_type: OptionType::Call,
+        };
+        price_spread_hurd_zhou(&model_f, &sp, &cfg).unwrap()
+    };
+    let model_d2 = FactorLevyProcess2D::single_factor(
+        BlackScholesLevy {
+            sigma: Dual2::<1>::from_value(1.0),
+        },
+        [Dual2::from_value(0.20), Dual2::from_value(0.30)],
+        [
+            BlackScholesLevy {
+                sigma: Dual2::from_value(0.0),
+            },
+            BlackScholesLevy {
+                sigma: Dual2::from_value(0.0),
+            },
+        ],
+        Dual2::from_value(r),
+        [Dual2::from_value(q[0]), Dual2::from_value(q[1])],
+    )
+    .unwrap();
+    let sp_d2 = SpreadOptionSpec {
+        spot1: Dual2::<1>::from_value(100.0),
+        spot2: Dual2::<1>::from_value(95.0),
+        weight1: Dual2::<1>::from_value(1.0),
+        weight2: Dual2::<1>::from_value(1.0),
+        strike: Dual2::<1>::variable(k_near, 0),
+        expiry: Dual2::<1>::from_value(t),
+        option_type: OptionType::Call,
+    };
+    let p_d2 = price_spread_hurd_zhou(&model_d2, &sp_d2, &cfg).unwrap();
+    let h = 1e-4;
+    let fd1 = (eval_f(k_near + h) - eval_f(k_near - h)) / (2.0 * h);
+    let fd2 = (eval_f(k_near + h) - 2.0 * p_d2.val + eval_f(k_near - h)) / (h * h);
+    assert!(p_d2.val > 0.0);
+    assert!((p_d2.d1[0] - fd1).abs() < 1e-7 * (1.0 + fd1.abs()));
+    assert!((p_d2.d2[0][0] - fd2).abs() < 1e-4 * (1.0 + fd2.abs()));
+
+    // TapeScope rollback hygiene on non-finite lane inside single-factor Gaussian spread pricer.
+    let guard = TapeScope::guard_with_capacity(65_536);
+    let s1_t = TapeScope::with_active(|tp| tp.input(100.0));
+    let model_t = FactorLevyProcess2D::single_factor(
+        BlackScholesLevy {
+            sigma: TapeVar::from_f64(1.0),
+        },
+        [TapeVar::from_f64(0.20), TapeVar::from_f64(0.30)],
+        [
+            BlackScholesLevy {
+                sigma: TapeVar::from_f64(0.0),
+            },
+            BlackScholesLevy {
+                sigma: TapeVar::from_f64(0.0),
+            },
+        ],
+        TapeVar::from_f64(r),
+        [TapeVar::from_f64(q[0]), TapeVar::from_f64(q[1])],
+    )
+    .unwrap();
+    let snap = TapeScope::with_active(|tp| tp.len());
+    let bad_spec = SpreadOptionSpec {
+        spot1: s1_t,
+        spot2: TapeVar::from_f64(95.0),
+        weight1: TapeVar::from_f64(1.0),
+        weight2: TapeVar::from_f64(1.0),
+        strike: TapeVar::from_f64(f64::NAN),
+        expiry: TapeVar::from_f64(t),
+        option_type: OptionType::Call,
+    };
+    assert!(price_spread_hurd_zhou(&model_t, &bad_spec, &cfg).is_err());
+    assert_eq!(TapeScope::with_active(|tp| tp.len()), snap);
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}

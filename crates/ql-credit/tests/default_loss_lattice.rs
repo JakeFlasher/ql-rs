@@ -1,4 +1,4 @@
-use ql_ad::Dual2;
+use ql_ad::{Dual2, Real};
 use ql_credit::{
     ConditionalCreditRegime as Regime, ConditionalSeverityName as Name,
     JointDefaultLossLattice as Lattice, TrancheError,
@@ -145,4 +145,56 @@ fn support_is_not_silently_truncated_or_wrapped() {
     )
     .unwrap();
     assert_eq!(empty.count_row(0).unwrap(), [1.]);
+
+    // Tape rollback on errors in JointDefaultLossLattice::new and layer queries.
+    let guard = ql_ad::TapeScope::guard_with_capacity(4_096);
+    let w_tv = ql_ad::TapeScope::with_active(|t| t.input(1.0));
+    let pd_tv = ql_ad::TapeScope::with_active(|t| t.input(0.3));
+    let before = ql_ad::TapeScope::with_active(|t| t.len());
+    let bad_regime = Regime {
+        weight: w_tv,
+        names: vec![
+            Name {
+                default_probability: pd_tv,
+                severity: vec![(1, w_tv)],
+            },
+            Name {
+                default_probability: pd_tv,
+                severity: vec![(1, ql_ad::TapeVar::from_f64(-1.0))],
+            },
+        ],
+    };
+    assert!(Lattice::new(0.2, &[bad_regime], 64).is_err());
+    assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before);
+
+    let ok_lat = Lattice::new(
+        0.2,
+        &[Regime {
+            weight: w_tv,
+            names: vec![Name {
+                default_probability: pd_tv,
+                severity: vec![(1, w_tv)],
+            }],
+        }],
+        64,
+    )
+    .unwrap();
+    let before_q = ql_ad::TapeScope::with_active(|t| t.len());
+    assert!(
+        ok_lat
+            .expected_layer_loss(ql_ad::TapeVar::from_f64(0.5), ql_ad::TapeVar::from_f64(0.2))
+            .is_err()
+    );
+    assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before_q);
+    assert!(
+        ok_lat
+            .layer_loss_given_count(
+                9,
+                ql_ad::TapeVar::from_f64(0.0),
+                ql_ad::TapeVar::from_f64(0.5)
+            )
+            .is_err()
+    );
+    assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before_q);
+    let _ = guard.stop();
 }

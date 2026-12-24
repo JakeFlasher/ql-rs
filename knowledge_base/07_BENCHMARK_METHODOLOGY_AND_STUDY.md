@@ -23,10 +23,13 @@ rows as repeatability checks and show both timings. Speedup summaries use
 the 197 comparisons between distinct implementations. For an even count,
 the median is the midpoint of the two central observations.
 
-For workloads 200–210 the checked paths include input validation and report
-construction. Most reference paths use fixed inputs and simple formulas
-that the compiler can fold. Interpret their ratios as costs of these fixtures.
-Workload 209 compares the same scenario kernel with and without validation.
+Workloads 200–210 pre-allocate validated regulatory/ECL/DCC-GARCH/IRRBB
+fixtures outside the timed closures and compare 6-parameter central differences
+against single-pass `Dual<6>` AD with `black_box` inputs and componentwise
+`patch_row_parity`, while Workload 195 runs converged `WDRO`/`EVaR` conic KKT
+IFT (`max_iterations = 256`, `duality_gap < 1e-10`) against central
+differences. The published scorecard reflects the last explicit `--write-report`
+run; pass `--extended` to the CLI to execute the 25 extended parity workloads.
 
 ## Numerical parity
 

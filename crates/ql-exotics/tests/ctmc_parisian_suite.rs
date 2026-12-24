@@ -707,3 +707,77 @@ fn dual2_and_tape_greeks_match_central_finite_differences_and_errors_reject_inva
         Err(CtmcParisianError::NonConservativeGenerator { row: 0, .. })
     ));
 }
+
+#[test]
+fn ctmc_parisian_all_four_entry_points_roll_back_arena_tape_on_err() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+
+    let guard = TapeScope::guard();
+    let (s_tv, v_tv) = TapeScope::with_active(|t| (t.input(1e308), t.input(0.20)));
+    let before = TapeScope::with_active(|t| t.len());
+
+    // Trigger a late numerical failure (spot/strike at 1e308 overflows grid payoffs after
+    // recording CTMC matrix & solver nodes on the active ArenaTape).
+    let overflow_single = CtmcParisianSpec {
+        option_type: OptionType::Call,
+        side: CtmcParisianSide::DownAndIn,
+        spot: s_tv,
+        strike: TapeVar::from_f64(1e308),
+        barrier: TapeVar::from_f64(9e307),
+        rebate: TapeVar::zero(),
+        window_duration: TapeVar::from_f64(1.0 / 12.0),
+        rate: TapeVar::from_f64(0.05),
+        div_yield: TapeVar::zero(),
+        expiry: TapeVar::from_f64(1.0),
+        dynamics: CtmcMarkovDynamics::BlackScholes { vol: v_tv },
+        grid_states: 24,
+        solver_mode: CtmcSolverMode::Auto,
+        euler: CtmcEulerConfig::default(),
+    };
+    assert!(price_ctmc_parisian(&overflow_single).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    assert!(price_ctmc_parisian_richardson(&overflow_single).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let overflow_double = CtmcDoubleParisianSpec {
+        option_type: OptionType::Call,
+        side: CtmcDoubleParisianSide::KnockOut,
+        spot: s_tv,
+        strike: TapeVar::from_f64(1e308),
+        lower_barrier: TapeVar::from_f64(8.5e307),
+        upper_barrier: TapeVar::from_f64(1.2e308),
+        lower_window: TapeVar::from_f64(0.05),
+        upper_window: TapeVar::from_f64(0.05),
+        rebate: TapeVar::zero(),
+        rate: TapeVar::from_f64(0.05),
+        div_yield: TapeVar::zero(),
+        expiry: TapeVar::from_f64(1.0),
+        dynamics: CtmcMarkovDynamics::BlackScholes { vol: v_tv },
+        grid_states: 24,
+        solver_mode: CtmcSolverMode::Auto,
+        euler: CtmcEulerConfig::default(),
+    };
+    assert!(price_ctmc_double_parisian(&overflow_double).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let overflow_american = CtmcAmericanParisianSpec {
+        option_type: OptionType::Put,
+        side: CtmcParisianSide::DownAndOut,
+        spot: s_tv,
+        strike: TapeVar::from_f64(1e308),
+        barrier: TapeVar::from_f64(8.5e307),
+        window_duration: TapeVar::from_f64(0.05),
+        rate: TapeVar::from_f64(0.05),
+        div_yield: TapeVar::zero(),
+        expiry: TapeVar::from_f64(1.0),
+        dynamics: CtmcMarkovDynamics::BlackScholes { vol: v_tv },
+        grid_states: 24,
+        exercise_steps: 4,
+        solver_mode: CtmcSolverMode::Auto,
+        euler: CtmcEulerConfig::default(),
+    };
+    assert!(price_ctmc_american_parisian(&overflow_american).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+}

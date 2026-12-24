@@ -84,6 +84,64 @@ impl ForwardRateCurve {
     }
 }
 
+/// Realized historical rate fixing for a floating coupon index on a specific date.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoricalRateFixing {
+    pub index: String,
+    pub fixing_date: Date,
+    pub rate: f64,
+}
+
+/// Checked table of realized historical floating-index fixings keyed by `(index, fixing_date)`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HistoricalFixingTable {
+    pub fixings: Vec<HistoricalRateFixing>,
+}
+
+impl HistoricalFixingTable {
+    pub fn new(fixings: Vec<HistoricalRateFixing>) -> Result<Self, CbContractError> {
+        let table = Self { fixings };
+        table.validate()?;
+        Ok(table)
+    }
+
+    pub fn validate(&self) -> Result<(), CbContractError> {
+        for (i, entry) in self.fixings.iter().enumerate() {
+            if entry.index.trim().is_empty() {
+                return Err(CbContractError::InvalidNumber {
+                    field: "historical fixing index".into(),
+                    rule: "non-empty identifier".into(),
+                });
+            }
+            if !entry.rate.is_finite() {
+                return Err(CbContractError::InvalidNumber {
+                    field: "historical fixing rate".into(),
+                    rule: "finite".into(),
+                });
+            }
+            for later in &self.fixings[(i + 1)..] {
+                if entry.index == later.index
+                    && entry.fixing_date == later.fixing_date
+                    && (entry.rate - later.rate).abs() > 0.0
+                {
+                    return Err(CbContractError::InvalidNumber {
+                        field: "historical fixing table".into(),
+                        rule: "consistent rate for duplicate (index, fixing_date)".into(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn rate_for(&self, index: &str, fixing_date: Date) -> Option<f64> {
+        self.fixings
+            .iter()
+            .find(|entry| entry.index == index && entry.fixing_date == fixing_date)
+            .map(|entry| entry.rate)
+    }
+}
+
 pub fn resolve_coupons(
     spec: &ValidatedContractSpec,
     calendar: &ChinaExchangeCalendar,
@@ -100,16 +158,61 @@ pub fn resolve_coupons_with_curve(
     resolve_coupons_with_curve_at(spec, calendar, accrual_start_date, forward_curve)
 }
 
-/// Resolve coupons using an explicit valuation/reference date for floating
-/// fixings. Past fixings use the supplied curve's time-zero rate.
+/// Legacy compatibility entry point that resolves floating coupons against a
+/// forward curve at `reference_date`, clamping historical fixings
+/// (`fixing_date < reference_date`) to `curve.rate_at(0.0)`.
+///
+/// Prefer [`resolve_coupons_with_fixings_at`] whenever historical fixings must
+/// be preserved rather than overwritten by today's spot curve.
 pub fn resolve_coupons_with_curve_at(
     spec: &ValidatedContractSpec,
     calendar: &ChinaExchangeCalendar,
     reference_date: Date,
     forward_curve: Option<&ForwardRateCurve>,
 ) -> Result<Vec<ResolvedCoupon>, CbContractError> {
+    resolve_coupons_inner(spec, calendar, reference_date, forward_curve, None, true)
+}
+
+/// Checked coupon resolution using an explicit `reference_date`, a
+/// [`HistoricalFixingTable`] for seasoned floating fixings
+/// (`fixing_date < reference_date`), and an optional [`ForwardRateCurve`] for
+/// current/future resets (`fixing_date >= reference_date`).
+///
+/// Historical floating resets are never silently overwritten with
+/// `curve.rate_at(0.0)`: if a past fixing is missing from `historical_fixings`,
+/// this returns [`CbContractError::UnsupportedClause`]. If a realized fixing is
+/// supplied on `fixing_date == reference_date`, it takes precedence over the
+/// forward curve.
+pub fn resolve_coupons_with_fixings_at(
+    spec: &ValidatedContractSpec,
+    calendar: &ChinaExchangeCalendar,
+    reference_date: Date,
+    forward_curve: Option<&ForwardRateCurve>,
+    historical_fixings: Option<&HistoricalFixingTable>,
+) -> Result<Vec<ResolvedCoupon>, CbContractError> {
+    resolve_coupons_inner(
+        spec,
+        calendar,
+        reference_date,
+        forward_curve,
+        historical_fixings,
+        false,
+    )
+}
+
+fn resolve_coupons_inner(
+    spec: &ValidatedContractSpec,
+    calendar: &ChinaExchangeCalendar,
+    reference_date: Date,
+    forward_curve: Option<&ForwardRateCurve>,
+    historical_fixings: Option<&HistoricalFixingTable>,
+    allow_legacy_past_spot_clamp: bool,
+) -> Result<Vec<ResolvedCoupon>, CbContractError> {
     if let Some(curve) = forward_curve {
         curve.validate()?;
+    }
+    if let Some(fixings) = historical_fixings {
+        fixings.validate()?;
     }
     let mut coupons = Vec::with_capacity(spec.spec.coupons.len());
     for period in &spec.spec.coupons {
@@ -142,11 +245,12 @@ pub fn resolve_coupons_with_curve_at(
                         rule: "non-empty identifier".into(),
                     });
                 }
-                let curve = forward_curve.ok_or_else(|| {
-                    CbContractError::UnsupportedClause(
-                        "floating coupon requires an explicit forward curve".into(),
-                    )
-                })?;
+                if !spread.is_finite() {
+                    return Err(CbContractError::InvalidNumber {
+                        field: "floating coupon spread".into(),
+                        rule: "finite".into(),
+                    });
+                }
                 let fixing_date = period.fixing_date.unwrap_or(period.start_date);
                 let accrual_start_date =
                     spec.spec.accrual_start_date.unwrap_or(spec.spec.issue_date);
@@ -155,10 +259,47 @@ pub fn resolve_coupons_with_curve_at(
                         field: "floating coupon fixing date".into(),
                     });
                 }
-                let fixing_time = day_counter
-                    .year_fraction(reference_date, fixing_date, None, None)
-                    .max(0.0);
-                let rate = curve.rate_at(fixing_time) + *spread;
+                let base_rate = if fixing_date < reference_date {
+                    if let Some(fixed) =
+                        historical_fixings.and_then(|table| table.rate_for(index, fixing_date))
+                    {
+                        fixed
+                    } else if allow_legacy_past_spot_clamp {
+                        let curve = forward_curve.ok_or_else(|| {
+                            CbContractError::UnsupportedClause(
+                                "floating coupon requires an explicit forward curve".into(),
+                            )
+                        })?;
+                        curve.rate_at(0.0)
+                    } else {
+                        return Err(CbContractError::UnsupportedClause(format!(
+                            "missing historical floating fixing for index {index} on {fixing_date}"
+                        )));
+                    }
+                } else if fixing_date == reference_date {
+                    if let Some(fixed) =
+                        historical_fixings.and_then(|table| table.rate_for(index, fixing_date))
+                    {
+                        fixed
+                    } else {
+                        let curve = forward_curve.ok_or_else(|| {
+                            CbContractError::UnsupportedClause(
+                                "floating coupon requires an explicit forward curve".into(),
+                            )
+                        })?;
+                        curve.rate_at(0.0)
+                    }
+                } else {
+                    let curve = forward_curve.ok_or_else(|| {
+                        CbContractError::UnsupportedClause(
+                            "floating coupon requires an explicit forward curve".into(),
+                        )
+                    })?;
+                    let fixing_time =
+                        day_counter.year_fraction(reference_date, fixing_date, None, None);
+                    curve.rate_at(fixing_time.max(0.0))
+                };
+                let rate = base_rate + *spread;
                 (
                     Some(rate),
                     Some(spec.spec.face_per_unit * rate * accrual_fraction),

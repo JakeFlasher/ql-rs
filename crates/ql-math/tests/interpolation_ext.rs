@@ -438,3 +438,70 @@ fn bilinear_and_bicubic_spline_2d_match_quantlib_oracle_and_dual2_hessians() {
         Err(InterpolationError::TooFewNodes)
     );
 }
+
+#[test]
+fn interpolator_1d_nan_queries_return_nan_for_eval_and_derivative() {
+    use ql_ad::Dual;
+    use ql_math::{
+        FlatForwardInterpolator, Interpolator1D, LinearInterpolator, LogLinearInterpolator,
+        MonotoneCubicInterpolator, NaturalCubicSpline,
+    };
+
+    let xs = vec![0.0, 1.0, 2.0, 3.0];
+    let ys_const = vec![1.5, 1.5, 1.5, 1.5];
+    let ys_var = vec![1.0, 2.0, 2.5, 4.0];
+
+    for ys in [&ys_const, &ys_var] {
+        let lin = LinearInterpolator::try_new(xs.clone(), ys.clone()).unwrap();
+        let loglin = LogLinearInterpolator::try_new(xs.clone(), ys.clone()).unwrap();
+        let ff = FlatForwardInterpolator::try_new(xs.clone(), ys.clone()).unwrap();
+        let mono = MonotoneCubicInterpolator::try_new(xs.clone(), ys.clone()).unwrap();
+        let nat = NaturalCubicSpline::try_new(xs.clone(), ys.clone()).unwrap();
+
+        assert!(lin.eval(f64::NAN).is_nan());
+        assert!(lin.derivative(f64::NAN).is_nan());
+        assert!(loglin.eval(f64::NAN).is_nan());
+        assert!(loglin.derivative(f64::NAN).is_nan());
+        assert!(ff.eval(f64::NAN).is_nan());
+        assert!(ff.derivative(f64::NAN).is_nan());
+        assert!(mono.eval(f64::NAN).is_nan());
+        assert!(mono.derivative(f64::NAN).is_nan());
+        assert!(nat.eval(f64::NAN).is_nan());
+        assert!(nat.derivative(f64::NAN).is_nan());
+    }
+
+    // Degenerate single-node struct literals must also return NaN on NaN query.
+    let ff_short = FlatForwardInterpolator {
+        x: vec![0.0],
+        log_y: vec![0.0],
+    };
+    let mono_short = MonotoneCubicInterpolator {
+        x: vec![0.0],
+        y: vec![1.0],
+        slopes: vec![0.0],
+    };
+    let nat_short = NaturalCubicSpline {
+        x: vec![0.0],
+        y: vec![1.0],
+        second: vec![0.0],
+    };
+    assert!(ff_short.eval(f64::NAN).is_nan());
+    assert!(ff_short.derivative(f64::NAN).is_nan());
+    assert!(mono_short.eval(f64::NAN).is_nan());
+    assert!(mono_short.derivative(f64::NAN).is_nan());
+    assert!(nat_short.eval(f64::NAN).is_nan());
+    assert!(nat_short.derivative(f64::NAN).is_nan());
+
+    // Generic Dual<1> NaN query guard parity.
+    let ys_d: Vec<Dual<1>> = ys_var.iter().map(|&v| Dual::from_value(v)).collect();
+    let q_nan = Dual::<1>::variable(f64::NAN, 0);
+    let ff_d = FlatForwardInterpolator::try_new(xs.clone(), ys_d.clone()).unwrap();
+    let mono_d = MonotoneCubicInterpolator::try_new(xs.clone(), ys_d.clone()).unwrap();
+    let nat_d = NaturalCubicSpline::try_new(xs, ys_d).unwrap();
+    assert!(ff_d.eval(q_nan).val.is_nan());
+    assert!(ff_d.derivative(q_nan).val.is_nan());
+    assert!(mono_d.eval(q_nan).val.is_nan());
+    assert!(mono_d.derivative(q_nan).val.is_nan());
+    assert!(nat_d.eval(q_nan).val.is_nan());
+    assert!(nat_d.derivative(q_nan).val.is_nan());
+}

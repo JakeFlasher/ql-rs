@@ -3180,3 +3180,125 @@ fn w16_first_hit_is_not_current_rolling_active_probability() {
         0.0
     );
 }
+
+#[test]
+fn checked_historical_floating_fixings_reject_missing_and_resist_curve_bumps() {
+    let calendar = ChinaExchangeCalendar::sse_2024().unwrap();
+    let mut terms = spec(d(7, 1));
+    terms.coupons = vec![
+        CouponPeriod {
+            start_date: d(1, 2),
+            end_date: d(4, 1),
+            payment_date: d(4, 1),
+            kind: CouponKind::Floating {
+                index: "SHIBOR-3M".into(),
+                spread: 0.0025,
+            },
+            day_count: DayCountConvention::Act365Fixed,
+            ex_coupon_days: 0,
+            fixing_date: Some(d(1, 2)),
+        },
+        CouponPeriod {
+            start_date: d(4, 1),
+            end_date: d(7, 1),
+            payment_date: d(7, 1),
+            kind: CouponKind::Floating {
+                index: "SHIBOR-3M".into(),
+                spread: 0.0025,
+            },
+            day_count: DayCountConvention::Act365Fixed,
+            ex_coupon_days: 0,
+            fixing_date: Some(d(4, 1)),
+        },
+    ];
+    let validated = terms.validate().unwrap();
+    let val_date = d(1, 5);
+    let curve = ForwardRateCurve::new(vec![0.0, 1.0], vec![0.02, 0.03]).unwrap();
+    let bumped = curve.bumped(0.05).unwrap();
+
+    // 1. Missing historical fixing for fixing_date = 2024-01-02 < val_date = 2024-01-05
+    // MUST error instead of silently overwriting with curve.rate_at(0.0).
+    let missing_err =
+        resolve_coupons_with_fixings_at(&validated, &calendar, val_date, Some(&curve), None)
+            .unwrap_err();
+    assert!(matches!(missing_err, CbContractError::UnsupportedClause(_)));
+    assert!(
+        resolve_contract_with_floating_fixings(
+            validated.clone(),
+            &calendar,
+            val_date,
+            None,
+            Some(&curve),
+            None,
+        )
+        .is_err()
+    );
+
+    // 2. Supplied historical fixing is preserved and completely immune to forward-curve bumps,
+    // while the future coupon (fixing_date = 2024-04-01 > val_date) moves with the forward curve.
+    let fixings = HistoricalFixingTable::new(vec![HistoricalRateFixing {
+        index: "SHIBOR-3M".into(),
+        fixing_date: d(1, 2),
+        rate: 0.0175,
+    }])
+    .unwrap();
+    let base_resolved = resolve_contract_with_floating_fixings(
+        validated.clone(),
+        &calendar,
+        val_date,
+        None,
+        Some(&curve),
+        Some(&fixings),
+    )
+    .unwrap();
+    let bumped_resolved = resolve_contract_with_floating_fixings(
+        validated.clone(),
+        &calendar,
+        val_date,
+        None,
+        Some(&bumped),
+        Some(&fixings),
+    )
+    .unwrap();
+    assert!((base_resolved.coupons[0].rate.unwrap() - 0.0200).abs() < 1e-15);
+    assert!((bumped_resolved.coupons[0].rate.unwrap() - 0.0200).abs() < 1e-15);
+    assert!(
+        (bumped_resolved.coupons[1].rate.unwrap() - base_resolved.coupons[1].rate.unwrap() - 0.05)
+            .abs()
+            < 1e-14
+    );
+
+    // 3. When all floating coupons have already fixed historically, resolution works with forward_curve = None.
+    let mut single_seasoned = validated.spec.clone();
+    single_seasoned.coupons.truncate(1);
+    let single_val = single_seasoned.validate().unwrap();
+    let no_curve_coupons =
+        resolve_coupons_with_fixings_at(&single_val, &calendar, val_date, None, Some(&fixings))
+            .unwrap();
+    assert!((no_curve_coupons[0].rate.unwrap() - 0.0200).abs() < 1e-15);
+
+    // 4. Conflicting duplicate historical fixings and non-finite rates are rejected.
+    assert!(
+        HistoricalFixingTable::new(vec![
+            HistoricalRateFixing {
+                index: "SHIBOR-3M".into(),
+                fixing_date: d(1, 2),
+                rate: 0.0175,
+            },
+            HistoricalRateFixing {
+                index: "SHIBOR-3M".into(),
+                fixing_date: d(1, 2),
+                rate: 0.0200,
+            },
+        ])
+        .is_err()
+    );
+    assert!(
+        HistoricalFixingTable::new(vec![HistoricalRateFixing {
+            index: "SHIBOR-3M".into(),
+            fixing_date: d(1, 2),
+            rate: f64::NAN,
+        }])
+        .is_err()
+    );
+}

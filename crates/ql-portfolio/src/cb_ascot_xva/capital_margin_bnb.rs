@@ -11,10 +11,6 @@ use ql_xva::sa_ccr_capital::{
     resolved_supervisory_vol_v15, sa_ccr_family_v15, weighted_proxy_drc_v15,
     zero_vol_option_delta_v15,
 };
-#[cfg(test)]
-use ql_xva::sa_ccr_capital::{
-    SaCcrCapitalCapsV15, SaCcrNettingSetSpecV15, SaCcrTradeV15, try_evaluate_sa_ccr_capital_v15,
-};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Add, Div, Mul, Sub};
@@ -246,7 +242,7 @@ impl CapitalCertifiedIntervalV15 {
     }
 }
 
-fn endpoint_bounds(
+pub(super) fn endpoint_bounds(
     lower: [Option<f64>; 4],
     upper: [Option<f64>; 4],
 ) -> CapitalCertifiedIntervalV15 {
@@ -287,7 +283,7 @@ fn round_endpoint(value: f64, exact_zero: bool, negative: bool, up: bool) -> Opt
     rounded.is_finite().then_some(rounded)
 }
 
-fn mul_outward_down(x: f64, y: f64) -> Option<f64> {
+pub(super) fn mul_outward_down(x: f64, y: f64) -> Option<f64> {
     round_endpoint(
         x * y,
         x == 0.0 || y == 0.0,
@@ -296,7 +292,7 @@ fn mul_outward_down(x: f64, y: f64) -> Option<f64> {
     )
 }
 
-fn mul_outward_up(x: f64, y: f64) -> Option<f64> {
+pub(super) fn mul_outward_up(x: f64, y: f64) -> Option<f64> {
     round_endpoint(
         x * y,
         x == 0.0 || y == 0.0,
@@ -305,7 +301,7 @@ fn mul_outward_up(x: f64, y: f64) -> Option<f64> {
     )
 }
 
-fn div_outward_down(x: f64, y: f64) -> Option<f64> {
+pub(super) fn div_outward_down(x: f64, y: f64) -> Option<f64> {
     round_endpoint(
         x / y,
         x == 0.0,
@@ -314,7 +310,7 @@ fn div_outward_down(x: f64, y: f64) -> Option<f64> {
     )
 }
 
-fn div_outward_up(x: f64, y: f64) -> Option<f64> {
+pub(super) fn div_outward_up(x: f64, y: f64) -> Option<f64> {
     round_endpoint(
         x / y,
         x == 0.0,
@@ -479,11 +475,11 @@ pub struct CapitalMarginReportV15 {
     pub capital_ratio_requirement: f64,
 }
 
-fn equal_bits(a: &[f64], b: &[f64]) -> bool {
+pub(super) fn equal_bits(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
 }
 
-fn set_financials(set: &SaCcrNettingSetReportV15<f64>) -> [f64; 8] {
+pub(super) fn set_financials(set: &SaCcrNettingSetReportV15<f64>) -> [f64; 8] {
     [
         set.net_mtm_v,
         set.net_collateral_c,
@@ -1160,13 +1156,56 @@ pub struct PreparedCapitalMarginGridV15 {
     grids: Vec<CompiledCapitalGridV15>,
 }
 
+pub(super) fn source_binding_reader_bytes_match(expected: &[u8], values: &[u8]) -> bool {
+    SourceBindingReaderV15 {
+        words: &[],
+        bytes: expected,
+    }
+    .bytes(values)
+}
+
 impl PreparedCapitalMarginGridV15 {
     /// Number of compiled topologies shared by the prepared candidates.
     pub fn compiled_grid_count(&self) -> usize {
         self.grids.len()
     }
 
-    fn check_binding(&self, spec: &CapitalMarginBnbSpecV15) -> Result<(), CapitalMarginErrorV15> {
+    pub(super) fn source_words_len(&self) -> usize {
+        self.source.words.len()
+    }
+
+    pub(super) fn source_bytes_len(&self) -> usize {
+        self.source.bytes.len()
+    }
+
+    pub(super) fn source_word_flipped_matches(
+        &self,
+        index: usize,
+        spec: &CapitalMarginBnbSpecV15,
+    ) -> bool {
+        let mut tape = self.source.clone();
+        tape.words[index] ^= 1;
+        tape.matches(spec)
+    }
+
+    pub(super) fn source_byte_flipped_matches(
+        &self,
+        index: usize,
+        spec: &CapitalMarginBnbSpecV15,
+    ) -> bool {
+        let mut tape = self.source.clone();
+        tape.bytes[index] ^= 1;
+        tape.matches(spec)
+    }
+
+    pub(super) fn grids_for_test(&self) -> &[CompiledCapitalGridV15] {
+        &self.grids
+    }
+
+    pub(super) fn check_binding(
+        &self,
+        spec: &CapitalMarginBnbSpecV15,
+    ) -> Result<(), CapitalMarginErrorV15> {
         if !self.source.matches(spec) {
             return Err(CapitalMarginErrorV15::Capital(
                 "prepared capital grid does not match its specification".into(),
@@ -1175,7 +1214,7 @@ impl PreparedCapitalMarginGridV15 {
         Ok(())
     }
 
-    fn grid_at(&self, rank: usize) -> (&CompiledCapitalGridV15, usize) {
+    pub(super) fn grid_at(&self, rank: usize) -> (&CompiledCapitalGridV15, usize) {
         if self.source.single_grid_template {
             (&self.grids[0], 0)
         } else if self.grids.len() == 1 {
@@ -1185,7 +1224,7 @@ impl PreparedCapitalMarginGridV15 {
         }
     }
 
-    fn box_bounds(
+    pub(super) fn box_bounds(
         &self,
         start: usize,
         end: usize,
@@ -1214,7 +1253,11 @@ impl PreparedCapitalMarginGridV15 {
         Some(bounds)
     }
 
-    fn subrange_bounds(&self, start: usize, end: usize) -> CapitalMarginSubrangeBoundsV15 {
+    pub(super) fn subrange_bounds(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> CapitalMarginSubrangeBoundsV15 {
         if end - start == 1 {
             // Capital is nonnegative: a singleton needs no nonlinear box just to be visited.
             return CapitalMarginSubrangeBoundsV15 {
@@ -1521,7 +1564,7 @@ pub fn verify_capital_interval_enclosure_v15(
     interval.contains(value)
 }
 
-fn hull_f64<const VALIDATED: bool>(values: &[f64]) -> CapitalCertifiedIntervalV15 {
+pub(super) fn hull_f64<const VALIDATED: bool>(values: &[f64]) -> CapitalCertifiedIntervalV15 {
     // Immutable prepared coordinates and decision costs have already passed validation.
     debug_assert!(!VALIDATED || values.iter().all(|value| value.is_finite()));
     if let [value] = values {
@@ -1567,17 +1610,17 @@ fn hull_f64<const VALIDATED: bool>(values: &[f64]) -> CapitalCertifiedIntervalV1
 }
 
 #[derive(Clone, Debug)]
-struct SaCcrCapitalBoxBoundsV15 {
-    required_capital: CapitalCertifiedIntervalV15,
-    per_csa_capital: Vec<CapitalCertifiedIntervalV15>,
-    cap_infeasible: bool,
+pub(super) struct SaCcrCapitalBoxBoundsV15 {
+    pub(super) required_capital: CapitalCertifiedIntervalV15,
+    pub(super) per_csa_capital: Vec<CapitalCertifiedIntervalV15>,
+    pub(super) cap_infeasible: bool,
 }
 
 #[derive(Clone, Debug)]
-struct CapitalMarginSubrangeBoundsV15 {
-    capital: CapitalCertifiedIntervalV15,
-    objective: CapitalCertifiedIntervalV15,
-    cap_infeasible: bool,
+pub(super) struct CapitalMarginSubrangeBoundsV15 {
+    pub(super) capital: CapitalCertifiedIntervalV15,
+    pub(super) objective: CapitalCertifiedIntervalV15,
+    pub(super) cap_infeasible: bool,
 }
 
 struct CapitalMarginBnbState<'a> {
@@ -1674,14 +1717,21 @@ fn scalar_maturity_factor(tau: f64, margined: bool, mpor: f64) -> f64 {
     }
 }
 
-fn decode_option_kind_v15(bits: u8) -> Option<SaCcrOptionKindV15> {
+pub(super) fn decode_option_kind_v15(bits: u8) -> Option<SaCcrOptionKindV15> {
     use SaCcrOptionKindV15::{BoughtCall, BoughtPut, Linear, SoldCall, SoldPut};
     [Linear, BoughtCall, SoldCall, BoughtPut, SoldPut]
         .into_iter()
         .find(|kind| bits == (1u8 << (*kind as u8)))
 }
 
-fn scalar_option_delta(kind: u8, sign: f64, vol: f64, tau: f64, forward: f64, strike: f64) -> f64 {
+pub(super) fn scalar_option_delta(
+    kind: u8,
+    sign: f64,
+    vol: f64,
+    tau: f64,
+    forward: f64,
+    strike: f64,
+) -> f64 {
     let Some(kind) = decode_option_kind_v15(kind) else {
         return f64::NAN;
     };
@@ -1909,10 +1959,10 @@ enum CompiledTradeKindV15 {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct CompiledTradeTopologyV15 {
+pub(super) struct CompiledTradeTopologyV15 {
     kind: CompiledTradeKindV15,
     supervisory_factor: f64,
-    input_offset: usize,
+    pub(super) input_offset: usize,
     option_column: usize,
 }
 
@@ -1925,7 +1975,7 @@ struct CompiledOtherGroupV15 {
 }
 
 #[derive(Clone, Debug)]
-struct CompiledNettingSetTopologyV15 {
+pub(super) struct CompiledNettingSetTopologyV15 {
     netting_set_id: String,
     counterparty_index: usize,
     margined: bool,
@@ -1935,7 +1985,7 @@ struct CompiledNettingSetTopologyV15 {
     fx_offset: usize,
     input_offset: usize,
     other_groups: Vec<CompiledOtherGroupV15>,
-    trades: Vec<CompiledTradeTopologyV15>,
+    pub(super) trades: Vec<CompiledTradeTopologyV15>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1946,13 +1996,13 @@ struct CompiledFrtbPositionTopologyV15 {
 }
 
 #[derive(Clone, Debug)]
-struct CompiledCapitalGridV15 {
+pub(super) struct CompiledCapitalGridV15 {
     profile: RegulatoryProfileV15,
-    netting_sets: Vec<CompiledNettingSetTopologyV15>,
+    pub(super) netting_sets: Vec<CompiledNettingSetTopologyV15>,
     frtb_positions: Vec<CompiledFrtbPositionTopologyV15>,
     counterparties: usize,
     obligors: usize,
-    candidates: usize,
+    pub(super) candidates: usize,
     numeric_len: usize,
     // Each raw coordinate occupies numeric[column * candidates..(column + 1) * candidates].
     numeric: Vec<f64>,
@@ -2026,7 +2076,7 @@ impl CompiledNettingSetTopologyV15 {
 
 impl CompiledCapitalGridV15 {
     #[inline]
-    fn values<const N: usize>(&self, offset: usize, index: usize) -> [f64; N] {
+    pub(super) fn values<const N: usize>(&self, offset: usize, index: usize) -> [f64; N] {
         std::array::from_fn(|column| self.numeric[(offset + column) * self.candidates + index])
     }
 
@@ -2034,11 +2084,17 @@ impl CompiledCapitalGridV15 {
         self.values::<1>(topology.input_offset + 8, index)[0]
     }
 
-    fn evaluate(&self, index: usize) -> Result<SaCcrCapitalV15Report<f64>, CapitalMarginErrorV15> {
+    pub(super) fn evaluate(
+        &self,
+        index: usize,
+    ) -> Result<SaCcrCapitalV15Report<f64>, CapitalMarginErrorV15> {
         self.evaluate_inner::<true>(index)
     }
 
-    fn evaluate_candidate_fast(&self, index: usize) -> Result<(f64, bool), CapitalMarginErrorV15> {
+    pub(super) fn evaluate_candidate_fast(
+        &self,
+        index: usize,
+    ) -> Result<(f64, bool), CapitalMarginErrorV15> {
         let report = self.evaluate_inner::<false>(index)?;
         Ok((report.required_capital, report.cap_status.is_feasible()))
     }
@@ -2304,14 +2360,19 @@ fn clamp_interval(
 }
 
 impl CompiledCapitalGridV15 {
-    fn option_kind_mask(&self, trade: &CompiledTradeTopologyV15, start: usize, end: usize) -> u8 {
+    pub(super) fn option_kind_mask(
+        &self,
+        trade: &CompiledTradeTopologyV15,
+        start: usize,
+        end: usize,
+    ) -> u8 {
         let offset = trade.option_column * self.candidates;
         self.option_kinds[offset + start..offset + end]
             .iter()
             .fold(0, |mask, &kind| mask | kind)
     }
 
-    fn trade_delta_interval(
+    pub(super) fn trade_delta_interval(
         &self,
         trade: &CompiledTradeTopologyV15,
         start: usize,
@@ -2407,7 +2468,7 @@ fn write_columns<const N: usize>(
 }
 
 impl CompiledCapitalGridV15 {
-    fn compile(specs: &[SaCcrCapitalV15Spec<f64>]) -> Option<Self> {
+    pub(super) fn compile(specs: &[SaCcrCapitalV15Spec<f64>]) -> Option<Self> {
         let first = specs.first()?;
         if !validate_box_spec(first, true) {
             return None;
@@ -2695,7 +2756,7 @@ impl CompiledCapitalGridV15 {
         hull_f64::<true>(self.column(column, start, end))
     }
 
-    fn box_bounds_range(
+    pub(super) fn box_bounds_range(
         &self,
         start: usize,
         end: usize,
@@ -3032,990 +3093,3 @@ pub use self::{
     solve_capital_margin_bnb_v15 as solve_capital_margin_bnb,
     solve_capital_margin_exhaustive_v15 as solve_capital_margin_exhaustive,
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use ql_xva::sa_ccr_capital_v15::FrtbJumpToDefaultPositionV15;
-
-    #[test]
-    fn exponential_enclosures_reject_underflow_and_overflow() {
-        type Iv = CapitalCertifiedIntervalV15;
-        for interval in [
-            Iv::point(-1000.0),
-            Iv::point(-730.0),
-            Iv::raw(-730.0, 0.0),
-            Iv::point(710.0),
-            Iv::point(f64::MAX.ln()),
-            Iv::Uncertified,
-            Iv::Finite { lo: 1.0, hi: 0.0 },
-            Iv::Finite {
-                lo: f64::NEG_INFINITY,
-                hi: 0.0,
-            },
-            Iv::Finite {
-                lo: 0.0,
-                hi: f64::INFINITY,
-            },
-            Iv::Finite {
-                lo: f64::NAN,
-                hi: 0.0,
-            },
-            Iv::Finite {
-                lo: 0.0,
-                hi: f64::NAN,
-            },
-        ] {
-            assert!(interval.exp().is_uncertified(), "{interval:?}");
-        }
-        for (lo, hi) in [(-50.0_f64, 2.5_f64), (-708.0, 709.0)] {
-            assert!(Iv::raw(lo, hi).exp().is_uncertified());
-        }
-        for zero in [0.0, -0.0] {
-            assert_eq!(Iv::point(zero).exp(), Iv::point(1.0));
-        }
-    }
-
-    #[test]
-    fn hulls_and_monotone_endpoint_fast_paths_preserve_bits() {
-        let zero = CapitalCertifiedIntervalV15::point(0.0);
-        assert_eq!(hull_f64::<false>(&[0.0; 8]), zero);
-        assert!(hull_f64::<false>(&[0.0, f64::NAN, 0.0]).is_uncertified());
-        let intervals = [
-            zero,
-            CapitalCertifiedIntervalV15::point(-0.0),
-            CapitalCertifiedIntervalV15::raw(f64::from_bits(1), f64::MIN_POSITIVE),
-            CapitalCertifiedIntervalV15::raw(0.5, 2.0),
-            CapitalCertifiedIntervalV15::raw(f64::MAX / 2.0, f64::MAX),
-            CapitalCertifiedIntervalV15::raw(-f64::MIN_POSITIVE, -f64::from_bits(1)),
-            CapitalCertifiedIntervalV15::raw(-2.0, -0.5),
-            CapitalCertifiedIntervalV15::raw(-2.0, 2.0),
-            CapitalCertifiedIntervalV15::raw(-f64::MAX, -f64::MAX / 2.0),
-        ];
-        let bits = |interval: CapitalCertifiedIntervalV15| {
-            (
-                interval.lo().map(f64::to_bits),
-                interval.hi().map(f64::to_bits),
-            )
-        };
-        for left in intervals {
-            for right in intervals {
-                let (a, b) = (left.lo().unwrap(), left.hi().unwrap());
-                let (c, d) = (right.lo().unwrap(), right.hi().unwrap());
-                let expected = endpoint_bounds(
-                    [
-                        mul_outward_down(a, c),
-                        mul_outward_down(a, d),
-                        mul_outward_down(b, c),
-                        mul_outward_down(b, d),
-                    ],
-                    [
-                        mul_outward_up(a, c),
-                        mul_outward_up(a, d),
-                        mul_outward_up(b, c),
-                        mul_outward_up(b, d),
-                    ],
-                );
-                assert_eq!(bits(left.mul_interval(right)), bits(expected));
-                if c > 0.0 {
-                    let expected = endpoint_bounds(
-                        [
-                            div_outward_down(a, c),
-                            div_outward_down(a, d),
-                            div_outward_down(b, c),
-                            div_outward_down(b, d),
-                        ],
-                        [
-                            div_outward_up(a, c),
-                            div_outward_up(a, d),
-                            div_outward_up(b, c),
-                            div_outward_up(b, d),
-                        ],
-                    );
-                    assert_eq!(bits(left.div_interval(right)), bits(expected));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn zero_interval_addition_and_subtraction_are_exact_and_validate_operands() {
-        type Iv = CapitalCertifiedIntervalV15;
-        for zero in [Iv::point(0.0), Iv::point(-0.0)] {
-            for interval in [
-                zero,
-                Iv::raw(-2.0, 3.0),
-                Iv::raw(f64::from_bits(1), f64::MIN_POSITIVE),
-                Iv::raw(-f64::MAX, f64::MAX),
-            ] {
-                assert_eq!(zero.add_interval(interval), interval);
-                assert_eq!(interval.add_interval(zero), interval);
-                assert_eq!(interval.sub_interval(zero), interval);
-                assert_eq!(
-                    zero.sub_interval(interval),
-                    Iv::raw(-interval.hi().unwrap(), -interval.lo().unwrap())
-                );
-            }
-            for invalid in [
-                Iv::Uncertified,
-                Iv::Finite { lo: 1.0, hi: 0.0 },
-                Iv::Finite {
-                    lo: f64::NAN,
-                    hi: 1.0,
-                },
-                Iv::Finite {
-                    lo: 0.0,
-                    hi: f64::NAN,
-                },
-                Iv::Finite {
-                    lo: f64::NEG_INFINITY,
-                    hi: 1.0,
-                },
-                Iv::Finite {
-                    lo: 0.0,
-                    hi: f64::INFINITY,
-                },
-            ] {
-                assert!(zero.add_interval(invalid).is_uncertified());
-                assert!(invalid.add_interval(zero).is_uncertified());
-                assert!(zero.sub_interval(invalid).is_uncertified());
-                assert!(invalid.sub_interval(zero).is_uncertified());
-            }
-        }
-        assert_eq!(
-            Iv::point(1.0).add_interval(Iv::point(2.0)),
-            Iv::raw(3.0_f64.next_down(), 3.0_f64.next_up())
-        );
-        assert_eq!(
-            Iv::point(1.0).sub_interval(Iv::point(1.0)),
-            Iv::raw(-f64::from_bits(1), f64::from_bits(1))
-        );
-    }
-
-    #[test]
-    fn frozen_option_helpers_cover_defaults_signed_zeros_and_subnormal_prices() {
-        for (class, bucket, expected) in [
-            (SaCcrAssetClassV15::InterestRate, 0, 0.5),
-            (SaCcrAssetClassV15::ForeignExchange, 0, 0.15),
-            (SaCcrAssetClassV15::CreditSingleName, 0, 1.0),
-            (SaCcrAssetClassV15::CreditIndex, 0, 0.8),
-            (SaCcrAssetClassV15::EquitySingleName, 0, 1.2),
-            (SaCcrAssetClassV15::EquityIndex, 0, 0.75),
-            (SaCcrAssetClassV15::Commodity, 1, 1.5),
-            (SaCcrAssetClassV15::Commodity, 0, 0.7),
-        ] {
-            assert_eq!(
-                resolved_supervisory_vol_v15(class, bucket, None),
-                Some(expected)
-            );
-            assert_eq!(
-                resolved_supervisory_vol_v15(class, bucket, Some(0.0)),
-                Some(0.0)
-            );
-            assert_eq!(
-                resolved_supervisory_vol_v15(class, bucket, Some(f64::NAN)),
-                None
-            );
-        }
-        for call in [false, true] {
-            for bought in [false, true] {
-                for forward in [0.5, 1.0, 2.0] {
-                    let (value, kink) = zero_vol_option_delta_v15(forward, 1.0, call, bought);
-                    let p = if forward == 1.0 {
-                        0.5
-                    } else if (forward > 1.0) == call {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    let expected = p * if call { 1.0 } else { -1.0 };
-                    let expected: f64 = if bought { expected } else { -expected };
-                    assert_eq!(value.to_bits(), expected.to_bits());
-                    assert_eq!(kink, forward == 1.0);
-                }
-            }
-        }
-        assert!(decode_option_kind_v15(3).is_none());
-        for (f, k) in [(1e-310, 2e-310), (1e-302, 2e-302), (1e-300, 1e300)] {
-            let delta = scalar_option_delta(
-                1 << SaCcrOptionKindV15::BoughtCall as u8,
-                1.0,
-                0.2,
-                1.0,
-                f,
-                k,
-            );
-            assert!(delta.is_finite() && (0.0..=1.0).contains(&delta));
-            if k < 1.0 {
-                assert!((delta - 0.000381698798582).abs() < 1e-12);
-            }
-        }
-    }
-
-    #[test]
-    fn frozen_drc_helper_covers_overflow_and_cancellation_without_false_zero() {
-        assert_eq!(weighted_proxy_drc_v15(1.0, 1e100), Some(1e-100));
-        assert_eq!(weighted_proxy_drc_v15(1.0, 1.0), Some(0.5));
-        assert_eq!(
-            weighted_proxy_drc_v15(f64::from_bits(1), 0.0),
-            Some(f64::from_bits(1))
-        );
-        let value = weighted_proxy_drc_v15(1e307, 1.7e308).unwrap();
-        assert!((value / 1e307 - 1.0 / 18.0).abs() < 1e-16);
-        assert!(weighted_proxy_drc_v15(-1.0, 1.0).is_none());
-    }
-
-    fn capital_spec(counterparties: usize, obligors: usize) -> SaCcrCapitalV15Spec<f64> {
-        SaCcrCapitalV15Spec {
-            profile: RegulatoryProfileV15::BaselIII2023,
-            capital_ratio_requirement: 0.08,
-            kva_hurdle_rate: 0.05,
-            kva_horizon_years: 1.0,
-            kva_discount_factor: 1.0,
-            netting_sets: (0..counterparties)
-                .map(|cp| SaCcrNettingSetSpecV15 {
-                    netting_set_id: format!("csa-{cp}"),
-                    counterparty_id: format!("cp-{cp}"),
-                    cva_bucket_risk_weight: 0.02,
-                    counterparty_rw_ccr: 0.65,
-                    effective_maturity_years: 1.0,
-                    margin: None,
-                    trades: (0..counterparties)
-                        .map(|rf| SaCcrTradeV15 {
-                            trade_id: format!("trade-{cp}-{rf}"),
-                            netting_set_id: format!("csa-{cp}"),
-                            asset_class: SaCcrAssetClassV15::CreditSingleName,
-                            hedging_set: "credit".into(),
-                            risk_factor_id: format!("rf-{rf}"),
-                            credit_or_equity_rating_bucket: 0,
-                            adjusted_notional_reporting: 1_000_000.0 + 10_000.0 * rf as f64,
-                            supervisory_delta_sign: if rf % 2 == 0 { 1.0 } else { -1.0 },
-                            option_kind: SaCcrOptionKindV15::Linear,
-                            option_underlying_price: 1.0,
-                            option_strike: 1.0,
-                            option_volatility_override: None,
-                            start_years: 0.0,
-                            end_years: 1.0,
-                            mtm_reporting: 20_000.0,
-                        })
-                        .collect(),
-                })
-                .collect(),
-            frtb_positions: (0..2 * obligors)
-                .map(|position| FrtbJumpToDefaultPositionV15 {
-                    position_id: format!("position-{position}"),
-                    obligor_id: format!("obligor-{}", position / 2),
-                    bucket_risk_weight: 0.35,
-                    lgd: 0.6,
-                    notional_or_face: 1_500_000.0,
-                    market_value: 75_000.0,
-                    is_long_credit_exposure: position % 2 == 0,
-                    rrao_notional: 100_000.0,
-                    rrao_exotic_weight: 0.001,
-                })
-                .collect(),
-            caps: SaCcrCapitalCapsV15 {
-                max_total_ead: None,
-                max_total_rwa: None,
-                max_leverage_exposure: None,
-            },
-        }
-    }
-
-    #[test]
-    fn exponential_underflow_uses_enforced_range_and_preserves_exact_winner() {
-        use ql_xva::sa_ccr_capital_v15::SaCcrMarginAgreementV15;
-        type Iv = CapitalCertifiedIntervalV15;
-        let count = 8;
-        let specs = (0..count)
-            .map(|rank| {
-                let mut spec = capital_spec(1, 0);
-                let set = &mut spec.netting_sets[0];
-                set.margin = Some(SaCcrMarginAgreementV15 {
-                    margined: true,
-                    collateral_held_reporting: 10_000_000.0,
-                    threshold_reporting: 0.0,
-                    mta_reporting: 0.0,
-                    nica_reporting: 0.0,
-                    mpor_business_days: 10,
-                });
-                set.trades[0].adjusted_notional_reporting -= 50_000.0 * rank as f64;
-                let checked = try_evaluate_sa_ccr_capital_v15(&spec).unwrap();
-                let set = &checked.netting_sets[0];
-                assert!(
-                    (set.net_mtm_v - set.net_collateral_c)
-                        / (2.0 * spec.profile.pfe_gamma() * set.addon_aggregate)
-                        < -800.0
-                );
-                assert_eq!(set.multiplier.to_bits(), spec.profile.pfe_floor().to_bits());
-                let v = Iv::point(set.net_mtm_v);
-                let c = Iv::point(set.net_collateral_c);
-                let addon = Iv::point(set.addon_aggregate);
-                assert!(
-                    pfe_multiplier_interval_v15(spec.profile, v, c, addon).contains(set.multiplier)
-                );
-                assert!(sa_ccr_pfe_interval_v15(spec.profile, v, c, addon).contains(set.pfe));
-                spec
-            })
-            .collect();
-        let decisions = (0..count)
-            .map(|rank| CapitalMarginDecisionV15 {
-                mixed_radix_rank: rank,
-                ..CapitalMarginDecisionV15::default()
-            })
-            .collect();
-        let problem = CapitalMarginBnbSpecV15::new(specs, decisions, count);
-        let prepared = prepare_capital_margin_grid_v15(&problem).unwrap();
-        assert_eq!(prepared.compiled_grid_count(), 1);
-        assert!(prepared.subrange_bounds(0, count).objective.is_certified());
-        let exhaustive = solve_capital_margin_exhaustive_prepared_v15(&problem, &prepared).unwrap();
-        let bnb = solve_capital_margin_bnb_prepared_v15(&problem, &prepared).unwrap();
-        exhaustive.validate_against(&bnb).unwrap();
-        assert!(exhaustive.financial_bits_equal(&bnb));
-        assert_eq!((exhaustive.parity_diff, bnb.parity_diff), (0.0, 0.0));
-        assert_eq!(bnb.status, CapitalMarginSearchStatusV15::GlobalGridOptimum);
-        assert_eq!(bnb.winning_rank, Some(count - 1));
-        assert_eq!(bnb.uncertified_nodes, 0);
-        assert_eq!(bnb.priced_leaves + bnb.pruned_points, count);
-    }
-
-    #[test]
-    fn source_binding_is_exact_for_every_field_word_and_utf8_byte() {
-        use ql_xva::sa_ccr_capital_v15::SaCcrMarginAgreementV15;
-        for len in 0..80 {
-            let original: Vec<_> = (0..len).map(|i| i as u8).collect();
-            let matches = |bytes: &[u8]| {
-                SourceBindingReaderV15 {
-                    words: &[],
-                    bytes: &original,
-                }
-                .bytes(bytes)
-            };
-            assert!(matches(&original));
-            for offset in 0..len {
-                let mut changed = original.clone();
-                changed[offset] ^= 1;
-                assert!(!matches(&changed));
-            }
-        }
-        let mut capital = capital_spec(1, 1);
-        capital.netting_sets[0].margin = Some(SaCcrMarginAgreementV15 {
-            margined: true,
-            collateral_held_reporting: 100.0,
-            threshold_reporting: 2.0,
-            mta_reporting: 1.0,
-            nica_reporting: -0.0,
-            mpor_business_days: 10,
-        });
-        capital.netting_sets[0].trades[0].option_strike = f64::from_bits(0x7ff8_0000_0000_1234);
-        capital.netting_sets[0].trades[0].option_volatility_override = Some(-0.0);
-        capital.caps = SaCcrCapitalCapsV15 {
-            max_total_ead: Some(1e12),
-            max_total_rwa: Some(1e12),
-            max_leverage_exposure: Some(1e12),
-        };
-        let decision = CapitalMarginDecisionV15 {
-            csa_id: "abcdefgh-人民币-\0-tail".into(),
-            compression_lots: vec![0, 1, u32::MAX],
-            novation_lots: vec![2, 3],
-            objective_total: -0.0,
-            ..CapitalMarginDecisionV15::default()
-        };
-        let problem = CapitalMarginBnbSpecV15::new(vec![capital; 2], vec![decision; 2], 1);
-        let prepared = prepare_capital_margin_grid_v15(&problem).unwrap();
-        assert!(prepared.check_binding(&problem.clone()).is_ok());
-        // Every tape slot is read, including word/tail bytes, embedded NULs and UTF-8.
-        for index in 0..prepared.source.words.len() {
-            let mut tape = prepared.source.clone();
-            tape.words[index] ^= 1;
-            assert!(!tape.matches(&problem), "word {index}");
-        }
-        for index in 0..prepared.source.bytes.len() {
-            let mut tape = prepared.source.clone();
-            tape.bytes[index] ^= 1;
-            assert!(!tape.matches(&problem), "byte {index}");
-        }
-        macro_rules! changed {
-            ($edit:expr) => {{
-                let mut changed = problem.clone();
-                let edit: fn(&mut CapitalMarginBnbSpecV15) = $edit;
-                edit(&mut changed);
-                assert!(
-                    prepared.check_binding(&changed).is_err(),
-                    "{}",
-                    stringify!($edit)
-                );
-            }};
-        }
-        macro_rules! flipped {
-            ($($field:tt)+) => {
-                changed!(|p| { let value = &mut p.$($field)+; *value = f64::from_bits(value.to_bits() ^ 1); });
-            };
-        }
-        changed!(|p| p.max_evaluations += 1);
-        changed!(|p| {
-            p.decisions.pop();
-        });
-        changed!(|p| {
-            p.capital_specs.pop();
-        });
-        changed!(|p| p.decisions[0].csa_id.replace_range(..1, "z"));
-        changed!(|p| p.decisions[0].csa_id.push('x'));
-        changed!(|p| p.decisions[0].compression_lots[2] ^= 1);
-        changed!(|p| p.decisions[0].compression_lots.push(0));
-        changed!(|p| p.decisions[0].novation_lots[1] ^= 1);
-        changed!(|p| p.decisions[0].novation_lots.clear());
-        changed!(|p| p.decisions[0].fx_hedge_index += 1);
-        changed!(|p| p.decisions[0].forward_hedge_index += 1);
-        changed!(|p| p.decisions[0].basis_hedge_index += 1);
-        changed!(|p| p.decisions[0].cds_hedge_index += 1);
-        changed!(|p| p.decisions[0].irs_hedge_index += 1);
-        changed!(|p| p.decisions[0].option_hedge_index += 1);
-        changed!(|p| p.decisions[0].mixed_radix_rank += 1);
-        changed!(|p| p.decisions[0].objective_total = 0.0);
-        flipped!(decisions[1].objective_total);
-        changed!(|p| p.capital_specs[0].profile = RegulatoryProfileV15::NfraOrder4_2023);
-        flipped!(capital_specs[0].capital_ratio_requirement);
-        flipped!(capital_specs[0].kva_hurdle_rate);
-        flipped!(capital_specs[0].kva_horizon_years);
-        flipped!(capital_specs[0].kva_discount_factor);
-        changed!(|p| p.capital_specs[0].caps.max_total_ead = None);
-        changed!(|p| p.capital_specs[0].caps.max_total_ead = Some(1e12 + 1.0));
-        changed!(|p| p.capital_specs[0].caps.max_total_rwa = Some(1e12 + 1.0));
-        changed!(|p| p.capital_specs[0].caps.max_leverage_exposure = Some(1e12 + 1.0));
-        changed!(|p| p.capital_specs[0].netting_sets.clear());
-        changed!(|p| p.capital_specs[0].frtb_positions.clear());
-        changed!(|p| p.capital_specs[0].netting_sets[0].netting_set_id.push('x'));
-        changed!(|p| p.capital_specs[0].netting_sets[0].counterparty_id.push('x'));
-        flipped!(capital_specs[0].netting_sets[0].counterparty_rw_ccr);
-        flipped!(capital_specs[0].netting_sets[0].cva_bucket_risk_weight);
-        flipped!(capital_specs[0].netting_sets[0].effective_maturity_years);
-        changed!(|p| p.capital_specs[0].netting_sets[0].margin = None);
-        changed!(|p| p.capital_specs[0].netting_sets[0]
-            .margin
-            .as_mut()
-            .unwrap()
-            .margined = false);
-        changed!(|p| p.capital_specs[0].netting_sets[0]
-            .margin
-            .as_mut()
-            .unwrap()
-            .mpor_business_days += 1);
-        flipped!(
-            capital_specs[0].netting_sets[0]
-                .margin
-                .as_mut()
-                .unwrap()
-                .collateral_held_reporting
-        );
-        flipped!(
-            capital_specs[0].netting_sets[0]
-                .margin
-                .as_mut()
-                .unwrap()
-                .threshold_reporting
-        );
-        flipped!(
-            capital_specs[0].netting_sets[0]
-                .margin
-                .as_mut()
-                .unwrap()
-                .mta_reporting
-        );
-        changed!(|p| p.capital_specs[0].netting_sets[0]
-            .margin
-            .as_mut()
-            .unwrap()
-            .nica_reporting = 0.0);
-        changed!(|p| p.capital_specs[0].netting_sets[0].trades.clear());
-        changed!(|p| p.capital_specs[0].netting_sets[0].trades[0]
-            .trade_id
-            .push('x'));
-        changed!(|p| p.capital_specs[0].netting_sets[0].trades[0]
-            .netting_set_id
-            .push('x'));
-        changed!(|p| p.capital_specs[0].netting_sets[0].trades[0]
-            .hedging_set
-            .push('x'));
-        changed!(|p| p.capital_specs[0].netting_sets[0].trades[0]
-            .risk_factor_id
-            .push('x'));
-        changed!(
-            |p| p.capital_specs[0].netting_sets[0].trades[0].asset_class =
-                SaCcrAssetClassV15::Commodity
-        );
-        changed!(
-            |p| p.capital_specs[0].netting_sets[0].trades[0].credit_or_equity_rating_bucket += 1
-        );
-        changed!(
-            |p| p.capital_specs[0].netting_sets[0].trades[0].option_kind =
-                SaCcrOptionKindV15::BoughtPut
-        );
-        changed!(
-            |p| p.capital_specs[0].netting_sets[0].trades[0].option_volatility_override = None
-        );
-        changed!(
-            |p| p.capital_specs[0].netting_sets[0].trades[0].option_volatility_override = Some(0.0)
-        );
-        flipped!(capital_specs[0].netting_sets[0].trades[0].adjusted_notional_reporting);
-        flipped!(capital_specs[0].netting_sets[0].trades[0].supervisory_delta_sign);
-        flipped!(capital_specs[0].netting_sets[0].trades[0].option_underlying_price);
-        flipped!(capital_specs[0].netting_sets[0].trades[0].option_strike);
-        flipped!(capital_specs[0].netting_sets[0].trades[0].start_years);
-        flipped!(capital_specs[0].netting_sets[0].trades[0].end_years);
-        flipped!(capital_specs[0].netting_sets[0].trades[0].mtm_reporting);
-        changed!(|p| p.capital_specs[0].frtb_positions[0].position_id.push('x'));
-        changed!(|p| p.capital_specs[0].frtb_positions[0].obligor_id.push('x'));
-        changed!(|p| p.capital_specs[0].frtb_positions[0].is_long_credit_exposure = false);
-        flipped!(capital_specs[0].frtb_positions[0].bucket_risk_weight);
-        flipped!(capital_specs[0].frtb_positions[0].lgd);
-        flipped!(capital_specs[0].frtb_positions[0].notional_or_face);
-        flipped!(capital_specs[0].frtb_positions[0].market_value);
-        flipped!(capital_specs[0].frtb_positions[0].rrao_notional);
-        flipped!(capital_specs[0].frtb_positions[0].rrao_exotic_weight);
-        flipped!(capital_specs[1].frtb_positions[1].rrao_exotic_weight);
-    }
-
-    fn assert_fast_checked_parity(
-        grid: &CompiledCapitalGridV15,
-        rank: usize,
-        spec: &SaCcrCapitalV15Spec<f64>,
-    ) {
-        let checked = try_evaluate_sa_ccr_capital_v15(spec).unwrap();
-        let report = grid.evaluate(rank).unwrap();
-        let (capital, feasible) = grid.evaluate_candidate_fast(rank).unwrap();
-        assert_eq!(capital.to_bits(), checked.required_capital.to_bits());
-        assert_eq!(capital.to_bits(), report.required_capital.to_bits());
-        assert_eq!(feasible, checked.cap_status.is_feasible());
-        assert_eq!(report.cap_status, checked.cap_status);
-        assert_eq!(report.non_differentiable, checked.non_differentiable);
-        let totals = |r: &SaCcrCapitalV15Report<f64>| {
-            [
-                r.total_rc,
-                r.total_pfe,
-                r.total_ead,
-                r.ccr_rwa,
-                r.ba_cva_capital,
-                r.cva_rwa,
-                r.frtb_drc_capital,
-                r.frtb_rrao_capital,
-                r.market_rwa,
-                r.total_rwa,
-                r.leverage_exposure,
-                r.required_capital,
-                r.kva_charge,
-            ]
-            .map(f64::to_bits)
-        };
-        assert_eq!(totals(&report), totals(&checked));
-        for (a, b) in report.netting_sets.iter().zip(&checked.netting_sets) {
-            assert_eq!(a.netting_set_id, b.netting_set_id);
-            assert_eq!(a.non_differentiable, b.non_differentiable);
-            assert!(equal_bits(&set_financials(a), &set_financials(b)));
-        }
-    }
-
-    #[test]
-    fn raw_columns_and_stack_heap_evaluations_preserve_checked_bits() {
-        use ql_xva::sa_ccr_capital_v15::SaCcrMarginAgreementV15;
-        let kinds = [
-            SaCcrOptionKindV15::Linear,
-            SaCcrOptionKindV15::BoughtCall,
-            SaCcrOptionKindV15::SoldCall,
-            SaCcrOptionKindV15::BoughtPut,
-            SaCcrOptionKindV15::SoldPut,
-        ];
-        let classes = [
-            SaCcrAssetClassV15::InterestRate,
-            SaCcrAssetClassV15::ForeignExchange,
-            SaCcrAssetClassV15::CreditSingleName,
-            SaCcrAssetClassV15::CreditIndex,
-            SaCcrAssetClassV15::EquitySingleName,
-            SaCcrAssetClassV15::EquityIndex,
-            SaCcrAssetClassV15::Commodity,
-        ];
-        for profile in [
-            RegulatoryProfileV15::BaselIII2023,
-            RegulatoryProfileV15::NfraOrder4_2023,
-        ] {
-            for (counterparties, obligors) in [(0, 1), (1, 0), (4, 4), (8, 8), (9, 9)] {
-                for margin_mode in 0..3 {
-                    let specs: Vec<_> = (0..5)
-                        .map(|rank| {
-                            let mut spec = capital_spec(counterparties, obligors);
-                            spec.profile = profile;
-                            for set in &mut spec.netting_sets {
-                                if rank == 0 {
-                                    set.counterparty_rw_ccr = -0.0;
-                                    set.cva_bucket_risk_weight = -0.0;
-                                }
-                                set.effective_maturity_years =
-                                    [0.0, 1e-4, 1e-4_f64.next_up(), 1.0, 5.0][rank];
-                                if margin_mode > 0 {
-                                    set.margin = Some(SaCcrMarginAgreementV15 {
-                                        margined: margin_mode == 2,
-                                        collateral_held_reporting: 150_000.0 * rank as f64,
-                                        threshold_reporting: 100.0,
-                                        mta_reporting: 50.0,
-                                        nica_reporting: 25.0,
-                                        mpor_business_days: 10 + rank,
-                                    });
-                                }
-                                for (slot, trade) in set.trades.iter_mut().enumerate() {
-                                    trade.asset_class = classes[slot % classes.len()];
-                                    trade.option_kind = kinds[(slot + rank) % kinds.len()];
-                                    trade.option_volatility_override =
-                                        [None, Some(0.0), Some(1e-15), Some(0.2), Some(4.0)][rank];
-                                    trade.start_years = 0.1 * rank as f64;
-                                    trade.end_years = [0.5, 1.0, 5.0, 6.0, 12.0][(slot + rank) % 5];
-                                    trade.option_underlying_price = 0.5 + 0.3 * rank as f64;
-                                    trade.option_strike = 0.8 + 0.02 * slot as f64;
-                                    trade.adjusted_notional_reporting += rank as f64 * 100_000.0;
-                                    trade.mtm_reporting *= rank as f64 - 2.0;
-                                }
-                            }
-                            for (slot, position) in spec.frtb_positions.iter_mut().enumerate() {
-                                position.market_value = if rank < 2 {
-                                    -position.notional_or_face * position.lgd - rank as f64
-                                } else {
-                                    1000.0 * rank as f64
-                                };
-                                position.rrao_exotic_weight =
-                                    if slot % 2 == 0 { 0.0 } else { 0.001 };
-                            }
-                            let checked = try_evaluate_sa_ccr_capital_v15(&spec).unwrap();
-                            spec.caps.max_total_ead = Some(checked.total_ead);
-                            spec.caps.max_total_rwa = Some(if rank % 2 == 0 {
-                                checked.total_rwa
-                            } else {
-                                checked.total_rwa.next_down().max(0.0)
-                            });
-                            spec.caps.max_leverage_exposure = Some(checked.leverage_exposure);
-                            spec
-                        })
-                        .collect();
-                    let grid = CompiledCapitalGridV15::compile(&specs).unwrap();
-                    for (rank, spec) in specs.iter().enumerate() {
-                        assert_fast_checked_parity(&grid, rank, spec);
-                        for (topology, set) in grid.netting_sets.iter().zip(&spec.netting_sets) {
-                            for (topology, trade) in topology.trades.iter().zip(&set.trades) {
-                                assert_eq!(
-                                    grid.values::<1>(topology.input_offset, rank)[0].to_bits(),
-                                    trade.adjusted_notional_reporting.to_bits()
-                                );
-                            }
-                        }
-                    }
-                    let bounds = grid.box_bounds_range(0, specs.len(), true).unwrap();
-                    for spec in &specs {
-                        let checked = try_evaluate_sa_ccr_capital_v15(spec).unwrap();
-                        assert!(
-                            bounds.required_capital.contains(checked.required_capital),
-                            "{bounds:?}, {checked:?}"
-                        );
-                        for (bound, set) in bounds.per_csa_capital.iter().zip(&checked.netting_sets)
-                        {
-                            assert!(bound.contains(set.ccr_rwa * spec.capital_ratio_requirement));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn frtb_enclosures_preserve_extreme_scales_and_cancellation() {
-        for (long, short) in [
-            (f64::from_bits(1), 0.0),
-            (1e-180, 0.0),
-            (1.0, 1e100),
-            (1e160, 0.0),
-        ] {
-            let mut spec = capital_spec(0, 1);
-            for (position, notional) in spec.frtb_positions.iter_mut().zip([long, short]) {
-                position.notional_or_face = notional;
-                position.market_value = 0.0;
-                position.lgd = 1.0;
-                position.bucket_risk_weight = 1.0;
-                position.rrao_notional = 0.0;
-            }
-            let grid = CompiledCapitalGridV15::compile(std::slice::from_ref(&spec)).unwrap();
-            let checked = grid.evaluate(0).unwrap();
-            assert_eq!(
-                checked.frtb_drc_capital.to_bits(),
-                weighted_proxy_drc_v15(long, short).unwrap().to_bits()
-            );
-            let Some(bounds) = grid.box_bounds_range(0, 1, false) else {
-                continue;
-            };
-            assert!(
-                bounds.required_capital.contains(checked.required_capital),
-                "{bounds:?}, {checked:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn option_enclosures_cover_convex_stationary_points_and_saturation() {
-        type Iv = CapitalCertifiedIntervalV15;
-        let kinds = [
-            SaCcrOptionKindV15::Linear,
-            SaCcrOptionKindV15::BoughtCall,
-            SaCcrOptionKindV15::SoldCall,
-            SaCcrOptionKindV15::BoughtPut,
-            SaCcrOptionKindV15::SoldPut,
-        ];
-        let specs: Vec<_> = (0..50)
-            .map(|rank| {
-                let mut spec = capital_spec(1, 0);
-                let trade = &mut spec.netting_sets[0].trades[0];
-                trade.option_kind = kinds[rank % 5];
-                if trade.option_kind == SaCcrOptionKindV15::Linear {
-                    trade.option_strike = if rank % 2 == 0 {
-                        f64::NAN
-                    } else {
-                        f64::INFINITY
-                    };
-                }
-                trade.option_volatility_override = Some(
-                    [
-                        0.0,
-                        1e-14_f64.next_down(),
-                        1e-14,
-                        1e-14_f64.next_up(),
-                        0.01,
-                        0.2,
-                        1.0,
-                        2.0,
-                        4.0,
-                        8.0,
-                    ][rank / 5],
-                );
-                trade.option_underlying_price = [0.01, 0.8, 1.0, 2.0, 10.0][rank % 5];
-                trade.supervisory_delta_sign = if rank % 2 == 0 { -1.0 } else { 1.0 };
-                spec
-            })
-            .collect();
-        let grid = CompiledCapitalGridV15::compile(&specs).unwrap();
-        let trade = &grid.netting_sets[0].trades[0];
-        for start in 0..specs.len() {
-            for end in start + 1..=specs.len() {
-                let interval = grid.trade_delta_interval(
-                    trade,
-                    start,
-                    end,
-                    Iv::point(1.0),
-                    grid.option_kind_mask(trade, start, end),
-                );
-                for spec in &specs[start..end] {
-                    let trade = &spec.netting_sets[0].trades[0];
-                    let delta = scalar_option_delta(
-                        1 << trade.option_kind as u8,
-                        trade.supervisory_delta_sign,
-                        trade.option_volatility_override.unwrap_or(0.0),
-                        1.0,
-                        trade.option_underlying_price,
-                        trade.option_strike,
-                    );
-                    assert!(interval.contains(delta), "{interval:?}, {trade:?}, {delta}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn broadcast_and_heterogeneous_grids_keep_decision_ranges_and_exact_winners() {
-        let decisions: Vec<_> = (0..7)
-            .map(|rank| CapitalMarginDecisionV15 {
-                objective_total: 1e9 * (rank as f64 - 3.0).powi(2),
-                mixed_radix_rank: rank,
-                ..CapitalMarginDecisionV15::default()
-            })
-            .collect();
-        let capital = capital_spec(1, 1);
-        let heterogeneous: Vec<_> = (0..decisions.len())
-            .map(|rank| {
-                let mut spec = capital_spec(1 + rank % 2, 1);
-                spec.profile = if rank % 2 == 0 {
-                    RegulatoryProfileV15::BaselIII2023
-                } else {
-                    RegulatoryProfileV15::NfraOrder4_2023
-                };
-                spec
-            })
-            .collect();
-        for specs in [vec![capital], heterogeneous] {
-            for budget in [0, 1, 3, 7] {
-                let problem =
-                    CapitalMarginBnbSpecV15::new(specs.clone(), decisions.clone(), budget);
-                let prepared = prepare_capital_margin_grid_v15(&problem).unwrap();
-                if budget > 0 {
-                    assert_eq!(
-                        prepared.grids.len(),
-                        if specs.len() == 1 { 1 } else { budget }
-                    );
-                    assert!(prepared.grids.iter().all(|grid| grid.candidates == 1));
-                    for rank in 0..budget {
-                        let (grid, candidate) = prepared.grid_at(rank);
-                        let spec = &specs[if specs.len() == 1 { 0 } else { rank }];
-                        assert_fast_checked_parity(grid, candidate, spec);
-                        let bound = prepared.subrange_bounds(rank, budget);
-                        let objective = try_evaluate_sa_ccr_capital_v15(spec)
-                            .unwrap()
-                            .required_capital
-                            + decisions[rank].objective_total;
-                        assert!(bound.objective.contains(objective));
-                    }
-                }
-                let exhaustive =
-                    solve_capital_margin_exhaustive_prepared_v15(&problem, &prepared).unwrap();
-                let bnb = solve_capital_margin_bnb_prepared_v15(&problem, &prepared).unwrap();
-                exhaustive.validate_against(&bnb).unwrap();
-                assert_eq!(bnb.priced_leaves + bnb.pruned_points, budget);
-            }
-        }
-    }
-
-    #[test]
-    fn varying_option_kinds_share_one_grid_and_remain_bound_to_the_source() {
-        let kinds = [
-            SaCcrOptionKindV15::Linear,
-            SaCcrOptionKindV15::BoughtCall,
-            SaCcrOptionKindV15::BoughtPut,
-            SaCcrOptionKindV15::SoldCall,
-            SaCcrOptionKindV15::SoldPut,
-        ];
-        let specs = kinds.map(|kind| {
-            let mut capital = capital_spec(1, 1);
-            capital.netting_sets[0].trades[0].option_kind = kind;
-            capital.netting_sets[0].trades[0].option_volatility_override = Some(0.2);
-            capital
-        });
-        let mut problem = CapitalMarginBnbSpecV15::new(
-            specs.to_vec(),
-            vec![CapitalMarginDecisionV15::default(); kinds.len()],
-            kinds.len(),
-        );
-        let prepared = prepare_capital_margin_grid_v15(&problem).unwrap();
-        assert_eq!(prepared.grids.len(), 1);
-        for (index, capital) in specs.iter().enumerate() {
-            let checked = try_evaluate_sa_ccr_capital_v15(capital).unwrap();
-            let compiled = prepared.grids[0].evaluate(index).unwrap();
-            assert_eq!(
-                compiled.required_capital.to_bits(),
-                checked.required_capital.to_bits()
-            );
-            assert!(equal_bits(
-                &set_financials(&compiled.netting_sets[0]),
-                &set_financials(&checked.netting_sets[0]),
-            ));
-        }
-        let exhaustive = solve_capital_margin_exhaustive_prepared_v15(&problem, &prepared).unwrap();
-        let bnb = solve_capital_margin_bnb_prepared_v15(&problem, &prepared).unwrap();
-        exhaustive.validate_against(&bnb).unwrap();
-        problem.capital_specs[1].netting_sets[0].trades[0].option_kind =
-            SaCcrOptionKindV15::SoldCall;
-        assert!(prepared.check_binding(&problem).is_err());
-    }
-
-    #[test]
-    fn bucket_box_encloses_joint_extrema_beyond_candidate_addons() {
-        let mut first = capital_spec(1, 0);
-        let trade = first.netting_sets[0].trades[0].clone();
-        first.netting_sets[0].trades = [
-            (SaCcrAssetClassV15::InterestRate, 0.5),
-            (SaCcrAssetClassV15::InterestRate, 2.0),
-            (SaCcrAssetClassV15::InterestRate, 6.0),
-            (SaCcrAssetClassV15::ForeignExchange, 1.0),
-            (SaCcrAssetClassV15::CreditSingleName, 1.0),
-            (SaCcrAssetClassV15::CreditSingleName, 1.0),
-            (SaCcrAssetClassV15::EquityIndex, 1.0),
-            (SaCcrAssetClassV15::EquityIndex, 1.0),
-            (SaCcrAssetClassV15::Commodity, 1.0),
-            (SaCcrAssetClassV15::Commodity, 1.0),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, (asset_class, end_years))| SaCcrTradeV15 {
-            trade_id: format!("trade-{index}"),
-            risk_factor_id: format!("rf-{index}"),
-            asset_class,
-            end_years,
-            adjusted_notional_reporting: if index % 2 == 0 { 1e6 } else { 2e6 },
-            ..trade.clone()
-        })
-        .collect();
-        let mut second = first.clone();
-        let mut joint_extrema = first.clone();
-        for (second, joint) in second.netting_sets[0]
-            .trades
-            .iter_mut()
-            .zip(&mut joint_extrema.netting_sets[0].trades)
-        {
-            second.adjusted_notional_reporting = 3e6 - second.adjusted_notional_reporting;
-            joint.adjusted_notional_reporting = 2e6;
-        }
-        let specs = [first, second];
-        let grid = CompiledCapitalGridV15::compile(&specs).unwrap();
-        let bounds = grid.box_bounds_range(0, specs.len(), false).unwrap();
-        let joint = try_evaluate_sa_ccr_capital_v15(&joint_extrema).unwrap();
-        for capital in &specs {
-            let checked = try_evaluate_sa_ccr_capital_v15(capital).unwrap();
-            assert!(bounds.required_capital.contains(checked.required_capital));
-            assert!(joint.required_capital > checked.required_capital);
-        }
-        assert!(bounds.required_capital.contains(joint.required_capital));
-    }
-
-    #[test]
-    fn lazy_bounds_preserve_proofs_across_stack_and_heap_topologies() {
-        for (counterparties, obligors) in [(0, 1), (1, 0), (8, 8), (9, 9)] {
-            let capital = capital_spec(counterparties, obligors);
-            let checked = try_evaluate_sa_ccr_capital_v15(&capital).unwrap();
-            let decisions = (0..7)
-                .map(|rank| CapitalMarginDecisionV15 {
-                    objective_total: 1e9 * (rank as f64 - 2.0).powi(2),
-                    mixed_radix_rank: rank,
-                    ..CapitalMarginDecisionV15::default()
-                })
-                .collect::<Vec<_>>();
-            for budget in [0, 1, 3, 7] {
-                let problem = CapitalMarginBnbSpecV15::new(
-                    vec![capital.clone(); decisions.len()],
-                    decisions.clone(),
-                    budget,
-                );
-                let prepared = prepare_capital_margin_grid_v15(&problem).unwrap();
-                let exhaustive =
-                    solve_capital_margin_exhaustive_prepared_v15(&problem, &prepared).unwrap();
-                let bnb = solve_capital_margin_bnb_prepared_v15(&problem, &prepared).unwrap();
-                exhaustive.validate_against(&bnb).unwrap();
-                if budget == 0 {
-                    assert_eq!((bnb.priced_leaves, bnb.pruned_points), (0, 0));
-                    continue;
-                }
-                assert_eq!((bnb.priced_leaves, bnb.pruned_points), (1, budget - 1));
-                assert_eq!(
-                    bnb.required_capital.to_bits(),
-                    checked.required_capital.to_bits()
-                );
-                let bounds = prepared.box_bounds(0, budget, false).unwrap();
-                let proof = prepared.box_bounds(0, budget, true).unwrap();
-                let bits = |interval: CapitalCertifiedIntervalV15| {
-                    (
-                        interval.lo().map(f64::to_bits),
-                        interval.hi().map(f64::to_bits),
-                    )
-                };
-                assert_eq!(bits(bounds.required_capital), bits(proof.required_capital));
-                assert_eq!(bounds.cap_infeasible, proof.cap_infeasible);
-                assert_eq!(bounds.per_csa_capital.capacity(), 0);
-                assert!(bounds.required_capital.contains(checked.required_capital));
-                assert_eq!(proof.per_csa_capital.len(), counterparties);
-                for (bound, set) in proof.per_csa_capital.iter().zip(&checked.netting_sets) {
-                    assert!(bound.contains(set.ccr_rwa * capital.capital_ratio_requirement));
-                }
-            }
-        }
-    }
-}

@@ -7,7 +7,7 @@ use crate::{
     DatedSwaptionVolMatrix, OptionletModel, SabrCubeFit, SwaptionVolQuery, SwaptionVolQuote,
 };
 use nalgebra::{DMatrix, DVector};
-use ql_ad::{Dual, Real};
+use ql_ad::{Dual, Real, TapeScope};
 use ql_curves::{IndexFixings, TodayFixing, YieldTermStructure};
 use ql_instruments::IndexMarket;
 use ql_math::{LbfgsbConfig, brent_solve, levenberg_marquardt, minimize_lbfgsb};
@@ -175,7 +175,10 @@ pub struct CmsCubeBetaCalibrationResult {
 }
 
 /// Solve Hagan's ATM SABR equation for $\alpha > 0$ matching `atm_vol` at `(f, expiry)`,
-/// lifting sensitivities to `T` (`Dual`) via two analytical Newton steps.
+/// lifting sensitivities to `T` (`Dual`/`Dual2`/`TapeVar`) via exact inversion or two
+/// analytical Newton steps. Under `normal == true` with constant unseeded $\beta = 0$,
+/// admits all finite $F \in \mathbb{R}$ via the exact linear relation
+/// $\alpha = \sigma_{N,\mathrm{ATM}} / (1 + \frac{2 - 3\rho^2}{24}\nu^2 T)$.
 pub fn solve_sabr_alpha_from_atm<T: Real>(
     normal: bool,
     f: T,
@@ -185,146 +188,162 @@ pub fn solve_sabr_alpha_from_atm<T: Real>(
     nu: T,
     rho: T,
 ) -> Result<T, CmsError> {
-    if !f.all_lanes_finite()
-        || f.val() <= 0.
-        || !expiry.is_finite()
-        || expiry <= 0.
-        || !atm_vol.all_lanes_finite()
-        || atm_vol.val() <= 0.
-        || !beta.all_lanes_finite()
-        || !(0.0..=1.0).contains(&beta.val())
-        || !nu.all_lanes_finite()
-        || nu.val() < 0.
-        || !rho.all_lanes_finite()
-        || rho.val().abs() >= 1.
-    {
-        return Err(CmsError::InvalidSmile);
-    }
-
-    let fv = f.val();
-    let bv = beta.val();
-    let nv = nu.val();
-    let rv = rho.val();
-    let v_atm = atm_vol.val();
-
-    let eval_f64 = |a: f64| -> f64 {
-        if a <= 0. {
-            return -v_atm;
+    TapeScope::rollback_on_err(|| {
+        let pure_normal = normal && beta.val() == 0.0 && !beta.has_nonzero_derivative_lanes();
+        if !f.all_lanes_finite()
+            || (!pure_normal && f.val() <= 0.)
+            || !expiry.is_finite()
+            || expiry <= 0.
+            || !atm_vol.all_lanes_finite()
+            || atm_vol.val() <= 0.
+            || !beta.all_lanes_finite()
+            || !(0.0..=1.0).contains(&beta.val())
+            || !nu.all_lanes_finite()
+            || nu.val() < 0.
+            || !rho.all_lanes_finite()
+            || rho.val().abs() >= 1.
+        {
+            return Err(CmsError::InvalidSmile);
         }
-        let m = fv.powf(1. - bv);
-        let c0 = 1. + expiry * (2. - 3. * rv * rv) * nv * nv / 24.;
-        let c1 = expiry * rv * bv * nv / (4. * m);
-        if normal {
-            let scale = fv.powf(bv);
-            let c2 = -expiry * bv * (2. - bv) / (24. * m * m);
-            scale * a * (c0 + a * (c1 + c2 * a)) - v_atm
-        } else {
-            let c2 = expiry * (1. - bv) * (1. - bv) / (24. * m * m);
-            (a / m) * (c0 + a * (c1 + c2 * a)) - v_atm
-        }
-    };
 
-    let guess = if normal {
-        v_atm / fv.powf(bv)
-    } else {
-        v_atm * fv.powf(1. - bv)
-    };
-    if !guess.is_finite() || guess <= 0. {
-        return Err(CmsError::InvalidSmile);
-    }
+        if pure_normal {
+            let t_r = T::from_f64(expiry);
+            let c0 = T::one() + t_r * (T::from_f64(2.) - rho * rho * 3.) * nu * nu / 24.;
+            if !c0.all_lanes_finite() || c0.val() <= 0. {
+                return Err(CmsError::InvalidSmile);
+            }
+            let a = atm_vol / c0;
+            if !a.all_lanes_finite() || a.val() <= 0. {
+                return Err(CmsError::InvalidSmile);
+            }
+            return Ok(a);
+        }
 
-    // Bracket positive root closest to `guess`.
-    let mut lo = guess * 0.25;
-    let mut hi = guess * 2.0;
-    let mut bracketed = false;
-    for _ in 0..24 {
-        let flo = eval_f64(lo);
-        let fhi = eval_f64(hi);
-        if flo.is_finite() && fhi.is_finite() && flo <= 0. && fhi >= 0. {
-            bracketed = true;
-            break;
-        }
-        if fhi < 0. && normal {
-            // Normal CEV term has a negative cubic coefficient at huge alpha; scan inward around peak.
-            hi *= 1.3;
-        } else {
-            lo *= 0.5;
-            hi *= 2.0;
-        }
-    }
-    let a0 = if bracketed {
-        brent_solve(eval_f64, lo, hi, 1e-15, 200).map_err(|_| CmsError::InvalidSmile)?
-    } else {
-        // Fallback damped scalar Newton from `guess`.
-        let mut a = guess;
-        for _ in 0..30 {
+        let fv = f.val();
+        let bv = beta.val();
+        let nv = nu.val();
+        let rv = rho.val();
+        let v_atm = atm_vol.val();
+
+        let eval_f64 = |a: f64| -> f64 {
+            if a <= 0. {
+                return -v_atm;
+            }
             let m = fv.powf(1. - bv);
             let c0 = 1. + expiry * (2. - 3. * rv * rv) * nv * nv / 24.;
             let c1 = expiry * rv * bv * nv / (4. * m);
-            let (val, der) = if normal {
-                let s = fv.powf(bv);
+            if normal {
+                let scale = fv.powf(bv);
                 let c2 = -expiry * bv * (2. - bv) / (24. * m * m);
-                (
-                    s * a * (c0 + a * (c1 + c2 * a)) - v_atm,
-                    s * (c0 + a * (2. * c1 + 3. * c2 * a)),
-                )
+                scale * a * (c0 + a * (c1 + c2 * a)) - v_atm
             } else {
                 let c2 = expiry * (1. - bv) * (1. - bv) / (24. * m * m);
-                (
-                    (a / m) * (c0 + a * (c1 + c2 * a)) - v_atm,
-                    (c0 + a * (2. * c1 + 3. * c2 * a)) / m,
-                )
-            };
-            if !der.is_finite() || der <= 0. {
-                return Err(CmsError::InvalidSmile);
+                (a / m) * (c0 + a * (c1 + c2 * a)) - v_atm
             }
-            let next = (a - val / der).max(1e-12);
-            if (next - a).abs() <= 1e-15 * a {
-                a = next;
+        };
+
+        let guess = if normal {
+            v_atm / fv.powf(bv)
+        } else {
+            v_atm * fv.powf(1. - bv)
+        };
+        if !guess.is_finite() || guess <= 0. {
+            return Err(CmsError::InvalidSmile);
+        }
+
+        // Bracket positive root closest to `guess`.
+        let mut lo = guess * 0.25;
+        let mut hi = guess * 2.0;
+        let mut bracketed = false;
+        for _ in 0..24 {
+            let flo = eval_f64(lo);
+            let fhi = eval_f64(hi);
+            if flo.is_finite() && fhi.is_finite() && flo <= 0. && fhi >= 0. {
+                bracketed = true;
                 break;
             }
-            a = next;
+            if fhi < 0. && normal {
+                // Normal CEV term has a negative cubic coefficient at huge alpha; scan inward around peak.
+                hi *= 1.3;
+            } else {
+                lo *= 0.5;
+                hi *= 2.0;
+            }
         }
-        if eval_f64(a).abs() > 1e-10 * v_atm.max(1.) {
+        let a0 = if bracketed {
+            brent_solve(eval_f64, lo, hi, 1e-15, 200).map_err(|_| CmsError::InvalidSmile)?
+        } else {
+            // Fallback damped scalar Newton from `guess`.
+            let mut a = guess;
+            for _ in 0..30 {
+                let m = fv.powf(1. - bv);
+                let c0 = 1. + expiry * (2. - 3. * rv * rv) * nv * nv / 24.;
+                let c1 = expiry * rv * bv * nv / (4. * m);
+                let (val, der) = if normal {
+                    let s = fv.powf(bv);
+                    let c2 = -expiry * bv * (2. - bv) / (24. * m * m);
+                    (
+                        s * a * (c0 + a * (c1 + c2 * a)) - v_atm,
+                        s * (c0 + a * (2. * c1 + 3. * c2 * a)),
+                    )
+                } else {
+                    let c2 = expiry * (1. - bv) * (1. - bv) / (24. * m * m);
+                    (
+                        (a / m) * (c0 + a * (c1 + c2 * a)) - v_atm,
+                        (c0 + a * (2. * c1 + 3. * c2 * a)) / m,
+                    )
+                };
+                if !der.is_finite() || der <= 0. {
+                    return Err(CmsError::InvalidSmile);
+                }
+                let next = (a - val / der).max(1e-12);
+                if (next - a).abs() <= 1e-15 * a {
+                    a = next;
+                    break;
+                }
+                a = next;
+            }
+            if eval_f64(a).abs() > 1e-10 * v_atm.max(1.) {
+                return Err(CmsError::InvalidSmile);
+            }
+            a
+        };
+
+        if !f.has_nonzero_derivative_lanes()
+            && !atm_vol.has_nonzero_derivative_lanes()
+            && !beta.has_nonzero_derivative_lanes()
+            && !nu.has_nonzero_derivative_lanes()
+            && !rho.has_nonzero_derivative_lanes()
+        {
+            return Ok(T::from_f64(a0));
+        }
+
+        let one = T::one();
+        let t_r = T::from_f64(expiry);
+        let m = f.pow(one - beta);
+        let c0 = one + t_r * (T::from_f64(2.) - rho * rho * 3.) * nu * nu / 24.;
+        let c1 = t_r * rho * beta * nu / (m * 4.);
+        let c2 = if normal {
+            -t_r * beta * (T::from_f64(2.) - beta) / (m * m * 24.)
+        } else {
+            t_r * (one - beta) * (one - beta) / (m * m * 24.)
+        };
+        let scale = if normal { f.pow(beta) } else { one / m };
+
+        let mut a = T::from_f64(a0);
+        for _ in 0..2 {
+            let g = scale * a * (c0 + a * (c1 + c2 * a)) - atm_vol;
+            let dg = scale * (c0 + a * (c1 * 2. + c2 * a * 3.));
+            if !dg.all_lanes_finite() || dg.val() <= 0. {
+                return Err(CmsError::InvalidSmile);
+            }
+            a -= g / dg;
+        }
+        if !a.all_lanes_finite() || a.val() <= 0. {
             return Err(CmsError::InvalidSmile);
         }
-        a
-    };
-
-    if !f.has_nonzero_derivative_lanes()
-        && !atm_vol.has_nonzero_derivative_lanes()
-        && !beta.has_nonzero_derivative_lanes()
-        && !nu.has_nonzero_derivative_lanes()
-        && !rho.has_nonzero_derivative_lanes()
-    {
-        return Ok(T::from_f64(a0));
-    }
-
-    let one = T::one();
-    let t_r = T::from_f64(expiry);
-    let m = f.pow(one - beta);
-    let c0 = one + t_r * (T::from_f64(2.) - rho * rho * 3.) * nu * nu / 24.;
-    let c1 = t_r * rho * beta * nu / (m * 4.);
-    let c2 = if normal {
-        -t_r * beta * (T::from_f64(2.) - beta) / (m * m * 24.)
-    } else {
-        t_r * (one - beta) * (one - beta) / (m * m * 24.)
-    };
-    let scale = if normal { f.pow(beta) } else { one / m };
-
-    let mut a = T::from_f64(a0);
-    for _ in 0..2 {
-        let g = scale * a * (c0 + a * (c1 + c2 * a)) - atm_vol;
-        let dg = scale * (c0 + a * (c1 * 2. + c2 * a * 3.));
-        if !dg.all_lanes_finite() || dg.val() <= 0. {
-            return Err(CmsError::InvalidSmile);
-        }
-        a -= g / dg;
-    }
-    if !a.all_lanes_finite() || a.val() <= 0. {
-        return Err(CmsError::InvalidSmile);
-    }
-    Ok(a)
+        Ok(a)
+    })
 }
 
 fn eval_sabr_smile_from_atm<T: Real>(
@@ -347,9 +366,13 @@ fn eval_sabr_smile_from_atm<T: Real>(
         OptionletModel::Normal => (true, 0.),
         OptionletModel::ShiftedLognormal { shift } => (false, shift),
     };
+    let pure_normal = normal && beta.val() == 0.0 && !beta.has_nonzero_derivative_lanes();
     let f = q.forward + shift;
     let k = q.strike + shift;
-    if !f.all_lanes_finite() || f.val() <= 0. || !k.all_lanes_finite() || k.val() <= 0. {
+    if !f.all_lanes_finite()
+        || !k.all_lanes_finite()
+        || (!pure_normal && (f.val() <= 0. || k.val() <= 0.))
+    {
         return Err(CmsError::InvalidSmile);
     }
     let alpha =

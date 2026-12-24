@@ -341,6 +341,42 @@ fn an_old_survivor_and_stiff_or_tiny_claims_do_not_lose_remaining_value() {
     .unwrap();
     assert_eq!(small.promised_pv, 0.);
     close(small.dirty_per_100, 100. * (-100f64).exp(), 2e-55);
+
+    // TapeScope rollback on error in price_conditional_affine_frp_bond.
+    let guard = ql_ad::TapeScope::guard_with_capacity(8_192);
+    let rec_tv = ql_ad::TapeScope::with_active(|t| t.input(0.4));
+    let rate_tv = ql_ad::TapeScope::with_active(|t| t.input(0.02));
+    let disc_tv = IsdaDiscount::Flat(FlatForwardCurve::new(date(1), rate_tv));
+    let cutoff_tv = DatedAffineSurvival::from_shift(
+        date(0),
+        DayCounter::Act365Fixed,
+        CirIntensity {
+            x0: ql_ad::TapeVar::from_f64(0.0),
+            kappa: ql_ad::TapeVar::from_f64(0.0),
+            theta: ql_ad::TapeVar::from_f64(0.0),
+            sigma: ql_ad::TapeVar::from_f64(0.0),
+        },
+        vec![
+            (date(0), ql_ad::TapeVar::from_f64(0.05)),
+            (date(3), ql_ad::TapeVar::from_f64(0.05)),
+        ],
+        AffineTail::Reject,
+    )
+    .unwrap();
+    let before = ql_ad::TapeScope::with_active(|t| t.len());
+    assert!(
+        price(
+            &zero(100., date(4)),
+            date(1),
+            Alive,
+            &disc_tv,
+            &cutoff_tv,
+            rec_tv
+        )
+        .is_err()
+    );
+    assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
 }
 
 #[test]

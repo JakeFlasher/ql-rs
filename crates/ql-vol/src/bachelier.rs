@@ -180,7 +180,7 @@ pub fn bachelier_greeks<T: Real>(
 ) -> (T, T, T, T, T, T, T, T) {
     if expiry.val() <= 0.0 || vol.val() <= 0.0 {
         let price = bachelier_price(forward, strike, vol, expiry, discount, is_call);
-        let atm_kink = expiry.val() > 0.0 && forward.val() == strike.val();
+        let atm_kink = expiry.val() > 0.0 && vol.val() == 0.0 && forward.val() == strike.val();
         let vega = if atm_kink {
             discount * expiry.sqrt() * FRAC_1_SQRT_2PI
         } else {

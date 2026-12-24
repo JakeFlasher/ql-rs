@@ -1350,3 +1350,73 @@ fn aaa_overflow_svd_guard_wide_clustered_weight_scaling_and_mvt_1d_upper_tail() 
         Err(MvnExpmAaaError::NonFiniteInput)
     );
 }
+
+#[test]
+fn expm_overflow_returns_convergence_failed_and_rolls_back_tape() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    use ql_math::{expm_frechet1, expm_frechet2, expm_pade13, expm_real};
+
+    // 1. f64 overflow: diag(800.0, 0.0) must not return Ok(NaN).
+    let a = DMatrix::from_row_slice(2, 2, &[800.0_f64, 0.0, 0.0, 0.0]);
+    assert_eq!(expm_pade13(&a), Err(MvnExpmAaaError::ConvergenceFailed));
+    assert_eq!(expm_real(&a), Err(MvnExpmAaaError::ConvergenceFailed));
+
+    // Frechet1 and Frechet2 also fail cleanly on overflow.
+    let e = DMatrix::from_row_slice(2, 2, &[1.0_f64, 0.0, 0.0, 1.0]);
+    let f = DMatrix::from_row_slice(2, 2, &[0.0_f64, 1.0, 0.0, 0.0]);
+    assert_eq!(
+        expm_frechet1(&a, &e),
+        Err(MvnExpmAaaError::ConvergenceFailed)
+    );
+    assert_eq!(
+        expm_frechet2(&a, &e, &f),
+        Err(MvnExpmAaaError::ConvergenceFailed)
+    );
+
+    // 2. Dual<1> overflow in primal and in derivative lane.
+    let a_dual = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            Dual::<1>::variable(800.0, 0),
+            Dual::from_value(0.0),
+            Dual::from_value(0.0),
+            Dual::from_value(0.0),
+        ],
+    );
+    assert_eq!(expm_real(&a_dual), Err(MvnExpmAaaError::ConvergenceFailed));
+
+    let a_dual_deriv_ovf = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            Dual::<1> {
+                val: 100.0,
+                d: [1e300],
+            },
+            Dual::from_value(0.0),
+            Dual::from_value(0.0),
+            Dual::from_value(0.0),
+        ],
+    );
+    assert_eq!(
+        expm_real(&a_dual_deriv_ovf),
+        Err(MvnExpmAaaError::ConvergenceFailed)
+    );
+
+    // 3. TapeVar overflow rolls back the active ArenaTape to its exact pre-call length.
+    let guard = TapeScope::guard_with_capacity(512);
+    let x = TapeScope::with_active(|t| t.input(800.0));
+    let y = TapeScope::with_active(|t| t.input(0.0));
+    let len_before = TapeScope::with_active(|t| t.len());
+    let a_tv = DMatrix::from_row_slice(2, 2, &[x, TapeVar::zero(), TapeVar::zero(), y]);
+    assert_eq!(expm_real(&a_tv), Err(MvnExpmAaaError::ConvergenceFailed));
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        len_before,
+        "failed expm_real must not leak corrupted nodes onto active ArenaTape"
+    );
+    if let Some(mut t) = guard.stop() {
+        t.clear();
+    }
+}

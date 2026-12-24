@@ -1735,6 +1735,44 @@ fn build_simulation_union_grid<T: Real>(
     times
 }
 
+fn dsl_expr_has_cond_exp(expr: &DslExpr) -> bool {
+    match expr {
+        DslExpr::CondExp { .. } => true,
+        DslExpr::Const(_)
+        | DslExpr::Var(_)
+        | DslExpr::Spot(_)
+        | DslExpr::Fixing { .. }
+        | DslExpr::Hist { .. } => false,
+        DslExpr::Neg(x)
+        | DslExpr::Ln(x)
+        | DslExpr::Exp(x)
+        | DslExpr::Sqrt(x)
+        | DslExpr::Abs(x)
+        | DslExpr::Barrier { x, .. } => dsl_expr_has_cond_exp(x),
+        DslExpr::Add(a, b)
+        | DslExpr::Sub(a, b)
+        | DslExpr::Mul(a, b)
+        | DslExpr::Div(a, b)
+        | DslExpr::Min(a, b)
+        | DslExpr::Max(a, b)
+        | DslExpr::SmoothStep {
+            x: a, threshold: b, ..
+        } => dsl_expr_has_cond_exp(a) || dsl_expr_has_cond_exp(b),
+    }
+}
+
+fn dsl_cond_has_cond_exp(cond: &ql_scripting::DslCond) -> bool {
+    match cond {
+        ql_scripting::DslCond::Compare { lhs, rhs, .. } => {
+            dsl_expr_has_cond_exp(lhs) || dsl_expr_has_cond_exp(rhs)
+        }
+        ql_scripting::DslCond::Not(c) => dsl_cond_has_cond_exp(c),
+        ql_scripting::DslCond::And(a, b) | ql_scripting::DslCond::Or(a, b) => {
+            dsl_cond_has_cond_exp(a) || dsl_cond_has_cond_exp(b)
+        }
+    }
+}
+
 fn validate_dsl_event_discount_times(
     ev_time: f64,
     stmts: &[DslStmt],
@@ -1746,7 +1784,37 @@ fn validate_dsl_event_discount_times(
     };
     for st in stmts {
         match st {
-            DslStmt::Pay { discount_time, .. } | DslStmt::Autocall { discount_time, .. } => {
+            DslStmt::Pay {
+                amount,
+                discount_time,
+                ..
+            } => {
+                if dsl_expr_has_cond_exp(amount) {
+                    return Err(CamAmcCubeError::InvalidTrade(
+                        "CamAmcDslScript does not support inline CondExp expressions; use ql_scripting::eval_multi_ccy_amc_cg_aad"
+                            .to_string(),
+                    ));
+                }
+                if !discount_time.is_finite()
+                    || min_pay_time.is_some_and(|min_t| *discount_time < min_t)
+                {
+                    return Err(CamAmcCubeError::InvalidTrade(format!(
+                        "CamAmcDslScript discount_time {discount_time} must be finite and >= event time {ev_time}"
+                    )));
+                }
+            }
+            DslStmt::Autocall {
+                spot_expr,
+                redemption,
+                discount_time,
+                ..
+            } => {
+                if dsl_expr_has_cond_exp(spot_expr) || dsl_expr_has_cond_exp(redemption) {
+                    return Err(CamAmcCubeError::InvalidTrade(
+                        "CamAmcDslScript does not support inline CondExp expressions; use ql_scripting::eval_multi_ccy_amc_cg_aad"
+                            .to_string(),
+                    ));
+                }
                 if !discount_time.is_finite()
                     || min_pay_time.is_some_and(|min_t| *discount_time < min_t)
                 {
@@ -1756,14 +1824,33 @@ fn validate_dsl_event_discount_times(
                 }
             }
             DslStmt::If {
+                cond,
                 then_body,
                 else_body,
-                ..
             } => {
+                if dsl_cond_has_cond_exp(cond) {
+                    return Err(CamAmcCubeError::InvalidTrade(
+                        "CamAmcDslScript does not support inline CondExp expressions; use ql_scripting::eval_multi_ccy_amc_cg_aad"
+                            .to_string(),
+                    ));
+                }
                 validate_dsl_event_discount_times(ev_time, then_body)?;
                 validate_dsl_event_discount_times(ev_time, else_body)?;
             }
-            DslStmt::Assign { .. } => {}
+            DslStmt::Exercise { .. } => {
+                return Err(CamAmcCubeError::InvalidTrade(
+                    "CamAmcDslScript does not support inline Exercise statements; use ql_scripting::eval_multi_ccy_amc_cg_aad"
+                        .to_string(),
+                ));
+            }
+            DslStmt::Assign { expr, .. } => {
+                if dsl_expr_has_cond_exp(expr) {
+                    return Err(CamAmcCubeError::InvalidTrade(
+                        "CamAmcDslScript does not support inline CondExp expressions; use ql_scripting::eval_multi_ccy_amc_cg_aad"
+                            .to_string(),
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -3634,7 +3721,7 @@ fn strip_earlier_event_payments(stmts: &[DslStmt]) -> Vec<DslStmt> {
     for st in stmts {
         match st {
             DslStmt::Assign { .. } => out.push(st.clone()),
-            DslStmt::Pay { .. } => {}
+            DslStmt::Pay { .. } | DslStmt::Exercise { .. } => {}
             DslStmt::Autocall {
                 spot_expr,
                 barrier,
@@ -3734,6 +3821,7 @@ fn route_event_payments_to_virtual_lanes(
                     discount_time: 0.0,
                 });
             }
+            DslStmt::Exercise { .. } => {}
             DslStmt::If {
                 cond,
                 then_body,

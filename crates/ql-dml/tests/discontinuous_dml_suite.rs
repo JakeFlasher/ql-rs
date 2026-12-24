@@ -1095,3 +1095,71 @@ fn error_variants_validate_inputs_correlations_samples_singularity_and_architect
         DiscontinuousDmlError::InvalidNetworkArchitecture(_)
     ));
 }
+
+#[test]
+fn gamma_diff_evaluate_basis_jet2_validates_scaling_outputs_and_rolls_back_tape() {
+    let base = GammaDiffPolynomialRegressor {
+        input_dim: 2,
+        degree: 3,
+        basis: PolynomialBasisKind::Monomial,
+        mean: vec![0.0, 0.0],
+        scale: vec![1.0, 1.0],
+        multi_indices: vec![vec![0, 0], vec![1, 0], vec![0, 1], vec![3, 0]],
+        coefficients: vec![1.0, 2.0, 3.0, 4.0],
+    };
+
+    // 1. Mismatched mean / scale lengths and non-positive / non-finite scale.
+    let mut bad_mean_len = base.clone();
+    bad_mean_len.mean = vec![0.0];
+    assert!(matches!(
+        bad_mean_len.evaluate_basis_jet2(&[1.0, 2.0]),
+        Err(DiscontinuousDmlError::InvalidInput(_))
+    ));
+
+    let mut bad_scale_len = base.clone();
+    bad_scale_len.scale = vec![1.0];
+    assert!(matches!(
+        bad_scale_len.evaluate_basis_jet2(&[1.0, 2.0]),
+        Err(DiscontinuousDmlError::InvalidInput(_))
+    ));
+
+    for bad_s in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let mut bad_scale = base.clone();
+        bad_scale.scale[1] = bad_s;
+        assert!(matches!(
+            bad_scale.evaluate_basis_jet2(&[1.0, 2.0]),
+            Err(DiscontinuousDmlError::InvalidInput(_))
+        ));
+    }
+
+    // 2. Output overflow (u^3 overflows f64::MAX) rejected for f64, Dual, and TapeVar
+    //    with exact ArenaTape length rollback.
+    let mut tiny_scale = base.clone();
+    tiny_scale.scale = vec![1e-120, 1.0];
+    assert!(matches!(
+        tiny_scale.evaluate_basis_jet2(&[1.0, 0.5]),
+        Err(DiscontinuousDmlError::InvalidInput(_))
+    ));
+
+    let x_dual = [Dual::<2>::variable(1.0, 0), Dual::<2>::variable(0.5, 1)];
+    assert!(matches!(
+        tiny_scale.evaluate_basis_jet2(&x_dual),
+        Err(DiscontinuousDmlError::InvalidInput(_))
+    ));
+
+    let guard = TapeScope::guard_with_capacity(512);
+    let x_tv = TapeScope::with_active(|t| [t.variable(1.0), t.variable(0.5)]);
+    let snap = TapeScope::with_active(|t| t.len());
+    assert!(matches!(
+        tiny_scale.evaluate_basis_jet2(&x_tv),
+        Err(DiscontinuousDmlError::InvalidInput(_))
+    ));
+    assert_eq!(
+        TapeScope::with_active(|t| t.len()),
+        snap,
+        "failed evaluate_basis_jet2 must roll back active ArenaTape"
+    );
+    if let Some(mut t) = guard.stop() {
+        t.clear();
+    }
+}

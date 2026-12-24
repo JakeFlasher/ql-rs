@@ -11857,3 +11857,94 @@ fn w17_peclet_equality_marks_rate_lane_without_changing_primal() {
         "rate lane should be unavailable at Peclet equality"
     );
 }
+
+#[test]
+fn tree_strategies_match_risk_neutral_moments_and_converge_to_black_scholes() {
+    let rate = 0.08_f64;
+    let sigma = 0.30_f64;
+    let dt = 0.05_f64;
+    let m = (rate * dt).exp();
+    let v = (sigma * sigma * dt).exp();
+
+    // 1. Moment verification for CRR, Jarrow-Rudd, Trigeorgis, and Tian.
+    let (u_crr, d_crr, p_crr) = TfTreeStrategy::CoxRossRubinstein.step_parameters(rate, sigma, dt);
+    let (u_jr, d_jr, p_jr) = TfTreeStrategy::JarrowRudd.step_parameters(rate, sigma, dt);
+    let (u_tr, d_tr, p_tr) = TfTreeStrategy::Trigeorgis.step_parameters(rate, sigma, dt);
+    let (u_ti, d_ti, p_ti) = TfTreeStrategy::Tian.step_parameters(rate, sigma, dt);
+
+    // Trigeorgis must use true log-space dx = sqrt(sigma^2 dt + nu^2 dt^2), distinct from CRR.
+    let nu = rate - 0.5 * sigma * sigma;
+    let dx_expected = (sigma * sigma * dt + nu * nu * dt * dt).sqrt();
+    assert!((u_tr.ln() - dx_expected).abs() < 1e-14);
+    assert!((d_tr.ln() + dx_expected).abs() < 1e-14);
+    assert!((u_tr - u_crr).abs() > 1e-6);
+
+    // Jarrow-Rudd includes drift (r - 0.5 sigma^2) dt so p is ~0.5 independent of rate.
+    let expected_u_jr = (nu * dt + sigma * dt.sqrt()).exp();
+    let expected_d_jr = (nu * dt - sigma * dt.sqrt()).exp();
+    assert!((u_jr - expected_u_jr).abs() < 1e-14);
+    assert!((d_jr - expected_d_jr).abs() < 1e-14);
+    assert!((p_jr - 0.5).abs() < 1e-4);
+    let (_, _, p_jr_hi_rate) = TfTreeStrategy::JarrowRudd.step_parameters(0.15, sigma, dt);
+    assert!((p_jr - p_jr_hi_rate).abs() < 1e-14);
+
+    // Tian matches 1st, 2nd, AND 3rd risk-neutral moments exactly and has asymmetric u * d = M^2 v^2.
+    assert!((u_ti * d_ti - m * m * v * v).abs() < 1e-13);
+    assert!((p_ti * u_ti + (1.0 - p_ti) * d_ti - m).abs() < 1e-14);
+    assert!((p_ti * u_ti * u_ti + (1.0 - p_ti) * d_ti * d_ti - m * m * v).abs() < 1e-13);
+    assert!(
+        (p_ti * u_ti.powi(3) + (1.0 - p_ti) * d_ti.powi(3) - m.powi(3) * v.powi(3)).abs() < 1e-13
+    );
+    // Multi-step Tian node_spot_with_rate equals S_0 * u^j * d^(n-j), not S_0 * u^(2j-n).
+    let s_tian = TfTreeStrategy::Tian.node_spot_with_rate(100.0, rate, sigma, 4.0 * dt, 4, 2);
+    assert!((s_tian - 100.0 * u_ti.powi(2) * d_ti.powi(2)).abs() < 1e-11);
+
+    // All four strategies match 1st moment exactly and 2nd moment to O(dt^2).
+    for (u, d, p) in [
+        (u_crr, d_crr, p_crr),
+        (u_jr, d_jr, p_jr),
+        (u_tr, d_tr, p_tr),
+        (u_ti, d_ti, p_ti),
+    ] {
+        assert!((p * u + (1.0 - p) * d - m).abs() < 1e-13);
+        assert!((p * u * u + (1.0 - p) * d * d - m * m * v).abs() < 5e-4);
+    }
+
+    // 2. All four strategies converge to exact Black-Scholes in the pure European conversion limit.
+    let mut s = spec(365);
+    s.conversion.window_start = s.maturity_date;
+    let contract = resolve(s);
+    let spot = 105.0;
+    let r = 0.04;
+    let q = 0.015;
+    let vol = 0.28;
+    let mkt = market(spot, vol, r, q);
+    let bs_call = ql_vol::black_scholes_price(spot, 100.0, vol, 1.0, r, q, true);
+    let exact_bs_cb = 100.0 * (-r).exp() + bs_call;
+
+    for strategy in [
+        TfTreeStrategy::CoxRossRubinstein,
+        TfTreeStrategy::JarrowRudd,
+        TfTreeStrategy::Trigeorgis,
+        TfTreeStrategy::Tian,
+    ] {
+        let res = price_tf_lattice(
+            &contract,
+            &mkt,
+            &TfLatticeConfig {
+                strategy,
+                steps_per_year: 200,
+                max_steps: 400,
+                include_convergence: false,
+                ..Default::default()
+            },
+            &diagnostics(),
+        )
+        .unwrap();
+        assert!(
+            (res.total_price - exact_bs_cb).abs() < 0.05,
+            "{strategy:?} failed Black-Scholes convergence: got {} vs exact {exact_bs_cb}",
+            res.total_price
+        );
+    }
+}

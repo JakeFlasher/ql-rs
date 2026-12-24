@@ -162,8 +162,13 @@ fn eval_smooth_tf_lattice<T: Real>(
     let p = ((growth - d) / (u - d))
         .max_val(T::zero())
         .min_val(T::one());
+    let equity_loss = contract.spec.spec.default_terms.equity_loss.clamp(0.0, 1.0);
     let df_rf = (-rf * dt).exp();
-    let df_credit = (-(rf + hazard * (T::one() - recovery)) * dt).exp();
+    let df_surv = (-(rf + hazard) * dt).exp();
+    let df_equity = (-(rf + hazard * T::from_f64(equity_loss)) * dt).exp();
+    let default_prob = T::one() - (-hazard * dt).exp();
+    let principal_100 = contract.state.outstanding_principal.max(0.0) * face_scale;
+    let recovery_cash = df_rf * default_prob * T::from_f64(principal_100) * recovery;
     let conversion_face =
         T::from_f64(contract.state.conversion_ratio * contract.state.conversion_price * face_scale);
     let base_ratio = conversion_face / conv_price.max_val(T::from_f64(1e-12));
@@ -209,8 +214,8 @@ fn eval_smooth_tf_lattice<T: Real>(
         for index in 0..=step {
             let expected_value = p * values[index] + (T::one() - p) * values[index + 1];
             let expected_debt = p * debt[index] + (T::one() - p) * debt[index + 1];
-            let debt_cont = df_credit * expected_debt;
-            let value_cont = df_rf * (expected_value - expected_debt) + debt_cont;
+            let debt_cont = df_surv * expected_debt + recovery_cash;
+            let value_cont = df_equity * (expected_value - expected_debt) + debt_cont;
             let node = node_spot(step, index);
             let mut adjusted_value = value_cont;
             let mut adjusted_debt = debt_cont;
@@ -479,58 +484,110 @@ pub fn smooth_ad_cb_greeks(
     let borrow_value = market
         .borrow_rate(maturity * 0.5)
         .map_err(CbPricingError::Market)?;
+    let spot_value = market.effective_spot();
+    let conv_price_value = contract.state.conversion_price;
+    if ![
+        spot_value,
+        sigma_value,
+        rf_value,
+        hazard_value,
+        recovery_value,
+        borrow_value,
+        conv_price_value,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+        || spot_value <= 0.0
+        || sigma_value < 0.0
+        || conv_price_value <= 0.0
+    {
+        return Err(CbPricingError::InvalidRequest(
+            "smooth AD market inputs are outside their finite domain".into(),
+        ));
+    }
     type D = Dual<6>;
-    let spot = D::variable(market.spot, 0);
+    let spot = D::variable(spot_value, 0);
     let sigma = D::variable(sigma_value, 1);
     let rf = D::variable(rf_value, 2);
     let hazard = D::variable(hazard_value, 3);
     let recovery = D::variable(recovery_value, 4);
-    let conversion_price = D::variable(contract.state.conversion_price, 5);
+    let conversion_price = D::variable(conv_price_value, 5);
     let discount = (-rf * maturity).exp();
     let survival = (-hazard * maturity).exp();
-    let bond_cash = contract
-        .event_book
-        .events
-        .iter()
-        .filter(|event| event.date > contract.valuation_date)
-        .filter(|event| matches!(event.kind, EventKind::Coupon | EventKind::Redemption))
-        .map(|event| event.cash_amount)
-        .sum::<f64>();
+    let mut bond_leg = D::zero();
+    let mut redemption_cash = 0.0_f64;
+    for event in &contract.event_book.events {
+        if event.date > contract.valuation_date
+            && matches!(event.kind, EventKind::Coupon | EventKind::Redemption)
+        {
+            let t_event = (event.date - contract.valuation_date) as f64 / 365.0;
+            bond_leg +=
+                D::from_f64(event.cash_amount) * (-rf * t_event).exp() * (-hazard * t_event).exp();
+            if matches!(event.kind, EventKind::Redemption) {
+                redemption_cash += event.cash_amount;
+            }
+        }
+    }
     let principal = contract.state.outstanding_principal.max(0.0);
-    let bond_leg = D::from_f64(bond_cash) * discount * survival;
     let recovery_leg = D::from_f64(principal) * recovery * (D::one() - survival) * discount;
+    let straight_bond_floor = bond_leg + recovery_leg;
+
+    let mut put_floor_pv: Option<D> = None;
+    let mut max_put_cash = 0.0_f64;
+    let mut call_ceiling = f64::INFINITY;
+    for event in &contract.event_book.events {
+        if event.date <= contract.valuation_date {
+            continue;
+        }
+        match event.kind {
+            EventKind::HolderPut { price, .. } if price.is_finite() && price > 0.0 => {
+                max_put_cash = max_put_cash.max(price);
+                let t_put = ((event.date - contract.valuation_date) as f64 / 365.0).min(maturity);
+                let surv_put = (-hazard * t_put).exp();
+                let df_put = (-rf * t_put).exp();
+                let pv = D::from_f64(price) * df_put * surv_put
+                    + D::from_f64(principal) * recovery * (D::one() - surv_put) * df_put;
+                put_floor_pv = Some(match put_floor_pv {
+                    Some(prev) => smooth_max(prev, pv, smoothing_width),
+                    None => pv,
+                });
+            }
+            EventKind::IssuerCall { price, .. } if price.is_finite() && price > 0.0 => {
+                call_ceiling = call_ceiling.min(price);
+            }
+            _ => {}
+        }
+    }
+    let bond_floor = match put_floor_pv {
+        Some(put_pv) => smooth_max(straight_bond_floor, put_pv, smoothing_width),
+        None => straight_bond_floor,
+    };
+
     let expiry = D::from_f64(maturity);
     let borrow = D::from_f64(borrow_value);
-    let vol_call = black_scholes_price(spot, conversion_price, sigma, expiry, rf, borrow, true);
-    let vol_put = black_scholes_price(spot, conversion_price, sigma, expiry, rf, borrow, false);
     let ratio = D::from_f64(contract.state.conversion_ratio * contract.state.conversion_price)
         / conversion_price.max_val(D::from_f64(1e-12));
     let conversion = ratio * spot;
-    let option_raw = ratio * (vol_call + D::from_f64(0.5) * vol_put);
-    let cap = smooth_max(conversion, option_raw, smoothing_width);
-    let call_ceiling = contract
-        .spec
-        .spec
-        .issuer_calls
-        .iter()
-        .map(|call| call.price)
-        .min_by(f64::total_cmp)
-        .unwrap_or(f64::INFINITY);
-    let put_floor = contract
-        .spec
-        .spec
-        .holder_puts
-        .iter()
-        .map(|put| put.price)
-        .max_by(f64::total_cmp)
-        .unwrap_or(0.0);
-    let capped = if call_ceiling.is_finite() {
-        smooth_min(cap, D::from_f64(call_ceiling), smoothing_width)
+    let terminal_bond_cash = if redemption_cash > 0.0 {
+        redemption_cash
     } else {
-        cap
+        principal.max(contract.spec.spec.face_per_unit)
+    }
+    .max(max_put_cash)
+    .max(1e-12);
+    let effective_strike = D::from_f64(terminal_bond_cash) / ratio;
+    let equity_loss = contract.spec.spec.default_terms.equity_loss.clamp(0.0, 1.0);
+    let equity_survival = (-hazard * D::from_f64(equity_loss * maturity)).exp();
+    let call_per_share =
+        black_scholes_price(spot, effective_strike, sigma, expiry, rf, borrow, true);
+    let european_cb = bond_floor + equity_survival * (ratio * call_per_share);
+    let uncalled = smooth_max(european_cb, conversion, smoothing_width);
+    let result = if call_ceiling.is_finite() {
+        let capped = smooth_min(uncalled, D::from_f64(call_ceiling), smoothing_width);
+        smooth_max(capped, conversion, smoothing_width)
+    } else {
+        uncalled
     };
-    let floor = smooth_max(capped, D::from_f64(put_floor), smoothing_width);
-    let result = bond_leg + recovery_leg + floor;
     if !result.val.is_finite() || result.d.iter().any(|value| !value.is_finite()) {
         return Err(CbPricingError::NonFiniteResult);
     }

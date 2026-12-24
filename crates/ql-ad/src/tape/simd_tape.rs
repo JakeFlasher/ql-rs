@@ -6,8 +6,8 @@
 //! and constant-memory prefix checkpointing ([`SimdAdjointAccumulator`]).
 
 use super::arena_core::{ArenaTape, CONST_IDX, TapeVar};
-use crate::scalar::{F64x8, SimdReal, simd_erfc_exact};
-use core::simd::prelude::{SimdFloat, SimdPartialEq, SimdPartialOrd};
+use crate::scalar::{F64x8, SimdReal, simd_erf_exact, simd_erfc_exact};
+use core::simd::prelude::{SimdFloat, SimdInt, SimdOrd, SimdPartialEq, SimdPartialOrd, SimdUint};
 use core::simd::{Mask, Select, Simd};
 use std::cell::RefCell;
 use std::fmt;
@@ -609,6 +609,423 @@ fn simd_powu(mut base: F64x8, mut exp: u32) -> F64x8 {
     acc
 }
 
+#[inline(always)]
+fn simd_two_sum(a: F64x8, b: F64x8) -> (F64x8, F64x8) {
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    (s, e)
+}
+
+#[inline(always)]
+fn simd_quick_two_sum(a: F64x8, b: F64x8) -> (F64x8, F64x8) {
+    let s = a + b;
+    let e = b - (s - a);
+    (s, e)
+}
+
+#[inline(always)]
+fn simd_veltkamp_split(a: F64x8) -> (F64x8, F64x8) {
+    const SPLIT: f64 = 134_217_729.0; // 2^27 + 1
+    let c = F64x8::splat(SPLIT) * a;
+    let hi = c - (c - a);
+    let lo = a - hi;
+    (hi, lo)
+}
+
+#[inline(always)]
+fn simd_two_prod(a: F64x8, b: F64x8) -> (F64x8, F64x8) {
+    let p = a * b;
+    let (ah, al) = simd_veltkamp_split(a);
+    let (bh, bl) = simd_veltkamp_split(b);
+    let err = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    (p, err)
+}
+
+/// Pure-SIMD `(exp_m1(x), exp(x))` (`<= 2 ULP`, cancellation-free near zero).
+#[inline(always)]
+fn simd_expm1_with_exp(x: F64x8) -> (F64x8, F64x8) {
+    const C: [f64; 14] = [
+        1.0 / 2.0,
+        1.0 / 6.0,
+        1.0 / 24.0,
+        1.0 / 120.0,
+        1.0 / 720.0,
+        1.0 / 5_040.0,
+        1.0 / 40_320.0,
+        1.0 / 362_880.0,
+        1.0 / 3_628_800.0,
+        1.0 / 39_916_800.0,
+        1.0 / 479_001_600.0,
+        1.0 / 6_227_020_800.0,
+        1.0 / 87_178_291_200.0,
+        1.0 / 1_307_674_368_000.0,
+    ];
+    let e = <F64x8 as SimdReal>::exp(x);
+    let small = x.abs().simd_le(F64x8::splat(0.5));
+    let xs = small.select(x, ZERO);
+    let poly = xs + (xs * xs) * simd_horner(xs, &C);
+    let val = x.simd_eq(ZERO).select(x, small.select(poly, e - ONE));
+    (val, e)
+}
+
+/// Pure-SIMD `ln_1p(x)` (`<= 2 ULP`, cancellation-free near zero via `u = x / (2 + x)`).
+#[inline(always)]
+fn simd_ln1p(x: F64x8) -> F64x8 {
+    const C: [f64; 10] = [
+        1.0 / 3.0,
+        1.0 / 5.0,
+        1.0 / 7.0,
+        1.0 / 9.0,
+        1.0 / 11.0,
+        1.0 / 13.0,
+        1.0 / 15.0,
+        1.0 / 17.0,
+        1.0 / 19.0,
+        1.0 / 21.0,
+    ];
+    let small = x.abs().simd_le(F64x8::splat(0.25));
+    let xs = small.select(x, ZERO);
+    let u = xs / (F64x8::splat(2.0) + xs);
+    let z = u * u;
+    let poly = xs + u * (-xs + (F64x8::splat(2.0) * z) * simd_horner(z, &C));
+    let general = <F64x8 as SimdReal>::ln(ONE + x);
+    x.simd_eq(ZERO).select(x, small.select(poly, general))
+}
+
+/// Pure-SIMD double-double `exp(t_hi + t_lo)` for full-precision `pow`.
+#[inline(always)]
+fn simd_exp_dd(t_hi: F64x8, t_lo: F64x8) -> F64x8 {
+    const LOG2_E: f64 = std::f64::consts::LOG2_E;
+    const MAGIC: f64 = 6_755_399_441_055_744.0; // 3 * 2^51
+    let hi_clamped = t_hi.simd_clamp(F64x8::splat(-746.0), F64x8::splat(710.0));
+    let u = hi_clamped * F64x8::splat(LOG2_E) + F64x8::splat(MAGIC);
+    let k = u - F64x8::splat(MAGIC);
+    let r = (hi_clamped - k * F64x8::splat(0.693_147_180_369_123_8))
+        + (t_lo - k * F64x8::splat(1.908_214_929_270_587_7e-10));
+
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let p23 = F64x8::splat(0.5) + r * F64x8::splat(1.0 / 6.0);
+    let p45 = F64x8::splat(1.0 / 24.0) + r * F64x8::splat(1.0 / 120.0);
+    let p67 = F64x8::splat(1.0 / 720.0) + r * F64x8::splat(1.0 / 5_040.0);
+    let p89 = F64x8::splat(1.0 / 40_320.0) + r * F64x8::splat(1.0 / 362_880.0);
+    let p10_11 = F64x8::splat(1.0 / 3_628_800.0) + r * F64x8::splat(1.0 / 39_916_800.0);
+    let p12_13 = F64x8::splat(1.0 / 479_001_600.0) + r * F64x8::splat(1.0 / 6_227_020_800.0);
+    let p47 = p45 + r2 * p67;
+    let p8_11 = p89 + r2 * p10_11;
+    let p = ONE + (r + r2 * (p23 + r2 * (p47 + r4 * (p8_11 + r4 * p12_13))));
+
+    let k_i: Simd<i64, 8> = k.cast();
+    let k1 = k_i.simd_clamp(Simd::splat(-512), Simd::splat(512));
+    let k2 = (k_i - k1).simd_clamp(Simd::splat(-512), Simd::splat(512));
+    let k3 = k_i - k1 - k2;
+    let pow2 = |e: Simd<i64, 8>| F64x8::from_bits((e + Simd::splat(1023)).cast::<u64>() << 52);
+    let scaled = ((p * pow2(k3)) * pow2(k1)) * pow2(k2);
+    t_hi.simd_lt(F64x8::splat(-745.1332191019412)).select(
+        ZERO,
+        t_hi.simd_gt(F64x8::splat(f64::MAX.ln()))
+            .select(F64x8::splat(f64::INFINITY), scaled),
+    )
+}
+
+/// Pure-SIMD double-double `ln(x)` for positive finite `x`.
+#[inline(always)]
+fn simd_ln_dd_pos(ax: F64x8) -> (F64x8, F64x8) {
+    const LN2_HI: f64 = std::f64::consts::LN_2;
+    const LN2_LO: f64 = 2.319_046_813_846_299_6e-17;
+    const TWO_THIRDS_HI: f64 = 0.666_666_666_666_666_6;
+    const TWO_THIRDS_LO: f64 = 3.700_743_415_417_188e-17;
+    const TAIL_C: [f64; 7] = [
+        2.0 / 5.0,
+        2.0 / 7.0,
+        2.0 / 9.0,
+        2.0 / 11.0,
+        2.0 / 13.0,
+        2.0 / 15.0,
+        2.0 / 17.0,
+    ];
+    let sub = ax.simd_lt(F64x8::splat(f64::MIN_POSITIVE));
+    let ax_norm = sub.select(ax * F64x8::splat(18_014_398_509_481_984.0), ax);
+    let sub_bias = sub.select(Simd::splat(-54_i64), Simd::splat(0_i64));
+
+    let bits = ax_norm.to_bits();
+    let exp_raw = ((bits >> 52) & Simd::splat(0x7ff)).cast::<i64>() - Simd::splat(1023) + sub_bias;
+    let mant_bits =
+        (bits & Simd::splat(0x000f_ffff_ffff_ffff)) | Simd::splat(0x3ff0_0000_0000_0000);
+    let m0 = F64x8::from_bits(mant_bits);
+    let hi_m = m0.simd_ge(F64x8::splat(std::f64::consts::SQRT_2));
+    let m = hi_m.select(m0 * F64x8::splat(0.5), m0);
+    let e_i = hi_m.select(exp_raw + Simd::splat(1), exp_raw);
+    let e: F64x8 = e_i.cast();
+
+    let num = m - ONE;
+    let (den_hi, den_lo) = simd_two_sum(ONE, m);
+    let u_hi = num / den_hi;
+    let (p_hi, p_lo) = simd_two_prod(u_hi, den_hi);
+    let u_lo = (((num - p_hi) - p_lo) - u_hi * den_lo) / den_hi;
+    let (u_hi, u_lo) = simd_quick_two_sum(u_hi, u_lo);
+
+    let (z_hi, z_lo_p) = simd_two_prod(u_hi, u_hi);
+    let z_lo = z_lo_p + F64x8::splat(2.0) * u_hi * u_lo;
+    let (u3_hi, u3_lo_p) = simd_two_prod(u_hi, z_hi);
+    let u3_lo = u3_lo_p + u_hi * z_lo + u_lo * z_hi;
+    let (t3_hi, t3_lo_p) = simd_two_prod(u3_hi, F64x8::splat(TWO_THIRDS_HI));
+    let t3_lo = t3_lo_p + u3_hi * F64x8::splat(TWO_THIRDS_LO) + u3_lo * F64x8::splat(TWO_THIRDS_HI);
+
+    let rem = (u3_hi * z_hi) * simd_horner(z_hi, &TAIL_C);
+    let (lm_hi, lm_lo_a) = simd_two_sum(F64x8::splat(2.0) * u_hi, t3_hi);
+    let (lm_hi, lm_lo) =
+        simd_quick_two_sum(lm_hi, lm_lo_a + F64x8::splat(2.0) * u_lo + t3_lo + rem);
+
+    let (el_hi, el_lo_p) = simd_two_prod(e, F64x8::splat(LN2_HI));
+    let el_lo = el_lo_p + e * F64x8::splat(LN2_LO);
+    let (s_hi, s_lo_a) = simd_two_sum(el_hi, lm_hi);
+    simd_quick_two_sum(s_hi, s_lo_a + el_lo + lm_lo)
+}
+
+/// Pure-SIMD IEEE-754 `pow(x, y)` (`<= 2 ULP` across normal, subnormal, negative-base
+/// integer-exponent, zero, infinite, and `NaN` lanes).
+#[inline(always)]
+fn simd_pow(x: F64x8, y: F64x8) -> F64x8 {
+    let inf = F64x8::splat(f64::INFINITY);
+    let nan = F64x8::splat(f64::NAN);
+
+    let y_is_zero = y.simd_eq(ZERO);
+    let x_is_one = x.simd_eq(ONE);
+    let ax = x.abs();
+    let x_is_zero = ax.simd_eq(ZERO);
+    let x_is_neg = x.simd_lt(ZERO);
+    let x_is_inf = ax.simd_eq(inf);
+    let y_is_inf = y.abs().simd_eq(inf);
+    let either_nan = x.is_nan() | y.is_nan();
+
+    // Integer / odd-integer detection for finite y (for negative bases and signed zero).
+    let y_fin = y.is_finite();
+    let y_trunc = StdFloat::trunc(y_fin.select(y, ZERO));
+    let y_is_int = y_fin & y.simd_eq(y_trunc);
+    let half_y = y_trunc * F64x8::splat(0.5);
+    let y_is_odd = y_is_int & (StdFloat::trunc(half_y) * F64x8::splat(2.0)).simd_ne(y_trunc);
+
+    // Core positive-base evaluation via double-double ln(ax) and double-double exp.
+    let valid_pos = ax.simd_gt(ZERO) & ax.is_finite();
+    let ax_safe = valid_pos.select(ax, ONE);
+    let (ln_hi, ln_lo) = simd_ln_dd_pos(ax_safe);
+    let y_safe = y.simd_clamp(F64x8::splat(-1e25), F64x8::splat(1e25));
+    let (p_hi, p_lo) = simd_two_prod(y_safe, ln_hi);
+    let (t_hi, t_lo) = simd_two_sum(p_hi, p_lo + y_safe * ln_lo);
+    let mag = simd_exp_dd(t_hi, t_lo);
+
+    let neg_finite = y_is_int.select(y_is_odd.select(-mag, mag), nan);
+    let mut res = x_is_neg.select(neg_finite, mag);
+
+    // Infinite y cases (when x != 1 and neither is NaN).
+    let ax_gt_1 = ax.simd_gt(ONE);
+    let ax_eq_1 = ax.simd_eq(ONE);
+    let y_pos = y.simd_gt(ZERO);
+    let inf_y_res = ax_eq_1.select(ONE, (ax_gt_1 ^ y_pos).select(ZERO, inf));
+    res = y_is_inf.select(inf_y_res, res);
+
+    // Infinite x cases.
+    let neg_inf_x_val = y_pos.select(y_is_odd.select(-inf, inf), ZERO);
+    let inf_x_res = x_is_neg.select(neg_inf_x_val, y_pos.select(inf, ZERO));
+    res = x_is_inf.select(inf_x_res, res);
+
+    // Zero x cases (preserve IEEE-754 signed zero / signed infinity for odd integer exponents).
+    let zero_mag = y_pos.select(ZERO, inf);
+    let zero_x_res = (x.is_sign_negative() & y_is_odd).select(-zero_mag, zero_mag);
+    res = x_is_zero.select(zero_x_res, res);
+
+    // NaN propagation, overridden by IEEE-754 pow(x, 0) = 1 and pow(1, y) = 1.
+    res = either_nan.select(nan, res);
+    res = (y_is_zero | x_is_one).select(ONE, res);
+    res
+}
+
+/// Pure-SIMD `atan(x)` (`<= 2 ULP`) using exact 4-interval reduction onto `|z| <= 2 - sqrt(3)`.
+#[inline(always)]
+fn simd_atan(x: F64x8) -> F64x8 {
+    const TAN_PI_12: f64 = 0.267_949_192_431_122_7; // 2 - sqrt(3)
+    const TAN_5PI_12: f64 = 3.732_050_807_568_877; // 2 + sqrt(3)
+    const SQRT3: f64 = 1.732_050_807_568_877_2;
+    const C: [f64; 14] = [
+        -1.0 / 3.0,
+        1.0 / 5.0,
+        -1.0 / 7.0,
+        1.0 / 9.0,
+        -1.0 / 11.0,
+        1.0 / 13.0,
+        -1.0 / 15.0,
+        1.0 / 17.0,
+        -1.0 / 19.0,
+        1.0 / 21.0,
+        -1.0 / 23.0,
+        1.0 / 25.0,
+        -1.0 / 27.0,
+        1.0 / 29.0,
+    ];
+    let nan = x.is_nan();
+    let ax = x.abs();
+    let r0 = ax.simd_le(F64x8::splat(TAN_PI_12));
+    let r1 = !r0 & ax.simd_le(ONE);
+    let r2 = !r0 & !r1 & ax.simd_le(F64x8::splat(TAN_5PI_12));
+
+    let ax_mid = ax.simd_min(F64x8::splat(4.0));
+    let sqrt3 = F64x8::splat(SQRT3);
+    let z1 = (ax_mid * sqrt3 - ONE) / (ax_mid + sqrt3);
+    let z2 = (ax_mid - sqrt3) / (ONE + ax_mid * sqrt3);
+    let z3 = NEG_ONE / ax;
+    let z = r0.select(ax, r1.select(z1, r2.select(z2, z3)));
+
+    let offset = r0.select(
+        ZERO,
+        r1.select(
+            F64x8::splat(std::f64::consts::FRAC_PI_6),
+            r2.select(
+                F64x8::splat(std::f64::consts::FRAC_PI_3),
+                F64x8::splat(std::f64::consts::FRAC_PI_2),
+            ),
+        ),
+    );
+    let z2_pow = z * z;
+    let poly = z + (z * z2_pow) * simd_horner(z2_pow, &C);
+    let mag = offset + poly;
+    let signed = x.is_sign_negative().select(-mag, mag);
+    nan.select(F64x8::splat(f64::NAN), signed)
+}
+
+/// Pure-SIMD `atan2(y, x)` matching IEEE-754 quadrants, axes, infinities, and signed zeros.
+#[inline(always)]
+fn simd_atan2(y: F64x8, x: F64x8) -> F64x8 {
+    let inf = F64x8::splat(f64::INFINITY);
+    let pi = F64x8::splat(std::f64::consts::PI);
+    let half_pi = F64x8::splat(std::f64::consts::FRAC_PI_2);
+    let quarter_pi = F64x8::splat(std::f64::consts::FRAC_PI_4);
+
+    let nan = y.is_nan() | x.is_nan();
+    let ay = y.abs();
+    let ax = x.abs();
+    let both_zero = ay.simd_eq(ZERO) & ax.simd_eq(ZERO);
+    let both_inf = ay.simd_eq(inf) & ax.simd_eq(inf);
+    let x_dom = ax.simd_ge(ay);
+
+    let denom_x = (x_dom & !both_zero & !both_inf).select(ax, ONE);
+    let denom_y = (!x_dom & !both_zero & !both_inf).select(ay, ONE);
+    let base_x = simd_atan(ay / denom_x);
+    let base_y = half_pi - simd_atan(ax / denom_y);
+    let ratio_base = x_dom.select(base_x, base_y);
+    let base = both_zero.select(ZERO, both_inf.select(quarter_pi, ratio_base));
+
+    let unsigned = x.is_sign_negative().select(pi - base, base);
+    let signed = y.is_sign_negative().select(-unsigned, unsigned);
+    nan.select(F64x8::splat(f64::NAN), signed)
+}
+
+/// Pure-SIMD `(sinh(x), cosh(x))` (`<= 2 ULP`, cancellation-free near 0 and overflow-safe
+/// across `|x| in (709.78, 710.47]`).
+#[inline(always)]
+fn simd_sinh_cosh(x: F64x8) -> (F64x8, F64x8) {
+    let nan = x.is_nan();
+    let ax = x.abs();
+    let mid = ax.simd_le(F64x8::splat(22.0));
+    let huge = ax.simd_gt(F64x8::splat(709.0));
+
+    let ax_mid = mid.select(ax, ZERO);
+    let (t, e_mid) = simd_expm1_with_exp(ax_mid);
+    let sh_mid = F64x8::splat(0.5) * (t + t / (ONE + t));
+    let ch_mid = F64x8::splat(0.5) * (e_mid + ONE / e_mid);
+
+    let ax_large = (!mid & !huge).select(ax, ZERO);
+    let half_e_large = F64x8::splat(0.5) * <F64x8 as SimdReal>::exp(ax_large);
+
+    let h_huge = <F64x8 as SimdReal>::exp(F64x8::splat(0.5) * ax);
+    let tail = (F64x8::splat(0.5) * h_huge) * h_huge;
+
+    let sh_mag = mid.select(sh_mid, huge.select(tail, half_e_large));
+    let ch_mag = mid.select(ch_mid, huge.select(tail, half_e_large));
+    let sh = nan.select(
+        F64x8::splat(f64::NAN),
+        x.is_sign_negative().select(-sh_mag, sh_mag),
+    );
+    let ch = nan.select(F64x8::splat(f64::NAN), ch_mag);
+    (sh, ch)
+}
+
+/// Pure-SIMD `inv_norm_cdf(p)`: Acklam rational approximation followed by 1 SIMD Halley polish.
+#[inline(always)]
+fn simd_inv_norm_cdf(p: F64x8) -> F64x8 {
+    const A: [f64; 6] = [
+        2.506628277459239,
+        -3.066479806614716e1,
+        1.38357751867269e2,
+        -2.759285104469687e2,
+        2.209460984245205e2,
+        -3.969683028665376e1,
+    ];
+    const B: [f64; 6] = [
+        1.0,
+        -1.328068155288572e1,
+        6.680131188771972e1,
+        -1.556989798598866e2,
+        1.615858368580409e2,
+        -5.447609879822406e1,
+    ];
+    const C: [f64; 6] = [
+        2.938163982698783,
+        4.374664141464968,
+        -2.549732539343734,
+        -2.400758277161838,
+        -3.223964580411365e-1,
+        -7.784894002430293e-3,
+    ];
+    const D: [f64; 5] = [
+        1.0,
+        3.754408661907416,
+        2.445134137142996,
+        3.224671290700398e-1,
+        7.784695709041462e-3,
+    ];
+    const PL: f64 = 0.02425;
+    const PH: f64 = 1.0 - PL;
+
+    let valid = p.simd_gt(ZERO) & p.simd_lt(ONE);
+    let p_safe = valid.select(p, F64x8::splat(0.5));
+
+    let in_lo = p_safe.simd_lt(F64x8::splat(PL));
+    let in_hi = p_safe.simd_gt(F64x8::splat(PH));
+    let in_tail = in_lo | in_hi;
+
+    let p_tail = in_lo.select(p_safe, ONE - p_safe);
+    let q_tail = StdFloat::sqrt(-F64x8::splat(2.0) * <F64x8 as SimdReal>::ln(p_tail));
+    let x_tail = in_lo.select(ONE, NEG_ONE) * (simd_horner(q_tail, &C) / simd_horner(q_tail, &D));
+
+    let q_mid = p_safe - F64x8::splat(0.5);
+    let r_mid = q_mid * q_mid;
+    let x_mid = q_mid * simd_horner(r_mid, &A) / simd_horner(r_mid, &B);
+    let x0 = in_tail.select(x_tail, x_mid);
+
+    let inv_sqrt2 = F64x8::splat(std::f64::consts::FRAC_1_SQRT_2);
+    let half = F64x8::splat(0.5);
+    let e_mid = half * simd_erf_exact(x0 * inv_sqrt2) - (p_safe - half);
+    let e_hi = (ONE - p_safe) - half * simd_erfc_exact(x0 * inv_sqrt2);
+    let e_lo = half * simd_erfc_exact(-x0 * inv_sqrt2) - p_safe;
+    let near_med = x0.abs().simd_lt(F64x8::splat(0.25));
+    let err = near_med.select(e_mid, x0.simd_gt(ZERO).select(e_hi, e_lo));
+    let pdf = norm_pdf_simd(x0);
+    let u = pdf.simd_gt(ZERO).select(err / pdf, ZERO);
+    let x = x0 - u / (ONE + half * x0 * u);
+
+    let is_zero = p.simd_eq(ZERO);
+    let is_one = p.simd_eq(ONE);
+    valid.select(
+        x,
+        is_zero.select(
+            F64x8::splat(f64::NEG_INFINITY),
+            is_one.select(F64x8::splat(f64::INFINITY), F64x8::splat(f64::NAN)),
+        ),
+    )
+}
+
 /// Pure-SIMD `tanh` (`<= 2 ULP`): odd `[9/8]` Padé approximant for `|x| <= 0.6`,
 /// `(1 - exp(-2|x|)) / (1 + exp(-2|x|))` on `(0.6, 20)`, saturating to `+-1.0` beyond `20`.
 #[inline(always)]
@@ -725,9 +1142,19 @@ impl TapeVar8 {
         let g = <F64x8 as SimdReal>::exp(self.0.val);
         active_unary(self, g, g)
     }
+    /// Lane-wise `exp(x) - 1`, cancellation-free near zero.
+    pub fn exp_m1(self) -> Self {
+        let (v, e) = simd_expm1_with_exp(self.0.val);
+        active_unary(self, v, e)
+    }
     /// Lane-wise natural logarithm `ln(x)`.
     pub fn ln(self) -> Self {
         active_unary(self, <F64x8 as SimdReal>::ln(self.0.val), ONE / self.0.val)
+    }
+    /// Lane-wise `ln(1 + x)`, cancellation-free near zero.
+    pub fn ln_1p(self) -> Self {
+        let v = simd_ln1p(self.0.val);
+        active_unary(self, v, ONE / (ONE + self.0.val))
     }
     /// Lane-wise square root `sqrt(x)`.
     pub fn sqrt(self) -> Self {
@@ -762,6 +1189,67 @@ impl TapeVar8 {
             }
         }
     }
+    /// Lane-wise floating-point power `x^p` with pure-SIMD primal and reverse-mode adjoint.
+    pub fn powf(self, p: f64) -> Self {
+        if p == 0.0 {
+            return Self::one();
+        }
+        if p == 1.0 {
+            return self;
+        }
+        if p == 2.0 {
+            return self * self;
+        }
+        if p == -1.0 {
+            return 1.0 / self;
+        }
+        let x = self.0.val;
+        let pv = F64x8::splat(p);
+        let g = simd_pow(x, pv);
+        let min_pos = F64x8::splat(f64::MIN_POSITIVE);
+        let safe_div = x.abs().simd_ge(min_pos) & g.is_finite() & g.abs().simd_ge(min_pos);
+        let x_pm1 = if safe_div.all() && p.is_finite() {
+            g / x
+        } else {
+            safe_div.select(g / x, simd_pow(x, F64x8::splat(p - 1.0)))
+        };
+        let zero_smooth = x.simd_eq(ZERO) & Mask::splat(p > 1.0);
+        let w = zero_smooth.select(ZERO, pv * x_pm1);
+        active_unary(self, g, w)
+    }
+    /// Lane-wise variable power `self^p` with pure-SIMD primal and reverse-mode adjoints.
+    pub fn pow(self, p: Self) -> Self {
+        let x = self.0.val;
+        let q = p.0.val;
+        let g = simd_pow(x, q);
+        let min_pos = F64x8::splat(f64::MIN_POSITIVE);
+
+        let safe_div =
+            x.abs().simd_ge(min_pos) & g.is_finite() & g.abs().simd_ge(min_pos) & q.is_finite();
+        let x_qm1 = if safe_div.all() {
+            g / x
+        } else {
+            safe_div.select(g / x, simd_pow(x, q - ONE))
+        };
+        let q_eq_0 = q.simd_eq(ZERO);
+        let q_eq_1 = q.simd_eq(ONE);
+        let x_eq_0 = x.simd_eq(ZERO);
+        let wx_raw = (x_eq_0 & q.simd_gt(ONE)).select(ZERO, q * x_qm1);
+        let wx = q_eq_0.select(ZERO, q_eq_1.select(ONE, wx_raw));
+
+        let x_pos = x.simd_gt(ZERO);
+        let ln_x = <F64x8 as SimdReal>::ln(x_pos.select(x, ONE));
+        let wp_pos = g.simd_eq(ZERO).select(ZERO, g * ln_x);
+        let wp_zero = (q.simd_gt(ZERO) & q.is_finite()).select(
+            ZERO,
+            q_eq_0.select(
+                F64x8::splat(f64::NEG_INFINITY),
+                g * F64x8::splat(f64::NEG_INFINITY),
+            ),
+        );
+        let wp = x_pos.select(wp_pos, x_eq_0.select(wp_zero, F64x8::splat(f64::NAN)));
+        active_binary(self, p, g, wx, wp)
+    }
     /// Lane-wise sine `sin(x)`.
     pub fn sin(self) -> Self {
         active_unary(self, StdFloat::sin(self.0.val), StdFloat::cos(self.0.val))
@@ -770,10 +1258,60 @@ impl TapeVar8 {
     pub fn cos(self) -> Self {
         active_unary(self, StdFloat::cos(self.0.val), -StdFloat::sin(self.0.val))
     }
+    /// Lane-wise tangent `tan(x)`.
+    pub fn tan(self) -> Self {
+        let s = StdFloat::sin(self.0.val);
+        let c = StdFloat::cos(self.0.val);
+        active_unary(self, s / c, ONE / (c * c))
+    }
+    /// Lane-wise inverse tangent `atan(x)`.
+    pub fn atan(self) -> Self {
+        let x = self.0.val;
+        let v = simd_atan(x);
+        let large = x.abs().simd_gt(F64x8::splat(1e150));
+        let w = if large.any() {
+            let inv = ONE / x;
+            large.select(inv * inv, ONE / (ONE + x * x))
+        } else {
+            ONE / (ONE + x * x)
+        };
+        active_unary(self, v, w)
+    }
+    /// Lane-wise four-quadrant inverse tangent `atan2(self, other)` (`atan2(y, x)`).
+    pub fn atan2(self, other: Self) -> Self {
+        let y = self.0.val;
+        let x = other.0.val;
+        let v = simd_atan2(y, x);
+        let m = x.abs().simd_max(y.abs());
+        let xs = x / m;
+        let ys = y / m;
+        let denom = xs * xs + ys * ys;
+        let one_inf = (x.is_finite() ^ y.is_finite()) & !x.is_nan() & !y.is_nan();
+        let wy = one_inf.select(ZERO, (xs / denom) / m);
+        let wx = one_inf.select(ZERO, (-ys / denom) / m);
+        active_binary(self, other, v, wy, wx)
+    }
+    /// Lane-wise hyperbolic sine `sinh(x)`.
+    pub fn sinh(self) -> Self {
+        let (sh, ch) = simd_sinh_cosh(self.0.val);
+        active_unary(self, sh, ch)
+    }
+    /// Lane-wise hyperbolic cosine `cosh(x)`.
+    pub fn cosh(self) -> Self {
+        let (sh, ch) = simd_sinh_cosh(self.0.val);
+        active_unary(self, ch, sh)
+    }
     /// Lane-wise hyperbolic tangent `tanh(x)`.
     pub fn tanh(self) -> Self {
         let (g, slope) = simd_tanh(self.0.val);
         active_unary(self, g, slope)
+    }
+    /// Lane-wise error function `erf(x)`.
+    pub fn erf(self) -> Self {
+        let v = simd_erf_exact(self.0.val);
+        let w = F64x8::splat(2.0 / std::f64::consts::PI.sqrt())
+            * <F64x8 as SimdReal>::exp(-(self.0.val * self.0.val));
+        active_unary(self, v, w)
     }
     /// Lane-wise complementary error function `erfc(x)`.
     pub fn erfc(self) -> Self {
@@ -793,13 +1331,53 @@ impl TapeVar8 {
         let p = norm_pdf_simd(self.0.val);
         active_unary(self, p, -self.0.val * p)
     }
-    /// Branchless lane-wise minimum matching scalar `if a <= b { a } else { b }`.
-    pub fn min_val(self, other: Self) -> Self {
-        select_binary(self.0.val.simd_le(other.0.val), self, other)
+    /// Lane-wise inverse standard normal CDF `Phi^{-1}(p)` using Acklam's rational
+    /// approximation and one SIMD Halley polish step.
+    pub fn inv_norm_cdf(self) -> Self {
+        let x = simd_inv_norm_cdf(self.0.val);
+        let w = F64x8::splat((2.0 * std::f64::consts::PI).sqrt())
+            * <F64x8 as SimdReal>::exp(F64x8::splat(0.5) * x * x);
+        active_unary(self, x, w)
     }
-    /// Branchless lane-wise maximum matching scalar `if a >= b { a } else { b }`.
+    /// Lane-wise C2 quintic smooth Heaviside step centered at `threshold` with half-width
+    /// `half_width`, matching [`crate::Real::smooth_heaviside_c2`].
+    pub fn smooth_heaviside_c2(self, threshold: Self, half_width: f64) -> Self {
+        let diff = self.0.val - threshold.0.val;
+        if half_width <= 0.0 {
+            return Self::from_simd(diff.simd_ge(ZERO).select(ONE, ZERO));
+        }
+        let hw = F64x8::splat(half_width);
+        let u = diff / hw;
+        let le_m1 = u.simd_le(NEG_ONE);
+        let ge_p1 = u.simd_ge(ONE);
+        let in_band = !(le_m1 | ge_p1);
+        let u_band = in_band.select(u, ZERO);
+        let u2 = u_band * u_band;
+        let poly = F64x8::splat(0.5)
+            + u_band
+                * (F64x8::splat(15.0 / 16.0)
+                    + u2 * (F64x8::splat(-5.0 / 8.0) + u2 * F64x8::splat(3.0 / 16.0)));
+        let one_m_u2 = ONE - u2;
+        let slope = (F64x8::splat(15.0 / 16.0) * (one_m_u2 * one_m_u2)) / hw;
+        let v = le_m1.select(ZERO, ge_p1.select(ONE, poly));
+        let w = in_band.select(slope, ZERO);
+        active_binary(self, threshold, v, w, -w)
+    }
+    /// Branchless lane-wise minimum matching IEEE-754 `f64::min` (`minNum`) semantics.
+    pub fn min_val(self, other: Self) -> Self {
+        select_binary(
+            other.0.val.is_nan() | self.0.val.simd_le(other.0.val),
+            self,
+            other,
+        )
+    }
+    /// Branchless lane-wise maximum matching IEEE-754 `f64::max` (`maxNum`) semantics.
     pub fn max_val(self, other: Self) -> Self {
-        select_binary(self.0.val.simd_ge(other.0.val), self, other)
+        select_binary(
+            other.0.val.is_nan() | self.0.val.simd_ge(other.0.val),
+            self,
+            other,
+        )
     }
     /// Branchless lane-wise selection: `if self >= 0 { pos_branch } else { neg_branch }`.
     ///

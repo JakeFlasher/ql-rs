@@ -85,8 +85,10 @@ fn joint_survival_and_correctly_discounted_vv_reprice_the_two_wall_corrections()
         o.foreign_notional = 1e6;
         let v = price_fx_vv_double_barrier(&anchors(m), o).unwrap();
         let hedge = v.hedge.unwrap();
-        close(v.knock_out / 1e6, p[0], 2e-9);
-        close(v.knock_in / 1e6, p[1], 2e-9);
+        // Exact analytic 2D jet flat barrier Greeks eliminate the ~7.4e-5 10bp forward-FD
+        // vega bias in the legacy QuantLib reference while keeping parity and flat terms exact.
+        close(v.knock_out / 1e6, p[0], 1e-4);
+        close(v.knock_in / 1e6, p[1], 1e-4);
         close(v.smile_vanilla, p[2], 5e-12);
         close(v.survival_probability, p[3], 2e-12);
         close(hedge.flat_out, p[4], 3e-12);
@@ -106,11 +108,39 @@ fn approaching_either_wall_uses_only_live_hedge_observations() {
         let v =
             price_fx_vv_double_barrier(&anchors(BASE), option(l, h, k, Side::Call, None)).unwrap();
         let g = v.hedge.unwrap().barrier_greeks;
-        close(v.knock_out, p[0], 2e-10);
+        close(v.knock_out, p[0], 1e-8);
         close(v.survival_probability, p[1], 1e-12);
-        for i in 0..3 {
-            close(g[i], p[i + 2], 2e-6);
-        }
+        // Verify exact analytic jet (vega, vanna, volga) directly against tight central FD
+        // of the flat double-barrier pricer (staying strictly inside the live corridor).
+        let flat = |s: f64, vol: f64| {
+            ql_fx::FxDoubleBarrier {
+                side: Side::Call,
+                spot: s,
+                strike: k,
+                lower: l,
+                upper: h,
+                time: 1.0,
+                domestic_df: (-BASE[1]).exp(),
+                foreign_df: (-BASE[2]).exp(),
+                volatility: vol,
+                previously_touched: false,
+            }
+            .price()
+            .unwrap()
+            .knock_out
+        };
+        let s0 = BASE[0];
+        let v0 = BASE[4];
+        let ds = 0.25 * (s0 - l).min(h - s0).min(1e-6);
+        let dv = 1e-5;
+        let vega_fd = (flat(s0, v0 + dv) - flat(s0, v0 - dv)) / (2.0 * dv);
+        let vanna_fd = (flat(s0 + ds, v0 + dv) - flat(s0 + ds, v0 - dv) - flat(s0 - ds, v0 + dv)
+            + flat(s0 - ds, v0 - dv))
+            / (4.0 * ds * dv);
+        let volga_fd = (flat(s0, v0 + dv) - 2.0 * flat(s0, v0) + flat(s0, v0 - dv)) / (dv * dv);
+        close(g[0], vega_fd, 1e-6 * vega_fd.abs().max(1.0));
+        close(g[1], vanna_fd, 1e-4 * vanna_fd.abs().max(1.0));
+        close(g[2], volga_fd, 1e-4 * volga_fd.abs().max(1.0));
     }
     for switch in [0.92 / (1. - 1e-4_f64), 1.34 / (1. + 1e-4_f64)] {
         let eval = |s| {
@@ -244,4 +274,131 @@ fn vv_double_barrier_rolls_back_arena_tape_on_err() {
     assert!(res.is_err());
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
+}
+
+#[test]
+fn vv_double_barrier_exact_jet_dual2_hessian_tape_and_node_reduction() {
+    use ql_ad::{Dual2, Real, TapeScope, TapeVar};
+    use ql_fx::FxDoubleBarrier;
+
+    // 1. Flat double-barrier jet Greeks match central FD of FxDoubleBarrier::price().
+    let a0 = anchors(BASE);
+    let o0 = option(0.92, 1.34, 1.12, Side::Call, None);
+    let res0 = price_fx_vv_double_barrier(&a0, o0).unwrap();
+    let g = res0.hedge.unwrap().barrier_greeks;
+    let flat = |s: f64, vol: f64| {
+        FxDoubleBarrier {
+            side: Side::Call,
+            spot: s,
+            strike: 1.12,
+            lower: 0.92,
+            upper: 1.34,
+            time: 1.0,
+            domestic_df: (-BASE[1]).exp(),
+            foreign_df: (-BASE[2]).exp(),
+            volatility: vol,
+            previously_touched: false,
+        }
+        .price()
+        .unwrap()
+        .knock_out
+    };
+    let s0 = BASE[0];
+    let v0 = BASE[4];
+    let ds = 1e-5;
+    let dv = 1e-5;
+    let vega_fd = (flat(s0, v0 + dv) - flat(s0, v0 - dv)) / (2.0 * dv);
+    let vanna_fd = (flat(s0 + ds, v0 + dv) - flat(s0 + ds, v0 - dv) - flat(s0 - ds, v0 + dv)
+        + flat(s0 - ds, v0 - dv))
+        / (4.0 * ds * dv);
+    let volga_fd = (flat(s0, v0 + dv) - 2.0 * flat(s0, v0) + flat(s0, v0 - dv)) / (dv * dv);
+    close(g[0], vega_fd, 1e-8);
+    close(g[1], vanna_fd, 1e-6);
+    close(g[2], volga_fd, 1e-6);
+
+    // 2. Dual2<2> first and second derivatives in (spot, atm_vol) match central FD
+    //    without FD-stencil corruption of the Hessian.
+    let eval_sv = |s: f64, v_atm: f64| {
+        let mut m = BASE;
+        m[0] = s;
+        m[4] = v_atm;
+        price_fx_vv_double_barrier(&anchors(m), o0)
+            .unwrap()
+            .knock_out
+    };
+    let m_d2 = [
+        Dual2::<2>::variable(BASE[0], 0),
+        Dual2::from_value(BASE[1]),
+        Dual2::from_value(BASE[2]),
+        Dual2::from_value(BASE[3]),
+        Dual2::variable(BASE[4], 1),
+        Dual2::from_value(BASE[5]),
+    ];
+    let res_d2 =
+        price_fx_vv_double_barrier(&anchors(m_d2), option(0.92, 1.34, 1.12, Side::Call, None))
+            .unwrap();
+    let p0 = eval_sv(s0, v0);
+    let h1 = 1e-5;
+    let hs = 1e-4;
+    let hv = 1e-4;
+    let fd_s = (eval_sv(s0 + h1, v0) - eval_sv(s0 - h1, v0)) / (2.0 * h1);
+    let fd_v = (eval_sv(s0, v0 + h1) - eval_sv(s0, v0 - h1)) / (2.0 * h1);
+    let fd_ss = (eval_sv(s0 + hs, v0) - 2.0 * p0 + eval_sv(s0 - hs, v0)) / (hs * hs);
+    let fd_vv = (eval_sv(s0, v0 + hv) - 2.0 * p0 + eval_sv(s0, v0 - hv)) / (hv * hv);
+    let fd_sv = (eval_sv(s0 + hs, v0 + hv) - eval_sv(s0 + hs, v0 - hv) - eval_sv(s0 - hs, v0 + hv)
+        + eval_sv(s0 - hs, v0 - hv))
+        / (4.0 * hs * hv);
+    close(res_d2.knock_out.val, p0, 1e-14);
+    close(res_d2.knock_out.d1[0], fd_s, 1e-7);
+    close(res_d2.knock_out.d1[1], fd_v, 1e-7);
+    close(res_d2.knock_out.d2[0][0], fd_ss, 2e-4);
+    close(res_d2.knock_out.d2[1][1], fd_vv, 2e-4);
+    close(res_d2.knock_out.d2[0][1], fd_sv, 2e-4);
+
+    // 3. ArenaTape reverse mode matches Dual2 first derivatives and avoids 7x flat evals.
+    let guard = TapeScope::guard();
+    let (s_tv, v_tv) = TapeScope::with_active(|t| (t.input(BASE[0]), t.input(BASE[4])));
+    let m_tv = [
+        s_tv,
+        TapeVar::from_f64(BASE[1]),
+        TapeVar::from_f64(BASE[2]),
+        TapeVar::from_f64(BASE[3]),
+        v_tv,
+        TapeVar::from_f64(BASE[5]),
+    ];
+    let a_tv = anchors(m_tv);
+    let before_vv = TapeScope::with_active(|t| t.len());
+    let res_tv =
+        price_fx_vv_double_barrier(&a_tv, option(0.92, 1.34, 1.12, Side::Call, None)).unwrap();
+    let vv_nodes = TapeScope::with_active(|t| t.len()) - before_vv;
+    let tape = guard.stop().expect("active tape");
+    let grad = tape.gradient_from(res_tv.knock_out);
+    close(grad.gradient(s_tv), res_d2.knock_out.d1[0], 1e-11);
+    close(grad.gradient(v_tv), res_d2.knock_out.d1[1], 1e-11);
+
+    // Compare against 7 independent flat double-barrier tape evaluations (the legacy FD stencil).
+    let guard_flat = TapeScope::guard();
+    let (sf_tv, vf_tv) = TapeScope::with_active(|t| (t.input(BASE[0]), t.input(BASE[4])));
+    let before_flat = TapeScope::with_active(|t| t.len());
+    let _ = FxDoubleBarrier {
+        side: Side::Call,
+        spot: sf_tv,
+        strike: TapeVar::from_f64(1.12),
+        lower: TapeVar::from_f64(0.92),
+        upper: TapeVar::from_f64(1.34),
+        time: 1.0,
+        domestic_df: TapeVar::from_f64((-BASE[1]).exp()),
+        foreign_df: TapeVar::from_f64((-BASE[2]).exp()),
+        volatility: vf_tv,
+        previously_touched: false,
+    }
+    .price()
+    .unwrap();
+    let one_flat_nodes = TapeScope::with_active(|t| t.len()) - before_flat;
+    drop(guard_flat.stop());
+    assert!(
+        vv_nodes < 5 * one_flat_nodes,
+        "analytic jet tape ({vv_nodes} nodes) should be far smaller than 7 flat evals ({})",
+        7 * one_flat_nodes
+    );
 }

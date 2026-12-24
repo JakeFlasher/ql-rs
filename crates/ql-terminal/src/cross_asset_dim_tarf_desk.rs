@@ -1413,6 +1413,10 @@ fn scenario_params_for(s: ScenarioKind) -> DeskScenarioParams {
             0.0245, 0.020, 0.0210, 0.0125, 0.58, 0.26, -0.22, 0.48, 75.5, 0.29, 1.15, 0.0075,
             0.0160, 0.0060, -0.05, 1.08, 0.0085, 0.0042,
         ],
+        ScenarioKind::CurveInversion => [
+            0.0235, 0.021, 0.0225, 0.0132, 0.60, 0.27, -0.26, 0.50, 72.5, 0.30, 1.22, 0.0060,
+            0.0145, 0.0070, -0.055, 1.16, 0.0092, 0.0045,
+        ],
         ScenarioKind::EquityCrashMinus15Pct => [
             0.0195, 0.022, 0.0245, 0.0140, 0.65, 0.30, -0.35, 0.55, 66.0, 0.36, 1.40, -0.0040,
             0.0080, 0.0085, -0.08, 1.35, 0.0100, 0.0048,
@@ -1459,11 +1463,38 @@ fn apply_scenario_shock(
     let (dr, eq_s, eq_v, fx_s, fx_v, ir_a, fx_va) = match s {
         ScenarioKind::Normal => (0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0),
         ScenarioKind::RatesPlus50Bp => (0.0050, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0),
+        ScenarioKind::CurveInversion => (0.0, 0.98, 1.08, 1.01, 1.06, 1.08, 0.0),
         ScenarioKind::EquityCrashMinus15Pct => (0.0, 0.85, 1.35, 0.97, 1.20, 1.15, 0.0),
         ScenarioKind::CreditWideningPlus100Bp => (0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.015),
         ScenarioKind::StagflationPlus150Bp => (0.0100, 0.92, 1.25, 1.0, 1.15, 1.20, 0.0),
     };
-    if dr != 0.0 {
+    if s == ScenarioKind::CurveInversion {
+        let as_of = m.ref_date;
+        for g in &mut m.curve_groups {
+            for (inst, q) in g.instruments.iter().zip(&mut g.quotes) {
+                let shift = |end: Date| {
+                    let yrs = (end - as_of) as f64 / 365.0;
+                    if yrs <= 1.25 {
+                        0.0100
+                    } else if yrs <= 2.5 {
+                        0.0040
+                    } else {
+                        -0.0025
+                    }
+                };
+                match inst {
+                    MultiCurveInstrument::Deposit { end, .. }
+                    | MultiCurveInstrument::Fra {
+                        fixing_end: end, ..
+                    }
+                    | MultiCurveInstrument::OisSwap { end, .. }
+                    | MultiCurveInstrument::DiscountedIrs { end, .. } => *q += shift(*end),
+                    MultiCurveInstrument::OvernightFuture { .. } => *q -= 1.0,
+                    _ => {}
+                }
+            }
+        }
+    } else if dr != 0.0 {
         for g in &mut m.curve_groups {
             for (inst, q) in g.instruments.iter().zip(&mut g.quotes) {
                 match inst {

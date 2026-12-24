@@ -164,11 +164,9 @@ pub fn parametric_gaussian_evar<T: Real>(mean: T, std_dev: T, confidence: f64) -
     -mean + std_dev * (-2.0 * alpha.ln()).sqrt()
 }
 
-/// Compatibility adapter: preserves empty/confidence assertions; other checked
-/// failures produce NaN rather than a fabricated optimizer jet.
+/// Compatibility adapter: invalid inputs or checked failures produce NaN
+/// without panicking rather than fabricating an optimizer jet.
 pub fn entropic_value_at_risk<T: Real>(returns: &[T], confidence: f64) -> T {
-    assert!(!returns.is_empty());
-    validate_confidence(confidence);
     try_entropic_value_at_risk_v16(returns, confidence).unwrap_or_else(|_| T::from_f64(f64::NAN))
 }
 
@@ -186,10 +184,9 @@ pub fn try_entropic_value_at_risk_v16<T: Real>(
             return Err("invalid EVaR input");
         }
         let losses: Vec<T> = returns.iter().map(|r| -*r).collect();
-        let high = *losses
-            .iter()
-            .max_by(|a, b| a.val().total_cmp(&b.val()))
-            .unwrap();
+        let Some(&high) = losses.iter().max_by(|a, b| a.val().total_cmp(&b.val())) else {
+            return Err("invalid EVaR input");
+        };
         let low = losses.iter().map(|x| x.val()).fold(f64::INFINITY, f64::min);
         let range = high.val() - low;
         if !range.is_finite() {

@@ -1605,16 +1605,16 @@ struct QuoteSearch<'g, 'a, const F: usize> {
     values: Vec<[f64; 10]>,
     limit_values: Vec<f64>,
 }
-struct QuoteBest {
-    rank: usize,
-    indices: Vec<usize>,
-    objective: f64,
-    compressed: f64,
-    novated: f64,
-    fees: f64,
-    limits: Vec<f64>,
+pub(super) struct QuoteBest {
+    pub(super) rank: usize,
+    pub(super) indices: Vec<usize>,
+    pub(super) objective: f64,
+    pub(super) compressed: f64,
+    pub(super) novated: f64,
+    pub(super) fees: f64,
+    pub(super) limits: Vec<f64>,
 }
-fn quote_improves(
+pub(super) fn quote_improves(
     objective: f64,
     compressed: f64,
     novated: f64,
@@ -2076,31 +2076,4 @@ fn solve_quote_grid<const F: usize>(
         .validate_against_grid(g)
         .map_err(|e| QuoteSearch::<F>::error(0, None, None, e))?;
     Ok(search.report)
-}
-
-#[cfg(test)]
-mod quote_search_tests {
-    use super::*;
-    #[test]
-    fn numeric_ties_preserve_winner_zero_bits_and_legal_gross_order() {
-        let mut b = QuoteBest {
-            rank: 0,
-            indices: vec![],
-            objective: -0.0,
-            compressed: 1.0,
-            novated: 2.0,
-            fees: 0.0,
-            limits: vec![],
-        };
-        assert!(!quote_improves(0.0, 1.0, 2.0, 1, &b));
-        assert_eq!(b.objective.to_bits(), (-0.0_f64).to_bits());
-        assert!(quote_improves(0.0, 2.0, 3.0, 1, &b));
-        b.compressed = 2.0;
-        b.rank = 1;
-        b.objective = 0.0;
-        assert!(quote_improves(-0.0, 2.0, 1.0, 3, &b));
-        assert!(!quote_improves(-0.0, 2.0, 3.0, 0, &b));
-        assert!(quote_improves(-0.0, 2.0, 2.0, 0, &b));
-        assert!(!quote_improves(1.0, 100.0, 0.0, 0, &b));
-    }
 }

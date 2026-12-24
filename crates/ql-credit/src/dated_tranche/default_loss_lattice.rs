@@ -1,7 +1,7 @@
 //! Joint default count and discrete portfolio loss at a single horizon. Given
 //! the regime, names default independently, each with its own severity law.
 use super::{LossSum, TrancheError, checked_strikes, finite};
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 
 type Result<T> = std::result::Result<T, TrancheError>;
 
@@ -55,84 +55,86 @@ impl<T: Real> JointDefaultLossLattice<T> {
         regimes: &[ConditionalCreditRegime<T>],
         max_cells: usize,
     ) -> Result<Self> {
-        if !(unit > 0. && unit <= 1.) {
-            return Err(TrancheError::Domain);
-        }
-        let n = regimes.first().ok_or(TrancheError::Shape)?.names.len();
-        let weights = normalized(regimes.iter().map(|s| s.weight))?;
-        let mut max_loss = 0;
-        for s in regimes {
-            if s.names.len() != n {
-                return Err(TrancheError::Shape);
+        TapeScope::rollback_on_err(|| {
+            if !(unit > 0. && unit <= 1.) {
+                return Err(TrancheError::Domain);
             }
-            let mut end = 0usize;
-            for x in &s.names {
-                if !x.default_probability.all_lanes_finite()
-                    || !(0. ..=1.).contains(&x.default_probability.val())
-                {
-                    return Err(TrancheError::Domain);
-                }
-                if x.severity.is_empty() || x.severity.windows(2).any(|p| p[0].0 >= p[1].0) {
+            let n = regimes.first().ok_or(TrancheError::Shape)?.names.len();
+            let weights = normalized(regimes.iter().map(|s| s.weight))?;
+            let mut max_loss = 0;
+            for s in regimes {
+                if s.names.len() != n {
                     return Err(TrancheError::Shape);
                 }
-                end = end
-                    .checked_add(x.severity.last().unwrap().0)
-                    .ok_or(TrancheError::Shape)?;
+                let mut end = 0usize;
+                for x in &s.names {
+                    if !x.default_probability.all_lanes_finite()
+                        || !(0. ..=1.).contains(&x.default_probability.val())
+                    {
+                        return Err(TrancheError::Domain);
+                    }
+                    if x.severity.is_empty() || x.severity.windows(2).any(|p| p[0].0 >= p[1].0) {
+                        return Err(TrancheError::Shape);
+                    }
+                    end = end
+                        .checked_add(x.severity.last().unwrap().0)
+                        .ok_or(TrancheError::Shape)?;
+                }
+                max_loss = max_loss.max(end);
             }
-            max_loss = max_loss.max(end);
-        }
-        let stride = max_loss.checked_add(1).ok_or(TrancheError::Shape)?;
-        let size = n
-            .checked_add(1)
-            .and_then(|v| v.checked_mul(stride))
-            .ok_or(TrancheError::Shape)?;
-        if size > max_cells || size > isize::MAX as usize / std::mem::size_of::<T>() {
-            return Err(TrancheError::Shape);
-        }
-        if max_loss as f64 * unit > 1. {
-            return Err(TrancheError::Domain);
-        }
-        let mut mass = vec![T::zero(); size];
-        let mut grid = vec![T::zero(); size];
-        for (regime, weight) in regimes.iter().zip(weights) {
-            grid.fill(T::zero());
-            grid[0] = T::one();
-            let mut end = 0;
-            for (j, name) in regime.names.iter().enumerate() {
-                let pd = name.default_probability;
-                let sev = normalized(name.severity.iter().map(|p| p.1))?;
-                let jumps: Vec<_> = name
-                    .severity
-                    .iter()
-                    .zip(sev)
-                    .map(|(&(k, _), w)| (k, pd * w))
-                    .collect();
-                // Descending count leaves the previous name's coefficients
-                // intact while writing the default branch into the next row.
-                for c in (0..=j).rev() {
-                    for k in 0..=end {
-                        let i = c * stride + k;
-                        let p = grid[i];
-                        if p.val() == 0. && !p.has_nonzero_derivative_lanes() {
-                            continue;
-                        }
-                        grid[i] = p * (T::one() - pd);
-                        for &(dk, w) in &jumps {
-                            let dest = i + stride + dk;
-                            grid[dest] = p.mul_add(w, grid[dest]);
+            let stride = max_loss.checked_add(1).ok_or(TrancheError::Shape)?;
+            let size = n
+                .checked_add(1)
+                .and_then(|v| v.checked_mul(stride))
+                .ok_or(TrancheError::Shape)?;
+            if size > max_cells || size > isize::MAX as usize / std::mem::size_of::<T>() {
+                return Err(TrancheError::Shape);
+            }
+            if max_loss as f64 * unit > 1. {
+                return Err(TrancheError::Domain);
+            }
+            let mut mass = vec![T::zero(); size];
+            let mut grid = vec![T::zero(); size];
+            for (regime, weight) in regimes.iter().zip(weights) {
+                grid.fill(T::zero());
+                grid[0] = T::one();
+                let mut end = 0;
+                for (j, name) in regime.names.iter().enumerate() {
+                    let pd = name.default_probability;
+                    let sev = normalized(name.severity.iter().map(|p| p.1))?;
+                    let jumps: Vec<_> = name
+                        .severity
+                        .iter()
+                        .zip(sev)
+                        .map(|(&(k, _), w)| (k, pd * w))
+                        .collect();
+                    // Descending count leaves the previous name's coefficients
+                    // intact while writing the default branch into the next row.
+                    for c in (0..=j).rev() {
+                        for k in 0..=end {
+                            let i = c * stride + k;
+                            let p = grid[i];
+                            if p.val() == 0. && !p.has_nonzero_derivative_lanes() {
+                                continue;
+                            }
+                            grid[i] = p * (T::one() - pd);
+                            for &(dk, w) in &jumps {
+                                let dest = i + stride + dk;
+                                grid[dest] = p.mul_add(w, grid[dest]);
+                            }
                         }
                     }
+                    end += jumps.last().unwrap().0;
                 }
-                end += jumps.last().unwrap().0;
+                for (m, p) in mass.iter_mut().zip(&grid) {
+                    *m = weight.mul_add(*p, *m);
+                }
             }
-            for (m, p) in mass.iter_mut().zip(&grid) {
-                *m = weight.mul_add(*p, *m);
+            if mass.iter().any(|p| !p.all_lanes_finite()) {
+                return Err(TrancheError::Numerical);
             }
-        }
-        if mass.iter().any(|p| !p.all_lanes_finite()) {
-            return Err(TrancheError::Numerical);
-        }
-        Ok(Self { unit, stride, mass })
+            Ok(Self { unit, stride, mass })
+        })
     }
 
     pub fn names(&self) -> usize {
@@ -187,17 +189,21 @@ impl<T: Real> JointDefaultLossLattice<T> {
     }
     /// Expected layer loss in original pool units, not normalized by thickness.
     pub fn expected_layer_loss(&self, a: T, d: T) -> Result<T> {
-        checked_strikes(a, d)?;
-        self.layer(&self.loss_probabilities(), T::one(), a, d)
+        TapeScope::rollback_on_err(|| {
+            checked_strikes(a, d)?;
+            self.layer(&self.loss_probabilities(), T::one(), a, d)
+        })
     }
     /// None if the conditioning count has zero representable probability.
     pub fn layer_loss_given_count(&self, count: usize, a: T, d: T) -> Result<Option<T>> {
-        checked_strikes(a, d)?;
-        let row = self.count_row(count).ok_or(TrancheError::Shape)?;
-        let p = row.iter().fold(LossSum::zero(), |s, &x| s.add(x)).value();
-        if p.val() == 0. {
-            return Ok(None);
-        }
-        self.layer(row, p, a, d).map(Some)
+        TapeScope::rollback_on_err(|| {
+            checked_strikes(a, d)?;
+            let row = self.count_row(count).ok_or(TrancheError::Shape)?;
+            let p = row.iter().fold(LossSum::zero(), |s, &x| s.add(x)).value();
+            if p.val() == 0. {
+                return Ok(None);
+            }
+            self.layer(row, p, a, d).map(Some)
+        })
     }
 }

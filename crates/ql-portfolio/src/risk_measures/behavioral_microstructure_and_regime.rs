@@ -961,15 +961,23 @@ pub fn evaluate_potters_bouchaud_stieltjes_rie_shrinkage<T: Real>(
         .iter()
         .copied()
         .reduce(|a, b| a.min_val(b))
-        .unwrap();
+        .unwrap_or_else(T::zero);
     let max_s = s
         .sample_eigenvalues
         .iter()
         .copied()
         .reduce(|a, b| a.max_val(b))
-        .unwrap();
-    let min_r = shr.iter().copied().reduce(|a, b| a.min_val(b)).unwrap();
-    let max_r = shr.iter().copied().reduce(|a, b| a.max_val(b)).unwrap();
+        .unwrap_or_else(T::zero);
+    let min_r = shr
+        .iter()
+        .copied()
+        .reduce(|a, b| a.min_val(b))
+        .unwrap_or_else(T::zero);
+    let max_r = shr
+        .iter()
+        .copied()
+        .reduce(|a, b| a.max_val(b))
+        .unwrap_or_else(T::zero);
     let trace_conservation_error = {
         let t_err = shr.iter().copied().fold(T::zero(), |a, x| a + x) - suml;
         (t_err * t_err + T::from_f64(1e-30)).sqrt()
@@ -985,6 +993,27 @@ pub fn evaluate_potters_bouchaud_stieltjes_rie_shrinkage<T: Real>(
         inverse_variance_portfolio_risk_reduction: T::one()
             - min_s / min_r.max_val(T::from_f64(1e-12)),
     }
+}
+
+/// Checked Potters-Bouchaud Stieltjes RIE eigenvalue shrinkage evaluator with AD tape rollback on error.
+#[inline]
+pub fn try_evaluate_potters_bouchaud_stieltjes_rie_shrinkage<T: Real>(
+    s: &PottersBouchaudStieltjesRieSpec<T>,
+) -> Result<PottersBouchaudStieltjesRieReport<T>, &'static str> {
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if s.sample_eigenvalues.is_empty()
+            || !s.aspect_ratio_q.all_lanes_finite()
+            || !s.stieltjes_bandwidth_eta.all_lanes_finite()
+            || !(0.0..1.0).contains(&s.aspect_ratio_q.val())
+            || s.stieltjes_bandwidth_eta.val() <= 0.0
+            || s.sample_eigenvalues
+                .iter()
+                .any(|v| !v.all_lanes_finite() || v.val() <= 0.0)
+        {
+            return Err("invalid Potters-Bouchaud RIE shrinkage specification");
+        }
+        Ok(evaluate_potters_bouchaud_stieltjes_rie_shrinkage(s))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -1,5 +1,9 @@
-use crate::BatesParams;
-use ql_ad::Real;
+use crate::cev_gjr_clv::ln_gamma_real;
+use crate::{BatesParams, ModelsError};
+use ql_ad::{Real, TapeScope};
+use ql_math::ou_moments::decay_ratio;
+use ql_math::quadrature::gauss_legendre;
+use ql_math::quadrature_ode::gauss_laguerre;
 pub fn replicate_cboe_vix_index<T: Real>(expiry: T, rate: T, forward: T, quotes: &[(T, T)]) -> T {
     // CBOE's strip replication requires a positive expiry, forward and strike
     // grid.  Returning a zero quote for an unusable strip is preferable to
@@ -181,6 +185,542 @@ pub fn heston_bates_vix_future_and_option_price<T: Real>(
         call_price: c,
         put_price: put,
     }
+}
+
+/// Cancellation-free `ln(1 + d) - d` for `d > -1`.
+#[inline]
+fn vix_ln1p_minus_delta<T: Real>(d: T) -> T {
+    if d.val().abs() < 0.15 {
+        let mut sum = T::zero();
+        let mut power = T::one();
+        for m in 0..18 {
+            sum += power / T::from_f64((m + 2) as f64);
+            power *= -d;
+        }
+        -d * d * sum
+    } else {
+        (T::one() + d).ln() - d
+    }
+}
+
+/// Cancellation-free log Gamma PDF `ln(x^(a-1) * exp(-x) / Gamma(a))` for `a > 0, x > 0`.
+#[inline]
+fn log_gamma_pdf_real<T: Real>(a: T, x: T) -> T {
+    if a.val() >= 15.0 && (x.val() - a.val()).abs() <= 0.5 * a.val() {
+        let d = (x - a) / a;
+        let inv_a = T::one() / a;
+        let inv_a2 = inv_a * inv_a;
+        let stirling_rem = inv_a
+            * (T::from_f64(1.0 / 12.0)
+                + inv_a2
+                    * (-T::from_f64(1.0 / 360.0)
+                        + inv_a2
+                            * (T::from_f64(1.0 / 1260.0)
+                                + inv_a2
+                                    * (-T::from_f64(1.0 / 1680.0)
+                                        + inv_a2 * T::from_f64(1.0 / 1188.0)))));
+        a * vix_ln1p_minus_delta(d) - x.ln() + (a / T::from_f64(std::f64::consts::TAU)).ln() * 0.5
+            - stirling_rem
+    } else {
+        (a - T::one()) * x.ln() - x - ln_gamma_real(a)
+    }
+}
+
+/// Exact density of $Y = \tfrac{1}{2}\chi'^2(2\alpha, 2\mu)$ on $y > 0$ (continuous part;
+/// when $\alpha = 0$ the atom $e^{-\mu}$ at $y = 0$ is handled separately).
+///
+/// Evaluates the continuous CIR non-central chi-squared transition density `f_Y(y)`
+/// (or its smooth `n >= 1` Poisson-Gamma tail when `include_n0 == false`).
+///
+/// Evaluates $f_Y(y) = e^{-\mu - y} (y/\mu)^{(\alpha-1)/2} I_{\alpha-1}(2\sqrt{\mu y})$
+/// using Hankel's asymptotic expansion of $e^{-z} I_\nu(z)$ for large $z = 2\sqrt{\mu y}$
+/// and a mode-centered Poisson–Gamma Bessel series otherwise.
+fn cir_half_nc_chi2_density_inner<T: Real>(alpha: T, mu: T, y: T, include_n0: bool) -> T {
+    if y.val() <= 0.0 {
+        return T::zero();
+    }
+    if mu.val() <= 0.0 {
+        if !include_n0 || alpha.val() <= 0.0 {
+            return T::zero();
+        }
+        let lp = log_gamma_pdf_real(alpha, y);
+        return if lp.val() < -730.0 {
+            T::zero()
+        } else {
+            lp.exp()
+        };
+    }
+
+    let sqrt_y = y.sqrt();
+    let sqrt_mu = mu.sqrt();
+    let z = sqrt_mu * sqrt_y * 2.0;
+    let nu = alpha - T::one();
+    let z_val = z.val();
+    let nu_val = nu.val();
+
+    // Hankel asymptotic expansion for exponentially scaled Bessel e^{-z} I_nu(z) when z >> nu^2.
+    if z_val > 40.0 + 2.0 * nu_val * nu_val {
+        let diff = sqrt_y - sqrt_mu;
+        let log_pref = -(diff * diff) + nu * (sqrt_y / sqrt_mu).ln();
+        if log_pref.val() < -730.0 {
+            return T::zero();
+        }
+        let four_nu2 = nu * nu * 4.0;
+        let inv_z = T::one() / z;
+        let mut sum = T::one();
+        let mut term = T::one();
+        for m in 1..=20 {
+            let odd = (2 * m - 1) as f64;
+            let factor = -(four_nu2 - odd * odd) / (8.0 * m as f64) * inv_z;
+            let next = term * factor;
+            if next.val().abs() > term.val().abs() && m > 4 {
+                break;
+            }
+            term = next;
+            sum += term;
+            if term.val().abs() <= 1e-17 * sum.val().abs() {
+                break;
+            }
+        }
+        let scaled_i = sum / (z * std::f64::consts::TAU).sqrt();
+        let full = log_pref.exp() * scaled_i;
+        if !include_n0 && alpha.val() > 0.0 {
+            let log_n0 = log_gamma_pdf_real(alpha, y) - mu;
+            if log_n0.val() > -730.0 {
+                return (full - log_n0.exp()).max_val(T::zero());
+            }
+        }
+        return full;
+    }
+
+    // Exact mode-centered Poisson–Gamma series (identical to Bessel I_{alpha-1} power series).
+    let a_val = alpha.val();
+    let m_val = mu.val();
+    let y_val = y.val();
+    let n_min = usize::from(!include_n0 || a_val <= 0.0);
+    let disc = ((a_val - 1.0) * (a_val - 1.0) + 4.0 * m_val * y_val).sqrt();
+    let n_star = (((1.0 - a_val + disc) * 0.5).floor().max(n_min as f64)) as usize;
+    let n_star_t = T::from_f64(n_star as f64);
+
+    // term_n = (mu^n e^{-mu} / n!) * (y^{alpha + n - 1} e^{-y} / Gamma(alpha + n))
+    // Note gamma_pdf(n + 1, mu) = mu^n e^{-mu} / Gamma(n + 1).
+    let log_peak =
+        log_gamma_pdf_real(n_star_t + T::one(), mu) + log_gamma_pdf_real(alpha + n_star_t, y);
+    if log_peak.val() < -730.0 {
+        return T::zero();
+    }
+    let peak = log_peak.exp();
+    let mu_y = mu * y;
+    let mut sum = peak;
+
+    // Forward recurrence from n_star + 1 upward.
+    let mut term = peak;
+    for step in 1..=20_000 {
+        let n = n_star + step;
+        term *= mu_y / (T::from_f64(n as f64) * (alpha + T::from_f64((n - 1) as f64)));
+        sum += term;
+        if term.val() <= 1e-17 * sum.val() {
+            break;
+        }
+    }
+
+    // Backward recurrence from n_star - 1 downward to n_min.
+    let mut term_b = peak;
+    for n in (n_min..n_star).rev() {
+        term_b *= (T::from_f64((n + 1) as f64) * (alpha + T::from_f64(n as f64))) / mu_y;
+        sum += term_b;
+        if term_b.val() <= 1e-17 * sum.val() {
+            break;
+        }
+    }
+
+    sum
+}
+
+pub(crate) fn cir_half_nc_chi2_density<T: Real>(alpha: T, mu: T, y: T) -> T {
+    cir_half_nc_chi2_density_inner(alpha, mu, y, true)
+}
+
+/// Integrates a smooth payoff `g(r)` against the continuous CIR density `2 r f_Y(r^2) dr`
+/// on `[r_a, r_b]` (`0 <= r_a <= r_b`). Near `r = 0` with small `alpha < 1.5`, separates
+/// the singular `n = 0` Gamma(`alpha`, 1) component via the exact uniformizing CDF change
+/// of variables `u = (y / y_split)^alpha in [0, 1]` from the smooth `n >= 1` series so unit
+/// mass and smooth `alpha -> 0^+` convergence hold across all Feller-violated regimes.
+fn integrate_cir_r_interval<T: Real>(
+    alpha: T,
+    mu: T,
+    r_a: T,
+    r_b: T,
+    panels: usize,
+    gl_order: usize,
+    mut integrand_g: impl FnMut(T) -> T,
+) -> T {
+    if r_b.val() <= r_a.val() {
+        return T::zero();
+    }
+    let rule = gauss_legendre(gl_order);
+    let nodes = rule.nodes();
+    let weights = rule.weights();
+
+    let mut total = T::zero();
+    let mut start = r_a;
+    if r_a.val() == 0.0 && alpha.val() > 0.0 && alpha.val() < 1.5 {
+        let r_split_val = r_b.val().min(1.0);
+        let r_split = if r_b.val() <= 1.0 {
+            r_b
+        } else {
+            T::from_f64(r_split_val)
+        };
+        let y_split = r_split * r_split;
+
+        // 1. Exact log-variable decomposition of the n = 0 Gamma(alpha, 1) term:
+        //    Substitute y = y_split * exp(-s) for s in [0, S_CUT], plus the exact
+        //    remaining tail s = S_CUT + v / alpha (v >= 0) via Gauss-Laguerre.
+        //    Using 1/Gamma(alpha) = alpha / Gamma(alpha + 1) stays finite and smooth
+        //    all the way down to alpha -> 0^+.
+        const S_CUT: f64 = 40.0;
+        let log_pref0 = -mu + alpha * y_split.ln() - ln_gamma_real(alpha + T::one());
+        if log_pref0.val() > -730.0 {
+            let pref0 = log_pref0.exp();
+            // 1a. Smooth finite log-range s in [0, 40] (spans [e^-40 * y_split, y_split]).
+            const S_EDGES: [f64; 5] = [0.0, 2.0, 8.0, 20.0, S_CUT];
+            let mut sub_s = T::zero();
+            for win in S_EDGES.windows(2) {
+                let s_mid = 0.5 * (win[0] + win[1]);
+                let s_half = 0.5 * (win[1] - win[0]);
+                let mut panel = T::zero();
+                for (&x, &w) in nodes.iter().zip(weights.iter()) {
+                    let s = s_mid + s_half * x;
+                    let r = r_split * (-0.5 * s).exp();
+                    let y = r * r;
+                    panel += integrand_g(r) * (-y - alpha * s).exp() * w;
+                }
+                sub_s += panel * s_half;
+            }
+            total += pref0 * alpha * sub_s;
+
+            // 1b. Exact residual tail s >= S_CUT via v = alpha * (s - S_CUT) in [0, inf):
+            //     pref0 * exp(-alpha * S_CUT) * int_0^inf g(r(v)) exp(-y(v)) exp(-v) dv.
+            let tail_pref = pref0 * (-alpha * S_CUT).exp();
+            if tail_pref.val() > 0.0 || tail_pref.has_nonzero_derivative_lanes() {
+                if let Ok(lag) = gauss_laguerre(12, 0.0) {
+                    let mut sub_tail = T::zero();
+                    for (&v, &w) in lag.nodes().iter().zip(lag.weights().iter()) {
+                        let expo = T::from_f64(-0.5 * S_CUT) - T::from_f64(0.5 * v) / alpha;
+                        let r = if expo.val() < -745.0 {
+                            T::zero()
+                        } else {
+                            r_split * expo.exp()
+                        };
+                        sub_tail += integrand_g(r) * (-(r * r)).exp() * w;
+                    }
+                    total += tail_pref * sub_tail;
+                } else {
+                    total += tail_pref * integrand_g(T::zero());
+                }
+            }
+        }
+
+        // 2. Smooth n >= 1 component on [0, r_split] using quadratic map r = r_split * t^2
+        //    so r^{2*alpha + 1} dr = 2 r_split^{2*alpha + 2} t^{4*alpha + 3} dt is >= C^3 smooth.
+        let mut sub_rest = T::zero();
+        for (&x, &w) in nodes.iter().zip(weights.iter()) {
+            let t = 0.5 * (x + 1.0);
+            let wt = 0.5 * w;
+            let r = r_split * (t * t);
+            let dr_dt = r_split * (2.0 * t);
+            let y = r * r;
+            let dens = cir_half_nc_chi2_density_inner(alpha, mu, y, false);
+            sub_rest += integrand_g(r) * (r * 2.0 * dens) * dr_dt * wt;
+        }
+        total += sub_rest;
+
+        start = r_split;
+        if r_b.val() <= start.val() {
+            return total;
+        }
+    }
+
+    let n_pan = panels.max(1);
+    let inv_n = 1.0 / (n_pan as f64);
+    let span = r_b - start;
+    for p in 0..n_pan {
+        let a = start + span * (p as f64 * inv_n);
+        let b = start + span * ((p + 1) as f64 * inv_n);
+        let mid = (a + b) * 0.5;
+        let half = (b - a) * 0.5;
+        let mut sub = T::zero();
+        for (&x, &w) in nodes.iter().zip(weights.iter()) {
+            let r = mid + half * x;
+            let y = r * r;
+            let dens = cir_half_nc_chi2_density(alpha, mu, y);
+            sub += integrand_g(r) * (r * 2.0 * dens) * w;
+        }
+        total += sub * half;
+    }
+    total
+}
+
+/// Integrates `g(r) * 2 r f_Y(r^2) dr` on `[r_tail, +inf)` via Gauss–Laguerre quadrature
+/// with shift `r = r_tail + u` (`u >= 0`).
+fn integrate_cir_r_tail<T: Real>(
+    alpha: T,
+    mu: T,
+    r_tail: T,
+    mut integrand_g: impl FnMut(T) -> T,
+) -> Result<T, ModelsError> {
+    let lag = gauss_laguerre(24, 0.0)?;
+    let mut sum = T::zero();
+    for (&u, &w) in lag.nodes().iter().zip(lag.weights().iter()) {
+        let r = r_tail + u;
+        let y = r * r;
+        let dens = cir_half_nc_chi2_density(alpha, mu, y);
+        if dens.val() == 0.0 && !dens.has_nonzero_derivative_lanes() {
+            continue;
+        }
+        sum += integrand_g(r) * (r * 2.0 * dens) * (w * u.exp());
+    }
+    Ok(sum)
+}
+
+/// Exact CIR non-central $\chi^2$ transition moments $(\mathbb{E}\[v_T\], \mathrm{Var}(v_T))$
+/// integrated directly against the exact CIR transition density in `<T: Real>`.
+pub fn try_heston_bates_cir_vix_exact_moments<T: Real>(
+    p: &BatesParams<T>,
+    expiry: T,
+    vix_window: f64,
+) -> Result<(T, T, T), ModelsError> {
+    TapeScope::rollback_on_err(|| {
+        validate_bates_vix_inputs(p, expiry, vix_window, T::one(), T::one())?;
+        let k = p.heston.kappa;
+        let a = decay_ratio(k * vix_window);
+        let kappa_j = (p.mu_j + p.sigma_j * p.sigma_j * 0.5).exp() - T::one();
+        let b = p.heston.theta * (T::one() - a) + p.lambda * (kappa_j - p.mu_j) * 2.0;
+
+        if expiry.val() == 0.0 || p.heston.sigma_v.val() == 0.0 {
+            let e_kt = (-k * expiry).exp();
+            let mean_v = p.heston.v0 * e_kt + p.heston.theta * (T::one() - e_kt);
+            let mean_vix2 = a * mean_v + b;
+            return Ok((mean_v, T::zero(), mean_vix2));
+        }
+
+        let dr_t = decay_ratio(k * expiry);
+        let sig2 = p.heston.sigma_v * p.heston.sigma_v;
+        let c_t = T::from_f64(2.0) / (sig2 * expiry * dr_t);
+        let alpha = k * p.heston.theta * 2.0 / sig2;
+        let mu = c_t * p.heston.v0 * (-k * expiry).exp();
+        let inv_c = T::one() / c_t;
+
+        let r_center = (alpha.val() + mu.val()).max(0.0).sqrt();
+        let r_lo = (r_center - 9.5).max(0.0);
+        let r_hi = r_center + 9.5 + 2.0 * (alpha.val() / (alpha.val() + mu.val() + 1.0)).sqrt();
+
+        let m1_y = integrate_cir_r_interval(
+            alpha,
+            mu,
+            T::from_f64(r_lo),
+            T::from_f64(r_hi),
+            6,
+            32,
+            |r| r * r,
+        ) + integrate_cir_r_tail(alpha, mu, T::from_f64(r_hi), |r| r * r)?;
+        let m2_y = integrate_cir_r_interval(
+            alpha,
+            mu,
+            T::from_f64(r_lo),
+            T::from_f64(r_hi),
+            6,
+            32,
+            |r| {
+                let y = r * r;
+                y * y
+            },
+        ) + integrate_cir_r_tail(alpha, mu, T::from_f64(r_hi), |r| {
+            let y = r * r;
+            y * y
+        })?;
+
+        let mean_v = m1_y * inv_c;
+        let var_v = (m2_y - m1_y * m1_y) * inv_c * inv_c;
+        let mean_vix2 = a * mean_v + b;
+        if ![mean_v, var_v, mean_vix2]
+            .iter()
+            .all(Real::all_lanes_finite)
+        {
+            return Err(ModelsError::InvalidInput("non-finite exact CIR moments"));
+        }
+        Ok((mean_v, var_v, mean_vix2))
+    })
+}
+
+fn validate_bates_vix_inputs<T: Real>(
+    p: &BatesParams<T>,
+    expiry: T,
+    vix_window: f64,
+    strike: T,
+    discount_factor: T,
+) -> Result<(), ModelsError> {
+    if ![
+        expiry,
+        strike,
+        discount_factor,
+        p.heston.v0,
+        p.heston.kappa,
+        p.heston.theta,
+        p.heston.sigma_v,
+        p.heston.rho,
+        p.lambda,
+        p.mu_j,
+        p.sigma_j,
+    ]
+    .iter()
+    .all(Real::all_lanes_finite)
+        || !vix_window.is_finite()
+        || vix_window <= 0.0
+        || expiry.val() < 0.0
+        || strike.val() <= 0.0
+        || discount_factor.val() < 0.0
+        || p.heston.v0.val() < 0.0
+        || p.heston.kappa.val() < 0.0
+        || p.heston.theta.val() < 0.0
+        || p.heston.sigma_v.val() < 0.0
+        || p.heston.rho.val().abs() > 1.0
+        || p.lambda.val() < 0.0
+        || p.sigma_j.val() < 0.0
+    {
+        return Err(ModelsError::InvalidInput(
+            "invalid Heston/Bates exact chi2 VIX inputs",
+        ));
+    }
+    Ok(())
+}
+
+/// Exact CIR non-central $\chi^2$ VIX future and European call/put pricer under Heston/Bates.
+///
+/// Directly integrates $\mathrm{VIX}_T = \sqrt{a v_T + b}$ and $(\mathrm{VIX}_T - K)_+$ against
+/// the exact CIR transition density $v_T \stackrel{d}{=} \frac{1}{2 c_T} \chi'^2(\delta, \lambda_T)$
+/// using Bessel $I_\nu$ / mode-centered Poisson–Gamma weights, strike-split composite Gauss–Legendre,
+/// and Gauss–Laguerre tail quadrature in generic `<T: Real>` with [`TapeScope::rollback_on_err`].
+pub fn try_price_heston_bates_vix_exact_chi2<T: Real>(
+    p: &BatesParams<T>,
+    expiry: T,
+    vix_window: f64,
+    strike: T,
+    discount_factor: T,
+) -> Result<VixOptionValuation<T>, ModelsError> {
+    TapeScope::rollback_on_err(|| {
+        validate_bates_vix_inputs(p, expiry, vix_window, strike, discount_factor)?;
+
+        let k = p.heston.kappa;
+        let a = decay_ratio(k * vix_window);
+        let kappa_j = (p.mu_j + p.sigma_j * p.sigma_j * 0.5).exp() - T::one();
+        let jump_var = p.lambda * (kappa_j - p.mu_j) * 2.0;
+        let b = (p.heston.theta * (T::one() - a) + jump_var).max_val(T::zero());
+
+        if expiry.val() == 0.0 || p.heston.sigma_v.val() == 0.0 {
+            let e_kt = (-k * expiry).exp();
+            let mean_v = p.heston.v0 * e_kt + p.heston.theta * (T::one() - e_kt);
+            let f = (a * mean_v + b).max_val(T::zero()).sqrt();
+            let call = (f - strike).max_val(T::zero()) * discount_factor;
+            let put = (strike - f).max_val(T::zero()) * discount_factor;
+            if ![f, call, put].iter().all(Real::all_lanes_finite) {
+                return Err(ModelsError::InvalidInput(
+                    "non-finite deterministic VIX valuation",
+                ));
+            }
+            return Ok(VixOptionValuation {
+                vix_future: f,
+                call_price: call,
+                put_price: put,
+            });
+        }
+
+        let dr_t = decay_ratio(k * expiry);
+        let sig2 = p.heston.sigma_v * p.heston.sigma_v;
+        let c_t = T::from_f64(2.0) / (sig2 * expiry * dr_t);
+        let alpha = k * p.heston.theta * 2.0 / sig2;
+        let mu = c_t * p.heston.v0 * (-k * expiry).exp();
+        let beta_t = a / c_t;
+
+        // Absorbing-barrier atom mass at y = 0 when alpha == 0 (kappa * theta == 0).
+        let atom0 = if alpha.val() == 0.0 {
+            (-mu).exp()
+        } else {
+            T::zero()
+        };
+        let vix0 = b.sqrt();
+
+        let r_center = (alpha.val() + mu.val()).max(0.0).sqrt();
+        let r_lo = (r_center - 9.5).max(0.0);
+        let r_hi = r_center + 9.5 + 2.0 * (alpha.val() / (alpha.val() + mu.val() + 1.0)).sqrt();
+
+        let vix_of_r = |r: T| -> T { (beta_t * (r * r) + b).sqrt() };
+
+        // 1. Exact VIX future E[sqrt(a v_T + b)].
+        let vix_future = atom0 * vix0
+            + integrate_cir_r_interval(
+                alpha,
+                mu,
+                T::from_f64(r_lo),
+                T::from_f64(r_hi),
+                6,
+                32,
+                vix_of_r,
+            )
+            + integrate_cir_r_tail(alpha, mu, T::from_f64(r_hi), vix_of_r)?;
+
+        // 2. Strike-split exact OTM option evaluation + exact put-call parity.
+        let k2_minus_b = strike * strike - b;
+        let (call_undisc, put_undisc) = if k2_minus_b.val() <= 0.0 {
+            // VIX_T >= sqrt(b) >= K almost surely => Put == 0 identically.
+            ((vix_future - strike).max_val(T::zero()), T::zero())
+        } else {
+            let r_k = (k2_minus_b / beta_t).sqrt();
+            if r_k.val() <= r_center {
+                // OTM/ATM put: integrate (K - sqrt(beta_t * r^2 + b)) on [r_lo, r_k].
+                let put_cont = if r_k.val() <= r_lo {
+                    T::zero()
+                } else {
+                    integrate_cir_r_interval(alpha, mu, T::from_f64(r_lo), r_k, 6, 32, |r| {
+                        strike - vix_of_r(r)
+                    })
+                };
+                let put_u = (atom0 * (strike - vix0) + put_cont).max_val(T::zero());
+                let call_u = put_u + vix_future - strike;
+                (call_u, put_u)
+            } else {
+                // OTM call: integrate (sqrt(beta_t * r^2 + b) - K) on [r_k, +inf).
+                let call_u = if r_k.val() >= r_hi {
+                    integrate_cir_r_tail(alpha, mu, r_k, |r| vix_of_r(r) - strike)?
+                } else {
+                    integrate_cir_r_interval(alpha, mu, r_k, T::from_f64(r_hi), 6, 32, |r| {
+                        vix_of_r(r) - strike
+                    }) + integrate_cir_r_tail(alpha, mu, T::from_f64(r_hi), |r| {
+                        vix_of_r(r) - strike
+                    })?
+                };
+                let call_u = call_u.max_val(T::zero());
+                let put_u = call_u - (vix_future - strike);
+                (call_u, put_u)
+            }
+        };
+
+        let call_price = call_undisc * discount_factor;
+        let put_price = put_undisc * discount_factor;
+        if ![vix_future, call_price, put_price]
+            .iter()
+            .all(Real::all_lanes_finite)
+        {
+            return Err(ModelsError::InvalidInput(
+                "non-finite exact chi2 VIX valuation",
+            ));
+        }
+        Ok(VixOptionValuation {
+            vix_future,
+            call_price,
+            put_price,
+        })
+    })
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]

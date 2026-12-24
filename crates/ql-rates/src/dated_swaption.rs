@@ -1,6 +1,6 @@
 //! European option on a dated, unit-gearing IBOR swap with a uniform floating spread.
 use crate::SwaptionMatrixError;
-use ql_ad::{Dual, Real};
+use ql_ad::{Dual, Real, TapeScope};
 use ql_curves::{
     CashflowDiscount, Compounding, DatedCashflowError, InterestRate, InterestRateError,
     SwapValuationDates, YieldTermStructure,
@@ -188,6 +188,30 @@ impl<T: Real> DatedEuropeanSwaption<T> {
     /// pricing convention, not a stochastic settlement-annuity model.
     #[allow(clippy::too_many_arguments)]
     pub fn price<F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        market: &IndexMarket<'_, F>,
+        discount: &D,
+        discount_clock: &DayCounter,
+        vol_reference: Date,
+        vol_clock: &DayCounter,
+        include_exercise_today: bool,
+        lookup: impl FnOnce(SwaptionVolQuery<T>) -> Result<SwaptionVolQuote<T>, DatedSwaptionError>,
+    ) -> Result<DatedSwaptionValue<T>, DatedSwaptionError> {
+        TapeScope::rollback_on_err(|| {
+            self.price_inner(
+                market,
+                discount,
+                discount_clock,
+                vol_reference,
+                vol_clock,
+                include_exercise_today,
+                lookup,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn price_inner<F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
         &self,
         market: &IndexMarket<'_, F>,
         discount: &D,

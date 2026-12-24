@@ -472,4 +472,44 @@ fn no_independent_quote_risk_through_a_rank_deficient_boundary() {
             .collect::<Vec<_>>(),
         [0.25, 0.25, 0.]
     );
+
+    // TapeScope rollback on calibration failure in DatedTrancheMarket::calibrate.
+    let guard = ql_ad::TapeScope::guard_with_capacity(8_192);
+    let u_eq = ql_ad::TapeScope::with_active(|t| t.input(1.3));
+    let u_sr = ql_ad::TapeScope::with_active(|t| t.input(0.2));
+    let mean_tv = ql_ad::TapeScope::with_active(|t| t.input(0.12));
+    let market_tv = DatedTrancheMarket {
+        reference_date: day(0),
+        max_loss: 0.6,
+        index_clock: vec![],
+        pillars: vec![TrancheQuotePillar {
+            date: day(365),
+            index_loss: mean_tv,
+            tranches: [(0., 0.2, u_eq), (0.2, 0.6, u_sr)]
+                .map(|(a, d, q)| {
+                    DatedSyntheticTranche::from_periods(
+                        vec![period(0, 365, 0)],
+                        DayCounter::Act365Fixed,
+                        terms(a, d, 365, ql_ad::TapeVar::from_f64(0.0), q),
+                    )
+                    .unwrap()
+                })
+                .into(),
+        }],
+    };
+    let disc_tv = FlatForwardCurve::new(day(0), ql_ad::TapeVar::from_f64(0.0));
+    let before = ql_ad::TapeScope::with_active(|t| t.len());
+    assert!(
+        market_tv
+            .calibrate(
+                &disc_tv,
+                &DayCounter::Act365Fixed,
+                dates(),
+                grid(),
+                Default::default(),
+            )
+            .is_err()
+    );
+    assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
 }

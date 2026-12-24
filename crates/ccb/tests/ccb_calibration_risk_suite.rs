@@ -5933,3 +5933,216 @@ fn w16_eb_default_closeout_tie_withholds_only_the_affected_lane() {
         assert!(report.sensitivities[1].price.is_some());
     });
 }
+
+#[test]
+fn smooth_ad_cb_par_scale_positive_otm_delta_forced_conversion_and_afv_agreement() {
+    // 1. Par-scale pricing (~100, never ~200) and strictly non-negative equity delta across moneyness.
+    let (contract, mut market) = fixture(10.0);
+    for (spot, expected_lo, expected_hi) in [
+        (3.0, 90.0, 105.0),   // deep OTM: near bond floor (~98), never ~200
+        (7.0, 95.0, 110.0),   // OTM
+        (10.0, 105.0, 120.0), // ATM: bond floor + call (~110), never ~200
+        (15.0, 148.0, 165.0), // ITM
+        (25.0, 248.0, 260.0), // deep ITM: tracks parity (~250)
+    ] {
+        market.spot = spot;
+        market.equity_surface.as_mut().unwrap().spot = spot;
+        let g = smooth_ad_cb_greeks(&contract, &market, 0.05).unwrap();
+        assert!(
+            (expected_lo..=expected_hi).contains(&g.approx_price),
+            "spot={spot}: unexpected price {} not in [{expected_lo}, {expected_hi}]",
+            g.approx_price
+        );
+        assert!(
+            g.delta >= 0.0,
+            "spot={spot}: OTM/ITM delta must be non-negative, got {}",
+            g.delta
+        );
+        if spot >= 5.0 {
+            assert!(
+                g.delta > 0.0,
+                "spot={spot}: delta must be strictly positive, got {}",
+                g.delta
+            );
+        }
+    }
+
+    // 2. Forced conversion parity under issuer call: max(min(V, K_call), parity).
+    let mut callable_spec = contract.spec.spec.clone();
+    callable_spec.issuer_calls.push(IssuerCallWindow {
+        start_date: contract.valuation_date.add_days(1),
+        end_date: callable_spec.maturity_date.add_days(-1),
+        price: 105.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        trigger: None,
+        clean_price: false,
+        call_waivers: vec![],
+    });
+    let callable = resolve_contract(
+        callable_spec.validate().unwrap(),
+        &contract.calendar,
+        contract.valuation_date,
+        None,
+    )
+    .unwrap();
+    // Moderately ITM (parity = 102 < call = 105 < uncalled ~ 112): capped near 105.
+    market.spot = 10.2;
+    market.equity_surface.as_mut().unwrap().spot = 10.2;
+    let capped = smooth_ad_cb_greeks(&callable, &market, 0.02).unwrap();
+    assert!(
+        (capped.approx_price - 105.0).abs() < 0.2,
+        "callable cap mismatch: {}",
+        capped.approx_price
+    );
+    assert!(capped.delta >= 0.0);
+
+    // Forced conversion (parity = 140 > call = 105): holder converts for parity = 140!
+    market.spot = 14.0;
+    market.equity_surface.as_mut().unwrap().spot = 14.0;
+    let forced = smooth_ad_cb_greeks(&callable, &market, 0.02).unwrap();
+    assert!(
+        (forced.approx_price - 140.0).abs() < 0.1,
+        "forced conversion must track parity 140, got {}",
+        forced.approx_price
+    );
+    assert!(
+        (forced.delta - 10.0).abs() < 0.1,
+        "forced conversion delta should approach conversion ratio 10, got {}",
+        forced.delta
+    );
+
+    // 3. eval_smooth_tf_lattice (lattice_ad_cb_greeks) agreement with price_afv_pde
+    // under high hazard when equity_loss == 1.0 (AFV jump-to-zero).
+    let mut zc_spec = contract.spec.spec.clone();
+    zc_spec.coupons.clear();
+    zc_spec.conversion.window_start = zc_spec.maturity_date;
+    let zc_contract = resolve_contract(
+        zc_spec.validate().unwrap(),
+        &contract.calendar,
+        contract.valuation_date,
+        None,
+    )
+    .unwrap();
+    let (_, mut zc_market) = fixture(10.0);
+    zc_market.spot = 11.5;
+    zc_market.equity_surface.as_mut().unwrap().spot = 11.5;
+    zc_market.equity_surface.as_mut().unwrap().flat_volatility = 0.30;
+    // Exact zero-recovery AFV match at high hazard (h = 0.25): equity excess MUST be hazard-discounted!
+    zc_market.credit_recovery = Some(0.0);
+    zc_market
+        .credit_curve
+        .as_mut()
+        .unwrap()
+        .hazard_rates
+        .fill(0.25);
+
+    let afv_zero_rec = price_afv_pde(
+        &zc_contract,
+        &zc_market,
+        &AfvPdeConfig {
+            spot_nodes: 201,
+            time_steps: 160,
+            smoothing_width: 0.0,
+            ..Default::default()
+        },
+        &DiagnosticsRequest::default(),
+    )
+    .unwrap();
+    let lat_zero_rec = lattice_ad_cb_greeks(&zc_contract, &zc_market, 160, 1e-4).unwrap();
+    assert!(
+        (lat_zero_rec.total_price - afv_zero_rec.total_price).abs() < 0.25,
+        "zero-recovery AFV jump-to-zero mismatch: lattice={} vs afv={}",
+        lat_zero_rec.total_price,
+        afv_zero_rec.total_price
+    );
+
+    // Standard 40% recovery high-hazard agreement: close to AFV (not inflated by risk-free equity discounting).
+    zc_market.credit_recovery = Some(0.40);
+    let afv_rec = price_afv_pde(
+        &zc_contract,
+        &zc_market,
+        &AfvPdeConfig {
+            spot_nodes: 201,
+            time_steps: 160,
+            smoothing_width: 0.0,
+            ..Default::default()
+        },
+        &DiagnosticsRequest::default(),
+    )
+    .unwrap();
+    let lat_rec = lattice_ad_cb_greeks(&zc_contract, &zc_market, 160, 1e-4).unwrap();
+    assert!(
+        (lat_rec.total_price - afv_rec.total_price).abs() < 0.25,
+        "40%-recovery AFV mismatch: lattice={} vs afv={}",
+        lat_rec.total_price,
+        afv_rec.total_price
+    );
+
+    // 4. Seasoned CB: expired holder puts and expired/hard-protected issuer calls must not
+    //    floor or cap smooth_ad_cb_greeks.
+    let d = |y, m, d| Date::from_ymd(y, m, d).unwrap();
+    let mut seasoned_spec = contract.spec.spec.clone();
+    seasoned_spec.issue_date = d(2024, 1, 2);
+    seasoned_spec.listing_date = d(2024, 1, 3);
+    seasoned_spec.maturity_date = d(2025, 1, 2);
+    seasoned_spec.coupons = vec![CouponPeriod {
+        start_date: d(2024, 1, 2),
+        end_date: d(2025, 1, 2),
+        payment_date: d(2025, 1, 2),
+        kind: CouponKind::Fixed { rate: 0.02 },
+        day_count: DayCountConvention::Act365Fixed,
+        ex_coupon_days: 0,
+        fixing_date: None,
+    }];
+    seasoned_spec.conversion.window_start = d(2024, 1, 3);
+    seasoned_spec.conversion.window_end = d(2025, 1, 2);
+    seasoned_spec.holder_puts.push(HolderPutWindow {
+        start_date: d(2024, 2, 1),
+        end_date: d(2024, 3, 29),
+        price: 104.0,
+        notice_days: 0,
+        trigger: None,
+        clean_price: false,
+    });
+    seasoned_spec.issuer_calls.push(IssuerCallWindow {
+        start_date: d(2024, 2, 1),
+        end_date: d(2024, 3, 29),
+        price: 102.0,
+        notice_days: 0,
+        hard_protection_until: None,
+        trigger: None,
+        clean_price: false,
+        call_waivers: vec![],
+    });
+    let seasoned = resolve_contract(
+        seasoned_spec.validate().unwrap(),
+        &contract.calendar,
+        d(2024, 7, 1),
+        None,
+    )
+    .unwrap();
+    let mut seasoned_mkt = market.clone();
+    seasoned_mkt.valuation_date = d(2024, 7, 1);
+    seasoned_mkt.discount_curve.reference_date = d(2024, 7, 1);
+    seasoned_mkt.credit_curve.as_mut().unwrap().reference_date = d(2024, 7, 1);
+    seasoned_mkt.equity_surface.as_mut().unwrap().valuation_date = d(2024, 7, 1);
+    seasoned_mkt.spot = 3.0;
+    seasoned_mkt.equity_surface.as_mut().unwrap().spot = 3.0;
+    let g_otm = smooth_ad_cb_greeks(&seasoned, &seasoned_mkt, 0.05).unwrap();
+    assert!(
+        g_otm.approx_price < 101.5 && g_otm.rho < -0.1,
+        "expired put wrongly floored seasoned CB: price={}, rho={}",
+        g_otm.approx_price,
+        g_otm.rho
+    );
+
+    seasoned_mkt.spot = 10.5;
+    seasoned_mkt.equity_surface.as_mut().unwrap().spot = 10.5;
+    let g_itm = smooth_ad_cb_greeks(&seasoned, &seasoned_mkt, 0.05).unwrap();
+    assert!(
+        g_itm.approx_price > 106.0,
+        "expired call wrongly capped seasoned CB: price={}",
+        g_itm.approx_price
+    );
+}

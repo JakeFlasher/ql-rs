@@ -1805,3 +1805,322 @@ fn prdc_checked_ko_gating_principal_ad_and_tape_rollback() {
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
 }
+
+#[test]
+fn prdc_ko_truncates_coupon_upside_at_barrier_and_zeroes_unreachable_strikes() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_fx::{PrdcNoteSpec, try_price_prdc_note_hybrid};
+
+    // Base parameters where K1 = spot * (g_d / g_f) and K2 = spot * ((g_d + cap) / g_f).
+    // With spot = 100, g_f = 0.10, g_d = 0.12, cap = 0.08 => K1 = 120, K2 = 200.
+    let base = PrdcNoteSpec {
+        notional: 100.0,
+        spot_fx: 100.0,
+        r_dom: 0.02,
+        r_for: 0.04,
+        a_dom: 0.05,
+        sigma_dom: 0.006,
+        a_for: 0.08,
+        sigma_for: 0.008,
+        sigma_fx: 0.18,
+        rho_fx_dom: 0.25,
+        rho_fx_for: -0.20,
+        rho_dom_for: 0.30,
+        coupon_times: vec![1.0, 2.0, 3.0],
+        foreign_gearing: 0.10,
+        domestic_gearing: 0.12,
+        coupon_cap: 0.08,
+        fx_knockout_barrier: Some(115.0),
+    };
+
+    // 1. K1 = 120 >= H_KO = 115 (and K1 == H_KO = 120):
+    //    Any surviving path has S_t < H_KO <= K1, so coupon payoff is identically 0!
+    //    Survival probability remains strictly positive (H_KO > spot = 100), so principal is live.
+    for h_ko in [115.0, 120.0] {
+        let spec = PrdcNoteSpec {
+            fx_knockout_barrier: Some(h_ko),
+            ..base.clone()
+        };
+        let no_p = try_price_prdc_note_hybrid(&spec, false).unwrap();
+        let with_p = try_price_prdc_note_hybrid(&spec, true).unwrap();
+        assert_eq!(no_p.expected_coupon_pv, 0.0);
+        assert_eq!(no_p.npv, 0.0);
+        assert_eq!(with_p.expected_coupon_pv, 0.0);
+        assert!(no_p.survival_probability > 0.0 && no_p.survival_probability < 1.0);
+        assert!(with_p.npv > 100.0 * (-0.02_f64 * 3.0).exp());
+    }
+
+    // 2. K1 = 120 < H_KO = 150 < K2 = 200:
+    //    Payoff is strictly truncated at H_KO = 150 (never exceeding g_f * (H_KO - K1) / S0 = 0.03),
+    //    whereas the old unconditional_call_spread * surv leaked upside up to K2 = 200 (0.08).
+    let mid_spec = PrdcNoteSpec {
+        fx_knockout_barrier: Some(150.0),
+        ..base.clone()
+    };
+    let mid_rep = try_price_prdc_note_hybrid(&mid_spec, false).unwrap();
+    // Increasing coupon_cap above (H_KO - K1) * g_f / S0 = 0.03 CANNOT change the KO coupon PV
+    // because any path with S_t >= H_KO is already knocked out!
+    let higher_cap_spec = PrdcNoteSpec {
+        coupon_cap: 0.50,
+        ..mid_spec.clone()
+    };
+    let higher_cap_rep = try_price_prdc_note_hybrid(&higher_cap_spec, false).unwrap();
+    assert!(
+        (mid_rep.expected_coupon_pv - higher_cap_rep.expected_coupon_pv).abs() < 1e-13,
+        "K2 above H_KO must not affect KO coupon PV: {} vs {}",
+        mid_rep.expected_coupon_pv,
+        higher_cap_rep.expected_coupon_pv
+    );
+    // Strict upper bound: each coupon cannot exceed notional * g_f * (H_KO - K1) / S0 * dt * df * surv_i.
+    assert!(mid_rep.expected_coupon_pv > 0.0);
+    let max_per_coupon_sum: f64 = mid_spec
+        .coupon_times
+        .iter()
+        .map(|&t| 100.0 * 0.10 * (150.0 - 120.0) / 100.0 * (-0.02 * t).exp())
+        .sum();
+    assert!(mid_rep.expected_coupon_pv < max_per_coupon_sum);
+
+    // 3. Monotonicity in H_KO and convergence to no-KO price as H_KO -> infinity.
+    let no_ko = try_price_prdc_note_hybrid(
+        &PrdcNoteSpec {
+            fx_knockout_barrier: None,
+            ..base.clone()
+        },
+        false,
+    )
+    .unwrap();
+    let far_ko = try_price_prdc_note_hybrid(
+        &PrdcNoteSpec {
+            fx_knockout_barrier: Some(1e4),
+            ..base.clone()
+        },
+        false,
+    )
+    .unwrap();
+    assert!(mid_rep.expected_coupon_pv < far_ko.expected_coupon_pv);
+    assert!((far_ko.expected_coupon_pv - no_ko.expected_coupon_pv).abs() < 1e-10);
+
+    // 4. Dual<2>, Dual2<2>, and TapeVar AD parity in (spot_fx, fx_knockout_barrier) for K1 < H_KO < K2.
+    let eval_sh = |s: f64, h: f64| {
+        try_price_prdc_note_hybrid(
+            &PrdcNoteSpec {
+                spot_fx: s,
+                fx_knockout_barrier: Some(h),
+                ..mid_spec.clone()
+            },
+            true,
+        )
+        .unwrap()
+        .npv
+    };
+    let d1 = try_price_prdc_note_hybrid(
+        &PrdcNoteSpec {
+            notional: Dual::<2>::from_value(100.0),
+            spot_fx: Dual::variable(100.0, 0),
+            r_dom: Dual::from_value(0.02),
+            r_for: Dual::from_value(0.04),
+            a_dom: Dual::from_value(0.05),
+            sigma_dom: Dual::from_value(0.006),
+            a_for: Dual::from_value(0.08),
+            sigma_for: Dual::from_value(0.008),
+            sigma_fx: Dual::from_value(0.18),
+            rho_fx_dom: Dual::from_value(0.25),
+            rho_fx_for: Dual::from_value(-0.20),
+            rho_dom_for: Dual::from_value(0.30),
+            coupon_times: vec![1.0, 2.0, 3.0],
+            foreign_gearing: Dual::from_value(0.10),
+            domestic_gearing: Dual::from_value(0.12),
+            coupon_cap: Dual::from_value(0.08),
+            fx_knockout_barrier: Some(Dual::variable(150.0, 1)),
+        },
+        true,
+    )
+    .unwrap();
+    let d2 = try_price_prdc_note_hybrid(
+        &PrdcNoteSpec {
+            notional: Dual2::<2>::from_value(100.0),
+            spot_fx: Dual2::variable(100.0, 0),
+            r_dom: Dual2::from_value(0.02),
+            r_for: Dual2::from_value(0.04),
+            a_dom: Dual2::from_value(0.05),
+            sigma_dom: Dual2::from_value(0.006),
+            a_for: Dual2::from_value(0.08),
+            sigma_for: Dual2::from_value(0.008),
+            sigma_fx: Dual2::from_value(0.18),
+            rho_fx_dom: Dual2::from_value(0.25),
+            rho_fx_for: Dual2::from_value(-0.20),
+            rho_dom_for: Dual2::from_value(0.30),
+            coupon_times: vec![1.0, 2.0, 3.0],
+            foreign_gearing: Dual2::from_value(0.10),
+            domestic_gearing: Dual2::from_value(0.12),
+            coupon_cap: Dual2::from_value(0.08),
+            fx_knockout_barrier: Some(Dual2::variable(150.0, 1)),
+        },
+        true,
+    )
+    .unwrap();
+    let hs = 1e-4;
+    let hh = 1e-4;
+    let p0 = eval_sh(100.0, 150.0);
+    let fd_s = (eval_sh(100.0 + hs, 150.0) - eval_sh(100.0 - hs, 150.0)) / (2.0 * hs);
+    let fd_h = (eval_sh(100.0, 150.0 + hh) - eval_sh(100.0, 150.0 - hh)) / (2.0 * hh);
+    let fd_ss = (eval_sh(100.0 + hs, 150.0) - 2.0 * p0 + eval_sh(100.0 - hs, 150.0)) / (hs * hs);
+    let fd_hh = (eval_sh(100.0, 150.0 + hh) - 2.0 * p0 + eval_sh(100.0, 150.0 - hh)) / (hh * hh);
+    assert!((d1.npv.d[0] - fd_s).abs() < 1e-6);
+    assert!((d1.npv.d[1] - fd_h).abs() < 1e-6);
+    assert!((d2.npv.d1[0] - d1.npv.d[0]).abs() < 1e-12);
+    assert!((d2.npv.d2[0][0] - fd_ss).abs() < 1e-4);
+    assert!((d2.npv.d2[1][1] - fd_hh).abs() < 1e-4);
+
+    let guard = TapeScope::guard();
+    let (s_tv, h_tv) = TapeScope::with_active(|t| (t.input(100.0), t.input(150.0)));
+    let tv = try_price_prdc_note_hybrid(
+        &PrdcNoteSpec {
+            notional: TapeVar::from_f64(100.0),
+            spot_fx: s_tv,
+            r_dom: TapeVar::from_f64(0.02),
+            r_for: TapeVar::from_f64(0.04),
+            a_dom: TapeVar::from_f64(0.05),
+            sigma_dom: TapeVar::from_f64(0.006),
+            a_for: TapeVar::from_f64(0.08),
+            sigma_for: TapeVar::from_f64(0.008),
+            sigma_fx: TapeVar::from_f64(0.18),
+            rho_fx_dom: TapeVar::from_f64(0.25),
+            rho_fx_for: TapeVar::from_f64(-0.20),
+            rho_dom_for: TapeVar::from_f64(0.30),
+            coupon_times: vec![1.0, 2.0, 3.0],
+            foreign_gearing: TapeVar::from_f64(0.10),
+            domestic_gearing: TapeVar::from_f64(0.12),
+            coupon_cap: TapeVar::from_f64(0.08),
+            fx_knockout_barrier: Some(h_tv),
+        },
+        true,
+    )
+    .unwrap();
+    let tape = guard.stop().expect("active tape");
+    let grad = tape.gradient_from(tv.npv);
+    assert!((grad.gradient(s_tv) - d1.npv.d[0]).abs() < 1e-11);
+    assert!((grad.gradient(h_tv) - d1.npv.d[1]).abs() < 1e-11);
+}
+
+#[test]
+fn clark_fx_forward_volatility_agreement_uses_foreign_df_and_pct_of_spot_convention() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+    use ql_fx::{
+        ClarkFxForwardVolAgreementSpec, evaluate_clark_fx_forward_volatility_agreement,
+        garman_kohlhagen_price,
+    };
+
+    let spec = ClarkFxForwardVolAgreementSpec {
+        spot_fx: 1.15,
+        domestic_rate_rd: 0.05,
+        foreign_rate_rf: 0.02,
+        front_expiry_t1: 0.5,
+        back_expiry_t2: 1.5,
+        atm_vol_t1: 0.14,
+        atm_vol_t2: 0.18,
+        smile_convexity_adj_bps: 25.0,
+    };
+    let rep = evaluate_clark_fx_forward_volatility_agreement(&spec);
+    let tau = spec.back_expiry_t2 - spec.front_expiry_t1;
+    let fwd_var = (spec.atm_vol_t2 * spec.atm_vol_t2 * spec.back_expiry_t2
+        - spec.atm_vol_t1 * spec.atm_vol_t1 * spec.front_expiry_t1)
+        / tau;
+    let fwd_vol = fwd_var.sqrt();
+    let fva_strike = fwd_vol + spec.smile_convexity_adj_bps * 1e-4;
+    let df_f_t2 = (-spec.foreign_rate_rf * spec.back_expiry_t2).exp();
+    let s = fva_strike * tau.sqrt();
+    let expected_straddle_pct =
+        2.0 * df_f_t2 * (ql_math::norm_cdf(0.5 * s) - ql_math::norm_cdf(-0.5 * s));
+    assert!((rep.forward_atm_implied_vol - fwd_vol).abs() < 1e-14);
+    assert!((rep.fva_fair_vol_strike - fva_strike).abs() < 1e-14);
+    assert!((rep.forward_start_atm_straddle_pct - expected_straddle_pct).abs() < 1e-14);
+
+    // Convention check: `% of S0` value is invariant to S0 and r_d, and depends on e^{-r_f T2}.
+    let rep_diff_s_rd =
+        evaluate_clark_fx_forward_volatility_agreement(&ClarkFxForwardVolAgreementSpec {
+            spot_fx: 150.0,
+            domestic_rate_rd: 0.11,
+            ..spec
+        });
+    assert!(
+        (rep.forward_start_atm_straddle_pct - rep_diff_s_rd.forward_start_atm_straddle_pct).abs()
+            < 1e-15
+    );
+
+    // Exact Garman-Kohlhagen forward-start identity:
+    // At T1 with strike set to F(T1, T2) = S_{T1} e^{(r_d - r_f)(T2 - T1)}, the T1 straddle
+    // value is linear in S_{T1}, so its t=0 PV / S0 equals e^{-r_f T1} * GK_straddle(1, e^{(r_d-r_f)tau}, sigma, tau)
+    // = 2 e^{-r_f T2} (Phi(d1) - Phi(d2)).
+    let k_rel = ((spec.domestic_rate_rd - spec.foreign_rate_rf) * tau).exp();
+    let gk_rel_straddle = garman_kohlhagen_price(
+        1.0,
+        k_rel,
+        fva_strike,
+        tau,
+        spec.domestic_rate_rd,
+        spec.foreign_rate_rf,
+        true,
+    ) + garman_kohlhagen_price(
+        1.0,
+        k_rel,
+        fva_strike,
+        tau,
+        spec.domestic_rate_rd,
+        spec.foreign_rate_rf,
+        false,
+    );
+    let expected_from_gk = (-spec.foreign_rate_rf * spec.front_expiry_t1).exp() * gk_rel_straddle;
+    assert!((rep.forward_start_atm_straddle_pct - expected_from_gk).abs() < 1e-13);
+
+    // Dual, Dual2, and TapeVar AD wrt foreign_rate_rf and atm_vol_t2 match analytic derivatives.
+    let d1 = evaluate_clark_fx_forward_volatility_agreement(&ClarkFxForwardVolAgreementSpec {
+        spot_fx: Dual::<2>::from_value(1.15),
+        domestic_rate_rd: Dual::from_value(0.05),
+        foreign_rate_rf: Dual::variable(0.02, 0),
+        front_expiry_t1: Dual::from_value(0.5),
+        back_expiry_t2: Dual::from_value(1.5),
+        atm_vol_t1: Dual::from_value(0.14),
+        atm_vol_t2: Dual::variable(0.18, 1),
+        smile_convexity_adj_bps: Dual::from_value(25.0),
+    });
+    let d2 = evaluate_clark_fx_forward_volatility_agreement(&ClarkFxForwardVolAgreementSpec {
+        spot_fx: Dual2::<2>::from_value(1.15),
+        domestic_rate_rd: Dual2::from_value(0.05),
+        foreign_rate_rf: Dual2::variable(0.02, 0),
+        front_expiry_t1: Dual2::from_value(0.5),
+        back_expiry_t2: Dual2::from_value(1.5),
+        atm_vol_t1: Dual2::from_value(0.14),
+        atm_vol_t2: Dual2::variable(0.18, 1),
+        smile_convexity_adj_bps: Dual2::from_value(25.0),
+    });
+    // d/d(r_f) [straddle_pct] == -T2 * straddle_pct, d^2/d(r_f)^2 == T2^2 * straddle_pct.
+    assert!(
+        (d1.forward_start_atm_straddle_pct.d[0]
+            + spec.back_expiry_t2 * rep.forward_start_atm_straddle_pct)
+            .abs()
+            < 1e-14
+    );
+    assert!(
+        (d2.forward_start_atm_straddle_pct.d2[0][0]
+            - spec.back_expiry_t2 * spec.back_expiry_t2 * rep.forward_start_atm_straddle_pct)
+            .abs()
+            < 1e-14
+    );
+    let guard = TapeScope::guard();
+    let (rf_tv, v2_tv) = TapeScope::with_active(|t| (t.input(0.02), t.input(0.18)));
+    let tv = evaluate_clark_fx_forward_volatility_agreement(&ClarkFxForwardVolAgreementSpec {
+        spot_fx: TapeVar::from_f64(1.15),
+        domestic_rate_rd: TapeVar::from_f64(0.05),
+        foreign_rate_rf: rf_tv,
+        front_expiry_t1: TapeVar::from_f64(0.5),
+        back_expiry_t2: TapeVar::from_f64(1.5),
+        atm_vol_t1: TapeVar::from_f64(0.14),
+        atm_vol_t2: v2_tv,
+        smile_convexity_adj_bps: TapeVar::from_f64(25.0),
+    });
+    let tape = guard.stop().expect("active tape");
+    let grad = tape.gradient_from(tv.forward_start_atm_straddle_pct);
+    assert!((grad.gradient(rf_tv) - d1.forward_start_atm_straddle_pct.d[0]).abs() < 1e-14);
+    assert!((grad.gradient(v2_tv) - d1.forward_start_atm_straddle_pct.d[1]).abs() < 1e-14);
+}

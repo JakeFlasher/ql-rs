@@ -697,14 +697,14 @@ pub fn prepare_frtb_drc_clearing_bnb<const Q: usize>(
 
 #[derive(Clone, Copy)]
 pub(super) struct BlockCoords {
-    route_idx: usize,
-    book_idx: usize,
-    lot_idx: usize,
-    overlay_idx: usize,
+    pub(super) route_idx: usize,
+    pub(super) book_idx: usize,
+    pub(super) lot_idx: usize,
+    pub(super) overlay_idx: usize,
 }
 
 #[inline]
-fn encode_indices<const Q: usize>(
+pub(super) fn encode_indices<const Q: usize>(
     p: &PreparedFrtbDrcClearingBnb<Q>,
     block: BlockCoords,
     hedge: usize,
@@ -726,7 +726,7 @@ fn encode_indices<const Q: usize>(
         + fund
 }
 
-fn decode<const Q: usize>(
+pub(super) fn decode<const Q: usize>(
     p: &PreparedFrtbDrcClearingBnb<Q>,
     rank: usize,
 ) -> FrtbDrcClearingDecision {
@@ -772,7 +772,6 @@ struct LeafJets<T: Real> {
     drc_gross_long_jtd: T,
     drc_gross_abs_short_jtd: T,
     qccp_capital: Option<T>,
-    #[cfg(test)]
     route_capital: T,
 }
 
@@ -980,7 +979,6 @@ fn build_leaf_jets_boxed<T: Real>(
             drc_gross_long_jtd: *drc_gross_long_jtd,
             drc_gross_abs_short_jtd: *drc_gross_abs_short_jtd,
             qccp_capital,
-            #[cfg(test)]
             route_capital: *route_capital,
         }),
         cap_status,
@@ -1481,16 +1479,14 @@ fn iv_drc_charge<const Q: usize>(
 }
 
 #[derive(Clone, Copy)]
-struct SubtreeBounds {
-    route_cap_lo: f64,
-    #[cfg(test)]
-    route_cap_hi: f64,
-    obj_lo: f64,
-    #[cfg(test)]
-    obj_hi: f64,
+pub(super) struct SubtreeBounds {
+    pub(super) route_cap_lo: f64,
+    pub(super) route_cap_hi: f64,
+    pub(super) obj_lo: f64,
+    pub(super) obj_hi: f64,
 }
 
-fn iv_eval_subtree<const Q: usize>(
+pub(super) fn iv_eval_subtree<const Q: usize>(
     p: &PreparedFrtbDrcClearingBnb<Q>,
     block: BlockCoords,
     h_range: Range<usize>,
@@ -1538,19 +1534,29 @@ fn iv_eval_subtree<const Q: usize>(
     ));
     match (route_cap, obj) {
         (Iv::Finite { lo: r_lo, hi: r_hi }, Iv::Finite { lo: o_lo, hi: o_hi }) => {
-            #[cfg(not(test))]
-            let _ = (r_hi, o_hi);
             Some(SubtreeBounds {
                 route_cap_lo: r_lo,
-                #[cfg(test)]
                 route_cap_hi: r_hi,
                 obj_lo: o_lo,
-                #[cfg(test)]
                 obj_hi: o_hi,
             })
         }
         _ => None,
     }
+}
+
+pub(super) fn prepared_axes<const Q: usize>(
+    p: &PreparedFrtbDrcClearingBnb<Q>,
+) -> &FrtbDrcClearingAxes {
+    &p.axes
+}
+
+pub(super) fn eval_leaf_route_and_objective_scalar<const Q: usize>(
+    p: &PreparedFrtbDrcClearingBnb<Q>,
+    dec: &FrtbDrcClearingDecision,
+) -> Result<(f64, f64), FrtbDrcClearingBnbError> {
+    let leaf = eval_leaf_generic::<f64, Q>(p, dec, |raw, _| raw)?;
+    Ok((leaf.jets.route_capital, leaf.jets.objective))
 }
 
 impl<const Q: usize> ClearingSubtreeProblem<Q> for PreparedFrtbDrcClearingBnb<Q> {
@@ -1981,219 +1987,4 @@ pub fn evaluate_frtb_drc_clearing_decision<const Q: usize>(
     Ok(evaluate_problem_leaf_outcome(prepared, rank)?
         .ok()
         .map(|b| into_winner(*b)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cb_ascot_xva::qccp_clearing_frtb_bnb::QccpClearingQuoteCoordinate;
-    use ql_time::Date;
-    use ql_xva::{
-        FrtbSbmBucket, FrtbSbmRegulatoryProfile, FrtbSbmRiskClass, QccpAccountEad,
-        QccpClientProtection, QccpDefaultFund, QccpRegulatoryProfile, QccpSubAccountIdentity,
-    };
-
-    #[test]
-    fn subtree_interval_enclosures_contain_every_leaf_across_sub_boxes() {
-        let spec = FrtbDrcClearingBnbSpec::<2> {
-            context: QccpClearingFrtbContext {
-                as_of: Date::from_ymd(2026, 3, 2).unwrap(),
-                scenario_tag: "Medium".into(),
-                reporting_currency: "USD".into(),
-                parameter_version: "mar22".into(),
-                quotes: vec![
-                    QccpClearingQuoteCoordinate {
-                        id: "q0".into(),
-                        raw_value: 0.01,
-                        unit: 0.0001,
-                        display_bump: 1.0,
-                    },
-                    QccpClearingQuoteCoordinate {
-                        id: "q1".into(),
-                        raw_value: 0.015,
-                        unit: 0.0001,
-                        display_bump: 1.0,
-                    },
-                ],
-            },
-            sbm: FrtbSbmSpec {
-                profile: FrtbSbmRegulatoryProfile::BaselMar21,
-                buckets: vec![FrtbSbmBucket {
-                    risk_class: FrtbSbmRiskClass::CsrNonSec,
-                    bucket_id: 1,
-                    delta_sensitivities: vec![8.0, -3.0],
-                    delta_risk_weights: vec![0.03, 0.04],
-                    vega_sensitivities: vec![1.2, 0.7],
-                    vega_risk_weights: vec![0.25, 0.25],
-                    curvature_up_pnl: vec![-0.05, -0.02],
-                    curvature_down_pnl: vec![-0.08, -0.04],
-                    curvature_shock_weights: vec![0.03, 0.04],
-                    intra_bucket_corr: vec![1.0, 0.5, 0.5, 1.0],
-                }],
-                inter_bucket_corr: vec![],
-                exotic_residual_notionals: vec![20.0],
-                other_residual_notionals: vec![40.0],
-            },
-            drc: FrtbDrcSpec {
-                profile: FrtbDrcRegulatoryProfile::BaselMar22,
-                positions: vec![
-                    FrtbDrcPosition {
-                        position_id: "cb-long".into(),
-                        obligor_id: "corp-a".into(),
-                        bucket: FrtbDrcBucket::Corporates,
-                        credit_quality: FrtbDrcCreditQuality::Bb,
-                        sovereign_zero_rw_exempt: false,
-                        maturity_years: 0.8,
-                        instrument: FrtbDrcInstrumentKind::ConvertibleBond {
-                            is_long: true,
-                            debt_seniority: FrtbDrcSeniority::SeniorDebt,
-                            face_notional: 100.0,
-                            dirty_market_value: 118.0,
-                            embedded_conversion_option_value: 22.0,
-                        },
-                    },
-                    FrtbDrcPosition {
-                        position_id: "eq-long".into(),
-                        obligor_id: "corp-b".into(),
-                        bucket: FrtbDrcBucket::Corporates,
-                        credit_quality: FrtbDrcCreditQuality::Bbb,
-                        sovereign_zero_rw_exempt: false,
-                        maturity_years: 1.0,
-                        instrument: FrtbDrcInstrumentKind::CashEquity {
-                            is_long: true,
-                            market_value: 50.0,
-                            quarter_year_horizon: false,
-                        },
-                    },
-                ],
-            },
-            drc_overlays: vec![
-                FrtbDrcHedgeOverlay {
-                    overlay_id: "unhedged".into(),
-                    legs: vec![],
-                    execution_carry_cost: 0.0,
-                },
-                FrtbDrcHedgeOverlay {
-                    overlay_id: "partial-eq-put".into(),
-                    legs: vec![FrtbDrcHedgeLegSpec {
-                        leg_id: "put-a".into(),
-                        obligor_id: "corp-a".into(),
-                        bucket: FrtbDrcBucket::Corporates,
-                        credit_quality: FrtbDrcCreditQuality::Bb,
-                        sovereign_zero_rw_exempt: false,
-                        seniority: FrtbDrcSeniority::Equity,
-                        maturity_years: 0.8,
-                        protection_notional: 30.0,
-                    }],
-                    execution_carry_cost: 0.25,
-                },
-            ],
-            qccp: QccpSpec {
-                profile: QccpRegulatoryProfile::BaselCre54,
-                accounts: vec![
-                    QccpAccountEad {
-                        account_id: "house".into(),
-                        member_id: "cm-1".into(),
-                        identity: QccpSubAccountIdentity::House,
-                        ead: 80.0,
-                        client_protection: None,
-                    },
-                    QccpAccountEad {
-                        account_id: "client".into(),
-                        member_id: "cm-1".into(),
-                        identity: QccpSubAccountIdentity::Client,
-                        ead: 60.0,
-                        client_protection: Some(QccpClientProtection::Unprotected),
-                    },
-                ],
-                default_funds: vec![QccpDefaultFund {
-                    member_id: "cm-1".into(),
-                    member_prefunded: 12.0,
-                    ccp_own_prefunded: 20.0,
-                }],
-                non_qccp_cap: None,
-            },
-            axes: FrtbDrcClearingAxes {
-                routes: vec![
-                    QccpClearingFrtbRoute::Bilateral,
-                    QccpClearingFrtbRoute::Qccp,
-                ],
-                books: vec![QccpClearingFrtbBook::Trading, QccpClearingFrtbBook::Banking],
-                compression_lots: vec![0, 1],
-                drc_hedge_overlays: vec![0, 1],
-                quote_hedges: vec![vec![0.0, 0.0], vec![0.01, 0.01], vec![0.03, 0.02]],
-                client_account_routes: vec![None, Some(1)],
-                default_fund_routes: vec![0],
-            },
-            capital_cap: None,
-        };
-
-        let p = prepare_frtb_drc_clearing_bnb(&spec).unwrap();
-        let mut scratch = IvScratch::new(2);
-        let mut certified_boxes = 0usize;
-
-        for r_idx in 0..p.axes.routes.len() {
-            for b_idx in 0..p.axes.books.len() {
-                for l_idx in 0..p.axes.compression_lots.len() {
-                    for o_idx in 0..p.axes.drc_hedge_overlays.len() {
-                        let block = BlockCoords {
-                            route_idx: r_idx,
-                            book_idx: b_idx,
-                            lot_idx: l_idx,
-                            overlay_idx: o_idx,
-                        };
-                        for h0 in 0..p.axes.quote_hedges.len() {
-                            for h1 in (h0 + 1)..=p.axes.quote_hedges.len() {
-                                for a0 in 0..p.axes.client_account_routes.len() {
-                                    for a1 in (a0 + 1)..=p.axes.client_account_routes.len() {
-                                        if let Some(bounds) = iv_eval_subtree(
-                                            &p,
-                                            block,
-                                            h0..h1,
-                                            a0..a1,
-                                            0..1,
-                                            &mut scratch,
-                                        ) {
-                                            certified_boxes += 1;
-                                            for h in h0..h1 {
-                                                for a in a0..a1 {
-                                                    let rank = encode_indices(&p, block, h, a, 0);
-                                                    let dec = decode(&p, rank);
-                                                    let leaf = eval_leaf_generic::<f64, 2>(
-                                                        &p,
-                                                        &dec,
-                                                        |raw, _| raw,
-                                                    )
-                                                    .unwrap();
-                                                    assert!(
-                                                        bounds.route_cap_lo
-                                                            <= leaf.jets.route_capital
-                                                            && leaf.jets.route_capital
-                                                                <= bounds.route_cap_hi,
-                                                        "route_capital={} outside [{}, {}]",
-                                                        leaf.jets.route_capital,
-                                                        bounds.route_cap_lo,
-                                                        bounds.route_cap_hi
-                                                    );
-                                                    assert!(
-                                                        bounds.obj_lo <= leaf.jets.objective
-                                                            && leaf.jets.objective <= bounds.obj_hi,
-                                                        "objective={} outside [{}, {}]",
-                                                        leaf.jets.objective,
-                                                        bounds.obj_lo,
-                                                        bounds.obj_hi
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        assert!(certified_boxes > 100);
-    }
 }

@@ -53,6 +53,10 @@ pub enum MultiAssetExpr {
     Div(Box<Self>, Box<Self>),
     Max(Box<Self>, Box<Self>),
     Min(Box<Self>, Box<Self>),
+    Ln(Box<Self>),
+    Exp(Box<Self>),
+    Sqrt(Box<Self>),
+    Abs(Box<Self>),
     /// C2 Hermite barrier/switch.  It is smooth on the transition band and
     /// exactly 0/1 outside it.
     Barrier {
@@ -98,6 +102,18 @@ impl MultiAssetExpr {
     }
     pub fn min(self, rhs: Self) -> Self {
         Self::Min(Box::new(self), Box::new(rhs))
+    }
+    pub fn ln(self) -> Self {
+        Self::Ln(Box::new(self))
+    }
+    pub fn exp(self) -> Self {
+        Self::Exp(Box::new(self))
+    }
+    pub fn sqrt(self) -> Self {
+        Self::Sqrt(Box::new(self))
+    }
+    pub fn abs(self) -> Self {
+        Self::Abs(Box::new(self))
     }
     pub fn barrier(self, threshold: f64, half_width: f64) -> Self {
         Self::Barrier {
@@ -172,6 +188,22 @@ pub enum SsaOpcode {
         dst: u16,
         a: u16,
         b: u16,
+    },
+    Ln {
+        dst: u16,
+        x: u16,
+    },
+    Exp {
+        dst: u16,
+        x: u16,
+    },
+    Sqrt {
+        dst: u16,
+        x: u16,
+    },
+    Abs {
+        dst: u16,
+        x: u16,
     },
     SmoothBarrier {
         dst: u16,
@@ -333,6 +365,10 @@ enum SsaKey {
     Div(u16, u16),
     Max(u16, u16),
     Min(u16, u16),
+    Ln(u16),
+    Exp(u16),
+    Sqrt(u16),
+    Abs(u16),
     SmoothBarrier {
         x: u16,
         threshold: u64,
@@ -483,6 +519,22 @@ impl CompileState {
                 |dst, a, b| SsaOpcode::Min { dst, a, b },
                 cfg,
             ),
+            MultiAssetExpr::Ln(x) => {
+                let rx = self.emit(x, cfg)?;
+                self.intern(SsaKey::Ln(rx), |dst| SsaOpcode::Ln { dst, x: rx })
+            }
+            MultiAssetExpr::Exp(x) => {
+                let rx = self.emit(x, cfg)?;
+                self.intern(SsaKey::Exp(rx), |dst| SsaOpcode::Exp { dst, x: rx })
+            }
+            MultiAssetExpr::Sqrt(x) => {
+                let rx = self.emit(x, cfg)?;
+                self.intern(SsaKey::Sqrt(rx), |dst| SsaOpcode::Sqrt { dst, x: rx })
+            }
+            MultiAssetExpr::Abs(x) => {
+                let rx = self.emit(x, cfg)?;
+                self.intern(SsaKey::Abs(rx), |dst| SsaOpcode::Abs { dst, x: rx })
+            }
             MultiAssetExpr::Barrier {
                 x,
                 threshold,
@@ -578,6 +630,16 @@ fn fold_constant(e: &MultiAssetExpr, cfg: &SsaCompiler) -> Option<f64> {
         MultiAssetExpr::Div(a, b) => Some(fold_constant(a, cfg)? / fold_constant(b, cfg)?),
         MultiAssetExpr::Max(a, b) => Some(fold_constant(a, cfg)?.max(fold_constant(b, cfg)?)),
         MultiAssetExpr::Min(a, b) => Some(fold_constant(a, cfg)?.min(fold_constant(b, cfg)?)),
+        MultiAssetExpr::Ln(x) => {
+            let v = fold_constant(x, cfg)?;
+            (v > 0.0).then(|| v.ln())
+        }
+        MultiAssetExpr::Exp(x) => Some(fold_constant(x, cfg)?.exp()),
+        MultiAssetExpr::Sqrt(x) => {
+            let v = fold_constant(x, cfg)?;
+            (v >= 0.0).then(|| v.sqrt())
+        }
+        MultiAssetExpr::Abs(x) => Some(fold_constant(x, cfg)?.abs()),
         MultiAssetExpr::Barrier {
             x,
             threshold,
@@ -651,6 +713,10 @@ impl SsaProgram {
                 | SsaOpcode::Div { dst, a, b }
                 | SsaOpcode::Max { dst, a, b }
                 | SsaOpcode::Min { dst, a, b } => (dst as usize, defined(a) && defined(b)),
+                SsaOpcode::Ln { dst, x }
+                | SsaOpcode::Exp { dst, x }
+                | SsaOpcode::Sqrt { dst, x }
+                | SsaOpcode::Abs { dst, x } => (dst as usize, defined(x)),
                 SsaOpcode::SmoothBarrier {
                     dst,
                     x,
@@ -778,6 +844,26 @@ impl SsaProgram {
                         regs[dst as usize][i] = regs[a as usize][i].min(regs[b as usize][i]);
                     }
                 }
+                SsaOpcode::Ln { dst, x } => {
+                    for i in 0..n {
+                        regs[dst as usize][i] = regs[x as usize][i].ln();
+                    }
+                }
+                SsaOpcode::Exp { dst, x } => {
+                    for i in 0..n {
+                        regs[dst as usize][i] = regs[x as usize][i].exp();
+                    }
+                }
+                SsaOpcode::Sqrt { dst, x } => {
+                    for i in 0..n {
+                        regs[dst as usize][i] = regs[x as usize][i].sqrt();
+                    }
+                }
+                SsaOpcode::Abs { dst, x } => {
+                    for i in 0..n {
+                        regs[dst as usize][i] = regs[x as usize][i].abs();
+                    }
+                }
                 SsaOpcode::SmoothBarrier {
                     dst,
                     x,
@@ -874,8 +960,8 @@ impl SsaProgram {
     }
 }
 
-/// Return the fitted coefficients and the lower factor reused by the VJP.
-fn fit_ridge<T: Real>(
+/// Return the fitted coefficients and the lower Cholesky factor reused by the VJP.
+pub(crate) fn fit_ridge<T: Real>(
     phi: &[T],
     y: &[T],
     n_rows: usize,
@@ -983,6 +1069,43 @@ pub fn regression_vjp(
     }
     if bar_phi.iter().any(|g| !g.is_finite()) || bar_y.iter().any(|g| !g.is_finite()) {
         return Err(ScriptingCompileError::NonFinite("regression VJP output"));
+    }
+    Ok((bar_phi, bar_y))
+}
+
+/// Reverse VJP for ridge regression with respect to an upstream adjoint `bar_beta`
+/// directly on the fitted regression vector `beta = (Phi^T Phi + ridge I)^{-1} Phi^T y`,
+/// reusing the cached Cholesky factor `lower`. Returns `(bar_phi, bar_y)`.
+pub(crate) fn ridge_beta_vjp(
+    phi: &[f64],
+    y: &[f64],
+    beta: &[f64],
+    lower: &[f64],
+    bar_beta: &[f64],
+    n_rows: usize,
+    k: usize,
+) -> Result<(Vec<f64>, Vec<f64>), ScriptingCompileError> {
+    if bar_beta.len() != k || beta.len() != k || n_rows * k != phi.len() || y.len() != n_rows {
+        return Err(ScriptingCompileError::InvalidInput(
+            "ridge beta VJP dimensions".into(),
+        ));
+    }
+    if bar_beta.iter().any(|v| !v.is_finite()) {
+        return Err(ScriptingCompileError::NonFinite("ridge beta VJP adjoint"));
+    }
+    let v = cholesky_solve_from_factor(lower, bar_beta.to_vec())?;
+    let mut bar_phi = vec![0.0; phi.len()];
+    let mut bar_y = vec![0.0; n_rows];
+    for row in 0..n_rows {
+        let fitted = (0..k).map(|j| phi[row * k + j] * beta[j]).sum::<f64>();
+        let phiv = (0..k).map(|j| phi[row * k + j] * v[j]).sum::<f64>();
+        bar_y[row] = phiv;
+        for j in 0..k {
+            bar_phi[row * k + j] = (y[row] - fitted) * v[j] - phiv * beta[j];
+        }
+    }
+    if bar_phi.iter().any(|g| !g.is_finite()) || bar_y.iter().any(|g| !g.is_finite()) {
+        return Err(ScriptingCompileError::NonFinite("ridge beta VJP output"));
     }
     Ok((bar_phi, bar_y))
 }

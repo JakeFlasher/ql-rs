@@ -97,6 +97,7 @@ registry covers 25 additional parity checks. See the
 ```sh
 # Print measurements
 cargo run -p ql-benches --release --locked -- --scale 1
+cargo run -p ql-benches --release --locked -- --extended --scale 1
 cargo bench -p ql-benches --locked
 # Replace the scorecard only when publishing results
 cargo run -p ql-benches --release --locked -- --write-report --scale 5

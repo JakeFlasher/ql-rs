@@ -454,7 +454,12 @@ pub struct EverestOptionSpec<T: Real = f64> {
 
 pub fn price_everest_option_mc_ad<T: Real>(s: &EverestOptionSpec<T>, paths: usize) -> T {
     let m = s.spots.len().min(s.vols.len());
-    if m == 0 {
+    if m == 0
+        || s.spots
+            .iter()
+            .take(m)
+            .any(|spot| !spot.all_lanes_finite() || spot.val() <= 0.0)
+    {
         return T::zero();
     }
     let n_paths = paths.max(2);
@@ -475,8 +480,7 @@ pub fn price_everest_option_mc_ad<T: Real>(s: &EverestOptionSpec<T>, paths: usiz
     let mut sum = T::zero();
     let mut z_raw = vec![0.0; m];
     let mut rets = vec![T::zero(); m];
-    let spot0 = s.spots[0].max_val(T::from_f64(1e-12));
-    let spot_ratio: Vec<T> = s.spots.iter().take(m).map(|&spot| spot / spot0).collect();
+    // Each asset's Everest relative performance is S_i(T) / S_i(0), independent of S_i(0) > 0.
     let drift_t: Vec<T> = s
         .vols
         .iter()
@@ -499,7 +503,7 @@ pub fn price_everest_option_mc_ad<T: Real>(s: &EverestOptionSpec<T>, paths: usiz
         let mut r_min = f64::INFINITY;
         for (i, &zi) in z_raw.iter().enumerate().take(m) {
             let dw = b_orth * (zi - z_mean) + a_comm * z_mean;
-            let r_i = spot_ratio[i] * (drift_t[i] + vol_sqrt_t[i] * dw).exp();
+            let r_i = (drift_t[i] + vol_sqrt_t[i] * dw).exp();
             r_min = r_min.min(r_i.val());
             rets[i] = r_i;
         }

@@ -1,6 +1,6 @@
 //! Hagan's implied parallel or exponentially decaying shift of the index
 //! forwarding curve. This mapping does not incorporate collateral discounting.
-use ql_ad::{Real, try_ift_lift_1d};
+use ql_ad::{Real, TapeScope, try_ift_lift_1d};
 use ql_curves::{CashflowDiscount, DatedCashflowError, FixedCouponPeriod, YieldTermStructure};
 use ql_math::brent_solve;
 use ql_time::{Date, DayCounter};
@@ -43,6 +43,28 @@ impl<T: Real> HaganShiftMapping<T> {
     /// Zero mean reversion is the parallel shift. Shapes use differences of
     /// absolute index fixed-clock times; forward DFs use the curve's own clock.
     pub fn new<C: YieldTermStructure<T> + ?Sized>(
+        swap_start: Date,
+        coupon_payment: Date,
+        fixed_leg: &[FixedCouponPeriod],
+        forward: &C,
+        forward_clock: &DayCounter,
+        fixed_clock: &DayCounter,
+        mean_reversion: T,
+    ) -> Result<Self, HaganShiftError> {
+        TapeScope::rollback_on_err(|| {
+            Self::new_inner(
+                swap_start,
+                coupon_payment,
+                fixed_leg,
+                forward,
+                forward_clock,
+                fixed_clock,
+                mean_reversion,
+            )
+        })
+    }
+
+    fn new_inner<C: YieldTermStructure<T> + ?Sized>(
         swap_start: Date,
         coupon_payment: Date,
         fixed_leg: &[FixedCouponPeriod],
@@ -111,6 +133,10 @@ impl<T: Real> HaganShiftMapping<T> {
     /// G, dG/dR and d²G/dR² at the supplied rate. All three retain the AD
     /// dependence of the calibrated shift on the forwarding curve and rate.
     pub fn value_derivatives(&self, rate: T) -> Result<(T, T, T), HaganShiftError> {
+        TapeScope::rollback_on_err(|| self.value_derivatives_inner(rate))
+    }
+
+    fn value_derivatives_inner(&self, rate: T) -> Result<(T, T, T), HaganShiftError> {
         if !rate.all_lanes_finite() {
             return Err(HaganShiftError::RateDomain);
         }

@@ -954,6 +954,7 @@ impl InstitutionalOreaDesk {
         let (cb, ob, fb, mult) = match self.scenario {
             ScenarioKind::Normal => (0.0, 0.0, 0.0, 1.00),
             ScenarioKind::RatesPlus50Bp => (0.0010, 0.0005, 0.0005, 1.25),
+            ScenarioKind::CurveInversion => (0.0020, 0.0010, 0.0010, 1.30),
             ScenarioKind::EquityCrashMinus15Pct => (0.0040, 0.0020, 0.0020, 1.55),
             ScenarioKind::CreditWideningPlus100Bp => (0.0100, 0.0050, 0.0050, 1.40),
             ScenarioKind::StagflationPlus150Bp => (0.0075, 0.0035, 0.0035, 1.75),
@@ -1420,6 +1421,36 @@ fn shift_quotes(m: &mut MultiCurveMarketSnapshot, rate_shift: f64, basis_shift: 
     }
 }
 
+fn twist_quotes(m: &mut MultiCurveMarketSnapshot) {
+    let as_of = m.ref_date;
+    for g in &mut m.curve_groups {
+        for (inst, q) in g.instruments.iter().zip(g.quotes.iter_mut()) {
+            let tenor_shift = |end: Date| {
+                let yrs = (end - as_of) as f64 / 365.0;
+                if yrs <= 1.25 {
+                    0.0100
+                } else if yrs <= 2.5 {
+                    0.0040
+                } else {
+                    -0.0025
+                }
+            };
+            match inst {
+                MultiCurveInstrument::Deposit { end, .. }
+                | MultiCurveInstrument::Fra {
+                    fixing_end: end, ..
+                }
+                | MultiCurveInstrument::OisSwap { end, .. }
+                | MultiCurveInstrument::DiscountedIrs { end, .. } => *q += tenor_shift(*end),
+                MultiCurveInstrument::OvernightFuture { .. } => *q -= 1.0,
+                MultiCurveInstrument::XccyBasisFloat { .. }
+                | MultiCurveInstrument::TenorBasis { .. }
+                | MultiCurveInstrument::Custom { .. } => {}
+            }
+        }
+    }
+}
+
 fn apply_scenario_shock(
     base: &MultiCurveMarketSnapshot,
     s: ScenarioKind,
@@ -1428,6 +1459,7 @@ fn apply_scenario_shock(
     match s {
         ScenarioKind::Normal => {}
         ScenarioKind::RatesPlus50Bp => shift_quotes(&mut m, 0.0050, 0.0),
+        ScenarioKind::CurveInversion => twist_quotes(&mut m),
         ScenarioKind::EquityCrashMinus15Pct => {
             m.eq_spots.iter_mut().for_each(|x| *x *= 0.85);
             m.eq_vols.iter_mut().for_each(|x| *x *= 1.35);

@@ -154,14 +154,13 @@ pub fn evaluate_clark_fx_forward_volatility_agreement<T: Real>(
     let fva_strike = fwd_vol + spec.smile_convexity_adj_bps * T::from_f64(1e-4);
 
     // Forward-starting ATM-forward straddle setting strike at T1 equal to F(T1, T2):
-    // Discounted to t=0 in % of initial spot S0:
+    // Under Q_d, E[e^{-r_d T1} * 2 * S_{T1} * e^{-r_f (T2 - T1)} * (Phi(d1) - Phi(d2))]
+    // = 2 * S0 * e^{-r_f T2} * (Phi(d1) - Phi(d2)), so as a fraction (% of S0):
     let std = fva_strike * dt.sqrt();
     let d1 = T::from_f64(0.5) * std;
     let d2 = -d1;
-    let df_d_t1 = (-spec.domestic_rate_rd * t1).exp();
-    let df_f_dt = (-spec.foreign_rate_rf * dt).exp();
-    let straddle_pct =
-        T::from_f64(2.0) * df_d_t1 * df_f_dt * (norm_cdf(d1) - norm_cdf(d2)) * spec.spot_fx;
+    let df_f_t2 = (-spec.foreign_rate_rf * t2).exp();
+    let straddle_pct = T::from_f64(2.0) * df_f_t2 * (norm_cdf(d1) - norm_cdf(d2));
 
     ClarkFxForwardVolAgreementReport {
         total_variance_t1: w1,

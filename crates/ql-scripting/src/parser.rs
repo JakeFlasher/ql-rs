@@ -119,6 +119,10 @@ pub enum DslExpr {
         value: f64,
     },
     Neg(Box<Self>),
+    Ln(Box<Self>),
+    Exp(Box<Self>),
+    Sqrt(Box<Self>),
+    Abs(Box<Self>),
     Add(Box<Self>, Box<Self>),
     Sub(Box<Self>, Box<Self>),
     Mul(Box<Self>, Box<Self>),
@@ -134,6 +138,11 @@ pub enum DslExpr {
         x: Box<Self>,
         threshold: f64,
         half_width: f64,
+    },
+    /// First-class LSMC conditional expectation `E(expr | b1, b2, ...)`.
+    CondExp {
+        expr: Box<Self>,
+        basis: Vec<Self>,
     },
 }
 
@@ -160,6 +169,14 @@ pub enum DslStmt {
         half_width: f64,
         redemption: DslExpr,
         discount_time: f64,
+    },
+    /// First-class early-exercise decision `exercise(payoff, discount_time[, half_width] [| b1, ...])`.
+    Exercise {
+        payoff: DslExpr,
+        currency_index: usize,
+        discount_time: f64,
+        half_width: f64,
+        basis: Vec<DslExpr>,
     },
 }
 
@@ -210,7 +227,12 @@ fn expr_max_asset_plus_one(expr: &DslExpr) -> usize {
         DslExpr::Spot(a) | DslExpr::Fixing { asset: a, .. } | DslExpr::Hist { asset: a, .. } => {
             a.saturating_add(1)
         }
-        DslExpr::Neg(x) | DslExpr::Barrier { x, .. } => expr_max_asset_plus_one(x),
+        DslExpr::Neg(x)
+        | DslExpr::Ln(x)
+        | DslExpr::Exp(x)
+        | DslExpr::Sqrt(x)
+        | DslExpr::Abs(x)
+        | DslExpr::Barrier { x, .. } => expr_max_asset_plus_one(x),
         DslExpr::Add(a, b)
         | DslExpr::Sub(a, b)
         | DslExpr::Mul(a, b)
@@ -220,6 +242,10 @@ fn expr_max_asset_plus_one(expr: &DslExpr) -> usize {
         | DslExpr::SmoothStep {
             x: a, threshold: b, ..
         } => expr_max_asset_plus_one(a).max(expr_max_asset_plus_one(b)),
+        DslExpr::CondExp { expr, basis } => basis
+            .iter()
+            .map(expr_max_asset_plus_one)
+            .fold(expr_max_asset_plus_one(expr), usize::max),
     }
 }
 
@@ -245,6 +271,10 @@ fn stmt_max_asset_plus_one(stmt: &DslStmt) -> usize {
             redemption,
             ..
         } => expr_max_asset_plus_one(spot_expr).max(expr_max_asset_plus_one(redemption)),
+        DslStmt::Exercise { payoff, basis, .. } => basis
+            .iter()
+            .map(expr_max_asset_plus_one)
+            .fold(expr_max_asset_plus_one(payoff), usize::max),
         DslStmt::If {
             cond,
             then_body,
@@ -261,7 +291,9 @@ fn stmt_max_asset_plus_one(stmt: &DslStmt) -> usize {
 
 fn stmt_max_ccy_plus_one(stmt: &DslStmt) -> usize {
     match stmt {
-        DslStmt::Pay { currency_index, .. } => currency_index.saturating_add(1),
+        DslStmt::Pay { currency_index, .. } | DslStmt::Exercise { currency_index, .. } => {
+            currency_index.saturating_add(1)
+        }
         DslStmt::If {
             then_body,
             else_body,
@@ -292,6 +324,7 @@ enum TokenKind {
     LBrace,
     RBrace,
     Comma,
+    Pipe,
     Semicolon,
     Assign,
     Plus,
@@ -321,6 +354,7 @@ impl TokenKind {
             Self::LBrace => "{".into(),
             Self::RBrace => "}".into(),
             Self::Comma => ",".into(),
+            Self::Pipe => "|".into(),
             Self::Semicolon => ";".into(),
             Self::Assign => "=".into(),
             Self::Plus => "+".into(),
@@ -472,7 +506,13 @@ fn lex(src: &str) -> Result<Vec<Token>, ScriptParseError> {
                 }
             }
             b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => (TokenKind::And, 2),
-            b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => (TokenKind::Or, 2),
+            b'|' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                    (TokenKind::Or, 2)
+                } else {
+                    (TokenKind::Pipe, 1)
+                }
+            }
             b'!' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     return Err(ScriptParseError::UnexpectedToken {
@@ -511,15 +551,25 @@ fn is_reserved_builtin(name: &str) -> bool {
         "pay"
             | "pay_ccy"
             | "autocall"
+            | "exercise"
+            | "exercise_ccy"
             | "spot"
             | "fixing"
             | "hist"
             | "min"
             | "max"
+            | "ln"
+            | "exp"
+            | "sqrt"
+            | "abs"
+            | "E"
             | "smooth_step"
             | "barrier"
     )
 }
+
+type TokenRange = (usize, usize);
+type PipeArgRanges = (Vec<TokenRange>, Option<Vec<TokenRange>>);
 
 struct Parser<'a> {
     tokens: &'a [Token],
@@ -788,6 +838,8 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(name) if name == "pay" => self.parse_pay_stmt(false),
             TokenKind::Ident(name) if name == "pay_ccy" => self.parse_pay_stmt(true),
             TokenKind::Ident(name) if name == "autocall" => self.parse_autocall_stmt(),
+            TokenKind::Ident(name) if name == "exercise" => self.parse_exercise_stmt(false),
+            TokenKind::Ident(name) if name == "exercise_ccy" => self.parse_exercise_stmt(true),
             TokenKind::Ident(name) => {
                 let name_span = tok.span;
                 let name_owned = name.clone();
@@ -1013,6 +1065,178 @@ impl<'a> Parser<'a> {
             amount,
             currency_index,
             discount_time,
+        })
+    }
+
+    fn collect_call_arg_slices_with_pipe(&mut self) -> Result<PipeArgRanges, ScriptParseError> {
+        let lparen_span = match self.peek() {
+            Some(tok) if tok.kind == TokenKind::LParen => {
+                let sp = tok.span;
+                self.pos += 1;
+                sp
+            }
+            _ => return Err(self.unexpected("`(`")),
+        };
+
+        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RParen)) {
+            self.pos += 1;
+            return Ok((Vec::new(), None));
+        }
+
+        let mut left_args = Vec::new();
+        let mut right_args: Option<Vec<(usize, usize)>> = None;
+        let mut arg_start = self.pos;
+        let mut paren_depth = 0usize;
+        let mut brace_depth = 0usize;
+
+        while self.pos < self.end {
+            let tok = &self.tokens[self.pos];
+            match tok.kind {
+                TokenKind::LParen => {
+                    paren_depth += 1;
+                    self.pos += 1;
+                }
+                TokenKind::LBrace => {
+                    brace_depth += 1;
+                    self.pos += 1;
+                }
+                TokenKind::RBrace => {
+                    if brace_depth == 0 {
+                        return Err(ScriptParseError::UnexpectedToken {
+                            span: tok.span,
+                            found: "}".into(),
+                            expected: "`)`".into(),
+                        });
+                    }
+                    brace_depth -= 1;
+                    self.pos += 1;
+                }
+                TokenKind::Pipe if paren_depth == 0 && brace_depth == 0 => {
+                    if right_args.is_some() {
+                        return Err(ScriptParseError::UnexpectedToken {
+                            span: tok.span,
+                            found: "|".into(),
+                            expected: "`,` or `)`".into(),
+                        });
+                    }
+                    if self.pos == arg_start {
+                        return Err(ScriptParseError::UnexpectedToken {
+                            span: tok.span,
+                            found: "|".into(),
+                            expected: "argument expression".into(),
+                        });
+                    }
+                    left_args.push((arg_start, self.pos));
+                    right_args = Some(Vec::new());
+                    self.pos += 1;
+                    arg_start = self.pos;
+                }
+                TokenKind::RParen => {
+                    if paren_depth == 0 && brace_depth == 0 {
+                        if self.pos == arg_start {
+                            return Err(ScriptParseError::UnexpectedToken {
+                                span: tok.span,
+                                found: ")".into(),
+                                expected: "argument expression".into(),
+                            });
+                        }
+                        if let Some(ref mut rhs) = right_args {
+                            rhs.push((arg_start, self.pos));
+                        } else {
+                            left_args.push((arg_start, self.pos));
+                        }
+                        self.pos += 1;
+                        return Ok((left_args, right_args));
+                    }
+                    paren_depth -= 1;
+                    self.pos += 1;
+                }
+                TokenKind::Comma if paren_depth == 0 && brace_depth == 0 => {
+                    if self.pos == arg_start {
+                        return Err(ScriptParseError::UnexpectedToken {
+                            span: tok.span,
+                            found: ",".into(),
+                            expected: "argument expression".into(),
+                        });
+                    }
+                    if let Some(ref mut rhs) = right_args {
+                        rhs.push((arg_start, self.pos));
+                    } else {
+                        left_args.push((arg_start, self.pos));
+                    }
+                    self.pos += 1;
+                    arg_start = self.pos;
+                }
+                _ => {
+                    self.pos += 1;
+                }
+            }
+        }
+
+        Err(ScriptParseError::UnterminatedBlock {
+            span: lparen_span,
+            delimiter: '(',
+        })
+    }
+
+    fn parse_exercise_stmt(&mut self, with_currency: bool) -> Result<DslStmt, ScriptParseError> {
+        let callee_span = self.current_span();
+        let callee = if with_currency {
+            "exercise_ccy"
+        } else {
+            "exercise"
+        };
+        self.pos += 1; // consume `exercise` / `exercise_ccy`
+        let (left, right) = self.collect_call_arg_slices_with_pipe()?;
+        let (payoff, currency_index, discount_time, half_width) = if with_currency {
+            if left.len() != 3 && left.len() != 4 {
+                return Err(ScriptParseError::ArityMismatch {
+                    span: callee_span,
+                    callee: callee.into(),
+                    expected: "3 or 4 before `|`",
+                    found: left.len(),
+                });
+            }
+            let payoff = self.parse_slice_expr(left[0])?;
+            let ccy = self.parse_slice_usize(left[1])?;
+            let dt = self.parse_slice_const_f64(left[2], true)?;
+            let hw = if left.len() == 4 {
+                self.parse_slice_const_f64(left[3], true)?
+            } else {
+                0.0
+            };
+            (payoff, ccy, dt, hw)
+        } else {
+            if left.len() != 2 && left.len() != 3 {
+                return Err(ScriptParseError::ArityMismatch {
+                    span: callee_span,
+                    callee: callee.into(),
+                    expected: "2 or 3 before `|`",
+                    found: left.len(),
+                });
+            }
+            let payoff = self.parse_slice_expr(left[0])?;
+            let dt = self.parse_slice_const_f64(left[1], true)?;
+            let hw = if left.len() == 3 {
+                self.parse_slice_const_f64(left[2], true)?
+            } else {
+                0.0
+            };
+            (payoff, 0, dt, hw)
+        };
+        let mut basis = Vec::new();
+        if let Some(basis_slices) = right {
+            for sl in basis_slices {
+                basis.push(self.parse_slice_expr(sl)?);
+            }
+        }
+        self.expect_semicolon()?;
+        Ok(DslStmt::Exercise {
+            payoff,
+            currency_index,
+            discount_time,
+            half_width,
+            basis,
         })
     }
 
@@ -1243,8 +1467,61 @@ impl<'a> Parser<'a> {
         callee: &str,
         callee_span: ScriptSpan,
     ) -> Result<DslExpr, ScriptParseError> {
+        if callee == "E" {
+            let (left, right) = self.collect_call_arg_slices_with_pipe()?;
+            let Some(basis_slices) = right else {
+                return Err(ScriptParseError::UnexpectedToken {
+                    span: callee_span,
+                    found: "E(...)".into(),
+                    expected: "`E(expr | b1, b2, ...)` with `|` conditioning separator".into(),
+                });
+            };
+            if left.len() != 1 {
+                return Err(ScriptParseError::ArityMismatch {
+                    span: callee_span,
+                    callee: "E".into(),
+                    expected: "1 target expression before `|`",
+                    found: left.len(),
+                });
+            }
+            if basis_slices.is_empty() {
+                return Err(ScriptParseError::ArityMismatch {
+                    span: callee_span,
+                    callee: "E".into(),
+                    expected: "at least 1 basis expression after `|`",
+                    found: 0,
+                });
+            }
+            let expr = self.parse_slice_expr(left[0])?;
+            let mut basis = Vec::with_capacity(basis_slices.len());
+            for sl in basis_slices {
+                basis.push(self.parse_slice_expr(sl)?);
+            }
+            return Ok(DslExpr::CondExp {
+                expr: Box::new(expr),
+                basis,
+            });
+        }
         let args = self.collect_call_arg_slices()?;
         match callee {
+            "ln" | "exp" | "sqrt" | "abs" => {
+                if args.len() != 1 {
+                    return Err(ScriptParseError::ArityMismatch {
+                        span: callee_span,
+                        callee: callee.into(),
+                        expected: "1",
+                        found: args.len(),
+                    });
+                }
+                let inner = Box::new(self.parse_slice_expr(args[0])?);
+                Ok(match callee {
+                    "ln" => DslExpr::Ln(inner),
+                    "exp" => DslExpr::Exp(inner),
+                    "sqrt" => DslExpr::Sqrt(inner),
+                    "abs" => DslExpr::Abs(inner),
+                    _ => unreachable!(),
+                })
+            }
             "spot" => match args.len() {
                 0 => Ok(DslExpr::Spot(0)),
                 1 => Ok(DslExpr::Spot(self.parse_slice_usize(args[0])?)),
@@ -1462,6 +1739,44 @@ fn format_stmt(stmt: &DslStmt, vars: &[ScriptVarDecl], depth: usize, out: &mut S
             format_expr(redemption, vars, out);
             let _ = writeln!(out, ", {});", format_f64(*discount_time));
         }
+        DslStmt::Exercise {
+            payoff,
+            currency_index,
+            discount_time,
+            half_width,
+            basis,
+        } => {
+            if *currency_index == 0 {
+                out.push_str("exercise(");
+                format_expr(payoff, vars, out);
+                let _ = write!(
+                    out,
+                    ", {}, {}",
+                    format_f64(*discount_time),
+                    format_f64(*half_width)
+                );
+            } else {
+                out.push_str("exercise_ccy(");
+                format_expr(payoff, vars, out);
+                let _ = write!(
+                    out,
+                    ", {}, {}, {}",
+                    currency_index,
+                    format_f64(*discount_time),
+                    format_f64(*half_width)
+                );
+            }
+            if !basis.is_empty() {
+                out.push_str(" | ");
+                for (idx, b) in basis.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    format_expr(b, vars, out);
+                }
+            }
+            out.push_str(");\n");
+        }
     }
 }
 
@@ -1526,6 +1841,11 @@ fn expr_prec(expr: &DslExpr) -> u8 {
         | DslExpr::Hist { .. }
         | DslExpr::Min(_, _)
         | DslExpr::Max(_, _)
+        | DslExpr::Ln(_)
+        | DslExpr::Exp(_)
+        | DslExpr::Sqrt(_)
+        | DslExpr::Abs(_)
+        | DslExpr::CondExp { .. }
         | DslExpr::SmoothStep { .. }
         | DslExpr::Barrier { .. } => 4,
     }
@@ -1629,6 +1949,38 @@ fn format_expr(expr: &DslExpr, vars: &[ScriptVarDecl], out: &mut String) {
                 format_f64(*threshold),
                 format_f64(*half_width)
             );
+        }
+        DslExpr::Ln(x) => {
+            out.push_str("ln(");
+            format_expr(x, vars, out);
+            out.push(')');
+        }
+        DslExpr::Exp(x) => {
+            out.push_str("exp(");
+            format_expr(x, vars, out);
+            out.push(')');
+        }
+        DslExpr::Sqrt(x) => {
+            out.push_str("sqrt(");
+            format_expr(x, vars, out);
+            out.push(')');
+        }
+        DslExpr::Abs(x) => {
+            out.push_str("abs(");
+            format_expr(x, vars, out);
+            out.push(')');
+        }
+        DslExpr::CondExp { expr, basis } => {
+            out.push_str("E(");
+            format_expr(expr, vars, out);
+            out.push_str(" | ");
+            for (idx, b) in basis.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                format_expr(b, vars, out);
+            }
+            out.push(')');
         }
     }
 }

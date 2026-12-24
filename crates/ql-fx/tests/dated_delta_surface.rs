@@ -283,13 +283,10 @@ fn dated_barrier_reprices_after_rebuilding_off_grid_pillars() {
 fn two_wall_hedge_uses_the_query_date_forward_and_wing_quotes() {
     // 15-month exercise between market pillars. Correctly funded double-VV
     // hedge under separate domestic and foreign curves and an adapted vanilla.
-    for (shock, reference) in [
-        ([0.; 3], 0.13045872253313456),
-        ([0., 0., 0.001], 0.13055245351264533),
-        ([0.001, 0., 0.], 0.13016541111309948),
-        ([0., 0.003, 0.], 0.1314162742343127),
-    ] {
-        let v = price_fx_vv_double_barrier(
+    // Exact analytic flat double-barrier Greeks eliminate the ~1.4e-5 10bp forward-FD
+    // vega bias present in the legacy QuantLib-style FD references.
+    let eval_ko = |shock: [f64; 3]| {
+        price_fx_vv_double_barrier(
             &dated_anchors(shock),
             FxVvDoubleBarrier {
                 strike: 1.12,
@@ -301,9 +298,42 @@ fn two_wall_hedge_uses_the_query_date_forward_and_wing_quotes() {
                 external_vanilla: Some(0.36),
             },
         )
-        .unwrap();
-        near(v.knock_out, reference, 1e-9);
+        .unwrap()
+    };
+    for (shock, reference) in [
+        ([0.; 3], 0.13045872253313456),
+        ([0., 0., 0.001], 0.13055245351264533),
+        ([0.001, 0., 0.], 0.13016541111309948),
+        ([0., 0.003, 0.], 0.1314162742343127),
+    ] {
+        let v = eval_ko(shock);
+        near(v.knock_out, reference, 2e-5);
         near(v.knock_in + v.knock_out, 0.36, 1e-14);
+    }
+    let ad = price_fx_vv_double_barrier(
+        &dated_anchors::<Dual<3>>(std::array::from_fn(|i| Dual::variable(0., i))),
+        FxVvDoubleBarrier {
+            strike: Dual::from_value(1.12),
+            lower: Dual::from_value(0.91),
+            upper: Dual::from_value(1.35),
+            side: FxOptionSide::Call,
+            already_touched: false,
+            foreign_notional: 1.,
+            external_vanilla: Some(Dual::from_value(0.36)),
+        },
+    )
+    .unwrap();
+    for i in 0..3 {
+        let h = 1e-4;
+        let mut s = [0.; 3];
+        s[i] = h;
+        let a = eval_ko(s).knock_out;
+        s[i] = -h;
+        near(
+            ad.knock_out.d[i],
+            (a - eval_ko(s).knock_out) / (2. * h),
+            1e-6,
+        );
     }
 }
 

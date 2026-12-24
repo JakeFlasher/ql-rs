@@ -186,4 +186,28 @@ fn parallel_two_period_inverse_stays_regular_close_to_its_lower_bound() {
         }
     }
     assert_eq!(m.value_derivatives(-1.), Err(HaganShiftError::RateDomain));
+
+    // TapeScope rollback on error in HaganShiftMapping::new and value_derivatives.
+    use ql_ad::{Real, TapeScope, TapeVar};
+    let guard = TapeScope::guard();
+    let r_tv = TapeScope::with_active(|t| t.input(0.02));
+    let mr_tv = TapeScope::with_active(|t| t.input(0.05));
+    let f_tv = ql_curves::FlatForwardCurve::new(start, r_tv);
+    let m_tv = HaganShiftMapping::new(
+        start,
+        start,
+        &[period(start, mid, mid, 1.), period(mid, end, end, 1.)],
+        &f_tv,
+        &Dc::Act365Fixed,
+        &Dc::Act365Fixed,
+        mr_tv,
+    )
+    .unwrap();
+    let before = TapeScope::with_active(|t| t.len());
+    assert_eq!(
+        m_tv.value_derivatives(TapeVar::from_f64(-1.0)),
+        Err(HaganShiftError::RateDomain)
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
 }

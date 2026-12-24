@@ -364,6 +364,18 @@ impl<T: Real> DatedNonstandardSwap<T> {
         discount_clock: &DayCounter,
         dates: SwapValuationDates,
     ) -> Result<(T, T, T), DatedNonstandardSwaptionError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.price_inner(market, discount, discount_clock, dates)
+        })
+    }
+
+    fn price_inner<F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        market: &IndexMarket<'_, F>,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+    ) -> Result<(T, T, T), DatedNonstandardSwaptionError> {
         if !dates.valid(market.as_of, discount.reference_date()) {
             return Err(DatedNonstandardSwaptionError::InvalidClock);
         }
@@ -536,6 +548,23 @@ impl<T: Real> DatedNonstandardSwaption<T> {
         discount: &D,
         discount_clock: &DayCounter,
     ) -> Result<T, DatedNonstandardSwaptionError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.underlying_npv_at_inner(right, z, model, market, discount, discount_clock)
+        })
+    }
+
+    fn underlying_npv_at_inner<
+        F: YieldTermStructure<T> + ?Sized,
+        D: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        right: HwExerciseRight,
+        z: T,
+        model: &DatedGsrModel<T>,
+        market: &IndexMarket<'_, F>,
+        discount: &D,
+        discount_clock: &DayCounter,
+    ) -> Result<T, DatedNonstandardSwaptionError> {
         let origin = model.reference_date();
         let expiry = right.notice;
         let t_exp = model.time_from_reference(expiry)?;
@@ -661,6 +690,22 @@ impl<T: Real> DatedNonstandardSwaption<T> {
 
     /// Value the Bermudan/European nonstandard swaption with optional exercise probabilities.
     pub fn price_with_details<
+        F: YieldTermStructure<T> + ?Sized,
+        D: YieldTermStructure<T> + ?Sized,
+    >(
+        &self,
+        model: &DatedGsrModel<T>,
+        market: &IndexMarket<'_, F>,
+        discount: &D,
+        discount_clock: &DayCounter,
+        grid: GsrSwaptionGrid,
+    ) -> Result<DatedNonstandardSwaptionValue<T>, DatedNonstandardSwaptionError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.price_with_details_inner(model, market, discount, discount_clock, grid)
+        })
+    }
+
+    fn price_with_details_inner<
         F: YieldTermStructure<T> + ?Sized,
         D: YieldTermStructure<T> + ?Sized,
     >(

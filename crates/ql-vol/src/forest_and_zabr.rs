@@ -973,64 +973,69 @@ pub fn evaluate_forest_total_variance<T: Real, M: ForwardVarianceDiamondModel<T>
     order: usize,
     table: &ForestPolynomialTable,
 ) -> Result<Vec<T>, VolError> {
-    if order == 0
-        || order > table.max_order
-        || !t.all_lanes_finite()
-        || t.val() <= 0.0
-        || log_moneyness.iter().any(|k| !k.all_lanes_finite())
-    {
-        return Err(VolError::InvalidInput);
-    }
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if order == 0
+            || order > table.max_order
+            || !t.all_lanes_finite()
+            || t.val() <= 0.0
+            || log_moneyness.iter().any(|k| !k.all_lanes_finite())
+        {
+            return Err(VolError::InvalidInput);
+        }
 
-    let m_var = model.total_variance(t);
-    if !m_var.all_lanes_finite() || m_var.val() <= 0.0 {
-        return Err(VolError::InvalidInput);
-    }
+        let m_var = model.total_variance(t);
+        if !m_var.all_lanes_finite() || m_var.val() <= 0.0 {
+            return Err(VolError::InvalidInput);
+        }
 
-    // Evaluate each distinct diamond tree up to `order` once and share across all strikes.
-    let mut tree_vals: BTreeMap<DiamondTree, T> = BTreeMap::new();
-    for ell in 1..=order {
-        if let Some(tmap) = table.trees_at_order(ell) {
-            for tree in tmap.keys() {
-                let v = model.eval_tree(tree, t);
-                if !v.all_lanes_finite() {
-                    return Err(VolError::SolverFailed);
+        // Evaluate each distinct diamond tree up to `order` once and share across all strikes.
+        let mut tree_vals: BTreeMap<DiamondTree, T> = BTreeMap::new();
+        for ell in 1..=order {
+            if let Some(tmap) = table.trees_at_order(ell) {
+                for tree in tmap.keys() {
+                    let v = model.eval_tree(tree, t);
+                    if !v.all_lanes_finite() {
+                        return Err(VolError::SolverFailed);
+                    }
+                    tree_vals.insert(tree.clone(), v);
                 }
-                tree_vals.insert(tree.clone(), v);
             }
         }
-    }
 
-    let mut mono_vals_by_order: Vec<Vec<(T, &ForestPolynomial)>> = Vec::with_capacity(order);
-    for ell in 1..=order {
-        let cmap = table
-            .coefficients_at_order(ell)
-            .ok_or(VolError::InvalidInput)?;
-        let mut pairs = Vec::with_capacity(cmap.len());
-        for (mono, poly) in cmap {
-            let mut prod = T::one();
-            for tree in &mono.0 {
-                prod *= *tree_vals.get(tree).ok_or(VolError::SolverFailed)?;
+        let mut mono_vals_by_order: Vec<Vec<(T, &ForestPolynomial)>> = Vec::with_capacity(order);
+        for ell in 1..=order {
+            let cmap = table
+                .coefficients_at_order(ell)
+                .ok_or(VolError::InvalidInput)?;
+            let mut pairs = Vec::with_capacity(cmap.len());
+            for (mono, poly) in cmap {
+                let mut prod = T::one();
+                for tree in &mono.0 {
+                    prod *= *tree_vals.get(tree).ok_or(VolError::SolverFailed)?;
+                }
+                pairs.push((prod, poly));
             }
-            pairs.push((prod, poly));
+            mono_vals_by_order.push(pairs);
         }
-        mono_vals_by_order.push(pairs);
-    }
 
-    let theta = T::one() / m_var;
-    let half = T::from_f64(0.5);
-    let mut out = Vec::with_capacity(log_moneyness.len());
-    for &k in log_moneyness {
-        let zeta = half + k * theta;
-        let mut sigma = m_var;
-        for pairs in &mono_vals_by_order {
-            for &(mono_val, poly) in pairs {
-                sigma += mono_val * poly.eval_real(zeta, theta);
+        let theta = T::one() / m_var;
+        let half = T::from_f64(0.5);
+        let mut out = Vec::with_capacity(log_moneyness.len());
+        for &k in log_moneyness {
+            let zeta = half + k * theta;
+            let mut sigma = m_var;
+            for pairs in &mono_vals_by_order {
+                for &(mono_val, poly) in pairs {
+                    sigma += mono_val * poly.eval_real(zeta, theta);
+                }
             }
+            if !sigma.all_lanes_finite() {
+                return Err(VolError::SolverFailed);
+            }
+            out.push(sigma);
         }
-        out.push(sigma);
-    }
-    Ok(out)
+        Ok(out)
+    })
 }
 
 /// Evaluates Black-76 implied volatility `sqrt(Sigma(k, T) / T)` from the Bourgey-Gatheral forest expansion.
@@ -1041,15 +1046,21 @@ pub fn evaluate_forest_implied_vol<T: Real, M: ForwardVarianceDiamondModel<T>>(
     order: usize,
     table: &ForestPolynomialTable,
 ) -> Result<Vec<T>, VolError> {
-    let tot_vars = evaluate_forest_total_variance(model, t, log_moneyness, order, table)?;
-    let mut vols = Vec::with_capacity(tot_vars.len());
-    for w in tot_vars {
-        if w.val() <= 0.0 || !w.all_lanes_finite() {
-            return Err(VolError::SolverFailed);
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let tot_vars = evaluate_forest_total_variance(model, t, log_moneyness, order, table)?;
+        let mut vols = Vec::with_capacity(tot_vars.len());
+        for w in tot_vars {
+            if w.val() <= 0.0 || !w.all_lanes_finite() {
+                return Err(VolError::SolverFailed);
+            }
+            let vol = (w / t).sqrt();
+            if !vol.all_lanes_finite() {
+                return Err(VolError::SolverFailed);
+            }
+            vols.push(vol);
         }
-        vols.push((w / t).sqrt());
-    }
-    Ok(vols)
+        Ok(vols)
+    })
 }
 
 // ----------------------------------------------------------------------------
@@ -1893,78 +1904,91 @@ pub fn magic_strike_fixed_point_map<T: Real, F: Fn(T) -> T>(
     kind: MagicSwapKind<T>,
     order: usize,
 ) -> Result<T, VolError> {
-    if !(1..=5).contains(&order) || !x.all_lanes_finite() || x.val() <= 0.0 {
-        return Err(VolError::InvalidInput);
-    }
-    let p = extract_power_param(kind)?;
-    let half = T::from_f64(0.5);
-    let center = (p - half) * x;
-    let d0 = tot_impvar(center);
-    if !d0.all_lanes_finite() {
-        return Err(VolError::SolverFailed);
-    }
-    if order == 1 {
-        return Ok(d0);
-    }
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !(1..=5).contains(&order) || !x.all_lanes_finite() || x.val() <= 0.0 {
+            return Err(VolError::InvalidInput);
+        }
+        let p = extract_power_param(kind)?;
+        let half = T::from_f64(0.5);
+        let center = (p - half) * x;
+        let d0 = tot_impvar(center);
+        if !d0.all_lanes_finite() {
+            return Err(VolError::SolverFailed);
+        }
+        if order == 1 {
+            return Ok(d0);
+        }
 
-    let h = x.sqrt();
-    let f_p1 = tot_impvar(center + h);
-    let f_m1 = tot_impvar(center - h);
-    if !f_p1.all_lanes_finite() || !f_m1.all_lanes_finite() {
-        return Err(VolError::SolverFailed);
-    }
-    let d1 = (f_p1 - f_m1) / (h * 2.0);
-    let d2 = (f_p1 + f_m1 - d0 * 2.0) / (x * 2.0);
+        let h = x.sqrt();
+        let f_p1 = tot_impvar(center + h);
+        let f_m1 = tot_impvar(center - h);
+        if !f_p1.all_lanes_finite() || !f_m1.all_lanes_finite() {
+            return Err(VolError::SolverFailed);
+        }
+        let d1 = (f_p1 - f_m1) / (h * 2.0);
+        let d2 = (f_p1 + f_m1 - d0 * 2.0) / (x * 2.0);
 
-    let lambda_p = p * (p - T::one()) * 0.5;
-    let q = p * 2.0 - T::one();
-    let omega = lambda_p * x;
-    let one_plus_omega = T::one() + omega;
+        let lambda_p = p * (p - T::one()) * 0.5;
+        let q = p * 2.0 - T::one();
+        let omega = lambda_p * x;
+        let one_plus_omega = T::one() + omega;
 
-    let d1_2 = d1 * d1;
-    let p2 = d0 + x * d2 + one_plus_omega * d1_2 * 0.5;
-    if order == 2 {
-        return Ok(p2);
-    }
+        let d1_2 = d1 * d1;
+        let p2 = d0 + x * d2 + one_plus_omega * d1_2 * 0.5;
+        if order == 2 {
+            return p2
+                .all_lanes_finite()
+                .then_some(p2)
+                .ok_or(VolError::SolverFailed);
+        }
 
-    let d1_3 = d1_2 * d1;
-    let p3 = p2 + q * (x * d2 * d1 + one_plus_omega * d1_3 * 0.25);
-    if order == 3 {
-        return Ok(p3);
-    }
+        let d1_3 = d1_2 * d1;
+        let p3 = p2 + q * (x * d2 * d1 + one_plus_omega * d1_3 * 0.25);
+        if order == 3 {
+            return p3
+                .all_lanes_finite()
+                .then_some(p3)
+                .ok_or(VolError::SolverFailed);
+        }
 
-    let h2 = h * 2.0;
-    let f_p2 = tot_impvar(center + h2);
-    let f_m2 = tot_impvar(center - h2);
-    if !f_p2.all_lanes_finite() || !f_m2.all_lanes_finite() {
-        return Err(VolError::SolverFailed);
-    }
-    let d3 = (f_p2 - f_p1 * 2.0 + f_m1 * 2.0 - f_m2) / (x * h * 12.0);
-    // Exact Bourgey-Gatheral unit-stencil normalization: denominator is 12 * spacing^2 = 12 * x.
-    let d4 = (f_p2 - f_p1 * 4.0 - f_m1 * 4.0 + f_m2 + d0 * 6.0) / (x * 12.0);
+        let h2 = h * 2.0;
+        let f_p2 = tot_impvar(center + h2);
+        let f_m2 = tot_impvar(center - h2);
+        if !f_p2.all_lanes_finite() || !f_m2.all_lanes_finite() {
+            return Err(VolError::SolverFailed);
+        }
+        let d3 = (f_p2 - f_p1 * 2.0 + f_m1 * 2.0 - f_m2) / (x * h * 12.0);
+        // Exact Bourgey-Gatheral unit-stencil normalization: denominator is 12 * spacing^2 = 12 * x.
+        let d4 = (f_p2 - f_p1 * 4.0 - f_m1 * 4.0 + f_m2 + d0 * 6.0) / (x * 12.0);
 
-    let d1_4 = d1_2 * d1_2;
-    let d2_2 = d2 * d2;
-    let omega2 = omega * omega;
-    let p4 = p3
-        + x * d4
-        + (omega * 2.0 + 5.0) * x * d3 * d1
-        + (omega + 2.0) * x * d2_2
-        + (x * 0.75 + omega * 10.5 + omega2 + 2.5) * d2 * d1_2
-        + (lambda_p * 11.0 + (lambda_p * 10.0 + 1.0) * omega + 1.0) * d1_4 * 0.125;
-    if order == 4 {
-        return Ok(p4);
-    }
+        let d1_4 = d1_2 * d1_2;
+        let d2_2 = d2 * d2;
+        let omega2 = omega * omega;
+        let p4 = p3
+            + x * d4
+            + (omega * 2.0 + 5.0) * x * d3 * d1
+            + (omega + 2.0) * x * d2_2
+            + (x * 0.75 + omega * 10.5 + omega2 + 2.5) * d2 * d1_2
+            + (lambda_p * 11.0 + (lambda_p * 10.0 + 1.0) * omega + 1.0) * d1_4 * 0.125;
+        if order == 4 {
+            return p4
+                .all_lanes_finite()
+                .then_some(p4)
+                .ok_or(VolError::SolverFailed);
+        }
 
-    let d1_5 = d1_4 * d1;
-    let p5 = p4
-        + q * (x * d4 * d1 * 2.5
-            + x * x * d3 * d2 * 5.0
-            + (omega * 4.5 + 10.5) * x * d3 * d1_2
-            + (omega * 4.5 + 10.0) * x * d2_2 * d1
-            + (x * 0.5 + omega * 12.0 + omega2 * 1.5 + 4.5) * d2 * d1_3
-            + (lambda_p * 17.0 + (lambda_p * 14.0 + 1.0) * omega + 1.0) * d1_5 * 0.0625);
-    Ok(p5)
+        let d1_5 = d1_4 * d1;
+        let p5 = p4
+            + q * (x * d4 * d1 * 2.5
+                + x * x * d3 * d2 * 5.0
+                + (omega * 4.5 + 10.5) * x * d3 * d1_2
+                + (omega * 4.5 + 10.0) * x * d2_2 * d1
+                + (x * 0.5 + omega * 12.0 + omega2 * 1.5 + 4.5) * d2 * d1_3
+                + (lambda_p * 17.0 + (lambda_p * 14.0 + 1.0) * omega + 1.0) * d1_5 * 0.0625);
+        p5.all_lanes_finite()
+            .then_some(p5)
+            .ok_or(VolError::SolverFailed)
+    })
 }
 
 fn solve_primal_magic_fixed_point<F: Fn(f64) -> f64>(

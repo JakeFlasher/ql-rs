@@ -153,8 +153,12 @@ impl IborCoupon {
             if convention.forecast == IborCouponForecast::Indexed || convention.in_arrears {
                 maturity
             } else {
-                let next_fix =
-                    calendar.try_advance(end, Period::Days(-coupon_lag), Following, false)?;
+                let next_fix = calendar.try_advance(
+                    end,
+                    Period::Days(-coupon_lag),
+                    convention.fixing_convention,
+                    false,
+                )?;
                 let next_val =
                     calendar.try_advance(next_fix, Period::Days(index_lag), Following, false)?;
                 next_val.max(Date::from_days(

@@ -3633,22 +3633,32 @@ pub fn try_ndf_lag_convexity_forward<T: Real>(
             return Err(FxLsvTarfError::InvalidInput("NDF lag domain"));
         }
         let lag = s.settlement_time - s.fixing_time;
-        let bd = lag * decay_ratio(s.domestic_mean_reversion * lag);
         let t = s.fixing_time;
-        let x = s.domestic_mean_reversion * t;
-        let bd01 = t * decay_ratio(x);
-        // Scale the OU integral to [0, 1] so the fixing-time derivatives remain active.
-        let df_int = exponential_b(x, s.foreign_mean_reversion * t, 1.0) * t * t;
-        let bracket = s.correlation_spot_domestic * s.spot_volatility * bd01
-            + T::from_f64(0.5) * s.domestic_volatility * bd01 * bd01
-            - s.correlation_domestic_foreign * s.foreign_volatility * df_int;
-        let factor = (-s.domestic_volatility * bd * bracket).exp();
-        let lag_forward = s.delivery_forward * factor;
-        let smile_shift = if s.inverse_usd_settlement {
-            T::zero()
+        let factor = if s.inverse_usd_settlement {
+            // Foreign (USD) T_s-forward measure adjustment for inverse-settled NDF:
+            // K_inv = 1 / E^{Q_f^{T_s}}[1 / S(T_f)].
+            let bf = lag * decay_ratio(s.foreign_mean_reversion * lag);
+            let xf = s.foreign_mean_reversion * t;
+            let bf01 = t * decay_ratio(xf);
+            // Scale the OU integral to [0, 1] so fixing-time derivatives remain active.
+            let fd_int = exponential_b(xf, s.domestic_mean_reversion * t, 1.0) * t * t;
+            let bracket = -s.correlation_spot_foreign * s.spot_volatility * bf01
+                + T::from_f64(0.5) * s.foreign_volatility * bf01 * bf01
+                - s.correlation_domestic_foreign * s.domestic_volatility * fd_int;
+            (s.foreign_volatility * bf * bracket).exp()
         } else {
-            factor - T::one()
+            let bd = lag * decay_ratio(s.domestic_mean_reversion * lag);
+            let xd = s.domestic_mean_reversion * t;
+            let bd01 = t * decay_ratio(xd);
+            // Scale the OU integral to [0, 1] so the fixing-time derivatives remain active.
+            let df_int = exponential_b(xd, s.foreign_mean_reversion * t, 1.0) * t * t;
+            let bracket = s.correlation_spot_domestic * s.spot_volatility * bd01
+                + T::from_f64(0.5) * s.domestic_volatility * bd01 * bd01
+                - s.correlation_domestic_foreign * s.foreign_volatility * df_int;
+            (-s.domestic_volatility * bd * bracket).exp()
         };
+        let lag_forward = s.delivery_forward * factor;
+        let smile_shift = factor - T::one();
         if ![lag_forward, factor, smile_shift, lag]
             .iter()
             .all(|x| x.all_lanes_finite())

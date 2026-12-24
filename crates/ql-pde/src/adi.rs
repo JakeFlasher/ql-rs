@@ -1444,55 +1444,481 @@ pub fn evaluate_glasserman_lsm_and_rogers_dual_bound<T: Real>(
     }
 }
 
+/// Diagnostics from a 2D Heston ADI Ikonen–Toivanen operator-splitting LCP solve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AmericanHestonLcpReport<T: Real = f64> {
+    pub price: T,
+    /// Minimum Lagrange multiplier across all grid nodes (must be `>= 0.0`).
+    pub min_lambda: f64,
+    /// Maximum Lagrange multiplier across all grid nodes.
+    pub max_lambda: f64,
+    /// Maximum obstacle violation `max(0, Phi - V)` across all grid nodes.
+    pub max_obstacle_violation: f64,
+    /// Maximum complementarity residual `|lambda * (V - Phi)|` across all grid nodes.
+    pub max_complementarity_residual: f64,
+    /// Maximum final-step operator-splitting defect `|V - u_tilde|`.
+    pub max_splitting_defect: f64,
+}
+
 impl Fd2dHestonEngine {
-    /// Checked European price; market is (spot, strike, rate, dividend yield, expiry).
+    fn validate_checked_inputs<T: Real>(
+        &self,
+        p: &HestonParams<T>,
+        market: (T, T, T, T, T),
+    ) -> Result<(), crate::PdeError> {
+        let (spot, strike, rate, div, expiry) = market;
+        if self.nx < 3
+            || self.nv < 3
+            || self.nt < 2
+            || !self.theta.is_finite()
+            || self.theta <= 0.0
+            || self
+                .nx
+                .checked_mul(self.nv)
+                .and_then(|n| n.checked_mul(self.nt))
+                .is_none_or(|n| n > 100_000_000)
+        {
+            return Err(crate::PdeError::InvalidGrid);
+        }
+        if [
+            spot, strike, rate, div, expiry, p.v0, p.kappa, p.theta, p.sigma_v, p.rho,
+        ]
+        .iter()
+        .any(|x| !x.all_lanes_finite())
+        {
+            return Err(crate::PdeError::InvalidParameters("non-finite"));
+        }
+        if spot.val() <= 0.0 || strike.val() <= 0.0 {
+            return Err(crate::PdeError::InvalidParameters("spot/strike"));
+        }
+        if expiry.val() < 0.0 {
+            return Err(crate::PdeError::InvalidParameters("expiry"));
+        }
+        if p.v0.val() < 0.0 || p.kappa.val() < 0.0 || p.theta.val() < 0.0 || p.sigma_v.val() < 0.0 {
+            return Err(crate::PdeError::InvalidParameters("Heston domain"));
+        }
+        if p.rho.val().abs() > 1.0 {
+            return Err(crate::PdeError::NonPsdCorrelation);
+        }
+        Ok(())
+    }
+
+    /// Checked European price; market is `(spot, strike, rate, dividend yield, expiry)`.
     pub fn try_price_european<T: Real>(
         &self,
         p: &HestonParams<T>,
         market: (T, T, T, T, T),
         is_call: bool,
-    ) -> Result<T, &'static str> {
+    ) -> Result<T, crate::PdeError> {
         ql_ad::TapeScope::rollback_on_err(|| {
+            self.validate_checked_inputs(p, market)?;
             let (spot, strike, rate, div, expiry) = market;
-            if [
-                spot, strike, rate, div, expiry, p.v0, p.kappa, p.theta, p.sigma_v, p.rho,
-            ]
-            .iter()
-            .any(|x| !x.all_lanes_finite())
-                || spot.val() <= 0.0
-                || strike.val() <= 0.0
-                || expiry.val() < 0.0
-                || p.v0.val() < 0.0
-                || p.kappa.val() < 0.0
-                || p.theta.val() < 0.0
-                || p.sigma_v.val() < 0.0
-                || p.rho.val().abs() > 1.0
-                || self.nx < 3
-                || self.nv < 3
-                || self.nt < 2
-                || !self.theta.is_finite()
-                || self.theta <= 0.0
-                || self
-                    .nx
-                    .checked_mul(self.nv)
-                    .and_then(|n| n.checked_mul(self.nt))
-                    .is_none_or(|n| n > 100_000_000)
-            {
-                return Err("invalid Heston ADI inputs or work size");
-            }
             if expiry.val() == 0.0 {
-                return Ok((if is_call {
+                let intrinsic = (if is_call {
                     spot - strike
                 } else {
                     strike - spot
                 })
-                .max_val(T::zero()));
+                .max_val(T::zero());
+                if !intrinsic.all_lanes_finite() {
+                    return Err(crate::PdeError::SolverFailed(
+                        "non-finite Heston ADI result",
+                    ));
+                }
+                return Ok(intrinsic);
             }
             let price = self.price_european(p, spot, strike, rate, div, expiry, is_call);
             if !price.all_lanes_finite() {
-                return Err("non-finite Heston ADI result");
+                return Err(crate::PdeError::SolverFailed(
+                    "non-finite Heston ADI result",
+                ));
             }
             Ok(price)
+        })
+    }
+
+    /// Checked American price; market is `(spot, strike, rate, dividend yield, expiry)`.
+    pub fn try_price_american<T: Real>(
+        &self,
+        p: &HestonParams<T>,
+        market: (T, T, T, T, T),
+        is_call: bool,
+    ) -> Result<T, crate::PdeError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.validate_checked_inputs(p, market)?;
+            let (spot, strike, rate, div, expiry) = market;
+            if expiry.val() == 0.0 {
+                let intrinsic = (if is_call {
+                    spot - strike
+                } else {
+                    strike - spot
+                })
+                .max_val(T::zero());
+                if !intrinsic.all_lanes_finite() {
+                    return Err(crate::PdeError::SolverFailed(
+                        "non-finite Heston ADI result",
+                    ));
+                }
+                return Ok(intrinsic);
+            }
+            let price = self.price_american(p, spot, strike, rate, div, expiry, is_call);
+            if !price.all_lanes_finite() {
+                return Err(crate::PdeError::SolverFailed(
+                    "non-finite Heston ADI result",
+                ));
+            }
+            Ok(price)
+        })
+    }
+
+    /// Genuine Ikonen–Toivanen (2004, 2009) Lagrange-multiplier operator-splitting LCP solver
+    /// integrated into the 2D Heston ADI time stepping, generic over `<T: Real>`.
+    pub(crate) fn solve_american_ikonen_toivanen<T: Real>(
+        &self,
+        p: &HestonParams<T>,
+        market: (T, T, T, T, T),
+        is_call: bool,
+        penalty_delta: f64,
+    ) -> Result<AmericanHestonLcpReport<T>, crate::PdeError> {
+        const MAX_LCP_PASSES: usize = 8;
+
+        self.validate_checked_inputs(p, market)?;
+        if !penalty_delta.is_finite() || penalty_delta <= 0.0 {
+            return Err(crate::PdeError::InvalidGrid);
+        }
+        let (spot, strike, rate, div, expiry) = market;
+        let spot_intrinsic = if is_call {
+            (spot - strike).max_val(T::zero())
+        } else {
+            (strike - spot).max_val(T::zero())
+        };
+        if expiry.val() == 0.0 {
+            if !spot_intrinsic.all_lanes_finite() {
+                return Err(crate::PdeError::SolverFailed(
+                    "non-finite American Heston price",
+                ));
+            }
+            return Ok(AmericanHestonLcpReport {
+                price: spot_intrinsic,
+                min_lambda: 0.0,
+                max_lambda: 0.0,
+                max_obstacle_violation: 0.0,
+                max_complementarity_residual: 0.0,
+                max_splitting_defect: 0.0,
+            });
+        }
+
+        let g = crate::HestonGrid2D::new_centered(self.nx, self.nv, strike.val().ln(), p.v0.val());
+        let nx = g.x.nodes.len();
+        let nv = g.v.nodes.len();
+        let n = nx * nv;
+        let spot_nodes: Vec<f64> = g.x.nodes.iter().map(|&x| x.exp()).collect();
+        let s_min = T::from_f64(spot_nodes[0]);
+        let s_max = T::from_f64(spot_nodes[nx - 1]);
+        let knocked = vec![false; nx];
+        let rebate = T::zero();
+        let intrinsic: Vec<T> = spot_nodes
+            .iter()
+            .map(|&s| {
+                let s = T::from_f64(s);
+                if is_call {
+                    (s - strike).max_val(T::zero())
+                } else {
+                    (strike - s).max_val(T::zero())
+                }
+            })
+            .collect();
+
+        let mut u = vec![T::zero(); n];
+        for i in 0..nx {
+            let pay = intrinsic[i];
+            for j in 0..nv {
+                u[i * nv + j] = pay;
+            }
+        }
+        let mut lambda = vec![T::zero(); n];
+        let mut lam_prev = vec![T::zero(); n];
+        let mut u_tilde = vec![T::zero(); n];
+
+        let steps = self.nt.max(2);
+        let dt = expiry / T::from_f64(steps as f64);
+        let mut tau = T::zero();
+        let mut scratch = AdiScratch::new(nx, nv);
+        let tol = penalty_delta * strike.val().max(1.0);
+        let mut last_splitting_defect = 0.0_f64;
+
+        for step in 0..=steps {
+            let (h, th, scheme) = if step < 2 {
+                (dt * 0.5, T::one(), AdiScheme::Douglas)
+            } else {
+                (dt, T::from_f64(self.theta), self.scheme)
+            };
+            tau += h;
+            let df_r = (-rate * tau).exp();
+            let df_q = (-div * tau).exp();
+            let bc_low = if is_call {
+                T::zero()
+            } else {
+                (strike * df_r - s_min * df_q)
+                    .max_val(T::zero())
+                    .max_val(intrinsic[0])
+            };
+            let bc_high = if is_call {
+                (s_max * df_q - strike * df_r)
+                    .max_val(T::zero())
+                    .max_val(intrinsic[nx - 1])
+            } else {
+                T::zero()
+            };
+
+            scratch.old.copy_from_slice(&u);
+            Self::apply_into(
+                &scratch.old,
+                &g,
+                p,
+                (rate, div),
+                (&mut scratch.a0, &mut scratch.a1, &mut scratch.a2),
+            );
+
+            let mut step_defect = 0.0_f64;
+            for pass in 0..MAX_LCP_PASSES {
+                let reuse_factors = pass > 0;
+                lam_prev.copy_from_slice(&lambda);
+
+                for k in 0..n {
+                    scratch.y0[k] = scratch.old[k]
+                        + h * (scratch.a0[k] + scratch.a1[k] + scratch.a2[k] + lam_prev[k]);
+                    scratch.rhs1[k] = scratch.y0[k] - th * h * scratch.a1[k];
+                }
+                Self::sweep_x_into(
+                    &scratch.rhs1,
+                    &g,
+                    (rate, div, h, th),
+                    (bc_low, bc_high),
+                    &knocked,
+                    rebate,
+                    XSweepBuffers {
+                        out: &mut scratch.y1,
+                        lower: &mut scratch.x_lo,
+                        diagonal: &mut scratch.x_di,
+                        upper: &mut scratch.x_up,
+                        rhs: &mut scratch.x_b,
+                        solution: &mut scratch.x_sol,
+                        factors: &mut scratch.x_tri,
+                        reuse: reuse_factors,
+                    },
+                );
+                for k in 0..n {
+                    scratch.rhs2[k] = scratch.y1[k] - th * h * scratch.a2[k];
+                }
+                Self::sweep_v_into(
+                    &scratch.rhs2,
+                    &g,
+                    p,
+                    (rate, h, th),
+                    (bc_low, bc_high, &knocked, rebate),
+                    VSweepBuffers {
+                        out: &mut scratch.y2,
+                        lower: &mut scratch.v_lo,
+                        diagonal: &mut scratch.v_di,
+                        upper: &mut scratch.v_up,
+                        factors: &mut scratch.v_tri,
+                    },
+                    reuse_factors,
+                );
+
+                match scheme {
+                    AdiScheme::Douglas => u_tilde.copy_from_slice(&scratch.y2),
+                    _ => {
+                        Self::apply_into(
+                            &scratch.y2,
+                            &g,
+                            p,
+                            (rate, div),
+                            (&mut scratch.a0_y2, &mut scratch.a1_y2, &mut scratch.a2_y2),
+                        );
+                        match scheme {
+                            AdiScheme::CraigSneyd => {
+                                for k in 0..n {
+                                    let y0_tilde = scratch.y0[k]
+                                        + h * 0.5 * (scratch.a0_y2[k] - scratch.a0[k]);
+                                    scratch.r1[k] = y0_tilde - th * h * scratch.a1[k];
+                                }
+                            }
+                            AdiScheme::ModifiedCraigSneyd => {
+                                for k in 0..n {
+                                    let dl = (scratch.a0_y2[k] - scratch.a0[k])
+                                        + (scratch.a1_y2[k] - scratch.a1[k])
+                                        + (scratch.a2_y2[k] - scratch.a2[k]);
+                                    let y0_hat = scratch.y0[k]
+                                        + th * h * (scratch.a0_y2[k] - scratch.a0[k])
+                                        + (T::from_f64(0.5) - th) * h * dl;
+                                    scratch.r1[k] = y0_hat - th * h * scratch.a1[k];
+                                }
+                            }
+                            AdiScheme::HundsdorferVerwer => {
+                                for k in 0..n {
+                                    let dl = (scratch.a0_y2[k] - scratch.a0[k])
+                                        + (scratch.a1_y2[k] - scratch.a1[k])
+                                        + (scratch.a2_y2[k] - scratch.a2[k]);
+                                    let y0_tilde = scratch.y0[k] + h * 0.5 * dl;
+                                    scratch.r1[k] = y0_tilde - th * h * scratch.a1_y2[k];
+                                }
+                            }
+                            AdiScheme::Douglas => unreachable!(),
+                        }
+                        Self::sweep_x_into(
+                            &scratch.r1,
+                            &g,
+                            (rate, div, h, th),
+                            (bc_low, bc_high),
+                            &knocked,
+                            rebate,
+                            XSweepBuffers {
+                                out: &mut scratch.y1,
+                                lower: &mut scratch.x_lo,
+                                diagonal: &mut scratch.x_di,
+                                upper: &mut scratch.x_up,
+                                rhs: &mut scratch.x_b,
+                                solution: &mut scratch.x_sol,
+                                factors: &mut scratch.x_tri,
+                                reuse: true,
+                            },
+                        );
+                        match scheme {
+                            AdiScheme::HundsdorferVerwer => {
+                                for k in 0..n {
+                                    scratch.r2[k] = scratch.y1[k] - th * h * scratch.a2_y2[k];
+                                }
+                            }
+                            AdiScheme::CraigSneyd | AdiScheme::ModifiedCraigSneyd => {
+                                for k in 0..n {
+                                    scratch.r2[k] = scratch.y1[k] - th * h * scratch.a2[k];
+                                }
+                            }
+                            AdiScheme::Douglas => unreachable!(),
+                        }
+                        Self::sweep_v_into(
+                            &scratch.r2,
+                            &g,
+                            p,
+                            (rate, h, th),
+                            (bc_low, bc_high, &knocked, rebate),
+                            VSweepBuffers {
+                                out: &mut u_tilde,
+                                lower: &mut scratch.v_lo,
+                                diagonal: &mut scratch.v_di,
+                                upper: &mut scratch.v_up,
+                                factors: &mut scratch.v_tri,
+                            },
+                            true,
+                        );
+                    }
+                }
+
+                // Pointwise Ikonen–Toivanen complementarity projection:
+                //   u^{n+1} - u_tilde = h * (lambda^{n+1} - lambda_prev)
+                //   u^{n+1} >= Phi,  lambda^{n+1} >= 0,  lambda^{n+1} * (u^{n+1} - Phi) = 0.
+                step_defect = 0.0;
+                for j in 0..nv {
+                    u[j] = bc_low;
+                    lambda[j] = T::zero();
+                    u[(nx - 1) * nv + j] = bc_high;
+                    lambda[(nx - 1) * nv + j] = T::zero();
+                }
+                for (i, &phi) in intrinsic.iter().enumerate().take(nx - 1).skip(1) {
+                    for j in 0..nv {
+                        let k = i * nv + j;
+                        let old_l = lam_prev[k];
+                        let ut = u_tilde[k];
+                        let cand = old_l + (phi - ut) / h;
+                        if cand.val() > 0.0 {
+                            lambda[k] = cand;
+                            u[k] = phi;
+                        } else {
+                            lambda[k] = T::zero();
+                            u[k] = (ut - h * old_l).max_val(phi);
+                        }
+                        let defect = (u[k].val() - ut.val()).abs();
+                        if defect > step_defect {
+                            step_defect = defect;
+                        }
+                    }
+                }
+                if step_defect <= tol {
+                    break;
+                }
+            }
+            last_splitting_defect = step_defect;
+        }
+
+        let mut min_lambda = f64::INFINITY;
+        let mut max_lambda = 0.0_f64;
+        let mut max_obstacle_violation = 0.0_f64;
+        let mut max_complementarity_residual = 0.0_f64;
+        for (i, &phi) in intrinsic.iter().enumerate().take(nx) {
+            let phi_v = phi.val();
+            for j in 0..nv {
+                let k = i * nv + j;
+                let uv = u[k].val();
+                let lv = lambda[k].val();
+                if !u[k].all_lanes_finite() || !lambda[k].all_lanes_finite() {
+                    return Err(crate::PdeError::SolverFailed(
+                        "non-finite American Heston LCP state",
+                    ));
+                }
+                min_lambda = min_lambda.min(lv);
+                max_lambda = max_lambda.max(lv);
+                max_obstacle_violation = max_obstacle_violation.max((phi_v - uv).max(0.0));
+                max_complementarity_residual =
+                    max_complementarity_residual.max((lv * (uv - phi_v)).abs());
+            }
+        }
+
+        let x = spot.ln();
+        let ix =
+            g.x.nodes
+                .partition_point(|&nd| nd < x.val())
+                .clamp(1, nx - 2);
+        let jv =
+            g.v.nodes
+                .partition_point(|&nd| nd < p.v0.val())
+                .clamp(1, nv - 2);
+
+        let xm = T::from_f64(g.x.nodes[ix - 1]);
+        let x0 = T::from_f64(g.x.nodes[ix]);
+        let xp = T::from_f64(g.x.nodes[ix + 1]);
+        let lx_m = (x - x0) * (x - xp) / ((xm - x0) * (xm - xp));
+        let lx_0 = (x - xm) * (x - xp) / ((x0 - xm) * (x0 - xp));
+        let lx_p = (x - xm) * (x - x0) / ((xp - xm) * (xp - x0));
+
+        let mut xv = [T::zero(); 3];
+        for (q, xv_q) in xv.iter_mut().enumerate() {
+            let jj = jv + q - 1;
+            *xv_q = lx_m * u[(ix - 1) * nv + jj]
+                + lx_0 * u[ix * nv + jj]
+                + lx_p * u[(ix + 1) * nv + jj];
+        }
+        let vm = T::from_f64(g.v.nodes[jv - 1]);
+        let v0 = T::from_f64(g.v.nodes[jv]);
+        let vp = T::from_f64(g.v.nodes[jv + 1]);
+        let lv_m = (p.v0 - v0) * (p.v0 - vp) / ((vm - v0) * (vm - vp));
+        let lv_0 = (p.v0 - vm) * (p.v0 - vp) / ((v0 - vm) * (v0 - vp));
+        let lv_p = (p.v0 - vm) * (p.v0 - v0) / ((vp - vm) * (vp - v0));
+        let val = lv_m * xv[0] + lv_0 * xv[1] + lv_p * xv[2];
+        let price = val.max_val(spot_intrinsic);
+        if !price.all_lanes_finite() {
+            return Err(crate::PdeError::SolverFailed(
+                "non-finite American Heston price",
+            ));
+        }
+        Ok(AmericanHestonLcpReport {
+            price,
+            min_lambda,
+            max_lambda,
+            max_obstacle_violation,
+            max_complementarity_residual,
+            max_splitting_defect: last_splitting_defect,
         })
     }
 }

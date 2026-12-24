@@ -5,7 +5,7 @@ use crate::{
     conditional_callable::FinalExercise,
     dated_hw_swaption::{expectation, transition, unit_var},
 };
-use ql_ad::Real;
+use ql_ad::{Real, TapeScope};
 use ql_curves::{CashflowDiscount, DatedCashflowError, YieldTermStructure};
 use ql_instruments::{DatedBondPrice, DatedFixedBond, DatedFixedBondError, YieldCashflow};
 use ql_models::HullWhite1F;
@@ -110,41 +110,43 @@ impl<T: Real> DatedCallableBond<T> {
         bond: DatedFixedBond,
         rights: Vec<BondCallPut<T>>,
     ) -> Result<Self, DatedCallableBondError> {
-        use DatedCallableBondError as E;
-        if rights
-            .windows(2)
-            .any(|w| w[0].notice >= w[1].notice || w[0].redemption > w[1].redemption)
-        {
-            return Err(E::InvalidTerms);
-        }
-        for r in &rights {
-            if r.notice > r.redemption
-                || r.call.is_none() && r.put.is_none()
-                || r.state == BondNoticeState::Called && r.call.is_none()
-                || r.state == BondNoticeState::Put && r.put.is_none()
+        TapeScope::rollback_on_err(|| {
+            use DatedCallableBondError as E;
+            if rights
+                .windows(2)
+                .any(|w| w[0].notice >= w[1].notice || w[0].redemption > w[1].redemption)
             {
                 return Err(E::InvalidTerms);
             }
-            bond.redemption_basis(r.notice)?;
-            let (face, ai) = bond.redemption_basis(r.redemption)?;
-            for p in [r.call, r.put].into_iter().flatten() {
-                let k = match p {
-                    DatedBondPrice::Clean(k) | DatedBondPrice::Dirty(k) => k,
-                };
-                if !k.all_lanes_finite()
-                    || k.val() < 0.
-                    || finite(contract_cash(p, face, ai))?.val() < 0.
+            for r in &rights {
+                if r.notice > r.redemption
+                    || r.call.is_none() && r.put.is_none()
+                    || r.state == BondNoticeState::Called && r.call.is_none()
+                    || r.state == BondNoticeState::Put && r.put.is_none()
+                {
+                    return Err(E::InvalidTerms);
+                }
+                bond.redemption_basis(r.notice)?;
+                let (face, ai) = bond.redemption_basis(r.redemption)?;
+                for p in [r.call, r.put].into_iter().flatten() {
+                    let k = match p {
+                        DatedBondPrice::Clean(k) | DatedBondPrice::Dirty(k) => k,
+                    };
+                    if !k.all_lanes_finite()
+                        || k.val() < 0.
+                        || finite(contract_cash(p, face, ai))?.val() < 0.
+                    {
+                        return Err(E::InvalidTerms);
+                    }
+                }
+                if let (Some(c), Some(p)) = (r.call, r.put)
+                    && contract_cash(p, face, ai).val() > contract_cash(c, face, ai).val()
                 {
                     return Err(E::InvalidTerms);
                 }
             }
-            if let (Some(c), Some(p)) = (r.call, r.put)
-                && contract_cash(p, face, ai).val() > contract_cash(c, face, ai).val()
-            {
-                return Err(E::InvalidTerms);
-            }
-        }
-        Ok(Self { bond, rights })
+            Ok(Self { bond, rights })
+        })
     }
     pub fn bond(&self) -> &DatedFixedBond {
         &self.bond
@@ -170,6 +172,15 @@ impl<T: Real> DatedCallableBond<T> {
         self.price_with_mode(m, curve, spread, CallableBondRollback::SplitExerciseCells)
     }
     pub fn price_with_mode<D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        m: CallableBondMarket<'_, T>,
+        curve: &D,
+        spread: T,
+        mode: CallableBondRollback,
+    ) -> Result<CallableBondValue<T>, DatedCallableBondError> {
+        TapeScope::rollback_on_err(|| self.price_with_mode_inner(m, curve, spread, mode))
+    }
+    fn price_with_mode_inner<D: YieldTermStructure<T> + ?Sized>(
         &self,
         m: CallableBondMarket<'_, T>,
         curve: &D,

@@ -1128,6 +1128,9 @@ fn expm_generic<T: Real + 'static>(a: &DMatrix<T>) -> Result<DMatrix<T>, MvnExpm
         let q = mat_add(&v, &u, -1.0);
         let q0 = DMatrix::<f64>::from_fn(q.nrows(), q.ncols(), |i, j| q[(i, j)].val());
         let inv = q0.try_inverse().ok_or(MvnExpmAaaError::ConvergenceFailed)?;
+        if !inv.iter().all(|v| v.is_finite()) {
+            return Err(MvnExpmAaaError::ConvergenceFailed);
+        }
         let mut x = DMatrix::from_fn(p.nrows(), p.ncols(), |i, j| {
             (0..p.nrows()).fold(T::zero(), |z, k| z + T::from_f64(inv[(i, k)]) * p[(k, j)])
         });
@@ -1141,12 +1144,21 @@ fn expm_generic<T: Real + 'static>(a: &DMatrix<T>) -> Result<DMatrix<T>, MvnExpm
             });
             x = mat_anchor(mat_add(&x, &correction, 1.0), &x_primal);
         }
+        if !x.iter().all(Real::all_lanes_finite) {
+            return Err(MvnExpmAaaError::ConvergenceFailed);
+        }
         for _ in 0..s {
             let next = mat_mul(&x, &x);
             let primal = DMatrix::from_fn(x.nrows(), x.ncols(), |i, j| {
                 (0..x.nrows()).fold(0.0, |z, k| z + x[(i, k)].val() * x[(k, j)].val())
             });
             x = mat_anchor(next, &primal);
+            if !x.iter().all(Real::all_lanes_finite) {
+                return Err(MvnExpmAaaError::ConvergenceFailed);
+            }
+        }
+        if !x.iter().all(Real::all_lanes_finite) {
+            return Err(MvnExpmAaaError::ConvergenceFailed);
         }
         Ok(x)
     })
@@ -1214,7 +1226,11 @@ pub fn expm_frechet2(
     };
     let (ea, l_ef) = ordered(e, f)?;
     let (_, l_fe) = ordered(f, e)?;
-    Ok((ea, l_ef + l_fe))
+    let total = l_ef + l_fe;
+    if !total.iter().all(|v| v.is_finite()) {
+        return Err(MvnExpmAaaError::ConvergenceFailed);
+    }
+    Ok((ea, total))
 }
 
 #[inline]

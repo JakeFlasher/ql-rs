@@ -192,8 +192,31 @@ impl CalibratedSchwartzSmith2F {
             return Err("Schwartz-Smith calibration Jacobian is non-finite".into());
         }
         let model = Self::unpack(&p, mu_xi);
-        let j_theta = jac.transpose() * &jac + nalgebra::DMatrix::identity(6, 6) * 1e-8;
-        let j_q = -jac.transpose();
+        // Active-set KKT projection: parameters pinned on box clamp bounds have zero
+        // local sensitivity to market quotes (`d theta_A / d q = 0`), leaving the
+        // reduced normal equations uncontaminated for the free parameters.
+        let clamped = [
+            false,
+            false,
+            p[2] <= 1e-4 + 1e-12,
+            p[3] <= 1e-4 + 1e-12,
+            p[4] <= 1e-4 + 1e-12,
+            p[5].abs() >= 0.995 - 1e-12,
+        ];
+        let mut j_theta = jac.transpose() * &jac + nalgebra::DMatrix::identity(6, 6) * 1e-8;
+        let mut j_q = -jac.transpose();
+        for (j, &is_clamped) in clamped.iter().enumerate() {
+            if is_clamped {
+                for k in 0..6 {
+                    j_theta[(j, k)] = 0.0;
+                    j_theta[(k, j)] = 0.0;
+                }
+                j_theta[(j, j)] = 1.0;
+                for k in 0..m_tot {
+                    j_q[(j, k)] = 0.0;
+                }
+            }
+        }
         let sensitivity = ql_ad::IftSystemSensitivity::new(j_theta, j_q);
         Ok(Self {
             model,

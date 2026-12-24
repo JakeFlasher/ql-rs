@@ -5,9 +5,10 @@ use std::io::{self, Write};
 use std::thread;
 use std::time::Duration;
 
-const ALL_SCENARIOS: [ScenarioKind; 5] = [
+const ALL_SCENARIOS: [ScenarioKind; 6] = [
     ScenarioKind::Normal,
     ScenarioKind::RatesPlus50Bp,
+    ScenarioKind::CurveInversion,
     ScenarioKind::EquityCrashMinus15Pct,
     ScenarioKind::CreditWideningPlus100Bp,
     ScenarioKind::StagflationPlus150Bp,

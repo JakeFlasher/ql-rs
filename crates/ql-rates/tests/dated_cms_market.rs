@@ -669,3 +669,266 @@ fn calibrate_cms_cube_beta_against_swaption_smile_cube_on_spread_price_and_fwd_p
         assert!((res.mean_reversion - 0.025).abs() < 5e-3);
     }
 }
+
+#[test]
+fn normal_sabr_beta_zero_admits_negative_rates_strikes_and_rolls_back_tape() {
+    use ql_ad::{Dual2, Real, TapeScope, TapeVar};
+    use ql_vol::normal_sabr_vol;
+
+    // 1. Direct solve_sabr_alpha_from_atm exact linear inversion for F <= 0 under Normal beta = 0.
+    let t = 3.0;
+    let atm_vol = 0.0065;
+    let nu = 0.45;
+    let rho = -0.25;
+    let expected_alpha = atm_vol / (1.0 + t * (2.0 - 3.0 * rho * rho) * nu * nu / 24.0);
+    for f in [-0.015, -0.005, 0.0, 0.02] {
+        let a = solve_sabr_alpha_from_atm(true, f, t, atm_vol, 0.0, nu, rho).unwrap();
+        assert!(
+            (a - expected_alpha).abs() < 1e-15,
+            "f={f}: a={a} expected={expected_alpha}"
+        );
+        let roundtrip = normal_sabr_vol(f, f, t, a, 0.0, rho, nu);
+        assert!((roundtrip - atm_vol).abs() < 1e-15);
+    }
+
+    // 2. Dual2 exact AD sensitivities wrt (atm_vol, nu, rho) with negative forward and passive beta=0.
+    let a_d2 = solve_sabr_alpha_from_atm(
+        true,
+        Dual2::<3>::from_value(-0.0075),
+        t,
+        Dual2::variable(atm_vol, 0),
+        Dual2::from_value(0.0),
+        Dual2::variable(nu, 1),
+        Dual2::variable(rho, 2),
+    )
+    .unwrap();
+    let h = 1e-6;
+    let fd_v = (solve_sabr_alpha_from_atm(true, -0.0075, t, atm_vol + h, 0.0, nu, rho).unwrap()
+        - solve_sabr_alpha_from_atm(true, -0.0075, t, atm_vol - h, 0.0, nu, rho).unwrap())
+        / (2.0 * h);
+    let fd_n = (solve_sabr_alpha_from_atm(true, -0.0075, t, atm_vol, 0.0, nu + h, rho).unwrap()
+        - solve_sabr_alpha_from_atm(true, -0.0075, t, atm_vol, 0.0, nu - h, rho).unwrap())
+        / (2.0 * h);
+    let fd_r = (solve_sabr_alpha_from_atm(true, -0.0075, t, atm_vol, 0.0, nu, rho + h).unwrap()
+        - solve_sabr_alpha_from_atm(true, -0.0075, t, atm_vol, 0.0, nu, rho - h).unwrap())
+        / (2.0 * h);
+    assert!((a_d2.d1[0] - fd_v).abs() < 1e-9);
+    assert!((a_d2.d1[1] - fd_n).abs() < 1e-9);
+    assert!((a_d2.d1[2] - fd_r).abs() < 1e-9);
+
+    // 3. TapeScope rollback on error (e.g., positive beta with negative forward, or rho = 1).
+    let guard = TapeScope::guard();
+    let v_tv = TapeScope::with_active(|tp| tp.input(atm_vol));
+    let n_tv = TapeScope::with_active(|tp| tp.input(nu));
+    let r_tv = TapeScope::with_active(|tp| tp.input(rho));
+    let a_tv = solve_sabr_alpha_from_atm(
+        true,
+        TapeVar::from_f64(-0.005),
+        t,
+        v_tv,
+        TapeVar::from_f64(0.0),
+        n_tv,
+        r_tv,
+    )
+    .unwrap();
+    let grad = TapeScope::gradient_from(a_tv);
+    assert!((grad.gradient(v_tv) - fd_v).abs() < 1e-9);
+    assert!((grad.gradient(n_tv) - fd_n).abs() < 1e-9);
+    assert!((grad.gradient(r_tv) - fd_r).abs() < 1e-9);
+
+    let before = TapeScope::with_active(|tp| tp.len());
+    // Force failure inside c0 <= 0 branch after allocating tape ops on nu/rho.
+    let huge_nu = TapeScope::with_active(|tp| tp.input(100.0));
+    let near_one_rho = TapeScope::with_active(|tp| tp.input(0.95));
+    let before_err = TapeScope::with_active(|tp| tp.len());
+    assert!(
+        solve_sabr_alpha_from_atm(
+            true,
+            TapeVar::from_f64(-0.005),
+            10.0,
+            v_tv,
+            TapeVar::from_f64(0.0),
+            huge_nu,
+            near_one_rho,
+        )
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|tp| tp.len()), before_err);
+    assert!(before_err >= before);
+    let _ = guard.stop();
+
+    // 4. End-to-end negative-rate & negative-strike Normal CMS calibration with fixed beta = 0.
+    let as_of = Date::from_ymd(2025, 1, 2).unwrap();
+    let cal = Arc::new(BitsetCalendar::target());
+    let curve = Curve::flat(as_of, -0.005); // -50 bps negative curve
+    let ibor6m = Arc::new(RateIndex::euribor(Period::Months(6)).unwrap());
+    let fixings = IndexFixings::empty(&ibor6m);
+    let idx_10y = make_eur_swap_index(10, &cal, &ibor6m);
+    let atm = DatedSwaptionVolMatrix::from_tenors(
+        as_of,
+        DayCounter::Act365Fixed,
+        &cal,
+        BusinessDayConvention::Following,
+        &[Period::Years(1), Period::Years(3), Period::Years(7)],
+        vec![Period::Years(5), Period::Years(10)],
+        vec![
+            vec![0.0060, 0.0058],
+            vec![0.0062, 0.0060],
+            vec![0.0064, 0.0062],
+        ],
+        SwaptionMatrixRegime::Normal,
+        true,
+    )
+    .unwrap();
+
+    let true_rev = 0.04;
+    let true_nu = 0.42;
+    let true_rho = -0.22;
+    let conv = CmsSwapLegConvention {
+        cms_tenor: Period::Years(1),
+        ..Default::default()
+    };
+    let pricer = CmsMarketPricer::LinearTsr {
+        vol_reference: as_of,
+        vol_clock: DayCounter::Act365Fixed,
+        bounds: CmsRateBounds {
+            lower: -0.08,
+            upper: 0.10,
+            outside: CmsWingPolicy::QuantLibRateBound,
+        },
+        quadrature_order: 24,
+    };
+    let lengths = vec![Period::Years(2), Period::Years(4), Period::Years(6)];
+    let strikes = [-0.010, -0.005, 0.000];
+    let dummy_cf: Vec<CmsCapFloorQuote> = (0..lengths.len())
+        .flat_map(|li| {
+            strikes.into_iter().map(move |k| CmsCapFloorQuote {
+                length_index: li,
+                swap_index_col: 0,
+                strikes: DatedCapFloorStrike::Cap(k),
+                market_price: 0.0,
+                weight: 1.0,
+            })
+        })
+        .collect();
+    let template = DatedCmsMarket::new(
+        as_of,
+        lengths.clone(),
+        vec![idx_10y.clone()],
+        ibor6m.clone(),
+        vec![vec![CmsBidAskSpread::mid_only(0.0).unwrap()]; 3],
+        dummy_cf.clone(),
+        conv.clone(),
+    )
+    .unwrap();
+    let ibor_mkt = IndexMarket {
+        as_of,
+        history: &fixings,
+        policy: Default::default(),
+        forward: &curve,
+        curve_clock: &DayCounter::Act365Fixed,
+    };
+    let swap_mkts = template.single_curve_swap_markets(
+        &fixings,
+        &curve,
+        &DayCounter::Act365Fixed,
+        TodayFixing::UseIfKnown,
+    );
+    let planted = template
+        .evaluate(
+            &ibor_mkt,
+            &swap_mkts,
+            &curve,
+            &DayCounter::Act365Fixed,
+            &pricer,
+            true_rev,
+            |_col, q| {
+                let atm_q = atm.quote(q.exercise, q.swap_length, 0., true).unwrap();
+                let exp_t = DayCounter::Act365Fixed.year_fraction(as_of, q.exercise, None, None);
+                let alpha = solve_sabr_alpha_from_atm(
+                    true,
+                    q.forward,
+                    exp_t,
+                    atm_q.volatility,
+                    0.0,
+                    true_nu,
+                    true_rho,
+                )
+                .unwrap();
+                let vol =
+                    normal_sabr_vol(q.forward, q.strike, exp_t, alpha, 0.0, true_rho, true_nu);
+                Ok(ql_rates::SwaptionVolQuote {
+                    model: OptionletModel::Normal,
+                    volatility: vol,
+                })
+            },
+        )
+        .unwrap();
+    let target_mkt = DatedCmsMarket::new(
+        as_of,
+        lengths,
+        vec![idx_10y],
+        ibor6m,
+        planted
+            .mdl_spreads
+            .iter()
+            .map(|r| vec![CmsBidAskSpread::mid_only(r[0]).unwrap()])
+            .collect(),
+        dummy_cf
+            .into_iter()
+            .zip(&planted.cap_floor_mdl_prices)
+            .map(|(mut q, &p)| {
+                q.market_price = p;
+                q
+            })
+            .collect(),
+        conv,
+    )
+    .unwrap();
+
+    let res = calibrate_cms_sabr_and_reversion(
+        &target_mkt,
+        &atm,
+        &fixings,
+        &curve,
+        &DayCounter::Act365Fixed,
+        &[&fixings],
+        &[&curve],
+        &[&DayCounter::Act365Fixed],
+        &curve,
+        &DayCounter::Act365Fixed,
+        &pricer,
+        &vec![vec![1.0]; 3],
+        CmsParamSpec::Free {
+            initial: 0.02,
+            lower: 0.0,
+            upper: 0.25,
+        },
+        &[CmsTenorSabrSpec {
+            beta: CmsParamSpec::Fixed(0.0),
+            nu: CmsParamSpec::Free {
+                initial: 0.30,
+                lower: 0.05,
+                upper: 1.5,
+            },
+            rho: CmsParamSpec::Free {
+                initial: -0.05,
+                lower: -0.90,
+                upper: 0.90,
+            },
+        }],
+        &CmsCalibrationConfig {
+            calibration_type: CmsCalibrationType::OnSpreadAndCapFloor,
+            method: CmsOptimizerMethod::HybridLbfgsbLm,
+            max_iterations: 150,
+            tolerance: 1e-10,
+            rank_tolerance: 1e-6,
+        },
+    )
+    .unwrap();
+    assert!(res.weighted_error < 1e-6, "err={}", res.weighted_error);
+    assert!((res.mean_reversion - true_rev).abs() < 2e-3);
+    assert!((res.tenor_sabr[0].nu - true_nu).abs() < 2e-3);
+    assert!((res.tenor_sabr[0].rho - true_rho).abs() < 2e-3);
+    assert_eq!(res.tenor_sabr[0].beta, 0.0);
+}

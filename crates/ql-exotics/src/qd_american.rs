@@ -433,6 +433,11 @@ fn close_enough_ql(x: f64, y: f64) -> bool {
 
 /// Terminal put exercise boundary $B_P(0^+) = x_{\max}(K, r, q)$ from Andersen & Lake (2021), Table 2.
 pub fn qd_put_x_max<T: Real>(strike: T, rate: T, div_yield: T) -> Result<T, QdAmericanError> {
+    if ![strike, rate, div_yield].iter().all(Real::all_lanes_finite) || strike.val() < 0.0 {
+        return Err(QdAmericanError::InvalidInput(
+            "invalid inputs for terminal put exercise boundary",
+        ));
+    }
     let r = rate.val();
     let q = div_yield.val();
     if r > 0.0 && q > 0.0 {

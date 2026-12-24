@@ -638,75 +638,77 @@ pub fn american_implied_vol<T: Real>(
     expiry: T,
     is_call: bool,
 ) -> Result<T, String> {
-    let inputs = [target_price, spot, strike, rate, div, expiry];
-    if inputs.iter().any(|x| !x.all_lanes_finite())
-        || spot.val() <= 0.0
-        || strike.val() <= 0.0
-        || expiry.val() <= 0.0
-        || target_price.val() < 0.0
-    {
-        return Err("invalid American implied-volatility inputs".into());
-    }
-    let root = brent_solve(
-        |v| {
-            JuQuadraticEngine::price(
-                spot.val(),
-                strike.val(),
-                rate.val(),
-                div.val(),
-                v,
-                expiry.val(),
-                is_call,
-            )
-            .val()
-                - target_price.val()
-        },
-        1e-8,
-        5.0,
-        1e-12,
-        200,
-    )
-    .map_err(|e| e.to_string())?;
-    // Differentiate the actual approximation in all six financial coordinates
-    // and volatility. The mixed root slopes are part of the second-order IFT.
-    let p: [Dual2<7>; 6] = core::array::from_fn(|i| Dual2::variable(inputs[i].val(), i));
-    let residual = JuQuadraticEngine::price(
-        p[1],
-        p[2],
-        p[3],
-        p[4],
-        Dual2::variable(root, 6),
-        p[5],
-        is_call,
-    ) - p[0];
-    let fx = residual.d1[6];
-    if !residual.all_lanes_finite()
-        || fx == 0.0
-        || residual.val.abs() > 1e-9 * target_price.val().abs().max(1.0)
-    {
-        return Err("unidentifiable American implied volatility".into());
-    }
-    let grad: [f64; 6] = core::array::from_fn(|i| -residual.d1[i] / fx);
-    let term = Jet2Term {
-        grad: grad.map(ScaledJetCoeff::from_f64),
-        hess: core::array::from_fn(|i| {
-            core::array::from_fn(|j| {
-                ScaledJetCoeff::from_f64(
-                    -(residual.d2[i][j]
-                        + residual.d2[6][i] * grad[j]
-                        + residual.d2[6][j] * grad[i]
-                        + residual.d2[6][6] * grad[i] * grad[j])
-                        / fx,
+    ql_ad::TapeScope::rollback_on_err(|| {
+        let inputs = [target_price, spot, strike, rate, div, expiry];
+        if inputs.iter().any(|x| !x.all_lanes_finite())
+            || spot.val() <= 0.0
+            || strike.val() <= 0.0
+            || expiry.val() <= 0.0
+            || target_price.val() < 0.0
+        {
+            return Err("invalid American implied-volatility inputs".into());
+        }
+        let root = brent_solve(
+            |v| {
+                JuQuadraticEngine::price(
+                    spot.val(),
+                    strike.val(),
+                    rate.val(),
+                    div.val(),
+                    v,
+                    expiry.val(),
+                    is_call,
                 )
-            })
-        }),
-    };
-    let out = T::lift_jet2(&inputs, root, &term);
-    if out.all_lanes_finite() {
-        Ok(out)
-    } else {
-        Err("non-finite American implied-volatility jet".into())
-    }
+                .val()
+                    - target_price.val()
+            },
+            1e-8,
+            5.0,
+            1e-12,
+            200,
+        )
+        .map_err(|e| e.to_string())?;
+        // Differentiate the actual approximation in all six financial coordinates
+        // and volatility. The mixed root slopes are part of the second-order IFT.
+        let p: [Dual2<7>; 6] = core::array::from_fn(|i| Dual2::variable(inputs[i].val(), i));
+        let residual = JuQuadraticEngine::price(
+            p[1],
+            p[2],
+            p[3],
+            p[4],
+            Dual2::variable(root, 6),
+            p[5],
+            is_call,
+        ) - p[0];
+        let fx = residual.d1[6];
+        if !residual.all_lanes_finite()
+            || fx == 0.0
+            || residual.val.abs() > 1e-9 * target_price.val().abs().max(1.0)
+        {
+            return Err("unidentifiable American implied volatility".into());
+        }
+        let grad: [f64; 6] = core::array::from_fn(|i| -residual.d1[i] / fx);
+        let term = Jet2Term {
+            grad: grad.map(ScaledJetCoeff::from_f64),
+            hess: core::array::from_fn(|i| {
+                core::array::from_fn(|j| {
+                    ScaledJetCoeff::from_f64(
+                        -(residual.d2[i][j]
+                            + residual.d2[6][i] * grad[j]
+                            + residual.d2[6][j] * grad[i]
+                            + residual.d2[6][6] * grad[i] * grad[j])
+                            / fx,
+                    )
+                })
+            }),
+        };
+        let out = T::lift_jet2(&inputs, root, &term);
+        if out.all_lanes_finite() {
+            Ok(out)
+        } else {
+            Err("non-finite American implied-volatility jet".into())
+        }
+    })
 }
 
 pub fn american_implied_vol_typed<T: Real>(

@@ -4265,7 +4265,7 @@ impl<S: Real> BauerRudebuschQeSignalingSpec<S> {
             self.convexity,
             self.maturity,
         ];
-        if values.iter().any(|x| !x.to_f64().is_finite()) {
+        if values.iter().any(|x| !x.all_lanes_finite()) {
             return Err("non-finite parameter");
         }
         Ok(())

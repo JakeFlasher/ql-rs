@@ -612,6 +612,8 @@ trait LossField:
     fn lf_zero() -> Self;
     fn lf_one() -> Self;
     fn lf_scale(self, c: f64) -> Self;
+    fn lf_val(self) -> f64;
+    fn lf_is_exact_zero(self) -> bool;
 }
 
 impl<T: Real> LossField for T {
@@ -626,6 +628,14 @@ impl<T: Real> LossField for T {
     #[inline(always)]
     fn lf_scale(self, c: f64) -> Self {
         self * c
+    }
+    #[inline(always)]
+    fn lf_val(self) -> f64 {
+        self.val()
+    }
+    #[inline(always)]
+    fn lf_is_exact_zero(self) -> bool {
+        self.val() == 0.0 && !self.has_nonzero_derivative_lanes() && !T::needs_second_order()
     }
 }
 
@@ -713,49 +723,144 @@ impl<T: Real> LossField for RhoTangent<T> {
             d: self.d * c,
         }
     }
+    #[inline(always)]
+    fn lf_val(self) -> f64 {
+        self.v.val()
+    }
+    #[inline(always)]
+    fn lf_is_exact_zero(self) -> bool {
+        self.v.val() == 0.0
+            && self.d.val() == 0.0
+            && !self.v.has_nonzero_derivative_lanes()
+            && !self.d.has_nonzero_derivative_lanes()
+            && !T::needs_second_order()
+    }
 }
 
-/// Exact Hull-White mean-preserving conditional loss bucketing over `B` buckets
-/// (`B + 1` endpoints `a_b = b * h`, `h = L_max / B`), guaranteeing
-/// `sum_b m_b = 1` and `sum_b m_b a_b = sum_i ell_i p_i` to machine precision in `O(N B)`.
+#[inline]
+fn hw_bucket_index(x_val: f64, h_val: f64, buckets: usize) -> usize {
+    if x_val <= 0.0 || h_val <= 0.0 {
+        0
+    } else {
+        let u = (x_val / h_val).ceil() as usize;
+        u.clamp(1, buckets)
+    }
+}
+
+#[inline]
+fn fft_grid_size(n_issuers: usize, grid_power: u32) -> Result<usize, BespokeCopulaError> {
+    let min_bins = n_issuers
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(2))
+        .and_then(usize::checked_next_power_of_two)
+        .ok_or(BespokeCopulaError::InvalidInput(
+            "FFT grid size overflowed usize",
+        ))?;
+    Ok(min_bins.max(1usize << grid_power))
+}
+
+fn validate_conditional_loss_inputs<T: Real>(
+    losses: &[T],
+    cond_probs: &[T],
+) -> Result<T, BespokeCopulaError> {
+    if losses.is_empty() || losses.len() != cond_probs.len() {
+        return Err(BespokeCopulaError::InvalidInput(
+            "losses and probabilities must be non-empty and equal length",
+        ));
+    }
+    let mut l_max = T::zero();
+    for (&ell, &p) in losses.iter().zip(cond_probs.iter()) {
+        if !ell.all_lanes_finite() || ell.val() < 0.0 {
+            return Err(BespokeCopulaError::InvalidInput(
+                "issuer losses must be finite and non-negative",
+            ));
+        }
+        if !p.all_lanes_finite() || !(0.0..=1.0).contains(&p.val()) {
+            return Err(BespokeCopulaError::InvalidInput(
+                "conditional default probabilities must be finite and in [0, 1]",
+            ));
+        }
+        l_max += ell;
+    }
+    if !l_max.all_lanes_finite() {
+        return Err(BespokeCopulaError::InvalidInput(
+            "aggregate maximum portfolio loss must be finite",
+        ));
+    }
+    Ok(l_max)
+}
+
+fn finalize_hw_bucket_levels<T: Real>(accum_mass: &[T], accum_mom: &[T], h: T) -> (Vec<T>, Vec<T>) {
+    let mut levels = Vec::with_capacity(accum_mass.len());
+    for (b, (&m, &mom)) in accum_mass.iter().zip(accum_mom.iter()).enumerate() {
+        if m.val() > 0.0 {
+            levels.push(mom / m);
+        } else if b == 0 {
+            levels.push(T::zero());
+        } else {
+            levels.push(h * (b as f64 - 0.5));
+        }
+    }
+    (levels, accum_mass.to_vec())
+}
+
+/// Exact Hull & White (2004) 2-state `(mass[b], mean_loss[b])` conditional loss bucketing
+/// over `B + 1` buckets (`I_0 = {0}`, `I_b = ((b - 1) h, b h]` for `b = 1..=B`,
+/// `h = L_max / B`), guaranteeing `m_b in [0, 1]`, `sum_b m_b = 1`, and
+/// `sum_b m_b a_b = sum_i ell_i p_i` to machine precision in `O(N B)`.
 pub fn hull_white_mean_preserving_bucketing<T: Real>(
     losses: &[T],
     cond_probs: &[T],
     buckets: usize,
 ) -> Result<(Vec<T>, Vec<T>), BespokeCopulaError> {
-    if losses.is_empty() || losses.len() != cond_probs.len() {
-        return Err(BespokeCopulaError::InvalidInput(
-            "bucketing losses and probabilities must be non-empty and equal length",
-        ));
-    }
-    if buckets == 0 {
-        return Err(BespokeCopulaError::InvalidInput(
-            "MeanPreservingBucketing requires buckets >= 1",
-        ));
-    }
-    let l_max = losses.iter().copied().fold(T::zero(), |a, b| a + b);
-    if l_max.val() <= 0.0 {
-        return Ok((vec![T::zero(); buckets + 1], {
-            let mut m = vec![T::zero(); buckets + 1];
-            m[0] = T::one();
-            m
-        }));
-    }
-    let h = l_max / (buckets as f64);
-    let levels: Vec<T> = (0..=buckets).map(|b| h * (b as f64)).collect();
-    let mut mass = vec![T::zero(); buckets + 1];
-    bucketing_accumulate_into(
-        losses,
-        cond_probs,
-        h,
-        buckets,
-        T::one(),
-        &mut mass,
-        |theta| theta,
-    );
-    Ok((levels, mass))
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if buckets == 0 {
+            return Err(BespokeCopulaError::InvalidInput(
+                "MeanPreservingBucketing requires buckets >= 1",
+            ));
+        }
+        let l_max = validate_conditional_loss_inputs(losses, cond_probs)?;
+        if l_max.val() <= 0.0 {
+            let mut levels = vec![T::zero(); buckets + 1];
+            let mut mass = vec![T::zero(); buckets + 1];
+            mass[0] = T::one();
+            if l_max.has_nonzero_derivative_lanes() || T::needs_second_order() {
+                levels[0] = losses
+                    .iter()
+                    .zip(cond_probs.iter())
+                    .fold(T::zero(), |acc, (&ell, &p)| acc + ell * p);
+            }
+            return Ok((levels, mass));
+        }
+        let h = l_max / (buckets as f64);
+        let mut accum_mass = vec![T::zero(); buckets + 1];
+        let mut accum_mom = vec![T::zero(); buckets + 1];
+        bucketing_accumulate_into(
+            losses,
+            cond_probs,
+            h,
+            buckets,
+            T::one(),
+            &mut accum_mass,
+            &mut accum_mom,
+            |x| x,
+        );
+        let (levels, mass) = finalize_hw_bucket_levels(&accum_mass, &accum_mom, h);
+        if levels.iter().any(|x| !x.all_lanes_finite())
+            || mass.iter().any(|x| !x.all_lanes_finite())
+        {
+            return Err(BespokeCopulaError::InvalidInput(
+                "non-finite Hull-White bucket distribution",
+            ));
+        }
+        Ok((levels, mass))
+    })
 }
 
+/// Hull & White (2004) 2-state `(mass[b], mom[b] = mass[b] * mean_loss[b])` recursion
+/// accumulating `scenario_weight * (mass, mom)` into `(accum_mass, accum_mom)` with zero
+/// divisions inside the issuer loop.
+#[allow(clippy::too_many_arguments)]
 fn bucketing_accumulate_into<T: Real, F: LossField>(
     losses: &[T],
     cond_probs: &[F],
@@ -763,46 +868,71 @@ fn bucketing_accumulate_into<T: Real, F: LossField>(
     buckets: usize,
     scenario_weight: F,
     accum_mass: &mut [F],
-    lift_theta: impl Fn(T) -> F,
+    accum_mom: &mut [F],
+    lift_real: impl Fn(T) -> F,
 ) {
     let mut mass = vec![F::lf_zero(); buckets + 1];
+    let mut mom = vec![F::lf_zero(); buckets + 1];
     mass[0] = F::lf_one();
     let h_val = h.val();
     if h_val <= 0.0 {
+        let mean = losses
+            .iter()
+            .zip(cond_probs.iter())
+            .fold(F::lf_zero(), |acc, (&ell, &p)| acc + lift_real(ell) * p);
         accum_mass[0] += scenario_weight;
+        accum_mom[0] += scenario_weight * mean;
         return;
     }
     let mut next_mass = vec![F::lf_zero(); buckets + 1];
+    let mut next_mom = vec![F::lf_zero(); buckets + 1];
     let mut max_active = 0usize;
     for (ell, &p_i) in losses.iter().copied().zip(cond_probs.iter()) {
-        if ell.val() <= 0.0 {
+        if ell.val() <= 0.0 && !ell.has_nonzero_derivative_lanes() && !T::needs_second_order() {
             continue;
         }
-        let r_jump = ell / h;
+        let ell_f = lift_real(ell);
+        let ell_val = ell.val().max(0.0);
         let one_minus_p = F::lf_one() - p_i;
         let mut next_max = max_active;
         next_mass[..=max_active].fill(F::lf_zero());
-        for (b, &m_b) in mass.iter().enumerate().take(max_active + 1) {
-            let r_target = r_jump + (b as f64);
-            let u = (r_target.val().floor() as isize).clamp(0, (buckets - 1) as isize) as usize;
-            if u + 1 > next_max {
-                for slot in &mut next_mass[(next_max + 1)..=(u + 1)] {
+        next_mom[..=max_active].fill(F::lf_zero());
+        for b in 0..=max_active {
+            let m_b = mass[b];
+            let mom_b = mom[b];
+            if m_b.lf_is_exact_zero() && mom_b.lf_is_exact_zero() {
+                continue;
+            }
+            let m_val = m_b.lf_val();
+            let a_b_val = if m_val > 0.0 {
+                (mom_b.lf_val() / m_val).max(0.0)
+            } else if b == 0 {
+                0.0
+            } else {
+                (b as f64 - 0.5) * h_val
+            };
+            let u = hw_bucket_index(a_b_val + ell_val, h_val, buckets);
+            if u > next_max {
+                for slot in &mut next_mass[(next_max + 1)..=u] {
                     *slot = F::lf_zero();
                 }
-                next_max = u + 1;
+                for slot in &mut next_mom[(next_max + 1)..=u] {
+                    *slot = F::lf_zero();
+                }
+                next_max = u;
             }
-            let theta = lift_theta(r_target - T::from_f64(u as f64));
-            let one_minus_theta = F::lf_one() - theta;
-            let dm = m_b * p_i;
             next_mass[b] += m_b * one_minus_p;
-            next_mass[u] += dm * one_minus_theta;
-            next_mass[u + 1] += dm * theta;
+            next_mom[b] += mom_b * one_minus_p;
+            next_mass[u] += m_b * p_i;
+            next_mom[u] += (mom_b + m_b * ell_f) * p_i;
         }
         max_active = next_max;
         mass[..=max_active].copy_from_slice(&next_mass[..=max_active]);
+        mom[..=max_active].copy_from_slice(&next_mom[..=max_active]);
     }
-    for (dst, &m) in accum_mass.iter_mut().zip(mass.iter()) {
-        *dst += scenario_weight * m;
+    for b in 0..=max_active {
+        accum_mass[b] += scenario_weight * mass[b];
+        accum_mom[b] += scenario_weight * mom[b];
     }
 }
 
@@ -867,45 +997,48 @@ pub fn laurent_gregory_lattice_fft<T: Real>(
     cond_probs: &[T],
     grid_power: u32,
 ) -> Result<(Vec<T>, Vec<T>), BespokeCopulaError> {
-    if losses.is_empty() || losses.len() != cond_probs.len() {
-        return Err(BespokeCopulaError::InvalidInput(
-            "FFT losses and probabilities must be non-empty and equal length",
-        ));
-    }
-    if !(4..=20).contains(&grid_power) {
-        return Err(BespokeCopulaError::InvalidInput(
-            "ExactLatticeFft requires grid_power in 4..=20",
-        ));
-    }
-    let n_issuers = losses.len();
-    let requested_k = 1usize << grid_power;
-    let k_fft = requested_k.max((n_issuers + 4).next_power_of_two());
-    let l_max = losses.iter().copied().fold(T::zero(), |a, b| a + b);
-    if l_max.val() <= 0.0 {
-        let levels = vec![T::zero(); k_fft];
-        let mut probs = vec![T::zero(); k_fft];
-        probs[0] = T::one();
-        return Ok((levels, probs));
-    }
-    let delta_l = l_max / ((k_fft - 1 - n_issuers) as f64);
-    let levels: Vec<T> = (0..k_fft).map(|m| delta_l * (m as f64)).collect();
-    let (unit_cos, unit_sin) = build_roots_of_unity(k_fft);
-    let mut cf_re = vec![T::zero(); k_fft];
-    let mut cf_im = vec![T::zero(); k_fft];
-    fft_accumulate_cf_into(
-        losses,
-        cond_probs,
-        delta_l,
-        k_fft,
-        &unit_cos,
-        &unit_sin,
-        T::one(),
-        &mut cf_re,
-        &mut cf_im,
-        |theta| theta,
-    );
-    radix2_fft_in_place(&mut cf_re, &mut cf_im, &unit_cos, &unit_sin, true);
-    Ok((levels, cf_re))
+    ql_ad::TapeScope::rollback_on_err(|| {
+        if !(4..=20).contains(&grid_power) {
+            return Err(BespokeCopulaError::InvalidInput(
+                "ExactLatticeFft requires grid_power in 4..=20",
+            ));
+        }
+        let l_max = validate_conditional_loss_inputs(losses, cond_probs)?;
+        let n_issuers = losses.len();
+        let k_fft = fft_grid_size(n_issuers, grid_power)?;
+        if l_max.val() <= 0.0 {
+            let levels = vec![T::zero(); k_fft];
+            let mut probs = vec![T::zero(); k_fft];
+            probs[0] = T::one();
+            return Ok((levels, probs));
+        }
+        let delta_l = l_max / ((k_fft - 1 - n_issuers) as f64);
+        let levels: Vec<T> = (0..k_fft).map(|m| delta_l * (m as f64)).collect();
+        let (unit_cos, unit_sin) = build_roots_of_unity(k_fft);
+        let mut cf_re = vec![T::zero(); k_fft];
+        let mut cf_im = vec![T::zero(); k_fft];
+        fft_accumulate_cf_into(
+            losses,
+            cond_probs,
+            delta_l,
+            k_fft,
+            &unit_cos,
+            &unit_sin,
+            T::one(),
+            &mut cf_re,
+            &mut cf_im,
+            |theta| theta,
+        );
+        radix2_fft_in_place(&mut cf_re, &mut cf_im, &unit_cos, &unit_sin, true);
+        if levels.iter().any(|x| !x.all_lanes_finite())
+            || cf_re.iter().any(|x| !x.all_lanes_finite())
+        {
+            return Err(BespokeCopulaError::InvalidInput(
+                "non-finite Laurent-Gregory FFT loss distribution",
+            ));
+        }
+        Ok((levels, cf_re))
+    })
 }
 
 fn build_roots_of_unity(k_fft: usize) -> (Vec<f64>, Vec<f64>) {
@@ -1413,7 +1546,7 @@ fn compute_marshall_olkin_loss_dist<T: Real>(
                     "ExactLatticeFft requires grid_power in 4..=20",
                 ));
             }
-            let k_fft = (1usize << grid_power).max((n + 4).next_power_of_two());
+            let k_fft = fft_grid_size(n, grid_power)?;
             if l_max.val() <= 0.0 {
                 let levels = vec![T::zero(); k_fft];
                 let mut probs = vec![T::zero(); k_fft];
@@ -1620,13 +1753,8 @@ fn compute_marshall_olkin_loss_dist<T: Real>(
                 m[0] = T::one();
                 return Ok((vec![T::zero(); buckets + 1], m));
             }
-            let eff_div = if mo.n_sectors > 1 && buckets > mo.n_sectors {
-                buckets - mo.n_sectors
-            } else {
-                buckets
-            };
-            let h = l_max / (eff_div as f64);
-            let levels: Vec<T> = (0..=buckets).map(|b| h * (b as f64)).collect();
+            let h = l_max / (buckets as f64);
+            let h_val = h.val();
             let p_idio: Vec<T> = mo.thresholds_s.iter().map(|&s| -(-s).exp_m1()).collect();
 
             let mut sector_members = vec![Vec::new(); mo.n_sectors];
@@ -1635,6 +1763,7 @@ fn compute_marshall_olkin_loss_dist<T: Real>(
             }
 
             let mut total_mass = vec![T::zero(); buckets + 1];
+            let mut total_mom = vec![T::zero(); buckets + 1];
             for r in 0..=n {
                 let a_lo = if r == 0 {
                     T::zero()
@@ -1658,10 +1787,11 @@ fn compute_marshall_olkin_loss_dist<T: Real>(
                     alive_sys[iss] = true;
                 }
 
-                // Convolve exact bucketed distributions across independent sectors g = 0..n_sectors!
-                let mut combined = vec![T::zero(); buckets + 1];
-                combined[0] = T::one();
-                let mut comb_max = 0usize;
+                // Convolve exact 2-state Hull-White distributions across independent sectors.
+                let mut combined_mass = vec![T::zero(); buckets + 1];
+                let mut combined_mom = vec![T::zero(); buckets + 1];
+                combined_mass[0] = T::one();
+                let mut has_combined = false;
 
                 for g in 0..mo.n_sectors {
                     if sector_members[g].is_empty() {
@@ -1677,7 +1807,8 @@ fn compute_marshall_olkin_loss_dist<T: Real>(
                         }
                     }
                     let m_g = alive_g.len();
-                    let mut sec_dist = vec![T::zero(); buckets + 1];
+                    let mut sec_mass = vec![T::zero(); buckets + 1];
+                    let mut sec_mom = vec![T::zero(); buckets + 1];
                     for j in 0..=m_g {
                         let b_lo = if j == 0 {
                             T::zero()
@@ -1701,7 +1832,9 @@ fn compute_marshall_olkin_loss_dist<T: Real>(
                             sub_losses.push(det_loss);
                             sub_probs.push(T::one());
                         }
-                        for &iss in &alive_g[..j] {
+                        let mut idio_issuers: Vec<usize> = alive_g[..j].to_vec();
+                        idio_issuers.sort_unstable();
+                        for iss in idio_issuers {
                             sub_losses.push(losses[iss]);
                             sub_probs.push(p_idio[iss]);
                         }
@@ -1711,42 +1844,59 @@ fn compute_marshall_olkin_loss_dist<T: Real>(
                             h,
                             buckets,
                             wj,
-                            &mut sec_dist,
-                            |th| th,
+                            &mut sec_mass,
+                            &mut sec_mom,
+                            |x| x,
                         );
                     }
-                    if g == 0 {
-                        combined = sec_dist;
-                        comb_max = buckets;
+                    if !has_combined {
+                        combined_mass = sec_mass;
+                        combined_mom = sec_mom;
+                        has_combined = true;
                     } else {
-                        let mut next_comb = vec![T::zero(); buckets + 1];
-                        for (b1, &m1) in combined.iter().enumerate().take(comb_max + 1) {
-                            if m1.val() == 0.0
-                                && !m1.has_nonzero_derivative_lanes()
-                                && !T::needs_second_order()
-                            {
+                        let mut next_mass = vec![T::zero(); buckets + 1];
+                        let mut next_mom = vec![T::zero(); buckets + 1];
+                        for b1 in 0..=buckets {
+                            let m1 = combined_mass[b1];
+                            let mom1 = combined_mom[b1];
+                            if m1.lf_is_exact_zero() && mom1.lf_is_exact_zero() {
                                 continue;
                             }
-                            for (b2, &m2) in sec_dist.iter().enumerate() {
-                                if m2.val() == 0.0
-                                    && !m2.has_nonzero_derivative_lanes()
-                                    && !T::needs_second_order()
-                                {
+                            let a1 = if m1.val() > 0.0 {
+                                (mom1.val() / m1.val()).max(0.0)
+                            } else if b1 == 0 {
+                                0.0
+                            } else {
+                                (b1 as f64 - 0.5) * h_val
+                            };
+                            for b2 in 0..=buckets {
+                                let m2 = sec_mass[b2];
+                                let mom2 = sec_mom[b2];
+                                if m2.lf_is_exact_zero() && mom2.lf_is_exact_zero() {
                                     continue;
                                 }
-                                let target = (b1 + b2).min(buckets);
-                                next_comb[target] += m1 * m2;
+                                let a2 = if m2.val() > 0.0 {
+                                    (mom2.val() / m2.val()).max(0.0)
+                                } else if b2 == 0 {
+                                    0.0
+                                } else {
+                                    (b2 as f64 - 0.5) * h_val
+                                };
+                                let target = hw_bucket_index(a1 + a2, h_val, buckets);
+                                next_mass[target] += m1 * m2;
+                                next_mom[target] += mom1 * m2 + m1 * mom2;
                             }
                         }
-                        combined = next_comb;
-                        comb_max = buckets;
+                        combined_mass = next_mass;
+                        combined_mom = next_mom;
                     }
                 }
                 for b in 0..=buckets {
-                    total_mass[b] += w_sys * combined[b];
+                    total_mass[b] += w_sys * combined_mass[b];
+                    total_mom[b] += w_sys * combined_mom[b];
                 }
             }
-            Ok((levels, total_mass))
+            Ok(finalize_hw_bucket_levels(&total_mass, &total_mom, h))
         }
     }
 }
@@ -1871,21 +2021,28 @@ fn compute_portfolio_loss_distribution_step<T: Real>(
                             "MeanPreservingBucketing requires buckets >= 1",
                         ));
                     }
-                    let h = l_max / (buckets as f64);
-                    let levels: Vec<T> = (0..=buckets).map(|b| h * (b as f64)).collect();
-                    let mut accum_mass = vec![T::zero(); buckets + 1];
-                    for sc in &scenarios {
-                        bucketing_accumulate_into(
-                            &losses,
-                            &sc.cond_probs,
-                            h,
-                            buckets,
-                            sc.weight,
-                            &mut accum_mass,
-                            |th| th,
-                        );
+                    if l_max.val() <= 0.0 {
+                        let mut m = vec![T::zero(); buckets + 1];
+                        m[0] = T::one();
+                        (vec![T::zero(); buckets + 1], m)
+                    } else {
+                        let h = l_max / (buckets as f64);
+                        let mut accum_mass = vec![T::zero(); buckets + 1];
+                        let mut accum_mom = vec![T::zero(); buckets + 1];
+                        for sc in &scenarios {
+                            bucketing_accumulate_into(
+                                &losses,
+                                &sc.cond_probs,
+                                h,
+                                buckets,
+                                sc.weight,
+                                &mut accum_mass,
+                                &mut accum_mom,
+                                |x| x,
+                            );
+                        }
+                        finalize_hw_bucket_levels(&accum_mass, &accum_mom, h)
                     }
-                    (levels, accum_mass)
                 }
                 LossAggregationMethod::ExactLatticeFft { grid_power } => {
                     if !(4..=20).contains(&grid_power) {
@@ -1893,34 +2050,40 @@ fn compute_portfolio_loss_distribution_step<T: Real>(
                             "ExactLatticeFft requires grid_power in 4..=20",
                         ));
                     }
-                    let k_fft = (1usize << grid_power).max((n + 4).next_power_of_two());
-                    let delta_l = l_max / ((k_fft - 1 - n) as f64);
-                    let levels: Vec<T> = (0..k_fft).map(|m| delta_l * (m as f64)).collect();
-                    let (unit_cos, unit_sin) = build_roots_of_unity(k_fft);
-                    let mut accum_cf_re = vec![T::zero(); k_fft];
-                    let mut accum_cf_im = vec![T::zero(); k_fft];
-                    for sc in &scenarios {
-                        fft_accumulate_cf_into(
-                            &losses,
-                            &sc.cond_probs,
-                            delta_l,
-                            k_fft,
-                            &unit_cos,
-                            &unit_sin,
-                            sc.weight,
+                    let k_fft = fft_grid_size(n, grid_power)?;
+                    if l_max.val() <= 0.0 {
+                        let mut probs = vec![T::zero(); k_fft];
+                        probs[0] = T::one();
+                        (vec![T::zero(); k_fft], probs)
+                    } else {
+                        let delta_l = l_max / ((k_fft - 1 - n) as f64);
+                        let levels: Vec<T> = (0..k_fft).map(|m| delta_l * (m as f64)).collect();
+                        let (unit_cos, unit_sin) = build_roots_of_unity(k_fft);
+                        let mut accum_cf_re = vec![T::zero(); k_fft];
+                        let mut accum_cf_im = vec![T::zero(); k_fft];
+                        for sc in &scenarios {
+                            fft_accumulate_cf_into(
+                                &losses,
+                                &sc.cond_probs,
+                                delta_l,
+                                k_fft,
+                                &unit_cos,
+                                &unit_sin,
+                                sc.weight,
+                                &mut accum_cf_re,
+                                &mut accum_cf_im,
+                                |th| th,
+                            );
+                        }
+                        radix2_fft_in_place(
                             &mut accum_cf_re,
                             &mut accum_cf_im,
-                            |th| th,
+                            &unit_cos,
+                            &unit_sin,
+                            true,
                         );
+                        (levels, accum_cf_re)
                     }
-                    radix2_fft_in_place(
-                        &mut accum_cf_re,
-                        &mut accum_cf_im,
-                        &unit_cos,
-                        &unit_sin,
-                        true,
-                    );
-                    (levels, accum_cf_re)
                 }
             }
         }
@@ -3734,11 +3897,15 @@ fn base_tranche_pool_legs_drho<T: Real>(
                             det: T,
                             scenarios: &[(f64, Vec<RhoTangent<T>>)]|
      -> Result<RhoTangent<T>, BespokeCopulaError> {
-        let (levels, probs): (Vec<T>, Vec<RhoTangent<T>>) = match method {
+        let width = det - att;
+        match method {
             LossAggregationMethod::MeanPreservingBucketing { buckets } => {
+                if step_l_max.val() <= 0.0 || width.val() <= 0.0 {
+                    return Ok(RhoTangent::lf_zero());
+                }
                 let h = step_l_max / (buckets as f64);
-                let lvls: Vec<T> = (0..=buckets).map(|b| h * (b as f64)).collect();
-                let mut accum = vec![RhoTangent::lf_zero(); buckets + 1];
+                let mut accum_mass = vec![RhoTangent::lf_zero(); buckets + 1];
+                let mut accum_mom = vec![RhoTangent::lf_zero(); buckets + 1];
                 for (w, cp) in scenarios {
                     bucketing_accumulate_into(
                         step_losses,
@@ -3746,14 +3913,36 @@ fn base_tranche_pool_legs_drho<T: Real>(
                         h,
                         buckets,
                         RhoTangent::constant(T::from_f64(*w)),
-                        &mut accum,
+                        &mut accum_mass,
+                        &mut accum_mom,
                         RhoTangent::constant,
                     );
                 }
-                (lvls, accum)
+                let mut etl = RhoTangent::lf_zero();
+                let att_c = RhoTangent::constant(att);
+                let width_c = RhoTangent::constant(width);
+                for (pr, mom) in accum_mass.into_iter().zip(accum_mom) {
+                    let p_val = pr.v.val();
+                    if p_val <= 0.0 {
+                        continue;
+                    }
+                    let lvl_val = mom.v.val() / p_val;
+                    if lvl_val <= att.val() {
+                        continue;
+                    } else if lvl_val >= det.val() {
+                        etl += pr * width_c;
+                    } else {
+                        // Exact identity: pr * (mom / pr - att) == mom - pr * att
+                        etl += mom - pr * att_c;
+                    }
+                }
+                Ok(etl)
             }
             LossAggregationMethod::ExactLatticeFft { grid_power } => {
-                let k_fft = (1usize << grid_power).max((n + 4).next_power_of_two());
+                if step_l_max.val() <= 0.0 || width.val() <= 0.0 {
+                    return Ok(RhoTangent::lf_zero());
+                }
+                let k_fft = fft_grid_size(n, grid_power)?;
                 let delta_l = step_l_max / ((k_fft - 1 - n) as f64);
                 let lvls: Vec<T> = (0..k_fft).map(|m| delta_l * (m as f64)).collect();
                 let (unit_cos, unit_sin) = build_roots_of_unity(k_fft);
@@ -3774,16 +3963,14 @@ fn base_tranche_pool_legs_drho<T: Real>(
                     );
                 }
                 radix2_fft_in_place(&mut cf_re, &mut cf_im, &unit_cos, &unit_sin, true);
-                (lvls, cf_re)
+                let mut etl = RhoTangent::lf_zero();
+                for (&lvl, &pr) in lvls.iter().zip(cf_re.iter()) {
+                    let tr = (lvl - att).max_val(T::zero()).min_val(width);
+                    etl += pr * RhoTangent::constant(tr);
+                }
+                Ok(etl)
             }
-        };
-        let width = det - att;
-        let mut etl = RhoTangent::lf_zero();
-        for (&lvl, &pr) in levels.iter().zip(probs.iter()) {
-            let tr = (lvl - att).max_val(T::zero()).min_val(width);
-            etl += pr * RhoTangent::constant(tr);
         }
-        Ok(etl)
     };
 
     let mut d_prot = T::zero();
@@ -4233,44 +4420,61 @@ pub fn calibrate_arbitrage_free_etl_surface<T: Real>(
                 (p_d - prev_prot0) - upfront0 * width - spread0 * (a_d - prev_ann0)
             };
 
-            let rho_star = brent_solve(primal_target, 1e-4, 1.0 - 1e-4, 1e-14, 200)
-                .or_else(|_| brent_solve(primal_target, 1e-8, 1.0 - 1e-8, 1e-14, 250))
-                .map_err(|e| {
-                    BespokeCopulaError::SolverFailed(format!(
-                        "base-correlation pillar K={} failed: {e}",
+            let at_full_loss_cap = q.detachment >= max_loss_fraction.val() - 1e-12;
+            let rho_lifted = if at_full_loss_cap {
+                // At K = 1 - R_bar, E[min(L, K)] = E[L] and recovery amortization
+                // on [1 - K, 1] is zero, so base legs are correlation-invariant.
+                let rho_carry = base_correlations
+                    .last()
+                    .copied()
+                    .unwrap_or_else(|| T::from_f64(0.5));
+                if primal_target(rho_carry.val()).abs() > 1e-9 {
+                    return Err(BespokeCopulaError::SolverFailed(format!(
+                        "base-correlation residual exceeds tolerance at K={}",
                         q.detachment
-                    ))
-                })?;
-            if primal_target(rho_star).abs() > 1e-9 {
-                return Err(BespokeCopulaError::SolverFailed(format!(
-                    "base-correlation residual exceeds tolerance at K={}",
-                    q.detachment
-                )));
-            }
+                    )));
+                }
+                rho_carry
+            } else {
+                let rho_star = brent_solve(primal_target, 1e-4, 1.0 - 1e-4, 1e-14, 200)
+                    .or_else(|_| brent_solve(primal_target, 1e-8, 1.0 - 1e-8, 1e-14, 250))
+                    .map_err(|e| {
+                        BespokeCopulaError::SolverFailed(format!(
+                            "base-correlation pillar K={} failed: {e}",
+                            q.detachment
+                        ))
+                    })?;
+                if primal_target(rho_star).abs() > 1e-9 {
+                    return Err(BespokeCopulaError::SolverFailed(format!(
+                        "base-correlation residual exceeds tolerance at K={}",
+                        q.detachment
+                    )));
+                }
 
-            // Exact primal f_xx via Dual2<1> and exact analytical f_x in T: Real.
-            let rho_var = Dual2::<1>::variable(rho_star, 0);
-            let (pd2, ad2, _) = cal.legs_d2(&d2, q.detachment, rho_var)?;
-            let res_d2 = (pd2 - Dual2::from_value(prev_prot0))
-                - Dual2::from_value(upfront0 * width)
-                - Dual2::from_value(spread0) * (ad2 - Dual2::from_value(prev_ann0));
-            let f_xx = res_d2.d2[0][0];
+                // Exact primal f_xx via Dual2<1> and exact analytical f_x in T: Real.
+                let rho_var = Dual2::<1>::variable(rho_star, 0);
+                let (pd2, ad2, _) = cal.legs_d2(&d2, q.detachment, rho_var)?;
+                let res_d2 = (pd2 - Dual2::from_value(prev_prot0))
+                    - Dual2::from_value(upfront0 * width)
+                    - Dual2::from_value(spread0) * (ad2 - Dual2::from_value(prev_ann0));
+                let f_xx = res_d2.d2[0][0];
 
-            let (dp_d, da_d) = cal.legs_drho(q.detachment, rho_star)?;
-            let f_x = dp_d - q.running_spread * da_d;
+                let (dp_d, da_d) = cal.legs_drho(q.detachment, rho_star)?;
+                let f_x = dp_d - q.running_spread * da_d;
 
-            let rho_lifted = try_ift_lift_1d(
-                rho_star,
-                |rho_t| {
-                    let (pd, ad, _) = cal
-                        .legs_ad(q.detachment, rho_t)
-                        .expect("validated base_tranche_pool_legs");
-                    (pd - prev_prot) - q.upfront * width - q.running_spread * (ad - prev_ann)
-                },
-                f_x,
-                f_xx,
-            )
-            .map_err(|e| BespokeCopulaError::SolverFailed(e.to_string()))?;
+                try_ift_lift_1d(
+                    rho_star,
+                    |rho_t| {
+                        let (pd, ad, _) = cal
+                            .legs_ad(q.detachment, rho_t)
+                            .expect("validated base_tranche_pool_legs");
+                        (pd - prev_prot) - q.upfront * width - q.running_spread * (ad - prev_ann)
+                    },
+                    f_x,
+                    f_xx,
+                )
+                .map_err(|e| BespokeCopulaError::SolverFailed(e.to_string()))?
+            };
 
             let (prot_lifted, ann_lifted, etl_mat_lifted) =
                 cal.legs_ad(q.detachment, rho_lifted)?;

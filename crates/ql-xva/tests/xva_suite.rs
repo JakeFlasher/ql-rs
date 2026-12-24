@@ -5005,3 +5005,360 @@ fn replacement_closeout_semismooth_newton_ad_parity() {
         }
     }
 }
+
+#[test]
+fn saccr_canonical_fx_netting_and_zero_norm_ad_kink_preservation() {
+    use ql_ad::{Real, TapeScope, TapeVar};
+    use ql_xva::{
+        SaCcrAssetClass, SaCcrNettingSet, SaCcrOptionSpec, SaCcrTrade, try_compute_sa_ccr_ead,
+    };
+
+    let make_fx = |pair: &str, is_long: bool, notional: f64| SaCcrTrade {
+        mtm: 0.0,
+        notional,
+        maturity: 1.0,
+        asset_class: SaCcrAssetClass::Fx { pair: pair.into() },
+        is_long_primary: is_long,
+        option_spec: None,
+    };
+    let make_ns = |trades| SaCcrNettingSet {
+        trades,
+        collateral: 0.0,
+        is_margined: false,
+        threshold: 0.0,
+        mta: 0.0,
+        nica: 0.0,
+        mpor_years: 0.04,
+    };
+
+    // 1. "EUR/USD" long + "EURUSD" short net to zero.
+    let net_fmt = try_compute_sa_ccr_ead(&make_ns(vec![
+        make_fx("EUR/USD", true, 1_000_000.0),
+        make_fx("EURUSD", false, 1_000_000.0),
+    ]))
+    .unwrap();
+    assert_eq!(net_fmt.add_on_fx, 0.0);
+
+    // 2. "EUR/USD" long + inverted "USD/EUR" long represent opposite positions and net to zero.
+    let net_inv = try_compute_sa_ccr_ead(&make_ns(vec![
+        make_fx("EUR/USD", true, 1_000_000.0),
+        make_fx("USD/EUR", true, 1_000_000.0),
+    ]))
+    .unwrap();
+    assert_eq!(net_inv.add_on_fx, 0.0);
+
+    // 3. "EUR/USD" long + inverted "USD/EUR" short point in the same direction (2x add-on).
+    let single =
+        try_compute_sa_ccr_ead(&make_ns(vec![make_fx("EUR/USD", true, 1_000_000.0)])).unwrap();
+    let same_dir = try_compute_sa_ccr_ead(&make_ns(vec![
+        make_fx("EUR/USD", true, 1_000_000.0),
+        make_fx("usd-eur", false, 1_000_000.0),
+    ]))
+    .unwrap();
+    assert!((same_dir.add_on_fx - 2.0 * single.add_on_fx).abs() < 1e-12);
+
+    // 4. FX options on inverted quotes flip signed delta into the canonical hedging set.
+    let opt = SaCcrOptionSpec {
+        underlying_price: 1.0,
+        strike: 1.0,
+        expiry: 1.0,
+        supervisory_vol: 0.15,
+        shift: 0.0,
+        is_call: true,
+        is_bought: true,
+    };
+    let net_opt = try_compute_sa_ccr_ead(&make_ns(vec![
+        SaCcrTrade {
+            mtm: 0.0,
+            notional: 500_000.0,
+            maturity: 1.0,
+            asset_class: SaCcrAssetClass::Fx {
+                pair: "EUR/USD".into(),
+            },
+            is_long_primary: true,
+            option_spec: Some(opt),
+        },
+        SaCcrTrade {
+            mtm: 0.0,
+            notional: 500_000.0,
+            maturity: 1.0,
+            asset_class: SaCcrAssetClass::Fx {
+                pair: "USD/EUR".into(),
+            },
+            is_long_primary: true,
+            option_spec: Some(opt),
+        },
+    ]))
+    .unwrap();
+    assert!(net_opt.add_on_fx.abs() < 1e-12);
+
+    // 5. Hedged zero-norm kinks preserve TapeVar active derivative attachment without dropping to constant.
+    let guard = TapeScope::guard();
+    let tv_n = TapeScope::with_active(|t| t.input(100.0));
+    let tv_z = TapeVar::from_f64(0.0);
+    let hedged_ns = SaCcrNettingSet {
+        trades: vec![
+            SaCcrTrade {
+                mtm: tv_z,
+                notional: tv_n,
+                maturity: 2.0,
+                asset_class: SaCcrAssetClass::InterestRate {
+                    ccy: "USD".into(),
+                    start_time: 0.0,
+                    end_time: 2.0,
+                },
+                is_long_primary: true,
+                option_spec: None,
+            },
+            SaCcrTrade {
+                mtm: tv_z,
+                notional: TapeVar::from_f64(100.0),
+                maturity: 2.0,
+                asset_class: SaCcrAssetClass::InterestRate {
+                    ccy: "USD".into(),
+                    start_time: 0.0,
+                    end_time: 2.0,
+                },
+                is_long_primary: false,
+                option_spec: None,
+            },
+            SaCcrTrade {
+                mtm: tv_z,
+                notional: tv_n,
+                maturity: 1.0,
+                asset_class: SaCcrAssetClass::Credit {
+                    entity: "ACME".into(),
+                    is_index: false,
+                    supervisory_factor: 0.0054,
+                },
+                is_long_primary: true,
+                option_spec: None,
+            },
+            SaCcrTrade {
+                mtm: tv_z,
+                notional: TapeVar::from_f64(100.0),
+                maturity: 1.0,
+                asset_class: SaCcrAssetClass::Credit {
+                    entity: "ACME".into(),
+                    is_index: false,
+                    supervisory_factor: 0.0054,
+                },
+                is_long_primary: false,
+                option_spec: None,
+            },
+            SaCcrTrade {
+                mtm: tv_z,
+                notional: tv_n,
+                maturity: 1.0,
+                asset_class: SaCcrAssetClass::Commodity {
+                    hedging_set: "Energy".into(),
+                    sub_class: "Crude".into(),
+                    supervisory_factor: 0.18,
+                },
+                is_long_primary: true,
+                option_spec: None,
+            },
+            SaCcrTrade {
+                mtm: tv_z,
+                notional: TapeVar::from_f64(100.0),
+                maturity: 1.0,
+                asset_class: SaCcrAssetClass::Commodity {
+                    hedging_set: "Energy".into(),
+                    sub_class: "Crude".into(),
+                    supervisory_factor: 0.18,
+                },
+                is_long_primary: false,
+                option_spec: None,
+            },
+        ],
+        collateral: tv_z,
+        is_margined: false,
+        threshold: tv_z,
+        mta: tv_z,
+        nica: tv_z,
+        mpor_years: 0.04,
+    };
+    let rep = try_compute_sa_ccr_ead(&hedged_ns).unwrap();
+    assert_eq!(rep.add_on_ir.val(), 0.0);
+    assert_eq!(rep.add_on_credit.val(), 0.0);
+    assert_eq!(rep.add_on_commodity.val(), 0.0);
+    assert!(rep.add_on_ir.has_nonzero_derivative_lanes());
+    assert!(rep.add_on_credit.has_nonzero_derivative_lanes());
+    assert!(rep.add_on_commodity.has_nonzero_derivative_lanes());
+    assert!(rep.ead.all_lanes_finite());
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}
+
+#[test]
+fn ba_cva_proxy_hedge_distinct_rw_and_tape_rollback() {
+    use ql_ad::{Dual, Real, TapeScope, TapeVar};
+    use ql_xva::{
+        BaCvaCounterpartySpec, BaCvaCounterpartySpecWithHedgeRw, BaCvaPortfolioSpec,
+        BaCvaPortfolioSpecWithHedgeRw, BaCvaSingleNameHedge, BaCvaSingleNameHedgeWithRw,
+        SaCcrEadError, try_compute_ba_cva_capital, try_compute_ba_cva_capital_with_hedge_rw,
+    };
+
+    // 1. Distinct eligible proxy-hedge risk weight RW_h (MAR50.23) differs from counterparty RW_c
+    //    and matches analytical formula + Dual<1> sensitivity vs central FD.
+    let eval_with_rw = |rw_h: f64, eligible: bool| {
+        let spec = BaCvaPortfolioSpecWithHedgeRw {
+            counterparties: vec![BaCvaCounterpartySpecWithHedgeRw {
+                risk_weight: 0.05,
+                effective_maturity: 3.0,
+                ead: 10_000_000.0,
+                single_name_hedges: vec![BaCvaSingleNameHedgeWithRw {
+                    notional: 4_000_000.0,
+                    maturity: 2.5,
+                    hedge_correlation: 0.80,
+                    reference_risk_weight: rw_h,
+                    eligible,
+                }],
+            }],
+            index_hedges: vec![],
+            hurdle_rate: 0.10,
+            risk_free_rate: 0.02,
+        };
+        try_compute_ba_cva_capital_with_hedge_rw(&spec).unwrap()
+    };
+
+    let res_proxy = eval_with_rw(0.03, true);
+    let res_same_rw = eval_with_rw(0.05, true);
+    let res_ineligible = eval_with_rw(0.03, false);
+
+    // Ineligible proxy hedge provides zero relief: k_hedged == k_reduced.
+    assert!((res_ineligible.report.k_hedged - res_ineligible.report.k_reduced).abs() < 1e-12);
+    // Lower reference RW_h gives smaller hedge relief than RW_c = 0.05.
+    assert!(res_proxy.report.k_hedged > res_same_rw.report.k_hedged);
+    assert!(res_proxy.report.k_hedged < res_ineligible.report.k_hedged);
+
+    // Closed-form MAR50.23 check.
+    let df_c = (1.0 - (-0.05 * 3.0_f64).exp()) / (0.05 * 3.0);
+    let df_h = (1.0 - (-0.05 * 2.5_f64).exp()) / (0.05 * 2.5);
+    let scva = 0.05 * 3.0 * 10_000_000.0 * df_c / 1.4;
+    let h_term = 0.03 * 2.5 * 4_000_000.0 * df_h;
+    let net_c = scva - 0.80 * h_term;
+    let hma = (1.0 - 0.64) * h_term * h_term;
+    let expected_k_hedged = (net_c * net_c + hma).sqrt();
+    assert!(
+        (res_proxy.report.k_hedged - expected_k_hedged).abs() < 1e-12 * expected_k_hedged.max(1.0)
+    );
+
+    // Dual<1> derivative wrt RW_h matches central FD.
+    let d_spec = BaCvaPortfolioSpecWithHedgeRw {
+        counterparties: vec![BaCvaCounterpartySpecWithHedgeRw {
+            risk_weight: Dual::<1>::from_value(0.05),
+            effective_maturity: Dual::from_value(3.0),
+            ead: Dual::from_value(10_000_000.0),
+            single_name_hedges: vec![BaCvaSingleNameHedgeWithRw {
+                notional: Dual::from_value(4_000_000.0),
+                maturity: Dual::from_value(2.5),
+                hedge_correlation: 0.80,
+                reference_risk_weight: Dual::variable(0.03, 0),
+                eligible: true,
+            }],
+        }],
+        index_hedges: vec![],
+        hurdle_rate: Dual::from_value(0.10),
+        risk_free_rate: Dual::from_value(0.02),
+    };
+    let d_res = try_compute_ba_cva_capital_with_hedge_rw(&d_spec).unwrap();
+    let h = 1e-6;
+    let fd = (eval_with_rw(0.03 + h, true).report.capital_charge
+        - eval_with_rw(0.03 - h, true).report.capital_charge)
+        / (2.0 * h);
+    assert!((d_res.report.capital_charge.d[0] - fd).abs() < 1e-6 * fd.abs().max(1.0));
+
+    // Legacy From conversion parity with try_compute_ba_cva_capital.
+    let legacy = BaCvaPortfolioSpec {
+        counterparties: vec![BaCvaCounterpartySpec {
+            risk_weight: 0.05,
+            effective_maturity: 3.0,
+            ead: 10_000_000.0,
+            single_name_hedges: vec![BaCvaSingleNameHedge {
+                notional: 4_000_000.0,
+                maturity: 2.5,
+                hedge_correlation: 0.80,
+            }],
+        }],
+        index_hedges: vec![],
+        hurdle_rate: 0.10,
+        risk_free_rate: 0.02,
+    };
+    let legacy_rep = try_compute_ba_cva_capital(&legacy).unwrap();
+    let promoted_rep =
+        try_compute_ba_cva_capital_with_hedge_rw(&BaCvaPortfolioSpecWithHedgeRw::from(&legacy))
+            .unwrap();
+    assert!((legacy_rep.report.capital_charge - promoted_rep.report.capital_charge).abs() < 1e-12);
+
+    // 2. TapeScope rollback on Err for invalid proxy-hedge RW_h and overflow.
+    let guard = TapeScope::guard();
+    let tv_one = TapeScope::with_active(|t| t.input(1.0));
+    let tv_neg = TapeScope::with_active(|t| t.input(-0.02));
+    let tv_max = TapeScope::with_active(|t| t.input(f64::MAX));
+    let before = TapeScope::with_active(|t| t.len());
+    let bad_rw = BaCvaPortfolioSpecWithHedgeRw {
+        counterparties: vec![BaCvaCounterpartySpecWithHedgeRw {
+            risk_weight: tv_one,
+            effective_maturity: tv_one,
+            ead: tv_one,
+            single_name_hedges: vec![BaCvaSingleNameHedgeWithRw {
+                notional: tv_one,
+                maturity: tv_one,
+                hedge_correlation: 0.8,
+                reference_risk_weight: tv_neg,
+                eligible: true,
+            }],
+        }],
+        index_hedges: vec![],
+        hurdle_rate: tv_one,
+        risk_free_rate: TapeVar::from_f64(0.02),
+    };
+    assert!(matches!(
+        try_compute_ba_cva_capital_with_hedge_rw(&bad_rw),
+        Err(SaCcrEadError::InvalidParameter(_))
+    ));
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    let overflow_spec = BaCvaPortfolioSpecWithHedgeRw {
+        counterparties: vec![BaCvaCounterpartySpecWithHedgeRw {
+            risk_weight: tv_one,
+            effective_maturity: tv_one,
+            ead: tv_max,
+            single_name_hedges: vec![BaCvaSingleNameHedgeWithRw {
+                notional: tv_max,
+                maturity: tv_one,
+                hedge_correlation: 0.5,
+                reference_risk_weight: tv_one,
+                eligible: true,
+            }],
+        }],
+        index_hedges: vec![],
+        hurdle_rate: tv_one,
+        risk_free_rate: TapeVar::from_f64(0.02),
+    };
+    assert!(try_compute_ba_cva_capital_with_hedge_rw(&overflow_spec).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    // Zero-norm BA-CVA kink preserves active TapeVar lane attachment.
+    let zero_ead = TapeScope::with_active(|t| t.input(0.0));
+    let zero_kink = try_compute_ba_cva_capital_with_hedge_rw(&BaCvaPortfolioSpecWithHedgeRw {
+        counterparties: vec![BaCvaCounterpartySpecWithHedgeRw {
+            risk_weight: tv_one,
+            effective_maturity: tv_one,
+            ead: zero_ead,
+            single_name_hedges: vec![],
+        }],
+        index_hedges: vec![],
+        hurdle_rate: tv_one,
+        risk_free_rate: TapeVar::from_f64(0.02),
+    })
+    .unwrap();
+    assert!(zero_kink.non_differentiable);
+    assert_eq!(zero_kink.report.k_reduced.val(), 0.0);
+    assert!(zero_kink.report.k_reduced.has_nonzero_derivative_lanes());
+    if let Some(mut tape) = guard.stop() {
+        tape.clear();
+    }
+}

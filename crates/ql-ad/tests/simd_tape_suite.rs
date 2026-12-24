@@ -976,3 +976,407 @@ fn simd_start_recording_inside_nested_guard_preserves_outer_guards_and_matches_s
     assert_eq!(guard.stop().unwrap().tape_id, keep.tape_id);
     assert!(SimdTapeScope::stop_recording().is_none());
 }
+
+#[test]
+fn simd_min_max_match_ieee754_nan_symmetry_without_bleed() {
+    let a_arr = [0.0, f64::NAN, -2.5, f64::NAN, f64::NAN, 1.0, 4.0, 2.0];
+    let b_arr = [f64::NAN, 0.0, f64::NAN, -2.5, f64::NAN, 3.0, -1.0, 2.0];
+
+    let _guard = SimdTapeScope::guard();
+    let a = SimdTapeScope::input_lanes(F64x8::from_array(a_arr));
+    let b = SimdTapeScope::input_lanes(F64x8::from_array(b_arr));
+
+    let mn = a.min_val(b);
+    let mx = a.max_val(b);
+    let g_mn = SimdTapeScope::gradient_from(mn);
+    let g_mx = SimdTapeScope::gradient_from(mx);
+
+    let mn_v = mn.to_array();
+    let mx_v = mx.to_array();
+    let mn_da = g_mn.gradient(a).to_array();
+    let mn_db = g_mn.gradient(b).to_array();
+    let mx_da = g_mx.gradient(a).to_array();
+    let mx_db = g_mx.gradient(b).to_array();
+
+    for lane in 0..8 {
+        let exp_min = a_arr[lane].min(b_arr[lane]);
+        let exp_max = a_arr[lane].max(b_arr[lane]);
+        if exp_min.is_nan() {
+            assert!(mn_v[lane].is_nan(), "min lane {lane}");
+            assert!(mx_v[lane].is_nan(), "max lane {lane}");
+        } else {
+            assert_eq!(mn_v[lane], exp_min, "min lane {lane}");
+            assert_eq!(mx_v[lane], exp_max, "max lane {lane}");
+        }
+    }
+    // (0.0, NaN) -> selects a (da=1, db=0); (NaN, 0.0) -> selects b (da=0, db=1)
+    assert_eq!((mn_da[0], mn_db[0]), (1.0, 0.0));
+    assert_eq!((mx_da[0], mx_db[0]), (1.0, 0.0));
+    assert_eq!((mn_da[1], mn_db[1]), (0.0, 1.0));
+    assert_eq!((mx_da[1], mx_db[1]), (0.0, 1.0));
+    assert_eq!((mn_da[2], mn_db[2]), (1.0, 0.0));
+    assert_eq!((mx_da[2], mx_db[2]), (1.0, 0.0));
+    assert_eq!((mn_da[3], mn_db[3]), (0.0, 1.0));
+    assert_eq!((mx_da[3], mx_db[3]), (0.0, 1.0));
+}
+
+#[test]
+fn simd_sota_math_ops_primal_and_adjoint_parity_normal_edge_and_mixed() {
+    fn assert_unary_op(
+        name: &str,
+        xs: [f64; 8],
+        simd_op: impl Fn(TapeVar8) -> TapeVar8,
+        scalar_op: impl Fn(TapeVar<f64>) -> TapeVar<f64>,
+        f64_op: impl Fn(f64) -> f64,
+        check_fd: [bool; 8],
+    ) {
+        let _guard = SimdTapeScope::guard();
+        let x = SimdTapeScope::input_lanes(F64x8::from_array(xs));
+        let y = simd_op(x);
+        let adj = SimdTapeScope::gradient_from(y);
+        let got_val = y.to_array();
+        let got_dx = adj.gradient(x).to_array();
+
+        let (ref_val, ref_grads) = scalar_eval(&[xs], |v| scalar_op(v[0]));
+        assert_lane_parity(&format!("{name} primal"), got_val, ref_val, 1e-13);
+        assert_lane_parity(&format!("{name} adjoint"), got_dx, ref_grads[0], 1e-13);
+
+        for lane in 0..8 {
+            if !check_fd[lane] {
+                continue;
+            }
+            let xi = xs[lane];
+            let h = 1e-6 * xi.abs().max(1.0);
+            let fd = (f64_op(xi + h) - f64_op(xi - h)) / (2.0 * h);
+            let scale = 1.0_f64.max(fd.abs());
+            assert!(
+                (got_dx[lane] - fd).abs() <= 1e-6 * scale,
+                "{name} lane {lane} x={xi}: ad={:.15e} fd={:.15e}",
+                got_dx[lane],
+                fd
+            );
+        }
+    }
+
+    // 1. exp_m1: normal, tiny cancellation-sensitive, negative tail, moderate positive
+    assert_unary_op(
+        "exp_m1",
+        [-50.0, -2.5, -0.5, -1e-12, 0.0, 1e-12, 0.45, 6.5],
+        |x| x.exp_m1(),
+        |x| x.exp_m1(),
+        f64::exp_m1,
+        [true; 8],
+    );
+
+    // 2. ln_1p: near -1, small cancellation-sensitive, moderate, huge
+    assert_unary_op(
+        "ln_1p",
+        [-0.95, -0.25, -1e-12, 0.0, 1e-12, 0.25, 3.5, 1e6],
+        |x| x.ln_1p(),
+        |x| x.ln_1p(),
+        f64::ln_1p,
+        [true; 8],
+    );
+
+    // 3. powf: special exponents (0, 1, 2, -1) and general exponents + mixed edge lanes
+    for p in [0.0, 1.0, 2.0, -1.0, 0.5, -0.75, 2.35, 5.0] {
+        let xs = [0.05, 0.5, 1.0, 1.25, 2.5, 4.0, 10.0, 25.0];
+        assert_unary_op(
+            &format!("powf({p})"),
+            xs,
+            |x| x.powf(p),
+            |x| x.powf(p),
+            |x| x.powf(p),
+            [true; 8],
+        );
+    }
+    // Negative base with integer exponents and zero base edge cases for powf.
+    {
+        let xs = [-3.0, -1.5, -0.5, 0.0, 0.5, 1.0, 2.0, 4.0];
+        assert_unary_op(
+            "powf(3.0) signed+zero",
+            xs,
+            |x| x.powf(3.0),
+            |x| x.powf(3.0),
+            |x| x.powf(3.0),
+            [true; 8],
+        );
+    }
+
+    // 4. pow(self, p): variable base and variable exponent across mixed lanes
+    {
+        let bases = [0.25, 0.75, 1.0, 1.5, 2.5, 5.0, 0.1, 10.0];
+        let exps = [-2.5, -0.5, 3.0, 0.0, 1.0, 2.25, 4.0, -1.2];
+        let _guard = SimdTapeScope::guard();
+        let x = SimdTapeScope::input_lanes(F64x8::from_array(bases));
+        let p = SimdTapeScope::input_lanes(F64x8::from_array(exps));
+        let y = x.pow(p);
+        let adj = SimdTapeScope::gradient_from(y);
+        let (ref_val, ref_grads) = scalar_eval(&[bases, exps], |v| v[0].pow(v[1]));
+        assert_lane_parity("pow primal", y.to_array(), ref_val, 1e-13);
+        assert_lane_parity("pow dx", adj.gradient(x).to_array(), ref_grads[0], 1e-13);
+        assert_lane_parity("pow dp", adj.gradient(p).to_array(), ref_grads[1], 1e-13);
+
+        for lane in 0..8 {
+            let (b, e) = (bases[lane], exps[lane]);
+            let hb = 1e-6 * b.abs().max(1.0);
+            let he = 1e-6 * e.abs().max(1.0);
+            let fd_b = ((b + hb).powf(e) - (b - hb).powf(e)) / (2.0 * hb);
+            let fd_e = (b.powf(e + he) - b.powf(e - he)) / (2.0 * he);
+            assert!(
+                (adj.gradient(x).to_array()[lane] - fd_b).abs() <= 1e-6 * fd_b.abs().max(1.0),
+                "pow dx lane {lane}"
+            );
+            assert!(
+                (adj.gradient(p).to_array()[lane] - fd_e).abs() <= 1e-6 * fd_e.abs().max(1.0),
+                "pow dp lane {lane}"
+            );
+        }
+    }
+
+    // 5. tan
+    assert_unary_op(
+        "tan",
+        [-1.4, -0.75, -1e-8, 0.0, 1e-8, 0.5, 1.2, 1.45],
+        |x| x.tan(),
+        |x| x.tan(),
+        f64::tan,
+        [true; 8],
+    );
+
+    // 6. atan across all 4 reduction intervals + huge argument
+    assert_unary_op(
+        "atan",
+        [-1e6, -5.0, -1.5, -0.2, 0.0, 0.25, 1.75, 12.0],
+        |x| x.atan(),
+        |x| x.atan(),
+        f64::atan,
+        [true; 8],
+    );
+
+    // 7. atan2 across all 4 quadrants + axes + large scale
+    {
+        let ys = [1.0, 2.5, -2.5, -1.0, 0.0, 0.0, 3.0, -1e200];
+        let xs = [1.0, -1.0, -1.0, 2.0, 2.0, -2.0, 0.0, 1e200];
+        let _guard = SimdTapeScope::guard();
+        let y = SimdTapeScope::input_lanes(F64x8::from_array(ys));
+        let x = SimdTapeScope::input_lanes(F64x8::from_array(xs));
+        let z = y.atan2(x);
+        let adj = SimdTapeScope::gradient_from(z);
+        let got_v = z.to_array();
+        let got_dy = adj.gradient(y).to_array();
+        let got_dx = adj.gradient(x).to_array();
+
+        for lane in 0..8 {
+            let (yi, xi) = (ys[lane], xs[lane]);
+            let exp_v = yi.atan2(xi);
+            assert!(
+                (got_v[lane] - exp_v).abs() <= 1e-14 * exp_v.abs().max(1.0),
+                "atan2 primal lane {lane}: got={} exp={exp_v}",
+                got_v[lane]
+            );
+            if lane < 7 {
+                let hy = 1e-6 * yi.abs().max(1.0);
+                let hx = 1e-6 * xi.abs().max(1.0);
+                let fd_y = ((yi + hy).atan2(xi) - (yi - hy).atan2(xi)) / (2.0 * hy);
+                let fd_x = (yi.atan2(xi + hx) - yi.atan2(xi - hx)) / (2.0 * hx);
+                // Avoid the branch cut at x < 0, y == 0 for y finite-difference.
+                if !(xi < 0.0 && yi == 0.0) {
+                    assert!(
+                        (got_dy[lane] - fd_y).abs() <= 1e-7 * fd_y.abs().max(1.0),
+                        "atan2 dy lane {lane}: ad={} fd={fd_y}",
+                        got_dy[lane]
+                    );
+                } else {
+                    assert!((got_dy[lane] - (xi / (xi * xi))).abs() <= 1e-15);
+                }
+                assert!(
+                    (got_dx[lane] - fd_x).abs() <= 1e-7 * fd_x.abs().max(1.0),
+                    "atan2 dx lane {lane}: ad={} fd={fd_x}",
+                    got_dx[lane]
+                );
+            } else {
+                // Extreme scale 1e200: analytical partials remain finite and accurate.
+                assert!((got_dy[lane] - 0.5e-200).abs() <= 1e-214);
+                assert!((got_dx[lane] - 0.5e-200).abs() <= 1e-214);
+            }
+        }
+    }
+
+    // 8 & 9. sinh and cosh across tiny, mid, large, and > 709.78 safe range
+    assert_unary_op(
+        "sinh",
+        [-25.0, -3.5, -0.4, -1e-12, 0.0, 1e-12, 0.6, 15.0],
+        |x| x.sinh(),
+        |x| x.sinh(),
+        f64::sinh,
+        [true; 8],
+    );
+    assert_unary_op(
+        "cosh",
+        [-25.0, -3.5, -0.4, -1e-12, 0.0, 1e-12, 0.6, 15.0],
+        |x| x.cosh(),
+        |x| x.cosh(),
+        f64::cosh,
+        [true; 8],
+    );
+    // Overflow-safe window |x| in (709.78, 710.47]
+    {
+        let _guard = SimdTapeScope::guard();
+        let vals = [-710.2, -709.9, -700.0, -23.0, 23.0, 700.0, 709.9, 710.2];
+        let x = SimdTapeScope::input_lanes(F64x8::from_array(vals));
+        let sh = x.sinh().to_array();
+        let ch = x.cosh().to_array();
+        for lane in 0..8 {
+            let v = vals[lane];
+            assert_lane_parity("sinh huge", [sh[lane]; 8], [v.sinh(); 8], 1e-13);
+            assert_lane_parity("cosh huge", [ch[lane]; 8], [v.cosh(); 8], 1e-13);
+        }
+    }
+
+    // 10. erf across tiny, transition 0.84375, and saturation tails
+    assert_unary_op(
+        "erf",
+        [-5.0, -1.5, -0.84, -1e-10, 0.0, 0.5, 0.85, 3.2],
+        |x| x.erf(),
+        |x| x.erf(),
+        libm::erf,
+        [true; 8],
+    );
+
+    // 11. inv_norm_cdf: deep lower tail, shoulder, near median, upper tail
+    {
+        let ps = [
+            1e-12,
+            1e-4,
+            0.02424,
+            0.25,
+            0.5,
+            0.5 + 1e-10,
+            0.97576,
+            1.0 - 1e-9,
+        ];
+        let _guard = SimdTapeScope::guard();
+        let p = SimdTapeScope::input_lanes(F64x8::from_array(ps));
+        let z = p.inv_norm_cdf();
+        let adj = SimdTapeScope::gradient_from(z);
+        let z_arr = z.to_array();
+        let dz_dp = adj.gradient(p).to_array();
+
+        for lane in 0..8 {
+            let pi = ps[lane];
+            // Invert via Phi(z) == p (exact self-consistency check independent of ql-math).
+            let cdf_z = 0.5 * libm::erfc(-z_arr[lane] * std::f64::consts::FRAC_1_SQRT_2);
+            let p_err = (cdf_z - pi).abs();
+            assert!(
+                p_err <= 1e-14 * pi.min(1.0 - pi).max(1e-15) + 1e-15,
+                "inv_norm_cdf lane {lane} p={pi}: z={} Phi(z)={cdf_z} err={p_err:.3e}",
+                z_arr[lane]
+            );
+            // Exact IFT derivative: d/dp Phi^{-1}(p) = 1 / phi(z).
+            let pdf_z =
+                (-0.5 * z_arr[lane] * z_arr[lane]).exp() / (2.0 * std::f64::consts::PI).sqrt();
+            let expected_dz = 1.0 / pdf_z;
+            assert!(
+                (dz_dp[lane] - expected_dz).abs() <= 1e-13 * expected_dz,
+                "inv_norm_cdf deriv lane {lane}: got={} exp={expected_dz}",
+                dz_dp[lane]
+            );
+            // Central FD check (avoid stepping outside (0, 1)).
+            let h = (1e-6 * pi.min(1.0 - pi)).max(1e-15);
+            if pi - h > 0.0 && pi + h < 1.0 && (1..=6).contains(&lane) {
+                let z_p = TapeVar8::from_f64(pi + h).inv_norm_cdf().to_array()[0];
+                let z_m = TapeVar8::from_f64(pi - h).inv_norm_cdf().to_array()[0];
+                let fd = (z_p - z_m) / (2.0 * h);
+                assert!(
+                    (dz_dp[lane] - fd).abs() <= 1e-6 * fd.abs().max(1.0),
+                    "inv_norm_cdf FD lane {lane}: ad={} fd={fd}",
+                    dz_dp[lane]
+                );
+            }
+        }
+        // Boundary semantics: 0 -> -inf, 1 -> +inf, out-of-range / NaN -> NaN.
+        let edge_p = TapeVar8::from_array([0.0, 1.0, -0.1, 1.1, f64::NAN, 0.5, 1e-100, 1e-300]);
+        let edge_z = edge_p.inv_norm_cdf().to_array();
+        assert_eq!(edge_z[0], f64::NEG_INFINITY);
+        assert_eq!(edge_z[1], f64::INFINITY);
+        assert!(edge_z[2].is_nan() && edge_z[3].is_nan() && edge_z[4].is_nan());
+        assert_eq!(edge_z[5], 0.0);
+        assert!(edge_z[6].is_finite() && edge_z[6] < -21.0);
+        assert!(edge_z[7].is_finite() && edge_z[7] < -37.0);
+    }
+
+    // 12. smooth_heaviside_c2 across outside-left, transition band, outside-right, and half_width <= 0
+    {
+        let xs = [-2.0, -1.0, -0.6, -0.15, 0.0, 0.35, 1.0, 2.5];
+        let ts = [0.0, 0.0, 0.1, -0.2, 0.0, 0.1, 0.0, -0.5];
+        let hw = 0.8;
+        let _guard = SimdTapeScope::guard();
+        let x = SimdTapeScope::input_lanes(F64x8::from_array(xs));
+        let t = SimdTapeScope::input_lanes(F64x8::from_array(ts));
+        let h = x.smooth_heaviside_c2(t, hw);
+        let adj = SimdTapeScope::gradient_from(h);
+        let (ref_val, ref_grads) = scalar_eval(&[xs, ts], |v| v[0].smooth_heaviside_c2(v[1], hw));
+        assert_lane_parity("smooth_heaviside_c2 primal", h.to_array(), ref_val, 1e-14);
+        assert_lane_parity(
+            "smooth_heaviside_c2 dx",
+            adj.gradient(x).to_array(),
+            ref_grads[0],
+            1e-14,
+        );
+        assert_lane_parity(
+            "smooth_heaviside_c2 dt",
+            adj.gradient(t).to_array(),
+            ref_grads[1],
+            1e-14,
+        );
+        for lane in 0..8 {
+            let eps = 1e-6;
+            let fd_x = ((xs[lane] + eps).smooth_heaviside_c2(ts[lane], hw)
+                - (xs[lane] - eps).smooth_heaviside_c2(ts[lane], hw))
+                / (2.0 * eps);
+            assert!(
+                (adj.gradient(x).to_array()[lane] - fd_x).abs() <= 1e-7,
+                "smooth_heaviside_c2 FD lane {lane}: ad={} fd={fd_x}",
+                adj.gradient(x).to_array()[lane]
+            );
+        }
+        // half_width <= 0 matches hard step
+        let step = x.smooth_heaviside_c2(t, 0.0);
+        for lane in 0..8 {
+            assert_eq!(
+                step.to_array()[lane],
+                xs[lane].smooth_heaviside_c2(ts[lane], 0.0)
+            );
+        }
+    }
+
+    // Signed-zero base powf/pow parity (IEEE-754 odd integer exponents) and atan2 finite/infinite partials.
+    {
+        let _guard = SimdTapeScope::guard();
+        let neg_zero = SimdTapeScope::input_splat(-0.0);
+        let z_neg3 = neg_zero.powf(-3.0);
+        assert!(z_neg3.to_array()[0].is_infinite() && z_neg3.to_array()[0].is_sign_negative());
+        let z_neg3_pow = neg_zero.pow(TapeVar8::from_f64(-3.0));
+        assert!(
+            z_neg3_pow.to_array()[0].is_infinite() && z_neg3_pow.to_array()[0].is_sign_negative()
+        );
+        let z_pos3 = neg_zero.powf(3.0);
+        assert!(z_pos3.to_array()[0] == 0.0 && z_pos3.to_array()[0].is_sign_negative());
+
+        let z_neg2 = neg_zero.powf(-2.0);
+        let g_neg2 = SimdTapeScope::gradient_from(z_neg2)
+            .gradient(neg_zero)
+            .to_array()[0];
+        assert!(g_neg2.is_infinite() && g_neg2.is_sign_positive());
+
+        let y = SimdTapeScope::input_splat(1.0);
+        let x_inf = TapeVar8::from_f64(f64::INFINITY);
+        let a = y.atan2(x_inf);
+        assert_eq!(a.to_array(), [0.0; 8]);
+        assert_eq!(
+            SimdTapeScope::gradient_from(a).gradient(y).to_array(),
+            [0.0; 8]
+        );
+    }
+}

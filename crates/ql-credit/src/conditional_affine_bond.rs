@@ -10,7 +10,7 @@ use crate::{
     dated_affine_survival::weighted_cash,
     dated_risky_bond::delivery_events,
 };
-use ql_ad::{Real, ScaledJetCoeff as Wide, sum_products};
+use ql_ad::{Real, ScaledJetCoeff as Wide, TapeScope, sum_products};
 use ql_instruments::{DatedFixedBond, DatedFixedBondError};
 use ql_time::{Date, DayCounter};
 
@@ -68,96 +68,98 @@ pub fn price_conditional_affine_frp_bond<T: Real>(
     law: &DatedAffineSurvival<T>,
     recovery: T,
 ) -> Result<ConditionalFrpBondValue<T>> {
-    if discount.reference_date() != as_of
-        || !discount.valid()
-        || law.day_counter() != &DayCounter::Act365Fixed
-        || as_of < law.reference_date()
-        || !recovery.all_lanes_finite()
-        || !(0. ..=1.).contains(&recovery.val())
-    {
-        return Err(ConditionalFrpError::Input);
-    }
-    let face = bond.outstanding_face(as_of)?;
-    let accrued = bond.accrued_per_100(as_of)?;
-    let anchor = years(law.reference_date(), as_of);
-    // Keep contractual dates on both original clocks. Adding two rounded
-    // year fractions can move a genuine maturity beyond its last credit knot.
-    let mut events: Vec<_> = delivery_events(bond, as_of)
-        .into_iter()
-        .map(|(d, c, p)| (years(law.reference_date(), d), years(as_of, d), c, p))
-        .collect();
-    let end = bond
-        .principal_payments()
-        .last()
-        .ok_or(ConditionalFrpError::Input)?
-        .payment_date;
-    let (end_abs, end_local) = (years(law.reference_date(), end), years(as_of, end));
-    let end_log = law.log_survival_span(anchor, end_abs, end_local, condition)?;
-    for (abs, local) in discount
-        .knots()
-        .iter()
-        .map(|&v| (anchor + v, v))
-        .chain(law.knot_times().iter().map(|&v| (v, v - anchor)))
-    {
-        if anchor < abs && abs < end_abs && 0. < local && local < end_local {
-            events.push((abs, local, 0., 0.));
+    TapeScope::rollback_on_err(|| {
+        if discount.reference_date() != as_of
+            || !discount.valid()
+            || law.day_counter() != &DayCounter::Act365Fixed
+            || as_of < law.reference_date()
+            || !recovery.all_lanes_finite()
+            || !(0. ..=1.).contains(&recovery.val())
+        {
+            return Err(ConditionalFrpError::Input);
         }
-    }
-    events.sort_by(|x, y| x.0.total_cmp(&y.0));
-    // Price in the larger of local currency and per-100 units, so producing
-    // one display does not require the other to have survived rounding.
-    let w = Wide::from_f64;
-    let ratio = w(100.) / w(face);
-    let normal = if face < 100. { ratio } else { w(1.) };
-    let (mut promised, mut recovered) = (Vec::new(), Vec::new());
-    let mut outstanding = Wide::ZERO;
-    let (mut right, mut right_local) = (end_abs, end_local);
-    for &(left, local, cash, repaid) in events.iter().rev() {
-        let (log_df, slope) = affine_discount_segment(discount, local)?;
-        if left < right && !passive_zero(recovery) && !outstanding.is_zero() {
-            let v = affine_default_cash_segment(
-                law,
-                condition,
-                anchor,
-                left,
-                right,
-                AffineDefaultCash {
-                    log_discount_start: log_df,
-                    log_discount_increment: slope * (right_local - local),
-                    payout_start: recovery,
-                    payout_end: recovery,
-                    scale: outstanding * normal,
-                },
-            )?;
-            recovered.push((w(1.), [v]));
+        let face = bond.outstanding_face(as_of)?;
+        let accrued = bond.accrued_per_100(as_of)?;
+        let anchor = years(law.reference_date(), as_of);
+        // Keep contractual dates on both original clocks. Adding two rounded
+        // year fractions can move a genuine maturity beyond its last credit knot.
+        let mut events: Vec<_> = delivery_events(bond, as_of)
+            .into_iter()
+            .map(|(d, c, p)| (years(law.reference_date(), d), years(as_of, d), c, p))
+            .collect();
+        let end = bond
+            .principal_payments()
+            .last()
+            .ok_or(ConditionalFrpError::Input)?
+            .payment_date;
+        let (end_abs, end_local) = (years(law.reference_date(), end), years(as_of, end));
+        let end_log = law.log_survival_span(anchor, end_abs, end_local, condition)?;
+        for (abs, local) in discount
+            .knots()
+            .iter()
+            .map(|&v| (anchor + v, v))
+            .chain(law.knot_times().iter().map(|&v| (v, v - anchor)))
+        {
+            if anchor < abs && abs < end_abs && 0. < local && local < end_local {
+                events.push((abs, local, 0., 0.));
+            }
         }
-        if cash != 0. {
-            let l = if left == end_abs {
-                end_log
-            } else {
-                law.log_survival_span(anchor, left, local, condition)?
-            };
-            promised.push((
-                w(1.),
-                [weighted_cash(l, None, log_df, T::one(), w(cash) * normal)?],
-            ));
+        events.sort_by(|x, y| x.0.total_cmp(&y.0));
+        // Price in the larger of local currency and per-100 units, so producing
+        // one display does not require the other to have survived rounding.
+        let w = Wide::from_f64;
+        let ratio = w(100.) / w(face);
+        let normal = if face < 100. { ratio } else { w(1.) };
+        let (mut promised, mut recovered) = (Vec::new(), Vec::new());
+        let mut outstanding = Wide::ZERO;
+        let (mut right, mut right_local) = (end_abs, end_local);
+        for &(left, local, cash, repaid) in events.iter().rev() {
+            let (log_df, slope) = affine_discount_segment(discount, local)?;
+            if left < right && !passive_zero(recovery) && !outstanding.is_zero() {
+                let v = affine_default_cash_segment(
+                    law,
+                    condition,
+                    anchor,
+                    left,
+                    right,
+                    AffineDefaultCash {
+                        log_discount_start: log_df,
+                        log_discount_increment: slope * (right_local - local),
+                        payout_start: recovery,
+                        payout_end: recovery,
+                        scale: outstanding * normal,
+                    },
+                )?;
+                recovered.push((w(1.), [v]));
+            }
+            if cash != 0. {
+                let l = if left == end_abs {
+                    end_log
+                } else {
+                    law.log_survival_span(anchor, left, local, condition)?
+                };
+                promised.push((
+                    w(1.),
+                    [weighted_cash(l, None, log_df, T::one(), w(cash) * normal)?],
+                ));
+            }
+            outstanding = outstanding + w(repaid);
+            right = left;
+            right_local = local;
         }
-        outstanding = outstanding + w(repaid);
-        right = left;
-        right_local = local;
-    }
-    let cf = finite(sum_products(&promised))?;
-    let rec = finite(sum_products(&recovered))?;
-    promised.extend(recovered);
-    let total = finite(sum_products(&promised))?;
-    let dirty = finite(scaled(total, w(1.) / normal))?;
-    let per = finite(scaled(total, ratio / normal))?;
-    Ok(ConditionalFrpBondValue {
-        promised_pv: scaled(cf, w(1.) / normal),
-        recovery_pv: scaled(rec, w(1.) / normal),
-        dirty_cash: dirty,
-        dirty_per_100: per,
-        accrued_per_100: accrued,
-        clean_per_100: finite(per - accrued)?,
+        let cf = finite(sum_products(&promised))?;
+        let rec = finite(sum_products(&recovered))?;
+        promised.extend(recovered);
+        let total = finite(sum_products(&promised))?;
+        let dirty = finite(scaled(total, w(1.) / normal))?;
+        let per = finite(scaled(total, ratio / normal))?;
+        Ok(ConditionalFrpBondValue {
+            promised_pv: scaled(cf, w(1.) / normal),
+            recovery_pv: scaled(rec, w(1.) / normal),
+            dirty_cash: dirty,
+            dirty_per_100: per,
+            accrued_per_100: accrued,
+            clean_per_100: finite(per - accrued)?,
+        })
     })
 }

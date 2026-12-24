@@ -2525,3 +2525,185 @@ fn digital_american_at_hit_rad_zero_dual2_negative_rate_and_tape_rollback() {
     assert_eq!(TapeScope::with_active(|t| t.len()), before);
     drop(guard.stop());
 }
+
+#[test]
+fn analytic_barriers_ext_tape_rollback_dual2_large_log_power_and_qd_x_max_guards() {
+    use ql_ad::{Dual, Dual2, Real, TapeScope, TapeVar};
+
+    // 1. All 3 public entry points in analytic_barriers_ext roll back ArenaTape on late Err.
+    let guard = TapeScope::guard();
+    let (s_tv, v_tv) = TapeScope::with_active(|t| (t.input(100.0), t.input(0.20)));
+    let before = TapeScope::with_active(|t| t.len());
+
+    // Overflowing negative rate on a Put (K * exp(-r*T) -> +inf) triggers late non-finite output
+    // after intermediate tape nodes are recorded; TapeScope::rollback_on_err must restore `before`.
+    assert!(
+        price_analytic_soft_barrier(&SoftBarrierSpec {
+            option_type: OptionType::Put,
+            barrier_type: BarrierType::UpOut,
+            spot: s_tv,
+            strike: TapeVar::from_f64(100.0),
+            barrier_lo: TapeVar::from_f64(110.0),
+            barrier_hi: TapeVar::from_f64(120.0),
+            rate: TapeVar::from_f64(-1000.0),
+            div_yield: TapeVar::zero(),
+            vol: v_tv,
+            expiry: TapeVar::from_f64(1.0),
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    assert!(
+        price_partial_time_barrier(&PartialTimeBarrierSpec {
+            option_type: OptionType::Put,
+            barrier_type: BarrierType::UpOut,
+            barrier_range: PartialBarrierRange::Start,
+            spot: s_tv,
+            strike: TapeVar::from_f64(100.0),
+            barrier: TapeVar::from_f64(120.0),
+            cover_event_time: TapeVar::from_f64(0.5),
+            expiry: TapeVar::from_f64(1.0),
+            rate: TapeVar::from_f64(-1000.0),
+            div_yield: TapeVar::zero(),
+            vol: v_tv,
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+
+    assert!(
+        price_two_asset_barrier(&TwoAssetBarrierSpec {
+            option_type: OptionType::Put,
+            barrier_type: BarrierType::UpOut,
+            spot1: s_tv,
+            spot2: s_tv,
+            strike: TapeVar::from_f64(100.0),
+            barrier: TapeVar::from_f64(120.0),
+            rate: TapeVar::from_f64(-1000.0),
+            div_yield1: TapeVar::zero(),
+            div_yield2: TapeVar::zero(),
+            vol1: v_tv,
+            vol2: v_tv,
+            correlation: TapeVar::from_f64(0.5),
+            expiry: TapeVar::from_f64(1.0),
+        })
+        .is_err()
+    );
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    drop(guard.stop());
+
+    // 2. safe_power_times_bvn large log_power (>= 300) and zero-weight Dual2 lanes stay finite (no NaN leak).
+    let pt_d2 = price_partial_time_barrier(&PartialTimeBarrierSpec {
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::UpOut,
+        barrier_range: PartialBarrierRange::Start,
+        spot: Dual2::<2>::variable(100.0, 0),
+        strike: Dual2::from_value(100.0),
+        barrier: Dual2::from_value(145.0),
+        cover_event_time: Dual2::from_value(0.5),
+        expiry: Dual2::from_value(1.0),
+        rate: Dual2::from_value(0.20),
+        div_yield: Dual2::from_value(0.0),
+        vol: Dual2::variable(0.02, 1),
+    })
+    .unwrap();
+    assert!(
+        pt_d2.all_lanes_finite(),
+        "partial-time large log_power Dual2 leaked NaN: {pt_d2:?}"
+    );
+
+    let ta_d2 = price_two_asset_barrier(&TwoAssetBarrierSpec {
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::UpOut,
+        spot1: Dual2::<2>::variable(100.0, 0),
+        spot2: Dual2::from_value(100.0),
+        strike: Dual2::from_value(100.0),
+        barrier: Dual2::from_value(145.0),
+        rate: Dual2::from_value(0.20),
+        div_yield1: Dual2::from_value(0.0),
+        div_yield2: Dual2::from_value(0.0),
+        vol1: Dual2::variable(0.02, 1),
+        vol2: Dual2::from_value(0.02),
+        correlation: Dual2::from_value(0.5),
+        expiry: Dual2::from_value(1.0),
+    })
+    .unwrap();
+    assert!(
+        ta_d2.all_lanes_finite(),
+        "two-asset large log_power Dual2 leaked NaN: {ta_d2:?}"
+    );
+
+    // Also verify Dual2 against central FD in the moderate large-log_power regime.
+    let eval_ta = |s1: f64, v1: f64| {
+        price_two_asset_barrier(&TwoAssetBarrierSpec {
+            option_type: OptionType::Call,
+            barrier_type: BarrierType::UpOut,
+            spot1: s1,
+            spot2: 100.0,
+            strike: 100.0,
+            barrier: 125.0,
+            rate: 0.12,
+            div_yield1: 0.0,
+            div_yield2: 0.0,
+            vol1: v1,
+            vol2: 0.04,
+            correlation: 0.5,
+            expiry: 1.0,
+        })
+        .unwrap()
+    };
+    let ta_mod = price_two_asset_barrier(&TwoAssetBarrierSpec {
+        option_type: OptionType::Call,
+        barrier_type: BarrierType::UpOut,
+        spot1: Dual2::<2>::variable(100.0, 0),
+        spot2: Dual2::from_value(100.0),
+        strike: Dual2::from_value(100.0),
+        barrier: Dual2::from_value(125.0),
+        rate: Dual2::from_value(0.12),
+        div_yield1: Dual2::from_value(0.0),
+        div_yield2: Dual2::from_value(0.0),
+        vol1: Dual2::variable(0.04, 1),
+        vol2: Dual2::from_value(0.04),
+        correlation: Dual2::from_value(0.5),
+        expiry: Dual2::from_value(1.0),
+    })
+    .unwrap();
+    assert!(ta_mod.all_lanes_finite());
+    let h = 1e-4;
+    let fd_s = (eval_ta(100.0 + h, 0.04) - eval_ta(100.0 - h, 0.04)) / (2.0 * h);
+    assert!((ta_mod.d1[0] - fd_s).abs() < 1e-6);
+
+    // 3. qd_put_x_max guards: reject negative strike and non-finite AD derivative lanes.
+    use ql_exotics::qd_put_x_max;
+    assert!(qd_put_x_max(-1.0_f64, 0.05, 0.02).is_err());
+    assert!(
+        qd_put_x_max(
+            Dual::<1> {
+                val: 100.0,
+                d: [f64::NAN],
+            },
+            Dual::from_value(0.05),
+            Dual::from_value(0.02),
+        )
+        .is_err()
+    );
+    assert!(
+        qd_put_x_max(
+            Dual::<1>::from_value(100.0),
+            Dual {
+                val: 0.05,
+                d: [f64::INFINITY],
+            },
+            Dual::from_value(0.02),
+        )
+        .is_err()
+    );
+    let x_ok = qd_put_x_max(
+        Dual::<1>::variable(100.0, 0),
+        Dual::from_value(0.02),
+        Dual::from_value(0.05),
+    )
+    .unwrap();
+    assert!((x_ok.val - 40.0).abs() < 1e-13 && (x_ok.d[0] - 0.4).abs() < 1e-14);
+}

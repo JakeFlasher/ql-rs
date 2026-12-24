@@ -297,21 +297,21 @@ pub struct SaCvaCollateralParityV16 {
 /// Private checked adapter: sum helpers need a finite-result check *before*
 /// next_down/next_up (infinity.next_down() is finite and is not a certificate).
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct I(Interval);
+pub(super) struct I(pub(super) Interval);
 impl I {
-    fn point(x: f64) -> Self {
+    pub(super) fn point(x: f64) -> Self {
         Self(Interval::point(x))
     }
-    fn raw(a: f64, b: f64) -> Self {
+    pub(super) fn raw(a: f64, b: f64) -> Self {
         Self(Interval::raw(a, b))
     }
     fn unknown() -> Self {
         Self(Interval::Uncertified)
     }
-    fn ends(self) -> Option<(f64, f64)> {
+    pub(super) fn ends(self) -> Option<(f64, f64)> {
         Some((self.0.lo()?, self.0.hi()?))
     }
-    fn hull(self, rhs: Self) -> Self {
+    pub(super) fn hull(self, rhs: Self) -> Self {
         Self(self.0.hull(rhs.0))
     }
     fn intersect(self, rhs: Self) -> Self {
@@ -320,17 +320,17 @@ impl I {
             _ => Self::unknown(),
         }
     }
-    fn abs(self) -> Self {
+    pub(super) fn abs(self) -> Self {
         Self(self.0.abs_interval())
     }
-    fn positive(self) -> Self {
+    pub(super) fn positive(self) -> Self {
         self.ends()
             .map_or(Self::unknown(), |(a, b)| Self::raw(a.max(0.0), b.max(0.0)))
     }
-    fn sqrt(self) -> Self {
+    pub(super) fn sqrt(self) -> Self {
         Self(self.0.sqrt())
     }
-    fn sqr(self) -> Self {
+    pub(super) fn sqr(self) -> Self {
         let a = self.abs();
         (a * a).positive()
     }
@@ -1504,14 +1504,14 @@ fn leaf<T: SensitivityImScalar, const Q: usize>(
     Ok(finish_values(p, n, d, w)?.then_some(sa))
 }
 
-struct SaIntervalWorkspace {
+pub(super) struct SaIntervalWorkspace {
     h: Vec<I>,
     wc: Vec<I>,
     net: Vec<I>,
     buckets: Vec<(I, I)>,
 }
 impl SaIntervalWorkspace {
-    fn new(p: &PreparedSaCvaV16) -> Self {
+    pub(super) fn new(p: &PreparedSaCvaV16) -> Self {
         let z = I::point(0.0);
         let n = p.spec().factors.len();
         Self {
@@ -1540,7 +1540,12 @@ fn rounded_norm(q_real: I, hi: f64, s0_val: f64, terms: usize) -> I {
 
 /// Point scaling avoids interval-scale dependency. The outward bridge certifies
 /// C1's rounded program, including signed correlations and capped signed S_b.
-fn sa_interval(p: &PreparedSaCvaV16, cva: &[I], hedges: &[I], w: &mut SaIntervalWorkspace) -> I {
+pub(super) fn sa_interval(
+    p: &PreparedSaCvaV16,
+    cva: &[I],
+    hedges: &[I],
+    w: &mut SaIntervalWorkspace,
+) -> I {
     let n = cva.len();
     let z = I::point(0.0);
     let SaIntervalWorkspace {
@@ -1952,7 +1957,12 @@ pub fn enclose_sa_cva_collateral_box_v16<const Q: usize>(
         interval: bound(p, ranges, &mut BoundWorkspace::new(p)).objective,
     })
 }
-fn tie_cmp(a: &SaCvaDecisionV16, av: f64, b: &SaCvaDecisionV16, bv: f64) -> std::cmp::Ordering {
+pub(super) fn tie_cmp(
+    a: &SaCvaDecisionV16,
+    av: f64,
+    b: &SaCvaDecisionV16,
+    bv: f64,
+) -> std::cmp::Ordering {
     av.total_cmp(&bv)
         .then_with(|| {
             a.transformed_gross_units
@@ -2477,283 +2487,3 @@ pub use self::{
     solve_sa_cva_collateral_bnb_v16 as solve_sa_cva_collateral_bnb,
     solve_sa_cva_collateral_exhaustive_v16 as solve_sa_cva_collateral_exhaustive,
 };
-
-#[cfg(test)]
-mod interval_tests {
-    use super::*;
-    #[test]
-    fn outward_adapter_preserves_nonnegative_zero_and_fails_open() {
-        for x in [
-            I::raw(-1.0, 0.0).abs(),
-            I::raw(-2.0, 1.0).sqr(),
-            I::point(0.0).sqrt(),
-            I::raw(-2.0, 0.0).positive(),
-        ] {
-            assert_eq!(x.ends().unwrap().0.to_bits(), 0.0f64.to_bits());
-        }
-        let eta = f64::from_bits(1);
-        assert_eq!((I::point(eta) * I::point(0.5)).ends(), Some((0.0, eta)));
-        assert!((I::point(f64::MAX) + I::point(f64::MAX)).ends().is_none());
-        assert!((I::point(-f64::MAX) - I::point(f64::MAX)).ends().is_none());
-        assert!((I::point(1.0) / I::raw(-1.0, 1.0)).ends().is_none());
-        for raw in [
-            Interval::Finite {
-                lo: f64::NAN,
-                hi: 1.0,
-            },
-            Interval::Finite { lo: 2.0, hi: 1.0 },
-            Interval::Finite {
-                lo: 0.0,
-                hi: f64::INFINITY,
-            },
-        ] {
-            assert!(I(raw).hull(I::point(0.0)).ends().is_none());
-        }
-    }
-    #[test]
-    fn tie_order_uses_every_declared_gross_measure_then_rank() {
-        let base = SaCvaDecisionV16 {
-            rank: 0,
-            indices: [0; 6],
-            hedge_lots: [0; 3],
-            upgrade_units: 0,
-            novation_lots: 0,
-            transformed_gross_units: 0.0,
-            novated_gross_face: 0.0,
-            hedge_gross_turnover: 0.0,
-        };
-        for field in 0..4 {
-            let mut worse = base.clone();
-            match field {
-                0 => worse.transformed_gross_units = 1.0,
-                1 => worse.novated_gross_face = 1.0,
-                2 => worse.hedge_gross_turnover = 1.0,
-                _ => worse.rank = 1,
-            };
-            assert!(tie_cmp(&base, 1.0, &worse, 1.0).is_lt());
-            assert!(tie_cmp(&base, 2.0, &worse, 1.0).is_gt());
-        }
-    }
-}
-
-#[cfg(test)]
-mod norm_enclosure_tests {
-    use super::*;
-    fn ir_norm(factors: &[(&str, SaCvaTenorV16)]) -> PreparedSaCvaV16 {
-        prepare_sa_cva_v16(&SaCvaSpecV16::new(
-            "USD",
-            factors
-                .iter()
-                .enumerate()
-                .map(|(i, &(currency, tenor))| SaCvaFactorV16 {
-                    factor_id: format!("ir{i}"),
-                    risk_class: SaCvaRiskClassV16::InterestRate,
-                    risk_type: SaCvaRiskTypeV16::Delta,
-                    unit: SaCvaUnitV16::CashPerAbsoluteMove,
-                    component: SaCvaComponentV16::Yield,
-                    currency: Some(currency.into()),
-                    bucket: 0,
-                    sector: None,
-                    quality: None,
-                    tenor,
-                    name_id: None,
-                    legal_group_id: None,
-                    index_series: None,
-                    qualified_index: false,
-                })
-                .collect(),
-            vec![SaCvaHedgeV16 {
-                trade_id: "hedge".into(),
-                kind: SaCvaHedgeKindV16::MarketRisk,
-                recognition: SaCvaHedgeRecognitionV16::EligibleExternalWhole,
-                credit_designation: None,
-            }],
-        ))
-        .unwrap()
-    }
-    #[test]
-    fn signed_cross_terms_disallowance_and_capped_sums_enclose_every_choice() {
-        let p = ir_norm(&[("USD", SaCvaTenorV16::Y1), ("USD", SaCvaTenorV16::Y2)]);
-        let cva = [1000.0, -900.0];
-        let boxes = [I::raw(-300.0, 300.0), I::raw(-200.0, 200.0)];
-        let mut scratch = SaIntervalWorkspace::new(&p);
-        let b = sa_interval(&p, &cva.map(I::point), &boxes, &mut scratch);
-        assert!(b.ends().is_some());
-        let mut w = SaCvaWorkspaceV16::new(&p);
-        for a in [-300.0, -100.0, 0.0, 100.0, 300.0] {
-            for h in [-200.0, -100.0, 0.0, 100.0, 200.0] {
-                let hedge = [a, h];
-                let r = try_evaluate_sa_cva_v16(
-                    &p,
-                    SaCvaInputV16 {
-                        cva: &cva,
-                        hedges: &hedge,
-                    },
-                    &mut w,
-                )
-                .unwrap();
-                assert!(b.0.contains(r.total));
-                let point = sa_interval(&p, &cva.map(I::point), &hedge.map(I::point), &mut scratch);
-                assert!(point.0.contains(r.total));
-            }
-        }
-        let perfect = try_evaluate_sa_cva_v16(
-            &p,
-            SaCvaInputV16 {
-                cva: &cva,
-                hedges: &cva,
-            },
-            &mut w,
-        )
-        .unwrap();
-        assert!(perfect.total > 0.0);
-    }
-    #[test]
-    fn single_factor_completion_keeps_positive_floor_and_zero_scale_boxes_certified() {
-        let p = ir_norm(&[("USD", SaCvaTenorV16::Y1)]);
-        let mut scratch = SaIntervalWorkspace::new(&p);
-        let mut w = SaCvaWorkspaceV16::new(&p);
-        for sign in [-1.0, 1.0] {
-            let cva = [sign * 1000.0];
-            let hedge_box = [I::raw(-2000.0, 2000.0)];
-            let b = sa_interval(&p, &cva.map(I::point), &hedge_box, &mut scratch);
-            let floor = p.spec().m_cva * p.risk_weights()[0] * 1000.0 * (0.01_f64 / 1.01).sqrt();
-            assert!(b.ends().unwrap().0 >= floor * (1.0 - 1e-9));
-            for h in [-2000.0, -1000.0, 0.0, 1000.0 / 1.01, 1000.0, 2000.0] {
-                let hedges = [sign * h];
-                let r = try_evaluate_sa_cva_v16(
-                    &p,
-                    SaCvaInputV16 {
-                        cva: &cva,
-                        hedges: &hedges,
-                    },
-                    &mut w,
-                )
-                .unwrap();
-                assert!(b.0.contains(r.total));
-                let point =
-                    sa_interval(&p, &cva.map(I::point), &hedges.map(I::point), &mut scratch);
-                assert!(point.0.contains(r.total));
-            }
-        }
-        let z = [I::point(0.0)];
-        assert_eq!(
-            sa_interval(&p, &z, &z, &mut scratch).ends(),
-            Some((0.0, 0.0))
-        );
-        let b = sa_interval(&p, &z, &[I::raw(0.0, 1000.0)], &mut scratch);
-        assert_eq!(b.ends().unwrap().0, 0.0);
-        // Tiny leaves take C1's wide norm branch inside an ordinary-scale box.
-        for h in [0.0, 1e-310, 1e-105, 1e-90, 1.0, 1000.0] {
-            let r = try_evaluate_sa_cva_v16(
-                &p,
-                SaCvaInputV16 {
-                    cva: &[0.0],
-                    hedges: &[h],
-                },
-                &mut w,
-            )
-            .unwrap();
-            assert!(b.0.contains(r.total));
-        }
-        for extreme in [1e-140, 1e140] {
-            assert!(
-                sa_interval(&p, &[I::point(extreme)], &z, &mut scratch)
-                    .ends()
-                    .is_none()
-            );
-        }
-    }
-
-    #[test]
-    fn multi_bucket_point_scale_is_tight_and_encloses_signed_wide_leaves() {
-        let p = ir_norm(&[("USD", SaCvaTenorV16::Y1), ("EUR", SaCvaTenorV16::Y1)]);
-        let mut scratch = SaIntervalWorkspace::new(&p);
-        let mut w = SaCvaWorkspaceV16::new(&p);
-        let b = sa_interval(
-            &p,
-            &[I::raw(100.0, 1000.0), I::raw(200.0, 2000.0)],
-            &[I::point(0.0); 2],
-            &mut scratch,
-        );
-        let minimum = try_evaluate_sa_cva_v16(
-            &p,
-            SaCvaInputV16 {
-                cva: &[100.0, 200.0],
-                hedges: &[0.0; 2],
-            },
-            &mut w,
-        )
-        .unwrap()
-        .total;
-        assert!(b.ends().unwrap().0 >= minimum * (1.0 - 1e-9));
-        for a in [100.0, 500.0, 1000.0] {
-            for c in [200.0, 1000.0, 2000.0] {
-                let r = try_evaluate_sa_cva_v16(
-                    &p,
-                    SaCvaInputV16 {
-                        cva: &[a, c],
-                        hedges: &[0.0; 2],
-                    },
-                    &mut w,
-                )
-                .unwrap();
-                assert!(b.0.contains(r.total));
-            }
-        }
-        let p = ir_norm(&[
-            ("USD", SaCvaTenorV16::Y1),
-            ("USD", SaCvaTenorV16::Y2),
-            ("EUR", SaCvaTenorV16::Y1),
-            ("JPY", SaCvaTenorV16::Y1),
-        ]);
-        let mut scratch = SaIntervalWorkspace::new(&p);
-        let mut w = SaCvaWorkspaceV16::new(&p);
-        for exponent in [-280, 0, 280] {
-            let scale = 2.0_f64.powi(exponent);
-            for cva in [[0.0; 4], [1000.0, -900.0, 700.0, -700.0].map(|x| x * scale)] {
-                let b = sa_interval(
-                    &p,
-                    &cva.map(I::point),
-                    &[I::raw(-2000.0 * scale, 2000.0 * scale); 4],
-                    &mut scratch,
-                );
-                assert!(b.ends().is_some());
-                for a in [-2000.0, -900.0, 0.0, 1000.0, 2000.0] {
-                    for h in [-2000.0, 0.0, 2000.0] {
-                        let hedges = [a, h, -a, -h].map(|x| x * scale);
-                        let r = try_evaluate_sa_cva_v16(
-                            &p,
-                            SaCvaInputV16 {
-                                cva: &cva,
-                                hedges: &hedges,
-                            },
-                            &mut w,
-                        )
-                        .unwrap();
-                        assert!(b.0.contains(r.total));
-                        let point = sa_interval(
-                            &p,
-                            &cva.map(I::point),
-                            &hedges.map(I::point),
-                            &mut scratch,
-                        );
-                        assert!(point.0.contains(r.total));
-                    }
-                }
-                if cva == [0.0; 4] {
-                    let r = try_evaluate_sa_cva_v16(
-                        &p,
-                        SaCvaInputV16 {
-                            cva: &cva,
-                            hedges: &[1e-310, -1e-310, 2e-310, -2e-310],
-                        },
-                        &mut w,
-                    )
-                    .unwrap();
-                    assert!(b.0.contains(r.total));
-                }
-            }
-        }
-    }
-}

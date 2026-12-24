@@ -7,9 +7,21 @@ fn benchmark_cli_keeps_report_writes_explicit_and_checks_scale() {
         ql_benches::parse_benchmark_cli_args(args.iter().map(|arg| arg.to_string()))
     };
     let default = parse(&[]).unwrap().unwrap();
-    assert_eq!((default.scale, default.write_report), (5, false));
+    assert_eq!(
+        (default.scale, default.write_report, default.extended),
+        (5, false, false)
+    );
     let custom = parse(&["--scale", "2", "--write-report"]).unwrap().unwrap();
-    assert_eq!((custom.scale, custom.write_report), (2, true));
+    assert_eq!(
+        (custom.scale, custom.write_report, custom.extended),
+        (2, true, false)
+    );
+    let extended = parse(&["--extended", "--scale", "1"]).unwrap().unwrap();
+    assert_eq!(
+        (extended.scale, extended.write_report, extended.extended),
+        (1, false, true)
+    );
+    assert_eq!(ql_benches::extended_parity_suite_registry().len(), 25);
     assert_eq!(parse(&["--help"]).unwrap(), None);
     for args in [
         &["--scale"][..],
@@ -695,4 +707,47 @@ fn single_sample_pair_uses_warmup_and_multi_sample_iqr_at_higher_scale() {
 
     let row_override = with_config_override(0, 0, || benchmark_mvncdf_plackett_expm_frechet_aaa(5));
     assert!(!row_override.parity_ok && row_override.parity_diff.is_nan());
+}
+
+#[test]
+fn regulatory_and_wdro_dual_ad_suites_achieve_componentwise_parity_and_positive_speedup() {
+    use ql_benches::*;
+    let suites: [fn(usize) -> ComparisonRow; 12] = [
+        benchmark_wdro_evar_conic_kkt_ift,
+        benchmark_operational_risk_sma,
+        benchmark_basel_liquidity_ratios,
+        benchmark_ifrs9_scenario_ecl,
+        benchmark_basel_capital_buffers,
+        benchmark_dcc_garch_forecast,
+        benchmark_rma60_climate_stress,
+        benchmark_sco60_cryptoasset_exposures,
+        benchmark_sco40_gsib_score,
+        benchmark_lex_large_exposures,
+        benchmark_srp31_checked_irrbb,
+        benchmark_bis_climate_disclosure,
+    ];
+    for suite in suites {
+        let row = suite(2);
+        eprintln!(
+            "{:<35} base={:>9.1}ns sota={:>9.1}ns speedup={:>6.2}x diff={:.3e}",
+            row.id, row.baseline_median_ns, row.sota_median_ns, row.speedup, row.max_abs_diff
+        );
+        assert!(row.parity_ok, "{} parity failed", row.id);
+        assert!(
+            row.max_abs_diff <= row.parity_tol,
+            "{} diff {} > tol {}",
+            row.id,
+            row.max_abs_diff,
+            row.parity_tol
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            row.speedup > 1.25,
+            "{} expected real Dual<6> AD speedup > 1.25x in release, got {:.2}x (base={:.1}ns, sota={:.1}ns)",
+            row.id,
+            row.speedup,
+            row.baseline_median_ns,
+            row.sota_median_ns
+        );
+    }
 }

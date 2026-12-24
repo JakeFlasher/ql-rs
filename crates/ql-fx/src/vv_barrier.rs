@@ -11,17 +11,17 @@ use thiserror::Error;
 /// Exact truncated 2D Taylor jet in `(ds, dv)` over `<T: Real>` modulo
 /// `<ds^2, ds*dv^2, dv^3>`, storing `(v, dv/ds, dv/dv, d^2v/(ds dv), d^2v/dv^2)`.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
-struct BarrierJet<T: Real> {
-    v: T,
-    ds: T,
-    dv: T,
-    dsv: T,
-    dvv: T,
+pub(crate) struct BarrierJet<T: Real> {
+    pub(crate) v: T,
+    pub(crate) ds: T,
+    pub(crate) dv: T,
+    pub(crate) dsv: T,
+    pub(crate) dvv: T,
 }
 
 impl<T: Real> BarrierJet<T> {
     #[inline]
-    fn constant(v: T) -> Self {
+    pub(crate) fn constant(v: T) -> Self {
         Self {
             v,
             ds: T::zero(),
@@ -31,7 +31,7 @@ impl<T: Real> BarrierJet<T> {
         }
     }
     #[inline]
-    fn var_s(v: T) -> Self {
+    pub(crate) fn var_s(v: T) -> Self {
         Self {
             v,
             ds: T::one(),
@@ -41,7 +41,7 @@ impl<T: Real> BarrierJet<T> {
         }
     }
     #[inline]
-    fn var_v(v: T) -> Self {
+    pub(crate) fn var_v(v: T) -> Self {
         Self {
             v,
             ds: T::zero(),

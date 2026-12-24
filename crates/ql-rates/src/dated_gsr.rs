@@ -542,21 +542,23 @@ impl<T: Real> DatedGsrModel<T> {
         maturity_date: Date,
         z: T,
     ) -> Result<T, DatedGsrError> {
-        if maturity_date < obs_date || obs_date < self.reference_date {
-            return Err(DatedGsrError::InvalidClock);
-        }
-        if maturity_date == obs_date {
-            return Ok(T::one());
-        }
-        let disc = CashflowDiscount::new(curve, curve_clock, self.reference_date)?;
-        let p0_t = disc.at(obs_date)?;
-        let p0_big_t = disc.at(maturity_date)?;
-        let t = self.time_from_reference(obs_date)?;
-        let big_t = self.time_from_reference(maturity_date)?;
-        if big_t < t {
-            return Err(DatedGsrError::InvalidClock);
-        }
-        Ok(self.zerobond_standardized(p0_t, p0_big_t, t, big_t, z))
+        ql_ad::TapeScope::rollback_on_err(|| {
+            if maturity_date < obs_date || obs_date < self.reference_date {
+                return Err(DatedGsrError::InvalidClock);
+            }
+            if maturity_date == obs_date {
+                return Ok(T::one());
+            }
+            let disc = CashflowDiscount::new(curve, curve_clock, self.reference_date)?;
+            let p0_t = disc.at(obs_date)?;
+            let p0_big_t = disc.at(maturity_date)?;
+            let t = self.time_from_reference(obs_date)?;
+            let big_t = self.time_from_reference(maturity_date)?;
+            if big_t < t {
+                return Err(DatedGsrError::InvalidClock);
+            }
+            Ok(self.zerobond_standardized(p0_t, p0_big_t, t, big_t, z))
+        })
     }
 
     /// Exact `(P, dP/dz, d^2P/dz^2)` wrt standardized state `z` at scalar `z_val`
@@ -607,6 +609,19 @@ impl<T: Real> DatedGsrModel<T> {
         obs_date: Date,
         z: T,
     ) -> Result<T, DatedGsrError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.ibor_forward_rate_inner(index, market, fixing_date, obs_date, z)
+        })
+    }
+
+    fn ibor_forward_rate_inner<F: YieldTermStructure<T> + ?Sized>(
+        &self,
+        index: &ql_curves::RateIndex,
+        market: &IndexMarket<'_, F>,
+        fixing_date: Date,
+        obs_date: Date,
+        z: T,
+    ) -> Result<T, DatedGsrError> {
         if let Some(hist) =
             index.historical_fixing(fixing_date, market.as_of, market.policy, market.history)?
         {
@@ -644,6 +659,18 @@ impl<T: Real> DatedGsrModel<T> {
     /// Conditional compounded overnight coupon rate at `obs_date` and standardized state `z`,
     /// matching QuantLib `Gaussian1dModel::compoundedRate`.
     pub fn overnight_compounded_rate<F: YieldTermStructure<T> + ?Sized>(
+        &self,
+        coupon: &OvernightCoupon,
+        market: &IndexMarket<'_, F>,
+        obs_date: Date,
+        z: T,
+    ) -> Result<T, DatedGsrError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.overnight_compounded_rate_inner(coupon, market, obs_date, z)
+        })
+    }
+
+    fn overnight_compounded_rate_inner<F: YieldTermStructure<T> + ?Sized>(
         &self,
         coupon: &OvernightCoupon,
         market: &IndexMarket<'_, F>,
@@ -701,6 +728,19 @@ impl<T: Real> DatedGsrModel<T> {
         obs_date: Date,
         z: T,
     ) -> Result<T, DatedGsrError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.cms_swap_annuity_inner(swap_market, fixing_date, tenor, obs_date, z)
+        })
+    }
+
+    fn cms_swap_annuity_inner(
+        &self,
+        swap_market: &DatedSwapIndexMarket<'_, T>,
+        fixing_date: Date,
+        tenor: ql_time::Period,
+        obs_date: Date,
+        z: T,
+    ) -> Result<T, DatedGsrError> {
         let swap = swap_market.index.underlying_swap(fixing_date, tenor)?;
         let disc = CashflowDiscount::new(
             swap_market.discount,
@@ -721,6 +761,19 @@ impl<T: Real> DatedGsrModel<T> {
     /// Conditional forward swap rate at `obs_date` and standardized state `z`,
     /// matching QuantLib `Gaussian1dModel::swapRate` (including multi-curve projection + discounting).
     pub fn cms_swap_rate(
+        &self,
+        swap_market: &DatedSwapIndexMarket<'_, T>,
+        fixing_date: Date,
+        tenor: ql_time::Period,
+        obs_date: Date,
+        z: T,
+    ) -> Result<T, DatedGsrError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.cms_swap_rate_inner(swap_market, fixing_date, tenor, obs_date, z)
+        })
+    }
+
+    fn cms_swap_rate_inner(
         &self,
         swap_market: &DatedSwapIndexMarket<'_, T>,
         fixing_date: Date,
@@ -784,6 +837,27 @@ impl<T: Real> DatedGsrModel<T> {
     /// Exact Jamshidian single-crossing forward coupon-bond option under `DatedGsrModel`,
     /// reducing identically to [`HullWhite1F::forward_coupon_bond_option`] when single-piece.
     pub fn forward_coupon_bond_option(
+        &self,
+        expiry: f64,
+        start: f64,
+        start_discount: T,
+        cashflows: &[HwBondCashflow<T>],
+        strike: T,
+        is_call: bool,
+    ) -> Result<T, HwBondOptionError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            self.forward_coupon_bond_option_inner(
+                expiry,
+                start,
+                start_discount,
+                cashflows,
+                strike,
+                is_call,
+            )
+        })
+    }
+
+    fn forward_coupon_bond_option_inner(
         &self,
         expiry: f64,
         start: f64,
@@ -959,6 +1033,41 @@ impl<T: Real> GsrSwaptionHelper<T> {
     /// the out-of-the-money side (`strike > forward` -> Payer, else Receiver) is chosen.
     #[allow(clippy::too_many_arguments)]
     pub fn from_swap<F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
+        swap: &DatedIborSwap,
+        expiry: Date,
+        strike: Option<T>,
+        notional: T,
+        explicit_side: Option<SwapType>,
+        quote_model: OptionletModel<T>,
+        volatility: T,
+        forward_curve: &F,
+        forward_clock: &DayCounter,
+        discount_curve: &D,
+        discount_clock: &DayCounter,
+        model_clock: &DayCounter,
+        vol_clock: &DayCounter,
+    ) -> Result<Self, DatedGsrError> {
+        ql_ad::TapeScope::rollback_on_err(|| {
+            Self::from_swap_inner(
+                swap,
+                expiry,
+                strike,
+                notional,
+                explicit_side,
+                quote_model,
+                volatility,
+                forward_curve,
+                forward_clock,
+                discount_curve,
+                discount_clock,
+                model_clock,
+                vol_clock,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_swap_inner<F: YieldTermStructure<T> + ?Sized, D: YieldTermStructure<T> + ?Sized>(
         swap: &DatedIborSwap,
         expiry: Date,
         strike: Option<T>,

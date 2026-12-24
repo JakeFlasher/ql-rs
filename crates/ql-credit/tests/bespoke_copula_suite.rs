@@ -1589,3 +1589,253 @@ fn monotone_concave_hermite_spline_tape_rollback_on_arbitrage_violation() {
         tape.clear();
     }
 }
+
+#[test]
+fn hull_white_2state_bucketing_counterexample_fft_grid_sizing_ad_and_rollback() {
+    use ql_ad::{Dual, TapeVar};
+
+    // 1. Exact counterexample: losses=[1,1,1], cond_probs=[1,1,1], buckets=2.
+    // Linear endpoint splitting produced negative probability -2/27 and senior ETL > 100%.
+    let losses = [1.0_f64, 1.0, 1.0];
+    let det_probs = [1.0_f64, 1.0, 1.0];
+    let (levels, probs) = hull_white_mean_preserving_bucketing(&losses, &det_probs, 2).unwrap();
+    assert_eq!(levels.len(), 3);
+    assert_eq!(probs.len(), 3);
+    for &p in &probs {
+        assert!((0.0..=1.0).contains(&p), "probability out of [0, 1]: {p}");
+    }
+    let mass_sum: f64 = probs.iter().sum();
+    let mean_loss: f64 = levels.iter().zip(&probs).map(|(a, p)| a * p).sum();
+    assert!((mass_sum - 1.0).abs() < 1e-15);
+    assert!((mean_loss - 3.0).abs() < 1e-15);
+    let senior_etl: f64 = levels
+        .iter()
+        .zip(&probs)
+        .map(|(&a, &p)| p * (a - 1.5).clamp(0.0, 1.5))
+        .sum();
+    assert!(senior_etl <= 1.5 + 1e-15 && (senior_etl - 1.5).abs() < 1e-14);
+
+    // Partial probabilities with buckets = 1, 2, 3 match exact Binomial moments and stay in [0, 1].
+    for buckets in [1usize, 2, 3] {
+        for cond_probs in [[0.5, 0.5, 0.5], [0.8, 0.9, 0.7]] {
+            let (lvls, ms) =
+                hull_white_mean_preserving_bucketing(&losses, &cond_probs, buckets).unwrap();
+            assert!(ms.iter().all(|&p| (0.0..=1.0).contains(&p)));
+            let sum_m: f64 = ms.iter().sum();
+            let mean: f64 = lvls.iter().zip(&ms).map(|(a, p)| a * p).sum();
+            let exact: f64 = losses.iter().zip(&cond_probs).map(|(l, p)| l * p).sum();
+            assert!((sum_m - 1.0).abs() < 1e-14);
+            assert!((mean - exact).abs() < 1e-14);
+            let senior: f64 = lvls
+                .iter()
+                .zip(&ms)
+                .map(|(&a, &p)| p * (a - 1.5).clamp(0.0, 1.5))
+                .sum();
+            assert!((0.0..=1.5 + 1e-14).contains(&senior));
+        }
+    }
+
+    // 2. Laurent-Gregory FFT grid sizing on 125-name and 250-name portfolios even at low grid_power.
+    for n in [125usize, 250usize] {
+        let port_losses: Vec<f64> = (0..n)
+            .map(|i| (0.5 + ((i * 29 + 7) % n) as f64 / n as f64) * 0.6 / n as f64)
+            .collect();
+        let port_probs: Vec<f64> = (0..n)
+            .map(|i| 0.03 + 0.12 * ((i * 17 + 3) % n) as f64 / n as f64)
+            .collect();
+        let exact_el: f64 = port_losses
+            .iter()
+            .zip(&port_probs)
+            .map(|(l, p)| l * p)
+            .sum();
+        let l_max: f64 = port_losses.iter().sum();
+
+        let (fft_lvls, fft_ms) = laurent_gregory_lattice_fft(&port_losses, &port_probs, 4).unwrap();
+        let min_k = (2 * n + 2).next_power_of_two();
+        assert!(fft_lvls.len() >= min_k);
+        let resolving_bins = fft_lvls.len() - 1 - n;
+        assert!(resolving_bins * 2 >= fft_lvls.len());
+        let fft_mass: f64 = fft_ms.iter().sum();
+        let fft_mean: f64 = fft_lvls.iter().zip(&fft_ms).map(|(a, p)| a * p).sum();
+        assert!((fft_mass - 1.0).abs() < 1e-13);
+        assert!((fft_mean - exact_el).abs() < 1e-13);
+
+        let (fft_fine_lvls, fft_fine_ms) =
+            laurent_gregory_lattice_fft(&port_losses, &port_probs, 11).unwrap();
+        let (hw_lvls, hw_ms) =
+            hull_white_mean_preserving_bucketing(&port_losses, &port_probs, 500).unwrap();
+        assert!(hw_ms.iter().all(|&p| (0.0..=1.0).contains(&p)));
+        for (a_frac, d_frac) in [(0.0, 0.1), (0.1, 0.3), (0.3, 1.0)] {
+            let a = a_frac * l_max;
+            let d = d_frac * l_max;
+            let etl_fft_min: f64 = fft_lvls
+                .iter()
+                .zip(&fft_ms)
+                .map(|(&l, &p)| p * (l - a).clamp(0.0, d - a))
+                .sum();
+            let etl_fft_fine: f64 = fft_fine_lvls
+                .iter()
+                .zip(&fft_fine_ms)
+                .map(|(&l, &p)| p * (l - a).clamp(0.0, d - a))
+                .sum();
+            let etl_hw: f64 = hw_lvls
+                .iter()
+                .zip(&hw_ms)
+                .map(|(&l, &p)| p * (l - a).clamp(0.0, d - a))
+                .sum();
+            assert!(
+                (etl_fft_min - etl_hw).abs() < 1.5e-3 * l_max,
+                "n={n} min-grid [{a_frac},{d_frac}] mismatch: fft={etl_fft_min}, hw={etl_hw}"
+            );
+            assert!(
+                (etl_fft_fine - etl_hw).abs() < 1e-4 * l_max,
+                "n={n} fine-grid [{a_frac},{d_frac}] mismatch: fft={etl_fft_fine}, hw={etl_hw}"
+            );
+        }
+    }
+
+    // 3. Dual and TapeVar AD parity vs central finite differences for both engines.
+    let base_losses = [0.11_f64, 0.17, 0.23, 0.19, 0.30];
+    let base_probs = [0.12_f64, 0.25, 0.18, 0.31, 0.09];
+    let att = 0.15_f64;
+    let det = 0.55_f64;
+    let eval_etl = |lvls: &[f64], ms: &[f64]| -> f64 {
+        lvls.iter()
+            .zip(ms)
+            .map(|(&l, &p)| p * (l - att).clamp(0.0, det - att))
+            .sum()
+    };
+
+    // Dual check on p_1 and ell_2
+    let mut l_d: Vec<Dual<2>> = base_losses.iter().copied().map(Dual::from_value).collect();
+    let mut p_d: Vec<Dual<2>> = base_probs.iter().copied().map(Dual::from_value).collect();
+    p_d[1] = Dual::variable(base_probs[1], 0);
+    l_d[2] = Dual::variable(base_losses[2], 1);
+
+    let (hw_l_d, hw_m_d) = hull_white_mean_preserving_bucketing(&l_d, &p_d, 60).unwrap();
+    let hw_etl_d = hw_l_d
+        .iter()
+        .zip(&hw_m_d)
+        .fold(Dual::zero(), |acc, (&l, &p)| {
+            acc + p
+                * (l - Dual::from_value(att))
+                    .max_val(Dual::zero())
+                    .min_val(Dual::from_value(det - att))
+        });
+    let (fft_l_d, fft_m_d) = laurent_gregory_lattice_fft(&l_d, &p_d, 8).unwrap();
+    let fft_etl_d = fft_l_d
+        .iter()
+        .zip(&fft_m_d)
+        .fold(Dual::zero(), |acc, (&l, &p)| {
+            acc + p
+                * (l - Dual::from_value(att))
+                    .max_val(Dual::zero())
+                    .min_val(Dual::from_value(det - att))
+        });
+
+    let eps = 1e-7;
+    let mut p_up = base_probs;
+    let mut p_dn = base_probs;
+    p_up[1] += eps;
+    p_dn[1] -= eps;
+    let hw_dp_fd = {
+        let (lu, mu) = hull_white_mean_preserving_bucketing(&base_losses, &p_up, 60).unwrap();
+        let (ld, md) = hull_white_mean_preserving_bucketing(&base_losses, &p_dn, 60).unwrap();
+        (eval_etl(&lu, &mu) - eval_etl(&ld, &md)) / (2.0 * eps)
+    };
+    let fft_dp_fd = {
+        let (lu, mu) = laurent_gregory_lattice_fft(&base_losses, &p_up, 8).unwrap();
+        let (ld, md) = laurent_gregory_lattice_fft(&base_losses, &p_dn, 8).unwrap();
+        (eval_etl(&lu, &mu) - eval_etl(&ld, &md)) / (2.0 * eps)
+    };
+    let mut l_up = base_losses;
+    let mut l_dn = base_losses;
+    l_up[2] += eps;
+    l_dn[2] -= eps;
+    let hw_dl_fd = {
+        let (lu, mu) = hull_white_mean_preserving_bucketing(&l_up, &base_probs, 60).unwrap();
+        let (ld, md) = hull_white_mean_preserving_bucketing(&l_dn, &base_probs, 60).unwrap();
+        (eval_etl(&lu, &mu) - eval_etl(&ld, &md)) / (2.0 * eps)
+    };
+    let fft_dl_fd = {
+        let (lu, mu) = laurent_gregory_lattice_fft(&l_up, &base_probs, 8).unwrap();
+        let (ld, md) = laurent_gregory_lattice_fft(&l_dn, &base_probs, 8).unwrap();
+        (eval_etl(&lu, &mu) - eval_etl(&ld, &md)) / (2.0 * eps)
+    };
+    assert!((hw_etl_d.d[0] - hw_dp_fd).abs() < 1e-7);
+    assert!((hw_etl_d.d[1] - hw_dl_fd).abs() < 1e-7);
+    assert!((fft_etl_d.d[0] - fft_dp_fd).abs() < 1e-7);
+    assert!((fft_etl_d.d[1] - fft_dl_fd).abs() < 1e-7);
+
+    // TapeVar reverse-mode parity + rollback on invalid inputs.
+    let guard = TapeScope::guard_with_capacity(65_536);
+    let l_tv: Vec<TapeVar> = base_losses
+        .iter()
+        .map(|&x| TapeScope::with_active(|t| t.input(x)))
+        .collect();
+    let p_tv: Vec<TapeVar> = base_probs
+        .iter()
+        .map(|&x| TapeScope::with_active(|t| t.input(x)))
+        .collect();
+    let (hw_l_tv, hw_m_tv) = hull_white_mean_preserving_bucketing(&l_tv, &p_tv, 60).unwrap();
+    let hw_etl_tv = hw_l_tv
+        .iter()
+        .zip(&hw_m_tv)
+        .fold(TapeVar::zero(), |acc, (&l, &p)| {
+            acc + p
+                * (l - TapeVar::from_f64(att))
+                    .max_val(TapeVar::zero())
+                    .min_val(TapeVar::from_f64(det - att))
+        });
+    let g_hw = TapeScope::gradient_from(hw_etl_tv);
+    assert!((g_hw.gradient(p_tv[1]) - hw_etl_d.d[0]).abs() < 1e-12);
+    assert!((g_hw.gradient(l_tv[2]) - hw_etl_d.d[1]).abs() < 1e-12);
+
+    let (fft_l_tv, fft_m_tv) = laurent_gregory_lattice_fft(&l_tv, &p_tv, 8).unwrap();
+    let fft_etl_tv = fft_l_tv
+        .iter()
+        .zip(&fft_m_tv)
+        .fold(TapeVar::zero(), |acc, (&l, &p)| {
+            acc + p
+                * (l - TapeVar::from_f64(att))
+                    .max_val(TapeVar::zero())
+                    .min_val(TapeVar::from_f64(det - att))
+        });
+    let g_fft = TapeScope::gradient_from(fft_etl_tv);
+    assert!((g_fft.gradient(p_tv[1]) - fft_etl_d.d[0]).abs() < 1e-12);
+    assert!((g_fft.gradient(l_tv[2]) - fft_etl_d.d[1]).abs() < 1e-12);
+
+    // Invalid inputs must reject AND roll back the active tape cleanly.
+    let before = TapeScope::with_active(|t| t.len());
+    let neg_l = [l_tv[0], TapeVar::from_f64(-0.1)];
+    let ok_p = [p_tv[0], p_tv[1]];
+    let bad_p_hi = [p_tv[0], TapeVar::from_f64(1.1)];
+    let bad_p_lo = [p_tv[0], TapeVar::from_f64(-0.01)];
+    let nan_l = [l_tv[0], TapeVar::from_f64(f64::NAN)];
+    assert!(hull_white_mean_preserving_bucketing(&neg_l, &ok_p, 8).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(hull_white_mean_preserving_bucketing(&l_tv[..2], &bad_p_hi, 8).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(hull_white_mean_preserving_bucketing(&l_tv[..2], &bad_p_lo, 8).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(hull_white_mean_preserving_bucketing(&nan_l, &ok_p, 8).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(laurent_gregory_lattice_fft(&neg_l, &ok_p, 6).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(laurent_gregory_lattice_fft(&l_tv[..2], &bad_p_hi, 6).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    assert!(laurent_gregory_lattice_fft(&nan_l, &ok_p, 6).is_err());
+    assert_eq!(TapeScope::with_active(|t| t.len()), before);
+    // Non-finite Dual derivative lane is rejected too.
+    let bad_dual_p = [
+        Dual::<1> {
+            val: 0.2,
+            d: [f64::NAN],
+        },
+        Dual::from_value(0.3),
+    ];
+    let ok_dual_l = [Dual::from_value(0.5), Dual::from_value(0.5)];
+    assert!(hull_white_mean_preserving_bucketing(&ok_dual_l, &bad_dual_p, 8).is_err());
+    assert!(laurent_gregory_lattice_fft(&ok_dual_l, &bad_dual_p, 6).is_err());
+    let _ = guard.stop();
+}

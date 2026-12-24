@@ -1167,42 +1167,77 @@ fn prdc_eval_core<T: Real>(s: &PrdcNoteSpec<T>, include_principal: bool) -> Prdc
             - cov_fx_for * decay_moment2(s.a_for * tk) * (tk * tk)
             - cov_dom_for * integrated_b_product(s.a_dom, s.a_for, tk);
         let sig_eff = (var_fx.max_val(T::from_f64(1e-12)) / tk).sqrt();
-        let sqrt_tk = tk.sqrt();
         let prev_surv = surv;
-        if let Some(h_ko) = s.fx_knockout_barrier {
-            let fwd_fx = s.spot_fx * ((s.r_dom - s.r_for) * tk).exp();
-            let st = (sig_eff * sqrt_tk).max_val(T::from_f64(1e-8));
-            let var_t = st * st;
-            let h_eff = h_ko * (st * (tau / tk).sqrt() * 0.5826).exp();
-            let b = (h_eff / s.spot_fx).ln();
-            let mu_t = (fwd_fx / s.spot_fx).ln() - var_t * 0.5;
-            let d1 = (b - mu_t) / st;
-            let d2 = (-b - mu_t) / st;
-            let exp_arg = (mu_t * b * 2.0 / var_t).min_val(T::from_f64(50.0));
-            let p_no_hit = (d1.norm_cdf() - exp_arg.exp() * d2.norm_cdf())
-                .max_val(T::from_f64(1e-8))
-                .min_val(T::one());
-            surv = surv.min_val(p_no_hit);
-        }
-        let c1 = garman_kohlhagen_price(
-            s.spot_fx,
-            k1,
-            sig_eff,
-            T::from_f64(tk),
-            s.r_dom,
-            s.r_for,
-            true,
-        );
-        let c2 = garman_kohlhagen_price(
-            s.spot_fx,
-            k2,
-            sig_eff,
-            T::from_f64(tk),
-            s.r_dom,
-            s.r_for,
-            true,
-        );
-        let step_pv = notional_gf_over_s * tau * (c1 - c2).max_val(T::zero()) * surv;
+        let step_pv = if let Some(h_ko) = s.fx_knockout_barrier {
+            // Exact single-barrier up-and-out call spread capped at H_KO so surviving paths
+            // (S < H_KO) never receive impossible payoffs above the knockout barrier.
+            let dd = (-s.r_dom * tk).exp();
+            let df = (-s.r_for * tk).exp();
+            let t_k = T::from_f64(tk);
+            let flat1 = FlatOut {
+                dd,
+                df,
+                t: t_k,
+                k: k1,
+                h: h_ko,
+                up: true,
+                call: true,
+            };
+            let flat2 = FlatOut {
+                dd,
+                df,
+                t: t_k,
+                k: k2,
+                h: h_ko,
+                up: true,
+                call: true,
+            };
+            let Ok((uoc1, p_no_hit)) = flat1.price_and_survival(s.spot_fx, sig_eff) else {
+                let nan = T::from_f64(f64::NAN);
+                return PrdcValuation {
+                    npv: nan,
+                    survival_probability: nan,
+                    expected_coupon_pv: nan,
+                };
+            };
+            let uoc2 = if flat2.unreachable() {
+                T::zero()
+            } else {
+                match flat2.price_and_survival(s.spot_fx, sig_eff) {
+                    Ok((v, _)) => v,
+                    Err(_) => {
+                        let nan = T::from_f64(f64::NAN);
+                        return PrdcValuation {
+                            npv: nan,
+                            survival_probability: nan,
+                            expected_coupon_pv: nan,
+                        };
+                    }
+                }
+            };
+            surv = surv.min_val(p_no_hit.max_val(T::zero()).min_val(T::one()));
+            notional_gf_over_s * tau * (uoc1 - uoc2).max_val(T::zero())
+        } else {
+            let c1 = garman_kohlhagen_price(
+                s.spot_fx,
+                k1,
+                sig_eff,
+                T::from_f64(tk),
+                s.r_dom,
+                s.r_for,
+                true,
+            );
+            let c2 = garman_kohlhagen_price(
+                s.spot_fx,
+                k2,
+                sig_eff,
+                T::from_f64(tk),
+                s.r_dom,
+                s.r_for,
+                true,
+            );
+            notional_gf_over_s * tau * (c1 - c2).max_val(T::zero())
+        };
         coupon_pv += step_pv;
         if include_principal {
             let ko_prob = prev_surv - surv;

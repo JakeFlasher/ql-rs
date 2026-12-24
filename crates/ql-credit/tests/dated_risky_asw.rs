@@ -1,4 +1,4 @@
-use ql_ad::{Dual, Dual2};
+use ql_ad::{Dual, Dual2, Real};
 use ql_credit::*;
 use ql_curves::{
     Compounding, DiscountCurve, FlatForwardCurve, IndexFixings, InterestRate, RateIndex,
@@ -801,4 +801,47 @@ fn annuity_measure_asw_spread_option_controls_and_zero_vol_intrinsic() {
     )
     .unwrap();
     near(opt_ll.npv, 9_260.400_070_400_388, 1e-8);
+
+    // Non-Act365Fixed discount_clock (Act360) must govern expiry_time rather than hardcoded Act365Fixed.
+    let opt_360 = price_dated_asw_spread_option(
+        &flt_leg,
+        &disc,
+        &DayCounter::Act360,
+        &DatedAswSpreadOption {
+            expiry: refd.add_days(64),
+            notional: 1_000_000.0,
+            fixed_payer: true,
+            market_spread: 0.017,
+            strike_spread: 0.014,
+            spread_volatility: 0.003,
+            remaining_only: true,
+        },
+    )
+    .unwrap();
+    near(opt_360.expiry_time, 64.0 / 360.0, 1e-15);
+
+    // TapeScope rollback on error in price_dated_asw_spread_option.
+    let guard = ql_ad::TapeScope::guard_with_capacity(4_096);
+    let f_tv = ql_ad::TapeScope::with_active(|t| t.input(0.017));
+    let disc_tv = IsdaDiscount::Flat(FlatForwardCurve::new(refd, ql_ad::TapeVar::from_f64(0.045)));
+    let before = ql_ad::TapeScope::with_active(|t| t.len());
+    assert!(
+        price_dated_asw_spread_option(
+            &flt_leg,
+            &disc_tv,
+            &DayCounter::Act365Fixed,
+            &DatedAswSpreadOption {
+                expiry: refd.add_days(2000),
+                notional: 1_000_000.0,
+                fixed_payer: true,
+                market_spread: f_tv,
+                strike_spread: ql_ad::TapeVar::from_f64(0.014),
+                spread_volatility: ql_ad::TapeVar::from_f64(0.003),
+                remaining_only: true,
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(ql_ad::TapeScope::with_active(|t| t.len()), before);
+    let _ = guard.stop();
 }

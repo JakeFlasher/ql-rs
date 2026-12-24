@@ -2466,3 +2466,83 @@ fn dejd_rejects_unrepresentable_meshes_and_invalid_survival() {
         assert!(DejdMarketPoint::from_atm_black_vol(1.0, q, 100.0, &rc, &ds, 0.25).is_err());
     }
 }
+
+fn native_lgm_eq_engine() -> AnalyticCrossAssetLgmEqEngine {
+    let ir = IrLgm1fParametrization::from_hull_white_constant(0.03, 0.0).unwrap();
+    let eq = EqBsComponent::constant(0, 1.0, 0.0, 0.2).unwrap();
+    let model = CrossAssetModel::try_new(
+        vec![ir],
+        vec![],
+        vec![],
+        vec![],
+        vec![eq],
+        vec![],
+        CrossAssetModel::identity_correlation(2),
+    )
+    .unwrap();
+    AnalyticCrossAssetLgmEqEngine::try_native(model, 0).unwrap()
+}
+
+#[test]
+fn short_quadrature_panels_do_not_sample_the_next_volatility() {
+    let knot = 1.0_f64;
+    let ir0 = IrLgm1fParametrization::from_hull_white_constant(0.03, 0.0).unwrap();
+    let ir1 = IrLgm1fParametrization::from_hull_white_constant(0.03, 0.0).unwrap();
+    let fx = FxBsComponent::piecewise(1.0, vec![knot], vec![0.2, 0.4]).unwrap();
+    let eq = EqBsComponent::constant(1, 1.0, 0.0, 0.0).unwrap();
+    let model = CrossAssetModel::try_new(
+        vec![ir0, ir1],
+        vec![fx],
+        vec![],
+        vec![],
+        vec![eq],
+        vec![],
+        CrossAssetModel::identity_correlation(4),
+    )
+    .unwrap();
+    let engine = AnalyticCrossAssetLgmEqEngine::try_new(model, 0, 0).unwrap();
+    let iv = engine
+        .implied_volatility(knot.next_down(), knot, CrossAssetLgmEqPayoffMode::Composite)
+        .unwrap();
+    assert!((iv - 0.2_f64).abs() < 1e-14, "iv={iv}");
+}
+
+#[test]
+fn short_positive_equity_expiry_retains_time_value() {
+    let engine = native_lgm_eq_engine();
+    let curve = FlatForwardCurve::new(Date(0), 0.0);
+    let mode = CrossAssetLgmEqPayoffMode::Native;
+    for dt in [0.0_f64, 1e-16, 1e-12] {
+        let expected = 0.2 * dt.sqrt() / std::f64::consts::TAU.sqrt();
+        let price = engine
+            .price_from_forward(0.0, dt, 1.0, 1.0, 1.0, true)
+            .unwrap();
+        let value = engine.valuation(&[&curve], dt, 1.0, true, mode).unwrap();
+        assert!((price - expected).abs() <= 1e-20);
+        assert_eq!(price, value.price);
+        assert!((value.total_variance - 0.04 * dt).abs() <= 1e-28);
+    }
+}
+
+#[test]
+fn conditional_equity_rejects_nonrepresentable_states() {
+    let engine = native_lgm_eq_engine();
+    let curve = FlatForwardCurve::new(Date(0), 0.0);
+    let mut state = engine.model().initial_state();
+    for log_spot in [-1000.0, 1000.0] {
+        state[engine.model().eq_state_idx(0)] = log_spot;
+        assert!(
+            engine
+                .valuation_conditional(
+                    &[&curve],
+                    0.0,
+                    1.0,
+                    &state,
+                    1.0,
+                    true,
+                    CrossAssetLgmEqPayoffMode::Native
+                )
+                .is_err()
+        );
+    }
+}
