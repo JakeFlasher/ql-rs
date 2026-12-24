@@ -111,6 +111,12 @@ impl DatedZciis {
     pub fn end_observation(&self) -> CpiObservation {
         self.end
     }
+    pub fn fixed_payment(&self) -> Date {
+        self.fixed_payment
+    }
+    pub fn inflation_payment(&self) -> Date {
+        self.inflation_payment
+    }
     pub fn year_fraction(&self) -> f64 {
         self.years
     }
@@ -131,6 +137,29 @@ impl DatedZciis {
         dates: SwapValuationDates,
         fixed_rate: T,
         mut forecast: impl FnMut(Date) -> Result<T, E>,
+    ) -> Result<DatedZciisValue<T>, E> {
+        self.price_with_inflation_ratio(as_of, discount, discount_clock, dates, fixed_rate, || {
+            let start = self
+                .start
+                .level(&self.index, as_of, history, &mut forecast)?;
+            let end = self.end.level(&self.index, as_of, history, forecast)?;
+            Ok((start, end, end / start))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn price_with_inflation_ratio<
+        T: Real,
+        D: YieldTermStructure<T> + ?Sized,
+        E: From<DatedZciisError> + From<DatedCpiError>,
+    >(
+        &self,
+        as_of: Date,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+        fixed_rate: T,
+        eval_inflation: impl FnOnce() -> Result<(T, T, T), E>,
     ) -> Result<DatedZciisValue<T>, E> {
         TapeScope::rollback_on_err(|| {
             if !fixed_rate.all_lanes_finite()
@@ -161,19 +190,24 @@ impl DatedZciis {
             };
             let mut infl_growth_pv = T::zero();
             let mut inflation_df = T::zero();
+            let mut infl_ratio: Option<T> = None;
             if inflation {
-                let start = self
-                    .start
-                    .level(&self.index, as_of, history, &mut forecast)?;
-                let end = self.end.level(&self.index, as_of, history, forecast)?;
+                let (start, end, ratio) = eval_inflation()?;
+                if ![start, end, ratio]
+                    .iter()
+                    .all(|x| x.all_lanes_finite() && x.val() > 0.)
+                {
+                    return Err(DatedZciisError::InvalidValue.into());
+                }
                 let p = df
                     .at(self.inflation_payment)
                     .map_err(DatedZciisError::from)?;
                 inflation_df = p;
-                infl_growth_pv = ((end - start) / start) * p;
+                infl_growth_pv = (ratio - T::one()) * p;
                 v.inflation_leg_npv = infl_growth_pv * (sign * self.notional);
                 v.start_cpi = Some(start);
                 v.end_cpi = Some(end);
+                infl_ratio = Some(ratio);
             }
             if fixed {
                 let p = df.at(self.fixed_payment).map_err(DatedZciisError::from)?;
@@ -191,12 +225,12 @@ impl DatedZciis {
                 }
                 let log_level = if growth.val() > -0.5 {
                     Some(growth.ln_1p())
-                } else if let (Some(start), Some(end)) = (v.start_cpi, v.end_cpi) {
-                    // In severe deflation, 1 + (end-start)/start can round to zero.
+                } else if let Some(ratio) = infl_ratio {
+                    // In severe deflation, 1 + (ratio - 1) can round to zero.
                     if self.fixed_payment == self.inflation_payment {
-                        Some(end.ln() - start.ln())
+                        Some(ratio.ln())
                     } else {
-                        let level = (p - inflation_df + inflation_df * (end / start)) / p;
+                        let level = (p - inflation_df + inflation_df * ratio) / p;
                         (level.val() > 0.).then(|| level.ln())
                     }
                 } else {

@@ -71,32 +71,37 @@ The separate `validate()` methods are opt-in: the evaluation functions do not ca
 
 The workspace also exposes checked numerical and regulatory kernels for
 multivariate MVN/MVT QMC and Padé matrix-exponential jets, Ikonen–Toivanen 2D
-American Heston LCP and 3D HHW ADI/LCP, compiled SoA/AMC-CG scripting (`CondExp`
-and `Exercise` LSMC on `F64x8`), inflation spline/LPI calibration, Fang–Oosterlee
-COS Lévy–OU/jump pricing and continuous-action / Brown–Smith–Sun stochastic
-primal-dual BESS storage SDP, Gatheral–Jusselin–Rosenbaum lifted QRH
-matrix-Riccati SPX/VIX pricing (`qrh_matrix_riccati`), exact CIR non-central
-$\chi^2$ Heston/Bates VIX futures and options (`try_price_heston_bates_vix_exact_chi2`),
-global eSSVI/MOT, 2D G2++ FFT/Bluestein Bermudan convolution and Cheyette–CIR
-COS smiles (`g2_cheyette_fft_and_hybrid`), Davidson–Levin multi-path stochastic
-Hull–White Agency MBS & CMO waterfall OAS/KRD (`mbs_cmo_stochastic`), post-Big-Bang
+American Heston LCP and generic `<T: Real>` 3D Heston–Hull–White HV ADI
+(`hhw_fd` and `Fd3dHestonHullWhiteEngine`), 2D ADI Fokker–Planck FX Heston-SLV
+calibration with 3D `(x, v, A)` FX TARF ADI/PDE and QE-MC companions
+(`fx_slv_tarf_adi`), multi-curve stochastic-volatility RFR Forward Market Model
+(`fmm_rfr_sv`), dated 3-factor Jarrow–Yildirim inflation (`dated_jy3f`),
+compiled SoA/AMC-CG scripting (`CondExp` and `Exercise` LSMC on `F64x8`),
+inflation spline/LPI calibration, Fang–Oosterlee COS Lévy–OU/jump pricing and
+continuous-action / Brown–Smith–Sun stochastic primal-dual BESS storage SDP,
+Gatheral–Jusselin–Rosenbaum lifted QRH matrix-Riccati SPX/VIX pricing
+(`qrh_matrix_riccati`), exact CIR non-central $\chi^2$ Heston/Bates VIX futures
+and options (`try_price_heston_bates_vix_exact_chi2`), global eSSVI/MOT, 2D G2++
+FFT/Bluestein Bermudan convolution and Cheyette–CIR COS smiles
+(`g2_cheyette_fft_and_hybrid`), Davidson–Levin multi-path stochastic Hull–White
+Agency MBS & CMO waterfall OAS/KRD (`mbs_cmo_stochastic`), post-Big-Bang
 fixed-coupon CDS swaptions (`try_price_dated_fixed_coupon_cds_option`),
-`LgmSwaptionVegaParConverter`, 8-lane SIMD `CgXvaEngine` IR/FX vega AAD and
-pathwise conditional regression-DIM, CSDC/C-ROSS solvency, WDRO/EVaR, TT-cross,
-adaptive MLMC, Basel Endgame Pillar-1 ratios/BnB, OPE25 operational-risk SMA,
-LCR/NSFR liquidity ratios, scenario-weighted IFRS 9 ECL, Basel RBC30/LEV40
-capital-buffer conservation bands, Engle DCC-GARCH(1,1) covariance forecasting,
-RMA60 physical/transition climate stress proxies, SCO60 cryptoasset exposure
-treatment, SCO40 G-SIB scoring, LEX large-exposure limits, checked SRP31 IRRBB,
-CRE20 standardised credit-risk weights, CRE22 credit-risk mitigation, and
-voluntary climate-disclosure financed-emissions indicators.
+`LgmSwaptionVegaParConverter`, 8-lane SIMD `CgXvaEngine` IR/FX vega AAD,
+multi-bucket par-swaption vega conversion, `FxOption`/`MtmResetXccy`/`Zciis`/`Cds`
+netting-set exposure, and pathwise conditional regression-DIM, CSDC/C-ROSS
+solvency, WDRO/EVaR, TT-cross, adaptive MLMC, Basel Endgame Pillar-1 ratios/BnB,
+OPE25 operational-risk SMA, LCR/NSFR liquidity ratios, scenario-weighted IFRS 9
+ECL, Basel RBC30/LEV40 capital-buffer conservation bands, Engle DCC-GARCH(1,1)
+covariance forecasting, RMA60 physical/transition climate stress proxies, SCO60
+cryptoasset exposure treatment, SCO40 G-SIB scoring, LEX large-exposure limits,
+checked SRP31 IRRBB, CRE20 standardised credit-risk weights, CRE22 credit-risk
+mitigation, and voluntary climate-disclosure financed-emissions indicators.
 
 Legacy compatibility kernels (`QrhLiftedRiccati` flat-average-variance SPX
-wrapper, `MbsPathOasSpec` single-ramp CMO wrapper, `Fd3dHestonHullWhiteEngine`
-moment proxy, and `try_calibrate_fx_lsv_fokker_planck` closed-form bivariate
-Gaussian leverage wrapper) remain alongside the exact solvers for backward
-compatibility and are explicitly distinguished in
-[the API failure contracts](API_FAILURE_CONTRACTS.md). Public APIs retain
-checked inputs and deterministic `f64` primal anchors; regulatory modules are
-checked domain engines rather than claims of jurisdiction-specific supervisory
-completeness.
+wrapper, `MbsPathOasSpec` single-ramp CMO wrapper, and
+`try_calibrate_fx_lsv_fokker_planck` closed-form bivariate Gaussian leverage
+wrapper) remain alongside the exact solvers for backward compatibility and are
+explicitly distinguished in [the API failure contracts](API_FAILURE_CONTRACTS.md).
+Public APIs retain checked inputs and deterministic `f64` primal anchors;
+regulatory modules are checked domain engines rather than claims of
+jurisdiction-specific supervisory completeness.

@@ -56,6 +56,23 @@ impl MonthlyYoyHistory {
     pub fn index(&self) -> &MonthlyCpiIndex {
         &self.index
     }
+    pub(crate) fn historical_rate(
+        &self,
+        month: Date,
+        as_of: Date,
+    ) -> Result<Option<f64>, DatedYoyError> {
+        let m = cpi_month_start(month)?;
+        let boundary = self.index.availability_month(as_of)?;
+        if m <= boundary {
+            if let Some(r) = lookup_month(&self.rates, m) {
+                return Ok(Some(r));
+            }
+            if m < boundary {
+                return Err(DatedYoyError::MissingFixing(m));
+            }
+        }
+        Ok(None)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum YoyHistory<'a> {

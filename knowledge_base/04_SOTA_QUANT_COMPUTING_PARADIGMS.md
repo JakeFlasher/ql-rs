@@ -36,8 +36,10 @@ $O(1\text{-path})$ (`cg_xva_checkpoint`, with Danskin Bermudan LSMC and
 with respect to multi-currency zero curves, FX spots, hazard pillars, funding
 spreads, and `IrLgm1f`/`FxBs` volatilities (including clean cashflow-adjusted
 P&L increments and `MvaDimMode::ConditionalRegression` pathwise regression-DIM
-via `try_compute_cg_xva_simd_aad_greeks_with_vega_and_dim`, paired with
-`ql_models::LgmSwaptionVegaParConverter` and `CcLgmFxOptionVegaParConverter`);
+via `try_compute_cg_xva_simd_aad_greeks_with_vega_and_dim`, alongside extended
+`CgXvaTradeExt` coverage for `FxOption`, `MtmResetXccy`, `Zciis`, and `Cds`
+(`cg_xva_extensions`) wired with multi-bucket `ql_models::LgmSwaptionVegaParConverter`
+(`CgXvaIrLgmGridSpec`) and `CcLgmFxOptionVegaParConverter`);
 pathwise adjoint accuracy still assumes fixed Monte Carlo draws and locally
 smooth payoffs. Seeds, draw order, tape lifetime and reduction order are part of
 reproducible sensitivity calculations.

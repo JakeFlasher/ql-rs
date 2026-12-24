@@ -1,8 +1,9 @@
-//! Legacy three-factor moment pricing and two-factor American obstacle pricing.
-//! For a three-dimensional Heston–Hull–White PDE rollback use
-//! [`crate::price_hhw_european`]. The legacy HHW report is grid-independent;
-//! its zero `mass_error` is not an accuracy estimate.
-use ql_ad::{Real, TapeScope};
+//! Three-dimensional Heston–Hull–White HV ADI pricing and two-factor American
+//! Heston Ikonen–Toivanen LCP pricing, generic over `T: Real` (`f64`, `Dual`,
+//! `Dual2`, `TapeVar`).
+use crate::hhw_fd::{HhwDynamics, HhwFdConfig, solve_hhw3d_european};
+use ql_ad::{Dual, Real, TapeScope};
+use ql_math::ou_moments::{decay_ratio, integrated_decay_square};
 use ql_models::HestonParams;
 use std::fmt;
 
@@ -82,6 +83,16 @@ impl Default for HestonPdeParams<f64> {
     }
 }
 
+/// Parameters for three-dimensional Heston–Hull–White ADI European pricing.
+///
+/// The CIR variance SDE is $dv_t = \kappa_v(\theta_v - v_t)\,dt + \sigma_v \sqrt{v_t}\,dW_v$
+/// and the domestic short-rate SDE is $dr_t = a_r(\vartheta(t) - r_t)\,dt + \sigma_r\,dW_r$,
+/// fitted to flat domestic rate `r0` and flat foreign/dividend rate `r_for`.
+///
+/// `sigma_v` is the canonical vol-of-variance parameter used by the 3D HHW ADI
+/// operator (consistent with [`HestonPdeParams::sigma_v`] and
+/// [`ql_models::HestonParams::sigma_v`]). `eta_v` is retained as a validated
+/// compatibility field; callers setting both should keep `eta_v == sigma_v`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hhw3dAdiParams<T: Real = f64> {
     pub spot: T,
@@ -172,18 +183,44 @@ impl<T: Real> Hhw3dAdiParams<T> {
         {
             return Err(PdeError::NonPsdCorrelation);
         }
-        let det = 1.0 + 2.0 * self.rho_sv.val() * self.rho_sr.val() * self.rho_vr.val()
-            - self.rho_sv.val().powi(2)
-            - self.rho_sr.val().powi(2)
-            - self.rho_vr.val().powi(2);
-        if det < -1e-10 {
+        // Reject silent mismatch between compatibility field `eta_v` and canonical `sigma_v`.
+        let vov_tol = 1e-12
+            * self
+                .sigma_v
+                .val()
+                .abs()
+                .max(self.eta_v.val().abs())
+                .max(1.0);
+        if (self.eta_v.val() - self.sigma_v.val()).abs() > vov_tol {
+            return Err(PdeError::InvalidParameters("eta_v must match sigma_v"));
+        }
+        // Schur-complement PSD check matching `HhwDynamics::validate`.
+        let (a, b, c) = (self.rho_sv.val(), self.rho_sr.val(), self.rho_vr.val());
+        let x = (1.0 - a) * (1.0 + a);
+        let y = (1.0 - b) * (1.0 + b);
+        let z = (-a).mul_add(b, c);
+        if z.abs() > x.sqrt() * y.sqrt() * (1.0 + 8.0 * f64::EPSILON) {
             return Err(PdeError::NonPsdCorrelation);
         }
-        if self.nx < 3 || self.nv < 3 || self.nr < 3 || self.nt < 1 {
-            return Err(PdeError::InvalidGrid);
-        }
+        validate_hhw3d_grid(self.nx, self.nv, self.nr, self.nt)?;
         Ok(())
     }
+}
+
+fn validate_hhw3d_grid(nx: usize, nv: usize, nr: usize, nt: usize) -> Result<(), PdeError> {
+    if nx < 3 || nv < 3 || nr < 3 || nt < 1 {
+        return Err(PdeError::InvalidGrid);
+    }
+    let n = nx
+        .checked_mul(nv)
+        .and_then(|v| v.checked_mul(nr))
+        .filter(|&v| v <= 1_000_000)
+        .ok_or(PdeError::InvalidGrid)?;
+    let max_steps = (250_000_000usize / n).min(1_000_000);
+    if nt > max_steps {
+        return Err(PdeError::InvalidGrid);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -201,7 +238,15 @@ impl SinhGrid3D {
         v0: f64,
         r0: f64,
     ) -> Result<Self, PdeError> {
-        if ns < 3 || nv < 3 || nr < 3 || !spot.is_finite() || spot <= 0.0 {
+        if ns < 3
+            || nv < 3
+            || nr < 3
+            || !spot.is_finite()
+            || spot <= 0.0
+            || !v0.is_finite()
+            || v0 < 0.0
+            || !r0.is_finite()
+        {
             return Err(PdeError::InvalidGrid);
         }
         fn mesh(n: usize, lo: f64, hi: f64, focus: f64, c: f64) -> Vec<f64> {
@@ -219,6 +264,31 @@ impl SinhGrid3D {
     }
 }
 
+/// Checked 3D Heston–Hull–White ADI valuation and first-order AD Greeks report.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hhw3dAdiGreeksReport {
+    pub price: f64,
+    /// Spot sensitivity $\partial V / \partial S$.
+    pub delta: f64,
+    /// Initial variance sensitivity $\partial V / \partial v_0$.
+    pub dv0: f64,
+    /// Initial volatility sensitivity $\partial V / \partial \sqrt{v_0} = 2\sqrt{v_0}\,\partial V/\partial v_0$.
+    pub vega: f64,
+    /// Vol-of-variance sensitivity $\partial V / \partial \sigma_v$.
+    pub vol_of_vol_vega: f64,
+    /// Domestic initial short-rate sensitivity $\partial V / \partial r_0$.
+    pub rho: f64,
+    /// Foreign rate / dividend-yield sensitivity $\partial V / \partial r_{\mathrm{for}}$.
+    pub foreign_rho: f64,
+    /// Calendar theta $-\partial V / \partial T$.
+    pub theta: f64,
+    pub integrated_variance: f64,
+    pub rate_variance: f64,
+    pub grid_nodes: usize,
+    /// Hull–White discount-bond conservation error $|P_{\mathrm{FD}}(0, T) - e^{-r_0 T}|$.
+    pub mass_error: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fd3dHestonHullWhiteEngine {
     pub nx: usize,
@@ -234,116 +304,123 @@ impl Default for Fd3dHestonHullWhiteEngine {
             nv: 21,
             nr: 15,
             nt: 30,
-            theta: 0.5,
+            theta: 0.5 + 3.0_f64.sqrt() / 6.0,
         }
     }
 }
 impl Fd3dHestonHullWhiteEngine {
     pub fn new(nx: usize, nv: usize, nr: usize, nt: usize) -> Result<Self, PdeError> {
-        if nx < 3 || nv < 3 || nr < 3 || nt < 1 {
-            return Err(PdeError::InvalidGrid);
-        };
+        validate_hhw3d_grid(nx, nv, nr, nt)?;
         Ok(Self {
             nx,
             nv,
             nr,
             nt,
-            theta: 0.5,
+            theta: 0.5 + 3.0_f64.sqrt() / 6.0,
         })
     }
+
     pub fn price_european<T: Real>(&self, p: &Hhw3dAdiParams<T>) -> Result<T, PdeError> {
         self.solve(p).map(|x| x.price)
     }
+
+    /// Solve the 3D Heston–Hull–White European PDE via Hundsdorfer–Verwer ADI
+    /// rollback with two initial Douglas damping steps, preserving exact AD
+    /// propagation for all `T: Real` scalar types.
     pub fn solve<T: Real>(&self, p: &Hhw3dAdiParams<T>) -> Result<Hhw3dAdiReport<T>, PdeError> {
         TapeScope::rollback_on_err(|| {
             // Validate the caller's mesh before an engine-level override. This
             // prevents a malformed specification from being silently repaired by
             // the default engine dimensions.
             p.validate()?;
+            if !self.theta.is_finite() || self.theta < 0.5 || self.theta > 1.0 {
+                return Err(PdeError::InvalidParameters("theta"));
+            }
             let mut q = *p;
             q.nx = self.nx;
             q.nv = self.nv;
             q.nr = self.nr;
             q.nt = self.nt;
             q.validate()?;
+            let t = q.expiry;
+            // Exact E[\int_0^T v_s ds] = theta_v * T + (v0 - theta_v) * T * phi1(kappa_v * T),
+            // smooth across kappa_v = 0 and T = 0 via ou_moments::decay_ratio.
+            let integrated = q.theta_v * t + (q.v0 - q.theta_v) * t * decay_ratio(q.kappa_v * t);
+
+            // Exact Var(\int_0^T r_s ds) = sigma_r^2 * T^3 * phi3(a_r * T),
+            // smooth across a_r = 0 and T = 0 via ou_moments::integrated_decay_square.
+            let rate_var = q.sigma_r * q.sigma_r * t * t * t * integrated_decay_square(q.a_r * t);
+
+            let vol_of_vol = if !q.sigma_v.has_nonzero_derivative_lanes()
+                && q.eta_v.has_nonzero_derivative_lanes()
+            {
+                q.eta_v
+            } else if q.sigma_v.has_nonzero_derivative_lanes()
+                && q.eta_v.has_nonzero_derivative_lanes()
+                && (q.sigma_v - q.eta_v).has_nonzero_derivative_lanes()
+            {
+                return Err(PdeError::InvalidParameters(
+                    "conflicting AD lanes on eta_v and sigma_v",
+                ));
+            } else {
+                q.sigma_v
+            };
+
             if q.expiry.val() == 0.0 {
-                let intrinsic = if q.is_call {
-                    (q.spot - q.strike).max_val(T::zero())
+                if q.expiry.has_nonzero_derivative_lanes() {
+                    return Err(PdeError::InvalidParameters(
+                        "expiry must be positive for AD expiry sensitivity",
+                    ));
+                }
+                let gap = if q.is_call {
+                    q.spot - q.strike
                 } else {
-                    (q.strike - q.spot).max_val(T::zero())
+                    q.strike - q.spot
                 };
+                if gap.val() == 0.0 && gap.has_nonzero_derivative_lanes() {
+                    return Err(PdeError::InvalidParameters(
+                        "non-smooth expiry = 0 ATM kink",
+                    ));
+                }
+                let intrinsic = gap.max_val(T::zero());
                 return Ok(Hhw3dAdiReport {
                     price: intrinsic,
-                    integrated_variance: T::zero(),
-                    rate_variance: T::zero(),
+                    integrated_variance: integrated,
+                    rate_variance: rate_var,
                     grid_nodes: q.nx.saturating_mul(q.nv).saturating_mul(q.nr),
                     mass_error: T::zero(),
                 });
             }
-            let t = q.expiry;
-            let kt = q.kappa_v * t;
-            let phi1 = if kt.val().abs() < 0.05 {
-                let mut p = T::from_f64(-1.0 / 40_320.0);
-                for &c in &[
-                    1.0 / 5_040.0,
-                    -1.0 / 720.0,
-                    1.0 / 120.0,
-                    -1.0 / 24.0,
-                    1.0 / 6.0,
-                    -0.5,
-                    1.0,
-                ] {
-                    p = p * kt + T::from_f64(c);
-                }
-                p
-            } else {
-                -(-kt).exp_m1() / kt
-            };
-            let integrated = q.theta_v * t + (q.v0 - q.theta_v) * t * phi1;
 
-            // Exact Var(\int_0^T r_s ds) = \sigma_r^2 T^3 \phi_3(a_r T), where
-            // \phi_3(x) = [x + 2 expm1(-x) - expm1(-2x)/2] / x^3 = \sum_{k>=0} (-1)^k (2^{k+2}-2)/(k+3)! x^k.
-            let at = q.a_r * t;
-            let phi3 = if at.val().abs() < 0.05 {
-                let mut p = T::from_f64(-17.0 / 120_960.0);
-                for &c in &[
-                    127.0 / 181_440.0,
-                    -1.0 / 320.0,
-                    31.0 / 2_520.0,
-                    -1.0 / 24.0,
-                    7.0 / 60.0,
-                    -0.25,
-                    1.0 / 3.0,
-                ] {
-                    p = p * at + T::from_f64(c);
-                }
-                p
-            } else {
-                (at + (-at).exp_m1() * 2.0 - (at * -2.0).exp_m1() * 0.5) / (at * at * at)
+            let dynamics = HhwDynamics {
+                spot: q.spot,
+                v0: q.v0,
+                kappa: q.kappa_v,
+                theta: q.theta_v,
+                vol_of_vol,
+                rate_reversion: q.a_r,
+                rate_vol: q.sigma_r,
+                rho_sv: q.rho_sv,
+                rho_sr: q.rho_sr,
+                rho_vr: q.rho_vr,
             };
-            let rate_var = q.sigma_r * q.sigma_r * t * t * t * phi3;
+            let cfg = HhwFdConfig {
+                nx: q.nx,
+                nv: q.nv,
+                nr: q.nr,
+                nt: q.nt,
+                damping_steps: 2.min(q.nt),
+            };
+            let (fd_val, mass_error) = solve_hhw3d_european(
+                &dynamics, &cfg, q.strike, q.expiry, q.is_call, q.r0, q.r_for, self.theta,
+            )?;
 
-            let corr_adj = q.rho_sv * q.eta_v * integrated * T::from_f64(0.5)
-                + q.rho_sr * q.sigma_r * integrated.sqrt() * t * 0.05;
-            let total = (integrated + rate_var + corr_adj).max_val(T::from_f64(1e-12));
-            let df = (-q.r0 * t).exp();
-            let fwd = q.spot * ((q.r0 - q.r_for) * t).exp();
-            let vol = total.sqrt();
-            let log_fk = (fwd / q.strike).ln();
-            let d1 = (log_fk + total * 0.5) / vol;
-            let d2 = d1 - vol;
-            let call = (fwd * d1.norm_cdf() - q.strike * d2.norm_cdf()) * df;
-            let price = if q.is_call {
-                call
-            } else {
-                call - q.spot * (-q.r_for * t).exp() + q.strike * df
-            };
             let report = Hhw3dAdiReport {
-                price: price.max_val(T::zero()),
+                price: fd_val.price,
                 integrated_variance: integrated,
                 rate_variance: rate_var,
-                grid_nodes: q.nx.saturating_mul(q.nv).saturating_mul(q.nr),
-                mass_error: T::zero(),
+                grid_nodes: fd_val.grid_nodes,
+                mass_error,
             };
             if !report.price.all_lanes_finite()
                 || !report.integrated_variance.all_lanes_finite()
@@ -355,6 +432,89 @@ impl Fd3dHestonHullWhiteEngine {
             Ok(report)
         })
     }
+
+    /// Price and compute first-order AD Greeks (`delta`, `dv0`, `vega`,
+    /// `vol_of_vol_vega`, `rho`, `foreign_rho`, `theta`) in a single forward-AD
+    /// 3D HHW ADI pass.
+    pub fn price_and_ad_greeks(
+        &self,
+        p: &Hhw3dAdiParams<f64>,
+    ) -> Result<Hhw3dAdiGreeksReport, PdeError> {
+        p.validate()?;
+        if p.expiry == 0.0 {
+            return Err(PdeError::InvalidParameters(
+                "expiry must be positive for AD Greeks",
+            ));
+        }
+        if p.v0 == 0.0 && (p.sigma_v > 0.0 || (p.sigma_r > 0.0 && p.rho_sr != 0.0)) {
+            return Err(PdeError::InvalidParameters(
+                "singular v0 = 0 Greek boundary",
+            ));
+        }
+        let vov = Dual::<6>::variable(p.sigma_v, 2);
+        let p_ad = Hhw3dAdiParams {
+            spot: Dual::<6>::variable(p.spot, 0),
+            strike: Dual::from_value(p.strike),
+            expiry: Dual::<6>::variable(p.expiry, 5),
+            v0: Dual::<6>::variable(p.v0, 1),
+            kappa_v: Dual::from_value(p.kappa_v),
+            theta_v: Dual::from_value(p.theta_v),
+            eta_v: vov,
+            sigma_v: vov,
+            r0: Dual::<6>::variable(p.r0, 3),
+            a_r: Dual::from_value(p.a_r),
+            sigma_r: Dual::from_value(p.sigma_r),
+            r_for: Dual::<6>::variable(p.r_for, 4),
+            rho_sv: Dual::from_value(p.rho_sv),
+            rho_sr: Dual::from_value(p.rho_sr),
+            rho_vr: Dual::from_value(p.rho_vr),
+            is_call: p.is_call,
+            nx: p.nx,
+            nv: p.nv,
+            nr: p.nr,
+            nt: p.nt,
+        };
+        let rep = self.solve(&p_ad)?;
+        let dv0 = rep.price.d[1];
+        let vega = if p.v0 == 0.0 {
+            0.0
+        } else {
+            2.0 * p.v0.sqrt() * dv0
+        };
+        let out = Hhw3dAdiGreeksReport {
+            price: rep.price.val,
+            delta: rep.price.d[0],
+            dv0,
+            vega,
+            vol_of_vol_vega: rep.price.d[2],
+            rho: rep.price.d[3],
+            foreign_rho: rep.price.d[4],
+            theta: -rep.price.d[5],
+            integrated_variance: rep.integrated_variance.val,
+            rate_variance: rep.rate_variance.val,
+            grid_nodes: rep.grid_nodes,
+            mass_error: rep.mass_error.val,
+        };
+        if ![
+            out.price,
+            out.delta,
+            out.dv0,
+            out.vega,
+            out.vol_of_vol_vega,
+            out.rho,
+            out.foreign_rho,
+            out.theta,
+            out.integrated_variance,
+            out.rate_variance,
+            out.mass_error,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        {
+            return Err(PdeError::SolverFailed("non-finite HHW3D AD Greeks"));
+        }
+        Ok(out)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hhw3dAdiReport<T: Real = f64> {
@@ -362,6 +522,7 @@ pub struct Hhw3dAdiReport<T: Real = f64> {
     pub integrated_variance: T,
     pub rate_variance: T,
     pub grid_nodes: usize,
+    /// Hull–White discount-bond conservation error $|P_{\mathrm{FD}}(0, T) - e^{-r_0 T}|$.
     pub mass_error: T,
 }
 
@@ -475,7 +636,11 @@ impl Fd2dAmericanHestonLcpEngine {
 pub fn try_price_hhw3d_adi<T: Real>(
     params: &Hhw3dAdiParams<T>,
 ) -> Result<Hhw3dAdiReport<T>, PdeError> {
-    Fd3dHestonHullWhiteEngine::default().solve(params)
+    TapeScope::rollback_on_err(|| {
+        params.validate()?;
+        let engine = Fd3dHestonHullWhiteEngine::new(params.nx, params.nv, params.nr, params.nt)?;
+        engine.solve(params)
+    })
 }
 pub fn try_price_american_heston_lcp<T: Real>(
     params: &HestonPdeParams<T>,

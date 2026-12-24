@@ -3,19 +3,24 @@
 //! Par-Quote Pullback.
 
 use crate::cam_amc_cube::{BermudanSettlement, CamAmcCubeError, nearest_time_index};
+use crate::cg_xva_extensions::{
+    CgXvaExtendedCheckpointedReport, CgXvaMarketExtensions, CgXvaParSwaptionVegaReport,
+    CgXvaSwaptionVegaParCurrencySpec, TradeEvalPrecomp, VolParamLayout, build_curves_and_cam_ext,
+    build_curves_and_cam_ext_with_flat_vols, build_tv_extensions, compute_prefix_vol_jacobians_ext,
+    extract_extended_gradient_bundle_from_adjoints, register_extended_tape_inputs,
+    try_convert_ir_par_swaption_vegas_ext, try_convert_legacy_ir_par_swaption_vegas,
+};
 use crate::cg_xva_sensi::{
     CgSimulationGrid, CgXvaConfig, CgXvaGradientBundle, CgXvaMarketInputs, CgXvaTradeSpec,
-    CgXvaValuation, FittedBermudanPolicy, MvaDimMode, Q_99, build_curves_and_cam,
-    build_curves_and_cam_with_vols, build_tv_market, eval_trade_at,
-    eval_trade_cashflows_in_interval, eval_vanilla_swap_at,
-    eval_vanilla_swap_cashflows_in_interval, extract_gradient_bundle_from_adjoints,
-    fit_conditional_dim_regression_f64, fit_single_bermudan_policy, register_tape_inputs,
-    safe_pos_sqrt, time_in_interval, time_tol, validate_cg_inputs,
+    CgXvaValuation, FittedBermudanPolicy, MvaDimMode, Q_99, build_tv_market, eval_trade_at_ext,
+    eval_trade_cashflows_in_interval_ext, eval_vanilla_swap_at,
+    eval_vanilla_swap_cashflows_in_interval, fit_conditional_dim_regression_f64,
+    fit_single_bermudan_policy, safe_pos_sqrt, time_in_interval, time_tol, validate_cg_inputs_ext,
 };
 use crate::cube::path_buffer;
-use ql_ad::{ArenaTape, CONST_IDX, Dual, IftSystemSensitivity, Real, TapeScope, TapeVar};
+use ql_ad::{ArenaTape, CONST_IDX, IftSystemSensitivity, Real, TapeScope, TapeVar};
 use ql_curves::{YieldTermStructure, ZeroCurve};
-use ql_models::{CrossAssetModel, CrossAssetStepPropagator, FxBsComponent, IrLgm1fParametrization};
+use ql_models::{CrossAssetModel, CrossAssetStepPropagator};
 
 // ---------------------------------------------------------------------------
 // IftSystemSensitivity Par-Quote Pullback
@@ -225,6 +230,19 @@ pub(crate) fn try_pullback_report_gradients_to_par_quotes(
     })
 }
 
+/// Looks up any state coordinate `state_idx` at time `ts` in a flattened simulation state
+/// slice strided by `step_stride` per simulation time step.
+#[inline]
+pub(crate) fn lookup_state_at_time<S: Copy>(
+    sim_grid: &[f64],
+    states: &[S],
+    step_stride: usize,
+    state_idx: usize,
+    ts: f64,
+) -> Option<S> {
+    nearest_time_index(sim_grid, ts).map(|rk| states[rk * step_stride + state_idx])
+}
+
 /// Looks up the IR factor state for currency `ccy` at reset time `ts` in a flattened
 /// simulation state slice strided by `step_stride` per simulation time step.
 #[inline]
@@ -236,7 +254,7 @@ pub(crate) fn lookup_ir_reset_state<S: Copy, M: Real>(
     ccy: usize,
     ts: f64,
 ) -> Option<S> {
-    nearest_time_index(sim_grid, ts).map(|rk| states[rk * step_stride + cam.ir_state_idx(ccy)])
+    lookup_state_at_time(sim_grid, states, step_stride, cam.ir_state_idx(ccy), ts)
 }
 
 // ---------------------------------------------------------------------------
@@ -274,111 +292,36 @@ impl CgXvaCheckpointedSensitivityReport {
             pullback,
         )
     }
+
+    /// Converts legacy 1-pillar constant Hull-White IR vegas into market par swaption vegas via
+    /// [`ql_models::LgmSwaptionVegaParConverter`]. Rejects `pillars.len() != 1` with
+    /// [`CamAmcCubeError::InvalidConfiguration`].
+    pub fn try_convert_ir_par_swaption_vegas(
+        &self,
+        market: &CgXvaMarketInputs<f64>,
+        specs: &[CgXvaSwaptionVegaParCurrencySpec],
+    ) -> Result<CgXvaParSwaptionVegaReport, CamAmcCubeError> {
+        try_convert_legacy_ir_par_swaption_vegas(
+            market,
+            &self.cva_gradients,
+            &self.total_xva_gradients,
+            &self.t0_mtm_gradients,
+            specs,
+        )
+    }
 }
 
 /// Exact prefix Jacobians of [`CrossAssetStepPropagator`] step drifts and Cholesky
-/// diffusion factors with respect to `[ir_vols[0..C], fx_vols[0..C-1]]`, computed once
+/// diffusion factors with respect to all active model volatility parameters, computed once
 /// per sensitivity sweep via `Dual<1>` so both scalar checkpointed and 8-lane SIMD AAD
 /// prefix tapes remain compact and independent of quadrature node count.
 pub(crate) struct PropagatorVolJacobians {
-    /// `n_vol = 2 * n_ccy - 1` (`[ir_vols.., fx_vols..]`).
+    /// Total active volatility parameter count across IR (LGM alphas or HW sigmas), FX, Inf, Cr.
     pub(crate) n_vol: usize,
     /// `[step][vol_idx * state_dim + row]`: $\partial m_{k, r} / \partial \sigma_v$.
     pub(crate) d_drift: Vec<Vec<f64>>,
     /// `[step][vol_idx * (state_dim * state_dim) + row * state_dim + col]`: $\partial L_{k, r, c} / \partial \sigma_v$.
     pub(crate) d_l: Vec<Vec<f64>>,
-}
-
-pub(crate) fn compute_propagator_vol_jacobians(
-    market: &CgXvaMarketInputs<f64>,
-    sim_grid: &[f64],
-) -> Result<PropagatorVolJacobians, CamAmcCubeError> {
-    let n_ccy = market.zero_curves.len();
-    let n_fx = n_ccy - 1;
-    let n_vol = n_ccy + n_fx;
-    let n_steps = sim_grid.len().saturating_sub(1);
-    let state_dim = n_vol;
-    if n_steps == 0 {
-        return Ok(PropagatorVolJacobians {
-            n_vol,
-            d_drift: Vec::new(),
-            d_l: Vec::new(),
-        });
-    }
-
-    let curves_d: Vec<ZeroCurve<Dual<1>>> = market
-        .zero_curves
-        .iter()
-        .map(|spec| {
-            ZeroCurve::try_new(
-                market.reference_date,
-                spec.pillar_times.clone(),
-                spec.zero_rates
-                    .iter()
-                    .map(|&r| Dual::<1>::from_value(r))
-                    .collect(),
-            )
-            .map_err(|e| {
-                CamAmcCubeError::InvalidConfiguration(format!("zero curve {}: {e}", spec.ccy))
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    let refs_d: Vec<&dyn YieldTermStructure<Dual<1>>> = curves_d
-        .iter()
-        .map(|c| c as &dyn YieldTermStructure<Dual<1>>)
-        .collect();
-    let corr_d: Vec<Vec<Dual<1>>> = market
-        .correlation
-        .iter()
-        .map(|row| row.iter().map(|&v| Dual::<1>::from_value(v)).collect())
-        .collect();
-
-    let mut d_drift = vec![vec![0.0; n_vol * state_dim]; n_steps];
-    let mut d_l = vec![vec![0.0; n_vol * state_dim * state_dim]; n_steps];
-
-    for v in 0..n_vol {
-        let mut ir_comps = Vec::with_capacity(n_ccy);
-        for c in 0..n_ccy {
-            let vol = if v == c {
-                Dual::<1>::variable(market.ir_vols[c], 0)
-            } else {
-                Dual::<1>::from_value(market.ir_vols[c])
-            };
-            ir_comps.push(IrLgm1fParametrization::from_hull_white_constant(
-                Dual::<1>::from_value(market.ir_reversions[c]),
-                vol,
-            )?);
-        }
-        let mut fx_comps = Vec::with_capacity(n_fx);
-        for f in 0..n_fx {
-            let vol = if v == n_ccy + f {
-                Dual::<1>::variable(market.fx_vols[f], 0)
-            } else {
-                Dual::<1>::from_value(market.fx_vols[f])
-            };
-            fx_comps.push(FxBsComponent::constant(
-                Dual::<1>::from_value(market.fx_spots[f]),
-                vol,
-            )?);
-        }
-        let cam_d = CrossAssetModel::try_ir_fx(ir_comps, fx_comps, corr_d.clone())?;
-        let prop_d = CrossAssetStepPropagator::new(&cam_d, &refs_d, sim_grid)?;
-        for (k, step) in prop_d.steps().iter().enumerate() {
-            for r in 0..state_dim {
-                d_drift[k][v * state_dim + r] = step.drift[r].d[0];
-                for c in 0..step.active_rank {
-                    let idx = r * state_dim + c;
-                    d_l[k][v * state_dim * state_dim + idx] = step.diffusion_sqrt[idx].d[0];
-                }
-            }
-        }
-    }
-
-    Ok(PropagatorVolJacobians {
-        n_vol,
-        d_drift,
-        d_l,
-    })
 }
 
 struct PrefixLinearizedStepTv {
@@ -627,6 +570,7 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks(
 pub(crate) struct CgXvaPass1State {
     pub(crate) curves_f64: Vec<ZeroCurve<f64>>,
     pub(crate) cam_f64: CrossAssetModel<f64>,
+    pub(crate) layout: VolParamLayout,
     pub(crate) grid: CgSimulationGrid<f64>,
     pub(crate) berm_policies: Vec<FittedBermudanPolicy>,
     pub(crate) valuation: CgXvaValuation<f64>,
@@ -649,23 +593,32 @@ pub(crate) struct CgXvaPass1State {
     pub(crate) omega_t0: Vec<Vec<f64>>,
 }
 
-/// Runs Pass 1 in pure `f64`: validates inputs, simulates CAM paths, fits Bermudan LSMC
-/// Danskin policies, computes XVA metrics, and assembles exact scalar cotangents (including
-/// the exact MVA mean-variance pullback `mean_mva_g`).
-pub(crate) fn run_cg_xva_pass1(
+/// Runs Pass 1 in pure `f64` with optional [`CgXvaMarketExtensions`]: validates inputs,
+/// simulates CAM paths, fits Bermudan LSMC Danskin policies, computes XVA metrics, and
+/// assembles exact scalar cotangents (including the exact MVA mean-variance pullback `mean_mva_g`).
+pub(crate) fn run_cg_xva_pass1_ext(
     config: &CgXvaConfig,
     market: &CgXvaMarketInputs<f64>,
+    extensions: &CgXvaMarketExtensions<f64>,
     trades: &[CgXvaTradeSpec],
     exposure_times: &[f64],
     pullback: Option<CgXvaParPullback<'_>>,
 ) -> Result<CgXvaPass1State, CamAmcCubeError> {
-    validate_cg_inputs(config, market, trades, exposure_times)?;
+    validate_cg_inputs_ext(config, market, extensions, trades, exposure_times)?;
     if let Some(pb) = pullback {
         validate_pullback(market, pb)?;
     }
 
     // Pass 1 (pure f64): simulate paths, fit Bermudan LSMC, compute XVA & adjoint weights.
-    let (curves_f64, cam_f64) = build_curves_and_cam(market)?;
+    let layout = VolParamLayout::build(market, extensions);
+    let (curves_f64, inf_curves_f64, cam_f64) = build_curves_and_cam_ext(market, extensions)?;
+    let precomp_f64 = TradeEvalPrecomp::build(
+        &cam_f64,
+        &inf_curves_f64,
+        extensions,
+        trades,
+        exposure_times,
+    )?;
     let grid = CgSimulationGrid::new(config, trades, exposure_times, &cam_f64, &curves_f64)?;
     let sim_grid = &grid.times;
     let exp_to_sim = &grid.exp_to_sim;
@@ -689,8 +642,17 @@ pub(crate) fn run_cg_xva_pass1(
         Vec::new()
     };
     let mut t0_mtm = 0.0_f64;
-    for tr in trades {
-        t0_mtm += eval_trade_at(&cam_f64, &curves_f64, tr, 0.0, &x0_f64, |_, _| Some(0.0));
+    for (ti, tr) in trades.iter().enumerate() {
+        t0_mtm += eval_trade_at_ext(
+            &cam_f64,
+            &curves_f64,
+            tr,
+            &precomp_f64.entries[ti],
+            0,
+            0.0,
+            &x0_f64,
+            |idx, _| Some(x0_f64[idx]),
+        );
     }
 
     let mut berm_policies = Vec::new();
@@ -728,24 +690,32 @@ pub(crate) fn run_cg_xva_pass1(
                     let dst_off = (m * n_paths + p) * state_dim;
                     exp_states[dst_off..dst_off + state_dim].copy_from_slice(st);
                 }
-                let reset_state = |ccy, ts| {
-                    lookup_ir_reset_state(
+                let state_at = |idx, ts| {
+                    lookup_state_at_time(
                         sim_grid,
                         &states_f64[p * state_dim..],
                         n_paths * state_dim,
-                        &cam_f64,
-                        ccy,
+                        idx,
                         ts,
                     )
                 };
-                for tr in trades {
-                    v_all[m * n_paths + p] +=
-                        eval_trade_at(&cam_f64, &curves_f64, tr, t_m, st, reset_state);
+                for (ti, tr) in trades.iter().enumerate() {
+                    v_all[m * n_paths + p] += eval_trade_at_ext(
+                        &cam_f64,
+                        &curves_f64,
+                        tr,
+                        &precomp_f64.entries[ti],
+                        m + 1,
+                        t_m,
+                        st,
+                        state_at,
+                    );
                     if dt > 0.0 {
-                        cf_all[m * n_paths + p] += eval_trade_cashflows_in_interval(
+                        cf_all[m * n_paths + p] += eval_trade_cashflows_in_interval_ext(
                             &cam_f64,
                             &curves_f64,
                             tr,
+                            &precomp_f64.entries[ti],
                             prev_t_loop,
                             t_m,
                             sim_grid,
@@ -816,8 +786,7 @@ pub(crate) fn run_cg_xva_pass1(
                     std::mem::swap(&mut curr, &mut next);
                 }
             }
-            let reset_state =
-                |ccy, ts| lookup_ir_reset_state(sim_grid, &states_p, state_dim, &cam_f64, ccy, ts);
+            let state_at = |idx, ts| lookup_state_at_time(sim_grid, &states_p, state_dim, idx, ts);
             let mut prev_t_loop = 0.0_f64;
             for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(exp_to_sim).enumerate() {
                 let dt = t_m - prev_t_loop;
@@ -830,13 +799,23 @@ pub(crate) fn run_cg_xva_pass1(
                 }
                 let mut v = 0.0;
                 let mut cf = 0.0;
-                for tr in trades {
-                    v += eval_trade_at(&cam_f64, &curves_f64, tr, t_m, st, reset_state);
+                for (ti, tr) in trades.iter().enumerate() {
+                    v += eval_trade_at_ext(
+                        &cam_f64,
+                        &curves_f64,
+                        tr,
+                        &precomp_f64.entries[ti],
+                        m + 1,
+                        t_m,
+                        st,
+                        state_at,
+                    );
                     if dt > 0.0 {
-                        cf += eval_trade_cashflows_in_interval(
+                        cf += eval_trade_cashflows_in_interval_ext(
                             &cam_f64,
                             &curves_f64,
                             tr,
+                            &precomp_f64.entries[ti],
                             prev_t_loop,
                             t_m,
                             sim_grid,
@@ -1164,6 +1143,7 @@ pub(crate) fn run_cg_xva_pass1(
     Ok(CgXvaPass1State {
         curves_f64,
         cam_f64,
+        layout,
         grid,
         berm_policies,
         valuation: CgXvaValuation {
@@ -1211,14 +1191,54 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_ift(
     exposure_times: &[f64],
     pullback: Option<CgXvaParPullback<'_>>,
 ) -> Result<CgXvaCheckpointedSensitivityReport, CamAmcCubeError> {
+    let ext_report = try_compute_cg_xva_checkpointed_aad_greeks_with_extensions(
+        config,
+        market,
+        &CgXvaMarketExtensions::default(),
+        trades,
+        exposure_times,
+        pullback,
+    )?;
+    Ok(CgXvaCheckpointedSensitivityReport {
+        valuation: ext_report.valuation,
+        cva_gradients: ext_report.cva_gradients.base,
+        total_xva_gradients: ext_report.total_xva_gradients.base,
+        t0_mtm_gradients: ext_report.t0_mtm_gradients.base,
+        par_quote_sensitivities: ext_report.par_quote_sensitivities,
+        prefix_tape_nodes: ext_report.prefix_tape_nodes,
+        peak_tape_nodes: ext_report.peak_tape_nodes,
+    })
+}
+
+/// Computes two-pass prefix-marked $O(1\text{-path})$ checkpointed CG-XVA sensitivities with
+/// optional [`CgXvaMarketExtensions`], [`ql_ad::IftSystemSensitivity`] par-quote pullback,
+/// and [`ql_models::LgmSwaptionVegaParConverter`] par swaption vegas.
+pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_extensions(
+    config: &CgXvaConfig,
+    market: &CgXvaMarketInputs<f64>,
+    extensions: &CgXvaMarketExtensions<f64>,
+    trades: &[CgXvaTradeSpec],
+    exposure_times: &[f64],
+    pullback: Option<CgXvaParPullback<'_>>,
+) -> Result<CgXvaExtendedCheckpointedReport, CamAmcCubeError> {
     TapeScope::rollback_on_err(|| {
-        let pass1 = run_cg_xva_pass1(config, market, trades, exposure_times, pullback)?;
-        let vol_jacs = compute_propagator_vol_jacobians(market, &pass1.grid.times)?;
+        let pass1 =
+            run_cg_xva_pass1_ext(config, market, extensions, trades, exposure_times, pullback)?;
+        let prefix_jacs = compute_prefix_vol_jacobians_ext(
+            market,
+            extensions,
+            &pass1.layout,
+            &pass1.cam_f64,
+            trades,
+            &pass1.grid.times,
+            exposure_times,
+        )?;
         let (n_sim, n_paths, nt) = (pass1.grid.times.len(), config.n_paths, exposure_times.len());
         let (state_dim, z0_idx) = (pass1.cam_f64.state_dim(), pass1.cam_f64.ir_state_idx(0));
         let CgXvaPass1State {
             curves_f64,
             cam_f64,
+            layout,
             grid:
                 CgSimulationGrid {
                     times: sim_grid,
@@ -1254,17 +1274,13 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_ift(
         // Pass 2 (TapeVar): prefix + set_mark() + 1-path streaming + rewind_to_mark() + mark-to-start.
         let guard = TapeScope::guard();
         let pass2 = (|| -> Result<_, CamAmcCubeError> {
-            let handles = register_tape_inputs(market);
-            let tv_market = build_tv_market(market, &handles);
-            let (curves_tv, cam_tv) =
-                build_curves_and_cam_with_vols(&tv_market, &handles.ir_vols, &handles.fx_vols)?;
-            let mut vol_deltas = Vec::with_capacity(vol_jacs.n_vol);
-            for (c, &v_tv) in handles.ir_vols.iter().enumerate() {
-                vol_deltas.push(v_tv - TapeVar::from_f64(market.ir_vols[c]));
-            }
-            for (f, &v_tv) in handles.fx_vols.iter().enumerate() {
-                vol_deltas.push(v_tv - TapeVar::from_f64(market.fx_vols[f]));
-            }
+            let handles = register_extended_tape_inputs(market, extensions);
+            let tv_market = build_tv_market(market, &handles.base);
+            let tv_ext = build_tv_extensions(extensions, &handles);
+            let flat_vols = handles.flat_vol_vars();
+            let (curves_tv, inf_curves_tv, cam_tv) =
+                build_curves_and_cam_ext_with_flat_vols(&tv_market, &tv_ext, &layout, &flat_vols)?;
+            let vol_deltas = handles.flat_vol_deltas(&layout);
             let prop_tv = prop_f64.as_ref().map(|pf| {
                 PrefixLinearizedPropagatorTv::build(
                     pf,
@@ -1273,9 +1289,16 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_ift(
                     &curves_tv,
                     &sim_grid,
                     &vol_deltas,
-                    &vol_jacs,
+                    &prefix_jacs.prop,
                 )
             });
+            let cr_hazards_tv: Vec<_> = tv_ext
+                .credit_factors
+                .iter()
+                .map(|c| c.hazard_curve.clone())
+                .collect();
+            let precomp_tv =
+                prefix_jacs.build_tv_precomp(trades, &inf_curves_tv, &cr_hazards_tv, &vol_deltas);
             let x0_tv = cam_tv.initial_state();
             let df0_tv: Vec<_> = exposure_times
                 .iter()
@@ -1290,10 +1313,17 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_ift(
                 .map(|&t| tv_market.own_hazard.survival_probability(t))
                 .collect();
             let mut t0_analyt_tv = TapeVar::zero();
-            for tr in trades {
-                t0_analyt_tv += eval_trade_at(&cam_tv, &curves_tv, tr, 0.0, &x0_tv, |_, _| {
-                    Some(TapeVar::zero())
-                });
+            for (ti, tr) in trades.iter().enumerate() {
+                t0_analyt_tv += eval_trade_at_ext(
+                    &cam_tv,
+                    &curves_tv,
+                    tr,
+                    &precomp_tv.entries[ti],
+                    0,
+                    0.0,
+                    &x0_tv,
+                    |idx, _| Some(x0_tv[idx]),
+                );
             }
 
             let mark = TapeScope::with_active(|tape| {
@@ -1337,6 +1367,8 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_ift(
                         std::mem::swap(&mut curr_tv, &mut next_tv);
                     }
                 }
+                let state_at =
+                    |idx, ts| lookup_state_at_time(&sim_grid, &states_p, state_dim, idx, ts);
                 let reset_state = |ccy, ts| {
                     lookup_ir_reset_state(&sim_grid, &states_p, state_dim, &cam_tv, ccy, ts)
                 };
@@ -1348,13 +1380,23 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_ift(
                     let st = &states_p[sim_k * state_dim..(sim_k + 1) * state_dim];
                     let mut v = TapeVar::zero();
                     let mut cf = TapeVar::zero();
-                    for tr in trades {
-                        v += eval_trade_at(&cam_tv, &curves_tv, tr, t_m, st, reset_state);
+                    for (ti, tr) in trades.iter().enumerate() {
+                        v += eval_trade_at_ext(
+                            &cam_tv,
+                            &curves_tv,
+                            tr,
+                            &precomp_tv.entries[ti],
+                            m + 1,
+                            t_m,
+                            st,
+                            state_at,
+                        );
                         if dt > 0.0 {
-                            cf += eval_trade_cashflows_in_interval(
+                            cf += eval_trade_cashflows_in_interval_ext(
                                 &cam_tv,
                                 &curves_tv,
                                 tr,
+                                &precomp_tv.entries[ti],
                                 prev_t_path,
                                 t_m,
                                 &sim_grid,
@@ -1521,9 +1563,13 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_ift(
                 add_p(&mut padj_tot, sc_tv[m], d_sc_tot[m]);
                 add_p(&mut padj_tot, sb_tv[m], d_sb_tot[m]);
             }
-            add_p(&mut padj_tot, handles.funding_borrow_spread, d_borrow_tot);
-            add_p(&mut padj_tot, handles.funding_lend_spread, d_lend_tot);
-            add_p(&mut padj_tot, handles.im_funding_spread, d_im_tot);
+            add_p(
+                &mut padj_tot,
+                handles.base.funding_borrow_spread,
+                d_borrow_tot,
+            );
+            add_p(&mut padj_tot, handles.base.funding_lend_spread, d_lend_tot);
+            add_p(&mut padj_tot, handles.base.im_funding_spread, d_im_tot);
             add_p(&mut padj_t0, t0_analyt_tv, 1.0);
 
             TapeScope::with_active(|tape| {
@@ -1533,9 +1579,9 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_ift(
             });
 
             Ok((
-                extract_gradient_bundle_from_adjoints(&padj_cva, &handles)?,
-                extract_gradient_bundle_from_adjoints(&padj_tot, &handles)?,
-                extract_gradient_bundle_from_adjoints(&padj_t0, &handles)?,
+                extract_extended_gradient_bundle_from_adjoints(&padj_cva, &handles)?,
+                extract_extended_gradient_bundle_from_adjoints(&padj_tot, &handles)?,
+                extract_extended_gradient_bundle_from_adjoints(&padj_t0, &handles)?,
                 mark,
                 peak_tape_nodes,
             ))
@@ -1552,17 +1598,28 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_ift(
             peak_tape_nodes,
         ) = pass2?;
 
-        let mut report = CgXvaCheckpointedSensitivityReport {
+        let mut report = CgXvaExtendedCheckpointedReport {
             valuation,
             cva_gradients,
             total_xva_gradients,
             t0_mtm_gradients,
             par_quote_sensitivities: None,
+            par_swaption_vegas: None,
             prefix_tape_nodes,
             peak_tape_nodes,
         };
         if let Some(pb) = pullback {
             report.par_quote_sensitivities = Some(report.try_pullback_to_par_quotes(market, pb)?);
+        }
+        if !extensions.swaption_vega_par_specs.is_empty() {
+            report.par_swaption_vegas = Some(try_convert_ir_par_swaption_vegas_ext(
+                market,
+                extensions,
+                &report.cva_gradients,
+                &report.total_xva_gradients,
+                &report.t0_mtm_gradients,
+                &extensions.swaption_vega_par_specs,
+            )?);
         }
         Ok(report)
     })

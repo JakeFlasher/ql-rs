@@ -188,3 +188,6 @@ pub use sv_cheyette_swaption_cms::*;
 
 pub mod rfr_spike_hike;
 pub use rfr_spike_hike::*;
+
+pub mod fmm_rfr_sv;
+pub use fmm_rfr_sv::*;

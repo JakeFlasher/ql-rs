@@ -25,6 +25,8 @@ pub mod fx_double_barrier;
 pub use fx_double_barrier::*;
 pub mod fx_first_exit;
 pub use fx_first_exit::*;
+pub mod fx_slv_tarf_adi;
+pub use fx_slv_tarf_adi::*;
 pub mod lsv_tarf_cross;
 pub use lsv_tarf_cross::*;
 pub mod mtm_reset_xccy_kiko_and_vol_weight;

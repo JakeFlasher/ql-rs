@@ -10,16 +10,28 @@
 pub(crate) use crate::cam_amc_cube::time_tol;
 use crate::cam_amc_cube::{
     BermudanSettlement, CamAmcBasisKind, CamAmcBermudanSwaption, CamAmcCubeError,
-    CamConstNotionalXccyFixedFloat, CamFxForward, CamPathGenerator, CamVanillaSwap, XccyLegKind,
-    dense_cholesky_factor, dense_cholesky_solve_f64_lower, eval_poly_1d, fx_spot_for_ccy,
-    generate_multi_indices, nearest_time_index, scramble_seed_u32, validate_bermudan_schedule,
-    validate_schedule,
+    CamConstNotionalXccyFixedFloat, CamFxForward, CamFxResetSwap, CamPathGenerator, CamVanillaSwap,
+    CamZeroCouponInflationSwap, XccyLegKind, dense_cholesky_factor, dense_cholesky_solve_f64_lower,
+    eval_poly_1d, fx_spot_for_ccy, generate_multi_indices, nearest_time_index, scramble_seed_u32,
+    validate_bermudan_schedule, validate_schedule,
 };
 use crate::cg_xva_checkpoint::{
     CgXvaCheckpointedSensitivityReport, CgXvaParPullback,
     try_compute_cg_xva_checkpointed_aad_greeks,
+    try_compute_cg_xva_checkpointed_aad_greeks_with_extensions,
     try_compute_cg_xva_checkpointed_aad_greeks_with_ift,
 };
+use crate::cg_xva_extensions::{
+    CamFxOption, CamSingleNameCds, CgXvaExtendedCheckpointedReport, CgXvaExtendedSensitivityReport,
+    CgXvaExtendedSimdAadReport, CgXvaMarketExtensions, TradeEvalPrecomp, TradePrecompEntry,
+    VolParamLayout, build_curves_and_cam_ext, build_curves_and_cam_ext_with_flat_vols,
+    build_tv_extensions, eval_cds_at_cg, eval_cds_cashflows_in_interval, eval_fx_option_at,
+    eval_fx_option_cashflows_in_interval, eval_mtm_reset_xccy_at,
+    eval_mtm_reset_xccy_cashflows_in_interval, eval_zciis_at_cg, eval_zciis_cashflows_in_interval,
+    extract_extended_gradient_bundle_from_adjoints, register_extended_tape_inputs,
+    try_convert_ir_par_swaption_vegas_ext, validate_cg_extensions_and_new_trades,
+};
+use crate::cg_xva_simd_aad::try_compute_cg_xva_simd_aad_greeks_with_extensions;
 use crate::cube::{CubeError, path_buffer};
 use ql_ad::{AdjointResult, CONST_IDX, Dual, Real, TapeScope, TapeVar};
 use ql_curves::{YieldTermStructure, ZeroCurve};
@@ -240,6 +252,10 @@ pub enum CgXvaTradeSpec {
     FxForward(CamFxForward<f64>),
     ConstNotionalXccy(CamConstNotionalXccyFixedFloat<f64>),
     BermudanSwaption(CamBermudanSwaption),
+    FxOption(CamFxOption<f64>),
+    MtmResetXccy(CamFxResetSwap<f64>),
+    Zciis(CamZeroCouponInflationSwap<f64>),
+    Cds(CamSingleNameCds<f64>),
 }
 
 /// Dynamic Initial Margin (DIM) estimation mode for MVA in [`CgXvaEngine`].
@@ -461,6 +477,82 @@ impl CgXvaEngine {
             pullback,
         )
     }
+
+    /// Evaluates bilateral CVA, DVA, FCA, FBA, and dynamic MVA proxy with optional
+    /// [`CgXvaMarketExtensions`] (piecewise LGM1F IR grids, `InfDk` inflation, `CrLgm1f` credit).
+    pub fn try_evaluate_cg_xva_with_extensions<T: Real>(
+        &self,
+        market: &CgXvaMarketInputs<T>,
+        extensions: &CgXvaMarketExtensions<T>,
+        trades: &[CgXvaTradeSpec],
+        exposure_times: &[f64],
+    ) -> Result<CgXvaValuation<T>, CamAmcCubeError> {
+        try_evaluate_cg_xva_with_extensions(
+            &self.config,
+            market,
+            extensions,
+            trades,
+            exposure_times,
+        )
+    }
+
+    /// Computes monolithic reverse-mode AAD sensitivities with optional [`CgXvaMarketExtensions`]
+    /// and par swaption vega conversion.
+    pub fn try_compute_cg_xva_aad_greeks_with_extensions(
+        &self,
+        market: &CgXvaMarketInputs<f64>,
+        extensions: &CgXvaMarketExtensions<f64>,
+        trades: &[CgXvaTradeSpec],
+        exposure_times: &[f64],
+    ) -> Result<CgXvaExtendedSensitivityReport, CamAmcCubeError> {
+        try_compute_cg_xva_aad_greeks_with_extensions(
+            &self.config,
+            market,
+            extensions,
+            trades,
+            exposure_times,
+        )
+    }
+
+    /// Computes two-pass prefix-checkpointed scalar AAD sensitivities with optional
+    /// [`CgXvaMarketExtensions`], par-quote IFT pullback, and par swaption vega conversion.
+    pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_extensions(
+        &self,
+        market: &CgXvaMarketInputs<f64>,
+        extensions: &CgXvaMarketExtensions<f64>,
+        trades: &[CgXvaTradeSpec],
+        exposure_times: &[f64],
+        pullback: Option<CgXvaParPullback<'_>>,
+    ) -> Result<CgXvaExtendedCheckpointedReport, CamAmcCubeError> {
+        try_compute_cg_xva_checkpointed_aad_greeks_with_extensions(
+            &self.config,
+            market,
+            extensions,
+            trades,
+            exposure_times,
+            pullback,
+        )
+    }
+
+    /// Computes 8-lane portable-SIMD prefix-checkpointed AAD sensitivities with optional
+    /// [`CgXvaMarketExtensions`], par-quote IFT pullback, and par swaption vega conversion.
+    pub fn try_compute_cg_xva_simd_aad_greeks_with_extensions(
+        &self,
+        market: &CgXvaMarketInputs<f64>,
+        extensions: &CgXvaMarketExtensions<f64>,
+        trades: &[CgXvaTradeSpec],
+        exposure_times: &[f64],
+        pullback: Option<CgXvaParPullback<'_>>,
+    ) -> Result<CgXvaExtendedSimdAadReport, CamAmcCubeError> {
+        try_compute_cg_xva_simd_aad_greeks_with_extensions(
+            &self.config,
+            market,
+            extensions,
+            trades,
+            exposure_times,
+            pullback,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -513,6 +605,22 @@ fn validate_bermudan_swaption(
 pub(crate) fn validate_cg_inputs<T: Real>(
     config: &CgXvaConfig,
     market: &CgXvaMarketInputs<T>,
+    trades: &[CgXvaTradeSpec],
+    exposure_times: &[f64],
+) -> Result<(), CamAmcCubeError> {
+    validate_cg_inputs_ext(
+        config,
+        market,
+        &CgXvaMarketExtensions::default(),
+        trades,
+        exposure_times,
+    )
+}
+
+pub(crate) fn validate_cg_inputs_ext<T: Real>(
+    config: &CgXvaConfig,
+    market: &CgXvaMarketInputs<T>,
+    extensions: &CgXvaMarketExtensions<T>,
     trades: &[CgXvaTradeSpec],
     exposure_times: &[f64],
 ) -> Result<(), CamAmcCubeError> {
@@ -672,8 +780,13 @@ pub(crate) fn validate_cg_inputs<T: Real>(
             CgXvaTradeSpec::BermudanSwaption(b) => {
                 validate_bermudan_swaption(b, n_ccy)?;
             }
+            CgXvaTradeSpec::FxOption(_)
+            | CgXvaTradeSpec::MtmResetXccy(_)
+            | CgXvaTradeSpec::Zciis(_)
+            | CgXvaTradeSpec::Cds(_) => {}
         }
     }
+    validate_cg_extensions_and_new_trades(market, extensions, trades)?;
     Ok(())
 }
 
@@ -715,6 +828,45 @@ fn build_sim_grid(trades: &[CgXvaTradeSpec], exposure_times: &[f64]) -> Vec<f64>
                     times.extend_from_slice(starts);
                 }
                 for &tp in &b.payment_times {
+                    if tp <= max_exp {
+                        times.push(tp);
+                    }
+                }
+            }
+            CgXvaTradeSpec::FxOption(opt) => {
+                if opt.expiry <= max_exp {
+                    times.push(opt.expiry);
+                }
+            }
+            CgXvaTradeSpec::MtmResetXccy(x) => {
+                if x.start_time > 0.0 && x.start_time <= max_exp {
+                    times.push(x.start_time);
+                }
+                for &tp in &x.payment_times {
+                    if tp <= max_exp {
+                        times.push(tp);
+                    }
+                }
+            }
+            CgXvaTradeSpec::Zciis(z) => {
+                if z.maturity <= max_exp {
+                    times.push(z.maturity);
+                }
+            }
+            CgXvaTradeSpec::Cds(c) => {
+                if c.start_time > 0.0 && c.start_time <= max_exp {
+                    times.push(c.start_time);
+                }
+                for (j, &tp) in c.payment_times.iter().enumerate() {
+                    let s_j = if j == 0 {
+                        c.start_time
+                    } else {
+                        c.payment_times[j - 1]
+                    };
+                    let mid = 0.5 * (s_j + tp);
+                    if mid <= max_exp {
+                        times.push(mid);
+                    }
                     if tp <= max_exp {
                         times.push(tp);
                     }
@@ -869,7 +1021,7 @@ fn eval_fixed_leg_unit_pv<T: Real>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_xccy_leg_pv<T: Real>(
+pub(crate) fn eval_xccy_leg_pv<T: Real>(
     cam: &CrossAssetModel<T>,
     curves: &[ZeroCurve<T>],
     ccy_idx: usize,
@@ -971,19 +1123,24 @@ pub(crate) fn eval_vanilla_swap_at<T: Real>(
     ccy_pv * fx_spot_for_ccy(cam, state, s.ccy_idx)
 }
 
-pub(crate) fn eval_trade_at<T: Real>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_trade_at_ext<T: Real>(
     cam: &CrossAssetModel<T>,
     curves: &[ZeroCurve<T>],
     trade: &CgXvaTradeSpec,
+    precomp: &TradePrecompEntry<T>,
+    eval_idx: usize,
     t_m: f64,
     state: &[T],
-    mut z_at_reset: impl FnMut(usize, f64) -> Option<T>,
+    mut state_at_time: impl FnMut(usize, f64) -> Option<T>,
 ) -> T {
-    match trade {
-        CgXvaTradeSpec::VanillaSwap(s) => {
-            eval_vanilla_swap_at(cam, curves, s, t_m, state, z_at_reset)
+    match (trade, precomp) {
+        (CgXvaTradeSpec::VanillaSwap(s), _) => {
+            eval_vanilla_swap_at(cam, curves, s, t_m, state, |ccy, ts| {
+                state_at_time(cam.ir_state_idx(ccy), ts)
+            })
         }
-        CgXvaTradeSpec::FxForward(f) => {
+        (CgXvaTradeSpec::FxForward(f), _) => {
             if t_m >= f.maturity - time_tol(f.maturity) {
                 return T::zero();
             }
@@ -1001,7 +1158,7 @@ pub(crate) fn eval_trade_at<T: Real>(
                 T::from_f64(f.foreign_notional) * s_fx * pf - T::from_f64(f.domestic_notional) * p0;
             if f.receive_foreign { raw } else { -raw }
         }
-        CgXvaTradeSpec::ConstNotionalXccy(x) => {
+        (CgXvaTradeSpec::ConstNotionalXccy(x), _) => {
             let z0 = state[cam.ir_state_idx(0)];
             let zf = state[cam.ir_state_idx(x.foreign_ccy_idx)];
             let s_fx = fx_spot_for_ccy(cam, state, x.foreign_ccy_idx);
@@ -1018,7 +1175,7 @@ pub(crate) fn eval_trade_at<T: Real>(
                 x.exchange_final_notional,
                 t_m,
                 z0,
-                |ts| z_at_reset(0, ts),
+                |ts| state_at_time(cam.ir_state_idx(0), ts),
             );
             let for_pv = eval_xccy_leg_pv(
                 cam,
@@ -1033,13 +1190,60 @@ pub(crate) fn eval_trade_at<T: Real>(
                 x.exchange_final_notional,
                 t_m,
                 zf,
-                |ts| z_at_reset(x.foreign_ccy_idx, ts),
+                |ts| state_at_time(cam.ir_state_idx(x.foreign_ccy_idx), ts),
             );
             let diff = s_fx * for_pv - dom_pv;
             if x.receive_foreign_leg { diff } else { -diff }
         }
+        (CgXvaTradeSpec::FxOption(opt), TradePrecompEntry::FxOption { std_per_eval }) => {
+            eval_fx_option_at(cam, curves, opt, std_per_eval[eval_idx], t_m, state)
+        }
+        (CgXvaTradeSpec::MtmResetXccy(x), TradePrecompEntry::MtmResetXccy { conv_per_eval }) => {
+            eval_mtm_reset_xccy_at(
+                cam,
+                curves,
+                x,
+                &conv_per_eval[eval_idx],
+                t_m,
+                state,
+                state_at_time,
+            )
+        }
+        (
+            CgXvaTradeSpec::Zciis(z),
+            TradePrecompEntry::Zciis {
+                g0,
+                delta_v_per_eval,
+                ..
+            },
+        ) => eval_zciis_at_cg(cam, curves, z, *g0, delta_v_per_eval[eval_idx], t_m, state),
+        (
+            CgXvaTradeSpec::Cds(c),
+            TradePrecompEntry::Cds {
+                s0_start,
+                s0_pay,
+                dv_s_per_eval,
+                dv_s_at_start,
+                dv_t_mid_per_eval,
+                dv_t_pay_per_eval,
+                ..
+            },
+        ) => eval_cds_at_cg(
+            cam,
+            curves,
+            c,
+            s0_start,
+            s0_pay,
+            &dv_s_per_eval[eval_idx],
+            dv_s_at_start,
+            &dv_t_mid_per_eval[eval_idx],
+            &dv_t_pay_per_eval[eval_idx],
+            t_m,
+            state,
+            state_at_time,
+        ),
         // Bermudan swaptions are path-dependent AMC trades evaluated by `cg_xva_checkpoint`.
-        CgXvaTradeSpec::BermudanSwaption(_) => T::zero(),
+        _ => T::zero(),
     }
 }
 
@@ -1109,7 +1313,7 @@ pub(crate) fn eval_vanilla_swap_cashflows_in_interval<T: Real>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_xccy_leg_cashflows_in_interval<T: Real>(
+pub(crate) fn eval_xccy_leg_cashflows_in_interval<T: Real>(
     cam: &CrossAssetModel<T>,
     curves: &[ZeroCurve<T>],
     ccy_idx: usize,
@@ -1187,10 +1391,11 @@ fn eval_xccy_leg_cashflows_in_interval<T: Real>(
 /// Evaluates domestic-currency cashflows paid by `trade` during `(t_lo, t_hi]`,
 /// compounded from each payment time `tp` to `t_hi` under the domestic numeraire $N_0$.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_trade_cashflows_in_interval<T: Real>(
+pub(crate) fn eval_trade_cashflows_in_interval_ext<T: Real>(
     cam: &CrossAssetModel<T>,
     curves: &[ZeroCurve<T>],
     trade: &CgXvaTradeSpec,
+    precomp: &TradePrecompEntry<T>,
     t_lo: f64,
     t_hi: f64,
     sim_grid: &[f64],
@@ -1204,8 +1409,8 @@ pub(crate) fn eval_trade_cashflows_in_interval<T: Real>(
         return T::zero();
     }
     let dim = cam.state_dim();
-    match trade {
-        CgXvaTradeSpec::VanillaSwap(s) => eval_vanilla_swap_cashflows_in_interval(
+    match (trade, precomp) {
+        (CgXvaTradeSpec::VanillaSwap(s), _) => eval_vanilla_swap_cashflows_in_interval(
             cam,
             curves,
             s,
@@ -1218,7 +1423,7 @@ pub(crate) fn eval_trade_cashflows_in_interval<T: Real>(
             num_stride,
             n0_hi,
         ),
-        CgXvaTradeSpec::FxForward(f) => {
+        (CgXvaTradeSpec::FxForward(f), _) => {
             if !time_in_interval(f.maturity, t_lo, t_hi) {
                 return T::zero();
             }
@@ -1235,7 +1440,7 @@ pub(crate) fn eval_trade_cashflows_in_interval<T: Real>(
                 cf_dom
             }
         }
-        CgXvaTradeSpec::ConstNotionalXccy(x) => {
+        (CgXvaTradeSpec::ConstNotionalXccy(x), _) => {
             let dom_cf = eval_xccy_leg_cashflows_in_interval(
                 cam,
                 curves,
@@ -1279,7 +1484,78 @@ pub(crate) fn eval_trade_cashflows_in_interval<T: Real>(
             let diff = for_cf - dom_cf;
             if x.receive_foreign_leg { diff } else { -diff }
         }
-        CgXvaTradeSpec::BermudanSwaption(_) => T::zero(),
+        (CgXvaTradeSpec::FxOption(opt), _) => eval_fx_option_cashflows_in_interval(
+            cam,
+            opt,
+            t_lo,
+            t_hi,
+            sim_grid,
+            states,
+            state_stride,
+            numeraires,
+            num_stride,
+            n0_hi,
+        ),
+        (CgXvaTradeSpec::MtmResetXccy(x), _) => eval_mtm_reset_xccy_cashflows_in_interval(
+            cam,
+            curves,
+            x,
+            t_lo,
+            t_hi,
+            sim_grid,
+            states,
+            state_stride,
+            numeraires,
+            num_stride,
+            n0_hi,
+        ),
+        (
+            CgXvaTradeSpec::Zciis(z),
+            TradePrecompEntry::Zciis {
+                g0, delta_v_mat, ..
+            },
+        ) => eval_zciis_cashflows_in_interval(
+            cam,
+            z,
+            *g0,
+            *delta_v_mat,
+            t_lo,
+            t_hi,
+            sim_grid,
+            states,
+            state_stride,
+            numeraires,
+            num_stride,
+            n0_hi,
+        ),
+        (
+            CgXvaTradeSpec::Cds(c),
+            TradePrecompEntry::Cds {
+                s0_start,
+                s0_pay,
+                dv_s_at_start,
+                dv_t_mid_at_mid,
+                dv_t_pay_at_pay,
+                ..
+            },
+        ) => eval_cds_cashflows_in_interval(
+            cam,
+            c,
+            s0_start,
+            s0_pay,
+            dv_s_at_start,
+            dv_t_mid_at_mid,
+            dv_t_pay_at_pay,
+            t_lo,
+            t_hi,
+            sim_grid,
+            states,
+            state_stride,
+            numeraires,
+            num_stride,
+            n0_hi,
+        ),
+        _ => T::zero(),
     }
 }
 
@@ -1744,6 +2020,33 @@ pub fn try_evaluate_cg_xva<T: Real>(
     try_evaluate_cg_xva_inner(config, market, trades, exposure_times, None)
 }
 
+/// Evaluates bilateral CVA, DVA, FCA, FBA, and dynamic MVA proxy with optional
+/// [`CgXvaMarketExtensions`] (piecewise LGM1F IR grids, `InfDk` inflation, `CrLgm1f` credit).
+pub fn try_evaluate_cg_xva_with_extensions<T: Real>(
+    config: &CgXvaConfig,
+    market: &CgXvaMarketInputs<T>,
+    extensions: &CgXvaMarketExtensions<T>,
+    trades: &[CgXvaTradeSpec],
+    exposure_times: &[f64],
+) -> Result<CgXvaValuation<T>, CamAmcCubeError> {
+    let layout = VolParamLayout::build(market, extensions);
+    let flat_vols: Vec<T> = layout
+        .primal_values
+        .iter()
+        .map(|&v| T::from_f64(v))
+        .collect();
+    try_evaluate_cg_xva_ext_with_flat_vols(
+        config,
+        market,
+        extensions,
+        &layout,
+        &flat_vols,
+        trades,
+        exposure_times,
+        None,
+    )
+}
+
 pub(crate) fn try_evaluate_cg_xva_inner<T: Real>(
     config: &CgXvaConfig,
     market: &CgXvaMarketInputs<T>,
@@ -1773,13 +2076,44 @@ pub(crate) fn try_evaluate_cg_xva_with_vols<T: Real>(
     exposure_times: &[f64],
     frozen_policy: Option<&CgXvaFrozenBermudanPolicy>,
 ) -> Result<CgXvaValuation<T>, CamAmcCubeError> {
+    let extensions = CgXvaMarketExtensions::default();
+    let layout = VolParamLayout::build(market, &extensions);
+    let mut flat_vols = Vec::with_capacity(ir_vols.len() + fx_vols.len());
+    flat_vols.extend_from_slice(ir_vols);
+    flat_vols.extend_from_slice(fx_vols);
+    try_evaluate_cg_xva_ext_with_flat_vols(
+        config,
+        market,
+        &extensions,
+        &layout,
+        &flat_vols,
+        trades,
+        exposure_times,
+        frozen_policy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_evaluate_cg_xva_ext_with_flat_vols<T: Real>(
+    config: &CgXvaConfig,
+    market: &CgXvaMarketInputs<T>,
+    extensions: &CgXvaMarketExtensions<T>,
+    layout: &VolParamLayout,
+    flat_vols: &[T],
+    trades: &[CgXvaTradeSpec],
+    exposure_times: &[f64],
+    frozen_policy: Option<&CgXvaFrozenBermudanPolicy>,
+) -> Result<CgXvaValuation<T>, CamAmcCubeError> {
     TapeScope::rollback_on_err(|| {
-        validate_cg_inputs(config, market, trades, exposure_times)?;
+        validate_cg_inputs_ext(config, market, extensions, trades, exposure_times)?;
         if let Some(pol) = frozen_policy {
             validate_frozen_policy(config, trades, exposure_times, pol)?;
         }
 
-        let (curves, cam) = build_curves_and_cam_with_vols(market, ir_vols, fx_vols)?;
+        let (curves, inf_curves, cam) =
+            build_curves_and_cam_ext_with_flat_vols(market, extensions, layout, flat_vols)?;
+        let precomp =
+            TradeEvalPrecomp::build(&cam, &inf_curves, extensions, trades, exposure_times)?;
 
         let n_paths = config.n_paths;
         let state_dim = cam.state_dim();
@@ -1792,8 +2126,17 @@ pub(crate) fn try_evaluate_cg_xva_with_vols<T: Real>(
 
         // Exact analytical t = 0 netting-set MtM plus optional AMC Bermudan swaptions.
         let mut t0_mtm = T::zero();
-        for tr in trades {
-            t0_mtm += eval_trade_at(&cam, &curves, tr, 0.0, &x0, |_, _| Some(T::zero()));
+        for (ti, tr) in trades.iter().enumerate() {
+            t0_mtm += eval_trade_at_ext(
+                &cam,
+                &curves,
+                tr,
+                &precomp.entries[ti],
+                0,
+                0.0,
+                &x0,
+                |idx, _| Some(x0[idx]),
+            );
         }
         let berm_grids = if let Some(pol) = frozen_policy {
             let (berm_t0, mtm_grid, cf_grid) = eval_frozen_policy_on_states(
@@ -1815,6 +2158,7 @@ pub(crate) fn try_evaluate_cg_xva_with_vols<T: Real>(
         {
             let (berm_t0, mtm_grid, cf_grid) = evaluate_bermudan_trades_monolithic(
                 market,
+                extensions,
                 &cam,
                 &curves,
                 trades,
@@ -1865,18 +2209,26 @@ pub(crate) fn try_evaluate_cg_xva_with_vols<T: Real>(
 
                 let mut v = T::zero();
                 let mut cf = T::zero();
-                for tr in trades {
-                    v += eval_trade_at(&cam, &curves, tr, t_m, state_p, |ccy, ts| {
-                        nearest_time_index(&sim_grid, ts).map(|rk| {
-                            let roff = (rk * n_paths + p) * state_dim + cam.ir_state_idx(ccy);
-                            states[roff]
-                        })
-                    });
+                for (ti, tr) in trades.iter().enumerate() {
+                    v += eval_trade_at_ext(
+                        &cam,
+                        &curves,
+                        tr,
+                        &precomp.entries[ti],
+                        m + 1,
+                        t_m,
+                        state_p,
+                        |idx, ts| {
+                            nearest_time_index(&sim_grid, ts)
+                                .map(|rk| states[(rk * n_paths + p) * state_dim + idx])
+                        },
+                    );
                     if dt > 0.0 {
-                        cf += eval_trade_cashflows_in_interval(
+                        cf += eval_trade_cashflows_in_interval_ext(
                             &cam,
                             &curves,
                             tr,
+                            &precomp.entries[ti],
                             prev_t,
                             t_m,
                             &sim_grid,
@@ -2213,6 +2565,91 @@ pub fn try_compute_cg_xva_aad_greeks(
         tape.clear();
     }
     result
+}
+
+/// Computes monolithic reverse-mode AAD sensitivities for `cva`, `total_xva`, and `t0_mtm`
+/// with optional [`CgXvaMarketExtensions`] (piecewise LGM1F IR grids, `InfDk` inflation,
+/// `CrLgm1f` credit) and optional par swaption vega conversion via
+/// [`ql_models::LgmSwaptionVegaParConverter`].
+pub fn try_compute_cg_xva_aad_greeks_with_extensions(
+    config: &CgXvaConfig,
+    market: &CgXvaMarketInputs<f64>,
+    extensions: &CgXvaMarketExtensions<f64>,
+    trades: &[CgXvaTradeSpec],
+    exposure_times: &[f64],
+) -> Result<CgXvaExtendedSensitivityReport, CamAmcCubeError> {
+    TapeScope::rollback_on_err(|| {
+        validate_cg_inputs_ext(config, market, extensions, trades, exposure_times)?;
+        let layout = VolParamLayout::build(market, extensions);
+        let guard = TapeScope::guard();
+        let result = (|| -> Result<CgXvaExtendedSensitivityReport, CamAmcCubeError> {
+            let handles = register_extended_tape_inputs(market, extensions);
+            let tv_market = build_tv_market(market, &handles.base);
+            let tv_ext = build_tv_extensions(extensions, &handles);
+            let flat_vols = handles.flat_vol_vars();
+
+            let tv_val = try_evaluate_cg_xva_ext_with_flat_vols(
+                config,
+                &tv_market,
+                &tv_ext,
+                &layout,
+                &flat_vols,
+                trades,
+                exposure_times,
+                None,
+            )?;
+            let tape_ops = TapeScope::with_active(|t| t.ops.len());
+
+            let cva_adj = TapeScope::gradient_from(tv_val.cva);
+            let tot_adj = TapeScope::gradient_from(tv_val.total_xva);
+            let t0_adj = TapeScope::gradient_from(tv_val.t0_mtm);
+            let cva_gradients =
+                extract_extended_gradient_bundle_from_adjoints(&cva_adj.adjoints, &handles)?;
+            let total_xva_gradients =
+                extract_extended_gradient_bundle_from_adjoints(&tot_adj.adjoints, &handles)?;
+            let t0_mtm_gradients =
+                extract_extended_gradient_bundle_from_adjoints(&t0_adj.adjoints, &handles)?;
+
+            let valuation = CgXvaValuation {
+                exposure_times: tv_val.exposure_times,
+                discounted_epe: tv_val.discounted_epe.iter().map(|v| v.val()).collect(),
+                discounted_ene: tv_val.discounted_ene.iter().map(|v| v.val()).collect(),
+                dynamic_im_profile: tv_val.dynamic_im_profile.iter().map(|v| v.val()).collect(),
+                t0_mtm: tv_val.t0_mtm.val(),
+                cva: tv_val.cva.val(),
+                dva: tv_val.dva.val(),
+                fca: tv_val.fca.val(),
+                fba: tv_val.fba.val(),
+                mva: tv_val.mva.val(),
+                total_xva: tv_val.total_xva.val(),
+            };
+
+            Ok(CgXvaExtendedSensitivityReport {
+                valuation,
+                cva_gradients,
+                total_xva_gradients,
+                t0_mtm_gradients,
+                par_swaption_vegas: None,
+                tape_ops,
+            })
+        })();
+
+        if let Some(mut tape) = guard.stop() {
+            tape.clear();
+        }
+        let mut report = result?;
+        if !extensions.swaption_vega_par_specs.is_empty() {
+            report.par_swaption_vegas = Some(try_convert_ir_par_swaption_vegas_ext(
+                market,
+                extensions,
+                &report.cva_gradients,
+                &report.total_xva_gradients,
+                &report.t0_mtm_gradients,
+                &extensions.swaption_vega_par_specs,
+            )?);
+        }
+        Ok(report)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2833,6 +3270,7 @@ fn primal_market<T: Real>(m: &CgXvaMarketInputs<T>) -> CgXvaMarketInputs<f64> {
 #[allow(clippy::too_many_arguments)]
 fn evaluate_bermudan_trades_monolithic<T: Real>(
     market: &CgXvaMarketInputs<T>,
+    extensions: &CgXvaMarketExtensions<T>,
     cam: &CrossAssetModel<T>,
     curves: &[ZeroCurve<T>],
     trades: &[CgXvaTradeSpec],
@@ -2844,7 +3282,8 @@ fn evaluate_bermudan_trades_monolithic<T: Real>(
     numeraires: &[T],
 ) -> Result<(T, Vec<T>, Vec<T>), CamAmcCubeError> {
     let m_f64 = primal_market(market);
-    let (curves_f64, cam_f64) = build_curves_and_cam(&m_f64)?;
+    let ext_f64 = extensions.primal_extensions();
+    let (curves_f64, _, cam_f64) = build_curves_and_cam_ext(&m_f64, &ext_f64)?;
     let states_f64: Vec<f64> = states.iter().map(|x| x.val()).collect();
     let numeraires_f64: Vec<f64> = numeraires.iter().map(|x| x.val()).collect();
     let mut policies = Vec::new();

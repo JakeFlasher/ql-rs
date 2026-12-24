@@ -854,6 +854,32 @@ impl<T: Real> CappedFlooredCpiCoupon<T> {
         pricer: &impl CpiCouponPricer<T>,
         forecast_cpi: impl FnMut(Date) -> Result<T, DatedCpiCouponError>,
     ) -> Result<CappedFlooredCpiCouponValue<T>, DatedCpiCouponError> {
+        self.price_with_ratio_override(
+            index,
+            as_of,
+            history,
+            discount,
+            discount_clock,
+            dates,
+            pricer,
+            None,
+            forecast_cpi,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn price_with_ratio_override<D: YieldTermStructure<T> + ?Sized>(
+        &self,
+        index: &MonthlyCpiIndex,
+        as_of: Date,
+        history: &MonthlyCpiHistory,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
+        pricer: &impl CpiCouponPricer<T>,
+        uncapped_ratio_override: Option<T>,
+        forecast_cpi: impl FnMut(Date) -> Result<T, DatedCpiCouponError>,
+    ) -> Result<CappedFlooredCpiCouponValue<T>, DatedCpiCouponError> {
         TapeScope::rollback_on_err(|| {
             if !dates.valid(as_of, discount.reference_date()) {
                 return Err(DatedCpiCouponError::InvalidDates);
@@ -875,9 +901,22 @@ impl<T: Real> CappedFlooredCpiCoupon<T> {
             let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?
                 .at(u.payment_date)?;
             let scale = u.notional * (df * u.accrual_fraction);
-            let (base_cpi, end_cpi) =
-                u.resolve_levels(index, as_of, history, regime, forecast_cpi)?;
-            let raw_ratio = end_cpi / base_cpi;
+            let raw_ratio = if !self.is_capped() && !self.is_floored() {
+                if let Some(r) = uncapped_ratio_override {
+                    if !r.all_lanes_finite() || r.val() <= 0. {
+                        return Err(DatedCpiCouponError::InvalidValue);
+                    }
+                    r
+                } else {
+                    let (base_cpi, end_cpi) =
+                        u.resolve_levels(index, as_of, history, regime, forecast_cpi)?;
+                    end_cpi / base_cpi
+                }
+            } else {
+                let (base_cpi, end_cpi) =
+                    u.resolve_levels(index, as_of, history, regime, forecast_cpi)?;
+                end_cpi / base_cpi
+            };
             let alpha = u.scaled_real_rate();
             let spread = u.spread;
             let zero_alpha = alpha.val() == 0. && !alpha.has_nonzero_derivative_lanes();
@@ -1136,13 +1175,13 @@ impl<T: Real> StrippedCappedFlooredCpiCoupon<T> {
 }
 
 #[derive(Clone, Debug)]
-struct DatedCpiPrincipalFlow<T> {
-    payment_date: Date,
-    notional: T,
-    base: CpiCouponBase<T>,
-    start_obs: Option<CpiObservation>,
-    end_obs: CpiObservation,
-    growth_only: bool,
+pub(crate) struct DatedCpiPrincipalFlow<T> {
+    pub(crate) payment_date: Date,
+    pub(crate) notional: T,
+    pub(crate) base: CpiCouponBase<T>,
+    pub(crate) start_obs: Option<CpiObservation>,
+    pub(crate) end_obs: CpiObservation,
+    pub(crate) growth_only: bool,
 }
 
 pub struct DatedCpiLegTerms<'a, T> {
@@ -1342,6 +1381,9 @@ impl<T: Real> DatedCpiLeg<T> {
     pub fn coupons(&self) -> &[CappedFlooredCpiCoupon<T>] {
         &self.coupons
     }
+    pub(crate) fn principal_flow(&self) -> Option<&DatedCpiPrincipalFlow<T>> {
+        self.principal.as_ref()
+    }
 
     pub fn stripped(&self) -> StrippedCappedFlooredCpiLeg<T> {
         StrippedCappedFlooredCpiLeg {
@@ -1408,13 +1450,46 @@ impl<T: Real> DatedCpiLeg<T> {
         discount: &D,
         discount_clock: &DayCounter,
         dates: SwapValuationDates,
+        pricer_for_coupon: M,
+        forecast_cpi: F,
+    ) -> Result<DatedCpiLegValue<T>, DatedCpiCouponError>
+    where
+        D: YieldTermStructure<T> + ?Sized,
+        P: CpiCouponPricer<T>,
+        M: FnMut(usize) -> P,
+        F: FnMut(Date) -> Result<T, DatedCpiCouponError>,
+    {
+        self.price_each_with_overrides(
+            as_of,
+            history,
+            discount,
+            discount_clock,
+            dates,
+            pricer_for_coupon,
+            |_| Ok(None),
+            None,
+            forecast_cpi,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn price_each_with_overrides<D, P, M, R, F>(
+        &self,
+        as_of: Date,
+        history: &MonthlyCpiHistory,
+        discount: &D,
+        discount_clock: &DayCounter,
+        dates: SwapValuationDates,
         mut pricer_for_coupon: M,
+        mut uncapped_ratio_for_coupon: R,
+        principal_ratio_override: Option<T>,
         mut forecast_cpi: F,
     ) -> Result<DatedCpiLegValue<T>, DatedCpiCouponError>
     where
         D: YieldTermStructure<T> + ?Sized,
         P: CpiCouponPricer<T>,
         M: FnMut(usize) -> P,
+        R: FnMut(usize) -> Result<Option<T>, DatedCpiCouponError>,
         F: FnMut(Date) -> Result<T, DatedCpiCouponError>,
     {
         TapeScope::rollback_on_err(|| {
@@ -1426,7 +1501,8 @@ impl<T: Real> DatedCpiLeg<T> {
             let mut out = Vec::with_capacity(self.coupons.len());
             for (idx, c) in self.coupons.iter().enumerate() {
                 let pricer = pricer_for_coupon(idx);
-                let v = c.price(
+                let ratio_ov = uncapped_ratio_for_coupon(idx)?;
+                let v = c.price_with_ratio_override(
                     &self.index,
                     as_of,
                     history,
@@ -1434,6 +1510,7 @@ impl<T: Real> DatedCpiLeg<T> {
                     discount_clock,
                     dates,
                     &pricer,
+                    ratio_ov,
                     &mut forecast_cpi,
                 )?;
                 vanilla_coupon_npv += v.vanilla_npv;
@@ -1444,20 +1521,31 @@ impl<T: Real> DatedCpiLeg<T> {
                 Some(p) if dates.entitled(p.payment_date) => {
                     let df = CashflowDiscount::new(discount, discount_clock, dates.npv_date)?
                         .at(p.payment_date)?;
-                    let i0 = match (p.base, p.start_obs) {
-                        (CpiCouponBase::FixedBase(b), _) => b,
-                        (_, Some(obs)) => {
-                            obs.level(&self.index, as_of, history, &mut forecast_cpi)?
+                    let factor = if let Some(ratio) = principal_ratio_override {
+                        if !ratio.all_lanes_finite() || ratio.val() <= 0. {
+                            return Err(DatedCpiCouponError::InvalidValue);
                         }
-                        _ => unreachable!(),
-                    };
-                    let i1 = p
-                        .end_obs
-                        .level(&self.index, as_of, history, &mut forecast_cpi)?;
-                    let factor = if p.growth_only {
-                        (i1 - i0) / i0
+                        if p.growth_only {
+                            ratio - T::one()
+                        } else {
+                            ratio
+                        }
                     } else {
-                        i1 / i0
+                        let i0 = match (p.base, p.start_obs) {
+                            (CpiCouponBase::FixedBase(b), _) => b,
+                            (_, Some(obs)) => {
+                                obs.level(&self.index, as_of, history, &mut forecast_cpi)?
+                            }
+                            _ => unreachable!(),
+                        };
+                        let i1 = p
+                            .end_obs
+                            .level(&self.index, as_of, history, &mut forecast_cpi)?;
+                        if p.growth_only {
+                            (i1 - i0) / i0
+                        } else {
+                            i1 / i0
+                        }
                     };
                     p.notional * df * factor
                 }
