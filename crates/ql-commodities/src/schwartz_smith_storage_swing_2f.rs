@@ -30,6 +30,7 @@ use crate::{
 };
 
 const MAX_STATE_SLICES: usize = 4096;
+const MAX_STATE_CELLS: usize = 8_388_608;
 const GRID_TOL: f64 = 1e-10;
 
 /// Typed errors returned by the 2-factor Schwartz–Smith gas storage and swing engines.
@@ -745,7 +746,6 @@ impl Pde2fConfig {
         const MAX_AXIS: usize = 1025;
         const MAX_STEPS_PER_INTERVAL: usize = 1024;
         const MAX_GRID_PTS: usize = 262_144;
-        const MAX_STATE_CELLS: usize = 8_388_608;
         if !(5..=MAX_AXIS).contains(&self.n_chi)
             || !(5..=MAX_AXIS).contains(&self.n_xi)
             || !(1..=MAX_STEPS_PER_INTERVAL).contains(&self.steps_per_interval)
@@ -1875,9 +1875,9 @@ impl<T: Real> Adi2fSolver<T> {
         let s_xi_bar = model.sigma_xi * sqrt_t;
         // Pad the log-equilibrium v-grid by a quantized share-measure margin so the
         // shifted measure center +s_xi_bar keeps >= config.std_devs headroom while
-        // preserving an identical primal mesh across small sigma_xi FD perturbations.
-        let v_pad = if s_xi_bar.val() > 0.0 {
-            ((s_xi_bar.val() + 0.25) * 0.5).ceil() * 2.0
+        // preserving an identical primal mesh continuously across sigma_xi = 0+.
+        let v_pad = if nv > 1 {
+            ((s_xi_bar.val().max(0.0) + 0.25) * 0.5).ceil() * 2.0
         } else {
             0.0
         };
@@ -2179,6 +2179,103 @@ fn is_deterministic_shortcut<T: Real>(model: &SchwartzSmith2fParams<T>, horizon:
             && !model.sigma_xi.has_nonzero_derivative_lanes())
 }
 
+/// Shared 2D HV-ADI backward-step PDE driver over any 1D state-fiber Bellman step.
+#[allow(clippy::too_many_arguments)]
+fn solve_2f_pde_backward<T: Real>(
+    model: &SchwartzSmith2fParams<T>,
+    fwds: &[T],
+    decision_times: &[f64],
+    discount_rate: T,
+    n_slices: usize,
+    eval_all_t0: bool,
+    config: &Pde2fConfig,
+    init_terminal: impl FnOnce(&Adi2fSolver<T>, &[T], &[T], &mut [Vec<T>]),
+    mut step_fiber: impl FnMut(usize, T, f64, f64, T, T, &[T], &mut [T]),
+) -> Res<Vec<T>> {
+    let m_len = decision_times.len();
+    let horizon = decision_times[m_len - 1];
+    let mut solver = Adi2fSolver::new(model, horizon, config)?;
+    let (exp_u, exp_v) = solver.precompute_exp_factors();
+    let (nu, n_pts) = (solver.nu, solver.n_pts());
+    if n_pts
+        .checked_mul(n_slices)
+        .is_none_or(|c| c > MAX_STATE_CELLS)
+    {
+        return Err(StorageSwing2fError::InvalidGrid(
+            "PDE state-grid cells exceed 8,388,608 cap",
+        ));
+    }
+    let mut slices = vec![vec![T::zero(); n_pts]; n_slices];
+    init_terminal(&solver, &exp_u, &exp_v, &mut slices);
+
+    let (mut cont_fiber, mut next_fiber) = (vec![T::zero(); n_slices], vec![T::zero(); n_slices]);
+    let mut out_t0 = vec![T::zero(); if eval_all_t0 { n_slices } else { 1 }];
+    let mut evaluated_t0_origin = false;
+    for m in (0..m_len).rev() {
+        if m == 0 && decision_times[0] == 0.0 {
+            for s in 0..n_slices {
+                cont_fiber[s] = solver.eval_at_origin(&slices[s]);
+            }
+            step_fiber(
+                0,
+                fwds[0],
+                0.0,
+                0.0,
+                solver.s_chi_bar,
+                solver.s_xi_bar,
+                &cont_fiber,
+                &mut next_fiber,
+            );
+            if eval_all_t0 {
+                out_t0.copy_from_slice(&next_fiber);
+            } else {
+                out_t0[0] = next_fiber[0];
+            }
+            evaluated_t0_origin = true;
+            break;
+        }
+        let vs_m = model.log_spot_variance_unchecked(T::from_f64(decision_times[m]));
+        let scale_m = fwds[m] * (-vs_m * T::from_f64(0.5)).exp();
+        for (j, &ev) in exp_v.iter().enumerate() {
+            let (sv, row, v_j) = (scale_m * ev, j * nu, solver.v_grid[j]);
+            for (i, &eu) in exp_u.iter().enumerate() {
+                let idx = row + i;
+                for s in 0..n_slices {
+                    cont_fiber[s] = slices[s][idx];
+                }
+                step_fiber(
+                    m,
+                    sv * eu,
+                    solver.u_grid[i],
+                    v_j,
+                    solver.s_chi_bar,
+                    solver.s_xi_bar,
+                    &cont_fiber,
+                    &mut next_fiber,
+                );
+                for s in 0..n_slices {
+                    slices[s][idx] = next_fiber[s];
+                }
+            }
+        }
+        let interval_dt = decision_times[m] - if m == 0 { 0.0 } else { decision_times[m - 1] };
+        if interval_dt > 0.0 {
+            solver.rollback_interval(&mut slices, interval_dt, discount_rate, config)?;
+        }
+    }
+
+    if !evaluated_t0_origin {
+        if eval_all_t0 {
+            for (s, sl) in slices.iter().enumerate() {
+                out_t0[s] = solver.eval_at_origin(sl);
+            }
+        } else {
+            out_t0[0] = solver.eval_at_origin(&slices[0]);
+        }
+    }
+    Ok(out_t0)
+}
+
 /// Prices a 2F seasonal Schwartz–Smith gas storage contract via 2D HV-ADI PDE + Inventory DP.
 pub fn price_storage_2f_pde<T: Real>(
     model: &SchwartzSmith2fParams<T>,
@@ -2213,80 +2310,40 @@ pub fn price_storage_2f_pde<T: Real>(
             });
         }
 
-        let mut solver = Adi2fSolver::new(model, horizon, config)?;
-        let (exp_u, exp_v) = solver.precompute_exp_factors();
-        let (nu, n_pts, n_inv) = (solver.nu, solver.n_pts(), inv_grid.len());
-        let mut slices = vec![vec![T::zero(); n_pts]; n_inv];
-
-        let last_scale = fwds[m_len - 1]
-            * (-model.log_spot_variance_unchecked(T::from_f64(horizon)) * T::from_f64(0.5)).exp();
-        for (j, &ev) in exp_v.iter().enumerate() {
-            let (sv, row) = (last_scale * ev, j * nu);
-            for (i, &eu) in exp_u.iter().enumerate() {
-                let spot = sv * eu;
-                for (g, &inv) in inv_grid.iter().enumerate() {
-                    slices[g][row + i] = storage_terminal_value(spec, spot, inv);
+        let initial_value_profile = solve_2f_pde_backward(
+            model,
+            &fwds,
+            &spec.decision_times,
+            spec.discount_rate,
+            inv_grid.len(),
+            true,
+            config,
+            |solver, exp_u, exp_v, slices| {
+                let last_scale = fwds[m_len - 1]
+                    * (-model.log_spot_variance_unchecked(T::from_f64(horizon)) * T::from_f64(0.5))
+                        .exp();
+                for (j, &ev) in exp_v.iter().enumerate() {
+                    let (sv, row) = (last_scale * ev, j * solver.nu);
+                    for (i, &eu) in exp_u.iter().enumerate() {
+                        let spot = sv * eu;
+                        for (g, &inv) in inv_grid.iter().enumerate() {
+                            slices[g][row + i] = storage_terminal_value(spec, spot, inv);
+                        }
+                    }
                 }
-            }
-        }
-
-        let (mut cont_fiber, mut next_fiber) = (vec![T::zero(); n_inv], vec![T::zero(); n_inv]);
-        let mut initial_value_profile = vec![T::zero(); n_inv];
-        let mut evaluated_t0_origin = false;
-        for m in (0..m_len).rev() {
-            if m == 0 && spec.decision_times[0] == 0.0 {
-                for g in 0..n_inv {
-                    cont_fiber[g] = solver.eval_at_origin(&slices[g]);
-                }
+            },
+            |_m, spot, _u_i, _v_j, _s_chi, _s_xi, cont_fiber, next_fiber| {
                 optimize_storage_fiber_real(
                     spec,
                     &inv_grid,
-                    &cont_fiber,
-                    fwds[0],
+                    cont_fiber,
+                    spot,
                     config.inventory_interpolation,
-                    &mut initial_value_profile,
+                    next_fiber,
                 );
-                evaluated_t0_origin = true;
-                break;
-            }
-            let vs_m = model.log_spot_variance_unchecked(T::from_f64(spec.decision_times[m]));
-            let scale_m = fwds[m] * (-vs_m * T::from_f64(0.5)).exp();
-            for (j, &ev) in exp_v.iter().enumerate() {
-                let (sv, row) = (scale_m * ev, j * nu);
-                for (i, &eu) in exp_u.iter().enumerate() {
-                    let idx = row + i;
-                    for g in 0..n_inv {
-                        cont_fiber[g] = slices[g][idx];
-                    }
-                    optimize_storage_fiber_real(
-                        spec,
-                        &inv_grid,
-                        &cont_fiber,
-                        sv * eu,
-                        config.inventory_interpolation,
-                        &mut next_fiber,
-                    );
-                    for g in 0..n_inv {
-                        slices[g][idx] = next_fiber[g];
-                    }
-                }
-            }
-            let interval_dt = spec.decision_times[m]
-                - if m == 0 {
-                    0.0
-                } else {
-                    spec.decision_times[m - 1]
-                };
-            if interval_dt > 0.0 {
-                solver.rollback_interval(&mut slices, interval_dt, spec.discount_rate, config)?;
-            }
-        }
+            },
+        )?;
 
-        if !evaluated_t0_origin {
-            for (g, sl) in slices.iter().enumerate() {
-                initial_value_profile[g] = solver.eval_at_origin(sl);
-            }
-        }
         let total_value = eval_inventory_interp(
             &inv_grid,
             &initial_value_profile,
@@ -2336,99 +2393,61 @@ pub fn price_swing_2f_pde<T: Real>(
             });
         }
 
-        let mut solver = Adi2fSolver::new(model, horizon, config)?;
-        let (exp_u, exp_v) = solver.precompute_exp_factors();
-        let (nu, n_pts, n_u) = (solver.nu, solver.n_pts(), lattice.grid.len());
-        let mut slices = vec![vec![T::zero(); n_pts]; n_u];
-
-        if matches!(
-            spec.take_or_pay_penalty,
-            TakeOrPayPenalty::LinearShortfall { .. }
-        ) {
-            let last_scale = fwds[m_len - 1]
-                * (-model.log_spot_variance_unchecked(T::from_f64(horizon)) * T::from_f64(0.5))
-                    .exp();
-            for (j, &ev) in exp_v.iter().enumerate() {
-                let (sv, row) = (last_scale * ev, j * nu);
-                for (i, &eu) in exp_u.iter().enumerate() {
-                    let spot = sv * eu;
-                    for (k, &u_val) in lattice.grid.iter().enumerate() {
-                        slices[k][row + i] =
-                            swing_terminal_penalty(spec, lattice.u_min, u_val, spot);
+        let out_t0 = solve_2f_pde_backward(
+            model,
+            &fwds,
+            &spec.decision_times,
+            spec.discount_rate,
+            lattice.grid.len(),
+            false,
+            config,
+            |solver, exp_u, exp_v, slices| {
+                if matches!(
+                    spec.take_or_pay_penalty,
+                    TakeOrPayPenalty::LinearShortfall { .. }
+                ) {
+                    let last_scale = fwds[m_len - 1]
+                        * (-model.log_spot_variance_unchecked(T::from_f64(horizon))
+                            * T::from_f64(0.5))
+                        .exp();
+                    for (j, &ev) in exp_v.iter().enumerate() {
+                        let (sv, row) = (last_scale * ev, j * solver.nu);
+                        for (i, &eu) in exp_u.iter().enumerate() {
+                            let spot = sv * eu;
+                            for (k, &u_val) in lattice.grid.iter().enumerate() {
+                                slices[k][row + i] =
+                                    swing_terminal_penalty(spec, lattice.u_min, u_val, spot);
+                            }
+                        }
                     }
                 }
-            }
-        }
-
-        let (mut cont_fiber, mut next_fiber) = (vec![T::zero(); n_u], vec![T::zero(); n_u]);
-        let mut total_value_opt = None;
-        for m in (0..m_len).rev() {
-            let remaining_after = m_len - 1 - m;
-            if m == 0 && spec.decision_times[0] == 0.0 {
-                for k in 0..n_u {
-                    cont_fiber[k] = solver.eval_at_origin(&slices[k]);
-                }
-                let strike = swing_strike_at(
-                    model,
-                    curve,
-                    spec,
-                    0,
-                    T::zero(),
-                    T::zero(),
-                    indexed_fwds.as_deref(),
-                );
-                let unit_pay = swing_unit_payoff(spec.option_type, fwds[0], strike);
+            },
+            |m, spot, u_i, v_j, s_chi, s_xi, cont_fiber, next_fiber| {
+                let chi = if u_i == 0.0 {
+                    T::zero()
+                } else {
+                    s_chi * T::from_f64(u_i)
+                };
+                let xi_c = if v_j == 0.0 {
+                    T::zero()
+                } else {
+                    s_xi * T::from_f64(v_j)
+                };
+                let strike =
+                    swing_strike_at(model, curve, spec, m, chi, xi_c, indexed_fwds.as_deref());
+                let unit_pay = swing_unit_payoff(spec.option_type, spot, strike);
                 optimize_swing_fiber_real(
                     spec,
                     &lattice,
-                    &cont_fiber,
-                    remaining_after,
+                    cont_fiber,
+                    m_len - 1 - m,
                     unit_pay,
-                    &mut next_fiber,
+                    next_fiber,
                 );
-                total_value_opt = Some(next_fiber[0]);
-                break;
-            }
-            let vs_m = model.log_spot_variance_unchecked(T::from_f64(spec.decision_times[m]));
-            let scale_m = fwds[m] * (-vs_m * T::from_f64(0.5)).exp();
-            for (j, &ev) in exp_v.iter().enumerate() {
-                let (sv, row) = (scale_m * ev, j * nu);
-                let xi_c = solver.s_xi_bar * T::from_f64(solver.v_grid[j]);
-                for (i, &eu) in exp_u.iter().enumerate() {
-                    let idx = row + i;
-                    let spot = sv * eu;
-                    let chi = solver.s_chi_bar * T::from_f64(solver.u_grid[i]);
-                    let strike =
-                        swing_strike_at(model, curve, spec, m, chi, xi_c, indexed_fwds.as_deref());
-                    let unit_pay = swing_unit_payoff(spec.option_type, spot, strike);
-                    for k in 0..n_u {
-                        cont_fiber[k] = slices[k][idx];
-                    }
-                    optimize_swing_fiber_real(
-                        spec,
-                        &lattice,
-                        &cont_fiber,
-                        remaining_after,
-                        unit_pay,
-                        &mut next_fiber,
-                    );
-                    for k in 0..n_u {
-                        slices[k][idx] = next_fiber[k];
-                    }
-                }
-            }
-            let interval_dt = spec.decision_times[m]
-                - if m == 0 {
-                    0.0
-                } else {
-                    spec.decision_times[m - 1]
-                };
-            if interval_dt > 0.0 {
-                solver.rollback_interval(&mut slices, interval_dt, spec.discount_rate, config)?;
-            }
-        }
+            },
+        )?;
 
-        let total_value = total_value_opt.unwrap_or_else(|| solver.eval_at_origin(&slices[0]));
+        let total_value = out_t0[0];
         let extrinsic_value = total_value - intrinsic_value;
         ensure_all_finite(
             &[total_value, intrinsic_value, extrinsic_value],
@@ -2731,6 +2750,517 @@ fn eval_step0_dual_cv<T: Real>(
     v0_real - sum_v0 * T::from_f64(1.0 / (n_inner as f64))
 }
 
+/// Shared contract hook for the 3-stage LSMC + Rogers Martingale Dual driver.
+trait Lsmc2fContract<T: Real> {
+    fn grid(&self) -> &[f64];
+    fn dual_grid(&self) -> &[f64] {
+        self.grid()
+    }
+    fn init_state(&self) -> f64 {
+        0.0
+    }
+    fn terminal_f64(&self, spot: f64, state: f64) -> f64;
+    fn terminal_real(&self, spot: T, state: f64) -> T;
+    fn train_step_f64(
+        &self,
+        m: usize,
+        pt: (f64, f64, f64),
+        cont_f64: &[f64],
+        realized_next_p: &[f64],
+        out: &mut [f64],
+    );
+    fn primal_step(&self, m: usize, pt: (T, T, T), state: f64, cont_f64: &[f64]) -> (T, f64);
+    fn optimize_fiber(&self, m: usize, pt: (T, T, T), cont: &[T], is_dual: bool, out: &mut [T]);
+    fn read_initial(&self, vals: &[T], _is_dual: bool) -> T {
+        vals[0]
+    }
+}
+
+/// Shared 3-stage LSMC + Rogers Martingale Dual engine (exact `PhiloxRng` streams and order).
+fn run_lsmc_rogers_2f<T: Real, C: Lsmc2fContract<T>>(
+    model: &SchwartzSmith2fParams<T>,
+    fwds: &[T],
+    decision_times: &[f64],
+    discount_rate: T,
+    config: &Lsmc2fConfig,
+    contract: &C,
+    err_msg: &'static str,
+) -> Res<(T, T, T, T, T)> {
+    let m_len = decision_times.len();
+    let (grid, dual_grid) = (contract.grid(), contract.dual_grid());
+    let (n_slices, n_dual_slices) = (grid.len(), dual_grid.len());
+    const MAX_LSMC_TRAIN_CELLS: usize = 33_554_432;
+    let n_train = config.n_train_paths;
+    if n_train
+        .checked_mul(n_slices)
+        .is_none_or(|c| c > MAX_LSMC_TRAIN_CELLS)
+        || n_train
+            .checked_mul(m_len)
+            .is_none_or(|c| c > MAX_LSMC_TRAIN_CELLS)
+    {
+        return Err(StorageSwing2fError::InvalidGrid(
+            "LSMC training path-grid cells exceed 33,554,432 cap",
+        ));
+    }
+    let sched_real = StepSchedule::build(model, fwds, decision_times, discount_rate);
+    let model_f = model.map_real(|x| x.val());
+    let fwds_f: Vec<f64> = fwds.iter().map(|x| x.val()).collect();
+    let sched_f = StepSchedule::build(&model_f, &fwds_f, decision_times, discount_rate.val());
+
+    // Stage 1: Training paths & backward quadratic LSMC regression (f64)
+    let TrainingPaths {
+        chis: train_chi,
+        xis: train_xi,
+        spots: train_spot,
+    } = simulate_training_paths_f64(&sched_f, n_train, config.seed);
+    let mut realized_next = vec![vec![0.0_f64; n_slices]; n_train];
+    let mut realized_curr = vec![vec![0.0_f64; n_slices]; n_train];
+    let mut models: Vec<Option<QuadraticBasisModel>> = vec![None; m_len];
+    let mut cont_buf_f = vec![0.0_f64; n_slices];
+
+    for m in (0..m_len).rev() {
+        if m + 1 < m_len {
+            let df_next = sched_f.step_dfs[m + 1];
+            for row in &mut realized_next {
+                for v in row.iter_mut() {
+                    *v *= df_next;
+                }
+            }
+            models[m] = Some(QuadraticBasisModel::fit(
+                &train_chi[m],
+                &train_xi[m],
+                &realized_next,
+                n_slices,
+            )?);
+        }
+        for p in 0..n_train {
+            let pt = (train_chi[m][p], train_xi[m][p], train_spot[m][p]);
+            if let Some(ref reg) = models[m] {
+                reg.eval_all_f64(pt.0, pt.1, &mut cont_buf_f);
+            } else {
+                for (g, &s) in grid.iter().enumerate() {
+                    cont_buf_f[g] = contract.terminal_f64(pt.2, s);
+                }
+            }
+            contract.train_step_f64(m, pt, &cont_buf_f, &realized_next[p], &mut realized_curr[p]);
+        }
+        std::mem::swap(&mut realized_next, &mut realized_curr);
+    }
+
+    // Stage 2: Unbiased out-of-sample primal lower bound with frozen exercise policy (<T: Real>)
+    let rng_eval = PhiloxRng::new(config.seed ^ 0x9E37_79B9_7F4A_7C15_u64);
+    let mut primal_samples = Vec::with_capacity(config.n_eval_paths);
+    for p in 0..config.n_eval_paths {
+        let (pair, sgn) = ((p / 2) as u64, if p % 2 == 1 { -1.0 } else { 1.0 });
+        let (mut chi, mut xi_c) = (T::zero(), T::zero());
+        let mut state = contract.init_state();
+        let (mut path_pv, mut last_spot) = (T::zero(), T::zero());
+        for m in 0..m_len {
+            let z = rng_eval.normal4(pair, m as u32);
+            (chi, xi_c) = evolve_bivariate_real(
+                &sched_real.transitions[m],
+                chi,
+                xi_c,
+                sgn * z[0],
+                sgn * z[1],
+            );
+            let spot = sched_real.spot_scales[m] * (chi + xi_c).exp();
+            last_spot = spot;
+            if let Some(ref reg) = models[m] {
+                reg.eval_all_f64(chi.val(), xi_c.val(), &mut cont_buf_f);
+            } else {
+                for (g, &s) in grid.iter().enumerate() {
+                    cont_buf_f[g] = contract.terminal_f64(spot.val(), s);
+                }
+            }
+            let (cf, next_state) = contract.primal_step(m, (chi, xi_c, spot), state, &cont_buf_f);
+            path_pv += sched_real.cum_dfs[m] * cf;
+            state = next_state;
+        }
+        path_pv += sched_real.cum_dfs[m_len - 1] * contract.terminal_real(last_spot, state);
+        primal_samples.push(path_pv);
+    }
+    let (primal_lower, primal_std_error) = antithetic_mean_and_se(&primal_samples);
+
+    // Stage 3: Rogers / Gyurkó–Hambly–Witte Martingale Dual Upper Bound (<T: Real>)
+    let rng_dual_outer = PhiloxRng::new(config.seed ^ 0xBF58_476D_1CE4_E5B9_u64);
+    let rng_dual_inner = PhiloxRng::new(config.seed ^ 0x94D0_49BB_1331_11EB_u64);
+    let (n_dual, n_inner, has_t0_random) = (
+        config.n_dual_paths,
+        config.n_inner_dual,
+        decision_times[0] > 0.0,
+    );
+    let [
+        mut cont_real,
+        mut v_proxy,
+        mut v_realized,
+        mut v_expected,
+        mut dm_coarse,
+    ] = std::array::from_fn(|_| vec![T::zero(); n_slices]);
+    let [mut pen_cont, mut w_next, mut w_curr] =
+        std::array::from_fn(|_| vec![T::zero(); n_dual_slices]);
+    let refine_dual = n_dual_slices != n_slices;
+
+    let eval_proxy = |m: usize, chi: T, xi_c: T, c_buf: &mut [T], out: &mut [T]| {
+        let spot = sched_real.spot_scales[m] * (chi + xi_c).exp();
+        if let Some(ref reg) = models[m] {
+            reg.eval_all_real(chi, xi_c, c_buf);
+        } else {
+            for (g, &s) in grid.iter().enumerate() {
+                c_buf[g] = contract.terminal_real(spot, s);
+            }
+        }
+        contract.optimize_fiber(m, (chi, xi_c, spot), c_buf, false, out);
+        let df_m = sched_real.cum_dfs[m];
+        for v in out.iter_mut() {
+            *v *= df_m;
+        }
+    };
+
+    let mut dual_samples = Vec::with_capacity(n_dual);
+    let [mut path_chi, mut path_xi, mut path_spot] =
+        std::array::from_fn(|_| vec![T::zero(); m_len]);
+
+    for p in 0..n_dual {
+        let (pair, sgn) = ((p / 2) as u64, if p % 2 == 1 { -1.0 } else { 1.0 });
+        let (mut chi, mut xi_c) = (T::zero(), T::zero());
+        for m in 0..m_len {
+            let z = rng_dual_outer.normal4(pair, m as u32);
+            (chi, xi_c) = evolve_bivariate_real(
+                &sched_real.transitions[m],
+                chi,
+                xi_c,
+                sgn * z[0],
+                sgn * z[1],
+            );
+            (path_chi[m], path_xi[m], path_spot[m]) =
+                (chi, xi_c, sched_real.spot_scales[m] * (chi + xi_c).exp());
+        }
+
+        let last_df = sched_real.cum_dfs[m_len - 1];
+        for (g, &s) in dual_grid.iter().enumerate() {
+            w_next[g] = last_df * contract.terminal_real(path_spot[m_len - 1], s);
+        }
+        for m in (0..m_len).rev() {
+            if m + 1 < m_len {
+                eval_proxy(
+                    m + 1,
+                    path_chi[m + 1],
+                    path_xi[m + 1],
+                    &mut cont_real,
+                    &mut v_realized,
+                );
+                let inner_base = ((p as u64) * (m_len as u64) + (m as u64))
+                    .wrapping_mul((n_inner as u64 / 2).max(1) + 1);
+                eval_nested_cond_exp(
+                    &rng_dual_inner,
+                    &sched_real.transitions[m + 1],
+                    inner_base,
+                    m as u32,
+                    n_inner,
+                    path_chi[m],
+                    path_xi[m],
+                    |cn, xn, buf| eval_proxy(m + 1, cn, xn, &mut cont_real, buf),
+                    &mut v_proxy,
+                    &mut v_expected,
+                );
+                if refine_dual {
+                    for g in 0..n_slices {
+                        dm_coarse[g] = v_realized[g] - v_expected[g];
+                    }
+                    for (g, &s) in dual_grid.iter().enumerate() {
+                        pen_cont[g] = w_next[g] - interp_linear(grid, &dm_coarse, s);
+                    }
+                } else {
+                    for g in 0..n_slices {
+                        pen_cont[g] = w_next[g] - (v_realized[g] - v_expected[g]);
+                    }
+                }
+            } else {
+                pen_cont.copy_from_slice(&w_next);
+            }
+            let df_m = sched_real.cum_dfs[m];
+            let inv_df_m = T::one() / df_m;
+            for v in pen_cont.iter_mut() {
+                *v *= inv_df_m;
+            }
+            contract.optimize_fiber(
+                m,
+                (path_chi[m], path_xi[m], path_spot[m]),
+                &pen_cont,
+                true,
+                &mut w_curr,
+            );
+            for g in 0..n_dual_slices {
+                w_next[g] = w_curr[g] * df_m;
+            }
+        }
+
+        let mut u0 = contract.read_initial(&w_next, true);
+        if has_t0_random {
+            u0 -= eval_step0_dual_cv(
+                &rng_dual_inner,
+                &sched_real.transitions[0],
+                p,
+                n_inner,
+                path_chi[0],
+                path_xi[0],
+                |c0, x0| {
+                    eval_proxy(0, c0, x0, &mut cont_real, &mut v_proxy);
+                    contract.read_initial(&v_proxy, false)
+                },
+            );
+        }
+        dual_samples.push(u0);
+    }
+
+    let (dual_upper, dual_std_error) = antithetic_mean_and_se(&dual_samples);
+    let duality_gap = (dual_upper - primal_lower).max_val(T::zero());
+    ensure_all_finite(
+        &[
+            primal_lower,
+            primal_std_error,
+            dual_upper,
+            dual_std_error,
+            duality_gap,
+        ],
+        err_msg,
+    )?;
+    Ok((
+        primal_lower,
+        primal_std_error,
+        dual_upper,
+        dual_std_error,
+        duality_gap,
+    ))
+}
+
+struct StorageLsmcContract<'a, T: Real> {
+    spec: &'a Storage2fSpec<T>,
+    spec_f: Storage2fSpec<f64>,
+    inv_grid: &'a [f64],
+    dual_inv_grid: Vec<f64>,
+    interp: InventoryInterpolation,
+    m_len: usize,
+}
+
+impl<T: Real> Lsmc2fContract<T> for StorageLsmcContract<'_, T> {
+    fn grid(&self) -> &[f64] {
+        self.inv_grid
+    }
+    fn dual_grid(&self) -> &[f64] {
+        &self.dual_inv_grid
+    }
+    fn init_state(&self) -> f64 {
+        self.spec.initial_inventory
+    }
+    fn terminal_f64(&self, spot: f64, inv: f64) -> f64 {
+        storage_terminal_value(&self.spec_f, spot, inv)
+    }
+    fn terminal_real(&self, spot: T, inv: f64) -> T {
+        storage_terminal_value(self.spec, spot, inv)
+    }
+    fn train_step_f64(
+        &self,
+        m: usize,
+        (_, _, spot): (f64, f64, f64),
+        cont_f64: &[f64],
+        realized_next_p: &[f64],
+        out: &mut [f64],
+    ) {
+        let (buy, sell) = storage_unit_prices(&self.spec_f, spot);
+        let cubic = matches!(self.interp, InventoryInterpolation::MonotoneCubic)
+            .then(|| MonotoneCubic1D::new(self.inv_grid, cont_f64));
+        for (g, &inv) in self.inv_grid.iter().enumerate() {
+            let (_, target_inv) = optimize_storage_single(
+                &self.spec_f,
+                self.inv_grid,
+                cont_f64,
+                cubic.as_ref(),
+                inv,
+                spot,
+            );
+            let cont = if m + 1 < self.m_len {
+                eval_inventory_interp(self.inv_grid, realized_next_p, target_inv, self.interp)
+            } else {
+                storage_terminal_value(&self.spec_f, spot, target_inv)
+            };
+            out[g] = storage_cashflow_real(buy, sell, target_inv - inv) + cont;
+        }
+    }
+    fn primal_step(
+        &self,
+        _m: usize,
+        (_, _, spot): (T, T, T),
+        inv: f64,
+        cont_f64: &[f64],
+    ) -> (T, f64) {
+        let cubic = matches!(self.interp, InventoryInterpolation::MonotoneCubic)
+            .then(|| MonotoneCubic1D::new(self.inv_grid, cont_f64));
+        let (_, target_inv) = optimize_storage_single(
+            &self.spec_f,
+            self.inv_grid,
+            cont_f64,
+            cubic.as_ref(),
+            inv,
+            spot.val(),
+        );
+        let (buy, sell) = storage_unit_prices(self.spec, spot);
+        (
+            storage_cashflow_real(buy, sell, target_inv - inv),
+            target_inv,
+        )
+    }
+    fn optimize_fiber(
+        &self,
+        _m: usize,
+        (_, _, spot): (T, T, T),
+        cont: &[T],
+        is_dual: bool,
+        out: &mut [T],
+    ) {
+        let (grid, interp) = if is_dual {
+            (
+                self.dual_inv_grid.as_slice(),
+                InventoryInterpolation::Linear,
+            )
+        } else {
+            (self.inv_grid, self.interp)
+        };
+        optimize_storage_fiber_real(self.spec, grid, cont, spot, interp, out);
+    }
+    fn read_initial(&self, vals: &[T], is_dual: bool) -> T {
+        if is_dual {
+            interp_linear(&self.dual_inv_grid, vals, self.spec.initial_inventory)
+        } else {
+            eval_inventory_interp(
+                self.inv_grid,
+                vals,
+                self.spec.initial_inventory,
+                self.interp,
+            )
+        }
+    }
+}
+
+struct SwingLsmcContract<'a, T: Real> {
+    model: &'a SchwartzSmith2fParams<T>,
+    model_f: SchwartzSmith2fParams<f64>,
+    curve: &'a CommodityFuturesCurve<T>,
+    curve_f: CommodityFuturesCurve<f64>,
+    spec: &'a Swing2fSpec<T>,
+    spec_f: Swing2fSpec<f64>,
+    indexed_fwds: Option<&'a [T]>,
+    indexed_fwds_f: Option<Vec<f64>>,
+    lattice: &'a SwingVolumeLattice,
+    m_len: usize,
+}
+
+impl<T: Real> Lsmc2fContract<T> for SwingLsmcContract<'_, T> {
+    fn grid(&self) -> &[f64] {
+        &self.lattice.grid
+    }
+    fn terminal_f64(&self, spot: f64, u: f64) -> f64 {
+        swing_terminal_penalty(&self.spec_f, self.lattice.u_min, u, spot)
+    }
+    fn terminal_real(&self, spot: T, u: f64) -> T {
+        swing_terminal_penalty(self.spec, self.lattice.u_min, u, spot)
+    }
+    fn train_step_f64(
+        &self,
+        m: usize,
+        (chi, xi, spot): (f64, f64, f64),
+        cont_f64: &[f64],
+        realized_next_p: &[f64],
+        out: &mut [f64],
+    ) {
+        let strike = swing_strike_at(
+            &self.model_f,
+            &self.curve_f,
+            &self.spec_f,
+            m,
+            chi,
+            xi,
+            self.indexed_fwds_f.as_deref(),
+        );
+        let unit_pay = swing_unit_payoff(self.spec_f.option_type, spot, strike);
+        let remaining_after = self.m_len - 1 - m;
+        for (k, &u) in self.lattice.grid.iter().enumerate() {
+            let (_, next_u) = optimize_swing_single(
+                &self.spec_f,
+                self.lattice,
+                cont_f64,
+                u,
+                remaining_after,
+                unit_pay,
+            );
+            let cont = if m + 1 < self.m_len {
+                interp_linear(&self.lattice.grid, realized_next_p, next_u)
+            } else {
+                swing_terminal_penalty(&self.spec_f, self.lattice.u_min, next_u, spot)
+            };
+            out[k] = unit_pay * (self.lattice.q_min + (next_u - u)) + cont;
+        }
+    }
+    fn primal_step(
+        &self,
+        m: usize,
+        (chi, xi, spot): (T, T, T),
+        u: f64,
+        cont_f64: &[f64],
+    ) -> (T, f64) {
+        let strike = swing_strike_at(
+            self.model,
+            self.curve,
+            self.spec,
+            m,
+            chi,
+            xi,
+            self.indexed_fwds,
+        );
+        let unit_pay = swing_unit_payoff(self.spec.option_type, spot, strike);
+        let (_, next_u) = optimize_swing_single(
+            &self.spec_f,
+            self.lattice,
+            cont_f64,
+            u,
+            self.m_len - 1 - m,
+            unit_pay.val(),
+        );
+        (
+            unit_pay * T::from_f64(self.lattice.q_min + (next_u - u)),
+            next_u,
+        )
+    }
+    fn optimize_fiber(
+        &self,
+        m: usize,
+        (chi, xi, spot): (T, T, T),
+        cont: &[T],
+        _is_dual: bool,
+        out: &mut [T],
+    ) {
+        let strike = swing_strike_at(
+            self.model,
+            self.curve,
+            self.spec,
+            m,
+            chi,
+            xi,
+            self.indexed_fwds,
+        );
+        let unit_pay = swing_unit_payoff(self.spec.option_type, spot, strike);
+        optimize_swing_fiber_real(
+            self.spec,
+            self.lattice,
+            cont,
+            self.m_len - 1 - m,
+            unit_pay,
+            out,
+        );
+    }
+}
+
 /// Prices a 2F seasonal Schwartz–Smith gas storage contract via Two-Pass Out-of-Sample Bang-Bang
 /// LSMC + Rogers (2002) / Gyurkó–Hambly–Witte (2011) Martingale Dual Upper Bound.
 pub fn price_storage_2f_lsmc<T: Real>(
@@ -2754,7 +3284,6 @@ pub fn price_storage_2f_lsmc<T: Real>(
             config.inventory_interpolation,
         );
         let m_len = spec.decision_times.len();
-        let n_inv = inv_grid.len();
         if is_deterministic_shortcut(model, spec.decision_times[m_len - 1]) {
             return Ok(Storage2fLsmcReport {
                 primal_lower: intrinsic_value,
@@ -2767,297 +3296,37 @@ pub fn price_storage_2f_lsmc<T: Real>(
             });
         }
 
-        let sched_real =
-            StepSchedule::build(model, &fwds, &spec.decision_times, spec.discount_rate);
-        let model_f = model.map_real(|x| x.val());
-        let fwds_f: Vec<f64> = fwds.iter().map(|x| x.val()).collect();
-        let spec_f = spec.map_real(|x| x.val());
-        let sched_f = StepSchedule::build(
-            &model_f,
-            &fwds_f,
-            &spec.decision_times,
-            spec_f.discount_rate,
-        );
-
-        // Stage 1: Training paths & backward quadratic LSMC regression (f64)
-        let n_train = config.n_train_paths;
-        let TrainingPaths {
-            chis: train_chi,
-            xis: train_xi,
-            spots: train_spot,
-        } = simulate_training_paths_f64(&sched_f, n_train, config.seed);
-        let mut realized_next = vec![vec![0.0_f64; n_inv]; n_train];
-        let mut realized_curr = vec![vec![0.0_f64; n_inv]; n_train];
-        let mut models: Vec<Option<QuadraticBasisModel>> = vec![None; m_len];
-        let mut cont_buf_f = vec![0.0_f64; n_inv];
-
-        for m in (0..m_len).rev() {
-            if m + 1 < m_len {
-                let df_next = sched_f.step_dfs[m + 1];
-                for row in &mut realized_next {
-                    for v in row.iter_mut() {
-                        *v *= df_next;
-                    }
-                }
-                models[m] = Some(QuadraticBasisModel::fit(
-                    &train_chi[m],
-                    &train_xi[m],
-                    &realized_next,
-                    n_inv,
-                )?);
-            }
-            for p in 0..n_train {
-                let spot = train_spot[m][p];
-                let (buy, sell) = storage_unit_prices(&spec_f, spot);
-                if let Some(ref reg) = models[m] {
-                    reg.eval_all_f64(train_chi[m][p], train_xi[m][p], &mut cont_buf_f);
-                } else {
-                    for (g, &ig) in inv_grid.iter().enumerate() {
-                        cont_buf_f[g] = storage_terminal_value(&spec_f, spot, ig);
-                    }
-                }
-                let cubic = matches!(
-                    config.inventory_interpolation,
-                    InventoryInterpolation::MonotoneCubic
-                )
-                .then(|| MonotoneCubic1D::new(&inv_grid, &cont_buf_f));
-                for (g, &inv) in inv_grid.iter().enumerate() {
-                    let (_, target_inv) = optimize_storage_single(
-                        &spec_f,
-                        &inv_grid,
-                        &cont_buf_f,
-                        cubic.as_ref(),
-                        inv,
-                        spot,
-                    );
-                    let cont = if m + 1 < m_len {
-                        eval_inventory_interp(
-                            &inv_grid,
-                            &realized_next[p],
-                            target_inv,
-                            config.inventory_interpolation,
-                        )
-                    } else {
-                        storage_terminal_value(&spec_f, spot, target_inv)
-                    };
-                    realized_curr[p][g] = storage_cashflow_real(buy, sell, target_inv - inv) + cont;
-                }
-            }
-            std::mem::swap(&mut realized_next, &mut realized_curr);
-        }
-
-        // Stage 2: Unbiased out-of-sample primal lower bound with frozen exercise policy (<T: Real>)
-        let rng_eval = PhiloxRng::new(config.seed ^ 0x9E37_79B9_7F4A_7C15_u64);
-        let mut primal_samples = Vec::with_capacity(config.n_eval_paths);
-        for p in 0..config.n_eval_paths {
-            let (pair, sgn) = ((p / 2) as u64, if p % 2 == 1 { -1.0 } else { 1.0 });
-            let (mut chi, mut xi_c) = (T::zero(), T::zero());
-            let mut inv = spec.initial_inventory;
-            let (mut path_pv, mut last_spot) = (T::zero(), T::zero());
-            for m in 0..m_len {
-                let z = rng_eval.normal4(pair, m as u32);
-                (chi, xi_c) = evolve_bivariate_real(
-                    &sched_real.transitions[m],
-                    chi,
-                    xi_c,
-                    sgn * z[0],
-                    sgn * z[1],
-                );
-                let spot = sched_real.spot_scales[m] * (chi + xi_c).exp();
-                last_spot = spot;
-                let spot_f = spot.val();
-                if let Some(ref reg) = models[m] {
-                    reg.eval_all_f64(chi.val(), xi_c.val(), &mut cont_buf_f);
-                } else {
-                    for (g, &ig) in inv_grid.iter().enumerate() {
-                        cont_buf_f[g] = storage_terminal_value(&spec_f, spot_f, ig);
-                    }
-                }
-                let cubic = matches!(
-                    config.inventory_interpolation,
-                    InventoryInterpolation::MonotoneCubic
-                )
-                .then(|| MonotoneCubic1D::new(&inv_grid, &cont_buf_f));
-                let (_, target_inv) = optimize_storage_single(
-                    &spec_f,
-                    &inv_grid,
-                    &cont_buf_f,
-                    cubic.as_ref(),
-                    inv,
-                    spot_f,
-                );
-                let (buy, sell) = storage_unit_prices(spec, spot);
-                path_pv +=
-                    sched_real.cum_dfs[m] * storage_cashflow_real(buy, sell, target_inv - inv);
-                inv = target_inv;
-            }
-            path_pv += sched_real.cum_dfs[m_len - 1] * storage_terminal_value(spec, last_spot, inv);
-            primal_samples.push(path_pv);
-        }
-        let (primal_lower, primal_std_error) = antithetic_mean_and_se(&primal_samples);
-
-        // Stage 3: Rogers / Gyurkó–Hambly–Witte Martingale Dual Upper Bound (<T: Real>)
         // Propagate the pathwise penalized DP `w_next` on a refined dual inventory grid so concave
-        // kink-slicing never underestimates W_{m+1}, while linearly interpolating the exact
-        // zero-mean martingale increments `dm_buf` from `inv_grid` (preserving E[dM | F_m] == 0).
+        // kink-slicing never underestimates W_{m+1}, while linearly interpolating exact zero-mean
+        // martingale increments from `inv_grid` (preserving E[dM | F_m] == 0).
         let is_zero_vol_primal = model.sigma_chi.val() == 0.0 && model.sigma_xi.val() == 0.0;
-        let (n_dual_inv, dual_inv_grid) = if is_zero_vol_primal {
-            (n_inv, inv_grid.clone())
+        let dual_inv_grid = if is_zero_vol_primal {
+            inv_grid.clone()
         } else {
-            let n_d = ((n_inv - 1) * 4 + 1).clamp(201, MAX_STATE_SLICES);
-            (n_d, build_inventory_grid(spec.max_capacity, n_d))
+            let n_d = ((inv_grid.len() - 1) * 4 + 1).clamp(201, MAX_STATE_SLICES);
+            build_inventory_grid(spec.max_capacity, n_d)
         };
-        let rng_dual_outer = PhiloxRng::new(config.seed ^ 0xBF58_476D_1CE4_E5B9_u64);
-        let rng_dual_inner = PhiloxRng::new(config.seed ^ 0x94D0_49BB_1331_11EB_u64);
-        let (n_dual, n_inner) = (config.n_dual_paths, config.n_inner_dual);
-        let has_t0_random = spec.decision_times[0] > 0.0;
-
-        let mut cont_real = vec![T::zero(); n_inv];
-        let mut v_proxy = vec![T::zero(); n_inv];
-        let mut v_realized = vec![T::zero(); n_inv];
-        let mut v_expected = vec![T::zero(); n_inv];
-        let mut dm_coarse = vec![T::zero(); n_inv];
-        let mut pen_cont = vec![T::zero(); n_dual_inv];
-        let mut w_next = vec![T::zero(); n_dual_inv];
-        let mut w_curr = vec![T::zero(); n_dual_inv];
-
-        let eval_proxy = |m: usize, chi: T, xi_c: T, c_buf: &mut [T], out: &mut [T]| {
-            let spot = sched_real.spot_scales[m] * (chi + xi_c).exp();
-            if let Some(ref reg) = models[m] {
-                reg.eval_all_real(chi, xi_c, c_buf);
-            } else {
-                for (g, &ig) in inv_grid.iter().enumerate() {
-                    c_buf[g] = storage_terminal_value(spec, spot, ig);
-                }
-            }
-            optimize_storage_fiber_real(
-                spec,
-                &inv_grid,
-                c_buf,
-                spot,
-                config.inventory_interpolation,
-                out,
-            );
-            let df_m = sched_real.cum_dfs[m];
-            for v in out.iter_mut() {
-                *v *= df_m;
-            }
+        let contract = StorageLsmcContract {
+            spec,
+            spec_f: spec.map_real(|x| x.val()),
+            inv_grid: &inv_grid,
+            dual_inv_grid,
+            interp: config.inventory_interpolation,
+            m_len,
         };
-
-        let mut dual_samples = Vec::with_capacity(n_dual);
-        let (mut path_chi, mut path_xi, mut path_spot) = (
-            vec![T::zero(); m_len],
-            vec![T::zero(); m_len],
-            vec![T::zero(); m_len],
-        );
-
-        for p in 0..n_dual {
-            let (pair, sgn) = ((p / 2) as u64, if p % 2 == 1 { -1.0 } else { 1.0 });
-            let (mut chi, mut xi_c) = (T::zero(), T::zero());
-            for m in 0..m_len {
-                let z = rng_dual_outer.normal4(pair, m as u32);
-                (chi, xi_c) = evolve_bivariate_real(
-                    &sched_real.transitions[m],
-                    chi,
-                    xi_c,
-                    sgn * z[0],
-                    sgn * z[1],
-                );
-                path_chi[m] = chi;
-                path_xi[m] = xi_c;
-                path_spot[m] = sched_real.spot_scales[m] * (chi + xi_c).exp();
-            }
-
-            let last_df = sched_real.cum_dfs[m_len - 1];
-            for (g, &ig) in dual_inv_grid.iter().enumerate() {
-                w_next[g] = last_df * storage_terminal_value(spec, path_spot[m_len - 1], ig);
-            }
-            for m in (0..m_len).rev() {
-                if m + 1 < m_len {
-                    eval_proxy(
-                        m + 1,
-                        path_chi[m + 1],
-                        path_xi[m + 1],
-                        &mut cont_real,
-                        &mut v_realized,
-                    );
-                    let inner_base = ((p as u64) * (m_len as u64) + (m as u64))
-                        .wrapping_mul((n_inner as u64 / 2).max(1) + 1);
-                    eval_nested_cond_exp(
-                        &rng_dual_inner,
-                        &sched_real.transitions[m + 1],
-                        inner_base,
-                        m as u32,
-                        n_inner,
-                        path_chi[m],
-                        path_xi[m],
-                        |cn, xn, buf| eval_proxy(m + 1, cn, xn, &mut cont_real, buf),
-                        &mut v_proxy,
-                        &mut v_expected,
-                    );
-                    for g in 0..n_inv {
-                        dm_coarse[g] = v_realized[g] - v_expected[g];
-                    }
-                    for (g, &ig) in dual_inv_grid.iter().enumerate() {
-                        pen_cont[g] = w_next[g] - interp_linear(&inv_grid, &dm_coarse, ig);
-                    }
-                } else {
-                    pen_cont.copy_from_slice(&w_next);
-                }
-                let df_m = sched_real.cum_dfs[m];
-                let inv_df_m = T::one() / df_m;
-                for v in pen_cont.iter_mut() {
-                    *v *= inv_df_m;
-                }
-                optimize_storage_fiber_real(
-                    spec,
-                    &dual_inv_grid,
-                    &pen_cont,
-                    path_spot[m],
-                    InventoryInterpolation::Linear,
-                    &mut w_curr,
-                );
-                for g in 0..n_dual_inv {
-                    w_next[g] = w_curr[g] * df_m;
-                }
-            }
-
-            let mut u0 = interp_linear(&dual_inv_grid, &w_next, spec.initial_inventory);
-            if has_t0_random {
-                u0 -= eval_step0_dual_cv(
-                    &rng_dual_inner,
-                    &sched_real.transitions[0],
-                    p,
-                    n_inner,
-                    path_chi[0],
-                    path_xi[0],
-                    |c0, x0| {
-                        eval_proxy(0, c0, x0, &mut cont_real, &mut v_proxy);
-                        eval_inventory_interp(
-                            &inv_grid,
-                            &v_proxy,
-                            spec.initial_inventory,
-                            config.inventory_interpolation,
-                        )
-                    },
-                );
-            }
-            dual_samples.push(u0);
-        }
-
-        let (dual_upper, dual_std_error) = antithetic_mean_and_se(&dual_samples);
-        let duality_gap = (dual_upper - primal_lower).max_val(T::zero());
+        let (primal_lower, primal_std_error, dual_upper, dual_std_error, duality_gap) =
+            run_lsmc_rogers_2f(
+                model,
+                &fwds,
+                &spec.decision_times,
+                spec.discount_rate,
+                config,
+                &contract,
+                "non-finite LSMC storage report",
+            )?;
         let extrinsic_value = primal_lower - intrinsic_value;
         ensure_all_finite(
-            &[
-                primal_lower,
-                primal_std_error,
-                dual_upper,
-                dual_std_error,
-                duality_gap,
-                intrinsic_value,
-                extrinsic_value,
-            ],
+            &[intrinsic_value, extrinsic_value],
             "non-finite LSMC storage report",
         )?;
         Ok(Storage2fLsmcReport {
@@ -3090,7 +3359,6 @@ pub fn price_swing_2f_lsmc<T: Real>(
         let intrinsic_value =
             eval_swing_intrinsic_inner(spec, &fwds, indexed_fwds.as_deref(), &lattice);
         let m_len = spec.decision_times.len();
-        let n_u = lattice.grid.len();
         if is_deterministic_shortcut(model, spec.decision_times[m_len - 1]) {
             return Ok(Swing2fLsmcReport {
                 primal_lower: intrinsic_value,
@@ -3103,290 +3371,42 @@ pub fn price_swing_2f_lsmc<T: Real>(
             });
         }
 
-        let sched_real =
-            StepSchedule::build(model, &fwds, &spec.decision_times, spec.discount_rate);
-        let model_f = model.map_real(|x| x.val());
-        let fwds_f: Vec<f64> = fwds.iter().map(|x| x.val()).collect();
-        let indexed_fwds_f: Option<Vec<f64>> = indexed_fwds
-            .as_ref()
-            .map(|v| v.iter().map(|x| x.val()).collect());
-        let spec_f = spec.map_real(|x| x.val());
-        let curve_f = CommodityFuturesCurve {
-            times: curve.times.iter().map(|x| x.val()).collect(),
-            log_base_forwards: curve.log_base_forwards.iter().map(|x| x.val()).collect(),
-            seasonal: SeasonalParams {
-                a1: curve.seasonal.a1.val(),
-                b1: curve.seasonal.b1.val(),
-                a2: curve.seasonal.a2.val(),
-                b2: curve.seasonal.b2.val(),
+        let contract = SwingLsmcContract {
+            model,
+            model_f: model.map_real(|x| x.val()),
+            curve,
+            curve_f: CommodityFuturesCurve {
+                times: curve.times.iter().map(|x| x.val()).collect(),
+                log_base_forwards: curve.log_base_forwards.iter().map(|x| x.val()).collect(),
+                seasonal: SeasonalParams {
+                    a1: curve.seasonal.a1.val(),
+                    b1: curve.seasonal.b1.val(),
+                    a2: curve.seasonal.a2.val(),
+                    b2: curve.seasonal.b2.val(),
+                },
             },
+            spec,
+            spec_f: spec.map_real(|x| x.val()),
+            indexed_fwds: indexed_fwds.as_deref(),
+            indexed_fwds_f: indexed_fwds
+                .as_ref()
+                .map(|v| v.iter().map(|x| x.val()).collect()),
+            lattice: &lattice,
+            m_len,
         };
-        let sched_f = StepSchedule::build(
-            &model_f,
-            &fwds_f,
-            &spec.decision_times,
-            spec_f.discount_rate,
-        );
-
-        // Stage 1: Training paths & backward quadratic LSMC regression (f64)
-        let n_train = config.n_train_paths;
-        let TrainingPaths {
-            chis: train_chi,
-            xis: train_xi,
-            spots: train_spot,
-        } = simulate_training_paths_f64(&sched_f, n_train, config.seed);
-        let mut realized_next = vec![vec![0.0_f64; n_u]; n_train];
-        let mut realized_curr = vec![vec![0.0_f64; n_u]; n_train];
-        let mut models: Vec<Option<QuadraticBasisModel>> = vec![None; m_len];
-        let mut cont_buf_f = vec![0.0_f64; n_u];
-
-        for m in (0..m_len).rev() {
-            if m + 1 < m_len {
-                let df_next = sched_f.step_dfs[m + 1];
-                for row in &mut realized_next {
-                    for v in row.iter_mut() {
-                        *v *= df_next;
-                    }
-                }
-                models[m] = Some(QuadraticBasisModel::fit(
-                    &train_chi[m],
-                    &train_xi[m],
-                    &realized_next,
-                    n_u,
-                )?);
-            }
-            let remaining_after = m_len - 1 - m;
-            for p in 0..n_train {
-                let spot = train_spot[m][p];
-                let strike = swing_strike_at(
-                    &model_f,
-                    &curve_f,
-                    &spec_f,
-                    m,
-                    train_chi[m][p],
-                    train_xi[m][p],
-                    indexed_fwds_f.as_deref(),
-                );
-                let unit_pay = swing_unit_payoff(spec_f.option_type, spot, strike);
-                if let Some(ref reg) = models[m] {
-                    reg.eval_all_f64(train_chi[m][p], train_xi[m][p], &mut cont_buf_f);
-                } else {
-                    for (k, &uk) in lattice.grid.iter().enumerate() {
-                        cont_buf_f[k] = swing_terminal_penalty(&spec_f, lattice.u_min, uk, spot);
-                    }
-                }
-                for (k, &u) in lattice.grid.iter().enumerate() {
-                    let (_, next_u) = optimize_swing_single(
-                        &spec_f,
-                        &lattice,
-                        &cont_buf_f,
-                        u,
-                        remaining_after,
-                        unit_pay,
-                    );
-                    let cont = if m + 1 < m_len {
-                        interp_linear(&lattice.grid, &realized_next[p], next_u)
-                    } else {
-                        swing_terminal_penalty(&spec_f, lattice.u_min, next_u, spot)
-                    };
-                    realized_curr[p][k] = unit_pay * (lattice.q_min + (next_u - u)) + cont;
-                }
-            }
-            std::mem::swap(&mut realized_next, &mut realized_curr);
-        }
-
-        // Stage 2: Unbiased out-of-sample primal lower bound with frozen exercise policy (<T: Real>)
-        let rng_eval = PhiloxRng::new(config.seed ^ 0x9E37_79B9_7F4A_7C15_u64);
-        let mut primal_samples = Vec::with_capacity(config.n_eval_paths);
-        for p in 0..config.n_eval_paths {
-            let (pair, sgn) = ((p / 2) as u64, if p % 2 == 1 { -1.0 } else { 1.0 });
-            let (mut chi, mut xi_c) = (T::zero(), T::zero());
-            let mut u = 0.0_f64;
-            let (mut path_pv, mut last_spot) = (T::zero(), T::zero());
-            for m in 0..m_len {
-                let z = rng_eval.normal4(pair, m as u32);
-                (chi, xi_c) = evolve_bivariate_real(
-                    &sched_real.transitions[m],
-                    chi,
-                    xi_c,
-                    sgn * z[0],
-                    sgn * z[1],
-                );
-                let spot = sched_real.spot_scales[m] * (chi + xi_c).exp();
-                last_spot = spot;
-                let strike =
-                    swing_strike_at(model, curve, spec, m, chi, xi_c, indexed_fwds.as_deref());
-                let unit_pay = swing_unit_payoff(spec.option_type, spot, strike);
-                if let Some(ref reg) = models[m] {
-                    reg.eval_all_f64(chi.val(), xi_c.val(), &mut cont_buf_f);
-                } else {
-                    for (k, &uk) in lattice.grid.iter().enumerate() {
-                        cont_buf_f[k] =
-                            swing_terminal_penalty(&spec_f, lattice.u_min, uk, spot.val());
-                    }
-                }
-                let (_, next_u) = optimize_swing_single(
-                    &spec_f,
-                    &lattice,
-                    &cont_buf_f,
-                    u,
-                    m_len - 1 - m,
-                    unit_pay.val(),
-                );
-                path_pv +=
-                    sched_real.cum_dfs[m] * unit_pay * T::from_f64(lattice.q_min + (next_u - u));
-                u = next_u;
-            }
-            path_pv += sched_real.cum_dfs[m_len - 1]
-                * swing_terminal_penalty(spec, lattice.u_min, u, last_spot);
-            primal_samples.push(path_pv);
-        }
-        let (primal_lower, primal_std_error) = antithetic_mean_and_se(&primal_samples);
-
-        // Stage 3: Rogers / Gyurkó–Hambly–Witte Martingale Dual Upper Bound (<T: Real>)
-        let rng_dual_outer = PhiloxRng::new(config.seed ^ 0xBF58_476D_1CE4_E5B9_u64);
-        let rng_dual_inner = PhiloxRng::new(config.seed ^ 0x94D0_49BB_1331_11EB_u64);
-        let (n_dual, n_inner) = (config.n_dual_paths, config.n_inner_dual);
-        let has_t0_random = spec.decision_times[0] > 0.0;
-
-        let mut cont_real = vec![T::zero(); n_u];
-        let mut v_proxy = vec![T::zero(); n_u];
-        let mut v_realized = vec![T::zero(); n_u];
-        let mut v_expected = vec![T::zero(); n_u];
-        let mut pen_cont = vec![T::zero(); n_u];
-        let mut w_next = vec![T::zero(); n_u];
-        let mut w_curr = vec![T::zero(); n_u];
-
-        let eval_proxy = |m: usize, chi: T, xi_c: T, c_buf: &mut [T], out: &mut [T]| {
-            let spot = sched_real.spot_scales[m] * (chi + xi_c).exp();
-            let strike = swing_strike_at(model, curve, spec, m, chi, xi_c, indexed_fwds.as_deref());
-            let unit_pay = swing_unit_payoff(spec.option_type, spot, strike);
-            if let Some(ref reg) = models[m] {
-                reg.eval_all_real(chi, xi_c, c_buf);
-            } else {
-                for (k, &uk) in lattice.grid.iter().enumerate() {
-                    c_buf[k] = swing_terminal_penalty(spec, lattice.u_min, uk, spot);
-                }
-            }
-            optimize_swing_fiber_real(spec, &lattice, c_buf, m_len - 1 - m, unit_pay, out);
-            let df_m = sched_real.cum_dfs[m];
-            for v in out.iter_mut() {
-                *v *= df_m;
-            }
-        };
-
-        let mut dual_samples = Vec::with_capacity(n_dual);
-        let (mut path_chi, mut path_xi, mut path_spot, mut path_pay) = (
-            vec![T::zero(); m_len],
-            vec![T::zero(); m_len],
-            vec![T::zero(); m_len],
-            vec![T::zero(); m_len],
-        );
-
-        for p in 0..n_dual {
-            let (pair, sgn) = ((p / 2) as u64, if p % 2 == 1 { -1.0 } else { 1.0 });
-            let (mut chi, mut xi_c) = (T::zero(), T::zero());
-            for m in 0..m_len {
-                let z = rng_dual_outer.normal4(pair, m as u32);
-                (chi, xi_c) = evolve_bivariate_real(
-                    &sched_real.transitions[m],
-                    chi,
-                    xi_c,
-                    sgn * z[0],
-                    sgn * z[1],
-                );
-                let spot = sched_real.spot_scales[m] * (chi + xi_c).exp();
-                let strike =
-                    swing_strike_at(model, curve, spec, m, chi, xi_c, indexed_fwds.as_deref());
-                path_chi[m] = chi;
-                path_xi[m] = xi_c;
-                path_spot[m] = spot;
-                path_pay[m] = swing_unit_payoff(spec.option_type, spot, strike);
-            }
-
-            let last_df = sched_real.cum_dfs[m_len - 1];
-            for (k, &uk) in lattice.grid.iter().enumerate() {
-                w_next[k] =
-                    last_df * swing_terminal_penalty(spec, lattice.u_min, uk, path_spot[m_len - 1]);
-            }
-            for m in (0..m_len).rev() {
-                if m + 1 < m_len {
-                    eval_proxy(
-                        m + 1,
-                        path_chi[m + 1],
-                        path_xi[m + 1],
-                        &mut cont_real,
-                        &mut v_realized,
-                    );
-                    let inner_base = ((p as u64) * (m_len as u64) + (m as u64))
-                        .wrapping_mul((n_inner as u64 / 2).max(1) + 1);
-                    eval_nested_cond_exp(
-                        &rng_dual_inner,
-                        &sched_real.transitions[m + 1],
-                        inner_base,
-                        m as u32,
-                        n_inner,
-                        path_chi[m],
-                        path_xi[m],
-                        |cn, xn, buf| eval_proxy(m + 1, cn, xn, &mut cont_real, buf),
-                        &mut v_proxy,
-                        &mut v_expected,
-                    );
-                    for u_idx in 0..n_u {
-                        pen_cont[u_idx] = w_next[u_idx] - (v_realized[u_idx] - v_expected[u_idx]);
-                    }
-                } else {
-                    pen_cont.copy_from_slice(&w_next);
-                }
-                let df_m = sched_real.cum_dfs[m];
-                let inv_df_m = T::one() / df_m;
-                for v in pen_cont.iter_mut() {
-                    *v *= inv_df_m;
-                }
-                optimize_swing_fiber_real(
-                    spec,
-                    &lattice,
-                    &pen_cont,
-                    m_len - 1 - m,
-                    path_pay[m],
-                    &mut w_curr,
-                );
-                for u_idx in 0..n_u {
-                    w_next[u_idx] = w_curr[u_idx] * df_m;
-                }
-            }
-
-            let mut u0 = w_next[0];
-            if has_t0_random {
-                u0 -= eval_step0_dual_cv(
-                    &rng_dual_inner,
-                    &sched_real.transitions[0],
-                    p,
-                    n_inner,
-                    path_chi[0],
-                    path_xi[0],
-                    |c0, x0| {
-                        eval_proxy(0, c0, x0, &mut cont_real, &mut v_proxy);
-                        v_proxy[0]
-                    },
-                );
-            }
-            dual_samples.push(u0);
-        }
-
-        let (dual_upper, dual_std_error) = antithetic_mean_and_se(&dual_samples);
-        let duality_gap = (dual_upper - primal_lower).max_val(T::zero());
+        let (primal_lower, primal_std_error, dual_upper, dual_std_error, duality_gap) =
+            run_lsmc_rogers_2f(
+                model,
+                &fwds,
+                &spec.decision_times,
+                spec.discount_rate,
+                config,
+                &contract,
+                "non-finite LSMC swing report",
+            )?;
         let extrinsic_value = primal_lower - intrinsic_value;
         ensure_all_finite(
-            &[
-                primal_lower,
-                primal_std_error,
-                dual_upper,
-                dual_std_error,
-                duality_gap,
-                intrinsic_value,
-                extrinsic_value,
-            ],
+            &[intrinsic_value, extrinsic_value],
             "non-finite LSMC swing report",
         )?;
         Ok(Swing2fLsmcReport {
@@ -3436,9 +3456,24 @@ where
     };
     let params_dual = SchwartzSmith2fParams::from_schwartz_smith(&ss_dual);
     params_dual.validate()?;
-    if calibrated.sensitivity.j_theta.nrows() != 6 {
+    let s = &calibrated.sensitivity;
+    let expected_quotes = calibrated.market_futures.len() + calibrated.market_variances.len();
+    if s.j_theta.nrows() != 6
+        || s.j_theta.ncols() != 6
+        || s.j_q.nrows() != 6
+        || s.j_q.ncols() != expected_quotes
+        || s.lu_t.lu_internal().shape() != (6, 6)
+    {
         return Err(StorageSwing2fError::InvalidInput(
-            "calibrated sensitivity Jacobian must have 6 parameter rows",
+            "calibrated sensitivity Jacobians/LU must match 6x6 (j_theta, lu_t) and 6xM (j_q)",
+        ));
+    }
+    if s.j_theta.iter().any(|x| !x.is_finite())
+        || s.j_q.iter().any(|x| !x.is_finite())
+        || s.lu_t.lu_internal().iter().any(|x| !x.is_finite())
+    {
+        return Err(StorageSwing2fError::NumericalFailure(
+            "non-finite calibrated sensitivity Jacobian or LU factor",
         ));
     }
 

@@ -24,7 +24,7 @@ and incomplete clones. The other research checkouts, `books/` and `papers/`
 are optional.
 
 To inspect the desk workstation, print one plain-text frame. Replace
-`--dump-frame` with `--snapshot` for five market scenarios, `--frames 10`
+`--dump-frame` with `--snapshot` for six market scenarios, `--frames 10`
 for ten ticks, `--scenario <name>` to select a scenario directly, or
 `--desk <name>` to render a standalone specialized desk. Omit `--plain` for
 ANSI rendering.

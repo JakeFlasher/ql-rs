@@ -1,4 +1,9 @@
-use crate::harness::{ComparisonRow, batched_config, run_comparison, run_dual_fd_comparison};
+use std::hint::black_box;
+
+use crate::harness::{
+    ComparisonRow, batched_config, light_config, max_abs_diff, patch_row_parity, run_comparison,
+    run_dual_fd_comparison, zero_sample_row,
+};
 use ql_ad::{Dual, Real};
 
 pub fn benchmark_ccb_csdc_repo_mandate_pide_cross2_coopt(scale: usize) -> ComparisonRow {
@@ -98,16 +103,10 @@ pub fn benchmark_wdro_evar_conic_kkt_ift(scale: usize) -> ComparisonRow {
     let mut spec_ad = make_spec::<ql_ad::Dual<6>>();
     let x0 = [0.60, 0.02, 1.5, -0.18, -0.22, -0.15];
     let h = [1e-6; 6];
-    let (warmup_iters, samples) = crate::harness::configured_counts(1, scale.clamp(1, 5));
-    let cfg = crate::harness::BenchConfig {
-        warmup_iters,
-        samples,
-        iters_per_sample: scale.max(1),
-    };
-    crate::harness::run_dual_fd_comparison(
+    run_dual_fd_comparison(
         "195_wdro_evar_conic_kkt_ift",
         "WDRO-EVaR conic KKT IFT 6-param central FD vs single-pass Dual<6> AD",
-        cfg,
+        light_config(scale),
         1e-7,
         x0,
         h,
@@ -117,6 +116,14 @@ pub fn benchmark_wdro_evar_conic_kkt_ift(scale: usize) -> ComparisonRow {
 }
 
 pub fn benchmark_chebyshev_tt_cross_differential_greeks(scale: usize) -> ComparisonRow {
+    let id = "196_chebyshev_tt_cross_differential_greeks";
+    let desc =
+        "4D Chebyshev Tensor-Train full Hessian central FD vs single-pass analytical TT Greeks";
+    let tol = 1e-5;
+    let cfg = batched_config(scale);
+    if cfg.samples == 0 || cfg.iters_per_sample == 0 {
+        return zero_sample_row(id, desc, tol);
+    }
     let tt = ql_dml::ChebyshevTensorTrain::<f64>::from_function(
         &[-1.0, -1.0, -1.0, -1.0],
         &[1.0, 1.0, 1.0, 1.0],
@@ -138,60 +145,81 @@ pub fn benchmark_chebyshev_tt_cross_differential_greeks(scale: usize) -> Compari
     .unwrap();
     let x0 = [0.2, -0.3, 0.15, -0.25];
     let h = 1e-4;
-    let mut fd_greeks = || {
-        let v0 = tt.evaluate(&x0).unwrap();
-        let mut sum = v0;
+    let eval_fd = |x: [f64; 4], step: f64| -> [f64; 15] {
+        let v0 = tt.evaluate(&x).unwrap();
+        let mut out = [0.0; 15];
+        out[0] = v0;
         for i in 0..4 {
-            let mut xp = x0;
-            let mut xm = x0;
-            xp[i] += h;
-            xm[i] -= h;
+            let mut xp = x;
+            let mut xm = x;
+            xp[i] += step;
+            xm[i] -= step;
             let fp = tt.evaluate(&xp).unwrap();
             let fm = tt.evaluate(&xm).unwrap();
-            let g1 = (fp - fm) / (2.0 * h);
-            let g2 = (fp - 2.0 * v0 + fm) / (h * h);
-            sum += g1 + 0.1 * g2;
+            out[1 + 2 * i] = (fp - fm) / (2.0 * step);
+            out[2 + 2 * i] = (fp - 2.0 * v0 + fm) / (step * step);
         }
+        let mut idx = 9;
         for i in 0..4 {
             for j in (i + 1)..4 {
-                let (mut xpp, mut xpm, mut xmp, mut xmm) = (x0, x0, x0, x0);
-                xpp[i] += h;
-                xpp[j] += h;
-                xpm[i] += h;
-                xpm[j] -= h;
-                xmp[i] -= h;
-                xmp[j] += h;
-                xmm[i] -= h;
-                xmm[j] -= h;
-                let cross = (tt.evaluate(&xpp).unwrap()
+                let (mut xpp, mut xpm, mut xmp, mut xmm) = (x, x, x, x);
+                xpp[i] += step;
+                xpp[j] += step;
+                xpm[i] += step;
+                xpm[j] -= step;
+                xmp[i] -= step;
+                xmp[j] += step;
+                xmm[i] -= step;
+                xmm[j] -= step;
+                out[idx] = (tt.evaluate(&xpp).unwrap()
                     - tt.evaluate(&xpm).unwrap()
                     - tt.evaluate(&xmp).unwrap()
                     + tt.evaluate(&xmm).unwrap())
-                    / (4.0 * h * h);
-                sum += 0.1 * cross;
+                    / (4.0 * step * step);
+                idx += 1;
             }
         }
-        sum
+        out
     };
-    let mut tt_analytic = || {
-        let rep = tt.eval_value_delta_gamma_generic(&x0).unwrap();
-        let mut sum = rep.value;
+    let eval_tt = |x: [f64; 4]| -> [f64; 15] {
+        let rep = tt.eval_value_delta_gamma_generic(&x).unwrap();
+        let mut out = [0.0; 15];
+        out[0] = rep.value;
         for i in 0..4 {
-            sum += rep.delta[i] + 0.1 * rep.cross_gamma[i][i];
-            for &gij in rep.cross_gamma[i].iter().take(4).skip(i + 1) {
-                sum += 0.1 * gij;
+            out[1 + 2 * i] = rep.delta[i];
+            out[2 + 2 * i] = rep.cross_gamma[i][i];
+        }
+        let mut idx = 9;
+        for (i, row) in rep.cross_gamma.iter().enumerate().take(4) {
+            for &gij in row.iter().take(4).skip(i + 1) {
+                out[idx] = gij;
+                idx += 1;
             }
+        }
+        out
+    };
+    let combine = |v: [f64; 15]| -> f64 {
+        let mut sum = v[0];
+        for i in 0..4 {
+            sum += v[1 + 2 * i] + 0.1 * v[2 + 2 * i];
+        }
+        for &cross in &v[9..] {
+            sum += 0.1 * cross;
         }
         sum
     };
-    run_comparison(
-        "196_chebyshev_tt_cross_differential_greeks",
-        "4D Chebyshev Tensor-Train full Hessian central FD vs single-pass analytical TT Greeks",
-        batched_config(scale),
-        1e-5,
-        &mut fd_greeks,
-        &mut tt_analytic,
-    )
+    let mut fd_greeks = || combine(eval_fd(black_box(x0), black_box(h)));
+    let mut tt_analytic = || combine(eval_tt(black_box(x0)));
+    let mut row = run_comparison(id, desc, cfg, tol, &mut fd_greeks, &mut tt_analytic);
+
+    // Componentwise parity across value, 4 deltas, 4 diagonal gammas, and 6 cross-gammas.
+    let comp_diff = max_abs_diff(id, &eval_fd(x0, h), &eval_tt(x0));
+    assert!(
+        comp_diff <= tol,
+        "benchmark {id} componentwise parity failed: comp_diff={comp_diff:.3e}, tol={tol:.3e}"
+    );
+    patch_row_parity(&mut row, comp_diff);
+    row
 }
 
 pub fn benchmark_adaptive_mlmc_rmlmc_antithetic_bridge(scale: usize) -> ComparisonRow {

@@ -199,17 +199,30 @@ pub(crate) fn pivoted_cholesky_psd<T: Real>(
     Ok((l_mat, active_rank))
 }
 
-/// Collects sorted deduplicated interior knot times strictly inside `(t0, t1)` and
-/// integrates `integrand` on each smooth sub-interval via 16-point Gauss-Legendre quadrature.
-pub(crate) fn integrate_piecewise_1d<T: Real>(
+impl<T: Real> IrLgm1fParametrization<T> {
+    /// Returns `true` iff every segment overlapping `(t0, t1)` has zero primal `alpha_start`
+    /// and no active AD derivative lanes (unlike `zeta`, which squares `alpha_start` and loses
+    /// first-order `Dual` derivatives at `alpha = 0`).
+    #[inline]
+    pub(crate) fn is_passive_zero_on(&self, t0: f64, t1: f64) -> bool {
+        self.segments
+            .iter()
+            .filter(|s| s.end > t0 && s.start < t1)
+            .all(|s| s.alpha_start.val() == 0.0 && !s.alpha_start.has_nonzero_derivative_lanes())
+    }
+}
+
+/// Visits every 16-point Gauss-Legendre node `(u, w_eff)` across the knot-partitioned
+/// sub-intervals of `[t0, t1]` with sub-panel resolution controlled by `max_rate_scale`.
+pub(crate) fn for_each_piecewise_gl16_node(
     t0: f64,
     t1: f64,
     interior_knots: &[f64],
     max_rate_scale: f64,
-    mut integrand: impl FnMut(f64) -> T,
-) -> T {
+    mut f: impl FnMut(f64, f64),
+) {
     if t1 <= t0 {
-        return T::zero();
+        return;
     }
     let rule = gauss_legendre(16);
     let nodes = rule.nodes();
@@ -225,7 +238,6 @@ pub(crate) fn integrate_piecewise_1d<T: Real>(
     }
     bounds.push(t1);
 
-    let mut total = T::zero();
     for pair in bounds.windows(2) {
         let (a, b) = (pair[0], pair[1]);
         let span = b - a;
@@ -239,15 +251,48 @@ pub(crate) fn integrate_piecewise_1d<T: Real>(
             let sb = if s_idx + 1 == n_sub { b } else { sa + sub_dt };
             let mid = 0.5 * (sa + sb);
             let half = 0.5 * (sb - sa);
-            let mut sub_sum = T::zero();
             for (&x, &w) in nodes.iter().zip(weights.iter()) {
-                let u = mid + half * x;
-                sub_sum += integrand(u) * w;
+                f(mid + half * x, half * w);
             }
-            total += sub_sum * half;
         }
     }
+}
+
+/// Collects sorted deduplicated interior knot times strictly inside `(t0, t1)` and
+/// integrates `integrand` on each smooth sub-interval via 16-point Gauss-Legendre quadrature.
+pub(crate) fn integrate_piecewise_1d<T: Real>(
+    t0: f64,
+    t1: f64,
+    interior_knots: &[f64],
+    max_rate_scale: f64,
+    mut integrand: impl FnMut(f64) -> T,
+) -> T {
+    let mut total = T::zero();
+    for_each_piecewise_gl16_node(t0, t1, interior_knots, max_rate_scale, |u, w_eff| {
+        total += integrand(u) * w_eff;
+    });
     total
+}
+
+/// Cancellation-free IR convexity integral
+/// $\frac{1}{2}\bigl(H_c(t)^2 \zeta_c(t) - H_c(s)^2 \zeta_c(s) - \int_s^t H_c(u)^2 \alpha_c(u)^2\,du\bigr)$.
+pub(crate) fn ir_convexity_half<T: Real>(
+    ir: &IrLgm1fParametrization<T>,
+    s: f64,
+    t: f64,
+    knots: &[f64],
+    rate: f64,
+) -> T {
+    let hc_s = ir.h(s);
+    let hc_t = ir.h(t);
+    let zc_s = ir.zeta(s);
+    let base = (hc_t - hc_s) * (hc_t + hc_s) * zc_s;
+    let rem = integrate_piecewise_1d(s, t, knots, rate, |u| {
+        let hc_u = ir.h(u);
+        let ac_u = ir.alpha(u);
+        (hc_t - hc_u) * (hc_t + hc_u) * ac_u * ac_u
+    });
+    (base + rem) * 0.5
 }
 
 pub(crate) fn ir_rate_scale<T: Real>(ir: &IrLgm1fParametrization<T>) -> f64 {
@@ -826,37 +871,55 @@ impl<T: Real> CrossAssetModel<T> {
         -hi * ai * ai + rho_z0_zi * h0 * a0 * ai - rho_zi_xi * ai * sx
     }
 
-    fn inf_v(&self, inf_idx: usize, t: f64, big_t: f64) -> T {
+    #[allow(clippy::too_many_arguments)]
+    fn lgm_aux_v(
+        &self,
+        ccy: usize,
+        f_aux: usize,
+        h_fn: impl Fn(f64) -> T,
+        alpha_fn: impl Fn(f64) -> T,
+        t: f64,
+        big_t: f64,
+        ir_sign: f64,
+    ) -> T {
         if (big_t - t).abs() <= 1e-15 {
             return T::zero();
         }
-        let comp = &self.inf[inf_idx];
-        let ccy = comp.currency_idx();
-        let f_inf = self.inf_factor_idx(inf_idx);
-        let rho_d_y = self.corr[self.ir_factor_idx(0)][f_inf];
-        let rho_c_y = self.corr[self.ir_factor_idx(ccy)][f_inf];
-        let rho_x_y = if ccy > 0 {
-            self.corr[self.fx_factor_idx(ccy - 1)][f_inf]
+        let rho_d = self.corr[self.ir_factor_idx(0)][f_aux];
+        let rho_c = self.corr[self.ir_factor_idx(ccy)][f_aux];
+        let rho_x = if ccy > 0 {
+            self.corr[self.fx_factor_idx(ccy - 1)][f_aux]
         } else {
             T::zero()
         };
-        let hy_big_t = comp.h(big_t);
+        let h_aux_big_t = h_fn(big_t);
         let hc_big_t = self.ir[ccy].h(big_t);
         let knots = self.collect_all_knots();
         let rate = self.max_rate_scale();
 
         integrate_piecewise_1d(t, big_t, &knots, rate, |u| {
-            let dhy = hy_big_t - comp.h(u);
-            let ay = comp.alpha(u);
-            let y_load = dhy * ay;
-            let mut acc = T::from_f64(0.5) * y_load * y_load;
-            acc -= rho_d_y * self.ir[0].h(u) * self.ir[0].alpha(u) * y_load;
-            acc -= rho_c_y * (hc_big_t - self.ir[ccy].h(u)) * self.ir[ccy].alpha(u) * y_load;
+            let load = (h_aux_big_t - h_fn(u)) * alpha_fn(u);
+            let mut acc = T::from_f64(0.5) * load * load;
+            acc += rho_d * self.ir[0].h(u) * self.ir[0].alpha(u) * load * ir_sign;
+            acc += rho_c * (hc_big_t - self.ir[ccy].h(u)) * self.ir[ccy].alpha(u) * load * ir_sign;
             if ccy > 0 {
-                acc += rho_x_y * self.fx[ccy - 1].sigma(u) * y_load;
+                acc -= rho_x * self.fx[ccy - 1].sigma(u) * load * ir_sign;
             }
             acc
         })
+    }
+
+    fn inf_v(&self, inf_idx: usize, t: f64, big_t: f64) -> T {
+        let comp = &self.inf[inf_idx];
+        self.lgm_aux_v(
+            comp.currency_idx(),
+            self.inf_factor_idx(inf_idx),
+            |u| comp.h(u),
+            |u| comp.alpha(u),
+            t,
+            big_t,
+            -1.0,
+        )
     }
 
     /// Dodgson-Kainth conditional inflation index ratio $I(t)/I(0)$ and forward CPI ratio $\tilde{I}(t, T)$,
@@ -964,36 +1027,16 @@ impl<T: Real> CrossAssetModel<T> {
     }
 
     fn cr_v(&self, cr_idx: usize, t: f64, big_t: f64) -> T {
-        if (big_t - t).abs() <= 1e-15 {
-            return T::zero();
-        }
         let comp = &self.cr[cr_idx];
-        let ccy = comp.currency_idx();
-        let f_cr = self.cr_factor_idx(cr_idx);
-        let rho_d_l = self.corr[self.ir_factor_idx(0)][f_cr];
-        let rho_c_l = self.corr[self.ir_factor_idx(ccy)][f_cr];
-        let rho_x_l = if ccy > 0 {
-            self.corr[self.fx_factor_idx(ccy - 1)][f_cr]
-        } else {
-            T::zero()
-        };
-        let hl_big_t = comp.h(big_t);
-        let hc_big_t = self.ir[ccy].h(big_t);
-        let knots = self.collect_all_knots();
-        let rate = self.max_rate_scale();
-
-        integrate_piecewise_1d(t, big_t, &knots, rate, |u| {
-            let dhl = hl_big_t - comp.h(u);
-            let al = comp.alpha(u);
-            let l_load = dhl * al;
-            let mut acc = T::from_f64(0.5) * l_load * l_load;
-            acc += rho_d_l * self.ir[0].h(u) * self.ir[0].alpha(u) * l_load;
-            acc += rho_c_l * (hc_big_t - self.ir[ccy].h(u)) * self.ir[ccy].alpha(u) * l_load;
-            if ccy > 0 {
-                acc -= rho_x_l * self.fx[ccy - 1].sigma(u) * l_load;
-            }
-            acc
-        })
+        self.lgm_aux_v(
+            comp.currency_idx(),
+            self.cr_factor_idx(cr_idx),
+            |u| comp.h(u),
+            |u| comp.alpha(u),
+            t,
+            big_t,
+            1.0,
+        )
     }
 
     /// Coupled LGM1F credit survival pair `(S(t), S_tilde(t, T))` matching ORE `crlgm1fS`,
@@ -1129,7 +1172,7 @@ impl<T: Real> CrossAssetStep<T> {
         assert_eq!(current_state.len(), d);
         assert_eq!(next_state.len(), d);
         assert!(normal_draws.len() >= self.active_rank);
-        let cols = self.active_rank.min(normal_draws.len());
+        let cols = self.active_rank;
 
         for r in 0..d {
             let row_off = r * d;
@@ -1271,11 +1314,19 @@ impl<T: Real> CrossAssetStepPropagator<T> {
                         "insufficient normal draws for step active_rank",
                     ));
                 }
+                if !draws.iter().all(|z| z.all_lanes_finite()) {
+                    return Err(CrossAssetError::NonFiniteInput("normal draw"));
+                }
             }
             let mut path = Vec::with_capacity(self.steps.len() + 1);
             path.push(self.initial_state.clone());
             for (k, step) in self.steps.iter().enumerate() {
                 let next = step.advance_vec(&path[k], &step_normals[k]);
+                if !next.iter().all(|x| x.all_lanes_finite()) {
+                    return Err(CrossAssetError::NonFiniteInput(
+                        "propagated next_state entry",
+                    ));
+                }
                 path.push(next);
             }
             Ok(path)
@@ -1291,11 +1342,19 @@ impl<T: Real> CrossAssetStepPropagator<T> {
                     "flat_normals.len() must equal num_steps() * state_dim()",
                 ));
             }
+            if !flat_normals.iter().all(|z| z.all_lanes_finite()) {
+                return Err(CrossAssetError::NonFiniteInput("normal draw"));
+            }
             let mut curr = self.initial_state.clone();
             let mut next = vec![T::zero(); d];
             for (k, step) in self.steps.iter().enumerate() {
                 let draws = &flat_normals[(k * d)..((k + 1) * d)];
                 step.advance(&curr, draws, &mut next);
+                if !next.iter().all(|x| x.all_lanes_finite()) {
+                    return Err(CrossAssetError::NonFiniteInput(
+                        "propagated next_state entry",
+                    ));
+                }
                 std::mem::swap(&mut curr, &mut next);
             }
             Ok(curr)
@@ -1404,22 +1463,9 @@ fn build_exact_step<T: Real>(
         drift[p] = integrate_piecewise_1d(s, t, knots, rate, |u| cam.foreign_ir_drift(ccy, u));
     }
 
-    // Helper for 0.5 * (H_c(t)^2 zeta_c(t) - H_c(s)^2 zeta_c(s) - int_s^t H_c(u)^2 alpha_c(u)^2 du)
-    // written without O(1) subtraction cancellation:
-    let ir_convexity_half = |ccy: usize| -> T {
-        let hc_s = cam.ir[ccy].h(s);
-        let hc_t = cam.ir[ccy].h(t);
-        let zc_s = cam.ir[ccy].zeta(s);
-        let base = (hc_t - hc_s) * (hc_t + hc_s) * zc_s;
-        let rem = integrate_piecewise_1d(s, t, knots, rate, |u| {
-            let hc_u = cam.ir[ccy].h(u);
-            let ac_u = cam.ir[ccy].alpha(u);
-            (hc_t - hc_u) * (hc_t + hc_u) * ac_u * ac_u
-        });
-        T::from_f64(0.5) * (base + rem)
-    };
+    let ir_conv = |ccy: usize| ir_convexity_half(&cam.ir[ccy], s, t, knots, rate);
 
-    let conv0 = ir_convexity_half(0);
+    let conv0 = ir_conv(0);
     let p0_s = curves.ir_discount_factor(0, s);
     let p0_t = curves.ir_discount_factor(0, t);
     if !p0_s.all_lanes_finite()
@@ -1444,7 +1490,7 @@ fn build_exact_step<T: Real>(
         }
         let carry = ((p0_s / p0_t) * (pi_t / pi_s)).ln();
         let fx_var_half = T::from_f64(0.5) * (cam.fx[j].variance(t) - cam.fx[j].variance(s));
-        let convi = ir_convexity_half(ccy);
+        let convi = ir_conv(ccy);
         let hi_t = cam.ir[ccy].h(t);
         let rho_z0_xj = cam.corr[cam.ir_factor_idx(0)][cam.fx_factor_idx(j)];
         let cross_int = integrate_piecewise_1d(s, t, knots, rate, |u| {
@@ -1478,7 +1524,7 @@ fn build_exact_step<T: Real>(
         }
         let carry = ((q_t / q_s) * (pc_s / pc_t)).ln();
         let eq_var_half = T::from_f64(0.5) * (eq.variance(t) - eq.variance(s));
-        let convc = ir_convexity_half(ccy);
+        let convc = ir_conv(ccy);
         let hc_t = cam.ir[ccy].h(t);
         let f_eq = cam.eq_factor_idx(k);
         let rho_z0_eq = cam.corr[cam.ir_factor_idx(0)][f_eq];
@@ -1525,133 +1571,102 @@ fn build_exact_step<T: Real>(
     // Each state row has at most 3 non-zero Brownian loadings in G(u; t).
     let mut cov = vec![T::zero(); d * d];
     let h_ir_t: Vec<T> = (0..n_ccy).map(|c| cam.ir[c].h(t)).collect();
-    let rule = gauss_legendre(16);
-    let gl_nodes = rule.nodes();
-    let gl_weights = rule.weights();
-
-    let mut bounds = Vec::with_capacity(knots.len() + 2);
-    bounds.push(s);
-    for &k in knots {
-        if k > s + 1e-13 && k < t - 1e-13 && k - *bounds.last().unwrap() > 1e-13 {
-            bounds.push(k);
-        }
-    }
-    bounds.push(t);
 
     // Sparse row storage: (len <= 3, [(factor_idx, loading); 3])
     let mut sparse_rows = vec![(0_usize, [(0_usize, T::zero()); 3]); d];
 
-    for pair in bounds.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let span = b - a;
-        if span <= 0.0 {
-            continue;
+    for_each_piecewise_gl16_node(s, t, knots, rate, |u, w_eff| {
+        // Populate sparse stochastic kernel rows G(u; t):
+        for c in 0..n_ccy {
+            let row = cam.ir_state_idx(c);
+            sparse_rows[row] = (
+                1,
+                [
+                    (cam.ir_factor_idx(c), cam.ir[c].alpha(u)),
+                    (0, T::zero()),
+                    (0, T::zero()),
+                ],
+            );
         }
-        let n_sub = ((span * rate).ceil() as usize).clamp(1, 64);
-        let sub_dt = span / (n_sub as f64);
-        for s_idx in 0..n_sub {
-            let sa = a + (s_idx as f64) * sub_dt;
-            let sb = if s_idx + 1 == n_sub { b } else { sa + sub_dt };
-            let mid = 0.5 * (sa + sb);
-            let half = 0.5 * (sb - sa);
+        let g_dom_z0 = (h_ir_t[0] - cam.ir[0].h(u)) * cam.ir[0].alpha(u);
+        for j in 0..cam.fx.len() {
+            let ccy = j + 1;
+            let row = cam.fx_state_idx(j);
+            let g_for_zi = -(h_ir_t[ccy] - cam.ir[ccy].h(u)) * cam.ir[ccy].alpha(u);
+            sparse_rows[row] = (
+                3,
+                [
+                    (cam.ir_factor_idx(0), g_dom_z0),
+                    (cam.ir_factor_idx(ccy), g_for_zi),
+                    (cam.fx_factor_idx(j), cam.fx[j].sigma(u)),
+                ],
+            );
+        }
+        for i in 0..cam.inf.len() {
+            let (rz, ry) = cam.inf_state_indices(i);
+            let f_idx = cam.inf_factor_idx(i);
+            let ay = cam.inf[i].alpha(u);
+            sparse_rows[rz] = (1, [(f_idx, ay), (0, T::zero()), (0, T::zero())]);
+            sparse_rows[ry] = (
+                1,
+                [
+                    (f_idx, cam.inf[i].h(u) * ay),
+                    (0, T::zero()),
+                    (0, T::zero()),
+                ],
+            );
+        }
+        for i in 0..cam.cr.len() {
+            let (rz, ry) = cam.cr_state_indices(i);
+            let f_idx = cam.cr_factor_idx(i);
+            let al = cam.cr[i].alpha(u);
+            sparse_rows[rz] = (1, [(f_idx, al), (0, T::zero()), (0, T::zero())]);
+            sparse_rows[ry] = (
+                1,
+                [(f_idx, cam.cr[i].h(u) * al), (0, T::zero()), (0, T::zero())],
+            );
+        }
+        for k in 0..cam.eq.len() {
+            let ccy = cam.eq[k].currency_idx();
+            let row = cam.eq_state_idx(k);
+            let g_ir = (h_ir_t[ccy] - cam.ir[ccy].h(u)) * cam.ir[ccy].alpha(u);
+            sparse_rows[row] = (
+                2,
+                [
+                    (cam.ir_factor_idx(ccy), g_ir),
+                    (cam.eq_factor_idx(k), cam.eq[k].sigma(u)),
+                    (0, T::zero()),
+                ],
+            );
+        }
+        for k in 0..cam.com.len() {
+            let row = cam.com_state_idx(k);
+            let g_com = (-cam.com[k].kappa() * (t - u)).exp() * cam.com[k].sigma(u);
+            sparse_rows[row] = (
+                1,
+                [
+                    (cam.com_factor_idx(k), g_com),
+                    (0, T::zero()),
+                    (0, T::zero()),
+                ],
+            );
+        }
 
-            for (&qx, &qw) in gl_nodes.iter().zip(gl_weights.iter()) {
-                let u = mid + half * qx;
-                let w_eff = half * qw;
-
-                // Populate sparse stochastic kernel rows G(u; t):
-                for c in 0..n_ccy {
-                    let row = cam.ir_state_idx(c);
-                    sparse_rows[row] = (
-                        1,
-                        [
-                            (cam.ir_factor_idx(c), cam.ir[c].alpha(u)),
-                            (0, T::zero()),
-                            (0, T::zero()),
-                        ],
-                    );
-                }
-                let g_dom_z0 = (h_ir_t[0] - cam.ir[0].h(u)) * cam.ir[0].alpha(u);
-                for j in 0..cam.fx.len() {
-                    let ccy = j + 1;
-                    let row = cam.fx_state_idx(j);
-                    let g_for_zi = -(h_ir_t[ccy] - cam.ir[ccy].h(u)) * cam.ir[ccy].alpha(u);
-                    sparse_rows[row] = (
-                        3,
-                        [
-                            (cam.ir_factor_idx(0), g_dom_z0),
-                            (cam.ir_factor_idx(ccy), g_for_zi),
-                            (cam.fx_factor_idx(j), cam.fx[j].sigma(u)),
-                        ],
-                    );
-                }
-                for i in 0..cam.inf.len() {
-                    let (rz, ry) = cam.inf_state_indices(i);
-                    let f_idx = cam.inf_factor_idx(i);
-                    let ay = cam.inf[i].alpha(u);
-                    sparse_rows[rz] = (1, [(f_idx, ay), (0, T::zero()), (0, T::zero())]);
-                    sparse_rows[ry] = (
-                        1,
-                        [
-                            (f_idx, cam.inf[i].h(u) * ay),
-                            (0, T::zero()),
-                            (0, T::zero()),
-                        ],
-                    );
-                }
-                for i in 0..cam.cr.len() {
-                    let (rz, ry) = cam.cr_state_indices(i);
-                    let f_idx = cam.cr_factor_idx(i);
-                    let al = cam.cr[i].alpha(u);
-                    sparse_rows[rz] = (1, [(f_idx, al), (0, T::zero()), (0, T::zero())]);
-                    sparse_rows[ry] = (
-                        1,
-                        [(f_idx, cam.cr[i].h(u) * al), (0, T::zero()), (0, T::zero())],
-                    );
-                }
-                for k in 0..cam.eq.len() {
-                    let ccy = cam.eq[k].currency_idx();
-                    let row = cam.eq_state_idx(k);
-                    let g_ir = (h_ir_t[ccy] - cam.ir[ccy].h(u)) * cam.ir[ccy].alpha(u);
-                    sparse_rows[row] = (
-                        2,
-                        [
-                            (cam.ir_factor_idx(ccy), g_ir),
-                            (cam.eq_factor_idx(k), cam.eq[k].sigma(u)),
-                            (0, T::zero()),
-                        ],
-                    );
-                }
-                for k in 0..cam.com.len() {
-                    let row = cam.com_state_idx(k);
-                    let g_com = (-cam.com[k].kappa() * (t - u)).exp() * cam.com[k].sigma(u);
-                    sparse_rows[row] = (
-                        1,
-                        [
-                            (cam.com_factor_idx(k), g_com),
-                            (0, T::zero()),
-                            (0, T::zero()),
-                        ],
-                    );
-                }
-
-                // Accumulate symmetric outer product w_eff * G(u; t) * Corr * G(u; t)^T:
-                for p in 0..d {
-                    let (len_p, ref entries_p) = sparse_rows[p];
-                    for q in p..d {
-                        let (len_q, ref entries_q) = sparse_rows[q];
-                        let mut quad = T::zero();
-                        for &(fp, vp) in &entries_p[..len_p] {
-                            for &(fq, vq) in &entries_q[..len_q] {
-                                quad += vp * cam.corr[fp][fq] * vq;
-                            }
-                        }
-                        cov[p * d + q] += quad * w_eff;
+        // Accumulate symmetric outer product w_eff * G(u; t) * Corr * G(u; t)^T:
+        for p in 0..d {
+            let (len_p, ref entries_p) = sparse_rows[p];
+            for q in p..d {
+                let (len_q, ref entries_q) = sparse_rows[q];
+                let mut quad = T::zero();
+                for &(fp, vp) in &entries_p[..len_p] {
+                    for &(fq, vq) in &entries_q[..len_q] {
+                        quad += vp * cam.corr[fp][fq] * vq;
                     }
                 }
+                cov[p * d + q] += quad * w_eff;
             }
         }
-    }
+    });
 
     for p in 0..d {
         for q in (p + 1)..d {

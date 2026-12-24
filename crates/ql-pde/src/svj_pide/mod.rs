@@ -747,40 +747,53 @@ impl SvjAdiConfig {
 /// Auto-size log-spot half-width from Heston variance + compound Poisson jump variance,
 /// quantized to `0.5` increments so small parameter perturbations for FD checks keep the
 /// finite-difference mesh fixed and identical to AD.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_svj_half_width<T: Real>(
+    params: &SvjPideParams<T>,
+    horizon: f64,
+    explicit: Option<f64>,
+    min_t: f64,
+    min_std: f64,
+    kou_num: f64,
+    tail_cap: f64,
+    min_hw: f64,
+    max_hw: f64,
+    quant_step: f64,
+) -> f64 {
+    if let Some(hw) = explicit {
+        return hw;
+    }
+    let t = horizon.max(min_t);
+    let mean_v = params.v0.val().max(params.theta.val()).max(0.04);
+    let diff_var = mean_v * t * (1.0 + params.sigma_v.val() * t.sqrt());
+    let max_lam = params.intensity.max_primal(t);
+    let jump_var = max_lam * t * params.jump_law.second_moment_f64();
+    let total_std = (diff_var + jump_var).sqrt().max(min_std);
+    let tail_extra = if max_lam > 0.0 {
+        match params.jump_law {
+            SvjJumpLaw::KouDoubleExp {
+                eta_up, eta_down, ..
+            } => (kou_num / eta_up.val().min(eta_down.val())).min(tail_cap),
+            SvjJumpLaw::Merton { mu_j, sigma_j } => {
+                (mu_j.val().abs() + 3.0 * sigma_j.val()).min(tail_cap)
+            }
+        }
+    } else {
+        0.0
+    };
+    let raw = (6.0 * total_std + tail_extra).clamp(min_hw, max_hw);
+    // Quantize so small FD perturbations stay on the identical spatial mesh.
+    ((raw / quant_step).ceil() * quant_step).clamp(min_hw, max_hw)
+}
+
 pub(crate) fn compute_log_spot_half_width<T: Real>(
     params: &SvjPideParams<T>,
     horizon: f64,
     explicit: Option<f64>,
 ) -> f64 {
-    if let Some(hw) = explicit {
-        return hw;
-    }
-    let t = horizon.max(0.05);
-    let mean_v = params.v0.val().max(params.theta.val()).max(0.04);
-    let diff_var = mean_v * t * (1.0 + params.sigma_v.val() * t.sqrt());
-    let jump_var = params.intensity.max_primal(t) * t * params.jump_law.second_moment_f64();
-    let total_std = (diff_var + jump_var).sqrt().max(0.15);
-    let tail_extra = match params.jump_law {
-        SvjJumpLaw::KouDoubleExp {
-            eta_up, eta_down, ..
-        } => {
-            if params.intensity.max_primal(t) > 0.0 {
-                (5.0 / eta_up.val().min(eta_down.val())).min(2.0)
-            } else {
-                0.0
-            }
-        }
-        SvjJumpLaw::Merton { mu_j, sigma_j } => {
-            if params.intensity.max_primal(t) > 0.0 {
-                (mu_j.val().abs() + 3.0 * sigma_j.val()).min(2.0)
-            } else {
-                0.0
-            }
-        }
-    };
-    let raw = (6.0 * total_std + tail_extra).clamp(2.5, 6.5);
-    // Quantize to 0.5 grid steps so small FD bumps do not move the mesh.
-    ((raw * 2.0).ceil() * 0.5).clamp(2.5, 6.5)
+    compute_svj_half_width(
+        params, horizon, explicit, 0.05, 0.15, 5.0, 2.0, 2.5, 6.5, 0.5,
+    )
 }
 
 /// Verify that a constructed `SinhGrid1D` has finite, strictly increasing nodes.
@@ -1102,17 +1115,33 @@ pub(crate) enum XBoundaryMode<T: Real> {
     AsymptoticReset,
 }
 
-/// Reusable 2D `(x, v)` SVJ ADI-PIDE operator and Thomas LU cache.
-///
-/// Precomputes directional tridiagonal stencils `(A1, A2)` and factors
-/// $(I - \theta h A_1)$ and $(I - \theta h A_2)$ ONCE per unique `(h, theta, bar_lambda)`,
-/// reusing those exact LU factors across HV/MCS predictor–corrector stages, fixed-point
-/// jump/LCP iterations, uniform time steps, and all $N_Z$ Cliquet slices.
-pub(crate) struct SvjAdiStepper2D<T: Real> {
-    pub(crate) gx: SinhGrid1D,
-    pub(crate) gv: SinhGrid1D,
-    pub(crate) nx: usize,
-    pub(crate) nv: usize,
+/// In-place Thomas LU factorization of a tridiagonal system `(lo, di, tri)`.
+fn factor_tridiag_in_place<T: Real>(
+    lo: &[T],
+    di: &mut [T],
+    tri: &mut [T],
+    err_msg: &'static str,
+) -> Result<(), SvjPideError> {
+    let n = di.len();
+    let piv0 = di[0];
+    if !piv0.all_lanes_finite() || piv0.val().abs() < 1e-15 {
+        return Err(SvjPideError::NonFiniteResult(err_msg));
+    }
+    tri[0] = if n > 1 { tri[0] / piv0 } else { T::zero() };
+    for i in 1..n {
+        let piv = di[i] - lo[i] * tri[i - 1];
+        if !piv.all_lanes_finite() || piv.val().abs() < 1e-15 {
+            return Err(SvjPideError::NonFiniteResult(err_msg));
+        }
+        di[i] = piv;
+        tri[i] = if i + 1 < n { tri[i] / piv } else { T::zero() };
+    }
+    Ok(())
+}
+
+struct SvjAdiOps2D<T: Real> {
+    nx: usize,
+    nv: usize,
     use_upwinding: bool,
     // Precomputed explicit operators (A1 per (i,j), A2 per j).
     a1_lo: Vec<T>,
@@ -1128,7 +1157,10 @@ pub(crate) struct SvjAdiStepper2D<T: Real> {
     v_lo: Vec<T>,
     v_di: Vec<T>,
     v_tri: Vec<T>,
-    // Scratch arrays for ADI stages and sweeps.
+    cached_key: Option<(u64, u64, u64, bool)>,
+}
+
+struct SvjAdiScratch2D<T: Real> {
     a0: Vec<T>,
     a1: Vec<T>,
     a2: Vec<T>,
@@ -1144,19 +1176,12 @@ pub(crate) struct SvjAdiStepper2D<T: Real> {
     r2: Vec<T>,
     x_b: Vec<T>,
     x_sol: Vec<T>,
-    // Track whether operator & LU cache match current step.
-    cached_key: Option<(u64, u64, u64, bool)>,
-    force_refactor: bool,
 }
 
-impl<T: Real> SvjAdiStepper2D<T> {
-    pub(crate) fn new(gx: SinhGrid1D, gv: SinhGrid1D, use_upwinding: bool) -> Self {
-        let nx = gx.nodes.len();
-        let nv = gv.nodes.len();
+impl<T: Real> SvjAdiOps2D<T> {
+    fn new(nx: usize, nv: usize, use_upwinding: bool) -> Self {
         let n = nx * nv;
         Self {
-            gx,
-            gv,
             nx,
             nv,
             use_upwinding,
@@ -1172,31 +1197,15 @@ impl<T: Real> SvjAdiStepper2D<T> {
             v_lo: vec![T::zero(); nv],
             v_di: vec![T::one(); nv],
             v_tri: vec![T::zero(); nv],
-            a0: vec![T::zero(); n],
-            a1: vec![T::zero(); n],
-            a2: vec![T::zero(); n],
-            y0: vec![T::zero(); n],
-            rhs1: vec![T::zero(); n],
-            y1: vec![T::zero(); n],
-            rhs2: vec![T::zero(); n],
-            y2: vec![T::zero(); n],
-            a0_y2: vec![T::zero(); n],
-            a1_y2: vec![T::zero(); n],
-            a2_y2: vec![T::zero(); n],
-            r1: vec![T::zero(); n],
-            r2: vec![T::zero(); n],
-            x_b: vec![T::zero(); nx],
-            x_sol: vec![T::zero(); nx],
             cached_key: None,
-            force_refactor: false,
         }
     }
 
-    /// Prepare (or reuse) directional stencil matrices and Thomas LU factorizations
-    /// for step size `h`, implicitness `th`, and step-average jump intensity `bar_lambda`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_step(
+    fn prepare_step(
         &mut self,
+        gx: &SinhGrid1D,
+        gv: &SinhGrid1D,
         params: &SvjPideParams<T>,
         kappa_j: T,
         bar_lambda: T,
@@ -1211,7 +1220,7 @@ impl<T: Real> SvjAdiStepper2D<T> {
             bar_lambda.val().to_bits(),
             is_asymptotic_bc,
         );
-        if !always_rebuild && !self.force_refactor && self.cached_key == Some(key) {
+        if !always_rebuild && self.cached_key == Some(key) {
             return Ok(());
         }
 
@@ -1224,50 +1233,43 @@ impl<T: Real> SvjAdiStepper2D<T> {
         let z = th * h;
 
         // 1. Build A1 (x-direction) and factor (I - z * A1) for each variance row j.
-        for j in 0..nv {
-            let v = T::from_f64(self.gv.nodes[j]);
+        for (j, &v_node) in gv.nodes.iter().enumerate().take(nv) {
+            let v = T::from_f64(v_node);
             let mu_x = drift_base - T::from_f64(0.5) * v;
             let diff_x = T::from_f64(0.5) * v;
 
             let row_off = j * nx;
-            if is_asymptotic_bc {
-                // Zero-Neumann / asymptotic boundary in y: A1 = -0.5 * r * u (plus explicit B_R term).
-                self.a1_lo[j] = T::zero();
-                self.a1_di[j] = -half_r;
-                self.a1_up[j] = T::zero();
-                self.a1_lo[(nx - 1) * nv + j] = T::zero();
-                self.a1_di[(nx - 1) * nv + j] = -half_r;
-                self.a1_up[(nx - 1) * nv + j] = T::zero();
-                self.x_lo[row_off] = T::zero();
-                self.x_di[row_off] = T::one() + z * half_r;
-                self.x_tri[row_off] = T::zero();
+            let edge_a1 = if is_asymptotic_bc { -half_r } else { T::zero() };
+            let edge_x_di = if is_asymptotic_bc {
+                T::one() + z * half_r
             } else {
-                self.a1_lo[j] = T::zero();
-                self.a1_di[j] = T::zero();
-                self.a1_up[j] = T::zero();
-                self.a1_lo[(nx - 1) * nv + j] = T::zero();
-                self.a1_di[(nx - 1) * nv + j] = T::zero();
-                self.a1_up[(nx - 1) * nv + j] = T::zero();
-                self.x_lo[row_off] = T::zero();
-                self.x_di[row_off] = T::one();
-                self.x_tri[row_off] = T::zero();
+                T::one()
+            };
+            for &edge_i in &[0, nx - 1] {
+                let id = edge_i * nv + j;
+                self.a1_lo[id] = T::zero();
+                self.a1_di[id] = edge_a1;
+                self.a1_up[id] = T::zero();
+                self.x_lo[row_off + edge_i] = T::zero();
+                self.x_di[row_off + edge_i] = edge_x_di;
+                self.x_tri[row_off + edge_i] = T::zero();
             }
 
             for i in 1..nx - 1 {
-                let hm = self.gx.nodes[i] - self.gx.nodes[i - 1];
-                let hp = self.gx.nodes[i + 1] - self.gx.nodes[i];
+                let hm = gx.nodes[i] - gx.nodes[i - 1];
+                let hp = gx.nodes[i + 1] - gx.nodes[i];
                 let (l, d, u) = stencil_1d(
                     mu_x,
                     diff_x,
                     reaction_x,
                     hm,
                     hp,
-                    self.gx.first_minus[i],
-                    self.gx.first_zero[i],
-                    self.gx.first_plus[i],
-                    self.gx.second_minus[i],
-                    self.gx.second_zero[i],
-                    self.gx.second_plus[i],
+                    gx.first_minus[i],
+                    gx.first_zero[i],
+                    gx.first_plus[i],
+                    gx.second_minus[i],
+                    gx.second_zero[i],
+                    gx.second_plus[i],
                     self.use_upwinding,
                 );
                 let id = i * nv + j;
@@ -1278,46 +1280,20 @@ impl<T: Real> SvjAdiStepper2D<T> {
                 self.x_di[row_off + i] = T::one() - z * d;
                 self.x_tri[row_off + i] = -z * u;
             }
-            if is_asymptotic_bc {
-                self.x_lo[row_off + nx - 1] = T::zero();
-                self.x_di[row_off + nx - 1] = T::one() + z * half_r;
-                self.x_tri[row_off + nx - 1] = T::zero();
-            } else {
-                self.x_lo[row_off + nx - 1] = T::zero();
-                self.x_di[row_off + nx - 1] = T::one();
-                self.x_tri[row_off + nx - 1] = T::zero();
-            }
 
-            // Thomas LU factorization in-place for row j.
-            let piv0 = self.x_di[row_off];
-            if !piv0.all_lanes_finite() || piv0.val().abs() < 1e-15 {
-                return Err(SvjPideError::NonFiniteResult(
-                    "singular x-sweep pivot in SVJ ADI",
-                ));
-            }
-            self.x_tri[row_off] /= piv0;
-            for i in 1..nx {
-                let piv =
-                    self.x_di[row_off + i] - self.x_lo[row_off + i] * self.x_tri[row_off + i - 1];
-                if !piv.all_lanes_finite() || piv.val().abs() < 1e-15 {
-                    return Err(SvjPideError::NonFiniteResult(
-                        "singular x-sweep pivot in SVJ ADI",
-                    ));
-                }
-                self.x_di[row_off + i] = piv;
-                self.x_tri[row_off + i] = if i + 1 < nx {
-                    self.x_tri[row_off + i] / piv
-                } else {
-                    T::zero()
-                };
-            }
+            factor_tridiag_in_place(
+                &self.x_lo[row_off..row_off + nx],
+                &mut self.x_di[row_off..row_off + nx],
+                &mut self.x_tri[row_off..row_off + nx],
+                "singular x-sweep pivot in SVJ ADI",
+            )?;
         }
 
         // 2. Build A2 (v-direction) and factor (I - z * A2) once across all x rows.
         for j in 0..nv {
-            let v = T::from_f64(self.gv.nodes[j]);
+            let v = T::from_f64(gv.nodes[j]);
             if j == 0 {
-                let dv = self.gv.nodes[1] - self.gv.nodes[0];
+                let dv = gv.nodes[1] - gv.nodes[0];
                 let up_coeff = params.kappa * params.theta / dv;
                 self.a2_lo[0] = T::zero();
                 self.a2_di[0] = -up_coeff - half_r;
@@ -1328,8 +1304,8 @@ impl<T: Real> SvjAdiStepper2D<T> {
                 self.a2_di[j] = -half_r;
                 self.a2_up[j] = T::zero();
             } else {
-                let hm = self.gv.nodes[j] - self.gv.nodes[j - 1];
-                let hp = self.gv.nodes[j + 1] - self.gv.nodes[j];
+                let hm = gv.nodes[j] - gv.nodes[j - 1];
+                let hp = gv.nodes[j + 1] - gv.nodes[j];
                 let mu_v = params.kappa * (params.theta - v);
                 let diff_v = half_sv2 * v;
                 let (l, d, u) = stencil_1d(
@@ -1338,12 +1314,12 @@ impl<T: Real> SvjAdiStepper2D<T> {
                     half_r,
                     hm,
                     hp,
-                    self.gv.first_minus[j],
-                    self.gv.first_zero[j],
-                    self.gv.first_plus[j],
-                    self.gv.second_minus[j],
-                    self.gv.second_zero[j],
-                    self.gv.second_plus[j],
+                    gv.first_minus[j],
+                    gv.first_zero[j],
+                    gv.first_plus[j],
+                    gv.second_minus[j],
+                    gv.second_zero[j],
+                    gv.second_plus[j],
                     self.use_upwinding,
                 );
                 self.a2_lo[j] = l;
@@ -1354,40 +1330,23 @@ impl<T: Real> SvjAdiStepper2D<T> {
             self.v_di[j] = T::one() - z * self.a2_di[j];
             self.v_tri[j] = -z * self.a2_up[j];
         }
-        let piv0 = self.v_di[0];
-        if !piv0.all_lanes_finite() || piv0.val().abs() < 1e-15 {
-            return Err(SvjPideError::NonFiniteResult(
-                "singular v-sweep pivot in SVJ ADI",
-            ));
-        }
-        self.v_tri[0] = if nv > 1 {
-            self.v_tri[0] / piv0
-        } else {
-            T::zero()
-        };
-        for j in 1..nv {
-            let piv = self.v_di[j] - self.v_lo[j] * self.v_tri[j - 1];
-            if !piv.all_lanes_finite() || piv.val().abs() < 1e-15 {
-                return Err(SvjPideError::NonFiniteResult(
-                    "singular v-sweep pivot in SVJ ADI",
-                ));
-            }
-            self.v_di[j] = piv;
-            self.v_tri[j] = if j + 1 < nv {
-                self.v_tri[j] / piv
-            } else {
-                T::zero()
-            };
-        }
+        factor_tridiag_in_place(
+            &self.v_lo,
+            &mut self.v_di,
+            &mut self.v_tri,
+            "singular v-sweep pivot in SVJ ADI",
+        )?;
 
         self.cached_key = Some(key);
-        self.force_refactor = false;
         Ok(())
     }
 
     /// Evaluate explicit split operators `(a0, a1, a2)` applied to `u`.
+    #[allow(clippy::too_many_arguments)]
     fn apply_operators(
         &self,
+        gx: &SinhGrid1D,
+        gv: &SinhGrid1D,
         u: &[T],
         params: &SvjPideParams<T>,
         bc: XBoundaryMode<T>,
@@ -1410,11 +1369,7 @@ impl<T: Real> SvjAdiStepper2D<T> {
         for i in i_start..i_end {
             let is_interior_x = i > 0 && i + 1 < nx;
             let xa = if is_interior_x {
-                [
-                    self.gx.first_minus[i],
-                    self.gx.first_zero[i],
-                    self.gx.first_plus[i],
-                ]
+                [gx.first_minus[i], gx.first_zero[i], gx.first_plus[i]]
             } else {
                 [0.0; 3]
             };
@@ -1443,12 +1398,8 @@ impl<T: Real> SvjAdiStepper2D<T> {
 
                 // A0 (mixed cross derivative) strictly on interior.
                 if is_interior_x && j > 0 && j + 1 < nv {
-                    let cross = rho_sv * self.gv.nodes[j];
-                    let va = [
-                        self.gv.first_minus[j],
-                        self.gv.first_zero[j],
-                        self.gv.first_plus[j],
-                    ];
+                    let cross = rho_sv * gv.nodes[j];
+                    let va = [gv.first_minus[j], gv.first_zero[j], gv.first_plus[j]];
                     let mut sum = T::zero();
                     for (di, &wx) in xa.iter().enumerate() {
                         let base = (i + di - 1) * nv + j - 1;
@@ -1529,6 +1480,75 @@ impl<T: Real> SvjAdiStepper2D<T> {
             }
         }
     }
+}
+
+/// Reusable 2D `(x, v)` SVJ ADI-PIDE operator and Thomas LU cache.
+///
+/// Precomputes directional tridiagonal stencils `(A1, A2)` and factors
+/// $(I - \theta h A_1)$ and $(I - \theta h A_2)$ ONCE per unique `(h, theta, bar_lambda)`,
+/// reusing those exact LU factors across HV/MCS predictor–corrector stages, fixed-point
+/// jump/LCP iterations, uniform time steps, and all $N_Z$ Cliquet slices.
+pub(crate) struct SvjAdiStepper2D<T: Real> {
+    pub(crate) gx: SinhGrid1D,
+    pub(crate) gv: SinhGrid1D,
+    ops: SvjAdiOps2D<T>,
+    scratch: SvjAdiScratch2D<T>,
+}
+
+impl<T: Real> SvjAdiStepper2D<T> {
+    pub(crate) fn new(gx: SinhGrid1D, gv: SinhGrid1D, use_upwinding: bool) -> Self {
+        let nx = gx.nodes.len();
+        let nv = gv.nodes.len();
+        let n = nx * nv;
+        Self {
+            gx,
+            gv,
+            ops: SvjAdiOps2D::new(nx, nv, use_upwinding),
+            scratch: SvjAdiScratch2D {
+                a0: vec![T::zero(); n],
+                a1: vec![T::zero(); n],
+                a2: vec![T::zero(); n],
+                y0: vec![T::zero(); n],
+                rhs1: vec![T::zero(); n],
+                y1: vec![T::zero(); n],
+                rhs2: vec![T::zero(); n],
+                y2: vec![T::zero(); n],
+                a0_y2: vec![T::zero(); n],
+                a1_y2: vec![T::zero(); n],
+                a2_y2: vec![T::zero(); n],
+                r1: vec![T::zero(); n],
+                r2: vec![T::zero(); n],
+                x_b: vec![T::zero(); nx],
+                x_sol: vec![T::zero(); nx],
+            },
+        }
+    }
+
+    /// Prepare (or reuse) directional stencil matrices and Thomas LU factorizations
+    /// for step size `h`, implicitness `th`, and step-average jump intensity `bar_lambda`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_step(
+        &mut self,
+        params: &SvjPideParams<T>,
+        kappa_j: T,
+        bar_lambda: T,
+        h: T,
+        th: T,
+        is_asymptotic_bc: bool,
+        always_rebuild: bool,
+    ) -> Result<(), SvjPideError> {
+        self.ops.prepare_step(
+            &self.gx,
+            &self.gv,
+            params,
+            kappa_j,
+            bar_lambda,
+            h,
+            th,
+            is_asymptotic_bc,
+            always_rebuild,
+        )
+    }
 
     /// Precompute explicit `A0 u^n, A1 u^n, A2 u^n` into internal scratch for a time step.
     pub(crate) fn compute_base_operators(
@@ -1537,19 +1557,16 @@ impl<T: Real> SvjAdiStepper2D<T> {
         params: &SvjPideParams<T>,
         bc: XBoundaryMode<T>,
     ) {
-        let nx = self.nx;
-        let nv = self.nv;
-        let n = nx * nv;
-        let mut a0 = std::mem::take(&mut self.a0);
-        let mut a1 = std::mem::take(&mut self.a1);
-        let mut a2 = std::mem::take(&mut self.a2);
-        a0.resize(n, T::zero());
-        a1.resize(n, T::zero());
-        a2.resize(n, T::zero());
-        self.apply_operators(u_old, params, bc, &mut a0, &mut a1, &mut a2);
-        self.a0 = a0;
-        self.a1 = a1;
-        self.a2 = a2;
+        self.ops.apply_operators(
+            &self.gx,
+            &self.gv,
+            u_old,
+            params,
+            bc,
+            &mut self.scratch.a0,
+            &mut self.scratch.a1,
+            &mut self.scratch.a2,
+        );
     }
 
     /// Execute one ADI predictor–corrector pass with explicit source `source` (jump + LCP)
@@ -1566,90 +1583,85 @@ impl<T: Real> SvjAdiStepper2D<T> {
         bc: XBoundaryMode<T>,
         out: &mut [T],
     ) {
-        let n = self.nx * self.nv;
+        let ops = &self.ops;
+        let sc = &mut self.scratch;
+        let n = ops.nx * ops.nv;
         let z = th * h;
         for k in 0..n {
-            let y0 = u_old[k] + h * (self.a0[k] + self.a1[k] + self.a2[k] + source[k]);
-            self.y0[k] = y0;
-            self.rhs1[k] = y0 - z * self.a1[k];
+            let y0 = u_old[k] + h * (sc.a0[k] + sc.a1[k] + sc.a2[k] + source[k]);
+            sc.y0[k] = y0;
+            sc.rhs1[k] = y0 - z * sc.a1[k];
         }
-        let mut x_b = std::mem::take(&mut self.x_b);
-        let mut x_sol = std::mem::take(&mut self.x_sol);
-        let mut y1 = std::mem::take(&mut self.y1);
-        let mut y2 = std::mem::take(&mut self.y2);
 
-        self.solve_x(&self.rhs1, bc, &mut x_b, &mut x_sol, &mut y1);
+        ops.solve_x(&sc.rhs1, bc, &mut sc.x_b, &mut sc.x_sol, &mut sc.y1);
         for k in 0..n {
-            self.rhs2[k] = y1[k] - z * self.a2[k];
+            sc.rhs2[k] = sc.y1[k] - z * sc.a2[k];
         }
-        self.solve_v(&self.rhs2, bc, &mut y2);
+        ops.solve_v(&sc.rhs2, bc, &mut sc.y2);
 
         match scheme {
             AdiScheme::Douglas => {
-                out.copy_from_slice(&y2);
+                out.copy_from_slice(&sc.y2);
             }
             _ => {
-                let mut a0_y2 = std::mem::take(&mut self.a0_y2);
-                let mut a1_y2 = std::mem::take(&mut self.a1_y2);
-                let mut a2_y2 = std::mem::take(&mut self.a2_y2);
-                self.apply_operators(&y2, params, bc, &mut a0_y2, &mut a1_y2, &mut a2_y2);
+                ops.apply_operators(
+                    &self.gx,
+                    &self.gv,
+                    &sc.y2,
+                    params,
+                    bc,
+                    &mut sc.a0_y2,
+                    &mut sc.a1_y2,
+                    &mut sc.a2_y2,
+                );
 
                 match scheme {
                     AdiScheme::CraigSneyd => {
                         let half_h = h * 0.5;
                         for k in 0..n {
-                            let y0_t = self.y0[k] + half_h * (a0_y2[k] - self.a0[k]);
-                            self.r1[k] = y0_t - z * self.a1[k];
+                            let y0_t = sc.y0[k] + half_h * (sc.a0_y2[k] - sc.a0[k]);
+                            sc.r1[k] = y0_t - z * sc.a1[k];
                         }
                     }
                     AdiScheme::ModifiedCraigSneyd => {
                         let half_minus_th = T::from_f64(0.5) - th;
                         for k in 0..n {
-                            let da0 = a0_y2[k] - self.a0[k];
-                            let dl = da0 + (a1_y2[k] - self.a1[k]) + (a2_y2[k] - self.a2[k]);
-                            let y0_h = self.y0[k] + z * da0 + half_minus_th * h * dl;
-                            self.r1[k] = y0_h - z * self.a1[k];
+                            let da0 = sc.a0_y2[k] - sc.a0[k];
+                            let dl = da0 + (sc.a1_y2[k] - sc.a1[k]) + (sc.a2_y2[k] - sc.a2[k]);
+                            let y0_h = sc.y0[k] + z * da0 + half_minus_th * h * dl;
+                            sc.r1[k] = y0_h - z * sc.a1[k];
                         }
                     }
                     AdiScheme::HundsdorferVerwer => {
                         let half_h = h * 0.5;
                         for k in 0..n {
-                            let dl = (a0_y2[k] - self.a0[k])
-                                + (a1_y2[k] - self.a1[k])
-                                + (a2_y2[k] - self.a2[k]);
-                            let y0_t = self.y0[k] + half_h * dl;
-                            self.r1[k] = y0_t - z * a1_y2[k];
+                            let dl = (sc.a0_y2[k] - sc.a0[k])
+                                + (sc.a1_y2[k] - sc.a1[k])
+                                + (sc.a2_y2[k] - sc.a2[k]);
+                            let y0_t = sc.y0[k] + half_h * dl;
+                            sc.r1[k] = y0_t - z * sc.a1_y2[k];
                         }
                     }
                     AdiScheme::Douglas => unreachable!(),
                 }
 
-                self.solve_x(&self.r1, bc, &mut x_b, &mut x_sol, &mut y1);
+                ops.solve_x(&sc.r1, bc, &mut sc.x_b, &mut sc.x_sol, &mut sc.y1);
                 match scheme {
                     AdiScheme::HundsdorferVerwer => {
                         for k in 0..n {
-                            self.r2[k] = y1[k] - z * a2_y2[k];
+                            sc.r2[k] = sc.y1[k] - z * sc.a2_y2[k];
                         }
                     }
                     AdiScheme::CraigSneyd | AdiScheme::ModifiedCraigSneyd => {
                         for k in 0..n {
-                            self.r2[k] = y1[k] - z * self.a2[k];
+                            sc.r2[k] = sc.y1[k] - z * sc.a2[k];
                         }
                     }
                     AdiScheme::Douglas => unreachable!(),
                 }
-                self.solve_v(&self.r2, bc, out);
-
-                self.a0_y2 = a0_y2;
-                self.a1_y2 = a1_y2;
-                self.a2_y2 = a2_y2;
+                ops.solve_v(&sc.r2, bc, out);
             }
         }
-
-        self.x_b = x_b;
-        self.x_sol = x_sol;
-        self.y1 = y1;
-        self.y2 = y2;
     }
 }
 

@@ -185,17 +185,7 @@ impl<T: Real> PiecewiseVolSchedule<T> {
 
     /// Builds sorted partition points covering $[0, T]$ from this schedule's pillar knots.
     pub(crate) fn partition_to(&self, cap_t: f64) -> Vec<f64> {
-        let mut pts = Vec::with_capacity(self.times.len() + 2);
-        pts.push(0.0);
-        for &tk in &self.times {
-            if tk > 1e-15 && tk < cap_t - 1e-15 {
-                pts.push(tk);
-            }
-        }
-        if cap_t > 0.0 {
-            pts.push(cap_t);
-        }
-        pts
+        sub_knots(&[&self.times], 0.0, cap_t)
     }
 }
 
@@ -292,6 +282,26 @@ impl<T: Real> FxSkewSpec<T> {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Projects skew parameters to primal `f64` for zero-AD Stage-1 Monte Carlo simulation.
+    pub(crate) fn to_primal_f64(&self) -> FxSkewSpec<f64> {
+        match self {
+            Self::FlatLognormal => FxSkewSpec::FlatLognormal,
+            Self::DisplacedCev { beta, shift } => FxSkewSpec::DisplacedCev {
+                beta: beta.val(),
+                shift: shift.val(),
+            },
+            Self::LocalVolGrid {
+                times,
+                spots,
+                values,
+            } => FxSkewSpec::LocalVolGrid {
+                times: times.clone(),
+                spots: spots.clone(),
+                values: values.iter().map(|v| v.val()).collect(),
+            },
         }
     }
 
@@ -877,26 +887,7 @@ fn interval_3f_fx_variance<T: Real>(
 }
 
 pub(crate) fn merged_knots(schedules: &[&[f64]], cap_t: f64) -> Vec<f64> {
-    let mut pts = Vec::new();
-    pts.push(0.0);
-    for sched in schedules {
-        for &tk in *sched {
-            if tk > 1e-15 && tk < cap_t - 1e-15 {
-                pts.push(tk);
-            }
-        }
-    }
-    if cap_t > 0.0 {
-        pts.push(cap_t);
-    }
-    pts.sort_by(|a, b| a.total_cmp(b));
-    let mut out = Vec::with_capacity(pts.len());
-    for p in pts {
-        if out.last().is_none_or(|&prev| p - prev > 1e-14) {
-            out.push(p);
-        }
-    }
-    out
+    sub_knots(schedules, 0.0, cap_t)
 }
 
 // =============================================================================
@@ -1194,6 +1185,9 @@ pub fn calibrate_3f_xccy_fx_vols<T: Real>(
 }
 
 fn sub_knots(schedules: &[&[f64]], lo: f64, hi: f64) -> Vec<f64> {
+    if hi <= lo + 1e-15 {
+        return vec![lo];
+    }
     let mut pts = vec![lo];
     for sched in schedules {
         for &tk in *sched {

@@ -1,7 +1,11 @@
 //! Extended statistical timing and hard numerical/AD parity benchmark suites covering
-//! Sprint 3 (`fx_slv_tarf_adi`, `fmm_rfr_sv`, `dated_jy3f`) and Sprint 4 (`cam_heston_sv`,
-//! `svj_pide`, `xccy_prdc_3f`, `stochastic_credit_callable_bond`,
-//! `schwartz_smith_storage_swing_2f`, and `cg_xva` MPoR-CSA/WWR/KVA/Pre-Deal/KKT).
+//! FX Heston-SLV TARF ADI (`fx_slv_tarf_adi`), multi-curve RFR SV FMM (`fmm_rfr_sv`),
+//! dated 3F Jarrow-Yildirim inflation (`dated_jy3f`), multi-currency CAM Heston SV
+//! (`cross_asset_model::heston_sv`), 2D Bates/Kou SVJ ADI-PIDE (`svj_pide`), 3F hybrid
+//! XCCY PRDC/Bermudan (`xccy_prdc_3f`), 2F SSRD callable bond
+//! (`stochastic_credit_callable_bond`), 2F seasonal gas storage/swing
+//! (`schwartz_smith_storage_swing_2f`), and enhanced MPoR-CSA/WWR/KVA/pre-deal/KKT XVA
+//! (`cg_xva_csa_wwr_predeal`).
 //!
 //! Registered in [`crate::extended_parity_suite_registry`] separately from the
 //! frozen 210-suite [`crate::benchmark_suite_registry`].
@@ -10,8 +14,8 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use crate::harness::{
-    BenchConfig, ComparisonRow, def_ordered_forwarders, patch_row_parity, run_comparison_ordered,
-    zero_sample_row,
+    BenchConfig, ComparisonRow, configured_counts, def_ordered_forwarders, patch_row_parity,
+    run_comparison_ordered, zero_sample_row,
 };
 use ql_ad::{Dual, Real};
 use ql_commodities::{
@@ -64,37 +68,103 @@ fn ymd(y: i32, m: u8, d: u8) -> Date {
     Date::from_ymd(y, m, d).expect("valid date")
 }
 
-fn bench_pair<B, S>(
+#[allow(clippy::too_many_arguments)]
+fn bench_parity_pair(
     id: &'static str,
     desc: &'static str,
     tol: f64,
+    tag: &str,
     rev: bool,
-    base: impl Fn() -> (B, f64),
-    sota: impl Fn() -> (S, f64),
-) -> Option<(ComparisonRow, B, S)> {
+    weights: &[f64],
+    base: impl Fn() -> Vec<f64>,
+    sota: impl Fn() -> Vec<f64>,
+) -> ComparisonRow {
     let cfg = BenchConfig::one_per_sample(1, 5);
     if cfg.samples == 0 {
-        return None;
+        return zero_sample_row(id, desc, tol);
     }
     let (mut lb, mut ls) = (None, None);
-    let row = run_comparison_ordered(
+    let mut row = run_comparison_ordered(
         id,
         desc,
         cfg,
         tol,
         rev,
         || {
-            let (t, s) = base();
-            lb = Some(t);
+            let out = base();
+            let s = weighted_checksum(&out, weights);
+            lb = Some(out);
             s
         },
         || {
-            let (t, s) = sota();
-            ls = Some(t);
+            let out = sota();
+            let s = weighted_checksum(&out, weights);
+            ls = Some(out);
             s
         },
     );
-    Some((row, lb?, ls?))
+    let (Some(b), Some(s)) = (lb, ls) else {
+        return zero_sample_row(id, desc, tol);
+    };
+    let md = max_rel_diff(&s, &b, tol, tag);
+    patch_row_parity(&mut row, md);
+    row
+}
+
+fn weighted_checksum(out: &[f64], weights: &[f64]) -> f64 {
+    debug_assert_eq!(out.len(), weights.len());
+    out.iter().zip(weights).map(|(&v, &w)| v * w).sum::<f64>() / out.len() as f64
+}
+
+fn central_fd_vec<const N: usize, const M: usize>(
+    out: &mut Vec<f64>,
+    x0: [f64; N],
+    h: [f64; N],
+    mut f: impl FnMut([f64; N]) -> [f64; M],
+) {
+    let x0 = black_box(x0);
+    let h = black_box(h);
+    out.extend_from_slice(&f(x0));
+    for j in 0..N {
+        let (mut up, mut dn) = (x0, x0);
+        up[j] += h[j];
+        dn[j] -= h[j];
+        let (vp, vm) = (f(up), f(dn));
+        let inv = 0.5 / h[j];
+        for k in 0..M {
+            out.push((vp[k] - vm[k]) * inv);
+        }
+    }
+}
+
+fn dual_unpack_vec<const N: usize, const M: usize>(
+    out: &mut Vec<f64>,
+    x0: [f64; N],
+    mut f: impl FnMut([Dual<N>; N]) -> [Dual<N>; M],
+) {
+    let x0 = black_box(x0);
+    let d: [Dual<N>; N] = std::array::from_fn(|i| Dual::variable(x0[i], i));
+    let vs = f(d);
+    for v in vs {
+        out.push(v.val);
+    }
+    for j in 0..N {
+        for v in vs {
+            out.push(v.d[j]);
+        }
+    }
+}
+
+fn central_fd_clone<S: Clone>(
+    s: &S,
+    h: f64,
+    mut bump: impl FnMut(&mut S, f64),
+    mut f: impl FnMut(&S) -> f64,
+) -> f64 {
+    let (mut up, mut dn) = (s.clone(), s.clone());
+    bump(&mut up, h);
+    bump(&mut dn, -h);
+    (f(&up) - f(&dn)) / (2.0 * h)
 }
 
 fn max_rel_diff(sota: &[f64], base: &[f64], lim: f64, tag: &str) -> f64 {
@@ -112,7 +182,7 @@ fn max_rel_diff(sota: &[f64], base: &[f64], lim: f64, tag: &str) -> f64 {
 }
 
 // ============================================================================
-// Extended Suite 26: Sprint 3 FX Heston-SLV TARF ADI + FMM RFR SV + Dated JY 3F
+// Extended Suite 26: FX Heston-SLV TARF ADI + FMM RFR SV + Dated JY 3F
 // ============================================================================
 
 fn lift_slv_cal<T: Real>(
@@ -383,6 +453,24 @@ impl Jy3fBenchCtx {
     }
 }
 
+fn eval_ext_26<T: Real>(
+    base_cal: &ql_fx::FxSlvAdiCalibration<f64>,
+    tarf_cfg: &FxSlvTarfAdiConfig,
+    jy: &Jy3fBenchCtx,
+    xs: [T; 3],
+) -> [T; 3] {
+    let c = T::from_f64;
+    [
+        eval_sprint3_tarf(base_cal, tarf_cfg, xs[0], xs[1], xs[2]),
+        eval_sprint3_fmm(
+            c(0.032) + xs[2] - c(0.03),
+            c(0.036) + xs[2] - c(0.03),
+            T::one() + xs[1] - c(0.025),
+        ),
+        jy.eval_lpi(xs[2] - c(0.03), xs[2], c(0.022) + (xs[1] - c(0.025)) * 0.2),
+    ]
+}
+
 pub fn benchmark_sprint3_fx_slv_fmm_rfr_sv_and_jy3f_parity_ordered(
     scale: usize,
     reversed: bool,
@@ -390,6 +478,9 @@ pub fn benchmark_sprint3_fx_slv_fmm_rfr_sv_and_jy3f_parity_ordered(
     let id = "ext_26_sprint3_fx_slv_tarf_fmm_rfr_sv_and_jy3f_parity";
     let desc = "Single-pass Dual<3> FX Heston-SLV TARF 3D ADI + multi-curve FMM RFR SV + Dated JY 3F LPI vs central bump-and-reprice FD";
     let tol = 5.0e-4;
+    if configured_counts(1, 5).1 == 0 {
+        return zero_sample_row(id, desc, tol);
+    }
     let p_slv = FxSlvHestonParams {
         spot: 1.10,
         r_dom: 0.03,
@@ -419,86 +510,85 @@ pub fn benchmark_sprint3_fx_slv_fmm_rfr_sv_and_jy3f_parity_ordered(
         rannacher_steps: 2,
     };
     let jy = Jy3fBenchCtx::new();
-
-    let eval_all_f64 = |xs: [f64; 3]| -> [f64; 3] {
-        [
-            eval_sprint3_tarf(&base_cal, &tarf_cfg, xs[0], xs[1], xs[2]),
-            eval_sprint3_fmm(
-                0.032 + xs[2] - 0.03,
-                0.036 + xs[2] - 0.03,
-                1.0 + xs[1] - 0.025,
-            ),
-            jy.eval_lpi(
-                xs[2] - 0.03,
-                0.03 + xs[2] - 0.03,
-                0.022 + (xs[1] - 0.025) * 0.2,
-            ),
-        ]
-    };
     let base_x = [1.10_f64, 0.025, 0.03];
     let h = [1e-4, 1e-5, 1e-5];
+    const WEIGHTS: [f64; 12] = [
+        1.0, 1.0, 1.0, // primals
+        1e-2, 1e-2, 1e-2, // spot partials
+        1e-4, 1e-4, 1e-4, // variance/vol partials
+        1e-4, 1e-4, 1e-4, // rate partials
+    ];
 
-    let base_fn = || {
-        let p0 = eval_all_f64(black_box(base_x));
-        let mut out = Vec::with_capacity(12);
-        out.extend_from_slice(&p0);
-        for j in 0..3 {
-            let mut up = base_x;
-            let mut dn = base_x;
-            up[j] += h[j];
-            dn[j] -= h[j];
-            let vp = eval_all_f64(up);
-            let vm = eval_all_f64(dn);
-            for k in 0..3 {
-                out.push((vp[k] - vm[k]) / (2.0 * h[j]));
-            }
-        }
-        let s: f64 = out.iter().sum();
-        (out, s)
-    };
-
-    let sota_fn = || {
-        let d = [
-            Dual::<3>::variable(base_x[0], 0),
-            Dual::<3>::variable(base_x[1], 1),
-            Dual::<3>::variable(base_x[2], 2),
-        ];
-        let v0 = eval_sprint3_tarf(&base_cal, &tarf_cfg, d[0], d[1], d[2]);
-        let v1 = eval_sprint3_fmm(
-            Dual::from_value(0.032) + d[2] - 0.03,
-            Dual::from_value(0.036) + d[2] - 0.03,
-            Dual::from_value(1.0) + d[1] - 0.025,
-        );
-        let v2 = jy.eval_lpi(
-            d[2] - 0.03,
-            d[2],
-            Dual::from_value(0.022) + (d[1] - 0.025) * 0.2,
-        );
-        let vs = [v0, v1, v2];
-        let mut out = Vec::with_capacity(12);
-        for v in vs {
-            out.push(v.val);
-        }
-        for j in 0..3 {
-            for v in vs {
-                out.push(v.d[j]);
-            }
-        }
-        let s: f64 = out.iter().sum();
-        (out, s)
-    };
-
-    let Some((mut row, base, sota)) = bench_pair(id, desc, tol, reversed, base_fn, sota_fn) else {
-        return zero_sample_row(id, desc, tol);
-    };
-    let md = max_rel_diff(&sota, &base, tol, "ext_26");
-    patch_row_parity(&mut row, md);
-    row
+    bench_parity_pair(
+        id,
+        desc,
+        tol,
+        "ext_26",
+        reversed,
+        &WEIGHTS,
+        || {
+            let mut out = Vec::with_capacity(12);
+            central_fd_vec(&mut out, base_x, h, |xs| {
+                eval_ext_26(&base_cal, &tarf_cfg, &jy, xs)
+            });
+            out
+        },
+        || {
+            let mut out = Vec::with_capacity(12);
+            dual_unpack_vec(&mut out, base_x, |xs| {
+                eval_ext_26(&base_cal, &tarf_cfg, &jy, xs)
+            });
+            out
+        },
+    )
 }
 
 // ============================================================================
-// Extended Suite 27: Sprint 4 Pillar 1 CAM Heston SV COS + Optimality IFT Calib
+// Extended Suite 27: Multi-Currency CAM Heston SV COS + Optimality IFT Calib
 // ============================================================================
+
+fn run_cam_fx_cal<T: Real>(
+    base_quotes: &[(f64, f64, bool, f64)],
+    cal_cfg: &CamHestonCalibrationConfig,
+    bumps: [T; 4],
+) -> [T; 4] {
+    let c = T::from_f64;
+    let dc = FlatForwardCurve::new(Date(0), c(0.035));
+    let fc = FlatForwardCurve::new(Date(0), c(0.015));
+    let ir_d = IrLgm1fParametrization::from_lgm_constant(c(0.04), c(0.010)).unwrap();
+    let ir_f = IrLgm1fParametrization::from_lgm_constant(c(0.03), c(0.008)).unwrap();
+    let init_fx = FxHestonComponent::try_new(c(1.20), c(0.032), c(1.8), c(0.024), c(0.28)).unwrap();
+    let qs: Vec<CamHestonSmileQuote<T>> = base_quotes
+        .iter()
+        .enumerate()
+        .map(|(i, &(e, k, is_call, p))| {
+            let bp = if i < 4 { c(p) + bumps[i] } else { c(p) };
+            CamHestonSmileQuote::price(e, c(k), is_call, bp)
+        })
+        .collect();
+    let res = calibrate_cam_fx_heston_smile(
+        &ir_d,
+        &ir_f,
+        &dc,
+        &fc,
+        &init_fx,
+        c(0.25),
+        c(-0.20),
+        c(0.15),
+        c(-0.30),
+        c(0.08),
+        c(-0.05),
+        &qs,
+        cal_cfg,
+    )
+    .expect("CAM FX Heston calib");
+    [
+        res.fx.v0(),
+        res.fx.theta(),
+        res.fx.sigma_v(),
+        res.rho_fx_var,
+    ]
+}
 
 pub fn benchmark_cam_heston_sv_cos_and_ift_calib_parity_ordered(
     scale: usize,
@@ -507,6 +597,9 @@ pub fn benchmark_cam_heston_sv_cos_and_ift_calib_parity_ordered(
     let id = "ext_27_sprint4_cam_heston_sv_cos_and_ift_calib_parity";
     let desc = "Single-pass Dual<4> CAM FX-Heston certified-COS optimality IFT calibration vs 8x central bump-and-reprice LM recalibration";
     let tol = 5.0e-4;
+    if configured_counts(1, 5).1 == 0 {
+        return zero_sample_row(id, desc, tol);
+    }
 
     let cos_cfg = CertifiedCosConfig {
         eps_trunc: if scale >= 5 { 1e-10 } else { 1e-9 },
@@ -542,126 +635,39 @@ pub fn benchmark_cam_heston_sv_cos_and_ift_calib_parity_ordered(
             base_quotes.push((exp, k, m >= 1.0, px));
         }
     }
-    let init_fx = FxHestonComponent::try_new(1.20, 0.032, 1.8, 0.024, 0.28).unwrap();
-    let run_cal_f64 = |bumps: [f64; 4]| -> [f64; 4] {
-        let qs: Vec<CamHestonSmileQuote<f64>> = base_quotes
-            .iter()
-            .enumerate()
-            .map(|(i, &(e, k, c, p))| {
-                let bp = if i < 4 { p + bumps[i] } else { p };
-                CamHestonSmileQuote::price(e, k, c, bp)
-            })
-            .collect();
-        let res = calibrate_cam_fx_heston_smile(
-            &ir_d, &ir_f, &dc, &fc, &init_fx, 0.25, -0.20, 0.15, -0.30, 0.08, -0.05, &qs, &cal_cfg,
-        )
-        .expect("CAM FX Heston calib");
-        [
-            res.fx.v0(),
-            res.fx.theta(),
-            res.fx.sigma_v(),
-            res.rho_fx_var,
-        ]
-    };
+    let h = [1e-5_f64; 4];
+    const WEIGHTS: [f64; 20] = [
+        1.0, 1.0, 1.0, 1.0, // calibrated parameters
+        1e-2, 1e-2, 1e-2, 1e-2, // quote-price partials
+        1e-2, 1e-2, 1e-2, 1e-2, 1e-2, 1e-2, 1e-2, 1e-2, 1e-2, 1e-2, 1e-2, 1e-2,
+    ];
 
-    let h = 1e-5_f64;
-    let base_fn = || {
-        let p0 = run_cal_f64(black_box([0.0; 4]));
-        let mut out = Vec::with_capacity(20);
-        out.extend_from_slice(&p0);
-        for q in 0..4 {
-            let mut up = [0.0; 4];
-            let mut dn = [0.0; 4];
-            up[q] = h;
-            dn[q] = -h;
-            let vp = run_cal_f64(up);
-            let vm = run_cal_f64(dn);
-            for a in 0..4 {
-                out.push((vp[a] - vm[a]) / (2.0 * h));
-            }
-        }
-        let s: f64 = out.iter().sum();
-        (out, s)
-    };
-
-    let sota_fn = || {
-        let dc_d = FlatForwardCurve::new(Date(0), Dual::<4>::from_value(0.035));
-        let fc_d = FlatForwardCurve::new(Date(0), Dual::<4>::from_value(0.015));
-        let ir_d_d = IrLgm1fParametrization::from_lgm_constant(
-            Dual::<4>::from_value(0.04),
-            Dual::from_value(0.010),
-        )
-        .unwrap();
-        let ir_f_d = IrLgm1fParametrization::from_lgm_constant(
-            Dual::<4>::from_value(0.03),
-            Dual::from_value(0.008),
-        )
-        .unwrap();
-        let init_d = FxHestonComponent::try_new(
-            Dual::<4>::from_value(1.20),
-            Dual::from_value(0.032),
-            Dual::from_value(1.8),
-            Dual::from_value(0.024),
-            Dual::from_value(0.28),
-        )
-        .unwrap();
-        let qs_d: Vec<CamHestonSmileQuote<Dual<4>>> = base_quotes
-            .iter()
-            .enumerate()
-            .map(|(i, &(e, k, c, p))| {
-                let pv = if i < 4 {
-                    Dual::<4>::variable(p, i)
-                } else {
-                    Dual::from_value(p)
-                };
-                CamHestonSmileQuote::price(e, Dual::from_value(k), c, pv)
-            })
-            .collect();
-        let res = calibrate_cam_fx_heston_smile(
-            &ir_d_d,
-            &ir_f_d,
-            &dc_d,
-            &fc_d,
-            &init_d,
-            Dual::from_value(0.25),
-            Dual::from_value(-0.20),
-            Dual::from_value(0.15),
-            Dual::from_value(-0.30),
-            Dual::from_value(0.08),
-            Dual::from_value(-0.05),
-            &qs_d,
-            &cal_cfg,
-        )
-        .expect("CAM FX Heston Dual<4> IFT");
-        let ps = [
-            res.fx.v0(),
-            res.fx.theta(),
-            res.fx.sigma_v(),
-            res.rho_fx_var,
-        ];
-        let mut out = Vec::with_capacity(20);
-        for p in ps {
-            out.push(p.val);
-        }
-        for q in 0..4 {
-            for p in ps {
-                out.push(p.d[q]);
-            }
-        }
-        let s: f64 = out.iter().sum();
-        (out, s)
-    };
-
-    let Some((mut row, base, sota)) = bench_pair(id, desc, tol, reversed, base_fn, sota_fn) else {
-        return zero_sample_row(id, desc, tol);
-    };
-    let md = max_rel_diff(&sota, &base, tol, "ext_27");
-    patch_row_parity(&mut row, md);
-    row
+    bench_parity_pair(
+        id,
+        desc,
+        tol,
+        "ext_27",
+        reversed,
+        &WEIGHTS,
+        || {
+            let mut out = Vec::with_capacity(20);
+            central_fd_vec(&mut out, [0.0; 4], h, |b| {
+                run_cam_fx_cal(&base_quotes, &cal_cfg, b)
+            });
+            out
+        },
+        || {
+            let mut out = Vec::with_capacity(20);
+            dual_unpack_vec(&mut out, [0.0; 4], |b| {
+                run_cam_fx_cal(&base_quotes, &cal_cfg, b)
+            });
+            out
+        },
+    )
 }
 
 // ============================================================================
-// Extended Suite 28: Sprint 4 Pillars 2 & 3 SVJ 2D ADI-PIDE LCP + 3F XCCY PRDC
+// Extended Suite 28: 2D Bates SVJ ADI-PIDE American LCP + 3F XCCY PRDC
 // ============================================================================
 
 fn eval_svj_american_put<T: Real>(eng: &SvjPideEngine, spot: T, r: T, v0: T, sigma_v: T) -> T {
@@ -734,6 +740,9 @@ pub fn benchmark_svj_pide_lcp_and_xccy_prdc_3f_adi_parity_ordered(
     let id = "ext_28_sprint4_svj_pide_lcp_and_xccy_prdc_3f_adi_parity";
     let desc = "Single-pass Dual<4> 2D Bates SVJ ADI-PIDE American LCP + Dual<3> 3F Hybrid PRDC 3D HV-ADI vs bump-and-reprice FD + Fourier";
     let tol = 5.0e-4;
+    if configured_counts(1, 5).1 == 0 {
+        return zero_sample_row(id, desc, tol);
+    }
 
     let svj_eng = SvjPideEngine::new(SvjAdiConfig {
         nx: if scale >= 5 { 61 } else { 45 },
@@ -787,59 +796,43 @@ pub fn benchmark_svj_pide_lcp_and_xccy_prdc_3f_adi_parity_ordered(
     let h_svj = [1e-2, 1e-4, 1e-4, 1e-4];
     let x_prdc = [145.0_f64, 0.015, 0.045];
     let h_prdc = [1e-2, 1e-4, 1e-4];
+    const WEIGHTS: [f64; 9] = [
+        1.0, 1e-2, 1e-4, 1e-4, 1e-4, // SVJ primal + spot/rate/vol partials
+        1.0, 1e-2, 1e-4, 1e-4, // PRDC primal + spot/rate partials
+    ];
 
-    let base_fn = || {
-        let p0 = eval_svj_american_put(&svj_eng, x_svj[0], x_svj[1], x_svj[2], x_svj[3]);
-        let q0 = eval_prdc_3f(&adi_cfg, x_prdc[0], x_prdc[1], x_prdc[2]);
-        let mut out = Vec::with_capacity(9);
-        out.push(p0);
-        for j in 0..4 {
-            let mut up = x_svj;
-            let mut dn = x_svj;
-            up[j] += h_svj[j];
-            dn[j] -= h_svj[j];
-            let vp = eval_svj_american_put(&svj_eng, up[0], up[1], up[2], up[3]);
-            let vm = eval_svj_american_put(&svj_eng, dn[0], dn[1], dn[2], dn[3]);
-            out.push((vp - vm) / (2.0 * h_svj[j]));
-        }
-        out.push(q0);
-        for j in 0..3 {
-            let mut up = x_prdc;
-            let mut dn = x_prdc;
-            up[j] += h_prdc[j];
-            dn[j] -= h_prdc[j];
-            let vp = eval_prdc_3f(&adi_cfg, up[0], up[1], up[2]);
-            let vm = eval_prdc_3f(&adi_cfg, dn[0], dn[1], dn[2]);
-            out.push((vp - vm) / (2.0 * h_prdc[j]));
-        }
-        let s: f64 = out.iter().sum();
-        (out, s)
-    };
-
-    let sota_fn = || {
-        let ds: [Dual<4>; 4] = std::array::from_fn(|i| Dual::variable(x_svj[i], i));
-        let pv = eval_svj_american_put(&svj_eng, ds[0], ds[1], ds[2], ds[3]);
-        let dp: [Dual<3>; 3] = std::array::from_fn(|i| Dual::variable(x_prdc[i], i));
-        let qv = eval_prdc_3f(&adi_cfg, dp[0], dp[1], dp[2]);
-        let mut out = Vec::with_capacity(9);
-        out.push(pv.val);
-        out.extend_from_slice(&pv.d);
-        out.push(qv.val);
-        out.extend_from_slice(&qv.d);
-        let s: f64 = out.iter().sum();
-        (out, s)
-    };
-
-    let Some((mut row, base, sota)) = bench_pair(id, desc, tol, reversed, base_fn, sota_fn) else {
-        return zero_sample_row(id, desc, tol);
-    };
-    let md = max_rel_diff(&sota, &base, tol, "ext_28");
-    patch_row_parity(&mut row, md);
-    row
+    bench_parity_pair(
+        id,
+        desc,
+        tol,
+        "ext_28",
+        reversed,
+        &WEIGHTS,
+        || {
+            let mut out = Vec::with_capacity(9);
+            central_fd_vec(&mut out, x_svj, h_svj, |x| {
+                [eval_svj_american_put(&svj_eng, x[0], x[1], x[2], x[3])]
+            });
+            central_fd_vec(&mut out, x_prdc, h_prdc, |x| {
+                [eval_prdc_3f(&adi_cfg, x[0], x[1], x[2])]
+            });
+            out
+        },
+        || {
+            let mut out = Vec::with_capacity(9);
+            dual_unpack_vec(&mut out, x_svj, |x| {
+                [eval_svj_american_put(&svj_eng, x[0], x[1], x[2], x[3])]
+            });
+            dual_unpack_vec(&mut out, x_prdc, |x| {
+                [eval_prdc_3f(&adi_cfg, x[0], x[1], x[2])]
+            });
+            out
+        },
+    )
 }
 
 // ============================================================================
-// Extended Suite 29: Sprint 4 Pillars 4 & 5 SSRD Callable Bond + 2F Gas Storage/Swing
+// Extended Suite 29: 2F SSRD Callable Bond + 2F Gas Storage/Swing HV-ADI
 // ============================================================================
 
 fn eval_ssrd_oas<T: Real>(
@@ -960,6 +953,9 @@ pub fn benchmark_ssrd_callable_bond_and_storage_swing_2f_parity_ordered(
     let id = "ext_29_sprint4_ssrd_callable_bond_and_storage_swing_2f_parity";
     let desc = "Single-pass Dual<4> 2F SSRD Callable Bond IFT OAS + 2F Seasonal Gas Storage/Swing HV-ADI vs 8x central bump-and-reprice FD";
     let tol = 5.0e-4;
+    if configured_counts(1, 5).1 == 0 {
+        return zero_sample_row(id, desc, tol);
+    }
 
     let ssrd_cfg = StochasticCreditPdeConfig {
         nx: if scale >= 5 { 29 } else { 23 },
@@ -981,60 +977,44 @@ pub fn benchmark_ssrd_callable_bond_and_storage_swing_2f_parity_ordered(
     let h_ssrd = [1e-4, 1e-4, 1e-4, 1e-2];
     let x_comm = [3.10_f64, 2.75, 3.30, 4.15];
     let h_comm = [1e-3, 1e-3, 1e-3, 1e-3];
+    const WEIGHTS: [f64; 10] = [
+        1.0, 1e-4, 1e-4, 1e-4, 1e-2, // SSRD OAS primal + rate/hazard/vol/clean-price partials
+        1.0, 1e-2, 1e-2, 1e-2, 1e-2, // Storage+Swing primal + 4 futures-quote partials
+    ];
 
-    let base_fn = || {
-        let o0 = eval_ssrd_oas(ssrd_cfg, x_ssrd[0], x_ssrd[1], x_ssrd[2], x_ssrd[3]);
-        let c0 = eval_storage_and_swing_2f(&comm_cfg, x_comm);
-        let mut out = Vec::with_capacity(10);
-        out.push(o0);
-        for j in 0..4 {
-            let mut up = x_ssrd;
-            let mut dn = x_ssrd;
-            up[j] += h_ssrd[j];
-            dn[j] -= h_ssrd[j];
-            let vp = eval_ssrd_oas(ssrd_cfg, up[0], up[1], up[2], up[3]);
-            let vm = eval_ssrd_oas(ssrd_cfg, dn[0], dn[1], dn[2], dn[3]);
-            out.push((vp - vm) / (2.0 * h_ssrd[j]));
-        }
-        out.push(c0);
-        for j in 0..4 {
-            let mut up = x_comm;
-            let mut dn = x_comm;
-            up[j] += h_comm[j];
-            dn[j] -= h_comm[j];
-            let vp = eval_storage_and_swing_2f(&comm_cfg, up);
-            let vm = eval_storage_and_swing_2f(&comm_cfg, dn);
-            out.push((vp - vm) / (2.0 * h_comm[j]));
-        }
-        let s: f64 = out.iter().sum();
-        (out, s)
-    };
-
-    let sota_fn = || {
-        let ds: [Dual<4>; 4] = std::array::from_fn(|i| Dual::variable(x_ssrd[i], i));
-        let ov = eval_ssrd_oas(ssrd_cfg, ds[0], ds[1], ds[2], ds[3]);
-        let dc: [Dual<4>; 4] = std::array::from_fn(|i| Dual::variable(x_comm[i], i));
-        let cv = eval_storage_and_swing_2f(&comm_cfg, dc);
-        let mut out = Vec::with_capacity(10);
-        out.push(ov.val);
-        out.extend_from_slice(&ov.d);
-        out.push(cv.val);
-        out.extend_from_slice(&cv.d);
-        let s: f64 = out.iter().sum();
-        (out, s)
-    };
-
-    let Some((mut row, base, sota)) = bench_pair(id, desc, tol, reversed, base_fn, sota_fn) else {
-        return zero_sample_row(id, desc, tol);
-    };
-    let md = max_rel_diff(&sota, &base, tol, "ext_29");
-    patch_row_parity(&mut row, md);
-    row
+    bench_parity_pair(
+        id,
+        desc,
+        tol,
+        "ext_29",
+        reversed,
+        &WEIGHTS,
+        || {
+            let mut out = Vec::with_capacity(10);
+            central_fd_vec(&mut out, x_ssrd, h_ssrd, |x| {
+                [eval_ssrd_oas(ssrd_cfg, x[0], x[1], x[2], x[3])]
+            });
+            central_fd_vec(&mut out, x_comm, h_comm, |x| {
+                [eval_storage_and_swing_2f(&comm_cfg, x)]
+            });
+            out
+        },
+        || {
+            let mut out = Vec::with_capacity(10);
+            dual_unpack_vec(&mut out, x_ssrd, |x| {
+                [eval_ssrd_oas(ssrd_cfg, x[0], x[1], x[2], x[3])]
+            });
+            dual_unpack_vec(&mut out, x_comm, |x| {
+                [eval_storage_and_swing_2f(&comm_cfg, x)]
+            });
+            out
+        },
+    )
 }
 
 // ============================================================================
-// Suite 30: Sprint 4 Pillar 6 (ql-xva MPoR-CSA ColVA + CrLgm1f WWR + SA-CCR
-// KVA + Cached Pre-Deal SIMD AAD + KKT-IFT Portfolio Compression)
+// Extended Suite 30: MPoR-CSA ColVA + CrLgm1f WWR + SA-CCR KVA + Cached
+// Pre-Deal SIMD AAD + KKT-IFT Portfolio Compression
 // ============================================================================
 
 type XvaPillar6Fixture = (
@@ -1233,6 +1213,9 @@ pub fn benchmark_cg_xva_csa_wwr_predeal_and_kkt_parity_ordered(
     let id = "ext_30_sprint4_cg_xva_csa_wwr_predeal_simd_aad_and_kkt_parity";
     let desc = "Cached O(N_deal) 8-lane SIMD AAD incremental XVA (MPoR-CSA/WWR/KVA) + Dual<4> KKT-IFT compression vs full scratch bump-and-reprice FD";
     let tol = 5.0e-4;
+    if configured_counts(1, 5).1 == 0 {
+        return zero_sample_row(id, desc, tol);
+    }
 
     let (cfg, mkt, ext, opt, base_trades, deal_trades, times) = build_xva_pillar6_fixture(scale);
     let cache =
@@ -1263,85 +1246,77 @@ pub fn benchmark_cg_xva_csa_wwr_predeal_and_kkt_parity_ordered(
         vc - vb
     };
 
-    let base_fn = || {
-        let dtot0 = eval_delta_total(&mkt, &opt);
-        let h_r = 1e-6;
-        let mut out = Vec::with_capacity(14);
-        out.push(dtot0);
-        // 4 USD zero pillars + 1 FX spot + CSA spread + KVA hurdle rate central FD:
-        for p in 0..4 {
-            let mut mp = mkt.clone();
-            let mut mm = mkt.clone();
-            mp.zero_curves[0].zero_rates[p] += h_r;
-            mm.zero_curves[0].zero_rates[p] -= h_r;
-            out.push((eval_delta_total(&mp, &opt) - eval_delta_total(&mm, &opt)) / (2.0 * h_r));
-        }
-        {
-            let h_fx = 1e-6;
-            let mut mp = mkt.clone();
-            let mut mm = mkt.clone();
-            mp.fx_spots[0] += h_fx;
-            mm.fx_spots[0] -= h_fx;
-            out.push((eval_delta_total(&mp, &opt) - eval_delta_total(&mm, &opt)) / (2.0 * h_fx));
-        }
-        {
-            let h_c = 1e-6;
-            let mut op = opt.clone();
-            let mut om = opt.clone();
-            op.csa.as_mut().unwrap().csa_spread += h_c;
-            om.csa.as_mut().unwrap().csa_spread -= h_c;
-            out.push((eval_delta_total(&mkt, &op) - eval_delta_total(&mkt, &om)) / (2.0 * h_c));
-        }
-        {
-            let h_k = 1e-6;
-            let mut op = opt.clone();
-            let mut om = opt.clone();
-            op.kva.as_mut().unwrap().hurdle_rate += h_k;
-            om.kva.as_mut().unwrap().hurdle_rate -= h_k;
-            out.push((eval_delta_total(&mkt, &op) - eval_delta_total(&mkt, &om)) / (2.0 * h_k));
-        }
-        // KKT-IFT compression primal + 4 gradient-shift central FDs:
-        let k0 = eval_kkt_compression_obj(&kkt_spec, [0.0; 4]);
-        out.push(k0);
-        let h_g = 1e-4;
-        for j in 0..4 {
-            let mut up = [0.0; 4];
-            let mut dn = [0.0; 4];
-            up[j] = h_g;
-            dn[j] = -h_g;
-            let vp = eval_kkt_compression_obj(&kkt_spec, up);
-            let vm = eval_kkt_compression_obj(&kkt_spec, dn);
-            out.push((vp - vm) / (2.0 * h_g));
-        }
-        let s: f64 = out.iter().sum();
-        (out, s)
-    };
+    const WEIGHTS: [f64; 13] = [
+        1.0, // delta_total_xva primal
+        1e-4, 1e-4, 1e-4, 1e-4, // 4 USD zero-rate partials
+        1e-2, // FX spot partial
+        1e-4, 1e-4, // CSA spread + KVA hurdle rate partials
+        1.0,  // KKT objective reduction primal
+        1e-2, 1e-2, 1e-2, 1e-2, // 4 KKT gradient-shift partials
+    ];
 
-    let sota_fn = || {
-        let rep = cache
-            .try_compute_incremental_xva_simd_aad(&deal_trades, None, None)
-            .unwrap();
-        let g = &rep.delta_total_xva_gradients;
-        let d_shifts: [Dual<4>; 4] = std::array::from_fn(|i| Dual::variable(0.0, i));
-        let kv = eval_kkt_compression_obj(&kkt_spec, d_shifts);
-        let mut out = Vec::with_capacity(14);
-        out.push(rep.incremental.delta_total_xva);
-        out.extend_from_slice(&g.ext.base.d_zero_rates[0]);
-        out.push(g.ext.base.d_fx_spots[0]);
-        out.push(g.csa.d_csa_spread);
-        out.push(g.kva.d_hurdle_rate);
-        out.push(kv.val);
-        out.extend_from_slice(&kv.d);
-        let s: f64 = out.iter().sum();
-        (out, s)
-    };
-
-    let Some((mut row, base, sota)) = bench_pair(id, desc, tol, reversed, base_fn, sota_fn) else {
-        return zero_sample_row(id, desc, tol);
-    };
-    let md = max_rel_diff(&sota, &base, tol, "ext_30");
-    patch_row_parity(&mut row, md);
-    row
+    // 1e-7 step keeps central-FD O(h^2) truncation error well below tol across the
+    // C^2 MTA smoothstep width (mta_smooth_eps = 0.05) at wide path counts.
+    let (h_r, h_fx, h_c, h_k) = (1e-7, 1e-7, 1e-6, 1e-6);
+    bench_parity_pair(
+        id,
+        desc,
+        tol,
+        "ext_30",
+        reversed,
+        &WEIGHTS,
+        || {
+            let (mkt_b, opt_b) = (black_box(&mkt), black_box(&opt));
+            let mut out = Vec::with_capacity(13);
+            out.push(eval_delta_total(mkt_b, opt_b));
+            for p in 0..4 {
+                out.push(central_fd_clone(
+                    mkt_b,
+                    h_r,
+                    |m, d| m.zero_curves[0].zero_rates[p] += d,
+                    |m| eval_delta_total(m, opt_b),
+                ));
+            }
+            out.push(central_fd_clone(
+                mkt_b,
+                h_fx,
+                |m, d| m.fx_spots[0] += d,
+                |m| eval_delta_total(m, opt_b),
+            ));
+            out.push(central_fd_clone(
+                opt_b,
+                h_c,
+                |o, d| o.csa.as_mut().unwrap().csa_spread += d,
+                |o| eval_delta_total(mkt_b, o),
+            ));
+            out.push(central_fd_clone(
+                opt_b,
+                h_k,
+                |o, d| o.kva.as_mut().unwrap().hurdle_rate += d,
+                |o| eval_delta_total(mkt_b, o),
+            ));
+            central_fd_vec(&mut out, [0.0; 4], [1e-4; 4], |g| {
+                [eval_kkt_compression_obj(&kkt_spec, g)]
+            });
+            out
+        },
+        || {
+            let rep = cache
+                .try_compute_incremental_xva_simd_aad(black_box(&deal_trades), None, None)
+                .unwrap();
+            let g = &rep.delta_total_xva_gradients;
+            let mut out = Vec::with_capacity(13);
+            out.push(rep.incremental.delta_total_xva);
+            out.extend_from_slice(&g.ext.base.d_zero_rates[0]);
+            out.push(g.ext.base.d_fx_spots[0]);
+            out.push(g.csa.d_csa_spread);
+            out.push(g.kva.d_hurdle_rate);
+            dual_unpack_vec(&mut out, [0.0; 4], |s| {
+                [eval_kkt_compression_obj(&kkt_spec, s)]
+            });
+            out
+        },
+    )
 }
 
 def_ordered_forwarders! {

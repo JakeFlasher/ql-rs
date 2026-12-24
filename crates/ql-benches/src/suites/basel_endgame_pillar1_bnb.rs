@@ -1,4 +1,20 @@
-use crate::harness::{ComparisonRow, batched_config, run_comparison};
+use std::hint::black_box;
+
+use crate::harness::{
+    ComparisonRow, batched_config, max_abs_diff, patch_row_parity, run_comparison,
+};
+
+fn flatten_winner(w: &ql_portfolio::BaselEndgameWinner<8>) -> Vec<f64> {
+    let mut out = Vec::with_capacity(4 * (1 + 8 + 64));
+    for d in [&w.capital_requirement, &w.hqla, &w.lcr, &w.nsfr] {
+        out.push(d.val);
+        out.extend_from_slice(&d.d1);
+        for row in &d.d2 {
+            out.extend_from_slice(row);
+        }
+    }
+    out
+}
 
 pub fn benchmark_basel_endgame_pillar1_bnb(scale: usize) -> ComparisonRow {
     let candidates: Vec<ql_xva::BaselEndgameSpec<f64>> = (0..256)
@@ -34,16 +50,44 @@ pub fn benchmark_basel_endgame_pillar1_bnb(scale: usize) -> ComparisonRow {
             + w.lcr.val
             + w.nsfr.val
     };
-    run_comparison(
-        "199_basel_endgame_pillar1_bnb",
+    let id = "199_basel_endgame_pillar1_bnb";
+    let tol = 1e-12;
+    let cfg = batched_config(scale);
+    let mut row = run_comparison(
+        id,
         "256-candidate Basel Endgame Pillar-1 exhaustive scan vs certified interval BnB + Dual2<8>",
-        batched_config(scale),
-        1e-12,
-        || summarize(ql_portfolio::solve_basel_endgame_pillar1_exhaustive::<8>(&spec).unwrap()),
+        cfg,
+        tol,
         || {
             summarize(
-                ql_portfolio::solve_prepared_basel_endgame_pillar1_bnb::<8>(&prepared).unwrap(),
+                ql_portfolio::solve_basel_endgame_pillar1_exhaustive::<8>(black_box(&spec))
+                    .unwrap(),
             )
         },
-    )
+        || {
+            summarize(
+                ql_portfolio::solve_prepared_basel_endgame_pillar1_bnb::<8>(black_box(&prepared))
+                    .unwrap(),
+            )
+        },
+    );
+    if cfg.samples > 0 && cfg.iters_per_sample > 0 {
+        let ex_w = ql_portfolio::solve_basel_endgame_pillar1_exhaustive::<8>(&spec)
+            .unwrap()
+            .winner
+            .unwrap();
+        let bnb_w = ql_portfolio::solve_prepared_basel_endgame_pillar1_bnb::<8>(&prepared)
+            .unwrap()
+            .winner
+            .unwrap();
+        assert_eq!(ex_w.candidate_index, bnb_w.candidate_index);
+        assert_eq!(ex_w.branch, bnb_w.branch);
+        let comp_diff = max_abs_diff(id, &flatten_winner(&ex_w), &flatten_winner(&bnb_w));
+        assert!(
+            comp_diff <= tol,
+            "benchmark {id} componentwise winner parity failed: comp_diff={comp_diff:.3e}, tol={tol:.3e}"
+        );
+        patch_row_parity(&mut row, comp_diff);
+    }
+    row
 }

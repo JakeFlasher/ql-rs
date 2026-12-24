@@ -2,22 +2,22 @@
 //! optimality IFT lifting (`calibrate_cam_fx_heston_smile`, `calibrate_cam_eq_heston_smile`).
 
 use super::analytic::{
-    AnalyticCrossAssetLgmEqHestonEngine, CamHybridHestonCharFunc, DEFAULT_SLABS, HybridRiccatiSlab,
-    HybridSvFactor, build_slab_panels, default_cam_heston_cos_config, price_strip_from_hybrid_cf,
+    AnalyticCrossAssetLgmEqHestonEngine, CamHybridHestonCharFunc, DEFAULT_SLABS, GL4_W_HALF, GL4_X,
+    HybridSvFactor, SingleSvSlabAvg, assemble_single_sv_slabs, build_slab_panels,
+    default_cam_heston_cos_config, price_strip_from_hybrid_cf,
 };
 use super::{
     CamEqComponent, CamFxComponent, CamResult, CrossAssetHestonModel, EqHestonComponent,
-    FxHestonComponent, bounded_quanto_lin_and_const, cfin, cir_mean_variance, cnneg, cpos, cwin,
-    decay_ratio_exact, eval_go_sqrt_v_exact, grzelak_oosterlee_sqrt_v_params, passive_zero, req,
-    smooth_quintic, smooth_sqrt_pos, sqrt_v_pair_covariance,
+    FxHestonComponent, cfin, cnneg, cpos, cwin, grzelak_oosterlee_sqrt_v_params, req,
+    smooth_sqrt_pos, sqrt_v_pair_covariance,
 };
+use crate::HestonParams;
 use crate::contour_and_certified_cos::CertifiedCosConfig;
 use crate::cross_asset_model::implied_ts_and_lgm_eq::CrossAssetLgmEqPayoffMode;
 use crate::cross_asset_model::lgm1f::{IrLgm1fParametrization, merge_sorted_knots};
 use crate::cross_asset_model::{
     CrossAssetCurveProvider, CrossAssetError, integrate_piecewise_1d, validate_correlation_matrix,
 };
-use crate::{Complex, HestonParams};
 use nalgebra::{DMatrix, DVector, SymmetricEigen};
 use ql_ad::{Dual, Dual2, Real, TapeScope};
 use ql_curves::YieldTermStructure;
@@ -636,19 +636,6 @@ struct CalibPanelPoint<T: Real> {
     fx_cov_terms: Vec<(T, T, T)>,
 }
 
-const CALIB_GL4_X: [f64; 4] = [
-    -0.861_136_311_594_052_6,
-    -0.339_981_043_584_856_26,
-    0.339_981_043_584_856_26,
-    0.861_136_311_594_052_6,
-];
-const CALIB_GL4_W_HALF: [f64; 4] = [
-    0.173_927_422_568_726_93,
-    0.326_072_577_431_273_07,
-    0.326_072_577_431_273_07,
-    0.173_927_422_568_726_93,
-];
-
 #[derive(Clone, Debug)]
 struct CalibSlabData<T: Real> {
     dt: f64,
@@ -671,6 +658,30 @@ struct CalibExpiryGroup<T: Real> {
     is_calls: Vec<bool>,
     quotes: Vec<CamHestonSmileQuoteKind<T>>,
     weights: Vec<f64>,
+}
+
+impl<T: Real> CalibExpiryGroup<T> {
+    #[allow(clippy::type_complexity)]
+    fn unpack_quotes(
+        quotes: &[CamHestonSmileQuote<T>],
+        indices: &[usize],
+    ) -> (Vec<T>, Vec<bool>, Vec<CamHestonSmileQuoteKind<T>>, Vec<f64>) {
+        let n = indices.len();
+        let (mut strikes, mut is_calls, mut kinds, mut weights) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
+        for &idx in indices {
+            let q = &quotes[idx];
+            strikes.push(q.strike);
+            is_calls.push(q.is_call);
+            kinds.push(q.quote);
+            weights.push(q.weight);
+        }
+        (strikes, is_calls, kinds, weights)
+    }
 }
 
 struct CalibGroupEval<U: Real> {
@@ -777,173 +788,69 @@ fn eval_group_prices_and_targets<U: Real, M: Real>(
             U::zero(),
         )
     } else {
-        let go_abc = grzelak_oosterlee_sqrt_v_params(v0, kappa, theta, sigma_v);
-        let mut slabs = Vec::with_capacity(group.slabs.len());
-        let mut total_gauss_var = U::zero();
-        let mut total_eta_eff_sq_dt = U::zero();
-        let mut total_rho_eta_dt = U::zero();
-        let mut quanto_const_integral = U::zero();
         let mut fx_cov_integral = U::zero();
-
-        for s in &group.slabs {
-            let dt = s.dt;
-            let (
-                mut eta_sq_avg,
-                mut eta_avg,
-                mut vg_avg,
-                mut bgx_avg,
-                mut bgv_avg,
-                mut muv_avg,
-                mut qs_avg,
-            ) = (
-                U::zero(),
-                U::zero(),
-                U::zero(),
-                U::zero(),
-                U::zero(),
-                U::zero(),
-                U::zero(),
-            );
-            for (pt, &qw) in s.pts.iter().zip(&CALIB_GL4_W_HALF) {
-                let eta = lift_m(pt.eta);
-                eta_sq_avg += eta * eta * qw;
-                eta_avg += eta * qw;
-                vg_avg += lift_m(pt.vg) * qw;
-                bgx_avg += lift_m(pt.bgx) * qw;
-                bgv_avg += lift_m(pt.bgv) * qw;
-                muv_avg += lift_m(pt.muv) * qw;
-                qs_avg += lift_m(pt.qs) * qw;
-                for &(kf, svf, weight_cov) in &pt.fx_cov_terms {
-                    fx_cov_integral += lift_m(weight_cov)
-                        * sqrt_v_pair_covariance(
-                            kappa,
-                            sigma_v,
-                            lift_m(kf),
-                            lift_m(svf),
-                            U::one(),
-                            pt.u,
-                        )
-                        * (qw * dt);
-                }
-            }
-            let u_rel = s.mid;
-            let v_bar_0 = cir_mean_variance(v0, kappa, theta, u_rel);
-            let lam0 = eval_go_sqrt_v_exact(v0, kappa, theta, sigma_v, go_abc, u_rel);
-            let (v_bar, lam) = if (muv_avg.val() != 0.0 || muv_avg.has_nonzero_derivative_lanes())
-                && (sigma_v.val() != 0.0 || sigma_v.has_nonzero_derivative_lanes())
-                && u_rel > 0.0
-            {
-                let shift_v =
-                    -sigma_v * muv_avg * lam0 * (decay_ratio_exact(kappa * u_rel) * u_rel);
-                let vb_raw = v_bar_0 + shift_v;
-                let vb = if vb_raw.val() > 1e-18 {
-                    vb_raw
-                } else {
-                    v_bar_0
-                };
-                let l2 = lam0 * lam0 + shift_v;
-                let lm = if l2.val() > 1e-18 { l2.sqrt() } else { lam0 };
-                (vb, lm)
-            } else {
-                (v_bar_0, lam0)
-            };
-
-            let s_sv = eta_sq_avg * v_bar;
-            let v_hyb = vg_avg + eta_avg * bgx_avg * lam * 2.0;
-            let v_tot = (s_sv + v_hyb).max_val(U::zero());
-
-            let (eta_eff_sq, v_gauss) = if v_bar.val() <= 1e-16 || v_tot.val() <= 1e-16 {
-                (eta_sq_avg, v_hyb.max_val(U::zero()))
-            } else {
-                let s_tan = eta_sq_avg * v_bar + eta_avg * bgx_avg * lam;
-                let v_tan = vg_avg + eta_avg * bgx_avg * lam;
-                let eps_s = 0.05 * v_tot.val();
-                let w_v = smooth_quintic(-v_tan, -eps_s, 0.0);
-                let w_e = smooth_quintic(-s_tan, -eps_s, 0.0);
-                let s_eff = s_tan * (U::one() - w_v - w_e) + v_tot * w_v;
-                let v_g = v_tan * (U::one() - w_v - w_e) + v_tot * w_e;
-                ((s_eff / v_bar).max_val(U::zero()), v_g.max_val(U::zero()))
-            };
-
-            let eta_eff = smooth_sqrt_pos(eta_eff_sq);
-            let rho_eta_eff = if v_bar.val() > 1e-18 && eta_eff.val() > 1e-14 {
-                let raw = rho * eta_avg + bgv_avg * (lam / v_bar);
-                let cap = eta_eff * 0.999;
-                raw.max_val(-cap).min_val(cap)
-            } else {
-                rho * eta_eff
-            };
-
-            let kappa_eff = if v_bar.val() > 1e-16 {
-                kappa + sigma_v * muv_avg * (lam / v_bar)
-            } else {
-                kappa
-            };
-
-            let quanto_lin = if group.has_quanto_drift {
-                let (q_lin, c0_rate) = bounded_quanto_lin_and_const(
-                    eta_avg,
-                    qs_avg,
-                    lam,
-                    kappa_eff,
-                    rho_eta_eff,
-                    sigma_v,
+        let slab_avgs: Vec<SingleSvSlabAvg<U>> = group
+            .slabs
+            .iter()
+            .map(|s| {
+                let dt = s.dt;
+                let (mut eta_sq, mut eta, mut vg, mut bgx, mut bgv, mut muv, mut qs) = (
+                    U::zero(),
+                    U::zero(),
+                    U::zero(),
+                    U::zero(),
+                    U::zero(),
+                    U::zero(),
+                    U::zero(),
                 );
-                quanto_const_integral += c0_rate * dt;
-                q_lin
-            } else {
-                U::zero()
-            };
-
-            total_gauss_var += v_gauss * dt;
-            total_eta_eff_sq_dt += eta_eff_sq * dt;
-            total_rho_eta_dt += rho_eta_eff * dt;
-
-            slabs.push(HybridRiccatiSlab {
-                dt,
-                kappa_eff,
-                kappa_theta: kappa * theta,
-                eta_eff_sq,
-                rho_eta_eff,
-                quanto_lin,
-            });
-        }
-
-        let avg_eta2 = (total_eta_eff_sq_dt / tau).max_val(U::zero());
-        let avg_eta = smooth_sqrt_pos(avg_eta2);
-        let avg_rho = if avg_eta.val() > 1e-12 {
-            (total_rho_eta_dt / (avg_eta * tau))
-                .max_val(U::from_f64(-0.999))
-                .min_val(U::from_f64(0.999))
-        } else {
-            rho
-        };
-        let factor = HybridSvFactor {
-            v_start: v0,
+                for (pt, &qw) in s.pts.iter().zip(&GL4_W_HALF) {
+                    let e_u = lift_m(pt.eta);
+                    eta_sq += e_u * e_u * qw;
+                    eta += e_u * qw;
+                    vg += lift_m(pt.vg) * qw;
+                    bgx += lift_m(pt.bgx) * qw;
+                    bgv += lift_m(pt.bgv) * qw;
+                    muv += lift_m(pt.muv) * qw;
+                    qs += lift_m(pt.qs) * qw;
+                    for &(kf, svf, weight_cov) in &pt.fx_cov_terms {
+                        fx_cov_integral += lift_m(weight_cov)
+                            * sqrt_v_pair_covariance(
+                                kappa,
+                                sigma_v,
+                                lift_m(kf),
+                                lift_m(svf),
+                                U::one(),
+                                pt.u,
+                            )
+                            * (qw * dt);
+                    }
+                }
+                SingleSvSlabAvg {
+                    dt,
+                    u_rel: s.mid,
+                    eta_sq,
+                    eta,
+                    vg,
+                    bgx,
+                    bgv,
+                    muv,
+                    qs,
+                }
+            })
+            .collect();
+        let (cf, q_log_base) = assemble_single_sv_slabs(
+            tau,
+            v0,
             kappa,
             theta,
             sigma_v,
-            cumulant_heston: HestonParams {
-                v0: v0 * avg_eta2,
-                kappa,
-                theta: theta * avg_eta2,
-                sigma_v: sigma_v * avg_eta,
-                rho: avg_rho,
-            },
-            pure_single_heston: None,
-            slabs,
-        };
-        let mut cf = CamHybridHestonCharFunc {
-            tau,
-            factors: vec![factor],
-            gauss_var_addon: total_gauss_var.max_val(U::zero()),
-            quanto_log_shift: U::zero(),
-            passive_gaussian_var: None,
-        };
+            rho,
+            group.has_quanto_drift,
+            false,
+            slab_avgs,
+        );
         let q_log = if group.has_quanto_drift {
-            let ln_neg_i = cf.ln_cf_raw(Complex::new(U::zero(), -U::one()), U::from_f64(tau));
-            cf.quanto_log_shift = ln_neg_i.re;
-            ln_neg_i.re - quanto_const_integral - fx_cov_integral
+            q_log_base - fx_cov_integral
         } else {
             U::zero()
         };
@@ -1484,6 +1391,48 @@ fn group_quote_expiries<T: Real>(quotes: &[CamHestonSmileQuote<T>]) -> Vec<(f64,
     groups
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_smile_calibration_core<T: Real>(
+    groups: &[CalibExpiryGroup<T>],
+    n_quotes: usize,
+    init_v0: T,
+    init_kappa: T,
+    init_theta: T,
+    init_sigma_v: T,
+    init_rho: T,
+    rho_center: f64,
+    rho_radius: f64,
+    config: &CamHestonCalibrationConfig,
+) -> CamResult<SmileCalibrationCoreOutput<T>> {
+    if config.calibrate_kappa {
+        run_smile_calibration_core::<T, 5>(
+            groups,
+            n_quotes,
+            init_v0,
+            init_kappa,
+            init_theta,
+            init_sigma_v,
+            init_rho,
+            rho_center,
+            rho_radius,
+            config,
+        )
+    } else {
+        run_smile_calibration_core::<T, 4>(
+            groups,
+            n_quotes,
+            init_v0,
+            init_kappa,
+            init_theta,
+            init_sigma_v,
+            init_rho,
+            rho_center,
+            rho_radius,
+            config,
+        )
+    }
+}
+
 /// Calibrates an [`FxHestonComponent`] `(v0, theta, sigma_v, rho_fx_var [, kappa])` to FX option
 /// smile quotes under coupled domestic & foreign `LGM1F` interest rates via Levenberg–Marquardt,
 /// damped Newton optimality polish, strict interior-stationarity & SVD conditioning checks, and
@@ -1530,7 +1479,8 @@ pub fn calibrate_cam_fx_heston_smile<T: Real>(
             let pf = cpos(for_curve.discount_factor(expiry), "for DF > 0")?;
             let fwd = cpos(initial_fx.spot0() * pf / pd, "FX forward > 0")?;
 
-            let ir_zero = passive_zero(ir_dom.zeta(expiry)) && passive_zero(ir_for.zeta(expiry));
+            let ir_zero =
+                ir_dom.is_passive_zero_on(0.0, expiry) && ir_for.is_passive_zero_on(0.0, expiry);
             let is_pure = ir_zero && initial_fx.has_unit_vol_scale();
             let h0_t = ir_dom.h(expiry);
             let hc_t = ir_for.h(expiry);
@@ -1547,7 +1497,7 @@ pub fn calibrate_cam_fx_heston_smile<T: Real>(
                     let mid = 0.5 * (a + b);
                     let half = 0.5 * dt;
                     let pts = std::array::from_fn(|idx| {
-                        let u = mid + half * CALIB_GL4_X[idx];
+                        let u = mid + half * GL4_X[idx];
                         let g0 = (h0_t - ir_dom.h(u)) * ir_dom.alpha(u);
                         let gc = (hc_t - ir_for.h(u)) * ir_for.alpha(u);
                         CalibPanelPoint {
@@ -1565,17 +1515,8 @@ pub fn calibrate_cam_fx_heston_smile<T: Real>(
                 })
                 .collect();
 
-            let mut strikes = Vec::with_capacity(indices.len());
-            let mut is_calls = Vec::with_capacity(indices.len());
-            let mut quote_kinds = Vec::with_capacity(indices.len());
-            let mut weights = Vec::with_capacity(indices.len());
-            for &idx in &indices {
-                let q = &quotes[idx];
-                strikes.push(q.strike);
-                is_calls.push(q.is_call);
-                quote_kinds.push(q.quote);
-                weights.push(q.weight);
-            }
+            let (strikes, is_calls, quote_kinds, weights) =
+                CalibExpiryGroup::unpack_quotes(quotes, &indices);
 
             calib_groups.push(CalibExpiryGroup {
                 expiry,
@@ -1594,33 +1535,18 @@ pub fn calibrate_cam_fx_heston_smile<T: Real>(
             });
         }
 
-        let out = if config.calibrate_kappa {
-            run_smile_calibration_core::<T, 5>(
-                &calib_groups,
-                quotes.len(),
-                initial_fx.v0(),
-                initial_fx.kappa(),
-                initial_fx.theta(),
-                initial_fx.sigma_v(),
-                initial_rho_fx_var,
-                rho_center,
-                rho_radius,
-                config,
-            )?
-        } else {
-            run_smile_calibration_core::<T, 4>(
-                &calib_groups,
-                quotes.len(),
-                initial_fx.v0(),
-                initial_fx.kappa(),
-                initial_fx.theta(),
-                initial_fx.sigma_v(),
-                initial_rho_fx_var,
-                rho_center,
-                rho_radius,
-                config,
-            )?
-        };
+        let out = dispatch_smile_calibration_core(
+            &calib_groups,
+            quotes.len(),
+            initial_fx.v0(),
+            initial_fx.kappa(),
+            initial_fx.theta(),
+            initial_fx.sigma_v(),
+            initial_rho_fx_var,
+            rho_center,
+            rho_radius,
+            config,
+        )?;
 
         let fx = FxHestonComponent::try_with_vol_scale(
             initial_fx.spot0(),
@@ -1751,7 +1677,8 @@ pub fn calibrate_cam_eq_heston_smile<T: Real>(
 
             let is_pure = matches!(mode, CrossAssetLgmEqPayoffMode::Native)
                 || (c == d && !matches!(mode, CrossAssetLgmEqPayoffMode::Quanto { .. }));
-            let is_pure = is_pure && passive_zero(ir_c.zeta(expiry)) && eq.has_unit_vol_scale();
+            let is_pure =
+                is_pure && ir_c.is_passive_zero_on(0.0, expiry) && eq.has_unit_vol_scale();
 
             let extra_quanto_log = if has_quanto_drift {
                 integrate_piecewise_1d(0.0, expiry, &knots, rate, |u| {
@@ -1790,7 +1717,7 @@ pub fn calibrate_cam_eq_heston_smile<T: Real>(
                     let mid = 0.5 * (a + b);
                     let half = 0.5 * dt;
                     let pts = std::array::from_fn(|idx| {
-                        let u = mid + half * CALIB_GL4_X[idx];
+                        let u = mid + half * GL4_X[idx];
                         let eta = eq.vol_scale(u);
                         if matches!(mode, CrossAssetLgmEqPayoffMode::Composite) && c != d {
                             let gd = (hd_t - ir_d.h(u)) * ir_d.alpha(u);
@@ -1890,17 +1817,8 @@ pub fn calibrate_cam_eq_heston_smile<T: Real>(
                 })
                 .collect();
 
-            let mut strikes = Vec::with_capacity(indices.len());
-            let mut is_calls = Vec::with_capacity(indices.len());
-            let mut quote_kinds = Vec::with_capacity(indices.len());
-            let mut weights = Vec::with_capacity(indices.len());
-            for &idx in &indices {
-                let q = &quotes[idx];
-                strikes.push(q.strike);
-                is_calls.push(q.is_call);
-                quote_kinds.push(q.quote);
-                weights.push(q.weight);
-            }
+            let (strikes, is_calls, quote_kinds, weights) =
+                CalibExpiryGroup::unpack_quotes(quotes, &indices);
 
             calib_groups.push(CalibExpiryGroup {
                 expiry,
@@ -1920,33 +1838,18 @@ pub fn calibrate_cam_eq_heston_smile<T: Real>(
         }
 
         let init_rho = model.corr[f_s][f_v];
-        let out = if config.calibrate_kappa {
-            run_smile_calibration_core::<T, 5>(
-                &calib_groups,
-                quotes.len(),
-                eq.v0(),
-                eq.kappa(),
-                eq.theta(),
-                eq.sigma_v(),
-                init_rho,
-                rho_center,
-                rho_radius,
-                config,
-            )?
-        } else {
-            run_smile_calibration_core::<T, 4>(
-                &calib_groups,
-                quotes.len(),
-                eq.v0(),
-                eq.kappa(),
-                eq.theta(),
-                eq.sigma_v(),
-                init_rho,
-                rho_center,
-                rho_radius,
-                config,
-            )?
-        };
+        let out = dispatch_smile_calibration_core(
+            &calib_groups,
+            quotes.len(),
+            eq.v0(),
+            eq.kappa(),
+            eq.theta(),
+            eq.sigma_v(),
+            init_rho,
+            rho_center,
+            rho_radius,
+            config,
+        )?;
 
         let eq_cal = EqHestonComponent::try_with_curves_and_scale(
             eq.currency_idx(),

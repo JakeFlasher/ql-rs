@@ -1,11 +1,14 @@
-//! Sprint 3 + Sprint 4 SOTA Cross-Asset, Exotics, Hybrid Rates/FX/Credit/Commodities & XVA Desk.
+//! Multi-asset exotics, hybrid rates/FX/credit/commodities & XVA institutional desk.
 //!
-//! Synthesizes live Sprint 3 (`fx_slv_tarf_adi`, `fmm_rfr_sv`, `dated_jy3f`) and Sprint 4
-//! (`cam_heston_sv`, `svj_pide`, `xccy_prdc_3f`, `stochastic_credit_callable_bond`,
-//! `schwartz_smith_storage_swing_2f`, `cg_xva_csa_wwr_predeal`) pricing and risk pipelines
-//! into a deterministic, scenario-sensitive, headless-printable workstation
-//! ([`SotaCrossAssetDesk`] / [`SotaCrossAssetSnapshot`]) powering Tab `#154` and
-//! `--desk sota-cross-asset`.
+//! Synthesizes live FX Heston-SLV TARF ADI (`fx_slv_tarf_adi`), multi-curve RFR SV FMM
+//! (`fmm_rfr_sv`), dated 3F Jarrow-Yildirim inflation (`dated_jy3f`), multi-currency CAM
+//! Heston SV (`cross_asset_model::heston_sv`), 2D Bates/Kou SVJ ADI-PIDE (`svj_pide`),
+//! 3F hybrid XCCY PRDC/Bermudan (`xccy_prdc_3f`), 2F SSRD callable bond
+//! (`stochastic_credit_callable_bond`), 2F seasonal Schwartz-Smith gas storage/swing
+//! (`schwartz_smith_storage_swing_2f`), and enhanced MPoR-CSA/WWR/KVA/pre-deal/KKT XVA
+//! (`cg_xva_csa_wwr_predeal`) pipelines into a deterministic, scenario-sensitive,
+//! headless-printable workstation ([`SotaCrossAssetDesk`] / [`SotaCrossAssetSnapshot`])
+//! powering Tab `#154` and `--desk sota-cross-asset`.
 
 use crate::prelude::*;
 use crate::{ScenarioKind, finite_clamp};
@@ -220,6 +223,12 @@ impl SotaCrossAssetSnapshot {
         fn put(out: &mut String, buf: &mut String, args: fmt::Arguments<'_>) {
             buf.clear();
             let _ = buf.write_fmt(args);
+            debug_assert!(
+                buf.len() <= W - 4,
+                "desk row exceeded {} inner columns ({} chars): {buf}",
+                W - 4,
+                buf.len()
+            );
             let s: String = buf.chars().take(W - 4).collect();
             out.push_str("| ");
             out.push_str(&s);
@@ -236,7 +245,7 @@ impl SotaCrossAssetSnapshot {
         let p6 = self.xva_csa_wwr_predeal;
 
         sep(&mut out, '=');
-        r!("SOTA CROSS-ASSET DESK: CAM-HESTON / SVJ-PIDE / 3F-PRDC-SLV / SSRD-FMM / GAS / XVA-WWR | {:04}-{:02}-{:02}"; y; m; d);
+        r!("SOTA CROSS-ASSET DESK: CAM-SV / SVJ-PIDE / 3F-PRDC / SSRD-FMM / 2F-GAS / XVA | {:04}-{:02}-{:02}"; y; m; d);
         r!("SCENARIO: {:<22} |  TAB #154 LIVE METRIC: {:>+12.4}"; self.scenario.label(); self.composite_live_metric);
         sep(&mut out, '=');
         r!("[1] MULTI-CURRENCY CAM HESTON SV (GO AFFINE-RICCATI + CERTIFIED COS)");
@@ -323,7 +332,8 @@ impl DeskInputs {
     }
 }
 
-/// Live SOTA Cross-Asset Workstation (Sprint 3 + Sprint 4, Tab `#154`, `--desk sota-cross-asset`).
+/// Live multi-asset, exotics, hybrid rates/FX/credit/commodities & XVA workstation
+/// (Tab `#154`, `--desk sota-cross-asset`).
 #[derive(Clone, Debug)]
 pub struct SotaCrossAssetDesk {
     ref_date: Date,
@@ -378,14 +388,17 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
     let as_of = inp.ref_date;
     let dc = DayCounter::Act365Fixed;
     let cal = Arc::new(BitsetCalendar::null_calendar());
+    let c_dom = FlatForwardCurve::with_day_counter(as_of, inp.r_dom, dc.clone());
+    let c_for = FlatForwardCurve::with_day_counter(as_of, inp.r_for, dc.clone());
+    let fx_v0 = (inp.fx_vol * inp.fx_vol).max(1e-4);
+    let eq_v0 = (inp.eq_vol * inp.eq_vol).max(1e-4);
 
     // 1. CAM Heston SV (FX + Equity Native/Composite/Quanto):
     let cam_heston_sv = {
         let ir_d = IrLgm1fParametrization::from_lgm_constant(0.04, 0.009)?;
         let ir_f = IrLgm1fParametrization::from_lgm_constant(0.03, 0.007)?;
-        let fx_v0 = (inp.fx_vol * inp.fx_vol).max(1e-4);
-        let eq_v0 = (inp.eq_vol * inp.eq_vol).max(1e-4);
         let fx_h = FxHestonComponent::try_new(inp.fx_spot, fx_v0, 1.8, fx_v0 * 1.1, 0.30)?;
+        let fx_fwd = fx_h.fx_forward(&c_dom, &c_for, 1.0);
         let eq_h =
             EqHestonComponent::try_new(1, inp.eq_spot, 0.01, eq_v0, 1.6, eq_v0 * 1.05, 0.35)?;
         let mut corr = CrossAssetHestonModel::<f64>::identity_correlation(6);
@@ -399,8 +412,6 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
             vec![CamEqComponent::Heston(eq_h)],
             corr,
         )?;
-        let c_dom = FlatForwardCurve::with_day_counter(as_of, inp.r_dom, dc.clone());
-        let c_for = FlatForwardCurve::with_day_counter(as_of, inp.r_for, dc.clone());
         let curves = [&c_dom, &c_for];
         let cos_cfg = CertifiedCosConfig {
             eps_trunc: 1e-8,
@@ -410,10 +421,6 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
             max_terms: 512,
         };
         let fx_eng = AnalyticCcLgmFxHestonEngine::from_model(&cam, 0)?.with_cos_config(cos_cfg);
-        let fx_fwd = cam.fx[0]
-            .as_heston()
-            .unwrap()
-            .fx_forward(&c_dom, &c_for, 1.0);
         let fx_call = fx_eng.price(&c_dom, &c_for, 1.0, fx_fwd, true)?;
         let fx_smile = CamImpliedFxHestonSmile::try_from_state(&cam, 0, 0.0, &cam.initial_state())?
             .with_cos_config(cos_cfg);
@@ -450,7 +457,6 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
 
     // 2. 2D Bates/Kou SVJ ADI-PIDE American LCP & Jump-Overshoot Barrier:
     let svj_pide = {
-        let eq_v0 = (inp.eq_vol * inp.eq_vol).max(1e-4);
         let bates = BatesParams {
             heston: HestonParams {
                 v0: eq_v0,
@@ -513,8 +519,6 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
 
     // 3. 3F Hybrid XCCY Callable PRDC / Bermudan + FX Heston-SLV TARF:
     let hybrid_fx_prdc_slv = {
-        let c_dom = FlatForwardCurve::with_day_counter(as_of, inp.r_dom, dc.clone());
-        let c_for = FlatForwardCurve::with_day_counter(as_of, inp.r_for, dc.clone());
         let curves = XccyMarketCurves::single_foreign_curve(&c_dom, &c_for);
         let m3 = XccyHybrid3fModel::constant_vol(
             inp.fx_spot * 100.0,
@@ -574,9 +578,9 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
             spot: inp.fx_spot,
             r_dom: inp.r_dom,
             r_for: inp.r_for,
-            v0: inp.fx_vol * inp.fx_vol,
+            v0: fx_v0,
             kappa: 2.0,
-            theta: inp.fx_vol * inp.fx_vol,
+            theta: fx_v0,
             vol_of_vol: 0.25,
             rho: -0.40,
             mixing_factor: 0.85,
@@ -633,7 +637,6 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
     let ssrd_fmm_inflation = {
         let mat = Date::from_days(as_of.days() + 3 * 365);
         let call_dt = Date::from_days(as_of.days() + 548);
-        let rf = FlatForwardCurve::with_day_counter(as_of, inp.r_dom, dc.clone());
         let cc = BondCreditCurve::FlatHazardRate {
             reference_date: as_of,
             hazard_rate: inp.credit_hazard,
@@ -672,18 +675,24 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
                 ..StochasticCreditPdeConfig::default()
             },
         )?;
-        let val = ssrd_eng.price(&bond, as_of, &rf, &dc, 0.0040, Some(&cc), 0.40)?;
-        let oas_rep = solve_stochastic_credit_bond_oas(
-            &ssrd_eng,
-            &bond,
-            as_of,
-            &rf,
-            &dc,
-            Some(&cc),
-            0.40,
-            LgmCallPutPriceQuote::Clean(val.clean_npv),
-            (-0.05, 0.20),
-        )?;
+        let val = ssrd_eng.price(&bond, as_of, &c_dom, &dc, 0.0040, Some(&cc), 0.40)?;
+        const SSRD_OAS_TARGET_CLEAN: f64 = 100.0;
+        let (ssrd_oas_bps, ssrd_oad) = if inp.fast_mode {
+            (0.0, 0.0)
+        } else {
+            let oas_rep = solve_stochastic_credit_bond_oas(
+                &ssrd_eng,
+                &bond,
+                as_of,
+                &c_dom,
+                &dc,
+                Some(&cc),
+                0.40,
+                LgmCallPutPriceQuote::Clean(SSRD_OAS_TARGET_CLEAN),
+                (-0.05, 0.20),
+            )?;
+            (oas_rep.oas * 1e4, oas_rep.oad)
+        };
 
         let tenors = vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5];
         let m = tenors.len() - 1;
@@ -692,7 +701,7 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
         let fmm_corr = build_fmm_correlation_matrix(&tenors, 0.12, 0.45, 0.85, &rho_v, &rho_v)?;
         let fmm = FmmRfrSvModel::from_curves(
             tenors,
-            &rf,
+            &c_dom,
             &ibor_c,
             vec![0.02; m],
             vec![0.02; m],
@@ -771,7 +780,7 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
             as_of,
             zero_curve: &zc,
             seasonality: None,
-            discount: &rf,
+            discount: &c_dom,
             discount_clock: &dc,
             dates: SwapValuationDates::at(as_of),
         };
@@ -828,8 +837,8 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
         SsrdFmmInflationSummary {
             ssrd_callable_dirty: val.dirty_npv,
             ssrd_call_option_val: val.call_option_value,
-            ssrd_oas_bps: oas_rep.oas * 1e4,
-            ssrd_oad: oas_rep.oad,
+            ssrd_oas_bps,
+            ssrd_oad,
             fmm_rfr_caplet: fmm_cap,
             fmm_rfr_swaption: fmm_swp,
             jy3f_lpi_npv: lpi_npv,
@@ -1040,26 +1049,30 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
         let alloc_sum: f64 = base_val.trade_allocations.iter().map(|a| a.total_xva).sum();
         let euler_err = (alloc_sum - base_val.total_xva).abs();
         let inc = cache.try_evaluate_incremental_xva(&new_deal, None)?;
-        let kkt_spec = try_build_cg_xva_compression_spec(
-            &xva_cfg,
-            &xva_mkt,
-            &xva_ext,
-            &xva_opt,
-            &base_trades,
-            &exp_times,
-            0.02,
-            vec![0.05; base_trades.len()],
-            vec![Some(-0.4); base_trades.len()],
-            vec![Some(0.4); base_trades.len()],
-        )?;
-        let kkt_rep = try_optimize_cg_xva_compression_kkt(&kkt_spec)?;
+        let kkt_compression_savings = if inp.fast_mode {
+            0.0
+        } else {
+            let kkt_spec = try_build_cg_xva_compression_spec(
+                &xva_cfg,
+                &xva_mkt,
+                &xva_ext,
+                &xva_opt,
+                &base_trades,
+                &exp_times,
+                0.02,
+                vec![0.05; base_trades.len()],
+                vec![Some(-0.4); base_trades.len()],
+                vec![Some(0.4); base_trades.len()],
+            )?;
+            try_optimize_cg_xva_compression_kkt(&kkt_spec)?.objective_reduction
+        };
         XvaCsaWwrPredealSummary {
             total_xva: base_val.total_xva,
             cva_wwr: base_val.cva,
             colva: base_val.colva,
             kva_saccr: base_val.kva,
             predeal_delta_xva: inc.delta_total_xva,
-            kkt_compression_savings: kkt_rep.objective_reduction,
+            kkt_compression_savings,
             euler_conservation_err: euler_err,
         }
     };
@@ -1067,7 +1080,9 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
     let composite_live_metric = cam_heston_sv.eq_quanto_call_1y
         + svj_pide.bates_amer_put
         + 0.1 * hybrid_fx_prdc_slv.prdc_3f_adi_npv
+        + 10.0 * hybrid_fx_prdc_slv.fx_slv_tarf_npv
         + 0.1 * ssrd_fmm_inflation.ssrd_callable_dirty
+        + ssrd_fmm_inflation.fmm_rfr_swaption
         + ssrd_fmm_inflation.jy3f_lpi_npv
         + storage_swing_2f.storage_2f_total
         + storage_swing_2f.swing_2f_total
@@ -1092,17 +1107,35 @@ fn eval_sota_desk(scenario: ScenarioKind, inp: &DeskInputs) -> DeskResult<SotaCr
 /// Fast, deterministic live-metric evaluator for Workstation Tab `#154`.
 pub fn sota_cross_asset_desk_live_metric(market: &MarketSnapshot, credit_bump: f64) -> f64 {
     let fc = finite_clamp;
-    let r_dom = fc(market.ois_quotes[0], 0.005, 0.18, 0.042);
-    let r_for = (r_dom - 0.018).clamp(0.003, 0.15);
+    let ref_date = match (Date::from_ymd(1975, 1, 1), Date::from_ymd(2140, 1, 1)) {
+        (Ok(lo), Ok(hi)) if (lo..=hi).contains(&market.ref_date) => market.ref_date,
+        _ => DEFAULT_REF_DATE,
+    };
+    let ois0 = fc(market.ois_quotes[0], 0.005, 0.18, 0.020);
+    let ois1 = fc(market.ois_quotes[1], 0.005, 0.18, 0.021);
+    let ois2 = fc(market.ois_quotes[2], 0.005, 0.18, 0.022);
+    let fwd0 = fc(market.fwd_quotes[0], 0.005, 0.18, 0.025);
+    let r_dom = (0.45 * ois0 + 0.35 * ois1 + 0.20 * ois2).clamp(0.005, 0.18);
+    let curve_slope = ois2 - ois0;
+    let basis = (fwd0 - ois0).clamp(-0.02, 0.05);
+    let r_for = (0.60 * r_dom + 0.35 * curve_slope - 0.25 * basis).clamp(0.003, 0.15);
     let eq_spot = fc(market.eq_spot, 20.0, 5_000.0, 100.0);
-    let eq_vol = fc(market.eq_vol, 0.06, 0.80, 0.20);
+    let eq_vol_spot = fc(market.eq_vol, 0.06, 0.80, 0.20);
+    let heston_vol = fc(
+        market.heston_params.v0,
+        1e-4,
+        0.64,
+        eq_vol_spot * eq_vol_spot,
+    )
+    .sqrt();
+    let eq_vol = (0.5 * eq_vol_spot + 0.5 * heston_vol).clamp(0.06, 0.80);
     let cb = fc(credit_bump, -0.010, 0.15, 0.0);
     let infl_rate = market
         .inflation_quotes
         .first()
         .map_or(0.024, |&(_, q)| fc(q, 0.004, 0.10, 0.024));
     let inp = DeskInputs {
-        ref_date: market.ref_date,
+        ref_date,
         r_dom,
         r_for,
         eq_spot,

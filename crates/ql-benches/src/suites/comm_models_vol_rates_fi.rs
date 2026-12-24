@@ -1,16 +1,7 @@
-use crate::harness::{
-    BenchConfig, ComparisonRow, batched_config, configured_counts, run_dual_fd_comparison,
-};
-use ql_ad::{Dual, Real};
+use std::hint::black_box;
 
-fn light_cfg(scale: usize) -> BenchConfig {
-    let (warmup_iters, samples) = configured_counts(1, scale.clamp(1, 5));
-    BenchConfig {
-        warmup_iters,
-        samples,
-        iters_per_sample: scale.max(1),
-    }
-}
+use crate::harness::{ComparisonRow, batched_config, light_config, run_dual_fd_comparison};
+use ql_ad::{Dual, Real};
 
 pub fn benchmark_commodities_carma_bess_primal_dual_sdp(scale: usize) -> ComparisonRow {
     fn eval<T: Real>(x: [T; 6]) -> [T; 2] {
@@ -80,7 +71,7 @@ pub fn benchmark_lifted_qrh_riccati_spx_vix(scale: usize) -> ComparisonRow {
     run_dual_fd_comparison(
         "190_lifted_qrh_riccati_spx_vix",
         "Lifted QRH matrix-Riccati SPX strip 6-param central FD vs single-pass Dual<6> AD",
-        light_cfg(scale),
+        light_config(scale),
         1e-5,
         x0,
         h,
@@ -131,14 +122,19 @@ pub fn benchmark_global_essvi_sinkhorn_mot_ift(scale: usize) -> ComparisonRow {
             + r.coupling[1][2] * 0.45
             + r.coupling[2][2] * 0.2
     }
-    let h = 1e-5;
+    let psi0 = 0.2_f64;
+    let h = 1e-5_f64;
     crate::harness::run_single_sample_pair(
         "191_global_essvi_sinkhorn_mot_ift",
         "eSSVI forward-start risk via centered differences and entropy transport IFT",
         scale,
         1e-10,
-        || (price(0.2 + h) - price(0.2 - h)) / (2. * h),
-        || price(ql_ad::Dual::<1>::variable(0.2, 0)).d[0],
+        || {
+            let p = black_box(psi0);
+            let step = black_box(h);
+            (price(p + step) - price(p - step)) / (2. * step)
+        },
+        || price(ql_ad::Dual::<1>::variable(black_box(psi0), 0)).d[0],
     )
 }
 
@@ -179,7 +175,7 @@ pub fn benchmark_g2_bermudan_fft_conv_cheyette_cir(scale: usize) -> ComparisonRo
     run_dual_fd_comparison(
         "192_g2_bermudan_fft_conv_cheyette_cir",
         "2D G2++ Bermudan FFT & Cheyette-CIR COS 7-param central FD vs single-pass Dual<7> AD",
-        light_cfg(scale),
+        light_config(scale),
         1e-6,
         x0,
         h,
@@ -236,7 +232,7 @@ pub fn benchmark_mbs_cmo_burnout_rqmc_oas_krd(scale: usize) -> ComparisonRow {
     run_dual_fd_comparison(
         "193_mbs_cmo_burnout_rqmc_oas_krd",
         "Stochastic Hull-White Agency MBS/CMO waterfall 4-param central FD vs single-pass Dual<4> AD",
-        light_cfg(scale),
+        light_config(scale),
         1e-4,
         x0,
         h,

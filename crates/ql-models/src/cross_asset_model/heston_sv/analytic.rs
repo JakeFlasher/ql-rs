@@ -17,8 +17,7 @@ use crate::cross_asset_model::implied_ts_and_lgm_eq::{
 };
 use crate::cross_asset_model::lgm1f::{IrLgm1fParametrization, merge_sorted_knots};
 use crate::cross_asset_model::{
-    CrossAssetCurveProvider, CrossAssetError, integrate_piecewise_1d, ir_rate_scale,
-    validate_correlation_matrix,
+    CrossAssetCurveProvider, CrossAssetError, integrate_piecewise_1d, validate_correlation_matrix,
 };
 use crate::ptd_heston_and_asian::{PtdHestonPiece, ptd_riccati_forcing_step};
 use crate::{Complex, HestonParams, ModelsError};
@@ -28,6 +27,213 @@ use ql_math::quadrature::gauss_legendre;
 use ql_vol::{black76_undiscounted, implied_black_vol};
 
 pub(super) const DEFAULT_SLABS: usize = 16;
+
+/// 4-point Gauss–Legendre nodes and half-weights on $[-1, 1]$ shared across slab assembly
+/// in both analytic pricing and smile calibration.
+pub(super) const GL4_X: [f64; 4] = [
+    -0.861_136_311_594_052_6,
+    -0.339_981_043_584_856_26,
+    0.339_981_043_584_856_26,
+    0.861_136_311_594_052_6,
+];
+pub(super) const GL4_W_HALF: [f64; 4] = [
+    0.173_927_422_568_726_93,
+    0.326_072_577_431_273_07,
+    0.326_072_577_431_273_07,
+    0.173_927_422_568_726_93,
+];
+
+/// Applies the $\mathbb{Q}^T$ variance Girsanov shift consistently to `(v_bar_0, lam_0)`.
+#[inline]
+pub(super) fn shift_cir_mean_and_sqrt_v<T: Real>(
+    v_bar_0: T,
+    lam_0: T,
+    kappa_base: T,
+    sigma_v: T,
+    muv: T,
+    u_rel: f64,
+) -> (T, T) {
+    if (muv.val() != 0.0 || muv.has_nonzero_derivative_lanes())
+        && (sigma_v.val() != 0.0 || sigma_v.has_nonzero_derivative_lanes())
+        && u_rel > 0.0
+    {
+        let shift_v = -sigma_v * muv * lam_0 * (decay_ratio_exact(kappa_base * u_rel) * u_rel);
+        let vb_raw = v_bar_0 + shift_v;
+        let vb = if vb_raw.val() > 1e-18 {
+            vb_raw
+        } else {
+            v_bar_0
+        };
+        let lam2_raw = lam_0 * lam_0 + shift_v;
+        let lm = if lam2_raw.val() > 1e-18 {
+            lam2_raw.sqrt()
+        } else {
+            lam_0
+        };
+        (vb, lm)
+    } else {
+        (v_bar_0, lam_0)
+    }
+}
+
+/// Pre-averaged single-SV Grzelak–Oosterlee slab densities for [`assemble_single_sv_slabs`].
+pub(super) struct SingleSvSlabAvg<T: Real> {
+    pub dt: f64,
+    pub u_rel: f64,
+    pub eta_sq: T,
+    pub eta: T,
+    pub vg: T,
+    pub bgx: T,
+    pub bgv: T,
+    pub muv: T,
+    pub qs: T,
+}
+
+/// Shared single-SV Grzelak–Oosterlee hybrid Riccati slab assembly used by both
+/// `build_single_sv_hybrid_cf` (`analytic.rs`) and `eval_group_prices_and_targets` (`calibration.rs`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assemble_single_sv_slabs<T: Real>(
+    tau: f64,
+    v_start: T,
+    kappa: T,
+    theta: T,
+    sigma_v: T,
+    rho_yv: T,
+    has_quanto_drift: bool,
+    compute_passive_var: bool,
+    slab_avgs: impl IntoIterator<Item = SingleSvSlabAvg<T>>,
+) -> (CamHybridHestonCharFunc<T>, T) {
+    let go_abc = grzelak_oosterlee_sqrt_v_params(v_start, kappa, theta, sigma_v);
+    let iter = slab_avgs.into_iter();
+    let mut slabs = Vec::with_capacity(iter.size_hint().0);
+    let mut total_gauss_var = T::zero();
+    let mut total_eta_eff_sq_dt = T::zero();
+    let mut total_rho_eta_dt = T::zero();
+    let mut quanto_const_integral = T::zero();
+
+    for avg in iter {
+        let dt = avg.dt;
+        let v_bar_0 = cir_mean_variance(v_start, kappa, theta, avg.u_rel);
+        let lam_0 = eval_go_sqrt_v_exact(v_start, kappa, theta, sigma_v, go_abc, avg.u_rel);
+        let (v_bar, lam) =
+            shift_cir_mean_and_sqrt_v(v_bar_0, lam_0, kappa, sigma_v, avg.muv, avg.u_rel);
+
+        let s_sv = avg.eta_sq * v_bar;
+        let v_hyb = avg.vg + avg.eta * avg.bgx * lam * 2.0;
+        let v_tot = (s_sv + v_hyb).max_val(T::zero());
+
+        // First-order Tangent Grzelak-Oosterlee split with disjoint C^2 quintic positivity blends.
+        let (eta_eff_sq, v_gauss) = if v_bar.val() <= 1e-16 || v_tot.val() <= 1e-16 {
+            (avg.eta_sq, v_hyb.max_val(T::zero()))
+        } else {
+            let s_tan = avg.eta_sq * v_bar + avg.eta * avg.bgx * lam;
+            let v_tan = avg.vg + avg.eta * avg.bgx * lam;
+            let eps_s = 0.05 * v_tot.val();
+            let w_v = smooth_quintic(-v_tan, -eps_s, 0.0);
+            let w_e = smooth_quintic(-s_tan, -eps_s, 0.0);
+            let s_eff = s_tan * (T::one() - w_v - w_e) + v_tot * w_v;
+            let v_g = v_tan * (T::one() - w_v - w_e) + v_tot * w_e;
+            ((s_eff / v_bar).max_val(T::zero()), v_g.max_val(T::zero()))
+        };
+
+        let eta_eff = smooth_sqrt_pos(eta_eff_sq);
+        let rho_eta_eff = if v_bar.val() > 1e-18 && eta_eff.val() > 1e-14 {
+            let raw = rho_yv * avg.eta + avg.bgv * (lam / v_bar);
+            let cap = eta_eff * 0.999;
+            raw.max_val(-cap).min_val(cap)
+        } else {
+            rho_yv * eta_eff
+        };
+
+        let kappa_eff = if v_bar.val() > 1e-16 {
+            kappa + sigma_v * avg.muv * (lam / v_bar)
+        } else {
+            kappa
+        };
+
+        let quanto_lin = if has_quanto_drift {
+            let (q_lin, c0_rate) =
+                bounded_quanto_lin_and_const(avg.eta, avg.qs, lam, kappa_eff, rho_eta_eff, sigma_v);
+            quanto_const_integral += c0_rate * dt;
+            q_lin
+        } else {
+            T::zero()
+        };
+
+        total_gauss_var += v_gauss * dt;
+        total_eta_eff_sq_dt += eta_eff_sq * dt;
+        total_rho_eta_dt += rho_eta_eff * dt;
+
+        slabs.push(HybridRiccatiSlab {
+            dt,
+            kappa_eff,
+            kappa_theta: kappa * theta,
+            eta_eff_sq,
+            rho_eta_eff,
+            quanto_lin,
+        });
+    }
+
+    // Exact passive-Gaussian total variance matched to the exact slab Riccati limit as sigma_v -> 0+.
+    let passive_gaussian_var = if compute_passive_var && passive_zero(sigma_v) {
+        let mut tot = total_gauss_var;
+        let mut v_cur = v_start;
+        for slab in &slabs {
+            let k_dt = kappa * slab.dt;
+            let v_int = theta * slab.dt + (v_cur - theta) * (decay_ratio_exact(k_dt) * slab.dt);
+            tot += slab.eta_eff_sq * v_int;
+            v_cur = cir_mean_variance(v_cur, kappa, theta, slab.dt);
+        }
+        Some(tot.max_val(T::zero()))
+    } else {
+        None
+    };
+
+    let avg_eta2 = (total_eta_eff_sq_dt / tau).max_val(T::zero());
+    let avg_eta = smooth_sqrt_pos(avg_eta2);
+    let avg_rho = if avg_eta.val() > 1e-12 {
+        (total_rho_eta_dt / (avg_eta * tau))
+            .max_val(T::from_f64(-0.999))
+            .min_val(T::from_f64(0.999))
+    } else {
+        rho_yv
+    };
+    let cumulant_heston = HestonParams {
+        v0: v_start * avg_eta2,
+        kappa,
+        theta: theta * avg_eta2,
+        sigma_v: sigma_v * avg_eta,
+        rho: avg_rho,
+    };
+
+    let factor = HybridSvFactor {
+        v_start,
+        kappa,
+        theta,
+        sigma_v,
+        cumulant_heston,
+        pure_single_heston: None,
+        slabs,
+    };
+
+    let mut cf = CamHybridHestonCharFunc {
+        tau,
+        factors: vec![factor],
+        gauss_var_addon: total_gauss_var.max_val(T::zero()),
+        quanto_log_shift: T::zero(),
+        passive_gaussian_var,
+    };
+
+    let quanto_log_total = if has_quanto_drift {
+        let ln_neg_i = cf.ln_cf_raw(Complex::new(T::zero(), -T::one()), T::from_f64(tau));
+        cf.quanto_log_shift = ln_neg_i.re;
+        ln_neg_i.re - quanto_const_integral
+    } else {
+        T::zero()
+    };
+
+    (cf, quanto_log_total)
+}
 
 /// Default certified COS configuration for hybrid cross-asset Heston engines
 /// (tight $10^{-13}$ tolerances for $< 10^{-11}$ limiting-case parity and smooth `Dual2` FD).
@@ -571,7 +777,6 @@ fn build_single_sv_hybrid_cf<T: Real>(
     sigma_v: T,
     rho_yv: T,
     knots: &[f64],
-    rate: f64,
     is_pure_constant_heston: bool,
     has_quanto_drift: bool,
     mut eval_at: impl FnMut(f64) -> (T, T, T, T, T, T),
@@ -625,44 +830,12 @@ fn build_single_sv_hybrid_cf<T: Real>(
         ));
     }
 
-    let go_abc = grzelak_oosterlee_sqrt_v_params(v_start, kappa, theta, sigma_v);
     let panels = build_slab_panels(t0, expiry, knots, DEFAULT_SLABS);
-    let mut slabs = Vec::with_capacity(panels.len());
-    let mut total_gauss_var = T::zero();
-    let mut total_eta_eff_sq_dt = T::zero();
-    let mut total_rho_eta_dt = T::zero();
-    let mut total_passive_var = T::zero();
-    let mut quanto_const_integral = T::zero();
-
-    // 4-point Gauss-Legendre on each sub-panel for < 1e-15 accuracy in slab averages:
-    const GL4_X: [f64; 4] = [
-        -0.861_136_311_594_052_6,
-        -0.339_981_043_584_856_26,
-        0.339_981_043_584_856_26,
-        0.861_136_311_594_052_6,
-    ];
-    const GL4_W_HALF: [f64; 4] = [
-        0.173_927_422_568_726_93,
-        0.326_072_577_431_273_07,
-        0.326_072_577_431_273_07,
-        0.173_927_422_568_726_93,
-    ];
-
-    for (a, b) in panels {
+    let slab_avgs = panels.into_iter().map(|(a, b)| {
         let dt = b - a;
         let mid = 0.5 * (a + b);
         let half = 0.5 * dt;
-
-        // Average all instantaneous densities across the sub-panel via 4-point GL:
-        let (
-            mut eta_sq_avg,
-            mut eta_avg,
-            mut vg_avg,
-            mut bgx_avg,
-            mut bgv_avg,
-            mut muv_avg,
-            mut qs_avg,
-        ) = (
+        let (mut eta_sq, mut eta, mut vg, mut bgx, mut bgv, mut muv, mut qs) = (
             T::zero(),
             T::zero(),
             T::zero(),
@@ -673,175 +846,39 @@ fn build_single_sv_hybrid_cf<T: Real>(
         );
         for (&qx, &qw) in GL4_X.iter().zip(&GL4_W_HALF) {
             let u = mid + half * qx;
-            let (eta, vg, bgx, bgv, muv, qs) = eval_at(u);
-            eta_sq_avg += eta * eta * qw;
-            eta_avg += eta * qw;
-            vg_avg += vg * qw;
-            bgx_avg += bgx * qw;
-            bgv_avg += bgv * qw;
-            muv_avg += muv * qw;
-            qs_avg += qs * qw;
+            let (e_u, vg_u, bgx_u, bgv_u, muv_u, qs_u) = eval_at(u);
+            eta_sq += e_u * e_u * qw;
+            eta += e_u * qw;
+            vg += vg_u * qw;
+            bgx += bgx_u * qw;
+            bgv += bgv_u * qw;
+            muv += muv_u * qw;
+            qs += qs_u * qw;
         }
-
-        let u_rel = mid - t0;
-        let v_bar_0 = cir_mean_variance(v_start, kappa, theta, u_rel);
-        let lam_0 = eval_go_sqrt_v_exact(v_start, kappa, theta, sigma_v, go_abc, u_rel);
-
-        // Apply Q^T variance Girsanov drift correction consistently to both v_bar and lam:
-        let (v_bar, lam) = if (muv_avg.val() != 0.0 || muv_avg.has_nonzero_derivative_lanes())
-            && (sigma_v.val() != 0.0 || sigma_v.has_nonzero_derivative_lanes())
-            && u_rel > 0.0
-        {
-            let shift_v = -sigma_v * muv_avg * lam_0 * (decay_ratio_exact(kappa * u_rel) * u_rel);
-            let vb_raw = v_bar_0 + shift_v;
-            let vb = if vb_raw.val() > 1e-18 {
-                vb_raw
-            } else {
-                v_bar_0
-            };
-            let lam2_raw = lam_0 * lam_0 + shift_v;
-            let lm = if lam2_raw.val() > 1e-18 {
-                lam2_raw.sqrt()
-            } else {
-                lam_0
-            };
-            (vb, lm)
-        } else {
-            (v_bar_0, lam_0)
-        };
-
-        let s_sv = eta_sq_avg * v_bar;
-        let v_hyb = vg_avg + eta_avg * bgx_avg * lam * 2.0;
-        let v_tot = (s_sv + v_hyb).max_val(T::zero());
-
-        total_passive_var += (s_sv + v_hyb) * dt;
-
-        // First-order Tangent Grzelak-Oosterlee split: linearizing sqrt(v) ~ 0.5*lam + 0.5*(lam/v_bar)*v
-        // yields eta_tan^2 * v_bar + v_tan == v_tot identically and matches d(sigma_tot^2)/dv at v = v_bar.
-        // Disjoint C^2 quintic blends enforce eta_eff_sq >= 0 and v_gauss >= 0 while conserving v_tot.
-        let (eta_eff_sq, v_gauss) = if v_bar.val() <= 1e-16 || v_tot.val() <= 1e-16 {
-            (eta_sq_avg, v_hyb.max_val(T::zero()))
-        } else {
-            let s_tan = eta_sq_avg * v_bar + eta_avg * bgx_avg * lam;
-            let v_tan = vg_avg + eta_avg * bgx_avg * lam;
-            let eps_s = 0.05 * v_tot.val();
-            let w_v = smooth_quintic(-v_tan, -eps_s, 0.0);
-            let w_e = smooth_quintic(-s_tan, -eps_s, 0.0);
-            let s_eff = s_tan * (T::one() - w_v - w_e) + v_tot * w_v;
-            let v_g = v_tan * (T::one() - w_v - w_e) + v_tot * w_e;
-            ((s_eff / v_bar).max_val(T::zero()), v_g.max_val(T::zero()))
-        };
-
-        // Exact instantaneous spot-variance covariance matching d<ln F, v>/dt = sigma_v * rho_eta_eff * v_bar,
-        // bounded strictly by |rho_eta_eff| <= 0.999 * sqrt(eta_eff_sq) for Riccati admissibility:
-        let eta_eff = smooth_sqrt_pos(eta_eff_sq);
-        let rho_eta_eff = if v_bar.val() > 1e-18 && eta_eff.val() > 1e-14 {
-            let raw = rho_yv * eta_avg + bgv_avg * (lam / v_bar);
-            let cap = eta_eff * 0.999;
-            raw.max_val(-cap).min_val(cap)
-        } else {
-            rho_yv * eta_eff
-        };
-
-        let kappa_eff = if v_bar.val() > 1e-16 {
-            kappa + sigma_v * muv_avg * (lam / v_bar)
-        } else {
-            kappa
-        };
-
-        // Optional Quanto tangent expansion sqrt(v) ~ 0.5 * lam + v / (2 * lam), smoothly
-        // lower-bounded so sigma_v^2 * quanto_lin >= -0.5 * (kappa_eff - rho_eta_eff * sigma_v)^2
-        // (preventing finite-time Riccati poles at z = -i) with exact mean drift conservation:
-        let quanto_lin = if has_quanto_drift {
-            let (q_lin, c0_rate) =
-                bounded_quanto_lin_and_const(eta_avg, qs_avg, lam, kappa_eff, rho_eta_eff, sigma_v);
-            quanto_const_integral += c0_rate * dt;
-            q_lin
-        } else {
-            T::zero()
-        };
-
-        total_gauss_var += v_gauss * dt;
-        total_eta_eff_sq_dt += eta_eff_sq * dt;
-        total_rho_eta_dt += rho_eta_eff * dt;
-
-        slabs.push(HybridRiccatiSlab {
+        SingleSvSlabAvg {
             dt,
-            kappa_eff,
-            kappa_theta: kappa * theta,
-            eta_eff_sq,
-            rho_eta_eff,
-            quanto_lin,
-        });
-    }
-
-    // Exact passive-Gaussian total variance matched to the exact slab Riccati limit as sigma_v -> 0+:
-    // For constant v0 == theta this equals the exact 16-pt GL integral to < 1e-14, and for v0 != theta
-    // using the exact Riccati integral of eta_eff_sq * v_det(u) + total_gauss_var eliminates any jump
-    // at sigma_v = 0 so Dual/Dual2 central FD matches machine-accurately.
-    let passive_gaussian_var = if passive_zero(sigma_v) {
-        let mut tot = total_gauss_var;
-        let mut v_cur = v_start;
-        for slab in &slabs {
-            let k_dt = kappa * slab.dt;
-            let v_int = theta * slab.dt + (v_cur - theta) * (decay_ratio_exact(k_dt) * slab.dt);
-            tot += slab.eta_eff_sq * v_int;
-            v_cur = cir_mean_variance(v_cur, kappa, theta, slab.dt);
+            u_rel: mid - t0,
+            eta_sq,
+            eta,
+            vg,
+            bgx,
+            bgv,
+            muv,
+            qs,
         }
-        let _ = (rate, total_passive_var);
-        Some(tot.max_val(T::zero()))
-    } else {
-        let _ = total_passive_var;
-        None
-    };
+    });
 
-    // Build effective HestonParams for certified COS cumulant estimation:
-    let avg_eta2 = (total_eta_eff_sq_dt / tau).max_val(T::zero());
-    let avg_eta = smooth_sqrt_pos(avg_eta2);
-    let avg_rho = if avg_eta.val() > 1e-12 {
-        (total_rho_eta_dt / (avg_eta * tau))
-            .max_val(T::from_f64(-0.999))
-            .min_val(T::from_f64(0.999))
-    } else {
-        rho_yv
-    };
-    let cumulant_heston = HestonParams {
-        v0: v_start * avg_eta2,
-        kappa,
-        theta: theta * avg_eta2,
-        sigma_v: sigma_v * avg_eta,
-        rho: avg_rho,
-    };
-
-    let factor = HybridSvFactor {
+    Ok(assemble_single_sv_slabs(
+        tau,
         v_start,
         kappa,
         theta,
         sigma_v,
-        cumulant_heston,
-        pure_single_heston: None,
-        slabs,
-    };
-
-    let mut cf = CamHybridHestonCharFunc {
-        tau,
-        factors: vec![factor],
-        gauss_var_addon: total_gauss_var.max_val(T::zero()),
-        quanto_log_shift: T::zero(),
-        passive_gaussian_var,
-    };
-
-    // In Quanto mode, normalize by exact ln(Phi_raw(-i)) so Phi(0) == Phi(-i) == 1 identically,
-    // and return the total quanto log-forward adjustment.
-    let quanto_log_total = if has_quanto_drift {
-        let ln_neg_i = cf.ln_cf_raw(Complex::new(T::zero(), -T::one()), T::from_f64(tau));
-        cf.quanto_log_shift = ln_neg_i.re;
-        ln_neg_i.re - quanto_const_integral
-    } else {
-        T::zero()
-    };
-
-    Ok((cf, quanto_log_total))
+        rho_yv,
+        has_quanto_drift,
+        true,
+        slab_avgs,
+    ))
 }
 
 // =============================================================================
@@ -988,15 +1025,14 @@ impl<'a, T: Real> AnalyticCcLgmFxHestonEngine<'a, T> {
             cwin(t0, expiry, false, "FX Heston requires 0 <= t0 <= expiry")?;
             cnneg(v_t0, "conditional FX variance v_t0 >= 0")?;
 
-            let ir_zero = passive_zero(self.ir_dom.zeta(expiry) - self.ir_dom.zeta(t0))
-                && passive_zero(self.ir_for.zeta(expiry) - self.ir_for.zeta(t0));
+            let ir_zero = self.ir_dom.is_passive_zero_on(t0, expiry)
+                && self.ir_for.is_passive_zero_on(t0, expiry);
             let is_pure = ir_zero && self.fx.has_unit_vol_scale();
 
             let knots = merge_sorted_knots(
                 &merge_sorted_knots(self.ir_dom.knot_times(), self.ir_for.knot_times()),
                 self.fx.knot_times(),
             );
-            let rate = ir_rate_scale(self.ir_dom).max(ir_rate_scale(self.ir_for));
             let h0_t = self.ir_dom.h(expiry);
             let hc_t = self.ir_for.h(expiry);
 
@@ -1009,7 +1045,6 @@ impl<'a, T: Real> AnalyticCcLgmFxHestonEngine<'a, T> {
                 self.fx.sigma_v(),
                 self.rho_fx_var,
                 &knots,
-                rate,
                 is_pure,
                 false,
                 |u| {
@@ -1485,7 +1520,6 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
             }
 
             let knots = self.model.collect_all_knots();
-            let rate = self.model.max_rate_scale();
 
             // Precompute GO square-root params for any active Heston FX legs.
             let mut fx_go_cache = Vec::new();
@@ -1515,7 +1549,7 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
             match mode {
                 CrossAssetLgmEqPayoffMode::Native => {
                     let ir_c = &self.model.ir[c];
-                    let ir_zero = passive_zero(ir_c.zeta(expiry) - ir_c.zeta(t0));
+                    let ir_zero = ir_c.is_passive_zero_on(t0, expiry);
                     let is_pure = ir_zero && eq.has_unit_vol_scale();
                     let hc_t = ir_c.h(expiry);
                     let f_zc = self.model.ir_factor_idx(c);
@@ -1531,7 +1565,6 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                         eq.sigma_v(),
                         rho_sv,
                         &knots,
-                        rate,
                         is_pure,
                         false,
                         |u| {
@@ -1572,6 +1605,7 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
 
                     // Deterministic IR-to-FX quanto drift integral -int g_c(u) * q_{z_c}(u) du
                     // and SV covariance correction for Cov(sqrt(v_eq), sqrt(v_fx)):
+                    let rate = self.model.max_rate_scale();
                     let extra_quanto_log = integrate_piecewise_1d(t0, expiry, &knots, rate, |u| {
                         let gc = (hc_t - ir_c.h(u)) * ir_c.alpha(u);
                         let gd = (hd_t - ir_d.h(u)) * ir_d.alpha(u);
@@ -1632,7 +1666,6 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                         eq.sigma_v(),
                         rho_sv,
                         &knots,
-                        rate,
                         false,
                         true,
                         |u| {
@@ -1695,7 +1728,6 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                             eq.sigma_v(),
                             rho_sv,
                             &knots,
-                            rate,
                             false,
                             false,
                             |u| {
@@ -1733,7 +1765,6 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                             expiry,
                             state,
                             &knots,
-                            rate,
                             &fx_go_cache,
                         )?;
                         Ok((cf, T::one()))
@@ -1751,7 +1782,6 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
         expiry: f64,
         state: &[T],
         knots: &[f64],
-        rate: f64,
         fx_go_cache: &[(usize, (T, T, T))],
     ) -> CamResult<CamHybridHestonCharFunc<T>> {
         let tau = expiry - t0;
@@ -1825,19 +1855,6 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                 }
             }
         }
-
-        const GL4_X: [f64; 4] = [
-            -0.861_136_311_594_052_6,
-            -0.339_981_043_584_856_26,
-            0.339_981_043_584_856_26,
-            0.861_136_311_594_052_6,
-        ];
-        const GL4_W_HALF: [f64; 4] = [
-            0.173_927_422_568_726_93,
-            0.326_072_577_431_273_07,
-            0.326_072_577_431_273_07,
-            0.173_927_422_568_726_93,
-        ];
 
         let n_sv = legs.len();
         let panels = build_slab_panels(t0, expiry, knots, DEFAULT_SLABS);
@@ -1957,22 +1974,8 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
                     unshifted_go,
                     u_rel,
                 );
-                let (vb, lm) = if (muv_p.val() != 0.0 || muv_p.has_nonzero_derivative_lanes())
-                    && (leg.sigma_v.val() != 0.0 || leg.sigma_v.has_nonzero_derivative_lanes())
-                    && u_rel > 0.0
-                {
-                    let shift_v = -leg.sigma_v
-                        * muv_p
-                        * lm0
-                        * (decay_ratio_exact(kappa_base_p * u_rel) * u_rel);
-                    let vb_raw = vb0 + shift_v;
-                    let vb = if vb_raw.val() > 1e-18 { vb_raw } else { vb0 };
-                    let l2 = lm0 * lm0 + shift_v;
-                    let lm = if l2.val() > 1e-18 { l2.sqrt() } else { lm0 };
-                    (vb, lm)
-                } else {
-                    (vb0, lm0)
-                };
+                let (vb, lm) =
+                    shift_cir_mean_and_sqrt_v(vb0, lm0, kappa_base_p, leg.sigma_v, muv_p, u_rel);
 
                 s_sv += eta_sq_avg[p] * vb;
                 kappa_bases.push(kappa_base_p);
@@ -2121,32 +2124,20 @@ impl<'a, T: Real> AnalyticCrossAssetLgmEqHestonEngine<'a, T> {
 
         let all_passive_zero = legs.iter().all(|l| passive_zero(l.sigma_v));
         let passive_gaussian_var = if all_passive_zero {
-            let exact_tot = integrate_piecewise_1d(t0, expiry, knots, rate, |u| {
-                let mut loads = [(0usize, T::zero()); 4];
-                let mut len = 0;
-                loads[len] = (f_zd, (hd_t - ir_d.h(u)) * ir_d.alpha(u));
-                len += 1;
-                let v_eq = cir_mean_variance(v_eq0, eq.kappa(), eq.theta(), u - t0);
-                loads[len] = (f_s, eq.vol_scale(u) * smooth_sqrt_pos(v_eq));
-                len += 1;
-                for &(ccy, sign) in &[(c, 1.0_f64), (d, -1.0_f64)] {
-                    if ccy > 0 {
-                        let fx_idx = ccy - 1;
-                        let sig = match &self.model.fx[fx_idx] {
-                            CamFxComponent::Bs(bs) => bs.sigma(u),
-                            CamFxComponent::Heston(fh) => {
-                                let vf0 = state[self.model.fx_var_state_idx(fx_idx).unwrap()];
-                                let vf = cir_mean_variance(vf0, fh.kappa(), fh.theta(), u - t0);
-                                fh.vol_scale(u) * smooth_sqrt_pos(vf)
-                            }
-                        };
-                        loads[len] = (self.model.fx_spot_factor_idx(fx_idx), sig * sign);
-                        len += 1;
-                    }
+            // Exact slab Riccati sigma_v -> 0+ limit matching build_single_sv_hybrid_cf so
+            // price::<Dual>().val() == price::<f64>() and FD is smooth at sigma_v = 0, v0 != theta.
+            let mut tot = total_gauss_var;
+            for (p, leg) in legs.iter().enumerate() {
+                let mut v_cur = leg.v_start;
+                for slab in &factor_slabs[p] {
+                    let k_dt = leg.kappa * slab.dt;
+                    let v_int = leg.theta * slab.dt
+                        + (v_cur - leg.theta) * (decay_ratio_exact(k_dt) * slab.dt);
+                    tot += slab.eta_eff_sq * v_int;
+                    v_cur = cir_mean_variance(v_cur, leg.kappa, leg.theta, slab.dt);
                 }
-                self.sparse_inner(&loads[..len], &loads[..len])
-            });
-            Some(exact_tot.max_val(T::zero()))
+            }
+            Some(tot.max_val(T::zero()))
         } else {
             None
         };
@@ -2737,6 +2728,14 @@ impl<'a, T: Real> CamImpliedFxHestonSmile<'a, T> {
                 false,
                 "FX smile requires 0 <= t <= T",
             )?;
+            cpos(
+                dom_curve.discount_factor(self.horizon),
+                "domestic P_0(0, t) > 0",
+            )?;
+            cpos(
+                for_curve.discount_factor(self.horizon),
+                "foreign P_i(0, t) > 0",
+            )?;
             for &k in strikes {
                 cpos(k, "FX strike > 0")?;
             }
@@ -2984,6 +2983,25 @@ impl<'a, T: Real> CamImpliedEqHestonSmile<'a, T> {
                 false,
                 "EQ smile requires 0 <= t <= T",
             )?;
+            req(
+                curves.num_ir_curves() == self.model.num_currencies(),
+                CrossAssetError::ComponentCountMismatch("curves count must equal num_currencies"),
+            )?;
+            let c = self.model.eq[self.eq_idx].currency_idx();
+            let d = self.settlement_ccy_idx;
+            cpos(
+                curves.ir_discount_factor(c, self.horizon),
+                "eq-ccy P_c(0, t) > 0",
+            )?;
+            if d != c {
+                cpos(
+                    curves.ir_discount_factor(d, self.horizon),
+                    "settle-ccy P_d(0, t) > 0",
+                )?;
+            }
+            if let CrossAssetLgmEqPayoffMode::Quanto { fx_conversion_rate } = mode {
+                cpos(fx_conversion_rate, "quanto fx_conversion_rate > 0")?;
+            }
             for &k in strikes {
                 cpos(k, "equity strike > 0")?;
             }

@@ -2075,3 +2075,210 @@ fn adversarial_fx_slv_and_3d_tarf_edge_regressions() {
     bad_smile.expiry = f64::NAN;
     assert!(FxVannaVolgaDupireSurface::try_from_smile(bad_smile).is_err());
 }
+
+#[test]
+fn seasoned_near_cap_tarf_left_limit_matches_mc_and_step_cap_guard() {
+    let flat_lv = |_t: f64, _s: f64| Ok(0.14);
+    let p = FxSlvHestonParams {
+        spot: 1.10,
+        r_dom: 0.03,
+        r_for: 0.01,
+        v0: 0.02,
+        kappa: 1.5,
+        theta: 0.02,
+        vol_of_vol: 0.30,
+        rho: -0.4,
+        mixing_factor: 0.8,
+    };
+    let cal = try_calibrate_fx_slv_adi(
+        &p,
+        1.0,
+        &flat_lv,
+        &FxSlvAdiCalibrationConfig {
+            nx: 51,
+            nv: 21,
+            nt: 24,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let adi_cfg = FxSlvTarfAdiConfig {
+        nx: 61,
+        nv: 17,
+        na: 17, // last alive cell is [15/16 = 0.9375, 1.0)
+        steps_per_fixing: 8,
+        rannacher_steps: 2,
+    };
+    let mc_cfg = FxSlvMcConfig {
+        n_paths: 40_000,
+        steps_per_year: 100,
+        seed: 0x2026_7A2F,
+    };
+
+    // Seasoned near-cap TARFs with u_init = 0.078 / 0.08 = 0.975 in [(na-2)/(na-1), 1):
+    // OTM fixings pay -loss and survive on slice na-1; ITM fixings knock out paying ExactCap/FullCoupon.
+    for (label, strike, style) in [
+        (
+            "ExactCap_OTM_downside",
+            1.12,
+            TargetRedemptionStyle::ExactCap,
+        ),
+        (
+            "FullCoupon_ITM_uncapped",
+            1.08,
+            TargetRedemptionStyle::FullCoupon,
+        ),
+    ] {
+        let spec = FxSlvTarfSpec {
+            notional: 1.0,
+            strike,
+            target_cap: 0.08,
+            initial_accumulated_gain: 0.078,
+            direction: FxTarfDirection::Bullish,
+            upside_leverage: 1.0,
+            downside_leverage: 2.0,
+            fixing_cap: None,
+            fixing_floor: None,
+            spot_barrier: None,
+            fixing_times: vec![0.25, 0.50, 0.75, 1.00],
+            settlement_times: vec![0.25, 0.50, 0.75, 1.00],
+            redemption_style: style,
+            smoothing_eps: 0.0,
+        };
+        let adi = try_price_fx_slv_tarf_adi(&cal, &spec, &adi_cfg).unwrap();
+        let mc = try_price_fx_slv_tarf_mc(&cal, &spec, &mc_cfg).unwrap();
+        let diff = (adi.npv - mc.npv).abs();
+        let tol = 4.0 * mc.std_error + 2.5e-3;
+        assert!(
+            diff <= tol,
+            "{label}: near-cap TARF ADI={:.6} vs MC={:.6} (se={:.6}, diff={diff:.6}, tol={tol:.6})",
+            adi.npv,
+            mc.npv,
+            mc.std_error
+        );
+    }
+
+    // LOW-5: Total substep cap accounts for fixing_times.len() * (steps_per_fixing + rannacher_steps).
+    let many_fixings = FxSlvTarfSpec {
+        fixing_times: (1..=2_000).map(|k| k as f64 / 2_000.0).collect(),
+        ..Default::default()
+    };
+    assert!(
+        try_price_fx_slv_tarf_adi(
+            &cal,
+            &many_fixings,
+            &FxSlvTarfAdiConfig {
+                nx: 21,
+                nv: 9,
+                na: 5,
+                steps_per_fixing: 60,
+                rannacher_steps: 2,
+            },
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn qe_mc_small_and_zero_mixed_xi_martingale_and_price_stability() {
+    let spot = 1.10;
+    let r_dom = 0.03;
+    let r_for = 0.01;
+    let expiry = 1.0;
+    let strike = 1.12;
+    let v0 = 0.09;
+    let theta = 0.04;
+    let kappa = 2.0;
+    let avg_var = theta + (v0 - theta) * (1.0 - (-kappa * expiry).exp()) / (kappa * expiry);
+    let sigma_det = avg_var.sqrt();
+    let fwd = spot * ((r_dom - r_for) * expiry).exp();
+    let df_d = (-r_dom * expiry).exp();
+    let d1 = ((fwd / strike).ln() + 0.5 * avg_var * expiry) / (sigma_det * expiry.sqrt());
+    let d2 = d1 - sigma_det * expiry.sqrt();
+    let exact_bs = df_d * (fwd * Real::norm_cdf(d1) - strike * Real::norm_cdf(d2));
+
+    let cal_cfg = FxSlvAdiCalibrationConfig {
+        nx: 41,
+        nv: 11,
+        nt: 20,
+        ..Default::default()
+    };
+    let mc_cfg = FxSlvMcConfig {
+        n_paths: 8_192,
+        steps_per_year: 50,
+        seed: 2026_0991,
+    };
+    // Match the exact local vol sqrt(v_det(t)) so unit-leverage L(t,S) == 1 across all tiny mixed_xi.
+    let det_lv = |t: f64, _s: f64| -> Result<f64, FxSlvAdiError> {
+        Ok((theta + (v0 - theta) * (-kappa * t).exp()).sqrt())
+    };
+    for rho in [-0.7, 0.7] {
+        for mixed_xi in [0.0, 1e-11, 1e-8, 1e-6, 1e-5] {
+            let params = FxSlvHestonParams {
+                spot,
+                r_dom,
+                r_for,
+                v0,
+                kappa,
+                theta,
+                vol_of_vol: mixed_xi,
+                rho,
+                mixing_factor: 1.0,
+            };
+            let cal = try_calibrate_fx_slv_adi(&params, expiry, &det_lv, &cal_cfg).unwrap();
+            let mc = try_price_fx_slv_vanilla_mc(&cal, strike, expiry, true, &mc_cfg).unwrap();
+            assert!(
+                mc.price.is_finite() && mc.std_error.is_finite(),
+                "non-finite MC output for rho={rho}, mixed_xi={mixed_xi:e}"
+            );
+            assert!(
+                (mc.price - exact_bs).abs() < 4.5 * mc.std_error + 1.5e-3,
+                "QE MC drift/vol blow-up at rho={rho}, mixed_xi={mixed_xi:e}: mc={:.6} vs exact_bs={exact_bs:.6} (se={:.6})",
+                mc.price,
+                mc.std_error
+            );
+        }
+    }
+
+    // High-psi (psi > 1.5) QE exponential-tail branch: verify finite martingale / parity across both rho signs.
+    let hi_lv = |_t: f64, _s: f64| -> Result<f64, FxSlvAdiError> { Ok(0.10) };
+    let hi_cal_cfg = FxSlvAdiCalibrationConfig {
+        nx: 41,
+        nv: 15,
+        nt: 20,
+        ..Default::default()
+    };
+    let hi_mc_cfg = FxSlvMcConfig {
+        n_paths: 8_192,
+        steps_per_year: 40,
+        seed: 2026_0993,
+    };
+    for rho in [-0.7, 0.7] {
+        let params = FxSlvHestonParams {
+            spot,
+            r_dom,
+            r_for,
+            v0: 0.01,
+            kappa: 1.5,
+            theta: 0.01,
+            vol_of_vol: 1.8, // high vol-of-vol -> large psi > 1.5
+            rho,
+            mixing_factor: 1.0,
+        };
+        let cal = try_calibrate_fx_slv_adi(&params, 0.5, &hi_lv, &hi_cal_cfg).unwrap();
+        let mc_c = try_price_fx_slv_vanilla_mc(&cal, strike, 0.5, true, &hi_mc_cfg).unwrap();
+        let mc_p = try_price_fx_slv_vanilla_mc(&cal, strike, 0.5, false, &hi_mc_cfg).unwrap();
+        let fwd_h = spot * ((r_dom - r_for) * 0.5).exp();
+        let df_h = (-r_dom * 0.5).exp();
+        let parity = (mc_c.price - mc_p.price) - df_h * (fwd_h - strike);
+        assert!(
+            mc_c.price.is_finite()
+                && mc_p.price.is_finite()
+                && parity.abs() < 4.5 * (mc_c.std_error + mc_p.std_error) + 2e-3,
+            "high-psi QE put-call parity / martingale drift at rho={rho}: c={:.6}, p={:.6}, parity={parity:.6}",
+            mc_c.price,
+            mc_p.price
+        );
+    }
+}

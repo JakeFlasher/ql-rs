@@ -239,24 +239,40 @@ impl<T: Real> KouToivanenOperator<T> {
 
     /// Apply $\mathcal{I}(u)$ across all $N_v$ variance slices (row-major `[i * nv + j]`)
     /// in strict $O(N_x N_v)$ time using a reusable 1D scratch buffer of length `nx`.
-    pub fn apply_2d<F>(&self, u: &[T], nv: usize, mut wing_for_v: F, scale: T, out: &mut [T])
+    pub fn apply_2d<F>(&self, u: &[T], nv: usize, wing_for_v: F, scale: T, out: &mut [T])
     where
         F: FnMut(usize) -> WingAsymptotic<T>,
     {
-        let nx = self.nx;
-        debug_assert_eq!(u.len(), nx * nv);
-        debug_assert_eq!(out.len(), nx * nv);
-        let mut col_u = vec![T::zero(); nx];
-        let mut col_out = vec![T::zero(); nx];
-        for j in 0..nv {
-            for i in 0..nx {
-                col_u[i] = u[i * nv + j];
-            }
-            let wing = wing_for_v(j);
-            self.eval_slice_1d(&col_u, wing, &mut col_out);
-            for i in 0..nx {
-                out[i * nv + j] = scale * col_out[i];
-            }
+        apply_2d_with(self.nx, u, nv, wing_for_v, scale, out, |c, w, o| {
+            self.eval_slice_1d(c, w, o);
+        });
+    }
+}
+
+fn apply_2d_with<T: Real, F, E>(
+    nx: usize,
+    u: &[T],
+    nv: usize,
+    mut wing_for_v: F,
+    scale: T,
+    out: &mut [T],
+    mut eval_slice: E,
+) where
+    F: FnMut(usize) -> WingAsymptotic<T>,
+    E: FnMut(&[T], WingAsymptotic<T>, &mut [T]),
+{
+    debug_assert_eq!(u.len(), nx * nv);
+    debug_assert_eq!(out.len(), nx * nv);
+    let mut col_u = vec![T::zero(); nx];
+    let mut col_out = vec![T::zero(); nx];
+    for j in 0..nv {
+        for i in 0..nx {
+            col_u[i] = u[i * nv + j];
+        }
+        let wing = wing_for_v(j);
+        eval_slice(&col_u, wing, &mut col_out);
+        for i in 0..nx {
+            out[i * nv + j] = scale * col_out[i];
         }
     }
 }
@@ -482,23 +498,13 @@ impl<T: Real> MertonCellOperator<T> {
         }
     }
 
-    pub fn apply_2d<F>(&self, u: &[T], nv: usize, mut wing_for_v: F, scale: T, out: &mut [T])
+    pub fn apply_2d<F>(&self, u: &[T], nv: usize, wing_for_v: F, scale: T, out: &mut [T])
     where
         F: FnMut(usize) -> WingAsymptotic<T>,
     {
-        let nx = self.nx;
-        let mut col_u = vec![T::zero(); nx];
-        let mut col_out = vec![T::zero(); nx];
-        for j in 0..nv {
-            for i in 0..nx {
-                col_u[i] = u[i * nv + j];
-            }
-            let wing = wing_for_v(j);
-            self.eval_slice_1d(&col_u, wing, &mut col_out);
-            for i in 0..nx {
-                out[i * nv + j] = scale * col_out[i];
-            }
-        }
+        apply_2d_with(self.nx, u, nv, wing_for_v, scale, out, |c, w, o| {
+            self.eval_slice_1d(c, w, o);
+        });
     }
 }
 
@@ -640,23 +646,13 @@ impl<T: Real> MertonGaussHermiteOperator<T> {
         }
     }
 
-    pub fn apply_2d<F>(&self, u: &[T], nv: usize, mut wing_for_v: F, scale: T, out: &mut [T])
+    pub fn apply_2d<F>(&self, u: &[T], nv: usize, wing_for_v: F, scale: T, out: &mut [T])
     where
         F: FnMut(usize) -> WingAsymptotic<T>,
     {
-        let nx = self.nx;
-        let mut col_u = vec![T::zero(); nx];
-        let mut col_out = vec![T::zero(); nx];
-        for j in 0..nv {
-            for i in 0..nx {
-                col_u[i] = u[i * nv + j];
-            }
-            let wing = wing_for_v(j);
-            self.eval_slice_1d(&col_u, wing, &mut col_out);
-            for i in 0..nx {
-                out[i * nv + j] = scale * col_out[i];
-            }
-        }
+        apply_2d_with(self.nx, u, nv, wing_for_v, scale, out, |c, w, o| {
+            self.eval_slice_1d(c, w, o);
+        });
     }
 }
 

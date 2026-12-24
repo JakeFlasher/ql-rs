@@ -8,11 +8,11 @@ use super::{
     smooth_upper_bound,
 };
 use crate::cross_asset_model::{
-    CrossAssetCurveProvider, CrossAssetError, integrate_piecewise_1d, pivoted_cholesky_psd,
+    CrossAssetCurveProvider, CrossAssetError, for_each_piecewise_gl16_node, integrate_piecewise_1d,
+    ir_convexity_half, pivoted_cholesky_psd,
 };
 use ql_ad::{Real, TapeScope};
 use ql_math::ou_moments::decay_ratio;
-use ql_math::quadrature::gauss_legendre;
 
 #[inline]
 fn neg_log_norm_cdf<T: Real>(x: T) -> T {
@@ -105,6 +105,16 @@ fn qe_centered_log_mgf_capped<T: Real>(m: T, sigma_v: T, vf: T, sig_a: T) -> (T,
     let sm = sigma_v * s_m_hat;
     let psi = sm * sm;
 
+    let a_hat_opt = if psi.val() < 1.8 {
+        let tmp = T::from_f64(2.0) - psi;
+        let denom_r = (tmp + (tmp * 2.0).sqrt()).sqrt();
+        let r_hat = s_m_hat / denom_r;
+        let r = sigma_v * r_hat;
+        Some(m * r_hat * r_hat / (T::one() + r * r))
+    } else {
+        None
+    };
+
     // Smooth C^2 upper saturation of sig_a strictly below the QE exponential-moment pole.
     // Since exp_pole < quad_pole for all psi in (0, 1.8], blending quad_pole -> exp_pole
     // across psi in [0.8, 1.2] guarantees both 1 - 2*a*A >= 0.15 (psi <= 1.8) and
@@ -114,12 +124,7 @@ fn qe_centered_log_mgf_capped<T: Real>(m: T, sigma_v: T, vf: T, sig_a: T) -> (T,
         let cap_opt = if psi.val() >= 1.2 {
             Some(exp_pole * 0.85)
         } else {
-            let tmp = T::from_f64(2.0) - psi;
-            let denom_r = (tmp + (tmp * 2.0).sqrt()).sqrt();
-            let r_hat = s_m_hat / denom_r;
-            let r = sigma_v * r_hat;
-            let a_hat = m * r_hat * r_hat / (T::one() + r * r);
-            let denom_q = a_hat * sigma_v * 2.0;
+            let denom_q = a_hat_opt.unwrap() * sigma_v * 2.0;
             if denom_q.val() > 1e-18 {
                 let quad_pole = T::one() / denom_q;
                 if psi.val() <= 0.8 {
@@ -143,13 +148,8 @@ fn qe_centered_log_mgf_capped<T: Real>(m: T, sigma_v: T, vf: T, sig_a: T) -> (T,
     };
 
     let quad_mgf = || {
-        let tmp = T::from_f64(2.0) - psi;
-        let denom_r = (tmp + (tmp * 2.0).sqrt()).sqrt();
-        let r_hat = s_m_hat / denom_r;
-        let r = sigma_v * r_hat;
-        let inv_1pr2 = T::one() / (T::one() + r * r);
         // a = m * r^2 / (1 + r^2) = sigma_v^2 * a_hat
-        let a_hat = m * r_hat * r_hat * inv_1pr2;
+        let a_hat = a_hat_opt.unwrap();
         // a * A = a_hat * sigma_v * (sigma_v * A)
         let a_a = a_hat * sigma_v * sig_a_eff;
         let one_m_2aa = T::one() - a_a * 2.0;
@@ -367,7 +367,7 @@ impl<T: Real> CrossAssetHestonStep<T> {
         assert!(normal_draws.len() >= self.active_rank);
 
         let g_dim = self.gauss_dim;
-        let cols = self.active_rank.min(normal_draws.len());
+        let cols = self.active_rank;
         let mut g = vec![T::zero(); g_dim];
         for (r, slot) in g.iter_mut().enumerate().take(g_dim) {
             let row_off = r * g_dim;
@@ -573,7 +573,7 @@ impl<T: Real> CrossAssetHestonStep<T> {
             for &x in current_state {
                 cfin(x, "current_state entry")?;
             }
-            for &z in &normal_draws[..self.active_rank] {
+            for &z in normal_draws {
                 cfin(z, "normal draw")?;
             }
             for fk in &self.fx_kernels {
@@ -794,18 +794,6 @@ fn build_heston_step<T: Real>(
     // Every Gaussian row depends on exactly ONE Brownian motion factor!
     let mut cov = vec![T::zero(); gauss_dim * gauss_dim];
     let h_ir_t: Vec<T> = (0..n_ccy).map(|c| model.ir[c].h(t)).collect();
-    let rule = gauss_legendre(16);
-    let gl_nodes = rule.nodes();
-    let gl_weights = rule.weights();
-
-    let mut bounds = Vec::with_capacity(knots.len() + 2);
-    bounds.push(s);
-    for &k in knots {
-        if k > s + 1e-13 && k < t - 1e-13 && k - *bounds.last().unwrap() > 1e-13 {
-            bounds.push(k);
-        }
-    }
-    bounds.push(t);
 
     let mut row_factor = vec![0_usize; gauss_dim];
     for c in 0..n_ccy {
@@ -826,63 +814,45 @@ fn build_heston_step<T: Real>(
     }
 
     let mut loads = vec![T::zero(); gauss_dim];
-    for pair in bounds.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let span = b - a;
-        if span <= 0.0 {
-            continue;
+    for_each_piecewise_gl16_node(s, t, knots, rate, |u, w_eff| {
+        for c in 0..n_ccy {
+            let ac = model.ir[c].alpha(u);
+            loads[c] = ac;
+            loads[n_ccy + c] = (h_ir_t[c] - model.ir[c].h(u)) * ac;
         }
-        let n_sub = ((span * rate).ceil() as usize).clamp(1, 64);
-        let sub_dt = span / (n_sub as f64);
-        for s_idx in 0..n_sub {
-            let sa = a + (s_idx as f64) * sub_dt;
-            let sb = if s_idx + 1 == n_sub { b } else { sa + sub_dt };
-            let mid = 0.5 * (sa + sb);
-            let half = 0.5 * (sb - sa);
-            for (&qx, &qw) in gl_nodes.iter().zip(gl_weights.iter()) {
-                let u = mid + half * qx;
-                let w_eff = half * qw;
-
-                for c in 0..n_ccy {
-                    let ac = model.ir[c].alpha(u);
-                    loads[c] = ac;
-                    loads[n_ccy + c] = (h_ir_t[c] - model.ir[c].h(u)) * ac;
+        for (j, fx_c) in model.fx.iter().enumerate() {
+            match fx_c {
+                CamFxComponent::Bs(bs) => {
+                    loads[gauss_fx_spot(j)] = bs.sigma(u);
                 }
-                for (j, fx_c) in model.fx.iter().enumerate() {
-                    match fx_c {
-                        CamFxComponent::Bs(bs) => {
-                            loads[gauss_fx_spot(j)] = bs.sigma(u);
-                        }
-                        CamFxComponent::Heston(_) => {
-                            loads[gauss_fx_spot(j)] = T::from_f64(inv_sqrt_dt);
-                            loads[gauss_fx_var(j).unwrap()] = T::from_f64(inv_sqrt_dt);
-                        }
-                    }
-                }
-                for (k, eq_c) in model.eq.iter().enumerate() {
-                    match eq_c {
-                        CamEqComponent::Bs(bs) => {
-                            loads[gauss_eq_spot(k)] = bs.sigma(u);
-                        }
-                        CamEqComponent::Heston(_) => {
-                            loads[gauss_eq_spot(k)] = T::from_f64(inv_sqrt_dt);
-                            loads[gauss_eq_var(k).unwrap()] = T::from_f64(inv_sqrt_dt);
-                        }
-                    }
-                }
-
-                for r1 in 0..gauss_dim {
-                    let l1 = loads[r1];
-                    let f1 = row_factor[r1];
-                    for r2 in r1..gauss_dim {
-                        let f2 = row_factor[r2];
-                        let contrib = l1 * loads[r2] * model.corr[f1][f2] * w_eff;
-                        cov[r1 * gauss_dim + r2] += contrib;
-                    }
+                CamFxComponent::Heston(_) => {
+                    loads[gauss_fx_spot(j)] = T::from_f64(inv_sqrt_dt);
+                    loads[gauss_fx_var(j).unwrap()] = T::from_f64(inv_sqrt_dt);
                 }
             }
         }
-    }
+        for (k, eq_c) in model.eq.iter().enumerate() {
+            match eq_c {
+                CamEqComponent::Bs(bs) => {
+                    loads[gauss_eq_spot(k)] = bs.sigma(u);
+                }
+                CamEqComponent::Heston(_) => {
+                    loads[gauss_eq_spot(k)] = T::from_f64(inv_sqrt_dt);
+                    loads[gauss_eq_var(k).unwrap()] = T::from_f64(inv_sqrt_dt);
+                }
+            }
+        }
+
+        for r1 in 0..gauss_dim {
+            let l1 = loads[r1];
+            let f1 = row_factor[r1];
+            for r2 in r1..gauss_dim {
+                let f2 = row_factor[r2];
+                let contrib = l1 * loads[r2] * model.corr[f1][f2] * w_eff;
+                cov[r1 * gauss_dim + r2] += contrib;
+            }
+        }
+    });
     for r1 in 0..gauss_dim {
         for r2 in (r1 + 1)..gauss_dim {
             cov[r2 * gauss_dim + r1] = cov[r1 * gauss_dim + r2];
@@ -895,19 +865,9 @@ fn build_heston_step<T: Real>(
         .map(|c| model.ir[c].h(t) - model.ir[c].h(s))
         .collect();
 
-    let ir_convexity_half = |ccy: usize| -> T {
-        let hc_s = model.ir[ccy].h(s);
-        let hc_t = model.ir[ccy].h(t);
-        let zc_s = model.ir[ccy].zeta(s);
-        let base = (hc_t - hc_s) * (hc_t + hc_s) * zc_s;
-        let rem = integrate_piecewise_1d(s, t, knots, rate, |u| {
-            let hc_u = model.ir[ccy].h(u);
-            let ac_u = model.ir[ccy].alpha(u);
-            (hc_t - hc_u) * (hc_t + hc_u) * ac_u * ac_u
-        });
-        (base + rem) * 0.5
-    };
-    let conv_ir: Vec<T> = (0..n_ccy).map(ir_convexity_half).collect();
+    let conv_ir: Vec<T> = (0..n_ccy)
+        .map(|ccy| ir_convexity_half(&model.ir[ccy], s, t, knots, rate))
+        .collect();
 
     let gamma_ir_only = |ccy: usize, u: f64| -> T {
         if ccy == 0 {

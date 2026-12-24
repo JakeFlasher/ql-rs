@@ -1293,19 +1293,7 @@ pub fn try_price_callable_tarn_prdc_adi_3d<T: Real>(
 
         // Immediate TARN knock-out if already accumulated >= target_cap.
         let funding_offset = spec.funding_initial_offset_with_curves(curves)?;
-        if let Some(tarn) = spec.tarn
-            && tarn.initial_accumulated.val() >= tarn.target_cap.val()
-        {
-            let par_now = match spec.funding_leg {
-                super::PrdcFundingLeg::DomesticFloating { .. } => funding_offset,
-                super::PrdcFundingLeg::OutrightNote { .. } => {
-                    spec.notional * spec.principal_redemption_fraction()
-                }
-            };
-            let npv = par_now - funding_offset;
-            if !npv.all_lanes_finite() {
-                return Err(XccyPrdc3fError::NonFiniteOutput);
-            }
+        if let Some(npv) = spec.immediate_tarn_ko_npv(funding_offset)? {
             return Ok(Adi3dReport {
                 npv,
                 spot_delta: T::zero(),

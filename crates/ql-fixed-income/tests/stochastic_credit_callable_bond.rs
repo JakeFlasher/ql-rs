@@ -2251,3 +2251,584 @@ fn adversarial_regressions_entitlement_days_caps_mmatrix_validation_rmv_d2_shift
         assert!(oas_rep.repricing_error < 1e-10);
     }
 }
+
+#[test]
+fn immediate_cash_k0_exercise_kexp0_option_and_cross_dc_survival() {
+    let dc30 = DayCounter::Thirty360(Thirty360Convention::Us);
+    let dc365 = DayCounter::Act365Fixed;
+    let as_of = d(2025, 3, 30);
+    let pay_31 = d(2025, 3, 31);
+    let mat_2y = d(2026, 9, 30);
+    let model_z =
+        SsrdRateCreditModel::new_constant(0.05, 0.01, 0.30, 0.02, 0.12, 0.02, 0.0).unwrap();
+    let rf30 = FlatForwardCurve::with_day_counter(as_of, 0.02, dc30.clone());
+
+    let c1 = LgmCallableBondCoupon {
+        accrual_start: d(2024, 9, 30),
+        accrual_end: pay_31,
+        payment_date: pay_31,
+        amount: 4.0, // high 8% coupon so continuation >> 100
+        notional: 100.0,
+    };
+    let c2 = LgmCallableBondCoupon {
+        accrual_start: pay_31,
+        accrual_end: d(2025, 9, 30),
+        payment_date: d(2025, 9, 30),
+        amount: 4.0,
+        notional: 100.0,
+    };
+    let c3 = LgmCallableBondCoupon {
+        accrual_start: d(2025, 9, 30),
+        accrual_end: d(2026, 3, 31),
+        payment_date: d(2026, 3, 31),
+        amount: 4.0,
+        notional: 100.0,
+    };
+    let c4 = LgmCallableBondCoupon {
+        accrual_start: d(2026, 3, 31),
+        accrual_end: mat_2y,
+        payment_date: mat_2y,
+        amount: 4.0,
+        notional: 100.0,
+    };
+
+    // 1. Thirty360 30th -> 31st k = 0 ITM call exercise: immediate_cash MUST be added BEFORE
+    //    apply_exercise_at(0) so Clean(100) call caps clean_npv at 100.0 (not 104.0).
+    let bond_k0_call = StochasticCreditCallableBondSpec::new(
+        vec![c1, c2, c3, c4],
+        mat_2y,
+        100.0,
+        100.0,
+        dc30.clone(),
+        vec![StochasticCreditCallPutEvent::bermudan_call(
+            as_of,
+            LgmCallPutPriceQuote::Clean(100.0),
+        )],
+    )
+    .unwrap();
+    let eng_z = StochasticCreditCallableBondEngine::new(
+        model_z.clone(),
+        StochasticCreditPdeConfig {
+            nx: 31,
+            ny: 25,
+            steps_per_year: 16,
+            ..StochasticCreditPdeConfig::default()
+        },
+    )
+    .unwrap();
+    let v_call = eng_z
+        .price(&bond_k0_call, as_of, &rf30, &dc30, 0.0, None, 0.40)
+        .unwrap();
+    assert_close(
+        v_call.clean_npv,
+        100.0,
+        1e-10,
+        "k=0 Thirty360 ITM Clean(100) call caps clean_npv at 100",
+    );
+    assert!(
+        v_call.straight_bond_dirty_npv > v_call.dirty_npv + 5.0,
+        "straight bond should exceed called dirty price by >5: {v_call:?}"
+    );
+
+    // Also test the m == 1 (t_red <= 1e-11) case with an ITM Clean(98) call on as_of:
+    let bond_m1_call = StochasticCreditCallableBondSpec::new(
+        vec![c1],
+        pay_31,
+        100.0,
+        100.0,
+        dc30.clone(),
+        vec![StochasticCreditCallPutEvent::bermudan_call(
+            as_of,
+            LgmCallPutPriceQuote::Clean(98.0),
+        )],
+    )
+    .unwrap();
+    let v_m1_call = eng_z
+        .price(&bond_m1_call, as_of, &rf30, &dc30, 0.0, None, 0.40)
+        .unwrap();
+    assert_close(
+        v_m1_call.clean_npv,
+        98.0,
+        1e-12,
+        "m=1 Thirty360 ITM Clean(98) call caps clean_npv at 98",
+    );
+
+    // 2. k_exp == 0 European option with coupon paid ON expiry_date (2025-03-31) under Thirty360:
+    //    delivered bond on 2025-03-31 is ex-coupon (excludes c1), matching ex-coupon strike_d.
+    let straight_bond = StochasticCreditCallableBondSpec::new(
+        vec![c1, c2, c3, c4],
+        mat_2y,
+        100.0,
+        100.0,
+        dc30.clone(),
+        vec![],
+    )
+    .unwrap();
+    let v_straight = eng_z
+        .price(&straight_bond, as_of, &rf30, &dc30, 0.0, None, 0.40)
+        .unwrap();
+    let ex_coupon_bond_val = v_straight.dirty_npv - c1.amount;
+    let opt_exp_on_cpn = EuropeanRiskyBondOptionSpec::new(
+        straight_bond.clone(),
+        pay_31, // c1.payment_date == option.expiry_date, t_exp == 0.0 => k_exp == 0
+        LgmCallPutPriceQuote::Clean(ex_coupon_bond_val),
+        true,
+    )
+    .unwrap();
+    let p_pde_ex = eng_z
+        .price_european_option(&opt_exp_on_cpn, as_of, &rf30, &dc30, 0.0, None, 0.40)
+        .unwrap();
+    let p_mc_ex = price_stochastic_credit_bond_option_mc(
+        &model_z,
+        &opt_exp_on_cpn,
+        as_of,
+        &rf30,
+        &dc30,
+        0.0,
+        None,
+        0.40,
+        &StochasticCreditMcConfig {
+            num_paths: 4096,
+            steps_per_year: 16,
+            ..StochasticCreditMcConfig::default()
+        },
+    )
+    .unwrap();
+    assert_close(
+        p_pde_ex,
+        0.0,
+        1e-10,
+        "k_exp==0 ATM call expiring on collapsed coupon date must exclude coupon",
+    );
+    assert_close(
+        p_mc_ex.dirty_npv,
+        0.0,
+        5e-2,
+        "MC k_exp==0 ATM call expiring on collapsed coupon date must exclude coupon",
+    );
+    // Conversely, expiring ON as_of (2025-03-30 < c1.payment_date) MUST include c1 (cum-coupon):
+    let opt_exp_before_cpn = EuropeanRiskyBondOptionSpec::new(
+        straight_bond.clone(),
+        as_of,
+        LgmCallPutPriceQuote::Clean(v_straight.clean_npv - 2.0),
+        true,
+    )
+    .unwrap();
+    let p_pde_cum = eng_z
+        .price_european_option(&opt_exp_before_cpn, as_of, &rf30, &dc30, 0.0, None, 0.40)
+        .unwrap();
+    assert_close(
+        p_pde_cum,
+        2.0,
+        1e-10,
+        "k_exp==0 call expiring strictly before collapsed coupon date retains coupon",
+    );
+
+    // 3. Cross-day-counter (Thirty360 curve vs Act365Fixed credit curve) survival + recovery
+    //    weighting on collapsed cashflows matches analytical zero-corr across FRP, FRT, and RMV.
+    let cc_high_365 = BondCreditCurve::FlatHazardRate {
+        reference_date: as_of,
+        hazard_rate: 1.50, // large hazard so 1-day Act365Fixed survival drop ~0.41% is clearly visible
+        day_counter: dc365,
+    };
+    let bond_m1 =
+        StochasticCreditCallableBondSpec::new(vec![c1], pay_31, 100.0, 100.0, dc30.clone(), vec![])
+            .unwrap();
+    let bond_multi = StochasticCreditCallableBondSpec::new(
+        vec![c1, c2],
+        d(2025, 9, 30),
+        100.0,
+        100.0,
+        dc30.clone(),
+        vec![],
+    )
+    .unwrap();
+    for mode in [
+        StochasticCreditRecoveryMode::RecoveryOfPar,
+        StochasticCreditRecoveryMode::RecoveryOfTreasury,
+        StochasticCreditRecoveryMode::RecoveryOfMarketValue,
+    ] {
+        let cfg_m = StochasticCreditPdeConfig {
+            nx: 35,
+            ny: 29,
+            steps_per_year: 24,
+            recovery_mode: mode,
+            ..StochasticCreditPdeConfig::default()
+        };
+        let eng_m = StochasticCreditCallableBondEngine::new(model_z.clone(), cfg_m).unwrap();
+
+        // 3a. t_red <= 1e-11 (m == 1) cross-DC bond: PDE, MC, and analytical match to 1e-12.
+        let v_m1_pde = eng_m
+            .price(&bond_m1, as_of, &rf30, &dc30, 0.0, Some(&cc_high_365), 0.40)
+            .unwrap();
+        let v_m1_an = price_stochastic_credit_bond_analytical_zero_corr(
+            &model_z,
+            &bond_m1,
+            as_of,
+            &rf30,
+            &dc30,
+            0.0,
+            Some(&cc_high_365),
+            0.40,
+            mode,
+        )
+        .unwrap();
+        let v_m1_mc = price_stochastic_credit_bond_mc(
+            &model_z,
+            &bond_m1,
+            as_of,
+            &rf30,
+            &dc30,
+            0.0,
+            Some(&cc_high_365),
+            0.40,
+            &StochasticCreditMcConfig {
+                num_paths: 256,
+                recovery_mode: mode,
+                ..StochasticCreditMcConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            v_m1_pde.dirty_npv < 103.85,
+            "cross-DC m=1 bond ({mode:?}) must apply Act365Fixed credit survival drop, got {}",
+            v_m1_pde.dirty_npv
+        );
+        assert_close(
+            v_m1_pde.dirty_npv,
+            v_m1_an.dirty_npv,
+            1e-12,
+            "cross-DC m=1 PDE vs analytical",
+        );
+        assert_close(
+            v_m1_mc.dirty_npv,
+            v_m1_an.dirty_npv,
+            1e-12,
+            "cross-DC m=1 MC vs analytical",
+        );
+
+        // 3b. t_red > 1e-11 (m > 1) with collapsed tomorrow coupon: PDE matches analytical.
+        let v_mul_pde = eng_m
+            .price(
+                &bond_multi,
+                as_of,
+                &rf30,
+                &dc30,
+                0.0,
+                Some(&cc_high_365),
+                0.40,
+            )
+            .unwrap();
+        let v_mul_an = price_stochastic_credit_bond_analytical_zero_corr(
+            &model_z,
+            &bond_multi,
+            as_of,
+            &rf30,
+            &dc30,
+            0.0,
+            Some(&cc_high_365),
+            0.40,
+            mode,
+        )
+        .unwrap();
+        assert_close(
+            v_mul_pde.dirty_npv,
+            v_mul_an.dirty_npv,
+            2e-2,
+            "cross-DC multi-step collapsed coupon PDE vs analytical",
+        );
+    }
+
+    // 4. Loop-2 regression: m==1 MakeWholeCall includes remaining RF cashflows (redemption + rf_after),
+    //    collapsed future exercise dates (ex_d = pay_31 > as_of = 2025-03-30) shift by paid_before,
+    //    and disjoint collapsed call/put dates solve cleanly in both m==1 and m>1.
+    let bond_m1_mw = StochasticCreditCallableBondSpec::new(
+        vec![c1],
+        pay_31,
+        105.0,
+        100.0,
+        dc30.clone(),
+        vec![StochasticCreditCallPutEvent::MakeWholeCall {
+            start_date: as_of,
+            end_date: as_of,
+            make_whole_spread: 0.0,
+            par_floor: LgmCallPutPriceQuote::Clean(100.0),
+        }],
+    )
+    .unwrap();
+    let v_mw = eng_z
+        .price(&bond_m1_mw, as_of, &rf30, &dc30, 0.0, None, 0.40)
+        .unwrap();
+    assert_close(
+        v_mw.dirty_npv,
+        109.0,
+        1e-12,
+        "m=1 MakeWholeCall preserves redemption + remaining coupon cashflows",
+    );
+
+    // Collapsed future exercise date ex_d = pay_31 (Dirty(100) call on pay_31 -> 4.0 paid + min(V_ex, 100)):
+    let bond_m1_dirty_ex = StochasticCreditCallableBondSpec::new(
+        vec![c1],
+        pay_31,
+        105.0,
+        100.0,
+        dc30.clone(),
+        vec![StochasticCreditCallPutEvent::Call {
+            start_date: pay_31,
+            end_date: pay_31,
+            strike: LgmCallPutPriceQuote::Dirty(100.0),
+        }],
+    )
+    .unwrap();
+    let v_dex = eng_z
+        .price(&bond_m1_dirty_ex, as_of, &rf30, &dc30, 0.0, None, 0.40)
+        .unwrap();
+    assert_close(
+        v_dex.dirty_npv,
+        104.0,
+        1e-12,
+        "collapsed future Dirty(100) call shifts by paid_before coupon (4.0 + 100.0)",
+    );
+
+    // Disjoint collapsed dates in m==1: Call(Clean(100)) on as_of (104) + Put(Dirty(105)) on pay_31 (109).
+    let bond_disjoint_m1 = StochasticCreditCallableBondSpec::new(
+        vec![c1],
+        pay_31,
+        100.0,
+        100.0,
+        dc30.clone(),
+        vec![
+            StochasticCreditCallPutEvent::Call {
+                start_date: as_of,
+                end_date: as_of,
+                strike: LgmCallPutPriceQuote::Clean(100.0),
+            },
+            StochasticCreditCallPutEvent::Put {
+                start_date: pay_31,
+                end_date: pay_31,
+                strike: LgmCallPutPriceQuote::Dirty(105.0),
+            },
+        ],
+    )
+    .unwrap();
+    let v_disj_m1 = eng_z
+        .price(&bond_disjoint_m1, as_of, &rf30, &dc30, 0.0, None, 0.40)
+        .unwrap();
+    assert_close(
+        v_disj_m1.dirty_npv,
+        104.0,
+        1e-12,
+        "m=1 disjoint collapsed call on as_of caps put on pay_31 cleanly",
+    );
+
+    // Same disjoint collapsed dates in m>1 (2Y bond): Call(Clean(100)) on as_of (104) + Put(Dirty(105)) on pay_31 (109),
+    // plus a standalone collapsed future Dirty(100) call on pay_31 (4.0 paid + 100.0 call = 104.0).
+    let bond_disjoint_mgt1 = StochasticCreditCallableBondSpec::new(
+        vec![c1, c2, c3, c4],
+        mat_2y,
+        100.0,
+        100.0,
+        dc30.clone(),
+        vec![
+            StochasticCreditCallPutEvent::Call {
+                start_date: as_of,
+                end_date: as_of,
+                strike: LgmCallPutPriceQuote::Clean(100.0),
+            },
+            StochasticCreditCallPutEvent::Put {
+                start_date: pay_31,
+                end_date: pay_31,
+                strike: LgmCallPutPriceQuote::Dirty(105.0),
+            },
+        ],
+    )
+    .unwrap();
+    let v_disj_mgt1 = eng_z
+        .price(&bond_disjoint_mgt1, as_of, &rf30, &dc30, 0.0, None, 0.40)
+        .unwrap();
+    assert_close(
+        v_disj_mgt1.dirty_npv,
+        104.0,
+        1e-10,
+        "m>1 disjoint collapsed call on as_of caps put on pay_31 cleanly",
+    );
+
+    let bond_mgt1_dirty_ex = StochasticCreditCallableBondSpec::new(
+        vec![c1, c2, c3, c4],
+        mat_2y,
+        100.0,
+        100.0,
+        dc30.clone(),
+        vec![StochasticCreditCallPutEvent::Call {
+            start_date: pay_31,
+            end_date: pay_31,
+            strike: LgmCallPutPriceQuote::Dirty(100.0),
+        }],
+    )
+    .unwrap();
+    let v_mgt1_dex = eng_z
+        .price(&bond_mgt1_dirty_ex, as_of, &rf30, &dc30, 0.0, None, 0.40)
+        .unwrap();
+    assert_close(
+        v_mgt1_dex.dirty_npv,
+        104.0,
+        1e-10,
+        "m>1 collapsed future Dirty(100) call on pay_31 shifts by paid_before coupon (4.0 + 100.0)",
+    );
+
+    // 5. Loop-3 regression: under r=0, sigma_r=0, zero-coupon notional==redemption==100,
+    //    RecoveryOfTreasury MUST match RecoveryOfPar on collapsed future exercise ex_d = pay_31 > as_of
+    //    for both m==1 and m>1 (default on (as_of, ex_d] recovers R * P_rf_rem, not R * K_dirty).
+    let rf_zero = FlatForwardCurve::with_day_counter(as_of, 0.0, dc30.clone());
+    let model_zero_r =
+        SsrdRateCreditModel::new_constant(0.05, 0.0, 0.30, 0.02, 0.0, 0.02, 0.0).unwrap();
+    let zcb_m1_call = StochasticCreditCallableBondSpec::new(
+        vec![],
+        pay_31,
+        100.0,
+        100.0,
+        dc30.clone(),
+        vec![StochasticCreditCallPutEvent::Call {
+            start_date: pay_31,
+            end_date: pay_31,
+            strike: LgmCallPutPriceQuote::Clean(50.0),
+        }],
+    )
+    .unwrap();
+    let zcb_mgt1_call = StochasticCreditCallableBondSpec::new(
+        vec![],
+        d(2025, 9, 30),
+        100.0,
+        100.0,
+        dc30.clone(),
+        vec![StochasticCreditCallPutEvent::Call {
+            start_date: pay_31,
+            end_date: pay_31,
+            strike: LgmCallPutPriceQuote::Clean(50.0),
+        }],
+    )
+    .unwrap();
+    let zcb_mgt1_otm = StochasticCreditCallableBondSpec::new(
+        vec![],
+        d(2025, 9, 30),
+        100.0,
+        100.0,
+        dc30.clone(),
+        vec![StochasticCreditCallPutEvent::Call {
+            start_date: pay_31,
+            end_date: pay_31,
+            strike: LgmCallPutPriceQuote::Clean(99.0),
+        }],
+    )
+    .unwrap();
+    let eng_frp = StochasticCreditCallableBondEngine::new(
+        model_zero_r.clone(),
+        StochasticCreditPdeConfig {
+            nx: 21,
+            ny: 19,
+            steps_per_year: 16,
+            recovery_mode: StochasticCreditRecoveryMode::RecoveryOfPar,
+            ..StochasticCreditPdeConfig::default()
+        },
+    )
+    .unwrap();
+    let eng_frt = StochasticCreditCallableBondEngine::new(
+        model_zero_r,
+        StochasticCreditPdeConfig {
+            nx: 21,
+            ny: 19,
+            steps_per_year: 16,
+            recovery_mode: StochasticCreditRecoveryMode::RecoveryOfTreasury,
+            ..StochasticCreditPdeConfig::default()
+        },
+    )
+    .unwrap();
+    let v_m1_frp = eng_frp
+        .price(
+            &zcb_m1_call,
+            as_of,
+            &rf_zero,
+            &dc30,
+            0.0,
+            Some(&cc_high_365),
+            0.40,
+        )
+        .unwrap();
+    let v_m1_frt = eng_frt
+        .price(
+            &zcb_m1_call,
+            as_of,
+            &rf_zero,
+            &dc30,
+            0.0,
+            Some(&cc_high_365),
+            0.40,
+        )
+        .unwrap();
+    let q_1d = (-1.50_f64 / 365.0).exp();
+    let expected_zcb_call = 0.40 * 100.0 * (1.0 - q_1d) + 50.0 * q_1d;
+    assert_close(
+        v_m1_frp.dirty_npv,
+        expected_zcb_call,
+        1e-12,
+        "m=1 ZCB FRP collapsed future call exact",
+    );
+    assert_close(
+        v_m1_frt.dirty_npv,
+        v_m1_frp.dirty_npv,
+        1e-12,
+        "m=1 ZCB FRT == FRP collapsed future call exact",
+    );
+    let v_mgt1_frp = eng_frp
+        .price(
+            &zcb_mgt1_call,
+            as_of,
+            &rf_zero,
+            &dc30,
+            0.0,
+            Some(&cc_high_365),
+            0.40,
+        )
+        .unwrap();
+    let v_mgt1_frt = eng_frt
+        .price(
+            &zcb_mgt1_call,
+            as_of,
+            &rf_zero,
+            &dc30,
+            0.0,
+            Some(&cc_high_365),
+            0.40,
+        )
+        .unwrap();
+    assert_close(
+        v_mgt1_frp.dirty_npv,
+        expected_zcb_call,
+        1e-12,
+        "m>1 ZCB FRP collapsed future call exact",
+    );
+    assert_close(
+        v_mgt1_frt.dirty_npv,
+        v_mgt1_frp.dirty_npv,
+        1e-12,
+        "m>1 ZCB FRT == FRP collapsed future call exact",
+    );
+    // OTM Clean(99) call on pay_31 under high hazard must NOT spuriously exercise under FRT:
+    let v_otm_frt = eng_frt
+        .price(
+            &zcb_mgt1_otm,
+            as_of,
+            &rf_zero,
+            &dc30,
+            0.0,
+            Some(&cc_high_365),
+            0.40,
+        )
+        .unwrap();
+    assert_close(
+        v_otm_frt.call_option_value,
+        0.0,
+        1e-10,
+        "m>1 FRT OTM collapsed future call must not spuriously exercise",
+    );
+}

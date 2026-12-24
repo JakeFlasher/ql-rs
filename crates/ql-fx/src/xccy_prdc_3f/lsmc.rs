@@ -10,7 +10,7 @@
 
 use crate::TargetRedemptionStyle;
 use crate::xccy_prdc_3f::model::{
-    XccyHybrid3fModel, XccyMarketCurves, XccyPrdc3fError, merged_knots,
+    FxSkewSpec, XccyHybrid3fModel, XccyMarketCurves, XccyPrdc3fError, merged_knots,
 };
 use crate::xccy_prdc_3f::{
     CallableTarnPrdcSpec, PrdcKnockoutTiming, PrecomputedSwapCurve, XccyBermudanSwaptionSpec,
@@ -270,12 +270,46 @@ impl<T: Real> SimSchedule<T> {
         })
     }
 
+    /// Projects precomputed schedule coefficients to primal `f64` once before Stage-1 training.
+    fn to_primal_f64(&self) -> SimSchedule<f64> {
+        SimSchedule {
+            steps: self
+                .steps
+                .iter()
+                .map(|st| SimStep {
+                    t_lo: st.t_lo,
+                    h: st.h,
+                    sqrt_h: st.sqrt_h,
+                    ed: st.ed.val(),
+                    bd: st.bd.val(),
+                    sd_step: st.sd_step.val(),
+                    alpha_d: st.alpha_d.val(),
+                    dphi_d: st.dphi_d.val(),
+                    ef: st.ef.val(),
+                    bf: st.bf.val(),
+                    sf_step: st.sf_step.val(),
+                    sf_mid: st.sf_mid.val(),
+                    alpha_f: st.alpha_f.val(),
+                    quanto_int_f: st.quanto_int_f.val(),
+                    dphi_f: st.dphi_f.val(),
+                    sig_fx_base: st.sig_fx_base.val(),
+                    fwd_lo: st.fwd_lo.val(),
+                })
+                .collect(),
+            event_step_indices: self.event_step_indices.clone(),
+            event_pd: self.event_pd.iter().map(|v| v.val()).collect(),
+            event_fwd: self.event_fwd.iter().map(|v| v.val()).collect(),
+            chol: std::array::from_fn(|i| std::array::from_fn(|j| self.chol[i][j].val())),
+            rho_for_fx: self.rho_for_fx.val(),
+        }
+    }
+
     /// Advances `(xd, xf, ys, i_d)` across step `s` with standard independent normals `eps`.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn advance_step(
         &self,
-        model: &XccyHybrid3fModel<T>,
+        fx_skew: &FxSkewSpec<T>,
         s: usize,
         eps: [f64; 3],
         xd: &mut T,
@@ -289,7 +323,7 @@ impl<T: Real> SimSchedule<T> {
         let zs = self.chol[2][0] * eps[0] + self.chol[2][1] * eps[1] + self.chol[2][2] * eps[2];
 
         let spot_lo = st.fwd_lo * ys.exp();
-        let sig_s = st.sig_fx_base * model.fx_skew.multiplier(st.t_lo, spot_lo, st.fwd_lo);
+        let sig_s = st.sig_fx_base * fx_skew.multiplier(st.t_lo, spot_lo, st.fwd_lo);
         let q_coeff = self.rho_for_fx * st.sf_mid * sig_s;
 
         let di_d = st.bd * *xd + st.alpha_d * zd + st.dphi_d;
@@ -299,46 +333,6 @@ impl<T: Real> SimSchedule<T> {
         *xf = st.ef * *xf - q_coeff * st.bf + st.sf_step * zf;
         *i_d += di_d;
         *ys += di_d - di_f - (sig_s * sig_s) * (0.5 * st.h) + sig_s * (zs * st.sqrt_h);
-    }
-
-    /// Primal `f64` advance for Stage-1 training paths (zero AD overhead).
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn advance_step_f64(
-        &self,
-        model: &XccyHybrid3fModel<T>,
-        s: usize,
-        eps: [f64; 3],
-        xd: &mut f64,
-        xf: &mut f64,
-        ys: &mut f64,
-        i_d: &mut f64,
-    ) {
-        let st = &self.steps[s];
-        let zd = self.chol[0][0].val() * eps[0];
-        let zf = self.chol[1][0].val() * eps[0] + self.chol[1][1].val() * eps[1];
-        let zs = self.chol[2][0].val() * eps[0]
-            + self.chol[2][1].val() * eps[1]
-            + self.chol[2][2].val() * eps[2];
-
-        let fwd_lo = st.fwd_lo.val();
-        let spot_lo = fwd_lo * ys.exp();
-        let mult = model
-            .fx_skew
-            .multiplier(st.t_lo, T::from_f64(spot_lo), T::from_f64(fwd_lo))
-            .val();
-        let sig_s = st.sig_fx_base.val() * mult;
-        let q_coeff = self.rho_for_fx.val() * st.sf_mid.val() * sig_s;
-
-        let di_d = st.bd.val() * *xd + st.alpha_d.val() * zd + st.dphi_d.val();
-        let di_f = st.bf.val() * *xf - q_coeff * st.quanto_int_f.val()
-            + st.alpha_f.val() * zf
-            + st.dphi_f.val();
-
-        *xd = st.ed.val() * *xd + st.sd_step.val() * zd;
-        *xf = st.ef.val() * *xf - q_coeff * st.bf.val() + st.sf_step.val() * zf;
-        *i_d += di_d;
-        *ys += di_d - di_f - 0.5 * sig_s * sig_s * st.h + sig_s * st.sqrt_h * zs;
     }
 }
 
@@ -538,19 +532,7 @@ pub fn try_price_callable_tarn_prdc_lsmc<T: Real>(
 
         // Immediate TARN knock-out if already accumulated >= target_cap.
         let funding_offset = spec.funding_initial_offset_with_curves(curves)?;
-        if let Some(tarn) = spec.tarn
-            && tarn.initial_accumulated.val() >= tarn.target_cap.val()
-        {
-            let par_now = match spec.funding_leg {
-                super::PrdcFundingLeg::DomesticFloating { .. } => funding_offset,
-                super::PrdcFundingLeg::OutrightNote { .. } => {
-                    spec.notional * spec.principal_redemption_fraction()
-                }
-            };
-            let npv = par_now - funding_offset;
-            if !npv.all_lanes_finite() {
-                return Err(XccyPrdc3fError::NonFiniteOutput);
-            }
+        if let Some(npv) = spec.immediate_tarn_ko_npv(funding_offset)? {
             return Ok(LsmcReport {
                 npv,
                 std_error: 0.0,
@@ -592,6 +574,8 @@ pub fn try_price_callable_tarn_prdc_lsmc<T: Real>(
         // -----------------------------------------------------------------
         let mut regressions: Vec<Option<QuadRegression>> = vec![None; n_periods];
         if has_any_call {
+            let sim_f64 = sim.to_primal_f64();
+            let skew_f64 = model.fx_skew.to_primal_f64();
             let n1 = cfg.stage1_paths;
             let pairs1 = n1 / 2;
             let rng1 = PhiloxRng::new(cfg.seed);
@@ -615,12 +599,12 @@ pub fn try_price_callable_tarn_prdc_lsmc<T: Real>(
                     let mut accum = spec.tarn.map_or(0.0, |t| t.initial_accumulated.val());
 
                     for k in 0..n_periods {
-                        let target_step = sim.event_step_indices[k];
+                        let target_step = sim_f64.event_step_indices[k];
                         while step_cursor < target_step {
                             let z4 = rng1.normal4(pair as u64, step_cursor as u32);
                             let eps = [sign * z4[0], sign * z4[1], sign * z4[2]];
-                            sim.advance_step_f64(
-                                model,
+                            sim_f64.advance_step(
+                                &skew_f64,
                                 step_cursor,
                                 eps,
                                 &mut xd,
@@ -763,7 +747,7 @@ pub fn try_price_callable_tarn_prdc_lsmc<T: Real>(
                         let z4 = rng2.normal4(pair as u64, step_cursor as u32);
                         let eps = [sign * z4[0], sign * z4[1], sign * z4[2]];
                         sim.advance_step(
-                            model,
+                            &model.fx_skew,
                             step_cursor,
                             eps,
                             &mut xd,
@@ -902,6 +886,8 @@ pub fn try_price_xccy_bermudan_swaption_lsmc<T: Real>(
         let mut regressions: Vec<Option<QuadRegression>> = vec![None; n_ex];
         let need_stage1 = is_mtm || n_ex > 1;
         if need_stage1 {
+            let sim_f64 = sim.to_primal_f64();
+            let skew_f64 = model.fx_skew.to_primal_f64();
             let n1 = cfg.stage1_paths;
             let pairs1 = n1 / 2;
             let rng1 = PhiloxRng::new(cfg.seed);
@@ -918,12 +904,12 @@ pub fn try_price_xccy_bermudan_swaption_lsmc<T: Real>(
                     let (mut xd, mut xf, mut ys, mut i_d) = (0.0, 0.0, 0.0, 0.0);
                     let mut step_cursor = 0usize;
                     for ev in 0..n_ev {
-                        let target_step = sim.event_step_indices[ev];
+                        let target_step = sim_f64.event_step_indices[ev];
                         while step_cursor < target_step {
                             let z4 = rng1.normal4(pair as u64, step_cursor as u32);
                             let eps = [sign * z4[0], sign * z4[1], sign * z4[2]];
-                            sim.advance_step_f64(
-                                model,
+                            sim_f64.advance_step(
+                                &skew_f64,
                                 step_cursor,
                                 eps,
                                 &mut xd,
@@ -1128,7 +1114,7 @@ pub fn try_price_xccy_bermudan_swaption_lsmc<T: Real>(
                         let z4 = rng2.normal4(pair as u64, step_cursor as u32);
                         let eps = [sign * z4[0], sign * z4[1], sign * z4[2]];
                         sim.advance_step(
-                            model,
+                            &model.fx_skew,
                             step_cursor,
                             eps,
                             &mut xd,

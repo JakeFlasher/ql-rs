@@ -24,7 +24,7 @@ Marks/rewinds support repeated path work, and
 `TapeScope::rollback_on_err` / `SimdTapeScope::rollback_on_err` restore the
 active tape length whenever a fallible kernel returns `Err`, preventing leaked
 nodes across error paths. Portable-SIMD lanes share a unified pure-SIMD FDLIBM
-rational `simd_erfc` / `simd_erf_exact` ($\le 2\text{ ULP}$ across normal and
+rational `simd_erfc_exact` / `simd_erf_exact` ($\le 2\text{ ULP}$ across normal and
 subnormal binary64 inputs) across `Simd<f64, N>` and `TapeVar8`, paired with
 Cody–Waite / degree-13 Estrin `simd_exp`, double-double `simd_pow`, pure-SIMD
 `exp_m1`, `ln_1p`, `tan`/`atan`/`atan2`, `sinh`/`cosh`, Acklam+Halley
@@ -37,7 +37,7 @@ with respect to multi-currency zero curves, FX spots, hazard pillars, funding
 spreads, and `IrLgm1f`/`FxBs` volatilities (including clean cashflow-adjusted
 P&L increments and `MvaDimMode::ConditionalRegression` pathwise regression-DIM
 via `try_compute_cg_xva_simd_aad_greeks_with_vega_and_dim`, alongside extended
-`CgXvaTradeExt` coverage for `FxOption`, `MtmResetXccy`, `Zciis`, and `Cds`
+`CgXvaTradeSpec` / `CgXvaMarketExtensions` coverage for `FxOption` (`CamFxOption`), `MtmResetXccy`, `Zciis`, and `Cds` (`CamSingleNameCds`)
 (`cg_xva_extensions`) wired with multi-bucket `ql_models::LgmSwaptionVegaParConverter`
 (`CgXvaIrLgmGridSpec`) and `CcLgmFxOptionVegaParConverter`);
 pathwise adjoint accuracy still assumes fixed Monte Carlo draws and locally

@@ -1748,3 +1748,267 @@ fn adversarial_regressions_fractional_swing_caps_work_caps_share_measure_and_dt0
     assert!((mom_d.step_corr.val - mom_f.step_corr).abs() < 1e-14);
     assert!((mom_d.step_corr.d[0] - 1.0).abs() < 1e-14);
 }
+
+#[test]
+fn swing_pde_cell_cap_ift_validation_and_sigma_xi_zero_ad_parity() {
+    // 1. [MEDIUM-2] `price_swing_2f_pde` rejects `n_pts * n_u > 8_388_608` even when
+    //    `Pde2fConfig::validate()` passes (small `inventory_grid_points = 2`).
+    let model = SchwartzSmith2fParams {
+        kappa_chi: 1.5,
+        sigma_chi: 0.4,
+        mu_xi_star: 0.01,
+        sigma_xi: 0.2,
+        rho: -0.3,
+    };
+    let times_60: Vec<f64> = (1..=60).map(|i| i as f64 / 60.0).collect();
+    let curve_60 = CommodityFuturesCurve::from_futures_pillars(
+        vec![0.0, 0.5, 1.0],
+        &[4.0, 4.2, 4.4],
+        SeasonalParams {
+            a1: 0.0,
+            b1: 0.0,
+            a2: 0.0,
+            b2: 0.0,
+        },
+    );
+    let swing_60 = Swing2fSpec {
+        decision_times: times_60,
+        strike: SwingStrike::Fixed(4.0),
+        option_type: OptionType::Call,
+        q_min: 0.0,
+        q_max: 1.0,
+        v_min: 0.0,
+        v_max: 60.0,
+        take_or_pay_penalty: TakeOrPayPenalty::HardConstraint,
+        discount_rate: 0.02,
+    };
+    let cfg_big = Pde2fConfig {
+        n_chi: 512,
+        n_xi: 512, // n_pts = 262_144
+        inventory_grid_points: 2,
+        volume_substeps_per_step: 64, // n_u = 3_841 => n_pts * n_u > 1.0e9 > 8_388_608
+        ..Pde2fConfig::default()
+    };
+    assert!(cfg_big.validate().is_ok());
+    assert!(matches!(
+        price_swing_2f_pde(&model, &curve_60, &swing_60, &cfg_big),
+        Err(StorageSwing2fError::InvalidGrid(_))
+    ));
+
+    // 2. [MEDIUM-3] `calibrated_schwartz_smith_ift_pullback` validates `j_theta` / `j_q`
+    //    dimensions and finiteness before calling `vjp` (zero panics).
+    let base_cal = {
+        let m = SchwartzSmith2F {
+            chi0: 0.05,
+            xi0: 1.4,
+            kappa: 1.5,
+            sigma_chi: 0.35,
+            mu_xi: 0.01,
+            sigma_xi: 0.18,
+            rho: -0.25,
+        };
+        let f_times = vec![0.25, 0.5, 1.0, 1.5, 2.0];
+        let f_quotes: Vec<f64> = f_times.iter().map(|&t| m.futures_price(t)).collect();
+        let mut cal = ql_commodities::CalibratedSchwartzSmith2F {
+            model: m,
+            market_times: f_times,
+            market_futures: f_quotes,
+            option_times: vec![0.25, 0.5],
+            option_maturities: vec![0.5, 1.0],
+            market_variances: vec![0.04, 0.06],
+            sensitivity: ql_ad::IftSystemSensitivity::new(
+                nalgebra::DMatrix::identity(6, 6),
+                nalgebra::DMatrix::from_element(6, 7, 0.1),
+            ),
+        };
+        cal.sensitivity.j_theta = nalgebra::DMatrix::identity(6, 5);
+        cal
+    };
+    let noop = |_: &SchwartzSmith2fParams<Dual<6>>, _: &CommodityFuturesCurve<Dual<6>>| {
+        Ok(Dual::<6>::from_value(1.0))
+    };
+    assert!(matches!(
+        calibrated_schwartz_smith_ift_pullback(&base_cal, &[0.5, 1.0], noop),
+        Err(StorageSwing2fError::InvalidInput(_))
+    ));
+    let mut bad_jq_rows = base_cal.clone();
+    bad_jq_rows.sensitivity.j_theta = nalgebra::DMatrix::identity(6, 6);
+    bad_jq_rows.sensitivity.j_q = nalgebra::DMatrix::from_element(5, 7, 0.1);
+    assert!(matches!(
+        calibrated_schwartz_smith_ift_pullback(&bad_jq_rows, &[0.5, 1.0], noop),
+        Err(StorageSwing2fError::InvalidInput(_))
+    ));
+    let mut nan_jtheta = base_cal.clone();
+    nan_jtheta.sensitivity.j_theta = nalgebra::DMatrix::identity(6, 6);
+    nan_jtheta.sensitivity.j_theta[(0, 0)] = f64::NAN;
+    assert!(matches!(
+        calibrated_schwartz_smith_ift_pullback(&nan_jtheta, &[0.5, 1.0], noop),
+        Err(StorageSwing2fError::NumericalFailure(_))
+    ));
+    let mut inf_jq = base_cal.clone();
+    inf_jq.sensitivity.j_theta = nalgebra::DMatrix::identity(6, 6);
+    inf_jq.sensitivity.j_q[(2, 1)] = f64::INFINITY;
+    assert!(matches!(
+        calibrated_schwartz_smith_ift_pullback(&inf_jq, &[0.5, 1.0], noop),
+        Err(StorageSwing2fError::NumericalFailure(_))
+    ));
+    let mut valid_cal = base_cal;
+    valid_cal.sensitivity.j_theta = nalgebra::DMatrix::identity(6, 6);
+
+    // 3. [MEDIUM-4] Continuous `v_pad` across `sigma_xi = 0+` preserves `Dual` vs FD parity
+    //    when `rho != 0` and `sigma_chi > 0`.
+    let sw_spec = Swing2fSpec {
+        decision_times: vec![0.25, 0.5, 0.75, 1.0],
+        strike: SwingStrike::Fixed(4.1),
+        option_type: OptionType::Call,
+        q_min: 0.0,
+        q_max: 1.0,
+        v_min: 0.0,
+        v_max: 2.0,
+        take_or_pay_penalty: TakeOrPayPenalty::HardConstraint,
+        discount_rate: 0.02,
+    };
+    let st_spec = Storage2fSpec {
+        decision_times: vec![0.25, 0.5, 0.75, 1.0],
+        max_capacity: 2.0,
+        initial_inventory: 1.0,
+        max_injection: 1.0,
+        max_withdrawal: 1.0,
+        ratchets: None,
+        injection_loss: 0.01,
+        withdrawal_loss: 0.01,
+        injection_fee: 0.02,
+        withdrawal_fee: 0.02,
+        discount_rate: 0.02,
+        terminal_rule: TerminalInventoryRule::ZeroSalvage,
+    };
+    let pde_cfg = Pde2fConfig {
+        n_chi: 25,
+        n_xi: 25,
+        steps_per_interval: 6,
+        inventory_grid_points: 17,
+        ..Pde2fConfig::default()
+    };
+    let curve_d = CommodityFuturesCurve::from_futures_pillars(
+        vec![
+            Dual::<1>::from_value(0.0),
+            Dual::from_value(0.5),
+            Dual::from_value(1.0),
+        ],
+        &[
+            Dual::<1>::from_value(4.0),
+            Dual::from_value(4.2),
+            Dual::from_value(4.4),
+        ],
+        SeasonalParams {
+            a1: Dual::zero(),
+            b1: Dual::zero(),
+            a2: Dual::zero(),
+            b2: Dual::zero(),
+        },
+    );
+    let m_d0 = SchwartzSmith2fParams {
+        kappa_chi: Dual::<1>::from_value(1.2),
+        sigma_chi: Dual::from_value(0.45),
+        mu_xi_star: Dual::from_value(0.01),
+        sigma_xi: Dual::variable(0.0, 0),
+        rho: Dual::from_value(-0.65),
+    };
+    let eval_sw = |s_xi: f64| {
+        price_swing_2f_pde(
+            &SchwartzSmith2fParams {
+                kappa_chi: 1.2,
+                sigma_chi: 0.45,
+                mu_xi_star: 0.01,
+                sigma_xi: s_xi,
+                rho: -0.65,
+            },
+            &curve_60,
+            &sw_spec,
+            &pde_cfg,
+        )
+        .unwrap()
+        .total_value
+    };
+    let eval_st = |s_xi: f64| {
+        price_storage_2f_pde(
+            &SchwartzSmith2fParams {
+                kappa_chi: 1.2,
+                sigma_chi: 0.45,
+                mu_xi_star: 0.01,
+                sigma_xi: s_xi,
+                rho: -0.65,
+            },
+            &curve_60,
+            &st_spec,
+            &pde_cfg,
+        )
+        .unwrap()
+        .total_value
+    };
+    let sw_d = price_swing_2f_pde(
+        &m_d0,
+        &curve_d,
+        &sw_spec.map_real(Dual::from_value),
+        &pde_cfg,
+    )
+    .unwrap()
+    .total_value;
+    let st_d = price_storage_2f_pde(
+        &m_d0,
+        &curve_d,
+        &st_spec.map_real(Dual::from_value),
+        &pde_cfg,
+    )
+    .unwrap()
+    .total_value;
+    let h = 1e-5;
+    let sw_fd = (-3.0 * eval_sw(0.0) + 4.0 * eval_sw(h) - eval_sw(2.0 * h)) / (2.0 * h);
+    let st_fd = (-3.0 * eval_st(0.0) + 4.0 * eval_st(h) - eval_st(2.0 * h)) / (2.0 * h);
+    assert!((sw_d.val - eval_sw(0.0)).abs() < 1e-12);
+    assert!((st_d.val - eval_st(0.0)).abs() < 1e-12);
+    assert!(
+        sw_d.d[0].abs() > 1e-3 && (sw_d.d[0] - sw_fd).abs() < 1e-4 * sw_fd.abs().max(1.0),
+        "Swing sigma_xi=0 Dual={} vs FD={sw_fd}",
+        sw_d.d[0]
+    );
+    assert!(
+        st_d.d[0].abs() > 1e-3 && (st_d.d[0] - st_fd).abs() < 1e-4 * st_fd.abs().max(1.0),
+        "Storage sigma_xi=0 Dual={} vs FD={st_fd}",
+        st_d.d[0]
+    );
+
+    // 4. Loop-2 regression: LSMC Stage-1 training cell cap rejects OOM n_train * n_slices,
+    //    and calibrated_schwartz_smith_ift_pullback rejects mismatched j_q.ncols() or bad/non-finite lu_t.
+    let huge_lsmc = Lsmc2fConfig {
+        n_train_paths: 500_000,
+        n_eval_paths: 64,
+        n_dual_paths: 16,
+        n_inner_dual: 16,
+        inventory_grid_points: 200,
+        ..Lsmc2fConfig::default()
+    };
+    assert!(huge_lsmc.validate().is_ok());
+    assert!(matches!(
+        price_storage_2f_lsmc(&model, &curve_60, &st_spec, &huge_lsmc),
+        Err(StorageSwing2fError::InvalidGrid(_))
+    ));
+    let mut bad_q = valid_cal.clone();
+    bad_q.sensitivity.j_q = nalgebra::DMatrix::zeros(6, 1);
+    assert!(matches!(
+        calibrated_schwartz_smith_ift_pullback(&bad_q, &[0.5, 1.0], noop),
+        Err(StorageSwing2fError::InvalidInput(_))
+    ));
+    let mut bad_lu = valid_cal.clone();
+    bad_lu.sensitivity.lu_t = nalgebra::DMatrix::<f64>::zeros(4, 4).lu();
+    assert!(matches!(
+        calibrated_schwartz_smith_ift_pullback(&bad_lu, &[0.5, 1.0], noop),
+        Err(StorageSwing2fError::InvalidInput(_))
+    ));
+    let mut nan_lu = valid_cal;
+    nan_lu.sensitivity.lu_t = nalgebra::DMatrix::<f64>::from_element(6, 6, f64::NAN).lu();
+    assert!(matches!(
+        calibrated_schwartz_smith_ift_pullback(&nan_lu, &[0.5, 1.0], noop),
+        Err(StorageSwing2fError::NumericalFailure(_))
+    ));
+}

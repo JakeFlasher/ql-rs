@@ -795,7 +795,7 @@ impl<T: Real, D: YieldTermStructure<T> + ?Sized, F: YieldTermStructure<T> + ?Siz
 }
 
 // =============================================================================
-// Pillar 1: 2D ADI Fokker-Planck FX Heston-SLV Calibration & Vanilla Repricing
+// 2D ADI Fokker-Planck FX Heston-SLV Calibration & Vanilla Repricing
 // =============================================================================
 
 /// FX Heston-SLV dynamics under domestic risk-neutral measure $\mathbb{Q}_d$:
@@ -905,6 +905,23 @@ pub struct FxSlvAdiCalibration<T: Real = f64> {
 }
 
 impl<T: Real> FxSlvAdiCalibration<T> {
+    #[inline]
+    fn time_bracket(&self, t: f64) -> (usize, f64) {
+        let nt = self.times.len();
+        let tc = t.clamp(self.times[0], self.times[nt - 1]);
+        let it = self
+            .times
+            .partition_point(|&ti| ti <= tc)
+            .saturating_sub(1)
+            .min(nt.saturating_sub(2));
+        let wt = if nt > 1 && self.times[it + 1] > self.times[it] {
+            ((tc - self.times[it]) / (self.times[it + 1] - self.times[it])).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (it, wt)
+    }
+
     /// Bilinear interpolation of calibrated leverage $L(t, S)$ in $(t, \ln S)$ with flat clamping.
     pub fn leverage(&self, t: f64, spot_level: f64) -> T {
         let (nx, nt) = (self.log_spot_grid.len(), self.times.len());
@@ -923,17 +940,7 @@ impl<T: Real> FxSlvAdiCalibration<T> {
         } else {
             0.0
         };
-        let tc = t.clamp(self.times[0], self.times[nt - 1]);
-        let it = self
-            .times
-            .partition_point(|&ti| ti <= tc)
-            .saturating_sub(1)
-            .min(nt.saturating_sub(2));
-        let wt = if nt > 1 && self.times[it + 1] > self.times[it] {
-            ((tc - self.times[it]) / (self.times[it + 1] - self.times[it])).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let (it, wt) = self.time_bracket(t);
         let eval_slice = |s: usize| {
             if nx > 1 {
                 self.leverage_slices[s][ix] * (1.0 - wx) + self.leverage_slices[s][ix + 1] * wx
@@ -974,17 +981,7 @@ impl<T: Real> FxSlvAdiCalibration<T> {
         } else {
             T::zero()
         };
-        let tc = t.clamp(self.times[0], self.times[nt - 1]);
-        let it = self
-            .times
-            .partition_point(|&ti| ti <= tc)
-            .saturating_sub(1)
-            .min(nt.saturating_sub(2));
-        let wt = if nt > 1 && self.times[it + 1] > self.times[it] {
-            ((tc - self.times[it]) / (self.times[it + 1] - self.times[it])).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let (it, wt) = self.time_bracket(t);
         let eval_slice = |s: usize| {
             if nx > 1 {
                 self.leverage_slices[s][ix] * (T::one() - wx) + self.leverage_slices[s][ix + 1] * wx
@@ -1745,6 +1742,11 @@ fn calibrate_pure_local_vol_fp<T: Real, LV: FxLocalVolSource<T>>(
         };
         m_init += px[i] * dxi;
     }
+    if !(m_init.val() > 0.0 && m_init.all_lanes_finite()) {
+        return Err(FxSlvAdiError::CalibrationFailed(
+            "Fokker-Planck mass collapsed",
+        ));
+    }
     let inv_m = T::one() / m_init;
     for val in &mut px {
         *val *= inv_m;
@@ -1791,6 +1793,11 @@ fn calibrate_pure_local_vol_fp<T: Real, LV: FxLocalVolSource<T>>(
             raw_mass += px_next[i] * dxi;
             px_next[i] = px_next[i].max_val(T::zero());
             mass += px_next[i] * dxi;
+        }
+        if !(mass.val() > 0.0 && mass.all_lanes_finite() && raw_mass.all_lanes_finite()) {
+            return Err(FxSlvAdiError::CalibrationFailed(
+                "Fokker-Planck mass collapsed",
+            ));
         }
         let inv = T::one() / mass;
         for val in &mut px_next {
@@ -1864,23 +1871,29 @@ enum BwdXBoundary<T: Real> {
 }
 
 #[inline]
-fn x_interior_stencil<T: Real>(xg: &SinhGrid1D, i: usize, mu: T, hv: T, half_r: T) -> (T, T, T) {
-    let lo_c = mu * xg.first_minus[i] + hv * xg.second_minus[i];
-    let up_c = mu * xg.first_plus[i] + hv * xg.second_plus[i];
+fn sinh_upwind_stencil<T: Real>(
+    g: &SinhGrid1D,
+    i: usize,
+    mu: T,
+    diff: T,
+    reaction: T,
+) -> (T, T, T) {
+    let lo_c = mu * g.first_minus[i] + diff * g.second_minus[i];
+    let up_c = mu * g.first_plus[i] + diff * g.second_plus[i];
     if lo_c.val() >= 0.0 && up_c.val() >= 0.0 {
-        let diag_c = mu * xg.first_zero[i] + hv * xg.second_zero[i] - half_r;
+        let diag_c = mu * g.first_zero[i] + diff * g.second_zero[i] - reaction;
         (lo_c, diag_c, up_c)
     } else if mu.val() >= 0.0 {
-        let inv_dx_p = 1.0 / (xg.nodes[i + 1] - xg.nodes[i]);
-        let lo = hv * xg.second_minus[i];
-        let up = hv * xg.second_plus[i] + mu * inv_dx_p;
-        let diag = hv * xg.second_zero[i] - mu * inv_dx_p - half_r;
+        let inv_hp = 1.0 / (g.nodes[i + 1] - g.nodes[i]);
+        let lo = diff * g.second_minus[i];
+        let up = diff * g.second_plus[i] + mu * inv_hp;
+        let diag = diff * g.second_zero[i] - mu * inv_hp - reaction;
         (lo, diag, up)
     } else {
-        let inv_dx_m = 1.0 / (xg.nodes[i] - xg.nodes[i - 1]);
-        let lo = hv * xg.second_minus[i] - mu * inv_dx_m;
-        let up = hv * xg.second_plus[i];
-        let diag = hv * xg.second_zero[i] + mu * inv_dx_m - half_r;
+        let inv_hm = 1.0 / (g.nodes[i] - g.nodes[i - 1]);
+        let lo = diff * g.second_minus[i] - mu * inv_hm;
+        let up = diff * g.second_plus[i];
+        let diag = diff * g.second_zero[i] + mu * inv_hm - reaction;
         (lo, diag, up)
     }
 }
@@ -1997,7 +2010,7 @@ impl<T: Real> AdiOps2D<T> for BwdSlvStepOps<'_, T> {
             for (j, &v) in self.vg.nodes.iter().enumerate() {
                 let (id, hv) = (row + j, l2 * (0.5 * v));
                 let mu = self.carry - hv;
-                let (lo_x, diag_x, up_x) = x_interior_stencil(self.xg, i, mu, hv, half_r);
+                let (lo_x, diag_x, up_x) = sinh_upwind_stencil(self.xg, i, mu, hv, half_r);
                 a1[id] = lo_x * u[(i - 1) * nv + j] + diag_x * u[id] + up_x * u[(i + 1) * nv + j];
                 if has_cross && j > 0 && j < nv - 1 {
                     let va = [
@@ -2036,7 +2049,7 @@ impl<T: Real> AdiOps2D<T> for BwdSlvStepOps<'_, T> {
             for i in 1..nx - 1 {
                 let hv = self.lev_next[i] * self.lev_next[i] * (0.5 * v);
                 let mu = self.carry - hv;
-                let (lo_x, diag_x, up_x) = x_interior_stencil(self.xg, i, mu, hv, half_r);
+                let (lo_x, diag_x, up_x) = sinh_upwind_stencil(self.xg, i, mu, hv, half_r);
                 self.op_x.lower[i] = lo_x;
                 self.op_x.diag[i] = diag_x;
                 self.op_x.upper[i] = up_x;
@@ -2196,7 +2209,7 @@ impl<T: Real> BwdSlvStepper<T> {
                 for i in 1..nx - 1 {
                     let hv = ev[i] * 0.5;
                     let mu = carry - hv;
-                    let (lo_x, diag_x, up_x) = x_interior_stencil(&self.xg, i, mu, hv, self.r_dom);
+                    let (lo_x, diag_x, up_x) = sinh_upwind_stencil(&self.xg, i, mu, hv, self.r_dom);
                     op.lower[i] = lo_x;
                     op.diag[i] = diag_x;
                     op.upper[i] = up_x;
@@ -2287,32 +2300,8 @@ fn build_bwd_op_v<T: Real>(
     };
     for j in 1..nv - 1 {
         let (v, mu_v) = (vg.nodes[j], kappa * (theta - vg.nodes[j]));
-        let diff_v = half_xi2 * v;
-        let (lo_c, up_c) = (
-            mu_v * vg.first_minus[j] + diff_v * vg.second_minus[j],
-            mu_v * vg.first_plus[j] + diff_v * vg.second_plus[j],
-        );
-        if lo_c.val() >= 0.0 && up_c.val() >= 0.0 {
-            (op_v.lower[j], op_v.diag[j], op_v.upper[j]) = (
-                lo_c,
-                mu_v * vg.first_zero[j] + diff_v * vg.second_zero[j] - half_r,
-                up_c,
-            );
-        } else if mu_v.val() >= 0.0 {
-            let hp = vg.nodes[j + 1] - vg.nodes[j];
-            (op_v.lower[j], op_v.diag[j], op_v.upper[j]) = (
-                diff_v * vg.second_minus[j],
-                -mu_v / hp + diff_v * vg.second_zero[j] - half_r,
-                mu_v / hp + diff_v * vg.second_plus[j],
-            );
-        } else {
-            let hm = vg.nodes[j] - vg.nodes[j - 1];
-            (op_v.lower[j], op_v.diag[j], op_v.upper[j]) = (
-                -mu_v / hm + diff_v * vg.second_minus[j],
-                mu_v / hm + diff_v * vg.second_zero[j] - half_r,
-                diff_v * vg.second_plus[j],
-            );
-        }
+        (op_v.lower[j], op_v.diag[j], op_v.upper[j]) =
+            sinh_upwind_stencil(vg, j, mu_v, half_xi2 * v, half_r);
     }
     let (dvm, mu_top) = (
         vg.nodes[nv - 1] - vg.nodes[nv - 2],
@@ -2682,64 +2671,118 @@ impl QeStepParams {
     #[inline]
     fn evolve(self, x0: f64, v0: f64, l0: f64, dt: f64, z_v: f64, z_p: f64) -> (f64, f64, f64) {
         let v0_pos = v0.max(0.0);
-        let ex = (-self.kappa * dt).exp();
-        let m = self.theta + (v0_pos - self.theta) * ex;
-        if self.mixed_xi < 1e-10 || m <= 1e-16 {
-            let v1 = m.max(0.0);
-            let ev = (0.5 * (v0_pos + v1) * l0 * l0 * dt).max(0.0);
+        let kdt = self.kappa * dt;
+        let ex = (-kdt).exp();
+        let one_m_e = -(-kdt).exp_m1();
+        let dec = decay_ratio(kdt);
+        let dk = dt * dec;
+        let m = (self.theta + (v0_pos - self.theta) * ex).max(0.0);
+        let v_det = (self.theta * dt + (v0_pos - self.theta) * dk).max(0.0);
+        let vf = (dk * (v0_pos * ex + 0.5 * self.theta * one_m_e)).max(0.0);
+        let l2 = l0 * l0;
+
+        if self.mixed_xi <= 0.0 || m <= 1e-30 || vf <= 1e-30 {
+            let ev = (v_det * l2).max(0.0);
             return (
                 x0 + self.carry * dt - 0.5 * ev
                     + ev.sqrt() * (self.rho * z_v + self.rho_compl * z_p),
-                v1,
+                m,
                 ev,
             );
         }
-        let dk = dt * decay_ratio(self.kappa * dt);
-        let xi2 = self.mixed_xi * self.mixed_xi;
-        let s2 = (v0_pos * xi2 * ex * dk + 0.5 * self.theta * xi2 * self.kappa * dk * dk).max(0.0);
-        let psi = s2 / (m * m);
 
-        let (k_rho, l2) = ((self.rho / self.mixed_xi) * l0, l0 * l0);
-        let k1 = 0.5 * dt * (self.kappa * k_rho - 0.5 * l2) - k_rho;
-        let k2 = 0.5 * dt * (self.kappa * k_rho - 0.5 * l2) + k_rho;
-        let k3 = 0.5 * dt * (1.0 - self.rho * self.rho) * l2;
-        let a_mg = k2 + 0.5 * k3;
+        let xi = self.mixed_xi;
+        let s_m_hat = vf.sqrt() / m;
+        let psi = (xi * s_m_hat).powi(2);
+        let c_kappa = dec / decay_ratio(2.0 * kdt);
+        let sig_a = self.rho * l0 * c_kappa - 0.25 * self.rho * self.rho * l2 * dt * xi;
 
-        let (vn, m_mg) = if psi <= 1.5 {
-            let inv_psi = 2.0 / psi.max(1e-16);
-            let b2 = inv_psi - 1.0 + (inv_psi * (inv_psi - 1.0)).max(0.0).sqrt();
-            let a = m / (1.0 + b2);
-            let mom = if 2.0 * a_mg * a < 0.99 {
-                let d = 1.0 - 2.0 * a_mg * a;
-                Some((a_mg * a * b2 / d).exp() / d.sqrt())
+        let (vn, dv_over_xi, sig_a_eff, log_mgf) = if psi <= 1.5 {
+            let tmp = 2.0 - psi;
+            let denom_r = (tmp + (2.0 * tmp).sqrt()).sqrt();
+            let r_hat = s_m_hat / denom_r;
+            let r = xi * r_hat;
+            let inv_1pr2 = 1.0 / (1.0 + r * r);
+            let u = 1.0 + r * z_v;
+            let vn = (m * inv_1pr2) * u * u;
+            let dv_over_xi =
+                (m * inv_1pr2) * (r_hat * (2.0 * z_v) + xi * r_hat * r_hat * (z_v * z_v - 1.0));
+            let a_hat = m * r_hat * r_hat * inv_1pr2;
+            let pole_denom = 2.0 * a_hat * xi;
+            let sig_a_eff = if pole_denom > 1e-18 {
+                sig_a.min(0.85 / pole_denom)
             } else {
-                None
+                sig_a
             };
-            (a * (b2.sqrt() + z_v).powi(2), mom)
+            let a_a = a_hat * xi * sig_a_eff;
+            let rat =
+                (2.0 * m * a_hat * sig_a_eff * sig_a_eff - 2.0 * a_a * a_a) / (1.0 - 2.0 * a_a);
+            let two_aa = 2.0 * a_a;
+            let log_rem = if two_aa.abs() < 1e-2 {
+                let mut pow = two_aa * two_aa;
+                let mut sum = pow * 0.25;
+                for n in 3..=10 {
+                    pow *= two_aa;
+                    sum += pow / (2.0 * n as f64);
+                }
+                sum
+            } else {
+                -0.5 * (-two_aa).ln_1p() - a_a
+            };
+            (vn, dv_over_xi, sig_a_eff, rat + log_rem)
         } else {
-            let p = (psi - 1.0) / (psi + 1.0);
-            let beta = (1.0 - p) / m;
-            let u = Real::norm_cdf(z_v);
-            let vn = if u <= p {
+            let omp = 2.0 / (psi + 1.0);
+            let beta = omp / m;
+            let u_tail = Real::norm_cdf(-z_v);
+            let vn = if u_tail >= omp {
                 0.0
             } else {
-                ((1.0 - p) / (1.0 - u).max(f64::MIN_POSITIVE)).ln() / beta
+                (omp / u_tail.max(f64::MIN_POSITIVE)).ln() / beta
             };
-            let mom = (a_mg < 0.99 * beta).then(|| p + beta * (1.0 - p) / (beta - a_mg));
-            (vn, mom)
+            let dv_over_xi = (vn - m) / xi;
+            let sig_a_eff = sig_a.min(0.85 * xi * beta);
+            let r_beta = (sig_a_eff / xi) / beta;
+            let log_mgf = (omp * r_beta / (1.0 - r_beta)).ln_1p() - omp * r_beta;
+            (vn, dv_over_xi, sig_a_eff, log_mgf)
         };
-        let k0 = match m_mg {
-            Some(mom) if mom.is_finite() && mom > 0.0 => -mom.ln() - (k1 + 0.5 * k3) * v0_pos,
-            _ => -k_rho * self.kappa * self.theta * dt,
-        };
-        let x1 = x0
-            + self.carry * dt
-            + k0
-            + k1 * v0_pos
-            + k2 * vn
-            + (k3 * (v0_pos + vn)).max(0.0).sqrt() * z_p;
-        (x1, vn, (0.5 * (v0_pos + vn) * l2 * dt).max(0.0))
+
+        let v_bar = (v_det + 0.5 * dt * (vn - m)).max(0.0);
+        let ev_orth = (1.0 - self.rho * self.rho).max(0.0) * l2 * v_bar;
+        let x1 = x0 + self.carry * dt - log_mgf - 0.5 * ev_orth
+            + sig_a_eff * dv_over_xi
+            + ev_orth.sqrt() * z_p;
+        (x1, vn, l2 * v_bar)
     }
+}
+
+/// Odd-path-aware antithetic pairing reducer returning `(means, primary_std_error)`.
+fn antithetic_mc_moments<const K: usize>(
+    n_paths: usize,
+    mut eval: impl FnMut(u64, f64) -> [f64; K],
+) -> ([f64; K], f64) {
+    let (mut sums, mut sum_sq, mut count) = ([0.0; K], 0.0, 0usize);
+    for pair in 0..n_paths.div_ceil(2) {
+        let a = eval(pair as u64, 1.0);
+        let s = if 2 * pair + 1 < n_paths {
+            let b = eval(pair as u64, -1.0);
+            std::array::from_fn(|k| 0.5 * (a[k] + b[k]))
+        } else {
+            a
+        };
+        for k in 0..K {
+            sums[k] += s[k];
+        }
+        sum_sq += s[0] * s[0];
+        count += 1;
+    }
+    let inv = 1.0 / count as f64;
+    let means = std::array::from_fn(|k| sums[k] * inv);
+    let var = if count > 1 {
+        ((sum_sq - count as f64 * means[0] * means[0]) / (count - 1) as f64).max(0.0)
+    } else {
+        0.0
+    };
+    (means, (var * inv).sqrt())
 }
 
 /// Companion Heston-SLV QE Monte Carlo pricer for a European FX vanilla option.
@@ -2784,37 +2827,20 @@ pub fn try_price_fx_slv_vanilla_mc(
     );
     let rng = PhiloxRng::new(cfg.seed);
 
-    let (mut sum, mut sum_sq, mut count) = (0.0, 0.0, 0usize);
-    for pair in 0..cfg.n_paths.div_ceil(2) {
-        let (mut xp, mut vp, mut xn, mut vn) = (x0, v0, x0, v0);
+    let ([mean], std_error) = antithetic_mc_moments(cfg.n_paths, |pair, sign| {
+        let (mut x, mut v) = (x0, v0);
         for step in 0..n_steps {
-            let (t, z) = (step as f64 * dt, rng.normal4(pair as u64, step as u32));
-            (xp, vp, _) = qe.evolve(xp, vp, cal.leverage(t, xp.exp()), dt, z[0], z[1]);
-            (xn, vn, _) = qe.evolve(xn, vn, cal.leverage(t, xn.exp()), dt, -z[0], -z[1]);
+            let (t, z) = (step as f64 * dt, rng.normal4(pair, step as u32));
+            (x, v, _) = qe.evolve(x, v, cal.leverage(t, x.exp()), dt, sign * z[0], sign * z[1]);
         }
-        let pay = |x: f64| {
-            df * if is_call {
+        let pay = df
+            * if is_call {
                 (x.exp() - strike).max(0.0)
             } else {
                 (strike - x.exp()).max(0.0)
-            }
-        };
-        let sample = if 2 * pair + 1 < cfg.n_paths {
-            0.5 * (pay(xp) + pay(xn))
-        } else {
-            pay(xp)
-        };
-        sum += sample;
-        sum_sq += sample * sample;
-        count += 1;
-    }
-    let mean = sum / count as f64;
-    let var = if count > 1 {
-        ((sum_sq - count as f64 * mean * mean) / (count - 1) as f64).max(0.0)
-    } else {
-        0.0
-    };
-    let std_error = (var / count as f64).sqrt();
+            };
+        [pay]
+    });
     if !mean.is_finite() || !std_error.is_finite() {
         return Err(FxSlvAdiError::NonFiniteOutput);
     }
@@ -2825,7 +2851,7 @@ pub fn try_price_fx_slv_vanilla_mc(
 }
 
 // =============================================================================
-// Pillar 2: 3D (x, v, A) FX TARF PDE/ADI Engine & Companion SLV QE-MC Pricer
+// 3D (x, v, A) FX TARF PDE/ADI Engine & Companion SLV QE-MC Pricer
 // =============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3025,6 +3051,7 @@ impl<T: Real> PlaneJumpPlan<T> {
 fn build_plane_jump_plan<T: Real>(
     cell: (f64, f64, f64),
     u_a: f64,
+    is_limit_slice: bool,
     spec: &FxSlvTarfSpec<T>,
     notional_df_lag: T,
     has_cont: bool,
@@ -3109,7 +3136,14 @@ fn build_plane_jump_plan<T: Real>(
             }
         };
         if eps == 0.0 {
-            if g_c >= r_a.val() {
+            let is_ko = if is_limit_slice {
+                // Alive left-limit slice u_a = 1^- (R_a -> 0+): KO iff strictly positive gain;
+                // zero-gain OTM fixings pay -loss and continue on slice na - 1.
+                g_c > 0.0
+            } else {
+                g_c >= r_a.val()
+            };
+            if is_ko {
                 plan.coupon += w_eff * (notional_df_lag * ko_cf);
             } else {
                 plan.coupon += w_eff * (notional_df_lag * (gain - loss));
@@ -3231,14 +3265,16 @@ pub fn try_price_fx_slv_tarf_adi_at<T: Real>(
         {
             return Err(FxSlvAdiError::InvalidInput("invalid 3D TARF ADI inputs"));
         }
-        let total_substeps = cfg
+        if cfg
             .steps_per_fixing
             .checked_add(cfg.rannacher_steps)
-            .filter(|&s| s <= 100_000)
-            .ok_or(FxSlvAdiError::InvalidInput(
+            .and_then(|s| s.checked_mul(spec.fixing_times.len().max(1)))
+            .is_none_or(|s| s > 100_000)
+        {
+            return Err(FxSlvAdiError::InvalidInput(
                 "3D TARF ADI step count overflow",
-            ))?;
-        let _ = total_substeps;
+            ));
+        }
         checked_grid_cells::<T>(&[cfg.nx, cfg.nv, cfg.na])?;
         let settle_times = validate_tarf_spec(spec, cal.expiry)?;
 
@@ -3297,7 +3333,7 @@ pub fn try_price_fx_slv_tarf_adi_at<T: Real>(
             0.20,
         );
         let mut stepper = BwdSlvStepper::new(cal, eval_v0, xg, cfg.nv);
-        let (nx, nv, na, n_active) = (cfg.nx, stepper.nv(), cfg.na, cfg.na - 1);
+        let (nx, nv, na) = (cfg.nx, stepper.nv(), cfg.na);
 
         let (mut cell_l, mut cell_r) = (vec![0.0; nx], vec![0.0; nx]);
         (cell_l[0], cell_r[0]) = (stepper.spot_nodes[0], stepper.spot_nodes[0]);
@@ -3324,14 +3360,14 @@ pub fn try_price_fx_slv_tarf_adi_at<T: Real>(
             },
         );
         let u_grid: Vec<f64> = (0..na).map(|a| a as f64 / (na - 1) as f64).collect();
-        let mut planes: Vec<Vec<T>> = vec![vec![T::zero(); nx * nv]; n_active];
-        let mut jump_plans: Vec<PlaneJumpPlan<T>> = vec![PlaneJumpPlan::zero(); n_active];
+        let mut planes: Vec<Vec<T>> = vec![vec![T::zero(); nx * nv]; na];
+        let mut jump_plans: Vec<PlaneJumpPlan<T>> = vec![PlaneJumpPlan::zero(); na];
         let (mut y_buf, mut s_buf, mut m_buf) = (
             vec![T::zero(); na],
             vec![T::zero(); na],
             vec![T::zero(); na],
         );
-        let mut new_a = vec![T::zero(); n_active];
+        let mut new_a = vec![T::zero(); na];
 
         let (n_fix, rann_count) = (spec.fixing_times.len(), cfg.rannacher_steps);
         for m in (0..n_fix).rev() {
@@ -3346,10 +3382,11 @@ pub fn try_price_fx_slv_tarf_adi_at<T: Real>(
                     }
                     continue;
                 }
-                for a in 0..n_active {
+                for a in 0..na {
                     build_plane_jump_plan(
                         (cell_l[i], cell_r[i], stepper.spot_nodes[i]),
                         u_grid[a],
+                        a + 1 == na,
                         spec,
                         notional_df_lag,
                         has_cont,
@@ -3366,7 +3403,6 @@ pub fn try_price_fx_slv_tarf_adi_at<T: Real>(
                         for (a, plane) in planes.iter().enumerate() {
                             y_buf[a] = plane[idx];
                         }
-                        y_buf[na - 1] = T::zero();
                         pchip_uniform_slopes(&y_buf, &mut s_buf, &mut m_buf);
                         for (a, plan) in jump_plans.iter().enumerate() {
                             let mut val = plan.coupon;
@@ -3612,35 +3648,15 @@ pub fn try_price_fx_slv_tarf_mc(
     };
 
     let rng = PhiloxRng::new(cfg.seed);
-    let (mut sums, mut sum_pv_sq, mut count) = ([0.0; 5], 0.0, 0usize);
-    for pair in 0..cfg.n_paths.div_ceil(2) {
-        let a = simulate_single(&rng, pair as u64, 1.0);
-        let s = if 2 * pair + 1 < cfg.n_paths {
-            let b = simulate_single(&rng, pair as u64, -1.0);
-            std::array::from_fn(|k| 0.5 * (a[k] + b[k]))
-        } else {
-            a
-        };
-        for k in 0..5 {
-            sums[k] += s[k];
-        }
-        sum_pv_sq += s[0] * s[0];
-        count += 1;
-    }
-    let inv = 1.0 / count as f64;
-    let npv = sums[0] * inv;
-    let var = if count > 1 {
-        ((sum_pv_sq - count as f64 * npv * npv) / (count - 1) as f64).max(0.0)
-    } else {
-        0.0
-    };
+    let (means, std_error) =
+        antithetic_mc_moments(cfg.n_paths, |pair, sign| simulate_single(&rng, pair, sign));
     let report = FxSlvTarfMcReport {
-        npv,
-        std_error: (var * inv).sqrt(),
-        expected_knockout_time: sums[1] * inv,
-        expected_accumulated_gain: sums[2] * inv,
-        target_knockout_probability: sums[3] * inv,
-        barrier_knockout_probability: sums[4] * inv,
+        npv: means[0],
+        std_error,
+        expected_knockout_time: means[1],
+        expected_accumulated_gain: means[2],
+        target_knockout_probability: means[3],
+        barrier_knockout_probability: means[4],
     };
     if ![
         report.npv,

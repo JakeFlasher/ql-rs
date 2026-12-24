@@ -298,6 +298,29 @@ impl<T: Real> CallableTarnPrdcSpec<T> {
             }
         }
     }
+
+    /// Returns `Ok(Some(npv))` when TARN accumulation has already reached `target_cap` at $t = 0$.
+    pub(crate) fn immediate_tarn_ko_npv(
+        &self,
+        funding_offset: T,
+    ) -> Result<Option<T>, XccyPrdc3fError> {
+        if let Some(tarn) = self.tarn
+            && tarn.initial_accumulated.val() >= tarn.target_cap.val()
+        {
+            let par_now = match self.funding_leg {
+                PrdcFundingLeg::DomesticFloating { .. } => funding_offset,
+                PrdcFundingLeg::OutrightNote { .. } => {
+                    self.notional * self.principal_redemption_fraction()
+                }
+            };
+            let npv = par_now - funding_offset;
+            if !npv.all_lanes_finite() {
+                return Err(XccyPrdc3fError::NonFiniteOutput);
+            }
+            return Ok(Some(npv));
+        }
+        Ok(None)
+    }
 }
 
 /// Period coupon fraction $\tau_k \max(c_{\min}, \min(c_{\max}, g_f S / S_0 - g_d))$.

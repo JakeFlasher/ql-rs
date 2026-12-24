@@ -7,7 +7,7 @@ use ql_ad::Real;
 use ql_curves::{DiscountCurve, YieldTermStructure, ZeroCurve};
 use ql_math::ou_moments::decay_ratio;
 
-fn build_cumulative_variance<T: Real>(times: &[f64], vols: &[T]) -> Vec<T> {
+pub(super) fn build_cumulative_variance<T: Real>(times: &[f64], vols: &[T]) -> Vec<T> {
     let mut cum = Vec::with_capacity(times.len() + 1);
     let mut acc = T::zero();
     cum.push(acc);
@@ -21,7 +21,12 @@ fn build_cumulative_variance<T: Real>(times: &[f64], vols: &[T]) -> Vec<T> {
 }
 
 #[inline]
-fn eval_cumulative_variance<T: Real>(times: &[f64], vols: &[T], cum_at_knots: &[T], t: f64) -> T {
+pub(super) fn eval_cumulative_variance<T: Real>(
+    times: &[f64],
+    vols: &[T],
+    cum_at_knots: &[T],
+    t: f64,
+) -> T {
     if t <= 0.0 {
         return T::zero();
     }

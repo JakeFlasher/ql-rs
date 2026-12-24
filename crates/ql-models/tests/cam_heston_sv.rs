@@ -2723,3 +2723,579 @@ fn adversarial_regressions_go_quanto_girsanov_composite_calib_qe_and_smiles() {
         );
     }
 }
+
+#[test]
+fn alpha_zero_dual_ir_vol_tangents_multi_sv_sigma_zero_parity_and_boundary_guards() {
+    use ql_models::CamHestonSmileQuoteKind;
+    use ql_models::cross_asset_model::{CrossAssetModel, CrossAssetStepPropagator, FxBsComponent};
+
+    let fast_cos = CertifiedCosConfig {
+        eps_trunc: 1e-12,
+        eps_series: 1e-12,
+        moment_order: 8,
+        smoothness_order_s: 12,
+        max_terms: 4096,
+    };
+
+    // 1. [MEDIUM-3] Dual vs Dual2/FD IR-vol tangent at alpha = 0 with nonzero IR-FX / IR-EQ correlation:
+    // 1a. AnalyticCcLgmFxHestonEngine (both LGM alpha = 0 and Hull-White sigma = 0)
+    {
+        let eval_fx = |a0: f64| -> f64 {
+            let ir0 = IrLgm1fParametrization::from_lgm_constant(0.03, a0).unwrap();
+            let ir1 = IrLgm1fParametrization::from_lgm_constant(0.02, 0.0).unwrap();
+            let fx = FxHestonComponent::try_new(1.20, 0.03, 1.5, 0.03, 0.35).unwrap();
+            AnalyticCcLgmFxHestonEngine::try_new(&ir0, &ir1, &fx, 0.0, -0.5, 0.0, -0.4, 0.35, 0.0)
+                .unwrap()
+                .with_cos_config(fast_cos)
+                .price(&flat_curve(0.03), &flat_curve(0.01), 1.0, 1.22, true)
+                .unwrap()
+        };
+        let eps = 1e-6;
+        let fd_a0 = (eval_fx(eps) - eval_fx(0.0)) / eps;
+
+        let ir0_d = IrLgm1fParametrization::from_lgm_constant(
+            Dual::<1>::from_value(0.03),
+            Dual::<1>::variable(0.0, 0),
+        )
+        .unwrap();
+        let ir1_d = IrLgm1fParametrization::from_lgm_constant(
+            Dual::<1>::from_value(0.02),
+            Dual::from_value(0.0),
+        )
+        .unwrap();
+        let fx_d = FxHestonComponent::try_new(
+            Dual::from_value(1.20),
+            Dual::from_value(0.03),
+            Dual::from_value(1.5),
+            Dual::from_value(0.03),
+            Dual::from_value(0.35),
+        )
+        .unwrap();
+        let p_d = AnalyticCcLgmFxHestonEngine::try_new(
+            &ir0_d,
+            &ir1_d,
+            &fx_d,
+            Dual::from_value(0.0),
+            Dual::from_value(-0.5),
+            Dual::from_value(0.0),
+            Dual::from_value(-0.4),
+            Dual::from_value(0.35),
+            Dual::from_value(0.0),
+        )
+        .unwrap()
+        .with_cos_config(fast_cos)
+        .price(
+            &flat_curve(Dual::from_value(0.03)),
+            &flat_curve(Dual::from_value(0.01)),
+            1.0,
+            Dual::from_value(1.22),
+            true,
+        )
+        .unwrap();
+
+        let ir0_d2 = IrLgm1fParametrization::from_lgm_constant(
+            Dual2::<1>::from_value(0.03),
+            Dual2::<1>::variable(0.0, 0),
+        )
+        .unwrap();
+        let ir1_d2 = IrLgm1fParametrization::from_lgm_constant(
+            Dual2::<1>::from_value(0.02),
+            Dual2::from_value(0.0),
+        )
+        .unwrap();
+        let fx_d2 = FxHestonComponent::try_new(
+            Dual2::from_value(1.20),
+            Dual2::from_value(0.03),
+            Dual2::from_value(1.5),
+            Dual2::from_value(0.03),
+            Dual2::from_value(0.35),
+        )
+        .unwrap();
+        let p_d2 = AnalyticCcLgmFxHestonEngine::try_new(
+            &ir0_d2,
+            &ir1_d2,
+            &fx_d2,
+            Dual2::from_value(0.0),
+            Dual2::from_value(-0.5),
+            Dual2::from_value(0.0),
+            Dual2::from_value(-0.4),
+            Dual2::from_value(0.35),
+            Dual2::from_value(0.0),
+        )
+        .unwrap()
+        .with_cos_config(fast_cos)
+        .price(
+            &flat_curve(Dual2::from_value(0.03)),
+            &flat_curve(Dual2::from_value(0.01)),
+            1.0,
+            Dual2::from_value(1.22),
+            true,
+        )
+        .unwrap();
+
+        assert!(
+            p_d.d[0].abs() > 1e-2
+                && (p_d.d[0] - p_d2.d1[0]).abs() < 1e-12
+                && (p_d.d[0] - fd_a0).abs() < 5e-4,
+            "FX Heston Dual alpha=0 tangent mismatch: dual={}, dual2={}, fd={fd_a0}",
+            p_d.d[0],
+            p_d2.d1[0]
+        );
+
+        // Also verify calibrate_cam_fx_heston_smile preserves Dual IR-vol sensitivity at alpha = 0.
+        let true_fx = FxHestonComponent::try_new(1.20, 0.032, 1.5, 0.036, 0.35).unwrap();
+        let ir0_z = IrLgm1fParametrization::from_lgm_constant(0.03, 0.0).unwrap();
+        let ir1_z = IrLgm1fParametrization::from_lgm_constant(0.02, 0.0).unwrap();
+        let dc_f = flat_curve(0.03);
+        let fc_f = flat_curve(0.01);
+        let true_eng = AnalyticCcLgmFxHestonEngine::try_new(
+            &ir0_z, &ir1_z, &true_fx, 0.0, -0.5, 0.0, -0.45, 0.3, 0.0,
+        )
+        .unwrap()
+        .with_cos_config(fast_cos);
+        let strikes = [1.10, 1.20, 1.32];
+        let mut quotes_f = Vec::new();
+        for &t in &[0.5, 1.5] {
+            for &k in &strikes {
+                let px = true_eng.price(&dc_f, &fc_f, t, k, true).unwrap();
+                quotes_f.push(CamHestonSmileQuote::price(t, k, true, px));
+            }
+        }
+        let cal_cfg = CamHestonCalibrationConfig {
+            calibrate_kappa: false,
+            cos_config: fast_cos,
+            ..Default::default()
+        };
+        let eval_cal_fx = |a0: f64| -> f64 {
+            let ir0 = IrLgm1fParametrization::from_lgm_constant(0.03, a0).unwrap();
+            let ir1 = IrLgm1fParametrization::from_lgm_constant(0.02, 0.0).unwrap();
+            let init_fx = FxHestonComponent::try_new(1.20, 0.030, 1.5, 0.034, 0.32).unwrap();
+            calibrate_cam_fx_heston_smile(
+                &ir0, &ir1, &dc_f, &fc_f, &init_fx, 0.0, -0.5, 0.0, -0.40, 0.3, 0.0, &quotes_f,
+                &cal_cfg,
+            )
+            .unwrap()
+            .fx
+            .v0()
+        };
+        let fd_cal_fx = (eval_cal_fx(1e-5) - eval_cal_fx(0.0)) / 1e-5;
+        let quotes_d: Vec<CamHestonSmileQuote<Dual<1>>> = quotes_f
+            .iter()
+            .map(|q| match q.quote {
+                CamHestonSmileQuoteKind::Price(p) => CamHestonSmileQuote::price(
+                    q.expiry,
+                    Dual::from_value(q.strike),
+                    q.is_call,
+                    Dual::from_value(p),
+                ),
+                _ => unreachable!(),
+            })
+            .collect();
+        let cal_fx_d = calibrate_cam_fx_heston_smile(
+            &ir0_d,
+            &ir1_d,
+            &flat_curve(Dual::from_value(0.03)),
+            &flat_curve(Dual::from_value(0.01)),
+            &FxHestonComponent::try_new(
+                Dual::from_value(1.20),
+                Dual::from_value(0.030),
+                Dual::from_value(1.5),
+                Dual::from_value(0.034),
+                Dual::from_value(0.32),
+            )
+            .unwrap(),
+            Dual::from_value(0.0),
+            Dual::from_value(-0.5),
+            Dual::from_value(0.0),
+            Dual::from_value(-0.40),
+            Dual::from_value(0.3),
+            Dual::from_value(0.0),
+            &quotes_d,
+            &cal_cfg,
+        )
+        .unwrap();
+        assert!(
+            cal_fx_d.fx.v0().d[0].abs() > 1e-2 && (cal_fx_d.fx.v0().d[0] - fd_cal_fx).abs() < 1e-3,
+            "FX Heston calibration Dual alpha=0 tangent mismatch: dual={}, fd={fd_cal_fx}",
+            cal_fx_d.fx.v0().d[0]
+        );
+    }
+
+    // 1b. AnalyticCrossAssetLgmEqHestonEngine Native + calibrate_cam_eq_heston_smile at alpha = 0:
+    {
+        let build_eq_cam = |a0: f64| {
+            let ir0 = IrLgm1fParametrization::from_hull_white_constant(0.03, a0).unwrap();
+            let eq = EqHestonComponent::try_new(0, 100.0, 0.01, 0.04, 1.5, 0.04, 0.35).unwrap();
+            let mut corr = CrossAssetHestonModel::<f64>::identity_correlation(3);
+            CrossAssetHestonModel::set_corr(&mut corr, 0, 1, -0.5);
+            CrossAssetHestonModel::set_corr(&mut corr, 0, 2, 0.3);
+            CrossAssetHestonModel::set_corr(&mut corr, 1, 2, -0.45);
+            CrossAssetHestonModel::try_new(
+                vec![ir0],
+                Vec::new(),
+                vec![CamEqComponent::Heston(eq)],
+                corr,
+            )
+            .unwrap()
+        };
+        let eval_eq = |a0: f64| -> f64 {
+            let cam = build_eq_cam(a0);
+            let dc = flat_curve(0.03);
+            let curves = [&dc];
+            AnalyticCrossAssetLgmEqHestonEngine::try_native(&cam, 0)
+                .unwrap()
+                .with_cos_config(fast_cos)
+                .price(&curves, 1.0, 105.0, true, CrossAssetLgmEqPayoffMode::Native)
+                .unwrap()
+        };
+        let fd_eq = (eval_eq(1e-6) - eval_eq(0.0)) / 1e-6;
+
+        let ir0_d = IrLgm1fParametrization::from_hull_white_constant(
+            Dual::<1>::from_value(0.03),
+            Dual::<1>::variable(0.0, 0),
+        )
+        .unwrap();
+        let eq_d = EqHestonComponent::try_new(
+            0,
+            Dual::from_value(100.0),
+            Dual::from_value(0.01),
+            Dual::from_value(0.04),
+            Dual::from_value(1.5),
+            Dual::from_value(0.04),
+            Dual::from_value(0.35),
+        )
+        .unwrap();
+        let mut corr_d = CrossAssetHestonModel::<Dual<1>>::identity_correlation(3);
+        CrossAssetHestonModel::set_corr(&mut corr_d, 0, 1, Dual::from_value(-0.5));
+        CrossAssetHestonModel::set_corr(&mut corr_d, 0, 2, Dual::from_value(0.3));
+        CrossAssetHestonModel::set_corr(&mut corr_d, 1, 2, Dual::from_value(-0.45));
+        let cam_d = CrossAssetHestonModel::try_new(
+            vec![ir0_d],
+            Vec::new(),
+            vec![CamEqComponent::Heston(eq_d)],
+            corr_d,
+        )
+        .unwrap();
+        let dc_d = flat_curve(Dual::from_value(0.03));
+        let curves_d = [&dc_d];
+        let p_eq_d = AnalyticCrossAssetLgmEqHestonEngine::try_native(&cam_d, 0)
+            .unwrap()
+            .with_cos_config(fast_cos)
+            .price(
+                &curves_d,
+                1.0,
+                Dual::from_value(105.0),
+                true,
+                CrossAssetLgmEqPayoffMode::Native,
+            )
+            .unwrap();
+        assert!(
+            p_eq_d.d[0].abs() > 1.0 && (p_eq_d.d[0] - fd_eq).abs() < 1e-2,
+            "EQ Heston Native Dual hw_sigma=0 tangent mismatch: dual={}, fd={fd_eq}",
+            p_eq_d.d[0]
+        );
+
+        // Also verify calibrate_cam_eq_heston_smile preserves Dual IR-vol sensitivity at hw_sigma = 0.
+        let cam_eq_true = build_eq_cam(0.0);
+        let dc_eq_f = flat_curve(0.03);
+        let curves_eq_f = [&dc_eq_f];
+        let eq_eng_true = AnalyticCrossAssetLgmEqHestonEngine::try_native(&cam_eq_true, 0)
+            .unwrap()
+            .with_cos_config(fast_cos);
+        let mut eq_quotes_f = Vec::new();
+        for &t in &[0.5, 1.5] {
+            for &k in &[90.0, 100.0, 112.0] {
+                let px = eq_eng_true
+                    .price(&curves_eq_f, t, k, true, CrossAssetLgmEqPayoffMode::Native)
+                    .unwrap();
+                eq_quotes_f.push(CamHestonSmileQuote::price(t, k, true, px));
+            }
+        }
+        let cal_cfg = CamHestonCalibrationConfig {
+            calibrate_kappa: false,
+            cos_config: fast_cos,
+            ..Default::default()
+        };
+        let eval_cal_eq = |a0: f64| -> f64 {
+            let ir0 = IrLgm1fParametrization::from_hull_white_constant(0.03, a0).unwrap();
+            let eq = EqHestonComponent::try_new(0, 100.0, 0.01, 0.038, 1.5, 0.038, 0.32).unwrap();
+            let mut corr = CrossAssetHestonModel::<f64>::identity_correlation(3);
+            CrossAssetHestonModel::set_corr(&mut corr, 0, 1, -0.5);
+            CrossAssetHestonModel::set_corr(&mut corr, 0, 2, 0.3);
+            CrossAssetHestonModel::set_corr(&mut corr, 1, 2, -0.40);
+            let cam = CrossAssetHestonModel::try_new(
+                vec![ir0],
+                Vec::new(),
+                vec![CamEqComponent::Heston(eq)],
+                corr,
+            )
+            .unwrap();
+            calibrate_cam_eq_heston_smile(
+                &cam,
+                0,
+                0,
+                &curves_eq_f,
+                CrossAssetLgmEqPayoffMode::Native,
+                &eq_quotes_f,
+                &cal_cfg,
+            )
+            .unwrap()
+            .eq
+            .v0()
+        };
+        let fd_cal_eq = (eval_cal_eq(1e-5) - eval_cal_eq(0.0)) / 1e-5;
+        let eq_quotes_d: Vec<CamHestonSmileQuote<Dual<1>>> = eq_quotes_f
+            .iter()
+            .map(|q| match q.quote {
+                CamHestonSmileQuoteKind::Price(p) => CamHestonSmileQuote::price(
+                    q.expiry,
+                    Dual::from_value(q.strike),
+                    q.is_call,
+                    Dual::from_value(p),
+                ),
+                _ => unreachable!(),
+            })
+            .collect();
+        let cal_eq_d = calibrate_cam_eq_heston_smile(
+            &cam_d,
+            0,
+            0,
+            &curves_d,
+            CrossAssetLgmEqPayoffMode::Native,
+            &eq_quotes_d,
+            &cal_cfg,
+        )
+        .unwrap();
+        assert!(
+            cal_eq_d.eq.v0().d[0].abs() > 1e-2 && (cal_eq_d.eq.v0().d[0] - fd_cal_eq).abs() < 1e-3,
+            "EQ Heston calibration Dual hw_sigma=0 tangent mismatch: dual={}, fd={fd_cal_eq}",
+            cal_eq_d.eq.v0().d[0]
+        );
+    }
+
+    // 2. [MEDIUM-4] Multi-SV Composite at sigma_v = 0 with v0 != theta: exact Dual/f64 primal
+    //    invariance and smooth forward FD in both sigma_v_eq and sigma_v_fx.
+    {
+        let build_multi_sv = |sv_eq: f64, sv_fx: f64| {
+            let ir0 = IrLgm1fParametrization::from_lgm_constant(0.03, 0.008).unwrap();
+            let ir1 = IrLgm1fParametrization::from_lgm_constant(0.02, 0.007).unwrap();
+            let fx = FxHestonComponent::try_new(1.20, 0.04, 1.5, 0.015, sv_fx).unwrap();
+            let eq = EqHestonComponent::try_new(1, 100.0, 0.01, 0.09, 2.0, 0.03, sv_eq).unwrap();
+            let mut corr = CrossAssetHestonModel::<f64>::identity_correlation(6);
+            CrossAssetHestonModel::set_corr(&mut corr, 2, 3, -0.4);
+            CrossAssetHestonModel::set_corr(&mut corr, 2, 4, -0.3);
+            CrossAssetHestonModel::set_corr(&mut corr, 4, 5, -0.5);
+            CrossAssetHestonModel::try_new(
+                vec![ir0, ir1],
+                vec![CamFxComponent::Heston(fx)],
+                vec![CamEqComponent::Heston(eq)],
+                corr,
+            )
+            .unwrap()
+        };
+        let eval_comp = |sv_eq: f64, sv_fx: f64| -> f64 {
+            let cam = build_multi_sv(sv_eq, sv_fx);
+            let dc = flat_curve(0.03);
+            let fc = flat_curve(0.01);
+            let curves = [&dc, &fc];
+            AnalyticCrossAssetLgmEqHestonEngine::try_new(&cam, 0, 0)
+                .unwrap()
+                .with_cos_config(fast_cos)
+                .price(
+                    &curves,
+                    1.0,
+                    125.0,
+                    true,
+                    CrossAssetLgmEqPayoffMode::Composite,
+                )
+                .unwrap()
+        };
+        let p0 = eval_comp(0.0, 0.0);
+        let eps = 1e-5;
+        let fd_eq = (eval_comp(eps, 0.0) - p0) / eps;
+        let fd_fx = (eval_comp(0.0, eps) - p0) / eps;
+
+        let ir0_d = IrLgm1fParametrization::from_lgm_constant(
+            Dual::<2>::from_value(0.03),
+            Dual::from_value(0.008),
+        )
+        .unwrap();
+        let ir1_d = IrLgm1fParametrization::from_lgm_constant(
+            Dual::<2>::from_value(0.02),
+            Dual::from_value(0.007),
+        )
+        .unwrap();
+        let fx_d = FxHestonComponent::try_new(
+            Dual::from_value(1.20),
+            Dual::from_value(0.04),
+            Dual::from_value(1.5),
+            Dual::from_value(0.015),
+            Dual::<2>::variable(0.0, 1),
+        )
+        .unwrap();
+        let eq_d = EqHestonComponent::try_new(
+            1,
+            Dual::from_value(100.0),
+            Dual::from_value(0.01),
+            Dual::from_value(0.09),
+            Dual::from_value(2.0),
+            Dual::from_value(0.03),
+            Dual::<2>::variable(0.0, 0),
+        )
+        .unwrap();
+        let mut corr_d = CrossAssetHestonModel::<Dual<2>>::identity_correlation(6);
+        CrossAssetHestonModel::set_corr(&mut corr_d, 2, 3, Dual::from_value(-0.4));
+        CrossAssetHestonModel::set_corr(&mut corr_d, 2, 4, Dual::from_value(-0.3));
+        CrossAssetHestonModel::set_corr(&mut corr_d, 4, 5, Dual::from_value(-0.5));
+        let cam_d = CrossAssetHestonModel::try_new(
+            vec![ir0_d, ir1_d],
+            vec![CamFxComponent::Heston(fx_d)],
+            vec![CamEqComponent::Heston(eq_d)],
+            corr_d,
+        )
+        .unwrap();
+        let dc_d = flat_curve(Dual::from_value(0.03));
+        let fc_d = flat_curve(Dual::from_value(0.01));
+        let curves_d = [&dc_d, &fc_d];
+        let p_d = AnalyticCrossAssetLgmEqHestonEngine::try_new(&cam_d, 0, 0)
+            .unwrap()
+            .with_cos_config(fast_cos)
+            .price(
+                &curves_d,
+                1.0,
+                Dual::from_value(125.0),
+                true,
+                CrossAssetLgmEqPayoffMode::Composite,
+            )
+            .unwrap();
+        assert!(
+            (p_d.val() - p0).abs() < 1e-12,
+            "Multi-SV Composite primal mismatch at sigma_v=0: dual={}, f64={p0}",
+            p_d.val()
+        );
+        assert!(
+            (p_d.d[0] - fd_eq).abs() < 5e-3 && (p_d.d[1] - fd_fx).abs() < 5e-3,
+            "Multi-SV Composite sigma_v=0 FD mismatch: ad=({}, {}), fd=({fd_eq}, {fd_fx})",
+            p_d.d[0],
+            p_d.d[1]
+        );
+    }
+
+    // 3. [LOW-5] Finiteness checks in propagators + smile implied_vol_strip dt <= 1e-14 validation:
+    {
+        let _guard = TapeScope::guard();
+        let ir0 = IrLgm1fParametrization::from_lgm_constant(
+            TapeVar::from_f64(0.03),
+            TapeVar::from_f64(0.0),
+        )
+        .unwrap();
+        let ir1 = IrLgm1fParametrization::from_lgm_constant(
+            TapeVar::from_f64(0.02),
+            TapeVar::from_f64(0.0),
+        )
+        .unwrap();
+        let fx_bs =
+            FxBsComponent::constant(TapeVar::from_f64(1.2), TapeVar::from_f64(0.15)).unwrap();
+        let cam_bs = CrossAssetModel::try_ir_fx(
+            vec![ir0.clone(), ir1.clone()],
+            vec![fx_bs],
+            CrossAssetModel::<TapeVar>::identity_correlation(3),
+        )
+        .unwrap();
+        let dc = flat_curve(TapeVar::from_f64(0.03));
+        let fc = flat_curve(TapeVar::from_f64(0.01));
+        let curves = [&dc, &fc];
+        let prop_bs = CrossAssetStepPropagator::new(&cam_bs, &curves, &[0.0, 0.5]).unwrap();
+        let snap = TapeScope::with_active(|t| t.len());
+        let bad_draws = vec![
+            TapeVar::from_f64(0.0),
+            TapeVar::from_f64(f64::NAN),
+            TapeVar::from_f64(0.0),
+        ];
+        assert!(
+            prop_bs
+                .propagate_path(std::slice::from_ref(&bad_draws))
+                .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+        assert!(prop_bs.propagate_terminal(&bad_draws).is_err());
+        assert_eq!(TapeScope::with_active(|t| t.len()), snap);
+
+        // Rank-deficient CrossAssetHestonStep::try_advance must reject NaN in trailing draws > active_rank.
+        let fx_h = FxHestonComponent::try_new(
+            TapeVar::from_f64(1.2),
+            TapeVar::from_f64(0.02),
+            TapeVar::from_f64(1.5),
+            TapeVar::from_f64(0.02),
+            TapeVar::from_f64(0.3),
+        )
+        .unwrap();
+        let eq_h = EqHestonComponent::try_new(
+            1,
+            TapeVar::from_f64(100.0),
+            TapeVar::from_f64(0.01),
+            TapeVar::from_f64(0.04),
+            TapeVar::from_f64(1.5),
+            TapeVar::from_f64(0.04),
+            TapeVar::from_f64(0.3),
+        )
+        .unwrap();
+        let cam_h = CrossAssetHestonModel::try_new(
+            vec![ir0, ir1],
+            vec![CamFxComponent::Heston(fx_h)],
+            vec![CamEqComponent::Heston(eq_h)],
+            CrossAssetHestonModel::<TapeVar>::identity_correlation(6),
+        )
+        .unwrap();
+        let prop_h = CrossAssetHestonPropagator::try_new(&cam_h, &curves, &[0.0, 0.5]).unwrap();
+        let step0 = prop_h.step(0);
+        assert!(step0.active_rank < prop_h.gauss_dim());
+        let mut h_draws = vec![TapeVar::from_f64(0.0); prop_h.gauss_dim()];
+        *h_draws.last_mut().unwrap() = TapeVar::from_f64(f64::NAN);
+        let mut next_h = vec![TapeVar::from_f64(0.0); cam_h.state_dim()];
+        let snap2 = TapeScope::with_active(|t| t.len());
+        assert!(
+            step0
+                .try_advance(&cam_h.initial_state(), &h_draws, &mut next_h)
+                .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), snap2);
+
+        // Smile implied_vol_strip validates curves & horizon DFs even when maturity == horizon.
+        let x0 = cam_h.initial_state();
+        let fx_smile = CamImpliedFxHestonSmile::try_from_state(&cam_h, 0, 0.5, &x0).unwrap();
+        let eq_smile = CamImpliedEqHestonSmile::try_new(&cam_h, 0, 0, 0.5, x0).unwrap();
+        let bad_curve = flat_curve(TapeVar::from_f64(f64::NAN));
+        let snap3 = TapeScope::with_active(|t| t.len());
+        assert!(
+            fx_smile
+                .implied_vol_strip(&bad_curve, &fc, 0.5, &[TapeVar::from_f64(1.2)])
+                .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), snap3);
+        let one_curve = [&dc];
+        assert!(
+            eq_smile
+                .implied_vol_strip(
+                    &one_curve,
+                    0.5,
+                    &[TapeVar::from_f64(100.0)],
+                    CrossAssetLgmEqPayoffMode::Native,
+                )
+                .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), snap3);
+        let bad_curves = [&dc, &bad_curve];
+        assert!(
+            eq_smile
+                .implied_vol_strip(
+                    &bad_curves,
+                    0.5,
+                    &[TapeVar::from_f64(100.0)],
+                    CrossAssetLgmEqPayoffMode::Composite,
+                )
+                .is_err()
+        );
+        assert_eq!(TapeScope::with_active(|t| t.len()), snap3);
+    }
+}

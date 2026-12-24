@@ -123,3 +123,111 @@ fn bnb_prunes_dominated_subtrees_matches_exhaustive_and_lifts_exact_dual2_sensit
     let expected_d2_nsfr_rsf = 2.0 * 120.0 / (110.0_f64.powi(3));
     assert!((w_bnb.nsfr.d2[10][10] - expected_d2_nsfr_rsf).abs() < 1e-13);
 }
+
+#[test]
+fn bnb_matches_exhaustive_failure_contract_on_pruned_ratio_overflow_and_cross_candidate_box_overflow()
+ {
+    // 1. A dominated/pruned candidate whose `lcr` overflows f64::MAX must be rejected by
+    //    `prepare_basel_endgame_pillar1_bnb` just like `solve_basel_endgame_pillar1_exhaustive`.
+    let good = BaselEndgameSpec {
+        rwa_standard: 100.0,
+        rwa_model: 80.0,
+        tier1_capital: 20.0,
+        total_exposure: 100.0,
+        hqla_level1: 50.0,
+        outflows: 40.0,
+        ..Default::default()
+    };
+    let mut bad_lcr_pruned = BaselEndgameSpec {
+        rwa_standard: 10_000.0,
+        rwa_model: 10_000.0,
+        tier1_capital: 20.0,
+        total_exposure: 100.0,
+        hqla_level1: 1.0e308,
+        outflows: 0.0, // net = 1e-14 => lcr = 1e308 / 1e-14 = inf
+        ..Default::default()
+    };
+    let mut cands = vec![good.clone(); 16];
+    cands[15] = bad_lcr_pruned.clone();
+    let spec_bad = BaselEndgamePillar1Spec {
+        candidates: cands,
+        capital_cap: 100.0, // candidate 15 has capital ~800 > cap so BnB would prune it
+        reversed: false,
+    };
+    assert_eq!(
+        prepare_basel_endgame_pillar1_bnb(&spec_bad).unwrap_err(),
+        BaselEndgameBnbError::InvalidInput("invalid candidate")
+    );
+    assert_eq!(
+        solve_basel_endgame_pillar1_exhaustive::<4>(&spec_bad).unwrap_err(),
+        BaselEndgameBnbError::InvalidInput("invalid candidate")
+    );
+
+    // Also test overflowing `nsfr` (`asf / rsf`) in a pruned candidate:
+    bad_lcr_pruned.hqla_level1 = 50.0;
+    bad_lcr_pruned.outflows = 40.0;
+    bad_lcr_pruned.asf = 1.0e308;
+    bad_lcr_pruned.rsf = 1.0e-100;
+    let mut cands_nsfr = vec![good; 16];
+    cands_nsfr[15] = bad_lcr_pruned;
+    let spec_nsfr = BaselEndgamePillar1Spec {
+        candidates: cands_nsfr,
+        capital_cap: 100.0,
+        reversed: false,
+    };
+    assert_eq!(
+        prepare_basel_endgame_pillar1_bnb(&spec_nsfr).unwrap_err(),
+        BaselEndgameBnbError::InvalidInput("invalid candidate")
+    );
+    assert_eq!(
+        solve_basel_endgame_pillar1_exhaustive::<4>(&spec_nsfr).unwrap_err(),
+        BaselEndgameBnbError::InvalidInput("invalid candidate")
+    );
+
+    // 2. Two individually valid candidates in the same leaf block whose cross-candidate outer-box
+    //    product `lmin_hi * tot_exp_hi` overflows f64::MAX must still succeed and match exhaustive.
+    let c_big_exp = BaselEndgameSpec {
+        rwa_standard: 100.0,
+        rwa_model: 80.0,
+        tier1_capital: 5.0,
+        total_exposure: 1.0e200,
+        leverage_min: 1.0e-200, // lmin * exp = 1.0 (finite!)
+        ..Default::default()
+    };
+    let c_big_lmin = BaselEndgameSpec {
+        rwa_standard: 100.0,
+        rwa_model: 90.0,
+        tier1_capital: 5.0,
+        total_exposure: 1.0,
+        leverage_min: 1.0e200, // lmin * exp = 1e200 (finite!), while lmin_hi * exp_hi = 1e400 = inf
+        ..Default::default()
+    };
+    let spec_box_overflow = BaselEndgamePillar1Spec {
+        candidates: vec![c_big_exp, c_big_lmin],
+        capital_cap: 1.0e250,
+        reversed: false,
+    };
+    let bnb = solve_basel_endgame_pillar1_bnb::<4>(&spec_box_overflow).unwrap();
+    let exh = solve_basel_endgame_pillar1_exhaustive::<4>(&spec_box_overflow).unwrap();
+    assert_eq!(
+        bnb.winner.as_ref().unwrap().candidate_index,
+        exh.winner.as_ref().unwrap().candidate_index
+    );
+    assert_eq!(
+        bnb.winner
+            .as_ref()
+            .unwrap()
+            .capital_requirement
+            .val
+            .to_bits(),
+        exh.winner
+            .as_ref()
+            .unwrap()
+            .capital_requirement
+            .val
+            .to_bits()
+    );
+    assert!(bnb.certified_lower.is_finite() && bnb.certified_upper.is_finite());
+    assert!(bnb.certified_lower <= exh.winner.as_ref().unwrap().capital_requirement.val);
+    assert!(bnb.certified_upper >= exh.certified_upper);
+}

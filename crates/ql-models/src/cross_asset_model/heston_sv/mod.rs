@@ -25,7 +25,10 @@ pub use analytic::*;
 pub use calibration::*;
 pub use propagator::*;
 
-use super::fx_eq_com::{DividendYieldSpec, EqBsComponent, FxBsComponent};
+use super::fx_eq_com::{
+    DividendYieldSpec, EqBsComponent, FxBsComponent, build_cumulative_variance,
+    eval_cumulative_variance,
+};
 use super::lgm1f::{
     IrLgm1fParametrization, eval_piecewise_at, normalize_piecewise_values, validate_knot_times,
 };
@@ -419,17 +422,71 @@ pub(crate) fn sqrt_v_pair_covariance<T: Real>(
     rho_v1_v2 * sigma_v1 * sigma_v2 * (0.25 * tau) * decay_ratio_exact((kappa1 + kappa2) * tau)
 }
 
-fn build_cum_sq<T: Real>(times: &[f64], vals: &[T]) -> Vec<T> {
-    let mut cum = Vec::with_capacity(times.len() + 1);
-    let mut acc = T::zero();
-    cum.push(acc);
-    for (m, &t_end) in times.iter().enumerate() {
-        let t_start = if m == 0 { 0.0 } else { times[m - 1] };
-        let v = vals[m];
-        acc += v * v * (t_end - t_start);
-        cum.push(acc);
+/// Shared piecewise-constant volatility multiplier schedule $\eta(t) \ge 0$ with
+/// precomputed cumulative squared integral at interior knots.
+#[derive(Clone, Debug, PartialEq)]
+struct VolScaleSchedule<T: Real> {
+    times: Vec<f64>,
+    scales: Vec<T>,
+    cum_sq_at_knots: Vec<T>,
+}
+
+impl<T: Real> VolScaleSchedule<T> {
+    fn try_new(
+        times: Vec<f64>,
+        scales: Vec<T>,
+        label: &'static str,
+        neg_label: &'static str,
+    ) -> CamResult<Self> {
+        validate_knot_times(&times)?;
+        let scales = normalize_piecewise_values(&times, scales, label)?;
+        if scales.iter().any(|s| s.val() < 0.0) {
+            return Err(CrossAssetError::NegativeVolatility(neg_label));
+        }
+        let cum_sq_at_knots = build_cumulative_variance(&times, &scales);
+        Ok(Self {
+            times,
+            scales,
+            cum_sq_at_knots,
+        })
     }
-    cum
+
+    #[inline]
+    fn vol_scale(&self, t: f64) -> T {
+        eval_piecewise_at(&self.times, &self.scales, t.max(0.0))
+    }
+
+    #[inline]
+    fn has_unit_vol_scale(&self) -> bool {
+        self.times.is_empty()
+            && self.scales.len() == 1
+            && (self.scales[0].val() - 1.0).abs() == 0.0
+            && !self.scales[0].has_nonzero_derivative_lanes()
+    }
+
+    #[inline]
+    fn integrated_scale_sq(&self, t: f64) -> T {
+        eval_cumulative_variance(&self.times, &self.scales, &self.cum_sq_at_knots, t)
+    }
+
+    #[inline]
+    fn instantaneous_vol(&self, t: f64, v: T) -> T {
+        self.vol_scale(t) * smooth_sqrt_pos(v)
+    }
+}
+
+#[inline]
+fn heston_feller_ratio<T: Real>(kappa: T, theta: T, sigma_v: T) -> T {
+    if sigma_v.val().abs() < 1e-14 {
+        T::from_f64(f64::INFINITY)
+    } else {
+        kappa * theta * 2.0 / (sigma_v * sigma_v)
+    }
+}
+
+#[inline]
+fn heston_feller_satisfied<T: Real>(kappa: T, theta: T, sigma_v: T) -> bool {
+    2.0 * kappa.val() * theta.val() >= sigma_v.val() * sigma_v.val()
 }
 
 pub(crate) fn avg_piecewise_sq<T: Real>(times: &[f64], vals: &[T], t0: f64, t1: f64) -> T {
@@ -479,9 +536,7 @@ pub struct FxHestonComponent<T: Real = f64> {
     kappa: T,
     theta: T,
     sigma_v: T,
-    scale_times: Vec<f64>,
-    vol_scales: Vec<T>,
-    cum_scale_sq_at_knots: Vec<T>,
+    scale: VolScaleSchedule<T>,
 }
 
 impl<T: Real> FxHestonComponent<T> {
@@ -509,24 +564,19 @@ impl<T: Real> FxHestonComponent<T> {
                 cfin(sigma_v, "FX Heston sigma_v")?.val() >= 0.0,
                 CrossAssetError::NegativeVolatility("FX Heston sigma_v must be >= 0"),
             )?;
-            validate_knot_times(&scale_times)?;
-            let vol_scales =
-                normalize_piecewise_values(&scale_times, vol_scales, "FX Heston vol_scales")?;
-            if vol_scales.iter().any(|s| s.val() < 0.0) {
-                return Err(CrossAssetError::NegativeVolatility(
-                    "FX Heston vol_scales must be >= 0",
-                ));
-            }
-            let cum_scale_sq_at_knots = build_cum_sq(&scale_times, &vol_scales);
+            let scale = VolScaleSchedule::try_new(
+                scale_times,
+                vol_scales,
+                "FX Heston vol_scales",
+                "FX Heston vol_scales must be >= 0",
+            )?;
             Ok(Self {
                 spot0,
                 v0,
                 kappa,
                 theta,
                 sigma_v,
-                scale_times,
-                vol_scales,
-                cum_scale_sq_at_knots,
+                scale,
             })
         })
     }
@@ -567,48 +617,35 @@ impl<T: Real> FxHestonComponent<T> {
     }
     #[inline]
     pub fn knot_times(&self) -> &[f64] {
-        &self.scale_times
+        &self.scale.times
     }
     #[inline]
     pub fn vol_scales(&self) -> &[T] {
-        &self.vol_scales
+        &self.scale.scales
     }
 
     /// Piecewise-constant volatility scale $\eta_{\mathrm{FX}}(t) \ge 0$ (right-continuous at knots).
     #[inline]
     pub fn vol_scale(&self, t: f64) -> T {
-        eval_piecewise_at(&self.scale_times, &self.vol_scales, t.max(0.0))
+        self.scale.vol_scale(t)
     }
 
     /// Returns `true` iff $\eta_{\mathrm{FX}}(t) \equiv 1$ with no active derivative lanes on `vol_scales`.
     #[inline]
     pub fn has_unit_vol_scale(&self) -> bool {
-        self.scale_times.is_empty()
-            && self.vol_scales.len() == 1
-            && (self.vol_scales[0].val() - 1.0).abs() == 0.0
-            && !self.vol_scales[0].has_nonzero_derivative_lanes()
+        self.scale.has_unit_vol_scale()
     }
 
     /// Integrated squared volatility scale $\int_0^t \eta_{\mathrm{FX}}(u)^2\,du$.
     #[inline]
     pub fn integrated_scale_sq(&self, t: f64) -> T {
-        if t <= 0.0 {
-            return T::zero();
-        }
-        let idx = self.scale_times.partition_point(|&k| k <= t);
-        let start = if idx == 0 {
-            0.0
-        } else {
-            self.scale_times[idx - 1]
-        };
-        let s = self.vol_scales[idx.min(self.vol_scales.len() - 1)];
-        self.cum_scale_sq_at_knots[idx] + s * s * (t - start)
+        self.scale.integrated_scale_sq(t)
     }
 
     /// Instantaneous FX volatility $\sigma_{\mathrm{FX}}(t, v) = \eta_{\mathrm{FX}}(t)\sqrt{v}$.
     #[inline]
     pub fn instantaneous_vol(&self, t: f64, v: T) -> T {
-        self.vol_scale(t) * smooth_sqrt_pos(v)
+        self.scale.instantaneous_vol(t, v)
     }
 
     /// Standalone [`HestonParams`] using `rho_fx_var` (assumes unit scale if called directly).
@@ -626,17 +663,13 @@ impl<T: Real> FxHestonComponent<T> {
     /// Feller ratio $2\kappa\theta / \sigma_v^2$.
     #[inline]
     pub fn feller_ratio(&self) -> T {
-        if self.sigma_v.val().abs() < 1e-14 {
-            T::from_f64(f64::INFINITY)
-        } else {
-            self.kappa * self.theta * 2.0 / (self.sigma_v * self.sigma_v)
-        }
+        heston_feller_ratio(self.kappa, self.theta, self.sigma_v)
     }
 
     /// Returns `true` iff the Feller condition $2\kappa\theta \ge \sigma_v^2$ holds.
     #[inline]
     pub fn feller_satisfied(&self) -> bool {
-        2.0 * self.kappa.val() * self.theta.val() >= self.sigma_v.val() * self.sigma_v.val()
+        heston_feller_satisfied(self.kappa, self.theta, self.sigma_v)
     }
 
     /// Reconstructs FX spot $X(t) = \exp(x_t)$.
@@ -677,9 +710,7 @@ pub struct EqHestonComponent<T: Real = f64> {
     kappa: T,
     theta: T,
     sigma_v: T,
-    scale_times: Vec<f64>,
-    vol_scales: Vec<T>,
-    cum_scale_sq_at_knots: Vec<T>,
+    scale: VolScaleSchedule<T>,
 }
 
 impl<T: Real> EqHestonComponent<T> {
@@ -766,15 +797,12 @@ impl<T: Real> EqHestonComponent<T> {
                 cfin(sigma_v, "EQ Heston sigma_v")?.val() >= 0.0,
                 CrossAssetError::NegativeVolatility("EQ Heston sigma_v must be >= 0"),
             )?;
-            validate_knot_times(&scale_times)?;
-            let vol_scales =
-                normalize_piecewise_values(&scale_times, vol_scales, "EQ Heston vol_scales")?;
-            if vol_scales.iter().any(|s| s.val() < 0.0) {
-                return Err(CrossAssetError::NegativeVolatility(
-                    "EQ Heston vol_scales must be >= 0",
-                ));
-            }
-            let cum_scale_sq_at_knots = build_cum_sq(&scale_times, &vol_scales);
+            let scale = VolScaleSchedule::try_new(
+                scale_times,
+                vol_scales,
+                "EQ Heston vol_scales",
+                "EQ Heston vol_scales must be >= 0",
+            )?;
             Ok(Self {
                 currency_idx,
                 spot0,
@@ -784,9 +812,7 @@ impl<T: Real> EqHestonComponent<T> {
                 kappa,
                 theta,
                 sigma_v,
-                scale_times,
-                vol_scales,
-                cum_scale_sq_at_knots,
+                scale,
             })
         })
     }
@@ -841,11 +867,11 @@ impl<T: Real> EqHestonComponent<T> {
     }
     #[inline]
     pub fn knot_times(&self) -> &[f64] {
-        &self.scale_times
+        &self.scale.times
     }
     #[inline]
     pub fn vol_scales(&self) -> &[T] {
-        &self.vol_scales
+        &self.scale.scales
     }
 
     /// Net cumulative dividend/repo carry discount $Q_{\mathrm{eff}}(0, t) = Q_{\mathrm{div}}(0, t)\,Q_{\mathrm{repo}}(0, t)$.
@@ -861,38 +887,25 @@ impl<T: Real> EqHestonComponent<T> {
     /// Piecewise-constant volatility scale $\eta_{\mathrm{EQ}}(t) \ge 0$.
     #[inline]
     pub fn vol_scale(&self, t: f64) -> T {
-        eval_piecewise_at(&self.scale_times, &self.vol_scales, t.max(0.0))
+        self.scale.vol_scale(t)
     }
 
     /// Returns `true` iff $\eta_{\mathrm{EQ}}(t) \equiv 1$ with no active derivative lanes.
     #[inline]
     pub fn has_unit_vol_scale(&self) -> bool {
-        self.scale_times.is_empty()
-            && self.vol_scales.len() == 1
-            && (self.vol_scales[0].val() - 1.0).abs() == 0.0
-            && !self.vol_scales[0].has_nonzero_derivative_lanes()
+        self.scale.has_unit_vol_scale()
     }
 
     /// Integrated squared volatility scale $\int_0^t \eta_{\mathrm{EQ}}(u)^2\,du$.
     #[inline]
     pub fn integrated_scale_sq(&self, t: f64) -> T {
-        if t <= 0.0 {
-            return T::zero();
-        }
-        let idx = self.scale_times.partition_point(|&k| k <= t);
-        let start = if idx == 0 {
-            0.0
-        } else {
-            self.scale_times[idx - 1]
-        };
-        let s = self.vol_scales[idx.min(self.vol_scales.len() - 1)];
-        self.cum_scale_sq_at_knots[idx] + s * s * (t - start)
+        self.scale.integrated_scale_sq(t)
     }
 
     /// Instantaneous equity volatility $\sigma_S(t, v) = \eta_{\mathrm{EQ}}(t)\sqrt{v}$.
     #[inline]
     pub fn instantaneous_vol(&self, t: f64, v: T) -> T {
-        self.vol_scale(t) * smooth_sqrt_pos(v)
+        self.scale.instantaneous_vol(t, v)
     }
 
     /// Standalone [`HestonParams`] using `rho_eq_var`.
@@ -910,17 +923,13 @@ impl<T: Real> EqHestonComponent<T> {
     /// Feller ratio $2\kappa\theta / \sigma_v^2$.
     #[inline]
     pub fn feller_ratio(&self) -> T {
-        if self.sigma_v.val().abs() < 1e-14 {
-            T::from_f64(f64::INFINITY)
-        } else {
-            self.kappa * self.theta * 2.0 / (self.sigma_v * self.sigma_v)
-        }
+        heston_feller_ratio(self.kappa, self.theta, self.sigma_v)
     }
 
     /// Returns `true` iff $2\kappa\theta \ge \sigma_v^2$.
     #[inline]
     pub fn feller_satisfied(&self) -> bool {
-        2.0 * self.kappa.val() * self.theta.val() >= self.sigma_v.val() * self.sigma_v.val()
+        heston_feller_satisfied(self.kappa, self.theta, self.sigma_v)
     }
 
     /// Reconstructs equity spot $S(t) = \exp(s_t)$.

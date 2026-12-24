@@ -688,6 +688,69 @@ impl CgXvaExtendedGradientBundle {
     }
 }
 
+macro_rules! impl_pullback_methods {
+    (@vega $ty:ident, $cva:ident, $tot:ident, $t0:ident $(, $sub:ident)?) => {
+        impl $ty {
+            /// Converts model IR step-alpha (or 1-pillar legacy HW) sensitivities into par swaption vegas.
+            pub fn try_convert_ir_par_swaption_vegas(
+                &self,
+                market: &CgXvaMarketInputs<f64>,
+                extensions: &CgXvaMarketExtensions<f64>,
+                specs: &[CgXvaSwaptionVegaParCurrencySpec],
+            ) -> Result<CgXvaParSwaptionVegaReport, CamAmcCubeError> {
+                crate::cg_xva_extensions::try_convert_ir_par_swaption_vegas_ext(
+                    market,
+                    extensions,
+                    &self.$cva $(.$sub)?,
+                    &self.$tot $(.$sub)?,
+                    &self.$t0 $(.$sub)?,
+                    specs,
+                )
+            }
+        }
+    };
+    ($vis:vis $ty:ident, $cva:ident, $tot:ident, $t0:ident $(, $sub:ident)?) => {
+        impl_pullback_methods!(@vega $ty, $cva, $tot, $t0 $(, $sub)?);
+        impl $ty {
+            /// Pulls back base `cva`, `total_xva`, and `t0_mtm` gradients into par-quote sensitivities.
+            pub fn try_pullback_to_par_quotes(
+                &self,
+                market: &CgXvaMarketInputs<f64>,
+                pullback: CgXvaParPullback<'_>,
+            ) -> Result<CgXvaParQuoteSensitivities, CamAmcCubeError> {
+                crate::cg_xva_checkpoint::try_pullback_report_gradients_to_par_quotes(
+                    &self.$cva $(.$sub)?.base,
+                    &self.$tot $(.$sub)?.base,
+                    &self.$t0 $(.$sub)?.base,
+                    market,
+                    pullback,
+                )
+            }
+
+            $vis fn attach_pullbacks(
+                &mut self,
+                market: &CgXvaMarketInputs<f64>,
+                extensions: &CgXvaMarketExtensions<f64>,
+                pullback: Option<CgXvaParPullback<'_>>,
+            ) -> Result<(), CamAmcCubeError> {
+                if let Some(p) = pullback {
+                    self.par_quote_sensitivities =
+                        Some(self.try_pullback_to_par_quotes(market, p)?);
+                }
+                if !extensions.swaption_vega_par_specs.is_empty() {
+                    self.par_swaption_vegas = Some(self.try_convert_ir_par_swaption_vegas(
+                        market,
+                        extensions,
+                        &extensions.swaption_vega_par_specs,
+                    )?);
+                }
+                Ok(())
+            }
+        }
+    };
+}
+pub(crate) use impl_pullback_methods;
+
 /// Complete valuation, extended AAD gradients, and optional par swaption vegas returned by
 /// [`crate::cg_xva_sensi::try_compute_cg_xva_aad_greeks_with_extensions`].
 #[derive(Clone, Debug, PartialEq)]
@@ -699,25 +762,12 @@ pub struct CgXvaExtendedSensitivityReport {
     pub par_swaption_vegas: Option<CgXvaParSwaptionVegaReport>,
     pub tape_ops: usize,
 }
-
-impl CgXvaExtendedSensitivityReport {
-    /// Converts model IR step-alpha (or 1-pillar legacy HW) sensitivities into par swaption vegas.
-    pub fn try_convert_ir_par_swaption_vegas(
-        &self,
-        market: &CgXvaMarketInputs<f64>,
-        extensions: &CgXvaMarketExtensions<f64>,
-        specs: &[CgXvaSwaptionVegaParCurrencySpec],
-    ) -> Result<CgXvaParSwaptionVegaReport, CamAmcCubeError> {
-        try_convert_ir_par_swaption_vegas_ext(
-            market,
-            extensions,
-            &self.cva_gradients,
-            &self.total_xva_gradients,
-            &self.t0_mtm_gradients,
-            specs,
-        )
-    }
-}
+impl_pullback_methods!(
+    @vega CgXvaExtendedSensitivityReport,
+    cva_gradients,
+    total_xva_gradients,
+    t0_mtm_gradients
+);
 
 /// Complete valuation, extended AAD gradients, optional IFT par-quote & par swaption vegas,
 /// and tape diagnostics returned by
@@ -733,40 +783,12 @@ pub struct CgXvaExtendedCheckpointedReport {
     pub prefix_tape_nodes: usize,
     pub peak_tape_nodes: usize,
 }
-
-impl CgXvaExtendedCheckpointedReport {
-    /// Pulls back base `cva`, `total_xva`, and `t0_mtm` gradients into par-quote sensitivities.
-    pub fn try_pullback_to_par_quotes(
-        &self,
-        market: &CgXvaMarketInputs<f64>,
-        pullback: CgXvaParPullback<'_>,
-    ) -> Result<CgXvaParQuoteSensitivities, CamAmcCubeError> {
-        crate::cg_xva_checkpoint::try_pullback_report_gradients_to_par_quotes(
-            &self.cva_gradients.base,
-            &self.total_xva_gradients.base,
-            &self.t0_mtm_gradients.base,
-            market,
-            pullback,
-        )
-    }
-
-    /// Converts model IR step-alpha (or 1-pillar legacy HW) sensitivities into par swaption vegas.
-    pub fn try_convert_ir_par_swaption_vegas(
-        &self,
-        market: &CgXvaMarketInputs<f64>,
-        extensions: &CgXvaMarketExtensions<f64>,
-        specs: &[CgXvaSwaptionVegaParCurrencySpec],
-    ) -> Result<CgXvaParSwaptionVegaReport, CamAmcCubeError> {
-        try_convert_ir_par_swaption_vegas_ext(
-            market,
-            extensions,
-            &self.cva_gradients,
-            &self.total_xva_gradients,
-            &self.t0_mtm_gradients,
-            specs,
-        )
-    }
-}
+impl_pullback_methods!(
+    pub(crate) CgXvaExtendedCheckpointedReport,
+    cva_gradients,
+    total_xva_gradients,
+    t0_mtm_gradients
+);
 
 /// Complete valuation, extended AAD gradients, optional IFT par-quote & par swaption vegas,
 /// and 8-lane SIMD tape diagnostics returned by
@@ -781,40 +803,12 @@ pub struct CgXvaExtendedSimdAadReport {
     pub par_swaption_vegas: Option<CgXvaParSwaptionVegaReport>,
     pub diagnostics: CgXvaSimdAadDiagnostics,
 }
-
-impl CgXvaExtendedSimdAadReport {
-    /// Pulls back base `cva`, `total_xva`, and `t0_mtm` gradients into par-quote sensitivities.
-    pub fn try_pullback_to_par_quotes(
-        &self,
-        market: &CgXvaMarketInputs<f64>,
-        pullback: CgXvaParPullback<'_>,
-    ) -> Result<CgXvaParQuoteSensitivities, CamAmcCubeError> {
-        crate::cg_xva_checkpoint::try_pullback_report_gradients_to_par_quotes(
-            &self.cva_gradients.base,
-            &self.total_xva_gradients.base,
-            &self.t0_mtm_gradients.base,
-            market,
-            pullback,
-        )
-    }
-
-    /// Converts model IR step-alpha (or 1-pillar legacy HW) sensitivities into par swaption vegas.
-    pub fn try_convert_ir_par_swaption_vegas(
-        &self,
-        market: &CgXvaMarketInputs<f64>,
-        extensions: &CgXvaMarketExtensions<f64>,
-        specs: &[CgXvaSwaptionVegaParCurrencySpec],
-    ) -> Result<CgXvaParSwaptionVegaReport, CamAmcCubeError> {
-        try_convert_ir_par_swaption_vegas_ext(
-            market,
-            extensions,
-            &self.cva_gradients,
-            &self.total_xva_gradients,
-            &self.t0_mtm_gradients,
-            specs,
-        )
-    }
-}
+impl_pullback_methods!(
+    pub(crate) CgXvaExtendedSimdAadReport,
+    cva_gradients,
+    total_xva_gradients,
+    t0_mtm_gradients
+);
 
 // ---------------------------------------------------------------------------
 // LgmSwaptionVegaParConverter Integration (Multi-Bucket & 1-Pillar HW Fallback)
@@ -1811,11 +1805,13 @@ impl<T: Real> TradeEvalPrecomp<T> {
                             let var = eng.forward_implied_variance(t, opt.expiry)?;
                             if var.val() > 0.0 {
                                 std_per_eval.push(Some(var.sqrt()));
-                            } else {
+                            } else if cam.fx[fx_idx].sigma(t).has_nonzero_derivative_lanes() {
                                 // Preserve exact right-hand FX vega at zero total variance.
                                 let dt = (opt.expiry - t).max(0.0);
                                 let std_zero = cam.fx[fx_idx].sigma(t) * T::from_f64(dt.sqrt());
                                 std_per_eval.push(Some(std_zero));
+                            } else {
+                                std_per_eval.push(Some(T::zero()));
                             }
                         }
                     }
@@ -1846,7 +1842,9 @@ impl<T: Real> TradeEvalPrecomp<T> {
                     TradePrecompEntry::MtmResetXccy { conv_per_eval }
                 }
                 CgXvaTradeSpec::Zciis(z) => {
-                    let g0 = T::one() / inf_curves[z.inf_idx].discount_factor(z.maturity);
+                    let g0 = inf_curves
+                        .get(z.inf_idx)
+                        .map_or_else(T::one, |c| T::one() / c.discount_factor(z.maturity));
                     let mut delta_v_per_eval = Vec::with_capacity(n_eval);
                     for &t in &eval_times {
                         if t >= z.maturity - time_tol(z.maturity) {
@@ -2026,138 +2024,41 @@ pub(crate) struct PrefixVolJacobiansExt {
 }
 
 impl PrefixVolJacobiansExt {
-    /// Materializes scalar `TapeVar<f64>` precomputed trade tables ONCE before `set_mark()`.
-    pub(crate) fn build_tv_precomp(
+    fn materialize_precomp<S: Copy>(
         &self,
         trades: &[CgXvaTradeSpec],
-        inf_curves_tv: &[ZeroCurve<TapeVar<f64>>],
-        cr_hazards_tv: &[CgXvaHazardCurveSpec<TapeVar<f64>>],
-        vol_deltas: &[TapeVar<f64>],
-    ) -> TradeEvalPrecomp<TapeVar<f64>> {
-        let mut entries = Vec::with_capacity(trades.len());
-        for (tr, jac) in trades.iter().zip(&self.trade_jacs) {
-            let entry = match (tr, jac) {
+        mut lin: impl FnMut(&LinearizedScalar) -> S,
+        mut inf_g0: impl FnMut(usize, f64) -> S,
+        mut cr_surv: impl FnMut(usize, f64) -> S,
+    ) -> TradeEvalPrecomp<S> {
+        let map_vec = |v: &[LinearizedScalar],
+                       f: &mut dyn FnMut(&LinearizedScalar) -> S|
+         -> Vec<S> { v.iter().map(f).collect() };
+        let map_mat = |mat: &[Vec<LinearizedScalar>],
+                       f: &mut dyn FnMut(&LinearizedScalar) -> S|
+         -> Vec<Vec<S>> {
+            mat.iter()
+                .map(|row| row.iter().map(&mut *f).collect())
+                .collect()
+        };
+        let entries = trades
+            .iter()
+            .zip(&self.trade_jacs)
+            .map(|(tr, jac)| match (tr, jac) {
                 (CgXvaTradeSpec::FxOption(_), TradeVolJacEntry::FxOption { std_per_eval }) => {
-                    let std_tv = std_per_eval
-                        .iter()
-                        .map(|opt_s| opt_s.as_ref().map(|ls| ls.to_tape_var(vol_deltas)))
-                        .collect();
                     TradePrecompEntry::FxOption {
-                        std_per_eval: std_tv,
-                    }
-                }
-                (
-                    CgXvaTradeSpec::MtmResetXccy(_),
-                    TradeVolJacEntry::MtmResetXccy { conv_per_eval },
-                ) => {
-                    let conv_tv = conv_per_eval
-                        .iter()
-                        .map(|row| row.iter().map(|ls| ls.to_tape_var(vol_deltas)).collect())
-                        .collect();
-                    TradePrecompEntry::MtmResetXccy {
-                        conv_per_eval: conv_tv,
-                    }
-                }
-                (
-                    CgXvaTradeSpec::Zciis(z),
-                    TradeVolJacEntry::Zciis {
-                        delta_v_per_eval,
-                        delta_v_mat,
-                    },
-                ) => {
-                    let g0 = TapeVar::one() / inf_curves_tv[z.inf_idx].discount_factor(z.maturity);
-                    TradePrecompEntry::Zciis {
-                        g0,
-                        delta_v_per_eval: delta_v_per_eval
+                        std_per_eval: std_per_eval
                             .iter()
-                            .map(|ls| ls.to_tape_var(vol_deltas))
+                            .map(|opt_s| opt_s.as_ref().map(&mut lin))
                             .collect(),
-                        delta_v_mat: delta_v_mat.to_tape_var(vol_deltas),
-                    }
-                }
-                (
-                    CgXvaTradeSpec::Cds(c),
-                    TradeVolJacEntry::Cds {
-                        dv_s_per_eval,
-                        dv_s_at_start,
-                        dv_t_mid_per_eval,
-                        dv_t_mid_at_mid,
-                        dv_t_pay_per_eval,
-                        dv_t_pay_at_pay,
-                    },
-                ) => {
-                    let haz = &cr_hazards_tv[c.cr_idx];
-                    let n_per = c.payment_times.len();
-                    let mut s0_start = Vec::with_capacity(n_per);
-                    let mut s0_pay = Vec::with_capacity(n_per);
-                    for j in 0..n_per {
-                        let s_j = if j == 0 {
-                            c.start_time
-                        } else {
-                            c.payment_times[j - 1]
-                        };
-                        s0_start.push(haz.survival_probability(s_j));
-                        s0_pay.push(haz.survival_probability(c.payment_times[j]));
-                    }
-                    let map_mat = |mat: &[Vec<LinearizedScalar>]| -> Vec<Vec<TapeVar<f64>>> {
-                        mat.iter()
-                            .map(|row| row.iter().map(|ls| ls.to_tape_var(vol_deltas)).collect())
-                            .collect()
-                    };
-                    let map_vec = |v: &[LinearizedScalar]| -> Vec<TapeVar<f64>> {
-                        v.iter().map(|ls| ls.to_tape_var(vol_deltas)).collect()
-                    };
-                    TradePrecompEntry::Cds {
-                        s0_start,
-                        s0_pay,
-                        dv_s_per_eval: map_mat(dv_s_per_eval),
-                        dv_s_at_start: map_vec(dv_s_at_start),
-                        dv_t_mid_per_eval: map_mat(dv_t_mid_per_eval),
-                        dv_t_mid_at_mid: map_vec(dv_t_mid_at_mid),
-                        dv_t_pay_per_eval: map_mat(dv_t_pay_per_eval),
-                        dv_t_pay_at_pay: map_vec(dv_t_pay_at_pay),
-                    }
-                }
-                _ => TradePrecompEntry::None,
-            };
-            entries.push(entry);
-        }
-        TradeEvalPrecomp { entries }
-    }
-
-    /// Materializes 8-lane SIMD `TapeVar8` precomputed trade tables ONCE before
-    /// [`ql_ad::SimdTapeScope::set_mark`].
-    pub(crate) fn build_simd_precomp(
-        &self,
-        trades: &[CgXvaTradeSpec],
-        inf_g0_fn: impl Fn(usize, f64) -> TapeVar8,
-        cr_surv_fn: impl Fn(usize, f64) -> TapeVar8,
-        vol_deltas: &[TapeVar8],
-    ) -> TradeEvalPrecomp<TapeVar8> {
-        let mut entries = Vec::with_capacity(trades.len());
-        for (tr, jac) in trades.iter().zip(&self.trade_jacs) {
-            let entry = match (tr, jac) {
-                (CgXvaTradeSpec::FxOption(_), TradeVolJacEntry::FxOption { std_per_eval }) => {
-                    let std_8 = std_per_eval
-                        .iter()
-                        .map(|opt_s| opt_s.as_ref().map(|ls| ls.to_tape_var8(vol_deltas)))
-                        .collect();
-                    TradePrecompEntry::FxOption {
-                        std_per_eval: std_8,
                     }
                 }
                 (
                     CgXvaTradeSpec::MtmResetXccy(_),
                     TradeVolJacEntry::MtmResetXccy { conv_per_eval },
-                ) => {
-                    let conv_8 = conv_per_eval
-                        .iter()
-                        .map(|row| row.iter().map(|ls| ls.to_tape_var8(vol_deltas)).collect())
-                        .collect();
-                    TradePrecompEntry::MtmResetXccy {
-                        conv_per_eval: conv_8,
-                    }
-                }
+                ) => TradePrecompEntry::MtmResetXccy {
+                    conv_per_eval: map_mat(conv_per_eval, &mut lin),
+                },
                 (
                     CgXvaTradeSpec::Zciis(z),
                     TradeVolJacEntry::Zciis {
@@ -2165,12 +2066,9 @@ impl PrefixVolJacobiansExt {
                         delta_v_mat,
                     },
                 ) => TradePrecompEntry::Zciis {
-                    g0: inf_g0_fn(z.inf_idx, z.maturity),
-                    delta_v_per_eval: delta_v_per_eval
-                        .iter()
-                        .map(|ls| ls.to_tape_var8(vol_deltas))
-                        .collect(),
-                    delta_v_mat: delta_v_mat.to_tape_var8(vol_deltas),
+                    g0: inf_g0(z.inf_idx, z.maturity),
+                    delta_v_per_eval: map_vec(delta_v_per_eval, &mut lin),
+                    delta_v_mat: lin(delta_v_mat),
                 },
                 (
                     CgXvaTradeSpec::Cds(c),
@@ -2184,179 +2082,117 @@ impl PrefixVolJacobiansExt {
                     },
                 ) => {
                     let n_per = c.payment_times.len();
-                    let mut s0_start = Vec::with_capacity(n_per);
-                    let mut s0_pay = Vec::with_capacity(n_per);
+                    let (mut s0_start, mut s0_pay) =
+                        (Vec::with_capacity(n_per), Vec::with_capacity(n_per));
                     for j in 0..n_per {
                         let s_j = if j == 0 {
                             c.start_time
                         } else {
                             c.payment_times[j - 1]
                         };
-                        s0_start.push(cr_surv_fn(c.cr_idx, s_j));
-                        s0_pay.push(cr_surv_fn(c.cr_idx, c.payment_times[j]));
+                        s0_start.push(cr_surv(c.cr_idx, s_j));
+                        s0_pay.push(cr_surv(c.cr_idx, c.payment_times[j]));
                     }
-                    let map_mat = |mat: &[Vec<LinearizedScalar>]| -> Vec<Vec<TapeVar8>> {
-                        mat.iter()
-                            .map(|row| row.iter().map(|ls| ls.to_tape_var8(vol_deltas)).collect())
-                            .collect()
-                    };
-                    let map_vec = |v: &[LinearizedScalar]| -> Vec<TapeVar8> {
-                        v.iter().map(|ls| ls.to_tape_var8(vol_deltas)).collect()
-                    };
                     TradePrecompEntry::Cds {
                         s0_start,
                         s0_pay,
-                        dv_s_per_eval: map_mat(dv_s_per_eval),
-                        dv_s_at_start: map_vec(dv_s_at_start),
-                        dv_t_mid_per_eval: map_mat(dv_t_mid_per_eval),
-                        dv_t_mid_at_mid: map_vec(dv_t_mid_at_mid),
-                        dv_t_pay_per_eval: map_mat(dv_t_pay_per_eval),
-                        dv_t_pay_at_pay: map_vec(dv_t_pay_at_pay),
+                        dv_s_per_eval: map_mat(dv_s_per_eval, &mut lin),
+                        dv_s_at_start: map_vec(dv_s_at_start, &mut lin),
+                        dv_t_mid_per_eval: map_mat(dv_t_mid_per_eval, &mut lin),
+                        dv_t_mid_at_mid: map_vec(dv_t_mid_at_mid, &mut lin),
+                        dv_t_pay_per_eval: map_mat(dv_t_pay_per_eval, &mut lin),
+                        dv_t_pay_at_pay: map_vec(dv_t_pay_at_pay, &mut lin),
                     }
                 }
                 _ => TradePrecompEntry::None,
-            };
-            entries.push(entry);
-        }
+            })
+            .collect();
         TradeEvalPrecomp { entries }
+    }
+
+    /// Materializes scalar `TapeVar<f64>` precomputed trade tables ONCE before `set_mark()`.
+    pub(crate) fn build_tv_precomp(
+        &self,
+        trades: &[CgXvaTradeSpec],
+        inf_curves_tv: &[ZeroCurve<TapeVar<f64>>],
+        cr_hazards_tv: &[CgXvaHazardCurveSpec<TapeVar<f64>>],
+        vol_deltas: &[TapeVar<f64>],
+    ) -> TradeEvalPrecomp<TapeVar<f64>> {
+        self.materialize_precomp(
+            trades,
+            |ls| ls.to_tape_var(vol_deltas),
+            |i, t| TapeVar::one() / inf_curves_tv[i].discount_factor(t),
+            |k, t| cr_hazards_tv[k].survival_probability(t),
+        )
+    }
+
+    /// Materializes 8-lane SIMD `TapeVar8` precomputed trade tables ONCE before
+    /// [`ql_ad::SimdTapeScope::set_mark`].
+    pub(crate) fn build_simd_precomp(
+        &self,
+        trades: &[CgXvaTradeSpec],
+        inf_g0_fn: impl Fn(usize, f64) -> TapeVar8,
+        cr_surv_fn: impl Fn(usize, f64) -> TapeVar8,
+        vol_deltas: &[TapeVar8],
+    ) -> TradeEvalPrecomp<TapeVar8> {
+        self.materialize_precomp(
+            trades,
+            |ls| ls.to_tape_var8(vol_deltas),
+            inf_g0_fn,
+            cr_surv_fn,
+        )
     }
 }
 
 pub(crate) fn init_trade_vol_jacs(
     cam_f64: &CrossAssetModel<f64>,
+    extensions: &CgXvaMarketExtensions<f64>,
     trades: &[CgXvaTradeSpec],
-    eval_times: &[f64],
+    exposure_times: &[f64],
 ) -> Result<Vec<TradeVolJacEntry>, CamAmcCubeError> {
-    let n_eval = eval_times.len();
-    let mut trade_jacs = Vec::with_capacity(trades.len());
-    for tr in trades {
-        let entry = match tr {
-            CgXvaTradeSpec::FxOption(opt) => {
-                let eng = AnalyticCcLgmFxOptionEngine::from_cam(cam_f64, opt.foreign_ccy_idx - 1)?;
-                let mut std_per_eval = Vec::with_capacity(n_eval);
-                for &t in eval_times {
-                    if t >= opt.expiry - time_tol(opt.expiry) {
-                        std_per_eval.push(None);
-                    } else {
-                        let v0 = eng.forward_implied_variance(t, opt.expiry)?;
-                        let s0 = if v0 > 0.0 { v0.sqrt() } else { 0.0 };
-                        std_per_eval.push(Some(LinearizedScalar::from_primal(s0)));
-                    }
-                }
-                TradeVolJacEntry::FxOption { std_per_eval }
-            }
-            CgXvaTradeSpec::MtmResetXccy(x) => {
-                let n_per = x.payment_times.len();
-                let mut conv_per_eval = Vec::with_capacity(n_eval);
-                for &t in eval_times {
-                    let mut row = Vec::with_capacity(n_per);
-                    for j in 0..n_per {
-                        let s_j = if j == 0 {
-                            x.start_time
-                        } else {
-                            x.payment_times[j - 1]
-                        };
-                        let val = compute_fx_reset_convexity_factor(
-                            cam_f64,
-                            x.foreign_ccy_idx,
-                            t,
-                            s_j,
-                            x.payment_times[j],
-                        );
-                        row.push(LinearizedScalar::from_primal(val));
-                    }
-                    conv_per_eval.push(row);
-                }
-                TradeVolJacEntry::MtmResetXccy { conv_per_eval }
-            }
-            CgXvaTradeSpec::Zciis(z) => {
-                let mut delta_v_per_eval = Vec::with_capacity(n_eval);
-                for &t in eval_times {
-                    let dv = if t >= z.maturity - time_tol(z.maturity) {
-                        0.0
-                    } else {
-                        compute_inf_delta_v(cam_f64, z.inf_idx, t, z.maturity)
-                    };
-                    delta_v_per_eval.push(LinearizedScalar::from_primal(dv));
-                }
-                let dv_mat = compute_inf_delta_v(cam_f64, z.inf_idx, z.maturity, z.maturity);
-                TradeVolJacEntry::Zciis {
-                    delta_v_per_eval,
-                    delta_v_mat: LinearizedScalar::from_primal(dv_mat),
-                }
-            }
-            CgXvaTradeSpec::Cds(c) => {
-                let n_per = c.payment_times.len();
-                let mut dv_s_at_start = Vec::with_capacity(n_per);
-                let mut dv_t_mid_at_mid = Vec::with_capacity(n_per);
-                let mut dv_t_pay_at_pay = Vec::with_capacity(n_per);
-                for j in 0..n_per {
-                    let s_j = if j == 0 {
-                        c.start_time
-                    } else {
-                        c.payment_times[j - 1]
-                    };
-                    let t_j = c.payment_times[j];
-                    let m_j = 0.5 * (s_j + t_j);
-                    dv_s_at_start.push(LinearizedScalar::from_primal(compute_cr_delta_v(
-                        cam_f64, c.cr_idx, s_j, s_j, m_j,
-                    )));
-                    dv_t_mid_at_mid.push(LinearizedScalar::from_primal(compute_cr_delta_v(
-                        cam_f64, c.cr_idx, m_j, t_j, m_j,
-                    )));
-                    dv_t_pay_at_pay.push(LinearizedScalar::from_primal(compute_cr_delta_v(
-                        cam_f64, c.cr_idx, t_j, t_j, t_j,
-                    )));
-                }
-                let mut dv_s_per_eval = Vec::with_capacity(n_eval);
-                let mut dv_t_mid_per_eval = Vec::with_capacity(n_eval);
-                let mut dv_t_pay_per_eval = Vec::with_capacity(n_eval);
-                for &t in eval_times {
-                    let mut r_s = Vec::with_capacity(n_per);
-                    let mut r_tm = Vec::with_capacity(n_per);
-                    let mut r_tp = Vec::with_capacity(n_per);
-                    for j in 0..n_per {
-                        let s_j = if j == 0 {
-                            c.start_time
-                        } else {
-                            c.payment_times[j - 1]
-                        };
-                        let t_j = c.payment_times[j];
-                        let m_j = 0.5 * (s_j + t_j);
-                        r_s.push(LinearizedScalar::from_primal(if t < s_j - time_tol(s_j) {
-                            compute_cr_delta_v(cam_f64, c.cr_idx, t, s_j, m_j)
-                        } else {
-                            dv_s_at_start[j].primal
-                        }));
-                        r_tm.push(LinearizedScalar::from_primal(if t < m_j - time_tol(m_j) {
-                            compute_cr_delta_v(cam_f64, c.cr_idx, t, t_j, m_j)
-                        } else {
-                            0.0
-                        }));
-                        r_tp.push(LinearizedScalar::from_primal(if t < t_j - time_tol(t_j) {
-                            compute_cr_delta_v(cam_f64, c.cr_idx, t, t_j, t_j)
-                        } else {
-                            0.0
-                        }));
-                    }
-                    dv_s_per_eval.push(r_s);
-                    dv_t_mid_per_eval.push(r_tm);
-                    dv_t_pay_per_eval.push(r_tp);
-                }
-                TradeVolJacEntry::Cds {
-                    dv_s_per_eval,
-                    dv_s_at_start,
-                    dv_t_mid_per_eval,
-                    dv_t_mid_at_mid,
-                    dv_t_pay_per_eval,
-                    dv_t_pay_at_pay,
-                }
-            }
-            _ => TradeVolJacEntry::None,
-        };
-        trade_jacs.push(entry);
-    }
-    Ok(trade_jacs)
+    let pre = TradeEvalPrecomp::<f64>::build(cam_f64, &[], extensions, trades, exposure_times)?;
+    let lv = |v: Vec<f64>| v.into_iter().map(LinearizedScalar::from_primal).collect();
+    let lm = |m: Vec<Vec<f64>>| m.into_iter().map(lv).collect();
+    Ok(pre
+        .entries
+        .into_iter()
+        .map(|entry| match entry {
+            TradePrecompEntry::None => TradeVolJacEntry::None,
+            TradePrecompEntry::FxOption { std_per_eval } => TradeVolJacEntry::FxOption {
+                std_per_eval: std_per_eval
+                    .into_iter()
+                    .map(|o| o.map(LinearizedScalar::from_primal))
+                    .collect(),
+            },
+            TradePrecompEntry::MtmResetXccy { conv_per_eval } => TradeVolJacEntry::MtmResetXccy {
+                conv_per_eval: lm(conv_per_eval),
+            },
+            TradePrecompEntry::Zciis {
+                delta_v_per_eval,
+                delta_v_mat,
+                ..
+            } => TradeVolJacEntry::Zciis {
+                delta_v_per_eval: lv(delta_v_per_eval),
+                delta_v_mat: LinearizedScalar::from_primal(delta_v_mat),
+            },
+            TradePrecompEntry::Cds {
+                dv_s_per_eval,
+                dv_s_at_start,
+                dv_t_mid_per_eval,
+                dv_t_mid_at_mid,
+                dv_t_pay_per_eval,
+                dv_t_pay_at_pay,
+                ..
+            } => TradeVolJacEntry::Cds {
+                dv_s_per_eval: lm(dv_s_per_eval),
+                dv_s_at_start: lv(dv_s_at_start),
+                dv_t_mid_per_eval: lm(dv_t_mid_per_eval),
+                dv_t_mid_at_mid: lv(dv_t_mid_at_mid),
+                dv_t_pay_per_eval: lm(dv_t_pay_per_eval),
+                dv_t_pay_at_pay: lv(dv_t_pay_at_pay),
+            },
+        })
+        .collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2648,7 +2484,7 @@ pub(crate) fn compute_prefix_vol_corr_jacobians_ext(
         Vec::new()
     };
 
-    let mut trade_jacs = init_trade_vol_jacs(cam_f64, trades, &eval_times)?;
+    let mut trade_jacs = init_trade_vol_jacs(cam_f64, extensions, trades, exposure_times)?;
     let has_vol_trades = trades.iter().any(|t| {
         matches!(
             t,

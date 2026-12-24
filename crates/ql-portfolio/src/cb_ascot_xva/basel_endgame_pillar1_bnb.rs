@@ -96,53 +96,6 @@ impl PreparedBaselEndgamePillar1Bnb {
 
 const LEAF_BLOCK_SIZE: usize = 8;
 
-fn validate_candidate_fields(c: &BaselEndgameSpec<f64>) -> Result<(), BaselEndgameBnbError> {
-    let all = [
-        c.rwa_standard,
-        c.rwa_model,
-        c.tier1_capital,
-        c.total_exposure,
-        c.hqla_level1,
-        c.hqla_level2a,
-        c.hqla_level2b,
-        c.outflows,
-        c.inflows,
-        c.asf,
-        c.rsf,
-        c.derivative_liability,
-        c.derivative_asset,
-        c.collateral_vm,
-        c.pfe,
-        c.floor,
-        c.leverage_min,
-    ];
-    if all.iter().any(|x| !x.is_finite()) {
-        return Err(BaselEndgameBnbError::InvalidInput("invalid candidate"));
-    }
-    let non_neg = [
-        c.rwa_standard,
-        c.rwa_model,
-        c.tier1_capital,
-        c.total_exposure,
-        c.hqla_level1,
-        c.hqla_level2a,
-        c.hqla_level2b,
-        c.outflows,
-        c.inflows,
-        c.asf,
-        c.rsf,
-        c.derivative_liability,
-        c.derivative_asset,
-        c.pfe,
-        c.floor,
-        c.leverage_min,
-    ];
-    if non_neg.iter().any(|&x| x < 0.0) {
-        return Err(BaselEndgameBnbError::InvalidInput("invalid candidate"));
-    }
-    Ok(())
-}
-
 /// Outward-rounded interval enclosure `[lo, hi]` for `capital_requirement(c)` over `slice`,
 /// exploiting exact monotonicity of `0.08 * max(rwa_model, rwa_standard * clamp(floor,0,1)) +
 /// max(leverage_min * (total_exposure + pfe + max(deriv_liab - deriv_asset, 0)) - tier1, 0)`.
@@ -158,9 +111,12 @@ fn block_capital_interval(
     let (mut da_lo, mut da_hi) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut lmin_lo, mut lmin_hi) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut t1_lo, mut t1_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut cap_hi = 0.0_f64;
 
     for c in slice {
-        validate_candidate_fields(c)?;
+        let eval = try_evaluate_basel_endgame(c)
+            .map_err(|_| BaselEndgameBnbError::InvalidInput("invalid candidate"))?;
+        cap_hi = cap_hi.max(eval.capital_requirement.val());
         std_lo = std_lo.min(c.rwa_standard);
         std_hi = std_hi.max(c.rwa_standard);
         mod_lo = mod_lo.min(c.rwa_model);
@@ -189,15 +145,27 @@ fn block_capital_interval(
     let def_lo = (lmin_lo * tot_exp_lo - t1_hi).max(0.0);
     let def_hi = (lmin_hi * tot_exp_hi - t1_lo).max(0.0);
     let raw_lo = rwa_lo * 0.08 + def_lo;
-    let raw_hi = rwa_hi * 0.08 + def_hi;
+    let box_hi = rwa_hi * 0.08 + def_hi;
+    // Cap at the exact block maximum when cross-candidate outer-box products overflow
+    // while every candidate's individual `capital_requirement` is finite.
+    let raw_hi = if box_hi.is_finite() { box_hi } else { cap_hi };
     if !raw_lo.is_finite() || !raw_hi.is_finite() {
         return Err(BaselEndgameBnbError::InvalidInput("invalid candidate"));
     }
     // Outward-round by 32 ULPs so certified lower/upper bounds are mathematically sound.
     let lo = (raw_lo * (1.0 - 32.0 * f64::EPSILON)).max(0.0);
-    let hi = raw_hi * (1.0 + 32.0 * f64::EPSILON);
-    EndgameInterval::new(lo, hi.max(lo))
-        .ok_or(BaselEndgameBnbError::InvalidInput("invalid candidate"))
+    let hi_scaled = raw_hi * (1.0 + 32.0 * f64::EPSILON);
+    let hi_cap_scaled = cap_hi * (1.0 + 32.0 * f64::EPSILON);
+    let hi = if hi_scaled.is_finite() {
+        hi_scaled
+    } else if hi_cap_scaled.is_finite() {
+        hi_cap_scaled
+    } else {
+        f64::MAX
+    }
+    .max(cap_hi)
+    .max(lo);
+    EndgameInterval::new(lo, hi).ok_or(BaselEndgameBnbError::InvalidInput("invalid candidate"))
 }
 
 fn build_interval_tree(

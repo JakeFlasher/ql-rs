@@ -2720,3 +2720,76 @@ fn test6_adversarial_regressions_bermudan_kkt_rank_extra_times_mta_zero_zciis_fx
     assert_eq!(SimdTapeScope::with_active(|t| t.len()), len0);
     drop(guard);
 }
+
+#[test]
+fn cash_settled_bermudan_mpor0_closely_spaced_exposure_times_simd_aad_vs_fd() {
+    // [LOW-5] CashSettled BermudanSwaption under mpor_steps == 0 cashflow-gap CSA with
+    // closely spaced exposure_times (t_m - prev_t_cf < 16 * tol and t_m - 16 * tol < t_ex <= prev_t_cf):
+    // `fold_bermudan_cotangents_f64` must share clamped `date_window_lo(t_m, prev_t_cf)` so
+    // Pass-2 SIMD AAD matches central FD without double-counting `cf_date_*`.
+    let market = usd_eur_market();
+    let ext = CgXvaMarketExtensions::default();
+    let cfg = CgXvaConfig::default().with_paths(256).with_seed(2026);
+    let berm = CgXvaTradeSpec::BermudanSwaption(
+        CamBermudanSwaption::new(
+            0,
+            10_000_000.0,
+            0.028, // strongly ITM payer so cash-settled exercise at t_ex = 1.0 fires
+            vec![1.0, 2.0],
+            vec![1.5, 2.0, 2.5, 3.0],
+            vec![0.5; 4],
+            true,
+            BermudanSettlement::CashSettled,
+        )
+        .with_regression(CamAmcBasisKind::Monomial, 2, 1e-8),
+    );
+    let trades = vec![berm];
+    // At t = 1.0, time_tol(1.0) = 2e-12, so 16 * tol = 3.2e-11.
+    // Choose prev_t_cf = 1.0 and t_m = 1.0 + 1.0e-11 (> tol, < 16 * tol) so
+    // unclamped (t_m - 16*tol) = 1.0 - 2.2e-11 < t_ex = 1.0 <= prev_t_cf!
+    let exposure_times = vec![0.5, 1.0, 1.0 + 1.0e-11, 2.0, 3.0];
+    let opt = CgXvaEnhancedOptions::default().with_csa(
+        CgXvaCsaSpec::zero_threshold(0)
+            .with_mpor_cashflow_gap(true)
+            .with_csa_spread(0.002),
+    );
+
+    let rep = try_compute_cg_xva_enhanced_simd_aad_greeks(
+        &cfg,
+        &market,
+        &ext,
+        &opt,
+        &trades,
+        &exposure_times,
+        None,
+    )
+    .unwrap();
+
+    // Verify SIMD AAD CVA & total_xva USD zero-rate deltas match central FD across all pillars!
+    let h = 1e-6;
+    for k in 0..market.zero_curves[0].zero_rates.len() {
+        let (mut mp, mut mm) = (market.clone(), market.clone());
+        mp.zero_curves[0].zero_rates[k] += h;
+        mm.zero_curves[0].zero_rates[k] -= h;
+        let vp =
+            try_evaluate_cg_xva_enhanced(&cfg, &mp, &ext, &opt, &trades, &exposure_times).unwrap();
+        let vm =
+            try_evaluate_cg_xva_enhanced(&cfg, &mm, &ext, &opt, &trades, &exposure_times).unwrap();
+        let fd_cva = (vp.cva - vm.cva) / (2.0 * h);
+        let fd_tot = (vp.total_xva - vm.total_xva) / (2.0 * h);
+        assert_close(
+            rep.cva_gradients.ext.base.d_zero_rates[0][k],
+            fd_cva,
+            5e-5,
+            1e-4,
+            &format!("LOW-5 CashSettled Bermudan mpor=0 CVA d_zero_rates[0][{k}]"),
+        );
+        assert_close(
+            rep.total_xva_gradients.ext.base.d_zero_rates[0][k],
+            fd_tot,
+            5e-5,
+            1e-4,
+            &format!("LOW-5 CashSettled Bermudan mpor=0 total_xva d_zero_rates[0][{k}]"),
+        );
+    }
+}

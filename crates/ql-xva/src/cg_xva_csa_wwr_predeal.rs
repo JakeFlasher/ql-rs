@@ -7,15 +7,14 @@
 use crate::cam_amc_cube::{BermudanSettlement, CamAmcCubeError, nearest_time_index};
 use crate::cg_xva_checkpoint::{
     BermudanFoldedOmegas, CgXvaParPullback, CgXvaParQuoteSensitivities, PropagatorVolJacobians,
-    fold_bermudan_cotangents_f64, lookup_state_at_time,
-    try_pullback_report_gradients_to_par_quotes, validate_pullback,
+    date_window_lo, fold_bermudan_cotangents_f64, validate_pullback,
 };
 use crate::cg_xva_extensions::{
     CgXvaExtendedGradientBundle, CgXvaMarketExtensions, CgXvaParSwaptionVegaReport,
     CgXvaSwaptionVegaParCurrencySpec, LinearizedScalar, TradeEvalPrecomp, TradeVolJacEntry,
     VolParamLayout, build_curves_and_cam_ext, build_curves_and_cam_ext_with_flat_vols_and_corr,
-    collect_cam_knots, compute_prefix_vol_corr_jacobians_ext, integrate_gl16_piecewise,
-    lift_ext_dual, lift_market_dual, max_ir_rate_scale, try_convert_ir_par_swaption_vegas_ext,
+    collect_cam_knots, compute_prefix_vol_corr_jacobians_ext, impl_pullback_methods,
+    integrate_gl16_piecewise, lift_ext_dual, lift_market_dual, max_ir_rate_scale,
 };
 use crate::cg_xva_sensi::{
     CgSimulationGrid, CgXvaConfig, CgXvaEngine, CgXvaFrozenBermudanPolicy, CgXvaMarketInputs,
@@ -27,14 +26,12 @@ use crate::cg_xva_sensi::{
     safe_pos_sqrt, time_in_interval, time_tol, validate_cg_inputs_ext,
 };
 use crate::cg_xva_simd_aad::{
-    CG_XVA_SIMD_LANES, CgXvaSimdAadDiagnostics, ChunkSweepCtx, SimdChunkScratch, SimdPass2Prefix,
-    collect_berm_exercise_seeds_simd, eval_berm_physical_simd_step,
-    extract_extended_gradient_bundle_from_simd, propagate_chunk_metric,
+    CgXvaSimdAadDiagnostics, SimdPass2CoreConfig, SimdPass2MetricWeights, run_pass2_simd_core,
 };
 use crate::cube::path_buffer;
 use ql_ad::{
-    BoxEqualityQpSpec, CONST_IDX, Dual, F64x8, KktQpIftError, Real, SimdAdjointAccumulator,
-    SimdTapeScope, TapeScope, TapeVar8, try_solve_box_equality_qp_ift,
+    BoxEqualityQpSpec, Dual, KktQpIftError, Real, SimdTapeScope, TapeScope,
+    try_solve_box_equality_qp_ift,
 };
 use ql_curves::{YieldTermStructure, ZeroCurve};
 use ql_models::CrossAssetModel;
@@ -510,69 +507,19 @@ pub struct CgXvaIncrementalSimdAadReport {
     pub base_trade_count: usize,
 }
 
-macro_rules! impl_pullback_methods {
-    ($ty:ident, $cva:ident, $tot:ident, $t0:ident) => {
-        impl $ty {
-            pub fn try_pullback_to_par_quotes(
-                &self,
-                m: &CgXvaMarketInputs<f64>,
-                pb: CgXvaParPullback<'_>,
-            ) -> Result<CgXvaParQuoteSensitivities, CamAmcCubeError> {
-                try_pullback_report_gradients_to_par_quotes(
-                    &self.$cva.ext.base,
-                    &self.$tot.ext.base,
-                    &self.$t0.ext.base,
-                    m,
-                    pb,
-                )
-            }
-            pub fn try_convert_ir_par_swaption_vegas(
-                &self,
-                m: &CgXvaMarketInputs<f64>,
-                ext: &CgXvaMarketExtensions<f64>,
-                specs: &[CgXvaSwaptionVegaParCurrencySpec],
-            ) -> Result<CgXvaParSwaptionVegaReport, CamAmcCubeError> {
-                try_convert_ir_par_swaption_vegas_ext(
-                    m,
-                    ext,
-                    &self.$cva.ext,
-                    &self.$tot.ext,
-                    &self.$t0.ext,
-                    specs,
-                )
-            }
-            pub fn attach_pullbacks(
-                &mut self,
-                m: &CgXvaMarketInputs<f64>,
-                ext: &CgXvaMarketExtensions<f64>,
-                pb: Option<CgXvaParPullback<'_>>,
-            ) -> Result<(), CamAmcCubeError> {
-                if let Some(p) = pb {
-                    self.par_quote_sensitivities = Some(self.try_pullback_to_par_quotes(m, p)?);
-                }
-                if !ext.swaption_vega_par_specs.is_empty() {
-                    self.par_swaption_vegas = Some(self.try_convert_ir_par_swaption_vegas(
-                        m,
-                        ext,
-                        &ext.swaption_vega_par_specs,
-                    )?);
-                }
-                Ok(())
-            }
-        }
-    };
-}
 impl_pullback_methods!(
-    CgXvaEnhancedSimdAadReport,
+    pub CgXvaEnhancedSimdAadReport,
     cva_gradients,
     total_xva_gradients,
-    t0_mtm_gradients
+    t0_mtm_gradients,
+    ext
 );
 impl_pullback_methods!(
-    CgXvaIncrementalSimdAadReport,
+    pub CgXvaIncrementalSimdAadReport,
     delta_cva_gradients,
     delta_total_xva_gradients,
-    delta_t0_mtm_gradients
+    delta_t0_mtm_gradients,
+    ext
 );
 
 impl CgXvaEngine {
@@ -897,12 +844,6 @@ fn build_addon_schedule<T: Real>(
         }
     }
     (per_tr, agg, dfx)
-}
-
-#[inline]
-fn date_window_lo(t_m: f64, prev_t: f64) -> Option<f64> {
-    let tol = time_tol(t_m);
-    (t_m > prev_t && t_m > 32.0 * tol).then_some((t_m - 16.0 * tol).max(prev_t))
 }
 
 struct ExposurePathState<T: Real> {
@@ -2357,293 +2298,91 @@ fn run_pass2_simd(
     deal_tot: &MetricCotangents,
     omegas: &BermudanFoldedOmegas,
 ) -> Result<Pass2Result, CamAmcCubeError> {
-    let guard = SimdTapeScope::guard();
-    let res = SimdTapeScope::rollback_on_err(|| {
-        let (grid, times, cam, wwr, need_cfd) = (
-            &env.pr.grid,
-            env.times,
-            &env.pr.cam,
-            env.opt.wwr,
-            env.opt.need_cf_date(),
-        );
-        let (n_chunks, n_sim, nt, dim, z0_idx) = (
-            env.np.div_ceil(CG_XVA_SIMD_LANES),
-            grid.times.len(),
-            times.len(),
-            cam.state_dim(),
-            cam.ir_state_idx(0),
-        );
-        let pfx = SimdPass2Prefix::build(
-            env.mkt,
-            env.ext,
-            cam,
-            &env.pr.curves,
-            env.layout,
-            grid,
+    let out = run_pass2_simd_core(
+        &SimdPass2CoreConfig {
+            market: env.mkt,
+            extensions: env.ext,
+            cam: &env.pr.cam,
+            curves: &env.pr.curves,
+            layout: env.layout,
+            grid: &env.pr.grid,
             trades,
-            berm,
-            times,
-            &env.prefix.corr_primals,
-            &env.prefix.prop,
-            tjacs,
-        )?;
-        let pricing = pfx.pricing(cam);
-        let vc_8 = map_v(&env.prefix.v_dom_c, |l| l.to_tape_var8(&pfx.p_deltas));
-        let vb_8 = map_v(&env.prefix.v_dom_b, |l| l.to_tape_var8(&pfx.p_deltas));
-        let cr_h =
-            |o: Option<usize>| o.map_or_else(Vec::new, |k| map_v(times, |&t| cam.cr[k].h(t)));
-        let (hc_c, hc_b) = (cr_h(wwr.cpty_cr_idx), cr_h(wwr.own_cr_idx));
-
-        SimdTapeScope::set_mark();
-        let prefix_ops = SimdTapeScope::with_active(|t| t.mark());
-        let mut peak_ops = prefix_ops;
-        let [mut acc_c, mut acc_t, mut acc_0] = [0; 3].map(|_| SimdAdjointAccumulator::new());
-        SimdTapeScope::with_active(|t| {
-            acc_c.reset_for_mark(t);
-            acc_t.reset_for_mark(t);
-            acc_0.reset_for_mark(t);
-        });
-        let mut scratch = SimdChunkScratch::new(n_sim, dim, grid.max_rank);
-        let [mut vc, mut cfc] = [0; 2].map(|_| vec![TapeVar8::zero(); nt]);
-        let mut n0c = vec![TapeVar8::one(); nt];
-        let mut cfdc = vec![TapeVar8::zero(); if need_cfd { nt } else { 0 }];
-        let mut scc = vec![TapeVar8::one(); if wwr.cpty_cr_idx.is_some() { nt } else { 0 }];
-        let mut sbc = vec![TapeVar8::one(); if wwr.own_cr_idx.is_some() { nt } else { 0 }];
-        let [mut sc_b, mut st_b, mut s0_b] = [0; 3].map(|_| Vec::new());
-
-        for b in 0..n_chunks {
-            let bp = b * CG_XVA_SIMD_LANES;
-            let vl = (env.np - bp).min(CG_XVA_SIMD_LANES);
-            let mut sarr = [0.0; 8];
-            sarr[..vl].fill(1.0);
-            scratch.advance(&pfx, grid, z0_idx, bp, vl);
-            let (st_c, nm_c) = (&scratch.states, &scratch.nums);
-            let st_at = |i, ts| lookup_state_at_time(&grid.times, st_c, dim, i, ts);
-            let mut prev_t = 0.0_f64;
-            for (m, (&t_m, &sk)) in times.iter().zip(&grid.exp_to_sim).enumerate() {
-                let (dt, n0_m, st) = (t_m - prev_t, nm_c[sk], &st_c[sk * dim..(sk + 1) * dim]);
-                n0c[m] = n0_m;
-                if let Some(k) = wwr.cpty_cr_idx {
-                    let (zi, yi) = cam.cr_state_indices(k);
-                    scc[m] = pfx.sc_8[m] * (st[zi] * (-hc_c[m]) + st[yi] - vc_8[m]).exp();
-                }
-                if let Some(k) = wwr.own_cr_idx {
-                    let (zi, yi) = cam.cr_state_indices(k);
-                    sbc[m] = pfx.sb_8[m] * (st[zi] * (-hc_b[m]) + st[yi] - vb_8[m]).exp();
-                }
-                let t_dlo = need_cfd.then(|| date_window_lo(t_m, prev_t)).flatten();
-                let (mut v, mut cf, mut cfd) =
-                    (TapeVar8::zero(), TapeVar8::zero(), TapeVar8::zero());
-                for (ti, tr) in trades.iter().enumerate() {
-                    v += pricing.eval_trade(ti, tr, m + 1, t_m, st, st_at);
-                    let cf_at = |lo| {
-                        pricing.eval_trade_cashflows_in_interval(
-                            ti,
-                            tr,
-                            lo,
-                            t_m,
-                            &grid.times,
-                            st_c,
-                            nm_c,
-                            n0_m,
-                        )
-                    };
-                    if dt > 0.0 {
-                        cf += cf_at(prev_t);
-                    }
-                    if let Some(tl) = t_dlo {
-                        cfd += cf_at(tl);
-                    }
-                }
-                eval_berm_physical_simd_step(
-                    &pricing,
-                    berm,
-                    &grid.times,
-                    st_c,
-                    nm_c,
-                    sk,
-                    bp,
-                    vl,
-                    prev_t,
-                    t_m,
-                    t_dlo,
-                    n0_m,
-                    &mut v,
-                    &mut cf,
-                    need_cfd.then_some(&mut cfd),
-                );
-                (vc[m], cfc[m]) = (v, cf);
-                if need_cfd {
-                    cfdc[m] = cfd;
-                }
-                prev_t = t_m;
-            }
-            collect_berm_exercise_seeds_simd(
-                &pricing,
-                berm,
-                &omegas.cva,
-                &omegas.tot,
-                &omegas.t0,
-                env.np,
-                bp,
-                vl,
-                st_c,
-                nm_c,
-                &mut sc_b,
-                &mut st_b,
-                &mut s0_b,
-            );
-            let chunk_base_len = SimdTapeScope::with_active(|t| t.len());
-            peak_ops = peak_ops.max(chunk_base_len);
-            let ctx = ChunkSweepCtx {
-                chunk_base_len,
-                mark: prefix_ops,
-                base_path: bp,
-                valid_lanes: vl,
-                n_paths: env.np,
-                active_seed: F64x8::from_array(sarr),
-            };
-            let xc = [
-                (&cfdc[..], &deal_cva.cf_date_cot[..]),
-                (&scc[..], &cot_cva.d_sc_path[..]),
-                (&sbc[..], &cot_cva.d_sb_path[..]),
-            ];
-            let xt = [
-                (&cfdc[..], &deal_tot.cf_date_cot[..]),
-                (&scc[..], &cot_tot.d_sc_path[..]),
-                (&sbc[..], &cot_tot.d_sb_path[..]),
-            ];
-            let mut prop = |acc, ab, cf, ex, g, bm| {
-                propagate_chunk_metric(
-                    acc,
-                    &ctx,
-                    &mut peak_ops,
-                    &vc,
-                    &cfc,
-                    &n0c,
-                    st_c,
-                    &grid.exp_to_sim,
-                    dim,
-                    ab,
-                    cf,
-                    ex,
-                    g,
-                    bm,
-                )
-            };
-            prop(
-                &mut acc_c,
-                Some((&deal_cva.alpha_v, &cot_cva.beta_n0)),
-                Some(&deal_cva.cf_cot),
-                &xc,
-                None,
-                &sc_b,
-            )?;
-            prop(
-                &mut acc_t,
-                Some((&deal_tot.alpha_v, &cot_tot.beta_n0)),
-                Some(&deal_tot.cf_cot),
-                &xt,
-                (!cot_tot.gamma_state.is_empty()).then_some(&cot_tot.gamma_state[..]),
-                &st_b,
-            )?;
-            if !s0_b.is_empty() {
-                prop(&mut acc_0, None, None, &[], None, &s0_b)?;
-            }
-            SimdTapeScope::rewind_to_mark();
-        }
-
-        SimdTapeScope::with_active(|tape| -> Result<(), CamAmcCubeError> {
-            let sd = |acc: &mut SimdAdjointAccumulator,
-                      v: TapeVar8,
-                      w: f64|
-             -> Result<(), CamAmcCubeError> {
-                if w != 0.0 && v.idx != CONST_IDX {
-                    acc.try_propagate_to_mark_with_seed(
-                        tape,
-                        v,
-                        F64x8::from_array([w, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-                    )
-                    .map_err(|e| cfg_err(e.to_string()))?;
-                }
-                Ok(())
-            };
-            for m in 0..nt {
-                sd(&mut acc_c, pfx.sc_8[m], cot_cva.d_sc0[m])?;
-                sd(&mut acc_c, pfx.sb_8[m], cot_cva.d_sb0[m])?;
-                sd(&mut acc_t, pfx.df0_8[m], cot_tot.d_df0[m])?;
-                sd(&mut acc_t, pfx.sc_8[m], cot_tot.d_sc0[m])?;
-                sd(&mut acc_t, pfx.sb_8[m], cot_tot.d_sb0[m])?;
-            }
-            for (v, w) in [
-                (pfx.t0_8, deal_tot.alpha_t0),
-                (pfx.handles.funding_borrow_spread, cot_tot.d_borrow),
-                (pfx.handles.funding_lend_spread, cot_tot.d_lend),
-                (pfx.handles.im_funding_spread, cot_tot.d_im),
-            ] {
-                sd(&mut acc_t, v, w)?;
-            }
-            for (f, &w) in cot_tot.d_fx_addon.iter().enumerate() {
-                sd(&mut acc_t, pfx.handles.fx_spots[f], w)?;
-            }
-            sd(&mut acc_c, pfx.t0_8, deal_cva.alpha_t0)?;
-            sd(&mut acc_0, pfx.t0_8, 1.0)?;
-            acc_c.propagate_mark_to_start(tape);
-            acc_t.propagate_mark_to_start(tape);
-            acc_0.propagate_mark_to_start(tape);
-            Ok(())
-        })?;
-
-        if !cot_cva.csa.all_finite() || !cot_tot.csa.all_finite() || !cot_tot.kva.all_finite() {
-            return Err(nf_err("non-finite CSA/KVA gradient"));
-        }
-        let ex = |res: &ql_ad::SimdAdjointResult,
-                  csa,
-                  kva|
-         -> Result<CgXvaEnhancedGradientBundle, CamAmcCubeError> {
-            let mut dc = Vec::new();
-            if !env.prefix.corr_pairs.is_empty() {
-                dc = vec![vec![0.0; env.prefix.corr_dim]; env.prefix.corr_dim];
-                for (&(i, j), &var) in env.prefix.corr_pairs.iter().zip(&pfx.extra_vars) {
-                    let g = res.reduce_lanes_to_f64(var.idx);
-                    if !g.is_finite() {
-                        return Err(nf_err("non-finite corr adjoint"));
-                    }
-                    (dc[i][j], dc[j][i]) = (g, g);
-                }
-            }
-            Ok(CgXvaEnhancedGradientBundle {
-                ext: extract_extended_gradient_bundle_from_simd(res, &pfx.handles)?,
-                d_correlation: dc,
-                csa,
-                kva,
-            })
-        };
-        let (rc, rt, r0) = (
-            acc_c.into_result(),
-            acc_t.into_result(),
-            acc_0.into_result(),
-        );
-        Ok((
-            ex(&rc, cot_cva.csa, cot_cva.kva)?,
-            ex(&rt, cot_tot.csa, cot_tot.kva)?,
-            ex(
-                &r0,
-                CgXvaCsaGradients::default(),
-                CgXvaKvaGradients::default(),
-            )?,
-            CgXvaSimdAadDiagnostics {
-                simd_lanes: CG_XVA_SIMD_LANES,
-                n_simd_chunks: n_chunks,
-                prefix_tape_ops: prefix_ops,
-                peak_tape_ops: peak_ops,
-            },
-        ))
-    });
-    if let Some(mut tape) = guard.stop() {
-        tape.clear();
+            berm_policies: berm,
+            exposure_times: env.times,
+            n_paths: env.np,
+            prop_jacs: &env.prefix.prop,
+            trade_jacs: tjacs,
+            omega_cva: &omegas.cva,
+            omega_tot: &omegas.tot,
+            omega_t0: &omegas.t0,
+            corr_dim: env.prefix.corr_dim,
+            corr_pairs: &env.prefix.corr_pairs,
+            corr_primals: &env.prefix.corr_primals,
+            cpty_cr_idx: env.opt.wwr.cpty_cr_idx,
+            own_cr_idx: env.opt.wwr.own_cr_idx,
+            v_dom_c: &env.prefix.v_dom_c,
+            v_dom_b: &env.prefix.v_dom_b,
+            need_cf_date: env.opt.need_cf_date(),
+        },
+        &SimdPass2MetricWeights {
+            alpha_v: &deal_cva.alpha_v,
+            beta_n0: &cot_cva.beta_n0,
+            cf_cot: Some(&deal_cva.cf_cot),
+            cf_date_cot: &deal_cva.cf_date_cot,
+            d_sc_path: &cot_cva.d_sc_path,
+            d_sb_path: &cot_cva.d_sb_path,
+            gamma_state: &[],
+            d_df0: &[],
+            d_sc0: &cot_cva.d_sc0,
+            d_sb0: &cot_cva.d_sb0,
+            alpha_t0: deal_cva.alpha_t0,
+            d_borrow: 0.0,
+            d_lend: 0.0,
+            d_im: 0.0,
+            d_fx_addon: &[],
+        },
+        &SimdPass2MetricWeights {
+            alpha_v: &deal_tot.alpha_v,
+            beta_n0: &cot_tot.beta_n0,
+            cf_cot: Some(&deal_tot.cf_cot),
+            cf_date_cot: &deal_tot.cf_date_cot,
+            d_sc_path: &cot_tot.d_sc_path,
+            d_sb_path: &cot_tot.d_sb_path,
+            gamma_state: &cot_tot.gamma_state,
+            d_df0: &cot_tot.d_df0,
+            d_sc0: &cot_tot.d_sc0,
+            d_sb0: &cot_tot.d_sb0,
+            alpha_t0: deal_tot.alpha_t0,
+            d_borrow: cot_tot.d_borrow,
+            d_lend: cot_tot.d_lend,
+            d_im: cot_tot.d_im,
+            d_fx_addon: &cot_tot.d_fx_addon,
+        },
+    )?;
+    if !cot_cva.csa.all_finite() || !cot_tot.csa.all_finite() || !cot_tot.kva.all_finite() {
+        return Err(nf_err("non-finite CSA/KVA gradient"));
     }
-    res
+    Ok((
+        CgXvaEnhancedGradientBundle {
+            ext: out.cva,
+            d_correlation: out.d_corr_cva,
+            csa: cot_cva.csa,
+            kva: cot_cva.kva,
+        },
+        CgXvaEnhancedGradientBundle {
+            ext: out.tot,
+            d_correlation: out.d_corr_tot,
+            csa: cot_tot.csa,
+            kva: cot_tot.kva,
+        },
+        CgXvaEnhancedGradientBundle {
+            ext: out.t0,
+            d_correlation: out.d_corr_t0,
+            csa: CgXvaCsaGradients::default(),
+            kva: CgXvaKvaGradients::default(),
+        },
+        out.diagnostics,
+    ))
 }
 
 type FullPassBundle = (

@@ -2116,3 +2116,163 @@ fn adversarial_regressions_calendar_theta_ki_positivity_cliquet_gh_lcp_and_mc_ad
         .is_err()
     );
 }
+
+#[test]
+fn qe_mc_small_and_zero_vol_of_vol_martingale_and_dual_parity_and_boundary_guards() {
+    use ql_ad::Dual;
+    use ql_pde::{
+        ProportionalDividend, SvjAdiConfig, SvjBarrierKind, SvjBarrierSpec, SvjExerciseStyle,
+        SvjMcConfig, SvjPideEngine, SvjPideError, SvjPideParams, SvjQeJumpMcOracle,
+        SvjRebateTiming,
+    };
+
+    let mc = SvjQeJumpMcOracle::new(SvjMcConfig {
+        n_paths: 4096,
+        steps_per_year: 24,
+        seed: 0x2026_519A,
+        antithetic: true,
+    })
+    .unwrap();
+    let expiry = 1.0_f64;
+    let strike_fwd = 1e-6_f64;
+    let strike_otm = 110.0_f64;
+    let exact_disc_fwd = 100.0 * (-0.01 * expiry).exp() - strike_fwd * (-0.03 * expiry).exp();
+
+    let eval_f64 = |sigma_v: f64, rho: f64, strike: f64| {
+        let p = SvjPideParams::bates(
+            100.0, 0.09, 2.0, 0.04, sigma_v, rho, 0.03, 0.01, 0.0, 0.0, 0.0,
+        );
+        mc.price_european(&p, strike, expiry, true).unwrap()
+    };
+
+    let base_otm = eval_f64(0.0, -0.7, strike_otm);
+    for &sv in &[0.0, 1e-11, 1e-8, 1e-6] {
+        let fwd_est = eval_f64(sv, -0.7, strike_fwd);
+        assert!(
+            fwd_est.price.is_finite()
+                && (fwd_est.price - exact_disc_fwd).abs() < 4.0 * fwd_est.std_error + 0.05,
+            "QE MC forward bias at sigma_v={sv:e}: got {}, exact={exact_disc_fwd}, se={}",
+            fwd_est.price,
+            fwd_est.std_error
+        );
+        let otm_est = eval_f64(sv, -0.7, strike_otm);
+        assert!(
+            otm_est.price.is_finite() && (otm_est.price - base_otm.price).abs() < 1e-4,
+            "QE MC OTM call jump at sigma_v={sv:e}: got {}, base={}",
+            otm_est.price,
+            base_otm.price
+        );
+    }
+
+    // Smooth Dual tangents across sigma_v = 0 when v0 != theta and rho = -0.7.
+    let p_dual = SvjPideParams::bates(
+        Dual::<2>::from_value(100.0),
+        Dual::<2>::from_value(0.09),
+        Dual::<2>::from_value(2.0),
+        Dual::<2>::from_value(0.04),
+        Dual::<2>::variable(0.0, 0),
+        Dual::<2>::variable(-0.7, 1),
+        Dual::<2>::from_value(0.03),
+        Dual::<2>::from_value(0.01),
+        Dual::<2>::from_value(0.0),
+        Dual::<2>::from_value(0.0),
+        Dual::<2>::from_value(0.0),
+    );
+    let dual_est = mc
+        .price_european(
+            &p_dual,
+            Dual::<2>::from_value(strike_otm),
+            Dual::<2>::from_value(expiry),
+            true,
+        )
+        .unwrap();
+    assert!(
+        (dual_est.price.val() - base_otm.price).abs() < 1e-12,
+        "Dual primal mismatch at sigma_v=0: dual={}, f64={}",
+        dual_est.price.val(),
+        base_otm.price
+    );
+    let eps_sv = 1e-5;
+    let fd_sv = (eval_f64(eps_sv, -0.7, strike_otm).price - base_otm.price) / eps_sv;
+    assert!(
+        dual_est.price.d[0].is_finite()
+            && dual_est.price.d[0].abs() > 0.1
+            && (dual_est.price.d[0] - fd_sv).abs() < 5e-3,
+        "QE MC dP/d(sigma_v) at sigma_v=0 mismatch: ad={}, fd={fd_sv}",
+        dual_est.price.d[0]
+    );
+    let eps_rho = 1e-5;
+    let fd_rho = (eval_f64(0.0, -0.7 + eps_rho, strike_otm).price
+        - eval_f64(0.0, -0.7 - eps_rho, strike_otm).price)
+        / (2.0 * eps_rho);
+    assert!(
+        dual_est.price.d[1].is_finite() && (dual_est.price.d[1] - fd_rho).abs() < 5e-3,
+        "QE MC dP/d(rho) at sigma_v=0 mismatch: ad={}, fd={fd_rho}",
+        dual_est.price.d[1]
+    );
+
+    // LOW-5: Dividend schedule boundary & spacing validation.
+    let eng = SvjPideEngine::new(SvjAdiConfig {
+        nx: 31,
+        nv: 9,
+        nt: 8,
+        ..SvjAdiConfig::default()
+    })
+    .unwrap();
+    let p_div = SvjPideParams::bates(100.0, 0.04, 1.5, 0.04, 0.25, -0.5, 0.03, 0.0, 0.0, 0.0, 0.0);
+    for bad_divs in [
+        vec![ProportionalDividend {
+            time: 1e-12,
+            ratio: 0.05,
+        }],
+        vec![ProportionalDividend {
+            time: 1.0 - 1e-12,
+            ratio: 0.05,
+        }],
+        vec![
+            ProportionalDividend {
+                time: 0.5,
+                ratio: 0.03,
+            },
+            ProportionalDividend {
+                time: 0.5 + 5e-12,
+                ratio: 0.03,
+            },
+        ],
+    ] {
+        let err = eng
+            .price_vanilla(
+                &p_div,
+                100.0,
+                1.0,
+                true,
+                SvjExerciseStyle::European,
+                &bad_divs,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, SvjPideError::InvalidParameters(_)),
+            "expected InvalidParameters for near-endpoint/near-duplicate dividend {bad_divs:?}, got {err:?}"
+        );
+    }
+
+    // LOW-5: Early-exit MC payoff finiteness guard on breached barrier with overflow discount.
+    let p_ovf = SvjPideParams::bates(
+        80.0, 0.04, 1.5, 0.04, 0.25, -0.5, -1000.0, 0.0, 0.0, 0.0, 0.0,
+    );
+    let bar_ovf = SvjBarrierSpec::single(
+        SvjBarrierKind::DownOut,
+        100.0,
+        1.0,
+        true,
+        85.0,
+        10.0,
+        SvjRebateTiming::RebateAtExpiry,
+    )
+    .unwrap();
+    let err_ovf = mc.price_barrier(&p_ovf, &bar_ovf).unwrap_err();
+    assert!(
+        matches!(err_ovf, SvjPideError::NonFiniteResult(_)),
+        "expected NonFiniteResult on breached barrier rebate overflow, got {err_ovf:?}"
+    );
+}

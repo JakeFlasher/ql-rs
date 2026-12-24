@@ -126,6 +126,15 @@ where
     run_comparison_ordered(id, description, cfg, tol, false, baseline, sota)
 }
 
+pub(crate) fn light_config(scale: usize) -> BenchConfig {
+    let (warmup_iters, samples) = configured_counts(1, scale.clamp(1, 5));
+    BenchConfig {
+        warmup_iters,
+        samples,
+        iters_per_sample: scale.max(1),
+    }
+}
+
 pub(crate) fn run_single_sample_pair<B, S>(
     id: &'static str,
     description: &'static str,
@@ -138,20 +147,7 @@ where
     B: FnMut() -> f64,
     S: FnMut() -> f64,
 {
-    let default_samples = scale.clamp(1, 5);
-    let (warmup_iters, samples) = configured_counts(1, default_samples);
-    run_comparison(
-        id,
-        description,
-        BenchConfig {
-            warmup_iters,
-            samples,
-            iters_per_sample: scale.max(1),
-        },
-        tol,
-        baseline,
-        sota,
-    )
+    run_comparison(id, description, light_config(scale), tol, baseline, sota)
 }
 
 pub(crate) fn batched_config(scale: usize) -> BenchConfig {

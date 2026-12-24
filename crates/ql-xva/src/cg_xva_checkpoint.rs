@@ -8,7 +8,7 @@ use crate::cg_xva_extensions::{
     CgXvaSwaptionVegaParCurrencySpec, TradeEvalPrecomp, VolParamLayout, build_curves_and_cam_ext,
     build_curves_and_cam_ext_with_flat_vols, build_tv_extensions, compute_prefix_vol_jacobians_ext,
     extract_extended_gradient_bundle_from_adjoints, register_extended_tape_inputs,
-    try_convert_ir_par_swaption_vegas_ext, try_convert_legacy_ir_par_swaption_vegas,
+    try_convert_legacy_ir_par_swaption_vegas,
 };
 use crate::cg_xva_sensi::{
     CgSimulationGrid, CgXvaConfig, CgXvaGradientBundle, CgXvaMarketInputs, CgXvaTradeSpec,
@@ -602,6 +602,13 @@ pub(crate) struct BermudanFoldedOmegas {
     pub(crate) t0: Vec<Vec<f64>>,
 }
 
+/// Lower bound of the instantaneous date-cashflow window `(lo, t_m]` clamped to `prev_t`.
+#[inline]
+pub(crate) fn date_window_lo(t_m: f64, prev_t: f64) -> Option<f64> {
+    let tol = time_tol(t_m);
+    (t_m > prev_t && t_m > 32.0 * tol).then_some((t_m - 16.0 * tol).max(prev_t))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fold_bermudan_cotangents_f64(
     berm_policies: &[FittedBermudanPolicy],
@@ -646,8 +653,7 @@ pub(crate) fn fold_bermudan_cotangents_f64(
         if matches!(pol.settlement, BermudanSettlement::CashSettled) {
             let mut prev_t_cf = 0.0_f64;
             for (m, &t_m) in exposure_times.iter().enumerate() {
-                let tol = time_tol(t_m);
-                let t_dlo = (t_m > 32.0 * tol).then_some(t_m - 16.0 * tol);
+                let t_dlo = date_window_lo(t_m, prev_t_cf);
                 for p in 0..n_paths {
                     let Some(j_star) = pol.tau_star[p] else {
                         continue;
@@ -800,6 +806,50 @@ pub(crate) fn run_cg_xva_pass1_ext(
         );
     }
 
+    let eval_non_berm_step = |m: usize,
+                              prev_t_loop: f64,
+                              t_m: f64,
+                              n0_m: f64,
+                              st: &[f64],
+                              s_slice: &[f64],
+                              s_stride: usize,
+                              n_slice: &[f64],
+                              n_stride: usize|
+     -> (f64, f64) {
+        let dt = t_m - prev_t_loop;
+        let state_at = |f_idx, ts| lookup_state_at_time(sim_grid, s_slice, s_stride, f_idx, ts);
+        let (mut v, mut cf) = (0.0, 0.0);
+        for (ti, tr) in trades.iter().enumerate() {
+            v += eval_trade_at_ext(
+                &cam_f64,
+                &curves_f64,
+                tr,
+                &precomp_f64.entries[ti],
+                m + 1,
+                t_m,
+                st,
+                state_at,
+            );
+            if dt > 0.0 {
+                cf += eval_trade_cashflows_in_interval_ext(
+                    &cam_f64,
+                    &curves_f64,
+                    tr,
+                    &precomp_f64.entries[ti],
+                    prev_t_loop,
+                    t_m,
+                    sim_grid,
+                    s_slice,
+                    s_stride,
+                    n_slice,
+                    n_stride,
+                    n0_m,
+                );
+            }
+        }
+        (v, cf)
+    };
+
     let mut berm_policies = Vec::new();
     if has_bermudan {
         let (states_f64, numeraires_f64) = grid.simulate(&cam_f64, &curves_f64, &x0_f64)?;
@@ -828,50 +878,24 @@ pub(crate) fn run_cg_xva_pass1_ext(
         for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(exp_to_sim).enumerate() {
             let dt = t_m - prev_t_loop;
             for p in 0..n_paths {
+                let idx = m * n_paths + p;
                 let n0_m = numeraires_f64[sim_k * n_paths + p];
-                n0_all[m * n_paths + p] = n0_m;
                 let st = &states_f64[(sim_k * n_paths + p) * state_dim..][..state_dim];
+                n0_all[idx] = n0_m;
                 if is_cond_dim {
-                    let dst_off = (m * n_paths + p) * state_dim;
-                    exp_states[dst_off..dst_off + state_dim].copy_from_slice(st);
+                    exp_states[idx * state_dim..(idx + 1) * state_dim].copy_from_slice(st);
                 }
-                let state_at = |idx, ts| {
-                    lookup_state_at_time(
-                        sim_grid,
-                        &states_f64[p * state_dim..],
-                        n_paths * state_dim,
-                        idx,
-                        ts,
-                    )
-                };
-                for (ti, tr) in trades.iter().enumerate() {
-                    v_all[m * n_paths + p] += eval_trade_at_ext(
-                        &cam_f64,
-                        &curves_f64,
-                        tr,
-                        &precomp_f64.entries[ti],
-                        m + 1,
-                        t_m,
-                        st,
-                        state_at,
-                    );
-                    if dt > 0.0 {
-                        cf_all[m * n_paths + p] += eval_trade_cashflows_in_interval_ext(
-                            &cam_f64,
-                            &curves_f64,
-                            tr,
-                            &precomp_f64.entries[ti],
-                            prev_t_loop,
-                            t_m,
-                            sim_grid,
-                            &states_f64[p * state_dim..],
-                            n_paths * state_dim,
-                            &numeraires_f64[p..],
-                            n_paths,
-                            n0_m,
-                        );
-                    }
-                }
+                let (v, mut cf) = eval_non_berm_step(
+                    m,
+                    prev_t_loop,
+                    t_m,
+                    n0_m,
+                    st,
+                    &states_f64[p * state_dim..],
+                    n_paths * state_dim,
+                    &numeraires_f64[p..],
+                    n_paths,
+                );
                 if dt > 0.0 {
                     for pol in &berm_policies {
                         if let Some(j_star) =
@@ -880,31 +904,31 @@ pub(crate) fn run_cg_xva_pass1_ext(
                             let t_ex = pol.ex_times[j_star];
                             match pol.settlement {
                                 BermudanSettlement::Physical => {
-                                    cf_all[m * n_paths + p] +=
-                                        eval_vanilla_swap_cashflows_in_interval(
-                                            &cam_f64,
-                                            &curves_f64,
-                                            &pol.ex_swaps[j_star],
-                                            prev_t_loop.max(t_ex),
-                                            t_m,
-                                            sim_grid,
-                                            &states_f64[p * state_dim..],
-                                            n_paths * state_dim,
-                                            &numeraires_f64[p..],
-                                            n_paths,
-                                            n0_m,
-                                        );
+                                    cf += eval_vanilla_swap_cashflows_in_interval(
+                                        &cam_f64,
+                                        &curves_f64,
+                                        &pol.ex_swaps[j_star],
+                                        prev_t_loop.max(t_ex),
+                                        t_m,
+                                        sim_grid,
+                                        &states_f64[p * state_dim..],
+                                        n_paths * state_dim,
+                                        &numeraires_f64[p..],
+                                        n_paths,
+                                        n0_m,
+                                    );
                                 }
                                 BermudanSettlement::CashSettled => {
                                     if time_in_interval(t_ex, prev_t_loop, t_m) {
-                                        cf_all[m * n_paths + p] +=
-                                            pol.intrinsic_def_f64[j_star * n_paths + p] * n0_m;
+                                        cf += pol.intrinsic_def_f64[j_star * n_paths + p] * n0_m;
                                     }
                                 }
                             }
                         }
                     }
                 }
+                v_all[idx] += v;
+                cf_all[idx] += cf;
             }
             prev_t_loop = t_m;
         }
@@ -931,49 +955,25 @@ pub(crate) fn run_cg_xva_pass1_ext(
                     std::mem::swap(&mut curr, &mut next);
                 }
             }
-            let state_at = |idx, ts| lookup_state_at_time(sim_grid, &states_p, state_dim, idx, ts);
             let mut prev_t_loop = 0.0_f64;
             for (m, (&t_m, &sim_k)) in exposure_times.iter().zip(exp_to_sim).enumerate() {
-                let dt = t_m - prev_t_loop;
-                let n0_m = num_p[sim_k];
-                n0_all[m * n_paths + p] = n0_m;
+                let idx = m * n_paths + p;
                 let st = &states_p[sim_k * state_dim..(sim_k + 1) * state_dim];
+                n0_all[idx] = num_p[sim_k];
                 if is_cond_dim {
-                    let dst_off = (m * n_paths + p) * state_dim;
-                    exp_states[dst_off..dst_off + state_dim].copy_from_slice(st);
+                    exp_states[idx * state_dim..(idx + 1) * state_dim].copy_from_slice(st);
                 }
-                let mut v = 0.0;
-                let mut cf = 0.0;
-                for (ti, tr) in trades.iter().enumerate() {
-                    v += eval_trade_at_ext(
-                        &cam_f64,
-                        &curves_f64,
-                        tr,
-                        &precomp_f64.entries[ti],
-                        m + 1,
-                        t_m,
-                        st,
-                        state_at,
-                    );
-                    if dt > 0.0 {
-                        cf += eval_trade_cashflows_in_interval_ext(
-                            &cam_f64,
-                            &curves_f64,
-                            tr,
-                            &precomp_f64.entries[ti],
-                            prev_t_loop,
-                            t_m,
-                            sim_grid,
-                            &states_p,
-                            state_dim,
-                            &num_p,
-                            1,
-                            n0_m,
-                        );
-                    }
-                }
-                v_all[m * n_paths + p] = v;
-                cf_all[m * n_paths + p] = cf;
+                (v_all[idx], cf_all[idx]) = eval_non_berm_step(
+                    m,
+                    prev_t_loop,
+                    t_m,
+                    num_p[sim_k],
+                    st,
+                    &states_p,
+                    state_dim,
+                    &num_p,
+                    1,
+                );
                 prev_t_loop = t_m;
             }
         }
@@ -1681,19 +1681,7 @@ pub fn try_compute_cg_xva_checkpointed_aad_greeks_with_extensions(
             prefix_tape_nodes,
             peak_tape_nodes,
         };
-        if let Some(pb) = pullback {
-            report.par_quote_sensitivities = Some(report.try_pullback_to_par_quotes(market, pb)?);
-        }
-        if !extensions.swaption_vega_par_specs.is_empty() {
-            report.par_swaption_vegas = Some(try_convert_ir_par_swaption_vegas_ext(
-                market,
-                extensions,
-                &report.cva_gradients,
-                &report.total_xva_gradients,
-                &report.t0_mtm_gradients,
-                &extensions.swaption_vega_par_specs,
-            )?);
-        }
+        report.attach_pullbacks(market, extensions, pullback)?;
         Ok(report)
     })
 }

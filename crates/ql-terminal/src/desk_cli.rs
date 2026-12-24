@@ -87,7 +87,7 @@ pub fn parse_scenario_cli_arg(raw: &str) -> Result<ScenarioKind, String> {
         }
         "stagflation" | "stagflation-plus-150bp" => Ok(ScenarioKind::StagflationPlus150Bp),
         other => Err(format!(
-            "unknown --scenario value `{other}` (expected one of: normal, vol-spike, curve-inversion, credit-blowout, stagflation)"
+            "unknown --scenario value `{other}` (expected one of: normal, rates-plus-50bp, vol-spike, curve-inversion, credit-blowout, stagflation)"
         )),
     }
 }
@@ -227,58 +227,69 @@ pub fn cli_frtb_context(
     }
 }
 
+fn cli_frtb_sbm_spec(scale: f64, second_bucket: FrtbSbmBucketV17) -> FrtbSbmSpecV17 {
+    FrtbSbmSpecV17 {
+        profile: FrtbSbmRegulatoryProfileV17::BaselMar21,
+        buckets: vec![
+            FrtbSbmBucketV17 {
+                risk_class: FrtbSbmRiskClassV17::Girr,
+                bucket_id: 1,
+                delta_sensitivities: vec![3.0 * scale, -1.2 * scale],
+                delta_risk_weights: vec![0.017, 0.017],
+                vega_sensitivities: vec![0.9 * scale, 0.6 * scale],
+                vega_risk_weights: vec![0.25, 0.25],
+                curvature_up_pnl: vec![-0.08 * scale, 0.03 * scale],
+                curvature_down_pnl: vec![0.05 * scale, -0.04 * scale],
+                curvature_shock_weights: vec![0.017, 0.017],
+                intra_bucket_corr: vec![1.0, 0.40, 0.40, 1.0],
+            },
+            second_bucket,
+        ],
+        inter_bucket_corr: vec![],
+        exotic_residual_notionals: vec![6.0],
+        other_residual_notionals: vec![15.0],
+    }
+}
+
+fn cli_frtb_qccp_axes() -> QccpClearingFrtbAxesV17 {
+    QccpClearingFrtbAxesV17 {
+        routes: vec![
+            QccpClearingFrtbRouteV17::Bilateral,
+            QccpClearingFrtbRouteV17::Qccp,
+        ],
+        books: vec![
+            QccpClearingFrtbBookV17::Trading,
+            QccpClearingFrtbBookV17::Banking,
+        ],
+        compression_lots: vec![0, 1],
+        quote_hedges: vec![vec![0.0, 0.0], vec![0.10, 0.15]],
+        client_account_routes: vec![None, Some(1)],
+        default_fund_routes: vec![0, 1],
+    }
+}
+
 fn render_frtb_qccp_desk(scenario: ScenarioKind, plain: bool) -> Result<String, String> {
     let market = scenario_workstation_market(scenario);
     let scale = scenario_sensitivity_scale(scenario);
     let spec = QccpClearingFrtbBnbSpecV17::<2> {
         context: cli_frtb_context(&market, scenario, "CNY", FRTB_SBM_QCCP_VERSION_V17),
-        sbm: FrtbSbmSpecV17 {
-            profile: FrtbSbmRegulatoryProfileV17::BaselMar21,
-            buckets: vec![
-                FrtbSbmBucketV17 {
-                    risk_class: FrtbSbmRiskClassV17::Girr,
-                    bucket_id: 1,
-                    delta_sensitivities: vec![3.0 * scale, -1.2 * scale],
-                    delta_risk_weights: vec![0.017, 0.017],
-                    vega_sensitivities: vec![0.9 * scale, 0.6 * scale],
-                    vega_risk_weights: vec![0.25, 0.25],
-                    curvature_up_pnl: vec![-0.08 * scale, 0.03 * scale],
-                    curvature_down_pnl: vec![0.05 * scale, -0.04 * scale],
-                    curvature_shock_weights: vec![0.017, 0.017],
-                    intra_bucket_corr: vec![1.0, 0.40, 0.40, 1.0],
-                },
-                FrtbSbmBucketV17 {
-                    risk_class: FrtbSbmRiskClassV17::Equity,
-                    bucket_id: 1,
-                    delta_sensitivities: vec![1.8 * scale, -0.5 * scale],
-                    delta_risk_weights: vec![0.30, 0.35],
-                    vega_sensitivities: vec![0.8 * scale, 0.4 * scale],
-                    vega_risk_weights: vec![0.40, 0.40],
-                    curvature_up_pnl: vec![-0.65 * scale, 0.15 * scale],
-                    curvature_down_pnl: vec![0.45 * scale, -0.25 * scale],
-                    curvature_shock_weights: vec![0.30, 0.35],
-                    intra_bucket_corr: vec![1.0, 0.25, 0.25, 1.0],
-                },
-            ],
-            inter_bucket_corr: vec![],
-            exotic_residual_notionals: vec![6.0],
-            other_residual_notionals: vec![15.0],
-        },
+        sbm: cli_frtb_sbm_spec(
+            scale,
+            FrtbSbmBucketV17 {
+                risk_class: FrtbSbmRiskClassV17::Equity,
+                bucket_id: 1,
+                delta_sensitivities: vec![1.8 * scale, -0.5 * scale],
+                delta_risk_weights: vec![0.30, 0.35],
+                vega_sensitivities: vec![0.8 * scale, 0.4 * scale],
+                vega_risk_weights: vec![0.40, 0.40],
+                curvature_up_pnl: vec![-0.65 * scale, 0.15 * scale],
+                curvature_down_pnl: vec![0.45 * scale, -0.25 * scale],
+                curvature_shock_weights: vec![0.30, 0.35],
+                intra_bucket_corr: vec![1.0, 0.25, 0.25, 1.0],
+            },
+        ),
         qccp: cli_qccp_spec(scale),
-        axes: QccpClearingFrtbAxesV17 {
-            routes: vec![
-                QccpClearingFrtbRouteV17::Bilateral,
-                QccpClearingFrtbRouteV17::Qccp,
-            ],
-            books: vec![
-                QccpClearingFrtbBookV17::Trading,
-                QccpClearingFrtbBookV17::Banking,
-            ],
-            compression_lots: vec![0, 1],
-            quote_hedges: vec![vec![0.0, 0.0], vec![0.10, 0.15]],
-            client_account_routes: vec![None, Some(1)],
-            default_fund_routes: vec![0, 1],
-        },
+        axes: cli_frtb_qccp_axes(),
         capital_cap: None,
     };
     let prepared = prepare_qccp_clearing_frtb_bnb_v17(&spec).map_err(|e| format!("{e:?}"))?;
@@ -304,40 +315,24 @@ fn render_frtb_drc_desk(scenario: ScenarioKind, plain: bool) -> Result<String, S
     const PARAM_VERSION: &str = "basel-mar22-drc-cre54";
     let market = scenario_workstation_market(scenario);
     let scale = scenario_sensitivity_scale(scenario);
+    let base_axes = cli_frtb_qccp_axes();
     let spec = FrtbDrcClearingBnbSpec::<2> {
         context: cli_frtb_context(&market, scenario, "CNY", PARAM_VERSION),
-        sbm: FrtbSbmSpec {
-            profile: FrtbSbmRegulatoryProfile::BaselMar21,
-            buckets: vec![
-                FrtbSbmBucket {
-                    risk_class: FrtbSbmRiskClass::Girr,
-                    bucket_id: 1,
-                    delta_sensitivities: vec![3.0 * scale, -1.2 * scale],
-                    delta_risk_weights: vec![0.017, 0.017],
-                    vega_sensitivities: vec![0.9 * scale, 0.6 * scale],
-                    vega_risk_weights: vec![0.25, 0.25],
-                    curvature_up_pnl: vec![-0.08 * scale, 0.03 * scale],
-                    curvature_down_pnl: vec![0.05 * scale, -0.04 * scale],
-                    curvature_shock_weights: vec![0.017, 0.017],
-                    intra_bucket_corr: vec![1.0, 0.40, 0.40, 1.0],
-                },
-                FrtbSbmBucket {
-                    risk_class: FrtbSbmRiskClass::CsrNonSec,
-                    bucket_id: 3,
-                    delta_sensitivities: vec![90.0 * scale, -30.0 * scale],
-                    delta_risk_weights: vec![0.030, 0.035],
-                    vega_sensitivities: vec![12.0 * scale, 6.0 * scale],
-                    vega_risk_weights: vec![0.30, 0.35],
-                    curvature_up_pnl: vec![-0.65 * scale, 0.15 * scale],
-                    curvature_down_pnl: vec![0.45 * scale, -0.25 * scale],
-                    curvature_shock_weights: vec![0.30, 0.35],
-                    intra_bucket_corr: vec![1.0, 0.25, 0.25, 1.0],
-                },
-            ],
-            inter_bucket_corr: vec![],
-            exotic_residual_notionals: vec![6.0],
-            other_residual_notionals: vec![15.0],
-        },
+        sbm: cli_frtb_sbm_spec(
+            scale,
+            FrtbSbmBucket {
+                risk_class: FrtbSbmRiskClass::CsrNonSec,
+                bucket_id: 3,
+                delta_sensitivities: vec![90.0 * scale, -30.0 * scale],
+                delta_risk_weights: vec![0.030, 0.035],
+                vega_sensitivities: vec![12.0 * scale, 6.0 * scale],
+                vega_risk_weights: vec![0.30, 0.35],
+                curvature_up_pnl: vec![-0.65 * scale, 0.15 * scale],
+                curvature_down_pnl: vec![0.45 * scale, -0.25 * scale],
+                curvature_shock_weights: vec![0.30, 0.35],
+                intra_bucket_corr: vec![1.0, 0.25, 0.25, 1.0],
+            },
+        ),
         drc: FrtbDrcSpec {
             profile: FrtbDrcRegulatoryProfile::BaselMar22,
             positions: vec![
@@ -394,16 +389,13 @@ fn render_frtb_drc_desk(scenario: ScenarioKind, plain: bool) -> Result<String, S
         ],
         qccp: cli_qccp_spec(scale),
         axes: FrtbDrcClearingAxes {
-            routes: vec![
-                QccpClearingFrtbRoute::Bilateral,
-                QccpClearingFrtbRoute::Qccp,
-            ],
-            books: vec![QccpClearingFrtbBook::Trading, QccpClearingFrtbBook::Banking],
-            compression_lots: vec![0, 1],
+            routes: base_axes.routes,
+            books: base_axes.books,
+            compression_lots: base_axes.compression_lots,
             drc_hedge_overlays: vec![0, 1],
-            quote_hedges: vec![vec![0.0, 0.0], vec![0.10, 0.15]],
-            client_account_routes: vec![None, Some(1)],
-            default_fund_routes: vec![0, 1],
+            quote_hedges: base_axes.quote_hedges,
+            client_account_routes: base_axes.client_account_routes,
+            default_fund_routes: base_axes.default_fund_routes,
         },
         capital_cap: None,
     };

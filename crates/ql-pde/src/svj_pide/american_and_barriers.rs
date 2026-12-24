@@ -1331,6 +1331,7 @@ fn validate_and_sort_dividends<T: Real>(
     dividends: &[ProportionalDividend<T>],
     expiry: f64,
 ) -> Result<Vec<ProportionalDividend<T>>, SvjPideError> {
+    let min_gap = 1e-11 * expiry.max(1.0);
     let mut out = Vec::with_capacity(dividends.len());
     for &d in dividends {
         if !d.time.is_finite() || !d.ratio.all_lanes_finite() {
@@ -1338,9 +1339,9 @@ fn validate_and_sort_dividends<T: Real>(
                 "non-finite discrete proportional dividend",
             ));
         }
-        if d.time <= 0.0 || d.time >= expiry {
+        if d.time <= min_gap || expiry - d.time <= min_gap {
             return Err(SvjPideError::InvalidParameters(
-                "discrete dividend time must lie strictly in (0, expiry)",
+                "discrete dividend time must lie strictly in (0, expiry) away from schedule endpoints",
             ));
         }
         if d.ratio.val() < 0.0 || d.ratio.val() >= 1.0 {
@@ -1352,9 +1353,9 @@ fn validate_and_sort_dividends<T: Real>(
     }
     out.sort_by(|a, b| a.time.total_cmp(&b.time));
     for w in out.windows(2) {
-        if (w[1].time - w[0].time).abs() <= 1e-12 * expiry.max(1.0) {
+        if w[1].time - w[0].time <= min_gap {
             return Err(SvjPideError::InvalidParameters(
-                "duplicate discrete proportional dividend times",
+                "duplicate or indistinguishable discrete proportional dividend times",
             ));
         }
     }

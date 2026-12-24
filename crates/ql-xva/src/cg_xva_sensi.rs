@@ -1658,6 +1658,110 @@ fn eval_conditional_regression_dim_generic<T: Real>(
     Ok((m, d))
 }
 
+fn standardized_feature_moments<T: Real>(
+    n_paths: usize,
+    n_feat: usize,
+    get: impl Fn(usize, usize) -> T,
+) -> (Vec<T>, Vec<T>, Vec<bool>) {
+    let inv_p = T::from_f64(1.0 / n_paths as f64);
+    let mut means = vec![T::zero(); n_feat];
+    for p in 0..n_paths {
+        for (j, slot) in means.iter_mut().enumerate() {
+            *slot += get(p, j);
+        }
+    }
+    for m in &mut means {
+        *m *= inv_p;
+    }
+    let mut vars = vec![T::zero(); n_feat];
+    for p in 0..n_paths {
+        for j in 0..n_feat {
+            let d = get(p, j) - means[j];
+            vars[j] += d * d;
+        }
+    }
+    let mut active = vec![false; n_feat];
+    let mut stds = vec![T::one(); n_feat];
+    for j in 0..n_feat {
+        let v = vars[j] * inv_p;
+        if v.val() > 1e-24 {
+            active[j] = true;
+            stds[j] = v.sqrt();
+        }
+    }
+    (means, stds, active)
+}
+
+fn cholesky_with_ridge_ladder<T: Real>(
+    gram: &[T],
+    nb: usize,
+    ridge_lambda: f64,
+    err_msg: &str,
+) -> Result<Vec<T>, CamAmcCubeError> {
+    let base_ridge = ridge_lambda.max(1e-12);
+    let mut rg = vec![T::zero(); nb * nb];
+    [1.0, 1e2, 1e4, 1e6]
+        .into_iter()
+        .find_map(|r_scale| {
+            rg.copy_from_slice(gram);
+            for i in 1..nb {
+                rg[i * nb + i] += T::from_f64(base_ridge * r_scale);
+            }
+            dense_cholesky_factor(&rg, nb, 1e-18).ok()
+        })
+        .ok_or_else(|| CamAmcCubeError::SingularRegression(err_msg.into()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_trade_disc_im<T: Real>(
+    trade_dv: Option<&[Vec<T>]>,
+    e_vec: &[T],
+    psi: &[T],
+    lower: &[T],
+    hat_v: &[T],
+    n0_m: &[T],
+    path_weights: Option<&[T]>,
+    scale: f64,
+    n_paths: usize,
+    nb: usize,
+) -> Vec<T> {
+    let Some(dvt) = trade_dv else {
+        return Vec::new();
+    };
+    let inv_p = T::from_f64(1.0 / n_paths as f64);
+    let scale_t = T::from_f64(scale);
+    dvt.iter()
+        .map(|dvi| {
+            let mi = dvi.iter().copied().fold(T::zero(), |a, x| a + x) * inv_p;
+            let mut rh = vec![T::zero(); nb];
+            for p in 0..n_paths {
+                let yi = (dvi[p] - mi) * e_vec[p];
+                let row = &psi[p * nb..(p + 1) * nb];
+                for b in 0..nb {
+                    rh[b] += row[b] * yi;
+                }
+            }
+            for r in &mut rh {
+                *r *= inv_p;
+            }
+            let bi = dense_cholesky_solve_generic(lower, &rh, nb);
+            let mut acc = T::zero();
+            for p in 0..n_paths {
+                if hat_v[p].val() > 0.0 {
+                    let row = &psi[p * nb..(p + 1) * nb];
+                    let mut hvi = T::zero();
+                    for b in 0..nb {
+                        hvi += row[b] * bi[b];
+                    }
+                    let sw_p = path_weights.map_or_else(T::one, |w| w[p]);
+                    acc += sw_p * (scale_t * hvi / hat_v[p].sqrt()) / n0_m[p];
+                }
+            }
+            acc * inv_p
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_conditional_regression_dim_weighted_generic<T: Real>(
     states_m: &[T],
@@ -1676,34 +1780,8 @@ pub(crate) fn eval_conditional_regression_dim_weighted_generic<T: Real>(
     let mean_dv = dv_buf.iter().copied().fold(T::zero(), |a, x| a + x) * inv_p;
     let e_vec: Vec<T> = dv_buf.iter().map(|&dv| dv - mean_dv).collect();
     let y: Vec<T> = e_vec.iter().map(|&e| e * e).collect();
-
-    let mut means = vec![T::zero(); state_dim];
-    for p in 0..n_paths {
-        let off = p * state_dim;
-        for j in 0..state_dim {
-            means[j] += states_m[off + j];
-        }
-    }
-    for m in &mut means {
-        *m *= inv_p;
-    }
-    let mut vars = vec![T::zero(); state_dim];
-    for p in 0..n_paths {
-        let off = p * state_dim;
-        for j in 0..state_dim {
-            let d = states_m[off + j] - means[j];
-            vars[j] += d * d;
-        }
-    }
-    let mut active = vec![false; state_dim];
-    let mut stds = vec![T::one(); state_dim];
-    for j in 0..state_dim {
-        let v = vars[j] * inv_p;
-        if v.val() > 1e-24 {
-            active[j] = true;
-            stds[j] = v.sqrt();
-        }
-    }
+    let (means, stds, active) =
+        standardized_feature_moments(n_paths, state_dim, |p, j| states_m[p * state_dim + j]);
 
     let multi_indices = generate_multi_indices(state_dim, max_degree, &active);
     let nb = multi_indices.len();
@@ -1750,23 +1828,12 @@ pub(crate) fn eval_conditional_regression_dim_weighted_generic<T: Real>(
         }
     }
 
-    let base_ridge = ridge_lambda.max(1e-12);
-    let mut rg = vec![T::zero(); nb * nb];
-    let lower = [1.0, 1e2, 1e4, 1e6]
-        .into_iter()
-        .find_map(|r_scale| {
-            rg.copy_from_slice(&gram);
-            for i in 1..nb {
-                rg[i * nb + i] += T::from_f64(base_ridge * r_scale);
-            }
-            dense_cholesky_factor(&rg, nb, 1e-18).ok()
-        })
-        .ok_or_else(|| {
-            CamAmcCubeError::SingularRegression(
-                "CG-XVA conditional regression-DIM Gram matrix remained non-positive-definite"
-                    .into(),
-            )
-        })?;
+    let lower = cholesky_with_ridge_ladder(
+        &gram,
+        nb,
+        ridge_lambda,
+        "CG-XVA conditional regression-DIM Gram matrix remained non-positive-definite",
+    )?;
     let beta = dense_cholesky_solve_generic(&lower, &rhs, nb);
 
     let scale_t = T::from_f64(scale);
@@ -1785,40 +1852,18 @@ pub(crate) fn eval_conditional_regression_dim_weighted_generic<T: Real>(
         sum_im += im_p;
         sum_disc_im += sw_p * im_p / n0_m[p];
     }
-    let trade_disc_im = if let Some(dvt) = trade_dv {
-        dvt.iter()
-            .map(|dvi| {
-                let mi = dvi.iter().copied().fold(T::zero(), |a, x| a + x) * inv_p;
-                let mut rh = vec![T::zero(); nb];
-                for p in 0..n_paths {
-                    let yi = (dvi[p] - mi) * e_vec[p];
-                    let row = &psi[p * nb..(p + 1) * nb];
-                    for b in 0..nb {
-                        rh[b] += row[b] * yi;
-                    }
-                }
-                for r in &mut rh {
-                    *r *= inv_p;
-                }
-                let bi = dense_cholesky_solve_generic(&lower, &rh, nb);
-                let mut acc = T::zero();
-                for p in 0..n_paths {
-                    if hat_v[p].val() > 0.0 {
-                        let row = &psi[p * nb..(p + 1) * nb];
-                        let mut hvi = T::zero();
-                        for b in 0..nb {
-                            hvi += row[b] * bi[b];
-                        }
-                        let sw_p = path_weights.map_or_else(T::one, |w| w[p]);
-                        acc += sw_p * (scale_t * hvi / hat_v[p].sqrt()) / n0_m[p];
-                    }
-                }
-                acc * inv_p
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let trade_disc_im = project_trade_disc_im(
+        trade_dv,
+        &e_vec,
+        &psi,
+        &lower,
+        &hat_v,
+        n0_m,
+        path_weights,
+        scale,
+        n_paths,
+        nb,
+    );
     Ok((sum_im * inv_p, sum_disc_im * inv_p, trade_disc_im))
 }
 
@@ -1903,34 +1948,8 @@ pub(crate) fn fit_conditional_dim_regression_weighted_f64(
     let mean_dv = dv_buf.iter().sum::<f64>() * inv_p;
     let e_vec: Vec<f64> = dv_buf.iter().map(|&dv| dv - mean_dv).collect();
     let y: Vec<f64> = e_vec.iter().map(|&e| e * e).collect();
-
-    let mut means = vec![0.0; state_dim];
-    for p in 0..n_paths {
-        let off = p * state_dim;
-        for j in 0..state_dim {
-            means[j] += states_m[off + j];
-        }
-    }
-    for m in &mut means {
-        *m *= inv_p;
-    }
-    let mut vars = vec![0.0; state_dim];
-    for p in 0..n_paths {
-        let off = p * state_dim;
-        for j in 0..state_dim {
-            let d = states_m[off + j] - means[j];
-            vars[j] += d * d;
-        }
-    }
-    let mut active = vec![false; state_dim];
-    let mut stds = vec![1.0; state_dim];
-    for j in 0..state_dim {
-        let v = vars[j] * inv_p;
-        if v > 1e-24 {
-            active[j] = true;
-            stds[j] = v.sqrt();
-        }
-    }
+    let (means, stds, active) =
+        standardized_feature_moments(n_paths, state_dim, |p, j| states_m[p * state_dim + j]);
 
     let multi_indices = generate_multi_indices(state_dim, max_degree, &active);
     let nb = multi_indices.len();
@@ -1990,23 +2009,12 @@ pub(crate) fn fit_conditional_dim_regression_weighted_f64(
         }
     }
 
-    let base_ridge = ridge_lambda.max(1e-12);
-    let mut rg = vec![0.0; nb * nb];
-    let lower = [1.0, 1e2, 1e4, 1e6]
-        .into_iter()
-        .find_map(|r_scale| {
-            rg.copy_from_slice(&gram);
-            for i in 1..nb {
-                rg[i * nb + i] += base_ridge * r_scale;
-            }
-            dense_cholesky_factor(&rg, nb, 1e-18).ok()
-        })
-        .ok_or_else(|| {
-            CamAmcCubeError::SingularRegression(
-                "CG-XVA conditional regression-DIM Gram matrix remained non-positive-definite"
-                    .into(),
-            )
-        })?;
+    let lower = cholesky_with_ridge_ladder(
+        &gram,
+        nb,
+        ridge_lambda,
+        "CG-XVA conditional regression-DIM Gram matrix remained non-positive-definite",
+    )?;
     let beta = dense_cholesky_solve_f64_lower(&lower, &rhs, nb);
 
     let mut hat_v = vec![0.0; n_paths];
@@ -2116,37 +2124,18 @@ pub(crate) fn fit_conditional_dim_regression_weighted_f64(
         }
     }
 
-    let trade_disc_im = if let Some(dvt) = trade_dv {
-        dvt.iter()
-            .map(|dvi| {
-                let mi = dvi.iter().sum::<f64>() * inv_p;
-                let mut rh = vec![0.0; nb];
-                for p in 0..n_paths {
-                    let yi = (dvi[p] - mi) * e_vec[p];
-                    let row = &psi[p * nb..(p + 1) * nb];
-                    for b in 0..nb {
-                        rh[b] += row[b] * yi;
-                    }
-                }
-                for r in &mut rh {
-                    *r *= inv_p;
-                }
-                let bi = dense_cholesky_solve_f64_lower(&lower, &rh, nb);
-                let mut acc = 0.0;
-                for p in 0..n_paths {
-                    if hat_v[p] > 0.0 {
-                        let row = &psi[p * nb..(p + 1) * nb];
-                        let hvi: f64 = row.iter().zip(&bi).map(|(&a, &b)| a * b).sum();
-                        let sw_p = path_weights.map_or(1.0, |w| w[p]);
-                        acc += sw_p * (scale * hvi / hat_v[p].sqrt()) / n0_m[p];
-                    }
-                }
-                acc * inv_p
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let trade_disc_im = project_trade_disc_im(
+        trade_dv,
+        &e_vec,
+        &psi,
+        &lower,
+        &hat_v,
+        n0_m,
+        path_weights,
+        scale,
+        n_paths,
+        nb,
+    );
 
     Ok(WeightedCondDimPass1Output {
         mean_im: sum_im * inv_p,
@@ -2864,30 +2853,9 @@ impl PrimalBasisProjection {
     ) -> Result<Self, CamAmcCubeError> {
         let fd = feat_indices.len();
         let inv_p = 1.0 / n_paths as f64;
-        let (mut means, mut vars, mut stds, mut active) =
-            (vec![0.0; fd], vec![0.0; fd], vec![1.0; fd], vec![false; fd]);
-        for p in 0..n_paths {
-            let off = (sim_k * n_paths + p) * state_dim;
-            for (j, &idx) in feat_indices.iter().enumerate() {
-                means[j] += states_f64[off + idx];
-            }
-        }
-        for m in &mut means {
-            *m *= inv_p;
-        }
-        for p in 0..n_paths {
-            let off = (sim_k * n_paths + p) * state_dim;
-            for (j, &idx) in feat_indices.iter().enumerate() {
-                let d = states_f64[off + idx] - means[j];
-                vars[j] += d * d;
-            }
-        }
-        for j in 0..fd {
-            if vars[j] * inv_p > 1e-24 {
-                stds[j] = (vars[j] * inv_p).sqrt();
-                active[j] = true;
-            }
-        }
+        let (means, stds, active) = standardized_feature_moments(n_paths, fd, |p, j| {
+            states_f64[(sim_k * n_paths + p) * state_dim + feat_indices[j]]
+        });
 
         let multi_indices = generate_multi_indices(fd, max_degree, &active);
         let nb = multi_indices.len();
@@ -2935,22 +2903,12 @@ impl PrimalBasisProjection {
             }
         }
 
-        let base_ridge = ridge_lambda.max(1e-12);
-        let mut rg = vec![0.0; nb * nb];
-        let lower = [1.0, 1e2, 1e4, 1e6]
-            .into_iter()
-            .find_map(|scale| {
-                rg.copy_from_slice(&gram);
-                for i in 1..nb {
-                    rg[i * nb + i] += base_ridge * scale;
-                }
-                dense_cholesky_factor(&rg, nb, 1e-18).ok()
-            })
-            .ok_or_else(|| {
-                CamAmcCubeError::SingularRegression(
-                    "CG-XVA Bermudan Gram matrix remained non-positive-definite".into(),
-                )
-            })?;
+        let lower = cholesky_with_ridge_ladder(
+            &gram,
+            nb,
+            ridge_lambda,
+            "CG-XVA Bermudan Gram matrix remained non-positive-definite",
+        )?;
         Ok(Self {
             n_paths,
             nb,

@@ -7,7 +7,7 @@ use super::{
     JumpOperator1D, PchipExtrap, PchipScratch, SvjAdiConfig, SvjAdiStepper2D, SvjBarrierKind,
     SvjBarrierSpec, SvjJumpLaw, SvjPideError, SvjPideParams, SvjRebateTiming, WingAsymptotic,
     XBoundaryMode, build_anchored_sinh_grid, build_backward_schedule, build_variance_grid,
-    interp_1d_spline,
+    compute_svj_half_width, interp_1d_spline,
 };
 use crate::AdiScheme;
 use ql_ad::{Real, TapeScope};
@@ -890,34 +890,9 @@ fn compute_period_y_half_width<T: Real>(
     dt_period: f64,
     explicit: Option<f64>,
 ) -> f64 {
-    if let Some(hw) = explicit {
-        return hw;
-    }
-    let t = dt_period.max(0.02);
-    let mean_v = params.v0.val().max(params.theta.val()).max(0.04);
-    let diff_var = mean_v * t * (1.0 + params.sigma_v.val() * t.sqrt());
-    let jump_var = params.intensity.max_primal(t) * t * params.jump_law.second_moment_f64();
-    let total_std = (diff_var + jump_var).sqrt().max(0.10);
-    let tail_extra = match params.jump_law {
-        SvjJumpLaw::KouDoubleExp {
-            eta_up, eta_down, ..
-        } => {
-            if params.intensity.max_primal(t) > 0.0 {
-                (4.0 / eta_up.val().min(eta_down.val())).min(1.5)
-            } else {
-                0.0
-            }
-        }
-        SvjJumpLaw::Merton { mu_j, sigma_j } => {
-            if params.intensity.max_primal(t) > 0.0 {
-                (mu_j.val().abs() + 3.0 * sigma_j.val()).min(1.5)
-            } else {
-                0.0
-            }
-        }
-    };
-    let raw = (6.0 * total_std + tail_extra).clamp(1.75, 5.5);
-    ((raw * 4.0).ceil() * 0.25).clamp(1.75, 5.5)
+    compute_svj_half_width(
+        params, dt_period, explicit, 0.02, 0.10, 4.0, 1.5, 1.75, 5.5, 0.25,
+    )
 }
 
 fn linspace(lo: f64, hi: f64, n: usize) -> Vec<f64> {
@@ -1020,6 +995,9 @@ impl SvjQeJumpMcOracle {
                 } else {
                     (strike - params.spot).max_val(T::zero())
                 };
+                if !pay.all_lanes_finite() {
+                    return Err(SvjPideError::NonFiniteResult("non-finite SVJ MC estimate"));
+                }
                 return Ok(SvjMcEstimate {
                     price: pay,
                     std_error: 0.0,
@@ -1097,6 +1075,9 @@ impl SvjQeJumpMcOracle {
                             spec.rebate * (-params.r * spec.expiry).exp()
                         }
                     };
+                    if !pv.all_lanes_finite() {
+                        return Err(SvjPideError::NonFiniteResult("non-finite SVJ MC estimate"));
+                    }
                     return Ok(SvjMcEstimate {
                         price: pv,
                         std_error: 0.0,
@@ -1112,6 +1093,9 @@ impl SvjQeJumpMcOracle {
                 } else {
                     (spec.strike - params.spot).max_val(T::zero())
                 };
+                if !pay.all_lanes_finite() {
+                    return Err(SvjPideError::NonFiniteResult("non-finite SVJ MC estimate"));
+                }
                 return Ok(SvjMcEstimate {
                     price: pay,
                     std_error: 0.0,
@@ -1378,6 +1362,208 @@ impl SvjQeJumpMcOracle {
     }
 }
 
+#[inline]
+fn passive_zero<T: Real>(x: T) -> bool {
+    x.val() == 0.0 && !x.has_nonzero_derivative_lanes()
+}
+
+#[inline]
+fn smooth_softplus<T: Real>(x: T, eps: f64) -> T {
+    let u = x / eps;
+    match u.val() {
+        v if v > 40.0 => x,
+        v if v < -40.0 => T::zero(),
+        v if v >= 0.0 => x + (-u).exp().ln_1p() * eps,
+        _ => u.exp().ln_1p() * eps,
+    }
+}
+
+#[inline]
+fn smooth_quintic<T: Real>(x: T, lo: f64, hi: f64) -> T {
+    if x.val() <= lo {
+        return T::zero();
+    }
+    if x.val() >= hi {
+        return T::one();
+    }
+    let u = (x - lo) / (hi - lo);
+    let u2 = u * u;
+    u2 * u * (T::from_f64(10.0) - u * 15.0 + u2 * 6.0)
+}
+
+#[inline]
+fn smooth_upper_bound<T: Real>(x: T, ceil: T, delta: f64) -> T {
+    let diff = ceil - x;
+    if diff.val() >= delta {
+        return x;
+    }
+    if diff.val() <= -delta {
+        return ceil;
+    }
+    let t = (diff + delta) / (2.0 * delta);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    ceil - (t3 * 2.0 - t3 * t) * delta
+}
+
+#[inline]
+fn neg_log_norm_cdf_f64(x: f64) -> f64 {
+    if x >= -25.0 {
+        return -x.norm_cdf().ln();
+    }
+    let ax = -x;
+    0.5 * ax * ax + (ax * std::f64::consts::TAU.sqrt()).ln() - (-(1.0 / (ax * ax))).ln_1p()
+}
+
+/// Positivity-preserving $C^2$-quintic-blended Andersen–QE CIR variance step returning
+/// `(v_next, (v_next - m) / sigma_v)` with `sigma_v` factored out algebraically on the
+/// quadratic branch so both primal values and `<T: Real>` tangents are $C^\infty$ at `sigma_v = 0`.
+fn qe_variance_step_centered<T: Real>(m: T, sigma_v: T, vf: T, z: f64) -> (T, T) {
+    if passive_zero(sigma_v) {
+        let v_next = m.max_val(T::zero());
+        let dv_over_sig = if vf.val() > 1e-30 {
+            vf.sqrt() * z
+        } else {
+            T::zero()
+        };
+        return (v_next, dv_over_sig);
+    }
+    if m.val() <= 1e-30 {
+        return (T::zero(), T::zero());
+    }
+    if vf.val() <= 1e-30 {
+        return (m.max_val(T::zero()), T::zero());
+    }
+    let sqrt_vf = vf.sqrt();
+    let s_m_hat = sqrt_vf / m;
+    let sm = sigma_v * s_m_hat;
+    let psi = sm * sm;
+
+    let quad = || {
+        let tmp = T::from_f64(2.0) - psi;
+        let denom_r = (tmp + (tmp * 2.0).sqrt()).sqrt();
+        let r_hat = s_m_hat / denom_r;
+        let r = sigma_v * r_hat;
+        let inv_1pr2 = T::one() / (T::one() + r * r);
+        let u = T::one() + r * z;
+        let v_next = (m * inv_1pr2) * u * u;
+        let dv_over_sig =
+            (m * inv_1pr2) * (r_hat * (2.0 * z) + sigma_v * r_hat * r_hat * (z * z - 1.0));
+        (v_next, dv_over_sig)
+    };
+
+    let exp_b = || {
+        let omp = T::from_f64(2.0) / (psi + T::one());
+        let v_next = (m / omp) * smooth_softplus(omp.ln() + neg_log_norm_cdf_f64(-z), 1e-3);
+        let dv_over_sig = (v_next - m) / sigma_v;
+        (v_next, dv_over_sig)
+    };
+
+    if psi.val() <= 1.2 {
+        quad()
+    } else if psi.val() >= 1.8 {
+        exp_b()
+    } else {
+        let w = smooth_quintic(psi, 1.2, 1.8);
+        let (vq, dq) = quad();
+        let (ve, de) = exp_b();
+        (vq * (T::one() - w) + ve * w, dq * (T::one() - w) + de * w)
+    }
+}
+
+/// Martingale-preserving centered log-MGF $\ln \mathbb{E}[\exp(A_{\mathrm{eff}}(v_{\mathrm{next}} - m))]$
+/// with smooth pole-saturated coupling `sig_a_eff = sigma_v * A_eff`.
+fn qe_centered_log_mgf_capped<T: Real>(m: T, sigma_v: T, vf: T, sig_a: T) -> (T, T) {
+    if passive_zero(sigma_v) {
+        return (sig_a * sig_a * vf.max_val(T::zero()) * 0.5, sig_a);
+    }
+    if m.val() <= 1e-30 || vf.val() <= 1e-30 {
+        return (T::zero(), sig_a);
+    }
+    let sqrt_vf = vf.sqrt();
+    let s_m_hat = sqrt_vf / m;
+    let sm = sigma_v * s_m_hat;
+    let psi = sm * sm;
+
+    let a_hat_opt = if psi.val() < 1.8 {
+        let tmp = T::from_f64(2.0) - psi;
+        let denom_r = (tmp + (tmp * 2.0).sqrt()).sqrt();
+        let r_hat = s_m_hat / denom_r;
+        let r = sigma_v * r_hat;
+        Some(m * r_hat * r_hat / (T::one() + r * r))
+    } else {
+        None
+    };
+
+    let sig_a_eff = if sigma_v.val() > 1e-18 {
+        let exp_pole = sigma_v * (T::from_f64(2.0) / (psi + T::one())) / m;
+        let cap_opt = if psi.val() >= 1.2 {
+            Some(exp_pole * 0.85)
+        } else {
+            let denom_q = a_hat_opt.unwrap() * sigma_v * 2.0;
+            if denom_q.val() > 1e-18 {
+                let quad_pole = T::one() / denom_q;
+                if psi.val() <= 0.8 {
+                    Some(quad_pole * 0.85)
+                } else {
+                    let w_c = smooth_quintic(psi, 0.8, 1.2);
+                    Some((quad_pole * (T::one() - w_c) + exp_pole * w_c) * 0.85)
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(cap) = cap_opt {
+            let delta = (0.1 * cap.val()).max(1e-12);
+            smooth_upper_bound(sig_a, cap, delta)
+        } else {
+            sig_a
+        }
+    } else {
+        sig_a
+    };
+
+    let quad_mgf = || {
+        let a_hat = a_hat_opt.unwrap();
+        let a_a = a_hat * sigma_v * sig_a_eff;
+        let one_m_2aa = T::one() - a_a * 2.0;
+        let two_m_a_a2 = m * a_hat * sig_a_eff * sig_a_eff * 2.0;
+        let rat = (two_m_a_a2 - a_a * a_a * 2.0) / one_m_2aa;
+        let two_aa = a_a * 2.0;
+        let log_rem = if two_aa.val().abs() < 1e-2 {
+            let mut pow = two_aa * two_aa;
+            let mut sum = pow * 0.25;
+            for n in 3..=10 {
+                pow *= two_aa;
+                sum += pow / (2.0 * n as f64);
+            }
+            sum
+        } else {
+            -(-two_aa).ln_1p() * 0.5 - a_a
+        };
+        rat + log_rem
+    };
+
+    let exp_mgf = || {
+        let omp = T::from_f64(2.0) / (psi + T::one());
+        let a_val = sig_a_eff / sigma_v;
+        let am_over_omp = a_val * m / omp;
+        let denom = T::one() - am_over_omp;
+        let arg = T::one() - omp + omp / denom;
+        arg.ln() - a_val * m
+    };
+
+    let log_mgf = if psi.val() <= 1.2 {
+        quad_mgf()
+    } else if psi.val() >= 1.8 {
+        exp_mgf()
+    } else {
+        let w = smooth_quintic(psi, 1.2, 1.8);
+        quad_mgf() * (T::one() - w) + exp_mgf() * w
+    };
+    (log_mgf, sig_a_eff)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn qe_step<T: Real>(
     params: &SvjPideParams<T>,
@@ -1397,51 +1583,29 @@ fn qe_step<T: Real>(
 
     let kdt = params.kappa * dt;
     let e_kdt = (-kdt).exp();
-    let phi1 = dt * decay_ratio(kdt);
+    let one_m_e = -(-kdt).exp_m1();
+    let dec = decay_ratio(kdt);
+    let phi1 = dt * dec;
+    let c_kappa = dec / decay_ratio(kdt * 2.0);
     let m = params.theta + (v - params.theta) * e_kdt;
-    let sv2 = params.sigma_v * params.sigma_v;
-    let s2 =
-        v * sv2 * e_kdt * phi1 + T::from_f64(0.5) * params.theta * sv2 * params.kappa * phi1 * phi1;
+    let v_det_int = params.theta * dt + (v - params.theta) * phi1;
+    let vf = phi1 * (v * e_kdt + params.theta * (one_m_e * 0.5));
 
-    let v_next = if s2.val() <= 1e-24 || m.val() <= 1e-24 {
-        m.max_val(T::zero())
-    } else {
-        let psi = s2 / (m * m);
-        if psi.val() <= 1.5 {
-            let two_over_psi = T::from_f64(2.0) / psi;
-            let b2 = two_over_psi - T::one() + (two_over_psi * (two_over_psi - T::one())).sqrt();
-            let b = b2.sqrt();
-            let a = m / (T::one() + b2);
-            let tmp = b + z_v;
-            a * tmp * tmp
-        } else {
-            let p = (psi - T::one()) / (psi + T::one());
-            let beta = (T::one() - p) / m;
-            let u_v = T::from_f64(z_v).norm_cdf().val().clamp(1e-15, 1.0 - 1e-15);
-            if u_v <= p.val() {
-                T::zero()
-            } else {
-                ((T::one() - p) / (1.0 - u_v)).ln() / beta
-            }
-        }
-    };
+    let (v_next, dv_over_sig) = qe_variance_step_centered(m, params.sigma_v, vf, z_v);
+    let v_bar = (v_det_int + (v_next - m) * (dt * 0.5)).max_val(T::zero());
 
     let drift = (params.r - params.q - bar_lambda * kappa_j) * dt;
-    let dx = if params.sigma_v.val() <= 1e-12 {
-        let v_bar = (v + v_next) * 0.5;
-        let diff_var = (v_bar * dt).max_val(T::zero());
-        drift - T::from_f64(0.5) * diff_var + diff_var.sqrt() * z_x
+    let rho = params.rho;
+    let sig_a = rho * c_kappa - rho * rho * dt * 0.25 * params.sigma_v;
+    let (log_mgf, sig_a_eff) = qe_centered_log_mgf_capped(m, params.sigma_v, vf, sig_a);
+    let one_minus_rho2 = (T::one() - rho * rho).max_val(T::zero());
+    let diff_var = (one_minus_rho2 * v_bar).max_val(T::zero());
+    let orth_term = if diff_var.val() > 1e-30 {
+        diff_var.sqrt() * z_x
     } else {
-        let inv_sv = T::one() / params.sigma_v;
-        let rho_over_sv = params.rho * inv_sv;
-        let half_dt = dt * 0.5;
-        let k0 = -rho_over_sv * params.kappa * params.theta * dt;
-        let k1 = half_dt * (params.kappa * rho_over_sv - T::from_f64(0.5)) - rho_over_sv;
-        let k2 = half_dt * (params.kappa * rho_over_sv - T::from_f64(0.5)) + rho_over_sv;
-        let one_minus_rho2 = (T::one() - params.rho * params.rho).max_val(T::zero());
-        let diff_var = (half_dt * one_minus_rho2 * (v + v_next)).max_val(T::zero());
-        drift + k0 + k1 * v + k2 * v_next + diff_var.sqrt() * z_x
+        T::zero()
     };
+    let dx = drift - log_mgf - one_minus_rho2 * v_bar * 0.5 + sig_a_eff * dv_over_sig + orth_term;
     (dx, v_next)
 }
 

@@ -33,7 +33,7 @@ pub const TERMINAL_CLI_USAGE: &str = concat!(
     "  --snapshot        render all built-in scenarios once\n",
     "  --frames N        render N interactive frames\n",
     "  --desk NAME       render a standalone desk (orea|dim-tarf|cam-simm|sota-cross-asset|xva-quote|frtb-qccp|frtb-drc|frtb-ctp-ima|sa-cva)\n",
-    "  --scenario NAME   select scenario (normal|vol-spike|curve-inversion|credit-blowout|stagflation)",
+    "  --scenario NAME   select scenario (normal|rates-plus-50bp|vol-spike|curve-inversion|credit-blowout|stagflation)",
 );
 
 /// Parsed command-line options for the `ql-terminal` executable.
