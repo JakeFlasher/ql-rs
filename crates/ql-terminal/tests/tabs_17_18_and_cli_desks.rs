@@ -88,6 +88,7 @@ fn cli_parser_supports_desk_and_scenario_selectors_with_backward_compat() {
         ("orea", DeskKind::Orea),
         ("dim-tarf", DeskKind::DimTarf),
         ("cam-simm", DeskKind::CamSimm),
+        ("sota-cross-asset", DeskKind::SotaCrossAsset),
         ("xva-quote", DeskKind::XvaQuote),
         ("frtb-qccp", DeskKind::FrtbQccp),
         ("frtb-drc", DeskKind::FrtbDrc),

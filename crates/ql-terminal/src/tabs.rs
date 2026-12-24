@@ -161,6 +161,7 @@ macro_rules! for_each_tab {
                 OreaSimmCrifCgXvaPnlBacktestStructuredDesk => "151 OREA-CRIF-SIMM / Euler-XVA-Alloc / CG-XVA-AAD / PnL-Explain / VaR-ES-Backtest / DSF-RPA" => orea_simm_crif_cg_xva_pnl_backtest_structured_desk_metric => crate::live_metrics::orea_simm_crif_cg_xva_pnl_backtest_structured_desk_live_metric,
                 CrossAssetJyCirppKlsDimTarfDesk => "152 JY-CIRpp-CAM / KLS-SABR-CM / Reg-DIM-WWR-XVA / Par-Stress / APO-TARF / Index-CDS-FEP" => cross_asset_jy_cirpp_kls_dim_tarf_desk_metric => crate::cross_asset_dim_tarf_desk::cross_asset_jy_cirpp_kls_dim_tarf_desk_live_metric,
                 CamImpliedDynamicSimmMtmXccyLgmCallableDesk => "153 CAM-Implied-TS / Dyn-SIMM-SMRC / Opt-APO-Strip / MtM-XCCY-KIKO / LGM-Call-KO / WorstOf-FVA" => cam_implied_simm_mtm_desk_metric => crate::cam_implied_simm_mtm_desk::cam_implied_simm_mtm_desk_live_metric,
+                SotaCrossAssetV3V4Desk => "154 CAM-Heston-SV / SVJ-PIDE / 3F-PRDC-SLV / SSRD-FMM-JY3F / 2F-Storage-Swing / XVA-CSA-WWR" => sota_cross_asset_desk_metric => crate::sota_cross_asset_desk::sota_cross_asset_desk_live_metric,
             ]
         }
     };

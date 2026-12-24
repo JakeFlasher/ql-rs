@@ -1346,3 +1346,5 @@ pub mod smile_and_vanna_volga;
 pub use smile_and_vanna_volga::*;
 pub mod barriers_and_prdc;
 pub use barriers_and_prdc::*;
+pub mod xccy_prdc_3f;
+pub use xccy_prdc_3f::*;

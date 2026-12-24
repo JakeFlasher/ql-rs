@@ -262,27 +262,11 @@ where
     row
 }
 
-// Keep the marker and the repeated workload together, including on empty rows.
-macro_rules! repeatability {
-    (@prefix) => { "Repeatability only · " };
-    ($id:literal, $description:literal, $scale:expr, $tol:expr, $f:expr $(,)?) => {{
-        let workload = $f;
-        $crate::harness::run_single_sample_pair(
-            $id,
-            concat!($crate::harness::repeatability!(@prefix), $description),
-            $scale,
-            $tol,
-            workload,
-            workload,
-        )
-    }};
-}
-
-pub(crate) use repeatability;
+const REPEATABILITY_PREFIX: &str = "Repeatability only · ";
 
 impl ComparisonRow {
     fn comparison_speedup(&self) -> Option<f64> {
-        (!self.description.starts_with(repeatability!(@prefix))).then_some(self.speedup)
+        (!self.description.starts_with(REPEATABILITY_PREFIX)).then_some(self.speedup)
     }
 }
 

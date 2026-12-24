@@ -8,8 +8,8 @@ use ql_terminal::{DeskWorkstation, ScenarioKind, TabId};
 
 #[test]
 fn prelude_and_tab_152_exports_and_tab_count() {
-    assert_eq!(TabId::TAB_COUNT, 153);
-    assert_eq!(TabId::ALL.len(), 153);
+    assert_eq!(TabId::TAB_COUNT, 154);
+    assert_eq!(TabId::ALL.len(), 154);
     assert_eq!(TabId::ALL[151], TabId::CrossAssetJyCirppKlsDimTarfDesk);
     assert_eq!(
         TabId::CrossAssetJyCirppKlsDimTarfDesk.label(),

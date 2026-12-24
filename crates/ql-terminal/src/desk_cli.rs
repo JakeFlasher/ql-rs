@@ -4,7 +4,7 @@ use crate::prelude::*;
 use crate::{
     CamImpliedSimmMtmDesk, CrossAssetDimTarfDesk, CrossAssetXvaWorkstation, DeskWorkstation,
     FrtbCtpImaQuoteSnapshot, FrtbDrcQuoteSnapshot, FrtbQccpQuoteSnapshotV17, InstitutionalOreaDesk,
-    SaCvaQuoteSnapshotV16, ScenarioKind,
+    SaCvaQuoteSnapshotV16, ScenarioKind, SotaCrossAssetDesk,
 };
 use ql_portfolio::cb_ascot_xva::curve_quote_v14::{
     ConvertibleCurveBootstrapConfigV14, ConvertibleCurveQuoteSlotV14, ConvertibleCurveQuoteSpecV14,
@@ -17,6 +17,7 @@ pub enum DeskKind {
     Orea,
     DimTarf,
     CamSimm,
+    SotaCrossAsset,
     XvaQuote,
     FrtbQccp,
     FrtbDrc,
@@ -26,10 +27,11 @@ pub enum DeskKind {
 
 impl DeskKind {
     /// All supported standalone specialized desks in canonical order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Orea,
         Self::DimTarf,
         Self::CamSimm,
+        Self::SotaCrossAsset,
         Self::XvaQuote,
         Self::FrtbQccp,
         Self::FrtbDrc,
@@ -43,6 +45,7 @@ impl DeskKind {
             Self::Orea => "orea",
             Self::DimTarf => "dim-tarf",
             Self::CamSimm => "cam-simm",
+            Self::SotaCrossAsset => "sota-cross-asset",
             Self::XvaQuote => "xva-quote",
             Self::FrtbQccp => "frtb-qccp",
             Self::FrtbDrc => "frtb-drc",
@@ -57,13 +60,14 @@ impl DeskKind {
             "orea" => Ok(Self::Orea),
             "dim-tarf" => Ok(Self::DimTarf),
             "cam-simm" => Ok(Self::CamSimm),
+            "sota-cross-asset" => Ok(Self::SotaCrossAsset),
             "xva-quote" => Ok(Self::XvaQuote),
             "frtb-qccp" => Ok(Self::FrtbQccp),
             "frtb-drc" => Ok(Self::FrtbDrc),
             "frtb-ctp-ima" => Ok(Self::FrtbCtpIma),
             "sa-cva" => Ok(Self::SaCva),
             other => Err(format!(
-                "unknown --desk value `{other}` (expected one of: orea, dim-tarf, cam-simm, xva-quote, frtb-qccp, frtb-drc, frtb-ctp-ima, sa-cva)"
+                "unknown --desk value `{other}` (expected one of: orea, dim-tarf, cam-simm, sota-cross-asset, xva-quote, frtb-qccp, frtb-drc, frtb-ctp-ima, sa-cva)"
             )),
         }
     }
@@ -102,6 +106,9 @@ pub fn render_desk_frame(
             .render_frame()
             .map_err(|e| e.to_string()),
         DeskKind::CamSimm => CamImpliedSimmMtmDesk::with_scenario(scenario)
+            .render_frame()
+            .map_err(|e| e.to_string()),
+        DeskKind::SotaCrossAsset => SotaCrossAssetDesk::with_scenario(scenario)
             .render_frame()
             .map_err(|e| e.to_string()),
         DeskKind::XvaQuote => {

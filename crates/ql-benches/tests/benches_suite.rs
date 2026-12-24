@@ -21,7 +21,7 @@ fn benchmark_cli_keeps_report_writes_explicit_and_checks_scale() {
         (extended.scale, extended.write_report, extended.extended),
         (1, false, true)
     );
-    assert_eq!(ql_benches::extended_parity_suite_registry().len(), 25);
+    assert_eq!(ql_benches::extended_parity_suite_registry().len(), 30);
     assert_eq!(parse(&["--help"]).unwrap(), None);
     for args in [
         &["--scale"][..],
@@ -120,11 +120,21 @@ fn report_uses_the_central_pair_and_checks_both_parity_fields() {
 
 #[test]
 fn repeatability_checks_keep_timings_and_parity_but_do_not_affect_speedups() {
-    use ql_benches::{benchmark_mvncdf_plackett_expm_frechet_aaa, format_benchmark_report};
-    let mut repeat = benchmark_mvncdf_plackett_expm_frechet_aaa(1);
-    repeat.baseline_median_ns = 420.0;
-    repeat.sota_median_ns = 10.0;
-    repeat.speedup = 42.0;
+    use ql_benches::{ComparisonRow, format_benchmark_report};
+    let mut repeat = ComparisonRow {
+        id: "synthetic_repeatability_check",
+        description: "Repeatability only · Synthetic determinism fixture",
+        baseline_median_ns: 420.0,
+        baseline_iqr_ns: 4.0,
+        sota_median_ns: 10.0,
+        sota_iqr_ns: 1.0,
+        speedup: 42.0,
+        max_abs_diff: 0.0,
+        parity_diff: 0.0,
+        parity_ok: true,
+        parity_tol: 1e-12,
+        category: "synthetic".to_string(),
+    };
     let report = format_benchmark_report(std::slice::from_ref(&repeat)).unwrap();
     assert!(report.contains("Repeatability only"));
     assert!(report.contains("420.00 (IQR") && report.contains("10.00 (IQR"));
@@ -692,21 +702,70 @@ fn compact_suites_173_to_177_pass_symmetric_parity() {
 
 #[test]
 fn single_sample_pair_uses_warmup_and_multi_sample_iqr_at_higher_scale() {
-    use ql_benches::{benchmark_mvncdf_plackett_expm_frechet_aaa, harness::with_config_override};
+    use ql_benches::{benchmark_global_essvi_sinkhorn_mot_ift, harness::with_config_override};
 
-    let row_scale_1 = benchmark_mvncdf_plackett_expm_frechet_aaa(1);
+    let row_scale_1 = benchmark_global_essvi_sinkhorn_mot_ift(1);
     assert!(row_scale_1.parity_ok);
     assert!(row_scale_1.baseline_median_ns > 0.0 && row_scale_1.sota_median_ns > 0.0);
     assert_eq!(row_scale_1.baseline_iqr_ns, 0.0);
 
-    let row_scale_3 = benchmark_mvncdf_plackett_expm_frechet_aaa(3);
+    let row_scale_3 = benchmark_global_essvi_sinkhorn_mot_ift(3);
     assert!(row_scale_3.parity_ok);
     assert!(row_scale_3.baseline_median_ns > 0.0 && row_scale_3.sota_median_ns > 0.0);
     assert!(row_scale_3.baseline_iqr_ns.is_finite() && row_scale_3.baseline_iqr_ns >= 0.0);
     assert!(row_scale_3.sota_iqr_ns.is_finite() && row_scale_3.sota_iqr_ns >= 0.0);
 
-    let row_override = with_config_override(0, 0, || benchmark_mvncdf_plackett_expm_frechet_aaa(5));
+    let row_override = with_config_override(0, 0, || benchmark_global_essvi_sinkhorn_mot_ift(5));
     assert!(!row_override.parity_ok && row_override.parity_diff.is_nan());
+}
+
+#[test]
+fn upgraded_suites_184_to_199_achieve_real_parity_and_positive_speedup() {
+    use ql_benches::*;
+    let suites: [fn(usize) -> ComparisonRow; 13] = [
+        benchmark_mvncdf_plackett_expm_frechet_aaa,
+        benchmark_hhw3d_adi_and_american_sv_lcp_ift,
+        benchmark_compiled_soa_amc_script_aad,
+        benchmark_fx_lsv_tarf_adi_and_cross_smile,
+        benchmark_inflation_spline_seasonality_ift_lpi,
+        benchmark_commodities_carma_bess_primal_dual_sdp,
+        benchmark_lifted_qrh_riccati_spx_vix,
+        benchmark_g2_bermudan_fft_conv_cheyette_cir,
+        benchmark_mbs_cmo_burnout_rqmc_oas_krd,
+        benchmark_ccb_csdc_repo_mandate_pide_cross2_coopt,
+        benchmark_chebyshev_tt_cross_differential_greeks,
+        benchmark_basel_endgame_output_floor_lev_lcr_nsfr,
+        benchmark_basel_endgame_pillar1_bnb,
+    ];
+    for suite in suites {
+        let row = suite(2);
+        eprintln!(
+            "{:<48} base={:>11.1}ns sota={:>11.1}ns speedup={:>6.2}x diff={:.3e}",
+            row.id, row.baseline_median_ns, row.sota_median_ns, row.speedup, row.max_abs_diff
+        );
+        assert!(
+            !row.description.starts_with("Repeatability only"),
+            "{} must be a distinct-implementation comparison",
+            row.id
+        );
+        assert!(row.parity_ok, "{} parity failed", row.id);
+        assert!(
+            row.max_abs_diff <= row.parity_tol,
+            "{} diff {} > tol {}",
+            row.id,
+            row.max_abs_diff,
+            row.parity_tol
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            row.speedup > 1.25,
+            "{} expected real speedup > 1.25x in release, got {:.2}x (base={:.1}ns, sota={:.1}ns)",
+            row.id,
+            row.speedup,
+            row.baseline_median_ns,
+            row.sota_median_ns
+        );
+    }
 }
 
 #[test]

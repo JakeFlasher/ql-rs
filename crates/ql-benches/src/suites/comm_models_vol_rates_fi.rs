@@ -1,42 +1,91 @@
-use crate::harness::{ComparisonRow, repeatability};
-use ql_ad::Real;
+use crate::harness::{
+    BenchConfig, ComparisonRow, batched_config, configured_counts, run_dual_fd_comparison,
+};
+use ql_ad::{Dual, Real};
+
+fn light_cfg(scale: usize) -> BenchConfig {
+    let (warmup_iters, samples) = configured_counts(1, scale.clamp(1, 5));
+    BenchConfig {
+        warmup_iters,
+        samples,
+        iters_per_sample: scale.max(1),
+    }
+}
 
 pub fn benchmark_commodities_carma_bess_primal_dual_sdp(scale: usize) -> ComparisonRow {
-    repeatability!(
+    fn eval<T: Real>(x: [T; 6]) -> [T; 2] {
+        let c = T::from_f64;
+        let spec = ql_commodities::LevyCarmaCosSpec {
+            spot: x[0],
+            strike: c(50.0),
+            maturity: c(1.0),
+            rate: x[1],
+            convenience_yield: c(0.01),
+            mean_reversion: x[2],
+            long_run_mean: c(50.0_f64.ln()),
+            volatility: x[3],
+            jump_intensity: x[4],
+            jump_mean: c(0.05),
+            jump_volatility: x[5],
+            is_call: true,
+            cos_terms: 96,
+            truncation_width: c(10.0),
+        };
+        let r = ql_commodities::try_price_levy_carma_cos(&spec).unwrap();
+        [r.price, r.forward]
+    }
+    let x0 = [52.0, 0.03, 1.2, 0.25, 2.0, 0.15];
+    let h = [1e-3, 1e-5, 1e-5, 1e-5, 1e-4, 1e-5];
+    run_dual_fd_comparison(
         "189_commodities_carma_bess_primal_dual_sdp",
-        "Primal-dual battery storage valuation",
-        scale,
-        1e-10,
-        || {
-            let s = ql_commodities::PrimalDualBessStorageSpec {
-                decision_times: vec![0.25, 0.5, 0.75, 1.0],
-                prices: vec![40.0, 55.0, 35.0, 60.0],
-                max_soc: 10.0,
-                initial_soc: 5.0,
-                ..Default::default()
-            };
-            ql_commodities::solve_primal_dual_bess_storage(&s)
-                .unwrap()
-                .value
-                .val()
-        },
+        "Levy-OU jump COS option pricing 6-param central FD vs single-pass Dual<6> AD",
+        batched_config(scale),
+        1e-6,
+        x0,
+        h,
+        eval::<f64>,
+        eval::<Dual<6>>,
     )
 }
 
 pub fn benchmark_lifted_qrh_riccati_spx_vix(scale: usize) -> ComparisonRow {
-    repeatability!(
+    fn eval<T: Real>(x: [T; 6]) -> [T; 2] {
+        let c = T::from_f64;
+        let spec = ql_models::QrhMatrixRiccatiSpec {
+            a: x[0],
+            b: x[1],
+            c: x[2],
+            lambda: x[3],
+            theta0: c(0.0),
+            eta: x[4],
+            rho: c(-0.85),
+            ..Default::default()
+        };
+        let strikes = [c(95.0), c(100.0)];
+        let spx = ql_models::try_price_qrh_matrix_riccati_spx(
+            &spec,
+            x[5],
+            &strikes,
+            c(0.02),
+            c(0.01),
+            c(0.25),
+            true,
+            None,
+        )
+        .unwrap();
+        [spx.option_prices[0], spx.option_prices[1]]
+    }
+    let x0 = [0.45, -0.08, 0.015, 1.2, 0.35, 100.0];
+    let h = [1e-5, 1e-5, 1e-5, 1e-5, 1e-5, 1e-3];
+    run_dual_fd_comparison(
         "190_lifted_qrh_riccati_spx_vix",
-        "Lifted QRH SPX option pricing",
-        scale,
-        1e-10,
-        || {
-            let s = ql_models::QrhLiftedRiccatiSpec {
-                spot: 100.0,
-                strike: 100.0,
-                ..Default::default()
-            };
-            ql_models::try_price_qrh_spx(&s).unwrap().option_price.val()
-        },
+        "Lifted QRH matrix-Riccati SPX strip 6-param central FD vs single-pass Dual<6> AD",
+        light_cfg(scale),
+        1e-5,
+        x0,
+        h,
+        eval::<f64>,
+        eval::<Dual<6>>,
     )
 }
 
@@ -94,57 +143,104 @@ pub fn benchmark_global_essvi_sinkhorn_mot_ift(scale: usize) -> ComparisonRow {
 }
 
 pub fn benchmark_g2_bermudan_fft_conv_cheyette_cir(scale: usize) -> ComparisonRow {
-    repeatability!(
+    fn eval<T: Real>(x: [T; 7]) -> [T; 2] {
+        let c = T::from_f64;
+        let g2 = ql_rates::G2BermudanFftSpec {
+            forward: x[0],
+            strike: c(0.03),
+            maturity: c(4.0),
+            exercise_times: vec![c(1.0), c(2.0)],
+            mean_reversion_a: x[1],
+            mean_reversion_b: c(0.2),
+            sigma_a: x[2],
+            sigma_b: x[3],
+            correlation: x[4],
+            grid_size: 16,
+            grid_width: c(7.0),
+            discount: c(0.92),
+        };
+        let cir = ql_rates::CheyetteCirSmileSpec {
+            forward: x[0],
+            strike: c(0.032),
+            maturity: c(2.0),
+            rate_vol: x[5],
+            variance_mean_reversion: c(1.2),
+            variance_long_run: c(1.0),
+            variance_vol_of_vol: x[6],
+            correlation: c(-0.35),
+        };
+        [
+            ql_rates::try_price_g2_bermudan_fft(&g2).unwrap().price,
+            ql_rates::try_price_cheyette_cir_smile(&cir).unwrap().price,
+        ]
+    }
+    let x0 = [0.031, 0.10, 0.01, 0.015, 0.30, 0.22, 0.35];
+    let h = [1e-5; 7];
+    run_dual_fd_comparison(
         "192_g2_bermudan_fft_conv_cheyette_cir",
-        "G2 Bermudan FFT pricing",
-        scale,
-        1e-10,
-        || {
-            let s = ql_rates::G2BermudanFftSpec {
-                forward: 0.03,
-                strike: 0.03,
-                maturity: 5.0,
-                exercise_times: vec![1.0, 2.0, 3.0],
-                mean_reversion_a: 0.1,
-                mean_reversion_b: 0.2,
-                sigma_a: 0.01,
-                sigma_b: 0.015,
-                correlation: 0.3,
-                grid_size: 32,
-                grid_width: 8.0,
-                discount: 0.9,
-            };
-            ql_rates::try_price_g2_bermudan_fft(&s).unwrap().price.val()
-        },
+        "2D G2++ Bermudan FFT & Cheyette-CIR COS 7-param central FD vs single-pass Dual<7> AD",
+        light_cfg(scale),
+        1e-6,
+        x0,
+        h,
+        eval::<f64>,
+        eval::<Dual<7>>,
     )
 }
 
 pub fn benchmark_mbs_cmo_burnout_rqmc_oas_krd(scale: usize) -> ComparisonRow {
-    repeatability!(
+    fn eval<T: Real>(x: [T; 4]) -> [T; 3] {
+        let c = T::from_f64;
+        let spec = ql_fixed_income::StochasticMbsCmoSpec {
+            initial_principal: c(100.0),
+            wac: c(0.060),
+            pass_through_coupon: c(0.055),
+            maturity_months: 36,
+            wala_months: 0,
+            curve_pillar_times: vec![1.0, 2.0, 3.0],
+            curve_zero_rates: vec![x[0], x[1], x[1] + c(0.002)],
+            hw_mean_reversion: c(0.05),
+            hw_short_rate_vol: x[2],
+            mortgage_spread: c(0.012),
+            base_cpr: c(0.06),
+            max_refi_cpr: c(0.28),
+            refi_steepness: c(120.0),
+            refi_threshold: c(0.005),
+            burnout_rate: c(0.35),
+            burnout_floor: c(0.45),
+            pool_oas: x[3],
+            num_paths: 32,
+            krd_bump_bps: 10.0,
+            tranches: vec![
+                ql_fixed_income::StochasticCmoTrancheSpec {
+                    name: "SEQ-A".into(),
+                    kind: ql_fixed_income::StochasticCmoTrancheKind::Sequential,
+                    initial_balance: c(60.0),
+                    coupon_rate: c(0.055),
+                    priority: 0,
+                },
+                ql_fixed_income::StochasticCmoTrancheSpec {
+                    name: "SEQ-B".into(),
+                    kind: ql_fixed_income::StochasticCmoTrancheKind::Sequential,
+                    initial_balance: c(40.0),
+                    coupon_rate: c(0.055),
+                    priority: 1,
+                },
+            ],
+        };
+        let r = ql_fixed_income::try_price_stochastic_cmo_waterfall(&spec).unwrap();
+        [r.pool_price, r.tranches[0].price, r.tranches[1].price]
+    }
+    let x0 = [0.032, 0.036, 0.009, 0.004];
+    let h = [1e-5; 4];
+    run_dual_fd_comparison(
         "193_mbs_cmo_burnout_rqmc_oas_krd",
-        "CMO waterfall pricing with burnout and a fixed OAS",
-        scale,
-        1e-10,
-        || {
-            let s = ql_fixed_income::MbsPathOasSpec {
-                principal: 1_000_000.0,
-                coupon: 0.04,
-                periods: 24,
-                dt: 1.0 / 12.0,
-                base_rate: 0.03,
-                volatility: 0.01,
-                burnout: 2.0,
-                tranche_targets: vec![500_000.0, 500_000.0],
-                classes: vec![
-                    ql_fixed_income::CmoClass::Pac,
-                    ql_fixed_income::CmoClass::Support,
-                ],
-                oas: 0.001,
-            };
-            ql_fixed_income::try_price_mbs_cmo_path_oas(&s)
-                .unwrap()
-                .price
-                .val()
-        },
+        "Stochastic Hull-White Agency MBS/CMO waterfall 4-param central FD vs single-pass Dual<4> AD",
+        light_cfg(scale),
+        1e-4,
+        x0,
+        h,
+        eval::<f64>,
+        eval::<Dual<4>>,
     )
 }

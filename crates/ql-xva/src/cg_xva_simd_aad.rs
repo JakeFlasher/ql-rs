@@ -35,7 +35,7 @@ use crate::cg_xva_sensi::{
     CgXvaValuation, MvaDimMode, time_in_interval, time_tol,
 };
 use ql_ad::{CONST_IDX, F64x8, SimdAdjointAccumulator, SimdAdjointResult, SimdTapeScope, TapeVar8};
-use ql_curves::YieldTermStructure;
+use ql_curves::{YieldTermStructure, ZeroCurve};
 use ql_models::{CrossAssetModel, CrossAssetStepPropagator, IrLgm1fParametrization};
 
 /// SIMD lane width of [`ql_ad::ArenaTape<F64x8>`].
@@ -162,25 +162,25 @@ impl CgXvaEngine {
 // 8-Lane SIMD Tape Inputs, Curves, Prefix Discount/Zeta Caches, and Propagator
 // ---------------------------------------------------------------------------
 
-struct SimdTapeInputHandles {
-    zero_rates: Vec<Vec<TapeVar8>>,
-    fx_spots: Vec<TapeVar8>,
-    ir_vols: Vec<TapeVar8>,
-    ir_lgm_alphas: Vec<Vec<TapeVar8>>,
-    fx_vols: Vec<TapeVar8>,
-    cpty_hazard_rates: Vec<TapeVar8>,
-    own_hazard_rates: Vec<TapeVar8>,
-    funding_borrow_spread: TapeVar8,
-    funding_lend_spread: TapeVar8,
-    im_funding_spread: TapeVar8,
-    inf_zero_rates: Vec<Vec<TapeVar8>>,
-    inf_vols: Vec<TapeVar8>,
-    cr_hazard_rates: Vec<Vec<TapeVar8>>,
-    cr_vols: Vec<TapeVar8>,
+pub(crate) struct SimdTapeInputHandles {
+    pub(crate) zero_rates: Vec<Vec<TapeVar8>>,
+    pub(crate) fx_spots: Vec<TapeVar8>,
+    pub(crate) ir_vols: Vec<TapeVar8>,
+    pub(crate) ir_lgm_alphas: Vec<Vec<TapeVar8>>,
+    pub(crate) fx_vols: Vec<TapeVar8>,
+    pub(crate) cpty_hazard_rates: Vec<TapeVar8>,
+    pub(crate) own_hazard_rates: Vec<TapeVar8>,
+    pub(crate) funding_borrow_spread: TapeVar8,
+    pub(crate) funding_lend_spread: TapeVar8,
+    pub(crate) im_funding_spread: TapeVar8,
+    pub(crate) inf_zero_rates: Vec<Vec<TapeVar8>>,
+    pub(crate) inf_vols: Vec<TapeVar8>,
+    pub(crate) cr_hazard_rates: Vec<Vec<TapeVar8>>,
+    pub(crate) cr_vols: Vec<TapeVar8>,
 }
 
 impl SimdTapeInputHandles {
-    fn flat_vol_deltas(&self, layout: &VolParamLayout) -> Vec<TapeVar8> {
+    pub(crate) fn flat_vol_deltas(&self, layout: &VolParamLayout) -> Vec<TapeVar8> {
         let mut flat = Vec::with_capacity(layout.total_vols);
         for (c, alphas) in self.ir_lgm_alphas.iter().enumerate() {
             if alphas.is_empty() {
@@ -199,7 +199,7 @@ impl SimdTapeInputHandles {
     }
 }
 
-fn register_simd_tape_inputs(
+pub(crate) fn register_simd_tape_inputs(
     market: &CgXvaMarketInputs<f64>,
     extensions: &CgXvaMarketExtensions<f64>,
 ) -> SimdTapeInputHandles {
@@ -294,14 +294,14 @@ fn register_simd_tape_inputs(
 
 /// Continuously-compounded linear-zero curve over 8-lane [`TapeVar8`], matching
 /// [`ql_curves::ZeroCurve`] (including linear extrapolation outside endpoints).
-struct SimdZeroCurve {
-    times: Vec<f64>,
-    zero_rates: Vec<TapeVar8>,
+pub(crate) struct SimdZeroCurve {
+    pub(crate) times: Vec<f64>,
+    pub(crate) zero_rates: Vec<TapeVar8>,
 }
 
 impl SimdZeroCurve {
     #[inline]
-    fn zero_rate(&self, t: f64) -> TapeVar8 {
+    pub(crate) fn zero_rate(&self, t: f64) -> TapeVar8 {
         let n = self.times.len().min(self.zero_rates.len());
         if n == 0 {
             return TapeVar8::zero();
@@ -322,7 +322,7 @@ impl SimdZeroCurve {
     }
 
     #[inline]
-    fn discount_factor(&self, t: f64) -> TapeVar8 {
+    pub(crate) fn discount_factor(&self, t: f64) -> TapeVar8 {
         if t == 0.0 {
             TapeVar8::one()
         } else {
@@ -333,13 +333,13 @@ impl SimdZeroCurve {
 
 /// Piecewise-constant hazard curve over 8-lane [`TapeVar8`], matching
 /// [`crate::cg_xva_sensi::CgXvaHazardCurveSpec::survival_probability`].
-struct SimdHazardCurve {
-    pillar_times: Vec<f64>,
-    hazard_rates: Vec<TapeVar8>,
+pub(crate) struct SimdHazardCurve {
+    pub(crate) pillar_times: Vec<f64>,
+    pub(crate) hazard_rates: Vec<TapeVar8>,
 }
 
 impl SimdHazardCurve {
-    fn survival_probability(&self, t: f64) -> TapeVar8 {
+    pub(crate) fn survival_probability(&self, t: f64) -> TapeVar8 {
         let len = self.pillar_times.len().min(self.hazard_rates.len());
         if !t.is_finite() || t <= 0.0 || len == 0 {
             return TapeVar8::one();
@@ -368,22 +368,23 @@ impl SimdHazardCurve {
 /// Prefix-recorded cache of $P_c(0, t)$ across every simulation, exposure, exercise,
 /// start, and payment time so curve interpolation & exponentiation are recorded once
 /// before [`SimdTapeScope::set_mark`].
-struct SimdDiscountCache {
-    times: Vec<f64>,
-    dfs: Vec<Vec<TapeVar8>>,
+pub(crate) struct SimdDiscountCache {
+    pub(crate) times: Vec<f64>,
+    pub(crate) dfs: Vec<Vec<TapeVar8>>,
 }
 
 impl SimdDiscountCache {
-    fn build(
+    pub(crate) fn build_from_parts(
         curves: &[SimdZeroCurve],
-        pass1: &CgXvaPass1State,
+        sim_times: &[f64],
+        berm_policies: &[crate::cg_xva_sensi::FittedBermudanPolicy],
         trades: &[CgXvaTradeSpec],
         exposure_times: &[f64],
     ) -> Self {
-        let mut times = Vec::with_capacity(pass1.grid.times.len() + exposure_times.len() + 32);
+        let mut times = Vec::with_capacity(sim_times.len() + exposure_times.len() + 32);
         let push = |buf: &mut Vec<f64>, t: f64| buf.push(if t == 0.0 { 0.0 } else { t });
         push(&mut times, 0.0);
-        pass1.grid.times.iter().for_each(|&t| push(&mut times, t));
+        sim_times.iter().for_each(|&t| push(&mut times, t));
         exposure_times.iter().for_each(|&t| push(&mut times, t));
         for tr in trades {
             match tr {
@@ -423,7 +424,7 @@ impl SimdDiscountCache {
                 }
             }
         }
-        for pol in &pass1.berm_policies {
+        for pol in berm_policies {
             pol.ex_times.iter().for_each(|&te| push(&mut times, te));
             for sw in &pol.ex_swaps {
                 push(&mut times, sw.start_time);
@@ -440,7 +441,7 @@ impl SimdDiscountCache {
     }
 
     #[inline]
-    fn get(&self, curves: &[SimdZeroCurve], ccy_idx: usize, t: f64) -> TapeVar8 {
+    pub(crate) fn get(&self, curves: &[SimdZeroCurve], ccy_idx: usize, t: f64) -> TapeVar8 {
         let key = if t == 0.0 { 0.0 } else { t };
         match self.times.binary_search_by(|a| a.total_cmp(&key)) {
             Ok(idx) => self.dfs[ccy_idx][idx],
@@ -490,14 +491,14 @@ impl SimdZetaCurrency {
 /// ($\zeta_c(t) = (\sigma^{\mathrm{IR}}_c)^2 \tilde{\zeta}_c(t)$) and multi-bucket
 /// piecewise-constant LGM1F ($\zeta_c(t) = \sum_{k=0}^{n_c - 1} \alpha_{c, k}^2 \Delta_{c, k}(t)$)
 /// with pure-`f64` bucket overlaps recorded once before [`SimdTapeScope::set_mark`].
-struct SimdZetaCache {
+pub(crate) struct SimdZetaCache {
     times: Vec<f64>,
     currencies: Vec<SimdZetaCurrency>,
     zetas: Vec<Vec<TapeVar8>>,
 }
 
 impl SimdZetaCache {
-    fn build(
+    pub(crate) fn build(
         market: &CgXvaMarketInputs<f64>,
         extensions: &CgXvaMarketExtensions<f64>,
         handles: &SimdTapeInputHandles,
@@ -532,7 +533,7 @@ impl SimdZetaCache {
     }
 
     #[inline]
-    fn get(&self, ccy_idx: usize, t: f64) -> TapeVar8 {
+    pub(crate) fn get(&self, ccy_idx: usize, t: f64) -> TapeVar8 {
         if t <= 0.0 {
             return TapeVar8::zero();
         }
@@ -548,7 +549,7 @@ impl SimdZetaCache {
 /// [`ql_models::CrossAssetStep`]. Curve-dependent FX carry drifts and vol-dependent
 /// drifts/Cholesky diffusion factors carry active prefix `TapeVar8` nodes; IR transition
 /// matrices $A_k$ remain pure `f64` constants.
-struct SimdCrossAssetStep {
+pub(crate) struct SimdCrossAssetStep {
     state_dim: usize,
     active_rank: usize,
     a_matrix: Vec<f64>,
@@ -558,7 +559,7 @@ struct SimdCrossAssetStep {
 
 impl SimdCrossAssetStep {
     #[inline]
-    fn advance(&self, curr: &[TapeVar8], draws: &[TapeVar8], next: &mut [TapeVar8]) {
+    pub(crate) fn advance(&self, curr: &[TapeVar8], draws: &[TapeVar8], next: &mut [TapeVar8]) {
         let d = self.state_dim;
         let cols = self.active_rank.min(draws.len());
         let acc_add = |acc: TapeVar8, term: TapeVar8| {
@@ -611,24 +612,27 @@ impl SimdCrossAssetStep {
     }
 }
 
-struct SimdCrossAssetPropagator {
+pub(crate) struct SimdCrossAssetPropagator {
     steps: Vec<SimdCrossAssetStep>,
 }
 
 impl SimdCrossAssetPropagator {
-    fn from_f64_propagator(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_f64_propagator_with_params(
         prop_f64: &CrossAssetStepPropagator<f64>,
-        pass1: &CgXvaPass1State,
+        cam_f64: &CrossAssetModel<f64>,
+        curves_f64: &[ql_curves::ZeroCurve<f64>],
+        sim_times: &[f64],
         curves_8: &[SimdZeroCurve],
         df_cache: &SimdDiscountCache,
         vol_deltas: &[TapeVar8],
         vol_jacs: &PropagatorVolJacobians,
     ) -> Self {
-        let n_ccy = pass1.cam_f64.num_currencies();
+        let n_ccy = cam_f64.num_currencies();
         let n_vol = vol_jacs.n_vol;
         let mut steps = Vec::with_capacity(prop_f64.num_steps());
         for (k, step_f64) in prop_f64.steps().iter().enumerate() {
-            let (s, t) = (pass1.grid.times[k], pass1.grid.times[k + 1]);
+            let (s, t) = (sim_times[k], sim_times[k + 1]);
             let d = step_f64.state_dim;
             let mut drift: Vec<TapeVar8> = step_f64
                 .drift
@@ -638,16 +642,16 @@ impl SimdCrossAssetPropagator {
             if n_ccy > 1 {
                 let dom_ratio_8 = df_cache.get(curves_8, 0, s) / df_cache.get(curves_8, 0, t);
                 let dom_ratio_f =
-                    pass1.curves_f64[0].discount_factor(s) / pass1.curves_f64[0].discount_factor(t);
+                    curves_f64[0].discount_factor(s) / curves_f64[0].discount_factor(t);
                 for j in 0..(n_ccy - 1) {
                     let ccy = j + 1;
-                    let p_fx = pass1.cam_f64.fx_state_idx(j);
+                    let p_fx = cam_f64.fx_state_idx(j);
                     let carry_8 = (dom_ratio_8
                         * (df_cache.get(curves_8, ccy, t) / df_cache.get(curves_8, ccy, s)))
                     .ln();
                     let carry_f = (dom_ratio_f
-                        * (pass1.curves_f64[ccy].discount_factor(t)
-                            / pass1.curves_f64[ccy].discount_factor(s)))
+                        * (curves_f64[ccy].discount_factor(t)
+                            / curves_f64[ccy].discount_factor(s)))
                     .ln();
                     drift[p_fx] = carry_8 + (step_f64.drift[p_fx] - carry_f);
                 }
@@ -692,7 +696,7 @@ impl SimdCrossAssetPropagator {
     }
 
     #[inline]
-    fn step(&self, k: usize) -> &SimdCrossAssetStep {
+    pub(crate) fn step(&self, k: usize) -> &SimdCrossAssetStep {
         &self.steps[k]
     }
 }
@@ -701,12 +705,12 @@ impl SimdCrossAssetPropagator {
 // 8-Lane SIMD Trade Valuation Context under Q^{N_0}
 // ---------------------------------------------------------------------------
 
-struct SimdPricingCtx<'a> {
-    cam: &'a CrossAssetModel<f64>,
-    curves: &'a [SimdZeroCurve],
-    df_cache: &'a SimdDiscountCache,
-    zeta_cache: &'a SimdZetaCache,
-    precomp: &'a TradeEvalPrecomp<TapeVar8>,
+pub(crate) struct SimdPricingCtx<'a> {
+    pub(crate) cam: &'a CrossAssetModel<f64>,
+    pub(crate) curves: &'a [SimdZeroCurve],
+    pub(crate) df_cache: &'a SimdDiscountCache,
+    pub(crate) zeta_cache: &'a SimdZetaCache,
+    pub(crate) precomp: &'a TradeEvalPrecomp<TapeVar8>,
 }
 
 impl SimdPricingCtx<'_> {
@@ -844,7 +848,7 @@ impl SimdPricingCtx<'_> {
         unit_pv * notional
     }
 
-    fn eval_vanilla_swap(
+    pub(crate) fn eval_vanilla_swap(
         &self,
         s: &CamVanillaSwap<f64>,
         t_m: f64,
@@ -885,7 +889,7 @@ impl SimdPricingCtx<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_trade(
+    pub(crate) fn eval_trade(
         &self,
         trade_idx: usize,
         trade: &CgXvaTradeSpec,
@@ -1218,7 +1222,7 @@ impl SimdPricingCtx<'_> {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    fn eval_vanilla_swap_cashflows_in_interval(
+    pub(crate) fn eval_vanilla_swap_cashflows_in_interval(
         &self,
         s: &CamVanillaSwap<f64>,
         t_lo: f64,
@@ -1339,7 +1343,7 @@ impl SimdPricingCtx<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_trade_cashflows_in_interval(
+    pub(crate) fn eval_trade_cashflows_in_interval(
         &self,
         trade_idx: usize,
         trade: &CgXvaTradeSpec,
@@ -1624,7 +1628,7 @@ impl SimdPricingCtx<'_> {
 }
 
 #[inline]
-fn eval_numeraire_simd(
+pub(crate) fn eval_numeraire_simd(
     ht: f64,
     half_h2_z: TapeVar8,
     df_t: TapeVar8,
@@ -1642,17 +1646,17 @@ fn eval_numeraire_simd(
 // Per-Chunk Masked Adjoint Propagation & Deterministic Lane Reduction
 // ---------------------------------------------------------------------------
 
-struct ChunkSweepCtx {
-    chunk_base_len: usize,
-    mark: usize,
-    base_path: usize,
-    valid_lanes: usize,
-    n_paths: usize,
-    active_seed: F64x8,
+pub(crate) struct ChunkSweepCtx {
+    pub(crate) chunk_base_len: usize,
+    pub(crate) mark: usize,
+    pub(crate) base_path: usize,
+    pub(crate) valid_lanes: usize,
+    pub(crate) n_paths: usize,
+    pub(crate) active_seed: F64x8,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn propagate_chunk_metric(
+pub(crate) fn propagate_chunk_metric(
     acc: &mut SimdAdjointAccumulator,
     ctx: &ChunkSweepCtx,
     peak_tape_ops: &mut usize,
@@ -1664,6 +1668,7 @@ fn propagate_chunk_metric(
     state_dim: usize,
     alpha_beta: Option<(&[f64], &[f64])>,
     cf_cot: Option<&[f64]>,
+    extra_pairs: &[(&[TapeVar8], &[f64])],
     gamma_state: Option<&[f64]>,
     berm_seeds: &[(TapeVar8, F64x8)],
 ) -> Result<(), CamAmcCubeError> {
@@ -1713,6 +1718,27 @@ fn propagate_chunk_metric(
             }
         }
     }
+    for &(vars, wts) in extra_pairs {
+        if vars.is_empty() || wts.is_empty() {
+            continue;
+        }
+        for (m, &var) in vars.iter().enumerate() {
+            if var.idx == CONST_IDX {
+                continue;
+            }
+            let mut w_arr = [0.0_f64; CG_XVA_SIMD_LANES];
+            let mut nz = false;
+            for lane in 0..ctx.valid_lanes {
+                let w = wts[m * ctx.n_paths + ctx.base_path + lane];
+                w_arr[lane] = w;
+                nz |= w != 0.0;
+            }
+            if nz {
+                any_nonzero = true;
+                push_term(&mut lin, var * F64x8::from_array(w_arr));
+            }
+        }
+    }
     if let Some(gs) = gamma_state
         && !gs.is_empty()
     {
@@ -1752,7 +1778,7 @@ fn propagate_chunk_metric(
     })
 }
 
-fn extract_extended_gradient_bundle_from_simd(
+pub(crate) fn extract_extended_gradient_bundle_from_simd(
     adj: &SimdAdjointResult,
     handles: &SimdTapeInputHandles,
 ) -> Result<CgXvaExtendedGradientBundle, CamAmcCubeError> {
@@ -1843,6 +1869,451 @@ type SimdPass2Output = (
     usize,
 );
 
+pub(crate) struct SimdTapeCurves {
+    pub(crate) curves: Vec<SimdZeroCurve>,
+    pub(crate) inf_curves: Vec<SimdZeroCurve>,
+    pub(crate) cr_hazards: Vec<SimdHazardCurve>,
+    pub(crate) cpty_hazard: SimdHazardCurve,
+    pub(crate) own_hazard: SimdHazardCurve,
+}
+
+impl SimdTapeCurves {
+    pub(crate) fn build(
+        market: &CgXvaMarketInputs<f64>,
+        extensions: &CgXvaMarketExtensions<f64>,
+        handles: &SimdTapeInputHandles,
+    ) -> Self {
+        Self {
+            curves: market
+                .zero_curves
+                .iter()
+                .zip(&handles.zero_rates)
+                .map(|(spec, vars)| SimdZeroCurve {
+                    times: spec.pillar_times.clone(),
+                    zero_rates: vars.clone(),
+                })
+                .collect(),
+            inf_curves: extensions
+                .inflation_factors
+                .iter()
+                .zip(&handles.inf_zero_rates)
+                .map(|(inf, vars)| SimdZeroCurve {
+                    times: inf.zero_curve.pillar_times.clone(),
+                    zero_rates: vars.clone(),
+                })
+                .collect(),
+            cr_hazards: extensions
+                .credit_factors
+                .iter()
+                .zip(&handles.cr_hazard_rates)
+                .map(|(cr, vars)| SimdHazardCurve {
+                    pillar_times: cr.hazard_curve.pillar_times.clone(),
+                    hazard_rates: vars.clone(),
+                })
+                .collect(),
+            cpty_hazard: SimdHazardCurve {
+                pillar_times: market.cpty_hazard.pillar_times.clone(),
+                hazard_rates: handles.cpty_hazard_rates.clone(),
+            },
+            own_hazard: SimdHazardCurve {
+                pillar_times: market.own_hazard.pillar_times.clone(),
+                hazard_rates: handles.own_hazard_rates.clone(),
+            },
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_simd_chunk_states(
+    prop_8: Option<&SimdCrossAssetPropagator>,
+    grid: &crate::cg_xva_sensi::CgSimulationGrid<f64>,
+    step_offsets: &[usize],
+    x0_8: &[TapeVar8],
+    h0_sim: &[f64],
+    half_h2_z0_sim: &[TapeVar8],
+    df0_sim: &[TapeVar8],
+    z0_idx: usize,
+    base_path: usize,
+    valid_lanes: usize,
+    curr_8: &mut [TapeVar8],
+    next_8: &mut [TapeVar8],
+    z_8: &mut [TapeVar8],
+    states_chunk: &mut [TapeVar8],
+    num_chunk: &mut [TapeVar8],
+) {
+    let state_dim = x0_8.len();
+    states_chunk[..state_dim].copy_from_slice(x0_8);
+    num_chunk[0] = TapeVar8::one();
+    if let Some(prop) = prop_8 {
+        curr_8.copy_from_slice(x0_8);
+        for (k, &rank) in grid.step_ranks.iter().enumerate() {
+            let step_off = step_offsets[k];
+            for (r, z_slot) in z_8.iter_mut().enumerate().take(rank) {
+                let mut lanes = [0.0_f64; CG_XVA_SIMD_LANES];
+                for (lane, lane_slot) in lanes.iter_mut().enumerate().take(valid_lanes) {
+                    *lane_slot = grid.draws[(base_path + lane) * grid.total_dim + step_off + r];
+                }
+                *z_slot = TapeVar8::from_simd(F64x8::from_array(lanes));
+            }
+            prop.step(k).advance(curr_8, &z_8[..rank], next_8);
+            states_chunk[(k + 1) * state_dim..(k + 2) * state_dim].copy_from_slice(next_8);
+            num_chunk[k + 1] = eval_numeraire_simd(
+                h0_sim[k + 1],
+                half_h2_z0_sim[k + 1],
+                df0_sim[k + 1],
+                grid.times[k + 1],
+                next_8[z0_idx],
+            );
+            curr_8.swap_with_slice(next_8);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_berm_physical_simd_step(
+    pricing: &SimdPricingCtx<'_>,
+    berm_policies: &[crate::cg_xva_sensi::FittedBermudanPolicy],
+    sim_times: &[f64],
+    states_chunk: &[TapeVar8],
+    num_chunk: &[TapeVar8],
+    sim_k: usize,
+    base_path: usize,
+    valid_lanes: usize,
+    prev_t: f64,
+    t_m: f64,
+    t_date_lo: Option<f64>,
+    n0_m: TapeVar8,
+    v: &mut TapeVar8,
+    cf: &mut TapeVar8,
+    mut cfd: Option<&mut TapeVar8>,
+) {
+    if t_m <= time_tol(0.0) || berm_policies.is_empty() {
+        return;
+    }
+    let state_dim = pricing.cam.state_dim();
+    let st = &states_chunk[sim_k * state_dim..(sim_k + 1) * state_dim];
+    let reset_state =
+        |ccy, ts| lookup_ir_reset_state(sim_times, states_chunk, state_dim, pricing.cam, ccy, ts);
+    for pol in berm_policies {
+        if !matches!(pol.settlement, BermudanSettlement::Physical) {
+            continue;
+        }
+        for j in 0..pol.ex_times.len() {
+            if pol.ex_sim_indices[j] > sim_k {
+                continue;
+            }
+            let mut cond_arr = [-1.0_f64; CG_XVA_SIMD_LANES];
+            let mut any_lane = false;
+            for (lane, cond_slot) in cond_arr.iter_mut().enumerate().take(valid_lanes) {
+                if pol.tau_star[base_path + lane] == Some(j) {
+                    *cond_slot = 1.0;
+                    any_lane = true;
+                }
+            }
+            if any_lane {
+                let cond_mask = TapeVar8::from_array(cond_arr);
+                let swap_j = pricing.eval_vanilla_swap(&pol.ex_swaps[j], t_m, st, reset_state);
+                *v += cond_mask.select_ge_zero(swap_j, TapeVar8::zero());
+                if t_m > prev_t {
+                    let cf_j = pricing.eval_vanilla_swap_cashflows_in_interval(
+                        &pol.ex_swaps[j],
+                        prev_t.max(pol.ex_times[j]),
+                        t_m,
+                        sim_times,
+                        states_chunk,
+                        num_chunk,
+                        n0_m,
+                    );
+                    *cf += cond_mask.select_ge_zero(cf_j, TapeVar8::zero());
+                }
+                if let (Some(tl), Some(dst)) = (t_date_lo, cfd.as_deref_mut()) {
+                    let cf_j = pricing.eval_vanilla_swap_cashflows_in_interval(
+                        &pol.ex_swaps[j],
+                        tl.max(pol.ex_times[j]),
+                        t_m,
+                        sim_times,
+                        states_chunk,
+                        num_chunk,
+                        n0_m,
+                    );
+                    *dst += cond_mask.select_ge_zero(cf_j, TapeVar8::zero());
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_berm_exercise_seeds_simd(
+    pricing: &SimdPricingCtx<'_>,
+    berm_policies: &[crate::cg_xva_sensi::FittedBermudanPolicy],
+    omega_cva: &[Vec<f64>],
+    omega_tot: &[Vec<f64>],
+    omega_t0: &[Vec<f64>],
+    n_paths: usize,
+    base_path: usize,
+    valid_lanes: usize,
+    states_chunk: &[TapeVar8],
+    num_chunk: &[TapeVar8],
+    seeds_cva: &mut Vec<(TapeVar8, F64x8)>,
+    seeds_tot: &mut Vec<(TapeVar8, F64x8)>,
+    seeds_t0: &mut Vec<(TapeVar8, F64x8)>,
+) {
+    let state_dim = pricing.cam.state_dim();
+    seeds_cva.clear();
+    seeds_tot.clear();
+    seeds_t0.clear();
+    for (bi, pol) in berm_policies.iter().enumerate() {
+        for j in 0..pol.ex_times.len() {
+            let (mut wc_arr, mut wt_arr, mut w0_arr) = (
+                [0.0_f64; CG_XVA_SIMD_LANES],
+                [0.0_f64; CG_XVA_SIMD_LANES],
+                [0.0_f64; CG_XVA_SIMD_LANES],
+            );
+            let (mut any_c, mut any_t, mut any_0) = (false, false, false);
+            for lane in 0..valid_lanes {
+                let idx = j * n_paths + base_path + lane;
+                let (wc, wt, w0) = (omega_cva[bi][idx], omega_tot[bi][idx], omega_t0[bi][idx]);
+                if wc != 0.0 {
+                    wc_arr[lane] = wc;
+                    any_c = true;
+                }
+                if wt != 0.0 {
+                    wt_arr[lane] = wt;
+                    any_t = true;
+                }
+                if w0 != 0.0 {
+                    w0_arr[lane] = w0;
+                    any_0 = true;
+                }
+            }
+            if any_c || any_t || any_0 {
+                let sk = pol.ex_sim_indices[j];
+                let pv = pricing.eval_vanilla_swap(
+                    &pol.ex_swaps[j],
+                    pol.ex_times[j],
+                    &states_chunk[sk * state_dim..(sk + 1) * state_dim],
+                    |_, _| None,
+                );
+                let y_ex = pv / num_chunk[sk];
+                if any_c {
+                    seeds_cva.push((y_ex, F64x8::from_array(wc_arr)));
+                }
+                if any_t {
+                    seeds_tot.push((y_ex, F64x8::from_array(wt_arr)));
+                }
+                if any_0 {
+                    seeds_t0.push((y_ex, F64x8::from_array(w0_arr)));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct SimdPass2Prefix {
+    pub(crate) handles: SimdTapeInputHandles,
+    pub(crate) tc: SimdTapeCurves,
+    pub(crate) extra_vars: Vec<TapeVar8>,
+    pub(crate) p_deltas: Vec<TapeVar8>,
+    pub(crate) df_cache: SimdDiscountCache,
+    pub(crate) zeta_cache: SimdZetaCache,
+    pub(crate) precomp_8: TradeEvalPrecomp<TapeVar8>,
+    pub(crate) x0_8: Vec<TapeVar8>,
+    pub(crate) prop_8: Option<SimdCrossAssetPropagator>,
+    pub(crate) df0_8: Vec<TapeVar8>,
+    pub(crate) sc_8: Vec<TapeVar8>,
+    pub(crate) sb_8: Vec<TapeVar8>,
+    pub(crate) t0_8: TapeVar8,
+    pub(crate) h0_sim: Vec<f64>,
+    pub(crate) half_h2_z0_sim: Vec<TapeVar8>,
+    pub(crate) df0_sim: Vec<TapeVar8>,
+    pub(crate) step_offsets: Vec<usize>,
+}
+
+impl SimdPass2Prefix {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build(
+        market: &CgXvaMarketInputs<f64>,
+        extensions: &CgXvaMarketExtensions<f64>,
+        cam: &CrossAssetModel<f64>,
+        curves: &[ZeroCurve<f64>],
+        layout: &VolParamLayout,
+        grid: &crate::cg_xva_sensi::CgSimulationGrid<f64>,
+        trades: &[CgXvaTradeSpec],
+        berm_policies: &[crate::cg_xva_sensi::FittedBermudanPolicy],
+        exposure_times: &[f64],
+        extra_primals: &[f64],
+        prop_jacs: &PropagatorVolJacobians,
+        trade_jacs: &[crate::cg_xva_extensions::TradeVolJacEntry],
+    ) -> Result<Self, CamAmcCubeError> {
+        let handles = register_simd_tape_inputs(market, extensions);
+        let tc = SimdTapeCurves::build(market, extensions, &handles);
+        let extra_vars: Vec<TapeVar8> = extra_primals
+            .iter()
+            .map(|&v| SimdTapeScope::input_splat(v))
+            .collect();
+        let mut p_deltas = handles.flat_vol_deltas(layout);
+        for (&ev, &v) in extra_vars.iter().zip(extra_primals) {
+            p_deltas.push(ev - TapeVar8::from_f64(v));
+        }
+        let df_cache = SimdDiscountCache::build_from_parts(
+            &tc.curves,
+            &grid.times,
+            berm_policies,
+            trades,
+            exposure_times,
+        );
+        let zeta_cache = SimdZetaCache::build(market, extensions, &handles, &df_cache.times)?;
+        let pext = PrefixVolJacobiansExt {
+            prop: PropagatorVolJacobians {
+                n_vol: 0,
+                d_drift: Vec::new(),
+                d_l: Vec::new(),
+            },
+            trade_jacs: trade_jacs.to_vec(),
+        };
+        let precomp_8 = pext.build_simd_precomp(
+            trades,
+            |i, t| TapeVar8::one() / tc.inf_curves[i].discount_factor(t),
+            |k, t| tc.cr_hazards[k].survival_probability(t),
+            &p_deltas,
+        );
+        let mut x0_8 = vec![TapeVar8::zero(); cam.state_dim()];
+        for (j, &s) in handles.fx_spots.iter().enumerate() {
+            x0_8[cam.fx_state_idx(j)] = s.ln();
+        }
+        let prop_8 = grid.propagator.as_ref().map(|pf| {
+            SimdCrossAssetPropagator::from_f64_propagator_with_params(
+                pf,
+                cam,
+                curves,
+                &grid.times,
+                &tc.curves,
+                &df_cache,
+                &p_deltas,
+                prop_jacs,
+            )
+        });
+        let df0_8: Vec<_> = exposure_times
+            .iter()
+            .map(|&t| df_cache.get(&tc.curves, 0, t))
+            .collect();
+        let sc_8: Vec<_> = exposure_times
+            .iter()
+            .map(|&t| tc.cpty_hazard.survival_probability(t))
+            .collect();
+        let sb_8: Vec<_> = exposure_times
+            .iter()
+            .map(|&t| tc.own_hazard.survival_probability(t))
+            .collect();
+        let pricing = SimdPricingCtx {
+            cam,
+            curves: &tc.curves,
+            df_cache: &df_cache,
+            zeta_cache: &zeta_cache,
+            precomp: &precomp_8,
+        };
+        let mut t0_8 = TapeVar8::zero();
+        for (ti, tr) in trades.iter().enumerate() {
+            t0_8 += pricing.eval_trade(ti, tr, 0, 0.0, &x0_8, |idx, _| Some(x0_8[idx]));
+        }
+        let h0_sim: Vec<f64> = grid.times.iter().map(|&t| cam.ir[0].h(t)).collect();
+        let half_h2_z0_sim: Vec<TapeVar8> = grid
+            .times
+            .iter()
+            .zip(&h0_sim)
+            .map(|(&t, &ht)| zeta_cache.get(0, t) * (0.5 * ht * ht))
+            .collect();
+        let df0_sim: Vec<_> = grid
+            .times
+            .iter()
+            .map(|&t| df_cache.get(&tc.curves, 0, t))
+            .collect();
+        let mut step_offsets = Vec::with_capacity(grid.step_ranks.len());
+        let mut running_off = 0usize;
+        for &rank in &grid.step_ranks {
+            step_offsets.push(running_off);
+            running_off += rank;
+        }
+        Ok(Self {
+            handles,
+            tc,
+            extra_vars,
+            p_deltas,
+            df_cache,
+            zeta_cache,
+            precomp_8,
+            x0_8,
+            prop_8,
+            df0_8,
+            sc_8,
+            sb_8,
+            t0_8,
+            h0_sim,
+            half_h2_z0_sim,
+            df0_sim,
+            step_offsets,
+        })
+    }
+
+    pub(crate) fn pricing<'a>(&'a self, cam: &'a CrossAssetModel<f64>) -> SimdPricingCtx<'a> {
+        SimdPricingCtx {
+            cam,
+            curves: &self.tc.curves,
+            df_cache: &self.df_cache,
+            zeta_cache: &self.zeta_cache,
+            precomp: &self.precomp_8,
+        }
+    }
+}
+
+pub(crate) struct SimdChunkScratch {
+    pub(crate) states: Vec<TapeVar8>,
+    pub(crate) nums: Vec<TapeVar8>,
+    curr: Vec<TapeVar8>,
+    next: Vec<TapeVar8>,
+    z: Vec<TapeVar8>,
+}
+
+impl SimdChunkScratch {
+    pub(crate) fn new(n_sim: usize, state_dim: usize, max_rank: usize) -> Self {
+        Self {
+            states: vec![TapeVar8::zero(); n_sim * state_dim],
+            nums: vec![TapeVar8::one(); n_sim],
+            curr: vec![TapeVar8::zero(); state_dim],
+            next: vec![TapeVar8::zero(); state_dim],
+            z: vec![TapeVar8::zero(); max_rank],
+        }
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        prefix: &SimdPass2Prefix,
+        grid: &crate::cg_xva_sensi::CgSimulationGrid<f64>,
+        z0_idx: usize,
+        base_path: usize,
+        valid_lanes: usize,
+    ) {
+        advance_simd_chunk_states(
+            prefix.prop_8.as_ref(),
+            grid,
+            &prefix.step_offsets,
+            &prefix.x0_8,
+            &prefix.h0_sim,
+            &prefix.half_h2_z0_sim,
+            &prefix.df0_sim,
+            z0_idx,
+            base_path,
+            valid_lanes,
+            &mut self.curr,
+            &mut self.next,
+            &mut self.z,
+            &mut self.states,
+            &mut self.nums,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_pass2_simd(
     market: &CgXvaMarketInputs<f64>,
@@ -1857,119 +2328,21 @@ fn run_pass2_simd(
     let (n_sim, nt) = (pass1.grid.times.len(), exposure_times.len());
     let (state_dim, z0_idx) = (pass1.cam_f64.state_dim(), pass1.cam_f64.ir_state_idx(0));
 
-    // 1. Prefix recording: market/vol inputs, curves, discount & zeta caches, hazards,
-    //    trade vol-integral linearizers, step propagator, and t0 MtM.
-    let handles = register_simd_tape_inputs(market, extensions);
-    let curves_8: Vec<SimdZeroCurve> = market
-        .zero_curves
-        .iter()
-        .zip(&handles.zero_rates)
-        .map(|(spec, vars)| SimdZeroCurve {
-            times: spec.pillar_times.clone(),
-            zero_rates: vars.clone(),
-        })
-        .collect();
-    let inf_curves_8: Vec<SimdZeroCurve> = extensions
-        .inflation_factors
-        .iter()
-        .zip(&handles.inf_zero_rates)
-        .map(|(inf, vars)| SimdZeroCurve {
-            times: inf.zero_curve.pillar_times.clone(),
-            zero_rates: vars.clone(),
-        })
-        .collect();
-    let cr_hazards_8: Vec<SimdHazardCurve> = extensions
-        .credit_factors
-        .iter()
-        .zip(&handles.cr_hazard_rates)
-        .map(|(cr, vars)| SimdHazardCurve {
-            pillar_times: cr.hazard_curve.pillar_times.clone(),
-            hazard_rates: vars.clone(),
-        })
-        .collect();
-    let cpty_hazard_8 = SimdHazardCurve {
-        pillar_times: market.cpty_hazard.pillar_times.clone(),
-        hazard_rates: handles.cpty_hazard_rates.clone(),
-    };
-    let own_hazard_8 = SimdHazardCurve {
-        pillar_times: market.own_hazard.pillar_times.clone(),
-        hazard_rates: handles.own_hazard_rates.clone(),
-    };
-    let df_cache = SimdDiscountCache::build(&curves_8, pass1, trades, exposure_times);
-    let zeta_cache = SimdZetaCache::build(market, extensions, &handles, &df_cache.times)?;
-    let vol_deltas = handles.flat_vol_deltas(&pass1.layout);
-    let precomp_8 = prefix_jacs.build_simd_precomp(
+    let pfx = SimdPass2Prefix::build(
+        market,
+        extensions,
+        &pass1.cam_f64,
+        &pass1.curves_f64,
+        &pass1.layout,
+        &pass1.grid,
         trades,
-        |inf_idx, t| TapeVar8::one() / inf_curves_8[inf_idx].discount_factor(t),
-        |cr_idx, t| cr_hazards_8[cr_idx].survival_probability(t),
-        &vol_deltas,
-    );
-    let pricing = SimdPricingCtx {
-        cam: &pass1.cam_f64,
-        curves: &curves_8,
-        df_cache: &df_cache,
-        zeta_cache: &zeta_cache,
-        precomp: &precomp_8,
-    };
-
-    let mut x0_8 = vec![TapeVar8::zero(); state_dim];
-    for (j, &fx_spot) in handles.fx_spots.iter().enumerate() {
-        x0_8[pass1.cam_f64.fx_state_idx(j)] = fx_spot.ln();
-    }
-    let prop_8 = pass1.grid.propagator.as_ref().map(|prop_f64| {
-        SimdCrossAssetPropagator::from_f64_propagator(
-            prop_f64,
-            pass1,
-            &curves_8,
-            &df_cache,
-            &vol_deltas,
-            &prefix_jacs.prop,
-        )
-    });
-
-    let df0_8: Vec<_> = exposure_times
-        .iter()
-        .map(|&t| df_cache.get(&curves_8, 0, t))
-        .collect();
-    let sc_8: Vec<_> = exposure_times
-        .iter()
-        .map(|&t| cpty_hazard_8.survival_probability(t))
-        .collect();
-    let sb_8: Vec<_> = exposure_times
-        .iter()
-        .map(|&t| own_hazard_8.survival_probability(t))
-        .collect();
-    let mut t0_analyt_8 = TapeVar8::zero();
-    for (ti, tr) in trades.iter().enumerate() {
-        t0_analyt_8 += pricing.eval_trade(ti, tr, 0, 0.0, &x0_8, |idx, _| Some(x0_8[idx]));
-    }
-
-    let h0_sim: Vec<f64> = pass1
-        .grid
-        .times
-        .iter()
-        .map(|&t| pass1.cam_f64.ir[0].h(t))
-        .collect();
-    let half_h2_z0_sim: Vec<TapeVar8> = pass1
-        .grid
-        .times
-        .iter()
-        .zip(&h0_sim)
-        .map(|(&t, &ht)| zeta_cache.get(0, t) * (0.5 * ht * ht))
-        .collect();
-    let df0_sim: Vec<_> = pass1
-        .grid
-        .times
-        .iter()
-        .map(|&t| df_cache.get(&curves_8, 0, t))
-        .collect();
-
-    let mut step_offsets = Vec::with_capacity(pass1.grid.step_ranks.len());
-    let mut running_off = 0usize;
-    for &rank in &pass1.grid.step_ranks {
-        step_offsets.push(running_off);
-        running_off += rank;
-    }
+        &pass1.berm_policies,
+        exposure_times,
+        &[],
+        &prefix_jacs.prop,
+        &prefix_jacs.trade_jacs,
+    )?;
+    let pricing = pfx.pricing(&pass1.cam_f64);
 
     // 2. Prefix checkpoint mark and three SimdAdjointAccumulator buffers.
     SimdTapeScope::set_mark();
@@ -1988,15 +2361,7 @@ fn run_pass2_simd(
     });
 
     // 3. Stream paths in 8-path SIMD chunks with rewind_to_mark() after each chunk.
-    let (mut states_chunk, mut num_chunk) = (
-        vec![TapeVar8::zero(); n_sim * state_dim],
-        vec![TapeVar8::one(); n_sim],
-    );
-    let (mut curr_8, mut next_8, mut z_8) = (
-        vec![TapeVar8::zero(); state_dim],
-        vec![TapeVar8::zero(); state_dim],
-        vec![TapeVar8::zero(); pass1.grid.max_rank],
-    );
+    let mut scratch = SimdChunkScratch::new(n_sim, state_dim, pass1.grid.max_rank);
     let (mut v_chunk, mut cf_chunk, mut n0_chunk) = (
         vec![TapeVar8::zero(); nt],
         vec![TapeVar8::zero(); nt],
@@ -2011,45 +2376,11 @@ fn run_pass2_simd(
         active_seed_arr[..valid_lanes].fill(1.0);
         let active_seed = F64x8::from_array(active_seed_arr);
 
-        states_chunk[..state_dim].copy_from_slice(&x0_8);
-        num_chunk[0] = TapeVar8::one();
-        if let Some(prop) = &prop_8 {
-            curr_8.copy_from_slice(&x0_8);
-            for (k, &rank) in pass1.grid.step_ranks.iter().enumerate() {
-                let step_off = step_offsets[k];
-                for (r, z_slot) in z_8.iter_mut().enumerate().take(rank) {
-                    let mut lanes = [0.0_f64; CG_XVA_SIMD_LANES];
-                    for (lane, lane_slot) in lanes.iter_mut().enumerate().take(valid_lanes) {
-                        *lane_slot = pass1.grid.draws
-                            [(base_path + lane) * pass1.grid.total_dim + step_off + r];
-                    }
-                    *z_slot = TapeVar8::from_simd(F64x8::from_array(lanes));
-                }
-                prop.step(k).advance(&curr_8, &z_8[..rank], &mut next_8);
-                states_chunk[(k + 1) * state_dim..(k + 2) * state_dim].copy_from_slice(&next_8);
-                num_chunk[k + 1] = eval_numeraire_simd(
-                    h0_sim[k + 1],
-                    half_h2_z0_sim[k + 1],
-                    df0_sim[k + 1],
-                    pass1.grid.times[k + 1],
-                    next_8[z0_idx],
-                );
-                std::mem::swap(&mut curr_8, &mut next_8);
-            }
-        }
+        scratch.advance(&pfx, &pass1.grid, z0_idx, base_path, valid_lanes);
+        let (states_chunk, num_chunk) = (&scratch.states, &scratch.nums);
 
         let state_at =
-            |idx, ts| lookup_state_at_time(&pass1.grid.times, &states_chunk, state_dim, idx, ts);
-        let reset_state = |ccy, ts| {
-            lookup_ir_reset_state(
-                &pass1.grid.times,
-                &states_chunk,
-                state_dim,
-                &pass1.cam_f64,
-                ccy,
-                ts,
-            )
-        };
+            |idx, ts| lookup_state_at_time(&pass1.grid.times, states_chunk, state_dim, idx, ts);
         let mut prev_t_chunk = 0.0_f64;
         for (m, (&t_m, &sim_k)) in exposure_times
             .iter()
@@ -2071,107 +2402,49 @@ fn run_pass2_simd(
                         prev_t_chunk,
                         t_m,
                         &pass1.grid.times,
-                        &states_chunk,
-                        &num_chunk,
+                        states_chunk,
+                        num_chunk,
                         n0_m,
                     );
                 }
             }
-            if t_m > time_tol(0.0) {
-                for pol in &pass1.berm_policies {
-                    if !matches!(pol.settlement, BermudanSettlement::Physical) {
-                        continue;
-                    }
-                    for j in 0..pol.ex_times.len() {
-                        if pol.ex_sim_indices[j] > sim_k {
-                            continue;
-                        }
-                        let mut cond_arr = [-1.0_f64; CG_XVA_SIMD_LANES];
-                        let mut any_lane = false;
-                        for (lane, cond_slot) in cond_arr.iter_mut().enumerate().take(valid_lanes) {
-                            if pol.tau_star[base_path + lane] == Some(j) {
-                                *cond_slot = 1.0;
-                                any_lane = true;
-                            }
-                        }
-                        if any_lane {
-                            let cond_mask = TapeVar8::from_array(cond_arr);
-                            let swap_j =
-                                pricing.eval_vanilla_swap(&pol.ex_swaps[j], t_m, st, reset_state);
-                            v += cond_mask.select_ge_zero(swap_j, TapeVar8::zero());
-                            if dt > 0.0 {
-                                let cf_j = pricing.eval_vanilla_swap_cashflows_in_interval(
-                                    &pol.ex_swaps[j],
-                                    prev_t_chunk.max(pol.ex_times[j]),
-                                    t_m,
-                                    &pass1.grid.times,
-                                    &states_chunk,
-                                    &num_chunk,
-                                    n0_m,
-                                );
-                                cf += cond_mask.select_ge_zero(cf_j, TapeVar8::zero());
-                            }
-                        }
-                    }
-                }
-            }
+            eval_berm_physical_simd_step(
+                &pricing,
+                &pass1.berm_policies,
+                &pass1.grid.times,
+                states_chunk,
+                num_chunk,
+                sim_k,
+                base_path,
+                valid_lanes,
+                prev_t_chunk,
+                t_m,
+                None,
+                n0_m,
+                &mut v,
+                &mut cf,
+                None,
+            );
             v_chunk[m] = v;
             cf_chunk[m] = cf;
             prev_t_chunk = t_m;
         }
 
-        seeds_cva.clear();
-        seeds_tot.clear();
-        seeds_t0.clear();
-        for (bi, pol) in pass1.berm_policies.iter().enumerate() {
-            for j in 0..pol.ex_times.len() {
-                let (mut wc_arr, mut wt_arr, mut w0_arr) = (
-                    [0.0_f64; CG_XVA_SIMD_LANES],
-                    [0.0_f64; CG_XVA_SIMD_LANES],
-                    [0.0_f64; CG_XVA_SIMD_LANES],
-                );
-                let (mut any_c, mut any_t, mut any_0) = (false, false, false);
-                for lane in 0..valid_lanes {
-                    let idx = j * n_paths + base_path + lane;
-                    let (wc, wt, w0) = (
-                        pass1.omega_cva[bi][idx],
-                        pass1.omega_tot[bi][idx],
-                        pass1.omega_t0[bi][idx],
-                    );
-                    if wc != 0.0 {
-                        wc_arr[lane] = wc;
-                        any_c = true;
-                    }
-                    if wt != 0.0 {
-                        wt_arr[lane] = wt;
-                        any_t = true;
-                    }
-                    if w0 != 0.0 {
-                        w0_arr[lane] = w0;
-                        any_0 = true;
-                    }
-                }
-                if any_c || any_t || any_0 {
-                    let sk = pol.ex_sim_indices[j];
-                    let pv = pricing.eval_vanilla_swap(
-                        &pol.ex_swaps[j],
-                        pol.ex_times[j],
-                        &states_chunk[sk * state_dim..(sk + 1) * state_dim],
-                        |_, _| None,
-                    );
-                    let y_ex = pv / num_chunk[sk];
-                    if any_c {
-                        seeds_cva.push((y_ex, F64x8::from_array(wc_arr)));
-                    }
-                    if any_t {
-                        seeds_tot.push((y_ex, F64x8::from_array(wt_arr)));
-                    }
-                    if any_0 {
-                        seeds_t0.push((y_ex, F64x8::from_array(w0_arr)));
-                    }
-                }
-            }
-        }
+        collect_berm_exercise_seeds_simd(
+            &pricing,
+            &pass1.berm_policies,
+            &pass1.omega_cva,
+            &pass1.omega_tot,
+            &pass1.omega_t0,
+            n_paths,
+            base_path,
+            valid_lanes,
+            states_chunk,
+            num_chunk,
+            &mut seeds_cva,
+            &mut seeds_tot,
+            &mut seeds_t0,
+        );
 
         let chunk_base_len = SimdTapeScope::with_active(|tape| tape.len());
         peak_tape_ops = peak_tape_ops.max(chunk_base_len);
@@ -2191,11 +2464,12 @@ fn run_pass2_simd(
             &v_chunk,
             &cf_chunk,
             &n0_chunk,
-            &states_chunk,
+            states_chunk,
             &pass1.grid.exp_to_sim,
             state_dim,
             Some((&pass1.alpha_cva, &pass1.beta_cva)),
             None,
+            &[],
             None,
             &seeds_cva,
         )?;
@@ -2206,11 +2480,12 @@ fn run_pass2_simd(
             &v_chunk,
             &cf_chunk,
             &n0_chunk,
-            &states_chunk,
+            states_chunk,
             &pass1.grid.exp_to_sim,
             state_dim,
             Some((&pass1.alpha_tot, &pass1.beta_tot)),
             Some(&pass1.cf_tot),
+            &[],
             (!pass1.gamma_state_tot.is_empty()).then_some(pass1.gamma_state_tot.as_slice()),
             &seeds_tot,
         )?;
@@ -2222,11 +2497,12 @@ fn run_pass2_simd(
                 &v_chunk,
                 &cf_chunk,
                 &n0_chunk,
-                &states_chunk,
+                states_chunk,
                 &pass1.grid.exp_to_sim,
                 state_dim,
                 None,
                 None,
+                &[],
                 None,
                 &seeds_t0,
             )?;
@@ -2245,20 +2521,24 @@ fn run_pass2_simd(
             Ok::<(), CamAmcCubeError>(())
         };
         for m in 0..nt {
-            seed_prefix(&mut acc_cva, sc_8[m], pass1.d_sc_cva[m])?;
-            seed_prefix(&mut acc_cva, sb_8[m], pass1.d_sb_cva[m])?;
-            seed_prefix(&mut acc_tot, df0_8[m], pass1.d_df0_tot[m])?;
-            seed_prefix(&mut acc_tot, sc_8[m], pass1.d_sc_tot[m])?;
-            seed_prefix(&mut acc_tot, sb_8[m], pass1.d_sb_tot[m])?;
+            seed_prefix(&mut acc_cva, pfx.sc_8[m], pass1.d_sc_cva[m])?;
+            seed_prefix(&mut acc_cva, pfx.sb_8[m], pass1.d_sb_cva[m])?;
+            seed_prefix(&mut acc_tot, pfx.df0_8[m], pass1.d_df0_tot[m])?;
+            seed_prefix(&mut acc_tot, pfx.sc_8[m], pass1.d_sc_tot[m])?;
+            seed_prefix(&mut acc_tot, pfx.sb_8[m], pass1.d_sb_tot[m])?;
         }
         seed_prefix(
             &mut acc_tot,
-            handles.funding_borrow_spread,
+            pfx.handles.funding_borrow_spread,
             pass1.d_borrow_tot,
         )?;
-        seed_prefix(&mut acc_tot, handles.funding_lend_spread, pass1.d_lend_tot)?;
-        seed_prefix(&mut acc_tot, handles.im_funding_spread, pass1.d_im_tot)?;
-        seed_prefix(&mut acc_t0, t0_analyt_8, 1.0)?;
+        seed_prefix(
+            &mut acc_tot,
+            pfx.handles.funding_lend_spread,
+            pass1.d_lend_tot,
+        )?;
+        seed_prefix(&mut acc_tot, pfx.handles.im_funding_spread, pass1.d_im_tot)?;
+        seed_prefix(&mut acc_t0, pfx.t0_8, 1.0)?;
 
         acc_cva.propagate_mark_to_start(tape);
         acc_tot.propagate_mark_to_start(tape);
@@ -2272,9 +2552,9 @@ fn run_pass2_simd(
         acc_t0.into_result(),
     );
     Ok((
-        extract_extended_gradient_bundle_from_simd(&res_cva, &handles)?,
-        extract_extended_gradient_bundle_from_simd(&res_tot, &handles)?,
-        extract_extended_gradient_bundle_from_simd(&res_t0, &handles)?,
+        extract_extended_gradient_bundle_from_simd(&res_cva, &pfx.handles)?,
+        extract_extended_gradient_bundle_from_simd(&res_tot, &pfx.handles)?,
+        extract_extended_gradient_bundle_from_simd(&res_t0, &pfx.handles)?,
         prefix_tape_ops,
         peak_tape_ops,
     ))

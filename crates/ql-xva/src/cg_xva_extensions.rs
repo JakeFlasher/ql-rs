@@ -1441,6 +1441,21 @@ pub(crate) fn build_curves_and_cam_ext_with_flat_vols<T: Real>(
     layout: &VolParamLayout,
     flat_vols: &[T],
 ) -> Result<ExtendedCurvesAndCam<T>, CamAmcCubeError> {
+    let corr_f64 = extensions.resolved_correlation(market)?;
+    let corr_t: Vec<Vec<T>> = corr_f64
+        .iter()
+        .map(|row| row.iter().map(|&v| T::from_f64(v)).collect())
+        .collect();
+    build_curves_and_cam_ext_with_flat_vols_and_corr(market, extensions, layout, flat_vols, corr_t)
+}
+
+pub(crate) fn build_curves_and_cam_ext_with_flat_vols_and_corr<T: Real>(
+    market: &CgXvaMarketInputs<T>,
+    extensions: &CgXvaMarketExtensions<T>,
+    layout: &VolParamLayout,
+    flat_vols: &[T],
+    corr_t: Vec<Vec<T>>,
+) -> Result<ExtendedCurvesAndCam<T>, CamAmcCubeError> {
     let n_ccy = market.zero_curves.len();
     let mut curves = Vec::with_capacity(n_ccy);
     for spec in &market.zero_curves {
@@ -1512,11 +1527,6 @@ pub(crate) fn build_curves_and_cam_ext_with_flat_vols<T: Real>(
         )?);
     }
 
-    let corr_f64 = extensions.resolved_correlation(market)?;
-    let corr_t: Vec<Vec<T>> = corr_f64
-        .iter()
-        .map(|row| row.iter().map(|&v| T::from_f64(v)).collect())
-        .collect();
     let cam = CrossAssetModel::try_new(
         ir_comps,
         fx_comps,
@@ -1533,7 +1543,7 @@ pub(crate) fn build_curves_and_cam_ext_with_flat_vols<T: Real>(
 // Analytical Vol Integrals for MtmResetXccy, Zciis, and Cds (Generic T: Real)
 // ---------------------------------------------------------------------------
 
-fn collect_cam_knots<T: Real>(cam: &CrossAssetModel<T>) -> Vec<f64> {
+pub(crate) fn collect_cam_knots<T: Real>(cam: &CrossAssetModel<T>) -> Vec<f64> {
     let mut knots = Vec::new();
     for ir in &cam.ir {
         knots.extend_from_slice(ir.knot_times());
@@ -1552,7 +1562,7 @@ fn collect_cam_knots<T: Real>(cam: &CrossAssetModel<T>) -> Vec<f64> {
     knots
 }
 
-fn integrate_gl16_piecewise<T: Real>(
+pub(crate) fn integrate_gl16_piecewise<T: Real>(
     t0: f64,
     t1: f64,
     knots: &[f64],
@@ -1599,7 +1609,7 @@ fn integrate_gl16_piecewise<T: Real>(
     acc
 }
 
-fn max_ir_rate_scale<T: Real>(ir: &IrLgm1fParametrization<T>) -> f64 {
+pub(crate) fn max_ir_rate_scale<T: Real>(ir: &IrLgm1fParametrization<T>) -> f64 {
     let mut rate = ir.kappa(0.0).val().abs() * 2.0;
     for &k in ir.knot_times() {
         rate = rate.max(ir.kappa(k).val().abs() * 2.0);
@@ -1941,7 +1951,7 @@ pub(crate) struct LinearizedScalar {
 
 impl LinearizedScalar {
     #[inline]
-    fn from_primal(primal: f64) -> Self {
+    pub(crate) fn from_primal(primal: f64) -> Self {
         Self {
             primal,
             derivs: Vec::new(),
@@ -1949,7 +1959,7 @@ impl LinearizedScalar {
     }
 
     #[inline]
-    fn push_deriv(&mut self, v: usize, dv: f64) {
+    pub(crate) fn push_deriv(&mut self, v: usize, dv: f64) {
         if dv != 0.0 {
             self.derivs.push((v, dv));
         }
@@ -2212,46 +2222,19 @@ impl PrefixVolJacobiansExt {
     }
 }
 
-/// Computes exact `Dual<1>` prefix Jacobians of both [`CrossAssetStepPropagator`] (`drift` and
-/// `diffusion_sqrt` across `state_dim = (2C - 1) + 2*N_inf + 2*N_cr`) and all vol-dependent
-/// trade integrals (`FxOption` $V_{\mathrm{FX}}$, `MtmResetXccy` $\exp(\gamma_j)$, `Zciis`
-/// $\Delta V_I$, `Cds` $\Delta V_{\mathrm{cr}}$) in one unified loop over `0..layout.total_vols`.
-pub(crate) fn compute_prefix_vol_jacobians_ext(
-    market: &CgXvaMarketInputs<f64>,
-    extensions: &CgXvaMarketExtensions<f64>,
-    layout: &VolParamLayout,
+pub(crate) fn init_trade_vol_jacs(
     cam_f64: &CrossAssetModel<f64>,
     trades: &[CgXvaTradeSpec],
-    sim_grid: &[f64],
-    exposure_times: &[f64],
-) -> Result<PrefixVolJacobiansExt, CamAmcCubeError> {
-    let n_vol = layout.total_vols;
-    let n_steps = sim_grid.len().saturating_sub(1);
-    let state_dim = cam_f64.state_dim();
-    let mut eval_times = Vec::with_capacity(exposure_times.len() + 1);
-    eval_times.push(0.0);
-    eval_times.extend_from_slice(exposure_times);
+    eval_times: &[f64],
+) -> Result<Vec<TradeVolJacEntry>, CamAmcCubeError> {
     let n_eval = eval_times.len();
-
-    let mut d_drift = if n_steps > 0 {
-        vec![vec![0.0; n_vol * state_dim]; n_steps]
-    } else {
-        Vec::new()
-    };
-    let mut d_l = if n_steps > 0 {
-        vec![vec![0.0; n_vol * state_dim * state_dim]; n_steps]
-    } else {
-        Vec::new()
-    };
-
-    // Initialize primal values for all trade integrals from cam_f64.
     let mut trade_jacs = Vec::with_capacity(trades.len());
     for tr in trades {
         let entry = match tr {
             CgXvaTradeSpec::FxOption(opt) => {
                 let eng = AnalyticCcLgmFxOptionEngine::from_cam(cam_f64, opt.foreign_ccy_idx - 1)?;
                 let mut std_per_eval = Vec::with_capacity(n_eval);
-                for &t in &eval_times {
+                for &t in eval_times {
                     if t >= opt.expiry - time_tol(opt.expiry) {
                         std_per_eval.push(None);
                     } else {
@@ -2265,7 +2248,7 @@ pub(crate) fn compute_prefix_vol_jacobians_ext(
             CgXvaTradeSpec::MtmResetXccy(x) => {
                 let n_per = x.payment_times.len();
                 let mut conv_per_eval = Vec::with_capacity(n_eval);
-                for &t in &eval_times {
+                for &t in eval_times {
                     let mut row = Vec::with_capacity(n_per);
                     for j in 0..n_per {
                         let s_j = if j == 0 {
@@ -2288,7 +2271,7 @@ pub(crate) fn compute_prefix_vol_jacobians_ext(
             }
             CgXvaTradeSpec::Zciis(z) => {
                 let mut delta_v_per_eval = Vec::with_capacity(n_eval);
-                for &t in &eval_times {
+                for &t in eval_times {
                     let dv = if t >= z.maturity - time_tol(z.maturity) {
                         0.0
                     } else {
@@ -2328,7 +2311,7 @@ pub(crate) fn compute_prefix_vol_jacobians_ext(
                 let mut dv_s_per_eval = Vec::with_capacity(n_eval);
                 let mut dv_t_mid_per_eval = Vec::with_capacity(n_eval);
                 let mut dv_t_pay_per_eval = Vec::with_capacity(n_eval);
-                for &t in &eval_times {
+                for &t in eval_times {
                     let mut r_s = Vec::with_capacity(n_per);
                     let mut r_tm = Vec::with_capacity(n_per);
                     let mut r_tp = Vec::with_capacity(n_per);
@@ -2373,9 +2356,168 @@ pub(crate) fn compute_prefix_vol_jacobians_ext(
         };
         trade_jacs.push(entry);
     }
+    Ok(trade_jacs)
+}
 
-    // Lift market & extensions into constant Dual<1> once.
-    let market_d = CgXvaMarketInputs {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_trade_vol_derivs(
+    cam_f64: &CrossAssetModel<f64>,
+    cam_d: &CrossAssetModel<Dual<1>>,
+    layout: &VolParamLayout,
+    v: usize,
+    is_corr: bool,
+    trades: &[CgXvaTradeSpec],
+    eval_times: &[f64],
+    trade_jacs: &mut [TradeVolJacEntry],
+) -> Result<(), CamAmcCubeError> {
+    for (tr, jac) in trades.iter().zip(trade_jacs.iter_mut()) {
+        match (tr, jac) {
+            (CgXvaTradeSpec::FxOption(opt), TradeVolJacEntry::FxOption { std_per_eval }) => {
+                let f_ccy = opt.foreign_ccy_idx;
+                let fx_idx = f_ccy - 1;
+                if is_corr
+                    || layout.vol_belongs_to_ir(v, 0)
+                    || layout.vol_belongs_to_ir(v, f_ccy)
+                    || layout.vol_belongs_to_fx(v, fx_idx)
+                {
+                    let eng_d = AnalyticCcLgmFxOptionEngine::from_cam(cam_d, fx_idx)?;
+                    for (ei, &t) in eval_times.iter().enumerate() {
+                        if let Some(ls) = std_per_eval[ei].as_mut() {
+                            if ls.primal > 0.0 {
+                                let var_d = eng_d.forward_implied_variance(t, opt.expiry)?;
+                                ls.push_deriv(v, 0.5 * var_d.d[0] / ls.primal);
+                            } else if !is_corr && layout.vol_belongs_to_fx(v, fx_idx) {
+                                let dt = (opt.expiry - t).max(0.0);
+                                ls.push_deriv(v, dt.sqrt());
+                            }
+                        }
+                    }
+                }
+            }
+            (CgXvaTradeSpec::MtmResetXccy(x), TradeVolJacEntry::MtmResetXccy { conv_per_eval }) => {
+                let f_ccy = x.foreign_ccy_idx;
+                let fx_idx = f_ccy - 1;
+                if is_corr
+                    || layout.vol_belongs_to_ir(v, 0)
+                    || layout.vol_belongs_to_ir(v, f_ccy)
+                    || layout.vol_belongs_to_fx(v, fx_idx)
+                {
+                    let n_per = x.payment_times.len();
+                    for (ei, &t) in eval_times.iter().enumerate() {
+                        for j in 0..n_per {
+                            let s_j = if j == 0 {
+                                x.start_time
+                            } else {
+                                x.payment_times[j - 1]
+                            };
+                            if s_j > t + time_tol(t) {
+                                let c_d = compute_fx_reset_convexity_factor(
+                                    cam_d,
+                                    f_ccy,
+                                    t,
+                                    s_j,
+                                    x.payment_times[j],
+                                );
+                                conv_per_eval[ei][j].push_deriv(v, c_d.d[0]);
+                            }
+                        }
+                    }
+                }
+            }
+            (
+                CgXvaTradeSpec::Zciis(z),
+                TradeVolJacEntry::Zciis {
+                    delta_v_per_eval,
+                    delta_v_mat,
+                },
+            ) => {
+                let ccy = cam_f64.inf[z.inf_idx].currency_idx();
+                let active = is_corr
+                    || layout.vol_belongs_to_ir(v, 0)
+                    || layout.vol_belongs_to_ir(v, ccy)
+                    || (ccy > 0 && layout.vol_belongs_to_fx(v, ccy - 1))
+                    || layout.vol_belongs_to_inf(v, z.inf_idx);
+                if active {
+                    for (ei, &t) in eval_times.iter().enumerate() {
+                        if t > 1e-15 && t < z.maturity - time_tol(z.maturity) {
+                            let dv_d = compute_inf_delta_v(cam_d, z.inf_idx, t, z.maturity);
+                            delta_v_per_eval[ei].push_deriv(v, dv_d.d[0]);
+                        }
+                    }
+                    let dv_m = compute_inf_delta_v(cam_d, z.inf_idx, z.maturity, z.maturity);
+                    delta_v_mat.push_deriv(v, dv_m.d[0]);
+                }
+            }
+            (
+                CgXvaTradeSpec::Cds(c),
+                TradeVolJacEntry::Cds {
+                    dv_s_per_eval,
+                    dv_s_at_start,
+                    dv_t_mid_per_eval,
+                    dv_t_mid_at_mid,
+                    dv_t_pay_per_eval,
+                    dv_t_pay_at_pay,
+                },
+            ) => {
+                let ccy = c.ccy_idx;
+                let active = is_corr
+                    || layout.vol_belongs_to_ir(v, 0)
+                    || layout.vol_belongs_to_ir(v, ccy)
+                    || (ccy > 0 && layout.vol_belongs_to_fx(v, ccy - 1))
+                    || layout.vol_belongs_to_cr(v, c.cr_idx);
+                if active {
+                    let n_per = c.payment_times.len();
+                    for j in 0..n_per {
+                        let s_j = if j == 0 {
+                            c.start_time
+                        } else {
+                            c.payment_times[j - 1]
+                        };
+                        let t_j = c.payment_times[j];
+                        let m_j = 0.5 * (s_j + t_j);
+                        let ds = compute_cr_delta_v(cam_d, c.cr_idx, s_j, s_j, m_j).d[0];
+                        dv_s_at_start[j].push_deriv(v, ds);
+                        let dm = compute_cr_delta_v(cam_d, c.cr_idx, m_j, t_j, m_j).d[0];
+                        dv_t_mid_at_mid[j].push_deriv(v, dm);
+                        let dp = compute_cr_delta_v(cam_d, c.cr_idx, t_j, t_j, t_j).d[0];
+                        dv_t_pay_at_pay[j].push_deriv(v, dp);
+                    }
+                    for (ei, &t) in eval_times.iter().enumerate() {
+                        for j in 0..n_per {
+                            let s_j = if j == 0 {
+                                c.start_time
+                            } else {
+                                c.payment_times[j - 1]
+                            };
+                            let t_j = c.payment_times[j];
+                            let m_j = 0.5 * (s_j + t_j);
+                            if t < s_j - time_tol(s_j) && t > 1e-15 {
+                                let ds = compute_cr_delta_v(cam_d, c.cr_idx, t, s_j, m_j).d[0];
+                                dv_s_per_eval[ei][j].push_deriv(v, ds);
+                            }
+                            if t > 1e-15 && t < m_j - time_tol(m_j) {
+                                let dm = compute_cr_delta_v(cam_d, c.cr_idx, t, t_j, m_j).d[0];
+                                dv_t_mid_per_eval[ei][j].push_deriv(v, dm);
+                            }
+                            if t > 1e-15 && t < t_j - time_tol(t_j) {
+                                let dp = compute_cr_delta_v(cam_d, c.cr_idx, t, t_j, t_j).d[0];
+                                dv_t_pay_per_eval[ei][j].push_deriv(v, dp);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn lift_market_dual<const N: usize>(
+    market: &CgXvaMarketInputs<f64>,
+) -> CgXvaMarketInputs<Dual<N>> {
+    let lv = |v: &[f64]| v.iter().map(|&x| Dual::<N>::from_value(x)).collect();
+    CgXvaMarketInputs {
         reference_date: market.reference_date,
         zero_curves: market
             .zero_curves
@@ -2383,48 +2525,36 @@ pub(crate) fn compute_prefix_vol_jacobians_ext(
             .map(|c| CgXvaZeroCurveSpec {
                 ccy: c.ccy.clone(),
                 pillar_times: c.pillar_times.clone(),
-                zero_rates: c
-                    .zero_rates
-                    .iter()
-                    .map(|&r| Dual::<1>::from_value(r))
-                    .collect(),
+                zero_rates: lv(&c.zero_rates),
             })
             .collect(),
         ir_reversions: market.ir_reversions.clone(),
         ir_vols: market.ir_vols.clone(),
-        fx_spots: market
-            .fx_spots
-            .iter()
-            .map(|&s| Dual::<1>::from_value(s))
-            .collect(),
+        fx_spots: lv(&market.fx_spots),
         fx_vols: market.fx_vols.clone(),
         correlation: market.correlation.clone(),
         cpty_hazard: CgXvaHazardCurveSpec {
             pillar_times: market.cpty_hazard.pillar_times.clone(),
-            hazard_rates: market
-                .cpty_hazard
-                .hazard_rates
-                .iter()
-                .map(|&h| Dual::<1>::from_value(h))
-                .collect(),
+            hazard_rates: lv(&market.cpty_hazard.hazard_rates),
         },
         own_hazard: CgXvaHazardCurveSpec {
             pillar_times: market.own_hazard.pillar_times.clone(),
-            hazard_rates: market
-                .own_hazard
-                .hazard_rates
-                .iter()
-                .map(|&h| Dual::<1>::from_value(h))
-                .collect(),
+            hazard_rates: lv(&market.own_hazard.hazard_rates),
         },
-        lgd_counterparty: Dual::<1>::from_value(market.lgd_counterparty),
-        lgd_own: Dual::<1>::from_value(market.lgd_own),
-        funding_borrow_spread: Dual::<1>::from_value(market.funding_borrow_spread),
-        funding_lend_spread: Dual::<1>::from_value(market.funding_lend_spread),
-        im_funding_spread: Dual::<1>::from_value(market.im_funding_spread),
-        csa_threshold: market.csa_threshold.map(Dual::<1>::from_value),
-    };
-    let ext_d = CgXvaMarketExtensions {
+        lgd_counterparty: Dual::from_value(market.lgd_counterparty),
+        lgd_own: Dual::from_value(market.lgd_own),
+        funding_borrow_spread: Dual::from_value(market.funding_borrow_spread),
+        funding_lend_spread: Dual::from_value(market.funding_lend_spread),
+        im_funding_spread: Dual::from_value(market.im_funding_spread),
+        csa_threshold: market.csa_threshold.map(Dual::from_value),
+    }
+}
+
+pub(crate) fn lift_ext_dual<const N: usize>(
+    extensions: &CgXvaMarketExtensions<f64>,
+) -> CgXvaMarketExtensions<Dual<N>> {
+    let lv = |v: &[f64]| v.iter().map(|&x| Dual::<N>::from_value(x)).collect();
+    CgXvaMarketExtensions {
         ir_lgm_grids: extensions.ir_lgm_grids.clone(),
         inflation_factors: extensions
             .inflation_factors
@@ -2437,12 +2567,7 @@ pub(crate) fn compute_prefix_vol_jacobians_ext(
                 zero_curve: CgXvaZeroCurveSpec {
                     ccy: inf.zero_curve.ccy.clone(),
                     pillar_times: inf.zero_curve.pillar_times.clone(),
-                    zero_rates: inf
-                        .zero_curve
-                        .zero_rates
-                        .iter()
-                        .map(|&r| Dual::<1>::from_value(r))
-                        .collect(),
+                    zero_rates: lv(&inf.zero_curve.zero_rates),
                 },
             })
             .collect(),
@@ -2455,195 +2580,172 @@ pub(crate) fn compute_prefix_vol_jacobians_ext(
                 vol: cr.vol,
                 hazard_curve: CgXvaHazardCurveSpec {
                     pillar_times: cr.hazard_curve.pillar_times.clone(),
-                    hazard_rates: cr
-                        .hazard_curve
-                        .hazard_rates
-                        .iter()
-                        .map(|&h| Dual::<1>::from_value(h))
-                        .collect(),
+                    hazard_rates: lv(&cr.hazard_curve.hazard_rates),
                 },
             })
             .collect(),
         full_correlation: extensions.full_correlation.clone(),
         swaption_vega_par_specs: extensions.swaption_vega_par_specs.clone(),
+    }
+}
+
+/// Computes exact `Dual<1>` prefix Jacobians of both [`CrossAssetStepPropagator`] (`drift` and
+/// `diffusion_sqrt` across `state_dim = (2C - 1) + 2*N_inf + 2*N_cr`) and all vol-dependent
+/// trade integrals (`FxOption` $V_{\mathrm{FX}}$, `MtmResetXccy` $\exp(\gamma_j)$, `Zciis`
+/// $\Delta V_I$, `Cds` $\Delta V_{\mathrm{cr}}$) in one unified loop over `0..layout.total_vols`.
+pub(crate) fn compute_prefix_vol_jacobians_ext(
+    market: &CgXvaMarketInputs<f64>,
+    extensions: &CgXvaMarketExtensions<f64>,
+    layout: &VolParamLayout,
+    cam_f64: &CrossAssetModel<f64>,
+    trades: &[CgXvaTradeSpec],
+    sim_grid: &[f64],
+    exposure_times: &[f64],
+) -> Result<PrefixVolJacobiansExt, CamAmcCubeError> {
+    compute_prefix_vol_corr_jacobians_ext(
+        market,
+        extensions,
+        layout,
+        cam_f64,
+        trades,
+        sim_grid,
+        exposure_times,
+        &[],
+        true,
+        |_, _| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_prefix_vol_corr_jacobians_ext(
+    market: &CgXvaMarketInputs<f64>,
+    extensions: &CgXvaMarketExtensions<f64>,
+    layout: &VolParamLayout,
+    cam_f64: &CrossAssetModel<f64>,
+    trades: &[CgXvaTradeSpec],
+    sim_grid: &[f64],
+    exposure_times: &[f64],
+    corr_pairs: &[(usize, usize)],
+    build_prop: bool,
+    mut on_cam: impl FnMut(usize, &CrossAssetModel<Dual<1>>),
+) -> Result<PrefixVolJacobiansExt, CamAmcCubeError> {
+    let n_vol = layout.total_vols;
+    let n_tot = n_vol + corr_pairs.len();
+    let n_steps = sim_grid.len().saturating_sub(1);
+    let state_dim = cam_f64.state_dim();
+    let mut eval_times = Vec::with_capacity(exposure_times.len() + 1);
+    eval_times.push(0.0);
+    eval_times.extend_from_slice(exposure_times);
+
+    let mut d_drift = if build_prop && n_steps > 0 {
+        vec![vec![0.0; n_tot * state_dim]; n_steps]
+    } else {
+        Vec::new()
+    };
+    let mut d_l = if build_prop && n_steps > 0 {
+        vec![vec![0.0; n_tot * state_dim * state_dim]; n_steps]
+    } else {
+        Vec::new()
     };
 
+    let mut trade_jacs = init_trade_vol_jacs(cam_f64, trades, &eval_times)?;
+    let has_vol_trades = trades.iter().any(|t| {
+        matches!(
+            t,
+            CgXvaTradeSpec::FxOption(_)
+                | CgXvaTradeSpec::MtmResetXccy(_)
+                | CgXvaTradeSpec::Zciis(_)
+                | CgXvaTradeSpec::Cds(_)
+        )
+    });
+    if !build_prop && !has_vol_trades {
+        return Ok(PrefixVolJacobiansExt {
+            prop: PropagatorVolJacobians {
+                n_vol: 0,
+                d_drift,
+                d_l,
+            },
+            trade_jacs,
+        });
+    }
+
+    let corr_f64 = extensions.resolved_correlation(market)?;
+    let market_d = lift_market_dual::<1>(market);
+    let ext_d = lift_ext_dual::<1>(extensions);
     let mut flat_vols_d: Vec<Dual<1>> = layout
         .primal_values
         .iter()
         .map(|&v| Dual::<1>::from_value(v))
         .collect();
+    let mut corr_d: Vec<Vec<Dual<1>>> = corr_f64
+        .iter()
+        .map(|row| row.iter().map(|&v| Dual::<1>::from_value(v)).collect())
+        .collect();
 
-    for v in 0..n_vol {
-        flat_vols_d[v] = Dual::<1>::variable(layout.primal_values[v], 0);
-        let (curves_d, _, cam_d) =
-            build_curves_and_cam_ext_with_flat_vols(&market_d, &ext_d, layout, &flat_vols_d)?;
-        if n_steps > 0 {
-            let refs_d: Vec<&dyn YieldTermStructure<Dual<1>>> = curves_d
-                .iter()
-                .map(|c| c as &dyn YieldTermStructure<Dual<1>>)
-                .collect();
-            let prop_d = CrossAssetStepPropagator::new(&cam_d, &refs_d, sim_grid)?;
-            for (k, step) in prop_d.steps().iter().enumerate() {
-                for r in 0..state_dim {
-                    d_drift[k][v * state_dim + r] = step.drift[r].d[0];
-                    for c in 0..step.active_rank {
-                        let idx = r * state_dim + c;
-                        d_l[k][v * state_dim * state_dim + idx] = step.diffusion_sqrt[idx].d[0];
+    for pi in 0..n_tot {
+        let is_corr = pi >= n_vol;
+        if !is_corr {
+            flat_vols_d[pi] = Dual::<1>::variable(layout.primal_values[pi], 0);
+        } else {
+            let (i, j) = corr_pairs[pi - n_vol];
+            let v = Dual::<1>::variable(corr_f64[i][j], 0);
+            (corr_d[i][j], corr_d[j][i]) = (v, v);
+        }
+        let (curves_d, _, cam_d) = if corr_pairs.is_empty() {
+            build_curves_and_cam_ext_with_flat_vols(&market_d, &ext_d, layout, &flat_vols_d)?
+        } else {
+            build_curves_and_cam_ext_with_flat_vols_and_corr(
+                &market_d,
+                &ext_d,
+                layout,
+                &flat_vols_d,
+                corr_d.clone(),
+            )?
+        };
+        if build_prop {
+            if n_steps > 0 {
+                let refs_d: Vec<&dyn YieldTermStructure<Dual<1>>> = curves_d
+                    .iter()
+                    .map(|c| c as &dyn YieldTermStructure<Dual<1>>)
+                    .collect();
+                let prop_d = CrossAssetStepPropagator::new(&cam_d, &refs_d, sim_grid)?;
+                for (k, step) in prop_d.steps().iter().enumerate() {
+                    for r in 0..state_dim {
+                        d_drift[k][pi * state_dim + r] = step.drift[r].d[0];
+                        for c in 0..step.active_rank {
+                            let idx = r * state_dim + c;
+                            d_l[k][pi * state_dim * state_dim + idx] =
+                                step.diffusion_sqrt[idx].d[0];
+                        }
                     }
                 }
             }
+            on_cam(pi, &cam_d);
         }
-
-        // Trade vol-integral partials for active vol parameter `v`.
-        for (tr, jac) in trades.iter().zip(trade_jacs.iter_mut()) {
-            match (tr, jac) {
-                (CgXvaTradeSpec::FxOption(opt), TradeVolJacEntry::FxOption { std_per_eval }) => {
-                    let f_ccy = opt.foreign_ccy_idx;
-                    let fx_idx = f_ccy - 1;
-                    if layout.vol_belongs_to_ir(v, 0)
-                        || layout.vol_belongs_to_ir(v, f_ccy)
-                        || layout.vol_belongs_to_fx(v, fx_idx)
-                    {
-                        let eng_d = AnalyticCcLgmFxOptionEngine::from_cam(&cam_d, fx_idx)?;
-                        for (ei, &t) in eval_times.iter().enumerate() {
-                            if let Some(ls) = std_per_eval[ei].as_mut() {
-                                if ls.primal > 0.0 {
-                                    let var_d = eng_d.forward_implied_variance(t, opt.expiry)?;
-                                    ls.push_deriv(v, 0.5 * var_d.d[0] / ls.primal);
-                                } else if layout.vol_belongs_to_fx(v, fx_idx) {
-                                    let dt = (opt.expiry - t).max(0.0);
-                                    ls.push_deriv(v, dt.sqrt());
-                                }
-                            }
-                        }
-                    }
-                }
-                (
-                    CgXvaTradeSpec::MtmResetXccy(x),
-                    TradeVolJacEntry::MtmResetXccy { conv_per_eval },
-                ) => {
-                    let f_ccy = x.foreign_ccy_idx;
-                    let fx_idx = f_ccy - 1;
-                    if layout.vol_belongs_to_ir(v, 0)
-                        || layout.vol_belongs_to_ir(v, f_ccy)
-                        || layout.vol_belongs_to_fx(v, fx_idx)
-                    {
-                        let n_per = x.payment_times.len();
-                        for (ei, &t) in eval_times.iter().enumerate() {
-                            for j in 0..n_per {
-                                let s_j = if j == 0 {
-                                    x.start_time
-                                } else {
-                                    x.payment_times[j - 1]
-                                };
-                                if s_j > t + time_tol(t) {
-                                    let c_d = compute_fx_reset_convexity_factor(
-                                        &cam_d,
-                                        f_ccy,
-                                        t,
-                                        s_j,
-                                        x.payment_times[j],
-                                    );
-                                    conv_per_eval[ei][j].push_deriv(v, c_d.d[0]);
-                                }
-                            }
-                        }
-                    }
-                }
-                (
-                    CgXvaTradeSpec::Zciis(z),
-                    TradeVolJacEntry::Zciis {
-                        delta_v_per_eval,
-                        delta_v_mat,
-                    },
-                ) => {
-                    let ccy = cam_f64.inf[z.inf_idx].currency_idx();
-                    let active = layout.vol_belongs_to_ir(v, 0)
-                        || layout.vol_belongs_to_ir(v, ccy)
-                        || (ccy > 0 && layout.vol_belongs_to_fx(v, ccy - 1))
-                        || layout.vol_belongs_to_inf(v, z.inf_idx);
-                    if active {
-                        for (ei, &t) in eval_times.iter().enumerate() {
-                            if t > 1e-15 && t < z.maturity - time_tol(z.maturity) {
-                                let dv_d = compute_inf_delta_v(&cam_d, z.inf_idx, t, z.maturity);
-                                delta_v_per_eval[ei].push_deriv(v, dv_d.d[0]);
-                            }
-                        }
-                        let dv_m = compute_inf_delta_v(&cam_d, z.inf_idx, z.maturity, z.maturity);
-                        delta_v_mat.push_deriv(v, dv_m.d[0]);
-                    }
-                }
-                (
-                    CgXvaTradeSpec::Cds(c),
-                    TradeVolJacEntry::Cds {
-                        dv_s_per_eval,
-                        dv_s_at_start,
-                        dv_t_mid_per_eval,
-                        dv_t_mid_at_mid,
-                        dv_t_pay_per_eval,
-                        dv_t_pay_at_pay,
-                    },
-                ) => {
-                    let ccy = c.ccy_idx;
-                    let active = layout.vol_belongs_to_ir(v, 0)
-                        || layout.vol_belongs_to_ir(v, ccy)
-                        || (ccy > 0 && layout.vol_belongs_to_fx(v, ccy - 1))
-                        || layout.vol_belongs_to_cr(v, c.cr_idx);
-                    if active {
-                        let n_per = c.payment_times.len();
-                        let mut d_s_start = vec![0.0; n_per];
-                        for j in 0..n_per {
-                            let s_j = if j == 0 {
-                                c.start_time
-                            } else {
-                                c.payment_times[j - 1]
-                            };
-                            let t_j = c.payment_times[j];
-                            let m_j = 0.5 * (s_j + t_j);
-                            let ds = compute_cr_delta_v(&cam_d, c.cr_idx, s_j, s_j, m_j).d[0];
-                            d_s_start[j] = ds;
-                            dv_s_at_start[j].push_deriv(v, ds);
-                            let dm = compute_cr_delta_v(&cam_d, c.cr_idx, m_j, t_j, m_j).d[0];
-                            dv_t_mid_at_mid[j].push_deriv(v, dm);
-                            let dp = compute_cr_delta_v(&cam_d, c.cr_idx, t_j, t_j, t_j).d[0];
-                            dv_t_pay_at_pay[j].push_deriv(v, dp);
-                        }
-                        for (ei, &t) in eval_times.iter().enumerate() {
-                            for j in 0..n_per {
-                                let s_j = if j == 0 {
-                                    c.start_time
-                                } else {
-                                    c.payment_times[j - 1]
-                                };
-                                let t_j = c.payment_times[j];
-                                let m_j = 0.5 * (s_j + t_j);
-                                if t < s_j - time_tol(s_j) && t > 1e-15 {
-                                    let ds = compute_cr_delta_v(&cam_d, c.cr_idx, t, s_j, m_j).d[0];
-                                    dv_s_per_eval[ei][j].push_deriv(v, ds);
-                                }
-                                if t > 1e-15 && t < m_j - time_tol(m_j) {
-                                    let dm = compute_cr_delta_v(&cam_d, c.cr_idx, t, t_j, m_j).d[0];
-                                    dv_t_mid_per_eval[ei][j].push_deriv(v, dm);
-                                }
-                                if t > 1e-15 && t < t_j - time_tol(t_j) {
-                                    let dp = compute_cr_delta_v(&cam_d, c.cr_idx, t, t_j, t_j).d[0];
-                                    dv_t_pay_per_eval[ei][j].push_deriv(v, dp);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if has_vol_trades {
+            record_trade_vol_derivs(
+                cam_f64,
+                &cam_d,
+                layout,
+                pi,
+                is_corr,
+                trades,
+                &eval_times,
+                &mut trade_jacs,
+            )?;
         }
-
-        flat_vols_d[v] = Dual::<1>::from_value(layout.primal_values[v]);
+        if !is_corr {
+            flat_vols_d[pi] = Dual::<1>::from_value(layout.primal_values[pi]);
+        } else {
+            let (i, j) = corr_pairs[pi - n_vol];
+            let v = Dual::<1>::from_value(corr_f64[i][j]);
+            (corr_d[i][j], corr_d[j][i]) = (v, v);
+        }
     }
 
     Ok(PrefixVolJacobiansExt {
         prop: PropagatorVolJacobians {
-            n_vol,
+            n_vol: if build_prop { n_tot } else { 0 },
             d_drift,
             d_l,
         },

@@ -917,6 +917,54 @@ tail-shape misspecification beyond the tested confidence level.
   true \(\alpha\)-quantile and mixture coverage of active loss modes for
   asymptotic Sun–Hong ES standard errors and Glasserman inverted-band VaR CIs.
 
+- Multi-currency cross-asset Heston stochastic volatility
+  (`ql-models::cross_asset_model::heston_sv`): extends the domestic-numeraire
+  LGM1F `CrossAssetModel` with `FxHestonComponent` and `EqHestonComponent`
+  CIR variances (`CrossAssetHestonModel`), pairing Grzelak–Oosterlee
+  \(\mathbb{E}[\sqrt{v(t)}]\) affine-Riccati projection and Fang–Oosterlee COS
+  pricing (`Native`, `Composite`, `Quanto`) with Levenberg–Marquardt + `Dual`/`Dual2`
+  IFT smile calibration (via `ForwardJet` nested derivative propagation),
+  state-conditional implied Heston smiles (`CamImpliedFxHestonSmile`,
+  `CamImpliedEqHestonSmile`), and Andersen-QE multi-currency path stepping with
+  smooth pole-capped centered variance MGFs.
+- 2D Bates/Kou SVJ ADI-PIDE (`ql-pde::svj_pide`): solves 2D log-spot/variance
+  Heston + Merton/Kou compound-Poisson PIDEs via Hundsdorfer–Verwer / Modified
+  Craig–Sneyd ADI with FFT jump-integral fixed-point splitting, Salmi–Toivanen
+  American LCP complementarity enforcement, exact non-local jump-overshoot
+  single/double barrier rebates, forward-start cliquet/Napoleon path-dependent
+  backward induction, and an independent Andersen-QE + compound-Poisson MC
+  verifier.
+- 3F hybrid cross-currency callable PRDC & Bermudan swaptions
+  (`ql-fx::xccy_prdc_3f`): couples domestic/foreign LGM1F short rates with
+  flat-lognormal, displaced-diffusion, or quadratic local-vol FX skew under
+  3D Hundsdorfer–Verwer ADI PDE and 3F LSMC verifiers for callable/FX-KO/TARN
+  PRDCs and constant- or MtM-resetting cross-currency Bermudan swaptions.
+- 2F correlated rate–credit SSRD callable/putable/make-whole bonds
+  (`ql-fixed-income::stochastic_credit_callable_bond`): couples 1F LGM short
+  rates and shifted CIR++ hazard intensity via correlation \(\rho_{r\lambda}\)
+  on 2D HV-ADI PDE grids with exact `Date`-gated coupon/redemption/exercise
+  entitlement, M-matrix \(\Delta t\) guards, independent zero-correlation
+  Riccati analytical and 2F MC verifiers, and `Dual`/`Dual2` IFT OAS/OAD/OAC
+  sensitivity extraction.
+- 2F seasonal Schwartz–Smith gas storage & swing (`ql-commodities::schwartz_smith_storage_swing_2f`):
+  combines seasonal futures curves with 2F short-term/equilibrium
+  \((\chi_t, \xi_t)\) HV-ADI PDE inventory/volume dynamic programming (including
+  ratchet injection/withdrawal limits, losses, fees, and take-or-pay penalties),
+  two-pass out-of-sample LSMC + Rogers martingale dual upper bounds, and
+  `Dual`/`Dual2` IFT futures/options calibration.
+- Collateralized MPoR-CSA, correlated `CrLgm1f` WWR/RWR, pathwise SA-CCR `KVA`,
+  cached pre-deal incremental $\Delta\mathrm{XVA}$, and KKT-IFT compression
+  (`ql-xva::cg_xva_csa_wwr_predeal`): extends `CgXvaEngine` across generic
+  `<T: Real>` and 8-lane `ArenaTape<F64x8>` SIMD AAD with lagged VM balances
+  (asymmetric thresholds/MTAs, Danskin or $C^2$ smoothstep MTA gates, unpaid
+  MPoR cashflow gaps, and `ColVA`), correlated `CrLgm1f` pathwise survival
+  entering all seven XVA components (`CVA`, `DVA`, `FCA`, `FBA`, `ColVA`,
+  `MVA`, `KVA`) with credit-vol and correlation adjoints, pathwise SA-CCR + CVA
+  RWA `KVA`, exact-conservation single-pass Pykhtin–Rosen Euler trade
+  allocation, `CgXvaBaseNettingCache` $O(N_{\mathrm{deal}})$ incremental
+  $\Delta\mathrm{XVA}$ + SIMD AAD + par-quote/swaption-vega pullbacks, and
+  DV01/FX-neutral `BoxEqualityQpSpec` KKT-IFT portfolio compression.
+
 Independent identities and financial limits complement AD/FD comparisons. The
 [benchmark methodology](07_BENCHMARK_METHODOLOGY_AND_STUDY.md) explains why a
 combined sensitivity checksum is not proof of each constituent formula.

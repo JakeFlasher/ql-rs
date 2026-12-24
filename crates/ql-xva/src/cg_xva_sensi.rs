@@ -790,7 +790,7 @@ pub(crate) fn validate_cg_inputs_ext<T: Real>(
     Ok(())
 }
 
-fn build_sim_grid(trades: &[CgXvaTradeSpec], exposure_times: &[f64]) -> Vec<f64> {
+pub(crate) fn build_sim_grid(trades: &[CgXvaTradeSpec], exposure_times: &[f64]) -> Vec<f64> {
     let max_exp = exposure_times.last().copied().unwrap_or(0.0);
     let mut times = Vec::with_capacity(exposure_times.len() + 16);
     times.push(0.0);
@@ -879,7 +879,7 @@ fn build_sim_grid(trades: &[CgXvaTradeSpec], exposure_times: &[f64]) -> Vec<f64>
     times
 }
 
-fn find_time_idx(grid: &[f64], t: f64) -> Result<usize, CamAmcCubeError> {
+pub(crate) fn find_time_idx(grid: &[f64], t: f64) -> Result<usize, CamAmcCubeError> {
     nearest_time_index(grid, t).ok_or_else(|| {
         CamAmcCubeError::InvalidConfiguration(format!("time {t} missing from CG simulation grid"))
     })
@@ -1642,15 +1642,40 @@ fn eval_conditional_regression_dim_generic<T: Real>(
     basis_kind: CamAmcBasisKind,
     ridge_lambda: f64,
 ) -> Result<(T, T), CamAmcCubeError> {
+    let (m, d, _) = eval_conditional_regression_dim_weighted_generic(
+        states_m,
+        n_paths,
+        state_dim,
+        dv_buf,
+        None,
+        n0_m,
+        None,
+        scale,
+        max_degree,
+        basis_kind,
+        ridge_lambda,
+    )?;
+    Ok((m, d))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_conditional_regression_dim_weighted_generic<T: Real>(
+    states_m: &[T],
+    n_paths: usize,
+    state_dim: usize,
+    dv_buf: &[T],
+    trade_dv: Option<&[Vec<T>]>,
+    n0_m: &[T],
+    path_weights: Option<&[T]>,
+    scale: f64,
+    max_degree: usize,
+    basis_kind: CamAmcBasisKind,
+    ridge_lambda: f64,
+) -> Result<(T, T, Vec<T>), CamAmcCubeError> {
     let inv_p = T::from_f64(1.0 / n_paths as f64);
     let mean_dv = dv_buf.iter().copied().fold(T::zero(), |a, x| a + x) * inv_p;
-    let y: Vec<T> = dv_buf
-        .iter()
-        .map(|&dv| {
-            let e = dv - mean_dv;
-            e * e
-        })
-        .collect();
+    let e_vec: Vec<T> = dv_buf.iter().map(|&dv| dv - mean_dv).collect();
+    let y: Vec<T> = e_vec.iter().map(|&e| e * e).collect();
 
     let mut means = vec![T::zero(); state_dim];
     for p in 0..n_paths {
@@ -1745,19 +1770,56 @@ fn eval_conditional_regression_dim_generic<T: Real>(
     let beta = dense_cholesky_solve_generic(&lower, &rhs, nb);
 
     let scale_t = T::from_f64(scale);
+    let mut hat_v = vec![T::zero(); n_paths];
     let mut sum_im = T::zero();
     let mut sum_disc_im = T::zero();
     for p in 0..n_paths {
         let row = &psi[p * nb..(p + 1) * nb];
-        let mut hat_v = T::zero();
+        let mut hv = T::zero();
         for b in 0..nb {
-            hat_v += row[b] * beta[b];
+            hv += row[b] * beta[b];
         }
-        let im_p = scale_t * safe_pos_sqrt(hat_v);
+        hat_v[p] = hv;
+        let im_p = scale_t * safe_pos_sqrt(hv);
+        let sw_p = path_weights.map_or_else(T::one, |w| w[p]);
         sum_im += im_p;
-        sum_disc_im += im_p / n0_m[p];
+        sum_disc_im += sw_p * im_p / n0_m[p];
     }
-    Ok((sum_im * inv_p, sum_disc_im * inv_p))
+    let trade_disc_im = if let Some(dvt) = trade_dv {
+        dvt.iter()
+            .map(|dvi| {
+                let mi = dvi.iter().copied().fold(T::zero(), |a, x| a + x) * inv_p;
+                let mut rh = vec![T::zero(); nb];
+                for p in 0..n_paths {
+                    let yi = (dvi[p] - mi) * e_vec[p];
+                    let row = &psi[p * nb..(p + 1) * nb];
+                    for b in 0..nb {
+                        rh[b] += row[b] * yi;
+                    }
+                }
+                for r in &mut rh {
+                    *r *= inv_p;
+                }
+                let bi = dense_cholesky_solve_generic(&lower, &rh, nb);
+                let mut acc = T::zero();
+                for p in 0..n_paths {
+                    if hat_v[p].val() > 0.0 {
+                        let row = &psi[p * nb..(p + 1) * nb];
+                        let mut hvi = T::zero();
+                        for b in 0..nb {
+                            hvi += row[b] * bi[b];
+                        }
+                        let sw_p = path_weights.map_or_else(T::one, |w| w[p]);
+                        acc += sw_p * (scale_t * hvi / hat_v[p].sqrt()) / n0_m[p];
+                    }
+                }
+                acc * inv_p
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok((sum_im * inv_p, sum_disc_im * inv_p, trade_disc_im))
 }
 
 /// Pass-1 (`f64`) conditional regression-DIM outputs and exact scalar cotangents wrt
@@ -1768,6 +1830,18 @@ pub(crate) struct ConditionalDimPass1Output {
     pub(crate) d_dv: Vec<f64>,
     pub(crate) d_n0: Vec<f64>,
     pub(crate) d_state: Vec<f64>,
+}
+
+/// Pass-1 (`f64`) weighted conditional regression-DIM outputs including per-path IM and optional
+/// per-trade Euler-projected discounted survival-weighted IM.
+pub(crate) struct WeightedCondDimPass1Output {
+    pub(crate) mean_im: f64,
+    pub(crate) disc_eim: f64,
+    pub(crate) im_path: Vec<f64>,
+    pub(crate) d_dv: Vec<f64>,
+    pub(crate) d_n0: Vec<f64>,
+    pub(crate) d_state: Vec<f64>,
+    pub(crate) trade_disc_im: Vec<f64>,
 }
 
 /// Fits conditional regression-DIM in `f64` at exposure step `m` and computes exact
@@ -1786,6 +1860,45 @@ pub(crate) fn fit_conditional_dim_regression_f64(
     basis_kind: CamAmcBasisKind,
     ridge_lambda: f64,
 ) -> Result<ConditionalDimPass1Output, CamAmcCubeError> {
+    let out = fit_conditional_dim_regression_weighted_f64(
+        states_m,
+        n_paths,
+        state_dim,
+        dv_buf,
+        None,
+        n0_m,
+        None,
+        scale,
+        w_mva,
+        max_degree,
+        basis_kind,
+        ridge_lambda,
+    )?;
+    Ok(ConditionalDimPass1Output {
+        mean_im: out.mean_im,
+        disc_eim: out.disc_eim,
+        d_dv: out.d_dv,
+        d_n0: out.d_n0,
+        d_state: out.d_state,
+    })
+}
+
+/// Fits survival-weighted conditional regression-DIM in `f64` with optional Euler trade projection.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_conditional_dim_regression_weighted_f64(
+    states_m: &[f64],
+    n_paths: usize,
+    state_dim: usize,
+    dv_buf: &[f64],
+    trade_dv: Option<&[Vec<f64>]>,
+    n0_m: &[f64],
+    path_weights: Option<&[f64]>,
+    scale: f64,
+    w_mva: f64,
+    max_degree: usize,
+    basis_kind: CamAmcBasisKind,
+    ridge_lambda: f64,
+) -> Result<WeightedCondDimPass1Output, CamAmcCubeError> {
     let inv_p = 1.0 / n_paths as f64;
     let mean_dv = dv_buf.iter().sum::<f64>() * inv_p;
     let e_vec: Vec<f64> = dv_buf.iter().map(|&dv| dv - mean_dv).collect();
@@ -1897,6 +2010,7 @@ pub(crate) fn fit_conditional_dim_regression_f64(
     let beta = dense_cholesky_solve_f64_lower(&lower, &rhs, nb);
 
     let mut hat_v = vec![0.0; n_paths];
+    let mut im_path = vec![0.0; n_paths];
     let mut u_vec = vec![0.0; n_paths];
     let mut d_n0 = vec![0.0; n_paths];
     let mut sum_im = 0.0;
@@ -1909,11 +2023,14 @@ pub(crate) fn fit_conditional_dim_regression_f64(
         }
         hat_v[p] = hv;
         let im_p = scale * safe_pos_sqrt(hv);
+        im_path[p] = im_p;
+        let sw_p = path_weights.map_or(1.0, |w| w[p]);
         sum_im += im_p;
-        sum_disc_im += im_p / n0_m[p];
-        if w_mva != 0.0 && im_p > 0.0 {
-            d_n0[p] = -w_mva * inv_p * im_p / (n0_m[p] * n0_m[p]);
-            u_vec[p] = w_mva * inv_p * (0.5 * scale / hv.sqrt()) / n0_m[p];
+        sum_disc_im += sw_p * im_p / n0_m[p];
+        let w_eff = w_mva * sw_p;
+        if w_eff != 0.0 && im_p > 0.0 {
+            d_n0[p] = -w_eff * inv_p * im_p / (n0_m[p] * n0_m[p]);
+            u_vec[p] = w_eff * inv_p * (0.5 * scale / hv.sqrt()) / n0_m[p];
         }
     }
 
@@ -1999,12 +2116,46 @@ pub(crate) fn fit_conditional_dim_regression_f64(
         }
     }
 
-    Ok(ConditionalDimPass1Output {
+    let trade_disc_im = if let Some(dvt) = trade_dv {
+        dvt.iter()
+            .map(|dvi| {
+                let mi = dvi.iter().sum::<f64>() * inv_p;
+                let mut rh = vec![0.0; nb];
+                for p in 0..n_paths {
+                    let yi = (dvi[p] - mi) * e_vec[p];
+                    let row = &psi[p * nb..(p + 1) * nb];
+                    for b in 0..nb {
+                        rh[b] += row[b] * yi;
+                    }
+                }
+                for r in &mut rh {
+                    *r *= inv_p;
+                }
+                let bi = dense_cholesky_solve_f64_lower(&lower, &rh, nb);
+                let mut acc = 0.0;
+                for p in 0..n_paths {
+                    if hat_v[p] > 0.0 {
+                        let row = &psi[p * nb..(p + 1) * nb];
+                        let hvi: f64 = row.iter().zip(&bi).map(|(&a, &b)| a * b).sum();
+                        let sw_p = path_weights.map_or(1.0, |w| w[p]);
+                        acc += sw_p * (scale * hvi / hat_v[p].sqrt()) / n0_m[p];
+                    }
+                }
+                acc * inv_p
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(WeightedCondDimPass1Output {
         mean_im: sum_im * inv_p,
         disc_eim: sum_disc_im * inv_p,
+        im_path,
         d_dv,
         d_n0,
         d_state,
+        trade_disc_im,
     })
 }
 
@@ -2852,9 +3003,9 @@ pub(crate) struct FittedBermudanPolicy {
 /// [`CamBermudanSwaption`] trades in a netting set.
 #[derive(Clone, Debug)]
 pub struct CgXvaFrozenBermudanPolicy {
-    n_paths: usize,
-    exposure_times: Vec<f64>,
-    policies: Vec<FittedBermudanPolicy>,
+    pub(crate) n_paths: usize,
+    pub(crate) exposure_times: Vec<f64>,
+    pub(crate) policies: Vec<FittedBermudanPolicy>,
 }
 
 impl CgXvaFrozenBermudanPolicy {
@@ -3102,7 +3253,7 @@ pub(crate) fn fit_single_bermudan_policy(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_frozen_policy_on_states<T: Real>(
+pub(crate) fn eval_frozen_policy_on_states<T: Real>(
     frozen: &CgXvaFrozenBermudanPolicy,
     cam: &CrossAssetModel<T>,
     curves: &[ZeroCurve<T>],
@@ -3233,7 +3384,7 @@ fn eval_frozen_policy_on_states<T: Real>(
     (total_t0, total_mtm, total_cf)
 }
 
-fn primal_market<T: Real>(m: &CgXvaMarketInputs<T>) -> CgXvaMarketInputs<f64> {
+pub(crate) fn primal_market<T: Real>(m: &CgXvaMarketInputs<T>) -> CgXvaMarketInputs<f64> {
     CgXvaMarketInputs {
         reference_date: m.reference_date,
         zero_curves: m
@@ -3268,7 +3419,7 @@ fn primal_market<T: Real>(m: &CgXvaMarketInputs<T>) -> CgXvaMarketInputs<f64> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_bermudan_trades_monolithic<T: Real>(
+pub(crate) fn evaluate_bermudan_trades_monolithic<T: Real>(
     market: &CgXvaMarketInputs<T>,
     extensions: &CgXvaMarketExtensions<T>,
     cam: &CrossAssetModel<T>,
@@ -3344,6 +3495,16 @@ impl<T: Real> CgSimulationGrid<T> {
         curves: &[ZeroCurve<T>],
     ) -> Result<Self, CamAmcCubeError> {
         let sim_grid = build_sim_grid(trades, exposure_times);
+        Self::from_sim_grid(config, sim_grid, exposure_times, cam, curves)
+    }
+
+    pub(crate) fn from_sim_grid(
+        config: &CgXvaConfig,
+        sim_grid: Vec<f64>,
+        exposure_times: &[f64],
+        cam: &CrossAssetModel<T>,
+        curves: &[ZeroCurve<T>],
+    ) -> Result<Self, CamAmcCubeError> {
         let exp_to_sim = exposure_times
             .iter()
             .map(|&t| find_time_idx(&sim_grid, t))

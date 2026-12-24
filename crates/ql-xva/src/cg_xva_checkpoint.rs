@@ -596,6 +596,151 @@ pub(crate) struct CgXvaPass1State {
 /// Runs Pass 1 in pure `f64` with optional [`CgXvaMarketExtensions`]: validates inputs,
 /// simulates CAM paths, fits Bermudan LSMC Danskin policies, computes XVA metrics, and
 /// assembles exact scalar cotangents (including the exact MVA mean-variance pullback `mean_mva_g`).
+pub(crate) struct BermudanFoldedOmegas {
+    pub(crate) cva: Vec<Vec<f64>>,
+    pub(crate) tot: Vec<Vec<f64>>,
+    pub(crate) t0: Vec<Vec<f64>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fold_bermudan_cotangents_f64(
+    berm_policies: &[FittedBermudanPolicy],
+    exposure_times: &[f64],
+    exp_to_sim: &[usize],
+    n_paths: usize,
+    n0_all: &[f64],
+    t0_berm_cva: f64,
+    t0_berm_tot: f64,
+    alpha_cva: &[f64],
+    alpha_tot: &[f64],
+    cf_cva: Option<&[f64]>,
+    cf_tot: &[f64],
+    cf_date_cva: Option<&[f64]>,
+    cf_date_tot: Option<&[f64]>,
+    beta_cva: &mut [f64],
+    beta_tot: &mut [f64],
+) -> BermudanFoldedOmegas {
+    let inv_np = 1.0 / n_paths as f64;
+    let (mut omega_cva, mut omega_tot, mut omega_t0) = (
+        Vec::with_capacity(berm_policies.len()),
+        Vec::with_capacity(berm_policies.len()),
+        Vec::with_capacity(berm_policies.len()),
+    );
+    for pol in berm_policies {
+        let n_ex = pol.ex_times.len();
+        let (mut wc, mut wt, mut w0) = (
+            vec![0.0; n_ex * n_paths],
+            vec![0.0; n_ex * n_paths],
+            vec![0.0; n_ex * n_paths],
+        );
+        let t0_wc = t0_berm_cva * inv_np;
+        let t0_wt = t0_berm_tot * inv_np;
+        for (p, &tau) in pol.tau_star.iter().enumerate() {
+            if let Some(j_star) = tau {
+                let idx = j_star * n_paths + p;
+                w0[idx] = inv_np;
+                wc[idx] += t0_wc;
+                wt[idx] += t0_wt;
+            }
+        }
+        if matches!(pol.settlement, BermudanSettlement::CashSettled) {
+            let mut prev_t_cf = 0.0_f64;
+            for (m, &t_m) in exposure_times.iter().enumerate() {
+                let tol = time_tol(t_m);
+                let t_dlo = (t_m > 32.0 * tol).then_some(t_m - 16.0 * tol);
+                for p in 0..n_paths {
+                    let Some(j_star) = pol.tau_star[p] else {
+                        continue;
+                    };
+                    let t_ex = pol.ex_times[j_star];
+                    let in_int = t_m > prev_t_cf && time_in_interval(t_ex, prev_t_cf, t_m);
+                    let in_dt = t_dlo.is_some_and(|lo| time_in_interval(t_ex, lo, t_m));
+                    let idx = m * n_paths + p;
+                    let intr = pol.intrinsic_def_f64[j_star * n_paths + p];
+                    let n0_m = n0_all[idx];
+                    let gc = if in_int {
+                        cf_cva.map_or(0.0, |v| v[idx])
+                    } else {
+                        0.0
+                    } + if in_dt {
+                        cf_date_cva.map_or(0.0, |v| v[idx])
+                    } else {
+                        0.0
+                    };
+                    let gt = if in_int { cf_tot[idx] } else { 0.0 }
+                        + if in_dt {
+                            cf_date_tot.map_or(0.0, |v| v[idx])
+                        } else {
+                            0.0
+                        };
+                    if gc != 0.0 {
+                        wc[j_star * n_paths + p] += gc * n0_m;
+                        beta_cva[idx] += gc * intr;
+                    }
+                    if gt != 0.0 {
+                        wt[j_star * n_paths + p] += gt * n0_m;
+                        beta_tot[idx] += gt * intr;
+                    }
+                }
+                prev_t_cf = t_m;
+            }
+        }
+        for (m, &sim_k) in exp_to_sim.iter().enumerate() {
+            let (Some(proj), Some(ts), Some(u_hat)) = (
+                pol.exp_projections[m].as_ref(),
+                pol.exp_tail_stop[m].as_ref(),
+                pol.exp_u_hat[m].as_ref(),
+            ) else {
+                continue;
+            };
+            let (mut gc, mut gt, mut any_c, mut any_t) =
+                (vec![0.0; n_paths], vec![0.0; n_paths], false, false);
+            for p in 0..n_paths {
+                let exercised = pol.tau_star[p].is_some_and(|j| pol.ex_sim_indices[j] <= sim_k);
+                if !exercised && u_hat[p] > 0.0 {
+                    let (ac, at, n0) = (
+                        alpha_cva[m * n_paths + p],
+                        alpha_tot[m * n_paths + p],
+                        n0_all[m * n_paths + p],
+                    );
+                    if ac != 0.0 {
+                        beta_cva[m * n_paths + p] += ac * u_hat[p];
+                        gc[p] = ac * n0;
+                        any_c = true;
+                    }
+                    if at != 0.0 {
+                        beta_tot[m * n_paths + p] += at * u_hat[p];
+                        gt[p] = at * n0;
+                        any_t = true;
+                    }
+                }
+            }
+            if any_c {
+                for (p, (&opt_j, &wp)) in ts.iter().zip(&proj.project(&gc)).enumerate() {
+                    if let Some(j) = opt_j {
+                        wc[j * n_paths + p] += wp;
+                    }
+                }
+            }
+            if any_t {
+                for (p, (&opt_j, &wp)) in ts.iter().zip(&proj.project(&gt)).enumerate() {
+                    if let Some(j) = opt_j {
+                        wt[j * n_paths + p] += wp;
+                    }
+                }
+            }
+        }
+        omega_cva.push(wc);
+        omega_tot.push(wt);
+        omega_t0.push(w0);
+    }
+    BermudanFoldedOmegas {
+        cva: omega_cva,
+        tot: omega_tot,
+        t0: omega_t0,
+    }
+}
+
 pub(crate) fn run_cg_xva_pass1_ext(
     config: &CgXvaConfig,
     market: &CgXvaMarketInputs<f64>,
@@ -1049,96 +1194,24 @@ pub(crate) fn run_cg_xva_pass1_ext(
 
     // Fold pre-exercise Bermudan continuation adjoints and cash-settled exercise cashflow
     // adjoints into exercise payoff weights via Pi_m.
-    let (mut omega_cva, mut omega_tot, mut omega_t0) = (
-        Vec::with_capacity(berm_policies.len()),
-        Vec::with_capacity(berm_policies.len()),
-        Vec::with_capacity(berm_policies.len()),
+    let folded = fold_bermudan_cotangents_f64(
+        &berm_policies,
+        exposure_times,
+        exp_to_sim,
+        n_paths,
+        &n0_all,
+        t0_berm_cva,
+        t0_berm_tot,
+        &alpha_cva,
+        &alpha_tot,
+        None,
+        &cf_tot,
+        None,
+        None,
+        &mut beta_cva,
+        &mut beta_tot,
     );
-    for pol in &berm_policies {
-        let n_ex = pol.ex_times.len();
-        let (mut wc, mut wt, mut w0) = (
-            vec![0.0; n_ex * n_paths],
-            vec![0.0; n_ex * n_paths],
-            vec![0.0; n_ex * n_paths],
-        );
-        let t0_wc = t0_berm_cva * inv_np;
-        let t0_wt = t0_berm_tot * inv_np;
-        for (p, &tau) in pol.tau_star.iter().enumerate() {
-            if let Some(j_star) = tau {
-                let idx = j_star * n_paths + p;
-                w0[idx] = inv_np;
-                wc[idx] += t0_wc;
-                wt[idx] += t0_wt;
-            }
-        }
-        if matches!(pol.settlement, BermudanSettlement::CashSettled) {
-            let mut prev_t_cf = 0.0_f64;
-            for (m, &t_m) in exposure_times.iter().enumerate() {
-                if t_m > prev_t_cf {
-                    for p in 0..n_paths {
-                        let g_cf = cf_tot[m * n_paths + p];
-                        if g_cf != 0.0
-                            && let Some(j_star) = pol.tau_star[p]
-                            && time_in_interval(pol.ex_times[j_star], prev_t_cf, t_m)
-                        {
-                            wt[j_star * n_paths + p] += g_cf * n0_all[m * n_paths + p];
-                            beta_tot[m * n_paths + p] +=
-                                g_cf * pol.intrinsic_def_f64[j_star * n_paths + p];
-                        }
-                    }
-                }
-                prev_t_cf = t_m;
-            }
-        }
-        for (m, &sim_k) in exp_to_sim.iter().enumerate() {
-            let (Some(proj), Some(ts), Some(u_hat)) = (
-                pol.exp_projections[m].as_ref(),
-                pol.exp_tail_stop[m].as_ref(),
-                pol.exp_u_hat[m].as_ref(),
-            ) else {
-                continue;
-            };
-            let (mut gc, mut gt, mut any_c, mut any_t) =
-                (vec![0.0; n_paths], vec![0.0; n_paths], false, false);
-            for p in 0..n_paths {
-                let exercised = pol.tau_star[p].is_some_and(|j| pol.ex_sim_indices[j] <= sim_k);
-                if !exercised && u_hat[p] > 0.0 {
-                    let (ac, at, n0) = (
-                        alpha_cva[m * n_paths + p],
-                        alpha_tot[m * n_paths + p],
-                        n0_all[m * n_paths + p],
-                    );
-                    if ac != 0.0 {
-                        beta_cva[m * n_paths + p] += ac * u_hat[p];
-                        gc[p] = ac * n0;
-                        any_c = true;
-                    }
-                    if at != 0.0 {
-                        beta_tot[m * n_paths + p] += at * u_hat[p];
-                        gt[p] = at * n0;
-                        any_t = true;
-                    }
-                }
-            }
-            if any_c {
-                for (p, (&opt_j, &wp)) in ts.iter().zip(&proj.project(&gc)).enumerate() {
-                    if let Some(j) = opt_j {
-                        wc[j * n_paths + p] += wp;
-                    }
-                }
-            }
-            if any_t {
-                for (p, (&opt_j, &wp)) in ts.iter().zip(&proj.project(&gt)).enumerate() {
-                    if let Some(j) = opt_j {
-                        wt[j * n_paths + p] += wp;
-                    }
-                }
-            }
-        }
-        omega_cva.push(wc);
-        omega_tot.push(wt);
-        omega_t0.push(w0);
-    }
+    let (omega_cva, omega_tot, omega_t0) = (folded.cva, folded.tot, folded.t0);
 
     Ok(CgXvaPass1State {
         curves_f64,

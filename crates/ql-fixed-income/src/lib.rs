@@ -70,3 +70,6 @@ pub use dated_bond_trs_and_repo::*;
 
 pub mod lgm_callable_and_bond_basket;
 pub use lgm_callable_and_bond_basket::*;
+
+pub mod stochastic_credit_callable_bond;
+pub use stochastic_credit_callable_bond::*;

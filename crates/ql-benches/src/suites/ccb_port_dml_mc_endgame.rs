@@ -1,26 +1,54 @@
-use crate::harness::{ComparisonRow, repeatability};
-use ql_ad::Real;
+use crate::harness::{ComparisonRow, batched_config, run_comparison, run_dual_fd_comparison};
+use ql_ad::{Dual, Real};
 
 pub fn benchmark_ccb_csdc_repo_mandate_pide_cross2_coopt(scale: usize) -> ComparisonRow {
-    repeatability!(
-        "194_ccb_csdc_repo_mandate_pide_cross2_coopt",
-        "CSDC pledge eligibility",
-        scale,
-        1e-12,
-        || {
-            let e = ccb::pide::csdc_repo_solvency::CsdcPledgeEligibility {
+    fn eval<T: Real>(x: [T; 6]) -> [T; 4] {
+        let c = T::from_f64;
+        let hedge = ccb::pide::csdc_repo_solvency::CrossRossHedge {
+            cb_equity_exposure: x[0],
+            eb_equity_exposure: x[1],
+            ic_exposure: x[2],
+            im_exposure: c(12.0),
+            etf_option_exposure: c(8.0),
+            hedge_notional: x[3],
+            hedge_maturity_months: 6,
+            effectiveness: c(0.85),
+        };
+        let cr = ccb::pide::csdc_repo_solvency::evaluate_cross_ross_phase2(&hedge).unwrap();
+        let pide = ccb::pide::csdc_repo_solvency::CsdcRepoPideSpec {
+            grid: (0..8).map(|i| c(80.0 + i as f64 * 6.0)).collect(),
+            dt: c(0.50),
+            rate: x[4],
+            loss_rate: x[5],
+            loan_to_value: c(0.70),
+            eligibility: ccb::pide::csdc_repo_solvency::CsdcPledgeEligibility {
                 issue_rating: ccb::pide::csdc_repo_solvency::CreditRating::AAA,
                 issuer_rating: ccb::pide::csdc_repo_solvency::CreditRating::AA,
                 issuer_outlook: ccb::pide::csdc_repo_solvency::Outlook::Stable,
                 issue_date_day: 20_240_101,
                 private_eb: false,
-            };
-            if ccb::pide::csdc_repo_solvency::csdc_pledge_eligible(e) {
-                1.0
-            } else {
-                0.0
-            }
-        },
+            },
+            initial: (0..8).map(|i| c(95.0 + i as f64 * 2.5)).collect(),
+        };
+        let pr = ccb::pide::csdc_repo_solvency::solve_csdc_repo_solvency(&pide).unwrap();
+        [
+            cr.total_market_capital,
+            cr.recognized_hedge,
+            pr.values[4],
+            pr.conversion_ratio,
+        ]
+    }
+    let x0 = [45.0, 25.0, 18.0, 30.0, 0.80, 0.15];
+    let h = [1e-4, 1e-4, 1e-4, 1e-4, 1e-5, 1e-5];
+    run_dual_fd_comparison(
+        "194_ccb_csdc_repo_mandate_pide_cross2_coopt",
+        "CSDC repo PIDE & C-ROSS Phase-2 solvency 6-param central FD vs single-pass Dual<6> AD",
+        batched_config(scale),
+        1e-6,
+        x0,
+        h,
+        eval::<f64>,
+        eval::<Dual<6>>,
     )
 }
 
@@ -89,21 +117,80 @@ pub fn benchmark_wdro_evar_conic_kkt_ift(scale: usize) -> ComparisonRow {
 }
 
 pub fn benchmark_chebyshev_tt_cross_differential_greeks(scale: usize) -> ComparisonRow {
-    repeatability!(
-        "196_chebyshev_tt_cross_differential_greeks",
-        "Chebyshev tensor train construction and evaluation",
-        scale,
-        1e-10,
-        || {
-            let tt = ql_dml::ChebyshevTensorTrain::<f64>::from_function(
-                &[-1.0, -1.0],
-                &[1.0, 1.0],
-                &ql_dml::ChebyshevTtConfig::default(),
-                |x| x.iter().map(|z| z * z).sum(),
-            )
-            .unwrap();
-            tt.evaluate(&[0.2, -0.3]).unwrap().val()
+    let tt = ql_dml::ChebyshevTensorTrain::<f64>::from_function(
+        &[-1.0, -1.0, -1.0, -1.0],
+        &[1.0, 1.0, 1.0, 1.0],
+        &ql_dml::ChebyshevTtConfig {
+            degree: 7,
+            max_rank: 6,
+            ..Default::default()
         },
+        |x| {
+            x[0] * x[0]
+                + 0.7 * x[1] * x[1]
+                + 0.4 * x[0] * x[1]
+                + 0.5 * x[2] * x[2]
+                + 0.3 * x[1] * x[2]
+                + 0.25 * x[3] * x[3]
+                + 0.2 * x[0] * x[3]
+        },
+    )
+    .unwrap();
+    let x0 = [0.2, -0.3, 0.15, -0.25];
+    let h = 1e-4;
+    let mut fd_greeks = || {
+        let v0 = tt.evaluate(&x0).unwrap();
+        let mut sum = v0;
+        for i in 0..4 {
+            let mut xp = x0;
+            let mut xm = x0;
+            xp[i] += h;
+            xm[i] -= h;
+            let fp = tt.evaluate(&xp).unwrap();
+            let fm = tt.evaluate(&xm).unwrap();
+            let g1 = (fp - fm) / (2.0 * h);
+            let g2 = (fp - 2.0 * v0 + fm) / (h * h);
+            sum += g1 + 0.1 * g2;
+        }
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                let (mut xpp, mut xpm, mut xmp, mut xmm) = (x0, x0, x0, x0);
+                xpp[i] += h;
+                xpp[j] += h;
+                xpm[i] += h;
+                xpm[j] -= h;
+                xmp[i] -= h;
+                xmp[j] += h;
+                xmm[i] -= h;
+                xmm[j] -= h;
+                let cross = (tt.evaluate(&xpp).unwrap()
+                    - tt.evaluate(&xpm).unwrap()
+                    - tt.evaluate(&xmp).unwrap()
+                    + tt.evaluate(&xmm).unwrap())
+                    / (4.0 * h * h);
+                sum += 0.1 * cross;
+            }
+        }
+        sum
+    };
+    let mut tt_analytic = || {
+        let rep = tt.eval_value_delta_gamma_generic(&x0).unwrap();
+        let mut sum = rep.value;
+        for i in 0..4 {
+            sum += rep.delta[i] + 0.1 * rep.cross_gamma[i][i];
+            for &gij in rep.cross_gamma[i].iter().take(4).skip(i + 1) {
+                sum += 0.1 * gij;
+            }
+        }
+        sum
+    };
+    run_comparison(
+        "196_chebyshev_tt_cross_differential_greeks",
+        "4D Chebyshev Tensor-Train full Hessian central FD vs single-pass analytical TT Greeks",
+        batched_config(scale),
+        1e-5,
+        &mut fd_greeks,
+        &mut tt_analytic,
     )
 }
 
@@ -169,28 +256,51 @@ pub fn benchmark_adaptive_mlmc_rmlmc_antithetic_bridge(scale: usize) -> Comparis
 }
 
 pub fn benchmark_basel_endgame_output_floor_lev_lcr_nsfr(scale: usize) -> ComparisonRow {
-    repeatability!(
+    fn make_spec<T: Real>() -> ql_xva::BaselEndgameSpec<T> {
+        let c = T::from_f64;
+        ql_xva::BaselEndgameSpec {
+            rwa_standard: c(100.0),
+            rwa_model: c(60.0),
+            tier1_capital: c(10.0),
+            total_exposure: c(150.0),
+            hqla_level1: c(80.0),
+            hqla_level2a: c(12.0),
+            hqla_level2b: c(5.0),
+            outflows: c(50.0),
+            inflows: c(10.0),
+            asf: c(100.0),
+            rsf: c(90.0),
+            ..Default::default()
+        }
+    }
+    fn eval<T: Real>(spec: &mut ql_xva::BaselEndgameSpec<T>, x: [T; 6]) -> [T; 5] {
+        spec.rwa_standard = x[0];
+        spec.tier1_capital = x[1];
+        spec.total_exposure = x[2];
+        spec.hqla_level1 = x[3];
+        spec.outflows = x[4];
+        spec.asf = x[5];
+        let r = ql_xva::try_evaluate_basel_endgame(spec).unwrap();
+        [
+            r.capital_requirement,
+            r.leverage_ratio,
+            r.hqla,
+            r.lcr,
+            r.nsfr,
+        ]
+    }
+    let mut spec_f64 = make_spec::<f64>();
+    let mut spec_ad = make_spec::<Dual<6>>();
+    let x0 = [100.0, 10.0, 150.0, 80.0, 50.0, 100.0];
+    let h = [1e-4; 6];
+    run_dual_fd_comparison(
         "198_basel_endgame_output_floor_lev_lcr_nsfr",
-        "Basel III Endgame output floor, leverage, LCR and NSFR",
-        scale,
-        1e-10,
-        || {
-            let s = ql_xva::BaselEndgameSpec {
-                rwa_standard: 100.0,
-                rwa_model: 60.0,
-                tier1_capital: 10.0,
-                total_exposure: 150.0,
-                hqla_level1: 80.0,
-                outflows: 50.0,
-                inflows: 10.0,
-                asf: 100.0,
-                rsf: 90.0,
-                ..Default::default()
-            };
-            ql_xva::try_evaluate_basel_endgame(&s)
-                .unwrap()
-                .capital_requirement
-                .val()
-        },
+        "Basel III Endgame Pillar-1 ratios 6-param central FD vs single-pass Dual<6> AD",
+        batched_config(scale),
+        1e-7,
+        x0,
+        h,
+        |x| eval(&mut spec_f64, x),
+        |x| eval(&mut spec_ad, x),
     )
 }

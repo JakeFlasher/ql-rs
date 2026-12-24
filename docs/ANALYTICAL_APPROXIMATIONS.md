@@ -76,6 +76,15 @@ American Heston LCP and generic `<T: Real>` 3D Heston–Hull–White HV ADI
 calibration with 3D `(x, v, A)` FX TARF ADI/PDE and QE-MC companions
 (`fx_slv_tarf_adi`), multi-curve stochastic-volatility RFR Forward Market Model
 (`fmm_rfr_sv`), dated 3-factor Jarrow–Yildirim inflation (`dated_jy3f`),
+multi-currency cross-asset Heston stochastic volatility (`FxHestonComponent`,
+`EqHestonComponent`, Grzelak–Oosterlee affine-Riccati + COS + IFT smile
+calibration, and Andersen-QE MC), 2D Bates/Kou SVJ ADI-PIDE with
+Salmi–Toivanen LCP, jump-overshoot barriers, and forward-start cliquet/Napoleon
+(`svj_pide`), 3F hybrid Dom/For LGM1F + skew FX callable/FX-KO/TARN PRDC and
+Constant/MtM XCCY Bermudan swaptions (`xccy_prdc_3f`), 2F correlated rate–credit
+`LGM1F + Shifted CIR++` SSRD callable/putable/make-whole bonds with IFT OAS
+(`stochastic_credit_callable_bond`), 2F seasonal Schwartz–Smith gas storage and
+swing HV-ADI PDE + LSMC/Rogers dual (`schwartz_smith_storage_swing_2f`),
 compiled SoA/AMC-CG scripting (`CondExp` and `Exercise` LSMC on `F64x8`),
 inflation spline/LPI calibration, Fang–Oosterlee COS Lévy–OU/jump pricing and
 continuous-action / Brown–Smith–Sun stochastic primal-dual BESS storage SDP,
@@ -88,7 +97,11 @@ Agency MBS & CMO waterfall OAS/KRD (`mbs_cmo_stochastic`), post-Big-Bang
 fixed-coupon CDS swaptions (`try_price_dated_fixed_coupon_cds_option`),
 `LgmSwaptionVegaParConverter`, 8-lane SIMD `CgXvaEngine` IR/FX vega AAD,
 multi-bucket par-swaption vega conversion, `FxOption`/`MtmResetXccy`/`Zciis`/`Cds`
-netting-set exposure, and pathwise conditional regression-DIM, CSDC/C-ROSS
+netting-set exposure, pathwise conditional regression-DIM, MPoR-CSA `ColVA`,
+correlated `CrLgm1f` stochastic-credit WWR/RWR, pathwise SA-CCR `KVA`, single-pass
+Pykhtin–Rosen Euler trade allocation, cached $O(N_{\mathrm{deal}})$ pre-deal
+incremental $\Delta\mathrm{XVA}$ + 8-lane SIMD AAD, and KKT-IFT portfolio
+compression (`cg_xva_csa_wwr_predeal`), CSDC/C-ROSS
 solvency, WDRO/EVaR, TT-cross, adaptive MLMC, Basel Endgame Pillar-1 ratios/BnB,
 OPE25 operational-risk SMA, LCR/NSFR liquidity ratios, scenario-weighted IFRS 9
 ECL, Basel RBC30/LEV40 capital-buffer conservation bands, Engle DCC-GARCH(1,1)

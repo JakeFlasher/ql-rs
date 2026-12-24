@@ -129,6 +129,9 @@ pub use cg_xva_checkpoint::*;
 pub mod cg_xva_simd_aad;
 pub use cg_xva_simd_aad::*;
 
+pub mod cg_xva_csa_wwr_predeal;
+pub use cg_xva_csa_wwr_predeal::*;
+
 pub mod dim_and_dynamic_credit_xva;
 pub use dim_and_dynamic_credit_xva::*;
 

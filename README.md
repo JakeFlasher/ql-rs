@@ -88,9 +88,9 @@ differences checks the derivative of the implemented formula. See the
 
 ## Benchmarks
 
-The harness runs 210 ordered workloads. Thirteen repeat the same calculation
-to check repeatability and are excluded from speedup summaries. A separate
-registry covers 25 additional parity checks. See the
+The harness runs 210 ordered distinct-implementation workloads (all 210 included
+in speedup summaries). A separate registry covers extended SOTA numerical-parity
+checks. See the
 [methodology](knowledge_base/07_BENCHMARK_METHODOLOGY_AND_STUDY.md) and
 [generated scorecard](crates/ql-benches/BENCHMARK_RESULTS.md).
 

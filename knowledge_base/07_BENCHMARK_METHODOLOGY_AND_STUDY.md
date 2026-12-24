@@ -2,9 +2,8 @@
 
 The [catalogue](../crates/ql-benches/src/catalog.rs) defines 210 ordered
 workloads. The [scorecard](../crates/ql-benches/BENCHMARK_RESULTS.md) records
-the results of the last published `--scale 5` run, with speedup ratios for the
-197 distinct-implementation comparisons and repeatability timings for the
-remaining 13 workloads.
+the results of the last published `--scale 5` run, with speedup ratios across
+all 210 distinct-implementation comparisons.
 
 ## Measurements
 
@@ -18,18 +17,21 @@ per operation. Warmup and sample counts vary by workload. A single sample
 has zero interquartile range and gives no estimate of timing variability.
 The executable and Cargo bench adapter both default to `--scale 5`.
 
-Thirteen workloads run the same calculation twice. Reports label these
-rows as repeatability checks and show both timings. Speedup summaries use
-the 197 comparisons between distinct implementations. For an even count,
-the median is the midpoint of the two central observations.
+Speedup summaries use all distinct-implementation comparisons (210 in the
+canonical catalog; any synthetic `"Repeatability only · "` rows are excluded by
+the harness). For an even count, the median is the midpoint of the two central
+observations.
 
-Workloads 200–210 pre-allocate validated regulatory/ECL/DCC-GARCH/IRRBB
-fixtures outside the timed closures and compare 6-parameter central differences
-against single-pass `Dual<6>` AD with `black_box` inputs and componentwise
-`patch_row_parity`, while Workload 195 runs converged `WDRO`/`EVaR` conic KKT
-IFT (`max_iterations = 256`, `duality_gap < 1e-10`) against central
-differences. The published scorecard reflects the last explicit `--write-report`
-run; pass `--extended` to the CLI to execute the 25 extended parity workloads.
+Workloads 184–210 compare distinct algorithms—including central differences
+against single-pass `Dual<N>` AD with `black_box` inputs and componentwise
+`patch_row_parity`, bumped FD against 8-lane SIMD AMC-CG `FullRegressionVjp`
+AAD (`186`), full 4D Hessian FD against analytical Chebyshev Tensor-Train
+derivatives (`196`), converged `WDRO`/`EVaR` conic KKT IFT (`195`,
+`max_iterations = 256`, `duality_gap < 1e-10`), and exhaustive 256-candidate
+Basel Endgame Pillar-1 scanning against certified interval Branch-and-Bound
+with `Dual2<8>` winner sensitivity (`199`). The published scorecard reflects
+the last explicit `--write-report` run; pass `--extended` to the CLI to execute
+the extended SOTA parity workloads.
 
 ## Numerical parity
 
@@ -41,7 +43,7 @@ time a combined checksum, then compare each output and its four derivatives
 outside the timed loop. The reported difference includes the largest component
 error. Crate tests cover individual identities, limiting cases and sensitivities.
 
-The default tests include the 25 extended parity workloads. Run the 20
+The default tests include the 30 extended parity workloads. Run the 20
 hardware-dependent speedup thresholds on an idle machine with one test
 thread. Each threshold uses a warmup and five samples.
 

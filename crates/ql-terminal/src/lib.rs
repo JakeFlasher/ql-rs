@@ -32,7 +32,7 @@ pub const TERMINAL_CLI_USAGE: &str = concat!(
     "  --dump-frame      render one snapshot for machine capture\n",
     "  --snapshot        render all built-in scenarios once\n",
     "  --frames N        render N interactive frames\n",
-    "  --desk NAME       render a standalone desk (orea|dim-tarf|cam-simm|xva-quote|frtb-qccp|frtb-drc|frtb-ctp-ima|sa-cva)\n",
+    "  --desk NAME       render a standalone desk (orea|dim-tarf|cam-simm|sota-cross-asset|xva-quote|frtb-qccp|frtb-drc|frtb-ctp-ima|sa-cva)\n",
     "  --scenario NAME   select scenario (normal|vol-spike|curve-inversion|credit-blowout|stagflation)",
 );
 
@@ -145,5 +145,7 @@ pub mod cross_asset_dim_tarf_desk;
 pub use cross_asset_dim_tarf_desk::*;
 pub mod cam_implied_simm_mtm_desk;
 pub use cam_implied_simm_mtm_desk::*;
+pub mod sota_cross_asset_desk;
+pub use sota_cross_asset_desk::*;
 pub mod desk_cli;
 pub use desk_cli::*;
